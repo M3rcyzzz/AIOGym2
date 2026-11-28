@@ -6,9 +6,9 @@ All provenance, version, and license statements below are verified directly agai
 
 ---
 
-## 1. MIT-Clean Core Mechanistic Implementations (24 Plant Families)
+## 1. MIT-Clean Core & Modern Mechanistic Implementations (32 Plant Families)
 
-The following **24 mechanistic plant families** are independent PyTorch implementations built either from publicly published chemical/process engineering and control literature equations or as original self-built physical models. They contain no third-party source code and are distributed under the repository's **MIT License**:
+The following **32 mechanistic plant families** (24 in `core_suite` + 8 in `modern_suite`) are independent PyTorch implementations built either from publicly published chemical/process engineering and control literature equations or as original self-built physical models. They contain no third-party source code and are distributed under the repository's **MIT License**:
 
 ### Default Pool (`aio.sim.plants.PLANTS`, 15 families)
 
@@ -49,6 +49,21 @@ The following **24 mechanistic plant families** are independent PyTorch implemen
 | `cryst` | `aio/sim/plants_heldout.py` | Independent PyTorch implementation of Randolph & Larson continuous MSMPR cooling crystallizer moment equations. |
 | `boiler2` | `aio/sim/plants_heldout.py` | Independent PyTorch implementation of Åström & Bell (2000; Lund report TFRT-7577 Appendix B parameters) 4-state drum boiler equations with IAPWS-IF97 Region 4 and Wagner & Pruß (1993) saturation correlations. *(Offline validation file `aio/sim/validate/data/boiler_plant.json` holds open-loop curves digitized from Figs. 8-13 of Åström & Bell 2000 and is excluded from wheel distributions.)* |
 
+### Modern Industrial Suite (`hflash/plants/modern_suite/`, 8 MIT-clean families)
+
+All 8 families below are clean-room PyTorch implementations written strictly from open-literature physical conservation laws and verified equations (zero third-party source code, distributed under the repository's **MIT License**; verified citations in [CITATIONS.bib](CITATIONS.bib)):
+
+| Key | Module | Provenance |
+|---|---|---|
+| `fccu` | `hflash/plants/modern_suite/fccu.py` | Clean-room implementation of Fluid Catalytic Cracking Unit reactor-regenerator thermal recycle and slide-valve circulation equations (Hovd & Skogestad 1993; McFarlane et al. 1993; Grosdidier et al. 1993; Lee & Groves 1985; Weekman & Nace 1970). |
+| `multidelay_col` | `hflash/plants/modern_suite/multidelay_col.py` | Clean-room implementation of a 3×3 coupled distillation column with unequal mass-conservative advection delays (Ogunnaike & Ray 1979; Ogunnaike et al. 1983; Vinante & Luyben 1972). |
+| `fedbatch_bio` | `hflash/plants/modern_suite/fedbatch_bio.py` | Clean-room implementation of a semi-continuous / fed-batch aerobic bioreactor with Haldane substrate inhibition and dissolved oxygen dynamics (Andrews 1968; Birol, Ündey & Çınar 2002). |
+| `dc_chiller` | `hflash/plants/modern_suite/dc_chiller.py` | Clean-room implementation of a data center direct-to-chip liquid cooling CDU and centrifugal chiller plant using the Gordon–Ng thermodynamic COP model (Gordon, Ng & Chua 1995; Gordon & Ng 2000). |
+| `pem_elec` | `hflash/plants/modern_suite/pem_elec.py` | Clean-room implementation of a 50 kW PEM water electrolyzer stack coupling electrochemistry, gas pressure, and thermal dynamics (Görgün 2006; Yiğit & Selamet 2016). |
+| `heat_rxn` | `hflash/plants/modern_suite/heat_rxn.py` | Clean-room implementation of a heat-integrated feed-effluent heat exchanger (FEHE) and exothermic consecutive reactor (Tyreus & Luyben 1993). |
+| `headbox` | `hflash/plants/modern_suite/headbox.py` | Clean-room implementation of a pressurized air-cushioned paper machine headbox with basis-weight wire transport delay (Åström 1967; Ying, Rao & Sun 1992). |
+| `interacting_tanks` | `hflash/plants/modern_suite/interacting_tanks.py` | Clean-room implementation of a nonlinear series-parallel four-tank hydraulic network with pump curves and mass conservation (Aske & Skogestad 2009; Johansson 2000). |
+
 *Note:* `aio/sim/lit.py` additionally encodes four published linear transfer-matrix distillation benchmarks (`wb` Wood & Berry 1973, `ory` Ogunnaike & Ray 1979, `ty` Tyreus 1979, `al` Alatiqi & Luyben 1986; cross-checked against Huang & Lin 2006, Vu & Lee 2010, and Edet & Katebi 2018) solely for prior-coverage diagnostics (`aio/sim/stats.py`).
 
 ---
@@ -88,7 +103,7 @@ The held-out gas-network benchmark `gaslib` (`aio/sim/plants_gaslib.py`) and its
 
 The following **4 modules (5 plant registry entries)** are derived from published industrial benchmarks whose upstream source archives, course packages, or compiled binaries carry **no explicit OSI-approved open-source license**.
 
-In the upcoming standalone simulator extraction (**`M3rcyzzz/Hflash`** / **`apcgym`**), these modules are scheduled to be physically isolated into a dedicated **`contrib_suite`** separated from the MIT-clean core suite.
+In the standalone simulator package **`M3rcyzzz/Hflash`** (`hflash`), these 4 modules (5 plant entries: `tep`, `tep9`, `vam`, `badgwell`, `refrig`) together with `gaslib` (6 entries total) are physically isolated inside **`hflash/plants/contrib_suite/`**, cleanly separated from the 32 MIT-clean families (`core_suite` + `modern_suite`), and can be excluded globally via `include_contrib=False`.
 
 For every module below:
 1. **No original third-party Fortran, C, MATLAB `.m`/`.mat`, or compiled S-function files are distributed in this repository.**

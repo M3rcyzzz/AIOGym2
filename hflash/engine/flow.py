@@ -458,7 +458,7 @@ def _column(
     fs.out("D", Df, range=(0.0, 2 * D), band=0.01 * D)
     fs.out("B", Bf, range=(0.0, 2 * B), band=0.01 * B)
     fs.out("Qr", Qreb, range=(0.0, 2.5 * Qr), band=0.01 * Qr)
-    fs.out("Qc", Qcond, range=(0.0, 2.5 * Qcond), band=0.01 * Qcond)
+    fs.out("Qc", Qcond, range=(0.0, 2.5 * Qc), band=0.01 * Qc)
     fs.out("Vb", Vs[0], range=(0.0, 2.5 * Vb), band=0.01 * Vb)
     for j in (nstage // 4, nfeed, 3 * nstage // 4):
         fs.out(f"T{j}", trays[j - 1].T, range=(Td - 20.0, Tb + 20.0), band=b["T"])

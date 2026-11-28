@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hflash"
+version = "0.1.0"
+description = "GPU-batched differentiable process control simulator, 38-plant mechanistic suite, and AIOGym-Bench H5 evaluation toolkit"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Mercy Zhang" }]
+keywords = ["process-control", "differentiable-simulation", "reinforcement-learning", "mpc", "benchmark"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering",
+]
+# Install PyTorch first for your CUDA/MPS/CPU environment
+dependencies = [
+    "numpy>=1.24",
+]
+
+[project.optional-dependencies]
+gym = ["gymnasium>=1.0"]
+test = ["pytest>=8", "scipy"]
+validate = ["scipy", "CoolProp", "thermo"]
+
+[project.scripts]
+hflash-bench = "hflash.bench.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/M3rcyzzz/Hflash"
+Repository = "https://github.com/M3rcyzzz/Hflash"
+
+[tool.setuptools.packages.find]
+include = ["hflash*"]
+
+[tool.setuptools.package-data]
+hflash = ["engine/*.json"]

@@ -1,14 +1,14 @@
-# Hflash（`apcgym`）仿真环境边界
+# Hflash（`hflash`）独立仿真平台与环境边界
 
-`aio/sim` 提供的 GPU 加速、端到端可微过程控制仿真环境遵循严格的单向依赖边界，将拆分为独立开源仓库 **`M3rcyzzz/Hflash`**（PyPI 包名 **`apcgym`**；文件路径保留 `docs/hathaway.md` 以兼容已有引用）。
+独立开源仿真包 **`hflash`**（目标独立仓库 **`M3rcyzzz/Hflash`**）已在本仓库中完成落地，与训练侧保持零反向依赖；文件路径保留 `docs/hathaway.md` 以兼容已有引用。
 
-## 依赖边界（Phase 0 边界清零）
+## 新文档与入口
 
-- **环境层**（`aio/sim/`、`aio/interface.py`、`aio/scale.py`）：不认识任何控制网络或训练算法，只负责装置动力学、随机先验与机理引擎、过程事件、故障注入、评分口径、工程参照控制器、训练期特权真值信号与通用控制器插件入口（`aio/sim/plugin.py`）。
-- **训练与策略层**（`aio/seqnet.py`、`aio/net.py`、`aio/train.py`、`aio/actor.py`、`aio/frame.py`、`aio/plugin.py`、`aio/tiers.py` 等）：严格单向依赖环境层；评估与回放统一通过 `--ctl MODULE:FACTORY` 插件协议注入策略。
-- **单向守卫**：`tests/test_env_boundary.py` 强制 `aio/sim/` 对训练侧零反向导入（`LEFT = set()`，静态与动态导入均受检查），任何新增反向导入都会令测试失败。
+- **平台手册与 38 族机理装置清单**：[docs/hflash.md](hflash.md)（三层环境 API、8 大反温室随机先验、38 族机理装置、可微契约与 `scripts/export_hflash.py` 一键导出指南）。
+- **AIOGym-Bench H5 评测标准**：[docs/aiogym-bench.md](aiogym-bench.md)（4 档零泄漏工业参照、4 个核心数字 + 1 个防虚高兜底、7 项 10 秒自动防作弊门禁与 10 套官方考题）。
+- **下游 `AIOGym2` 适配层**：`aio/hflash_adapter.py` 提供可微 `obs_to_aio_packet`、基于 `hflash.physics_state` + `hflash.observe` 的 `physics_state_to_priv_features`，以及支持 `python -m hflash.bench eval --ctl aio.hflash_adapter:policy --arg <ckpt>` 的策略适配器。
 
-## 基准标准与合规分层
+## 遗留 `aio/sim` 单向依赖边界（兼容保护）
 
-- **基准版本**：Phase 0 保持现行 `H4` 冻结考题与参照表不变（详见 `docs/standard.md`）；独立开源后基准标准将演进至 **`H5 / APC-Bench v1`**。
-- **合规与打包**：第三方许可署名与全部 30 类机理装置文献清单见 [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) 与 [CITATIONS.bib](../CITATIONS.bib)（24 族 MIT 洁净机理实现含 `plants_bsm.py`，`gaslib` 遵循 CC BY 3.0 / BSD-2-Clause / Apache-2.0 署名，`tep`/`vam`/`badgwell`/`refrig` 将在 `Hflash`/`apcgym` 中物理隔离至 `contrib_suite`）；`pyproject.toml` 核心依赖仅保留 `numpy>=1.24`（`scipy` 迁入 `[test]`/`[validate]`），并显式排除 `aio/sim/validate/data/*` 与 `data/bsm1/*` 不进 wheel。
+- **单向守卫**：`tests/test_env_boundary.py` 继续强制 `aio/sim/` 对训练侧零反向导入（`LEFT = set()`，静态与动态导入均受检查），并保持现行 `H4` 考题与参照表原样不动，保护在跑训练任务不受影响。
+- **合规与打包**：全部 38 族机理装置文献清单与第三方许可署名见 [CITATIONS.bib](../CITATIONS.bib) 与 [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)（32 族 MIT 洁净机理实现 + 6 族物理隔离在 `hflash/plants/contrib_suite/` 的第三方工业基准）；独立打包配置见 [pyproject.hflash.toml](../pyproject.hflash.toml)。

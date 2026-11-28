@@ -268,8 +268,23 @@ def build_suite_batches(
         batches = [b0]
         cur = b0
         for _ in range(1, w_count):
-            cur = mb.next_window(cur) if hasattr(mb, "next_window") else mb.build_mech(n, seed=sd + len(batches), plants=spec.families, device=device)
+            if hasattr(mb, "next_mech_window"):
+                cur = mb.next_mech_window(cur)
+            elif hasattr(mb, "next_window"):
+                cur = mb.next_window(cur)
+            else:
+                cur = mb.build_mech(
+                    n,
+                    seed=sd + len(batches),
+                    plants=spec.families,
+                    device=device,
+                    permute_slots=spec.permuted,
+                    include_contrib=(spec.license_tier == "contrib"),
+                )
             batches.append(cur)
+        if spec.unpaired:
+            for b in batches:
+                b.meta["unpaired"] = True
         return batches
 
     try:
@@ -294,6 +309,9 @@ def build_suite_batches(
     for _ in range(1, w_count):
         cur = pr.next_window(cur)
         batches.append(cur)
+    if spec.unpaired:
+        for b in batches:
+            b.meta["unpaired"] = True
     return batches
 
 

@@ -226,6 +226,40 @@ def _torch_dtype_from_name(name: str) -> torch.dtype:
     return mapping.get(name, torch.float32)
 
 
+def _sanitize_json_meta(obj: Any) -> Any:
+    """Keep strictly JSON-serializable metadata (drops runtime tensors, MechGroups, Menus, tails)."""
+    if obj is None or isinstance(obj, (bool, int, str)):
+        return obj
+    if isinstance(obj, float):
+        return obj if np.isfinite(obj) else None
+    if isinstance(obj, (np.bool_, np.integer)):
+        return obj.item()
+    if isinstance(obj, np.floating):
+        val = float(obj)
+        return val if np.isfinite(val) else None
+    if isinstance(obj, (list, tuple)):
+        out_l = []
+        for v in obj:
+            sv = _sanitize_json_meta(v)
+            if sv is not None or v is None:
+                out_l.append(sv)
+        return out_l
+    if isinstance(obj, dict):
+        out_d: dict[str, Any] = {}
+        for k, v in obj.items():
+            if not isinstance(k, str):
+                continue
+            if k in ("tail", "mech_tail", "sub_tails", "segs_cpu", "tgts_cpu", "phys_map", "start_parked", "order"):
+                continue
+            if isinstance(v, (torch.Tensor, np.ndarray)):
+                continue
+            sv = _sanitize_json_meta(v)
+            if sv is not None or v is None:
+                out_d[k] = sv
+        return out_d
+    return None
+
+
 def freeze_pack(
     batches: ProcessBatch | Sequence[ProcessBatch],
     path: Path | str,
@@ -308,6 +342,15 @@ def freeze_pack(
             for fk in ("active", "kind", "row_mask", "mv_mask", "k0", "dur", "param", "flagged"):
                 arr[f"{pre}/faults/{fk}"] = getattr(b.faults, fk).detach().cpu().numpy()
 
+        phys_map = b.meta.get("phys_map")
+        has_phys_map = isinstance(phys_map, dict) and all(
+            pk in phys_map and isinstance(phys_map[pk], torch.Tensor)
+            for pk in ("cv_offset", "cv_scale", "mv_offset", "mv_scale")
+        )
+        if has_phys_map:
+            for pk in ("cv_offset", "cv_scale", "mv_offset", "mv_scale"):
+                arr[f"{pre}/phys_map/{pk}"] = phys_map[pk].detach().cpu().numpy()
+
         mech_descs: list[dict[str, Any]] = []
         for g_idx, g in enumerate(b.mech_groups):
             gp = f"{pre}/mg{g_idx}"
@@ -348,8 +391,9 @@ def freeze_pack(
                 "has_mv_perm": b.mv_perm is not None,
                 "has_family_id": b.family_id is not None,
                 "has_faults": has_faults,
+                "has_phys_map": has_phys_map,
                 "mech_groups": mech_descs,
-                "meta": dict(b.meta),
+                "meta": _sanitize_json_meta(b.meta) or {},
             }
         )
 
@@ -393,8 +437,9 @@ def thaw_pack(
             # Try delegating to mech_builder.thaw_mech if pack was written by mech_builder
             mb = _try_mech_builder()
             if mb is not None and hasattr(mb, "thaw_mech"):
-                batches = mb.thaw_mech(p, device=str(dev))
-                return list(batches), {"schema": "mech_builder", "kind": "mechanistic", "windows": len(batches)}
+                thawed = mb.thaw_mech(p, device=str(dev))
+                blist = [thawed] if isinstance(thawed, ProcessBatch) else list(thawed)
+                return blist, {"schema": "mech_builder", "kind": "mechanistic", "windows": len(blist)}
             raise ValueError(f"Unrecognized pack format (missing __head__): {p}")
 
         head = json.loads(bytes(z["__head__"]).decode("utf-8"))
@@ -484,6 +529,13 @@ def thaw_pack(
                     )
                 )
 
+            w_meta = dict(wh["meta"])
+            if wh.get("has_phys_map"):
+                w_meta["phys_map"] = {
+                    pk: torch.from_numpy(z[f"{pre}/phys_map/{pk}"]).to(dev)
+                    for pk in ("cv_offset", "cv_scale", "mv_offset", "mv_scale")
+                }
+
             batches.append(
                 ProcessBatch(
                     n=int(wh["n"]),
@@ -512,7 +564,7 @@ def thaw_pack(
                     row_names=wh["row_names"],
                     mv_names=wh["mv_names"],
                     family_id=family_id,
-                    meta=wh["meta"],
+                    meta=w_meta,
                 )
             )
         return batches, head
