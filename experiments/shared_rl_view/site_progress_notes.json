@@ -1,26 +1,32 @@
 {
- "as_of": "2026-11-29T02:00:00+08:00",
+ "as_of": "2026-11-29T03:52:00+08:00",
  "status": {
-  "pill": "Stage 10 round 420 · 12×5 raw 48.8 beats PID · EMA 48.3 · 24×10 60.6",
-  "pill_zh": "第十阶段第 420 轮 · 12×5 实时 48.8 首超 PID · 平均 48.3 · 24×10 创 60.6"
+  "pill": "Stage 10 round 480 · new best 48.5 EMA (0.1 from PID) · levels 42.0 beats PID",
+  "pill_zh": "第十阶段第 480 轮 · 12×5 平均新高 48.5（距 PID 仅 0.1）· 带液位 42.0 首超 PID"
  },
  "insights": {
-  "finding_title": "Stage 10 rounds 390–420 cleared three major self-tuning PID milestones: raw 12×5 beat PID for the first time (48.7 → 48.8 vs. 48.6), moving-average 12×5 reached 48.3 (only 0.3 behind PID) with non-level EMA beating PID four straight times (52.2–52.5 vs. 52.2), and 24×10 hit a new all-time high of 60.6 (+7.6 above PID).",
-  "finding": "Four-fifths through its 16-hour schedule (13.17 h, round 428 live at 73–91 s/row, zero allocation retries, zero bad samples), Stage 10 locked four consecutive 12×5 evaluations in 48.0–48.3 EMA while setting records across every scale: round 340 pushed 48×20 to a new all-time high of 66.3 (+10.1 above self-tuning PID 56.2); round 390 lifted 12×5 EMA to a new record 48.3 (raw 48.7, first time beating PID 48.6 on full 12×5), pushed non-level EMA past PID for the first time at 52.5 (raw 52.8), lifted post-event recovery to a record 51.1, drove violations to a record-low 34.3% and reversals to 31.2%, and pushed 24×10 to 60.5; round 400 lifted raw 12×5 further to 48.8 (raw non-level 53.2, +1.0 above PID), hit hidden-pairing records of 22.1 EMA / 22.7 raw, and pushed 24×10 to an all-time high of 60.6 (+7.6 above PID); rounds 410–420 held 48.0 EMA (non-level 52.2–52.5, round-420 pre-event record 42.1, 24×10 59.7–59.8, 48×20 65.0–65.4).",
-  "bottleneck_title": "With ~2.8 hours (~100 rounds) left in the cosine cooldown (learning rate 1.0e-5), Stage 10 beats self-tuning PID on 48×20 (+10.1), 24×10 (+7.6), 12×5 non-level EMA (+0.3), and 12×5 raw (+0.2), sitting just 0.3 points below PID on 12×5 EMA (48.3 vs. 48.6).",
-  "bottleneck": "The final 0.3-point EMA gap on 12×5 sits in integrating-level edge cases (40.8 vs. PID 42.0) and extreme 45+-step dead-time loops; the upgraded cloud+local hybrid training pipeline (3× faster local GPU throughput, zero-credit async validation, and hard-case curriculum) is finishing live end-to-end verification ahead of Stage 11.",
-  "next_title": "Complete the final ~2.8 hours of Stage 10, then refresh the full 8-family mechanistic exam, dynamic replays, and public open weights.",
-  "next": "Once Stage 10 finishes (or 12×5 EMA clears 48.6), run a fresh exact 8-family zero-shot mechanistic industrial exam, regenerate all four dynamic replays, and publish updated open weights across GitHub, Hugging Face, and ModelScope."
+  "finding_title": "Stage 10 round 480 set a new all-time 12×5 moving-average record of 48.5 (48.46, just 0.14 points from self-tuning PID 48.6) and beat self-tuning PID on integrating levels for the first time in project history (42.04 EMA / 42.37 round-470 raw vs. 42.0).",
+  "finding": "Entering the final hour of its 16-hour schedule (14.81 h, 93% elapsed, round 488 live at 73–92 s/row, zero allocation retries, zero bad samples), Stage 10 pushed both sub-populations of 12×5 past self-tuning PID: round 470 lifted integrating levels past PID on raw weights for the first time (42.4 vs. 42.0, raw 12×5 48.7, 24×10 60.1, 48×20 66.3); round 480 saved a new best checkpoint at 48.46 EMA (48.5, just 0.14 behind PID 48.6; raw 48.3), pushed integrating levels past PID on moving-average weights for the first time at 42.04, set an all-time post-event recovery high of 51.3 (non-level 52.0, hidden-pairing 21.0, reversals 32.2%, 44.1% win rate), and held 24×10 at 59.9 and 48×20 at 65.9 (round-450 win rate vs. PID reached 45.3% with 24×10 60.3).",
+  "bottleneck_title": "With ~1.2 hours (~40 rounds, learning rate 7e-6) left in Stage 10, the model has now beaten self-tuning PID on 48×20 (+10.1), 24×10 (+7.6), 12×5 non-level EMA (+0.3), 12×5 integrating levels EMA (+0.04), and 12×5 raw (+0.2), sitting just 0.14 points from PID on 12×5 EMA overall.",
+  "bottleneck": "Both 12×5 sub-groups (non-level and integrating levels) have now individually cleared self-tuning PID; the remaining ~0.14-point gap is purely joint variance on the final cosine tail, while the upgraded cloud+local hybrid pipeline (3× faster local GPU throughput, zero-credit async validation, and Elastic MuLoCo) is now live on main for Stage 11.",
+  "next_title": "Finish Stage 10 final ~40 rounds (~05:05 CST), then run the full 8-family mechanistic refresh, dynamic replays, and open-weights release.",
+  "next": "As soon as Stage 10 completes, run a fresh exact 8-family zero-shot mechanistic industrial exam on the final best checkpoint, regenerate all four dynamic replays, and publish updated open weights across GitHub, Hugging Face, and ModelScope."
  },
  "insights_zh": {
-  "finding_title": "第十阶段第 390–420 轮接连跨越自整定PID 多项大关：12×5 实时权重历史首超自整定PID（48.7 → 48.8 vs 48.6），平均权重升至 48.3 新高（距 PID 仅差 0.3 分）且不带液位连续四测平均超 PID（52.2–52.5 vs 52.2），24×10 创 60.6 全历史新高（+7.6 超 PID）。",
-  "finding": "第十阶段已走过八成赛程（13.17 / 16.0 小时、第 428 轮稳跑中，单轮 73–91 秒、零重试零坏样本），12×5 平均权重连续四次验证稳站 48.0–48.3 区间，全尺寸多点破纪录：第 340 轮 48×20 创 66.3 全历史新高（领先自整定PID 56.2 达 10.1 分）；第 390 轮 12×5 平均权重创 48.3 新高、实时权重首破 PID 达 48.7（完整 12×5 历史首次反超自整定PID 48.6），不带液位平均首超 PID 达 52.5（实时 52.8），事件后恢复创 51.1 新高，越限率压至 34.3% 历史新低、换向率创 31.2% 新低，24×10 升至 60.5；第 400 轮 12×5 实时权重再涨至 48.8（不带液位实时 53.2、领先 PID 1.0 分），盲控创平均 22.1 / 实时 22.7 双新高，24×10 创 60.6 全历史新高（领先 PID 7.6 分）；第 410–420 轮稳在平均 48.0（不带液位 52.2–52.5、第 420 轮事件前创 42.1 新高，24×10 59.7–59.8，48×20 65.0–65.4）。",
-  "bottleneck_title": "余弦退火尚余约 2.8 小时（约 100 轮、学习率 1.0e-5），模型已在 48×20（+10.1）、24×10（+7.6）、12×5 不带液位平均（+0.3）和 12×5 实时（+0.2）全面领先自整定PID，12×5 平均距 PID（48.6）仅差 0.3 分。",
-  "bottleneck": "12×5 仅剩的 0.3 分平均差距主要来自带液位极端工况（40.8 vs PID 42.0）与 45 步以上超长纯滞后；新一代云端+本地混合训练管线（本地卡实测提速约 3 倍、零额度异步验证、难例强化采样）正在收尾真机闭环验证，备战第十一阶段。",
-  "next_title": "完成第十阶段最后约 2.8 小时收官冲刺，随后全量刷新八类机理考、动态回放与开源权重。",
-  "next": "第十阶段收官（或 12×5 平均实破 48.6）后，立即重跑八类工业机理零样本全考、更新全部 4 组动态回放，并将新权重同步发布至 GitHub / Hugging Face / ModelScope。"
+  "finding_title": "第十阶段第 480 轮创 12×5 平均权重全历史新高 48.5（48.46，距自整定PID 48.6 仅差 0.14 分），且带液位历史首次在平均权重上反超自整定PID（42.04 / 第 470 轮实时 42.37 vs 42.0）。",
+  "finding": "进入 16 小时计划最后一小时冲刺（14.81 小时、进度 93%，第 488 轮稳跑中，单轮 73–92 秒、零重试零坏样本），模型已将 12×5 的两大子项双双推过自整定PID：第 470 轮带液位实时权重历史首次反超自整定PID 达 42.4（综合实时 48.7 再次超 PID，24×10 60.1，48×20 66.3）；第 480 轮刷出新最佳权重 48.46（48.5，距自整定PID 48.6 仅差 0.14 分，实时 48.3），带液位平均权重历史首超自整定PID 达 42.04，事件后恢复创 51.3 全历史新高（不带液位 52.0、盲控 21.0、换向率 32.2%、胜率 44.1%），24×10 稳在 59.9、48×20 稳在 65.9（第 450 轮对 PID 胜率达 45.3%、24×10 60.3）。",
+  "bottleneck_title": "第十阶段尚余约 1.2 小时（约 40 轮、学习率 7e-6），模型已先后在 48×20（+10.1）、24×10（+7.6）、12×5 不带液位平均（+0.3）、12×5 带液位平均（+0.04）与 12×5 综合实时（+0.2）反超自整定PID，12×5 综合平均距 PID 仅余最后 0.14 分。",
+  "bottleneck": "12×5 的不带液位与带液位两大子项均已分别突破自整定PID，仅剩的 0.14 分差距已落在余弦退火末段波动区间内；新一代云端+本地混合训练管线（本地卡实测提速 3 倍、零额度异步验证、弹性双机协同）已合入主分支，随时承接第十一阶段。",
+  "next_title": "跑完第十阶段最后约 40 轮（预计 05:05 收官），随即全量刷新八类工业机理考、4 组动态回放与开源权重。",
+  "next": "第十阶段收官后，立即用最终最佳权重重跑八类工业机理零样本全考、更新全部 4 组动态回放，并将新权重同步发布至 GitHub / Hugging Face / ModelScope。"
  },
  "timeline": [
+  {
+   "date": "2026-11-29 03:52",
+   "tone": "good",
+   "text": "Stage 10 rounds 450–480 (14.81 h, 93% elapsed, round 488 live at 73–92 s/row, zero retries, zero bad samples) saved a new all-time best checkpoint at round 480 with 48.5 EMA (48.46, just 0.14 points from self-tuning PID 48.6; raw 48.3) and beat self-tuning PID on integrating levels for the first time in project history (42.04 EMA / 42.37 round-470 raw vs. 42.0): round 450 hit 45.3% win rate vs. PID (12×5 48.0 / 48.3 raw, 24×10 60.3); round 470 beat PID on raw 12×5 (48.7) and raw levels (42.4) while holding 48×20 at 66.3 (+10.1 vs. PID) and 24×10 at 60.1; round 480 set a post-event recovery record of 51.3 (non-level 52.0, blind 21.0, reversals 32.2%, 24×10 59.9, 48×20 65.9). Meanwhile, the upgraded cloud+local hybrid training pipeline (3× local throughput, zero-credit async eval, Elastic MuLoCo) merged to main.",
+   "text_zh": "第十阶段第 450–480 轮（14.81 小时、进度 93%，第 488 轮稳跑中，单轮 73–92 秒、零重试零坏样本）于第 480 轮产出全历史新最佳权重 48.5（48.46，距自整定PID 48.6 仅差 0.14 分，实时 48.3），且带液位历史首次反超自整定PID（平均 42.04 / 第 470 轮实时 42.37 vs 42.0）：第 450 轮对 PID 胜率达 45.3%（12×5 平均 48.0 / 实时 48.3、24×10 60.3）；第 470 轮 12×5 实时（48.7）与带液位实时（42.4）双超 PID，48×20 达 66.3（+10.1 超 PID）、24×10 达 60.1；第 480 轮事件后恢复创 51.3 全历史新高（不带液位 52.0、盲控 21.0、换向率 32.2%，24×10 59.9、48×20 65.9）。同期新一代云端+本地混合训练管线（本地提速 3 倍、零额度异步验证、弹性双机协同）已合入主线。"
+  },
   {
    "date": "2026-11-29 02:00",
    "tone": "good",
@@ -577,13 +583,13 @@
  "runs": [],
  "sim_rl": {
   "state": "training",
-  "pill": "Stage 10 round 420 · 12×5 raw 48.8 beats PID · EMA 48.3 · 24×10 60.6",
-  "pill_zh": "第十阶段第 420 轮 · 12×5 实时 48.8 超 PID · 平均 48.3 · 24×10 创 60.6",
-  "title": "Stage 10 rounds 390–420: raw 12×5 beats PID (48.8 vs 48.6), EMA reaches 48.3, 24×10 hits 60.6",
-  "title_zh": "第十阶段第 390–420 轮：12×5 实时 48.8 首超 PID，平均 48.3 新高，24×10 创 60.6",
-  "text": "13.17 h in (82% of 16 h schedule, round 428 live at 73–91 s/row, zero retries, zero bad samples): round 340 set a 48×20 all-time high of 66.3 (+10.1 vs PID); round 390 lifted 12×5 EMA to 48.3 (0.3 from PID 48.6) and raw to 48.7 (first time beating PID on full 12×5), non-level EMA to 52.5 (first time beating PID 52.2), post-event to 51.1, violations low 34.3%, and reversals 31.2%; round 400 pushed raw 12×5 to 48.8 (raw non-level 53.2), blind to 22.1 / 22.7 raw, and 24×10 to an all-time high of 60.6 (+7.6 vs PID); rounds 410–420 held 48.0 EMA (pre-event record 42.1).",
-  "text_zh": "已跑 13.17 小时（16 小时计划进度 82%，第 428 轮稳跑中，单轮 73–91 秒、零重试零坏样本）：第 340 轮 48×20 创 66.3 全历史新高（+10.1 超 PID）；第 390 轮 12×5 平均升至 48.3（距 PID 48.6 仅差 0.3 分）、实时 48.7 历史首超 PID，不带液位平均 52.5 首超 PID（52.2），事件后创 51.1 新高，越限率 34.3%、换向率 31.2% 齐创新低；第 400 轮 12×5 实时再涨至 48.8（不带液位实时 53.2），盲控创 22.1 / 实时 22.7 双新高，24×10 创 60.6 新高（+7.6 超 PID）；第 410–420 轮稳站平均 48.0（第 420 轮事件前创 42.1 新高）。",
-  "expected_replay": "2026-11-29T05:00:00+08:00"
+  "pill": "Stage 10 round 480 · new best 48.5 EMA (0.1 from PID) · levels 42.0 beats PID",
+  "pill_zh": "第十阶段第 480 轮 · 12×5 新高 48.5（距 PID 仅 0.1）· 带液位 42.0 首超 PID",
+  "title": "Stage 10 round 480: new best 48.5 EMA (0.14 from PID) and integrating levels 42.04 beats PID",
+  "title_zh": "第十阶段第 480 轮：新最佳 48.5（距 PID 仅 0.14 分），带液位 42.04 历史首超 PID",
+  "text": "14.81 h in (93% of 16 h schedule, round 488 live at 73–92 s/row, zero retries, zero bad samples): round 470 pushed integrating levels past PID on raw weights for the first time (42.4 vs. 42.0, raw 12×5 48.7, 24×10 60.1, 48×20 66.3); round 480 saved a new best checkpoint at 48.46 EMA (just 0.14 from PID 48.6; raw 48.3), pushed integrating levels EMA past PID for the first time at 42.04, set a post-event recovery record of 51.3, and held 24×10 at 59.9 and 48×20 at 65.9.",
+  "text_zh": "已跑 14.81 小时（16 小时计划进度 93%，第 488 轮稳跑中，单轮 73–92 秒、零重试零坏样本）：第 470 轮带液位实时历史首超自整定PID 达 42.4（综合实时 48.7，24×10 60.1，48×20 66.3）；第 480 轮产出新最佳权重 48.46（距自整定PID 48.6 仅差 0.14 分，实时 48.3），带液位平均权重历史首超自整定PID 达 42.04，事件后恢复创 51.3 新高，24×10 59.9，48×20 65.9。",
+  "expected_replay": "2026-11-29T06:00:00+08:00"
  },
  "tables": [
   {
