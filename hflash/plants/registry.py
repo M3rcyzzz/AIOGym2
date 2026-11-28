@@ -1,8 +1,8 @@
 """Unified registry of all 38 mechanistic process plants in hflash.
 
 Suites:
-  - `core_suite`    (24 MIT-clean families: 15 pool + 4 large + 5 held-out)
-  - `modern_suite`  (8 MIT-clean modern industrial families: 3 dev + 5 held-out)
+  - `core_suite`    (24 MIT-clean families: 15 dev pool + 9 permanent held-out [4 large + 5 classic])
+  - `modern_suite`  (8 MIT-clean modern industrial families: 3 dev + 5 permanent held-out)
   - `contrib_suite` (6 third-party attributed industrial benchmarks, opt-out via `include_contrib=False`)
 
 All metadata (`nx`, `nmv`, `ncv`, `has_trip`, `regime_tags`, `domain`, `license`, `heldout`) is stored

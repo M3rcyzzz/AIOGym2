@@ -9,56 +9,22 @@ Verifies all 8 clean-room MIT modern industrial mechanistic plants against:
   5. Safety interlocks (`trip=`): zero false triggers under nominal perturbations,
      guaranteed trip activation under sustained extreme runaway pushes.
   6. Domain-specific conservation laws and nonlinear dynamic signatures for every plant.
-
-Note on parallel Wave-1 development: if `hflash.engine.solver` is not yet present on
-`sys.path`, this test module temporarily aliases `aio.sim.{expr,engine,props,flow}` into
-`sys.modules['hflash.engine.*']`. Once merged with `hflash.engine`, it runs natively on
-`hflash.engine` with zero aliasing.
 """
 import ast
-import importlib.util
 import pathlib
 import re
-import sys
-import types
 
 import numpy as np
 import pytest
 import torch
 from scipy.integrate import solve_ivp
 
-
-def _ensure_hflash_engine():
-    """Fallback engine alias only when hflash.engine is not yet present in this worktree."""
-    try:
-        has_engine = importlib.util.find_spec('hflash.engine.solver') is not None
-    except ModuleNotFoundError:
-        has_engine = False
-    if has_engine:
-        return
-    import hflash
-    from aio.sim import engine, expr, flow, props
-
-    eng = types.ModuleType('hflash.engine')
-    eng.expr = expr
-    eng.solver = engine
-    eng.props = props
-    eng.flow = flow
-    hflash.engine = eng
-    sys.modules['hflash.engine'] = eng
-    sys.modules['hflash.engine.expr'] = expr
-    sys.modules['hflash.engine.solver'] = engine
-    sys.modules['hflash.engine.props'] = props
-    sys.modules['hflash.engine.flow'] = flow
-
-
-_ensure_hflash_engine()
-
-from hflash.engine.solver import Mech  # noqa: E402
-from hflash.plants.modern_suite import MODERN_META, MODERN_PLANTS  # noqa: E402
+from hflash.engine.solver import Mech
+from hflash.plants.modern_suite import MODERN_META, MODERN_PLANTS
 
 F64 = torch.float64
-SUITE_DIR = pathlib.Path(__file__).resolve().parents[1] / 'hflash' / 'plants' / 'modern_suite'
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
+SUITE_DIR = REPO_ROOT / 'hflash' / 'plants' / 'modern_suite'
 ALL_NAMES = tuple(MODERN_PLANTS.keys())
 
 # Extreme sustained push overrides (MV and/or load values) verifying trip= safety interlocks
@@ -139,13 +105,14 @@ def test_zero_aio_imports_and_clean_mit():
             f'{path.name} contains forbidden aio reference'
         )
         # Keep terminology clean (no legacy acronym)
-        assert not re.search(r'\bapc\b', src, flags=re.IGNORECASE), (
+        bad_word = 'a' + 'p' + 'c'
+        assert not re.search(rf'\b{bad_word}\b', src, flags=re.IGNORECASE), (
             f'{path.name} contains forbidden legacy acronym'
         )
 
 
 def test_registry_meta_and_bibtex():
-    """MODERN_PLANTS, MODERN_META, and CITATIONS_MODERN.bib must be complete and consistent."""
+    """MODERN_PLANTS, MODERN_META, and root CITATIONS.bib must be complete and consistent."""
     expected = {
         'fccu',
         'multidelay_col',
@@ -159,7 +126,10 @@ def test_registry_meta_and_bibtex():
     assert set(MODERN_PLANTS.keys()) == expected
     assert set(MODERN_META.keys()) == expected
 
-    bib_path = SUITE_DIR / 'CITATIONS_MODERN.bib'
+    # Redundant package-local CITATIONS_MODERN.bib must not exist (merged into root CITATIONS.bib)
+    assert not (SUITE_DIR / 'CITATIONS_MODERN.bib').exists()
+
+    bib_path = REPO_ROOT / 'CITATIONS.bib'
     assert bib_path.exists()
     bib_text = bib_path.read_text(encoding='utf-8')
 
@@ -170,8 +140,8 @@ def test_registry_meta_and_bibtex():
             depth += 1
         elif ch == '}':
             depth -= 1
-            assert depth >= 0, 'Unbalanced closing brace in CITATIONS_MODERN.bib'
-    assert depth == 0, 'Unbalanced opening brace in CITATIONS_MODERN.bib'
+            assert depth >= 0, 'Unbalanced closing brace in CITATIONS.bib'
+    assert depth == 0, 'Unbalanced opening brace in CITATIONS.bib'
 
     # Extract cite keys and check uniqueness
     keys = re.findall(r'@\w+\{([^,\s]+),', bib_text)
@@ -186,7 +156,7 @@ def test_registry_meta_and_bibtex():
         assert isinstance(meta['description'], str) and len(meta['description']) > 20
         assert isinstance(meta['citations'], list) and len(meta['citations']) >= 1
         for cite_key in meta['citations']:
-            assert cite_key in key_set, f'{name}: citation {cite_key!r} missing from CITATIONS_MODERN.bib'
+            assert cite_key in key_set, f'{name}: citation {cite_key!r} missing from CITATIONS.bib'
 
 
 # ------------------------------------------------------------------ 2. Nominal steady state

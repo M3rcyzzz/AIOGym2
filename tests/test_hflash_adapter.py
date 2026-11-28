@@ -58,6 +58,19 @@ def test_obs_to_aio_packet_normalized_and_physical_exact_match(dims_tag: str, ex
     assert obs_g["mv_pos"].grad is not None and float(obs_g["mv_pos"].grad.abs().sum()) > 0.0
 
 
+def test_obs_to_aio_packet_mechanistic_fccu_physical_vs_normalized_match():
+    """Verify obs_to_aio_packet maps true engineering physical Obs (~1011 K on fccu) identically to normalized Obs."""
+    b = hflash.build_mech(2, seed=107, plants=("fccu",), dims="compact", nseg=2, permute_slots=True)
+    st = hflash.reset(b)
+    st, _ = hflash.step(b, st, torch.zeros(2, b.nmv, dtype=b.dtype), 0)
+    obs_n = hflash.observe(b, st, 1, units="normalized")
+    obs_p = hflash.observe(b, st, 1, units="physical")
+    assert float(obs_p["cv_value"].max()) > 900.0  # true engineering Kelvin scale
+    pkt_n = obs_to_aio_packet(obs_n)
+    pkt_p = obs_to_aio_packet(obs_p)
+    assert torch.allclose(pkt_n, pkt_p, atol=1e-4, rtol=1e-4)
+
+
 def test_obs_to_aio_packet_masks_unknown_readings_in_physical_mode():
     b = hflash.build(2, seed=202, dims="12x5", family="standard_v2", permute_slots=False)
     fault = hflash.FaultSpec.from_single(batch_size=2, ncv=12, nmv=5, kind="bad", k0=0, dur=5, row_idx=0)

@@ -880,7 +880,9 @@ def optimum(
 
 def unremovable(p: Mapping[str, torch.Tensor], info: Mapping[str, torch.Tensor]) -> torch.Tensor:
     """Disturbance sensitivity remaining at a constrained steady point with saturated valves fixed."""
-    _, NMV, _, _, _, _ = sizes(p)
+    NCV, NMV, _, _, NDQ, _ = sizes(p)
+    if NDQ == 0:
+        return torch.zeros(p["mvm"].shape[0], NCV, 0, dtype=F, device=p["mvm"].device)
     mvm = p["mvm"] > 0
     un = info["un"]
     sat = ((un <= p["ulo"] + 1e-9) | (un >= p["uhi"] - 1e-9)) & mvm
@@ -943,7 +945,12 @@ def check_constrained_or_parked(
     ok = ok & ((G.abs() * both * fs_e[:, None, :]).amax((1, 2)) <= STICK_MAX + ON)
 
     info = dict(ue=ue, un=un, v=v, y=y, G=G)
-    drift = (unremovable(p, info).abs() * (p["integ"] > 0)[:, :, None]).amax((1, 2))
+    unrem = unremovable(p, info)
+    drift = (
+        (unrem.abs() * (p["integ"] > 0)[:, :, None]).amax((1, 2))
+        if unrem.shape[-1] > 0
+        else torch.zeros(p["mvm"].shape[0], dtype=F, device=p["mvm"].device)
+    )
     ok = ok & (drift <= LEVEL_DRIFT)
     zal = torch.where(near, (-inside).clamp_min(0.0) + 1.0, torch.zeros_like(y))
     return ok, info, torch.where(trk, y, tgt), zal

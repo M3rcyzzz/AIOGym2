@@ -706,8 +706,9 @@ def test_baseline_hierarchy_mimo_linear_and_mechanistic():
         "SIMC-PI": scale_lin.scorecard(res_pi.unit_losses, safe_pct=res_pi.safe_pct, in_spec_pct=res_pi.in_spec_pct, controller="simc_pi"),
         "Static-MPC": scale_lin.scorecard(res_static.unit_losses, safe_pct=res_static.safe_pct, in_spec_pct=res_static.in_spec_pct, controller="static_mpc"),
         "ExactLinearNow": scale_lin.scorecard(res_exact.unit_losses, safe_pct=res_exact.safe_pct, in_spec_pct=res_exact.in_spec_pct, controller="exact_linear_now", privileged=True),
-        "Oracle-Anchor": scale_lin.scorecard(refs_lin["oracle_losses"], safe_pct=refs_lin["oracle_safe_pct"], in_spec_pct=100.0, controller="oracle_anchor", privileged=True),
+        "Oracle-Anchor": scale_lin.scorecard(refs_lin["oracle_losses"], safe_pct=refs_lin["oracle_safe_pct"], in_spec_pct=refs_lin["oracle_in_spec_pct"], controller="oracle_anchor", privileged=True),
     }
+    assert 0.0 <= refs_lin["oracle_in_spec_pct"] <= 100.0
     assert math.isclose(cards_lin["Hold"]["aiogym_score"], 0.0, abs_tol=1e-4)
     assert math.isclose(cards_lin["Oracle-Anchor"]["aiogym_score"], 100.0, abs_tol=1e-4)
     assert cards_lin["Hold"]["aiogym_score"] < cards_lin["SIMC-PI"]["aiogym_score"] < cards_lin["Static-MPC"]["aiogym_score"] < cards_lin["Oracle-Anchor"]["aiogym_score"], (
@@ -741,7 +742,8 @@ def test_baseline_hierarchy_mimo_linear_and_mechanistic():
         s_h = sc_m.scorecard(r_h.unit_losses, safe_pct=r_h.safe_pct, in_spec_pct=r_h.in_spec_pct)["aiogym_score"]
         s_p = sc_m.scorecard(r_p.unit_losses, safe_pct=r_p.safe_pct, in_spec_pct=r_p.in_spec_pct)["aiogym_score"]
         s_s = sc_m.scorecard(r_s.unit_losses, safe_pct=r_s.safe_pct, in_spec_pct=r_s.in_spec_pct)["aiogym_score"]
-        s_o = sc_m.scorecard(refs_m["oracle_losses"], safe_pct=refs_m["oracle_safe_pct"], in_spec_pct=100.0, privileged=True)["aiogym_score"]
+        s_o = sc_m.scorecard(refs_m["oracle_losses"], safe_pct=refs_m["oracle_safe_pct"], in_spec_pct=refs_m["oracle_in_spec_pct"], privileged=True)["aiogym_score"]
+        assert 0.0 <= refs_m["oracle_in_spec_pct"] <= 100.0
         assert math.isclose(s_h, 0.0, abs_tol=1e-4)
         assert math.isclose(s_o, 100.0, abs_tol=1e-4)
         assert s_h < s_p < s_s < s_o, f"{pname} hierarchy violated: Hold={s_h:.2f}, PI={s_p:.2f}, Static={s_s:.2f}, Oracle={s_o:.2f}"
@@ -947,7 +949,7 @@ def test_fail_trip_nan_inf_capped_to_l_fail_500():
     assert math.isclose(float(jl[2]), (5 * 2.0 + 15 * L_FAIL) / 20.0, abs_tol=1e-9)
     assert math.isclose(float(jl[3]), L_FAIL, abs_tol=1e-9)
 
-    # Also verify step_huber_loss matches linear_kernel exact formula
+    # Also verify step_huber_loss matches linear_kernel exact per-row-averaged formula
     erc = torch.tensor([[1.0, 5.0]])
     viol = torch.tensor([[0.0, 2.0]])
     mv_m = torch.tensor([[0.5, -0.5]])
@@ -956,8 +958,30 @@ def test_fail_trip_nan_inf_capped_to_l_fail_500():
     ahi = torch.zeros_like(erc)
     rst = torch.zeros_like(erc)
     l_val = step_huber_loss(erc, viol, mv_m, cvw, alo, ahi, rst)
-    # track: 1*(1^2) + 2*(2*3*5 - 9) = 1 + 42 = 43; zone: 10*(4) = 40; move: 0.001*(0.5) = 0.0005
-    assert math.isclose(float(l_val[0]), 83.0005, rel_tol=1e-6)
+    # (track: 1*(1^2) + 2*(2*3*5 - 9) = 43; zone: 10*(4) = 40; move: 0.001*(0.5) = 0.0005) / 2 active rows
+    assert math.isclose(float(l_val[0]), 83.0005 / 2.0, rel_tol=1e-6)
+
+    # 48x20 with all 48 rows deviated by 4 bands (32 tracked + 16 zone) must stay well below L_FAIL=500.0
+    trk48 = torch.zeros(1, 48)
+    trk48[:, :32] = 1.0
+    zon48 = torch.zeros(1, 48)
+    zon48[:, 32:] = 1.0
+    erc48 = 4.0 * trk48
+    viol48 = 4.0 * zon48
+    l48 = step_huber_loss(
+        erc48,
+        viol48,
+        torch.zeros(1, 20),
+        trk48,
+        torch.zeros_like(erc48),
+        torch.zeros_like(erc48),
+        torch.zeros_like(erc48),
+        trk=trk48,
+        zon=zon48,
+    )
+    # huber(4, 3) = 15; (32*15 + 16*10*15) / 48 = 2880 / 48 = 60.0 << 500.0
+    assert math.isclose(float(l48[0]), 60.0, rel_tol=1e-6)
+    assert float(l48[0]) < L_FAIL / 5.0
 
     # Scorecard marks compliant=False whenever safe_pct < 100
     sc = FrozenScale.from_anchors([10.0, 10.0, 10.0, 10.0], [1.0, 1.0, 1.0, 1.0])
@@ -993,6 +1017,46 @@ def test_own_stay_cross_window_continuity():
     assert float((u_w1_first - u_w0_end).abs().max()) <= float(b0.c["slew"][0].max()) + 1e-4
     # Confirm u_w0_end moved meaningfully away from initial 0.5 so continuity test is non-trivial
     assert float((u_w0_end - 0.5).abs().max()) > 0.04
+
+
+def test_runner_restarts_tripped_unit_across_windows_and_notifies_ctl():
+    """Regression guard for P0-6: a trip (without fail) in Window 0 cleanly restarts at Window 1 and notifies ctl.restart."""
+    # Window 0: excstr with unit 0 pushed past thermal trip limit (420 K), unit 1 healthy at nominal
+    b0 = make_mech_plant_batch("excstr", n=2, nseg=1, sp_step=0.0, param_shift=0.0, seed=606101)
+    b1 = make_mech_plant_batch("excstr", n=2, nseg=1, sp_step=0.0, param_shift=0.0, seed=606102)
+    from hflash.plants.core_suite import CORE_PLANTS
+
+    t_idx = [i for i, s in enumerate(CORE_PLANTS["excstr"]().xs) if s["name"] == "T"][0]
+    b0.start["mx"] = b0.start["mx"].clone()
+    b0.start["mx"][0, t_idx] = 435.0  # Immediate trip on Window 0 step 0 (without numerical fail!)
+
+    restart_calls: list[list[bool]] = []
+
+    class _TrackingHold:
+        PRIVILEGED = False
+
+        def reset(self, spec):
+            pass
+
+        def resume(self, spec):
+            pass
+
+        def restart(self, mask: torch.Tensor):
+            restart_calls.append(mask.detach().cpu().tolist())
+
+        def act(self, obs):
+            return torch.zeros_like(obs["mv_pos"])
+
+    res = PublicRunner(calm=True).run([b0, b1], _TrackingHold(), steps=6)
+    assert res.tripped[0].tolist() == [True, False]
+    assert res.failed[0].tolist() == [False, False]
+    assert float(res.window_losses[0, 0]) == L_FAIL
+    assert res.restarted[1].tolist() == [True, False]
+    assert restart_calls == [[True, False]]
+    # Window 1 starts cleanly from safe nominal state for unit 0 (no leaked tripped flag!)
+    assert res.tripped[1].tolist() == [False, False]
+    assert res.failed[1].tolist() == [False, False]
+    assert float(res.window_losses[1, 0]) < L_FAIL
 
 
 # ==============================================================================
@@ -1091,6 +1155,17 @@ def test_suites_pack_cache_plugin_replay_and_cli(tmp_path: pathlib.Path):
     assert SUITES["unpaired-12x5"].ablation_of == "synth-12x5"
     assert SUITES["unpaired-12x5"].counts_in_overall is False
     assert "unpaired-12x5" not in leaderboard_suites()
+    # SuiteSpec.dims must match actual built dimensions (P1-2)
+    assert SUITES["synth-12x5"].dims == (12, 5, 2, 2)
+    assert SUITES["synth-24x10"].dims == (24, 10, 4, 4)
+    assert SUITES["synth-48x20"].dims == (48, 20, 8, 8)
+    assert SUITES["mech-dev"].dims == (12, 5, 2, 2)
+    assert SUITES["mech-heldout"].dims == (12, 5, 2, 2)
+    assert SUITES["mech-industrial"].dims == (48, 20, 8, 8)
+    from hflash.bench.suites import build_suite_batches
+
+    ind_b = build_suite_batches("mech-industrial", n_units=2, n_windows=1, seed=506_001)[0]
+    assert ind_b.dims[:4] == SUITES["mech-industrial"].dims
 
     # 2. Legacy H4 read-only compatibility reader
     h4_path = tmp_path / "legacy_h4.refs.json"

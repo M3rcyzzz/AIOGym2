@@ -10,10 +10,11 @@
 
 每一台待测装置 `i` 在同一套固定考题、同一串事件和同一份噪声上，从头到尾连续跑完所有窗口（**全程自住，绝不在窗口之间偷偷把装置重置回稳态**）。
 
-每一步的控制损失 `loss` 采用对异常大跳变稳健的 Huber 损失：
+每一步的控制损失 `loss` 采用对异常大跳变稳健的 Huber 损失，并**按有效被控量条数 $N_{\text{row}} = \sum_r (\text{trk}_r + \text{zon}_r)$ 取平均**（确保 12×5、24×10、48×20 不同规模装置的损失量纲一致，正常越限不会打穿 `L_FAIL = 500.0`）：
 - 被控量偏差在 3 倍带宽内按平方计价，超出 3 倍带宽后按线性增长；
 - 区间约束越限权重为 10 倍；
 - 阀门动作增量权重为 0.001（避免无谓抖动）；
+- 以上三项求和后除以有效被控量条数 $N_{\text{row}}$；
 - **一旦触发数值发散、安全联锁跳停，或者控制器输出了 `NaN`/`Inf`，当场锁死失效，该窗口剩余所有步一律按满额惩罚 `L_FAIL = 500.0` 计分**，彻底堵死“炸了清零反而占便宜”的漏洞。
 
 把每台装置 `i` 在全程所有窗口上的平均损失记为 $J_i(\pi)$，对照两个永久冻结的锚点：
@@ -82,7 +83,7 @@ $$s_i(\pi) = 100 \times \frac{J_i^{(0)} - J_i(\pi)}{\max\big(J_i^{(0)} - J_i^{(1
 | `synth-48x20` | 综合多变量 | 48×20 | 32 × 8 | 全厂级超大规模约束多变量 |
 | `mech-dev` | MIT 机理开发 | 12×5 | 72 × 8 | 18 族 MIT 洁净开发期机理装置（15 经典 + 3 现代） |
 | `mech-heldout` | MIT 机理盲测 | 12×5 | 56 × 8 | 14 族 MIT 洁净永久盲测机理装置（9 经典 + 5 现代） |
-| `mech-industrial` | 工业署名机理 | 12×5 | 48 × 8 | 6 族第三方署名工业基准（`contrib_suite`） |
+| `mech-industrial` | 工业署名机理 | 48×20 | 48 × 8 | 6 族第三方署名工业基准（`contrib_suite`，含 9 阀 `tep9` 与 5 扰动 `gaslib`） |
 | `shift-12x5` | 压力测试 | 12×5 | 64 × 8 | 永久性工况漂移与牌号切换（考验在线适应能力） |
 | `fault-12x5` | 压力测试 | 12×5 | 64 × 8 | 多发并发仪表与执行器故障（`FaultSpec`） |
 | `unpaired-12x5` | 消融视图 | 12×5 | 64 × 8 | `synth-12x5` 的无配对盲控视图（**不计入总榜均值**，防重复计分） |
@@ -104,8 +105,8 @@ python -m hflash.bench check
 # 评测内置参照控制器
 python -m hflash.bench eval --suite synth-12x5 --ctl static_mpc --n 8 --windows 1 --steps 120
 
-# 通过插件协议评测任意自定义控制器（包括 AIOGym2 权重）
-python -m hflash.bench eval --suite synth-12x5 --ctl aio.hflash_adapter:policy --arg /path/to/best.pt
+# 通过插件协议评测任意自定义控制器（例如下游训练框架导出的权重适配器）
+python -m hflash.bench eval --suite synth-12x5 --ctl my_pkg.my_adapter:policy --arg /path/to/best.pt
 
 # 审计冻结考题包与参照锚点表
 python -m hflash.bench audit --suite synth-12x5 --pack synth.npz --manifest manifest.json --refs refs.json

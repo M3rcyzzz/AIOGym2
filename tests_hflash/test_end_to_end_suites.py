@@ -131,8 +131,10 @@ def test_build_suite_batches_freeze_thaw_and_rollout_determinism(
         thawed_native, _ = hflash.thaw_pack(pack_native)
         assert "phys_map" in thawed_native[0].meta
         st_m = hflash.reset(thawed_native[0])
-        obs_p = observe_with_units(thawed_native[0], st_m, 0, units="physical")
+        obs_p = hflash.observe(thawed_native[0], st_m, 0, units="physical")
+        obs_alias = observe_with_units(thawed_native[0], st_m, 0, units="physical")
         assert torch.isfinite(obs_p["cv_value"]).all()
+        assert torch.equal(obs_p["cv_value"], obs_alias["cv_value"])
         res_native = runner.run(thawed_native, hflash.Hold(), steps=steps)
         assert torch.equal(res_orig.window_losses, res_native.window_losses)
 
@@ -234,11 +236,12 @@ def test_end_to_end_suites_runners_baselines_and_scorecards(
     oracle_card = scale.scorecard(
         refs["oracle_losses"],
         safe_pct=refs["oracle_safe_pct"],
-        in_spec_pct=100.0,
+        in_spec_pct=refs["oracle_in_spec_pct"],
         controller="oracle_anchor",
         privileged=True,
         official=True,
     )
+    assert 0.0 <= refs["oracle_in_spec_pct"] <= 100.0
     assert math.isclose(scorecards["hold"]["aiogym_score"], 0.0, abs_tol=1e-4)
     gaps = scale.hold_losses - scale.oracle_losses
     expected_oracle_score = float(np.mean(100.0 * gaps / np.maximum(gaps, scale.tau_floor)))

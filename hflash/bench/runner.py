@@ -49,12 +49,14 @@ class RolloutResult:
     unit_losses: torch.Tensor                # (B,) float64 multi-window mean loss in [0, 500]
     failed: torch.Tensor                     # (W, B) bool
     tripped: torch.Tensor                    # (W, B) bool
-    restarted: torch.Tensor                  # (W, B) bool (units restarted at rest from prior fail)
+    restarted: torch.Tensor                  # (W, B) bool (units restarted at rest from prior fail or trip)
     safe_pct: float                          # % of unit-windows with zero fail and zero trip
     in_spec_pct: float                       # % of active CV-steps inside allowed band/zone limits
     is_integrating: torch.Tensor             # (B,) bool
     pre_event_losses: Optional[torch.Tensor] = None   # (B,) float64
     post_event_losses: Optional[torch.Tensor] = None  # (B,) float64
+    unit_outside: Optional[torch.Tensor] = None       # (B,) float64 total outside active CV-steps
+    unit_active_cv_steps: Optional[torch.Tensor] = None  # (B,) float64 total active CV-steps
     final_state: Optional[SimState] = None
     trace: Optional[list[dict[str, Any]]] = None
     window_end_states: list[tuple[torch.Tensor, torch.Tensor]] = field(default_factory=list)
@@ -119,6 +121,8 @@ def _run_stay(
     # Pre / post process-change accumulators across windows
     n = batch_list[0].n
     dev = batch_list[0].device
+    unit_outside = torch.zeros(n, dtype=torch.float64, device=dev)
+    unit_active_cv_steps = torch.zeros(n, dtype=torch.float64, device=dev)
     pre_sum = torch.zeros(n, dtype=torch.float64, device=dev)
     pre_cnt = torch.zeros(n, dtype=torch.float64, device=dev)
     post_sum = torch.zeros(n, dtype=torch.float64, device=dev)
@@ -139,7 +143,7 @@ def _run_stay(
                     spec = batch.public_spec(units=units, unpaired=unpaired)
                     ctl.reset(spec)
             else:
-                restarted = st.fail.clone()
+                restarted = (st.fail | st.tripped).clone()
                 st = resume(batch, st, calm=calm)
                 if privileged:
                     if hasattr(ctl, "resume"):
@@ -191,6 +195,8 @@ def _run_stay(
                         active_rows_per_unit,
                         out.outside.sum(dim=-1).to(torch.float64),
                     )
+                    unit_outside = unit_outside + eff_out * on_f
+                    unit_active_cv_steps = unit_active_cv_steps + active_rows_per_unit * on_f
                     total_outside += float((eff_out * on_f).sum().item())
                     total_active_cv_steps += float((active_rows_per_unit * on_f).sum().item())
 
@@ -261,6 +267,8 @@ def _run_stay(
         is_integrating=is_integ,
         pre_event_losses=pre_losses,
         post_event_losses=post_losses,
+        unit_outside=unit_outside,
+        unit_active_cv_steps=unit_active_cv_steps,
         final_state=st,
         trace=trace_out,
         window_end_states=win_end_states,

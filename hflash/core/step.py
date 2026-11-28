@@ -89,10 +89,10 @@ def detach_state(state: SimState, mask: Optional[torch.Tensor] = None) -> SimSta
 def resume(batch: ProcessBatch, state: SimState, *, calm: bool = False) -> SimState:
     """Carry a previous window's ending state into a continuation `ProcessBatch`.
 
-    Detaches gradients and cleanly resets any episode that previously failed.
+    Detaches gradients and cleanly resets any episode that previously failed or tripped.
     """
     st = detach_state(state)
-    f = st.fail
+    f = st.fail | st.tripped
     if bool(f.any()):
         rest = reset(batch, calm=calm)
         merged = {}
@@ -105,24 +105,75 @@ def resume(batch: ProcessBatch, state: SimState, *, calm: bool = False) -> SimSt
     return st
 
 
+def _apply_phys_map_to_obs(obs: Obs, batch: ProcessBatch) -> Obs:
+    """Apply mechanistic `batch.meta['phys_map']` affine engineering units to a `physical` `Obs`."""
+    pm = batch.meta.get("phys_map")
+    if pm is None:
+        return obs
+    cv_off = pm["cv_offset"].to(device=batch.device, dtype=obs["cv_value"].dtype)
+    cv_sc = pm["cv_scale"].to(device=batch.device, dtype=obs["cv_value"].dtype)
+    mv_off = pm["mv_offset"].to(device=batch.device, dtype=obs["mv_pos"].dtype)
+    mv_sc = pm["mv_scale"].to(device=batch.device, dtype=obs["mv_pos"].dtype)
+    if batch.row_perm is not None:
+        rperm = batch.row_perm.to(device=batch.device, dtype=torch.long)
+        if rperm.ndim == 1:
+            cv_off = cv_off.index_select(1, rperm)
+            cv_sc = cv_sc.index_select(1, rperm)
+        else:
+            cv_off = torch.gather(cv_off, 1, rperm)
+            cv_sc = torch.gather(cv_sc, 1, rperm)
+    if batch.mv_perm is not None:
+        mperm = batch.mv_perm.to(device=batch.device, dtype=torch.long)
+        if mperm.ndim == 1:
+            mv_off = mv_off.index_select(1, mperm)
+            mv_sc = mv_sc.index_select(1, mperm)
+        else:
+            mv_off = torch.gather(mv_off, 1, mperm)
+            mv_sc = torch.gather(mv_sc, 1, mperm)
+
+    out = dict(obs)
+    cm = obs["cv_mask"]
+    known = obs["cv_known"] > 0
+    zero_c = torch.zeros_like(obs["cv_value"])
+    out["cv_value"] = torch.where(known, cv_off + obs["cv_value"] * cv_sc, zero_c) * cm
+    out["cv_prev"] = torch.where(known, cv_off + obs["cv_prev"] * cv_sc, zero_c) * cm
+    out["cv_target"] = (cv_off + obs["cv_target"] * cv_sc) * cm
+    out["cv_prev_target"] = (cv_off + obs["cv_prev_target"] * cv_sc) * cm
+    out["cv_lo"] = (cv_off + obs["cv_lo"] * cv_sc) * cm
+    out["cv_hi"] = (cv_off + obs["cv_hi"] * cv_sc) * cm
+    out["cv_band"] = (obs["cv_band"] * cv_sc) * cm
+
+    mm = obs["mv_mask"]
+    out["mv_pos"] = (mv_off + obs["mv_pos"] * mv_sc) * mm
+    out["mv_prev_pos"] = (mv_off + obs["mv_prev_pos"] * mv_sc) * mm
+    out["mv_lo"] = (mv_off + obs["mv_lo"] * mv_sc) * mm
+    out["mv_hi"] = (mv_off + obs["mv_hi"] * mv_sc) * mm
+    out["mv_slew"] = (obs["mv_slew"] * mv_sc) * mm
+    return out  # type: ignore[return-value]
+
+
 def observe(
     batch: ProcessBatch,
     state: SimState,
     k: int,
     units: Literal["normalized", "physical"] = "normalized",
     unpaired: bool = False,
+    *,
+    apply_phys_map: bool = True,
 ) -> Obs:
     """Construct the semantic public observation `Obs` at decision `k`.
 
-    Applies `batch.blind` (DV masking), `unpaired` (`pairing=0, gain_sign=0`), and
-    `batch.row_perm` / `batch.mv_perm` (CV/MV slot permutations) cleanly.
+    Applies `batch.blind` (DV masking), `unpaired` (`pairing=0, gain_sign=0`),
+    `batch.row_perm` / `batch.mv_perm` (CV/MV slot permutations), and when
+    `units == "physical"` and `apply_phys_map=True`, maps mechanistic batches
+    carrying `batch.meta["phys_map"]` into true engineering units.
     """
     c = batch.c
     t = batch.task(batch.seg_at(k), k)
     rowm = c["rowm"] * (1.0 - c["dvr"]) if batch.blind else c["rowm"]
     known = ((state.bad <= 0) & (~state.dropped)).to(state.y.dtype)
     age = torch.where(c["an_T"] > 0, state.age, torch.zeros_like(state.age))
-    return build_obs(
+    obs = build_obs(
         y=state.y,
         prev_y=state.prev_y,
         target=state.target,
@@ -151,6 +202,9 @@ def observe(
         row_perm=batch.row_perm,
         mv_perm=batch.mv_perm,
     )
+    if units == "physical" and apply_phys_map:
+        return _apply_phys_map_to_obs(obs, batch)
+    return obs
 
 
 def step(

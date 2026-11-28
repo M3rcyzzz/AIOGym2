@@ -116,7 +116,7 @@ class ExactLinearNow:
         """Roll out frozen causal plant with zero MV moves and zero future noise to get exact free response."""
         st = state.clone()
         zero_a = torch.zeros(fz.n, fz.nmv, dtype=fz.dtype, device=fz.device)
-        gcfg = GradConfig(mv_ste="none", stop_ste=False, guard_mode="fixed")
+        gcfg = GradConfig(mv_ste="none", stop_ste=False, guard_mode="static_guarded")
         ys = []
         for j in range(horizon):
             st, _ = step_pure(fz, st, zero_a, k + j, grad_cfg=gcfg, calm=True, unpermute=False)
@@ -262,6 +262,7 @@ class OracleNMPC:
         st = state0.clone()
         total = torch.zeros(fz.n, dtype=U.dtype, device=U.device)
         backoff_phys = self._backoff * c["bandf"]
+        n_row = (c["trk"] + c["zon"]).sum(dim=-1).clamp_min(1.0)
 
         for j in range(U.shape[0]):
             a = ((U[j] - st.u) / slew).clamp(-1.0, 1.0) * mvm
@@ -279,9 +280,9 @@ class OracleNMPC:
                     / c["bandf"].clamp_min(1e-12)
                     * c["zon"]
                 )
-                step_l = step_l + 2.0 * huber(v_margin, HUBER).sum(dim=-1)
+                step_l = step_l + 2.0 * huber(v_margin, HUBER).sum(dim=-1) / n_row
             # Penalize safety interlock trips identically to L_FAIL
-            step_l = torch.where(out.fail | out.trip, torch.full_like(step_l, L_FAIL), step_l)
+            step_l = torch.where(out.fail | out.trip | st.tripped, torch.full_like(step_l, L_FAIL), step_l)
             total = total + self._w[j] * step_l
         return total
 
@@ -334,7 +335,7 @@ class OracleNMPC:
     ) -> torch.Tensor:
         """Run K >= 3 trust-region + L-BFGS shooting steps on exact Huber loss."""
         assert self._eta is not None
-        gcfg = GradConfig(mv_ste="anti_windup", stop_ste=True, exact_jac_grad=False, guard_mode="fixed")
+        gcfg = GradConfig(mv_ste="anti_windup", stop_ste=True, exact_jac_grad=False, guard_mode="static_guarded")
         mvm = fz.c["mvm"]
 
         def eval_and_grad(V: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -398,7 +399,7 @@ class OracleNMPC:
             for g_scale in self.gains:
                 cands.append(torch.minimum(torch.maximum(u0 + g_scale * (U_lin - u0), ulo[None]), uhi[None]))
 
-            gcfg_eval = GradConfig(mv_ste="none", stop_ste=False, guard_mode="fixed")
+            gcfg_eval = GradConfig(mv_ste="none", stop_ste=False, guard_mode="static_guarded")
             cand_costs = torch.stack(
                 [self._rollout_huber_cost(fz, state, k, U_c, grad_cfg=gcfg_eval) for U_c in cands],
                 dim=0,
@@ -453,6 +454,26 @@ def compute_frozen_oracle_anchor(
     j_exact = res_exact.unit_losses.double()
     j_nmpc = res_nmpc.unit_losses.double()
     j_oracle = torch.minimum(j_exact, j_nmpc)
+    choose_nmpc = j_nmpc < j_exact  # (B,)
+
+    oracle_safe_wb = torch.where(
+        choose_nmpc[None, :],
+        (~res_nmpc.failed) & (~res_nmpc.tripped),
+        (~res_exact.failed) & (~res_exact.tripped),
+    )
+    oracle_safe_pct = 100.0 * float(oracle_safe_wb.to(torch.float64).mean().item())
+    if (
+        res_exact.unit_outside is not None
+        and res_nmpc.unit_outside is not None
+        and res_exact.unit_active_cv_steps is not None
+    ):
+        sel_outside = torch.where(choose_nmpc, res_nmpc.unit_outside, res_exact.unit_outside)
+        tot_active = float(res_exact.unit_active_cv_steps.sum().item())
+        oracle_in_spec_pct = (
+            100.0 * (1.0 - float(sel_outside.sum().item()) / max(tot_active, 1.0)) if tot_active > 0.0 else 100.0
+        )
+    else:
+        oracle_in_spec_pct = float(max(res_exact.in_spec_pct, res_nmpc.in_spec_pct))
 
     # Deterministic fingerprint of the anchor batch schedules
     h = hashlib.sha256()
@@ -474,9 +495,12 @@ def compute_frozen_oracle_anchor(
         "oracle_losses": [float(x) for x in j_oracle.tolist()],
         "exact_linear_now_losses": [float(x) for x in j_exact.tolist()],
         "oracle_nmpc_losses": [float(x) for x in j_nmpc.tolist()],
-        "oracle_safe_pct": float(min(res_exact.safe_pct, res_nmpc.safe_pct)),
+        "oracle_safe_pct": float(oracle_safe_pct),
+        "oracle_in_spec_pct": float(oracle_in_spec_pct),
         "exact_linear_now_safe_pct": float(res_exact.safe_pct),
+        "exact_linear_now_in_spec_pct": float(res_exact.in_spec_pct),
         "oracle_nmpc_safe_pct": float(res_nmpc.safe_pct),
+        "oracle_nmpc_in_spec_pct": float(res_nmpc.in_spec_pct),
     }
 
     if include_hold:
@@ -484,6 +508,7 @@ def compute_frozen_oracle_anchor(
         res_hold = pub_runner.run(batches, Hold(), steps=n_steps)
         refs["hold_losses"] = [float(x) for x in res_hold.unit_losses.double().tolist()]
         refs["hold_safe_pct"] = float(res_hold.safe_pct)
+        refs["hold_in_spec_pct"] = float(res_hold.in_spec_pct)
         refs["hold_failed"] = res_hold.failed.any(dim=0).cpu().tolist()
         refs["hold_tripped"] = res_hold.tripped.any(dim=0).cpu().tolist()
 

@@ -49,6 +49,17 @@ def test_standalone_export_wheel_and_isolated_conform(tmp_path: pathlib.Path):
     ):
         assert (export_dir / rel).exists(), f"Missing exported file: {rel}"
 
+    # Verify exported notices & citations have zero dead monorepo simulator paths and zero forbidden acronym
+    bad_word = "a" + "p" + "c"
+    for rel in ("THIRD_PARTY_NOTICES.md", "CITATIONS.bib", "docs/hflash.md", "docs/aiogym-bench.md", "README.md"):
+        txt = (export_dir / rel).read_text(encoding="utf-8")
+        assert re.search(bad_word, txt, re.IGNORECASE) is None, f"Forbidden acronym leaked into exported {rel}"
+        assert re.search(r"(?:^|[^A-Za-z0-9_])aio(?:/|\.)", txt, re.IGNORECASE) is None, (
+            f"Monorepo path/module leaked into exported {rel}"
+        )
+    assert "hflash/plants/contrib_suite/gaslib.py" in (export_dir / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
+    assert not (export_dir / "hflash" / "plants" / "modern_suite" / "CITATIONS_MODERN.bib").exists()
+
     # 2. Verify built wheel hygiene: zero `aio` files, includes engine JSONs, size < 500 KB
     wheels = sorted((export_dir / "dist").glob("hflash-*.whl"))
     assert len(wheels) == 1, f"Expected 1 hflash wheel, found {wheels}"
@@ -133,15 +144,21 @@ def test_citations_merged_without_duplicates_and_docs_clean():
     keys = re.findall(r"@\w+\{([^,\s]+)", bib_text)
     assert len(keys) == len(set(keys)), f"Duplicate BibTeX keys in CITATIONS.bib: {[k for k in keys if keys.count(k) > 1]}"
 
+    # Redundant package-local CITATIONS_MODERN.bib must stay removed (all keys live in root CITATIONS.bib)
     modern_bib = REPO_ROOT / "hflash" / "plants" / "modern_suite" / "CITATIONS_MODERN.bib"
-    if modern_bib.exists():
-        modern_keys = set(re.findall(r"@\w+\{([^,\s]+)", modern_bib.read_text(encoding="utf-8")))
-        missing = modern_keys - set(keys)
-        assert not missing, f"Modern suite citations missing from root CITATIONS.bib: {sorted(missing)}"
+    assert not modern_bib.exists(), "Redundant hflash/plants/modern_suite/CITATIONS_MODERN.bib should be removed"
 
-    # Strictly forbid legacy 3-letter acronym in hflash docs and standalone pyproject
+    # Every modern_suite citation key must resolve in root CITATIONS.bib
+    from hflash.plants.modern_suite import MODERN_META
+
+    key_set = set(keys)
+    for name, meta in MODERN_META.items():
+        for ck in meta["citations"]:
+            assert ck in key_set, f"Modern suite citation {name}:{ck!r} missing from root CITATIONS.bib"
+
+    # Strictly forbid legacy 3-letter acronym in hflash docs, THIRD_PARTY_NOTICES, and standalone pyproject
     bad_word = "a" + "p" + "c"
-    for rel in ("docs/aiogym-bench.md", "docs/hflash.md", "pyproject.hflash.toml"):
+    for rel in ("docs/aiogym-bench.md", "docs/hflash.md", "THIRD_PARTY_NOTICES.md", "pyproject.hflash.toml"):
         p = REPO_ROOT / rel
         if p.exists():
             txt = p.read_text(encoding="utf-8")

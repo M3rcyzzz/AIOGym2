@@ -49,7 +49,7 @@ POOL_CORE: dict[str, Callable[[], Plant]] = {
     "heater": _late("hflash.plants.core_suite.heater", "heater"),
 }
 
-# Large pool (4 MIT families)
+# Large-scale held-out subset (4 MIT families; part of the 9-family permanent held-out core set)
 LARGE_CORE: dict[str, Callable[[], Plant]] = {
     "bsm1": _late("hflash.plants.core_suite.bsm1", "bsm1"),
     "btcol": btcol,
@@ -57,19 +57,22 @@ LARGE_CORE: dict[str, Callable[[], Plant]] = {
     "debut": debut,
 }
 
-# Held-out pool (5 MIT families)
+# Permanent held-out core pool (9 MIT families: 4 large-scale + 5 classic held-out; exact match to MECH_HELDOUT_CORE_FAMILIES)
 HELDOUT_CORE: dict[str, Callable[[], Plant]] = {
-    q: _late("hflash.plants.core_suite.heldout", q) for q in ("boiler", "wo", "mma", "cryst", "boiler2")
+    **LARGE_CORE,
+    **{q: _late("hflash.plants.core_suite.heldout", q) for q in ("boiler", "wo", "mma", "cryst", "boiler2")},
 }
 
-# Complete 24-family MIT-clean registry
-CORE_PLANTS: dict[str, Callable[[], Plant]] = {**POOL_CORE, **LARGE_CORE, **HELDOUT_CORE}
+# Complete 24-family MIT-clean registry (15 dev pool + 9 permanent held-out)
+CORE_PLANTS: dict[str, Callable[[], Plant]] = {**POOL_CORE, **HELDOUT_CORE}
 
 CORE_META: dict[str, dict[str, object]] = {
     name: {
         "license": "MIT",
         "suite": "core_suite",
-        "tier": ("heldout" if name in HELDOUT_CORE else "large" if name in LARGE_CORE else "pool"),
+        "tier": ("heldout" if name in HELDOUT_CORE else "pool"),
+        "heldout": name in HELDOUT_CORE,
+        "large": name in LARGE_CORE,
         "has_interlock": name in ("excstr", "comp", "amm", "btcol", "meoh", "debut", "boiler", "boiler2"),
     }
     for name in CORE_PLANTS

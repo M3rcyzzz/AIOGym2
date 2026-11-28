@@ -592,17 +592,19 @@ def step_linear(
         erc = torch.where(rst, (yt - rref) / band, err)
         viol = ((zlo - yt).clamp_min(0.0) + (yt - zhi).clamp_min(0.0)) / band * c["zon"]
         mv_move = (u - u0) / sl_nom * mvm
-        track = (t["cvw"] * erc * erc).sum(dim=-1)
-        zone = 10.0 * (viol * viol).sum(dim=-1)
-        move = 0.001 * (mv_move * mv_move).sum(dim=-1)
+        n_row = (c["trk"] + c["zon"]).sum(dim=-1).clamp_min(1.0)
+        track = (t["cvw"] * erc * erc).sum(dim=-1) / n_row
+        zone = 10.0 * (viol * viol).sum(dim=-1) / n_row
+        move = 0.001 * (mv_move * mv_move).sum(dim=-1) / n_row
 
         raw_cost = track + zone + move
         huber_d = HUBER + torch.where(rst, torch.zeros_like(alo), torch.maximum(-alo, ahi))
-        raw_loss = (t["cvw"] * huber(erc, huber_d)).sum(dim=-1) + 10.0 * huber(viol).sum(dim=-1) + move
+        raw_loss = ((t["cvw"] * huber(erc, huber_d)).sum(dim=-1) + 10.0 * huber(viol).sum(dim=-1)) / n_row + move
 
         fail_pen = torch.full_like(raw_loss, L_FAIL)
-        loss = torch.where(fail, fail_pen, raw_loss)
-        cost = torch.where(fail, fail_pen, raw_cost)
+        stopped = fail | tripped
+        loss = torch.where(stopped, fail_pen, raw_loss)
+        cost = torch.where(stopped, fail_pen, raw_cost)
 
         # ---- state published for decision k + 1
         tn = batch.task(batch.seg_at(k + 1), k + 1)

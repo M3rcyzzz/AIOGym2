@@ -7,7 +7,7 @@ window is charged the hard cap `L_FAIL = 500.0`, yielding a strictly bounded per
 """
 from __future__ import annotations
 
-from typing import Union
+from typing import Optional, Union
 
 import torch
 
@@ -28,11 +28,17 @@ def step_huber_loss(
     ahi: torch.Tensor,
     rst: torch.Tensor,
     *,
+    trk: Optional[torch.Tensor] = None,
+    zon: Optional[torch.Tensor] = None,
+    n_row: Optional[Union[float, torch.Tensor]] = None,
     delta: float = HUBER_DELTA,
     zone_weight: float = ZONE_WEIGHT,
     move_weight: float = MOVE_WEIGHT,
 ) -> torch.Tensor:
     """Compute unified single-step Huber control loss matching `hflash.core.linear_kernel.step_linear`.
+
+    Averaged by active process rows `n_row = (trk + zon).sum(-1).clamp_min(1.0)` so loss scale
+    stays consistent across `12x5`, `24x10`, and `48x20` plants without saturating `L_FAIL = 500.0`.
 
     Args:
         erc: `(..., ncv)` costed tracking error in bands.
@@ -41,16 +47,27 @@ def step_huber_loss(
         cv_priority: `(..., ncv)` tracked CV weights.
         alo, ahi: `(..., ncv)` lower/upper scoring allowance in bands.
         rst: `(..., ncv)` bool or float mask (> 0 for resting rows).
+        trk: optional `(..., ncv)` tracked CV mask (0/1 or bool).
+        zon: optional `(..., ncv)` zone CV mask (0/1 or bool).
+        n_row: optional scalar or `(...,)` active process row count override.
 
     Returns:
-        `(...,)` per-episode single-step Huber control loss.
+        `(...,)` per-episode single-step average Huber control loss.
     """
     rst_bool = rst > 0
     huber_d = float(delta) + torch.where(rst_bool, torch.zeros_like(alo), torch.maximum(-alo, ahi))
     track_term = (cv_priority * huber(erc, huber_d)).sum(dim=-1)
     zone_term = float(zone_weight) * huber(viol, float(delta)).sum(dim=-1)
     move_term = float(move_weight) * (mv_move * mv_move).sum(dim=-1)
-    return track_term + zone_term + move_term
+    if n_row is not None:
+        denom = torch.as_tensor(n_row, dtype=track_term.dtype, device=track_term.device).clamp_min(1.0)
+    elif trk is not None or zon is not None:
+        t_m = trk.to(dtype=track_term.dtype, device=track_term.device) if trk is not None else torch.zeros_like(erc)
+        z_m = zon.to(dtype=track_term.dtype, device=track_term.device) if zon is not None else torch.zeros_like(erc)
+        denom = (t_m + z_m).sum(dim=-1).clamp_min(1.0)
+    else:
+        denom = ((cv_priority > 0) | (viol > 0)).to(track_term.dtype).sum(dim=-1).clamp_min(1.0)
+    return (track_term + zone_term + move_term) / denom
 
 
 def window_loss(

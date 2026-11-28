@@ -77,7 +77,7 @@ The held-out gas-network benchmark `gaslib` (`aio/sim/plants_gaslib.py`) and its
 1. **GasLib-24** — **CC BY 3.0**
    - Source: `https://gaslib.zib.de/` (Pfetsch et al., 2015; compressor station characteristic coefficients `STATIONS` from `GasLib-24-v1-20211130.cs`).
    - License: Creative Commons Attribution 3.0 Unported (`CC BY 3.0`).
-   - Modifications made in `aio/sim/plants_gaslib.py`: edge discretization at nominal length `NOM_LEN = 12000 m` for the `gaslib()` APC exam (and `NOM_MORGEN = 2400 m` for comparison), addition of valve loss formulation and APC MV/CV/limit definitions.
+   - Modifications made in `aio/sim/plants_gaslib.py` (and `hflash/plants/contrib_suite/gaslib.py`): edge discretization at nominal length `NOM_LEN = 12000 m` for the `gaslib()` process-control benchmark (and `NOM_MORGEN = 2400 m` for comparison), addition of valve loss formulation and multivariable MV/CV/limit definitions.
 2. **morgen** (v1.2) — **BSD-2-Clause**
    - Source: `https://github.com/gramian/morgen` (Himpe, Grundel & Benner, 2021).
    - License: BSD 2-Clause License (`BSD-2-Clause`).

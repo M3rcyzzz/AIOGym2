@@ -293,7 +293,7 @@ def physics_state_to_priv_features(
     linear-kernel batches and all 38 mechanistic plant families.
     """
     ps = hflash.physics_state(batch, state, k)
-    obs_pub = hflash.observe(batch, state, k, units="physical")
+    obs_pub = hflash.observe(batch, state, k, units="physical", apply_phys_map=False)
     obs = _unpermute_obs_to_canonical(
         obs_pub,
         getattr(batch, "row_perm", None),

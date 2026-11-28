@@ -12,9 +12,8 @@ from typing import Any, Callable, Literal, Optional, Sequence, Union
 import torch
 
 from hflash.core.physics_state import PhysicsState, extract_physics_state
-from hflash.core.step import detach_state, reset as core_reset, resume as core_resume, step as core_step
+from hflash.core.step import detach_state, observe as core_observe, reset as core_reset, resume as core_resume, step as core_step
 from hflash.core.types import GradConfig, ProcessBatch, SimState, StepOut
-from hflash.envs.single_env import observe_with_units
 from hflash.plants import mech_builder as MB
 from hflash.plants import prior as PR
 from hflash.protocol.obs import Obs
@@ -139,7 +138,7 @@ class DiffEnv:
         units: Optional[Literal["normalized", "physical"]] = None,
         unpaired: Optional[bool] = None,
     ) -> Obs:
-        return observe_with_units(
+        return core_observe(
             self.batch,
             state,
             k,

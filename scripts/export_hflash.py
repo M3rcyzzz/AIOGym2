@@ -139,28 +139,115 @@ jobs:
 """
 
 
-def _verify_export_hygiene(export_dir: Path) -> None:
-    """Verify exported `hflash/` has zero `aio` imports and zero forbidden acronyms."""
-    bad_word = "a" + "p" + "c"
-    for py_path in sorted((export_dir / "hflash").rglob("*.py")):
-        src = py_path.read_text(encoding="utf-8")
-        tree = ast.parse(src, filename=str(py_path))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.name == "aio" or alias.name.startswith("aio."):
-                        raise RuntimeError(f"Disallowed aio import in {py_path}: {alias.name}")
-            elif isinstance(node, ast.ImportFrom):
-                mod = node.module or ""
-                if mod == "aio" or mod.startswith("aio."):
-                    raise RuntimeError(f"Disallowed aio from-import in {py_path}: {mod}")
-        if re.search(bad_word, src, re.IGNORECASE):
-            raise RuntimeError(f"Disallowed legacy benchmark acronym in {py_path}")
+_STANDALONE_PATH_REPLACEMENTS: tuple[tuple[str, str], ...] = (
+    # Core & contrib plant module mappings (both raw Markdown and BibTeX-escaped underscores)
+    ("aio.sim.plants.PLANTS", "hflash.plants.core_suite.POOL_CORE"),
+    ("aio.sim.plants.LARGE", "hflash.plants.core_suite.LARGE_CORE"),
+    ("aio.sim.plants.HELDOUT", "hflash.plants.core_suite.HELDOUT_CORE"),
+    ("aio/sim/plants_bldg.py", "hflash/plants/core_suite/bldg.py"),
+    ("aio/sim/plants\\_bldg.py", "hflash/plants/core\\_suite/bldg.py"),
+    ("aio/sim/plants_comp.py", "hflash/plants/core_suite/comp.py"),
+    ("aio/sim/plants\\_comp.py", "hflash/plants/core\\_suite/comp.py"),
+    ("aio/sim/plants_rsr.py", "hflash/plants/core_suite/rsr.py"),
+    ("aio/sim/plants\\_rsr.py", "hflash/plants/core\\_suite/rsr.py"),
+    ("aio/sim/plants_amm.py", "hflash/plants/core_suite/amm.py"),
+    ("aio/sim/plants\\_amm.py", "hflash/plants/core\\_suite/amm.py"),
+    ("aio/sim/plants_htr.py", "hflash/plants/core_suite/heater.py"),
+    ("aio/sim/plants\\_htr.py", "hflash/plants/core\\_suite/heater.py"),
+    ("aio/sim/plants_bsm.py", "hflash/plants/core_suite/bsm1.py"),
+    ("aio/sim/plants\\_bsm.py", "hflash/plants/core\\_suite/bsm1.py"),
+    ("aio/sim/plants_heldout.py", "hflash/plants/core_suite/heldout.py"),
+    ("aio/sim/plants\\_heldout.py", "hflash/plants/core\\_suite/heldout.py"),
+    ("aio/sim/plants_tep.py", "hflash/plants/contrib_suite/tep.py"),
+    ("aio/sim/plants\\_tep.py", "hflash/plants/contrib\\_suite/tep.py"),
+    ("aio/sim/plants_vam.py", "hflash/plants/contrib_suite/vam.py"),
+    ("aio/sim/plants\\_vam.py", "hflash/plants/contrib\\_suite/vam.py"),
+    ("aio/sim/plants_gaslib.py", "hflash/plants/contrib_suite/gaslib.py"),
+    ("aio/sim/plants\\_gaslib.py", "hflash/plants/contrib\\_suite/gaslib.py"),
+    ("aio/sim/plants_refrig.py", "hflash/plants/contrib_suite/refrig.py"),
+    ("aio/sim/plants\\_refrig.py", "hflash/plants/contrib\\_suite/refrig.py"),
+    ("aio/sim/plants_badgwell.py", "hflash/plants/contrib_suite/badgwell.py"),
+    ("aio/sim/plants\\_badgwell.py", "hflash/plants/contrib\\_suite/badgwell.py"),
+    ("aio/sim/plants.py", "hflash/plants/core_suite/plants.py"),
+    ("aio/sim/plants*.py", "hflash/plants/"),
+    ("aio/sim/flow.py", "hflash/engine/flow.py"),
+    ("aio/sim/props.json", "hflash/engine/props.json"),
+    ("`aio/sim/plants_gaslib.py` (and `hflash/plants/contrib_suite/gaslib.py`)", "`hflash/plants/contrib_suite/gaslib.py`"),
+)
 
-    for doc_rel in ("docs/aiogym-bench.md", "docs/hflash.md", "README.md", "pyproject.toml"):
-        dp = export_dir / doc_rel
-        if dp.exists() and re.search(bad_word, dp.read_text(encoding="utf-8"), re.IGNORECASE):
+
+def _render_standalone_text(src_text: str) -> str:
+    """Rewrite monorepo `aio/sim/` paths into standalone `hflash/` paths and strip dead offline validation paths."""
+    txt = src_text
+    # Deduplicate paired notice path before generic rewrite
+    txt = txt.replace(
+        "`aio/sim/plants_gaslib.py` (and `hflash/plants/contrib_suite/gaslib.py`)",
+        "`hflash/plants/contrib_suite/gaslib.py`",
+    )
+    txt = txt.replace(
+        "All provenance, version, and license statements below are verified directly against the repository sources (`aio/sim/plants*.py`, `aio/sim/props_fit.py`, `aio/sim/validate/`, `data/`, `docs/validation.md`, and `docs/validation-data.md`).",
+        "All provenance, version, and license statements below are verified directly against the standalone `hflash` package sources (`hflash/plants/core_suite/`, `hflash/plants/modern_suite/`, `hflash/plants/contrib_suite/`, `hflash/engine/props.json`, and [CITATIONS.bib](CITATIONS.bib)).",
+    )
+    for old, new in _STANDALONE_PATH_REPLACEMENTS:
+        txt = txt.replace(old, new)
+    # Rewrite remaining offline-only monorepo validation/fitting paths so zero dead `aio/sim/` paths remain
+    txt = re.sub(r"python\s+-m\s+aio\.sim\.validate\.[A-Za-z0-9_.\s]+", "the upstream offline validation suite", txt)
+    txt = re.sub(r"aio/sim/validate/data/[A-Za-z0-9_\\.\-]+", "offline validation archive (not bundled in hflash)", txt)
+    txt = re.sub(r"aio/sim/validate/[A-Za-z0-9_\\.\-/]*", "offline validation scripts (not bundled in hflash)", txt)
+    txt = re.sub(r"aio/sim/props(?:\\)?_fit\.py", "offline property-fitting scripts (not bundled in hflash)", txt)
+    txt = re.sub(r"aio/sim/(?:lit|stats)\.py", "upstream diagnostic scripts (not bundled in hflash)", txt)
+    txt = re.sub(r"aio/sim/[A-Za-z0-9_\\.\-*/]*", "hflash/plants/", txt)
+    txt = re.sub(r"aio\.sim\.[A-Za-z0-9_.]+", "hflash.plants", txt)
+    return txt
+
+
+def _verify_export_hygiene(export_dir: Path) -> None:
+    """Verify exported standalone `Hflash` repo has zero `aio` imports/paths and zero forbidden acronyms."""
+    bad_word = "a" + "p" + "c"
+    bad_rx = re.compile(bad_word, re.IGNORECASE)
+    aio_path_rx = re.compile(r"(?:^|[^A-Za-z0-9_])aio(?:/sim|/hflash_adapter|\.sim|\.hflash_adapter)", re.IGNORECASE)
+
+    # 1. All Python files across hflash/, examples/hflash/, tests_hflash/
+    py_roots = (export_dir / "hflash", export_dir / "examples" / "hflash", export_dir / "tests_hflash")
+    for root in py_roots:
+        if not root.exists():
+            continue
+        for py_path in sorted(root.rglob("*.py")):
+            src = py_path.read_text(encoding="utf-8")
+            tree = ast.parse(src, filename=str(py_path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name == "aio" or alias.name.startswith("aio."):
+                            raise RuntimeError(f"Disallowed aio import in {py_path}: {alias.name}")
+                elif isinstance(node, ast.ImportFrom):
+                    mod = node.module or ""
+                    if mod == "aio" or mod.startswith("aio."):
+                        raise RuntimeError(f"Disallowed aio from-import in {py_path}: {mod}")
+            if aio_path_rx.search(src):
+                raise RuntimeError(f"Disallowed monorepo aio path reference in {py_path}")
+            if bad_rx.search(src):
+                raise RuntimeError(f"Disallowed legacy benchmark acronym in {py_path}")
+
+    # 2. All standalone docs, notices, citations, README, and pyproject.toml
+    text_files = [
+        export_dir / "README.md",
+        export_dir / "pyproject.toml",
+        export_dir / "THIRD_PARTY_NOTICES.md",
+        export_dir / "CITATIONS.bib",
+    ]
+    docs_dir = export_dir / "docs"
+    if docs_dir.exists():
+        text_files.extend(sorted(docs_dir.rglob("*.md")))
+    doc_aio_rx = re.compile(r"(?:^|[^A-Za-z0-9_])aio(?:/|\.)", re.IGNORECASE)
+    for dp in text_files:
+        if not dp.exists():
+            continue
+        txt = dp.read_text(encoding="utf-8")
+        if bad_rx.search(txt):
             raise RuntimeError(f"Disallowed legacy benchmark acronym in {dp}")
+        if doc_aio_rx.search(txt):
+            raise RuntimeError(f"Disallowed monorepo aio path/module reference in {dp}")
 
 
 def export_hflash(
@@ -192,8 +279,10 @@ def export_hflash(
             shutil.copy2(src_doc, docs_dest / doc_name)
 
     # 3. Legal, notices, citations, standalone pyproject.toml
-    for fname in ("LICENSE", "THIRD_PARTY_NOTICES.md", "CITATIONS.bib"):
-        shutil.copy2(repo_root / fname, dest / fname)
+    shutil.copy2(repo_root / "LICENSE", dest / "LICENSE")
+    for fname in ("THIRD_PARTY_NOTICES.md", "CITATIONS.bib"):
+        src_txt = (repo_root / fname).read_text(encoding="utf-8")
+        (dest / fname).write_text(_render_standalone_text(src_txt), encoding="utf-8")
     shutil.copy2(repo_root / "pyproject.hflash.toml", dest / "pyproject.toml")
 
     # 4. Standalone README, .gitignore, and GitHub Actions CI

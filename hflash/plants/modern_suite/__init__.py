@@ -11,7 +11,7 @@ Eight first-principles ODE plants targeting critical industrial dynamics regimes
   8. interacting_tanks — Nonlinear series-parallel 4-tank network (pump curves, supply sag, mass conservation)
 
 All plants compile cleanly into `hflash.engine.solver.Plant` tables with zero external
-proprietary code and verified open-literature citations in `CITATIONS_MODERN.bib`.
+proprietary code and verified open-literature citations in root `CITATIONS.bib`.
 """
 from hflash.plants.modern_suite.dc_chiller import dc_chiller
 from hflash.plants.modern_suite.fccu import fccu

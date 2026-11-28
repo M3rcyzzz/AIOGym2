@@ -15,10 +15,10 @@ import numpy as np
 import torch
 
 from hflash.core.physics_state import PhysicsState, extract_physics_state
-from hflash.core.step import detach_state, reset as core_reset, resume as core_resume, step as core_step
+from hflash.core.step import detach_state, observe, reset as core_reset, resume as core_resume, step as core_step
 from hflash.core.types import HORIZON, NSEG, GradConfig, ProcessBatch, SimState
 from hflash.envs._spaces import Box, VectorEnvBase, make_obs_dict_space
-from hflash.envs.single_env import observe_with_units, resolve_env_id
+from hflash.envs.single_env import resolve_env_id
 from hflash.envs.wrappers import flat_obs_dim, flatten_obs
 from hflash.plants import mech_builder as MB
 from hflash.plants import prior as PR
@@ -147,7 +147,7 @@ class VecEnv(VectorEnvBase):
 
     def _format_obs(self, k_obs: int) -> Any:
         assert self.batch is not None and self.state is not None
-        obs_t = observe_with_units(self.batch, self.state, k_obs, units=self.units, unpaired=self.unpaired)
+        obs_t = observe(self.batch, self.state, k_obs, units=self.units, unpaired=self.unpaired)
         if self.obs_mode == "flat":
             flat, _ = flatten_obs(obs_t, batched=True)
             return self._out(flat)

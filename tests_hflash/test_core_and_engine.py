@@ -311,8 +311,10 @@ def make_mech_batch(plant_name: str = "qtank", n: int = 2, dtype: torch.dtype = 
     x0 = x0.expand(n, -1).to(dtype).clone()
     p_seg = p0.expand(n, -1)[:, None, :].to(dtype).clone()
     nmv = sum(w["kind"] == "mv" for w in P_plant.ws)
+    nd = sum(w["kind"] == "load" and w.get("measured") for w in P_plant.ws)
+    nq = sum(w["kind"] == "load" and not w.get("measured") for w in P_plant.ws)
     ncv = P_plant.ny
-    batch = make_test_batch(n=n, ncv=ncv, nmv=nmv, nd=0, nq=0, nseg=1, dmax=8, dtype=dtype, u0_val=0.3)
+    batch = make_test_batch(n=n, ncv=ncv, nmv=nmv, nd=nd, nq=nq, nseg=1, dmax=8, dtype=dtype, u0_val=0.3)
     batch.c["mech"] = torch.ones(n, dtype=dtype)
     batch.c["mrow"] = batch.c["prc"].clone()
     batch.start["mx"] = x0.clone()
@@ -344,7 +346,7 @@ def make_mech_batch(plant_name: str = "qtank", n: int = 2, dtype: torch.dtype = 
 
 
 # ==============================================================================
-# 1. Hygiene, zero aio imports, zero apc terms, zero hard torch dep in protocol
+# 1. Hygiene, zero aio imports, zero forbidden terms, zero hard torch dep in protocol
 # ==============================================================================
 def test_zero_aio_imports_in_hflash():
     root = pathlib.Path("hflash")
@@ -363,11 +365,12 @@ def test_zero_aio_imports_in_hflash():
         assert not re.search(r"import_module\s*\(\s*['\"]aio", src), f"dynamic aio import in {path}"
 
 
-def test_zero_apc_terminology_in_hflash():
+def test_zero_forbidden_terminology_in_hflash():
     root = pathlib.Path("hflash")
+    bad_word = "a" + "p" + "c"
     for path in sorted(root.rglob("*.py")):
         src = path.read_text()
-        m = re.search(r"apc", src, re.IGNORECASE)
+        m = re.search(bad_word, src, re.IGNORECASE)
         assert m is None, f"forbidden terminology in {path}: {src[max(0, m.start() - 20) : m.end() + 20]!r}"
 
 
@@ -882,6 +885,68 @@ def test_process_batch_helpers_and_slot_permutation_step():
     assert st_res.fail.tolist() == [False, False]
     assert torch.allclose(st_res.u[0], batch.start["u"][0])
     assert torch.allclose(st_res.u[1], st1.u[1])
+
+    # resume ALSO resets tripped-only episode (fail=False, tripped=True) cleanly!
+    st_trip = st1.replace(fail=torch.tensor([False, False]), tripped=torch.tensor([True, False]))
+    st_res_t = resume(batch, st_trip, calm=True)
+    assert st_res_t.tripped.tolist() == [False, False]
+    assert st_res_t.fail.tolist() == [False, False]
+    assert torch.allclose(st_res_t.u[0], batch.start["u"][0])
+    assert torch.allclose(st_res_t.u[1], st1.u[1])
+
+
+def test_48x20_loss_row_averaging_and_trip_charges_lfail():
+    """Verify per-row Huber loss averaging keeps 48x20 well below L_FAIL and trip immediately charges L_FAIL."""
+    from hflash.bench.loss import step_huber_loss
+
+    # 1. 48x20 batch with all active rows deviated by 4 bands -> single-step loss must stay << L_FAIL (500.0)
+    b48 = make_test_batch(n=2, ncv=48, nmv=20, nd=4, nq=4, nseg=1, dead_val=0.0, dtype=torch.float64)
+    # Mark rows 20..43 as zone rows too (total 44 active process rows: 20 tracked + 24 zone)
+    b48.c["zon"][:, 20:44] = 1.0
+    b48.c["prc"] = (b48.c["trk"] + b48.c["zon"]).clamp_max(1.0)
+    b48.c["rowm"] = (b48.c["prc"] + b48.c["dvr"]).clamp_max(1.0)
+    # Shift target by 4 bands on tracked rows and set zone limits 4 bands away from y=0.5
+    t0 = b48.task(torch.zeros(2, dtype=torch.long))
+    t0_mod = {k: v.clone() for k, v in t0.items()}
+    t0_mod["tgt"] = t0["tgt"] + 4.0 * b48.c["bandf"] * b48.c["trk"]
+    t0_mod["rtgt"] = t0_mod["tgt"].clone()
+    t0_mod["hi"] = torch.where(b48.c["zon"] > 0, torch.full_like(t0["hi"], 0.30), t0["hi"])  # 4 bands below 0.5
+    b48.T[:, 0, :] = flatten_fields(t0_mod, tuple(b48.tlay.keys()))
+    st48 = reset(b48, calm=True)
+    # Force yt = 0.5 on active rows by resetting bias so steady-state v == 0.5 at u0
+    st48, out48 = step(b48, st48, torch.zeros(2, 20, dtype=torch.float64), k=0, calm=True)
+    assert not bool(out48.fail.any()) and not bool(out48.trip.any())
+    assert float(out48.loss.max()) < 200.0, f"48x20 4-band deviation saturated L_FAIL: {out48.loss.tolist()}"
+    # Exact parity with hflash.bench.loss.step_huber_loss
+    mv_m = torch.zeros(2, 20, dtype=torch.float64)
+    l_ref = step_huber_loss(
+        out48.erc,
+        out48.viol,
+        mv_m,
+        t0_mod["cvw"],
+        out48.alo,
+        out48.ahi,
+        b48.c["rst"],
+        trk=b48.c["trk"],
+        zon=b48.c["zon"],
+    )
+    assert torch.allclose(out48.loss, l_ref, atol=1e-10, rtol=1e-10)
+
+    # 2. Mechanistic safety interlock `trip` (with fail=False) immediately charges L_FAIL = 500.0 in out.loss!
+    mb = make_mech_batch("excstr", n=2, dtype=torch.float64)
+    st_m = reset(mb, calm=True)
+    # Push episode 0 reactor temperature state well past excstr trip limit (420 K) while keeping episode 1 nominal
+    P_ex = CORE_PLANTS["excstr"]()
+    t_idx = [i for i, s in enumerate(P_ex.xs) if s["name"] == "T"][0]
+    mx_push = st_m.mx.clone()
+    mx_push[0, t_idx] = 435.0
+    st_m = st_m.replace(mx=mx_push)
+    st_m1, out_m1 = step(mb, st_m, torch.zeros(2, mb.nmv, dtype=torch.float64), k=0, calm=True)
+    assert out_m1.trip.tolist() == [True, False]
+    assert out_m1.fail.tolist() == [False, False]
+    assert st_m1.tripped.tolist() == [True, False]
+    assert float(out_m1.loss[0]) == L_FAIL and float(out_m1.cost[0]) == L_FAIL
+    assert float(out_m1.loss[1]) < L_FAIL
 
 
 def test_fault_spec_all_six_kinds_and_compound():

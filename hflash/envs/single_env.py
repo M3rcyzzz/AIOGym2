@@ -137,43 +137,8 @@ def observe_with_units(
     units: Literal["normalized", "physical"] = "normalized",
     unpaired: bool = False,
 ) -> Obs:
-    """Observe `batch` in `normalized` or true engineering `physical` units (applying `phys_map` when present)."""
-    obs = observe(batch, state, k, units=units, unpaired=unpaired)
-    if units != "physical":
-        return obs
-    pm = batch.meta.get("phys_map")
-    if pm is None:
-        return obs
-    cv_off = pm["cv_offset"].to(device=batch.device, dtype=obs["cv_value"].dtype)
-    cv_sc = pm["cv_scale"].to(device=batch.device, dtype=obs["cv_value"].dtype)
-    mv_off = pm["mv_offset"].to(device=batch.device, dtype=obs["mv_pos"].dtype)
-    mv_sc = pm["mv_scale"].to(device=batch.device, dtype=obs["mv_pos"].dtype)
-    if batch.row_perm is not None:
-        cv_off = torch.gather(cv_off, 1, batch.row_perm)
-        cv_sc = torch.gather(cv_sc, 1, batch.row_perm)
-    if batch.mv_perm is not None:
-        mv_off = torch.gather(mv_off, 1, batch.mv_perm)
-        mv_sc = torch.gather(mv_sc, 1, batch.mv_perm)
-
-    out = dict(obs)
-    cm = obs["cv_mask"]
-    known = obs["cv_known"] > 0
-    zero_c = torch.zeros_like(obs["cv_value"])
-    out["cv_value"] = torch.where(known, cv_off + obs["cv_value"] * cv_sc, zero_c) * cm
-    out["cv_prev"] = torch.where(known, cv_off + obs["cv_prev"] * cv_sc, zero_c) * cm
-    out["cv_target"] = (cv_off + obs["cv_target"] * cv_sc) * cm
-    out["cv_prev_target"] = (cv_off + obs["cv_prev_target"] * cv_sc) * cm
-    out["cv_lo"] = (cv_off + obs["cv_lo"] * cv_sc) * cm
-    out["cv_hi"] = (cv_off + obs["cv_hi"] * cv_sc) * cm
-    out["cv_band"] = (obs["cv_band"] * cv_sc) * cm
-
-    mm = obs["mv_mask"]
-    out["mv_pos"] = (mv_off + obs["mv_pos"] * mv_sc) * mm
-    out["mv_prev_pos"] = (mv_off + obs["mv_prev_pos"] * mv_sc) * mm
-    out["mv_lo"] = (mv_off + obs["mv_lo"] * mv_sc) * mm
-    out["mv_hi"] = (mv_off + obs["mv_hi"] * mv_sc) * mm
-    out["mv_slew"] = (obs["mv_slew"] * mv_sc) * mm
-    return out  # type: ignore[return-value]
+    """Compatibility alias delegating directly to `hflash.core.step.observe`."""
+    return observe(batch, state, k, units=units, unpaired=unpaired)
 
 
 class SinglePlantEnv(EnvBase):
@@ -288,7 +253,7 @@ class SinglePlantEnv(EnvBase):
 
     def _format_obs(self, k_obs: int) -> Union[dict[str, np.ndarray], np.ndarray]:
         assert self.batch is not None and self.state is not None
-        obs_t = observe_with_units(self.batch, self.state, k_obs, units=self.units, unpaired=self.unpaired)
+        obs_t = observe(self.batch, self.state, k_obs, units=self.units, unpaired=self.unpaired)
         obs_np: dict[str, np.ndarray] = {}
         for key, val in obs_t.items():
             arr = val[0].detach().cpu().numpy().astype(np.float32, copy=False)

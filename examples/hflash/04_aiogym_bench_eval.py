@@ -49,7 +49,7 @@ def main() -> None:
     oracle_card = scale.scorecard(
         refs["oracle_losses"],
         safe_pct=refs["oracle_safe_pct"],
-        in_spec_pct=100.0,
+        in_spec_pct=refs["oracle_in_spec_pct"],
         controller="Oracle-Anchor",
         privileged=True,
         official=False,
