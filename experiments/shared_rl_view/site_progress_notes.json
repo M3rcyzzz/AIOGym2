@@ -1,26 +1,32 @@
 {
- "as_of": "2026-11-29T03:52:00+08:00",
+ "as_of": "2026-11-29T05:25:00+08:00",
  "status": {
-  "pill": "Stage 10 round 480 · new best 48.5 EMA (0.1 from PID) · levels 42.0 beats PID",
-  "pill_zh": "第十阶段第 480 轮 · 12×5 平均新高 48.5（距 PID 仅 0.1）· 带液位 42.0 首超 PID"
+  "pill": "Stage 10 complete · 12×5 48.7 beats PID · 8-family zero-shot 74.2 (+12.0 vs. PID)",
+  "pill_zh": "第十阶段收官 · 12×5 达 48.7 全项超 PID · 八族机理零样本 74.2（+12.0）"
  },
  "insights": {
-  "finding_title": "Stage 10 round 480 set a new all-time 12×5 moving-average record of 48.5 (48.46, just 0.14 points from self-tuning PID 48.6) and beat self-tuning PID on integrating levels for the first time in project history (42.04 EMA / 42.37 round-470 raw vs. 42.0).",
-  "finding": "Entering the final hour of its 16-hour schedule (14.81 h, 93% elapsed, round 488 live at 73–92 s/row, zero allocation retries, zero bad samples), Stage 10 pushed both sub-populations of 12×5 past self-tuning PID: round 470 lifted integrating levels past PID on raw weights for the first time (42.4 vs. 42.0, raw 12×5 48.7, 24×10 60.1, 48×20 66.3); round 480 saved a new best checkpoint at 48.46 EMA (48.5, just 0.14 behind PID 48.6; raw 48.3), pushed integrating levels past PID on moving-average weights for the first time at 42.04, set an all-time post-event recovery high of 51.3 (non-level 52.0, hidden-pairing 21.0, reversals 32.2%, 44.1% win rate), and held 24×10 at 59.9 and 48×20 at 65.9 (round-450 win rate vs. PID reached 45.3% with 24×10 60.3).",
-  "bottleneck_title": "With ~1.2 hours (~40 rounds, learning rate 7e-6) left in Stage 10, the model has now beaten self-tuning PID on 48×20 (+10.1), 24×10 (+7.6), 12×5 non-level EMA (+0.3), 12×5 integrating levels EMA (+0.04), and 12×5 raw (+0.2), sitting just 0.14 points from PID on 12×5 EMA overall.",
-  "bottleneck": "Both 12×5 sub-groups (non-level and integrating levels) have now individually cleared self-tuning PID; the remaining ~0.14-point gap is purely joint variance on the final cosine tail, while the upgraded cloud+local hybrid pipeline (3× faster local GPU throughput, zero-credit async validation, and Elastic MuLoCo) is now live on main for Stage 11.",
-  "next_title": "Finish Stage 10 final ~40 rounds (~05:05 CST), then run the full 8-family mechanistic refresh, dynamic replays, and open-weights release.",
-  "next": "As soon as Stage 10 completes, run a fresh exact 8-family zero-shot mechanistic industrial exam on the final best checkpoint, regenerate all four dynamic replays, and publish updated open weights across GitHub, Hugging Face, and ModelScope."
+  "finding_title": "Stage 10 completed its 16-hour run (531 rounds, 23.4M samples) and beat self-tuning PID across every plant size and sub-group on moving-average weights, while jumping to 74.2 (+12.0 above PID) on zero-shot 8-family mechanistic plants.",
+  "finding": "The final best checkpoint (round 510) scored 48.7 on unseen 12×5 plants (all three metrics above self-tuning PID: overall 48.71 vs. 48.56, integrating levels 42.30 vs. 41.99, non-level 52.23 vs. 52.17; 57% lower total episode cost than PID) while holding 59.4–60.6 on 24×10 (+6.4 to +7.6 vs. PID) and 65.5–66.3 on 48×20 (+9.3 to +10.1 vs. PID). Evaluated zero-shot on 8 unseen mechanistic industrial plant families (64 episodes, zero trips), round 510 surged to 74.2 (+12.0 above self-tuning PID 62.2), winning 6 of 8 families — beating PID on TEP for the first time (74.8 vs. 72.4) and beating static-model MPC on Distillation column A by +17.0 points (98.2 vs. 81.2).",
+  "bottleneck_title": "Zero-shot performance now cleanly beats self-tuning PID on both random linear/nonlinear batches and mechanistic plants; the remaining gap to static-model MPC (90.9) lies in tight high-gain nonlinear loops (Exothermic CSTR 50.1, Debutanizer 55.5) and extreme dead-time levels.",
+  "bottleneck": "On 12×5, hidden-pairing control reached a record 22.8 (5.9× Stage 8) and post-disturbance recovery hit 51.7, while Stage 10's zero-shot mechanistic average climbed +16.7 points since Stage 8 (57.5 → 63.5 → 74.2). Closing the remaining gap to static-model MPC calls for stronger nonlinear/stiff-loop coverage and Stage 11 on our upgraded cloud+local hybrid training pipeline.",
+  "next_title": "Stage 10 open weights, refreshed dynamic replays, and site results are live; ready to launch Stage 11 on the upgraded hybrid training pipeline.",
+  "next": "Round-510 weights are published across GitHub, Hugging Face, and ModelScope with all four dynamic replays updated (Typical 79.3, TEP 68.8, BSM1 95.4, Level −22.3). Next: kick off Stage 11 targeting the remaining gap to static-model MPC on tight nonlinear loops and long dead times."
  },
  "insights_zh": {
-  "finding_title": "第十阶段第 480 轮创 12×5 平均权重全历史新高 48.5（48.46，距自整定PID 48.6 仅差 0.14 分），且带液位历史首次在平均权重上反超自整定PID（42.04 / 第 470 轮实时 42.37 vs 42.0）。",
-  "finding": "进入 16 小时计划最后一小时冲刺（14.81 小时、进度 93%，第 488 轮稳跑中，单轮 73–92 秒、零重试零坏样本），模型已将 12×5 的两大子项双双推过自整定PID：第 470 轮带液位实时权重历史首次反超自整定PID 达 42.4（综合实时 48.7 再次超 PID，24×10 60.1，48×20 66.3）；第 480 轮刷出新最佳权重 48.46（48.5，距自整定PID 48.6 仅差 0.14 分，实时 48.3），带液位平均权重历史首超自整定PID 达 42.04，事件后恢复创 51.3 全历史新高（不带液位 52.0、盲控 21.0、换向率 32.2%、胜率 44.1%），24×10 稳在 59.9、48×20 稳在 65.9（第 450 轮对 PID 胜率达 45.3%、24×10 60.3）。",
-  "bottleneck_title": "第十阶段尚余约 1.2 小时（约 40 轮、学习率 7e-6），模型已先后在 48×20（+10.1）、24×10（+7.6）、12×5 不带液位平均（+0.3）、12×5 带液位平均（+0.04）与 12×5 综合实时（+0.2）反超自整定PID，12×5 综合平均距 PID 仅余最后 0.14 分。",
-  "bottleneck": "12×5 的不带液位与带液位两大子项均已分别突破自整定PID，仅剩的 0.14 分差距已落在余弦退火末段波动区间内；新一代云端+本地混合训练管线（本地卡实测提速 3 倍、零额度异步验证、弹性双机协同）已合入主分支，随时承接第十一阶段。",
-  "next_title": "跑完第十阶段最后约 40 轮（预计 05:05 收官），随即全量刷新八类工业机理考、4 组动态回放与开源权重。",
-  "next": "第十阶段收官后，立即用最终最佳权重重跑八类工业机理零样本全考、更新全部 4 组动态回放，并将新权重同步发布至 GitHub / Hugging Face / ModelScope。"
+  "finding_title": "第十阶段圆满完成 16 小时全周期训练（531 轮、2,340 万样本），平均权重在所有尺寸与子项上全面反超自整定PID，八类工业机理零样本均分跃升至 74.2（领先自整定PID 12.0 分）。",
+  "finding": "最终最佳权重（第 510 轮）在 256 台未见 12×5 装置上取得 48.7 分（合计 48.71 vs 48.56、带液位 42.30 vs 41.99、不带液位 52.23 vs 52.17 三项全超自整定PID，单回合总代价较 PID 降低 57%），大尺寸批 24×10 稳在 59.4–60.6（领先 PID 6.4–7.6 分）、48×20 稳在 65.5–66.3（领先 PID 9.3–10.1 分）。同份权重零样本直考 8 类从未训练过的经典工业机理装置（64 回合零跳停），平均分飙至 74.2（领先自整定PID 62.2 达 12.0 分），8 类中赢下 6 类：TEP 零样本历史首次反超自整定PID（74.8 vs 72.4），精馏塔 A 达 98.2 反超静态模型MPC（81.2）整整 17.0 分。",
+  "bottleneck_title": "模型已在通用未见批与工业机理零样本两大战场全面超越自整定PID，距静态模型MPC（90.9）的剩余差距集中在强非线性高增益回路（放热反应釜 50.1、脱丁烷塔 55.5）与极端长纯滞后液位。",
+  "bottleneck": "12×5 上不告知配对盲控最高冲至 22.8（第八阶段的 5.9 倍）、事件后恢复达 51.7；八类机理零样本均分自第八阶段以来累计暴涨 16.7 分（57.5 → 63.5 → 74.2）。下一步将在刚合入主线的新一代云端+本地混合训练管线上启动第十一阶段，直攻强非线性与极端滞后回路。",
+  "next_title": "第十阶段收官权重、4 组动态回放与全站成绩已同步发布，随时启动第十一阶段。",
+  "next": "第 510 轮最佳开源权重已同步推送至 GitHub、Hugging Face 与 ModelScope，全部 4 组动态回放同步刷新（一般装置 79.3、TEP 68.8、BSM1 95.4、带液位 −22.3）。下一步将基于新混合训练管线规划并启动第十一阶段，向静态模型MPC 发起冲刺。"
  },
  "timeline": [
+  {
+   "date": "2026-11-29 05:25",
+   "tone": "good",
+   "text": "Stage 10 completed its 16-hour schedule cleanly (531 rounds, 23.4M samples, zero retries, zero bad samples) and beat self-tuning PID across every size and sub-group: round 510 saved the final best checkpoint at 48.7 EMA on 12×5 (48.71 vs. PID 48.56; integrating levels record 42.30 vs. 41.99, non-level 52.23 vs. 52.17, post-event record 51.7, 24×10 59.4 [peak 60.6], 48×20 65.5 [peak 66.3]; round 520 set an all-time hidden-pairing record of 22.8; final round 531 closed at 48.7 with 57.3% lower episode cost than PID, 24×10 59.8 [levels record 62.5], and 48×20 66.0 [violations low 10.4%]). On the exact zero-shot 8-family mechanistic industrial exam (64 episodes, zero trips), round-510 weights surged to 74.2 (+12.0 above self-tuning PID 62.2, winning 6 of 8 families: Distillation column A 98.2 beating static-model MPC 81.2 by +17.0, BSM1 94.3, Quadruple tank 77.0, TEP 74.8 beating PID 72.4 for the first time, Building heating 74.7, pH 68.9, Debutanizer 55.5 [+11.0 vs. round 80], Exothermic CSTR 50.1). Refreshed all four dynamic replays (BSM1 95.4, Typical 79.3, TEP 68.8 [+20.7 vs. round 80], Level −22.3) and published updated open weights across GitHub, Hugging Face, and ModelScope.",
+   "text_zh": "第十阶段圆满完成 16 小时全周期训练（531 轮、2,340 万样本、零重试零坏样本），平均权重在全部尺寸与子项上全面反超自整定PID：第 510 轮产出最终最佳权重，12×5 综合平均达 48.7（48.71 vs PID 48.56），带液位 42.30（vs 41.99）与不带液位 52.23（vs 52.17）同步反超 PID、事件后恢复创 51.7 新高（24×10 59.4 [峰值 60.6]、48×20 65.5 [峰值 66.3]；第 520 轮盲控创 22.8 全历史新高；第 531 轮收官 48.7、总代价较 PID 低 57.3%，24×10 59.8 [带液位新高 62.5]，48×20 66.0 [越限率新低 10.4%]）。第 510 轮权重在八类经典工业机理零样本考试中（64 回合零跳停）平均分暴涨至 74.2（领先自整定PID 62.2 达 12.0 分、8 类赢下 6 类：精馏塔 A 98.2 超静态模型MPC 81.2 达 17.0 分、BSM1 94.3、四水箱 77.0、TEP 74.8 历史首次零样本击败 PID 72.4、建筑供暖 74.7、pH 68.9、脱丁烷塔 55.5 [较第 80 轮暴涨 11.0 分]、放热反应釜 50.1）。全部 4 组动态回放（BSM1 95.4、一般装置 79.3、TEP 68.8 [较第 80 轮涨 20.7 分]、带液位 −22.3）及 GitHub / Hugging Face / ModelScope 开源权重已全部同步更新。"
+  },
   {
    "date": "2026-11-29 03:52",
    "tone": "good",
@@ -582,22 +588,22 @@
  ],
  "runs": [],
  "sim_rl": {
-  "state": "training",
-  "pill": "Stage 10 round 480 · new best 48.5 EMA (0.1 from PID) · levels 42.0 beats PID",
-  "pill_zh": "第十阶段第 480 轮 · 12×5 新高 48.5（距 PID 仅 0.1）· 带液位 42.0 首超 PID",
-  "title": "Stage 10 round 480: new best 48.5 EMA (0.14 from PID) and integrating levels 42.04 beats PID",
-  "title_zh": "第十阶段第 480 轮：新最佳 48.5（距 PID 仅 0.14 分），带液位 42.04 历史首超 PID",
-  "text": "14.81 h in (93% of 16 h schedule, round 488 live at 73–92 s/row, zero retries, zero bad samples): round 470 pushed integrating levels past PID on raw weights for the first time (42.4 vs. 42.0, raw 12×5 48.7, 24×10 60.1, 48×20 66.3); round 480 saved a new best checkpoint at 48.46 EMA (just 0.14 from PID 48.6; raw 48.3), pushed integrating levels EMA past PID for the first time at 42.04, set a post-event recovery record of 51.3, and held 24×10 at 59.9 and 48×20 at 65.9.",
-  "text_zh": "已跑 14.81 小时（16 小时计划进度 93%，第 488 轮稳跑中，单轮 73–92 秒、零重试零坏样本）：第 470 轮带液位实时历史首超自整定PID 达 42.4（综合实时 48.7，24×10 60.1，48×20 66.3）；第 480 轮产出新最佳权重 48.46（距自整定PID 48.6 仅差 0.14 分，实时 48.3），带液位平均权重历史首超自整定PID 达 42.04，事件后恢复创 51.3 新高，24×10 59.9，48×20 65.9。",
-  "expected_replay": "2026-11-29T06:00:00+08:00"
+  "state": "paused",
+  "pill": "Stage 10 complete · 12×5 48.7 beats PID · 8-family zero-shot 74.2",
+  "pill_zh": "第十阶段已收官 · 12×5 48.7 超 PID · 八族机理零样本 74.2",
+  "title": "Stage 10 finished (531 rounds, 16.03 h): 12×5 48.7 beats self-tuning PID across all sub-groups; 8-family zero-shot hits 74.2",
+  "title_zh": "第十阶段已收官（531 轮、16.03 小时）：12×5 48.7 全项超自整定PID，八族机理零样本达 74.2",
+  "text": "Stage 10 completed its full 16-hour run cleanly (531 rounds, 23.4M samples, cloud GPU auto-stopped at 04:55 CST). Round-510 best weights beat self-tuning PID on every 12×5 metric (overall 48.7 vs. 48.6, levels 42.3 vs. 42.0, non-level 52.2 vs. 52.2), held 59.4–60.6 on 24×10 and 65.5–66.3 on 48×20, and scored 74.2 (+12.0 vs. PID, zero trips) zero-shot across 8 mechanistic plant families. Open weights and replays are live; ready to launch Stage 11.",
+  "text_zh": "第十阶段已完成全部 16 小时训练并自动释放云端 GPU（531 轮、2,340 万样本，04:55 正常收官）。第 510 轮最佳权重在 12×5 全部指标上反超自整定PID（合计 48.7 vs 48.6、带液位 42.3 vs 42.0、不带液位 52.2 vs 52.2），24×10 稳在 59.4–60.6、48×20 稳在 65.5–66.3，八类经典工业机理零样本平均分达 74.2（领先 PID 12.0 分、零跳停）。开源权重与回放均已发布，待命启动第十一阶段。",
+  "paused_since": "2026-11-29T04:55:00+08:00"
  },
  "tables": [
   {
    "chart": true,
-   "title": "Latest validation best (Stage 10, round 280) beside reference controllers",
-   "title_zh": "最新验证最佳成绩（第十阶段第 280 轮）与工程参照对比",
-   "note": "Evaluated on the same 256 unseen 12×5 plants when loop pairings are published (Stage 10 round 280 best 47.8 EMA / 48.0 raw — just 0.8 behind self-tuning PID 48.6; with levels 41.0 [round 270 hit 41.6 EMA / 41.9 raw], without levels 51.5 [round 320 hit 52.0 EMA / 52.3 raw, beating PID 52.2 on raw], post-event 50.6 at round 330, hidden-pairing 22.2 at round 320, violations low 35.1%, reversals low 31.6%, episode cost low 236.3k). On larger unseen batches, Stage 10 broke 60 on 24×10 at 60.2 (round 300, +7.2 above PID) and broke 66 on 48×20 at 66.2 (round 330, +10.0 above PID; non-level 82.5; self-tuning PID scores 53.0 and 56.2).",
-   "note_zh": "各控制器均在同一批 256 台未见 12×5 装置、告知常规配对条件下考核（第十阶段第 280 轮最佳合计平均 47.8 / 实时 48.0，距自整定PID 48.6 仅差 0.8 分；带液位 41.0 [第 270 轮平均 41.6 / 实时 41.9]、不带液位 51.5 [第 320 轮平均 52.0 / 实时 52.3 反超 PID 52.2]、第 330 轮事件后 50.6、第 320 轮盲控 22.2、越限率低至 35.1%、换向率低至 31.6%、总代价低至 23.63 万）。大尺寸未见批上，第十阶段 24×10 首破 60 达 60.2（第 300 轮，领先 PID 7.2 分），48×20 首破 66 达 66.2（第 330 轮，领先 PID 10.0 分；不带液位 82.5；自整定PID 为 53.0 与 56.2）。",
+   "title": "Final Stage 10 best (round 510) beside reference controllers",
+   "title_zh": "第十阶段最终最佳成绩（第 510 轮）与工程参照对比",
+   "note": "Evaluated on the same 256 unseen 12×5 plants when loop pairings are published (Stage 10 round 510 best beats self-tuning PID across all three metrics: overall 48.71 vs. 48.56, with levels 42.30 vs. 41.99, without levels 52.23 vs. 52.17; post-event record 51.7, hidden-pairing peak 22.8 at round 520, and 57.3% lower episode cost than PID at final round 531). On larger unseen batches, Stage 10 reached 60.6 on 24×10 (+7.6 above PID 53.0; final round 59.8 with levels record 62.5) and 66.3 on 48×20 (+10.1 above PID 56.2; final round 66.0 with violations low 10.4%).",
+   "note_zh": "各控制器均在同一批 256 台未见 12×5 装置、告知常规配对条件下考核（第十阶段第 510 轮最终最佳权重三项全面反超自整定PID：合计 48.71 vs 48.56、带液位 42.30 vs 41.99、不带液位 52.23 vs 52.17；事件后恢复创 51.7 新高、第 520 轮盲控达 22.8、收官第 531 轮单回合总代价较 PID 低 57.3%）。大尺寸未见批上，第十阶段 24×10 最高 60.6（领先自整定PID 53.0 达 7.6 分；收官 59.8 且带液位创 62.5 新高），48×20 最高 66.3（领先自整定PID 56.2 达 10.1 分；收官 66.0 且越限率创 10.4% 新低）。",
    "cols": [
     [
      "All",
@@ -615,12 +621,12 @@
    "rows": [
     {
      "key": "net",
-     "name": "Model (Stage 10, round 280)",
-     "name_zh": "模型（第十阶段第 280 轮）",
+     "name": "Model (Stage 10, round 510)",
+     "name_zh": "模型（第十阶段第 510 轮）",
      "v": [
-      "47.8",
-      "41.0",
-      "51.5"
+      "48.7",
+      "42.3",
+      "52.2"
      ]
     },
     {
@@ -650,8 +656,8 @@
    "dots": true,
    "title": "Zero-shot scores on mechanistic industrial plant families (never trained on mechanistic plants)",
    "title_zh": "经典机理装置零样本分族成绩（训练全程未见过机理装置）",
-   "note": "8 episodes per plant family (64 episodes total, zero trips); every controller runs the exact same plant, events, and noise. Eight-family average: Model (Stage 10 round 80) 70.5 [first time past 70, +6.2 over Stage 9 and +8.3 above self-tuning PID!], Self-tuning PID 62.2, Static-model MPC 90.9.",
-   "note_zh": "每类装置考 8 个回合（共 64 回合、零跳停），所有控制器面对完全相同的装置、事件与噪声。八族平均分：模型（第十阶段第 80 轮）70.5 [历史首破 70，较第九阶段暴涨 6.2 分、领先自整定PID 8.3 分]、自整定PID 62.2、静态模型MPC 90.9。",
+   "note": "8 episodes per plant family (64 episodes total, zero trips); every controller runs the exact same plant, events, and noise. Eight-family average: Model (Stage 10 round 510) 74.2 (+12.0 above self-tuning PID 62.2, winning 6 of 8 families — first win over PID on TEP at 74.8 vs. 72.4, and +17.0 above static-model MPC on Distillation column A at 98.2 vs. 81.2), Static-model MPC 90.9.",
+   "note_zh": "每类装置考 8 个回合（共 64 回合、零跳停），所有控制器面对完全相同的装置、事件与噪声。八族平均分：模型（第十阶段第 510 轮）74.2（领先自整定PID 62.2 达 12.0 分，8 类赢下 6 类：TEP 74.8 历史首次零样本击败 PID 72.4，精馏塔 A 98.2 反超静态模型MPC 81.2 达 17.0 分）、静态模型MPC 90.9。",
    "cols": [
     [
      "BSM1 wastewater",
@@ -689,17 +695,17 @@
    "rows": [
     {
      "key": "net",
-     "name": "Model (Stage 10 round 80, zero-shot)",
-     "name_zh": "模型（第十阶段第 80 轮，零样本）",
+     "name": "Model (Stage 10 round 510, zero-shot)",
+     "name_zh": "模型（第十阶段第 510 轮，零样本）",
      "v": [
-      "93.0",
-      "94.7",
-      "74.5",
-      "73.5",
-      "70.7",
-      "50.7",
-      "62.5",
-      "44.5"
+      "94.3",
+      "98.2",
+      "74.7",
+      "77.0",
+      "74.8",
+      "50.1",
+      "68.9",
+      "55.5"
      ]
     },
     {
@@ -844,14 +850,14 @@
   }
  ],
  "exam_note": {
-  "en": "Stage 10 round 80 surged to an all-time high of 47.0 on 12×5 (just 1.6 behind self-tuning PID 48.6) with integrating levels breaking 40 for the first time (40.0), non-level hitting 50.8, post-event 49.9, pre-event 40.2, and win rate vs. PID 46.5%; zero-shot 8-family mechanistic average (measured at round 30) already reached 69.8 (+7.6 above PID, zero trips across 64 episodes, Distillation column A 94.0 vs. static-model MPC 81.2) and is queued for a full refresh alongside dynamic replays and open weights on round-80+ weights.",
-  "zh": "第十阶段第 80 轮将 12×5 推至 47.0 全历史新高（距自整定PID 48.6 仅差 1.6 分），带液位历史首破 40（40.0）、不带液位 50.8、事件后 49.9、事件前 40.2、对 PID 胜率 46.5%；八族零样本机理平均分（测自第 30 轮）已达 69.8（领先 PID 7.6 分、64 回合零跳停、精馏塔 A 94.0 超静态模型MPC 81.2），即将基于第 80 轮以上权重全面刷新机理考试、动态回放与全平台开源权重。"
+  "en": "Stage 10 round-510 best weights beat self-tuning PID across every 12×5 metric (48.7 overall, 42.3 levels, 52.2 non-level) and surged to 74.2 (+12.0 above PID, zero trips across 64 episodes) on unseen mechanistic industrial plants, winning 6 of 8 families — including TEP (74.8 vs. 72.4) and Distillation column A (98.2 vs. static-model MPC 81.2). All four dynamic replays and public open weights reflect this exact round-510 checkpoint.",
+  "zh": "第十阶段第 510 轮最终最佳权重已在 12×5 全部指标上反超自整定PID（合计 48.7、带液位 42.3、不带液位 52.2），并在八类未见工业机理零样本考试中跃升至 74.2 分（领先自整定PID 12.0 分、64 回合零跳停），8 类赢下 6 类（TEP 74.8 首超 PID，精馏塔 A 98.2 反超静态模型MPC 81.2）。下方全部 4 组动态回放与全平台开源权重均基于此第 510 轮权重生成。"
  },
  "curve": {
   "title": "Validation score across cumulative training rounds (pure true-cost training, Stages 1–10)",
   "title_zh": "验证分随累计训练轮数的变化（纯真实代价端到端训练全程）",
-  "note": "All rounds are evaluated on the exact same 256-plant unseen 12×5 validation batch; rounds 1,314–1,534 are Stage 9 and rounds 1,544–1,864 are Stage 10 rounds 10–330 (climbing to 47.8 EMA / 48.0 raw overall, levels 41.6 EMA / 41.9 raw, non-level 52.0 EMA / 52.3 raw, hidden-pairing up to 22.2, 24×10 breaking 60 at 60.2, and 48×20 breaking 66 at 66.2). 24×10 and 48×20 use their own fixed unseen batches.",
-  "note_zh": "全部轮次均在同一批 256 台未见 12×5 装置上验证；第 1,314–1,534 轮为第九阶段，第 1,544–1,864 轮为第十阶段第 10–330 轮（已升至综合平均 47.8 / 实时 48.0、带液位 41.6 平均 / 41.9 实时、不带液位 52.0 平均 / 52.3 实时、盲控最高 22.2、24×10 首破 60 达 60.2、48×20 首破 66 达 66.2）。24×10 与 48×20 使用各自的固定未见验证批。",
+  "note": "All rounds are evaluated on the exact same 256-plant unseen 12×5 validation batch; rounds 1,314–1,534 are Stage 9 and rounds 1,544–2,065 are Stage 10 (rounds 10–531), climbing past self-tuning PID (48.6) at round 510 (overall 48.7, levels 42.3, non-level 52.2), with hidden-pairing peaking at 22.8, 24×10 peaking at 60.6, and 48×20 peaking at 66.3. 24×10 and 48×20 use their own fixed unseen batches.",
+  "note_zh": "全部轮次均在同一批 256 台未见 12×5 装置上验证；第 1,314–1,534 轮为第九阶段，第 1,544–2,065 轮为第十阶段全程（第 10–531 轮），于第 510 轮全面跨越自整定PID（48.6）参考线（合计 48.7、带液位 42.3、不带液位 52.2），盲控最高 22.8、24×10 最高 60.6、48×20 最高 66.3。24×10 与 48×20 使用各自的固定未见验证批。",
   "series": [
    {
     "key": "all",
@@ -3287,6 +3293,195 @@
     59.3,
     66.2,
     20.7
+   ],
+   [
+    1874,
+    47.2,
+    51.7,
+    39.0,
+    59.3,
+    66.3,
+    19.6
+   ],
+   [
+    1884,
+    46.9,
+    51.0,
+    39.4,
+    58.9,
+    66.0,
+    19.8
+   ],
+   [
+    1894,
+    47.2,
+    51.2,
+    39.9,
+    59.6,
+    65.8,
+    21.3
+   ],
+   [
+    1904,
+    47.7,
+    51.7,
+    40.3,
+    59.5,
+    65.5,
+    19.7
+   ],
+   [
+    1914,
+    47.5,
+    51.7,
+    39.8,
+    59.5,
+    66.0,
+    20.8
+   ],
+   [
+    1924,
+    48.3,
+    52.5,
+    40.8,
+    60.5,
+    65.8,
+    20.0
+   ],
+   [
+    1934,
+    48.2,
+    52.4,
+    40.6,
+    60.6,
+    65.7,
+    22.1
+   ],
+   [
+    1944,
+    48.0,
+    52.2,
+    40.2,
+    59.7,
+    65.0,
+    21.2
+   ],
+   [
+    1954,
+    48.0,
+    52.4,
+    40.0,
+    59.8,
+    65.4,
+    21.6
+   ],
+   [
+    1964,
+    47.8,
+    51.6,
+    40.9,
+    59.6,
+    65.9,
+    20.2
+   ],
+   [
+    1974,
+    47.7,
+    51.6,
+    40.6,
+    60.0,
+    65.7,
+    21.5
+   ],
+   [
+    1984,
+    48.0,
+    51.8,
+    41.2,
+    60.3,
+    65.8,
+    21.2
+   ],
+   [
+    1994,
+    47.9,
+    51.9,
+    40.6,
+    59.8,
+    66.0,
+    20.9
+   ],
+   [
+    2004,
+    48.0,
+    52.0,
+    40.9,
+    60.1,
+    66.3,
+    20.8
+   ],
+   [
+    2014,
+    48.5,
+    52.0,
+    42.0,
+    59.9,
+    65.9,
+    21.0
+   ],
+   [
+    2024,
+    48.6,
+    52.2,
+    42.1,
+    59.8,
+    66.0,
+    21.2
+   ],
+   [
+    2034,
+    48.5,
+    51.9,
+    42.2,
+    59.6,
+    65.3,
+    21.4
+   ],
+   [
+    2044,
+    48.7,
+    52.2,
+    42.3,
+    59.4,
+    65.5,
+    20.6
+   ],
+   [
+    2054,
+    48.3,
+    51.7,
+    42.1,
+    59.5,
+    65.7,
+    22.8
+   ],
+   [
+    2064,
+    48.4,
+    52.3,
+    41.2,
+    60.1,
+    66.0,
+    22.0
+   ],
+   [
+    2065,
+    48.7,
+    52.5,
+    41.7,
+    59.8,
+    66.0,
+    21.5
    ]
   ],
   "refs": [
