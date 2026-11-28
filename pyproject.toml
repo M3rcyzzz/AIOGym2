@@ -23,10 +23,11 @@ gym = ["gymnasium>=1.0"]
 validate = ["scipy", "CoolProp", "thermo", "openpyxl", "bsm2-python"]
 
 [tool.setuptools.packages.find]
-include = ["aio*"]
+include = ["aio*", "hflash*"]
 
 [tool.setuptools.package-data]
 aio = ["sim/*.json", "sim/bench_data/*/*"]
+hflash = ["engine/*.json"]
 
 # Keep offline validation reference trajectories out of wheel distributions
 # (top-level data/, including data/bsm1/*, is outside aio* and not packaged).

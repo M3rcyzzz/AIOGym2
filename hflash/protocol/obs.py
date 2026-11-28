@@ -1,0 +1,522 @@
+"""Typed public observation protocol for hflash (zero hard torch dependency).
+
+Replaces legacy fixed-width flat packets with a semantic dictionary `Obs` and a
+strongly-typed `PublicSpec`. Works transparently with both NumPy arrays and
+PyTorch tensors (without importing PyTorch unless a tensor is passed).
+
+Coordinate conventions:
+  units="normalized" (default, dimensionless, unit- and offset-invariant):
+    - CV quantities are centered at `target` and scaled by `scale` (`band` for
+      tracked CVs, half-range `(hi - lo) / 2` for zone/DV CVs):
+        cv_value       = (y - target) / scale          (0 when cv_known == 0)
+        cv_prev        = (prev_y - target) / scale     (0 when cv_known == 0)
+        cv_target      = 0
+        cv_prev_target = (prev_target - target) / scale
+        cv_lo          = (lo - target) / scale
+        cv_hi          = (hi - target) / scale
+        cv_band        = 1 * cv_mask
+        cv_age         = age (decision steps)
+    - MV quantities are affinely mapped to [-1, 1] over `[mv_lo, mv_hi]`:
+        mv_pos         = 2 * (u - u_lo) / span - 1
+        mv_prev_pos    = 2 * (prev_u - u_lo) / span - 1
+        mv_lo          = -1 * mv_mask
+        mv_hi          = +1 * mv_mask
+        mv_slew        = 2 * min(slew, span) / span
+  units="physical" (true engineering / shell units):
+    - CV and MV quantities retain their physical/engineering scales; unknown
+      measurements (`cv_known == 0`) still mask `cv_value` and `cv_prev` to 0
+      so unmeasured evidence never leaks. `cv_age` is reported in seconds
+      (`age * dt`).
+
+Slot permutation & unpaired masking:
+  - `apply_permutation(obs, row_perm, mv_perm)` reorders CV and MV axes and
+    jointly permutes `pairing` along `(-2, -1)` and `gain_sign` along `-1`.
+  - `unpermute_action(action, mv_perm)` maps a policy's action from the
+    permuted public MV order back to the plant's canonical MV order (preserving
+    autograd gradients for PyTorch tensors).
+  - `apply_unpaired(obs)` zeroes `pairing` and `gain_sign` for blind-pairing
+    evaluation and training.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Literal, Optional, Sequence, TypedDict, Union
+
+import numpy as np
+
+ArrayLike = Any
+
+OBS_KEYS: tuple[str, ...] = (
+    "cv_value",
+    "cv_prev",
+    "cv_target",
+    "cv_prev_target",
+    "cv_lo",
+    "cv_hi",
+    "cv_band",
+    "cv_mask",
+    "cv_is_tracked",
+    "cv_is_zone",
+    "cv_is_dv",
+    "cv_known",
+    "cv_age",
+    "cv_priority",
+    "mv_pos",
+    "mv_prev_pos",
+    "mv_lo",
+    "mv_hi",
+    "mv_slew",
+    "mv_mask",
+    "pairing",
+    "gain_sign",
+    "dt",
+)
+
+_CV_1D_KEYS: tuple[str, ...] = (
+    "cv_value",
+    "cv_prev",
+    "cv_target",
+    "cv_prev_target",
+    "cv_lo",
+    "cv_hi",
+    "cv_band",
+    "cv_mask",
+    "cv_is_tracked",
+    "cv_is_zone",
+    "cv_is_dv",
+    "cv_known",
+    "cv_age",
+    "cv_priority",
+)
+
+_MV_1D_KEYS: tuple[str, ...] = (
+    "mv_pos",
+    "mv_prev_pos",
+    "mv_lo",
+    "mv_hi",
+    "mv_slew",
+    "mv_mask",
+    "gain_sign",
+)
+
+
+class Obs(TypedDict):
+    """Semantic public observation dictionary (numpy arrays or torch tensors)."""
+
+    cv_value: ArrayLike
+    cv_prev: ArrayLike
+    cv_target: ArrayLike
+    cv_prev_target: ArrayLike
+    cv_lo: ArrayLike
+    cv_hi: ArrayLike
+    cv_band: ArrayLike
+    cv_mask: ArrayLike
+    cv_is_tracked: ArrayLike
+    cv_is_zone: ArrayLike
+    cv_is_dv: ArrayLike
+    cv_known: ArrayLike
+    cv_age: ArrayLike
+    cv_priority: ArrayLike
+    mv_pos: ArrayLike
+    mv_prev_pos: ArrayLike
+    mv_lo: ArrayLike
+    mv_hi: ArrayLike
+    mv_slew: ArrayLike
+    mv_mask: ArrayLike
+    pairing: ArrayLike
+    gain_sign: ArrayLike
+    dt: ArrayLike
+
+
+@dataclass(frozen=True)
+class PublicSpec:
+    """Strongly-typed metadata describing the public interface of an episode or batch."""
+
+    ncv: int
+    nmv: int
+    dt: float = 1.0
+    row_names: tuple[str, ...] = ()
+    mv_names: tuple[str, ...] = ()
+    units: Literal["normalized", "physical"] = "normalized"
+    paired: bool = True
+    permuted: bool = False
+    row_perm: Optional[tuple[int, ...]] = None
+    mv_perm: Optional[tuple[int, ...]] = None
+    cv_units: tuple[str, ...] = ()
+    mv_units: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.ncv < 1 or self.nmv < 1:
+            raise ValueError(f"ncv and nmv must be >= 1, got ({self.ncv}, {self.nmv})")
+        if self.units not in ("normalized", "physical"):
+            raise ValueError(f"units must be 'normalized' or 'physical', got {self.units!r}")
+        if not self.row_names:
+            object.__setattr__(self, "row_names", tuple(f"cv_{i}" for i in range(self.ncv)))
+        elif len(self.row_names) != self.ncv:
+            raise ValueError(f"len(row_names)={len(self.row_names)} != ncv={self.ncv}")
+        if not self.mv_names:
+            object.__setattr__(self, "mv_names", tuple(f"mv_{j}" for j in range(self.nmv)))
+        elif len(self.mv_names) != self.nmv:
+            raise ValueError(f"len(mv_names)={len(self.mv_names)} != nmv={self.nmv}")
+        if self.row_perm is not None:
+            if len(self.row_perm) != self.ncv or sorted(self.row_perm) != list(range(self.ncv)):
+                raise ValueError(f"row_perm must be a permutation of 0..{self.ncv - 1}")
+        if self.mv_perm is not None:
+            if len(self.mv_perm) != self.nmv or sorted(self.mv_perm) != list(range(self.nmv)):
+                raise ValueError(f"mv_perm must be a permutation of 0..{self.nmv - 1}")
+
+    def unpermute_action(self, action: ArrayLike) -> ArrayLike:
+        """Map an action from this spec's public MV order back to canonical MV order."""
+        if self.mv_perm is None:
+            return action
+        return unpermute_action(action, self.mv_perm)
+
+
+def make_spec(
+    ncv: int,
+    nmv: int,
+    dt: float = 1.0,
+    *,
+    row_names: Optional[Sequence[str]] = None,
+    mv_names: Optional[Sequence[str]] = None,
+    units: Literal["normalized", "physical"] = "normalized",
+    paired: bool = True,
+    row_perm: Optional[Sequence[int]] = None,
+    mv_perm: Optional[Sequence[int]] = None,
+    cv_units: Optional[Sequence[str]] = None,
+    mv_units: Optional[Sequence[str]] = None,
+) -> PublicSpec:
+    """Construct a validated PublicSpec, applying optional permutations to channel names."""
+    rnames = tuple(row_names) if row_names is not None else tuple(f"cv_{i}" for i in range(ncv))
+    mnames = tuple(mv_names) if mv_names is not None else tuple(f"mv_{j}" for j in range(nmv))
+    rperm = tuple(int(i) for i in row_perm) if row_perm is not None else None
+    mperm = tuple(int(j) for j in mv_perm) if mv_perm is not None else None
+    if rperm is not None:
+        rnames = tuple(rnames[i] for i in rperm)
+    if mperm is not None:
+        mnames = tuple(mnames[j] for j in mperm)
+    return PublicSpec(
+        ncv=ncv,
+        nmv=nmv,
+        dt=float(dt),
+        row_names=rnames,
+        mv_names=mnames,
+        units=units,
+        paired=bool(paired),
+        permuted=(rperm is not None or mperm is not None),
+        row_perm=rperm,
+        mv_perm=mperm,
+        cv_units=tuple(cv_units) if cv_units is not None else (),
+        mv_units=tuple(mv_units) if mv_units is not None else (),
+    )
+
+
+# ---------------------------------------------------------------- backend helpers (numpy / torch)
+def _is_torch(x: Any) -> bool:
+    return type(x).__module__.startswith("torch")
+
+
+def _zeros_like(x: ArrayLike) -> ArrayLike:
+    if _is_torch(x):
+        return x.new_zeros(x.shape)
+    return np.zeros_like(x)
+
+
+def _ones_like(x: ArrayLike) -> ArrayLike:
+    if _is_torch(x):
+        return x.new_ones(x.shape)
+    return np.ones_like(x)
+
+
+def _where(cond: ArrayLike, a: ArrayLike, b: ArrayLike) -> ArrayLike:
+    if _is_torch(cond) or _is_torch(a) or _is_torch(b):
+        import torch
+
+        return torch.where(cond, a, b)
+    return np.where(cond, a, b)
+
+
+def _minimum(a: ArrayLike, b: ArrayLike) -> ArrayLike:
+    if _is_torch(a) or _is_torch(b):
+        import torch
+
+        return torch.minimum(a, b)
+    return np.minimum(a, b)
+
+
+def _clamp_min(a: ArrayLike, lo: float) -> ArrayLike:
+    if _is_torch(a):
+        return a.clamp_min(lo)
+    return np.maximum(a, lo)
+
+
+def _sign(a: ArrayLike) -> ArrayLike:
+    if _is_torch(a):
+        return a.sign()
+    return np.sign(a)
+
+
+def _as_index(perm: Any, ref: ArrayLike) -> ArrayLike:
+    if _is_torch(ref):
+        import torch
+
+        return torch.as_tensor(perm, dtype=torch.long, device=ref.device)
+    return np.asarray(perm, dtype=np.int64)
+
+
+def _gather_last(x: ArrayLike, perm: ArrayLike) -> ArrayLike:
+    """Gather along the last axis using a 1D (K,) or batched (..., K) permutation."""
+    idx = _as_index(perm, x)
+    if _is_torch(x):
+        import torch
+
+        if idx.ndim == 1:
+            return x.index_select(-1, idx)
+        while idx.ndim < x.ndim:
+            idx = idx.unsqueeze(0)
+        idx = idx.expand(*x.shape[:-1], idx.shape[-1])
+        return torch.gather(x, -1, idx)
+    if idx.ndim == 1:
+        return np.take(x, idx, axis=-1)
+    idx = np.broadcast_to(idx, (*x.shape[:-1], idx.shape[-1]))
+    return np.take_along_axis(x, idx, axis=-1)
+
+
+def _gather_2d(mat: ArrayLike, row_perm: Optional[ArrayLike], mv_perm: Optional[ArrayLike]) -> ArrayLike:
+    """Permute the last two axes (..., ncv, nmv) of a pairing matrix."""
+    out = mat
+    if row_perm is not None:
+        ridx = _as_index(row_perm, out)
+        if _is_torch(out):
+            import torch
+
+            if ridx.ndim == 1:
+                out = out.index_select(-2, ridx)
+            else:
+                while ridx.ndim < out.ndim - 1:
+                    ridx = ridx.unsqueeze(0)
+                ridx = ridx.unsqueeze(-1).expand(*out.shape[:-2], ridx.shape[-1], out.shape[-1])
+                out = torch.gather(out, -2, ridx)
+        else:
+            if ridx.ndim == 1:
+                out = np.take(out, ridx, axis=-2)
+            else:
+                ridx = np.broadcast_to(ridx[..., None], (*out.shape[:-2], ridx.shape[-1], out.shape[-1]))
+                out = np.take_along_axis(out, ridx, axis=-2)
+    if mv_perm is not None:
+        midx = _as_index(mv_perm, out)
+        if _is_torch(out):
+            import torch
+
+            if midx.ndim == 1:
+                out = out.index_select(-1, midx)
+            else:
+                while midx.ndim < out.ndim - 1:
+                    midx = midx.unsqueeze(0)
+                midx = midx.unsqueeze(-2).expand(*out.shape[:-1], midx.shape[-1])
+                out = torch.gather(out, -1, midx)
+        else:
+            if midx.ndim == 1:
+                out = np.take(out, midx, axis=-1)
+            else:
+                midx = np.broadcast_to(midx[..., None, :], (*out.shape[:-1], midx.shape[-1]))
+                out = np.take_along_axis(out, midx, axis=-1)
+    return out
+
+
+def permute_action(action: ArrayLike, mv_perm: Optional[ArrayLike]) -> ArrayLike:
+    """Reorder a canonical plant-order action (..., nmv) into public permuted MV order."""
+    if mv_perm is None:
+        return action
+    return _gather_last(action, mv_perm)
+
+
+def unpermute_action(action: ArrayLike, mv_perm: Optional[ArrayLike]) -> ArrayLike:
+    """Map an action (..., nmv) from public permuted MV order back to canonical plant MV order.
+
+    Satisfies: unpermute_action(permute_action(a, p), p) == a.
+    Preserves autograd gradients when `action` is a PyTorch tensor.
+    """
+    if mv_perm is None:
+        return action
+    idx = _as_index(mv_perm, action)
+    if _is_torch(action):
+        import torch
+
+        if idx.ndim == 1:
+            inv = torch.empty_like(idx)
+            inv[idx] = torch.arange(idx.numel(), device=idx.device, dtype=idx.dtype)
+            return action.index_select(-1, inv)
+        while idx.ndim < action.ndim:
+            idx = idx.unsqueeze(0)
+        idx = idx.expand_as(action)
+        out = torch.zeros_like(action)
+        return out.scatter(-1, idx, action)
+    if idx.ndim == 1:
+        inv = np.empty_like(idx)
+        inv[idx] = np.arange(idx.size, dtype=idx.dtype)
+        return np.take(action, inv, axis=-1)
+    idx = np.broadcast_to(idx, action.shape)
+    out = np.empty_like(action)
+    np.put_along_axis(out, idx, action, axis=-1)
+    return out
+
+
+def apply_permutation(
+    obs: Obs,
+    row_perm: Optional[ArrayLike] = None,
+    mv_perm: Optional[ArrayLike] = None,
+) -> Obs:
+    """Return a new Obs with CV and MV slots permuted by `row_perm` and `mv_perm`."""
+    out: dict[str, Any] = dict(obs)
+    if row_perm is not None:
+        for k in _CV_1D_KEYS:
+            out[k] = _gather_last(out[k], row_perm)
+    if mv_perm is not None:
+        for k in _MV_1D_KEYS:
+            out[k] = _gather_last(out[k], mv_perm)
+    if row_perm is not None or mv_perm is not None:
+        out["pairing"] = _gather_2d(out["pairing"], row_perm, mv_perm)
+    return out  # type: ignore[return-value]
+
+
+def apply_unpaired(obs: Obs) -> Obs:
+    """Return a new Obs with `pairing` and `gain_sign` masked to zero."""
+    out: dict[str, Any] = dict(obs)
+    out["pairing"] = _zeros_like(out["pairing"])
+    out["gain_sign"] = _zeros_like(out["gain_sign"])
+    return out  # type: ignore[return-value]
+
+
+def build_obs(
+    *,
+    y: ArrayLike,
+    prev_y: ArrayLike,
+    target: ArrayLike,
+    prev_target: ArrayLike,
+    lo: ArrayLike,
+    hi: ArrayLike,
+    scale: ArrayLike,
+    cv_mask: ArrayLike,
+    cv_is_tracked: ArrayLike,
+    cv_is_zone: ArrayLike,
+    cv_is_dv: ArrayLike,
+    cv_known: ArrayLike,
+    cv_age: ArrayLike,
+    cv_priority: ArrayLike,
+    u: ArrayLike,
+    prev_u: ArrayLike,
+    u_lo: ArrayLike,
+    u_hi: ArrayLike,
+    slew: ArrayLike,
+    mv_mask: ArrayLike,
+    pairing: ArrayLike,
+    gain_sign: ArrayLike,
+    dt: ArrayLike,
+    units: Literal["normalized", "physical"] = "normalized",
+    unpaired: bool = False,
+    row_perm: Optional[ArrayLike] = None,
+    mv_perm: Optional[ArrayLike] = None,
+) -> Obs:
+    """Build a semantic `Obs` dict in either dimensionless ('normalized') or engineering ('physical') units.
+
+    Works identically for unbatched (1D/2D) or batched (..., ncv)/(..., nmv) NumPy arrays and PyTorch tensors.
+    """
+    if units not in ("normalized", "physical"):
+        raise ValueError(f"units must be 'normalized' or 'physical', got {units!r}")
+
+    if not _is_torch(y):
+        f = np.float32
+        y = np.asarray(y, dtype=f)
+        prev_y = np.asarray(prev_y, dtype=f)
+        target = np.asarray(target, dtype=f)
+        prev_target = np.asarray(prev_target, dtype=f)
+        lo = np.asarray(lo, dtype=f)
+        hi = np.asarray(hi, dtype=f)
+        scale = np.asarray(scale, dtype=f)
+        cv_mask = np.asarray(cv_mask, dtype=f)
+        cv_is_tracked = np.asarray(cv_is_tracked, dtype=f)
+        cv_is_zone = np.asarray(cv_is_zone, dtype=f)
+        cv_is_dv = np.asarray(cv_is_dv, dtype=f)
+        cv_known = np.asarray(cv_known, dtype=f)
+        cv_age = np.asarray(cv_age, dtype=f)
+        cv_priority = np.asarray(cv_priority, dtype=f)
+        u = np.asarray(u, dtype=f)
+        prev_u = np.asarray(prev_u, dtype=f)
+        u_lo = np.asarray(u_lo, dtype=f)
+        u_hi = np.asarray(u_hi, dtype=f)
+        slew = np.asarray(slew, dtype=f)
+        mv_mask = np.asarray(mv_mask, dtype=f)
+        pairing = np.asarray(pairing, dtype=f)
+        gain_sign = np.asarray(gain_sign, dtype=f)
+        dt = np.asarray(dt, dtype=f)
+
+    zero_cv = _zeros_like(y)
+    one_cv = _ones_like(y)
+    one_mv = _ones_like(u)
+    known_bool = cv_known > 0
+    safe_scale = _clamp_min(scale, 1e-12)
+    span = _clamp_min(u_hi - u_lo, 1e-9)
+    eff_slew = _minimum(slew, span)
+
+    if units == "normalized":
+        cv_value = _where(known_bool, (y - target) / safe_scale, zero_cv) * cv_mask
+        cv_prev = _where(known_bool, (prev_y - target) / safe_scale, zero_cv) * cv_mask
+        cv_target = zero_cv
+        cv_prev_target = ((prev_target - target) / safe_scale) * cv_mask
+        cv_lo = ((lo - target) / safe_scale) * cv_mask
+        cv_hi = ((hi - target) / safe_scale) * cv_mask
+        cv_band = one_cv * cv_mask
+        age_out = cv_age * cv_mask
+        mv_pos = (2.0 * (u - u_lo) / span - 1.0) * mv_mask
+        mv_prev_pos = (2.0 * (prev_u - u_lo) / span - 1.0) * mv_mask
+        mv_lo = (-one_mv) * mv_mask
+        mv_hi = one_mv * mv_mask
+        mv_slew = (2.0 * eff_slew / span) * mv_mask
+    else:
+        cv_value = _where(known_bool, y, zero_cv) * cv_mask
+        cv_prev = _where(known_bool, prev_y, zero_cv) * cv_mask
+        cv_target = target * cv_mask
+        cv_prev_target = prev_target * cv_mask
+        cv_lo = lo * cv_mask
+        cv_hi = hi * cv_mask
+        cv_band = scale * cv_mask
+        dt_b = dt[..., None] if getattr(dt, "ndim", 0) < y.ndim else dt
+        age_out = (cv_age * dt_b) * cv_mask
+        mv_pos = u * mv_mask
+        mv_prev_pos = prev_u * mv_mask
+        mv_lo = u_lo * mv_mask
+        mv_hi = u_hi * mv_mask
+        mv_slew = eff_slew * mv_mask
+
+    obs: Obs = {
+        "cv_value": cv_value,
+        "cv_prev": cv_prev,
+        "cv_target": cv_target,
+        "cv_prev_target": cv_prev_target,
+        "cv_lo": cv_lo,
+        "cv_hi": cv_hi,
+        "cv_band": cv_band,
+        "cv_mask": cv_mask,
+        "cv_is_tracked": cv_is_tracked * cv_mask,
+        "cv_is_zone": cv_is_zone * cv_mask,
+        "cv_is_dv": cv_is_dv * cv_mask,
+        "cv_known": _where(known_bool, one_cv, zero_cv) * cv_mask,
+        "cv_age": age_out,
+        "cv_priority": cv_priority * cv_mask,
+        "mv_pos": mv_pos,
+        "mv_prev_pos": mv_prev_pos,
+        "mv_lo": mv_lo,
+        "mv_hi": mv_hi,
+        "mv_slew": mv_slew,
+        "mv_mask": mv_mask,
+        "pairing": pairing * cv_mask[..., :, None] * mv_mask[..., None, :],
+        "gain_sign": _sign(gain_sign) * mv_mask,
+        "dt": dt,
+    }
+
+    if unpaired:
+        obs = apply_unpaired(obs)
+    if row_perm is not None or mv_perm is not None:
+        obs = apply_permutation(obs, row_perm=row_perm, mv_perm=mv_perm)
+    return obs

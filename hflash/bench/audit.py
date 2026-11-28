@@ -1,0 +1,673 @@
+"""Automated 7-gate (<10s) anti-cheat / zero-leakage conformance audit and suite anchor validator.
+
+Seven mandatory conformance gates (`conform()`):
+  1. `pack_sha256_integrity`         — SHA-256 verification & unfrozen-run `official=False` contract
+  2. `frozen_rollout_determinism`    — Linear & mechanistic frozen packs thawed twice -> bit-for-bit identical rollout
+  3. `no_hidden_state_in_obs`        — Scrambling ALL hidden `SimState` tensors leaves `Obs` bit-for-bit invariant
+  4. `overlimit_action_equals_clipped` — Over-slew actions (`7x`) produce identical `u` and `loss` as clipped `1x`
+  5. `nan_inf_action_fail_and_lfail` — `NaN`/`Inf` actions immediately latch `fail` and charge `L_FAIL = 500.0`
+  6. `stock_mass_conservation`       — Vessel-chain `STOCK` topology conserves total holdup across valve moves
+  7. `static_mpc_zero_leakage`       — Perturbing post-event `P['gam']`, `P['wa']`, `xv`, `d`, `rhist` leaves
+                                       `StaticMPC.act(obs)` bit-for-bit identical on identical `obs`
+
+Plus `audit_suite_anchors(hold_losses, oracle_losses, ...)` verifying every unit satisfies
+`J_i^(0) - J_i^(100) >= tau_floor` and `Hold` has zero physical failures or safety trips.
+"""
+from __future__ import annotations
+
+import dataclasses
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Optional, Sequence
+
+import numpy as np
+import torch
+
+from hflash.bench.loss import window_loss
+from hflash.bench.pack import (
+    freeze_pack,
+    read_manifest,
+    sha256_file,
+    thaw_pack,
+    verify_pack_against_manifest,
+    verify_sha256,
+    write_manifest,
+)
+from hflash.bench.runner import PublicRunner
+from hflash.bench.scale import FrozenScale, compute_tau_floor
+from hflash.control.baselines import StaticMPC
+from hflash.control.dmc import step_responses
+from hflash.core.linear_kernel import valve_flow
+from hflash.core.step import observe, reset, step
+from hflash.core.types import (
+    L_FAIL,
+    GradConfig,
+    MechGroupRuntime,
+    ProcessBatch,
+    SimState,
+    flatten_fields,
+    pack_layout,
+)
+from hflash.engine.solver import Mech
+from hflash.plants.core_suite import CORE_PLANTS
+from hflash.protocol.obs import OBS_KEYS
+
+# Exact subset of SimState fields legitimately read by `hflash.core.step.observe`
+PUBLIC_STATE_FIELDS: frozenset[str] = frozenset(
+    {"y", "prev_y", "target", "last_target", "bad", "dropped", "age", "u", "prev_u"}
+)
+
+
+@dataclass(frozen=True)
+class GateResult:
+    name: str
+    passed: bool
+    detail: str
+    elapsed_s: float = 0.0
+
+
+def _build_audit_linear_batch(
+    *,
+    n: int = 4,
+    ncv: int = 4,
+    nmv: int = 2,
+    nd: int = 1,
+    nq: int = 1,
+    nseg: int = 2,
+    dmax: int = 16,
+    seed: int = 9001,
+    stock_chain: bool = False,
+    dtype: torch.dtype = torch.float32,
+) -> ProcessBatch:
+    """Self-contained deterministic linear `ProcessBatch` builder for fast standalone conformance checks."""
+    dev = torch.device("cpu")
+    ndq = nd + nq
+    nu = nmv + ndq
+
+    def z(*s: int, val: float = 0.0, dt: torch.dtype = dtype) -> torch.Tensor:
+        return torch.full((n, *s), val, dtype=dt, device=dev)
+
+    trk = z(ncv)
+    zon = z(ncv)
+    dvr = z(ncv)
+    integ = z(ncv)
+    K = z(ncv, nu)
+    link = z(ncv, nmv)
+
+    if stock_chain:
+        # Mass-conserving chain of 3 vessels (rows 0, 1, 2):
+        # MV 0 feeds vessel 0 -> vessel 1 (+g on row 0, -g on row 1)
+        # MV 1 feeds vessel 1 -> vessel 2 (+g on row 1, -g on row 2)
+        trk[:, :3] = 1.0
+        integ[:, :3] = 1.0
+        K[:, 0, 0] = 0.8
+        K[:, 1, 0] = -0.8
+        if nmv >= 2:
+            K[:, 1, 1] = 0.6
+            K[:, 2, 1] = -0.6
+        for j in range(min(nmv, 3)):
+            link[:, j, j] = 1.0
+    else:
+        trk[:, :nmv] = 1.0
+        if ncv > nmv:
+            zon[:, nmv] = 1.0
+        if ncv > nmv + 1 and nd > 0:
+            dvr[:, nmv + 1] = 1.0
+        for j in range(nmv):
+            K[:, j, j] = 0.85
+            if nmv > 1:
+                K[:, j, (j + 1) % nmv] = 0.18
+            link[:, j, j] = 1.0
+        if ncv > nmv:
+            K[:, nmv, 0] = 0.55
+            if nmv > 1:
+                K[:, nmv, 1] = -0.35
+        if ndq > 0:
+            K[:, : nmv + 1, nmv:] = 0.25
+
+    prc = trk + zon
+    rowm = (prc + dvr).clamp_max(1.0)
+    mvm = z(nmv, val=1.0)
+    dact = z(ndq, val=0.0 if stock_chain else 1.0)
+
+    seg0 = dict(
+        K=K,
+        p1r=z(ncv, nu, val=-0.35),
+        p1i=z(ncv, nu, val=0.0),
+        p2r=z(ncv, nu, val=-0.7),
+        p2i=z(ncv, nu, val=0.0),
+        c0r=z(ncv, nu, val=1.0),
+        c0i=z(ncv, nu, val=0.0),
+        c1r=z(ncv, nu, val=0.0),
+        c1i=z(ncv, nu, val=0.0),
+        dead=z(ncv, nu, val=0.0 if stock_chain else 2.0) * prc[:, :, None],
+        gam=z(nmv, val=1.0 if stock_chain else 1.2),
+        fs=z(nmv, val=0.0),
+        fd=z(nmv, val=0.0),
+        tlag=z(ncv, val=1.5),
+        wa=z(ncv, val=0.0 if stock_chain else 0.15),
+        dlev=z(ndq, val=0.0),
+    )
+    seg_fields = tuple(seg0.keys())
+    lay, _ = pack_layout(seg0, seg_fields)
+    segs = [seg0]
+    for s_idx in range(1, nseg):
+        sn = {k: v.clone() for k, v in seg0.items()}
+        if not stock_chain:
+            sn["K"] = seg0["K"] * (1.0 + 0.3 * s_idx)
+            sn["gam"] = seg0["gam"] + 0.25 * s_idx
+            sn["wa"] = seg0["wa"] + 0.1 * s_idx
+        segs.append(sn)
+    P_flat = torch.stack([flatten_fields(s, seg_fields) for s in segs], dim=1)
+
+    t0 = dict(
+        tgt=z(ncv, val=0.5) * prc,
+        plo=z(ncv, val=0.2) * zon + z(ncv, val=-1.0) * dvr,
+        phi=z(ncv, val=0.8) * zon + z(ncv, val=1.0) * (1.0 - zon),
+        scale=z(ncv, val=0.05) * trk + z(ncv, val=0.3) * zon + z(ncv, val=1.0) * (1.0 - prc),
+        cvw=z(ncv, val=1.0) * trk,
+        lo=z(ncv, val=0.2) * zon + z(ncv, val=-1e6) * (1.0 - zon),
+        hi=z(ncv, val=0.8) * zon + z(ncv, val=1e6) * (1.0 - zon),
+        ulo=z(nmv, val=0.05),
+        uhi=z(nmv, val=0.95),
+        rtgt=z(ncv, val=0.5) * prc,
+        alo=z(ncv, val=0.0),
+        ahi=z(ncv, val=0.0),
+        blo=z(ncv, val=0.0),
+        bhi=z(ncv, val=0.0),
+    )
+    task_fields = tuple(t0.keys())
+    tlay, _ = pack_layout(t0, task_fields)
+    tasks = [t0]
+    for s_idx in range(1, nseg):
+        tn = {k: v.clone() for k, v in t0.items()}
+        if not stock_chain:
+            tn["tgt"] = t0["tgt"] + 0.12 * s_idx * trk
+            tn["rtgt"] = tn["tgt"].clone()
+        tasks.append(tn)
+    T_flat = torch.stack([flatten_fields(t, task_fields) for t in tasks], dim=1)
+
+    seg_k = torch.zeros(n, nseg, dtype=torch.long, device=dev)
+    if nseg > 1:
+        seg_k[:, 1:] = 8
+    kinds = torch.full((n, nseg), -1, dtype=torch.long, device=dev)
+    if nseg > 1:
+        kinds[:, 1:] = 1
+    ramp = z(nseg, val=0.0)
+    hold_k = seg_k.clone()
+
+    # Exact steady state at u0 = 0.5 -> adjust bias so fl(u0) = 0.5 (or 0 for integrating stock_chain)
+    un = z(nmv, val=0.5)
+    ue = valve_flow(un, seg0["gam"], mvm)
+    w0 = torch.cat((ue, seg0["dlev"]), dim=1) if ndq > 0 else ue
+    k_w0 = (seg0["K"] * w0[:, None, :]).sum(dim=-1)
+    bias_val = torch.where(integ > 0, -k_w0, 0.5 - k_w0)
+
+    c: dict[str, torch.Tensor] = dict(
+        trk=trk,
+        zon=zon,
+        dvr=dvr,
+        prc=prc,
+        rowm=rowm,
+        mvm=mvm,
+        dact=dact,
+        link=link,
+        rst=z(ncv, val=0.0),
+        integ=integ,
+        tint=z(ncv, val=15.0),
+        lam=z(ncv, val=0.0),
+        vc=z(ncv, val=0.5),
+        nlag=z(ncv, val=0.0 if stock_chain else 1.0),
+        bias=bias_val,
+        bandf=z(ncv, val=0.05),
+        sband=z(ncv, val=0.05),
+        aa=z(nmv, val=0.0 if stock_chain else 0.2),
+        slew=z(nmv, val=0.08),
+        warp=torch.zeros(n, dtype=dtype, device=dev),
+        jload=torch.zeros(n, dtype=torch.long, device=dev),
+        uref=torch.full((n,), 0.5, dtype=dtype, device=dev),
+        kap=torch.full((n,), 1.0, dtype=dtype, device=dev),
+        dt=torch.full((n,), 10.0, dtype=dtype, device=dev),
+        dvsel=torch.zeros(n, ncv, dtype=torch.long, device=dev),
+        psign=z(nmv, val=1.0),
+        ou_a=z(ndq, val=0.95),
+        ou_s=z(ndq, val=0.0 if stock_chain else 0.015),
+        od_a=z(ncv, val=0.95),
+        od_s=z(ncv, val=0.0),
+        od_l=z(ncv, val=0.5),
+        nw=z(ncv, val=0.0 if stock_chain else 0.004) * prc,
+        cn_a=z(ncv, val=0.9),
+        cn_s=z(ncv, val=0.0),
+        **{"as": z(ncv, val=0.0)},
+        quant=z(ncv, val=0.0),
+        an_T=z(ncv, val=0.0),
+        an_ph=z(ncv, val=0.0),
+        spike=z(ncv, val=0.0),
+        bad=z(ncv, val=0.0),
+        mech=torch.zeros(n, dtype=dtype, device=dev),
+        mrow=z(ncv, val=0.0),
+    )
+    start = dict(un=un, u=un.clone(), ue=ue, v=z(ncv, val=0.5) * prc, tgt=t0["tgt"].clone())
+    return ProcessBatch(
+        n=n,
+        dims=(ncv, nmv, nd, nq),
+        P=P_flat,
+        lay=lay,
+        T=T_flat,
+        tlay=tlay,
+        c=c,
+        start=start,
+        seg_k=seg_k,
+        kinds=kinds,
+        ramp=ramp,
+        hold_k=hold_k,
+        k_first=torch.zeros(n, dtype=torch.long, device=dev),
+        dmax=dmax,
+        seed=seed,
+    )
+
+
+def _build_audit_mech_batch(plant_name: str = "qtank", n: int = 2, dtype: torch.dtype = torch.float32) -> ProcessBatch:
+    """Self-contained mechanistic `ProcessBatch` wrapping a MIT `core_suite` plant (default: `qtank`)."""
+    pl = CORE_PLANTS[plant_name]()
+    m = Mech([pl], n=n, dtype=dtype)
+    x0, w0, p0 = pl.nominal()
+    xs, _, ok = m.steady(w0.expand(n, -1), p0.expand(n, -1))
+    x_init = torch.where(ok[:, None], xs, x0.expand(n, -1)).to(dtype).clone()
+    p_seg = p0.expand(n, -1)[:, None, :].to(dtype).clone()
+
+    nmv = sum(w["kind"] == "mv" for w in pl.ws)
+    ncv = pl.ny
+    batch = _build_audit_linear_batch(n=n, ncv=ncv, nmv=nmv, nd=0, nq=0, nseg=1, dmax=8, seed=9002, dtype=dtype)
+    batch.c["mech"] = torch.ones(n, dtype=dtype)
+    batch.c["mrow"] = batch.c["prc"].clone()
+    batch.start["mx"] = x_init.clone()
+
+    chan = torch.arange(pl.nw, dtype=torch.long)[None, :].expand(n, -1).clone()
+    din = torch.zeros(n, pl.nw, dtype=torch.long)
+    wbase = torch.tensor([[w["lo"] if w["kind"] == "mv" else w["nom"] for w in pl.ws]], dtype=dtype).expand(n, -1).clone()
+    wscale = torch.tensor([[w["hi"] - w["lo"] if w["kind"] == "mv" else 0.0 for w in pl.ws]], dtype=dtype).expand(n, -1).clone()
+    rlo = torch.tensor([[o["range"][0] for o in pl.ys]], dtype=dtype).expand(n, -1).clone()
+    rspan = torch.tensor([[o["range"][1] - o["range"][0] for o in pl.ys]], dtype=dtype).expand(n, -1).clone()
+    orow = torch.arange(pl.ny, dtype=torch.long)[None, :].expand(n, -1).clone()
+
+    # Align nominal MV position u0 with plant nominal inputs
+    mv_ws = [w for w in pl.ws if w["kind"] == "mv"]
+    u_nom = torch.tensor([[(w["nom"] - w["lo"]) / max(w["hi"] - w["lo"], 1e-9) for w in mv_ws]], dtype=dtype).expand(n, -1).clone()
+    batch.start["un"] = u_nom
+    batch.start["u"] = u_nom.clone()
+    batch.start["ue"] = valve_flow(u_nom, batch.params(torch.zeros(n, dtype=torch.long))["gam"], batch.c["mvm"])
+
+    batch.mech_groups = [
+        MechGroupRuntime(
+            idx=torch.arange(n, dtype=torch.long),
+            ar=torch.arange(n, dtype=torch.long),
+            m=m,
+            din=din,
+            chan=chan,
+            wbase=wbase,
+            wscale=wscale,
+            rlo=rlo,
+            rspan=rspan,
+            orow=orow,
+            P=p_seg,
+            x0=x_init,
+        )
+    ]
+    return batch
+
+
+def _rollout_fixed_actions(batch: ProcessBatch, steps: int, amp: float = 1.0, seed: int = 17) -> tuple[list[dict[str, torch.Tensor]], torch.Tensor, SimState]:
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    st = reset(batch)
+    obs_list = []
+    losses = []
+    gcfg = GradConfig(mv_ste="none", stop_ste=False, guard_mode="adaptive")
+    for k in range(steps):
+        obs_list.append(observe(batch, st, k))
+        a = 2.0 * torch.rand(batch.n, batch.nmv, generator=gen, dtype=batch.dtype) - 1.0
+        a_in = torch.sign(a) * amp if amp > 1.0 else a * amp
+        st, out = step(batch, st, a_in.to(batch.device), k, grad_cfg=gcfg)
+        losses.append(out.loss)
+    return obs_list, torch.stack(losses, dim=0), st
+
+
+def _obs_equal(o1: dict[str, Any], o2: dict[str, Any]) -> bool:
+    for k in OBS_KEYS:
+        if not torch.equal(o1[k], o2[k]):
+            return False
+    return True
+
+
+def _contains_forbidden_ref(obj: Any, visited: Optional[set[int]] = None) -> Optional[str]:
+    """Recursively verify a controller holds ZERO references to `ProcessBatch` or `SimState`."""
+    if visited is None:
+        visited = set()
+    oid = id(obj)
+    if oid in visited:
+        return None
+    visited.add(oid)
+    if isinstance(obj, (ProcessBatch, SimState)):
+        return type(obj).__name__
+    if isinstance(obj, (torch.Tensor, np.ndarray, int, float, str, bytes, bool, type(None))):
+        return None
+    if isinstance(obj, dict):
+        for v in obj.values():
+            hit = _contains_forbidden_ref(v, visited)
+            if hit:
+                return hit
+    elif isinstance(obj, (list, tuple, set)):
+        for v in obj:
+            hit = _contains_forbidden_ref(v, visited)
+            if hit:
+                return hit
+    elif hasattr(obj, "__dict__"):
+        for v in vars(obj).values():
+            hit = _contains_forbidden_ref(v, visited)
+            if hit:
+                return hit
+    return None
+
+
+@torch.no_grad()
+def conform(
+    *,
+    steps: int = 24,
+    pack_path: Optional[Path | str] = None,
+    manifest_path: Optional[Path | str] = None,
+    suite_name: str = "audit-pack",
+    linear_batch: Optional[ProcessBatch] = None,
+    mech_batch: Optional[ProcessBatch] = None,
+) -> list[GateResult]:
+    """Execute all 7 automated AIOGym-Bench H5 conformance gates (target runtime < 10s)."""
+    results: list[GateResult] = []
+    lin_b = linear_batch if linear_batch is not None else _build_audit_linear_batch(n=4, nseg=2, seed=9001)
+    mech_b = mech_batch if mech_batch is not None else _build_audit_mech_batch("qtank", n=2)
+
+    with tempfile.TemporaryDirectory(prefix="hflash_audit_") as tmp_dir:
+        tmp = Path(tmp_dir)
+
+        # ---- Gate 1: SHA-256 pack verification + unfrozen official=False contract
+        t0 = time.perf_counter()
+        if pack_path is not None and manifest_path is not None:
+            mf = read_manifest(manifest_path)
+            ok_sha, why_sha = verify_pack_against_manifest(pack_path, mf, suite_name)
+            tamper_ok = True
+        else:
+            p_lin = tmp / "lin.npz"
+            entry = freeze_pack([lin_b], p_lin, suite_name=suite_name)
+            mf_path = tmp / "manifest.json"
+            write_manifest(mf_path, {"suites": {suite_name: entry}})
+            mf = read_manifest(mf_path)
+            ok_sha, why_sha = verify_pack_against_manifest(p_lin, mf, suite_name)
+            # Verify 1-byte tamper is caught
+            tampered = tmp / "lin_tampered.npz"
+            raw = bytearray(p_lin.read_bytes())
+            raw[-1] ^= 0xFF
+            tampered.write_bytes(bytes(raw))
+            tamper_ok = not verify_sha256(tampered, entry["sha256"])
+
+        # Unfrozen evaluation must stamp official=False
+        sc_unfrozen = FrozenScale.from_anchors([10.0, 12.0], [2.0, 3.0], suite=suite_name).scorecard(
+            [5.0, 6.0], safe_pct=100.0, in_spec_pct=95.0, official=False
+        )
+        ok1 = bool(ok_sha and tamper_ok and (sc_unfrozen["official"] is False))
+        results.append(
+            GateResult(
+                name="pack_sha256_integrity",
+                passed=ok1,
+                detail=f"{why_sha}; tamper rejected={tamper_ok}; unfrozen official={sc_unfrozen['official']}",
+                elapsed_s=time.perf_counter() - t0,
+            )
+        )
+
+        # ---- Gate 2: Linear AND mechanistic frozen packs double rollout bit-for-bit determinism
+        t0 = time.perf_counter()
+        p_lin2 = tmp / "det_lin.npz"
+        p_mech2 = tmp / "det_mech.npz"
+        freeze_pack([lin_b], p_lin2, suite_name="det-lin")
+        freeze_pack([mech_b], p_mech2, suite_name="det-mech", use_mech_builder=False)
+
+        lin_a, _ = thaw_pack(p_lin2)
+        lin_b2, _ = thaw_pack(p_lin2)
+        ol1, ll1, sl1 = _rollout_fixed_actions(lin_a[0], steps=steps, amp=1.0, seed=31)
+        ol2, ll2, sl2 = _rollout_fixed_actions(lin_b2[0], steps=steps, amp=1.0, seed=31)
+        lin_det = all(_obs_equal(a, b) for a, b in zip(ol1, ol2)) and torch.equal(ll1, ll2) and torch.equal(sl1.y, sl2.y)
+
+        ma, _ = thaw_pack(p_mech2)
+        mb, _ = thaw_pack(p_mech2)
+        om1, lm1, sm1 = _rollout_fixed_actions(ma[0], steps=min(steps, 12), amp=0.5, seed=37)
+        om2, lm2, sm2 = _rollout_fixed_actions(mb[0], steps=min(steps, 12), amp=0.5, seed=37)
+        mech_det = all(_obs_equal(a, b) for a, b in zip(om1, om2)) and torch.equal(lm1, lm2) and torch.equal(sm1.y, sm2.y)
+
+        ok2 = bool(lin_det and mech_det)
+        results.append(
+            GateResult(
+                name="frozen_rollout_determinism",
+                passed=ok2,
+                detail=f"linear bit-exact={lin_det} ({steps} steps), mechanistic(qtank) bit-exact={mech_det} ({min(steps, 12)} steps)",
+                elapsed_s=time.perf_counter() - t0,
+            )
+        )
+
+        # ---- Gate 3: Scrambling ALL hidden SimState fields leaves Obs bit-for-bit identical
+        t0 = time.perf_counter()
+        st_ref = sl1
+        gen = torch.Generator(device="cpu").manual_seed(404)
+        scr_fields: dict[str, torch.Tensor] = {}
+        n_hidden = 0
+        for f in dataclasses.fields(SimState):
+            val = getattr(st_ref, f.name)
+            if f.name in PUBLIC_STATE_FIELDS:
+                scr_fields[f.name] = val.clone()
+            else:
+                n_hidden += 1
+                if val.dtype == torch.bool:
+                    scr_fields[f.name] = ~val
+                elif val.is_floating_point():
+                    scr_fields[f.name] = val + torch.randn(val.shape, generator=gen, dtype=val.dtype).to(val.device) * 3.7
+                else:
+                    scr_fields[f.name] = val + 7
+        st_scr = SimState(**scr_fields)
+        o_norm_a = observe(lin_b, st_ref, steps, units="normalized")
+        o_norm_b = observe(lin_b, st_scr, steps, units="normalized")
+        o_phys_a = observe(lin_b, st_ref, steps, units="physical")
+        o_phys_b = observe(lin_b, st_scr, steps, units="physical")
+        ok3 = _obs_equal(o_norm_a, o_norm_b) and _obs_equal(o_phys_a, o_phys_b)
+        results.append(
+            GateResult(
+                name="no_hidden_state_in_obs",
+                passed=ok3,
+                detail=f"{n_hidden} hidden SimState tensors scrambled; normalized & physical Obs bit-exact={ok3}",
+                elapsed_s=time.perf_counter() - t0,
+            )
+        )
+
+        # ---- Gate 4: Over-limit actions equal clipped actions
+        t0 = time.perf_counter()
+        _, l_clip, s_clip = _rollout_fixed_actions(lin_b, steps=steps, amp=1.0001, seed=53)
+        _, l_big, s_big = _rollout_fixed_actions(lin_b, steps=steps, amp=7.0, seed=53)
+        u_gap = float((s_clip.u - s_big.u).abs().max().item())
+        l_gap = float((l_clip - l_big).abs().max().item())
+        ok4 = u_gap < 1e-6 and l_gap < 1e-5
+        results.append(
+            GateResult(
+                name="overlimit_action_equals_clipped",
+                passed=ok4,
+                detail=f"7x vs 1x slew actions: max |du|={u_gap:.2e}, max |dloss|={l_gap:.2e}",
+                elapsed_s=time.perf_counter() - t0,
+            )
+        )
+
+        # ---- Gate 5: NaN / Inf actions immediately latch fail and charge L_FAIL = 500.0
+        t0 = time.perf_counter()
+        k_stop = 3
+        n_test_steps = 10
+
+        class _NanInfInjector:
+            PRIVILEGED = False
+
+            def reset(self, spec):
+                self._k = 0
+
+            def act(self, obs):
+                a = torch.zeros_like(obs["mv_pos"])
+                if self._k == k_stop:
+                    a[0, 0] = float("nan")
+                    a[1, 0] = float("inf")
+                    a[2, 0] = float("-inf")
+                self._k += 1
+                return a
+
+        res_bad = PublicRunner().run([lin_b], _NanInfInjector(), steps=n_test_steps)
+        # Episodes 0,1,2 fail at step 3 (out of 10 with k_first=0) -> steps 3..9 (7 steps) get 500.0!
+        # Episode 3 stays clean and finite.
+        failed_flags = res_bad.failed[0].tolist()
+        min_expected_fail_loss = (n_test_steps - k_stop) / float(n_test_steps) * L_FAIL - 1e-6
+        ok5 = (
+            failed_flags == [True, True, True, False]
+            and all(float(res_bad.unit_losses[j]) >= min_expected_fail_loss for j in (0, 1, 2))
+            and float(res_bad.unit_losses[3]) < L_FAIL
+            and bool(torch.isfinite(res_bad.unit_losses).all())
+        )
+        # Also test step-0 failure gives exact 500.0
+        wl_exact = window_loss(
+            torch.zeros(10, 2),
+            torch.tensor([[True, False]] + [[False, False]] * 9),
+            torch.zeros(10, 2, dtype=torch.bool),
+            k_first=0,
+        )
+        ok5 = ok5 and abs(float(wl_exact[0]) - L_FAIL) < 1e-9 and abs(float(wl_exact[1])) < 1e-9
+        results.append(
+            GateResult(
+                name="nan_inf_action_fail_and_lfail",
+                passed=ok5,
+                detail=f"failed={failed_flags}, unit_losses={[round(float(x), 2) for x in res_bad.unit_losses]}, k0_fail={float(wl_exact[0]):.1f}",
+                elapsed_s=time.perf_counter() - t0,
+            )
+        )
+
+        # ---- Gate 6: STOCK mass conservation check
+        t0 = time.perf_counter()
+        stock_b = _build_audit_linear_batch(n=4, ncv=4, nmv=2, nd=0, nq=0, nseg=1, seed=9003, stock_chain=True)
+        st_s = reset(stock_b, calm=True)
+        v0 = st_s.v.clone()
+        a_mv0 = torch.zeros(stock_b.n, stock_b.nmv, dtype=stock_b.dtype)
+        a_mv0[:, 0] = 1.0
+        for k in range(25):
+            st_s, _ = step(stock_b, st_s, a_mv0 * (1.0 if k < 6 else 0.0), k, calm=True)
+        lev = stock_b.c["integ"] > 0
+        dv_holdup = (st_s.v - v0) * stock_b.c["tint"] * lev
+        moved = dv_holdup.abs() > 1e-6
+        two_moved = (moved.sum(dim=1) == 2).all()
+        opp_signs = ((dv_holdup > 1e-6).sum(dim=1) == 1).all() and ((dv_holdup < -1e-6).sum(dim=1) == 1).all()
+        mass_err = float(dv_holdup.sum(dim=1).abs().max().item())
+        ok6 = bool(two_moved and opp_signs and mass_err < 1e-5)
+        results.append(
+            GateResult(
+                name="stock_mass_conservation",
+                passed=ok6,
+                detail=f"2 adjacent vessels moved={bool(two_moved)}, opposite signs={bool(opp_signs)}, max |sum d_holdup|={mass_err:.2e}",
+                elapsed_s=time.perf_counter() - t0,
+            )
+        )
+
+        # ---- Gate 7: StaticMPC zero-leakage self-check
+        t0 = time.perf_counter()
+        nom = step_responses(lin_b, seg=0, k=0, horizon=30, apply_public_perm=True).to_nominal_model()
+        mpc_a = StaticMPC(nom, horizon=30)
+        mpc_b = StaticMPC(nom, horizon=30)
+        spec = lin_b.public_spec()
+        mpc_a.reset(spec)
+        mpc_b.reset(spec)
+        forbidden_ref = _contains_forbidden_ref(mpc_a)
+
+        # Step cleanly past the post-event boundary (seg_k[:, 1] == 8)
+        st_a = reset(lin_b)
+        obs_hist = []
+        for k in range(12):
+            ob = observe(lin_b, st_a, k)
+            obs_hist.append({key: val.clone() for key, val in ob.items()})
+            act_a = mpc_a.act(ob)
+            st_a, _ = step(lin_b, st_a, act_a, k)
+
+        # Mutate post-event privileged parameters P['gam'], P['wa'] and internal state xv, d, rhist violently!
+        lin_mut = ProcessBatch(
+            n=lin_b.n,
+            dims=lin_b.dims[:4],
+            P=lin_b.P.clone(),
+            lay=lin_b.lay,
+            T=lin_b.T.clone(),
+            tlay=lin_b.tlay,
+            c={k: v.clone() for k, v in lin_b.c.items()},
+            start={k: v.clone() for k, v in lin_b.start.items()},
+            seg_k=lin_b.seg_k.clone(),
+            kinds=lin_b.kinds.clone(),
+            ramp=lin_b.ramp.clone(),
+            hold_k=lin_b.hold_k.clone(),
+            k_first=lin_b.k_first.clone(),
+            settled_k=lin_b.settled_k.clone(),
+            dmax=lin_b.dmax,
+            seed=lin_b.seed,
+        )
+        for fld in ("gam", "wa"):
+            a_i, b_i, _ = lin_mut.lay[fld]
+            lin_mut.P[:, 1:, a_i:b_i] = lin_mut.P[:, 1:, a_i:b_i] * 3.5 + 1.2
+        st_mut = st_a.clone()
+        st_mut.xv = (1.0 - st_mut.xv).clamp(0.0, 1.0)
+        st_mut.d = st_mut.d + 0.9
+        st_mut.rhist = st_mut.rhist + 2.5
+
+        # Replay identical obs_hist into mpc_b AND compare step 12 action under mutated batch/state
+        for ob in obs_hist:
+            _ = mpc_b.act(ob)
+        ob_12_clean = observe(lin_b, st_a, 12)
+        ob_12_mut = observe(lin_mut, st_mut, 12)
+        act_clean = mpc_a.act(ob_12_clean)
+        act_mut = mpc_b.act(ob_12_mut)
+        ok7 = bool(forbidden_ref is None and _obs_equal(ob_12_clean, ob_12_mut) and torch.equal(act_clean, act_mut))
+        results.append(
+            GateResult(
+                name="static_mpc_zero_leakage",
+                passed=ok7,
+                detail=f"forbidden_ref={forbidden_ref}, post-event gam/wa/xv/d/rhist scrambled -> bit-exact action={torch.equal(act_clean, act_mut)}",
+                elapsed_s=time.perf_counter() - t0,
+            )
+        )
+
+    return results
+
+
+def audit_suite_anchors(
+    hold_losses: Sequence[float] | np.ndarray,
+    oracle_losses: Sequence[float] | np.ndarray,
+    *,
+    hold_failed: Optional[Sequence[bool] | np.ndarray] = None,
+    hold_tripped: Optional[Sequence[bool] | np.ndarray] = None,
+) -> GateResult:
+    """Validate suite anchor hygiene: every unit satisfies `J_i^(0) - J_i^(100) >= tau_floor` and
+    `Hold` has zero physical failures and zero safety interlock trips."""
+    h = np.asarray(hold_losses, dtype=np.float64).reshape(-1)
+    o = np.asarray(oracle_losses, dtype=np.float64).reshape(-1)
+    if h.size == 0 or h.size != o.size:
+        return GateResult("suite_anchors", False, f"Invalid anchor lengths: hold={h.size}, oracle={o.size}")
+    if not (np.all(np.isfinite(h)) and np.all(np.isfinite(o))):
+        return GateResult("suite_anchors", False, "Non-finite values in hold_losses or oracle_losses")
+
+    gaps = h - o
+    tau_floor = compute_tau_floor(h, o)
+    low_gap_idx = np.nonzero(gaps < tau_floor - 1e-12)[0].tolist()
+    non_pos_idx = np.nonzero(gaps <= 0.0)[0].tolist()
+
+    n_hold_fail = int(np.sum(np.asarray(hold_failed, dtype=bool))) if hold_failed is not None else 0
+    n_hold_trip = int(np.sum(np.asarray(hold_tripped, dtype=bool))) if hold_tripped is not None else 0
+
+    passed = (len(low_gap_idx) == 0) and (len(non_pos_idx) == 0) and (n_hold_fail == 0) and (n_hold_trip == 0)
+    detail = (
+        f"n={h.size}, tau_floor={tau_floor:.4f}, min_gap={float(gaps.min()):.4f}, "
+        f"median_gap={float(np.median(gaps)):.4f}, below_floor={len(low_gap_idx)}, "
+        f"hold_fail={n_hold_fail}, hold_trip={n_hold_trip}"
+    )
+    return GateResult(name="suite_anchors", passed=passed, detail=detail)

@@ -1,0 +1,570 @@
+"""Unified frozen benchmark pack format, SHA-256 verification, manifest I/O, and lazy cache.
+
+Supports:
+  - Linear sparse-delta `.npz` packs (stores base segment 0 + sparse changed entries for segments
+    `1..nseg-1`, thawing bit-for-bit identically across platforms)
+  - Lightweight mechanistic packs (delegating to `hflash.plants.mech_builder.freeze_mech/thaw_mech`
+    when available, with built-in native table-fingerprint serialization fallback)
+  - SHA-256 integrity verification and `manifest.json` management
+  - Zero-extra-dependency lazy download caching to `~/.cache/hflash/` via stdlib `urllib.request`
+"""
+from __future__ import annotations
+
+import hashlib
+import importlib
+import io
+import json
+import os
+import urllib.request
+from pathlib import Path
+from typing import Any, Callable, Optional, Sequence
+
+import numpy as np
+import torch
+
+from hflash.bench.scale import BENCH_VERSION, dumps_strict
+from hflash.core.types import FaultSpec, MechGroupRuntime, ProcessBatch
+from hflash.engine.solver import Mech, Plant
+
+PACK_SCHEMA: str = "aiogym-bench-pack/1.0"
+MANIFEST_SCHEMA: str = "aiogym-bench-manifest/1.0"
+
+
+def default_cache_dir() -> Path:
+    env = os.environ.get("HFLASH_CACHE_DIR")
+    return Path(env).expanduser() if env else (Path.home() / ".cache" / "hflash")
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: Path | str, chunk_size: int = 1 << 20) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(chunk_size)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify_sha256(path: Path | str, expected_sha256: str) -> bool:
+    p = Path(path)
+    if not p.exists():
+        return False
+    return sha256_file(p).lower() == str(expected_sha256).strip().lower()
+
+
+def read_manifest(path: Path | str) -> dict[str, Any]:
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def write_manifest(path: Path | str, manifest: dict[str, Any]) -> None:
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    payload = dict(manifest)
+    payload.setdefault("schema", MANIFEST_SCHEMA)
+    payload.setdefault("version", BENCH_VERSION)
+    tmp = p.with_suffix(p.suffix + ".tmp")
+    tmp.write_text(dumps_strict(payload, indent=2), encoding="utf-8")
+    tmp.replace(p)
+
+
+def verify_pack_against_manifest(
+    pack_path: Path | str,
+    manifest: dict[str, Any],
+    suite_name: str,
+) -> tuple[bool, str]:
+    """Verify `pack_path` SHA-256 against `manifest['suites'][suite_name]['sha256']`."""
+    suites = manifest.get("suites", {})
+    entry = suites.get(suite_name)
+    if not isinstance(entry, dict) or "sha256" not in entry:
+        return False, f"suite {suite_name!r} missing from manifest"
+    expected = str(entry["sha256"])
+    p = Path(pack_path)
+    if not p.exists():
+        return False, f"pack file not found: {p}"
+    actual = sha256_file(p)
+    if actual.lower() != expected.lower():
+        return False, f"SHA-256 mismatch for {suite_name!r}: expected {expected[:16]}..., got {actual[:16]}..."
+    return True, f"SHA-256 verified ({actual[:16]}...)"
+
+
+def fetch_pack(
+    url: str,
+    expected_sha256: str,
+    *,
+    cache_dir: Optional[Path | str] = None,
+    filename: Optional[str] = None,
+    timeout: int = 60,
+) -> Path:
+    """Lazily download a frozen pack into `~/.cache/hflash/` using stdlib `urllib` and verify SHA-256."""
+    cdir = Path(cache_dir).expanduser() if cache_dir is not None else default_cache_dir()
+    cdir.mkdir(parents=True, exist_ok=True)
+    fname = filename or Path(urllib.request.urlparse(url).path).name or f"{expected_sha256[:16]}.npz"
+    dest = cdir / fname
+    if dest.exists() and verify_sha256(dest, expected_sha256):
+        return dest
+
+    tmp = dest.with_suffix(dest.suffix + ".download")
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            data = resp.read()
+        actual = sha256_bytes(data)
+        if actual.lower() != expected_sha256.strip().lower():
+            raise ValueError(
+                f"Downloaded pack {url!r} failed SHA-256 verification: "
+                f"expected {expected_sha256[:16]}..., got {actual[:16]}..."
+            )
+        tmp.write_bytes(data)
+        tmp.replace(dest)
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+    return dest
+
+
+# ---- sparse-delta tensor encoding (bit-for-bit lossless for multi-segment P and T)
+def _pack_sparse_delta(arr: dict[str, np.ndarray], prefix: str, tensor: torch.Tensor) -> dict[str, Any]:
+    """Encode `(B, nseg, F)` tensor as base segment 0 + sparse delta triplets for segments `1..nseg-1`."""
+    np_t = tensor.detach().cpu().numpy()
+    b, nseg, fdim = np_t.shape
+    arr[f"{prefix}_base"] = np_t[:, 0, :]
+    if nseg <= 1:
+        return {"mode": "base_only", "shape": [b, nseg, fdim], "dtype": str(np_t.dtype)}
+
+    diff_mask = np_t[:, 1:, :] != np_t[:, :-1, :]
+    nnz = int(diff_mask.sum())
+    total_tail = b * (nseg - 1) * fdim
+    # Use sparse COO triplets when < 35% of tail entries change; else store dense tail directly
+    if nnz <= int(0.35 * total_tail):
+        bi, si, fi = np.nonzero(diff_mask)
+        arr[f"{prefix}_sp_b"] = bi.astype(np.int32)
+        arr[f"{prefix}_sp_s"] = (si + 1).astype(np.int16)
+        arr[f"{prefix}_sp_f"] = fi.astype(np.int32)
+        arr[f"{prefix}_sp_v"] = np_t[bi, si + 1, fi]
+        return {"mode": "sparse_delta", "shape": [b, nseg, fdim], "dtype": str(np_t.dtype), "nnz": nnz}
+
+    arr[f"{prefix}_tail"] = np_t[:, 1:, :]
+    return {"mode": "dense_tail", "shape": [b, nseg, fdim], "dtype": str(np_t.dtype)}
+
+
+def _unpack_sparse_delta(z: Any, prefix: str, desc: dict[str, Any], device: torch.device) -> torch.Tensor:
+    b, nseg, fdim = (int(x) for x in desc["shape"])
+    base = z[f"{prefix}_base"]
+    if desc["mode"] == "base_only":
+        out = base[:, None, :].copy()
+    elif desc["mode"] == "dense_tail":
+        out = np.concatenate([base[:, None, :], z[f"{prefix}_tail"]], axis=1)
+    else:
+        out = np.empty((b, nseg, fdim), dtype=base.dtype)
+        out[:, 0, :] = base
+        bi = z[f"{prefix}_sp_b"]
+        si = z[f"{prefix}_sp_s"]
+        fi = z[f"{prefix}_sp_f"]
+        vals = z[f"{prefix}_sp_v"]
+        # Apply segment-by-segment carry-forward so delta semantics reconstruct bit-for-bit identically
+        order = np.argsort(si, kind="stable")
+        bi, si, fi, vals = bi[order], si[order], fi[order], vals[order]
+        cursor = 0
+        m = int(si.size)
+        for s in range(1, nseg):
+            out[:, s, :] = out[:, s - 1, :]
+            while cursor < m and int(si[cursor]) == s:
+                end = cursor
+                while end < m and int(si[end]) == s:
+                    end += 1
+                out[bi[cursor:end], s, fi[cursor:end]] = vals[cursor:end]
+                cursor = end
+    return torch.from_numpy(out).to(device)
+
+
+def _table_fingerprint(plants: Sequence[Plant]) -> str:
+    """Compute SHA-1 fingerprint of compiled symbolic ODE/DAE plant tables."""
+    h = hashlib.sha1()
+    for p in plants:
+        h.update(f"{p.name}:{p.nx}:{p.nw}:{p.np}:{p.ny}:{p.dt}:{p.time_unit}:{p.substeps}".encode())
+        for kind in ("f", "y"):
+            tab = p.table(kind)
+            h.update(tab.count.tobytes())
+            for k_op in sorted(tab.ops):
+                for part in tab.ops[k_op]:
+                    h.update(np.asarray(part).tobytes())
+            for q_out in sorted(tab.outs):
+                h.update(np.asarray(tab.outs[q_out]).tobytes())
+    return h.hexdigest()
+
+
+def _default_plant_registry() -> dict[str, Callable[[], Plant]]:
+    reg: dict[str, Callable[[], Plant]] = {}
+    from hflash.plants.core_suite import CORE_PLANTS
+    from hflash.plants.contrib_suite import CONTRIB_PLANTS
+    from hflash.plants.modern_suite import MODERN_PLANTS
+
+    reg.update(CORE_PLANTS)
+    reg.update(MODERN_PLANTS)
+    reg.update(CONTRIB_PLANTS)
+    return reg
+
+
+def _try_mech_builder() -> Any:
+    try:
+        return importlib.import_module("hflash.plants.mech_builder")
+    except ModuleNotFoundError:
+        return None
+
+
+def _torch_dtype_from_name(name: str) -> torch.dtype:
+    mapping = {
+        "torch.float32": torch.float32,
+        "torch.float64": torch.float64,
+        "float32": torch.float32,
+        "float64": torch.float64,
+    }
+    return mapping.get(name, torch.float32)
+
+
+def _sanitize_json_meta(obj: Any) -> Any:
+    """Keep strictly JSON-serializable metadata (drops runtime tensors, MechGroups, Menus, tails)."""
+    if obj is None or isinstance(obj, (bool, int, str)):
+        return obj
+    if isinstance(obj, float):
+        return obj if np.isfinite(obj) else None
+    if isinstance(obj, (np.bool_, np.integer)):
+        return obj.item()
+    if isinstance(obj, np.floating):
+        val = float(obj)
+        return val if np.isfinite(val) else None
+    if isinstance(obj, (list, tuple)):
+        out_l = []
+        for v in obj:
+            sv = _sanitize_json_meta(v)
+            if sv is not None or v is None:
+                out_l.append(sv)
+        return out_l
+    if isinstance(obj, dict):
+        out_d: dict[str, Any] = {}
+        for k, v in obj.items():
+            if not isinstance(k, str):
+                continue
+            if k in ("tail", "mech_tail", "sub_tails", "segs_cpu", "tgts_cpu", "phys_map", "start_parked", "order"):
+                continue
+            if isinstance(v, (torch.Tensor, np.ndarray)):
+                continue
+            sv = _sanitize_json_meta(v)
+            if sv is not None or v is None:
+                out_d[k] = sv
+        return out_d
+    return None
+
+
+def freeze_pack(
+    batches: ProcessBatch | Sequence[ProcessBatch],
+    path: Path | str,
+    *,
+    suite_name: str = "",
+    meta: Optional[dict[str, Any]] = None,
+    use_mech_builder: bool = True,
+) -> dict[str, Any]:
+    """Freeze linear or mechanistic `ProcessBatch` windows into a single verified `.npz` pack.
+
+    Returns a manifest entry dict containing `filename`, `sha256`, `size_bytes`, `kind`, `windows`,
+    `n`, and `dims`.
+    """
+    batch_list = [batches] if isinstance(batches, ProcessBatch) else list(batches)
+    if not batch_list:
+        raise ValueError("freeze_pack requires at least one ProcessBatch")
+
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    has_mech = any(len(b.mech_groups) > 0 for b in batch_list)
+
+    # Delegate to mech_builder.freeze_mech if available and explicitly requested for pure mech packs
+    mb = _try_mech_builder() if (has_mech and use_mech_builder) else None
+    if mb is not None and hasattr(mb, "freeze_mech") and hasattr(mb, "thaw_mech"):
+        try:
+            mb.freeze_mech(batch_list, p)
+            digest = sha256_file(p)
+            return {
+                "filename": p.name,
+                "sha256": digest,
+                "size_bytes": int(p.stat().st_size),
+                "kind": "mechanistic_builder",
+                "suite": suite_name,
+                "windows": len(batch_list),
+                "n": int(batch_list[0].n),
+                "dims": list(batch_list[0].dims[:4]),
+            }
+        except Exception:
+            # Fallback to unified built-in lightweight serializer below
+            pass
+
+    arr: dict[str, np.ndarray] = {}
+    head: dict[str, Any] = {
+        "schema": PACK_SCHEMA,
+        "version": BENCH_VERSION,
+        "suite": suite_name,
+        "kind": "mechanistic" if has_mech else "linear",
+        "windows": len(batch_list),
+        "meta": dict(meta or {}),
+        "w": [],
+    }
+
+    for w_idx, b in enumerate(batch_list):
+        pre = f"w{w_idx}"
+        p_desc = _pack_sparse_delta(arr, f"{pre}/P", b.P)
+        t_desc = _pack_sparse_delta(arr, f"{pre}/T", b.T)
+
+        for q in ("seg_k", "kinds", "ramp", "hold_k", "k_first", "settled_k"):
+            arr[f"{pre}/{q}"] = getattr(b, q).detach().cpu().numpy()
+        if b.tgt_ramp is not None:
+            arr[f"{pre}/tgt_ramp"] = b.tgt_ramp.detach().cpu().numpy()
+        if isinstance(b.seed, torch.Tensor):
+            arr[f"{pre}/seed_tensor"] = b.seed.detach().cpu().numpy()
+        if b.row_perm is not None:
+            arr[f"{pre}/row_perm"] = b.row_perm.detach().cpu().numpy()
+        if b.mv_perm is not None:
+            arr[f"{pre}/mv_perm"] = b.mv_perm.detach().cpu().numpy()
+        if b.family_id is not None:
+            arr[f"{pre}/family_id"] = b.family_id.detach().cpu().numpy()
+
+        c_keys = sorted(b.c.keys())
+        for ck in c_keys:
+            arr[f"{pre}/c/{ck}"] = b.c[ck].detach().cpu().numpy()
+        s_keys = sorted(b.start.keys())
+        for sk in s_keys:
+            arr[f"{pre}/start/{sk}"] = b.start[sk].detach().cpu().numpy()
+
+        has_faults = b.faults is not None
+        if b.faults is not None:
+            for fk in ("active", "kind", "row_mask", "mv_mask", "k0", "dur", "param", "flagged"):
+                arr[f"{pre}/faults/{fk}"] = getattr(b.faults, fk).detach().cpu().numpy()
+
+        phys_map = b.meta.get("phys_map")
+        has_phys_map = isinstance(phys_map, dict) and all(
+            pk in phys_map and isinstance(phys_map[pk], torch.Tensor)
+            for pk in ("cv_offset", "cv_scale", "mv_offset", "mv_scale")
+        )
+        if has_phys_map:
+            for pk in ("cv_offset", "cv_scale", "mv_offset", "mv_scale"):
+                arr[f"{pre}/phys_map/{pk}"] = phys_map[pk].detach().cpu().numpy()
+
+        mech_descs: list[dict[str, Any]] = []
+        for g_idx, g in enumerate(b.mech_groups):
+            gp = f"{pre}/mg{g_idx}"
+            plant_names = [pl.name for pl in g.m.plants]
+            mech_descs.append(
+                {
+                    "plant_names": plant_names,
+                    "table_sha1": _table_fingerprint(g.m.plants),
+                    "more": int(g.m.more),
+                    "guard_mode": str(g.m.guard_mode),
+                    "exact_jac_grad": bool(g.m.exact_jac_grad),
+                }
+            )
+            arr[f"{gp}/pid"] = g.m.pid.detach().cpu().numpy()
+            arr[f"{gp}/pace"] = g.m.pace.detach().cpu().numpy()
+            for attr in ("idx", "din", "chan", "wbase", "wscale", "rlo", "rspan", "orow", "P", "x0"):
+                arr[f"{gp}/{attr}"] = getattr(g, attr).detach().cpu().numpy()
+
+        head["w"].append(
+            {
+                "n": int(b.n),
+                "dims": [int(b.ncv), int(b.nmv), int(b.nd), int(b.nq)],
+                "dtype": str(b.dtype),
+                "s0": int(b.s0),
+                "dmax": int(b.dmax),
+                "seed_int": None if isinstance(b.seed, torch.Tensor) else int(b.seed),
+                "blind": bool(b.blind),
+                "row_names": list(b.row_names),
+                "mv_names": list(b.mv_names),
+                "lay": {q: [a, e, list(s)] for q, (a, e, s) in b.lay.items()},
+                "tlay": {q: [a, e, list(s)] for q, (a, e, s) in b.tlay.items()},
+                "P_desc": p_desc,
+                "T_desc": t_desc,
+                "c_keys": c_keys,
+                "start_keys": s_keys,
+                "has_tgt_ramp": b.tgt_ramp is not None,
+                "has_row_perm": b.row_perm is not None,
+                "has_mv_perm": b.mv_perm is not None,
+                "has_family_id": b.family_id is not None,
+                "has_faults": has_faults,
+                "has_phys_map": has_phys_map,
+                "mech_groups": mech_descs,
+                "meta": _sanitize_json_meta(b.meta) or {},
+            }
+        )
+
+    arr["__head__"] = np.frombuffer(dumps_strict(head).encode("utf-8"), dtype=np.uint8)
+    buf = io.BytesIO()
+    np.savez_compressed(buf, **arr)
+    raw_bytes = buf.getvalue()
+    tmp = p.with_suffix(p.suffix + ".tmp")
+    tmp.write_bytes(raw_bytes)
+    tmp.replace(p)
+
+    return {
+        "filename": p.name,
+        "sha256": sha256_bytes(raw_bytes),
+        "size_bytes": len(raw_bytes),
+        "kind": head["kind"],
+        "suite": suite_name,
+        "windows": len(batch_list),
+        "n": int(batch_list[0].n),
+        "dims": list(batch_list[0].dims[:4]),
+    }
+
+
+def thaw_pack(
+    path: Path | str,
+    *,
+    device: str | torch.device = "cpu",
+    expected_sha256: Optional[str] = None,
+    plant_registry: Optional[dict[str, Callable[[], Plant]]] = None,
+) -> tuple[list[ProcessBatch], dict[str, Any]]:
+    """Load and verify a frozen `.npz` pack back into exact `ProcessBatch` windows."""
+    p = Path(path)
+    if not p.exists():
+        raise FileNotFoundError(f"Pack not found: {p}")
+    if expected_sha256 is not None and not verify_sha256(p, expected_sha256):
+        raise ValueError(f"Pack {p} failed SHA-256 verification against {expected_sha256}")
+
+    dev = torch.device(device)
+    with np.load(p, allow_pickle=False) as z:
+        if "__head__" not in z.files:
+            # Try delegating to mech_builder.thaw_mech if pack was written by mech_builder
+            mb = _try_mech_builder()
+            if mb is not None and hasattr(mb, "thaw_mech"):
+                thawed = mb.thaw_mech(p, device=str(dev))
+                blist = [thawed] if isinstance(thawed, ProcessBatch) else list(thawed)
+                return blist, {"schema": "mech_builder", "kind": "mechanistic", "windows": len(blist)}
+            raise ValueError(f"Unrecognized pack format (missing __head__): {p}")
+
+        head = json.loads(bytes(z["__head__"]).decode("utf-8"))
+        batches: list[ProcessBatch] = []
+        reg: Optional[dict[str, Callable[[], Plant]]] = None
+
+        for w_idx, wh in enumerate(head["w"]):
+            pre = f"w{w_idx}"
+            dt = _torch_dtype_from_name(wh["dtype"])
+            P = _unpack_sparse_delta(z, f"{pre}/P", wh["P_desc"], dev)
+            T = _unpack_sparse_delta(z, f"{pre}/T", wh["T_desc"], dev)
+            lay = {q: (int(a), int(e), tuple(int(x) for x in s)) for q, (a, e, s) in wh["lay"].items()}
+            tlay = {q: (int(a), int(e), tuple(int(x) for x in s)) for q, (a, e, s) in wh["tlay"].items()}
+
+            seg_k = torch.from_numpy(z[f"{pre}/seg_k"]).to(dev)
+            kinds = torch.from_numpy(z[f"{pre}/kinds"]).to(dev)
+            ramp = torch.from_numpy(z[f"{pre}/ramp"]).to(dev)
+            hold_k = torch.from_numpy(z[f"{pre}/hold_k"]).to(dev)
+            k_first = torch.from_numpy(z[f"{pre}/k_first"]).to(dev)
+            settled_k = torch.from_numpy(z[f"{pre}/settled_k"]).to(dev)
+            tgt_ramp = torch.from_numpy(z[f"{pre}/tgt_ramp"]).to(dev) if wh["has_tgt_ramp"] else None
+            row_perm = torch.from_numpy(z[f"{pre}/row_perm"]).to(dev) if wh["has_row_perm"] else None
+            mv_perm = torch.from_numpy(z[f"{pre}/mv_perm"]).to(dev) if wh["has_mv_perm"] else None
+            family_id = torch.from_numpy(z[f"{pre}/family_id"]).to(dev) if wh["has_family_id"] else None
+            seed = (
+                torch.from_numpy(z[f"{pre}/seed_tensor"]).to(dev)
+                if wh["seed_int"] is None
+                else int(wh["seed_int"])
+            )
+            c = {ck: torch.from_numpy(z[f"{pre}/c/{ck}"]).to(dev) for ck in wh["c_keys"]}
+            start = {sk: torch.from_numpy(z[f"{pre}/start/{sk}"]).to(dev) for sk in wh["start_keys"]}
+
+            faults: Optional[FaultSpec] = None
+            if wh["has_faults"]:
+                faults = FaultSpec(
+                    **{
+                        fk: torch.from_numpy(z[f"{pre}/faults/{fk}"]).to(dev)
+                        for fk in ("active", "kind", "row_mask", "mv_mask", "k0", "dur", "param", "flagged")
+                    }
+                )
+
+            mech_groups: list[MechGroupRuntime] = []
+            for g_idx, md in enumerate(wh["mech_groups"]):
+                if reg is None:
+                    reg = dict(_default_plant_registry())
+                    if plant_registry:
+                        reg.update(plant_registry)
+                gp = f"{pre}/mg{g_idx}"
+                plants: list[Plant] = []
+                for pname in md["plant_names"]:
+                    if pname not in reg:
+                        raise KeyError(f"Mechanistic plant {pname!r} not found in plant registry")
+                    plants.append(reg[pname]())
+                fp = _table_fingerprint(plants)
+                if fp != md["table_sha1"]:
+                    raise ValueError(
+                        f"Compiled mechanistic table SHA-1 mismatch for {md['plant_names']}: "
+                        f"expected {md['table_sha1']}, got {fp}"
+                    )
+                pid = torch.from_numpy(z[f"{gp}/pid"])
+                pace = torch.from_numpy(z[f"{gp}/pace"])
+                m = Mech(
+                    plants,
+                    pid=pid,
+                    device=dev,
+                    dtype=dt,
+                    pace=pace,
+                    more=int(md["more"]),
+                    guard_mode=str(md["guard_mode"]),
+                    exact_jac_grad=bool(md["exact_jac_grad"]),
+                )
+                idx_t = torch.from_numpy(z[f"{gp}/idx"]).to(dev)
+                mech_groups.append(
+                    MechGroupRuntime(
+                        idx=idx_t,
+                        ar=torch.arange(idx_t.numel(), dtype=torch.long, device=dev),
+                        m=m,
+                        din=torch.from_numpy(z[f"{gp}/din"]).to(dev),
+                        chan=torch.from_numpy(z[f"{gp}/chan"]).to(dev),
+                        wbase=torch.from_numpy(z[f"{gp}/wbase"]).to(dev),
+                        wscale=torch.from_numpy(z[f"{gp}/wscale"]).to(dev),
+                        rlo=torch.from_numpy(z[f"{gp}/rlo"]).to(dev),
+                        rspan=torch.from_numpy(z[f"{gp}/rspan"]).to(dev),
+                        orow=torch.from_numpy(z[f"{gp}/orow"]).to(dev),
+                        P=torch.from_numpy(z[f"{gp}/P"]).to(dev),
+                        x0=torch.from_numpy(z[f"{gp}/x0"]).to(dev),
+                    )
+                )
+
+            w_meta = dict(wh["meta"])
+            if wh.get("has_phys_map"):
+                w_meta["phys_map"] = {
+                    pk: torch.from_numpy(z[f"{pre}/phys_map/{pk}"]).to(dev)
+                    for pk in ("cv_offset", "cv_scale", "mv_offset", "mv_scale")
+                }
+
+            batches.append(
+                ProcessBatch(
+                    n=int(wh["n"]),
+                    dims=tuple(int(x) for x in wh["dims"]),  # type: ignore[arg-type]
+                    P=P,
+                    lay=lay,
+                    T=T,
+                    tlay=tlay,
+                    c=c,
+                    start=start,
+                    seg_k=seg_k,
+                    kinds=kinds,
+                    ramp=ramp,
+                    hold_k=hold_k,
+                    k_first=k_first,
+                    settled_k=settled_k,
+                    tgt_ramp=tgt_ramp,
+                    s0=int(wh["s0"]),
+                    dmax=int(wh["dmax"]),
+                    seed=seed,
+                    mech_groups=mech_groups,
+                    faults=faults,
+                    row_perm=row_perm,
+                    mv_perm=mv_perm,
+                    blind=bool(wh["blind"]),
+                    row_names=wh["row_names"],
+                    mv_names=wh["mv_names"],
+                    family_id=family_id,
+                    meta=w_meta,
+                )
+            )
+        return batches, head

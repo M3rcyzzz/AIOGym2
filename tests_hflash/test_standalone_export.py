@@ -1,0 +1,176 @@
+"""Standalone packaging, M3rcyzzz/Hflash export, isolated wheel execution, examples, and citation hygiene tests."""
+from __future__ import annotations
+
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import zipfile
+
+import pytest
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
+EXPORT_SCRIPT = REPO_ROOT / "scripts" / "export_hflash.py"
+
+
+def test_standalone_export_wheel_and_isolated_conform(tmp_path: pathlib.Path):
+    if not EXPORT_SCRIPT.exists():
+        pytest.skip("Running inside already-exported standalone Hflash repository")
+
+    # 1. Export clean standalone repository via CLI
+    export_dir = tmp_path / "Hflash"
+    subprocess.run(
+        [sys.executable, str(EXPORT_SCRIPT), "--out", str(export_dir), "--overwrite", "--build-wheel"],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    # Verify required standalone repository structure
+    for rel in (
+        "hflash/__init__.py",
+        "hflash/engine/props.json",
+        "hflash/engine/nominal.json",
+        "tests_hflash/test_end_to_end_suites.py",
+        "examples/hflash/01_single_plant.py",
+        "examples/hflash/02_diff_pytorch_train.py",
+        "examples/hflash/03_vec_env_curriculum.py",
+        "examples/hflash/04_aiogym_bench_eval.py",
+        "docs/hflash.md",
+        "docs/aiogym-bench.md",
+        "LICENSE",
+        "THIRD_PARTY_NOTICES.md",
+        "CITATIONS.bib",
+        "README.md",
+        "pyproject.toml",
+        ".github/workflows/ci.yml",
+    ):
+        assert (export_dir / rel).exists(), f"Missing exported file: {rel}"
+
+    # Verify exported notices & citations have zero dead monorepo simulator paths and zero forbidden acronym
+    bad_word = "a" + "p" + "c"
+    for rel in ("THIRD_PARTY_NOTICES.md", "CITATIONS.bib", "docs/hflash.md", "docs/aiogym-bench.md", "README.md"):
+        txt = (export_dir / rel).read_text(encoding="utf-8")
+        assert re.search(bad_word, txt, re.IGNORECASE) is None, f"Forbidden acronym leaked into exported {rel}"
+        assert re.search(r"(?:^|[^A-Za-z0-9_])aio(?:/|\.)", txt, re.IGNORECASE) is None, (
+            f"Monorepo path/module leaked into exported {rel}"
+        )
+    assert "hflash/plants/contrib_suite/gaslib.py" in (export_dir / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
+    assert not (export_dir / "hflash" / "plants" / "modern_suite" / "CITATIONS_MODERN.bib").exists()
+
+    # 2. Verify built wheel hygiene: zero `aio` files, includes engine JSONs, size < 500 KB
+    wheels = sorted((export_dir / "dist").glob("hflash-*.whl"))
+    assert len(wheels) == 1, f"Expected 1 hflash wheel, found {wheels}"
+    whl_path = wheels[0]
+    whl_size = whl_path.stat().st_size
+    assert whl_size < 500 * 1024, f"Standalone hflash wheel too large: {whl_size / 1024:.1f} KB (>= 500 KB)"
+
+    with zipfile.ZipFile(whl_path) as zf:
+        names = zf.namelist()
+    assert "hflash/__init__.py" in names
+    assert "hflash/engine/props.json" in names
+    assert "hflash/engine/nominal.json" in names
+    aio_hits = [n for n in names if any(part == "aio" or part.startswith("aio_") for part in n.split("/"))]
+    assert not aio_hits, f"Found unexpected aio files inside standalone wheel: {aio_hits}"
+
+    # 3. Extract wheel to an isolated site dir and run hflash.conform() with AIOGym2 & aio completely shielded
+    iso_site = tmp_path / "isolated_site"
+    iso_site.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(whl_path) as zf:
+        zf.extractall(iso_site)
+
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(iso_site)
+    # Remove any accidental repo path env vars
+    env.pop("PYTHONSTARTUP", None)
+
+    probe_code = (
+        "import pathlib, sys\n"
+        "try:\n"
+        "    import aio\n"
+        "    raise AssertionError(f'aio should NOT be importable in isolated env, got {aio.__file__}')\n"
+        "except ModuleNotFoundError:\n"
+        "    pass\n"
+        "import hflash\n"
+        f"iso = pathlib.Path({str(iso_site)!r}).resolve()\n"
+        "hf_path = pathlib.Path(hflash.__file__).resolve()\n"
+        "assert iso in hf_path.parents, f'hflash imported from wrong location: {hf_path}'\n"
+        "gates = hflash.conform(steps=16)\n"
+        "assert len(gates) == 7, f'expected 7 gates, got {len(gates)}'\n"
+        "failed = [(g.name, g.detail) for g in gates if not g.passed]\n"
+        "assert not failed, f'Conformance gates failed in isolated wheel env: {failed}'\n"
+        "print('ISOLATED_CONFORM_OK', len(gates))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", probe_code],
+        cwd=str(tmp_path),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "ISOLATED_CONFORM_OK 7" in proc.stdout
+
+
+@pytest.mark.parametrize(
+    "script_name",
+    [
+        "01_single_plant.py",
+        "02_diff_pytorch_train.py",
+        "03_vec_env_curriculum.py",
+        "04_aiogym_bench_eval.py",
+    ],
+)
+def test_hflash_examples_run_cleanly(script_name: str):
+    script = REPO_ROOT / "examples" / "hflash" / script_name
+    assert script.exists(), f"Missing example script: {script}"
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(REPO_ROOT)
+    proc = subprocess.run(
+        [sys.executable, str(script)],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert proc.stdout.strip(), f"Example {script_name} produced empty stdout"
+    if script_name == "04_aiogym_bench_eval.py":
+        scores = {}
+        for line in proc.stdout.splitlines():
+            parts = [p.strip() for p in line.split("|")]
+            if len(parts) == 6 and parts[0] in ("Hold", "SIMC-PI", "Static-MPC", "Adaptive-MPC", "Oracle-Anchor"):
+                scores[parts[0]] = float(parts[1])
+        assert set(scores) == {"Hold", "SIMC-PI", "Static-MPC", "Adaptive-MPC", "Oracle-Anchor"}, proc.stdout
+        assert abs(scores["Hold"] - 0.0) < 1e-6, scores
+        assert abs(scores["Oracle-Anchor"] - 100.0) < 1e-6, scores
+        assert scores["Static-MPC"] > 50.0, scores
+
+
+def test_citations_merged_without_duplicates_and_docs_clean():
+    bib_text = (REPO_ROOT / "CITATIONS.bib").read_text(encoding="utf-8")
+    keys = re.findall(r"@\w+\{([^,\s]+)", bib_text)
+    assert len(keys) == len(set(keys)), f"Duplicate BibTeX keys in CITATIONS.bib: {[k for k in keys if keys.count(k) > 1]}"
+
+    # Redundant package-local CITATIONS_MODERN.bib must stay removed (all keys live in root CITATIONS.bib)
+    modern_bib = REPO_ROOT / "hflash" / "plants" / "modern_suite" / "CITATIONS_MODERN.bib"
+    assert not modern_bib.exists(), "Redundant hflash/plants/modern_suite/CITATIONS_MODERN.bib should be removed"
+
+    # Every modern_suite citation key must resolve in root CITATIONS.bib
+    from hflash.plants.modern_suite import MODERN_META
+
+    key_set = set(keys)
+    for name, meta in MODERN_META.items():
+        for ck in meta["citations"]:
+            assert ck in key_set, f"Modern suite citation {name}:{ck!r} missing from root CITATIONS.bib"
+
+    # Strictly forbid legacy 3-letter acronym in hflash docs, THIRD_PARTY_NOTICES, and standalone pyproject
+    bad_word = "a" + "p" + "c"
+    for rel in ("docs/aiogym-bench.md", "docs/hflash.md", "THIRD_PARTY_NOTICES.md", "pyproject.hflash.toml"):
+        p = REPO_ROOT / rel
+        if p.exists():
+            txt = p.read_text(encoding="utf-8")
+            m = re.search(bad_word, txt, re.IGNORECASE)
+            assert m is None, f"Forbidden term in {rel}: {txt[max(0, m.start() - 20) : m.end() + 20]!r}"

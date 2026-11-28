@@ -1,0 +1,652 @@
+"""Core data structures for hflash: GradConfig, FaultSpec, SimState, ProcessBatch, StepOut.
+
+Zero teacher overhead by default (`Fr` and DMC matrices are never stored on `ProcessBatch`).
+All tensors support native `.to(device, dtype)`, `.pin_memory()`, `.clone()`, `.freeze_at(k)`,
+and declarative `.with_faults(FaultSpec)`.
+"""
+from __future__ import annotations
+
+import copy
+import math
+from dataclasses import dataclass, fields, replace
+from typing import Any, Literal, Optional, Sequence, Union
+
+import torch
+
+from hflash.engine.solver import Mech
+from hflash.protocol.obs import PublicSpec, make_spec
+
+DMAX: int = 128          # maximum transport delay buffer depth (supports dd in [28, 64] at phi=0.5)
+HORIZON: int = 720
+NSEG: int = 16
+BIG: int = 10**9
+L_FAIL: float = 500.0    # capped failure penalty for NaN/Inf actions or numerical blowup
+F_MAX: int = 3           # default concurrent fault slot count
+
+FAULT_KINDS: tuple[str, ...] = ("bad", "freeze", "drift", "stick", "slew_degrade", "dropout")
+FAULT_BAD, FAULT_FREEZE, FAULT_DRIFT, FAULT_STICK, FAULT_SLEW_DEGRADE, FAULT_DROPOUT = range(6)
+
+
+def _move_tensor(v: Any, device: Optional[torch.device], dtype: Optional[torch.dtype]) -> Any:
+    if not isinstance(v, torch.Tensor):
+        return v
+    if dtype is not None and v.is_floating_point():
+        return v.to(device=device if device is not None else v.device, dtype=dtype)
+    if device is not None:
+        return v.to(device=device)
+    return v
+
+
+def _pin_tensor(v: Any) -> Any:
+    if isinstance(v, torch.Tensor) and v.device.type == "cpu":
+        return v.pin_memory()
+    return v
+
+
+@dataclass(frozen=True)
+class GradConfig:
+    """Differentiable stepping controls for linear and mechanistic physics."""
+
+    mv_ste: Literal["none", "symmetric", "anti_windup"] = "anti_windup"
+    stop_ste: bool = True
+    exact_jac_grad: bool = False
+    guard_mode: Literal["adaptive", "static_guarded", "fixed"] = "adaptive"
+
+    def __post_init__(self) -> None:
+        if self.mv_ste not in ("none", "symmetric", "anti_windup"):
+            raise ValueError(f"mv_ste must be 'none', 'symmetric', or 'anti_windup', got {self.mv_ste!r}")
+        if self.guard_mode not in ("adaptive", "static_guarded", "fixed"):
+            raise ValueError(f"guard_mode must be 'adaptive', 'static_guarded', or 'fixed', got {self.guard_mode!r}")
+
+
+@dataclass
+class FaultSpec:
+    """Declarative pure-tensor fault specification supporting single or concurrent compound faults.
+
+    All tensors have leading shape `(B, F)` where `F >= 1` (default `F_MAX = 3` concurrent slots).
+    Fault kinds (indices in `FAULT_KINDS`):
+      0: bad          — instrument bad quality (holds last good reading, sets cv_known=0)
+      1: freeze       — transmitter frozen at pre-fault reading (no quality flag)
+      2: drift        — linear measurement drift by `param` over `dur` steps (no quality flag)
+      3: stick        — valve stem stuck at previous position regardless of command
+      4: slew_degrade — actual actuator slew rate scaled by `param` in (0, 1] (public mv_slew stays nominal)
+      5: dropout      — intermittent instrument packet dropout with probability `param` in [0, 1];
+                        if `flagged=True`, sets cv_known=0 on dropped ticks, else silently holds last value
+    """
+
+    active: torch.Tensor       # (B, F) bool
+    kind: torch.Tensor         # (B, F) int64
+    row_mask: torch.Tensor     # (B, F, ncv) bool
+    mv_mask: torch.Tensor      # (B, F, nmv) bool
+    k0: torch.Tensor           # (B, F) int64
+    dur: torch.Tensor          # (B, F) int64
+    param: torch.Tensor        # (B, F) float (drift end offset | slew multiplier | dropout prob)
+    flagged: torch.Tensor      # (B, F) bool (for dropout: whether cv_known=0 on dropped ticks)
+
+    @property
+    def batch_size(self) -> int:
+        return int(self.active.shape[0])
+
+    @property
+    def n_slots(self) -> int:
+        return int(self.active.shape[1])
+
+    def to(self, device: Union[str, torch.device, None] = None, dtype: Optional[torch.dtype] = None) -> "FaultSpec":
+        dev = torch.device(device) if device is not None else None
+        return FaultSpec(
+            active=_move_tensor(self.active, dev, None),
+            kind=_move_tensor(self.kind, dev, None),
+            row_mask=_move_tensor(self.row_mask, dev, None),
+            mv_mask=_move_tensor(self.mv_mask, dev, None),
+            k0=_move_tensor(self.k0, dev, None),
+            dur=_move_tensor(self.dur, dev, None),
+            param=_move_tensor(self.param, dev, dtype),
+            flagged=_move_tensor(self.flagged, dev, None),
+        )
+
+    def pin_memory(self) -> "FaultSpec":
+        return FaultSpec(**{f.name: _pin_tensor(getattr(self, f.name)) for f in fields(self)})
+
+    def clone(self) -> "FaultSpec":
+        return FaultSpec(**{f.name: getattr(self, f.name).clone() for f in fields(self)})
+
+    @classmethod
+    def empty(
+        cls,
+        batch_size: int,
+        ncv: int,
+        nmv: int,
+        slots: int = F_MAX,
+        device: Union[str, torch.device] = "cpu",
+        dtype: torch.dtype = torch.float32,
+    ) -> "FaultSpec":
+        dev = torch.device(device)
+        return cls(
+            active=torch.zeros(batch_size, slots, dtype=torch.bool, device=dev),
+            kind=torch.zeros(batch_size, slots, dtype=torch.long, device=dev),
+            row_mask=torch.zeros(batch_size, slots, ncv, dtype=torch.bool, device=dev),
+            mv_mask=torch.zeros(batch_size, slots, nmv, dtype=torch.bool, device=dev),
+            k0=torch.zeros(batch_size, slots, dtype=torch.long, device=dev),
+            dur=torch.ones(batch_size, slots, dtype=torch.long, device=dev),
+            param=torch.zeros(batch_size, slots, dtype=dtype, device=dev),
+            flagged=torch.ones(batch_size, slots, dtype=torch.bool, device=dev),
+        )
+
+    @classmethod
+    def from_single(
+        cls,
+        *,
+        batch_size: int,
+        ncv: int,
+        nmv: int,
+        kind: Union[str, int],
+        k0: Union[int, Sequence[int], torch.Tensor],
+        dur: Union[int, Sequence[int], torch.Tensor],
+        row_idx: Optional[Union[int, Sequence[int], torch.Tensor]] = None,
+        mv_idx: Optional[Union[int, Sequence[int], torch.Tensor]] = None,
+        param: Union[float, Sequence[float], torch.Tensor] = 0.0,
+        flagged: Union[bool, Sequence[bool], torch.Tensor] = True,
+        active: Optional[Union[bool, Sequence[bool], torch.Tensor]] = None,
+        device: Union[str, torch.device] = "cpu",
+        dtype: torch.dtype = torch.float32,
+    ) -> "FaultSpec":
+        """Convenience builder for a 1-slot FaultSpec."""
+        dev = torch.device(device)
+        kind_id = FAULT_KINDS.index(kind) if isinstance(kind, str) else int(kind)
+        if not 0 <= kind_id < len(FAULT_KINDS):
+            raise ValueError(f"invalid fault kind {kind!r}")
+
+        def _vec(val: Any, dt: torch.dtype) -> torch.Tensor:
+            t = torch.as_tensor(val, dtype=dt, device=dev)
+            if t.ndim == 0:
+                t = t.expand(batch_size).clone()
+            return t.reshape(batch_size, 1)
+
+        act_t = torch.ones(batch_size, 1, dtype=torch.bool, device=dev) if active is None else _vec(active, torch.bool)
+        kind_t = torch.full((batch_size, 1), kind_id, dtype=torch.long, device=dev)
+        row_m = torch.zeros(batch_size, 1, ncv, dtype=torch.bool, device=dev)
+        mv_m = torch.zeros(batch_size, 1, nmv, dtype=torch.bool, device=dev)
+        ar = torch.arange(batch_size, device=dev)
+        if row_idx is not None:
+            ri = _vec(row_idx, torch.long)[:, 0]
+            valid = ri >= 0
+            row_m[ar[valid], 0, ri[valid]] = True
+        if mv_idx is not None:
+            mi = _vec(mv_idx, torch.long)[:, 0]
+            valid = mi >= 0
+            mv_m[ar[valid], 0, mi[valid]] = True
+        return cls(
+            active=act_t,
+            kind=kind_t,
+            row_mask=row_m,
+            mv_mask=mv_m,
+            k0=_vec(k0, torch.long),
+            dur=_vec(dur, torch.long),
+            param=_vec(param, dtype),
+            flagged=_vec(flagged, torch.bool),
+        )
+
+    @classmethod
+    def combine(cls, specs: Sequence["FaultSpec"]) -> "FaultSpec":
+        """Concatenate multiple FaultSpec objects along the fault slot axis F."""
+        if not specs:
+            raise ValueError("FaultSpec.combine requires at least one FaultSpec")
+        return cls(
+            active=torch.cat([s.active for s in specs], dim=1),
+            kind=torch.cat([s.kind for s in specs], dim=1),
+            row_mask=torch.cat([s.row_mask for s in specs], dim=1),
+            mv_mask=torch.cat([s.mv_mask for s in specs], dim=1),
+            k0=torch.cat([s.k0 for s in specs], dim=1),
+            dur=torch.cat([s.dur for s in specs], dim=1),
+            param=torch.cat([s.param for s in specs], dim=1),
+            flagged=torch.cat([s.flagged for s in specs], dim=1),
+        )
+
+
+@dataclass
+class SimState:
+    """Complete differentiable simulation state for a batch of B episodes."""
+
+    u: torch.Tensor
+    prev_u: torch.Tensor
+    ua: torch.Tensor
+    xv: torch.Tensor
+    buf: torch.Tensor
+    sr: torch.Tensor
+    si: torch.Tensor
+    l1: torch.Tensor
+    l2: torch.Tensor
+    v: torch.Tensor
+    fl: torch.Tensor
+    mx: torch.Tensor
+    ou: torch.Tensor
+    d: torch.Tensor
+    odr: torch.Tensor
+    od: torch.Tensor
+    ys: torch.Tensor
+    cn: torch.Tensor
+    held: torch.Tensor
+    pend: torch.Tensor
+    age: torch.Tensor
+    bad: torch.Tensor
+    dropped: torch.Tensor
+    last: torch.Tensor
+    y: torch.Tensor
+    prev_y: torch.Tensor
+    yt: torch.Tensor
+    target: torch.Tensor
+    last_target: torch.Tensor
+    thist: torch.Tensor
+    rhist: torch.Tensor
+    alo: torch.Tensor
+    ahi: torch.Tensor
+    lo: torch.Tensor
+    hi: torch.Tensor
+    fail: torch.Tensor
+    tripped: torch.Tensor
+    phi: torch.Tensor
+    dead_steps: torch.Tensor
+
+    def clone(self) -> "SimState":
+        return SimState(**{f.name: getattr(self, f.name).clone() for f in fields(self)})
+
+    def to(self, device: Union[str, torch.device, None] = None, dtype: Optional[torch.dtype] = None) -> "SimState":
+        dev = torch.device(device) if device is not None else None
+        return SimState(**{f.name: _move_tensor(getattr(self, f.name), dev, dtype) for f in fields(self)})
+
+    def detach(self, mask: Optional[torch.Tensor] = None) -> "SimState":
+        """Detach all state tensors (mask=None) or only masked episodes (`mask`: (B,) bool)."""
+        if mask is None:
+            return SimState(**{f.name: getattr(self, f.name).detach() for f in fields(self)})
+        m = mask.bool()
+        out = {}
+        for f in fields(self):
+            v = getattr(self, f.name)
+            if v.is_floating_point():
+                mv = m.to(v.device).view(-1, *([1] * (v.ndim - 1)))
+                out[f.name] = torch.where(mv, v.detach(), v)
+            else:
+                out[f.name] = v
+        return SimState(**out)
+
+    def replace(self, **kwargs: Any) -> "SimState":
+        return replace(self, **kwargs)
+
+
+@dataclass
+class MechGroupRuntime:
+    """Runtime mapping for a bucket of mechanistic episodes sharing one `hflash.engine.solver.Mech`."""
+
+    idx: torch.Tensor       # (m,) long episode indices in ProcessBatch
+    ar: torch.Tensor        # (m,) long 0..m-1
+    m: Mech                 # batched mechanistic engine
+    din: torch.Tensor       # (m, nw) long input transport delays
+    chan: torch.Tensor      # (m, nw) long shell channel indices
+    wbase: torch.Tensor     # (m, nw) float
+    wscale: torch.Tensor    # (m, nw) float
+    rlo: torch.Tensor       # (m, ny) float
+    rspan: torch.Tensor     # (m, ny) float
+    orow: torch.Tensor      # (m, ny) long output row indices (NCV for unused)
+    P: torch.Tensor         # (m, nseg, np) float mechanistic parameters per segment
+    x0: torch.Tensor        # (m, nx) float initial states
+
+    def to(self, device: Union[str, torch.device, None] = None, dtype: Optional[torch.dtype] = None) -> "MechGroupRuntime":
+        dev = torch.device(device) if device is not None else None
+        return MechGroupRuntime(
+            idx=_move_tensor(self.idx, dev, None),
+            ar=_move_tensor(self.ar, dev, None),
+            m=self.m.to(device=dev, dtype=dtype),
+            din=_move_tensor(self.din, dev, None),
+            chan=_move_tensor(self.chan, dev, None),
+            wbase=_move_tensor(self.wbase, dev, dtype),
+            wscale=_move_tensor(self.wscale, dev, dtype),
+            rlo=_move_tensor(self.rlo, dev, dtype),
+            rspan=_move_tensor(self.rspan, dev, dtype),
+            orow=_move_tensor(self.orow, dev, None),
+            P=_move_tensor(self.P, dev, dtype),
+            x0=_move_tensor(self.x0, dev, dtype),
+        )
+
+    def pin_memory(self) -> "MechGroupRuntime":
+        return MechGroupRuntime(
+            idx=_pin_tensor(self.idx),
+            ar=_pin_tensor(self.ar),
+            m=self.m,
+            din=_pin_tensor(self.din),
+            chan=_pin_tensor(self.chan),
+            wbase=_pin_tensor(self.wbase),
+            wscale=_pin_tensor(self.wscale),
+            rlo=_pin_tensor(self.rlo),
+            rspan=_pin_tensor(self.rspan),
+            orow=_pin_tensor(self.orow),
+            P=_pin_tensor(self.P),
+            x0=_pin_tensor(self.x0),
+        )
+
+
+def pack_layout(d: dict[str, torch.Tensor], field_names: Sequence[str]) -> tuple[dict[str, tuple[int, int, tuple[int, ...]]], int]:
+    """Compute flat slice layout `(start, end, shape)` for a dictionary of `(B, ...)` tensors."""
+    lay: dict[str, tuple[int, int, tuple[int, ...]]] = {}
+    offset = 0
+    for q in field_names:
+        s = tuple(d[q].shape[1:])
+        n = math.prod(s)
+        lay[q] = (offset, offset + n, s)
+        offset += n
+    return lay, offset
+
+
+def flatten_fields(d: dict[str, torch.Tensor], field_names: Sequence[str]) -> torch.Tensor:
+    return torch.cat([d[q].flatten(1) for q in field_names], dim=1)
+
+
+def view_fields(
+    flat: torch.Tensor,
+    lay: dict[str, tuple[int, int, tuple[int, ...]]],
+    subset: Optional[Sequence[str]] = None,
+) -> dict[str, torch.Tensor]:
+    return {
+        q: flat[:, a:b].reshape(flat.shape[0], *s)
+        for q, (a, b, s) in lay.items()
+        if subset is None or q in subset
+    }
+
+
+class ProcessBatch:
+    """Slim, teacher-free batch of B process control episodes (linear and/or mechanistic).
+
+    Supports:
+      - Arbitrary `(ncv, nmv, nd, nq)` dimensions and configurable `dmax` (default 128)
+      - Native `.to(device, dtype)`, `.pin_memory()`, `.freeze_at(k)`, `.with_faults(FaultSpec)`
+      - Declarative `FaultSpec` (zero monkey-patching)
+      - Optional `tgt_ramp` for reachable grade-transition target ramps
+      - Optional per-segment `bias` (in `P`) or static `c['bias']`
+      - Optional CV/MV slot permutations (`row_perm`, `mv_perm`) and `blind` DV masking
+      - Stateless PRNG `seed` (int or `(B,)` int64 tensor) — zero mutable `torch.Generator`
+    """
+
+    def __init__(
+        self,
+        *,
+        n: int,
+        dims: tuple[int, int, int, int],
+        P: torch.Tensor,
+        lay: dict[str, tuple[int, int, tuple[int, ...]]],
+        T: torch.Tensor,
+        tlay: dict[str, tuple[int, int, tuple[int, ...]]],
+        c: dict[str, torch.Tensor],
+        start: dict[str, torch.Tensor],
+        seg_k: torch.Tensor,
+        kinds: torch.Tensor,
+        ramp: torch.Tensor,
+        hold_k: torch.Tensor,
+        k_first: Optional[torch.Tensor] = None,
+        settled_k: Optional[torch.Tensor] = None,
+        tgt_ramp: Optional[torch.Tensor] = None,
+        s0: int = 0,
+        dmax: int = DMAX,
+        seed: Union[int, torch.Tensor] = 0,
+        mech_groups: Optional[list[MechGroupRuntime]] = None,
+        faults: Optional[FaultSpec] = None,
+        row_perm: Optional[torch.Tensor] = None,
+        mv_perm: Optional[torch.Tensor] = None,
+        blind: bool = False,
+        row_names: Optional[Sequence[str]] = None,
+        mv_names: Optional[Sequence[str]] = None,
+        family_id: Optional[torch.Tensor] = None,
+        meta: Optional[dict[str, Any]] = None,
+    ) -> None:
+        self.n = int(n)
+        self.ncv, self.nmv, self.nd, self.nq = (int(x) for x in dims)
+        self.ndq = self.nd + self.nq
+        self.nu = self.nmv + self.ndq
+        self.dims = (self.ncv, self.nmv, self.nd, self.nq, self.ndq, self.nu)
+        self.nnorm = self.ndq + 3 * self.ncv
+        # Extra uniform channel (5th * ncv) serves stateless intermittent dropout in FaultSpec
+        self.nuni = 5 * self.ncv
+        self.P = P
+        self.lay = lay
+        self.T = T
+        self.tlay = tlay
+        self.c = c
+        self.start = start
+        self.seg_k = seg_k
+        self.kinds = kinds
+        self.ramp = ramp
+        self.hold_k = hold_k
+        self.nseg = int(seg_k.shape[1])
+        self.device = P.device
+        self.dtype = P.dtype
+        self.ar = torch.arange(self.n, device=self.device, dtype=torch.long)
+        self.k_first = (
+            k_first
+            if k_first is not None
+            else (seg_k[:, 1].clamp(0, HORIZON) if self.nseg > 1 else torch.zeros(self.n, dtype=torch.long, device=self.device))
+        )
+        self.settled_k = settled_k if settled_k is not None else seg_k.clone()
+        self.tgt_ramp = tgt_ramp
+        self.s0 = int(s0)
+        self.dmax = int(dmax)
+        self.seed = seed.to(self.device, torch.int64) if isinstance(seed, torch.Tensor) else int(seed)
+        self.mech_groups: list[MechGroupRuntime] = list(mech_groups) if mech_groups is not None else []
+        self.faults = faults
+        self.row_perm = row_perm.to(self.device, torch.long) if row_perm is not None else None
+        self.mv_perm = mv_perm.to(self.device, torch.long) if mv_perm is not None else None
+        self.blind = bool(blind)
+        self.row_names = tuple(row_names) if row_names is not None else tuple(f"cv_{i}" for i in range(self.ncv))
+        self.mv_names = tuple(mv_names) if mv_names is not None else tuple(f"mv_{j}" for j in range(self.nmv))
+        self.family_id = family_id.to(self.device, torch.long) if family_id is not None else None
+        self.meta: dict[str, Any] = dict(meta) if meta is not None else {}
+
+    def to(self, device: Union[str, torch.device, None] = None, dtype: Optional[torch.dtype] = None) -> "ProcessBatch":
+        """Move all batch tensors and mechanistic runtimes to `device` and optional float `dtype`."""
+        dev = torch.device(device) if device is not None else self.device
+        dt = dtype if dtype is not None else self.dtype
+        return ProcessBatch(
+            n=self.n,
+            dims=(self.ncv, self.nmv, self.nd, self.nq),
+            P=_move_tensor(self.P, dev, dt),
+            lay=self.lay,
+            T=_move_tensor(self.T, dev, dt),
+            tlay=self.tlay,
+            c={k: _move_tensor(v, dev, dt) for k, v in self.c.items()},
+            start={k: _move_tensor(v, dev, dt) for k, v in self.start.items()},
+            seg_k=_move_tensor(self.seg_k, dev, None),
+            kinds=_move_tensor(self.kinds, dev, None),
+            ramp=_move_tensor(self.ramp, dev, dt),
+            hold_k=_move_tensor(self.hold_k, dev, None),
+            k_first=_move_tensor(self.k_first, dev, None),
+            settled_k=_move_tensor(self.settled_k, dev, None),
+            tgt_ramp=_move_tensor(self.tgt_ramp, dev, None) if self.tgt_ramp is not None else None,
+            s0=self.s0,
+            dmax=self.dmax,
+            seed=_move_tensor(self.seed, dev, None) if isinstance(self.seed, torch.Tensor) else self.seed,
+            mech_groups=[g.to(dev, dt) for g in self.mech_groups],
+            faults=self.faults.to(dev, dt) if self.faults is not None else None,
+            row_perm=_move_tensor(self.row_perm, dev, None) if self.row_perm is not None else None,
+            mv_perm=_move_tensor(self.mv_perm, dev, None) if self.mv_perm is not None else None,
+            blind=self.blind,
+            row_names=self.row_names,
+            mv_names=self.mv_names,
+            family_id=_move_tensor(self.family_id, dev, None) if self.family_id is not None else None,
+            meta=self.meta,
+        )
+
+    def pin_memory(self) -> "ProcessBatch":
+        """Pin all CPU tensors in this batch for asynchronous host-to-device transfers."""
+        return ProcessBatch(
+            n=self.n,
+            dims=(self.ncv, self.nmv, self.nd, self.nq),
+            P=_pin_tensor(self.P),
+            lay=self.lay,
+            T=_pin_tensor(self.T),
+            tlay=self.tlay,
+            c={k: _pin_tensor(v) for k, v in self.c.items()},
+            start={k: _pin_tensor(v) for k, v in self.start.items()},
+            seg_k=_pin_tensor(self.seg_k),
+            kinds=_pin_tensor(self.kinds),
+            ramp=_pin_tensor(self.ramp),
+            hold_k=_pin_tensor(self.hold_k),
+            k_first=_pin_tensor(self.k_first),
+            settled_k=_pin_tensor(self.settled_k),
+            tgt_ramp=_pin_tensor(self.tgt_ramp) if self.tgt_ramp is not None else None,
+            s0=self.s0,
+            dmax=self.dmax,
+            seed=_pin_tensor(self.seed) if isinstance(self.seed, torch.Tensor) else self.seed,
+            mech_groups=[g.pin_memory() for g in self.mech_groups],
+            faults=self.faults.pin_memory() if self.faults is not None else None,
+            row_perm=_pin_tensor(self.row_perm) if self.row_perm is not None else None,
+            mv_perm=_pin_tensor(self.mv_perm) if self.mv_perm is not None else None,
+            blind=self.blind,
+            row_names=self.row_names,
+            mv_names=self.mv_names,
+            family_id=_pin_tensor(self.family_id) if self.family_id is not None else None,
+            meta=self.meta,
+        )
+
+    def with_faults(self, faults: Optional[FaultSpec]) -> "ProcessBatch":
+        """Return a shallow copy of this batch with declarative `faults` attached (zero monkey-patch)."""
+        out = copy.copy(self)
+        out.faults = faults.to(self.device, self.dtype) if faults is not None else None
+        return out
+
+    def freeze_at(self, k: int) -> "ProcessBatch":
+        """Return a new ProcessBatch frozen at decision `k` (all future events removed, current ramps locked).
+
+        Useful for counterfactual lookahead, model-predictive rollouts, or snapshot persistence.
+        """
+        seg = self.seg_at(k)
+        # Compute exact interpolated P and T at step k
+        P_now = self._params_flat(seg, k)
+        T_now = self._task_flat(seg, k)
+        P_frozen = P_now[:, None, :].contiguous()
+        T_frozen = T_now[:, None, :].contiguous()
+        seg_k_f = torch.zeros(self.n, 1, dtype=torch.long, device=self.device)
+        kinds_f = torch.full((self.n, 1), -1, dtype=torch.long, device=self.device)
+        ramp_f = torch.zeros(self.n, 1, dtype=self.dtype, device=self.device)
+        held = k < self.hold_k[self.ar, seg]
+        hold_k_f = torch.where(held, torch.full((self.n,), BIG, dtype=torch.long, device=self.device), torch.zeros(self.n, dtype=torch.long, device=self.device))[:, None]
+
+        mg_frozen: list[MechGroupRuntime] = []
+        for g in self.mech_groups:
+            sg = seg[g.idx]
+            w = ((k + 1 - self.seg_k[g.idx, sg]).to(self.dtype) / self.ramp[g.idx, sg].clamp_min(1.0)).clamp(0.0, 1.0)[:, None]
+            p0 = g.P[g.ar, (sg - 1).clamp_min(0)]
+            p1 = g.P[g.ar, sg]
+            pb = (p0 + w * (p1 - p0))[:, None, :].contiguous()
+            mg_frozen.append(replace(g, P=pb))
+
+        return ProcessBatch(
+            n=self.n,
+            dims=(self.ncv, self.nmv, self.nd, self.nq),
+            P=P_frozen,
+            lay=self.lay,
+            T=T_frozen,
+            tlay=self.tlay,
+            c=dict(self.c),
+            start=dict(self.start),
+            seg_k=seg_k_f,
+            kinds=kinds_f,
+            ramp=ramp_f,
+            hold_k=hold_k_f,
+            k_first=torch.zeros(self.n, dtype=torch.long, device=self.device),
+            settled_k=torch.zeros(self.n, 1, dtype=torch.long, device=self.device),
+            tgt_ramp=None,
+            s0=0,
+            dmax=self.dmax,
+            seed=self.seed,
+            mech_groups=mg_frozen,
+            faults=self.faults,
+            row_perm=self.row_perm,
+            mv_perm=self.mv_perm,
+            blind=self.blind,
+            row_names=self.row_names,
+            mv_names=self.mv_names,
+            family_id=self.family_id,
+            meta={**self.meta, "frozen_at": int(k)},
+        )
+
+    def public_spec(
+        self,
+        *,
+        units: Literal["normalized", "physical"] = "normalized",
+        unpaired: bool = False,
+        episode: int = 0,
+    ) -> PublicSpec:
+        """Build a strongly-typed `PublicSpec` for episode `episode`."""
+        dt_val = float(self.c["dt"][episode].item()) if "dt" in self.c else 1.0
+        rperm = tuple(int(x) for x in self.row_perm[episode].tolist()) if self.row_perm is not None else None
+        mperm = tuple(int(x) for x in self.mv_perm[episode].tolist()) if self.mv_perm is not None else None
+        return make_spec(
+            self.ncv,
+            self.nmv,
+            dt=dt_val,
+            row_names=self.row_names,
+            mv_names=self.mv_names,
+            units=units,
+            paired=not unpaired,
+            row_perm=rperm,
+            mv_perm=mperm,
+        )
+
+    # ---- segment schedule queries
+    def seg_at(self, k: int) -> torch.Tensor:
+        return (self.seg_k <= k).sum(1) - 1
+
+    def _params_flat(self, seg: torch.Tensor, k: Optional[int] = None) -> torch.Tensor:
+        P1 = self.P[self.ar, seg]
+        if k is not None:
+            w = ((k + 1 - self.seg_k[self.ar, seg]).to(self.dtype) / self.ramp[self.ar, seg].clamp_min(1.0)).clamp(0.0, 1.0)[:, None]
+            P0 = self.P[self.ar, (seg - 1).clamp_min(0)]
+            P1 = P0 + w * (P1 - P0)
+        return P1
+
+    def params(self, seg: torch.Tensor, k: Optional[int] = None) -> dict[str, torch.Tensor]:
+        return view_fields(self._params_flat(seg, k), self.lay)
+
+    def _task_flat(self, seg: torch.Tensor, k: Optional[int] = None) -> torch.Tensor:
+        T1 = self.T[self.ar, seg]
+        if k is None or self.tgt_ramp is None:
+            return T1
+        tr = self.tgt_ramp[self.ar, seg]
+        w = ((k + 1 - self.seg_k[self.ar, seg]).to(self.dtype) / tr.clamp_min(1).to(self.dtype)).clamp(0.0, 1.0)
+        w = torch.where(tr > 0, w, torch.ones_like(w))[:, None]
+        T0 = self.T[self.ar, (seg - 1).clamp_min(0)]
+        # Linearly interpolate only target & reachable target along tgt_ramp
+        out = T1.clone()
+        for q in ("tgt", "rtgt"):
+            if q in self.tlay:
+                a, b, _ = self.tlay[q]
+                out[:, a:b] = T0[:, a:b] + w * (T1[:, a:b] - T0[:, a:b])
+        return out
+
+    def task(self, seg: torch.Tensor, k: Optional[int] = None) -> dict[str, torch.Tensor]:
+        return view_fields(self._task_flat(seg, k), self.tlay)
+
+    def allowance(self, k: int) -> tuple[torch.Tensor, torch.Tensor]:
+        seg = self.seg_at(k)
+        t = self.task(seg)
+        held = (k < self.hold_k[self.ar, seg])[:, None]
+        return torch.where(held, t["blo"], t["alo"]), torch.where(held, t["bhi"], t["ahi"])
+
+
+@dataclass
+class StepOut:
+    """Outputs of a single differentiable environment decision step."""
+
+    loss: torch.Tensor       # (B,) Huber training loss (capped at L_FAIL on fail)
+    outside: torch.Tensor    # (B, ncv) bool — outside tracking band or zone limit
+    cost: torch.Tensor       # (B,) true quadratic evaluation cost (L_FAIL on fail)
+    ref: torch.Tensor        # (B, ncv) active reachable reference target
+    alo: torch.Tensor        # (B, ncv) lower scoring allowance (bands)
+    ahi: torch.Tensor        # (B, ncv) upper scoring allowance (bands)
+    fail: torch.Tensor       # (B,) bool — numerical blowup or NaN/Inf action latch
+    trip: torch.Tensor       # (B,) bool — safety interlock tripped on this step
+    track: torch.Tensor      # (B,) tracking cost component
+    zone: torch.Tensor       # (B,) zone violation cost component
+    move: torch.Tensor       # (B,) MV move cost component
+    err: torch.Tensor        # (B, ncv) tracking error in bands
+    erc: torch.Tensor        # (B, ncv) costed error in bands (resting rows vs rref)
+    viol: torch.Tensor       # (B, ncv) zone violation in bands
+    zlo: torch.Tensor        # (B, ncv) active delayed lower zone limit
+    zhi: torch.Tensor        # (B, ncv) active delayed upper zone limit

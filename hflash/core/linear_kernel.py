@@ -1,0 +1,676 @@
+"""Pure-function GPU-batched differentiable physics stepping kernel for hflash.
+
+Key properties:
+  - Enforces `torch.amp.autocast(device_type, enabled=False)` and FP32 (or FP64) precision
+    at entry so mixed-precision training never degrades physical integrators.
+  - Supports arbitrary `(ncv, nmv)` dimensions and `DMAX` delay buffers with smooth
+    fractional dead-time linear interpolation for variable-delay throughput coupling.
+  - Zero-singularity regularized valve flow curve `valve_flow(u, gam, mvm, eps_u=0.025)` +
+    low-opening seat stiction amplification `c_seat`.
+  - Four smooth output nonlinearity families (`curve_kind` in {0: monotone, 1: asymmetric_exp,
+    2: gain_reversal, 3: ph_sigmoid}), defaulting to classic monotone Wiener at zero overhead.
+  - Multi-harmonic periodic + smooth periodic pulse disturbance channels.
+  - Integrable zone CVs (`zon > 0` and `integ > 0`, compatible with `STOCK` conservation chains).
+  - One-way anti-windup STE (`mv_ste='anti_windup'`): blocks saturation windup gradients while
+    immediately passing inward recovery gradients.
+  - Pure `torch.where` declarative concurrent `FaultSpec` execution across all 6 fault kinds.
+"""
+from __future__ import annotations
+
+import math
+from typing import Optional
+
+import torch
+
+from hflash.core.types import (
+    FAULT_BAD,
+    FAULT_DRIFT,
+    FAULT_DROPOUT,
+    FAULT_FREEZE,
+    FAULT_SLEW_DEGRADE,
+    FAULT_STICK,
+    L_FAIL,
+    FaultSpec,
+    GradConfig,
+    ProcessBatch,
+    SimState,
+    StepOut,
+)
+
+HUBER: float = 3.0
+LEV_STOP: tuple[float, float] = (-0.5, 1.5)
+EPS_U: float = 0.025        # regularized valve-seat offset: finite positive slope at u = 0
+PIN: float = 0.02           # MV out-of-service threshold (same convention as in_service)
+
+CURVE_MONOTONE: int = 0
+CURVE_ASYMMETRIC_EXP: int = 1
+CURVE_GAIN_REVERSAL: int = 2
+CURVE_PH_SIGMOID: int = 3
+
+
+def huber(x: torch.Tensor, d: float | torch.Tensor = HUBER) -> torch.Tensor:
+    """Quadratic up to `d`, linear beyond `d` (exact quadratic cost inside `d`)."""
+    ax = x.abs()
+    return torch.where(ax <= d, x * x, 2.0 * d * ax - d * d)
+
+
+# ---------------------------------------------------------------- one-way anti-windup STE
+class _AntiWindupClampFn(torch.autograd.Function):
+    """Forward returns `clamped`; backward passes gradient only if not pushing deeper into a stop.
+
+    When minimizing a loss L (descent moves in -grad_out):
+      - Saturated HIGH (raw > clamped): allow grad_out > 0 (pulls raw DOWN), block grad_out < 0.
+      - Saturated LOW  (raw < clamped): allow grad_out < 0 (pulls raw UP),   block grad_out > 0.
+      - Interior       (raw == clamped): pass grad_out unchanged.
+    """
+
+    @staticmethod
+    def forward(ctx, raw: torch.Tensor, clamped: torch.Tensor) -> torch.Tensor:
+        sat_hi = raw > clamped
+        sat_lo = raw < clamped
+        ctx.save_for_backward(sat_hi, sat_lo)
+        return clamped
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        sat_hi, sat_lo = ctx.saved_tensors
+        g_raw = torch.where(
+            sat_hi,
+            grad_out.clamp_min(0.0),
+            torch.where(sat_lo, grad_out.clamp_max(0.0), grad_out),
+        )
+        return g_raw, None
+
+
+def anti_windup_clamp(raw: torch.Tensor, clamped: torch.Tensor) -> torch.Tensor:
+    return _AntiWindupClampFn.apply(raw, clamped)
+
+
+# ---------------------------------------------------------------- valve flow curve
+def valve_flow(u: torch.Tensor, gam: torch.Tensor, mvm: torch.Tensor, eps_u: float = EPS_U) -> torch.Tensor:
+    """Zero-singularity regularized valve flow curve on [0, 1]: q(0) = 0, q(1) = 1, finite q'(0) > 0."""
+    u_pos = u.clamp_min(0.0)
+    e0 = eps_u**gam
+    e1 = (1.0 + eps_u) ** gam
+    q = ((u_pos + eps_u) ** gam - e0) / (e1 - e0).clamp_min(1e-12)
+    return q * mvm
+
+
+def valve_flow_deriv(u: torch.Tensor, gam: torch.Tensor, eps_u: float = EPS_U) -> torch.Tensor:
+    """Exact derivative dq/du of `valve_flow`."""
+    u_pos = u.clamp_min(0.0)
+    e0 = eps_u**gam
+    e1 = (1.0 + eps_u) ** gam
+    return gam * ((u_pos + eps_u) ** (gam - 1.0)) / (e1 - e0).clamp_min(1e-12)
+
+
+def valve_flow_inv(q: torch.Tensor, gam: torch.Tensor, eps_u: float = EPS_U) -> torch.Tensor:
+    """Exact closed-form inverse u(q) of `valve_flow`."""
+    e0 = eps_u**gam
+    e1 = (1.0 + eps_u) ** gam
+    inner = (q * (e1 - e0) + e0).clamp_min(1e-18)
+    return inner ** (1.0 / gam) - eps_u
+
+
+# ---------------------------------------------------------------- 4-family smooth output curves
+def apply_output_curve(
+    v: torch.Tensor,
+    wa: torch.Tensor,
+    curve_kind: Optional[torch.Tensor] = None,
+    wb: Optional[torch.Tensor] = None,
+    wc: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Apply smooth per-row output nonlinearity `curve_kind` in {0, 1, 2, 3}.
+
+    When `curve_kind` is None, runs the classic monotone quadratic Wiener map at zero overhead.
+    """
+    w = v - 0.5
+    h0 = 0.5 + w + wa * w * w.abs()
+    if curve_kind is None:
+        return h0
+
+    # Family 1: asymmetric exponential (high-purity distillation) with C1 tangent extension outside [-0.5, 1.5]
+    vc = v.clamp(-0.5, 1.5)
+    small_a = wa.abs() < 1e-4
+    a_safe = torch.where(small_a, torch.ones_like(wa), wa).clamp(-10.0, 10.0)
+    ea = torch.exp(a_safe)
+    eav = torch.exp((a_safe * vc).clamp(-15.0, 15.0))
+    denom1 = ea - 1.0
+    h1_exact = (eav - 1.0) / denom1
+    hp1_exact = a_safe * eav / denom1
+    h1_taylor = vc + 0.5 * wa * vc * (vc - 1.0)
+    hp1_taylor = 1.0 + wa * (vc - 0.5)
+    h1_c = torch.where(small_a, h1_taylor, h1_exact)
+    hp1_c = torch.where(small_a, hp1_taylor, hp1_exact)
+    h1 = h1_c + hp1_c * (v - vc)
+
+    # Family 2: non-monotonic local gain reversal (bounded fold at v* = wb, value y* = wc)
+    vb = wb if wb is not None else torch.full_like(v, 0.5)
+    vc_p = wc if wc is not None else torch.full_like(v, 0.5)
+    delta = v - vb
+    d2 = delta * delta
+    h2 = vc_p + wa * d2 / (1.0 + 0.5 * d2)
+
+    # Family 3: steep pH titration S-curve with buffer floor eta = wc
+    k_ph = wa.clamp(-25.0, 25.0)
+    v0_ph = wb if wb is not None else torch.full_like(v, 0.5)
+    eta_ph = (wc if wc is not None else torch.full_like(v, 0.12)).clamp(1e-3, 0.99)
+    sv = eta_ph * v + (1.0 - eta_ph) * torch.sigmoid(k_ph * (v - v0_ph))
+    s0 = (1.0 - eta_ph) * torch.sigmoid(-k_ph * v0_ph)
+    s1 = eta_ph + (1.0 - eta_ph) * torch.sigmoid(k_ph * (1.0 - v0_ph))
+    h3 = (sv - s0) / (s1 - s0).clamp_min(1e-6)
+
+    out = torch.where(curve_kind == CURVE_ASYMMETRIC_EXP, h1, h0)
+    out = torch.where(curve_kind == CURVE_GAIN_REVERSAL, h2, out)
+    out = torch.where(curve_kind == CURVE_PH_SIGMOID, h3, out)
+    return out
+
+
+def output_curve_deriv(
+    v: torch.Tensor,
+    wa: torch.Tensor,
+    curve_kind: Optional[torch.Tensor] = None,
+    wb: Optional[torch.Tensor] = None,
+    wc: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Exact analytical derivative dh/dv of `apply_output_curve`."""
+    hp0 = 1.0 + 2.0 * wa * (v - 0.5).abs()
+    if curve_kind is None:
+        return hp0
+
+    vc = v.clamp(-0.5, 1.5)
+    small_a = wa.abs() < 1e-4
+    a_safe = torch.where(small_a, torch.ones_like(wa), wa).clamp(-10.0, 10.0)
+    hp1 = torch.where(small_a, 1.0 + wa * (vc - 0.5), a_safe * torch.exp((a_safe * vc).clamp(-15.0, 15.0)) / (torch.exp(a_safe) - 1.0))
+
+    vb = wb if wb is not None else torch.full_like(v, 0.5)
+    delta = v - vb
+    denom2 = 1.0 + 0.5 * delta * delta
+    hp2 = 2.0 * wa * delta / (denom2 * denom2)
+
+    k_ph = wa.clamp(-25.0, 25.0)
+    v0_ph = wb if wb is not None else torch.full_like(v, 0.5)
+    eta_ph = (wc if wc is not None else torch.full_like(v, 0.12)).clamp(1e-3, 0.99)
+    sig = torch.sigmoid(k_ph * (v - v0_ph))
+    s0 = (1.0 - eta_ph) * torch.sigmoid(-k_ph * v0_ph)
+    s1 = eta_ph + (1.0 - eta_ph) * torch.sigmoid(k_ph * (1.0 - v0_ph))
+    hp3 = (eta_ph + (1.0 - eta_ph) * k_ph * sig * (1.0 - sig)) / (s1 - s0).clamp_min(1e-6)
+
+    out = torch.where(curve_kind == CURVE_ASYMMETRIC_EXP, hp1, hp0)
+    out = torch.where(curve_kind == CURVE_GAIN_REVERSAL, hp2, out)
+    out = torch.where(curve_kind == CURVE_PH_SIGMOID, hp3, out)
+    return out
+
+
+def output_curve_inv(
+    y: torch.Tensor,
+    wa: torch.Tensor,
+    curve_kind: Optional[torch.Tensor] = None,
+    wb: Optional[torch.Tensor] = None,
+    wc: Optional[torch.Tensor] = None,
+    branch: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Closed-form / safeguarded-Newton inverse v = h^{-1}(y) returning (v, valid_mask)."""
+    z0 = y - 0.5
+    disc0 = 1.0 + 4.0 * wa * z0.abs()
+    v0_out = 0.5 + torch.sign(z0) * 2.0 * z0.abs() / (1.0 + torch.sqrt(disc0.clamp_min(0.0)))
+    ok0 = disc0 > 0.0
+    if curve_kind is None:
+        return v0_out, ok0
+
+    # Family 1: exact log inverse
+    small_a = wa.abs() < 1e-4
+    a_safe = torch.where(small_a, torch.ones_like(wa), wa).clamp(-10.0, 10.0)
+    arg1 = 1.0 + y * (torch.exp(a_safe) - 1.0)
+    ok1 = small_a | (arg1 > 1e-12)
+    v1_exact = torch.log(arg1.clamp_min(1e-12)) / a_safe
+    v1_out = torch.where(small_a, y - 0.5 * wa * y * (y - 1.0), v1_exact)
+
+    # Family 2: closed-form branch inverse v = v* + branch * sqrt(z / (1 - 0.5 * z))
+    vb = wb if wb is not None else torch.full_like(y, 0.5)
+    vc_p = wc if wc is not None else torch.full_like(y, 0.5)
+    br = branch if branch is not None else torch.ones_like(y)
+    a2_safe = torch.where(wa.abs() < 1e-9, torch.ones_like(wa), wa)
+    z2 = (y - vc_p) / a2_safe
+    ok2 = (wa.abs() >= 1e-9) & (z2 >= 0.0) & (z2 < 1.999)
+    rad = (z2.clamp_min(0.0) / (1.0 - 0.5 * z2.clamp(0.0, 1.999)).clamp_min(1e-9)).clamp_min(0.0)
+    v2_out = vb + br * torch.sqrt(rad)
+
+    # Family 3: 14-step branchless safeguarded Newton started at inflection point v0_ph
+    # (global max slope guarantees monotonic quadratic convergence to < 1e-15 in float64)
+    k_ph = wa.clamp(-25.0, 25.0)
+    v0_ph = wb if wb is not None else torch.full_like(y, 0.5)
+    eta_ph = (wc if wc is not None else torch.full_like(y, 0.12)).clamp(1e-3, 0.99)
+    s0 = (1.0 - eta_ph) * torch.sigmoid(-k_ph * v0_ph)
+    s1 = eta_ph + (1.0 - eta_ph) * torch.sigmoid(k_ph * (1.0 - v0_ph))
+    span3 = (s1 - s0).clamp_min(1e-6)
+    lo3 = torch.minimum(torch.full_like(y, -2.0), y - 2.0)
+    hi3 = torch.maximum(torch.full_like(y, 3.0), y + 2.0)
+    v3 = v0_ph.clone()
+    for _ in range(14):
+        sig = torch.sigmoid(k_ph * (v3 - v0_ph))
+        fv = (eta_ph * v3 + (1.0 - eta_ph) * sig - s0) / span3 - y
+        dfv = (eta_ph + (1.0 - eta_ph) * k_ph * sig * (1.0 - sig)) / span3
+        lo3 = torch.where(fv < 0.0, v3, lo3)
+        hi3 = torch.where(fv >= 0.0, v3, hi3)
+        cand = v3 - fv / dfv.clamp_min(1e-9)
+        inside = (cand >= lo3) & (cand <= hi3)
+        nxt = torch.where(inside, cand, 0.5 * (lo3 + hi3))
+        v3 = torch.where(fv == 0.0, v3, nxt)
+    ok3 = torch.isfinite(v3)
+
+    v_out = torch.where(curve_kind == CURVE_ASYMMETRIC_EXP, v1_out, v0_out)
+    v_out = torch.where(curve_kind == CURVE_GAIN_REVERSAL, v2_out, v_out)
+    v_out = torch.where(curve_kind == CURVE_PH_SIGMOID, v3, v_out)
+    ok_out = torch.where(curve_kind == CURVE_ASYMMETRIC_EXP, ok1, ok0)
+    ok_out = torch.where(curve_kind == CURVE_GAIN_REVERSAL, ok2, ok_out)
+    ok_out = torch.where(curve_kind == CURVE_PH_SIGMOID, ok3, ok_out)
+    return v_out, ok_out
+
+
+def compute_y_true(
+    v: torch.Tensor,
+    P: dict[str, torch.Tensor],
+    d: torch.Tensor,
+    c: dict[str, torch.Tensor],
+) -> torch.Tensor:
+    """Map internal CV states `v` and disturbances `d` to true CV values `y_true`."""
+    nd = d.shape[1] // 2
+    y = apply_output_curve(
+        v,
+        P["wa"],
+        curve_kind=c.get("curve_kind"),
+        wb=P.get("wb", c.get("wb")),
+        wc=P.get("wc", c.get("wc")),
+    )
+    if nd > 0 and "dvsel" in c:
+        dv_vals = torch.gather(d[:, :nd], 1, c["dvsel"])
+        y = torch.where(c["dvr"] > 0, dv_vals, y)
+    return y * c["rowm"]
+
+
+def compute_phi(xv: torch.Tensor, d: torch.Tensor, c: dict[str, torch.Tensor]) -> torch.Tensor:
+    """Throughput-dependent time scale factor `phi` clamped to [0.33, 3.0]."""
+    nd = d.shape[1] // 2
+    src = torch.cat((xv, (d[:, :nd] + 1.0) * 0.5), dim=1) if nd > 0 else xv
+    load = torch.gather(src, 1, c["jload"][:, None])[:, 0].clamp(0.0, 1.0)
+    w = ((load + 0.25) / (c["uref"] + 0.25)) ** c["kap"]
+    return torch.where(c["warp"] > 0, w, torch.ones_like(w)).clamp(0.33, 3.0)
+
+
+def _in_service(ulo: torch.Tensor, uhi: torch.Tensor) -> torch.Tensor:
+    return (uhi - ulo) > (2.5 * PIN)
+
+
+def _reference(
+    st: SimState,
+    P: dict[str, torch.Tensor],
+    phi: torch.Tensor,
+    c: dict[str, torch.Tensor],
+    t: dict[str, torch.Tensor],
+    dmax: int,
+) -> tuple[torch.Tensor, ...]:
+    nmv = c["mvm"].shape[1]
+    K = P["K"][:, :, :nmv].abs()
+    can = ((c["mvm"] > 0) & _in_service(t["ulo"], t["uhi"]))[:, None, :] & (K > 0) & (K >= 0.05 * K.amax(-1, keepdim=True))
+    d = (P["dead"][:, :, :nmv] / phi[:, None, None]).round().clamp(0, dmax)
+    d = torch.where(can, d, torch.full_like(d, float(dmax))).amin(-1)
+    d = torch.where(c["prc"] > 0, d, torch.zeros_like(d)).long()[:, None, :]
+    return tuple(torch.gather(getattr(st, q), 1, d)[:, 0] for q in ("thist", "alo", "ahi", "lo", "hi", "rhist"))
+
+
+def _eval_periodic_disturbance(c: dict[str, torch.Tensor], k: int, base: torch.Tensor) -> torch.Tensor:
+    """Evaluate single-sinusoid, multi-harmonic periodic, and smooth periodic pulse disturbances."""
+    out = torch.zeros_like(base)
+    t_next = float(k + 1)
+    if "sin_amp" in c:
+        out = out + c["sin_amp"] * torch.sin(c["sin_w"] * t_next + c["sin_ph"])
+    if "per_amp" in c:
+        per_w = c["per_w"] if "per_w" in c else c["per_freq"]
+        per_ph = c["per_ph"] if "per_ph" in c else c["per_phase"]
+        term = c["per_amp"] * torch.sin(per_w * t_next + per_ph)
+        out = out + (term.sum(dim=-1) if term.ndim == 3 else term)
+    if "pulse_amp" in c:
+        duty = c["pulse_duty"]
+        sharp = c["pulse_sharp"]
+        arg = torch.cos(c["pulse_w"] * t_next + c["pulse_ph"]) - torch.cos(math.pi * duty)
+        out = out + c["pulse_amp"] * 0.5 * (1.0 + torch.tanh(sharp * arg))
+    return out
+
+
+def _advance_mech_groups(
+    batch: ProcessBatch,
+    st: SimState,
+    buf: torch.Tensor,
+    seg: torch.Tensor,
+    k: int,
+    grad_cfg: GradConfig,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ncv = batch.ncv
+    n, mx = batch.n, st.mx
+    vm = torch.zeros(n, ncv + 1, dtype=buf.dtype, device=buf.device)
+    trip = torch.zeros(n, dtype=torch.bool, device=buf.device)
+    for g in batch.mech_groups:
+        i, ar, m = g.idx, g.ar, g.m
+        hist = torch.cat((buf[i], buf.new_zeros(i.numel(), batch.dmax + 1, 1)), dim=2)
+        win = g.wbase + g.wscale * hist[ar[:, None], g.din.clamp_max(batch.dmax), g.chan]
+        sg = seg[i]
+        w_ramp = ((k + 1 - batch.seg_k[i, sg]).to(buf.dtype) / batch.ramp[i, sg].clamp_min(1.0)).clamp(0.0, 1.0)[:, None]
+        p0, p1 = g.P[ar, (sg - 1).clamp_min(0)], g.P[ar, sg]
+        pb = p0 + w_ramp * (p1 - p0)
+        x = m.advance(
+            mx[i, : m.nx],
+            win,
+            pb,
+            guard_mode=grad_cfg.guard_mode,
+            exact_jac_grad=grad_cfg.exact_jac_grad,
+        )
+        yb = m.y(x, win, pb)
+        if m.trips:
+            with torch.no_grad():
+                trip = trip.index_put((i,), m.tripped(yb))
+        vb = (yb - g.rlo) / g.rspan
+        vm = vm.index_put((i[:, None].expand_as(g.orow), g.orow), vb)
+        mx = mx.index_copy(0, i, torch.nn.functional.pad(x, (0, mx.shape[1] - m.nx)))
+    return vm[:, :ncv], mx, trip
+
+
+def step_linear(
+    batch: ProcessBatch,
+    st: SimState,
+    action: torch.Tensor,
+    k: int,
+    *,
+    z_norm: torch.Tensor,
+    u_uni: torch.Tensor,
+    grad_cfg: GradConfig = GradConfig(),
+) -> tuple[SimState, StepOut]:
+    """Advance one decision step in FP32/FP64 with autocast disabled."""
+    dev_type = action.device.type if action.device.type in ("cuda", "cpu", "mps", "xpu") else "cpu"
+    with torch.amp.autocast(device_type=dev_type, enabled=False):
+        phys_dtype = st.u.dtype if st.u.dtype in (torch.float32, torch.float64) else torch.float32
+        a = action.to(device=batch.device, dtype=phys_dtype)
+        z = z_norm.to(device=batch.device, dtype=phys_dtype)
+        uu = u_uni.to(device=batch.device, dtype=phys_dtype)
+
+        ncv, nmv, nd, nq, ndq, nu = batch.dims
+        c, n, dmax = batch.c, batch.n, batch.dmax
+        seg = batch.seg_at(k)
+        P, t = batch.params(seg, k), batch.task(seg, k)
+
+        # Immediate NaN/Inf action guard (does not poison other episodes or autograd)
+        bad_action = ~torch.isfinite(a).all(dim=-1)
+        a_safe = torch.where(torch.isfinite(a), a, torch.zeros_like(a))
+
+        zq = z[:, :ndq]
+        zw = z[:, ndq : ndq + ncv]
+        zc = z[:, ndq + ncv : ndq + 2 * ncv]
+        zo = z[:, ndq + 2 * ncv : ndq + 3 * ncv]
+        u1 = uu[:, :ncv]
+        u2 = uu[:, ncv : 2 * ncv]
+        u3 = uu[:, 2 * ncv : 3 * ncv]
+        u4 = uu[:, 3 * ncv : 4 * ncv]
+        u5 = uu[:, 4 * ncv : 5 * ncv]
+
+        # ---- declarative concurrent FaultSpec masks at decision k
+        fault: Optional[FaultSpec] = batch.faults
+        slew_mult = torch.ones(n, nmv, dtype=phys_dtype, device=batch.device)
+        stick_mv = torch.zeros(n, nmv, dtype=torch.bool, device=batch.device)
+        bad_fault_dur = torch.zeros(n, ncv, dtype=phys_dtype, device=batch.device)
+        freeze_row = torch.zeros(n, ncv, dtype=torch.bool, device=batch.device)
+        drift_add = torch.zeros(n, ncv, dtype=phys_dtype, device=batch.device)
+        drop_flag_prob = torch.zeros(n, ncv, dtype=phys_dtype, device=batch.device)
+        drop_silent_prob = torch.zeros(n, ncv, dtype=phys_dtype, device=batch.device)
+
+        if fault is not None and fault.n_slots > 0:
+            on = fault.active & (k >= fault.k0) & (k < fault.k0 + fault.dur)  # (B, F)
+            k_slot = fault.kind
+            # 4: slew_degrade
+            is_slew = (on & (k_slot == FAULT_SLEW_DEGRADE))[:, :, None] & fault.mv_mask
+            slew_mult = torch.where(is_slew, fault.param[:, :, None].to(phys_dtype).clamp(1e-3, 1.0), torch.ones_like(is_slew, dtype=phys_dtype)).amin(dim=1)
+            # 3: stick
+            stick_mv = ((on & (k_slot == FAULT_STICK))[:, :, None] & fault.mv_mask).any(dim=1)
+            # 0: bad (latch on fault start k == k0)
+            bad_start = (fault.active & (k_slot == FAULT_BAD) & (k == fault.k0))[:, :, None] & fault.row_mask
+            bad_fault_dur = torch.where(bad_start, fault.dur[:, :, None].to(phys_dtype), torch.zeros_like(bad_start, dtype=phys_dtype)).amax(dim=1)
+            # 1: freeze
+            freeze_row = ((on & (k_slot == FAULT_FREEZE))[:, :, None] & fault.row_mask).any(dim=1)
+            # 2: drift
+            frac = ((k + 1 - fault.k0).to(phys_dtype) / fault.dur.clamp_min(1).to(phys_dtype)).clamp(0.0, 1.0)
+            is_drift = (on & (k_slot == FAULT_DRIFT))[:, :, None] & fault.row_mask
+            drift_add = torch.where(is_drift, (fault.param.to(phys_dtype) * frac)[:, :, None], torch.zeros_like(is_drift, dtype=phys_dtype)).sum(dim=1)
+            # 5: dropout (flagged vs silent)
+            is_drop = (on & (k_slot == FAULT_DROPOUT))[:, :, None] & fault.row_mask
+            p_slot = fault.param[:, :, None].to(phys_dtype).clamp(0.0, 1.0)
+            fl_slot = fault.flagged[:, :, None]
+            drop_flag_prob = torch.where(is_drop & fl_slot, p_slot, torch.zeros_like(is_drop, dtype=phys_dtype)).amax(dim=1)
+            drop_silent_prob = torch.where(is_drop & ~fl_slot, p_slot, torch.zeros_like(is_drop, dtype=phys_dtype)).amax(dim=1)
+
+        # ---- MVs: slew & limits, positioner lag, seat-dependent friction, zero-singularity valve flow
+        mvm = c["mvm"]
+        u0 = st.u
+        sl_nom = c["slew"]
+        sl_eff = sl_nom * slew_mult
+        uc = u0 + a_safe * sl_eff * mvm
+        ut = torch.minimum(torch.maximum(uc, t["ulo"]), t["uhi"])
+        u_clamped = u0 + torch.minimum(torch.maximum(ut - u0, -sl_eff), sl_eff) * mvm
+        if grad_cfg.mv_ste == "symmetric":
+            u = uc + (u_clamped - uc).detach()
+        elif grad_cfg.mv_ste == "anti_windup":
+            u = anti_windup_clamp(uc, u_clamped)
+        else:
+            u = u_clamped
+
+        ua = c["aa"] * st.ua + (1.0 - c["aa"]) * u
+        dl = ua - st.xv
+        fs_eff = P["fs"]
+        if "c_seat" in c:
+            fs_eff = fs_eff * (1.0 + c["c_seat"] * torch.exp(-st.xv.clamp_min(0.0) / 0.12))
+        xv_unclamped = torch.where(dl.abs() > fs_eff, ua - torch.sign(dl) * P["fd"], st.xv)
+        xv_clamped = xv_unclamped.clamp(0.0, 1.0)
+        if grad_cfg.mv_ste == "symmetric":
+            xv = ua + (xv_clamped - ua).detach()
+        elif grad_cfg.mv_ste == "anti_windup":
+            xv_thru = ua + (xv_unclamped - ua).detach()
+            xv = anti_windup_clamp(xv_thru, xv_clamped)
+        else:
+            xv = xv_clamped
+        xv = torch.where(stick_mv, st.xv, xv)
+        ue = valve_flow(xv, P["gam"], c.get("mvf", mvm))
+
+        # ---- disturbances: OU wander + scheduled level + multi-harmonic/pulse periodic channels
+        if ndq > 0:
+            ou = c["ou_a"] * st.ou + c["ou_s"] * zq
+            d_per = _eval_periodic_disturbance(c, k, ou)
+            d = (P["dlev"] + ou + d_per).clamp(-1.8, 1.8) * c["dact"]
+            w = torch.cat((ue, d), dim=1)
+        else:
+            ou = st.ou
+            d = st.d
+            w = ue
+
+        buf = torch.cat((w[:, None], st.buf[:, :-1]), dim=1)
+
+        # ---- pair dynamics at load-dependent time scale with smooth fractional dead-time interpolation
+        phi = compute_phi(xv, d, c)
+        e = phi[:, None, None]
+        df = (P["dead"] / e).clamp(0.0, float(dmax))
+        d0 = df.floor().long()
+        d1 = (d0 + 1).clamp_max(dmax)
+        frac_d = df - d0.to(phys_dtype)
+        buf_exp = buf.transpose(1, 2)[:, None].expand(n, ncv, nu, dmax + 1)
+        u0_d = torch.gather(buf_exp, 3, d0[..., None])[..., 0]
+        u1_d = torch.gather(buf_exp, 3, d1[..., None])[..., 0]
+        ud = ((1.0 - frac_d) * u0_d + frac_d * u1_d)[..., None]
+
+        m0, m1 = torch.exp(P["p1r"] * e), torch.exp(P["p2r"] * e)
+        lr = torch.stack((m0 * torch.cos(P["p1i"] * e), m1 * torch.cos(P["p2i"] * e)), dim=-1)
+        li = torch.stack((m0 * torch.sin(P["p1i"] * e), m1 * torch.sin(P["p2i"] * e)), dim=-1)
+        sr = lr * st.sr - li * st.si + (1.0 - lr) * ud
+        si = lr * st.si + li * st.sr - li * ud
+        cr = torch.stack((P["c0r"], P["c1r"]), dim=-1)
+        ci = torch.stack((P["c0i"], P["c1i"]), dim=-1)
+        mode = (cr * sr - ci * si).sum(dim=-1)
+
+        # ---- rows: drift, per-segment or static bias, extra lags, integrating (tracked OR zone), output curve
+        odr = c["od_a"] * st.odr + c["od_s"] * zo
+        od = c["od_l"] * st.od + (1.0 - c["od_l"]) * odr
+        km = P["K"] * mode
+        bias = P["bias"] if "bias" in P else c["bias"]
+        fast = km.sum(dim=-1) + bias + od
+        al = torch.exp(-phi[:, None] / P["tlag"])
+        bl = 1.0 - al
+        l1 = al * st.l1 + bl * fast
+        l2 = al * st.l2 + bl * l1
+        fl = torch.where(c["nlag"] == 0, fast, torch.where(c["nlag"] == 1, l1, l2))
+
+        v0 = st.v
+        vr = v0 + (fl + c["lam"] * (v0 - c["vc"])) / c["tint"]
+        vs_clamped = vr.clamp(*LEV_STOP)
+        if grad_cfg.stop_ste:
+            vs = anti_windup_clamp(vr, vs_clamped) if grad_cfg.mv_ste == "anti_windup" else (vr + (vs_clamped - vr).detach())
+        else:
+            vs = vs_clamped
+        # Applies cleanly to BOTH tracked integrating rows and integrable zone CVs (`zon > 0` & `integ > 0`)
+        v = torch.where(c["integ"] > 0, vs, fl)
+
+        mx = st.mx
+        trip = torch.zeros(n, dtype=torch.bool, device=batch.device)
+        if batch.mech_groups:
+            vm, mx, trip = _advance_mech_groups(batch, st, buf, seg, k, grad_cfg)
+            mr = c["mrow"] > 0
+            v = torch.where(mr, vm, v)
+            fl = torch.where(mr, torch.where(c["integ"] > 0, (vm - v0) * c["tint"], vm), fl)
+
+        bad_x = (
+            ~torch.isfinite(v).all(dim=-1)
+            | (v.abs() > 50.0).any(dim=-1)
+            | ~torch.isfinite(sr).flatten(1).all(dim=-1)
+            | ~torch.isfinite(mx).all(dim=-1)
+        )
+        mx = mx.nan_to_num(0.0, 0.0, 0.0)
+        fail = st.fail | bad_action | bad_x
+        tripped = st.tripped | trip
+        v = v.clamp(-60.0, 60.0).nan_to_num(0.0, 0.0, 0.0)
+        sr, si, l1, l2, fl = (x.nan_to_num(0.0, 0.0, 0.0) for x in (sr, si, l1, l2, fl))
+
+        yt = compute_y_true(v, P, d, c)
+
+        # ---- instruments: sensor lag, white/colored noise, quantization, analyzer hold, spikes, bad/dropout/freeze/drift
+        ys = c["as"] * st.ys + (1.0 - c["as"]) * yt
+        cn = c["cn_a"] * st.cn + c["cn_s"] * zc
+        ym = ys + c["nw"] * zw + cn
+        q = c["quant"]
+        ym = torch.where(q > 0, ym + (torch.round(ym / q.clamp_min(1e-9)) * q - ym).detach(), ym)
+        an_T = c["an_T"]
+        an = an_T > 0
+        tick = an & (torch.remainder(k + 1 + c["an_ph"], an_T.clamp_min(1.0)) == 0)
+        held = torch.where(tick, st.pend, st.held)
+        pend = torch.where(tick, ym, st.pend)
+        age = torch.where(tick, an_T, st.age + an.to(phys_dtype))
+        ym = torch.where(an, held, ym)
+        ym = torch.where(u1 < c["spike"], ym + c["sband"] * (3.0 + 5.0 * u2) * torch.sign(u3 - 0.5), ym)
+
+        sbad = torch.where(bad_fault_dur > 0, bad_fault_dur, st.bad)
+        bad = torch.where((sbad <= 0) & (u4 < c["bad"]), 5.0 + torch.floor(26.0 * u3), (sbad - 1.0).clamp_min(0.0))
+        isbad = bad > 0
+        dropped_flag = u5 < drop_flag_prob
+        dropped_silent = (~dropped_flag) & (u5 < (drop_flag_prob + drop_silent_prob))
+        hold_reading = isbad | dropped_flag | dropped_silent
+        last = torch.where(hold_reading, st.last, ym)
+        y = torch.where(hold_reading, last, ym)
+
+        # Freeze (no flag) and drift (no flag)
+        y = torch.where(freeze_row, st.y, y + drift_add)
+        last = torch.where(freeze_row | (drift_add != 0.0), y, last)
+
+        # ---- cost on true values against delayed reachable reference
+        ref, alo, ahi, zlo, zhi, rref = _reference(st, P, phi, c, t, dmax)
+        band = c["bandf"]
+        err = (yt - ref) / band * c["trk"]
+        rst = c["rst"] > 0
+        erc = torch.where(rst, (yt - rref) / band, err)
+        viol = ((zlo - yt).clamp_min(0.0) + (yt - zhi).clamp_min(0.0)) / band * c["zon"]
+        mv_move = (u - u0) / sl_nom * mvm
+        n_row = (c["trk"] + c["zon"]).sum(dim=-1).clamp_min(1.0)
+        track = (t["cvw"] * erc * erc).sum(dim=-1) / n_row
+        zone = 10.0 * (viol * viol).sum(dim=-1) / n_row
+        move = 0.001 * (mv_move * mv_move).sum(dim=-1) / n_row
+
+        raw_cost = track + zone + move
+        huber_d = HUBER + torch.where(rst, torch.zeros_like(alo), torch.maximum(-alo, ahi))
+        raw_loss = ((t["cvw"] * huber(erc, huber_d)).sum(dim=-1) + 10.0 * huber(viol).sum(dim=-1)) / n_row + move
+
+        fail_pen = torch.full_like(raw_loss, L_FAIL)
+        stopped = fail | tripped
+        loss = torch.where(stopped, fail_pen, raw_loss)
+        cost = torch.where(stopped, fail_pen, raw_cost)
+
+        # ---- state published for decision k + 1
+        tn = batch.task(batch.seg_at(k + 1), k + 1)
+        target = tn["tgt"]
+        nlo, nhi = batch.allowance(k + 1)
+        dead_steps = df.round().long()
+
+        new_st = SimState(
+            u=u,
+            prev_u=u0,
+            ua=ua,
+            xv=xv,
+            buf=buf,
+            sr=sr,
+            si=si,
+            l1=l1,
+            l2=l2,
+            v=v,
+            fl=fl,
+            mx=mx,
+            ou=ou,
+            d=d,
+            odr=odr,
+            od=od,
+            ys=ys,
+            cn=cn,
+            held=held,
+            pend=pend,
+            age=age,
+            bad=bad,
+            dropped=dropped_flag,
+            last=last,
+            y=y,
+            prev_y=st.y,
+            yt=yt,
+            target=target,
+            last_target=st.target,
+            thist=torch.cat((target[:, None], st.thist[:, :-1]), dim=1),
+            rhist=torch.cat((tn["rtgt"][:, None], st.rhist[:, :-1]), dim=1),
+            alo=torch.cat((nlo[:, None], st.alo[:, :-1]), dim=1),
+            ahi=torch.cat((nhi[:, None], st.ahi[:, :-1]), dim=1),
+            lo=torch.cat((tn["lo"][:, None], st.lo[:, :-1]), dim=1),
+            hi=torch.cat((tn["hi"][:, None], st.hi[:, :-1]), dim=1),
+            fail=fail,
+            tripped=tripped,
+            phi=phi,
+            dead_steps=dead_steps,
+        )
+
+        outside = (((err < alo - 1.0) | (err > ahi + 1.0)) & (c["trk"] > 0)) | ((viol > ahi) & (c["zon"] > 0))
+        out = StepOut(
+            loss=loss,
+            outside=outside,
+            cost=cost,
+            ref=ref,
+            alo=alo,
+            ahi=ahi,
+            fail=fail,
+            trip=trip,
+            track=track,
+            zone=zone,
+            move=move,
+            err=err,
+            erc=erc,
+            viol=viol,
+            zlo=zlo,
+            zhi=zhi,
+        )
+        return new_st, out

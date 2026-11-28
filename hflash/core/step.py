@@ -1,0 +1,262 @@
+"""Public functional stepping API for hflash (`reset`, `resume`, `observe`, `step`, `step_pure`, `detach_state`)."""
+from __future__ import annotations
+
+from typing import Literal, Optional
+
+import torch
+
+from hflash.core.linear_kernel import compute_phi, compute_y_true, step_linear
+from hflash.core.rng import step_noise_stateless
+from hflash.core.types import GradConfig, ProcessBatch, SimState, StepOut
+from hflash.protocol.obs import Obs, build_obs, unpermute_action
+
+
+def reset(batch: ProcessBatch, *, calm: bool = False) -> SimState:
+    """Create initial `SimState` at decision 0 using stateless PRNG (strictly reproducible)."""
+    ncv, nmv, nd, nq, ndq, nu = batch.dims
+    c, s, n, dev, f, dmax = batch.c, batch.start, batch.n, batch.device, batch.dtype, batch.dmax
+    s0 = torch.full((n,), batch.s0, dtype=torch.long, device=dev)
+    P = batch.params(s0)
+    t0 = batch.task(s0)
+    w = torch.cat((s["ue"], P["dlev"]), dim=1) if ndq > 0 else s["ue"]
+    bias = P["bias"] if "bias" in P else c["bias"]
+    fast = (P["K"] * w[:, None, :]).sum(dim=-1) + bias
+    ig = c["integ"] > 0
+    rest = torch.where(ig, -c["lam"] * (s["v"] - c["vc"]), fast)
+    d0 = P["dlev"] if ndq > 0 else torch.zeros(n, 0, dtype=f, device=dev)
+    yt = compute_y_true(s["v"], P, d0, c)
+
+    if calm:
+        y = yt.clone()
+    else:
+        z, _ = step_noise_stateless(batch.seed, -1, n, batch.nnorm, batch.nuni, device=dev, dtype=f)
+        y = yt + c["nw"] * z[:, ndq : ndq + ncv]
+
+    tgt = t0["tgt"]
+    zc = torch.zeros(n, ncv, dtype=f, device=dev)
+    phi0 = compute_phi(s["un"], d0, c)
+    dead0 = (P["dead"] / phi0[:, None, None]).round().clamp(0, dmax).long()
+    mx0 = s["mx"] if "mx" in s else torch.zeros(n, 1, dtype=f, device=dev)
+
+    return SimState(
+        u=s["u"].clone(),
+        prev_u=(s["un"] * c["mvm"]).clone(),
+        ua=s["un"].clone(),
+        xv=s["un"].clone(),
+        buf=w[:, None, :].expand(n, dmax + 1, nu).contiguous(),
+        sr=w[:, None, :, None].expand(n, ncv, nu, 2).contiguous(),
+        si=torch.zeros(n, ncv, nu, 2, dtype=f, device=dev),
+        l1=rest.clone(),
+        l2=rest.clone(),
+        v=s["v"].clone(),
+        fl=rest.clone(),
+        mx=mx0.clone(),
+        ou=torch.zeros(n, ndq, dtype=f, device=dev),
+        d=d0.clone(),
+        odr=zc.clone(),
+        od=zc.clone(),
+        ys=yt.clone(),
+        cn=zc.clone(),
+        held=yt.clone(),
+        pend=yt.clone(),
+        age=c["an_T"].clone(),
+        bad=zc.clone(),
+        dropped=torch.zeros(n, ncv, dtype=torch.bool, device=dev),
+        last=y.clone(),
+        y=y.clone(),
+        prev_y=y.clone(),
+        yt=yt.clone(),
+        target=tgt.clone(),
+        last_target=tgt.clone(),
+        thist=tgt[:, None, :].expand(n, dmax + 1, ncv).contiguous(),
+        rhist=t0["rtgt"][:, None, :].expand(n, dmax + 1, ncv).contiguous(),
+        alo=torch.zeros(n, dmax + 1, ncv, dtype=f, device=dev),
+        ahi=torch.zeros(n, dmax + 1, ncv, dtype=f, device=dev),
+        lo=t0["lo"][:, None, :].expand(n, dmax + 1, ncv).contiguous(),
+        hi=t0["hi"][:, None, :].expand(n, dmax + 1, ncv).contiguous(),
+        fail=torch.zeros(n, dtype=torch.bool, device=dev),
+        tripped=torch.zeros(n, dtype=torch.bool, device=dev),
+        phi=phi0,
+        dead_steps=dead0,
+    )
+
+
+def detach_state(state: SimState, mask: Optional[torch.Tensor] = None) -> SimState:
+    """Truncated-BPTT graph cut across the entire batch (`mask=None`) or selected episodes (`mask`: (B,) bool)."""
+    return state.detach(mask=mask)
+
+
+def resume(batch: ProcessBatch, state: SimState, *, calm: bool = False) -> SimState:
+    """Carry a previous window's ending state into a continuation `ProcessBatch`.
+
+    Detaches gradients and cleanly resets any episode that previously failed or tripped.
+    """
+    st = detach_state(state)
+    f = st.fail | st.tripped
+    if bool(f.any()):
+        rest = reset(batch, calm=calm)
+        merged = {}
+        for field_name in st.__dataclass_fields__:
+            v_cur = getattr(st, field_name)
+            v_rst = getattr(rest, field_name)
+            mv = f.to(v_cur.device).view(-1, *([1] * (v_cur.ndim - 1)))
+            merged[field_name] = torch.where(mv, v_rst, v_cur)
+        st = SimState(**merged)
+    return st
+
+
+def _apply_phys_map_to_obs(obs: Obs, batch: ProcessBatch) -> Obs:
+    """Apply mechanistic `batch.meta['phys_map']` affine engineering units to a `physical` `Obs`."""
+    pm = batch.meta.get("phys_map")
+    if pm is None:
+        return obs
+    cv_off = pm["cv_offset"].to(device=batch.device, dtype=obs["cv_value"].dtype)
+    cv_sc = pm["cv_scale"].to(device=batch.device, dtype=obs["cv_value"].dtype)
+    mv_off = pm["mv_offset"].to(device=batch.device, dtype=obs["mv_pos"].dtype)
+    mv_sc = pm["mv_scale"].to(device=batch.device, dtype=obs["mv_pos"].dtype)
+    if batch.row_perm is not None:
+        rperm = batch.row_perm.to(device=batch.device, dtype=torch.long)
+        if rperm.ndim == 1:
+            cv_off = cv_off.index_select(1, rperm)
+            cv_sc = cv_sc.index_select(1, rperm)
+        else:
+            cv_off = torch.gather(cv_off, 1, rperm)
+            cv_sc = torch.gather(cv_sc, 1, rperm)
+    if batch.mv_perm is not None:
+        mperm = batch.mv_perm.to(device=batch.device, dtype=torch.long)
+        if mperm.ndim == 1:
+            mv_off = mv_off.index_select(1, mperm)
+            mv_sc = mv_sc.index_select(1, mperm)
+        else:
+            mv_off = torch.gather(mv_off, 1, mperm)
+            mv_sc = torch.gather(mv_sc, 1, mperm)
+
+    out = dict(obs)
+    cm = obs["cv_mask"]
+    known = obs["cv_known"] > 0
+    zero_c = torch.zeros_like(obs["cv_value"])
+    out["cv_value"] = torch.where(known, cv_off + obs["cv_value"] * cv_sc, zero_c) * cm
+    out["cv_prev"] = torch.where(known, cv_off + obs["cv_prev"] * cv_sc, zero_c) * cm
+    out["cv_target"] = (cv_off + obs["cv_target"] * cv_sc) * cm
+    out["cv_prev_target"] = (cv_off + obs["cv_prev_target"] * cv_sc) * cm
+    out["cv_lo"] = (cv_off + obs["cv_lo"] * cv_sc) * cm
+    out["cv_hi"] = (cv_off + obs["cv_hi"] * cv_sc) * cm
+    out["cv_band"] = (obs["cv_band"] * cv_sc) * cm
+
+    mm = obs["mv_mask"]
+    out["mv_pos"] = (mv_off + obs["mv_pos"] * mv_sc) * mm
+    out["mv_prev_pos"] = (mv_off + obs["mv_prev_pos"] * mv_sc) * mm
+    out["mv_lo"] = (mv_off + obs["mv_lo"] * mv_sc) * mm
+    out["mv_hi"] = (mv_off + obs["mv_hi"] * mv_sc) * mm
+    out["mv_slew"] = (obs["mv_slew"] * mv_sc) * mm
+    return out  # type: ignore[return-value]
+
+
+def observe(
+    batch: ProcessBatch,
+    state: SimState,
+    k: int,
+    units: Literal["normalized", "physical"] = "normalized",
+    unpaired: bool = False,
+    *,
+    apply_phys_map: bool = True,
+) -> Obs:
+    """Construct the semantic public observation `Obs` at decision `k`.
+
+    Applies `batch.blind` (DV masking), `unpaired` (`pairing=0, gain_sign=0`),
+    `batch.row_perm` / `batch.mv_perm` (CV/MV slot permutations), and when
+    `units == "physical"` and `apply_phys_map=True`, maps mechanistic batches
+    carrying `batch.meta["phys_map"]` into true engineering units.
+    """
+    c = batch.c
+    t = batch.task(batch.seg_at(k), k)
+    rowm = c["rowm"] * (1.0 - c["dvr"]) if batch.blind else c["rowm"]
+    known = ((state.bad <= 0) & (~state.dropped)).to(state.y.dtype)
+    age = torch.where(c["an_T"] > 0, state.age, torch.zeros_like(state.age))
+    obs = build_obs(
+        y=state.y,
+        prev_y=state.prev_y,
+        target=state.target,
+        prev_target=state.last_target,
+        lo=t["plo"],
+        hi=t["phi"],
+        scale=t["scale"],
+        cv_mask=rowm,
+        cv_is_tracked=c["trk"],
+        cv_is_zone=c["zon"],
+        cv_is_dv=c["dvr"],
+        cv_known=known,
+        cv_age=age,
+        cv_priority=t["cvw"],
+        u=state.u,
+        prev_u=state.prev_u,
+        u_lo=t["ulo"],
+        u_hi=t["uhi"],
+        slew=c["slew"],
+        mv_mask=c["mvm"],
+        pairing=c["link"],
+        gain_sign=c["psign"],
+        dt=c["dt"],
+        units=units,
+        unpaired=unpaired,
+        row_perm=batch.row_perm,
+        mv_perm=batch.mv_perm,
+    )
+    if units == "physical" and apply_phys_map:
+        return _apply_phys_map_to_obs(obs, batch)
+    return obs
+
+
+def step(
+    batch: ProcessBatch,
+    state: SimState,
+    action: torch.Tensor,
+    k: int,
+    grad_cfg: GradConfig = GradConfig(),
+    calm: bool = False,
+    *,
+    unpermute: bool = True,
+) -> tuple[SimState, StepOut]:
+    """Advance one differentiable decision step `k -> k+1`.
+
+    Args:
+        batch: ProcessBatch of B episodes.
+        state: current SimState (never mutated in place).
+        action: (B, nmv) move commands in [-1, 1] of slew limit (in public permuted order if
+                `batch.mv_perm` is set and `unpermute=True`).
+        k: current decision index.
+        grad_cfg: GradConfig controlling STE modes, exact Jacobian grads, and guard mode.
+        calm: if True, zeroes stochastic step noise (deterministic scheduled events & FaultSpec remain active).
+        unpermute: if True (default) and `batch.mv_perm` is set, maps `action` back to canonical plant order.
+    """
+    a_in = unpermute_action(action, batch.mv_perm) if (unpermute and batch.mv_perm is not None) else action
+    if calm:
+        z = torch.zeros(batch.n, batch.nnorm, dtype=batch.dtype, device=batch.device)
+        # Uniform = 1.0 disables stochastic spikes & random bad-quality triggers;
+        # keep stateless u5 active when declarative FaultSpec is attached so dropout faults still fire.
+        u = torch.ones(batch.n, batch.nuni, dtype=batch.dtype, device=batch.device)
+        if batch.faults is not None:
+            _, u_st = step_noise_stateless(batch.seed, k, batch.n, 1, batch.nuni, device=batch.device, dtype=batch.dtype)
+            u[:, 4 * batch.ncv : 5 * batch.ncv] = u_st[:, 4 * batch.ncv : 5 * batch.ncv]
+    else:
+        z, u = step_noise_stateless(batch.seed, k, batch.n, batch.nnorm, batch.nuni, device=batch.device, dtype=batch.dtype)
+    return step_linear(batch, state, a_in, k, z_norm=z, u_uni=u, grad_cfg=grad_cfg)
+
+
+def step_pure(
+    batch: ProcessBatch,
+    state: SimState,
+    action: torch.Tensor,
+    k: int,
+    grad_cfg: GradConfig = GradConfig(),
+    calm: bool = False,
+    *,
+    unpermute: bool = True,
+) -> tuple[SimState, StepOut]:
+    """Referentially transparent counterfactual step (zero side effects on `batch` or `state`).
+
+    Because `hflash` uses stateless SplitMix64 noise and pure out-of-place tensor ops, repeated
+    calls at identical `(batch, state, k)` with different counterfactual actions share exact noise
+    and leave `state` and `batch` untouched.
+    """
+    return step(batch, state, action, k, grad_cfg=grad_cfg, calm=calm, unpermute=unpermute)
