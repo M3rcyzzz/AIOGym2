@@ -1,0 +1,195 @@
+"""Decoupled replay exporter for AIOGym-Bench H5 (zero `aio` coupling).
+
+Runs every compared controller on the EXACT same episode, same event schedule, and same noise
+realization, exporting strict RFC-8259 JSON via `dumps_strict`.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Literal, Optional
+
+import torch
+
+from hflash.bench.runner import PrivilegedRunner, PublicRunner
+from hflash.bench.scale import BENCH_VERSION, FrozenScale, dumps_strict
+from hflash.core.types import BIG, HORIZON, ProcessBatch
+
+
+def _round_list(xs: list[Any], digits: int = 5) -> list[Any]:
+    out = []
+    for x in xs:
+        if isinstance(x, list):
+            out.append(_round_list(x, digits))
+        elif isinstance(x, bool):
+            out.append(x)
+        elif isinstance(x, (int, float)):
+            out.append(round(float(x), digits))
+        else:
+            out.append(x)
+    return out
+
+
+@torch.no_grad()
+def export_replay(
+    batch: ProcessBatch,
+    controllers: dict[str, Any],
+    *,
+    index: int = 0,
+    steps: Optional[int] = None,
+    units: Literal["normalized", "physical"] = "normalized",
+    unpaired: bool = False,
+    scale: Optional[FrozenScale] = None,
+    out_path: Optional[Path | str] = None,
+    meta: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """Run all `controllers` on the exact same episode `index` of `batch` and export a replay dict.
+
+    Public controllers run via `PublicRunner`; privileged controllers (`PRIVILEGED=True`) run via
+    `PrivilegedRunner` and are explicitly tagged `privileged: true` in the replay payload.
+    """
+    if not (0 <= int(index) < batch.n):
+        raise IndexError(f"index={index} out of range for batch.n={batch.n}")
+    i = int(index)
+    n_steps = int(steps if steps is not None else HORIZON)
+    c = batch.c
+
+    n_rows = int((c["rowm"][i] > 0.5).sum().item())
+    n_mvs = int((c["mvm"][i] > 0.5).sum().item())
+    row_slice = slice(0, n_rows if n_rows > 0 else batch.ncv)
+    mv_slice = slice(0, n_mvs if n_mvs > 0 else batch.nmv)
+
+    def _role(r: int) -> str:
+        if float(c["trk"][i, r]) > 0.5:
+            return "tracked"
+        if float(c["zon"][i, r]) > 0.5:
+            return "zone"
+        return "dv"
+
+    pair_mat = c["link"][i]
+    rows_info = []
+    for r in range(batch.ncv):
+        if float(c["rowm"][i, r]) <= 0.5:
+            continue
+        mv_hits = (pair_mat[r] > 0.5).nonzero().flatten().tolist()
+        rows_info.append(
+            {
+                "index": r,
+                "name": batch.row_names[r] if r < len(batch.row_names) else f"cv_{r}",
+                "role": _role(r),
+                "integrating": bool(float(c["integ"][i, r]) > 0.5),
+                "band": round(float(c["bandf"][i, r]), 5),
+                "mv": int(mv_hits[0]) if mv_hits else None,
+            }
+        )
+
+    mvs_info = []
+    for j in range(batch.nmv):
+        if float(c["mvm"][i, j]) <= 0.5:
+            continue
+        row_hits = (pair_mat[:, j] > 0.5).nonzero().flatten().tolist()
+        mvs_info.append(
+            {
+                "index": j,
+                "name": batch.mv_names[j] if j < len(batch.mv_names) else f"mv_{j}",
+                "slew": round(float(c["slew"][i, j]), 5),
+                "sign": int(round(float(c["psign"][i, j]))),
+                "row": int(row_hits[0]) if row_hits else None,
+            }
+        )
+
+    events = []
+    segments = []
+    for e in range(batch.nseg):
+        sk = int(batch.seg_k[i, e].item())
+        if sk >= BIG:
+            continue
+        t_seg = batch.task(torch.full((batch.n,), e, dtype=torch.long, device=batch.device))
+        lo_s = [None if abs(float(v)) > 1e5 else round(float(v), 5) for v in t_seg["lo"][i, row_slice].tolist()]
+        hi_s = [None if abs(float(v)) > 1e5 else round(float(v), 5) for v in t_seg["hi"][i, row_slice].tolist()]
+        segments.append(
+            {
+                "k": sk,
+                "lo": lo_s,
+                "hi": hi_s,
+                "weight": _round_list(t_seg["cvw"][i, row_slice].tolist(), 3),
+                "u_lo": _round_list(t_seg["ulo"][i, mv_slice].tolist(), 4),
+                "u_hi": _round_list(t_seg["uhi"][i, mv_slice].tolist(), 4),
+                "reachable": _round_list(t_seg["rtgt"][i, row_slice].tolist(), 5),
+            }
+        )
+        if e >= 1 and int(batch.kinds[i, e].item()) >= 0:
+            events.append(
+                {
+                    "k": sk,
+                    "kind_id": int(batch.kinds[i, e].item()),
+                    "ramp": int(round(float(batch.ramp[i, e].item()))),
+                }
+            )
+
+    pub_runner = PublicRunner(units=units, unpaired=unpaired)
+    priv_runner = PrivilegedRunner(units=units, unpaired=unpaired)
+
+    ctl_out: dict[str, Any] = {}
+    for name, ctl in controllers.items():
+        is_priv = bool(getattr(ctl, "PRIVILEGED", False))
+        runner = priv_runner if is_priv else pub_runner
+        res = runner.run([batch], ctl, steps=n_steps, trace_indices=[i])
+        assert res.trace is not None
+        unit_l = float(res.unit_losses[i].item())
+        entry: dict[str, Any] = {
+            "privileged": is_priv,
+            "mean_loss": round(unit_l, 6),
+            "failed": bool(res.failed[0, i].item()),
+            "tripped": bool(res.tripped[0, i].item()),
+            "y_true": [_round_list(step["y_true"][0][row_slice], 5) for step in res.trace],
+            "y_meas": [_round_list(step["y_meas"][0][row_slice], 5) for step in res.trace],
+            "target": [_round_list(step["target"][0][row_slice], 5) for step in res.trace],
+            "ref": [_round_list(step["ref"][0][row_slice], 5) for step in res.trace],
+            "ok_lo": [_round_list(step["ok_lo"][0][row_slice], 5) for step in res.trace],
+            "ok_hi": [_round_list(step["ok_hi"][0][row_slice], 5) for step in res.trace],
+            "u": [_round_list(step["u"][0][mv_slice], 4) for step in res.trace],
+            "outside": [step["outside"][0][row_slice] for step in res.trace],
+            "loss": [round(float(step["loss"][0]), 5) for step in res.trace],
+        }
+        if scale is not None and scale.hold_losses.size == batch.n:
+            card = scale.scorecard(
+                res.unit_losses,
+                safe_pct=res.safe_pct,
+                in_spec_pct=res.in_spec_pct,
+                controller=name,
+                privileged=is_priv,
+                official=False,
+                n_bootstrap=200,
+            )
+            entry["aiogym_score"] = card["per_unit_score"][i]
+        ctl_out[name] = entry
+
+    payload: dict[str, Any] = {
+        "schema": "aiogym-bench-replay/1.0",
+        "version": BENCH_VERSION,
+        "index": i,
+        "steps": n_steps,
+        "dt_s": float(c["dt"][i].item()),
+        "k_first": int(batch.k_first[i].item()),
+        "units": units,
+        "unpaired": bool(unpaired),
+        "struct": {
+            "ncv": len(rows_info),
+            "nmv": len(mvs_info),
+            "rows": rows_info,
+            "mvs": mvs_info,
+        },
+        "events": events,
+        "segments": segments,
+        "controllers": ctl_out,
+    }
+    if meta:
+        payload["meta"] = meta
+
+    if out_path is not None:
+        p = Path(out_path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(p.suffix + ".tmp")
+        tmp.write_text(dumps_strict(payload), encoding="utf-8")
+        tmp.replace(p)
+    return payload
