@@ -10,11 +10,12 @@ def main() -> None:
     batches = hflash.build_suite_batches(suite, n_units=4, n_windows=1, seed=501_001)
 
     # Compute causal 0-point (Hold) and 100-point (Oracle-Anchor) anchors
+    # Note: auto-horizon automatically covers long transport dead times on synth-12x5 (dmax=128).
     refs = hflash.compute_frozen_oracle_anchor(
         batches,
         steps=steps,
-        oracle_cfg=dict(horizon=12, iters=3, every=3),
-        exact_cfg=dict(horizon=24),
+        oracle_cfg=dict(horizon=16, iters=3, every=4),
+        exact_cfg=dict(horizon=60),
         include_hold=True,
         suite_name=suite,
     )
@@ -23,9 +24,9 @@ def main() -> None:
 
     controllers = [
         ("Hold", hflash.Hold()),
-        ("SIMC-PI", hflash.SIMCPI.from_batch(batches[0], horizon=30)),
-        ("Static-MPC", hflash.StaticMPC.from_batch(batches[0], horizon=30)),
-        ("Adaptive-MPC", hflash.AdaptiveMPC.from_batch(batches[0], horizon=30)),
+        ("SIMC-PI", hflash.SIMCPI.from_batch(batches[0])),
+        ("Static-MPC", hflash.StaticMPC.from_batch(batches[0])),
+        ("Adaptive-MPC", hflash.AdaptiveMPC.from_batch(batches[0])),
     ]
 
     print(f"AIOGym-Bench H5 quick scorecard ({suite}, n={batches[0].n}, steps={steps}):")

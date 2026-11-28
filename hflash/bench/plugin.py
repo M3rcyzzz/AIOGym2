@@ -57,9 +57,9 @@ def _build_builtin(
             kw["test_steps"] = int(arg)
         return StepTestMPC(**kw), {"name": "step_test_mpc", "builtin": True, "privileged": False}
     if name == "exact_linear_now":
-        return ExactLinearNow(horizon=min(horizon, 40)), {"name": "exact_linear_now", "builtin": True, "privileged": True}
+        return ExactLinearNow(horizon=horizon), {"name": "exact_linear_now", "builtin": True, "privileged": True}
     if name == "oracle_nmpc":
-        return OracleNMPC(horizon=min(horizon, 24)), {"name": "oracle_nmpc", "builtin": True, "privileged": True}
+        return OracleNMPC(horizon=min(horizon, 24), linear_horizon=horizon), {"name": "oracle_nmpc", "builtin": True, "privileged": True}
 
     if name in ("simc_pi", "static_mpc", "adaptive_mpc"):
         if batch is None:

@@ -158,6 +158,7 @@ class FrozenScale:
     suite: str = ""
     anchor_sources: tuple[str, ...] = ("oracle_nmpc", "exact_linear_now")
     batch_sha256: str = ""
+    strict_anchors: bool = True
 
     def __post_init__(self) -> None:
         for src in self.anchor_sources:
@@ -165,6 +166,15 @@ class FrozenScale:
                 raise ValueError(f"Non-causal anchor {src!r} is strictly forbidden from the 0-100 AIOGym scale")
         if self.hold_losses.shape != self.oracle_losses.shape or self.hold_losses.ndim != 1 or self.hold_losses.size == 0:
             raise ValueError("hold_losses and oracle_losses must be non-empty 1D arrays of matching length")
+        if self.strict_anchors and bool(np.any(self.oracle_losses > self.hold_losses + 1e-9)):
+            bad = np.flatnonzero(self.oracle_losses > self.hold_losses + 1e-9)
+            worst = int(bad[0])
+            raise ValueError(
+                f"Inverted benchmark anchors on suite {self.suite!r}: oracle_losses > hold_losses on "
+                f"{bad.size}/{self.hold_losses.size} unit(s) (e.g. unit {worst}: "
+                f"oracle={self.oracle_losses[worst]:.4f} > hold={self.hold_losses[worst]:.4f}). "
+                "Increase Oracle horizon for long-delay channels or inspect with `audit_suite_anchors`."
+            )
 
     @classmethod
     def from_anchors(
@@ -175,6 +185,7 @@ class FrozenScale:
         suite: str = "",
         anchor_sources: Sequence[str] = ("oracle_nmpc", "exact_linear_now"),
         batch_sha256: str = "",
+        strict_anchors: bool = True,
     ) -> "FrozenScale":
         h = _to_f64_array(hold_losses)
         o = _to_f64_array(oracle_losses)
@@ -186,6 +197,7 @@ class FrozenScale:
             suite=suite,
             anchor_sources=tuple(anchor_sources),
             batch_sha256=batch_sha256,
+            strict_anchors=strict_anchors,
         )
 
     @classmethod

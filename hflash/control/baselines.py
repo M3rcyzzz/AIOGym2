@@ -27,6 +27,7 @@ from hflash.control.dmc import (
     DEFAULT_HORIZON,
     DMCSolver,
     NominalModel,
+    effective_horizon,
     spd_solve,
     step_responses,
 )
@@ -301,9 +302,10 @@ class SIMCPI:
         self._reset_internal()
 
     @classmethod
-    def from_batch(cls, batch: ProcessBatch, *, horizon: int = DEFAULT_HORIZON, **kwargs) -> "SIMCPI":
+    def from_batch(cls, batch: ProcessBatch, *, horizon: int = DEFAULT_HORIZON, auto_horizon: bool = True, **kwargs) -> "SIMCPI":
         """Extract frozen t=0 commissioning `NominalModel` from `batch` and immediately discard `batch`."""
-        nom = step_responses(batch, seg=0, k=0, horizon=horizon, apply_public_perm=True).to_nominal_model()
+        eff_h = effective_horizon(batch, horizon, seg=0) if auto_horizon else int(horizon)
+        nom = step_responses(batch, seg=0, k=0, horizon=eff_h, apply_public_perm=True).to_nominal_model()
         return cls(nom, **kwargs)
 
     def _reset_internal(self) -> None:
@@ -452,10 +454,11 @@ class StaticMPC:
         self._reset_internal()
 
     @classmethod
-    def from_batch(cls, batch: ProcessBatch, *, horizon: int = DEFAULT_HORIZON, **kwargs) -> "StaticMPC":
+    def from_batch(cls, batch: ProcessBatch, *, horizon: int = DEFAULT_HORIZON, auto_horizon: bool = True, **kwargs) -> "StaticMPC":
         """Extract frozen t=0 commissioning `NominalModel` from `batch` and discard `batch` completely."""
-        nom = step_responses(batch, seg=0, k=0, horizon=horizon, apply_public_perm=True).to_nominal_model()
-        return cls(nom, horizon=horizon, **kwargs)
+        eff_h = effective_horizon(batch, horizon, seg=0) if auto_horizon else int(horizon)
+        nom = step_responses(batch, seg=0, k=0, horizon=eff_h, apply_public_perm=True).to_nominal_model()
+        return cls(nom, horizon=eff_h, **kwargs)
 
     def _reset_internal(self) -> None:
         self._y_free: Optional[torch.Tensor] = None  # (B, H+1, ncv): predictions for k..k+H
@@ -900,9 +903,10 @@ class AdaptiveMPC:
         self._reset_internal()
 
     @classmethod
-    def from_batch(cls, batch: ProcessBatch, *, horizon: int = DEFAULT_HORIZON, **kwargs) -> "AdaptiveMPC":
-        nom = step_responses(batch, seg=0, k=0, horizon=horizon, apply_public_perm=True).to_nominal_model()
-        return cls(nom, horizon=horizon, **kwargs)
+    def from_batch(cls, batch: ProcessBatch, *, horizon: int = DEFAULT_HORIZON, auto_horizon: bool = True, **kwargs) -> "AdaptiveMPC":
+        eff_h = effective_horizon(batch, horizon, seg=0) if auto_horizon else int(horizon)
+        nom = step_responses(batch, seg=0, k=0, horizon=eff_h, apply_public_perm=True).to_nominal_model()
+        return cls(nom, horizon=eff_h, **kwargs)
 
     def _reset_internal(self) -> None:
         B, _, ncv, nmv = self._S0.shape

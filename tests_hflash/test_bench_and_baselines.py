@@ -1263,3 +1263,19 @@ def test_suites_pack_cache_plugin_replay_and_cli(tmp_path: pathlib.Path):
             assert parsed["aiogym_score"] > 0.0
         if "audit" in cmd or "check" in cmd:
             assert parsed["passed"] is True
+
+
+def test_frozen_scale_rejects_inverted_anchors_and_auto_horizon_covers_long_delay():
+    # P0-B: FrozenScale must reject inverted anchors (oracle_losses > hold_losses) by default
+    with pytest.raises(ValueError, match="Inverted benchmark anchors"):
+        FrozenScale.from_anchors([10.0, 5.0, 8.0], [2.0, 6.5, 1.0], suite="inverted-check")
+
+    # P0-A: effective_horizon expands automatically on long-delay synth-12x5 batches
+    from hflash.bench.suites import build_suite_batches
+    from hflash.control.dmc import effective_horizon
+
+    b = build_suite_batches("synth-12x5", n_units=4, n_windows=1, seed=501_001)[0]
+    eff_h = effective_horizon(b, 24)
+    assert eff_h > 60, f"Expected effective_horizon to cover long dead times on synth-12x5, got {eff_h}"
+    ctl = StaticMPC.from_batch(b, horizon=24)
+    assert ctl.horizon == eff_h

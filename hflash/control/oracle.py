@@ -18,7 +18,7 @@ from typing import Any, Optional, Sequence
 
 import torch
 
-from hflash.control.dmc import DMCSolver, StepResponseModel, step_responses
+from hflash.control.dmc import DMCSolver, StepResponseModel, effective_horizon, step_responses
 from hflash.core.linear_kernel import HUBER, huber
 from hflash.core.step import step_pure
 from hflash.core.types import HORIZON, L_FAIL, GradConfig, ProcessBatch, SimState
@@ -56,12 +56,14 @@ class ExactLinearNow:
         zone_backoff: float = 0.25,
         relinearize_every: int = 5,
         use_steady_layer: bool = True,
+        auto_horizon: bool = True,
     ) -> None:
         self.horizon = int(horizon)
         self.move_suppression = float(move_suppression)
         self.zone_backoff = float(zone_backoff)
         self.relinearize_every = max(1, int(relinearize_every))
         self.use_steady_layer = bool(use_steady_layer)
+        self.auto_horizon = bool(auto_horizon)
         self._solver: Optional[DMCSolver] = None
         self._sr: Optional[StepResponseModel] = None
         self._last_seg: Optional[torch.Tensor] = None
@@ -94,10 +96,11 @@ class ExactLinearNow:
             or ((k - self._last_k) >= max(10, self.relinearize_every * 2))
         )
         if need_refresh:
-            sr = step_responses(fz, seg=0, k=0, horizon=self.horizon, state=state, apply_public_perm=False)
+            eff_h = effective_horizon(fz, self.horizon, seg=0) if self.auto_horizon else self.horizon
+            sr = step_responses(fz, seg=0, k=0, horizon=eff_h, state=state, apply_public_perm=False)
             solver = DMCSolver(
                 sr.S_pub,
-                horizon=self.horizon,
+                horizon=eff_h,
                 move_suppression=self.move_suppression,
                 zone_backoff=self.zone_backoff,
                 use_steady_layer=self.use_steady_layer,
@@ -392,10 +395,13 @@ class OracleNMPC:
             t_task = fz.task(torch.zeros(fz.n, dtype=torch.long, device=fz.device))
             ulo, uhi = t_task["ulo"], t_task["uhi"]
 
-            # Warm-start candidates: shifted previous plan + scaled ExactLinearNow plans
+            # Warm-start candidates: stationary Hold, shifted previous plan, and scaled ExactLinearNow plans
             U_lin = self._linear.plan_positions(batch, state, k, plan_horizon=self.horizon)
             u0 = state.u[None, :, :]
-            cands = [torch.minimum(torch.maximum(self._plan, ulo[None]), uhi[None])]
+            cands = [
+                torch.minimum(torch.maximum(u0.expand_as(U_lin), ulo[None]), uhi[None]),
+                torch.minimum(torch.maximum(self._plan, ulo[None]), uhi[None]),
+            ]
             for g_scale in self.gains:
                 cands.append(torch.minimum(torch.maximum(u0 + g_scale * (U_lin - u0), ulo[None]), uhi[None]))
 

@@ -137,6 +137,16 @@ def test_hflash_examples_run_cleanly(script_name: str):
         check=True,
     )
     assert proc.stdout.strip(), f"Example {script_name} produced empty stdout"
+    if script_name == "04_aiogym_bench_eval.py":
+        scores = {}
+        for line in proc.stdout.splitlines():
+            parts = [p.strip() for p in line.split("|")]
+            if len(parts) == 6 and parts[0] in ("Hold", "SIMC-PI", "Static-MPC", "Adaptive-MPC", "Oracle-Anchor"):
+                scores[parts[0]] = float(parts[1])
+        assert set(scores) == {"Hold", "SIMC-PI", "Static-MPC", "Adaptive-MPC", "Oracle-Anchor"}, proc.stdout
+        assert abs(scores["Hold"] - 0.0) < 1e-6, scores
+        assert abs(scores["Oracle-Anchor"] - 100.0) < 1e-6, scores
+        assert scores["Static-MPC"] > 50.0, scores
 
 
 def test_citations_merged_without_duplicates_and_docs_clean():

@@ -31,6 +31,46 @@ LONG_MOVE_TIMES: tuple[int, ...] = (0, 1, 3, 6, 10, 16, 26, 42)
 ZONE_WEIGHT_FACTOR: float = 10.0
 
 
+def effective_horizon(
+    batch: ProcessBatch,
+    horizon: int,
+    *,
+    seg: int = 0,
+    margin: int = 24,
+    max_horizon: int = 160,
+) -> int:
+    """Expand a requested DMC horizon when active channels carry longer transport dead times.
+
+    Prevents step-response truncation (`dead >= horizon`) on long-delay suites (`dmax=128`) where
+    a short horizon would leave the step-response matrix identically zero on delayed channels.
+    """
+    h_req = max(1, int(horizon))
+    c = batch.c
+    nmv = batch.nmv
+    max_dead = 0
+    if len(batch.mech_groups) == 0 and nmv > 0:
+        seg_t = torch.full((batch.n,), int(seg), dtype=torch.long, device=batch.device)
+        P = batch.params(seg_t)
+        if "dead" in P:
+            dead = P["dead"][:, :, :nmv]
+            row_on = (c["trk"] + c["zon"]) > 0
+            mv_on = c["mvm"] > 0
+            k_on = P["K"][:, :, :nmv].abs() > 1e-8
+            mask = row_on[:, :, None] & mv_on[:, None, :] & k_on
+            if bool(mask.any()):
+                phi_min = 1.0
+                if "warp" in c and bool((c["warp"] > 0).any()):
+                    phi_min = 0.5
+                max_dead = int(math.ceil(float(dead[mask].max().item()) / phi_min))
+    elif len(batch.mech_groups) > 0:
+        for grp in batch.mech_groups:
+            din = getattr(grp, "din", None)
+            if isinstance(din, torch.Tensor) and din.numel() > 0:
+                max_dead = max(max_dead, int(din.max().item()))
+    cap = min(int(max_horizon), int(batch.dmax) + int(margin))
+    return max(h_req, min(cap, max_dead + int(margin))) if max_dead > 0 else h_req
+
+
 def spd_solve(H: torch.Tensor, G: torch.Tensor) -> torch.Tensor:
     """Solve `H X = G` for batched symmetric positive definite `H (B, k, k)` and `G (B, k, r)` or `(B, k)`.
 
