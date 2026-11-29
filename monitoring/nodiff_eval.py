@@ -208,7 +208,7 @@ def run_eval(argv: Optional[list[str]] = None) -> dict[str, Any]:
             seed=2_000_000,
             n_per_slice=a.slices_n,
             n_blind=a.slices_n,
-            include_multiscale=False,
+            include_large=False,
         )
         slices["step_load_shock"] = hflash.build(
             a.slices_n,
