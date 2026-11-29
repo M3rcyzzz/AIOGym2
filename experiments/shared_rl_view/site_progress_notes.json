@@ -1,26 +1,32 @@
 {
- "as_of": "2026-11-29T13:00:00+08:00",
+ "as_of": "2026-11-29T14:45:00+08:00",
  "status": {
-  "pill": "Stage 11 training · 3-GPU parallel anti-greenhouse run live",
-  "pill_zh": "第十一阶段训练中 · 云端与双本地三卡并行反温室训练"
+  "pill": "Pivoting to Stage 12 · Zero-diff black-box DAgger → RL",
+  "pill_zh": "切向第十二阶段 · 零可微黑盒跟师纠偏与非对称强化学习"
  },
  "insights": {
   "finding_title": "Stage 10 completed its 16-hour run (531 rounds, 23.4M samples) and beat self-tuning PID across every plant size and sub-group on moving-average weights, while jumping to 74.2 (+12.0 above PID) on zero-shot 8-family mechanistic plants.",
   "finding": "The final best checkpoint (round 510) scored 48.7 on unseen 12×5 plants (all three metrics above self-tuning PID: overall 48.71 vs. 48.56, integrating levels 42.30 vs. 41.99, non-level 52.23 vs. 52.17; 57% lower total episode cost than PID) while holding 59.4–60.6 on 24×10 (+6.4 to +7.6 vs. PID) and 65.5–66.3 on 48×20 (+9.3 to +10.1 vs. PID). Evaluated zero-shot on 8 unseen mechanistic industrial plant families (64 episodes, zero trips), round 510 surged to 74.2 (+12.0 above self-tuning PID 62.2), winning 6 of 8 families — beating PID on TEP for the first time (74.8 vs. 72.4) and beating static-model MPC on Distillation column A by +17.0 points (98.2 vs. 81.2).",
   "bottleneck_title": "Zero-shot performance now cleanly beats self-tuning PID on both random linear/nonlinear batches and mechanistic plants; the remaining gap to static-model MPC (90.9) lies in tight high-gain nonlinear loops (Exothermic CSTR 50.1, Debutanizer 55.5) and extreme dead-time levels.",
   "bottleneck": "On 12×5, hidden-pairing control reached a record 22.8 (5.9× Stage 8) and post-disturbance recovery hit 51.7, while Stage 10's zero-shot mechanistic average climbed +16.7 points since Stage 8 (57.5 → 63.5 → 74.2). Closing the remaining gap to static-model MPC calls for stronger nonlinear/stiff-loop coverage and Stage 11 on our upgraded cloud+local hybrid training pipeline.",
-  "next_title": "Stage 11 is live across three parallel GPUs targeting the remaining gap to static-model MPC.",
-  "next": "Initialized from Stage 10 round-510 best weights (12×5 48.7, 8-family mechanistic 74.2), Stage 11 trains across 8 hard anti-greenhouse process families (strong nonlinearity, long dead time with inverse response, hard boundaries, turndown, multi-faults) with one cloud GPU and two local GPUs merging weights periodically while separate local evaluation tracks every merged checkpoint."
+  "next_title": "Stopped differentiable Stage 11 early at round 34 and pivoting to zero-differentiable black-box DAgger → Asymmetric RL (Stage 12).",
+  "next": "Paired round-34 diagnostics confirmed that backpropagating through the differentiable simulator over-damped actions (smaller moves, degraded boundary/nonlinear/multi-fault families) while still cutting ~20% of windows and leaving 18 mechanistic plant families unused. Stage 12 switches completely to black-box forward rollouts with parallel sequence training, 18 mechanistic dev families, strong unmeasured load shocks, Online DAgger against public-observer MPC, and long-horizon Belief-Aware Asymmetric RL."
  },
  "insights_zh": {
   "finding_title": "第十阶段圆满完成 16 小时全周期训练（531 轮、2,340 万样本），平均权重在所有尺寸与子项上全面反超自整定PID，八类工业机理零样本均分跃升至 74.2（领先自整定PID 12.0 分）。",
   "finding": "最终最佳权重（第 510 轮）在 256 台未见 12×5 装置上取得 48.7 分（合计 48.71 vs 48.56、带液位 42.30 vs 41.99、不带液位 52.23 vs 52.17 三项全超自整定PID，单回合总代价较 PID 降低 57%），大尺寸批 24×10 稳在 59.4–60.6（领先 PID 6.4–7.6 分）、48×20 稳在 65.5–66.3（领先 PID 9.3–10.1 分）。同份权重零样本直考 8 类从未训练过的经典工业机理装置（64 回合零跳停），平均分飙至 74.2（领先自整定PID 62.2 达 12.0 分），8 类中赢下 6 类：TEP 零样本历史首次反超自整定PID（74.8 vs 72.4），精馏塔 A 达 98.2 反超静态模型MPC（81.2）整整 17.0 分。",
   "bottleneck_title": "模型已在通用未见批与工业机理零样本两大战场全面超越自整定PID，距静态模型MPC（90.9）的剩余差距集中在强非线性高增益回路（放热反应釜 50.1、脱丁烷塔 55.5）与极端长纯滞后液位。",
   "bottleneck": "12×5 上不告知配对盲控最高冲至 22.8（第八阶段的 5.9 倍）、事件后恢复达 51.7；八类机理零样本均分自第八阶段以来累计暴涨 16.7 分（57.5 → 63.5 → 74.2）。下一步将在刚合入主线的新一代云端+本地混合训练管线上启动第十一阶段，直攻强非线性与极端滞后回路。",
-  "next_title": "第十一阶段已三卡并行开训，直攻距静态模型MPC 的剩余差距。",
-  "next": "基于第十阶段第 510 轮最佳权重（12×5 达 48.7、八类机理 74.2），第十一阶段在八类高难反温室工业族（强非线性、长滞后伴逆响应、硬边界贴边、大降负荷、多故障）上启动端到端可微训练；云端显卡与两台本地主机三卡并行、周期合并权重，本地异步验证持续追踪每轮合并权重成绩。"
+  "next_title": "已于第 34 轮果断止损第十一阶段可微路线，全面切向第十二阶段“零可微黑盒跟师纠偏 → 非对称强化学习”。",
+  "next": "第 34 轮配对诊断坐实：穿过可微仿真器的截断反向传播导致动作过度胆怯（边界/强非线性/多故障族反而退步），且仍有约 20% 窗口被截断、无法纳入 18 类机理装置训练。第十二阶段将彻底放弃仿真器求导，切换为纯前向黑盒并行序列训练：补强未测阶跃负荷冲击并解锁 18 类开发机理装置，先做公开观测器 MPC 在线跟师纠偏，再用长视野非对称强化学习突破老师上限。"
  },
  "timeline": [
+  {
+   "date": "2026-11-29 14:44",
+   "tone": "bad",
+   "text": "Stopped differentiable Stage 11 early at outer round 34 (2.63M env steps, all checkpoints preserved; cloud GPU released cleanly) after paired diagnostics confirmed relative action smoothing over-damped valve moves (worse on boundary parking, strong nonlinear, and multi-fault families) while differentiable BPTT still truncated ~20% of windows and excluded 18 mechanistic dev families. Pivoting to Stage 12: zero-differentiable black-box Online DAgger → long-horizon Belief-Aware Asymmetric RL.",
+   "text_zh": "第十一阶段可微训练于第 34 轮合并处果断止损停训（已释放云端显卡并保留全部权重与日志）：配对诊断坐实动作平滑相对惩罚过大导致阀门动作过度胆怯（贴边、强非线性与多故障族均出现回退），且可微截断反传仍切掉约 20% 窗口、用不上 18 类机理装置。现正式切向第十二阶段零可微黑盒主线：先在线跟师纠偏（公开观测器 MPC），再用长视野非对称强化学习突破老师上限。"
+  },
   {
    "date": "2026-11-29 12:55",
    "tone": "good",
@@ -594,14 +600,14 @@
  ],
  "runs": [],
  "sim_rl": {
-  "state": "training",
-  "pill": "Stage 11 live · 3 GPUs on 8 anti-greenhouse families",
-  "pill_zh": "第十一阶段训练中 · 三卡并行攻克八类反温室装置",
-  "title": "Stage 11 training live (3 GPUs parallel): targeting strong nonlinearity, long dead time, and hard boundaries",
-  "title_zh": "第十一阶段三卡并行训练中：直攻强非线性、长滞后与硬边界",
-  "text": "Initialized from Stage 10 best weights (12×5 48.7, 8-family mechanistic 74.2), a 96 GB cloud GPU and two local GPUs are training in parallel across 8 anti-greenhouse process families with periodic weight merging and separate local validation.",
-  "text_zh": "基于第十阶段第 510 轮最佳权重（12×5 达 48.7、八类机理 74.2），云端 96 GB 显卡与两台本地主机正三卡并行在八类反温室工业族上训练，周期性合并权重并由本地异步评估每轮合并结果。",
-  "expected_replay": "2026-11-29T16:00:00+08:00"
+  "state": "paused",
+  "pill": "Stage 11 stopped · Building Stage 12 zero-diff DAgger → RL",
+  "pill_zh": "第十一阶段已止损 · 搭建第十二阶段零可微新主线",
+  "title": "Stage 11 stopped at round 34; building Stage 12 zero-differentiable black-box DAgger → Asymmetric RL",
+  "title_zh": "第十一阶段已于第 34 轮止损，正在搭建第十二阶段零可微黑盒跟师与强化学习主线",
+  "text": "Stopped differentiable Stage 11 early after round-34 diagnostics showed over-damped valve actions. Building parallel sequence updates, 18 mechanistic dev families + strong load shocks, Online DAgger, and long-horizon Belief-Aware Asymmetric RL from Stage 10 best weights (12×5 48.7, 8-family zero-shot 74.2).",
+  "text_zh": "第 34 轮诊断坐实可微路线导致动作胆怯后已果断止损并释放云端算力。正基于第十阶段最佳权重（12×5 达 48.7、八类机理 74.2）搭建并行序列训练通道、18 类开发机理与强冲击环境、在线跟师纠偏与长视野非对称强化学习新管线。",
+  "paused_since": "2026-11-29T14:44:00+08:00"
  },
  "tables": [
   {
@@ -858,6 +864,12 @@
    "prefix": "sq-hflash-11",
    "en": "Stage 11 · Hflash 8-family anti-greenhouse differentiable training",
    "zh": "第十一阶段 · Hflash 八类反温室可微训练（强非线性 / 长滞后 / 硬边界 / 多故障）",
+   "show": true
+  },
+  {
+   "prefix": "sq-nodiff-12",
+   "en": "Stage 12 · Zero-diff black-box Online DAgger → Asymmetric RL",
+   "zh": "第十二阶段 · 零可微黑盒在线跟师纠偏 → 非对称强化学习",
    "show": true
   }
  ],
