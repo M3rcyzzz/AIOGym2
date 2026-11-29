@@ -96,7 +96,7 @@ def resolve_run_root(run_dir):
     p = Path(run_dir).expanduser()
     if (p / 'run').is_dir() or (p / 'job.json').exists():
         return p / 'run'
-    if (p / 'eval').is_dir() or (p / 'eval.jsonl').exists() or (p / 'hub_last.pt').exists():
+    if any((p / m).exists() for m in ('eval', 'eval.jsonl', 'hub_last.pt', 'hub_metrics.jsonl', 'hub.log')):
         return p
     return p / 'run'
 
@@ -620,8 +620,10 @@ def main(argv=None):
         remote_repo=a.remote_repo, remote_python=a.remote_python,
         min_age=0.0 if a.once else a.min_age,
     )
+    print(json.dumps(dict(watching=str(run_root), eval_host=a.eval_host, poll=a.poll, device=a.device)), flush=True)
     while True:
         try:
+            run_root = resolve_run_root(a.run_dir)
             done = process_once(run_root, **kw)
             for entry in done:
                 print(json.dumps(entry, ensure_ascii=False), flush=True)

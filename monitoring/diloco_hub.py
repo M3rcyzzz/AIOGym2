@@ -156,7 +156,7 @@ class DiLoCoHub:
     def __init__(self, actor_sd, *, critic_sd=None, rel_probe_sd=None, pairs=None, config=None,
                  out_dir=None, outer_lr=0.7, outer_mom=0.6, outer_ema_max=0.55,
                  base_lr=6e-5, warmup_steps=0, stable_steps=100_000, decay_steps=0, min_lr_frac=0.1,
-                 min_quorum=1, target_quorum=2, grace_s=120.0,
+                 min_quorum=1, target_quorum=2, grace_s=120.0, max_staleness=0,
                  norm_mult=3.0, norm_warmup=2, keep_eval_snaps=12):
         self.actor = _tensor_dict_to_fp32(actor_sd)
         self.outer_buf = {k: torch.zeros_like(v) for k, v in self.actor.items() if v.is_floating_point()}
@@ -178,6 +178,7 @@ class DiLoCoHub:
         self.min_quorum = max(1, int(min_quorum))
         self.target_quorum = max(self.min_quorum, int(target_quorum))
         self.grace_s = float(grace_s)
+        self.max_staleness = max(0, int(max_staleness))
         self.norm_mult = float(norm_mult)
         self.norm_warmup = int(norm_warmup)
         self.keep_eval_snaps = int(keep_eval_snaps)
@@ -284,6 +285,7 @@ class DiLoCoHub:
                 'min_quorum': self.min_quorum,
                 'target_quorum': self.target_quorum,
                 'grace_s': self.grace_s,
+                'max_staleness': self.max_staleness,
                 'pending_workers': sorted(self._pending.keys()),
                 'workers': {k: dict(v) for k, v in self.workers.items()},
                 'rejected_count': int(self.rejected_count),
@@ -302,17 +304,24 @@ class DiLoCoHub:
         subs = list(self._pending.values())
         completed_round = self.round
 
-        # 1. MVUE sample-weighted weights
-        total_env = sum(max(0, s['env_steps']) for s in subs)
-        total_steps = sum(max(0, s['steps']) for s in subs)
-        if total_env > 0:
-            weights = [max(0, s['env_steps']) / float(total_env) for s in subs]
-        elif total_steps > 0:
-            weights = [max(0, s['steps']) / float(total_steps) for s in subs]
+        # 1. MVUE sample-weighted weights with bounded-staleness damping d_i = 1 / (1 + lag_i)
+        damps = [1.0 / (1.0 + max(0, int(s.get('lag', 0)))) for s in subs]
+        env_raw = [max(0, s['env_steps']) * d for s, d in zip(subs, damps)]
+        step_raw = [max(0, s['steps']) * d for s, d in zip(subs, damps)]
+        if sum(env_raw) > 0.0:
+            tot = float(sum(env_raw))
+            weights = [x / tot for x in env_raw]
+        elif sum(step_raw) > 0.0:
+            tot = float(sum(step_raw))
+            weights = [x / tot for x in step_raw]
         else:
-            weights = [1.0 / len(subs)] * len(subs)
+            tot = float(sum(damps))
+            weights = [d / tot for d in damps]
+        step_scale = sum(w * d for w, d in zip(weights, damps))
+        max_lag = max(int(s.get('lag', 0)) for s in subs)
 
         # 2. Sample-weighted pseudo-gradient average + FP32 Outer Nesterov SGD (wd=0)
+        eff_outer_lr = self.outer_lr * step_scale
         for k, param in self.actor.items():
             if not param.is_floating_point():
                 continue
@@ -324,28 +333,33 @@ class DiLoCoHub:
             buf = self.outer_buf[k]
             buf.mul_(self.outer_mom).add_(avg_d)
             step = avg_d.add(buf, alpha=self.outer_mom)
-            param.sub_(step, alpha=self.outer_lr)
+            param.sub_(step, alpha=eff_outer_lr)
 
-        # 3. Plain sample-weighted FedAvg on PrivCritic (no Nesterov)
-        crit_subs = [(s, max(0, s['env_steps']), max(0, s['steps'])) for s in subs if s['critic'] is not None]
+        # 3. Plain sample-weighted FedAvg on PrivCritic (no Nesterov; EMA-damped when stale)
+        crit_subs = [(s, max(0, s['env_steps']) * d, max(0, s['steps']) * d, d)
+                     for s, d in zip(subs, damps) if s['critic'] is not None]
         if crit_subs:
-            c_env = sum(e for _, e, _ in crit_subs)
-            c_st = sum(st for _, _, st in crit_subs)
-            if c_env > 0:
-                cw = [e / float(c_env) for _, e, _ in crit_subs]
-            elif c_st > 0:
-                cw = [st / float(c_st) for _, _, st in crit_subs]
+            c_env = sum(e for _, e, _, _ in crit_subs)
+            c_st = sum(st for _, _, st, _ in crit_subs)
+            if c_env > 0.0:
+                cw = [e / float(c_env) for _, e, _, _ in crit_subs]
+            elif c_st > 0.0:
+                cw = [st / float(c_st) for _, _, st, _ in crit_subs]
             else:
-                cw = [1.0 / len(crit_subs)] * len(crit_subs)
+                cd_tot = float(sum(d for _, _, _, d in crit_subs))
+                cw = [d / cd_tot for _, _, _, d in crit_subs]
+            c_scale = sum(w * d for w, (_, _, _, d) in zip(cw, crit_subs))
             keys = list(crit_subs[0][0]['critic'].keys())
             new_critic = {}
             for k in keys:
                 first = crit_subs[0][0]['critic'][k]
                 if first.is_floating_point():
                     acc = torch.zeros_like(first, dtype=torch.float32)
-                    for (sub, _, _), w in zip(crit_subs, cw):
+                    for (sub, _, _, _), w in zip(crit_subs, cw):
                         if k in sub['critic']:
                             acc.add_(sub['critic'][k].float(), alpha=w)
+                    if c_scale < 1.0 and self.critic is not None and k in self.critic:
+                        acc = self.critic[k].float().mul(1.0 - c_scale).add_(acc, alpha=c_scale)
                     new_critic[k] = acc
                 else:
                     # Non-float buffers taken from highest-weight worker
@@ -353,26 +367,31 @@ class DiLoCoHub:
                     new_critic[k] = crit_subs[best_i][0]['critic'][k].detach().cpu().clone()
             self.critic = new_critic
 
-        # 4. Plain sample-weighted FedAvg on rel_probe (no Nesterov)
-        probe_subs = [(s, max(0, s['env_steps']), max(0, s['steps'])) for s in subs if s['rel_probe'] is not None]
+        # 4. Plain sample-weighted FedAvg on rel_probe (no Nesterov; EMA-damped when stale)
+        probe_subs = [(s, max(0, s['env_steps']) * d, max(0, s['steps']) * d, d)
+                      for s, d in zip(subs, damps) if s['rel_probe'] is not None]
         if probe_subs:
-            p_env = sum(e for _, e, _ in probe_subs)
-            p_st = sum(st for _, _, st in probe_subs)
-            if p_env > 0:
-                pw = [e / float(p_env) for _, e, _ in probe_subs]
-            elif p_st > 0:
-                pw = [st / float(p_st) for _, _, st in probe_subs]
+            p_env = sum(e for _, e, _, _ in probe_subs)
+            p_st = sum(st for _, _, st, _ in probe_subs)
+            if p_env > 0.0:
+                pw = [e / float(p_env) for _, e, _, _ in probe_subs]
+            elif p_st > 0.0:
+                pw = [st / float(p_st) for _, _, st, _ in probe_subs]
             else:
-                pw = [1.0 / len(probe_subs)] * len(probe_subs)
+                pd_tot = float(sum(d for _, _, _, d in probe_subs))
+                pw = [d / pd_tot for _, _, _, d in probe_subs]
+            p_scale = sum(w * d for w, (_, _, _, d) in zip(pw, probe_subs))
             keys = list(probe_subs[0][0]['rel_probe'].keys())
             new_probe = {}
             for k in keys:
                 first = probe_subs[0][0]['rel_probe'][k]
                 if first.is_floating_point():
                     acc = torch.zeros_like(first, dtype=torch.float32)
-                    for (sub, _, _), w in zip(probe_subs, pw):
+                    for (sub, _, _, _), w in zip(probe_subs, pw):
                         if k in sub['rel_probe']:
                             acc.add_(sub['rel_probe'][k].float(), alpha=w)
+                    if p_scale < 1.0 and self.rel_probe is not None and k in self.rel_probe:
+                        acc = self.rel_probe[k].float().mul(1.0 - p_scale).add_(acc, alpha=p_scale)
                     new_probe[k] = acc
                 else:
                     best_i = max(range(len(probe_subs)), key=lambda i: pw[i])
@@ -407,6 +426,7 @@ class DiLoCoHub:
             rec['total_steps'] += sub['steps']
             rec['total_env_steps'] += sub['env_steps']
             rec['last_norm'] = round(sub['norm'], 6)
+            rec['last_lag'] = int(sub.get('lag', 0))
             rec['last_seen'] = self.last_outer_step_at
             rec['accepted'] = True
 
@@ -422,9 +442,9 @@ class DiLoCoHub:
 
         # 7. Persist hub state + Outer-EMA eval snapshot
         if self.out_dir is not None:
-            self._save_state_and_snapshot_locked(worker_weights, avg_norm, d_out)
+            self._save_state_and_snapshot_locked(worker_weights, avg_norm, d_out, step_scale=step_scale, max_lag=max_lag)
 
-    def _save_state_and_snapshot_locked(self, worker_weights, avg_norm, d_out):
+    def _save_state_and_snapshot_locked(self, worker_weights, avg_norm, d_out, step_scale=1.0, max_lag=0):
         self.out_dir.mkdir(parents=True, exist_ok=True)
         hub_state = {
             'round': self.round,
@@ -448,6 +468,7 @@ class DiLoCoHub:
                 base_lr=self.base_lr, warmup_steps=self.warmup_steps, stable_steps=self.stable_steps,
                 decay_steps=self.decay_steps, min_lr_frac=self.min_lr_frac,
                 min_quorum=self.min_quorum, target_quorum=self.target_quorum, grace_s=self.grace_s,
+                max_staleness=self.max_staleness,
                 norm_mult=self.norm_mult, norm_warmup=self.norm_warmup, keep_eval_snaps=self.keep_eval_snaps,
             ),
         }
@@ -486,6 +507,8 @@ class DiLoCoHub:
             'avg_norm': round(avg_norm, 6),
             'ema_norm': round(self.ema_norm, 6) if self.ema_norm is not None else None,
             'd_out': round(d_out, 4),
+            'step_scale': round(step_scale, 4),
+            'max_lag': int(max_lag),
             'time': self.last_outer_step_at,
         }
         with open(self.out_dir / 'hub_metrics.jsonl', 'a', encoding='utf-8') as f:
@@ -517,9 +540,11 @@ class DiLoCoHub:
             rec = self.workers.setdefault(worker, dict(rounds=0, total_steps=0, total_env_steps=0, rejected=0))
             rec['last_seen'] = round(now, 3)
 
-            # Stale round or explicit pull (steps <= 0): reject cleanly and return current global weights
-            if req_round != self.round or steps <= 0 or not actor_delta_packed:
+            # Too stale (lag > max_staleness), future round, or explicit pull (steps <= 0): reject cleanly
+            lag = self.round - req_round
+            if lag < 0 or lag > self.max_staleness or steps <= 0 or not actor_delta_packed:
                 rec['accepted'] = False
+                rec['last_lag'] = int(lag)
                 return _serialize_torch(self._response_dict_locked(accepted=False))
 
             # Anomaly norm gate + finiteness check
@@ -534,7 +559,7 @@ class DiLoCoHub:
 
             my_round = self.round
             self._pending[worker] = dict(
-                worker=worker, steps=steps, env_steps=env_steps,
+                worker=worker, steps=steps, env_steps=env_steps, lag=lag,
                 delta=delta_sd, critic=critic_sd, rel_probe=rel_probe_sd, norm=norm,
             )
             if self._first_arrival is None:
@@ -672,6 +697,7 @@ def build_parser():
     ap.add_argument('--min-quorum', type=int, default=1)
     ap.add_argument('--target-quorum', type=int, default=2)
     ap.add_argument('--grace-s', type=float, default=120.0)
+    ap.add_argument('--max-staleness', type=int, default=0, help='Accept delayed worker deltas up to K rounds behind with 1/(1+lag) damping (0: strict sync)')
     ap.add_argument('--norm-mult', type=float, default=3.0)
     ap.add_argument('--norm-warmup', type=int, default=2)
     ap.add_argument('--keep-eval-snaps', type=int, default=12)
@@ -685,6 +711,7 @@ def main(argv=None):
         base_lr=a.base_lr, warmup_steps=a.warmup_steps, stable_steps=a.stable_steps,
         decay_steps=a.decay_steps, min_lr_frac=a.min_lr_frac,
         min_quorum=a.min_quorum, target_quorum=a.target_quorum, grace_s=a.grace_s,
+        max_staleness=a.max_staleness,
         norm_mult=a.norm_mult, norm_warmup=a.norm_warmup, keep_eval_snaps=a.keep_eval_snaps,
     )
     hub_pt = a.out / 'hub_last.pt'

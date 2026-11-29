@@ -362,6 +362,63 @@ def test_diloco_hub_live_two_worker_roundtrip_math_anomaly_and_elastic_quorum(tm
         srv.shutdown()
 
 
+def test_diloco_hub_bounded_staleness_async_damping(tmp_path):
+    """Heterogeneous GPUs: delayed deltas with lag <= max_staleness are accepted with 1/(1+lag) damping."""
+    actor = {'w': torch.zeros(4, 4)}
+    critic0 = {'v': torch.zeros(2)}
+    hub = dh.DiLoCoHub(
+        actor, critic_sd=critic0, out_dir=tmp_path / 'async_hub',
+        outer_lr=1.0, outer_mom=0.0, base_lr=5e-5,
+        min_quorum=1, target_quorum=3, grace_s=0.05, max_staleness=2, norm_warmup=10,
+    )
+    srv = dh.DiLoCoServer(hub, host='127.0.0.1', port=0).start()
+    try:
+        def _req(worker, rnd, delta_val, crit_val):
+            return dict(
+                worker=worker, round=rnd, steps=24, env_steps=1000, compress='fp32',
+                actor_delta={'w': torch.full((4, 4), float(delta_val))},
+                critic={'v': torch.full((2,), float(crit_val))},
+                rel_probe=None, norm=1.0,
+            )
+
+        # Round 0 -> 1: colab fresh (lag=0 -> step_scale=1.0, w = -1.0, critic = 10.0)
+        r1 = _post_sync(srv.url, _req('colab', 0, 1.0, 10.0))
+        assert r1['accepted'] is True and r1['round'] == 1
+        assert torch.allclose(hub.actor['w'], torch.full((4, 4), -1.0))
+        assert torch.allclose(hub.critic['v'], torch.full((2,), 10.0))
+
+        # Round 1 -> 2: guomao delayed by 1 round (round=0, lag=1 -> step_scale=0.5, w = -1.5, critic = 50/50 -> 6.0)
+        r2 = _post_sync(srv.url, _req('guomao', 0, 1.0, 2.0))
+        assert r2['accepted'] is True and r2['round'] == 2
+        assert torch.allclose(hub.actor['w'], torch.full((4, 4), -1.5), atol=1e-5)
+        assert torch.allclose(hub.critic['v'], torch.full((2,), 6.0), atol=1e-5)
+
+        # Round 2 -> 3: baolong delayed by 2 rounds (round=0, lag=2 <= max_staleness=2 -> accepted, step_scale=1/3)
+        r3 = _post_sync(srv.url, _req('baolong', 0, 3.0, 0.0))
+        assert r3['accepted'] is True and r3['round'] == 3
+        assert torch.allclose(hub.actor['w'], torch.full((4, 4), -2.5), atol=1e-5)
+        assert torch.allclose(hub.critic['v'], torch.full((2,), 4.0), atol=1e-5)
+
+        # Round 3: lag=3 > max_staleness=2 -> cleanly rejected with fresh round=3 weights
+        r4 = _post_sync(srv.url, _req('too_old', 0, 1.0, 99.0))
+        assert r4['accepted'] is False and r4['round'] == 3
+        assert torch.allclose(hub.actor['w'], torch.full((4, 4), -2.5), atol=1e-5)
+
+        st = _get_status(srv.url)
+        assert st['max_staleness'] == 2
+        assert st['workers']['guomao']['last_lag'] == 1
+        assert st['workers']['baolong']['last_lag'] == 2
+    finally:
+        srv.shutdown()
+
+
+def test_eval_worker_resolve_hub_dir_before_first_round(tmp_path):
+    hub_dir = tmp_path / 'hub_run'
+    hub_dir.mkdir()
+    (hub_dir / 'hub.log').write_text('listening\n', encoding='utf-8')
+    assert ew.resolve_run_root(hub_dir) == hub_dir
+
+
 # ---------------------------------------------------------------------------
 # 3. monitoring.eval_worker sidecar eval.jsonl + best_eval.json + famexam
 # ---------------------------------------------------------------------------
