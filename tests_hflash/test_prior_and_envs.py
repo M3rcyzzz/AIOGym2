@@ -381,9 +381,67 @@ def test_family7_multi_fault_stress_compound_and_single_mv_guardrail():
     assert not bool((b1.faults.active & (b1.faults.kind == FAULT_STICK)).any())
 
 
+def test_family8_step_load_shock_pure_unmeasured_and_operable():
+    from hflash.plants.prior import LOAD, check_operating_point
+
+    b = build(24, seed=1111, dims="12x5", family="step_load_shock", permute_slots=False, dtype=torch.float64)
+    segs = b.meta["segs_cpu"]
+    tgts = b.meta["tgts_cpu"]
+    # Zero setpoint changes across all active segments!
+    for e in range(1, b.nseg):
+        act = b.seg_k[:, e].cpu() < HORIZON
+        if bool(act.any()):
+            assert torch.allclose(tgts[e][act], tgts[0][act], atol=1e-12), f"seg {e} changed setpoint in step_load_shock"
+            # All accepted active events are pure unmeasured LOAD shocks (zero ramp); -1 denotes skipped retry
+            assert bool(((b.kinds[act, e] == LOAD) | (b.kinds[act, e] == -1)).all()), f"non-LOAD event in step_load_shock: {b.kinds[act, e].tolist()}"
+            assert bool((b.ramp[act, e] == 0).all()), "step_load_shock must have pure step (zero ramp)"
+            ok_op = check_operating_point(segs[e], tgts[e])
+            assert bool(ok_op[act].all()), f"seg {e} failed operability check"
+
+    # At least one genuine unmeasured load jump occurs per episode, with co-directional double-kick present across batch
+    has_load_jump = torch.zeros(b.n, dtype=torch.bool)
+    has_short_kick = torch.zeros(b.n, dtype=torch.bool)
+    for e in range(1, b.nseg):
+        act = b.seg_k[:, e].cpu() < HORIZON
+        d_diff = (segs[e]["dlev"] - segs[e - 1]["dlev"]).abs().amax(-1)
+        has_load_jump |= act & (d_diff > 1e-3)
+        if e >= 2:
+            gap = b.seg_k[:, e].cpu() - b.seg_k[:, e - 1].cpu()
+            has_short_kick |= act & (gap >= 5) & (gap <= 15)
+    assert bool(has_load_jump.all()), "every step_load_shock episode must have at least one load jump"
+    assert bool(has_short_kick.any()), "expected co-directional short-gap second kick in step_load_shock batch"
+
+    # Verify rollout & next_window continuation stay 100% finite
+    st = reset(b, calm=True)
+    for k in range(30):
+        st, out = step(b, st, torch.zeros(b.n, b.nmv, dtype=torch.float64), k, calm=True)
+        assert torch.isfinite(out.loss).all()
+    b2 = next_window(b)
+    st2 = resume(b2, st, calm=True)
+    _, out2 = step(b2, st2, torch.zeros(b2.n, b2.nmv, dtype=torch.float64), 0, calm=True)
+    assert torch.isfinite(out2.loss).all()
+
+
+def test_nodiff_curriculum_mixture_and_standard_mixtures_preserved():
+    assert "step_load_shock" in FAMILIES
+    assert "nodiff_curriculum" in MIXTURES
+    assert abs(sum(MIXTURES["nodiff_curriculum"].values()) - 1.0) < 1e-9
+    assert MIXTURES["nodiff_curriculum"]["step_load_shock"] > 0.0
+    # Existing mixtures must stay untouched (no step_load_shock injected into frozen v1 mixtures)
+    for old in ("core_anchor", "full_curriculum", "hard_frontier", "stress_ftc"):
+        assert "step_load_shock" not in MIXTURES[old]
+    from hflash.plants.prior import FAMILY_IDS
+
+    b = build(24, seed=1212, dims="12x5", mixture="nodiff_curriculum")
+    assert b.family_id is not None and bool((b.family_id == FAMILY_IDS["step_load_shock"]).any())
+    st = reset(b)
+    _, out = step(b, st, torch.zeros(b.n, b.nmv), 0)
+    assert torch.isfinite(out.loss).all()
+
+
 @pytest.mark.slow
 def test_mixtures_and_val_slices_v2():
-    for mname in ("core_anchor", "full_curriculum", "hard_frontier", "stress_ftc"):
+    for mname in ("core_anchor", "full_curriculum", "hard_frontier", "stress_ftc", "nodiff_curriculum"):
         assert mname in MIXTURES
         b = build(16, seed=1000, dims="12x5", mixture=mname)
         st = reset(b)
