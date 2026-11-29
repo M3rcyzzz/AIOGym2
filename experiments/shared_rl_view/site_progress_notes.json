@@ -1,26 +1,32 @@
 {
- "as_of": "2026-11-29T05:25:00+08:00",
+ "as_of": "2026-11-29T13:00:00+08:00",
  "status": {
-  "pill": "Stage 10 complete · 12×5 48.7 beats PID · 8-family zero-shot 74.2 (+12.0 vs. PID)",
-  "pill_zh": "第十阶段收官 · 12×5 达 48.7 全项超 PID · 八族机理零样本 74.2（+12.0）"
+  "pill": "Stage 11 training · 3-GPU parallel anti-greenhouse run live",
+  "pill_zh": "第十一阶段训练中 · 云端与双本地三卡并行反温室训练"
  },
  "insights": {
   "finding_title": "Stage 10 completed its 16-hour run (531 rounds, 23.4M samples) and beat self-tuning PID across every plant size and sub-group on moving-average weights, while jumping to 74.2 (+12.0 above PID) on zero-shot 8-family mechanistic plants.",
   "finding": "The final best checkpoint (round 510) scored 48.7 on unseen 12×5 plants (all three metrics above self-tuning PID: overall 48.71 vs. 48.56, integrating levels 42.30 vs. 41.99, non-level 52.23 vs. 52.17; 57% lower total episode cost than PID) while holding 59.4–60.6 on 24×10 (+6.4 to +7.6 vs. PID) and 65.5–66.3 on 48×20 (+9.3 to +10.1 vs. PID). Evaluated zero-shot on 8 unseen mechanistic industrial plant families (64 episodes, zero trips), round 510 surged to 74.2 (+12.0 above self-tuning PID 62.2), winning 6 of 8 families — beating PID on TEP for the first time (74.8 vs. 72.4) and beating static-model MPC on Distillation column A by +17.0 points (98.2 vs. 81.2).",
   "bottleneck_title": "Zero-shot performance now cleanly beats self-tuning PID on both random linear/nonlinear batches and mechanistic plants; the remaining gap to static-model MPC (90.9) lies in tight high-gain nonlinear loops (Exothermic CSTR 50.1, Debutanizer 55.5) and extreme dead-time levels.",
   "bottleneck": "On 12×5, hidden-pairing control reached a record 22.8 (5.9× Stage 8) and post-disturbance recovery hit 51.7, while Stage 10's zero-shot mechanistic average climbed +16.7 points since Stage 8 (57.5 → 63.5 → 74.2). Closing the remaining gap to static-model MPC calls for stronger nonlinear/stiff-loop coverage and Stage 11 on our upgraded cloud+local hybrid training pipeline.",
-  "next_title": "Stage 10 open weights, refreshed dynamic replays, and site results are live; ready to launch Stage 11 on the upgraded hybrid training pipeline.",
-  "next": "Round-510 weights are published across GitHub, Hugging Face, and ModelScope with all four dynamic replays updated (Typical 79.3, TEP 68.8, BSM1 95.4, Level −22.3). Next: kick off Stage 11 targeting the remaining gap to static-model MPC on tight nonlinear loops and long dead times."
+  "next_title": "Stage 11 is live across three parallel GPUs targeting the remaining gap to static-model MPC.",
+  "next": "Initialized from Stage 10 round-510 best weights (12×5 48.7, 8-family mechanistic 74.2), Stage 11 trains across 8 hard anti-greenhouse process families (strong nonlinearity, long dead time with inverse response, hard boundaries, turndown, multi-faults) with one cloud GPU and two local GPUs merging weights periodically while separate local evaluation tracks every merged checkpoint."
  },
  "insights_zh": {
   "finding_title": "第十阶段圆满完成 16 小时全周期训练（531 轮、2,340 万样本），平均权重在所有尺寸与子项上全面反超自整定PID，八类工业机理零样本均分跃升至 74.2（领先自整定PID 12.0 分）。",
   "finding": "最终最佳权重（第 510 轮）在 256 台未见 12×5 装置上取得 48.7 分（合计 48.71 vs 48.56、带液位 42.30 vs 41.99、不带液位 52.23 vs 52.17 三项全超自整定PID，单回合总代价较 PID 降低 57%），大尺寸批 24×10 稳在 59.4–60.6（领先 PID 6.4–7.6 分）、48×20 稳在 65.5–66.3（领先 PID 9.3–10.1 分）。同份权重零样本直考 8 类从未训练过的经典工业机理装置（64 回合零跳停），平均分飙至 74.2（领先自整定PID 62.2 达 12.0 分），8 类中赢下 6 类：TEP 零样本历史首次反超自整定PID（74.8 vs 72.4），精馏塔 A 达 98.2 反超静态模型MPC（81.2）整整 17.0 分。",
   "bottleneck_title": "模型已在通用未见批与工业机理零样本两大战场全面超越自整定PID，距静态模型MPC（90.9）的剩余差距集中在强非线性高增益回路（放热反应釜 50.1、脱丁烷塔 55.5）与极端长纯滞后液位。",
   "bottleneck": "12×5 上不告知配对盲控最高冲至 22.8（第八阶段的 5.9 倍）、事件后恢复达 51.7；八类机理零样本均分自第八阶段以来累计暴涨 16.7 分（57.5 → 63.5 → 74.2）。下一步将在刚合入主线的新一代云端+本地混合训练管线上启动第十一阶段，直攻强非线性与极端滞后回路。",
-  "next_title": "第十阶段收官权重、4 组动态回放与全站成绩已同步发布，随时启动第十一阶段。",
-  "next": "第 510 轮最佳开源权重已同步推送至 GitHub、Hugging Face 与 ModelScope，全部 4 组动态回放同步刷新（一般装置 79.3、TEP 68.8、BSM1 95.4、带液位 −22.3）。下一步将基于新混合训练管线规划并启动第十一阶段，向静态模型MPC 发起冲刺。"
+  "next_title": "第十一阶段已三卡并行开训，直攻距静态模型MPC 的剩余差距。",
+  "next": "基于第十阶段第 510 轮最佳权重（12×5 达 48.7、八类机理 74.2），第十一阶段在八类高难反温室工业族（强非线性、长滞后伴逆响应、硬边界贴边、大降负荷、多故障）上启动端到端可微训练；云端显卡与两台本地主机三卡并行、周期合并权重，本地异步验证持续追踪每轮合并权重成绩。"
  },
  "timeline": [
+  {
+   "date": "2026-11-29 12:55",
+   "tone": "good",
+   "text": "Stage 11 launched from Stage 10 best weights (12×5 48.7, 8-family zero-shot 74.2) on 8 hard anti-greenhouse industrial families (strong nonlinearity, long dead time with inverse response, boundary parking, turndown, multi-faults). One 96 GB cloud GPU and two local GPUs are training in parallel with periodic weight merging (zero bad samples, zero OOM retries across all three cards) while local Apple Silicon evaluation tracks every merged checkpoint without consuming GPU training time.",
+   "text_zh": "第十一阶段已基于第十阶段最佳权重（12×5 达 48.7、八类机理零样本 74.2）正式开训，直攻八类高难反温室工业族（强非线性、长纯滞后伴逆响应、贴边约束、大降负荷与多故障）。云端 96 GB 显卡与两台本地显卡已全部拉起三卡并行训练并接入周期性权重合并（三卡均零坏样本、零显存重试），同时本地端异步自动验证每轮合并权重，不占用任何显卡训练时长。"
+  },
   {
    "date": "2026-11-29 05:25",
    "tone": "good",
@@ -588,14 +594,14 @@
  ],
  "runs": [],
  "sim_rl": {
-  "state": "paused",
-  "pill": "Stage 10 complete · 12×5 48.7 beats PID · 8-family zero-shot 74.2",
-  "pill_zh": "第十阶段已收官 · 12×5 48.7 超 PID · 八族机理零样本 74.2",
-  "title": "Stage 10 finished (531 rounds, 16.03 h): 12×5 48.7 beats self-tuning PID across all sub-groups; 8-family zero-shot hits 74.2",
-  "title_zh": "第十阶段已收官（531 轮、16.03 小时）：12×5 48.7 全项超自整定PID，八族机理零样本达 74.2",
-  "text": "Stage 10 completed its full 16-hour run cleanly (531 rounds, 23.4M samples, cloud GPU auto-stopped at 04:55 CST). Round-510 best weights beat self-tuning PID on every 12×5 metric (overall 48.7 vs. 48.6, levels 42.3 vs. 42.0, non-level 52.2 vs. 52.2), held 59.4–60.6 on 24×10 and 65.5–66.3 on 48×20, and scored 74.2 (+12.0 vs. PID, zero trips) zero-shot across 8 mechanistic plant families. Open weights and replays are live; ready to launch Stage 11.",
-  "text_zh": "第十阶段已完成全部 16 小时训练并自动释放云端 GPU（531 轮、2,340 万样本，04:55 正常收官）。第 510 轮最佳权重在 12×5 全部指标上反超自整定PID（合计 48.7 vs 48.6、带液位 42.3 vs 42.0、不带液位 52.2 vs 52.2），24×10 稳在 59.4–60.6、48×20 稳在 65.5–66.3，八类经典工业机理零样本平均分达 74.2（领先 PID 12.0 分、零跳停）。开源权重与回放均已发布，待命启动第十一阶段。",
-  "paused_since": "2026-11-29T04:55:00+08:00"
+  "state": "training",
+  "pill": "Stage 11 live · 3 GPUs on 8 anti-greenhouse families",
+  "pill_zh": "第十一阶段训练中 · 三卡并行攻克八类反温室装置",
+  "title": "Stage 11 training live (3 GPUs parallel): targeting strong nonlinearity, long dead time, and hard boundaries",
+  "title_zh": "第十一阶段三卡并行训练中：直攻强非线性、长滞后与硬边界",
+  "text": "Initialized from Stage 10 best weights (12×5 48.7, 8-family mechanistic 74.2), a 96 GB cloud GPU and two local GPUs are training in parallel across 8 anti-greenhouse process families with periodic weight merging and separate local validation.",
+  "text_zh": "基于第十阶段第 510 轮最佳权重（12×5 达 48.7、八类机理 74.2），云端 96 GB 显卡与两台本地主机正三卡并行在八类反温室工业族上训练，周期性合并权重并由本地异步评估每轮合并结果。",
+  "expected_replay": "2026-11-29T16:00:00+08:00"
  },
  "tables": [
   {
