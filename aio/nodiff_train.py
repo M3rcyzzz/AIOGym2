@@ -41,9 +41,12 @@ from aio.nodiff_env import (
     TrajectoryChunk,
     assert_zero_leakage,
     collect_rollout_chunk,
+    move_minibatch,
     parse_size_weights,
     sanitize_train_seed,
+    slice_deterministic_subwindows,
     squashed_gaussian_log_prob,
+    squashed_gaussian_log_prob_per_mv,
 )
 from aio.train import (
     DiLoCoClient,
@@ -502,15 +505,30 @@ def rl_update_step(
         )
         B, T, nmv = mean.shape
         ls = log_std.view(1, 1, -1).expand(B, T, nmv) if log_std.ndim == 1 else log_std.view(1, 1, 1).expand(B, T, nmv)
-        new_logp, ent = squashed_gaussian_log_prob(mean, ls, mb["act_raw"], mask)
+        new_logp_mv, ent = squashed_gaussian_log_prob_per_mv(mean, ls, mb["act_raw"], mask)
 
-        log_ratio = (new_logp - mb["old_logp"]).clamp(-10.0, 10.0)
-        ratio = log_ratio.exp()
-        adv = mb["advantages"]
+        if mb.get("old_logp_mv") is not None:
+            # Per-active-MV independent clipped PPO surrogate (exact unbiased policy gradient,
+            # invariant to variable action dimensionality nmv in {5, 10, 20})
+            valid_mv = valid[:, :, None] * mask
+            vm_sum = valid_mv.sum().clamp_min(1.0)
+            log_ratio = (new_logp_mv - mb["old_logp_mv"]).clamp(-10.0, 10.0)
+            ratio = log_ratio.exp()
+            adv_mv = mb["advantages"][:, :, None]
+            pg1 = ratio * adv_mv
+            pg2 = ratio.clamp(1.0 - float(clip_eps), 1.0 + float(clip_eps)) * adv_mv
+            l_pg = -(torch.minimum(pg1, pg2) * valid_mv).sum() / vm_sum
+            kl_mask, kl_den = valid_mv, vm_sum
+        else:
+            new_logp = new_logp_mv.sum(dim=-1)
+            log_ratio = (new_logp - mb["old_logp"]).clamp(-10.0, 10.0)
+            ratio = log_ratio.exp()
+            adv = mb["advantages"]
+            pg1 = ratio * adv
+            pg2 = ratio.clamp(1.0 - float(clip_eps), 1.0 + float(clip_eps)) * adv
+            l_pg = -(torch.minimum(pg1, pg2) * valid).sum() / v_sum
+            kl_mask, kl_den = valid, v_sum
 
-        pg1 = ratio * adv
-        pg2 = ratio.clamp(1.0 - float(clip_eps), 1.0 + float(clip_eps)) * adv
-        l_pg = -(torch.minimum(pg1, pg2) * valid).sum() / v_sum
         l_ent = -(ent * valid).sum() / v_sum
         l_pg_val = float(l_pg.detach().item())
         l_ent_val = float((-l_ent).detach().item())
@@ -575,8 +593,8 @@ def rl_update_step(
                 rel_popt.step()
 
         with torch.no_grad():
-            clip_frac = float((((ratio - 1.0).abs() > float(clip_eps)).float() * valid).sum().item() / float(v_sum.item()))
-            approx_kl = float((((ratio - 1.0) - log_ratio) * valid).sum().item() / float(v_sum.item()))
+            clip_frac = float((((ratio - 1.0).abs() > float(clip_eps)).float() * kl_mask).sum().item() / float(kl_den.item()))
+            approx_kl = float((((ratio - 1.0) - log_ratio) * kl_mask).sum().item() / float(kl_den.item()))
             m_act = valid[:, :, None] * mask
             act_rms = float(((a_det * a_det * m_act).sum() / m_act.sum().clamp_min(1.0)).sqrt().item())
             act_sat = float((((a_det.abs() > 0.95) & (m_act > 0.5)).float().sum() / m_act.sum().clamp_min(1.0)).item())
@@ -691,6 +709,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--gamma", type=float, default=0.995)
     ap.add_argument("--gae-lam", type=float, default=0.95)
     ap.add_argument("--clip-eps", type=float, default=0.20)
+    ap.add_argument("--target-kl", type=float, default=0.05, help="Early-stop PPO epochs on a chunk if per-MV approx_kl exceeds this (0 disables)")
     ap.add_argument("--ent-coef", type=float, default=1e-3)
     ap.add_argument("--kl-coef", type=float, default=0.02, help="Anti-forgetting KL weight to frozen Stage A reference policy")
     ap.add_argument("--dagger-aux", type=float, default=0.12, help="Optional Stage A told-only DAgger auxiliary loss weight in Stage B")
@@ -1182,7 +1201,7 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
             else:
                 assert log_std is not None and std_opt is not None
                 ready = prefetch.get()
-                on_policy_buf = SequenceReplayBuffer(max_chunks_per_size=max(4, a.grpo_group + 1))
+                stage_b_chunks: list[TrajectoryChunk] = []
 
                 if a.mode == "ppo":
                     assert critic is not None and copt is not None
@@ -1212,7 +1231,7 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
                         lam=a.gae_lam,
                         ret_scale=ret_scale,
                     )
-                    on_policy_buf.add(chunk)
+                    stage_b_chunks.append(chunk)
                     row_env_steps += int(cinfo["env_steps"])
                     _acc(
                         dict(
@@ -1250,59 +1269,93 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
                         _acc(dict(h5_loss=ci_g["mean_h5_loss"], fail=ci_g["fail_rate"], roll_act_rms=ci_g["act_rms"]))
                     grpo_stats = compute_grpo_group_advantages(group_chunks, gamma=a.gamma, ret_scale=ret_scale)
                     _acc(dict(is_mech=1.0 if ready.is_mech else 0.0, **grpo_stats))
-                    for ch_g in group_chunks:
-                        on_policy_buf.add(ch_g)
+                    stage_b_chunks.extend(group_chunks)
 
-                n_subwins = max(1, (a.rollout_steps - a.ahead) // max(1, a.win_len))
-                n_rl_steps = max(1, int(a.ppo_epochs) * n_subwins)
                 critic_only = (
                     a.mode == "ppo"
                     and a.critic_warm > 0
                     and cur_row <= a.critic_warm
                     and not (diloco is not None and diloco.round > 0)
                 )
-                for _ in range(n_rl_steps):
-                    cur_lr = (
-                        diloco.hub_lr
-                        if (diloco is not None and diloco.hub_lr is not None)
-                        else _lr_schedule(updates, a.total_updates, a.lr, a.warmup)
-                    )
-                    _set_opt_lr(opt, cur_lr)
-                    mb = on_policy_buf.sample_subwindow(
-                        ahead=a.ahead,
-                        win_len=a.win_len,
-                        batch_size=_tb_for_dims(ready.dims),
-                        dims=ready.dims,
-                        rng=sample_rng,
-                        device=device,
-                    )
-                    ust = rl_update_step(
-                        net,
-                        log_std,
-                        opt,
-                        std_opt,
-                        mb,
-                        critic=critic,
-                        copt=copt,
-                        rel_probe=rel_probe,
-                        rel_popt=rel_popt,
-                        clip_eps=a.clip_eps,
-                        ent_coef=a.ent_coef,
-                        kl_coef=a.kl_coef,
-                        dagger_aux=a.dagger_aux,
-                        smooth_act=a.smooth_act,
-                        huber_beta=a.huber_beta,
-                        rel_id_coef=a.rel_id_coef,
-                        clip=a.clip,
-                        grad_ckpt=a.grad_ckpt,
-                        critic_only=critic_only,
-                    )
-                    if not critic_only:
-                        if ema is not None:
-                            ema.update(net)
-                        updates += 1
-                        row_updates += 1
-                    _acc(ust)
+                mbs_cpu = slice_deterministic_subwindows(
+                    stage_b_chunks,
+                    ahead=a.ahead,
+                    win_len=a.win_len,
+                    batch_size=_tb_for_dims(ready.dims),
+                    rng=sample_rng,
+                )
+
+                # Anchor exact per-MV `old_logp_mv` inside `steps_parallel` ONCE before PPO epochs so
+                # epoch-0 importance ratio == 1.0000 (eliminates steps() vs truncated steps_parallel() KL drift)
+                if not critic_only:
+                    net.eval()
+                    with torch.no_grad():
+                        for mb_c in mbs_cpu:
+                            mb_d = move_minibatch(mb_c, device)
+                            mean_p, _, mask_p, _ = net.steps_parallel(
+                                mb_d["obs"],
+                                mb_d["prev"],
+                                mem_in=mb_d["mem_in"],
+                                rel0=mb_d["rel0"],
+                                ahead=mb_d["ahead"],
+                                need_read=False,
+                                grad_ckpt=False,
+                                return_aux=False,
+                            )
+                            b_p, t_p, nmv_p = mean_p.shape
+                            ls_p = (
+                                log_std.detach().view(1, 1, -1).expand(b_p, t_p, nmv_p)
+                                if log_std.ndim == 1
+                                else log_std.detach().view(1, 1, 1).expand(b_p, t_p, nmv_p)
+                            )
+                            old_lp_mv, _ = squashed_gaussian_log_prob_per_mv(mean_p, ls_p, mb_d["act_raw"], mask_p)
+                            mb_c["old_logp_mv"] = old_lp_mv.cpu()
+
+                kl_tripped = False
+                for ep in range(max(1, int(a.ppo_epochs))):
+                    if kl_tripped:
+                        break
+                    order = torch.randperm(len(mbs_cpu), generator=sample_rng).tolist() if len(mbs_cpu) > 1 else [0]
+                    ep_kls: list[float] = []
+                    for mi in order:
+                        cur_lr = (
+                            diloco.hub_lr
+                            if (diloco is not None and diloco.hub_lr is not None)
+                            else _lr_schedule(updates, a.total_updates, a.lr, a.warmup)
+                        )
+                        _set_opt_lr(opt, cur_lr)
+                        mb = move_minibatch(mbs_cpu[mi], device)
+                        ust = rl_update_step(
+                            net,
+                            log_std,
+                            opt,
+                            std_opt,
+                            mb,
+                            critic=critic,
+                            copt=copt,
+                            rel_probe=rel_probe,
+                            rel_popt=rel_popt,
+                            clip_eps=a.clip_eps,
+                            ent_coef=a.ent_coef,
+                            kl_coef=a.kl_coef,
+                            dagger_aux=a.dagger_aux,
+                            smooth_act=a.smooth_act,
+                            huber_beta=a.huber_beta,
+                            rel_id_coef=a.rel_id_coef,
+                            clip=a.clip,
+                            grad_ckpt=a.grad_ckpt,
+                            critic_only=critic_only,
+                        )
+                        if not critic_only:
+                            if ema is not None:
+                                ema.update(net)
+                            updates += 1
+                            row_updates += 1
+                            ep_kls.append(ust["approx_kl"])
+                        _acc(ust)
+                    if not critic_only and a.target_kl > 0.0 and ep_kls:
+                        if (sum(ep_kls) / len(ep_kls)) > float(a.target_kl):
+                            kl_tripped = True
 
             samples += row_env_steps
 

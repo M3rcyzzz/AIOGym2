@@ -442,3 +442,65 @@ def test_stage_b_ppo_critic_warm_and_ret_scale_persistence(tmp_path: Path):
     assert math.isfinite(r2["loss_pg"]) and math.isfinite(r2["ev"]) and math.isfinite(r2["loss_smooth"])
     ck2 = N.safe_torch_load(ppo_dir / "last.pt", map_location="cpu")
     assert ck2["ret_scale"]["n"] == 2
+
+
+def test_ppo_per_mv_exact_epoch0_ratio_and_bounded_kl(tmp_path: Path):
+    """Verify steps_parallel old_logp_mv anchoring yields exact ratio=1 (kl=0, clip_frac=0) on epoch 0
+    and keeps per-MV approx_kl strictly bounded across multi-epoch PPO updates."""
+    from aio.nodiff_env import slice_deterministic_subwindows, squashed_gaussian_log_prob_per_mv
+    from aio.nodiff_train import compute_gae_for_chunk, rl_update_step
+
+    torch.manual_seed(7)
+    net = SQ.SeqAIO("d32,l1,h2,m4,g1,q,u,f1,r2", w=16)
+    critic = BeliefPrivCritic(d=32, layers=1, nheads=2)
+    log_std = torch.nn.Parameter(torch.full((1,), math.log(0.16)))
+    opt = torch.optim.AdamW(net.parameters(), lr=1e-4)
+    std_opt = torch.optim.Adam([log_std], lr=3e-4)
+    copt = torch.optim.AdamW(critic.parameters(), lr=3e-4)
+
+    fac = NoDiffEnvFactory(
+        size_weights=((12, 5, 1.0),),
+        batch_by_size={(12, 5): 4},
+        mixture="nodiff_curriculum",
+        mech_prob=0.0,
+        unpaired_prob=0.25,
+        faults_prob=0.0,
+        stay_min=1,
+        stay_max=1,
+        teacher_mode=None,
+        base_seed=42_000_000,
+    )
+    ready = fac.build_one(force_mech=False)
+    chunk, cinfo = collect_rollout_chunk(
+        net,
+        ready,
+        device=torch.device("cpu"),
+        rollout_steps=40,
+        snap_stride=8,
+        stochastic=True,
+        log_std=log_std,
+        collect_priv=True,
+        need_teacher=False,
+        need_rel_labels=False,
+    )
+    rs = RunningScale(init_scale=15.0)
+    compute_gae_for_chunk(chunk, cinfo["bootstrap_feats"], critic, device=torch.device("cpu"), ret_scale=rs)
+    mbs = slice_deterministic_subwindows([chunk], ahead=8, win_len=16, batch_size=8)
+    assert len(mbs) == 1  # 4 eps * 2 non-overlapping active windows = 8 samples in 1 minibatch
+    mb = mbs[0]
+
+    # Anchor exact per-MV old_logp_mv via steps_parallel
+    net.eval()
+    with torch.no_grad():
+        mean_p, _, mask_p, _ = net.steps_parallel(
+            mb["obs"], mb["prev"], mem_in=mb["mem_in"], rel0=mb["rel0"], ahead=mb["ahead"], need_read=False, grad_ckpt=False
+        )
+        ls_p = log_std.detach().view(1, 1, 1).expand_as(mean_p)
+        mb["old_logp_mv"], _ = squashed_gaussian_log_prob_per_mv(mean_p, ls_p, mb["act_raw"], mask_p)
+
+    # First PPO update (epoch 0): ratio MUST be exactly 1.0 -> approx_kl == 0, clip_frac == 0!
+    st0 = rl_update_step(net, log_std, opt, std_opt, mb, critic=critic, copt=copt, rel_id_coef=0.0, grad_ckpt=False)
+    assert st0["approx_kl"] < 1e-6 and st0["clip_frac"] == 0.0
+    # Second PPO update (epoch 1): small bounded KL & clip_frac
+    st1 = rl_update_step(net, log_std, opt, std_opt, mb, critic=critic, copt=copt, rel_id_coef=0.0, grad_ckpt=False)
+    assert math.isfinite(st1["approx_kl"]) and st1["approx_kl"] < 0.05 and st1["clip_frac"] < 0.25

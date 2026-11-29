@@ -1014,9 +1014,168 @@ class SequenceReplayBuffer:
         return out
 
 
+def move_minibatch(mb: dict[str, Any], device: torch.device) -> dict[str, Any]:
+    """Move all tensor fields of a minibatch dict to `device`."""
+    non_block = device.type == "cuda"
+    return {
+        k: (v.to(device, non_blocking=non_block) if isinstance(v, torch.Tensor) else v)
+        for k, v in mb.items()
+    }
+
+
+def slice_deterministic_subwindows(
+    chunks: Sequence[TrajectoryChunk],
+    *,
+    ahead: int,
+    win_len: int,
+    batch_size: int,
+    rng: Optional[torch.Generator] = None,
+) -> list[dict[str, Any]]:
+    """Deterministically tile on-policy `chunks` into non-overlapping stride-aligned `(ahead + win_len)`
+    CPU minibatches so every episode & active window is covered exactly once per PPO epoch."""
+    if not chunks:
+        raise RuntimeError("slice_deterministic_subwindows received empty chunks")
+    dims = chunks[0].dims
+    S = int(ahead) + int(win_len)
+    min_len = min(ch.length for ch in chunks)
+    if min_len < S:
+        S = min_len
+        ahead = min(int(ahead), max(0, S - 1))
+        win_len = S - ahead
+
+    items: list[tuple[int, int, int, int]] = []
+    for ci, ch in enumerate(chunks):
+        stride = max(1, int(ch.snap_stride))
+        step = max(stride, (int(win_len) // stride) * stride)
+        starts = list(range(0, max(1, ch.length - S + 1), step))
+        last_aligned = ((ch.length - S) // stride) * stride
+        if last_aligned >= 0 and (not starts or starts[-1] < last_aligned):
+            starts.append(last_aligned)
+        for ei in range(ch.batch_size):
+            for t0 in starts:
+                items.append((ci, ei, t0, t0 // stride))
+
+    perm = torch.randperm(len(items), generator=rng).tolist() if len(items) > 1 else [0]
+    bs = max(1, int(batch_size))
+    mbs: list[dict[str, Any]] = []
+    for b0 in range(0, len(perm), bs):
+        grp = [items[i] for i in perm[b0 : b0 + bs]]
+        n_pick = len(grp)
+        obs_l, prev_l, mem_l, rel0_l = [], [], [], []
+        act_exec_l, act_raw_l, old_lp_l, act_t_l = [], [], [], []
+        told_l, mv_m_l, rows_m_l, link_l = [], [], [], []
+        valid_l, rew_l, done_l, sw_l = [], [], [], []
+        rel_true_l, ref_m_l, adv_l, ret_l = [], [], [], []
+        p_cv_l, p_mv_l, p_ed_l, p_g_l = [], [], [], []
+        b_cv_l, b_mv_l, b_g_l = [], [], []
+        is_mech_l = []
+
+        for ci, ei, t0, s_i in grp:
+            ch = chunks[ci]
+            stride = max(1, int(ch.snap_stride))
+            t1 = t0 + S
+            ta = t0 + ahead
+
+            obs_l.append(ch.obs[ei, t0:t1])
+            prev_l.append(ch.prev[ei, t0:t1])
+            if ch.mem_in is not None:
+                mem_l.append(ch.mem_in[ei, t0:t1])
+            if ch.rel_snaps is not None:
+                rel0_l.append(ch.rel_snaps[ei, min(s_i, ch.rel_snaps.shape[1] - 1)])
+            act_exec_l.append(ch.act_exec[ei, ta:t1])
+            act_raw_l.append(ch.act_raw[ei, ta:t1])
+            old_lp_l.append(ch.old_logp[ei, ta:t1])
+            if ch.act_teacher is not None:
+                act_t_l.append(ch.act_teacher[ei, ta:t1])
+            told_l.append(ch.told_mask[ei])
+            mv_m_l.append(ch.mv_mask[ei])
+            rows_m_l.append(ch.rows_mask[ei])
+            link_l.append(ch.link[ei])
+            valid_l.append(ch.step_valid[ei, ta:t1])
+            rew_l.append(ch.reward[ei, ta:t1])
+            done_l.append(ch.done[ei, ta:t1])
+            sw_l.append(ch.shock_weight[ei, ta:t1])
+            is_mech_l.append(ch.is_mech)
+
+            if ch.rel_true_snaps is not None:
+                mid_snap = min((ta + win_len // 2) // stride, ch.rel_true_snaps.shape[1] - 1)
+                rel_true_l.append(ch.rel_true_snaps[ei, mid_snap])
+            if ch.ref_mean is not None:
+                ref_m_l.append(ch.ref_mean[ei, ta:t1])
+            if ch.advantages is not None:
+                adv_l.append(ch.advantages[ei, ta:t1])
+            if ch.returns is not None:
+                ret_l.append(ch.returns[ei, ta:t1])
+            if ch.priv_cv is not None:
+                p_cv_l.append(ch.priv_cv[ei, ta:t1])
+                p_mv_l.append(ch.priv_mv[ei, ta:t1])
+                p_ed_l.append(ch.priv_edge[ei, ta:t1])
+                p_g_l.append(ch.priv_g[ei, ta:t1])
+                b_cv_l.append(ch.belief_cv[ei, ta:t1])
+                b_mv_l.append(ch.belief_mv[ei, ta:t1])
+                b_g_l.append(ch.belief_g[ei, ta:t1])
+
+        def _stk(xs: list[torch.Tensor], *, fp32: bool = False) -> torch.Tensor:
+            t = torch.stack(xs, dim=0)
+            return t.float() if (fp32 and t.is_floating_point()) else t
+
+        mbs.append(
+            dict(
+                dims=dims,
+                ahead=ahead,
+                win_len=win_len,
+                mech_frac=float(sum(is_mech_l)) / float(len(is_mech_l)),
+                obs=_stk(obs_l, fp32=True),
+                prev=_stk(prev_l, fp32=True),
+                mem_in=_stk(mem_l, fp32=True) if len(mem_l) == n_pick else None,
+                rel0=_stk(rel0_l, fp32=True) if len(rel0_l) == n_pick else None,
+                act_exec=_stk(act_exec_l, fp32=True),
+                act_raw=_stk(act_raw_l, fp32=True),
+                old_logp=_stk(old_lp_l, fp32=True),
+                act_teacher=_stk(act_t_l, fp32=True) if len(act_t_l) == n_pick else None,
+                told_mask=_stk(told_l),
+                mv_mask=_stk(mv_m_l, fp32=True),
+                rows_mask=_stk(rows_m_l, fp32=True),
+                link=_stk(link_l, fp32=True),
+                step_valid=_stk(valid_l),
+                reward=_stk(rew_l, fp32=True),
+                done=_stk(done_l),
+                shock_weight=_stk(sw_l, fp32=True),
+                rel_true=_stk(rel_true_l, fp32=True) if len(rel_true_l) == n_pick else None,
+                ref_mean=_stk(ref_m_l, fp32=True) if len(ref_m_l) == n_pick else None,
+                advantages=_stk(adv_l, fp32=True) if len(adv_l) == n_pick else None,
+                returns=_stk(ret_l, fp32=True) if len(ret_l) == n_pick else None,
+                priv_cv=_stk(p_cv_l, fp32=True) if len(p_cv_l) == n_pick else None,
+                priv_mv=_stk(p_mv_l, fp32=True) if len(p_mv_l) == n_pick else None,
+                priv_edge=_stk(p_ed_l, fp32=True) if len(p_ed_l) == n_pick else None,
+                priv_g=_stk(p_g_l, fp32=True) if len(p_g_l) == n_pick else None,
+                belief_cv=_stk(b_cv_l, fp32=True) if len(b_cv_l) == n_pick else None,
+                belief_mv=_stk(b_mv_l, fp32=True) if len(b_mv_l) == n_pick else None,
+                belief_g=_stk(b_g_l, fp32=True) if len(b_g_l) == n_pick else None,
+            )
+        )
+    return mbs
+
+
 # ==============================================================================
 # 6. Pure `torch.no_grad()` Black-Box Rollout Collector (DAgger & PPO / GRPO)
 # ==============================================================================
+def squashed_gaussian_log_prob_per_mv(
+    mean: torch.Tensor,
+    log_std: torch.Tensor,
+    act_raw: torch.Tensor,
+    mv_mask: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact tanh-squashed Gaussian per-MV log-prob `(..., nmv)` and mean per-MV entropy `(...,)`."""
+    std = log_std.exp().clamp(0.02, 0.75)
+    log_p_z = -0.5 * (((act_raw - mean) / std) ** 2 + 2.0 * torch.log(std) + math.log(2.0 * math.pi))
+    # Numerically stable log(1 - tanh(z)^2) = 2 * (log(2) - z - softplus(-2*z))
+    log_jac = 2.0 * (math.log(2.0) - act_raw - F.softplus(-2.0 * act_raw))
+    log_p_mv = (log_p_z - log_jac) * mv_mask
+    ent = (0.5 * (1.0 + math.log(2.0 * math.pi)) + torch.log(std)) * mv_mask
+    return log_p_mv, ent.sum(dim=-1) / mv_mask.sum(dim=-1).clamp_min(1.0)
+
+
 def squashed_gaussian_log_prob(
     mean: torch.Tensor,
     log_std: torch.Tensor,
@@ -1024,14 +1183,8 @@ def squashed_gaussian_log_prob(
     mv_mask: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Exact tanh-squashed Gaussian log-prob `(...,)` and Gaussian entropy `(...,)` summed over active MVs."""
-    std = log_std.exp().clamp(0.02, 0.75)
-    var = std * std
-    log_p_z = -0.5 * (((act_raw - mean) / std) ** 2 + 2.0 * torch.log(std) + math.log(2.0 * math.pi))
-    # Numerically stable log(1 - tanh(z)^2) = 2 * (log(2) - z - softplus(-2*z))
-    log_jac = 2.0 * (math.log(2.0) - act_raw - F.softplus(-2.0 * act_raw))
-    log_p = (log_p_z - log_jac) * mv_mask
-    ent = (0.5 * (1.0 + math.log(2.0 * math.pi)) + torch.log(std)) * mv_mask
-    return log_p.sum(dim=-1), ent.sum(dim=-1) / mv_mask.sum(dim=-1).clamp_min(1.0)
+    log_p_mv, ent = squashed_gaussian_log_prob_per_mv(mean, log_std, act_raw, mv_mask)
+    return log_p_mv.sum(dim=-1), ent
 
 
 @torch.no_grad()
