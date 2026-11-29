@@ -244,15 +244,20 @@ def compute_gae_for_chunk(
     if was_train:
         critic.train()
 
-    # Compute raw undiscounted/discounted return scale first (linear scaling only, NO sigmoid!)
+    # Compute raw undiscounted/discounted return scale first (linear scaling only, NO sigmoid!).
+    # Calibrate RunningScale on surviving trajectories so absorbing L_FAIL=-500/(1-gamma) trips
+    # do not inflate the denominator and shrink surviving gradients.
     raw_ret = torch.zeros(B, L, dtype=torch.float32)
     running = torch.zeros(B, dtype=torch.float32)
     for t in reversed(range(L)):
         not_done = (~chunk.done[:, t]).float()
         running = chunk.reward[:, t] + float(gamma) * not_done * running
         raw_ret[:, t] = running
+    ever_done = chunk.done.any(dim=1, keepdim=True)
+    surv_mask = chunk.step_valid & (~ever_done)
+    scale_ret = raw_ret[surv_mask] if bool(surv_mask.any()) else raw_ret[chunk.step_valid]
     valid_ret = raw_ret[chunk.step_valid]
-    scale = ret_scale.update(valid_ret) if valid_ret.numel() > 0 else ret_scale.scale
+    scale = ret_scale.update(scale_ret) if scale_ret.numel() > 0 else ret_scale.scale
 
     adv = torch.zeros(B, L, dtype=torch.float32)
     gae = torch.zeros(B, dtype=torch.float32)
@@ -266,10 +271,11 @@ def compute_gae_for_chunk(
         next_v = V[:, t]
 
     returns = adv + V
-    # Normalize advantages across valid ticks
+    # Normalize advantages across valid ticks and clamp cleanly so absorbing trip cliffs stay bounded
     v_adv = adv[chunk.step_valid]
     if v_adv.numel() > 1:
-        adv = torch.where(chunk.step_valid, (adv - v_adv.mean()) / v_adv.std().clamp_min(1e-5), torch.zeros_like(adv))
+        adv_norm = ((adv - v_adv.mean()) / v_adv.std().clamp_min(1e-5)).clamp(-6.0, 6.0)
+        adv = torch.where(chunk.step_valid, adv_norm, torch.zeros_like(adv))
     chunk.advantages = adv
     chunk.returns = returns
     return dict(
@@ -305,7 +311,9 @@ def compute_grpo_group_advantages(
 
     R = torch.stack(raw_rets, dim=0)  # (G, B, L)
     V_mask = torch.stack(valids, dim=0)
-    scale = ret_scale.update(R[V_mask]) if bool(V_mask.any()) else ret_scale.scale
+    surv_masks = torch.stack([ch.step_valid & (~ch.done.any(dim=1, keepdim=True)) for ch in group_chunks], dim=0)
+    scale_vals = R[surv_masks] if bool(surv_masks.any()) else R[V_mask]
+    scale = ret_scale.update(scale_vals) if scale_vals.numel() > 0 else ret_scale.scale
 
     # Group mean & std per (plant b, step t) across G rollouts
     g_mean = R.mean(dim=0, keepdim=True)
@@ -458,6 +466,7 @@ def rl_update_step(
     rel_probe: Optional[nn.Linear] = None,
     rel_popt: Optional[torch.optim.Optimizer] = None,
     clip_eps: float = 0.20,
+    dual_clip_c: float = 3.0,
     ent_coef: float = 1e-3,
     kl_coef: float = 0.02,
     dagger_aux: float = 0.0,
@@ -508,25 +517,32 @@ def rl_update_step(
         new_logp_mv, ent = squashed_gaussian_log_prob_per_mv(mean, ls, mb["act_raw"], mask)
 
         if mb.get("old_logp_mv") is not None:
-            # Per-active-MV independent clipped PPO surrogate (exact unbiased policy gradient,
-            # invariant to variable action dimensionality nmv in {5, 10, 20})
+            # Per-active-MV independent dual-clipped PPO surrogate (exact unbiased policy gradient,
+            # invariant to variable action dimensionality nmv in {5, 10, 20}; Ye et al. 2020 dual-clip
+            # caps negative-advantage explosion when ratio > dual_clip_c).
             valid_mv = valid[:, :, None] * mask
             vm_sum = valid_mv.sum().clamp_min(1.0)
-            log_ratio = (new_logp_mv - mb["old_logp_mv"]).clamp(-10.0, 10.0)
+            log_ratio = (new_logp_mv - mb["old_logp_mv"]).clamp(-2.0, 2.0)
             ratio = log_ratio.exp()
             adv_mv = mb["advantages"][:, :, None]
             pg1 = ratio * adv_mv
             pg2 = ratio.clamp(1.0 - float(clip_eps), 1.0 + float(clip_eps)) * adv_mv
-            l_pg = -(torch.minimum(pg1, pg2) * valid_mv).sum() / vm_sum
+            pg = torch.minimum(pg1, pg2)
+            if float(dual_clip_c) > 1.0:
+                pg = torch.where(adv_mv < 0.0, torch.maximum(pg, float(dual_clip_c) * adv_mv), pg)
+            l_pg = -(pg * valid_mv).sum() / vm_sum
             kl_mask, kl_den = valid_mv, vm_sum
         else:
             new_logp = new_logp_mv.sum(dim=-1)
-            log_ratio = (new_logp - mb["old_logp"]).clamp(-10.0, 10.0)
+            log_ratio = (new_logp - mb["old_logp"]).clamp(-2.0, 2.0)
             ratio = log_ratio.exp()
             adv = mb["advantages"]
             pg1 = ratio * adv
             pg2 = ratio.clamp(1.0 - float(clip_eps), 1.0 + float(clip_eps)) * adv
-            l_pg = -(torch.minimum(pg1, pg2) * valid).sum() / v_sum
+            pg = torch.minimum(pg1, pg2)
+            if float(dual_clip_c) > 1.0:
+                pg = torch.where(adv < 0.0, torch.maximum(pg, float(dual_clip_c) * adv), pg)
+            l_pg = -(pg * valid).sum() / v_sum
             kl_mask, kl_den = valid, v_sum
 
         l_ent = -(ent * valid).sum() / v_sum
@@ -709,6 +725,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--gamma", type=float, default=0.995)
     ap.add_argument("--gae-lam", type=float, default=0.95)
     ap.add_argument("--clip-eps", type=float, default=0.20)
+    ap.add_argument("--dual-clip-c", type=float, default=3.0, help="Dual-clip PPO cap for negative advantages (<=1 disables)")
     ap.add_argument("--target-kl", type=float, default=0.05, help="Early-stop PPO epochs on a chunk if per-MV approx_kl exceeds this (0 disables)")
     ap.add_argument("--ent-coef", type=float, default=1e-3)
     ap.add_argument("--kl-coef", type=float, default=0.02, help="Anti-forgetting KL weight to frozen Stage A reference policy")
@@ -1216,11 +1233,13 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
                         persist_w=a.persist_w,
                         stochastic=True,
                         log_std=log_std,
-                        ref_net=ref_net,
+                        ref_net=None,
                         collect_priv=True,
                         need_teacher=(a.dagger_aux > 0.0),
                         need_rel_labels=(rel_probe is not None),
                         fail_penalty=a.fail_penalty,
+                        gamma=a.gamma,
+                        absorbing_fail=True,
                     )
                     gae_stats = compute_gae_for_chunk(
                         chunk,
@@ -1257,11 +1276,13 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
                             persist_w=a.persist_w,
                             stochastic=True,
                             log_std=log_std,
-                            ref_net=ref_net,
+                            ref_net=None,
                             collect_priv=False,
                             need_teacher=(a.dagger_aux > 0.0),
                             need_rel_labels=(rel_probe is not None),
                             fail_penalty=a.fail_penalty,
+                            gamma=a.gamma,
+                            absorbing_fail=True,
                             rng_seed=ready.seed + gi * 10007,
                         )
                         group_chunks.append(ch_g)
@@ -1285,10 +1306,14 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
                     rng=sample_rng,
                 )
 
-                # Anchor exact per-MV `old_logp_mv` inside `steps_parallel` ONCE before PPO epochs so
-                # epoch-0 importance ratio == 1.0000 (eliminates steps() vs truncated steps_parallel() KL drift)
+                # Anchor exact per-MV `old_logp_mv`, truncation-free `act_raw = mean_p + std * act_eps`,
+                # and truncation-matched `ref_mean` inside `steps_parallel` ONCE before PPO epochs so:
+                #   1. Epoch-0 importance ratio == 1.0000 and score gradient == eps / std (zero 384-vs-64 drift!)
+                #   2. KL anchor `mean - ref_mean` uses identical `ahead` window (zero integrating-loop bias!)
                 if not critic_only:
                     net.eval()
+                    if ref_net is not None:
+                        ref_net.eval()
                     with torch.no_grad():
                         for mb_c in mbs_cpu:
                             mb_d = move_minibatch(mb_c, device)
@@ -1308,8 +1333,26 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
                                 if log_std.ndim == 1
                                 else log_std.detach().view(1, 1, 1).expand(b_p, t_p, nmv_p)
                             )
-                            old_lp_mv, _ = squashed_gaussian_log_prob_per_mv(mean_p, ls_p, mb_d["act_raw"], mask_p)
+                            if mb_d.get("act_eps") is not None:
+                                std_p = ls_p.exp().clamp(0.02, 0.75)
+                                z_anc = mean_p + std_p * mb_d["act_eps"]
+                                mb_c["act_raw"] = z_anc.cpu()
+                            else:
+                                z_anc = mb_d["act_raw"]
+                            old_lp_mv, _ = squashed_gaussian_log_prob_per_mv(mean_p, ls_p, z_anc, mask_p)
                             mb_c["old_logp_mv"] = old_lp_mv.cpu()
+                            if ref_net is not None and a.kl_coef > 0.0:
+                                rmean_p, _, _, _ = ref_net.steps_parallel(
+                                    mb_d["obs"],
+                                    mb_d["prev"],
+                                    mem_in=mb_d["mem_in"],
+                                    rel0=mb_d["rel0"],
+                                    ahead=mb_d["ahead"],
+                                    need_read=False,
+                                    grad_ckpt=False,
+                                    return_aux=False,
+                                )
+                                mb_c["ref_mean"] = rmean_p.cpu()
 
                 kl_tripped = False
                 for ep in range(max(1, int(a.ppo_epochs))):
@@ -1336,6 +1379,7 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
                             rel_probe=rel_probe,
                             rel_popt=rel_popt,
                             clip_eps=a.clip_eps,
+                            dual_clip_c=a.dual_clip_c,
                             ent_coef=a.ent_coef,
                             kl_coef=a.kl_coef,
                             dagger_aux=a.dagger_aux,

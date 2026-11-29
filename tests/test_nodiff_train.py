@@ -504,3 +504,160 @@ def test_ppo_per_mv_exact_epoch0_ratio_and_bounded_kl(tmp_path: Path):
     # Second PPO update (epoch 1): small bounded KL & clip_frac
     st1 = rl_update_step(net, log_std, opt, std_opt, mb, critic=critic, copt=copt, rel_id_coef=0.0, grad_ckpt=False)
     assert math.isfinite(st1["approx_kl"]) and st1["approx_kl"] < 0.05 and st1["clip_frac"] < 0.25
+
+
+def test_absorbing_trip_penalty_prevents_suicide_hack():
+    """Tripping at any step must be strictly worse than surviving a hard episode and not pollute RunningScale."""
+    import torch
+    from aio import net as N
+    from aio.nodiff_env import BELIEF_CV, BELIEF_G, BELIEF_MV, TrajectoryChunk
+    from aio.nodiff_train import BeliefPrivCritic, RunningScale, compute_gae_for_chunk
+
+    B, L, ncv, nmv = 3, 64, 4, 2
+    gamma = 0.995
+    # Ep 0: hard surviving episode (loss=40/step -> discounted return ~ -40*(1-gamma^64)/(1-gamma) ~ -2190)
+    # Ep 1: trips early at t=10 with exact absorbing penalty -500/(1-gamma) = -100,000
+    # Ep 2: trips on final step t=L-1 with exact absorbing penalty -500/(1-gamma) = -100,000
+    rew = torch.full((B, L), -40.0)
+    done = torch.zeros((B, L), dtype=torch.bool)
+    valid = torch.ones((B, L), dtype=torch.bool)
+    abs_pen = -500.0 / (1.0 - gamma)
+    rew[1, 10] = abs_pen
+    done[1, 10] = True
+    valid[1, 11:] = False
+    rew[1, 11:] = 0.0
+    rew[2, L - 1] = abs_pen
+    done[2, L - 1] = True
+
+    ch = TrajectoryChunk(
+        dims=(ncv, nmv),
+        is_mech=False,
+        snap_stride=8,
+        obs=torch.zeros(B, L, 1),
+        prev=torch.zeros(B, L, nmv),
+        mem_in=None,
+        rel_snaps=None,
+        act_exec=torch.zeros(B, L, nmv),
+        act_raw=torch.zeros(B, L, nmv),
+        old_logp=torch.zeros(B, L),
+        act_teacher=None,
+        told_mask=torch.ones(B, dtype=torch.bool),
+        mv_mask=torch.ones(B, nmv),
+        rows_mask=torch.ones(B, ncv),
+        link=torch.zeros(B, ncv, nmv),
+        step_valid=valid,
+        reward=rew,
+        done=done,
+        shock_weight=torch.ones(B, L),
+        priv_cv=torch.zeros(B, L, ncv, N.PRIV_CV),
+        priv_mv=torch.zeros(B, L, nmv, N.PRIV_MV),
+        priv_edge=torch.zeros(B, L, ncv, nmv, N.PRIV_EDGE),
+        priv_g=torch.zeros(B, L, N.PRIV_G),
+        belief_cv=torch.zeros(B, L, ncv, BELIEF_CV),
+        belief_mv=torch.zeros(B, L, nmv, BELIEF_MV),
+        belief_g=torch.zeros(B, L, BELIEF_G),
+    )
+    critic = BeliefPrivCritic(d=16, layers=1, nheads=2)
+    rs = RunningScale(init_scale=15.0)
+    st = compute_gae_for_chunk(ch, None, critic, device=torch.device("cpu"), gamma=gamma, ret_scale=rs)
+    # RunningScale calibrated on surviving ep 0 (~1400 RMS), NOT blown up to 100,000 by tripped eps!
+    assert 500.0 < st["ret_scale"] < 4000.0
+    # Tripping at t=10 OR t=L-1 yields strictly negative advantage vs surviving ep 0
+    assert float(ch.advantages[1, 10].item()) < -2.0
+    assert float(ch.advantages[2, L - 1].item()) < -2.0
+    assert float(ch.advantages[0, 10].item()) > float(ch.advantages[1, 10].item())
+    assert float(ch.advantages[0, L - 1].item()) > float(ch.advantages[2, L - 1].item())
+    # Clamped cleanly within [-6, 6]
+    assert float(ch.advantages.abs().max().item()) <= 6.0 + 1e-6
+
+
+def test_truncation_free_act_eps_ref_parallel_and_dual_clip():
+    """Verify act_eps re-centering, ref_net.steps_parallel zero-KL init, and dual-clip PPO cap."""
+    import copy
+    import math
+    import torch
+    from aio import seqnet as SQ
+    from aio.nodiff_env import (
+        NoDiffEnvFactory,
+        collect_rollout_chunk,
+        slice_deterministic_subwindows,
+        squashed_gaussian_log_prob_per_mv,
+    )
+    from aio.nodiff_train import RunningScale, BeliefPrivCritic, compute_gae_for_chunk, rl_update_step
+
+    torch.manual_seed(99)
+    net = SQ.SeqAIO("d32,l1,h2,m4,g1,q,u,f1,r2", w=16)
+    ref_net = copy.deepcopy(net)
+    ref_net.eval()
+    log_std = torch.nn.Parameter(torch.full((5,), math.log(0.16)))
+    opt = torch.optim.AdamW(net.parameters(), lr=1e-4)
+    std_opt = torch.optim.Adam([log_std], lr=1e-4)
+    critic = BeliefPrivCritic(d=16, layers=1, nheads=2)
+
+    fac = NoDiffEnvFactory(
+        size_weights=((12, 5, 1.0),),
+        batch_by_size={(12, 5): 2},
+        mixture="nodiff_curriculum",
+        mech_prob=0.0,
+        unpaired_prob=0.0,
+        faults_prob=0.0,
+        stay_min=1,
+        stay_max=1,
+        teacher_mode=None,
+        base_seed=42_100_000,
+    )
+    ready = fac.build_one(force_mech=False)
+    chunk, cinfo = collect_rollout_chunk(
+        net,
+        ready,
+        device=torch.device("cpu"),
+        rollout_steps=32,
+        snap_stride=8,
+        stochastic=True,
+        log_std=log_std,
+        ref_net=None,
+        collect_priv=True,
+        need_teacher=False,
+        need_rel_labels=False,
+        gamma=0.995,
+        absorbing_fail=True,
+    )
+    assert chunk.act_eps is not None
+    rs = RunningScale(init_scale=15.0)
+    compute_gae_for_chunk(chunk, cinfo["bootstrap_feats"], critic, device=torch.device("cpu"), ret_scale=rs)
+    mbs = slice_deterministic_subwindows([chunk], ahead=8, win_len=16, batch_size=4)
+    mb = mbs[0]
+    assert mb["act_eps"] is not None
+
+    # Truncation-free anchoring via act_eps + ref_net.steps_parallel
+    net.eval()
+    with torch.no_grad():
+        mean_p, _, mask_p, _ = net.steps_parallel(
+            mb["obs"], mb["prev"], mem_in=mb["mem_in"], rel0=mb["rel0"], ahead=mb["ahead"], need_read=False, grad_ckpt=False
+        )
+        rmean_p, _, _, _ = ref_net.steps_parallel(
+            mb["obs"], mb["prev"], mem_in=mb["mem_in"], rel0=mb["rel0"], ahead=mb["ahead"], need_read=False, grad_ckpt=False
+        )
+        ls_p = log_std.detach().view(1, 1, -1).expand_as(mean_p)
+        z_anc = mean_p + ls_p.exp().clamp(0.02, 0.75) * mb["act_eps"]
+        mb["act_raw"] = z_anc
+        mb["old_logp_mv"], _ = squashed_gaussian_log_prob_per_mv(mean_p, ls_p, z_anc, mask_p)
+        mb["ref_mean"] = rmean_p
+
+    st0 = rl_update_step(
+        net, log_std, opt, std_opt, mb, kl_coef=0.05, dual_clip_c=3.0, rel_id_coef=0.0, grad_ckpt=False
+    )
+    assert st0["approx_kl"] < 1e-6 and st0["clip_frac"] == 0.0
+    assert st0["loss_kl"] < 1e-8  # exact truncation-matched ref_net -> zero KL bias at init!
+
+    # Dual-clip PPO verification: force ratio >> dual_clip_c=3.0 with strictly negative advantages -> zero PG grad!
+    mb_dc = dict(mb)
+    mb_dc["advantages"] = torch.full_like(mb["advantages"], -2.0)
+    mb_dc["old_logp_mv"] = mb["old_logp_mv"] - 1.8  # ratio = exp(+1.8) = 6.05 > 3.0
+    st_dc = rl_update_step(
+        net, log_std, opt, std_opt, mb_dc, kl_coef=0.0, ent_coef=0.0, dual_clip_c=3.0, rel_id_coef=0.0, grad_ckpt=False
+    )
+    # Surrogate hits constant 3.0 * (-2.0) = -6.0 -> loss_pg == +6.0, grad_norm == 0.0!
+    assert abs(st_dc["loss_pg"] - 6.0) < 1e-4
+    assert st_dc["grad_norm"] < 1e-5
+
