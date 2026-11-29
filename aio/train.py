@@ -2841,15 +2841,16 @@ class Watch:
     def __call__(self, prog, st, k, obs):
         a = self.ctl(prog, st, k, obs)
         m = (prog.c['mvm'] > 0) & (k >= prog.k_first)[:, None]
-        n = m.sum().double()
-        sz = (a.abs()*m).sum().double()
+        dt = torch.float32 if a.device.type == 'mps' else torch.float64
+        n = m.sum().to(dt)
+        sz = (a.abs()*m).sum().to(dt)
         if self.n is None:
-            self.n, self.size, self.turn = n, sz, torch.zeros((), dtype=torch.float64, device=a.device)
+            self.n, self.size, self.turn = n, sz, torch.zeros((), dtype=dt, device=a.device)
         else:
             self.n = self.n+n
             self.size = self.size+sz
         if self.last is not None:
-            self.turn = self.turn+((a*self.last < 0) & (a.abs() > 1e-3) & (self.last.abs() > 1e-3) & m).sum().double()
+            self.turn = self.turn+((a*self.last < 0) & (a.abs() > 1e-3) & (self.last.abs() > 1e-3) & m).sum().to(dt)
         self.last = a
         return a
 
@@ -2875,8 +2876,13 @@ def validate(net, prog, ref, scale, known=True, paired=True, return_rollout=Fals
     """The network on a batch beside its references `ref` (run where the network is). The batch may be kept on the CPU:
     it is on the network's device for the reading (`visit`)."""
     net.eval()
-    with visit(ref['pi']['score'].device, prog):
-        set_teacher(prog, getattr(net, 'meter', False))           # (the teacher whose E, K and V the rollout that is told gets: the one the run imitates)
+    tdev = ref['pi']['score'].device
+    if tdev.type == 'mps':                                        # teacher DMC design uses float64; keep it on CPU before visiting MPS
+        with visit(torch.device('cpu'), prog):
+            set_teacher(prog, getattr(net, 'meter', False))
+    with visit(tdev, prog):
+        if tdev.type != 'mps':
+            set_teacher(prog, getattr(net, 'meter', False))       # (the teacher whose E, K and V the rollout that is told gets: the one the run imitates)
         watch = Watch(N.Policy(net))
         forget(net)
         r = CT.rollout(prog, watch)
@@ -2921,17 +2927,31 @@ def ref_table(prog, ref, scale):
 _REF_KEEP = ('score', 'cost', 'before', 'after', 'seg_settled', 'seg_rows')
 
 
+def _to_dev_mps_safe(v, dev):
+    if isinstance(v, torch.Tensor):
+        return v.to(dev, torch.float32) if (dev.type == 'mps' and v.dtype == torch.float64) else v.to(dev)
+    if isinstance(v, dict):
+        return {k: _to_dev_mps_safe(x, dev) for k, x in v.items()}
+    return v
+
+
 def cached_refs(cache, key, prog, meter=False):
     """Run `references(prog, meter)` or load cached results from `cache/key.pt` (saves ~9 min on every launch/rollover)."""
     dev = prog.device
     path = (Path(cache)/f'{key}.pt') if cache else None
     if path is not None and path.exists():
         raw = safe_torch_load(path, map_location='cpu')
-        return {q: {k: v.to(dev) for k, v in r.items()} for q, r in raw.items()}
-    ref = references(prog, meter)
+        return {q: {k: _to_dev_mps_safe(v, dev) for k, v in r.items()} for q, r in raw.items()}
+    if dev.type == 'mps':
+        with visit(torch.device('cpu'), prog):
+            ref = references(prog, meter)
+    else:
+        ref = references(prog, meter)
     if path is not None:
         path.parent.mkdir(parents=True, exist_ok=True)
         atomic_save({q: {k: r[k].detach().cpu() for k in _REF_KEEP if k in r} for q, r in ref.items()}, path)
+    if dev.type == 'mps':
+        return {q: {k: _to_dev_mps_safe(v, dev) for k, v in r.items()} for q, r in ref.items()}
     return ref
 
 

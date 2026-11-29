@@ -522,6 +522,22 @@ def test_eval_worker_sidecar_jsonl_best_tracking_and_famexam(tmp_path):
     assert res2 == []
 
 
+def test_eval_worker_latest_only_skips_backlog(tmp_path):
+    run_root = tmp_path / 'hub_run'
+    (run_root / 'eval').mkdir(parents=True)
+    for r in (1, 2, 10):
+        _write_fake_pt(run_root / 'eval' / f'outer_r{r}.pt', {'round': r})
+    seen = []
+
+    def fake_score(snap):
+        seen.append(snap.name)
+        return {'iter': 10, 'updates': 300, 'samples': 500000, 'hours': 0.5, 'val': {'pts': 50.1}}
+
+    res = ew.process_once(run_root, eval_host='local', latest_only=True, famexam_every=0, famexam_delta=0, score_fn=fake_score)
+    assert seen == ['outer_r10.pt']
+    assert len(res) == 1 and res[0]['snap'] == 'outer_r10.pt'
+
+
 # ---------------------------------------------------------------------------
 # 4. monitoring.local_job handoff, thermal heartbeat, setup-wsl
 # ---------------------------------------------------------------------------

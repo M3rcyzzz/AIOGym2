@@ -1311,7 +1311,8 @@ class Policy:
             self.h = torch.zeros(1, prog.n, state_size(prog.ncv, prog.nmv), device=prog.device)
             self.prev = torch.zeros(prog.n, prog.nmv, device=prog.device)
         self.g = torch.Generator(device=prog.device).manual_seed(int(getattr(prog, 'seed', 0)))
-        self.err = torch.zeros(2, 2, 2, dtype=torch.float64, device=prog.device)   # near an event / quiet, published pairs / the others, sum / count
+        err_dt = torch.float32 if prog.device.type == 'mps' else torch.float64
+        self.err = torch.zeros(2, 2, 2, dtype=err_dt, device=prog.device)   # near an event / quiet, published pairs / the others, sum / count
 
     def resume(self, prog):
         """The next window on the same plants (aio.sim.control.rollout, `st`): with `stay` the memory goes on."""
@@ -1360,7 +1361,7 @@ class Policy:
             near = (prog.since(k) < NEAR).float()[:, None, None] if hasattr(prog, 'since') else torch.ones_like(w[:, :1, :1])
             for i, t in enumerate((near, 1-near)):
                 self.err[i] += torch.stack((torch.stack(((e*w*link*t).sum(), (w*link*t).sum())),
-                                            torch.stack(((e*w*(1-link)*t).sum(), (w*(1-link)*t).sum())))).double()
+                                            torch.stack(((e*w*(1-link)*t).sum(), (w*(1-link)*t).sum())))).to(self.err.dtype)
         z = mean[:, 0]
         if self.probe and (self.unpaired or not getattr(self.net, 'unpaired', 0.)):
             z = z+self.probe*(probing(second[:, 0]) > 0)*torch.randn(z.shape, generator=self.g, device=z.device)
