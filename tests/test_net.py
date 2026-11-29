@@ -1531,4 +1531,81 @@ def test_seq_r2_smith_gain_gate_identity_equivariance_and_bptt():
             assert float(named[q].grad[:, SQ.REL_F:].norm()) > 0, f'{dims} {q} new log-gain cols dead'
 
 
+def test_seq_rel_cauchy_and_dc_sign_guard():
+    """Robust DeltaNet (_update_rel_core):
+    1) Cold-start unmeasured disturbance spike cannot flip commissioned definite-sign loop DC gain or E_lev negative;
+    2) Unknown-sign (SIGN=0), blind (link=0), and unpaired cross-coupling pairs learn negative gains freely;
+    3) Delayed RHP inverse response (early tap negative, late taps positive with positive DC sum) is preserved;
+    4) Exact odd equivariance holds on commissioned pairs under full MV negation (u, du, SIGN -> -u, -du, -SIGN)."""
+    from aio import seqnet as SQ
+    from aio.interface import SIGN
+    torch.manual_seed(23)
+    net = SQ.SeqAIO('d32,l2,h4,m8,g2,q1,u1,f1,r2', w=32).eval()
+    ncv, nmv = NCV, NMV
+    n_mv_s = nmv*(2*SQ.REL_K+2+SQ.REL_E)
+    n_cv_s = ncv*2
+
+    def _unpack_E(rel_state):
+        return rel_state[:, n_mv_s+n_cv_s:].reshape(-1, ncv, nmv, SQ.REL_E)
+
+    # 1. Cold-start disturbance confounding: MV0 paired with CV0 (SIGN=+1), MV1 paired with CV1 (SIGN=0),
+    #    MV2 unpaired (link=0). Quiet for 5 steps, then huge disturbance dy=+8 while MV moves du=-1.
+    def _pkt(dy_val, u_val, du_val, *, flip_mv0=False):
+        cv = torch.zeros(1, ncv, CF)
+        mv = torch.zeros(1, nmv, MF)
+        link = torch.zeros(1, ncv, nmv)
+        cv[:, :3, 11] = 1.; cv[:, :3, 7] = 1.; cv[:, :3, 1] = dy_val
+        mv[:, :3, 5] = 1.; mv[:, :3, 2] = 0.1; mv[:, :3, 0] = u_val; mv[:, :3, 1] = du_val
+        mv[:, 0, SIGN] = -1. if flip_mv0 else 1.
+        mv[:, 1, SIGN] = 0.    # unknown sign / gain-reversal loop
+        mv[:, 2, SIGN] = 1.    # unpaired (link[:, :, 2] == 0)
+        if flip_mv0:
+            mv[:, 0, 0] = -mv[:, 0, 0]
+            mv[:, 0, 1] = -mv[:, 0, 1]
+        link[:, 0, 0] = 1.
+        link[:, 1, 1] = 1.
+        return torch.cat((cv.flatten(1), mv.flatten(1), link.flatten(1)), -1)[:, None]
+
+    rel = None
+    with torch.no_grad():
+        for _ in range(5):
+            net.actor.update_rel(_pkt(0., 0., 0.), rel)
+            rel = net.actor.rel_last
+        for t in range(1, 9):
+            net.actor.update_rel(_pkt(+8.0, -0.1*t, -1.0), rel)
+            rel = net.actor.rel_last
+    E = _unpack_E(rel)[0]
+    # Commissioned definite-sign pair (0, 0): DC sum >= 0 and all E_lev >= 0 despite massive opposing disturbance
+    assert float(E[0, 0, :SQ.REL_K].sum()) >= -1e-6
+    assert float(E[0, 0, SQ.REL_K:].min()) >= -1e-6
+    # Unknown-sign pair (1, 1) and unpaired pair (2, 2) and cross-coupling (1, 0): freely learn negative correlation
+    assert float(E[1, 1, :SQ.REL_K].sum()) < -0.05
+    assert float(E[2, 2, :SQ.REL_K].sum()) < -0.05
+    assert float(E[1, 0, :SQ.REL_K].sum()) < -0.05
+
+    # 2. Delayed RHP inverse response preserved on commissioned positive-sign pair when DC sum > 0
+    s_rhp = torch.zeros(1, SQ.rel_state_size(ncv, nmv))
+    E0 = torch.zeros(1, ncv, nmv, SQ.REL_E)
+    E0[0, 0, 0, 0] = -0.15
+    E0[0, 0, 0, 1] = -0.20
+    E0[0, 0, 0, 4:SQ.REL_K] = +0.25   # DC sum = +0.65 > 0
+    s_rhp[:, n_mv_s+n_cv_s:] = E0.reshape(1, -1)
+    with torch.no_grad():
+        net.actor.update_rel(_pkt(0., 0., 0.), s_rhp)
+    E_after = _unpack_E(net.actor.rel_last)[0]
+    assert float(E_after[0, 0, 0]) < -0.10 and float(E_after[0, 0, 1]) < -0.15
+
+    # 3. Exact odd equivariance on commissioned pair under full MV negation (u, du, SIGN -> -u, -du, -SIGN)
+    r_pos = r_neg = None
+    with torch.no_grad():
+        for t in range(1, 7):
+            f_pos = net.actor.update_rel(_pkt(+5.0 if t < 4 else -1.0, -0.1*t, -0.8, flip_mv0=False), r_pos)
+            r_pos = net.actor.rel_last.clone()
+            f_neg = net.actor.update_rel(_pkt(+5.0 if t < 4 else -1.0, -0.1*t, -0.8, flip_mv0=True), r_neg)
+            r_neg = net.actor.rel_last.clone()
+    assert torch.allclose(f_pos[:, :, 0, :18], -f_neg[:, :, 0, :18], atol=1e-5)
+    assert torch.allclose(f_pos[:, :, 0, 18:], f_neg[:, :, 0, 18:], atol=1e-5)
+
+
+
 

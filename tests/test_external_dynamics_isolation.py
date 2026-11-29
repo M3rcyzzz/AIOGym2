@@ -1,0 +1,253 @@
+"""Authoritative isolation & integrity unit tests for `experiments/external_dynamics`.
+
+Runs cleanly in standard CI with ZERO JVM / .NET / NeqSim / DWSIM runtime dependency:
+  1. AST anti-leakage gate: asserts NOTHING under `aio/`, `hflash/`, or `release/` imports
+     `experiments.external_dynamics`, `neqsim`, `dwsim`, `jpype`, or `pythonnet`.
+  2. Tamper-evident manifest hashing: any config, setpoint, band, trip, or seed edit changes SHA-256.
+  3. Built-in 5-gate referee physics/determinism audit detects hold drift, sign flips, and leaky resets.
+  4. Scoring & safety latch: hard interlock trips and non-finite actions latch `L_FAIL = 500.0`;
+     `strict_json_dumps` rejects NaN / Infinity.
+  5. Regression gate evaluation (`evaluate_gates`): enforces 100% safety, beats-Hold, and non-regression.
+"""
+from __future__ import annotations
+
+import ast
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from experiments.external_dynamics.harness import (
+    EpisodeSpec,
+    ExternalEnv,
+    PlantConfig,
+    audit_external_env,
+    identify_nominal_model_from_step_tests,
+    manifest_sha256,
+    plant_manifest,
+    run_episode,
+    strict_json_dumps,
+    summarize_benchmark,
+)
+from experiments.external_dynamics.regress import evaluate_gates
+from hflash.core.types import L_FAIL
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+FORBIDDEN_IMPORTS = {
+    "experiments.external_dynamics",
+    "external_dynamics",
+    "neqsim",
+    "dwsim",
+    "jpype",
+    "pythonnet",
+    "clr",
+}
+
+
+def _imported_roots(py_path: Path) -> set[str]:
+    tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                found.add(alias.name)
+                found.add(alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            found.add(node.module)
+            found.add(node.module.split(".")[0])
+            parts = node.module.split(".")
+            if len(parts) >= 2:
+                found.add(".".join(parts[:2]))
+    return found
+
+
+def test_zero_training_leakage_into_aio_hflash_and_release():
+    """Hard AST gate: external dynamic benchmarks MUST NEVER be imported by training, prior, or release code."""
+    violations: list[str] = []
+    for root_name in ("aio", "hflash", "release"):
+        root = REPO_ROOT / root_name
+        if not root.is_dir():
+            continue
+        for py in sorted(root.rglob("*.py")):
+            imports = _imported_roots(py)
+            bad = sorted(imports & FORBIDDEN_IMPORTS)
+            if bad:
+                violations.append(f"{py.relative_to(REPO_ROOT)}: imports {bad}")
+    assert not violations, "External dynamic validation leaked into core/training packages:\n" + "\n".join(violations)
+
+
+class _ToyExternalEnv(ExternalEnv):
+    """Deterministic 2x2 first-order linear toy env for testing the referee harness without JVM/.NET."""
+
+    def __init__(self, *, drift: float = 0.0, leaky_reset: bool = False, flip_sign: bool = False):
+        self.drift = drift
+        self.leaky_reset = leaky_reset
+        self.flip_sign = flip_sign
+        self._resets = 0
+        self.y = np.array([10.0, 20.0], dtype=np.float64)
+        self.dist = np.zeros(2, dtype=np.float64)
+        self.config = PlantConfig(
+            name="Toy_2x2",
+            simulator="In-memory unit test plant",
+            dt=5.0,
+            cv_names=("CV0", "CV1"),
+            cv_units=("u", "u"),
+            mv_names=("MV0", "MV1"),
+            mv_units=("%", "%"),
+            y0=np.array([10.0, 20.0], dtype=np.float64),
+            u0=np.array([50.0, 50.0], dtype=np.float64),
+            cv_band=np.array([0.5, 0.5], dtype=np.float64),
+            cv_lo=np.array([7.0, 17.0], dtype=np.float64),
+            cv_hi=np.array([13.0, 23.0], dtype=np.float64),
+            cv_tracked=np.array([1.0, 1.0], dtype=np.float64),
+            cv_zone=np.array([1.0, 1.0], dtype=np.float64),
+            cv_integ=np.array([False, False], dtype=bool),
+            cv_priority=np.array([1.0, 1.0], dtype=np.float64),
+            cv_noise_std=np.array([0.02, 0.02], dtype=np.float64),
+            cv_trip_lo=np.array([4.0, 14.0], dtype=np.float64),
+            cv_trip_hi=np.array([16.0, 26.0], dtype=np.float64),
+            mv_lo=np.array([0.0, 0.0], dtype=np.float64),
+            mv_hi=np.array([100.0, 100.0], dtype=np.float64),
+            mv_slew=np.array([5.0, 5.0], dtype=np.float64),
+            pairing=(0, 1),
+            gain_sign=np.array([+1.0, -1.0], dtype=np.float64),
+        )
+
+    def reset(self) -> np.ndarray:
+        self._resets += 1
+        offset = 0.01 * self._resets if self.leaky_reset else 0.0
+        self.y = self.config.y0.copy() + offset
+        self.dist = np.zeros(2, dtype=np.float64)
+        return self.y.copy()
+
+    def step(self, u: np.ndarray) -> tuple[np.ndarray, bool, str]:
+        g0 = -0.25 if self.flip_sign else +0.25
+        du = np.asarray(u, dtype=np.float64) - self.config.u0
+        y_ss = self.config.y0 + np.array([g0 * du[0] + 0.05 * du[1], -0.25 * du[1] + 0.05 * du[0]]) + self.dist
+        self.y = 0.7 * self.y + 0.3 * y_ss + self.drift
+        return self.y.copy(), False, ""
+
+
+class _ConstMoveCtl:
+    def __init__(self, move: np.ndarray):
+        self.move = np.asarray(move, dtype=np.float64)
+
+    def reset(self, cfg: PlantConfig) -> None:
+        pass
+
+    def act(self, y_meas, y_prev, sp, sp_prev, u, u_prev) -> np.ndarray:
+        return self.move.copy()
+
+
+def test_manifest_fingerprint_detects_any_schedule_or_config_tampering():
+    env = _ToyExternalEnv()
+    ep_a = EpisodeSpec("ep1", 20, 5, 101, lambda k, y0: y0 + (1.0 if k >= 5 else 0.0), lambda k, e: None, "base")
+    ep_b = EpisodeSpec("ep1", 20, 5, 102, lambda k, y0: y0 + (1.0 if k >= 5 else 0.0), lambda k, e: None, "base")
+    ep_c = EpisodeSpec("ep1", 20, 5, 101, lambda k, y0: y0 + (1.1 if k >= 5 else 0.0), lambda k, e: None, "base")
+
+    sha_a = manifest_sha256(plant_manifest(env.config, [ep_a]))
+    sha_b = manifest_sha256(plant_manifest(env.config, [ep_b]))
+    sha_c = manifest_sha256(plant_manifest(env.config, [ep_c]))
+    assert sha_a != sha_b, "Changing noise seed must change manifest SHA-256"
+    assert sha_a != sha_c, "Changing setpoint schedule must change manifest SHA-256"
+
+    env2 = _ToyExternalEnv()
+    env2.config.cv_band = np.array([0.6, 0.5], dtype=np.float64)
+    sha_d = manifest_sha256(plant_manifest(env2.config, [ep_a]))
+    assert sha_a != sha_d, "Changing tolerance band must change manifest SHA-256"
+
+
+def test_referee_audit_passes_clean_env_and_catches_flaws():
+    # Clean plant passes all 5 checks
+    make_clean = lambda: _ToyExternalEnv()
+    _, diag = identify_nominal_model_from_step_tests(make_clean, horizon=20)
+    res = audit_external_env(make_clean, diag)
+    assert res["passed"] is True
+
+    # Hold drift caught
+    make_drift = lambda: _ToyExternalEnv(drift=0.05)
+    _, diag_d = identify_nominal_model_from_step_tests(make_drift, horizon=20)
+    res_d = audit_external_env(make_drift, diag_d)
+    assert res_d["passed"] is False
+    assert any(c["name"] == "steady_state_hold_drift" and not c["passed"] for c in res_d["checks"])
+
+    # Sign mismatch caught
+    make_flip = lambda: _ToyExternalEnv(flip_sign=True)
+    _, diag_f = identify_nominal_model_from_step_tests(make_flip, horizon=20)
+    res_f = audit_external_env(make_flip, diag_f)
+    assert res_f["passed"] is False
+    assert any(c["name"] == "paired_sign_consistency" and not c["passed"] for c in res_f["checks"])
+
+    # Non-deterministic reset caught
+    make_leak = lambda: _ToyExternalEnv(leaky_reset=True)
+    _, diag_l = identify_nominal_model_from_step_tests(make_leak, horizon=20)
+    res_l = audit_external_env(make_leak, diag_l)
+    assert res_l["passed"] is False
+    assert any(c["name"] == "reset_determinism" and not c["passed"] for c in res_l["checks"])
+
+
+def test_trip_and_nonfinite_action_latch_l_fail_and_strict_json_rejects_nan():
+    make_env = lambda: _ToyExternalEnv()
+    ep = EpisodeSpec("trip_test", 25, 5, 7, lambda k, y0: y0.copy(), lambda k, e: None, "")
+
+    # 1. Non-finite action immediately latches L_FAIL = 500.0 for all scored steps
+    r_nan = run_episode(make_env, _ConstMoveCtl([np.nan, 0.0]), ep)
+    assert r_nan["safe"] is False and r_nan["failed"] is True
+    assert r_nan["mean_loss"] == pytest.approx(L_FAIL)
+
+    # 2. Driving valve full open trips CV0 > 16.0 and latches L_FAIL = 500.0
+    r_trip = run_episode(make_env, _ConstMoveCtl([1.0, 0.0]), ep)
+    assert r_trip["safe"] is False and r_trip["tripped"] is True
+    assert r_trip["mean_loss"] > 100.0
+
+    # 3. strict_json_dumps rejects NaN / Infinity
+    with pytest.raises(ValueError):
+        strict_json_dumps({"bad": float("nan")})
+    with pytest.raises(ValueError):
+        strict_json_dumps({"bad": float("-inf")})
+    assert json.loads(strict_json_dumps({"ok": 1.25})) == {"ok": 1.25}
+
+
+def test_evaluate_gates_enforces_safety_and_non_regression():
+    base = {
+        "plants": {
+            "neqsim": {
+                "manifest_sha256": "abc123",
+                "audit": {"passed": True, "checks": []},
+                "summary": {
+                    "hold": {"mean_loss": 20.0, "loss_reduction_vs_hold_pct": 0.0, "in_spec_pct": 40.0, "zone_viol_pct": 5.0, "safe_pct": 100.0, "per_episode": []},
+                    "aio1": {"mean_loss": 4.0, "loss_reduction_vs_hold_pct": 80.0, "in_spec_pct": 66.0, "zone_viol_pct": 0.0, "safe_pct": 100.0, "per_episode": []},
+                },
+            }
+        }
+    }
+    # Improved candidate passes
+    good_plants = {
+        "neqsim": {
+            "manifest_sha256": "abc123",
+            "audit": {"passed": True, "checks": []},
+            "summary": {
+                "hold": base["plants"]["neqsim"]["summary"]["hold"],
+                "aio1": {"mean_loss": 3.5, "loss_reduction_vs_hold_pct": 82.5, "in_spec_pct": 70.0, "zone_viol_pct": 0.0, "safe_pct": 100.0, "per_episode": []},
+            },
+        }
+    }
+    assert evaluate_gates(good_plants, ["aio1"], compare_blob=base)["passed"] is True
+
+    # Regressed (>10%) or unsafe (<100%) candidate fails
+    bad_plants = {
+        "neqsim": {
+            "manifest_sha256": "abc123",
+            "audit": {"passed": True, "checks": []},
+            "summary": {
+                "hold": base["plants"]["neqsim"]["summary"]["hold"],
+                "aio1": {"mean_loss": 6.0, "loss_reduction_vs_hold_pct": 70.0, "in_spec_pct": 55.0, "zone_viol_pct": 1.0, "safe_pct": 83.3, "per_episode": []},
+            },
+        }
+    }
+    verdict = evaluate_gates(bad_plants, ["aio1"], compare_blob=base, max_regress_pct=10.0)
+    assert verdict["passed"] is False
+    failed = {g["gate"] for g in verdict["gates"] if not g["passed"]}
+    assert "neqsim:aio1:safety_100pct" in failed
+    assert "neqsim:aio1:non_regression" in failed
