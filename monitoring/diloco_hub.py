@@ -398,7 +398,8 @@ class DiLoCoHub:
                     new_probe[k] = probe_subs[best_i][0]['rel_probe'][k].detach().cpu().clone()
             self.rel_probe = new_probe
 
-        # 5. Advance counters, Outer EMA, and anomaly-gate norm EMA
+        # 5. Advance counters, Outer EMA, and anomaly-gate norm EMA (skip tiny warmup-LR deltas)
+        was_warmed = (self.warmup_steps <= 0) or (self.global_steps >= self.warmup_steps)
         self.round += 1
         self.global_steps += sum(max(0, s['steps']) for s in subs)
         self.global_env_steps += sum(max(0, s['env_steps']) for s in subs)
@@ -410,11 +411,12 @@ class DiLoCoHub:
                 self.outer_ema[k] = param.clone()
 
         avg_norm = sum(w * s['norm'] for s, w in zip(subs, weights))
-        if self.ema_norm is None:
-            self.ema_norm = avg_norm
-        else:
-            self.ema_norm = 0.8 * self.ema_norm + 0.2 * avg_norm
-        self.norm_updates += 1
+        if was_warmed:
+            if self.ema_norm is None:
+                self.ema_norm = avg_norm
+            else:
+                self.ema_norm = 0.8 * self.ema_norm + 0.2 * avg_norm
+            self.norm_updates += 1
         self.last_outer_step_at = round(time.time(), 3)
 
         worker_weights = {}
