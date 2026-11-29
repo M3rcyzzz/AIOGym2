@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - "hflash/**"
+      - "studio/**"
       - "tests_hflash/**"
       - "examples/hflash/**"
       - "docs/hflash.md"
@@ -44,7 +45,7 @@ jobs:
       - name: Verify standalone export, hygiene, and 7-gate conformance
         run: |
           python -m hflash.bench check
-          pytest tests_hflash/test_core_and_engine.py tests_hflash/test_standalone_export.py tests/test_sync_hflash.py -q
+          pytest tests_hflash/test_core_and_engine.py tests_hflash/test_studio.py tests_hflash/test_standalone_export.py tests/test_sync_hflash.py -q
 
       - name: Push synchronized mirror to M3rcyzzz/Hflash
         env:

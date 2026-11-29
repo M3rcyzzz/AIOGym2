@@ -157,9 +157,33 @@ for k in range(32):
 
 ## 五、基准评测、独立导出与主仓自动同步
 
+## 7. Hflash Studio（跨平台 Web 交互工作台）
+
+`hflash.studio` 提供基于 Tier0 Design System 与 ISA-101 高性能 HMI 规范的跨平台 Web 工作台，内置于 Python 包中（纯标准库 `ThreadingHTTPServer` 托管预构建静态前端，**macOS / Windows / Linux 免安装 Node.js、零额外 Python 依赖**）：
+
+```bash
+# 启动本地 Web 工作台并自动打开浏览器
+python -m hflash.studio
+# 或使用安装的控制台命令
+hflash-studio --port 7860
+# 远程 Linux / SSH 无浏览器环境
+python -m hflash.studio --host 0.0.0.0 --port 7860 --no-browser
+```
+
+三大工作区：
+1. **Control Room（控制室）**：左中右闭环布局——左侧 38 族装置与 9 大反温室先验筛选；中部实时 ISA-101 流程画面（含 `FCCU`/`QTank`/`PH`/`DCChiller`/`PEMElectrolyzer`/`ExCSTR`/`Column` 专属动态 P&ID 与全装置通用的信号拓扑流）、耦合增益矩阵 `K`、`PhysicsState` 特权 X-Ray 透视（24 拍纯滞后传输管道热力图与真值残差）及联动趋势图；右侧实时切换控制器、拖动阀门滑块手操、在线注入 6 类 `FaultSpec` 故障或微调设定值；底部统一播放、单步、`Next Win` 跨窗延续与时间轴事件定位（支持 `Space`/`→`/`←`/`R`/`⌘K` 快捷键与中英双语切换）。
+2. **Arena（同工况对比竞技场）**：在同一装置、同一随机种子、同一噪声与事件序列下并行对比多控制器，展示 AIOGym-Bench H5 配对成绩单、实时联动流程回放、主/灰对比及多曲线叠加，支持导出严格 RFC-8259 JSON。
+3. **Catalog & Audit（装置库与 7 项门禁）**：一键实时运行 `hflash.conform()` 7 项防作弊零泄漏自检，按 MIT 洁净度/留出考题/联锁跳车检索全部 38 族装置、9 大先验与 5 套课程权重配比。
+
+二次开发前端源码位于仓库根目录 `studio/`（Vite + React + TypeScript + Tailwind v4），修改后运行 `cd studio && npm ci && npm run build` 即可重新生成 `hflash/studio/static/`。
+
+---
+
+## 8. 基准与独立发布仓同步
+
 - 完整的 4 档参照、4 个核心数字、1 个防虚高兜底与 7 项防作弊门禁说明，请阅读 [docs/aiogym-bench.md](aiogym-bench.md)。
 - **主仓与独立仓双向治理规则**：`M3rcyzzz/AIOGym2` 是唯一开发源码主仓，`M3rcyzzz/Hflash` 是面向社区发布的独立发行仓（零训练侧依赖）。
-  - **自动同步**：每次 `AIOGym2` 的 `main` 分支合并涉及 `hflash/`、`tests_hflash/`、`examples/hflash/`、`docs/{hflash,aiogym-bench}.md`、`pyproject.hflash.toml`、`THIRD_PARTY_NOTICES.md`、`CITATIONS.bib` 或导出脚本的改动时，GitHub Actions（`.github/workflows/sync-hflash.yml`）会自动跑完合规检查与 7 项 `conform()` 门禁，并通过仅限 `Hflash` 仓库的专用 Deploy Key 将干净镜像推送到 `M3rcyzzz/Hflash` `main`。
+  - **自动同步**：每次 `AIOGym2` 的 `main` 分支合并涉及 `hflash/`、`studio/`、`tests_hflash/`、`examples/hflash/`、`docs/{hflash,aiogym-bench}.md`、`pyproject.hflash.toml`、`THIRD_PARTY_NOTICES.md`、`CITATIONS.bib` 或导出脚本的改动时，GitHub Actions（`.github/workflows/sync-hflash.yml`）会自动跑完合规检查与 7 项 `conform()` 门禁，并通过仅限 `Hflash` 仓库的专用 Deploy Key 将干净镜像推送到 `M3rcyzzz/Hflash` `main`。
   - **本地手动核验与同步（在 `AIOGym2` 主仓中运行）**：
 
 ```bash
