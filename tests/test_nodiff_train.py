@@ -1,0 +1,281 @@
+"""Unit & integration tests for the zero-differentiable black-box two-stage trainer
+(`aio.nodiff_env` + `aio.nodiff_train`):
+  1. Strict zero-leakage isolation (18 MIT mech-dev allowed; 14 mech-heldout + 6 contrib + eval seeds blocked).
+  2. PublicMPCTeacher zero peeking at unmeasured loads & full coverage of synthetic + mech-dev.
+  3. BeliefPrivCritic sensitivity to DeltaNet belief/uncertainty (`k_var`, `rel_feat`, `unpaired`).
+  4. Stage A Online DAgger: blind episodes receive ZERO teacher action loss; told episodes train via steps_parallel.
+  5. Stage B Belief-Aware Asymmetric PPO & GRPO: undistorted H5 cost + L_FAIL=500 cliff + KL anchor + BeliefPrivCritic.
+"""
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+
+import pytest
+import torch
+
+import hflash
+from aio import net as N
+from aio import seqnet as SQ
+from aio.hflash_adapter import HflashPolicyAdapter, physics_state_to_priv_features
+from aio.nodiff_env import (
+    ALLOWED_MECH_DEV,
+    ALLOWED_MECH_DEV_SET,
+    FORBIDDEN_EVAL_FAMILIES,
+    BeliefPrivCritic,
+    NoDiffEnvFactory,
+    PublicMPCTeacher,
+    SequenceReplayBuffer,
+    assert_train_seed_disjoint,
+    assert_zero_leakage,
+    collect_rollout_chunk,
+    extract_belief_features,
+    sanitize_train_seed,
+)
+from aio.nodiff_train import dagger_update_step, train
+from hflash.bench.suites import MECH_HELDOUT_FAMILIES, MECH_INDUSTRIAL_FAMILIES
+
+
+def test_zero_leakage_guards_reject_heldout_contrib_and_eval_seeds():
+    assert len(ALLOWED_MECH_DEV) == 18
+    assert len(MECH_HELDOUT_FAMILIES) == 14
+    assert len(MECH_INDUSTRIAL_FAMILIES) == 6
+    assert ALLOWED_MECH_DEV_SET.isdisjoint(FORBIDDEN_EVAL_FAMILIES)
+
+    # Every single heldout & contrib plant must be hard-rejected
+    for forbidden in list(MECH_HELDOUT_FAMILIES) + list(MECH_INDUSTRIAL_FAMILIES):
+        with pytest.raises(RuntimeError, match="Zero-leakage violation"):
+            assert_zero_leakage(plant_names=[forbidden], check_imports=False)
+
+    # All 18 mech-dev plants pass cleanly
+    assert_zero_leakage(plant_names=ALLOWED_MECH_DEV, check_imports=False)
+
+    # Reserved H5 eval seeds & val_slices_v2 seeds must be rejected
+    for bad_seed in (501001, 505000, 509001, 2_000_000, 2_005_000):
+        with pytest.raises(ValueError, match="reserved eval range"):
+            assert_train_seed_disjoint(bad_seed)
+        safe = sanitize_train_seed(bad_seed)
+        assert safe >= 10_000_000
+        assert_train_seed_disjoint(safe)
+
+
+def test_public_mpc_teacher_zero_unmeasured_load_peeking_and_mech_dev_support():
+    # 1. Synthetic step_load_shock: scrambling st.d (unmeasured load truth) must NOT change teacher action!
+    b = hflash.build(4, seed=10_000_101, dims="12x5", family="step_load_shock", permute_slots=True)
+    teacher_a = PublicMPCTeacher(b, mode="public_mpc", horizon=40, move_suppression=0.65)
+    teacher_b = PublicMPCTeacher(b, mode="public_mpc", horizon=40, move_suppression=0.65)
+    st = hflash.reset(b)
+    obs0 = hflash.observe(b, st, 0)
+    a0 = teacher_a.act(obs0, batch=b, state=st, k=0)
+    st_scrambled = st.clone()
+    if st_scrambled.d is not None:
+        st_scrambled.d = st_scrambled.d + 50.0  # massive unmeasured load scramble NOT yet visible in obs0
+    b0 = teacher_b.act(obs0, batch=b, state=st_scrambled, k=0)
+    assert torch.equal(a0, b0), "PublicMPCTeacher leaked unmeasured load truth from SimState!"
+    assert torch.isfinite(a0).all()
+
+    # 2. Mechanistic mech-dev coverage + multi-window resume
+    bm = hflash.build_mech(4, seed=10_000_202, plants=ALLOWED_MECH_DEV[:4], dims="12x5", include_contrib=False)
+    assert_zero_leakage(bm, seed=10_000_202)
+    tm = PublicMPCTeacher(bm, mode="public_mpc", horizon=40, move_suppression=0.65)
+    stm = hflash.reset(bm)
+    obsm = hflash.observe(bm, stm, 0)
+    am = tm.act(obsm, batch=bm, state=stm, k=0)
+    assert am.shape == (4, 5) and torch.isfinite(am).all()
+
+
+def test_belief_priv_critic_sensitive_to_deltanet_uncertainty():
+    torch.manual_seed(0)
+    b = hflash.build(4, seed=10_000_303, dims="12x5", mixture="nodiff_curriculum")
+    st = hflash.reset(b)
+    p_cv, p_mv, p_ed, p_cm, p_mm, p_g = physics_state_to_priv_features(b, st, 0)
+
+    critic = BeliefPrivCritic(d=64, layers=1, nheads=4).eval()
+    # Low-certainty blind belief (unpaired=True, k_var=0) vs high-certainty probed belief (k_var>0, strong rel_feat)
+    rf_unprobed = torch.zeros(4, 12, 5, 24)
+    rf_probed = torch.zeros(4, 12, 5, 24)
+    rf_probed[..., 19] = 2.5  # log1p(k_var) elevated after active probing
+    rf_probed[..., 18] = 1.2  # identified coupling magnitude
+    rf_probed[..., 16] = 0.8
+
+    unp = torch.ones(4, dtype=torch.bool)
+    b_cv0, b_mv0, b_g0 = extract_belief_features(rf_unprobed, p_cm, p_mm, unp)
+    b_cv1, b_mv1, b_g1 = extract_belief_features(rf_probed, p_cm, p_mm, unp)
+
+    v0 = critic(p_cv, p_mv, p_ed, p_cm, p_mm, p_g, b_cv0, b_mv0, b_g0)
+    v1 = critic(p_cv, p_mv, p_ed, p_cm, p_mm, p_g, b_cv1, b_mv1, b_g1)
+    assert v0.shape == (4,) and torch.isfinite(v0).all() and torch.isfinite(v1).all()
+    assert float((v1 - v0).abs().max().item()) > 1e-4, "BeliefPrivCritic ignored actor DeltaNet uncertainty!"
+
+
+def test_dagger_blind_episodes_get_zero_teacher_supervision_and_told_trains(tmp_path: Path):
+    torch.manual_seed(42)
+    net = SQ.SeqAIO("d64,l2,h4,m8,g2,q,u,f1,r2", w=16)
+    opt = torch.optim.AdamW(net.parameters(), lr=1e-3)
+
+    # Pure blind batch (unpaired_prob=1.0): DAgger MUST produce exact 0 teacher action loss!
+    fac_blind = NoDiffEnvFactory(
+        size_weights=((12, 5, 1.0),),
+        batch_by_size={(12, 5): 4},
+        mech_prob=0.0,
+        unpaired_prob=1.0,
+        teacher_mode="static",
+        teacher_horizon=32,
+        base_seed=10_000_404,
+    )
+    ready_b = fac_blind.build_one(force_mech=False)
+    ch_b, _ = collect_rollout_chunk(
+        net, ready_b, device=torch.device("cpu"), rollout_steps=24, snap_stride=8, teacher_mix=0.15
+    )
+    assert not bool(ch_b.told_mask.any())
+    buf_b = SequenceReplayBuffer(max_chunks_per_size=4)
+    buf_b.add(ch_b)
+    mb_b = buf_b.sample_subwindow(ahead=8, win_len=16, batch_size=4, device=torch.device("cpu"))
+    st_b = dagger_update_step(net, opt, mb_b, rel_probe=None, rel_id_coef=0.0, grad_ckpt=False)
+    assert st_b["loss_act"] == 0.0 and st_b["grad_norm"] == 0.0
+
+    # End-to-end Stage A CLI smoke mixing synthetic nodiff_curriculum + mech-dev + rel_probe
+    out_dir = tmp_path / "dagger_run"
+    res = train(
+        [
+            "--mode", "dagger",
+            "--out", str(out_dir),
+            "--seq", "d64,l2,h4,m8,g2,q,u,f1,r2",
+            "--w", "16",
+            "--device", "cpu",
+            "--no-grad-ckpt",
+            "--sizes", "12x5:1.0",
+            "--batch-12", "4",
+            "--mech-prob", "0.5",
+            "--mech-batch", "4",
+            "--unpaired", "0.25",
+            "--stay-min", "2",
+            "--stay-max", "2",
+            "--prefetch-workers", "0",
+            "--teacher", "static",
+            "--teacher-horizon", "32",
+            "--rollout-steps", "24",
+            "--ahead", "8",
+            "--win-len", "16",
+            "--snap-stride", "8",
+            "--train-batch", "4",
+            "--updates-per-chunk", "2",
+            "--rows", "2",
+            "--save-every", "1",
+            "--eval-snap-every", "2",
+            "--opt", "muon",
+            "--lr", "1e-3",
+            "--rel-id-coef", "0.02",
+        ]
+    )
+    assert res["iter"] == 2
+    assert math.isfinite(res["loss_act"]) and res["act_rms"] >= 0.0
+    assert (out_dir / "last.pt").exists()
+    assert (out_dir / "eval" / "row2.pt").exists()
+    assert (out_dir / "metrics.jsonl").exists()
+    # Verify checkpoint loads cleanly into aio.net.load + HflashPolicyAdapter
+    loaded, ck = N.load(out_dir / "last.pt", device="cpu")
+    adapter = HflashPolicyAdapter(loaded, device="cpu")
+    assert adapter is not None and ck["iter"] == 2
+
+
+def test_stage_b_ppo_and_grpo_end_to_end_smokes(tmp_path: Path):
+    # Create tiny Stage A anchor checkpoint first
+    init_dir = tmp_path / "stage_a"
+    train(
+        [
+            "--mode", "dagger",
+            "--out", str(init_dir),
+            "--seq", "d64,l2,h4,m8,g2,q,u,f1,r2",
+            "--w", "16",
+            "--device", "cpu",
+            "--no-grad-ckpt",
+            "--sizes", "12x5:1.0",
+            "--batch-12", "4",
+            "--mech-prob", "0.0",
+            "--prefetch-workers", "0",
+            "--teacher", "static",
+            "--teacher-horizon", "24",
+            "--rollout-steps", "24",
+            "--ahead", "8",
+            "--win-len", "16",
+            "--snap-stride", "8",
+            "--train-batch", "4",
+            "--updates-per-chunk", "1",
+            "--rows", "1",
+        ]
+    )
+    stage_a_pt = init_dir / "last.pt"
+
+    # 1. Stage B Belief-Aware Asymmetric PPO smoke (with KL anchor + told DAgger aux + BeliefPrivCritic)
+    ppo_dir = tmp_path / "stage_b_ppo"
+    res_ppo = train(
+        [
+            "--mode", "ppo",
+            "--init", str(stage_a_pt),
+            "--out", str(ppo_dir),
+            "--device", "cpu",
+            "--no-grad-ckpt",
+            "--sizes", "12x5:1.0",
+            "--batch-12", "4",
+            "--mech-prob", "0.0",
+            "--unpaired", "0.25",
+            "--prefetch-workers", "0",
+            "--teacher", "static",
+            "--teacher-horizon", "24",
+            "--rollout-steps", "24",
+            "--ahead", "8",
+            "--win-len", "16",
+            "--snap-stride", "8",
+            "--train-batch", "4",
+            "--ppo-epochs", "2",
+            "--gamma", "0.995",
+            "--kl-coef", "0.02",
+            "--dagger-aux", "0.10",
+            "--critic-d", "64",
+            "--rows", "2",
+            "--opt", "muon",
+            "--lr", "5e-4",
+        ]
+    )
+    assert res_ppo["iter"] == 2
+    assert math.isfinite(res_ppo["loss_pg"]) and math.isfinite(res_ppo["loss_v"]) and math.isfinite(res_ppo["loss_kl"])
+    assert (ppo_dir / "last.pt").exists()
+    loaded_ppo, _ = N.load(ppo_dir / "last.pt", device="cpu")
+    assert loaded_ppo is not None
+
+    # 2. Stage B GRPO smoke (group=2 identical plant batches + KL anchor)
+    grpo_dir = tmp_path / "stage_b_grpo"
+    res_grpo = train(
+        [
+            "--mode", "grpo",
+            "--init", str(stage_a_pt),
+            "--out", str(grpo_dir),
+            "--device", "cpu",
+            "--no-grad-ckpt",
+            "--sizes", "12x5:1.0",
+            "--batch-12", "3",
+            "--mech-prob", "0.0",
+            "--unpaired", "0.33",
+            "--prefetch-workers", "0",
+            "--rollout-steps", "24",
+            "--ahead", "8",
+            "--win-len", "16",
+            "--snap-stride", "8",
+            "--train-batch", "4",
+            "--ppo-epochs", "2",
+            "--grpo-group", "2",
+            "--gamma", "0.995",
+            "--kl-coef", "0.02",
+            "--dagger-aux", "0.0",
+            "--rows", "1",
+            "--opt", "adamw",
+            "--lr", "5e-4",
+        ]
+    )
+    assert res_grpo["iter"] == 1
+    assert math.isfinite(res_grpo["loss_pg"]) and math.isfinite(res_grpo["grpo_std"])
+    assert (grpo_dir / "last.pt").exists()
+    meta = json.loads((grpo_dir / "run.json").read_text(encoding="utf-8"))
+    assert meta["trainer"] == "nodiff" and meta["mode"] == "grpo"

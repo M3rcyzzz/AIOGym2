@@ -175,8 +175,9 @@ def run_status(job, sub, now):
     rows = tail(d/'metrics.jsonl')
     last = rows[-1] if rows else {}
     total = flag(cmd, '--rows', int)
-    cap_h = flag(cmd, '--hours') if 'aio.train' in cmd else None
-    if cap_h is None and 'aio.train' in cmd:
+    is_train = ('aio.train' in cmd) or ('aio.nodiff_train' in cmd)
+    cap_h = flag(cmd, '--hours') if is_train else None
+    if cap_h is None and is_train:
         cap_h = TRAIN_HOURS
     if total is not None and total >= 10**8:
         total = None
@@ -272,7 +273,8 @@ PY
 def _worker_run_status(host, rec, keep_h, now):
     spec = rec.get('spec') or {}
     cmd = words(spec.get('cmd') or [])
-    if cmd and 'aio.train' not in cmd:
+    is_train = ('aio.train' in cmd) or ('aio.nodiff_train' in cmd)
+    if cmd and not is_train:
         return None
     end = rec.get('exit')
     if end and _finite(end.get('time')) and now - end['time'] > keep_h * 3600:
@@ -280,7 +282,7 @@ def _worker_run_status(host, rec, keep_h, now):
     rows = rec.get('metrics') or []
     last = rows[-1] if rows else {}
     total = flag(cmd, '--rows', int) if cmd else None
-    cap_h = flag(cmd, '--hours') if 'aio.train' in cmd else None
+    cap_h = flag(cmd, '--hours') if is_train else None
     if total is not None and total >= 10**8:
         total = None
     t = [r['t_row'] for r in rows if _finite(r.get('t_row'))]
@@ -380,7 +382,8 @@ def collect(keep_h=24., now=None, workers=None, worker_timeout=WORKER_TIMEOUT, c
             continue
         subs = job.get('pack') or [dict(name='', cmd=job.get('cmd') or [])]
         for s in subs:
-            if 'aio.train' not in words(s.get('cmd', [])):
+            wds = words(s.get('cmd', []))
+            if 'aio.train' not in wds and 'aio.nodiff_train' not in wds:
                 continue                                          # rereads and benches are not training
             try:
                 runs.append(run_status(job, s, now))

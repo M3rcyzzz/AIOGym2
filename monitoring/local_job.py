@@ -606,7 +606,7 @@ def start_job(host_cfg, host_name, job_name, cmd, *, ref=None, put_files=(), use
         env.update(extra_env)
     cmd = list(cmd)
     qh = host_cfg.get('default_quiet_hours') if quiet_hours is None else quiet_hours
-    if qh and any('aio.train' in str(x) for x in cmd) and '--quiet-hours' not in cmd:
+    if qh and any(('aio.train' in str(x) or 'aio.nodiff_train' in str(x)) for x in cmd) and '--quiet-hours' not in cmd:
         cmd.extend(['--quiet-hours', str(qh)])
     spec = dict(
         name=job_name, host=host_name, repo=host_cfg['repo'], cmd=cmd,

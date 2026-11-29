@@ -3720,8 +3720,8 @@ def concat_batches(batches: Sequence[ProcessBatch], *, order: Optional[torch.Ten
         if isinstance(b.seed, torch.Tensor):
             seeds_list.append(b.seed.to(dev, torch.int64))
         else:
-            s_base = int(b.seed)
-            seeds_list.append(torch.arange(b.n, dtype=torch.int64, device=dev) + s_base * 1315423911)
+            s_base = (int(b.seed) * 1315423911) & 0x3FFFFFFFFFFFFFFF
+            seeds_list.append(torch.arange(b.n, dtype=torch.int64, device=dev) + s_base)
     seed_m = _cat(seeds_list)
 
     # Preserve sub-batch tails for seamless multi-window `next_window`
