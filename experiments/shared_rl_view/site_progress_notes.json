@@ -1,26 +1,32 @@
 {
- "as_of": "2026-11-29T22:05:00+08:00",
+ "as_of": "2026-11-30T00:40:00+08:00",
  "status": {
-  "pill": "Stage 12B PPO live · Industrial −21% / NeqSim −31% / DWSIM −47% vs. PID",
-  "pill_zh": "第十二阶段 B 强化学习运行中 · 工业考场胜 PID 21%"
+  "pill": "Stage 12B PPO round 9 · Round 6 exam: 6/8 hard slices improved, 100% safe",
+  "pill_zh": "第十二阶段 B 第 9 轮 · 第 6 轮首测 6/8 难点改善、零跳停"
  },
  "insights": {
-  "finding_title": "Switching to black-box Hflash simulation + two-stage training broke our industrial mechanistic record (−21% cost vs. self-tuning PID, −73% vs. static-model MPC, zero trips) and beat PID on external NeqSim (−31%) and DWSIM (−47%).",
-  "finding": "On Hflash's 6 unseen industrial mechanistic suites (TEP, VAM, GasLib, Badgwell; 100% safe), Stage 12A cut mean cost to an all-time low of 3.62 (92.4%–92.7% in-spec vs. self-tuning PID 4.55 and static-model MPC 13.21), while held-out mechanistic median fell to 3.13 (beating PID on 6 families, and beating both PID and static-model MPC on Debutanizer and Methanol). On strictly separate commercial simulators, Stage 12A reached 2.58 on NeqSim 3.30 (−31% vs. PID, 93.8% of static-model MPC) and 2.14 on DWSIM 10.3 (−47% vs. PID, 90.8% of static-model MPC), both 100% safe.",
-  "bottleneck_title": "Imitating an MPC teacher hits a ceiling on long dead times, gain reversals, hidden-pairing exploration, and stiff nonlinear loops (FCCU, fed-batch bioreactor).",
-  "bottleneck": "Stage 12A round 7 achieved 100% safety across all 20 held-out/industrial mechanistic suites with zero hidden-pairing forgetting (69.3 vs. Stage 10's 68.1). Going past the teacher now requires optimizing real long-horizon control cost directly through reinforcement learning.",
-  "next_title": "Stage 12B (384-step Asymmetric PPO) is now live on cloud A100 and local RTX 5090, optimizing true control cost and trip penalties directly on black-box Hflash rollouts.",
-  "next": "Hot-started from the 100%-safe Stage 12A round-7 weights with per-valve clipped PPO, a KL anchor to prevent forgetting, and a training-only Critic that reads true Hflash states plus valve probing progress (explained variance 0.56–0.80, KL 0.004, clip rate 1.7%). Local RTX 5090 pauses automatically during 00:00–10:30 quiet hours while the cloud GPU runs continuously."
+  "finding_title": "Stage 12B's first paired exam (round 6) improved 6 of 8 hard Hflash slices while holding 100% safety across all 20 held-out/industrial mechanistic suites, building on Stage 12A's industrial (−21% vs. PID) and NeqSim/DWSIM (−31%/−47%) breakthroughs.",
+  "finding": "After just 6 outer rounds (265k 384-step RL steps) from the 100%-safe Stage 12A round-7 weights, Stage 12B cut cost on 6/8 hard diagnostic slices with zero trips — setting all-time lows on conserving level (17.13, −8.5% vs. start, −52% vs. Stage 10), periodic disturbance (9.88, −43% vs. Stage 10), and boundary parking (26.77, −6.8% vs. Stage 10), while already recovering on grade transition (−8.6%), long dead time (−3.9%), and step load shocks (−3.8%). On Hflash's 6 industrial mechanistic suites (100% safe), round 6 moved to 4.28 (TEP 0.40, −12.9%; beating self-tuning PID 4.55 and static-model MPC 13.21; Stage 12A round-10 peak 3.62), alongside Stage 12A's zero-trip wins on external NeqSim 3.30 (2.58, −31% vs. PID) and DWSIM 10.3 (2.14, −47% vs. PID).",
+  "bottleneck_title": "Only 6 outer PPO rounds have been tested so far; long dead time, gain reversal, hidden-pairing exploration, and stiff nonlinear loops (FCCU, fed-batch bioreactor) need deeper RL mileage.",
+  "bottleneck": "Stage 12B round 6 is barely past warmup (808 global updates, ~200 hidden-pairing updates). Long dead time (57.7) has started dropping and industrial suites already improved (4.36 → 4.28), while gain reversal (39.1), hidden pairing (72.8), and held-out FCCU / fed-batch bioreactor still have clear headroom for longer PPO training.",
+  "next_title": "Stage 12B is now at Hub round 9 (378k RL env steps, zero rejected merges); local RTX 4090 joined overnight while local RTX 5090 rests in quiet hours.",
+  "next": "Local RTX 4090 (24×7, Critic explained variance 0.81–0.93, 99% GPU utilization) has joined the Hub overnight alongside cloud GPU auto-rollover, while local RTX 5090 stays strictly paused during 00:00–10:30 quiet hours. Next full paired exam is scheduled around Hub rounds 15–20, followed by external NeqSim/DWSIM regression once RL sets a new overall high."
  },
  "insights_zh": {
-  "finding_title": "全面切向 Hflash 黑盒仿真与两阶段训练后，模型刷新 6 类工业机理全历史纪录（较自整定PID 降损 21%、较静态模型MPC 降损 73%、零跳停），并在外部 NeqSim / DWSIM 分别降损 31% / 47%。",
-  "finding": "在 Hflash 6 类未见工业机理考场（TEP、VAM、GasLib、Badgwell，100% 零跳停）上，第十二阶段 A 将平均代价压至 3.62 全历史新低（达标率 92.4%–92.7%，优于自整定PID 4.55 与静态模型MPC 13.21）；14 类留出机理中位代价降至 3.13（6 类胜 PID，脱丁烷塔与甲醇精馏双胜 PID 与静态模型MPC）。在完全独立的外部商业仿真上，NeqSim 3.30 降至 2.58（胜 PID 31%，达静态模型MPC 93.8%），DWSIM 10.3 降至 2.14（胜 PID 47%，达静态模型MPC 90.8%），全程零跳停。",
-  "bottleneck_title": "模仿 MPC 老师在长纯滞后、增益反向、盲控主动试阀和强非线性刚性装置（FCCU、补料分批生物反应）上已触及老师上限。",
-  "bottleneck": "第十二阶段 A 第 7 轮已在全部 20 类留出/工业机理装置上做到 100% 零跳停，同时盲控零遗忘（69.3 vs 第十阶段 68.1）。要继续超越老师，必须转入强化学习直接优化真实长视野控制代价。",
-  "next_title": "第十二阶段 B（384 步长视野非对称 PPO 强化学习）现已在云端 A100 与本地 RTX 5090 双卡开训，直攻长滞后、盲控试阀与外部考场最后差距。",
-  "next": "基于 100% 零跳停的第十二阶段 A 第 7 轮权重热启动，采用逐阀裁剪 PPO、防遗忘 KL 锚点，以及仅训练期读取 Hflash 内部状态与试阀进度的价值网络（解释方差 0.56–0.80、KL 0.004、裁剪率 1.7%）。本地 RTX 5090 严格在 00:00–10:30 自动休眠静音，云端显卡全天候推进。"
+  "finding_title": "第十二阶段 B 首轮配对考核（第 6 轮）在全部 20 类留出/工业机理装置保持 100% 零跳停，同时 8 项高难切片中 6 项立刻降损，延续阶段 A 工业胜 PID 21%、外部胜 31%/47% 的势头。",
+  "finding": "仅从 100% 零跳停的第十二阶段 A 第 7 轮权重继续训练 6 轮（26.5 万 384 步强化学习步），第十二阶段 B 即在 6/8 项 Hflash 高难诊断切片上降损且全程零跳停：守恒液位（17.13，较起点降 8.5%、较第十阶段降 52%）、周期扰动（9.88，较第十阶段降 43%）与贴边停靠（26.77，较第十阶段降 6.8%）齐创历史新低，牌号切换（-8.6%）、长纯滞后（-3.9%）与大阶跃负荷冲击（-3.8%）同步回落。6 类工业机理均值由 4.36 降至 4.28（TEP 0.40 降 12.9%，继续领先自整定PID 4.55 与静态模型MPC 13.21；阶段 A 第 10 轮纪录为 3.62），叠加阶段 A 在外部 NeqSim 3.30（2.58，胜 PID 31%）与 DWSIM 10.3（2.14，胜 PID 47%）上的零跳停突破。",
+  "bottleneck_title": "目前仅检验了强化学习前 6 轮，长纯滞后、增益反向、盲控主动试阀与强非线性刚性装置（FCCU、补料分批生物反应）仍需更多轮次积累。",
+  "bottleneck": "第 6 轮刚过热身期（累计仅 808 步、其中盲控约 200 步）。长纯滞后（57.7）已率先拐头向下、工业机理继续提效，增益反向（39.1）、盲控（72.8）与留出考场 FCCU / 生物反应器仍有充足强化学习提升空间。",
+  "next_title": "第十二阶段 B 已推进至第 9 轮（37.8 万强化学习步、零拒收）；本地 RTX 4090 已通宵接力入列，本地 RTX 5090 严格执行夜间静音。",
+  "next": "本地 RTX 4090（全天候，价值网络解释方差 0.81–0.93、显卡利用率 99%）已于午夜接入权重合并中心，与云端显卡自动换机续跑协同加速；本地 RTX 5090 在 00:00–10:30 保持彻底休眠静音。预计在第 15–20 轮合并后开展下一轮全量配对验收，待刷新综合纪录后再复测外部 NeqSim / DWSIM。"
  },
  "timeline": [
+  {
+   "date": "2026-11-30 00:40",
+   "tone": "good",
+   "text": "First paired Stage 12B PPO milestone exam (outer round 6, 808 updates) held 100% safety (zero trips) across all 8 hard Hflash slices and all 20 held-out/industrial mechanistic suites while improving 6/8 hard slices immediately vs. its round-7 DAgger start: conserving level hit an all-time low of 17.13 (−8.5%, −52% vs. Stage 10), periodic disturbance 9.88 (−43% vs. Stage 10), boundary parking 26.77 (−6.8% vs. Stage 10), grade transition −8.6%, long dead time −3.9%, step load shock −3.8%; industrial mechanistic improved to 4.28 (TEP 0.40, −12.9%, still beating self-tuning PID 4.55 and static-model MPC 13.21). Hub is now at round 9 (378k RL env steps, zero rejected merges); local RTX 4090 (24×7, Critic EV 0.81–0.93, 99% GPU util) joined overnight while local RTX 5090 stays silent during 00:00–10:30 quiet hours.",
+   "text_zh": "第十二阶段 B（384 步非对称 PPO）完成首轮零泄漏配对验收（第 6 轮、808 步）：全部 8 项高难诊断切片与 20 类留出/工业机理装置保持 100% 零跳停，且 6/8 项高难切片立刻较起点（阶段 A 第 7 轮）降损——守恒液位 17.13（-8.5%，较第十阶段降 52%）、周期扰动 9.88（较第十阶段降 43%）、贴边停靠 26.77（较第十阶段降 6.8%）均创新低，牌号切换 -8.6%、长纯滞后 -3.9%、大阶跃负荷冲击 -3.8%；6 类工业机理降至 4.28（TEP 0.40 降 12.9%，稳胜自整定PID 4.55 与静态模型MPC 13.21）。权重合并中心现已推进至第 9 轮（37.8 万强化学习步、零拒收）；本地 RTX 4090（价值网络解释方差 0.81–0.93、显卡利用率 99%）已通宵接力入列，本地 RTX 5090 严格执行 00:00–10:30 休眠静音。"
+  },
   {
    "date": "2026-11-29 22:05",
    "tone": "good",
@@ -619,13 +625,13 @@
  "runs": [],
  "sim_rl": {
   "state": "training",
-  "pill": "Stage 12B PPO live · Industrial −21% / NeqSim −31% / DWSIM −47% vs. PID",
-  "pill_zh": "第十二阶段 B 强化学习运行中 · 工业考场胜 PID 21%",
-  "title": "Stage 12B (384-step Asymmetric PPO) is live on Hflash black-box rollouts after Stage 12A set an industrial mechanistic record (3.62, −21% vs. PID)",
-  "title_zh": "第十二阶段 A 创 Hflash 工业机理新纪录（3.62，胜 PID 21%）后，阶段 B 384 步非对称 PPO 已在云端与本地双卡开训",
-  "text": "Cloud A100 and local RTX 5090 (00:00–10:30 quiet hours enforced) are training on Hflash black-box rollouts from the 100%-safe Stage 12A round-7 weights (Critic EV 0.56–0.80, KL 0.004, clip rate 1.7%). First paired Stage 12B milestone exam runs at outer rounds 5–10.",
-  "text_zh": "云端 A100 与本地 RTX 5090（严格执行 00:00–10:30 夜间静音）正基于 100% 零跳停的第十二阶段 A 第 7 轮权重，在 Hflash 黑盒仿真上直接优化 384 步真实控制代价与跳停惩罚（价值网络解释方差 0.56–0.80、KL 0.004、裁剪率 1.7%），第 5–10 轮合并后立即配对验收。",
-  "expected_replay": "2026-11-30T01:00:00+08:00"
+  "pill": "Stage 12B PPO round 9 · Round 6 exam: 6/8 hard slices improved, 100% safe",
+  "pill_zh": "第十二阶段 B 第 9 轮 · 第 6 轮首测 6/8 难点改善、零跳停",
+  "title": "Stage 12B PPO reached Hub round 9 after round 6 improved 6/8 hard Hflash slices with 100% safety across all 20 mechanistic suites",
+  "title_zh": "第十二阶段 B 强化学习推进至第 9 轮，第 6 轮首测 6/8 高难切片降损且全 20 类机理 100% 零跳停",
+  "text": "Local RTX 4090 (24×7, Critic EV 0.81–0.93, 99% GPU util) joined overnight alongside cloud GPU auto-rollover while local RTX 5090 pauses strictly during 00:00–10:30 quiet hours. Next paired milestone exam runs around rounds 15–20.",
+  "text_zh": "本地 RTX 4090（全天候，价值网络解释方差 0.81–0.93、显卡利用率 99%）已通宵接力协同云端显卡自动续跑，本地 RTX 5090 在 00:00–10:30 严格休眠静音。下一轮全量配对验收计划在第 15–20 轮合并后开展。",
+  "expected_replay": "2026-11-30T04:00:00+08:00"
  },
  "tables": [
   {
