@@ -863,8 +863,17 @@ def test_process_batch_helpers_and_slot_permutation_step():
     spec = batch.public_spec(units="normalized", unpaired=False, episode=0)
     assert isinstance(spec, PublicSpec) and spec.permuted
 
-    # pin_memory, to, freeze_at, resume
+    # pin_memory (including CPU-only no-accelerator fallback), to, freeze_at, resume
+    import hflash.core.types as _htypes
+
     pinned = batch.pin_memory()
+    orig_has_acc = _htypes._has_pin_accelerator
+    try:
+        _htypes._has_pin_accelerator = lambda: False
+        cpu_only_pinned = batch.pin_memory()
+        assert cpu_only_pinned.P.device.type == "cpu"
+    finally:
+        _htypes._has_pin_accelerator = orig_has_acc
     moved = pinned.to("cpu", torch.float64)
     assert moved.dtype == torch.float64
     frozen = batch.freeze_at(k=5)

@@ -81,19 +81,36 @@ def _git_identity(repo: Path) -> tuple[str, str]:
     return name, email
 
 
-def _verify_exported_runtime(export_dir: Path) -> None:
+def _verify_exported_runtime(export_dir: Path, *, repo_root: Path = REPO_ROOT) -> None:
     """Run `python -m hflash.bench check` inside an isolated subprocess shielded from AIOGym2."""
     env = dict(os.environ)
     env["PYTHONPATH"] = str(export_dir)
     env.pop("PYTHONSTARTUP", None)
     probe = (
-        "import sys\n"
+        "import pathlib, sys\n"
+        f"repo = pathlib.Path({str(repo_root.resolve())!r}).resolve()\n"
+        f"exp = pathlib.Path({str(export_dir.resolve())!r}).resolve()\n"
+        "def _is_repo(p):\n"
+        "    try:\n"
+        "        return pathlib.Path(p or '.').resolve() == repo\n"
+        "    except Exception:\n"
+        "        return False\n"
+        "sys.path[:] = [p for p in sys.path if not _is_repo(p)]\n"
+        "sys.meta_path[:] = [\n"
+        "    f for f in sys.meta_path\n"
+        "    if 'aiogym2' not in (getattr(f, '__module__', '') or '').lower()\n"
+        "    and 'aiogym2' not in repr(f).lower()\n"
+        "]\n"
+        "for k in [m for m in list(sys.modules) if m in ('aio', 'hflash') or m.startswith(('aio.', 'hflash.'))]:\n"
+        "    sys.modules.pop(k, None)\n"
         "try:\n"
         "    import aio\n"
         "    raise AssertionError(f'aio leaked into standalone Hflash env: {aio.__file__}')\n"
         "except ModuleNotFoundError:\n"
         "    pass\n"
         "import hflash\n"
+        "hf_path = pathlib.Path(hflash.__file__).resolve()\n"
+        "assert exp in hf_path.parents, f'hflash imported from wrong location: {hf_path}'\n"
         "gates = hflash.conform(steps=12)\n"
         "bad = [(g.name, g.detail) for g in gates if not g.passed]\n"
         "assert len(gates) == 7 and not bad, f'conform failed: {bad}'\n"
@@ -197,7 +214,7 @@ def sync_hflash(
 
         export_hflash(export_dir, repo_root=repo_root, overwrite=True)
         if not skip_verify and mode in ("dry-run", "push"):
-            _verify_exported_runtime(export_dir)
+            _verify_exported_runtime(export_dir, repo_root=repo_root)
 
         has_remote_head = _clone_remote(remote, branch, clone_dir)
         remote_head_before = _git_head_sha(clone_dir) if has_remote_head else None
