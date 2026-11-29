@@ -37,8 +37,18 @@ def _move_tensor(v: Any, device: Optional[torch.device], dtype: Optional[torch.d
     return v
 
 
+def _has_pin_accelerator() -> bool:
+    if torch.cuda.is_available():
+        return True
+    if hasattr(torch, "accelerator") and hasattr(torch.accelerator, "is_available"):
+        return bool(torch.accelerator.is_available())
+    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+        return True
+    return False
+
+
 def _pin_tensor(v: Any) -> Any:
-    if isinstance(v, torch.Tensor) and v.device.type == "cpu":
+    if isinstance(v, torch.Tensor) and v.device.type == "cpu" and _has_pin_accelerator():
         return v.pin_memory()
     return v
 
