@@ -847,6 +847,12 @@
    "en": "Stage 10 · Gain-aware Neural Smith Predictor + precision gate",
    "zh": "第十阶段 · 增益感知神经网络版 Smith 预测器与微幅精调门控",
    "show": true
+  },
+  {
+   "prefix": "sq-hflash-11",
+   "en": "Stage 11 · Hflash 8-family anti-greenhouse differentiable training",
+   "zh": "第十一阶段 · Hflash 八类反温室可微训练（强非线性 / 长滞后 / 硬边界 / 多故障）",
+   "show": true
   }
  ],
  "exam_note": {
