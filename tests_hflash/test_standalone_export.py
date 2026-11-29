@@ -43,19 +43,37 @@ def test_standalone_export_wheel_and_isolated_conform(tmp_path: pathlib.Path):
         "examples/hflash/03_vec_env_curriculum.py",
         "examples/hflash/04_aiogym_bench_eval.py",
         "docs/hflash.md",
+        "docs/hflash.zh-CN.md",
+        "docs/hflash.ja.md",
         "docs/aiogym-bench.md",
+        "docs/aiogym-bench.zh-CN.md",
+        "docs/aiogym-bench.ja.md",
         "LICENSE",
         "THIRD_PARTY_NOTICES.md",
         "CITATIONS.bib",
         "README.md",
+        "README.zh-CN.md",
+        "README.ja.md",
         "pyproject.toml",
         ".github/workflows/ci.yml",
     ):
         assert (export_dir / rel).exists(), f"Missing exported file: {rel}"
 
-    # Verify exported notices & citations have zero dead monorepo simulator paths and zero forbidden acronym
+    # Verify exported notices, citations & tri-lingual docs have zero dead monorepo paths and zero forbidden acronym
     bad_word = "a" + "p" + "c"
-    for rel in ("THIRD_PARTY_NOTICES.md", "CITATIONS.bib", "docs/hflash.md", "docs/aiogym-bench.md", "README.md"):
+    for rel in (
+        "THIRD_PARTY_NOTICES.md",
+        "CITATIONS.bib",
+        "docs/hflash.md",
+        "docs/hflash.zh-CN.md",
+        "docs/hflash.ja.md",
+        "docs/aiogym-bench.md",
+        "docs/aiogym-bench.zh-CN.md",
+        "docs/aiogym-bench.ja.md",
+        "README.md",
+        "README.zh-CN.md",
+        "README.ja.md",
+    ):
         txt = (export_dir / rel).read_text(encoding="utf-8")
         assert re.search(bad_word, txt, re.IGNORECASE) is None, f"Forbidden acronym leaked into exported {rel}"
         assert re.search(r"(?:^|[^A-Za-z0-9_])aio(?:/|\.)", txt, re.IGNORECASE) is None, (
@@ -190,7 +208,16 @@ def test_citations_merged_without_duplicates_and_docs_clean():
     # Strictly forbid legacy 3-letter acronym in hflash docs, THIRD_PARTY_NOTICES, and standalone pyproject
     bad_word = "a" + "p" + "c"
     pyproj_rel = "pyproject.hflash.toml" if EXPORT_SCRIPT.exists() else "pyproject.toml"
-    for rel in ("docs/aiogym-bench.md", "docs/hflash.md", "THIRD_PARTY_NOTICES.md", pyproj_rel):
+    for rel in (
+        "docs/aiogym-bench.md",
+        "docs/aiogym-bench.zh-CN.md",
+        "docs/aiogym-bench.ja.md",
+        "docs/hflash.md",
+        "docs/hflash.zh-CN.md",
+        "docs/hflash.ja.md",
+        "THIRD_PARTY_NOTICES.md",
+        pyproj_rel,
+    ):
         p = REPO_ROOT / rel
         if p.exists():
             txt = p.read_text(encoding="utf-8")

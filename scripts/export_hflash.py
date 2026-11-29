@@ -30,7 +30,89 @@ _IGNORE_PATTERNS = shutil.ignore_patterns(
 
 STANDALONE_README = """# Hflash (`hflash`)
 
-> **GPU-batched process control simulator, 38-plant mechanistic suite, and AIOGym-Bench H5 evaluation toolkit.**
+**English** | [简体中文](README.zh-CN.md) | [日本語](README.ja.md)
+
+> **GPU-batched process control simulator, 38-plant mechanistic suite, cross-platform Web Studio, and AIOGym-Bench H5 evaluation toolkit.**
+
+`hflash` provides a fast, deterministic, zero-leakage simulation and evaluation platform for multivariable process control, reinforcement learning (RL), online DAgger, system identification, and model predictive control (MPC). All physics stepping runs strictly under pure `torch.no_grad()` (zero autograd graph overhead) with zero coupling to any model architecture or training framework.
+
+## Key Features
+
+- **Two-Layer Gym API + Pure Functional Kernel**: Single-plant `hflash.make("FCCU-v1")` (defaults to true physical engineering units), GPU-batched `hflash.make_vec("nodiff_curriculum", num_envs=32, tensors=True)` (zero-copy PyTorch tensors + multi-window `resume_next_window()`), and zero-overhead functional kernel `hflash.reset` / `observe` / `step` / `physics_state`.
+- **9 Anti-Greenhouse Prior Families + 5 Curriculum Mixtures**: Conserving vessel chains (`STOCK`), hard 0%/100% boundary parking, strong nonlinearity & gain reversal, stratified 28–64 step dead times & RHP inverse response, reachable grade transitions with 3–5× drift, low-load turndown stiction, multi-harmonic periodic loads, concurrent 3-slot `FaultSpec`, and pure unmeasured `step_load_shock`.
+- **38 Mechanistic ODE/DAE Plants**: 24 clean-room MIT `core_suite` + 8 clean-room MIT `modern_suite` + 6 isolated third-party `contrib_suite` benchmarks (opt out via `include_contrib=False`), compiled with analytical symbolic Jacobians and L-stable ROS2 implicit solvers.
+- **AIOGym-Bench H5**: 4 zero-leakage reference tiers (including pure `no_grad` RTI-SQP `OracleNMPC`), 4 core metrics + 1 raw-loss anchor, and 7 sub-second anti-cheat conformance gates (`hflash.conform()` / `python -m hflash.bench check`).
+- **Hflash Studio (macOS / Windows / Linux Web UI)**: Built on the Tier0 Design System & ISA-101 HMI standards; served by Python's stdlib with zero Node.js runtime or extra Python deps—featuring live P&IDs & universal signal-flow topology, Coupling Matrix `K`, privileged `PhysicsState` X-Ray, manual valve sliders, live fault injection, paired multi-controller Arena, and 1-click 7-gate audit.
+
+## Quick Install
+
+```bash
+# Install PyTorch first for your CUDA / MPS / CPU environment, then:
+pip install -e ".[test]"
+```
+
+## Launch Hflash Studio (Web UI)
+
+```bash
+python -m hflash.studio
+# Or via the installed console entrypoint (auto-opens browser on macOS / Windows / Linux):
+hflash-studio --port 7860
+# Headless Linux / SSH server mode:
+python -m hflash.studio --host 0.0.0.0 --port 7860 --no-browser
+```
+
+## 10-Line Quickstart
+
+```python
+import numpy as np
+import torch
+import hflash
+
+# 1. Single plant (true physical engineering units by default)
+env = hflash.make("FCCU-v1", units="physical", seed=0)
+obs, info = env.reset()
+obs, reward, terminated, truncated, info = env.step(np.zeros(env.nmv, dtype=np.float32))
+
+# 2. GPU-batched black-box rollouts (pure torch.no_grad(), zero-copy tensors + privileged state)
+venv = hflash.make_vec("nodiff_curriculum", num_envs=32, seed=0, tensors=True)
+obs_b, _ = venv.reset()
+obs_b, rew_b, term_b, trunc_b, info_b = venv.step(torch.zeros(32, venv.nmv))
+priv = venv.physics_state()  # Training-time asymmetric critics only
+
+# 3. 7-gate zero-leakage conformance audit (< 1 s)
+gates = hflash.conform()
+assert all(g.passed for g in gates)
+```
+
+## CLI Benchmark Evaluation
+
+```bash
+python -m hflash.bench list
+python -m hflash.bench check
+python -m hflash.bench eval --suite synth-12x5 --ctl static_mpc --n 8 --windows 1 --steps 120
+```
+
+## Documentation & Examples
+
+- **Official Guide & 38-Plant Registry**: [English](docs/hflash.md) | [简体中文](docs/hflash.zh-CN.md) | [日本語](docs/hflash.ja.md)
+- **AIOGym-Bench H5 Specification**: [English](docs/aiogym-bench.md) | [简体中文](docs/aiogym-bench.zh-CN.md) | [日本語](docs/aiogym-bench.ja.md)
+- Runnable examples: `examples/hflash/` (`01_single_plant.py`, `02_blackbox_rl_rollout.py`, `03_vec_env_curriculum.py`, `04_aiogym_bench_eval.py`)
+- Citations & third-party notices: [CITATIONS.bib](CITATIONS.bib), [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
+
+## License
+
+Core engine, Studio UI, 24 `core_suite` plants, and 8 `modern_suite` plants are released under the [MIT License](LICENSE). The 6 third-party industrial benchmarks are physically isolated in `hflash/plants/contrib_suite/` with full attribution in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+## Upstream Sync
+
+This repository (`M3rcyzzz/Hflash`) is the automated standalone public mirror of `hflash` from [M3rcyzzz/AIOGym2](https://github.com/M3rcyzzz/AIOGym2). Every update to `hflash` on `AIOGym2` `main` is verified in GitHub Actions and mirrored here with `Synced-From` provenance in the commit message.
+"""
+
+STANDALONE_README_ZH = """# Hflash (`hflash`)
+
+[English](README.md) | **简体中文** | [日本語](README.ja.md)
+
+> **GPU 批量并行过程控制仿真器、38 族工业机理装置库、跨平台 Web 工作台与 AIOGym-Bench H5 评测工具包。**
 
 `hflash` 为多变量工业过程控制、强化学习（RL）、在线跟师纠偏（DAgger）、在线辨识与预测控制（MPC）研究提供高速、确定、零作弊的统一仿真与评测平台。底层物理步进全程在纯 `torch.no_grad()` 下高速前向推进（零仿真器计算图开销），完全独立运行，不绑定任何模型结构或训练框架。
 
@@ -92,18 +174,98 @@ python -m hflash.bench eval --suite synth-12x5 --ctl static_mpc --n 8 --windows 
 
 ## 文档与示例
 
-- 完整使用手册与 38 族装置清单：[docs/hflash.md](docs/hflash.md)
-- AIOGym-Bench H5 评测标准说明：[docs/aiogym-bench.md](docs/aiogym-bench.md)
+- **完整使用手册与 38 族装置清单**：[English](docs/hflash.md) | [简体中文](docs/hflash.zh-CN.md) | [日本語](docs/hflash.ja.md)
+- **AIOGym-Bench H5 评测标准说明**：[English](docs/aiogym-bench.md) | [简体中文](docs/aiogym-bench.zh-CN.md) | [日本語](docs/aiogym-bench.ja.md)
 - 可运行示例脚本：`examples/hflash/`（01 单装置、02 黑盒 RL 采样与非对称 Critic、03 多场景课程向量环境、04 基准评测）
 - 文献引用与第三方许可说明：[CITATIONS.bib](CITATIONS.bib)、[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
 
 ## 许可证
 
-核心代码、24 族 `core_suite` 与 8 族 `modern_suite` 均采用 [MIT 许可证](LICENSE)。6 族第三方工业基准物理隔离在 `hflash/plants/contrib_suite/`，具体署名见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+核心代码、Studio 前端、24 族 `core_suite` 与 8 族 `modern_suite` 均采用 [MIT 许可证](LICENSE)。6 族第三方工业基准物理隔离在 `hflash/plants/contrib_suite/`，具体署名见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 ## 上游同步说明
 
 本仓库（`M3rcyzzz/Hflash`）为 [M3rcyzzz/AIOGym2](https://github.com/M3rcyzzz/AIOGym2) 中 `hflash` 独立仿真与评测包的自动镜像发行仓：每次 `AIOGym2` 主线更新 `hflash` 相关代码后，通过 GitHub Actions 自动校验并同步推送至本仓库 `main` 分支（每次提交信息附带 `Synced-From` 上游提交号）。
+"""
+
+STANDALONE_README_JA = """# Hflash (`hflash`)
+
+[English](README.md) | [简体中文](README.zh-CN.md) | **日本語**
+
+> **GPU バッチ並列プロセス制御シミュレータ、38 族の第一原理プラント群、クロスプラットフォーム Web Studio、および AIOGym-Bench H5 評価ツールキット。**
+
+`hflash` は多変数産業プロセス制御、強化学習（RL）、オンライン DAgger、システム同定、モデル予測制御（MPC）研究のための高速・決定論的・ゼロリークな統合シミュレーション＆評価基盤です。すべての物理ステップは純粋な `torch.no_grad()`（計算グラフ構築ゼロ）で高速実行され、特定のモデル構造や学習フレームワークから完全に独立しています。
+
+## 主な特徴
+
+- **2 階層 Gym API ＋ 純関数カーネル**：単一装置 `hflash.make("FCCU-v1")`（既定で物理工学単位）、GPU バッチ並列 `hflash.make_vec("nodiff_curriculum", num_envs=32, tensors=True)`（ゼロコピー PyTorch テンソル＋ウィンドウ間連続引き継ぎ `resume_next_window()`）、ゼロオーバーヘッド関数カーネル `hflash.reset` / `observe` / `step` / `physics_state`。
+- **9 つの反温室プロセス事前分布 ＋ 5 カリキュラム配合**：質量保存タンク連鎖（`STOCK`）、0%/100% バルブ境界パーキング、強非線形＆ゲイン反転、28–64 ステップ長大無駄時間＆逆応答、3–5 倍ドリフト付き銘柄切替、低負荷スティクション、多高調波周期外乱、3 スロット同時 `FaultSpec` 故障、大型不可測ステップ負荷外乱（`step_load_shock`）。
+- **38 族の第一原理 ODE/DAE プラント**：クリーンルーム MIT `core_suite` 24 族 ＋ `modern_suite` 8 族 ＋ 物理分離された第三方 `contrib_suite` 6 族（`include_contrib=False` で完全除外可能）。解析ヤコビアン＋L-安定 ROS2 陰解法ソルバで統一駆動。
+- **AIOGym-Bench H5 客観・凍結ベンチマーク**：4 段階ゼロリーク参照（純 `no_grad` RTI-SQP `OracleNMPC` を含む）、4 つの主要指標＋1 つの生損失アンカー、1 秒未満で完了する 7 項目自動不正防止関門（`hflash.conform()` / `python -m hflash.bench check`）。
+- **Hflash Studio（macOS / Windows / Linux 対応 Web UI）**：Tier0 Design System と ISA-101 HMI 準拠。Python 標準ライブラリで配信されるため Node.js・追加依存ゼロで起動でき、動的 P&ID＆汎用信号フロー図、結合行列 `K`、特権 `PhysicsState` X-Ray、手動スライダ、リアルタイム故障注入、同条件比較アリーナ、ワンクリック 7 関門監査を完備。
+
+## インストール
+
+```bash
+# お使いの CUDA / MPS / CPU 環境に合わせて PyTorch を先に導入したうえで実行：
+pip install -e ".[test]"
+```
+
+## Hflash Studio（Web UI）の起動
+
+```bash
+python -m hflash.studio
+# またはインストール後のコマンド（macOS / Windows / Linux でブラウザを自動起動）：
+hflash-studio --port 7860
+# ヘッドレス Linux / SSH サーバ向け：
+python -m hflash.studio --host 0.0.0.0 --port 7860 --no-browser
+```
+
+## 10 行クイックスタート
+
+```python
+import numpy as np
+import torch
+import hflash
+
+# 1. 単一プラント（既定で物理工学単位）
+env = hflash.make("FCCU-v1", units="physical", seed=0)
+obs, info = env.reset()
+obs, reward, terminated, truncated, info = env.step(np.zeros(env.nmv, dtype=np.float32))
+
+# 2. GPU バッチ高速ロールアウト（純 torch.no_grad()・ゼロコピー・特権真値取得）
+venv = hflash.make_vec("nodiff_curriculum", num_envs=32, seed=0, tensors=True)
+obs_b, _ = venv.reset()
+obs_b, rew_b, term_b, trunc_b, info_b = venv.step(torch.zeros(32, venv.nmv))
+priv = venv.physics_state()  # 学習時非対称クリティック専用
+
+# 3. 7 項目ゼロリーク自動監査（< 1 秒）
+gates = hflash.conform()
+assert all(g.passed for g in gates)
+```
+
+## CLI ベンチマーク評価
+
+```bash
+python -m hflash.bench list
+python -m hflash.bench check
+python -m hflash.bench eval --suite synth-12x5 --ctl static_mpc --n 8 --windows 1 --steps 120
+```
+
+## 公式ドキュメント・サンプル
+
+- **公式ガイド＆38 プラント一覧**：[English](docs/hflash.md) | [简体中文](docs/hflash.zh-CN.md) | [日本語](docs/hflash.ja.md)
+- **AIOGym-Bench H5 評価仕様**：[English](docs/aiogym-bench.md) | [简体中文](docs/aiogym-bench.zh-CN.md) | [日本語](docs/aiogym-bench.ja.md)
+- 実行可能サンプル：`examples/hflash/`（`01_single_plant.py`、`02_blackbox_rl_rollout.py`、`03_vec_env_curriculum.py`、`04_aiogym_bench_eval.py`）
+- 参考文献・第三方ライセンス：[CITATIONS.bib](CITATIONS.bib)、[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
+
+## ライセンス
+
+コア実装、Studio UI、`core_suite` 24 族および `modern_suite` 8 族は [MIT ライセンス](LICENSE) で公開されています。第三方ベンチマーク 6 族は `hflash/plants/contrib_suite/` に物理分離されており、詳細は [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) を参照してください。
+
+## 上流自動同期について
+
+本リポジトリ（`M3rcyzzz/Hflash`）は [M3rcyzzz/AIOGym2](https://github.com/M3rcyzzz/AIOGym2) における `hflash` パッケージの自動同期公開ミラーです。`AIOGym2` `main` への変更は GitHub Actions で監査されたのち、`Synced-From` コミット情報付きで本リポジトリへ自動反映されます。
 """
 
 STANDALONE_GITIGNORE = """__pycache__/
@@ -261,9 +423,11 @@ def _verify_export_hygiene(export_dir: Path) -> None:
             if bad_rx.search(src):
                 raise RuntimeError(f"Disallowed legacy benchmark acronym in {py_path}")
 
-    # 2. All standalone docs, notices, citations, README, and pyproject.toml
+    # 2. All standalone docs, notices, citations, tri-lingual READMEs, and pyproject.toml
     text_files = [
         export_dir / "README.md",
+        export_dir / "README.zh-CN.md",
+        export_dir / "README.ja.md",
         export_dir / "pyproject.toml",
         export_dir / "THIRD_PARTY_NOTICES.md",
         export_dir / "CITATIONS.bib",
@@ -319,10 +483,17 @@ def export_hflash(
     if (repo_root / "examples" / "hflash").exists():
         shutil.copytree(repo_root / "examples" / "hflash", dest / "examples" / "hflash", ignore=_IGNORE_PATTERNS)
 
-    # 2. Documentation (hflash & AIOGym-Bench docs only)
+    # 2. Tri-lingual Documentation (EN / ZH / JA for hflash & AIOGym-Bench)
     docs_dest = dest / "docs"
     docs_dest.mkdir(parents=True, exist_ok=True)
-    for doc_name in ("hflash.md", "aiogym-bench.md"):
+    for doc_name in (
+        "hflash.md",
+        "hflash.zh-CN.md",
+        "hflash.ja.md",
+        "aiogym-bench.md",
+        "aiogym-bench.zh-CN.md",
+        "aiogym-bench.ja.md",
+    ):
         src_doc = repo_root / "docs" / doc_name
         if src_doc.exists():
             shutil.copy2(src_doc, docs_dest / doc_name)
@@ -334,8 +505,10 @@ def export_hflash(
         (dest / fname).write_text(_render_standalone_text(src_txt), encoding="utf-8")
     shutil.copy2(repo_root / "pyproject.hflash.toml", dest / "pyproject.toml")
 
-    # 4. Standalone README, .gitignore, and GitHub Actions CI
+    # 4. Standalone tri-lingual READMEs (EN default, ZH, JA), .gitignore, and GitHub Actions CI
     (dest / "README.md").write_text(STANDALONE_README.strip() + "\n", encoding="utf-8")
+    (dest / "README.zh-CN.md").write_text(STANDALONE_README_ZH.strip() + "\n", encoding="utf-8")
+    (dest / "README.ja.md").write_text(STANDALONE_README_JA.strip() + "\n", encoding="utf-8")
     (dest / ".gitignore").write_text(STANDALONE_GITIGNORE, encoding="utf-8")
     wf_dir = dest / ".github" / "workflows"
     wf_dir.mkdir(parents=True, exist_ok=True)
