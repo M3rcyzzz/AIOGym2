@@ -683,9 +683,14 @@ class NoDiffEnvFactory:
 
 
 def _prefetch_worker_init() -> None:
+    os.environ["CUDA_VISIBLE_DEVICES"] = ""
     os.environ["OMP_NUM_THREADS"] = "1"
     os.environ["MKL_NUM_THREADS"] = "1"
     torch.set_num_threads(1)
+
+
+def _prefetch_ping() -> int:
+    return os.getpid()
 
 
 def _prefetch_build_task(cfg: dict[str, Any], ticket: int) -> ReadyBatch:
@@ -694,8 +699,8 @@ def _prefetch_build_task(cfg: dict[str, Any], ticket: int) -> ReadyBatch:
 
 class AsyncBatchPrefetcher:
     """Multi-process CPU worker pool pre-building synthetic & `mech-dev` batches + `PublicMPCTeacher`s
-    with `OMP_NUM_THREADS=1` (zero GIL contention, zero OpenMP thread thrashing) so GPU parallel
-    `(B, T)` training never stalls waiting for prior/ODE construction or DMC Cholesky setup."""
+    with `CUDA_VISIBLE_DEVICES=""` and `OMP_NUM_THREADS=1` (zero CUDA driver collision on WSL2,
+    zero GIL contention, zero OpenMP thread thrashing) so GPU parallel `(B, T)` training never stalls."""
 
     def __init__(self, factory: NoDiffEnvFactory, *, workers: int = 3, maxsize: int = 6) -> None:
         self.factory = factory
@@ -715,11 +720,25 @@ class AsyncBatchPrefetcher:
     def start(self) -> "AsyncBatchPrefetcher":
         if self._pool is not None:
             return self
-        self._pool = concurrent.futures.ProcessPoolExecutor(
-            max_workers=self.workers,
-            mp_context=mp.get_context("spawn"),
-            initializer=_prefetch_worker_init,
-        )
+        # Temporarily hide GPUs while spawning all CPU worker processes so child processes never
+        # initialize CUDA driver contexts (prevents WSL2 CUDA driver unknown error).
+        prev_cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+        os.environ["CUDA_VISIBLE_DEVICES"] = ""
+        try:
+            self._pool = concurrent.futures.ProcessPoolExecutor(
+                max_workers=self.workers,
+                mp_context=mp.get_context("spawn"),
+                initializer=_prefetch_worker_init,
+            )
+            # Force all worker processes to spawn right now under CUDA_VISIBLE_DEVICES=""
+            pings = [self._pool.submit(_prefetch_ping) for _ in range(self.workers)]
+            for pf in pings:
+                pf.result(timeout=60.0)
+        finally:
+            if prev_cvd is None:
+                os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+            else:
+                os.environ["CUDA_VISIBLE_DEVICES"] = prev_cvd
         self._refill()
         return self
 
