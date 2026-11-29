@@ -671,8 +671,108 @@ def packet(arg: Optional[str], device: str = "cpu", **kw: Any) -> tuple[HflashPo
 
 __all__ = [
     "HflashPolicyAdapter",
+    "hflash_next_cpu",
+    "hflash_public_masks",
+    "hflash_rel_labels",
     "obs_to_aio_packet",
     "packet",
     "physics_state_to_priv_features",
     "policy",
 ]
+
+
+def _permute_2d_pub(
+    x: torch.Tensor,
+    row_perm: Optional[torch.Tensor],
+    mv_perm: Optional[torch.Tensor],
+) -> torch.Tensor:
+    """Permute a `(B, ncv, nmv)` canonical tensor into public `(row_perm, mv_perm)` order."""
+    out = x
+    if row_perm is not None:
+        rp = row_perm.to(device=out.device, dtype=torch.long)
+        if rp.ndim == 1:
+            out = out.index_select(1, rp)
+        else:
+            out = torch.gather(out, 1, rp.unsqueeze(-1).expand(-1, -1, out.shape[-1]))
+    if mv_perm is not None:
+        mp = mv_perm.to(device=out.device, dtype=torch.long)
+        if mp.ndim == 1:
+            out = out.index_select(2, mp)
+        else:
+            out = torch.gather(out, 2, mp.unsqueeze(-2).expand(-1, out.shape[-2], -1))
+    return out
+
+
+@torch.no_grad()
+def hflash_public_masks(
+    obs: Mapping[str, torch.Tensor],
+    ncv: int,
+    nmv: int,
+    *,
+    pad_to_aio_shape: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Extract active process-row mask `(B, t_ncv)` and published pairing `(B, t_ncv, t_nmv)` in public order."""
+    cm = obs["cv_mask"].float()
+    mm = obs["mv_mask"].float()
+    rows = (obs["cv_is_tracked"].float() + obs["cv_is_zone"].float()).clamp_max(1.0) * cm
+    link = obs["pairing"].float() * cm[:, :, None] * mm[:, None, :]
+    if pad_to_aio_shape:
+        t_ncv, t_nmv = _select_aio_shape(ncv, nmv)
+        if t_ncv != ncv:
+            rows = F.pad(rows, (0, t_ncv - ncv))
+        if t_ncv != ncv or t_nmv != nmv:
+            link = F.pad(link, (0, t_nmv - nmv, 0, t_ncv - ncv))
+    return rows, link
+
+
+@torch.no_grad()
+def hflash_rel_labels(
+    batch: ProcessBatch,
+    state: SimState,
+    k: int,
+    s: torch.Tensor,
+    *,
+    pad_to_aio_shape: bool = True,
+) -> torch.Tensor:
+    """Fast GPU-only instantaneous local gain labels `(B, 1, t_ncv, t_nmv, 1)` in asinh direct-acting public order.
+
+    Captures exact analytical `output_curve_deriv` (including gain reversals in `strong_nonlinear`),
+    `valve_flow_deriv`, integrating-row ramp scaling, public `row_perm`/`mv_perm` slot permutation,
+    and direct-acting sign `s`, with zero host syncs.
+    """
+    from hflash.core.linear_kernel import output_curve_deriv, valve_flow_deriv
+
+    ncv, nmv = batch.ncv, batch.nmv
+    seg = batch.seg_at(k)
+    P = batch.params(seg, k)
+    t = batch.task(seg, k)
+    c = batch.c
+    dq_du = valve_flow_deriv(state.xv.float(), P["gam"].float()) * c["mvm"].float()
+    dh_dv = output_curve_deriv(
+        state.v.float(),
+        P["wa"].float(),
+        c.get("curve_kind"),
+        P.get("wb"),
+        P.get("wc"),
+    )
+    ig_scale = torch.where(c["integ"] > 0, torch.full_like(dh_dv, 16.0), torch.ones_like(dh_dv))
+    scale = t["scale"].float().clamp_min(1e-9)
+    K_mv = P["K"][:, :, :nmv].float()
+    G = K_mv * (dh_dv * ig_scale / scale)[:, :, None] * (dq_du * c["slew"].float())[:, None, :]
+    G = G * c["rowm"].float()[:, :, None] * c["mvm"].float()[:, None, :]
+    G = _permute_2d_pub(G, batch.row_perm, batch.mv_perm)
+    if pad_to_aio_shape:
+        t_ncv, t_nmv = _select_aio_shape(ncv, nmv)
+        if t_ncv != ncv or t_nmv != nmv:
+            G = F.pad(G, (0, t_nmv - nmv, 0, t_ncv - ncv))
+    G_dir = G * s.to(device=G.device, dtype=G.dtype)[:, None, :]
+    return torch.asinh(G_dir)[:, None, :, :, None]
+
+
+def hflash_next_cpu(meta: dict[str, Any], n: int, dtype: torch.dtype, seed: int) -> ProcessBatch:
+    """Build the next continuation window on CPU from a `ProcessBatch`'s CPU-resident `meta` tail."""
+    from types import SimpleNamespace
+
+    hf_seed = 1_000_000 + (((int(seed) * 2654435761) ^ (int(seed) >> 16)) % 120_000_000)
+    stub = SimpleNamespace(mech_groups=[], meta=meta, device=torch.device("cpu"), dtype=dtype, n=n)
+    return hflash.next_window(stub, seed=hf_seed)

@@ -718,6 +718,18 @@ def with_faults(prog, share):
 _LANE_IDS = itertools.count(1)
 
 
+def _is_hflash(prog):
+    return hasattr(prog, 'public_spec') and hasattr(prog, 'mech_groups')
+
+
+def _hf_observe_canon(prog, st, k, unpaired):
+    import hflash
+    from aio.hflash_adapter import obs_to_aio_packet
+    obs_d = hflash.observe(prog, st, k, units='normalized')
+    pkt = obs_to_aio_packet(obs_d, units='normalized', pad_to_aio_shape=True)
+    return canonical(pkt.float(), unpaired)
+
+
 class Lane:
     """A batch of episodes on its way, with what is carried from one window to the next: the plant's state,
     the recurrent states of actor and critic, the last moves, and per episode how short its stretches are
@@ -731,17 +743,28 @@ class Lane:
 
     def __init__(self, prog, a, gen, teach=0., drive=0.):
         self.tag = next(_LANE_IDS)
+        self.is_hflash = _is_hflash(prog)
         n, dev = prog.n, prog.device
         self.meter = bool(getattr(a, 'meter', False))                                        # --meter: the teacher from the instruments alone (`set_teacher`)
-        self.need_teacher = bool(teach > 0 or getattr(a, 'bc_iters', 1) > 0 or getattr(a, 'bc_floor', 0.) > 0 or getattr(a, 'bench', False)
-                                 or getattr(a, 'after', 0) > 0 or getattr(a, 'lead', 0.) > 0 or getattr(a, 'law_keep', '') or getattr(a, 'law', False))
-        if self.need_teacher:
-            set_teacher(prog, self.meter)
+        self.need_teacher = False if self.is_hflash else bool(
+            teach > 0 or getattr(a, 'bc_iters', 1) > 0 or getattr(a, 'bc_floor', 0.) > 0 or getattr(a, 'bench', False)
+            or getattr(a, 'after', 0) > 0 or getattr(a, 'lead', 0.) > 0 or getattr(a, 'law_keep', '') or getattr(a, 'law', False))
+        if self.is_hflash:
+            import hflash
+            from aio.hflash_adapter import hflash_public_masks
+            self.faults = getattr(a, 'faults', 0.)
+            self.prog, self.k, self.st = prog, 0, hflash.reset(prog)
+            obs0 = hflash.observe(prog, self.st, 0, units='normalized')
+            self.rows, self.link = hflash_public_masks(obs0, prog.ncv, prog.nmv)
         else:
-            prog.Fr = None                                                                   # skip teacher prediction & 4000-iter meter Riccati when pure real-cost training
-        self.faults = getattr(a, 'faults', 0.)                                               # --faults: a share of the episodes with a valve stuck or an instrument gone (aio.sim.faults)
-        with_faults(prog, self.faults)
-        self.prog, self.k, self.st = prog, 0, C.reset(prog)
+            if self.need_teacher:
+                set_teacher(prog, self.meter)
+            else:
+                prog.Fr = None                                                               # skip teacher prediction & 4000-iter meter Riccati when pure real-cost training
+            self.faults = getattr(a, 'faults', 0.)                                           # --faults: a share of the episodes with a valve stuck or an instrument gone (aio.sim.faults)
+            with_faults(prog, self.faults)
+            self.prog, self.k, self.st = prog, 0, C.reset(prog)
+            self.rows, self.link = prog.c['prc'].float(), prog.c['link'][:, :, :prog.nmv].float()
         _, _, _, SSLOW, SROW, SARX, SDV, _ = N.sizes(prog.ncv, prog.nmv)                     # (of the batch's size: one size a batch)
         sets = 2 if getattr(a, 'slow', 0.) > 0 else 1
         more = N.FM.SMEM if any(getattr(a, q, False) for q in ('formula', 'solve', 'given')) else 0   # the actor's state holds the moves made too (aio.formula)
@@ -764,18 +787,18 @@ class Lane:
         self.known = (torch.rand(n, generator=gen, device=dev) < a.known).float()           # told the true responses: actor
         self.cknown = (torch.rand(n, generator=gen, device=dev) < a.critic_known).float()   # and critic
         self.score = torch.zeros(n, device=dev)
-        self.rows, self.link = prog.c['prc'].float(), prog.c['link'][:, :, :prog.nmv].float()
         # --unpaired: the episodes that are not told the pairing nor which way an MV acts (mixed.canonical); drawn only when asked for
         self.unpaired = (torch.rand(n, generator=gen, device=dev) < a.unpaired) if getattr(a, 'unpaired', 0.) > 0 else None
-        self.label = torch.rand(n, generator=gen, device=dev) < teach if 0 < teach < 1 else torch.full((n,), teach >= 1, dtype=torch.bool, device=dev)
+        self.label = torch.zeros(n, dtype=torch.bool, device=dev) if self.is_hflash else (
+            torch.rand(n, generator=gen, device=dev) < teach if 0 < teach < 1 else torch.full((n,), teach >= 1, dtype=torch.bool, device=dev))
         if getattr(a, 'bc_told', False) and self.unpaired is not None:   # --bc-told: no blind episode imitates the teacher, which knows the plant (its moves never look for anything)
             self.label = self.label & ~self.unpaired
         # the episodes the teacher drives (--drive): the student is shown the states a good controller keeps a unit in
-        self.drive = self.label & (torch.rand(n, generator=gen, device=dev) < drive) if drive > 0 and teach > 0 else None
+        self.drive = self.label & (torch.rand(n, generator=gen, device=dev) < drive) if drive > 0 and teach > 0 and not self.is_hflash else None
         # --lead: the decision up to which the teacher has the plant in an episode of the simulator gradient (0: the network from the start)
         share = getattr(a, 'lead', 0.)
         self.lead = (torch.where(~self.label & (torch.rand(n, generator=gen, device=dev) < share), prog.k_first.to(dev).long()+torch.randint(1, a.lead_to+1, (n,), generator=gen, device=dev), 0)
-                     if share > 0 else None)
+                     if share > 0 and not self.is_hflash else None)
         self.age, self.left, self.next, self.kw, self.mix = 0, 0, None, {}, None                            # episodes these units have been run before this one (--stay), those to come, the next one in the making, its menu (`menu_kw`) and which groups of --menu-mix it took
         self.group = None                                                                    # the group of --mech-groups its mechanistic episodes are of
         self.due = Due(a) if getattr(a, 'fixed', 0) else None                                # the windows the critic is yet to be fitted on (--fixed)
@@ -784,16 +807,28 @@ class Lane:
         """The next episode of the same units (prog: built `after` this lane's program): the plant's state goes on
         (aio.sim.core.resume), and so do the memories, the running sums and the last moves; an episode that failed
         starts again at rest, its memories cleared. Which episodes are told, taught or driven stays as it is."""
-        if self.need_teacher:
-            set_teacher(prog, self.meter)
+        if self.is_hflash:
+            import hflash
+            from aio.hflash_adapter import hflash_public_masks
+            failed = self.st.fail | self.st.tripped
+            keep = (~failed).float()
+            if self.due is not None:
+                self.due.gone(failed)
+            st = hflash.resume(prog, self.st)
+            self.prog, self.k, self.st = prog, 0, st
+            obs0 = hflash.observe(prog, self.st, 0, units='normalized')
+            self.rows, self.link = hflash_public_masks(obs0, prog.ncv, prog.nmv)
         else:
-            prog.Fr = None
-        with_faults(prog, self.faults)
-        keep = (~self.st['fail']).float()
-        if self.due is not None:                                  # an episode that failed does not go on: its next one is another run
-            self.due.gone(self.st['fail'])
-        st = C.resume(prog, self.st)
-        self.prog, self.k, self.st = prog, 0, st
+            if self.need_teacher:
+                set_teacher(prog, self.meter)
+            else:
+                prog.Fr = None
+            with_faults(prog, self.faults)
+            keep = (~self.st['fail']).float()
+            if self.due is not None:                                  # an episode that failed does not go on: its next one is another run
+                self.due.gone(self.st['fail'])
+            st = C.resume(prog, self.st)
+            self.prog, self.k, self.st = prog, 0, st
         self.ha, self.hc = self.ha*keep[None, :, None], self.hc*keep[None, :, None]
         self.hs = None if self.hs is None else self.hs*keep[:, None].to(self.hs.dtype)
         self.prev, self.pm = self.prev*keep[:, None], self.pm*keep[:, None]
@@ -802,8 +837,11 @@ class Lane:
         if bool((~keep.bool()).any()):
             self.tag = next(_LANE_IDS)
 
-    def labels(self, k, s):
+    def labels(self, k, s, st=None):
         """(n, 1, rows, MVs, knots) the true responses at decision k, direct-acting frame."""
+        if self.is_hflash:
+            from aio.hflash_adapter import hflash_rel_labels
+            return hflash_rel_labels(self.prog, self.st if st is None else st, k, s)
         return pair_labels(self.prog.labels(k, self.nk).float()*s[:, :, None])[:, None]
 
     @property
@@ -839,7 +877,10 @@ def decide(net, lane, obs, prev, ha, s, k, gen, noise, lean=False, feats=None, l
     readl: a list the law's readouts of this decision are put in (`steps_law`: E (n,NCV,NLAB), then K, V; last, of a
     network with --unseen, what it reads of what the instruments do not show). unseen: the true one there
     (aio.net.unseen_code), told with the law."""
-    true = lane.labels(k, s)
+    if getattr(lane, 'is_hflash', False) and not need_read and law is None:
+        true = obs.new_zeros(obs.shape[0], 1, lane.rows.shape[1], lane.link.shape[2], 1)
+    else:
+        true = lane.labels(k, s)
     code = (true, lane.known) if law is None else (true, lane.known)+tuple(x[:, None] for x in law[:3])+(() if unseen is None else (unseen[:, None],))
     if readl is None:
         has_nr, has_lt = _steps_caps(net)
@@ -907,10 +948,17 @@ def window(net, critic, lane, a, w, gen, usual=None, later=0, rel_probe=None):
     where nothing is differentiated: `imitate`. All of 1,024 episodes at once were most of what a card held:
     11-11, 13.7 GB against 6.5)."""
     prog = lane.prog
+    is_hf = bool(getattr(lane, 'is_hflash', False))
+    if is_hf:
+        import hflash as _HF
+        from aio.hflash_adapter import hflash_rel_labels as _hf_rel_labels, physics_state_to_priv_features as _hf_priv
+        hf_gcfg = _HF.GradConfig(mv_ste=getattr(a, 'hflash_mv_ste', 'anti_windup'), stop_ste=True)
+        hf_scale = float(getattr(a, 'hflash_loss_scale', 1.0))
     n, dev, c, nmv = prog.n, prog.device, prog.c, prog.nmv
     k0 = lane.k
     H = min(a.window, HORIZON-k0)
-    st, ha, hc, hs, prev, pm = C.detach(lane.st), lane.ha.detach(), lane.hc.detach(), lane.hs, lane.prev.detach(), lane.pm.detach()
+    st = _HF.detach_state(lane.st) if is_hf else C.detach(lane.st)
+    ha, hc, hs, prev, pm = lane.ha.detach(), lane.hc.detach(), lane.hs, lane.prev.detach(), lane.pm.detach()
     hor = a.window >> lane.level if a.guard == 'cut' and not later else None    # (n,) decisions between two cuts of an episode's graph
     hor_set = set(hor.tolist()) if hor is not None else None                    # hoisted once per window: zero per-step GPU->CPU syncs
     lead_max = int(lane.lead.max()) if lane.lead is not None else -1
@@ -928,7 +976,7 @@ def window(net, critic, lane, a, w, gen, usual=None, later=0, rel_probe=None):
     rel_stats = torch.zeros(4, dtype=torch.float64, device=dev)   # (live_ok, live_tot, sgn_ok, sgn_tot) accumulated on GPU
     split = dict(own_told=0., own_blind=0.)
     kept = getattr(a, 'law_keep', '') or ''                      # --law-keep: which of the law's readouts stay taught beside the simulator gradient
-    keep = bool(kept) and net.pairs.law and simw > 0 and not later
+    keep = bool(kept) and net.pairs.law and simw > 0 and not later and not is_hf
     l_law, readl, trk = dict(head=0., gain=0., valve=0.), [] if keep else None, c['trk'][:, :nmv].float()
     priv = bool(getattr(critic, 'privileged', False))            # --priv-critic: training-only differentiable Markov V(st)
     rec, fs, pfs = dict(obs=[], prev=[], act=[], cost=[], z=[], lab=[], hc=hc), [], []
@@ -939,17 +987,21 @@ def window(net, critic, lane, a, w, gen, usual=None, later=0, rel_probe=None):
     free = (lane.unpaired & (k_first > k0)) if pre_cost != 1. and lane.unpaired is not None else None
     moved = torch.zeros(4, dtype=torch.float64, device=dev)
     blind = bool(getattr(a, 'ppo', False))                        # --ppo: the critic is not given the move (the value of the state, the baseline of `ppo`)
-    need_read = bool(a.id_coef > 0)
+    need_read = bool(a.id_coef > 0) and not is_hf
     win_tag = (lane.tag, lane.age)
-    rnd_buf = _prefetch_noise(prog, k0, H, dev)
+    rnd_buf = None if is_hf else _prefetch_noise(prog, k0, H, dev)
     use_amp = bool(getattr(net, 'amp', False)) and dev.type == 'cuda'
     amp_ctx = torch.autocast('cuda', dtype=torch.bfloat16) if use_amp else contextlib.nullcontext()
-    use_sim_c = bool(getattr(C, 'is_sim_compiled', lambda: False)()) and dev.type == 'cuda'
+    use_sim_c = (not is_hf) and bool(getattr(C, 'is_sim_compiled', lambda: False)()) and dev.type == 'cuda'
     with amp_ctx:
         for j in range(H):
             k = k0+j
-            P, t = (None, None) if use_sim_c else C.step_ctx(prog, k)
-            obs, s = canonical(C.observe(prog, st, k, t=t).float(), lane.unpaired)
+            if is_hf:
+                P, t = None, None
+                obs, s = _hf_observe_canon(prog, st, k, lane.unpaired)
+            else:
+                P, t = (None, None) if use_sim_c else C.step_ctx(prog, k)
+                obs, s = canonical(C.observe(prog, st, k, t=t).float(), lane.unpaired)
             F, hs = sums(net, obs, hs)
             cut = (j % hor == 0) if (hor_set is not None and j and any(j % hh == 0 for hh in hor_set)) else None
             stop = cut if opened is None else opened                  # episodes whose actor does not pass gradient back from here
@@ -977,10 +1029,16 @@ def window(net, critic, lane, a, w, gen, usual=None, later=0, rel_probe=None):
                 took = torch.where(led, C.teacher(prog, st, k).float().detach()*s*mask, took)
             if priv:
                 if cut is not None and not later and w['value'] > 0:
-                    z, pf = critic.eval_state(prog, st, k, P=P, t=t)
+                    if is_hf:
+                        pf_live = _hf_priv(prog, st, k)
+                        z = critic(*pf_live)
+                        pf = tuple(x.detach() for x in pf_live)
+                    else:
+                        z, pf = critic.eval_state(prog, st, k, P=P, t=t)
                 else:
                     with torch.no_grad():
-                        pf = tuple(x.detach() for x in N.priv_features(prog, st, k, P=P, t=t))
+                        pf_raw = _hf_priv(prog, st, k) if is_hf else N.priv_features(prog, st, k, P=P, t=t)
+                        pf = tuple(x.detach() for x in pf_raw)
                     z = None
                 pfs.append(pf)
             elif not later:
@@ -994,8 +1052,10 @@ def window(net, critic, lane, a, w, gen, usual=None, later=0, rel_probe=None):
                     tot = tot+torch.where(cut, acc, zero)
                 acc, disc = torch.where(cut, zero, acc), torch.where(cut, torch.ones_like(disc), disc)
                 hc = cut_rows(hc[0], cut)[None]
-                st, pm = {q: cut_rows(x, cut) for q, x in st.items()}, cut_rows(pm, cut)
-            m = mask*(~st['fail']).float()[:, None]
+                st = _HF.detach_state(st, mask=cut) if is_hf else {q: cut_rows(x, cut) for q, x in st.items()}
+                pm = cut_rows(pm, cut)
+            st_fail = (st.fail | st.tripped) if is_hf else st['fail']
+            m = mask*(~st_fail).float()[:, None]
             if taught:
                 l_bc = l_bc+masked_mean((torch.tanh(mean)*mask-tch).square(), m*lab[:, None])
                 rec.setdefault('tch', []).append(tch); rec.setdefault('m', []).append(m)
@@ -1034,11 +1094,12 @@ def window(net, critic, lane, a, w, gen, usual=None, later=0, rel_probe=None):
                         split[q] = split[q]+masked_mean(ed, pairs*lane.link*e.float()[:, None, None])
             if want_rel:
                 # Training-only auxiliary supervision strictly on UNPUBLISHED pairs (branchless GPU math: zero per-step CUDA->CPU syncs!)
+                rel_true = _hf_rel_labels(prog, st, k, s) if is_hf else true
                 unpub = pairs*(1.-lane.link) if lane.unpaired is None else pairs*torch.where(lane.unpaired[:, None, None], torch.ones_like(lane.link), 1.-lane.link)
                 rf = net.actor.rel_feat_last
                 lg_r = rel_probe(rf)
-                lv_t = (true[:, 0].abs().amax(-1) > RESPONDS).to(lg_r.dtype)
-                sg_t = (true[:, 0, ..., -1] > 0).to(lg_r.dtype)
+                lv_t = (rel_true[:, 0].abs().amax(-1) > RESPONDS).to(lg_r.dtype)
+                sg_t = (rel_true[:, 0, ..., -1] > 0).to(lg_r.dtype)
                 bce_l = torch.nn.functional.binary_cross_entropy_with_logits(lg_r[..., 0], lv_t, reduction='none')
                 bce_s = torch.nn.functional.binary_cross_entropy_with_logits(lg_r[..., 1], sg_t, reduction='none')
                 unpub_s = unpub.sum()
@@ -1049,7 +1110,7 @@ def window(net, critic, lane, a, w, gen, usual=None, later=0, rel_probe=None):
                 l_sgn = (bce_s*m_pos).sum()/sp.clamp_min(1.)
                 step_rel = l_live+l_sgn
                 if lg_r.shape[-1] >= 3:
-                    step_rel = step_rel+.5*(huber1(lg_r[..., 2], true[:, 0].abs().amax(-1).to(lg_r.dtype))*m_pos).sum()/sp.clamp_min(1.)
+                    step_rel = step_rel+.5*(huber1(lg_r[..., 2], rel_true[:, 0].abs().amax(-1).to(lg_r.dtype))*m_pos).sum()/sp.clamp_min(1.)
                 has_u = (unpub_s > 0).to(lg_r.dtype)
                 l_rel = l_rel+step_rel*has_u
                 rel_n = rel_n+has_u
@@ -1063,11 +1124,17 @@ def window(net, critic, lane, a, w, gen, usual=None, later=0, rel_probe=None):
                 act = torch.where(lab[:, None], took.detach()*s, act)
             if led is not False:
                 act = torch.where(led, took.detach()*s, act)
-            step_kw = dict(through=not getattr(a, 'hard', False), stops=getattr(a, 'stops', False), P=P, t=t)
-            if rnd_buf is not None:
-                step_kw['rnd'] = rnd_buf[j]
-            st, out = C.step(prog, st, act.to(prog.dtype), k, **step_kw)
-            cost, worst = fail_above(out['fail'], OR.objective(out, st, c, a.tau, a.cost_w, a.log_w).float(), worst, a.fail_cost)
+            if is_hf:
+                st, out = _HF.step(prog, st, act.to(prog.dtype), k, grad_cfg=hf_gcfg)
+                cost = out.loss.float()*hf_scale
+                outside_step = out.outside
+            else:
+                step_kw = dict(through=not getattr(a, 'hard', False), stops=getattr(a, 'stops', False), P=P, t=t)
+                if rnd_buf is not None:
+                    step_kw['rnd'] = rnd_buf[j]
+                st, out = C.step(prog, st, act.to(prog.dtype), k, **step_kw)
+                cost, worst = fail_above(out['fail'], OR.objective(out, st, c, a.tau, a.cost_w, a.log_w).float(), worst, a.fail_cost)
+                outside_step = out['outside']
             dm = torch.tanh(mean)*mask
             if led is not False:                                      # --lead: in the teacher's hands the network's move goes nowhere; the teacher's is the last one
                 dm = torch.where(led, took.detach(), dm)
@@ -1082,7 +1149,7 @@ def window(net, critic, lane, a, w, gen, usual=None, later=0, rel_probe=None):
                 moved = moved+torch.stack(((dm.square()*m).sum(), ((dm.abs() > .95).float()*m).sum(), ((dm-pm).square()*m).sum(), m.sum())).double()
             pm = dm
             acc, wsum, disc = acc+disc*cost, wsum+disc, disc*a.gamma
-            lane.score += out['outside'].sum(-1)*(k >= prog.k_first)
+            lane.score += outside_step.sum(-1)*(k >= k_first)
             for q, x in (('obs', obs), ('prev', prev), ('act', torch.zeros_like(took) if blind else took), ('cost', cost), ('lab', true[:, 0]))+(() if (later or priv) else (('z', z),)):
                 rec[q].append(x.detach())
             if blind:                                                 # the move as made, the mean it was drawn around, the MVs it is of
@@ -1099,7 +1166,7 @@ def window(net, critic, lane, a, w, gen, usual=None, later=0, rel_probe=None):
         rec['z'] = list(torch.cat(z).detach().unbind(1))
     # after the window's last decision: the critic on the state reached and the move the actor would make there
     k1 = k0+H
-    obs, s = canonical(C.observe(prog, st, k1).float(), lane.unpaired)
+    obs, s = _hf_observe_canon(prog, st, k1, lane.unpaired) if is_hf else canonical(C.observe(prog, st, k1).float(), lane.unpaired)
     F, _ = sums(net, obs, hs)                                     # not kept: the next window starts at this decision
     if not priv:
         with torch.no_grad(), (net.peek() if hasattr(net, 'peek') else contextlib.nullcontext()):    # (--seq: made again as the next window's first, not kept)
@@ -1109,11 +1176,16 @@ def window(net, critic, lane, a, w, gen, usual=None, later=0, rel_probe=None):
         if blind:
             u1 = torch.zeros_like(u1)
     else:
-        u1, true = torch.zeros_like(prev), lane.labels(k1, s)
-    more = min(getattr(a, 'after', 0), HORIZON-k1) if simw > 0 and not later else 0
+        u1, true = torch.zeros_like(prev), (lane.labels(k1, s, st=st) if is_hf else lane.labels(k1, s))
+    more = 0 if is_hf else (min(getattr(a, 'after', 0), HORIZON-k1) if simw > 0 and not later else 0)
     if priv:
         with torch.no_grad() if more > 0 or w['value'] == 0 else contextlib.nullcontext():
-            z, pf1 = critic.eval_state(prog, st, k1)
+            if is_hf:
+                pf1_live = _hf_priv(prog, st, k1)
+                z = critic(*pf1_live)
+                pf1 = tuple(x.detach() for x in pf1_live)
+            else:
+                z, pf1 = critic.eval_state(prog, st, k1)
         pfs.append(pf1)
         priv_seq = tuple(torch.stack([pf[i] for pf in pfs], 1) for i in range(len(pf1)))
         with torch.no_grad():
@@ -1158,7 +1230,7 @@ def window(net, critic, lane, a, w, gen, usual=None, later=0, rel_probe=None):
     if keep:
         loss = loss+a.law_coef*sum(x for x in l_law.values() if torch.is_tensor(x))/H
         log.update({q: _scalar(x)/H for q, x in l_law.items() if torch.is_tensor(x) or q in ('k_own', 'k_cross', 'head_lin', 'head_mech')})
-    lane.st, lane.ha, lane.hc, lane.hs, lane.prev, lane.pm, lane.k = C.detach(st), ha.detach(), hc.detach(), hs, prev.detach(), pm.detach(), k1
+    lane.st, lane.ha, lane.hc, lane.hs, lane.prev, lane.pm, lane.k = (_HF.detach_state(st) if is_hf else C.detach(st)), ha.detach(), hc.detach(), hs, prev.detach(), pm.detach(), k1
     return loss, rec, guard, log
 
 
@@ -1600,6 +1672,8 @@ def ppo(net, critic, opt, copt, lane, a, w, gen):
 
 def moved(prog, dev):
     """A batch of plants drawn for the CPU (by a builder process), on `dev` as if drawn for it."""
+    if _is_hflash(prog):
+        return prog.to(dev)
     dev = torch.device(dev)
 
     def to(o):
@@ -1782,11 +1856,26 @@ def mech_of(share, chance, groups, seed, v=None):
     return share, groups[g][1], g
 
 
-def drawn(n, seed, dev='cpu', gen='cpu', names=None, envs=None, plant_seed=None, event_seed=None, **kw):
-    """aio.sim.core.build; names: the kinds its mechanistic plants are of (`mech_of`; they are built in the process
+def drawn(n, seed, dev='cpu', gen='cpu', names=None, envs=None, plant_seed=None, event_seed=None,
+          sim='sim', hflash_mixture='full_curriculum', hflash_permute=True, hflash_faults=0., **kw):
+    """aio.sim.core.build (or hflash.build when sim='hflash'); names: the kinds its mechanistic plants are of (`mech_of`; they are built in the process
     that draws the batch: a builder is given the names); envs: its plants, in place of n (--sizes: a batch of
     another size has as many of them as gives it about as many pairs). plant_seed/event_seed: mined hard plant
     dynamics paired with fresh event/noise schedules when Track A's `event_seed` is available."""
+    if sim == 'hflash':
+        import hflash
+        dims = kw.get('dims', DEFAULT)
+        mix_kw = {'family': hflash_mixture} if hflash_mixture in hflash.FAMILIES else {'mixture': hflash_mixture}
+        hf_seed = 1_000_000 + (((int(seed) * 2654435761) ^ (int(seed) >> 16)) % 120_000_000)
+        return hflash.build(
+            envs or n,
+            seed=hf_seed,
+            dims=dims,
+            device=dev,
+            permute_slots=bool(hflash_permute),
+            faults=float(hflash_faults),
+            **mix_kw,
+        )
     if names:
         from aio.sim import mech as ME
         kw['plants'] = ME.pool(list(names))
@@ -2151,6 +2240,7 @@ _RESUME_RESTORE_KEYS = (
     'critic_lr', 'critic_iters', 'warm_steps', 'warmup', 'clip',
     'mech', 'mech_groups', 'mech_batches', 'menu', 'menu_mix', 'nseg',
     'builders', 'builder_threads', 'val_raw',
+    'sim', 'hflash_mixture', 'hflash_mv_ste', 'hflash_loss_scale', 'hflash_no_permute', 'row', 'envs', 'sizes',
 )
 
 
@@ -2462,9 +2552,14 @@ def imitate(net, critic, opt, copt, lane, buf, a, gen, designs=None):
 def advance(net, critic, lane, steps, gen, noise, drive_noise=0.):
     """Run a lane on without learning (the lanes start at different points of their episodes)."""
     prog = lane.prog
+    is_hf = bool(getattr(lane, 'is_hflash', False))
+    if is_hf:
+        import hflash as _HF
+        hf_gcfg = _HF.GradConfig(mv_ste='none', stop_ste=False)
     adv_tag = (lane.tag, lane.age, 'adv', lane.k)
+    k_first = prog.k_first.to(prog.device).long()
     for k in range(lane.k, min(lane.k+steps, HORIZON)):
-        obs, s = canonical(C.observe(prog, lane.st, k).float(), lane.unpaired)
+        obs, s = _hf_observe_canon(prog, lane.st, k, lane.unpaired) if is_hf else canonical(C.observe(prog, lane.st, k).float(), lane.unpaired)
         F, lane.hs = sums(net, obs, lane.hs)
         u, mean, mask, _, lane.ha, true = decide(net, lane, obs, lane.prev, lane.ha, s, k, gen, noise, feats=F, need_read=False, lane_tag=adv_tag)
         if lane.drive is not None:
@@ -2473,8 +2568,12 @@ def advance(net, critic, lane, steps, gen, noise, drive_noise=0.):
             u = torch.where((k < lane.lead)[:, None], C.teacher(prog, lane.st, k).float()*s*mask, u)
         if not getattr(critic, 'privileged', False):
             _, lane.hc = critic.steps(obs[:, None], lane.prev[:, None], u[:, None], lane.hc, (true, lane.cknown), F)
-        lane.st, out = C.step(prog, lane.st, (u*s).to(prog.dtype), k)
-        lane.score += out['outside'].sum(-1)*(k >= prog.k_first)
+        if is_hf:
+            lane.st, out = _HF.step(prog, lane.st, (u*s).to(prog.dtype), k, grad_cfg=hf_gcfg)
+            lane.score += out.outside.sum(-1)*(k >= k_first)
+        else:
+            lane.st, out = C.step(prog, lane.st, (u*s).to(prog.dtype), k)
+            lane.score += out['outside'].sum(-1)*(k >= k_first)
         lane.prev, lane.pm, lane.k = u, torch.tanh(mean)*mask, k+1
 
 
@@ -3485,6 +3584,11 @@ def main():
     ap.add_argument('--diloco-timeout', type=float, default=180., help='HTTP timeout in seconds for --diloco-hub /sync requests')
     ap.add_argument('--quiet-hours', default='', help='local quiet window (HH:MM-HH:MM, e.g. 00:00-10:30 for guomao) during which training pauses at 0%% GPU and resumes automatically')
     ap.add_argument('--quiet-tz', default='Asia/Shanghai', help='IANA timezone for --quiet-hours (default: Asia/Shanghai)')
+    ap.add_argument('--sim', choices=('sim', 'hflash'), default='sim', help='differentiable simulator backend (sim: legacy aio.sim, hflash: standalone anti-greenhouse hflash Gym)')
+    ap.add_argument('--hflash-mixture', default='full_curriculum', help='with --sim hflash: hflash.MIXTURES preset or single hflash.FAMILIES name (default: full_curriculum)')
+    ap.add_argument('--hflash-mv-ste', choices=('anti_windup', 'symmetric', 'none'), default='anti_windup', help='with --sim hflash: GradConfig.mv_ste mode (default: anti_windup)')
+    ap.add_argument('--hflash-loss-scale', type=float, default=0.05, help='with --sim hflash: scalar multiplier on hflash Huber step loss to match floor/smooth scale (default: 0.05)')
+    ap.add_argument('--hflash-no-permute', action='store_true', help='with --sim hflash: disable public CV/MV slot permutation (default: permuted)')
     ap.add_argument('--save-every', type=int, default=0, help='every row whose number is a multiple of this keeps its checkpoint as rowN.pt beside last.pt, '
                     'and so does the row the run ends on (0: last.pt and best.pt alone; decoupled from --eval-every)')
     ap.add_argument('--keep-saves', type=int, default=0, help='with --save-every: keep at most this many newest rowN.pt snapshots (0: keep all; never deletes last.pt or best.pt)')
@@ -3706,9 +3810,13 @@ def main():
                 for lay in net.actor.layers:
                     for m in (lay.out_t, lay.out_c, lay.ff[-1]) + ((lay.out_l,) if lay.lags else ()):
                         m.weight.mul_(gauge); m.bias.mul_(gauge)
-        if set(critic.state_dict()) == set(ck['model'].get('critic', ())):
+        critic_loaded = False
+        if set(critic.state_dict()) == set(ck['model'].get('critic', ())) and (
+            getattr(a, 'sim', 'sim') == (ck.get('config') or {}).get('sim', 'sim')
+        ):
             critic.load_state_dict(ck['model']['critic'])
-        print(json.dumps(dict(init=str(a.init), grown=sorted(grew), mup_scaled=mup_scaled, gauge=gauge)), flush=True)
+            critic_loaded = True
+        print(json.dumps(dict(init=str(a.init), grown=sorted(grew), mup_scaled=mup_scaled, gauge=gauge, critic_loaded=critic_loaded)), flush=True)
     elif a.init:
         net.actor.load_state_dict(ck['model']['actor'])
         if 'pairs' in ck['model']:                                # a checkpoint of this trainer: the pair pathway and the critic too
@@ -3743,7 +3851,7 @@ def main():
             if getattr(critic, 'privileged', False):
                 torch._dynamo.config.cache_size_limit = max(getattr(torch._dynamo.config, 'cache_size_limit', 8), 64)
                 critic.forward = torch.compile(critic.forward, dynamic=False)
-            if getattr(a, 'mech', 0.) == 0. and hasattr(C, 'enable_sim_compile'):
+            if getattr(a, 'sim', 'sim') == 'sim' and getattr(a, 'mech', 0.) == 0. and hasattr(C, 'enable_sim_compile'):
                 C.enable_sim_compile(True, dynamic=False)
                 if hasattr(N, 'enable_priv_compile'):
                     N.enable_priv_compile(True, dynamic=False)
@@ -3908,14 +4016,18 @@ def main():
     def then(lane):                                               # the next episode of a lane's units: a builder starts on it now, or it is drawn when it is needed
         if lane.left > 0 and ahead:
             c['stayed'] += 1
-            lane.next = ahead.pool.submit(C.build, lane.prog.n, seed(), 'cpu', 'cpu', after=lane.prog.tail, **go_on(lane.kw))
+            if getattr(lane, 'is_hflash', False):
+                from aio.hflash_adapter import hflash_next_cpu
+                lane.next = ahead.pool.submit(hflash_next_cpu, lane.prog.meta, lane.prog.n, lane.prog.dtype, seed())
+            else:
+                lane.next = ahead.pool.submit(C.build, lane.prog.n, seed(), 'cpu', 'cpu', after=lane.prog.tail, **go_on(lane.kw))
         return lane
 
     def fresh(i=0):
         t, mech = time.time(), 0. if short(i) else a.mech
         plain, keeps = bool(a.plain and i % a.plain == a.plain-1), a.stay > 1 and i % 2 == 0      # --stay: the even lanes keep their plants
         kw, on, depth = menu_plain if plain else menu_stay if keeps else menu, None, a.builders if short(i) else a.ahead
-        if (mix and not plain) or (groups and mech) or shares or (hard_seeds.active and not plain):    # --menu-mix, --mech-groups, --sizes, --hard-seeds
+        if getattr(a, 'sim', 'sim') == 'hflash' or (mix and not plain) or (groups and mech) or shares or (hard_seeds.active and not plain):    # --sim hflash, --menu-mix, --mech-groups, --sizes, --hard-seeds
             base, same = a.menu_stay if keeps and a.menu_stay is not None else a.menu, kw
             kind = 'plain' if plain else 'stay' if keeps else 'new'
             gs, chance, first = (stays, a.mech_batches if a.mech_batches_stay is None else a.mech_batches_stay, len(groups)) if keeps and stays is not None \
@@ -3927,6 +4039,13 @@ def main():
                 u, v = (evenly(k, d, f'{a.seed} {kind}') for d in (0, 1))
                 size, n = size_of(shares, sd, u) if shares else (DEFAULT, a.envs)
                 usual = size == DEFAULT                           # a larger size: the generator's own changes, with room for them (--nseg)
+                if getattr(a, 'sim', 'sim') == 'hflash':
+                    if shares:
+                        c['sized'] += 1
+                        c['plants_by'][size] = c['plants_by'].get(size, 0)+n
+                    hf_kw = dict(sim='hflash', hflash_mixture=a.hflash_mixture, hflash_permute=not a.hflash_no_permute,
+                                 hflash_faults=a.faults, envs=n, dims=size)
+                    return hf_kw, (None, None)
                 items, on = mixed(base, mix, sd) if mix and not plain and usual else (None, None)
                 m, names, g = mech_of(mech, chance, gs, sd, v)
                 g = None if g is None else g+first
@@ -3956,7 +4075,15 @@ def main():
         t = time.time()
         if lane.next is None:
             c['stayed'] += 1
-        prog = moved(waited(lane.next), dev) if lane.next is not None else C.build(lane.prog.n, seed(), dev, a.gen_device, after=lane.prog.tail, **go_on(lane.kw))
+        if getattr(lane, 'is_hflash', False):
+            import hflash as _HF
+            if lane.next is not None:
+                prog = moved(waited(lane.next), dev)
+            else:
+                sd_hf = 1_000_000 + (((int(seed()) * 2654435761) ^ (int(c['drawn']) >> 16)) % 120_000_000)
+                prog = _HF.next_window(lane.prog, seed=sd_hf).to(dev)
+        else:
+            prog = moved(waited(lane.next), dev) if lane.next is not None else C.build(lane.prog.n, seed(), dev, a.gen_device, after=lane.prog.tail, **go_on(lane.kw))
         c['t_build'] = c.get('t_build', 0.)+time.time()-t
         lane.onto(prog)
         return then(lane)
@@ -4006,7 +4133,8 @@ def main():
                 if lanes[i].lead is not None:                     # (--lead: not those the teacher had first)
                     own = own & (lanes[i].lead == 0)
                 if lanes[i].done and bool(own.any()):             # the student's own episodes, run whole
-                    done = dict(score=float(lanes[i].score[own].mean()), failed=float(lanes[i].st['fail'][own].float().mean()))
+                    st_fail = (lanes[i].st.fail | lanes[i].st.tripped) if getattr(lanes[i], 'is_hflash', False) else lanes[i].st['fail']
+                    done = dict(score=float(lanes[i].score[own].mean()), failed=float(st_fail[own].float().mean()))
                 if lanes[i].done and lanes[i].left > 0:
                     follow(lanes[i])
                 else:
