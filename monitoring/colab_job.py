@@ -550,6 +550,63 @@ def watcher(job):
     return pid if 'colab_job watch' in p.stdout else None
 
 
+def _stop_tunnel(tstate):
+    proc = tstate.get('proc')
+    if proc is not None and proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    tstate['proc'] = None
+    tstate['session'] = None
+
+
+def _pick_ssh_identity():
+    """Return `(priv_path, pub_path)` for `colab ssh --proxy-mode`, falling back to any existing ed25519 key."""
+    ssh_dir = Path.home() / '.ssh'
+    candidates = [ssh_dir / 'id_ed25519', ssh_dir / 'id_ecdsa']
+    if ssh_dir.is_dir():
+        candidates.extend(sorted(p.with_suffix('') for p in ssh_dir.glob('*ed25519*.pub')))
+    for priv in candidates:
+        pub = Path(str(priv) + '.pub')
+        if priv.is_file() and pub.is_file():
+            return str(priv), str(pub)
+    return None, None
+
+
+def ensure_tunnel(name, sess, port, tstate):
+    """Maintain an authenticated reverse SSH tunnel (`-R 127.0.0.1:PORT:127.0.0.1:PORT`) over `colab ssh --proxy-mode`."""
+    if not port or not sess:
+        _stop_tunnel(tstate)
+        return
+    proc = tstate.get('proc')
+    if tstate.get('session') == sess and proc is not None and proc.poll() is None:
+        return
+    _stop_tunnel(tstate)
+    colab_bin = shutil.which('colab') or 'colab'
+    priv, pub = _pick_ssh_identity()
+    proxy_cmd = f'{colab_bin} ssh --proxy-mode -s {sess}' + (f' -i {pub}' if pub else '')
+    cmd = [
+        'ssh', '-N',
+        *(('-i', priv) if priv else ()),
+        '-o', 'BatchMode=yes',
+        '-o', 'StrictHostKeyChecking=no',
+        '-o', 'UserKnownHostsFile=/dev/null',
+        '-o', 'ExitOnForwardFailure=yes',
+        '-o', 'ServerAliveInterval=30',
+        '-o', 'ServerAliveCountMax=3',
+        '-o', f'ProxyCommand={proxy_cmd}',
+        '-R', f'127.0.0.1:{int(port)}:127.0.0.1:{int(port)}',
+        'root@colab',
+    ]
+    tlog = open(ROOT/name/'tunnel.log', 'a')
+    tstate['proc'] = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=tlog, stderr=subprocess.STDOUT)
+    tstate['session'] = sess
+    tlog.close()
+    say(name, f'tunnel: pid {tstate["proc"].pid} -> {sess} (127.0.0.1:{int(port)})')
+
+
 def watch(name):
     """Until the job is done: sync every --every seconds, a new VM for one that is gone or too old, stop at the end."""
     with lock(name):
@@ -566,7 +623,9 @@ def watch(name):
     synced = 0.
     last_synced = 0.
     wait = 0
-    while True:                                                 # (the nap first: a `continue` below still waits)
+    tstate = {'proc': None, 'session': None}
+    try:
+      while True:                                                 # (the nap first: a `continue` below still waits)
         time.sleep(wait)
         wait = min(job['every'], POLL)
         try:
@@ -583,6 +642,8 @@ def watch(name):
                     continue
                 if not job.get('session'):                     # no VM yet: the watcher gets the first one (start does not wait for it)
                     launch(job)
+                    if job.get('tunnel') and job.get('session'):
+                        ensure_tunnel(name, job['session'], job['tunnel'], tstate)
                     continue
                 s, live = job['session'], sessions()
                 spare = job.get('spare')                        # the next VM, taken while this one still runs (below)
@@ -599,10 +660,15 @@ def watch(name):
                     wait = 60
                     if gone >= 2:                               # twice, a minute apart: not a hiccup of the listing
                         say(name, f'{s} is gone: a new VM goes on from the last last.pt here')
+                        _stop_tunnel(tstate)
                         launch(job)
+                        if job.get('tunnel') and job.get('session'):
+                            ensure_tunnel(name, job['session'], job['tunnel'], tstate)
                         gone = 0
                     continue
                 gone = 0
+                if job.get('tunnel'):
+                    ensure_tunnel(name, s, job['tunnel'], tstate)
                 age = (time.time()-job['starts'][-1]['time'])/3600
                 if time.time()-synced >= job['every']:
                     last_every = job.get('last_every', LAST_EVERY)
@@ -646,8 +712,11 @@ def watch(name):
                 elif spare:
                     if any(k == 'run/last.pt' or k.endswith('/last.pt') for k in got) or time.time()-spare['time'] > 1800:
                         say(name, f'{s} is {age:.1f} h old: {spare["session"]} goes on from the last.pt here')
+                        _stop_tunnel(tstate)
                         stop_vm(job, s)
                         launch(job, (spare['session'], spare['gpu']))
+                        if job.get('tunnel') and job.get('session'):
+                            ensure_tunnel(name, job['session'], job['tunnel'], tstate)
                         last_synced = time.time()
                     else:
                         synced = 0.                             # for the next last.pt
@@ -655,6 +724,8 @@ def watch(name):
         except Exception as e:                                  # the network, the VM: tried again next round
             say(name, f'watch: {type(e).__name__}: {str(e)[-800:]}')
             wait = min(wait, 120)
+    finally:
+        _stop_tunnel(tstate)
 
 
 def resolve(ref):
@@ -696,6 +767,7 @@ def main():
     p.add_argument('--threads', type=int, help='OMP/MKL threads of each command')
     p.add_argument('--mps', action='store_true', help='NVIDIA MPS on the VM: the commands\' kernels share the GPU at once')
     p.add_argument('--sync-rows', action='store_true', help='also pull historical rowN.pt checkpoints (skipped by default to save Mac disk)')
+    p.add_argument('--tunnel', type=int, default=0, help='reverse-forward Mac localhost:PORT into the Colab VM (e.g. 8770 for Elastic MuLoCo Hub)')
     for q in ('watch', 'sync', 'status', 'stop'):
         sp = sub.add_parser(q)
         sp.add_argument('name')
@@ -745,6 +817,8 @@ def main():
                 shutil.copy2(Path(f).expanduser(), d/'in'/Path(f).name)
             job = dict(name=a.name, ref=a.ref, commit=commit, gpu=a.gpu, high_mem=a.high_mem, pip=a.pip, cmd=cmd, pack=pack,
                        threads=a.threads, mps=a.mps, every=a.every, max_hours=a.max_hours, sync_rows=a.sync_rows, starts=[], made=time.time())
+            if a.tunnel:
+                job['tunnel'] = int(a.tunnel)
             if a.last_every != LAST_EVERY:
                 job['last_every'] = a.last_every
         job['session'] = None

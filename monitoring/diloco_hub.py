@@ -199,16 +199,16 @@ class DiLoCoHub:
         self._closed = False
 
     @classmethod
-    def from_checkpoint(cls, ckpt_path, *, init_from_raw=False, **kwargs):
+    def from_checkpoint(cls, ckpt_path, *, init_from_raw=False, reset_critic=False, **kwargs):
         ck = safe_torch_load(ckpt_path, map_location='cpu')
         if 'model' in ck and isinstance(ck['model'], dict):
             raw = ck.get('raw') if isinstance(ck.get('raw'), dict) else {}
             actor = raw['actor'] if (init_from_raw and 'actor' in raw) else ck['model']['actor']
-            critic = ck['model'].get('critic')
+            critic = None if reset_critic else ck['model'].get('critic')
             pairs = ck['model'].get('pairs')
         elif 'actor' in ck:
             actor = ck['actor']
-            critic = ck.get('critic')
+            critic = None if reset_critic else ck.get('critic')
             pairs = ck.get('pairs')
         else:
             raise ValueError(f'unrecognized checkpoint structure in {ckpt_path}')
@@ -588,9 +588,14 @@ def make_handler(hub):
             self.wfile.write(body)
 
         def do_GET(self):
-            if self.path.split('?', 1)[0] == '/status':
+            path = self.path.split('?', 1)[0]
+            if path == '/status':
                 body = json.dumps(hub.status_dict(), allow_nan=False, indent=1).encode('utf-8')
                 self._send(200, 'application/json', body)
+            elif path == '/weights':
+                with hub.cond:
+                    body = _serialize_torch(hub._response_dict_locked(accepted=True))
+                self._send(200, 'application/octet-stream', body)
             else:
                 self._send(404, 'application/json', b'{"error":"not found"}')
 
@@ -651,6 +656,7 @@ def build_parser():
     ap = argparse.ArgumentParser(description='Elastic Equal-H MuLoCo Coordinator Hub.')
     ap.add_argument('--init', type=Path, default=None, help='Initial checkpoint (.pt) to initialize master weights')
     ap.add_argument('--init-from-raw', action='store_true', help='Initialize from raw.actor instead of model.actor')
+    ap.add_argument('--reset-critic', action='store_true', help='Drop critic weights from --init so workers calibrate fresh critic on a new simulator/loss')
     ap.add_argument('--out', type=Path, default=Path.home() / 'diloco-hub', help='Hub state & eval snapshot output dir')
     ap.add_argument('--resume', action='store_true', help='Resume from <out>/hub_last.pt if present')
     ap.add_argument('--host', default='0.0.0.0')
@@ -685,7 +691,7 @@ def main(argv=None):
     if a.resume and hub_pt.exists():
         hub = DiLoCoHub.from_hub_state(hub_pt, **hp)
     elif a.init is not None:
-        hub = DiLoCoHub.from_checkpoint(a.init, init_from_raw=a.init_from_raw, **hp)
+        hub = DiLoCoHub.from_checkpoint(a.init, init_from_raw=a.init_from_raw, reset_critic=a.reset_critic, **hp)
     else:
         raise SystemExit('--init CKPT (or --resume with existing <out>/hub_last.pt) is required')
     srv = DiLoCoServer(hub, host=a.host, port=a.port)

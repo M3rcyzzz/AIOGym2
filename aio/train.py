@@ -2165,6 +2165,44 @@ class DiLoCoClient:
     def state_meta(self):
         return dict(round=self.round, hub_lr=self.hub_lr, worker=self.worker, H=self.H)
 
+    def pull_weights(self, net, critic=None, rel_probe=None, retries=5, retry_s=3.):
+        """Pull latest global weights/round/LR from Hub (`GET /weights`) on startup or quiet-hours wakeup."""
+        t0 = time.time()
+        reply = None
+        last_exc = None
+        for attempt in range(max(1, int(retries))):
+            try:
+                req = urllib.request.Request(f'{self.hub_url}/weights', method='GET')
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    raw_resp = resp.read()
+                reply = safe_torch_load(io.BytesIO(raw_resp), map_location='cpu')
+                break
+            except Exception as exc:
+                last_exc = exc
+                if attempt + 1 < max(1, int(retries)):
+                    time.sleep(retry_s)
+        if reply is None:
+            msg = dict(diloco_warn='hub_pull_unreachable', worker=self.worker, round=self.round, error=repr(last_exc))
+            print(dumps(msg), file=sys.stderr, flush=True)
+            self.snapshot_anchor(net)
+            return dict(error=repr(last_exc), pulled=False, round=self.round)
+        if reply.get('actor') is not None:
+            net.actor.load_state_dict(reply['actor'])
+            for m in net.modules():
+                getattr(m, 'forget', lambda: None)()
+        if reply.get('critic') is not None and critic is not None:
+            critic.load_state_dict(reply['critic'])
+        if reply.get('rel_probe') is not None and rel_probe is not None:
+            rel_probe.load_state_dict(reply['rel_probe'])
+        if reply.get('inner_lr') is not None:
+            self.hub_lr = float(reply['inner_lr'])
+        self.round = int(reply.get('round', self.round))
+        self.updates_since_sync = 0
+        self.env_steps_since_sync = 0
+        self.snapshot_anchor(net)
+        return dict(pulled=True, round=self.round, global_steps=reply.get('global_steps'),
+                    inner_lr=self.hub_lr, pull_s=round(time.time()-t0, 2))
+
     def maybe_sync(self, net, critic, rel_probe=None, force=False):
         """Sync with Hub if `updates_since_sync >= H` (or `force=True`). Returns summary dict or None."""
         if self.anchor is None:
@@ -3882,6 +3920,9 @@ def main():
         slept = time.time()-q_start
         if count_pause:
             quiet_paused_s[0] += slept
+        if diloco is not None:
+            pulled = diloco.pull_weights(net, critic, rel_probe)
+            print(dumps(dict(quiet_diloco_pull=pulled)), flush=True)
         print(dumps(dict(quiet_resume=a.quiet_hours, slept_s=round(slept, 1))), flush=True)
 
     maybe_quiet_pause(forget_models=False, count_pause=False)
@@ -3936,7 +3977,8 @@ def main():
         diloco = DiLoCoClient(a.diloco_hub, a.diloco_h, worker=a.diloco_worker or a.out.name,
                               compress=a.diloco_compress, timeout=a.diloco_timeout,
                               round_idx=diloco_ck.get('round', 0), hub_lr=diloco_ck.get('hub_lr'))
-        diloco.snapshot_anchor(net)
+        pulled = diloco.pull_weights(net, critic, rel_probe)
+        print(dumps(dict(diloco_init_pull=pulled)), flush=True)
 
     def save(name, val=None):
         more = dict(raw=dict(actor=net.actor.state_dict(), pairs=net.pairs.state_dict()), ema_n=ema.n) if ema else {}
