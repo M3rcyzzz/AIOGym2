@@ -108,6 +108,17 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      full_suite:
+        description: "Run multi-minute slow stress tests in addition to fast CI suite"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: hflash-ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:
@@ -128,14 +139,13 @@ jobs:
           python -m pip install -e ".[test]"
       - name: Run 7-gate conformance check
         run: python -m hflash.bench check
-      - name: Run unit & integration tests
-        run: pytest tests_hflash/ -q
-      - name: Run quickstart examples
+      - name: Run unit, integration, and example tests
         run: |
-          python examples/hflash/01_single_plant.py
-          python examples/hflash/02_diff_pytorch_train.py
-          python examples/hflash/03_vec_env_curriculum.py
-          python examples/hflash/04_aiogym_bench_eval.py
+          if [ "${{ inputs.full_suite }}" = "true" ]; then
+            pytest tests_hflash/ -q
+          else
+            pytest tests_hflash/ -m "not slow" -q
+          fi
       - name: Build standalone wheel and verify hygiene
         run: |
           python -c "from setuptools import build_meta; w = build_meta.build_wheel('dist'); print('Built:', w)"

@@ -51,6 +51,8 @@ jobs:
           HFLASH_DEPLOY_KEY: ${{ secrets.HFLASH_DEPLOY_KEY }}
           HFLASH_SYNC_TOKEN: ${{ secrets.HFLASH_SYNC_TOKEN }}
         run: |
+          # Restore any runtime cache file touched during pytest so the mirror matches git HEAD byte-for-byte
+          git checkout -- hflash/engine/nominal.json
           if [ -n "$HFLASH_DEPLOY_KEY" ]; then
             mkdir -p ~/.ssh
             chmod 700 ~/.ssh
