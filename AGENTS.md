@@ -133,3 +133,12 @@ Colab 上跑任务（Mac 起跑、断了自动换机续跑）见 `docs/colab.md`
 - 不改用户 Mac 的权限设置；命令被拦时，原样报告被拦的命令和原因。
 - 不要让用户做文字确认。
 - 服务器 `/home/ubuntu` 下的旧 `aio-*.tar.gz` 未经用户同意不清理。
+
+### 算力、零可微主线与 Hflash 仓库同步硬约束（Mercy 2026-11-29 定）
+
+- **训练路线**：训练侧彻底放弃“穿过可微仿真器做截断 BPTT”，全面采用“零可微黑盒仿真（`torch.no_grad()`）+ 在线跟师纠偏（Online DAgger）→ 黑盒非对称强化学习（Belief-Aware Asymmetric PPO / GRPO）”。严禁将 `mech-heldout`（14 族）、`contrib_suite`（6 族）或外部 NeqSim / DWSIM 考题掺入训练池。
+- **Hflash 公开仓库同步**：凡涉及仿真环境、装置先验、机理库或 benchmark（`hflash/**`、`tests_hflash/**`、`docs/hflash.md`、`docs/aiogym-bench.md` 等）的变更，合并到 `main` 前必须通过 `python -m hflash.bench check` 及 `pytest tests_hflash/test_core_and_engine.py tests_hflash/test_standalone_export.py tests/test_sync_hflash.py`，确保 `.github/workflows/sync-hflash.yml`（或 `scripts/sync_hflash.py`）持续同步更新独立仓库 `M3rcyzzz/Hflash`，长期保持该仓库新鲜度与逐字节纯净。
+- **算力与静音铁律**：
+  1. **绝不把 Mac 当算力**（Mac 易发烫）：Mac 仅跑 `<1%` CPU 的轻量协调中枢（`diloco_hub`）与监控调度，不在 Mac 上跑任何训练、本地验证或消融评估；
+  2. **`guomao` 夜间静音（`00:00–10:30` CST）**：该时段严禁在 `guomao` 上执行任何 GPU 训练或评估，训练任务须内置自动休眠并在 `10:30` 自动唤醒续跑；
+  3. 训练、内部验证与消融全部在 Colab 云端卡、`baolong`（24×7）或白天时段 `guomao` 执行。
