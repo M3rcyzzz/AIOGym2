@@ -311,6 +311,42 @@ class PublicMPCTeacher:
 # ==============================================================================
 # 3. Belief-Aware Asymmetric Critic V(s_t, b_t) for Stage B (PPO / GRPO)
 # ==============================================================================
+def _permute_priv_to_public(
+    batch: ProcessBatch,
+    p_cv: torch.Tensor,
+    p_mv: torch.Tensor,
+    p_ed: torch.Tensor,
+    p_cm: torch.Tensor,
+    p_mm: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Permute canonical `physics_state_to_priv_features` tensors into PUBLIC slot order
+    so every CV/MV slot aligns 1-to-1 with `obs_raw`, `rows_mask`, `mv_mask`, and Actor's
+    `rel_feat_last` (`belief_cv`, `belief_mv`) under `permute_slots=True`."""
+    rp = getattr(batch, "row_perm", None)
+    mp = getattr(batch, "mv_perm", None)
+    if rp is not None:
+        r_idx = rp.to(device=p_cv.device, dtype=torch.long)
+        if r_idx.ndim == 1:
+            p_cv = p_cv.index_select(1, r_idx)
+            p_cm = p_cm.index_select(1, r_idx)
+            p_ed = p_ed.index_select(1, r_idx)
+        else:
+            p_cv = torch.gather(p_cv, 1, r_idx.unsqueeze(-1).expand_as(p_cv))
+            p_cm = torch.gather(p_cm, 1, r_idx)
+            p_ed = torch.gather(p_ed, 1, r_idx[:, :, None, None].expand(-1, -1, p_ed.shape[2], p_ed.shape[3]))
+    if mp is not None:
+        m_idx = mp.to(device=p_mv.device, dtype=torch.long)
+        if m_idx.ndim == 1:
+            p_mv = p_mv.index_select(1, m_idx)
+            p_mm = p_mm.index_select(1, m_idx)
+            p_ed = p_ed.index_select(2, m_idx)
+        else:
+            p_mv = torch.gather(p_mv, 1, m_idx.unsqueeze(-1).expand_as(p_mv))
+            p_mm = torch.gather(p_mm, 1, m_idx)
+            p_ed = torch.gather(p_ed, 2, m_idx[:, None, :, None].expand(-1, p_ed.shape[1], -1, p_ed.shape[3]))
+    return p_cv, p_mv, p_ed, p_cm, p_mm
+
+
 @torch.no_grad()
 def extract_belief_features(
     rel_feat: Optional[torch.Tensor],
@@ -1206,6 +1242,7 @@ def collect_rollout_chunk(
         # Belief-Aware Asymmetric Critic features BEFORE stepping environment
         if collect_priv and priv_cv_buf is not None:
             p_cv, p_mv, p_ed, p_cm, p_mm, p_g = physics_state_to_priv_features(batch, st, k)
+            p_cv, p_mv, p_ed, p_cm, p_mm = _permute_priv_to_public(batch, p_cv, p_mv, p_ed, p_cm, p_mm)
             if p_cv.shape[1] < t_ncv:
                 p_cv = F.pad(p_cv, (0, 0, 0, t_ncv - p_cv.shape[1]))
                 p_cm = F.pad(p_cm, (0, t_ncv - p_cm.shape[1]))
@@ -1317,6 +1354,7 @@ def collect_rollout_chunk(
     bootstrap_feats: Optional[dict[str, torch.Tensor]] = None
     if collect_priv:
         p_cv, p_mv, p_ed, p_cm, p_mm, p_g = physics_state_to_priv_features(batch, st, k)
+        p_cv, p_mv, p_ed, p_cm, p_mm = _permute_priv_to_public(batch, p_cv, p_mv, p_ed, p_cm, p_mm)
         if p_cv.shape[1] < t_ncv:
             p_cv = F.pad(p_cv, (0, 0, 0, t_ncv - p_cv.shape[1]))
             p_cm = F.pad(p_cm, (0, t_ncv - p_cm.shape[1]))
