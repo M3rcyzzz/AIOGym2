@@ -202,3 +202,68 @@ def test_steps_parallel_r510_checkpoint_hotstart_parity():
     with torch.no_grad():
         m_par, _, _, _ = net.steps_parallel(obs, prev, mem_in=mem_in, ahead=0, need_read=False)
     assert torch.allclose(m_par, m_seq, atol=1e-4, rtol=1e-4), f'r510 max diff={(m_par - m_seq).abs().max().item()}'
+
+
+def test_rel_core_cauchy20_dc_outlier_rejection_and_sign_guardrail():
+    """Verify `_update_rel_core` (`cauchy20_dc`):
+      1. Redescending Cauchy gate suppresses huge unmeasured disturbance spikes cleanly.
+      2. Known commissioned pairs (`link=1, SIGN=+1`) forbid DC steady-state inversion while keeping
+         blind (`link=0`) and unknown-sign (`SIGN=0`) pairs unconstrained.
+      3. `scan_rel` matches step-by-step `update_rel` bit-for-bit under the guardrail.
+    """
+    from aio import interface as IF
+    from aio.interface import SIGN
+    from aio.seqnet import REL_E, REL_K
+
+    torch.manual_seed(7)
+    net = SeqAIO('d64,l2,h4,m16,g2,q1,u1,f1,r2', w=12).eval()
+    ncv, nmv = 12, 5
+    T = 10
+    obs, _ = _random_obs_prev(b=2, T=T, ncv=ncv, nmv=nmv, seed=99)
+
+    # Construct adversarial opposite-sign shock on known commissioned pair (cv0, mv0, link=1, SIGN=+1)
+    # and same shock on unknown-sign pair (cv1, mv1, link=1, SIGN=0) + blind batch b=1 (link=0).
+    cv = obs[..., :ncv * IF.CF].reshape(2, T, ncv, IF.CF).clone()
+    mv = obs[..., ncv * IF.CF:ncv * IF.CF + nmv * IF.MF].reshape(2, T, nmv, IF.MF).clone()
+    lk = torch.zeros(2, T, ncv, nmv)
+    lk[0, :, 0, 0] = 1.0
+    lk[0, :, 1, 1] = 1.0
+    mv[..., 5] = 1.0
+    mv[..., SIGN] = 0.0
+    mv[0, :, 0, SIGN] = 1.0   # known +1 sign on (cv0, mv0)
+    mv[0, :, 1, SIGN] = 0.0   # unknown sign (e.g., gain reversal) on (cv1, mv1)
+    mv[:, :, 0, 1] = 0.5      # positive MV move
+    mv[:, :, 1, 1] = 0.5
+    cv[..., 7] = 1.0
+    cv[..., 11] = 1.0
+    cv[:, :, 0, 1] = -80.0    # massive opposite-sign unmeasured load shock!
+    cv[:, :, 1, 1] = -80.0
+    obs_adv = torch.cat((cv.reshape(2, T, -1), mv.reshape(2, T, -1), lk.reshape(2, T, -1)), dim=-1)
+
+    # Compare step-by-step update_rel vs scan_rel
+    s_step = None
+    rfs_step = []
+    with torch.no_grad():
+        for t in range(T):
+            rf_t = net.actor.update_rel(obs_adv[:, t:t + 1], s_step)
+            s_step = net.actor.rel_last
+            rfs_step.append(rf_t)
+        rf_step_all = torch.stack(rfs_step, dim=1)
+        s_scan, rf_scan, _ = net.actor.scan_rel(obs_adv, None)
+
+    assert torch.allclose(s_step, s_scan, atol=1e-6), 'scan_rel diverged from step-by-step update_rel!'
+    assert torch.allclose(rf_step_all, rf_scan, atol=1e-6)
+
+    # Extract final E matrix from state
+    n_mv_s = nmv * (2 * REL_K + 2 + REL_E)
+    n_cv_s = ncv * 2
+    E_final = s_scan[:, n_mv_s + n_cv_s:].reshape(2, ncv, nmv, REL_E)
+
+    # Known +1 pair (b=0, cv=0, mv=0): DC sum >= 0 and all level channels >= 0!
+    assert float(E_final[0, 0, 0, :REL_K].sum().item()) >= -1e-6
+    assert float(E_final[0, 0, 0, REL_K:].min().item()) >= -1e-6
+    # Unknown-sign pair (b=0, cv=1, mv=1) and blind batch (b=1, cv=0, mv=0): freely learns negative gain!
+    assert float(E_final[0, 1, 1, :REL_K].sum().item()) < 0.0
+    assert float(E_final[1, 0, 0, :REL_K].sum().item()) < 0.0
+    # Cauchy gate keeps negative gain magnitude bounded even under massive -80 shock!
+    assert float(E_final.abs().max().item()) < 1.0
