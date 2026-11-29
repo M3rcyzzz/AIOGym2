@@ -229,7 +229,7 @@ class Layer(nn.Module):
             return q, k
         return getattr(self, 'qn_'+which)(q), getattr(self, 'kn_'+which)(k)
 
-    def forward(self, x, on, bias, seen=None, before=None, keep=None, start=0, edge0=None, ncv=None):
+    def forward(self, x, on, bias, seen=None, before=None, keep=None, start=0, edge0=None, ncv=None, rel_feat=None):
         """x (b,T,N,d) tokens, on (b,T,N) which are in service, bias (b,T,N,N) 1 where two are published as paired,
         seen (b,T,T') bool or None: which decisions a decision attends to (None: all before it and itself).
         before: the keys and values (b*N,h,P,d/h) of P decisions ahead of these (as `keep` took them: T' = P+T), which
@@ -250,8 +250,8 @@ class Layer(nn.Module):
             y = F.scaled_dot_product_attention(q, k, v, attn_mask=seen[:, None, None].expand(b, N, 1, T, k.shape[2]).reshape(b*N, 1, T, k.shape[2]))
         x = x+self.out_t(y.transpose(1, 2).reshape(b, N, T, d).transpose(1, 2))*on[..., None]
         if self.lags:
-            x = self.lagged(x, on, bias, *self.lag_seq(k, v, b, N, T, seen), start)
-        return self.across(x, on, bias, edge0, ncv)
+            x = self.lagged(x, on, bias, *self.lag_seq(k, v, b, N, T, seen), start, rel_feat=rel_feat, ncv=ncv)
+        return self.across(x, on, bias, edge0, ncv, rel_feat=rel_feat)
 
     def lag_seq(self, k, v, b, N, T, seen):
         """The keys and values (b,N,h,T,d/h) of the decisions lag_list before each of the T last of k, v (b*N,h,S,d/h), and
@@ -725,14 +725,38 @@ class Tokens(nn.Module):
         self.rel_feat_last = rf
         return rf
 
+    def scan_rel(self, obs, rel0=None):
+        """r1/r2: lightweight differentiable causal scan of `_update_rel_core` across a sequence `obs (b, T, SIZE)`.
+        Reuses `_update_rel_core` verbatim so parallel training stays 100% aligned with single-step inference.
+        Returns `(rel_last (b, st_len), rel_feat (b, T, ncv, nmv, rf_dim), rel_pipe (b, T, nmv, REL_E) or None)`."""
+        if not self.rel:
+            return None, None, None
+        dev_type = obs.device.type
+        ac = torch.autocast(dev_type, enabled=False) if torch.is_autocast_enabled(dev_type) else contextlib.nullcontext()
+        with ac:
+            cv, mv, _ = unpack(obs.float())
+            b, T, ncv, nmv = cv.shape[0], cv.shape[1], cv.shape[2], mv.shape[2]
+            st_len = rel_state_size(ncv, nmv)
+            s = cv.new_zeros(b, st_len, dtype=torch.float32) if rel0 is None else rel0.float()
+            rfs, pipes = [], []
+            for t in range(T):
+                s, rf, pipe = self._update_rel_core(cv[:, t], mv[:, t], s, ncv, nmv)
+                rfs.append(rf)
+                if pipe is not None:
+                    pipes.append(pipe)
+            rf_seq = torch.stack(rfs, 1)
+            pipe_seq = torch.stack(pipes, 1) if pipes else None
+        return s, rf_seq, pipe_seq
+
     def _rel_cv_core(self, x, on, ncv, rel_feat, rel_pipe):
         on_c, on_m = on[:, :, :ncv], on[:, :, ncv:]
         x_m = x[:, :, ncv:]
         if self.rel >= 2 and rel_pipe is not None:
-            x_m = x_m+self.rel_pipe_in(rel_pipe[:, None].to(x.dtype))*on_m[..., None]
-        rf = rel_feat[:, None].to(x.dtype)
+            rp = rel_pipe[:, None] if rel_pipe.dim() == 3 else rel_pipe
+            x_m = x_m+self.rel_pipe_in(rp.to(x.dtype))*on_m[..., None]
+        rf = rel_feat[:, None] if rel_feat.dim() == 4 else rel_feat
         m_msg = self.rel_m_in(self.rel_mn(x_m))*on_m[..., None]
-        agg_cv = (self.rel_e_cv(rf)*m_msg[:, :, None, :, :]).sum(3)/on_m.float().sum(-1, keepdim=True).clamp_min(1.).sqrt().to(x.dtype)[..., None]
+        agg_cv = (self.rel_e_cv(rf.to(x.dtype))*m_msg[:, :, None, :, :]).sum(3)/on_m.float().sum(-1, keepdim=True).clamp_min(1.).sqrt().to(x.dtype)[..., None]
         dx_c = self.rel_cv_out(agg_cv)*on_c[..., None]
         return torch.cat((x[:, :, :ncv]+dx_c, x_m), 2)
 
@@ -744,9 +768,9 @@ class Tokens(nn.Module):
 
     def _rel_mv_core(self, r, m, on, ncv, rel_feat):
         on_c, on_m = on[:, :, :ncv], on[:, :, ncv:]
-        rf = rel_feat[:, None].to(r.dtype)
+        rf = rel_feat[:, None] if rel_feat.dim() == 4 else rel_feat
         c_msg = self.rel_c_in(self.rel_rn(r))*on_c[..., None]
-        agg_mv = (self.rel_e_mv(rf)*c_msg[:, :, :, None, :]).sum(2)/on_c.float().sum(-1, keepdim=True).clamp_min(1.).sqrt().to(r.dtype)[..., None]
+        agg_mv = (self.rel_e_mv(rf.to(r.dtype))*c_msg[:, :, :, None, :]).sum(2)/on_c.float().sum(-1, keepdim=True).clamp_min(1.).sqrt().to(r.dtype)[..., None]
         return m+self.rel_mv_out(agg_mv)*on_m[..., None]
 
     def rel_mv_message(self, r, m, on, ncv, rel_feat):
@@ -779,6 +803,96 @@ class Tokens(nn.Module):
         """-> the responses read per pair (b,T,NCV,NMV,knots) or None if need_read=False, the moves' means per MV (b,T,NMV),
         the logit of `when` per MV (b,T,NMV) (ahead: of the decisions after those)."""
         return self.heads(*self.tokens(obs, previous, seen, ahead, mem0), need_read=need_read)
+
+    def forward_parallel(self, obs, previous, seen=None, ahead=0, mem0=None, mem_in=None, rel0=None, edge0=None,
+                         need_read=True, grad_ckpt=False, return_aux=False):
+        """Full-window parallel (B, T) SDPA/FlashAttention training pass with `fb` + `rel` (`r1`/`r2`) support.
+        - `obs (b, ahead+T, SIZE)`, `previous (b, ahead+T, NMV)` recorded during a `torch.no_grad()` rollout;
+        - `mem_in (b, ahead+T, N, mem)` or `(b, T, N, mem)`: 1-step delayed persistent token memory fed into Layer 0 (`fb`);
+        - `rel0 (b, rel_state_size)` at step 0 (before prefix `ahead`), scanned causally via `_update_rel_core`
+          (no_grad on prefix, differentiable into `rel_p/a/eta/c` on active `T` window);
+        - Post-layer `remember` runs exact causal `mK` recurrence from `mem0` (or `mem_in[:, ahead]`) with full gradients
+          through `mem_out` into the action head;
+        - Matches step-by-step `step()` numerically when `mem_in` equals rollout-recorded delayed memories."""
+        ahead = int(ahead)
+        kept = None
+        rel_mid = rel0
+        if ahead > 0:
+            with torch.no_grad():
+                rf_pre = pipe_pre = None
+                if self.rel:
+                    rel_mid, rf_pre, pipe_pre = self.scan_rel(obs[:, :ahead], rel0)
+                xp, on_p, bias_p, _, ncv_p = self.embed(obs[:, :ahead], previous[:, :ahead])
+                if self.fb and mem_in is not None and mem_in.shape[1] >= ahead:
+                    xp = xp+self.mem_fb(mem_in[:, :ahead].to(xp.dtype))*on_p[..., None]
+                if self.rel:
+                    xp = self.rel_cv_message(xp, on_p, ncv_p, rf_pre, pipe_pre)
+                seen_p = None if seen is None else seen[:, :ahead, :ahead]
+                kept = []
+                for layer in self.layers:
+                    xp = layer(xp, on_p, bias_p, seen_p, keep=kept, start=0, edge0=edge0, ncv=ncv_p, rel_feat=rf_pre)
+
+        obs_w = obs[:, ahead:] if ahead > 0 else obs
+        prev_w = previous[:, ahead:] if ahead > 0 else previous
+        seen_w = None if seen is None else (seen[:, ahead:] if ahead > 0 else seen)
+
+        rel_last = rf_w = pipe_w = None
+        if self.rel:
+            rel_last, rf_w, pipe_w = self.scan_rel(obs_w, rel_mid)
+            self.rel_last = rel_last
+            self.rel_feat_last = rf_w[:, -1]
+            if pipe_w is not None:
+                self.rel_pipe_last = pipe_w[:, -1]
+
+        x, on, bias, link, ncv = self.embed(obs_w, prev_w)
+        if self.fb and mem_in is not None:
+            m_fb = mem_in[:, ahead:] if (ahead > 0 and mem_in.shape[1] == obs.shape[1]) else mem_in
+            x = x+self.mem_fb(m_fb.to(x.dtype))*on[..., None]
+        if self.rel:
+            x = self.rel_cv_message(x, on, ncv, rf_w, pipe_w)
+
+        use_ckpt = bool(grad_ckpt) and torch.is_grad_enabled()
+        for i, layer in enumerate(self.layers):
+            kv = None if kept is None else kept[i]
+            if use_ckpt:
+                if kv is not None:
+                    bk, bv = kv
+                    x = checkpoint(
+                        lambda _x, _on, _b, _s, _rf, _bk, _bv, _ly=layer: _ly(_x, _on, _b, _s, before=(_bk, _bv), start=ahead, edge0=edge0, ncv=ncv, rel_feat=_rf),
+                        x, on, bias, seen_w, rf_w, bk, bv, use_reentrant=False,
+                    )
+                else:
+                    x = checkpoint(
+                        lambda _x, _on, _b, _s, _rf, _ly=layer: _ly(_x, _on, _b, _s, before=None, start=ahead, edge0=edge0, ncv=ncv, rel_feat=_rf),
+                        x, on, bias, seen_w, rf_w, use_reentrant=False,
+                    )
+            else:
+                x = layer(x, on, bias, seen_w, before=kv, start=ahead, edge0=edge0, ncv=ncv, rel_feat=rf_w)
+
+        self.x_norm_last = (x.detach().float().norm(dim=-1)*on.float()).sum()/on.float().sum().clamp_min(1.)
+        if mem0 is not None:
+            mem_start = mem0
+        elif mem_in is not None:
+            mem_start = mem_in[:, ahead] if (ahead > 0 and mem_in.shape[1] == obs.shape[1]) else mem_in[:, 0]
+        else:
+            mem_start = None
+        x = self.remember(self.norm(x), on, mem_start)
+        r, m = x[:, :, :ncv], x[:, :, ncv:]
+        if self.edge:
+            self.update_edge(r, m, on, ncv, edge0)
+        if self.rel:
+            m = self.rel_mv_message(r, m, on, ncv, rf_w)
+        lab, act, when = self.heads(r, m, link, need_read=need_read)
+        if not return_aux:
+            return lab, act, when
+        return lab, act, when, dict(
+            rel_feat=rf_w,
+            rel_pipe=pipe_w,
+            rel_last=rel_last,
+            mem_last=self.mem_last,
+            r=r,
+            m=m,
+        )
 
     def enable_compile(self, dynamic=True, backend='inductor'):
         """Compile fixed-arity per-layer step cores, Erlang/DeltaNet update, and outer hot step helpers via torch.compile (zero `_orig_mod.` keys in state_dict)."""
@@ -1141,6 +1255,70 @@ class SeqAIO(nn.Module):
         from aio import net as N
         ncv, nmv = (N.NCV, N.NMV) if ncv is None else (ncv, nmv)
         return N.base_size(ncv, nmv)+self.pairs.size_of(ncv, nmv)
+
+    def extract_state_parts(self, hidden, ncv, nmv):
+        """Unpack `(mem, edge, rel, n)` from a `SeqAIO` flat state tensor `(1, b, state_size)` (or None -> zeros)."""
+        from aio import net as N
+        from aio.interface import size as obs_size
+        if hidden is None:
+            return dict(mem=None, edge=None, rel=None, n=None)
+        b, w = hidden.shape[1], self.w
+        f = obs_size(ncv, nmv)+nmv
+        at = N.base_size(ncv, nmv)+N.sizes(ncv, nmv)[7]
+        n = hidden[0, :, at+w*f].round().long().clamp(0, w)
+        ma, NM = at+w*f+1, (ncv+nmv)*self.mem
+        ea, NE = ma+NM, ncv*nmv*self.edge
+        ra, NR = ea+NE, (rel_state_size(ncv, nmv) if self.rel else 0)
+        mem = hidden[0, :, ma:ma+NM].reshape(b, ncv+nmv, self.mem).clone() if self.mem else None
+        edge = hidden[0, :, ea:ea+NE].reshape(b, ncv, nmv, self.edge).clone() if self.edge else None
+        rel = hidden[0, :, ra:ra+NR].clone() if self.rel else None
+        return dict(mem=mem, edge=edge, rel=rel, n=n)
+
+    def steps_parallel(self, obs, previous, *, mem_in=None, rel0=None, mem0=None, edge0=None,
+                       ahead=0, seen=None, valid_mask=None, need_read=True, grad_ckpt=None, return_aux=False):
+        """Parallel (B, T) sequence forward/backward channel for black-box DAgger / PPO / GRPO training.
+        Bypasses the step-by-step Python loop in `steps()` (`T>1` with `fb`/`rel`) by feeding rollout-recorded
+        1-step delayed `mem_in` into Layer 0, scanning `_update_rel_core` causally across the window (differentiable
+        into `rel_p/a/eta/c`), and running all 12 Transformer layers in a single `(B, T)` SDPA/FlashAttention pass.
+
+        Args:
+            obs: `(b, ahead+T, SIZE)` canonical observation packets.
+            previous: `(b, ahead+T, NMV)` previous normalized MV actions.
+            mem_in: `(b, ahead+T, N, mem)` or `(b, T, N, mem)` rollout-recorded delayed token memories.
+            rel0: `(b, rel_state_size(ncv, nmv))` DeltaNet state at step 0 (before prefix `ahead`), or None.
+            mem0: `(b, N, mem)` token memory entering the active window (`t = ahead`), defaults to `mem_in[:, ahead]`.
+            ahead: number of no-grad prefix context steps ahead of the active `T`-step window (`0 <= ahead <= w`).
+            seen: optional explicit `(b, S, S)` bool attention mask; if None, builds causal sliding window of width `self.w`.
+            valid_mask: optional `(b, S)` bool mask of valid (non-padded) prefix/window slots.
+            need_read: whether to evaluate pairwise `read` head.
+            grad_ckpt: checkpoint each Transformer layer (defaults to `self.actor.grad_ckpt`).
+            return_aux: also return dict with `rel_feat`, `rel_pipe`, `rel_last`, `mem_last`, `r`, `m`.
+        Returns:
+            `(mean, when, mask, lab)` or `(mean, when, mask, lab, aux)` when `return_aux=True`.
+        """
+        b, S = obs.shape[0], obs.shape[1]
+        ahead = int(ahead)
+        assert 0 <= ahead < S, f'ahead={ahead} must satisfy 0 <= ahead < S={S}'
+        if seen is None:
+            j = torch.arange(S, device=obs.device)
+            back = j[:, None]-j[None, :]
+            seen = ((back >= 0) & (back <= self.w))[None].expand(b, -1, -1)
+            if valid_mask is not None:
+                seen = seen & (valid_mask[:, None, :] | (back == 0)[None])
+        use_ckpt = self.actor.grad_ckpt if grad_ckpt is None else bool(grad_ckpt)
+        with _amp_ctx(self.amp, obs):
+            out = self.actor.forward_parallel(
+                obs, previous.to(obs.dtype), seen=seen, ahead=ahead,
+                mem0=mem0, mem_in=mem_in, rel0=rel0, edge0=edge0,
+                need_read=need_read, grad_ckpt=use_ckpt, return_aux=return_aux,
+            )
+        obs_w = obs[:, ahead:] if ahead > 0 else obs
+        mask = unpack(obs_w)[1][..., -1]
+        if return_aux:
+            lab, mean, when, aux = out
+            return mean.float()*mask, when.float()*mask, mask, (None if lab is None else lab.float()), aux
+        lab, mean, when = out
+        return mean.float()*mask, when.float()*mask, mask, (None if lab is None else lab.float())
 
     def peek(self):
         """A context in which a single decision without a graph is not kept: the Room is left as it was (the trainer's
