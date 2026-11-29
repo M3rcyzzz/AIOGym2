@@ -34,3 +34,8 @@ hflash = ["engine/*.json"]
 [tool.setuptools.exclude-package-data]
 aio = ["sim/validate/data/*"]
 "aio.sim.validate" = ["data/*"]
+
+[tool.pytest.ini_options]
+markers = [
+    "slow: multi-minute stress or full-suite OracleNMPC benchmark tests (skipped in fast CI via -m 'not slow')",
+]

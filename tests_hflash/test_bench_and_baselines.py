@@ -658,6 +658,7 @@ def test_step_responses_matches_finite_difference_linear_and_mech():
 # ==============================================================================
 # 3. Real Benchmark Hierarchy: Hold (0.0) < SIMC-PI < Static-MPC < Oracle-MPC (100.0)
 # ==============================================================================
+@pytest.mark.slow
 def test_baseline_hierarchy_mimo_linear_and_mechanistic():
     """Verify Hold (0.0) < SIMC-PI < Static-MPC < Oracle-MPC (100.0) on coupled MIMO linear,
     qtank, and fccu batches, printing the实测 scorecard table."""
@@ -1133,6 +1134,7 @@ def test_teacher_sidecar_and_clairvoyant_bound():
     assert (bres.best_losses <= bres.initial_losses + 1e-6).all()
 
 
+@pytest.mark.slow
 def test_suites_pack_cache_plugin_replay_and_cli(tmp_path: pathlib.Path):
     # 1. Suites registry checks
     expected_suites = {

@@ -85,6 +85,7 @@ def _verify_exported_runtime(export_dir: Path, *, repo_root: Path = REPO_ROOT) -
     """Run `python -m hflash.bench check` inside an isolated subprocess shielded from AIOGym2."""
     env = dict(os.environ)
     env["PYTHONPATH"] = str(export_dir)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     env.pop("PYTHONSTARTUP", None)
     probe = (
         "import pathlib, sys\n"
@@ -150,7 +151,9 @@ def _diff_trees(expected_dir: Path, actual_dir: Path) -> tuple[list[str], list[s
         out: dict[str, Path] = {}
         for p in sorted(root.rglob("*")):
             rel = p.relative_to(root)
-            if ".git" in rel.parts:
+            if ".git" in rel.parts or "__pycache__" in rel.parts or p.name == ".DS_Store":
+                continue
+            if p.suffix in (".pyc", ".pyo"):
                 continue
             if p.is_file():
                 out[rel.as_posix()] = p
@@ -214,7 +217,10 @@ def sync_hflash(
 
         export_hflash(export_dir, repo_root=repo_root, overwrite=True)
         if not skip_verify and mode in ("dry-run", "push"):
-            _verify_exported_runtime(export_dir, repo_root=repo_root)
+            # Verify on an isolated copy so runtime imports/caches can never mutate `export_dir`.
+            verify_dir = td_path / "verify"
+            shutil.copytree(export_dir, verify_dir)
+            _verify_exported_runtime(verify_dir, repo_root=repo_root)
 
         has_remote_head = _clone_remote(remote, branch, clone_dir)
         remote_head_before = _git_head_sha(clone_dir) if has_remote_head else None

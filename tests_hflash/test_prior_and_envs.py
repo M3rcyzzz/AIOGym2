@@ -381,6 +381,7 @@ def test_family7_multi_fault_stress_compound_and_single_mv_guardrail():
     assert not bool((b1.faults.active & (b1.faults.kind == FAULT_STICK)).any())
 
 
+@pytest.mark.slow
 def test_mixtures_and_val_slices_v2():
     for mname in ("core_anchor", "full_curriculum", "hard_frontier", "stress_ftc"):
         assert mname in MIXTURES
@@ -451,7 +452,18 @@ def test_prior_batches_pass_torch_autograd_gradcheck(family: str):
 # ==============================================================================
 # 6. build_mech across core + modern + contrib suites & freeze_mech / thaw_mech
 # ==============================================================================
-@pytest.mark.parametrize("plant_name", ["qtank", "ph", "fccu", "dc_chiller", "interacting_tanks", "refrig", "tep"])
+@pytest.mark.parametrize(
+    "plant_name",
+    [
+        "qtank",
+        "ph",
+        pytest.param("fccu", marks=pytest.mark.slow),
+        "dc_chiller",
+        "interacting_tanks",
+        "refrig",
+        pytest.param("tep", marks=pytest.mark.slow),
+    ],
+)
 def test_build_mech_across_all_three_suites(plant_name: str):
     b = build_mech(2, seed=77, plants=(plant_name,), nseg=4, include_contrib=True)
     st = reset(b)
@@ -470,6 +482,7 @@ def test_build_mech_across_all_three_suites(plant_name: str):
     assert torch.isfinite(out2.loss).all()
 
 
+@pytest.mark.slow
 def test_freeze_mech_and_thaw_mech_size_speed_determinism_and_sha1(tmp_path: pathlib.Path):
     # 64 plants x 8 segments spanning core_suite + modern_suite
     b = build_mech(
@@ -559,6 +572,7 @@ def test_single_env_aliases_and_physical_vs_normalized(env_id: str):
     assert len(ENV_ALIASES) == 38
 
 
+@pytest.mark.slow
 def test_make_all_38_registered_plants_reset_and_step_zero_crash():
     """Regression guard for P0-1: all 38 registered plants (including nd=0,nq=0 qtank/bio) reset and step cleanly."""
     # Exact default-arg reproducers for nd=0, nq=0 plants (full nseg=16 exercises constrained excursions)

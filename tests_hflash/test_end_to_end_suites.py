@@ -79,8 +79,8 @@ def test_top_level_facade_exports_all_high_frequency_apis():
     "suite_name,n_units,n_windows,steps",
     [
         ("synth-12x5", 4, 2, 16),
-        ("mech-dev", 3, 2, 10),
-        ("mech-heldout", 3, 2, 10),
+        pytest.param("mech-dev", 3, 2, 10, marks=pytest.mark.slow),
+        pytest.param("mech-heldout", 3, 2, 10, marks=pytest.mark.slow),
         ("shift-12x5", 4, 2, 16),
         ("fault-12x5", 4, 1, 16),
         ("unpaired-12x5", 4, 1, 16),
@@ -139,6 +139,7 @@ def test_build_suite_batches_freeze_thaw_and_rollout_determinism(
         assert torch.equal(res_orig.window_losses, res_native.window_losses)
 
 
+@pytest.mark.slow
 def test_distillation_columns_btcol_meoh_debut_build_and_freeze_thaw(tmp_path: pathlib.Path):
     """Regression guard: flow.column outputs (notably Qc range/band) must be plain floats, not E nodes."""
     batch = hflash.build_mech(3, plants=["btcol", "meoh", "debut"], seed=12345)
@@ -154,6 +155,7 @@ def test_distillation_columns_btcol_meoh_debut_build_and_freeze_thaw(tmp_path: p
 # ==============================================================================
 # 3. Full end-to-end AIOGym-Bench H5 evaluation across suites, controllers, & FrozenScale
 # ==============================================================================
+@pytest.mark.slow
 @pytest.mark.parametrize(
     "suite_name,n_units,steps,nmpc_every",
     [

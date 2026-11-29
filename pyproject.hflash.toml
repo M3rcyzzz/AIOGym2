@@ -43,3 +43,8 @@ include = ["hflash*"]
 
 [tool.setuptools.package-data]
 hflash = ["engine/*.json"]
+
+[tool.pytest.ini_options]
+markers = [
+    "slow: multi-minute stress or full-suite OracleNMPC benchmark tests (skipped in fast CI via -m 'not slow')",
+]
