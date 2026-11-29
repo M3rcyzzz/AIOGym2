@@ -419,6 +419,34 @@ def test_eval_worker_resolve_hub_dir_before_first_round(tmp_path):
     assert ew.resolve_run_root(hub_dir) == hub_dir
 
 
+def test_diloco_hub_warmup_lr_does_not_poison_ema_norm(tmp_path):
+    """Tiny warmup-LR deltas must not anchor ema_norm and lock out full-LR workers."""
+    hub = dh.DiLoCoHub(
+        {'w': torch.zeros(4, 4)}, out_dir=tmp_path / 'warm_hub',
+        outer_lr=0.7, outer_mom=0.6, base_lr=5e-5, warmup_steps=24,
+        min_quorum=1, target_quorum=1, grace_s=0.05, norm_mult=3.0, norm_warmup=2,
+    )
+    srv = dh.DiLoCoServer(hub, host='127.0.0.1', port=0).start()
+    try:
+        def _req(worker, rnd, norm_val):
+            return dict(
+                worker=worker, round=rnd, steps=24, env_steps=1000, compress='fp32',
+                actor_delta={'w': torch.full((4, 4), 0.01)}, critic=None, rel_probe=None, norm=norm_val,
+            )
+
+        # Round 0 ran at warmup LR (global_steps=0 < 24): must NOT poison ema_norm
+        r1 = _post_sync(srv.url, _req('guomao', 0, 0.025))
+        assert r1['accepted'] is True and hub.ema_norm is None and hub.norm_updates == 0
+
+        # Rounds 1 & 2 ran at full LR (global_steps>=24): calibrate ema_norm around 0.65-0.88 cleanly
+        r2 = _post_sync(srv.url, _req('guomao', 1, 0.65))
+        assert r2['accepted'] is True and hub.norm_updates == 1
+        r3 = _post_sync(srv.url, _req('colab', 2, 0.88))
+        assert r3['accepted'] is True and hub.norm_updates == 2 and hub.ema_norm > 0.6
+    finally:
+        srv.shutdown()
+
+
 # ---------------------------------------------------------------------------
 # 3. monitoring.eval_worker sidecar eval.jsonl + best_eval.json + famexam
 # ---------------------------------------------------------------------------
