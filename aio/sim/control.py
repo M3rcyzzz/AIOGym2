@@ -96,7 +96,8 @@ def rollout(prog, ctl, steps=HORIZON, trace=None, st=None):
     if go_on and hasattr(ctl, 'restart') and bool(restarted.any()):
         ctl.restart(restarted)
     n, dev = prog.n, prog.device
-    score = torch.zeros(n, device=dev); cost = torch.zeros(n, dtype=torch.float64, device=dev)
+    cost_dt = torch.float32 if dev.type == 'mps' else torch.float64
+    score = torch.zeros(n, device=dev); cost = torch.zeros(n, dtype=cost_dt, device=dev)
     after, kc = torch.zeros(n, device=dev), changed_k(prog)       # (a process change is an event: never before the first one)
     rows = (prog.c['trk']+prog.c['zon']).sum(-1)
     rst = prog.c['rst'] > 0
@@ -114,7 +115,7 @@ def rollout(prog, ctl, steps=HORIZON, trace=None, st=None):
         score += outside*on
         trip_k = torch.where(out['trip'] & (trip_k == BIG), torch.full_like(trip_k, k+1), trip_k)
         after += outside*(k >= kc)
-        cost += out['cost'].double()*on
+        cost += out['cost'].to(cost_dt)*on
         seg = prog.seg_at(k)
         late = k >= prog.settled_k[prog.ar, seg]
         seg_settled[prog.ar, seg] += outside*late

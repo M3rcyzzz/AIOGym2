@@ -563,7 +563,10 @@ def process_once(run_root, **kwargs):
     """Evaluate all pending snapshots once and return the list of appended entries."""
     seen, best_state, last_famexam_pts = load_eval_state(run_root)
     min_age = kwargs.pop('min_age', 0.0)
+    latest_only = bool(kwargs.pop('latest_only', False))
     snaps = list_pending_snaps(run_root, seen, min_age=min_age)
+    if latest_only and len(snaps) > 1:
+        snaps = [snaps[-1]]
     results = []
     for snap in snaps:
         entry, best_state, last_famexam_pts = evaluate_snapshot(
@@ -594,6 +597,7 @@ def build_parser():
     ap.add_argument('--famexam-device', default='cpu')
     ap.add_argument('--poll', type=float, default=30.0, help='Seconds between directory scans when watching')
     ap.add_argument('--min-age', type=float, default=2.0, help='Minimum file age (s) before reading a snapshot')
+    ap.add_argument('--latest-only', action='store_true', help='Skip older pending snapshots and evaluate only the newest ready snapshot')
     ap.add_argument('--python', dest='python_bin', default=None, help='Local Python interpreter for --score')
     ap.add_argument('--native-ssh', action='store_true', help='Use direct Linux SSH + rsync for --eval-host')
     ap.add_argument('--wsl-distro', default=None, help='Explicit WSL2 distro name when proxying through Windows SSH')
@@ -619,6 +623,7 @@ def main(argv=None):
         native_ssh=a.native_ssh, wsl_distro=a.wsl_distro,
         remote_repo=a.remote_repo, remote_python=a.remote_python,
         min_age=0.0 if a.once else a.min_age,
+        latest_only=a.latest_only,
     )
     print(json.dumps(dict(watching=str(run_root), eval_host=a.eval_host, poll=a.poll, device=a.device)), flush=True)
     while True:
