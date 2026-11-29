@@ -155,12 +155,21 @@ res.mean_loss.backward()
 
 ---
 
-## 五、基准评测与独立导出
+## 五、基准评测、独立导出与主仓自动同步
 
 - 完整的 4 档参照、4 个核心数字、1 个防虚高兜底与 7 项防作弊门禁说明，请阅读 [docs/aiogym-bench.md](aiogym-bench.md)。
-- 一键导出可独立推送至 `M3rcyzzz/Hflash` 的完整仓库（并可选构建独立 wheel 包）：
+- **主仓与独立仓双向治理规则**：`M3rcyzzz/AIOGym2` 是唯一开发源码主仓，`M3rcyzzz/Hflash` 是面向社区发布的独立发行仓（零训练侧依赖）。
+  - **自动同步**：每次 `AIOGym2` 的 `main` 分支合并涉及 `hflash/`、`tests_hflash/`、`examples/hflash/`、`docs/{hflash,aiogym-bench}.md`、`pyproject.hflash.toml`、`THIRD_PARTY_NOTICES.md`、`CITATIONS.bib` 或导出脚本的改动时，GitHub Actions（`.github/workflows/sync-hflash.yml`）会自动跑完合规检查与 7 项 `conform()` 门禁，并通过仅限 `Hflash` 仓库的专用 Deploy Key 将干净镜像推送到 `M3rcyzzz/Hflash` `main`。
+  - **本地手动核验与同步（在 `AIOGym2` 主仓中运行）**：
 
 ```bash
+# 检查 M3rcyzzz/Hflash 是否与当前主仓逐字节一致
+python scripts/sync_hflash.py --check
+
+# 手动校验并推送增量同步提交
+python scripts/sync_hflash.py --push
+
+# 仅在本地导出独立仓库目录（并可选构建 wheel）
 python scripts/export_hflash.py --out /tmp/Hflash --overwrite --build-wheel
 ```
 

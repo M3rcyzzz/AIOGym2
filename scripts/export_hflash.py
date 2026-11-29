@@ -84,6 +84,10 @@ python -m hflash.bench eval --suite synth-12x5 --ctl static_mpc --n 8 --windows 
 ## 许可证
 
 核心代码、24 族 `core_suite` 与 8 族 `modern_suite` 均采用 [MIT 许可证](LICENSE)。6 族第三方工业基准物理隔离在 `hflash/plants/contrib_suite/`，具体署名见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+## 上游同步说明
+
+本仓库（`M3rcyzzz/Hflash`）为 [M3rcyzzz/AIOGym2](https://github.com/M3rcyzzz/AIOGym2) 中 `hflash` 独立仿真与评测包的自动镜像发行仓：每次 `AIOGym2` 主线更新 `hflash` 相关代码后，通过 GitHub Actions 自动校验并同步推送至本仓库 `main` 分支（每次提交信息附带 `Synced-From` 上游提交号）。
 """
 
 STANDALONE_GITIGNORE = """__pycache__/

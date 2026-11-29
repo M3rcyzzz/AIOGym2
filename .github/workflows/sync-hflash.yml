@@ -1,0 +1,68 @@
+name: Sync Hflash Repository
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "hflash/**"
+      - "tests_hflash/**"
+      - "examples/hflash/**"
+      - "docs/hflash.md"
+      - "docs/aiogym-bench.md"
+      - "pyproject.hflash.toml"
+      - "scripts/export_hflash.py"
+      - "scripts/sync_hflash.py"
+      - "THIRD_PARTY_NOTICES.md"
+      - "CITATIONS.bib"
+      - "LICENSE"
+      - ".github/workflows/sync-hflash.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: sync-hflash
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    if: github.repository == 'M3rcyzzz/AIOGym2' && github.ref == 'refs/heads/main'
+    steps:
+      - name: Checkout AIOGym2
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PyTorch CPU and test dependencies
+        run: |
+          python -m pip install --upgrade pip wheel setuptools
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -e ".[test]"
+
+      - name: Verify standalone export, hygiene, and 7-gate conformance
+        run: |
+          python -m hflash.bench check
+          pytest tests_hflash/test_core_and_engine.py tests_hflash/test_standalone_export.py tests/test_sync_hflash.py -q
+
+      - name: Push synchronized mirror to M3rcyzzz/Hflash
+        env:
+          HFLASH_DEPLOY_KEY: ${{ secrets.HFLASH_DEPLOY_KEY }}
+          HFLASH_SYNC_TOKEN: ${{ secrets.HFLASH_SYNC_TOKEN }}
+        run: |
+          if [ -n "$HFLASH_DEPLOY_KEY" ]; then
+            mkdir -p ~/.ssh
+            chmod 700 ~/.ssh
+            printf '%s\n' "$HFLASH_DEPLOY_KEY" > ~/.ssh/hflash_deploy_key
+            chmod 600 ~/.ssh/hflash_deploy_key
+            ssh-keyscan -H github.com >> ~/.ssh/known_hosts 2>/dev/null
+            export GIT_SSH_COMMAND="ssh -i ~/.ssh/hflash_deploy_key -o IdentitiesOnly=yes"
+            python scripts/sync_hflash.py --push --remote "git@github.com:M3rcyzzz/Hflash.git"
+            rm -f ~/.ssh/hflash_deploy_key
+          elif [ -n "$HFLASH_SYNC_TOKEN" ]; then
+            python scripts/sync_hflash.py --push --remote "https://x-access-token:${HFLASH_SYNC_TOKEN}@github.com/M3rcyzzz/Hflash.git"
+          else
+            echo "::error::Neither HFLASH_DEPLOY_KEY nor HFLASH_SYNC_TOKEN secret is configured."
+            exit 1
+          fi

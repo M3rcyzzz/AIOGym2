@@ -168,7 +168,8 @@ def test_citations_merged_without_duplicates_and_docs_clean():
 
     # Strictly forbid legacy 3-letter acronym in hflash docs, THIRD_PARTY_NOTICES, and standalone pyproject
     bad_word = "a" + "p" + "c"
-    for rel in ("docs/aiogym-bench.md", "docs/hflash.md", "THIRD_PARTY_NOTICES.md", "pyproject.hflash.toml"):
+    pyproj_rel = "pyproject.hflash.toml" if EXPORT_SCRIPT.exists() else "pyproject.toml"
+    for rel in ("docs/aiogym-bench.md", "docs/hflash.md", "THIRD_PARTY_NOTICES.md", pyproj_rel):
         p = REPO_ROOT / rel
         if p.exists():
             txt = p.read_text(encoding="utf-8")
