@@ -509,7 +509,8 @@ def test_ppo_per_mv_exact_epoch0_ratio_and_bounded_kl(tmp_path: Path):
 def test_absorbing_trip_penalty_prevents_suicide_hack():
     """Tripping at any step must be strictly worse than surviving a hard episode and not pollute RunningScale."""
     import torch
-    from aio.nodiff_env import TrajectoryChunk
+    from aio import net as N
+    from aio.nodiff_env import BELIEF_CV, BELIEF_G, BELIEF_MV, TrajectoryChunk
     from aio.nodiff_train import BeliefPrivCritic, RunningScale, compute_gae_for_chunk
 
     B, L, ncv, nmv = 3, 64, 4, 2
@@ -548,15 +549,15 @@ def test_absorbing_trip_penalty_prevents_suicide_hack():
         reward=rew,
         done=done,
         shock_weight=torch.ones(B, L),
-        priv_cv=torch.zeros(B, L, ncv, 13),
-        priv_mv=torch.zeros(B, L, nmv, 8),
-        priv_edge=torch.zeros(B, L, ncv, nmv, 7),
-        priv_g=torch.zeros(B, L, 5),
-        belief_cv=torch.zeros(B, L, ncv, 6),
-        belief_mv=torch.zeros(B, L, nmv, 6),
-        belief_g=torch.zeros(B, L, 3),
+        priv_cv=torch.zeros(B, L, ncv, N.PRIV_CV),
+        priv_mv=torch.zeros(B, L, nmv, N.PRIV_MV),
+        priv_edge=torch.zeros(B, L, ncv, nmv, N.PRIV_EDGE),
+        priv_g=torch.zeros(B, L, N.PRIV_G),
+        belief_cv=torch.zeros(B, L, ncv, BELIEF_CV),
+        belief_mv=torch.zeros(B, L, nmv, BELIEF_MV),
+        belief_g=torch.zeros(B, L, BELIEF_G),
     )
-    critic = BeliefPrivCritic(d=16)
+    critic = BeliefPrivCritic(d=16, layers=1, nheads=2)
     rs = RunningScale(init_scale=15.0)
     st = compute_gae_for_chunk(ch, None, critic, device=torch.device("cpu"), gamma=gamma, ret_scale=rs)
     # RunningScale calibrated on surviving ep 0 (~1400 RMS), NOT blown up to 100,000 by tripped eps!
@@ -577,7 +578,7 @@ def test_truncation_free_act_eps_ref_parallel_and_dual_clip():
     import torch
     from aio import seqnet as SQ
     from aio.nodiff_env import (
-        RolloutBatchFactory,
+        NoDiffEnvFactory,
         collect_rollout_chunk,
         slice_deterministic_subwindows,
         squashed_gaussian_log_prob_per_mv,
@@ -585,15 +586,15 @@ def test_truncation_free_act_eps_ref_parallel_and_dual_clip():
     from aio.nodiff_train import RunningScale, BeliefPrivCritic, compute_gae_for_chunk, rl_update_step
 
     torch.manual_seed(99)
-    net = SQ.SeqAIO(SQ.Asked(d=32, layers=1, heads=2, mem=8, rel=True, fb=True), w=8, read_w=4)
+    net = SQ.SeqAIO("d32,l1,h2,m4,g1,q,u,f1,r2", w=16)
     ref_net = copy.deepcopy(net)
     ref_net.eval()
     log_std = torch.nn.Parameter(torch.full((5,), math.log(0.16)))
     opt = torch.optim.AdamW(net.parameters(), lr=1e-4)
     std_opt = torch.optim.Adam([log_std], lr=1e-4)
-    critic = BeliefPrivCritic(d=16)
+    critic = BeliefPrivCritic(d=16, layers=1, nheads=2)
 
-    fac = RolloutBatchFactory(
+    fac = NoDiffEnvFactory(
         size_weights=((12, 5, 1.0),),
         batch_by_size={(12, 5): 2},
         mixture="nodiff_curriculum",
