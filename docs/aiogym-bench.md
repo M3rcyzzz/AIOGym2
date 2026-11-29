@@ -1,119 +1,121 @@
-# AIOGym-Bench H5：客观、冻结、零作弊的过程控制评测标准
+# AIOGym-Bench H5: Objective, Frozen, Zero-Leakage Process Control Benchmark
 
-`AIOGym-Bench H5` 是 `hflash` 内置的新一代过程控制评测基准。设计它只为一件事：**让任何控制器——不管是经典 PID、工业预测控制、强化学习，还是预训练端到端神经网络——都在完全公平、不可篡改、看得懂的同一把尺子上比高低。**
+**English** | [简体中文](aiogym-bench.zh-CN.md) | [日本語](aiogym-bench.ja.md)
 
-在旧版评测中容易踩坑的问题（标尺会随新模型变动、参照每段被重置回稳态而考生得硬扛全程、发散清零导致代价反倒变低、预知未来的理论界混进打分尺），在 H5 中从机制上彻底根治。
+`AIOGym-Bench H5` is the built-in evaluation standard of `hflash`. It exists for one goal: **evaluating every process controller—classical PID, industrial MPC, reinforcement learning, or pretrained end-to-end neural policies—on one fair, tamper-proof, interpretable scale.**
+
+Historical benchmark pitfalls (moving scales, per-segment resets that hide divergence, zeroed-out losses after blowups, or clairvoyant future-peeking bounds leaking into the 0–100 score) are eliminated by construction in H5.
 
 ---
 
-## 一、先讲人话：怎么打分？
+## 1. Scoring Formula
 
-每一台待测装置 `i` 在同一套固定考题、同一串事件和同一份噪声上，从头到尾连续跑完所有窗口（**全程自住，绝不在窗口之间偷偷把装置重置回稳态**）。
+Each unit `i` runs continuously across all evaluation windows on the exact same frozen problem, event sequence, and noise realization (**universal own-stay**: units are never reset to steady state between windows unless they failed or tripped).
 
-每一步的控制损失 `loss` 采用对异常大跳变稳健的 Huber 损失，并**按有效被控量条数 $N_{\text{row}} = \sum_r (\text{trk}_r + \text{zon}_r)$ 取平均**（确保 12×5、24×10、48×20 不同规模装置的损失量纲一致，正常越限不会打穿 `L_FAIL = 500.0`）：
-- 被控量偏差在 3 倍带宽内按平方计价，超出 3 倍带宽后按线性增长；
-- 区间约束越限权重为 10 倍；
-- 阀门动作增量权重为 0.001（避免无谓抖动）；
-- 以上三项求和后除以有效被控量条数 $N_{\text{row}}$；
-- **一旦触发数值发散、安全联锁跳停，或者控制器输出了 `NaN`/`Inf`，当场锁死失效，该窗口剩余所有步一律按满额惩罚 `L_FAIL = 500.0` 计分**，彻底堵死“炸了清零反而占便宜”的漏洞。
+The per-step control loss uses a Huber objective robust to large outliers, **averaged over the number of active controlled/zone rows $N_{\text{row}} = \sum_r (\text{trk}_r + \text{zon}_r)$** so 12×5, 24×10, and 48×20 plants share a consistent loss scale:
+- Tracked CV error is quadratic within 3 bands and linear beyond 3 bands;
+- Zone constraint violations carry a 10× weight;
+- MV move penalties carry a 0.001 weight (suppressing gratuitous chatter);
+- The sum is divided by $N_{\text{row}}$;
+- **Any numerical blowup, safety interlock `trip`, or `NaN`/`Inf` action immediately latches failure and charges `L_FAIL = 500.0` for every remaining step in that window**, closing the "blow up and get low loss" loophole.
 
-把每台装置 `i` 在全程所有窗口上的平均损失记为 $J_i(\pi)$，对照两个永久冻结的锚点：
-- **0 分锚点 $J_i^{(0)}$**：阀门全程一动不动（`Hold`）时的损失；
-- **100 分锚点 $J_i^{(100)}$**：严格因果的特权满分参照（`Oracle-Anchor`）的损失。
+Denote unit `i`'s multi-window mean loss as $J_i(\pi)$, anchored against two permanently frozen causal references:
+- **0-point anchor $J_i^{(0)}$**: zero-move `Hold` baseline;
+- **100-point anchor $J_i^{(100)}$**: strictly causal privileged `Oracle-Anchor`.
 
-每台装置的原始追回率得分：
+Per-unit raw recovery score:
 
 $$s_i(\pi) = 100 \times \frac{J_i^{(0)} - J_i(\pi)}{\max\big(J_i^{(0)} - J_i^{(100)},\; \tau_{\text{floor}}\big)}$$
 
-其中 $\tau_{\text{floor}} = 0.1 \times \operatorname{median}_j\big(J_j^{(0)} - J_j^{(100)}\big)$ 是分母安全下限，防止极少数几乎没扰动的简单题把比值放大到失真。
+where $\tau_{\text{floor}} = 0.1 \times \operatorname{median}_j\big(J_j^{(0)} - J_j^{(100)}\big)$ guards against near-zero denominators on calm units.
 
-为了避免某一台极差样本把整体平均分拉成负几千、同时又绝不掩盖局部翻车：
-- 算总分时，负分经过一条光滑缓冲曲线：$\tilde{s}_i = -100 \tanh(-s_i / 100)$（正分原样保留，**超过 100 分不封顶**）；
-- 算最差 10% 均分（`worst10`）时，**直接用未截断的原始分数 $s_i$**，任何一台炸掉立刻原形毕露。
+To prevent a single catastrophic unit from distorting the overall mean to negative thousands while never hiding tail failures:
+- Overall score applies a $C^1$ smooth negative floor: $\tilde{s}_i = -100 \tanh(-s_i / 100)$ for $s_i < 0$, while positive scores remain exact and **uncapped above 100**;
+- **`worst10`** averages the worst 10% of units using **untruncated raw $s_i$**, exposing tail blowups immediately.
 
 ---
 
-## 二、4 档参照控制器
+## 2. Four Reference Controller Tiers
 
-所有公开参照控制器全部通过隔离运行器 `PublicRunner` 执行，严格只看公开仪表观测 `Obs`，绝不接触任何内部物理真值或事后参数：
+All public baselines run strictly inside the hard-isolated `PublicRunner` (`reset(spec)` + `act(obs)` only; zero access to `ProcessBatch`, `SimState`, or post-commissioning parameters):
 
-| 档位 | 控制器名 | 扮演的角色 | 信息边界 |
+| Tier | Controller | Role | Information Boundary |
 |---|---|---|---|
-| **0 分底线** | `Hold` | 阀门全程不动 | 零信息，纯公开接口 |
-| **基础工业参照** | `SIMCPI` | 按投运模型一次整定的单回路比例积分控制器（Skogestad SIMC-PI），含一阶滤波、坏值与分析仪保持期积分冻结、RGA 交互退让及可选可测扰动前馈 | 仅投运时拿一次 `t=0` 阶跃响应，之后永不重整；无配对盲控时明确标记不可用并安全输出 0 |
-| **标准工业参照** | `StaticMPC` | 静态模型动态矩阵控制器：投运时冻结线性模型，运行时仅凭公开观测做无静差扰动估计与带软区间约束的滚动优化 | 100% 零泄漏；**另配两款纯公开观测工程基线**：`StepTestMPC`（先做阶跃测试辨识再控）和 `AdaptiveMPC`（在线遗忘因子递推最小二乘，专测长时工况漂移） |
-| **100 分锚点** | `Oracle-Anchor` | 仅由特权运行器 `PrivilegedRunner` 在基准发布时算一次并永久冻结：逐台取因果非线性预测控制 `OracleNMPC` 与精确实时线性模型 `ExactLinearNow` 的较优者 | 仅知当前时刻精确方程与当前内部真值，**绝不预知未来事件或未来噪声**；预知未来的非因果理论下界 `ClairvoyantBound` 仅作离线诊断，严禁进入 0–100 刻度 |
+| **0-Point Floor** | `Hold` | Zero MV moves | Zero info; strict public interface |
+| **Basic Industrial** | `SIMCPI` | One-shot commissioned Skogestad SIMC-PI with 1st-order filter, bad-quality/analyzer-hold anti-windup, RGA detuning, and public DV feedforward | Single `t=0` commissioning step response; never retuned; safely outputs zero when `unpaired=True` |
+| **Standard Industrial** | `StaticMPC` | Commissioning-model DMC with public offset-free disturbance observer and soft zone-constrained QP | 100% zero leakage. Paired with two pure public-obs baselines: `StepTestMPC` (GBN step test → FIR ID → DMC) and `AdaptiveMPC` (forgetting-factor RLS-DMC for drift) |
+| **100-Point Anchor** | `Oracle-Anchor` | Computed once per suite under `PrivilegedRunner` and permanently frozen: per-unit best of causal `OracleNMPC` and `ExactLinearNow` | Knows current exact equations & true state only—**never future events or noise**. Non-causal `ClairvoyantBound` is strictly offline diagnostic and forbidden from the 0–100 scale |
 
 ---
 
-## 三、成绩单怎么看：4 个核心数字 + 1 个防虚高兜底
+## 3. Reading a Scorecard: 4 Primary Metrics + 1 Raw-Loss Anchor
 
-每次评测都会输出严格 JSON 格式的成绩单（拒绝任何 `NaN` 或 `Infinity`），核心只看这 5 个数字：
+Every evaluation emits strict RFC-8259 JSON (rejecting `NaN` / `Infinity`) anchored on 5 numbers:
 
-1. **`aiogym_score`（综合得分）**：全部装置平滑得分 $\tilde{s}_i$ 的均值，0 表示和不动阀门一样，100 表示追平冻结的因果满分参照，超过 100 不封顶。
-2. **`worst10`（最差 10% 均分）**：最差 10% 装置的**未截断原始得分**均值。平均分再高，只要有几台失控发散，这个数字立刻暴跌。
-3. **`safe_pct`（安全合规率）**：全程没有数值发散、没有触发安全联锁跳停的装置窗口占比。成绩单中 `compliant` 只有在 `safe_pct == 100.0` 时才为 `true`。
-4. **`in_spec_pct`（达标率）**：全部有效被控量真实值落在允许带宽或区间限制内的时间占比，直观反映工艺质量达标程度。
-5. **`mean_loss`（防虚高兜底：原始平均控制损失）**：直接报告每台装置的平均 Huber 损失原始值。在带积分液位或不稳定的装置上，阀门不动（`Hold`）可能漂得很远导致 0 分线损失很大，光看 0–100 追回率容易产生“随便控一下就 85 分”的错觉；把 `mean_loss` 摆在旁边对照，一眼就能看出离真正控稳还差多远。
+1. **`aiogym_score`**: Mean of shaped unit scores $\tilde{s}_i$ (0 = `Hold`, 100 = frozen causal `Oracle-Anchor`, uncapped > 100).
+2. **`worst10`**: Mean of the worst 10% of units using **untruncated raw $s_i$**.
+3. **`safe_pct`**: Percentage of unit-windows with zero numerical failure and zero safety trips (`compliant` is `true` iff `safe_pct == 100.0`).
+4. **`in_spec_pct`**: Percentage of active CV-steps whose true value stays inside allowed band/zone limits.
+5. **`mean_loss`** *(anti-inflation raw anchor)*: Raw mean Huber control loss. On integrating or unstable plants where `Hold` drifts far away, recovery % alone can look deceptively high; `mean_loss` immediately reveals true physical tightness.
 
-成绩单同时附带诊断辅助项：四分位均值（`iqm`）、95% 配对自助法置信区间（`ci95`）、不如 `Hold` 的比例（`worse_pct`），以及按“自衡 vs 积分不稳定”、“事件前 vs 事件后”拆分的切片汇总（`slices`）。
-
----
-
-## 四、7 项防作弊自动门禁（`hflash.conform()`）
-
-运行 `python -m hflash.bench check` 或在 Python 中调用 `hflash.conform()`，10 秒内自动执行以下 7 项硬检查，全部 PASS 才允许发布成绩：
-
-1. **考题包指纹与官方标记校验（`pack_sha256_integrity`）**：核对冻结考题包的 SHA-256 哈希，篡改哪怕 1 个字节立刻拒收；未经冻结清单校验的运行一律标为 `official = false`。
-2. **线性与机理双解冻逐比特复现（`frozen_rollout_determinism`）**：把线性和机理考题包各冻结再解冻两次，相同动作回放结果必须逐比特完全一致。
-3. **隐藏状态零泄漏检查（`no_hidden_state_in_obs`）**：把仿真器内部全部非公开状态张量暴力随机打乱，公开观测 `Obs`（归一化与物理两种单位）必须逐比特毫无变化。
-4. **超速率动作无额外收益（`overlimit_action_equals_clipped`）**：输出 7 倍超限动作与标准 1 倍截断动作，得到的阀门位置和损失必须完全一致，防止靠非法大动作钻空子。
-5. **非法数值当场判死刑（`nan_inf_action_fail_and_lfail`）**：控制器一旦输出 `NaN`、`+Inf` 或 `-Inf`，当拍立刻锁死失效，该窗口剩余步一律按 `500.0` 计罚，且不污染同批其他正常装置。
-6. **串联液位质量守恒（`stock_mass_conservation`）**：在串联储槽链上动阀门，必须只有相邻两个液位反向变化，且总存量变化误差小于 $10^{-5}$。
-7. **静态预测控制零偷看自检（`static_mpc_zero_leakage`）**：核查 `StaticMPC` 内部不持有任何仿真批次或内部状态引用；暴力篡改事件后的阀门曲线、输出非线性、阀杆位置和扰动真值，在相同公开观测下动作输出必须逐比特不变。
+Diagnostics also include interquartile mean (`iqm`), paired bootstrap 95% CI (`ci95`), `% worse than Hold` (`worse_pct`), and slices (`self_regulating`, `integrating_unstable`, `pre_event`, `post_event`).
 
 ---
 
-## 五、10 套官方考题目录
+## 4. Seven Automated Anti-Cheat Conformance Gates (`hflash.conform()`)
 
-| 考题名 | 类别 | 规模 | 装置数 × 窗口数 | 说明 |
+Run `python -m hflash.bench check` (or `hflash.conform()` in Python) to execute all 7 hard gates in < 1 second:
+
+1. **`pack_sha256_integrity`**: Verifies frozen pack SHA-256 digests, rejects 1-byte tampering, and stamps unfrozen runs `official = false`.
+2. **`frozen_rollout_determinism`**: Freezing and thawing both linear and mechanistic packs twice yields bit-for-bit identical rollouts.
+3. **`no_hidden_state_in_obs`**: Randomly scrambling all 30 non-public `SimState` tensors leaves both normalized and physical `Obs` bit-identical.
+4. **`overlimit_action_equals_clipped`**: Issuing 7× over-slew actions produces bit-identical MV moves and losses as clipped 1× actions.
+5. **`nan_inf_action_fail_and_lfail`**: Any `NaN`/`+Inf`/`-Inf` action immediately latches `fail` and charges `L_FAIL = 500.0` without corrupting sibling units.
+6. **`stock_mass_conservation`**: Moving a valve in a conserving vessel chain shifts only its two adjacent vessels with opposite signs and total holdup error $< 10^{-5}$.
+7. **`static_mpc_zero_leakage`**: Verifies `StaticMPC` holds zero references to `ProcessBatch`/`SimState` and outputs bit-identical actions on identical `Obs` even after scrambling post-event valve curves, nonlinearities, stems, and true disturbances.
+
+---
+
+## 5. Ten Official Evaluation Suites
+
+| Suite | Track | Dims | Units × Windows | Description |
 |---|---|---|---:|---|
-| `synth-12x5` | 综合多变量 | 12×5 | 64 × 8 | 标准规模综合多变量（通道随机置换） |
-| `synth-24x10` | 综合多变量 | 24×10 | 64 × 8 | 工业中大型耦合多变量与冗余阀门 |
-| `synth-48x20` | 综合多变量 | 48×20 | 32 × 8 | 全厂级超大规模约束多变量 |
-| `mech-dev` | MIT 机理开发 | 12×5 | 72 × 8 | 18 族 MIT 洁净开发期机理装置（15 经典 + 3 现代） |
-| `mech-heldout` | MIT 机理盲测 | 12×5 | 56 × 8 | 14 族 MIT 洁净永久盲测机理装置（9 经典 + 5 现代） |
-| `mech-industrial` | 工业署名机理 | 48×20 | 48 × 8 | 6 族第三方署名工业基准（`contrib_suite`，含 9 阀 `tep9` 与 5 扰动 `gaslib`） |
-| `shift-12x5` | 压力测试 | 12×5 | 64 × 8 | 永久性工况漂移与牌号切换（考验在线适应能力） |
-| `fault-12x5` | 压力测试 | 12×5 | 64 × 8 | 多发并发仪表与执行器故障（`FaultSpec`） |
-| `unpaired-12x5` | 消融视图 | 12×5 | 64 × 8 | `synth-12x5` 的无配对盲控视图（**不计入总榜均值**，防重复计分） |
-| `cascade-2rate` | 多速率串级 | 12×5 | 32 × 6 | 快慢双速率串级与约束收窄测试 |
+| `synth-12x5` | Synthetic MIMO | 12×5 | 64 × 8 | Standard slot-permuted MIMO suite |
+| `synth-24x10` | Synthetic MIMO | 24×10 | 64 × 8 | Industrial-scale coupled MIMO with zone CVs & spare MVs |
+| `synth-48x20` | Synthetic MIMO | 48×20 | 32 × 8 | Plantwide 48×20 dense-constraint MIMO suite |
+| `mech-dev` | MIT Mech Dev | 12×5 | 72 × 8 | 18 clean-room MIT development ODE/DAE plant families |
+| `mech-heldout` | MIT Mech Heldout | 12×5 | 56 × 8 | 14 permanent clean-room MIT held-out plant families (9 core + 5 modern) |
+| `mech-industrial` | Attributed Mech | 48×20 | 48 × 8 | 6 third-party industrial benchmarks (`contrib_suite`: TEP/TEP9, VAM, GasLib, Refrig, Badgwell) |
+| `shift-12x5` | Stress | 12×5 | 64 × 8 | Permanent process drift & grade transitions (tests online adaptation) |
+| `fault-12x5` | Stress | 12×5 | 64 × 8 | Concurrent multi-fault stress (`FaultSpec`) |
+| `unpaired-12x5` | Ablation | 12×5 | 64 × 8 | Blind-pairing view of `synth-12x5` (**excluded from overall mean** to avoid double counting) |
+| `cascade-2rate` | Multi-Rate | 12×5 | 32 × 6 | Two-rate slow/fast cascade & dynamic limit narrowing |
 
-> **与旧版 H4 数据的关系**：`hflash.bench.read_legacy_h4()` 提供只读解析工具用于查阅历史 H4 档案，但会强制打上 `compatible_with_h5 = false` 标记——由于计分口径与跨窗续跑协议已经升级，历史 H4 分数绝不与 H5 分数混比。
+> **Legacy H4 Archives**: `hflash.bench.read_legacy_h4()` provides a read-only parser explicitly stamped `compatible_with_h5 = false`. Never compare legacy H4 scores directly against H5.
 
 ---
 
-## 六、命令行快速用法
+## 6. CLI Quickstart & Custom Controller Plugin
 
 ```bash
-# 查看全部 10 套考题
+# List all 10 official suites
 python -m hflash.bench list
 
-# 运行 7 项防作弊自动门禁（< 10 秒）
+# Run all 7 anti-cheat conformance gates (< 1 s)
 python -m hflash.bench check
 
-# 评测内置参照控制器
+# Evaluate a built-in baseline
 python -m hflash.bench eval --suite synth-12x5 --ctl static_mpc --n 8 --windows 1 --steps 120
 
-# 通过插件协议评测任意自定义控制器（例如下游训练框架导出的权重适配器）
+# Evaluate any external controller via MODULE:FACTORY plugin
 python -m hflash.bench eval --suite synth-12x5 --ctl my_pkg.my_adapter:policy --arg /path/to/best.pt
 
-# 审计冻结考题包与参照锚点表
+# Audit a frozen pack + manifest + reference anchor file
 python -m hflash.bench audit --suite synth-12x5 --pack synth.npz --manifest manifest.json --refs refs.json
 ```
 
-自定义控制器只需实现极简公开协议：
+Any external controller simply implements the minimal public protocol:
 - `reset(spec: PublicSpec) -> None`
-- `act(obs: Obs) -> Tensor`（返回范围 `[-1, 1]` 的动作张量，可选实现 `resume(spec)` 与 `restart(failed_mask)`）
+- `act(obs: Obs) -> Tensor` (action vector in `[-1, 1]`; optional `resume(spec)` and `restart(failed_mask)`)
 
-然后通过 `--ctl my_pkg.my_mod:make_controller --arg <可选参数>` 即可直接接入官方流水线。
+and plugs directly into `--ctl my_pkg.my_mod:make_controller --arg <optional_arg>`.

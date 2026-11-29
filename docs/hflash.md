@@ -1,18 +1,20 @@
-# Hflash：独立高速工业过程控制仿真与评测平台
+# Hflash: GPU-Batched Process Control Simulator & Evaluation Platform
 
-`hflash` 是一个面向多变量工业过程控制、强化学习（RL）、在线跟师纠偏（DAgger）、在线辨识与预测控制（MPC）研究的 **GPU 批量并行、纯黑盒前向高速** 仿真与评测平台（独立开源仓库：`M3rcyzzz/Hflash`）。
+**English** | [简体中文](hflash.zh-CN.md) | [日本語](hflash.ja.md)
 
-它和任何具体的神经网络结构或训练脚本彻底解耦，底层物理步进全程在 `torch.no_grad()` 下运行（零仿真器反向传播计算图开销）：你可以用它高速采样训练通用神经网络控制器、测试强化学习算法、对比预测控制（MPC）与比例积分（PID）策略，也可以直接把它当作一套即插即用的工业过程基准环境来使用。
+`hflash` is a standalone, **GPU-batched, pure `torch.no_grad()`** process control simulator and benchmark platform designed for multivariable process control, reinforcement learning (RL), online DAgger, system identification, and model predictive control (MPC) research (standalone repository: [`M3rcyzzz/Hflash`](https://github.com/M3rcyzzz/Hflash)).
+
+It is completely decoupled from any neural architecture or training framework. All physics stepping runs strictly under `torch.no_grad()` with zero autograd graph overhead—making it fast for black-box RL/DAgger sampling, classical PID/MPC benchmarking, or plug-and-play industrial control experiments.
 
 ---
 
-## 一、两层标准接口 + 底层函数内核（10 行上手）
+## 1. Two-Layer Gym API + Pure Functional Kernel (10-Line Quickstart)
 
-`hflash` 为不同使用习惯准备了两层环境封装与一套零开销纯函数步进内核，底层共用同一套物理引擎和数学定义：
+`hflash` provides two ergonomic environment wrappers and a zero-overhead functional kernel sharing the exact same physics engine and mathematical contracts:
 
-### 1. 单装置标准接口：`hflash.make(...)`
+### 1.1 Single-Plant Environment: `hflash.make(...)`
 
-适合快速体验、单装置调试或接入常规强化学习代码。默认输出**真实物理工程单位**（摄氏度、千帕、厘米、摩尔/秒等），也可以切到无量纲归一化单位 `units="normalized"`。
+Ideal for interactive debugging, single-unit studies, and standard Gymnasium-style RL loops. Defaults to **true physical engineering units** (Kelvin, kPa, cm, mol/s, pH, etc.), with optional dimensionless `units="normalized"`.
 
 ```python
 import numpy as np
@@ -21,15 +23,15 @@ import hflash
 env = hflash.make("FCCU-v1", units="physical", seed=42)
 obs, info = env.reset()
 for _ in range(20):
-    action = np.zeros(env.nmv, dtype=np.float32)  # 每路阀门动作增量，范围 [-1, 1]（占单步速率限比例）
+    action = np.zeros(env.nmv, dtype=np.float32)  # MV move in [-1, 1] of per-step slew limit
     obs, reward, terminated, truncated, step_info = env.step(action)
     if terminated or truncated:
         break
 ```
 
-### 2. GPU 批量向量环境：`hflash.make_vec(...)`
+### 1.2 GPU-Batched Vector Environment: `hflash.make_vec(...)`
 
-适合大规模并行黑盒采样与强化学习训练。打开 `tensors=True` 后直接返回零拷贝 GPU/CPU PyTorch 张量，并支持通过 `env.physics_state()` 读取底层物理真值快照（仅限训练期非对称价值网络使用）和 `env.resume_next_window()` 无缝跨窗口续跑。
+Built for high-throughput black-box rollouts and asymmetric RL training. With `tensors=True`, it returns zero-copy GPU/CPU PyTorch tensors, exposes privileged ground truth via `env.physics_state()` (strictly for training-time asymmetric critics), and supports seamless multi-window own-stay continuation via `env.resume_next_window()`.
 
 ```python
 import torch
@@ -40,13 +42,13 @@ obs, _ = env.reset()
 for _ in range(16):
     action = torch.zeros(32, env.nmv)
     obs, reward, terminated, truncated, info = env.step(action)
-priv = env.physics_state()              # 特权真值（含 delay_buffer 与真实状态）
+priv = env.physics_state()              # Privileged ground truth (delay_buffer, true states)
 obs_w1, win_info = env.resume_next_window()
 ```
 
-### 3. 零开销纯函数内核：`hflash.build` / `reset` / `observe` / `step`
+### 1.3 Zero-Overhead Functional Kernel: `hflash.build` / `reset` / `observe` / `step`
 
-适合需要最高吞吐的多进程并行采样、反事实推演（`step_pure`）与自定义训练管线：
+For maximum throughput, custom multiprocessing collectors, and referentially transparent counterfactual rollouts (`hflash.step_pure`):
 
 ```python
 import torch
@@ -61,140 +63,130 @@ for k in range(32):
 
 ---
 
-## 二、9 大反温室随机训练场景与课程预设
+## 2. Nine Anti-Greenhouse Process Priors & Curriculum Presets
 
-传统的随机多变量仿真器往往是个“温室”：阀门永远停在中间区间、对象近似线性、滞后短、没有真正守恒的串联液位，也没有突发复合故障。在温室里练得再高，上了真实工业装置还是会翻车。
+Conventional synthetic MIMO benchmarks often act as a "greenhouse": valves stay comfortably mid-range, plants are nearly linear with short delays, vessel inventories never conserve mass, and sensors never fail. Policies trained only in a greenhouse fail on real industrial plants.
 
-`hflash` 在 `hflash.plants.prior` 中提供了 **9 类针对真实工业痛点设计的训练场景**（全部内置生成期物理可行性检查 `check_operating_point` / `check_ramp_path`，绝不事后剔除坏样本）：
+`hflash.plants.prior` defines **9 industrial-stress process prior families**, every one verified at construction time via feasibility rejection resampling (`check_operating_point` and `check_ramp_path`, zero post-hoc pruning):
 
-| 场景名 | 解决的真实工业痛点 |
+| Family | Industrial Control Challenge Addressed |
 |---|---|
-| `standard_v2` | 通用多变量基础场景：含质量严格守恒的串联液位链、带区间约束的积分液位、测量带宽与仪表量程解耦、公开通道槽位全随机置换 |
-| `boundary_park` | 阀门真硬边界驻停（0% / 100%）：单侧区间约束、经济性推边界，每回合至少触发两次“顶死边界 ↔ 回到中间区”切换 |
-| `strong_nonlinear` | 三类强非线性输出曲线：高纯度精馏的非对称指数曲线、非单调增益反转（越过极值点后作用方向反转，且公开方向标为 0）、酸碱中和的陡峭 S 型曲线 |
-| `long_delay_rhp` | 大纯滞后（28–64 步延迟分层覆盖）+ 高增益积分对象 + 强反向响应（先朝反方向动再回正）+ 随负荷拉伸的变滞后 |
-| `grade_transition` | 大幅度牌号/负荷切换：15–45 倍带宽的可达斜坡目标，伴随 3–5 倍对象增益与时间常数同步漂移，全程经路径可行性校验 |
-| `turndown` | 低负荷降量工况：阀门长期压在 6%–25% 低开度区，延迟和惯性拉伸 2–2.8 倍，低开度阀座静摩擦显著放大 |
-| `periodic_disturbance` | 三次谐波昼夜/工艺振荡 + 光滑周期脉冲 + 慢随机游走复合扰动，跨窗口无缝延续相位 |
-| `multi_fault_stress` | 声明式多发并发故障（同时最多 3 路）：坏值、仪表冻结、缓慢漂移、阀门卡死、速率退化、间歇丢包 |
-| `step_load_shock` | 纯大幅不可测阶跃负荷冲击（4–12 倍带宽突变、零设定值变化、45% 概率在 5–15 步后叠加同向二次冲击，并保持 70–240 步长驻稳态），专治稳态欠积分与扰动因果混淆 |
+| `standard_v2` | General MIMO anchor: mass-conserving vessel chains (`STOCK`), DOF-closed integrating zones, band/span decoupling, and full CV/MV slot permutation |
+| `boundary_park` | True 0% / 100% hard valve boundary parking, one-sided zone constraints, economic push, and ≥2 parked ↔ active regime switches per window |
+| `strong_nonlinear` | Three steep output curves: asymmetric high-purity exponential (3.3–24.5×), non-monotonic gain reversal (`gain_sign=0`, branch flips across fold), and steep pH titration sigmoid (10–40×) |
+| `long_delay_rhp` | Stratified long dead times (28–64 steps), high-gain integrating modes, strong right-half-plane (RHP) inverse response, and throughput-stretched variable delay |
+| `grade_transition` | Large 15–45 band reachable grade ramps paired with synchronized 3–5× plant gain/time-constant drift, verified along the entire ramp trajectory |
+| `turndown` | Low-load operation (6%–25% valve opening), 2–2.8× delay/lag stretching, and amplified low-opening valve seat stiction |
+| `periodic_disturbance` | 3-harmonic diurnal/process oscillations + smooth periodic pulses + slow OU drift with seamless cross-window phase continuity |
+| `multi_fault_stress` | Declarative concurrent `FaultSpec` (up to 3 simultaneous slots): bad quality, silent freeze, silent drift, valve sticking, slew degradation, and intermittent packet dropout |
+| `step_load_shock` | Pure large unmeasured step load shocks (4–12 bands, zero setpoint warnings, 45% double-hit same-sign shock, 70–240 step sustained dwell) targeting integral windup/under-integration |
 
-### 5 套即用课程配比（`hflash.MIXTURES`）与 7 维诊断验证切片
+### Five Curriculum Mixtures (`hflash.MIXTURES`) & 7-Axis Validation Slices
 
-- `core_anchor`：稳扎稳打的起步配比，以常规多变量和大纯滞后为主，暂不加并发故障；
-- `full_curriculum`：均衡覆盖前 8 类反温室场景的默认混合课程；
-- `hard_frontier`：提高强非线性、硬边界和大纯滞后占比，专门打磨高难工况；
-- `stress_ftc`：强化低负荷、周期扰动与多发并发故障，专门训练容错控制能力；
-- `nodiff_curriculum`：在全部 9 类反温室场景上强化 `step_load_shock`（20%）并均衡覆盖高难工况，面向黑盒跟师纠偏（Online DAgger）与非对称强化学习训练。
+- `core_anchor`: Stable starter curriculum focused on general MIMO and long delays without concurrent faults.
+- `full_curriculum`: Balanced default curriculum covering the first 8 anti-greenhouse families.
+- `hard_frontier`: Elevated share of strong nonlinearity, boundary parking, and long-delay RHP dynamics.
+- `stress_ftc`: Emphasizes low-load turndown, periodic disturbances, and concurrent fault tolerance.
+- `nodiff_curriculum`: Covers all 9 families with reinforced `step_load_shock` (18%) for black-box Online DAgger and asymmetric RL training.
 
-调用 `hflash.build_val_slices_v2(seed=2_000_000)` 可一键构建 7 维专项验证切片（大纯滞后、硬边界驻停、增益反转、守恒液位链、周期扰动、牌号切换与降量、无配对盲控），用于训练中精准定位短板。
+Call `hflash.build_val_slices_v2(seed=2_000_000)` to generate 7 diagnostic validation slices (long delay, boundary park, gain reversal, conserving level chain, periodic disturbance, grade transition, and blind unpaired control).
 
 ---
 
-## 三、38 族工业机理装置清单
+## 3. 38-Plant Mechanistic Suite
 
-所有机理装置都通过统一的符号方程引擎编译并支持 GPU 批量推进与隐式求解；用 `hflash.list_plants()` 可按套件、领域、物理难点或是否留作盲测进行筛选，支持 `include_contrib=False` 一键仅保留 32 族 MIT 洁净装置。
+All 38 mechanistic ODE/DAE plants compile through one symbolic expression engine with analytical Jacobians and GPU-batched implicit stepping. Filter plants with `hflash.list_plants()`, or pass `include_contrib=False` to restrict strictly to the 32 clean-room MIT families.
 
-### 1. 经典核心套件 `core_suite`（24 族，MIT 许可）
+### 3.1 Core Suite: `core_suite` (24 Families, MIT License)
 
-| 装置键 | 别名 | 领域 | 状态数 / 阀门 / 被控量 | 主要难点与特征 |
+| Key | Alias | Domain | `nx / nmv / ncv` | Key Dynamic Regimes |
 |---|---|---|---:|---|
-| `qtank` | `QTank-v1` | 液位水力 | 4 / 2 / 4 | 四容水箱，多变量耦合、反向响应 |
-| `ph` | `PH-v1` | 酸碱中和 | 4 / 2 / 2 | 微分代数方程（DAE）、陡峭 S 型滴定非线性 |
-| `vdv` | `VDV-v1` | 化学反应器 | 4 / 2 / 4 | Van de Vusse 反应，反向响应、增益反转 |
-| `excstr` | `ExCSTR-v1` | 化学反应器 | 4 / 2 / 4 | 放热搅拌釜，热失控风险、安全联锁跳停 |
-| `bio` | `Bioreactor-v1` | 生物发酵 | 3 / 2 / 3 | 底物抑制非线性动力学、慢时间常数 |
-| `evap` | `Evaporator-v1` | 分离装置 | 3 / 3 / 4 | 强制循环蒸发器，积分液位、多变量耦合 |
-| `furnace` | `Furnace-v1` | 加热炉 | 10 / 3 / 5 | 双路加热炉支路平衡、快动态 |
-| `gasnet` | `GasNet-v1` | 天然气管网 | 3 / 2 / 3 | 可压缩气体压力与流量耦合 |
-| `hex` | `HEXNet-v1` | 换热网络 | 18 / 2 / 3 | 逆流换热器串与旁路调节、输运滞后 |
-| `column` | `ColumnA-v1` | 石油化工 | 82 / 2 / 4 | 精馏塔 A，高纯度强非线性、强耦合 |
-| `bldg` | `Building-v1` | 建筑供暖 | 13 / 3 / 5 | 双区散热器供暖、多时间尺度 |
-| `comp` | `Compressor-v1` | 压缩机 | 4 / 2 / 4 | 离心压缩机喘振边界、增益反转、联锁跳停 |
-| `rsr` | `RSR-v1` | 化工全流程 | 46 / 3 / 5 | 反应–分离–循环回路、积分液位 |
-| `amm` | `Ammonia-v1` | 合成氨反应 | 60 / 3 / 7 | 三段冷激放热反应器、热回馈、安全联锁 |
-| `heater` | `FiredHeater-v1` | 炼油加热炉 | 70 / 4 / 9 | 两路原油加热炉，分布热容、支路平衡 |
-| `bsm1` | `BSM1-v1` | 污水处理 | 145 / 4 / 7 | IWA 污水处理基准，大状态空间、多时间尺度循环（永久盲测） |
-| `btcol` | `BTColumn-v1` | 石油化工 | 67 / 3 / 16 | 苯–甲苯 20 块板精馏塔，高纯度、安全联锁（永久盲测） |
-| `meoh` | `MethanolCol-v1` | 石油化工 | 61 / 3 / 16 | 甲醇–水 18 块板非理想精馏塔，安全联锁（永久盲测） |
-| `debut` | `Debutanizer-v1` | 炼油分馏 | 193 / 3 / 16 | 30 块板脱丁烷塔，多组分大状态空间、安全联锁（永久盲测） |
-| `boiler` | `Boiler-v1` | 电力锅炉 | 3 / 3 / 4 | 160 MW 汽包锅炉，虚假水位反向响应、安全联锁（永久盲测） |
-| `wo` | `WilliamsOtto-v1` | 化学反应器 | 10 / 3 / 5 | Williams–Otto 反应循环过程（永久盲测） |
-| `mma` | `MMAReactor-v1` | 聚合反应 | 5 / 2 / 4 | 甲基丙烯酸甲酯聚合釜，放热、牌号敏感（永久盲测） |
-| `cryst` | `Crystallizer-v1` | 结晶分离 | 6 / 2 / 4 | 冷却结晶器粒数衡算、慢动态（永久盲测） |
-| `boiler2` | `DrumBoiler-v1` | 电力锅炉 | 4 / 3 / 4 | 四状态汽包锅炉、虚假水位与积分液位（永久盲测） |
+| `qtank` | `QTank-v1` | Hydraulics | 4 / 2 / 4 | Johansson quadruple tank, MIMO coupling, RHP zero |
+| `ph` | `PH-v1` | Neutralization | 4 / 2 / 2 | Charge-balance DAE, steep S-curve titration nonlinearity |
+| `vdv` | `VDV-v1` | Chemical Reactor | 4 / 2 / 4 | Van de Vusse reactor, RHP inverse response, gain reversal |
+| `excstr` | `ExCSTR-v1` | Chemical Reactor | 4 / 2 / 4 | Exothermic CSTR, thermal runaway, safety trip interlock |
+| `bio` | `Bioreactor-v1` | Bioprocess | 3 / 2 / 3 | Haldane substrate inhibition, slow dynamics |
+| `evap` | `Evaporator-v1` | Separation | 3 / 3 / 4 | Newell–Lee evaporator, integrating level, MIMO coupling |
+| `furnace` | `Furnace-v1` | Fired Heater | 10 / 3 / 5 | Multi-pass coil outlet balance, fast thermal dynamics |
+| `gasnet` | `GasNet-v1` | Gas Network | 3 / 2 / 3 | Compressible Weymouth pipeline pressure/flow coupling |
+| `hex` | `HEXNet-v1` | Heat Transfer | 18 / 2 / 3 | Counter-current heat exchanger network, bypass & lag |
+| `column` | `ColumnA-v1` | Petrochemical | 82 / 2 / 4 | Skogestad Column A, high RGA, logarithmic purity pinch |
+| `bldg` | `Building-v1` | Building HVAC | 13 / 3 / 5 | Multi-zone thermal mass, multi-timescale comfort |
+| `comp` | `Compressor-v1` | Turbomachinery | 4 / 2 / 4 | Centrifugal compressor surge boundary, gain reversal, trip |
+| `rsr` | `RSR-v1` | Chemical Plant | 46 / 3 / 5 | Reactor–separator–recycle loop, integrating holdup |
+| `amm` | `Ammonia-v1` | Chemical Reactor | 60 / 3 / 7 | Multi-bed autothermal quench converter, thermal trip |
+| `heater` | `FiredHeater-v1` | Fired Heater | 70 / 4 / 9 | Distributed multi-pass crude heater, pass balancing |
+| `bsm1` | `BSM1-v1` | Wastewater | 145 / 4 / 7 | IWA ASM1 biological nitrogen removal (permanent heldout) |
+| `btcol` | `BTColumn-v1` | Petrochemical | 67 / 3 / 16 | 20-tray benzene–toluene column, trip (permanent heldout) |
+| `meoh` | `MethanolCol-v1` | Petrochemical | 61 / 3 / 16 | 18-tray non-ideal NRTL column, trip (permanent heldout) |
+| `debut` | `Debutanizer-v1` | Refining | 193 / 3 / 16 | 30-tray multicomponent debutanizer, trip (permanent heldout) |
+| `boiler` | `Boiler-v1` | Steam Power | 3 / 3 / 4 | 160 MW Åström–Bell boiler, shrink-and-swell, trip (heldout) |
+| `wo` | `WilliamsOtto-v1` | Chemical Reactor | 10 / 3 / 5 | Williams–Otto reactor–decanter–recycle (permanent heldout) |
+| `mma` | `MMAReactor-v1` | Polymerization | 5 / 2 / 4 | Exothermic MMA CSTR, gel effect & grade (permanent heldout) |
+| `cryst` | `Crystallizer-v1` | Separation | 6 / 2 / 4 | Cooling crystallizer population balance (permanent heldout) |
+| `boiler2` | `DrumBoiler-v1` | Steam Power | 4 / 3 / 4 | 4-state drum boiler, shrink-and-swell & trip (heldout) |
 
-### 2. 现代工业套件 `modern_suite`（8 族，全新洁净 MIT 许可）
+### 3.2 Modern Industrial Suite: `modern_suite` (8 Families, Clean-Room MIT)
 
-| 装置键 | 别名 | 领域 | 状态数 / 阀门 / 被控量 | 主要难点与特征 |
+| Key | Alias | Domain | `nx / nmv / ncv` | Key Dynamic Regimes |
 |---|---|---|---:|---|
-| `fccu` | `FCCU-v1` | 炼油催化裂化 | 8 / 3 / 7 | 反应–再生热循环、高条件数、后燃/压差联锁（永久盲测） |
-| `multidelay_col` | `MultiDelayCol-v1` | 石油化工 | 67 / 3 / 4 | 3×3 精馏塔，5–47 步不等长变滞后、高纯度非对称 |
-| `fedbatch_bio` | `FedBatchBio-v1` | 生物发酵 | 7 / 3 / 6 | 补料分批发酵，液量与增益时变、溶氧耦合（永久盲测） |
-| `dc_chiller` | `DCChiller-v1` | 数据中心液冷 | 6 / 3 / 6 | 芯片直冷与冷水机组，非线性制冷效率、自然冷源驻停（永久盲测） |
-| `pem_elec` | `PEMElectrolyzer-v1` | 绿氢电解槽 | 5 / 4 / 7 | 质子交换膜电解槽，快气压/慢热惯性、膜压差联锁（永久盲测） |
-| `heat_rxn` | `HeatRxn-v1` | 化学反应器 | 10 / 3 / 5 | 进出料换热热集成反应器，正热反馈、多稳态与增益反转 |
-| `headbox` | `Headbox-v1` | 造纸工业 | 10 / 3 / 5 | 气垫流浆箱，极快气压与慢液位耦合、21 步网部传输延迟（永久盲测） |
-| `interacting_tanks` | `InteractingTanks-v1` | 液位水力 | 5 / 4 / 6 | 串并联四槽网络，水泵特性曲线、供水压降、严格质量守恒 |
+| `fccu` | `FCCU-v1` | Refining | 8 / 3 / 7 | Reactor–regenerator thermal recycle, CO afterburn & dP trip (heldout) |
+| `multidelay_col` | `MultiDelayCol-v1` | Petrochemical | 67 / 3 / 4 | 3×3 Ogunnaike–Ray column, unequal 5–47 step variable delays |
+| `fedbatch_bio` | `FedBatchBio-v1` | Bioprocess | 7 / 3 / 6 | Time-varying volume & gain, Haldane inhibition, DO (heldout) |
+| `dc_chiller` | `DCChiller-v1` | Data Center | 6 / 3 / 6 | Direct-to-chip CDU & chiller, Gordon–Ng COP, free-cooling park (heldout) |
+| `pem_elec` | `PEMElectrolyzer-v1` | Clean Energy | 5 / 4 / 7 | 50 kW PEM stack, fast pressure / slow thermal, membrane dP trip (heldout) |
+| `heat_rxn` | `HeatRxn-v1` | Chemical Reactor | 10 / 3 / 5 | Heat-integrated FEHE + CSTR, positive thermal feedback, gain reversal |
+| `headbox` | `Headbox-v1` | Pulp & Paper | 10 / 3 / 5 | Pressurized headbox, ultra-fast air pad, 21-step wire delay (heldout) |
+| `interacting_tanks` | `InteractingTanks-v1` | Hydraulics | 5 / 4 / 6 | Series-parallel 4-tank pump network, header droop, mass conservation |
 
-### 3. 第三方署名工业基准 `contrib_suite`（6 族，独立物理隔离）
+### 3.3 Attributed Industrial Suite: `contrib_suite` (6 Families, Physically Isolated)
 
-含 `tep` / `tep9`（田纳西–伊斯曼过程）、`vam`（醋酸乙烯全流程）、`gaslib`（GasLib-24 天然气管网）、`refrig`（IFAC 2018 制冷装置）、`badgwell`（Badgwell 加热炉）。上游数值常量与原始出处署名见 [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)；若项目只需纯 MIT 许可范围，传 `include_contrib=False` 即可完全隔离。
-
----
-
-## 四、数值求解与严格隔离契约
-
-`hflash` 对物理求解精度、无状态确定性、失效计价与信息隔离边界全部透明公开：
-
-1. **全程纯前向 `torch.no_grad()` + 禁用低精度混精（`autocast`）**：物理积分与动力学内核不构建任何 PyTorch 反向传播计算图，并在进入时强制以 FP32 或 FP64 运行，避免 BF16/FP16 导致积分器漂移或隐式求解失稳。
-2. **高精度刚性 ODE/DAE 求解与精确符号线性化**：线性/非线性核支持正则化阀门流量曲线、四类输出非线性、分数阶纯滞后线性插值与在途延迟管道 `delay_buffer`；机理方程引擎通过编译期符号表达式图解析生成精确雅可比 $(A, B, C, D)$，采用 **L-稳定两级 Rosenbrock（ROS2）+ 代数牛顿投影** 与三档精度守卫（`adaptive` / `static_guarded` / `fixed`）推进，并为 MPC 参照提供精确局部阶跃响应 `step_responses`。
-3. **无状态确定性随机数与反事实步进**：采用 SplitMix64 无状态噪声生成，相同 `(batch, state, k)` 重复调用 `step_pure` 产生逐比特一致的噪声与状态转移，不修改输入张量。
-4. **硬限幅、联锁与失效封顶**：阀门位置、单步速率限、仪表量化与故障均按真实物理硬规则执行；安全联锁跳停 `trip`、数值发散或非有限动作 `NaN/Inf` 立即锁存 `fail` 并按统一上限 `L_FAIL = 500.0` 计价，不污染同批其他正常样本。
-5. **严格信息隔离**：公开观测 `Obs` 只包含仪表可读信号；内部真值仅通过 `hflash.physics_state(batch, state, k)` 暴露给训练期非对称价值网络，绝不泄漏到 `PublicRunner` 评测路径。
+Includes `tep` / `tep9` (Tennessee Eastman Process), `vam` (Vinyl Acetate Monomer), `gaslib` (GasLib-24 transmission network), `refrig` (IFAC 2018 refrigeration DAE), and `badgwell` (Badgwell fired heater). Upstream provenance and licenses are documented in [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md). Pass `include_contrib=False` whenever strict MIT-only isolation is required.
 
 ---
 
-## 五、基准评测、独立导出与主仓自动同步
+## 4. Numerical Rigor & Isolation Contracts
 
-## 7. Hflash Studio（跨平台 Web 交互工作台）
+1. **Strict `torch.no_grad()` + Autocast Guard**: Physics integration never builds PyTorch autograd graphs and enforces FP32/FP64 inside the kernel to prevent BF16/FP16 numerical drift.
+2. **Stiff ODE/DAE Integration & Analytical Linearization**: The symbolic expression compiler derives exact analytical Jacobians $(A, B, C, D)$ and advances stiff ODE/DAE systems via **L-stable 2-stage Rosenbrock (ROS2) with algebraic Newton projection** under three accuracy guard modes (`adaptive` / `static_guarded` / `fixed`), while providing exact local `step_responses` for commissioning MPC baselines.
+3. **Stateless Deterministic PRNG & Counterfactual Stepping**: SplitMix64 stateless noise guarantees bit-identical transitions for repeated `step_pure(batch, state, action, k)` calls without mutating input tensors.
+4. **Hard Limits, Safety Interlocks & Failure Capping**: Valve travel/slew bounds, quantization, and declarative `FaultSpec` faults are physically enforced. Any safety interlock `trip`, numerical divergence, or `NaN`/`Inf` action immediately latches `fail` and charges `L_FAIL = 500.0` for the remainder of the window without contaminating sibling episodes.
+5. **Hard Information Isolation**: Public `Obs` contains strictly instrument-observable signals. Privileged ground truth is accessible solely via `hflash.physics_state(batch, state, k)` for training-time critics and never crosses `PublicRunner`.
 
-`hflash.studio` 提供基于 Tier0 Design System 与 ISA-101 高性能 HMI 规范的跨平台 Web 工作台，内置于 Python 包中（纯标准库 `ThreadingHTTPServer` 托管预构建静态前端，**macOS / Windows / Linux 免安装 Node.js、零额外 Python 依赖**）：
+---
+
+## 5. Hflash Studio (Cross-Platform Web Workbench)
+
+`hflash.studio` embeds a cross-platform Web UI built on the **Tier0 Design System** and **ISA-101 High-Performance HMI** principles. Served by Python's standard library (`ThreadingHTTPServer`) with pre-built static assets, it runs identically on **macOS, Windows, and Linux with zero Node.js runtime and zero extra Python dependencies**:
 
 ```bash
-# 启动本地 Web 工作台并自动打开浏览器
+# Launch locally and open in your default browser
 python -m hflash.studio
-# 或使用安装的控制台命令
+# Or via the installed console script
 hflash-studio --port 7860
-# 远程 Linux / SSH 无浏览器环境
+# Headless Linux / SSH server mode
 python -m hflash.studio --host 0.0.0.0 --port 7860 --no-browser
 ```
 
-三大工作区：
-1. **Control Room（控制室）**：左中右闭环布局——左侧 38 族装置与 9 大反温室先验筛选；中部实时 ISA-101 流程画面（含 `FCCU`/`QTank`/`PH`/`DCChiller`/`PEMElectrolyzer`/`ExCSTR`/`Column` 专属动态 P&ID 与全装置通用的信号拓扑流）、耦合增益矩阵 `K`、`PhysicsState` 特权 X-Ray 透视（24 拍纯滞后传输管道热力图与真值残差）及联动趋势图；右侧实时切换控制器、拖动阀门滑块手操、在线注入 6 类 `FaultSpec` 故障或微调设定值；底部统一播放、单步、`Next Win` 跨窗延续与时间轴事件定位（支持 `Space`/`→`/`←`/`R`/`⌘K` 快捷键与中英双语切换）。
-2. **Arena（同工况对比竞技场）**：在同一装置、同一随机种子、同一噪声与事件序列下并行对比多控制器，展示 AIOGym-Bench H5 配对成绩单、实时联动流程回放、主/灰对比及多曲线叠加，支持导出严格 RFC-8259 JSON。
-3. **Catalog & Audit（装置库与 7 项门禁）**：一键实时运行 `hflash.conform()` 7 项防作弊零泄漏自检，按 MIT 洁净度/留出考题/联锁跳车检索全部 38 族装置、9 大先验与 5 套课程权重配比。
+Three integrated workspaces (EN / 中文 switchable, Physical ↔ `±σ` Normalized unit switchable, `⌘K` quick jump):
 
-二次开发前端源码位于仓库根目录 `studio/`（Vite + React + TypeScript + Tailwind v4），修改后运行 `cd studio && npm ci && npm run build` 即可重新生成 `hflash/studio/static/`。
+1. **Control Room**: Left-to-right closed-loop layout—38-plant & 9-prior navigator (left); animated ISA-101 P&ID schematics (`FCCU`, `QTank`, `PH`, `DCChiller`, `PEMElectrolyzer`, `ExCSTR`, distillation columns), universal gain/dead-time signal-flow topology, live Coupling Matrix `K`, privileged `PhysicsState` X-Ray delay buffer, and synchronized multi-channel trend deck (center); live controller switcher, direct MV valve sliders, 6-kind declarative `FaultSpec` injector, and setpoint nudge (right); pinned bottom playback, stepping, `Next Win` continuation, and event timeline (`Space` / `→` / `←` / `R`).
+2. **Arena**: Identical-seed, identical-noise paired comparison across multiple controllers with the AIOGym-Bench H5 Scorecard, side-by-side ISA-101 replay + multi-controller trend overlays, and RFC-8259 Strict JSON export.
+3. **Catalog & Audit**: One-click live 7-gate conformance audit (`hflash.conform()`) plus filterable 38-plant registry (`MIT Clean-Room Only` / `Heldout` / `Safety Trip`), 9 prior families, and 5 curriculum mixture visualizers.
+
+Frontend source lives in `studio/` (Vite + React + TypeScript + Tailwind v4); rebuild static assets via `cd studio && npm ci && npm run build`.
 
 ---
 
-## 8. 基准与独立发布仓同步
+## 6. Benchmark Specification & Upstream Sync
 
-- 完整的 4 档参照、4 个核心数字、1 个防虚高兜底与 7 项防作弊门禁说明，请阅读 [docs/aiogym-bench.md](aiogym-bench.md)。
-- **主仓与独立仓双向治理规则**：`M3rcyzzz/AIOGym2` 是唯一开发源码主仓，`M3rcyzzz/Hflash` 是面向社区发布的独立发行仓（零训练侧依赖）。
-  - **自动同步**：每次 `AIOGym2` 的 `main` 分支合并涉及 `hflash/`、`studio/`、`tests_hflash/`、`examples/hflash/`、`docs/{hflash,aiogym-bench}.md`、`pyproject.hflash.toml`、`THIRD_PARTY_NOTICES.md`、`CITATIONS.bib` 或导出脚本的改动时，GitHub Actions（`.github/workflows/sync-hflash.yml`）会自动跑完合规检查与 7 项 `conform()` 门禁，并通过仅限 `Hflash` 仓库的专用 Deploy Key 将干净镜像推送到 `M3rcyzzz/Hflash` `main`。
-  - **本地手动核验与同步（在 `AIOGym2` 主仓中运行）**：
+- Read the complete AIOGym-Bench H5 scoring rules, 4 reference tiers, 7 anti-cheat gates, and 10 evaluation suites in [docs/aiogym-bench.md](aiogym-bench.md).
+- **Upstream Sync Governance**: `M3rcyzzz/AIOGym2` is the upstream development monorepo, and [`M3rcyzzz/Hflash`](https://github.com/M3rcyzzz/Hflash) is the clean standalone public mirror (zero training-side coupling). Every merge to `AIOGym2` `main` touching `hflash/`, `studio/`, `tests_hflash/`, `examples/hflash/`, or official Hflash docs runs 7-gate conformance + hygiene verification in GitHub Actions and pushes a byte-exact mirror commit to `M3rcyzzz/Hflash` `main`.
 
 ```bash
-# 检查 M3rcyzzz/Hflash 是否与当前主仓逐字节一致
+# Verify byte-for-byte sync from upstream AIOGym2
 python scripts/sync_hflash.py --check
 
-# 手动校验并推送增量同步提交
-python scripts/sync_hflash.py --push
-
-# 仅在本地导出独立仓库目录（并可选构建 wheel）
+# Export standalone repo and build wheel locally
 python scripts/export_hflash.py --out /tmp/Hflash --overwrite --build-wheel
 ```
-
-导出的仓库仅依赖 `numpy>=1.24`（运行需用户按硬件环境自行安装 PyTorch），不含任何下游训练代码或私有依赖，体积轻量且开箱即过全部 7 项防作弊自检。
