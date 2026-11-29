@@ -79,7 +79,6 @@ from hflash.control import (
 )
 from hflash.core import (
     FaultSpec,
-    GradConfig,
     MechGroupRuntime,
     ProcessBatch,
     observe,

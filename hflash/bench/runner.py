@@ -18,7 +18,7 @@ import torch
 
 from hflash.bench.loss import multi_window_loss, window_loss
 from hflash.core.step import observe, reset, resume, step
-from hflash.core.types import BIG, HORIZON, L_FAIL, GradConfig, ProcessBatch, SimState
+from hflash.core.types import BIG, HORIZON, L_FAIL, ProcessBatch, SimState
 from hflash.protocol.obs import Obs, PublicSpec
 
 
@@ -106,7 +106,6 @@ def _run_stay(
         raise ValueError("batches must contain at least one ProcessBatch")
 
     n_steps = int(steps if steps is not None else HORIZON)
-    gcfg = GradConfig(mv_ste="none", stop_ste=False, guard_mode="adaptive")
 
     st: Optional[SimState] = None
     win_losses_list: list[torch.Tensor] = []
@@ -176,7 +175,7 @@ def _run_stay(
                 a = _normalize_action(raw_a, batch.n, batch.nmv, batch.device, batch.dtype)
                 bad_action = ~torch.isfinite(a).all(dim=-1)
 
-                st, out = step(batch, st, a, k, grad_cfg=gcfg, calm=calm, unpermute=True)
+                st, out = step(batch, st, a, k, guard_mode="adaptive", calm=calm, unpermute=True)
 
                 fail_k = bad_action | out.fail
                 trip_k = out.trip

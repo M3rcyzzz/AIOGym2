@@ -43,7 +43,6 @@ from hflash.core.linear_kernel import valve_flow
 from hflash.core.step import observe, reset, step
 from hflash.core.types import (
     L_FAIL,
-    GradConfig,
     MechGroupRuntime,
     ProcessBatch,
     SimState,
@@ -324,12 +323,11 @@ def _rollout_fixed_actions(batch: ProcessBatch, steps: int, amp: float = 1.0, se
     st = reset(batch)
     obs_list = []
     losses = []
-    gcfg = GradConfig(mv_ste="none", stop_ste=False, guard_mode="adaptive")
     for k in range(steps):
         obs_list.append(observe(batch, st, k))
         a = 2.0 * torch.rand(batch.n, batch.nmv, generator=gen, dtype=batch.dtype) - 1.0
         a_in = torch.sign(a) * amp if amp > 1.0 else a * amp
-        st, out = step(batch, st, a_in.to(batch.device), k, grad_cfg=gcfg)
+        st, out = step(batch, st, a_in.to(batch.device), k, guard_mode="adaptive")
         losses.append(out.loss)
     return obs_list, torch.stack(losses, dim=0), st
 

@@ -5,12 +5,12 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "hflash"
 version = "0.1.0"
-description = "GPU-batched differentiable process control simulator, 38-plant mechanistic suite, and AIOGym-Bench H5 evaluation toolkit"
+description = "GPU-batched process control simulator, 38-plant mechanistic suite, and AIOGym-Bench H5 evaluation toolkit"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [{ name = "Mercy Zhang" }]
-keywords = ["process-control", "differentiable-simulation", "reinforcement-learning", "mpc", "benchmark"]
+keywords = ["process-control", "process-simulation", "reinforcement-learning", "mpc", "benchmark"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",

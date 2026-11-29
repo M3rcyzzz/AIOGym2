@@ -14,7 +14,7 @@ import torch
 from hflash.control.dmc import DMCSolver, StepResponseModel, step_responses
 from hflash.core.rng import rand_stateless
 from hflash.core.step import step_pure
-from hflash.core.types import BIG, GradConfig, ProcessBatch, SimState
+from hflash.core.types import BIG, ProcessBatch, SimState
 from hflash.protocol.obs import permute_action
 
 LABEL_LAGS: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64)
@@ -120,10 +120,9 @@ class TeacherSidecar:
         fz = b.freeze_at(k)
         st = state.clone()
         zero_a = torch.zeros(b.n, b.nmv, dtype=b.dtype, device=b.device)
-        gcfg = GradConfig(mv_ste="none", stop_ste=False, guard_mode="fixed")
         ys = []
         for j in range(H):
-            st, _ = step_pure(fz, st, zero_a, k + j, grad_cfg=gcfg, calm=True, unpermute=False)
+            st, _ = step_pure(fz, st, zero_a, k + j, guard_mode="fixed", calm=True, unpermute=False)
             ys.append(st.yt)
         return torch.stack(ys, dim=1)  # (B, H, ncv)
 

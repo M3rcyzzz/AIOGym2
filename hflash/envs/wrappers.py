@@ -5,7 +5,7 @@ Wrappers:
   - `DirectActingWrapper` — maps paired negative-gain MVs into a canonical direct-acting (+1 gain sign) frame
   - `BlindPairingWrapper` — masks `pairing=0` and `gain_sign=0` (`apply_unpaired`)
   - `FaultWrapper`        — declaratively attaches a `FaultSpec` (or builder callable) on `reset()`
-  - `ActionSmoothWrapper` — differentiable first-order exponential / delta-clamped action smoothing
+  - `ActionSmoothWrapper` — first-order exponential / delta-clamped action smoothing
 """
 from __future__ import annotations
 
@@ -121,7 +121,6 @@ class DirectActingWrapper(_BaseWrapper):
       - Negates `mv_pos`, `mv_prev_pos`, swaps and negates `(mv_lo, mv_hi) -> (-mv_hi, -mv_lo)`,
         and sets `gain_sign[..., j] = +1`.
     MVs with `gain_sign == 0` (unpaired or `gain_reversal`) or `+1` are left untouched.
-    Preserves autograd gradients when PyTorch tensors are used.
     """
 
     def __init__(self, env: Any) -> None:
@@ -217,7 +216,7 @@ class FaultWrapper(_BaseWrapper):
 
 
 class ActionSmoothWrapper(_BaseWrapper):
-    """Differentiable action smoothing via exponential filter (`alpha`) and/or max per-step delta (`max_delta`)."""
+    """Action smoothing via exponential filter (`alpha`) and/or max per-step delta (`max_delta`)."""
 
     def __init__(self, env: Any, *, alpha: float = 0.3, max_delta: Optional[float] = None) -> None:
         super().__init__(env)
@@ -240,7 +239,7 @@ class ActionSmoothWrapper(_BaseWrapper):
             out = (1.0 - self.alpha) * action + self.alpha * prev
             if self.max_delta is not None:
                 out = prev + (out - prev).clamp(-self.max_delta, self.max_delta)
-            self._prev = out if action.requires_grad else out.detach()
+            self._prev = out.detach()
         else:
             a = np.asarray(action, dtype=np.float32)
             prev_a = np.zeros_like(a) if self._prev is None else np.asarray(self._prev, dtype=np.float32)

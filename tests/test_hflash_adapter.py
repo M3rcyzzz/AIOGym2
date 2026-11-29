@@ -1,6 +1,5 @@
-"""Tests for `aio/hflash_adapter.py`: differentiable packet conversion, PrivCritic feature
-alignment with live `delay_buffer` gradients, TBPTT backprop on linear & mechanistic batches
-(`qtank`, `fccu`) using real `AIO` / `SeqAIO` + `PrivCritic`, and `AIOGym-Bench H5` evaluation."""
+"""Tests for `aio/hflash_adapter.py`: packet conversion, PrivCritic feature alignment on linear &
+mechanistic batches (`qtank`, `fccu`) using real `AIO` / `SeqAIO` + `PrivCritic`, and `AIOGym-Bench H5` evaluation."""
 from __future__ import annotations
 
 import json
@@ -93,10 +92,10 @@ def test_obs_to_aio_packet_masks_unknown_readings_in_physical_mode():
 
 
 # ==============================================================================
-# 2. `physics_state_to_priv_features`: exact PrivCritic shapes & live delay_buffer grad
+# 2. `physics_state_to_priv_features`: exact PrivCritic shapes & critic parameter grads
 # ==============================================================================
 @pytest.mark.parametrize("kind", ["linear", "qtank", "fccu"])
-def test_physics_state_to_priv_features_shapes_and_live_delay_buffer_grad(kind: str):
+def test_physics_state_to_priv_features_shapes_and_critic_grad(kind: str):
     if kind == "linear":
         b = hflash.build(2, seed=303, dims="12x5", family="long_delay_rhp", permute_slots=True)
     else:
@@ -104,13 +103,10 @@ def test_physics_state_to_priv_features_shapes_and_live_delay_buffer_grad(kind: 
 
     critic = N.PrivCritic(heads=2, d=64, layers=1, nheads=4)
     st = hflash.reset(b)
-    # Run 3 differentiable steps with a leaf action tensor so `st.buf` (`delay_buffer`), `yt`, `mx` are live
-    a0 = torch.full((b.n, b.nmv), 0.1, dtype=b.dtype, requires_grad=True)
+    a0 = torch.full((b.n, b.nmv), 0.1, dtype=b.dtype)
     for k in range(3):
         st, _ = hflash.step(b, st, a0 if k == 0 else torch.zeros_like(a0), k)
 
-    # Confirm delay_buffer itself receives live gradient from PrivCritic(physics_state_to_priv_features(...))
-    st.buf.retain_grad()
     feats = physics_state_to_priv_features(b, st, 3)
     cv_f, mv_f, edge_f, cm, mm, g = feats
 
@@ -120,24 +116,22 @@ def test_physics_state_to_priv_features_shapes_and_live_delay_buffer_grad(kind: 
     assert cm.shape == (b.n, b.ncv)
     assert mm.shape == (b.n, b.nmv)
     assert g.shape == (b.n, N.PRIV_G)
-    assert all(torch.isfinite(x).all() for x in feats)
+    assert all(torch.isfinite(x).all() and not x.requires_grad for x in feats)
 
     v_out = critic(*feats)
     assert v_out.shape == (b.n, 2) and torch.isfinite(v_out).all()
     v_out.sum().backward()
-
-    assert st.buf.grad is not None and torch.isfinite(st.buf.grad).all()
-    assert float(st.buf.grad.abs().sum()) > 0.0, f"{kind}: PrivCritic lost live autograd through delay_buffer!"
-    assert a0.grad is not None and torch.isfinite(a0.grad).all()
-    assert float(a0.grad.abs().sum()) > 0.0, f"{kind}: PrivCritic lost live autograd back to earlier action a0!"
+    c_grads = [p.grad for p in critic.parameters() if p.grad is not None]
+    assert len(c_grads) > 0 and all(torch.isfinite(x).all() for x in c_grads)
+    assert sum(float(x.abs().sum()) for x in c_grads) > 0.0
 
 
 # ==============================================================================
-# 3. Real `AIO` and `SeqAIO` + `PrivCritic` forward & truncated-BPTT on linear, qtank, fccu
+# 3. Real `AIO` and `SeqAIO` + `PrivCritic` black-box rollout & chunk update on linear, qtank, fccu
 # ==============================================================================
 @pytest.mark.parametrize("net_kind", ["aio", "seqaio"])
 @pytest.mark.parametrize("batch_kind", ["linear", "qtank", "fccu"])
-def test_real_networks_and_priv_critic_truncated_bptt_gradient_flow(net_kind: str, batch_kind: str):
+def test_real_networks_and_priv_critic_no_grad_rollout_and_update(net_kind: str, batch_kind: str):
     torch.manual_seed(42)
     if batch_kind == "linear":
         b = hflash.build(2, seed=404, dims="12x5", family="standard_v2", permute_slots=True)
@@ -155,41 +149,33 @@ def test_real_networks_and_priv_critic_truncated_bptt_gradient_flow(net_kind: st
     st = hflash.reset(b)
     h = None
     prev = torch.zeros(b.n, b.nmv, dtype=torch.float32)
-    gcfg = hflash.GradConfig(mv_ste="anti_windup", stop_ste=True)
 
-    # Truncated BPTT: 2 chunks of 3 steps each, cutting sim + recurrent state between chunks
-    for chunk in range(2):
-        net.zero_grad(set_to_none=True)
-        critic.zero_grad(set_to_none=True)
-        st = hflash.detach_state(st)
-        if h is not None:
-            h = h.detach()
-        prev = prev.detach()
+    # Collect black-box rollout (pure no_grad inside hflash.step) and verify actor + critic updates
+    net.zero_grad(set_to_none=True)
+    critic.zero_grad(set_to_none=True)
+    act_loss = torch.zeros((), dtype=torch.float32)
+    for k in range(4):
+        obs = hflash.observe(b, st, k, units="normalized")
+        pkt = obs_to_aio_packet(obs, units="normalized")
+        o, s = canonical(pkt)
+        mean, _, mask, _, h = net.steps(o[:, None], prev[:, None], h)
+        a_can = torch.tanh(mean[:, 0]) * mask[:, 0]
+        prev = a_can.detach()
+        st, out = hflash.step(b, st, a_can.detach() * s, k)
+        assert torch.isfinite(out.loss).all() and not out.loss.requires_grad
+        # Use non-zero target (like DAgger imitation) since SeqAIO action head is zero-initialized
+        act_loss = act_loss + (a_can - 0.1 * mask[:, 0]).square().mean()
 
-        loss_total = torch.zeros((), dtype=torch.float32)
-        for step_i in range(3):
-            k = chunk * 3 + step_i
-            obs = hflash.observe(b, st, k, units="normalized")
-            pkt = obs_to_aio_packet(obs, units="normalized")
-            o, s = canonical(pkt)
-            mean, _, mask, _, h = net.steps(o[:, None], prev[:, None], h)
-            a_can = torch.tanh(mean[:, 0]) * mask[:, 0]
-            prev = a_can
-            a_plant = a_can * s
-            st, out = hflash.step(b, st, a_plant, k, grad_cfg=gcfg)
-            loss_total = loss_total + out.loss.mean()
+    priv_feats = physics_state_to_priv_features(b, st, 4)
+    v_term = critic(*priv_feats).mean()
+    (act_loss + 0.1 * v_term).backward()
 
-        # Bootstrap terminal state through PrivCritic on live PhysicsState
-        priv_feats = physics_state_to_priv_features(b, st, (chunk + 1) * 3)
-        v_term = critic(*priv_feats).mean()
-        (loss_total + 0.1 * v_term).backward()
-
-        net_grads = [p.grad for p in net.parameters() if p.grad is not None]
-        crit_grads = [p.grad for p in critic.parameters() if p.grad is not None]
-        assert len(net_grads) > 0 and all(torch.isfinite(g).all() for g in net_grads)
-        assert sum(float(g.abs().sum()) for g in net_grads) > 0.0, f"{net_kind}/{batch_kind}: zero actor grad"
-        assert len(crit_grads) > 0 and all(torch.isfinite(g).all() for g in crit_grads)
-        assert sum(float(g.abs().sum()) for g in crit_grads) > 0.0, f"{net_kind}/{batch_kind}: zero critic grad"
+    net_grads = [p.grad for p in net.parameters() if p.grad is not None]
+    crit_grads = [p.grad for p in critic.parameters() if p.grad is not None]
+    assert len(net_grads) > 0 and all(torch.isfinite(g).all() for g in net_grads)
+    assert sum(float(g.abs().sum()) for g in net_grads) > 0.0, f"{net_kind}/{batch_kind}: zero actor grad"
+    assert len(crit_grads) > 0 and all(torch.isfinite(g).all() for g in crit_grads)
+    assert sum(float(g.abs().sum()) for g in crit_grads) > 0.0, f"{net_kind}/{batch_kind}: zero critic grad"
 
 
 # ==============================================================================

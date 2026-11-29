@@ -361,7 +361,6 @@ def freeze_pack(
                     "table_sha1": _table_fingerprint(g.m.plants),
                     "more": int(g.m.more),
                     "guard_mode": str(g.m.guard_mode),
-                    "exact_jac_grad": bool(g.m.exact_jac_grad),
                 }
             )
             arr[f"{gp}/pid"] = g.m.pid.detach().cpu().numpy()
@@ -509,7 +508,6 @@ def thaw_pack(
                     pace=pace,
                     more=int(md["more"]),
                     guard_mode=str(md["guard_mode"]),
-                    exact_jac_grad=bool(md["exact_jac_grad"]),
                 )
                 idx_t = torch.from_numpy(z[f"{gp}/idx"]).to(dev)
                 mech_groups.append(

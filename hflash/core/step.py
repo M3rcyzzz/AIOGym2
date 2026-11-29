@@ -1,16 +1,17 @@
-"""Public functional stepping API for hflash (`reset`, `resume`, `observe`, `step`, `step_pure`, `detach_state`)."""
+"""Public functional stepping API for hflash (`reset`, `resume`, `observe`, `step`, `step_pure`)."""
 from __future__ import annotations
 
-from typing import Literal, Optional
+from typing import Literal
 
 import torch
 
 from hflash.core.linear_kernel import compute_phi, compute_y_true, step_linear
 from hflash.core.rng import step_noise_stateless
-from hflash.core.types import GradConfig, ProcessBatch, SimState, StepOut
+from hflash.core.types import ProcessBatch, SimState, StepOut
 from hflash.protocol.obs import Obs, build_obs, unpermute_action
 
 
+@torch.no_grad()
 def reset(batch: ProcessBatch, *, calm: bool = False) -> SimState:
     """Create initial `SimState` at decision 0 using stateless PRNG (strictly reproducible)."""
     ncv, nmv, nd, nq, ndq, nu = batch.dims
@@ -81,17 +82,13 @@ def reset(batch: ProcessBatch, *, calm: bool = False) -> SimState:
     )
 
 
-def detach_state(state: SimState, mask: Optional[torch.Tensor] = None) -> SimState:
-    """Truncated-BPTT graph cut across the entire batch (`mask=None`) or selected episodes (`mask`: (B,) bool)."""
-    return state.detach(mask=mask)
-
-
+@torch.no_grad()
 def resume(batch: ProcessBatch, state: SimState, *, calm: bool = False) -> SimState:
     """Carry a previous window's ending state into a continuation `ProcessBatch`.
 
-    Detaches gradients and cleanly resets any episode that previously failed or tripped.
+    Cleanly resets any episode that previously failed or tripped.
     """
-    st = detach_state(state)
+    st = state.clone()
     f = st.fail | st.tripped
     if bool(f.any()):
         rest = reset(batch, calm=calm)
@@ -152,6 +149,7 @@ def _apply_phys_map_to_obs(obs: Obs, batch: ProcessBatch) -> Obs:
     return out  # type: ignore[return-value]
 
 
+@torch.no_grad()
 def observe(
     batch: ProcessBatch,
     state: SimState,
@@ -207,17 +205,18 @@ def observe(
     return obs
 
 
+@torch.no_grad()
 def step(
     batch: ProcessBatch,
     state: SimState,
     action: torch.Tensor,
     k: int,
-    grad_cfg: GradConfig = GradConfig(),
+    guard_mode: Literal["adaptive", "static_guarded", "fixed"] = "adaptive",
     calm: bool = False,
     *,
     unpermute: bool = True,
 ) -> tuple[SimState, StepOut]:
-    """Advance one differentiable decision step `k -> k+1`.
+    """Advance one decision step `k -> k+1` under `torch.no_grad()`.
 
     Args:
         batch: ProcessBatch of B episodes.
@@ -225,7 +224,7 @@ def step(
         action: (B, nmv) move commands in [-1, 1] of slew limit (in public permuted order if
                 `batch.mv_perm` is set and `unpermute=True`).
         k: current decision index.
-        grad_cfg: GradConfig controlling STE modes, exact Jacobian grads, and guard mode.
+        guard_mode: mechanistic ROS2 accuracy guard mode ('adaptive' | 'static_guarded' | 'fixed').
         calm: if True, zeroes stochastic step noise (deterministic scheduled events & FaultSpec remain active).
         unpermute: if True (default) and `batch.mv_perm` is set, maps `action` back to canonical plant order.
     """
@@ -240,15 +239,16 @@ def step(
             u[:, 4 * batch.ncv : 5 * batch.ncv] = u_st[:, 4 * batch.ncv : 5 * batch.ncv]
     else:
         z, u = step_noise_stateless(batch.seed, k, batch.n, batch.nnorm, batch.nuni, device=batch.device, dtype=batch.dtype)
-    return step_linear(batch, state, a_in, k, z_norm=z, u_uni=u, grad_cfg=grad_cfg)
+    return step_linear(batch, state, a_in, k, z_norm=z, u_uni=u, guard_mode=guard_mode)
 
 
+@torch.no_grad()
 def step_pure(
     batch: ProcessBatch,
     state: SimState,
     action: torch.Tensor,
     k: int,
-    grad_cfg: GradConfig = GradConfig(),
+    guard_mode: Literal["adaptive", "static_guarded", "fixed"] = "adaptive",
     calm: bool = False,
     *,
     unpermute: bool = True,
@@ -259,4 +259,4 @@ def step_pure(
     calls at identical `(batch, state, k)` with different counterfactual actions share exact noise
     and leave `state` and `batch` untouched.
     """
-    return step(batch, state, action, k, grad_cfg=grad_cfg, calm=calm, unpermute=unpermute)
+    return step(batch, state, action, k, guard_mode=guard_mode, calm=calm, unpermute=unpermute)

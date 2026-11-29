@@ -1,4 +1,4 @@
-"""Next-generation GPU-batched differentiable process prior, curriculum mixtures, and 7D validation slices.
+"""Next-generation GPU-batched process control prior, curriculum mixtures, and 7D validation slices.
 
 Implements the complete 8-family prior architecture for hflash:
   0. standard_v2          — conserving STOCK chains + DOF-closed integrable zone CVs + band/span decoupling + slot permutation
@@ -3787,7 +3787,7 @@ def build(
     shape: Optional[dict[str, Any]] = None,
     family_opts: Optional[dict[str, Any]] = None,
 ) -> ProcessBatch:
-    """Build a verified GPU-batched differentiable `ProcessBatch` from any family or curriculum mixture.
+    """Build a verified GPU-batched `ProcessBatch` from any family or curriculum mixture.
 
     Args:
         n: batch size (number of independent episodes).
@@ -3797,7 +3797,7 @@ def build(
         mixture: name in `MIXTURES` (`'core_anchor'`, `'full_curriculum'`, `'hard_frontier'`, `'stress_ftc'`, `'nodiff_curriculum'`)
                  or custom `{family_name: weight}` dict.
         device: target execution device.
-        dtype: float32 (default) or float64 (for `gradcheck`).
+        dtype: float32 (default) or float64 (for high-precision validation).
         permute_slots: shuffle all CV and MV slots at the public interface (default True).
         blind: mask measured disturbance rows from public obs.
         faults: probability in [0, 1] of attaching declarative `FaultSpec` on non-`multi_fault_stress` episodes.

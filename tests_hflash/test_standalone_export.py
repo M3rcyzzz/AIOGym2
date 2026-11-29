@@ -35,7 +35,7 @@ def test_standalone_export_wheel_and_isolated_conform(tmp_path: pathlib.Path):
         "hflash/engine/nominal.json",
         "tests_hflash/test_end_to_end_suites.py",
         "examples/hflash/01_single_plant.py",
-        "examples/hflash/02_diff_pytorch_train.py",
+        "examples/hflash/02_blackbox_rl_rollout.py",
         "examples/hflash/03_vec_env_curriculum.py",
         "examples/hflash/04_aiogym_bench_eval.py",
         "docs/hflash.md",
@@ -132,7 +132,7 @@ def test_standalone_export_wheel_and_isolated_conform(tmp_path: pathlib.Path):
     "script_name",
     [
         "01_single_plant.py",
-        "02_diff_pytorch_train.py",
+        "02_blackbox_rl_rollout.py",
         "03_vec_env_curriculum.py",
         "04_aiogym_bench_eval.py",
     ],

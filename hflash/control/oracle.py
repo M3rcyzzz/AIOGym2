@@ -4,9 +4,9 @@ Provides:
   - `ExactLinearNow`: strictly causal privileged DMC using the exact current local linearization
     (linear & mechanistic) and true current internal state, with zero future-event/noise foresight.
   - `OracleNMPC`: strictly causal receding-horizon nonlinear MPC warm-started from `ExactLinearNow`
-    and the shifted previous plan, running K >= 3 trust-region / L-BFGS-scaled shooting steps
-    through `step_pure(batch.freeze_at(k), state.clone(), ..., calm=True)` on the exact Huber
-    control loss with disturbance-variance safety backoff.
+    and the shifted previous plan, running K >= 3 pure `torch.no_grad()` Real-Time Iteration
+    Huber-IRLS Gauss-Newton SQP shooting steps through `step_pure(batch.freeze_at(k), ..., calm=True)`
+    on the exact Huber control loss with disturbance-variance safety backoff.
   - `compute_frozen_oracle_anchor`: computes per-unit `min(OracleNMPC, ExactLinearNow)` once at
     benchmark release time and writes the permanently frozen `refs.json` anchor.
 """
@@ -14,14 +14,14 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
-from typing import Any, Optional, Sequence
+from typing import Any, Literal, Optional, Sequence
 
 import torch
 
 from hflash.control.dmc import DMCSolver, StepResponseModel, effective_horizon, step_responses
 from hflash.core.linear_kernel import HUBER, huber
 from hflash.core.step import step_pure
-from hflash.core.types import HORIZON, L_FAIL, GradConfig, ProcessBatch, SimState
+from hflash.core.types import HORIZON, L_FAIL, ProcessBatch, SimState
 from hflash.protocol.obs import Obs, permute_action
 
 
@@ -119,10 +119,9 @@ class ExactLinearNow:
         """Roll out frozen causal plant with zero MV moves and zero future noise to get exact free response."""
         st = state.clone()
         zero_a = torch.zeros(fz.n, fz.nmv, dtype=fz.dtype, device=fz.device)
-        gcfg = GradConfig(mv_ste="none", stop_ste=False, guard_mode="static_guarded")
         ys = []
         for j in range(horizon):
-            st, _ = step_pure(fz, st, zero_a, k + j, grad_cfg=gcfg, calm=True, unpermute=False)
+            st, _ = step_pure(fz, st, zero_a, k + j, guard_mode="static_guarded", calm=True, unpermute=False)
             ys.append(st.yt)
         return torch.stack(ys, dim=1)  # (B, H, ncv)
 
@@ -185,16 +184,48 @@ class ExactLinearNow:
         return a_can
 
 
+def _sqp_knots(horizon: int) -> list[int]:
+    """Select compact move-blocking knot indices in `[0, horizon)` for Gauss-Newton SQP."""
+    h = int(horizon)
+    if h <= 6:
+        return list(range(h))
+    base = [0, 1, 2, 3, 5, 8, 12, 16, 22, 30]
+    return [t for t in base if t < h]
+
+
+def _build_knot_jacobian(S_can: torch.Tensor, horizon: int, knots: list[int], mvm: torch.Tensor) -> torch.Tensor:
+    """Build `(B, H*ncv, M*nmv)` step-response Jacobian mapping knot increments to outputs `0..H-1`."""
+    B, L1, ncv, nmv = S_can.shape
+    M = len(knots)
+    A = torch.zeros(B, horizon, ncv, M, nmv, dtype=torch.float64, device=S_can.device)
+    S64 = S_can.to(torch.float64) * mvm[:, None, None, :].to(torch.float64)
+    for mi, tm in enumerate(knots):
+        for j in range(tm, horizon):
+            lag = min(j - tm + 1, L1 - 1)
+            A[:, j, :, mi, :] = S64[:, lag, :, :]
+    return A.reshape(B, horizon * ncv, M * nmv)
+
+
+def _expand_knot_increments(dtheta: torch.Tensor, horizon: int, knots: list[int]) -> torch.Tensor:
+    """Map knot increments `(B, M, nmv)` to cumulative MV trajectory perturbation `(H, B, nmv)`."""
+    B, M, nmv = dtheta.shape
+    dU = torch.zeros(horizon, B, nmv, dtype=dtheta.dtype, device=dtheta.device)
+    for mi, tm in enumerate(knots):
+        dU[tm:] = dU[tm:] + dtheta[:, mi, :][None, :, :]
+    return dU
+
+
 class OracleNMPC:
     """Strictly causal Nonlinear MPC 100-point anchor (`PrivilegedController`).
 
-    At each replanning step:
+    Runs 100% under `torch.no_grad()` (zero PyTorch autograd). At each replanning step:
       1. Freezes the causal plant via `fz = batch.freeze_at(k)` (zero future events, zero future noise).
-      2. Generates warm-start candidates from the shifted previous plan and `ExactLinearNow` (scaled).
+      2. Generates warm-start candidates from Hold, shifted previous plan, and scaled `ExactLinearNow`.
       3. Evaluates candidates on exact Huber control loss (with disturbance-variance zone safety margin)
          using `step_pure(fz, state.clone(), ..., calm=True)`.
-      4. Runs `iters >= 3` trust-region / L-BFGS-preconditioned shooting optimization steps through
-         `step_pure`, accepting strictly improving updates per episode.
+      4. Runs `iters >= 3` Real-Time Iteration Huber-IRLS Gauss-Newton SQP steps (relinearizing along
+         the nonlinear trajectory for mechanistic/nonlinear plants) with trust-region acceptance on
+         the true nonlinear forward rollout.
     """
 
     PRIVILEGED: bool = True
@@ -248,6 +279,7 @@ class OracleNMPC:
         if self._eta is None or self._eta.shape[0] != batch.n:
             self._eta = torch.full((batch.n,), self.init_trust_step, dtype=batch.dtype, device=batch.device)
 
+    @torch.no_grad()
     def _rollout_huber_cost(
         self,
         fz: ProcessBatch,
@@ -255,77 +287,99 @@ class OracleNMPC:
         k0: int,
         U: torch.Tensor,
         *,
-        grad_cfg: GradConfig,
-    ) -> torch.Tensor:
-        """Exact Huber control objective along planned canonical MV positions `U (H, B, nmv)`."""
+        guard_mode: Literal["adaptive", "static_guarded", "fixed"] = "static_guarded",
+        return_sqp: bool = False,
+    ) -> Any:
+        """Exact nonlinear Huber control objective along planned canonical MV positions `U (H, B, nmv)`."""
         assert self._w is not None and self._backoff is not None
         c = fz.c
+        H, B, nmv = U.shape
+        ncv = fz.ncv
         slew = c["slew"].clamp_min(1e-12)
         mvm = c["mvm"]
-        st = state0.clone()
-        total = torch.zeros(fz.n, dtype=U.dtype, device=U.device)
-        backoff_phys = self._backoff * c["bandf"]
-        n_row = (c["trk"] + c["zon"]).sum(dim=-1).clamp_min(1.0)
+        band = c["bandf"].clamp_min(1e-12)
+        trk = c["trk"]
+        zon = c["zon"]
+        rst = c["rst"] > 0
+        has_zon = bool((zon > 0).any())
+        t0 = fz.task(torch.zeros(B, dtype=torch.long, device=fz.device))
+        cvw = t0["cvw"]
 
-        for j in range(U.shape[0]):
-            a = ((U[j] - st.u) / slew).clamp(-1.0, 1.0) * mvm
-            st, out = step_pure(fz, st, a, k0 + j, grad_cfg=grad_cfg, calm=True, unpermute=False)
-            # Exact Huber control loss + smooth disturbance-variance safety margin inside zone limits
+        st = state0.clone()
+        total = torch.zeros(B, dtype=U.dtype, device=U.device)
+        backoff_phys = self._backoff * band
+        n_row = (trk + zon).sum(dim=-1).clamp_min(1.0)
+
+        if return_sqp:
+            g_y = torch.zeros(B, H, ncv, dtype=torch.float64, device=U.device)
+            h_y = torch.zeros(B, H, ncv, dtype=torch.float64, device=U.device)
+            u_seq = torch.zeros(H, B, nmv, dtype=torch.float64, device=U.device)
+            st_mid: Optional[SimState] = None
+            j_mid = min(4, max(0, H // 3))
+
+        for j in range(H):
+            u_prev = st.u
+            a = ((U[j] - u_prev) / slew).clamp(-1.0, 1.0) * mvm
+            st, out = step_pure(fz, st, a, k0 + j, guard_mode=guard_mode, calm=True, unpermute=False)
             step_l = out.loss
-            if bool((c["zon"] > 0).any()):
+            if has_zon:
                 zlo_safe = out.zlo + backoff_phys
                 zhi_safe = out.zhi - backoff_phys
                 mid = 0.5 * (out.zlo + out.zhi)
                 zlo_safe = torch.minimum(zlo_safe, mid)
                 zhi_safe = torch.maximum(zhi_safe, mid)
-                v_margin = (
-                    ((zlo_safe - st.yt).clamp_min(0.0) + (st.yt - zhi_safe).clamp_min(0.0))
-                    / c["bandf"].clamp_min(1e-12)
-                    * c["zon"]
-                )
-                step_l = step_l + 2.0 * huber(v_margin, HUBER).sum(dim=-1) / n_row
-            # Penalize safety interlock trips identically to L_FAIL
-            step_l = torch.where(out.fail | out.trip | st.tripped, torch.full_like(step_l, L_FAIL), step_l)
-            total = total + self._w[j] * step_l
+                v_lo_s = ((zlo_safe - st.yt).clamp_min(0.0) / band) * zon
+                v_hi_s = ((st.yt - zhi_safe).clamp_min(0.0) / band) * zon
+                step_l = step_l + 2.0 * huber(v_lo_s + v_hi_s, HUBER).sum(dim=-1) / n_row
+            stopped = out.fail | out.trip | st.tripped
+            step_l = torch.where(stopped, torch.full_like(step_l, L_FAIL), step_l)
+            wj = self._w[j]
+            total = total + wj * step_l
+
+            if return_sqp:
+                u_seq[j] = st.u.to(torch.float64)
+                if j == j_mid:
+                    st_mid = st.clone()
+                inv_b = (1.0 / band).to(torch.float64)
+                inv_b2 = inv_b * inv_b
+                alive = (~stopped).to(torch.float64)[:, None]
+                # 1. Exact Huber IRLS gradient & secant curvature for tracking rows
+                huber_d = (HUBER + torch.where(rst, torch.zeros_like(out.alo), torch.maximum(-out.alo, out.ahi))).to(torch.float64)
+                erc = out.erc.to(torch.float64)
+                wt = (float(wj.item()) * (cvw / n_row[:, None]) * trk).to(torch.float64) * alive
+                gy = wt * (2.0 * erc.clamp(-huber_d, huber_d)) * inv_b
+                hy = wt * (2.0 * huber_d / erc.abs().clamp_min(huber_d)) * inv_b2
+
+                # 2. Exact Huber IRLS for hard zone (weight 10.0) + backoff safety margin (weight 2.0)
+                if has_zon:
+                    wz = (float(wj.item()) * 10.0 / n_row[:, None] * zon).to(torch.float64) * alive
+                    v_lo = (((out.zlo - st.yt).clamp_min(0.0)) / band * zon).to(torch.float64)
+                    v_hi = (((st.yt - out.zhi).clamp_min(0.0)) / band * zon).to(torch.float64)
+                    m_lo = (v_lo > 0.0).to(torch.float64)
+                    m_hi = (v_hi > 0.0).to(torch.float64)
+                    gy = gy - m_lo * wz * (2.0 * v_lo.clamp_max(HUBER)) * inv_b
+                    hy = hy + m_lo * wz * (2.0 * HUBER / v_lo.clamp_min(HUBER)) * inv_b2
+                    gy = gy + m_hi * wz * (2.0 * v_hi.clamp_max(HUBER)) * inv_b
+                    hy = hy + m_hi * wz * (2.0 * HUBER / v_hi.clamp_min(HUBER)) * inv_b2
+
+                    ws = (float(wj.item()) * 2.0 / n_row[:, None] * zon).to(torch.float64) * alive
+                    vls = v_lo_s.to(torch.float64)
+                    vhs = v_hi_s.to(torch.float64)
+                    mls = (vls > 0.0).to(torch.float64)
+                    mhs = (vhs > 0.0).to(torch.float64)
+                    gy = gy - mls * ws * (2.0 * vls.clamp_max(HUBER)) * inv_b
+                    hy = hy + mls * ws * (2.0 * HUBER / vls.clamp_min(HUBER)) * inv_b2
+                    gy = gy + mhs * ws * (2.0 * vhs.clamp_max(HUBER)) * inv_b
+                    hy = hy + mhs * ws * (2.0 * HUBER / vhs.clamp_min(HUBER)) * inv_b2
+
+                g_y[:, j, :] = gy
+                h_y[:, j, :] = hy
+
+        if return_sqp:
+            return total, g_y, h_y, u_seq, (st_mid if st_mid is not None else st)
         return total
 
-    def _lbfgs_direction(
-        self,
-        g: torch.Tensor,
-        s_hist: list[torch.Tensor],
-        y_hist: list[torch.Tensor],
-    ) -> torch.Tensor:
-        """Batched per-episode L-BFGS two-loop recursion returning descent direction `d` (H, B, nmv)."""
-        q = g.clone()
-        m = len(s_hist)
-        alphas: list[torch.Tensor] = []
-        rhos: list[torch.Tensor] = []
-        for s_k, y_k in zip(reversed(s_hist), reversed(y_hist)):
-            sy = (s_k * y_k).sum(dim=(0, 2))  # (B,)
-            valid = sy > 1e-12
-            rho = torch.where(valid, 1.0 / sy.clamp_min(1e-12), torch.zeros_like(sy))
-            alpha = rho * (s_k * q).sum(dim=(0, 2))
-            q = q - alpha[None, :, None] * y_k
-            alphas.append(alpha)
-            rhos.append(rho)
-
-        if m > 0:
-            s_last, y_last = s_hist[-1], y_hist[-1]
-            sy = (s_last * y_last).sum(dim=(0, 2))
-            yy = (y_last * y_last).sum(dim=(0, 2))
-            gamma = torch.where((sy > 1e-12) & (yy > 1e-12), sy / yy.clamp_min(1e-12), torch.ones_like(sy)).clamp(0.05, 20.0)
-            r = gamma[None, :, None] * q
-        else:
-            r = q
-
-        for s_k, y_k, alpha, rho in zip(s_hist, y_hist, reversed(alphas), reversed(rhos)):
-            beta = rho * (y_k * r).sum(dim=(0, 2))
-            r = r + (alpha - beta)[None, :, None] * s_k
-
-        # Guarantee descent direction (fallback to gradient where curvature isn't positive)
-        dot = (r * g).sum(dim=(0, 2))
-        return torch.where((dot > 0.0)[None, :, None], r, g)
-
+    @torch.no_grad()
     def _optimize_plan(
         self,
         fz: ProcessBatch,
@@ -336,48 +390,98 @@ class OracleNMPC:
         uhi: torch.Tensor,
         slew: torch.Tensor,
     ) -> torch.Tensor:
-        """Run K >= 3 trust-region + L-BFGS shooting steps on exact Huber loss."""
-        assert self._eta is not None
-        gcfg = GradConfig(mv_ste="anti_windup", stop_ste=True, exact_jac_grad=False, guard_mode="static_guarded")
+        """Run K >= 3 pure `torch.no_grad()` Huber-IRLS Gauss-Newton SQP steps on exact Huber loss."""
+        assert self._eta is not None and self._w is not None
+        H, B, nmv = U0.shape
         mvm = fz.c["mvm"]
+        knots = _sqp_knots(H)
+        M = len(knots)
+        n_var = M * nmv
+        eye_v = torch.eye(n_var, dtype=torch.float64, device=U0.device)[None]
+        slew64 = slew.to(torch.float64).clamp_min(1e-12)
+        inv_slew2 = (1.0 / (slew64 * slew64)) * mvm.to(torch.float64)
+        inv_slew2_k = inv_slew2[:, None, :].expand(B, M, nmv).reshape(B, n_var)
+        mvm_k = mvm[:, None, :].expand(B, M, nmv).reshape(B, n_var).to(torch.float64)
+        n_row = (fz.c["trk"] + fz.c["zon"]).sum(dim=-1).clamp_min(1.0).to(torch.float64)
+        is_nl = bool(
+            len(fz.mech_groups) > 0
+            or (fz.c["warp"] > 0).any()
+            or ("curve_kind" in fz.c and (fz.c["curve_kind"] > 0).any())
+        )
 
-        def eval_and_grad(V: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-            V_var = V.detach().clone().requires_grad_(True)
-            J = self._rollout_huber_cost(fz, state0, k0, V_var, grad_cfg=gcfg)
-            (g,) = torch.autograd.grad(J.sum(), V_var)
-            return J.detach(), (g.detach().nan_to_num(0.0, 0.0, 0.0) * mvm[None, :, :])
+        # Reuse cached local linearization from ExactLinearNow if matching horizon, else compute at state0
+        sr = step_responses(fz, seg=0, k=0, horizon=H, state=state0, apply_public_perm=False)
+        A = _build_knot_jacobian(sr.S, H, knots, mvm)
 
-        U = U0.detach().clone()
-        s_hist: list[torch.Tensor] = []
-        y_hist: list[torch.Tensor] = []
+        U = U0.clone()
+        J, g_y, h_y, u_seq, st_mid = self._rollout_huber_cost(fz, state0, k0, U, return_sqp=True)
+        u_init64 = state0.u.to(torch.float64)
 
-        with torch.enable_grad():
-            J, g = eval_and_grad(U)
-            for _ in range(self.iters):
-                d_raw = self._lbfgs_direction(g, s_hist, y_hist)
-                # Normalize per-episode step magnitude in slew units inside trust region radius `eta`
-                d_slew = d_raw / slew[None, :, :].clamp_min(1e-12)
-                max_d = d_slew.abs().amax(dim=(0, 2)).clamp_min(1e-12)
-                step_vec = (d_slew / max_d[None, :, None]) * (self._eta[None, :, None] * slew[None, :, :])
-                U_cand = torch.minimum(torch.maximum(U - step_vec, ulo[None, :, :]), uhi[None, :, :])
-                J_cand, g_cand = eval_and_grad(U_cand)
+        for it in range(self.iters):
+            if it == 1 and is_nl:
+                sr_mid = step_responses(fz, seg=0, k=0, horizon=H, state=st_mid, apply_public_perm=False)
+                A = _build_knot_jacobian(sr_mid.S, H, knots, mvm)
 
-                ok = (J_cand < J - 1e-10) & torch.isfinite(J_cand)
-                if bool(ok.any()):
-                    s_k = torch.where(ok[None, :, None], U_cand - U, torch.zeros_like(U))
-                    y_k = torch.where(ok[None, :, None], g_cand - g, torch.zeros_like(g))
-                    s_hist.append(s_k)
-                    y_hist.append(y_k)
-                    if len(s_hist) > self.lbfgs_history:
-                        s_hist.pop(0)
-                        y_hist.pop(0)
+            gy_flat = g_y.reshape(B, -1)
+            hy_flat = h_y.reshape(B, -1)
+            At = A.transpose(1, 2)
+            H_gn = At @ (hy_flat[:, :, None] * A)
+            g_gn = (At @ gy_flat.unsqueeze(-1)).squeeze(-1)
 
-                U = torch.where(ok[None, :, None], U_cand, U)
-                J = torch.where(ok, J_cand, J)
-                g = torch.where(ok[None, :, None], g_cand, g)
-                self._eta = torch.where(ok, self._eta * 1.4, self._eta * 0.5).clamp(0.05, 4.0)
+            # Move-suppression penalty gradient & curvature at knots
+            du_k = torch.zeros(B, M, nmv, dtype=torch.float64, device=U.device)
+            for mi, tm in enumerate(knots):
+                u_prev_m = u_init64 if tm == 0 else u_seq[tm - 1]
+                du_k[:, mi, :] = u_seq[tm] - u_prev_m
+            w_mv = (0.002 / n_row)[:, None] * inv_slew2_k
+            g_gn = g_gn + w_mv * du_k.reshape(B, n_var)
+            # Levenberg-Marquardt damping inversely scaled by per-episode trust region eta
+            lam_lm = (0.15 / self._eta.to(torch.float64).clamp_min(0.05))[:, None] * inv_slew2_k.clamp_min(1.0)
+            diag_reg = w_mv + lam_lm + (1.0 - mvm_k)
+            H_sys = H_gn + torch.diag_embed(diag_reg) + 1e-8 * eye_v
 
-        return U.detach()
+            try:
+                step_flat = -torch.linalg.solve(H_sys, g_gn.unsqueeze(-1)).squeeze(-1)
+            except RuntimeError:
+                step_flat = -g_gn / diag_reg.clamp_min(1e-6)
+            step_flat = step_flat.nan_to_num(0.0, 0.0, 0.0) * mvm_k
+            dtheta = step_flat.reshape(B, M, nmv)
+
+            # Trust-region clip in slew units
+            max_step = (self._eta.to(torch.float64) * 1.5)[:, None, None] * slew64[:, None, :]
+            dtheta = torch.minimum(torch.maximum(dtheta, -max_step), max_step)
+            dU_full = _expand_knot_increments(dtheta.to(U.dtype), H, knots)
+
+            # Evaluate full SQP step (alpha=1.0), with damped line-search fallback (alpha=0.35) where needed
+            U_c1 = torch.minimum(torch.maximum(U + dU_full, ulo[None, :, :]), uhi[None, :, :])
+            J_c1, gy1, hy1, useq1, stmid1 = self._rollout_huber_cost(fz, state0, k0, U_c1, return_sqp=True)
+            ok1 = (J_c1 < J - 1e-10) & torch.isfinite(J_c1)
+
+            if bool((~ok1).any()):
+                U_c2 = torch.minimum(torch.maximum(U + 0.35 * dU_full, ulo[None, :, :]), uhi[None, :, :])
+                J_c2, gy2, hy2, useq2, stmid2 = self._rollout_huber_cost(fz, state0, k0, U_c2, return_sqp=True)
+                use2 = (~ok1) & (J_c2 < J - 1e-10) & torch.isfinite(J_c2)
+                ok = ok1 | use2
+                U_pick = torch.where(use2[None, :, None], U_c2, U_c1)
+                J_pick = torch.where(use2, J_c2, J_c1)
+                gy_pick = torch.where(use2[:, None, None], gy2, gy1)
+                hy_pick = torch.where(use2[:, None, None], hy2, hy1)
+                useq_pick = torch.where(use2[None, :, None], useq2, useq1)
+                stmid_pick = stmid2 if bool(use2.all()) else stmid1
+            else:
+                ok = ok1
+                U_pick, J_pick, gy_pick, hy_pick, useq_pick, stmid_pick = U_c1, J_c1, gy1, hy1, useq1, stmid1
+
+            U = torch.where(ok[None, :, None], U_pick, U)
+            J = torch.where(ok, J_pick, J)
+            g_y = torch.where(ok[:, None, None], gy_pick, g_y)
+            h_y = torch.where(ok[:, None, None], hy_pick, h_y)
+            u_seq = torch.where(ok[None, :, None], useq_pick, u_seq)
+            if bool(ok.any()):
+                st_mid = stmid_pick
+            self._eta = torch.where(ok, self._eta * 1.4, self._eta * 0.5).clamp(0.05, 4.0)
+
+        return U
 
     @torch.no_grad()
     def act(self, batch: ProcessBatch, state: SimState, k: int, obs: Obs) -> torch.Tensor:
@@ -405,9 +509,8 @@ class OracleNMPC:
             for g_scale in self.gains:
                 cands.append(torch.minimum(torch.maximum(u0 + g_scale * (U_lin - u0), ulo[None]), uhi[None]))
 
-            gcfg_eval = GradConfig(mv_ste="none", stop_ste=False, guard_mode="static_guarded")
             cand_costs = torch.stack(
-                [self._rollout_huber_cost(fz, state, k, U_c, grad_cfg=gcfg_eval) for U_c in cands],
+                [self._rollout_huber_cost(fz, state, k, U_c, guard_mode="static_guarded") for U_c in cands],
                 dim=0,
             )  # (R, B)
             best_idx = cand_costs.argmin(dim=0)  # (B,)

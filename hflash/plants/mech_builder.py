@@ -1546,7 +1546,6 @@ def freeze_mech(
                     plant_names=pnames,
                     more=int(g.m.more),
                     guard_mode=str(g.m.guard_mode),
-                    exact_jac_grad=bool(g.m.exact_jac_grad),
                 )
             )
             arrays[f"{gpfx}idx"] = g.idx.detach().cpu().numpy()
@@ -1695,7 +1694,6 @@ def thaw_mech(
                     pace=pace_t,
                     more=int(gh["more"]),
                     guard_mode=gh["guard_mode"],
-                    exact_jac_grad=bool(gh["exact_jac_grad"]),
                 )
                 idx_t = _t(z[f"{gpfx}idx"], torch.long)
                 mgs.append(

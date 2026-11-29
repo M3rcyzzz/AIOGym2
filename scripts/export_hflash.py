@@ -28,16 +28,16 @@ _IGNORE_PATTERNS = shutil.ignore_patterns(
 
 STANDALONE_README = """# Hflash (`hflash`)
 
-> **GPU-batched, end-to-end differentiable process control simulator, 38-plant mechanistic suite, and AIOGym-Bench H5 evaluation toolkit.**
+> **GPU-batched process control simulator, 38-plant mechanistic suite, and AIOGym-Bench H5 evaluation toolkit.**
 
-`hflash` 为过程控制算法、强化学习、在线辨识与基于梯度的端到端控制研究提供高速、可微、零作弊的统一仿真与评测平台，完全独立运行，不绑定任何模型结构或训练框架。
+`hflash` 为多变量工业过程控制、强化学习（RL）、在线跟师纠偏（DAgger）、在线辨识与预测控制（MPC）研究提供高速、确定、零作弊的统一仿真与评测平台。底层物理步进全程在纯 `torch.no_grad()` 下高速前向推进（零仿真器计算图开销），完全独立运行，不绑定任何模型结构或训练框架。
 
 ## 核心特性
 
-- **三层即插即用接口**：单装置标准接口 `hflash.make("FCCU-v1")`（物理工程单位）、GPU 批量可微向量环境 `hflash.make_vec("full_curriculum", num_envs=32, grad=True)`（支持截断反向传播 `detach_graph`）、零开销纯函数可微环境 `hflash.DiffEnv`。
+- **两层即插即用接口 + 底层函数内核**：单装置标准接口 `hflash.make("FCCU-v1")`（默认真实物理工程单位）、GPU 批量高速向量环境 `hflash.make_vec("nodiff_curriculum", num_envs=32, tensors=True)`（支持零拷贝 PyTorch 张量与跨窗口连续续跑 `resume_next_window()`），以及零封装开销的纯函数步进内核 `hflash.reset` / `hflash.observe` / `hflash.step` / `hflash.physics_state`。
 - **9 大反温室随机训练场景 + 5 套课程配比**：覆盖守恒液位链、硬边界驻停、强非线性与增益反转、大纯滞后与反向响应、跨工况牌号切换、低负荷变滞后、多谐波周期扰动、多发并发故障、纯大幅不可测阶跃负荷冲击（`step_load_shock`）。
-- **38 族工业机理装置**：24 族 MIT 洁净经典装置（`core_suite`）+ 8 族 MIT 洁净现代工业装置（`modern_suite`）+ 6 族第三方署名工业基准（`contrib_suite`，可用 `include_contrib=False` 一键剔除）。
-- **AIOGym-Bench H5 客观冻结基准**：4 档零泄漏工业参照 + 4 个核心数字 + 1 个防虚高兜底 + 7 项 10 秒自动防作弊门禁（`hflash.conform()` / `python -m hflash.bench check`）。
+- **38 族工业机理装置**：24 族 MIT 洁净经典装置（`core_suite`）+ 8 族 MIT 洁净现代工业装置（`modern_suite`）+ 6 族第三方署名工业基准（`contrib_suite`，可用 `include_contrib=False` 一键剔除），统一由编译期符号雅可比 + L-稳定 ROS2 隐式求解器驱动。
+- **AIOGym-Bench H5 客观冻结基准**：4 档零泄漏工业参照（含纯 `no_grad` RTI-SQP `OracleNMPC`）+ 4 个核心数字 + 1 个防虚高兜底 + 7 项 1 秒级自动防作弊门禁（`hflash.conform()` / `python -m hflash.bench check`）。
 
 ## 快速安装
 
@@ -50,18 +50,21 @@ pip install -e ".[test]"
 
 ```python
 import numpy as np
+import torch
 import hflash
 
-# 1. 单装置交互（默认物理工程单位）
+# 1. 单装置交互（默认真实物理工程单位）
 env = hflash.make("FCCU-v1", units="physical", seed=0)
 obs, info = env.reset()
 obs, reward, terminated, truncated, info = env.step(np.zeros(env.nmv, dtype=np.float32))
 
-# 2. 端到端可微训练（直接穿过物理方程反向传播）
-denv = hflash.DiffEnv.from_prior(16, seed=0, dims="12x5", mixture="full_curriculum")
-res = denv.rollout_window(lambda o: o["cv_value"][:, :denv.nmv] * 0.0, window=16)
+# 2. GPU 批量高速前向采样（纯 torch.no_grad()，零拷贝张量 + 特权状态快照）
+venv = hflash.make_vec("nodiff_curriculum", num_envs=32, seed=0, tensors=True)
+obs_b, _ = venv.reset()
+obs_b, rew_b, term_b, trunc_b, info_b = venv.step(torch.zeros(32, venv.nmv))
+priv = venv.physics_state()  # 仅限训练期非对称价值网络使用
 
-# 3. 7 项防作弊自检（< 10 秒）
+# 3. 7 项防作弊自检（< 1 秒）
 gates = hflash.conform()
 assert all(g.passed for g in gates)
 ```
@@ -78,7 +81,7 @@ python -m hflash.bench eval --suite synth-12x5 --ctl static_mpc --n 8 --windows 
 
 - 完整使用手册与 38 族装置清单：[docs/hflash.md](docs/hflash.md)
 - AIOGym-Bench H5 评测标准说明：[docs/aiogym-bench.md](docs/aiogym-bench.md)
-- 可运行示例脚本：`examples/hflash/`（01 单装置、02 PyTorch 可微训练、03 多场景课程向量环境、04 基准评测）
+- 可运行示例脚本：`examples/hflash/`（01 单装置、02 黑盒 RL 采样与非对称 Critic、03 多场景课程向量环境、04 基准评测）
 - 文献引用与第三方许可说明：[CITATIONS.bib](CITATIONS.bib)、[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
 
 ## 许可证
