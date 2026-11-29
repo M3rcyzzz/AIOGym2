@@ -33,7 +33,11 @@ def test_standalone_export_wheel_and_isolated_conform(tmp_path: pathlib.Path):
         "hflash/__init__.py",
         "hflash/engine/props.json",
         "hflash/engine/nominal.json",
+        "hflash/studio/server.py",
+        "hflash/studio/static/index.html",
+        "studio/package.json",
         "tests_hflash/test_end_to_end_suites.py",
+        "tests_hflash/test_studio.py",
         "examples/hflash/01_single_plant.py",
         "examples/hflash/02_blackbox_rl_rollout.py",
         "examples/hflash/03_vec_env_curriculum.py",
@@ -72,6 +76,9 @@ def test_standalone_export_wheel_and_isolated_conform(tmp_path: pathlib.Path):
     assert "hflash/__init__.py" in names
     assert "hflash/engine/props.json" in names
     assert "hflash/engine/nominal.json" in names
+    assert "hflash/studio/static/index.html" in names
+    assert any(n.startswith("hflash/studio/static/assets/") and n.endswith(".js") for n in names)
+    assert any(n.startswith("hflash/studio/static/assets/") and n.endswith(".css") for n in names)
     aio_hits = [n for n in names if any(part == "aio" or part.startswith("aio_") for part in n.split("/"))]
     assert not aio_hits, f"Found unexpected aio files inside standalone wheel: {aio_hits}"
 

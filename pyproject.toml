@@ -27,7 +27,7 @@ include = ["aio*", "hflash*"]
 
 [tool.setuptools.package-data]
 aio = ["sim/*.json", "sim/bench_data/*/*"]
-hflash = ["engine/*.json"]
+hflash = ["engine/*.json", "studio/static/*", "studio/static/assets/*"]
 
 # Keep offline validation reference trajectories out of wheel distributions
 # (top-level data/, including data/bsm1/*, is outside aio* and not packaged).

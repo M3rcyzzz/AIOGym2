@@ -24,6 +24,8 @@ _IGNORE_PATTERNS = shutil.ignore_patterns(
     ".DS_Store",
     "*.egg-info",
     ".pytest_cache",
+    "node_modules",
+    "*.tsbuildinfo",
 )
 
 STANDALONE_README = """# Hflash (`hflash`)
@@ -38,12 +40,23 @@ STANDALONE_README = """# Hflash (`hflash`)
 - **9 大反温室随机训练场景 + 5 套课程配比**：覆盖守恒液位链、硬边界驻停、强非线性与增益反转、大纯滞后与反向响应、跨工况牌号切换、低负荷变滞后、多谐波周期扰动、多发并发故障、纯大幅不可测阶跃负荷冲击（`step_load_shock`）。
 - **38 族工业机理装置**：24 族 MIT 洁净经典装置（`core_suite`）+ 8 族 MIT 洁净现代工业装置（`modern_suite`）+ 6 族第三方署名工业基准（`contrib_suite`，可用 `include_contrib=False` 一键剔除），统一由编译期符号雅可比 + L-稳定 ROS2 隐式求解器驱动。
 - **AIOGym-Bench H5 客观冻结基准**：4 档零泄漏工业参照（含纯 `no_grad` RTI-SQP `OracleNMPC`）+ 4 个核心数字 + 1 个防虚高兜底 + 7 项 1 秒级自动防作弊门禁（`hflash.conform()` / `python -m hflash.bench check`）。
+- **Hflash Studio 跨平台 Web 工作台（macOS / Windows / Linux）**：零额外 Python 依赖、免安装 Node.js，一条命令启动浏览器交互式控制室（38 族装置 ISA-101 流程画面与通用拓扑流、耦合矩阵、`PhysicsState` X-Ray 透视、手操阀门与实时故障注入、同工况控制器对比竞技场、7 项门禁实时体检）。
 
 ## 快速安装
 
 ```bash
 # 先按本机 CUDA / MPS / CPU 环境安装 PyTorch，再安装 hflash：
 pip install -e ".[test]"
+```
+
+## 启动 Hflash Studio（Web 交互界面）
+
+```bash
+python -m hflash.studio
+# 或安装后直接运行控制台命令（自动打开浏览器，支持 macOS / Windows / Linux）：
+hflash-studio --port 7860
+# 无桌面 Linux / SSH 服务器模式：
+python -m hflash.studio --host 0.0.0.0 --port 7860 --no-browser
 ```
 
 ## 10 行上手
@@ -101,6 +114,8 @@ dist/
 *.egg-info/
 .pytest_cache/
 .venv/
+node_modules/
+*.tsbuildinfo
 .DS_Store
 """
 
@@ -267,6 +282,21 @@ def _verify_export_hygiene(export_dir: Path) -> None:
             raise RuntimeError(f"Disallowed monorepo aio path/module reference in {dp}")
 
 
+    # 3. Studio frontend source & pre-built static bundle hygiene
+    static_index = export_dir / "hflash" / "studio" / "static" / "index.html"
+    if not static_index.exists():
+        raise RuntimeError(f"Missing pre-built Studio bundle: {static_index}")
+    studio_src = export_dir / "studio" / "src"
+    if studio_src.exists():
+        for sp in sorted(studio_src.rglob("*")):
+            if sp.is_file() and sp.suffix in (".ts", ".tsx", ".css", ".html"):
+                stxt = sp.read_text(encoding="utf-8")
+                if bad_rx.search(stxt):
+                    raise RuntimeError(f"Disallowed legacy benchmark acronym in {sp}")
+                if doc_aio_rx.search(stxt):
+                    raise RuntimeError(f"Disallowed monorepo aio path/module reference in {sp}")
+
+
 def export_hflash(
     out_dir: Path | str,
     *,
@@ -281,8 +311,10 @@ def export_hflash(
         shutil.rmtree(dest)
     dest.mkdir(parents=True, exist_ok=True)
 
-    # 1. Core package, tests, examples
+    # 1. Core package, Studio frontend source, tests, examples
     shutil.copytree(repo_root / "hflash", dest / "hflash", ignore=_IGNORE_PATTERNS)
+    if (repo_root / "studio").exists():
+        shutil.copytree(repo_root / "studio", dest / "studio", ignore=_IGNORE_PATTERNS)
     shutil.copytree(repo_root / "tests_hflash", dest / "tests_hflash", ignore=_IGNORE_PATTERNS)
     if (repo_root / "examples" / "hflash").exists():
         shutil.copytree(repo_root / "examples" / "hflash", dest / "examples" / "hflash", ignore=_IGNORE_PATTERNS)

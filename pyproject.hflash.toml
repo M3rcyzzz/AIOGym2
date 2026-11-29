@@ -33,6 +33,7 @@ validate = ["scipy", "CoolProp", "thermo"]
 
 [project.scripts]
 hflash-bench = "hflash.bench.cli:main"
+hflash-studio = "hflash.studio.server:main"
 
 [project.urls]
 Homepage = "https://github.com/M3rcyzzz/Hflash"
@@ -42,7 +43,7 @@ Repository = "https://github.com/M3rcyzzz/Hflash"
 include = ["hflash*"]
 
 [tool.setuptools.package-data]
-hflash = ["engine/*.json"]
+hflash = ["engine/*.json", "studio/static/*", "studio/static/assets/*"]
 
 [tool.pytest.ini_options]
 markers = [
