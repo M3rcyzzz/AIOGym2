@@ -73,6 +73,7 @@ FAMILIES: tuple[str, ...] = (
     "turndown",
     "periodic_disturbance",
     "multi_fault_stress",
+    "step_load_shock",
 )
 FAMILY_IDS: dict[str, int] = {name: i for i, name in enumerate(FAMILIES)}
 
@@ -116,6 +117,17 @@ MIXTURES: dict[str, dict[str, float]] = {
         "turndown": 0.12,
         "periodic_disturbance": 0.10,
         "multi_fault_stress": 0.20,
+    },
+    "nodiff_curriculum": {
+        "standard_v2": 0.20,
+        "step_load_shock": 0.18,
+        "boundary_park": 0.12,
+        "strong_nonlinear": 0.10,
+        "long_delay_rhp": 0.14,
+        "grade_transition": 0.08,
+        "turndown": 0.06,
+        "periodic_disturbance": 0.06,
+        "multi_fault_stress": 0.06,
     },
 }
 
@@ -1192,6 +1204,11 @@ def draw_roots(
             nz = torch.where((bp_sub == 0) & (nz < 1) & (room_z >= 1), torch.ones_like(nz), torch.minimum(nz, room_z))
     elif family == "turndown":
         nr = torch.zeros_like(nr)
+    elif family == "step_load_shock":
+        nr = torch.zeros_like(nr)
+        nz = torch.zeros_like(nz)
+        if NQ > 0:
+            nq = torch.maximum(nq, torch.ones_like(nq)).clamp(1, NQ)
 
     T = r.logu(m, lo=T_RANGE[0], hi=T_RANGE[1])
     cls = r.cat(m, (0.40, 0.40, 0.20))
@@ -1225,7 +1242,7 @@ def draw_roots(
         T = r.logu(m, lo=3.0, hi=35.0)
 
     sp_eff = (STOCK_P_DEFAULT if family == "standard_v2" else (0.35 if family == "long_delay_rhp" else 0.15)) if stock_p is None else float(stock_p)
-    if family in ("grade_transition", "strong_nonlinear", "boundary_park"):
+    if family in ("grade_transition", "strong_nonlinear", "boundary_park", "step_load_shock"):
         sp_eff = 0.0 if stock_p is None else float(stock_p)
     stock_on = r.bern(sp_eff, m)
     iz_eff = (IZ_P_DEFAULT if family == "standard_v2" else 0.0) if iz_p is None else float(iz_p)
@@ -1380,6 +1397,16 @@ def draw_plant(
         Kd = r.sign(m, NCV, NDQ) * U(m, NCV, NDQ, lo=0.05, hi=0.40) * prc[:, :, None] * dact[:, None, :] * (~rs0)[:, :, None]
         if multi:
             Kd = Kd * torch.where(same[:, :, NMV:], torch.ones_like(Kd), (dist[:, :, NMV:] > 0).to(F) * byunit(reach_, rb)[:, :, NMV:] / DOWN_GAIN[1])
+        if family == "step_load_shock" and NQ > 0:
+            # Guarantee every step_load_shock plant has at least one strong unmeasured load path into a tracked CV
+            u_trk_max = (Kd[:, :, ND:] * (trk * (~rs0).to(F))[:, :, None]).abs().amax((1, 2))
+            weak_u = u_trk_max < 0.08
+            if bool(weak_u.any()):
+                t_row = r.one_of((trk > 0) & (~rs0)).to(F)
+                boost = (r.sign(m) * U(m, lo=0.18, hi=0.40))[:, None] * t_row
+                Kd_u = Kd[:, :, ND:].clone()
+                Kd_u[:, :, 0] = torch.where(weak_u[:, None] & (t_row > 0), boost, Kd_u[:, :, 0])
+                Kd = torch.cat((Kd[:, :, :ND], Kd_u), 2)
         K = torch.cat((Km, Kd), 2)
     else:
         K = Km
@@ -1993,6 +2020,9 @@ def draw_load(
     tgt: torch.Tensor,
     measured: torch.Tensor,
     menu: Optional[Menu] = None,
+    *,
+    shock: bool = False,
+    same_sign_dd: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     _, NMV, ND, _, NDQ, _ = sizes(p)
     m, dev = tgt.shape[0], tgt.device
@@ -2003,6 +2033,47 @@ def draw_load(
     sel = torch.where(r.bern(0.60, m)[:, None], r.one_of(typ), typ)
     if menu is not None and menu.joint > 0:
         sel = torch.where(r.bern(menu.joint, m)[:, None], p["dact"] > 0, sel)
+    if shock:
+        # Pure unmeasured step-load shock (4-12 bands open-loop, zero SP change); optional co-directional double-kick
+        u_typ = (~isd) & (p["dact"] > 0)
+        sel = torch.where(r.bern(0.55, m)[:, None], r.one_of(u_typ), u_typ)
+        mag = r.u(m, NDQ, lo=0.55, hi=1.50)
+        away_dir = torch.where(p["dlev"] > 0.25, -torch.ones_like(p["dlev"]), torch.where(p["dlev"] < -0.25, torch.ones_like(p["dlev"]), r.sign(m, NDQ)))
+        dd_pos = torch.where(sel, (p["dlev"] + away_dir * mag).clamp(-1.0, 1.0) - p["dlev"], torch.zeros_like(p["dlev"]))
+        dd_neg = torch.where(sel, (p["dlev"] - away_dir * mag).clamp(-1.0, 1.0) - p["dlev"], torch.zeros_like(p["dlev"]))
+
+        def _score_dd(dd_cand: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            s_c = reach(p, info, tgt, torch.zeros_like(tgt), dd_cand)
+            kd_c = (p["K"][:, :, NMV:] * dd_cand[:, None, :]).sum(-1)
+            rate_c = torch.where(p["integ"] > 0, 100.0 / p["tint"], torch.ones_like(kd_c))
+            eff_c = (kd_c.abs() * rate_c * _hprime(info["v"], p).abs() / p["bandf"] * p["trk"]).amax(-1)
+            return s_c, eff_c
+
+        s_p, eff_p = _score_dd(dd_pos)
+        s_n, eff_n = _score_dd(dd_neg)
+        use_neg = (s_n.clamp_max(1.0) * eff_n) > (s_p.clamp_max(1.0) * eff_p)
+        dd_primary = torch.where(use_neg[:, None], dd_neg, dd_pos)
+        s_primary = torch.where(use_neg, s_n, s_p)
+        eff_primary = torch.where(use_neg, eff_n, eff_p)
+
+        is_kick = torch.zeros(m, dtype=torch.bool, device=dev)
+        if same_sign_dd is not None:
+            has_prev = same_sign_dd.abs() > 1e-6
+            follow = torch.where(has_prev, same_sign_dd.sign() * r.u(m, NDQ, lo=0.35, hi=0.90), torch.zeros_like(p["dlev"]))
+            cand_same = (p["dlev"] + follow).clamp(-1.0, 1.0) - p["dlev"]
+            s_k, eff_k = _score_dd(cand_same)
+            use_same = has_prev.any(-1) & (s_k.clamp_max(1.0) * eff_k >= LOAD_MIN)
+            dd = torch.where(use_same[:, None], cand_same, dd_primary)
+            s = torch.where(use_same, s_k, s_primary)
+            eff = torch.where(use_same, eff_k, eff_primary)
+            is_kick = use_same
+        else:
+            dd, s, eff = dd_primary, s_primary, eff_primary
+
+        # Scale cleanly into [4.0, 12.0] bands (primary) or [2.5, 8.0] (co-directional second kick), within 0.96*reach
+        target_bands = torch.where(is_kick, r.u(m, lo=2.5, hi=8.0), r.u(m, lo=4.0, hi=12.0))
+        s = torch.minimum(s * 0.96, target_bands / eff.clamp_min(1e-9)).clamp_max(1.0)
+        return p["dlev"] + s[:, None] * dd, s * eff
     dd = torch.where(sel, r.u(m, NDQ, lo=-1.0, hi=1.0) - p["dlev"], torch.zeros_like(p["dlev"]))
     s = reach(p, info, tgt, torch.zeros_like(tgt), dd)
     kd = (p["K"][:, :, NMV:] * dd[:, None, :]).sum(-1)
@@ -2432,7 +2503,22 @@ def pacing(mix: torch.Tensor, menu: Menu) -> tuple[torch.Tensor, torch.Tensor, t
     return mix, (menu.pace * dens).clamp_min(1e-9), none | (menu.pace <= 0)
 
 
-def draw_event(r: Rng, p, info, tgt, kind, alpha, base=None, menu=None, turn=None, first=None, shift=None):
+def draw_event(
+    r: Rng,
+    p,
+    info,
+    tgt,
+    kind,
+    alpha,
+    base=None,
+    menu=None,
+    turn=None,
+    first=None,
+    shift=None,
+    *,
+    shock: bool = False,
+    same_sign_dd: Optional[torch.Tensor] = None,
+):
     _, NMV, _, _, _, _ = sizes(p)
     m = tgt.shape[0]
     k1 = kind[:, None]
@@ -2458,7 +2544,7 @@ def draw_event(r: Rng, p, info, tgt, kind, alpha, base=None, menu=None, turn=Non
     big = ok1 & (~is_sp | (size >= MOVE_MIN * (1.0 if menu is None else min(1.0, menu.move))))
     tn = torch.where(is_sp[:, None], tn, tgt)
     is_ld = (kind == LOAD) | (kind == DV)
-    dl, eff = draw_load(r, q, inf1, tgt, kind == DV, menu)
+    dl, eff = draw_load(r, q, inf1, tgt, kind == DV, menu, shock=shock, same_sign_dd=same_sign_dd)
     big = big & (~is_ld | (eff >= LOAD_MIN * (1.0 if menu is None else min(1.0, menu.step))))
     q["dlev"] = torch.where(is_ld[:, None], dl, q["dlev"])
     q["cvw"] = torch.where(k1 == PRIO, draw_priority(r, p["trk"], p["rst"], prob=1.0), p["cvw"])
@@ -2787,6 +2873,8 @@ def draw_episode(
         exc_p = menu.exc
     elif family == "boundary_park":
         exc_p = 0.55
+    elif family == "step_load_shock":
+        exc_p = 0.0
     elif big_dim and exc_p == EXC_P:
         exc_p = LARGE_EXC
 
@@ -2875,6 +2963,9 @@ def draw_episode(
             field["an_ph"] = torch.remainder(field["an_ph"] + HORIZON, field["an_T"].clamp_min(1.0))
 
     mix = event_kinds(r, p, menu=menu)
+    if family == "step_load_shock" and NDQ > ND:
+        # Pure unmeasured step-load shocks: 100% LOAD, zero setpoint changes
+        mix = torch.nn.functional.one_hot(torch.full((n,), LOAD, dtype=torch.long, device=dev), len(EVENT_P)).to(F)
     none_ev = torch.zeros(n, dtype=torch.bool, device=dev)
     speed = torch.ones(n, dtype=F, device=dev)
     if menu is not None:
@@ -2887,6 +2978,8 @@ def draw_episode(
         glo, ghi = ts.clamp(45.0, 110.0), (1.8 * ts).clamp(80.0, 160.0)
     elif family == "grade_transition":
         glo, ghi = ts.clamp(80.0, 160.0), (2.0 * ts).clamp(140.0, 240.0)
+    elif family == "step_load_shock":
+        glo, ghi = ts.clamp(70.0, 150.0), (2.2 * ts).clamp(110.0, 240.0)
     else:
         glo, ghi = ts.clamp(40.0, 150.0), (2.5 * ts).clamp(80.0, 300.0)
 
@@ -2897,6 +2990,8 @@ def draw_episode(
         k = r.randint(FIRST_EVENT[0], FIRST_EVENT[1], n)
         if family == "boundary_park":
             k = r.randint(30, 80, n)
+        elif family == "step_load_shock":
+            k = r.randint(18, 50, n)
         nsp = lz.clone()
         riding = torch.zeros(n, dtype=torch.bool, device=dev)
         cause = None
@@ -2933,6 +3028,8 @@ def draw_episode(
     want_flip = (p["curve_kind"] == CURVE_GAIN_REVERSAL).any(1) & r.bern(0.45, n) if family == "strong_nonlinear" else torch.zeros(n, dtype=torch.bool, device=dev)
     td_phase = (info["un"].amax(-1) < 0.30).long() if family == "turndown" else torch.zeros(n, dtype=torch.long, device=dev)
     ld_shifted = torch.zeros(n, dtype=torch.bool, device=dev)
+    shock_kick_due = torch.zeros(n, dtype=torch.bool, device=dev)
+    shock_last_dd = torch.zeros(n, NDQ, dtype=F, device=dev) if NDQ > 0 else None
 
     for e in range(len(segs), nseg):
         exists = (k < HORIZON - 30) & ~none_ev
@@ -3076,6 +3173,12 @@ def draw_episode(
                     nsp if menu is not None and menu.turn else None,
                     segs[0] if heavy else None,
                     hit if todo is not None else None,
+                    shock=(family == "step_load_shock"),
+                    same_sign_dd=(
+                        torch.where(shock_kick_due[:, None], shock_last_dd, torch.zeros_like(shock_last_dd))
+                        if (family == "step_load_shock" and shock_last_dd is not None)
+                        else None
+                    ),
                 )
             okc, infc = operable_interior(pc, tc)
             take = need & okc & big_ok
@@ -3191,6 +3294,8 @@ def draw_episode(
         if menu is not None:
             gap = down(gap.to(F) / speed).long().clamp_min(MIN_GAP)
         raw_ramp = torch.where(r.bern(RAMP_P, n), torch.minimum(r.logu(n, lo=5.0, hi=120.0), 0.8 * gap.to(F)).long(), torch.zeros_like(gap))
+        if family == "step_load_shock":
+            raw_ramp = torch.zeros_like(gap)
         # Synchronize ramp == tgt_ramp on grade transitions!
         ramp[:, e] = torch.where(is_grade, tr_e, raw_ramp)
 
@@ -3200,6 +3305,15 @@ def draw_episode(
         if family == "turndown":
             # Hold turndown phase for >= 300 steps when entering turndown
             gap = torch.where(is_td_shift & (td_phase == 1), gap.clamp_min(300), gap)
+        if family == "step_load_shock" and shock_last_dd is not None:
+            # 45% of primary step shocks schedule a co-directional second kick 5-15 steps later (breaks causal sign confusion)
+            dd_e = p["dlev"] - infos[-2]["dlev"] if "dlev" in infos[-2] else p["dlev"] - segs[-2]["dlev"]
+            did_shock = exists & ok & (kind == LOAD)
+            schedule_kick = did_shock & ~shock_kick_due & (e < nseg - 1) & r.bern(0.45, n)
+            kick_gap = r.randint(5, 15, n)
+            gap = torch.where(schedule_kick, kick_gap, gap)
+            shock_last_dd = torch.where(schedule_kick[:, None], dd_e, torch.zeros_like(shock_last_dd))
+            shock_kick_due = schedule_kick
         stay_t = down(lineout(p, infos[-2], info, ramp[:, e].to(F), family=family) + STAY * ts).long()
         if family == "boundary_park":
             # Keep boundary_park dwell bounded so >= 2 transitions fit comfortably inside HORIZON=720
@@ -3680,7 +3794,7 @@ def build(
         seed: deterministic seed (SplitMix64, CPU/CUDA identical).
         dims: '12x5', '24x10', '48x20', or custom `(ncv, nmv)` / `(ncv, nmv, nd)`.
         family: one of `FAMILIES` (defaults to `'standard_v2'` if both `family` and `mixture` are None).
-        mixture: name in `MIXTURES` (`'core_anchor'`, `'full_curriculum'`, `'hard_frontier'`, `'stress_ftc'`)
+        mixture: name in `MIXTURES` (`'core_anchor'`, `'full_curriculum'`, `'hard_frontier'`, `'stress_ftc'`, `'nodiff_curriculum'`)
                  or custom `{family_name: weight}` dict.
         device: target execution device.
         dtype: float32 (default) or float64 (for `gradcheck`).

@@ -35,7 +35,7 @@ STANDALONE_README = """# Hflash (`hflash`)
 ## 核心特性
 
 - **三层即插即用接口**：单装置标准接口 `hflash.make("FCCU-v1")`（物理工程单位）、GPU 批量可微向量环境 `hflash.make_vec("full_curriculum", num_envs=32, grad=True)`（支持截断反向传播 `detach_graph`）、零开销纯函数可微环境 `hflash.DiffEnv`。
-- **8 大反温室随机训练场景 + 4 套课程配比**：覆盖守恒液位链、硬边界驻停、强非线性与增益反转、大纯滞后与反向响应、跨工况牌号切换、低负荷变滞后、多谐波周期扰动、多发并发故障。
+- **9 大反温室随机训练场景 + 5 套课程配比**：覆盖守恒液位链、硬边界驻停、强非线性与增益反转、大纯滞后与反向响应、跨工况牌号切换、低负荷变滞后、多谐波周期扰动、多发并发故障、纯大幅不可测阶跃负荷冲击（`step_load_shock`）。
 - **38 族工业机理装置**：24 族 MIT 洁净经典装置（`core_suite`）+ 8 族 MIT 洁净现代工业装置（`modern_suite`）+ 6 族第三方署名工业基准（`contrib_suite`，可用 `include_contrib=False` 一键剔除）。
 - **AIOGym-Bench H5 客观冻结基准**：4 档零泄漏工业参照 + 4 个核心数字 + 1 个防虚高兜底 + 7 项 10 秒自动防作弊门禁（`hflash.conform()` / `python -m hflash.bench check`）。
 
