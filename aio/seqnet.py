@@ -36,7 +36,7 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
 from aio.actor import symlog, unpack
-from aio.interface import CF, MF
+from aio.interface import CF, MF, SIGN
 
 D, LAYERS, HEADS = 192, 4, 6
 LAGS = (1, 3, 8, 24, 64)                  # g1: the decisions back a token attends to every token of
@@ -615,7 +615,7 @@ class Tokens(nn.Module):
             e = torch.where(pair_on[..., None], a*e+u[:, t], e)
         self.edge_last = e
 
-    def _update_rel_core(self, cv, mv, s, ncv, nmv):
+    def _update_rel_core(self, cv, mv, s, ncv, nmv, link=None):
         """Pure functional float32 Erlang-8 + Gated DeltaNet core (compilable via torch.compile with zero graph breaks)."""
         b = cv.shape[0]
         n_mv_s = nmv*(2*REL_K+2+REL_E)
@@ -662,16 +662,30 @@ class Tokens(nn.Module):
         v_var_n = torch.where(cv_kn, (.99*v_var+.01*dy_s_n.square()).clamp_min(0.), v_var)
         vn = (dy_s_n/(v_var_n+1e-4).sqrt())*cv_kn.float()
 
-        # Multi-scale Gated DeltaNet fast-weight update (masked by cv_kn & mv_on)
+        # Multi-scale Gated DeltaNet fast-weight update with soft-capped key, redescending Cauchy
+        # innovation gate (c=2.0), and DC steady-state known-sign guardrail (cauchy20_dc: forbids
+        # disturbance-induced DC sign flip on commissioned pairs while preserving fast RHP taps).
         dec = torch.sigmoid(self.rel_a.float())
         eta = torch.sigmoid(self.rel_eta.float())
         damp = F.softplus(self.rel_c.float()).clamp_min(1.)
-        kn2 = kn.square().sum(dim=(1, 2), keepdim=True).unsqueeze(1)+damp                         # (b,1,1,1)
-        v_hat = (E*kn[:, None, :, :]).sum(dim=(2, 3))                                             # (b,ncv)
-        err = (vn-v_hat).clamp(-10., 10.)
+        kn_eff = 3.0*torch.tanh(kn/3.0)
+        kn2 = kn_eff.square().sum(dim=(1, 2), keepdim=True).unsqueeze(1)+damp                      # (b,1,1,1)
+        v_hat = (E*kn_eff[:, None, :, :]).sum(dim=(2, 3))                                         # (b,ncv)
+        raw_err = vn-v_hat
+        err = raw_err/(1.+(0.5*raw_err).square())
         upd = cv_kn[:, :, None] & mv_on[:, None, :]
-        E_upd = dec*E+eta*(err[:, :, None, None]*kn[:, None, :, :])/kn2
+        E_upd = dec*E+eta*(err[:, :, None, None]*kn_eff[:, None, :, :])/kn2
         E_n = torch.where(upd[..., None], E_upd, E)
+        if link is not None:
+            sgn = mv[:, None, :, SIGN]                                                            # (b,1,nmv)
+            sgn_e = sgn[..., None]
+            known_pair = (link > .5) & (sgn.abs() > .5)
+            E_imp = E_n[..., :REL_K]
+            E_lev = E_n[..., REL_K:]
+            imp_deficit = F.relu(-(sgn_e*E_imp.sum(-1, keepdim=True)))
+            E_imp_g = E_imp+sgn_e*(imp_deficit/float(REL_K))
+            E_lev_g = torch.where(sgn_e > 0, E_lev.clamp_min(0.), E_lev.clamp_max(0.))
+            E_n = torch.where(known_pair[..., None], torch.cat((E_imp_g, E_lev_g), -1), E_n)
 
         mv_out = torch.cat((z_du_n, z_u_n, u_ema_n[..., None], u_init_n[..., None], k_var_n), -1).reshape(b, n_mv_s)
         cv_out = torch.stack((dy_s_n, v_var_n), -1).reshape(b, n_cv_s)
@@ -714,11 +728,11 @@ class Tokens(nn.Module):
         dev_type = obs.device.type
         ac = torch.autocast(dev_type, enabled=False) if torch.is_autocast_enabled(dev_type) else contextlib.nullcontext()
         with ac:
-            cv, mv, _ = unpack(obs[:, 0].float())
+            cv, mv, link = unpack(obs[:, 0].float())
             b, ncv, nmv = cv.shape[0], cv.shape[1], mv.shape[1]
             st_len = rel_state_size(ncv, nmv)
             s = cv.new_zeros(b, st_len, dtype=torch.float32) if rel0 is None else rel0.float()
-            rel_out, rf, pipe = self._update_rel_core(cv, mv, s, ncv, nmv)
+            rel_out, rf, pipe = self._update_rel_core(cv, mv, s, ncv, nmv, link=link)
         self.rel_last = rel_out
         if pipe is not None:
             self.rel_pipe_last = pipe
@@ -734,13 +748,13 @@ class Tokens(nn.Module):
         dev_type = obs.device.type
         ac = torch.autocast(dev_type, enabled=False) if torch.is_autocast_enabled(dev_type) else contextlib.nullcontext()
         with ac:
-            cv, mv, _ = unpack(obs.float())
+            cv, mv, link = unpack(obs.float())
             b, T, ncv, nmv = cv.shape[0], cv.shape[1], cv.shape[2], mv.shape[2]
             st_len = rel_state_size(ncv, nmv)
             s = cv.new_zeros(b, st_len, dtype=torch.float32) if rel0 is None else rel0.float()
             rfs, pipes = [], []
             for t in range(T):
-                s, rf, pipe = self._update_rel_core(cv[:, t], mv[:, t], s, ncv, nmv)
+                s, rf, pipe = self._update_rel_core(cv[:, t], mv[:, t], s, ncv, nmv, link=link[:, t])
                 rfs.append(rf)
                 if pipe is not None:
                     pipes.append(pipe)
