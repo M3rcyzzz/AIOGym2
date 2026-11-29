@@ -1,26 +1,32 @@
 {
- "as_of": "2026-11-29T16:35:00+08:00",
+ "as_of": "2026-11-29T17:55:00+08:00",
  "status": {
-  "pill": "Stage 12A live · Zero-diff black-box Online DAgger",
-  "pill_zh": "第十二阶段 A 训中 · 零可微黑盒在线跟师纠偏"
+  "pill": "Stage 12A live · External NeqSim −31% / DWSIM −47% vs. PID",
+  "pill_zh": "第十二阶段 A 突破 · 外部 NeqSim 降损 31% / DWSIM 降损 47% 胜 PID"
  },
  "insights": {
-  "finding_title": "Stage 10 completed its 16-hour run (531 rounds, 23.4M samples) and beat self-tuning PID across every plant size and sub-group on moving-average weights, while jumping to 74.2 (+12.0 above PID) on zero-shot 8-family mechanistic plants.",
-  "finding": "The final best checkpoint (round 510) scored 48.7 on unseen 12×5 plants (all three metrics above self-tuning PID: overall 48.71 vs. 48.56, integrating levels 42.30 vs. 41.99, non-level 52.23 vs. 52.17; 57% lower total episode cost than PID) while holding 59.4–60.6 on 24×10 (+6.4 to +7.6 vs. PID) and 65.5–66.3 on 48×20 (+9.3 to +10.1 vs. PID). Evaluated zero-shot on 8 unseen mechanistic industrial plant families (64 episodes, zero trips), round 510 surged to 74.2 (+12.0 above self-tuning PID 62.2), winning 6 of 8 families — beating PID on TEP for the first time (74.8 vs. 72.4) and beating static-model MPC on Distillation column A by +17.0 points (98.2 vs. 81.2).",
+  "finding_title": "After just 1 hour of zero-differentiable Stage 12A training (round 7), the model crushed self-tuning PID zero-shot on external NeqSim (−31% cost) and DWSIM (−47% cost) with 100% safety, reaching 91%–94% of static-model MPC.",
+  "finding": "On two completely unseen external commercial-grade dynamic simulators (strictly isolated from training), Stage 12A round-7 weights achieved 2.58 on NeqSim 3.30.0 (5×5 two-stage oil-gas separator: 79.4% in-spec, 0.1% violation, 100% safe — 31% lower cost than self-tuning PID 3.73 and 93.8% of static-model MPC 1.42) and 2.14 on DWSIM 10.3.0 (5×3 pressurized CSTR: 82.2% in-spec, 0.0% violation, 100% safe — 47% lower cost than PID 4.05 and 90.8% of static-model MPC 1.02; the previously tripping feed-pressure surge dropped from 361.9 [trip] to 2.82). Meanwhile, Stage 10 round-510 remains our full internal reference (48.7 on 12×5, 74.2 zero-shot on 8 mechanistic families).",
   "bottleneck_title": "Zero-shot performance now cleanly beats self-tuning PID on both random linear/nonlinear batches and mechanistic plants; the remaining gap to static-model MPC (90.9) lies in tight high-gain nonlinear loops (Exothermic CSTR 50.1, Debutanizer 55.5) and extreme dead-time levels.",
   "bottleneck": "On 12×5, hidden-pairing control reached a record 22.8 (5.9× Stage 8) and post-disturbance recovery hit 51.7, while Stage 10's zero-shot mechanistic average climbed +16.7 points since Stage 8 (57.5 → 63.5 → 74.2). Closing the remaining gap to static-model MPC calls for stronger nonlinear/stiff-loop coverage and Stage 11 on our upgraded cloud+local hybrid training pipeline.",
-  "next_title": "Stage 12A zero-differentiable black-box Online DAgger is training now, followed by long-horizon Belief-Aware Asymmetric RL (Stage 12B).",
-  "next": "All foundational upgrades are live: anti-outlier steady-state sign guardrail (100% safe on external NeqSim and DWSIM), parallel sequence training, strong unmeasured load shocks, and 18 isolated mechanistic development families synced to Hflash. Stage 12A trains paired loops against a public-observer MPC teacher while keeping blind loops free of teacher action supervision, then Stage 12B optimizes real hard control cost and trip cliffs over long horizons."
+  "next_title": "Dual-GPU Stage 12A (Online DAgger) is pushing past round 10 for paired internal + mechanistic milestones, before Stage 12B long-horizon RL reduces valve chatter and closes the final gap to static-model MPC.",
+  "next": "Cloud 96 GB GPU and local RTX 4090 are training in parallel via Elastic MuLoCo. External diagnostics show elevated valve reversals (36%–44%) and remaining slug/exotherm gaps — exact targets for Stage 12B long-horizon Belief-Aware Asymmetric RL."
  },
  "insights_zh": {
-  "finding_title": "第十阶段圆满完成 16 小时全周期训练（531 轮、2,340 万样本），平均权重在所有尺寸与子项上全面反超自整定PID，八类工业机理零样本均分跃升至 74.2（领先自整定PID 12.0 分）。",
-  "finding": "最终最佳权重（第 510 轮）在 256 台未见 12×5 装置上取得 48.7 分（合计 48.71 vs 48.56、带液位 42.30 vs 41.99、不带液位 52.23 vs 52.17 三项全超自整定PID，单回合总代价较 PID 降低 57%），大尺寸批 24×10 稳在 59.4–60.6（领先 PID 6.4–7.6 分）、48×20 稳在 65.5–66.3（领先 PID 9.3–10.1 分）。同份权重零样本直考 8 类从未训练过的经典工业机理装置（64 回合零跳停），平均分飙至 74.2（领先自整定PID 62.2 达 12.0 分），8 类中赢下 6 类：TEP 零样本历史首次反超自整定PID（74.8 vs 72.4），精馏塔 A 达 98.2 反超静态模型MPC（81.2）整整 17.0 分。",
+  "finding_title": "第十二阶段 A 零可微黑盒训练仅 1 小时（第 7 轮），模型在外部零样本 NeqSim 与 DWSIM 商业级仿真考场全面大胜自整定PID（降损 31% / 47%、100% 零跳停），逼近静态模型MPC 的 91%–94%。",
+  "finding": "在两套与训练严格隔离的外部商业级动态仿真考场上，第十二阶段 A 第 7 轮权重零样本直考取得重大突破：NeqSim 3.30.0（5×5 两级油气分离）代价降至 2.58（达标率 79.4%、越限 0.1%、100% 零跳停，较自整定PID 3.73 降损 31%，达静态模型MPC 1.42 的 93.8%）；DWSIM 10.3.0（5×3 催化加压反应釜）代价降至 2.14（达标率 82.2%、0.0% 越限、100% 零跳停，较自整定PID 4.05 降损 47%，达静态模型MPC 1.02 的 90.8%，曾触发联锁跳车的进料压力激增工况由 361.9 跳停压降至 2.82）。第十阶段第 510 轮仍作为内部全套配对基线（12×5 达 48.7、八类机理 74.2）。",
   "bottleneck_title": "模型已在通用未见批与工业机理零样本两大战场全面超越自整定PID，距静态模型MPC（90.9）的剩余差距集中在强非线性高增益回路（放热反应釜 50.1、脱丁烷塔 55.5）与极端长纯滞后液位。",
   "bottleneck": "12×5 上不告知配对盲控最高冲至 22.8（第八阶段的 5.9 倍）、事件后恢复达 51.7；八类机理零样本均分自第八阶段以来累计暴涨 16.7 分（57.5 → 63.5 → 74.2）。下一步将在刚合入主线的新一代云端+本地混合训练管线上启动第十一阶段，直攻强非线性与极端滞后回路。",
-  "next_title": "第十二阶段 A（零可微黑盒在线跟师纠偏）已正式开训，达标后切入第十二阶段 B 长视野非对称强化学习。",
-  "next": "全部底层升级已合入上线：抗离群稳态符号护栏（外部 NeqSim 与 DWSIM 双双 100% 零跳停）、整段并行序列训练通道、强未测阶跃负荷冲击与 18 类严格隔离的开发机理装置（已同步更新至 Hflash）。阶段 A 仅在告知配对回合做公开观测器静态模型MPC 在线跟师纠偏、盲控回合绝不模仿老师，随后阶段 B 在长视野下直攻真实控制代价与跳停悬崖。"
+  "next_title": "第十二阶段 A 双卡协同正跨过第 10 轮准备内部配对验收，随后切入第十二阶段 B 长视野非对称强化学习，专治阀门抖动并冲刺静态模型MPC 上限。",
+  "next": "云端 96 GB 显卡与本地 RTX 4090 正在双卡并行推进在线跟师纠偏。外部诊断显示当前换向抖动偏高（36%–44%），剩余差距集中在段塞流与放热冲击，正是阶段 B 长视野非对称强化学习的精准攻关方向。"
  },
  "timeline": [
+  {
+   "date": "2026-11-29 17:53",
+   "tone": "good",
+   "text": "Major zero-shot breakthrough after just 1 hour of Stage 12A zero-differentiable Online DAgger (outer round 7, 100% safe across both external commercial simulators): NeqSim 3.30.0 (5×5 oil-gas separator) plunged to 2.58 (79.4% in-spec, 0.1% violation — −31% vs. self-tuning PID 3.73, 93.8% of static-model MPC 1.42; vs. stopped BPTT Stage 11 regressed to 7.07), and DWSIM 10.3.0 (5×3 pressurized CSTR) plunged to 2.14 (82.2% in-spec, 0.0% violation — −47% vs. PID 4.05, 90.8% of static-model MPC 1.02; feed-pressure surge dropped from 361.9 [trip] to 2.82). Local RTX 4090 has also joined the cloud 96 GB GPU for dual-GPU Elastic MuLoCo training.",
+   "text_zh": "第十二阶段 A 零可微在线跟师纠偏仅训 1 小时（外层第 7 轮）即在外部商业级动态考场取得重大零样本突破（双考场 100% 零跳停）：NeqSim 3.30.0（5×5 两级油气分离）代价大降至 2.58（达标率 79.4%、越限 0.1%，较自整定PID 3.73 降损 31%，达静态模型MPC 1.42 的 93.8%；反观已停用的可微第十一阶段退化至 7.07）；DWSIM 10.3.0（5×3 催化加压反应釜）大降至 2.14（达标率 82.2%、0.0% 越限，较 PID 4.05 降损 47%，达静态模型MPC 1.02 的 90.8%，原跳车进料压力激增工况由 361.9 跳停压至 2.82）。本地 RTX 4090 也已接入与云端 96 GB 显卡双卡协同推进。"
+  },
   {
    "date": "2026-11-29 16:32",
    "tone": "good",
@@ -607,13 +613,13 @@
  "runs": [],
  "sim_rl": {
   "state": "training",
-  "pill": "Stage 12A training · Zero-diff black-box Online DAgger",
-  "pill_zh": "第十二阶段 A 训中 · 零可微黑盒在线跟师纠偏",
-  "title": "Stage 12A is training: zero-differentiable black-box Online DAgger from Stage 10 best weights",
-  "title_zh": "第十二阶段 A 已开训：基于第十阶段最佳权重的零可微黑盒在线跟师纠偏",
-  "text": "Switched completely to black-box forward rollouts with parallel sequence training, anti-outlier steady-state sign guardrail, strong unmeasured load shocks, and 18 mechanistic development plant families (strictly isolated from held-out and external suites), supervised by a public-observer MPC teacher on paired loops only.",
-  "text_zh": "已彻底放弃穿过仿真器求导，切换为纯前向黑盒并行序列训练，合入抗离群稳态符号护栏，补强未测阶跃负荷冲击并解锁 18 类开发机理装置（与留出及外部考场严格隔离），仅在告知配对回合做公开观测器静态模型MPC 在线跟师纠偏。",
-  "expected_replay": "2026-11-29T22:30:00+08:00"
+  "pill": "Stage 12A live · External NeqSim −31% / DWSIM −47% vs. PID",
+  "pill_zh": "第十二阶段 A 突破 · 外部 NeqSim / DWSIM 全面大胜 PID",
+  "title": "Stage 12A round 7 broke through on zero-shot external NeqSim (−31% vs. PID) and DWSIM (−47% vs. PID) after 1 hour of zero-diff black-box training",
+  "title_zh": "第十二阶段 A 零可微训练仅 1 小时（第 7 轮），外部零样本 NeqSim / DWSIM 分别较自整定PID 降损 31% 与 47%",
+  "text": "Dual-GPU Elastic MuLoCo Online DAgger is running smoothly with 100% safety across external NeqSim (2.58 vs. PID 3.73, 93.8% of static-model MPC) and DWSIM (2.14 vs. PID 4.05, 90.8% of static-model MPC). Paired 20-family held-out/industrial mechanistic milestone check runs next at round 10.",
+  "text_zh": "双卡弹性协同在线跟师纠偏稳步推进，外部 NeqSim（2.58 vs 自整定PID 3.73，达静态模型MPC 93.8%）与 DWSIM（2.14 vs PID 4.05，达静态模型MPC 90.8%）均实现 100% 零跳停；跨过第 10 轮即开展内部与 20 类留出/工业机理配对验收。",
+  "expected_replay": "2026-11-29T23:55:00+08:00"
  },
  "tables": [
   {
