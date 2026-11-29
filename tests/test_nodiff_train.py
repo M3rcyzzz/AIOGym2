@@ -279,3 +279,64 @@ def test_stage_b_ppo_and_grpo_end_to_end_smokes(tmp_path: Path):
     assert (grpo_dir / "last.pt").exists()
     meta = json.loads((grpo_dir / "run.json").read_text(encoding="utf-8"))
     assert meta["trainer"] == "nodiff" and meta["mode"] == "grpo"
+
+
+def test_dagger_smooth_act_and_blind_anchor_zero_teacher_peeking(tmp_path: Path):
+    """Verify Stage A smooth-act chatter damping + blind-episode anchor (strictly zero teacher supervision on blind)."""
+    net = SQ.SeqAIO("d32,l1,h2,m4,g1,q,u,f1,r2", w=16)
+    ref_net = SQ.SeqAIO("d32,l1,h2,m4,g1,q,u,f1,r2", w=16)
+    ref_net.load_state_dict(net.state_dict())
+    # Perturb net slightly away from ref_net so blind anchor loss is strictly positive
+    with torch.no_grad():
+        for p in net.parameters():
+            p.add_(0.05)
+
+    factory = NoDiffEnvFactory(
+        size_weights=((12, 5, 1.0),),
+        batch_by_size={(12, 5): 4},
+        mixture="nodiff_curriculum",
+        mech_prob=0.0,
+        unpaired_prob=1.0,  # 100% blind episodes
+        faults_prob=0.0,
+        stay_min=1,
+        stay_max=1,
+        teacher_mode="public_mpc",
+        teacher_horizon=24,
+        teacher_move_suppression=1.05,
+        teacher_relin_every=10,
+        teacher_relin_delay=4,
+        base_seed=40_000_000,
+    )
+    ready = factory.build_one(force_mech=False)
+    chunk, _ = collect_rollout_chunk(
+        net,
+        ready,
+        device=torch.device("cpu"),
+        rollout_steps=24,
+        snap_stride=8,
+        stochastic=False,
+        need_teacher=True,
+        ref_net=ref_net,
+    )
+    assert chunk.ref_mean is not None
+    assert not bool(chunk.told_mask.any())
+    assert float(chunk.shock_weight.max().item()) <= 2.5 + 1e-6
+
+    buf = SequenceReplayBuffer(max_chunks_per_size=4)
+    buf.add(chunk)
+    mb = buf.sample_subwindow(ahead=8, win_len=16, batch_size=4, dims=(12, 5), device=torch.device("cpu"))
+    opt = torch.optim.AdamW(net.parameters(), lr=1e-3)
+    st = dagger_update_step(
+        net,
+        opt,
+        mb,
+        smooth_act=0.02,
+        blind_anchor_coef=0.15,
+        rel_id_coef=0.0,
+        grad_ckpt=False,
+    )
+    # 100% blind -> ZERO teacher action loss, strictly positive blind anchor loss & grad
+    assert st["loss_act"] == 0.0
+    assert st["mae"] == 0.0
+    assert st["loss_blind_anc"] > 0.0
+    assert st["grad_norm"] > 0.0

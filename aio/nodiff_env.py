@@ -74,7 +74,7 @@ EVAL_SEED_RANGES: tuple[tuple[int, int], ...] = (
 
 _DRIFT_NONLINEAR_FIDS: frozenset[int] = frozenset(
     FAMILY_IDS[name]
-    for name in ("strong_nonlinear", "grade_transition", "turndown")
+    for name in ("strong_nonlinear", "grade_transition", "turndown", "multi_fault_stress")
     if name in FAMILY_IDS
 )
 
@@ -173,14 +173,14 @@ class PublicMPCTeacher:
         *,
         mode: str = "public_mpc",
         horizon: int = 60,
-        move_suppression: float = 0.65,
-        bias_gain: float = 0.70,
-        integ_l1: float = 0.60,
-        integ_l2: float = 0.10,
+        move_suppression: float = 1.05,
+        bias_gain: float = 0.65,
+        integ_l1: float = 0.55,
+        integ_l2: float = 0.08,
         spike_gate: float = 4.0,
         zone_backoff: float = 0.20,
-        relinearize_every: int = 24,
-        relin_delay: int = 16,
+        relinearize_every: int = 10,
+        relin_delay: int = 4,
     ) -> None:
         if mode not in ("public_mpc", "static", "adaptive"):
             raise ValueError(f"Unknown teacher mode {mode!r}; expected 'public_mpc', 'static', or 'adaptive'")
@@ -513,8 +513,9 @@ class NoDiffEnvFactory:
         stay_max: int = 4,
         teacher_mode: Optional[str] = "public_mpc",
         teacher_horizon: int = 60,
-        teacher_move_suppression: float = 0.65,
-        teacher_relin_every: int = 24,
+        teacher_move_suppression: float = 1.05,
+        teacher_relin_every: int = 10,
+        teacher_relin_delay: int = 4,
         base_seed: int = 10_000_000,
     ) -> None:
         self.size_weights = tuple(size_weights)
@@ -533,6 +534,7 @@ class NoDiffEnvFactory:
         self.teacher_horizon = int(teacher_horizon)
         self.teacher_move_suppression = float(teacher_move_suppression)
         self.teacher_relin_every = int(teacher_relin_every)
+        self.teacher_relin_delay = int(teacher_relin_delay)
         self._counter = int(base_seed)
         self._lock = threading.Lock()
         assert_zero_leakage(check_imports=True)
@@ -558,6 +560,7 @@ class NoDiffEnvFactory:
             teacher_horizon=self.teacher_horizon,
             teacher_move_suppression=self.teacher_move_suppression,
             teacher_relin_every=self.teacher_relin_every,
+            teacher_relin_delay=self.teacher_relin_delay,
         )
 
     @staticmethod
@@ -665,6 +668,7 @@ class NoDiffEnvFactory:
                 horizon=int(cfg["teacher_horizon"]),
                 move_suppression=float(cfg["teacher_move_suppression"]),
                 relinearize_every=int(cfg["teacher_relin_every"]),
+                relin_delay=int(cfg.get("teacher_relin_delay", 4)),
             )
         return ReadyBatch(
             batch=batch,
@@ -1257,16 +1261,13 @@ def collect_rollout_chunk(
 
         act_exec_buf[:, t].copy_(a_exec_can.cpu())
 
-        # Compute anti-timidity / shock / persistent-offset step weight for DAgger
+        # Compute bounded anti-timidity / persistent-offset step weight for DAgger (NO bang-bang big-move amplifier!)
         cv_err_t = (obs_raw["cv_value"].float() - obs_raw["cv_target"].float()) / obs_raw["cv_band"].float().clamp_min(1e-6)
         cv_trk_m = (obs_raw["cv_is_tracked"].float() * obs_raw["cv_mask"].float() * obs_raw["cv_known"].float()).to(device)
         max_err = (cv_err_t.to(device).abs() * cv_trk_m).amax(dim=-1)
         persist_cnt = torch.where(max_err >= float(persist_thresh), persist_cnt + 1, torch.zeros_like(persist_cnt))
         is_persist = (persist_cnt >= int(persist_steps)).float()
-        sw = 1.0 + float(shock_w) * max_err.clamp(0.0, 12.0) / 4.0 + float(persist_w) * is_persist
-        if a_teacher_can is not None:
-            big_move = (a_teacher_can.abs().amax(dim=-1) > 0.25).float()
-            sw = sw * (1.0 + 0.5 * big_move)
+        sw = (1.0 + float(shock_w) * max_err.clamp(0.0, 8.0) / 4.0 + float(persist_w) * is_persist).clamp(0.1, 2.5)
         shock_w_buf[:, t].copy_(sw.cpu())
 
         # Diagnostics on student action amplitude & saturation
