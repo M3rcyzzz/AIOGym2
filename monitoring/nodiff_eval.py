@@ -149,6 +149,55 @@ def eval_batch_paired(
     return summary
 
 
+def _merge_cached_baselines(summary: dict[str, Any], cached: dict[str, Any], *, label: str) -> dict[str, Any]:
+    """Attach frozen PID / StaticMPC / reference-model metrics from a strictly matched baseline JSON."""
+    if not isinstance(cached, dict):
+        raise ValueError(f"cached baseline missing section {label!r}")
+    if int(cached.get("n_units", -1)) != int(summary.get("n_units", -2)):
+        raise ValueError(
+            f"baseline n_units mismatch on {label!r}: cached={cached.get('n_units')} vs current={summary.get('n_units')}"
+        )
+    mm = summary.get("mean_loss")
+    ref_m = cached.get("mean_loss")
+    if ref_m is not None:
+        summary["ref_model_mean_loss"] = _clean_float(float(ref_m))
+        if mm is not None:
+            summary["vs_ref_model"] = _ratio(float(mm), float(ref_m))
+    if cached.get("pid_mean_loss") is not None:
+        pm = float(cached["pid_mean_loss"])
+        summary["pid_mean_loss"] = _clean_float(pm)
+        if mm is not None:
+            summary["vs_pid"] = _ratio(float(mm), pm)
+    if cached.get("static_mpc_mean_loss") is not None:
+        sm = float(cached["static_mpc_mean_loss"])
+        summary["static_mpc_mean_loss"] = _clean_float(sm)
+        if mm is not None:
+            summary["vs_static_mpc"] = _ratio(float(mm), sm)
+    if isinstance(summary.get("by_family"), dict) and isinstance(cached.get("by_family"), dict):
+        for pname, entry in summary["by_family"].items():
+            cf = cached["by_family"].get(pname)
+            if not isinstance(cf, dict):
+                continue
+            if int(cf.get("n", -1)) != int(entry.get("n", -2)):
+                raise ValueError(f"baseline family count mismatch on {label}.{pname}: cached={cf.get('n')} vs current={entry.get('n')}")
+            em = entry.get("mean_loss")
+            if cf.get("mean_loss") is not None:
+                entry["ref_model_mean_loss"] = _clean_float(float(cf["mean_loss"]))
+                if em is not None:
+                    entry["vs_ref_model"] = _ratio(float(em), float(cf["mean_loss"]))
+            if cf.get("pid_mean_loss") is not None:
+                pm = float(cf["pid_mean_loss"])
+                entry["pid_mean_loss"] = _clean_float(pm)
+                if em is not None:
+                    entry["vs_pid"] = _ratio(float(em), pm)
+            if cf.get("static_mpc_mean_loss") is not None:
+                sm = float(cf["static_mpc_mean_loss"])
+                entry["static_mpc_mean_loss"] = _clean_float(sm)
+                if em is not None:
+                    entry["vs_static_mpc"] = _ratio(float(em), sm)
+    return summary
+
+
 def run_eval(argv: Optional[list[str]] = None) -> dict[str, Any]:
     ap = argparse.ArgumentParser(description="Authoritative 3-arena zero-leakage milestone evaluator for Stage 12.")
     ap.add_argument("--ckpt", type=Path, required=True, help="Checkpoint (.pt) or released directory to evaluate")
@@ -161,6 +210,7 @@ def run_eval(argv: Optional[list[str]] = None) -> dict[str, Any]:
     ap.add_argument("--mech-industrial-n", type=int, default=12, help="Units for mech-industrial (6 contrib families incl. TEP)")
     ap.add_argument("--mech-windows", type=int, default=1, help="Windows per mechanistic suite")
     ap.add_argument("--mech-steps", type=int, default=360, help="Steps per mechanistic window")
+    ap.add_argument("--baselines-from", type=Path, default=None, help="Reuse frozen SIMCPI/StaticMPC baselines from a matching prior nodiff_eval JSON (~8x faster)")
     ap.add_argument("--skip-slices", action="store_true")
     ap.add_argument("--skip-mech-heldout", action="store_true")
     ap.add_argument("--skip-mech-industrial", action="store_true")
@@ -177,6 +227,13 @@ def run_eval(argv: Optional[list[str]] = None) -> dict[str, Any]:
 
     device = torch.device("cuda" if (a.device == "auto" and torch.cuda.is_available()) else ("cpu" if a.device == "auto" else a.device))
     t0 = time.time()
+
+    cached_arenas: Optional[dict[str, Any]] = None
+    if a.baselines_from is not None:
+        raw_base = json.loads(a.baselines_from.read_text(encoding="utf-8"))
+        if raw_base.get("schema") != "aiogym-nodiff-eval-v1" or not isinstance(raw_base.get("arenas"), dict):
+            raise ValueError(f"invalid --baselines-from file: {a.baselines_from}")
+        cached_arenas = raw_base["arenas"]
 
     if a.ckpt.is_dir():
         net = N.released(a.ckpt, device=str(device))
@@ -199,8 +256,12 @@ def run_eval(argv: Optional[list[str]] = None) -> dict[str, Any]:
         evaluated_at=time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         device=str(device),
         checkpoint=ck_meta,
+        baselines_from=str(a.baselines_from) if a.baselines_from is not None else None,
         arenas={},
     )
+
+    def _log(msg: str) -> None:
+        print(f"[nodiff_eval +{time.time() - t0:6.1f}s] {msg}", file=sys.stderr, flush=True)
 
     # Arena 1A: H5 7D diagnostic slices + step_load_shock slice (seed 2_000_000..2_009_000, disjoint from training >=10M)
     if not a.skip_slices:
@@ -217,18 +278,24 @@ def run_eval(argv: Optional[list[str]] = None) -> dict[str, Any]:
             family="step_load_shock",
             permute_slots=True,
         )
+        cached_slices = (cached_arenas or {}).get("h5_slices") if cached_arenas is not None else None
         slice_res: dict[str, Any] = {}
         for sname, sb in slices.items():
             unp = bool(sb.meta.get("unpaired", False))
-            slice_res[sname] = eval_batch_paired(
+            use_cache = isinstance(cached_slices, dict) and sname in cached_slices
+            res = eval_batch_paired(
                 [sb],
                 net,
                 device=device,
                 steps=a.slices_steps,
                 unpaired=unp,
-                run_pid=(not unp),
-                run_static_mpc=True,
+                run_pid=(not unp and not use_cache),
+                run_static_mpc=(not use_cache),
             )
+            if use_cache:
+                _merge_cached_baselines(res, cached_slices[sname], label=f"h5_slices.{sname}")
+            slice_res[sname] = res
+            _log(f"slice {sname}: loss={res['mean_loss']} safe={res['safe_pct']}% vs_pid={res.get('vs_pid')} vs_mpc={res.get('vs_static_mpc')}")
         report["arenas"]["h5_slices"] = slice_res
 
     # Arena 1B: Optional internal 3-size unseen (`aio.train --score`)
@@ -262,15 +329,20 @@ def run_eval(argv: Optional[list[str]] = None) -> dict[str, Any]:
             n_windows=a.mech_windows,
             seed=sp.seed,
         )
-        report["arenas"]["mech_heldout"] = eval_batch_paired(
+        use_cache = isinstance(cached_arenas, dict) and "mech_heldout" in cached_arenas
+        res_ho = eval_batch_paired(
             batches_ho,
             net,
             device=device,
             steps=a.mech_steps,
             unpaired=False,
-            run_pid=True,
-            run_static_mpc=True,
+            run_pid=(not use_cache),
+            run_static_mpc=(not use_cache),
         )
+        if use_cache:
+            _merge_cached_baselines(res_ho, cached_arenas["mech_heldout"], label="mech_heldout")
+        report["arenas"]["mech_heldout"] = res_ho
+        _log(f"mech_heldout: loss={res_ho['mean_loss']} safe={res_ho['safe_pct']}% vs_pid={res_ho.get('vs_pid')} vs_mpc={res_ho.get('vs_static_mpc')}")
 
     # Arena 2B: mech-industrial (6 contrib families: tep, tep9, vam, gaslib, refrig, badgwell)
     if not a.skip_mech_industrial:
@@ -281,15 +353,20 @@ def run_eval(argv: Optional[list[str]] = None) -> dict[str, Any]:
             n_windows=a.mech_windows,
             seed=sp.seed,
         )
-        report["arenas"]["mech_industrial"] = eval_batch_paired(
+        use_cache = isinstance(cached_arenas, dict) and "mech_industrial" in cached_arenas
+        res_ind = eval_batch_paired(
             batches_ind,
             net,
             device=device,
             steps=a.mech_steps,
             unpaired=False,
-            run_pid=True,
-            run_static_mpc=True,
+            run_pid=(not use_cache),
+            run_static_mpc=(not use_cache),
         )
+        if use_cache:
+            _merge_cached_baselines(res_ind, cached_arenas["mech_industrial"], label="mech_industrial")
+        report["arenas"]["mech_industrial"] = res_ind
+        _log(f"mech_industrial: loss={res_ind['mean_loss']} safe={res_ind['safe_pct']}% vs_pid={res_ind.get('vs_pid')} vs_mpc={res_ind.get('vs_static_mpc')}")
 
     # Arena 3: Optional external NeqSim 3.30.0 (5x5) + DWSIM 10.3.0 (5x3) command hook
     if a.external_cmd.strip():
