@@ -1,0 +1,1222 @@
+"""Zero-differentiable black-box two-stage APC trainer (`aio.nodiff_train`):
+  - Stage A (`--mode dagger`): Online DAgger against 100% public-instrument offset-free MPC
+    teacher (`PublicMPCTeacher`), 85% student / 15% lightly-noised teacher (`--stay 2..4`),
+    shock & persistent-offset weighted Huber loss strictly on told episodes (ZERO teacher
+    imitation on blind/unpaired episodes; lightweight `--rel-id-coef` probe only).
+  - Stage B (`--mode ppo` | `--mode grpo`): Belief-Aware Asymmetric PPO / GRPO optimizing
+    undistorted real H5 hard control cost + real `L_FAIL=500` trip cliff over long-horizon
+    (256-720 step) `no_grad` rollouts (`gamma=0.995`), `BeliefPrivCritic V(s_t, b_t)` with
+    DeltaNet `k_var`/`rel_feat`/`unpaired` belief summaries, and frozen Stage A KL anchor.
+
+Both stages call `hflash` STRICTLY under `torch.no_grad()`, update `SeqAIO` in parallel
+`(B, T)` chunks via `SeqAIO.steps_parallel` (SDPA/FlashAttention + `MuonAdamW`), and plug
+directly into Elastic MuLoCo (`DiLoCoClient`), `local_job`, `colab_job`, and `eval_worker`.
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import math
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Any, Optional
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+import hflash
+from hflash.core.types import HORIZON
+from aio import net as N
+from aio import seqnet as SQ
+from aio.nodiff_env import (
+    AsyncBatchPrefetcher,
+    BeliefPrivCritic,
+    NoDiffEnvFactory,
+    ReadyBatch,
+    SequenceReplayBuffer,
+    TrajectoryChunk,
+    assert_zero_leakage,
+    collect_rollout_chunk,
+    parse_size_weights,
+    sanitize_train_seed,
+    squashed_gaussian_log_prob,
+)
+from aio.train import (
+    DiLoCoClient,
+    MuonAdamW,
+    _clip_actor_grads as clip_actor_grad,
+    atomic_save,
+    dumps,
+    huber1,
+    optimizer as build_actor_optimizer,
+    pack_eval_state,
+    quiet_sleep_seconds,
+    sanitize_paths,
+)
+
+RESPONDS: float = 0.05
+
+
+class EMA:
+    """Exponential moving average shadow copy of `SeqAIO` actor weights."""
+
+    def __init__(self, net: SQ.SeqAIO, decay: float) -> None:
+        self.decay = float(decay)
+        self.shadow = copy.deepcopy(net).eval()
+        for p in self.shadow.parameters():
+            p.requires_grad_(False)
+        self.n = 0
+
+    @torch.no_grad()
+    def update(self, net: SQ.SeqAIO) -> None:
+        self.n += 1
+        d = min(self.decay, (1.0 + self.n) / (10.0 + self.n))
+        for ps, pn in zip(self.shadow.actor.parameters(), net.actor.parameters()):
+            ps.lerp_(pn.detach(), 1.0 - d)
+
+
+class RunningScale:
+    """Scalar running RMS tracker for linear return scaling (zero sigmoid distortion)."""
+
+    def __init__(self, init_scale: float = 10.0, decay: float = 0.99) -> None:
+        self.mean_sq = float(init_scale) ** 2
+        self.decay = float(decay)
+
+    def update(self, x: torch.Tensor) -> float:
+        if x.numel() == 0:
+            return self.scale
+        sq = float(x.detach().float().square().mean().item())
+        if math.isfinite(sq) and sq > 0.0:
+            self.mean_sq = self.decay * self.mean_sq + (1.0 - self.decay) * sq
+        return self.scale
+
+    @property
+    def scale(self) -> float:
+        return max(1.0, math.sqrt(max(1e-6, self.mean_sq)))
+
+
+def _fused_kw(mod: nn.Module) -> dict[str, Any]:
+    try:
+        p = next(mod.parameters())
+        if p.device.type == "cuda":
+            return dict(fused=True)
+    except StopIteration:
+        pass
+    return {}
+
+
+def _lr_schedule(step: int, total: int, base_lr: float, warmup: int, min_mult: float = 0.1) -> float:
+    if warmup > 0 and step < warmup:
+        return base_lr * float(step + 1) / float(warmup)
+    if total <= warmup:
+        return base_lr
+    prog = min(1.0, max(0.0, float(step - warmup) / float(max(1, total - warmup))))
+    return base_lr * (min_mult + 0.5 * (1.0 - min_mult) * (1.0 + math.cos(math.pi * prog)))
+
+
+def _set_opt_lr(opt: torch.optim.Optimizer, lr: float) -> None:
+    for g in opt.param_groups:
+        g["lr"] = float(lr) * float(g.get("lr_mult", 1.0))
+
+
+def _compute_rel_probe_loss(
+    rel_probe: nn.Linear,
+    rel_feat_seq: torch.Tensor,
+    rel_true: torch.Tensor,
+    rows_mask: torch.Tensor,
+    mv_mask: torch.Tensor,
+    link: torch.Tensor,
+    told_mask: torch.Tensor,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Unpublished-pair DeltaNet supervision (blind episodes: ALL pairs; told episodes: cross-pairs)."""
+    T = rel_feat_seq.shape[1]
+    rf = rel_feat_seq[:, T // 2]  # (B, ncv, nmv, rf_dim)
+    lg_r = rel_probe(rf)
+    pairs = rows_mask[:, :, None] * mv_mask[:, None, :]
+    unpaired_f = (~told_mask).float()[:, None, None]
+    unpub = pairs * torch.where(unpaired_f > 0.5, torch.ones_like(link), 1.0 - link)
+
+    lv_t = (rel_true.abs() > RESPONDS).to(lg_r.dtype)
+    sg_t = (rel_true > 0.0).to(lg_r.dtype)
+    bce_l = F.binary_cross_entropy_with_logits(lg_r[..., 0], lv_t, reduction="none")
+    bce_s = F.binary_cross_entropy_with_logits(lg_r[..., 1], sg_t, reduction="none")
+
+    m_pos = unpub * lv_t
+    m_neg = unpub * (1.0 - lv_t)
+    sp = m_pos.sum()
+    sn = m_neg.sum()
+    hp = (sp > 0).to(lg_r.dtype)
+    hn = (sn > 0).to(lg_r.dtype)
+    l_live = (hp * (bce_l * m_pos).sum() / sp.clamp_min(1.0) + hn * (bce_l * m_neg).sum() / sn.clamp_min(1.0)) / (hp + hn).clamp_min(1.0)
+    l_sgn = (bce_s * m_pos).sum() / sp.clamp_min(1.0)
+    loss = l_live + l_sgn
+    if lg_r.shape[-1] >= 3:
+        loss = loss + 0.5 * (huber1(lg_r[..., 2], rel_true.abs().to(lg_r.dtype)) * m_pos).sum() / sp.clamp_min(1.0)
+    has_u = (unpub.sum() > 0).to(lg_r.dtype)
+    with torch.no_grad():
+        pl = (lg_r[..., 0] > 0).to(lv_t.dtype)
+        ps = (lg_r[..., 1] > 0).to(sg_t.dtype)
+        acc_live = float(((pl == lv_t) * unpub).sum().item() / max(1.0, float(unpub.sum().item())))
+        acc_sgn = float(((ps == sg_t) * m_pos).sum().item() / max(1.0, float(sp.item())))
+    return loss * has_u, dict(rel_live_acc=acc_live, rel_sgn_acc=acc_sgn)
+
+
+@torch.no_grad()
+def compute_gae_for_chunk(
+    chunk: TrajectoryChunk,
+    bootstrap_feats: Optional[dict[str, torch.Tensor]],
+    critic: BeliefPrivCritic,
+    *,
+    device: torch.device,
+    gamma: float = 0.995,
+    lam: float = 0.95,
+    ret_scale: RunningScale,
+    eval_batch: int = 256,
+) -> dict[str, float]:
+    """Evaluate `BeliefPrivCritic V(s_t, b_t)` over a long-horizon rollout chunk and fill GAE advantages/returns."""
+    assert chunk.priv_cv is not None and chunk.belief_cv is not None
+    B, L = chunk.batch_size, chunk.length
+    cm = chunk.rows_mask[:, None, :].expand(B, L, -1).reshape(B * L, -1)
+    mm = chunk.mv_mask[:, None, :].expand(B, L, -1).reshape(B * L, -1)
+
+    p_cv = chunk.priv_cv.reshape(B * L, *chunk.priv_cv.shape[2:])
+    p_mv = chunk.priv_mv.reshape(B * L, *chunk.priv_mv.shape[2:])
+    p_ed = chunk.priv_edge.reshape(B * L, *chunk.priv_edge.shape[2:])
+    p_g = chunk.priv_g.reshape(B * L, *chunk.priv_g.shape[2:])
+    b_cv = chunk.belief_cv.reshape(B * L, *chunk.belief_cv.shape[2:])
+    b_mv = chunk.belief_mv.reshape(B * L, *chunk.belief_mv.shape[2:])
+    b_g = chunk.belief_g.reshape(B * L, *chunk.belief_g.shape[2:])
+
+    was_train = critic.training
+    critic.eval()
+    vals = []
+    for i0 in range(0, B * L, max(1, int(eval_batch))):
+        i1 = min(B * L, i0 + max(1, int(eval_batch)))
+        v = critic(
+            p_cv[i0:i1].to(device, dtype=torch.float32),
+            p_mv[i0:i1].to(device, dtype=torch.float32),
+            p_ed[i0:i1].to(device, dtype=torch.float32),
+            cm[i0:i1].to(device, dtype=torch.float32),
+            mm[i0:i1].to(device, dtype=torch.float32),
+            p_g[i0:i1].to(device, dtype=torch.float32),
+            b_cv[i0:i1].to(device, dtype=torch.float32),
+            b_mv[i0:i1].to(device, dtype=torch.float32),
+            b_g[i0:i1].to(device, dtype=torch.float32),
+        )
+        vals.append(v.cpu())
+    V = torch.cat(vals, dim=0).reshape(B, L)
+
+    if bootstrap_feats is not None:
+        v_boot = critic(
+            bootstrap_feats["priv_cv"].to(device, dtype=torch.float32),
+            bootstrap_feats["priv_mv"].to(device, dtype=torch.float32),
+            bootstrap_feats["priv_edge"].to(device, dtype=torch.float32),
+            chunk.rows_mask.to(device, dtype=torch.float32),
+            chunk.mv_mask.to(device, dtype=torch.float32),
+            bootstrap_feats["priv_g"].to(device, dtype=torch.float32),
+            bootstrap_feats["belief_cv"].to(device, dtype=torch.float32),
+            bootstrap_feats["belief_mv"].to(device, dtype=torch.float32),
+            bootstrap_feats["belief_g"].to(device, dtype=torch.float32),
+        ).cpu() * bootstrap_feats["alive"].float()
+    else:
+        v_boot = torch.zeros(B, dtype=torch.float32)
+
+    if was_train:
+        critic.train()
+
+    # Compute raw undiscounted/discounted return scale first (linear scaling only, NO sigmoid!)
+    raw_ret = torch.zeros(B, L, dtype=torch.float32)
+    running = torch.zeros(B, dtype=torch.float32)
+    for t in reversed(range(L)):
+        not_done = (~chunk.done[:, t]).float()
+        running = chunk.reward[:, t] + float(gamma) * not_done * running
+        raw_ret[:, t] = running
+    valid_ret = raw_ret[chunk.step_valid]
+    scale = ret_scale.update(valid_ret) if valid_ret.numel() > 0 else ret_scale.scale
+
+    adv = torch.zeros(B, L, dtype=torch.float32)
+    gae = torch.zeros(B, dtype=torch.float32)
+    next_v = v_boot
+    for t in reversed(range(L)):
+        not_done = (~chunk.done[:, t]).float()
+        r_scaled = chunk.reward[:, t] / scale
+        delta = r_scaled + float(gamma) * next_v * not_done - V[:, t]
+        gae = delta + float(gamma) * float(lam) * not_done * gae
+        adv[:, t] = torch.where(chunk.step_valid[:, t], gae, torch.zeros_like(gae))
+        next_v = V[:, t]
+
+    returns = adv + V
+    # Normalize advantages across valid ticks
+    v_adv = adv[chunk.step_valid]
+    if v_adv.numel() > 1:
+        adv = torch.where(chunk.step_valid, (adv - v_adv.mean()) / v_adv.std().clamp_min(1e-5), torch.zeros_like(adv))
+    chunk.advantages = adv
+    chunk.returns = returns
+    return dict(
+        ret_scale=scale,
+        mean_raw_return=float(valid_ret.mean().item()) if valid_ret.numel() > 0 else 0.0,
+        mean_v=float(V[chunk.step_valid].mean().item()) if bool(chunk.step_valid.any()) else 0.0,
+    )
+
+
+@torch.no_grad()
+def compute_grpo_group_advantages(
+    group_chunks: list[TrajectoryChunk],
+    *,
+    gamma: float = 0.995,
+    ret_scale: RunningScale,
+) -> dict[str, float]:
+    """Compute exact GRPO group-normalized discounted returns across G rollouts on the SAME plant batch."""
+    G = len(group_chunks)
+    assert G >= 2, "GRPO requires grpo_group >= 2"
+    B, L = group_chunks[0].batch_size, group_chunks[0].length
+
+    raw_rets = []
+    valids = []
+    for ch in group_chunks:
+        rt = torch.zeros(B, L, dtype=torch.float32)
+        run = torch.zeros(B, dtype=torch.float32)
+        for t in reversed(range(L)):
+            not_done = (~ch.done[:, t]).float()
+            run = ch.reward[:, t] + float(gamma) * not_done * run
+            rt[:, t] = torch.where(ch.step_valid[:, t], run, torch.zeros_like(run))
+        raw_rets.append(rt)
+        valids.append(ch.step_valid)
+
+    R = torch.stack(raw_rets, dim=0)  # (G, B, L)
+    V_mask = torch.stack(valids, dim=0)
+    scale = ret_scale.update(R[V_mask]) if bool(V_mask.any()) else ret_scale.scale
+
+    # Group mean & std per (plant b, step t) across G rollouts
+    g_mean = R.mean(dim=0, keepdim=True)
+    g_std = R.std(dim=0, keepdim=True, unbiased=False).clamp_min(1e-3)
+    A = ((R - g_mean) / g_std).clamp(-6.0, 6.0)
+
+    for gi, ch in enumerate(group_chunks):
+        ch.advantages = torch.where(ch.step_valid, A[gi], torch.zeros_like(A[gi]))
+        ch.returns = torch.where(ch.step_valid, R[gi] / scale, torch.zeros_like(R[gi]))
+
+    return dict(
+        ret_scale=scale,
+        mean_raw_return=float(R[V_mask].mean().item()) if bool(V_mask.any()) else 0.0,
+        grpo_std=float(g_std.mean().item()),
+    )
+
+
+def dagger_update_step(
+    net: SQ.SeqAIO,
+    opt: torch.optim.Optimizer,
+    mb: dict[str, Any],
+    *,
+    huber_beta: float = 0.15,
+    rel_probe: Optional[nn.Linear] = None,
+    rel_popt: Optional[torch.optim.Optimizer] = None,
+    rel_id_coef: float = 0.02,
+    clip: float = 1.0,
+    grad_ckpt: bool = True,
+) -> dict[str, float]:
+    """Single parallel `(B, T)` Online DAgger update via `SeqAIO.steps_parallel`.
+
+    STRICT INVARIANT: Blind/unpaired episodes (`told_mask == 0`) receive ZERO teacher action
+    supervision and contribute ONLY to the lightweight `--rel-id-coef` unpublished-pair probe.
+    """
+    net.train()
+    opt.zero_grad(set_to_none=True)
+    if rel_popt is not None:
+        rel_popt.zero_grad(set_to_none=True)
+
+    mean, _, mask, _, aux = net.steps_parallel(
+        mb["obs"],
+        mb["prev"],
+        mem_in=mb["mem_in"],
+        rel0=mb["rel0"],
+        ahead=mb["ahead"],
+        need_read=False,
+        grad_ckpt=grad_ckpt,
+        return_aux=True,
+    )
+    a_pred = torch.tanh(mean) * mask
+    told_f = mb["told_mask"].float()[:, None, None]
+    valid_f = mb["step_valid"].float()[:, :, None]
+    w_el = told_f * valid_f * mask * mb["shock_weight"][:, :, None]
+    w_sum = w_el.sum()
+
+    has_told = float(w_sum.item()) > 0.0 and mb["act_teacher"] is not None
+    if has_told:
+        act_err = F.smooth_l1_loss(a_pred, mb["act_teacher"], beta=float(huber_beta), reduction="none")
+        l_act = (act_err * w_el).sum() / w_sum.clamp_min(1.0)
+        with torch.no_grad():
+            mae = ((a_pred - mb["act_teacher"]).abs() * told_f * valid_f * mask).sum() / (told_f * valid_f * mask).sum().clamp_min(1.0)
+            mae_val = float(mae.item())
+    else:
+        l_act = a_pred.sum() * 0.0
+        mae_val = 0.0
+
+    total_loss = l_act
+    rel_stats: dict[str, float] = {}
+    l_rel_val = 0.0
+    if rel_probe is not None and rel_id_coef > 0.0 and aux.get("rel_feat") is not None and mb.get("rel_true") is not None:
+        l_rel, rel_stats = _compute_rel_probe_loss(
+            rel_probe,
+            aux["rel_feat"],
+            mb["rel_true"],
+            mb["rows_mask"],
+            mb["mv_mask"],
+            mb["link"],
+            mb["told_mask"],
+        )
+        total_loss = total_loss + float(rel_id_coef) * l_rel
+        l_rel_val = float(l_rel.detach().item())
+
+    grad_norm = 0.0
+    if total_loss.requires_grad and (has_told or l_rel_val > 0.0):
+        total_loss.backward()
+        grad_norm = float(clip_actor_grad(net, opt, clip))
+        if math.isfinite(grad_norm):
+            opt.step()
+            if rel_probe is not None and rel_popt is not None:
+                torch.nn.utils.clip_grad_norm_(rel_probe.parameters(), clip)
+                rel_popt.step()
+
+    with torch.no_grad():
+        m_act = valid_f * mask
+        act_rms = float(((a_pred * a_pred * m_act).sum() / m_act.sum().clamp_min(1.0)).sqrt().item())
+        act_sat = float((((a_pred.abs() > 0.95) & (m_act > 0.5)).float().sum() / m_act.sum().clamp_min(1.0)).item())
+
+    out = dict(
+        loss_act=float(l_act.detach().item()),
+        loss_rel=l_rel_val,
+        mae=mae_val,
+        grad_norm=grad_norm,
+        act_rms=act_rms,
+        act_sat=act_sat,
+        told_frac=float(mb["told_mask"].float().mean().item()),
+    )
+    out.update(rel_stats)
+    return out
+
+
+def rl_update_step(
+    net: SQ.SeqAIO,
+    log_std: nn.Parameter,
+    opt: torch.optim.Optimizer,
+    std_opt: torch.optim.Optimizer,
+    mb: dict[str, Any],
+    *,
+    critic: Optional[BeliefPrivCritic] = None,
+    copt: Optional[torch.optim.Optimizer] = None,
+    rel_probe: Optional[nn.Linear] = None,
+    rel_popt: Optional[torch.optim.Optimizer] = None,
+    clip_eps: float = 0.20,
+    ent_coef: float = 1e-3,
+    kl_coef: float = 0.02,
+    dagger_aux: float = 0.0,
+    huber_beta: float = 0.15,
+    rel_id_coef: float = 0.02,
+    clip: float = 1.0,
+    grad_ckpt: bool = True,
+) -> dict[str, float]:
+    """Single parallel `(B, T)` Belief-Aware Asymmetric PPO / GRPO update via `SeqAIO.steps_parallel`."""
+    net.train()
+    opt.zero_grad(set_to_none=True)
+    std_opt.zero_grad(set_to_none=True)
+    if rel_popt is not None:
+        rel_popt.zero_grad(set_to_none=True)
+
+    mean, _, mask, _, aux = net.steps_parallel(
+        mb["obs"],
+        mb["prev"],
+        mem_in=mb["mem_in"],
+        rel0=mb["rel0"],
+        ahead=mb["ahead"],
+        need_read=False,
+        grad_ckpt=grad_ckpt,
+        return_aux=True,
+    )
+    B, T, nmv = mean.shape
+    ls = log_std.view(1, 1, -1).expand(B, T, nmv) if log_std.ndim == 1 else log_std.view(1, 1, 1).expand(B, T, nmv)
+    new_logp, ent = squashed_gaussian_log_prob(mean, ls, mb["act_raw"], mask)
+
+    valid = mb["step_valid"].float()
+    v_sum = valid.sum().clamp_min(1.0)
+    log_ratio = (new_logp - mb["old_logp"]).clamp(-10.0, 10.0)
+    ratio = log_ratio.exp()
+    adv = mb["advantages"]
+
+    pg1 = ratio * adv
+    pg2 = ratio.clamp(1.0 - float(clip_eps), 1.0 + float(clip_eps)) * adv
+    l_pg = -(torch.minimum(pg1, pg2) * valid).sum() / v_sum
+    l_ent = -(ent * valid).sum() / v_sum
+
+    # Lightweight anti-forgetting KL anchor to Stage A reference policy mean
+    l_kl_val = 0.0
+    l_kl = mean.sum() * 0.0
+    if kl_coef > 0.0 and mb.get("ref_mean") is not None:
+        kl_step = (0.5 * ((mean - mb["ref_mean"]) ** 2) * mask).sum(dim=-1) / mask.sum(dim=-1).clamp_min(1.0)
+        l_kl = (kl_step * valid).sum() / v_sum
+        l_kl_val = float(l_kl.detach().item())
+
+    # Optional told-only DAgger auxiliary stabilizer
+    l_dag_val = 0.0
+    l_dag = mean.sum() * 0.0
+    if dagger_aux > 0.0 and mb.get("act_teacher") is not None:
+        told_f = mb["told_mask"].float()[:, None, None]
+        w_el = told_f * valid[:, :, None] * mask * mb["shock_weight"][:, :, None]
+        if float(w_el.sum().item()) > 0.0:
+            a_det = torch.tanh(mean) * mask
+            l_dag = (F.smooth_l1_loss(a_det, mb["act_teacher"], beta=float(huber_beta), reduction="none") * w_el).sum() / w_el.sum().clamp_min(1.0)
+            l_dag_val = float(l_dag.detach().item())
+
+    l_rel_val = 0.0
+    l_rel = mean.sum() * 0.0
+    rel_stats: dict[str, float] = {}
+    if rel_probe is not None and rel_id_coef > 0.0 and aux.get("rel_feat") is not None and mb.get("rel_true") is not None:
+        l_rel, rel_stats = _compute_rel_probe_loss(
+            rel_probe,
+            aux["rel_feat"],
+            mb["rel_true"],
+            mb["rows_mask"],
+            mb["mv_mask"],
+            mb["link"],
+            mb["told_mask"],
+        )
+        l_rel_val = float(l_rel.detach().item())
+
+    total_loss = l_pg + float(ent_coef) * l_ent + float(kl_coef) * l_kl + float(dagger_aux) * l_dag + float(rel_id_coef) * l_rel
+    total_loss.backward()
+    grad_norm = float(clip_actor_grad(net, opt, clip))
+    torch.nn.utils.clip_grad_norm_([log_std], clip)
+    if math.isfinite(grad_norm):
+        opt.step()
+        std_opt.step()
+        with torch.no_grad():
+            log_std.clamp_(math.log(0.03), math.log(0.50))
+        if rel_probe is not None and rel_popt is not None:
+            torch.nn.utils.clip_grad_norm_(rel_probe.parameters(), clip)
+            rel_popt.step()
+
+    # Belief-Aware Asymmetric Critic update V(s_t, b_t)
+    v_loss_val = 0.0
+    if critic is not None and copt is not None and mb.get("priv_cv") is not None and mb.get("returns") is not None:
+        critic.train()
+        copt.zero_grad(set_to_none=True)
+        cm = mb["rows_mask"][:, None, :].expand(B, T, -1)
+        mm = mb["mv_mask"][:, None, :].expand(B, T, -1)
+        v_pred = critic(
+            mb["priv_cv"],
+            mb["priv_mv"],
+            mb["priv_edge"],
+            cm,
+            mm,
+            mb["priv_g"],
+            mb["belief_cv"],
+            mb["belief_mv"],
+            mb["belief_g"],
+        )
+        v_err = F.huber_loss(v_pred, mb["returns"], delta=2.0, reduction="none")
+        l_v = (v_err * valid).sum() / v_sum
+        l_v.backward()
+        torch.nn.utils.clip_grad_norm_(critic.parameters(), clip)
+        copt.step()
+        v_loss_val = float(l_v.detach().item())
+
+    with torch.no_grad():
+        clip_frac = float((((ratio - 1.0).abs() > float(clip_eps)).float() * valid).sum().item() / float(v_sum.item()))
+        approx_kl = float((((ratio - 1.0) - log_ratio) * valid).sum().item() / float(v_sum.item()))
+        a_det = torch.tanh(mean) * mask
+        m_act = valid[:, :, None] * mask
+        act_rms = float(((a_det * a_det * m_act).sum() / m_act.sum().clamp_min(1.0)).sqrt().item())
+        act_sat = float((((a_det.abs() > 0.95) & (m_act > 0.5)).float().sum() / m_act.sum().clamp_min(1.0)).item())
+
+    out = dict(
+        loss_pg=float(l_pg.detach().item()),
+        loss_v=v_loss_val,
+        loss_kl=l_kl_val,
+        loss_dag=l_dag_val,
+        loss_rel=l_rel_val,
+        ent=float((-l_ent).detach().item()),
+        std=float(log_std.detach().exp().mean().item()),
+        clip_frac=clip_frac,
+        approx_kl=approx_kl,
+        grad_norm=grad_norm,
+        act_rms=act_rms,
+        act_sat=act_sat,
+    )
+    out.update(rel_stats)
+    return out
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description="Zero-differentiable black-box DAgger / Belief-Aware PPO / GRPO trainer.")
+    ap.add_argument("--mode", choices=("dagger", "ppo", "grpo"), default="dagger")
+    ap.add_argument("--out", type=Path, required=True, help="Output run directory (checkpoints, metrics.jsonl, run.json)")
+    ap.add_argument("--init", type=Path, default=None, help="Hot-start checkpoint (e.g. Stage 10 best.pt r510)")
+    ap.add_argument("--resume", action="store_true", help="Resume from <out>/last.pt if present")
+    ap.add_argument("--seq", type=str, default="d512,l12,h8,m16,g2,q,u,f1,r2", help="SeqAIO spec when creating fresh net")
+    ap.add_argument("--w", type=int, default=SQ.W, help="SeqAIO temporal attention window width")
+    ap.add_argument("--device", type=str, default="auto", help="'cuda', 'cpu', or 'auto'")
+    ap.add_argument("--amp", action="store_true", help="Enable BF16 AMP on CUDA inside SeqAIO.steps_parallel")
+    ap.add_argument("--grad-ckpt", action="store_true", default=True, help="Gradient checkpoint Transformer layers")
+    ap.add_argument("--no-grad-ckpt", dest="grad_ckpt", action="store_false")
+
+    # Environment & Black-Box Distribution
+    ap.add_argument("--mixture", type=str, default="nodiff_curriculum")
+    ap.add_argument("--sizes", type=str, default="12x5:0.50,24x10:0.30,48x20:0.20")
+    ap.add_argument("--batch-12", type=int, default=32)
+    ap.add_argument("--batch-24", type=int, default=16)
+    ap.add_argument("--batch-48", type=int, default=8)
+    ap.add_argument("--mech-prob", type=float, default=0.25, help="Share of 18 MIT mech-dev mechanistic batches (0.20-0.30)")
+    ap.add_argument("--mech-batch", type=int, default=16, help="Batch size for mech-dev batches")
+    ap.add_argument("--unpaired", type=float, default=0.22, help="Blind/unpaired episode share (never supervised by teacher)")
+    ap.add_argument("--faults", type=float, default=0.10)
+    ap.add_argument("--stay-min", type=int, default=2, help="Min consecutive windows per plant (--stay 2..4)")
+    ap.add_argument("--stay-max", type=int, default=4, help="Max consecutive windows per plant")
+    ap.add_argument("--prefetch-workers", type=int, default=2, help="Background CPU batch/teacher producer threads")
+    ap.add_argument("--prefetch-size", type=int, default=6)
+    ap.add_argument("--replay-chunks", type=int, default=16, help="Max recent trajectory chunks per size bucket (DAgger)")
+
+    # Teacher (Stage A & optional Stage B aux)
+    ap.add_argument("--teacher", choices=("public_mpc", "static", "adaptive"), default="public_mpc")
+    ap.add_argument("--teacher-horizon", type=int, default=60)
+    ap.add_argument("--teacher-move-supp", type=float, default=0.65)
+    ap.add_argument("--teacher-relin", type=int, default=24)
+    ap.add_argument("--teacher-mix", type=float, default=0.15, help="Stage A teacher-driven rollout fraction (85%% student / 15%% teacher)")
+    ap.add_argument("--teacher-noise", type=float, default=0.05, help="Light exploration noise on teacher-driven episodes")
+    ap.add_argument("--huber-beta", type=float, default=0.15)
+    ap.add_argument("--shock-w", type=float, default=0.35, help="Up-weight per 4-band CV excursion")
+    ap.add_argument("--persist-w", type=float, default=1.5, help="Extra weight on persistent steady-state offset steps")
+
+    # Sequence Parallel Update & Rollout Horizon
+    ap.add_argument("--rollout-steps", type=int, default=256, help="no_grad rollout length per chunk (256-720 for Stage B)")
+    ap.add_argument("--ahead", type=int, default=32, help="Prefix context steps for steps_parallel")
+    ap.add_argument("--win-len", type=int, default=64, help="Active parallel training window T for steps_parallel")
+    ap.add_argument("--snap-stride", type=int, default=32, help="Stride between saved DeltaNet rel0 snapshots")
+    ap.add_argument("--train-batch", type=int, default=32, help="Parallel minibatch size for 12x5 (auto-scaled for 24x10/48x20)")
+    ap.add_argument("--updates-per-chunk", type=int, default=12, help="Parallel GPU updates per collected chunk (DAgger)")
+
+    # Stage B PPO / GRPO Hyperparameters
+    ap.add_argument("--ppo-epochs", type=int, default=3)
+    ap.add_argument("--grpo-group", type=int, default=4, help="Number of rollouts per plant group in --mode grpo")
+    ap.add_argument("--gamma", type=float, default=0.995)
+    ap.add_argument("--gae-lam", type=float, default=0.95)
+    ap.add_argument("--clip-eps", type=float, default=0.20)
+    ap.add_argument("--ent-coef", type=float, default=1e-3)
+    ap.add_argument("--kl-coef", type=float, default=0.02, help="Anti-forgetting KL weight to frozen Stage A reference policy")
+    ap.add_argument("--dagger-aux", type=float, default=0.12, help="Optional Stage A told-only DAgger auxiliary loss weight in Stage B")
+    ap.add_argument("--init-std", type=float, default=0.18, help="Initial Gaussian exploration std for Stage B")
+    ap.add_argument("--fail-penalty", type=float, default=0.0, help="Optional extra terminal cliff beyond Hflash L_FAIL=500")
+    ap.add_argument("--critic-lr", type=float, default=3e-4)
+    ap.add_argument("--critic-d", type=int, default=256)
+
+    # Optimizer, Schedule, Probe, EMA
+    ap.add_argument("--opt", choices=("muon", "adamw"), default="muon")
+    ap.add_argument("--lr", type=float, default=1.2e-4)
+    ap.add_argument("--wd", type=float, default=1e-2)
+    ap.add_argument("--beta2", type=float, default=0.95)
+    ap.add_argument("--muon-mom", type=float, default=0.95)
+    ap.add_argument("--bias-lr-mult", type=float, default=2.0)
+    ap.add_argument("--clip", type=float, default=1.0)
+    ap.add_argument("--ema", type=float, default=0.995)
+    ap.add_argument("--rel-id-coef", type=float, default=0.02)
+    ap.add_argument("--warmup", type=int, default=60)
+    ap.add_argument("--total-updates", type=int, default=40000)
+
+    # Budget, Checkpointing, Elastic MuLoCo, Quiet Hours
+    ap.add_argument("--rows", type=int, default=10000, help="Outer log rows / iterations to run")
+    ap.add_argument("--hours", type=float, default=24.0, help="Wall-clock budget in hours")
+    ap.add_argument("--save-every", type=int, default=10, help="Save last.pt every N rows")
+    ap.add_argument("--eval-snap-every", type=int, default=20, help="Write eval/rowN.pt snapshot every N rows")
+    ap.add_argument("--seed", type=int, default=10_000_000)
+    ap.add_argument("--diloco-hub", type=str, default="")
+    ap.add_argument("--diloco-h", type=int, default=64)
+    ap.add_argument("--diloco-worker", type=str, default="")
+    ap.add_argument("--diloco-compress", choices=("int8", "bf16", "fp32"), default="int8")
+    ap.add_argument("--diloco-timeout", type=float, default=300.0)
+    ap.add_argument("--quiet-hours", type=str, default="")
+    ap.add_argument("--quiet-tz", type=str, default="Asia/Shanghai")
+    return ap
+
+
+def _load_or_init_net(a: argparse.Namespace, device: torch.device) -> tuple[SQ.SeqAIO, Optional[dict[str, Any]], bool]:
+    """Load resumed checkpoint or hot-start `--init` checkpoint or fresh `SeqAIO`."""
+    resumed = False
+    ck = None
+    last_pt = a.out / "last.pt"
+    if a.resume and last_pt.exists():
+        ck = N.safe_torch_load(last_pt, map_location="cpu")
+        resumed = True
+    elif a.init is not None:
+        ck = N.safe_torch_load(a.init, map_location="cpu")
+
+    if ck is not None:
+        pairs = (ck.get("raw") or ck["model"]).get("pairs")
+        if pairs is not None and "seq" in pairs:
+            asked, w = SQ.of_buffer(pairs["seq"])
+            actor_sd = (ck.get("raw") or ck["model"])["actor"] if resumed else ck["model"]["actor"]
+            net = SQ.SeqAIO(asked, w, actor_sd["read.2.weight"].shape[0])
+            net.actor.load_state_dict(actor_sd)
+            net.unpaired = float(a.unpaired)
+            return net.to(device), ck, resumed
+
+    net = SQ.SeqAIO(a.seq, a.w)
+    net.unpaired = float(a.unpaired)
+    return net.to(device), ck, resumed
+
+
+def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
+    a = _build_parser().parse_args(argv)
+    assert_zero_leakage(check_imports=True)
+    a.out.mkdir(parents=True, exist_ok=True)
+    (a.out / "eval").mkdir(parents=True, exist_ok=True)
+
+    if a.device == "auto":
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    else:
+        device = torch.device(a.device)
+
+    net, init_ck, resumed = _load_or_init_net(a, device)
+    net.amp = bool(a.amp and device.type == "cuda")
+    net.actor.grad_ckpt = bool(a.grad_ckpt)
+
+    # Frozen Stage A reference actor for Stage B KL anchor
+    ref_net: Optional[SQ.SeqAIO] = None
+    if a.mode in ("ppo", "grpo") and a.kl_coef > 0.0:
+        ref_net = copy.deepcopy(net).eval()
+        for p in ref_net.parameters():
+            p.requires_grad_(False)
+        ref_net.amp = net.amp
+
+    # EMA shadow copy (saved as `model` in checkpoints for smooth eval/deploy)
+    ema = EMA(net, a.ema) if a.ema > 0.0 else None
+    if resumed and ema is not None and init_ck is not None and "model" in init_ck and "actor" in init_ck["model"]:
+        ema.shadow.actor.load_state_dict(init_ck["model"]["actor"])
+        ema.n = int(init_ck.get("ema_n", 0))
+
+    opt = build_actor_optimizer(net, a)
+
+    # Unpublished-pair DeltaNet linear probe
+    rel_probe: Optional[nn.Linear] = None
+    rel_popt: Optional[torch.optim.Optimizer] = None
+    if a.rel_id_coef > 0.0 and getattr(net.actor, "rel", 0) > 0:
+        rel_probe = nn.Linear(SQ.rel_feat_dim(net.actor.rel), 3 if net.actor.rel >= 2 else 2).to(device)
+        rel_popt = torch.optim.AdamW(rel_probe.parameters(), lr=3e-3, weight_decay=1e-2, **_fused_kw(rel_probe))
+        if init_ck is not None and isinstance(init_ck.get("rel_probe"), dict):
+            try:
+                rel_probe.load_state_dict(init_ck["rel_probe"])
+            except Exception:
+                pass
+        if resumed and init_ck is not None and isinstance(init_ck.get("rel_popt"), dict):
+            try:
+                rel_popt.load_state_dict(init_ck["rel_popt"])
+            except Exception:
+                pass
+
+    # Stage B Belief-Aware Asymmetric Critic & exploration log_std
+    critic: Optional[BeliefPrivCritic] = None
+    copt: Optional[torch.optim.Optimizer] = None
+    log_std: Optional[nn.Parameter] = None
+    std_opt: Optional[torch.optim.Optimizer] = None
+    if a.mode in ("ppo", "grpo"):
+        log_std = nn.Parameter(torch.full((1,), math.log(max(0.03, float(a.init_std))), dtype=torch.float32, device=device))
+        if resumed and init_ck is not None and init_ck.get("log_std") is not None:
+            with torch.no_grad():
+                log_std.copy_(init_ck["log_std"].to(device))
+        std_opt = torch.optim.Adam([log_std], lr=3e-4)
+        if a.mode == "ppo":
+            critic = BeliefPrivCritic(d=a.critic_d).to(device)
+            copt = torch.optim.AdamW(critic.parameters(), lr=a.critic_lr, weight_decay=1e-4, **_fused_kw(critic))
+            if resumed and init_ck is not None and isinstance((init_ck.get("model") or {}).get("critic"), dict):
+                try:
+                    critic.load_state_dict(init_ck["model"]["critic"])
+                except Exception:
+                    pass
+            if resumed and init_ck is not None and isinstance(init_ck.get("copt"), dict):
+                try:
+                    copt.load_state_dict(init_ck["copt"])
+                except Exception:
+                    pass
+
+    if resumed and init_ck is not None and isinstance(init_ck.get("opt"), dict):
+        try:
+            opt.load_state_dict(init_ck["opt"])
+        except Exception:
+            pass
+
+    # Elastic MuLoCo Hub Client
+    diloco: Optional[DiLoCoClient] = None
+    if a.diloco_hub:
+        dmeta = (init_ck.get("diloco") or {}) if (resumed and init_ck) else {}
+        diloco = DiLoCoClient(
+            a.diloco_hub,
+            a.diloco_h,
+            worker=a.diloco_worker,
+            compress=a.diloco_compress,
+            timeout=a.diloco_timeout,
+            round_idx=int(dmeta.get("round", 0)),
+            hub_lr=dmeta.get("hub_lr"),
+        )
+        pull_res = diloco.pull_weights(net, critic=critic, rel_probe=rel_probe)
+        if ema is not None and pull_res.get("pulled"):
+            ema.shadow.actor.load_state_dict(net.actor.state_dict())
+        print(dumps(dict(diloco_init=pull_res)), flush=True)
+
+    # Counters
+    start_row = int(init_ck.get("iter", 0)) if (resumed and init_ck) else 0
+    updates = int(init_ck.get("updates", 0)) if (resumed and init_ck) else 0
+    samples = int(init_ck.get("samples", 0)) if (resumed and init_ck) else 0
+    prev_hours = float(init_ck.get("hours", 0.0)) if (resumed and init_ck) else 0.0
+    t_start = time.time()
+
+    def elapsed_hours() -> float:
+        return prev_hours + (time.time() - t_start) / 3600.0
+
+    # Write run.json metadata (compatible with train_status.py & site_progress.py)
+    run_meta = sanitize_paths(
+        dict(
+            trainer="nodiff",
+            mode=a.mode,
+            seq=SQ.said(SQ.spec(SQ.of_buffer(net.pairs.seq)[0])),
+            w=net.w,
+            mixture=a.mixture,
+            mech_prob=a.mech_prob,
+            unpaired=a.unpaired,
+            teacher=a.teacher,
+            rollout_steps=a.rollout_steps,
+            ahead=a.ahead,
+            win_len=a.win_len,
+            lr=a.lr,
+            opt=a.opt,
+            kl_coef=a.kl_coef if a.mode != "dagger" else 0.0,
+            gamma=a.gamma if a.mode != "dagger" else None,
+            init=str(a.init) if a.init else None,
+            diloco_hub=a.diloco_hub or None,
+            diloco_worker=a.diloco_worker or None,
+        )
+    )
+    (a.out / "run.json").write_text(json.dumps(run_meta, indent=2) + "\n", encoding="utf-8")
+
+    # Black-box environment factory + async CPU prefetcher
+    size_weights = parse_size_weights(a.sizes)
+    batch_by_size = {(12, 5): a.batch_12, (24, 10): a.batch_24, (48, 20): a.batch_48}
+    need_teacher = (a.mode == "dagger") or (a.dagger_aux > 0.0)
+    seed_base = sanitize_train_seed(a.seed + start_row * 1009 + (hash(a.diloco_worker) & 0xFFFF))
+    factory = NoDiffEnvFactory(
+        size_weights=size_weights,
+        batch_by_size=batch_by_size,
+        mixture=a.mixture,
+        mech_prob=a.mech_prob,
+        mech_batch=a.mech_batch,
+        unpaired_prob=a.unpaired,
+        faults_prob=a.faults,
+        stay_min=a.stay_min,
+        stay_max=a.stay_max,
+        teacher_mode=a.teacher if need_teacher else None,
+        teacher_horizon=a.teacher_horizon,
+        teacher_move_suppression=a.teacher_move_supp,
+        teacher_relin_every=a.teacher_relin,
+        base_seed=seed_base,
+    )
+    prefetch = AsyncBatchPrefetcher(factory, workers=a.prefetch_workers, maxsize=a.prefetch_size)
+    if a.prefetch_workers > 0:
+        prefetch.start()
+
+    replay = SequenceReplayBuffer(max_chunks_per_size=a.replay_chunks)
+    ret_scale = RunningScale(init_scale=15.0)
+    sample_rng = torch.Generator(device="cpu").manual_seed(seed_base + 7)
+    metrics_path = a.out / "metrics.jsonl"
+
+    def _tb_for_dims(dims: tuple[int, int]) -> int:
+        if dims == (48, 20):
+            return max(2, a.train_batch // 4)
+        if dims == (24, 10):
+            return max(4, a.train_batch // 2)
+        return max(4, a.train_batch)
+
+    def _save_ckpt(name: str) -> None:
+        shown = ema.shadow if ema is not None else net
+        model_d: dict[str, Any] = dict(
+            actor={k: v.detach().cpu() for k, v in shown.actor.state_dict().items()},
+            pairs={k: v.detach().cpu() for k, v in shown.pairs.state_dict().items()},
+        )
+        if critic is not None:
+            model_d["critic"] = {k: v.detach().cpu() for k, v in critic.state_dict().items()}
+        payload: dict[str, Any] = dict(
+            model=model_d,
+            opt=opt.state_dict(),
+            iter=cur_row,
+            updates=updates,
+            samples=samples,
+            hours=elapsed_hours(),
+            config=dict(run_meta, canonical=True),
+        )
+        if ema is not None:
+            payload["raw"] = dict(
+                actor={k: v.detach().cpu() for k, v in net.actor.state_dict().items()},
+                pairs={k: v.detach().cpu() for k, v in net.pairs.state_dict().items()},
+            )
+            payload["ema_n"] = ema.n
+        if rel_probe is not None and rel_popt is not None:
+            payload["rel_probe"] = {k: v.detach().cpu() for k, v in rel_probe.state_dict().items()}
+            payload["rel_popt"] = rel_popt.state_dict()
+        if copt is not None:
+            payload["copt"] = copt.state_dict()
+        if log_std is not None:
+            payload["log_std"] = log_std.detach().cpu()
+        if diloco is not None:
+            payload["diloco"] = diloco.state_meta()
+        atomic_save(payload, a.out / f"{name}.pt")
+
+    def _save_eval_snap(row_idx: int) -> None:
+        shown = ema.shadow if ema is not None else net
+        snap = dict(
+            model=dict(
+                actor=pack_eval_state(shown.actor.state_dict()),
+                pairs={k: v.detach().cpu() for k, v in shown.pairs.state_dict().items()},
+            ),
+            config=dict(run_meta, canonical=True),
+            iter=row_idx,
+            hours=elapsed_hours(),
+            updates=updates,
+            samples=samples,
+            eval_snap=True,
+        )
+        atomic_save(snap, a.out / "eval" / f"row{row_idx}.pt")
+
+    # Active multi-window stay state for Stage A DAgger (carries plant & memory across --stay 2..4!)
+    active_ready: Optional[ReadyBatch] = None
+    active_stay_left = 0
+    active_state = None
+    active_h = None
+    active_prev = None
+    active_k = 0
+    cur_row = start_row
+    last_log: dict[str, Any] = {}
+
+    try:
+        for row_offset in range(1, a.rows + 1):
+            if elapsed_hours() >= a.hours:
+                break
+
+            # Respect host quiet hours (e.g. guomao 00:00-10:30 Asia/Shanghai)
+            if a.quiet_hours:
+                wait_s = quiet_sleep_seconds(a.quiet_hours, a.quiet_tz)
+                if wait_s > 0.0:
+                    print(dumps(dict(quiet_pause=a.quiet_hours, tz=a.quiet_tz, resume_in_s=round(wait_s, 1))), flush=True)
+                    _save_ckpt("last")
+                    while True:
+                        rem = quiet_sleep_seconds(a.quiet_hours, a.quiet_tz)
+                        if rem <= 0.0:
+                            break
+                        time.sleep(min(60.0, rem))
+                    if diloco is not None:
+                        pull_res = diloco.pull_weights(net, critic=critic, rel_probe=rel_probe)
+                        if ema is not None and pull_res.get("pulled"):
+                            ema.shadow.actor.load_state_dict(net.actor.state_dict())
+                        print(dumps(dict(quiet_resume=pull_res)), flush=True)
+
+            cur_row = start_row + row_offset
+            t_row0 = time.time()
+            row_updates = 0
+            row_env_steps = 0
+            row_metrics: dict[str, list[float]] = {}
+
+            def _acc(d: dict[str, Any]) -> None:
+                for k_, v_ in d.items():
+                    if isinstance(v_, (int, float)) and math.isfinite(float(v_)):
+                        row_metrics.setdefault(k_, []).append(float(v_))
+
+            # ------------------------------------------------------------------
+            # STAGE A: Online Black-Box DAgger
+            # ------------------------------------------------------------------
+            if a.mode == "dagger":
+                if active_ready is None or active_stay_left <= 0:
+                    active_ready = prefetch.get()
+                    active_stay_left = active_ready.stay_windows
+                    active_state = None
+                    active_h = None
+                    active_prev = None
+                    active_k = 0
+                elif active_k >= HORIZON:
+                    # Cross window boundary cleanly onto next_window when previous chunk ended at HORIZON
+                    b_cpu = active_ready.batch.to("cpu") if active_ready.batch.device.type != "cpu" else active_ready.batch
+                    b_next = hflash.next_window(b_cpu)
+                    active_ready = ReadyBatch(
+                        batch=b_next,
+                        teacher=active_ready.teacher,
+                        dims=active_ready.dims,
+                        is_mech=active_ready.is_mech,
+                        seed=active_ready.seed,
+                        stay_windows=active_ready.stay_windows,
+                        unpaired=active_ready.unpaired,
+                    )
+                    if active_state is not None:
+                        st_cpu = active_state.to("cpu") if hasattr(active_state, "to") else active_state
+                        active_state = hflash.resume(b_next, st_cpu)
+                    if active_ready.teacher is not None:
+                        active_ready.teacher.resume(b_next)
+                    active_k = 0
+
+                chunk, cinfo = collect_rollout_chunk(
+                    net,
+                    active_ready,
+                    device=device,
+                    rollout_steps=a.rollout_steps,
+                    snap_stride=a.snap_stride,
+                    teacher_mix=a.teacher_mix,
+                    teacher_noise=a.teacher_noise,
+                    shock_w=a.shock_w,
+                    persist_w=a.persist_w,
+                    stochastic=False,
+                    collect_priv=False,
+                    need_teacher=True,
+                    need_rel_labels=(rel_probe is not None),
+                    state_in=active_state,
+                    actor_h_in=active_h,
+                    actor_prev_in=active_prev,
+                    start_k=active_k,
+                )
+                active_stay_left -= 1
+                active_ready = ReadyBatch(
+                    batch=cinfo["batch"],
+                    teacher=active_ready.teacher,
+                    dims=active_ready.dims,
+                    is_mech=active_ready.is_mech,
+                    seed=active_ready.seed,
+                    stay_windows=active_ready.stay_windows,
+                    unpaired=active_ready.unpaired,
+                )
+                active_state = cinfo["state"]
+                active_h = cinfo["actor_h"]
+                active_prev = cinfo["actor_prev"]
+                active_k = cinfo["next_k"]
+                # Clear recurrent memory & teacher observer on episodes that tripped during the chunk
+                failed_m = cinfo["ever_failed"]
+                if bool(failed_m.any()):
+                    keep = (~failed_m).to(device=device, dtype=torch.float32)
+                    if active_h is not None:
+                        active_h = active_h * keep[None, :, None]
+                    if active_prev is not None:
+                        active_prev = active_prev * keep[:, None]
+                    if active_ready.teacher is not None:
+                        active_ready.teacher.restart(failed_m)
+
+                replay.add(chunk)
+                row_env_steps += int(cinfo["env_steps"])
+                _acc(
+                    dict(
+                        h5_loss=cinfo["mean_h5_loss"],
+                        fail=cinfo["fail_rate"],
+                        roll_act_rms=cinfo["act_rms"],
+                        roll_act_sat=cinfo["act_sat"],
+                        is_mech=1.0 if chunk.is_mech else 0.0,
+                    )
+                )
+
+                for _ in range(max(1, int(a.updates_per_chunk))):
+                    cur_lr = (
+                        diloco.hub_lr
+                        if (diloco is not None and diloco.hub_lr is not None)
+                        else _lr_schedule(updates, a.total_updates, a.lr, a.warmup)
+                    )
+                    _set_opt_lr(opt, cur_lr)
+                    avail = replay.sizes_ready()
+                    # Bias 50% toward just-collected dims so on-policy DAgger stays ultra-fresh
+                    pick_dims = chunk.dims if float(torch.rand(1, generator=sample_rng).item()) < 0.5 else avail[int(torch.randint(len(avail), (1,), generator=sample_rng).item())]
+                    mb = replay.sample_subwindow(
+                        ahead=a.ahead,
+                        win_len=a.win_len,
+                        batch_size=_tb_for_dims(pick_dims),
+                        dims=pick_dims,
+                        rng=sample_rng,
+                        device=device,
+                    )
+                    ust = dagger_update_step(
+                        net,
+                        opt,
+                        mb,
+                        huber_beta=a.huber_beta,
+                        rel_probe=rel_probe,
+                        rel_popt=rel_popt,
+                        rel_id_coef=a.rel_id_coef,
+                        clip=a.clip,
+                        grad_ckpt=a.grad_ckpt,
+                    )
+                    if ema is not None:
+                        ema.update(net)
+                    updates += 1
+                    row_updates += 1
+                    _acc(ust)
+
+            # ------------------------------------------------------------------
+            # STAGE B: Belief-Aware Asymmetric PPO / GRPO
+            # ------------------------------------------------------------------
+            else:
+                assert log_std is not None and std_opt is not None
+                ready = prefetch.get()
+                on_policy_buf = SequenceReplayBuffer(max_chunks_per_size=max(4, a.grpo_group + 1))
+
+                if a.mode == "ppo":
+                    assert critic is not None and copt is not None
+                    chunk, cinfo = collect_rollout_chunk(
+                        net,
+                        ready,
+                        device=device,
+                        rollout_steps=a.rollout_steps,
+                        snap_stride=a.snap_stride,
+                        teacher_mix=0.0,
+                        shock_w=a.shock_w,
+                        persist_w=a.persist_w,
+                        stochastic=True,
+                        log_std=log_std,
+                        ref_net=ref_net,
+                        collect_priv=True,
+                        need_teacher=(a.dagger_aux > 0.0),
+                        need_rel_labels=(rel_probe is not None),
+                        fail_penalty=a.fail_penalty,
+                    )
+                    gae_stats = compute_gae_for_chunk(
+                        chunk,
+                        cinfo["bootstrap_feats"],
+                        critic,
+                        device=device,
+                        gamma=a.gamma,
+                        lam=a.gae_lam,
+                        ret_scale=ret_scale,
+                    )
+                    on_policy_buf.add(chunk)
+                    row_env_steps += int(cinfo["env_steps"])
+                    _acc(
+                        dict(
+                            h5_loss=cinfo["mean_h5_loss"],
+                            fail=cinfo["fail_rate"],
+                            roll_act_rms=cinfo["act_rms"],
+                            is_mech=1.0 if chunk.is_mech else 0.0,
+                            **gae_stats,
+                        )
+                    )
+                else:
+                    # GRPO: G independent rollouts on the EXACT SAME plant batch
+                    group_chunks: list[TrajectoryChunk] = []
+                    for gi in range(max(2, int(a.grpo_group))):
+                        ch_g, ci_g = collect_rollout_chunk(
+                            net,
+                            ready,
+                            device=device,
+                            rollout_steps=a.rollout_steps,
+                            snap_stride=a.snap_stride,
+                            teacher_mix=0.0,
+                            shock_w=a.shock_w,
+                            persist_w=a.persist_w,
+                            stochastic=True,
+                            log_std=log_std,
+                            ref_net=ref_net,
+                            collect_priv=False,
+                            need_teacher=(a.dagger_aux > 0.0),
+                            need_rel_labels=(rel_probe is not None),
+                            fail_penalty=a.fail_penalty,
+                            rng_seed=ready.seed + gi * 10007,
+                        )
+                        group_chunks.append(ch_g)
+                        row_env_steps += int(ci_g["env_steps"])
+                        _acc(dict(h5_loss=ci_g["mean_h5_loss"], fail=ci_g["fail_rate"], roll_act_rms=ci_g["act_rms"]))
+                    grpo_stats = compute_grpo_group_advantages(group_chunks, gamma=a.gamma, ret_scale=ret_scale)
+                    _acc(dict(is_mech=1.0 if ready.is_mech else 0.0, **grpo_stats))
+                    for ch_g in group_chunks:
+                        on_policy_buf.add(ch_g)
+
+                n_subwins = max(1, (a.rollout_steps - a.ahead) // max(1, a.win_len))
+                n_rl_steps = max(1, int(a.ppo_epochs) * n_subwins)
+                for _ in range(n_rl_steps):
+                    cur_lr = (
+                        diloco.hub_lr
+                        if (diloco is not None and diloco.hub_lr is not None)
+                        else _lr_schedule(updates, a.total_updates, a.lr, a.warmup)
+                    )
+                    _set_opt_lr(opt, cur_lr)
+                    mb = on_policy_buf.sample_subwindow(
+                        ahead=a.ahead,
+                        win_len=a.win_len,
+                        batch_size=_tb_for_dims(ready.dims),
+                        dims=ready.dims,
+                        rng=sample_rng,
+                        device=device,
+                    )
+                    ust = rl_update_step(
+                        net,
+                        log_std,
+                        opt,
+                        std_opt,
+                        mb,
+                        critic=critic,
+                        copt=copt,
+                        rel_probe=rel_probe,
+                        rel_popt=rel_popt,
+                        clip_eps=a.clip_eps,
+                        ent_coef=a.ent_coef,
+                        kl_coef=a.kl_coef,
+                        dagger_aux=a.dagger_aux,
+                        huber_beta=a.huber_beta,
+                        rel_id_coef=a.rel_id_coef,
+                        clip=a.clip,
+                        grad_ckpt=a.grad_ckpt,
+                    )
+                    if ema is not None:
+                        ema.update(net)
+                    updates += 1
+                    row_updates += 1
+                    _acc(ust)
+
+            samples += row_env_steps
+
+            # Elastic MuLoCo sync at clean row boundary
+            diloco_res = None
+            if diloco is not None:
+                diloco.record(row_updates, row_env_steps)
+                diloco_res = diloco.maybe_sync(net, critic, rel_probe=rel_probe)
+                if diloco_res and diloco_res.get("accepted") and ema is not None:
+                    # Gently align EMA toward Hub-merged global actor to prevent stale drift
+                    ema.update(net)
+
+            row_s = round(time.time() - t_row0, 2)
+            cur_lr_val = float(opt.param_groups[0]["lr"])
+            rec: dict[str, Any] = dict(
+                iter=cur_row,
+                mode=a.mode,
+                updates=updates,
+                samples=samples,
+                hours=round(elapsed_hours(), 4),
+                t_row=row_s,
+                lr=round(cur_lr_val, 8),
+            )
+            for k_, vs in row_metrics.items():
+                rec[k_] = round(sum(vs) / len(vs), 5)
+            if diloco_res is not None:
+                rec["diloco"] = diloco_res
+
+            line = dumps(rec)
+            with metrics_path.open("a", encoding="utf-8") as fp:
+                fp.write(line + "\n")
+            print(line, flush=True)
+            last_log = rec
+
+            if cur_row % max(1, a.save_every) == 0:
+                _save_ckpt("last")
+            if a.eval_snap_every > 0 and cur_row % a.eval_snap_every == 0:
+                _save_eval_snap(cur_row)
+    finally:
+        prefetch.stop()
+
+    _save_ckpt("last")
+    return last_log
+
+
+def main() -> None:
+    train()
+
+
+if __name__ == "__main__":
+    main()

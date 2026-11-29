@@ -1,0 +1,1295 @@
+"""Zero-differentiable black-box environment pool, public-observer MPC teacher,
+Belief-Aware Asymmetric Critic `V(s_t, b_t)`, and decoupled async sequence replay buffer.
+
+Strictly enforces the AIOGym2 constitutional pivot (2026-11-29):
+  - `hflash` is invoked ONLY under `torch.no_grad()` (zero simulator autograd graphs).
+  - Unlocks all 18 MIT `mech-dev` mechanistic families (20-30% share) alongside synthetic
+    `nodiff_curriculum` (70-80% share, including `step_load_shock`), while strictly blocking
+    all 14 `mech-heldout`, all 6 `contrib_suite`, external NeqSim/DWSIM suites, and eval seeds.
+  - `PublicMPCTeacher` (training-side only, removed at deploy) uses a 100% public-instrument
+    offset-free disturbance observer (`StaticMPC` / `AdaptiveMPC` / delayed-relin `S_pub` only)
+    and NEVER peeks at unmeasured load truth (`state.d` / `disturbance_true`).
+  - `AsyncBatchPrefetcher` decouples slow CPU prior/mechanistic batch construction and teacher
+    commissioning from parallel `(B, T)` GPU `SeqAIO.steps_parallel` learning.
+"""
+from __future__ import annotations
+
+import collections
+import concurrent.futures
+import math
+import queue
+import sys
+import threading
+from dataclasses import dataclass
+from typing import Any, Mapping, Optional, Sequence
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+import hflash
+from aio import interface as IF
+from aio import net as N
+from aio import seqnet as SQ
+from aio.frame import canonical
+from aio.hflash_adapter import (
+    hflash_public_masks,
+    hflash_rel_labels,
+    obs_to_aio_packet,
+    physics_state_to_priv_features,
+)
+from hflash.bench.suites import (
+    MECH_DEV_FAMILIES,
+    MECH_HELDOUT_FAMILIES,
+    MECH_INDUSTRIAL_FAMILIES,
+)
+from hflash.control.baselines import AdaptiveMPC, StaticMPC
+from hflash.control.dmc import DMCSolver, effective_horizon, step_responses
+from hflash.core.types import HORIZON, ProcessBatch, SimState
+from hflash.plants.prior import FAMILY_IDS
+from hflash.protocol.obs import Obs, PublicSpec, make_spec
+
+# ==============================================================================
+# 1. Strict Zero-Leakage Isolation Guards
+# ==============================================================================
+ALLOWED_MECH_DEV: tuple[str, ...] = tuple(MECH_DEV_FAMILIES)
+ALLOWED_MECH_DEV_SET: frozenset[str] = frozenset(ALLOWED_MECH_DEV)
+FORBIDDEN_EVAL_FAMILIES: frozenset[str] = frozenset(MECH_HELDOUT_FAMILIES) | frozenset(MECH_INDUSTRIAL_FAMILIES)
+FORBIDDEN_MODULE_PREFIXES: tuple[str, ...] = (
+    "experiments.external_dynamics",
+    "neqsim",
+    "dwsim",
+)
+
+# H5 eval seeds live in 500_000..600_000; val_slices_v2 live in 2_000_000..2_010_000.
+# Training seeds are mapped strictly into [TRAIN_SEED_MIN, TRAIN_SEED_MAX].
+TRAIN_SEED_MIN: int = 10_000_000
+TRAIN_SEED_MAX: int = 150_000_000
+EVAL_SEED_RANGES: tuple[tuple[int, int], ...] = (
+    (500_000, 600_000),
+    (2_000_000, 2_020_000),
+)
+
+_DRIFT_NONLINEAR_FIDS: frozenset[int] = frozenset(
+    FAMILY_IDS[name]
+    for name in ("strong_nonlinear", "grade_transition", "turndown")
+    if name in FAMILY_IDS
+)
+
+# Belief summary feature widths for BeliefPrivCritic V(s_t, b_t)
+BELIEF_CV: int = 4
+BELIEF_MV: int = 4
+BELIEF_G: int = 4
+
+
+def sanitize_train_seed(raw_seed: int) -> int:
+    """Map any integer seed deterministically into the disjoint training seed band [10M, 999M]."""
+    mixed = ((int(raw_seed) * 2654435761) ^ (int(raw_seed) >> 13) ^ 0x5A17C93) & 0x7FFFFFFF
+    span = TRAIN_SEED_MAX - TRAIN_SEED_MIN + 1
+    seed = TRAIN_SEED_MIN + (mixed % span)
+    assert_train_seed_disjoint(seed)
+    return seed
+
+
+def assert_train_seed_disjoint(seed: int) -> None:
+    s = int(seed)
+    for lo, hi in EVAL_SEED_RANGES:
+        if lo <= s <= hi:
+            raise ValueError(f"Training seed {s} collides with reserved eval range [{lo}, {hi}]")
+
+
+def assert_zero_leakage(
+    batch: Optional[ProcessBatch] = None,
+    *,
+    plant_names: Optional[Sequence[str]] = None,
+    seed: Optional[int] = None,
+    check_imports: bool = True,
+) -> None:
+    """Hard runtime isolation guard blocking heldout/contrib/external suites and eval seeds."""
+    if check_imports:
+        for mod_name in tuple(sys.modules.keys()):
+            for pref in FORBIDDEN_MODULE_PREFIXES:
+                if mod_name == pref or mod_name.startswith(pref + "."):
+                    raise RuntimeError(f"Zero-leakage violation: forbidden module {mod_name!r} loaded during training")
+
+    if seed is not None:
+        assert_train_seed_disjoint(seed)
+
+    names: list[str] = []
+    if plant_names is not None:
+        names.extend(str(p) for p in plant_names)
+    if batch is not None:
+        meta_names = batch.meta.get("plant_names") if isinstance(batch.meta, dict) else None
+        if meta_names is not None:
+            names.extend(str(p) for p in meta_names)
+        for mg in getattr(batch, "mech_groups", ()):
+            p_name = getattr(mg, "name", None) or getattr(getattr(mg, "plant", None), "name", None)
+            if p_name is not None:
+                names.append(str(p_name))
+
+    for name in names:
+        low = name.lower()
+        if low in FORBIDDEN_EVAL_FAMILIES or low not in ALLOWED_MECH_DEV_SET:
+            raise RuntimeError(
+                f"Zero-leakage violation: mechanistic plant {name!r} is NOT in ALLOWED_MECH_DEV (18 MIT families)"
+            )
+
+
+def _batch_public_spec(batch: ProcessBatch, *, paired: bool = True) -> PublicSpec:
+    dt = float(batch.c["dt"][0].item()) if "dt" in batch.c else 1.0
+    return make_spec(batch.ncv, batch.nmv, dt=dt, units="normalized", paired=paired)
+
+
+def _select_aio_shape(ncv: int, nmv: int) -> tuple[int, int]:
+    for s_ncv, s_nmv in IF.SHAPES:
+        if ncv <= s_ncv and nmv <= s_nmv:
+            return s_ncv, s_nmv
+    raise ValueError(f"Unsupported shape ({ncv}, {nmv}) exceeding {IF.SHAPES[-1]}")
+
+
+# ==============================================================================
+# 2. Public-Instrument Offset-Free MPC Teacher (Training-Side Only)
+# ==============================================================================
+class PublicMPCTeacher:
+    """Realizable offset-free disturbance-observer MPC teacher (training-side only, removed at deploy).
+
+    Modes:
+      - `public_mpc` (default): `StaticMPC` 100% public-instrument offset-free disturbance observer
+        (`_y_free` updated STRICTLY from public `obs`) with crisp `move_suppression=0.65`, plus
+        optional delayed local-slope (`S_pub` only) refresh on drifting/nonlinear batches (`strong_nonlinear`,
+        `grade_transition`, `turndown`, or `mech_groups`) WITHOUT ever touching `_y_free` or peeking
+        at unmeasured load truth (`state.d` / `disturbance_true`).
+      - `static`: pure frozen `t=0` `StaticMPC` (never touches `batch`/`state` in `act`).
+      - `adaptive`: pure online forgetting-factor RLS-DMC `AdaptiveMPC` (never touches `batch`/`state`).
+    """
+
+    PRIVILEGED: bool = False
+
+    def __init__(
+        self,
+        batch: ProcessBatch,
+        *,
+        mode: str = "public_mpc",
+        horizon: int = 60,
+        move_suppression: float = 0.65,
+        bias_gain: float = 0.70,
+        integ_l1: float = 0.60,
+        integ_l2: float = 0.10,
+        spike_gate: float = 4.0,
+        zone_backoff: float = 0.20,
+        relinearize_every: int = 24,
+        relin_delay: int = 16,
+    ) -> None:
+        if mode not in ("public_mpc", "static", "adaptive"):
+            raise ValueError(f"Unknown teacher mode {mode!r}; expected 'public_mpc', 'static', or 'adaptive'")
+        self.mode = mode
+        self.horizon_cfg = int(horizon)
+        self.move_suppression = float(move_suppression)
+        self.bias_gain = float(bias_gain)
+        self.integ_l1 = float(integ_l1)
+        self.integ_l2 = float(integ_l2)
+        self.spike_gate = float(spike_gate)
+        self.zone_backoff = float(zone_backoff)
+        self.relinearize_every = max(0, int(relinearize_every))
+        self.relin_delay = max(0, int(relin_delay))
+
+        eff_h = effective_horizon(batch, self.horizon_cfg, seg=0)
+        nom = step_responses(batch, seg=0, k=0, horizon=eff_h, apply_public_perm=True).to_nominal_model()
+        self.gain_pub: torch.Tensor = nom.gain_pub.detach().float().clone()  # (B, ncv, nmv) public order
+        self._eff_h: int = eff_h
+        self._needs_relin: bool = self._detect_needs_relin(batch)
+        self._last_relin_k: int = 0
+
+        if mode == "adaptive":
+            self._ctl: Any = AdaptiveMPC(
+                nom,
+                horizon=eff_h,
+                move_suppression=self.move_suppression,
+                bias_gain=self.bias_gain,
+                integ_l1=self.integ_l1,
+                integ_l2=self.integ_l2,
+                zone_backoff=self.zone_backoff,
+            )
+        else:
+            self._ctl = StaticMPC(
+                nom,
+                horizon=eff_h,
+                move_suppression=self.move_suppression,
+                bias_gain=self.bias_gain,
+                integ_l1=self.integ_l1,
+                integ_l2=self.integ_l2,
+                spike_gate=self.spike_gate,
+                zone_backoff=self.zone_backoff,
+                use_steady_layer=True,
+                use_dv_ff=True,
+            )
+        self._ctl.reset(_batch_public_spec(batch, paired=True))
+
+    def _detect_needs_relin(self, batch: ProcessBatch) -> bool:
+        if self.mode != "public_mpc" or self.relinearize_every <= 0:
+            return False
+        if len(getattr(batch, "mech_groups", ())) > 0:
+            return True
+        fids = getattr(batch, "family_id", None)
+        if fids is not None:
+            for fid in fids.detach().cpu().tolist():
+                if int(fid) in _DRIFT_NONLINEAR_FIDS:
+                    return True
+        if "curve_kind" in batch.c and bool((batch.c["curve_kind"] != 0).any()):
+            return True
+        return False
+
+    def reset(self, batch: ProcessBatch) -> None:
+        self._last_relin_k = 0
+        self._needs_relin = self._detect_needs_relin(batch)
+        self._ctl.reset(_batch_public_spec(batch, paired=True))
+
+    def resume(self, batch: ProcessBatch) -> None:
+        self._last_relin_k = 0
+        self._needs_relin = self._detect_needs_relin(batch)
+        self._ctl.resume(_batch_public_spec(batch, paired=True))
+
+    def restart(self, failed_mask: torch.Tensor) -> None:
+        if hasattr(self._ctl, "restart"):
+            self._ctl.restart(failed_mask)
+
+    @torch.no_grad()
+    def _maybe_refresh_local_slope(self, batch: ProcessBatch, state: Optional[SimState], k: int) -> None:
+        """Refresh ONLY local step-response matrix `(S_pub, Sd_pub, DMCSolver)` on nonlinear/drifting
+        plants with causal delay; NEVER alters `_y_free` (100% public-instrument disturbance observer)."""
+        if not self._needs_relin or not isinstance(self._ctl, StaticMPC):
+            return
+        if k < self.relin_delay or (k - self._last_relin_k) < self.relinearize_every:
+            return
+        # Ensure we wait at least `relin_delay` steps after any segment transition
+        seg = batch.seg_at(k)
+        seg_k = batch.seg_k[batch.ar, seg]
+        if bool(((k - seg_k) < self.relin_delay).all()) and k > 0:
+            return
+        fz = batch.freeze_at(k)
+        # On synthetic plants, pass `state` only for nonlinear output curves (never uses state.d for _y_free!)
+        # On mech plants, linearize around current ODE state.
+        use_state = state if (len(batch.mech_groups) > 0 or ("curve_kind" in batch.c and bool((batch.c["curve_kind"] != 0).any()))) else None
+        sr = step_responses(fz, seg=0, k=0, horizon=self._eff_h, state=use_state, apply_public_perm=True)
+        nom = sr.to_nominal_model()
+        dev = self._ctl._S_pub.device
+        dt = self._ctl._S_pub.dtype
+        self._ctl._S_pub = nom.S_pub.to(device=dev, dtype=dt)
+        self._ctl._Sd_pub = nom.Sd_pub.to(device=dev, dtype=dt)
+        self._ctl._integ = nom.integ.to(device=dev)
+        self._ctl._zwr = nom.zone_weight_ratio.to(device=dev, dtype=dt)
+        self._ctl._solver = DMCSolver(
+            self._ctl._S_pub,
+            horizon=self._ctl.horizon,
+            move_suppression=self._ctl.move_suppression,
+            zone_backoff=self._ctl.zone_backoff,
+            use_steady_layer=self._ctl.use_steady_layer,
+            integ=self._ctl._integ,
+            zone_weight_ratio=self._ctl._zwr,
+        )
+        self.gain_pub = nom.gain_pub.detach().float().to(device=dev)
+        self._last_relin_k = int(k)
+
+    @torch.no_grad()
+    def act(
+        self,
+        obs: Obs,
+        *,
+        batch: Optional[ProcessBatch] = None,
+        state: Optional[SimState] = None,
+        k: int = 0,
+    ) -> torch.Tensor:
+        """Compute teacher move `(B, nmv)` in public MV order in `[-1, 1]`."""
+        if batch is not None and self._needs_relin:
+            self._maybe_refresh_local_slope(batch, state, k)
+        a = self._ctl.act(obs)
+        return a.nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
+
+
+# ==============================================================================
+# 3. Belief-Aware Asymmetric Critic V(s_t, b_t) for Stage B (PPO / GRPO)
+# ==============================================================================
+@torch.no_grad()
+def extract_belief_features(
+    rel_feat: Optional[torch.Tensor],
+    cv_mask: torch.Tensor,
+    mv_mask: torch.Tensor,
+    unpaired: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Extract actor DeltaNet belief & epistemic-uncertainty summaries `(belief_cv, belief_mv, belief_g)`.
+
+    Reads `SeqAIO`'s exact `rel_feat` tensor (`(B, ncv, nmv, 20|24)`):
+      - `rel_feat[..., 19]` = `log1p(k_var.sum(-1))` (exact per-MV excitation / identification certainty)
+      - `rel_feat[..., 18]` = `asinh(2 * |E_n|.sum(-1))` (identified coupling magnitude)
+      - `rel_feat[..., 16]` = `asinh(2 * E_imp.sum(-1))` (signed step-gain estimate)
+    Returns:
+      - `belief_cv`: `(B, ncv, BELIEF_CV=4)`
+      - `belief_mv`: `(B, nmv, BELIEF_MV=4)`
+      - `belief_g`:  `(B, BELIEF_G=4)`
+    """
+    b, ncv = cv_mask.shape
+    nmv = mv_mask.shape[1]
+    dev = cv_mask.device
+    cm = cv_mask.float()
+    mm = mv_mask.float()
+    unp = unpaired.float().to(dev)
+
+    if rel_feat is None:
+        return (
+            torch.zeros(b, ncv, BELIEF_CV, dtype=torch.float32, device=dev),
+            torch.zeros(b, nmv, BELIEF_MV, dtype=torch.float32, device=dev),
+            torch.stack((unp, torch.ones_like(unp), torch.zeros_like(unp), torch.zeros_like(unp)), dim=-1),
+        )
+
+    rf = rel_feat.float()
+    # Crop or pad if rel_feat uses padded AIO shape vs raw batch shape
+    rf_ncv, rf_nmv = rf.shape[1], rf.shape[2]
+    if rf_ncv > ncv or rf_nmv > nmv:
+        rf = rf[:, :ncv, :nmv]
+    elif rf_ncv < ncv or rf_nmv < nmv:
+        rf = F.pad(rf, (0, 0, 0, nmv - rf_nmv, 0, ncv - rf_ncv))
+
+    pair_m = cm[:, :, None] * mm[:, None, :]
+    n_mv_act = mm.sum(-1, keepdim=True).clamp_min(1.0)
+    n_cv_act = cm.sum(-1, keepdim=True).clamp_min(1.0)
+
+    # Index 18: identified gain energy |E|; index 16: signed step gain; index 19: log1p(k_var)
+    gain_mag = rf[..., 18].abs() * pair_m
+    gain_sgn = rf[..., 16] * pair_m
+    kvar_log = rf[:, 0, :, 19].clamp_min(0.0) * mm  # identical across CV rows
+
+    # Per-CV belief features (4)
+    cv_gain_mean = gain_mag.sum(dim=2) / n_mv_act
+    cv_gain_max = gain_mag.amax(dim=2)
+    cv_sgn_std = ((gain_sgn - (gain_sgn.sum(dim=2, keepdim=True) / n_mv_act[:, :, None])) ** 2 * pair_m).sum(dim=2)
+    cv_sgn_std = (cv_sgn_std / n_mv_act).clamp_min(1e-8).sqrt()
+    cv_unp = unp[:, None].expand(b, ncv)
+    belief_cv = torch.stack((cv_gain_mean, cv_gain_max, cv_sgn_std, cv_unp), dim=-1) * cm[..., None]
+
+    # Per-MV belief features (4)
+    mv_gain_mean = gain_mag.sum(dim=1) / n_cv_act
+    mv_gain_max = gain_mag.amax(dim=1)
+    mv_low_exc = ((kvar_log < 0.08).float()) * mm  # high epistemic uncertainty indicator
+    mv_unp = unp[:, None].expand(b, nmv)
+    belief_mv = torch.stack((kvar_log, mv_gain_mean, mv_gain_max, mv_low_exc * (0.5 + 0.5 * mv_unp)), dim=-1) * mm[..., None]
+
+    # Global belief summary (4)
+    frac_unprobed = mv_low_exc.sum(dim=1) / n_mv_act[:, 0]
+    mean_kvar = kvar_log.sum(dim=1) / n_mv_act[:, 0]
+    mean_gain = gain_mag.sum(dim=(1, 2)) / (n_cv_act[:, 0] * n_mv_act[:, 0])
+    belief_g = torch.stack((unp, frac_unprobed, mean_kvar, mean_gain), dim=-1)
+
+    return belief_cv, belief_mv, belief_g
+
+
+class BeliefPrivCritic(nn.Module):
+    """Belief-Aware Asymmetric Critic `V(s_t, b_t)` for Stage B black-box RL (PPO / GRPO).
+
+    Takes exact simulator physics state `physics_state_to_priv_features` (`PRIV_CV=25, PRIV_MV=10,
+    PRIV_EDGE=4, PRIV_G=2`) concatenated with actor DeltaNet belief/uncertainty summary
+    (`BELIEF_CV=4, BELIEF_MV=4, BELIEF_G=4`). Size-agnostic across 12x5, 24x10, 48x20.
+    Predicts scalar discounted return `V(s_t, b_t)` in normalized reward coordinates.
+    """
+
+    privileged = True
+
+    def __init__(self, d: int = 256, layers: int = 2, nheads: int = 4) -> None:
+        super().__init__()
+        self.d = int(d)
+        cv_dim = N.PRIV_CV + BELIEF_CV
+        mv_dim = N.PRIV_MV + BELIEF_MV
+        g_dim = N.PRIV_G + BELIEF_G
+        self.cv_in = nn.Sequential(nn.Linear(cv_dim, d), nn.LayerNorm(d), nn.SiLU())
+        self.mv_in = nn.Sequential(nn.Linear(mv_dim, d), nn.LayerNorm(d), nn.SiLU())
+        self.g_in = nn.Linear(g_dim, d)
+        self.blocks = nn.ModuleList([N._PrivBlock(d, nheads) for _ in range(layers)])
+        self.norm = nn.LayerNorm(d)
+        self.head_norm = nn.LayerNorm(3 * d + g_dim)
+        self.head = nn.Sequential(
+            nn.Linear(3 * d + g_dim, d),
+            nn.SiLU(),
+            nn.Linear(d, d // 2),
+            nn.SiLU(),
+            nn.Linear(d // 2, 1),
+        )
+        nn.init.zeros_(self.head[-1].bias)
+
+    def forward(
+        self,
+        cv_feat: torch.Tensor,
+        mv_feat: torch.Tensor,
+        edge: torch.Tensor,
+        cm: torch.Tensor,
+        mm: torch.Tensor,
+        g: torch.Tensor,
+        belief_cv: torch.Tensor,
+        belief_mv: torch.Tensor,
+        belief_g: torch.Tensor,
+    ) -> torch.Tensor:
+        """Leading shape `(..., ncv, ...)` -> `(...,)` scalar value estimate `V(s_t, b_t)`."""
+        lead = cv_feat.shape[:-2]
+        ncv, nmv = cv_feat.shape[-2], mv_feat.shape[-2]
+        cv_in_t = torch.cat((cv_feat, belief_cv), dim=-1).reshape(-1, ncv, N.PRIV_CV + BELIEF_CV)
+        mv_in_t = torch.cat((mv_feat, belief_mv), dim=-1).reshape(-1, nmv, N.PRIV_MV + BELIEF_MV)
+        ed = edge.reshape(-1, ncv, nmv, N.PRIV_EDGE)
+        cm_f = cm.reshape(-1, ncv)
+        mm_f = mm.reshape(-1, nmv)
+        g_in_t = torch.cat((g, belief_g), dim=-1).reshape(-1, N.PRIV_G + BELIEF_G)
+
+        on = torch.cat((cm_f, mm_f), dim=1)
+        x = torch.cat((self.cv_in(cv_in_t), self.mv_in(mv_in_t)), dim=1) + self.g_in(g_in_t)[:, None, :]
+        x = x * on[..., None]
+        for blk in self.blocks:
+            x = blk(x, on, ed, ncv)
+        x = self.norm(x) * on[..., None]
+
+        cv_h, mv_h = x[:, :ncv], x[:, ncv:]
+        cv_mean = (cv_h * cm_f[..., None]).sum(1) / cm_f.sum(1, keepdim=True).clamp_min(1.0)
+        cv_max = cv_h.masked_fill(~(cm_f[..., None] > 0), -1e9).amax(1)
+        cv_max = torch.where(cm_f.sum(1, keepdim=True) > 0, cv_max, torch.zeros_like(cv_max))
+        mv_mean = (mv_h * mm_f[..., None]).sum(1) / mm_f.sum(1, keepdim=True).clamp_min(1.0)
+        feat = self.head_norm(torch.cat((cv_mean, cv_max, mv_mean, g_in_t), dim=-1))
+        return self.head(feat).squeeze(-1).reshape(*lead)
+
+
+# ==============================================================================
+# 4. Unified Black-Box Environment Factory & Async Prefetcher
+# ==============================================================================
+@dataclass
+class ReadyBatch:
+    """CPU-prepared black-box `ProcessBatch` + commissioned `PublicMPCTeacher` ready for rollout."""
+
+    batch: ProcessBatch
+    teacher: Optional[PublicMPCTeacher]
+    dims: tuple[int, int]
+    is_mech: bool
+    seed: int
+    stay_windows: int
+    unpaired: torch.Tensor  # (B,) bool on CPU
+
+
+def parse_size_weights(spec: str) -> tuple[tuple[int, int, float], ...]:
+    """Parse e.g. '12x5:0.50,24x10:0.30,48x20:0.20' or '12x5,24x10' into normalized `(ncv, nmv, prob)` tuples."""
+    items: list[tuple[int, int, float]] = []
+    for part in str(spec).split(","):
+        p = part.strip()
+        if not p:
+            continue
+        if ":" in p:
+            dim_s, w_s = p.split(":", 1)
+            w = float(w_s)
+        else:
+            dim_s, w = p, 1.0
+        ncv_s, nmv_s = dim_s.lower().split("x", 1)
+        ncv, nmv = int(ncv_s), int(nmv_s)
+        if (ncv, nmv) not in IF.SHAPES:
+            raise ValueError(f"Dimension {ncv}x{nmv} not in aio.interface.SHAPES {IF.SHAPES}")
+        if w > 0:
+            items.append((ncv, nmv, w))
+    if not items:
+        raise ValueError(f"Empty size spec: {spec!r}")
+    tot = sum(w for _, _, w in items)
+    return tuple((c, m, w / tot) for c, m, w in items)
+
+
+class NoDiffEnvFactory:
+    """Builds zero-leakage black-box training batches mixing synthetic `nodiff_curriculum` (70-80%)
+    and all 18 MIT `mech-dev` families (20-30%), with commissioned `PublicMPCTeacher`s."""
+
+    def __init__(
+        self,
+        *,
+        size_weights: Sequence[tuple[int, int, float]] = ((12, 5, 0.50), (24, 10, 0.30), (48, 20, 0.20)),
+        batch_by_size: Optional[Mapping[tuple[int, int], int]] = None,
+        mixture: str = "nodiff_curriculum",
+        mech_prob: float = 0.25,
+        mech_batch: int = 16,
+        unpaired_prob: float = 0.22,
+        faults_prob: float = 0.10,
+        stay_min: int = 2,
+        stay_max: int = 4,
+        teacher_mode: Optional[str] = "public_mpc",
+        teacher_horizon: int = 60,
+        teacher_move_suppression: float = 0.65,
+        teacher_relin_every: int = 24,
+        base_seed: int = 10_000_000,
+    ) -> None:
+        self.size_weights = tuple(size_weights)
+        self.batch_by_size = dict(
+            batch_by_size or {(12, 5): 32, (24, 10): 16, (48, 20): 8}
+        )
+        self.mixture = str(mixture)
+        self.mech_prob = float(max(0.0, min(1.0, mech_prob)))
+        self.mech_batch = max(1, int(mech_batch))
+        self.unpaired_prob = float(max(0.0, min(1.0, unpaired_prob)))
+        self.faults_prob = float(max(0.0, min(1.0, faults_prob)))
+        self.stay_min = max(1, int(stay_min))
+        self.stay_max = max(self.stay_min, int(stay_max))
+        self.teacher_mode = teacher_mode
+        self.teacher_horizon = int(teacher_horizon)
+        self.teacher_move_suppression = float(teacher_move_suppression)
+        self.teacher_relin_every = int(teacher_relin_every)
+        self._counter = int(base_seed)
+        self._lock = threading.Lock()
+        assert_zero_leakage(check_imports=True)
+
+    def _next_ticket(self) -> int:
+        with self._lock:
+            self._counter += 1
+            return self._counter
+
+    @torch.no_grad()
+    def build_one(self, *, force_mech: Optional[bool] = None, force_dims: Optional[tuple[int, int]] = None) -> ReadyBatch:
+        ticket = self._next_ticket()
+        seed = sanitize_train_seed(ticket)
+        g = torch.Generator(device="cpu").manual_seed(seed)
+
+        is_mech = (float(torch.rand(1, generator=g).item()) < self.mech_prob) if force_mech is None else bool(force_mech)
+        stay = int(torch.randint(self.stay_min, self.stay_max + 1, (1,), generator=g).item())
+
+        if is_mech:
+            dims = (12, 5)
+            n = self.mech_batch
+            batch = hflash.build_mech(
+                n,
+                seed=seed,
+                plants=ALLOWED_MECH_DEV,
+                dims="12x5",
+                device="cpu",
+                dtype=torch.float32,
+                permute_slots=True,
+                include_contrib=False,
+            )
+            assert_zero_leakage(batch, seed=seed)
+        else:
+            if force_dims is not None:
+                dims = force_dims
+            else:
+                u = float(torch.rand(1, generator=g).item())
+                cum = 0.0
+                dims = (self.size_weights[0][0], self.size_weights[0][1])
+                for c, m, prob in self.size_weights:
+                    cum += prob
+                    if u <= cum:
+                        dims = (c, m)
+                        break
+            n = int(self.batch_by_size.get(dims, 16))
+            batch = hflash.build(
+                n,
+                seed=seed,
+                dims=f"{dims[0]}x{dims[1]}",
+                mixture=self.mixture,
+                device="cpu",
+                dtype=torch.float32,
+                permute_slots=True,
+                faults=self.faults_prob,
+            )
+            assert_zero_leakage(batch, seed=seed)
+
+        unpaired = torch.rand(batch.n, generator=g) < self.unpaired_prob
+        teacher = None
+        if self.teacher_mode is not None:
+            teacher = PublicMPCTeacher(
+                batch,
+                mode=self.teacher_mode,
+                horizon=self.teacher_horizon,
+                move_suppression=self.teacher_move_suppression,
+                relinearize_every=self.teacher_relin_every,
+            )
+        return ReadyBatch(
+            batch=batch,
+            teacher=teacher,
+            dims=_select_aio_shape(batch.ncv, batch.nmv),
+            is_mech=is_mech,
+            seed=seed,
+            stay_windows=stay,
+            unpaired=unpaired,
+        )
+
+
+class AsyncBatchPrefetcher:
+    """Background CPU worker pool pre-building synthetic & `mech-dev` batches + `PublicMPCTeacher`s
+    so GPU parallel `(B, T)` training never waits on prior/ODE construction or DMC Cholesky setup."""
+
+    def __init__(self, factory: NoDiffEnvFactory, *, workers: int = 2, maxsize: int = 6) -> None:
+        self.factory = factory
+        self.workers = max(1, int(workers))
+        self._q: queue.Queue[ReadyBatch] = queue.Queue(maxsize=max(2, int(maxsize)))
+        self._stop = threading.Event()
+        self._threads: list[threading.Thread] = []
+        self._error: Optional[BaseException] = None
+
+    def start(self) -> "AsyncBatchPrefetcher":
+        if self._threads:
+            return self
+        self._stop.clear()
+        for idx in range(self.workers):
+            th = threading.Thread(target=self._loop, name=f"nodiff-prefetch-{idx}", daemon=True)
+            th.start()
+            self._threads.append(th)
+        return self
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                item = self.factory.build_one()
+            except BaseException as exc:  # pragma: no cover
+                self._error = exc
+                return
+            while not self._stop.is_set():
+                try:
+                    self._q.put(item, timeout=0.25)
+                    break
+                except queue.Full:
+                    continue
+
+    def get(self, timeout: float = 120.0) -> ReadyBatch:
+        if self._error is not None:
+            raise RuntimeError("AsyncBatchPrefetcher worker failed") from self._error
+        if not self._threads:
+            return self.factory.build_one()
+        return self._q.get(timeout=timeout)
+
+    def stop(self) -> None:
+        self._stop.set()
+        while True:
+            try:
+                self._q.get_nowait()
+            except queue.Empty:
+                break
+        for th in self._threads:
+            th.join(timeout=2.0)
+        self._threads.clear()
+
+
+# ==============================================================================
+# 5. Trajectory Chunk & Size-Bucketed Sequence Replay Buffer
+# ==============================================================================
+@dataclass
+class TrajectoryChunk:
+    """Complete `no_grad` rollout chunk stored on CPU for parallel `(B, ahead+T)` training."""
+
+    dims: tuple[int, int]             # (t_ncv, t_nmv)
+    is_mech: bool
+    snap_stride: int                  # stride between saved `rel_snaps` / `rel_true_snaps`
+    obs: torch.Tensor                 # (B, L, SIZE) float32 canonical packets
+    prev: torch.Tensor                # (B, L, nmv) float32 previous canonical action
+    mem_in: Optional[torch.Tensor]    # (B, L, ncv+nmv, mem) float16 rollout-recorded 1-step delayed mem
+    rel_snaps: Optional[torch.Tensor] # (B, n_snaps, rel_state_size) float32 DeltaNet states at t = i*snap_stride
+    act_exec: torch.Tensor            # (B, L, nmv) float32 executed canonical action in [-1, 1]
+    act_raw: torch.Tensor             # (B, L, nmv) float32 pre-tanh sample z (for PPO/GRPO logp)
+    old_logp: torch.Tensor            # (B, L) float32 behavior log-prob summed over active MVs
+    act_teacher: Optional[torch.Tensor]  # (B, L, nmv) float32 canonical PublicMPCTeacher target
+    told_mask: torch.Tensor           # (B,) bool (~unpaired)
+    mv_mask: torch.Tensor             # (B, nmv) float32
+    rows_mask: torch.Tensor           # (B, ncv) float32
+    link: torch.Tensor                # (B, ncv, nmv) float32 published pairing
+    step_valid: torch.Tensor          # (B, L) bool (not failed)
+    reward: torch.Tensor              # (B, L) float32 exact undistorted -out.loss (incl. real L_FAIL=500)
+    done: torch.Tensor                # (B, L) bool (failed | tripped | terminal)
+    shock_weight: torch.Tensor        # (B, L) float32 anti-timidity / persistent-offset DAgger step weight
+    rel_true_snaps: Optional[torch.Tensor] = None  # (B, n_snaps, ncv, nmv) float16 asinh local gain
+    ref_mean: Optional[torch.Tensor] = None        # (B, L, nmv) float16 Stage A reference actor mean (KL anchor)
+    # Stage B asymmetric critic features & computed advantages/returns
+    priv_cv: Optional[torch.Tensor] = None         # (B, L, ncv, PRIV_CV) float16
+    priv_mv: Optional[torch.Tensor] = None         # (B, L, nmv, PRIV_MV) float16
+    priv_edge: Optional[torch.Tensor] = None       # (B, L, ncv, nmv, PRIV_EDGE) float16
+    priv_g: Optional[torch.Tensor] = None          # (B, L, PRIV_G) float16
+    belief_cv: Optional[torch.Tensor] = None       # (B, L, ncv, BELIEF_CV) float16
+    belief_mv: Optional[torch.Tensor] = None       # (B, L, nmv, BELIEF_MV) float16
+    belief_g: Optional[torch.Tensor] = None        # (B, L, BELIEF_G) float16
+    advantages: Optional[torch.Tensor] = None      # (B, L) float32 (GAE or GRPO group-normalized)
+    returns: Optional[torch.Tensor] = None         # (B, L) float32 (value targets)
+
+    @property
+    def batch_size(self) -> int:
+        return int(self.obs.shape[0])
+
+    @property
+    def length(self) -> int:
+        return int(self.obs.shape[1])
+
+
+class SequenceReplayBuffer:
+    """Thread-safe size-bucketed CPU ring buffer for `(ahead + T)` sub-window sampling."""
+
+    def __init__(self, max_chunks_per_size: int = 16) -> None:
+        self.max_chunks_per_size = max(1, int(max_chunks_per_size))
+        self._buckets: dict[tuple[int, int], collections.deque[TrajectoryChunk]] = {}
+        self._lock = threading.Lock()
+        self._total_added = 0
+
+    def add(self, chunk: TrajectoryChunk) -> None:
+        with self._lock:
+            dq = self._buckets.setdefault(chunk.dims, collections.deque(maxlen=self.max_chunks_per_size))
+            dq.append(chunk)
+            self._total_added += 1
+
+    def clear(self) -> None:
+        with self._lock:
+            self._buckets.clear()
+
+    def sizes_ready(self) -> list[tuple[int, int]]:
+        with self._lock:
+            return [k for k, dq in self._buckets.items() if len(dq) > 0]
+
+    def total_chunks(self) -> int:
+        with self._lock:
+            return sum(len(dq) for dq in self._buckets.values())
+
+    def sample_subwindow(
+        self,
+        *,
+        ahead: int,
+        win_len: int,
+        batch_size: int,
+        dims: Optional[tuple[int, int]] = None,
+        rng: Optional[torch.Generator] = None,
+        device: Optional[torch.device] = None,
+    ) -> dict[str, Any]:
+        """Sample a uniform-dims `(batch_size, ahead + win_len)` training batch aligned to `snap_stride`."""
+        with self._lock:
+            avail = [k for k, dq in self._buckets.items() if len(dq) > 0]
+            if not avail:
+                raise RuntimeError("SequenceReplayBuffer is empty")
+            if dims is None or dims not in self._buckets or len(self._buckets[dims]) == 0:
+                idx_d = int(torch.randint(len(avail), (1,), generator=rng).item())
+                dims = avail[idx_d]
+            chunks = list(self._buckets[dims])
+
+        S = int(ahead) + int(win_len)
+        obs_l, prev_l, mem_l, rel0_l = [], [], [], []
+        act_exec_l, act_raw_l, old_lp_l, act_t_l = [], [], [], []
+        told_l, mv_m_l, rows_m_l, link_l = [], [], [], []
+        valid_l, rew_l, done_l, sw_l = [], [], [], []
+        rel_true_l, ref_m_l, adv_l, ret_l = [], [], [], []
+        p_cv_l, p_mv_l, p_ed_l, p_g_l = [], [], [], []
+        b_cv_l, b_mv_l, b_g_l = [], [], []
+        is_mech_l = []
+
+        # Build pool of (chunk_idx, ep_idx) pairs
+        pool = [(ci, ei) for ci, ch in enumerate(chunks) if ch.length >= S for ei in range(ch.batch_size)]
+        if not pool:
+            # Fallback if chunks are shorter than ahead + win_len
+            max_len = min(ch.length for ch in chunks)
+            S = max_len
+            ahead = min(int(ahead), max(0, S - 1))
+            win_len = S - ahead
+            pool = [(ci, ei) for ci, ch in enumerate(chunks) for ei in range(ch.batch_size)]
+
+        n_pick = max(1, int(batch_size))
+        pick_idx = torch.randint(len(pool), (n_pick,), generator=rng).tolist()
+
+        for pi in pick_idx:
+            ci, ei = pool[pi]
+            ch = chunks[ci]
+            stride = max(1, int(ch.snap_stride))
+            max_t0 = max(0, ch.length - S)
+            n_starts = (max_t0 // stride) + 1
+            s_i = int(torch.randint(n_starts, (1,), generator=rng).item())
+            t0 = s_i * stride
+            t1 = t0 + S
+            ta = t0 + ahead
+
+            obs_l.append(ch.obs[ei, t0:t1])
+            prev_l.append(ch.prev[ei, t0:t1])
+            if ch.mem_in is not None:
+                mem_l.append(ch.mem_in[ei, t0:t1])
+            if ch.rel_snaps is not None:
+                snap_i = min(s_i, ch.rel_snaps.shape[1] - 1)
+                rel0_l.append(ch.rel_snaps[ei, snap_i])
+            act_exec_l.append(ch.act_exec[ei, ta:t1])
+            act_raw_l.append(ch.act_raw[ei, ta:t1])
+            old_lp_l.append(ch.old_logp[ei, ta:t1])
+            if ch.act_teacher is not None:
+                act_t_l.append(ch.act_teacher[ei, ta:t1])
+            told_l.append(ch.told_mask[ei])
+            mv_m_l.append(ch.mv_mask[ei])
+            rows_m_l.append(ch.rows_mask[ei])
+            link_l.append(ch.link[ei])
+            valid_l.append(ch.step_valid[ei, ta:t1])
+            rew_l.append(ch.reward[ei, ta:t1])
+            done_l.append(ch.done[ei, ta:t1])
+            sw_l.append(ch.shock_weight[ei, ta:t1])
+            is_mech_l.append(ch.is_mech)
+
+            if ch.rel_true_snaps is not None:
+                # Snap nearest to middle of active window
+                mid_snap = min((ta + win_len // 2) // stride, ch.rel_true_snaps.shape[1] - 1)
+                rel_true_l.append(ch.rel_true_snaps[ei, mid_snap])
+            if ch.ref_mean is not None:
+                ref_m_l.append(ch.ref_mean[ei, ta:t1])
+            if ch.advantages is not None:
+                adv_l.append(ch.advantages[ei, ta:t1])
+            if ch.returns is not None:
+                ret_l.append(ch.returns[ei, ta:t1])
+            if ch.priv_cv is not None:
+                p_cv_l.append(ch.priv_cv[ei, ta:t1])
+                p_mv_l.append(ch.priv_mv[ei, ta:t1])
+                p_ed_l.append(ch.priv_edge[ei, ta:t1])
+                p_g_l.append(ch.priv_g[ei, ta:t1])
+                b_cv_l.append(ch.belief_cv[ei, ta:t1])
+                b_mv_l.append(ch.belief_mv[ei, ta:t1])
+                b_g_l.append(ch.belief_g[ei, ta:t1])
+
+        def _mv(xs: list[torch.Tensor], *, fp32: bool = False) -> torch.Tensor:
+            t = torch.stack(xs, dim=0)
+            if fp32 and t.is_floating_point():
+                t = t.float()
+            if device is not None:
+                t = t.to(device, non_blocking=(device.type == "cuda"))
+            return t
+
+        out: dict[str, Any] = dict(
+            dims=dims,
+            ahead=ahead,
+            win_len=win_len,
+            mech_frac=float(sum(is_mech_l)) / float(len(is_mech_l)),
+            obs=_mv(obs_l, fp32=True),
+            prev=_mv(prev_l, fp32=True),
+            mem_in=_mv(mem_l, fp32=True) if len(mem_l) == n_pick else None,
+            rel0=_mv(rel0_l, fp32=True) if len(rel0_l) == n_pick else None,
+            act_exec=_mv(act_exec_l, fp32=True),
+            act_raw=_mv(act_raw_l, fp32=True),
+            old_logp=_mv(old_lp_l, fp32=True),
+            act_teacher=_mv(act_t_l, fp32=True) if len(act_t_l) == n_pick else None,
+            told_mask=_mv(told_l),
+            mv_mask=_mv(mv_m_l, fp32=True),
+            rows_mask=_mv(rows_m_l, fp32=True),
+            link=_mv(link_l, fp32=True),
+            step_valid=_mv(valid_l),
+            reward=_mv(rew_l, fp32=True),
+            done=_mv(done_l),
+            shock_weight=_mv(sw_l, fp32=True),
+            rel_true=_mv(rel_true_l, fp32=True) if len(rel_true_l) == n_pick else None,
+            ref_mean=_mv(ref_m_l, fp32=True) if len(ref_m_l) == n_pick else None,
+            advantages=_mv(adv_l, fp32=True) if len(adv_l) == n_pick else None,
+            returns=_mv(ret_l, fp32=True) if len(ret_l) == n_pick else None,
+            priv_cv=_mv(p_cv_l, fp32=True) if len(p_cv_l) == n_pick else None,
+            priv_mv=_mv(p_mv_l, fp32=True) if len(p_mv_l) == n_pick else None,
+            priv_edge=_mv(p_ed_l, fp32=True) if len(p_ed_l) == n_pick else None,
+            priv_g=_mv(p_g_l, fp32=True) if len(p_g_l) == n_pick else None,
+            belief_cv=_mv(b_cv_l, fp32=True) if len(b_cv_l) == n_pick else None,
+            belief_mv=_mv(b_mv_l, fp32=True) if len(b_mv_l) == n_pick else None,
+            belief_g=_mv(b_g_l, fp32=True) if len(b_g_l) == n_pick else None,
+        )
+        return out
+
+
+# ==============================================================================
+# 6. Pure `torch.no_grad()` Black-Box Rollout Collector (DAgger & PPO / GRPO)
+# ==============================================================================
+def squashed_gaussian_log_prob(
+    mean: torch.Tensor,
+    log_std: torch.Tensor,
+    act_raw: torch.Tensor,
+    mv_mask: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact tanh-squashed Gaussian log-prob `(...,)` and Gaussian entropy `(...,)` summed over active MVs."""
+    std = log_std.exp().clamp(0.02, 0.75)
+    var = std * std
+    log_p_z = -0.5 * (((act_raw - mean) / std) ** 2 + 2.0 * torch.log(std) + math.log(2.0 * math.pi))
+    # Numerically stable log(1 - tanh(z)^2) = 2 * (log(2) - z - softplus(-2*z))
+    log_jac = 2.0 * (math.log(2.0) - act_raw - F.softplus(-2.0 * act_raw))
+    log_p = (log_p_z - log_jac) * mv_mask
+    ent = (0.5 * (1.0 + math.log(2.0 * math.pi)) + torch.log(std)) * mv_mask
+    return log_p.sum(dim=-1), ent.sum(dim=-1) / mv_mask.sum(dim=-1).clamp_min(1.0)
+
+
+@torch.no_grad()
+def _compute_mech_or_synth_rel_true(
+    batch: ProcessBatch,
+    state: SimState,
+    k: int,
+    s: torch.Tensor,
+    t_ncv: int,
+    t_nmv: int,
+    teacher: Optional[PublicMPCTeacher],
+) -> torch.Tensor:
+    """Compute `(B, t_ncv, t_nmv)` asinh local gain matrix in canonical direct-acting public order."""
+    if len(getattr(batch, "mech_groups", ())) == 0:
+        return hflash_rel_labels(batch, state, k, s, pad_to_aio_shape=True)[:, 0, :, :, 0]
+    if teacher is not None and teacher.gain_pub is not None:
+        G = teacher.gain_pub.to(device=s.device, dtype=torch.float32)
+        if G.shape[1] < t_ncv or G.shape[2] < t_nmv:
+            G = F.pad(G, (0, t_nmv - G.shape[2], 0, t_ncv - G.shape[1]))
+        return torch.asinh(G * s[:, None, :])
+    return torch.zeros(batch.n, t_ncv, t_nmv, dtype=torch.float32, device=s.device)
+
+
+@torch.no_grad()
+def collect_rollout_chunk(
+    net: SQ.SeqAIO,
+    ready: ReadyBatch,
+    *,
+    device: torch.device,
+    rollout_steps: int = 256,
+    snap_stride: int = 32,
+    teacher_mix: float = 0.15,
+    teacher_noise: float = 0.05,
+    shock_w: float = 0.35,
+    persist_w: float = 1.5,
+    persist_thresh: float = 1.5,
+    persist_steps: int = 10,
+    stochastic: bool = False,
+    log_std: Optional[torch.Tensor] = None,
+    ref_net: Optional[SQ.SeqAIO] = None,
+    collect_priv: bool = False,
+    need_teacher: bool = True,
+    need_rel_labels: bool = True,
+    fail_penalty: float = 0.0,
+    rng_seed: Optional[int] = None,
+    state_in: Optional[SimState] = None,
+    actor_h_in: Optional[torch.Tensor] = None,
+    actor_prev_in: Optional[torch.Tensor] = None,
+    ref_h_in: Optional[torch.Tensor] = None,
+    ref_prev_in: Optional[torch.Tensor] = None,
+    start_k: int = 0,
+    env_device: Optional[torch.device] = None,
+) -> tuple[TrajectoryChunk, dict[str, Any]]:
+    """Run a 100% `torch.no_grad()` black-box closed-loop rollout on `ready.batch` (synthetic or `mech-dev`).
+
+    Supports:
+      - Stage A DAgger (`stochastic=False`, `teacher_mix=0.15`, `need_teacher=True`):
+        85% student closed-loop + 15% lightly-noised `PublicMPCTeacher` (strictly on told episodes;
+        blind/unpaired episodes ALWAYS run student closed-loop!).
+      - Stage B PPO / GRPO (`stochastic=True`, `collect_priv=True`, `ref_net=...`):
+        tanh-squashed Gaussian exploration, exact undistorted H5 reward (`-out.loss` including real
+        `L_FAIL=500` trip cliff), Belief-Aware Asymmetric Critic features `(priv, belief)`, and
+        optional Stage A frozen reference mean for lightweight KL anchoring.
+    """
+    assert_zero_leakage(ready.batch, seed=ready.seed, check_imports=False)
+    was_train = net.training
+    net.eval()
+    net.forget()
+    if ref_net is not None:
+        ref_net.eval()
+        ref_net.forget()
+
+    sim_dev = env_device if env_device is not None else (torch.device("cpu") if ready.is_mech else device)
+    batch = ready.batch.to(sim_dev) if ready.batch.device != sim_dev else ready.batch
+    teacher = ready.teacher
+    B = batch.n
+    t_ncv, t_nmv = ready.dims
+    orig_nmv = batch.nmv
+    size_pkt = IF.size(t_ncv, t_nmv)
+    L = int(rollout_steps)
+    stride = max(1, int(snap_stride))
+    n_snaps = (L + stride - 1) // stride
+
+    g_cpu = torch.Generator(device="cpu").manual_seed(int(rng_seed if rng_seed is not None else ready.seed + start_k))
+    unpaired_dev = ready.unpaired.to(device=device, dtype=torch.bool)
+    told_cpu = ~ready.unpaired.bool().cpu()
+
+    # Decide which episodes are teacher-driven for this chunk (STRICTLY told episodes only!)
+    if need_teacher and teacher is not None and teacher_mix > 0.0 and not stochastic:
+        teacher_driven_cpu = told_cpu & (torch.rand(B, generator=g_cpu) < float(teacher_mix))
+    else:
+        teacher_driven_cpu = torch.zeros(B, dtype=torch.bool)
+    teacher_driven_dev = teacher_driven_cpu.to(device=device)
+
+    st = hflash.reset(batch) if state_in is None else state_in
+    if state_in is None and teacher is not None:
+        teacher.reset(batch)
+
+    h = actor_h_in.to(device) if actor_h_in is not None else None
+    prev = (
+        actor_prev_in.to(device)
+        if actor_prev_in is not None
+        else torch.zeros(B, t_nmv, dtype=torch.float32, device=device)
+    )
+    h_ref = ref_h_in.to(device) if ref_h_in is not None else None
+    prev_ref = (
+        ref_prev_in.to(device)
+        if ref_prev_in is not None
+        else torch.zeros(B, t_nmv, dtype=torch.float32, device=device)
+    )
+
+    # Pre-allocate CPU trajectory buffers
+    obs_buf = torch.zeros(B, L, size_pkt, dtype=torch.float32)
+    prev_buf = torch.zeros(B, L, t_nmv, dtype=torch.float32)
+    mem_buf = torch.zeros(B, L, t_ncv + t_nmv, net.mem, dtype=torch.float16) if net.mem else None
+    rel_snaps = torch.zeros(B, n_snaps, SQ.rel_state_size(t_ncv, t_nmv), dtype=torch.float32) if net.rel else None
+    rel_true_snaps = torch.zeros(B, n_snaps, t_ncv, t_nmv, dtype=torch.float16) if (need_rel_labels and net.rel) else None
+
+    act_exec_buf = torch.zeros(B, L, t_nmv, dtype=torch.float32)
+    act_raw_buf = torch.zeros(B, L, t_nmv, dtype=torch.float32)
+    old_logp_buf = torch.zeros(B, L, dtype=torch.float32)
+    act_teacher_buf = torch.zeros(B, L, t_nmv, dtype=torch.float32) if (need_teacher and teacher is not None) else None
+    ref_mean_buf = torch.zeros(B, L, t_nmv, dtype=torch.float16) if ref_net is not None else None
+    valid_buf = torch.ones(B, L, dtype=torch.bool)
+    rew_buf = torch.zeros(B, L, dtype=torch.float32)
+    done_buf = torch.zeros(B, L, dtype=torch.bool)
+    shock_w_buf = torch.ones(B, L, dtype=torch.float32)
+
+    priv_cv_buf = torch.zeros(B, L, t_ncv, N.PRIV_CV, dtype=torch.float16) if collect_priv else None
+    priv_mv_buf = torch.zeros(B, L, t_nmv, N.PRIV_MV, dtype=torch.float16) if collect_priv else None
+    priv_ed_buf = torch.zeros(B, L, t_ncv, t_nmv, N.PRIV_EDGE, dtype=torch.float16) if collect_priv else None
+    priv_g_buf = torch.zeros(B, L, N.PRIV_G, dtype=torch.float16) if collect_priv else None
+    bel_cv_buf = torch.zeros(B, L, t_ncv, BELIEF_CV, dtype=torch.float16) if collect_priv else None
+    bel_mv_buf = torch.zeros(B, L, t_nmv, BELIEF_MV, dtype=torch.float16) if collect_priv else None
+    bel_g_buf = torch.zeros(B, L, BELIEF_G, dtype=torch.float16) if collect_priv else None
+
+    # Track persistent steady-state offset streak per episode (cures NeqSim under-integration!)
+    persist_cnt = torch.zeros(B, dtype=torch.long, device=device)
+    ever_failed = torch.zeros(B, dtype=torch.bool, device=device)
+    mv_mask_out = torch.zeros(B, t_nmv, dtype=torch.float32)
+    rows_mask_out = torch.zeros(B, t_ncv, dtype=torch.float32)
+    link_out = torch.zeros(B, t_ncv, t_nmv, dtype=torch.float32)
+
+    if log_std is not None:
+        log_std_dev = log_std.detach().to(device=device, dtype=torch.float32)
+        if log_std_dev.ndim == 0:
+            log_std_dev = log_std_dev.view(1, 1).expand(B, t_nmv)
+        elif log_std_dev.ndim == 1:
+            log_std_dev = log_std_dev[None, :t_nmv].expand(B, t_nmv)
+    else:
+        log_std_dev = None
+
+    loss_sum = 0.0
+    loss_cnt = 0
+    sat_cnt = 0.0
+    act_sq_sum = 0.0
+    act_elem_cnt = 0.0
+    trip_any = torch.zeros(B, dtype=torch.bool, device=device)
+    k = int(start_k)
+
+    for t in range(L):
+        # Record pre-step recurrent state parts (mem_in before step t, rel snapshot at stride boundaries)
+        parts = net.extract_state_parts(h, t_ncv, t_nmv)
+        if mem_buf is not None:
+            if parts["mem"] is not None:
+                mem_buf[:, t].copy_(parts["mem"].to(dtype=torch.float16, device="cpu"))
+        if rel_snaps is not None and (t % stride == 0):
+            if parts["rel"] is not None:
+                rel_snaps[:, t // stride].copy_(parts["rel"].cpu())
+
+        obs_raw = hflash.observe(batch, st, k, units="normalized", unpaired=False)
+        pkt = obs_to_aio_packet(
+            obs_raw,
+            units="normalized",
+            pad_to_aio_shape=True,
+            target_shape=(t_ncv, t_nmv),
+            device=device,
+            dtype=torch.float32,
+        )
+        o_can, s_sign = canonical(pkt, unpaired_dev)
+
+        if t == 0:
+            rows_m, link_m = hflash_public_masks(obs_raw, batch.ncv, batch.nmv, pad_to_aio_shape=True)
+            rows_mask_out.copy_(rows_m.cpu())
+            link_out.copy_(link_m.cpu())
+            mm0 = obs_raw["mv_mask"].float()
+            if mm0.shape[1] < t_nmv:
+                mm0 = F.pad(mm0, (0, t_nmv - mm0.shape[1]))
+            mv_mask_out.copy_(mm0.cpu())
+
+        obs_buf[:, t].copy_(o_can.cpu())
+        prev_buf[:, t].copy_(prev.cpu())
+
+        if rel_true_snaps is not None and (t % stride == 0):
+            rt = _compute_mech_or_synth_rel_true(batch, st, k, s_sign, t_ncv, t_nmv, teacher)
+            rel_true_snaps[:, t // stride].copy_(rt.to(dtype=torch.float16, device="cpu"))
+
+        # Actor single-step forward (uses fast Room KV cache under torch.no_grad())
+        mean, _, mask, _, h = net.steps(o_can[:, None], prev[:, None], h)
+        mean_t = mean[:, 0]
+        mask_t = mask[:, 0]
+
+        # Optional frozen Stage A reference policy forward (for Stage B KL anchor)
+        if ref_net is not None and ref_mean_buf is not None:
+            rmean, _, _, _, h_ref = ref_net.steps(o_can[:, None], prev_ref[:, None], h_ref)
+            ref_mean_buf[:, t].copy_(rmean[:, 0].to(dtype=torch.float16, device="cpu"))
+
+        # Belief-Aware Asymmetric Critic features BEFORE stepping environment
+        if collect_priv and priv_cv_buf is not None:
+            p_cv, p_mv, p_ed, p_cm, p_mm, p_g = physics_state_to_priv_features(batch, st, k)
+            if p_cv.shape[1] < t_ncv:
+                p_cv = F.pad(p_cv, (0, 0, 0, t_ncv - p_cv.shape[1]))
+                p_cm = F.pad(p_cm, (0, t_ncv - p_cm.shape[1]))
+            if p_mv.shape[1] < t_nmv:
+                p_mv = F.pad(p_mv, (0, 0, 0, t_nmv - p_mv.shape[1]))
+                p_mm = F.pad(p_mm, (0, t_nmv - p_mm.shape[1]))
+            if p_ed.shape[1] < t_ncv or p_ed.shape[2] < t_nmv:
+                p_ed = F.pad(p_ed, (0, 0, 0, t_nmv - p_ed.shape[2], 0, t_ncv - p_ed.shape[1]))
+            b_cv, b_mv, b_g = extract_belief_features(
+                getattr(net.actor, "rel_feat_last", None),
+                p_cm.to(device),
+                p_mm.to(device),
+                unpaired_dev,
+            )
+            priv_cv_buf[:, t].copy_(p_cv.to(dtype=torch.float16, device="cpu"))
+            priv_mv_buf[:, t].copy_(p_mv.to(dtype=torch.float16, device="cpu"))
+            priv_ed_buf[:, t].copy_(p_ed.to(dtype=torch.float16, device="cpu"))
+            priv_g_buf[:, t].copy_(p_g.to(dtype=torch.float16, device="cpu"))
+            bel_cv_buf[:, t].copy_(b_cv.to(dtype=torch.float16, device="cpu"))
+            bel_mv_buf[:, t].copy_(b_mv.to(dtype=torch.float16, device="cpu"))
+            bel_g_buf[:, t].copy_(b_g.to(dtype=torch.float16, device="cpu"))
+
+        # Query 100% public-instrument MPC teacher (always fed true obs so its observer stays synced!)
+        a_teacher_can: Optional[torch.Tensor] = None
+        if need_teacher and teacher is not None and act_teacher_buf is not None:
+            a_t_pub = teacher.act(obs_raw, batch=batch, state=st, k=k).to(device=device, dtype=torch.float32)
+            if a_t_pub.shape[1] < t_nmv:
+                a_t_pub = F.pad(a_t_pub, (0, t_nmv - a_t_pub.shape[1]))
+            a_teacher_can = (a_t_pub * s_sign * mask_t).clamp(-1.0, 1.0)
+            act_teacher_buf[:, t].copy_(a_teacher_can.cpu())
+
+        # Choose executed action (Stage A: 85% student / 15% noisy teacher; Stage B: squashed Gaussian)
+        if stochastic and log_std_dev is not None:
+            eps = torch.randn(B, t_nmv, generator=g_cpu, dtype=torch.float32).to(device=device)
+            z_raw = mean_t + log_std_dev.exp().clamp(0.02, 0.75) * eps
+            a_exec_can = torch.tanh(z_raw) * mask_t
+            lp_t, _ = squashed_gaussian_log_prob(mean_t, log_std_dev, z_raw, mask_t)
+            act_raw_buf[:, t].copy_(z_raw.cpu())
+            old_logp_buf[:, t].copy_(lp_t.cpu())
+        else:
+            a_stu = torch.tanh(mean_t) * mask_t
+            if a_teacher_can is not None and bool(teacher_driven_dev.any()):
+                noise_t = (
+                    torch.randn(B, t_nmv, generator=g_cpu, dtype=torch.float32).to(device=device) * float(teacher_noise)
+                    if teacher_noise > 0.0
+                    else 0.0
+                )
+                a_t_noisy = (a_teacher_can + noise_t).clamp(-1.0, 1.0) * mask_t
+                a_exec_can = torch.where(teacher_driven_dev[:, None], a_t_noisy, a_stu)
+            else:
+                a_exec_can = a_stu
+            act_raw_buf[:, t].copy_(mean_t.cpu())
+
+        act_exec_buf[:, t].copy_(a_exec_can.cpu())
+
+        # Compute anti-timidity / shock / persistent-offset step weight for DAgger
+        cv_err_t = (obs_raw["cv_value"].float() - obs_raw["cv_target"].float()) / obs_raw["cv_band"].float().clamp_min(1e-6)
+        cv_trk_m = (obs_raw["cv_is_tracked"].float() * obs_raw["cv_mask"].float() * obs_raw["cv_known"].float()).to(device)
+        max_err = (cv_err_t.to(device).abs() * cv_trk_m).amax(dim=-1)
+        persist_cnt = torch.where(max_err >= float(persist_thresh), persist_cnt + 1, torch.zeros_like(persist_cnt))
+        is_persist = (persist_cnt >= int(persist_steps)).float()
+        sw = 1.0 + float(shock_w) * max_err.clamp(0.0, 12.0) / 4.0 + float(persist_w) * is_persist
+        if a_teacher_can is not None:
+            big_move = (a_teacher_can.abs().amax(dim=-1) > 0.25).float()
+            sw = sw * (1.0 + 0.5 * big_move)
+        shock_w_buf[:, t].copy_(sw.cpu())
+
+        # Diagnostics on student action amplitude & saturation
+        with torch.no_grad():
+            a_diag = torch.tanh(mean_t) * mask_t
+            m_sum = float(mask_t.sum().item())
+            act_sq_sum += float((a_diag * a_diag).sum().item())
+            sat_cnt += float(((a_diag.abs() > 0.95) & (mask_t > 0.5)).sum().item())
+            act_elem_cnt += m_sum
+
+        # Step black-box Hflash plant (strictly `torch.no_grad()`)
+        a_pub_exec = ((a_exec_can * s_sign)[:, :orig_nmv]).to(device=sim_dev, dtype=batch.dtype)
+        st, out = hflash.step(batch, st, a_pub_exec, k)
+        k += 1
+
+        step_fail = (out.fail | out.trip).to(device=device, dtype=torch.bool)
+        was_valid = ~ever_failed
+        valid_buf[:, t].copy_(was_valid.cpu())
+
+        # Undistorted H5 hard control cost + real L_FAIL=500 trip cliff (NO sigmoid!)
+        raw_loss = out.loss.float().to(device=device).nan_to_num(500.0, 500.0, 500.0)
+        newly_failed = step_fail & was_valid
+        r_t = -raw_loss - (float(fail_penalty) * newly_failed.float() if fail_penalty > 0.0 else 0.0)
+        rew_buf[:, t].copy_(torch.where(was_valid, r_t, torch.zeros_like(r_t)).cpu())
+        # Record TRUE termination only (failed/tripped); surviving episodes bootstrap V(s_L, b_L) cleanly in GAE
+        done_buf[:, t].copy_(step_fail.cpu())
+
+        if bool(was_valid.any()):
+            loss_sum += float(raw_loss[was_valid].mean().item())
+            loss_cnt += 1
+        ever_failed = ever_failed | step_fail
+        trip_any = trip_any | step_fail
+
+        prev = a_exec_can
+        prev_ref = a_exec_can
+
+        # Cross window boundary seamlessly if rollout crosses HORIZON
+        if k >= HORIZON and t + 1 < L:
+            batch_next = hflash.next_window(batch.to("cpu") if sim_dev.type != "cpu" else batch)
+            batch = batch_next.to(sim_dev) if sim_dev.type != "cpu" else batch_next
+            st = hflash.resume(batch, st)
+            if teacher is not None:
+                teacher.resume(batch)
+            k = 0
+
+    # Bootstrap (s_L, b_L) features for Stage B GAE on surviving episodes
+    bootstrap_feats: Optional[dict[str, torch.Tensor]] = None
+    if collect_priv:
+        p_cv, p_mv, p_ed, p_cm, p_mm, p_g = physics_state_to_priv_features(batch, st, k)
+        if p_cv.shape[1] < t_ncv:
+            p_cv = F.pad(p_cv, (0, 0, 0, t_ncv - p_cv.shape[1]))
+            p_cm = F.pad(p_cm, (0, t_ncv - p_cm.shape[1]))
+        if p_mv.shape[1] < t_nmv:
+            p_mv = F.pad(p_mv, (0, 0, 0, t_nmv - p_mv.shape[1]))
+            p_mm = F.pad(p_mm, (0, t_nmv - p_mm.shape[1]))
+        if p_ed.shape[1] < t_ncv or p_ed.shape[2] < t_nmv:
+            p_ed = F.pad(p_ed, (0, 0, 0, t_nmv - p_ed.shape[2], 0, t_ncv - p_ed.shape[1]))
+        b_cv, b_mv, b_g = extract_belief_features(
+            getattr(net.actor, "rel_feat_last", None),
+            p_cm.to(device),
+            p_mm.to(device),
+            unpaired_dev,
+        )
+        bootstrap_feats = dict(
+            priv_cv=p_cv.cpu(),
+            priv_mv=p_mv.cpu(),
+            priv_edge=p_ed.cpu(),
+            priv_g=p_g.cpu(),
+            belief_cv=b_cv.cpu(),
+            belief_mv=b_mv.cpu(),
+            belief_g=b_g.cpu(),
+            alive=(~ever_failed).cpu(),
+        )
+
+    if was_train:
+        net.train()
+
+    chunk = TrajectoryChunk(
+        dims=ready.dims,
+        is_mech=ready.is_mech,
+        snap_stride=stride,
+        obs=obs_buf,
+        prev=prev_buf,
+        mem_in=mem_buf,
+        rel_snaps=rel_snaps,
+        act_exec=act_exec_buf,
+        act_raw=act_raw_buf,
+        old_logp=old_logp_buf,
+        act_teacher=act_teacher_buf,
+        told_mask=told_cpu,
+        mv_mask=mv_mask_out,
+        rows_mask=rows_mask_out,
+        link=link_out,
+        step_valid=valid_buf,
+        reward=rew_buf,
+        done=done_buf,
+        shock_weight=shock_w_buf,
+        rel_true_snaps=rel_true_snaps,
+        ref_mean=ref_mean_buf,
+        priv_cv=priv_cv_buf,
+        priv_mv=priv_mv_buf,
+        priv_edge=priv_ed_buf,
+        priv_g=priv_g_buf,
+        belief_cv=bel_cv_buf,
+        belief_mv=bel_mv_buf,
+        belief_g=bel_g_buf,
+    )
+    info = dict(
+        state=st,
+        batch=batch,
+        actor_h=h,
+        actor_prev=prev,
+        ref_h=h_ref,
+        ref_prev=prev_ref,
+        next_k=k,
+        bootstrap_feats=bootstrap_feats,
+        ever_failed=ever_failed.cpu(),
+        mean_h5_loss=loss_sum / max(1, loss_cnt),
+        fail_rate=float(trip_any.float().mean().item()),
+        act_rms=math.sqrt(act_sq_sum / max(1.0, act_elem_cnt)),
+        act_sat=sat_cnt / max(1.0, act_elem_cnt),
+        env_steps=B * L,
+    )
+    return chunk, info
