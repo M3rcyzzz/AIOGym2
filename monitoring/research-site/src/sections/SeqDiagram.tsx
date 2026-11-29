@@ -1,16 +1,15 @@
 import { useLang } from "@/lib/i18n"
 
-/* Architecture diagrams drawn directly from live code on main:
-   - NetworkDiagram: aio/seqnet.py (SeqAIO v4: width 768, 12 layers, 12 heads, QK-Norm, RoPE, dense multi-lag
-     cross-channel attention across 1/3/8/16/24/36/48/64 steps, 64-dim multi-timescale token EMA memory fed back
-     into Layer 0, gain-aware multi-scale Erlang-8 causal SSM + Gated DeltaNet pairwise associative memory with
-     8-scale slew-normalized in-flight pipe displacement (Neural Smith Predictor) injected into Layer 0, all 12
-     layers' channel & lag attention, and 1-hop edge-conditioned message passing, plus width-scaled action head
-     with multiplicative log-gain precision gate; ~128.6M active runtime parameters, strictly one pure neural network).
-   - TrainingDiagram: aio/train.py + aio/net.py (Privileged Critic: 64-step truncated BPTT through the differentiable
-     simulator on pure real control cost with reversal-only anti-chatter smoothing, per-plant gradient balancing,
-     sensitivity-scaled exploration noise, 4-head 64–256-step dead-time Smith-predictor privileged critic at the
-     window boundary, training-only 75-param unpublished-pair linear probe for presence/sign/gain, hybrid Muon + AdamW + EMA). */
+/* Architecture diagrams matching live code on main:
+   - NetworkDiagram: aio/seqnet.py (SeqAIO: ~131M params, width 768, 12 Transformer layers, 12 heads,
+     QK-Norm, RoPE, 8-lag cross-channel attention across 1/3/8/16/24/36/48/64 steps, multi-timescale EMA
+     channel memory, online DeltaNet coupling & in-flight delay memory with Cauchy outlier filtering and
+     known-sign steady-state guardrail, adaptive-scale direct valve readout).
+   - TrainingDiagram: Hflash (black-box forward simulator, zero gradients through physics) + aio/nodiff_train.py
+     two-stage black-box training: Stage A Online DAgger (public-instrument MPC teacher on told episodes only)
+     -> Stage B Long-Horizon Asymmetric PPO (384-step rollouts, gamma=0.995, real hard cost + trip penalty,
+     training-only asymmetric Critic reading Hflash true state + probing progress, KL anchor to Stage A,
+     parallel (B, T) Transformer updates, distributed Muon/AdamW via DiLoCo). */
 
 type Item = [string, string]
 
@@ -50,12 +49,12 @@ function NetworkSvg() {
 
         {/* Outer deployment boundary */}
         <rect x="8" y="8" width="1004" height="426" rx="10" fill="#ffffff" stroke="var(--fx-black)" strokeWidth="1.5" />
-        <rect x="20" y="18" width="320" height="24" rx="12" fill="var(--fx-black)" />
-        <text x="180" y="34" textAnchor="middle" fontSize="12" fontWeight="600" fill="#ffffff">
-          {tr("Deployed Runtime · One Pure Neural Network", "部署运行态 · 单一纯神经网络（无公式与求解器）")}
+        <rect x="20" y="18" width="328" height="24" rx="12" fill="var(--fx-black)" />
+        <text x="184" y="34" textAnchor="middle" fontSize="12" fontWeight="600" fill="#ffffff">
+          {tr("Deployed Runtime · One Standalone Neural Network", "上线部署态 · 单一独立神经网络（无公式与求解器）")}
         </text>
         <text x="996" y="34" textAnchor="end" fontSize="12" fill="var(--fx-black-4)">
-          {tr("~128M active params · shared weights across any plant size", "约 1.28 亿活跃参数 · 共享权重原生适配任意装置规模")}
+          {tr("~131M params · one set of weights for any plant size", "约 1.31 亿参数 · 一套权重直接适配任意规模装置")}
         </text>
 
         {/* Column 1: Inputs & Tokenization */}
@@ -64,10 +63,10 @@ function NetworkSvg() {
           {tr("CV & DV Readings", "被控量与可测扰动")}
         </text>
         <text x="115" y="108" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
-          {tr("12 dimensionless features", "每路 12 维无量纲特征")}
+          {tr("12 normalized features", "每路 12 维无量纲读数")}
         </text>
         <text x="115" y="128" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
-          {tr("Shared Encoder → 768d", "共享线性编码 → 768 维")}
+          {tr("Shared encoder → 768d", "共享编码器 → 768 维")}
         </text>
 
         <rect x="22" y="162" width="186" height="84" rx="7" fill="var(--surface)" stroke="var(--border)" strokeWidth="1.4" />
@@ -78,7 +77,7 @@ function NetworkSvg() {
           {tr("6 features + last move", "6 维状态 + 上一步增量")}
         </text>
         <text x="115" y="226" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
-          {tr("Shared Encoder → 768d", "共享线性编码 → 768 维")}
+          {tr("Shared encoder → 768d", "共享编码器 → 768 维")}
         </text>
 
         {/* Optional pairing hint box */}
@@ -87,7 +86,7 @@ function NetworkSvg() {
           {tr("Loop Pairing (optional)", "回路配对提示（可选）")}
         </text>
         <text x="115" y="301" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
-          {tr("Learned attention bias only", "仅作可学习注意力偏置")}
+          {tr("Attention bias (hidden in 25%)", "仅作注意力偏置（25% 隐藏）")}
         </text>
 
         {/* Layer 0 Sum node */}
@@ -100,71 +99,71 @@ function NetworkSvg() {
         {/* Pairing path into Backbone C */}
         <path d="M208 287 H268 V246 H288" fill="none" stroke="var(--chart-1)" strokeWidth="1.4" strokeDasharray="4 3" markerEnd="url(#arr-blue)" />
 
-        {/* Column 2: 12-Layer Spatio-Temporal Backbone */}
+        {/* Column 2: 12-Layer Transformer Backbone */}
         <rect x="292" y="60" width="326" height="248" rx="9" fill="var(--fx-black)" />
         <text x="455" y="84" textAnchor="middle" fontSize="13.5" fontWeight="600" fill="#ffffff">
-          {tr("12-Layer Attention Backbone (×12)", "12 层时空交替注意力主干（重复 ×12）")}
+          {tr("12-Layer Transformer Backbone (×12)", "12 层时空 Transformer 主干（重复 ×12）")}
         </text>
         <text x="455" y="102" textAnchor="middle" fontSize="12" fill="var(--fx-lime)">
-          {tr("Width 768 · 12 heads · Pre-LayerNorm + Residual", "宽 768 · 12 注意力头 · 预归一化残差连接")}
+          {tr("Width 768 · 12 heads · Pre-LayerNorm + Residual", "宽 768 · 12 注意力头 · Pre-LayerNorm 残差")}
         </text>
 
         {/* 4 sub-blocks inside the backbone */}
         <rect x="308" y="114" width="294" height="39" rx="5" fill="#18202c" stroke="#364152" strokeWidth="1.2" />
-        <text x="320" y="131" fontSize="12.5" fontWeight="600" fill="#ffffff">{tr("A. Causal Temporal Attention", "A. 因果时间注意力（自身过去 128 步）")}</text>
-        <text x="320" y="147" fontSize="11.5" fill="#cbd5e1">{tr("Past 128 steps · RoPE · QK-Norm · KV Cache", "旋转位置编码 · QK 归一化 · 推理复用键值缓存")}</text>
+        <text x="320" y="131" fontSize="12.5" fontWeight="600" fill="#ffffff">{tr("A. Temporal Attention (past 128 steps)", "A. 时间注意力（回看自身过去 128 步）")}</text>
+        <text x="320" y="147" fontSize="11.5" fill="#cbd5e1">{tr("RoPE · QK-Norm · KV Cache at runtime", "RoPE 位置编码 · QK-Norm · 运行时 KV 缓存")}</text>
 
         <rect x="308" y="161" width="294" height="39" rx="5" fill="#18202c" stroke="var(--chart-3)" strokeWidth="1.2" />
-        <text x="320" y="178" fontSize="12.5" fontWeight="600" fill="var(--fx-lime)">{tr("B. Multi-Lag Cross-Channel Attention", "B. 多滞后跨通道注意力（直连死时间）")}</text>
-        <text x="320" y="194" fontSize="11.5" fill="#cbd5e1">{tr("Lags 1,3,8,16,24,36,48,64 + DeltaNet bias", "回看 1–64 步 8 档延迟 + DeltaNet 滞后偏置")}</text>
+        <text x="320" y="178" fontSize="12.5" fontWeight="600" fill="var(--fx-lime)">{tr("B. Multi-Lag Cross-Channel Attention", "B. 多滞后跨通道注意力（覆盖纯滞后）")}</text>
+        <text x="320" y="194" fontSize="11.5" fill="#cbd5e1">{tr("Lags 1, 3, 8, 16, 24, 36, 48, 64 + coupling bias", "直接回看 1–64 步 8 档延迟 + 在线耦合偏置")}</text>
 
         <rect x="308" y="208" width="294" height="39" rx="5" fill="#18202c" stroke="var(--chart-3)" strokeWidth="1.3" />
-        <text x="320" y="225" fontSize="12.5" fontWeight="600" fill="#ffffff">{tr("C. Cross-Channel Interaction Attention", "C. 同刻跨通道交互注意力（解耦与让步）")}</text>
-        <text x="320" y="241" fontSize="11.5" fill="#cbd5e1">{tr("All CVs/MVs + pairing bias + DeltaNet bias", "全体通道交互 + 配对偏置 + DeltaNet 耦合偏置")}</text>
+        <text x="320" y="225" fontSize="12.5" fontWeight="600" fill="#ffffff">{tr("C. Cross-Channel Attention", "C. 同刻跨通道注意力（多变量协同）")}</text>
+        <text x="320" y="241" fontSize="11.5" fill="#cbd5e1">{tr("All CVs & MVs + pairing & coupling bias", "全体变量交互 + 配对与耦合偏置，协调让步")}</text>
 
         <rect x="308" y="255" width="294" height="39" rx="5" fill="#18202c" stroke="#364152" strokeWidth="1.2" />
         <text x="320" y="272" fontSize="12.5" fontWeight="600" fill="#ffffff">{tr("D. Feed-Forward Network (FFN)", "D. 逐通道前馈网络（FFN）")}</text>
-        <text x="320" y="288" fontSize="11.5" fill="#cbd5e1">{tr("Hidden width 3,072 · SiLU activation", "隐层宽度 3,072 · SiLU 非线性激活")}</text>
+        <text x="320" y="288" fontSize="11.5" fill="#cbd5e1">{tr("Hidden width 3,072 · SiLU activation", "隐层宽度 3,072 · SiLU 激活")}</text>
 
         {/* Backbone output arrow */}
         <line x1="618" y1="155" x2="656" y2="155" stroke="var(--fx-black)" strokeWidth="1.8" markerEnd="url(#arr-ink)" />
 
-        {/* Column 3: Action Head & Two Persistent Memory Boxes (clean right corridor at x=990) */}
+        {/* Column 3: Direct Action Head & Two Recurrent Memory Boxes */}
         <rect x="660" y="64" width="308" height="106" rx="8" fill="#ffffff" stroke="var(--fx-black)" strokeWidth="2" />
         <text x="814" y="88" textAnchor="middle" fontSize="13.5" fontWeight="600" fill="var(--fx-black)">
-          {tr("Direct Action Readout Head", "直接动作输出头（每阀门独立读出）")}
+          {tr("Direct Valve Output Head", "阀门动作输出头（每阀独立输出）")}
         </text>
         <text x="814" y="109" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
-          {tr("MV token + long memory + 1-hop decoupling", "阀门特征 + 长时记忆 + 1 跳多变量解耦消息")}
+          {tr("MV token + long memory + coupling message", "阀门特征 + 长时记忆 + 耦合协调信息")}
         </text>
         <text x="814" y="128" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
-          {tr("Width scale × precision gate → tanh bound", "宽度缩放 × 微幅精调门控 → tanh 速率限幅")}
+          {tr("Learned step-size scale → tanh rate limit", "自适应步幅缩放 → tanh 单步速率限幅")}
         </text>
         <rect x="678" y="139" width="272" height="22" rx="4" fill="var(--fx-black)" />
         <text x="814" y="154" textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--fx-lime)">
-          {tr("Output: Direct Valve Move Increment Δu_t", "输出：直接阀门动作增量 Δu_t")}
+          {tr("Output: Direct Valve Move Δu_t", "输出：直接阀门控制增量 Δu_t")}
         </text>
 
         <rect x="660" y="190" width="308" height="66" rx="7" fill="var(--ok-bg)" stroke="var(--chart-3)" strokeWidth="1.5" />
         <text x="814" y="212" textAnchor="middle" fontSize="13" fontWeight="600" fill="var(--ok)">
-          {tr("Per-Channel Long Memory (64-dim EMA)", "通道长时记忆（64 维多尺度指数移动平均）")}
+          {tr("Long-Term Channel Memory (EMA)", "通道长时记忆（多尺度指数移动平均）")}
         </text>
         <text x="814" y="231" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
-          {tr("Timescales 4–2,048 steps · adds to output", "遗忘周期 4–2,048 步 · 捕捉慢漂移与液位趋势")}
+          {tr("4–2,048 steps · captures slow drift & levels", "4–2,048 步周期 · 捕捉慢漂移与液位趋势")}
         </text>
         <text x="814" y="247" textAnchor="middle" fontSize="12" fill="var(--ok)">
-          {tr("Feeds back into Layer 0 on next step", "下一步经右侧回路直接回馈到第 0 层")}
+          {tr("Feeds back into Layer 0 on next step", "下一步经右侧回路直接送回第 0 层")}
         </text>
 
         <rect x="660" y="272" width="308" height="66" rx="7" fill="var(--ok-bg)" stroke="var(--chart-3)" strokeWidth="1.5" />
         <text x="814" y="294" textAnchor="middle" fontSize="13" fontWeight="600" fill="var(--ok)">
-          {tr("Gain-Aware DeltaNet + Pipe Memory", "增益感知 DeltaNet 与在途管道记忆")}
+          {tr("Online Coupling & Delay Memory (DeltaNet)", "在线耦合与在途延迟记忆（DeltaNet）")}
         </text>
         <text x="814" y="313" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
-          {tr("8-stage SSM + Delta rule + gain & pipe lag", "8 阶状态空间 + Delta 规则 + 增益与在途位移")}
+          {tr("Live MV→CV gain & in-flight moves · outlier filter", "实时跟踪阀-量因果与在途动作 · 抗扰动滤波")}
         </text>
         <text x="814" y="329" textAnchor="middle" fontSize="12" fill="var(--ok)">
-          {tr("Layer-0 Smith pred + 12 layers + 1-hop head", "第 0 层 Smith 预测 + 12 层偏置 + 1 跳解耦")}
+          {tr("Sign guardrail → Layer 0, 12 layers & Head", "已知方向护栏 → 注入第 0 层、12 层与输出头")}
         </text>
 
         {/* Split down from backbone output to memory boxes */}
@@ -173,7 +172,7 @@ function NetworkSvg() {
         {/* Memory adds back to readout */}
         <line x1="814" y1="190" x2="814" y2="174" stroke="var(--chart-3)" strokeWidth="1.6" markerEnd="url(#arr-green)" />
 
-        {/* Feedback loop 1: routes OUTSIDE the right edge of memory boxes -> bottom channel -> Layer 0 (+) with ZERO box overlap */}
+        {/* Feedback loop 1: right corridor -> bottom -> Layer 0 (+) */}
         <path
           d="M968 223 H992 V408 H246 V174"
           fill="none"
@@ -182,12 +181,12 @@ function NetworkSvg() {
           strokeDasharray="6 4"
           markerEnd="url(#arr-green)"
         />
-        <rect x="330" y="395" width="320" height="24" rx="5" fill="#ffffff" stroke="var(--chart-3)" strokeWidth="1.1" />
+        <rect x="318" y="395" width="344" height="24" rx="5" fill="#ffffff" stroke="var(--chart-3)" strokeWidth="1.1" />
         <text x="490" y="411" textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--ok)">
-          {tr("Next-step feedback ①: Long memory → Layer 0", "跨步反馈 ①：通道长时记忆 → 注入第 0 层")}
+          {tr("Feedback ①: Long memory & delay summary → Layer 0", "跨步反馈 ①：长时记忆与在途延迟汇总 → 送入第 0 层")}
         </text>
 
-        {/* Feedback loop 2: routes cleanly from bottom of Pairwise box -> y=366 -> Backbone B/C */}
+        {/* Feedback loop 2: Coupling box -> Backbone B/C */}
         <path
           d="M814 338 V368 H455 V312"
           fill="none"
@@ -196,9 +195,9 @@ function NetworkSvg() {
           strokeDasharray="6 4"
           markerEnd="url(#arr-green)"
         />
-        <rect x="484" y="355" width="352" height="24" rx="5" fill="#ffffff" stroke="var(--chart-3)" strokeWidth="1.1" />
+        <rect x="480" y="355" width="360" height="24" rx="5" fill="#ffffff" stroke="var(--chart-3)" strokeWidth="1.1" />
         <text x="660" y="371" textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--ok)">
-          {tr("Feedback ②: DeltaNet memory → 12 layers (B/C) + Head", "跨步反馈 ②：DeltaNet 记忆 → 12 层（B/C）与动作头")}
+          {tr("Feedback ②: Online coupling memory → 12 layers + Head", "跨步反馈 ②：在线耦合记忆 → 引导 12 层注意力与输出头")}
         </text>
       </svg>
     </div>
@@ -210,10 +209,10 @@ function TrainingSvg() {
   return (
     <div className="overflow-x-auto rounded-[8px] border bg-[var(--surface)] p-2 sm:p-3">
       <svg
-        viewBox="0 0 1040 462"
+        viewBox="0 0 1060 486"
         className="mx-auto block h-auto min-w-[780px] w-full"
         role="img"
-        aria-label={tr("End-to-end differentiable training architecture diagram", "可微仿真端到端训练架构示意图")}
+        aria-label={tr("Black-box Hflash two-stage training architecture diagram", "基于 Hflash 黑盒仿真的两阶段训练架构示意图")}
       >
         <defs>
           <marker id="t-ink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
@@ -225,149 +224,186 @@ function TrainingSvg() {
           <marker id="t-orange" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
             <path d="M1 1.5 L8.5 5 L1 8.5 Z" fill="var(--chart-2)" />
           </marker>
+          <marker id="t-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+            <path d="M1 1.5 L8.5 5 L1 8.5 Z" fill="var(--chart-3)" />
+          </marker>
         </defs>
 
-        {/* Left: Deployed Control Network */}
-        <rect x="14" y="18" width="242" height="222" rx="10" fill="var(--fx-black)" />
-        <rect x="28" y="32" width="184" height="22" rx="11" fill="var(--fx-lime)" />
-        <text x="120" y="47" textAnchor="middle" fontSize="12" fontWeight="700" fill="var(--fx-black)">
-          {tr("Deployed Policy Network", "唯一部署 · 控制网络")}
+        {/* Left: Deployed Policy Network */}
+        <rect x="12" y="18" width="228" height="236" rx="10" fill="var(--fx-black)" />
+        <rect x="26" y="32" width="174" height="22" rx="11" fill="var(--fx-lime)" />
+        <text x="113" y="47" textAnchor="middle" fontSize="12" fontWeight="700" fill="var(--fx-black)">
+          {tr("Deployed Model", "上线唯一部署 · 模型")}
         </text>
-        <text x="135" y="80" textAnchor="middle" fontSize="14" fontWeight="600" fill="#ffffff">
-          {tr("End-to-End Model", "端到端控制网络")}
+        <text x="126" y="80" textAnchor="middle" fontSize="14" fontWeight="600" fill="#ffffff">
+          {tr("Control Policy (SeqAIO)", "端到端控制网络")}
         </text>
-        <text x="135" y="100" textAnchor="middle" fontSize="12" fill="var(--fx-lime)">
-          {tr("~128M active parameters", "约 1.28 亿活跃参数")}
+        <text x="126" y="100" textAnchor="middle" fontSize="12" fill="var(--fx-lime)">
+          {tr("~131M parameters", "约 1.31 亿参数")}
         </text>
-        <text x="135" y="128" textAnchor="middle" fontSize="12" fill="#e2e8f0">
-          {tr("Sees ONLY noisy public", "仅看公开无量纲含噪仪表")}
+        <text x="126" y="128" textAnchor="middle" fontSize="12" fill="#e2e8f0">
+          {tr("Sees ONLY public noisy", "只看公开无量纲含噪仪表")}
         </text>
-        <text x="135" y="146" textAnchor="middle" fontSize="12" fill="#e2e8f0">
-          {tr("instrument observations", "不接触方程与内部真值")}
+        <text x="126" y="146" textAnchor="middle" fontSize="12" fill="#e2e8f0">
+          {tr("instrument observations", "不接触方程与隐藏负荷")}
         </text>
-        <rect x="30" y="170" width="210" height="54" rx="6" fill="#18202c" stroke="#364152" />
-        <text x="135" y="191" textAnchor="middle" fontSize="12" fontWeight="600" fill="#ffffff">
-          {tr("EMA Weight Shadow (0.97)", "指数移动平均权重（EMA 0.97）")}
+        <rect x="24" y="170" width="204" height="68" rx="6" fill="#18202c" stroke="#364152" />
+        <text x="126" y="191" textAnchor="middle" fontSize="12" fontWeight="600" fill="#ffffff">
+          {tr("Decoupled Rollout & Learn", "采样与训练彻底解耦")}
         </text>
-        <text x="135" y="210" textAnchor="middle" fontSize="11.5" fill="#cbd5e1">
-          {tr("Evaluated every 10 rounds", "每 10 轮评测并保存最优权重")}
+        <text x="126" y="210" textAnchor="middle" fontSize="11.5" fill="#cbd5e1">
+          {tr("Rollout: forward-only (no_grad)", "采样：纯前向黑盒（不建求导图）")}
         </text>
-
-        {/* Right big dashed box: Training-Only Infrastructure */}
-        <rect x="322" y="10" width="704" height="320" rx="10" fill="#ffffff" stroke="var(--chart-1)" strokeWidth="1.8" strokeDasharray="7 5" />
-        <rect x="338" y="20" width="440" height="24" rx="12" fill="var(--surface)" stroke="var(--chart-1)" strokeWidth="1.2" />
-        <text x="558" y="36" textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--chart-1)">
-          {tr("Training-Only Infrastructure (removed at deployment)", "仅训练期组件（上线部署时全部移除）")}
+        <text x="126" y="227" textAnchor="middle" fontSize="11.5" fill="#cbd5e1">
+          {tr("Update: parallel Transformer", "更新：整段并行 Transformer 反向")}
         </text>
 
-        {/* Closed-loop arrows between Policy & Differentiable Simulator */}
-        <line x1="256" y1="88" x2="338" y2="88" stroke="var(--fx-black)" strokeWidth="1.8" markerEnd="url(#t-ink)" />
-        <text x="297" y="80" textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--fx-black)">{tr("u_t", "阀门 u_t")}</text>
-        <line x1="342" y1="128" x2="260" y2="128" stroke="var(--fx-black)" strokeWidth="1.8" markerEnd="url(#t-ink)" />
-        <text x="297" y="146" textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--fx-black)">{tr("o_t", "观测 o_t")}</text>
-        <rect x="268" y="160" width="52" height="24" rx="4" fill="var(--warn-bg)" stroke="var(--chart-2)" />
-        <text x="294" y="176" textAnchor="middle" fontSize="11.5" fontWeight="600" fill="var(--warn)">{tr("×64", "64 步")}</text>
-
-        {/* Simulator box (widened to 316px so every line has generous margins) */}
-        <rect x="342" y="56" width="316" height="128" rx="8" fill="var(--surface)" stroke="var(--chart-1)" strokeWidth="1.5" />
-        <text x="500" y="79" textAnchor="middle" fontSize="13.5" fontWeight="600" fill="var(--fx-black)">
-          {tr("Differentiable Plant Simulator", "多规模可微物理仿真器")}
-        </text>
-        <text x="500" y="100" textAnchor="middle" fontSize="12" fill="var(--chart-1)">
-          {tr("Batches: 12×5 (80) · 24×10 (28) · 48×20 (18)", "并行批次：12×5 (80) · 24×10 (28) · 48×20 (18)")}
-        </text>
-        <text x="500" y="121" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
-          {tr("Dead time, coupling, nonlinearity, levels, faults", "含纯滞后、强耦合、非线性、液位积分与故障")}
-        </text>
-        <text x="500" y="140" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
-          {tr("75% paired · 25% hidden pairing (probing)", "75% 告知配对 · 25% 隐藏配对（允许试阀）")}
-        </text>
-        <text x="500" y="162" textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--fx-black)">
-          {tr("64-Step Differentiable Closed-Loop Rollout", "64 步闭环截断反向传播窗口（Truncated BPTT）")}
+        {/* Right big dashed box: Training & Evaluation Infrastructure (removed at deployment) */}
+        <rect x="306" y="10" width="740" height="332" rx="10" fill="#ffffff" stroke="var(--chart-1)" strokeWidth="1.8" strokeDasharray="7 5" />
+        <rect x="322" y="20" width="460" height="24" rx="12" fill="var(--surface)" stroke="var(--chart-1)" strokeWidth="1.2" />
+        <text x="552" y="36" textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--chart-1)">
+          {tr("Training & Exam Infrastructure (completely removed at deployment)", "训练与考场基础设施（模型部署上线时全部移除）")}
         </text>
 
-        {/* Right top: Real Closed-Loop Cost */}
-        <rect x="690" y="56" width="312" height="114" rx="8" fill="#ffffff" stroke="var(--fx-black)" strokeWidth="1.5" />
-        <text x="846" y="79" textAnchor="middle" fontSize="13.5" fontWeight="600" fill="var(--fx-black)">
-          {tr("Real Control Cost + Training-Only Probe", "真实闭环代价 + 仅训练期配对探针")}
-        </text>
-        <text x="846" y="100" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
-          {tr("Zero imitation · Tracking + limits + trips", "零模仿学习 · 超带宽 + 区间越限 + 失稳跳停")}
-        </text>
-        <text x="846" y="119" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
-          {tr("+ Reversal-only smooth + 0.5 floor balance", "+ 反向防抖平滑 + 0.5 下限单样本梯度平衡")}
-        </text>
-        <text x="846" y="138" textAnchor="middle" fontSize="12" fill="var(--ok)">
-          {tr("+ 75-param unpublished-pair probe (train only)", "+ 75 参数未告知配对探针（仅训练期，零部署开销）")}
-        </text>
-        <text x="846" y="157" textAnchor="middle" fontSize="11.5" fill="var(--fx-black-4)">
-          {tr("Calibrates presence, sign & physical gain scale", "校准存在性、正反作用与物理增益量级")}
+        {/* Closed-loop arrows between Policy & Hflash */}
+        <line x1="240" y1="88" x2="320" y2="88" stroke="var(--fx-black)" strokeWidth="1.8" markerEnd="url(#t-ink)" />
+        <text x="280" y="80" textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--fx-black)">{tr("u_t", "阀门 u_t")}</text>
+        <line x1="324" y1="128" x2="244" y2="128" stroke="var(--fx-black)" strokeWidth="1.8" markerEnd="url(#t-ink)" />
+        <text x="280" y="146" textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--fx-black)">{tr("o_t", "读数 o_t")}</text>
+        <rect x="247" y="160" width="52" height="34" rx="5" fill="var(--ok-bg)" stroke="var(--chart-3)" />
+        <text x="273" y="175" textAnchor="middle" fontSize="11" fontWeight="700" fill="var(--ok)">{tr("no_grad", "纯黑盒")}</text>
+        <text x="273" y="189" textAnchor="middle" fontSize="10.5" fill="var(--ok)">{tr("black-box", "无反传")}</text>
+
+        {/* CENTER STAR BOX: Hflash Open-Source Black-Box Simulator & Benchmark */}
+        <rect x="324" y="56" width="346" height="272" rx="9" fill="#f0f7ff" stroke="var(--chart-1)" strokeWidth="2" />
+        <rect x="336" y="68" width="322" height="24" rx="5" fill="var(--chart-1)" />
+        <text x="497" y="84" textAnchor="middle" fontSize="12.5" fontWeight="700" fill="#ffffff">
+          {tr("Hflash · Open-Source Simulator & Benchmark", "Hflash · 开源黑盒过程仿真与评测引擎")}
         </text>
 
-        {/* Arrow Simulator -> Real Cost */}
-        <line x1="658" y1="108" x2="686" y2="108" stroke="var(--fx-black)" strokeWidth="1.7" markerEnd="url(#t-ink)" />
-
-        {/* Right bottom: Privileged Critic */}
-        <rect x="690" y="186" width="312" height="128" rx="8" fill="#f0f7ff" stroke="var(--chart-1)" strokeWidth="1.6" />
-        <text x="846" y="208" textAnchor="middle" fontSize="13.5" fontWeight="600" fill="var(--chart-1)">
-          {tr("Dead-Time Privileged Critic (~2M)", "纯滞后特权价值网络（约 200 万参数）")}
+        {/* Training Pool inside Hflash */}
+        <rect x="336" y="102" width="322" height="96" rx="6" fill="#ffffff" stroke="var(--chart-3)" strokeWidth="1.4" />
+        <text x="348" y="121" fontSize="12" fontWeight="700" fill="var(--ok)">
+          {tr("Training Pool (forward-only, zero grads)", "训练池（纯前向运行，不求仿真梯度）")}
         </text>
-        <text x="846" y="228" textAnchor="middle" fontSize="12" fill="var(--fx-black)">
-          {tr("Reads exact noiseless state at step 64:", "在窗口末端读取仿真器无噪声内部真值：")}
+        <text x="348" y="140" fontSize="11.5" fill="var(--fx-black)">
+          {tr("• 9 random families (75%): 12×5, 24×10, 48×20", "• 9 类随机过程族（75%）：12×5 / 24×10 / 48×20")}
         </text>
-        <text x="846" y="247" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
-          {tr("Delay-pipe moves · Smith error · level drift", "延迟管道在途动作 · Smith 终态误差 · 液位漂移")}
+        <text x="348" y="158" fontSize="11.5" fill="var(--fx-black-4)">
+          {tr("  load shocks, long dead time, nonlinearity, faults", "  含突发负荷冲击、长纯滞后、强非线性与故障")}
         </text>
-        <text x="846" y="266" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
-          {tr("4 fixed-horizon heads (64–256 future steps)", "4 个定长远期头（覆盖未来 64–256 步）")}
+        <text x="348" y="176" fontSize="11.5" fill="var(--fx-black)">
+          {tr("• 18 mechanistic dev plants (25%): ODE physics", "• 18 类开发机理装置（25%）：微分方程物理模型")}
         </text>
-        <text x="846" y="286" textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--chart-1)">
-          {tr("Fitted on realized future costs (no TD drift)", "用后续真实回放代价监督拟合（零自举发散）")}
-        </text>
-        <text x="846" y="304" textAnchor="middle" fontSize="11.5" fill="var(--fx-black-4)">
-          {tr("Gives differentiable terminal gradient past step 64", "提供 64 步之后的平滑远期梯度")}
+        <text x="348" y="191" fontSize="11" fill="var(--fx-black-4)">
+          {tr("  75% published pairing · 25% hidden (blind)", "  75% 告知配对 · 25% 隐藏配对（盲控摸底）")}
         </text>
 
-        {/* Arrow Simulator step 64 true state -> Privileged Critic */}
-        <path d="M500 184 V248 H686" fill="none" stroke="var(--chart-1)" strokeWidth="1.7" markerEnd="url(#t-blue)" />
-        <rect x="518" y="228" width="150" height="36" rx="5" fill="#ffffff" stroke="var(--chart-1)" strokeWidth="1" />
-        <text x="593" y="243" textAnchor="middle" fontSize="11.5" fontWeight="600" fill="var(--chart-1)">{tr("True state s_64", "第 64 步真值状态")}</text>
-        <text x="593" y="258" textAnchor="middle" fontSize="11" fill="var(--fx-black-4)">{tr("(differentiable)", "（保留求导图）")}</text>
+        {/* Isolated Exam Suites inside & outside Hflash */}
+        <rect x="336" y="208" width="322" height="108" rx="6" fill="#ffffff" stroke="var(--fx-black-4)" strokeWidth="1.3" strokeDasharray="4 3" />
+        <text x="348" y="227" fontSize="12" fontWeight="700" fill="var(--fx-black)">
+          {tr("Zero-Leakage Exams (never in training)", "零泄漏考场（硬隔离，永不进训练）")}
+        </text>
+        <text x="348" y="246" fontSize="11.5" fill="var(--fx-black-4)">
+          {tr("1. Hflash unseen random batches & hard slices", "1. Hflash 固定未见随机批与压力切片")}
+        </text>
+        <text x="348" y="264" fontSize="11.5" fill="var(--fx-black-4)">
+          {tr("2. 14 held-out + 6 industrial (TEP, VAM…)", "2. 14 类留出 + 6 类工业（TEP、VAM 等）")}
+        </text>
+        <text x="348" y="282" fontSize="11.5" fill="var(--chart-1)" fontWeight="600">
+          {tr("3. External commercial simulators:", "3. 外部商业级动态仿真（独立于 Hflash）：")}
+        </text>
+        <text x="348" y="299" fontSize="11.5" fill="var(--fx-black-4)">
+          {tr("   NeqSim (5×5 oil-gas) · DWSIM (5×3 CSTR)", "   NeqSim（5×5 分离）· DWSIM（5×3 反应釜）")}
+        </text>
 
-        {/* Backprop gradient flow: clean right corridor x=1016 -> horizontal track y=406 -> Optimizer box right edge x=480 */}
+        {/* Right Top: Stage A Online DAgger */}
+        <rect x="702" y="56" width="328" height="122" rx="8" fill="#ffffff" stroke="var(--fx-black)" strokeWidth="1.5" />
+        <text x="866" y="78" textAnchor="middle" fontSize="13" fontWeight="700" fill="var(--fx-black)">
+          {tr("Stage A · Online DAgger (Warm-Up)", "阶段 A · 在线纠偏模仿（DAgger 打底）")}
+        </text>
+        <text x="866" y="99" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
+          {tr("85% student rollout + 15% teacher rollout", "85% 模型自己闭环跑 + 15% 老师带跑纠偏")}
+        </text>
+        <text x="866" y="118" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
+          {tr("Teacher: public-instrument MPC (no hidden load)", "老师：只看公开仪表的 MPC（绝不偷看隐含负荷）")}
+        </text>
+        <text x="866" y="137" textAnchor="middle" fontSize="12" fill="var(--ok)">
+          {tr("Supervises told episodes only (Huber + smooth)", "仅监督告知配对回合（Huber 损失 + 防抖平滑）")}
+        </text>
+        <text x="866" y="156" textAnchor="middle" fontSize="11.5" fill="var(--fx-black-4)">
+          {tr("Blind episodes never copy teacher (probe only)", "盲控回合绝不抄老师，仅用小探针校准耦合记忆")}
+        </text>
+
+        {/* Arrow Hflash -> Stage A */}
+        <line x1="670" y1="118" x2="698" y2="118" stroke="var(--fx-black)" strokeWidth="1.7" markerEnd="url(#t-ink)" />
+
+        {/* Arrow Stage A -> Stage B (warm-start progression) */}
+        <line x1="866" y1="178" x2="866" y2="196" stroke="var(--chart-3)" strokeWidth="2" markerEnd="url(#t-green)" />
+        <rect x="876" y="180" width="144" height="16" rx="3" fill="#ffffff" />
+        <text x="879" y="191" fontSize="11" fontWeight="600" fill="var(--ok)">{tr("100%-safe warm start", "100% 零跳停权重热启动")}</text>
+
+        {/* Right Bottom: Stage B Long-Horizon Asymmetric PPO */}
+        <rect x="702" y="200" width="328" height="128" rx="8" fill="var(--ok-bg)" stroke="var(--chart-3)" strokeWidth="1.7" />
+        <text x="866" y="222" textAnchor="middle" fontSize="13" fontWeight="700" fill="var(--ok)">
+          {tr("Stage B · Long-Horizon Asymmetric PPO", "阶段 B · 长视野非对称强化学习（PPO）")}
+        </text>
+        <text x="866" y="242" textAnchor="middle" fontSize="12" fill="var(--fx-black)">
+          {tr("384-step rollouts (γ = 0.995) · real cost + trips", "384 步长视野采样（γ = 0.995）· 真实代价与跳停")}
+        </text>
+        <text x="866" y="261" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
+          {tr("Training-only Critic reads Hflash true state +", "仅训练期价值网络读取 Hflash 内部物理真值 +")}
+        </text>
+        <text x="866" y="278" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
+          {tr("model probing progress (rewards exploration)", "模型试阀进度（让盲控主动试阀获得正向优势）")}
+        </text>
+        <text x="866" y="298" textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--ok)">
+          {tr("Per-valve clipped PPO + Stage A KL anchor", "逐阀独立裁剪 PPO + 阶段 A KL 锚点防遗忘")}
+        </text>
+        <text x="866" y="316" textAnchor="middle" fontSize="11.5" fill="var(--fx-black-4)">
+          {tr("Breaks past the MPC teacher ceiling directly", "脱离老师限制，直接优化最终控制目标")}
+        </text>
+
+        {/* Arrow Hflash -> Stage B */}
+        <line x1="670" y1="256" x2="698" y2="256" stroke="var(--chart-1)" strokeWidth="1.7" markerEnd="url(#t-blue)" />
+
+        {/* Gradient update path: right corridor -> bottom horizontal -> Optimizer box */}
         <path
-          d="M1002 114 H1016 V406 H482"
+          d="M1030 118 H1044 V422 H534"
           fill="none"
           stroke="var(--chart-2)"
           strokeWidth="2.1"
           strokeDasharray="6 4"
           markerEnd="url(#t-orange)"
         />
-        <line x1="1002" y1="250" x2="1016" y2="250" stroke="var(--chart-2)" strokeWidth="2.1" strokeDasharray="6 4" />
+        <line x1="1030" y1="264" x2="1044" y2="264" stroke="var(--chart-2)" strokeWidth="2.1" strokeDasharray="6 4" />
 
-        {/* Gradient flow label pill seated ABOVE the horizontal dashed arrow (zero overlap with arrows!) */}
-        <rect x="504" y="356" width="496" height="32" rx="6" fill="#ffffff" stroke="var(--chart-2)" strokeWidth="1.3" />
-        <text x="752" y="376" textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--warn)">
-          {tr("Truncated BPTT: (64-Step Cost + Critic Value) → Backprop via Simulator", "端到端梯度反传：64 步真实代价 + 特权远期价值 → 穿越仿真器求导")}
-        </text>
-
-        {/* Optimizer + Adaptive Guard Box at bottom left (generous 462px width!) */}
-        <rect x="14" y="352" width="462" height="94" rx="8" fill="var(--warn-bg)" stroke="var(--chart-2)" strokeWidth="1.6" />
-        <text x="245" y="376" textAnchor="middle" fontSize="13.5" fontWeight="600" fill="var(--warn)">
-          {tr("Adaptive Guard + Muon & AdamW Optimizer", "自适应梯度护栏 + Muon / AdamW 混合优化器")}
-        </text>
-        <text x="245" y="398" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
-          {tr("Per-plant spike guard · Muon (2D matrices) + AdamW (biases)", "单台尖峰护栏 · 主干二维矩阵用 Muon · 偏置/归一化用 AdamW")}
-        </text>
-        <text x="245" y="418" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
-          {tr("4× routing-bias LR · Cosine decay · Updates policy & EMA", "路由偏置 4 倍学习率 · 余弦退火 · 同步更新网络与 EMA 权重")}
+        {/* Label pill seated above bottom horizontal arrow */}
+        <rect x="560" y="370" width="464" height="32" rx="6" fill="#ffffff" stroke="var(--chart-2)" strokeWidth="1.3" />
+        <text x="792" y="390" textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--warn)">
+          {tr("Parallel Sequence Gradient (model only — zero simulator backprop)", "整段并行序列反向传播（只穿模型网络，完全不穿仿真器）")}
         </text>
 
-        {/* Optimizer arrow up into Deployed Policy Network */}
-        <line x1="135" y1="352" x2="135" y2="245" stroke="var(--chart-2)" strokeWidth="2.1" strokeDasharray="6 4" markerEnd="url(#t-orange)" />
-        <rect x="26" y="280" width="218" height="32" rx="5" fill="#ffffff" stroke="var(--chart-2)" strokeWidth="1.1" />
-        <text x="135" y="300" textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--warn)">
-          {tr("Parameter update → Control Policy", "梯度更新 → 控制网络参数")}
+        {/* Bottom Left: Parallel Sequence Trainer & Multi-GPU Sync */}
+        <rect x="12" y="366" width="518" height="104" rx="8" fill="var(--warn-bg)" stroke="var(--chart-2)" strokeWidth="1.6" />
+        <text x="271" y="390" textAnchor="middle" fontSize="13.5" fontWeight="600" fill="var(--warn)">
+          {tr("Parallel Sequence Update + Multi-GPU Sync (DiLoCo)", "整段并行更新 + 多卡分布式协同（DiLoCo）")}
+        </text>
+        <text x="271" y="412" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
+          {tr("Full (B × T) Transformer pass via FlashAttention / SDPA", "录下采样记忆后整段 B×T 并行前反向（FlashAttention / SDPA）")}
+        </text>
+        <text x="271" y="432" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
+          {tr("Muon (2D matrices) + AdamW (biases/norms) · periodic weight merge", "Muon（矩阵）+ AdamW（偏置/归一化）· 云端与本地显卡周期合并权重")}
+        </text>
+        <text x="271" y="452" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
+          {tr("Separate GPU runs zero-leakage milestone exams automatically", "独立显卡异步验收每轮里程碑，不挤占训练与本机算力")}
+        </text>
+
+        {/* Arrow up into Deployed Policy Network */}
+        <line x1="126" y1="366" x2="126" y2="258" stroke="var(--chart-2)" strokeWidth="2.1" strokeDasharray="6 4" markerEnd="url(#t-orange)" />
+        <rect x="17" y="294" width="218" height="32" rx="5" fill="#ffffff" stroke="var(--chart-2)" strokeWidth="1.1" />
+        <text x="126" y="314" textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--warn)">
+          {tr("Weight update → Control Model", "参数更新 → 控制模型权重")}
         </text>
       </svg>
     </div>
@@ -376,48 +412,48 @@ function TrainingSvg() {
 
 const NET_NOTES: { h: Item; t: Item }[] = [
   {
-    h: ["Why variable-sized plants share one network", "为什么一套权重能控任意规模装置"],
+    h: ["One set of weights for any plant size", "为什么一套权重能控任意规模装置"],
     t: [
-      "Every controlled variable, disturbance, and valve uses the same shared encoder and attention layers; nothing in the weights depends on loop count. A model trained on 12×5, 24×10, and 48×20 handles unseen sizes natively.",
-      "每个被控量、扰动和阀门都走共享编码器与注意力层，权重维度与装置变量个数无关，因此同一模型无需改结构就能直接控制不同规模的装置。",
+      "Every controlled variable, disturbance, and valve passes through the same shared encoder and Transformer layers; nothing in the weights is tied to a fixed loop count. One model trained on 12×5, 24×10, and 48×20 controls unseen plant sizes directly.",
+      "每个被控量、可测扰动和阀门都经过同一套共享编码器与注意力层，网络参数不绑定固定变量数，因此同一套权重可直接控制不同规模的未知装置。",
     ],
   },
   {
-    h: ["Why multi-lag attention matters for dead time", "为什么要加 8 档多滞后跨通道注意力"],
+    h: ["Handling long dead times directly", "如何应对几十步的长纯滞后"],
     t: [
-      "In industrial processes, a valve move may take 20–60 steps to reach a downstream sensor. Direct cross-channel attention at lags 1, 3, 8, 16, 24, 36, 48, and 64 lets each layer link cause and delayed effect in one step.",
-      "化工与过程对象常存在几十步纯滞后（死时间）。直接跨越 1 至 64 步的 8 个延迟档位回看所有通道，使网络一步就能把历史动作和此刻才到的读数对齐。",
+      "In chemical and thermal plants, a valve move may take 20–60 steps to show up on a sensor. Direct cross-channel attention at 8 fixed lags (1 to 64 steps) plus an online summary of recent moves still in transit lets the model anticipate delayed responses instead of over-correcting during silence.",
+      "化工与热工过程常存在几十步纯滞后（死时间）。网络一方面在 1 至 64 步的 8 个固定延迟档位直接跨通道回看历史，另一方面在线汇总已发出但尚未到传感器的阀门动作，避免在滞后静默期反复过调。",
     ],
   },
   {
-    h: ["Why gain-aware DeltaNet & Neural Smith Predictor", "为什么引入增益感知 DeltaNet 与在途管道预测"],
+    h: ["Shock-resistant online coupling memory", "能抗突发扰动的在线耦合记忆"],
     t: [
-      "Unpublished cross-couplings carry 65.5% of total plant gain, and extreme high-gain 55-step dead-time loops need tiny, 0.4%-of-rate moves without over-integrating during silence. An 8-stage causal state-space + Gated DeltaNet tracks multi-lag causality and physical gain sensitivity online, feeds 8-scale in-flight pipe displacement into Layer 0 (a Neural Smith Predictor), and pairs with a multiplicative precision gate spanning three orders of magnitude.",
-      "未告知跨通道耦合占全装置总增益的 65.5%，而超高增益 55 步纯滞后回路需要在静默期克制积分并输出速率上限 0.4% 的极微小步幅。8 阶因果状态空间配合 Gated DeltaNet 在线追踪多滞后因果与物理增益量级，把 8 尺度在途管道位移注入第 0 层构成神经网络版 Smith 预测器，并配合跨三个数量级的微幅精调门控输出精准阀位增量。",
+      "Real plants contain strong unannounced cross-couplings and sudden load disturbances. A recurrent linear-attention memory (DeltaNet) updates live valve-to-sensor gain estimates every step, using Cauchy outlier filtering so sudden load shocks do not corrupt it, plus a steady-state sign guardrail when loop direction is known.",
+      "真实装置存在大量未告知的跨回路耦合与突发负荷冲击。模型内置递推线性注意力记忆（DeltaNet），每一步从公开仪表在线更新“哪个阀影响哪个读数、方向和强弱”，并用抗离群滤波防止大扰动把增益估计带偏；在已知正反作用时保护稳态方向不反转。",
     ],
   },
 ]
 
 const TRAIN_NOTES: { h: Item; t: Item }[] = [
   {
-    h: ["Why real cost + training-only unpublished-pair probe", "为什么以真实代价为主、辅以仅训练期配对探针"],
+    h: ["Where Hflash sits — and why simulation is strictly black-box", "Hflash 的位置：为什么改为纯黑盒仿真"],
     t: [
-      "Cloning an MPC teacher breaks on blind or drifting plants, so control moves are optimized purely via real closed-loop cost through the differentiable simulator with sensitivity-scaled exploration noise. A tiny 75-parameter linear probe (removed at deployment) supervises the DeltaNet memory strictly on unpublished & hidden pairs for presence, sign, and physical gain scale.",
-      "模仿某一套控制器的动作容易在盲控或漂移工况失灵，因此阀门动作完全由穿过可微仿真器的真实闭环代价配合灵敏度自适应探索噪声优化。另附一个仅训练期使用的 75 参数线性探针（部署时移除），严格在未告知与盲控配对上监督存在性、正反作用与物理增益量级。",
+      "Hflash is our open-source high-throughput process simulator and benchmark suite. Earlier differentiable-simulator training truncated ~20% of stiff windows, gave zero gradient on hard plant trips, and excluded black-box ODE plants. Calling Hflash strictly forward-only (torch.no_grad) unlocks all 18 mechanistic development plants for training while keeping 14 held-out + 6 industrial plants and external NeqSim/DWSIM strictly isolated as exams.",
+      "Hflash 是我们开源的高吞吐过程仿真与基准考场。此前穿过可微仿真器求导会在刚性方程上切掉约两成窗口、对联锁跳停没有梯度，也用不上黑盒机理模型。改为纯前向黑盒调用 Hflash（完全不穿仿真求导）后，18 类开发机理装置得以直接进入训练池，同时 14 类留出机理、6 类工业机理以及外部 NeqSim / DWSIM 考场严格隔离。",
     ],
   },
   {
-    h: ["Why use a training-only dead-time privileged critic", "为什么训练期引入纯滞后特权价值网络"],
+    h: ["Why two stages: Online DAgger first, then PPO", "为什么分两阶段：先 DAgger 打底，再用 PPO 破上限"],
     t: [
-      "A 64-step backpropagation window alone cannot see the outcome of valve moves still traveling through a 40-step dead time or slow tank level. The privileged critic sees the exact simulator delay pipelines and predicts realized future costs over 64–256 steps—giving accurate early-braking gradients during training while adding zero overhead at deployment.",
-      "仅靠 64 步反传窗口看不到“还在 40 步死时间管道里传输的动作”以及慢液位的远期后果。仅训练期使用的特权价值网络直接读取仿真内部延迟管道，用未来真实代价预测 64–256 步远期损失，给控制网络提供精准的提前收阀梯度，部署时则完全拿掉。",
+      "Stage A (Online DAgger) rapidly builds strong, steady-state-accurate closed-loop habits by letting the model drive 85% of rollouts while learning from a realizable public-instrument MPC teacher on paired episodes. Because pure imitation cannot surpass its teacher on long dead times or nonlinear plants, Stage B switches to 384-step Asymmetric PPO on the true control cost and trip penalty — anchored by a lightweight KL penalty to Stage A so stability is never lost.",
+      "阶段 A（在线 DAgger）让模型自己闭环控制 85% 的回合，再对照只看公开仪表的 MPC 老师纠偏，很快就能学出扎实、零静差且零跳停的底座。但纯模仿最高只能逼近老师，因此阶段 B 切换为 384 步长视野 PPO 强化学习，直接优化真实控制代价与跳停惩罚，并加轻量 KL 锚点锁住阶段 A 的稳定性，从而突破老师上限。",
     ],
   },
   {
-    h: ["Why reversal-only smoothing & gradient balancing", "为什么采用反向平滑与单样本梯度平衡"],
+    h: ["How blind (hidden-pairing) probing is learned", "隐藏配对的盲控与主动试阀是怎么练的"],
     t: [
-      "Heavy uniform move penalties make controllers sluggish; penalizing valve direction reversals specifically stops high-frequency chatter without slowing down real setpoint tracking. Balancing per-plant loss with a 0.5 floor stops hard long-delay plants from having their gradients drowned out by easy ones.",
-      "粗暴增大全局动作惩罚会把控制器压得反应迟钝；只对阀门来回换向加惩罚，既能消除抖动又不影响正常纠偏速度。带 0.5 下限的单样本归一化则保证高难度大滞后装置不被简单装置稀释掉梯度。",
+      "In 25% of training episodes, loop pairings and action directions are hidden. Stage A never copies the teacher on blind episodes (only a tiny linear probe keeps the coupling memory calibrated). In Stage B, the training-only Critic sees both the true plant state from Hflash and how thoroughly the model has excited each valve — so probing an unknown valve early to learn its effect earns higher expected future value and directly reinforces active exploration.",
+      "有 25% 的训练回合完全隐藏回路配对和正反作用。阶段 A 在盲控回合绝不抄老师动作（只靠极小的线性探针校准耦合记忆）；到了阶段 B，仅训练期使用的价值网络（Critic）同时看到 Hflash 内部物理真值和各阀门的试探充分度——主动小幅试阀摸清规律后预期未来收益立刻上升，从而自然学会安全的主动试阀。",
     ],
   },
 ]
@@ -430,11 +466,11 @@ export function NetworkDiagram() {
     <figure className="rounded-[10px] border bg-card p-4 sm:p-5">
       <figcaption className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h4 className="text-base font-semibold">{tr("Network architecture: one end-to-end control model", "网络结构图：单一端到端控制网络")}</h4>
+          <h4 className="text-base font-semibold">{tr("Network architecture: one standalone control model", "网络结构图：单一独立控制模型")}</h4>
           <p className="mt-0.5 text-sm text-muted-foreground">
             {tr(
-              "A single ~128M-parameter spatio-temporal attention network with dense dead-time lag lookback and two persistent feedback memories. No formulas, identifiers, or optimization solvers exist inside.",
-              "单一约 1.28 亿活跃参数的时空注意力网络，具备致密多滞后回看与两条跨步反馈记忆。网络内部不含任何控制公式、辨识器或优化求解器。",
+              "A ~131M-parameter Transformer sequence network with 8-lag cross-channel attention and two recurrent feedback memories. No PID, identifier, or optimizer exists inside.",
+              "约 1.31 亿参数的时空 Transformer 网络，带 8 档延迟跨通道注意力与两条递推反馈记忆；内部没有任何 PID、辨识算法或优化求解器。",
             )}
           </p>
         </div>
@@ -461,17 +497,17 @@ export function TrainingDiagram() {
     <figure className="rounded-[10px] border bg-card p-4 sm:p-5">
       <figcaption className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h4 className="text-base font-semibold">{tr("Training architecture: differentiable simulation with privileged value guidance", "训练结构图：可微仿真反传 + 特权价值引导")}</h4>
+          <h4 className="text-base font-semibold">{tr("Training architecture: Hflash black-box simulation + DAgger → PPO", "训练结构图：Hflash 黑盒仿真 + 两阶段 DAgger → PPO")}</h4>
           <p className="mt-0.5 text-sm text-muted-foreground">
             {tr(
-              "64-step truncated backpropagation through time on pure real control cost, paired with a training-only 4-head dead-time privileged critic (64–256 steps) and hybrid Muon + AdamW optimization.",
-              "在可微物理仿真器上做 64 步闭环截断反向传播，只优化真实控制代价；窗口末端接入仅训练期使用的四头纯滞后特权价值网络（覆盖 64–256 步），配合 Muon + AdamW 混合优化器训练。",
+              "Hflash supplies both the forward-only training pool and isolated mechanistic exams. Stage A warms up via Online DAgger; Stage B optimizes true 384-step control cost via Asymmetric PPO with parallel Transformer updates.",
+              "Hflash 同时承担纯黑盒训练池与严格隔离的机理考场。训练分两阶段：先在线 DAgger 打底，再用 384 步长视野非对称 PPO 优化真实控制代价，全程整段并行更新模型。",
             )}
           </p>
         </div>
         <div className="flex flex-wrap gap-1.5">
-          <Pill tone="train">{tr("Dashed box: training only", "虚线框：仅训练期使用")}</Pill>
-          <Pill tone="grad">{tr("Dashed orange: gradient flow", "橙色虚线：反向传播梯度")}</Pill>
+          <Pill tone="train">{tr("Dashed box: training & exams only", "虚线框：仅训练与评测使用")}</Pill>
+          <Pill tone="grad">{tr("Orange: model-only gradient", "橙色：只穿模型网络反传")}</Pill>
         </div>
       </figcaption>
       <TrainingSvg />
