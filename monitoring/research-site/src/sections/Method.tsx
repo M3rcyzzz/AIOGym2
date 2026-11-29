@@ -1,64 +1,96 @@
+import { ExternalLink } from "lucide-react"
 import { Section } from "@/components/site"
 import { useLang } from "@/lib/i18n"
 import { NetworkDiagram, TrainingDiagram } from "@/sections/SeqDiagram"
 
-/* Network design and training method (user 11-10; expanded with visual diagrams and plain engineering prose 11-27).
-   Written from the code in service on main:
-   - Model: aio/seqnet.py (SeqAIO v2: width 768, 12 layers, 12 heads, QK-Norm, RoPE, dense multi-lag cross-channel
-     attention across 1/3/8/16/24/36/48/64 steps, 64-dim multi-timescale token EMA memory fed back to Layer 0,
-     16-dim bilinear pairwise edge memory injected into all 12 layers' channel attention, width-scaled direct action head).
-   - Input packet: aio/interface.py.
-   - Trainer: aio/train.py --seq (pure real control cost through the differentiable simulator, zero imitation,
-     zero auxiliary losses, 64-step truncated BPTT, training-only 4-head 64–256-step dead-time Smith-predictor
-     privileged critic, reversal-only anti-chatter smoothing, per-plant gradient balancing, Muon + AdamW + EMA). */
+/* Network design, Hflash simulator placement, and Stage 12 black-box two-stage training method.
+   Written directly from live code on main:
+   - Model: aio/seqnet.py (SeqAIO, ~131M params, 12 Transformer layers, width 768, 12 heads, QK-Norm, RoPE,
+     8-lag cross-channel attention, EMA long memory, online DeltaNet coupling & delay memory with Cauchy
+     outlier filtering and known-sign steady-state guardrail, parallel sequence training channel).
+   - Simulator & Benchmark: Hflash (https://github.com/M3rcyzzz/Hflash), called strictly forward-only (no_grad).
+   - Trainer: aio/nodiff_train.py + aio/nodiff_env.py (Stage A Online DAgger against public-instrument MPC ->
+     Stage B 384-step Asymmetric PPO on real hard cost + trip penalty + training-only Critic + DiLoCo multi-GPU sync). */
 
 type Item = [string, string]
 type Block = { h: Item; items: Item[] }
 
+const HFLASH_URL = "https://github.com/M3rcyzzz/Hflash"
+
+const HFLASH_ROLES: { tag: Item; h: Item; t: Item }[] = [
+  {
+    tag: ["Training pool · forward-only", "训练池 · 纯前向黑盒"],
+    h: ["9 procedural families + 18 mechanistic dev plants", "9 类随机过程族 + 18 类开发机理装置"],
+    t: [
+      "75% randomized plants across 12×5, 24×10, and 48×20 (long dead time, nonlinearity, sudden unmeasured load shocks, hard limits, actuator/sensor faults) + 25% ODE mechanistic plants. Strictly forward-only simulation—no gradients flow through physics.",
+      "75% 为跨 12×5、24×10、48×20 规模的随机装置（覆盖长纯滞后、强非线性、突发不可测负荷冲击、硬约束与执行器/传感器故障），25% 为微分方程机理装置；全程纯黑盒前向运行，不穿过仿真求导。",
+    ],
+  },
+  {
+    tag: ["Held-out exams · inside Hflash", "留出考场 · Hflash 内置隔离"],
+    h: ["14 held-out + 6 industrial mechanistic suites", "14 类留出机理 + 6 类工业机理考题"],
+    t: [
+      "Hard-blocked by automated runtime isolation guards from ever entering training: includes fixed unseen procedural batches, 14 held-out chemical/process units (e.g., boilers, debutanizer, methanol, FCCU, BSM1), and 6 large industrial benchmarks (TEP, vinyl acetate, GasLib, Badgwell).",
+      "由运行时代码守卫硬隔离、永不进入训练：包含固定未见随机测试批、14 类留出化工机理装置（锅炉、脱丁烷塔、甲醇、FCCU、BSM1 等）以及 6 类大型工业考题（TEP、醋酸乙烯、燃气管网、加热炉等）。",
+    ],
+  },
+  {
+    tag: ["External exams · outside Hflash", "外部商业考场 · 独立于 Hflash"],
+    h: ["NeqSim 3.30 & DWSIM 10.3 dynamic simulators", "NeqSim 3.30 与 DWSIM 10.3 商业级动态仿真"],
+    t: [
+      "Independent open-source commercial-grade process simulators run strictly zero-shot as final verification: a 5×5 two-stage oil-gas separator (NeqSim) and a 5×3 pressurized catalytic reactor (DWSIM), using completely different thermodynamic and ODE engines.",
+      "独立于 Hflash 之外的外部商业级动态流程仿真软件，仅作最终零样本验收：5×5 两级油气分离系统（NeqSim）与 5×3 加压催化反应釜（DWSIM），热力学与数值求解内核完全不同。",
+    ],
+  },
+]
+
 const BLOCKS: Block[] = [
-  { h: ["1 · Training ground: thousands of diverse random plants", "1 · 训练场：上千台风格各异的随机装置"], items: [
-    ["Each training run simulates hundreds to thousands of generated industrial plants in parallel, every single one with distinct dynamics.", "每次训练同时并行推进数百至数千台随机生成的工业过程装置，每台装置的动态特性都各不相同。"],
-    ["Plant sizes: the base training size has 1–5 manipulated variables (valves, MVs), up to 12 controlled variables (CVs, including up to 4 zone variables held inside limits), 2 measured disturbances (DVs), and 2 unmeasured loads. Larger chained multi-unit plants scale up to 10 valves (24×10) and 20 valves (48×20).", "装置规模：基础档包含 1–5 个操纵变量（阀门，MV）、最多 12 个被控变量（CV，其中最多 4 个是只需不越上下限的区间量）、2 个可测扰动（DV）和 2 个不可测负荷；更大规模的串联多单元装置扩展至 10 阀（24×10）与 20 阀（48×20）。"],
-    ["Dynamics and dead time: time constants range from 2.5 to 90 control steps; pure dead time spans from near zero up to 4 times the time constant; 60% of plants place valves and sensors spatially so cross-coupling arrives 2–13 times later than a loop's own response; 12% of CVs are 2.5–10 times faster than the rest of the unit; a quarter carry a slow heat, holdup, or recycle store of 40–200 steps.", "响应快慢与纯滞后：时间常数覆盖 2.5 到 90 个控制步；纯滞后（死时间）从接近零到时间常数的 4 倍；六成装置考虑阀门与传感器的空间距离，跨回路耦合比本回路晚到 2–13 倍；12% 的被控量比主体快 2.5–10 倍；四分之一装置带有 40–200 步的慢蓄存（热容、大持液量或物料循环）。"],
-    ["Multivariable coupling: spans decoupled, cascade, strongly interacting, separation, blending, and sparse structures; ill-conditioned plants reach relative gain array (RGA) values up to 20; 10% deliberately publish a non-optimal loop pairing.", "多变量耦合：覆盖解耦、串级、强交互、分离、调和与稀疏六类典型结构；病态耦合装置的相对增益阵（RGA）最高达 20；一成装置刻意给出非最优的常规回路配对。"],
-    ["Response shapes and nonlinearity: includes first-order, overdamped, inverse-response (non-minimum phase), lead, and underdamped dynamics; integrating variables (such as tank levels) and slowly unstable variables; curved steady-state gains; in 35% of nonlinear plants, all time constants and dead times vary dynamically with throughput.", "响应形态与非线性：涵盖一阶、过阻尼、反向响应（非最小相位）、超前与欠阻尼；包含积分对象（如液位）与缓慢不稳定对象；包含弯曲增益曲线；35% 的非线性装置中，全部时间常数与纯滞后都会随处理量动态缩放。"],
-    ["Field imperfections: operator limits, valve rate limits, positioner lag, stiction, nonlinear flow characteristics, drifting disturbances, sensor drift, measurement noise, quantization, slow sample-and-hold analyzers, spikes, and failed readings. Among multi-valve plants, 28% include spare valves that should rest at a nominal position.", "现场非理想因素：涵盖操作员限位、阀门速率限制、定位器滞后、阀粘滑、流量特性曲线、持续漂移扰动、仪表零漂、测量噪声、量化误差、采样保持型分析仪、尖峰坏值等；多阀装置中 28% 带有平时需停在静置位的富余阀门。"],
+  { h: ["1 · Training ground: Hflash procedural + mechanistic plants", "1 · 训练场：Hflash 随机过程族与开发机理库"], items: [
+    ["Each training step samples parallel batches of diverse industrial processes from Hflash: 75% randomized procedural plants across 12×5, 24×10, and 48×20 scales, plus 25% ODE mechanistic development plants (18 families).", "训练从 Hflash 并行采样高多样性工业装置：75% 为跨 12×5、24×10、48×20 三档规模的随机生成装置，25% 为 18 类微分方程机理开发装置。"],
+    ["Plant dynamics cover time constants from 2.5 to 90 steps, pure dead times up to 4× the time constant, multi-variable interactions (decoupled, cascade, strong RGA coupling, separation, recycle), inverse response (non-minimum phase), integrating tank levels, nonlinear gain curves, and throughput-dependent delays.", "装置动态涵盖 2.5–90 步时间常数、最高达时间常数 4 倍的纯滞后、强交互与大循环耦合、反向响应（非最小相位）、积分型液位、弯曲非线性增益，以及随负荷变化的时变延迟。"],
+    ["Harsh industrial disturbances and imperfections: large unmeasured step load shocks (4–12× allowed band), gradual setpoint and grade ramps, operating-limit shifts, valve rate limits, stiction, sensor noise, slow analyzers, and 10% actuator/sensor faults.", "涵盖真实工厂的典型冲击与非理想因素：4–12 倍带宽的突发不可测负荷冲击、设定值与牌号渐变、约束限位收紧、阀门速率限制与粘滑、测量噪声、慢分析仪，以及 10% 阀门/传感器故障。"],
+    ["75% of training episodes publish the standard loop pairing and valve direction; 25% hide both completely so the model learns to identify loop behavior online from live instrument history.", "75% 的训练回合提供常规回路配对与正反作用方向；25% 完全隐藏，逼迫模型只凭实时仪表变化自主摸清装置规律。"],
   ]},
-  { h: ["2 · Long operating stays and realistic process events", "2 · 长驻工况与过程扰动事件"], items: [
-    ["Half of the plants run across 8 consecutive segments of 720 control steps with both plant state and network memory preserved; the other half start fresh each segment.", "一半装置连续运行 8 段、每段 720 个控制步，全程保留装置物理状态与模型记忆；另一半每段切换到一台全新装置。"],
-    ["Each segment contains roughly 8 process events (65% gradual ramps over 5–120 steps): setpoint changes, shifts in plant gain or dynamics, unmeasured load changes, measured disturbance changes, constraint limit shifts, and priority changes.", "每段包含约 8 个过程事件（其中 65% 是持续 5–120 步的渐变过程）：设定值切换、装置自身增益或滞后漂移、不可测负荷变化、可测扰动变化、上下限调整与优先级切换。"],
-    ["About 15% of events push the plant into a constrained operating regime where not every setpoint can be held simultaneously (unreachable setpoint, excessive load, tightened valve or zone limits, a valve taken offline, or a spare valve hitting saturation); the controller must yield lower-priority targets to protect higher-priority ones.", "约 15% 的事件会将装置推入目标无法全部兼顾的受限工况（如设定值超出可达范围、负荷过大、阀门或区间限值收紧、某阀门切出手动、富余阀顶满），控制器必须按优先级主动让步。"],
-    ["Over multi-segment stays, equipment gradually wears (without maintenance, the weakest valve's effective gain drops to a median of 0.60 by segment 8); 35% of later plant shifts represent maintenance recoveries.", "长周期运行中设备会逐渐老化（不检修时，第 8 段最弱阀门的有效增益中位数降至 0.60）；后续装置特性变化中 35% 模拟检修恢复。"],
+  { h: ["2 · Deployed model: one pure neural network", "2 · 上线模型：单一独立神经网络"], items: [
+    ["~131M active parameters (12 Transformer layers, hidden width 768, 12 attention heads, RoPE, QK-Norm). Every CV, DV, and valve shares the same encoder, so one set of weights handles any plant size without architectural changes.", "约 1.31 亿活跃参数（12 层 Transformer、宽 768、12 注意力头、RoPE 与 QK-Norm）。所有被控量、可测扰动和阀门共享编码器，一套权重直接通控任意规模装置。"],
+    ["Each layer combines temporal attention over the past 128 steps, multi-lag cross-channel attention across 8 fixed delays (1 to 64 steps) to span long dead times, simultaneous cross-channel attention for multivariable coordination, and a feed-forward network.", "每层串联四步：自身过去 128 步的时间注意力、跨越 1–64 步 8 档延迟的多滞后跨通道注意力（直接对齐长纯滞后）、同刻全通道交互注意力（协调多变量耦合与让步），以及前馈网络。"],
+    ["Two persistent recurrent memories extend memory far beyond 128 steps: a multi-timescale EMA per channel (4–2,048 steps) for slow drift and levels, and an online linear-attention coupling memory (DeltaNet) that tracks live valve-to-sensor gains and in-flight moves in the delay pipe, protected by Cauchy outlier filtering against sudden load shocks and a steady-state sign guardrail when direction is known.", "两条递推记忆将感知范围延展到 128 步之外：一是每通道多尺度指数移动平均（4–2,048 步）捕捉慢漂移与液位；二是在线线性注意力耦合记忆（DeltaNet），实时估计各阀对各读数的因果增益并汇总延迟管道里的在途动作，配备抗离群滤波防突发冲击干扰，并在已知正反作用时保护稳态方向。"],
+    ["Each valve outputs its next move increment directly through an adaptive step-size scale and tanh rate-limit clipping. There is no underlying PID, no online system-identification solver, and no MPC optimizer at runtime.", "每个阀门直接经自适应步幅缩放和 tanh 速率限幅输出下一步增量；部署运行态下底层不套 PID，没有任何在线辨识或优化求解器。"],
   ]},
-  { h: ["3 · The deployed model: one pure end-to-end neural network", "3 · 部署模型：单一纯端到端神经网络"], items: [
-    ["About 128 million active runtime parameters (768 hidden width, 12 stacked layers, 12 attention heads). Every controlled variable, measured disturbance, and valve is encoded as one 768-dim token using shared weights, so one model works natively across any number of loops.", "约 1.28 亿活跃运行参数（特征宽 768、12 层主干、12 个注意力头）。每个被控量、可测扰动和阀门都由共享编码器映射为 768 维向量，因此同一套权重无需改结构即可适配任意回路数量。"],
-    ["Each layer combines four blocks: causal temporal attention (over the past 128 steps with rotary positional embeddings and QK normalization), multi-lag cross-channel attention (directly inspecting all channels 1, 3, 8, 16, 24, 36, 48, and 64 steps earlier to cover long dead times), simultaneous cross-channel attention, and a feed-forward network.", "每层串联四个模块：因果时间注意力（带旋转位置编码与 QK 归一化，回看自身 128 步历史）、多滞后跨通道注意力（直接跨越 1、3、8、16、24、36、48、64 步查看全部通道以覆盖长纯滞后）、同刻跨通道交互注意力，以及前馈网络。"],
-    ["Two persistent memory pathways extend context far past 128 steps: a 64-dim per-channel multi-timescale exponential moving average (forgetting over 4 to 2,048 steps) that feeds directly back into Layer 0, and a gain-aware multi-scale causal state-space + Gated DeltaNet pairwise associative memory that tracks online (CV, MV) causality and physical gain sensitivity, injects 8-scale in-flight pipeline displacement into Layer 0 (a Neural Smith Predictor), biases all 12 layers' channel & lag attention, and passes 1-hop decoupling messages.", "两条跨步长记忆支路将感知范围延展到 128 步之外：一是每个通道自带 64 维多尺度指数移动平均记忆（遗忘周期 4–2,048 步）并回馈第 0 层；二是增益感知的 8 阶因果状态空间与 Gated DeltaNet 成对联想记忆，在线累积多滞后因果与物理增益量级，把 8 尺度在途管道位移注入第 0 层构成神经网络版 Smith 预测器，同时偏置全部 12 层通道与滞后注意力并直连 1 跳解耦消息。"],
-    ["Each valve's next move is read directly from its own output token through width-aware scaling, a multiplicative log-gain precision gate (spanning three orders of magnitude from high-gain micro-moves to sluggish loops), and rate-limit bounding. There is no underlying PID controller, no recursive least-squares identifier, and no online optimization solver.", "每个阀门的下一步动作增量直接从其自身输出向量经宽度缩放、横跨三个数量级的微幅精调门控（兼顾高增益静默微调与低增益大步幅）并限幅读出。网络内部没有任何公式，底层不套 PID，也没有最小二乘辨识或在线优化求解器。"],
+  { h: ["3 · Two-stage black-box training (no simulator gradients)", "3 · 两阶段黑盒训练（不穿过仿真求导）"], items: [
+    ["Decoupled sampling and learning: Hflash runs purely forward (no autograd graph), recording instrument packets and recurrent states into trajectory chunks; GPU training then runs fast parallel (B, T) Transformer forward/backward passes via FlashAttention / SDPA.", "采样与学习彻底解耦：Hflash 纯前向采集轨迹并记录各步记忆快照，GPU 侧再把整段序列以 (B, T) 维度一次性并行送入 Transformer（FlashAttention / SDPA）做高速更新。"],
+    ["Stage A — Online DAgger: 85% student closed-loop rollouts + 15% lightly-noised teacher rollouts across multi-window stays. On paired episodes only, the model learns from a training-only MPC teacher that uses ONLY public instruments (never peeking at unmeasured loads), weighted toward large shocks and persistent offset with light anti-chatter smoothing. Blind episodes never copy the teacher.", "阶段 A（在线 DAgger）：85% 回合由模型自己闭环跑、15% 由带轻噪老师带跑，并连续驻留多段工况。仅在告知配对回合模仿只看公开仪表的 MPC 老师（绝不偷看隐藏负荷），重点加权大冲击与持续余差并辅以轻微防抖；盲控回合绝不抄老师。"],
+    ["Stage B — Long-Horizon Asymmetric PPO: hot-started from Stage A's 100%-safe weights, optimizing the exact undistorted hard control cost and real plant trip penalty over 384-step rollouts (γ = 0.995) with per-valve clipped PPO updates and a KL anchor back to Stage A.", "阶段 B（长视野非对称 PPO）：基于阶段 A 100% 零跳停权重热启动，在 384 步长视野（γ = 0.995）上直接优化真实未扭曲的硬控制代价与联锁跳停惩罚，采用逐阀独立裁剪 PPO 更新，并用 KL 锚点锁住阶段 A 的稳定性。"],
+    ["Training-only Asymmetric Critic: during Stage B, a separate value network sees both Hflash's true internal physics state and how much each valve has been excited/probed—giving direct positive advantage to safe active probing in blind plants. Removed completely at deployment. Multi-GPU training merges weights across cloud and local GPUs via DiLoCo (Muon + AdamW).", "仅训练期非对称价值网络（Critic）：阶段 B 中单独训练一个价值网络，同时读取 Hflash 内部物理真值与各阀门试探进度，让盲控下的安全试阀直接获得正向优势；上线部署时完全移除。多卡训练采用 Muon + AdamW，并通过 DiLoCo 周期合并云端与本地显卡权重。"],
   ]},
-  { h: ["4 · Training: real control cost through a differentiable simulator", "4 · 训练方法：真实代价穿过可微仿真器端到端反传"], items: [
-    ["Zero imitation learning: real closed-loop control cost over a 64-step window (tracking error outside band, zone limit violations, and trips) is backpropagated directly through the differentiable physics simulator to every valve move, paired with light sensitivity-scaled exploration noise so ultra-high-gain dead-time loops are never drowned out. A tiny training-only 75-parameter linear probe (removed at deployment) supervises the DeltaNet memory strictly on unpublished and hidden couplings for presence, sign, and physical gain scale.", "零模仿学习：把 64 步滚动窗口里的真实闭环控制代价（超带宽偏差、区间越限与失稳跳停）直接穿过可微物理仿真器反向传播到每一步阀门动作，并配合按通道灵敏度自动缩放的轻量化探索噪声（避免淹没高增益纯滞后回路的微小步幅）；另设一个仅训练期使用的 75 参数线性探针（部署时移除），严格在未告知跨通道与盲控配对上监督存在性、正反作用与物理增益量级。"],
-    ["Long-horizon effects past the 64-step window are guided by a training-only privileged value network (~2 million parameters, completely removed at deployment). It sees exact noiseless simulator states—including in-flight moves inside delay pipelines and Smith-predictor-style steady-state error estimates—and predicts realized future discounted cost across four fixed horizons (64, 128, 192, and 256 steps).", "64 步窗口之后的远期代价由仅训练期使用的特权价值网络（约 200 万参数，部署时完全移除）引导。它读取仿真器内部无噪声真值——含延迟管道中尚未抵达的在途动作与 Smith 预测器式终态误差——并用未来真实回放代价监督预测 64、128、192、256 步四个定长远期代价。"],
-    ["Three quarters of training episodes publish the loop pairing and action direction; one quarter hide both so the model can probe valves before the first event. One fifth of episodes include a stuck valve or failed sensor.", "四分之三的训练回合公布常规回路配对与作用方向；四分之一完全隐藏，允许模型在首个事件前自主试阀摸底。五分之一回合包含阀门卡死或传感器失效。"],
-    ["Three plant sizes (12×5, 24×10, 48×20) train jointly in large parallel batches; reversal-only smoothing suppresses valve chatter without slowing monotonic moves; per-plant cost normalization with a 0.5 floor keeps hard long-delay plants from losing gradient share; hybrid Muon + AdamW optimization with cosine decay and EMA weight averaging stabilizes updates.", "三种规模装置（12×5、24×10、48×20）同批大批量联合训练；仅惩罚来回换向的反向平滑正则在抑制阀门抖动的同时不拖慢单调响应；带 0.5 下限的单样本代价归一化确保高难度长滞后装置获得足够梯度权重；采用 Muon + AdamW 混合优化器、余弦学习率退火与指数移动平均权重（EMA）稳定收敛。"],
-  ]},
-  { h: ["5 · Evaluation benchmarks and scoring scale", "5 · 考试体系与统一打分标准"], items: [
-    ["Raw cost counts every step after the first event that a tracked CV spends outside its allowed band plus every step a zone CV violates a limit, evaluated on true noiseless plant values; any plant trip counts the entire remaining window as out-of-band.", "原始控制成本统计第一个事件之后，所有跟踪被控量偏离允许带宽的累计步数加上所有区间量越限的累计步数，全部按装置真值计算；一旦发生失稳跳停，剩余窗口全部计为越限。"],
-    ["Unified 0–100 score scale: 0 points = leaving all valves frozen; 100 points = per-episode envelope of the best reference controller, anchored by oracle MPC (which always knows the exact true plant equations and internal state, lacking only future events and noise).", "统一 0–100 分制：0 分代表所有阀门保持不动；100 分代表每个回合最优参照控制器的包络线，以 oracle MPC 为锚点（始终掌握装置精确模型与内部真值，只不知晓未来事件与噪声）。"],
-    ["Reference baselines on the same test sets: self-tuning PID (one PID loop per published pairing, tuned from the exact starting step response), step test + static-model MPC (runs a ±5% identification step test with PI in the loop while scored, then deploys the identified MPC), and static-model MPC (handed the exact initial model for free at the start without updating after process changes—the practical upper reference).", "同批测试集上的三条工程参照线：自整定PID（按起始精确阶跃响应一次性整定的单回路 PID）、阶跃测试 + 静态模型MPC（带扰动信号边辨识边计分再切入 MPC），以及静态模型MPC（开局免费获得精确初始模型、仅靠仪表校正且后续不更新——作为强参照上界）。"],
-    ["Test suites: a fixed 256-plant unseen validation set (12×5), larger fixed unseen sets (24×10 and 48×20), long 8-segment stay tests, and zero-shot mechanistic process plants never seen during training.", "多维度考题：固定 256 台未见随机装置验证批（12×5）、更大规模固定未见批（24×10 与 48×20）、8 段连续长驻测试，以及训练全程从未接触过的经典工业机理装置零样本考试。"],
+  { h: ["4 · Evaluation benchmarks and unified scoring", "4 · 零泄漏考场体系与打分标准"], items: [
+    ["Three strictly isolated exam tiers: (1) unseen procedural batches & stress slices; (2) 14 held-out + 6 industrial mechanistic suites in Hflash; (3) external commercial-grade NeqSim 3.30 (5×5) and DWSIM 10.3 (5×3) dynamic simulators.", "三层严格零泄漏考场：（1）未见随机批与高难压力切片；（2）Hflash 14 类留出机理 + 6 类工业机理；（3）完全独立的外部商业仿真 NeqSim 3.30（5×5）与 DWSIM 10.3（5×3）。"],
+    ["True control cost: counts out-of-band tracking error, zone limit violations, and trips on true noiseless plant values (any trip incurs a severe terminal cliff). On the 0–100 summary scale used in Section 03 charts, 0 = valves frozen and 100 = oracle MPC envelope.", "真实控制代价按装置无噪声真值累计超带宽误差、区间越限与跳停惩罚（任何跳停都计重罚）。第 03 节柱状/折线图采用 0–100 统一分制：0 分 = 阀门不动，100 分 = oracle MPC 上界。"],
+    ["Every controller runs the exact same plant, events, and noise seed. Engineering references: self-tuning PID (tuned from exact initial step response), static-model MPC (given the exact initial linear model with public-instrument offset-free observer), and oracle MPC (ideal upper bound knowing true internal state).", "所有控制器均在完全相同的装置、事件与噪声种子下同台对比。三条工程参照：自整定PID（按起始精确阶跃响应整定）、静态模型MPC（持有固定初始精确模型并靠公开仪表无静差校正）、oracle MPC（掌握装置实时真相的理论上限）。"],
   ]},
 ]
 
 const MECH: [Item, Item, string][] = [
-  [["Exam benchmarks (15 classic processes)", "经典工业机理装置考题（15 类）"], ["Quadruple tank, pH neutralizer, Van de Vusse reactor, exothermic CSTR, bioreactor, evaporator, furnace, gas network, heat-exchanger network, distillation column; building heating, centrifugal compressor, reactor–separator–recycle, ammonia converter, fired heater", "四容水箱、pH 中和槽、Van de Vusse 反应器、放热连续搅拌釜（CSTR）、生物反应器、蒸发器、工业加热炉、燃气管网、换热网络、精馏塔、建筑供暖、离心压缩机、反应–分离–循环系统、合成氨转化炉、管式加热炉"], "15"],
-  [["Large-scale industrial processes (6 benchmarks)", "大型复杂机理装置考题（6 类）"], ["Tennessee Eastman Process (TEP, two scales), BSM1 activated-sludge wastewater plant, and three rigorous distillation columns (benzene–toluene, methanol–water, debutanizer)", "田纳西–伊斯曼过程（TEP，两种规模）、BSM1 活性污泥污水处理厂，以及三座严格机理精馏塔（苯–甲苯、甲醇–水、脱丁烷塔）"], "6"],
-  [["Strictly held out (exam only, never trained)", "永久留出装置（仅作考题，永不进训练）"], ["Two industrial boilers (one validated on field data), Williams–Otto reactor, MMA polymerization, crystallizer, vinyl acetate plant, GasLib-24 gas network, IFAC 2018 refrigeration, Badgwell fired heater, plus external BOPTEST building heating", "两类工业锅炉（其一对标现场数据）、Williams–Otto 反应器、MMA 聚合反应、结晶器、醋酸乙烯装置、GasLib-24 燃气管网、IFAC 2018 制冷系统、Badgwell 加热炉，另含外部 BOPTEST 建筑供暖"], "9"],
+  [
+    ["Training development library (Hflash mech-dev)", "开发训练机理库（Hflash mech-dev，可进训练池）"],
+    ["18 classic physical & chemical ODE processes (quadruple tank, pH neutralizer, exothermic CSTR, Van de Vusse reactor, evaporator, distillation column, compressor, heat-exchanger network, building heating, ammonia converter, etc.)", "18 类经典化工与过程微分方程装置（四容水箱、pH 中和槽、放热 CSTR、Van de Vusse 反应器、蒸发器、精馏塔、离心压缩机、换热网络、建筑供暖、合成氨转化炉等）"],
+    "18",
+  ],
+  [
+    ["Strictly held-out exam suite (Hflash mech-heldout, never trained)", "永久留出机理考场（Hflash mech-heldout，永不进训练）"],
+    ["14 unseen mechanistic processes: industrial boilers, BSM1 wastewater plant, debutanizer, methanol & benzene–toluene columns, FCCU catalytic cracker, fed-batch bioreactor, crystallizer, Williams–Otto reactor, MMA polymerization, PEM electrolyzer, paper headbox, etc.", "14 类未见机理装置：工业锅炉、BSM1 污水处理、脱丁烷塔、甲醇与苯-甲苯精馏塔、FCCU 催化裂化、补料分批生物反应器、结晶器、Williams–Otto 反应器、MMA 聚合、PEM 电解槽、造纸流浆箱等"],
+    "14",
+  ],
+  [
+    ["Large industrial exam suite (Hflash mech-industrial, never trained)", "大型工业机理考场（Hflash mech-industrial，永不进训练）"],
+    ["6 complex industrial benchmarks: Tennessee Eastman Process (TEP, two scales), vinyl acetate plant (VAM), GasLib-24 gas network, and Badgwell fired heater — plus external commercial NeqSim (5×5 separator) and DWSIM (5×3 reactor) outside Hflash.", "6 类大型工业考题：田纳西–伊斯曼过程（TEP 两档规模）、醋酸乙烯装置（VAM）、GasLib-24 燃气管网与 Badgwell 加热炉；此外在 Hflash 之外另有 NeqSim（5×5 油气分离）与 DWSIM（5×3 反应釜）商业仿真考场。"],
+    "6 + 2",
+  ],
 ]
 
 const TERMS: Item = [
-  "Common terms: a controlled variable (CV) is a process reading to regulate (temperature, level, composition, pressure); a manipulated variable (MV) is a valve or actuator the controller moves; the allowed band is the target tolerance around a setpoint; a zone variable only needs to stay within upper/lower limits; a measured disturbance (DV) is a measurable upstream change no valve controls; pure dead time is the transport delay before a valve move shows up on a sensor. References: self-tuning PID (standard industrial loop tuning), static-model MPC (constrained model predictive control with a fixed initial model), oracle MPC (ideal upper bound knowing the true plant state; unavailable in real plants).",
-  "常见术语说明：被控变量（CV）是需要稳住的工艺读数（如温度、液位、成分、压力）；操纵变量（MV）是控制器直接调节的阀门或执行器；允许带宽是设定值上下可接受的偏差范围；区间量只需保持在上下限内而不追固定点；可测扰动（DV）是能测到但不受阀门影响的外部负荷变化；纯滞后（死时间）是指阀门动作后传感器尚未看到响应的传输延迟。参照控制器：自整定PID（按标准工业阶跃响应整定的单回路 PID）、静态模型MPC（持有固定初始模型的带约束模型预测控制）、oracle MPC（掌握装置实时真相的理想理论上限，真实工厂不可得）。",
+  "Common terms: a controlled variable (CV) is a reading to regulate (temperature, level, pressure, composition); a manipulated variable (MV) is a valve or actuator the controller moves; allowed band is the target tolerance; a zone variable only needs to stay within limits; a measured disturbance (DV) is a measurable upstream load; pure dead time is transport delay before a valve move reaches a sensor. Training terms: DAgger (Dataset Aggregation, online imitation on the model's own closed-loop trajectories), PPO (Proximal Policy Optimization, standard reinforcement learning), Critic (training-only value network), KL anchor (keeps RL updates close to a safe reference policy).",
+  "常用术语说明：被控变量（CV）是需要稳住的工艺读数（温度、液位、压力、成分等）；操纵变量（MV）是控制器调节的阀门或执行器；允许带宽是目标允许误差范围；区间量只需保持在上下限内；可测扰动（DV）是能测到但不受阀门控制的上游负荷；纯滞后（死时间）是阀门动作后传感器尚未看到响应的传输延迟。训练术语：DAgger（在线纠偏模仿学习，在模型自己跑出的闭环轨迹上按老师建议纠偏）、PPO（近端策略优化，主流强化学习算法）、Critic（仅训练期使用的价值网络）、KL 锚点（限制策略偏离安全参考策略过远）。",
 ]
 
 const IO_IN: { h: Item; items: Item[] }[] = [
@@ -89,6 +121,44 @@ const IO_NOT: Item[] = [
   ["Any future setpoints, disturbances, or faults", "未来将发生的设定值切换、扰动或设备故障"],
 ]
 
+function HflashCard({ L, tr }: { L: (t: Item) => string; tr: (en: string, zh: string) => string }) {
+  return (
+    <div className="rounded-[10px] border border-[var(--chart-1)]/40 bg-card p-4 sm:p-5">
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h4 className="text-base font-semibold">
+            {tr("Where Hflash fits: black-box simulation engine & zero-leakage benchmark", "Hflash 的位置：开源黑盒仿真引擎与零泄漏考场")}
+          </h4>
+          <p className="mt-0.5 text-sm text-muted-foreground">
+            {tr(
+              "AIOGym2 trains the control model; Hflash is the standalone simulator and benchmark repository providing both the forward-only training pool and strictly isolated exams.",
+              "AIOGym2 负责训练通用控制模型，Hflash 是独立维护的开源仿真与基准仓库，同时提供纯黑盒训练环境与严格隔离的考试题库。",
+            )}
+          </p>
+        </div>
+        <a
+          href={HFLASH_URL}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="inline-flex items-center gap-1.5 rounded-full border border-[var(--chart-1)]/40 bg-[var(--surface)] px-3 py-1 text-[13px] font-medium text-[var(--chart-1)] hover:bg-accent"
+        >
+          <span>M3rcyzzz/Hflash</span>
+          <ExternalLink className="size-3.5" />
+        </a>
+      </div>
+      <div className="grid gap-2.5 md:grid-cols-3">
+        {HFLASH_ROLES.map((r, i) => (
+          <div key={i} className="rounded-[8px] border bg-surface p-3">
+            <span className="inline-block text-[12px] font-semibold uppercase tracking-wide text-[var(--chart-1)]">{L(r.tag)}</span>
+            <p className="mt-1 text-sm font-semibold">{L(r.h)}</p>
+            <p className="mt-1 text-[13px] leading-relaxed text-foreground/80">{L(r.t)}</p>
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+}
+
 function IODiagram({ L, tr }: { L: (t: Item) => string; tr: (en: string, zh: string) => string }) {
   return (
     <div className="rounded-[10px] border bg-card p-4 sm:p-5">
@@ -106,7 +176,7 @@ function IODiagram({ L, tr }: { L: (t: Item) => string; tr: (en: string, zh: str
           <span aria-hidden className="text-xl text-muted-foreground lg:hidden">↓</span>
           <div className="rounded-[8px] border border-[var(--fx-black)] bg-[var(--fx-black)] px-4 py-3 text-center text-white">
             <p className="text-sm font-semibold">{tr("End-to-end model", "端到端控制模型")}</p>
-            <p className="num text-[13px] text-[var(--fx-lime)]">{tr("~128M active params", "约 1.28 亿活跃参数")}</p>
+            <p className="num text-[13px] text-[var(--fx-lime)]">{tr("~131M params", "约 1.31 亿参数")}</p>
             <p className="text-[13px] text-white/75">{tr("Reads only instrument history", "仅凭历史仪表数据决策")}</p>
           </div>
           <span aria-hidden className="text-xl text-muted-foreground lg:hidden">↓</span>
@@ -130,15 +200,16 @@ export function Method() {
   const { tr } = useLang()
   const L = (t: Item) => tr(t[0], t[1])
   return (
-    <Section id="method" index="02" title={tr("Model and training architecture", "模型结构与训练方法")}>
+    <Section id="method" index="02" title={tr("Model, Hflash simulator, and training method", "模型、Hflash 仿真与训练方法")}>
       <p className="mb-4 max-w-[900px] text-sm leading-relaxed text-foreground/85">
         {tr(
-          "One pretrained end-to-end neural network reads the dimensionless instrument history of any industrial plant and writes valve moves directly, without any control formula, online system identification, or optimization solver inside. It trains purely by backpropagating real closed-loop control cost through a differentiable simulator across thousands of diverse plants, and is evaluated zero-shot on unseen plants.",
-          "我们用一张预训练的端到端神经网络直接充当通用先进过程控制器（APC）：每一步读取任意工业装置的无量纲历史仪表数据，直接输出各阀门动作，网络内部不写任何控制公式、辨识算法或优化求解器。训练阶段完全不做模仿学习，而是直接将真实闭环控制代价穿过可微物理仿真器反向传播，并在从未见过的随机装置与机理装置上零样本考核。",
+          "One pretrained neural network acts as a general-purpose APC controller: every step it reads dimensionless instrument history and outputs valve moves directly, with no control formulas, system-identification routine, or online optimizer inside. We run our open-source simulator Hflash strictly as a black box (no gradients through physics) in two stages—Online DAgger followed by 384-step Asymmetric PPO—and verify zero-shot on isolated mechanistic plants plus external commercial simulators (NeqSim and DWSIM).",
+          "我们用一张预训练神经网络直接充当通用先进过程控制器（APC）：每一步只读无量纲历史仪表数据，直接输出各阀门动作增量，内部不写任何控制公式、辨识算法或在线优化求解器。训练侧以纯黑盒方式调用开源仿真引擎 Hflash（不穿过仿真求导），分两阶段推进——先用在线 DAgger 打底，再用 384 步长视野非对称 PPO 强化学习突破老师上限——最后在严格隔离的机理考场与外部商业仿真（NeqSim、DWSIM）上零样本验收。",
         )}
       </p>
 
       <div className="flex flex-col gap-4">
+        <HflashCard L={L} tr={tr} />
         <IODiagram L={L} tr={tr} />
         <NetworkDiagram />
         <TrainingDiagram />
@@ -146,7 +217,7 @@ export function Method() {
 
       <details className="group mt-4 rounded-[10px] border px-4 py-3">
         <summary className="cursor-pointer text-sm font-semibold">
-          {tr("Full technical specification: random plant generator, long stays, mechanistic benchmarks, and scoring", "展开完整技术说明：随机训练场、长驻工况、30 类机理装置与打分细则")}
+          {tr("Full technical specification: Hflash pools, 38 mechanistic families, two-stage training, and scoring", "展开完整技术说明：Hflash 训练池与考场、38 类机理装置、两阶段训练与打分细则")}
         </summary>
         <p className="mt-3 mb-3 max-w-[900px] text-sm leading-relaxed text-foreground/85">{L(TERMS)}</p>
         <div className="grid gap-3 lg:grid-cols-2">
@@ -170,11 +241,11 @@ function BlockCard({ b, L }: { b: Block; L: (t: Item) => string }) {
 function MechCard({ L, tr }: { L: (t: Item) => string; tr: (en: string, zh: string) => string }) {
   return (
     <article className="rounded-[10px] border bg-card p-4">
-      <h4 className="mb-2 text-sm font-semibold">{tr("Mechanistic process benchmarks (30 plants)", "经典机理装置考试集（共 30 类）")}</h4>
+      <h4 className="mb-2 text-sm font-semibold">{tr("Hflash mechanistic library (38 plants) + external simulators", "Hflash 机理装置库（共 38 类）与外部商业考场")}</h4>
       <p className="mb-2 text-sm leading-relaxed text-foreground/80">
         {tr(
-          "Built from published physical and chemical engineering equations rather than the random generator. Used for zero-shot evaluation; the held-out group never enters training.",
-          "依据公开化工与过程控制文献方程构建，而非随机生成器采样；用于检验模型的零样本跨装置泛化能力，其中留出组永远不进入训练。",
+          "Built from published chemical and process engineering ODE equations inside Hflash. Only the 18 development families may enter training; the 14 held-out and 6 industrial suites (plus external NeqSim and DWSIM) are strictly exam-only.",
+          "基于公开化工与过程工程微分方程构建于 Hflash 仓库中。仅 18 类开发装置允许进入训练池；14 类留出机理、6 类工业机理以及外部 NeqSim / DWSIM 商业仿真均永久隔离、只作考试。",
         )}
       </p>
       <ul className="space-y-2">{MECH.map(([h, t, c], i) => (
