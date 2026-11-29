@@ -17,6 +17,8 @@ from __future__ import annotations
 import collections
 import concurrent.futures
 import math
+import multiprocessing as mp
+import os
 import queue
 import sys
 import threading
@@ -46,7 +48,7 @@ from hflash.bench.suites import (
 from hflash.control.baselines import AdaptiveMPC, StaticMPC
 from hflash.control.dmc import DMCSolver, effective_horizon, step_responses
 from hflash.core.types import HORIZON, ProcessBatch, SimState
-from hflash.plants.prior import FAMILY_IDS
+from hflash.plants.prior import FAMILY_IDS, MIXTURES
 from hflash.protocol.obs import Obs, PublicSpec, make_spec
 
 # ==============================================================================
@@ -504,6 +506,7 @@ class NoDiffEnvFactory:
         mixture: str = "nodiff_curriculum",
         mech_prob: float = 0.25,
         mech_batch: int = 16,
+        mech_fams_per_batch: int = 2,
         unpaired_prob: float = 0.22,
         faults_prob: float = 0.10,
         stay_min: int = 2,
@@ -521,6 +524,7 @@ class NoDiffEnvFactory:
         self.mixture = str(mixture)
         self.mech_prob = float(max(0.0, min(1.0, mech_prob)))
         self.mech_batch = max(1, int(mech_batch))
+        self.mech_fams_per_batch = max(1, min(len(ALLOWED_MECH_DEV), int(mech_fams_per_batch)))
         self.unpaired_prob = float(max(0.0, min(1.0, unpaired_prob)))
         self.faults_prob = float(max(0.0, min(1.0, faults_prob)))
         self.stay_min = max(1, int(stay_min))
@@ -538,22 +542,49 @@ class NoDiffEnvFactory:
             self._counter += 1
             return self._counter
 
+    def _export_cfg(self) -> dict[str, Any]:
+        return dict(
+            size_weights=self.size_weights,
+            batch_by_size=self.batch_by_size,
+            mixture=self.mixture,
+            mech_prob=self.mech_prob,
+            mech_batch=self.mech_batch,
+            mech_fams_per_batch=self.mech_fams_per_batch,
+            unpaired_prob=self.unpaired_prob,
+            faults_prob=self.faults_prob,
+            stay_min=self.stay_min,
+            stay_max=self.stay_max,
+            teacher_mode=self.teacher_mode,
+            teacher_horizon=self.teacher_horizon,
+            teacher_move_suppression=self.teacher_move_suppression,
+            teacher_relin_every=self.teacher_relin_every,
+        )
+
+    @staticmethod
     @torch.no_grad()
-    def build_one(self, *, force_mech: Optional[bool] = None, force_dims: Optional[tuple[int, int]] = None) -> ReadyBatch:
-        ticket = self._next_ticket()
+    def _build_from_cfg(
+        cfg: Mapping[str, Any],
+        ticket: int,
+        *,
+        force_mech: Optional[bool] = None,
+        force_dims: Optional[tuple[int, int]] = None,
+    ) -> ReadyBatch:
         seed = sanitize_train_seed(ticket)
         g = torch.Generator(device="cpu").manual_seed(seed)
 
-        is_mech = (float(torch.rand(1, generator=g).item()) < self.mech_prob) if force_mech is None else bool(force_mech)
-        stay = int(torch.randint(self.stay_min, self.stay_max + 1, (1,), generator=g).item())
+        is_mech = (float(torch.rand(1, generator=g).item()) < float(cfg["mech_prob"])) if force_mech is None else bool(force_mech)
+        stay = int(torch.randint(int(cfg["stay_min"]), int(cfg["stay_max"]) + 1, (1,), generator=g).item())
 
         if is_mech:
             dims = (12, 5)
-            n = self.mech_batch
+            n = int(cfg["mech_batch"])
+            k_fams = min(int(cfg.get("mech_fams_per_batch", 2)), len(ALLOWED_MECH_DEV))
+            perm = torch.randperm(len(ALLOWED_MECH_DEV), generator=g)[:k_fams].tolist()
+            picked_plants = tuple(ALLOWED_MECH_DEV[i] for i in perm)
             batch = hflash.build_mech(
                 n,
                 seed=seed,
-                plants=ALLOWED_MECH_DEV,
+                plants=picked_plants,
                 dims="12x5",
                 device="cpu",
                 dtype=torch.float32,
@@ -562,39 +593,78 @@ class NoDiffEnvFactory:
             )
             assert_zero_leakage(batch, seed=seed)
         else:
+            size_weights = cfg["size_weights"]
             if force_dims is not None:
                 dims = force_dims
             else:
                 u = float(torch.rand(1, generator=g).item())
                 cum = 0.0
-                dims = (self.size_weights[0][0], self.size_weights[0][1])
-                for c, m, prob in self.size_weights:
+                dims = (size_weights[0][0], size_weights[0][1])
+                for c, m, prob in size_weights:
                     cum += prob
                     if u <= cum:
                         dims = (c, m)
                         break
-            n = int(self.batch_by_size.get(dims, 16))
-            batch = hflash.build(
-                n,
-                seed=seed,
-                dims=f"{dims[0]}x{dims[1]}",
-                mixture=self.mixture,
-                device="cpu",
-                dtype=torch.float32,
-                permute_slots=True,
-                faults=self.faults_prob,
-            )
+            n = int(cfg["batch_by_size"].get(dims, 16))
+            mix_name = str(cfg["mixture"])
+            # Sample 1 family per batch matching exact MIXTURES[mix_name] weights (~10-40x faster than 9-way serial split;
+            # SequenceReplayBuffer mixes all families across chunks on every minibatch!).
+            if mix_name in MIXTURES:
+                wmap = MIXTURES[mix_name]
+                fnames = [fn for fn, wt in wmap.items() if float(wt) > 0.0]
+                fweights = [float(wmap[fn]) for fn in fnames]
+                ftot = sum(fweights)
+                uf = float(torch.rand(1, generator=g).item()) * ftot
+                fcum = 0.0
+                picked_fam = fnames[-1]
+                for fn, fw in zip(fnames, fweights):
+                    fcum += fw
+                    if uf <= fcum:
+                        picked_fam = fn
+                        break
+                batch = hflash.build(
+                    n,
+                    seed=seed,
+                    dims=f"{dims[0]}x{dims[1]}",
+                    family=picked_fam,
+                    device="cpu",
+                    dtype=torch.float32,
+                    permute_slots=True,
+                    faults=float(cfg["faults_prob"]),
+                )
+            elif mix_name in FAMILY_IDS:
+                batch = hflash.build(
+                    n,
+                    seed=seed,
+                    dims=f"{dims[0]}x{dims[1]}",
+                    family=mix_name,
+                    device="cpu",
+                    dtype=torch.float32,
+                    permute_slots=True,
+                    faults=float(cfg["faults_prob"]),
+                )
+            else:
+                batch = hflash.build(
+                    n,
+                    seed=seed,
+                    dims=f"{dims[0]}x{dims[1]}",
+                    mixture=mix_name,
+                    device="cpu",
+                    dtype=torch.float32,
+                    permute_slots=True,
+                    faults=float(cfg["faults_prob"]),
+                )
             assert_zero_leakage(batch, seed=seed)
 
-        unpaired = torch.rand(batch.n, generator=g) < self.unpaired_prob
+        unpaired = torch.rand(batch.n, generator=g) < float(cfg["unpaired_prob"])
         teacher = None
-        if self.teacher_mode is not None:
+        if cfg["teacher_mode"] is not None:
             teacher = PublicMPCTeacher(
                 batch,
-                mode=self.teacher_mode,
-                horizon=self.teacher_horizon,
-                move_suppression=self.teacher_move_suppression,
-                relinearize_every=self.teacher_relin_every,
+                mode=str(cfg["teacher_mode"]),
+                horizon=int(cfg["teacher_horizon"]),
+                move_suppression=float(cfg["teacher_move_suppression"]),
+                relinearize_every=int(cfg["teacher_relin_every"]),
             )
         return ReadyBatch(
             batch=batch,
@@ -606,60 +676,69 @@ class NoDiffEnvFactory:
             unpaired=unpaired,
         )
 
+    @torch.no_grad()
+    def build_one(self, *, force_mech: Optional[bool] = None, force_dims: Optional[tuple[int, int]] = None) -> ReadyBatch:
+        ticket = self._next_ticket()
+        return self._build_from_cfg(self._export_cfg(), ticket, force_mech=force_mech, force_dims=force_dims)
+
+
+def _prefetch_worker_init() -> None:
+    os.environ["OMP_NUM_THREADS"] = "1"
+    os.environ["MKL_NUM_THREADS"] = "1"
+    torch.set_num_threads(1)
+
+
+def _prefetch_build_task(cfg: dict[str, Any], ticket: int) -> ReadyBatch:
+    return NoDiffEnvFactory._build_from_cfg(cfg, ticket)
+
 
 class AsyncBatchPrefetcher:
-    """Background CPU worker pool pre-building synthetic & `mech-dev` batches + `PublicMPCTeacher`s
-    so GPU parallel `(B, T)` training never waits on prior/ODE construction or DMC Cholesky setup."""
+    """Multi-process CPU worker pool pre-building synthetic & `mech-dev` batches + `PublicMPCTeacher`s
+    with `OMP_NUM_THREADS=1` (zero GIL contention, zero OpenMP thread thrashing) so GPU parallel
+    `(B, T)` training never stalls waiting for prior/ODE construction or DMC Cholesky setup."""
 
-    def __init__(self, factory: NoDiffEnvFactory, *, workers: int = 2, maxsize: int = 6) -> None:
+    def __init__(self, factory: NoDiffEnvFactory, *, workers: int = 3, maxsize: int = 6) -> None:
         self.factory = factory
         self.workers = max(1, int(workers))
-        self._q: queue.Queue[ReadyBatch] = queue.Queue(maxsize=max(2, int(maxsize)))
-        self._stop = threading.Event()
-        self._threads: list[threading.Thread] = []
-        self._error: Optional[BaseException] = None
+        self.maxsize = max(2, int(maxsize))
+        self._pool: Optional[concurrent.futures.ProcessPoolExecutor] = None
+        self._futs: collections.deque[concurrent.futures.Future[ReadyBatch]] = collections.deque()
+
+    def _refill(self) -> None:
+        if self._pool is None:
+            return
+        cfg = self.factory._export_cfg()
+        while len(self._futs) < self.maxsize:
+            ticket = self.factory._next_ticket()
+            self._futs.append(self._pool.submit(_prefetch_build_task, cfg, ticket))
 
     def start(self) -> "AsyncBatchPrefetcher":
-        if self._threads:
+        if self._pool is not None:
             return self
-        self._stop.clear()
-        for idx in range(self.workers):
-            th = threading.Thread(target=self._loop, name=f"nodiff-prefetch-{idx}", daemon=True)
-            th.start()
-            self._threads.append(th)
+        self._pool = concurrent.futures.ProcessPoolExecutor(
+            max_workers=self.workers,
+            mp_context=mp.get_context("spawn"),
+            initializer=_prefetch_worker_init,
+        )
+        self._refill()
         return self
 
-    def _loop(self) -> None:
-        while not self._stop.is_set():
-            try:
-                item = self.factory.build_one()
-            except BaseException as exc:  # pragma: no cover
-                self._error = exc
-                return
-            while not self._stop.is_set():
-                try:
-                    self._q.put(item, timeout=0.25)
-                    break
-                except queue.Full:
-                    continue
-
-    def get(self, timeout: float = 120.0) -> ReadyBatch:
-        if self._error is not None:
-            raise RuntimeError("AsyncBatchPrefetcher worker failed") from self._error
-        if not self._threads:
+    def get(self, timeout: float = 300.0) -> ReadyBatch:
+        if self._pool is None:
             return self.factory.build_one()
-        return self._q.get(timeout=timeout)
+        self._refill()
+        fut = self._futs.popleft()
+        item = fut.result(timeout=timeout)
+        self._refill()
+        return item
 
     def stop(self) -> None:
-        self._stop.set()
-        while True:
-            try:
-                self._q.get_nowait()
-            except queue.Empty:
-                break
-        for th in self._threads:
-            th.join(timeout=2.0)
-        self._threads.clear()
+        if self._pool is not None:
+            for f in self._futs:
+                f.cancel()
+            self._futs.clear()
+            self._pool.shutdown(wait=False, cancel_futures=True)
+            self._pool = None
 
 
 # ==============================================================================

@@ -678,6 +678,12 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
     else:
         device = torch.device(a.device)
 
+    # Prevent multi-core OpenMP thread thrashing on small CPU ODE/linear solves and enable TF32 on CUDA
+    if device.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.set_num_threads(1)
+
     net, init_ck, resumed = _load_or_init_net(a, device)
     net.amp = bool(a.amp and device.type == "cuda")
     net.actor.grad_ckpt = bool(a.grad_ckpt)
