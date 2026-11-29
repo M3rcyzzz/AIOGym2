@@ -823,9 +823,10 @@ class TrajectoryChunk:
     rows_mask: torch.Tensor           # (B, ncv) float32
     link: torch.Tensor                # (B, ncv, nmv) float32 published pairing
     step_valid: torch.Tensor          # (B, L) bool (not failed)
-    reward: torch.Tensor              # (B, L) float32 exact undistorted -out.loss (incl. real L_FAIL=500)
+    reward: torch.Tensor              # (B, L) float32 exact undistorted -out.loss (incl. absorbing L_FAIL=500)
     done: torch.Tensor                # (B, L) bool (failed | tripped | terminal)
     shock_weight: torch.Tensor        # (B, L) float32 anti-timidity / persistent-offset DAgger step weight
+    act_eps: Optional[torch.Tensor] = None         # (B, L, nmv) float16 exact N(0,1) rollout exploration noise
     rel_true_snaps: Optional[torch.Tensor] = None  # (B, n_snaps, ncv, nmv) float16 asinh local gain
     ref_mean: Optional[torch.Tensor] = None        # (B, L, nmv) float16 Stage A reference actor mean (KL anchor)
     # Stage B asymmetric critic features & computed advantages/returns
@@ -897,7 +898,7 @@ class SequenceReplayBuffer:
 
         S = int(ahead) + int(win_len)
         obs_l, prev_l, mem_l, rel0_l = [], [], [], []
-        act_exec_l, act_raw_l, old_lp_l, act_t_l = [], [], [], []
+        act_exec_l, act_raw_l, act_eps_l, old_lp_l, act_t_l = [], [], [], [], []
         told_l, mv_m_l, rows_m_l, link_l = [], [], [], []
         valid_l, rew_l, done_l, sw_l = [], [], [], []
         rel_true_l, ref_m_l, adv_l, ret_l = [], [], [], []
@@ -938,6 +939,8 @@ class SequenceReplayBuffer:
                 rel0_l.append(ch.rel_snaps[ei, snap_i])
             act_exec_l.append(ch.act_exec[ei, ta:t1])
             act_raw_l.append(ch.act_raw[ei, ta:t1])
+            if ch.act_eps is not None:
+                act_eps_l.append(ch.act_eps[ei, ta:t1])
             old_lp_l.append(ch.old_logp[ei, ta:t1])
             if ch.act_teacher is not None:
                 act_t_l.append(ch.act_teacher[ei, ta:t1])
@@ -989,6 +992,7 @@ class SequenceReplayBuffer:
             rel0=_mv(rel0_l, fp32=True) if len(rel0_l) == n_pick else None,
             act_exec=_mv(act_exec_l, fp32=True),
             act_raw=_mv(act_raw_l, fp32=True),
+            act_eps=_mv(act_eps_l, fp32=True) if len(act_eps_l) == n_pick else None,
             old_logp=_mv(old_lp_l, fp32=True),
             act_teacher=_mv(act_t_l, fp32=True) if len(act_t_l) == n_pick else None,
             told_mask=_mv(told_l),
@@ -1062,7 +1066,7 @@ def slice_deterministic_subwindows(
         grp = [items[i] for i in perm[b0 : b0 + bs]]
         n_pick = len(grp)
         obs_l, prev_l, mem_l, rel0_l = [], [], [], []
-        act_exec_l, act_raw_l, old_lp_l, act_t_l = [], [], [], []
+        act_exec_l, act_raw_l, act_eps_l, old_lp_l, act_t_l = [], [], [], [], []
         told_l, mv_m_l, rows_m_l, link_l = [], [], [], []
         valid_l, rew_l, done_l, sw_l = [], [], [], []
         rel_true_l, ref_m_l, adv_l, ret_l = [], [], [], []
@@ -1084,6 +1088,8 @@ def slice_deterministic_subwindows(
                 rel0_l.append(ch.rel_snaps[ei, min(s_i, ch.rel_snaps.shape[1] - 1)])
             act_exec_l.append(ch.act_exec[ei, ta:t1])
             act_raw_l.append(ch.act_raw[ei, ta:t1])
+            if ch.act_eps is not None:
+                act_eps_l.append(ch.act_eps[ei, ta:t1])
             old_lp_l.append(ch.old_logp[ei, ta:t1])
             if ch.act_teacher is not None:
                 act_t_l.append(ch.act_teacher[ei, ta:t1])
@@ -1131,6 +1137,7 @@ def slice_deterministic_subwindows(
                 rel0=_stk(rel0_l, fp32=True) if len(rel0_l) == n_pick else None,
                 act_exec=_stk(act_exec_l, fp32=True),
                 act_raw=_stk(act_raw_l, fp32=True),
+                act_eps=_stk(act_eps_l, fp32=True) if len(act_eps_l) == n_pick else None,
                 old_logp=_stk(old_lp_l, fp32=True),
                 act_teacher=_stk(act_t_l, fp32=True) if len(act_t_l) == n_pick else None,
                 told_mask=_stk(told_l),
@@ -1229,6 +1236,8 @@ def collect_rollout_chunk(
     need_teacher: bool = True,
     need_rel_labels: bool = True,
     fail_penalty: float = 0.0,
+    gamma: float = 0.995,
+    absorbing_fail: bool = True,
     rng_seed: Optional[int] = None,
     state_in: Optional[SimState] = None,
     actor_h_in: Optional[torch.Tensor] = None,
@@ -1305,6 +1314,7 @@ def collect_rollout_chunk(
 
     act_exec_buf = torch.zeros(B, L, t_nmv, dtype=torch.float32)
     act_raw_buf = torch.zeros(B, L, t_nmv, dtype=torch.float32)
+    act_eps_buf = torch.zeros(B, L, t_nmv, dtype=torch.float16) if (stochastic and log_std is not None) else None
     old_logp_buf = torch.zeros(B, L, dtype=torch.float32)
     act_teacher_buf = torch.zeros(B, L, t_nmv, dtype=torch.float32) if (need_teacher and teacher is not None) else None
     ref_mean_buf = torch.zeros(B, L, t_nmv, dtype=torch.float16) if ref_net is not None else None
@@ -1434,6 +1444,8 @@ def collect_rollout_chunk(
             a_exec_can = torch.tanh(z_raw) * mask_t
             lp_t, _ = squashed_gaussian_log_prob(mean_t, log_std_dev, z_raw, mask_t)
             act_raw_buf[:, t].copy_(z_raw.cpu())
+            if act_eps_buf is not None:
+                act_eps_buf[:, t].copy_(eps.to(dtype=torch.float16, device="cpu"))
             old_logp_buf[:, t].copy_(lp_t.cpu())
         else:
             a_stu = torch.tanh(mean_t) * mask_t
@@ -1477,10 +1489,18 @@ def collect_rollout_chunk(
         was_valid = ~ever_failed
         valid_buf[:, t].copy_(was_valid.cpu())
 
-        # Undistorted H5 hard control cost + real L_FAIL=500 trip cliff (NO sigmoid!)
+        # Undistorted H5 hard control cost + exact infinite-horizon absorbing L_FAIL=500 cliff.
+        # Under Hflash evaluation a tripped plant stays at L_FAIL=500 for every remaining step;
+        # charging -max(raw_loss, 500) / (1 - gamma) upon termination guarantees tripping is ALWAYS
+        # strictly worse than fighting through any hard surviving nonlinear episode (zero suicide hack).
         raw_loss = out.loss.float().to(device=device).nan_to_num(500.0, 500.0, 500.0)
         newly_failed = step_fail & was_valid
-        r_t = -raw_loss - (float(fail_penalty) * newly_failed.float() if fail_penalty > 0.0 else 0.0)
+        if absorbing_fail and float(gamma) > 0.0:
+            trip_base = torch.maximum(raw_loss, torch.full_like(raw_loss, 500.0))
+            trip_extra = trip_base * (float(gamma) / max(1e-4, 1.0 - float(gamma)))
+        else:
+            trip_extra = torch.zeros_like(raw_loss)
+        r_t = -raw_loss - newly_failed.float() * (trip_extra + float(fail_penalty))
         rew_buf[:, t].copy_(torch.where(was_valid, r_t, torch.zeros_like(r_t)).cpu())
         # Record TRUE termination only (failed/tripped); surviving episodes bootstrap V(s_L, b_L) cleanly in GAE
         done_buf[:, t].copy_(step_fail.cpu())
@@ -1556,6 +1576,7 @@ def collect_rollout_chunk(
         reward=rew_buf,
         done=done_buf,
         shock_weight=shock_w_buf,
+        act_eps=act_eps_buf,
         rel_true_snaps=rel_true_snaps,
         ref_mean=ref_mean_buf,
         priv_cv=priv_cv_buf,
