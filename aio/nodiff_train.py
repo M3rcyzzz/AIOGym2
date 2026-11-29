@@ -313,6 +313,8 @@ def dagger_update_step(
     mb: dict[str, Any],
     *,
     huber_beta: float = 0.15,
+    smooth_act: float = 0.0,
+    blind_anchor_coef: float = 0.0,
     rel_probe: Optional[nn.Linear] = None,
     rel_popt: Optional[torch.optim.Optimizer] = None,
     rel_id_coef: float = 0.02,
@@ -322,7 +324,8 @@ def dagger_update_step(
     """Single parallel `(B, T)` Online DAgger update via `SeqAIO.steps_parallel`.
 
     STRICT INVARIANT: Blind/unpaired episodes (`told_mask == 0`) receive ZERO teacher action
-    supervision and contribute ONLY to the lightweight `--rel-id-coef` unpublished-pair probe.
+    supervision and contribute ONLY to the lightweight `--rel-id-coef` unpublished-pair probe
+    (plus optional `--blind-anchor-coef` anchor to the frozen hot-start actor to prevent forgetting).
     """
     net.train()
     opt.zero_grad(set_to_none=True)
@@ -357,6 +360,31 @@ def dagger_update_step(
         mae_val = 0.0
 
     total_loss = l_act
+
+    # Optional anti-chatter smoothness penalty on consecutive told-episode student moves
+    l_smooth_val = 0.0
+    if smooth_act > 0.0 and has_told and a_pred.shape[1] >= 2:
+        da = a_pred[:, 1:] - a_pred[:, :-1]
+        sm_m = told_f * valid_f[:, 1:] * valid_f[:, :-1] * mask[:, 1:] * mask[:, :-1]
+        sm_den = sm_m.sum()
+        if float(sm_den.item()) > 0.0:
+            l_sm = (F.smooth_l1_loss(da, torch.zeros_like(da), beta=0.10, reduction="none") * sm_m).sum() / sm_den.clamp_min(1.0)
+            total_loss = total_loss + float(smooth_act) * l_sm
+            l_smooth_val = float(l_sm.detach().item())
+
+    # Optional blind-episode anti-forgetting anchor toward frozen hot-start actor (ZERO teacher peeking!)
+    l_blind_anc_val = 0.0
+    has_blind_anc = False
+    if blind_anchor_coef > 0.0 and mb.get("ref_mean") is not None:
+        blind_m = (1.0 - told_f) * valid_f * mask
+        bm_den = blind_m.sum()
+        if float(bm_den.item()) > 0.0:
+            a_ref = torch.tanh(mb["ref_mean"].float()) * mask
+            l_ba = (F.smooth_l1_loss(a_pred, a_ref, beta=float(huber_beta), reduction="none") * blind_m).sum() / bm_den.clamp_min(1.0)
+            total_loss = total_loss + float(blind_anchor_coef) * l_ba
+            l_blind_anc_val = float(l_ba.detach().item())
+            has_blind_anc = True
+
     rel_stats: dict[str, float] = {}
     l_rel_val = 0.0
     if rel_probe is not None and rel_id_coef > 0.0 and aux.get("rel_feat") is not None and mb.get("rel_true") is not None:
@@ -373,7 +401,7 @@ def dagger_update_step(
         l_rel_val = float(l_rel.detach().item())
 
     grad_norm = 0.0
-    if total_loss.requires_grad and (has_told or l_rel_val > 0.0):
+    if total_loss.requires_grad and (has_told or has_blind_anc or l_rel_val > 0.0):
         total_loss.backward()
         grad_norm = float(clip_actor_grad(net, opt, clip))
         if math.isfinite(grad_norm):
@@ -389,6 +417,8 @@ def dagger_update_step(
 
     out = dict(
         loss_act=float(l_act.detach().item()),
+        loss_smooth=l_smooth_val,
+        loss_blind_anc=l_blind_anc_val,
         loss_rel=l_rel_val,
         mae=mae_val,
         grad_norm=grad_norm,
@@ -582,13 +612,16 @@ def _build_parser() -> argparse.ArgumentParser:
     # Teacher (Stage A & optional Stage B aux)
     ap.add_argument("--teacher", choices=("public_mpc", "static", "adaptive"), default="public_mpc")
     ap.add_argument("--teacher-horizon", type=int, default=60)
-    ap.add_argument("--teacher-move-supp", type=float, default=0.65)
-    ap.add_argument("--teacher-relin", type=int, default=24)
+    ap.add_argument("--teacher-move-supp", type=float, default=1.05)
+    ap.add_argument("--teacher-relin", type=int, default=10)
+    ap.add_argument("--teacher-relin-delay", type=int, default=4)
     ap.add_argument("--teacher-mix", type=float, default=0.15, help="Stage A teacher-driven rollout fraction (85%% student / 15%% teacher)")
     ap.add_argument("--teacher-noise", type=float, default=0.05, help="Light exploration noise on teacher-driven episodes")
     ap.add_argument("--huber-beta", type=float, default=0.15)
-    ap.add_argument("--shock-w", type=float, default=0.35, help="Up-weight per 4-band CV excursion")
-    ap.add_argument("--persist-w", type=float, default=1.5, help="Extra weight on persistent steady-state offset steps")
+    ap.add_argument("--shock-w", type=float, default=0.20, help="Bounded up-weight per 4-band CV excursion")
+    ap.add_argument("--persist-w", type=float, default=0.60, help="Bounded extra weight on persistent steady-state offset steps")
+    ap.add_argument("--smooth-act", type=float, default=0.0, help="Anti-chatter smoothness penalty on consecutive told student moves")
+    ap.add_argument("--blind-anchor-coef", type=float, default=0.0, help="Anti-forgetting anchor on blind episodes toward frozen --init actor (ZERO teacher peeking)")
 
     # Sequence Parallel Update & Rollout Horizon
     ap.add_argument("--rollout-steps", type=int, default=256, help="no_grad rollout length per chunk (256-720 for Stage B)")
@@ -688,10 +721,22 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
     net.amp = bool(a.amp and device.type == "cuda")
     net.actor.grad_ckpt = bool(a.grad_ckpt)
 
-    # Frozen Stage A reference actor for Stage B KL anchor
+    # Frozen reference actor: Stage B KL anchor OR Stage A blind-episode anti-forgetting anchor
     ref_net: Optional[SQ.SeqAIO] = None
-    if a.mode in ("ppo", "grpo") and a.kl_coef > 0.0:
-        ref_net = copy.deepcopy(net).eval()
+    if (a.mode in ("ppo", "grpo") and a.kl_coef > 0.0) or (a.mode == "dagger" and a.blind_anchor_coef > 0.0):
+        if resumed and a.init is not None and a.init.exists():
+            ref_ck = N.safe_torch_load(a.init, map_location="cpu")
+            ref_pairs = (ref_ck.get("raw") or ref_ck["model"]).get("pairs")
+            if ref_pairs is not None and "seq" in ref_pairs:
+                r_asked, r_w = SQ.of_buffer(ref_pairs["seq"])
+                r_actor = ref_ck["model"]["actor"]
+                ref_net = SQ.SeqAIO(r_asked, r_w, r_actor["read.2.weight"].shape[0]).to(device)
+                ref_net.actor.load_state_dict(r_actor)
+            else:
+                ref_net = copy.deepcopy(net)
+        else:
+            ref_net = copy.deepcopy(net)
+        ref_net.eval()
         for p in ref_net.parameters():
             p.requires_grad_(False)
         ref_net.amp = net.amp
@@ -824,6 +869,7 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
         teacher_horizon=a.teacher_horizon,
         teacher_move_suppression=a.teacher_move_supp,
         teacher_relin_every=a.teacher_relin,
+        teacher_relin_delay=a.teacher_relin_delay,
         base_seed=seed_base,
     )
     prefetch = AsyncBatchPrefetcher(factory, workers=a.prefetch_workers, maxsize=a.prefetch_size)
@@ -898,6 +944,8 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
     active_state = None
     active_h = None
     active_prev = None
+    active_h_ref = None
+    active_prev_ref = None
     active_k = 0
     cur_row = start_row
     last_log: dict[str, Any] = {}
@@ -945,6 +993,8 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
                     active_state = None
                     active_h = None
                     active_prev = None
+                    active_h_ref = None
+                    active_prev_ref = None
                     active_k = 0
                 elif active_k >= HORIZON:
                     # Cross window boundary cleanly onto next_window when previous chunk ended at HORIZON
@@ -980,9 +1030,12 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
                     collect_priv=False,
                     need_teacher=True,
                     need_rel_labels=(rel_probe is not None),
+                    ref_net=ref_net,
                     state_in=active_state,
                     actor_h_in=active_h,
                     actor_prev_in=active_prev,
+                    ref_h_in=active_h_ref,
+                    ref_prev_in=active_prev_ref,
                     start_k=active_k,
                 )
                 active_stay_left -= 1
@@ -998,6 +1051,8 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
                 active_state = cinfo["state"]
                 active_h = cinfo["actor_h"]
                 active_prev = cinfo["actor_prev"]
+                active_h_ref = cinfo["ref_h"]
+                active_prev_ref = cinfo["ref_prev"]
                 active_k = cinfo["next_k"]
                 # Clear recurrent memory & teacher observer on episodes that tripped during the chunk
                 failed_m = cinfo["ever_failed"]
@@ -1007,6 +1062,10 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
                         active_h = active_h * keep[None, :, None]
                     if active_prev is not None:
                         active_prev = active_prev * keep[:, None]
+                    if active_h_ref is not None:
+                        active_h_ref = active_h_ref * keep[None, :, None]
+                    if active_prev_ref is not None:
+                        active_prev_ref = active_prev_ref * keep[:, None]
                     if active_ready.teacher is not None:
                         active_ready.teacher.restart(failed_m)
 
@@ -1045,6 +1104,8 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
                         opt,
                         mb,
                         huber_beta=a.huber_beta,
+                        smooth_act=a.smooth_act,
+                        blind_anchor_coef=a.blind_anchor_coef,
                         rel_probe=rel_probe,
                         rel_popt=rel_popt,
                         rel_id_coef=a.rel_id_coef,
