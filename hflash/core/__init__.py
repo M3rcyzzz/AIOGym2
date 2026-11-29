@@ -1,4 +1,4 @@
-"""Pure-function GPU-batched differentiable process control core for hflash."""
+"""Pure-function GPU-batched process control simulation core for hflash."""
 
 from hflash.core.rng import Rng, rand_stateless, randn_stateless, step_noise_stateless
 from hflash.core.types import (
@@ -16,7 +16,6 @@ from hflash.core.types import (
     L_FAIL,
     NSEG,
     FaultSpec,
-    GradConfig,
     MechGroupRuntime,
     ProcessBatch,
     SimState,
@@ -40,7 +39,7 @@ from hflash.core.linear_kernel import (
     valve_flow_deriv,
     valve_flow_inv,
 )
-from hflash.core.step import detach_state, observe, reset, resume, step, step_pure
+from hflash.core.step import observe, reset, resume, step, step_pure
 
 __all__ = [
     "BIG",
@@ -59,7 +58,6 @@ __all__ = [
     "FAULT_SLEW_DEGRADE",
     "FAULT_STICK",
     "FaultSpec",
-    "GradConfig",
     "HORIZON",
     "HUBER",
     "LEV_STOP",
@@ -72,7 +70,6 @@ __all__ = [
     "SimState",
     "StepOut",
     "apply_output_curve",
-    "detach_state",
     "extract_physics_state",
     "huber",
     "observe",

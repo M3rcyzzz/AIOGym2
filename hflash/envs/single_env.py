@@ -12,8 +12,8 @@ import numpy as np
 import torch
 
 from hflash.core.physics_state import PhysicsState, extract_physics_state
-from hflash.core.step import detach_state, observe, reset as core_reset, step as core_step
-from hflash.core.types import HORIZON, NSEG, GradConfig, ProcessBatch, SimState
+from hflash.core.step import observe, reset as core_reset, step as core_step
+from hflash.core.types import HORIZON, NSEG, ProcessBatch, SimState
 from hflash.envs._spaces import Box, EnvBase, make_obs_dict_space
 from hflash.envs.wrappers import flat_obs_dim, flatten_obs
 from hflash.plants import mech_builder as MB
@@ -162,7 +162,7 @@ class SinglePlantEnv(EnvBase):
         unpaired: bool = False,
         permute_slots: bool = False,
         include_contrib: bool = True,
-        grad_cfg: GradConfig = GradConfig(),
+        guard_mode: Literal["adaptive", "static_guarded", "fixed"] = "adaptive",
         calm: bool = False,
         **builder_kwargs: Any,
     ) -> None:
@@ -185,7 +185,7 @@ class SinglePlantEnv(EnvBase):
         self.unpaired = bool(unpaired)
         self.permute_slots = bool(permute_slots)
         self.include_contrib = bool(include_contrib)
-        self.grad_cfg = grad_cfg
+        self.guard_mode: Literal["adaptive", "static_guarded", "fixed"] = guard_mode
         self.calm = bool(calm)
         self.builder_kwargs = dict(builder_kwargs)
         self._dims_req = dims
@@ -303,8 +303,7 @@ class SinglePlantEnv(EnvBase):
             a_t = a_t.unsqueeze(0)
         a_t = a_t.to(device=self.batch.device, dtype=self.batch.dtype).detach()
 
-        with torch.no_grad():
-            st_next, out = core_step(self.batch, self.state, a_t, self.k, grad_cfg=self.grad_cfg, calm=self.calm)
+        st_next, out = core_step(self.batch, self.state, a_t, self.k, guard_mode=self.guard_mode, calm=self.calm)
 
         if self.reward_mode == "huber":
             reward = float(-out.loss[0].item())
@@ -315,7 +314,7 @@ class SinglePlantEnv(EnvBase):
 
         terminated = bool(out.fail[0].item() or out.trip[0].item())
         scored = bool(self.k >= int(self.batch.k_first[0].item()))
-        self.state = detach_state(st_next)
+        self.state = st_next
         self.k += 1
         truncated = bool(self.k >= self.horizon)
         obs = self._format_obs(min(self.k, self.horizon - 1))

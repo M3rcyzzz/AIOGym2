@@ -23,7 +23,6 @@ from hflash.core import (
     HORIZON,
     NSEG,
     FaultSpec,
-    GradConfig,
     extract_physics_state,
     observe,
     output_curve_deriv,
@@ -35,7 +34,6 @@ from hflash.envs import (
     ENV_ALIASES,
     ActionSmoothWrapper,
     BlindPairingWrapper,
-    DiffEnv,
     DirectActingWrapper,
     FaultWrapper,
     FlatObsWrapper,
@@ -462,10 +460,10 @@ def test_mixtures_and_val_slices_v2():
 
 
 # ==============================================================================
-# 5. Exact double-precision torch.autograd.gradcheck on prior-generated batches
+# 5. Deterministic pure no_grad forward rollouts on prior-generated batches
 # ==============================================================================
 @pytest.mark.parametrize("family", ["standard_v2", "strong_nonlinear", "periodic_disturbance"])
-def test_prior_batches_pass_torch_autograd_gradcheck(family: str):
+def test_prior_batches_run_deterministically_under_no_grad(family: str):
     kw = dict(stock_p=1.0, iz_p=1.0) if family == "standard_v2" else {}
     b = build(
         2,
@@ -477,15 +475,6 @@ def test_prior_batches_pass_torch_autograd_gradcheck(family: str):
         dtype=torch.float64,
         **kw,
     )
-    # Zero stiction discontinuity for smooth exact finite-difference gradcheck
-    p_lay_fs = b.lay["fs"]
-    p_lay_fd = b.lay["fd"]
-    b.P[:, :, p_lay_fs[0] : p_lay_fs[1]] = 0.0
-    b.P[:, :, p_lay_fd[0] : p_lay_fd[1]] = 0.0
-    b.c["c_seat"].zero_()
-
-    st0 = reset(b, calm=True)
-    gcfg = GradConfig(mv_ste="none", stop_ste=False)
     a_seq = torch.tensor(
         [
             [[0.15, -0.10], [-0.12, 0.18]],
@@ -493,18 +482,14 @@ def test_prior_batches_pass_torch_autograd_gradcheck(family: str):
             [[0.12, 0.09], [-0.05, 0.11]],
         ],
         dtype=torch.float64,
-        requires_grad=True,
     )
-
-    def rollout_loss(actions: torch.Tensor) -> torch.Tensor:
-        st = st0
-        tot = torch.zeros(b.n, dtype=torch.float64)
-        for k in range(3):
-            st, out = step(b, st, actions[k], k=k, grad_cfg=gcfg, calm=True)
-            tot = tot + out.loss
-        return tot.sum()
-
-    assert torch.autograd.gradcheck(rollout_loss, (a_seq,), eps=1e-6, atol=1e-4, rtol=1e-3)
+    st_a = reset(b, calm=True)
+    st_b = reset(b, calm=True)
+    for k in range(3):
+        st_a, out_a = step(b, st_a, a_seq[k], k=k, calm=True)
+        st_b, out_b = step(b, st_b, a_seq[k], k=k, calm=True)
+        assert torch.equal(out_a.loss, out_b.loss) and torch.isfinite(out_a.loss).all()
+        assert not out_a.loss.requires_grad and not st_a.u.requires_grad
 
 
 # ==============================================================================
@@ -588,7 +573,7 @@ def test_freeze_mech_and_thaw_mech_size_speed_determinism_and_sha1(tmp_path: pat
 
 
 # ==============================================================================
-# 7. Three-layer hflash/envs/: make, make_vec(grad=True)+detach_graph, DiffEnv, wrappers
+# 7. Two-layer hflash/envs/: make, make_vec(tensors=True)+resume_next_window, wrappers
 # ==============================================================================
 @pytest.mark.parametrize(
     "env_id",
@@ -699,57 +684,30 @@ def test_observe_and_public_runner_physical_units_true_engineering_scale():
         assert torch.allclose(res_n.unit_losses, res_p.unit_losses, atol=1e-4, rtol=1e-4)
 
 
-def test_vec_env_grad_backprop_and_partial_detach_graph():
-    env = make_vec("full_curriculum", num_envs=4, seed=55, device="cpu", grad=True, obs_mode="dict", reward_mode="huber")
+def test_vec_env_batched_tensors_and_resume_next_window():
+    env = make_vec("nodiff_curriculum", num_envs=4, seed=55, device="cpu", tensors=True, obs_mode="dict", reward_mode="huber")
     obs, _ = env.reset()
-    assert isinstance(obs["cv_value"], torch.Tensor)
+    assert isinstance(obs["cv_value"], torch.Tensor) and not obs["cv_value"].requires_grad
 
-    # Differentiable per-episode action parameters at t=0 and t=1
-    a0 = torch.zeros(4, env.nmv, dtype=torch.float32, requires_grad=True)
-    a1 = torch.zeros(4, env.nmv, dtype=torch.float32, requires_grad=True)
+    a0 = torch.zeros(4, env.nmv, dtype=torch.float32)
+    obs1, r0, term0, trunc0, info0 = env.step(a0)
+    assert isinstance(r0, torch.Tensor) and torch.isfinite(r0).all() and not r0.requires_grad
+    ps = env.physics_state()
+    assert ps.delay_buffer.shape[0] == 4 and not ps.delay_buffer.requires_grad
 
-    obs1, r0, _, _, _ = env.step(a0)
-    # Cut graph ONLY for episodes [0, 2]; episodes [1, 3] keep live gradient from a0 into step 1's reward!
-    mask = torch.tensor([True, False, True, False], dtype=torch.bool)
-    env.detach_graph(mask=mask)
-    obs2, r1, _, _, _ = env.step(a1)
+    # Seamless multi-window continuation on the exact same plants
+    obs_w1, win_info = env.resume_next_window()
+    assert win_info["window"] == 1
+    assert set(obs_w1.keys()) == set(OBS_KEYS)
+    _, r1, _, _, _ = env.step(a0)
+    assert torch.isfinite(r1).all()
 
-    # Backprop ONLY through step 1's reward r1 (after detach_graph)
-    (-r1.sum()).backward()
-    assert a0.grad is not None and a1.grad is not None
-    # Masked episodes (0, 2) must have ZERO gradient w.r.t. a0; unmasked episodes (1, 3) must have NON-ZERO gradient!
-    assert float(a0.grad[0].abs().sum()) == 0.0 and float(a0.grad[2].abs().sum()) == 0.0
-    assert float(a0.grad[1].abs().sum()) > 0.0 or float(a0.grad[3].abs().sum()) > 0.0
-    assert float(a1.grad.abs().sum()) > 0.0
-
-    # Also test differentiable mechanistic VecEnv
-    venv_m = make_vec("QTank-v1", num_envs=2, seed=7, grad=True, nseg=3)
+    # Also test mechanistic VecEnv with zero-copy PyTorch tensors
+    venv_m = make_vec("QTank-v1", num_envs=2, seed=7, tensors=True, nseg=3)
     venv_m.reset()
-    am = torch.zeros(2, venv_m.nmv, dtype=torch.float32, requires_grad=True)
+    am = torch.zeros(2, venv_m.nmv, dtype=torch.float32)
     _, rm, _, _, _ = venv_m.step(am)
-    (-rm.sum()).backward()
-    assert am.grad is not None and torch.isfinite(am.grad).all() and float(am.grad.abs().sum()) > 0.0
-
-
-def test_diff_env_rollout_window_and_detach():
-    denv = DiffEnv.from_prior(4, seed=88, dims="12x5", family="standard_v2", dtype=torch.float32)
-    W = torch.zeros(denv.ncv, denv.nmv, dtype=torch.float32, requires_grad=True)
-
-    def linear_policy(obs, k):
-        return torch.tanh(obs["cv_value"] @ W)
-
-    res = denv.rollout_window(linear_policy, window=10, grad_cfg=GradConfig(mv_ste="anti_windup"))
-    assert res.losses.shape == (10, 4)
-    assert torch.isfinite(res.losses).all()
-    res.mean_loss.backward()
-    assert W.grad is not None and torch.isfinite(W.grad).all() and float(W.grad.abs().sum()) > 0.0
-
-    # Test TBPTT detach_every & next_window
-    st_det = denv.detach(res.final_state)
-    assert not st_det.v.requires_grad
-    denv2, st2, obs2 = denv.next_window(res.final_state)
-    assert set(obs2.keys()) == set(OBS_KEYS)
-    assert st2.u.shape == (4, denv.nmv)
+    assert isinstance(rm, torch.Tensor) and torch.isfinite(rm).all() and not rm.requires_grad
 
 
 def test_all_five_wrappers():
@@ -764,15 +722,13 @@ def test_all_five_wrappers():
     assert fobs2.shape == fobs.shape
 
     # 2. DirectActingWrapper (flips negative gain_sign to +1 and negates action cleanly)
-    venv = make_vec("standard_v2", num_envs=4, seed=19, grad=True)
+    venv = make_vec("standard_v2", num_envs=4, seed=19, tensors=True)
     w_da = DirectActingWrapper(venv)
     obs_da, _ = w_da.reset()
     assert bool((obs_da["gain_sign"] >= 0).all())
-    a_da = torch.full((4, venv.nmv), 0.25, requires_grad=True)
+    a_da = torch.full((4, venv.nmv), 0.25)
     obs_da2, r_da, _, _, _ = w_da.step(a_da)
-    assert bool((obs_da2["gain_sign"] >= 0).all())
-    (-r_da.sum()).backward()
-    assert a_da.grad is not None and torch.isfinite(a_da.grad).all()
+    assert bool((obs_da2["gain_sign"] >= 0).all()) and torch.isfinite(r_da).all()
 
     # 3. BlindPairingWrapper
     w_bp = BlindPairingWrapper(make("QTank-v1", units="normalized", seed=12, nseg=3))
@@ -791,11 +747,10 @@ def test_all_five_wrappers():
     obs_f, _, _, _, _ = w_flt.step(np.zeros(w_flt.nmv, dtype=np.float32))  # k=1 -> row 0 bad
     assert float(obs_f["cv_known"][0]) == 0.0
 
-    # 5. ActionSmoothWrapper (differentiable exponential + delta clamp)
-    venv2 = make_vec("standard_v2", num_envs=2, seed=21, grad=True)
+    # 5. ActionSmoothWrapper (exponential + delta clamp)
+    venv2 = make_vec("standard_v2", num_envs=2, seed=21, tensors=True)
     w_sm = ActionSmoothWrapper(venv2, alpha=0.5, max_delta=0.4)
     w_sm.reset()
-    a_sm = torch.ones(2, venv2.nmv, requires_grad=True)
+    a_sm = torch.ones(2, venv2.nmv)
     _, r_sm, _, _, _ = w_sm.step(a_sm)
-    (-r_sm.sum()).backward()
-    assert a_sm.grad is not None and torch.isfinite(a_sm.grad).all()
+    assert torch.isfinite(r_sm).all()

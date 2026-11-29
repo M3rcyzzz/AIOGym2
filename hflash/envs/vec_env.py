@@ -1,9 +1,9 @@
-"""Batched GPU-accelerated differentiable vector environment (`VecEnv` & `make_vec`) with `detach_graph(mask)`.
+"""Batched GPU-accelerated vector environment (`VecEnv` & `make_vec`) under pure `torch.no_grad()`.
 
 Supports:
   - Semantic `Obs` dict (`obs_mode='dict'`) or clean dead-slot-free flat tensor (`obs_mode='flat'`)
-  - Both `grad=False` (NumPy or detached PyTorch tensors) and `grad=True` (end-to-end differentiable PyTorch tensors)
-  - Per-episode or full-batch truncated-BPTT graph cutting via `env.detach_graph(mask=None)`
+  - Both NumPy arrays (`tensors=False`) and zero-copy GPU/CPU PyTorch tensors (`tensors=True`)
+  - Privileged ground-truth `physics_state()` for asymmetric RL critics
   - Seamless multi-window stays via `env.resume_next_window()`
   - Works cleanly with or without `gymnasium` installed.
 """
@@ -15,8 +15,8 @@ import numpy as np
 import torch
 
 from hflash.core.physics_state import PhysicsState, extract_physics_state
-from hflash.core.step import detach_state, observe, reset as core_reset, resume as core_resume, step as core_step
-from hflash.core.types import HORIZON, NSEG, GradConfig, ProcessBatch, SimState
+from hflash.core.step import observe, reset as core_reset, resume as core_resume, step as core_step
+from hflash.core.types import HORIZON, NSEG, ProcessBatch, SimState
 from hflash.envs._spaces import Box, VectorEnvBase, make_obs_dict_space
 from hflash.envs.single_env import resolve_env_id
 from hflash.envs.wrappers import flat_obs_dim, flatten_obs
@@ -26,7 +26,7 @@ from hflash.protocol.obs import PublicSpec
 
 
 class VecEnv(VectorEnvBase):
-    """Batched differentiable process control VectorEnv with native TBPTT `detach_graph(mask)`."""
+    """Batched GPU-accelerated process control VectorEnv (`torch.no_grad()`)."""
 
     def __init__(
         self,
@@ -36,8 +36,7 @@ class VecEnv(VectorEnvBase):
         seed: int = 0,
         device: Union[str, torch.device] = "cpu",
         dtype: torch.dtype = torch.float32,
-        grad: bool = False,
-        tensors: Optional[bool] = None,
+        tensors: bool = False,
         obs_mode: Literal["dict", "flat"] = "dict",
         reward_mode: Literal["huber", "cost", "outside"] = "huber",
         units: Literal["normalized", "physical"] = "normalized",
@@ -47,7 +46,7 @@ class VecEnv(VectorEnvBase):
         unpaired: bool = False,
         permute_slots: bool = True,
         include_contrib: bool = True,
-        grad_cfg: GradConfig = GradConfig(),
+        guard_mode: Literal["adaptive", "static_guarded", "fixed"] = "adaptive",
         calm: bool = False,
         autoreset: bool = False,
         **builder_kwargs: Any,
@@ -64,8 +63,7 @@ class VecEnv(VectorEnvBase):
         self.seed = int(seed)
         self.device = torch.device(device)
         self.dtype = dtype
-        self.grad = bool(grad)
-        self.as_torch = True if (tensors is None and self.grad) else bool(tensors)
+        self.as_torch = bool(tensors)
         self.obs_mode = obs_mode
         self.reward_mode = reward_mode
         self.units: Literal["normalized", "physical"] = units
@@ -75,7 +73,7 @@ class VecEnv(VectorEnvBase):
         self.unpaired = bool(unpaired)
         self.permute_slots = bool(permute_slots)
         self.include_contrib = bool(include_contrib)
-        self.grad_cfg = grad_cfg
+        self.guard_mode: Literal["adaptive", "static_guarded", "fixed"] = guard_mode
         self.calm = bool(calm)
         self.autoreset = bool(autoreset)
         self.builder_kwargs = dict(builder_kwargs)
@@ -142,7 +140,7 @@ class VecEnv(VectorEnvBase):
 
     def _out(self, x: torch.Tensor) -> Any:
         if self.as_torch:
-            return x if self.grad else x.detach()
+            return x.detach()
         return x.detach().cpu().numpy()
 
     def _format_obs(self, k_obs: int) -> Any:
@@ -152,13 +150,8 @@ class VecEnv(VectorEnvBase):
             flat, _ = flatten_obs(obs_t, batched=True)
             return self._out(flat)
         if self.as_torch:
-            return obs_t if self.grad else {k_: v_.detach() for k_, v_ in obs_t.items()}
+            return {k_: v_.detach() for k_, v_ in obs_t.items()}
         return {k_: v_.detach().cpu().numpy() for k_, v_ in obs_t.items()}
-
-    def detach_graph(self, mask: Optional[torch.Tensor] = None) -> None:
-        """Cut autograd history across the full batch (`mask=None`) or selected episodes (`mask: (B,) bool`)."""
-        if self.state is not None:
-            self.state = detach_state(self.state, mask=mask)
 
     def physics_state(self) -> PhysicsState:
         if self.batch is None or self.state is None:
@@ -212,12 +205,10 @@ class VecEnv(VectorEnvBase):
             return obs, self._out(z), self._out(zf), self._out(zf), info
 
         a = actions if isinstance(actions, torch.Tensor) else torch.as_tensor(np.asarray(actions))
-        a = a.to(device=self.batch.device, dtype=self.batch.dtype)
-        if not self.grad:
-            a = a.detach()
+        a = a.to(device=self.batch.device, dtype=self.batch.dtype).detach()
 
-        with torch.set_grad_enabled(self.grad):
-            st_next, out = core_step(self.batch, self.state, a, self.k, grad_cfg=self.grad_cfg, calm=self.calm)
+        with torch.no_grad():
+            st_next, out = core_step(self.batch, self.state, a, self.k, guard_mode=self.guard_mode, calm=self.calm)
             if self.reward_mode == "huber":
                 rew = -out.loss
             elif self.reward_mode == "cost":
@@ -226,7 +217,7 @@ class VecEnv(VectorEnvBase):
                 rew = -out.outside.sum(dim=-1).to(self.batch.dtype)
 
         scored = self.k >= self.batch.k_first
-        self.state = st_next if self.grad else detach_state(st_next)
+        self.state = st_next
         self.k += 1
         terminated = out.fail | out.trip
         truncated = torch.full((self.num_envs,), self.k >= self.horizon, dtype=torch.bool, device=self.batch.device)
@@ -234,8 +225,8 @@ class VecEnv(VectorEnvBase):
         info = dict(
             k=self.k,
             scored=self._out(scored),
-            loss=self._out(out.loss.detach()),
-            cost=self._out(out.cost.detach()),
+            loss=self._out(out.loss),
+            cost=self._out(out.cost),
             fail=self._out(out.fail),
             trip=self._out(out.trip),
             outside=self._out(out.outside),
@@ -250,18 +241,18 @@ def make_vec(
     num_envs: int = 16,
     seed: int = 0,
     device: Union[str, torch.device] = "cpu",
-    grad: bool = False,
+    tensors: bool = False,
     obs_mode: Literal["dict", "flat"] = "dict",
     reward_mode: Literal["huber", "cost", "outside"] = "huber",
     **kwargs: Any,
 ) -> VecEnv:
-    """Create a batched GPU-accelerated differentiable `VecEnv`."""
+    """Create a batched GPU-accelerated `VecEnv` (`torch.no_grad()`)."""
     return VecEnv(
         env_id,
         num_envs=num_envs,
         seed=seed,
         device=device,
-        grad=grad,
+        tensors=tensors,
         obs_mode=obs_mode,
         reward_mode=reward_mode,
         **kwargs,

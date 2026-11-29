@@ -1,4 +1,4 @@
-"""Core data structures for hflash: GradConfig, FaultSpec, SimState, ProcessBatch, StepOut.
+"""Core data structures for hflash: FaultSpec, SimState, ProcessBatch, StepOut.
 
 Zero teacher overhead by default (`Fr` and DMC matrices are never stored on `ProcessBatch`).
 All tensors support native `.to(device, dtype)`, `.pin_memory()`, `.clone()`, `.freeze_at(k)`,
@@ -51,22 +51,6 @@ def _pin_tensor(v: Any) -> Any:
     if isinstance(v, torch.Tensor) and v.device.type == "cpu" and _has_pin_accelerator():
         return v.pin_memory()
     return v
-
-
-@dataclass(frozen=True)
-class GradConfig:
-    """Differentiable stepping controls for linear and mechanistic physics."""
-
-    mv_ste: Literal["none", "symmetric", "anti_windup"] = "anti_windup"
-    stop_ste: bool = True
-    exact_jac_grad: bool = False
-    guard_mode: Literal["adaptive", "static_guarded", "fixed"] = "adaptive"
-
-    def __post_init__(self) -> None:
-        if self.mv_ste not in ("none", "symmetric", "anti_windup"):
-            raise ValueError(f"mv_ste must be 'none', 'symmetric', or 'anti_windup', got {self.mv_ste!r}")
-        if self.guard_mode not in ("adaptive", "static_guarded", "fixed"):
-            raise ValueError(f"guard_mode must be 'adaptive', 'static_guarded', or 'fixed', got {self.guard_mode!r}")
 
 
 @dataclass
@@ -215,7 +199,7 @@ class FaultSpec:
 
 @dataclass
 class SimState:
-    """Complete differentiable simulation state for a batch of B episodes."""
+    """Complete simulation state for a batch of B episodes."""
 
     u: torch.Tensor
     prev_u: torch.Tensor
@@ -263,21 +247,6 @@ class SimState:
     def to(self, device: Union[str, torch.device, None] = None, dtype: Optional[torch.dtype] = None) -> "SimState":
         dev = torch.device(device) if device is not None else None
         return SimState(**{f.name: _move_tensor(getattr(self, f.name), dev, dtype) for f in fields(self)})
-
-    def detach(self, mask: Optional[torch.Tensor] = None) -> "SimState":
-        """Detach all state tensors (mask=None) or only masked episodes (`mask`: (B,) bool)."""
-        if mask is None:
-            return SimState(**{f.name: getattr(self, f.name).detach() for f in fields(self)})
-        m = mask.bool()
-        out = {}
-        for f in fields(self):
-            v = getattr(self, f.name)
-            if v.is_floating_point():
-                mv = m.to(v.device).view(-1, *([1] * (v.ndim - 1)))
-                out[f.name] = torch.where(mv, v.detach(), v)
-            else:
-                out[f.name] = v
-        return SimState(**out)
 
     def replace(self, **kwargs: Any) -> "SimState":
         return replace(self, **kwargs)
@@ -642,7 +611,7 @@ class ProcessBatch:
 
 @dataclass
 class StepOut:
-    """Outputs of a single differentiable environment decision step."""
+    """Outputs of a single environment decision step."""
 
     loss: torch.Tensor       # (B,) Huber training loss (capped at L_FAIL on fail)
     outside: torch.Tensor    # (B, ncv) bool — outside tracking band or zone limit

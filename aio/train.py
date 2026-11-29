@@ -950,14 +950,14 @@ def window(net, critic, lane, a, w, gen, usual=None, later=0, rel_probe=None):
     prog = lane.prog
     is_hf = bool(getattr(lane, 'is_hflash', False))
     if is_hf:
-        import hflash as _HF
-        from aio.hflash_adapter import hflash_rel_labels as _hf_rel_labels, physics_state_to_priv_features as _hf_priv
-        hf_gcfg = _HF.GradConfig(mv_ste=getattr(a, 'hflash_mv_ste', 'anti_windup'), stop_ste=True)
-        hf_scale = float(getattr(a, 'hflash_loss_scale', 1.0))
+        raise RuntimeError(
+            "Differentiable `--sim hflash` BPTT in `aio.train` has been retired: `hflash` is now a pure "
+            "`torch.no_grad()` simulator. Use `python -m aio.nodiff_train` for zero-diff black-box Hflash training."
+        )
     n, dev, c, nmv = prog.n, prog.device, prog.c, prog.nmv
     k0 = lane.k
     H = min(a.window, HORIZON-k0)
-    st = _HF.detach_state(lane.st) if is_hf else C.detach(lane.st)
+    st = C.detach(lane.st)
     ha, hc, hs, prev, pm = lane.ha.detach(), lane.hc.detach(), lane.hs, lane.prev.detach(), lane.pm.detach()
     hor = a.window >> lane.level if a.guard == 'cut' and not later else None    # (n,) decisions between two cuts of an episode's graph
     hor_set = set(hor.tolist()) if hor is not None else None                    # hoisted once per window: zero per-step GPU->CPU syncs
@@ -1052,7 +1052,7 @@ def window(net, critic, lane, a, w, gen, usual=None, later=0, rel_probe=None):
                     tot = tot+torch.where(cut, acc, zero)
                 acc, disc = torch.where(cut, zero, acc), torch.where(cut, torch.ones_like(disc), disc)
                 hc = cut_rows(hc[0], cut)[None]
-                st = _HF.detach_state(st, mask=cut) if is_hf else {q: cut_rows(x, cut) for q, x in st.items()}
+                st = {q: cut_rows(x, cut) for q, x in st.items()}
                 pm = cut_rows(pm, cut)
             st_fail = (st.fail | st.tripped) if is_hf else st['fail']
             m = mask*(~st_fail).float()[:, None]
@@ -1125,7 +1125,7 @@ def window(net, critic, lane, a, w, gen, usual=None, later=0, rel_probe=None):
             if led is not False:
                 act = torch.where(led, took.detach()*s, act)
             if is_hf:
-                st, out = _HF.step(prog, st, act.to(prog.dtype), k, grad_cfg=hf_gcfg)
+                st, out = _HF.step(prog, st, act.to(prog.dtype), k)
                 cost = out.loss.float()*hf_scale
                 outside_step = out.outside
             else:
@@ -1230,7 +1230,7 @@ def window(net, critic, lane, a, w, gen, usual=None, later=0, rel_probe=None):
     if keep:
         loss = loss+a.law_coef*sum(x for x in l_law.values() if torch.is_tensor(x))/H
         log.update({q: _scalar(x)/H for q, x in l_law.items() if torch.is_tensor(x) or q in ('k_own', 'k_cross', 'head_lin', 'head_mech')})
-    lane.st, lane.ha, lane.hc, lane.hs, lane.prev, lane.pm, lane.k = (_HF.detach_state(st) if is_hf else C.detach(st)), ha.detach(), hc.detach(), hs, prev.detach(), pm.detach(), k1
+    lane.st, lane.ha, lane.hc, lane.hs, lane.prev, lane.pm, lane.k = C.detach(st), ha.detach(), hc.detach(), hs, prev.detach(), pm.detach(), k1
     return loss, rec, guard, log
 
 
@@ -2593,7 +2593,6 @@ def advance(net, critic, lane, steps, gen, noise, drive_noise=0.):
     is_hf = bool(getattr(lane, 'is_hflash', False))
     if is_hf:
         import hflash as _HF
-        hf_gcfg = _HF.GradConfig(mv_ste='none', stop_ste=False)
     adv_tag = (lane.tag, lane.age, 'adv', lane.k)
     k_first = prog.k_first.to(prog.device).long()
     for k in range(lane.k, min(lane.k+steps, HORIZON)):
@@ -2607,7 +2606,7 @@ def advance(net, critic, lane, steps, gen, noise, drive_noise=0.):
         if not getattr(critic, 'privileged', False):
             _, lane.hc = critic.steps(obs[:, None], lane.prev[:, None], u[:, None], lane.hc, (true, lane.cknown), F)
         if is_hf:
-            lane.st, out = _HF.step(prog, lane.st, (u*s).to(prog.dtype), k, grad_cfg=hf_gcfg)
+            lane.st, out = _HF.step(prog, lane.st, (u*s).to(prog.dtype), k)
             lane.score += out.outside.sum(-1)*(k >= k_first)
         else:
             lane.st, out = C.step(prog, lane.st, (u*s).to(prog.dtype), k)
@@ -3642,11 +3641,11 @@ def main():
     ap.add_argument('--diloco-timeout', type=float, default=180., help='HTTP timeout in seconds for --diloco-hub /sync requests')
     ap.add_argument('--quiet-hours', default='', help='local quiet window (HH:MM-HH:MM, e.g. 00:00-10:30 for guomao) during which training pauses at 0%% GPU and resumes automatically')
     ap.add_argument('--quiet-tz', default='Asia/Shanghai', help='IANA timezone for --quiet-hours (default: Asia/Shanghai)')
-    ap.add_argument('--sim', choices=('sim', 'hflash'), default='sim', help='differentiable simulator backend (sim: legacy aio.sim, hflash: standalone anti-greenhouse hflash Gym)')
-    ap.add_argument('--hflash-mixture', default='full_curriculum', help='with --sim hflash: hflash.MIXTURES preset or single hflash.FAMILIES name (default: full_curriculum)')
-    ap.add_argument('--hflash-mv-ste', choices=('anti_windup', 'symmetric', 'none'), default='anti_windup', help='with --sim hflash: GradConfig.mv_ste mode (default: anti_windup)')
-    ap.add_argument('--hflash-loss-scale', type=float, default=0.05, help='with --sim hflash: scalar multiplier on hflash Huber step loss to match floor/smooth scale (default: 0.05)')
-    ap.add_argument('--hflash-no-permute', action='store_true', help='with --sim hflash: disable public CV/MV slot permutation (default: permuted)')
+    ap.add_argument('--sim', choices=('sim', 'hflash'), default='sim', help='simulator backend (sim: legacy aio.sim; --sim hflash BPTT is retired in favor of python -m aio.nodiff_train)')
+    ap.add_argument('--hflash-mixture', default='full_curriculum', help='retired legacy flag (use python -m aio.nodiff_train)')
+    ap.add_argument('--hflash-mv-ste', choices=('anti_windup', 'symmetric', 'none'), default='none', help='retired legacy flag (use python -m aio.nodiff_train)')
+    ap.add_argument('--hflash-loss-scale', type=float, default=0.05, help='retired legacy flag (use python -m aio.nodiff_train)')
+    ap.add_argument('--hflash-no-permute', action='store_true', help='retired legacy flag (use python -m aio.nodiff_train)')
     ap.add_argument('--save-every', type=int, default=0, help='every row whose number is a multiple of this keeps its checkpoint as rowN.pt beside last.pt, '
                     'and so does the row the run ends on (0: last.pt and best.pt alone; decoupled from --eval-every)')
     ap.add_argument('--keep-saves', type=int, default=0, help='with --save-every: keep at most this many newest rowN.pt snapshots (0: keep all; never deletes last.pt or best.pt)')

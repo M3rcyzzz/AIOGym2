@@ -32,8 +32,7 @@ Slot permutation & unpaired masking:
   - `apply_permutation(obs, row_perm, mv_perm)` reorders CV and MV axes and
     jointly permutes `pairing` along `(-2, -1)` and `gain_sign` along `-1`.
   - `unpermute_action(action, mv_perm)` maps a policy's action from the
-    permuted public MV order back to the plant's canonical MV order (preserving
-    autograd gradients for PyTorch tensors).
+    permuted public MV order back to the plant's canonical MV order.
   - `apply_unpaired(obs)` zeroes `pairing` and `gain_sign` for blind-pairing
     evaluation and training.
 """
@@ -335,7 +334,6 @@ def unpermute_action(action: ArrayLike, mv_perm: Optional[ArrayLike]) -> ArrayLi
     """Map an action (..., nmv) from public permuted MV order back to canonical plant MV order.
 
     Satisfies: unpermute_action(permute_action(a, p), p) == a.
-    Preserves autograd gradients when `action` is a PyTorch tensor.
     """
     if mv_perm is None:
         return action

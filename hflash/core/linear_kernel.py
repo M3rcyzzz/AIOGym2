@@ -1,24 +1,22 @@
-"""Pure-function GPU-batched differentiable physics stepping kernel for hflash.
+"""Pure-function GPU-batched forward physics stepping kernel for hflash.
 
 Key properties:
-  - Enforces `torch.amp.autocast(device_type, enabled=False)` and FP32 (or FP64) precision
-    at entry so mixed-precision training never degrades physical integrators.
-  - Supports arbitrary `(ncv, nmv)` dimensions and `DMAX` delay buffers with smooth
-    fractional dead-time linear interpolation for variable-delay throughput coupling.
+  - Always executes under `torch.no_grad()` and enforces FP32 (or FP64) precision with
+    `torch.amp.autocast(..., enabled=False)` so mixed-precision contexts never degrade physics.
+  - Supports arbitrary `(ncv, nmv)` dimensions and `DMAX` delay buffers with fractional
+    dead-time linear interpolation for variable-delay throughput coupling.
   - Zero-singularity regularized valve flow curve `valve_flow(u, gam, mvm, eps_u=0.025)` +
     low-opening seat stiction amplification `c_seat`.
   - Four smooth output nonlinearity families (`curve_kind` in {0: monotone, 1: asymmetric_exp,
     2: gain_reversal, 3: ph_sigmoid}), defaulting to classic monotone Wiener at zero overhead.
   - Multi-harmonic periodic + smooth periodic pulse disturbance channels.
   - Integrable zone CVs (`zon > 0` and `integ > 0`, compatible with `STOCK` conservation chains).
-  - One-way anti-windup STE (`mv_ste='anti_windup'`): blocks saturation windup gradients while
-    immediately passing inward recovery gradients.
   - Pure `torch.where` declarative concurrent `FaultSpec` execution across all 6 fault kinds.
 """
 from __future__ import annotations
 
 import math
-from typing import Optional
+from typing import Literal, Optional
 
 import torch
 
@@ -31,7 +29,6 @@ from hflash.core.types import (
     FAULT_STICK,
     L_FAIL,
     FaultSpec,
-    GradConfig,
     ProcessBatch,
     SimState,
     StepOut,
@@ -52,38 +49,6 @@ def huber(x: torch.Tensor, d: float | torch.Tensor = HUBER) -> torch.Tensor:
     """Quadratic up to `d`, linear beyond `d` (exact quadratic cost inside `d`)."""
     ax = x.abs()
     return torch.where(ax <= d, x * x, 2.0 * d * ax - d * d)
-
-
-# ---------------------------------------------------------------- one-way anti-windup STE
-class _AntiWindupClampFn(torch.autograd.Function):
-    """Forward returns `clamped`; backward passes gradient only if not pushing deeper into a stop.
-
-    When minimizing a loss L (descent moves in -grad_out):
-      - Saturated HIGH (raw > clamped): allow grad_out > 0 (pulls raw DOWN), block grad_out < 0.
-      - Saturated LOW  (raw < clamped): allow grad_out < 0 (pulls raw UP),   block grad_out > 0.
-      - Interior       (raw == clamped): pass grad_out unchanged.
-    """
-
-    @staticmethod
-    def forward(ctx, raw: torch.Tensor, clamped: torch.Tensor) -> torch.Tensor:
-        sat_hi = raw > clamped
-        sat_lo = raw < clamped
-        ctx.save_for_backward(sat_hi, sat_lo)
-        return clamped
-
-    @staticmethod
-    def backward(ctx, grad_out: torch.Tensor):
-        sat_hi, sat_lo = ctx.saved_tensors
-        g_raw = torch.where(
-            sat_hi,
-            grad_out.clamp_min(0.0),
-            torch.where(sat_lo, grad_out.clamp_max(0.0), grad_out),
-        )
-        return g_raw, None
-
-
-def anti_windup_clamp(raw: torch.Tensor, clamped: torch.Tensor) -> torch.Tensor:
-    return _AntiWindupClampFn.apply(raw, clamped)
 
 
 # ---------------------------------------------------------------- valve flow curve
@@ -338,13 +303,14 @@ def _eval_periodic_disturbance(c: dict[str, torch.Tensor], k: int, base: torch.T
     return out
 
 
+@torch.no_grad()
 def _advance_mech_groups(
     batch: ProcessBatch,
     st: SimState,
     buf: torch.Tensor,
     seg: torch.Tensor,
     k: int,
-    grad_cfg: GradConfig,
+    guard_mode: Literal["adaptive", "static_guarded", "fixed"] = "adaptive",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     ncv = batch.ncv
     n, mx = batch.n, st.mx
@@ -362,19 +328,18 @@ def _advance_mech_groups(
             mx[i, : m.nx],
             win,
             pb,
-            guard_mode=grad_cfg.guard_mode,
-            exact_jac_grad=grad_cfg.exact_jac_grad,
+            guard_mode=guard_mode,
         )
         yb = m.y(x, win, pb)
         if m.trips:
-            with torch.no_grad():
-                trip = trip.index_put((i,), m.tripped(yb))
+            trip = trip.index_put((i,), m.tripped(yb))
         vb = (yb - g.rlo) / g.rspan
         vm = vm.index_put((i[:, None].expand_as(g.orow), g.orow), vb)
         mx = mx.index_copy(0, i, torch.nn.functional.pad(x, (0, mx.shape[1] - m.nx)))
     return vm[:, :ncv], mx, trip
 
 
+@torch.no_grad()
 def step_linear(
     batch: ProcessBatch,
     st: SimState,
@@ -383,9 +348,9 @@ def step_linear(
     *,
     z_norm: torch.Tensor,
     u_uni: torch.Tensor,
-    grad_cfg: GradConfig = GradConfig(),
+    guard_mode: Literal["adaptive", "static_guarded", "fixed"] = "adaptive",
 ) -> tuple[SimState, StepOut]:
-    """Advance one decision step in FP32/FP64 with autocast disabled."""
+    """Advance one decision step in FP32/FP64 under `torch.no_grad()` with autocast disabled."""
     dev_type = action.device.type if action.device.type in ("cuda", "cpu", "mps", "xpu") else "cpu"
     with torch.amp.autocast(device_type=dev_type, enabled=False):
         phys_dtype = st.u.dtype if st.u.dtype in (torch.float32, torch.float64) else torch.float32
@@ -398,7 +363,7 @@ def step_linear(
         seg = batch.seg_at(k)
         P, t = batch.params(seg, k), batch.task(seg, k)
 
-        # Immediate NaN/Inf action guard (does not poison other episodes or autograd)
+        # Immediate NaN/Inf action guard (does not poison other episodes)
         bad_action = ~torch.isfinite(a).all(dim=-1)
         a_safe = torch.where(torch.isfinite(a), a, torch.zeros_like(a))
 
@@ -453,28 +418,14 @@ def step_linear(
         sl_eff = sl_nom * slew_mult
         uc = u0 + a_safe * sl_eff * mvm
         ut = torch.minimum(torch.maximum(uc, t["ulo"]), t["uhi"])
-        u_clamped = u0 + torch.minimum(torch.maximum(ut - u0, -sl_eff), sl_eff) * mvm
-        if grad_cfg.mv_ste == "symmetric":
-            u = uc + (u_clamped - uc).detach()
-        elif grad_cfg.mv_ste == "anti_windup":
-            u = anti_windup_clamp(uc, u_clamped)
-        else:
-            u = u_clamped
+        u = u0 + torch.minimum(torch.maximum(ut - u0, -sl_eff), sl_eff) * mvm
 
         ua = c["aa"] * st.ua + (1.0 - c["aa"]) * u
         dl = ua - st.xv
         fs_eff = P["fs"]
         if "c_seat" in c:
             fs_eff = fs_eff * (1.0 + c["c_seat"] * torch.exp(-st.xv.clamp_min(0.0) / 0.12))
-        xv_unclamped = torch.where(dl.abs() > fs_eff, ua - torch.sign(dl) * P["fd"], st.xv)
-        xv_clamped = xv_unclamped.clamp(0.0, 1.0)
-        if grad_cfg.mv_ste == "symmetric":
-            xv = ua + (xv_clamped - ua).detach()
-        elif grad_cfg.mv_ste == "anti_windup":
-            xv_thru = ua + (xv_unclamped - ua).detach()
-            xv = anti_windup_clamp(xv_thru, xv_clamped)
-        else:
-            xv = xv_clamped
+        xv = torch.where(dl.abs() > fs_eff, ua - torch.sign(dl) * P["fd"], st.xv).clamp(0.0, 1.0)
         xv = torch.where(stick_mv, st.xv, xv)
         ue = valve_flow(xv, P["gam"], c.get("mvf", mvm))
 
@@ -525,19 +476,14 @@ def step_linear(
         fl = torch.where(c["nlag"] == 0, fast, torch.where(c["nlag"] == 1, l1, l2))
 
         v0 = st.v
-        vr = v0 + (fl + c["lam"] * (v0 - c["vc"])) / c["tint"]
-        vs_clamped = vr.clamp(*LEV_STOP)
-        if grad_cfg.stop_ste:
-            vs = anti_windup_clamp(vr, vs_clamped) if grad_cfg.mv_ste == "anti_windup" else (vr + (vs_clamped - vr).detach())
-        else:
-            vs = vs_clamped
+        vs = (v0 + (fl + c["lam"] * (v0 - c["vc"])) / c["tint"]).clamp(*LEV_STOP)
         # Applies cleanly to BOTH tracked integrating rows and integrable zone CVs (`zon > 0` & `integ > 0`)
         v = torch.where(c["integ"] > 0, vs, fl)
 
         mx = st.mx
         trip = torch.zeros(n, dtype=torch.bool, device=batch.device)
         if batch.mech_groups:
-            vm, mx, trip = _advance_mech_groups(batch, st, buf, seg, k, grad_cfg)
+            vm, mx, trip = _advance_mech_groups(batch, st, buf, seg, k, guard_mode=guard_mode)
             mr = c["mrow"] > 0
             v = torch.where(mr, vm, v)
             fl = torch.where(mr, torch.where(c["integ"] > 0, (vm - v0) * c["tint"], vm), fl)
@@ -561,7 +507,7 @@ def step_linear(
         cn = c["cn_a"] * st.cn + c["cn_s"] * zc
         ym = ys + c["nw"] * zw + cn
         q = c["quant"]
-        ym = torch.where(q > 0, ym + (torch.round(ym / q.clamp_min(1e-9)) * q - ym).detach(), ym)
+        ym = torch.where(q > 0, torch.round(ym / q.clamp_min(1e-9)) * q, ym)
         an_T = c["an_T"]
         an = an_T > 0
         tick = an & (torch.remainder(k + 1 + c["an_ph"], an_T.clamp_min(1.0)) == 0)

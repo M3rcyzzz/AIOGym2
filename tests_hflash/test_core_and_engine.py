@@ -1,4 +1,4 @@
-"""Comprehensive tests for hflash protocol, engine, core differentiable kernel, and 30-plant suites."""
+"""Comprehensive tests for hflash protocol, engine, core forward kernel, and 30-plant suites."""
 from __future__ import annotations
 
 import ast
@@ -27,12 +27,10 @@ from hflash.core import (
     FAULT_STICK,
     L_FAIL,
     FaultSpec,
-    GradConfig,
     MechGroupRuntime,
     ProcessBatch,
     Rng,
     apply_output_curve,
-    detach_state,
     extract_physics_state,
     observe,
     output_curve_deriv,
@@ -446,7 +444,7 @@ def test_obs_normalized_physical_unpaired_and_permutation():
     assert np.all(obs_unp["pairing"] == 0.0)
     assert np.all(obs_unp["gain_sign"] == 0.0)
 
-    # Batched torch permutation + differentiable unpermute_action
+    # Batched torch permutation + unpermute_action roundtrip
     rperm = torch.tensor([[2, 0, 1], [1, 2, 0]])
     mperm = torch.tensor([[1, 0], [0, 1]])
     a_orig = torch.tensor([[0.3, -0.6], [0.1, 0.8]], requires_grad=True)
@@ -497,7 +495,7 @@ def test_cascade_tiers_with_semantic_obs():
 
 
 # ==============================================================================
-# 3. Engine: expr tanh/softplus, div cross-zero fix, gradcheck (ODE+DAE), guard modes
+# 3. Engine: expr tanh/softplus, div cross-zero fix, symbolic linearise (ODE+DAE), guard modes
 # ==============================================================================
 def test_expr_tanh_and_softplus_symbolic_diff():
     P = Plant("smooth_test", dt=1.0)
@@ -543,38 +541,41 @@ def test_engine_div_cross_zero_preserves_sign():
 
 
 @pytest.mark.parametrize("plant_name", ["qtank", "vdv", "ph"])
-def test_engine_exact_jac_grad_passes_gradcheck(plant_name: str):
-    """Verify exact PyTorch autograd via torch.autograd.gradcheck on ODE (qtank, vdv) and DAE (ph)."""
+def test_engine_symbolic_linearise_and_no_grad_advance(plant_name: str):
+    """Verify exact analytical symbolic Jacobians (A, B, C, D) against central finite differences
+    on ODE (qtank, vdv) and DAE (ph), and confirm Mech.advance executes strictly under no_grad."""
     P = CORE_PLANTS[plant_name]()
-    M = Mech([P], n=1, dtype=torch.float64, exact_jac_grad=True)
+    M = Mech([P], n=1, dtype=torch.float64)
     x0, w0, p0 = P.nominal()
     xs, _, ok = M.steady(w0, p0)
     assert bool(ok.all())
-    # Perturb slightly away from steady point so derivatives are rich and strictly inside state clamps
     w_in = (w0 + 0.02 * (M.whi - M.wlo) * (torch.arange(M.nw, dtype=torch.float64)[None] % 2 == 0).double()).clone()
-    w_in = torch.minimum(torch.maximum(w_in, M.wlo + 1e-3), M.whi - 1e-3).requires_grad_(True)
-    p_in = p0.clone().requires_grad_(True)
+    w_in = torch.minimum(torch.maximum(w_in, M.wlo + 1e-3), M.whi - 1e-3)
 
-    # For DAE (ph), pass differential states as gradcheck inputs and reconstruct algebraic initial guess
-    if M.alg:
-        diff_mask = M.mass[0] > 0
-        xd_in = xs[:, diff_mask].clone().requires_grad_(True)
+    f_val, y_val, A, B, C, D = M.linearise(xs, w_in, p0)
+    assert all(torch.isfinite(t).all() for t in (f_val, y_val, A, B, C, D))
 
-        def fn(xd, w, p):
-            x_full = xs.detach().clone()
-            x_full = x_full.scatter(1, diff_mask.nonzero().flatten()[None], xd)
-            x1 = M.advance(x_full, w, p, substeps=2, refresh=True, guard_mode="fixed", exact_jac_grad=True)
-            return M.y(x1, w, p)
+    eps = 1e-6
+    for j in range(M.nx):
+        dx = torch.zeros_like(xs)
+        dx[0, j] = eps
+        fd_f = (M.f(xs + dx, w_in, p0) - M.f(xs - dx, w_in, p0)) / (2.0 * eps)
+        fd_y = (M.y(xs + dx, w_in, p0) - M.y(xs - dx, w_in, p0)) / (2.0 * eps)
+        assert torch.allclose(A[:, :, j], fd_f, atol=1e-4, rtol=1e-3)
+        assert torch.allclose(C[:, :, j], fd_y, atol=1e-4, rtol=1e-3)
+    for j in range(M.nw):
+        dw = torch.zeros_like(w_in)
+        dw[0, j] = eps
+        fd_f = (M.f(xs, w_in + dw, p0) - M.f(xs, w_in - dw, p0)) / (2.0 * eps)
+        fd_y = (M.y(xs, w_in + dw, p0) - M.y(xs, w_in - dw, p0)) / (2.0 * eps)
+        assert torch.allclose(B[:, :, j], fd_f, atol=1e-4, rtol=1e-3)
+        assert torch.allclose(D[:, :, j], fd_y, atol=1e-4, rtol=1e-3)
 
-        assert torch.autograd.gradcheck(fn, (xd_in, w_in, p_in), eps=1e-6, atol=1e-4, rtol=1e-3)
-    else:
-        x_in = xs.clone().requires_grad_(True)
-
-        def fn(x, w, p):
-            x1 = M.advance(x, w, p, substeps=2, refresh=True, guard_mode="fixed", exact_jac_grad=True)
-            return M.y(x1, w, p)
-
-        assert torch.autograd.gradcheck(fn, (x_in, w_in, p_in), eps=1e-6, atol=1e-4, rtol=1e-3)
+    # Pure no_grad guarantee even when caller passes requires_grad=True tensors
+    x_live = xs.clone().requires_grad_(True)
+    w_live = w_in.clone().requires_grad_(True)
+    x1 = M.advance(x_live, w_live, p0, substeps=2, refresh=True, guard_mode="fixed")
+    assert torch.isfinite(x1).all() and not x1.requires_grad
 
 
 def test_engine_static_guarded_zero_sync_and_accuracy(monkeypatch):
@@ -627,8 +628,8 @@ def test_engine_static_guarded_zero_sync_and_accuracy(monkeypatch):
 
 
 # ==============================================================================
-# 4. Core: Stateless PRNG, linear_kernel gradcheck, anti_windup STE, autocast,
-#          PhysicsState, detach_state, NaN/Inf fail, FaultSpec all 6 kinds
+# 4. Core: Stateless PRNG, full forward physics, hard MV clamp, autocast,
+#          PhysicsState, NaN/Inf fail, FaultSpec all 6 kinds
 # ==============================================================================
 def test_stateless_prng_determinism_and_counterfactual_step_pure():
     z1 = randn_stateless(42, 7, (8, 16), dtype=torch.float64)
@@ -666,8 +667,8 @@ def test_stateless_prng_determinism_and_counterfactual_step_pure():
     assert not torch.equal(s1a.u, s2.u)
 
 
-def test_linear_kernel_gradcheck_full_physics():
-    """Verify exact double-precision gradcheck across all 4 output curves, fractional delay,
+def test_linear_kernel_full_physics_and_curves():
+    """Verify full forward physics across all 4 output curves, fractional delay,
     regularized valve flow, integrable zone CV, periodic/pulse disturbances, per-seg bias, and tgt_ramp."""
     batch = make_test_batch(
         n=2,
@@ -690,9 +691,7 @@ def test_linear_kernel_gradcheck_full_physics():
         fd_val=0.0,
         u0_val=0.35,
     )
-    st0 = reset(batch, calm=True)
-    gcfg = GradConfig(mv_ste="none", stop_ste=False)
-
+    st = reset(batch, calm=True)
     a_seq = torch.tensor(
         [
             [[0.2, -0.15], [-0.1, 0.25]],
@@ -702,18 +701,11 @@ def test_linear_kernel_gradcheck_full_physics():
         dtype=torch.float64,
         requires_grad=True,
     )
+    for k in range(3):
+        st, out = step(batch, st, a_seq[k], k=k, calm=True)
+        assert torch.isfinite(out.loss).all() and not out.loss.requires_grad and not st.u.requires_grad
 
-    def rollout_loss(actions):
-        st = st0
-        tot = torch.zeros(batch.n, dtype=torch.float64)
-        for k in range(3):
-            st, out = step(batch, st, actions[k], k=k, grad_cfg=gcfg, calm=True)
-            tot = tot + out.loss
-        return tot.sum()
-
-    assert torch.autograd.gradcheck(rollout_loss, (a_seq,), eps=1e-6, atol=1e-4, rtol=1e-3)
-
-    # Also check closed-form inverses and derivatives of valve_flow and all 4 output curves
+    # Closed-form inverses and derivatives of valve_flow and all 4 output curves
     u_pts = torch.linspace(0.0, 1.0, 9, dtype=torch.float64)
     for g in (0.5, 1.0, 2.2):
         gam = torch.full_like(u_pts, g)
@@ -736,51 +728,26 @@ def test_linear_kernel_gradcheck_full_physics():
     assert float(hp_lo) < 0.0 and float(hp_hi) > 0.0
 
 
-def test_anti_windup_ste_blocks_windup_and_allows_recovery():
-    """Verify anti_windup STE passes recovery gradients and blocks deeper-into-stop windup gradients."""
-    # Upper saturation: u0 = 0.95 = uhi, action = +0.5 pushes uc = 1.00 > 0.95 -> clamped to 0.95
+def test_hard_mv_limits_and_no_grad_contract():
+    """Verify MV bounds clamp cleanly and step() produces pure no_grad tensors."""
     batch_hi = make_test_batch(n=1, ncv=2, nmv=1, nd=0, nq=0, u0_val=0.95, ulo_val=0.05, uhi_val=0.95, slew_val=0.1)
     st_hi = reset(batch_hi, calm=True)
+    a_up = torch.tensor([[0.5]], requires_grad=True)
+    st1, out1 = step(batch_hi, st_hi, a_up, k=0, calm=True)
+    assert math.isclose(float(st1.u.item()), 0.95, abs_tol=1e-6)
+    assert not st1.u.requires_grad and not out1.loss.requires_grad
 
-    # Case 1: Loss wants u LOWER (L = +u -> dL/du = +1 > 0 -> descent pulls u DOWN off upper stop) -> MUST PASS
-    a1 = torch.tensor([[0.5]], requires_grad=True)
-    st1, _ = step(batch_hi, st_hi, a1, k=0, grad_cfg=GradConfig(mv_ste="anti_windup"), calm=True)
-    st1.u.sum().backward()
-    assert float(a1.grad) > 0.0
-
-    # Case 2: Loss wants u HIGHER (L = -u -> dL/du = -1 < 0 -> descent pushes into upper stop) -> MUST BLOCK (= 0)
-    a2 = torch.tensor([[0.5]], requires_grad=True)
-    st2, _ = step(batch_hi, st_hi, a2, k=0, grad_cfg=GradConfig(mv_ste="anti_windup"), calm=True)
-    (-st2.u).sum().backward()
-    assert float(a2.grad) == 0.0
-
-    # Contrast: symmetric STE leaks windup gradient (< 0) in Case 2
-    a2_sym = torch.tensor([[0.5]], requires_grad=True)
-    st2_sym, _ = step(batch_hi, st_hi, a2_sym, k=0, grad_cfg=GradConfig(mv_ste="symmetric"), calm=True)
-    (-st2_sym.u).sum().backward()
-    assert float(a2_sym.grad) < 0.0
-
-    # Lower saturation: u0 = 0.05 = ulo, action = -0.5 pushes uc = 0.00 < 0.05 -> clamped to 0.05
     batch_lo = make_test_batch(n=1, ncv=2, nmv=1, nd=0, nq=0, u0_val=0.05, ulo_val=0.05, uhi_val=0.95, slew_val=0.1)
     st_lo = reset(batch_lo, calm=True)
-
-    # Case 3: Loss wants u HIGHER (L = -u -> dL/du = -1 < 0 -> descent pulls u UP off lower stop) -> MUST PASS
-    a3 = torch.tensor([[-0.5]], requires_grad=True)
-    st3, _ = step(batch_lo, st_lo, a3, k=0, grad_cfg=GradConfig(mv_ste="anti_windup"), calm=True)
-    (-st3.u).sum().backward()
-    assert float(a3.grad) < 0.0
-
-    # Case 4: Loss wants u LOWER (L = +u -> dL/du = +1 > 0 -> descent pushes into lower stop) -> MUST BLOCK (= 0)
-    a4 = torch.tensor([[-0.5]], requires_grad=True)
-    st4, _ = step(batch_lo, st_lo, a4, k=0, grad_cfg=GradConfig(mv_ste="anti_windup"), calm=True)
-    st4.u.sum().backward()
-    assert float(a4.grad) == 0.0
+    st2, out2 = step(batch_lo, st_lo, torch.tensor([[-0.5]]), k=0, calm=True)
+    assert math.isclose(float(st2.u.item()), 0.05, abs_tol=1e-6)
+    assert not st2.u.requires_grad and not out2.loss.requires_grad
 
 
 def test_fp32_autocast_guard():
     batch = make_test_batch(n=2, dtype=torch.float32)
     st = reset(batch, calm=True)
-    a_fp32 = torch.tensor([[0.2, -0.3], [-0.1, 0.4]], dtype=torch.float32, requires_grad=True)
+    a_fp32 = torch.tensor([[0.2, -0.3], [-0.1, 0.4]], dtype=torch.float32)
     with torch.amp.autocast("cpu", dtype=torch.bfloat16, enabled=True):
         a_bf16 = a_fp32.to(torch.bfloat16)
         st1, out1 = step(batch, st, a_bf16, k=0, calm=True)
@@ -788,71 +755,43 @@ def test_fp32_autocast_guard():
     assert st1.v.dtype == torch.float32
     assert st1.buf.dtype == torch.float32
     assert out1.loss.dtype == torch.float32
-    assert torch.isfinite(out1.loss).all()
-    out1.loss.sum().backward()
-    assert a_fp32.grad is not None and torch.isfinite(a_fp32.grad).all()
+    assert torch.isfinite(out1.loss).all() and not out1.loss.requires_grad
 
 
 def test_nan_inf_action_sets_fail_and_lfail():
     batch = make_test_batch(n=3, nmv=2, dtype=torch.float32)
     st = reset(batch, calm=True)
-    a = torch.tensor([[float("nan"), 0.0], [float("inf"), -0.1], [0.2, -0.2]], dtype=torch.float32, requires_grad=True)
+    a = torch.tensor([[float("nan"), 0.0], [float("inf"), -0.1], [0.2, -0.2]], dtype=torch.float32)
     st1, out = step(batch, st, a, k=0, calm=True)
     assert out.fail.tolist() == [True, True, False]
     assert st1.fail.tolist() == [True, True, False]
-    assert float(out.loss[0].detach()) == L_FAIL and float(out.cost[0].detach()) == L_FAIL
-    assert float(out.loss[1].detach()) == L_FAIL and float(out.cost[1].detach()) == L_FAIL
-    assert math.isfinite(float(out.loss[2].detach())) and float(out.loss[2].detach()) < L_FAIL
-    out.loss[2].backward()
-    assert torch.isfinite(a.grad[2]).all()
+    assert float(out.loss[0]) == L_FAIL and float(out.cost[0]) == L_FAIL
+    assert float(out.loss[1]) == L_FAIL and float(out.cost[1]) == L_FAIL
+    assert math.isfinite(float(out.loss[2])) and float(out.loss[2]) < L_FAIL
 
 
-def test_physics_state_gradient_through_delay_buffer_and_mech():
-    # Linear batch: gradient must flow through PhysicsState.delay_buffer back to earlier action
+def test_physics_state_delay_buffer_and_mech():
+    # Linear batch: PhysicsState exposes delay_buffer and linear_modes cleanly under no_grad
     batch = make_test_batch(n=2, dead_val=3.0, dtype=torch.float32)
     st = reset(batch, calm=True)
-    a0 = torch.tensor([[0.2, -0.1], [0.1, 0.2]], dtype=torch.float32, requires_grad=True)
+    a0 = torch.tensor([[0.2, -0.1], [0.1, 0.2]], dtype=torch.float32)
     a1 = torch.zeros(2, 2, dtype=torch.float32)
     st, _ = step(batch, st, a0, k=0, calm=True)
     st, _ = step(batch, st, a1, k=1, calm=True)
     ps = extract_physics_state(batch, st, k=2)
     assert not bool(ps.is_mech.any())
-    assert ps.delay_buffer.requires_grad
-    assert ps.linear_modes is not None and ps.linear_modes[0].requires_grad
-    # Entry at lag 1 in delay_buffer corresponds to action a0!
-    ps.delay_buffer[:, 1, :2].sum().backward()
-    assert a0.grad is not None and (a0.grad.abs() > 1e-6).all()
+    assert not ps.delay_buffer.requires_grad
+    assert ps.linear_modes is not None and all(torch.isfinite(m).all() for m in ps.linear_modes)
+    assert torch.isfinite(ps.delay_buffer).all()
 
-    # Mechanistic batch: PhysicsState exposes live differentiable mech_x
+    # Mechanistic batch: PhysicsState exposes mech_x cleanly under no_grad
     mb = make_mech_batch("qtank", n=2, dtype=torch.float64)
     mst = reset(mb, calm=True)
-    ma0 = torch.tensor([[0.25, -0.25], [-0.1, 0.2]], dtype=torch.float64, requires_grad=True)
-    mst1, _ = step(mb, mst, ma0, k=0, grad_cfg=GradConfig(mv_ste="none", guard_mode="fixed"), calm=True)
+    ma0 = torch.tensor([[0.25, -0.25], [-0.1, 0.2]], dtype=torch.float64)
+    mst1, _ = step(mb, mst, ma0, k=0, guard_mode="fixed", calm=True)
     mps = extract_physics_state(mb, mst1, k=1)
     assert bool(mps.is_mech.all())
-    assert mps.mech_x is not None and mps.mech_x.requires_grad
-    mps.mech_x.sum().backward()
-    assert ma0.grad is not None and (ma0.grad.abs() > 1e-6).all()
-
-
-def test_detach_state_full_and_per_sample_mask():
-    batch = make_test_batch(n=2, dtype=torch.float32)
-    st0 = reset(batch, calm=True)
-    a0 = torch.tensor([[0.3, -0.2], [0.25, 0.15]], dtype=torch.float32, requires_grad=True)
-    st1, _ = step(batch, st0, a0, k=0, calm=True)
-
-    # Full detach
-    st_full = detach_state(st1)
-    assert not st_full.u.requires_grad and not st_full.buf.requires_grad and not st_full.sr.requires_grad
-
-    # Per-sample mask: detach episode 0, keep episode 1 live
-    mask = torch.tensor([True, False])
-    st_part = detach_state(st1, mask=mask)
-    st2, out2 = step(batch, st_part, torch.zeros(2, 2), k=1, calm=True)
-    (out2.loss.sum() + st2.u.sum()).backward()
-    assert a0.grad is not None
-    assert torch.all(a0.grad[0] == 0.0), f"masked episode leaked gradient: {a0.grad[0]}"
-    assert torch.any(a0.grad[1].abs() > 1e-6), f"unmasked episode lost gradient: {a0.grad[1]}"
+    assert mps.mech_x is not None and torch.isfinite(mps.mech_x).all() and not mps.mech_x.requires_grad
 
 
 def test_process_batch_helpers_and_slot_permutation_step():

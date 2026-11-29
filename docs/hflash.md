@@ -1,14 +1,14 @@
-# Hflash：独立可微工业过程控制仿真平台
+# Hflash：独立高速工业过程控制仿真与评测平台
 
-`hflash` 是一个面向多变量工业过程控制、强化学习、在线辨识与基于梯度端到端控制的**GPU 批量并行、端到端可微**仿真与评测平台（独立开源仓库：`M3rcyzzz/Hflash`）。
+`hflash` 是一个面向多变量工业过程控制、强化学习（RL）、在线跟师纠偏（DAgger）、在线辨识与预测控制（MPC）研究的 **GPU 批量并行、纯黑盒前向高速** 仿真与评测平台（独立开源仓库：`M3rcyzzz/Hflash`）。
 
-它和任何具体的神经网络结构或训练脚本彻底解耦：你可以用它来训练端到端神经网络控制器、测试强化学习算法、对比预测控制（MPC）与比例积分（PID）策略，也可以直接把它当作一套即插即用的工业过程基准环境来使用。
+它和任何具体的神经网络结构或训练脚本彻底解耦，底层物理步进全程在 `torch.no_grad()` 下运行（零仿真器反向传播计算图开销）：你可以用它高速采样训练通用神经网络控制器、测试强化学习算法、对比预测控制（MPC）与比例积分（PID）策略，也可以直接把它当作一套即插即用的工业过程基准环境来使用。
 
 ---
 
-## 一、三层使用接口（10 行上手）
+## 一、两层标准接口 + 底层函数内核（10 行上手）
 
-`hflash` 为不同使用习惯准备了三层接口，底层共用同一套物理引擎和数学定义：
+`hflash` 为不同使用习惯准备了两层环境封装与一套零开销纯函数步进内核，底层共用同一套物理引擎和数学定义：
 
 ### 1. 单装置标准接口：`hflash.make(...)`
 
@@ -29,36 +29,34 @@ for _ in range(20):
 
 ### 2. GPU 批量向量环境：`hflash.make_vec(...)`
 
-适合大规模并行训练。打开 `grad=True` 后，观测和奖励均为带梯度的 PyTorch 张量，并内置 `detach_graph(mask=...)` 用于按步或按样本截断反向传播计算图（Truncated BPTT）。
+适合大规模并行黑盒采样与强化学习训练。打开 `tensors=True` 后直接返回零拷贝 GPU/CPU PyTorch 张量，并支持通过 `env.physics_state()` 读取底层物理真值快照（仅限训练期非对称价值网络使用）和 `env.resume_next_window()` 无缝跨窗口续跑。
 
 ```python
 import torch
 import hflash
 
-env = hflash.make_vec("full_curriculum", num_envs=32, seed=0, device="cpu", grad=True)
+env = hflash.make_vec("nodiff_curriculum", num_envs=32, seed=0, device="cpu", tensors=True)
 obs, _ = env.reset()
-W = torch.zeros(env.ncv, env.nmv, requires_grad=True)
-loss = 0.0
-for t in range(16):
-    if t == 8:
-        env.detach_graph()  # 截断计算图，避免长步反传梯度爆炸或显存溢出
-    obs, reward, _, _, _ = env.step(torch.tanh(-obs["cv_value"] @ W))
-    loss = loss - reward.mean()
-loss.backward()
+for _ in range(16):
+    action = torch.zeros(32, env.nmv)
+    obs, reward, terminated, truncated, info = env.step(action)
+priv = env.physics_state()              # 特权真值（含 delay_buffer 与真实状态）
+obs_w1, win_info = env.resume_next_window()
 ```
 
-### 3. 原生纯函数可微环境：`hflash.DiffEnv`
+### 3. 零开销纯函数内核：`hflash.build` / `reset` / `observe` / `step`
 
-零封装开销，直接按纯函数方式推进状态，并暴露底层物理真值快照 `physics_state()`（仅限训练期特权价值网络使用）与多窗口连续续跑 `next_window()`。
+适合需要最高吞吐的多进程并行采样、反事实推演（`step_pure`）与自定义训练管线：
 
 ```python
 import torch
 import hflash
 
-env = hflash.DiffEnv.from_prior(16, seed=0, dims="12x5", mixture="full_curriculum")
-W = torch.zeros(env.ncv, env.nmv, requires_grad=True)
-res = env.rollout_window(lambda obs: torch.tanh(-obs["cv_value"] @ W), window=32)
-res.mean_loss.backward()
+batch = hflash.build(32, seed=0, dims="12x5", mixture="nodiff_curriculum")
+st = hflash.reset(batch)
+for k in range(32):
+    obs = hflash.observe(batch, st, k, units="normalized")
+    st, out = hflash.step(batch, st, torch.zeros(32, batch.nmv), k)
 ```
 
 ---
@@ -87,7 +85,7 @@ res.mean_loss.backward()
 - `full_curriculum`：均衡覆盖前 8 类反温室场景的默认混合课程；
 - `hard_frontier`：提高强非线性、硬边界和大纯滞后占比，专门打磨高难工况；
 - `stress_ftc`：强化低负荷、周期扰动与多发并发故障，专门训练容错控制能力；
-- `nodiff_curriculum`：在全部 9 类反温室场景上强化 `step_load_shock`（20%）并均衡覆盖高难工况，面向零可微黑盒跟师纠偏与非对称强化学习主线。
+- `nodiff_curriculum`：在全部 9 类反温室场景上强化 `step_load_shock`（20%）并均衡覆盖高难工况，面向黑盒跟师纠偏（Online DAgger）与非对称强化学习训练。
 
 调用 `hflash.build_val_slices_v2(seed=2_000_000)` 可一键构建 7 维专项验证切片（大纯滞后、硬边界驻停、增益反转、守恒液位链、周期扰动、牌号切换与降量、无配对盲控），用于训练中精准定位短板。
 
@@ -145,15 +143,15 @@ res.mean_loss.backward()
 
 ---
 
-## 四、诚实可微契约
+## 四、数值求解与严格隔离契约
 
-`hflash` 对“哪里是精确数学梯度、哪里用了工程近似、哪里刻意断开梯度”全部透明公开：
+`hflash` 对物理求解精度、无状态确定性、失效计价与信息隔离边界全部透明公开：
 
-1. **全程禁用低精度自动混精（`autocast`）**：物理积分与动力学内核在进入时强制以 FP32 或 FP64 运行，避免 BF16/FP16 导致积分器漂移或隐式求解失稳。
-2. **精确可微的物理链路**：阀门正则化流量曲线（零开度斜率有限不奇异）、四类平滑输出非线性、分数阶纯滞后线性插值、在途延迟管道 `delay_buffer`、状态空间模式，以及基于 **L-稳定两级 Rosenbrock（ROS2）+ 代数牛顿投影**的机理 ODE/DAE 求解器均支持端到端反向传播。其中机理求解器默认 `exact_jac_grad=False`（采用一阶冻结雅可比伴随，兼顾训练吞吐）；开启 `exact_jac_grad=True` 后可对雅可比项精确求导，全链路通过双精度有限差分 `torch.autograd.gradcheck` 校验。
-3. **单向防积分饱和直通估计（`mv_ste="anti_windup"`）**：阀门顶到限幅时，阻止“继续往限幅外硬顶”的无用梯度，但立即放行“拉回可行域”的恢复梯度，避免策略被饱和卡死。
-4. **明确不反传或使用直通估计的离散环节**：仪表量化采用标准直通估计；故障标志位、安全联锁跳停标志 `trip` 与物理失效截断 `fail` 为离散布尔状态，不参与反传；若某路样本触发失效，当步损失按固定上限 `L_FAIL = 500.0` 计价，不污染同批其他正常样本的梯度。
-5. **严格信息隔离**：公开观测 `Obs` 只包含仪表可读信号；内部真值仅通过 `hflash.physics_state(batch, state, k)` 暴露给训练期价值网络，并保留 `delay_buffer` 等连续状态的梯度反传。
+1. **全程纯前向 `torch.no_grad()` + 禁用低精度混精（`autocast`）**：物理积分与动力学内核不构建任何 PyTorch 反向传播计算图，并在进入时强制以 FP32 或 FP64 运行，避免 BF16/FP16 导致积分器漂移或隐式求解失稳。
+2. **高精度刚性 ODE/DAE 求解与精确符号线性化**：线性/非线性核支持正则化阀门流量曲线、四类输出非线性、分数阶纯滞后线性插值与在途延迟管道 `delay_buffer`；机理方程引擎通过编译期符号表达式图解析生成精确雅可比 $(A, B, C, D)$，采用 **L-稳定两级 Rosenbrock（ROS2）+ 代数牛顿投影** 与三档精度守卫（`adaptive` / `static_guarded` / `fixed`）推进，并为 MPC 参照提供精确局部阶跃响应 `step_responses`。
+3. **无状态确定性随机数与反事实步进**：采用 SplitMix64 无状态噪声生成，相同 `(batch, state, k)` 重复调用 `step_pure` 产生逐比特一致的噪声与状态转移，不修改输入张量。
+4. **硬限幅、联锁与失效封顶**：阀门位置、单步速率限、仪表量化与故障均按真实物理硬规则执行；安全联锁跳停 `trip`、数值发散或非有限动作 `NaN/Inf` 立即锁存 `fail` 并按统一上限 `L_FAIL = 500.0` 计价，不污染同批其他正常样本。
+5. **严格信息隔离**：公开观测 `Obs` 只包含仪表可读信号；内部真值仅通过 `hflash.physics_state(batch, state, k)` 暴露给训练期非对称价值网络，绝不泄漏到 `PublicRunner` 评测路径。
 
 ---
 

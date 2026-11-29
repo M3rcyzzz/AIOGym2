@@ -1,4 +1,4 @@
-"""Example 03: Batched multi-family curriculum VecEnv with truncated BPTT and multi-window stay."""
+"""Example 03: Batched multi-family curriculum VecEnv with zero-copy PyTorch tensors and multi-window stay."""
 from __future__ import annotations
 
 import torch
@@ -9,28 +9,27 @@ import hflash
 def main() -> None:
     torch.manual_seed(7)
     env = hflash.make_vec(
-        "full_curriculum",
+        "nodiff_curriculum",
         num_envs=8,
         seed=202,
         device="cpu",
-        grad=True,
+        tensors=True,
         obs_mode="dict",
         reward_mode="huber",
     )
     obs, info = env.reset()
-    gain = torch.full((env.ncv, env.nmv), 0.05, requires_grad=True)
+    gain = torch.full((env.ncv, env.nmv), 0.05)
 
-    # Roll out 12 steps with a truncated-BPTT graph cut every 6 steps
-    total_loss = torch.zeros(())
-    for t in range(12):
-        if t > 0 and t % 6 == 0:
-            env.detach_graph()
-        action = torch.tanh((-obs["cv_value"] @ gain) * obs["mv_mask"])
-        obs, reward, terminated, truncated, step_info = env.step(action)
-        total_loss = total_loss + (-reward.mean())
+    # Fast torch.no_grad() rollout across 12 steps (zero simulator autograd overhead)
+    total_loss = 0.0
+    with torch.no_grad():
+        for _ in range(12):
+            action = torch.tanh((-obs["cv_value"] @ gain) * obs["mv_mask"])
+            obs, reward, terminated, truncated, step_info = env.step(action)
+            total_loss += float((-reward.mean()).item())
 
-    total_loss.backward()
-    print(f"Window 0 done | total_loss={float(total_loss):.4f} | grad_norm={float(gain.grad.norm()):.4f}")
+    ps = env.physics_state()
+    print(f"Window 0 done | total_loss={total_loss:.4f} | delay_buffer={tuple(ps.delay_buffer.shape)}")
 
     # Continue seamlessly onto Window 1 on the exact same plants
     obs_next, win_info = env.resume_next_window()

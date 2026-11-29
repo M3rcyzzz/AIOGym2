@@ -1,4 +1,4 @@
-"""Mechanistic plant suites (38 families), unified registry, differentiable prior, and mech builder."""
+"""Mechanistic plant suites (38 families), unified registry, process prior, and mech builder."""
 
 from hflash.plants.contrib_suite import CONTRIB_META, CONTRIB_PLANTS, LICENSE_NOTICE
 from hflash.plants.core_suite import CORE_META, CORE_PLANTS, HELDOUT_CORE, LARGE_CORE, POOL_CORE

@@ -269,7 +269,7 @@ def sync_hflash(
             _mirror_tree(export_dir, clone_dir)
             _run(["git", "add", "-A"], cwd=clone_dir)
             msg = commit_message or (
-                "Initial release of Hflash (standalone differentiable process control Gym & AIOGym-Bench H5)\n\n"
+                "Initial release of Hflash (standalone GPU-batched process control Gym & AIOGym-Bench H5)\n\n"
                 f"Synced-From: {UPSTREAM_SLUG}@{src_sha}"
             )
             _run(["git", "commit", "-m", msg], cwd=clone_dir)

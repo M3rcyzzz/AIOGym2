@@ -1,9 +1,7 @@
-"""Tier 1 pure physical differentiable state (`PhysicsState`) for hflash.
+"""Privileged physical ground-truth state (`PhysicsState`) for asymmetric RL critics and diagnostics.
 
-Exposes ONLY raw physical true states (zero private critic feature engineering such as
-teacher free-responses or identification labels), while preserving live PyTorch autograd
-gradients across ALL continuous state tensors — including `delay_buffer`, `mech_x`, and
-`linear_modes` — uniformly for both linear-kernel and mechanistic plants.
+Exposes ONLY raw physical true states (zero private feature engineering such as teacher
+free-responses or identification labels), uniformly for both linear-kernel and mechanistic plants.
 """
 from __future__ import annotations
 
@@ -17,7 +15,7 @@ from hflash.core.types import ProcessBatch, SimState
 
 @dataclass
 class PhysicsState:
-    """Tier 1 raw differentiable physical state snapshot (no `.detach()` calls)."""
+    """Raw privileged physical state snapshot (`torch.no_grad()`)."""
 
     y_true: torch.Tensor
     cv_internal: torch.Tensor
@@ -38,13 +36,9 @@ class PhysicsState:
     linear_modes: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = None
 
 
+@torch.no_grad()
 def extract_physics_state(batch: ProcessBatch, state: SimState, k: int) -> PhysicsState:
-    """Extract a live, differentiable `PhysicsState` from `(batch, state)` at decision `k`.
-
-    Does NOT detach any continuous state tensor, so downstream losses or privileged modules
-    can differentiate seamlessly through `delay_buffer`, `y_true`, `valve_stem`, `mech_x`,
-    and `linear_modes`.
-    """
+    """Extract a privileged physical ground-truth snapshot from `(batch, state)` at decision `k`."""
     c = batch.c
     is_mech = (c["mech"] > 0) if "mech" in c else torch.zeros(batch.n, dtype=torch.bool, device=batch.device)
     has_mech = bool(len(batch.mech_groups) > 0)

@@ -1,4 +1,4 @@
-"""hflash: standalone GPU-batched differentiable process control simulator and AIOGym-Bench H5.
+"""hflash: standalone GPU-batched process control simulator, 38-plant mechanistic suite, and AIOGym-Bench H5.
 
 Top-level symbols are exposed lazily (PEP 562) so importing `hflash` or
 `hflash.protocol` works without a hard `torch` dependency (NumPy only).
@@ -38,12 +38,10 @@ if TYPE_CHECKING:
     )
     from hflash.core import (
         FaultSpec,
-        GradConfig,
         PhysicsState,
         ProcessBatch,
         SimState,
         StepOut,
-        detach_state,
         extract_physics_state as physics_state,
         observe,
         reset,
@@ -51,7 +49,7 @@ if TYPE_CHECKING:
         step,
         step_pure,
     )
-    from hflash.envs import DiffEnv, make, make_vec
+    from hflash.envs import make, make_vec
     from hflash.plants import (
         FAMILIES,
         MIXTURES,
@@ -69,10 +67,8 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # Envs
     "make": ("hflash.envs", "make"),
     "make_vec": ("hflash.envs", "make_vec"),
-    "DiffEnv": ("hflash.envs", "DiffEnv"),
     # Core kernel & types
     "FaultSpec": ("hflash.core", "FaultSpec"),
-    "GradConfig": ("hflash.core", "GradConfig"),
     "PhysicsState": ("hflash.core", "PhysicsState"),
     "ProcessBatch": ("hflash.core", "ProcessBatch"),
     "SimState": ("hflash.core", "SimState"),
@@ -83,7 +79,6 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "step": ("hflash.core", "step"),
     "step_pure": ("hflash.core", "step_pure"),
     "physics_state": ("hflash.core", "extract_physics_state"),
-    "detach_state": ("hflash.core", "detach_state"),
     # Plants & builders
     "FAMILIES": ("hflash.plants", "FAMILIES"),
     "MIXTURES": ("hflash.plants", "MIXTURES"),
@@ -120,12 +115,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 __all__ = [
     "__version__",
     "AdaptiveMPC",
-    "DiffEnv",
     "ExactLinearNow",
     "FAMILIES",
     "FaultSpec",
     "FrozenScale",
-    "GradConfig",
     "Hold",
     "MIXTURES",
     "OBS_KEYS",
@@ -148,7 +141,6 @@ __all__ = [
     "build_val_slices_v2",
     "compute_frozen_oracle_anchor",
     "conform",
-    "detach_state",
     "freeze_mech",
     "freeze_pack",
     "get_plant",

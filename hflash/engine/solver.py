@@ -1,22 +1,16 @@
-"""Generic batched differentiable ODE/DAE mechanistic solver for hflash.
+"""Generic batched GPU-accelerated ODE/DAE mechanistic solver for hflash.
 
 A plant is a `Plant`: states, inputs (MVs and loads), parameters, right-hand sides and outputs written as
 symbolic expressions (`hflash.engine.expr`). `Mech` packs the compiled tables of the plants in a batch
 (one per episode, of arbitrary structure, padded to a common layout) and provides:
 
-  f, fj, y      right-hand sides, Jacobian df/dx, and outputs
+  f, fj, y      right-hand sides, exact analytical Jacobian df/dx, and outputs
   advance       one decision via L-stable two-stage ROS2 (Verwer et al. 1999) with algebraic DAE Newton
-                projection and exact Implicit Function Theorem (IFT) backward pass at algebraic roots.
-                Honest differentiable contract:
-                  - exact_jac_grad=False (default): frozen-Jacobian ROS2 adjoint (fast, O(1) LU solve);
-                    DAE roots remain exact IFT.
-                  - exact_jac_grad=True: differentiates through df/dx in W = M/(gamma*h) - J as well,
-                    enabling exact `torch.autograd.gradcheck` and ablation studies.
+                projection under `torch.no_grad()`.
                 Three accuracy guard modes (`guard_mode`):
                   - 'adaptive' (eval/audit default): Shampine + Richardson multi-level episode refinement
-                  - 'static_guarded' (GPU torch.compile / fast mixed training): zero `.nonzero()`, zero
-                    CPU-GPU sync, branchless `torch.where` selection between coarse (S) and 4x fine
-                    (4*S, refresh=True) steps
+                  - 'static_guarded' (GPU fast batched rollouts): zero `.nonzero()`, zero CPU-GPU sync,
+                    branchless `torch.where` selection between coarse (S) and 4x fine (4*S, refresh=True)
                   - 'fixed': fixed `substeps` without refinement (for step-size convergence studies)
   steady        batched damped Newton with exact Jacobian and continuation homotopy
   linearise / linearize, discrete, gains, responses, sub, tripped
@@ -322,7 +316,6 @@ class Mech:
         pace=None,
         more=1,
         guard_mode="adaptive",
-        exact_jac_grad=False,
     ):
         if guard_mode not in GUARD_MODES:
             raise ValueError(f"guard_mode must be one of {GUARD_MODES}, got {guard_mode!r}")
@@ -333,7 +326,6 @@ class Mech:
         self.device = torch.device(device)
         self.dtype = dtype
         self.guard_mode = guard_mode
-        self.exact_jac_grad = bool(exact_jac_grad)
         self.nx, self.nw, self.np, self.ny = (max(getattr(q, a) for q in plants) for a in ("nx", "nw", "np", "ny"))
         self.np = max(self.np, 1)
         self._pk = {}
@@ -389,7 +381,6 @@ class Mech:
             pace=self.pace,
             more=self.more,
             guard_mode=self.guard_mode,
-            exact_jac_grad=self.exact_jac_grad,
         )
 
     def pack(self, kind, build=False):
@@ -421,23 +412,26 @@ class Mech:
             pace=self.pace[idx.cpu()],
             more=self.more,
             guard_mode=self.guard_mode,
-            exact_jac_grad=self.exact_jac_grad,
         )
 
     # ---- evaluation
+    @torch.no_grad()
     def f(self, x, w, p):
         pk = self.pack("f")
         return _out(pk, run(pk, x, w, p), "f")
 
+    @torch.no_grad()
     def fj(self, x, w, p):
         pk = self.pack("fj")
         R = run(pk, x, w, p)
         return _out(pk, R, "f"), _mat(pk, R, "fx", self.nx, self.nx)
 
+    @torch.no_grad()
     def y(self, x, w, p):
         pk = self.pack("y")
         return _out(pk, run(pk, x, w, p), "y")
 
+    @torch.no_grad()
     def linearise(self, x, w, p, rows=None):
         """f, y, A = df/dx, B = df/dw, C = dy/dx, D = dy/dw (float64, CPU); rows: subset of episodes."""
         pk = self.pack("lin", True)
@@ -488,6 +482,7 @@ class Mech:
             self.r["oband"] = self._base["oband"][self.pid].to(self.device, self.dtype)
         return self.r["atol"], self.r["oband"]
 
+    @torch.no_grad()
     def advance(
         self,
         x,
@@ -497,10 +492,9 @@ class Mech:
         refresh=None,
         guard=None,
         guard_mode=None,
-        exact_jac_grad=None,
         static_depth=1,
     ):
-        """Advance states by one decision with inputs held constant.
+        """Advance states by one decision with inputs held constant under `torch.no_grad()`.
 
         Args:
             substeps: explicit substep count (defaults to plant's own `self.substeps`).
@@ -508,7 +502,6 @@ class Mech:
             guard: legacy bool override (True -> 'adaptive', False -> 'fixed') when `guard_mode` is None.
             guard_mode: 'adaptive' | 'static_guarded' | 'fixed'. Defaults to `self.guard_mode`
                         (or 'fixed' when explicit `substeps` is given without `guard`/`guard_mode`).
-            exact_jac_grad: if True, keep autograd gradients through df/dx in W (for exact gradcheck).
             static_depth: number of 4x refinement levels in 'static_guarded' mode (default 1: S vs 4*S).
         """
         S = substeps or self.substeps
@@ -524,111 +517,95 @@ class Mech:
         if mode not in GUARD_MODES:
             raise ValueError(f"guard_mode must be one of {GUARD_MODES}, got {mode!r}")
 
-        ejg = self.exact_jac_grad if exact_jac_grad is None else bool(exact_jac_grad)
         ref = self.refresh if refresh is None else bool(refresh)
 
         if mode == "fixed":
-            x1, err = self._run(x, w, p, S, ref, exact_jac_grad=ejg, static=False)
+            x1, err = self._run(x, w, p, S, ref, static=False)
             if STATS is not None:
-                STATS.append(err.detach().cpu())
+                STATS.append(err.cpu())
             return x1
 
         if mode == "static_guarded":
             # Zero .nonzero(), zero CPU-GPU sync: branchless torch.where refinement.
-            x1, err = self._run(x, w, p, S, ref, exact_jac_grad=ejg, static=True)
+            x1, err = self._run(x, w, p, S, ref, static=True)
             if STATS is not None:
-                STATS.append(err.detach().cpu())
+                STATS.append(err.cpu())
             finite_x = torch.isfinite(x).all(-1)
             need = (err > ERR_TOL) & finite_x
             k = REFINE
             atol, band = self.atol()
             for lvl in range(max(1, int(static_depth))):
-                xr, e_fine = self._run(x, w, p, S * k, True, exact_jac_grad=ejg, static=True)
+                xr, e_fine = self._run(x, w, p, S * k, True, static=True)
                 x_prev = x1
                 x1 = torch.where(need[:, None], xr, x1)
                 if lvl + 1 >= static_depth:
                     break
-                with torch.no_grad():
-                    xo, xn = x_prev.detach(), xr.detach()
-                    d = ((xn - xo).abs() / atol).nan_to_num(INF, INF, INF).amax(-1)
-                    dy = ((self.y(xn, w, p) - self.y(xo, w, p)).abs() / band).nan_to_num(INF, INF, INF).amax(-1)
-                    still = (torch.maximum(d, dy) / (REFINE**2 - 1) > ERR_TOL) | (e_fine > RICH_OWN * ERR_TOL)
+                d = ((xr - x_prev).abs() / atol).nan_to_num(INF, INF, INF).amax(-1)
+                dy = ((self.y(xr, w, p) - self.y(x_prev, w, p)).abs() / band).nan_to_num(INF, INF, INF).amax(-1)
+                still = (torch.maximum(d, dy) / (REFINE**2 - 1) > ERR_TOL) | (e_fine > RICH_OWN * ERR_TOL)
                 need = need & still
                 k *= REFINE
             return x1
 
         # 'adaptive': Shampine + Richardson multi-level episode-selective refinement
-        x1, err = self._run(x, w, p, S, ref, exact_jac_grad=ejg, static=False)
+        x1, err = self._run(x, w, p, S, ref, static=False)
         if STATS is not None:
-            STATS.append(err.detach().cpu())
+            STATS.append(err.cpu())
         bad = ((err > ERR_TOL) & torch.isfinite(x).all(-1)).nonzero().flatten()
         k, xc = REFINE, x1
         while bad.numel():
             sub = self if bad.numel() == self.n else self.sub(bad)
             xb, wb, pb = x[bad], w[bad], p[bad]
-            xr, e = sub._run(xb, wb, pb, S * k, True, exact_jac_grad=ejg, static=False)
+            xr, e = sub._run(xb, wb, pb, S * k, True, static=False)
             x1 = xr if bad.numel() == self.n else x1.index_copy(0, bad, xr)
             if k >= REFINE**3:
                 break
-            with torch.no_grad():
-                atol, band = self.atol()
-                xo, xn = xc[bad].detach(), xr.detach()
-                d = ((xn - xo).abs() / atol[bad]).nan_to_num(INF, INF, INF).amax(-1)
-                dy = ((sub.y(xn, wb, pb) - sub.y(xo, wb, pb)).abs() / band[bad]).nan_to_num(INF, INF, INF).amax(-1)
-                keep = (torch.maximum(d, dy) / (REFINE**2 - 1) > ERR_TOL) | (e > RICH_OWN * ERR_TOL)
+            atol, band = self.atol()
+            xo = xc[bad]
+            d = ((xr - xo).abs() / atol[bad]).nan_to_num(INF, INF, INF).amax(-1)
+            dy = ((sub.y(xr, wb, pb) - sub.y(xo, wb, pb)).abs() / band[bad]).nan_to_num(INF, INF, INF).amax(-1)
+            keep = (torch.maximum(d, dy) / (REFINE**2 - 1) > ERR_TOL) | (e > RICH_OWN * ERR_TOL)
             bad, xc, k = bad[keep], x1, k * REFINE
         return x1
 
-    def _run(self, x, w, p, S, refresh, exact_jac_grad=False, static=False):
+    @torch.no_grad()
+    def _run(self, x, w, p, S, refresh, static=False):
         """S substeps of ROS2. Returns (states, per-episode error estimate in output bands)."""
         r = self.r
         atol, band = self.atol()
         h = r["h"] / S
         dif = r["mass"] > 0
         err = torch.zeros(x.shape[0], dtype=x.dtype, device=x.device)
-        esum, last = torch.zeros_like(x).detach(), None
+        esum, last = torch.zeros_like(x), None
 
         def judge(f1):
             nonlocal err, esum
-            with torch.no_grad():
-                solve_ng, J_ng, x0, x1, f0, fm, k1, k2, dx = last
-                jdx = r["mass"] * dx / (GAMMA * h) - (1.5 * f0 + 0.5 * fm - r["mass"] * k1 / h) / GAMMA
-                cut_mask = (x1 != x0 + dx).any(-1)
-                if static:
-                    jdx = torch.where(cut_mask[:, None], (J_ng @ (x1 - x0)[..., None])[..., 0], jdx)
-                else:
-                    cut = cut_mask.nonzero().flatten()
-                    if cut.numel():
-                        jdx = jdx.index_copy(0, cut, (J_ng[cut] @ (x1 - x0)[cut][..., None])[..., 0])
-                off = (f1.detach() - f0 - jdx) * dif
-                e = solve_ng(torch.stack((r["mass"] * (k1 + k2) / (2.0 * GAMMA * h), off), -1), cols=True)
-                err = err + (e.abs().sum(-1) / atol).nan_to_num(INF, INF, INF).amax(-1)
-                esum = esum + e.sum(-1)
+            solve_lu, J_cur, x0, x1, f0, fm, k1, k2, dx = last
+            jdx = r["mass"] * dx / (GAMMA * h) - (1.5 * f0 + 0.5 * fm - r["mass"] * k1 / h) / GAMMA
+            cut_mask = (x1 != x0 + dx).any(-1)
+            if static:
+                jdx = torch.where(cut_mask[:, None], (J_cur @ (x1 - x0)[..., None])[..., 0], jdx)
+            else:
+                cut = cut_mask.nonzero().flatten()
+                if cut.numel():
+                    jdx = jdx.index_copy(0, cut, (J_cur[cut] @ (x1 - x0)[cut][..., None])[..., 0])
+            off = (f1 - f0 - jdx) * dif
+            e = solve_lu(torch.stack((r["mass"] * (k1 + k2) / (2.0 * GAMMA * h), off), -1), cols=True)
+            err = err + (e.abs().sum(-1) / atol).nan_to_num(INF, INF, INF).amax(-1)
+            esum = esum + e.sum(-1)
 
         for s in range(S):
             if s == 0 or refresh:
                 f, J = self.fj(x, w, p)
-                if not exact_jac_grad:
-                    J = J.detach()
                 if last is not None:
                     judge(f)
                 W = torch.diag_embed(r["mass"] / (GAMMA * h)) - J
-                W_det = W.detach()
-                with one(W_det):
-                    LU_ng, piv_ng, _ = torch.linalg.lu_factor_ex(W_det)
+                with one(W):
+                    LU, piv, _ = torch.linalg.lu_factor_ex(W)
 
-                def solve_ng(b, cols=False, LU=LU_ng, piv=piv_ng):
+                def solve(b, cols=False, LU=LU, piv=piv):
                     with one(LU):
                         return torch.linalg.lu_solve(LU, piv, b if cols else b[..., None])[..., slice(None) if cols else 0]
-
-                if exact_jac_grad:
-                    def solve(b, W_cur=W):
-                        with one(W_cur):
-                            return torch.linalg.solve(W_cur, b[..., None])[..., 0]
-                else:
-                    def solve(b, LU=LU_ng, piv=piv_ng):
-                        with one(LU):
-                            return torch.linalg.lu_solve(LU, piv, b[..., None])[..., 0]
             else:
                 f = self.f(x, w, p)
                 judge(f)
@@ -642,24 +619,17 @@ class Mech:
             x1 = torch.minimum(torch.maximum(x + dx, r["xlo"]), r["xhi"])
             if self.alg:
                 x1 = self._algebraic(x1, w, p, static=static)
-            last = (solve_ng, J.detach(), x.detach(), x1.detach(), f.detach(), fm.detach(), k1.detach(), k2.detach(), dx.detach())
+            last = (solve, J, x, x1, f, fm, k1, k2, dx)
             x = x1
 
-        with torch.no_grad():
-            xd = x.detach()
-            judge(self.f(xd, w, p))
-            ey = (self.y(xd - esum, w, p) - self.y(xd, w, p)).abs()
-            err = torch.maximum(err, (ey / band).nan_to_num(INF, INF, INF).amax(-1))
+        judge(self.f(x, w, p))
+        ey = (self.y(x - esum, w, p) - self.y(x, w, p)).abs()
+        err = torch.maximum(err, (ey / band).nan_to_num(INF, INF, INF).amax(-1))
         return x, err
 
+    @torch.no_grad()
     def _algebraic(self, x, w, p, iters=None, tol=None, static=False):
-        """Damped Newton on algebraic equations (mass == 0) + exact Implicit Function Theorem backward hook.
-
-        In forward mode, Newton converges the algebraic root z* under `torch.no_grad()` (zero host sync
-        when `static=True`). If autograd is enabled, one linear solve with the exact root Jacobian
-        attaches the exact IFT derivative dz*/d(x_diff, w, p) = -J_zz^{-1} df_z/d(x_diff, w, p) without
-        altering the forward root value.
-        """
+        """Damped Newton projection onto algebraic equations (mass == 0)."""
         r = self.r
         am = r["am"]
         is_f64 = x.dtype == torch.float64
@@ -670,43 +640,27 @@ class Mech:
         clip = lambda v: torch.minimum(torch.maximum(v, r["xlo"]), r["xhi"])  # noqa: E731
         res = lambda v: (v * am / r["ascale"]).abs().amax(-1, keepdim=True)  # noqa: E731
 
-        with torch.no_grad():
-            xk = x.detach()
-            wk = w.detach()
-            pk = p.detach()
-            r0 = None
-            for _ in range(iters):
-                f, J = self.fj(xk, wk, pk)
-                r0 = res(f) if r0 is None else r0
-                A = J * am[:, :, None] * am[:, None, :] + torch.diag_embed(1.0 - am)
-                with one(A):
-                    dz = torch.linalg.solve(A, (-f * am)[..., None])[..., 0]
-                dz = torch.minimum(torch.maximum(dz, -r["zstep"]), r["zstep"])
-                x1, x2 = clip(xk + dz), clip(xk + dz * 0.25)
-                r1 = res(self.f(x1, wk, pk))
-                better = r1 < r0
-                if static or not bool(better.all()):
-                    r1 = torch.where(better, r1, res(self.f(x2, wk, pk)))
-                move = r0 > tol
-                xk = torch.where(move, torch.where(better, x1, x2), xk)
-                r0 = torch.where(move, r1, r0)
-                if not static and bool((r0 <= tol).all()):
-                    break
+        xk = x
+        r0 = None
+        for _ in range(iters):
+            f, J = self.fj(xk, w, p)
+            r0 = res(f) if r0 is None else r0
+            A = J * am[:, :, None] * am[:, None, :] + torch.diag_embed(1.0 - am)
+            with one(A):
+                dz = torch.linalg.solve(A, (-f * am)[..., None])[..., 0]
+            dz = torch.minimum(torch.maximum(dz, -r["zstep"]), r["zstep"])
+            x1, x2 = clip(xk + dz), clip(xk + dz * 0.25)
+            r1 = res(self.f(x1, w, p))
+            better = r1 < r0
+            if static or not bool(better.all()):
+                r1 = torch.where(better, r1, res(self.f(x2, w, p)))
+            move = r0 > tol
+            xk = torch.where(move, torch.where(better, x1, x2), xk)
+            r0 = torch.where(move, r1, r0)
+            if not static and bool((r0 <= tol).all()):
+                break
 
-        am_bool = am > 0
-        x_in = torch.where(am_bool, xk, x)
-        if not (torch.is_grad_enabled() and (x.requires_grad or w.requires_grad or p.requires_grad)):
-            return x_in
-
-        # Exact Implicit Function Theorem (IFT) backward attachment at the converged algebraic root.
-        f_root, J_root = self.fj(x_in, w, p)
-        A_root = (J_root * am[:, :, None] * am[:, None, :]).detach() + torch.diag_embed(1.0 - am)
-        with one(A_root):
-            dz_ift = torch.linalg.solve(A_root, (-f_root * am)[..., None])[..., 0]
-        interior = am_bool & (xk > r["xlo"]) & (xk < r["xhi"])
-        dz_ift = torch.where(interior, dz_ift, torch.zeros_like(dz_ift))
-        # Forward value is exact `x_in`; backward gradient is exact IFT through `dz_ift`.
-        return x_in + (dz_ift - dz_ift.detach())
+        return torch.where(am > 0, xk, x)
 
     # ---- build tools (float64, CPU)
     def steady(
