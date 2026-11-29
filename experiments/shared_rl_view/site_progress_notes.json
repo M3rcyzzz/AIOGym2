@@ -1,26 +1,38 @@
 {
- "as_of": "2026-11-30T00:40:00+08:00",
+ "as_of": "2026-11-30T04:10:00+08:00",
  "status": {
-  "pill": "Stage 12B PPO round 9 · Round 6 exam: 6/8 hard slices improved, 100% safe",
-  "pill_zh": "第十二阶段 B 第 9 轮 · 第 6 轮首测 6/8 难点改善、零跳停"
+  "pill": "Stage 12B v3 PPO round 17 · 100% safe, 93.2% industrial in-spec record",
+  "pill_zh": "第十二阶段 B v3 第 17 轮 · 全考场零跳停、工业达标率 93.2% 新高"
  },
  "insights": {
-  "finding_title": "Stage 12B's first paired exam (round 6) improved 6 of 8 hard Hflash slices while holding 100% safety across all 20 held-out/industrial mechanistic suites, building on Stage 12A's industrial (−21% vs. PID) and NeqSim/DWSIM (−31%/−47%) breakthroughs.",
-  "finding": "After just 6 outer rounds (265k 384-step RL steps) from the 100%-safe Stage 12A round-7 weights, Stage 12B cut cost on 6/8 hard diagnostic slices with zero trips — setting all-time lows on conserving level (17.13, −8.5% vs. start, −52% vs. Stage 10), periodic disturbance (9.88, −43% vs. Stage 10), and boundary parking (26.77, −6.8% vs. Stage 10), while already recovering on grade transition (−8.6%), long dead time (−3.9%), and step load shocks (−3.8%). On Hflash's 6 industrial mechanistic suites (100% safe), round 6 moved to 4.28 (TEP 0.40, −12.9%; beating self-tuning PID 4.55 and static-model MPC 13.21; Stage 12A round-10 peak 3.62), alongside Stage 12A's zero-trip wins on external NeqSim 3.30 (2.58, −31% vs. PID) and DWSIM 10.3 (2.14, −47% vs. PID).",
-  "bottleneck_title": "Only 6 outer PPO rounds have been tested so far; long dead time, gain reversal, hidden-pairing exploration, and stiff nonlinear loops (FCCU, fed-batch bioreactor) need deeper RL mileage.",
-  "bottleneck": "Stage 12B round 6 is barely past warmup (808 global updates, ~200 hidden-pairing updates). Long dead time (57.7) has started dropping and industrial suites already improved (4.36 → 4.28), while gain reversal (39.1), hidden pairing (72.8), and held-out FCCU / fed-batch bioreactor still have clear headroom for longer PPO training.",
-  "next_title": "Stage 12B is now at Hub round 9 (378k RL env steps, zero rejected merges); local RTX 4090 joined overnight while local RTX 5090 rests in quiet hours.",
-  "next": "Local RTX 4090 (24×7, Critic explained variance 0.81–0.93, 99% GPU utilization) has joined the Hub overnight alongside cloud GPU auto-rollover, while local RTX 5090 stays strictly paused during 00:00–10:30 quiet hours. Next full paired exam is scheduled around Hub rounds 15–20, followed by external NeqSim/DWSIM regression once RL sets a new overall high."
+  "finding_title": "After fixing three PPO reward and window-alignment bugs, Stage 12B v3 (round 15) restored 100% safety across all 20 held-out/industrial mechanistic suites and set an all-time 93.2% in-spec record on Hflash industrial plants.",
+  "finding": "On the exact same paired Hflash exam where unpatched v2 round 17 tripped on FCCU (50% fail) and drifted on integrating levels, Stage 12B v3 round 15 achieved 0% trips across all 8 hard slices and all 20 mechanistic suites (FCCU 166.8 → 18.6, 0% fail; conserving level 22.7 → 17.3, −52% vs. Stage 10; gain reversal −8.3% to 35.6). Industrial mechanistic in-spec hit an all-time high of 93.23% (cost 4.34 vs. self-tuning PID 4.55 and static-model MPC 13.21; TEP 0.37 [−19%], GasLib 1.07 [−41%], VAM 1.64), while held-out mechanistic hit 81.0% in-spec with records on Methanol (2.47, beating both PID 3.04 and MPC 2.91), Benzene-Toluene (−37% to 2.37), and Debutanizer (−9.4% to 3.02). Gradient spikes dropped 50,000× (max grad norm 101,559 → 1.73 on cloud GPU).",
+  "bottleneck_title": "With gradient spikes gone, Stage 12B v3 updates are ultra-smooth but still conservative on long dead time (59.3), grade transition (28.6), and fed-batch bioreactor (52.2).",
+  "bottleneck": "Now that PPO KL stays around 0.0015–0.004 with zero clipping instability, letting v3 run deeper to round 35 will show how far clean RL climbs before relaxing the teacher anchor to push past Stage 12A's 3.62 industrial cost record and cut long dead time further.",
+  "next_title": "Stage 12B v3 is at Hub round 17 (886k RL env steps, zero rejected merges) on cloud 96 GB Blackwell GPU + local RTX 4090.",
+  "next": "Cloud 96 GB Blackwell GPU and local RTX 4090 (24×7) are pushing cleanly toward round 35 (~05:45 CST) for the next paired exam, while local RTX 5090 remains strictly silent during 00:00–10:30 quiet hours and rejoins after 10:30."
  },
  "insights_zh": {
-  "finding_title": "第十二阶段 B 首轮配对考核（第 6 轮）在全部 20 类留出/工业机理装置保持 100% 零跳停，同时 8 项高难切片中 6 项立刻降损，延续阶段 A 工业胜 PID 21%、外部胜 31%/47% 的势头。",
-  "finding": "仅从 100% 零跳停的第十二阶段 A 第 7 轮权重继续训练 6 轮（26.5 万 384 步强化学习步），第十二阶段 B 即在 6/8 项 Hflash 高难诊断切片上降损且全程零跳停：守恒液位（17.13，较起点降 8.5%、较第十阶段降 52%）、周期扰动（9.88，较第十阶段降 43%）与贴边停靠（26.77，较第十阶段降 6.8%）齐创历史新低，牌号切换（-8.6%）、长纯滞后（-3.9%）与大阶跃负荷冲击（-3.8%）同步回落。6 类工业机理均值由 4.36 降至 4.28（TEP 0.40 降 12.9%，继续领先自整定PID 4.55 与静态模型MPC 13.21；阶段 A 第 10 轮纪录为 3.62），叠加阶段 A 在外部 NeqSim 3.30（2.58，胜 PID 31%）与 DWSIM 10.3（2.14，胜 PID 47%）上的零跳停突破。",
-  "bottleneck_title": "目前仅检验了强化学习前 6 轮，长纯滞后、增益反向、盲控主动试阀与强非线性刚性装置（FCCU、补料分批生物反应）仍需更多轮次积累。",
-  "bottleneck": "第 6 轮刚过热身期（累计仅 808 步、其中盲控约 200 步）。长纯滞后（57.7）已率先拐头向下、工业机理继续提效，增益反向（39.1）、盲控（72.8）与留出考场 FCCU / 生物反应器仍有充足强化学习提升空间。",
-  "next_title": "第十二阶段 B 已推进至第 9 轮（37.8 万强化学习步、零拒收）；本地 RTX 4090 已通宵接力入列，本地 RTX 5090 严格执行夜间静音。",
-  "next": "本地 RTX 4090（全天候，价值网络解释方差 0.81–0.93、显卡利用率 99%）已于午夜接入权重合并中心，与云端显卡自动换机续跑协同加速；本地 RTX 5090 在 00:00–10:30 保持彻底休眠静音。预计在第 15–20 轮合并后开展下一轮全量配对验收，待刷新综合纪录后再复测外部 NeqSim / DWSIM。"
+  "finding_title": "修掉三处 PPO 跳停奖励与窗口对齐缺陷后，第十二阶段 B v3（第 15 轮）在全部 20 类留出/工业机理考场恢复 100% 零跳停，并创 Hflash 工业达标率 93.2% 全历史新高。",
+  "finding": "在同一套配对考题上，修复前的 v2 第 17 轮曾在 FCCU 上出现 50% 跳停且积分液位回退；修复后的 v3 第 15 轮在全部 8 项高难切片与 20 类机理装置均实现 0% 跳停（FCCU 由 166.8 压回 18.6 零跳停、守恒液位由 22.7 压回 17.3 [较第十阶段降 52%]、增益反向首次降损 8.3% 至 35.6）。6 类工业机理达标率创 93.23% 全历史新高（均损 4.34 胜自整定PID 4.55 与静态模型MPC 13.21；TEP 0.37 降 19%、GasLib 1.07 降 41%、VAM 1.64 创新低），14 类留出机理达标率升至 81.0%（甲醇精馏 2.47 创新低且双胜 PID 3.04 与 MPC 2.91，苯-甲苯降 37% 至 2.37，脱丁烷塔降 9.4% 至 3.02）。云端最大梯度范数由 101,559 降至 1.73，彻底消除尖峰。",
+  "bottleneck_title": "梯度尖峰彻底清零后，当前 v3 更新十分平稳但步幅偏温和，长纯滞后（59.3）、牌号切换（28.6）与补料分批生物反应（52.2）仍需更深轮次推进。",
+  "bottleneck": "目前每轮 KL 稳在 0.0015–0.004、零早停零崩溃，先让 v3 顺跑至第 35 轮验收，再评估适度放松老师锚点权重以突破工业 3.62 纪录并进一步压低长纯滞后代价。",
+  "next_title": "第十二阶段 B v3 已推进至第 17 轮（88.6 万强化学习步、零拒收），云端 96 GB Blackwell 与本地 RTX 4090 双卡满载续跑。",
+  "next": "两卡正稳定冲刺第 35 轮（预计约 05:45 配对复测）；本地 RTX 5090 严格执行 00:00–10:30 夜间休眠静音，10:30 后自动并网成三卡加速。"
  },
  "timeline": [
+  {
+   "date": "2026-11-30 04:10",
+   "tone": "good",
+   "text": "Stage 12B v3 (with exact absorbing trip penalty, truncation-free PPO/KL anchoring, and Dual-Clip PPO; hot-swapped in place onto the live 96 GB Blackwell GPU) passed its round-15 paired exam with 100% safety (zero trips across all 8 hard Hflash slices and all 20 mechanistic suites). Compared directly to unpatched v2 round 17: FCCU dropped from 166.8 (50% fail) back to 18.6 (0% fail), conserving level improved from 22.7 to 17.3 (−52% vs. Stage 10), gain reversal dropped −8.3% to 35.6, industrial in-spec hit an all-time record of 93.23% (TEP 0.37 [−19%], GasLib 1.07 [−41%], VAM 1.64), held-out Methanol hit an all-time best of 2.47 (beating both PID and static-model MPC), and Benzene-Toluene dropped −37% to 2.37. Training stability jumped 50,000× (max grad norm 1.73 on cloud GPU, max KL 0.0043). Now at Hub round 17 (886k RL steps, zero rejected merges) on cloud 96 GB GPU + local RTX 4090.",
+   "text_zh": "第十二阶段 B v3（合入精确吸收态跳停悬崖、零截断偏置 PPO/KL 锚定与双裁剪 PPO，且原地热切至在跑的 96 GB Blackwell 显卡）通过第 15 轮配对验收：全部 8 项高难切片与 20 类机理考场恢复 100% 零跳停。直接对比修复前 v2 第 17 轮：FCCU 由 166.8（50% 跳停）压回 18.6（0% 跳停），守恒液位由 22.7 压回 17.3（较第十阶段降 52%），增益反向首次降损 8.3% 至 35.6；工业机理达标率创 93.23% 全历史新高（TEP 0.37 降 19%、GasLib 1.07 降 41%、VAM 1.64），留出甲醇精馏创 2.47 全历史新高（双胜 PID 与静态模型MPC），苯-甲苯降 37% 至 2.37；训练梯度稳定性提升 5 万倍（云端最大梯度范数 1.73、最大 KL 0.0043）。现已达第 17 轮（88.6 万步、零拒收），云端 96 GB 与本地 RTX 4090 继续双卡冲刺第 35 轮。"
+  },
+  {
+   "date": "2026-11-30 02:10",
+   "tone": "bad",
+   "text": "Early paired audit at Stage 12B v2 round 17 caught a classic RL reward-hacking bug before wasting compute: although long dead time (−13%), step load shocks (−16%), and industrial cost (4.10) improved, FCCU tripped (50% fail) and integrating levels drifted (+21%). Root-cause check confirmed (1) tripping charged only a one-step −500 and terminated early (cheaper than −6,000..−12,000 for fighting through hard plants), (2) 384-step rollout vs. 64-step parallel update windows injected truncation bias into PPO and KL, and (3) unclipped negative-advantage ratios spiked grad norms to 3,764–101,559. Stopped v2 cleanly (all checkpoints preserved), landed all three fixes with 11/11 unit tests, and relaunched clean Stage 12B v3.",
+   "text_zh": "第十二阶段 B v2 第 17 轮提前配对审计及时截获三处原则性 RL 缺陷：尽管长纯滞后（-13%）、阶跃负荷冲击（-16%）与工业均损（4.10）明显改善，但留出 FCCU 出现 50% 跳停且积分液位回退（+21%）。根因坐实为：（1）跳停仅扣一步 -500 便提前结束回合，反而比硬撑高难装置累计 -6,000~-12,000 代价更“划算”；（2）384 步采样与 64 步并行更新窗存在截断偏置，污染 PPO 与 KL 梯度；（3）负优势比值未做双裁剪导致梯度范数偶发飙至 3,764–101,559。随即平滑停掉 v2（原样保留全部权重），补齐三项修复与 11 项单测后重启干净的 Stage 12B v3。"
+  },
   {
    "date": "2026-11-30 00:40",
    "tone": "good",
@@ -625,13 +637,13 @@
  "runs": [],
  "sim_rl": {
   "state": "training",
-  "pill": "Stage 12B PPO round 9 · Round 6 exam: 6/8 hard slices improved, 100% safe",
-  "pill_zh": "第十二阶段 B 第 9 轮 · 第 6 轮首测 6/8 难点改善、零跳停",
-  "title": "Stage 12B PPO reached Hub round 9 after round 6 improved 6/8 hard Hflash slices with 100% safety across all 20 mechanistic suites",
-  "title_zh": "第十二阶段 B 强化学习推进至第 9 轮，第 6 轮首测 6/8 高难切片降损且全 20 类机理 100% 零跳停",
-  "text": "Local RTX 4090 (24×7, Critic EV 0.81–0.93, 99% GPU util) joined overnight alongside cloud GPU auto-rollover while local RTX 5090 pauses strictly during 00:00–10:30 quiet hours. Next paired milestone exam runs around rounds 15–20.",
-  "text_zh": "本地 RTX 4090（全天候，价值网络解释方差 0.81–0.93、显卡利用率 99%）已通宵接力协同云端显卡自动续跑，本地 RTX 5090 在 00:00–10:30 严格休眠静音。下一轮全量配对验收计划在第 15–20 轮合并后开展。",
-  "expected_replay": "2026-11-30T04:00:00+08:00"
+  "pill": "Stage 12B v3 PPO round 17 · 100% safe, 93.2% industrial in-spec record",
+  "pill_zh": "第十二阶段 B v3 第 17 轮 · 全考场零跳停、工业达标率 93.2% 新高",
+  "title": "Stage 12B v3 PPO reached Hub round 17 after round 15 restored 100% zero-trip safety and set a 93.2% industrial in-spec record",
+  "title_zh": "第十二阶段 B v3 强化学习推进至第 17 轮，第 15 轮配对复测恢复全考场 100% 零跳停并创工业达标率 93.2% 新高",
+  "text": "Cloud 96 GB Blackwell GPU (max grad norm 1.73, max KL 0.0043) and local RTX 4090 (24×7) are pushing cleanly toward round 35 (~05:45 CST) for the next paired exam; local RTX 5090 stays strictly silent during 00:00–10:30 quiet hours.",
+  "text_zh": "云端 96 GB Blackwell 显卡（最大梯度范数 1.73、最大 KL 0.0043）与本地 RTX 4090（全天候）正稳定冲刺第 35 轮（预计约 05:45 配对复测）；本地 RTX 5090 严格执行 00:00–10:30 休眠静音。",
+  "expected_replay": "2026-11-30T08:00:00+08:00"
  },
  "tables": [
   {
