@@ -27,13 +27,14 @@ from aio.nodiff_env import (
     NoDiffEnvFactory,
     PublicMPCTeacher,
     SequenceReplayBuffer,
+    _permute_priv_to_public,
     assert_train_seed_disjoint,
     assert_zero_leakage,
     collect_rollout_chunk,
     extract_belief_features,
     sanitize_train_seed,
 )
-from aio.nodiff_train import dagger_update_step, train
+from aio.nodiff_train import RunningScale, dagger_update_step, train
 from hflash.bench.suites import MECH_HELDOUT_FAMILIES, MECH_INDUSTRIAL_FAMILIES
 
 
@@ -340,3 +341,104 @@ def test_dagger_smooth_act_and_blind_anchor_zero_teacher_peeking(tmp_path: Path)
     assert st["mae"] == 0.0
     assert st["loss_blind_anc"] > 0.0
     assert st["grad_norm"] > 0.0
+
+
+def test_priv_features_public_slot_alignment_under_permute_slots():
+    """Verify `_permute_priv_to_public` aligns `physics_state_to_priv_features` 1-to-1 with public
+    `obs_raw` masks & Actor `rel_feat_last` slots on both synthetic & mech-dev `permute_slots=True` batches."""
+    for is_mech in (False, True):
+        if is_mech:
+            b = hflash.build_mech(4, seed=41_000_001, plants=ALLOWED_MECH_DEV[:2], dims="12x5", permute_slots=True, include_contrib=False)
+        else:
+            b = hflash.build(4, seed=41_000_002, dims="12x5", family="step_load_shock", permute_slots=True)
+        st = hflash.reset(b)
+        obs_pub = hflash.observe(b, st, 0, units="normalized", unpaired=False)
+        p_cv, p_mv, p_ed, p_cm, p_mm, _ = physics_state_to_priv_features(b, st, 0)
+        p_cv_p, p_mv_p, p_ed_p, p_cm_p, p_mm_p = _permute_priv_to_public(b, p_cv, p_mv, p_ed, p_cm, p_mm)
+        assert torch.equal(p_cm_p, obs_pub["cv_mask"].float())
+        assert torch.equal(p_mm_p, obs_pub["mv_mask"].float())
+        # Inactive public slots must have zero priv features
+        assert float((p_cv_p.abs().sum(-1) * (1.0 - p_cm_p)).max().item()) == 0.0
+        assert float((p_mv_p.abs().sum(-1) * (1.0 - p_mm_p)).max().item()) == 0.0
+
+
+def test_stage_b_ppo_critic_warm_and_ret_scale_persistence(tmp_path: Path):
+    """Verify `--critic-warm` freezes Actor on warmup rows while calibrating BeliefPrivCritic & `ret_scale`,
+    and `--resume` restores `ret_scale` and transitions cleanly into Actor PPO updates."""
+    rs = RunningScale(init_scale=15.0)
+    s1 = rs.update(torch.full((16,), 120.0))
+    assert abs(s1 - 120.0) < 1e-4 and rs.n == 1
+
+    init_dir = tmp_path / "stage_a"
+    train(
+        [
+            "--mode", "dagger",
+            "--out", str(init_dir),
+            "--seq", "d32,l1,h2,m4,g1,q,u,f1,r2",
+            "--w", "16",
+            "--device", "cpu",
+            "--no-grad-ckpt",
+            "--sizes", "12x5:1.0",
+            "--batch-12", "4",
+            "--mech-prob", "0.0",
+            "--prefetch-workers", "0",
+            "--teacher", "static",
+            "--teacher-horizon", "24",
+            "--rollout-steps", "24",
+            "--ahead", "8",
+            "--win-len", "16",
+            "--snap-stride", "8",
+            "--train-batch", "4",
+            "--updates-per-chunk", "1",
+            "--rows", "1",
+        ]
+    )
+    init_pt = init_dir / "last.pt"
+    init_actor = N.safe_torch_load(init_pt, map_location="cpu")["model"]["actor"]
+
+    ppo_dir = tmp_path / "stage_b_warm"
+    base_args = [
+        "--mode", "ppo",
+        "--init", str(init_pt),
+        "--out", str(ppo_dir),
+        "--device", "cpu",
+        "--no-grad-ckpt",
+        "--sizes", "12x5:1.0",
+        "--batch-12", "4",
+        "--mech-prob", "0.5",
+        "--mech-batch", "4",
+        "--unpaired", "0.25",
+        "--prefetch-workers", "0",
+        "--teacher", "static",
+        "--teacher-horizon", "24",
+        "--rollout-steps", "24",
+        "--ahead", "8",
+        "--win-len", "16",
+        "--snap-stride", "8",
+        "--train-batch", "4",
+        "--ppo-epochs", "2",
+        "--gamma", "0.995",
+        "--kl-coef", "0.02",
+        "--dagger-aux", "0.08",
+        "--smooth-act", "0.005",
+        "--critic-warm", "1",
+        "--critic-d", "64",
+        "--opt", "muon",
+        "--lr", "5e-4",
+        "--save-every", "1",
+    ]
+    # Row 1: critic-only warmup -> Actor weights MUST stay bit-exact, updates == 0, finite loss_v & ev
+    r1 = train(base_args + ["--rows", "1"])
+    assert r1["iter"] == 1 and r1["updates"] == 0
+    assert r1["grad_norm"] == 0.0 and math.isfinite(r1["loss_v"]) and math.isfinite(r1["ev"])
+    ck1 = N.safe_torch_load(ppo_dir / "last.pt", map_location="cpu")
+    assert "ret_scale" in ck1 and ck1["ret_scale"]["n"] == 1
+    for k, v in init_actor.items():
+        assert torch.equal(ck1["raw"]["actor"][k].float(), v.float()), f"Actor weight {k} moved during --critic-warm!"
+
+    # Row 2 via --resume: Actor now trains, updates > 0, ret_scale persists (n == 2)
+    r2 = train(base_args + ["--resume", "--rows", "1"])
+    assert r2["iter"] == 2 and r2["updates"] > 0
+    assert math.isfinite(r2["loss_pg"]) and math.isfinite(r2["ev"]) and math.isfinite(r2["loss_smooth"])
+    ck2 = N.safe_torch_load(ppo_dir / "last.pt", map_location="cpu")
+    assert ck2["ret_scale"]["n"] == 2

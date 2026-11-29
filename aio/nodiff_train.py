@@ -82,17 +82,30 @@ class EMA:
 class RunningScale:
     """Scalar running RMS tracker for linear return scaling (zero sigmoid distortion)."""
 
-    def __init__(self, init_scale: float = 10.0, decay: float = 0.99) -> None:
+    def __init__(self, init_scale: float = 15.0, decay: float = 0.98) -> None:
         self.mean_sq = float(init_scale) ** 2
         self.decay = float(decay)
+        self.n = 0
 
     def update(self, x: torch.Tensor) -> float:
         if x.numel() == 0:
             return self.scale
         sq = float(x.detach().float().square().mean().item())
         if math.isfinite(sq) and sq > 0.0:
-            self.mean_sq = self.decay * self.mean_sq + (1.0 - self.decay) * sq
+            # Fast exact online average on first few chunks so critic targets stabilize during --critic-warm
+            d = min(self.decay, float(self.n) / float(self.n + 1))
+            self.mean_sq = d * self.mean_sq + (1.0 - d) * sq
+            self.n += 1
         return self.scale
+
+    def state_dict(self) -> dict[str, Any]:
+        return dict(mean_sq=float(self.mean_sq), decay=float(self.decay), n=int(self.n))
+
+    def load_state_dict(self, st: dict[str, Any]) -> None:
+        if "mean_sq" in st and math.isfinite(float(st["mean_sq"])) and float(st["mean_sq"]) > 0.0:
+            self.mean_sq = float(st["mean_sq"])
+        if "n" in st:
+            self.n = max(0, int(st["n"]))
 
     @property
     def scale(self) -> float:
@@ -445,92 +458,132 @@ def rl_update_step(
     ent_coef: float = 1e-3,
     kl_coef: float = 0.02,
     dagger_aux: float = 0.0,
+    smooth_act: float = 0.0,
     huber_beta: float = 0.15,
     rel_id_coef: float = 0.02,
     clip: float = 1.0,
     grad_ckpt: bool = True,
+    critic_only: bool = False,
 ) -> dict[str, float]:
     """Single parallel `(B, T)` Belief-Aware Asymmetric PPO / GRPO update via `SeqAIO.steps_parallel`."""
-    net.train()
-    opt.zero_grad(set_to_none=True)
-    std_opt.zero_grad(set_to_none=True)
-    if rel_popt is not None:
-        rel_popt.zero_grad(set_to_none=True)
-
-    mean, _, mask, _, aux = net.steps_parallel(
-        mb["obs"],
-        mb["prev"],
-        mem_in=mb["mem_in"],
-        rel0=mb["rel0"],
-        ahead=mb["ahead"],
-        need_read=False,
-        grad_ckpt=grad_ckpt,
-        return_aux=True,
-    )
-    B, T, nmv = mean.shape
-    ls = log_std.view(1, 1, -1).expand(B, T, nmv) if log_std.ndim == 1 else log_std.view(1, 1, 1).expand(B, T, nmv)
-    new_logp, ent = squashed_gaussian_log_prob(mean, ls, mb["act_raw"], mask)
-
     valid = mb["step_valid"].float()
     v_sum = valid.sum().clamp_min(1.0)
-    log_ratio = (new_logp - mb["old_logp"]).clamp(-10.0, 10.0)
-    ratio = log_ratio.exp()
-    adv = mb["advantages"]
+    B, T = mb["step_valid"].shape
 
-    pg1 = ratio * adv
-    pg2 = ratio.clamp(1.0 - float(clip_eps), 1.0 + float(clip_eps)) * adv
-    l_pg = -(torch.minimum(pg1, pg2) * valid).sum() / v_sum
-    l_ent = -(ent * valid).sum() / v_sum
-
-    # Lightweight anti-forgetting KL anchor to Stage A reference policy mean
+    l_pg_val = 0.0
+    l_ent_val = 0.0
     l_kl_val = 0.0
-    l_kl = mean.sum() * 0.0
-    if kl_coef > 0.0 and mb.get("ref_mean") is not None:
-        kl_step = (0.5 * ((mean - mb["ref_mean"]) ** 2) * mask).sum(dim=-1) / mask.sum(dim=-1).clamp_min(1.0)
-        l_kl = (kl_step * valid).sum() / v_sum
-        l_kl_val = float(l_kl.detach().item())
-
-    # Optional told-only DAgger auxiliary stabilizer
     l_dag_val = 0.0
-    l_dag = mean.sum() * 0.0
-    if dagger_aux > 0.0 and mb.get("act_teacher") is not None:
-        told_f = mb["told_mask"].float()[:, None, None]
-        w_el = told_f * valid[:, :, None] * mask * mb["shock_weight"][:, :, None]
-        if float(w_el.sum().item()) > 0.0:
-            a_det = torch.tanh(mean) * mask
-            l_dag = (F.smooth_l1_loss(a_det, mb["act_teacher"], beta=float(huber_beta), reduction="none") * w_el).sum() / w_el.sum().clamp_min(1.0)
-            l_dag_val = float(l_dag.detach().item())
-
+    l_smooth_val = 0.0
     l_rel_val = 0.0
-    l_rel = mean.sum() * 0.0
+    clip_frac = 0.0
+    approx_kl = 0.0
+    grad_norm = 0.0
+    act_rms = 0.0
+    act_sat = 0.0
     rel_stats: dict[str, float] = {}
-    if rel_probe is not None and rel_id_coef > 0.0 and aux.get("rel_feat") is not None and mb.get("rel_true") is not None:
-        l_rel, rel_stats = _compute_rel_probe_loss(
-            rel_probe,
-            aux["rel_feat"],
-            mb["rel_true"],
-            mb["rows_mask"],
-            mb["mv_mask"],
-            mb["link"],
-            mb["told_mask"],
-        )
-        l_rel_val = float(l_rel.detach().item())
 
-    total_loss = l_pg + float(ent_coef) * l_ent + float(kl_coef) * l_kl + float(dagger_aux) * l_dag + float(rel_id_coef) * l_rel
-    total_loss.backward()
-    grad_norm = float(clip_actor_grad(net, opt, clip))
-    torch.nn.utils.clip_grad_norm_([log_std], clip)
-    if math.isfinite(grad_norm):
-        opt.step()
-        std_opt.step()
+    if not critic_only:
+        net.train()
+        opt.zero_grad(set_to_none=True)
+        std_opt.zero_grad(set_to_none=True)
+        if rel_popt is not None:
+            rel_popt.zero_grad(set_to_none=True)
+
+        mean, _, mask, _, aux = net.steps_parallel(
+            mb["obs"],
+            mb["prev"],
+            mem_in=mb["mem_in"],
+            rel0=mb["rel0"],
+            ahead=mb["ahead"],
+            need_read=False,
+            grad_ckpt=grad_ckpt,
+            return_aux=True,
+        )
+        B, T, nmv = mean.shape
+        ls = log_std.view(1, 1, -1).expand(B, T, nmv) if log_std.ndim == 1 else log_std.view(1, 1, 1).expand(B, T, nmv)
+        new_logp, ent = squashed_gaussian_log_prob(mean, ls, mb["act_raw"], mask)
+
+        log_ratio = (new_logp - mb["old_logp"]).clamp(-10.0, 10.0)
+        ratio = log_ratio.exp()
+        adv = mb["advantages"]
+
+        pg1 = ratio * adv
+        pg2 = ratio.clamp(1.0 - float(clip_eps), 1.0 + float(clip_eps)) * adv
+        l_pg = -(torch.minimum(pg1, pg2) * valid).sum() / v_sum
+        l_ent = -(ent * valid).sum() / v_sum
+        l_pg_val = float(l_pg.detach().item())
+        l_ent_val = float((-l_ent).detach().item())
+
+        # Lightweight anti-forgetting KL anchor to Stage A reference policy mean
+        l_kl = mean.sum() * 0.0
+        if kl_coef > 0.0 and mb.get("ref_mean") is not None:
+            kl_step = (0.5 * ((mean - mb["ref_mean"]) ** 2) * mask).sum(dim=-1) / mask.sum(dim=-1).clamp_min(1.0)
+            l_kl = (kl_step * valid).sum() / v_sum
+            l_kl_val = float(l_kl.detach().item())
+
+        # Optional told-only DAgger auxiliary stabilizer
+        a_det = torch.tanh(mean) * mask
+        l_dag = mean.sum() * 0.0
+        if dagger_aux > 0.0 and mb.get("act_teacher") is not None:
+            told_f = mb["told_mask"].float()[:, None, None]
+            w_el = told_f * valid[:, :, None] * mask * mb["shock_weight"][:, :, None]
+            if float(w_el.sum().item()) > 0.0:
+                l_dag = (F.smooth_l1_loss(a_det, mb["act_teacher"], beta=float(huber_beta), reduction="none") * w_el).sum() / w_el.sum().clamp_min(1.0)
+                l_dag_val = float(l_dag.detach().item())
+
+        # Optional lightweight anti-chatter smoothness on deterministic mean actions (keeps reward undistorted)
+        l_sm = mean.sum() * 0.0
+        if smooth_act > 0.0 and a_det.shape[1] >= 2:
+            da = a_det[:, 1:] - a_det[:, :-1]
+            sm_m = valid[:, 1:, None] * valid[:, :-1, None] * mask[:, 1:] * mask[:, :-1]
+            if float(sm_m.sum().item()) > 0.0:
+                l_sm = (F.smooth_l1_loss(da, torch.zeros_like(da), beta=0.10, reduction="none") * sm_m).sum() / sm_m.sum().clamp_min(1.0)
+                l_smooth_val = float(l_sm.detach().item())
+
+        l_rel = mean.sum() * 0.0
+        if rel_probe is not None and rel_id_coef > 0.0 and aux.get("rel_feat") is not None and mb.get("rel_true") is not None:
+            l_rel, rel_stats = _compute_rel_probe_loss(
+                rel_probe,
+                aux["rel_feat"],
+                mb["rel_true"],
+                mb["rows_mask"],
+                mb["mv_mask"],
+                mb["link"],
+                mb["told_mask"],
+            )
+            l_rel_val = float(l_rel.detach().item())
+
+        total_loss = (
+            l_pg
+            + float(ent_coef) * l_ent
+            + float(kl_coef) * l_kl
+            + float(dagger_aux) * l_dag
+            + float(smooth_act) * l_sm
+            + float(rel_id_coef) * l_rel
+        )
+        total_loss.backward()
+        grad_norm = float(clip_actor_grad(net, opt, clip))
+        torch.nn.utils.clip_grad_norm_([log_std], clip)
+        if math.isfinite(grad_norm):
+            opt.step()
+            std_opt.step()
+            with torch.no_grad():
+                log_std.clamp_(math.log(0.03), math.log(0.50))
+            if rel_probe is not None and rel_popt is not None:
+                torch.nn.utils.clip_grad_norm_(rel_probe.parameters(), clip)
+                rel_popt.step()
+
         with torch.no_grad():
-            log_std.clamp_(math.log(0.03), math.log(0.50))
-        if rel_probe is not None and rel_popt is not None:
-            torch.nn.utils.clip_grad_norm_(rel_probe.parameters(), clip)
-            rel_popt.step()
+            clip_frac = float((((ratio - 1.0).abs() > float(clip_eps)).float() * valid).sum().item() / float(v_sum.item()))
+            approx_kl = float((((ratio - 1.0) - log_ratio) * valid).sum().item() / float(v_sum.item()))
+            m_act = valid[:, :, None] * mask
+            act_rms = float(((a_det * a_det * m_act).sum() / m_act.sum().clamp_min(1.0)).sqrt().item())
+            act_sat = float((((a_det.abs() > 0.95) & (m_act > 0.5)).float().sum() / m_act.sum().clamp_min(1.0)).item())
 
     # Belief-Aware Asymmetric Critic update V(s_t, b_t)
     v_loss_val = 0.0
+    ev_val = 0.0
     if critic is not None and copt is not None and mb.get("priv_cv") is not None and mb.get("returns") is not None:
         critic.train()
         copt.zero_grad(set_to_none=True)
@@ -553,22 +606,23 @@ def rl_update_step(
         torch.nn.utils.clip_grad_norm_(critic.parameters(), clip)
         copt.step()
         v_loss_val = float(l_v.detach().item())
-
-    with torch.no_grad():
-        clip_frac = float((((ratio - 1.0).abs() > float(clip_eps)).float() * valid).sum().item() / float(v_sum.item()))
-        approx_kl = float((((ratio - 1.0) - log_ratio) * valid).sum().item() / float(v_sum.item()))
-        a_det = torch.tanh(mean) * mask
-        m_act = valid[:, :, None] * mask
-        act_rms = float(((a_det * a_det * m_act).sum() / m_act.sum().clamp_min(1.0)).sqrt().item())
-        act_sat = float((((a_det.abs() > 0.95) & (m_act > 0.5)).float().sum() / m_act.sum().clamp_min(1.0)).item())
+        with torch.no_grad():
+            v_y = mb["returns"][mb["step_valid"]]
+            v_p = v_pred.detach()[mb["step_valid"]]
+            if v_y.numel() > 1:
+                var_y = float(v_y.var(unbiased=False).item())
+                if var_y > 1e-8:
+                    ev_val = max(-5.0, min(1.0, 1.0 - float((v_y - v_p).var(unbiased=False).item()) / var_y))
 
     out = dict(
-        loss_pg=float(l_pg.detach().item()),
+        loss_pg=l_pg_val,
         loss_v=v_loss_val,
+        ev=ev_val,
         loss_kl=l_kl_val,
         loss_dag=l_dag_val,
+        loss_smooth=l_smooth_val,
         loss_rel=l_rel_val,
-        ent=float((-l_ent).detach().item()),
+        ent=l_ent_val,
         std=float(log_std.detach().exp().mean().item()),
         clip_frac=clip_frac,
         approx_kl=approx_kl,
@@ -644,6 +698,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--fail-penalty", type=float, default=0.0, help="Optional extra terminal cliff beyond Hflash L_FAIL=500")
     ap.add_argument("--critic-lr", type=float, default=3e-4)
     ap.add_argument("--critic-d", type=int, default=256)
+    ap.add_argument("--critic-warm", type=int, default=0, help="Stage B PPO critic-only warmup rows before Actor/MuLoCo updates start")
 
     # Optimizer, Schedule, Probe, EMA
     ap.add_argument("--opt", choices=("muon", "adamw"), default="muon")
@@ -878,6 +933,8 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
 
     replay = SequenceReplayBuffer(max_chunks_per_size=a.replay_chunks)
     ret_scale = RunningScale(init_scale=15.0)
+    if resumed and init_ck is not None and isinstance(init_ck.get("ret_scale"), dict):
+        ret_scale.load_state_dict(init_ck["ret_scale"])
     sample_rng = torch.Generator(device="cpu").manual_seed(seed_base + 7)
     metrics_path = a.out / "metrics.jsonl"
 
@@ -918,6 +975,7 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
             payload["copt"] = copt.state_dict()
         if log_std is not None:
             payload["log_std"] = log_std.detach().cpu()
+            payload["ret_scale"] = ret_scale.state_dict()
         if diloco is not None:
             payload["diloco"] = diloco.state_meta()
         atomic_save(payload, a.out / f"{name}.pt")
@@ -1197,6 +1255,12 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
 
                 n_subwins = max(1, (a.rollout_steps - a.ahead) // max(1, a.win_len))
                 n_rl_steps = max(1, int(a.ppo_epochs) * n_subwins)
+                critic_only = (
+                    a.mode == "ppo"
+                    and a.critic_warm > 0
+                    and cur_row <= a.critic_warm
+                    and not (diloco is not None and diloco.round > 0)
+                )
                 for _ in range(n_rl_steps):
                     cur_lr = (
                         diloco.hub_lr
@@ -1226,22 +1290,25 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
                         ent_coef=a.ent_coef,
                         kl_coef=a.kl_coef,
                         dagger_aux=a.dagger_aux,
+                        smooth_act=a.smooth_act,
                         huber_beta=a.huber_beta,
                         rel_id_coef=a.rel_id_coef,
                         clip=a.clip,
                         grad_ckpt=a.grad_ckpt,
+                        critic_only=critic_only,
                     )
-                    if ema is not None:
-                        ema.update(net)
-                    updates += 1
-                    row_updates += 1
+                    if not critic_only:
+                        if ema is not None:
+                            ema.update(net)
+                        updates += 1
+                        row_updates += 1
                     _acc(ust)
 
             samples += row_env_steps
 
-            # Elastic MuLoCo sync at clean row boundary
+            # Elastic MuLoCo sync at clean row boundary (skip empty actor deltas during --critic-warm)
             diloco_res = None
-            if diloco is not None:
+            if diloco is not None and row_updates > 0:
                 diloco.record(row_updates, row_env_steps)
                 diloco_res = diloco.maybe_sync(net, critic, rel_probe=rel_probe)
                 if diloco_res and diloco_res.get("accepted") and ema is not None:
