@@ -1,26 +1,32 @@
 {
- "as_of": "2026-11-30T13:50:00+08:00",
+ "as_of": "2026-11-30T23:08:00+08:00",
  "status": {
-  "pill": "Stage 12B v3 public weights released (r82) · 3-GPU training live at round 117 (6.58M steps)",
-  "pill_zh": "第十二阶段 B v3 公开权重已发布（第 82 轮）· 三卡推进至第 117 轮（658 万步）"
+  "pill": "Stage 12B v3 (r82) published · Official AIOGym-Bench H5 0–100 scores live (round 134)",
+  "pill_zh": "第十二阶段 B v3（第 82 轮）已发布 · 已全面统一为 0–100 标准基准分（第 134 轮）"
  },
  "insights": {
-  "finding_title": "Stage 12B v3 round-82 weights are now published across GitHub, Hugging Face, ModelScope, and live site replays — 100% zero-trip safety with 93.3% industrial and 81.9% held-out in-spec records.",
-  "finding": "Compared to Stage 10, every single Hflash industrial suite improved (mean cost 4.83 → 4.12 beating both self-tuning PID 4.55 and static-model MPC 13.21; in-spec 84.1% → 93.3%; GasLib 0.97, TEP 0.32, VAM 1.73), held-out mechanistic safety rose from 96.4% to 100.0% (median 3.33 → 3.00, 7/12 beat PID; Debutanizer 1.68 [−69%], Methanol 2.08 [−50%], BSM1 95.6 pts on 0–100 exam), and on the unseen multi-scale random batches r82 still beats PID on 24×10 (56.3) and 48×20 (60.1) while improving hidden-pairing blind control to 21.6.",
-  "bottleneck_title": "Mid-anneal checkpoint r102 set new single-plant records (FCCU 14.85, Methanol 1.82, boundary parking 25.51) but dipped on 48×20 (44.1 vs. r82 60.1).",
-  "bottleneck": "Large-scale 48×20 generalization and synthetic integrating-level drift remain sensitive during constant/mid-decay PPO updates; r82 remains the strongest all-around release checkpoint while learning rate continues decaying toward zero.",
-  "next_title": "Three-GPU cluster is finishing cosine annealing (now round 117 / 6.58M RL steps, lr = 7.1e-6, zero rejected merges).",
-  "next": "Once cosine decay finishes (~round 140), we will run the final full exam (including multi-scale 256-plant check and external NeqSim 3.30 / DWSIM 10.3 commercial simulators) and refresh open weights again if the final checkpoint beats r82."
+  "finding_title": "On the official AIOGym-Bench H5 0–100 scale (0 = valves frozen, 100 = oracle MPC), Stage 12B v3 r82 beats static-model MPC on industrial plants and drift, and beats PID on large 24×10 / 48×20 plants.",
+  "finding": "With 100% zero-trip safety across all synthetic and industrial suites, r82 scores 61.4 on mech-industrial (+28.8 over static-model MPC 32.6), 59.6 on permanent drift shift-12x5 (+16.5 over MPC 43.1), 24.8 on 24×10 (+12.3 over PID 12.5), and 24.0 on 48×20 (+25.6 over PID −1.6). Zero-shot mechanistic highlights include Crystallizer 112.4, Debutanizer 108.2, GasLib-24 100.5, Williams–Otto 98.6, BSM1 95.0, VAM 87.7, and FCCU 49.4; external commercial simulators reach 93.8 (NeqSim) and 90.8 (DWSIM).",
+  "bottleneck_title": "The 0–100 benchmark exposes four clear gaps: standard synth-12x5 (31.0), concurrent faults (15.8), blind pairing (−6.0), and fed-batch bioreactor (−81.5).",
+  "bottleneck": "In-spec rates alone masked large tracking-cost gaps: synth-12x5 still trails self-tuning PID (56.9) and static-model MPC (75.1), fault-12x5 trails PID (57.3), unpaired-12x5 stays near hold, and a single fed-batch bioreactor failure pulls mech-heldout down to 47.9 (85.7% safe) vs. PID 78.4.",
+  "next_title": "Stage 12B v3 has reached its 20k-step cosine floor (round 134, 9.45M steps) — next step is targeted Stage 13.",
+  "next": "Round 133 did not surpass r82 overall (higher on mech-industrial 62.5 and fault-12x5 19.9, lower on 24×10 21.6 and 48×20 17.7). Next we will wrap up Stage 12B v3 and directly attack standard 12×5 tracking precision, concurrent faults, blind active probing, and nonlinear batch reactors."
  },
  "insights_zh": {
-  "finding_title": "第十二阶段 B v3 第 82 轮权重现已同步发布至 GitHub、Hugging Face、ModelScope 与在线动态回放：全考场 100% 零跳停，工业（93.3%）与留出（81.9%）达标率双创纪录。",
-  "finding": "较第十阶段公开权重，6 类大型工业机理全线提分（平均代价 4.83 → 4.12 双胜自整定PID 4.55 与静态模型MPC 13.21；达标率 84.1% → 93.3%；GasLib 0.97、TEP 0.32、VAM 1.73）；14 类留出机理安全率由 96.4% 升至 100.0%（中位代价 3.33 → 3.00、7/12 类胜 PID：脱丁烷塔 1.68 降 69%、甲醇精馏 2.08 降 50%、BSM1 在 0–100 考场达 95.6 分）；原有未见多尺寸随机批上，24×10（56.3）与 48×20（60.1）继续稳胜 PID，盲控升至 21.6 分。",
-  "bottleneck_title": "余弦退火中段第 102 轮虽在单厂再创纪录（FCCU 14.85、甲醇 1.82、贴边停靠 25.51），但 48×20 大尺寸出现回落（44.1 vs 第 82 轮 60.1）。",
-  "bottleneck": "因此本次公开发布严格择优锁定综合最均衡的第 82 轮；大尺寸 48×20 泛化与合成积分液位漂移仍是退火后段与下一阶段重点关注项。",
-  "next_title": "三卡集群继续推进余弦退火收官（现已至第 117 轮 / 658 万步、学习率 7.1e-6、零拒收）。",
-  "next": "余弦退火收官（约第 140 轮）后，将对终版权重执行全考场复测（含多尺寸 256 批与外部 NeqSim 3.30 / DWSIM 10.3 商业仿真）；若全面反超第 82 轮则立即再刷新一版公开权重。"
+  "finding_title": "回到官方 AIOGym-Bench H5 的 0–100 标准基准分（阀门不动 0 分，oracle MPC 100 分）：第十二阶段 B v3 第 82 轮在大尺寸耦合、工况漂移与大型工业机理上优势明确。",
+  "finding": "在全部随机与大型工业赛道 100% 零跳停前提下，第 82 轮在大型工业机理（61.4，超静态模型MPC 32.6 达 +28.8）与永久漂移 shift-12x5（59.6，超 MPC 43.1 达 +16.5）大幅领先静态模型MPC，在 24×10（24.8 vs PID 12.5）与 48×20（24.0 vs PID −1.6）大幅领先自整定PID；零样本机理单项结晶器 112.4、脱丁烷塔 108.2、GasLib-24 100.5、Williams–Otto 98.6、BSM1 95.0、VAM 87.7、FCCU 49.4，外部商业仿真 NeqSim 93.8、DWSIM 90.8 双胜 PID。",
+  "bottleneck_title": "0–100 标准基准分同时清晰暴露四处主要短板：标准 12×5（31.0）、并发故障（15.8）、隐藏配对盲控（−6.0）与补料生物反应（−81.5）。",
+  "bottleneck": "单纯看达标率容易掩盖稳态跟踪代价差距：标准 synth-12x5 仍明显落后自整定PID（56.9）与静态模型MPC（75.1），并发故障 fault-12x5 落后 PID（57.3），完全隐藏配对盲控仍在 0 分附近，且补料分批生物反应器单厂拖累使 14 类留出机理均分停在 47.9（安全率 85.7% vs PID 78.4）。",
+  "next_title": "第十二阶段 B v3 已触达 2 万步余弦学习率底端（第 134 轮、945 万步），准备收官切入第十三阶段。",
+  "next": "末段第 133 轮虽将大型工业机理提至 62.5、并发故障提至 19.9，但 24×10（21.6）与 48×20（17.7）回落，综合不及第 82 轮。下一步拟结束第十二阶段 B v3，集中攻克标准 12×5 跟踪精度、并发故障、盲控主动试阀与非线性批处理反应釜。"
  },
  "timeline": [
+  {
+   "date": "2026-11-30 23:08",
+   "tone": "good",
+   "text": "Aligned all reporting (Website Section 03, GitHub, Hugging Face, ModelScope) back to the official AIOGym-Bench H5 0–100 benchmark scale (0 = valves frozen, 100 = causal oracle MPC) across all 8 frozen unseen tracks (rounds 0 → 133). Stage 12B v3 r82 leads static-model MPC on mech-industrial (61.4 vs. 32.6) and shift-12x5 (59.6 vs. 43.1) and leads self-tuning PID on 24×10 (24.8 vs. 12.5) and 48×20 (24.0 vs. −1.6), while exposing clear gaps on synth-12x5 (31.0), fault-12x5 (15.8), unpaired-12x5 (−6.0), and fed-batch bioreactor (−81.5). Cosine-decay endpoint r133 (9.45M steps) lifted mech-industrial to 62.5 and fault-12x5 to 19.9 but dipped on 48×20 (17.7), confirming r82 as the best all-around release.",
+   "text_zh": "已将网站第 03 节、GitHub、Hugging Face 与 ModelScope 全部成绩严格统一回官方 AIOGym-Bench H5 的 0–100 标准基准分（阀门不动 0 分，oracle MPC 100 分），并补齐全部 8 条冻结赛道（第 0 → 133 轮）配对审计。第 82 轮在大型工业机理（61.4 vs 32.6）与永久漂移（59.6 vs 43.1）大幅领先静态模型MPC，在 24×10（24.8 vs 12.5）与 48×20（24.0 vs −1.6）大幅领先自整定PID，同时也如实呈现标准 12×5（31.0）、并发故障（15.8）、盲控（−6.0）与补料生物反应（−81.5）的差距；余弦末段第 133 轮（945 万步）虽将大型工业机理提至 62.5、故障提至 19.9，但 48×20 回落至 17.7，综合仍以第 82 轮为最佳公开版本。"
+  },
   {
    "date": "2026-11-30 13:50",
    "tone": "good",
@@ -661,33 +667,45 @@
  "runs": [],
  "sim_rl": {
   "state": "training",
-  "pill": "Stage 12B v3 PPO round 117 (6.58M steps, cosine decay) · r82 weights published across GH / HF / MS",
-  "pill_zh": "第十二阶段 B v3 第 117 轮（658 万步、余弦退火中）· 第 82 轮权重已同步发布至全平台",
-  "title": "Stage 12B v3 public checkpoint (r82) shipped across GitHub, Hugging Face, ModelScope, and live replays while cosine annealing continues past round 117",
-  "title_zh": "第十二阶段 B v3 公开权重（第 82 轮）已同步发布至 GitHub、Hugging Face、ModelScope 与在线回放，三卡余弦退火持续推进至第 117 轮",
-  "text": "Training runs purely black-box on Hflash (9 procedural families + 18 mechanistic dev plants) with 384-step Asymmetric PPO across cloud 96 GB Blackwell, local RTX 5090 (00:00–10:30 quiet hours enforced), and local RTX 4090. Cosine learning-rate decay (12k→20k steps) is now halfway through; a final full exam plus external NeqSim/DWSIM re-check follows completion.",
-  "text_zh": "当前在 Hflash 训练池（9 类高难随机族 + 18 类开发机理装置）上采用纯黑盒 384 步非对称 PPO，由云端 96 GB Blackwell、本地 RTX 5090（严格执行 00:00–10:30 静音）与本地 RTX 4090 三卡协同推进。余弦退火精调（1.2 万→2 万步）已过半，收官后将做最终全量及外部 NeqSim / DWSIM 复测。",
-  "expected_replay": "2026-11-30T17:00:00+08:00"
+  "pill": "Stage 12B v3 round 134 (9.45M steps, cosine floor) · r82 weights live across GH / HF / MS",
+  "pill_zh": "第十二阶段 B v3 第 134 轮（945 万步，余弦末段）· 第 82 轮权重已发布全平台",
+  "title": "Stage 12B v3 finished its 20k-step cosine decay (round 134, 9.45M steps); official 0–100 H5 audit confirms r82 as the best release checkpoint",
+  "title_zh": "第十二阶段 B v3 已完成 2 万步余弦退火（第 134 轮、945 万步），官方 0–100 基准审计确认第 82 轮为当前最佳公开权重",
+  "text": "Purely black-box 384-step Asymmetric PPO on Hflash (9 procedural families + 18 mechanistic dev plants) reached round 134 (lr = 2.25e-6, zero rejected merges). Round 133 edged higher on mech-industrial (62.5) and faults (19.9) but slipped on 48×20 (17.7 vs. r82 24.0), so r82 stays published while we prepare targeted Stage 13 improvements.",
+  "text_zh": "基于 Hflash（9 类随机族 + 18 类开发机理装置）的纯黑盒 384 步非对称 PPO 已推进至第 134 轮（学习率 2.25e-6、零拒收）。第 133 轮虽在大型工业机理（62.5）与故障（19.9）略升，但 48×20 回落至 17.7（第 82 轮 24.0），因此公开权重锁定综合更佳的第 82 轮，准备切入针对性第十三阶段。",
+  "expected_replay": "2026-12-01T11:30:00+08:00"
  },
  "tables": [
   {
    "chart": true,
-   "title": "Unseen multi-scale random plants (0–100 scale, Stage 12B v3 round 82)",
-   "title_zh": "未见多尺寸随机装置零样本成绩（0–100 分制，第十二阶段 B v3 第 82 轮）",
-   "note": "Same fixed unseen batches (256 × 12×5, 64 × 24×10, 32 × 48×20; 0 = valves frozen, 100 = oracle MPC). Stage 12 trained purely on Hflash without training on this legacy random generator, yet still beats self-tuning PID on 24×10 (+3.3) and 48×20 (+3.9) and reaches 21.6 on hidden-pairing blind control (up from Stage 10 public 20.6).",
-   "note_zh": "在同一批固定未见随机装置上零样本复测（256 台 12×5、64 台 24×10、32 台 48×20；阀门不动 0 分，oracle MPC 100 分）。第十二阶段全程只在 Hflash 上训练、未再使用旧版随机生成器，仍在大尺寸 24×10（+3.3）与 48×20（+3.9）稳胜自整定PID，且不告知配对盲控达 21.6 分（高于第十阶段公开权重 20.6）。",
+   "title": "Official AIOGym-Bench H5 tracks (0–100 scale, Stage 12B v3 round 82)",
+   "title_zh": "AIOGym-Bench H5 官方各赛道基准分（0–100 分制，第十二阶段 B v3 第 82 轮）",
+   "note": "0 = valves frozen, 100 = causal oracle MPC (360 steps, 100% zero-trip safety for the Model on all six tracks). Unpaired blind control (unpaired-12x5, 64 units): −6.0 at r82 (+3.1 at r34, −1.9 at r133; MPC 75.1).",
+   "note_zh": "阀门不动 0 分，oracle MPC 100 分（360 步，模型在下方全部 6 条赛道均为 100% 零跳停）。完全隐藏配对盲控 unpaired-12x5（64 台）：第 82 轮 −6.0（第 34 轮 +3.1、第 133 轮 −1.9，静态模型MPC 75.1）。",
    "cols": [
     [
-     "12×5 (256 units)",
-     "12×5（256 台）"
+     "mech-industrial (6)",
+     "大型工业机理（6）"
     ],
     [
-     "24×10 (64 units)",
-     "24×10（64 台）"
+     "shift-12x5 (32)",
+     "永久漂移 12×5（32）"
     ],
     [
-     "48×20 (32 units)",
-     "48×20（32 台）"
+     "synth-12x5 (64)",
+     "标准 12×5（64）"
+    ],
+    [
+     "synth-24x10 (32)",
+     "大规模 24×10（32）"
+    ],
+    [
+     "synth-48x20 (16)",
+     "超大规模 48×20（16）"
+    ],
+    [
+     "fault-12x5 (32)",
+     "并发故障 12×5（32）"
     ]
    ],
    "rows": [
@@ -696,9 +714,12 @@
      "name": "Model (Stage 12B v3 r82)",
      "name_zh": "模型（第十二阶段 B v3 第 82 轮）",
      "v": [
-      "45.0",
-      "56.3",
-      "60.1"
+      "61.4",
+      "59.6",
+      "31.0",
+      "24.8",
+      "24.0",
+      "15.8"
      ]
     },
     {
@@ -706,9 +727,12 @@
      "name": "Static-model MPC",
      "name_zh": "静态模型MPC",
      "v": [
-      "91.2",
-      "97.9",
-      "98.3"
+      "32.6",
+      "43.1",
+      "75.1",
+      "85.6",
+      "37.7",
+      "56.8"
      ]
     },
     {
@@ -716,57 +740,96 @@
      "name": "Self-tuning PID",
      "name_zh": "自整定PID",
      "v": [
-      "48.6",
-      "53.0",
-      "56.2"
+      "65.8",
+      "61.8",
+      "56.9",
+      "12.5",
+      "-1.6",
+      "57.3"
      ]
     }
    ]
   },
   {
-   "title": "Zero-shot control cost across Hflash mechanistic arenas & external commercial simulators (lower is better)",
-   "title_zh": "Hflash 零样本机理考场与外部商业仿真控制代价总览（越低越好）",
-   "note": "Strictly isolated from training; every controller runs the exact same plants, shocks, and noise seeds with 100% zero-trip safety for the Model. *NeqSim & DWSIM were measured on Stage 12A r7 and will be re-tested after Stage 12B annealing completes.",
-   "note_zh": "所有考场均与训练严格隔离，模型全部实现 100% 零跳停。*NeqSim 与 DWSIM 为阶段 A 第 7 轮实测，阶段 B 余弦退火收官后将复测更新。",
+   "chart": true,
+   "dots": true,
+   "title": "Zero-shot unseen mechanistic industrial & chemical plants (0–100 H5 scale, Stage 12B v3 r82)",
+   "title_zh": "未见工业与化工机理装置零样本分项成绩（0–100 分制，第十二阶段 B v3 第 82 轮）",
+   "note": "Every plant below is strictly excluded from training (mech-industrial mean 61.4 [100% safe], mech-heldout mean 47.9 [85.7% safe vs. PID 78.4 / MPC 88.7]). Green dot = Model, blue tick = Static-model MPC, grey tick = Self-tuning PID, dashed line = oracle MPC (100).",
+   "note_zh": "下方 13 类工业与化工机理装置在训练中严格隔离（大型工业均分 61.4 [零跳停]、留出机理均分 47.9 [安全率 85.7% vs PID 78.4 / MPC 88.7]）。绿点为模型，蓝杠为静态模型MPC，灰杠为自整定PID，虚线为 oracle MPC（100 分）。",
    "cols": [
     [
-     "Hflash Industrial (6)",
-     "Hflash 工业机理（6 类）"
+     "Crystallizer",
+     "结晶器"
     ],
     [
-     "Hflash Held-out (14, med)",
-     "Hflash 留出机理（14 类中位）"
+     "Debutanizer column",
+     "脱丁烷塔"
     ],
     [
-     "NeqSim 3.30 (5×5)*",
-     "NeqSim 3.30（5×5）*"
+     "GasLib-24 pipeline",
+     "GasLib 燃气管网"
     ],
     [
-     "DWSIM 10.3 (5×3)*",
-     "DWSIM 10.3（5×3）*"
+     "Williams–Otto reactor",
+     "Williams–Otto 反应器"
+    ],
+    [
+     "BSM1 wastewater",
+     "BSM1 污水处理"
+    ],
+    [
+     "VAM vinyl acetate",
+     "VAM 醋酸乙烯装置"
+    ],
+    [
+     "Benzene–Toluene col.",
+     "苯–甲苯精馏塔"
+    ],
+    [
+     "FCCU cat cracker",
+     "FCCU 催化裂化"
+    ],
+    [
+     "TEP (Tennessee Eastman)",
+     "TEP 田纳西–伊斯曼"
+    ],
+    [
+     "Paper headbox",
+     "造纸流浆箱"
+    ],
+    [
+     "TEP-9 (9-MV plantwide)",
+     "TEP（9 阀门大版）"
+    ],
+    [
+     "Methanol column",
+     "甲醇精馏塔"
+    ],
+    [
+     "Fed-batch bioreactor",
+     "补料分批生物反应器"
     ]
    ],
    "rows": [
     {
      "key": "net",
-     "name": "Model (Stage 12B v3 r82, 0% trips)",
-     "name_zh": "模型（第十二阶段 B v3 第 82 轮，零跳停）",
+     "name": "Model (Stage 12B v3 r82)",
+     "name_zh": "模型（第十二阶段 B v3 第 82 轮）",
      "v": [
-      "4.12 (93.3%)",
-      "3.00 (81.9%)",
-      "2.58*",
-      "2.14*"
-     ]
-    },
-    {
-     "key": "pi",
-     "name": "Self-tuning PID",
-     "name_zh": "自整定PID",
-     "v": [
-      "4.55",
-      "— (mean 5.05)",
-      "3.73",
-      "4.05"
+      "112.4",
+      "108.2",
+      "100.5",
+      "98.6",
+      "95.0",
+      "87.7",
+      "77.3",
+      "49.4",
+      "41.5",
+      "15.2",
+      "9.6",
+      "5.7",
+      "-81.5"
      ]
     },
     {
@@ -774,148 +837,84 @@
      "name": "Static-model MPC",
      "name_zh": "静态模型MPC",
      "v": [
-      "13.21",
-      "— (mean 2.99)",
-      "1.42",
-      "1.02"
+      "114.8",
+      "118.2",
+      "-99.9",
+      "100.0",
+      "99.4",
+      "96.6",
+      "97.6",
+      "49.1",
+      "43.6",
+      "49.9",
+      "15.4",
+      "97.1",
+      "101.4"
+     ]
+    },
+    {
+     "key": "pi",
+     "name": "Self-tuning PID",
+     "name_zh": "自整定PID",
+     "v": [
+      "113.8",
+      "96.4",
+      "93.9",
+      "96.7",
+      "96.9",
+      "90.9",
+      "82.7",
+      "43.9",
+      "52.2",
+      "49.6",
+      "14.7",
+      "7.0",
+      "103.0"
      ]
     }
    ]
   },
   {
-   "title": "Per-plant zero-shot control cost on unseen industrial & chemical units (Stage 12B v3 r82, lower is better)",
-   "title_zh": "未见典型工业与化工机理装置分项零样本代价（第十二阶段 B v3 第 82 轮，越低越好）",
-   "note": "Every plant below is strictly held out from Stage 12 training (0% trips on every unit; 7 of 12 paired held-out families beat self-tuning PID). On the 0–100 classic exam, BSM1 scored 95.6 (vs. PID 78.0 and Stage 10 94.3).",
-   "note_zh": "下方全部装置在第十二阶段训练中严格隔离（全项零跳停，12 类可配对留出机理中 7 类胜自整定PID）。在经典 0–100 分制下，BSM1 零样本达 95.6 分（胜自整定PID 78.0 与第十阶段 94.3）。",
-   "rowhead": "Unseen mechanistic plant",
-   "rowhead_zh": "未见机理装置（严格零样本）",
+   "title": "External commercial dynamic simulators (0 = valves frozen, 100 = static-model MPC)",
+   "title_zh": "外部独立商业动态仿真零样本成绩（0 = 阀门不动，100 = 静态模型MPC）",
+   "note": "Commercial black-box flowsheets have no privileged oracle equations, so 100 is anchored to Static-model MPC (measured on Stage 12A r7, 100% zero-trip safety; Stage 12B re-eval scheduled).",
+   "note_zh": "外部商业仿真软件不含特权方程真值，故 100 分锚定为静态模型MPC（阶段 A 第 7 轮实测，全场景 100% 零跳停；阶段 B 复测待跑）。",
    "cols": [
     [
-     "Model (r82)",
-     "模型（第 82 轮）"
+     "NeqSim 3.30 (5×5 oil-gas)",
+     "NeqSim 3.30（5×5 油气分离）"
     ],
     [
-     "Stage 10 (ref)",
-     "第十阶段（旧版）"
-    ],
-    [
-     "Self-tuning PID",
-     "自整定PID"
-    ],
-    [
-     "Static-model MPC",
-     "静态模型MPC"
+     "DWSIM 10.3 (5×3 CSTR)",
+     "DWSIM 10.3（5×3 加压反应釜）"
     ]
    ],
    "rows": [
     {
-     "name": "TEP (Tennessee Eastman)",
-     "name_zh": "TEP 田纳西–伊斯曼",
+     "key": "net",
+     "name": "Model (Stage 12A r7, 0% trips)",
+     "name_zh": "模型（阶段 A 第 7 轮，零跳停）",
      "v": [
-      "0.32",
-      "0.36",
-      "0.17",
-      "3.08"
+      "93.8",
+      "90.8"
      ]
     },
     {
-     "name": "GasLib-24 gas pipeline",
-     "name_zh": "GasLib 燃气管网",
+     "key": "pi",
+     "name": "Self-tuning PID",
+     "name_zh": "自整定PID",
      "v": [
-      "0.97",
-      "1.59",
-      "0.10",
-      "121.84"
+      "87.6",
+      "75.2"
      ]
     },
     {
-     "name": "VAM vinyl acetate plant",
-     "name_zh": "VAM 醋酸乙烯装置",
+     "key": "dmc",
+     "name": "Static-model MPC (100 anchor)",
+     "name_zh": "静态模型MPC（100 分锚点）",
      "v": [
-      "1.73",
-      "2.90",
-      "1.46",
-      "3.62"
-     ]
-    },
-    {
-     "name": "Badgwell fired heater",
-     "name_zh": "Badgwell 加热炉",
-     "v": [
-      "36.42",
-      "38.16",
-      "45.72",
-      "8.94"
-     ]
-    },
-    {
-     "name": "Debutanizer column",
-     "name_zh": "脱丁烷塔",
-     "v": [
-      "1.68",
-      "5.37",
-      "6.65",
-      "8.89"
-     ]
-    },
-    {
-     "name": "Methanol distillation",
-     "name_zh": "甲醇精馏塔",
-     "v": [
-      "2.08",
-      "4.17",
-      "3.03",
-      "2.91"
-     ]
-    },
-    {
-     "name": "Benzene–Toluene column",
-     "name_zh": "苯–甲苯精馏塔",
-     "v": [
-      "1.29",
-      "1.29",
-      "1.40",
-      "0.15"
-     ]
-    },
-    {
-     "name": "Industrial drum boiler",
-     "name_zh": "工业汽包锅炉",
-     "v": [
-      "3.31",
-      "3.65",
-      "6.80",
-      "2.62"
-     ]
-    },
-    {
-     "name": "MMA polymerization",
-     "name_zh": "MMA 聚合反应釜",
-     "v": [
-      "3.00",
-      "3.33",
-      "10.39",
-      "1.48"
-     ]
-    },
-    {
-     "name": "PEM electrolyzer",
-     "name_zh": "PEM 电解槽",
-     "v": [
-      "2.13",
-      "2.79",
-      "2.62",
-      "1.53"
-     ]
-    },
-    {
-     "name": "BSM1 wastewater",
-     "name_zh": "BSM1 污水处理",
-     "v": [
-      "0.09",
-      "0.14",
-      "0.05",
-      "0.02"
+      "100.0",
+      "100.0"
      ]
     }
    ]
@@ -994,84 +993,130 @@
   }
  ],
  "exam_note": {
-  "en": "All charts, tables, dynamic replays, and open weights (GitHub / Hugging Face / ModelScope) now reflect Stage 12B v3 round 82 (4.56M black-box RL steps): 100% zero-trip safety across all 28 unseen suites, 93.3% industrial in-spec (4.12 vs. self-tuning PID 4.55 and static-model MPC 13.21), 81.9% held-out in-spec (3.00 median, beating PID on 7 of 12 families), and zero-shot wins over PID on 24×10 (56.3) and 48×20 (60.1).",
-  "zh": "本节全部图表、动态回放与全平台开源权重（GitHub / Hugging Face / ModelScope）现已同步更新为第十二阶段 B v3 第 82 轮（456 万黑盒强化学习步）：全部 28 项隔离考场 100% 零跳停，6 类大型工业机理达标率 93.3%（代价 4.12 双胜自整定PID 4.55 与静态模型MPC 13.21），14 类留出机理达标率 81.9%、中位代价 3.00（12 类中 7 类胜 PID），24×10（56.3）与 48×20（60.1）继续稳胜 PID。"
+  "en": "All charts, model cards (GitHub / Hugging Face / ModelScope), and replays reflect Stage 12B v3 round 82 on the unified AIOGym-Bench H5 0–100 scale (0 = valves frozen, 100 = oracle MPC): mech-industrial 61.4 (+28.8 vs. MPC), shift-12x5 59.6 (+16.5 vs. MPC), 24×10 24.8 (+12.3 vs. PID), 48×20 24.0 (+25.6 vs. PID), while synth-12x5 (31.0), faults (15.8), and blind pairing (−6.0) show clear room to climb.",
+  "zh": "本节全部图表、动态回放与全平台模型卡（GitHub / Hugging Face / ModelScope）均已统一为 AIOGym-Bench H5 的 0–100 标准分（阀门不动 0 分，oracle MPC 100 分），对应第十二阶段 B v3 第 82 轮：大型工业机理 61.4（胜静态模型MPC +28.8）、永久漂移 59.6（胜 MPC +16.5）、24×10 24.8（胜 PID +12.3）、48×20 24.0（胜 PID +25.6），同时诚实呈现标准 12×5（31.0）、并发故障（15.8）与盲控（−6.0）的真实差距。"
  },
  "curve": {
-  "title": "Stage 12B v3 zero-leakage paired progress across Hub rounds (in-spec % & safety %)",
-  "title_zh": "第十二阶段 B v3 零泄漏配对进度曲线（合并轮次 0 → 102，达标率与零跳停安全率）",
-  "note": "Every point is evaluated on the exact same frozen unseen Hflash suites (6 industrial + 14 held-out mechanistic families + 8 hard stress slices, 360 steps, strictly excluded from training). Round 0 is the Stage 12A DAgger anchor; round 82 is the released checkpoint.",
-  "note_zh": "每个点均在完全相同的冻结未见 Hflash 考场上配对评测（6 类工业机理 + 14 类留出机理 + 8 项高难切片，360 步，训练全程严格隔离）。第 0 轮为阶段 A DAgger 起点，第 82 轮为当前公开发布权重。",
-  "unit": "%",
-  "ymin": 75,
-  "ymax": 102,
+  "title": "Stage 12B v3 official AIOGym-Bench H5 score across merged rounds (0 = valves frozen, 100 = oracle MPC)",
+  "title_zh": "第十二阶段 B v3 官方 AIOGym-Bench H5 基准分变化（阀门不动 0 分，oracle MPC 100 分）",
+  "note": "Every round is scored on the exact same frozen unseen H5 tracks (360 steps, strictly excluded from training) using the same Hold (0) and causal Oracle-Anchor (100) references. Round 0 is the Stage 12A DAgger start; round 82 is the released checkpoint; round 133 is the cosine-decay endpoint.",
+  "note_zh": "全部轮次均在完全相同的冻结未见 H5 赛道（360 步，训练全程严格隔离）及同一套阀门不动（0 分）/ oracle MPC（100 分）锚点上评测。第 0 轮为阶段 A 起点，第 82 轮为当前公开发布权重，第 133 轮为余弦退火终点。",
+  "ymin": -20,
+  "ymax": 105,
   "x_label": "Stage 12B v3 merged round (Hub outer round)",
   "x_label_zh": "第十二阶段 B v3 权重合并轮数（Hub 外层轮次）",
   "series": [
    {
     "key": "all",
-    "name": "Zero-trip safety (all 28 suites)",
-    "name_zh": "全考场零跳停安全率（28 项）"
+    "name": "synth-12x5",
+    "name_zh": "标准 12×5"
    },
    {
     "key": "other",
-    "name": "Hflash 6 industrial suites in-spec",
-    "name_zh": "Hflash 6 类工业机理达标率"
+    "name": "shift-12x5 (drift)",
+    "name_zh": "永久漂移 12×5"
+   },
+   {
+    "key": "s24",
+    "name": "synth-24x10",
+    "name_zh": "大规模 24×10"
+   },
+   {
+    "key": "s48",
+    "name": "synth-48x20",
+    "name_zh": "超大规模 48×20"
    },
    {
     "key": "level",
-    "name": "Hflash 14 held-out families in-spec",
-    "name_zh": "Hflash 14 类留出机理达标率"
+    "name": "fault-12x5",
+    "name_zh": "并发故障 12×5"
+   },
+   {
+    "key": "blind",
+    "name": "unpaired-12x5 (blind)",
+    "name_zh": "盲控 12×5"
    }
   ],
   "points": [
    [
     0,
-    100.0,
-    92.7,
-    80.4
+    27.2,
+    60.1,
+    15.3,
+    12.6,
+    14.3,
+    -4.2
    ],
    [
     15,
-    100.0,
-    93.2,
-    81.0
+    30.4,
+    60.6,
+    19.0,
+    15.5,
+    12.7,
+    -6.1
    ],
    [
     34,
-    100.0,
-    92.5,
-    81.1
+    30.7,
+    57.5,
+    21.8,
+    9.6,
+    21.3,
+    3.1
    ],
    [
     57,
-    100.0,
-    92.1,
-    81.3
+    29.6,
+    56.9,
+    25.2,
+    16.0,
+    21.0,
+    0.6
    ],
    [
     82,
-    100.0,
-    93.3,
-    81.9
+    31.0,
+    59.6,
+    24.8,
+    24.0,
+    15.8,
+    -6.0
    ],
    [
     102,
-    100.0,
-    92.6,
-    81.6
+    30.7,
+    58.3,
+    24.8,
+    26.1,
+    20.2,
+    -1.8
+   ],
+   [
+    133,
+    30.8,
+    57.8,
+    21.6,
+    17.7,
+    19.9,
+    -1.9
    ]
   ],
   "refs": [
    {
-    "name": "Stage 10 industrial in-spec",
-    "name_zh": "第十阶段工业达标率",
-    "v": 84.1
+    "name": "oracle MPC",
+    "name_zh": "oracle MPC",
+    "v": 100.0
    },
    {
-    "name": "Stage 10 held-out in-spec (96.4% safe)",
-    "name_zh": "第十阶段留出达标率（安全率 96.4%）",
-    "v": 81.3
+    "name": "Static-model MPC (12×5)",
+    "name_zh": "静态模型MPC（12×5）",
+    "v": 75.1
+   },
+   {
+    "name": "Self-tuning PID (12×5)",
+    "name_zh": "自整定PID（12×5）",
+    "v": 56.9
    }
   ]
  },
