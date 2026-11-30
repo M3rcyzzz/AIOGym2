@@ -1358,7 +1358,9 @@ def collect_rollout_chunk(
     absorbing_fail: bool = True,
     reward_mode: str = "raw",
     adv_gate_teacher: bool = False,
+    onpolicy_teacher_gate: bool = False,
     split_std: bool = False,
+    dim_scale_std: bool = False,
     rng_seed: Optional[int] = None,
     state_in: Optional[SimState] = None,
     actor_h_in: Optional[torch.Tensor] = None,
@@ -1485,6 +1487,9 @@ def collect_rollout_chunk(
             log_std_dev = log_std_dev.view(1, 1).expand(B, t_nmv)
         elif log_std_dev.ndim == 1:
             log_std_dev = log_std_dev[None, :t_nmv].expand(B, t_nmv)
+        if dim_scale_std and t_nmv > 5:
+            # Keep total multi-MV Gaussian excitation energy invariant across 5, 10, 20 MVs
+            log_std_dev = log_std_dev - 0.5 * math.log(float(t_nmv) / 5.0)
     else:
         log_std_dev = None
 
@@ -1732,7 +1737,27 @@ def collect_rollout_chunk(
     # Advantage-Gated Self-Improving DAgger mask: NEVER imitate a weak/divergent teacher or one
     # that performs worse than our student, and boost poor/blowup episodes so -100 tails collapse fast!
     stu_loss_cpu = (ep_loss_sum / ep_loss_cnt.clamp_min(1.0)).cpu()
-    if adv_gate_teacher and ready.teacher_ok is not None and ready.teacher_loss is not None:
+    if onpolicy_teacher_gate:
+        # Pure on-teacher-policy (teacher_mix=1.0) quality gate: zero off-policy screaming!
+        # Keeps ONLY told, non-failing, non-drifting, smooth episodes where StaticMPC beats 0.75*Hold
+        # (or stays calm on already-quiet hold<=1.0 units).
+        ep_ok = (~ever_failed.cpu()) & told_cpu
+        if hold_l_cpu is not None:
+            ep_ok = ep_ok & (
+                (stu_loss_cpu <= 0.75 * hold_l_cpu)
+                | ((hold_l_cpu <= 1.0) & (stu_loss_cpu <= hold_l_cpu + 0.15))
+            )
+        if not ready.is_mech and getattr(batch, "family_id", None) is not None:
+            fids_cpu = batch.family_id.detach().cpu()
+            for bad_fid in _DRIFT_NONLINEAR_FIDS:
+                ep_ok = ep_ok & (fids_cpu != int(bad_fid))
+        if act_teacher_buf is not None:
+            m_t = mv_mask_out[:, None, :].clamp_min(0.0)
+            m_den = (mv_mask_out.clamp_min(0.0).sum(dim=-1) * float(L)).clamp_min(1.0)
+            t_sat_ep = ((act_teacher_buf.abs() > 0.95).float() * m_t).sum(dim=(1, 2)) / m_den
+            ep_ok = ep_ok & (t_sat_ep < 0.15)
+        teacher_gate_cpu = ep_ok.float()
+    elif adv_gate_teacher and ready.teacher_ok is not None and ready.teacher_loss is not None:
         t_ok = ready.teacher_ok.bool().cpu()
         t_loss = ready.teacher_loss.float().cpu()
         adv_ok = t_ok & (teacher_driven_cpu | (t_loss <= 1.05 * stu_loss_cpu + 0.1))
@@ -1782,6 +1807,14 @@ def collect_rollout_chunk(
         unit_scale=unit_scale_cpu,
     )
     told_gate_den = max(1.0, float(told_cpu.float().sum().item()))
+    teacher_act_rms = 0.0
+    teacher_act_sat = 0.0
+    if act_teacher_buf is not None:
+        tm_el = (teacher_gate_cpu * told_cpu.float())[:, None, None] * mv_mask_out[:, None, :].clamp_min(0.0) * valid_buf[:, :, None].float()
+        tm_den = float(tm_el.sum().item())
+        if tm_den > 0.0:
+            teacher_act_rms = float(((act_teacher_buf * act_teacher_buf * tm_el).sum().item() / tm_den) ** 0.5)
+            teacher_act_sat = float((((act_teacher_buf.abs() > 0.95).float() * tm_el).sum().item()) / tm_den)
     info = dict(
         state=st,
         batch=batch,
@@ -1796,6 +1829,8 @@ def collect_rollout_chunk(
         fail_rate=float(trip_any.float().mean().item()),
         act_rms=math.sqrt(act_sq_sum / max(1.0, act_elem_cnt)),
         act_sat=sat_cnt / max(1.0, act_elem_cnt),
+        teacher_act_rms=teacher_act_rms,
+        teacher_act_sat=teacher_act_sat,
         teacher_gate_frac=float((teacher_gate_cpu * told_cpu.float()).sum().item() / told_gate_den),
         unit_scale_med=float(unit_scale_cpu.median().item()),
         env_steps=B * L,
