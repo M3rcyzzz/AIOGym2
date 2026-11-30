@@ -68,7 +68,7 @@ def test_studio_catalog_counts():
         "modern": 8,
         "contrib": 6,
         "priors": 9,
-        "mixtures": 5,
+        "mixtures": 6,
         "suites": 10,
     }
     aliases = {p["alias"] for p in cat["plants"]}
