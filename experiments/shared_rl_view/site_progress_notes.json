@@ -1,8 +1,8 @@
 {
- "as_of": "2026-12-01T00:18:00+08:00",
+ "as_of": "2026-12-01T02:59:00+08:00",
  "status": {
-  "pill": "Stage 13A live (Advantage-Gated DAgger) · Public weights: Stage 12B v3 r82",
-  "pill_zh": "第十三阶段 A 已开训（自筛选在线纠偏）· 当前公开权重：第十二阶段 B v3 第 82 轮"
+  "pill": "Stage 13B live (Hold-Normalized PPO, zero teacher bias) · Public weights: Stage 12B v3 r82",
+  "pill_zh": "第十三阶段 B 训练中（单台零分基准归一化 PPO）· 当前公开权重：第十二阶段 B v3 第 82 轮"
  },
  "insights": {
   "finding_title": "On the official AIOGym-Bench H5 0–100 scale (0 = valves frozen, 100 = oracle MPC), Stage 12B v3 r82 beats static-model MPC on industrial plants and drift, and beats PID on large 24×10 / 48×20 plants.",
@@ -21,6 +21,12 @@
   "next": "末段第 133 轮虽将大型工业机理提至 62.5、并发故障提至 19.9，但 24×10（21.6）与 48×20（17.7）回落，综合不及第 82 轮。下一步拟结束第十二阶段 B v3，集中攻克标准 12×5 跟踪精度、并发故障、盲控主动试阀与非线性批处理反应釜。"
  },
  "timeline": [
+  {
+   "date": "2026-12-01 02:59",
+   "tone": "bad",
+   "text": "Early Stage 13A DAgger audit at round 15 lifted mech-industrial to 63.6 (+2.2, TEP 48.5, VAM 91.0) and mech-heldout to 51.1 (+3.2, fedbatch_bio −81.5 → −1.0), but regressed on synth-24x10 (−19.8 to 5.0) and synth-48x20 (−15.8 to 8.2). Root-cause trace confirmed querying StaticMPC off-policy on student trajectories triggers 4.2× louder ±1.0 bang-bang commands (rms 0.504 vs. 0.119 closed-loop). Stopped 13A immediately (weights archived) and hot-swapped pure Stage 13B Per-Unit Hold-Normalized Belief-Aware Asymmetric PPO (dagger_aux=0, exact Hold-scaled rewards with 8×–12× smooth outlier cap, KL-free blind probing, split std) from r82 onto the live 96 GB Blackwell + local RTX 4090.",
+   "text_zh": "第十三阶段 A（在线跟师纠偏）第 15 轮提前体检虽将大型工业机理推至 63.6（+2.2，TEP 48.5、VAM 91.0）、留出机理推至 51.1（+3.2，补料分批生物反应由 −81.5 跃升至 −1.0），但 24×10（−19.8 至 5.0）与 48×20（−15.8 至 8.2）明显回落。排查坐实：在学生轨迹上离线询问 MPC 老师会触发 4.2 倍过激满幅动作（rms 0.504 vs 闭环 0.119），引发大尺寸振荡。随即果断止损停掉 13A，原地热切至纯第十三阶段 B（从第 82 轮热启动、彻底去除老师干扰、按单台 Hold 基准线性归一化回报配 8×–12× 平滑防爆顶、盲控免 KL 与独立探索方差），已在云端 96 GB 显卡与本地 RTX 4090 开跑。"
+  },
   {
    "date": "2026-12-01 00:18",
    "tone": "good",
@@ -673,13 +679,13 @@
  "runs": [],
  "sim_rl": {
   "state": "training",
-  "pill": "Stage 13A live (Colab 96 GB + local RTX 4090; RTX 5090 joins 10:30) · targeting 0–100 H5 gaps",
-  "pill_zh": "第十三阶段 A 训练中（云端 96 GB + 本地 RTX 4090；RTX 5090 10:30 接入）· 专攻 0–100 短板",
-  "title": "Stage 13A (Advantage-Gated Online DAgger) launched from r82 to crush the four 0–100 H5 bottlenecks",
-  "title_zh": "第十三阶段 A（自筛选在线纠偏）已基于第 82 轮权重开训，直攻 0–100 基准四大短板",
-  "text": "Diagnostic breakdown of r82 on official AIOGym-Bench H5 revealed 50% of plants already score 65–100 while 25% collapse to −100 (zone-CV drift, small-hold oscillations, and starved standard/fault shares), and showed our public-instrument MPC teacher already hits 80.7 on synth-12x5 and 86.6 on 24×10. Stage 13A runs Advantage-Gated DAgger (skipping weak teacher families automatically, adding zone-CV shock weighting, and boosting standard/fault shares) before transitioning into Per-Unit Hold-Normalized PPO (Stage 13B).",
-  "text_zh": "基于官方 0–100 基准的逐台体检发现：第 82 轮半数装置已在 65–100 分，主失分来自约四分之一装置的 −100 分长尾（区间约束漂移、小波动稳态振荡及标准/故障配比偏低），而公开仪表 MPC 老师在 synth-12x5 与 24×10 上已分别达 80.7 / 86.6 分。第十三阶段 A 采用自筛选在线纠偏（自动屏蔽弱老师族、补齐区间约束加权并提高标准与故障配比），收敛后接续按单台零分基线归一化的非对称 PPO（阶段 13B）。",
-  "expected_replay": "2026-12-01T04:00:00+08:00"
+  "pill": "Stage 13B live (Colab 96 GB Blackwell + RTX 4090; RTX 5090 joins 10:30) · pure Hold-Normalized PPO",
+  "pill_zh": "第十三阶段 B 训练中（云端 96 GB + 本地 RTX 4090；RTX 5090 10:30 并网）· 纯基准归一化 PPO",
+  "title": "Pivoted cleanly from Stage 13A to Stage 13B: pure Per-Unit Hold-Normalized Belief-Aware Asymmetric PPO (zero off-policy teacher distortion)",
+  "title_zh": "经第 15 轮实测诊断后已果断从 13A 切入第十三阶段 B：纯单台 Hold 基准归一化非对称 PPO（零离线老师干扰）",
+  "text": "Early Stage 13A r15 audit lifted mech-industrial to 63.6 (+2.2) and mech-heldout to 51.1 (+3.2, fedbatch_bio −81.5 → −1.0), but regressed on synth-24x10 (−19.8) and synth-48x20 (−15.8). Root-cause trace proved off-policy student-driven MPC queries scream ±1.0 bang-bang moves (rms 0.504 vs. 0.119 closed-loop). Hot-swapped directly onto the live 96 GB Blackwell + local RTX 4090 into pure Stage 13B Hold-Normalized PPO (384-step horizon, exact per-unit Hold scaling, KL-free blind probing, split std, stage13_h5 mixture).",
+  "text_zh": "第十三阶段 A 第 15 轮提前体检显示：大型工业机理升至 63.6（+2.2）、留出机理升至 51.1（+3.2，补料分批生物反应由 −81.5 暴涨至 −1.0），但 24×10（−19.8）与 48×20（−15.8）明显回落。排查坐实：在学生轨迹上离线询问 MPC 老师会触发 4.2 倍过激满幅指令（rms 0.504 vs 闭环 0.119）。已原地热切至纯第十三阶段 B（384 步视野、按单台 Hold 基准归一化直接对齐 0–100 分制、去老师干扰、盲控免 KL 锁死与独立探索方差）。",
+  "expected_replay": "2026-12-01T06:30:00+08:00"
  },
  "tables": [
   {
@@ -971,19 +977,19 @@
    "prefix": "sq-nodiff-13a",
    "en": "Cloud 96 GB · Stage 13A Self-Gated DAgger",
    "zh": "云端 96 GB · 第十三阶段 A 自筛选纠偏",
-   "show": true
+   "show": false
   },
   {
    "prefix": "muloco-nd13a-g",
    "en": "Local RTX 5090 · Stage 13A Self-Gated DAgger",
    "zh": "本地 RTX 5090 · 第十三阶段 A 自筛选纠偏",
-   "show": true
+   "show": false
   },
   {
    "prefix": "muloco-nd13a-b",
    "en": "Local RTX 4090 · Stage 13A Self-Gated DAgger",
    "zh": "本地 RTX 4090 · 第十三阶段 A 自筛选纠偏",
-   "show": true
+   "show": false
   },
   {
    "prefix": "sq-nodiff-12b-v3",
