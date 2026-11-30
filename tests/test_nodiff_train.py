@@ -763,3 +763,117 @@ def test_stage13_adv_gate_teacher_and_hold_norm_and_kl_told_only():
     assert float(ch_b.reward.min().item()) >= -12.01 or bool(ch_b.done.any())
 
 
+def test_stage13c_dim_scale_std_and_onpolicy_teacher_bc(tmp_path):
+    from aio.nodiff_env import slice_deterministic_subwindows, squashed_gaussian_log_prob_per_mv
+    from aio.nodiff_train import _expand_log_std, compute_gae_for_chunk, rl_update_step, train
+
+    # 1. Verify --dim-scale-std keeps nmv * std_eff**2 strictly invariant across 12x5, 24x10, 48x20
+    ls = torch.tensor([math.log(0.14), math.log(0.12)], dtype=torch.float32)
+    told = torch.tensor([True, False], dtype=torch.bool)
+    e5 = _expand_log_std(ls, told, 2, 4, 5, split_std=True, dim_scale_std=True).exp()
+    e10 = _expand_log_std(ls, told, 2, 4, 10, split_std=True, dim_scale_std=True).exp()
+    e20 = _expand_log_std(ls, told, 2, 4, 20, split_std=True, dim_scale_std=True).exp()
+    assert abs(float(e5[0, 0, 0]) - 0.14) < 1e-5
+    assert abs(float(e10[0, 0, 0]) - 0.14 / math.sqrt(2.0)) < 1e-5
+    assert abs(float(e20[0, 0, 0]) - 0.14 / 2.0) < 1e-5
+    assert abs(float(e20[1, 0, 0]) - 0.12 / 2.0) < 1e-5
+    assert abs(5.0 * float(e5[0, 0, 0]) ** 2 - 20.0 * float(e20[0, 0, 0]) ** 2) < 1e-6
+
+    # 2. Verify epoch-0 ratio == 1.0000 on 24x10 under dim_scale_std=True
+    torch.manual_seed(88)
+    net = SQ.SeqAIO("d64,l2,h4,m8,g2,q,u,f1,r2", w=16)
+    opt = torch.optim.AdamW(net.parameters(), lr=1e-4)
+    log_std = torch.nn.Parameter(ls.clone())
+    std_opt = torch.optim.Adam([log_std], lr=3e-4)
+    critic = BeliefPrivCritic(d=64, layers=1, nheads=4)
+    fac = NoDiffEnvFactory(
+        size_weights=((24, 10, 1.0),),
+        batch_by_size={(24, 10): 2},
+        mixture="stage13_h5",
+        mech_prob=0.0,
+        unpaired_prob=0.5,
+        faults_prob=0.0,
+        stay_min=1,
+        stay_max=1,
+        teacher_mode=None,
+        precompute_baselines=True,
+        precompute_teacher_baseline=False,
+        baseline_steps=24,
+        base_seed=43_200_000,
+    )
+    ready = fac.build_one(force_mech=False)
+    ch, ci = collect_rollout_chunk(
+        net,
+        ready,
+        device=torch.device("cpu"),
+        rollout_steps=24,
+        snap_stride=8,
+        stochastic=True,
+        log_std=log_std,
+        collect_priv=True,
+        need_teacher=False,
+        need_rel_labels=False,
+        reward_mode="hold_norm",
+        split_std=True,
+        dim_scale_std=True,
+    )
+    rs = RunningScale(init_scale=10.0)
+    compute_gae_for_chunk(ch, ci["bootstrap_feats"], critic, device=torch.device("cpu"), ret_scale=rs)
+    mb = slice_deterministic_subwindows([ch], ahead=8, win_len=16, batch_size=2)[0]
+    net.eval()
+    with torch.no_grad():
+        mp, _, mk, _ = net.steps_parallel(mb["obs"], mb["prev"], mem_in=mb["mem_in"], rel0=mb["rel0"], ahead=mb["ahead"], need_read=False, grad_ckpt=False)
+        lsp = _expand_log_std(log_std.detach(), mb["told_mask"], mp.shape[0], mp.shape[1], mp.shape[2], split_std=True, dim_scale_std=True)
+        z_anc = mp + lsp.exp().clamp(0.02, 0.75) * mb["act_eps"]
+        mb["act_raw"] = z_anc
+        mb["old_logp_mv"], _ = squashed_gaussian_log_prob_per_mv(mp, lsp, z_anc, mk)
+    st0 = rl_update_step(
+        net, log_std, opt, std_opt, mb, kl_coef=0.0, ent_coef=0.0, split_std=True, dim_scale_std=True, rel_id_coef=0.0, grad_ckpt=False
+    )
+    assert st0["approx_kl"] < 1e-6 and st0["clip_frac"] == 0.0
+
+    # 3. End-to-end smoke test of Stage B PPO with --dim-scale-std and --teacher-bc-prob 1.0
+    out_dir = tmp_path / "ppo_onpolicy_bc"
+    last = train(
+        [
+            "--mode", "ppo",
+            "--out", str(out_dir),
+            "--seq", "d64,l2,h4,m8,g2,q,u,f1,r2",
+            "--w", "16",
+            "--device", "cpu",
+            "--no-grad-ckpt",
+            "--mixture", "stage13_h5",
+            "--sizes", "12x5:1.0",
+            "--batch-12", "4",
+            "--mech-prob", "0.0",
+            "--unpaired", "0.25",
+            "--faults", "0.0",
+            "--prefetch-workers", "0",
+            "--rollout-steps", "24",
+            "--ahead", "8",
+            "--win-len", "16",
+            "--snap-stride", "8",
+            "--baseline-steps", "24",
+            "--train-batch", "4",
+            "--teacher-horizon", "24",
+            "--reward-mode", "hold_norm",
+            "--kl-told-only",
+            "--split-std",
+            "--dim-scale-std",
+            "--teacher-bc-prob", "1.0",
+            "--teacher-bc-epochs", "1",
+            "--teacher-bc-noise", "0.02",
+            "--dagger-aux", "0.0",
+            "--rows", "1",
+            "--save-every", "1",
+            "--eval-snap-every", "0",
+            "--seed", "43300000",
+        ]
+    )
+    assert last["is_bc"] == 1.0
+    assert "bc_t_rms" in last and "bc_t_sat" in last
+    assert last["bc_t_sat"] < 0.15
+    assert math.isfinite(last["loss_act"]) and math.isfinite(last["grad_norm"])
+
+
+

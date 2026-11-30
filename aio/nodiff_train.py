@@ -36,6 +36,7 @@ from aio.nodiff_env import (
     AsyncBatchPrefetcher,
     BeliefPrivCritic,
     NoDiffEnvFactory,
+    PublicMPCTeacher,
     ReadyBatch,
     SequenceReplayBuffer,
     TrajectoryChunk,
@@ -463,14 +464,21 @@ def _expand_log_std(
     T: int,
     nmv: int,
     split_std: bool = False,
+    dim_scale_std: bool = False,
 ) -> torch.Tensor:
-    """Expand scalar `(1,)`, per-MV `(nmv,)`, or split `(2,)` `[told, blind]` `log_std` to `(B, T, nmv)`."""
+    """Expand scalar `(1,)`, per-MV `(nmv,)`, or split `(2,)` `[told, blind]` `log_std` to `(B, T, nmv)`.
+    When `dim_scale_std=True`, shifts `log_std` by `-0.5 * log(nmv / 5)` for `nmv > 5` so total
+    multi-MV Gaussian exploration energy stays invariant across `12x5`, `24x10`, and `48x20`."""
     if split_std and log_std.ndim == 1 and log_std.numel() == 2 and told_mask is not None:
         ls_ep = torch.where(told_mask.bool(), log_std[0], log_std[1])
-        return ls_ep.view(B, 1, 1).expand(B, T, nmv)
-    if log_std.ndim == 1 and log_std.numel() > 1:
-        return log_std.view(1, 1, -1).expand(B, T, nmv)
-    return log_std.view(1, 1, 1).expand(B, T, nmv)
+        out = ls_ep.view(B, 1, 1).expand(B, T, nmv)
+    elif log_std.ndim == 1 and log_std.numel() > 1:
+        out = log_std.view(1, 1, -1).expand(B, T, nmv)
+    else:
+        out = log_std.view(1, 1, 1).expand(B, T, nmv)
+    if dim_scale_std and nmv > 5:
+        out = out - 0.5 * math.log(float(nmv) / 5.0)
+    return out
 
 
 def rl_update_step(
@@ -490,6 +498,7 @@ def rl_update_step(
     kl_coef: float = 0.02,
     kl_told_only: bool = False,
     split_std: bool = False,
+    dim_scale_std: bool = False,
     dagger_aux: float = 0.0,
     smooth_act: float = 0.0,
     huber_beta: float = 0.15,
@@ -534,7 +543,9 @@ def rl_update_step(
             return_aux=True,
         )
         B, T, nmv = mean.shape
-        ls = _expand_log_std(log_std, mb.get("told_mask"), B, T, nmv, split_std=split_std)
+        ls = _expand_log_std(
+            log_std, mb.get("told_mask"), B, T, nmv, split_std=split_std, dim_scale_std=dim_scale_std
+        )
         new_logp_mv, ent = squashed_gaussian_log_prob_per_mv(mean, ls, mb["act_raw"], mask)
 
         if mb.get("old_logp_mv") is not None:
@@ -763,8 +774,12 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--kl-told-only", action="store_true", help="Apply KL anchor ONLY on told episodes (lets blind episodes freely learn active probing)")
     ap.add_argument("--reward-mode", choices=("raw", "hold_norm"), default="raw", help="'hold_norm' normalizes each unit by max(hold_loss, tau_floor) matching H5 0-100 scale")
     ap.add_argument("--split-std", action="store_true", help="Use separate learnable exploration log_std for told vs blind episodes")
+    ap.add_argument("--dim-scale-std", action="store_true", help="Scale exploration std by sqrt(5/nmv) across 12x5/24x10/48x20 for constant total noise energy")
     ap.add_argument("--blind-init-std", type=float, default=0.10, help="Initial exploration std for blind episodes when --split-std is set")
     ap.add_argument("--dagger-aux", type=float, default=0.12, help="Optional Stage A told-only DAgger auxiliary loss weight in Stage B")
+    ap.add_argument("--teacher-bc-prob", type=float, default=0.0, help="Prob of running a pure on-teacher-policy (teacher_mix=1.0, mode=static) clean BC row on synthetic Stage B batches")
+    ap.add_argument("--teacher-bc-epochs", type=int, default=1, help="Number of BC epochs over each clean on-policy teacher batch")
+    ap.add_argument("--teacher-bc-noise", type=float, default=0.02, help="Small exploration jitter on on-policy teacher rollouts")
     ap.add_argument("--init-std", type=float, default=0.18, help="Initial Gaussian exploration std for Stage B")
     ap.add_argument("--fail-penalty", type=float, default=0.0, help="Optional extra terminal cliff beyond Hflash L_FAIL=500")
     ap.add_argument("--critic-lr", type=float, default=3e-4)
@@ -982,6 +997,8 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
             reward_mode=a.reward_mode,
             adv_gate_teacher=bool(a.adv_gate_teacher),
             split_std=bool(a.split_std),
+            dim_scale_std=bool(a.dim_scale_std),
+            teacher_bc_prob=float(a.teacher_bc_prob),
             gamma=a.gamma if a.mode != "dagger" else None,
             init=str(a.init) if a.init else None,
             diloco_hub=a.diloco_hub or None,
@@ -1278,64 +1295,121 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
                     _acc(ust)
 
             # ------------------------------------------------------------------
-            # STAGE B: Belief-Aware Asymmetric PPO / GRPO
+            # STAGE B: Belief-Aware Asymmetric PPO / GRPO (+ optional clean on-policy StaticMPC BC)
             # ------------------------------------------------------------------
             else:
                 assert log_std is not None and std_opt is not None
                 ready = prefetch.get()
-                stage_b_chunks: list[TrajectoryChunk] = []
+                critic_only = (
+                    a.mode == "ppo"
+                    and a.critic_warm > 0
+                    and cur_row <= a.critic_warm
+                    and not (diloco is not None and diloco.round > 0)
+                )
+                do_teacher_bc = (
+                    a.mode == "ppo"
+                    and not critic_only
+                    and not ready.is_mech
+                    and float(a.teacher_bc_prob) > 0.0
+                    and bool((~ready.unpaired.bool()).any())
+                    and float(torch.rand(1, generator=sample_rng).item()) < float(a.teacher_bc_prob)
+                )
 
-                if a.mode == "ppo":
-                    assert critic is not None and copt is not None
+                if do_teacher_bc:
+                    bc_teacher = PublicMPCTeacher(
+                        ready.batch,
+                        mode="static",
+                        horizon=a.teacher_horizon,
+                        move_suppression=a.teacher_move_supp,
+                        relinearize_every=0,
+                    )
+                    bc_ready = ReadyBatch(
+                        batch=ready.batch,
+                        teacher=bc_teacher,
+                        dims=ready.dims,
+                        is_mech=ready.is_mech,
+                        seed=ready.seed,
+                        stay_windows=1,
+                        unpaired=ready.unpaired,
+                        hold_loss=ready.hold_loss,
+                        teacher_loss=None,
+                        teacher_ok=None,
+                        tau_floor=ready.tau_floor,
+                    )
                     chunk, cinfo = collect_rollout_chunk(
                         net,
-                        ready,
+                        bc_ready,
                         device=device,
                         rollout_steps=a.rollout_steps,
                         snap_stride=a.snap_stride,
-                        teacher_mix=0.0,
+                        teacher_mix=1.0,
+                        teacher_noise=a.teacher_bc_noise,
                         shock_w=a.shock_w,
                         persist_w=a.persist_w,
-                        stochastic=True,
-                        log_std=log_std,
+                        stochastic=False,
+                        log_std=None,
                         ref_net=None,
-                        collect_priv=True,
-                        need_teacher=(a.dagger_aux > 0.0),
+                        collect_priv=False,
+                        need_teacher=True,
                         need_rel_labels=(rel_probe is not None),
-                        fail_penalty=a.fail_penalty,
-                        gamma=a.gamma,
-                        absorbing_fail=True,
                         reward_mode=a.reward_mode,
-                        adv_gate_teacher=bool(a.adv_gate_teacher),
-                        split_std=bool(a.split_std),
+                        onpolicy_teacher_gate=True,
                     )
-                    gae_stats = compute_gae_for_chunk(
-                        chunk,
-                        cinfo["bootstrap_feats"],
-                        critic,
-                        device=device,
-                        gamma=a.gamma,
-                        lam=a.gae_lam,
-                        ret_scale=ret_scale,
-                    )
-                    stage_b_chunks.append(chunk)
                     row_env_steps += int(cinfo["env_steps"])
                     _acc(
                         dict(
                             h5_loss=cinfo["mean_h5_loss"],
                             fail=cinfo["fail_rate"],
                             roll_act_rms=cinfo["act_rms"],
+                            bc_t_rms=cinfo["teacher_act_rms"],
+                            bc_t_sat=cinfo["teacher_act_sat"],
                             tgate=cinfo["teacher_gate_frac"],
                             uscale=cinfo["unit_scale_med"],
-                            is_mech=1.0 if chunk.is_mech else 0.0,
-                            **gae_stats,
+                            is_mech=0.0,
+                            is_bc=1.0,
                         )
                     )
+                    mbs_cpu = slice_deterministic_subwindows(
+                        [chunk],
+                        ahead=a.ahead,
+                        win_len=a.win_len,
+                        batch_size=_tb_for_dims(ready.dims),
+                        rng=sample_rng,
+                    )
+                    for _ in range(max(1, int(a.teacher_bc_epochs))):
+                        order = torch.randperm(len(mbs_cpu), generator=sample_rng).tolist() if len(mbs_cpu) > 1 else [0]
+                        for mi in order:
+                            cur_lr = (
+                                diloco.hub_lr
+                                if (diloco is not None and diloco.hub_lr is not None)
+                                else _lr_schedule(updates, a.total_updates, a.lr, a.warmup)
+                            )
+                            _set_opt_lr(opt, cur_lr)
+                            mb = move_minibatch(mbs_cpu[mi], device)
+                            ust = dagger_update_step(
+                                net,
+                                opt,
+                                mb,
+                                huber_beta=a.huber_beta,
+                                smooth_act=a.smooth_act,
+                                blind_anchor_coef=0.0,
+                                rel_probe=rel_probe,
+                                rel_popt=rel_popt,
+                                rel_id_coef=a.rel_id_coef,
+                                clip=a.clip,
+                                grad_ckpt=a.grad_ckpt,
+                            )
+                            if ema is not None:
+                                ema.update(net)
+                            updates += 1
+                            row_updates += 1
+                            _acc(ust)
                 else:
-                    # GRPO: G independent rollouts on the EXACT SAME plant batch
-                    group_chunks: list[TrajectoryChunk] = []
-                    for gi in range(max(2, int(a.grpo_group))):
-                        ch_g, ci_g = collect_rollout_chunk(
+                    stage_b_chunks: list[TrajectoryChunk] = []
+
+                    if a.mode == "ppo":
+                        assert critic is not None and copt is not None
+                        chunk, cinfo = collect_rollout_chunk(
                             net,
                             ready,
                             device=device,
@@ -1347,7 +1421,7 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
                             stochastic=True,
                             log_std=log_std,
                             ref_net=None,
-                            collect_priv=False,
+                            collect_priv=True,
                             need_teacher=(a.dagger_aux > 0.0),
                             need_rel_labels=(rel_probe is not None),
                             fail_penalty=a.fail_penalty,
@@ -1356,64 +1430,86 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
                             reward_mode=a.reward_mode,
                             adv_gate_teacher=bool(a.adv_gate_teacher),
                             split_std=bool(a.split_std),
-                            rng_seed=ready.seed + gi * 10007,
+                            dim_scale_std=bool(a.dim_scale_std),
                         )
-                        group_chunks.append(ch_g)
-                        row_env_steps += int(ci_g["env_steps"])
-                        _acc(dict(h5_loss=ci_g["mean_h5_loss"], fail=ci_g["fail_rate"], roll_act_rms=ci_g["act_rms"]))
-                    grpo_stats = compute_grpo_group_advantages(group_chunks, gamma=a.gamma, ret_scale=ret_scale)
-                    _acc(dict(is_mech=1.0 if ready.is_mech else 0.0, **grpo_stats))
-                    stage_b_chunks.extend(group_chunks)
-
-                critic_only = (
-                    a.mode == "ppo"
-                    and a.critic_warm > 0
-                    and cur_row <= a.critic_warm
-                    and not (diloco is not None and diloco.round > 0)
-                )
-                mbs_cpu = slice_deterministic_subwindows(
-                    stage_b_chunks,
-                    ahead=a.ahead,
-                    win_len=a.win_len,
-                    batch_size=_tb_for_dims(ready.dims),
-                    rng=sample_rng,
-                )
-
-                # Anchor exact per-MV `old_logp_mv`, truncation-free `act_raw = mean_p + std * act_eps`,
-                # and truncation-matched `ref_mean` inside `steps_parallel` ONCE before PPO epochs so:
-                #   1. Epoch-0 importance ratio == 1.0000 and score gradient == eps / std (zero 384-vs-64 drift!)
-                #   2. KL anchor `mean - ref_mean` uses identical `ahead` window (zero integrating-loop bias!)
-                if not critic_only:
-                    net.eval()
-                    if ref_net is not None:
-                        ref_net.eval()
-                    with torch.no_grad():
-                        for mb_c in mbs_cpu:
-                            mb_d = move_minibatch(mb_c, device)
-                            mean_p, _, mask_p, _ = net.steps_parallel(
-                                mb_d["obs"],
-                                mb_d["prev"],
-                                mem_in=mb_d["mem_in"],
-                                rel0=mb_d["rel0"],
-                                ahead=mb_d["ahead"],
-                                need_read=False,
-                                grad_ckpt=False,
-                                return_aux=False,
+                        gae_stats = compute_gae_for_chunk(
+                            chunk,
+                            cinfo["bootstrap_feats"],
+                            critic,
+                            device=device,
+                            gamma=a.gamma,
+                            lam=a.gae_lam,
+                            ret_scale=ret_scale,
+                        )
+                        stage_b_chunks.append(chunk)
+                        row_env_steps += int(cinfo["env_steps"])
+                        _acc(
+                            dict(
+                                h5_loss=cinfo["mean_h5_loss"],
+                                fail=cinfo["fail_rate"],
+                                roll_act_rms=cinfo["act_rms"],
+                                tgate=cinfo["teacher_gate_frac"],
+                                uscale=cinfo["unit_scale_med"],
+                                is_mech=1.0 if chunk.is_mech else 0.0,
+                                is_bc=0.0,
+                                **gae_stats,
                             )
-                            b_p, t_p, nmv_p = mean_p.shape
-                            ls_p = _expand_log_std(
-                                log_std.detach(), mb_d.get("told_mask"), b_p, t_p, nmv_p, split_std=bool(a.split_std)
+                        )
+                    else:
+                        # GRPO: G independent rollouts on the EXACT SAME plant batch
+                        group_chunks: list[TrajectoryChunk] = []
+                        for gi in range(max(2, int(a.grpo_group))):
+                            ch_g, ci_g = collect_rollout_chunk(
+                                net,
+                                ready,
+                                device=device,
+                                rollout_steps=a.rollout_steps,
+                                snap_stride=a.snap_stride,
+                                teacher_mix=0.0,
+                                shock_w=a.shock_w,
+                                persist_w=a.persist_w,
+                                stochastic=True,
+                                log_std=log_std,
+                                ref_net=None,
+                                collect_priv=False,
+                                need_teacher=(a.dagger_aux > 0.0),
+                                need_rel_labels=(rel_probe is not None),
+                                fail_penalty=a.fail_penalty,
+                                gamma=a.gamma,
+                                absorbing_fail=True,
+                                reward_mode=a.reward_mode,
+                                adv_gate_teacher=bool(a.adv_gate_teacher),
+                                split_std=bool(a.split_std),
+                                dim_scale_std=bool(a.dim_scale_std),
+                                rng_seed=ready.seed + gi * 10007,
                             )
-                            if mb_d.get("act_eps") is not None:
-                                std_p = ls_p.exp().clamp(0.02, 0.75)
-                                z_anc = mean_p + std_p * mb_d["act_eps"]
-                                mb_c["act_raw"] = z_anc.cpu()
-                            else:
-                                z_anc = mb_d["act_raw"]
-                            old_lp_mv, _ = squashed_gaussian_log_prob_per_mv(mean_p, ls_p, z_anc, mask_p)
-                            mb_c["old_logp_mv"] = old_lp_mv.cpu()
-                            if ref_net is not None and a.kl_coef > 0.0:
-                                rmean_p, _, _, _ = ref_net.steps_parallel(
+                            group_chunks.append(ch_g)
+                            row_env_steps += int(ci_g["env_steps"])
+                            _acc(dict(h5_loss=ci_g["mean_h5_loss"], fail=ci_g["fail_rate"], roll_act_rms=ci_g["act_rms"]))
+                        grpo_stats = compute_grpo_group_advantages(group_chunks, gamma=a.gamma, ret_scale=ret_scale)
+                        _acc(dict(is_mech=1.0 if ready.is_mech else 0.0, is_bc=0.0, **grpo_stats))
+                        stage_b_chunks.extend(group_chunks)
+
+                    mbs_cpu = slice_deterministic_subwindows(
+                        stage_b_chunks,
+                        ahead=a.ahead,
+                        win_len=a.win_len,
+                        batch_size=_tb_for_dims(ready.dims),
+                        rng=sample_rng,
+                    )
+
+                    # Anchor exact per-MV `old_logp_mv`, truncation-free `act_raw = mean_p + std * act_eps`,
+                    # and truncation-matched `ref_mean` inside `steps_parallel` ONCE before PPO epochs so:
+                    #   1. Epoch-0 importance ratio == 1.0000 and score gradient == eps / std (zero 384-vs-64 drift!)
+                    #   2. KL anchor `mean - ref_mean` uses identical `ahead` window (zero integrating-loop bias!)
+                    if not critic_only:
+                        net.eval()
+                        if ref_net is not None:
+                            ref_net.eval()
+                        with torch.no_grad():
+                            for mb_c in mbs_cpu:
+                                mb_d = move_minibatch(mb_c, device)
+                                mean_p, _, mask_p, _ = net.steps_parallel(
                                     mb_d["obs"],
                                     mb_d["prev"],
                                     mem_in=mb_d["mem_in"],
@@ -1423,56 +1519,86 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
                                     grad_ckpt=False,
                                     return_aux=False,
                                 )
-                                mb_c["ref_mean"] = rmean_p.cpu()
+                                b_p, t_p, nmv_p = mean_p.shape
+                                ls_p = _expand_log_std(
+                                    log_std.detach(),
+                                    mb_d.get("told_mask"),
+                                    b_p,
+                                    t_p,
+                                    nmv_p,
+                                    split_std=bool(a.split_std),
+                                    dim_scale_std=bool(a.dim_scale_std),
+                                )
+                                if mb_d.get("act_eps") is not None:
+                                    std_p = ls_p.exp().clamp(0.02, 0.75)
+                                    z_anc = mean_p + std_p * mb_d["act_eps"]
+                                    mb_c["act_raw"] = z_anc.cpu()
+                                else:
+                                    z_anc = mb_d["act_raw"]
+                                old_lp_mv, _ = squashed_gaussian_log_prob_per_mv(mean_p, ls_p, z_anc, mask_p)
+                                mb_c["old_logp_mv"] = old_lp_mv.cpu()
+                                if ref_net is not None and a.kl_coef > 0.0:
+                                    rmean_p, _, _, _ = ref_net.steps_parallel(
+                                        mb_d["obs"],
+                                        mb_d["prev"],
+                                        mem_in=mb_d["mem_in"],
+                                        rel0=mb_d["rel0"],
+                                        ahead=mb_d["ahead"],
+                                        need_read=False,
+                                        grad_ckpt=False,
+                                        return_aux=False,
+                                    )
+                                    mb_c["ref_mean"] = rmean_p.cpu()
 
-                kl_tripped = False
-                for ep in range(max(1, int(a.ppo_epochs))):
-                    if kl_tripped:
-                        break
-                    order = torch.randperm(len(mbs_cpu), generator=sample_rng).tolist() if len(mbs_cpu) > 1 else [0]
-                    ep_kls: list[float] = []
-                    for mi in order:
-                        cur_lr = (
-                            diloco.hub_lr
-                            if (diloco is not None and diloco.hub_lr is not None)
-                            else _lr_schedule(updates, a.total_updates, a.lr, a.warmup)
-                        )
-                        _set_opt_lr(opt, cur_lr)
-                        mb = move_minibatch(mbs_cpu[mi], device)
-                        ust = rl_update_step(
-                            net,
-                            log_std,
-                            opt,
-                            std_opt,
-                            mb,
-                            critic=critic,
-                            copt=copt,
-                            rel_probe=rel_probe,
-                            rel_popt=rel_popt,
-                            clip_eps=a.clip_eps,
-                            dual_clip_c=a.dual_clip_c,
-                            ent_coef=a.ent_coef,
-                            kl_coef=a.kl_coef,
-                            kl_told_only=bool(a.kl_told_only),
-                            split_std=bool(a.split_std),
-                            dagger_aux=a.dagger_aux,
-                            smooth_act=a.smooth_act,
-                            huber_beta=a.huber_beta,
-                            rel_id_coef=a.rel_id_coef,
-                            clip=a.clip,
-                            grad_ckpt=a.grad_ckpt,
-                            critic_only=critic_only,
-                        )
-                        if not critic_only:
-                            if ema is not None:
-                                ema.update(net)
-                            updates += 1
-                            row_updates += 1
-                            ep_kls.append(ust["approx_kl"])
-                        _acc(ust)
-                    if not critic_only and a.target_kl > 0.0 and ep_kls:
-                        if (sum(ep_kls) / len(ep_kls)) > float(a.target_kl):
-                            kl_tripped = True
+                    kl_tripped = False
+                    for ep in range(max(1, int(a.ppo_epochs))):
+                        if kl_tripped:
+                            break
+                        order = torch.randperm(len(mbs_cpu), generator=sample_rng).tolist() if len(mbs_cpu) > 1 else [0]
+                        ep_kls: list[float] = []
+                        for mi in order:
+                            cur_lr = (
+                                diloco.hub_lr
+                                if (diloco is not None and diloco.hub_lr is not None)
+                                else _lr_schedule(updates, a.total_updates, a.lr, a.warmup)
+                            )
+                            _set_opt_lr(opt, cur_lr)
+                            mb = move_minibatch(mbs_cpu[mi], device)
+                            ust = rl_update_step(
+                                net,
+                                log_std,
+                                opt,
+                                std_opt,
+                                mb,
+                                critic=critic,
+                                copt=copt,
+                                rel_probe=rel_probe,
+                                rel_popt=rel_popt,
+                                clip_eps=a.clip_eps,
+                                dual_clip_c=a.dual_clip_c,
+                                ent_coef=a.ent_coef,
+                                kl_coef=a.kl_coef,
+                                kl_told_only=bool(a.kl_told_only),
+                                split_std=bool(a.split_std),
+                                dim_scale_std=bool(a.dim_scale_std),
+                                dagger_aux=a.dagger_aux,
+                                smooth_act=a.smooth_act,
+                                huber_beta=a.huber_beta,
+                                rel_id_coef=a.rel_id_coef,
+                                clip=a.clip,
+                                grad_ckpt=a.grad_ckpt,
+                                critic_only=critic_only,
+                            )
+                            if not critic_only:
+                                if ema is not None:
+                                    ema.update(net)
+                                updates += 1
+                                row_updates += 1
+                                ep_kls.append(ust["approx_kl"])
+                            _acc(ust)
+                        if not critic_only and a.target_kl > 0.0 and ep_kls:
+                            if (sum(ep_kls) / len(ep_kls)) > float(a.target_kl):
+                                kl_tripped = True
 
             samples += row_env_steps
 
