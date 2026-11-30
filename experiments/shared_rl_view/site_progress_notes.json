@@ -1,8 +1,8 @@
 {
- "as_of": "2026-11-30T23:08:00+08:00",
+ "as_of": "2026-12-01T00:18:00+08:00",
  "status": {
-  "pill": "Stage 12B v3 (r82) published · Official AIOGym-Bench H5 0–100 scores live (round 134)",
-  "pill_zh": "第十二阶段 B v3（第 82 轮）已发布 · 已全面统一为 0–100 标准基准分（第 134 轮）"
+  "pill": "Stage 13A live (Advantage-Gated DAgger) · Public weights: Stage 12B v3 r82",
+  "pill_zh": "第十三阶段 A 已开训（自筛选在线纠偏）· 当前公开权重：第十二阶段 B v3 第 82 轮"
  },
  "insights": {
   "finding_title": "On the official AIOGym-Bench H5 0–100 scale (0 = valves frozen, 100 = oracle MPC), Stage 12B v3 r82 beats static-model MPC on industrial plants and drift, and beats PID on large 24×10 / 48×20 plants.",
@@ -21,6 +21,12 @@
   "next": "末段第 133 轮虽将大型工业机理提至 62.5、并发故障提至 19.9，但 24×10（21.6）与 48×20（17.7）回落，综合不及第 82 轮。下一步拟结束第十二阶段 B v3，集中攻克标准 12×5 跟踪精度、并发故障、盲控主动试阀与非线性批处理反应釜。"
  },
  "timeline": [
+  {
+   "date": "2026-12-01 00:18",
+   "tone": "good",
+   "text": "Closed Stage 12B v3 cleanly at round 135 (9.52M RL steps; all weights preserved) and launched Stage 13A (Advantage-Gated Online DAgger) from r82 on cloud 96 GB GPU + local RTX 4090 (local RTX 5090 stays silent during 00:00–10:30 quiet hours and joins at 10:30). Root-cause diagnosis on H5 0–100 showed r82's median is already 64.5 on synth-12x5 and 63.4 on 24×10 while 25% of units collapse to −100 due to global return scaling, un-weighted zone-CV drift, and starved standard/fault shares; Stage 13 lands CPU-prefetched per-unit Hold/Teacher baselines, Advantage-Gated DAgger (skipping weak teacher families like mech:column and strong_nonlinear), zone-CV excursion weights, and KL-free blind probing for Stage 13B.",
+   "text_zh": "第十二阶段 B v3 已于第 135 轮（952 万步）平滑收官并归档，现已基于第 82 轮权重在云端 96 GB 显卡与本地 RTX 4090 正式开训第十三阶段 A（自筛选在线纠偏；本地 RTX 5090 严格执行 00:00–10:30 静音并将于 10:30 并网）。逐台 0–100 根因排查坐实：第 82 轮在 synth-12x5 与 24×10 上的中位分已达 64.5 / 63.4，主要受约四分之一 −100 分长尾（全局回报尺度失衡、区间约束未加权与标准/故障样本偏少）拖累；第十三阶段已合入单台 Hold/老师基线预筛、自筛选纠偏（自动跳过弱老师族）、区间约束加权与盲控免 KL 锚定，并同步更新至 Hflash。"
+  },
   {
    "date": "2026-11-30 23:08",
    "tone": "good",
@@ -667,13 +673,13 @@
  "runs": [],
  "sim_rl": {
   "state": "training",
-  "pill": "Stage 12B v3 round 134 (9.45M steps, cosine floor) · r82 weights live across GH / HF / MS",
-  "pill_zh": "第十二阶段 B v3 第 134 轮（945 万步，余弦末段）· 第 82 轮权重已发布全平台",
-  "title": "Stage 12B v3 finished its 20k-step cosine decay (round 134, 9.45M steps); official 0–100 H5 audit confirms r82 as the best release checkpoint",
-  "title_zh": "第十二阶段 B v3 已完成 2 万步余弦退火（第 134 轮、945 万步），官方 0–100 基准审计确认第 82 轮为当前最佳公开权重",
-  "text": "Purely black-box 384-step Asymmetric PPO on Hflash (9 procedural families + 18 mechanistic dev plants) reached round 134 (lr = 2.25e-6, zero rejected merges). Round 133 edged higher on mech-industrial (62.5) and faults (19.9) but slipped on 48×20 (17.7 vs. r82 24.0), so r82 stays published while we prepare targeted Stage 13 improvements.",
-  "text_zh": "基于 Hflash（9 类随机族 + 18 类开发机理装置）的纯黑盒 384 步非对称 PPO 已推进至第 134 轮（学习率 2.25e-6、零拒收）。第 133 轮虽在大型工业机理（62.5）与故障（19.9）略升，但 48×20 回落至 17.7（第 82 轮 24.0），因此公开权重锁定综合更佳的第 82 轮，准备切入针对性第十三阶段。",
-  "expected_replay": "2026-12-01T11:30:00+08:00"
+  "pill": "Stage 13A live (Colab 96 GB + local RTX 4090; RTX 5090 joins 10:30) · targeting 0–100 H5 gaps",
+  "pill_zh": "第十三阶段 A 训练中（云端 96 GB + 本地 RTX 4090；RTX 5090 10:30 接入）· 专攻 0–100 短板",
+  "title": "Stage 13A (Advantage-Gated Online DAgger) launched from r82 to crush the four 0–100 H5 bottlenecks",
+  "title_zh": "第十三阶段 A（自筛选在线纠偏）已基于第 82 轮权重开训，直攻 0–100 基准四大短板",
+  "text": "Diagnostic breakdown of r82 on official AIOGym-Bench H5 revealed 50% of plants already score 65–100 while 25% collapse to −100 (zone-CV drift, small-hold oscillations, and starved standard/fault shares), and showed our public-instrument MPC teacher already hits 80.7 on synth-12x5 and 86.6 on 24×10. Stage 13A runs Advantage-Gated DAgger (skipping weak teacher families automatically, adding zone-CV shock weighting, and boosting standard/fault shares) before transitioning into Per-Unit Hold-Normalized PPO (Stage 13B).",
+  "text_zh": "基于官方 0–100 基准的逐台体检发现：第 82 轮半数装置已在 65–100 分，主失分来自约四分之一装置的 −100 分长尾（区间约束漂移、小波动稳态振荡及标准/故障配比偏低），而公开仪表 MPC 老师在 synth-12x5 与 24×10 上已分别达 80.7 / 86.6 分。第十三阶段 A 采用自筛选在线纠偏（自动屏蔽弱老师族、补齐区间约束加权并提高标准与故障配比），收敛后接续按单台零分基线归一化的非对称 PPO（阶段 13B）。",
+  "expected_replay": "2026-12-01T04:00:00+08:00"
  },
  "tables": [
   {
@@ -944,22 +950,58 @@
  ],
  "train_labels": [
   {
+   "prefix": "sq-nodiff-13b",
+   "en": "Cloud 96 GB · Stage 13B Hold-Norm PPO",
+   "zh": "云端 96 GB · 第十三阶段 B 基准归一化 PPO",
+   "show": true
+  },
+  {
+   "prefix": "muloco-nd13b-g",
+   "en": "Local RTX 5090 · Stage 13B Hold-Norm PPO",
+   "zh": "本地 RTX 5090 · 第十三阶段 B 基准归一化 PPO",
+   "show": true
+  },
+  {
+   "prefix": "muloco-nd13b-b",
+   "en": "Local RTX 4090 · Stage 13B Hold-Norm PPO",
+   "zh": "本地 RTX 4090 · 第十三阶段 B 基准归一化 PPO",
+   "show": true
+  },
+  {
+   "prefix": "sq-nodiff-13a",
+   "en": "Cloud 96 GB · Stage 13A Self-Gated DAgger",
+   "zh": "云端 96 GB · 第十三阶段 A 自筛选纠偏",
+   "show": true
+  },
+  {
+   "prefix": "muloco-nd13a-g",
+   "en": "Local RTX 5090 · Stage 13A Self-Gated DAgger",
+   "zh": "本地 RTX 5090 · 第十三阶段 A 自筛选纠偏",
+   "show": true
+  },
+  {
+   "prefix": "muloco-nd13a-b",
+   "en": "Local RTX 4090 · Stage 13A Self-Gated DAgger",
+   "zh": "本地 RTX 4090 · 第十三阶段 A 自筛选纠偏",
+   "show": true
+  },
+  {
    "prefix": "sq-nodiff-12b-v3",
    "en": "Cloud 96 GB · Stage 12B v3 PPO",
    "zh": "云端 96 GB · 第十二阶段 B v3 强化学习",
-   "show": true
+   "show": false
   },
   {
    "prefix": "muloco-nd12b-v3-g",
    "en": "Local RTX 5090 · Stage 12B v3 PPO",
    "zh": "本地 RTX 5090 · 第十二阶段 B v3 强化学习",
-   "show": true
+   "show": false
   },
   {
    "prefix": "muloco-nd12b-v3-b",
    "en": "Local RTX 4090 · Stage 12B v3 PPO",
    "zh": "本地 RTX 4090 · 第十二阶段 B v3 强化学习",
-   "show": true
+   "show": false
   },
   {
    "prefix": "sq-nodiff-12b",
