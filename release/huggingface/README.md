@@ -19,7 +19,7 @@ English | [中文](README_zh.md)
 - **Plant-agnostic interface**: receives only normalized public instrument readings (controlled variables, setpoints, bands, limits, priorities, measured disturbances, valve openings, rate limits, optional loop pairing and directions, and step interval). It infers plant dynamics, dead time, and operating drift directly from its own closed-loop history.
 
 - **Code repository**: [M3rcyzzz/AIOGym2](https://github.com/M3rcyzzz/AIOGym2)
-- **Open-source process simulator & benchmark**: [M3rcyzzz/Hflash](https://github.com/M3rcyzzz/Hflash)
+- **Open-source process simulator & H5 benchmark**: [M3rcyzzz/Hflash](https://github.com/M3rcyzzz/Hflash)
 - **Live research progress & replays**: https://m3rcyzzz.club/aio/
 - **ModelScope mirror**: [M3rcyzzz/AIO1](https://www.modelscope.cn/models/M3rcyzzz/AIO1)
 
@@ -30,42 +30,42 @@ Research checkpoint (**Stage 12B v3, Hub round 82** — 4.56M 384-step black-box
 ## Architecture & Training Summary
 
 - **Runtime network (~131M parameters, single standalone model)**:
-  - Shared dimensionless encoders map every controlled variable, measured disturbance, and valve into 768-dim vectors so the exact same weights adapt natively to plants of any size (trained across 12×5, 24×10, and 48×20).
+  - Shared dimensionless encoders map every controlled variable, measured disturbance, and valve into 768-dim vectors so one set of weights adapts natively to plants of any size (trained across 12×5, 24×10, and 48×20).
   - **12 spatio-temporal Transformer layers** (width 768, 12 heads, RoPE, QK-Norm, KV caching), each combining causal temporal attention (128 steps), multi-lag cross-channel attention across 8 fixed delays (1 to 64 steps) for long dead times, simultaneous cross-channel interaction attention for multivariable coordination, and a 3,072-wide feed-forward network.
   - **Two persistent recurrent memories**: a per-channel multi-timescale EMA (4–2,048 steps) for slow drift and levels, and an online linear-attention coupling memory (DeltaNet) updated in $O(1)$ per step that estimates live valve-to-sensor gains and in-flight moves in the delay pipe, protected by Cauchy outlier filtering against sudden unmeasured load shocks and a steady-state sign guardrail when valve direction is known.
   - **Direct action head** with adaptive step-size scaling and `tanh` rate-limit bounding.
 - **Two-stage black-box training (zero simulator gradients, forward-only [Hflash](https://github.com/M3rcyzzz/Hflash))**:
   - Training pool: 75% randomized procedural processes (long dead time, inverse response, strong nonlinearity, 4–12× band unmeasured step load shocks, hard limits, 10% faults) + 25% ODE mechanistic development plants (18 families), run purely forward under `torch.no_grad()` with parallel `(B, T)` Transformer updates.
   - **Stage A (Online DAgger)**: 85% student / 15% teacher rollouts; only paired episodes (75%) imitate a training-only MPC teacher that uses ONLY public instruments (never peeking at hidden loads); blind episodes (25%) never copy the teacher.
-  - **Stage B (384-step Asymmetric PPO)**: optimizes undistorted real control cost plus exact absorbing trip penalties over 384-step horizons ($\gamma = 0.995$) with Dual-Clip PPO, a KL anchor back to Stage A, and a training-only Asymmetric Critic (seeing true physics state + valve excitation to reward safe probing in blind plants; removed completely at deployment). Multi-GPU training merges weights across cloud and local GPUs via DiLoCo (Muon + AdamW).
+  - **Stage B (384-step Asymmetric PPO)**: optimizes undistorted real control cost plus exact absorbing trip penalties over 384-step horizons ($\gamma = 0.995$) with Dual-Clip PPO, a KL anchor back to Stage A, and a training-only Asymmetric Critic (removed completely at deployment). Multi-GPU training merges weights across cloud and local GPUs via DiLoCo (Muon + AdamW).
 
-## Verified Zero-Shot Results (2026-11-30, Simulation)
+## Verified Benchmark Results (2026-11-30, Simulation)
 
-Every exam plant below is **strictly excluded from training** by runtime isolation guards. All controllers run the exact same unseen plants, disturbances, and noise seeds.
+Official **`AIOGym-Bench H5`** 0–100 scale: **0 = all valves frozen (`Hold`)**, **100 = causal privileged `Oracle-Anchor` (oracle MPC)**, uncapped above 100 with smooth negative floor. Every plant below is strictly excluded from training; all controllers run the exact same unseen plants, events, and noise seeds.
 
-### 1. Hflash Industrial & Held-out Mechanistic Suites + External Commercial Simulators (Control Cost, Lower Is Better)
+### 1. Official AIOGym-Bench H5 Tracks (0–100 Scale, 360 steps)
 
-| Zero-shot exam arena | AIO1 (this checkpoint) | Zero-trip safety | In-spec rate | Self-tuning PID | Static-model MPC |
-|---|---:|---:|---:|---:|---:|
-| **Hflash 6 Industrial Mechanistic Suites** (TEP, TEP9, VAM, GasLib, Badgwell) | **4.12** (median **0.75**) | **100.0%** | **93.3%** | 4.55 | 13.21 |
-| **Hflash 14 Held-out Mechanistic Families** (Boiler, BSM1, Debutanizer, B–T, MeOH, FCCU, MMA, etc.) | **8.64** (median **3.00**) | **100.0%** | **81.9%** | 5.05 | 2.99 |
-| **NeqSim 3.30 Commercial Simulator** (5×5 oil-gas separator, Stage 12A r7\*) | **2.58** | **100.0%** | **79.4%** | 3.73 | 1.42 |
-| **DWSIM 10.3 Commercial Simulator** (5×3 pressurized CSTR, Stage 12A r7\*) | **2.14** | **100.0%** | **82.2%** | 4.05 | 1.02 |
-
-> \*External NeqSim/DWSIM runs were verified on Stage 12A r7 (100% zero trips, −31% and −47% cost vs. self-tuning PID) and will be re-run after Stage 12B cosine annealing completes.
-
-- **All 6 industrial suites improved over Stage 10 and beat both PID (−9.6%) and static-model MPC (−68.8%)** at a project-record **93.3% in-spec** (0% trips): TEP **0.32** (9.6× lower cost than static-model MPC), GasLib **0.97** (first time below 1.0; 125× lower than static-model MPC 121.8), VAM **1.73** (2.1× better than MPC), Badgwell **36.42** (beats PID 45.72).
-- **100.0% zero-trip safety across all 14 held-out chemical families** (vs. Stage 10's 96.4%), setting records in both in-spec rate (**81.9%**) and median cost (**3.00**), beating self-tuning PID on **7 of 12 paired families**: Debutanizer **1.68** (4.0× better than PID, 5.3× better than MPC), Methanol **2.08** (beats both PID 3.03 and MPC 2.91), Benzene–Toluene **1.29** (beats PID 1.40), Boiler **3.31** (2.1× better than PID), MMA **3.00** (3.5× better than PID), PEM Electrolyzer **2.13** (beats PID 2.62), Williams–Otto **6.37** (beats PID 6.55), and BSM1 **0.09** (**95.6 pts** on the 0–100 exam vs. PID 78.0).
-
-### 2. Unseen Random Multivariable Plants (0–100 Scale: 0 = Valves Frozen, 100 = Oracle MPC)
-
-Evaluated zero-shot on the fixed unseen multi-scale validation batches (Stage 12 trained exclusively on Hflash without training on this legacy synthetic generator):
-
-| Plant size (CVs × MVs) | Episodes | AIO1 (this checkpoint) | Self-tuning PID | Static-model MPC |
+| H5 Benchmark Track | Units | AIO1 (this checkpoint) | Self-tuning PID | Static-model MPC |
 |---|---:|---:|---:|---:|
-| **12×5 standard unseen batch** | 256 | **45.0** (non-level **48.6** / levels **38.6** / **blind 21.6**) | 48.6 | 91.2 |
-| **24×10 chained units** | 64 | **56.3** (**+3.3** vs. PID) | 53.0 | 97.9 |
-| **48×20 large chained units** | 32 | **60.1** (**+3.9** vs. PID) | 56.2 | 98.3 |
+| **`mech-industrial` (Large industrial plants)** | 6 | **61.4** (0% trips; **+28.8 vs. MPC**) | 65.8 | 32.6 |
+| **`shift-12x5` (Permanent drift / grade change)** | 32 | **59.6** (0% trips; **+16.6 vs. MPC**) | 61.8 | 43.1 |
+| **`mech-heldout` (14 held-out chemical units)** | 14 | **47.9** (85.7% safe; pulled down by fed-batch) | 78.4 | 88.7 |
+| **`synth-12x5` (Standard 12×5 MIMO)** | 64 | **31.0** (0% trips; Stage 12A start 27.2) | 56.9 | 75.1 |
+| **`synth-24x10` (Large 24×10 MIMO)** | 32 | **24.8** (0% trips; **+12.3 vs. PID**) | 12.5 | 85.6 |
+| **`synth-48x20` (Plantwide 48×20 MIMO)** | 16 | **24.0** (0% trips; **+25.6 vs. PID**) | −1.6 | 37.7 |
+| **`fault-12x5` (Concurrent multi-faults)** | 32 | **15.8** (0% trips; r102 20.2) | 57.3 | 56.8 |
+| **`unpaired-12x5` (Blind pairing)** | 64 | **−6.0** (0% trips; r34 +3.1) | — | 75.1 |
+
+### 2. Zero-Shot Mechanistic Industrial & Chemical Plants (0–100 H5 Scale, Never Seen in Training)
+
+- **Top zero-shot scores**: Crystallizer **112.4** (PID 113.8, MPC 114.8), Debutanizer **108.2** (**+11.8 vs. PID 96.4**), GasLib-24 pipeline **100.5** (PID 93.9, MPC −99.9), Williams–Otto reactor **98.6** (**+1.9 vs. PID 96.7**), BSM1 wastewater **95.0** (PID 96.9, MPC 99.4), VAM vinyl acetate **87.7** (PID 90.9, MPC 96.6), Benzene–Toluene **77.3** (PID 82.7, MPC 97.6), FCCU **49.4** (beats both PID 43.9 and MPC 49.1), TEP **41.5** (PID 52.2, MPC 43.6).
+- **Remaining bottlenecks**: Headbox **15.2**, TEP-9 **9.6**, Methanol **5.7**, Fed-batch bioreactor **−81.5** (PID 103.0, MPC 101.4).
+
+### 3. External Commercial Dynamic Simulators (0 = Valves Frozen, 100 = Static-Model MPC)
+
+Measured on Stage 12A r7 (100% zero trips; Stage 12B external re-eval scheduled):
+- **NeqSim 3.30 (5×5 two-stage oil-gas separator)**: AIO1 **93.8** vs. Self-tuning PID **87.6** vs. Static-model MPC **100.0**.
+- **DWSIM 10.3 (5×3 pressurized catalytic CSTR)**: AIO1 **90.8** vs. Self-tuning PID **75.2** vs. Static-model MPC **100.0**.
 
 ## Files
 
@@ -102,13 +102,10 @@ move = ctl.step(packet)              # per-MV increment in [-1, 1] of slew limit
 u = np.clip(u + move[:len(u)] * du_max, u_min, u_max)
 ```
 
-- **Reverse-acting loops**: any valve with `sign = -1` is mirrored automatically on input and output by `Controller`.
-- **Variable plant sizes**: `encode()` packs up to 12 CVs × 5 MVs by default (unused slots masked); the weights themselves are dimension-agnostic and accept larger canonical packets (`24×10`, `48×20`) natively.
-
 ## Limitations
 
 - Simulation-only research checkpoint; **never validated on a real industrial plant** and **not safety-certified**.
-- Actively improving on long-dead-time processes, integrating levels, and fully blind (hidden-pairing) control.
+- Clear gaps remain on standard `synth-12x5` (31.0 vs. PID 56.9), concurrent faults (`fault-12x5` 15.8), blind pairing (`unpaired-12x5` −6.0), and nonlinear fed-batch reactors.
 
 ## License
 

@@ -39,7 +39,7 @@ function Bars({ t }: { t: ExamTable }) {
                     <div className="relative h-5 flex-1 rounded-[3px] bg-[var(--surface)]">
                       {v != null && <div className="absolute inset-y-0 left-0 rounded-[3px]" style={{ width: `${Math.max(0, Math.min(100, v))}%`, background: COLOUR[r.key ?? ""] ?? "var(--fx-black-2)" }} />}
                     </div>
-                    <span className="num w-10 shrink-0 text-right text-sm">{r.v[j]}</span>
+                    <span className="num w-11 shrink-0 text-right text-sm">{r.v[j]}</span>
                   </div>
                 )
               })}
@@ -54,13 +54,14 @@ function Bars({ t }: { t: ExamTable }) {
 /* one plant a row (Mercy 11-14: "换个更直观的图，绿色换成模型分数"): the network a green dot, the DMC a blue tick, the
    self-tuning PID a grey tick, the line from the DMC to the network; the axis runs to 110 so a score above 100 shows,
    with the oracle MPC (100) dashed. Rows by the network's score. */
-const AX = 110
+const AX = 118
 function Dots({ t }: { t: ExamTable }) {
   const { tr, pick } = useLang()
   const row = (k: string) => t.rows.find((r) => r.key === k)
   const net = row("net"), dmc = row("dmc"), pi = row("pi")
   if (!net) return null
-  const x = (v: number | null) => `${(Math.max(0, Math.min(AX, v ?? 0)) / AX) * 100}%`
+  const cl = (v: number) => Math.max(0, Math.min(AX, v))
+  const x = (v: number | null) => `${(cl(v ?? 0) / AX) * 100}%`
   const items = t.cols.map((c, j) => ({ c, n: num(net.v[j]), d: dmc ? num(dmc.v[j]) : null, p: pi ? num(pi.v[j]) : null }))
     .sort((a, b) => (b.n ?? -1e9) - (a.n ?? -1e9))
   const Tick = ({ v, c, h }: { v: number | null; c: string; h: string }) => v == null ? null
@@ -80,13 +81,13 @@ function Dots({ t }: { t: ExamTable }) {
       <div className="mt-3 flex flex-col">
         {items.map(({ c, n, d, p }, i) => {
           return (
-            <div key={i} className="grid grid-cols-[1fr_auto] items-center gap-x-3 border-t py-1.5 first:border-t-0 sm:grid-cols-[11rem_1fr_2.5rem]"
+            <div key={i} className="grid grid-cols-[1fr_auto] items-center gap-x-3 border-t py-1.5 first:border-t-0 sm:grid-cols-[11rem_1fr_3.25rem]"
               title={`${tr(c[0], c[1])}: ${pick(net, "name")} ${n ?? "—"}${d != null ? ` · ${pick(dmc!, "name")} ${d}` : ""}${p != null ? ` · ${pick(pi!, "name")} ${p}` : ""}`}>
               <span className="col-start-1 row-start-1 truncate text-sm sm:col-start-auto sm:row-start-auto">{tr(c[0], c[1])}</span>
               <span className="relative col-span-2 row-start-2 h-6 sm:col-span-1 sm:row-start-auto">
                 <span className="absolute inset-x-0 top-1/2 h-px bg-[var(--fx-black-1)]" />
                 <span className="absolute inset-y-0 border-l border-dashed border-[var(--fx-black-4)]" style={{ left: x(100) }} />
-                {n != null && d != null && <span className="absolute top-1/2 h-[2px] -translate-y-1/2" style={{ left: x(Math.min(n, d)), width: `${(Math.abs(n - d) / AX) * 100}%`, background: COLOUR.net, opacity: .45 }} />}
+                {n != null && d != null && <span className="absolute top-1/2 h-[2px] -translate-y-1/2" style={{ left: x(Math.min(n, d)), width: `${(Math.abs(cl(n) - cl(d)) / AX) * 100}%`, background: COLOUR.net, opacity: .45 }} />}
                 <Tick v={p} c={COLOUR.pi} h="h-3" />
                 {n != null && <span className="absolute top-1/2 size-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full ring-2 ring-white" style={{ left: x(n), background: COLOUR.net }} />}
                 <Tick v={d} c={COLOUR.dmc} h="h-5" />
@@ -98,7 +99,7 @@ function Dots({ t }: { t: ExamTable }) {
           )
         })}
       </div>
-      <div className="relative mt-1 h-4 text-[12px] text-muted-foreground sm:ml-[calc(11rem+0.75rem)] sm:mr-[calc(2.5rem+0.75rem)]" aria-hidden>
+      <div className="relative mt-1 h-4 text-[12px] text-muted-foreground sm:ml-[calc(11rem+0.75rem)] sm:mr-[calc(3.25rem+0.75rem)]" aria-hidden>
         {[0, 50, 100].map((v) => <span key={v} className="num absolute -translate-x-1/2" style={{ left: x(v) }}>{v}</span>)}
       </div>
     </figure>
@@ -220,7 +221,7 @@ export function Exam({ p }: { p: Progress | null }) {
   return (
     <Section id="exam" index="03" title={tr("Exam scores", "考试成绩")}>
       <p className="mb-3 max-w-[860px] text-sm leading-relaxed text-foreground/80">
-        {tr("Every plant below is strictly excluded from training. Charts use in-spec rate (%) or the 0–100 score (0 = valves frozen, 100 = oracle MPC); raw control-cost tables report lower-is-better true plant cost.", "下方所有考题均严格隔离于训练之外。曲线与柱图采用达标率（%）或 0–100 分制（阀门不动 0 分，oracle MPC 100 分）；控制代价表按装置真值误差与越限计分，越低越好。")}
+        {tr("Every plant below is strictly excluded from training. Official AIOGym-Bench H5 scale: 0 = valves frozen, 100 = oracle MPC.", "下方所有装置均严格隔离于训练之外。统一采用 AIOGym-Bench H5 基准刻度：阀门不动 0 分，oracle MPC 100 分。")}
       </p>
       {p.exam_note && <p className="mb-3 max-w-[860px] rounded-[10px] border border-[var(--warn)] px-3 py-2 text-sm font-medium">{tr(p.exam_note.en, p.exam_note.zh)}</p>}
       <div className="flex flex-col gap-4">
