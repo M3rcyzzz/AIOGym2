@@ -69,32 +69,42 @@ export function TrainBars({ p }: { p: Progress | null }) {
   const s = useTrainStatus()
   const now = useNow()
   const labels = p?.train_labels ?? undefined
-  // Mercy 11-15: only the main runs while they run; finished, stopped and side runs stay off the page
-  const runs = (s?.runs ?? []).filter((r) => (r.state === "running" || r.state === "quiet") && labelHit(r.name, labels)?.show)
+  // Mercy 11-15: only the main runs while they run; finished, stopped and stale quiet runs stay off the page
+  const runs = (s?.runs ?? []).filter((r) => {
+    if (!labelHit(r.name, labels)?.show) return false
+    if (r.state === "running") return true
+    return r.state === "quiet" && r.row_at != null && now - r.row_at < 3600
+  })
   if (!s || runs.length === 0) return null
   const age = now - s.updated
   const running = runs.length
+  const where = s.source === "fleet" ? tr("Multi-GPU cluster", "多卡协同") : "Colab"
   return (
     <div className="rounded-[10px] border px-4 py-3" aria-live="polite">
       <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5">
         <h4 className="text-sm font-semibold">{tr("Training progress", "训练进度")}{running > 0 && <span className="ml-2 font-normal text-muted-foreground">{tr(`${running} running`, `${running} 条在跑`)}</span>}</h4>
         <p className="text-[13px] text-muted-foreground">
-          {tr(`Colab · updated ${span(age, tr)} ago`, `Colab · ${span(age, tr)}前更新`)}
+          {tr(`${where} · updated ${span(age, tr)} ago`, `${where} · ${span(age, tr)}前更新`)}
         </p>
       </div>
       {age > STALE && (
         <p className="mt-1 text-[13px] text-warn">
-          {tr("No new rows for a while: the Colab job is between VMs or stopped.",
-              "有一阵没有新进度：Colab 任务在换机器或已停。")}
+          {tr("No new rows for a while: the job is between machines or paused.",
+              "有一阵没有新进度：任务正在换机或已暂停。")}
         </p>
       )}
       <ul className="mt-3 flex flex-col gap-3">
         {runs.map((r) => {
-          const total = r.total ?? null
+          const timeCapped = r.cap_hours != null && r.hours != null && (r.total == null || r.total >= 50000)
+          const total = timeCapped ? null : (r.total ?? null)
           // between pushes the bar moves on by the run's own time per row, never past the plan
           const extra = r.state === "running" && r.t_row && r.row_at ? Math.max(0, (now - r.row_at) / r.t_row) : 0
-          const rows = total ? Math.min(total, r.rows + Math.floor(extra)) : r.rows
-          const frac = total ? Math.min(1, (r.rows + extra) / total) : null
+          const rows = total ? Math.min(total, r.rows + Math.floor(extra)) : r.rows + Math.floor(extra)
+          const extraH = r.state === "running" && r.row_at ? Math.max(0, (now - r.row_at) / 3600) : 0
+          const hours = r.hours != null ? Math.min(r.cap_hours ?? Infinity, r.hours + extraH) : null
+          const frac = timeCapped && hours != null && r.cap_hours
+            ? Math.min(1, hours / r.cap_hours)
+            : (total ? Math.min(1, (r.rows + extra) / total) : null)
           const left = r.eta ? r.eta - now : null
           let what: string
           if (r.state === "done") what = tr(`done${r.ended ? " " + clock(r.ended, lang) : ""}`, `已跑完${r.ended ? " " + clock(r.ended, lang) : ""}`)
@@ -103,15 +113,18 @@ export function TrainBars({ p }: { p: Progress | null }) {
           else if (left == null) what = r.rows === 0 ? tr("waiting for the first round", "等第一轮") : tr("running", "在跑")
           else what = left > 60 ? tr(`about ${span(left, tr)} left`, `还要约 ${span(left, tr)}`) : tr("finishing", "快跑完了")
           const colour = r.state === "running" ? "var(--chart-3)" : r.state === "done" ? "var(--fx-black-2)" : "var(--warn)"
+          const progressText = timeCapped && hours != null && r.cap_hours != null
+            ? tr(`round ${rows} · ${hours.toFixed(1)} / ${r.cap_hours} h`, `第 ${rows} 轮 · ${hours.toFixed(1)} / ${r.cap_hours} 小时`)
+            : (total ? tr(`round ${rows} of ${total}`, `第 ${rows} / ${total} 轮`) : tr(`round ${rows}`, `第 ${rows} 轮`))
           return (
             <li key={`${r.job}/${r.name}`}>
               <div className="mb-1 flex flex-wrap items-baseline justify-between gap-x-3 text-sm">
                 <span className="min-w-0 font-medium">{labelOf(r.name, labels, tr)}</span>
                 <span className="num text-[13px] text-muted-foreground">
-                  {total ? tr(`round ${rows} of ${total}`, `第 ${rows} / ${total} 轮`) : tr(`round ${rows}`, `第 ${rows} 轮`)} · {what}
+                  {progressText} · {what}
                 </span>
               </div>
-              <div className="relative h-2.5 rounded-full bg-[var(--surface)]" role="progressbar" aria-valuemin={0} aria-valuemax={total ?? undefined} aria-valuenow={rows}>
+              <div className="relative h-2.5 rounded-full bg-[var(--surface)]" role="progressbar" aria-valuemin={0} aria-valuemax={timeCapped ? (r.cap_hours ?? undefined) : (total ?? undefined)} aria-valuenow={timeCapped && hours != null ? Number(hours.toFixed(1)) : rows}>
                 {frac != null && <div className="absolute inset-y-0 left-0 rounded-full transition-[width] duration-700" style={{ width: `${Math.max(1.5, frac * 100)}%`, background: colour, opacity: r.state === "done" ? 0.55 : 1 }} />}
               </div>
             </li>
