@@ -513,6 +513,8 @@ def compute_hold_and_teacher_baseline(
     `tau_floor = max(0.1 * median(hold_loss), 1.0)`. Resets `teacher` cleanly afterwards.
     """
     n_steps = max(1, min(int(steps), HORIZON))
+    if len(getattr(batch, "mech_groups", ())) > 0:
+        n_steps = min(n_steps, 128)
     B = batch.n
     dev = batch.device
     dt = batch.dtype
@@ -817,6 +819,10 @@ def _prefetch_worker_init() -> None:
     os.environ["OMP_NUM_THREADS"] = "1"
     os.environ["MKL_NUM_THREADS"] = "1"
     torch.set_num_threads(1)
+    try:
+        torch.multiprocessing.set_sharing_strategy("file_system")
+    except Exception:
+        pass
 
 
 def _prefetch_ping() -> int:
@@ -850,6 +856,12 @@ class AsyncBatchPrefetcher:
     def start(self) -> "AsyncBatchPrefetcher":
         if self._pool is not None:
             return self
+        # Avoid UNIX file_descriptor SCM_RIGHTS exhaustion (`received 0 items of ancdata`) on WSL2/Linux
+        # when shipping multi-family mech batches + PublicMPCTeacher tensors across worker queues.
+        try:
+            torch.multiprocessing.set_sharing_strategy("file_system")
+        except Exception:
+            pass
         # Temporarily hide GPUs while spawning all CPU worker processes so child processes never
         # initialize CUDA driver contexts (prevents WSL2 CUDA driver unknown error).
         prev_cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
