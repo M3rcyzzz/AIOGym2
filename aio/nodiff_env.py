@@ -1405,7 +1405,8 @@ def collect_rollout_chunk(
     told_cpu = ~ready.unpaired.bool().cpu()
 
     # Per-unit Hold normalization scale (`AIOGym-Bench H5` aligned: every unit contributes equally)
-    if reward_mode == "hold_norm":
+    use_hold_scale = reward_mode in ("hold_norm", "h5_score")
+    if use_hold_scale:
         if ready.hold_loss is not None:
             hold_l_cpu = ready.hold_loss.detach().float().cpu()
             tau_f = float(ready.tau_floor if ready.tau_floor is not None else max(0.1 * float(hold_l_cpu.median().item()), 1.0))
@@ -1414,9 +1415,11 @@ def collect_rollout_chunk(
                 batch, None, steps=min(L, HORIZON), compute_teacher=False
             )
         unit_scale_cpu = hold_l_cpu.clamp_min(tau_f)
+        hold_ref_dev: Optional[torch.Tensor] = hold_l_cpu.to(device=device, dtype=torch.float32)
     else:
         hold_l_cpu = ready.hold_loss.detach().float().cpu() if ready.hold_loss is not None else None
         unit_scale_cpu = torch.ones(B, dtype=torch.float32)
+        hold_ref_dev = None
     unit_scale_dev = unit_scale_cpu.to(device=device, dtype=torch.float32)
 
     # Decide which episodes are teacher-driven for this chunk (STRICTLY told episodes, and only valid teachers when gated!)
@@ -1567,7 +1570,7 @@ def collect_rollout_chunk(
                 p_cm.to(device),
                 p_mm.to(device),
                 unpaired_dev,
-                unit_scale=unit_scale_dev if reward_mode == "hold_norm" else None,
+                unit_scale=unit_scale_dev if use_hold_scale else None,
             )
             priv_cv_buf[:, t].copy_(p_cv.to(dtype=torch.float16, device="cpu"))
             priv_mv_buf[:, t].copy_(p_mv.to(dtype=torch.float16, device="cpu"))
@@ -1653,7 +1656,20 @@ def collect_rollout_chunk(
         # strictly worse than fighting through any hard surviving nonlinear episode (zero suicide hack).
         raw_loss = out.loss.float().to(device=device).nan_to_num(500.0, 500.0, 500.0)
         newly_failed = step_fail & was_valid
-        if reward_mode == "hold_norm":
+        if reward_mode == "h5_score":
+            # Exact step-level AIOGym-Bench H5 0-100 score reward (divided by 100):
+            #   Hold -> 0.0, Oracle -> +1.0, worse-than-Hold -> C^1 smooth -1.5 * tanh(-s_raw / 1.5).
+            # Eliminates the 11:1 asymmetric Hold-collapse trap on 48x20 while preserving exact slope -1.0
+            # at Hold and a 4x strictly worse absorbing trip cliff (-6.0 / (1 - gamma)).
+            assert hold_ref_dev is not None
+            s_raw = (hold_ref_dev - raw_loss) / unit_scale_dev
+            r_surv = torch.where(s_raw >= 0.0, s_raw, -1.5 * torch.tanh(-s_raw / 1.5))
+            if absorbing_fail and float(gamma) > 0.0:
+                trip_extra = torch.full_like(raw_loss, 6.0 / max(1e-4, 1.0 - float(gamma)))
+            else:
+                trip_extra = torch.zeros_like(raw_loss)
+            r_t = r_surv - newly_failed.float() * (trip_extra + float(fail_penalty) / unit_scale_dev)
+        elif reward_mode == "hold_norm":
             raw_scaled = raw_loss / unit_scale_dev
             # Strictly linear in [0, 8x hold_loss], smoothly bounded at 12x for extreme spikes so one
             # runaway unit cannot inflate GAE std and drown out the rest of the batch.
@@ -1718,7 +1734,7 @@ def collect_rollout_chunk(
             p_cm.to(device),
             p_mm.to(device),
             unpaired_dev,
-            unit_scale=unit_scale_dev if reward_mode == "hold_norm" else None,
+            unit_scale=unit_scale_dev if use_hold_scale else None,
         )
         bootstrap_feats = dict(
             priv_cv=p_cv.cpu(),

@@ -876,4 +876,86 @@ def test_stage13c_dim_scale_std_and_onpolicy_teacher_bc(tmp_path):
     assert math.isfinite(last["loss_act"]) and math.isfinite(last["grad_norm"])
 
 
+def test_stage13d_h5_score_reward(tmp_path):
+    from aio.nodiff_train import train
+
+    # Verify h5_score surviving rewards stay strictly in [-1.5, +1.0], Hold=0, and end-to-end PPO runs cleanly
+    torch.manual_seed(91)
+    net = SQ.SeqAIO("d64,l2,h4,m8,g2,q,u,f1,r2", w=16)
+    fac = NoDiffEnvFactory(
+        size_weights=((12, 5, 1.0),),
+        batch_by_size={(12, 5): 4},
+        mixture="stage13_h5",
+        mech_prob=0.0,
+        unpaired_prob=0.25,
+        faults_prob=0.0,
+        stay_min=1,
+        stay_max=1,
+        teacher_mode=None,
+        precompute_baselines=True,
+        precompute_teacher_baseline=False,
+        baseline_steps=24,
+        base_seed=43_400_000,
+    )
+    ready = fac.build_one(force_mech=False)
+    log_std = torch.nn.Parameter(torch.tensor([math.log(0.14), math.log(0.12)], dtype=torch.float32))
+    ch, ci = collect_rollout_chunk(
+        net,
+        ready,
+        device=torch.device("cpu"),
+        rollout_steps=24,
+        snap_stride=8,
+        stochastic=True,
+        log_std=log_std,
+        collect_priv=True,
+        need_teacher=False,
+        need_rel_labels=False,
+        reward_mode="h5_score",
+        split_std=True,
+        dim_scale_std=True,
+    )
+    surv = ch.step_valid & (~ch.done)
+    assert bool(surv.any())
+    assert float(ch.reward[surv].min().item()) >= -1.5001
+    assert float(ch.reward[surv].max().item()) <= 1.0001
+    assert ch.belief_g is not None and ch.belief_g.shape[-1] == 5
+
+    out_dir = tmp_path / "ppo_h5_score"
+    last = train(
+        [
+            "--mode", "ppo",
+            "--out", str(out_dir),
+            "--seq", "d64,l2,h4,m8,g2,q,u,f1,r2",
+            "--w", "16",
+            "--device", "cpu",
+            "--no-grad-ckpt",
+            "--mixture", "stage13_h5",
+            "--sizes", "12x5:1.0",
+            "--batch-12", "4",
+            "--mech-prob", "0.0",
+            "--unpaired", "0.25",
+            "--faults", "0.0",
+            "--prefetch-workers", "0",
+            "--rollout-steps", "24",
+            "--ahead", "8",
+            "--win-len", "16",
+            "--snap-stride", "8",
+            "--baseline-steps", "24",
+            "--train-batch", "4",
+            "--reward-mode", "h5_score",
+            "--kl-told-only",
+            "--split-std",
+            "--dim-scale-std",
+            "--teacher-bc-prob", "0.0",
+            "--dagger-aux", "0.0",
+            "--rows", "1",
+            "--save-every", "1",
+            "--eval-snap-every", "0",
+            "--seed", "43500000",
+        ]
+    )
+    assert math.isfinite(last["mean_raw_return"]) and math.isfinite(last["grad_norm"])
+
+
+
 
