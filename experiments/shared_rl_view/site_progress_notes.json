@@ -1,26 +1,32 @@
 {
- "as_of": "2026-12-01T02:59:00+08:00",
+ "as_of": "2026-12-01T05:35:00+08:00",
  "status": {
-  "pill": "Stage 13B live (Hold-Normalized PPO, zero teacher bias) · Public weights: Stage 12B v3 r82",
-  "pill_zh": "第十三阶段 B 训练中（单台零分基准归一化 PPO）· 当前公开权重：第十二阶段 B v3 第 82 轮"
+  "pill": "Stage 13C live (dim-scaled PPO + clean closed-loop MPC aux) · Public weights: Stage 12B v3 r82",
+  "pill_zh": "第十三阶段 C 训练中（按尺寸缩放探索 PPO + 纯闭环老师辅助）· 公开权重：第十二阶段 B v3 第 82 轮"
  },
  "insights": {
   "finding_title": "On the official AIOGym-Bench H5 0–100 scale (0 = valves frozen, 100 = oracle MPC), Stage 12B v3 r82 beats static-model MPC on industrial plants and drift, and beats PID on large 24×10 / 48×20 plants.",
   "finding": "With 100% zero-trip safety across all synthetic and industrial suites, r82 scores 61.4 on mech-industrial (+28.8 over static-model MPC 32.6), 59.6 on permanent drift shift-12x5 (+16.5 over MPC 43.1), 24.8 on 24×10 (+12.3 over PID 12.5), and 24.0 on 48×20 (+25.6 over PID −1.6). Zero-shot mechanistic highlights include Crystallizer 112.4, Debutanizer 108.2, GasLib-24 100.5, Williams–Otto 98.6, BSM1 95.0, VAM 87.7, and FCCU 49.4; external commercial simulators reach 93.8 (NeqSim) and 90.8 (DWSIM).",
   "bottleneck_title": "The 0–100 benchmark exposes four clear gaps: standard synth-12x5 (31.0), concurrent faults (15.8), blind pairing (−6.0), and fed-batch bioreactor (−81.5).",
   "bottleneck": "In-spec rates alone masked large tracking-cost gaps: synth-12x5 still trails self-tuning PID (56.9) and static-model MPC (75.1), fault-12x5 trails PID (57.3), unpaired-12x5 stays near hold, and a single fed-batch bioreactor failure pulls mech-heldout down to 47.9 (85.7% safe) vs. PID 78.4.",
-  "next_title": "Stage 12B v3 has reached its 20k-step cosine floor (round 134, 9.45M steps) — next step is targeted Stage 13.",
-  "next": "Round 133 did not surpass r82 overall (higher on mech-industrial 62.5 and fault-12x5 19.9, lower on 24×10 21.6 and 48×20 17.7). Next we will wrap up Stage 12B v3 and directly attack standard 12×5 tracking precision, concurrent faults, blind active probing, and nonlinear batch reactors."
+  "next_title": "Stage 13C is live after Stage 13B jumped +11.1 on held-out mechanistic plants (59.1, 92.9% safe) and +6.4 on faults (22.2).",
+  "next": "Stage 13B round 18 proved per-unit Hold normalization lifts mech-heldout (+11.1 to 59.1, fed-batch bioreactor −81.5 → −4.5) and fault-12x5 (+6.4 to 22.2), while exposing that fixed std=0.14 injected 4× excess noise into 20-valve 48×20 plants. Stage 13C adds sqrt(5/nmv) dim-scaled exploration, tighter told-only KL anchoring (0.010), and 25% pure closed-loop StaticMPC auxiliary rows (zero off-policy screaming) to lift all sizes together."
  },
  "insights_zh": {
   "finding_title": "回到官方 AIOGym-Bench H5 的 0–100 标准基准分（阀门不动 0 分，oracle MPC 100 分）：第十二阶段 B v3 第 82 轮在大尺寸耦合、工况漂移与大型工业机理上优势明确。",
   "finding": "在全部随机与大型工业赛道 100% 零跳停前提下，第 82 轮在大型工业机理（61.4，超静态模型MPC 32.6 达 +28.8）与永久漂移 shift-12x5（59.6，超 MPC 43.1 达 +16.5）大幅领先静态模型MPC，在 24×10（24.8 vs PID 12.5）与 48×20（24.0 vs PID −1.6）大幅领先自整定PID；零样本机理单项结晶器 112.4、脱丁烷塔 108.2、GasLib-24 100.5、Williams–Otto 98.6、BSM1 95.0、VAM 87.7、FCCU 49.4，外部商业仿真 NeqSim 93.8、DWSIM 90.8 双胜 PID。",
   "bottleneck_title": "0–100 标准基准分同时清晰暴露四处主要短板：标准 12×5（31.0）、并发故障（15.8）、隐藏配对盲控（−6.0）与补料生物反应（−81.5）。",
   "bottleneck": "单纯看达标率容易掩盖稳态跟踪代价差距：标准 synth-12x5 仍明显落后自整定PID（56.9）与静态模型MPC（75.1），并发故障 fault-12x5 落后 PID（57.3），完全隐藏配对盲控仍在 0 分附近，且补料分批生物反应器单厂拖累使 14 类留出机理均分停在 47.9（安全率 85.7% vs PID 78.4）。",
-  "next_title": "第十二阶段 B v3 已触达 2 万步余弦学习率底端（第 134 轮、945 万步），准备收官切入第十三阶段。",
-  "next": "末段第 133 轮虽将大型工业机理提至 62.5、并发故障提至 19.9，但 24×10（21.6）与 48×20（17.7）回落，综合不及第 82 轮。下一步拟结束第十二阶段 B v3，集中攻克标准 12×5 跟踪精度、并发故障、盲控主动试阀与非线性批处理反应釜。"
+  "next_title": "第十三阶段 B 已将留出机理拉高 +11.1 分（59.1、安全率 92.9%）、并发故障拉高 +6.4 分（22.2），现已切入修复大尺寸探索噪声的第十三阶段 C。",
+  "next": "第十三阶段 B 第 18 轮证实单台零分基准归一化在机理（补料生物反应 −81.5 → −4.5）与故障赛道立竿见影，同时暴露 20 阀 48×20 装置在固定探索方差下噪声能量超标 4 倍的问题。第十三阶段 C 已加入按阀门数缩放的探索噪声（sqrt(5/nmv)）、适度告知回合 KL 锚定（0.010）与 25% 纯闭环静态模型MPC 辅助轮（彻底避免离线过激指令），协同冲刺全尺寸提分。"
  },
  "timeline": [
+  {
+   "date": "2026-12-01 05:35",
+   "tone": "good",
+   "text": "Stage 13B round 18 (pure Hold-Normalized PPO) surged +11.1 points on 14 held-out mechanistic families (47.9 → 59.1, lifting safety 85.7% → 92.9% and fed-batch bioreactor −81.5 → −4.5) and +6.4 on concurrent faults (15.8 → 22.2), while diagnosing why 48×20 dipped (24.0 → 8.8): fixed std=0.14 across 20 valves pumped 4× excess noise (SNR 0.63) and weak KL=0.003 allowed drift. Landed PR #52 (sqrt(5/nmv) dim-scaled exploration + strictly gated pure closed-loop StaticMPC auxiliary rows on 25% synthetic batches, 13/13 tests) and hot-swapped live onto cloud 96 GB Blackwell + local RTX 4090 as Stage 13C.",
+   "text_zh": "第十三阶段 B（纯单台基准归一化 PPO）第 18 轮在 14 类留出机理上暴涨 +11.1 分（47.9 → 59.1，安全率由 85.7% 跃升至 92.9%，补料生物反应由 −81.5 飙升至 −4.5）、在并发故障上大涨 +6.4 分（15.8 → 22.2）；同时精确定位 48×20 回落（24.0 → 8.8）根因：固定 std=0.14 注入 20 个阀门使探索噪声能量超标 4 倍（信噪比仅 0.63），叠加 KL 偏弱导致动作萎缩。现已合并 PR #52（按阀门数缩放探索方差 + 25% 纯闭环静态模型MPC 辅助解耦，13/13 单测通过）并原地热切至第十三阶段 C 双卡开跑。"
+  },
   {
    "date": "2026-12-01 02:59",
    "tone": "bad",
@@ -679,13 +685,13 @@
  "runs": [],
  "sim_rl": {
   "state": "training",
-  "pill": "Stage 13B live (Colab 96 GB Blackwell + RTX 4090; RTX 5090 joins 10:30) · pure Hold-Normalized PPO",
-  "pill_zh": "第十三阶段 B 训练中（云端 96 GB + 本地 RTX 4090；RTX 5090 10:30 并网）· 纯基准归一化 PPO",
-  "title": "Pivoted cleanly from Stage 13A to Stage 13B: pure Per-Unit Hold-Normalized Belief-Aware Asymmetric PPO (zero off-policy teacher distortion)",
-  "title_zh": "经第 15 轮实测诊断后已果断从 13A 切入第十三阶段 B：纯单台 Hold 基准归一化非对称 PPO（零离线老师干扰）",
-  "text": "Early Stage 13A r15 audit lifted mech-industrial to 63.6 (+2.2) and mech-heldout to 51.1 (+3.2, fedbatch_bio −81.5 → −1.0), but regressed on synth-24x10 (−19.8) and synth-48x20 (−15.8). Root-cause trace proved off-policy student-driven MPC queries scream ±1.0 bang-bang moves (rms 0.504 vs. 0.119 closed-loop). Hot-swapped directly onto the live 96 GB Blackwell + local RTX 4090 into pure Stage 13B Hold-Normalized PPO (384-step horizon, exact per-unit Hold scaling, KL-free blind probing, split std, stage13_h5 mixture).",
-  "text_zh": "第十三阶段 A 第 15 轮提前体检显示：大型工业机理升至 63.6（+2.2）、留出机理升至 51.1（+3.2，补料分批生物反应由 −81.5 暴涨至 −1.0），但 24×10（−19.8）与 48×20（−15.8）明显回落。排查坐实：在学生轨迹上离线询问 MPC 老师会触发 4.2 倍过激满幅指令（rms 0.504 vs 闭环 0.119）。已原地热切至纯第十三阶段 B（384 步视野、按单台 Hold 基准归一化直接对齐 0–100 分制、去老师干扰、盲控免 KL 锁死与独立探索方差）。",
-  "expected_replay": "2026-12-01T06:30:00+08:00"
+  "pill": "Stage 13C live (Colab 96 GB Blackwell + RTX 4090; RTX 5090 joins 10:30) · dim-scaled PPO + closed-loop MPC aux",
+  "pill_zh": "第十三阶段 C 训练中（云端 96 GB + 本地 RTX 4090；RTX 5090 10:30 并网）· 按尺寸缩放 PPO + 纯闭环老师辅助",
+  "title": "Stage 13B r18 surged +11.1 on held-out mechanistic (59.1, 92.9% safe) & +6.4 on faults (22.2); upgraded live to Stage 13C to cure 48×20 noise collapse",
+  "title_zh": "第十三阶段 B 第 18 轮将留出机理拉高 +11.1（59.1、安全率 92.9%）、并发故障拉高 +6.4（22.2）；已原地升级第十三阶段 C 解决 48×20 探索过噪问题",
+  "text": "Stage 13B round 18 proved Hold-Normalized PPO lifts mech-heldout (47.9 → 59.1, fedbatch_bio −81.5 → −4.5, safety 85.7% → 92.9%) and fault-12x5 (15.8 → 22.2), while 48×20 dipped (24.0 → 8.8) because constant std=0.14 pumped 4× excess noise into 20 valves (SNR 0.63). Hot-swapped directly onto the live 96 GB Blackwell + RTX 4090 into Stage 13C: sqrt(5/nmv) dim-scaled exploration (0.14 / 0.099 / 0.070), tighter told-only KL (0.010), and 25% pure closed-loop StaticMPC auxiliary batches (strictly gated, zero off-policy bias).",
+  "text_zh": "第十三阶段 B 第 18 轮实测：14 类留出机理从 47.9 飙升至 59.1（+11.1，安全率由 85.7% 提至 92.9%，补料生物反应由 −81.5 升至 −4.5），并发故障从 15.8 升至 22.2（+6.4）；同时查明 48×20 回落（24.0 → 8.8）是因为固定探索方差 std=0.14 对 20 个阀门注入 4 倍过量噪声（信噪比 0.63）。现已原地热切至第十三阶段 C：按阀门数缩放探索方差（0.14 / 0.099 / 0.070）、告知回合 KL 回调至 0.010、并在 25% 合成轮次混入严格筛选的纯闭环静态模型MPC 辅助监督（零离线过激动作），兼顾机理突破与大尺寸强耦合解耦。",
+  "expected_replay": "2026-12-01T08:30:00+08:00"
  },
  "tables": [
   {
@@ -956,22 +962,40 @@
  ],
  "train_labels": [
   {
+   "prefix": "sq-nodiff-13c",
+   "en": "Cloud 96 GB · Stage 13C Dim-Scaled PPO + Closed-Loop Aux",
+   "zh": "云端 96 GB · 第十三阶段 C 缩放探索 PPO + 纯闭环辅助",
+   "show": true
+  },
+  {
+   "prefix": "muloco-nd13c-g",
+   "en": "Local RTX 5090 · Stage 13C Dim-Scaled PPO + Closed-Loop Aux",
+   "zh": "本地 RTX 5090 · 第十三阶段 C 缩放探索 PPO + 纯闭环辅助",
+   "show": true
+  },
+  {
+   "prefix": "muloco-nd13c-b",
+   "en": "Local RTX 4090 · Stage 13C Dim-Scaled PPO + Closed-Loop Aux",
+   "zh": "本地 RTX 4090 · 第十三阶段 C 缩放探索 PPO + 纯闭环辅助",
+   "show": true
+  },
+  {
    "prefix": "sq-nodiff-13b",
    "en": "Cloud 96 GB · Stage 13B Hold-Norm PPO",
    "zh": "云端 96 GB · 第十三阶段 B 基准归一化 PPO",
-   "show": true
+   "show": false
   },
   {
    "prefix": "muloco-nd13b-g",
    "en": "Local RTX 5090 · Stage 13B Hold-Norm PPO",
    "zh": "本地 RTX 5090 · 第十三阶段 B 基准归一化 PPO",
-   "show": true
+   "show": false
   },
   {
    "prefix": "muloco-nd13b-b",
    "en": "Local RTX 4090 · Stage 13B Hold-Norm PPO",
    "zh": "本地 RTX 4090 · 第十三阶段 B 基准归一化 PPO",
-   "show": true
+   "show": false
   },
   {
    "prefix": "sq-nodiff-13a",
