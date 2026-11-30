@@ -759,5 +759,7 @@ def test_stage13_adv_gate_teacher_and_hold_norm_and_kl_told_only():
     )
     assert st_kl["loss_kl"] == 0.0
     assert "std_blind" in st_kl and abs(st_kl["std"] - 0.16) < 0.02 and abs(st_kl["std_blind"] - 0.10) < 0.02
+    # Verify hold_norm surviving rewards stay smoothly bounded (<= 12.0 per step)
+    assert float(ch_b.reward.min().item()) >= -12.01 or bool(ch_b.done.any())
 
 

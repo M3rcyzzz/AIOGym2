@@ -1649,12 +1649,16 @@ def collect_rollout_chunk(
         raw_loss = out.loss.float().to(device=device).nan_to_num(500.0, 500.0, 500.0)
         newly_failed = step_fail & was_valid
         if reward_mode == "hold_norm":
-            scaled_loss = raw_loss / unit_scale_dev
+            raw_scaled = raw_loss / unit_scale_dev
+            # Strictly linear in [0, 8x hold_loss], smoothly bounded at 12x for extreme spikes so one
+            # runaway unit cannot inflate GAE std and drown out the rest of the batch.
+            scaled_loss = torch.where(
+                raw_scaled <= 8.0,
+                raw_scaled,
+                8.0 + 4.0 * torch.tanh((raw_scaled - 8.0) / 8.0),
+            )
             if absorbing_fail and float(gamma) > 0.0:
-                trip_base = torch.maximum(
-                    torch.maximum(raw_loss, torch.full_like(raw_loss, 500.0)) / unit_scale_dev,
-                    torch.full_like(raw_loss, 25.0),
-                )
+                trip_base = (torch.maximum(raw_loss, torch.full_like(raw_loss, 500.0)) / unit_scale_dev).clamp(25.0, 40.0)
                 trip_extra = trip_base * (float(gamma) / max(1e-4, 1.0 - float(gamma)))
             else:
                 trip_extra = torch.zeros_like(raw_loss)
