@@ -681,6 +681,20 @@ def test_train_status_merges_eval_jsonl_and_handles_worker_stale_fallback(tmp_pa
     json.dumps(c2, allow_nan=False)
 
 
+def test_poll_worker_uses_utf8_replace_for_wsl_stderr(monkeypatch):
+    seen = {}
+
+    def fake_run(cmd, **kw):
+        seen.update(kw)
+        payload = json.dumps({'now': 1_700_000_000.0, 'jobs': []})
+        return type('Proc', (), {'stdout': payload + '\n', 'stderr': 'wsl: localhost \ufffd'})()
+
+    monkeypatch.setattr(ts.subprocess, 'run', fake_run)
+    assert ts.poll_worker('baolong', now=1_700_000_000.0) == []
+    assert seen.get('encoding') == 'utf-8'
+    assert seen.get('errors') == 'replace'
+
+
 # ---------------------------------------------------------------------------
 # 6. monitoring.mine_hard_seeds VectorRng parity + regret mining
 # ---------------------------------------------------------------------------

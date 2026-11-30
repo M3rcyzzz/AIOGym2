@@ -250,7 +250,8 @@ if root.exists():
         if pid_s.isdigit():
             try:
                 st = Path(f'/proc/{{pid_s}}/stat').read_text()
-                alive = st.rsplit(')', 1)[1].split()[0] not in 'ZX'
+                cmd_b = Path(f'/proc/{{pid_s}}/cmdline').read_bytes().decode('utf-8', 'replace')
+                alive = (st.rsplit(')', 1)[1].split()[0] not in 'ZX') and ('runner.py' in cmd_b or 'aio.' in cmd_b or 'python' in cmd_b.lower())
             except OSError:
                 pass
         mp = d/'run'/'metrics.jsonl'
@@ -336,7 +337,10 @@ def poll_worker(host, keep_h=24., now=None, timeout=WORKER_TIMEOUT):
         ssh_cmd.append(f'wsl -d {distro} -u {user} -- bash -s')
     else:
         ssh_cmd += ['bash', '-s']
-    p = subprocess.run(ssh_cmd, input=_worker_probe_script(), text=True, capture_output=True, timeout=timeout, check=True)
+    p = subprocess.run(
+        ssh_cmd, input=_worker_probe_script(), text=True, encoding='utf-8', errors='replace',
+        capture_output=True, timeout=timeout, check=True,
+    )
     payload = json.loads(p.stdout.strip().splitlines()[-1])
     runs = []
     for rec in payload.get('jobs') or ():
