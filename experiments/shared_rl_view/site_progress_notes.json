@@ -1,26 +1,32 @@
 {
- "as_of": "2026-11-30T11:10:00+08:00",
+ "as_of": "2026-11-30T13:50:00+08:00",
  "status": {
-  "pill": "Stage 12B v3 PPO round 84 (3 GPUs, 4.68M steps) · 100% safe, 93.3% / 81.9% in-spec records",
-  "pill_zh": "第十二阶段 B v3 第 84 轮（三卡、468 万步）· 零跳停，工业 93.3% / 留出 81.9% 达标率双创新高"
+  "pill": "Stage 12B v3 public weights released (r82) · 3-GPU training live at round 117 (6.58M steps)",
+  "pill_zh": "第十二阶段 B v3 公开权重已发布（第 82 轮）· 三卡推进至第 117 轮（658 万步）"
  },
  "insights": {
-  "finding_title": "Stage 12B v3 round 82 (4.56M RL steps) set all-time in-spec records on both Hflash mechanistic arenas (93.25% industrial, 81.94% held-out) with 100% zero-trip safety — beating self-tuning PID on 7 of 12 held-out families and cutting GasLib below 1.0.",
-  "finding": "On Hflash's 6 unseen industrial mechanistic suites (0% trips), mean cost dropped for the fifth straight checkpoint to 4.12 (−9.6% vs. self-tuning PID 4.55, −68.8% vs. static-model MPC 13.21) with an all-time project in-spec record of 93.25%: GasLib broke below 1.0 for the first time at 0.97 (−47%, 125× lower cost than static-model MPC 121.8) and TEP hit a new all-time best of 0.321 (−30%). On Hflash's 14 unseen held-out mechanistic families (0% trips vs. Stage 10's 3.6% fail), round 82 hit an all-time in-spec high of 81.94% and an all-time median low of 3.00, beating PID on 7 of 12 families — Benzene-Toluene plunged −66% to 1.29 (beating PID 1.41 and Stage 10 1.29), Methanol hit an all-time low of 2.08 (beating both PID 3.04 and MPC 2.91), Debutanizer held 1.68 (3.9× better than PID, 5.3× better than MPC), and FCCU dropped to 17.0 (0% fail). On the 8 hard slices (0% trips), boundary parking hit an all-time best of 26.2 (−8.8% vs. Stage 10), step load shock hit 18.5 (−14.2%), and periodic disturbance rebounded −25% to 11.4.",
-  "bottleneck_title": "At constant learning rate just before cosine decay, hidden pairing (78.6) and synthetic conserving level (36.6) showed mild variance; annealing is now kicking in.",
-  "bottleneck": "Hub global steps just reached 11,982 — cosine learning-rate annealing (12,000 → 20,000 steps) begins on the very next merge to settle variance and polish all-around control across both synthetic slices and mechanistic plants.",
-  "next_title": "Full three-GPU daytime cluster is now live (cloud 96 GB Blackwell + local RTX 5090 + local RTX 4090) at Hub round 84 (4.68M RL steps, zero rejected merges).",
-  "next": "Local RTX 5090 exited 00:00–10:30 quiet hours and merged its first clean v3 round (Critic EV 0.92, KL 0.0016, zero trips). All three GPUs will now sweep cleanly through the cosine annealing phase (rounds 85 → 140, ~14:15 CST), with intermediate paired exams around rounds 110 and 140."
+  "finding_title": "Stage 12B v3 round-82 weights are now published across GitHub, Hugging Face, ModelScope, and live site replays — 100% zero-trip safety with 93.3% industrial and 81.9% held-out in-spec records.",
+  "finding": "Compared to Stage 10, every single Hflash industrial suite improved (mean cost 4.83 → 4.12 beating both self-tuning PID 4.55 and static-model MPC 13.21; in-spec 84.1% → 93.3%; GasLib 0.97, TEP 0.32, VAM 1.73), held-out mechanistic safety rose from 96.4% to 100.0% (median 3.33 → 3.00, 7/12 beat PID; Debutanizer 1.68 [−69%], Methanol 2.08 [−50%], BSM1 95.6 pts on 0–100 exam), and on the unseen multi-scale random batches r82 still beats PID on 24×10 (56.3) and 48×20 (60.1) while improving hidden-pairing blind control to 21.6.",
+  "bottleneck_title": "Mid-anneal checkpoint r102 set new single-plant records (FCCU 14.85, Methanol 1.82, boundary parking 25.51) but dipped on 48×20 (44.1 vs. r82 60.1).",
+  "bottleneck": "Large-scale 48×20 generalization and synthetic integrating-level drift remain sensitive during constant/mid-decay PPO updates; r82 remains the strongest all-around release checkpoint while learning rate continues decaying toward zero.",
+  "next_title": "Three-GPU cluster is finishing cosine annealing (now round 117 / 6.58M RL steps, lr = 7.1e-6, zero rejected merges).",
+  "next": "Once cosine decay finishes (~round 140), we will run the final full exam (including multi-scale 256-plant check and external NeqSim 3.30 / DWSIM 10.3 commercial simulators) and refresh open weights again if the final checkpoint beats r82."
  },
  "insights_zh": {
-  "finding_title": "第十二阶段 B v3 第 82 轮（456 万强化学习步）在全考场 100% 零跳停前提下刷新工业（93.25%）与留出（81.94%）双达标率全历史新高，12 类留出机理中 7 类击败自整定PID，GasLib 首次跌破 1.0。",
-  "finding": "在 Hflash 6 类未见工业机理考场（0% 跳停）上，平均代价连续五次单调降至 4.12（胜自整定PID 4.55 达 9.6%、胜静态模型MPC 13.21 达 68.8%），达标率创 93.25% 全历史纪录：GasLib 降 47% 至 0.97 历史首破 1.0（较静态模型MPC 121.8 低 125 倍），TEP 压至 0.321 再创全历史最佳（-30%）。在 14 类留出机理（0% 跳停 vs 第十阶段 3.6% 跳停）上，达标率升至 81.94% 全历史新高、中位代价压至 3.00 全历史新低，7/12 类胜 PID：苯-甲苯暴降 66% 至 1.29（首胜 PID 1.41 与第十阶段），甲醇精馏创 2.08 新低（双胜 PID 3.04 与 MPC 2.91），脱丁烷塔 1.68（胜 PID 3.9 倍、胜 MPC 5.3 倍），FCCU 降至 17.0（零跳停）。8 项高难切片全零跳停：贴边停靠创 26.2 全历史最佳（胜第十阶段 8.8%），阶跃负荷冲击降至 18.5（-14.2%），周期扰动大幅回落 25% 至 11.4。",
-  "bottleneck_title": "恒定学习率末段盲控（78.6）与合成守恒液位（36.6）略有抖动；自然余弦退火即将生效收敛方差。",
-  "bottleneck": "权重合并中心已达 11,982 步，下一轮合并即自动进入 12,000 → 20,000 步余弦学习率退火精调期，以收敛盲控与切片波动。",
-  "next_title": "日间三卡协同现已全员满载（云端 96 GB Blackwell + 本地 RTX 5090 + 本地 RTX 4090），推进至第 84 轮（468 万步、零拒收）。",
-  "next": "本地 RTX 5090 在 10:30 静音结束后已无缝并网并完成首轮 v3 合并（价值网络解释方差 0.92、KL 0.0016、零跳停）。三卡将携手跑完余弦退火段（第 85 → 140 轮，预计约 14:15），期间在第 110 轮与第 140 轮做全量配对验收。"
+  "finding_title": "第十二阶段 B v3 第 82 轮权重现已同步发布至 GitHub、Hugging Face、ModelScope 与在线动态回放：全考场 100% 零跳停，工业（93.3%）与留出（81.9%）达标率双创纪录。",
+  "finding": "较第十阶段公开权重，6 类大型工业机理全线提分（平均代价 4.83 → 4.12 双胜自整定PID 4.55 与静态模型MPC 13.21；达标率 84.1% → 93.3%；GasLib 0.97、TEP 0.32、VAM 1.73）；14 类留出机理安全率由 96.4% 升至 100.0%（中位代价 3.33 → 3.00、7/12 类胜 PID：脱丁烷塔 1.68 降 69%、甲醇精馏 2.08 降 50%、BSM1 在 0–100 考场达 95.6 分）；原有未见多尺寸随机批上，24×10（56.3）与 48×20（60.1）继续稳胜 PID，盲控升至 21.6 分。",
+  "bottleneck_title": "余弦退火中段第 102 轮虽在单厂再创纪录（FCCU 14.85、甲醇 1.82、贴边停靠 25.51），但 48×20 大尺寸出现回落（44.1 vs 第 82 轮 60.1）。",
+  "bottleneck": "因此本次公开发布严格择优锁定综合最均衡的第 82 轮；大尺寸 48×20 泛化与合成积分液位漂移仍是退火后段与下一阶段重点关注项。",
+  "next_title": "三卡集群继续推进余弦退火收官（现已至第 117 轮 / 658 万步、学习率 7.1e-6、零拒收）。",
+  "next": "余弦退火收官（约第 140 轮）后，将对终版权重执行全考场复测（含多尺寸 256 批与外部 NeqSim 3.30 / DWSIM 10.3 商业仿真）；若全面反超第 82 轮则立即再刷新一版公开权重。"
  },
  "timeline": [
+  {
+   "date": "2026-11-30 13:50",
+   "tone": "good",
+   "text": "Published Stage 12B v3 round-82 weights (131M params, bit-exact standalone safetensors check passed) across GitHub, Hugging Face (M3rcyzzz/AIO1), ModelScope (M3rcyzzz/AIO1), and refreshed all of Section 03 (progress curve, tables, and all 4 dynamic replays) plus live multi-GPU training progress bars. Evaluated r102 (100% safe; new single-plant highs on FCCU 14.85, Methanol 1.82, VAM 1.71, boundary parking 25.51, but dipped on 48×20 at 44.1 vs. r82 60.1), confirming r82 as the best all-around release checkpoint (industrial 4.12 / 93.3% in-spec, held-out 3.00 med / 81.9% in-spec, 24×10 56.3, 48×20 60.1, blind 21.6, BSM1 95.6 pts). Three-GPU cosine annealing continues past Hub round 117 (6.58M RL steps, zero rejected merges).",
+   "text_zh": "已将第十二阶段 B v3 第 82 轮权重（1.31 亿参数，独立 safetensors 逐比特校验通过）同步发布至 GitHub、Hugging Face 与 ModelScope，并全面换新网站第 03 节（进度曲线、成绩表与全部 4 组动态回放）及多卡实时训练进度条。配对复测第 102 轮（100% 零跳停；FCCU 14.85、甲醇 1.82、VAM 1.71、贴边 25.51 再创新低，但 48×20 回落至 44.1 vs 第 82 轮 60.1），证实第 82 轮为当前最全面最佳发布版本（工业 4.12 / 93.3% 达标、留出中位 3.00 / 81.9% 达标、24×10 56.3、48×20 60.1、盲控 21.6、BSM1 95.6 分）。三卡余弦退火继续推进至第 117 轮（658 万步、零拒收）。"
+  },
   {
    "date": "2026-11-30 11:10",
    "tone": "good",
@@ -655,44 +661,44 @@
  "runs": [],
  "sim_rl": {
   "state": "training",
-  "pill": "Stage 12B v3 PPO round 84 (3 GPUs, 4.68M steps) · 100% safe, 93.3% / 81.9% in-spec records",
-  "pill_zh": "第十二阶段 B v3 第 84 轮（三卡、468 万步）· 零跳停，工业 93.3% / 留出 81.9% 达标率双创新高",
-  "title": "Three-GPU Stage 12B v3 PPO reached Hub round 84 (4.68M steps) after round 82 set all-time in-spec records on both industrial (93.25%) and held-out (81.94%) arenas",
-  "title_zh": "三卡第十二阶段 B v3 强化学习推进至第 84 轮（468 万步），第 82 轮在工业（93.25%）与留出（81.94%）双机理考场刷新全历史达标率纪录",
-  "text": "Cloud 96 GB Blackwell GPU, local RTX 5090 (00:00–10:30 quiet hours enforced), and local RTX 4090 (24×7) are now running together into the 12k→20k cosine learning-rate annealing phase (zero rejected merges). Next paired exams planned at rounds 110 and 140.",
-  "text_zh": "云端 96 GB Blackwell、本地 RTX 5090（严格遵守 00:00–10:30 静音）与本地 RTX 4090（全天候）现已组成三卡全速并网，正式步入 1.2 万→2 万步余弦退火精调期（零拒收）。计划在第 110 轮与第 140 轮开展后续配对验收。",
-  "expected_replay": "2026-11-30T15:00:00+08:00"
+  "pill": "Stage 12B v3 PPO round 117 (6.58M steps, cosine decay) · r82 weights published across GH / HF / MS",
+  "pill_zh": "第十二阶段 B v3 第 117 轮（658 万步、余弦退火中）· 第 82 轮权重已同步发布至全平台",
+  "title": "Stage 12B v3 public checkpoint (r82) shipped across GitHub, Hugging Face, ModelScope, and live replays while cosine annealing continues past round 117",
+  "title_zh": "第十二阶段 B v3 公开权重（第 82 轮）已同步发布至 GitHub、Hugging Face、ModelScope 与在线回放，三卡余弦退火持续推进至第 117 轮",
+  "text": "Training runs purely black-box on Hflash (9 procedural families + 18 mechanistic dev plants) with 384-step Asymmetric PPO across cloud 96 GB Blackwell, local RTX 5090 (00:00–10:30 quiet hours enforced), and local RTX 4090. Cosine learning-rate decay (12k→20k steps) is now halfway through; a final full exam plus external NeqSim/DWSIM re-check follows completion.",
+  "text_zh": "当前在 Hflash 训练池（9 类高难随机族 + 18 类开发机理装置）上采用纯黑盒 384 步非对称 PPO，由云端 96 GB Blackwell、本地 RTX 5090（严格执行 00:00–10:30 静音）与本地 RTX 4090 三卡协同推进。余弦退火精调（1.2 万→2 万步）已过半，收官后将做最终全量及外部 NeqSim / DWSIM 复测。",
+  "expected_replay": "2026-11-30T17:00:00+08:00"
  },
  "tables": [
   {
    "chart": true,
-   "title": "Final Stage 10 best (round 510) beside reference controllers",
-   "title_zh": "第十阶段最终最佳成绩（第 510 轮）与工程参照对比",
-   "note": "Evaluated on the same 256 unseen 12×5 plants when loop pairings are published (Stage 10 round 510 best beats self-tuning PID across all three metrics: overall 48.71 vs. 48.56, with levels 42.30 vs. 41.99, without levels 52.23 vs. 52.17; post-event record 51.7, hidden-pairing peak 22.8 at round 520, and 57.3% lower episode cost than PID at final round 531). On larger unseen batches, Stage 10 reached 60.6 on 24×10 (+7.6 above PID 53.0; final round 59.8 with levels record 62.5) and 66.3 on 48×20 (+10.1 above PID 56.2; final round 66.0 with violations low 10.4%).",
-   "note_zh": "各控制器均在同一批 256 台未见 12×5 装置、告知常规配对条件下考核（第十阶段第 510 轮最终最佳权重三项全面反超自整定PID：合计 48.71 vs 48.56、带液位 42.30 vs 41.99、不带液位 52.23 vs 52.17；事件后恢复创 51.7 新高、第 520 轮盲控达 22.8、收官第 531 轮单回合总代价较 PID 低 57.3%）。大尺寸未见批上，第十阶段 24×10 最高 60.6（领先自整定PID 53.0 达 7.6 分；收官 59.8 且带液位创 62.5 新高），48×20 最高 66.3（领先自整定PID 56.2 达 10.1 分；收官 66.0 且越限率创 10.4% 新低）。",
+   "title": "Unseen multi-scale random plants (0–100 scale, Stage 12B v3 round 82)",
+   "title_zh": "未见多尺寸随机装置零样本成绩（0–100 分制，第十二阶段 B v3 第 82 轮）",
+   "note": "Same fixed unseen batches (256 × 12×5, 64 × 24×10, 32 × 48×20; 0 = valves frozen, 100 = oracle MPC). Stage 12 trained purely on Hflash without training on this legacy random generator, yet still beats self-tuning PID on 24×10 (+3.3) and 48×20 (+3.9) and reaches 21.6 on hidden-pairing blind control (up from Stage 10 public 20.6).",
+   "note_zh": "在同一批固定未见随机装置上零样本复测（256 台 12×5、64 台 24×10、32 台 48×20；阀门不动 0 分，oracle MPC 100 分）。第十二阶段全程只在 Hflash 上训练、未再使用旧版随机生成器，仍在大尺寸 24×10（+3.3）与 48×20（+3.9）稳胜自整定PID，且不告知配对盲控达 21.6 分（高于第十阶段公开权重 20.6）。",
    "cols": [
     [
-     "All",
-     "合计"
+     "12×5 (256 units)",
+     "12×5（256 台）"
     ],
     [
-     "With a level",
-     "带液位"
+     "24×10 (64 units)",
+     "24×10（64 台）"
     ],
     [
-     "Without",
-     "不带液位"
+     "48×20 (32 units)",
+     "48×20（32 台）"
     ]
    ],
    "rows": [
     {
      "key": "net",
-     "name": "Model (Stage 10, round 510)",
-     "name_zh": "模型（第十阶段第 510 轮）",
+     "name": "Model (Stage 12B v3 r82)",
+     "name_zh": "模型（第十二阶段 B v3 第 82 轮）",
      "v": [
-      "48.7",
-      "42.3",
-      "52.2"
+      "45.0",
+      "56.3",
+      "60.1"
      ]
     },
     {
@@ -701,8 +707,8 @@
      "name_zh": "静态模型MPC",
      "v": [
       "91.2",
-      "89.5",
-      "92.2"
+      "97.9",
+      "98.3"
      ]
     },
     {
@@ -711,129 +717,45 @@
      "name_zh": "自整定PID",
      "v": [
       "48.6",
-      "42.0",
-      "52.2"
+      "53.0",
+      "56.2"
      ]
     }
    ]
   },
   {
-   "chart": true,
-   "dots": true,
-   "title": "Zero-shot scores on mechanistic industrial plant families (never trained on mechanistic plants)",
-   "title_zh": "经典机理装置零样本分族成绩（训练全程未见过机理装置）",
-   "note": "8 episodes per plant family (64 episodes total, zero trips); every controller runs the exact same plant, events, and noise. Eight-family average: Model (Stage 10 round 510) 74.2 (+12.0 above self-tuning PID 62.2, winning 6 of 8 families — first win over PID on TEP at 74.8 vs. 72.4, and +17.0 above static-model MPC on Distillation column A at 98.2 vs. 81.2), Static-model MPC 90.9.",
-   "note_zh": "每类装置考 8 个回合（共 64 回合、零跳停），所有控制器面对完全相同的装置、事件与噪声。八族平均分：模型（第十阶段第 510 轮）74.2（领先自整定PID 62.2 达 12.0 分，8 类赢下 6 类：TEP 74.8 历史首次零样本击败 PID 72.4，精馏塔 A 98.2 反超静态模型MPC 81.2 达 17.0 分）、静态模型MPC 90.9。",
+   "title": "Zero-shot control cost across Hflash mechanistic arenas & external commercial simulators (lower is better)",
+   "title_zh": "Hflash 零样本机理考场与外部商业仿真控制代价总览（越低越好）",
+   "note": "Strictly isolated from training; every controller runs the exact same plants, shocks, and noise seeds with 100% zero-trip safety for the Model. *NeqSim & DWSIM were measured on Stage 12A r7 and will be re-tested after Stage 12B annealing completes.",
+   "note_zh": "所有考场均与训练严格隔离，模型全部实现 100% 零跳停。*NeqSim 与 DWSIM 为阶段 A 第 7 轮实测，阶段 B 余弦退火收官后将复测更新。",
    "cols": [
     [
-     "BSM1 wastewater",
-     "BSM1 污水处理"
-    ],
-    [
-     "Distillation column A",
-     "精馏塔 A"
-    ],
-    [
-     "Building heating",
-     "建筑供暖"
-    ],
-    [
-     "Quadruple tank",
-     "四水箱"
-    ],
-    [
-     "TEP",
-     "TEP 田纳西–伊斯曼"
-    ],
-    [
-     "Exothermic CSTR",
-     "放热 CSTR"
-    ],
-    [
-     "pH neutralisation",
-     "pH 中和"
-    ],
-    [
-     "Debutanizer",
-     "脱丁烷塔"
-    ]
-   ],
-   "rows": [
-    {
-     "key": "net",
-     "name": "Model (Stage 10 round 510, zero-shot)",
-     "name_zh": "模型（第十阶段第 510 轮，零样本）",
-     "v": [
-      "94.3",
-      "98.2",
-      "74.7",
-      "77.0",
-      "74.8",
-      "50.1",
-      "68.9",
-      "55.5"
-     ]
-    },
-    {
-     "key": "dmc",
-     "name": "Static-model MPC",
-     "name_zh": "静态模型MPC",
-     "v": [
-      "99.7",
-      "81.2",
-      "96.1",
-      "98.4",
-      "93.2",
-      "83.3",
-      "87.1",
-      "88.0"
-     ]
-    },
-    {
-     "key": "pi",
-     "name": "Self-tuning PID",
-     "name_zh": "自整定PID",
-     "v": [
-      "86.2",
-      "38.3",
-      "66.5",
-      "66.5",
-      "72.4",
-      "60.3",
-      "40.3",
-      "66.9"
-     ]
-    }
-   ]
-  },
-  {
-   "title": "Stage 12 zero-shot control cost on unseen industrial & external commercial simulators (lower is better)",
-   "title_zh": "第十二阶段零样本控制代价：Hflash 工业机理与外部商业仿真（越低越好）",
-   "note": "Paired on the exact same plants, disturbances, and noise seeds (strictly isolated from training); all Model scores achieved 100% safety (zero trips). Note: raw control cost (lower is better), separate from the 0–100 Stage 10 charts above.",
-   "note_zh": "各控制器面对完全相同的装置、扰动与噪声种子（训练全程严格隔离），模型在三项考场均实现 100% 零跳停。注：本表为原始控制代价（越低越好），与上方第十阶段 0–100 分制相互独立。",
-   "cols": [
-    [
-     "Hflash Industrial (6 suites)",
+     "Hflash Industrial (6)",
      "Hflash 工业机理（6 类）"
     ],
     [
-     "NeqSim 3.30 (5×5)",
-     "NeqSim 3.30（5×5 分离）"
+     "Hflash Held-out (14, med)",
+     "Hflash 留出机理（14 类中位）"
     ],
     [
-     "DWSIM 10.3 (5×3)",
-     "DWSIM 10.3（5×3 反应釜）"
+     "NeqSim 3.30 (5×5)*",
+     "NeqSim 3.30（5×5）*"
+    ],
+    [
+     "DWSIM 10.3 (5×3)*",
+     "DWSIM 10.3（5×3）*"
     ]
    ],
    "rows": [
     {
      "key": "net",
-     "name": "Model (Stage 12A, 100% safe)",
-     "name_zh": "模型（第十二阶段 A，100% 零跳停）",
+     "name": "Model (Stage 12B v3 r82, 0% trips)",
+     "name_zh": "模型（第十二阶段 B v3 第 82 轮，零跳停）",
      "v": [
-      "3.62",
-      "2.58",
-      "2.14"
+      "4.12 (93.3%)",
+      "3.00 (81.9%)",
+      "2.58*",
+      "2.14*"
      ]
     },
     {
@@ -842,6 +764,7 @@
      "name_zh": "自整定PID",
      "v": [
       "4.55",
+      "— (mean 5.05)",
       "3.73",
       "4.05"
      ]
@@ -852,8 +775,147 @@
      "name_zh": "静态模型MPC",
      "v": [
       "13.21",
+      "— (mean 2.99)",
       "1.42",
       "1.02"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "Per-plant zero-shot control cost on unseen industrial & chemical units (Stage 12B v3 r82, lower is better)",
+   "title_zh": "未见典型工业与化工机理装置分项零样本代价（第十二阶段 B v3 第 82 轮，越低越好）",
+   "note": "Every plant below is strictly held out from Stage 12 training (0% trips on every unit; 7 of 12 paired held-out families beat self-tuning PID). On the 0–100 classic exam, BSM1 scored 95.6 (vs. PID 78.0 and Stage 10 94.3).",
+   "note_zh": "下方全部装置在第十二阶段训练中严格隔离（全项零跳停，12 类可配对留出机理中 7 类胜自整定PID）。在经典 0–100 分制下，BSM1 零样本达 95.6 分（胜自整定PID 78.0 与第十阶段 94.3）。",
+   "rowhead": "Unseen mechanistic plant",
+   "rowhead_zh": "未见机理装置（严格零样本）",
+   "cols": [
+    [
+     "Model (r82)",
+     "模型（第 82 轮）"
+    ],
+    [
+     "Stage 10 (ref)",
+     "第十阶段（旧版）"
+    ],
+    [
+     "Self-tuning PID",
+     "自整定PID"
+    ],
+    [
+     "Static-model MPC",
+     "静态模型MPC"
+    ]
+   ],
+   "rows": [
+    {
+     "name": "TEP (Tennessee Eastman)",
+     "name_zh": "TEP 田纳西–伊斯曼",
+     "v": [
+      "0.32",
+      "0.36",
+      "0.17",
+      "3.08"
+     ]
+    },
+    {
+     "name": "GasLib-24 gas pipeline",
+     "name_zh": "GasLib 燃气管网",
+     "v": [
+      "0.97",
+      "1.59",
+      "0.10",
+      "121.84"
+     ]
+    },
+    {
+     "name": "VAM vinyl acetate plant",
+     "name_zh": "VAM 醋酸乙烯装置",
+     "v": [
+      "1.73",
+      "2.90",
+      "1.46",
+      "3.62"
+     ]
+    },
+    {
+     "name": "Badgwell fired heater",
+     "name_zh": "Badgwell 加热炉",
+     "v": [
+      "36.42",
+      "38.16",
+      "45.72",
+      "8.94"
+     ]
+    },
+    {
+     "name": "Debutanizer column",
+     "name_zh": "脱丁烷塔",
+     "v": [
+      "1.68",
+      "5.37",
+      "6.65",
+      "8.89"
+     ]
+    },
+    {
+     "name": "Methanol distillation",
+     "name_zh": "甲醇精馏塔",
+     "v": [
+      "2.08",
+      "4.17",
+      "3.03",
+      "2.91"
+     ]
+    },
+    {
+     "name": "Benzene–Toluene column",
+     "name_zh": "苯–甲苯精馏塔",
+     "v": [
+      "1.29",
+      "1.29",
+      "1.40",
+      "0.15"
+     ]
+    },
+    {
+     "name": "Industrial drum boiler",
+     "name_zh": "工业汽包锅炉",
+     "v": [
+      "3.31",
+      "3.65",
+      "6.80",
+      "2.62"
+     ]
+    },
+    {
+     "name": "MMA polymerization",
+     "name_zh": "MMA 聚合反应釜",
+     "v": [
+      "3.00",
+      "3.33",
+      "10.39",
+      "1.48"
+     ]
+    },
+    {
+     "name": "PEM electrolyzer",
+     "name_zh": "PEM 电解槽",
+     "v": [
+      "2.13",
+      "2.79",
+      "2.62",
+      "1.53"
+     ]
+    },
+    {
+     "name": "BSM1 wastewater",
+     "name_zh": "BSM1 污水处理",
+     "v": [
+      "0.09",
+      "0.14",
+      "0.05",
+      "0.02"
      ]
     }
    ]
@@ -883,2758 +945,133 @@
  ],
  "train_labels": [
   {
-   "prefix": "sq",
-   "en": "End-to-end control network",
-   "zh": "端到端控制网络",
+   "prefix": "sq-nodiff-12b-v3",
+   "en": "Cloud 96 GB · Stage 12B v3 PPO",
+   "zh": "云端 96 GB · 第十二阶段 B v3 强化学习",
    "show": true
   },
   {
-   "prefix": "sq-huge",
-   "en": "End-to-end control network (116M parameters)",
-   "zh": "端到端控制网络（1.16 亿参数）",
+   "prefix": "muloco-nd12b-v3-g",
+   "en": "Local RTX 5090 · Stage 12B v3 PPO",
+   "zh": "本地 RTX 5090 · 第十二阶段 B v3 强化学习",
    "show": true
   },
   {
-   "prefix": "sq-sign",
-   "en": "End-to-end control network with reading labels",
-   "zh": "端到端控制网络（加读数监督）",
-   "show": true
-  },
-  {
-   "prefix": "sq-big",
-   "en": "End-to-end control network (from scratch)",
-   "zh": "端到端控制网络（从零训练）",
-   "show": true
-  },
-  {
-   "prefix": "sq-pure",
-   "en": "Stage 1 · Pure real-cost end-to-end training",
-   "zh": "第一阶段 · 纯真实代价端到端训练",
-   "show": true
-  },
-  {
-   "prefix": "sq-pure-2",
-   "en": "Stage 2 · Pure real-cost training (fixed training pipeline)",
-   "zh": "第二阶段 · 纯真实代价训练（修复训练管线）",
-   "show": true
-  },
-  {
-   "prefix": "sq-pure-3",
-   "en": "Stage 3 · Pure real-cost training (width-scaled action head)",
-   "zh": "第三阶段 · 纯真实代价训练（宽度自适应输出缩放）",
-   "show": true
-  },
-  {
-   "prefix": "sq-pure-4",
-   "en": "Stage 4 · Pure real-cost training (4× batch + privileged critic + Muon)",
-   "zh": "第四阶段 · 纯真实代价训练（4 倍批次 + 特权价值网络 + Muon）",
-   "show": true
-  },
-  {
-   "prefix": "sq-pure-5",
-   "en": "Stage 5 · Pure real-cost training (fixed-horizon privileged critic + Muon)",
-   "zh": "第五阶段 · 纯真实代价训练（定长特权价值网络 + Muon）",
-   "show": true
-  },
-  {
-   "prefix": "sq-pure-6",
-   "en": "Stage 6 · Pure real-cost training (cosine decay + reduced smoothing + 5× batch)",
-   "zh": "第六阶段 · 纯真实代价训练（余弦退火 + 降低动作平滑 + 5 倍批次）",
-   "show": true
-  },
-  {
-   "prefix": "sq-pure-7",
-   "en": "Stage 7 · Pure real-cost training (256-step dead-time privileged critic + reversal smoothing)",
-   "zh": "第七阶段 · 纯真实代价训练（256 步纯滞后特权价值网络 + 反向防抖平滑）",
-   "show": true
-  },
-  {
-   "prefix": "sq-pure-8",
-   "en": "Stage 8 · Upgraded architecture (dense dead-time lags, Layer-0 memory feedback & pairwise edge memory)",
-   "zh": "第八阶段 · 架构升级（致密滞后注意力 + 输入层记忆回馈 + 成对关联记忆）",
-   "show": true
-  },
-  {
-   "prefix": "sq-pure-9",
-   "en": "Stage 9 · Multi-scale DeltaNet pairwise memory + 1-hop decoupling",
-   "zh": "第九阶段 · 多尺度 DeltaNet 成对记忆与 1 跳多变量解耦",
-   "show": true
-  },
-  {
-   "prefix": "sq-pure-10",
-   "en": "Stage 10 · Gain-aware Neural Smith Predictor + precision gate",
-   "zh": "第十阶段 · 增益感知神经网络版 Smith 预测器与微幅精调门控",
-   "show": true
-  },
-  {
-   "prefix": "sq-hflash-11",
-   "en": "Stage 11 · Hflash 8-family anti-greenhouse differentiable training",
-   "zh": "第十一阶段 · Hflash 八类反温室可微训练（强非线性 / 长滞后 / 硬边界 / 多故障）",
+   "prefix": "muloco-nd12b-v3-b",
+   "en": "Local RTX 4090 · Stage 12B v3 PPO",
+   "zh": "本地 RTX 4090 · 第十二阶段 B v3 强化学习",
    "show": true
   },
   {
    "prefix": "sq-nodiff-12b",
-   "en": "Stage 12B · Black-box 384-step Asymmetric PPO",
-   "zh": "第十二阶段 B · 黑盒 384 步非对称 PPO 强化学习",
-   "show": true
+   "en": "Stage 12B · Black-box PPO (earlier)",
+   "zh": "第十二阶段 B · 黑盒 PPO（早期轮次）",
+   "show": false
   },
   {
    "prefix": "sq-nodiff-12",
    "en": "Stage 12A · Black-box Online DAgger",
    "zh": "第十二阶段 A · 黑盒在线 DAgger 纠偏",
-   "show": true
+   "show": false
+  },
+  {
+   "prefix": "sq-hflash-11",
+   "en": "Stage 11 · Hflash differentiable training (stopped)",
+   "zh": "第十一阶段 · 可微训练（已停）",
+   "show": false
+  },
+  {
+   "prefix": "sq-pure-10",
+   "en": "Stage 10 · Legacy differentiable training",
+   "zh": "第十阶段 · 上一代可微训练",
+   "show": false
+  },
+  {
+   "prefix": "sq",
+   "en": "Earlier training run",
+   "zh": "早期训练",
+   "show": false
   }
  ],
  "exam_note": {
-  "en": "Stage 10 round-510 best weights beat self-tuning PID across every 12×5 metric (48.7 overall, 42.3 levels, 52.2 non-level) and surged to 74.2 (+12.0 above PID, zero trips across 64 episodes) on unseen mechanistic industrial plants, winning 6 of 8 families — including TEP (74.8 vs. 72.4) and Distillation column A (98.2 vs. static-model MPC 81.2). All four dynamic replays and public open weights reflect this exact round-510 checkpoint.",
-  "zh": "第十阶段第 510 轮最终最佳权重已在 12×5 全部指标上反超自整定PID（合计 48.7、带液位 42.3、不带液位 52.2），并在八类未见工业机理零样本考试中跃升至 74.2 分（领先自整定PID 12.0 分、64 回合零跳停），8 类赢下 6 类（TEP 74.8 首超 PID，精馏塔 A 98.2 反超静态模型MPC 81.2）。下方全部 4 组动态回放与全平台开源权重均基于此第 510 轮权重生成。"
+  "en": "All charts, tables, dynamic replays, and open weights (GitHub / Hugging Face / ModelScope) now reflect Stage 12B v3 round 82 (4.56M black-box RL steps): 100% zero-trip safety across all 28 unseen suites, 93.3% industrial in-spec (4.12 vs. self-tuning PID 4.55 and static-model MPC 13.21), 81.9% held-out in-spec (3.00 median, beating PID on 7 of 12 families), and zero-shot wins over PID on 24×10 (56.3) and 48×20 (60.1).",
+  "zh": "本节全部图表、动态回放与全平台开源权重（GitHub / Hugging Face / ModelScope）现已同步更新为第十二阶段 B v3 第 82 轮（456 万黑盒强化学习步）：全部 28 项隔离考场 100% 零跳停，6 类大型工业机理达标率 93.3%（代价 4.12 双胜自整定PID 4.55 与静态模型MPC 13.21），14 类留出机理达标率 81.9%、中位代价 3.00（12 类中 7 类胜 PID），24×10（56.3）与 48×20（60.1）继续稳胜 PID。"
  },
  "curve": {
-  "title": "Validation score across cumulative training rounds (pure true-cost training, Stages 1–10)",
-  "title_zh": "验证分随累计训练轮数的变化（纯真实代价端到端训练全程）",
-  "note": "All rounds are evaluated on the exact same 256-plant unseen 12×5 validation batch; rounds 1,314–1,534 are Stage 9 and rounds 1,544–2,065 are Stage 10 (rounds 10–531), climbing past self-tuning PID (48.6) at round 510 (overall 48.7, levels 42.3, non-level 52.2), with hidden-pairing peaking at 22.8, 24×10 peaking at 60.6, and 48×20 peaking at 66.3. 24×10 and 48×20 use their own fixed unseen batches.",
-  "note_zh": "全部轮次均在同一批 256 台未见 12×5 装置上验证；第 1,314–1,534 轮为第九阶段，第 1,544–2,065 轮为第十阶段全程（第 10–531 轮），于第 510 轮全面跨越自整定PID（48.6）参考线（合计 48.7、带液位 42.3、不带液位 52.2），盲控最高 22.8、24×10 最高 60.6、48×20 最高 66.3。24×10 与 48×20 使用各自的固定未见验证批。",
+  "title": "Stage 12B v3 zero-leakage paired progress across Hub rounds (in-spec % & safety %)",
+  "title_zh": "第十二阶段 B v3 零泄漏配对进度曲线（合并轮次 0 → 102，达标率与零跳停安全率）",
+  "note": "Every point is evaluated on the exact same frozen unseen Hflash suites (6 industrial + 14 held-out mechanistic families + 8 hard stress slices, 360 steps, strictly excluded from training). Round 0 is the Stage 12A DAgger anchor; round 82 is the released checkpoint.",
+  "note_zh": "每个点均在完全相同的冻结未见 Hflash 考场上配对评测（6 类工业机理 + 14 类留出机理 + 8 项高难切片，360 步，训练全程严格隔离）。第 0 轮为阶段 A DAgger 起点，第 82 轮为当前公开发布权重。",
+  "unit": "%",
+  "ymin": 75,
+  "ymax": 102,
+  "x_label": "Stage 12B v3 merged round (Hub outer round)",
+  "x_label_zh": "第十二阶段 B v3 权重合并轮数（Hub 外层轮次）",
   "series": [
    {
     "key": "all",
-    "name": "Whole batch, told the valve map",
-    "name_zh": "整批（告诉对应关系）"
+    "name": "Zero-trip safety (all 28 suites)",
+    "name_zh": "全考场零跳停安全率（28 项）"
    },
    {
     "key": "other",
-    "name": "Without a level",
-    "name_zh": "不带液位"
+    "name": "Hflash 6 industrial suites in-spec",
+    "name_zh": "Hflash 6 类工业机理达标率"
    },
    {
     "key": "level",
-    "name": "With a level",
-    "name_zh": "带液位"
-   },
-   {
-    "key": "s24",
-    "name": "24×10 plants",
-    "name_zh": "24×10 装置"
-   },
-   {
-    "key": "s48",
-    "name": "48×20 plants",
-    "name_zh": "48×20 装置"
-   },
-   {
-    "key": "blind",
-    "name": "Whole batch, not told",
-    "name_zh": "整批（不告诉对应关系）"
+    "name": "Hflash 14 held-out families in-spec",
+    "name_zh": "Hflash 14 类留出机理达标率"
    }
   ],
   "points": [
    [
-    5,
-    -9.7,
-    -7.4,
-    -14.1,
-    -32.6,
-    -28.7,
-    -9.4
-   ],
-   [
-    10,
-    -19.5,
-    -16.5,
-    -24.8,
-    -64.8,
-    -66.5,
-    -23.3
+    0,
+    100.0,
+    92.7,
+    80.4
    ],
    [
     15,
-    -11.6,
-    -7.5,
-    -18.9,
-    -48.2,
-    -52.3,
-    -15.7
+    100.0,
+    93.2,
+    81.0
    ],
    [
-    20,
-    -6.2,
-    -3.2,
-    -11.5,
-    -36.6,
-    -39.7,
-    -14.3
+    34,
+    100.0,
+    92.5,
+    81.1
    ],
    [
-    25,
-    -5.6,
-    -1.5,
-    -13.0,
-    -42.4,
-    -43.3,
-    -13.8
+    57,
+    100.0,
+    92.1,
+    81.3
    ],
    [
-    30,
-    -6.3,
-    -3.1,
-    -11.9,
-    -42.0,
-    -41.8,
-    -12.9
+    82,
+    100.0,
+    93.3,
+    81.9
    ],
    [
-    35,
-    -3.7,
-    -0.3,
-    -9.8,
-    -35.6,
-    -39.1,
-    -11.6
-   ],
-   [
-    40,
-    -5.0,
-    -2.1,
-    -10.3,
-    -38.9,
-    -36.5,
-    -13.1
-   ],
-   [
-    45,
-    -11.3,
-    -8.5,
-    -16.4,
-    -49.9,
-    -53.2,
-    -16.3
-   ],
-   [
-    50,
-    -16.0,
-    -13.0,
-    -21.5,
-    -55.6,
-    -60.0,
-    -18.2
-   ],
-   [
-    55,
-    -16.7,
-    -13.6,
-    -22.3,
-    -56.1,
-    -60.3,
-    -18.8
-   ],
-   [
-    60,
-    -13.7,
-    -10.6,
-    -19.3,
-    -52.9,
-    -58.6,
-    -17.4
-   ],
-   [
-    65,
-    -13.0,
-    -10.0,
-    -18.4,
-    -52.5,
-    -57.9,
-    -16.2
-   ],
-   [
-    70,
-    -13.4,
-    -9.4,
-    -20.7,
-    -53.8,
-    -60.5,
-    -18.2
-   ],
-   [
-    75,
-    -15.5,
-    -12.3,
-    -21.5,
-    -56.6,
-    -59.9,
-    -18.4
-   ],
-   [
-    80,
-    -14.9,
-    -12.1,
-    -20.0,
-    -53.0,
-    -55.7,
-    -17.4
-   ],
-   [
-    85,
-    -17.9,
-    -14.2,
-    -24.5,
-    -57.3,
-    -61.0,
-    -20.1
-   ],
-   [
-    90,
-    -20.5,
-    -17.0,
-    -27.0,
-    -61.7,
-    -66.3,
-    -21.8
-   ],
-   [
-    95,
-    -18.8,
-    -15.4,
-    -25.1,
-    -59.8,
-    -62.6,
-    -20.1
-   ],
-   [
-    100,
-    -19.4,
-    -15.9,
-    -25.6,
-    -60.5,
-    -64.6,
-    -20.5
-   ],
-   [
-    105,
-    -15.0,
-    -11.3,
-    -21.8,
-    -54.9,
-    -59.2,
-    -19.1
-   ],
-   [
-    110,
-    -12.6,
-    -8.6,
-    -19.7,
-    -45.1,
-    -46.2,
-    -16.0
-   ],
-   [
-    115,
-    -15.2,
-    -11.8,
-    -21.4,
-    -53.2,
-    -58.1,
-    -16.2
-   ],
-   [
-    120,
-    -15.0,
-    -11.1,
-    -22.2,
-    -55.0,
-    -59.3,
-    -17.7
-   ],
-   [
-    125,
-    -12.0,
-    -8.1,
-    -19.1,
-    -49.2,
-    -52.0,
-    -17.0
-   ],
-   [
-    130,
-    -14.2,
-    -10.4,
-    -21.0,
-    -55.8,
-    -60.2,
-    -18.4
-   ],
-   [
-    135,
-    -14.4,
-    -10.2,
-    -22.0,
-    -53.4,
-    -58.1,
-    -19.1
-   ],
-   [
-    140,
-    -15.7,
-    -11.7,
-    -23.1,
-    -55.2,
-    -61.3,
-    -19.2
-   ],
-   [
-    145,
-    -18.2,
-    -14.3,
-    -25.2,
-    -58.7,
-    -64.4,
-    -20.6
-   ],
-   [
-    150,
-    -18.0,
-    -14.3,
-    -24.8,
-    -57.9,
-    -63.3,
-    -20.6
-   ],
-   [
-    155,
-    -17.4,
-    -13.3,
-    -24.8,
-    -57.5,
-    -64.3,
-    -20.6
-   ],
-   [
-    160,
-    -16.9,
-    -12.8,
-    -24.4,
-    -57.8,
-    -64.9,
-    -20.7
-   ],
-   [
-    165,
-    -17.0,
-    -12.4,
-    -25.5,
-    -57.4,
-    -63.4,
-    -20.4
-   ],
-   [
-    170,
-    -15.6,
-    -11.0,
-    -23.9,
-    -56.3,
-    -60.1,
-    -19.6
-   ],
-   [
-    175,
-    -14.8,
-    -10.5,
-    -22.8,
-    -53.7,
-    -59.8,
-    -18.8
-   ],
-   [
-    180,
-    -14.1,
-    -9.8,
-    -21.9,
-    -54.0,
-    -58.9,
-    -18.8
-   ],
-   [
-    185,
-    -14.2,
-    -10.1,
-    -21.8,
-    -53.2,
-    -56.9,
-    -19.4
-   ],
-   [
-    190,
-    -12.3,
-    -8.3,
-    -19.6,
-    -48.8,
-    -54.1,
-    -18.3
-   ],
-   [
-    195,
-    -9.5,
-    -5.8,
-    -16.2,
-    -35.1,
-    -38.0,
-    -15.9
-   ],
-   [
-    200,
-    -8.8,
-    -4.9,
-    -16.0,
-    -36.3,
-    -38.8,
-    -15.4
-   ],
-   [
-    205,
-    -8.0,
-    -4.3,
-    -14.7,
-    -39.0,
-    -39.8,
-    -15.1
-   ],
-   [
-    210,
-    -7.8,
-    -4.1,
-    -14.4,
-    -36.6,
-    -38.3,
-    -14.5
-   ],
-   [
-    215,
-    -6.8,
-    -2.8,
-    -14.0,
-    -33.7,
-    -35.0,
-    -13.9
-   ],
-   [
-    220,
-    -7.0,
-    -3.0,
-    -14.3,
-    -34.8,
-    -36.1,
-    -14.2
-   ],
-   [
-    225,
-    -6.4,
-    -2.5,
-    -13.5,
-    -32.8,
-    -32.5,
-    -14.3
-   ],
-   [
-    230,
-    -4.2,
-    -0.6,
-    -10.8,
-    -27.9,
-    -24.3,
-    -12.7
-   ],
-   [
-    235,
-    -1.8,
-    1.1,
-    -7.1,
-    -20.0,
-    -18.3,
-    -11.7
-   ],
-   [
-    240,
-    -2.3,
-    1.2,
-    -8.7,
-    -21.8,
-    -19.1,
-    -11.0
-   ],
-   [
-    245,
-    -3.4,
-    -0.1,
-    -9.3,
-    -28.5,
-    -25.7,
-    -12.3
-   ],
-   [
-    250,
-    -3.3,
-    -0.1,
-    -9.1,
-    -30.8,
-    -28.1,
-    -12.9
-   ],
-   [
-    255,
-    -3.1,
-    0.2,
-    -9.1,
-    -31.0,
-    -28.3,
-    -13.9
-   ],
-   [
-    260,
-    -3.2,
-    0.1,
-    -9.2,
-    -33.7,
-    -31.9,
-    -14.9
-   ],
-   [
-    265,
-    -3.4,
-    0.3,
-    -10.2,
-    -35.2,
-    -35.3,
-    -15.9
-   ],
-   [
-    270,
-    -1.9,
-    1.4,
-    -7.7,
-    -32.8,
-    -30.9,
-    -15.8
-   ],
-   [
-    275,
-    -0.3,
-    3.0,
-    -6.3,
-    -29.3,
-    -25.3,
-    -15.2
-   ],
-   [
-    280,
-    1.0,
-    4.4,
-    -5.2,
-    -25.5,
-    -21.8,
-    -15.1
-   ],
-   [
-    285,
-    2.7,
-    6.2,
-    -3.7,
-    -20.7,
-    -18.7,
-    -14.0
-   ],
-   [
-    290,
-    3.7,
-    7.0,
-    -2.5,
-    -19.0,
-    -16.3,
-    -14.2
-   ],
-   [
-    295,
-    4.4,
-    7.9,
-    -2.0,
-    -16.2,
-    -15.0,
-    -14.1
-   ],
-   [
-    300,
-    5.2,
-    9.0,
-    -1.7,
-    -12.9,
-    -12.4,
-    -14.0
-   ],
-   [
-    305,
-    6.3,
-    10.0,
-    -0.4,
-    -10.5,
-    -10.2,
-    -13.4
-   ],
-   [
-    310,
-    8.5,
-    11.9,
-    2.2,
-    -4.0,
-    -4.8,
-    -12.6
-   ],
-   [
-    315,
-    10.4,
-    14.1,
-    3.8,
-    0.5,
-    0.6,
-    -11.4
-   ],
-   [
-    320,
-    12.0,
-    15.8,
-    5.2,
-    4.2,
-    4.1,
-    -11.1
-   ],
-   [
-    325,
-    12.9,
-    17.0,
-    5.6,
-    6.6,
-    6.8,
-    -11.2
-   ],
-   [
-    330,
-    13.2,
-    17.3,
-    5.9,
-    4.7,
-    4.5,
-    -11.4
-   ],
-   [
-    335,
-    15.3,
-    19.5,
-    7.8,
-    9.6,
-    9.5,
-    -11.2
-   ],
-   [
-    340,
-    17.0,
-    21.2,
-    9.3,
-    16.7,
-    15.0,
-    -10.5
-   ],
-   [
-    345,
-    17.9,
-    21.9,
-    10.5,
-    20.7,
-    18.8,
-    -10.3
-   ],
-   [
-    350,
-    18.2,
-    22.5,
-    10.5,
-    24.1,
-    22.4,
-    -10.0
-   ],
-   [
-    355,
-    18.4,
-    23.1,
-    9.9,
-    27.9,
-    26.0,
-    -10.4
-   ],
-   [
-    360,
-    18.8,
-    23.6,
-    9.9,
-    28.9,
-    27.6,
-    -10.6
-   ],
-   [
-    365,
-    19.0,
-    24.1,
-    9.7,
-    30.5,
-    28.4,
-    -10.3
-   ],
-   [
-    370,
-    19.1,
-    24.3,
-    9.7,
-    32.8,
-    31.8,
-    -10.5
-   ],
-   [
-    375,
-    19.5,
-    24.8,
-    9.8,
-    34.2,
-    35.0,
-    -10.8
-   ],
-   [
-    380,
-    19.9,
-    25.3,
-    10.2,
-    34.7,
-    34.6,
-    -10.6
-   ],
-   [
-    385,
-    20.5,
-    25.7,
-    10.9,
-    35.5,
-    35.0,
-    -10.7
-   ],
-   [
-    390,
-    20.7,
-    25.7,
-    11.7,
-    35.2,
-    33.0,
-    -10.3
-   ],
-   [
-    395,
-    20.6,
-    25.8,
-    11.3,
-    35.0,
-    31.6,
-    -10.5
-   ],
-   [
-    400,
-    21.0,
-    25.9,
-    12.1,
-    35.2,
-    31.6,
-    -10.4
-   ],
-   [
-    405,
-    21.1,
-    25.8,
-    12.6,
-    35.4,
-    31.9,
-    -10.3
-   ],
-   [
-    410,
-    20.7,
-    25.7,
-    11.7,
-    35.3,
-    32.3,
-    -10.2
-   ],
-   [
-    415,
-    21.0,
-    26.1,
-    11.7,
-    35.6,
-    32.8,
-    -10.0
-   ],
-   [
-    420,
-    21.4,
-    26.3,
-    12.4,
-    35.9,
-    33.4,
-    -9.8
-   ],
-   [
-    425,
-    21.8,
-    26.4,
-    13.3,
-    36.0,
-    33.4,
-    -10.4
-   ],
-   [
-    430,
-    22.0,
-    26.4,
-    13.9,
-    35.8,
-    31.7,
-    -10.1
-   ],
-   [
-    435,
-    21.9,
-    26.3,
-    14.0,
-    35.5,
-    29.8,
-    -9.9
-   ],
-   [
-    440,
-    22.7,
-    27.1,
-    14.8,
-    36.2,
-    33.3,
-    -9.5
-   ],
-   [
-    445,
-    23.0,
-    27.2,
-    15.2,
-    37.2,
-    34.7,
-    -9.4
-   ],
-   [
-    450,
-    23.3,
-    27.5,
-    15.5,
-    37.2,
-    33.8,
-    -9.6
-   ],
-   [
-    455,
-    23.5,
-    27.8,
-    15.7,
-    37.6,
-    34.5,
-    -9.7
-   ],
-   [
-    460,
-    23.5,
-    27.9,
-    15.5,
-    37.7,
-    35.5,
-    -9.9
-   ],
-   [
-    465,
-    23.5,
-    28.0,
-    15.3,
-    37.7,
-    36.1,
-    -10.2
-   ],
-   [
-    470,
-    23.6,
-    28.2,
-    15.1,
-    38.1,
-    36.5,
-    -10.2
-   ],
-   [
-    475,
-    23.5,
-    28.1,
-    15.1,
-    38.5,
-    37.2,
-    -10.0
-   ],
-   [
-    480,
-    23.3,
-    28.0,
-    14.9,
-    38.7,
-    37.4,
-    -10.0
-   ],
-   [
-    485,
-    23.5,
-    28.2,
-    15.1,
-    38.9,
-    38.0,
-    -9.9
-   ],
-   [
-    490,
-    23.6,
-    28.2,
-    15.1,
-    39.0,
-    38.4,
-    -10.1
-   ],
-   [
-    495,
-    23.8,
-    28.3,
-    15.6,
-    39.2,
-    38.7,
-    -10.1
-   ],
-   [
-    500,
-    23.9,
-    28.3,
-    15.9,
-    39.9,
-    40.5,
-    -10.5
-   ],
-   [
-    505,
-    23.8,
-    28.2,
-    16.0,
-    39.6,
-    40.7,
-    -10.4
-   ],
-   [
-    510,
-    23.9,
-    28.1,
-    16.3,
-    39.7,
-    41.3,
-    -10.3
-   ],
-   [
-    515,
-    24.1,
-    28.4,
-    16.3,
-    39.7,
-    41.1,
-    -10.2
-   ],
-   [
-    520,
-    24.3,
-    28.6,
-    16.4,
-    39.7,
-    40.8,
-    -10.0
-   ],
-   [
-    525,
-    24.4,
-    28.8,
-    16.4,
-    39.6,
-    40.4,
-    -10.0
-   ],
-   [
-    530,
-    24.7,
-    29.1,
-    16.6,
-    39.8,
-    40.1,
-    -9.7
-   ],
-   [
-    535,
-    24.8,
-    29.3,
-    16.7,
-    40.1,
-    41.0,
-    -9.7
-   ],
-   [
-    540,
-    25.0,
-    29.2,
-    17.2,
-    40.6,
-    41.5,
-    -9.4
-   ],
-   [
-    545,
-    25.2,
-    29.4,
-    17.6,
-    41.3,
-    42.6,
-    -9.3
-   ],
-   [
-    550,
-    25.2,
-    29.3,
-    17.8,
-    41.3,
-    43.6,
-    -9.6
-   ],
-   [
-    555,
-    24.8,
-    28.9,
-    17.3,
-    40.7,
-    43.6,
-    -9.5
-   ],
-   [
-    560,
-    24.8,
-    28.9,
-    17.5,
-    40.6,
-    43.4,
-    -9.4
-   ],
-   [
-    565,
-    24.9,
-    28.9,
-    17.6,
-    40.7,
-    43.4,
-    -9.3
-   ],
-   [
-    570,
-    24.9,
-    29.0,
-    17.3,
-    40.8,
-    43.7,
-    -9.4
-   ],
-   [
-    575,
-    25.0,
-    29.1,
-    17.4,
-    41.1,
-    44.0,
-    -9.4
-   ],
-   [
-    580,
-    25.4,
-    29.5,
-    18.0,
-    41.6,
-    44.3,
-    -9.0
-   ],
-   [
-    585,
-    25.4,
-    29.4,
-    18.1,
-    41.3,
-    43.9,
-    -8.6
-   ],
-   [
-    590,
-    25.6,
-    29.5,
-    18.6,
-    41.1,
-    43.9,
-    -8.6
-   ],
-   [
-    595,
-    25.7,
-    29.5,
-    18.8,
-    41.4,
-    44.1,
-    -8.8
-   ],
-   [
-    600,
-    25.9,
-    29.7,
-    19.0,
-    41.0,
-    43.6,
-    -8.4
-   ],
-   [
-    605,
-    25.7,
-    29.9,
-    18.1,
-    40.9,
-    44.5,
-    -8.9
-   ],
-   [
-    610,
-    26.2,
-    30.1,
-    19.1,
-    40.9,
-    44.0,
-    -8.4
-   ],
-   [
-    615,
-    26.2,
-    30.1,
-    19.2,
-    40.8,
-    43.5,
-    -7.7
-   ],
-   [
-    620,
-    26.5,
-    30.3,
-    19.7,
-    40.8,
-    43.6,
-    -7.5
-   ],
-   [
-    625,
-    26.7,
-    30.5,
-    19.9,
-    41.1,
-    43.9,
-    -7.7
-   ],
-   [
-    630,
-    26.8,
-    30.5,
-    20.0,
-    41.2,
-    43.6,
-    -7.6
-   ],
-   [
-    635,
-    26.5,
-    30.3,
-    19.8,
-    41.2,
-    43.2,
-    -7.2
-   ],
-   [
-    640,
-    26.6,
-    30.4,
-    19.7,
-    41.2,
-    42.6,
-    -6.9
-   ],
-   [
-    645,
-    26.8,
-    30.8,
-    19.6,
-    41.1,
-    41.7,
-    -6.4
-   ],
-   [
-    650,
-    26.8,
-    30.9,
-    19.5,
-    41.1,
-    41.5,
-    -6.4
-   ],
-   [
-    655,
-    27.0,
-    30.9,
-    19.9,
-    40.9,
-    41.8,
-    -6.4
-   ],
-   [
-    660,
-    27.1,
-    31.1,
-    20.0,
-    41.1,
-    42.0,
-    -6.6
-   ],
-   [
-    665,
-    27.2,
-    31.3,
-    19.9,
-    41.1,
-    41.6,
-    -6.4
-   ],
-   [
-    670,
-    27.3,
-    31.4,
-    19.9,
-    41.2,
-    41.9,
-    -6.3
-   ],
-   [
-    675,
-    27.5,
-    31.6,
-    20.1,
-    41.4,
-    41.9,
-    -6.3
-   ],
-   [
-    680,
-    27.8,
-    31.9,
-    20.2,
-    41.5,
-    42.6,
-    -6.4
-   ],
-   [
-    685,
-    28.0,
-    31.9,
-    20.7,
-    41.7,
-    42.9,
-    -6.3
-   ],
-   [
-    690,
-    28.0,
-    32.1,
-    20.7,
-    42.0,
-    43.4,
-    -6.4
-   ],
-   [
-    695,
-    28.1,
-    32.0,
-    21.0,
-    42.1,
-    43.8,
-    -6.8
-   ],
-   [
-    700,
-    28.0,
-    31.9,
-    20.9,
-    42.2,
-    44.4,
-    -6.6
-   ],
-   [
-    705,
-    28.1,
-    31.9,
-    21.2,
-    42.4,
-    45.0,
-    -6.7
-   ],
-   [
-    710,
-    28.3,
-    32.1,
-    21.4,
-    42.8,
-    45.5,
-    -6.6
-   ],
-   [
-    715,
-    28.3,
-    32.1,
-    21.3,
-    43.0,
-    46.0,
-    -7.0
-   ],
-   [
-    720,
-    28.2,
-    32.0,
-    21.1,
-    42.9,
-    45.9,
-    -7.0
-   ],
-   [
-    725,
-    28.0,
-    31.8,
-    21.1,
-    43.0,
-    45.6,
-    -6.7
-   ],
-   [
-    730,
-    27.9,
-    31.8,
-    20.9,
-    43.1,
-    45.4,
-    -6.6
-   ],
-   [
-    737,
-    27.4,
-    31.0,
-    20.8,
-    39.9,
-    40.5,
-    -7.8
-   ],
-   [
-    742,
-    29.6,
-    32.8,
-    23.9,
-    42.8,
-    40.7,
-    -7.9
-   ],
-   [
-    747,
-    27.0,
-    31.6,
-    18.6,
-    35.1,
-    30.6,
-    -9.9
-   ],
-   [
-    752,
-    26.9,
-    31.5,
-    18.5,
-    41.6,
-    40.3,
-    -8.1
-   ],
-   [
-    757,
-    27.4,
-    31.6,
-    19.7,
-    42.7,
-    46.3,
-    -7.8
-   ],
-   [
-    762,
-    27.3,
-    30.7,
-    21.2,
-    42.3,
-    42.8,
-    -8.0
-   ],
-   [
-    767,
-    28.1,
-    30.8,
-    23.2,
-    42.4,
-    45.6,
-    -6.8
-   ],
-   [
-    772,
-    29.2,
-    32.1,
-    23.9,
-    42.8,
-    46.3,
-    -6.8
-   ],
-   [
-    777,
-    28.7,
-    32.4,
-    22.0,
-    42.1,
-    44.6,
-    -7.6
-   ],
-   [
-    782,
-    29.5,
-    33.8,
-    21.9,
-    42.5,
-    46.2,
-    -6.5
-   ],
-   [
-    787,
-    30.4,
-    34.6,
-    23.0,
-    43.6,
-    49.1,
-    -5.6
-   ],
-   [
-    792,
-    30.3,
-    33.9,
-    23.6,
-    43.2,
-    47.2,
-    -5.5
-   ],
-   [
-    797,
-    31.0,
-    34.0,
-    25.6,
-    42.5,
-    43.0,
-    -7.0
-   ],
-   [
-    802,
-    30.2,
-    34.3,
-    22.7,
-    42.0,
-    47.6,
-    -7.2
-   ],
-   [
-    807,
-    29.9,
-    33.7,
-    23.1,
-    42.5,
-    48.0,
-    -6.9
-   ],
-   [
-    812,
-    30.6,
-    33.9,
-    24.7,
-    42.8,
-    44.6,
-    -6.9
-   ],
-   [
-    822,
-    32.4,
-    36.6,
-    25.0,
-    44.2,
-    50.4,
-    -4.7
-   ],
-   [
-    832,
-    33.2,
-    37.1,
-    26.2,
-    44.8,
-    50.9,
-    -3.4
-   ],
-   [
-    842,
-    33.0,
-    36.3,
-    26.8,
-    46.6,
-    51.8,
-    -3.2
-   ],
-   [
-    852,
-    34.1,
-    37.6,
-    27.7,
-    47.2,
-    52.5,
-    -2.8
-   ],
-   [
-    862,
-    34.5,
-    38.4,
-    27.4,
-    48.8,
-    54.3,
-    -3.0
-   ],
-   [
-    872,
-    35.4,
-    38.9,
-    28.9,
-    49.1,
-    56.1,
-    -2.0
-   ],
-   [
-    882,
-    35.4,
-    39.2,
-    28.6,
-    51.0,
-    57.2,
-    -2.1
-   ],
-   [
-    892,
-    35.3,
-    39.1,
-    28.2,
-    50.5,
-    55.7,
-    0.5
-   ],
-   [
-    902,
-    36.0,
-    39.8,
-    29.0,
-    51.2,
-    56.8,
-    -1.5
-   ],
-   [
-    912,
-    36.2,
-    39.8,
-    29.6,
-    50.8,
-    58.1,
-    -0.3
-   ],
-   [
-    922,
-    37.4,
-    41.3,
-    30.3,
-    51.0,
-    56.3,
-    -1.2
-   ],
-   [
-    932,
-    37.1,
-    41.3,
-    29.5,
-    52.0,
-    59.1,
-    -1.1
-   ],
-   [
-    942,
-    37.2,
-    41.1,
-    30.3,
-    52.2,
-    59.7,
-    0.6
-   ],
-   [
-    952,
-    37.1,
-    40.9,
-    30.2,
-    52.4,
-    59.0,
-    0.7
-   ],
-   [
-    962,
-    37.1,
-    41.4,
-    29.3,
-    52.1,
-    59.6,
-    1.2
-   ],
-   [
-    972,
-    37.2,
-    41.5,
-    29.3,
-    53.4,
-    59.7,
-    1.6
-   ],
-   [
-    982,
-    37.8,
-    41.9,
-    30.2,
-    52.6,
-    60.3,
-    1.0
-   ],
-   [
-    992,
-    38.9,
-    42.8,
-    31.8,
-    53.1,
-    59.7,
-    1.6
-   ],
-   [
-    1002,
-    40.0,
-    44.0,
-    32.8,
-    53.2,
-    59.6,
-    2.1
-   ],
-   [
-    1012,
-    38.9,
-    43.5,
-    30.7,
-    53.3,
-    60.2,
-    2.9
-   ],
-   [
-    1022,
-    38.8,
-    42.5,
-    32.1,
-    52.9,
-    60.2,
-    3.2
-   ],
-   [
-    1032,
-    38.5,
-    42.2,
-    31.6,
-    53.1,
-    59.9,
-    3.0
-   ],
-   [
-    1042,
-    39.1,
-    42.2,
-    33.5,
-    52.8,
-    60.2,
-    2.0
-   ],
-   [
-    1052,
-    39.1,
-    42.7,
-    32.7,
-    53.1,
-    61.1,
-    2.4
-   ],
-   [
-    1062,
-    39.3,
-    43.3,
-    32.1,
-    53.9,
-    61.7,
-    2.0
-   ],
-   [
-    1072,
-    39.5,
-    42.7,
-    33.6,
-    53.8,
-    61.7,
-    2.0
-   ],
-   [
-    1082,
-    38.9,
-    42.3,
-    32.8,
-    53.6,
-    58.5,
-    1.7
-   ],
-   [
-    1092,
-    39.5,
-    43.3,
-    32.5,
-    54.6,
-    61.2,
-    2.7
-   ],
-   [
-    1102,
-    40.0,
-    43.8,
-    33.0,
-    54.3,
-    60.6,
-    2.6
-   ],
-   [
-    1112,
-    39.4,
-    43.7,
-    31.7,
-    54.4,
-    62.0,
-    2.8
-   ],
-   [
-    1122,
-    39.5,
-    44.1,
-    31.3,
-    54.6,
-    62.0,
-    3.3
-   ],
-   [
-    1132,
-    39.7,
-    43.9,
-    31.9,
-    54.7,
-    60.9,
-    2.6
-   ],
-   [
-    1142,
-    40.0,
-    44.4,
-    32.2,
-    55.0,
-    62.3,
-    3.3
-   ],
-   [
-    1152,
-    40.4,
-    44.2,
-    33.6,
-    54.8,
-    61.7,
-    3.3
-   ],
-   [
-    1162,
-    40.5,
-    44.5,
-    33.4,
-    54.6,
-    60.6,
-    4.5
-   ],
-   [
-    1172,
-    40.8,
-    44.9,
-    33.4,
-    54.4,
-    61.3,
-    4.6
-   ],
-   [
-    1182,
-    40.9,
-    44.8,
-    33.8,
-    55.2,
-    60.9,
-    4.2
-   ],
-   [
-    1192,
-    40.7,
-    45.1,
-    32.7,
-    55.6,
-    61.7,
-    4.8
-   ],
-   [
-    1202,
-    41.0,
-    45.1,
-    33.4,
-    54.6,
-    61.6,
-    4.9
-   ],
-   [
-    1212,
-    40.3,
-    44.2,
-    33.2,
-    55.1,
-    62.1,
-    3.3
-   ],
-   [
-    1222,
-    40.6,
-    44.4,
-    33.7,
-    54.5,
-    62.2,
-    4.0
-   ],
-   [
-    1232,
-    40.6,
-    45.2,
-    32.4,
-    55.3,
-    61.9,
-    3.6
-   ],
-   [
-    1242,
-    40.2,
-    43.7,
-    33.7,
-    53.5,
-    60.1,
-    3.9
-   ],
-   [
-    1252,
-    40.8,
-    44.8,
-    33.3,
-    54.0,
-    59.5,
-    4.3
-   ],
-   [
-    1262,
-    40.8,
-    45.3,
-    32.5,
-    55.1,
-    61.6,
-    4.2
-   ],
-   [
-    1272,
-    41.0,
-    44.8,
-    34.1,
-    55.4,
-    62.7,
-    3.7
-   ],
-   [
-    1282,
-    40.9,
-    44.1,
-    35.3,
-    54.3,
-    61.6,
-    3.5
-   ],
-   [
-    1292,
-    41.5,
-    45.1,
-    34.8,
-    55.3,
-    61.4,
-    3.8
-   ],
-   [
-    1302,
-    40.8,
-    44.9,
-    33.3,
-    55.5,
-    62.2,
-    4.2
-   ],
-   [
-    1314,
-    41.8,
-    45.9,
-    34.4,
-    55.4,
-    63.4,
-    5.5
-   ],
-   [
-    1324,
-    42.7,
-    46.4,
-    35.9,
-    55.6,
-    62.9,
-    8.3
-   ],
-   [
-    1334,
-    42.2,
-    45.4,
-    36.4,
-    55.6,
-    62.2,
-    8.9
-   ],
-   [
-    1344,
-    42.2,
-    45.8,
-    35.6,
-    55.7,
-    63.2,
-    9.6
-   ],
-   [
-    1354,
-    42.1,
-    45.7,
-    35.7,
-    54.9,
-    63.2,
-    12.1
-   ],
-   [
-    1364,
-    43.4,
-    47.8,
-    35.5,
-    56.5,
-    63.3,
-    10.4
-   ],
-   [
-    1374,
-    44.0,
-    47.1,
-    38.3,
-    56.1,
-    63.2,
-    12.1
-   ],
-   [
-    1384,
-    42.7,
-    46.4,
-    36.1,
-    57.4,
-    62.7,
-    13.0
-   ],
-   [
-    1394,
-    43.1,
-    47.4,
-    35.2,
-    57.9,
-    64.6,
-    13.8
-   ],
-   [
-    1404,
-    43.3,
-    47.4,
-    35.8,
-    57.4,
-    63.8,
-    13.4
-   ],
-   [
-    1414,
-    44.1,
-    48.4,
-    36.3,
-    58.0,
-    63.7,
-    14.3
-   ],
-   [
-    1424,
-    44.2,
-    48.4,
-    36.3,
-    56.8,
-    63.7,
-    14.6
-   ],
-   [
-    1434,
-    44.2,
-    48.6,
-    36.1,
-    57.6,
-    63.8,
-    12.5
-   ],
-   [
-    1444,
-    44.2,
-    48.2,
-    36.8,
-    57.9,
-    63.9,
-    13.2
-   ],
-   [
-    1454,
-    44.5,
-    47.5,
-    39.1,
-    57.0,
-    63.5,
-    14.9
-   ],
-   [
-    1464,
-    44.8,
-    48.5,
-    38.1,
-    55.8,
-    63.0,
-    13.8
-   ],
-   [
-    1474,
-    44.5,
-    48.4,
-    37.5,
-    57.5,
-    63.5,
-    14.8
-   ],
-   [
-    1484,
-    43.9,
-    48.0,
-    36.3,
-    57.1,
-    62.8,
-    14.5
-   ],
-   [
-    1494,
-    44.6,
-    48.9,
-    36.7,
-    56.6,
-    63.3,
-    14.1
-   ],
-   [
-    1504,
-    44.3,
-    48.8,
-    36.0,
-    57.0,
-    63.4,
-    15.8
-   ],
-   [
-    1514,
-    44.3,
-    48.3,
-    37.1,
-    56.3,
-    61.5,
-    15.2
-   ],
-   [
-    1524,
-    44.6,
-    48.7,
-    37.3,
-    57.6,
-    62.6,
-    16.2
-   ],
-   [
-    1534,
-    44.2,
-    48.1,
-    37.0,
-    57.8,
-    63.8,
-    15.1
-   ],
-   [
-    1544,
-    44.8,
-    49.5,
-    36.4,
-    58.2,
-    63.7,
-    15.5
-   ],
-   [
-    1554,
-    44.5,
-    48.9,
-    36.6,
-    58.8,
-    64.2,
-    16.3
-   ],
-   [
-    1564,
-    45.4,
-    49.7,
-    37.6,
-    58.2,
-    64.2,
-    16.7
-   ],
-   [
-    1574,
-    45.3,
-    49.2,
-    38.2,
-    57.6,
-    61.2,
-    17.3
-   ],
-   [
-    1584,
-    45.5,
-    49.8,
-    37.5,
-    56.7,
-    61.0,
-    18.2
-   ],
-   [
-    1594,
-    45.5,
-    50.0,
-    37.3,
-    58.4,
-    62.6,
-    17.4
-   ],
-   [
-    1604,
-    45.8,
-    49.9,
-    38.3,
-    56.9,
-    63.7,
-    16.4
-   ],
-   [
-    1614,
-    47.0,
-    50.8,
-    40.0,
-    57.7,
-    63.1,
-    17.7
-   ],
-   [
-    1624,
-    45.7,
-    49.4,
-    39.0,
-    57.4,
-    64.6,
-    16.5
-   ],
-   [
-    1634,
-    45.3,
-    49.7,
-    37.2,
-    58.1,
-    63.8,
-    14.3
-   ],
-   [
-    1644,
-    46.4,
-    51.0,
-    38.1,
-    58.8,
-    64.9,
-    17.0
-   ],
-   [
-    1654,
-    46.5,
-    51.2,
-    38.1,
-    59.3,
-    64.7,
-    18.5
-   ],
-   [
-    1664,
-    45.9,
-    50.0,
-    38.5,
-    59.1,
-    65.2,
-    17.8
-   ],
-   [
-    1674,
-    45.7,
-    49.2,
-    39.3,
-    58.4,
-    64.7,
-    17.0
-   ],
-   [
-    1684,
-    45.4,
-    49.4,
-    38.1,
-    58.0,
-    64.1,
-    16.1
-   ],
-   [
-    1694,
-    46.4,
-    50.0,
-    40.0,
-    58.8,
-    64.0,
-    18.2
-   ],
-   [
-    1704,
-    45.8,
-    49.8,
-    38.7,
-    58.7,
-    64.3,
-    19.1
-   ],
-   [
-    1714,
-    47.2,
-    51.2,
-    39.9,
-    59.1,
-    65.4,
-    19.7
-   ],
-   [
-    1724,
-    46.5,
-    50.8,
-    38.8,
-    59.2,
-    65.7,
-    18.7
-   ],
-   [
-    1734,
-    46.7,
-    50.7,
-    39.5,
-    58.6,
-    65.7,
-    19.4
-   ],
-   [
-    1744,
-    47.1,
-    51.2,
-    39.7,
-    58.6,
-    65.4,
-    19.5
-   ],
-   [
-    1754,
-    46.7,
-    51.2,
-    38.3,
-    58.8,
-    64.9,
-    20.0
-   ],
-   [
-    1764,
-    46.3,
-    50.2,
-    39.2,
-    58.2,
-    64.8,
-    17.8
-   ],
-   [
-    1774,
-    46.8,
-    50.9,
-    39.4,
-    59.3,
-    65.6,
-    18.5
-   ],
-   [
-    1784,
-    46.9,
-    50.4,
-    40.5,
-    58.0,
-    62.2,
-    18.1
-   ],
-   [
-    1794,
-    46.7,
-    50.3,
-    40.2,
-    58.3,
-    64.5,
-    19.2
-   ],
-   [
-    1804,
-    47.5,
-    50.8,
-    41.6,
-    58.7,
-    64.9,
-    17.1
-   ],
-   [
-    1814,
-    47.8,
-    51.5,
-    41.0,
-    59.3,
-    64.9,
-    19.0
-   ],
-   [
-    1824,
-    47.2,
-    51.3,
-    39.7,
-    60.0,
-    65.4,
-    20.0
-   ],
-   [
-    1834,
-    47.4,
-    51.2,
-    40.6,
-    60.2,
-    65.9,
-    20.4
-   ],
-   [
-    1844,
-    47.2,
-    51.1,
-    40.2,
-    59.2,
-    65.2,
-    19.5
-   ],
-   [
-    1854,
-    47.4,
-    52.0,
-    39.0,
-    59.4,
-    65.7,
-    22.2
-   ],
-   [
-    1864,
-    47.6,
-    51.6,
-    40.5,
-    59.3,
-    66.2,
-    20.7
-   ],
-   [
-    1874,
-    47.2,
-    51.7,
-    39.0,
-    59.3,
-    66.3,
-    19.6
-   ],
-   [
-    1884,
-    46.9,
-    51.0,
-    39.4,
-    58.9,
-    66.0,
-    19.8
-   ],
-   [
-    1894,
-    47.2,
-    51.2,
-    39.9,
-    59.6,
-    65.8,
-    21.3
-   ],
-   [
-    1904,
-    47.7,
-    51.7,
-    40.3,
-    59.5,
-    65.5,
-    19.7
-   ],
-   [
-    1914,
-    47.5,
-    51.7,
-    39.8,
-    59.5,
-    66.0,
-    20.8
-   ],
-   [
-    1924,
-    48.3,
-    52.5,
-    40.8,
-    60.5,
-    65.8,
-    20.0
-   ],
-   [
-    1934,
-    48.2,
-    52.4,
-    40.6,
-    60.6,
-    65.7,
-    22.1
-   ],
-   [
-    1944,
-    48.0,
-    52.2,
-    40.2,
-    59.7,
-    65.0,
-    21.2
-   ],
-   [
-    1954,
-    48.0,
-    52.4,
-    40.0,
-    59.8,
-    65.4,
-    21.6
-   ],
-   [
-    1964,
-    47.8,
-    51.6,
-    40.9,
-    59.6,
-    65.9,
-    20.2
-   ],
-   [
-    1974,
-    47.7,
-    51.6,
-    40.6,
-    60.0,
-    65.7,
-    21.5
-   ],
-   [
-    1984,
-    48.0,
-    51.8,
-    41.2,
-    60.3,
-    65.8,
-    21.2
-   ],
-   [
-    1994,
-    47.9,
-    51.9,
-    40.6,
-    59.8,
-    66.0,
-    20.9
-   ],
-   [
-    2004,
-    48.0,
-    52.0,
-    40.9,
-    60.1,
-    66.3,
-    20.8
-   ],
-   [
-    2014,
-    48.5,
-    52.0,
-    42.0,
-    59.9,
-    65.9,
-    21.0
-   ],
-   [
-    2024,
-    48.6,
-    52.2,
-    42.1,
-    59.8,
-    66.0,
-    21.2
-   ],
-   [
-    2034,
-    48.5,
-    51.9,
-    42.2,
-    59.6,
-    65.3,
-    21.4
-   ],
-   [
-    2044,
-    48.7,
-    52.2,
-    42.3,
-    59.4,
-    65.5,
-    20.6
-   ],
-   [
-    2054,
-    48.3,
-    51.7,
-    42.1,
-    59.5,
-    65.7,
-    22.8
-   ],
-   [
-    2064,
-    48.4,
-    52.3,
-    41.2,
-    60.1,
-    66.0,
-    22.0
-   ],
-   [
-    2065,
-    48.7,
-    52.5,
-    41.7,
-    59.8,
-    66.0,
-    21.5
+    102,
+    100.0,
+    92.6,
+    81.6
    ]
   ],
   "refs": [
    {
-    "name": "Oracle MPC",
-    "name_zh": "oracle MPC",
-    "v": 98.5
+    "name": "Stage 10 industrial in-spec",
+    "name_zh": "第十阶段工业达标率",
+    "v": 84.1
    },
    {
-    "name": "Static-model MPC",
-    "name_zh": "静态模型MPC",
-    "v": 91.2
-   },
-   {
-    "name": "Self-tuning PID",
-    "name_zh": "自整定PID",
-    "v": 48.6
+    "name": "Stage 10 held-out in-spec (96.4% safe)",
+    "name_zh": "第十阶段留出达标率（安全率 96.4%）",
+    "v": 81.3
    }
   ]
  },

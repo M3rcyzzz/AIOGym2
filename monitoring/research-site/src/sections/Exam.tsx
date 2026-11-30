@@ -123,21 +123,24 @@ function Curve({ c }: { c: ScoreCurve }) {
     ro.observe(el)
     return () => ro.disconnect()
   }, [])
-  const H = Math.round(Math.max(240, Math.min(340, W * .46))), L = 34, R = 16, T = 22, B = 26
+  const isPct = c.unit === "%"
+  const H = Math.round(Math.max(240, Math.min(340, W * .46))), L = isPct ? 42 : 34, R = 16, T = 22, B = 26
   const xs = c.points.map((p) => p[0] as number)
   const refs = c.refs || []
   const vals = [...c.points.flatMap((p) => p.slice(1)).filter((v): v is number => v != null), ...refs.map((r) => r.v)]
   if (!xs.length || !vals.length) return null
   const x0 = Math.min(...xs), x1 = Math.max(...xs)
-  const st = Math.max(...vals) - Math.min(...vals) > 60 ? 20 : 10
-  const lo = Math.floor(Math.min(0, ...vals) / st) * st, hi = Math.ceil(Math.max(10, ...vals) / st) * st
+  const spanY = Math.max(...vals) - Math.min(...vals)
+  const st = isPct ? 5 : (spanY > 60 ? 20 : 10)
+  const lo = c.ymin != null ? c.ymin : Math.floor(Math.min(0, ...vals) / st) * st
+  const hi = c.ymax != null ? c.ymax : Math.ceil(Math.max(10, ...vals) / st) * st
   const X = (v: number) => L + ((v - x0) / Math.max(1, x1 - x0)) * (W - L - R)
   const Y = (v: number) => T + ((hi - v) / (hi - lo)) * (H - T - B)
   const ticks: number[] = []
   for (let v = lo; v <= hi; v += st) ticks.push(v)
-  const xt = [0, .25, .5, .75, 1].map((f) => Math.round((x0 + f * (x1 - x0)) / 5) * 5)
+  const xt = x1 - x0 <= 200 ? xs : [0, .25, .5, .75, 1].map((f) => Math.round((x0 + f * (x1 - x0)) / 5) * 5)
   const last = (j: number) => { for (let i = c.points.length - 1; i >= 0; i--) { const v = c.points[i][j + 1]; if (v != null) return v } return null }
-  const fmt = (v: number | null) => v == null ? "—" : (v < 0 ? "−" : "+") + Math.abs(v).toFixed(1)
+  const fmt = (v: number | null) => v == null ? "—" : isPct ? `${v.toFixed(1)}%` : (v < 0 ? "−" : "+") + Math.abs(v).toFixed(1)
   return (
     <figure className="rounded-[10px] border p-4">
       <figcaption>
@@ -160,7 +163,7 @@ function Curve({ c }: { c: ScoreCurve }) {
         {ticks.map((v) => (
           <g key={v}>
             <line x1={L} x2={W - R} y1={Y(v)} y2={Y(v)} stroke={v === 0 ? "var(--fx-black-4)" : "var(--fx-black-1)"} strokeWidth={1} strokeDasharray={v === 0 ? "4 3" : undefined} opacity={v === 0 ? 1 : .6} />
-            <text x={L - 6} y={Y(v) + 4} textAnchor="end" fontSize="12" fill="var(--fx-black-4)" className="num">{v}</text>
+            <text x={L - 6} y={Y(v) + 4} textAnchor="end" fontSize="12" fill="var(--fx-black-4)" className="num">{isPct ? `${v}%` : v}</text>
           </g>
         ))}
         {refs.map((r, i) => {
@@ -168,7 +171,7 @@ function Curve({ c }: { c: ScoreCurve }) {
           return (
             <g key={r.name}>
               <line x1={L} x2={W - R} y1={Y(r.v)} y2={Y(r.v)} stroke="var(--fx-black-4)" strokeWidth={1.2} strokeDasharray="2 4" />
-              <text x={W - R - 2} y={Y(r.v) + (near ? 15 : -5)} textAnchor="end" fontSize="13" fill="var(--fx-black-4)">{pick(r, "name")} {r.v}</text>
+              <text x={W - R - 2} y={Y(r.v) + (near ? 15 : -5)} textAnchor="end" fontSize="13" fill="var(--fx-black-4)">{pick(r, "name")} {isPct ? `${r.v}%` : r.v}</text>
             </g>
           )
         })}
@@ -180,7 +183,7 @@ function Curve({ c }: { c: ScoreCurve }) {
         }).reverse()}
       </svg>
       </div>
-      <p className="mt-1 text-center text-[13px] text-muted-foreground">{tr("Training round", "训练轮数")}</p>
+      <p className="mt-1 text-center text-[13px] text-muted-foreground">{c.x_label ? pick(c, "x_label") : tr("Training round", "训练轮数")}</p>
     </figure>
   )
 }
@@ -217,7 +220,7 @@ export function Exam({ p }: { p: Progress | null }) {
   return (
     <Section id="exam" index="03" title={tr("Exam scores", "考试成绩")}>
       <p className="mb-3 max-w-[860px] text-sm leading-relaxed text-foreground/80">
-        {tr("Plants the model never trained on. Valves left alone = 0, the oracle MPC = 100.", "都是模型没练过的装置。阀门不动 0 分，oracle MPC 100 分。")}
+        {tr("Every plant below is strictly excluded from training. Charts use in-spec rate (%) or the 0–100 score (0 = valves frozen, 100 = oracle MPC); raw control-cost tables report lower-is-better true plant cost.", "下方所有考题均严格隔离于训练之外。曲线与柱图采用达标率（%）或 0–100 分制（阀门不动 0 分，oracle MPC 100 分）；控制代价表按装置真值误差与越限计分，越低越好。")}
       </p>
       {p.exam_note && <p className="mb-3 max-w-[860px] rounded-[10px] border border-[var(--warn)] px-3 py-2 text-sm font-medium">{tr(p.exam_note.en, p.exam_note.zh)}</p>}
       <div className="flex flex-col gap-4">

@@ -12,58 +12,66 @@ tags:
 
 English | [中文](README_zh.md)
 
-**AIO1** is a single pretrained end-to-end neural network (~128 million active runtime parameters) designed as a general multivariable Advanced Process Control (APC) controller. It controls arbitrary industrial plants through one dimensionless, plant-agnostic interface:
+**AIO1** is a single pretrained end-to-end neural network (~131M parameters) designed as a general multivariable Advanced Process Control (APC) controller. It controls arbitrary industrial plants through one dimensionless, plant-agnostic interface:
 
 - **No commissioning step test**: runs closed-loop immediately on unseen plants.
 - **No formula, identifier, or MPC solver at runtime**: no underlying PID loop, no recursive least squares, and no online optimization solver.
-- **Plant-agnostic interface**: receives only normalized public instrument readings (controlled variables, setpoints, bands, limits, priorities, measured disturbances, valve openings, rate limits, optional loop pairing and action directions, and decision interval). It infers plant dynamics, dead time, and operating drift directly from its own closed-loop history.
+- **Plant-agnostic interface**: receives only normalized public instrument readings (controlled variables, setpoints, bands, limits, priorities, measured disturbances, valve openings, rate limits, optional loop pairing and directions, and step interval). It infers plant dynamics, dead time, and operating drift directly from its own closed-loop history.
 
 - **Code repository**: [M3rcyzzz/AIOGym2](https://github.com/M3rcyzzz/AIOGym2)
+- **Open-source process simulator & benchmark**: [M3rcyzzz/Hflash](https://github.com/M3rcyzzz/Hflash)
 - **Live research progress & replays**: https://m3rcyzzz.club/aio/
 - **ModelScope mirror**: [M3rcyzzz/AIO1](https://www.modelscope.cn/models/M3rcyzzz/AIO1)
 
-## Status (2026-11-29)
+## Status (2026-11-30)
 
-Research checkpoint (simulation only, single seed, **not** validated on real industrial plants). This repository always stores the latest active checkpoint; each update replaces the previous release.
+Research checkpoint (**Stage 12B v3, Hub round 82** — 4.56M 384-step black-box RL environment steps, simulation only, **not** validated on real industrial plants). This repository always keeps the latest verified checkpoint; each update replaces the previous release.
 
 ## Architecture & Training Summary
 
-- **Runtime network (~128.6M active parameters, ~131.0M total in file)**:
-  - Shared dimensionless encoders map every controlled variable, measured disturbance, and valve into 768-dim tokens so the exact same weights adapt natively to plants of any size (trained jointly across 12×5, 24×10, and 48×20).
-  - **12 spatio-temporal attention layers** (width 768, 12 heads, pre-LayerNorm residuals), each combining: (A) causal temporal attention over the past 128 steps with rotary positional embeddings (RoPE), QK normalization, and KV caching; (B) multi-lag cross-channel attention directly looking back 1, 3, 8, 16, 24, 36, 48, and 64 steps to handle long pure dead times; (C) simultaneous cross-channel interaction attention for multivariable decoupling and constraint trade-offs; and (D) a 3,072-wide SiLU feed-forward network.
-  - **Two persistent feedback memories + in-flight pipe predictor + 1-hop decoupling messages** extending context far past 128 steps: a 64-dim multi-timescale per-channel exponential moving average (4–2,048 steps) fed back into Layer 0, and a gain-aware 8-stage causal state-space + symmetric Gated DeltaNet pairwise associative memory updated online in $O(1)$ per step, injecting 8-scale in-flight pipe displacements (a multivariable neural Smith predictor) into Layer 0, biasing all 12 layers' channel & delay attention, and driving direct 1-hop CV/MV decoupling messages.
-  - **Precision-gated direct action head** with width-aware scaling ($1/\sqrt{768}$), a 3-decade multiplicative precision gate adapting step size to online physical plant gain, and `tanh` rate-limit bounding.
-- **Training method (pure real control cost, zero imitation)**:
-  - Trained from scratch by backpropagating real closed-loop control cost (out-of-band tracking error, zone constraint violations, trips, and reversal-only anti-chatter smoothing) over 64-step windows directly through a differentiable process simulator with sensitivity-scaled exploration noise.
-  - Long-horizon guidance past 64 steps comes from a training-only 4-head dead-time privileged critic (64–256 future steps), and unpublished cross-coupling & physical gain calibration uses a training-only 75-parameter linear probe; both are completely removed at deployment.
+- **Runtime network (~131M parameters, single standalone model)**:
+  - Shared dimensionless encoders map every controlled variable, measured disturbance, and valve into 768-dim vectors so the exact same weights adapt natively to plants of any size (trained across 12×5, 24×10, and 48×20).
+  - **12 spatio-temporal Transformer layers** (width 768, 12 heads, RoPE, QK-Norm, KV caching), each combining causal temporal attention (128 steps), multi-lag cross-channel attention across 8 fixed delays (1 to 64 steps) for long dead times, simultaneous cross-channel interaction attention for multivariable coordination, and a 3,072-wide feed-forward network.
+  - **Two persistent recurrent memories**: a per-channel multi-timescale EMA (4–2,048 steps) for slow drift and levels, and an online linear-attention coupling memory (DeltaNet) updated in $O(1)$ per step that estimates live valve-to-sensor gains and in-flight moves in the delay pipe, protected by Cauchy outlier filtering against sudden unmeasured load shocks and a steady-state sign guardrail when valve direction is known.
+  - **Direct action head** with adaptive step-size scaling and `tanh` rate-limit bounding.
+- **Two-stage black-box training (zero simulator gradients, forward-only [Hflash](https://github.com/M3rcyzzz/Hflash))**:
+  - Training pool: 75% randomized procedural processes (long dead time, inverse response, strong nonlinearity, 4–12× band unmeasured step load shocks, hard limits, 10% faults) + 25% ODE mechanistic development plants (18 families), run purely forward under `torch.no_grad()` with parallel `(B, T)` Transformer updates.
+  - **Stage A (Online DAgger)**: 85% student / 15% teacher rollouts; only paired episodes (75%) imitate a training-only MPC teacher that uses ONLY public instruments (never peeking at hidden loads); blind episodes (25%) never copy the teacher.
+  - **Stage B (384-step Asymmetric PPO)**: optimizes undistorted real control cost plus exact absorbing trip penalties over 384-step horizons ($\gamma = 0.995$) with Dual-Clip PPO, a KL anchor back to Stage A, and a training-only Asymmetric Critic (seeing true physics state + valve excitation to reward safe probing in blind plants; removed completely at deployment). Multi-GPU training merges weights across cloud and local GPUs via DiLoCo (Muon + AdamW).
 
-## Verified Results (2026-11-29, Simulation)
+## Verified Zero-Shot Results (2026-11-30, Simulation)
 
-Unified 0–100 score scale: **0 = all valves frozen**, **100 = oracle MPC** (which always knows the exact true plant equations and internal state). All controllers run the exact same unseen plants, events, and noise.
+Every exam plant below is **strictly excluded from training** by runtime isolation guards. All controllers run the exact same unseen plants, disturbances, and noise seeds.
 
-### Unseen Random Multivariable Plants (Stage 10 final best, Round 510 checkpoint)
+### 1. Hflash Industrial & Held-out Mechanistic Suites + External Commercial Simulators (Control Cost, Lower Is Better)
 
-| Plant size (CVs × MVs) | Episodes | AIO1 (this checkpoint) | Stage 10 peak | Self-tuning PID | Static-model MPC (upper ref) |
+| Zero-shot exam arena | AIO1 (this checkpoint) | Zero-trip safety | In-spec rate | Self-tuning PID | Static-model MPC |
 |---|---:|---:|---:|---:|---:|
-| **12×5 standard validation** | 256 | **48.7** (levels **42.3** / non-level **52.2**; post-event **51.7**) | **48.7** EMA / **48.8** raw (non-level **52.5** EMA / **53.2** raw) | 48.6 (42.0 / 52.2) | 91.2 |
-| **24×10 chained units** | 64 | **59.4** (final round 531: **59.8**, levels **62.5**) | **60.6** (**+7.6** vs. PID; violations **12.5%**) | 53.0 | 97.9 |
-| **48×20 large chained units** | 32 | **65.5** (final round 531: **66.0**, violations **10.4%**) | **66.3** (**+10.1** vs. PID; non-level **82.5**) | 56.2 | 98.3 |
+| **Hflash 6 Industrial Mechanistic Suites** (TEP, TEP9, VAM, GasLib, Badgwell) | **4.12** (median **0.75**) | **100.0%** | **93.3%** | 4.55 | 13.21 |
+| **Hflash 14 Held-out Mechanistic Families** (Boiler, BSM1, Debutanizer, B–T, MeOH, FCCU, MMA, etc.) | **8.64** (median **3.00**) | **100.0%** | **81.9%** | 5.05 | 2.99 |
+| **NeqSim 3.30 Commercial Simulator** (5×5 oil-gas separator, Stage 12A r7\*) | **2.58** | **100.0%** | **79.4%** | 3.73 | 1.42 |
+| **DWSIM 10.3 Commercial Simulator** (5×3 pressurized CSTR, Stage 12A r7\*) | **2.14** | **100.0%** | **82.2%** | 4.05 | 1.02 |
 
-- **First time beating self-tuning PID across every plant size and sub-population on moving-average weights**: on 12×5, AIO1 clears self-tuning PID overall (**48.7** vs. 48.6), on integrating levels (**42.3** vs. 42.0), and on non-level plants (**52.2** vs. 52.2; **52.5** at round 531), with **57% lower episode cost** than PID and hidden-pairing (blind) control reaching **20.6** (stage peak **22.8**, 5.9× Stage 8).
-- Ahead of self-tuning PID on both larger multivariable benchmarks (**+6.4 to +7.6 pts** on 24×10 and **+9.3 to +10.1 pts** on 48×20).
+> \*External NeqSim/DWSIM runs were verified on Stage 12A r7 (100% zero trips, −31% and −47% cost vs. self-tuning PID) and will be re-run after Stage 12B cosine annealing completes.
 
-### Zero-Shot Mechanistic Industrial Plants (never seen during training)
+- **All 6 industrial suites improved over Stage 10 and beat both PID (−9.6%) and static-model MPC (−68.8%)** at a project-record **93.3% in-spec** (0% trips): TEP **0.32** (9.6× lower cost than static-model MPC), GasLib **0.97** (first time below 1.0; 125× lower than static-model MPC 121.8), VAM **1.73** (2.1× better than MPC), Badgwell **36.42** (beats PID 45.72).
+- **100.0% zero-trip safety across all 14 held-out chemical families** (vs. Stage 10's 96.4%), setting records in both in-spec rate (**81.9%**) and median cost (**3.00**), beating self-tuning PID on **7 of 12 paired families**: Debutanizer **1.68** (4.0× better than PID, 5.3× better than MPC), Methanol **2.08** (beats both PID 3.03 and MPC 2.91), Benzene–Toluene **1.29** (beats PID 1.40), Boiler **3.31** (2.1× better than PID), MMA **3.00** (3.5× better than PID), PEM Electrolyzer **2.13** (beats PID 2.62), Williams–Otto **6.37** (beats PID 6.55), and BSM1 **0.09** (**95.6 pts** on the 0–100 exam vs. PID 78.0).
 
-Evaluated across 8 published mechanistic process families using this exact Stage 10 Round 510 checkpoint (8 episodes each = 64 episodes, **0 trips**):
+### 2. Unseen Random Multivariable Plants (0–100 Scale: 0 = Valves Frozen, 100 = Oracle MPC)
 
-- **Eight-family average**: AIO1 **74.2** (**+12.0 points ahead of Self-tuning PID 62.2**, winning **6 of 8 families**; Static-model MPC **90.9**).
-- Per-family scores: Distillation column A **98.2** (**+17.0 ahead of static-model MPC 81.2** and +59.9 ahead of PID 38.3), BSM1 wastewater **94.3** (PID 86.2), Quadruple tank **77.0** (**+10.5 ahead of PID 66.5**), Tennessee Eastman Process **74.8** (**first time beating PID 72.4 zero-shot by +2.4**), Building heating **74.7** (+8.2 ahead of PID 66.5), pH neutralization **68.9** (**+28.6 ahead of PID 40.3**), Debutanizer **55.5** (+11.0 vs. round 80; PID 66.9), Exothermic CSTR **50.1** (PID 60.3).
+Evaluated zero-shot on the fixed unseen multi-scale validation batches (Stage 12 trained exclusively on Hflash without training on this legacy synthetic generator):
+
+| Plant size (CVs × MVs) | Episodes | AIO1 (this checkpoint) | Self-tuning PID | Static-model MPC |
+|---|---:|---:|---:|---:|
+| **12×5 standard unseen batch** | 256 | **45.0** (non-level **48.6** / levels **38.6** / **blind 21.6**) | 48.6 | 91.2 |
+| **24×10 chained units** | 64 | **56.3** (**+3.3** vs. PID) | 53.0 | 97.9 |
+| **48×20 large chained units** | 32 | **60.1** (**+3.9** vs. PID) | 56.2 | 98.3 |
 
 ## Files
 
 | File | Description |
 |---|---|
-| `model.safetensors` | Standalone inference weights (~128.6M active / 131.0M total parameters, `safetensors` format) |
+| `model.safetensors` | Standalone inference weights (~131M parameters, `safetensors` format) |
 | `config.json` | Minimal loader configuration |
 | `modeling_aio.py`, `code/` | Self-contained inference loader (`load()`, `Controller`, `encode()`) and slim runtime modules |
 | `README.md`, `README_zh.md`, `LICENSE` | Bilingual model cards and MIT license |
@@ -83,7 +91,6 @@ import modeling_aio as M
 net = M.load(device="cpu")           # or device="cuda" / "mps"
 ctl = M.Controller(net)              # keeps per-plant history & memory; call ctl.reset() for a new plant
 
-# At each control step, pass normalized public signals (numpy arrays):
 packet = M.encode(
     values=y, previous=y_prev, target=sp, last_target=sp_prev,
     scale=cv_scale, lower=cv_low, upper=cv_high, tracking=is_tracked,
@@ -96,12 +103,12 @@ u = np.clip(u + move[:len(u)] * du_max, u_min, u_max)
 ```
 
 - **Reverse-acting loops**: any valve with `sign = -1` is mirrored automatically on input and output by `Controller`.
-- **Variable plant sizes**: `encode()` packs up to 12 CVs × 5 MVs by default (unused slots masked); the network weights themselves are dimension-agnostic and accept larger canonical packets (`24×10`, `48×20`) natively.
+- **Variable plant sizes**: `encode()` packs up to 12 CVs × 5 MVs by default (unused slots masked); the weights themselves are dimension-agnostic and accept larger canonical packets (`24×10`, `48×20`) natively.
 
 ## Limitations
 
 - Simulation-only research checkpoint; **never validated on a real industrial plant** and **not safety-certified**.
-- Trained on a single random seed and still actively improving on long-dead-time plants, integrating levels, and hidden-pairing control.
+- Actively improving on long-dead-time processes, integrating levels, and fully blind (hidden-pairing) control.
 
 ## License
 
