@@ -368,8 +368,9 @@ def dagger_update_step(
     )
     a_pred = torch.tanh(mean) * mask
     told_f = mb["told_mask"].float()[:, None, None]
+    tgate_f = mb["teacher_gate"].float()[:, None, None] if mb.get("teacher_gate") is not None else torch.ones_like(told_f)
     valid_f = mb["step_valid"].float()[:, :, None]
-    w_el = told_f * valid_f * mask * mb["shock_weight"][:, :, None]
+    w_el = told_f * tgate_f * valid_f * mask * mb["shock_weight"][:, :, None]
     w_sum = w_el.sum()
 
     has_told = float(w_sum.item()) > 0.0 and mb["act_teacher"] is not None
@@ -377,7 +378,8 @@ def dagger_update_step(
         act_err = F.smooth_l1_loss(a_pred, mb["act_teacher"], beta=float(huber_beta), reduction="none")
         l_act = (act_err * w_el).sum() / w_sum.clamp_min(1.0)
         with torch.no_grad():
-            mae = ((a_pred - mb["act_teacher"]).abs() * told_f * valid_f * mask).sum() / (told_f * valid_f * mask).sum().clamp_min(1.0)
+            mae_m = told_f * tgate_f * valid_f * mask
+            mae = ((a_pred - mb["act_teacher"]).abs() * mae_m).sum() / mae_m.sum().clamp_min(1.0)
             mae_val = float(mae.item())
     else:
         l_act = a_pred.sum() * 0.0
@@ -454,6 +456,23 @@ def dagger_update_step(
     return out
 
 
+def _expand_log_std(
+    log_std: torch.Tensor,
+    told_mask: Optional[torch.Tensor],
+    B: int,
+    T: int,
+    nmv: int,
+    split_std: bool = False,
+) -> torch.Tensor:
+    """Expand scalar `(1,)`, per-MV `(nmv,)`, or split `(2,)` `[told, blind]` `log_std` to `(B, T, nmv)`."""
+    if split_std and log_std.ndim == 1 and log_std.numel() == 2 and told_mask is not None:
+        ls_ep = torch.where(told_mask.bool(), log_std[0], log_std[1])
+        return ls_ep.view(B, 1, 1).expand(B, T, nmv)
+    if log_std.ndim == 1 and log_std.numel() > 1:
+        return log_std.view(1, 1, -1).expand(B, T, nmv)
+    return log_std.view(1, 1, 1).expand(B, T, nmv)
+
+
 def rl_update_step(
     net: SQ.SeqAIO,
     log_std: nn.Parameter,
@@ -469,6 +488,8 @@ def rl_update_step(
     dual_clip_c: float = 3.0,
     ent_coef: float = 1e-3,
     kl_coef: float = 0.02,
+    kl_told_only: bool = False,
+    split_std: bool = False,
     dagger_aux: float = 0.0,
     smooth_act: float = 0.0,
     huber_beta: float = 0.15,
@@ -513,7 +534,7 @@ def rl_update_step(
             return_aux=True,
         )
         B, T, nmv = mean.shape
-        ls = log_std.view(1, 1, -1).expand(B, T, nmv) if log_std.ndim == 1 else log_std.view(1, 1, 1).expand(B, T, nmv)
+        ls = _expand_log_std(log_std, mb.get("told_mask"), B, T, nmv, split_std=split_std)
         new_logp_mv, ent = squashed_gaussian_log_prob_per_mv(mean, ls, mb["act_raw"], mask)
 
         if mb.get("old_logp_mv") is not None:
@@ -550,18 +571,23 @@ def rl_update_step(
         l_ent_val = float((-l_ent).detach().item())
 
         # Lightweight anti-forgetting KL anchor to Stage A reference policy mean
+        # When `kl_told_only=True`, blind episodes get ZERO KL pull so active probing can emerge freely!
         l_kl = mean.sum() * 0.0
         if kl_coef > 0.0 and mb.get("ref_mean") is not None:
             kl_step = (0.5 * ((mean - mb["ref_mean"]) ** 2) * mask).sum(dim=-1) / mask.sum(dim=-1).clamp_min(1.0)
-            l_kl = (kl_step * valid).sum() / v_sum
-            l_kl_val = float(l_kl.detach().item())
+            kl_w = (valid * mb["told_mask"].float()[:, None]) if kl_told_only else valid
+            kl_den_s = kl_w.sum()
+            if float(kl_den_s.item()) > 0.0:
+                l_kl = (kl_step * kl_w).sum() / kl_den_s.clamp_min(1.0)
+                l_kl_val = float(l_kl.detach().item())
 
-        # Optional told-only DAgger auxiliary stabilizer
+        # Optional told-only (and advantage-gated) DAgger auxiliary stabilizer
         a_det = torch.tanh(mean) * mask
         l_dag = mean.sum() * 0.0
         if dagger_aux > 0.0 and mb.get("act_teacher") is not None:
             told_f = mb["told_mask"].float()[:, None, None]
-            w_el = told_f * valid[:, :, None] * mask * mb["shock_weight"][:, :, None]
+            tgate_f = mb["teacher_gate"].float()[:, None, None] if mb.get("teacher_gate") is not None else torch.ones_like(told_f)
+            w_el = told_f * tgate_f * valid[:, :, None] * mask * mb["shock_weight"][:, :, None]
             if float(w_el.sum().item()) > 0.0:
                 l_dag = (F.smooth_l1_loss(a_det, mb["act_teacher"], beta=float(huber_beta), reduction="none") * w_el).sum() / w_el.sum().clamp_min(1.0)
                 l_dag_val = float(l_dag.detach().item())
@@ -657,13 +683,15 @@ def rl_update_step(
         loss_smooth=l_smooth_val,
         loss_rel=l_rel_val,
         ent=l_ent_val,
-        std=float(log_std.detach().exp().mean().item()),
+        std=float(log_std.detach().exp()[0].item()) if (split_std and log_std.numel() == 2) else float(log_std.detach().exp().mean().item()),
         clip_frac=clip_frac,
         approx_kl=approx_kl,
         grad_norm=grad_norm,
         act_rms=act_rms,
         act_sat=act_sat,
     )
+    if split_std and log_std.numel() == 2:
+        out["std_blind"] = float(log_std.detach().exp()[1].item())
     out.update(rel_stats)
     return out
 
@@ -689,6 +717,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--batch-48", type=int, default=8)
     ap.add_argument("--mech-prob", type=float, default=0.25, help="Share of 18 MIT mech-dev mechanistic batches (0.20-0.30)")
     ap.add_argument("--mech-batch", type=int, default=16, help="Batch size for mech-dev batches")
+    ap.add_argument("--mech-fams-per-batch", type=int, default=2, help="Distinct MIT mech-dev families sampled per mech batch")
     ap.add_argument("--unpaired", type=float, default=0.22, help="Blind/unpaired episode share (never supervised by teacher)")
     ap.add_argument("--faults", type=float, default=0.10)
     ap.add_argument("--stay-min", type=int, default=2, help="Min consecutive windows per plant (--stay 2..4)")
@@ -710,6 +739,8 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--persist-w", type=float, default=0.60, help="Bounded extra weight on persistent steady-state offset steps")
     ap.add_argument("--smooth-act", type=float, default=0.0, help="Anti-chatter smoothness penalty on consecutive told student moves")
     ap.add_argument("--blind-anchor-coef", type=float, default=0.0, help="Anti-forgetting anchor on blind episodes toward frozen --init actor (ZERO teacher peeking)")
+    ap.add_argument("--adv-gate-teacher", action="store_true", help="Precompute Hold+Teacher baselines on CPU and gate DAgger to episodes where teacher beats Hold & student")
+    ap.add_argument("--baseline-steps", type=int, default=256, help="Steps used in CPU prefetcher for Hold+Teacher baseline screening")
 
     # Sequence Parallel Update & Rollout Horizon
     ap.add_argument("--rollout-steps", type=int, default=256, help="no_grad rollout length per chunk (256-720 for Stage B)")
@@ -729,6 +760,10 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--target-kl", type=float, default=0.05, help="Early-stop PPO epochs on a chunk if per-MV approx_kl exceeds this (0 disables)")
     ap.add_argument("--ent-coef", type=float, default=1e-3)
     ap.add_argument("--kl-coef", type=float, default=0.02, help="Anti-forgetting KL weight to frozen Stage A reference policy")
+    ap.add_argument("--kl-told-only", action="store_true", help="Apply KL anchor ONLY on told episodes (lets blind episodes freely learn active probing)")
+    ap.add_argument("--reward-mode", choices=("raw", "hold_norm"), default="raw", help="'hold_norm' normalizes each unit by max(hold_loss, tau_floor) matching H5 0-100 scale")
+    ap.add_argument("--split-std", action="store_true", help="Use separate learnable exploration log_std for told vs blind episodes")
+    ap.add_argument("--blind-init-std", type=float, default=0.10, help="Initial exploration std for blind episodes when --split-std is set")
     ap.add_argument("--dagger-aux", type=float, default=0.12, help="Optional Stage A told-only DAgger auxiliary loss weight in Stage B")
     ap.add_argument("--init-std", type=float, default=0.18, help="Initial Gaussian exploration std for Stage B")
     ap.add_argument("--fail-penalty", type=float, default=0.0, help="Optional extra terminal cliff beyond Hflash L_FAIL=500")
@@ -863,10 +898,20 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
     log_std: Optional[nn.Parameter] = None
     std_opt: Optional[torch.optim.Optimizer] = None
     if a.mode in ("ppo", "grpo"):
-        log_std = nn.Parameter(torch.full((1,), math.log(max(0.03, float(a.init_std))), dtype=torch.float32, device=device))
+        if a.split_std:
+            init_ls = torch.tensor(
+                [math.log(max(0.03, float(a.init_std))), math.log(max(0.03, float(a.blind_init_std)))],
+                dtype=torch.float32,
+                device=device,
+            )
+        else:
+            init_ls = torch.full((1,), math.log(max(0.03, float(a.init_std))), dtype=torch.float32, device=device)
+        log_std = nn.Parameter(init_ls)
         if resumed and init_ck is not None and init_ck.get("log_std") is not None:
-            with torch.no_grad():
-                log_std.copy_(init_ck["log_std"].to(device))
+            saved_ls = init_ck["log_std"].to(device)
+            if saved_ls.shape == log_std.shape:
+                with torch.no_grad():
+                    log_std.copy_(saved_ls)
         std_opt = torch.optim.Adam([log_std], lr=3e-4)
         if a.mode == "ppo":
             critic = BeliefPrivCritic(d=a.critic_d).to(device)
@@ -933,6 +978,10 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
             lr=a.lr,
             opt=a.opt,
             kl_coef=a.kl_coef if a.mode != "dagger" else 0.0,
+            kl_told_only=bool(a.kl_told_only),
+            reward_mode=a.reward_mode,
+            adv_gate_teacher=bool(a.adv_gate_teacher),
+            split_std=bool(a.split_std),
             gamma=a.gamma if a.mode != "dagger" else None,
             init=str(a.init) if a.init else None,
             diloco_hub=a.diloco_hub or None,
@@ -946,12 +995,14 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
     batch_by_size = {(12, 5): a.batch_12, (24, 10): a.batch_24, (48, 20): a.batch_48}
     need_teacher = (a.mode == "dagger") or (a.dagger_aux > 0.0)
     seed_base = sanitize_train_seed(a.seed + start_row * 1009 + (hash(a.diloco_worker) & 0xFFFF))
+    precompute_baselines = bool(a.adv_gate_teacher) or (a.reward_mode == "hold_norm")
     factory = NoDiffEnvFactory(
         size_weights=size_weights,
         batch_by_size=batch_by_size,
         mixture=a.mixture,
         mech_prob=a.mech_prob,
         mech_batch=a.mech_batch,
+        mech_fams_per_batch=a.mech_fams_per_batch,
         unpaired_prob=a.unpaired,
         faults_prob=a.faults,
         stay_min=a.stay_min,
@@ -961,6 +1012,9 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
         teacher_move_suppression=a.teacher_move_supp,
         teacher_relin_every=a.teacher_relin,
         teacher_relin_delay=a.teacher_relin_delay,
+        precompute_baselines=precompute_baselines,
+        precompute_teacher_baseline=bool(a.adv_gate_teacher) and need_teacher,
+        baseline_steps=a.baseline_steps,
         base_seed=seed_base,
     )
     prefetch = AsyncBatchPrefetcher(factory, workers=a.prefetch_workers, maxsize=a.prefetch_size)
@@ -1102,6 +1156,10 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
                         seed=active_ready.seed,
                         stay_windows=active_ready.stay_windows,
                         unpaired=active_ready.unpaired,
+                        hold_loss=active_ready.hold_loss,
+                        teacher_loss=active_ready.teacher_loss,
+                        teacher_ok=active_ready.teacher_ok,
+                        tau_floor=active_ready.tau_floor,
                     )
                     if active_state is not None:
                         st_cpu = active_state.to("cpu") if hasattr(active_state, "to") else active_state
@@ -1124,6 +1182,8 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
                     collect_priv=False,
                     need_teacher=True,
                     need_rel_labels=(rel_probe is not None),
+                    reward_mode=a.reward_mode,
+                    adv_gate_teacher=bool(a.adv_gate_teacher),
                     ref_net=ref_net,
                     state_in=active_state,
                     actor_h_in=active_h,
@@ -1141,6 +1201,10 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
                     seed=active_ready.seed,
                     stay_windows=active_ready.stay_windows,
                     unpaired=active_ready.unpaired,
+                    hold_loss=active_ready.hold_loss,
+                    teacher_loss=active_ready.teacher_loss,
+                    teacher_ok=active_ready.teacher_ok,
+                    tau_floor=active_ready.tau_floor,
                 )
                 active_state = cinfo["state"]
                 active_h = cinfo["actor_h"]
@@ -1171,6 +1235,7 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
                         fail=cinfo["fail_rate"],
                         roll_act_rms=cinfo["act_rms"],
                         roll_act_sat=cinfo["act_sat"],
+                        tgate=cinfo["teacher_gate_frac"],
                         is_mech=1.0 if chunk.is_mech else 0.0,
                     )
                 )
@@ -1240,6 +1305,9 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
                         fail_penalty=a.fail_penalty,
                         gamma=a.gamma,
                         absorbing_fail=True,
+                        reward_mode=a.reward_mode,
+                        adv_gate_teacher=bool(a.adv_gate_teacher),
+                        split_std=bool(a.split_std),
                     )
                     gae_stats = compute_gae_for_chunk(
                         chunk,
@@ -1257,6 +1325,8 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
                             h5_loss=cinfo["mean_h5_loss"],
                             fail=cinfo["fail_rate"],
                             roll_act_rms=cinfo["act_rms"],
+                            tgate=cinfo["teacher_gate_frac"],
+                            uscale=cinfo["unit_scale_med"],
                             is_mech=1.0 if chunk.is_mech else 0.0,
                             **gae_stats,
                         )
@@ -1283,6 +1353,9 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
                             fail_penalty=a.fail_penalty,
                             gamma=a.gamma,
                             absorbing_fail=True,
+                            reward_mode=a.reward_mode,
+                            adv_gate_teacher=bool(a.adv_gate_teacher),
+                            split_std=bool(a.split_std),
                             rng_seed=ready.seed + gi * 10007,
                         )
                         group_chunks.append(ch_g)
@@ -1328,10 +1401,8 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
                                 return_aux=False,
                             )
                             b_p, t_p, nmv_p = mean_p.shape
-                            ls_p = (
-                                log_std.detach().view(1, 1, -1).expand(b_p, t_p, nmv_p)
-                                if log_std.ndim == 1
-                                else log_std.detach().view(1, 1, 1).expand(b_p, t_p, nmv_p)
+                            ls_p = _expand_log_std(
+                                log_std.detach(), mb_d.get("told_mask"), b_p, t_p, nmv_p, split_std=bool(a.split_std)
                             )
                             if mb_d.get("act_eps") is not None:
                                 std_p = ls_p.exp().clamp(0.02, 0.75)
@@ -1382,6 +1453,8 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
                             dual_clip_c=a.dual_clip_c,
                             ent_coef=a.ent_coef,
                             kl_coef=a.kl_coef,
+                            kl_told_only=bool(a.kl_told_only),
+                            split_std=bool(a.split_std),
                             dagger_aux=a.dagger_aux,
                             smooth_act=a.smooth_act,
                             huber_beta=a.huber_beta,

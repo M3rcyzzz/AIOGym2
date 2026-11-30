@@ -661,3 +661,103 @@ def test_truncation_free_act_eps_ref_parallel_and_dual_clip():
     assert abs(st_dc["loss_pg"] - 6.0) < 1e-4
     assert st_dc["grad_norm"] < 1e-5
 
+
+def test_stage13_adv_gate_teacher_and_hold_norm_and_kl_told_only():
+    from aio.nodiff_env import compute_hold_and_teacher_baseline, slice_deterministic_subwindows, squashed_gaussian_log_prob_per_mv
+    from aio.nodiff_train import compute_gae_for_chunk, rl_update_step
+
+    torch.manual_seed(77)
+    net = SQ.SeqAIO("d64,l2,h4,m8,g2,q,u,f1,r2", w=16)
+    opt = torch.optim.AdamW(net.parameters(), lr=1e-3)
+
+    # 1. Precomputed Hold+Teacher baseline & Advantage-Gated DAgger
+    fac = NoDiffEnvFactory(
+        size_weights=((12, 5, 1.0),),
+        batch_by_size={(12, 5): 4},
+        mixture="stage13_h5",
+        mech_prob=0.0,
+        unpaired_prob=0.0,
+        faults_prob=0.0,
+        stay_min=1,
+        stay_max=1,
+        teacher_mode="static",
+        teacher_horizon=32,
+        precompute_baselines=True,
+        precompute_teacher_baseline=True,
+        baseline_steps=24,
+        base_seed=43_100_000,
+    )
+    ready = fac.build_one(force_mech=False)
+    assert ready.hold_loss is not None and ready.hold_loss.shape == (4,)
+    assert ready.teacher_loss is not None and ready.teacher_ok is not None
+    assert ready.tau_floor is not None and ready.tau_floor >= 1.0
+
+    # Force episode 0..1 to be bad teacher (teacher_ok=False) and 2..3 good teacher -> verify exact gating!
+    ready.teacher_ok = torch.tensor([False, False, True, True], dtype=torch.bool)
+    ready.teacher_loss = torch.tensor([999.0, 999.0, 0.0, 0.0], dtype=torch.float32)
+    ch, cinfo = collect_rollout_chunk(
+        net,
+        ready,
+        device=torch.device("cpu"),
+        rollout_steps=24,
+        snap_stride=8,
+        teacher_mix=0.0,
+        reward_mode="hold_norm",
+        adv_gate_teacher=True,
+        collect_priv=True,
+    )
+    assert ch.teacher_gate is not None and ch.unit_scale is not None
+    assert ch.teacher_gate.tolist() == [0.0, 0.0, 1.0, 1.0]
+    assert abs(cinfo["teacher_gate_frac"] - 0.5) < 1e-6
+    assert ch.belief_g is not None and ch.belief_g.shape[-1] == 5
+
+    # Verify all-gated-out minibatch gives EXACT zero DAgger loss & zero grad!
+    buf = SequenceReplayBuffer(max_chunks_per_size=2)
+    ch_zero = ch
+    ch_zero.teacher_gate = torch.zeros(4, dtype=torch.float32)
+    buf.add(ch_zero)
+    mb_z = buf.sample_subwindow(ahead=8, win_len=16, batch_size=4, device=torch.device("cpu"))
+    st_z = dagger_update_step(net, opt, mb_z, rel_probe=None, rel_id_coef=0.0, grad_ckpt=False)
+    assert st_z["loss_act"] == 0.0 and st_z["grad_norm"] == 0.0
+
+    # 2. Verify --kl-told-only gives EXACT zero KL loss on blind episodes + --split-std works cleanly!
+    log_std = torch.nn.Parameter(torch.tensor([math.log(0.16), math.log(0.10)], dtype=torch.float32))
+    std_opt = torch.optim.Adam([log_std], lr=3e-4)
+    critic = BeliefPrivCritic(d=64, layers=1, nheads=4)
+    ready_blind = fac.build_one(force_mech=False)
+    ready_blind.unpaired = torch.ones(4, dtype=torch.bool)
+    ch_b, ci_b = collect_rollout_chunk(
+        net,
+        ready_blind,
+        device=torch.device("cpu"),
+        rollout_steps=24,
+        snap_stride=8,
+        stochastic=True,
+        log_std=log_std,
+        collect_priv=True,
+        need_teacher=False,
+        need_rel_labels=False,
+        reward_mode="hold_norm",
+        split_std=True,
+    )
+    rs = RunningScale(init_scale=10.0)
+    compute_gae_for_chunk(ch_b, ci_b["bootstrap_feats"], critic, device=torch.device("cpu"), ret_scale=rs)
+    mb_b = slice_deterministic_subwindows([ch_b], ahead=8, win_len=16, batch_size=4)[0]
+    # Give a HUGE ref_mean mismatch on blind episodes -> with kl_told_only=True, loss_kl MUST stay 0.0!
+    mb_b["ref_mean"] = torch.full_like(mb_b["act_raw"], 5.0)
+    st_kl = rl_update_step(
+        net,
+        log_std,
+        opt,
+        std_opt,
+        mb_b,
+        kl_coef=1.0,
+        kl_told_only=True,
+        split_std=True,
+        rel_id_coef=0.0,
+        grad_ckpt=False,
+    )
+    assert st_kl["loss_kl"] == 0.0
+    assert "std_blind" in st_kl and abs(st_kl["std"] - 0.16) < 0.02 and abs(st_kl["std_blind"] - 0.10) < 0.02
+
+

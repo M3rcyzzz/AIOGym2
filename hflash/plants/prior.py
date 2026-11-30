@@ -129,6 +129,17 @@ MIXTURES: dict[str, dict[str, float]] = {
         "periodic_disturbance": 0.06,
         "multi_fault_stress": 0.06,
     },
+    "stage13_h5": {
+        "standard_v2": 0.34,
+        "multi_fault_stress": 0.14,
+        "step_load_shock": 0.14,
+        "long_delay_rhp": 0.12,
+        "boundary_park": 0.08,
+        "strong_nonlinear": 0.06,
+        "grade_transition": 0.05,
+        "periodic_disturbance": 0.04,
+        "turndown": 0.03,
+    },
 }
 
 VAL_SLICES_V2: dict[str, dict[str, Any]] = {

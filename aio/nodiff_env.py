@@ -81,7 +81,7 @@ _DRIFT_NONLINEAR_FIDS: frozenset[int] = frozenset(
 # Belief summary feature widths for BeliefPrivCritic V(s_t, b_t)
 BELIEF_CV: int = 4
 BELIEF_MV: int = 4
-BELIEF_G: int = 4
+BELIEF_G: int = 5
 
 
 def sanitize_train_seed(raw_seed: int) -> int:
@@ -353,6 +353,7 @@ def extract_belief_features(
     cv_mask: torch.Tensor,
     mv_mask: torch.Tensor,
     unpaired: torch.Tensor,
+    unit_scale: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Extract actor DeltaNet belief & epistemic-uncertainty summaries `(belief_cv, belief_mv, belief_g)`.
 
@@ -363,7 +364,7 @@ def extract_belief_features(
     Returns:
       - `belief_cv`: `(B, ncv, BELIEF_CV=4)`
       - `belief_mv`: `(B, nmv, BELIEF_MV=4)`
-      - `belief_g`:  `(B, BELIEF_G=4)`
+      - `belief_g`:  `(B, BELIEF_G=5)` (includes `log1p(unit_scale)` for per-unit Hold-normalized RL)
     """
     b, ncv = cv_mask.shape
     nmv = mv_mask.shape[1]
@@ -371,12 +372,17 @@ def extract_belief_features(
     cm = cv_mask.float()
     mm = mv_mask.float()
     unp = unpaired.float().to(dev)
+    log_scale = (
+        torch.log1p(unit_scale.float().to(dev).clamp_min(0.0))
+        if unit_scale is not None
+        else torch.zeros_like(unp)
+    )
 
     if rel_feat is None:
         return (
             torch.zeros(b, ncv, BELIEF_CV, dtype=torch.float32, device=dev),
             torch.zeros(b, nmv, BELIEF_MV, dtype=torch.float32, device=dev),
-            torch.stack((unp, torch.ones_like(unp), torch.zeros_like(unp), torch.zeros_like(unp)), dim=-1),
+            torch.stack((unp, torch.ones_like(unp), torch.zeros_like(unp), torch.zeros_like(unp), log_scale), dim=-1),
         )
 
     rf = rel_feat.float()
@@ -411,11 +417,11 @@ def extract_belief_features(
     mv_unp = unp[:, None].expand(b, nmv)
     belief_mv = torch.stack((kvar_log, mv_gain_mean, mv_gain_max, mv_low_exc * (0.5 + 0.5 * mv_unp)), dim=-1) * mm[..., None]
 
-    # Global belief summary (4)
+    # Global belief summary (5)
     frac_unprobed = mv_low_exc.sum(dim=1) / n_mv_act[:, 0]
     mean_kvar = kvar_log.sum(dim=1) / n_mv_act[:, 0]
     mean_gain = gain_mag.sum(dim=(1, 2)) / (n_cv_act[:, 0] * n_mv_act[:, 0])
-    belief_g = torch.stack((unp, frac_unprobed, mean_kvar, mean_gain), dim=-1)
+    belief_g = torch.stack((unp, frac_unprobed, mean_kvar, mean_gain, log_scale), dim=-1)
 
     return belief_cv, belief_mv, belief_g
 
@@ -493,6 +499,62 @@ class BeliefPrivCritic(nn.Module):
 # ==============================================================================
 # 4. Unified Black-Box Environment Factory & Async Prefetcher
 # ==============================================================================
+@torch.no_grad()
+def compute_hold_and_teacher_baseline(
+    batch: ProcessBatch,
+    teacher: Optional[PublicMPCTeacher],
+    steps: int = 256,
+    *,
+    compute_teacher: bool = True,
+) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], float]:
+    """Compute per-unit `Hold` (a=0) and optional `PublicMPCTeacher` baseline mean losses under `torch.no_grad()`.
+
+    Uses exact `AIOGym-Bench H5` absorbing-fail accounting (`L_FAIL=500.0` once failed/tripped) and
+    `tau_floor = max(0.1 * median(hold_loss), 1.0)`. Resets `teacher` cleanly afterwards.
+    """
+    n_steps = max(1, min(int(steps), HORIZON))
+    B = batch.n
+    dev = batch.device
+    dt = batch.dtype
+
+    # 1. Pure-simulator 0-action Hold pass (zero NN calls)
+    st_h = hflash.reset(batch)
+    z_act = torch.zeros(B, batch.nmv, dtype=dt, device=dev)
+    h_sum = torch.zeros(B, dtype=torch.float32, device=dev)
+    h_dead = torch.zeros(B, dtype=torch.bool, device=dev)
+    for k in range(n_steps):
+        st_h, out_h = hflash.step(batch, st_h, z_act, k)
+        h_dead = h_dead | (out_h.fail | out_h.trip)
+        l_k = out_h.loss.float().nan_to_num(500.0, 500.0, 500.0)
+        h_sum = h_sum + torch.where(h_dead, torch.full_like(l_k, 500.0), l_k)
+    hold_loss = (h_sum / float(n_steps)).cpu()
+    tau_floor = max(0.1 * float(hold_loss.median().item()), 1.0)
+
+    if not compute_teacher or teacher is None:
+        return hold_loss, None, None, float(tau_floor)
+
+    # 2. 100% public-instrument MPC teacher pass (strictly zero peeking)
+    st_t = hflash.reset(batch)
+    teacher.reset(batch)
+    t_sum = torch.zeros(B, dtype=torch.float32, device=dev)
+    t_dead = torch.zeros(B, dtype=torch.bool, device=dev)
+    for k in range(n_steps):
+        obs_t = hflash.observe(batch, st_t, k, units="normalized", unpaired=False)
+        a_t = teacher.act(obs_t, batch=batch, state=st_t, k=k).to(device=dev, dtype=dt)
+        st_t, out_t = hflash.step(batch, st_t, a_t, k)
+        t_dead = t_dead | (out_t.fail | out_t.trip)
+        l_k = out_t.loss.float().nan_to_num(500.0, 500.0, 500.0)
+        t_sum = t_sum + torch.where(t_dead, torch.full_like(l_k, 500.0), l_k)
+    teacher.reset(batch)
+    teacher_loss = (t_sum / float(n_steps)).cpu()
+    teacher_fail = t_dead.cpu()
+    teacher_ok = (~teacher_fail) & (
+        (teacher_loss <= 0.92 * hold_loss)
+        | ((hold_loss <= 2.0) & (teacher_loss <= hold_loss + 0.5))
+    )
+    return hold_loss, teacher_loss, teacher_ok, float(tau_floor)
+
+
 @dataclass
 class ReadyBatch:
     """CPU-prepared black-box `ProcessBatch` + commissioned `PublicMPCTeacher` ready for rollout."""
@@ -504,6 +566,10 @@ class ReadyBatch:
     seed: int
     stay_windows: int
     unpaired: torch.Tensor  # (B,) bool on CPU
+    hold_loss: Optional[torch.Tensor] = None      # (B,) float32 on CPU
+    teacher_loss: Optional[torch.Tensor] = None   # (B,) float32 on CPU
+    teacher_ok: Optional[torch.Tensor] = None     # (B,) bool on CPU
+    tau_floor: Optional[float] = None
 
 
 def parse_size_weights(spec: str) -> tuple[tuple[int, int, float], ...]:
@@ -552,6 +618,9 @@ class NoDiffEnvFactory:
         teacher_move_suppression: float = 1.05,
         teacher_relin_every: int = 10,
         teacher_relin_delay: int = 4,
+        precompute_baselines: bool = False,
+        precompute_teacher_baseline: bool = True,
+        baseline_steps: int = 256,
         base_seed: int = 10_000_000,
     ) -> None:
         self.size_weights = tuple(size_weights)
@@ -571,6 +640,9 @@ class NoDiffEnvFactory:
         self.teacher_move_suppression = float(teacher_move_suppression)
         self.teacher_relin_every = int(teacher_relin_every)
         self.teacher_relin_delay = int(teacher_relin_delay)
+        self.precompute_baselines = bool(precompute_baselines)
+        self.precompute_teacher_baseline = bool(precompute_teacher_baseline)
+        self.baseline_steps = max(16, int(baseline_steps))
         self._counter = int(base_seed)
         self._lock = threading.Lock()
         assert_zero_leakage(check_imports=True)
@@ -597,6 +669,9 @@ class NoDiffEnvFactory:
             teacher_move_suppression=self.teacher_move_suppression,
             teacher_relin_every=self.teacher_relin_every,
             teacher_relin_delay=self.teacher_relin_delay,
+            precompute_baselines=self.precompute_baselines,
+            precompute_teacher_baseline=self.precompute_teacher_baseline,
+            baseline_steps=self.baseline_steps,
         )
 
     @staticmethod
@@ -706,6 +781,17 @@ class NoDiffEnvFactory:
                 relinearize_every=int(cfg["teacher_relin_every"]),
                 relin_delay=int(cfg.get("teacher_relin_delay", 4)),
             )
+        hold_loss: Optional[torch.Tensor] = None
+        teacher_loss: Optional[torch.Tensor] = None
+        teacher_ok: Optional[torch.Tensor] = None
+        tau_floor: Optional[float] = None
+        if bool(cfg.get("precompute_baselines", False)):
+            hold_loss, teacher_loss, teacher_ok, tau_floor = compute_hold_and_teacher_baseline(
+                batch,
+                teacher,
+                steps=int(cfg.get("baseline_steps", 256)),
+                compute_teacher=bool(cfg.get("precompute_teacher_baseline", True)) and (teacher is not None),
+            )
         return ReadyBatch(
             batch=batch,
             teacher=teacher,
@@ -714,6 +800,10 @@ class NoDiffEnvFactory:
             seed=seed,
             stay_windows=stay,
             unpaired=unpaired,
+            hold_loss=hold_loss,
+            teacher_loss=teacher_loss,
+            teacher_ok=teacher_ok,
+            tau_floor=tau_floor,
         )
 
     @torch.no_grad()
@@ -839,6 +929,8 @@ class TrajectoryChunk:
     belief_g: Optional[torch.Tensor] = None        # (B, L, BELIEF_G) float16
     advantages: Optional[torch.Tensor] = None      # (B, L) float32 (GAE or GRPO group-normalized)
     returns: Optional[torch.Tensor] = None         # (B, L) float32 (value targets)
+    teacher_gate: Optional[torch.Tensor] = None    # (B,) float32 Advantage-Gated DAgger mask (1=imitate, 0=skip)
+    unit_scale: Optional[torch.Tensor] = None      # (B,) float32 per-unit Hold normalization scale
 
     @property
     def batch_size(self) -> int:
@@ -902,6 +994,7 @@ class SequenceReplayBuffer:
         told_l, mv_m_l, rows_m_l, link_l = [], [], [], []
         valid_l, rew_l, done_l, sw_l = [], [], [], []
         rel_true_l, ref_m_l, adv_l, ret_l = [], [], [], []
+        tgate_l, uscale_l = [], []
         p_cv_l, p_mv_l, p_ed_l, p_g_l = [], [], [], []
         b_cv_l, b_mv_l, b_g_l = [], [], []
         is_mech_l = []
@@ -964,6 +1057,10 @@ class SequenceReplayBuffer:
                 adv_l.append(ch.advantages[ei, ta:t1])
             if ch.returns is not None:
                 ret_l.append(ch.returns[ei, ta:t1])
+            if ch.teacher_gate is not None:
+                tgate_l.append(ch.teacher_gate[ei])
+            if ch.unit_scale is not None:
+                uscale_l.append(ch.unit_scale[ei])
             if ch.priv_cv is not None:
                 p_cv_l.append(ch.priv_cv[ei, ta:t1])
                 p_mv_l.append(ch.priv_mv[ei, ta:t1])
@@ -1007,6 +1104,8 @@ class SequenceReplayBuffer:
             ref_mean=_mv(ref_m_l, fp32=True) if len(ref_m_l) == n_pick else None,
             advantages=_mv(adv_l, fp32=True) if len(adv_l) == n_pick else None,
             returns=_mv(ret_l, fp32=True) if len(ret_l) == n_pick else None,
+            teacher_gate=_mv(tgate_l, fp32=True) if len(tgate_l) == n_pick else None,
+            unit_scale=_mv(uscale_l, fp32=True) if len(uscale_l) == n_pick else None,
             priv_cv=_mv(p_cv_l, fp32=True) if len(p_cv_l) == n_pick else None,
             priv_mv=_mv(p_mv_l, fp32=True) if len(p_mv_l) == n_pick else None,
             priv_edge=_mv(p_ed_l, fp32=True) if len(p_ed_l) == n_pick else None,
@@ -1070,6 +1169,7 @@ def slice_deterministic_subwindows(
         told_l, mv_m_l, rows_m_l, link_l = [], [], [], []
         valid_l, rew_l, done_l, sw_l = [], [], [], []
         rel_true_l, ref_m_l, adv_l, ret_l = [], [], [], []
+        tgate_l, uscale_l = [], []
         p_cv_l, p_mv_l, p_ed_l, p_g_l = [], [], [], []
         b_cv_l, b_mv_l, b_g_l = [], [], []
         is_mech_l = []
@@ -1112,6 +1212,10 @@ def slice_deterministic_subwindows(
                 adv_l.append(ch.advantages[ei, ta:t1])
             if ch.returns is not None:
                 ret_l.append(ch.returns[ei, ta:t1])
+            if ch.teacher_gate is not None:
+                tgate_l.append(ch.teacher_gate[ei])
+            if ch.unit_scale is not None:
+                uscale_l.append(ch.unit_scale[ei])
             if ch.priv_cv is not None:
                 p_cv_l.append(ch.priv_cv[ei, ta:t1])
                 p_mv_l.append(ch.priv_mv[ei, ta:t1])
@@ -1152,6 +1256,8 @@ def slice_deterministic_subwindows(
                 ref_mean=_stk(ref_m_l, fp32=True) if len(ref_m_l) == n_pick else None,
                 advantages=_stk(adv_l, fp32=True) if len(adv_l) == n_pick else None,
                 returns=_stk(ret_l, fp32=True) if len(ret_l) == n_pick else None,
+                teacher_gate=_stk(tgate_l, fp32=True) if len(tgate_l) == n_pick else None,
+                unit_scale=_stk(uscale_l, fp32=True) if len(uscale_l) == n_pick else None,
                 priv_cv=_stk(p_cv_l, fp32=True) if len(p_cv_l) == n_pick else None,
                 priv_mv=_stk(p_mv_l, fp32=True) if len(p_mv_l) == n_pick else None,
                 priv_edge=_stk(p_ed_l, fp32=True) if len(p_ed_l) == n_pick else None,
@@ -1238,6 +1344,9 @@ def collect_rollout_chunk(
     fail_penalty: float = 0.0,
     gamma: float = 0.995,
     absorbing_fail: bool = True,
+    reward_mode: str = "raw",
+    adv_gate_teacher: bool = False,
+    split_std: bool = False,
     rng_seed: Optional[int] = None,
     state_in: Optional[SimState] = None,
     actor_h_in: Optional[torch.Tensor] = None,
@@ -1281,9 +1390,26 @@ def collect_rollout_chunk(
     unpaired_dev = ready.unpaired.to(device=device, dtype=torch.bool)
     told_cpu = ~ready.unpaired.bool().cpu()
 
-    # Decide which episodes are teacher-driven for this chunk (STRICTLY told episodes only!)
+    # Per-unit Hold normalization scale (`AIOGym-Bench H5` aligned: every unit contributes equally)
+    if reward_mode == "hold_norm":
+        if ready.hold_loss is not None:
+            hold_l_cpu = ready.hold_loss.detach().float().cpu()
+            tau_f = float(ready.tau_floor if ready.tau_floor is not None else max(0.1 * float(hold_l_cpu.median().item()), 1.0))
+        else:
+            hold_l_cpu, _, _, tau_f = compute_hold_and_teacher_baseline(
+                batch, None, steps=min(L, HORIZON), compute_teacher=False
+            )
+        unit_scale_cpu = hold_l_cpu.clamp_min(tau_f)
+    else:
+        hold_l_cpu = ready.hold_loss.detach().float().cpu() if ready.hold_loss is not None else None
+        unit_scale_cpu = torch.ones(B, dtype=torch.float32)
+    unit_scale_dev = unit_scale_cpu.to(device=device, dtype=torch.float32)
+
+    # Decide which episodes are teacher-driven for this chunk (STRICTLY told episodes, and only valid teachers when gated!)
     if need_teacher and teacher is not None and teacher_mix > 0.0 and not stochastic:
         teacher_driven_cpu = told_cpu & (torch.rand(B, generator=g_cpu) < float(teacher_mix))
+        if adv_gate_teacher and ready.teacher_ok is not None:
+            teacher_driven_cpu = teacher_driven_cpu & ready.teacher_ok.bool().cpu()
     else:
         teacher_driven_cpu = torch.zeros(B, dtype=torch.bool)
     teacher_driven_dev = teacher_driven_cpu.to(device=device)
@@ -1340,7 +1466,10 @@ def collect_rollout_chunk(
 
     if log_std is not None:
         log_std_dev = log_std.detach().to(device=device, dtype=torch.float32)
-        if log_std_dev.ndim == 0:
+        if split_std and log_std_dev.ndim == 1 and log_std_dev.numel() == 2:
+            ls_ep = torch.where(unpaired_dev, log_std_dev[1], log_std_dev[0])
+            log_std_dev = ls_ep[:, None].expand(B, t_nmv)
+        elif log_std_dev.ndim == 0 or (log_std_dev.ndim == 1 and log_std_dev.numel() == 1):
             log_std_dev = log_std_dev.view(1, 1).expand(B, t_nmv)
         elif log_std_dev.ndim == 1:
             log_std_dev = log_std_dev[None, :t_nmv].expand(B, t_nmv)
@@ -1349,6 +1478,8 @@ def collect_rollout_chunk(
 
     loss_sum = 0.0
     loss_cnt = 0
+    ep_loss_sum = torch.zeros(B, dtype=torch.float32, device=device)
+    ep_loss_cnt = torch.zeros(B, dtype=torch.float32, device=device)
     sat_cnt = 0.0
     act_sq_sum = 0.0
     act_elem_cnt = 0.0
@@ -1419,6 +1550,7 @@ def collect_rollout_chunk(
                 p_cm.to(device),
                 p_mm.to(device),
                 unpaired_dev,
+                unit_scale=unit_scale_dev if reward_mode == "hold_norm" else None,
             )
             priv_cv_buf[:, t].copy_(p_cv.to(dtype=torch.float16, device="cpu"))
             priv_mv_buf[:, t].copy_(p_mv.to(dtype=torch.float16, device="cpu"))
@@ -1463,10 +1595,19 @@ def collect_rollout_chunk(
 
         act_exec_buf[:, t].copy_(a_exec_can.cpu())
 
-        # Compute bounded anti-timidity / persistent-offset step weight for DAgger (NO bang-bang big-move amplifier!)
-        cv_err_t = (obs_raw["cv_value"].float() - obs_raw["cv_target"].float()) / obs_raw["cv_band"].float().clamp_min(1e-6)
-        cv_trk_m = (obs_raw["cv_is_tracked"].float() * obs_raw["cv_mask"].float() * obs_raw["cv_known"].float()).to(device)
-        max_err = (cv_err_t.to(device).abs() * cv_trk_m).amax(dim=-1)
+        # Compute bounded anti-timidity / persistent-offset step weight for DAgger covering BOTH
+        # tracked CV errors AND zone CV violations + approaching-limit warnings (fixes pure-zone drift!).
+        cv_band = obs_raw["cv_band"].float().clamp_min(1e-6)
+        cv_val = obs_raw["cv_value"].float()
+        cv_mk = (obs_raw["cv_mask"].float() * obs_raw["cv_known"].float()).to(device)
+        trk_err = ((cv_val - obs_raw["cv_target"].float()).abs() / cv_band).to(device) * obs_raw["cv_is_tracked"].float().to(device) * cv_mk
+        zon_lo_v = F.relu((obs_raw["cv_lo"].float() - cv_val) / cv_band)
+        zon_hi_v = F.relu((cv_val - obs_raw["cv_hi"].float()) / cv_band)
+        zon_viol = (zon_lo_v + zon_hi_v).to(device) * obs_raw["cv_is_zone"].float().to(device) * cv_mk
+        zon_margin = F.relu(
+            0.5 - torch.minimum((cv_val - obs_raw["cv_lo"].float()) / cv_band, (obs_raw["cv_hi"].float() - cv_val) / cv_band)
+        ).to(device) * obs_raw["cv_is_zone"].float().to(device) * cv_mk
+        max_err = torch.maximum(trk_err, 2.0 * zon_viol + zon_margin).amax(dim=-1)
         persist_cnt = torch.where(max_err >= float(persist_thresh), persist_cnt + 1, torch.zeros_like(persist_cnt))
         is_persist = (persist_cnt >= int(persist_steps)).float()
         sw = (1.0 + float(shock_w) * max_err.clamp(0.0, 8.0) / 4.0 + float(persist_w) * is_persist).clamp(0.1, 2.5)
@@ -1495,12 +1636,24 @@ def collect_rollout_chunk(
         # strictly worse than fighting through any hard surviving nonlinear episode (zero suicide hack).
         raw_loss = out.loss.float().to(device=device).nan_to_num(500.0, 500.0, 500.0)
         newly_failed = step_fail & was_valid
-        if absorbing_fail and float(gamma) > 0.0:
-            trip_base = torch.maximum(raw_loss, torch.full_like(raw_loss, 500.0))
-            trip_extra = trip_base * (float(gamma) / max(1e-4, 1.0 - float(gamma)))
+        if reward_mode == "hold_norm":
+            scaled_loss = raw_loss / unit_scale_dev
+            if absorbing_fail and float(gamma) > 0.0:
+                trip_base = torch.maximum(
+                    torch.maximum(raw_loss, torch.full_like(raw_loss, 500.0)) / unit_scale_dev,
+                    torch.full_like(raw_loss, 25.0),
+                )
+                trip_extra = trip_base * (float(gamma) / max(1e-4, 1.0 - float(gamma)))
+            else:
+                trip_extra = torch.zeros_like(raw_loss)
+            r_t = -scaled_loss - newly_failed.float() * (trip_extra + float(fail_penalty) / unit_scale_dev)
         else:
-            trip_extra = torch.zeros_like(raw_loss)
-        r_t = -raw_loss - newly_failed.float() * (trip_extra + float(fail_penalty))
+            if absorbing_fail and float(gamma) > 0.0:
+                trip_base = torch.maximum(raw_loss, torch.full_like(raw_loss, 500.0))
+                trip_extra = trip_base * (float(gamma) / max(1e-4, 1.0 - float(gamma)))
+            else:
+                trip_extra = torch.zeros_like(raw_loss)
+            r_t = -raw_loss - newly_failed.float() * (trip_extra + float(fail_penalty))
         rew_buf[:, t].copy_(torch.where(was_valid, r_t, torch.zeros_like(r_t)).cpu())
         # Record TRUE termination only (failed/tripped); surviving episodes bootstrap V(s_L, b_L) cleanly in GAE
         done_buf[:, t].copy_(step_fail.cpu())
@@ -1508,6 +1661,9 @@ def collect_rollout_chunk(
         if bool(was_valid.any()):
             loss_sum += float(raw_loss[was_valid].mean().item())
             loss_cnt += 1
+        wv_f = was_valid.float()
+        ep_loss_sum = ep_loss_sum + torch.where(was_valid, raw_loss, torch.full_like(raw_loss, 500.0))
+        ep_loss_cnt = ep_loss_cnt + 1.0
         ever_failed = ever_failed | step_fail
         trip_any = trip_any | step_fail
 
@@ -1541,6 +1697,7 @@ def collect_rollout_chunk(
             p_cm.to(device),
             p_mm.to(device),
             unpaired_dev,
+            unit_scale=unit_scale_dev if reward_mode == "hold_norm" else None,
         )
         bootstrap_feats = dict(
             priv_cv=p_cv.cpu(),
@@ -1555,6 +1712,25 @@ def collect_rollout_chunk(
 
     if was_train:
         net.train()
+
+    # Advantage-Gated Self-Improving DAgger mask: NEVER imitate a weak/divergent teacher or one
+    # that performs worse than our student, and boost poor/blowup episodes so -100 tails collapse fast!
+    stu_loss_cpu = (ep_loss_sum / ep_loss_cnt.clamp_min(1.0)).cpu()
+    if adv_gate_teacher and ready.teacher_ok is not None and ready.teacher_loss is not None:
+        t_ok = ready.teacher_ok.bool().cpu()
+        t_loss = ready.teacher_loss.float().cpu()
+        adv_ok = t_ok & (teacher_driven_cpu | (t_loss <= 1.05 * stu_loss_cpu + 0.1))
+        teacher_gate_cpu = adv_ok.float()
+        if hold_l_cpu is not None:
+            hl_safe = hold_l_cpu.clamp_min(0.25)
+            ep_boost = torch.where(
+                stu_loss_cpu > 0.75 * hl_safe,
+                torch.full_like(stu_loss_cpu, 2.0),
+                torch.where(stu_loss_cpu > 0.35 * hl_safe, torch.full_like(stu_loss_cpu, 1.4), torch.ones_like(stu_loss_cpu)),
+            )
+            shock_w_buf = (shock_w_buf * ep_boost[:, None]).clamp(0.1, 4.0)
+    else:
+        teacher_gate_cpu = torch.ones(B, dtype=torch.float32)
 
     chunk = TrajectoryChunk(
         dims=ready.dims,
@@ -1586,7 +1762,10 @@ def collect_rollout_chunk(
         belief_cv=bel_cv_buf,
         belief_mv=bel_mv_buf,
         belief_g=bel_g_buf,
+        teacher_gate=teacher_gate_cpu,
+        unit_scale=unit_scale_cpu,
     )
+    told_gate_den = max(1.0, float(told_cpu.float().sum().item()))
     info = dict(
         state=st,
         batch=batch,
@@ -1601,6 +1780,8 @@ def collect_rollout_chunk(
         fail_rate=float(trip_any.float().mean().item()),
         act_rms=math.sqrt(act_sq_sum / max(1.0, act_elem_cnt)),
         act_sat=sat_cnt / max(1.0, act_elem_cnt),
+        teacher_gate_frac=float((teacher_gate_cpu * told_cpu.float()).sum().item() / told_gate_den),
+        unit_scale_med=float(unit_scale_cpu.median().item()),
         env_steps=B * L,
     )
     return chunk, info
