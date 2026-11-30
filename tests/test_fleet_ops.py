@@ -447,6 +447,122 @@ def test_diloco_hub_warmup_lr_does_not_poison_ema_norm(tmp_path):
         srv.shutdown()
 
 
+def test_diloco_wire_compression_multi_lag_int8_delta_and_periodic_full_refresh(tmp_path):
+    """Verify zlib wire compression, INT8 outer-delta broadcast for lag=0/1/2, periodic full refresh even when lag
+    skips landing on the exact multiple, and 100% backward compatibility with legacy raw clients."""
+    import zlib
+    from aio import train as T
+
+    torch.manual_seed(11)
+    actor_mod = torch.nn.Sequential(torch.nn.Linear(16, 16), torch.nn.Linear(16, 8))
+    dummy_net = type('Net', (), {'actor': actor_mod, 'modules': lambda self: [actor_mod]})()
+    critic_mod = torch.nn.Linear(8, 1)
+
+    hub = dh.DiLoCoHub(
+        actor_mod.state_dict(), critic_sd=critic_mod.state_dict(), out_dir=tmp_path / 'wire_hub',
+        outer_lr=0.5, outer_mom=0.5, base_lr=1e-4,
+        min_quorum=1, target_quorum=1, grace_s=0.02, max_staleness=4, norm_warmup=10,
+        full_sync_every=3,
+    )
+    srv = dh.DiLoCoServer(hub, host='127.0.0.1', port=0).start()
+    try:
+        # 1. GET /weights negotiates deflate compression + capabilities
+        req_w = urllib.request.Request(f'{srv.url}/weights', headers={'Accept-Encoding': 'deflate'}, method='GET')
+        with urllib.request.urlopen(req_w, timeout=10) as resp:
+            assert resp.headers.get('Content-Encoding') == 'deflate'
+            assert 'deflate' in resp.headers.get('X-Diloco-Capabilities', '')
+            assert 'delta' in resp.headers.get('X-Diloco-Capabilities', '')
+            w_reply = dh.safe_torch_load(io.BytesIO(zlib.decompress(resp.read())), map_location='cpu')
+            assert 'actor' in w_reply and w_reply['round'] == 0
+
+        # 2. Live DiLoCoClient pulls weights -> discovers capabilities -> sends deflate + delta requests
+        client = T.DiLoCoClient(srv.url, H=2, worker='colab', compress='int8', timeout=10.)
+        pull_res = client.pull_weights(dummy_net, critic=critic_mod)
+        assert pull_res['pulled'] is True and 'deflate' in client._hub_caps and 'delta' in client._hub_caps
+
+        # Round 0 -> 1 (lag=0): Hub serves compressed INT8 actor_delta (NOT full actor!)
+        with torch.no_grad():
+            for p in dummy_net.actor.parameters():
+                p.add_(0.02)
+        client.record(2, 1000)
+        res1 = client.maybe_sync(dummy_net, critic_mod)
+        assert res1['accepted'] is True and res1['round'] == 1
+        for k, v in hub.actor.items():
+            assert torch.allclose(dummy_net.actor.state_dict()[k], v, atol=5e-3)
+
+        # Legacy raw worker (baolong, no Accept-Encoding / X-Diloco-Delta) steps Hub 1 -> 2 and receives raw full BF16!
+        legacy_req = {
+            'worker': 'baolong', 'round': 1, 'steps': 2, 'env_steps': 500, 'compress': 'int8',
+            'actor_delta': {k: dh.pack_int8(torch.full_like(v, 0.03)) for k, v in hub.actor.items() if v.is_floating_point()},
+            'critic': {k: v.clone() for k, v in critic_mod.state_dict().items()},
+            'rel_probe': None, 'norm': 1.0,
+        }
+        leg_reply = _post_sync(srv.url, legacy_req)
+        assert leg_reply['accepted'] is True and leg_reply['round'] == 2
+        assert 'actor' in leg_reply and 'actor_delta' not in leg_reply
+
+        # Colab is now at round=1 while Hub is at round=2 (lag=1!): Hub steps 2 -> 3, crossing full_sync_every=3 -> full refresh!
+        # First test lag=1 within a non-crossing window by testing direct raw HTTP with X-Diloco-Delta: 1 at round=3 -> 5
+        # Let colab sync now (req_round=1 -> target_round=3 crosses 3, so full sync!)
+        with torch.no_grad():
+            for p in dummy_net.actor.parameters():
+                p.add_(-0.01)
+        client.record(2, 1000)
+        res3 = client.maybe_sync(dummy_net, critic_mod)
+        assert res3['accepted'] is True and res3['round'] == 3
+        for k, v in hub.actor.items():
+            assert torch.allclose(dummy_net.actor.state_dict()[k], v, atol=1e-2)
+
+        # Now Hub is at round 3 (full_sync_every=3, next full boundary is round 6):
+        # Legacy worker steps 3 -> 4, then Colab syncs from req_round=3 -> target_round=5 (lag=1, no boundary crossed -> INT8 delta!)
+        _post_sync(srv.url, dict(legacy_req, round=3))
+        assert hub.round == 4
+
+        # Inspect raw wire response to verify Content-Encoding: deflate AND actor_delta (not full actor) for lag=1!
+        probe_payload = dict(legacy_req, worker='probe', round=3)
+        buf = io.BytesIO()
+        torch.save(probe_payload, buf)
+        comp_req = zlib.compress(buf.getvalue(), 1)
+        http_req = urllib.request.Request(
+            f'{srv.url}/sync', data=comp_req, method='POST',
+            headers={
+                'Content-Type': 'application/octet-stream',
+                'Content-Encoding': 'deflate',
+                'Accept-Encoding': 'deflate',
+                'X-Diloco-Delta': '1',
+            },
+        )
+        with urllib.request.urlopen(http_req, timeout=10) as resp:
+            assert resp.headers.get('Content-Encoding') == 'deflate'
+            dec = dh.safe_torch_load(io.BytesIO(zlib.decompress(resp.read())), map_location='cpu')
+        assert dec['accepted'] is True and dec['round'] == 5
+        assert 'actor_delta' in dec and 'actor' not in dec and dec['actor_delta_base'] == 3
+
+        # And Colab (still at req_round=3, now lag=2!) syncs 3 -> 6 (crosses full_sync_every=3 boundary at 6 -> full sync!)
+        with torch.no_grad():
+            for p in dummy_net.actor.parameters():
+                p.add_(0.015)
+        client.record(2, 1000)
+        res6 = client.maybe_sync(dummy_net, critic_mod)
+        assert res6['accepted'] is True and res6['round'] == 6
+        for k, v in hub.actor.items():
+            assert torch.allclose(dummy_net.actor.state_dict()[k], v, atol=1e-2)
+
+        # Finally verify DiLoCoClient itself reconstructs lag=1 INT8 delta accurately (round 6 -> 8, next boundary is 9)
+        _post_sync(srv.url, dict(legacy_req, round=6))
+        assert hub.round == 7
+        with torch.no_grad():
+            for p in dummy_net.actor.parameters():
+                p.add_(-0.02)
+        client.record(2, 1000)
+        res8 = client.maybe_sync(dummy_net, critic_mod)
+        assert res8['accepted'] is True and res8['round'] == 8
+        for k, v in hub.actor.items():
+            assert torch.allclose(dummy_net.actor.state_dict()[k], v, atol=1e-2)
+    finally:
+        srv.shutdown()
+
+
 # ---------------------------------------------------------------------------
 # 3. monitoring.eval_worker sidecar eval.jsonl + best_eval.json + famexam
 # ---------------------------------------------------------------------------

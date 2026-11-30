@@ -215,3 +215,85 @@ def test_launch_uploads_large_metrics_jsonl_and_last_pt_not_row_snapshots(tmp_pa
     assert 'run/run.json' in uploaded
     assert 'run/row5.pt' not in uploaded
     assert 'run/best.pt' not in uploaded
+
+
+def test_tunnel_job_skips_last_and_eval_by_default_and_allows_opt_in(tmp_path, monkeypatch):
+    monkeypatch.setattr(cj, 'ROOT', tmp_path)
+    d = tmp_path / 'sq-diloco'
+    (d / 'run').mkdir(parents=True)
+    vm_files = {
+        'run/last.pt': [1_580_000_000, 100.0],
+        'run/eval/row25.pt': [262_000_000, 100.0],
+        'run/row10.pt': [1_580_000_000, 100.0],
+        'run/metrics.jsonl': [4096, 100.0],
+        'run/run.json': [512, 100.0],
+    }
+    pulled = []
+    monkeypatch.setattr(cj, 'rexec', lambda *a, **kw: {'files': vm_files, 'running': True, 'exit': None, 'gpu': ''})
+    monkeypatch.setattr(cj, 'pull', lambda s, j, rels, tar: (pulled.append((list(rels), tar)) or {r: vm_files[r] for r in rels if r in vm_files}))
+
+    # DiLoCo (--tunnel) job skips both last.pt and eval/row*.pt by default
+    tunnel_job = {'name': 'sq-diloco', 'session': 'sq-diloco-1', 'tunnel': 8770}
+    assert cj.job_sync_last(tunnel_job) is False
+    assert cj.job_sync_eval(tunnel_job) is False
+    _, got = cj.sync(tunnel_job, 'sq-diloco-1')
+    assert pulled == [(['run/metrics.jsonl', 'run/run.json', 'job.log'], True)]
+    assert 'run/last.pt' not in got
+    assert 'run/eval/row25.pt' not in got
+    assert 'run/metrics.jsonl' in got
+
+    # Explicit opt-in restores eval/row*.pt and last.pt sync
+    pulled.clear()
+    opt_in_job = dict(tunnel_job, sync_last=True, sync_eval=True)
+    assert cj.job_sync_last(opt_in_job) is True
+    assert cj.job_sync_eval(opt_in_job) is True
+    _, got2 = cj.sync(opt_in_job, 'sq-diloco-1')
+    assert 'run/eval/row25.pt' in got2
+    assert 'run/last.pt' in got2
+
+
+def test_ssh_xfer_pull_streaming_and_fallback_to_contents_api(tmp_path, monkeypatch):
+    import sys, zipfile
+    monkeypatch.setattr(cj, 'ROOT', tmp_path)
+    monkeypatch.setattr(cj, 'SMALL', 4)
+    monkeypatch.setattr(cj, 'PART', 8)
+    d = tmp_path / 'sq-ssh'
+    (d / 'run').mkdir(parents=True)
+
+    # Create a real valid zip (.pt) file on local disk to simulate VM staged file
+    src_pt = tmp_path / 'remote_staged.pt'
+    with zipfile.ZipFile(src_pt, 'w', compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr('data.pkl', b'payload-' * 200)
+    raw_bytes = src_pt.read_bytes()
+
+    # Stub _ssh_cmd to execute the remote python3 -c command locally via `sh -c`
+    monkeypatch.setattr(cj, '_ssh_cmd', lambda sess: ['sh', '-c'])
+
+    # 1. Direct pull_via_ssh + put_via_ssh round-trip with real zlib(1) streaming
+    out_pt = tmp_path / 'pulled.pt'
+    cj.pull_via_ssh('s1', str(src_pt), out_pt, expected_size=len(raw_bytes), is_pt=True)
+    assert out_pt.read_bytes() == raw_bytes
+
+    uploaded_pt = tmp_path / 'uploaded.pt'
+    cj.put_via_ssh('s1', out_pt, str(uploaded_pt), expected_size=len(raw_bytes))
+    assert uploaded_pt.read_bytes() == raw_bytes
+
+    # 2. pull() with ssh_xfer=True stages with SPLIT=False and falls back to chunked download if SSH raises
+    stage_splits = []
+    job = {'name': 'sq-ssh', 'ssh_xfer': True}
+
+    def fake_rexec(s, j, code, timeout=300, **vals):
+        stage_splits.append(vals.get('SPLIT'))
+        if vals.get('SPLIT'):
+            return {'files': {'run/last.pt': [10, 123.0]}, 'size': 10, 'parts': ['f.000', 'f.001']}
+        return {'files': {'run/last.pt': [10, 123.0]}, 'size': 10, 'parts': ['f']}
+
+    monkeypatch.setattr(cj, 'rexec', fake_rexec)
+    monkeypatch.setattr(cj, 'pull_via_ssh', lambda *a, **kw: (_ for _ in ()).throw(RuntimeError('429 ssh limit')))
+    chunks = {'f.000': b'01234567', 'f.001': b'89'}
+    monkeypatch.setattr(cj, 'colab', lambda *a, **kw: Path(a[4]).write_bytes(chunks[Path(a[3]).name]))
+
+    got = cj.pull('s1', job, ['run/last.pt'], tar=False)
+    assert got == {'run/last.pt': [10, 123.0]}
+    assert stage_splits == [False, True]
+    assert (d / 'run' / 'last.pt').read_bytes() == b'0123456789'

@@ -14,7 +14,7 @@ seconds the run's new and changed files come back to ~/colab-runs/NAME/run; a VM
 last.pt it starts from nothing, so one command serves every VM); when the command has ended its files come back and the
 VM is stopped.
 """
-import argparse, contextlib, fcntl, json, os, re, shutil, subprocess, sys, tarfile, tempfile, threading, time
+import argparse, contextlib, fcntl, json, os, re, shlex, shutil, subprocess, sys, tarfile, tempfile, threading, time, zipfile, zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -26,7 +26,7 @@ PART = 40 << 20             # a request to the VM's contents API carries up to ~
 SMALL = 1 << 20             # besides last.pt and metrics.jsonl, the run's files up to this size go to a new VM
 UPLOADS = 4                 # parts sent at once: one stream from the Mac is slow
 DOWNLOADS = UPLOADS         # parts pulled at once in pull(): matches put()
-LAST_EVERY = 1800           # default seconds between heavy last.pt syncs (30 min; always synced on rollover/exit)
+LAST_EVERY = 7200           # default seconds between heavy last.pt syncs (2 h for standalone jobs; disabled by default in --tunnel DiLoCo mode)
 POLL = 120                  # seconds between the watcher's looks at whether the command has ended
 AHEAD = 3                   # hours before a VM is too old (--max-hours) from which the next one is asked for, while it runs on
 PIP = ['numpy>=2', 'scipy']  # pyproject's dependencies (torch is the VM's own)
@@ -139,7 +139,7 @@ else:
     v = copy(RELS[0], x+'/f')
     got = {RELS[0]: v} if v else {}
 size, parts = os.path.getsize(x+'/f') if os.path.exists(x+'/f') else 0, ['f']
-if got and size > PART:
+if got and SPLIT and size > PART:
     subprocess.run(['split', '-b', str(PART), '-d', '-a', '3', 'f', 'f.'], cwd=x, check=True)
     os.remove(x+'/f')
     parts = sorted(p for p in os.listdir(x) if p.startswith('f.'))
@@ -267,9 +267,172 @@ def keepalive(s, job):
         stop.set()
 
 
+def job_sync_last(job):
+    """Whether periodic/rollover `last.pt` sync is enabled. Defaults to False in --tunnel (DiLoCo) mode where the
+    local Mac Hub already persists `hub_last.pt` and workers pull fresh global weights via `GET /weights`."""
+    if job.get('sync_last') is not None:
+        return bool(job['sync_last'])
+    return not bool(job.get('tunnel'))
+
+
+def job_sync_eval(job):
+    """Whether `eval/row*.pt` snapshots sync from the Colab VM. Defaults to False in --tunnel (DiLoCo) mode where
+    the local Mac Hub already writes `eval/outer_r*.pt` directly for evaluation."""
+    if job.get('sync_eval') is not None:
+        return bool(job['sync_eval'])
+    return not bool(job.get('tunnel'))
+
+
+def _ssh_cmd(sess):
+    """Base OpenSSH command to run a remote command over `colab ssh --proxy-mode`, or None if no SSH key exists."""
+    priv, pub = _pick_ssh_identity()
+    if not priv:
+        return None
+    colab_bin = shutil.which('colab') or 'colab'
+    proxy_cmd = f'{colab_bin} ssh --proxy-mode -s {sess}' + (f' -i {pub}' if pub else '')
+    return [
+        'ssh', '-T', '-i', priv,
+        '-o', 'BatchMode=yes',
+        '-o', 'StrictHostKeyChecking=no',
+        '-o', 'UserKnownHostsFile=/dev/null',
+        '-o', 'ConnectTimeout=30',
+        '-o', 'ServerAliveInterval=30',
+        '-o', 'ServerAliveCountMax=3',
+        '-o', f'ProxyCommand={proxy_cmd}',
+        'root@colab',
+    ]
+
+
+def pull_via_ssh(s, remote_path, local_path, expected_size, is_pt=False, timeout=1800):
+    """Stream a staged file over `colab ssh` with zlib(1) binary compression (avoids +33% Base64 JSON bloat)."""
+    base = _ssh_cmd(s)
+    if not base:
+        raise RuntimeError('no ssh key available for ssh_xfer')
+    py = (
+        'import sys,zlib;'
+        'c=zlib.compressobj(1);'
+        'f=open(sys.argv[1],"rb");'
+        'w=sys.stdout.buffer.write;'
+        '[w(c.compress(b)) for b in iter(lambda:f.read(1<<20),b"")];'
+        'w(c.flush());sys.stdout.buffer.flush();f.close()'
+    )
+    cmd = base + [f'python3 -c {shlex.quote(py)} {shlex.quote(remote_path)}']
+    local_path = Path(local_path)
+    if local_path.exists():
+        local_path.unlink()
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=proxy_env())
+    err_chunks = []
+
+    def _drain_err():
+        err_chunks.append(proc.stderr.read())
+
+    et = threading.Thread(target=_drain_err, daemon=True)
+    et.start()
+    decomp = zlib.decompressobj()
+    written = 0
+    try:
+        with open(local_path, 'wb') as out:
+            while True:
+                chunk = proc.stdout.read(1 << 20)
+                if not chunk:
+                    break
+                dec = decomp.decompress(chunk)
+                if dec:
+                    out.write(dec)
+                    written += len(dec)
+            tail = decomp.flush()
+            if tail:
+                out.write(tail)
+                written += len(tail)
+        rc = proc.wait(timeout=min(60, timeout))
+    except Exception:
+        proc.kill()
+        proc.wait()
+        if local_path.exists():
+            local_path.unlink()
+        raise
+    finally:
+        et.join(timeout=5)
+    if rc != 0:
+        if local_path.exists():
+            local_path.unlink()
+        err = b''.join(err_chunks).decode('utf-8', errors='replace')[-500:]
+        raise RuntimeError(f'ssh pull {remote_path} failed (rc={rc}): {err}')
+    if expected_size is not None and written != expected_size:
+        local_path.unlink(missing_ok=True)
+        raise RuntimeError(f'ssh pull {remote_path} truncated ({written} of {expected_size} bytes)')
+    if is_pt and not zipfile.is_zipfile(local_path):
+        local_path.unlink(missing_ok=True)
+        raise RuntimeError(f'ssh pull {remote_path} failed zip integrity check')
+
+
+def put_via_ssh(s, local_path, remote_path, expected_size, timeout=1800):
+    """Stream a local file to the VM over `colab ssh` with zlib(1) binary compression (avoids +33% Base64 JSON bloat)."""
+    base = _ssh_cmd(s)
+    if not base:
+        raise RuntimeError('no ssh key available for ssh_xfer')
+    py = (
+        'import os,sys,zlib;'
+        'p=sys.argv[1];t=p+".tmp";'
+        'd=zlib.decompressobj();n=0;'
+        'f=open(t,"wb");'
+        'r=sys.stdin.buffer.read;'
+        '[n:=n+f.write(d.decompress(b)) for b in iter(lambda:r(1<<20),b"")];'
+        'n+=f.write(d.flush());f.close();'
+        'os.replace(t,p);print(n)'
+    )
+    cmd = base + [f'python3 -c {shlex.quote(py)} {shlex.quote(remote_path)}']
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=proxy_env())
+    out_chunks, err_chunks = [], []
+
+    def _drain(stream, sink):
+        sink.append(stream.read())
+
+    ot = threading.Thread(target=_drain, args=(proc.stdout, out_chunks), daemon=True)
+    et = threading.Thread(target=_drain, args=(proc.stderr, err_chunks), daemon=True)
+    ot.start()
+    et.start()
+    comp = zlib.compressobj(1)
+    try:
+        with open(local_path, 'rb') as inp:
+            while True:
+                chunk = inp.read(1 << 20)
+                if not chunk:
+                    break
+                enc = comp.compress(chunk)
+                if enc:
+                    proc.stdin.write(enc)
+            tail = comp.flush()
+            if tail:
+                proc.stdin.write(tail)
+        proc.stdin.close()
+        rc = proc.wait(timeout=timeout)
+    except Exception:
+        proc.kill()
+        proc.wait()
+        raise
+    finally:
+        ot.join(timeout=5)
+        et.join(timeout=5)
+    out = b''.join(out_chunks).decode('utf-8', errors='replace').strip()
+    if rc != 0:
+        err = b''.join(err_chunks).decode('utf-8', errors='replace')[-500:]
+        raise RuntimeError(f'ssh put {remote_path} failed (rc={rc}): {err}')
+    got = int(out.splitlines()[-1]) if out and out.splitlines()[-1].isdigit() else -1
+    if got != expected_size:
+        raise RuntimeError(f'ssh put {remote_path}: {got} bytes there, {expected_size} here')
+
+
 def put(s, job, src, rel):
-    """A local file to J/rel on the VM (in parts above PART, UPLOADS at once); its folder is there."""
+    """A local file to J/rel on the VM (compressed SSH stream when enabled for files > SMALL, else chunked contents API)."""
     dst, size = f'{VM}/{job["name"]}/{rel}', src.stat().st_size
+    if job.get('ssh_xfer') and size > SMALL:
+        try:
+            with keepalive(s, job):
+                put_via_ssh(s, src, dst, expected_size=size)
+            return
+        except Exception as e:
+            say(job['name'], f'ssh put fallback for {rel}: {str(e)[-200:]}')
     if size <= PART:
         colab('upload', '-s', s, str(src), dst)
         return
@@ -291,15 +454,16 @@ def put(s, job, src, rel):
         raise RuntimeError(f'{dst}: {got} bytes there, {size} here')
 
 
-def wants_sync(rel, sync_rows=False, sync_last=True):
-    """Whether a run file on the VM is pulled back to the Mac. Lightweight eval/row*.pt snapshots always sync;
-    bulk historical rowN.pt snapshots (2+ GB each) are skipped by default unless --sync-rows is set; heavy
-    last.pt can be throttled via sync_last=False between --last-every intervals (always synced on rollover/exit)."""
+def wants_sync(rel, sync_rows=False, sync_last=True, sync_eval=True):
+    """Whether a run file on the VM is pulled back to the Mac. Lightweight eval/row*.pt snapshots sync unless
+    sync_eval=False (default in --tunnel DiLoCo mode where local Hub already writes eval/outer_r*.pt); bulk
+    historical rowN.pt snapshots (2+ GB each) are skipped by default unless --sync-rows is set; heavy last.pt
+    can be throttled via sync_last=False (default in --tunnel DiLoCo mode where Hub holds hub_last.pt)."""
     p = Path(rel)
     if p.suffix == '.tmp' or p.name.startswith('.'):
         return False
     if p.parent.name == 'eval':
-        return True
+        return bool(sync_eval)
     if p.name == 'last.pt' and not sync_last:
         return False
     if sync_rows:
@@ -341,28 +505,42 @@ def download_part(s, remote_path, local_path, expected_size=None, tries=5, backo
 def pull(s, job, rels, tar):
     """J/rels (each written by nobody for 5 s; job.log as it is) to the job's folder here -> {rel: [size, mtime] there}."""
     d = ROOT/job['name']
-    st = rexec(s, job, STAGE, timeout=300, RELS=rels, TAR=tar)
+    use_ssh = bool(job.get('ssh_xfer')) and (not tar) and len(rels) == 1
+    st = rexec(s, job, STAGE, timeout=300, RELS=rels, TAR=tar, SPLIT=not use_ssh)
     if not st['files']:
         return {}
     parts = st['parts']
     with tempfile.TemporaryDirectory(dir=d) as td:
         whole = Path(td)/'whole'
-        if len(parts) == 1:
-            download_part(s, f'{VM}/{job["name"]}/.xfer/{parts[0]}', whole, expected_size=st['size'])
-        else:
-            def one(item):
-                idx, p = item
-                expected = PART if idx < len(parts) - 1 else st['size'] - PART * (len(parts) - 1)
-                part = Path(td)/f'part.{idx:03d}'
-                download_part(s, f'{VM}/{job["name"]}/.xfer/{p}', part, expected_size=expected)
-                return part
-            with keepalive(s, job), ThreadPoolExecutor(min(DOWNLOADS, len(parts))) as ex:
-                got_parts = list(ex.map(one, enumerate(parts)))
-            with open(whole, 'wb') as out:
-                for part in got_parts:
-                    with open(part, 'rb') as inp:
-                        shutil.copyfileobj(inp, out, 4 << 20)
-                    part.unlink()
+        got_via_ssh = False
+        if use_ssh and st['size'] > SMALL and parts == ['f']:
+            try:
+                with keepalive(s, job):
+                    pull_via_ssh(s, f'{VM}/{job["name"]}/.xfer/f', whole, expected_size=st['size'],
+                                 is_pt=rels[0].endswith('.pt'))
+                got_via_ssh = True
+            except Exception as e:
+                say(job['name'], f'ssh pull fallback for {rels[0]}: {str(e)[-200:]}')
+                if st['size'] > PART:
+                    st = rexec(s, job, STAGE, timeout=300, RELS=rels, TAR=tar, SPLIT=True)
+                    parts = st['parts']
+        if not got_via_ssh:
+            if len(parts) == 1:
+                download_part(s, f'{VM}/{job["name"]}/.xfer/{parts[0]}', whole, expected_size=st['size'])
+            else:
+                def one(item):
+                    idx, p = item
+                    expected = PART if idx < len(parts) - 1 else st['size'] - PART * (len(parts) - 1)
+                    part = Path(td)/f'part.{idx:03d}'
+                    download_part(s, f'{VM}/{job["name"]}/.xfer/{p}', part, expected_size=expected)
+                    return part
+                with keepalive(s, job), ThreadPoolExecutor(min(DOWNLOADS, len(parts))) as ex:
+                    got_parts = list(ex.map(one, enumerate(parts)))
+                with open(whole, 'wb') as out:
+                    for part in got_parts:
+                        with open(part, 'rb') as inp:
+                            shutil.copyfileobj(inp, out, 4 << 20)
+                        part.unlink()
         if whole.stat().st_size != st['size']:
             raise RuntimeError(f'{rels[0]}...: {whole.stat().st_size} bytes came back, {st["size"]} there')
         if tar:
@@ -382,16 +560,22 @@ def save_seen(d, seen):
     os.replace(p.with_suffix('.tmp'), p)
 
 
-def sync(job, s, sync_rows=None, sync_last=True):
+def sync(job, s, sync_rows=None, sync_last=None, sync_eval=None):
     """The run's new and changed files and job.log from VM s -> (its status, the files that came back). The .pt first:
     metrics.jsonl is not behind the last.pt here (a row more is done again after a resume). Bulk rowN.pt snapshots are
-    skipped unless sync_rows (or job['sync_rows']) is set; eval/row*.pt snapshots always sync."""
+    skipped unless sync_rows (or job['sync_rows']) is set; last.pt and eval/row*.pt default to skipped in --tunnel
+    (DiLoCo) mode where the local Mac Hub already holds hub_last.pt and eval/outer_r*.pt."""
     if sync_rows is None:
         sync_rows = bool(job.get('sync_rows'))
+    if sync_last is None:
+        sync_last = job_sync_last(job)
+    if sync_eval is None:
+        sync_eval = job_sync_eval(job)
     d = ROOT/job['name']
     seen = json.loads((d/'synced.json').read_text()) if (d/'synced.json').exists() else {}
     st = rexec(s, job, STATUS, timeout=120)
-    new = [r for r, v in st['files'].items() if seen.get(r) != v and wants_sync(r, sync_rows, sync_last=sync_last)]
+    new = [r for r, v in st['files'].items()
+           if seen.get(r) != v and wants_sync(r, sync_rows, sync_last=sync_last, sync_eval=sync_eval)]
     got = {}
     for r in sorted((x for x in new if x.endswith('.pt')), key=lambda x: (x.endswith('/last.pt'), x)):   # last.pt last
         one = pull(s, job, [r], False)
@@ -601,7 +785,7 @@ def ensure_tunnel(name, sess, port, tstate):
         'root@colab',
     ]
     tlog = open(ROOT/name/'tunnel.log', 'a')
-    tstate['proc'] = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=tlog, stderr=subprocess.STDOUT)
+    tstate['proc'] = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=tlog, stderr=subprocess.STDOUT, env=proxy_env())
     tstate['session'] = sess
     tlog.close()
     say(name, f'tunnel: pid {tstate["proc"].pid} -> {sess} (127.0.0.1:{int(port)})')
@@ -618,7 +802,9 @@ def watch(name):
         save(job)
     if shutil.which('caffeinate'):
         subprocess.Popen(['caffeinate', '-is', '-w', str(os.getpid())])
-    say(name, f'watch: pid {os.getpid()}, every {job["every"]} s, last every {job.get("last_every", LAST_EVERY)} s, a new VM after {job["max_hours"]} h')
+    say(name, f'watch: pid {os.getpid()}, every {job["every"]} s, last every {job.get("last_every", LAST_EVERY)} s, '
+              f'sync_last={job_sync_last(job)}, sync_eval={job_sync_eval(job)}, ssh_xfer={bool(job.get("ssh_xfer"))}, '
+              f'a new VM after {job["max_hours"]} h')
     gone = dead = 0
     synced = 0.
     last_synced = 0.
@@ -670,10 +856,11 @@ def watch(name):
                 if job.get('tunnel'):
                     ensure_tunnel(name, s, job['tunnel'], tstate)
                 age = (time.time()-job['starts'][-1]['time'])/3600
+                allow_last = job_sync_last(job)
                 if time.time()-synced >= job['every']:
                     last_every = job.get('last_every', LAST_EVERY)
-                    need_last = bool(spare) or last_every <= 0 or (time.time()-last_synced >= last_every)
-                    st, got = sync(job, s, sync_last=need_last)
+                    need_last = allow_last and (bool(spare) or last_every <= 0 or (time.time()-last_synced >= last_every))
+                    st, got = sync(job, s, sync_last=need_last, sync_eval=job_sync_eval(job))
                     synced = time.time()
                     if need_last and not spare:
                         last_synced = synced
@@ -703,15 +890,15 @@ def watch(name):
                         vs, vg = new_vm(job, limit=300)
                         spare = job['spare'] = dict(session=vs, gpu=vg, time=time.time())
                         save(job)
-                        say(name, f'{vs} ({vg}) is there for when {s} ({age:.1f} h) is stopped: at its next last.pt')
+                        say(name, f'{vs} ({vg}) is there for when {s} ({age:.1f} h) is stopped: at its next sync')
                         synced = 0.                             # the next round syncs
                         wait = 60
                     except RuntimeError as e:
                         if age > job['max_hours']:
                             say(name, f'{s} is {age:.1f} h old and no VM to go on with yet ({str(e)[-80:]}): it runs on')
                 elif spare:
-                    if any(k == 'run/last.pt' or k.endswith('/last.pt') for k in got) or time.time()-spare['time'] > 1800:
-                        say(name, f'{s} is {age:.1f} h old: {spare["session"]} goes on from the last.pt here')
+                    if (not allow_last) or any(k == 'run/last.pt' or k.endswith('/last.pt') for k in got) or time.time()-spare['time'] > 1800:
+                        say(name, f'{s} is {age:.1f} h old: {spare["session"]} takes over')
                         _stop_tunnel(tstate)
                         stop_vm(job, s)
                         launch(job, (spare['session'], spare['gpu']))
@@ -759,7 +946,7 @@ def main():
     p.add_argument('--pip', action='append', default=[], help='a package more to install on each VM')
     p.add_argument('--every', type=int, default=600, help='seconds between the watcher\'s rounds')
     p.add_argument('--last-every', type=int, default=LAST_EVERY,
-                   help='seconds between heavy last.pt syncs (default 1800 = 30 min; always synced on rollover/exit)')
+                   help='seconds between heavy last.pt syncs (default 7200 = 2 h; disabled by default in --tunnel DiLoCo mode)')
     p.add_argument('--max-hours', type=float, default=23., help='a VM this old is replaced (Colab ends them at 24 h)')
     p.add_argument('--no-watch', action='store_true')
     p.add_argument('--pack', type=Path, help='instead of a command: a JSON list of {"name", "ref", "cmd"} run at once on the VM, '
@@ -767,6 +954,12 @@ def main():
     p.add_argument('--threads', type=int, help='OMP/MKL threads of each command')
     p.add_argument('--mps', action='store_true', help='NVIDIA MPS on the VM: the commands\' kernels share the GPU at once')
     p.add_argument('--sync-rows', action='store_true', help='also pull historical rowN.pt checkpoints (skipped by default to save Mac disk)')
+    p.add_argument('--sync-last', dest='sync_last', action=argparse.BooleanOptionalAction, default=None,
+                   help='pull heavy last.pt back to the Mac (default: True standalone, False in --tunnel DiLoCo mode)')
+    p.add_argument('--sync-eval', dest='sync_eval', action=argparse.BooleanOptionalAction, default=None,
+                   help='pull VM eval/row*.pt snapshots back to the Mac (default: True standalone, False in --tunnel DiLoCo mode)')
+    p.add_argument('--no-ssh-xfer', action='store_true',
+                   help='disable compressed binary SSH streaming for large files and use chunked contents API only')
     p.add_argument('--tunnel', type=int, default=0, help='reverse-forward Mac localhost:PORT into the Colab VM (e.g. 8770 for Elastic MuLoCo Hub)')
     for q in ('watch', 'sync', 'status', 'stop'):
         sp = sub.add_parser(q)
@@ -775,7 +968,9 @@ def main():
             sp.add_argument('--sync-rows', action='store_const', const=True, default=None,
                             help='also pull historical rowN.pt checkpoints for this sync')
             sp.add_argument('--no-last', action='store_true',
-                            help='skip heavy last.pt during this manual sync (eval/row*.pt and logs still sync)')
+                            help='skip heavy last.pt during this manual sync (logs still sync)')
+            sp.add_argument('--no-eval', action='store_true',
+                            help='skip eval/row*.pt snapshots during this manual sync')
     argv = sys.argv[1:]
     cmd = argv[argv.index('--')+1:] if '--' in argv else []      # the command: all after --, with {run} and {in}
     a = ap.parse_args(argv[:argv.index('--')] if '--' in argv else argv)
@@ -816,9 +1011,14 @@ def main():
             for f in a.put:
                 shutil.copy2(Path(f).expanduser(), d/'in'/Path(f).name)
             job = dict(name=a.name, ref=a.ref, commit=commit, gpu=a.gpu, high_mem=a.high_mem, pip=a.pip, cmd=cmd, pack=pack,
-                       threads=a.threads, mps=a.mps, every=a.every, max_hours=a.max_hours, sync_rows=a.sync_rows, starts=[], made=time.time())
+                       threads=a.threads, mps=a.mps, every=a.every, max_hours=a.max_hours, sync_rows=a.sync_rows,
+                       ssh_xfer=not a.no_ssh_xfer, starts=[], made=time.time())
             if a.tunnel:
                 job['tunnel'] = int(a.tunnel)
+            if a.sync_last is not None:
+                job['sync_last'] = bool(a.sync_last)
+            if a.sync_eval is not None:
+                job['sync_eval'] = bool(a.sync_eval)
             if a.last_every != LAST_EVERY:
                 job['last_every'] = a.last_every
         job['session'] = None
@@ -831,7 +1031,12 @@ def main():
     elif a.do == 'sync':
         job = load(a.name)
         with lock(a.name):
-            st, got = sync(job, job['session'], sync_rows=a.sync_rows, sync_last=not a.no_last)
+            st, got = sync(
+                job, job['session'],
+                sync_rows=a.sync_rows,
+                sync_last=False if a.no_last else None,
+                sync_eval=False if a.no_eval else None,
+            )
         print(json.dumps(dict(running=st['running'], exit=st['exit'], gpu=st['gpu'], came_back=sorted(got))))
     elif a.do == 'stop':
         job = load(a.name)

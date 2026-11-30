@@ -25,10 +25,14 @@ import pathlib
 import sys
 import threading
 import time
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import torch
+
+WIRE_CAPABILITIES = 'deflate,delta'
+WIRE_ZLIB_LEVEL = 1
 
 
 def safe_torch_load(path_or_buf, map_location='cpu'):
@@ -150,6 +154,19 @@ def _serialize_torch(obj):
     return buf.getvalue()
 
 
+def _compress_wire(raw_bytes):
+    return zlib.compress(raw_bytes, WIRE_ZLIB_LEVEL)
+
+
+def _decompress_wire(raw_bytes, encoding=''):
+    enc = (encoding or '').strip().lower()
+    if enc == 'deflate':
+        return zlib.decompress(raw_bytes)
+    if enc in ('', 'identity'):
+        return raw_bytes
+    raise ValueError(f'unsupported Content-Encoding: {encoding!r}')
+
+
 class DiLoCoHub:
     """Thread-safe Elastic Equal-H MuLoCo coordinator holding FP32 master weights on CPU."""
 
@@ -157,7 +174,7 @@ class DiLoCoHub:
                  out_dir=None, outer_lr=0.7, outer_mom=0.6, outer_ema_max=0.55,
                  base_lr=6e-5, warmup_steps=0, stable_steps=100_000, decay_steps=0, min_lr_frac=0.1,
                  min_quorum=1, target_quorum=2, grace_s=120.0, max_staleness=0,
-                 norm_mult=3.0, norm_warmup=2, keep_eval_snaps=12):
+                 norm_mult=3.0, norm_warmup=2, keep_eval_snaps=12, full_sync_every=10):
         self.actor = _tensor_dict_to_fp32(actor_sd)
         self.outer_buf = {k: torch.zeros_like(v) for k, v in self.actor.items() if v.is_floating_point()}
         self.outer_ema = {k: v.clone() for k, v in self.actor.items()}
@@ -182,6 +199,7 @@ class DiLoCoHub:
         self.norm_mult = float(norm_mult)
         self.norm_warmup = int(norm_warmup)
         self.keep_eval_snaps = int(keep_eval_snaps)
+        self.full_sync_every = max(0, int(full_sync_every))
 
         self.round = 0
         self.global_steps = 0
@@ -197,6 +215,10 @@ class DiLoCoHub:
         self._pending = {}
         self._first_arrival = None
         self._round_bytes = {}
+        self._round_meta = {}
+        self._delta_history = {}
+        self._delta_resp_cache = {}
+        self._delta_hist_keep = max(8, self.max_staleness + 2)
         self._closed = False
 
     @classmethod
@@ -322,6 +344,7 @@ class DiLoCoHub:
 
         # 2. Sample-weighted pseudo-gradient average + FP32 Outer Nesterov SGD (wd=0)
         eff_outer_lr = self.outer_lr * step_scale
+        step_delta_i8 = {} if self.full_sync_every > 0 else None
         for k, param in self.actor.items():
             if not param.is_floating_point():
                 continue
@@ -334,6 +357,8 @@ class DiLoCoHub:
             buf.mul_(self.outer_mom).add_(avg_d)
             step = avg_d.add(buf, alpha=self.outer_mom)
             param.sub_(step, alpha=eff_outer_lr)
+            if step_delta_i8 is not None:
+                step_delta_i8[k] = pack_int8(step.mul(-eff_outer_lr))
 
         # 3. Plain sample-weighted FedAvg on PrivCritic (no Nesterov; EMA-damped when stale)
         crit_subs = [(s, max(0, s['env_steps']) * d, max(0, s['steps']) * d, d)
@@ -432,11 +457,35 @@ class DiLoCoHub:
             rec['last_seen'] = self.last_outer_step_at
             rec['accepted'] = True
 
-        # 6. Cache serialized response bytes for all threads waiting on `completed_round`
-        resp_bytes = _serialize_torch(self._response_dict_locked(accepted=True))
-        self._round_bytes[completed_round] = resp_bytes
+        # 6. Record compressed INT8 step delta & per-round metadata; only build full-BF16 buffer if a waiting worker needs it
+        target_round = self.round
+        if step_delta_i8 is not None:
+            self._delta_history[completed_round] = _compress_wire(_serialize_torch(step_delta_i8))
+            for old_r in list(self._delta_history.keys()):
+                if old_r < completed_round - self._delta_hist_keep + 1:
+                    self._delta_history.pop(old_r, None)
+
+        meta = {
+            'round': int(target_round),
+            'global_steps': int(self.global_steps),
+            'inner_lr': float(self.current_inner_lr()),
+            'actor_buffers': {k: v.detach().cpu().clone() for k, v in self.actor.items() if not v.is_floating_point()},
+            'critic': ({k: v.detach().cpu().clone() for k, v in self.critic.items()} if self.critic is not None else None),
+            'rel_probe': ({k: v.detach().cpu().clone() for k, v in self.rel_probe.items()} if self.rel_probe is not None else None),
+        }
+        self._round_meta[completed_round] = meta
+        for old_r in list(self._round_meta.keys()):
+            if old_r < completed_round - 2:
+                self._round_meta.pop(old_r, None)
+        for key in list(self._delta_resp_cache.keys()):
+            if key[0] < completed_round - 2:
+                self._delta_resp_cache.pop(key, None)
+
+        need_full = any(not self._can_serve_delta_locked(sub['req_round'], target_round, sub['want_delta']) for sub in subs)
+        if need_full:
+            self._round_bytes[completed_round] = _serialize_torch(self._response_dict_locked(accepted=True))
         for old_r in list(self._round_bytes.keys()):
-            if old_r < completed_round - 4:
+            if old_r < completed_round - 2:
                 self._round_bytes.pop(old_r, None)
 
         self._pending.clear()
@@ -445,6 +494,50 @@ class DiLoCoHub:
         # 7. Persist hub state + Outer-EMA eval snapshot
         if self.out_dir is not None:
             self._save_state_and_snapshot_locked(worker_weights, avg_norm, d_out, step_scale=step_scale, max_lag=max_lag)
+
+    def _can_serve_delta_locked(self, req_round, target_round, want_delta):
+        if not want_delta or self.full_sync_every <= 0:
+            return False
+        if req_round < 0 or req_round >= target_round:
+            return False
+        if (req_round // self.full_sync_every) < (target_round // self.full_sync_every):
+            return False
+        return all(r in self._delta_history for r in range(req_round, target_round))
+
+    def _build_delta_response_locked(self, completed_round, req_round):
+        target_round = completed_round + 1
+        cache_key = (completed_round, req_round)
+        cached = self._delta_resp_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        meta = self._round_meta[completed_round]
+        if req_round == completed_round:
+            packed_delta = safe_torch_load(io.BytesIO(zlib.decompress(self._delta_history[completed_round])), map_location='cpu')
+        else:
+            acc = {}
+            for r in range(req_round, target_round):
+                step_d = safe_torch_load(io.BytesIO(zlib.decompress(self._delta_history[r])), map_location='cpu')
+                for k, item in step_d.items():
+                    t = unpack_int8(item)
+                    if k in acc:
+                        acc[k].add_(t)
+                    else:
+                        acc[k] = t
+            packed_delta = {k: pack_int8(v) for k, v in acc.items()}
+        resp_dict = {
+            'round': meta['round'],
+            'global_steps': meta['global_steps'],
+            'inner_lr': meta['inner_lr'],
+            'accepted': True,
+            'actor_delta': packed_delta,
+            'actor_delta_base': int(req_round),
+            'actor_buffers': meta['actor_buffers'],
+            'critic': meta['critic'],
+            'rel_probe': meta['rel_probe'],
+        }
+        raw_bytes = _serialize_torch(resp_dict)
+        self._delta_resp_cache[cache_key] = raw_bytes
+        return raw_bytes
 
     def _save_state_and_snapshot_locked(self, worker_weights, avg_norm, d_out, step_scale=1.0, max_lag=0):
         self.out_dir.mkdir(parents=True, exist_ok=True)
@@ -472,6 +565,7 @@ class DiLoCoHub:
                 min_quorum=self.min_quorum, target_quorum=self.target_quorum, grace_s=self.grace_s,
                 max_staleness=self.max_staleness,
                 norm_mult=self.norm_mult, norm_warmup=self.norm_warmup, keep_eval_snaps=self.keep_eval_snaps,
+                full_sync_every=self.full_sync_every,
             ),
         }
         _atomic_torch_save(hub_state, self.out_dir / 'hub_last.pt')
@@ -517,7 +611,7 @@ class DiLoCoHub:
             f.write(json.dumps(row, allow_nan=False, separators=(',', ':')) + '\n')
             f.flush()
 
-    def handle_sync_bytes(self, raw_bytes):
+    def handle_sync_bytes(self, raw_bytes, *, want_delta=False):
         """Process one POST /sync request payload and return serialized torch response bytes."""
         req = safe_torch_load(io.BytesIO(raw_bytes), map_location='cpu')
         if not isinstance(req, dict):
@@ -561,7 +655,8 @@ class DiLoCoHub:
 
             my_round = self.round
             self._pending[worker] = dict(
-                worker=worker, steps=steps, env_steps=env_steps, lag=lag,
+                worker=worker, steps=steps, env_steps=env_steps, lag=lag, req_round=req_round,
+                want_delta=bool(want_delta),
                 delta=delta_sd, critic=critic_sd, rel_probe=rel_probe_sd, norm=norm,
             )
             if self._first_arrival is None:
@@ -583,6 +678,9 @@ class DiLoCoHub:
                 else:
                     self.cond.wait(timeout=1.0)
 
+            target_round = my_round + 1
+            if my_round in self._round_meta and self._can_serve_delta_locked(req_round, target_round, want_delta):
+                return self._build_delta_response_locked(my_round, req_round)
             if my_round in self._round_bytes:
                 return self._round_bytes[my_round]
             return _serialize_torch(self._response_dict_locked(accepted=False))
@@ -606,9 +704,20 @@ def make_handler(hub):
             if os.environ.get('AIO_HUB_QUIET') != '1':
                 sys.stderr.write(f'[diloco_hub] {self.address_string()} - {fmt % args}\n')
 
-        def _send(self, code, content_type, body):
+        def _accepts_deflate(self):
+            ae = self.headers.get('Accept-Encoding', '')
+            return 'deflate' in ae.lower()
+
+        def _send(self, code, content_type, body, *, allow_compress=False):
+            enc = None
+            if allow_compress and self._accepts_deflate():
+                body = _compress_wire(body)
+                enc = 'deflate'
             self.send_response(code)
             self.send_header('Content-Type', content_type)
+            self.send_header('X-Diloco-Capabilities', WIRE_CAPABILITIES)
+            if enc:
+                self.send_header('Content-Encoding', enc)
             self.send_header('Content-Length', str(len(body)))
             self.send_header('Connection', 'close')
             self.end_headers()
@@ -622,7 +731,7 @@ def make_handler(hub):
             elif path == '/weights':
                 with hub.cond:
                     body = _serialize_torch(hub._response_dict_locked(accepted=True))
-                self._send(200, 'application/octet-stream', body)
+                self._send(200, 'application/octet-stream', body, allow_compress=True)
             else:
                 self._send(404, 'application/json', b'{"error":"not found"}')
 
@@ -636,8 +745,10 @@ def make_handler(hub):
                     self._send(400, 'application/json', b'{"error":"empty body"}')
                     return
                 raw = self.rfile.read(length)
-                resp = hub.handle_sync_bytes(raw)
-                self._send(200, 'application/octet-stream', resp)
+                raw = _decompress_wire(raw, self.headers.get('Content-Encoding', ''))
+                want_delta = self.headers.get('X-Diloco-Delta', '').strip() == '1'
+                resp = hub.handle_sync_bytes(raw, want_delta=want_delta)
+                self._send(200, 'application/octet-stream', resp, allow_compress=True)
             except Exception as exc:
                 msg = json.dumps({'error': f'{type(exc).__name__}: {exc}'}).encode('utf-8')
                 self._send(500, 'application/json', msg)
@@ -703,6 +814,8 @@ def build_parser():
     ap.add_argument('--norm-mult', type=float, default=3.0)
     ap.add_argument('--norm-warmup', type=int, default=2)
     ap.add_argument('--keep-eval-snaps', type=int, default=12)
+    ap.add_argument('--full-sync-every', type=int, default=10,
+                    help='send full BF16 actor weights every K rounds to eliminate INT8 delta drift (0: always full)')
     return ap
 
 
@@ -715,6 +828,7 @@ def main(argv=None):
         min_quorum=a.min_quorum, target_quorum=a.target_quorum, grace_s=a.grace_s,
         max_staleness=a.max_staleness,
         norm_mult=a.norm_mult, norm_warmup=a.norm_warmup, keep_eval_snaps=a.keep_eval_snaps,
+        full_sync_every=a.full_sync_every,
     )
     hub_pt = a.out / 'hub_last.pt'
     if a.resume and hub_pt.exists():

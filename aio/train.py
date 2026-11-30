@@ -109,7 +109,7 @@ One row of metrics.jsonl is --row windows (default: one episode's worth).
   python -m aio.train --out RUN --device cpu --envs 32 --lanes 2 --val-n 32 --hours .2
   python -m aio.train --bench --envs 256                                                # speed and memory
 """
-import argparse, collections, contextlib, copy, faulthandler, functools, inspect, io, itertools, json, math, os, pathlib, random, signal, socket, subprocess, sys, threading, time, types
+import argparse, collections, contextlib, copy, faulthandler, functools, inspect, io, itertools, json, math, os, pathlib, random, signal, socket, subprocess, sys, threading, time, types, zlib
 import urllib.error, urllib.request
 from fractions import Fraction
 from pathlib import Path
@@ -2141,7 +2141,8 @@ class DiLoCoClient:
     """Elastic Equal-H MuLoCo worker client (--diloco-hub URL, --diloco-h H).
     Syncs pseudo-gradients `anchor - current` at exact row boundaries once `updates_since_sync >= H`, keeps
     local `MuonAdamW` and `PrivCritic` optimizer states intact, applies Hub-broadcast `inner_lr` and merged
-    weights, and degrades gracefully to local training on any Hub network/timeout failure."""
+    weights (supporting backward-compatible zlib wire compression and INT8 outer-delta broadcasts), and
+    degrades gracefully to local training on any Hub network/timeout failure."""
 
     def __init__(self, hub_url, H, worker='', compress='int8', timeout=180., round_idx=0, hub_lr=None):
         self.hub_url = hub_url.rstrip('/')
@@ -2154,6 +2155,43 @@ class DiLoCoClient:
         self.updates_since_sync = 0
         self.env_steps_since_sync = 0
         self.anchor = None
+        self._hub_caps = set()
+
+    @staticmethod
+    def _parse_caps(resp):
+        hdr = resp.headers.get('X-Diloco-Capabilities', '') if resp.headers else ''
+        return {tok.strip().lower() for tok in hdr.split(',') if tok.strip()}
+
+    @staticmethod
+    def _decode_wire(raw_bytes, resp):
+        enc = (resp.headers.get('Content-Encoding', '') if resp.headers else '').strip().lower()
+        return zlib.decompress(raw_bytes) if enc == 'deflate' else raw_bytes
+
+    def _apply_actor_reply(self, net, reply, req_round=None):
+        if reply.get('actor') is not None:
+            net.actor.load_state_dict(reply['actor'])
+            for m in net.modules():
+                getattr(m, 'forget', lambda: None)()
+            return True
+        if reply.get('actor_delta') is not None:
+            if self.anchor is None or (req_round is not None and reply.get('actor_delta_base') != req_round):
+                return False
+            delta_fp32 = unpack_actor_delta(reply['actor_delta'])
+            cur_sd = net.actor.state_dict()
+            bufs = reply.get('actor_buffers') or {}
+            new_sd = {}
+            for k, v in cur_sd.items():
+                if k in delta_fp32 and k in self.anchor:
+                    new_sd[k] = (self.anchor[k] + delta_fp32[k]).to(dtype=v.dtype)
+                elif k in bufs:
+                    new_sd[k] = bufs[k]
+                else:
+                    new_sd[k] = v
+            net.actor.load_state_dict(new_sd)
+            for m in net.modules():
+                getattr(m, 'forget', lambda: None)()
+            return True
+        return True
 
     def snapshot_anchor(self, net):
         self.anchor = {k: v.detach().float().cpu().clone() for k, v in net.actor.state_dict().items() if v.is_floating_point()}
@@ -2172,9 +2210,11 @@ class DiLoCoClient:
         last_exc = None
         for attempt in range(max(1, int(retries))):
             try:
-                req = urllib.request.Request(f'{self.hub_url}/weights', method='GET')
+                req = urllib.request.Request(f'{self.hub_url}/weights',
+                                             headers={'Accept-Encoding': 'deflate'}, method='GET')
                 with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                    raw_resp = resp.read()
+                    self._hub_caps.update(self._parse_caps(resp))
+                    raw_resp = self._decode_wire(resp.read(), resp)
                 reply = safe_torch_load(io.BytesIO(raw_resp), map_location='cpu')
                 break
             except Exception as exc:
@@ -2186,10 +2226,7 @@ class DiLoCoClient:
             print(dumps(msg), file=sys.stderr, flush=True)
             self.snapshot_anchor(net)
             return dict(error=repr(last_exc), pulled=False, round=self.round)
-        if reply.get('actor') is not None:
-            net.actor.load_state_dict(reply['actor'])
-            for m in net.modules():
-                getattr(m, 'forget', lambda: None)()
+        self._apply_actor_reply(net, reply)
         if reply.get('critic') is not None and critic is not None:
             critic.load_state_dict(reply['critic'])
         if reply.get('rel_probe') is not None and rel_probe is not None:
@@ -2221,9 +2258,10 @@ class DiLoCoClient:
                 self.updates_since_sync = 0
                 self.env_steps_since_sync = 0
             return dict(skipped='non_finite', norm=None)
+        req_round = self.round
         req_dict = dict(
             worker=self.worker,
-            round=self.round,
+            round=req_round,
             steps=self.updates_since_sync,
             env_steps=self.env_steps_since_sync,
             compress=self.compress,
@@ -2234,22 +2272,29 @@ class DiLoCoClient:
         )
         buf = io.BytesIO()
         torch.save(req_dict, buf)
+        raw_req = buf.getvalue()
+        headers = {'Content-Type': 'application/octet-stream', 'Accept-Encoding': 'deflate'}
+        if self.anchor is not None:
+            headers['X-Diloco-Delta'] = '1'
+        if 'deflate' in self._hub_caps:
+            payload_bytes = zlib.compress(raw_req, 1)
+            headers['Content-Encoding'] = 'deflate'
+        else:
+            payload_bytes = raw_req
         t0 = time.time()
         try:
-            req = urllib.request.Request(f'{self.hub_url}/sync', data=buf.getvalue(),
-                                         headers={'Content-Type': 'application/octet-stream'}, method='POST')
+            req = urllib.request.Request(f'{self.hub_url}/sync', data=payload_bytes, headers=headers, method='POST')
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                raw_resp = resp.read()
+                self._hub_caps.update(self._parse_caps(resp))
+                raw_resp = self._decode_wire(resp.read(), resp)
             reply = safe_torch_load(io.BytesIO(raw_resp), map_location='cpu')
         except Exception as exc:
             msg = dict(diloco_warn='hub_unreachable', worker=self.worker, round=self.round, error=repr(exc))
             print(dumps(msg), file=sys.stderr, flush=True)
             return dict(error=repr(exc), accepted=False, round=self.round)
         sync_s = round(time.time()-t0, 2)
-        if reply.get('actor') is not None:
-            net.actor.load_state_dict(reply['actor'])
-            for m in net.modules():
-                getattr(m, 'forget', lambda: None)()
+        if not self._apply_actor_reply(net, reply, req_round=req_round):
+            return self.pull_weights(net, critic=critic, rel_probe=rel_probe)
         if reply.get('critic') is not None and critic is not None:
             critic.load_state_dict(reply['critic'])
         if reply.get('rel_probe') is not None and rel_probe is not None:
