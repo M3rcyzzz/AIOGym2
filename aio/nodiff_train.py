@@ -561,8 +561,11 @@ def rl_update_step(
     clip: float = 1.0,
     grad_ckpt: bool = True,
     critic_only: bool = False,
+    zero_grad_first: bool = True,
+    do_step: bool = True,
+    loss_scale: float = 1.0,
 ) -> dict[str, float]:
-    """Single parallel `(B, T)` Belief-Aware Asymmetric PPO / GRPO update via `SeqAIO.steps_parallel`."""
+    """Single parallel `(B, T)` Belief-Aware Asymmetric PPO / GRPO micro-step via `SeqAIO.steps_parallel`."""
     valid = mb["step_valid"].float()
     v_sum = valid.sum().clamp_min(1.0)
     B, T = mb["step_valid"].shape
@@ -582,10 +585,11 @@ def rl_update_step(
 
     if not critic_only:
         net.train()
-        opt.zero_grad(set_to_none=True)
-        std_opt.zero_grad(set_to_none=True)
-        if rel_popt is not None:
-            rel_popt.zero_grad(set_to_none=True)
+        if zero_grad_first:
+            opt.zero_grad(set_to_none=True)
+            std_opt.zero_grad(set_to_none=True)
+            if rel_popt is not None:
+                rel_popt.zero_grad(set_to_none=True)
 
         mean, _, mask, _, aux = net.steps_parallel(
             mb["obs"],
@@ -702,17 +706,18 @@ def rl_update_step(
             + float(smooth_act) * l_sm
             + float(rel_id_coef) * l_rel
         )
-        total_loss.backward()
-        grad_norm = float(clip_actor_grad(net, opt, clip))
-        torch.nn.utils.clip_grad_norm_([log_std], clip)
-        if math.isfinite(grad_norm):
-            opt.step()
-            std_opt.step()
-            with torch.no_grad():
-                log_std.clamp_(math.log(0.03), math.log(0.50))
-            if rel_probe is not None and rel_popt is not None:
-                torch.nn.utils.clip_grad_norm_(rel_probe.parameters(), clip)
-                rel_popt.step()
+        (total_loss * float(loss_scale)).backward()
+        if do_step:
+            grad_norm = float(clip_actor_grad(net, opt, clip))
+            torch.nn.utils.clip_grad_norm_([log_std], clip)
+            if math.isfinite(grad_norm):
+                opt.step()
+                std_opt.step()
+                with torch.no_grad():
+                    log_std.clamp_(math.log(0.03), math.log(0.50))
+                if rel_probe is not None and rel_popt is not None:
+                    torch.nn.utils.clip_grad_norm_(rel_probe.parameters(), clip)
+                    rel_popt.step()
 
         with torch.no_grad():
             clip_frac = float((((ratio - 1.0).abs() > float(clip_eps)).float() * kl_mask).sum().item() / float(kl_den.item()))
@@ -831,6 +836,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--win-len", type=int, default=64, help="Active parallel training window T for steps_parallel")
     ap.add_argument("--snap-stride", type=int, default=32, help="Stride between saved DeltaNet rel0 snapshots")
     ap.add_argument("--train-batch", type=int, default=32, help="Parallel minibatch size for 12x5 (auto-scaled for 24x10/48x20)")
+    ap.add_argument("--grad-accum", type=int, default=1, help="Accumulate actor PPO/GRPO gradients over N minibatches per optimizer step")
     ap.add_argument("--updates-per-chunk", type=int, default=12, help="Parallel GPU updates per collected chunk (DAgger)")
 
     # Stage B PPO / GRPO Hyperparameters
@@ -843,7 +849,8 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--target-kl", type=float, default=0.05, help="Early-stop PPO epochs on a chunk if per-MV approx_kl exceeds this (0 disables)")
     ap.add_argument("--ent-coef", type=float, default=1e-3)
     ap.add_argument("--kl-coef", type=float, default=0.02, help="Anti-forgetting KL weight to reference policy")
-    ap.add_argument("--ref-ema", type=float, default=0.0, help="Mirror-descent EMA decay for moving KL reference policy (0 = permanently frozen init; e.g. 0.9985 glides smoothly behind frontier)")
+    ap.add_argument("--ref-ema", type=float, default=0.0, help="Mirror-descent EMA decay for moving KL reference policy (0 = permanently frozen init; e.g. 0.9995 glides smoothly behind frontier)")
+    ap.add_argument("--ref-sync-blend", type=float, default=0.05, help="Blend fraction of Hub-merged weights into ref_net on DiLoCo sync when --ref-ema > 0")
     ap.add_argument("--noise-blocks", type=str, default="1", help="Multi-scale piecewise-constant exploration block lengths, e.g. '1:0.25,4:0.35,8:0.40' (breaks low-pass 1/tau white-noise attenuation on physical plants)")
     ap.add_argument("--kl-told-only", action="store_true", help="Apply KL anchor ONLY on told episodes (lets blind episodes freely learn active probing)")
     ap.add_argument("--reward-mode", choices=("raw", "hold_norm", "h5_score", "h5_log"), default="raw", help="'h5_log' keeps exact linear H5 score derivative up to 4x Hold (s>=-3) + smooth non-saturating log tail; 'h5_score' caps at -1.5*tanh; 'hold_norm' divides loss by max(hold_loss, tau_floor)")
@@ -868,6 +875,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--beta2", type=float, default=0.95)
     ap.add_argument("--muon-mom", type=float, default=0.95)
     ap.add_argument("--bias-lr-mult", type=float, default=2.0)
+    ap.add_argument("--adamw-lr-mult", type=float, default=1.0, help="LR multiplier on AdamW groups inside MuonAdamW (prevents 1D bias/norm/rel drift vs 2D Muon layers)")
     ap.add_argument("--clip", type=float, default=1.0)
     ap.add_argument("--ema", type=float, default=0.995)
     ap.add_argument("--rel-id-coef", type=float, default=0.02)
@@ -964,6 +972,11 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
         ema.n = int(init_ck.get("ema_n", 0))
 
     opt = build_actor_optimizer(net, a)
+    if float(a.adamw_lr_mult) != 1.0:
+        for g in opt.param_groups:
+            if g.get("kind") == "adamw":
+                g["lr_mult"] = float(g.get("lr_mult", 1.0)) * float(a.adamw_lr_mult)
+                g["lr"] = float(g["lr"]) * float(a.adamw_lr_mult)
 
     # Unpublished-pair DeltaNet linear probe
     rel_probe: Optional[nn.Linear] = None
@@ -1760,18 +1773,26 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
                                     mb_c["ref_mean"] = rmean_p.cpu()
 
                     kl_tripped = False
+                    ga = max(1, int(a.grad_accum))
                     for ep in range(max(1, int(a.ppo_epochs))):
                         if kl_tripped:
                             break
                         order = torch.randperm(len(mbs_cpu), generator=sample_rng).tolist() if len(mbs_cpu) > 1 else [0]
+                        n_ord = len(order)
                         ep_kls: list[float] = []
-                        for mi in order:
-                            cur_lr = (
-                                diloco.hub_lr
-                                if (diloco is not None and diloco.hub_lr is not None)
-                                else _lr_schedule(updates, a.total_updates, a.lr, a.warmup)
-                            )
-                            _set_opt_lr(opt, cur_lr)
+                        for idx_o, mi in enumerate(order):
+                            chunk_pos = idx_o % ga
+                            chunk_start = idx_o - chunk_pos
+                            chunk_len = min(ga, n_ord - chunk_start)
+                            is_first_acc = chunk_pos == 0
+                            is_last_acc = (chunk_pos + 1) == chunk_len
+                            if is_first_acc:
+                                cur_lr = (
+                                    diloco.hub_lr
+                                    if (diloco is not None and diloco.hub_lr is not None)
+                                    else _lr_schedule(updates, a.total_updates, a.lr, a.warmup)
+                                )
+                                _set_opt_lr(opt, cur_lr)
                             mb = move_minibatch(mbs_cpu[mi], device)
                             ust = rl_update_step(
                                 net,
@@ -1797,18 +1818,24 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
                                 clip=a.clip,
                                 grad_ckpt=a.grad_ckpt,
                                 critic_only=critic_only,
+                                zero_grad_first=is_first_acc,
+                                do_step=is_last_acc,
+                                loss_scale=1.0 / float(chunk_len),
                             )
                             if not critic_only:
-                                if ema is not None:
-                                    ema.update(net)
-                                if ref_net is not None and a.ref_ema > 0.0:
-                                    with torch.no_grad():
-                                        ra = 1.0 - float(a.ref_ema)
-                                        for pr, p in zip(ref_net.actor.parameters(), net.actor.parameters()):
-                                            pr.lerp_(p, ra)
-                                updates += 1
-                                row_updates += 1
                                 ep_kls.append(ust["approx_kl"])
+                                if is_last_acc:
+                                    if ema is not None:
+                                        ema.update(net)
+                                    if ref_net is not None and a.ref_ema > 0.0:
+                                        with torch.no_grad():
+                                            ra = 1.0 - float(a.ref_ema)
+                                            for pr, p in zip(ref_net.actor.parameters(), net.actor.parameters()):
+                                                pr.lerp_(p, ra)
+                                    updates += 1
+                                    row_updates += 1
+                                else:
+                                    ust.pop("grad_norm", None)
                             _acc(ust)
                         if not critic_only and a.target_kl > 0.0 and ep_kls:
                             if (sum(ep_kls) / len(ep_kls)) > float(a.target_kl):
@@ -1825,11 +1852,12 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
                     if ema is not None:
                         # Gently align EMA toward Hub-merged global actor to prevent stale drift
                         ema.update(net)
-                    if ref_net is not None and a.ref_ema > 0.0:
-                        # Keep mirror-descent trust region smoothly synchronized ~4-5 Hub rounds behind frontier
+                    if ref_net is not None and a.ref_ema > 0.0 and float(a.ref_sync_blend) > 0.0:
+                        # Keep mirror-descent trust region smoothly synchronized behind Hub frontier
+                        blend = min(1.0, max(0.0, float(a.ref_sync_blend)))
                         with torch.no_grad():
                             for pr, p in zip(ref_net.actor.parameters(), net.actor.parameters()):
-                                pr.lerp_(p, 0.15)
+                                pr.lerp_(p, blend)
 
             row_s = round(time.time() - t_row0, 2)
             cur_lr_val = float(opt.param_groups[0]["lr"])
