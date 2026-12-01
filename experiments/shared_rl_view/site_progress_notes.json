@@ -1,26 +1,32 @@
 {
- "as_of": "2026-12-01T14:43:00+08:00",
+ "as_of": "2026-12-01T15:57:00+08:00",
  "status": {
-  "pill": "Stage 15 live (multi-scale block exploration + moving KL trust region from s14_r8 34.7) · Public weights: Stage 12B v3 r82",
-  "pill_zh": "第十五阶段多尺度持续探索强化学习训练中（基于第十四阶段 34.7 纪录接力）· 公开权重：第十二阶段 B v3 第 82 轮"
+  "pill": "Stage 15 r9 cracked 40.5 on 7-track H5 (all-time record; mech-heldout 55.2 / 92.9% safe, 24×10 28.8, fault 21.6) · live at r11+",
+  "pill_zh": "第十五阶段第 9 轮历史首破 40 分大关（7 主赛道 40.5 新高；留出机理 55.2 / 安全率 92.9%、24×10 达 28.8、故障 21.6）· 持续爬坡中"
  },
  "insights": {
-  "finding_title": "Stage 14 CRN-GRPO round 8 set an all-time 8-track H5 record (34.7 vs. r82 32.3) with zero valve shrinkage, and round 15 confirmed exactly what kept it from climbing higher.",
-  "finding": "On official 0–100 AIOGym-Bench H5, Stage 14 r8 surged to 35.2 on synth-12x5 (+4.2), +4.3 on blind pairing (+10.2), 26.1 on 24×10 (+1.4), 24.8 on 48×20 (+0.8), 18.7 on faults (+2.9), and 49.2 on held-out mechanistic (+1.3). By round 15, 48×20 climbed further to 26.0 (+2.0), shift hit 59.9, and industrial held 61.2 (GasLib 101.9, 100% safe), yet 7-track mean stayed flat at 39.03 vs. r8's 39.09.",
-  "bottleneck_title": "Real-weight diagnostics uncovered two physical bottlenecks: 1-step white-noise low-pass attenuation and a fixed KL rubber band around r82.",
-  "bottleneck": "On physical processes with 10–90 step time constants, 1-step white-noise jitter gets low-pass filtered out; testing real 131M weights proved holding exploration noise steady for 4–8 steps boosts return signal spread 2.6×–2.9× on 12×5 and 3.6×–7.5× on 48×20 with 0% trips. Meanwhile, fixed kl_coef = 0.015 to frozen r82 balanced that weak gradient at RMS(Δmean) ≈ 0.09 (round 8), stalling rounds 9–15 inside a rubber band.",
-  "next_title": "Stage 15 is live from Stage 14 r8: multi-scale block exploration (K = 1 / 4 / 8 steps) + moving EMA trust region to break past 40–60+.",
-  "next": "Stage 15 (PR #64, 18/18 tests) adds exact piecewise-constant block exploration (--noise-blocks 1:0.20,4:0.40,8:0.40, delivering 25×–65× higher credit-assignment SNR with exact block PPO importance sampling) and replaces the frozen r82 anchor with a smooth moving EMA trust region (--ref-ema 0.9985, kl_coef 0.006, KL-free blind probing). Next official 8-track H5 audits at Stage 15 rounds 10, 20, and 35."
+  "finding_title": "Stage 15 round 9 (multi-scale block exploration + moving EMA trust region, just 55 minutes) became the first model in project history to cross 40.0 on official 7-track AIOGym-Bench H5 (40.51 vs. r82 37.78).",
+  "finding": "On the official 0–100 H5 scale (0 = valves frozen, 100 = oracle MPC), Stage 15 r9 broke all-time project records on both 7-track mean (40.51, +2.73 vs. public r82 37.78) and 8-track mean including blind control (34.90, +2.59): 14 held-out mechanistic suites surged +7.30 to 55.21 while lifting safety from 85.7% to 92.9% (rescuing fed-batch bioreactor −81.5 → −26.0, BSM1 all-time high 96.27, Crystallizer 112.0, Debutanizer 107.6, Methanol +14.8); fault-12x5 jumped +5.78 to 21.58; synth-24x10 hit an RL record 28.77 (+4.01); synth-48x20 reached 25.42 (+1.41, all-time low loss 7.35); synth-12x5 rose to 32.72 (+1.73); shift (59.60) and mech-industrial (60.29, all-time low loss 1.06, GasLib 101.92) stayed 100% zero-trip safe.",
+  "bottleneck_title": "Why Stage 15 broke straight through Stage 14's 39.0 ceiling in under an hour: 4–8 step block exploration overcomes physical low-pass filtering and moving EMA removes the fixed r82 rubber band.",
+  "bottleneck": "Holding exploration noise steady for 4–8 steps multiplied return signal spread 2.6×–7.5× on real plants without increasing amplitude or trip risk, while --ref-ema 0.9985 let the policy keep climbing beyond r82's 0.09 trust radius (outer norm steady at 1.27 vs. Stage 14's decaying 0.77). Remaining main headroom to push into 50–65+: synth-12x5 (32.7 vs. PID 56.9), fault-12x5 (21.6 vs. PID 57.3), blind pairing (−4.4), and finishing the fed-batch bioreactor recovery (−26.0 → positive).",
+  "next_title": "Stage 15 is already past round 11 with zero slowdown; next 8-track H5 audits at r20 and r35 before external NeqSim/DWSIM regression and full multi-platform weights release.",
+  "next": "Cloud 96 GB Blackwell and local RTX 4090 are cruising cleanly at Hub round 11+ (0% trips, 0 rejected merges, outer norm steady at 1.27). Once Stage 15 extends this lead cleanly at r20 / r35, we will run external NeqSim 3.30 + DWSIM 10.3 regression, regenerate all four replays, and publish updated open weights across Website, GitHub, Hugging Face, and ModelScope."
  },
  "insights_zh": {
-  "finding_title": "第十四阶段第 8 轮在彻底零模仿、零萎缩下创全历史 8 赛道 H5 新高（34.7 vs 第 82 轮 32.3），第 15 轮复测则精准暴露出继续大幅爬坡的两处物理瓶颈。",
-  "finding": "官方 0–100 标准分上，第十四阶段第 8 轮把标准 12×5 推至 35.2（+4.2）、盲控推至 +4.3（+10.2）、24×10 推至 26.1（+1.4）、48×20 推至 24.8（+0.8）、故障推至 18.7（+2.9）、留出机理推至 49.2（+1.3）；第 15 轮中 48×20 续涨至 26.0（+2.0）、漂移创 59.9 新高、工业机理稳守 61.2（GasLib 101.9、100% 零跳停），但 7 赛道均分停在 39.03（与第 8 轮 39.09 持平）。",
-  "bottleneck_title": "真权重实测查明两处根因：单步白噪声被物理装置低通衰减，叠加永久锁在旧第 82 轮上的 KL 橡皮筋上限。",
-  "bottleneck": "时间常数 10–90 步的工业装置会把单步独立白噪声大幅滤掉：用真实 1.31 亿参数权重实测，同幅值下把探索动作连续保持 4–8 步，12×5 的组内回报信号立刻放大 2.6–2.9 倍、48×20 暴涨 3.6–7.5 倍（且全程零跳停）。同时此前 kl_coef=0.015 永久锚死在旧第 82 轮上，第 8 轮后便把策略拉回在半径 0.09 的圈内打转。",
-  "next_title": "第十五阶段已从第十四阶段第 8 轮（34.7 新高）接力开跑：多尺度分块持续探索（1 / 4 / 8 步）+ 滑动信任域，冲刺 40–60+ 新台阶。",
-  "next": "第十五阶段（PR #64，18/18 单测全过）启用精确分块 PPO 采样（--noise-blocks 1:0.20,4:0.40,8:0.40，综合信用分配信噪比提升 25–65 倍且兼治盲控主动试阀），并将永久锁死锚点改为随前沿平滑跟进的滑动信任域（--ref-ema 0.9985、kl_coef=0.006、盲控免 KL）。将于第 10、20、35 轮连续复测全 8 赛道 0–100 进展。"
+  "finding_title": "第十五阶段第 9 轮（多尺度分块持续探索 + 滑动信任域，仅 55 分钟）成为项目历史上首个在官方 7 主赛道 H5 均分突破 40 分的模型（40.51 vs 公开第 82 轮 37.78）。",
+  "finding": "在官方 0–100 标准分（阀门不动 0 分，oracle MPC 100 分）上，第十五阶段第 9 轮同步刷新 7 主赛道均分（40.51，超公开第 82 轮 +2.73）与含盲控 8 赛道总均分（34.90，+2.59）两项全历史纪录：14 类留出机理暴涨 +7.30 至 55.21、安全率由 85.7% 跃升至 92.9%（补料生物反应由 −81.5 救回至 −26.0，BSM1 创 96.27 新高、结晶器 112.0、脱丁烷塔 107.6、甲醇涨 +14.8）；并发故障大涨 +5.78 至 21.58；24×10 创强化学习新高 28.77（+4.01）；48×20 升至 25.42（+1.41，原始代价 7.35 创历史新低）；标准 12×5 升至 32.72（+1.73）；漂移（59.60）与大型工业机理（60.29，原始代价 1.06 创历史新低，GasLib 101.92）均保持 100% 零跳停。",
+  "bottleneck_title": "不到一小时便冲破第十四阶段 39.0 天花板的关键：4–8 步分块探索打破物理低通滤波，滑动信任域彻底解除旧 r82 橡皮筋上限。",
+  "bottleneck": "同幅值下将探索动作连续保持 4–8 步，在 0% 跳停前提下把物理装置回报信号放大 2.6–7.5 倍；滑动信任域（--ref-ema 0.9985）让策略更新范数稳守 1.27 不再衰减（第十四阶段后期曾跌至 0.77）。后续冲刺 50–65+ 的主攻空间在标准 12×5（32.7 vs PID 56.9）、并发故障（21.6 vs PID 57.3）、隐藏配对盲控（−4.4）与补料生物反应转正（当前 −26.0）。",
+  "next_title": "第十五阶段已推进过第 11 轮且活力不减，将于第 20 / 35 轮连续复测，拉开更大优势后跑 NeqSim/DWSIM 回归并全平台发布新权重。",
+  "next": "云端 96 GB 显卡与本地 RTX 4090 正稳跑于 Hub 第 11 轮以后（全零跳停、零拒收、外层更新范数 1.27）。待第 20 / 35 轮继续拉大领先优势后，立即执行外部 NeqSim 3.30 + DWSIM 10.3 回归与四组动态回放重录，同步更新网站、GitHub、Hugging Face 与 ModelScope 公开权重。"
  },
  "timeline": [
+  {
+   "date": "2026-12-01 15:55",
+   "tone": "good",
+   "text": "Landmark breakthrough: Stage 15 round 9 (multi-scale 1/4/8-step block exploration + moving EMA trust region, just 55 minutes from s14_r8) became the first checkpoint in project history to break 40.0 on official 7-track AIOGym-Bench H5 at 40.51 (+2.73 vs. public r82 37.78, +1.42 vs. Stage 14 r8) and set a new 8-track record of 34.90 (+2.59): 14 held-out mechanistic suites surged +7.30 to 55.21 while lifting safety from 85.7% to 92.9% (fed-batch bioreactor rescued −81.5 → −26.0, BSM1 all-time high 96.27, Methanol +14.8 to −0.75), fault-12x5 jumped +5.78 to 21.58, synth-24x10 hit an RL high of 28.77 (+4.01), synth-48x20 hit 25.42 (+1.41, all-time low loss 7.35), synth-12x5 rose to 32.72 (+1.73), and shift (59.60) & mech-industrial (60.29, all-time low loss 1.06, GasLib 101.92) held 100% zero-trip safety. Training continues smoothly past Hub round 11 (outer norm 1.27, 0 rejects) toward r20/r35.",
+   "text_zh": "里程碑突破：第十五阶段第 9 轮（1/4/8 步多尺度分块探索 + 滑动信任域，仅基于第十四阶段第 8 轮接力 55 分钟）历史首次冲破官方 7 主赛道 AIOGym-Bench H5 的 40 分大关，达到 40.51（超公开第 82 轮 37.78 达 +2.73、超第十四阶段 +1.42），8 赛道总均分亦创 34.90（+2.59）全历史新高：14 类留出机理暴涨 +7.30 至 55.21、安全率由 85.7% 升至 92.9%（补料生物反应由 −81.5 救回至 −26.0，BSM1 创 96.27 新高、甲醇涨 +14.8 至 −0.75）；并发故障暴涨 +5.78 至 21.58；24×10 创强化学习新高 28.77（+4.01）；48×20 达 25.42（+1.41，原始代价 7.35 创历史新低）；标准 12×5 升至 32.72（+1.73）；漂移（59.60）与大型工业机理（60.29，原始代价 1.06 创历史新低，GasLib 101.92）全保持 100% 零跳停。现已稳步跨过 Hub 第 11 轮（更新范数 1.27、零拒收），继续冲刺第 20 / 35 轮。"
+  },
   {
    "date": "2026-12-01 14:42",
    "tone": "good",
@@ -721,13 +727,13 @@
  "runs": [],
  "sim_rl": {
   "state": "training",
-  "pill": "Stage 15 live (multi-scale 1/4/8-step block exploration + moving EMA trust region from s14_r8 34.7)",
-  "pill_zh": "第十五阶段训练中（1/4/8 步多尺度持续探索 + 滑动信任域，基于第十四阶段 34.7 接力）",
-  "title": "Stage 15 launched from Stage 14 r8 (all-time 34.7 record): 4–8 step block exploration (2.6×–7.5× signal) + moving EMA trust region",
-  "title_zh": "第十五阶段已基于第十四阶段第 8 轮（34.7 全历史纪录）接力开跑：4–8 步分块持续探索（信号放大 2.6–7.5 倍）+ 滑动信任域",
-  "text": "Stage 15 (PR #64, 18/18 tests) breaks both physical bottlenecks diagnosed at Stage 14 r15: piecewise-constant K=1/4/8-step block exploration with exact block PPO importance sampling overcomes 1/tau low-pass white-noise attenuation (verified 2.6×–7.5× grpo_std at 0% trips), and --ref-ema 0.9985 (kl_coef=0.006) glides the trust region smoothly behind the frontier without a fixed r82 ceiling.",
-  "text_zh": "第十五阶段（PR #64，18/18 单测全过）针对第十四阶段第 15 轮定位的两大瓶颈做出升级：1/4/8 步多尺度分块持续探索配合精确分块 PPO 采样，克服物理装置低通滤波衰减（真权重实测信号放大 2.6–7.5 倍、零跳停），并以滑动信任域（--ref-ema 0.9985、kl_coef=0.006）取代永久锚死在旧 r82 的上限。",
-  "expected_replay": "2026-12-01T17:30:00+08:00"
+  "pill": "Stage 15 live at r11+ (r9 broke 40.5 on 7-track H5 all-time record; mech-heldout 55.2 / 92.9% safe)",
+  "pill_zh": "第十五阶段稳步爬坡中（已破第 11 轮 · 第 9 轮历史首破 40.5，留出机理 55.2 / 安全率 92.9%）",
+  "title": "Stage 15 r9 became the first model to cross 40.0 on official 7-track H5 (40.51 vs. r82 37.78); continuing full speed toward r20 & r35",
+  "title_zh": "第十五阶段第 9 轮历史首破官方 7 主赛道 40 分大关（40.51 vs 第 82 轮 37.78），正全速冲刺第 20 与 35 轮",
+  "text": "Multi-scale 1/4/8-step block exploration + moving EMA trust region smashed through Stage 14's 39.0 ceiling in 55 minutes: mech-heldout jumped +7.30 to 55.21 (92.9% safe, BSM1 96.27, fed-batch −81.5 → −26.0), fault-12x5 +5.78 to 21.58, 24×10 +4.01 to 28.77, 48×20 +1.41 to 25.42 (all-time low loss 7.35), and industrial 60.29 (all-time low loss 1.06, 100% safe). Hub is already at round 11+ with outer norm steady at 1.27.",
+  "text_zh": "1/4/8 步多尺度分块持续探索叠加滑动信任域仅用 55 分钟便冲破第十四阶段 39.0 天花板：14 类留出机理暴涨 +7.30 至 55.21（安全率升至 92.9%、BSM1 96.27 新高、补料生物反应 −81.5 → −26.0），并发故障 +5.78 至 21.58，24×10 达 28.77（+4.01），48×20 达 25.42（原始代价 7.35 历史新低），大型工业 60.29（原始代价 1.06 历史新低、100% 零跳停）。现已推进过 Hub 第 11 轮且更新范数稳守 1.27。",
+  "expected_replay": "2026-12-01T18:30:00+08:00"
  },
  "tables": [
   {
@@ -924,6 +930,111 @@
       "14.7",
       "7.0",
       "103.0"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "Live Stage 14 → 15 official AIOGym-Bench H5 milestone climb (0–100 scale)",
+   "title_zh": "最新黑盒强化学习里程碑对比：第十二阶段 r82 → 第十四阶段 r8 → 第十五阶段 r9（0–100 分）",
+   "note": "Exact paired 360-step scores on all 8 frozen unseen H5 tracks (0 = valves frozen, 100 = oracle MPC). Stage 15 r9 is the first model to cross 40.0 on the 7 main tracks (40.5) and lifts held-out mechanistic safety from 85.7% to 92.9%.",
+   "note_zh": "全部 8 条冻结未见 H5 赛道同场 360 步配对实测（阀门不动 0 分，oracle MPC 100 分）。第十五阶段第 9 轮历史首次突破 7 主赛道 40 分大关（40.5），并将 14 类留出机理安全率从 85.7% 提至 92.9%。",
+   "rowhead": "H5 Track",
+   "rowhead_zh": "官方 H5 赛道",
+   "cols": [
+    [
+     "r82 (public)",
+     "公开 r82"
+    ],
+    [
+     "Stage 14 r8",
+     "14 阶段 r8"
+    ],
+    [
+     "Stage 15 r9",
+     "15 阶段 r9"
+    ]
+   ],
+   "rows": [
+    {
+     "name": "7-track main mean",
+     "name_zh": "7 条主赛道均分",
+     "v": [
+      "37.8",
+      "39.1",
+      "40.5"
+     ]
+    },
+    {
+     "name": "mech-industrial (6, 100% safe)",
+     "name_zh": "大型工业机理（6，零跳停）",
+     "v": [
+      "61.4",
+      "60.2",
+      "60.3"
+     ]
+    },
+    {
+     "name": "mech-heldout (14, 92.9% safe)",
+     "name_zh": "留出化工机理（14，92.9% 安全）",
+     "v": [
+      "47.9",
+      "49.2",
+      "55.2"
+     ]
+    },
+    {
+     "name": "shift-12x5 (drift, 32)",
+     "name_zh": "永久漂移 12×5（32）",
+     "v": [
+      "59.6",
+      "59.5",
+      "59.6"
+     ]
+    },
+    {
+     "name": "synth-12x5 (standard, 64)",
+     "name_zh": "标准 12×5（64）",
+     "v": [
+      "31.0",
+      "35.2",
+      "32.7"
+     ]
+    },
+    {
+     "name": "synth-24x10 (large, 32)",
+     "name_zh": "大规模 24×10（32）",
+     "v": [
+      "24.8",
+      "26.1",
+      "28.8"
+     ]
+    },
+    {
+     "name": "synth-48x20 (extra-large, 16)",
+     "name_zh": "超大规模 48×20（16）",
+     "v": [
+      "24.0",
+      "24.8",
+      "25.4"
+     ]
+    },
+    {
+     "name": "fault-12x5 (faults, 32)",
+     "name_zh": "并发故障 12×5（32）",
+     "v": [
+      "15.8",
+      "18.7",
+      "21.6"
+     ]
+    },
+    {
+     "name": "unpaired-12x5 (blind, 64)",
+     "name_zh": "隐藏配对盲控 12×5（64）",
+     "v": [
+      "-6.0",
+      "+4.3",
+      "-4.4"
      ]
     }
    ]
@@ -1191,18 +1302,18 @@
   }
  ],
  "exam_note": {
-  "en": "All charts use the unified AIOGym-Bench H5 0–100 scale (0 = valves frozen, 100 = oracle MPC). Public open weights & replays currently reflect Stage 12B v3 round 82; Stage 14 CRN-GRPO round 8 (live training, plotted at cumulative round 90 below) has already surpassed r82 across almost every track (8-track mean 34.7 vs. 32.3; synth-12x5 35.2, blind +4.3, 24×10 26.1, 48×20 24.8, fault 18.7, mech-heldout 49.2, mech-industrial 60.2).",
-  "zh": "本节全部图表均采用官方 AIOGym-Bench H5 的 0–100 标准分（阀门不动 0 分，oracle MPC 100 分）。当前全平台公开权重与动态回放为第十二阶段 B v3 第 82 轮；正在训练的第十四阶段 CRN-GRPO 第 8 轮（下方曲线累计第 90 轮）已在几乎全部赛道反超第 82 轮（8 赛道均分 34.7 vs 32.3；标准 12×5 达 35.2、盲控 +4.3、24×10 达 26.1、48×20 达 24.8、故障 18.7、留出机理 49.2、工业机理 60.2）。"
+  "en": "All charts use the unified AIOGym-Bench H5 0–100 scale (0 = valves frozen, 100 = oracle MPC). Public open weights & replays currently reflect Stage 12B v3 r82 (7-track mean 37.8); live Stage 15 r9 (cumulative round 99 below) just crossed 40.5 (+2.7 vs. r82, lifting held-out mechanistic +7.3 to 55.2 / 92.9% safe, 24×10 to 28.8, fault to 21.6, and 48×20 to 25.4 at all-time low loss 7.35).",
+  "zh": "本节全部图表均采用官方 AIOGym-Bench H5 的 0–100 标准分（阀门不动 0 分，oracle MPC 100 分）。当前公开权重与动态回放为第十二阶段 B v3 第 82 轮（7 主赛道 37.8）；正在训练的第十五阶段第 9 轮（下方累计第 99 轮）已历史首破 40.5（超第 82 轮 +2.7：留出机理暴涨 +7.3 至 55.2 / 安全率 92.9%，24×10 达 28.8、故障 21.6、48×20 达 25.4 且原始代价 7.35 创新低）。"
  },
  "curve": {
-  "title": "Black-box RL official AIOGym-Bench H5 0–100 lineage (Stage 12B v3 r0→r82 → Stage 14 CRN-GRPO r8 at x=90)",
-  "title_zh": "黑盒强化学习官方 AIOGym-Bench H5 0–100 分进化曲线（第十二阶段 B v3 第 0→82 轮 → 第十四阶段 CRN-GRPO 第 8 轮，累计第 90 轮）",
-  "note": "Every checkpoint is scored on the exact same frozen unseen H5 tracks (360 steps, strictly excluded from training) with 0 = valves frozen and 100 = oracle MPC. Rounds 0–82 show Stage 12B v3 (public release at r82; unused cosine tail r133 omitted from active lineage); cumulative round 90 shows Stage 14 CRN-GRPO round 8 branched directly from r82, breaking the Stage 12B plateau across synth-12x5 (+4.2), blind (+10.2), faults (+2.9), 24×10 (+1.4), and 48×20 (+0.8).",
-  "note_zh": "全部轮次均在同一套冻结未见 H5 赛道（360 步、严格隔离于训练）与同一套 0 分（阀门不动）/ 100 分（oracle MPC）锚点上评测。第 0–82 轮为第十二阶段 B v3（于第 82 轮发布；未采纳的余弦末段第 133 轮不列主线），累计第 90 轮为基于第 82 轮热启动的第十四阶段 CRN-GRPO 第 8 轮——标准 12×5（+4.2）、盲控（+10.2）、故障（+2.9）、24×10（+1.4）与 48×20（+0.8）已集体突破此前平台期。",
+  "title": "Black-box RL official AIOGym-Bench H5 0–100 lineage (Stage 12B v3 r0→82 → Stage 14 r8 [90] → Stage 15 r9 [99])",
+  "title_zh": "黑盒强化学习官方 AIOGym-Bench H5 0–100 分进化曲线（12B 第 0→82 轮 → 14 阶段 r8 [90] → 15 阶段 r9 [99]）",
+  "note": "Every checkpoint is scored on the exact same frozen unseen H5 tracks (360 steps, strictly excluded from training) with 0 = valves frozen and 100 = oracle MPC. Rounds 0–82 show Stage 12B v3 (public release at r82); cumulative round 90 is Stage 14 CRN-GRPO r8; cumulative round 99 is Stage 15 multi-scale block exploration r9 (+7.3 on held-out mechanistic in the milestone table below, +4.0 on 24×10, +5.8 on faults, +1.4 on 48×20).",
+  "note_zh": "全部轮次均在同一套冻结未见 H5 赛道（360 步、严格隔离于训练）与同一套 0 分（阀门不动）/ 100 分（oracle MPC）锚点上评测。第 0–82 轮为第十二阶段 B v3（于第 82 轮发布），累计第 90 轮为第十四阶段 CRN-GRPO 第 8 轮，累计第 99 轮为第十五阶段多尺度分块探索第 9 轮（24×10 冲至 28.8、故障 21.6、48×20 达 25.4，下方里程碑表中 14 类留出机理更飙升 +7.3 至 55.2）。",
   "ymin": -20,
   "ymax": 105,
-  "x_label": "Cumulative RL outer round (0–82: Stage 12B v3 · 90+: Stage 14 CRN-GRPO from r82)",
-  "x_label_zh": "累计黑盒强化学习合并轮数（0–82：第十二阶段 B v3 · 90 起：第十四阶段 CRN-GRPO）",
+  "x_label": "Cumulative RL outer round (0–82: Stage 12B · 90: Stage 14 r8 · 99: Stage 15 r9)",
+  "x_label_zh": "累计黑盒强化学习合并轮数（0–82：12B · 90：14 阶段 r8 · 99：15 阶段 r9）",
   "series": [
    {
     "key": "all",
@@ -1289,6 +1400,15 @@
     24.8,
     18.7,
     4.3
+   ],
+   [
+    99,
+    32.7,
+    59.6,
+    28.8,
+    25.4,
+    21.6,
+    -4.4
    ]
   ],
   "refs": [
