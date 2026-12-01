@@ -1507,7 +1507,12 @@ def collect_rollout_chunk(
     prev_buf = torch.zeros(B, L, t_nmv, dtype=torch.float32)
     mem_buf = torch.zeros(B, L, t_ncv + t_nmv, net.mem, dtype=torch.float16) if net.mem else None
     rel_snaps = torch.zeros(B, n_snaps, SQ.rel_state_size(t_ncv, t_nmv), dtype=torch.float32) if net.rel else None
-    rel_true_snaps = torch.zeros(B, n_snaps, t_ncv, t_nmv, dtype=torch.float16) if (need_rel_labels and net.rel) else None
+    has_rel_truth = (not ready.is_mech) or (teacher is not None and teacher.gain_pub is not None)
+    rel_true_snaps = (
+        torch.zeros(B, n_snaps, t_ncv, t_nmv, dtype=torch.float16)
+        if (need_rel_labels and net.rel and has_rel_truth)
+        else None
+    )
 
     act_exec_buf = torch.zeros(B, L, t_nmv, dtype=torch.float32)
     act_raw_buf = torch.zeros(B, L, t_nmv, dtype=torch.float32)

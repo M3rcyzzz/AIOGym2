@@ -1231,6 +1231,34 @@ def test_stage14_crn_grpo_valid_masked_and_scale_invariant(tmp_path):
     assert last["iter"] == 1 and last["updates"] > 0
     assert math.isfinite(last["loss_pg"]) and math.isfinite(last["grad_norm"]) and math.isfinite(last["grpo_std"])
 
+    # Teacher-less mechanistic batches must skip rel_probe supervision rather than training on fake all-zero gain labels
+    fac_m = NoDiffEnvFactory(
+        size_weights=((12, 5, 1.0),),
+        batch_by_size={(12, 5): 2},
+        mech_prob=1.0,
+        mech_batch=2,
+        mech_fams_per_batch=1,
+        unpaired_prob=0.5,
+        faults_prob=0.0,
+        stay_min=1,
+        stay_max=1,
+        teacher_mode=None,
+        base_seed=44_001_000,
+    )
+    ready_m = fac_m.build_one(force_mech=True)
+    net_m = SQ.SeqAIO("d64,l2,h4,m8,g2,q,u,f1,r2", w=16)
+    ch_m, _ = collect_rollout_chunk(
+        net_m,
+        ready_m,
+        device=torch.device("cpu"),
+        rollout_steps=16,
+        snap_stride=8,
+        stochastic=False,
+        need_teacher=False,
+        need_rel_labels=True,
+    )
+    assert ch_m.rel_true_snaps is None
+
 
 
 
