@@ -341,6 +341,7 @@ def dagger_update_step(
     huber_beta: float = 0.15,
     smooth_act: float = 0.0,
     blind_anchor_coef: float = 0.0,
+    anchor_rejected: bool = False,
     rel_probe: Optional[nn.Linear] = None,
     rel_popt: Optional[torch.optim.Optimizer] = None,
     rel_id_coef: float = 0.02,
@@ -400,11 +401,13 @@ def dagger_update_step(
             total_loss = total_loss + float(smooth_act) * l_sm
             l_smooth_val = float(l_sm.detach().item())
 
-    # Optional blind-episode anti-forgetting anchor toward frozen hot-start actor (ZERO teacher peeking!)
+    # Optional anti-forgetting anchor toward frozen hot-start actor on blind episodes
+    # (or ALL non-teacher-supervised episodes — blind, drift, and weak-teacher mech — when anchor_rejected=True)
     l_blind_anc_val = 0.0
     has_blind_anc = False
     if blind_anchor_coef > 0.0 and mb.get("ref_mean") is not None:
-        blind_m = (1.0 - told_f) * valid_f * mask
+        anc_ep = (1.0 - told_f * tgate_f) if anchor_rejected else (1.0 - told_f)
+        blind_m = anc_ep * valid_f * mask
         bm_den = blind_m.sum()
         if float(bm_den.item()) > 0.0:
             a_ref = torch.tanh(mb["ref_mean"].float()) * mask
@@ -751,6 +754,9 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--persist-w", type=float, default=0.60, help="Bounded extra weight on persistent steady-state offset steps")
     ap.add_argument("--smooth-act", type=float, default=0.0, help="Anti-chatter smoothness penalty on consecutive told student moves")
     ap.add_argument("--blind-anchor-coef", type=float, default=0.0, help="Anti-forgetting anchor on blind episodes toward frozen --init actor (ZERO teacher peeking)")
+    ap.add_argument("--anchor-rejected", action="store_true", help="Extend --blind-anchor-coef to ALL non-teacher-supervised episodes (blind + drift + weak-teacher mech)")
+    ap.add_argument("--onpolicy-teacher-gate", action="store_true", help="Stage A clean DART on-teacher-policy BC mode: gates to winning low-sat StaticMPC episodes, tiles full 0..L with cover_start+ahead, and routes drift/blind/rejected episodes to student+anchor")
+    ap.add_argument("--dagger-epochs", type=int, default=2, help="Deterministic epochs per chunk when --onpolicy-teacher-gate is set in --mode dagger")
     ap.add_argument("--adv-gate-teacher", action="store_true", help="Precompute Hold+Teacher baselines on CPU and gate DAgger to episodes where teacher beats Hold & student")
     ap.add_argument("--baseline-steps", type=int, default=256, help="Steps used in CPU prefetcher for Hold+Teacher baseline screening")
 
@@ -999,6 +1005,8 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
             reward_mode=a.reward_mode,
             cover_start=bool(a.cover_start),
             adv_gate_teacher=bool(a.adv_gate_teacher),
+            onpolicy_teacher_gate=bool(a.onpolicy_teacher_gate),
+            anchor_rejected=bool(a.anchor_rejected),
             split_std=bool(a.split_std),
             dim_scale_std=bool(a.dim_scale_std),
             teacher_bc_prob=float(a.teacher_bc_prob),
@@ -1015,7 +1023,7 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
     batch_by_size = {(12, 5): a.batch_12, (24, 10): a.batch_24, (48, 20): a.batch_48}
     need_teacher = (a.mode == "dagger") or (a.dagger_aux > 0.0)
     seed_base = sanitize_train_seed(a.seed + start_row * 1009 + (hash(a.diloco_worker) & 0xFFFF))
-    precompute_baselines = bool(a.adv_gate_teacher) or (a.reward_mode in ("hold_norm", "h5_score", "h5_log"))
+    precompute_baselines = bool(a.adv_gate_teacher) or bool(a.onpolicy_teacher_gate) or (a.reward_mode in ("hold_norm", "h5_score", "h5_log"))
     factory = NoDiffEnvFactory(
         size_weights=size_weights,
         batch_by_size=batch_by_size,
@@ -1204,7 +1212,8 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
                     need_rel_labels=(rel_probe is not None),
                     reward_mode=a.reward_mode,
                     adv_gate_teacher=bool(a.adv_gate_teacher),
-                    ref_net=ref_net,
+                    onpolicy_teacher_gate=bool(a.onpolicy_teacher_gate),
+                    ref_net=(None if a.onpolicy_teacher_gate else ref_net),
                     state_in=active_state,
                     actor_h_in=active_h,
                     actor_prev_in=active_prev,
@@ -1247,7 +1256,6 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
                     if active_ready.teacher is not None:
                         active_ready.teacher.restart(failed_m)
 
-                replay.add(chunk)
                 row_env_steps += int(cinfo["env_steps"])
                 _acc(
                     dict(
@@ -1255,47 +1263,108 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
                         fail=cinfo["fail_rate"],
                         roll_act_rms=cinfo["act_rms"],
                         roll_act_sat=cinfo["act_sat"],
+                        bc_t_rms=cinfo["teacher_act_rms"],
+                        bc_t_sat=cinfo["teacher_act_sat"],
                         tgate=cinfo["teacher_gate_frac"],
                         is_mech=1.0 if chunk.is_mech else 0.0,
                     )
                 )
 
-                for _ in range(max(1, int(a.updates_per_chunk))):
-                    cur_lr = (
-                        diloco.hub_lr
-                        if (diloco is not None and diloco.hub_lr is not None)
-                        else _lr_schedule(updates, a.total_updates, a.lr, a.warmup)
-                    )
-                    _set_opt_lr(opt, cur_lr)
-                    avail = replay.sizes_ready()
-                    # Bias 50% toward just-collected dims so on-policy DAgger stays ultra-fresh
-                    pick_dims = chunk.dims if float(torch.rand(1, generator=sample_rng).item()) < 0.5 else avail[int(torch.randint(len(avail), (1,), generator=sample_rng).item())]
-                    mb = replay.sample_subwindow(
+                if a.onpolicy_teacher_gate:
+                    # Clean full-trajectory (t = 0..L-1) deterministic tiling with exact ahead=w context
+                    # and truncation-matched ref_net.steps_parallel anchor on blind/drift/rejected episodes!
+                    mbs_cpu = slice_deterministic_subwindows(
+                        [chunk],
                         ahead=a.ahead,
                         win_len=a.win_len,
-                        batch_size=_tb_for_dims(pick_dims),
-                        dims=pick_dims,
+                        batch_size=_tb_for_dims(chunk.dims),
                         rng=sample_rng,
-                        device=device,
+                        cover_start=bool(a.cover_start),
                     )
-                    ust = dagger_update_step(
-                        net,
-                        opt,
-                        mb,
-                        huber_beta=a.huber_beta,
-                        smooth_act=a.smooth_act,
-                        blind_anchor_coef=a.blind_anchor_coef,
-                        rel_probe=rel_probe,
-                        rel_popt=rel_popt,
-                        rel_id_coef=a.rel_id_coef,
-                        clip=a.clip,
-                        grad_ckpt=a.grad_ckpt,
-                    )
-                    if ema is not None:
-                        ema.update(net)
-                    updates += 1
-                    row_updates += 1
-                    _acc(ust)
+                    if ref_net is not None and a.blind_anchor_coef > 0.0:
+                        ref_net.eval()
+                        with torch.no_grad():
+                            for mb_c in mbs_cpu:
+                                mb_d = move_minibatch(mb_c, device)
+                                rmean_p, _, _, _ = ref_net.steps_parallel(
+                                    mb_d["obs"],
+                                    mb_d["prev"],
+                                    mem_in=mb_d["mem_in"],
+                                    rel0=mb_d["rel0"],
+                                    ahead=mb_d["ahead"],
+                                    need_read=False,
+                                    grad_ckpt=False,
+                                    return_aux=False,
+                                )
+                                mb_c["ref_mean"] = rmean_p.cpu()
+                    for _ in range(max(1, int(a.dagger_epochs))):
+                        order = torch.randperm(len(mbs_cpu), generator=sample_rng).tolist() if len(mbs_cpu) > 1 else [0]
+                        for mi in order:
+                            cur_lr = (
+                                diloco.hub_lr
+                                if (diloco is not None and diloco.hub_lr is not None)
+                                else _lr_schedule(updates, a.total_updates, a.lr, a.warmup)
+                            )
+                            _set_opt_lr(opt, cur_lr)
+                            mb = move_minibatch(mbs_cpu[mi], device)
+                            ust = dagger_update_step(
+                                net,
+                                opt,
+                                mb,
+                                huber_beta=a.huber_beta,
+                                smooth_act=a.smooth_act,
+                                blind_anchor_coef=a.blind_anchor_coef,
+                                anchor_rejected=bool(a.anchor_rejected),
+                                rel_probe=rel_probe,
+                                rel_popt=rel_popt,
+                                rel_id_coef=a.rel_id_coef,
+                                clip=a.clip,
+                                grad_ckpt=a.grad_ckpt,
+                            )
+                            if ema is not None:
+                                ema.update(net)
+                            updates += 1
+                            row_updates += 1
+                            _acc(ust)
+                else:
+                    replay.add(chunk)
+                    for _ in range(max(1, int(a.updates_per_chunk))):
+                        cur_lr = (
+                            diloco.hub_lr
+                            if (diloco is not None and diloco.hub_lr is not None)
+                            else _lr_schedule(updates, a.total_updates, a.lr, a.warmup)
+                        )
+                        _set_opt_lr(opt, cur_lr)
+                        avail = replay.sizes_ready()
+                        # Bias 50% toward just-collected dims so on-policy DAgger stays ultra-fresh
+                        pick_dims = chunk.dims if float(torch.rand(1, generator=sample_rng).item()) < 0.5 else avail[int(torch.randint(len(avail), (1,), generator=sample_rng).item())]
+                        mb = replay.sample_subwindow(
+                            ahead=a.ahead,
+                            win_len=a.win_len,
+                            batch_size=_tb_for_dims(pick_dims),
+                            dims=pick_dims,
+                            rng=sample_rng,
+                            device=device,
+                        )
+                        ust = dagger_update_step(
+                            net,
+                            opt,
+                            mb,
+                            huber_beta=a.huber_beta,
+                            smooth_act=a.smooth_act,
+                            blind_anchor_coef=a.blind_anchor_coef,
+                            anchor_rejected=bool(a.anchor_rejected),
+                            rel_probe=rel_probe,
+                            rel_popt=rel_popt,
+                            rel_id_coef=a.rel_id_coef,
+                            clip=a.clip,
+                            grad_ckpt=a.grad_ckpt,
+                        )
+                        if ema is not None:
+                            ema.update(net)
+                        updates += 1
+                        row_updates += 1
+                        _acc(ust)
 
             # ------------------------------------------------------------------
             # STAGE B: Belief-Aware Asymmetric PPO / GRPO (+ optional clean on-policy StaticMPC BC)

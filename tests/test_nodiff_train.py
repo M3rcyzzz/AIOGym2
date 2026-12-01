@@ -1081,6 +1081,59 @@ def test_stage13e_cover_start_ahead128_and_h5_log(tmp_path):
     assert math.isfinite(last["mean_raw_return"]) and math.isfinite(last["grad_norm"])
 
 
+def test_stage13f_dart_onpolicy_bc_and_anchor_rejected(tmp_path):
+    """Verify clean Stage A DART on-teacher-policy BC (`--onpolicy-teacher-gate --anchor-rejected`):
+    - Accepts low-sat winning StaticMPC episodes (including multi_fault_stress)
+    - Routes blind, drift, and weak-teacher episodes to frozen ref_net self-distillation anchor
+    - Tiles full t = 0..L-1 with cover_start=True and exact ahead=w context."""
+    from aio.nodiff_train import train
+
+    out_dir = tmp_path / "stage13f_dart_bc"
+    last = train(
+        [
+            "--mode", "dagger",
+            "--out", str(out_dir),
+            "--seq", "d64,l2,h4,m8,g2,q,u,f1,r2",
+            "--w", "16",
+            "--device", "cpu",
+            "--no-grad-ckpt",
+            "--mixture", "stage13_h5",
+            "--sizes", "12x5:1.0",
+            "--batch-12", "4",
+            "--mech-prob", "0.0",
+            "--unpaired", "0.25",
+            "--faults", "0.25",
+            "--stay-min", "1",
+            "--stay-max", "1",
+            "--prefetch-workers", "0",
+            "--teacher", "static",
+            "--teacher-horizon", "24",
+            "--teacher-relin", "0",
+            "--teacher-mix", "1.0",
+            "--teacher-noise", "0.03",
+            "--onpolicy-teacher-gate",
+            "--anchor-rejected",
+            "--blind-anchor-coef", "0.35",
+            "--dagger-epochs", "1",
+            "--rollout-steps", "32",
+            "--ahead", "16",
+            "--win-len", "16",
+            "--snap-stride", "8",
+            "--baseline-steps", "24",
+            "--train-batch", "4",
+            "--rows", "2",
+            "--save-every", "1",
+            "--eval-snap-every", "0",
+            "--seed", "43800000",
+        ]
+    )
+    assert last["iter"] == 2 and last["updates"] > 0
+    assert math.isfinite(last["loss_act"]) and math.isfinite(last["loss_blind_anc"])
+    assert math.isfinite(last["grad_norm"]) and "bc_t_rms" in last and "bc_t_sat" in last
+    assert last["bc_t_sat"] < 0.15
+
+
+
 
 
 
