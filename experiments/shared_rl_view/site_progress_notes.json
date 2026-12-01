@@ -1,26 +1,32 @@
 {
- "as_of": "2026-12-01T07:57:00+08:00",
+ "as_of": "2026-12-01T09:52:00+08:00",
  "status": {
-  "pill": "Stage 13D live (exact H5-score PPO + closed-loop MPC aux) · Public weights: Stage 12B v3 r82",
-  "pill_zh": "第十三阶段 D 训练中（H5 原生对称分制 PPO + 纯闭环老师辅助）· 公开权重：第十二阶段 B v3 第 82 轮"
+  "pill": "Stage 13E live (full 128-step context + cold-start + H5-log PPO) · Public weights: Stage 12B v3 r82",
+  "pill_zh": "第十三阶段 E 训练中（全 128 步窗口 + 冷启动 + 非饱和 H5-log PPO）· 公开权重：第十二阶段 B v3 第 82 轮"
  },
  "insights": {
   "finding_title": "On the official AIOGym-Bench H5 0–100 scale (0 = valves frozen, 100 = oracle MPC), Stage 12B v3 r82 beats static-model MPC on industrial plants and drift, and beats PID on large 24×10 / 48×20 plants.",
   "finding": "With 100% zero-trip safety across all synthetic and industrial suites, r82 scores 61.4 on mech-industrial (+28.8 over static-model MPC 32.6), 59.6 on permanent drift shift-12x5 (+16.5 over MPC 43.1), 24.8 on 24×10 (+12.3 over PID 12.5), and 24.0 on 48×20 (+25.6 over PID −1.6). Zero-shot mechanistic highlights include Crystallizer 112.4, Debutanizer 108.2, GasLib-24 100.5, Williams–Otto 98.6, BSM1 95.0, VAM 87.7, and FCCU 49.4; external commercial simulators reach 93.8 (NeqSim) and 90.8 (DWSIM).",
   "bottleneck_title": "The 0–100 benchmark exposes four clear gaps: standard synth-12x5 (31.0), concurrent faults (15.8), blind pairing (−6.0), and fed-batch bioreactor (−81.5).",
   "bottleneck": "In-spec rates alone masked large tracking-cost gaps: synth-12x5 still trails self-tuning PID (56.9) and static-model MPC (75.1), fault-12x5 trails PID (57.3), unpaired-12x5 stays near hold, and a single fed-batch bioreactor failure pulls mech-heldout down to 47.9 (85.7% safe) vs. PID 78.4.",
-  "next_title": "Stage 13D is live after Stage 13C set records on faults (30.1, +14.3), held-out mechanistic (61.6, 92.9% safe), and blind control (+2.5, +8.5).",
-  "next": "Stage 13C r11 first beat r82 overall (39.20 vs. 37.78; 24×10 27.8, 48×20 27.1), and r23 surged to 30.1 on fault-12x5 (+14.3), 61.6 on mech-heldout (+13.6, fedbatch_bio −81.5 → +42.2), and +2.5 on blind unpaired-12x5 (+8.5). Tracing why 48×20 then shrank to act_rms 0.027 exposed an 11:1 asymmetric risk penalty (+1 upside vs. −11 downside) that made freezing valves beat acting on 20-valve plants. Stage 13D switches to exact H5-aligned symmetric rewards (--reward-mode h5_score: Hold=0, Oracle=+1, smooth −1.5 floor, −6/(1−γ) trip cliff) to keep all sizes active and climbing together."
+  "next_title": "Stage 13E is live after per-unit forensic tracing exposed four structural root causes behind −100 tail units.",
+  "next": "Although r82 already scores 64.5 median on synth-12x5 and 60.6 median on 24×10, ~15–20% tail units hit −100. Step-by-step tracing against static-model MPC exposed four concrete bugs: (1) training windows skipped steps t = 0..63 completely, leaving cold-start calm kicks (rms 0.08–0.12 at zero error) and early blind probing untrained; (2) 64-step prefix context truncated 80–128 step dead times on failing units vs. 128-step deployment; (3) Stage 13D's step-level −1.5·tanh cap lost 93% of its gradient past 4× Hold; and (4) zone-CV limit violations were underweighted vs. their 10× penalty. Stage 13E fixes all four (100% t = 0..383 exact 128-step tiling, non-saturating h5_log reward, 8× zone-violation BC weight) on cloud 96 GB Blackwell + RTX 4090 (RTX 5090 joins at 10:30)."
  },
  "insights_zh": {
   "finding_title": "回到官方 AIOGym-Bench H5 的 0–100 标准基准分（阀门不动 0 分，oracle MPC 100 分）：第十二阶段 B v3 第 82 轮在大尺寸耦合、工况漂移与大型工业机理上优势明确。",
   "finding": "在全部随机与大型工业赛道 100% 零跳停前提下，第 82 轮在大型工业机理（61.4，超静态模型MPC 32.6 达 +28.8）与永久漂移 shift-12x5（59.6，超 MPC 43.1 达 +16.5）大幅领先静态模型MPC，在 24×10（24.8 vs PID 12.5）与 48×20（24.0 vs PID −1.6）大幅领先自整定PID；零样本机理单项结晶器 112.4、脱丁烷塔 108.2、GasLib-24 100.5、Williams–Otto 98.6、BSM1 95.0、VAM 87.7、FCCU 49.4，外部商业仿真 NeqSim 93.8、DWSIM 90.8 双胜 PID。",
   "bottleneck_title": "0–100 标准基准分同时清晰暴露四处主要短板：标准 12×5（31.0）、并发故障（15.8）、隐藏配对盲控（−6.0）与补料生物反应（−81.5）。",
   "bottleneck": "单纯看达标率容易掩盖稳态跟踪代价差距：标准 synth-12x5 仍明显落后自整定PID（56.9）与静态模型MPC（75.1），并发故障 fault-12x5 落后 PID（57.3），完全隐藏配对盲控仍在 0 分附近，且补料分批生物反应器单厂拖累使 14 类留出机理均分停在 47.9（安全率 85.7% vs PID 78.4）。",
-  "next_title": "第十三阶段 C 已将并发故障拉至 30.1（+14.3）、留出机理拉至 61.6（安全率 92.9%）、盲控拉至 +2.5（+8.5），现已切入消除大尺寸萎缩陷阱的第十三阶段 D。",
-  "next": "第十三阶段 C 第 11 轮在 7 条主赛道均分上首超第 82 轮（39.20 vs 37.78；24×10 达 27.8、48×20 达 27.1），第 23 轮更将故障推至 30.1（+14.3）、留出机理推至 61.6（补料生物反应 −81.5 → +42.2）、盲控推至 +2.5（+8.5）。排查发现随后 48×20 动作幅值萎缩至 0.027 的根因是 11:1 不对称惩罚（做对比不动最多 +1，失手扣至 −11），迫使 20 阀装置选择冻结阀门。第十三阶段 D 已切换为严格对齐官方 H5 分制的对称回报（--reward-mode h5_score：不动 0、oracle +1、负分区平滑封顶 −1.5、跳停仍 4 倍严惩），协同拉升全尺寸成绩。"
+  "next_title": "逐台根因定位揪出拖垮长尾的四处结构性缺陷，现已合入修复并全面切入第十三阶段 E。",
+  "next": "第 82 轮在 synth-12x5 与 24×10 的中位分其实已达 64.5 与 60.6，均分主要被约 15–20% 的 −100 分长尾装置拖垮。逐拍对比静态模型MPC 后坐实四处底层缺陷：（1）此前训练切片跳过每回合前 64 步，导致冷启动误踢（零误差时猛动 0.08–0.12）与早期盲控试阀全程零梯度；（2）训练仅给 64 步前文，短于在线部署的 128 步窗口与坏例 80–128 步纯滞后；（3）13D 的逐拍 −1.5·tanh 封顶在 4 倍基准外丢失 93% 梯度，放任振荡抬头；（4）区间约束越限权重偏低。第十三阶段 E 已一次性修齐四项（t = 0..383 全覆盖 + 精确 128 步前文 + 非饱和 h5_log 回报 + 8 倍区间约束加权），云端 96 GB 与本地 RTX 4090 已开跑（RTX 5090 于 10:30 并网成三卡）。"
  },
  "timeline": [
+  {
+   "date": "2026-12-01 09:52",
+   "tone": "bad",
+   "text": "Early Stage 13D audit at round 13 kept valve activity healthy and lifted fault-12x5 (+5.5 to 21.3) and unpaired-12x5 (+5.2 to −0.8, median +16.1), but dropped on 24×10 (−10.3 to 14.5), 48×20 (−8.4 to 15.6), and mech-heldout (−3.7 to 44.2; 7-track mean 34.73 vs. r82 37.78). Per-unit forensic tracing exposed four deep structural bugs: (1) step-level −1.5·tanh cap dulled >4× Hold blowup penalties by 93%; (2) training windows had zero gradient on cold-start steps t = 0..63, leaving calm-start kicks (rms 0.08–0.12 at zero error) and early blind probing untrained; (3) 64-step prefix context truncated 80–128 step dead times vs. 128-step deployment; and (4) zone-CV limit violations were underweighted vs. their 10× cost. Stopped 13D early (weights archived), landed all four fixes in PR #56 (15/15 tests passed), and hot-swapped live into Stage 13E on cloud 96 GB Blackwell + RTX 4090 (RTX 5090 joins at 10:30).",
+   "text_zh": "第十三阶段 D 第 13 轮提前体检虽保住了阀门活跃度并拉升故障（+5.5 至 21.3）与盲控（+5.2 至 −0.8、中位 +16.1），但 24×10（−10.3 至 14.5）、48×20（−8.4 至 15.6）与留出机理（−3.7 至 44.2）回落，7 赛道均分降至 34.73（低于第 82 轮 37.78）。随即逐台逐拍深挖定位出四处底层缺陷：（1）逐拍 −1.5·tanh 封顶在 4 倍基准外丢掉 93% 惩罚梯度；（2）训练切片一直跳过前 64 步冷启动，导致零误差误踢（幅值 0.08–0.12）与早期盲控试阀全程零梯度；（3）训练前文仅 64 步，截断了坏例 80–128 步纯滞后且与在线 128 步窗口失配；（4）区间约束越限加权偏轻。已果断止损停掉 13D（权重日志完整保留），合入 PR #56 一次性修齐四项（15/15 单测全过），并原地热切第十三阶段 E 双卡开跑（本地 RTX 5090 将于 10:30 并网成三卡）。"
+  },
   {
    "date": "2026-12-01 07:57",
    "tone": "good",
@@ -691,13 +697,13 @@
  "runs": [],
  "sim_rl": {
   "state": "training",
-  "pill": "Stage 13D live (Colab 96 GB Blackwell + RTX 4090; RTX 5090 joins 10:30) · exact H5-score PPO",
-  "pill_zh": "第十三阶段 D 训练中（云端 96 GB + 本地 RTX 4090；RTX 5090 10:30 并网）· H5 对称分制 PPO",
-  "title": "Stage 13C hit 61.6 on mech-heldout (+13.6, 92.9% safe), 30.1 on faults (+14.3) & +2.5 blind; upgraded live to Stage 13D exact H5-score reward to cure 48×20 valve-freezing",
-  "title_zh": "第十三阶段 C 将留出机理推至 61.6（+13.6）、并发故障推至 30.1（+14.3）、盲控推至 +2.5；已原地升级第十三阶段 D（H5 原生对称分制）根治 48×20 动作萎缩",
-  "text": "Stage 13C r11 set an overall 7-track record of 39.20 (+1.42 vs. r82; 24×10 27.8, 48×20 27.1), and r23 surged to 61.6 on mech-heldout (fedbatch_bio −81.5 → +42.2, 92.9% safe), 30.1 on fault-12x5 (+14.3), and +2.5 on unpaired-12x5 (+8.5, −28% loss). Action-RMS trace showed an 11:1 asymmetric downside cap (+1 vs. −11) slowly forced 48×20 valves toward Hold (act_rms 0.027). Stage 13D is now live on cloud 96 GB Blackwell + RTX 4090 with exact H5-aligned symmetric rewards (Hold=0, Oracle=+1, smooth −1.5 floor, 4× trip cliff) + dim-scaled std + 25% pure closed-loop StaticMPC aux.",
-  "text_zh": "第十三阶段 C 第 11 轮刷新 7 条主赛道官方均分纪录至 39.20（24×10 达 27.8、48×20 达 27.1），第 23 轮进一步刷新留出机理 61.6（补料生物反应 −81.5 → +42.2、安全率 92.9%）、并发故障 30.1（+14.3）与盲控 +2.5（+8.5、代价降 28%）。幅值轨迹排查定位出 11:1 不对称惩罚（做对最多 +1、失手扣至 −11）缓慢迫使 48×20 退化成不动阀门（act_rms 跌至 0.027）。第十三阶段 D 已在云端 96 GB 与本地 RTX 4090 原地开跑，改用严格对齐 H5 0–100 公式的对称回报（不动 0、oracle +1、平滑封顶 −1.5、跳停 4 倍严惩）并保留按尺寸缩放探索与纯闭环老师辅助。",
-  "expected_replay": "2026-12-01T10:45:00+08:00"
+  "pill": "Stage 13E live (Colab 96 GB Blackwell + RTX 4090; RTX 5090 joins 10:30) · full 128-step + h5_log PPO",
+  "pill_zh": "第十三阶段 E 训练中（云端 96 GB + 本地 RTX 4090；RTX 5090 10:30 并网）· 全 128 步 + h5_log PPO",
+  "title": "Forensic trace exposed 4 structural bugs behind −100 tail units (skipped cold start, 64-vs-128 context, tanh saturation, zone weighting); Stage 13E fixes all 4",
+  "title_zh": "逐台排查揪出四处底层缺陷（前 64 步冷启动未训、64/128 窗口失配、tanh 封顶失敏、区间越限偏轻）；第十三阶段 E 一次性修齐开跑",
+  "text": "Early Stage 13D r13 audit (34.73 7-track mean) proved step-level −1.5·tanh dulled >4× Hold blowup penalties, while per-unit step traces revealed training never updated cold-start steps t = 0..63, truncated 80–128 step dead times to 64-step context, and underweighted 10× zone-CV ceiling violations. Stage 13E (PR #56) lands 100% t = 0..383 exact 128-step tiling, non-saturating h5_log rewards (linear to 4× Hold + C^1 log tail, −12/(1−γ) trip cliff), and 35% drift-filtered closed-loop MPC BC with 8× zone weighting.",
+  "text_zh": "第十三阶段 D 第 13 轮体检（均分 34.73）坐实逐拍 −1.5·tanh 封顶会钝化 4 倍以上振荡惩罚，逐台逐拍排查更揪出训练从未覆盖前 64 步冷启动、64 步前文截断 80–128 步纯滞后且区间越限加权偏轻。第十三阶段 E（PR #56）已上线 t = 0..383 全覆盖 + 精确 128 步窗口、4 倍线性加非饱和对数尾的 h5_log 回报（跳停 12 倍悬崖），以及 35% 过滤漂移后的纯闭环静态模型MPC 8 倍区间加权辅助。",
+  "expected_replay": "2026-12-01T13:00:00+08:00"
  },
  "tables": [
   {
@@ -968,22 +974,40 @@
  ],
  "train_labels": [
   {
+   "prefix": "sq-nodiff-13e",
+   "en": "Cloud 96 GB · Stage 13E Full-Context + H5-Log PPO",
+   "zh": "云端 96 GB · 第十三阶段 E 全窗口 + H5-log PPO",
+   "show": true
+  },
+  {
+   "prefix": "muloco-nd13e-g",
+   "en": "Local RTX 5090 · Stage 13E Full-Context + H5-Log PPO",
+   "zh": "本地 RTX 5090 · 第十三阶段 E 全窗口 + H5-log PPO",
+   "show": true
+  },
+  {
+   "prefix": "muloco-nd13e-b",
+   "en": "Local RTX 4090 · Stage 13E Full-Context + H5-Log PPO",
+   "zh": "本地 RTX 4090 · 第十三阶段 E 全窗口 + H5-log PPO",
+   "show": true
+  },
+  {
    "prefix": "sq-nodiff-13d",
    "en": "Cloud 96 GB · Stage 13D Exact H5-Score PPO",
    "zh": "云端 96 GB · 第十三阶段 D 原生 H5 分制 PPO",
-   "show": true
+   "show": false
   },
   {
    "prefix": "muloco-nd13d-g",
    "en": "Local RTX 5090 · Stage 13D Exact H5-Score PPO",
    "zh": "本地 RTX 5090 · 第十三阶段 D 原生 H5 分制 PPO",
-   "show": true
+   "show": false
   },
   {
    "prefix": "muloco-nd13d-b",
    "en": "Local RTX 4090 · Stage 13D Exact H5-Score PPO",
    "zh": "本地 RTX 4090 · 第十三阶段 D 原生 H5 分制 PPO",
-   "show": true
+   "show": false
   },
   {
    "prefix": "sq-nodiff-13c",
