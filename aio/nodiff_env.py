@@ -74,7 +74,7 @@ EVAL_SEED_RANGES: tuple[tuple[int, int], ...] = (
 
 _DRIFT_NONLINEAR_FIDS: frozenset[int] = frozenset(
     FAMILY_IDS[name]
-    for name in ("strong_nonlinear", "grade_transition", "turndown", "multi_fault_stress")
+    for name in ("strong_nonlinear", "grade_transition", "turndown")
     if name in FAMILY_IDS
 )
 
@@ -1456,7 +1456,7 @@ def collect_rollout_chunk(
 
     # Per-unit Hold normalization scale (`AIOGym-Bench H5` aligned: every unit contributes equally)
     use_hold_scale = reward_mode in ("hold_norm", "h5_score", "h5_log")
-    if use_hold_scale:
+    if use_hold_scale or onpolicy_teacher_gate:
         if ready.hold_loss is not None:
             hold_l_cpu = ready.hold_loss.detach().float().cpu()
             tau_f = float(ready.tau_floor if ready.tau_floor is not None else max(0.1 * float(hold_l_cpu.median().item()), 1.0))
@@ -1464,8 +1464,8 @@ def collect_rollout_chunk(
             hold_l_cpu, _, _, tau_f = compute_hold_and_teacher_baseline(
                 batch, None, steps=min(L, HORIZON), compute_teacher=False
             )
-        unit_scale_cpu = hold_l_cpu.clamp_min(tau_f)
-        hold_ref_dev: Optional[torch.Tensor] = hold_l_cpu.to(device=device, dtype=torch.float32)
+        unit_scale_cpu = hold_l_cpu.clamp_min(tau_f) if use_hold_scale else torch.ones(B, dtype=torch.float32)
+        hold_ref_dev: Optional[torch.Tensor] = hold_l_cpu.to(device=device, dtype=torch.float32) if use_hold_scale else None
     else:
         hold_l_cpu = ready.hold_loss.detach().float().cpu() if ready.hold_loss is not None else None
         unit_scale_cpu = torch.ones(B, dtype=torch.float32)
@@ -1477,6 +1477,10 @@ def collect_rollout_chunk(
         teacher_driven_cpu = told_cpu & (torch.rand(B, generator=g_cpu) < float(teacher_mix))
         if adv_gate_teacher and ready.teacher_ok is not None:
             teacher_driven_cpu = teacher_driven_cpu & ready.teacher_ok.bool().cpu()
+        if onpolicy_teacher_gate and not ready.is_mech and getattr(batch, "family_id", None) is not None:
+            fids_cpu_0 = batch.family_id.detach().cpu()
+            for bad_fid in _DRIFT_NONLINEAR_FIDS:
+                teacher_driven_cpu = teacher_driven_cpu & (fids_cpu_0 != int(bad_fid))
     else:
         teacher_driven_cpu = torch.zeros(B, dtype=torch.bool)
     teacher_driven_dev = teacher_driven_cpu.to(device=device)
