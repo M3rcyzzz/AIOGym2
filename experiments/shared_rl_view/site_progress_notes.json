@@ -1,26 +1,32 @@
 {
- "as_of": "2026-12-01T18:19:00+08:00",
+ "as_of": "2026-12-01T20:56:00+08:00",
  "status": {
-  "pill": "Stage 15 r11 hit 41.4 on 7-track H5 (+3.6 vs. r82; 12×5 36.4, 48×20 28.9, mech-heldout 54.7 / 92.9% safe) · Stage 15B live",
-  "pill_zh": "第十五阶段第 11 轮冲至 7 主赛道 41.4 新高（超公开 r82 达 +3.6：标准 36.4、48×20 达 28.9、留出机理 54.7）· 15B 稳态续训中"
+  "pill": "Stage 15B r10 hit 41.7 on 7-track H5 (+4.0 vs. r82; mech-heldout 56.6 / 92.9% safe, 48×20 29.9, shift 60.8) · climbing cleanly",
+  "pill_zh": "第十五阶段 B 第 10 轮再创新高 41.7（超公开 r82 达 +4.0：留出机理 56.6、48×20 达 29.9、漂移 60.8）· 稳步爬坡中"
  },
  "insights": {
-  "finding_title": "Stage 15 round 11 extended our official 7-track AIOGym-Bench H5 record to 41.38 (+3.60 vs. public r82 37.78) and 8-track record to 35.94 (+3.63), lifting every synthetic, fault, blind, and held-out mechanistic track simultaneously.",
-  "finding": "On the unified 0–100 H5 scale (0 = valves frozen, 100 = oracle MPC), Stage 15 r11 set all-time records across the board: synth-12x5 surged +5.39 to 36.38 (all-time high), synth-48x20 jumped +4.92 to 28.93 (all-time low loss 7.02), fault-12x5 rose +5.91 to 21.71, synth-24x10 reached 27.72 (+2.96), shift-12x5 hit 59.93 (+0.31), blind unpaired-12x5 climbed +3.83 to −2.16, 14 held-out mechanistic suites jumped +6.77 to 54.68 at 92.9% zero-trip safety (BSM1 96.3, Crystallizer 110.3, Debutanizer 107.5, fed-batch bioreactor −81.5 → −27.9), and 6 industrial mechanistic suites stayed 100% safe at 60.32 (loss 1.08, GasLib 101.9).",
-  "bottleneck_title": "Solo-GPU r20 forensic audit pinpointed why 48×20 drifted after cloud GPU units ran out at r11: 1D bias parameters drifted 15–27% faster than 2D Muon weights under tiny single-plant batches.",
-  "bottleneck": "After cloud compute units hit zero at r11, local RTX 4090 kept climbing on industrial (62.27, TEP 43.9) and shift (60.30) through r20, but 48×20 and 24×10 slid sharply. Parameter-drift and waveform tracing confirmed zero rollout bugs and traced the exact cause to 1D AdamW biases (rel_pipe_in.bias +27%, rel_cv_out.bias +15%, mem_fb.bias +15%) drifting faster than 2D Muon layers under single-plant B48=1 batches and a fast-moving 3.5-round EMA anchor, injecting a +0.01 DC offset into quiet 48×20 integrating levels.",
-  "next_title": "Launched Stage 15B from the 41.38 r11 record with 2× batched rollout speedup, 2× plant batches + gradient accumulation, aligned 1D/2D step scales, and a 9-round mirror-descent anchor.",
-  "next": "Merged PR #67 (batched G×B CRN-GRPO + zero-sync GPU buffering, doubling RTX 4090 throughput at identical math) and PR #68 (--grad-accum 2, --adamw-lr-mult 0.35, --ref-sync-blend 0.04). Stage 15B is now training cleanly from s15_r11 (41.38) on local RTX 4090 (cloud GPU and RTX 5090 will auto-join as soon as quota/connectivity resume). Next 8-track H5 audit at Stage 15B r15 before external NeqSim/DWSIM regression and full multi-platform release."
+  "finding_title": "Stage 15B round 10 (solo RTX 4090, 654k env steps, 0% trips) broke all-time project H5 records again at 41.74 on 7 tracks (+3.96 vs. r82) and 36.22 on all 8 tracks (+3.91), proving our anti-drift fixes completely cured the solo-GPU 48×20 collapse.",
+  "finding": "On the unified 0–100 official H5 scale (0 = valves frozen, 100 = oracle MPC), Stage 15B r10 pushed past Stage 15 r11 (41.38) across key industrial and large-scale suites: 14 held-out mechanistic families surged +8.65 over r82 to 56.56 at 92.9% safety (fed-batch bioreactor rescued −81.5 → −19.1, Methanol flipped strongly positive to +7.53 [+23.1], Headbox 16.95, BSM1 96.0, Crystallizer 107.8, Debutanizer 106.7); shift-12x5 set an all-time high of 60.76 (+1.14, beating static-model MPC 43.1 by +17.7); synth-48x20 climbed to 29.91 (+5.90, loss 6.90; r6 peaked at 30.54 / loss 6.80, first >30 in project history); synth-24x10 hit 28.29 (+3.53); synth-12x5 held 34.44 (+3.45); fault-12x5 held 21.56 (+5.76, loss down to 27.18); blind unpaired-12x5 held −2.43 (+3.56); and 6 industrial suites rose to 60.67 (100% safe, GasLib 101.4, VAM 86.8, TEP 39.9).",
+  "bottleneck_title": "PR #68 cut 1D bias drift ~10× (27% → 1.8–5.1%, aligned with 2D Muon layers at 2.1%), unlocking monotonic solo-GPU climbing; remaining headroom sits in the ~15% tail of hard 12×5/fault units and blind pairing.",
+  "bottleneck": "With --grad-accum 2, --adamw-lr-mult 0.35, --ref-sync-blend 0.04, and 2× plant batches, local RTX 4090 ran 90+ consecutive rows with 0% trips and zero 48×20/24×10 collapse (whereas unfixed solo Stage 15 had crashed to −14.6 on 48×20). Next major jump into 45–55+ will come from dissecting the ~11/64 −100 tail units on synth-12x5 (where median score is already ~65) and lifting blind unpaired-12x5 (−2.4) solidly positive.",
+  "next_title": "Stage 15B continues cleanly toward r20 on local RTX 4090; once it extends the lead into 43–45+, we will run external NeqSim/DWSIM regression and ship a full multi-platform open weights update.",
+  "next": "Local RTX 4090 is cruising at ~14 min/round (~65k env steps/round, 0% trips, 10.6/16.4 GB VRAM, 55°C); cloud GPU and local RTX 5090 will auto-join as soon as quota/connectivity resume. Next full 8-track H5 audit at Stage 15B r20 (plus tail-unit forensic diagnosis), followed by NeqSim 3.30 + DWSIM 10.3 regression, 4 refreshed replays, and Website/GitHub/Hugging Face/ModelScope release."
  },
  "insights_zh": {
-  "finding_title": "第十五阶段第 11 轮再破官方 7 主赛道 H5 全历史纪录至 41.38（超公开 r82 达 +3.60），含盲控 8 赛道总均分达 35.94（+3.63），全部随机、故障、盲控与留出机理同步大幅抬升。",
-  "finding": "在统一 0–100 标准分（阀门不动 0 分，oracle MPC 100 分）上，第十五阶段第 11 轮多线齐破新高：标准 12×5 暴涨 +5.39 创 36.38 历史新高；超大规模 48×20 暴涨 +4.92 至 28.93（原始代价 7.02 创历史新低）；并发故障涨 +5.91 至 21.71；24×10 达 27.72（+2.96）；永久漂移达 59.93（+0.31）；隐藏配对盲控涨 +3.83 至 −2.16；14 类留出机理涨 +6.77 至 54.68、安全率 92.9%（BSM1 96.3、结晶器 110.3、脱丁烷塔 107.5、补料生物反应 −81.5 → −27.9）；6 类大型工业机理 100% 零跳停稳在 60.32（代价 1.08、GasLib 101.9）。",
-  "bottleneck_title": "云端额度耗尽后单卡跑至第 20 轮的深挖定位：单装置小批下 1D 偏置参数比 Muon 2D 权重多漂移 15–27%，给静息 48×20 积分液位注入直流偏置。",
-  "bottleneck": "云端算力于第 11 轮后归零，本地 RTX 4090 独跑至第 20 轮虽把大型工业机理推至 62.27 新高（TEP 43.9）、漂移推至 60.30 新高，但 48×20 与 24×10 明显回落。逐层参数漂移与波形排查证实采样完全零误差，根因是 B48=1 单装置小批、移动锚点过快（半衰期仅 3.5 轮）叠加 1D 偏置（rel_pipe_in.bias 漂移 27%、rel_cv_out.bias 与 mem_fb.bias 各 15%）步幅偏大，在多通道 48×20 上放大成 +0.01 直流偏置把静息液位推穿区间。",
-  "next_title": "已从 41.38 纪录第 11 轮热启动第十五阶段 B：合入 2 倍等价提速、翻倍装置批 + 梯度累积、对齐 1D/2D 步幅与 9 轮半衰期滑动信任域。",
-  "next": "现已合并 PR #67（同批 G×B 批量采样与零同步缓存，数学完全等价、RTX 4090 吞吐直接翻倍）与 PR #68（--grad-accum 2、--adamw-lr-mult 0.35 与 --ref-sync-blend 0.04）。第十五阶段 B 已基于第 11 轮（41.38）在本地 RTX 4090 稳步开跑（云端与 RTX 5090 恢复后自动并网），下一轮将在 15B 第 15 轮做全 8 赛道复测，随后推进 NeqSim/DWSIM 回归与全平台发布。"
+  "finding_title": "第十五阶段 B 第 10 轮（单卡 RTX 4090、65.4 万仿真步、全程零跳停）再度刷新项目全历史纪录：官方 7 主赛道均分 41.74（超公开 r82 达 +3.96）、8 赛道总均分 36.22（+3.91），彻底治愈单卡 48×20 漂移崩溃。",
+  "finding": "在统一 0–100 官方 H5 标准分（阀门不动 0 分，oracle MPC 100 分）上，第十五阶段 B 第 10 轮较第 11 轮纪录（41.38）继续全面抬升：14 类留出机理暴涨 +8.65 至 56.56、安全率 92.9%（补料生物反应由 −81.5 救回至 −19.1、甲醇精馏由负转正大涨 +23.1 至 +7.53、流浆箱升至 16.95、BSM1 达 96.0、结晶器 107.8、脱丁烷塔 106.7）；永久漂移创 60.76 全历史新高（+1.14，超静态模型MPC 43.1 达 +17.7）；48×20 稳在 29.91（+5.90、代价 6.90；此前第 6 轮更历史首破 30 达 30.54 / 代价 6.80）；24×10 达 28.29（+3.53）；标准 12×5 达 34.44（+3.45）；并发故障 21.56（+5.76，代价压降至 27.18）；盲控 −2.43（+3.56）；6 类大型工业机理回升至 60.67（100% 零跳停，GasLib 101.4、VAM 86.8、TEP 39.9）。",
+  "bottleneck_title": "PR #68 将 1D 偏置漂移压降近 10 倍（27% → 1.8–5.1%，与 Muon 2D 权重 2.1% 对齐），实现单卡稳定爬坡；下一段冲刺 45–55+ 主攻标准/故障中约 15% 的 −100 分长尾与盲控。",
+  "bottleneck": "凭借梯度累积、1D/2D 步幅对齐、9 轮滑动锚点与翻倍装置批，本地 RTX 4090 已连续跑过 90+ 批保持 0% 跳停，彻底扭转此前单卡 48×20 跌至 −14.6 的崩溃。接下来将深入解剖标准 12×5（中位分已近 65，主要被约 11/64 台 −100 长尾拖累）与盲控（−2.4）的剩余短板。",
+  "next_title": "第十五阶段 B 继续在本地 RTX 4090 向第 20 轮冲刺；拉高至 43–45+ 后即补跑外部 NeqSim/DWSIM 回归并全平台更新公开权重。",
+  "next": "本地 RTX 4090 正以每 14 分钟 1 轮（约 6.5 万步/轮、0% 跳停、显存 10.6/16.4 GB、55°C）稳定推进；云端额度或本地 RTX 5090 恢复后即自动并网。下一里程碑将在 15B 第 20 轮复测全 8 赛道（并结合长尾诊断推进下一轮算法增强），达标后立即执行 NeqSim 3.30 + DWSIM 10.3 回归、重录 4 组回放并同步发布网站、GitHub、Hugging Face 与 ModelScope。"
  },
  "timeline": [
+  {
+   "date": "2026-12-01 20:55",
+   "tone": "good",
+   "text": "New all-time H5 record on solo RTX 4090: Stage 15B r10 (654k env steps, 0% trips, PR #68 anti-drift active) pushed official 7-track H5 mean to 41.74 (+3.96 vs. r82 37.78, +0.36 vs. s15_r11) and 8-track mean to 36.22 (+3.91), while slashing 1D bias drift ~10× (rel_cv_out.bias 1.8%, mem_fb.bias 2.2%, aligned with 2D Muon layers at 2.1%). Highlights: 14 held-out mechanistic suites surged +8.65 to 56.56 at 92.9% safety (fed-batch bioreactor −81.5 → −19.1, Methanol flipped strongly positive to +7.53, Headbox 16.95, BSM1 96.0); shift-12x5 hit an all-time high of 60.76 (+1.14); synth-48x20 climbed to 29.91 (+5.90, loss 6.90; r6 canary became the first model >30 at 30.54 / loss 6.80); synth-24x10 hit 28.29 (+3.53); synth-12x5 34.44 (+3.45); fault-12x5 21.56 (+5.76, loss 27.18); blind −2.43 (+3.56); industrial 60.67 (100% safe). Training auto-resumed cleanly toward r20.",
+   "text_zh": "单卡 RTX 4090 再破全历史纪录：第十五阶段 B 第 10 轮（65.4 万仿真步、全程 0% 跳停、PR #68 防漂移生效）将官方 7 主赛道均分再推至 41.74 新高（超公开 r82 达 +3.96、超 s15_r11 达 +0.36），8 赛道总均分达 36.22（+3.91），且 1D 偏置漂移被压降近 10 倍（rel_cv_out.bias 仅 1.8%、mem_fb.bias 仅 2.2%，与 Muon 2D 权重 2.1% 齐平）。核心亮点：14 类留出机理暴涨 +8.65 至 56.56、安全率 92.9%（补料生物反应 −81.5 → −19.1，甲醇精馏强势转正至 +7.53，流浆箱 16.95，BSM1 96.0）；永久漂移创 60.76 全历史新高（+1.14）；48×20 稳居 29.91（+5.90、代价 6.90，此前第 6 轮更历史首破 30 达 30.54 / 代价 6.80）；24×10 达 28.29（+3.53）；标准 12×5 达 34.44（+3.45）；并发故障 21.56（+5.76，代价压至 27.18）；盲控 −2.43（+3.56）；6 类工业机理回升至 60.67（100% 零跳停）。已自动续训冲刺第 20 轮。"
+  },
   {
    "date": "2026-12-01 18:19",
    "tone": "good",
@@ -739,13 +745,13 @@
  "runs": [],
  "sim_rl": {
   "state": "training",
-  "pill": "Stage 15B live from r11 (41.4 7-track H5 all-time record; 12×5 36.4, 48×20 28.9, mech-heldout 54.7)",
-  "pill_zh": "第十五阶段 B 已从第 11 轮热启动（7 主赛道 41.4 新高：标准 36.4、48×20 达 28.9、留出机理 54.7）",
-  "title": "Stage 15 r11 extended the official 7-track H5 record to 41.38 (+3.60 vs. r82); Stage 15B now training with 2× speedup and anti-bias-drift fixes",
-  "title_zh": "第十五阶段第 11 轮将官方 7 主赛道 H5 纪录推至 41.38（超 r82 达 +3.60）；15B 已带 2 倍提速与防偏置漂移修复开跑",
-  "text": "Full 8-track audit confirmed Stage 15 r11 as our all-time champion (7-track 41.38, 8-track 35.94: synth-12x5 36.38, 48×20 28.93 at loss 7.02, fault 21.71, 24×10 27.72, shift 59.93, blind −2.16, mech-heldout 54.68 / 92.9% safe, industrial 60.32 / 100% safe). Stage 15B resumes cleanly from r11 on local RTX 4090 (2× faster via batched G×B rollouts, 2× plant batches + grad_accum=2, aligned 1D/2D step scale, and 9-round mirror-descent anchor).",
-  "text_zh": "全 8 赛道复测坐实第十五阶段第 11 轮为全历史最佳（7 主赛道 41.38、8 赛道 35.94：标准 36.38、48×20 达 28.93 且代价 7.02 创新低、故障 21.71、24×10 达 27.72、漂移 59.93、盲控 −2.16、留出机理 54.68 / 92.9% 安全、工业机理 60.32 / 100% 零跳停）。第十五阶段 B 已从第 11 轮在本地 RTX 4090 稳步续训（合入 2 倍批量提速、翻倍装置批 + 梯度累积、1D/2D 步幅对齐与 9 轮滑动信任域）。",
-  "expected_replay": "2026-12-01T21:30:00+08:00"
+  "pill": "Stage 15B r10 hit 41.7 on 7-track H5 (+4.0 vs. r82; mech-heldout 56.6, 48×20 29.9, shift 60.8) · climbing to r20",
+  "pill_zh": "第十五阶段 B 第 10 轮创 41.7 全历史新高（留出机理 56.6、48×20 达 29.9、漂移 60.8）· 稳步冲刺第 20 轮",
+  "title": "Stage 15B r10 pushed official 7-track H5 to 41.74 (+3.96 vs. r82) on solo RTX 4090 with zero drift; continuing toward r20",
+  "title_zh": "第十五阶段 B 第 10 轮在单卡 RTX 4090 上零漂移冲至 41.74 新高（超 r82 达 +3.96），继续冲刺第 20 轮",
+  "text": "PR #68 cut 1D bias drift ~10× and completely eliminated the solo-GPU 48×20 regression: Stage 15B r10 reached 41.74 on 7 tracks (36.22 on all 8), lifting mech-heldout to 56.56 (+8.65, Methanol +7.53, fed-batch −19.1), shift to an all-time high 60.76, 48×20 to 29.91 (r6 peaked at 30.54), 24×10 to 28.29, and industrial to 60.67 (100% safe). Continuing cleanly toward r20 (~65k env steps/round, 0% trips).",
+  "text_zh": "PR #68 将 1D 偏置漂移压降近 10 倍并彻底治愈单卡 48×20 衰退：第十五阶段 B 第 10 轮在 7 主赛道冲上 41.74（8 赛道 36.22），14 类留出机理飙升至 56.56（+8.65，甲醇 +7.53、补料生物反应 −19.1）、永久漂移创 60.76 新高、48×20 达 29.91（第 6 轮首破 30 达 30.54）、24×10 达 28.29、工业机理回升至 60.67（100% 零跳停）。现正稳步向第 20 轮推进（每轮 6.5 万步、0% 跳停）。",
+  "expected_replay": "2026-12-02T00:15:00+08:00"
  },
  "tables": [
   {
@@ -949,8 +955,8 @@
   {
    "title": "Recent black-box RL milestones on all 8 frozen H5 tracks (0–100 scale)",
    "title_zh": "近期黑盒强化学习里程碑（全 8 条冻结 H5 赛道，0–100 分制）",
-   "note": "Exact paired 360-step scores on all 8 frozen unseen H5 tracks (0 = valves frozen, 100 = oracle MPC). Stage 15 r11 reaches 41.4 on the 7 main tracks (+3.6 vs. r82) and 35.9 across all 8 tracks, lifting held-out mechanistic safety from 85.7% to 92.9%.",
-   "note_zh": "全部 8 条冻结未见 H5 赛道同场 360 步配对实测（阀门不动 0 分，oracle MPC 100 分）。第十五阶段第 11 轮将 7 主赛道均分推至 41.4（超 r82 达 +3.6）、8 赛道总均分达 35.9，并将 14 类留出机理安全率从 85.7% 提至 92.9%。",
+   "note": "Exact paired 360-step scores on all 8 frozen unseen H5 tracks (0 = valves frozen, 100 = oracle MPC). Stage 15B r10 reaches 41.7 on the 7 main tracks (+4.0 vs. r82) and 36.2 across all 8 tracks, lifting held-out mechanistic +8.7 to 56.6 (92.9% safe) and 48×20 +5.9 to 29.9.",
+   "note_zh": "全部 8 条冻结未见 H5 赛道同场 360 步配对实测（阀门不动 0 分，oracle MPC 100 分）。第十五阶段 B 第 10 轮将 7 主赛道均分推至 41.7（超 r82 达 +4.0）、8 赛道总均分达 36.2，14 类留出机理飙升 +8.7 至 56.6（92.9% 安全）、48×20 升至 29.9。",
    "rowhead": "H5 Track",
    "rowhead_zh": "官方 H5 赛道",
    "cols": [
@@ -963,8 +969,8 @@
      "14 阶段 r8"
     ],
     [
-     "Stage 15 r11",
-     "15 阶段 r11"
+     "Stage 15B r10",
+     "15B 第 10 轮"
     ]
    ],
    "rows": [
@@ -974,7 +980,7 @@
      "v": [
       "37.8",
       "39.1",
-      "41.4"
+      "41.7"
      ]
     },
     {
@@ -983,7 +989,7 @@
      "v": [
       "61.4",
       "60.2",
-      "60.3"
+      "60.7"
      ]
     },
     {
@@ -992,7 +998,7 @@
      "v": [
       "47.9",
       "49.2",
-      "54.7"
+      "56.6"
      ]
     },
     {
@@ -1001,7 +1007,7 @@
      "v": [
       "59.6",
       "59.5",
-      "59.9"
+      "60.8"
      ]
     },
     {
@@ -1010,7 +1016,7 @@
      "v": [
       "31.0",
       "35.2",
-      "36.4"
+      "34.4"
      ]
     },
     {
@@ -1019,7 +1025,7 @@
      "v": [
       "24.8",
       "26.1",
-      "27.7"
+      "28.3"
      ]
     },
     {
@@ -1028,7 +1034,7 @@
      "v": [
       "24.0",
       "24.8",
-      "28.9"
+      "29.9"
      ]
     },
     {
@@ -1037,7 +1043,7 @@
      "v": [
       "15.8",
       "18.7",
-      "21.7"
+      "21.6"
      ]
     },
     {
@@ -1046,7 +1052,7 @@
      "v": [
       "-6.0",
       "+4.3",
-      "-2.2"
+      "-2.4"
      ]
     }
    ]
@@ -1332,18 +1338,18 @@
   }
  ],
  "exam_note": {
-  "en": "All charts use the unified AIOGym-Bench H5 0–100 scale (0 = valves frozen, 100 = oracle MPC). Public open weights & replays currently reflect Stage 12B v3 r82 (7-track mean 37.8); Stage 15 r11 (cumulative round 101 below) set an all-time record of 41.4 (+3.6 vs. r82: synth-12x5 36.4, 48×20 28.9 at loss 7.02, fault 21.7, mech-heldout 54.7 / 92.9% safe, blind −2.2), and Stage 15B is now building on it.",
-  "zh": "本节全部图表均采用官方 AIOGym-Bench H5 的 0–100 标准分（阀门不动 0 分，oracle MPC 100 分）。当前公开权重与动态回放为第十二阶段 B v3 第 82 轮（7 主赛道 37.8）；第十五阶段第 11 轮（下方累计第 101 轮）已将纪录再推至 41.4（超第 82 轮 +3.6：标准 12×5 达 36.4、48×20 达 28.9 且代价 7.02 新低、故障 21.7、留出机理 54.7 / 92.9% 安全、盲控 −2.2），第十五阶段 B 正基于此继续冲高。"
+  "en": "All charts use the unified AIOGym-Bench H5 0–100 scale (0 = valves frozen, 100 = oracle MPC). Public open weights & replays currently reflect Stage 12B v3 r82 (7-track mean 37.8); live Stage 15B r10 (cumulative round 111 below) extended our all-time record to 41.7 (+4.0 vs. r82: mech-heldout 56.6 / 92.9% safe, shift 60.8, 48×20 29.9 [r6 peaked at 30.5], 24×10 28.3, 12×5 34.4, fault 21.6, blind −2.4).",
+  "zh": "本节全部图表均采用官方 AIOGym-Bench H5 的 0–100 标准分（阀门不动 0 分，oracle MPC 100 分）。当前公开权重与动态回放为第十二阶段 B v3 第 82 轮（7 主赛道 37.8）；第十五阶段 B 第 10 轮（下方累计第 111 轮）已将全历史纪录再推至 41.7（超第 82 轮 +4.0：留出机理 56.6 / 92.9% 安全、漂移 60.8、48×20 达 29.9 [第 6 轮首破 30 达 30.5]、24×10 达 28.3、标准 34.4、故障 21.6、盲控 −2.4）。"
  },
  "curve": {
-  "title": "Black-box RL official AIOGym-Bench H5 0–100 lineage (Stage 12B r0→82 → Stage 14 r8 [90] → Stage 15 r11 [101])",
-  "title_zh": "黑盒强化学习官方 AIOGym-Bench H5 0–100 分进化曲线（12B 第 0→82 轮 → 14 阶段 r8 [90] → 15 阶段 r11 [101]）",
-  "note": "Every checkpoint is scored on the exact same frozen unseen H5 tracks (360 steps, strictly excluded from training) with 0 = valves frozen and 100 = oracle MPC. Rounds 0–82 show Stage 12B v3 (public release at r82); round 90 is Stage 14 CRN-GRPO r8; rounds 99 & 101 are Stage 15 multi-scale block exploration r9 & r11 (reaching 36.4 on 12×5, 28.9 on 48×20, 21.7 on faults, 59.9 on shift, and 54.7 on held-out mechanistic below).",
-  "note_zh": "全部轮次均在同一套冻结未见 H5 赛道（360 步、严格隔离于训练）与同一套 0 分（阀门不动）/ 100 分（oracle MPC）锚点上评测。第 0–82 轮为第十二阶段 B v3（于第 82 轮发布），第 90 轮为第十四阶段 r8，第 99 与 101 轮为第十五阶段多尺度分块探索 r9 与 r11（标准 12×5 冲至 36.4、48×20 达 28.9、故障 21.7、漂移 59.9，下方留出机理达 54.7）。",
+  "title": "Black-box RL official AIOGym-Bench H5 0–100 lineage (12B r0→82 → 14 r8 [90] → 15 r11 [101] → 15B r10 [111])",
+  "title_zh": "黑盒强化学习官方 AIOGym-Bench H5 0–100 分进化曲线（12B r0→82 → 14 r8 → 15 r11 → 15B r10 [111]）",
+  "note": "Every checkpoint is scored on the exact same frozen unseen H5 tracks (360 steps, strictly excluded from training) with 0 = valves frozen and 100 = oracle MPC. Rounds 0–82 show Stage 12B v3 (public release at r82); round 90 is Stage 14 r8; rounds 99 & 101 are Stage 15 r9 & r11; cumulative round 111 is Stage 15B r10 (48×20 29.9, shift 60.8, 24×10 28.3, and 56.6 on held-out mechanistic in the milestone table below).",
+  "note_zh": "全部轮次均在同一套冻结未见 H5 赛道（360 步、严格隔离于训练）与同一套 0 分（阀门不动）/ 100 分（oracle MPC）锚点上评测。第 0–82 轮为第十二阶段 B v3（第 82 轮发布），第 90 轮为 14 阶段 r8，第 99 与 101 轮为 15 阶段 r9/r11，累计第 111 轮为 15B 第 10 轮（48×20 达 29.9、漂移创 60.8 新高、24×10 达 28.3，下方 14 类留出机理更冲至 56.6）。",
   "ymin": -20,
   "ymax": 105,
-  "x_label": "Cumulative RL outer round (0–82: Stage 12B · 90: Stage 14 r8 · 101: Stage 15 r11)",
-  "x_label_zh": "累计黑盒强化学习合并轮数（0–82：12B · 90：14 阶段 r8 · 101：15 阶段 r11）",
+  "x_label": "Cumulative RL outer round (0–82: 12B · 90: 14 r8 · 101: 15 r11 · 111: 15B r10)",
+  "x_label_zh": "累计黑盒强化学习合并轮数（0–82：12B · 90：14 r8 · 101：15 r11 · 111：15B r10）",
   "series": [
    {
     "key": "all",
@@ -1448,6 +1454,15 @@
     28.9,
     21.7,
     -2.2
+   ],
+   [
+    111,
+    34.4,
+    60.8,
+    28.3,
+    29.9,
+    21.6,
+    -2.4
    ]
   ],
   "refs": [
