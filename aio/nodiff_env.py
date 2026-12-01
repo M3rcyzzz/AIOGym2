@@ -956,6 +956,7 @@ class TrajectoryChunk:
     returns: Optional[torch.Tensor] = None         # (B, L) float32 (value targets)
     teacher_gate: Optional[torch.Tensor] = None    # (B,) float32 Advantage-Gated DAgger mask (1=imitate, 0=skip)
     unit_scale: Optional[torch.Tensor] = None      # (B,) float32 per-unit Hold normalization scale
+    noise_block: int = 1                           # Temporally-correlated block exploration width K (1 = i.i.d. white noise)
 
     @property
     def batch_size(self) -> int:
@@ -1293,6 +1294,7 @@ def slice_deterministic_subwindows(
                     dims=dims,
                     ahead=ahead_i,
                     win_len=eff_win,
+                    noise_block=int(chunks[0].noise_block),
                     mech_frac=float(sum(is_mech_l)) / float(len(is_mech_l)),
                     obs=_stk(obs_l, fp32=True),
                     prev=_stk(prev_l, fp32=True),
@@ -1411,6 +1413,7 @@ def collect_rollout_chunk(
     onpolicy_teacher_gate: bool = False,
     split_std: bool = False,
     dim_scale_std: bool = False,
+    noise_block: int = 1,
     rng_seed: Optional[int] = None,
     state_in: Optional[SimState] = None,
     actor_h_in: Optional[torch.Tensor] = None,
@@ -1563,6 +1566,8 @@ def collect_rollout_chunk(
     act_sq_sum = 0.0
     act_elem_cnt = 0.0
     trip_any = torch.zeros(B, dtype=torch.bool, device=device)
+    nb = max(1, int(noise_block))
+    eps_block: Optional[torch.Tensor] = None
     k = int(start_k)
 
     for t in range(L):
@@ -1650,7 +1655,9 @@ def collect_rollout_chunk(
 
         # Choose executed action (Stage A: 85% student / 15% noisy teacher; Stage B: squashed Gaussian)
         if stochastic and log_std_dev is not None:
-            eps = torch.randn(B, t_nmv, generator=g_cpu, dtype=torch.float32).to(device=device)
+            if eps_block is None or (t % nb == 0):
+                eps_block = torch.randn(B, t_nmv, generator=g_cpu, dtype=torch.float32).to(device=device)
+            eps = eps_block
             z_raw = mean_t + log_std_dev.exp().clamp(0.02, 0.75) * eps
             a_exec_can = torch.tanh(z_raw) * mask_t
             lp_t, _ = squashed_gaussian_log_prob(mean_t, log_std_dev, z_raw, mask_t)
@@ -1899,6 +1906,7 @@ def collect_rollout_chunk(
         belief_g=bel_g_buf,
         teacher_gate=teacher_gate_cpu,
         unit_scale=unit_scale_cpu,
+        noise_block=nb,
     )
     told_gate_den = max(1.0, float(told_cpu.float().sum().item()))
     teacher_act_rms = 0.0

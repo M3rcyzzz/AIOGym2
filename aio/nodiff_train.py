@@ -497,6 +497,44 @@ def _expand_log_std(
     return out
 
 
+def parse_noise_blocks(spec: str) -> tuple[tuple[int, float], ...]:
+    """Parse e.g. '1,4,8' or '1:0.25,4:0.35,8:0.40' into normalized `(block_len, prob)` tuples."""
+    items: list[tuple[int, float]] = []
+    for part in str(spec).split(","):
+        p = part.strip()
+        if not p:
+            continue
+        if ":" in p:
+            k_s, w_s = p.split(":", 1)
+            k, w = int(k_s), float(w_s)
+        else:
+            k, w = int(p), 1.0
+        if k < 1:
+            raise ValueError(f"noise block length must be >= 1, got {k}")
+        if w > 0.0:
+            items.append((k, w))
+    if not items:
+        return ((1, 1.0),)
+    tot = sum(w for _, w in items)
+    return tuple((k, w / tot) for k, w in items)
+
+
+def _block_reduce_mean(
+    mean: torch.Tensor,
+    valid: torch.Tensor,
+    nb: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Average `(B, T, nmv)` policy means over alive steps inside each `nb`-step exploration block."""
+    B, T, nmv = mean.shape
+    M = T // nb
+    v_b = valid.view(B, M, nb)
+    v_cnt = v_b.sum(dim=2, keepdim=True)
+    block_valid = (v_cnt.squeeze(-1) > 0.5).to(mean.dtype)
+    w_v = v_b[..., None] / v_cnt[..., None].clamp_min(1.0)
+    mean_b = (mean.view(B, M, nb, nmv) * w_v).sum(dim=2)
+    return mean_b, block_valid
+
+
 def rl_update_step(
     net: SQ.SeqAIO,
     log_std: nn.Parameter,
@@ -562,17 +600,31 @@ def rl_update_step(
         ls = _expand_log_std(
             log_std, mb.get("told_mask"), B, T, nmv, split_std=split_std, dim_scale_std=dim_scale_std
         )
-        new_logp_mv, ent = squashed_gaussian_log_prob_per_mv(mean, ls, mb["act_raw"], mask)
+        nb = max(1, int(mb.get("noise_block", 1)))
+        use_blk = (nb > 1) and (T % nb == 0) and (mb.get("act_raw_blk") is not None)
+        if use_blk:
+            mean_pg, valid_pg = _block_reduce_mean(mean, valid, nb)
+            ls_pg = ls[:, ::nb, :]
+            mask_pg = mask[:, ::nb, :]
+            act_pg = mb["act_raw_blk"]
+            adv_pg = mb["advantages"][:, ::nb]
+        else:
+            mean_pg, valid_pg = mean, valid
+            ls_pg, mask_pg = ls, mask
+            act_pg = mb["act_raw"]
+            adv_pg = mb["advantages"]
+        v_pg_sum = valid_pg.sum().clamp_min(1.0)
+        new_logp_mv, ent = squashed_gaussian_log_prob_per_mv(mean_pg, ls_pg, act_pg, mask_pg)
 
         if mb.get("old_logp_mv") is not None:
             # Per-active-MV independent dual-clipped PPO surrogate (exact unbiased policy gradient,
             # invariant to variable action dimensionality nmv in {5, 10, 20}; Ye et al. 2020 dual-clip
             # caps negative-advantage explosion when ratio > dual_clip_c).
-            valid_mv = valid[:, :, None] * mask
+            valid_mv = valid_pg[:, :, None] * mask_pg
             vm_sum = valid_mv.sum().clamp_min(1.0)
             log_ratio = (new_logp_mv - mb["old_logp_mv"]).clamp(-2.0, 2.0)
             ratio = log_ratio.exp()
-            adv_mv = mb["advantages"][:, :, None]
+            adv_mv = adv_pg[:, :, None]
             pg1 = ratio * adv_mv
             pg2 = ratio.clamp(1.0 - float(clip_eps), 1.0 + float(clip_eps)) * adv_mv
             pg = torch.minimum(pg1, pg2)
@@ -584,16 +636,16 @@ def rl_update_step(
             new_logp = new_logp_mv.sum(dim=-1)
             log_ratio = (new_logp - mb["old_logp"]).clamp(-2.0, 2.0)
             ratio = log_ratio.exp()
-            adv = mb["advantages"]
+            adv = adv_pg
             pg1 = ratio * adv
             pg2 = ratio.clamp(1.0 - float(clip_eps), 1.0 + float(clip_eps)) * adv
             pg = torch.minimum(pg1, pg2)
             if float(dual_clip_c) > 1.0:
                 pg = torch.where(adv < 0.0, torch.maximum(pg, float(dual_clip_c) * adv), pg)
-            l_pg = -(pg * valid).sum() / v_sum
-            kl_mask, kl_den = valid, v_sum
+            l_pg = -(pg * valid_pg).sum() / v_pg_sum
+            kl_mask, kl_den = valid_pg, v_pg_sum
 
-        l_ent = -(ent * valid).sum() / v_sum
+        l_ent = -(ent * valid_pg).sum() / v_pg_sum
         l_pg_val = float(l_pg.detach().item())
         l_ent_val = float((-l_ent).detach().item())
 
@@ -789,7 +841,9 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--dual-clip-c", type=float, default=3.0, help="Dual-clip PPO cap for negative advantages (<=1 disables)")
     ap.add_argument("--target-kl", type=float, default=0.05, help="Early-stop PPO epochs on a chunk if per-MV approx_kl exceeds this (0 disables)")
     ap.add_argument("--ent-coef", type=float, default=1e-3)
-    ap.add_argument("--kl-coef", type=float, default=0.02, help="Anti-forgetting KL weight to frozen Stage A reference policy")
+    ap.add_argument("--kl-coef", type=float, default=0.02, help="Anti-forgetting KL weight to reference policy")
+    ap.add_argument("--ref-ema", type=float, default=0.0, help="Mirror-descent EMA decay for moving KL reference policy (0 = permanently frozen init; e.g. 0.9985 glides smoothly behind frontier)")
+    ap.add_argument("--noise-blocks", type=str, default="1", help="Multi-scale piecewise-constant exploration block lengths, e.g. '1:0.25,4:0.35,8:0.40' (breaks low-pass 1/tau white-noise attenuation on physical plants)")
     ap.add_argument("--kl-told-only", action="store_true", help="Apply KL anchor ONLY on told episodes (lets blind episodes freely learn active probing)")
     ap.add_argument("--reward-mode", choices=("raw", "hold_norm", "h5_score", "h5_log"), default="raw", help="'h5_log' keeps exact linear H5 score derivative up to 4x Hold (s>=-3) + smooth non-saturating log tail; 'h5_score' caps at -1.5*tanh; 'hold_norm' divides loss by max(hold_loss, tau_floor)")
     ap.add_argument("--no-cover-start", dest="cover_start", action="store_false", default=True, help="Disable full-trajectory t=0..win_len cold-start coverage in slice_deterministic_subwindows")
@@ -984,6 +1038,8 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
         pull_res = diloco.pull_weights(net, critic=critic, rel_probe=rel_probe)
         if ema is not None and pull_res.get("pulled"):
             ema.shadow.actor.load_state_dict(net.actor.state_dict())
+        if ref_net is not None and a.ref_ema > 0.0 and pull_res.get("pulled"):
+            ref_net.actor.load_state_dict(net.actor.state_dict())
         print(dumps(dict(diloco_init=pull_res)), flush=True)
 
     # Counters
@@ -1013,6 +1069,8 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
             lr=a.lr,
             opt=a.opt,
             kl_coef=a.kl_coef if a.mode != "dagger" else 0.0,
+            ref_ema=float(a.ref_ema) if a.mode != "dagger" else 0.0,
+            noise_blocks=str(a.noise_blocks) if a.mode != "dagger" else "1",
             kl_told_only=bool(a.kl_told_only),
             reward_mode=a.reward_mode,
             cover_start=bool(a.cover_start),
@@ -1032,6 +1090,7 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
 
     # Black-box environment factory + async CPU prefetcher
     size_weights = parse_size_weights(a.sizes)
+    noise_blocks = parse_noise_blocks(a.noise_blocks)
     batch_by_size = {(12, 5): a.batch_12, (24, 10): a.batch_24, (48, 20): a.batch_48}
     need_teacher = (a.mode == "dagger") or (a.dagger_aux > 0.0)
     seed_base = sanitize_train_seed(a.seed + start_row * 1009 + (hash(a.diloco_worker) & 0xFFFF))
@@ -1490,6 +1549,14 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
                             _acc(ust)
                 else:
                     stage_b_chunks: list[TrajectoryChunk] = []
+                    u_nb = float(torch.rand(1, generator=sample_rng).item())
+                    cum_nb = 0.0
+                    cur_nb = noise_blocks[-1][0]
+                    for k_nb, p_nb in noise_blocks:
+                        cum_nb += p_nb
+                        if u_nb <= cum_nb:
+                            cur_nb = k_nb
+                            break
 
                     if a.mode == "ppo":
                         assert critic is not None and copt is not None
@@ -1515,6 +1582,7 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
                             adv_gate_teacher=bool(a.adv_gate_teacher),
                             split_std=bool(a.split_std),
                             dim_scale_std=bool(a.dim_scale_std),
+                            noise_block=cur_nb,
                         )
                         gae_stats = compute_gae_for_chunk(
                             chunk,
@@ -1534,13 +1602,14 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
                                 roll_act_rms=cinfo["act_rms"],
                                 tgate=cinfo["teacher_gate_frac"],
                                 uscale=cinfo["unit_scale_med"],
+                                noise_block=float(cur_nb),
                                 is_mech=1.0 if chunk.is_mech else 0.0,
                                 is_bc=0.0,
                                 **gae_stats,
                             )
                         )
                     else:
-                        # GRPO: G independent rollouts on the EXACT SAME plant batch
+                        # GRPO: G independent rollouts on the EXACT SAME plant batch (and identical noise_block!)
                         group_chunks: list[TrajectoryChunk] = []
                         for gi in range(max(2, int(a.grpo_group))):
                             ch_g, ci_g = collect_rollout_chunk(
@@ -1565,13 +1634,14 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
                                 adv_gate_teacher=bool(a.adv_gate_teacher),
                                 split_std=bool(a.split_std),
                                 dim_scale_std=bool(a.dim_scale_std),
+                                noise_block=cur_nb,
                                 rng_seed=ready.seed + gi * 10007,
                             )
                             group_chunks.append(ch_g)
                             row_env_steps += int(ci_g["env_steps"])
                             _acc(dict(h5_loss=ci_g["mean_h5_loss"], fail=ci_g["fail_rate"], roll_act_rms=ci_g["act_rms"]))
                         grpo_stats = compute_grpo_group_advantages(group_chunks, gamma=a.gamma, ret_scale=ret_scale)
-                        _acc(dict(is_mech=1.0 if ready.is_mech else 0.0, is_bc=0.0, **grpo_stats))
+                        _acc(dict(noise_block=float(cur_nb), is_mech=1.0 if ready.is_mech else 0.0, is_bc=0.0, **grpo_stats))
                         stage_b_chunks.extend(group_chunks)
 
                     mbs_cpu = slice_deterministic_subwindows(
@@ -1614,14 +1684,26 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
                                     split_std=bool(a.split_std),
                                     dim_scale_std=bool(a.dim_scale_std),
                                 )
-                                if mb_d.get("act_eps") is not None:
-                                    std_p = ls_p.exp().clamp(0.02, 0.75)
-                                    z_anc = mean_p + std_p * mb_d["act_eps"]
-                                    mb_c["act_raw"] = z_anc.cpu()
+                                nb_p = max(1, int(mb_d.get("noise_block", 1)))
+                                if nb_p > 1 and (t_p % nb_p == 0) and (mb_d.get("act_eps") is not None):
+                                    mean_b, _ = _block_reduce_mean(mean_p, mb_d["step_valid"].float(), nb_p)
+                                    ls_b = ls_p[:, ::nb_p, :]
+                                    mask_b = mask_p[:, ::nb_p, :]
+                                    eps_b = mb_d["act_eps"][:, ::nb_p, :]
+                                    std_b = ls_b.exp().clamp(0.02, 0.75)
+                                    z_anc_b = mean_b + std_b * eps_b
+                                    mb_c["act_raw_blk"] = z_anc_b.cpu()
+                                    old_lp_mv, _ = squashed_gaussian_log_prob_per_mv(mean_b, ls_b, z_anc_b, mask_b)
+                                    mb_c["old_logp_mv"] = old_lp_mv.cpu()
                                 else:
-                                    z_anc = mb_d["act_raw"]
-                                old_lp_mv, _ = squashed_gaussian_log_prob_per_mv(mean_p, ls_p, z_anc, mask_p)
-                                mb_c["old_logp_mv"] = old_lp_mv.cpu()
+                                    if mb_d.get("act_eps") is not None:
+                                        std_p = ls_p.exp().clamp(0.02, 0.75)
+                                        z_anc = mean_p + std_p * mb_d["act_eps"]
+                                        mb_c["act_raw"] = z_anc.cpu()
+                                    else:
+                                        z_anc = mb_d["act_raw"]
+                                    old_lp_mv, _ = squashed_gaussian_log_prob_per_mv(mean_p, ls_p, z_anc, mask_p)
+                                    mb_c["old_logp_mv"] = old_lp_mv.cpu()
                                 if ref_net is not None and a.kl_coef > 0.0:
                                     rmean_p, _, _, _ = ref_net.steps_parallel(
                                         mb_d["obs"],
@@ -1677,6 +1759,11 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
                             if not critic_only:
                                 if ema is not None:
                                     ema.update(net)
+                                if ref_net is not None and a.ref_ema > 0.0:
+                                    with torch.no_grad():
+                                        ra = 1.0 - float(a.ref_ema)
+                                        for pr, p in zip(ref_net.actor.parameters(), net.actor.parameters()):
+                                            pr.lerp_(p, ra)
                                 updates += 1
                                 row_updates += 1
                                 ep_kls.append(ust["approx_kl"])
@@ -1692,9 +1779,15 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
             if diloco is not None and row_updates > 0:
                 diloco.record(row_updates, row_env_steps)
                 diloco_res = diloco.maybe_sync(net, critic, rel_probe=rel_probe)
-                if diloco_res and diloco_res.get("accepted") and ema is not None:
-                    # Gently align EMA toward Hub-merged global actor to prevent stale drift
-                    ema.update(net)
+                if diloco_res and diloco_res.get("accepted"):
+                    if ema is not None:
+                        # Gently align EMA toward Hub-merged global actor to prevent stale drift
+                        ema.update(net)
+                    if ref_net is not None and a.ref_ema > 0.0:
+                        # Keep mirror-descent trust region smoothly synchronized ~4-5 Hub rounds behind frontier
+                        with torch.no_grad():
+                            for pr, p in zip(ref_net.actor.parameters(), net.actor.parameters()):
+                                pr.lerp_(p, 0.15)
 
             row_s = round(time.time() - t_row0, 2)
             cur_lr_val = float(opt.param_groups[0]["lr"])

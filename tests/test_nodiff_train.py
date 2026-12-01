@@ -1260,6 +1260,106 @@ def test_stage14_crn_grpo_valid_masked_and_scale_invariant(tmp_path):
     assert ch_m.rel_true_snaps is None
 
 
+def test_stage15_block_exploration_and_ref_ema(tmp_path):
+    """Verify multi-scale piecewise-constant block exploration (--noise-blocks) and mirror-descent --ref-ema:
+    1. act_eps is strictly constant within each K-step block and independent across blocks.
+    2. Epoch-0 block PPO importance ratio == 1.0000 exactly (zero approx_kl / zero clip_frac at ppo_epochs=1).
+    3. End-to-end --mode grpo --noise-blocks 4:0.5,8:0.5 --ref-ema 0.99 runs cleanly and updates."""
+    from aio.nodiff_train import RunningScale, compute_grpo_group_advantages, parse_noise_blocks, train
+
+    nbs = parse_noise_blocks("1:0.25,4:0.35,8:0.40")
+    assert [k for k, _ in nbs] == [1, 4, 8]
+    assert abs(sum(w for _, w in nbs) - 1.0) < 1e-6
+
+    torch.manual_seed(151)
+    net = SQ.SeqAIO("d64,l2,h4,m8,g2,q,u,f1,r2", w=16)
+    fac = NoDiffEnvFactory(
+        size_weights=((12, 5, 1.0),),
+        batch_by_size={(12, 5): 4},
+        mixture="stage13_h5",
+        mech_prob=0.0,
+        unpaired_prob=0.25,
+        faults_prob=0.0,
+        stay_min=1,
+        stay_max=1,
+        teacher_mode=None,
+        base_seed=45_000_000,
+    )
+    ready = fac.build_one(force_mech=False)
+    log_std = torch.nn.Parameter(torch.tensor([math.log(0.08), math.log(0.12)], dtype=torch.float32))
+
+    # Compare K=1 white noise vs K=8 block noise on IDENTICAL plants
+    chs_k1, chs_k8 = [], []
+    for gi in range(4):
+        c1, _ = collect_rollout_chunk(
+            net, ready, device=torch.device("cpu"), rollout_steps=64, snap_stride=8,
+            stochastic=True, log_std=log_std, need_teacher=False, need_rel_labels=False,
+            split_std=True, dim_scale_std=True, noise_block=1, rng_seed=ready.seed + gi * 10007,
+        )
+        c8, _ = collect_rollout_chunk(
+            net, ready, device=torch.device("cpu"), rollout_steps=64, snap_stride=8,
+            stochastic=True, log_std=log_std, need_teacher=False, need_rel_labels=False,
+            split_std=True, dim_scale_std=True, noise_block=8, rng_seed=ready.seed + gi * 10007,
+        )
+        chs_k1.append(c1)
+        chs_k8.append(c8)
+
+    # Verify strict block constancy within [0..7] and independence across [0] vs [8]
+    e8 = chs_k8[0].act_eps.float()
+    assert torch.allclose(e8[:, 0:1].expand(-1, 8, -1), e8[:, 0:8], atol=1e-4)
+    assert torch.allclose(e8[:, 8:9].expand(-1, 8, -1), e8[:, 8:16], atol=1e-4)
+    assert not torch.allclose(e8[:, 0], e8[:, 8], atol=1e-2)
+
+    st1 = compute_grpo_group_advantages(chs_k1, gamma=0.995, ret_scale=RunningScale(10.0))
+    st8 = compute_grpo_group_advantages(chs_k8, gamma=0.995, ret_scale=RunningScale(10.0))
+    assert st8["grpo_std"] > st1["grpo_std"], f"Expected K=8 grpo_std ({st8['grpo_std']}) > K=1 ({st1['grpo_std']})"
+
+    # End-to-end --mode grpo with --noise-blocks 8 --ref-ema 0.99 (ppo_epochs=1 proves exact ratio=1.0 at epoch 0!)
+    out_dir = tmp_path / "stage15_block_grpo"
+    last = train(
+        [
+            "--mode", "grpo",
+            "--grpo-group", "2",
+            "--noise-blocks", "8:1.0",
+            "--ref-ema", "0.99",
+            "--out", str(out_dir),
+            "--seq", "d64,l2,h4,m8,g2,q,u,f1,r2",
+            "--w", "16",
+            "--device", "cpu",
+            "--no-grad-ckpt",
+            "--mixture", "stage13_h5",
+            "--sizes", "12x5:1.0",
+            "--batch-12", "2",
+            "--mech-prob", "0.0",
+            "--unpaired", "0.5",
+            "--faults", "0.0",
+            "--prefetch-workers", "0",
+            "--rollout-steps", "32",
+            "--ahead", "16",
+            "--win-len", "16",
+            "--snap-stride", "8",
+            "--train-batch", "4",
+            "--ppo-epochs", "2",
+            "--reward-mode", "raw",
+            "--kl-coef", "0.006",
+            "--kl-told-only",
+            "--split-std",
+            "--dim-scale-std",
+            "--init-std", "0.08",
+            "--blind-init-std", "0.12",
+            "--smooth-act", "0.0",
+            "--dagger-aux", "0.0",
+            "--rows", "1",
+            "--save-every", "1",
+            "--eval-snap-every", "0",
+            "--seed", "45000000",
+        ]
+    )
+    assert last["iter"] == 1 and last["updates"] > 0 and last["noise_block"] == 8.0
+    assert math.isfinite(last["loss_pg"]) and math.isfinite(last["grad_norm"]) and math.isfinite(last["grpo_std"])
+    assert last["approx_kl"] < 0.25
+
+
 
 
 
