@@ -1360,6 +1360,97 @@ def test_stage15_block_exploration_and_ref_ema(tmp_path):
     assert last["approx_kl"] < 0.25
 
 
+def test_batched_crn_grpo_equivalence_synth_and_mech():
+    """Verify batched `(G * B)` CRN-GRPO rollout matches sequential `G` rollouts bit-closely on BOTH
+    synthetic (including crossing HORIZON=360 continuation window + faults + blind!) and MIT `mech-dev`."""
+    from aio.nodiff_env import collect_grpo_group_chunks
+    from aio.nodiff_train import RunningScale, compute_grpo_group_advantages
+
+    torch.manual_seed(167)
+    net = SQ.SeqAIO("d64,l2,h4,m8,g2,q,u,f1,r2", w=16)
+    log_std = torch.nn.Parameter(torch.tensor([math.log(0.08), math.log(0.12)], dtype=torch.float32))
+
+    # 1. Synthetic batch with faults + blind + crossing HORIZON=360 (start_k=350, L=20 -> crosses k=360!)
+    fac_s = NoDiffEnvFactory(
+        size_weights=((12, 5, 1.0),),
+        batch_by_size={(12, 5): 3},
+        mixture="stage13_h5",
+        mech_prob=0.0,
+        unpaired_prob=0.35,
+        faults_prob=0.35,
+        stay_min=1,
+        stay_max=1,
+        teacher_mode=None,
+        base_seed=46_000_000,
+    )
+    ready_s = fac_s.build_one(force_mech=False)
+    seq_s = []
+    for gi in range(3):
+        ch, _ = collect_rollout_chunk(
+            net, ready_s, device=torch.device("cpu"), rollout_steps=20, snap_stride=8,
+            stochastic=True, log_std=log_std, need_teacher=False, need_rel_labels=True,
+            split_std=True, dim_scale_std=True, noise_block=4,
+            rng_seed=ready_s.seed + gi * 10007, start_k=350,
+        )
+        seq_s.append(ch)
+    bat_s, ci_s = collect_grpo_group_chunks(
+        net, ready_s, group_size=3, device=torch.device("cpu"), rollout_steps=20, snap_stride=8,
+        stochastic=True, log_std=log_std, need_teacher=False, need_rel_labels=True,
+        split_std=True, dim_scale_std=True, noise_block=4, start_k=350, clear_rooms_after=True,
+    )
+    assert len(bat_s) == 3 and ci_s["env_steps"] == 3 * 3 * 20
+    assert len(net.rooms) == 0, "Expected Room KV cache to be freed after clear_rooms_after=True"
+    for gi in range(3):
+        assert torch.allclose(seq_s[gi].obs, bat_s[gi].obs, atol=1e-4, rtol=1e-4)
+        assert torch.allclose(seq_s[gi].act_exec, bat_s[gi].act_exec, atol=1e-4, rtol=1e-4)
+        assert torch.allclose(seq_s[gi].act_eps.float(), bat_s[gi].act_eps.float(), atol=1e-4)
+        assert torch.allclose(seq_s[gi].reward, bat_s[gi].reward, atol=1e-4, rtol=1e-4)
+        assert torch.allclose(seq_s[gi].old_logp, bat_s[gi].old_logp, atol=1e-4, rtol=1e-4)
+        assert seq_s[gi].rel_true_snaps is not None and bat_s[gi].rel_true_snaps is not None
+        assert torch.allclose(seq_s[gi].rel_true_snaps.float(), bat_s[gi].rel_true_snaps.float(), atol=1e-3)
+    st_seq = compute_grpo_group_advantages(seq_s, gamma=0.995, ret_scale=RunningScale(10.0))
+    st_bat = compute_grpo_group_advantages(bat_s, gamma=0.995, ret_scale=RunningScale(10.0))
+    assert abs(st_seq["grpo_std"] - st_bat["grpo_std"]) < 1e-3
+    for gi in range(3):
+        assert torch.allclose(seq_s[gi].advantages, bat_s[gi].advantages, atol=1e-3)
+
+    # 2. Mechanistic (mech-dev) batch: exact CRN equivalence + teacher-less rel_true_snaps stays None
+    fac_m = NoDiffEnvFactory(
+        size_weights=((12, 5, 1.0),),
+        batch_by_size={(12, 5): 2},
+        mixture="stage13_h5",
+        mech_prob=1.0,
+        mech_batch=2,
+        mech_fams_per_batch=2,
+        unpaired_prob=0.0,
+        faults_prob=0.0,
+        stay_min=1,
+        stay_max=1,
+        teacher_mode=None,
+        base_seed=46_100_000,
+    )
+    ready_m = fac_m.build_one(force_mech=True)
+    seq_m = []
+    for gi in range(3):
+        ch, _ = collect_rollout_chunk(
+            net, ready_m, device=torch.device("cpu"), rollout_steps=16, snap_stride=8,
+            stochastic=True, log_std=log_std, need_teacher=False, need_rel_labels=True,
+            split_std=True, dim_scale_std=True, noise_block=4, rng_seed=ready_m.seed + gi * 10007,
+        )
+        seq_m.append(ch)
+    bat_m, _ = collect_grpo_group_chunks(
+        net, ready_m, group_size=3, device=torch.device("cpu"), rollout_steps=16, snap_stride=8,
+        stochastic=True, log_std=log_std, need_teacher=False, need_rel_labels=True,
+        split_std=True, dim_scale_std=True, noise_block=4, clear_rooms_after=True,
+    )
+    for gi in range(3):
+        assert bat_m[gi].rel_true_snaps is None
+        assert torch.allclose(seq_m[gi].obs, bat_m[gi].obs, atol=1e-4, rtol=1e-4)
+        assert torch.allclose(seq_m[gi].act_exec, bat_m[gi].act_exec, atol=1e-4, rtol=1e-4)
+        assert torch.allclose(seq_m[gi].reward, bat_m[gi].reward, atol=1e-4, rtol=1e-4)
+
+
+
 
 
 
