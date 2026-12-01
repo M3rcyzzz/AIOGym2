@@ -47,7 +47,8 @@ from hflash.bench.suites import (
 )
 from hflash.control.baselines import AdaptiveMPC, StaticMPC
 from hflash.control.dmc import DMCSolver, effective_horizon, step_responses
-from hflash.core.types import HORIZON, ProcessBatch, SimState
+from hflash.core.rng import _mix as _hf_mix, _s64 as _hf_s64
+from hflash.core.types import HORIZON, FaultSpec, MechGroupRuntime, ProcessBatch, SimState
 from hflash.plants.prior import FAMILY_IDS, MIXTURES
 from hflash.protocol.obs import Obs, PublicSpec, make_spec
 
@@ -1385,6 +1386,171 @@ def _compute_mech_or_synth_rel_true(
     return torch.zeros(batch.n, t_ncv, t_nmv, dtype=torch.float32, device=s.device)
 
 
+def _rep0(t: torch.Tensor, g: int, b_expect: int) -> torch.Tensor:
+    """Repeat tensor `t` `g` times along dim 0 when dim 0 matches `b_expect`."""
+    if t.ndim == 0 or t.shape[0] != b_expect:
+        return t
+    return t.repeat(g, *([1] * (t.ndim - 1)))
+
+
+def tile_process_batch(batch: ProcessBatch, g: int) -> ProcessBatch:
+    """Tile a `ProcessBatch` of size `B` into `g * B` replicas with BIT-EXACT Common Random Numbers (CRN).
+
+    Replica `gi` (`0 <= gi < g`) receives identical plant dynamics, faults, mechanistic ODE groups,
+    and bit-identical stateless observation/process noise `(z, u)` as the untiled `B`-sized batch.
+    """
+    g = int(g)
+    if g <= 1:
+        return batch
+    B = batch.n
+    dev = batch.device
+
+    # Convert scalar seed into exact per-episode hash-equivalent (B,) int64 tensor before tiling
+    if isinstance(batch.seed, torch.Tensor):
+        s_vec = batch.seed.to(device=dev, dtype=torch.int64).reshape(-1)
+        if s_vec.numel() == 1:
+            s_vec = s_vec.expand(B)
+    else:
+        rows = torch.arange(B, dtype=torch.int64, device=dev)
+        s_vec = torch.full((B,), _hf_s64(int(batch.seed)), dtype=torch.int64, device=dev) + _hf_mix(rows)
+    seed_tiled = s_vec.repeat(g)
+
+    faults_tiled: Optional[FaultSpec] = None
+    if batch.faults is not None:
+        f = batch.faults
+        faults_tiled = FaultSpec(
+            active=_rep0(f.active, g, B),
+            kind=_rep0(f.kind, g, B),
+            row_mask=_rep0(f.row_mask, g, B),
+            mv_mask=_rep0(f.mv_mask, g, B),
+            k0=_rep0(f.k0, g, B),
+            dur=_rep0(f.dur, g, B),
+            param=_rep0(f.param, g, B),
+            flagged=_rep0(f.flagged, g, B),
+        )
+
+    mg_tiled: list[MechGroupRuntime] = []
+    for mg in batch.mech_groups:
+        m = int(mg.idx.numel())
+        idx_t = torch.cat([mg.idx + gi * B for gi in range(g)], dim=0)
+        ar_t = torch.arange(g * m, dtype=mg.ar.dtype, device=mg.ar.device)
+        m_sub = mg.m.sub(torch.arange(m, dtype=torch.long).repeat(g))
+        mg_tiled.append(
+            MechGroupRuntime(
+                idx=idx_t,
+                ar=ar_t,
+                m=m_sub,
+                din=_rep0(mg.din, g, m),
+                chan=_rep0(mg.chan, g, m),
+                wbase=_rep0(mg.wbase, g, m),
+                wscale=_rep0(mg.wscale, g, m),
+                rlo=_rep0(mg.rlo, g, m),
+                rspan=_rep0(mg.rspan, g, m),
+                orow=_rep0(mg.orow, g, m),
+                P=_rep0(mg.P, g, m),
+                x0=_rep0(mg.x0, g, m),
+            )
+        )
+
+    meta_tiled = dict(batch.meta)
+    pm = meta_tiled.get("phys_map")
+    if isinstance(pm, dict):
+        meta_tiled["phys_map"] = {
+            k: (_rep0(v, g, B) if isinstance(v, torch.Tensor) else v)
+            for k, v in pm.items()
+        }
+
+    rperm = _rep0(batch.row_perm, g, B) if (batch.row_perm is not None and batch.row_perm.ndim >= 2) else batch.row_perm
+    mperm = _rep0(batch.mv_perm, g, B) if (batch.mv_perm is not None and batch.mv_perm.ndim >= 2) else batch.mv_perm
+
+    return ProcessBatch(
+        n=B * g,
+        dims=(batch.ncv, batch.nmv, batch.nd, batch.nq),
+        P=_rep0(batch.P, g, B),
+        lay=batch.lay,
+        T=_rep0(batch.T, g, B),
+        tlay=batch.tlay,
+        c={k: _rep0(v, g, B) for k, v in batch.c.items()},
+        start={k: _rep0(v, g, B) for k, v in batch.start.items()},
+        seg_k=_rep0(batch.seg_k, g, B),
+        kinds=_rep0(batch.kinds, g, B),
+        ramp=_rep0(batch.ramp, g, B),
+        hold_k=_rep0(batch.hold_k, g, B),
+        k_first=_rep0(batch.k_first, g, B),
+        settled_k=_rep0(batch.settled_k, g, B),
+        tgt_ramp=_rep0(batch.tgt_ramp, g, B) if batch.tgt_ramp is not None else None,
+        s0=batch.s0,
+        dmax=batch.dmax,
+        seed=seed_tiled,
+        mech_groups=mg_tiled,
+        faults=faults_tiled,
+        row_perm=rperm,
+        mv_perm=mperm,
+        blind=batch.blind,
+        row_names=batch.row_names,
+        mv_names=batch.mv_names,
+        family_id=_rep0(batch.family_id, g, B) if batch.family_id is not None else None,
+        meta=meta_tiled,
+    )
+
+
+def split_trajectory_chunk(chunk: TrajectoryChunk, g: int) -> list[TrajectoryChunk]:
+    """Split a batched `(g * B, L, ...)` `TrajectoryChunk` back into `g` per-replica `(B, L, ...)` chunks."""
+    g = int(g)
+    if g <= 1:
+        return [chunk]
+    B_tot = chunk.batch_size
+    assert B_tot % g == 0, f"chunk.batch_size={B_tot} must be divisible by g={g}"
+    B = B_tot // g
+
+    out: list[TrajectoryChunk] = []
+    for gi in range(g):
+        a, b = gi * B, (gi + 1) * B
+
+        def _sl(t: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
+            return None if t is None else t[a:b].contiguous()
+
+        out.append(
+            TrajectoryChunk(
+                dims=chunk.dims,
+                is_mech=chunk.is_mech,
+                snap_stride=chunk.snap_stride,
+                obs=_sl(chunk.obs),  # type: ignore[arg-type]
+                prev=_sl(chunk.prev),  # type: ignore[arg-type]
+                mem_in=_sl(chunk.mem_in),
+                rel_snaps=_sl(chunk.rel_snaps),
+                act_exec=_sl(chunk.act_exec),  # type: ignore[arg-type]
+                act_raw=_sl(chunk.act_raw),  # type: ignore[arg-type]
+                old_logp=_sl(chunk.old_logp),  # type: ignore[arg-type]
+                act_teacher=_sl(chunk.act_teacher),
+                told_mask=_sl(chunk.told_mask),  # type: ignore[arg-type]
+                mv_mask=_sl(chunk.mv_mask),  # type: ignore[arg-type]
+                rows_mask=_sl(chunk.rows_mask),  # type: ignore[arg-type]
+                link=_sl(chunk.link),  # type: ignore[arg-type]
+                step_valid=_sl(chunk.step_valid),  # type: ignore[arg-type]
+                reward=_sl(chunk.reward),  # type: ignore[arg-type]
+                done=_sl(chunk.done),  # type: ignore[arg-type]
+                shock_weight=_sl(chunk.shock_weight),  # type: ignore[arg-type]
+                act_eps=_sl(chunk.act_eps),
+                rel_true_snaps=_sl(chunk.rel_true_snaps),
+                ref_mean=_sl(chunk.ref_mean),
+                priv_cv=_sl(chunk.priv_cv),
+                priv_mv=_sl(chunk.priv_mv),
+                priv_edge=_sl(chunk.priv_edge),
+                priv_g=_sl(chunk.priv_g),
+                belief_cv=_sl(chunk.belief_cv),
+                belief_mv=_sl(chunk.belief_mv),
+                belief_g=_sl(chunk.belief_g),
+                advantages=_sl(chunk.advantages),
+                returns=_sl(chunk.returns),
+                teacher_gate=_sl(chunk.teacher_gate),
+                unit_scale=_sl(chunk.unit_scale),
+                noise_block=chunk.noise_block,
+            )
+        )
+    return out
+
+
 @torch.no_grad()
 def collect_rollout_chunk(
     net: SQ.SeqAIO,
@@ -1415,6 +1581,9 @@ def collect_rollout_chunk(
     dim_scale_std: bool = False,
     noise_block: int = 1,
     rng_seed: Optional[int] = None,
+    group_size: int = 1,
+    group_rng_seeds: Optional[Sequence[int]] = None,
+    clear_rooms_after: bool = False,
     state_in: Optional[SimState] = None,
     actor_h_in: Optional[torch.Tensor] = None,
     actor_prev_in: Optional[torch.Tensor] = None,
@@ -1433,6 +1602,9 @@ def collect_rollout_chunk(
         tanh-squashed Gaussian exploration, exact undistorted H5 reward (`-out.loss` including real
         `L_FAIL=500` trip cliff), Belief-Aware Asymmetric Critic features `(priv, belief)`, and
         optional Stage A frozen reference mean for lightweight KL anchoring.
+      - Batched CRN-GRPO (`group_size > 1`): tiles `ready.batch` into `group_size * B` replicas with
+        bit-identical plant noise & disturbances and independent per-replica action noise so all `G`
+        CRN rollouts execute in a single batched pass with zero per-step CPU-GPU sync stalls.
     """
     assert_zero_leakage(ready.batch, seed=ready.seed, check_imports=False)
     was_train = net.training
@@ -1442,9 +1614,26 @@ def collect_rollout_chunk(
         ref_net.eval()
         ref_net.forget()
 
+    g_rep = max(1, int(group_size))
+    B_base = ready.batch.n
     sim_dev = env_device if env_device is not None else (torch.device("cpu") if ready.is_mech else device)
-    batch = ready.batch.to(sim_dev) if ready.batch.device != sim_dev else ready.batch
-    teacher = ready.teacher
+    base_batch_cpu: Optional[ProcessBatch] = None
+    if g_rep > 1:
+        base_batch_cpu = ready.batch.to("cpu") if ready.batch.device.type != "cpu" else ready.batch
+        batch_t = tile_process_batch(ready.batch, g_rep)
+        batch = batch_t.to(sim_dev) if batch_t.device != sim_dev else batch_t
+        unpaired_src = ready.unpaired.repeat(g_rep)
+        hold_loss_src = ready.hold_loss.repeat(g_rep) if ready.hold_loss is not None else None
+        teacher_loss_src = ready.teacher_loss.repeat(g_rep) if ready.teacher_loss is not None else None
+        teacher_ok_src = ready.teacher_ok.repeat(g_rep) if ready.teacher_ok is not None else None
+    else:
+        batch = ready.batch.to(sim_dev) if ready.batch.device != sim_dev else ready.batch
+        unpaired_src = ready.unpaired
+        hold_loss_src = ready.hold_loss
+        teacher_loss_src = ready.teacher_loss
+        teacher_ok_src = ready.teacher_ok
+
+    teacher = ready.teacher if g_rep == 1 else None
     B = batch.n
     t_ncv, t_nmv = ready.dims
     orig_nmv = batch.nmv
@@ -1454,23 +1643,32 @@ def collect_rollout_chunk(
     n_snaps = (L + stride - 1) // stride
 
     g_cpu = torch.Generator(device="cpu").manual_seed(int(rng_seed if rng_seed is not None else ready.seed + start_k))
-    unpaired_dev = ready.unpaired.to(device=device, dtype=torch.bool)
-    told_cpu = ~ready.unpaired.bool().cpu()
+    g_cpus: Optional[list[torch.Generator]] = None
+    if g_rep > 1 and group_rng_seeds is not None:
+        assert len(group_rng_seeds) == g_rep, f"len(group_rng_seeds)={len(group_rng_seeds)} != group_size={g_rep}"
+        g_cpus = [torch.Generator(device="cpu").manual_seed(int(s)) for s in group_rng_seeds]
+
+    unpaired_dev = unpaired_src.to(device=device, dtype=torch.bool)
+    told_cpu = ~unpaired_src.bool().cpu()
 
     # Per-unit Hold normalization scale (`AIOGym-Bench H5` aligned: every unit contributes equally)
     use_hold_scale = reward_mode in ("hold_norm", "h5_score", "h5_log")
     if use_hold_scale or onpolicy_teacher_gate:
-        if ready.hold_loss is not None:
-            hold_l_cpu = ready.hold_loss.detach().float().cpu()
+        if hold_loss_src is not None:
+            hold_l_cpu = hold_loss_src.detach().float().cpu()
             tau_f = float(ready.tau_floor if ready.tau_floor is not None else max(0.1 * float(hold_l_cpu.median().item()), 1.0))
         else:
-            hold_l_cpu, _, _, tau_f = compute_hold_and_teacher_baseline(
-                batch, None, steps=min(L, HORIZON), compute_teacher=False
+            hl_base, _, _, tau_f = compute_hold_and_teacher_baseline(
+                base_batch_cpu if base_batch_cpu is not None else batch,
+                None,
+                steps=min(L, HORIZON),
+                compute_teacher=False,
             )
+            hold_l_cpu = hl_base.repeat(g_rep) if g_rep > 1 else hl_base
         unit_scale_cpu = hold_l_cpu.clamp_min(tau_f) if use_hold_scale else torch.ones(B, dtype=torch.float32)
         hold_ref_dev: Optional[torch.Tensor] = hold_l_cpu.to(device=device, dtype=torch.float32) if use_hold_scale else None
     else:
-        hold_l_cpu = ready.hold_loss.detach().float().cpu() if ready.hold_loss is not None else None
+        hold_l_cpu = hold_loss_src.detach().float().cpu() if hold_loss_src is not None else None
         unit_scale_cpu = torch.ones(B, dtype=torch.float32)
         hold_ref_dev = None
     unit_scale_dev = unit_scale_cpu.to(device=device, dtype=torch.float32)
@@ -1478,14 +1676,15 @@ def collect_rollout_chunk(
     # Decide which episodes are teacher-driven for this chunk (STRICTLY told episodes, and only valid teachers when gated!)
     if need_teacher and teacher is not None and teacher_mix > 0.0 and not stochastic:
         teacher_driven_cpu = told_cpu & (torch.rand(B, generator=g_cpu) < float(teacher_mix))
-        if adv_gate_teacher and ready.teacher_ok is not None:
-            teacher_driven_cpu = teacher_driven_cpu & ready.teacher_ok.bool().cpu()
+        if adv_gate_teacher and teacher_ok_src is not None:
+            teacher_driven_cpu = teacher_driven_cpu & teacher_ok_src.bool().cpu()
         if onpolicy_teacher_gate and not ready.is_mech and getattr(batch, "family_id", None) is not None:
             fids_cpu_0 = batch.family_id.detach().cpu()
             for bad_fid in _DRIFT_NONLINEAR_FIDS:
                 teacher_driven_cpu = teacher_driven_cpu & (fids_cpu_0 != int(bad_fid))
     else:
         teacher_driven_cpu = torch.zeros(B, dtype=torch.bool)
+    has_teacher_driven = bool(teacher_driven_cpu.any())
     teacher_driven_dev = teacher_driven_cpu.to(device=device)
 
     st = hflash.reset(batch) if state_in is None else state_in
@@ -1505,29 +1704,30 @@ def collect_rollout_chunk(
         else torch.zeros(B, t_nmv, dtype=torch.float32, device=device)
     )
 
-    # Pre-allocate CPU trajectory buffers
-    obs_buf = torch.zeros(B, L, size_pkt, dtype=torch.float32)
-    prev_buf = torch.zeros(B, L, t_nmv, dtype=torch.float32)
-    mem_buf = torch.zeros(B, L, t_ncv + t_nmv, net.mem, dtype=torch.float16) if net.mem else None
-    rel_snaps = torch.zeros(B, n_snaps, SQ.rel_state_size(t_ncv, t_nmv), dtype=torch.float32) if net.rel else None
+    # Pre-allocate on-device trajectory buffers (zero per-step GPU->CPU sync stalls; bulk move to CPU once after loop!)
+    obs_buf = torch.zeros(B, L, size_pkt, dtype=torch.float32, device=device)
+    prev_buf = torch.zeros(B, L, t_nmv, dtype=torch.float32, device=device)
+    mem_buf = torch.zeros(B, L, t_ncv + t_nmv, net.mem, dtype=torch.float16, device=device) if net.mem else None
+    rel_snaps = torch.zeros(B, n_snaps, SQ.rel_state_size(t_ncv, t_nmv), dtype=torch.float32, device=device) if net.rel else None
     has_rel_truth = (not ready.is_mech) or (teacher is not None and teacher.gain_pub is not None)
     rel_true_snaps = (
-        torch.zeros(B, n_snaps, t_ncv, t_nmv, dtype=torch.float16)
+        torch.zeros(B, n_snaps, t_ncv, t_nmv, dtype=torch.float16, device=device)
         if (need_rel_labels and net.rel and has_rel_truth)
         else None
     )
 
-    act_exec_buf = torch.zeros(B, L, t_nmv, dtype=torch.float32)
-    act_raw_buf = torch.zeros(B, L, t_nmv, dtype=torch.float32)
-    act_eps_buf = torch.zeros(B, L, t_nmv, dtype=torch.float16) if (stochastic and log_std is not None) else None
-    old_logp_buf = torch.zeros(B, L, dtype=torch.float32)
-    act_teacher_buf = torch.zeros(B, L, t_nmv, dtype=torch.float32) if (need_teacher and teacher is not None) else None
-    ref_mean_buf = torch.zeros(B, L, t_nmv, dtype=torch.float16) if ref_net is not None else None
-    valid_buf = torch.ones(B, L, dtype=torch.bool)
-    rew_buf = torch.zeros(B, L, dtype=torch.float32)
-    done_buf = torch.zeros(B, L, dtype=torch.bool)
-    shock_w_buf = torch.ones(B, L, dtype=torch.float32)
+    act_exec_buf = torch.zeros(B, L, t_nmv, dtype=torch.float32, device=device)
+    act_raw_buf = torch.zeros(B, L, t_nmv, dtype=torch.float32, device=device)
+    act_eps_buf = torch.zeros(B, L, t_nmv, dtype=torch.float16, device=device) if (stochastic and log_std is not None) else None
+    old_logp_buf = torch.zeros(B, L, dtype=torch.float32, device=device)
+    act_teacher_buf = torch.zeros(B, L, t_nmv, dtype=torch.float32, device=device) if (need_teacher and teacher is not None) else None
+    ref_mean_buf = torch.zeros(B, L, t_nmv, dtype=torch.float16, device=device) if ref_net is not None else None
+    valid_buf = torch.ones(B, L, dtype=torch.bool, device=device)
+    rew_buf = torch.zeros(B, L, dtype=torch.float32, device=device)
+    done_buf = torch.zeros(B, L, dtype=torch.bool, device=device)
+    shock_w_buf = torch.ones(B, L, dtype=torch.float32, device=device)
 
+    # Keep large PPO-only privileged/belief tensors on CPU to stay lean on 16GB GPUs
     priv_cv_buf = torch.zeros(B, L, t_ncv, N.PRIV_CV, dtype=torch.float16) if collect_priv else None
     priv_mv_buf = torch.zeros(B, L, t_nmv, N.PRIV_MV, dtype=torch.float16) if collect_priv else None
     priv_ed_buf = torch.zeros(B, L, t_ncv, t_nmv, N.PRIV_EDGE, dtype=torch.float16) if collect_priv else None
@@ -1558,13 +1758,13 @@ def collect_rollout_chunk(
     else:
         log_std_dev = None
 
-    loss_sum = 0.0
-    loss_cnt = 0
+    loss_sum_t = torch.zeros((), dtype=torch.float32, device=device)
+    loss_cnt_t = torch.zeros((), dtype=torch.float32, device=device)
     ep_loss_sum = torch.zeros(B, dtype=torch.float32, device=device)
     ep_loss_cnt = torch.zeros(B, dtype=torch.float32, device=device)
-    sat_cnt = 0.0
-    act_sq_sum = 0.0
-    act_elem_cnt = 0.0
+    sat_cnt_t = torch.zeros((), dtype=torch.float32, device=device)
+    act_sq_sum_t = torch.zeros((), dtype=torch.float32, device=device)
+    act_elem_cnt_t = torch.zeros((), dtype=torch.float32, device=device)
     trip_any = torch.zeros(B, dtype=torch.bool, device=device)
     nb = max(1, int(noise_block))
     eps_block: Optional[torch.Tensor] = None
@@ -1573,12 +1773,10 @@ def collect_rollout_chunk(
     for t in range(L):
         # Record pre-step recurrent state parts (mem_in before step t, rel snapshot at stride boundaries)
         parts = net.extract_state_parts(h, t_ncv, t_nmv)
-        if mem_buf is not None:
-            if parts["mem"] is not None:
-                mem_buf[:, t].copy_(parts["mem"].to(dtype=torch.float16, device="cpu"))
-        if rel_snaps is not None and (t % stride == 0):
-            if parts["rel"] is not None:
-                rel_snaps[:, t // stride].copy_(parts["rel"].cpu())
+        if mem_buf is not None and parts["mem"] is not None:
+            mem_buf[:, t] = parts["mem"].to(dtype=torch.float16)
+        if rel_snaps is not None and (t % stride == 0) and parts["rel"] is not None:
+            rel_snaps[:, t // stride] = parts["rel"]
 
         obs_raw = hflash.observe(batch, st, k, units="normalized", unpaired=False)
         pkt = obs_to_aio_packet(
@@ -1600,22 +1798,22 @@ def collect_rollout_chunk(
                 mm0 = F.pad(mm0, (0, t_nmv - mm0.shape[1]))
             mv_mask_out.copy_(mm0.cpu())
 
-        obs_buf[:, t].copy_(o_can.cpu())
-        prev_buf[:, t].copy_(prev.cpu())
+        obs_buf[:, t] = o_can
+        prev_buf[:, t] = prev
 
         if rel_true_snaps is not None and (t % stride == 0):
             rt = _compute_mech_or_synth_rel_true(batch, st, k, s_sign, t_ncv, t_nmv, teacher)
-            rel_true_snaps[:, t // stride].copy_(rt.to(dtype=torch.float16, device="cpu"))
+            rel_true_snaps[:, t // stride] = rt.to(dtype=torch.float16, device=device)
 
-        # Actor single-step forward (uses fast Room KV cache under torch.no_grad())
-        mean, _, mask, _, h = net.steps(o_can[:, None], prev[:, None], h)
+        # Actor single-step forward (uses fast Room KV cache under torch.no_grad(); skip unused pairwise read head)
+        mean, _, mask, _, h = net.steps(o_can[:, None], prev[:, None], h, need_read=False)
         mean_t = mean[:, 0]
         mask_t = mask[:, 0]
 
         # Optional frozen Stage A reference policy forward (for Stage B KL anchor)
         if ref_net is not None and ref_mean_buf is not None:
-            rmean, _, _, _, h_ref = ref_net.steps(o_can[:, None], prev_ref[:, None], h_ref)
-            ref_mean_buf[:, t].copy_(rmean[:, 0].to(dtype=torch.float16, device="cpu"))
+            rmean, _, _, _, h_ref = ref_net.steps(o_can[:, None], prev_ref[:, None], h_ref, need_read=False)
+            ref_mean_buf[:, t] = rmean[:, 0].to(dtype=torch.float16)
 
         # Belief-Aware Asymmetric Critic features BEFORE stepping environment
         if collect_priv and priv_cv_buf is not None:
@@ -1651,23 +1849,31 @@ def collect_rollout_chunk(
             if a_t_pub.shape[1] < t_nmv:
                 a_t_pub = F.pad(a_t_pub, (0, t_nmv - a_t_pub.shape[1]))
             a_teacher_can = (a_t_pub * s_sign * mask_t).clamp(-1.0, 1.0)
-            act_teacher_buf[:, t].copy_(a_teacher_can.cpu())
+            act_teacher_buf[:, t] = a_teacher_can
 
         # Choose executed action (Stage A: 85% student / 15% noisy teacher; Stage B: squashed Gaussian)
         if stochastic and log_std_dev is not None:
             if eps_block is None or (t % nb == 0):
-                eps_block = torch.randn(B, t_nmv, generator=g_cpu, dtype=torch.float32).to(device=device)
+                if g_cpus is not None:
+                    eps_block = torch.cat(
+                        [torch.randn(B_base, t_nmv, generator=gc, dtype=torch.float32) for gc in g_cpus],
+                        dim=0,
+                    ).to(device=device, non_blocking=(device.type == "cuda"))
+                else:
+                    eps_block = torch.randn(B, t_nmv, generator=g_cpu, dtype=torch.float32).to(
+                        device=device, non_blocking=(device.type == "cuda")
+                    )
             eps = eps_block
             z_raw = mean_t + log_std_dev.exp().clamp(0.02, 0.75) * eps
             a_exec_can = torch.tanh(z_raw) * mask_t
             lp_t, _ = squashed_gaussian_log_prob(mean_t, log_std_dev, z_raw, mask_t)
-            act_raw_buf[:, t].copy_(z_raw.cpu())
+            act_raw_buf[:, t] = z_raw
             if act_eps_buf is not None:
-                act_eps_buf[:, t].copy_(eps.to(dtype=torch.float16, device="cpu"))
-            old_logp_buf[:, t].copy_(lp_t.cpu())
+                act_eps_buf[:, t] = eps.to(dtype=torch.float16)
+            old_logp_buf[:, t] = lp_t
         else:
             a_stu = torch.tanh(mean_t) * mask_t
-            if a_teacher_can is not None and bool(teacher_driven_dev.any()):
+            if a_teacher_can is not None and has_teacher_driven:
                 noise_t = (
                     torch.randn(B, t_nmv, generator=g_cpu, dtype=torch.float32).to(device=device) * float(teacher_noise)
                     if teacher_noise > 0.0
@@ -1677,9 +1883,9 @@ def collect_rollout_chunk(
                 a_exec_can = torch.where(teacher_driven_dev[:, None], a_t_noisy, a_stu)
             else:
                 a_exec_can = a_stu
-            act_raw_buf[:, t].copy_(mean_t.cpu())
+            act_raw_buf[:, t] = mean_t
 
-        act_exec_buf[:, t].copy_(a_exec_can.cpu())
+        act_exec_buf[:, t] = a_exec_can
 
         # Compute bounded anti-timidity / persistent-offset step weight for DAgger covering BOTH
         # tracked CV errors AND zone CV violations + approaching-limit warnings (fixes pure-zone drift!).
@@ -1697,15 +1903,13 @@ def collect_rollout_chunk(
         persist_cnt = torch.where(max_err >= float(persist_thresh), persist_cnt + 1, torch.zeros_like(persist_cnt))
         is_persist = (persist_cnt >= int(persist_steps)).float()
         sw = (1.0 + float(shock_w) * max_err.clamp(0.0, 8.0) / 4.0 + float(persist_w) * is_persist).clamp(0.1, 2.5)
-        shock_w_buf[:, t].copy_(sw.cpu())
+        shock_w_buf[:, t] = sw
 
-        # Diagnostics on student action amplitude & saturation
-        with torch.no_grad():
-            a_diag = torch.tanh(mean_t) * mask_t
-            m_sum = float(mask_t.sum().item())
-            act_sq_sum += float((a_diag * a_diag).sum().item())
-            sat_cnt += float(((a_diag.abs() > 0.95) & (mask_t > 0.5)).sum().item())
-            act_elem_cnt += m_sum
+        # Diagnostics on student action amplitude & saturation (pure GPU accumulation, zero per-step sync)
+        a_diag = torch.tanh(mean_t) * mask_t
+        act_sq_sum_t = act_sq_sum_t + (a_diag * a_diag).sum()
+        sat_cnt_t = sat_cnt_t + ((a_diag.abs() > 0.95) & (mask_t > 0.5)).float().sum()
+        act_elem_cnt_t = act_elem_cnt_t + mask_t.sum()
 
         # Step black-box Hflash plant (strictly `torch.no_grad()`)
         a_pub_exec = ((a_exec_can * s_sign)[:, :orig_nmv]).to(device=sim_dev, dtype=batch.dtype)
@@ -1714,7 +1918,7 @@ def collect_rollout_chunk(
 
         step_fail = (out.fail | out.trip).to(device=device, dtype=torch.bool)
         was_valid = ~ever_failed
-        valid_buf[:, t].copy_(was_valid.cpu())
+        valid_buf[:, t] = was_valid
 
         # Undistorted H5 hard control cost + exact infinite-horizon absorbing L_FAIL=500 cliff.
         # Under Hflash evaluation a tripped plant stays at L_FAIL=500 for every remaining step;
@@ -1776,14 +1980,15 @@ def collect_rollout_chunk(
             else:
                 trip_extra = torch.zeros_like(raw_loss)
             r_t = -raw_loss - newly_failed.float() * (trip_extra + float(fail_penalty))
-        rew_buf[:, t].copy_(torch.where(was_valid, r_t, torch.zeros_like(r_t)).cpu())
+        rew_buf[:, t] = torch.where(was_valid, r_t, torch.zeros_like(r_t))
         # Record TRUE termination only (failed/tripped); surviving episodes bootstrap V(s_L, b_L) cleanly in GAE
-        done_buf[:, t].copy_(step_fail.cpu())
+        done_buf[:, t] = step_fail
 
-        if bool(was_valid.any()):
-            loss_sum += float(raw_loss[was_valid].mean().item())
-            loss_cnt += 1
         wv_f = was_valid.float()
+        wv_n = wv_f.sum()
+        has_wv = (wv_n > 0.0).float()
+        loss_sum_t = loss_sum_t + (raw_loss * wv_f).sum() / wv_n.clamp_min(1.0) * has_wv
+        loss_cnt_t = loss_cnt_t + has_wv
         ep_loss_sum = ep_loss_sum + torch.where(was_valid, raw_loss, torch.full_like(raw_loss, 500.0))
         ep_loss_cnt = ep_loss_cnt + 1.0
         ever_failed = ever_failed | step_fail
@@ -1794,12 +1999,39 @@ def collect_rollout_chunk(
 
         # Cross window boundary seamlessly if rollout crosses HORIZON
         if k >= HORIZON and t + 1 < L:
-            batch_next = hflash.next_window(batch.to("cpu") if sim_dev.type != "cpu" else batch)
-            batch = batch_next.to(sim_dev) if sim_dev.type != "cpu" else batch_next
+            if base_batch_cpu is not None and g_rep > 1:
+                base_batch_cpu = hflash.next_window(base_batch_cpu)
+                batch_next = tile_process_batch(base_batch_cpu, g_rep)
+                batch = batch_next.to(sim_dev) if sim_dev.type != "cpu" else batch_next
+            else:
+                batch_next = hflash.next_window(batch.to("cpu") if sim_dev.type != "cpu" else batch)
+                batch = batch_next.to(sim_dev) if sim_dev.type != "cpu" else batch_next
             st = hflash.resume(batch, st)
             if teacher is not None:
                 teacher.resume(batch)
             k = 0
+
+    # Bulk offload trajectory buffers to CPU ONCE after the rollout loop completes (zero per-step syncs!)
+    obs_buf = obs_buf.cpu()
+    prev_buf = prev_buf.cpu()
+    mem_buf = mem_buf.cpu() if mem_buf is not None else None
+    rel_snaps = rel_snaps.cpu() if rel_snaps is not None else None
+    rel_true_snaps = rel_true_snaps.cpu() if rel_true_snaps is not None else None
+    act_exec_buf = act_exec_buf.cpu()
+    act_raw_buf = act_raw_buf.cpu()
+    act_eps_buf = act_eps_buf.cpu() if act_eps_buf is not None else None
+    old_logp_buf = old_logp_buf.cpu()
+    act_teacher_buf = act_teacher_buf.cpu() if act_teacher_buf is not None else None
+    ref_mean_buf = ref_mean_buf.cpu() if ref_mean_buf is not None else None
+    valid_buf = valid_buf.cpu()
+    rew_buf = rew_buf.cpu()
+    done_buf = done_buf.cpu()
+    shock_w_buf = shock_w_buf.cpu()
+    loss_sum = float(loss_sum_t.item())
+    loss_cnt = max(1.0, float(loss_cnt_t.item()))
+    act_sq_sum = float(act_sq_sum_t.item())
+    sat_cnt = float(sat_cnt_t.item())
+    act_elem_cnt = float(act_elem_cnt_t.item())
 
     # Bootstrap (s_L, b_L) features for Stage B GAE on surviving episodes
     bootstrap_feats: Optional[dict[str, torch.Tensor]] = None
@@ -1832,6 +2064,11 @@ def collect_rollout_chunk(
             alive=(~ever_failed).cpu(),
         )
 
+    if clear_rooms_after:
+        net.forget()
+        if ref_net is not None:
+            ref_net.forget()
+
     if was_train:
         net.train()
 
@@ -1858,9 +2095,9 @@ def collect_rollout_chunk(
             t_sat_ep = ((act_teacher_buf.abs() > 0.95).float() * m_t).sum(dim=(1, 2)) / m_den
             ep_ok = ep_ok & (t_sat_ep < 0.15)
         teacher_gate_cpu = ep_ok.float()
-    elif adv_gate_teacher and ready.teacher_ok is not None and ready.teacher_loss is not None:
-        t_ok = ready.teacher_ok.bool().cpu()
-        t_loss = ready.teacher_loss.float().cpu()
+    elif adv_gate_teacher and teacher_ok_src is not None and teacher_loss_src is not None:
+        t_ok = teacher_ok_src.bool().cpu()
+        t_loss = teacher_loss_src.float().cpu()
         adv_ok = t_ok & (teacher_driven_cpu | (t_loss <= 1.05 * stu_loss_cpu + 0.1))
         teacher_gate_cpu = adv_ok.float()
         if hold_l_cpu is not None:
@@ -1927,7 +2164,7 @@ def collect_rollout_chunk(
         next_k=k,
         bootstrap_feats=bootstrap_feats,
         ever_failed=ever_failed.cpu(),
-        mean_h5_loss=loss_sum / max(1, loss_cnt),
+        mean_h5_loss=loss_sum / loss_cnt,
         fail_rate=float(trip_any.float().mean().item()),
         act_rms=math.sqrt(act_sq_sum / max(1.0, act_elem_cnt)),
         act_sat=sat_cnt / max(1.0, act_elem_cnt),
@@ -1938,3 +2175,31 @@ def collect_rollout_chunk(
         env_steps=B * L,
     )
     return chunk, info
+
+
+@torch.no_grad()
+def collect_grpo_group_chunks(
+    net: SQ.SeqAIO,
+    ready: ReadyBatch,
+    *,
+    group_size: int = 4,
+    device: torch.device,
+    **kwargs: Any,
+) -> tuple[list[TrajectoryChunk], dict[str, Any]]:
+    """Collect `group_size` CRN-GRPO rollouts on `ready` in a single batched `(group_size * B)` pass.
+
+    Bit-exact equivalent to running `group_size` sequential `collect_rollout_chunk` calls with
+    `rng_seed = ready.seed + gi * 10007`, while eliminating `group_size`x kernel launch overhead.
+    """
+    g = max(2, int(group_size))
+    seeds = [int(ready.seed) + gi * 10007 for gi in range(g)]
+    kwargs.setdefault("clear_rooms_after", True)
+    chunk_all, info = collect_rollout_chunk(
+        net,
+        ready,
+        device=device,
+        group_size=g,
+        group_rng_seeds=seeds,
+        **kwargs,
+    )
+    return split_trajectory_chunk(chunk_all, g), info

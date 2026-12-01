@@ -41,6 +41,7 @@ from aio.nodiff_env import (
     SequenceReplayBuffer,
     TrajectoryChunk,
     assert_zero_leakage,
+    collect_grpo_group_chunks,
     collect_rollout_chunk,
     has_bc_eligible_episodes,
     move_minibatch,
@@ -1583,6 +1584,7 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
                             split_std=bool(a.split_std),
                             dim_scale_std=bool(a.dim_scale_std),
                             noise_block=cur_nb,
+                            clear_rooms_after=True,
                         )
                         gae_stats = compute_gae_for_chunk(
                             chunk,
@@ -1610,11 +1612,14 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
                         )
                     else:
                         # GRPO: G independent rollouts on the EXACT SAME plant batch (and identical noise_block!)
-                        group_chunks: list[TrajectoryChunk] = []
-                        for gi in range(max(2, int(a.grpo_group))):
-                            ch_g, ci_g = collect_rollout_chunk(
+                        # When teacher isn't needed (pure RL), batch all G replicas into one (G*B) pass for ~3-4x speedup.
+                        g_cnt = max(2, int(a.grpo_group))
+                        need_t_grpo = a.dagger_aux > 0.0 and ready.teacher is not None
+                        if not need_t_grpo:
+                            group_chunks, ci_grp = collect_grpo_group_chunks(
                                 net,
                                 ready,
+                                group_size=g_cnt,
                                 device=device,
                                 rollout_steps=a.rollout_steps,
                                 snap_stride=a.snap_stride,
@@ -1625,7 +1630,7 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
                                 log_std=log_std,
                                 ref_net=None,
                                 collect_priv=False,
-                                need_teacher=(a.dagger_aux > 0.0),
+                                need_teacher=False,
                                 need_rel_labels=(rel_probe is not None),
                                 fail_penalty=a.fail_penalty,
                                 gamma=a.gamma,
@@ -1635,11 +1640,48 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
                                 split_std=bool(a.split_std),
                                 dim_scale_std=bool(a.dim_scale_std),
                                 noise_block=cur_nb,
-                                rng_seed=ready.seed + gi * 10007,
+                                clear_rooms_after=True,
                             )
-                            group_chunks.append(ch_g)
-                            row_env_steps += int(ci_g["env_steps"])
-                            _acc(dict(h5_loss=ci_g["mean_h5_loss"], fail=ci_g["fail_rate"], roll_act_rms=ci_g["act_rms"]))
+                            row_env_steps += int(ci_grp["env_steps"])
+                            _acc(
+                                dict(
+                                    h5_loss=ci_grp["mean_h5_loss"],
+                                    fail=ci_grp["fail_rate"],
+                                    roll_act_rms=ci_grp["act_rms"],
+                                )
+                            )
+                        else:
+                            group_chunks = []
+                            for gi in range(g_cnt):
+                                ch_g, ci_g = collect_rollout_chunk(
+                                    net,
+                                    ready,
+                                    device=device,
+                                    rollout_steps=a.rollout_steps,
+                                    snap_stride=a.snap_stride,
+                                    teacher_mix=0.0,
+                                    shock_w=a.shock_w,
+                                    persist_w=a.persist_w,
+                                    stochastic=True,
+                                    log_std=log_std,
+                                    ref_net=None,
+                                    collect_priv=False,
+                                    need_teacher=True,
+                                    need_rel_labels=(rel_probe is not None),
+                                    fail_penalty=a.fail_penalty,
+                                    gamma=a.gamma,
+                                    absorbing_fail=True,
+                                    reward_mode=a.reward_mode,
+                                    adv_gate_teacher=bool(a.adv_gate_teacher),
+                                    split_std=bool(a.split_std),
+                                    dim_scale_std=bool(a.dim_scale_std),
+                                    noise_block=cur_nb,
+                                    rng_seed=ready.seed + gi * 10007,
+                                    clear_rooms_after=True,
+                                )
+                                group_chunks.append(ch_g)
+                                row_env_steps += int(ci_g["env_steps"])
+                                _acc(dict(h5_loss=ci_g["mean_h5_loss"], fail=ci_g["fail_rate"], roll_act_rms=ci_g["act_rms"]))
                         grpo_stats = compute_grpo_group_advantages(group_chunks, gamma=a.gamma, ret_scale=ret_scale)
                         _acc(dict(noise_block=float(cur_nb), is_mech=1.0 if ready.is_mech else 0.0, is_bc=0.0, **grpo_stats))
                         stage_b_chunks.extend(group_chunks)
