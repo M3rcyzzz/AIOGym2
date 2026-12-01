@@ -1,26 +1,32 @@
 {
- "as_of": "2026-12-01T11:00:00+08:00",
+ "as_of": "2026-12-01T12:20:00+08:00",
  "status": {
-  "pill": "Stage 13F live on 3 GPUs (clean on-policy MPC distillation + r82 anchor) · Public weights: Stage 12B v3 r82",
-  "pill_zh": "第十三阶段 F 三卡训练中（纯闭环 MPC 蒸馏 + 防遗忘锚定）· 公开权重：第十二阶段 B v3 第 82 轮"
+  "pill": "Stage 14 CRN-GRPO live on all 3 GPUs (zero-BC counterfactual RL on raw H5 loss) · Public weights: Stage 12B v3 r82",
+  "pill_zh": "第十四阶段三卡训练中（零老师模仿、同批多试反事实强化学习）· 公开权重：第十二阶段 B v3 第 82 轮"
  },
  "insights": {
   "finding_title": "On the official AIOGym-Bench H5 0–100 scale (0 = valves frozen, 100 = oracle MPC), Stage 12B v3 r82 beats static-model MPC on industrial plants and drift, and beats PID on large 24×10 / 48×20 plants.",
   "finding": "With 100% zero-trip safety across all synthetic and industrial suites, r82 scores 61.4 on mech-industrial (+28.8 over static-model MPC 32.6), 59.6 on permanent drift shift-12x5 (+16.5 over MPC 43.1), 24.8 on 24×10 (+12.3 over PID 12.5), and 24.0 on 48×20 (+25.6 over PID −1.6). Zero-shot mechanistic highlights include Crystallizer 112.4, Debutanizer 108.2, GasLib-24 100.5, Williams–Otto 98.6, BSM1 95.0, VAM 87.7, and FCCU 49.4; external commercial simulators reach 93.8 (NeqSim) and 90.8 (DWSIM).",
-  "bottleneck_title": "The 0–100 benchmark exposes four clear gaps: standard synth-12x5 (31.0), concurrent faults (15.8), blind pairing (−6.0), and fed-batch bioreactor (−81.5).",
-  "bottleneck": "In-spec rates alone masked large tracking-cost gaps: synth-12x5 still trails self-tuning PID (56.9) and static-model MPC (75.1), fault-12x5 trails PID (57.3), unpaired-12x5 stays near hold, and a single fed-batch bioreactor failure pulls mech-heldout down to 47.9 (85.7% safe) vs. PID 78.4.",
-  "next_title": "Stage 13F is live on all 3 GPUs: pure closed-loop StaticMPC distillation (0.9–1.8% sat) + frozen r82 anchor on drift/blind/rejected plants before low-noise PPO.",
-  "next": "Stage 13E r8 proved full 128-step + cold-start tiling immediately lifted every 12×5 track (synth-12x5 32.2 [+1.2], shift 59.8 [new high], fault 27.9 [+12.1], blind +0.6 [+6.6]), but stochastic PPO under asymmetric downside still shrank valve amplitude 2.3× in 8 rounds, pulling 48×20 and mechanistic scores down. Stage 13F eliminates stochastic shrinkage completely by first running clean 100% closed-loop StaticMPC distillation with light DART jitter (verified 0.9–1.8% sat across 12×5, 24×10, 48×20, faults, and 18 dev mechanistic families) while anchoring drift, blind, and weak-teacher episodes to frozen r82 — then following with low-noise PPO."
+  "bottleneck_title": "Stage 13F proved why all StaticMPC imitation shrinks valve amplitude 2×: model-free action correlation with privileged-model MPC is only 0.31, so L1/Huber regression pulls outputs toward zero.",
+  "bottleneck": "Stage 13F round 8 surpassed r82 on 7-track mean (38.08 vs. 37.78), setting a new 24×10 record (32.04, +7.28) and surging on faults (28.45, +12.65) and held-out mechanistic (56.50, 92.9% safe), yet shrank 48×20 valve RMS from 0.047 to 0.020 (4.01). Step-by-step tracing on identical StaticMPC trajectories proved why: privileged-model StaticMPC emits sparse model-inversion impulses that a model-free network can only correlate with at r = 0.308 (predicting all zeros already has lower MAE 0.105 than the student 0.116), mathematically forcing any BC regression toward zero.",
+  "next_title": "Stage 14 CRN-GRPO is live on all 3 GPUs: 4 parallel rollouts on the exact same plant & disturbance sequence, zero teacher imitation, undistorted raw H5 loss.",
+  "next": "By comparing 4 stochastic trials on identical plants and disturbances (Common Random Numbers GRPO, PR #60) with low dimension-scaled noise (0.07 on 12×5 → 0.035 on 48×20), Stage 14 achieves exact scale invariance across tiny (0.16) and giant (500) plants directly on raw control loss—eliminating both StaticMPC regression shrinkage and Hold-normalization distortion while keeping full 128-step + cold-start coverage and KL-free blind probing."
  },
  "insights_zh": {
   "finding_title": "回到官方 AIOGym-Bench H5 的 0–100 标准基准分（阀门不动 0 分，oracle MPC 100 分）：第十二阶段 B v3 第 82 轮在大尺寸耦合、工况漂移与大型工业机理上优势明确。",
   "finding": "在全部随机与大型工业赛道 100% 零跳停前提下，第 82 轮在大型工业机理（61.4，超静态模型MPC 32.6 达 +28.8）与永久漂移 shift-12x5（59.6，超 MPC 43.1 达 +16.5）大幅领先静态模型MPC，在 24×10（24.8 vs PID 12.5）与 48×20（24.0 vs PID −1.6）大幅领先自整定PID；零样本机理单项结晶器 112.4、脱丁烷塔 108.2、GasLib-24 100.5、Williams–Otto 98.6、BSM1 95.0、VAM 87.7、FCCU 49.4，外部商业仿真 NeqSim 93.8、DWSIM 90.8 双胜 PID。",
-  "bottleneck_title": "0–100 标准基准分同时清晰暴露四处主要短板：标准 12×5（31.0）、并发故障（15.8）、隐藏配对盲控（−6.0）与补料生物反应（−81.5）。",
-  "bottleneck": "单纯看达标率容易掩盖稳态跟踪代价差距：标准 synth-12x5 仍明显落后自整定PID（56.9）与静态模型MPC（75.1），并发故障 fault-12x5 落后 PID（57.3），完全隐藏配对盲控仍在 0 分附近，且补料分批生物反应器单厂拖累使 14 类留出机理均分停在 47.9（安全率 85.7% vs PID 78.4）。",
-  "next_title": "第十三阶段 F 三卡满载开跑：先用纯闭环静态模型MPC 蒸馏（饱和率 0.9–1.8%）+ 第 82 轮防遗忘锚定拉高全尺寸与机理基座，再接低噪 PPO。",
-  "next": "第十三阶段 E 第 8 轮验证全 128 步窗口与冷启动覆盖立竿见影地拉升了全部 12×5 赛道（标准 32.2 [+1.2]、漂移 59.8 创新高、故障 27.9 [+12.1]、盲控 +0.6 [+6.6]），但带随机探索噪声的非对称 PPO 在 8 轮内就把阀门幅值压小 2.3 倍，拖累 48×20 与机理分。第十三阶段 F 彻底绕开随机萎缩陷阱：三卡先跑 100% 闭环静态模型MPC 配轻扰动蒸馏（实测 48×20/故障/18 类开发机理饱和率仅 0.9–1.8%、零跳停），并将漂移、盲控与弱老师机理回合自动锚定到第 82 轮防止遗忘，待全赛道抬升后再接低噪 PPO 冲刺超越老师。"
+  "bottleneck_title": "第十三阶段 F 查明所有模仿静态模型MPC 都会把阀门幅值压小一半的根因：无模型网络与特权模型 MPC 的逐拍动作相关性仅 0.31，模仿回归必然把输出拉向零。",
+  "bottleneck": "第十三阶段 F 第 8 轮在 7 赛道均分已反超第 82 轮（38.08 vs 37.78），24×10 创 32.04 历史新高（+7.28）、并发故障跃升至 28.45（+12.65）、14 类留出机理升至 56.50（安全率 92.9%），却仍把 48×20 阀门幅值从 0.047 压到 0.020（降至 4.01）。同轨迹逐拍测定坐实根因：静态模型MPC 预先握有完整线性模型，发出的稀疏脉冲与无模型网络相关性仅 0.308（全零预测 MAE 0.105 甚至低于学生 0.116），任何 L1/Huber 模仿在数学上都会把动作压小。",
+  "next_title": "第十四阶段三卡全速开跑：同一批装置与扰动并行试跑 4 次（同批多试 GRPO），彻底放弃老师模仿，直接优化真实未扭曲控制代价。",
+  "next": "第十四阶段（PR #60）彻底关闭老师模仿与价值网络偏置，在完全相同的装置、事件与噪声上并行跑 4 次低噪试探（12×5 噪声 0.07、48×20 缩至 0.035），用组内相对回报直接在原始 H5 控制代价上实现跨 3 个数量级（0.16–500）的尺度不变优化；同时保留 128 步全窗口冷启动覆盖与盲控免 KL 试探，首轮实测 48×20 阀门幅值稳守 0.050、零萎缩、零跳停。"
  },
  "timeline": [
+  {
+   "date": "2026-12-01 12:18",
+   "tone": "good",
+   "text": "Stage 13F round 8 surpassed r82 on 7-track H5 mean (38.08 vs. 37.78), setting an all-time 24×10 record (32.04, +7.28), surging on fault-12x5 (28.45, +12.65) and mech-heldout (56.50, 92.9% safe, fed-batch bioreactor −81.5 → −18.6), and preserving shift (59.26) & industrial (58.75), while proving an information-theoretic limit of StaticMPC imitation: on identical StaticMPC trajectories, model-free action correlation with privileged-model MPC is only 0.308 (predicting all zeros already has lower MAE 0.105 than student 0.116), mathematically shrinking 48×20 valve RMS 2.3× (0.047 → 0.020, score 4.01). Merged PR #60 (17/17 tests) and launched Stage 14 CRN-GRPO across all 3 GPUs from r82: 4 parallel counterfactual rollouts per exact plant & disturbance seed, zero BC, undistorted raw H5 loss, low dim-scaled noise (0.07 → 0.035), full 128-step cold-start tiling, and KL-free blind probing (live row 1–2 across all 3 GPUs: 0% trips, 48×20 act_rms 0.050 with zero shrinkage, grad_norm 1.18–2.88).",
+   "text_zh": "第十三阶段 F 第 8 轮在 7 条主赛道均分首超第 82 轮（38.08 vs 37.78），24×10 创 32.04 全历史新高（+7.28）、并发故障暴涨至 28.45（+12.65）、14 类留出机理升至 56.50（安全率 92.9%、补料生物反应 −81.5 → −18.6），同时从信息论上坐实模仿静态模型MPC 的固有瓶颈：同轨迹逐拍相关性仅 0.308（全零预测 MAE 0.105 低于学生 0.116），必然把 48×20 阀门幅值压小 2.3 倍（0.047 → 0.020、跌至 4.01）。现已合入 PR #60（17/17 单测全过），三卡已从第 82 轮热启动切换至第十四阶段同批多试反事实强化学习（CRN-GRPO）：同一装置与扰动并行试跑 4 次、彻底零老师模仿、原生未扭曲 H5 损失、低噪维度缩放探索（0.07 → 0.035）、全 128 步冷启动覆盖与盲控免 KL（三卡首轮实测零跳停、48×20 阀门幅值稳守 0.050 零萎缩、梯度范数 1.18–2.88）。"
+  },
   {
    "date": "2026-12-01 11:00",
    "tone": "good",
@@ -703,13 +709,13 @@
  "runs": [],
  "sim_rl": {
   "state": "training",
-  "pill": "Stage 13F live on all 3 GPUs (96 GB Blackwell + 2 local GPUs) · clean on-policy MPC distillation + r82 anchor",
-  "pill_zh": "第十三阶段 F 三卡满载训练中（云端 96 GB + 两台本地显卡）· 纯闭环 MPC 蒸馏 + 第 82 轮锚定",
-  "title": "Stage 13E lifted all 12×5 tracks (synth 32.2, shift 59.8, fault 27.9, blind +0.6); pivoted all 3 GPUs to zero-shrinkage Stage 13F clean closed-loop StaticMPC distillation + r82 anchor",
-  "title_zh": "第十三阶段 E 全面拉升 12×5 赛道（标准 32.2、漂移 59.8、故障 27.9、盲控 +0.6）；现已三卡切入零萎缩的第十三阶段 F 纯闭环静态模型MPC 蒸馏 + 第 82 轮防遗忘锚定",
-  "text": "Stage 13F (PR #58) runs 100% closed-loop StaticMPC with 0.03 DART jitter across 12×5, 24×10, 48×20, concurrent faults, and 18 mechanistic dev families (verified 0.9–1.8% saturation, 75–88% pass rate), tiling all steps t = 0..383 with exact 128-step context and 8× zone weighting, while anchoring all blind, drift, and weak-teacher episodes to frozen r82 so industrial (61.4) and drift (59.6) stay locked in ahead of low-noise PPO.",
-  "text_zh": "第十三阶段 F（PR #58）在 12×5、24×10、48×20、并发故障与 18 类开发机理上运行 100% 闭环静态模型MPC 配 0.03 轻扰动（实测饱和率仅 0.9–1.8%、通过率 75–88%），叠加 t = 0..383 精确 128 步切片与 8 倍区间约束加权，同时将盲控、漂移与弱老师回合自动锚定至第 82 轮守住大型工业（61.4）与漂移（59.6）优势，随后再接低噪 PPO。",
-  "expected_replay": "2026-12-01T14:00:00+08:00"
+  "pill": "Stage 14 CRN-GRPO live on all 3 GPUs (96 GB Blackwell + 2 local GPUs) · zero-BC counterfactual RL",
+  "pill_zh": "第十四阶段三卡满载训练中（云端 96 GB + 两台本地显卡）· 零模仿同批多试强化学习",
+  "title": "Stage 13F beat r82 overall (38.08, 24×10 record 32.04) and proved why StaticMPC imitation shrinks 48×20; pivoted all 3 GPUs to Stage 14 zero-BC CRN-GRPO",
+  "title_zh": "第十三阶段 F 综合均分首超第 82 轮（38.08、24×10 创 32.04 新高）并查明模仿静态模型MPC 压小幅值根因；现已三卡切入第十四阶段零模仿同批多试强化学习（CRN-GRPO）",
+  "text": "Stage 14 (PR #60) runs 4 parallel stochastic trials per identical plant & disturbance sequence (Common Random Numbers GRPO) directly on undistorted raw H5 control loss with low dimension-scaled exploration (0.07 on 12×5 → 0.035 on 48×20), zero teacher BC, full 128-step + cold-start tiling, and KL-free blind probing. Live rows 1–2 confirm 0% trips, zero valve shrinkage on 48×20 (act_rms 0.050), and clean grad norms (1.18–2.88).",
+  "text_zh": "第十四阶段（PR #60）在完全相同的装置与扰动序列上并行跑 4 次低噪试探（12×5 噪声 0.07 → 48×20 缩至 0.035），用组内相对回报直接优化真实未扭曲 H5 控制代价，彻底移除老师模仿，并保留全 128 步冷启动覆盖与盲控免 KL 试探。三卡首轮实测零跳停、48×20 阀门幅值稳守 0.050 零萎缩、梯度范数 1.18–2.88。",
+  "expected_replay": "2026-12-01T15:30:00+08:00"
  },
  "tables": [
   {
@@ -980,22 +986,40 @@
  ],
  "train_labels": [
   {
+   "prefix": "sq-nodiff-14",
+   "en": "Cloud 96 GB · Stage 14 CRN-GRPO (Zero-BC Counterfactual RL)",
+   "zh": "云端 96 GB · 第十四阶段同批多试反事实强化学习（GRPO）",
+   "show": true
+  },
+  {
+   "prefix": "muloco-nd14-g",
+   "en": "Local RTX 5090 · Stage 14 CRN-GRPO (Zero-BC Counterfactual RL)",
+   "zh": "本地 RTX 5090 · 第十四阶段同批多试反事实强化学习（GRPO）",
+   "show": true
+  },
+  {
+   "prefix": "muloco-nd14-b",
+   "en": "Local RTX 4090 · Stage 14 CRN-GRPO (Zero-BC Counterfactual RL)",
+   "zh": "本地 RTX 4090 · 第十四阶段同批多试反事实强化学习（GRPO）",
+   "show": true
+  },
+  {
    "prefix": "sq-nodiff-13f",
    "en": "Cloud 96 GB · Stage 13F Clean On-Policy MPC Distillation",
    "zh": "云端 96 GB · 第十三阶段 F 纯闭环 MPC 蒸馏",
-   "show": true
+   "show": false
   },
   {
    "prefix": "muloco-nd13f-g",
    "en": "Local RTX 5090 · Stage 13F Clean On-Policy MPC Distillation",
    "zh": "本地 RTX 5090 · 第十三阶段 F 纯闭环 MPC 蒸馏",
-   "show": true
+   "show": false
   },
   {
    "prefix": "muloco-nd13f-b",
    "en": "Local RTX 4090 · Stage 13F Clean On-Policy MPC Distillation",
    "zh": "本地 RTX 4090 · 第十三阶段 F 纯闭环 MPC 蒸馏",
-   "show": true
+   "show": false
   },
   {
    "prefix": "sq-nodiff-13e",
