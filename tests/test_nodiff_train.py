@@ -1133,6 +1133,106 @@ def test_stage13f_dart_onpolicy_bc_and_anchor_rejected(tmp_path):
     assert last["bc_t_sat"] < 0.15
 
 
+def test_stage14_crn_grpo_valid_masked_and_scale_invariant(tmp_path):
+    """Verify CRN-GRPO advantages:
+    1. Post-trip dead (step_valid=False) slots never corrupt surviving rollouts' mean/std.
+    2. Plants differing by 1000x raw loss scale (H=0.2 vs H=200) get identical O(1) advantage scale.
+    3. End-to-end --mode grpo with cover_start=True, ahead=w, split_std, dim_scale_std runs cleanly."""
+    from aio.nodiff_env import TrajectoryChunk
+    from aio.nodiff_train import RunningScale, compute_grpo_group_advantages, train
+
+    B, L = 2, 16
+    gamma = 0.995
+    # Plant 0: small scale [-0.2, -0.4, -0.6, -0.8]; Plant 1: 1000x larger [-200, -400, -600, -800]
+    # Plus rollout 0 trips at t=5 on Plant 0 (so t>5 has step_valid=False on rollout 0!)
+    def _mk(r0, r1, trip0=False):
+        rew = torch.zeros(B, L)
+        rew[0] = r0
+        rew[1] = r1
+        done = torch.zeros(B, L, dtype=torch.bool)
+        valid = torch.ones(B, L, dtype=torch.bool)
+        if trip0:
+            rew[0, 5] = -500.0 / (1.0 - gamma)
+            done[0, 5] = True
+            valid[0, 6:] = False
+            rew[0, 6:] = 0.0
+        return TrajectoryChunk(
+            dims=(12, 5), is_mech=False, snap_stride=8,
+            obs=torch.zeros(B, L, 1), prev=torch.zeros(B, L, 5),
+            mem_in=None, rel_snaps=None,
+            act_exec=torch.zeros(B, L, 5), act_raw=torch.zeros(B, L, 5),
+            old_logp=torch.zeros(B, L), act_teacher=None,
+            told_mask=torch.ones(B, dtype=torch.bool),
+            mv_mask=torch.ones(B, 5), rows_mask=torch.ones(B, 12), link=torch.zeros(B, 12, 5),
+            step_valid=valid, reward=rew, done=done, shock_weight=torch.ones(B, L),
+        )
+
+    chs = [
+        _mk(-0.2, -200.0, trip0=True),
+        _mk(-0.4, -400.0, trip0=False),
+        _mk(-0.6, -600.0, trip0=False),
+        _mk(-0.8, -800.0, trip0=False),
+    ]
+    rs = RunningScale(init_scale=10.0)
+    st = compute_grpo_group_advantages(chs, gamma=gamma, ret_scale=rs)
+    assert math.isfinite(st["grpo_std"]) and st["grpo_std"] > 0.0
+    # After t=5 on Plant 0, rollout 0 is dead (A=0), and surviving rollouts 1,2,3 MUST have zero-mean
+    # advantages centered on {-0.4, -0.6, -0.8} (so rollout 1 > 0, rollout 2 ~ 0, rollout 3 < 0)!
+    assert float(chs[0].advantages[0, 8].item()) == 0.0
+    assert float(chs[1].advantages[0, 8].item()) > 0.5
+    assert abs(float(chs[2].advantages[0, 8].item())) < 1e-4
+    assert float(chs[3].advantages[0, 8].item()) < -0.5
+    # Before trip (t=3 on Plant 0), tripped rollout 0 is strongly negative, surviving rollouts > 0
+    assert float(chs[0].advantages[0, 3].item()) < -1.0
+    assert float(chs[1].advantages[0, 3].item()) > 0.3
+    # Scale invariance on Plant 1 (1000x larger): rollout 0 (-200) > 1.0, rollout 3 (-800) < -1.0
+    assert float(chs[0].advantages[1, 8].item()) > 1.0
+    assert float(chs[3].advantages[1, 8].item()) < -1.0
+
+    # End-to-end --mode grpo smoke test with cover_start=True + ahead=16
+    out_dir = tmp_path / "stage14_crn_grpo"
+    last = train(
+        [
+            "--mode", "grpo",
+            "--grpo-group", "2",
+            "--out", str(out_dir),
+            "--seq", "d64,l2,h4,m8,g2,q,u,f1,r2",
+            "--w", "16",
+            "--device", "cpu",
+            "--no-grad-ckpt",
+            "--mixture", "stage13_h5",
+            "--sizes", "12x5:1.0",
+            "--batch-12", "2",
+            "--mech-prob", "0.0",
+            "--unpaired", "0.5",
+            "--faults", "0.25",
+            "--prefetch-workers", "0",
+            "--rollout-steps", "32",
+            "--ahead", "16",
+            "--win-len", "16",
+            "--snap-stride", "8",
+            "--train-batch", "4",
+            "--ppo-epochs", "2",
+            "--reward-mode", "raw",
+            "--kl-coef", "0.015",
+            "--kl-told-only",
+            "--split-std",
+            "--dim-scale-std",
+            "--init-std", "0.07",
+            "--blind-init-std", "0.09",
+            "--smooth-act", "0.0",
+            "--dagger-aux", "0.0",
+            "--rows", "1",
+            "--save-every", "1",
+            "--eval-snap-every", "0",
+            "--seed", "44000000",
+        ]
+    )
+    assert last["iter"] == 1 and last["updates"] > 0
+    assert math.isfinite(last["loss_pg"]) and math.isfinite(last["grad_norm"]) and math.isfinite(last["grpo_std"])
+
+
+
 
 
 
