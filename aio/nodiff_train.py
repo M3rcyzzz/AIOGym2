@@ -317,19 +317,31 @@ def compute_grpo_group_advantages(
     scale_vals = R[surv_masks] if bool(surv_masks.any()) else R[V_mask]
     scale = ret_scale.update(scale_vals) if scale_vals.numel() > 0 else ret_scale.scale
 
-    # Group mean & std per (plant b, step t) across G rollouts
-    g_mean = R.mean(dim=0, keepdim=True)
-    g_std = R.std(dim=0, keepdim=True, unbiased=False).clamp_min(1e-3)
-    A = ((R - g_mean) / g_std).clamp(-6.0, 6.0)
+    # Group mean & std per (plant b, step t) strictly over ALIVE rollouts (`V_mask`) so
+    # post-trip dead 0.0 slots never bias surviving trajectories; relative floor avoids
+    # amplifying floating-point jitter on zero-loss calm steps while preserving exact
+    # scale invariance across H = 0.16..500 plants without distorting raw control loss!
+    vm_f = V_mask.float()
+    cnt = vm_f.sum(dim=0, keepdim=True)
+    g_mean = (R * vm_f).sum(dim=0, keepdim=True) / cnt.clamp_min(1.0)
+    diff_v = torch.where(V_mask, R - g_mean, torch.zeros_like(R))
+    g_var = (diff_v * diff_v).sum(dim=0, keepdim=True) / cnt.clamp_min(1.0)
+    g_std = g_var.sqrt()
+    rel_floor = (1e-2 * (R.abs() * vm_f).sum(dim=0, keepdim=True) / cnt.clamp_min(1.0)).clamp_min(1e-2)
+    A = torch.where(
+        V_mask & (cnt >= 2.0),
+        ((R - g_mean) / (g_std + rel_floor)).clamp(-4.0, 4.0),
+        torch.zeros_like(R),
+    )
 
     for gi, ch in enumerate(group_chunks):
-        ch.advantages = torch.where(ch.step_valid, A[gi], torch.zeros_like(A[gi]))
+        ch.advantages = A[gi]
         ch.returns = torch.where(ch.step_valid, R[gi] / scale, torch.zeros_like(R[gi]))
 
     return dict(
         ret_scale=scale,
         mean_raw_return=float(R[V_mask].mean().item()) if bool(V_mask.any()) else 0.0,
-        grpo_std=float(g_std.mean().item()),
+        grpo_std=float(g_std[cnt >= 2.0].mean().item()) if bool((cnt >= 2.0).any()) else 0.0,
     )
 
 
