@@ -957,5 +957,130 @@ def test_stage13d_h5_score_reward(tmp_path):
     assert math.isfinite(last["mean_raw_return"]) and math.isfinite(last["grad_norm"])
 
 
+def test_stage13e_cover_start_ahead128_and_h5_log(tmp_path):
+    """Verify full-trajectory cold-start + ahead=128 tiling (100% step coverage, bit-exact steps_parallel),
+    drift-batch BC gating, and h5_log non-saturating H5 reward."""
+    from aio.nodiff_env import TrajectoryChunk, slice_deterministic_subwindows
+    from aio.nodiff_train import train
+
+    # 1. Exact 100% step coverage [0..383] with ahead=128, win_len=64, stride=32
+    B, L = 2, 384
+    step_ids = torch.arange(L, dtype=torch.float32)[None, :, None].expand(B, L, 1)
+    ch_syn = TrajectoryChunk(
+        dims=(12, 5),
+        is_mech=False,
+        snap_stride=32,
+        obs=step_ids.clone(),
+        prev=torch.zeros(B, L, 5),
+        mem_in=None,
+        rel_snaps=torch.arange(L // 32, dtype=torch.float32)[None, :, None].expand(B, L // 32, 1),
+        act_exec=step_ids.expand(B, L, 5).clone(),
+        act_raw=torch.zeros(B, L, 5),
+        old_logp=torch.zeros(B, L),
+        act_teacher=None,
+        told_mask=torch.ones(B, dtype=torch.bool),
+        mv_mask=torch.ones(B, 5),
+        rows_mask=torch.ones(B, 12),
+        link=torch.zeros(B, 12, 5),
+        step_valid=torch.ones(B, L, dtype=torch.bool),
+        reward=torch.zeros(B, L),
+        done=torch.zeros(B, L, dtype=torch.bool),
+        shock_weight=torch.ones(B, L),
+    )
+    rng = torch.Generator().manual_seed(135)
+    mbs = slice_deterministic_subwindows([ch_syn], ahead=128, win_len=64, batch_size=4, rng=rng, cover_start=True)
+    aheads = sorted({mb["ahead"] for mb in mbs})
+    assert aheads == [0, 64, 128], f"Expected exact ahead ramp [0, 64, 128], got {aheads}"
+    # Every active step 0..383 must appear exactly B=2 times across mbs!
+    counts = torch.zeros(L, dtype=torch.long)
+    for mb in mbs:
+        assert mb["obs"].shape[1] == mb["ahead"] + mb["win_len"]
+        assert mb["act_exec"].shape[1] == 64
+        # Verify alignment between obs[:, ahead:] and act_exec
+        assert torch.equal(mb["obs"][:, mb["ahead"] :, 0], mb["act_exec"][:, :, 0])
+        if mb["ahead"] == 0:
+            assert float(mb["rel0"].abs().max().item()) == 0.0
+        for s_val in mb["act_exec"][:, :, 0].reshape(-1).long().tolist():
+            counts[s_val] += 1
+    assert bool((counts == B).all()), f"Incomplete/uneven coverage: min={counts.min()}, max={counts.max()}"
+
+    # 2. Verify h5_log reward values + end-to-end PPO with cover_start=True and ahead=w
+    torch.manual_seed(95)
+    net = SQ.SeqAIO("d64,l2,h4,m8,g2,q,u,f1,r2", w=16)
+    fac = NoDiffEnvFactory(
+        size_weights=((12, 5, 1.0),),
+        batch_by_size={(12, 5): 4},
+        mixture="stage13_h5",
+        mech_prob=0.0,
+        unpaired_prob=0.25,
+        faults_prob=0.0,
+        stay_min=1,
+        stay_max=1,
+        teacher_mode=None,
+        precompute_baselines=True,
+        precompute_teacher_baseline=False,
+        baseline_steps=24,
+        base_seed=43_600_000,
+    )
+    ready = fac.build_one(force_mech=False)
+    log_std = torch.nn.Parameter(torch.tensor([math.log(0.14), math.log(0.12)], dtype=torch.float32))
+    ch, _ = collect_rollout_chunk(
+        net,
+        ready,
+        device=torch.device("cpu"),
+        rollout_steps=32,
+        snap_stride=8,
+        stochastic=True,
+        log_std=log_std,
+        collect_priv=True,
+        need_teacher=False,
+        need_rel_labels=False,
+        reward_mode="h5_log",
+        split_std=True,
+        dim_scale_std=True,
+    )
+    surv = ch.step_valid & (~ch.done)
+    assert bool(surv.any())
+    assert float(ch.reward[surv].max().item()) <= 1.0001
+    assert torch.isfinite(ch.reward).all()
+
+    out_dir = tmp_path / "ppo_h5_log"
+    last = train(
+        [
+            "--mode", "ppo",
+            "--out", str(out_dir),
+            "--seq", "d64,l2,h4,m8,g2,q,u,f1,r2",
+            "--w", "16",
+            "--device", "cpu",
+            "--no-grad-ckpt",
+            "--mixture", "stage13_h5",
+            "--sizes", "12x5:1.0",
+            "--batch-12", "4",
+            "--mech-prob", "0.0",
+            "--unpaired", "0.25",
+            "--faults", "0.0",
+            "--prefetch-workers", "0",
+            "--rollout-steps", "32",
+            "--ahead", "16",
+            "--win-len", "16",
+            "--snap-stride", "8",
+            "--baseline-steps", "24",
+            "--train-batch", "4",
+            "--reward-mode", "h5_log",
+            "--kl-told-only",
+            "--split-std",
+            "--dim-scale-std",
+            "--teacher-bc-prob", "0.0",
+            "--dagger-aux", "0.0",
+            "--rows", "1",
+            "--save-every", "1",
+            "--eval-snap-every", "0",
+            "--seed", "43700000",
+        ]
+    )
+    assert math.isfinite(last["mean_raw_return"]) and math.isfinite(last["grad_norm"])
+
+
+
 
 

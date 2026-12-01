@@ -42,6 +42,7 @@ from aio.nodiff_env import (
     TrajectoryChunk,
     assert_zero_leakage,
     collect_rollout_chunk,
+    has_bc_eligible_episodes,
     move_minibatch,
     parse_size_weights,
     sanitize_train_seed,
@@ -772,7 +773,8 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--ent-coef", type=float, default=1e-3)
     ap.add_argument("--kl-coef", type=float, default=0.02, help="Anti-forgetting KL weight to frozen Stage A reference policy")
     ap.add_argument("--kl-told-only", action="store_true", help="Apply KL anchor ONLY on told episodes (lets blind episodes freely learn active probing)")
-    ap.add_argument("--reward-mode", choices=("raw", "hold_norm", "h5_score"), default="raw", help="'h5_score' matches exact H5 0-100 scale (Hold=0, Oracle=+1, smooth [-1.5,+1] bound); 'hold_norm' divides loss by max(hold_loss, tau_floor)")
+    ap.add_argument("--reward-mode", choices=("raw", "hold_norm", "h5_score", "h5_log"), default="raw", help="'h5_log' keeps exact linear H5 score derivative up to 4x Hold (s>=-3) + smooth non-saturating log tail; 'h5_score' caps at -1.5*tanh; 'hold_norm' divides loss by max(hold_loss, tau_floor)")
+    ap.add_argument("--no-cover-start", dest="cover_start", action="store_false", default=True, help="Disable full-trajectory t=0..win_len cold-start coverage in slice_deterministic_subwindows")
     ap.add_argument("--split-std", action="store_true", help="Use separate learnable exploration log_std for told vs blind episodes")
     ap.add_argument("--dim-scale-std", action="store_true", help="Scale exploration std by sqrt(5/nmv) across 12x5/24x10/48x20 for constant total noise energy")
     ap.add_argument("--blind-init-std", type=float, default=0.10, help="Initial exploration std for blind episodes when --split-std is set")
@@ -995,6 +997,7 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
             kl_coef=a.kl_coef if a.mode != "dagger" else 0.0,
             kl_told_only=bool(a.kl_told_only),
             reward_mode=a.reward_mode,
+            cover_start=bool(a.cover_start),
             adv_gate_teacher=bool(a.adv_gate_teacher),
             split_std=bool(a.split_std),
             dim_scale_std=bool(a.dim_scale_std),
@@ -1012,7 +1015,7 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
     batch_by_size = {(12, 5): a.batch_12, (24, 10): a.batch_24, (48, 20): a.batch_48}
     need_teacher = (a.mode == "dagger") or (a.dagger_aux > 0.0)
     seed_base = sanitize_train_seed(a.seed + start_row * 1009 + (hash(a.diloco_worker) & 0xFFFF))
-    precompute_baselines = bool(a.adv_gate_teacher) or (a.reward_mode in ("hold_norm", "h5_score"))
+    precompute_baselines = bool(a.adv_gate_teacher) or (a.reward_mode in ("hold_norm", "h5_score", "h5_log"))
     factory = NoDiffEnvFactory(
         size_weights=size_weights,
         batch_by_size=batch_by_size,
@@ -1309,9 +1312,8 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
                 do_teacher_bc = (
                     a.mode == "ppo"
                     and not critic_only
-                    and not ready.is_mech
                     and float(a.teacher_bc_prob) > 0.0
-                    and bool((~ready.unpaired.bool()).any())
+                    and has_bc_eligible_episodes(ready)
                     and float(torch.rand(1, generator=sample_rng).item()) < float(a.teacher_bc_prob)
                 )
 
@@ -1375,6 +1377,7 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
                         win_len=a.win_len,
                         batch_size=_tb_for_dims(ready.dims),
                         rng=sample_rng,
+                        cover_start=bool(a.cover_start),
                     )
                     for _ in range(max(1, int(a.teacher_bc_epochs))):
                         order = torch.randperm(len(mbs_cpu), generator=sample_rng).tolist() if len(mbs_cpu) > 1 else [0]
@@ -1496,6 +1499,7 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
                         win_len=a.win_len,
                         batch_size=_tb_for_dims(ready.dims),
                         rng=sample_rng,
+                        cover_start=bool(a.cover_start),
                     )
 
                     # Anchor exact per-MV `old_logp_mv`, truncation-free `act_raw = mean_p + std * act_eps`,
