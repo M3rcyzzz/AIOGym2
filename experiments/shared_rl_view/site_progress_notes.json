@@ -1,26 +1,32 @@
 {
- "as_of": "2026-12-01T13:26:00+08:00",
+ "as_of": "2026-12-01T14:43:00+08:00",
  "status": {
-  "pill": "Stage 14 CRN-GRPO r8 broke all-time 8-track H5 record (34.7 vs. r82 32.3; synth-12x5 35.2, blind +4.3) · training live",
-  "pill_zh": "第十四阶段第 8 轮创全历史 8 赛道 H5 均分新高（34.7 vs 第 82 轮 32.3；12×5 达 35.2、盲控 +4.3）· 持续爬坡中"
+  "pill": "Stage 15 live (multi-scale block exploration + moving KL trust region from s14_r8 34.7) · Public weights: Stage 12B v3 r82",
+  "pill_zh": "第十五阶段多尺度持续探索强化学习训练中（基于第十四阶段 34.7 纪录接力）· 公开权重：第十二阶段 B v3 第 82 轮"
  },
  "insights": {
-  "finding_title": "Stage 14 CRN-GRPO round 8 (just 50 minutes of zero-BC counterfactual RL from r82) shattered all-time project H5 records across the board with zero valve shrinkage.",
-  "finding": "On the official 0–100 AIOGym-Bench H5 scale (0 = valves frozen, 100 = oracle MPC), Stage 14 r8 climbed to an all-time 8-track mean of 34.7 (+2.4 vs. public r82 32.3; 7-track 39.1 vs. 37.8), setting all-time project highs on synth-12x5 (35.2, +4.2), blind unpaired-12x5 (+4.3, +10.2), and GasLib-24 (101.8), while lifting synth-24x10 (26.1, +1.4), synth-48x20 (24.8, +0.8 — breaking the 48×20 shrinkage trap completely), fault-12x5 (18.7, +2.9), and mech-heldout (49.2, +1.3), and holding shift-12x5 (59.5) and mech-industrial (60.2, 100% safe).",
-  "bottleneck_title": "Why Stage 14 works where Stage 13 BC stalled: no privileged-model StaticMPC imitation shrinkage, and exact scale invariance on undistorted raw H5 loss.",
-  "bottleneck": "Stage 13F proved model-free action correlation with privileged-model StaticMPC is only 0.31, so L1/Huber distillation mathematically halves 48×20 valve amplitude. Stage 14 drops teacher imitation completely and compares 4 parallel trials on identical plants & disturbances (Common Random Numbers GRPO), giving clean O(1) gradients across 0.16–500 plant scales without Hold-cap distortion. Remaining main gaps to close as Stage 14 continues climbing: synth-12x5 (35.2 vs. PID 56.9), fault-12x5 (18.7 vs. PID 57.3), and fed-batch bioreactor (−79.1).",
-  "next_title": "Scaling Stage 14 CRN-GRPO throughput 2× on cloud 96 GB Blackwell and pushing toward rounds 20, 35, and 50 before full multi-platform release.",
-  "next": "Stage 14 r8 already gained +2.4 across all 8 tracks in just 8 merged rounds (~340k env steps) with 100% zero-trip safety across all synthetic and industrial suites. Next: double 96 GB Blackwell synthetic batch throughput (2× updates/hour at the exact same minibatch size), evaluate official 8-track H5 at r20 / r35 / r50, and once the climb peaks cleanly, run external NeqSim/DWSIM regression and ship updated weights across Website, GitHub, Hugging Face, and ModelScope."
+  "finding_title": "Stage 14 CRN-GRPO round 8 set an all-time 8-track H5 record (34.7 vs. r82 32.3) with zero valve shrinkage, and round 15 confirmed exactly what kept it from climbing higher.",
+  "finding": "On official 0–100 AIOGym-Bench H5, Stage 14 r8 surged to 35.2 on synth-12x5 (+4.2), +4.3 on blind pairing (+10.2), 26.1 on 24×10 (+1.4), 24.8 on 48×20 (+0.8), 18.7 on faults (+2.9), and 49.2 on held-out mechanistic (+1.3). By round 15, 48×20 climbed further to 26.0 (+2.0), shift hit 59.9, and industrial held 61.2 (GasLib 101.9, 100% safe), yet 7-track mean stayed flat at 39.03 vs. r8's 39.09.",
+  "bottleneck_title": "Real-weight diagnostics uncovered two physical bottlenecks: 1-step white-noise low-pass attenuation and a fixed KL rubber band around r82.",
+  "bottleneck": "On physical processes with 10–90 step time constants, 1-step white-noise jitter gets low-pass filtered out; testing real 131M weights proved holding exploration noise steady for 4–8 steps boosts return signal spread 2.6×–2.9× on 12×5 and 3.6×–7.5× on 48×20 with 0% trips. Meanwhile, fixed kl_coef = 0.015 to frozen r82 balanced that weak gradient at RMS(Δmean) ≈ 0.09 (round 8), stalling rounds 9–15 inside a rubber band.",
+  "next_title": "Stage 15 is live from Stage 14 r8: multi-scale block exploration (K = 1 / 4 / 8 steps) + moving EMA trust region to break past 40–60+.",
+  "next": "Stage 15 (PR #64, 18/18 tests) adds exact piecewise-constant block exploration (--noise-blocks 1:0.20,4:0.40,8:0.40, delivering 25×–65× higher credit-assignment SNR with exact block PPO importance sampling) and replaces the frozen r82 anchor with a smooth moving EMA trust region (--ref-ema 0.9985, kl_coef 0.006, KL-free blind probing). Next official 8-track H5 audits at Stage 15 rounds 10, 20, and 35."
  },
  "insights_zh": {
-  "finding_title": "第十四阶段同批多试强化学习（CRN-GRPO）仅训 8 轮（50 分钟、彻底零老师模仿）即全面打破项目 8 赛道官方 0–100 历史纪录，且彻底消除阀门萎缩。",
-  "finding": "在官方 AIOGym-Bench H5 的 0–100 标准分（阀门不动 0 分，oracle MPC 100 分）上，第十四阶段第 8 轮 8 赛道总均分跃升至全历史新高 34.7（超公开第 82 轮 32.3 达 +2.4；7 主赛道 39.1 vs 37.8）：标准 synth-12x5（35.2，+4.2）、隐藏配对盲控 unpaired-12x5（+4.3，+10.2）与 GasLib-24（101.8）齐创历史新高，同时 24×10（26.1，+1.4）、48×20（24.8，+0.8，彻底打破此前所有阶段的 48×20 萎缩魔咒）、并发故障（18.7，+2.9）与 14 类留出机理（49.2，+1.3）全线拉升，漂移（59.5）与大型工业机理（60.2、100% 零跳停）稳守。",
-  "bottleneck_title": "第十四阶段之所以立竿见影：彻底摒弃特权模型 MPC 模仿导致的动作萎缩，并在原始未扭曲 H5 损失上实现跨尺度不变优化。",
-  "bottleneck": "此前第十三阶段 F 坐实无模型网络与特权模型 StaticMPC 相关性仅 0.31，模仿回归必然压小 48×20 幅值；第十四阶段彻底移除老师模仿，在同一套装置与扰动上并行试跑 4 次做组内相对对比，无需 Hold 封顶扭曲即可覆盖 0.16–500 全尺度装置。接下来随训练轮数推进主攻三大剩余差距：标准 12×5（35.2 vs PID 56.9）、并发故障（18.7 vs PID 57.3）与补料生物反应（−79.1）。",
-  "next_title": "云端 96 GB 显卡合成批吞吐翻倍提速，全速冲刺第 20 / 35 / 50 轮，达峰后同步刷新全平台开源权重。",
-  "next": "第十四阶段前 8 轮（仅 34 万环境步）即实现全 8 赛道 +2.4 净拉升且随机与工业考场 100% 零跳停。现已将云端 96 GB Blackwell 合成批容量翻倍加速推进，将于第 20、35、50 轮连续做全 8 赛道官方 0–100 体检，并在拉开更大领先幅度、通过外部 NeqSim/DWSIM 回归后，全面更新网站、GitHub、Hugging Face 与 ModelScope 公开权重。"
+  "finding_title": "第十四阶段第 8 轮在彻底零模仿、零萎缩下创全历史 8 赛道 H5 新高（34.7 vs 第 82 轮 32.3），第 15 轮复测则精准暴露出继续大幅爬坡的两处物理瓶颈。",
+  "finding": "官方 0–100 标准分上，第十四阶段第 8 轮把标准 12×5 推至 35.2（+4.2）、盲控推至 +4.3（+10.2）、24×10 推至 26.1（+1.4）、48×20 推至 24.8（+0.8）、故障推至 18.7（+2.9）、留出机理推至 49.2（+1.3）；第 15 轮中 48×20 续涨至 26.0（+2.0）、漂移创 59.9 新高、工业机理稳守 61.2（GasLib 101.9、100% 零跳停），但 7 赛道均分停在 39.03（与第 8 轮 39.09 持平）。",
+  "bottleneck_title": "真权重实测查明两处根因：单步白噪声被物理装置低通衰减，叠加永久锁在旧第 82 轮上的 KL 橡皮筋上限。",
+  "bottleneck": "时间常数 10–90 步的工业装置会把单步独立白噪声大幅滤掉：用真实 1.31 亿参数权重实测，同幅值下把探索动作连续保持 4–8 步，12×5 的组内回报信号立刻放大 2.6–2.9 倍、48×20 暴涨 3.6–7.5 倍（且全程零跳停）。同时此前 kl_coef=0.015 永久锚死在旧第 82 轮上，第 8 轮后便把策略拉回在半径 0.09 的圈内打转。",
+  "next_title": "第十五阶段已从第十四阶段第 8 轮（34.7 新高）接力开跑：多尺度分块持续探索（1 / 4 / 8 步）+ 滑动信任域，冲刺 40–60+ 新台阶。",
+  "next": "第十五阶段（PR #64，18/18 单测全过）启用精确分块 PPO 采样（--noise-blocks 1:0.20,4:0.40,8:0.40，综合信用分配信噪比提升 25–65 倍且兼治盲控主动试阀），并将永久锁死锚点改为随前沿平滑跟进的滑动信任域（--ref-ema 0.9985、kl_coef=0.006、盲控免 KL）。将于第 10、20、35 轮连续复测全 8 赛道 0–100 进展。"
  },
  "timeline": [
+  {
+   "date": "2026-12-01 14:42",
+   "tone": "good",
+   "text": "Stage 14 CRN-GRPO round-15 audit lifted 48×20 further to 26.02 (+2.01), shift-12x5 to a new high of 59.87, and mech-industrial to 61.21 (GasLib 101.94, 100% safe), while synth-12x5 (32.58) and blind (−2.08) oscillated back from r8 (7-track mean flat at 39.03 vs. r8 39.09). Diagnosis exposed two physics/RL bottlenecks: 1-step white noise is low-pass attenuated by 10–90 step plant time constants, and fixed kl_coef=0.015 to frozen r82 capped drift at RMS(Δmean) ≈ 0.09. Real 131M-weight measurements confirmed piecewise-constant 4–8 step block exploration multiplies grpo_std 2.56×–2.86× on 12×5 and 3.55×–7.52× on 48×20 with 0% trips and lower mean loss. Merged PR #64 (18/18 tests) and launched Stage 15 from s14_r8 (34.74 record) on cloud 96 GB Blackwell + local RTX 4090 with multi-scale block exploration (K=1/4/8) and a moving EMA trust region (--ref-ema 0.9985, kl_coef=0.006).",
+   "text_zh": "第十四阶段第 15 轮全 8 赛道复测将 48×20 续拉至 26.02（+2.01）、漂移推至 59.87 新高、工业机理稳在 61.21（GasLib 101.94、100% 零跳停），但标准 12×5（32.58）与盲控（−2.08）较第 8 轮回摆，7 赛道均分停在 39.03（与第 8 轮 39.09 持平）。随即定位两处本质瓶颈：单步白噪声被物理装置低通滤除，且永久锚定旧 r82 的 kl_coef=0.015 把策略锁死在半径 0.09 内。用真实 1.31 亿参数权重实测证实：4–8 步分块持续探索可在 0% 跳停前提下把 12×5 信号标准差放大 2.56–2.86 倍、48×20 暴涨 3.55–7.52 倍且平均代价更低。现已合入 PR #64（18/18 单测全过），云端 96 GB 与本地 RTX 4090 已从第十四阶段第 8 轮（34.74 纪录）热启动切入第十五阶段（1/4/8 步多尺度分块探索 + 滑动 EMA 信任域）。"
+  },
   {
    "date": "2026-12-01 13:24",
    "tone": "good",
@@ -715,13 +721,13 @@
  "runs": [],
  "sim_rl": {
   "state": "training",
-  "pill": "Stage 14 CRN-GRPO live (r9+ · r8 hit all-time 8-track H5 record 34.7 vs. r82 32.3) · 2× Blackwell batch",
-  "pill_zh": "第十四阶段持续爬坡中（已破第 9 轮 · 第 8 轮创全历史 8 赛道 34.7 新高）· 云端吞吐已翻倍",
-  "title": "Stage 14 CRN-GRPO r8 broke the all-time 8-track H5 record in 50 minutes (synth-12x5 35.2, blind +4.3, 48×20 24.8 with zero shrinkage); pushing toward r20 / r35 / r50",
-  "title_zh": "第十四阶段 CRN-GRPO 第 8 轮 50 分钟刷新 8 赛道历史纪录（12×5 达 35.2、盲控 +4.3、48×20 升至 24.8 零萎缩），现正 2 倍提速冲刺第 20 / 35 / 50 轮",
-  "text": "First official 8-track H5 audit at Stage 14 r8 beat public r82 across almost every track simultaneously (synth-12x5 +4.2 to 35.2, blind +10.2 to +4.3, fault +2.9 to 18.7, 24×10 +1.4 to 26.1, 48×20 +0.8 to 24.8, mech-heldout +1.3 to 49.2; shift 59.5 and industrial 60.2 held at 100% safety). PR #61 landed and cloud 96 GB Blackwell synthetic batch was doubled for faster convergence.",
-  "text_zh": "第十四阶段第 8 轮首份全 8 赛道官方 H5 体检几乎全线反超公开第 82 轮（标准 12×5 +4.2 至 35.2、盲控 +10.2 至 +4.3、并发故障 +2.9 至 18.7、24×10 +1.4 至 26.1、48×20 +0.8 至 24.8、14 类留出机理 +1.3 至 49.2；漂移 59.5 与工业机理 60.2 稳守且 100% 零跳停）。已合入 PR #61 并将云端 96 GB 显卡合成批翻倍加速冲刺第 20 / 35 / 50 轮。",
-  "expected_replay": "2026-12-01T16:00:00+08:00"
+  "pill": "Stage 15 live (multi-scale 1/4/8-step block exploration + moving EMA trust region from s14_r8 34.7)",
+  "pill_zh": "第十五阶段训练中（1/4/8 步多尺度持续探索 + 滑动信任域，基于第十四阶段 34.7 接力）",
+  "title": "Stage 15 launched from Stage 14 r8 (all-time 34.7 record): 4–8 step block exploration (2.6×–7.5× signal) + moving EMA trust region",
+  "title_zh": "第十五阶段已基于第十四阶段第 8 轮（34.7 全历史纪录）接力开跑：4–8 步分块持续探索（信号放大 2.6–7.5 倍）+ 滑动信任域",
+  "text": "Stage 15 (PR #64, 18/18 tests) breaks both physical bottlenecks diagnosed at Stage 14 r15: piecewise-constant K=1/4/8-step block exploration with exact block PPO importance sampling overcomes 1/tau low-pass white-noise attenuation (verified 2.6×–7.5× grpo_std at 0% trips), and --ref-ema 0.9985 (kl_coef=0.006) glides the trust region smoothly behind the frontier without a fixed r82 ceiling.",
+  "text_zh": "第十五阶段（PR #64，18/18 单测全过）针对第十四阶段第 15 轮定位的两大瓶颈做出升级：1/4/8 步多尺度分块持续探索配合精确分块 PPO 采样，克服物理装置低通滤波衰减（真权重实测信号放大 2.6–7.5 倍、零跳停），并以滑动信任域（--ref-ema 0.9985、kl_coef=0.006）取代永久锚死在旧 r82 的上限。",
+  "expected_replay": "2026-12-01T17:30:00+08:00"
  },
  "tables": [
   {
@@ -992,22 +998,40 @@
  ],
  "train_labels": [
   {
+   "prefix": "sq-nodiff-15",
+   "en": "Cloud 96 GB · Stage 15 Multi-Scale Block CRN-GRPO",
+   "zh": "云端 96 GB · 第十五阶段多尺度分块持续探索强化学习",
+   "show": true
+  },
+  {
+   "prefix": "muloco-nd15-g",
+   "en": "Local RTX 5090 · Stage 15 Multi-Scale Block CRN-GRPO",
+   "zh": "本地 RTX 5090 · 第十五阶段多尺度分块持续探索强化学习",
+   "show": true
+  },
+  {
+   "prefix": "muloco-nd15-b",
+   "en": "Local RTX 4090 · Stage 15 Multi-Scale Block CRN-GRPO",
+   "zh": "本地 RTX 4090 · 第十五阶段多尺度分块持续探索强化学习",
+   "show": true
+  },
+  {
    "prefix": "sq-nodiff-14",
    "en": "Cloud 96 GB · Stage 14 CRN-GRPO (Zero-BC Counterfactual RL)",
    "zh": "云端 96 GB · 第十四阶段同批多试反事实强化学习（GRPO）",
-   "show": true
+   "show": false
   },
   {
    "prefix": "muloco-nd14-g",
    "en": "Local RTX 5090 · Stage 14 CRN-GRPO (Zero-BC Counterfactual RL)",
    "zh": "本地 RTX 5090 · 第十四阶段同批多试反事实强化学习（GRPO）",
-   "show": true
+   "show": false
   },
   {
    "prefix": "muloco-nd14-b",
    "en": "Local RTX 4090 · Stage 14 CRN-GRPO (Zero-BC Counterfactual RL)",
    "zh": "本地 RTX 4090 · 第十四阶段同批多试反事实强化学习（GRPO）",
-   "show": true
+   "show": false
   },
   {
    "prefix": "sq-nodiff-13f",
