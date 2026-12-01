@@ -1450,6 +1450,58 @@ def test_batched_crn_grpo_equivalence_synth_and_mech():
         assert torch.allclose(seq_m[gi].reward, bat_m[gi].reward, atol=1e-4, rtol=1e-4)
 
 
+def test_stage15b_grad_accum_and_adamw_lr_mult(tmp_path):
+    """Verify --grad-accum 2, --adamw-lr-mult 0.35, and --ref-sync-blend 0.04 work cleanly end-to-end."""
+    from aio.nodiff_train import train
+
+    out_dir = tmp_path / "stage15b_ga"
+    last = train(
+        [
+            "--mode", "grpo",
+            "--grpo-group", "2",
+            "--noise-blocks", "4:1.0",
+            "--ref-ema", "0.9995",
+            "--ref-sync-blend", "0.04",
+            "--adamw-lr-mult", "0.35",
+            "--grad-accum", "2",
+            "--out", str(out_dir),
+            "--seq", "d64,l2,h4,m8,g2,q,u,f1,r2",
+            "--w", "16",
+            "--device", "cpu",
+            "--no-grad-ckpt",
+            "--mixture", "stage13_h5",
+            "--sizes", "12x5:1.0",
+            "--batch-12", "4",
+            "--mech-prob", "0.0",
+            "--unpaired", "0.25",
+            "--faults", "0.0",
+            "--prefetch-workers", "0",
+            "--rollout-steps", "32",
+            "--ahead", "16",
+            "--win-len", "16",
+            "--snap-stride", "8",
+            "--train-batch", "4",
+            "--ppo-epochs", "1",
+            "--reward-mode", "raw",
+            "--kl-coef", "0.012",
+            "--kl-told-only",
+            "--split-std",
+            "--dim-scale-std",
+            "--init-std", "0.08",
+            "--blind-init-std", "0.12",
+            "--smooth-act", "0.0",
+            "--dagger-aux", "0.0",
+            "--rows", "1",
+            "--save-every", "1",
+            "--eval-snap-every", "0",
+            "--seed", "47000000",
+        ]
+    )
+    assert last["iter"] == 1 and last["updates"] >= 1
+    assert math.isfinite(last["loss_pg"]) and math.isfinite(last["grad_norm"]) and last["grad_norm"] > 0.0
+
+
+
 
 
 
