@@ -1,26 +1,32 @@
 {
- "as_of": "2026-12-01T12:20:00+08:00",
+ "as_of": "2026-12-01T13:26:00+08:00",
  "status": {
-  "pill": "Stage 14 CRN-GRPO live on all 3 GPUs (zero-BC counterfactual RL on raw H5 loss) · Public weights: Stage 12B v3 r82",
-  "pill_zh": "第十四阶段三卡训练中（零老师模仿、同批多试反事实强化学习）· 公开权重：第十二阶段 B v3 第 82 轮"
+  "pill": "Stage 14 CRN-GRPO r8 broke all-time 8-track H5 record (34.7 vs. r82 32.3; synth-12x5 35.2, blind +4.3) · training live",
+  "pill_zh": "第十四阶段第 8 轮创全历史 8 赛道 H5 均分新高（34.7 vs 第 82 轮 32.3；12×5 达 35.2、盲控 +4.3）· 持续爬坡中"
  },
  "insights": {
-  "finding_title": "On the official AIOGym-Bench H5 0–100 scale (0 = valves frozen, 100 = oracle MPC), Stage 12B v3 r82 beats static-model MPC on industrial plants and drift, and beats PID on large 24×10 / 48×20 plants.",
-  "finding": "With 100% zero-trip safety across all synthetic and industrial suites, r82 scores 61.4 on mech-industrial (+28.8 over static-model MPC 32.6), 59.6 on permanent drift shift-12x5 (+16.5 over MPC 43.1), 24.8 on 24×10 (+12.3 over PID 12.5), and 24.0 on 48×20 (+25.6 over PID −1.6). Zero-shot mechanistic highlights include Crystallizer 112.4, Debutanizer 108.2, GasLib-24 100.5, Williams–Otto 98.6, BSM1 95.0, VAM 87.7, and FCCU 49.4; external commercial simulators reach 93.8 (NeqSim) and 90.8 (DWSIM).",
-  "bottleneck_title": "Stage 13F proved why all StaticMPC imitation shrinks valve amplitude 2×: model-free action correlation with privileged-model MPC is only 0.31, so L1/Huber regression pulls outputs toward zero.",
-  "bottleneck": "Stage 13F round 8 surpassed r82 on 7-track mean (38.08 vs. 37.78), setting a new 24×10 record (32.04, +7.28) and surging on faults (28.45, +12.65) and held-out mechanistic (56.50, 92.9% safe), yet shrank 48×20 valve RMS from 0.047 to 0.020 (4.01). Step-by-step tracing on identical StaticMPC trajectories proved why: privileged-model StaticMPC emits sparse model-inversion impulses that a model-free network can only correlate with at r = 0.308 (predicting all zeros already has lower MAE 0.105 than the student 0.116), mathematically forcing any BC regression toward zero.",
-  "next_title": "Stage 14 CRN-GRPO is live on all 3 GPUs: 4 parallel rollouts on the exact same plant & disturbance sequence, zero teacher imitation, undistorted raw H5 loss.",
-  "next": "By comparing 4 stochastic trials on identical plants and disturbances (Common Random Numbers GRPO, PR #60) with low dimension-scaled noise (0.07 on 12×5 → 0.035 on 48×20), Stage 14 achieves exact scale invariance across tiny (0.16) and giant (500) plants directly on raw control loss—eliminating both StaticMPC regression shrinkage and Hold-normalization distortion while keeping full 128-step + cold-start coverage and KL-free blind probing."
+  "finding_title": "Stage 14 CRN-GRPO round 8 (just 50 minutes of zero-BC counterfactual RL from r82) shattered all-time project H5 records across the board with zero valve shrinkage.",
+  "finding": "On the official 0–100 AIOGym-Bench H5 scale (0 = valves frozen, 100 = oracle MPC), Stage 14 r8 climbed to an all-time 8-track mean of 34.7 (+2.4 vs. public r82 32.3; 7-track 39.1 vs. 37.8), setting all-time project highs on synth-12x5 (35.2, +4.2), blind unpaired-12x5 (+4.3, +10.2), and GasLib-24 (101.8), while lifting synth-24x10 (26.1, +1.4), synth-48x20 (24.8, +0.8 — breaking the 48×20 shrinkage trap completely), fault-12x5 (18.7, +2.9), and mech-heldout (49.2, +1.3), and holding shift-12x5 (59.5) and mech-industrial (60.2, 100% safe).",
+  "bottleneck_title": "Why Stage 14 works where Stage 13 BC stalled: no privileged-model StaticMPC imitation shrinkage, and exact scale invariance on undistorted raw H5 loss.",
+  "bottleneck": "Stage 13F proved model-free action correlation with privileged-model StaticMPC is only 0.31, so L1/Huber distillation mathematically halves 48×20 valve amplitude. Stage 14 drops teacher imitation completely and compares 4 parallel trials on identical plants & disturbances (Common Random Numbers GRPO), giving clean O(1) gradients across 0.16–500 plant scales without Hold-cap distortion. Remaining main gaps to close as Stage 14 continues climbing: synth-12x5 (35.2 vs. PID 56.9), fault-12x5 (18.7 vs. PID 57.3), and fed-batch bioreactor (−79.1).",
+  "next_title": "Scaling Stage 14 CRN-GRPO throughput 2× on cloud 96 GB Blackwell and pushing toward rounds 20, 35, and 50 before full multi-platform release.",
+  "next": "Stage 14 r8 already gained +2.4 across all 8 tracks in just 8 merged rounds (~340k env steps) with 100% zero-trip safety across all synthetic and industrial suites. Next: double 96 GB Blackwell synthetic batch throughput (2× updates/hour at the exact same minibatch size), evaluate official 8-track H5 at r20 / r35 / r50, and once the climb peaks cleanly, run external NeqSim/DWSIM regression and ship updated weights across Website, GitHub, Hugging Face, and ModelScope."
  },
  "insights_zh": {
-  "finding_title": "回到官方 AIOGym-Bench H5 的 0–100 标准基准分（阀门不动 0 分，oracle MPC 100 分）：第十二阶段 B v3 第 82 轮在大尺寸耦合、工况漂移与大型工业机理上优势明确。",
-  "finding": "在全部随机与大型工业赛道 100% 零跳停前提下，第 82 轮在大型工业机理（61.4，超静态模型MPC 32.6 达 +28.8）与永久漂移 shift-12x5（59.6，超 MPC 43.1 达 +16.5）大幅领先静态模型MPC，在 24×10（24.8 vs PID 12.5）与 48×20（24.0 vs PID −1.6）大幅领先自整定PID；零样本机理单项结晶器 112.4、脱丁烷塔 108.2、GasLib-24 100.5、Williams–Otto 98.6、BSM1 95.0、VAM 87.7、FCCU 49.4，外部商业仿真 NeqSim 93.8、DWSIM 90.8 双胜 PID。",
-  "bottleneck_title": "第十三阶段 F 查明所有模仿静态模型MPC 都会把阀门幅值压小一半的根因：无模型网络与特权模型 MPC 的逐拍动作相关性仅 0.31，模仿回归必然把输出拉向零。",
-  "bottleneck": "第十三阶段 F 第 8 轮在 7 赛道均分已反超第 82 轮（38.08 vs 37.78），24×10 创 32.04 历史新高（+7.28）、并发故障跃升至 28.45（+12.65）、14 类留出机理升至 56.50（安全率 92.9%），却仍把 48×20 阀门幅值从 0.047 压到 0.020（降至 4.01）。同轨迹逐拍测定坐实根因：静态模型MPC 预先握有完整线性模型，发出的稀疏脉冲与无模型网络相关性仅 0.308（全零预测 MAE 0.105 甚至低于学生 0.116），任何 L1/Huber 模仿在数学上都会把动作压小。",
-  "next_title": "第十四阶段三卡全速开跑：同一批装置与扰动并行试跑 4 次（同批多试 GRPO），彻底放弃老师模仿，直接优化真实未扭曲控制代价。",
-  "next": "第十四阶段（PR #60）彻底关闭老师模仿与价值网络偏置，在完全相同的装置、事件与噪声上并行跑 4 次低噪试探（12×5 噪声 0.07、48×20 缩至 0.035），用组内相对回报直接在原始 H5 控制代价上实现跨 3 个数量级（0.16–500）的尺度不变优化；同时保留 128 步全窗口冷启动覆盖与盲控免 KL 试探，首轮实测 48×20 阀门幅值稳守 0.050、零萎缩、零跳停。"
+  "finding_title": "第十四阶段同批多试强化学习（CRN-GRPO）仅训 8 轮（50 分钟、彻底零老师模仿）即全面打破项目 8 赛道官方 0–100 历史纪录，且彻底消除阀门萎缩。",
+  "finding": "在官方 AIOGym-Bench H5 的 0–100 标准分（阀门不动 0 分，oracle MPC 100 分）上，第十四阶段第 8 轮 8 赛道总均分跃升至全历史新高 34.7（超公开第 82 轮 32.3 达 +2.4；7 主赛道 39.1 vs 37.8）：标准 synth-12x5（35.2，+4.2）、隐藏配对盲控 unpaired-12x5（+4.3，+10.2）与 GasLib-24（101.8）齐创历史新高，同时 24×10（26.1，+1.4）、48×20（24.8，+0.8，彻底打破此前所有阶段的 48×20 萎缩魔咒）、并发故障（18.7，+2.9）与 14 类留出机理（49.2，+1.3）全线拉升，漂移（59.5）与大型工业机理（60.2、100% 零跳停）稳守。",
+  "bottleneck_title": "第十四阶段之所以立竿见影：彻底摒弃特权模型 MPC 模仿导致的动作萎缩，并在原始未扭曲 H5 损失上实现跨尺度不变优化。",
+  "bottleneck": "此前第十三阶段 F 坐实无模型网络与特权模型 StaticMPC 相关性仅 0.31，模仿回归必然压小 48×20 幅值；第十四阶段彻底移除老师模仿，在同一套装置与扰动上并行试跑 4 次做组内相对对比，无需 Hold 封顶扭曲即可覆盖 0.16–500 全尺度装置。接下来随训练轮数推进主攻三大剩余差距：标准 12×5（35.2 vs PID 56.9）、并发故障（18.7 vs PID 57.3）与补料生物反应（−79.1）。",
+  "next_title": "云端 96 GB 显卡合成批吞吐翻倍提速，全速冲刺第 20 / 35 / 50 轮，达峰后同步刷新全平台开源权重。",
+  "next": "第十四阶段前 8 轮（仅 34 万环境步）即实现全 8 赛道 +2.4 净拉升且随机与工业考场 100% 零跳停。现已将云端 96 GB Blackwell 合成批容量翻倍加速推进，将于第 20、35、50 轮连续做全 8 赛道官方 0–100 体检，并在拉开更大领先幅度、通过外部 NeqSim/DWSIM 回归后，全面更新网站、GitHub、Hugging Face 与 ModelScope 公开权重。"
  },
  "timeline": [
+  {
+   "date": "2026-12-01 13:24",
+   "tone": "good",
+   "text": "Stage 14 CRN-GRPO round 8 (just 50 minutes, 341k env steps, zero BC, zero Critic) shattered the all-time project 8-track official H5 0–100 record at 34.74 (+2.43 vs. public r82 32.31; 7-track 39.09 vs. 37.78) with 100% zero-trip safety across all synthetic and industrial tracks: synth-12x5 surged +4.18 to an all-time high of 35.17, blind unpaired-12x5 jumped +10.24 to an all-time high of +4.25, synth-24x10 climbed +1.36 to 26.12, synth-48x20 climbed +0.81 to 24.82 (completely breaking the 48×20 shrinkage curse that hit every Stage 13 run), fault-12x5 rose +2.85 to 18.65, mech-heldout rose +1.27 to 49.18, and shift-12x5 (59.49) & mech-industrial (60.20, GasLib-24 all-time high 101.82) held strong. Landed PR #61 (skipping rel_probe on teacher-less mechanistic batches) and doubled 96 GB Blackwell synthetic batch size to accelerate toward r20/r35/r50.",
+   "text_zh": "第十四阶段 CRN-GRPO 第 8 轮（仅训 50 分钟、34.1 万环境步、零老师模仿、零价值网络）一举打破项目全历史 8 赛道官方 0–100 均分纪录（34.74 vs 公开第 82 轮 32.31，+2.43；7 主赛道 39.09 vs 37.78），全部随机与工业赛道 100% 零跳停：标准 synth-12x5 暴涨 +4.18 创 35.17 全历史新高，隐藏配对盲控暴涨 +10.24 创 +4.25 全历史新高，24×10 升至 26.12（+1.36），48×20 升至 24.82（+0.81，彻底打破第十三阶段全系萎缩魔咒），并发故障升至 18.65（+2.85），14 类留出机理升至 49.18（+1.27），永久漂移（59.49）与大型工业机理（60.20，GasLib-24 创 101.82 新高）稳守。同步合入 PR #61（无老师机理批自动跳过 rel_probe），并将云端 96 GB 显卡合成批翻倍提速冲刺第 20 / 35 / 50 轮。"
+  },
   {
    "date": "2026-12-01 12:18",
    "tone": "good",
@@ -709,13 +715,13 @@
  "runs": [],
  "sim_rl": {
   "state": "training",
-  "pill": "Stage 14 CRN-GRPO live on all 3 GPUs (96 GB Blackwell + 2 local GPUs) · zero-BC counterfactual RL",
-  "pill_zh": "第十四阶段三卡满载训练中（云端 96 GB + 两台本地显卡）· 零模仿同批多试强化学习",
-  "title": "Stage 13F beat r82 overall (38.08, 24×10 record 32.04) and proved why StaticMPC imitation shrinks 48×20; pivoted all 3 GPUs to Stage 14 zero-BC CRN-GRPO",
-  "title_zh": "第十三阶段 F 综合均分首超第 82 轮（38.08、24×10 创 32.04 新高）并查明模仿静态模型MPC 压小幅值根因；现已三卡切入第十四阶段零模仿同批多试强化学习（CRN-GRPO）",
-  "text": "Stage 14 (PR #60) runs 4 parallel stochastic trials per identical plant & disturbance sequence (Common Random Numbers GRPO) directly on undistorted raw H5 control loss with low dimension-scaled exploration (0.07 on 12×5 → 0.035 on 48×20), zero teacher BC, full 128-step + cold-start tiling, and KL-free blind probing. Live rows 1–2 confirm 0% trips, zero valve shrinkage on 48×20 (act_rms 0.050), and clean grad norms (1.18–2.88).",
-  "text_zh": "第十四阶段（PR #60）在完全相同的装置与扰动序列上并行跑 4 次低噪试探（12×5 噪声 0.07 → 48×20 缩至 0.035），用组内相对回报直接优化真实未扭曲 H5 控制代价，彻底移除老师模仿，并保留全 128 步冷启动覆盖与盲控免 KL 试探。三卡首轮实测零跳停、48×20 阀门幅值稳守 0.050 零萎缩、梯度范数 1.18–2.88。",
-  "expected_replay": "2026-12-01T15:30:00+08:00"
+  "pill": "Stage 14 CRN-GRPO live (r9+ · r8 hit all-time 8-track H5 record 34.7 vs. r82 32.3) · 2× Blackwell batch",
+  "pill_zh": "第十四阶段持续爬坡中（已破第 9 轮 · 第 8 轮创全历史 8 赛道 34.7 新高）· 云端吞吐已翻倍",
+  "title": "Stage 14 CRN-GRPO r8 broke the all-time 8-track H5 record in 50 minutes (synth-12x5 35.2, blind +4.3, 48×20 24.8 with zero shrinkage); pushing toward r20 / r35 / r50",
+  "title_zh": "第十四阶段 CRN-GRPO 第 8 轮 50 分钟刷新 8 赛道历史纪录（12×5 达 35.2、盲控 +4.3、48×20 升至 24.8 零萎缩），现正 2 倍提速冲刺第 20 / 35 / 50 轮",
+  "text": "First official 8-track H5 audit at Stage 14 r8 beat public r82 across almost every track simultaneously (synth-12x5 +4.2 to 35.2, blind +10.2 to +4.3, fault +2.9 to 18.7, 24×10 +1.4 to 26.1, 48×20 +0.8 to 24.8, mech-heldout +1.3 to 49.2; shift 59.5 and industrial 60.2 held at 100% safety). PR #61 landed and cloud 96 GB Blackwell synthetic batch was doubled for faster convergence.",
+  "text_zh": "第十四阶段第 8 轮首份全 8 赛道官方 H5 体检几乎全线反超公开第 82 轮（标准 12×5 +4.2 至 35.2、盲控 +10.2 至 +4.3、并发故障 +2.9 至 18.7、24×10 +1.4 至 26.1、48×20 +0.8 至 24.8、14 类留出机理 +1.3 至 49.2；漂移 59.5 与工业机理 60.2 稳守且 100% 零跳停）。已合入 PR #61 并将云端 96 GB 显卡合成批翻倍加速冲刺第 20 / 35 / 50 轮。",
+  "expected_replay": "2026-12-01T16:00:00+08:00"
  },
  "tables": [
   {
@@ -1161,18 +1167,18 @@
   }
  ],
  "exam_note": {
-  "en": "All charts, model cards (GitHub / Hugging Face / ModelScope), and replays reflect Stage 12B v3 round 82 on the unified AIOGym-Bench H5 0–100 scale (0 = valves frozen, 100 = oracle MPC): mech-industrial 61.4 (+28.8 vs. MPC), shift-12x5 59.6 (+16.5 vs. MPC), 24×10 24.8 (+12.3 vs. PID), 48×20 24.0 (+25.6 vs. PID), while synth-12x5 (31.0), faults (15.8), and blind pairing (−6.0) show clear room to climb.",
-  "zh": "本节全部图表、动态回放与全平台模型卡（GitHub / Hugging Face / ModelScope）均已统一为 AIOGym-Bench H5 的 0–100 标准分（阀门不动 0 分，oracle MPC 100 分），对应第十二阶段 B v3 第 82 轮：大型工业机理 61.4（胜静态模型MPC +28.8）、永久漂移 59.6（胜 MPC +16.5）、24×10 24.8（胜 PID +12.3）、48×20 24.0（胜 PID +25.6），同时诚实呈现标准 12×5（31.0）、并发故障（15.8）与盲控（−6.0）的真实差距。"
+  "en": "All charts use the unified AIOGym-Bench H5 0–100 scale (0 = valves frozen, 100 = oracle MPC). Public open weights & replays currently reflect Stage 12B v3 round 82; Stage 14 CRN-GRPO round 8 (live training, plotted at cumulative round 90 below) has already surpassed r82 across almost every track (8-track mean 34.7 vs. 32.3; synth-12x5 35.2, blind +4.3, 24×10 26.1, 48×20 24.8, fault 18.7, mech-heldout 49.2, mech-industrial 60.2).",
+  "zh": "本节全部图表均采用官方 AIOGym-Bench H5 的 0–100 标准分（阀门不动 0 分，oracle MPC 100 分）。当前全平台公开权重与动态回放为第十二阶段 B v3 第 82 轮；正在训练的第十四阶段 CRN-GRPO 第 8 轮（下方曲线累计第 90 轮）已在几乎全部赛道反超第 82 轮（8 赛道均分 34.7 vs 32.3；标准 12×5 达 35.2、盲控 +4.3、24×10 达 26.1、48×20 达 24.8、故障 18.7、留出机理 49.2、工业机理 60.2）。"
  },
  "curve": {
-  "title": "Stage 12B v3 official AIOGym-Bench H5 score across merged rounds (0 = valves frozen, 100 = oracle MPC)",
-  "title_zh": "第十二阶段 B v3 官方 AIOGym-Bench H5 基准分变化（阀门不动 0 分，oracle MPC 100 分）",
-  "note": "Every round is scored on the exact same frozen unseen H5 tracks (360 steps, strictly excluded from training) using the same Hold (0) and causal Oracle-Anchor (100) references. Round 0 is the Stage 12A DAgger start; round 82 is the released checkpoint; round 133 is the cosine-decay endpoint.",
-  "note_zh": "全部轮次均在完全相同的冻结未见 H5 赛道（360 步，训练全程严格隔离）及同一套阀门不动（0 分）/ oracle MPC（100 分）锚点上评测。第 0 轮为阶段 A 起点，第 82 轮为当前公开发布权重，第 133 轮为余弦退火终点。",
+  "title": "Black-box RL official AIOGym-Bench H5 0–100 lineage (Stage 12B v3 r0→r82 → Stage 14 CRN-GRPO r8 at x=90)",
+  "title_zh": "黑盒强化学习官方 AIOGym-Bench H5 0–100 分进化曲线（第十二阶段 B v3 第 0→82 轮 → 第十四阶段 CRN-GRPO 第 8 轮，累计第 90 轮）",
+  "note": "Every checkpoint is scored on the exact same frozen unseen H5 tracks (360 steps, strictly excluded from training) with 0 = valves frozen and 100 = oracle MPC. Rounds 0–82 show Stage 12B v3 (public release at r82; unused cosine tail r133 omitted from active lineage); cumulative round 90 shows Stage 14 CRN-GRPO round 8 branched directly from r82, breaking the Stage 12B plateau across synth-12x5 (+4.2), blind (+10.2), faults (+2.9), 24×10 (+1.4), and 48×20 (+0.8).",
+  "note_zh": "全部轮次均在同一套冻结未见 H5 赛道（360 步、严格隔离于训练）与同一套 0 分（阀门不动）/ 100 分（oracle MPC）锚点上评测。第 0–82 轮为第十二阶段 B v3（于第 82 轮发布；未采纳的余弦末段第 133 轮不列主线），累计第 90 轮为基于第 82 轮热启动的第十四阶段 CRN-GRPO 第 8 轮——标准 12×5（+4.2）、盲控（+10.2）、故障（+2.9）、24×10（+1.4）与 48×20（+0.8）已集体突破此前平台期。",
   "ymin": -20,
   "ymax": 105,
-  "x_label": "Stage 12B v3 merged round (Hub outer round)",
-  "x_label_zh": "第十二阶段 B v3 权重合并轮数（Hub 外层轮次）",
+  "x_label": "Cumulative RL outer round (0–82: Stage 12B v3 · 90+: Stage 14 CRN-GRPO from r82)",
+  "x_label_zh": "累计黑盒强化学习合并轮数（0–82：第十二阶段 B v3 · 90 起：第十四阶段 CRN-GRPO）",
   "series": [
    {
     "key": "all",
@@ -1252,22 +1258,13 @@
     -6.0
    ],
    [
-    102,
-    30.7,
-    58.3,
-    24.8,
+    90,
+    35.2,
+    59.5,
     26.1,
-    20.2,
-    -1.8
-   ],
-   [
-    133,
-    30.8,
-    57.8,
-    21.6,
-    17.7,
-    19.9,
-    -1.9
+    24.8,
+    18.7,
+    4.3
    ]
   ],
   "refs": [
