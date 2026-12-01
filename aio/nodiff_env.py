@@ -78,6 +78,19 @@ _DRIFT_NONLINEAR_FIDS: frozenset[int] = frozenset(
     if name in FAMILY_IDS
 )
 
+
+def has_bc_eligible_episodes(ready: "ReadyBatch") -> bool:
+    """Return True iff `ready` contains at least one told, non-mech, non-drift/non-nonlinear episode
+    eligible for clean on-teacher-policy StaticMPC BC (routes pure drift/fault batches directly to PPO)."""
+    if ready.is_mech:
+        return False
+    elig = ~ready.unpaired.bool().cpu()
+    if getattr(ready.batch, "family_id", None) is not None:
+        fids = ready.batch.family_id.detach().cpu()
+        for bad_fid in _DRIFT_NONLINEAR_FIDS:
+            elig = elig & (fids != int(bad_fid))
+    return bool(elig.any())
+
 # Belief summary feature widths for BeliefPrivCritic V(s_t, b_t)
 BELIEF_CV: int = 4
 BELIEF_MV: int = 4
@@ -1145,140 +1158,177 @@ def slice_deterministic_subwindows(
     win_len: int,
     batch_size: int,
     rng: Optional[torch.Generator] = None,
+    cover_start: bool = False,
 ) -> list[dict[str, Any]]:
-    """Deterministically tile on-policy `chunks` into non-overlapping stride-aligned `(ahead + win_len)`
-    CPU minibatches so every episode & active window is covered exactly once per PPO epoch."""
+    """Deterministically tile on-policy `chunks` into stride-aligned `(ahead_i + win_len)` CPU minibatches
+    so every episode & active window is covered per PPO/BC epoch.
+
+    When `cover_start=True`, covers the ENTIRE rollout `[0, L)` including the `t = 0..win_len-1` cold
+    start (`ahead_i = 0`) and ramps prefix context smoothly up to `ahead` (e.g. `ahead = 128` matching
+    online `w = 128` deployment with zero context truncation and zero untrained cold-start steps).
+    Items are grouped by identical `ahead_i` so each minibatch stacks without padding."""
     if not chunks:
         raise RuntimeError("slice_deterministic_subwindows received empty chunks")
     dims = chunks[0].dims
-    S = int(ahead) + int(win_len)
     min_len = min(ch.length for ch in chunks)
-    if min_len < S:
-        S = min_len
-        ahead = min(int(ahead), max(0, S - 1))
-        win_len = S - ahead
+    req_ahead = max(0, int(ahead))
+    req_win = max(1, int(win_len))
 
-    items: list[tuple[int, int, int, int]] = []
-    for ci, ch in enumerate(chunks):
-        stride = max(1, int(ch.snap_stride))
-        step = max(stride, (int(win_len) // stride) * stride)
-        starts = list(range(0, max(1, ch.length - S + 1), step))
-        last_aligned = ((ch.length - S) // stride) * stride
-        if last_aligned >= 0 and (not starts or starts[-1] < last_aligned):
-            starts.append(last_aligned)
-        for ei in range(ch.batch_size):
-            for t0 in starts:
-                items.append((ci, ei, t0, t0 // stride))
+    # Map ahead_i -> list of (ci, ei, t0, s_i, ta, t1)
+    by_ahead: dict[int, list[tuple[int, int, int, int, int, int]]] = {}
+    if cover_start:
+        W = min(req_win, min_len)
+        for ci, ch in enumerate(chunks):
+            stride = max(1, int(ch.snap_stride))
+            tas = list(range(0, max(1, ch.length - W + 1), W))
+            if tas[-1] + W < ch.length:
+                tas.append(ch.length - W)
+            for ta in tas:
+                want_t0 = max(0, ta - req_ahead)
+                # Ceiling to snap_stride multiple so ahead_i = ta - t0 <= req_ahead and rel_snaps[t0//stride] is exact
+                t0 = ((want_t0 + stride - 1) // stride) * stride
+                if t0 > ta:
+                    t0 = (ta // stride) * stride
+                ahead_i = ta - t0
+                t1 = ta + W
+                s_i = t0 // stride
+                grp_l = by_ahead.setdefault(ahead_i, [])
+                for ei in range(ch.batch_size):
+                    grp_l.append((ci, ei, t0, s_i, ta, t1))
+        eff_win = W
+    else:
+        S = req_ahead + req_win
+        if min_len < S:
+            S = min_len
+            eff_ahead = min(req_ahead, max(0, S - 1))
+            eff_win = S - eff_ahead
+        else:
+            eff_ahead = req_ahead
+            eff_win = req_win
+        grp_l = by_ahead.setdefault(eff_ahead, [])
+        for ci, ch in enumerate(chunks):
+            stride = max(1, int(ch.snap_stride))
+            step = max(stride, (eff_win // stride) * stride)
+            starts = list(range(0, max(1, ch.length - S + 1), step))
+            last_aligned = ((ch.length - S) // stride) * stride
+            if last_aligned >= 0 and (not starts or starts[-1] < last_aligned):
+                starts.append(last_aligned)
+            for ei in range(ch.batch_size):
+                for t0 in starts:
+                    grp_l.append((ci, ei, t0, t0 // stride, t0 + eff_ahead, t0 + S))
 
-    perm = torch.randperm(len(items), generator=rng).tolist() if len(items) > 1 else [0]
     bs = max(1, int(batch_size))
     mbs: list[dict[str, Any]] = []
-    for b0 in range(0, len(perm), bs):
-        grp = [items[i] for i in perm[b0 : b0 + bs]]
-        n_pick = len(grp)
-        obs_l, prev_l, mem_l, rel0_l = [], [], [], []
-        act_exec_l, act_raw_l, act_eps_l, old_lp_l, act_t_l = [], [], [], [], []
-        told_l, mv_m_l, rows_m_l, link_l = [], [], [], []
-        valid_l, rew_l, done_l, sw_l = [], [], [], []
-        rel_true_l, ref_m_l, adv_l, ret_l = [], [], [], []
-        tgate_l, uscale_l = [], []
-        p_cv_l, p_mv_l, p_ed_l, p_g_l = [], [], [], []
-        b_cv_l, b_mv_l, b_g_l = [], [], []
-        is_mech_l = []
+    for ahead_i in sorted(by_ahead.keys()):
+        items = by_ahead[ahead_i]
+        perm = torch.randperm(len(items), generator=rng).tolist() if len(items) > 1 else [0]
+        for b0 in range(0, len(perm), bs):
+            grp = [items[i] for i in perm[b0 : b0 + bs]]
+            n_pick = len(grp)
+            obs_l, prev_l, mem_l, rel0_l = [], [], [], []
+            act_exec_l, act_raw_l, act_eps_l, old_lp_l, act_t_l = [], [], [], [], []
+            told_l, mv_m_l, rows_m_l, link_l = [], [], [], []
+            valid_l, rew_l, done_l, sw_l = [], [], [], []
+            rel_true_l, ref_m_l, adv_l, ret_l = [], [], [], []
+            tgate_l, uscale_l = [], []
+            p_cv_l, p_mv_l, p_ed_l, p_g_l = [], [], [], []
+            b_cv_l, b_mv_l, b_g_l = [], [], []
+            is_mech_l = []
 
-        for ci, ei, t0, s_i in grp:
-            ch = chunks[ci]
-            stride = max(1, int(ch.snap_stride))
-            t1 = t0 + S
-            ta = t0 + ahead
+            for ci, ei, t0, s_i, ta, t1 in grp:
+                ch = chunks[ci]
+                stride = max(1, int(ch.snap_stride))
 
-            obs_l.append(ch.obs[ei, t0:t1])
-            prev_l.append(ch.prev[ei, t0:t1])
-            if ch.mem_in is not None:
-                mem_l.append(ch.mem_in[ei, t0:t1])
-            if ch.rel_snaps is not None:
-                rel0_l.append(ch.rel_snaps[ei, min(s_i, ch.rel_snaps.shape[1] - 1)])
-            act_exec_l.append(ch.act_exec[ei, ta:t1])
-            act_raw_l.append(ch.act_raw[ei, ta:t1])
-            if ch.act_eps is not None:
-                act_eps_l.append(ch.act_eps[ei, ta:t1])
-            old_lp_l.append(ch.old_logp[ei, ta:t1])
-            if ch.act_teacher is not None:
-                act_t_l.append(ch.act_teacher[ei, ta:t1])
-            told_l.append(ch.told_mask[ei])
-            mv_m_l.append(ch.mv_mask[ei])
-            rows_m_l.append(ch.rows_mask[ei])
-            link_l.append(ch.link[ei])
-            valid_l.append(ch.step_valid[ei, ta:t1])
-            rew_l.append(ch.reward[ei, ta:t1])
-            done_l.append(ch.done[ei, ta:t1])
-            sw_l.append(ch.shock_weight[ei, ta:t1])
-            is_mech_l.append(ch.is_mech)
+                obs_l.append(ch.obs[ei, t0:t1])
+                prev_l.append(ch.prev[ei, t0:t1])
+                if ch.mem_in is not None:
+                    mem_l.append(ch.mem_in[ei, t0:t1])
+                if ch.rel_snaps is not None:
+                    rel0_l.append(ch.rel_snaps[ei, min(s_i, ch.rel_snaps.shape[1] - 1)])
+                act_exec_l.append(ch.act_exec[ei, ta:t1])
+                act_raw_l.append(ch.act_raw[ei, ta:t1])
+                if ch.act_eps is not None:
+                    act_eps_l.append(ch.act_eps[ei, ta:t1])
+                old_lp_l.append(ch.old_logp[ei, ta:t1])
+                if ch.act_teacher is not None:
+                    act_t_l.append(ch.act_teacher[ei, ta:t1])
+                told_l.append(ch.told_mask[ei])
+                mv_m_l.append(ch.mv_mask[ei])
+                rows_m_l.append(ch.rows_mask[ei])
+                link_l.append(ch.link[ei])
+                valid_l.append(ch.step_valid[ei, ta:t1])
+                rew_l.append(ch.reward[ei, ta:t1])
+                done_l.append(ch.done[ei, ta:t1])
+                sw_l.append(ch.shock_weight[ei, ta:t1])
+                is_mech_l.append(ch.is_mech)
 
-            if ch.rel_true_snaps is not None:
-                mid_snap = min((ta + win_len // 2) // stride, ch.rel_true_snaps.shape[1] - 1)
-                rel_true_l.append(ch.rel_true_snaps[ei, mid_snap])
-            if ch.ref_mean is not None:
-                ref_m_l.append(ch.ref_mean[ei, ta:t1])
-            if ch.advantages is not None:
-                adv_l.append(ch.advantages[ei, ta:t1])
-            if ch.returns is not None:
-                ret_l.append(ch.returns[ei, ta:t1])
-            if ch.teacher_gate is not None:
-                tgate_l.append(ch.teacher_gate[ei])
-            if ch.unit_scale is not None:
-                uscale_l.append(ch.unit_scale[ei])
-            if ch.priv_cv is not None:
-                p_cv_l.append(ch.priv_cv[ei, ta:t1])
-                p_mv_l.append(ch.priv_mv[ei, ta:t1])
-                p_ed_l.append(ch.priv_edge[ei, ta:t1])
-                p_g_l.append(ch.priv_g[ei, ta:t1])
-                b_cv_l.append(ch.belief_cv[ei, ta:t1])
-                b_mv_l.append(ch.belief_mv[ei, ta:t1])
-                b_g_l.append(ch.belief_g[ei, ta:t1])
+                if ch.rel_true_snaps is not None:
+                    mid_snap = min((ta + eff_win // 2) // stride, ch.rel_true_snaps.shape[1] - 1)
+                    rel_true_l.append(ch.rel_true_snaps[ei, mid_snap])
+                if ch.ref_mean is not None:
+                    ref_m_l.append(ch.ref_mean[ei, ta:t1])
+                if ch.advantages is not None:
+                    adv_l.append(ch.advantages[ei, ta:t1])
+                if ch.returns is not None:
+                    ret_l.append(ch.returns[ei, ta:t1])
+                if ch.teacher_gate is not None:
+                    tgate_l.append(ch.teacher_gate[ei])
+                if ch.unit_scale is not None:
+                    uscale_l.append(ch.unit_scale[ei])
+                if ch.priv_cv is not None:
+                    p_cv_l.append(ch.priv_cv[ei, ta:t1])
+                    p_mv_l.append(ch.priv_mv[ei, ta:t1])
+                    p_ed_l.append(ch.priv_edge[ei, ta:t1])
+                    p_g_l.append(ch.priv_g[ei, ta:t1])
+                    b_cv_l.append(ch.belief_cv[ei, ta:t1])
+                    b_mv_l.append(ch.belief_mv[ei, ta:t1])
+                    b_g_l.append(ch.belief_g[ei, ta:t1])
 
-        def _stk(xs: list[torch.Tensor], *, fp32: bool = False) -> torch.Tensor:
-            t = torch.stack(xs, dim=0)
-            return t.float() if (fp32 and t.is_floating_point()) else t
+            def _stk(xs: list[torch.Tensor], *, fp32: bool = False) -> torch.Tensor:
+                t = torch.stack(xs, dim=0)
+                return t.float() if (fp32 and t.is_floating_point()) else t
 
-        mbs.append(
-            dict(
-                dims=dims,
-                ahead=ahead,
-                win_len=win_len,
-                mech_frac=float(sum(is_mech_l)) / float(len(is_mech_l)),
-                obs=_stk(obs_l, fp32=True),
-                prev=_stk(prev_l, fp32=True),
-                mem_in=_stk(mem_l, fp32=True) if len(mem_l) == n_pick else None,
-                rel0=_stk(rel0_l, fp32=True) if len(rel0_l) == n_pick else None,
-                act_exec=_stk(act_exec_l, fp32=True),
-                act_raw=_stk(act_raw_l, fp32=True),
-                act_eps=_stk(act_eps_l, fp32=True) if len(act_eps_l) == n_pick else None,
-                old_logp=_stk(old_lp_l, fp32=True),
-                act_teacher=_stk(act_t_l, fp32=True) if len(act_t_l) == n_pick else None,
-                told_mask=_stk(told_l),
-                mv_mask=_stk(mv_m_l, fp32=True),
-                rows_mask=_stk(rows_m_l, fp32=True),
-                link=_stk(link_l, fp32=True),
-                step_valid=_stk(valid_l),
-                reward=_stk(rew_l, fp32=True),
-                done=_stk(done_l),
-                shock_weight=_stk(sw_l, fp32=True),
-                rel_true=_stk(rel_true_l, fp32=True) if len(rel_true_l) == n_pick else None,
-                ref_mean=_stk(ref_m_l, fp32=True) if len(ref_m_l) == n_pick else None,
-                advantages=_stk(adv_l, fp32=True) if len(adv_l) == n_pick else None,
-                returns=_stk(ret_l, fp32=True) if len(ret_l) == n_pick else None,
-                teacher_gate=_stk(tgate_l, fp32=True) if len(tgate_l) == n_pick else None,
-                unit_scale=_stk(uscale_l, fp32=True) if len(uscale_l) == n_pick else None,
-                priv_cv=_stk(p_cv_l, fp32=True) if len(p_cv_l) == n_pick else None,
-                priv_mv=_stk(p_mv_l, fp32=True) if len(p_mv_l) == n_pick else None,
-                priv_edge=_stk(p_ed_l, fp32=True) if len(p_ed_l) == n_pick else None,
-                priv_g=_stk(p_g_l, fp32=True) if len(p_g_l) == n_pick else None,
-                belief_cv=_stk(b_cv_l, fp32=True) if len(b_cv_l) == n_pick else None,
-                belief_mv=_stk(b_mv_l, fp32=True) if len(b_mv_l) == n_pick else None,
-                belief_g=_stk(b_g_l, fp32=True) if len(b_g_l) == n_pick else None,
+            mbs.append(
+                dict(
+                    dims=dims,
+                    ahead=ahead_i,
+                    win_len=eff_win,
+                    mech_frac=float(sum(is_mech_l)) / float(len(is_mech_l)),
+                    obs=_stk(obs_l, fp32=True),
+                    prev=_stk(prev_l, fp32=True),
+                    mem_in=_stk(mem_l, fp32=True) if len(mem_l) == n_pick else None,
+                    rel0=_stk(rel0_l, fp32=True) if len(rel0_l) == n_pick else None,
+                    act_exec=_stk(act_exec_l, fp32=True),
+                    act_raw=_stk(act_raw_l, fp32=True),
+                    act_eps=_stk(act_eps_l, fp32=True) if len(act_eps_l) == n_pick else None,
+                    old_logp=_stk(old_lp_l, fp32=True),
+                    act_teacher=_stk(act_t_l, fp32=True) if len(act_t_l) == n_pick else None,
+                    told_mask=_stk(told_l),
+                    mv_mask=_stk(mv_m_l, fp32=True),
+                    rows_mask=_stk(rows_m_l, fp32=True),
+                    link=_stk(link_l, fp32=True),
+                    step_valid=_stk(valid_l),
+                    reward=_stk(rew_l, fp32=True),
+                    done=_stk(done_l),
+                    shock_weight=_stk(sw_l, fp32=True),
+                    rel_true=_stk(rel_true_l, fp32=True) if len(rel_true_l) == n_pick else None,
+                    ref_mean=_stk(ref_m_l, fp32=True) if len(ref_m_l) == n_pick else None,
+                    advantages=_stk(adv_l, fp32=True) if len(adv_l) == n_pick else None,
+                    returns=_stk(ret_l, fp32=True) if len(ret_l) == n_pick else None,
+                    teacher_gate=_stk(tgate_l, fp32=True) if len(tgate_l) == n_pick else None,
+                    unit_scale=_stk(uscale_l, fp32=True) if len(uscale_l) == n_pick else None,
+                    priv_cv=_stk(p_cv_l, fp32=True) if len(p_cv_l) == n_pick else None,
+                    priv_mv=_stk(p_mv_l, fp32=True) if len(p_mv_l) == n_pick else None,
+                    priv_edge=_stk(p_ed_l, fp32=True) if len(p_ed_l) == n_pick else None,
+                    priv_g=_stk(p_g_l, fp32=True) if len(p_g_l) == n_pick else None,
+                    belief_cv=_stk(b_cv_l, fp32=True) if len(b_cv_l) == n_pick else None,
+                    belief_mv=_stk(b_mv_l, fp32=True) if len(b_mv_l) == n_pick else None,
+                    belief_g=_stk(b_g_l, fp32=True) if len(b_g_l) == n_pick else None,
+                )
             )
-        )
+    if len(mbs) > 1 and len(by_ahead) > 1:
+        mb_perm = torch.randperm(len(mbs), generator=rng).tolist()
+        mbs = [mbs[i] for i in mb_perm]
     return mbs
 
 
@@ -1405,7 +1455,7 @@ def collect_rollout_chunk(
     told_cpu = ~ready.unpaired.bool().cpu()
 
     # Per-unit Hold normalization scale (`AIOGym-Bench H5` aligned: every unit contributes equally)
-    use_hold_scale = reward_mode in ("hold_norm", "h5_score")
+    use_hold_scale = reward_mode in ("hold_norm", "h5_score", "h5_log")
     if use_hold_scale:
         if ready.hold_loss is not None:
             hold_l_cpu = ready.hold_loss.detach().float().cpu()
@@ -1627,7 +1677,7 @@ def collect_rollout_chunk(
         zon_margin = F.relu(
             0.5 - torch.minimum((cv_val - obs_raw["cv_lo"].float()) / cv_band, (obs_raw["cv_hi"].float() - cv_val) / cv_band)
         ).to(device) * obs_raw["cv_is_zone"].float().to(device) * cv_mk
-        max_err = torch.maximum(trk_err, 2.0 * zon_viol + zon_margin).amax(dim=-1)
+        max_err = torch.maximum(trk_err, 8.0 * zon_viol + 1.5 * zon_margin).amax(dim=-1)
         persist_cnt = torch.where(max_err >= float(persist_thresh), persist_cnt + 1, torch.zeros_like(persist_cnt))
         is_persist = (persist_cnt >= int(persist_steps)).float()
         sw = (1.0 + float(shock_w) * max_err.clamp(0.0, 8.0) / 4.0 + float(persist_w) * is_persist).clamp(0.1, 2.5)
@@ -1656,7 +1706,26 @@ def collect_rollout_chunk(
         # strictly worse than fighting through any hard surviving nonlinear episode (zero suicide hack).
         raw_loss = out.loss.float().to(device=device).nan_to_num(500.0, 500.0, 500.0)
         newly_failed = step_fail & was_valid
-        if reward_mode == "h5_score":
+        if reward_mode == "h5_log":
+            # Exact step-level AIOGym-Bench H5 derivative over s_raw >= -3.0 (raw_loss <= 4.0 * unit_scale),
+            # transitioning C^1-smoothly to -3.0 - log1p(-s_raw - 3.0) for severe blowups (s_raw < -3.0):
+            #   - Hold -> 0.0, Oracle -> +1.0 (zero Hold-collapse timidity)
+            #   - Full -1.0 linear slope up to 4x Hold (captures real shock spikes & zone violations)
+            #   - Strictly non-zero log gradient at 10x..100x blowups (unlike tanh which died at 4x!)
+            #   - Bounded GAE variance + strictly worse absorbing trip cliff (-12.0 / (1 - gamma)).
+            assert hold_ref_dev is not None
+            s_raw = (hold_ref_dev - raw_loss) / unit_scale_dev
+            r_surv = torch.where(
+                s_raw >= -3.0,
+                s_raw,
+                -3.0 - torch.log1p((-s_raw - 3.0).clamp_min(0.0)),
+            )
+            if absorbing_fail and float(gamma) > 0.0:
+                trip_extra = torch.full_like(raw_loss, 12.0 / max(1e-4, 1.0 - float(gamma)))
+            else:
+                trip_extra = torch.zeros_like(raw_loss)
+            r_t = r_surv - newly_failed.float() * (trip_extra + float(fail_penalty) / unit_scale_dev)
+        elif reward_mode == "h5_score":
             # Exact step-level AIOGym-Bench H5 0-100 score reward (divided by 100):
             #   Hold -> 0.0, Oracle -> +1.0, worse-than-Hold -> C^1 smooth -1.5 * tanh(-s_raw / 1.5).
             # Eliminates the 11:1 asymmetric Hold-collapse trap on 48x20 while preserving exact slope -1.0
