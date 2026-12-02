@@ -1285,9 +1285,9 @@ def test_frozen_scale_rejects_inverted_anchors_and_auto_horizon_covers_long_dela
 def test_fault_spec_freeze_at_is_strictly_causal():
     from hflash.core.types import FaultSpec
 
-    f_past = FaultSpec.single(batch_size=2, ncv=4, nmv=2, kind="stick", k0=0, dur=5, mv_idx=0)
-    f_now = FaultSpec.single(batch_size=2, ncv=4, nmv=2, kind="slew_degrade", k0=8, dur=10, mv_idx=1, param=0.25)
-    f_fut = FaultSpec.single(batch_size=2, ncv=4, nmv=2, kind="stick", k0=20, dur=10, mv_idx=0)
+    f_past = FaultSpec.from_single(batch_size=2, ncv=4, nmv=2, kind="stick", k0=0, dur=5, mv_idx=0)
+    f_now = FaultSpec.from_single(batch_size=2, ncv=4, nmv=2, kind="slew_degrade", k0=8, dur=10, mv_idx=1, param=0.25)
+    f_fut = FaultSpec.from_single(batch_size=2, ncv=4, nmv=2, kind="stick", k0=20, dur=10, mv_idx=0)
     comb = FaultSpec.combine([f_past, f_now, f_fut])
     fz = comb.freeze_at(10)
     assert not bool(fz.active[:, 0].any()), "expired fault must be dropped at freeze_at(10)"
@@ -1300,9 +1300,10 @@ def test_build_mech_stratified_and_oracle_dominance_audit():
     from hflash.plants.mech_builder import build_mech
 
     fams = ("qtank", "ph", "vdv", "excstr")
-    b = build_mech(4, seed=777, plants=fams, dims=(12, 5, 2, 2), device="cpu", stratified=True)
-    got = set(b.meta["plant_names"])
-    assert got == set(fams), f"Stratified build_mech missed families: expected {fams}, got {got}"
+    for n_draw in (4, 5):
+        b = build_mech(n_draw, seed=777, plants=fams, dims=(12, 5, 2, 2), device="cpu", stratified=True)
+        got = set(b.meta["plant_names"])
+        assert got == set(fams), f"Stratified build_mech(n={n_draw}) missed families: expected {fams}, got {got}"
 
     # Verify audit_suite_anchors catches any public baseline beating oracle_losses
     g_fail = audit_suite_anchors(

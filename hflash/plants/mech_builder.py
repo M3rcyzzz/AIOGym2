@@ -1294,11 +1294,13 @@ def build_mech(
     r = Rng(seed, device="cpu", dtype=F)
     rc, rf, ri, rp = r.fork(), r.fork(), r.fork(), r.fork()
     if stratified and weights is None:
+        rc.bind(n)
         n_fams = len(plant_objs)
         reps, rem = divmod(n, n_fams)
         parts_pid = [torch.arange(n_fams, dtype=torch.long).repeat(reps)] if reps > 0 else []
         if rem > 0:
-            perm = torch.argsort(rc.u(n_fams))[:rem]
+            r_rem = Rng(seed ^ 0x9E3779B9, device="cpu", dtype=F)
+            perm = torch.argsort(r_rem.u(n_fams))[:rem]
             parts_pid.append(perm.to(torch.long))
         pid = torch.sort(torch.cat(parts_pid)).values
     else:
