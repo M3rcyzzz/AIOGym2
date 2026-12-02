@@ -140,4 +140,5 @@ export function simScale(cfg: Seed["config"]) {
 
 /* a score table of the notes (same batch); `chart` draws it as bars, a row's `key` picks its controller colour */
 export type ScoreCurve = { title: string; title_zh?: string; note: string; note_zh?: string; unit?: string; ymin?: number; ymax?: number; x_label?: string; x_label_zh?: string; series: { key: string; name: string; name_zh?: string }[]; points: (number | null)[][]; refs?: { name: string; name_zh?: string; v: number }[] }
-export type ExamTable = { chart?: boolean; dots?: boolean; rowhead?: string; rowhead_zh?: string; title: string; title_zh?: string; note: string; note_zh?: string; cols: [string, string][]; rows: { key?: string; name: string; name_zh?: string; v: string[] }[] }
+export type ExamColMeta = { group?: boolean; sub?: string; sub_zh?: string }
+export type ExamTable = { chart?: boolean; dots?: boolean; compare?: boolean; xmin?: number; xmax?: number; col_meta?: ExamColMeta[]; rowhead?: string; rowhead_zh?: string; title: string; title_zh?: string; note: string; note_zh?: string; cols: [string, string][]; rows: { key?: string; name: string; name_zh?: string; short?: string; short_zh?: string; v: string[] }[] }
