@@ -105,6 +105,62 @@ def main() -> int:
         ref_path = refs_dir / f"{ref_name}_n{n_units}_w{args.n_windows}_s{args.steps}.refs.json"
         if ref_path.exists() and not args.force_refs:
             refs = json.loads(ref_path.read_text(encoding="utf-8"))
+            # Auto-refine any saved refs that still have inverted units (oracle > hold) or long dead time > 45
+            h_arr = np.asarray(refs["hold_losses"], dtype=np.float64)
+            o_arr = np.asarray(refs["oracle_losses"], dtype=np.float64)
+            bad_idx = np.flatnonzero(o_arr > h_arr - 1e-9).tolist()
+            if bad_idx or (not is_mech and "exact_linear_long" not in (refs.get("anchor_sources") or [])):
+                ref_batches = batches if ref_name == sname else build_suite_batches(ref_name, n_units=n_units, n_windows=args.n_windows, device=run_dev)
+                flagged_set = set(bad_idx)
+                if not is_mech:
+                    P0 = ref_batches[0].params(ref_batches[0].seg_at(0))
+                    if "dead" in P0:
+                        d_u = P0["dead"].amax(dim=(-2, -1)).cpu().numpy()
+                        flagged_set.update(np.flatnonzero(d_u > 45.0).tolist())
+                flagged = sorted(flagged_set)
+                if flagged:
+                    from hflash.bench.runner import PrivilegedRunner
+                    from hflash.control.dmc import effective_horizon
+                    from hflash.control.oracle import ExactLinearNow, OracleNMPC
+
+                    print(f"[{sname}] Targeted causal refinement on {len(flagged)}/{n_units} flagged units: {flagged}", flush=True)
+                    sub_b = [b.select_units(flagged) for b in ref_batches]
+                    sub_h = effective_horizon(sub_b[0], 140, seg=0, margin=40, max_horizon=200)
+                    pr = PrivilegedRunner()
+                    srcs = list(refs.get("anchor_sources") or [])
+                    cands = [
+                        ("exact_linear_long", ExactLinearNow(horizon=sub_h, move_suppression=4.0, zone_backoff=0.10, relinearize_every=10, auto_horizon=False)),
+                        ("exact_linear_heavy", ExactLinearNow(horizon=sub_h, move_suppression=15.0, zone_backoff=0.10, relinearize_every=8, auto_horizon=False)),
+                        ("oracle_nmpc_dense", OracleNMPC(horizon=24, iters=4, every=1, linear_horizon=min(sub_h, 100), zone_backoff=0.10, auto_horizon=False)),
+                    ]
+                    if is_mech:
+                        cands = [
+                            ("exact_linear_long", ExactLinearNow(horizon=80, move_suppression=6.0, zone_backoff=0.10, relinearize_every=12, auto_horizon=False)),
+                            ("oracle_nmpc_dense", OracleNMPC(horizon=16, iters=4, every=6, linear_horizon=60, zone_backoff=0.10, auto_horizon=False)),
+                        ]
+                    for cname, rctl in cands:
+                        rsub = pr.run(sub_b, rctl, steps=args.steps)
+                        sub_l = rsub.unit_losses.double().tolist()
+                        improved = 0
+                        for loc_i, orig_u in enumerate(flagged):
+                            if sub_l[loc_i] < o_arr[orig_u]:
+                                o_arr[orig_u] = sub_l[loc_i]
+                                improved += 1
+                        if improved and cname not in srcs:
+                            srcs.append(cname)
+                        print(f"  [{sname}] refine {cname}: improved {improved}/{len(flagged)} units", flush=True)
+                    refs["oracle_losses"] = [float(x) for x in o_arr.tolist()]
+                    refs["anchor_sources"] = srcs
+                    ag_new = audit_suite_anchors(
+                        refs["hold_losses"],
+                        refs["oracle_losses"],
+                        hold_failed=refs.get("hold_failed"),
+                        hold_tripped=refs.get("hold_tripped"),
+                    )
+                    refs["anchor_audit"] = {"passed": bool(ag_new.passed), "detail": ag_new.detail}
+                    tmp_p = ref_path.with_suffix(ref_path.suffix + ".tmp")
+                    tmp_p.write_text(dumps_strict(refs, indent=2), encoding="utf-8")
+                    tmp_p.replace(ref_path)
         else:
             ref_batches = batches if ref_name == sname else build_suite_batches(ref_name, n_units=n_units, n_windows=args.n_windows, device=run_dev)
             pack_path = packs_dir / f"{ref_name}_n{n_units}_w{args.n_windows}.npz"
