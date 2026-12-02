@@ -13,7 +13,14 @@ const SuiteReplay = React.lazy(() => import("@/replay/SuiteReplay"))
    one episode each of the fixed replay batch (aio.sim.replay, research_site_sim_replay), listed in the notes' `replays`. */
 
 // one colour per controller, by role, the same in every chart; text stays in ink colours
-const COLOUR: Record<string, string> = { net: "var(--chart-3)", dmc: "var(--chart-1)", steptest: "var(--chart-2)", pi: "var(--fx-black-2)" }
+const COLOUR: Record<string, string> = {
+  net: "var(--chart-3)",
+  dmc: "var(--chart-1)",
+  steptest: "var(--chart-2)",
+  opus: "var(--chart-2)",
+  haiku: "var(--fx-black-4)",
+  pi: "var(--fx-black-2)",
+}
 const num = (s: string) => { const v = Number(s); return Number.isFinite(v) ? v : null }
 
 function Bars({ t }: { t: ExamTable }) {
@@ -195,6 +202,7 @@ function Table({ t }: { t: ExamTable }) {
     <div className="rounded-[10px] border px-4 py-3">
       <h4 className="text-sm font-semibold">{pick(t, "title")}</h4>
       <p className="mt-0.5 mb-2 text-[13px] text-muted-foreground">{pick(t, "note")}</p>
+      <div className="overflow-x-auto">
       <table className="w-full text-sm">
         <thead><tr className="text-left text-[13px] text-muted-foreground">
           <th className="py-1.5 pr-2 font-medium">{t.rowhead ? pick(t, "rowhead") : tr("Controller", "控制器")}</th>
@@ -207,6 +215,7 @@ function Table({ t }: { t: ExamTable }) {
           </tr>
         ))}</tbody>
       </table>
+      </div>
     </div>
   )
 }
