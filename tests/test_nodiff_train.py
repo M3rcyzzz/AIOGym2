@@ -1501,6 +1501,91 @@ def test_stage15b_grad_accum_and_adamw_lr_mult(tmp_path):
     assert math.isfinite(last["loss_pg"]) and math.isfinite(last["grad_norm"]) and last["grad_norm"] > 0.0
 
 
+def test_stage16_stock_iz_and_k16_block_grpo(tmp_path):
+    """Stage 16: verify --stock-p / --iz-p inject integrating-zone loops into fault/shock families
+    and K=16 block exploration aligns cleanly with win_len=32/64 GRPO updates."""
+    from aio.nodiff_train import train
+
+    # 1. multi_fault_stress defaults to iz_eff=0.0; overriding stock_p=0.45, iz_p=0.50 produces integrating zone CVs
+    fac_def = NoDiffEnvFactory(
+        size_weights=((12, 5, 1.0),),
+        batch_by_size={(12, 5): 16},
+        mixture="multi_fault_stress",
+        mech_prob=0.0,
+        faults_prob=0.20,
+        teacher_mode=None,
+        base_seed=48000000,
+    )
+    fac_iz = NoDiffEnvFactory(
+        size_weights=((12, 5, 1.0),),
+        batch_by_size={(12, 5): 16},
+        mixture="multi_fault_stress",
+        mech_prob=0.0,
+        faults_prob=0.20,
+        stock_p=0.45,
+        iz_p=0.50,
+        teacher_mode=None,
+        base_seed=48000000,
+    )
+    b_def = fac_def.build_one(force_mech=False).batch
+    b_iz = fac_iz.build_one(force_mech=False).batch
+    iz_def = int(((b_def.c["integ"] > 0) & (b_def.c["zon"] > 0)).any(-1).sum().item())
+    iz_new = int(((b_iz.c["integ"] > 0) & (b_iz.c["zon"] > 0)).any(-1).sum().item())
+    assert iz_def == 0 and iz_new > 0
+
+    # 2. End-to-end K=16 block GRPO + --stock-p/--iz-p + --gamma 0.99 smoke test
+    out_dir = tmp_path / "stage16_k16"
+    last = train(
+        [
+            "--mode", "grpo",
+            "--grpo-group", "2",
+            "--noise-blocks", "16:1.0",
+            "--gamma", "0.99",
+            "--ref-ema", "0.9995",
+            "--ref-sync-blend", "0.04",
+            "--adamw-lr-mult", "0.35",
+            "--grad-accum", "2",
+            "--stock-p", "0.42",
+            "--iz-p", "0.50",
+            "--out", str(out_dir),
+            "--seq", "d64,l2,h4,m8,g2,q,u,f1,r2",
+            "--w", "16",
+            "--device", "cpu",
+            "--no-grad-ckpt",
+            "--mixture", "stage13_h5",
+            "--sizes", "12x5:1.0",
+            "--batch-12", "4",
+            "--mech-prob", "0.0",
+            "--unpaired", "0.25",
+            "--faults", "0.20",
+            "--prefetch-workers", "0",
+            "--rollout-steps", "64",
+            "--ahead", "16",
+            "--win-len", "32",
+            "--snap-stride", "16",
+            "--train-batch", "4",
+            "--ppo-epochs", "1",
+            "--reward-mode", "raw",
+            "--kl-coef", "0.012",
+            "--kl-told-only",
+            "--split-std",
+            "--dim-scale-std",
+            "--init-std", "0.075",
+            "--blind-init-std", "0.12",
+            "--smooth-act", "0.0",
+            "--dagger-aux", "0.0",
+            "--rows", "1",
+            "--save-every", "1",
+            "--eval-snap-every", "0",
+            "--seed", "48000010",
+        ]
+    )
+    assert last["iter"] == 1 and last["updates"] >= 1
+    assert abs(float(last["noise_block"]) - 16.0) < 1e-6
+    assert math.isfinite(last["loss_pg"]) and math.isfinite(last["grad_norm"]) and last["grad_norm"] > 0.0
+
+
+
 
 
 

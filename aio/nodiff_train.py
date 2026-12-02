@@ -805,6 +805,8 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--mech-fams-per-batch", type=int, default=2, help="Distinct MIT mech-dev families sampled per mech batch")
     ap.add_argument("--unpaired", type=float, default=0.22, help="Blind/unpaired episode share (never supervised by teacher)")
     ap.add_argument("--faults", type=float, default=0.10)
+    ap.add_argument("--stock-p", type=float, default=None, help="Optional integrating-level probability override across all synthetic families")
+    ap.add_argument("--iz-p", type=float, default=None, help="Optional integrating-zone-level probability override across all synthetic families")
     ap.add_argument("--stay-min", type=int, default=2, help="Min consecutive windows per plant (--stay 2..4)")
     ap.add_argument("--stay-max", type=int, default=4, help="Max consecutive windows per plant")
     ap.add_argument("--prefetch-workers", type=int, default=2, help="Background CPU batch/teacher producer threads")
@@ -1076,6 +1078,9 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
             mixture=a.mixture,
             mech_prob=a.mech_prob,
             unpaired=a.unpaired,
+            faults=a.faults,
+            stock_p=a.stock_p,
+            iz_p=a.iz_p,
             teacher=a.teacher,
             rollout_steps=a.rollout_steps,
             ahead=a.ahead,
@@ -1118,6 +1123,8 @@ def train(argv: Optional[list[str]] = None) -> dict[str, Any]:
         mech_fams_per_batch=a.mech_fams_per_batch,
         unpaired_prob=a.unpaired,
         faults_prob=a.faults,
+        stock_p=a.stock_p,
+        iz_p=a.iz_p,
         stay_min=a.stay_min,
         stay_max=a.stay_max,
         teacher_mode=a.teacher if need_teacher else None,
