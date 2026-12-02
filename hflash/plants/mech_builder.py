@@ -1226,7 +1226,7 @@ def _assemble_mech_batch(
         window=window_idx,
     )
 
-    return ProcessBatch(
+    batch = ProcessBatch(
         n=n,
         dims=dims,
         P=P_flat,
@@ -1258,6 +1258,30 @@ def _assemble_mech_batch(
             window=window_idx,
         ),
     )
+
+    # Guard off-equilibrium k=0 MV perturbations against unavoidable Hold startup trips
+    # (e.g. stiff FCCU pressure differential blowout on k=0 before any public controller can react).
+    if window_idx == 0 and bool((start["u"] - start["un"]).abs().amax().item() > 1e-9):
+        from hflash.core.step import reset as _sim_reset, step_pure as _sim_step_pure
+
+        u_nom = start["un"].clone()
+        u_cur = start["u"].clone()
+        du_orig = u_cur - u_nom
+        zero_a = torch.zeros(n, NMV, dtype=batch.dtype, device=dev)
+        guard_steps = 16
+        for shrink in (0.5, 0.25, 0.0):
+            batch.start["u"] = u_cur
+            st_chk = _sim_reset(batch, calm=True)
+            bad_ep = torch.zeros(n, dtype=torch.bool, device=dev)
+            for kk in range(guard_steps):
+                st_chk, out_chk = _sim_step_pure(batch, st_chk, zero_a, kk, guard_mode="adaptive", calm=True, unpermute=False)
+                bad_ep = bad_ep | out_chk.fail | out_chk.trip
+            if not bool(bad_ep.any()):
+                break
+            u_cur = torch.where(bad_ep[:, None], u_nom + shrink * du_orig, u_cur)
+        batch.start["u"] = u_cur
+
+    return batch
 
 
 def build_mech(

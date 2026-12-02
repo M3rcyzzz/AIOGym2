@@ -692,12 +692,19 @@ def compute_frozen_oracle_anchor(
         refs["simc_pi_losses"] = [float(x) for x in res_pi.unit_losses.double().tolist()]
 
     if include_hold:
+        from hflash.bench.audit import audit_suite_anchors
+
         res_hold = pub_runner.run(batches, Hold(), steps=n_steps)
-        refs["hold_losses"] = [float(x) for x in res_hold.unit_losses.double().tolist()]
+        hold_l = [float(x) for x in res_hold.unit_losses.double().tolist()]
+        hold_f = res_hold.failed.any(dim=0).cpu().tolist()
+        hold_t = res_hold.tripped.any(dim=0).cpu().tolist()
+        refs["hold_losses"] = hold_l
         refs["hold_safe_pct"] = float(res_hold.safe_pct)
         refs["hold_in_spec_pct"] = float(res_hold.in_spec_pct)
-        refs["hold_failed"] = res_hold.failed.any(dim=0).cpu().tolist()
-        refs["hold_tripped"] = res_hold.tripped.any(dim=0).cpu().tolist()
+        refs["hold_failed"] = hold_f
+        refs["hold_tripped"] = hold_t
+        ag = audit_suite_anchors(hold_l, refs["oracle_losses"], hold_failed=hold_f, hold_tripped=hold_t)
+        refs["anchor_audit"] = {"passed": bool(ag.passed), "detail": ag.detail}
 
     if save_path is not None:
         p = Path(save_path)

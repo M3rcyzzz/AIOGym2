@@ -1051,3 +1051,31 @@ def test_high_risk_plant_interlocks_zero_false_trip_and_runaway_trip(name, w_ext
             tripped = True
             break
     assert tripped, f"{name} interlock failed to trip under runaway push within {max_steps} steps"
+
+
+def test_expr_diff_deterministic_plant_fingerprint_across_hash_seeds():
+    """Compiled symbolic tables and SHA-1 plant_fingerprint must be invariant to PYTHONHASHSEED."""
+    code = (
+        "from hflash.plants.core_suite import CORE_PLANTS; "
+        "from hflash.plants.mech_builder import plant_fingerprint; "
+        "print(plant_fingerprint(CORE_PLANTS['bsm1']()))"
+    )
+    fps = []
+    for hseed in ("1", "42", "99991"):
+        env = dict(__import__("os").environ, PYTHONHASHSEED=hseed)
+        proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True, env=env)
+        fps.append(proc.stdout.strip())
+    assert len(set(fps)) == 1, f"Non-deterministic bsm1 plant_fingerprint across PYTHONHASHSEED: {fps}"
+
+
+def test_mech_u0_startup_perturbation_never_trips_hold():
+    """Off-equilibrium k=0 MV perturbations in build_mech must never cause unavoidable Hold startup trips."""
+    from hflash.plants.mech_builder import build_mech
+
+    batch = build_mech(4, seed=505_001, plants=("fccu",), dims=(12, 5, 2, 2), device="cpu")
+    st = reset(batch, calm=True)
+    zero_a = torch.zeros(batch.n, batch.nmv, dtype=batch.dtype)
+    for k in range(16):
+        st, out = step(batch, st, zero_a, k, guard_mode="adaptive", calm=True, unpermute=True)
+        assert not bool(out.trip.any()), f"Hold tripped on fccu at startup step k={k}"
+        assert not bool(out.fail.any()), f"Hold failed on fccu at startup step k={k}"
