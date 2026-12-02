@@ -828,8 +828,9 @@ def evaluate_h5_canary(
     *,
     suites: tuple[tuple[str, int, str], ...] = (
         ("synth-12x5", 64, "synth-12x5_n64_s360.refs.json"),
+        ("shift-12x5", 32, "shift-12x5_n32_s360.refs.json"),
         ("fault-12x5", 32, "fault-12x5_n32_s360.refs.json"),
-        ("unpaired-12x5", 64, "unpaired-12x5_n64_s360.refs.json"),
+        ("unpaired-12x5", 64, "synth-12x5_n64_s360.refs.json"),
         ("mech-heldout", 14, "mech-heldout_n14_s360.refs.json"),
     ),
     cached_batches: Optional[dict[str, Any]] = None,
@@ -900,6 +901,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--n-cf-steps", type=int, default=12)
     ap.add_argument("--cf-weight", type=float, default=1.5)
     ap.add_argument("--sysid-coef", type=float, default=0.5)
+    ap.add_argument("--bc-init", type=float, default=0.25)
     ap.add_argument("--warmup-iters", type=int, default=35)
     ap.add_argument("--q-steps", type=int, default=6)
     ap.add_argument("--pi-steps", type=int, default=2)
@@ -983,13 +985,13 @@ def main(argv: Optional[list[str]] = None) -> int:
             in_warmup = it <= args.warmup_iters
             if in_warmup:
                 u = float(torch.rand(1, generator=rng).item())
-                if u < 0.45 and not ready.is_mech:
+                if u < 0.45 and not ready.is_mech and args.bc_init > 0.0:
                     mode = "teacher_noisy"
                 elif u < 0.75:
                     mode = "prbs"
                 else:
                     mode = "policy"
-                bc_coef = 0.25 * (1.0 - float(it - 1) / float(max(1, args.warmup_iters)))
+                bc_coef = float(args.bc_init) * (1.0 - float(it - 1) / float(max(1, args.warmup_iters)))
                 use_q_grad = it > max(12, args.warmup_iters // 2)
             else:
                 u = float(torch.rand(1, generator=rng).item())
