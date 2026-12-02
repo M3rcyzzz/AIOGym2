@@ -27,10 +27,16 @@ def _extval_dir() -> Path:
 
 
 def ensure_java_home() -> None:
-    if not os.environ.get("JAVA_HOME"):
-        cand = _extval_dir() / "jdk" / "jdk-21.0.13.1+2-jre" / "Contents" / "Home"
-        if cand.is_dir():
-            os.environ["JAVA_HOME"] = str(cand)
+    if os.environ.get("JAVA_HOME"):
+        return
+    jdk_root = _extval_dir() / "jdk"
+    if not jdk_root.is_dir():
+        return
+    # Support both macOS (Contents/Home/bin/java) and Linux (jdk-21.../bin/java)
+    for java_bin in sorted(jdk_root.rglob("bin/java")):
+        if java_bin.is_file():
+            os.environ["JAVA_HOME"] = str(java_bin.parent.parent)
+            return
 
 
 def plant_provenance() -> dict[str, Any]:
@@ -142,11 +148,16 @@ def _build_neqsim_flowsheet():
 class NeqSimOilGasEnv(ExternalEnv):
     """Two-stage HP/LP oil-gas separation dynamic environment backed by NeqSim 3.30.0."""
 
+    disturbance_dim: int = 3
+
     def __init__(self, dt: float = 5.0, substeps: int = 2):
         self.dt = float(dt)
         self.substeps = int(substeps)
         self.ps = None
         self.u: dict[str, Any] = {}
+        self._choke_pct: float = 50.0
+        self._feed_p_bara: float = 65.0
+        self._feed_t_c: float = 55.0
         # Initialize once to read exact steady-state Q_ss_kw
         ps, units = _build_neqsim_flowsheet()
         self.ps, self.u = ps, units
@@ -193,15 +204,42 @@ class NeqSimOilGasEnv(ExternalEnv):
 
     def reset(self) -> np.ndarray:
         self.ps, self.u = _build_neqsim_flowsheet()
+        self._choke_pct = 50.0
+        self._feed_p_bara = 65.0
+        self._feed_t_c = 55.0
         return self._read_y()
+
+    def current_disturbance(self) -> np.ndarray:
+        """Normalized causal external disturbance vector [choke, feed_P, feed_T] (privileged oracle only)."""
+        return np.array(
+            [
+                (self._choke_pct - 50.0) / 10.0,
+                (self._feed_p_bara - 65.0) / 5.0,
+                (self._feed_t_c - 55.0) / 5.0,
+            ],
+            dtype=np.float64,
+        )
+
+    def apply_disturbance_step(self, idx: int, step_val: float = 1.0) -> None:
+        if idx == 0:
+            self.set_wellhead(choke_pct=50.0 + 10.0 * float(step_val))
+        elif idx == 1:
+            self.set_wellhead(p_bara=65.0 + 5.0 * float(step_val))
+        elif idx == 2:
+            self.set_wellhead(t_c=55.0 + 5.0 * float(step_val))
+        else:
+            raise IndexError(f"NeqSim disturbance idx={idx} out of range (0..2)")
 
     def set_wellhead(self, *, choke_pct: float | None = None, p_bara: float | None = None, t_c: float | None = None):
         if choke_pct is not None:
-            self.u["inlet_v"].setPercentValveOpening(float(choke_pct))
+            self._choke_pct = float(choke_pct)
+            self.u["inlet_v"].setPercentValveOpening(self._choke_pct)
         if p_bara is not None:
-            self.u["feed"].setPressure(float(p_bara), "bara")
+            self._feed_p_bara = float(p_bara)
+            self.u["feed"].setPressure(self._feed_p_bara, "bara")
         if t_c is not None:
-            self.u["feed"].setTemperature(float(t_c), "C")
+            self._feed_t_c = float(t_c)
+            self.u["feed"].setTemperature(self._feed_t_c, "C")
 
     def step(self, u: np.ndarray) -> tuple[np.ndarray, bool, str]:
         try:

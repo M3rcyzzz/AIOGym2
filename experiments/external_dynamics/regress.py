@@ -4,7 +4,7 @@ Guarantees:
   1. Strict zero-training-leakage isolation (verified by `tests/test_external_dynamics_isolation.py`).
   2. Subprocess runtime isolation: NeqSim (JVM) and DWSIM (CoreCLR) NEVER share a process.
   3. Built-in 5-gate referee physics & determinism audit on every run.
-  4. Tamper-evident SHA-256 manifest fingerprinting for frozen reference anchors (`Hold`, `SIMC-PI`, `StaticMPC`).
+  4. Tamper-evident SHA-256 manifest fingerprinting for frozen AIOGym-Bench H5 anchors (`Hold=0`, `StaticMPC`, `Causal Oracle MPC=100`).
   5. Hard regression gates: 100% safety (zero trips/crashes), strictly better than Hold, and optional
      non-regression check against a saved baseline report (`--compare`).
 
@@ -136,7 +136,7 @@ def evaluate_gates(
                 prev_plant = compare_blob.get("plants", {}).get(pkey, {})
                 prev_sum = prev_plant.get("summary", {})
                 # Compare against explicit compare_label, same label, 'aio1', or first non-anchor model label
-                non_ref = [k for k in prev_sum if k not in ("hold", "static_mpc") and not k.endswith("_blind")]
+                non_ref = [k for k in prev_sum if k not in ("hold", "static_mpc", "oracle") and not k.endswith("_blind")]
                 if compare_label and compare_label in prev_sum:
                     prev_label = compare_label
                 elif label in prev_sum:
@@ -210,20 +210,21 @@ def format_report_markdown(report: dict[str, Any]) -> str:
     lines.append("")
 
     display_names = {
-        "hold": "不动 (0分锚点)",
-        "static_mpc": "静态模型MPC (DMC)",
+        "hold": "不动 (0 分锚点)",
+        "static_mpc": "静态模型MPC",
+        "oracle": "oracle MPC (100 分锚点)",
     }
 
     for pkey, pdata in report["plants"].items():
         lines.append(f"## {pdata['plant_name']} (`{pkey}`, manifest `{pdata['manifest_sha256'][:12]}`)")
-        lines.append("| 控制器 | 平均 H5 Loss | 较不动降幅 | 相对静态MPC | 达标率 | 越限率 | 安全率 | 反向率 |")
+        lines.append("| 控制器 | H5 0–100 分 | 平均 H5 Loss | 较不动降幅 | 达标率 | 越限率 | 安全率 | 反向率 |")
         lines.append("|---|---:|---:|---:|---:|---:|---:|---:|")
         for cname, s in pdata["summary"].items():
             dname = display_names.get(cname, f"模型 ({cname})")
-            vs_mpc = f"{s['recovery_vs_static_mpc_pct']:.1f}%" if s["recovery_vs_static_mpc_pct"] is not None else "—"
+            h5_s = f"{s['aiogym_score']:.1f}" if s.get("aiogym_score") is not None else "—"
             lines.append(
-                f"| {dname} | {s['mean_loss']:.3f} | {s['loss_reduction_vs_hold_pct']:.1f}% | "
-                f"{vs_mpc} | {s['in_spec_pct']:.1f}% | {s['zone_viol_pct']:.1f}% | "
+                f"| {dname} | {h5_s} | {s['mean_loss']:.3f} | {s['loss_reduction_vs_hold_pct']:.1f}% | "
+                f"{s['in_spec_pct']:.1f}% | {s['zone_viol_pct']:.1f}% | "
                 f"{s['safe_pct']:.1f}% | {s['reversal_pct']:.1f}% |"
             )
         lines.append("")
@@ -249,7 +250,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--plants", default="neqsim,dwsim", help="Comma-separated plants: neqsim,dwsim")
     ap.add_argument("--ckpt", action="append", default=[], help="Model checkpoint (.pt) to evaluate (repeatable)")
     ap.add_argument("--label", action="append", default=[], help="Display label(s) matching --ckpt")
-    ap.add_argument("--device", default="mps", choices=("mps", "cpu"))
+    ap.add_argument("--device", default="cpu", choices=("cuda", "mps", "cpu"))
     ap.add_argument("--include-blind", action="store_true", help="Also evaluate unpaired/blind mode per checkpoint")
     ap.add_argument("--anchors", type=Path, default=DEFAULT_ANCHORS, help="Frozen reference anchor cache JSON")
     ap.add_argument("--refresh-anchors", action="store_true", help="Recompute and overwrite frozen anchors JSON")
@@ -293,7 +294,7 @@ def main(argv: list[str] | None = None) -> int:
     # Save/update frozen anchors JSON if requested or if anchors file doesn't exist yet
     if args.anchors is not None and (args.refresh_anchors or not args.anchors.is_file()):
         existing = json.loads(args.anchors.read_text(encoding="utf-8")) if args.anchors.is_file() else {"plants": {}}
-        existing.setdefault("schema_version", 1)
+        existing["schema_version"] = 2
         existing["updated_utc"] = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         existing["git"] = _git_provenance()
         for pkey, pdata in plants_payload.items():
@@ -310,9 +311,10 @@ def main(argv: list[str] | None = None) -> int:
                 "manifest": pdata["manifest"],
                 "step_test_diag": pdata["step_test_diag"],
                 "audit": pdata["audit"],
+                "oracle_meta": pdata.get("oracle_meta", {}),
                 "reference_episodes": ref_eps,
                 "reference_summary": {
-                    k: pdata["summary"][k] for k in ("hold", "static_mpc") if k in pdata["summary"]
+                    k: pdata["summary"][k] for k in ("hold", "static_mpc", "oracle") if k in pdata["summary"]
                 },
             }
         args.anchors.parent.mkdir(parents=True, exist_ok=True)

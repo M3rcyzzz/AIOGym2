@@ -148,14 +148,19 @@ def _get_or_init_shared_cstr(dt_s: float = 3.0, warmup_steps: int = 260, q0_kw: 
 class DwsimCstrEnv(ExternalEnv):
     """Pressurized catalytic methanol-carbonylation CSTR backed by DWSIM 10.3.0."""
 
+    disturbance_dim: int = 3
+
     def __init__(self, dt: float = 3.0, warmup_steps: int = 260, q0_kw: float = 4000.0):
         self.dt = float(dt)
         self._st = _get_or_init_shared_cstr(dt_s=self.dt, warmup_steps=warmup_steps, q0_kw=q0_kw)
         self._started = False
+        self._feed_p_delta_bar: float = 0.0
+        self._feed_t_delta_c: float = 0.0
+        self._prod_p_delta_bar: float = 0.0
         y0 = self.reset()
         self.config = PlantConfig(
             name="DWSIM10_Catalytic_CSTR_5x3",
-            simulator="DWSIM 10.3.0 (Native .NET 10 arm64, Pressure-Flow CSTR)",
+            simulator="DWSIM 10.3.0 (Native .NET 10, Pressure-Flow CSTR)",
             dt=self.dt,
             cv_names=("Throughput_W", "Reactor_P", "Reactor_T", "Level_L", "AceticAcid_xAc"),
             cv_units=("kg/s", "bar", "C", "cm", "mol%"),
@@ -209,8 +214,32 @@ class DwsimCstrEnv(ExternalEnv):
         objs["Feed"].SetTemperature(self._st["feed_t0"])
         objs["Feed"].SetPressure(self._st["feed_p0"])
         objs["products"].SetPressure(self._st["prod_p0"])
+        self._feed_p_delta_bar = 0.0
+        self._feed_t_delta_c = 0.0
+        self._prod_p_delta_bar = 0.0
         self._started = False
         return self._read_y()
+
+    def current_disturbance(self) -> np.ndarray:
+        """Normalized causal external disturbance vector [feed_P, feed_T, prod_P] (privileged oracle only)."""
+        return np.array(
+            [
+                self._feed_p_delta_bar / 2.0,
+                self._feed_t_delta_c / 5.0,
+                self._prod_p_delta_bar / 2.0,
+            ],
+            dtype=np.float64,
+        )
+
+    def apply_disturbance_step(self, idx: int, step_val: float = 1.0) -> None:
+        if idx == 0:
+            self.set_disturbances(feed_p_delta_bar=2.0 * float(step_val))
+        elif idx == 1:
+            self.set_disturbances(feed_t_delta_c=5.0 * float(step_val))
+        elif idx == 2:
+            self.set_disturbances(prod_p_delta_bar=2.0 * float(step_val))
+        else:
+            raise IndexError(f"DWSIM disturbance idx={idx} out of range (0..2)")
 
     def set_disturbances(
         self,
@@ -221,11 +250,14 @@ class DwsimCstrEnv(ExternalEnv):
     ) -> None:
         objs = self._st["objs"]
         if feed_t_delta_c is not None:
-            objs["Feed"].SetTemperature(self._st["feed_t0"] + float(feed_t_delta_c))
+            self._feed_t_delta_c = float(feed_t_delta_c)
+            objs["Feed"].SetTemperature(self._st["feed_t0"] + self._feed_t_delta_c)
         if feed_p_delta_bar is not None:
-            objs["Feed"].SetPressure(self._st["feed_p0"] + float(feed_p_delta_bar) * 1e5)
+            self._feed_p_delta_bar = float(feed_p_delta_bar)
+            objs["Feed"].SetPressure(self._st["feed_p0"] + self._feed_p_delta_bar * 1e5)
         if prod_p_delta_bar is not None:
-            objs["products"].SetPressure(self._st["prod_p0"] + float(prod_p_delta_bar) * 1e5)
+            self._prod_p_delta_bar = float(prod_p_delta_bar)
+            objs["products"].SetPressure(self._st["prod_p0"] + self._prod_p_delta_bar * 1e5)
 
     def step(self, u: np.ndarray) -> tuple[np.ndarray, bool, str]:
         try:

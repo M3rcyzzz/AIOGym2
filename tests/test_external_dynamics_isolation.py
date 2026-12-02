@@ -21,8 +21,10 @@ import pytest
 from experiments.external_dynamics.harness import (
     EpisodeSpec,
     ExternalEnv,
+    HflashBaselineWrapper,
     PlantConfig,
     audit_external_env,
+    compute_external_oracle_anchor,
     identify_nominal_model_from_step_tests,
     manifest_sha256,
     plant_manifest,
@@ -31,6 +33,7 @@ from experiments.external_dynamics.harness import (
     summarize_benchmark,
 )
 from experiments.external_dynamics.regress import evaluate_gates
+from hflash.control.baselines import Hold, StaticMPC
 from hflash.core.types import L_FAIL
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -251,3 +254,50 @@ def test_evaluate_gates_enforces_safety_and_non_regression():
     failed = {g["gate"] for g in verdict["gates"] if not g["passed"]}
     assert "neqsim:aio1:safety_100pct" in failed
     assert "neqsim:aio1:non_regression" in failed
+
+
+def test_external_oracle_anchor_and_h5_0_100_scale():
+    """Verify causal ExternalOracleMPC (100-pt) + Hold (0-pt) + StaticMPC <= 100 on FrozenScale."""
+    class _ToyDistEnv(_ToyExternalEnv):
+        disturbance_dim: int = 1
+
+        def current_disturbance(self) -> np.ndarray:
+            return np.array([self.dist[0]], dtype=np.float64)
+
+        def apply_disturbance_step(self, idx: int, step_val: float = 1.0) -> None:
+            assert idx == 0
+            self.dist = np.array([float(step_val), -0.5 * float(step_val)], dtype=np.float64)
+
+    make_env = lambda: _ToyDistEnv()
+    nom, _ = identify_nominal_model_from_step_tests(make_env, horizon=20)
+    eps = [
+        EpisodeSpec(
+            "ep_dist",
+            40,
+            5,
+            301,
+            lambda k, y0: y0.copy(),
+            lambda k, e: e.apply_disturbance_step(0, 1.5) if k == 8 else None,
+            "step disturbance",
+        ),
+        EpisodeSpec(
+            "ep_sp",
+            40,
+            5,
+            302,
+            lambda k, y0: y0 + (np.array([1.2, -1.0]) if k >= 8 else 0.0),
+            lambda k, e: None,
+            "setpoint step",
+        ),
+    ]
+    hold_eps = [run_episode(make_env, HflashBaselineWrapper(Hold()), ep) for ep in eps]
+    mpc_eps = [run_episode(make_env, HflashBaselineWrapper(StaticMPC(nom, horizon=20, move_suppression=1.0, use_dv_ff=False)), ep) for ep in eps]
+    oracle_eps, ometa = compute_external_oracle_anchor(make_env, nom, eps, static_mpc_eps=mpc_eps, hold_eps=hold_eps, horizon=20)
+    assert ometa["anchor_audit"]["passed"] is True
+
+    summ = summarize_benchmark({"hold": hold_eps, "static_mpc": mpc_eps, "oracle": oracle_eps})
+    assert "recovery_vs_static_mpc_pct" not in summ["static_mpc"]
+    assert summ["hold"]["aiogym_score"] == pytest.approx(0.0, abs=1e-6)
+    assert summ["oracle"]["aiogym_score"] == pytest.approx(100.0, abs=1e-6)
+    assert 0.0 < summ["static_mpc"]["aiogym_score"] < 100.0 + 1e-6
+    assert summ["oracle"]["mean_loss"] < summ["static_mpc"]["mean_loss"]
