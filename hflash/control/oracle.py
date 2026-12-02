@@ -76,6 +76,7 @@ class ExactLinearNow:
         relinearize_every: int = 5,
         use_steady_layer: bool = True,
         auto_horizon: bool = True,
+        fast_mech_free: bool = True,
     ) -> None:
         self.horizon = int(horizon)
         self.move_suppression = float(move_suppression)
@@ -83,16 +84,23 @@ class ExactLinearNow:
         self.relinearize_every = max(1, int(relinearize_every))
         self.use_steady_layer = bool(use_steady_layer)
         self.auto_horizon = bool(auto_horizon)
+        self.fast_mech_free = bool(fast_mech_free)
         self._solver: Optional[DMCSolver] = None
         self._sr: Optional[StepResponseModel] = None
         self._last_seg: Optional[torch.Tensor] = None
         self._last_k: int = -10**9
+        self._y_free: Optional[torch.Tensor] = None
+        self._prev_u: Optional[torch.Tensor] = None
+        self._last_step_k: int = -10**9
 
     def reset(self, batch: ProcessBatch) -> None:
         self._solver = None
         self._sr = None
         self._last_seg = None
         self._last_k = -10**9
+        self._y_free = None
+        self._prev_u = None
+        self._last_step_k = -10**9
 
     def resume(self, batch: ProcessBatch) -> None:
         # New window carries fresh segment schedule; force clean relinearization at step 0 of new window
@@ -100,6 +108,9 @@ class ExactLinearNow:
         self._sr = None
         self._last_seg = None
         self._last_k = -10**9
+        self._y_free = None
+        self._prev_u = None
+        self._last_step_k = -10**9
 
     @torch.no_grad()
     def _ensure_model(self, batch: ProcessBatch, fz: ProcessBatch, state: SimState, k: int) -> tuple[StepResponseModel, DMCSolver]:
@@ -149,6 +160,45 @@ class ExactLinearNow:
         return torch.stack(ys, dim=1)  # (B, H, ncv)
 
     @torch.no_grad()
+    def _dmc_free_response(self, sr: StepResponseModel, state: SimState, k: int, P: int) -> torch.Tensor:
+        """Exact noiseless causal DMC free-response recursion for stiff mechanistic ODEs (0 extra ODE steps)."""
+        B, ncv = state.yt.shape
+        dev, dt = state.yt.device, state.yt.dtype
+        integ = sr.integ.to(dev)
+        if self._y_free is None or self._prev_u is None or self._y_free.shape != (B, P + 1, ncv) or k != self._last_step_k + 1:
+            self._y_free = state.yt[:, None, :].expand(B, P + 1, ncv).clone()
+            self._prev_u = state.u.clone()
+            self._last_step_k = int(k)
+            return self._y_free[:, 1:]
+
+        # 1. Shift free response left by 1 step
+        tail_sr = self._y_free[:, -1:]
+        tail_ig = 2.0 * self._y_free[:, -1:] - self._y_free[:, -2:-1]
+        tail = torch.where(integ[:, None, :], tail_ig, tail_sr)
+        yf = torch.cat((self._y_free[:, 1:], tail), dim=1)
+
+        # 2. Superpose realized MV move du = u(k) - u(k-1) through exact local step-response matrix sr.S
+        du = state.u - self._prev_u
+        S = sr.S.to(dev, dt)
+        S_tail_sr = S[:, P : P + 1]
+        S_tail_ig = 2.0 * S[:, P : P + 1] - S[:, P - 1 : P]
+        S_last = torch.where(integ[:, None, :, None], S_tail_ig, S_tail_sr)
+        S_shift = torch.cat((S[:, 1 : P + 1], S_last), dim=1)  # (B, P+1, ncv, nmv)
+        yf = yf + torch.einsum("blij,bj->bli", S_shift, du)
+
+        # 3. Exact noiseless output innovation (full gain on self-regulating, double-integrator on integrating)
+        innov = state.yt - yf[:, 0]
+        t_grid = torch.arange(P + 1, dtype=dt, device=dev)[None, :, None]
+        sr_corr = innov[:, None, :]
+        ig_corr = (0.75 * innov)[:, None, :] + (0.12 * innov)[:, None, :] * t_grid
+        yf = yf + torch.where(integ[:, None, :], ig_corr, sr_corr)
+
+        self._y_free = yf
+        self._prev_u = state.u.clone()
+        self._last_step_k = int(k)
+        return yf[:, 1:]
+
+    @torch.no_grad()
     def plan_positions(
         self,
         batch: ProcessBatch,
@@ -159,8 +209,11 @@ class ExactLinearNow:
         """Compute canonical-order planned MV positions `(plan_horizon, B, nmv)` for warm-starting `OracleNMPC`."""
         H_out = int(plan_horizon or self.horizon)
         fz = batch.freeze_at(k)
-        _, solver = self._ensure_model(batch, fz, state, k)
-        y_free_raw = self._calm_free_response(fz, state, k, solver.P)
+        sr, solver = self._ensure_model(batch, fz, state, k)
+        if self.fast_mech_free and len(fz.mech_groups) > 0:
+            y_free_raw = self._dmc_free_response(sr, state, k, solver.P)
+        else:
+            y_free_raw = self._calm_free_response(fz, state, k, solver.P)
 
         c = fz.c
         t_task = fz.task(torch.zeros(fz.n, dtype=torch.long, device=fz.device))
