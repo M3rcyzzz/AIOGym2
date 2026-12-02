@@ -112,8 +112,8 @@ def test_per_cv_cost_matches_step_loss_and_end_to_end_blackbox_step():
     # Run full black-box rollout + CRN-CF critic step + dense dQ/da actor step on BOTH synth AND mech-dev!
     factory = NoDiffEnvFactory(
         mixture="stage13_h5",
-        sizes={(12, 5): 1.0},
-        batch_sizes={(12, 5): 4},
+        size_weights=((12, 5, 1.0),),
+        batch_by_size={(12, 5): 4},
         mech_prob=0.0,
         mech_batch=2,
         unpaired_prob=0.5,
@@ -124,7 +124,7 @@ def test_per_cv_cost_matches_step_loss_and_end_to_end_blackbox_step():
         precompute_baselines=True,
         precompute_teacher_baseline=False,
         baseline_steps=24,
-        seed=12345,
+        base_seed=12345,
     )
     opt_q = torch.optim.AdamW(critic.parameters(), lr=1e-3)
     opt_pi = torch.optim.AdamW(list(policy.parameters()) + list(sysid.parameters()), lr=1e-3)
@@ -167,8 +167,8 @@ def test_public_runner_deployment_zero_leakage():
     assert _contains_forbidden_ref(ctl) is None
 
     b = hflash.build(2, seed=10_000_123, dims="12x5", family="standard_v2", device="cpu")
-    res_p = PublicRunner().run([b], ctl, steps=20, unpaired=False)
-    res_u = PublicRunner().run([b], ctl, steps=20, unpaired=True)
+    res_p = PublicRunner(unpaired=False).run([b], ctl, steps=20)
+    res_u = PublicRunner(unpaired=True).run([b], ctl, steps=20)
     assert torch.isfinite(res_p.unit_losses).all()
     assert torch.isfinite(res_u.unit_losses).all()
     assert _contains_forbidden_ref(ctl) is None

@@ -836,7 +836,6 @@ def evaluate_h5_canary(
     """Run exact frozen official H5 0-100 evaluation on GPU (identical refs to public leaderboard!)."""
     policy.eval()
     results: dict[str, dict[str, float]] = {}
-    runner = PublicRunner()
     for name, n_units, ref_file in suites:
         rpath = refs_dir / ref_file
         if not rpath.exists():
@@ -850,14 +849,14 @@ def evaluate_h5_canary(
             if cached_batches is not None:
                 cached_batches[name] = batches
         ctl = DenseAPCController(policy, device=device, amp=True)
-        res = runner.run(batches, ctl, steps=360, unpaired=(name == "unpaired-12x5"))
+        res = PublicRunner(unpaired=(name == "unpaired-12x5")).run(batches, ctl, steps=360)
         ul = res.unit_losses.detach().cpu().numpy()
         mean_sc, unit_sc, _ = per_unit_recovery(ul, refs["hold_losses"], refs["oracle_losses"], tau_floor=scale.tau_floor)
         results[name] = {
             "h5": round(float(mean_sc), 2),
             "med": round(float(np.median(unit_sc)), 2),
             "loss": round(float(ul.mean()), 2),
-            "safe": round(float(100.0 * (1.0 - res.fail_rate)), 1),
+            "safe": round(float(res.safe_pct), 1),
         }
         # Extra K_eff quartile breakdown on synth-12x5!
         if name == "synth-12x5":
@@ -943,8 +942,8 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     factory = NoDiffEnvFactory(
         mixture="stage13_h5",
-        sizes={(12, 5): 1.0},
-        batch_sizes={(12, 5): args.batch_12},
+        size_weights=((12, 5, 1.0),),
+        batch_by_size={(12, 5): args.batch_12},
         mech_prob=args.mech_prob,
         mech_batch=args.mech_batch,
         mech_fams_per_batch=2,
@@ -958,7 +957,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         precompute_baselines=True,
         precompute_teacher_baseline=False,
         baseline_steps=256,
-        seed=args.seed,
+        base_seed=args.seed,
     )
     prefetch = AsyncBatchPrefetcher(factory, num_workers=args.prefetch_workers, queue_size=4)
     replay: deque[dict[str, Any]] = deque(maxlen=args.replay_cap)
