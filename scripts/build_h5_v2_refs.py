@@ -108,7 +108,7 @@ def main() -> int:
             # Auto-refine any saved refs that still have inverted units (oracle > hold) or long dead time > 45
             h_arr = np.asarray(refs["hold_losses"], dtype=np.float64)
             o_arr = np.asarray(refs["oracle_losses"], dtype=np.float64)
-            bad_idx = np.flatnonzero(o_arr > h_arr - 1e-9).tolist()
+            bad_idx = np.flatnonzero(o_arr > h_arr + 1e-9).tolist()
             if bad_idx or (not is_mech and "exact_linear_long" not in (refs.get("anchor_sources") or [])):
                 ref_batches = batches if ref_name == sname else build_suite_batches(ref_name, n_units=n_units, n_windows=args.n_windows, device=run_dev)
                 flagged_set = set(bad_idx)

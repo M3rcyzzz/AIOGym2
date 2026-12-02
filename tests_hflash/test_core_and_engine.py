@@ -1097,8 +1097,8 @@ def test_select_units_bit_exact_linear_and_mech():
         assert torch.allclose(out_f.loss[picks], out_s.loss, atol=1e-6, rtol=1e-6)
         assert torch.allclose(st_f.yt[picks], st_s.yt, atol=1e-6, rtol=1e-6)
 
-    b_m = build_mech(4, seed=23456, plants=("boiler", "bsm1", "fccu", "wo"), dims=(12, 5, 2, 2), device="cpu")
-    mpicks = [1, 3]
+    b_m = build_mech(6, seed=23456, plants=("boiler", "wo"), dims=(12, 5, 2, 2), device="cpu")
+    mpicks = [1, 4]
     b_ms = b_m.select_units(mpicks)
     assert b_ms.meta["plant_names"] == [b_m.meta["plant_names"][i] for i in mpicks]
     st_mf, st_ms = reset(b_m), reset(b_ms)

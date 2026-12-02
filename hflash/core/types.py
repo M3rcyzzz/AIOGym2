@@ -555,7 +555,7 @@ class ProcessBatch:
                 MechGroupRuntime(
                     idx=new_t,
                     ar=torch.arange(len(sel_local), dtype=torch.long, device=self.device),
-                    m=g.m,
+                    m=g.m.sub(loc_t),
                     din=g.din[loc_t].clone(),
                     chan=g.chan[loc_t].clone(),
                     wbase=g.wbase[loc_t].clone(),
