@@ -71,7 +71,7 @@ export function App() {
               <span className="hidden text-[13px] font-medium text-muted-foreground sm:inline">Studio</span>
             </div>
             <span className="num hidden rounded-[3px] border bg-surface px-1.5 py-0.5 text-[11px] text-muted-foreground lg:inline">
-              H5 · no_grad
+              AIOGym Bench · no_grad
             </span>
           </div>
 

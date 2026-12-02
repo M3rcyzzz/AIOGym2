@@ -72,7 +72,7 @@ for k in range(32):
    - **生成场景（9 类）**：面向真实工业难点的程序化多变量场景生成器（`hflash.plants.prior`）。
 2. **评测**（20 族机理场景 + 冻结综合赛道）：
    - **未见机理场景（20 族）**：训练全程严格隔离（`hflash.list_plants(split="eval")`；含 14 族 MIT 许可装置与 6 族第三方署名装置，传 `include_contrib=False` 可仅保留 MIT 许可范围）。
-   - **冻结评测赛道**：多规模多变量、永久工况漂移、并发多故障、隐藏配对盲控与双速率串级（`AIOGym-Bench H5`）。
+   - **冻结评测赛道**：多规模多变量、永久工况漂移、并发多故障、隐藏配对盲控与双速率串级（`AIOGym Bench`）。
 
 ### 1. 训练 · 生成场景（9 类）与配比预设
 
@@ -183,7 +183,7 @@ python -m hflash.studio --host 0.0.0.0 --port 7860 --no-browser
 
 三大工作区（支持中英切换、物理/`±σ` 单位切换与 `⌘K` 快速跳转）：
 1. **Control Room（控制室）**：左中右闭环布局——左侧按**训练（18 机理场景 / 9 生成场景）· 评测（20 机理场景）**筛选；中部实时 ISA-101 流程画面（含 `FCCU`/`QTank`/`PH`/`DCChiller`/`PEMElectrolyzer`/`ExCSTR`/精馏塔专属动态 P&ID 与全装置通用信号拓扑流）、耦合增益矩阵 `K`、`PhysicsState` 特权 X-Ray 透视（24 拍纯滞后传输管道热力图与真值残差）及联动趋势图；右侧实时切换控制器、拖动阀门滑块手操、在线注入 6 类 `FaultSpec` 故障或微调设定值；底部统一播放、单步、`Next Win` 跨窗延续与时间轴事件定位（支持 `Space`/`→`/`←`/`R` 快捷键）。
-2. **Arena（同工况对比竞技场）**：在同一场景、同一随机种子、同一噪声与事件序列下并行对比多控制器，展示 AIOGym-Bench H5 配对成绩单、实时联动流程回放、主/灰对比及多曲线叠加，支持导出严格 RFC-8259 JSON。
+2. **Arena（同工况对比竞技场）**：在同一场景、同一随机种子、同一噪声与事件序列下并行对比多控制器，展示 AIOGym Bench 配对成绩单、实时联动流程回放、主/灰对比及多曲线叠加，支持导出严格 RFC-8259 JSON。
 3. **Scenes & Audit（场景与 7 项门禁）**：一键实时运行 `hflash.conform()` 7 项防作弊零泄漏自检，按训练/评测、MIT 许可与跳车联锁检索全部机理场景、9 类生成训练场景与 6 套配比。
 
 二次开发前端源码位于仓库根目录 `studio/`（Vite + React + TypeScript + Tailwind v4），修改后运行 `cd studio && npm ci && npm run build` 即可重新生成 `hflash/studio/static/`。

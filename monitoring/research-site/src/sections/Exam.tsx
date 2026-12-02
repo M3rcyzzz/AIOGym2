@@ -61,7 +61,7 @@ function Bars({ t }: { t: ExamTable }) {
 /* one plant a row (Mercy 11-14: "换个更直观的图，绿色换成模型分数"): the network a green dot, the DMC a blue tick, the
    static-model MPC a blue tick, the line from the MPC to the network; the axis runs to 110 so a score above 100 shows,
    with the oracle MPC (100) dashed. Rows by the network's score. */
-const AX = 118
+const AX = 105
 function Dots({ t }: { t: ExamTable }) {
   const { tr, pick } = useLang()
   const row = (k: string) => t.rows.find((r) => r.key === k)
@@ -230,7 +230,7 @@ export function Exam({ p }: { p: Progress | null }) {
   return (
     <Section id="exam" index="03" title={tr("Exam scores", "考试成绩")}>
       <p className="mb-3 max-w-[860px] text-sm leading-relaxed text-foreground/80">
-        {tr("Every plant below is strictly excluded from training. Official AIOGym-Bench H5 scale: 0 = valves frozen, 100 = oracle MPC.", "下方所有装置均严格隔离于训练之外。统一采用 AIOGym-Bench H5 基准刻度：阀门不动 0 分，oracle MPC 100 分。")}
+        {tr("Every plant below is strictly excluded from training. Official AIOGym Bench scale: 0 = valves frozen, 100 = oracle MPC.", "下方所有装置均严格隔离于训练之外。统一采用 AIOGym Bench 基准刻度：阀门不动 0 分，oracle MPC 100 分。")}
       </p>
       {p.exam_note && <p className="mb-3 max-w-[860px] rounded-[10px] border border-[var(--warn)] px-3 py-2 text-sm font-medium">{tr(p.exam_note.en, p.exam_note.zh)}</p>}
       <div className="flex flex-col gap-4">

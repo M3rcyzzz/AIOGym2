@@ -72,7 +72,7 @@ Every scene in `hflash` belongs to one of **two top-level splits**:
    - **Generated scenes (`9`)**: Procedural MIMO generators targeting hard industrial regimes (`hflash.plants.prior`).
 2. **Evaluation** (`20` mechanistic scenes + frozen evaluation suites):
    - **Unseen mechanistic scenes (`20`)**: Strictly isolated from training (`hflash.list_plants(split="eval")`; includes 14 MIT-licensed units and 6 attributed industrial benchmarks with opt-out `include_contrib=False`).
-   - **Frozen evaluation tracks**: Multi-scale generated MIMO, permanent drift, concurrent faults, blind pairing, and cascade tracks (`AIOGym-Bench H5`).
+   - **Frozen evaluation tracks**: Multi-scale generated MIMO, permanent drift, concurrent faults, blind pairing, and cascade tracks (`AIOGym Bench`).
 
 ### 2.1 Training · Generated Scenes (9 Families) & Mixtures
 
@@ -184,7 +184,7 @@ python -m hflash.studio --host 0.0.0.0 --port 7860 --no-browser
 Three integrated workspaces (EN / 中文 switchable, Physical ↔ `±σ` Normalized unit switchable, `⌘K` quick jump):
 
 1. **Control Room**: Left-to-right closed-loop layout—unified **Training (18 mechanistic + 9 generated) / Evaluation (20 mechanistic)** navigator (left); animated ISA-101 P&ID schematics (`FCCU`, `QTank`, `PH`, `DCChiller`, `PEMElectrolyzer`, `ExCSTR`, distillation columns), universal gain/dead-time signal-flow topology, live Coupling Matrix `K`, privileged `PhysicsState` X-Ray delay buffer, and synchronized multi-channel trend deck (center); live controller switcher, direct MV valve sliders, 6-kind declarative `FaultSpec` injector, and setpoint nudge (right); pinned bottom playback, stepping, `Next Win` continuation, and event timeline (`Space` / `→` / `←` / `R`).
-2. **Arena**: Identical-seed, identical-noise paired comparison across multiple controllers with the AIOGym-Bench H5 Scorecard, side-by-side ISA-101 replay + multi-controller trend overlays, and RFC-8259 Strict JSON export.
+2. **Arena**: Identical-seed, identical-noise paired comparison across multiple controllers with the AIOGym Bench Scorecard, side-by-side ISA-101 replay + multi-controller trend overlays, and RFC-8259 Strict JSON export.
 3. **Scenes & Audit**: One-click live 7-gate conformance audit (`hflash.conform()`) plus filterable mechanistic scene registry (`Training 18` / `Evaluation 20` / `MIT License Only` / `Safety Trip`), 9 generated training scenes, and 6 scene mixture visualizers.
 
 Frontend source lives in `studio/` (Vite + React + TypeScript + Tailwind v4); rebuild static assets via `cd studio && npm ci && npm run build`.
@@ -193,7 +193,7 @@ Frontend source lives in `studio/` (Vite + React + TypeScript + Tailwind v4); re
 
 ## 6. Benchmark Specification & Upstream Sync
 
-- Read the complete AIOGym-Bench H5 scoring rules, 4 reference tiers, 7 anti-cheat gates, and 10 evaluation suites in [docs/aiogym-bench.md](aiogym-bench.md).
+- Read the complete AIOGym Bench scoring rules, 4 reference tiers, 7 anti-cheat gates, and 10 evaluation suites in [docs/aiogym-bench.md](aiogym-bench.md).
 - **Upstream Sync Governance**: `M3rcyzzz/AIOGym2` is the upstream development monorepo, and [`M3rcyzzz/Hflash`](https://github.com/M3rcyzzz/Hflash) is the clean standalone public mirror (zero training-side coupling). Every merge to `AIOGym2` `main` touching `hflash/`, `studio/`, `tests_hflash/`, `examples/hflash/`, or official Hflash docs runs 7-gate conformance + hygiene verification in GitHub Actions and pushes a byte-exact mirror commit to `M3rcyzzz/Hflash` `main`.
 
 ```bash

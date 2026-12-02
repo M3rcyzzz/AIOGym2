@@ -340,18 +340,18 @@ def convert(raw, start_of=None, now=None):
             elif src.get('trainer') == 'hflash.h5':
                 lbl_en = src.get('label') or 'current weights'
                 lbl_zh = src.get('label_zh') or '现行权重'
-                suite_tag = src.get('suite') or 'H5 v2'
+                suite_tag = src.get('suite') or 'AIOGym Bench'
                 run['label'] = f'AIO model ({lbl_en})'
                 run['label_zh'] = f'AIO 模型（{lbl_zh}）'
-                run['note'] = f"Current published weights evaluated zero-shot on frozen AIOGym-Bench H5 v2 ({suite_tag}); reads the plant directly from closed-loop history with no step test."
-                run['note_zh'] = f"当前公开发布权重在冻结 AIOGym-Bench H5 v2（{suite_tag}）上的零样本实测；不做阶跃测试，直接从闭环历史读懂装置并输出阀位。"
+                run['note'] = f"Current published weights evaluated zero-shot on frozen AIOGym Bench ({suite_tag}); reads the plant directly from closed-loop history with no step test."
+                run['note_zh'] = f"当前公开发布权重在冻结 AIOGym Bench（{suite_tag}）上的零样本实测；不做阶跃测试，直接从闭环历史读懂装置并输出阀位。"
                 meta = dict(
-                    run=src.get('run') or 'h5-v2',
+                    run=src.get('run') or 'aiogym-bench',
                     seed=src.get('seed') or 'frozen',
                     which=src.get('which') or Path(src.get('file') or 'model.pt').stem,
                     file=src.get('file'),
                     suite=suite_tag,
-                    bench_version='H5-v2',
+                    bench_version='AIOGym Bench',
                     iter=src.get('iter'),
                     samples=src.get('samples'),
                 )

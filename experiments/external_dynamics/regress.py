@@ -217,7 +217,7 @@ def format_report_markdown(report: dict[str, Any]) -> str:
 
     for pkey, pdata in report["plants"].items():
         lines.append(f"## {pdata['plant_name']} (`{pkey}`, manifest `{pdata['manifest_sha256'][:12]}`)")
-        lines.append("| 控制器 | H5 0–100 分 | 平均 H5 Loss | 较不动降幅 | 达标率 | 越限率 | 安全率 | 反向率 |")
+        lines.append("| 控制器 | AIOGym Bench 0–100 分 | 平均 Loss | 较不动降幅 | 达标率 | 越限率 | 安全率 | 反向率 |")
         lines.append("|---|---:|---:|---:|---:|---:|---:|---:|")
         for cname, s in pdata["summary"].items():
             dname = display_names.get(cname, f"模型 ({cname})")

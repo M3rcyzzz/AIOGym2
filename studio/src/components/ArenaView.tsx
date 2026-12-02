@@ -304,13 +304,13 @@ export function ArenaView({ catalog, initialTargetId, units, lang, tr }: ArenaVi
 
       {result && (
         <>
-          {/* AIOGym-Bench H5 Paired Scorecard */}
+          {/* AIOGym Bench Paired Scorecard */}
           <section className="rounded-[4px] border bg-card">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-surface px-4 py-2.5">
               <div className="flex items-center gap-2">
                 <Trophy className="size-4 text-[#2f6b00]" />
                 <h3 className="text-[14px] font-semibold">
-                  {tr("Paired AIOGym-Bench H5 Scorecard", "同工况配对成绩单（AIOGym-Bench H5）")}
+                  {tr("Paired AIOGym Bench Scorecard", "同工况配对成绩单（AIOGym Bench）")}
                 </h3>
                 <span className="num rounded-[3px] border bg-background px-2 py-0.5 text-[11px] text-muted-foreground">
                   {result.target_id} · seed {result.seed} · {result.steps} steps · {result.elapsed_s}s

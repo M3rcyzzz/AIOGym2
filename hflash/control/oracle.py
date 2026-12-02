@@ -116,8 +116,7 @@ class ExactLinearNow:
             self._solver is None
             or self._last_seg is None
             or not bool((seg == self._last_seg).all())
-            or bool(ramp_active.any())
-            or (is_nl and (k - self._last_k) >= self.relinearize_every)
+            or ((bool(ramp_active.any()) or is_nl) and (k - self._last_k) >= self.relinearize_every)
         )
         if need_refresh:
             eff_h = effective_horizon(fz, self.horizon, seg=0, margin=40, max_horizon=200) if self.auto_horizon else self.horizon

@@ -1,10 +1,10 @@
-# AIOGym-Bench H5: Objective, Frozen, Zero-Leakage Process Control Benchmark
+# AIOGym Bench: Objective, Frozen, Zero-Leakage Process Control Benchmark
 
 **English** | [简体中文](aiogym-bench.zh-CN.md) | [日本語](aiogym-bench.ja.md)
 
-`AIOGym-Bench H5` is the built-in evaluation standard of `hflash`. It exists for one goal: **evaluating every process controller—classical PID, industrial MPC, reinforcement learning, or pretrained end-to-end neural policies—on one fair, tamper-proof, interpretable scale.**
+`AIOGym Bench` is the built-in evaluation standard of `hflash`. It exists for one goal: **evaluating every process controller—classical PID, industrial MPC, reinforcement learning, or pretrained end-to-end neural policies—on one fair, tamper-proof, interpretable scale.**
 
-Historical benchmark pitfalls (moving scales, per-segment resets that hide divergence, zeroed-out losses after blowups, or clairvoyant future-peeking bounds leaking into the 0–100 score) are eliminated by construction in H5.
+Historical benchmark pitfalls (moving scales, per-segment resets that hide divergence, zeroed-out losses after blowups, or clairvoyant future-peeking bounds leaking into the 0–100 score) are eliminated by construction in AIOGym Bench.
 
 ---
 
@@ -90,7 +90,7 @@ Run `python -m hflash.bench check` (or `hflash.conform()` in Python) to execute 
 | `unpaired-12x5` | Ablation | 12×5 | 64 × 8 | Blind-pairing view of `synth-12x5` (**excluded from overall mean** to avoid double counting) |
 | `cascade-2rate` | Multi-Rate | 12×5 | 32 × 6 | Two-rate slow/fast cascade & dynamic limit narrowing |
 
-> **Legacy H4 Archives**: `hflash.bench.read_legacy_h4()` provides a read-only parser explicitly stamped `compatible_with_h5 = false`. Never compare legacy H4 scores directly against H5.
+> **Legacy H4 Archives**: `hflash.bench.read_legacy_h4()` provides a read-only parser explicitly stamped `compatible_with_h5 = false`. Never compare legacy H4 scores directly against AIOGym Bench.
 
 ---
 

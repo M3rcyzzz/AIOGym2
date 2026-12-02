@@ -64,6 +64,7 @@ def main() -> int:
     ap.add_argument("--ckpts", nargs="*", default=[], help="label=path pairs to evaluate")
     ap.add_argument("--oracle-every", type=int, default=6, help="OracleNMPC replan cadence on linear suites")
     ap.add_argument("--mech-oracle-every", type=int, default=24, help="OracleNMPC replan cadence on mechanistic ODE suites")
+    ap.add_argument("--device", type=str, default="auto", choices=("auto", "cpu", "cuda"), help="Override simulation device")
     ap.add_argument("--summary-name", type=str, default="h5_v2_summary.json", help="Output summary JSON filename")
     ap.add_argument("--force-refs", action="store_true", help="Recompute frozen refs even if file exists")
     args = ap.parse_args()
@@ -90,7 +91,9 @@ def main() -> int:
         t0 = time.time()
         spec = get_suite(sname)
         is_mech = bool(spec.families)
-        run_dev = dev if (dev == "cuda" and torch.cuda.is_available()) else "cpu"
+        run_dev = (args.device if args.device != "auto" else dev)
+        if run_dev == "cuda" and not torch.cuda.is_available():
+            run_dev = "cpu"
         print(f"[{sname}] Starting (n={n_units}, steps={args.steps}, dev={run_dev}, mech={is_mech})...", flush=True)
         batches = build_suite_batches(sname, n_units=n_units, n_windows=args.n_windows, device=run_dev)
         plant_names = batches[0].meta.get("plant_names") if isinstance(batches[0].meta, dict) else None
@@ -108,10 +111,10 @@ def main() -> int:
                 freeze_pack(ref_batches, pack_path, suite_name=ref_name)
             if is_mech:
                 o_cfg = dict(horizon=14, iters=3, every=args.mech_oracle_every)
-                e_cfg = dict(horizon=40, relinearize_every=15)
+                e_cfg = dict(horizon=40, relinearize_every=20, auto_horizon=False)
             else:
                 o_cfg = dict(horizon=24, iters=3, every=args.oracle_every)
-                e_cfg = dict(horizon=48, relinearize_every=10)
+                e_cfg = dict(horizon=60, relinearize_every=15, auto_horizon=False)
             refs = compute_frozen_oracle_anchor(
                 ref_batches,
                 steps=args.steps,

@@ -171,7 +171,7 @@ function SuiteView({ data }: { data: Data }) {
       set("[data-phase]", !N ? tr("No events", "没有事件") : ci < 0 ? tr(`Next event ${fmt(evs[0].t)} · ${sh(evs[0])}`, `下一事件 ${fmt(evs[0].t)} · ${sh(evs[0])}`)
         : tr(`${ci + 1}/${N} · ${sh(evs[ci])} since ${fmt(evs[ci].t)}`, `${ci + 1}/${N} · ${sh(evs[ci])}（自 ${fmt(evs[ci].t)} 起）`))
       set("[data-score]", run.h5_score != null
-        ? tr(`H5 ${run.h5_score.toFixed(1)} · Outside ${dur(run.cum[s.i], h, tr)}`, `H5 ${run.h5_score.toFixed(1)} 分 · 带外 ${dur(run.cum[s.i], h, tr)}`)
+        ? tr(`AIOGym Bench ${run.h5_score.toFixed(1)} · Outside ${dur(run.cum[s.i], h, tr)}`, `AIOGym Bench ${run.h5_score.toFixed(1)} 分 · 带外 ${dur(run.cum[s.i], h, tr)}`)
         : s.t > data.score_from ? tr(`Outside since ${fmt(data.score_from)}: ${dur(run.cum[s.i], h, tr)}`, `${fmt(data.score_from)} 起带外 ${dur(run.cum[s.i], h, tr)}`)
         : tr(`Counting starts at ${fmt(data.score_from)}`, `带外统计从 ${fmt(data.score_from)} 开始`))
     })
@@ -231,12 +231,12 @@ function SuiteView({ data }: { data: Data }) {
       </div>
       {(pick(run, "note") || legacy) && <p className="text-sm text-muted-foreground">{[pick(run, "note"), legacy].filter(Boolean).join(tr(". ", "。"))}</p>}
       <SummaryChips items={run.h5_score != null ? [
-        { text: tr(`H5 score ${run.h5_score.toFixed(1)} / 100`, `H5 基准分 ${run.h5_score.toFixed(1)} / 100`), tone: run.h5_score >= 50 ? "ok" : "warn", strong: true },
+        { text: tr(`AIOGym Bench ${run.h5_score.toFixed(1)} / 100`, `AIOGym Bench ${run.h5_score.toFixed(1)} / 100`), tone: run.h5_score >= 50 ? "ok" : "warn", strong: true },
         ...(run.in_spec_pct != null ? [{ text: `${tr("In-spec", "达标率")} ${run.in_spec_pct.toFixed(1)}%`, tone: (run.in_spec_pct >= 80 ? "ok" : "warn") as "ok" | "warn" }] : []),
-        ...(run.mean_loss != null ? [{ text: `H5 Loss ${run.mean_loss.toFixed(3)}` }] : []),
+        ...(run.mean_loss != null ? [{ text: `Loss ${run.mean_loss.toFixed(3)}` }] : []),
         { text: `${tr("Outside", "带外")} ${dur(run.total_s, h, tr)}`, tone: run.total_s > 0 ? "warn" : "ok" },
         ...(run.failed ? [{ text: tr("Failed / tripped", "跳停或失效"), tone: "warn" as const }] : []),
-        ...(compare && compare.h5_score != null ? [{ text: `${pick(compare, "short")} H5 ${compare.h5_score.toFixed(1)}` }] : compare ? [{ text: `${pick(compare, "short")} ${dur(compare.total_s, h, tr)}` }] : []),
+        ...(compare && compare.h5_score != null ? [{ text: `${pick(compare, "short")} ${compare.h5_score.toFixed(1)}` }] : compare ? [{ text: `${pick(compare, "short")} ${dur(compare.total_s, h, tr)}` }] : []),
       ] : [
         { text: tr(`Outside from ${fmt(data.score_from)}`, `${fmt(data.score_from)} 起带外`), strong: true },
         { text: `${tr("Total", "合计")} ${dur(run.total_s, h, tr)}`, tone: run.total_s > 0 ? "warn" : "ok", strong: true },
