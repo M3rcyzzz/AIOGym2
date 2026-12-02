@@ -19,6 +19,7 @@ from aio.dense_train import (
     _episode_forward_belief,
     collect_blackbox_rollout,
     compute_per_cv_td_lambda,
+    evaluate_h5_canary,
     train_actor_and_sysid_step,
     train_critic_step,
 )
@@ -172,3 +173,44 @@ def test_public_runner_deployment_zero_leakage():
     assert torch.isfinite(res_p.unit_losses).all()
     assert torch.isfinite(res_u.unit_losses).all()
     assert _contains_forbidden_ref(ctl) is None
+
+
+def test_evaluate_h5_canary_scalar_unpack_and_prbs_fast_path(tmp_path):
+    import json
+
+    dev = torch.device("cpu")
+    policy = DenseAPCNet(d=64, n_layers=2, n_heads=4, window=32, lags=(1, 2, 4, 8)).to(dev)
+    b = hflash.build(4, seed=10_000_201, dims="12x5", family="standard_v2", device="cpu")
+    refs = {
+        "schema": "aiogym-bench-refs/1.0",
+        "version": "H5",
+        "suite": "synth-12x5",
+        "n_units": 4,
+        "n_windows": 1,
+        "steps": 360,
+        "hold_losses": [10.0, 12.0, 8.0, 15.0],
+        "oracle_losses": [1.0, 1.5, 1.0, 2.0],
+    }
+    (tmp_path / "tiny.refs.json").write_text(json.dumps(refs))
+    out = evaluate_h5_canary(
+        policy,
+        tmp_path,
+        dev,
+        suites=(("synth-12x5", 4, "tiny.refs.json"),),
+        cached_batches={"synth-12x5": [b]},
+    )
+    assert "synth-12x5" in out and isinstance(out["synth-12x5"]["h5"], float) and "q0" in out["synth-12x5"]
+
+    # PRBS fast path skips policy forward_step cleanly and produces valid CRN-CF records
+    factory = NoDiffEnvFactory(
+        mixture="stage13_h5",
+        size_weights=((12, 5, 1.0),),
+        batch_by_size={(12, 5): 2},
+        mech_prob=0.0,
+        unpaired_prob=0.5,
+        precompute_baselines=False,
+        base_seed=99,
+    )
+    ready = factory.build_one(force_mech=False)
+    ep = collect_blackbox_rollout(ready, policy, steps=36, device=dev, amp=False, mode="prbs", n_cf_steps=2, k_cf=8)
+    assert len(ep["cf_records"]) == 2 and ep["act_can"].abs().max().item() > 0.05

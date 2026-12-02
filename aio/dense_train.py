@@ -147,35 +147,36 @@ def collect_blackbox_rollout(
             batch, st, prev_yt, k, told_mask=told_mask, s_sign=s_sign, device=device
         )
 
-        # Policy step (always run to maintain exact recurrent/KV state even in exploratory modes)
-        with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp and device.type == "cuda"):
-            mu, log_std, _, _, pol_state = policy.forward_step(cv_f, mv_f, pair, cm, mm, pol_state)
-        mu_f = mu.float()
-        std_f = log_std.float().exp() * float(noise_scale)
-
         if k % nb == 0:
             eps_blk = torch.randn(B, nmv, device=device)
 
-        if mode == "teacher_noisy" and teacher is not None:
-            a_t_pub = teacher.act(obs_raw, batch=batch, state=st, k=k).to(device=device, dtype=torch.float32)
-            a_t_can = (a_t_pub * s_sign) * mm
-            teacher_can_seq[:, k] = a_t_can
-            has_teacher = told_mask.clone()
-            # On blind episodes in a teacher batch, run exploratory policy; on told episodes add mild DART jitter
-            a_pol_can = torch.tanh(mu_f + std_f * eps_blk) * mm
-            a_jit_can = (a_t_can + 0.12 * eps_blk).clamp(-1.0, 1.0) * mm
-            a_can = torch.where(told_mask[:, None], a_jit_can, a_pol_can)
-        elif mode == "prbs":
-            # Clean multi-scale PRBS excitation (keeps amplitude safe while exposing K_ij & dead_ij!)
+        if mode == "prbs":
+            # Pure multi-scale PRBS excitation (skips policy.forward_step -> 8x faster rollout while exposing K_ij & dead_ij!)
             if k % max(4, nb) == 0:
                 eps_blk = (torch.randint(0, 2, (B, nmv), device=device).float() * 2.0 - 1.0) * (
-                    0.15 + 0.35 * torch.rand(B, 1, device=device)
+                    0.15 + 0.40 * torch.rand(B, 1, device=device)
                 )
-            a_can = (0.4 * torch.tanh(mu_f) + eps_blk).clamp(-1.0, 1.0) * mm
+            a_can = eps_blk.clamp(-1.0, 1.0) * mm
         else:
-            # Boost early blind exploration naturally so blind episodes probe before settling
-            blind_boost = torch.where((~told_mask) & (k < 48), torch.full((B,), 1.5, device=device), torch.ones(B, device=device))
-            a_can = torch.tanh(mu_f + (std_f * blind_boost[:, None]) * eps_blk) * mm
+            # Policy step (always run to maintain exact recurrent/KV state)
+            with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp and device.type == "cuda"):
+                mu, log_std, _, _, pol_state = policy.forward_step(cv_f, mv_f, pair, cm, mm, pol_state)
+            mu_f = mu.float()
+            std_f = log_std.float().exp() * float(noise_scale)
+
+            if mode == "teacher_noisy" and teacher is not None:
+                a_t_pub = teacher.act(obs_raw, batch=batch, state=st, k=k).to(device=device, dtype=torch.float32)
+                a_t_can = (a_t_pub * s_sign) * mm
+                teacher_can_seq[:, k] = a_t_can
+                has_teacher = told_mask.clone()
+                # On blind episodes in a teacher batch, run exploratory policy; on told episodes add mild DART jitter
+                a_pol_can = torch.tanh(mu_f + std_f * eps_blk) * mm
+                a_jit_can = (a_t_can + 0.12 * eps_blk).clamp(-1.0, 1.0) * mm
+                a_can = torch.where(told_mask[:, None], a_jit_can, a_pol_can)
+            else:
+                # Boost early blind exploration naturally so blind episodes probe before settling
+                blind_boost = torch.where((~told_mask) & (k < 48), torch.full((B,), 1.5, device=device), torch.ones(B, device=device))
+                a_can = torch.tanh(mu_f + (std_f * blind_boost[:, None]) * eps_blk) * mm
 
         a_pub = (a_can * s_sign).to(batch.dtype)
         act_pub_hist[:, k] = a_pub.float()
@@ -630,12 +631,19 @@ def train_critic_step(
             dq2 = q2_1 - q2_0
             w_m = priv0["cv_mask"] * alive[:, None].float()
             w_den = w_m.sum().clamp_min(1.0)
+            # Scale action-pair differences by 10x so small physical dy_true (~0.02-0.12) delivers crisp dQ/da gradients comparable to TD!
             cf_losses.append(
-                ((F.smooth_l1_loss(dq1, dy_true, beta=0.25, reduction="none") + F.smooth_l1_loss(dq2, dy_true, beta=0.25, reduction="none")) * w_m).sum()
+                (
+                    (
+                        F.smooth_l1_loss(10.0 * dq1, 10.0 * dy_true, beta=0.5, reduction="none")
+                        + F.smooth_l1_loss(10.0 * dq2, 10.0 * dy_true, beta=0.5, reduction="none")
+                    )
+                    * w_m
+                ).sum()
                 / w_den
             )
             with torch.no_grad():
-                sig = (dy_true.abs() > 0.02) & (w_m > 0.5)
+                sig = (dy_true.abs() > 0.015) & (w_m > 0.5)
                 if bool(sig.any()):
                     dq_avg = 0.5 * (dq1 + dq2)
                     sign_hits.append(((dq_avg * dy_true) > 0)[sig].float())
@@ -795,7 +803,7 @@ def train_actor_and_sysid_step(
         alpha_loss.backward()
         opt_alpha.step()
         with torch.no_grad():
-            log_alpha.clamp_(-5.5, -1.0)
+            log_alpha.clamp_(-6.0, -3.5)
 
     return {
         **sys_stats,
@@ -851,9 +859,10 @@ def evaluate_h5_canary(
         ctl = DenseAPCController(policy, device=device, amp=True)
         res = PublicRunner(unpaired=(name == "unpaired-12x5")).run(batches, ctl, steps=360)
         ul = res.unit_losses.detach().cpu().numpy()
-        mean_sc, unit_sc, _ = per_unit_recovery(ul, refs["hold_losses"], refs["oracle_losses"], tau_floor=scale.tau_floor)
+        _, unit_sc, _ = per_unit_recovery(ul, refs["hold_losses"], refs["oracle_losses"], tau_floor=scale.tau_floor)
+        mean_sc = float(np.mean(unit_sc))
         results[name] = {
-            "h5": round(float(mean_sc), 2),
+            "h5": round(mean_sc, 2),
             "med": round(float(np.median(unit_sc)), 2),
             "loss": round(float(ul.mean()), 2),
             "safe": round(float(res.safe_pct), 1),
@@ -895,21 +904,21 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--gamma", type=float, default=0.99)
     ap.add_argument("--lam", type=float, default=0.85)
     ap.add_argument("--tau", type=float, default=0.01)
-    ap.add_argument("--k-cf", type=int, default=4)
-    ap.add_argument("--n-cf-steps", type=int, default=12)
-    ap.add_argument("--cf-weight", type=float, default=1.5)
+    ap.add_argument("--k-cf", type=int, default=8)
+    ap.add_argument("--n-cf-steps", type=int, default=10)
+    ap.add_argument("--cf-weight", type=float, default=2.0)
     ap.add_argument("--sysid-coef", type=float, default=0.5)
-    ap.add_argument("--bc-init", type=float, default=0.25)
-    ap.add_argument("--warmup-iters", type=int, default=35)
-    ap.add_argument("--q-steps", type=int, default=6)
-    ap.add_argument("--pi-steps", type=int, default=2)
+    ap.add_argument("--bc-init", type=float, default=0.35)
+    ap.add_argument("--warmup-iters", type=int, default=25)
+    ap.add_argument("--q-steps", type=int, default=12)
+    ap.add_argument("--pi-steps", type=int, default=8)
     ap.add_argument("--replay-cap", type=int, default=16)
     ap.add_argument("--lr-pi", type=float, default=3e-4)
     ap.add_argument("--lr-q", type=float, default=5e-4)
     ap.add_argument("--target-entropy", type=float, default=-0.6)
     ap.add_argument("--hours", type=float, default=2.5)
     ap.add_argument("--max-iters", type=int, default=10000)
-    ap.add_argument("--eval-every", type=int, default=30)
+    ap.add_argument("--eval-every", type=int, default=25)
     ap.add_argument("--seed", type=int, default=20261202)
     ap.add_argument("--amp", action="store_true", default=True)
     ap.add_argument("--prefetch-workers", type=int, default=2)
@@ -938,7 +947,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     opt_pi = torch.optim.AdamW(list(policy.parameters()) + list(sysid.parameters()), lr=args.lr_pi, weight_decay=1e-2)
     opt_q = torch.optim.AdamW(critic.parameters(), lr=args.lr_q, weight_decay=1e-4)
-    log_alpha = torch.tensor(-3.0, device=device, requires_grad=True)  # initial alpha ~ 0.05
+    log_alpha = torch.tensor(-4.6, device=device, requires_grad=True)  # initial alpha ~ 0.01 (capped <= 0.03)
     opt_alpha = torch.optim.Adam([log_alpha], lr=3e-4)
 
     factory = NoDiffEnvFactory(
@@ -969,6 +978,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     t_start = time.time()
     best_h5 = -1e9
     total_env_steps = 0
+    q_ev_ema = 0.0
+    cf_sgn_ema = 0.5
+    q_grad_active = False
 
     try:
         for it in range(1, args.max_iters + 1):
@@ -979,7 +991,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
             ready = prefetch.get()
             # Phase 1 (warmup): rich mixture of noisy teacher + PRBS + policy to calibrate Q & SysID!
-            # Phase 2 (pure dense RL): 90% on-policy + 10% PRBS excitation, ZERO teacher BC!
+            # Phase 2 (pure dense RL): 92% on-policy + 8% PRBS excitation, ZERO teacher BC!
             in_warmup = it <= args.warmup_iters
             if in_warmup:
                 u = float(torch.rand(1, generator=rng).item())
@@ -990,12 +1002,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                 else:
                     mode = "policy"
                 bc_coef = float(args.bc_init) * (1.0 - float(it - 1) / float(max(1, args.warmup_iters)))
-                use_q_grad = it > max(12, args.warmup_iters // 2)
             else:
                 u = float(torch.rand(1, generator=rng).item())
                 mode = "prbs" if u < 0.08 else "policy"
                 bc_coef = 0.0
-                use_q_grad = True
 
             t_r0 = time.time()
             ep = collect_blackbox_rollout(
@@ -1018,8 +1028,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             q_stats_all: list[dict[str, float]] = []
             pi_stats_all: list[dict[str, float]] = []
 
-            # Sample 2 episodes (newest + 1 replay) and run 3 critic steps each (3x faster target reuse!)
-            n_q_eps = min(2, len(replay))
+            # Sample up to 3 episodes (newest + 2 replay) and run 4 critic steps each
+            n_q_eps = min(3, len(replay))
             q_per_ep = max(1, args.q_steps // n_q_eps)
             for ei in range(n_q_eps):
                 ep_q = replay[-1] if ei == 0 else replay[int(torch.randint(0, len(replay), (1,)).item())]
@@ -1047,6 +1057,24 @@ def main(argv: Optional[list[str]] = None) -> int:
                     )
                     soft_update(critic, critic_targ, args.tau)
                     q_stats_all.append(qst)
+
+            # Update critic-readiness EMAs BEFORE deciding whether to unlock dense dQ/da into actor!
+            _ev_vals = [x["q_ev"] for x in q_stats_all if math.isfinite(x["q_ev"])]
+            _cf_vals = [x["cf_sgn_match"] for x in q_stats_all if math.isfinite(x["cf_sgn_match"])]
+            if _ev_vals:
+                q_ev_ema = 0.85 * q_ev_ema + 0.15 * float(np.mean(_ev_vals))
+            if _cf_vals:
+                cf_sgn_ema = 0.85 * cf_sgn_ema + 0.15 * float(np.mean(_cf_vals))
+            if not q_grad_active and it >= 8 and (
+                (q_ev_ema >= 0.65 and cf_sgn_ema >= 0.72) or it > args.warmup_iters + 10
+            ):
+                q_grad_active = True
+                print(
+                    f"[DenseAPC] Critic READY at iter {it} (q_ev_ema={q_ev_ema:.2f}, cf_sgn_ema={cf_sgn_ema:.2f}) "
+                    f"-> activating dense dQ/da actor gradients!",
+                    flush=True,
+                )
+            use_q_grad = q_grad_active
 
             for ps_i in range(args.pi_steps):
                 ep_p = replay[-1] if ps_i == 0 else replay[int(torch.randint(0, len(replay), (1,)).item())]
@@ -1096,6 +1124,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 "std": round(_avg(pi_stats_all, "std_mean"), 3),
                 "rms": round(_avg(pi_stats_all, "act_rms"), 3),
                 "alpha": round(_avg(pi_stats_all, "alpha"), 4),
+                "q_on": int(use_q_grad),
                 "dt_roll": round(dt_roll, 2),
                 "dt_upd": round(dt_upd, 2),
             }
@@ -1106,7 +1135,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 print(
                     f"[it {it:4d} | {row['elapsed_min']:5.1f}m | {total_env_steps/1e3:6.1f}k | {mode:13s}] "
                     f"h5~{row['ep_h5_est']:+5.1f} trip={row['trip']:.2f} | "
-                    f"Q: td={row['q_td']:.3f} cf={row['q_cf']:.3f} ev={row['q_ev']:.2f} cf_sgn={row['cf_sgn']:.2f} | "
+                    f"Q: td={row['q_td']:.3f} cf={row['q_cf']:.3f} ev={row['q_ev']:.2f} cf_sgn={row['cf_sgn']:.2f} on={row['q_on']} | "
                     f"SysID: unp={row['unpub_sgn']:.2f} bld={row['blind_sgn']:.2f} kmae={row['logk_mae']:.2f} ig={row['integ_acc']:.2f} | "
                     f"pi: q={row['l_q_pi']:.3f} bc={row['l_bc']:.3f} rms={row['rms']:.2f} std={row['std']:.2f} ({dt_roll:.1f}+{dt_upd:.1f}s)",
                     flush=True,
