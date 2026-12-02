@@ -406,16 +406,6 @@ CONTROLLER_CATALOG: list[dict[str, Any]] = [
         "description_zh": "零泄漏 t=0 标定模型 DMC，带无静差扰动观测器与软约束 QP。",
     },
     {
-        "id": "simc_pi",
-        "label": "SIMC-PI",
-        "label_zh": "自整定 PID (SIMC)",
-        "tier": "public",
-        "privileged": False,
-        "arena_default": True,
-        "description": "Commissioned Skogestad SIMC-PI with RGA detuning, filter & analyzer-hold anti-windup.",
-        "description_zh": "Skogestad SIMC 公式整定多回路 PI，带 RGA 解耦退调与坏值积分冻结。",
-    },
-    {
         "id": "adaptive_mpc",
         "label": "Adaptive-MPC",
         "label_zh": "自适应模型 MPC",

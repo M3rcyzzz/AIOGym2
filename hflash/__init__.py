@@ -30,7 +30,6 @@ if TYPE_CHECKING:
         ExactLinearNow,
         Hold,
         OracleNMPC,
-        SIMCPI,
         StaticMPC,
         StepTestMPC,
         TeacherSidecar,
@@ -92,7 +91,6 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "list_plants": ("hflash.plants", "list_plants"),
     # Reference controllers & Oracle
     "Hold": ("hflash.control", "Hold"),
-    "SIMCPI": ("hflash.control", "SIMCPI"),
     "StaticMPC": ("hflash.control", "StaticMPC"),
     "StepTestMPC": ("hflash.control", "StepTestMPC"),
     "AdaptiveMPC": ("hflash.control", "AdaptiveMPC"),
@@ -129,7 +127,6 @@ __all__ = [
     "ProcessBatch",
     "PublicRunner",
     "PublicSpec",
-    "SIMCPI",
     "SimState",
     "StaticMPC",
     "StepOut",

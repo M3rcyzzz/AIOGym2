@@ -136,7 +136,7 @@ def evaluate_gates(
                 prev_plant = compare_blob.get("plants", {}).get(pkey, {})
                 prev_sum = prev_plant.get("summary", {})
                 # Compare against explicit compare_label, same label, 'aio1', or first non-anchor model label
-                non_ref = [k for k in prev_sum if k not in ("hold", "simc_pi", "static_mpc") and not k.endswith("_blind")]
+                non_ref = [k for k in prev_sum if k not in ("hold", "static_mpc") and not k.endswith("_blind")]
                 if compare_label and compare_label in prev_sum:
                     prev_label = compare_label
                 elif label in prev_sum:
@@ -313,7 +313,7 @@ def main(argv: list[str] | None = None) -> int:
                 "audit": pdata["audit"],
                 "reference_episodes": ref_eps,
                 "reference_summary": {
-                    k: pdata["summary"][k] for k in ("hold", "simc_pi", "static_mpc") if k in pdata["summary"]
+                    k: pdata["summary"][k] for k in ("hold", "static_mpc") if k in pdata["summary"]
                 },
             }
         args.anchors.parent.mkdir(parents=True, exist_ok=True)

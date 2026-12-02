@@ -53,7 +53,6 @@ export const SERIES_COLORS = ["#050b14", "#2a78d6", "#eb6834", "#1baf7a", "#7a5a
 
 export const CONTROLLER_COLORS: Record<string, string> = {
   static_mpc: "#2a78d6",
-  simc_pi: "#eb6834",
   adaptive_mpc: "#1baf7a",
   step_test_mpc: "#7a5aa6",
   hold: "#8b9096",

@@ -28,7 +28,7 @@ from aio import interface as IF
 from aio import net as N
 from aio.frame import canonical
 from hflash.bench.loss import HUBER_DELTA, MOVE_WEIGHT, ZONE_WEIGHT, step_huber_loss
-from hflash.control.baselines import Hold, SIMCPI, StaticMPC
+from hflash.control.baselines import Hold, StaticMPC
 from hflash.control.dmc import NominalModel
 from hflash.core.types import L_FAIL
 from hflash.protocol.obs import PublicSpec, make_spec
@@ -299,7 +299,7 @@ class AIO1Wrapper:
 
 
 class HflashBaselineWrapper:
-    """Adapter running official `hflash.control.baselines` (`Hold`, `SIMCPI`, `StaticMPC`)."""
+    """Adapter running official `hflash.control.baselines` (`Hold`, `StaticMPC`)."""
 
     def __init__(self, ctl: Any, *, paired: bool = True):
         self.ctl = ctl

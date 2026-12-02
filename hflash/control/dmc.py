@@ -135,7 +135,7 @@ def _permute_mv(x: torch.Tensor, mv_perm: Optional[torch.Tensor], dim: int) -> t
 
 @dataclass(frozen=True)
 class NominalModel:
-    """Frozen t=0 commissioning linear model for zero-leakage public controllers (`StaticMPC`, `SIMCPI`).
+    """Frozen t=0 commissioning linear model for zero-leakage public controllers (`StaticMPC`).
 
     Contains ONLY commissioning-time public-frame step responses and metadata — NEVER holds any
     reference to `ProcessBatch`, `SimState`, unmeasured loads, or post-event parameters.

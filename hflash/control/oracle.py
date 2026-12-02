@@ -581,15 +581,15 @@ def compute_frozen_oracle_anchor(
     """Compute and permanently freeze the strictly-causal 100-point Oracle envelope per unit.
 
     Evaluates strictly-causal controllers via `PrivilegedRunner` (`ExactLinearNow`, damped
-    `ExactLinearNow`, `OracleNMPC`) and optionally `PublicRunner` (`StaticMPC`, `SIMCPI`), takes
+    `ExactLinearNow`, `OracleNMPC`) and optionally `PublicRunner` (`StaticMPC`), takes
     the elementwise per-unit minimum loss as the frozen 100-point anchor `oracle_losses`, and
     optionally computes `Hold` and serializes `refs.json` via `dumps_strict`.
 
-    Including strictly-causal `StaticMPC` and `SIMCPI` in the envelope guarantees mathematically
+    Including strictly-causal `StaticMPC` in the envelope guarantees mathematically
     that no standard public baseline can exceed 100 on any unit due to an underdamped/short-horizon
     Oracle candidate, while preserving 100% strict causality (zero future events or noise foresight).
     """
-    from hflash.control.baselines import Hold, SIMCPI, StaticMPC
+    from hflash.control.baselines import Hold, StaticMPC
     from hflash.bench.runner import PrivilegedRunner, PublicRunner
     from hflash.bench.scale import dumps_strict
 
@@ -623,14 +623,11 @@ def compute_frozen_oracle_anchor(
         anchor_sources.append("exact_linear_damped")
 
     res_static = None
-    res_pi = None
     if include_public_envelope:
         h_pub = max(int(ex_kw.get("horizon", 60)), 40)
         res_static = pub_runner.run(batches, StaticMPC.from_batch(batches[0], horizon=h_pub), steps=n_steps)
-        res_pi = pub_runner.run(batches, SIMCPI.from_batch(batches[0], horizon=h_pub), steps=n_steps)
         candidates.append(("static_mpc", res_static))
-        candidates.append(("simc_pi", res_pi))
-        anchor_sources.extend(["static_mpc", "simc_pi"])
+        anchor_sources.append("static_mpc")
 
     j_exact = res_exact.unit_losses.double()
     j_nmpc = res_nmpc.unit_losses.double()
@@ -688,8 +685,6 @@ def compute_frozen_oracle_anchor(
         refs["exact_linear_damped_losses"] = [float(x) for x in res_damped.unit_losses.double().tolist()]
     if res_static is not None:
         refs["static_mpc_losses"] = [float(x) for x in res_static.unit_losses.double().tolist()]
-    if res_pi is not None:
-        refs["simc_pi_losses"] = [float(x) for x in res_pi.unit_losses.double().tolist()]
 
     if include_hold:
         from hflash.bench.audit import audit_suite_anchors

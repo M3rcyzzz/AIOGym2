@@ -21,7 +21,6 @@ export function ArenaView({ catalog, initialTargetId, units, lang, tr }: ArenaVi
   const [unpaired, setUnpaired] = React.useState(false)
   const [selectedCtls, setSelectedCtls] = React.useState<string[]>([
     "hold",
-    "simc_pi",
     "static_mpc",
     "adaptive_mpc",
   ])

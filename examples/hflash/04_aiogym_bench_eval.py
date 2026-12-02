@@ -1,4 +1,4 @@
-"""Example 04: End-to-end AIOGym-Bench H5 evaluation with Hold, SIMC-PI, Static-MPC, and Oracle-Anchor."""
+"""Example 04: End-to-end AIOGym-Bench H5 evaluation with Hold, Static-MPC, Adaptive-MPC, and Oracle-Anchor."""
 from __future__ import annotations
 
 import hflash
@@ -24,7 +24,6 @@ def main() -> None:
 
     controllers = [
         ("Hold", hflash.Hold()),
-        ("SIMC-PI", hflash.SIMCPI.from_batch(batches[0])),
         ("Static-MPC", hflash.StaticMPC.from_batch(batches[0])),
         ("Adaptive-MPC", hflash.AdaptiveMPC.from_batch(batches[0])),
     ]

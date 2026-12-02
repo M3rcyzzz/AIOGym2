@@ -371,7 +371,7 @@ def convert(raw, start_of=None, now=None):
                 "(the target one dead time back) and zone CVs outside their limits, per CV; the seconds equal each controller's score times the step.")
     footnote_zh = (f"固定回放批（{raw['n']} 个回合，种子 {raw['seed']:,}，与训练、验证都不相交）的第 {raw['index']} 个回合，{pick_zh}："
                    f"一个新装置，{shape_zh}；耦合结构{arch_zh}，时间尺度 {st['time_scale']:g} 个决策，纯滞后为时间常数的 {st['dead_ratio']:g} 倍，{nl_zh}；"
-                   f"每 {dt:g} 秒决策一次。{dur_zh}内 {ev_n} 个事件。{con_zh}{rest_zh}数值是各通道量程的 %。同一回合上的参照：自整定PID、静态模型MPC、"
+                   f"每 {dt:g} 秒决策一次。{dur_zh}内 {ev_n} 个事件。{con_zh}{rest_zh}数值是各通道量程的 %。同一回合上的参照：静态模型MPC、"
                    "oracle MPC（训练用的老师）和不动。带外时间与新核心的评分同一口径，从第一个事件起算：跟踪 CV 偏离可达参考（一个纯滞后之前的目标）超出带宽、"
                    "区间 CV 越限，按 CV 逐个累计；秒数等于各控制器的评分乘以步长。")
     start = dict(dt=dt, nm=nm, nt=nt, nr=nr, nz=nz, nd=nd, nq=nq, nchg=0, T=st['time_scale'], dead=st['dead_ratio'], linear=int(st['linear']),
