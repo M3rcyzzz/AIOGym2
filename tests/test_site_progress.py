@@ -659,11 +659,11 @@ def test_simulation_core_replay_is_the_cores_own_episode_in_the_page_format(tmp_
                            mvs=[dict(slew=.08, sign=1, row=1), dict(slew=.05, sign=-1, row=0)]),
                events=[dict(k=30, kind='priority', ramp=0), dict(k=300, kind='setpoint', ramp=0), dict(k=450, kind='limit', ramp=0), dict(k=600, kind='load', ramp=40)],
                segments=[seg(0, .95, 1.), seg(30, .95, 2.), seg(300, .95, 2.), seg(450, .9, 2.), seg(600, .9, 2.)],
-               controllers=dict(hold=ctl(.1), pi=ctl(.05), dmc=ctl(0.), teacher=ctl(0.), aio=ctl(.01)),
+               controllers=dict(hold=ctl(.1), dmc=ctl(0.), teacher=ctl(0.), aio=ctl(.01)),
                source=dict(file='sim-r1/seed1/best.pt', trainer='aio.train', iter=40, samples=29491200, hours=.8, x_pi=.9))
     d = R.convert(raw)
     assert d['version'] == 1 and d['process'] == 'sim'
-    assert [r['controller'] for r in d['runs']] == ['rl', 'fpi', 'dmc', 'teacher', 'hold']
+    assert [r['controller'] for r in d['runs']] == ['rl', 'dmc', 'teacher', 'hold']
     for r, (q, c) in zip(d['runs'], [(q, raw['controllers'][q]) for q in R.ORDER]):
         assert sum(r['cols']['out']) == c['score'] and r['total_s'] == c['score']*dt and len(r['cols']['y0']) == H + 1
         assert r['track_s'] + r['viol_s'] == r['total_s'] and r['cv0_s'] + r['cv2_viol_s'] == r['total_s']
@@ -704,7 +704,7 @@ def test_simulation_core_replay_names_the_constrained_operating_points():
                        dict(k=400, kind='return', ramp=0), dict(k=500, kind='over_load', ramp=30), dict(k=600, kind='return', ramp=20)],
                segments=[seg(0, .95, False), seg(100, .95, True), seg(200, .95, False), seg(300, .6, True), seg(400, .95, False), seg(500, .95, True),
                          seg(600, .95, False)],
-               controllers=dict(hold=ctl(), pi=ctl(), dmc=ctl(), teacher=ctl()))
+               controllers=dict(hold=ctl(), dmc=ctl(), teacher=ctl()))
     ev = R.convert(raw)['events']
     assert [e['kind'] for e in ev] == ['setpoint', 'setpoint', 'other', 'other', 'disturbance', 'other']
     assert ev[0]['label_zh'] == '目标超出可达范围：CV1 70.00%' and ev[1]['target'] == [50., 40.] and ev[1]['label_zh'] == '回到原工况'
@@ -736,7 +736,7 @@ def test_simulation_core_replay_draws_mv_limits_and_the_wider_stretch_at_a_const
                            mvs=[dict(slew=.08, sign=1, row=0), dict(slew=.05, sign=1, row=1)]),
                events=[dict(k=300, kind='mv_limit', ramp=0), dict(k=400, kind='return', ramp=0)],
                segments=[seg(0, .05, False), seg(300, .6, True), seg(400, .05, False)],
-               controllers=dict(pi=ctl([[0, 0] for _ in range(H)]), hold=ctl(None)))
+               controllers=dict(dmc=ctl([[0, 0] for _ in range(H)]), hold=ctl(None)))
     d = R.convert(raw)
     m = d['mvs'][1]
     assert (m['lower'], m['upper']) == (5., 95.) and m['lims'] == [[0., 5., 95.], [300*dt, 60., 95.], [400*dt, 5., 95.]] and 'lims' not in d['mvs'][0]
@@ -772,7 +772,7 @@ def test_simulation_core_replay_shows_a_zone_limit_in_force_and_an_mv_out_of_ser
                events=[dict(k=100, kind='zone_limit', ramp=0), dict(k=200, kind='return', ramp=0), dict(k=300, kind='mv_out', ramp=0),
                        dict(k=400, kind='return', ramp=0)],
                segments=[seg(0, .3), seg(100, .45, 1.5), seg(200, .3), seg(300, .3, u1=(.48, .52)), seg(400, .3)],
-               controllers=dict(pi=ctl([[0, 0, 0] for _ in range(H)]), hold=ctl(None)))
+               controllers=dict(dmc=ctl([[0, 0, 0] for _ in range(H)]), hold=ctl(None)))
     d = R.convert(raw)
     ev = d['events']
     assert [e['kind'] for e in ev] == ['other', 'other', 'setpoint', 'setpoint']
@@ -808,7 +808,7 @@ def test_simulation_core_replay_names_a_spare_mvs_resting_value_and_the_push_to_
                struct=dict(nm=2, nz=1, nd=0, nq=0, spare=1, arch='interacting', time_scale=20., dead_ratio=.6, linear=True, load_dependent=False, rows=rows,
                            mvs=[dict(slew=.08, sign=1, row=1), dict(slew=.05, sign=1, row=0)]),
                events=[dict(k=200, kind='push', ramp=0), dict(k=400, kind='return', ramp=0)],
-               segments=[seg(0), seg(200, True), seg(400)], controllers=dict(pi=ctl))
+               segments=[seg(0), seg(200, True), seg(400)], controllers=dict(dmc=ctl))
     d = R.convert(raw)
     cv, rest, zone = d['cvs']
     assert [c['tag'] for c in d['cvs']] == ['CV1', 'R1', 'Z1'] and rest.get('rest') is True and 'rest' not in cv
