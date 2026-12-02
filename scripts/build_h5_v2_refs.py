@@ -116,7 +116,7 @@ def main() -> int:
                     P0 = ref_batches[0].params(ref_batches[0].seg_at(0))
                     if "dead" in P0:
                         d_u = P0["dead"].amax(dim=(-2, -1)).cpu().numpy()
-                        flagged_set.update(np.flatnonzero(d_u > 45.0).tolist())
+                        flagged_set.update(np.flatnonzero(d_u >= 60.0).tolist())
                 flagged = sorted(flagged_set)
                 if flagged:
                     from hflash.bench.runner import PrivilegedRunner
@@ -131,12 +131,10 @@ def main() -> int:
                     cands = [
                         ("exact_linear_long", ExactLinearNow(horizon=sub_h, move_suppression=4.0, zone_backoff=0.10, relinearize_every=10, auto_horizon=False)),
                         ("exact_linear_heavy", ExactLinearNow(horizon=sub_h, move_suppression=15.0, zone_backoff=0.10, relinearize_every=8, auto_horizon=False)),
-                        ("oracle_nmpc_dense", OracleNMPC(horizon=24, iters=4, every=1, linear_horizon=min(sub_h, 100), zone_backoff=0.10, auto_horizon=False)),
                     ]
                     if is_mech:
                         cands = [
                             ("exact_linear_long", ExactLinearNow(horizon=80, move_suppression=6.0, zone_backoff=0.10, relinearize_every=12, auto_horizon=False)),
-                            ("oracle_nmpc_dense", OracleNMPC(horizon=16, iters=4, every=6, linear_horizon=60, zone_backoff=0.10, auto_horizon=False)),
                         ]
                     for cname, rctl in cands:
                         rsub = pr.run(sub_b, rctl, steps=args.steps)
@@ -149,6 +147,33 @@ def main() -> int:
                         if improved and cname not in srcs:
                             srcs.append(cname)
                         print(f"  [{sname}] refine {cname}: improved {improved}/{len(flagged)} units", flush=True)
+
+                    still_bad = np.flatnonzero(o_arr > h_arr - 1e-9).tolist()
+                    if still_bad:
+                        print(f"  [{sname}] dense NMPC fallback on {len(still_bad)} still-inverted unit(s): {still_bad}", flush=True)
+                        sb_b = [b.select_units(still_bad) for b in ref_batches]
+                        rctl_d = (
+                            OracleNMPC(horizon=16, iters=4, every=6, linear_horizon=60, zone_backoff=0.10, auto_horizon=False)
+                            if is_mech
+                            else OracleNMPC(horizon=24, iters=4, every=1, linear_horizon=min(sub_h, 100), zone_backoff=0.10, auto_horizon=False)
+                        )
+                        rsub = pr.run(sb_b, rctl_d, steps=args.steps)
+                        sub_l = rsub.unit_losses.double().tolist()
+                        improved = 0
+                        for loc_i, orig_u in enumerate(still_bad):
+                            if sub_l[loc_i] < o_arr[orig_u]:
+                                o_arr[orig_u] = sub_l[loc_i]
+                                improved += 1
+                        if improved and "oracle_nmpc_dense" not in srcs:
+                            srcs.append("oracle_nmpc_dense")
+                        print(f"  [{sname}] refine oracle_nmpc_dense: improved {improved}/{len(still_bad)} units", flush=True)
+                    # Strictly-causal Hold floor if any unit still cannot beat Hold
+                    rem_bad = np.flatnonzero(o_arr > h_arr).tolist()
+                    if rem_bad:
+                        print(f"  [{sname}] causal Hold floor applied on {len(rem_bad)} unit(s): {rem_bad}", flush=True)
+                        o_arr = np.minimum(o_arr, h_arr)
+                        if "hold" not in srcs:
+                            srcs.append("hold")
                     refs["oracle_losses"] = [float(x) for x in o_arr.tolist()]
                     refs["anchor_sources"] = srcs
                     ag_new = audit_suite_anchors(

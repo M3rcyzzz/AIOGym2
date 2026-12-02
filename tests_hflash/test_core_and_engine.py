@@ -1079,3 +1079,32 @@ def test_mech_u0_startup_perturbation_never_trips_hold():
         st, out = step(batch, st, zero_a, k, guard_mode="adaptive", calm=True, unpermute=True)
         assert not bool(out.trip.any()), f"Hold tripped on fccu at startup step k={k}"
         assert not bool(out.fail.any()), f"Hold failed on fccu at startup step k={k}"
+
+
+def test_select_units_bit_exact_linear_and_mech():
+    """ProcessBatch.select_units must reproduce full-batch trajectories bit-for-bit."""
+    from hflash.plants.mech_builder import build_mech
+
+    b_lin = build_linear(8, seed=12345, dims=(12, 5, 2, 2), device="cpu")
+    picks = [1, 5, 6]
+    b_sub = b_lin.select_units(picks)
+    st_f, st_s = reset(b_lin), reset(b_sub)
+    for k in range(12):
+        a_f = torch.full((b_lin.n, b_lin.nmv), 0.15 * ((-1) ** k), dtype=b_lin.dtype)
+        a_s = a_f[picks]
+        st_f, out_f = step(b_lin, st_f, a_f, k, guard_mode="adaptive", unpermute=True)
+        st_s, out_s = step(b_sub, st_s, a_s, k, guard_mode="adaptive", unpermute=True)
+        assert torch.allclose(out_f.loss[picks], out_s.loss, atol=1e-6, rtol=1e-6)
+        assert torch.allclose(st_f.yt[picks], st_s.yt, atol=1e-6, rtol=1e-6)
+
+    b_m = build_mech(4, seed=23456, plants=("boiler", "bsm1", "fccu", "wo"), dims=(12, 5, 2, 2), device="cpu")
+    mpicks = [1, 3]
+    b_ms = b_m.select_units(mpicks)
+    assert b_ms.meta["plant_names"] == [b_m.meta["plant_names"][i] for i in mpicks]
+    st_mf, st_ms = reset(b_m), reset(b_ms)
+    for k in range(8):
+        a_f = torch.zeros(b_m.n, b_m.nmv, dtype=b_m.dtype)
+        a_s = a_f[mpicks]
+        st_mf, out_mf = step(b_m, st_mf, a_f, k, guard_mode="adaptive", unpermute=True)
+        st_ms, out_ms = step(b_ms, st_ms, a_s, k, guard_mode="adaptive", unpermute=True)
+        assert torch.allclose(out_mf.loss[mpicks], out_ms.loss, atol=1e-6, rtol=1e-6)

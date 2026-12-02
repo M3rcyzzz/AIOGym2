@@ -666,12 +666,13 @@ def compute_frozen_oracle_anchor(
             P0 = batches[0].params(batches[0].seg_at(0))
             if "dead" in P0:
                 d_max_u = P0["dead"].amax(dim=(-2, -1)).to(j_oracle.device)
-                bad_mask = bad_mask | (d_max_u > max(int(ex_kw.get("horizon", 60)) - 15, 25))
+                bad_mask = bad_mask | (d_max_u >= float(ex_kw.get("horizon", 60)))
         flagged = torch.nonzero(bad_mask, as_tuple=False).reshape(-1).tolist()
         if flagged:
             sub_batches = [b.select_units(flagged) for b in batches]
             sub_h = effective_horizon(sub_batches[0], 140, seg=0, margin=40, max_horizon=200)
-            ref_ctls: list[tuple[str, Any]] = [
+            f_idx = torch.tensor(flagged, dtype=torch.long, device=j_oracle.device)
+            fast_ref_ctls: list[tuple[str, Any]] = [
                 (
                     "exact_linear_long",
                     ExactLinearNow(horizon=sub_h, move_suppression=4.0, zone_backoff=0.10, relinearize_every=10, auto_horizon=False),
@@ -680,13 +681,8 @@ def compute_frozen_oracle_anchor(
                     "exact_linear_heavy",
                     ExactLinearNow(horizon=sub_h, move_suppression=15.0, zone_backoff=0.10, relinearize_every=8, auto_horizon=False),
                 ),
-                (
-                    "oracle_nmpc_dense",
-                    OracleNMPC(horizon=24, iters=4, every=1, linear_horizon=min(sub_h, 100), zone_backoff=0.10, auto_horizon=False),
-                ),
             ]
-            f_idx = torch.tensor(flagged, dtype=torch.long, device=j_oracle.device)
-            for cname, rctl in ref_ctls:
+            for cname, rctl in fast_ref_ctls:
                 res_sub = priv_runner.run(sub_batches, rctl, steps=n_steps)
                 jc_sub = res_sub.unit_losses.double().to(j_oracle.device)
                 better_sub = jc_sub < j_oracle[f_idx]
@@ -698,6 +694,42 @@ def compute_frozen_oracle_anchor(
                         sel_outside[f_idx] = torch.where(better_sub, res_sub.unit_outside.to(sel_outside.device), sel_outside[f_idx])
                     if cname not in anchor_sources:
                         anchor_sources.append(cname)
+
+            # Run dense every-step NMPC ONLY on any unit still inverted vs Hold (typically 0..3 units)
+            still_bad = torch.nonzero(j_oracle > hold_t - 1e-9, as_tuple=False).reshape(-1).tolist()
+            if still_bad:
+                sb_batches = [b.select_units(still_bad) for b in batches]
+                sb_idx = torch.tensor(still_bad, dtype=torch.long, device=j_oracle.device)
+                rctl_dense = OracleNMPC(
+                    horizon=24,
+                    iters=4,
+                    every=1,
+                    linear_horizon=min(sub_h, 100),
+                    zone_backoff=0.10,
+                    auto_horizon=False,
+                )
+                res_sub = priv_runner.run(sb_batches, rctl_dense, steps=n_steps)
+                jc_sub = res_sub.unit_losses.double().to(j_oracle.device)
+                better_sub = jc_sub < j_oracle[sb_idx]
+                if bool(better_sub.any()):
+                    j_oracle[sb_idx] = torch.where(better_sub, jc_sub, j_oracle[sb_idx])
+                    safe_sub = ((~res_sub.failed) & (~res_sub.tripped)).to(oracle_safe_wb.device)
+                    oracle_safe_wb[:, sb_idx] = torch.where(better_sub[None, :], safe_sub, oracle_safe_wb[:, sb_idx])
+                    if sel_outside is not None and res_sub.unit_outside is not None:
+                        sel_outside[sb_idx] = torch.where(better_sub, res_sub.unit_outside.to(sel_outside.device), sel_outside[sb_idx])
+                    if "oracle_nmpc_dense" not in anchor_sources:
+                        anchor_sources.append("oracle_nmpc_dense")
+
+        # Strictly-causal Hold floor: a causal oracle can always hold valves stationary.
+        hold_better = hold_t < j_oracle
+        if bool(hold_better.any()):
+            j_oracle = torch.where(hold_better, hold_t, j_oracle)
+            safe_h = ((~res_hold.failed) & (~res_hold.tripped)).to(oracle_safe_wb.device)
+            oracle_safe_wb = torch.where(hold_better[None, :], safe_h, oracle_safe_wb)
+            if sel_outside is not None and res_hold.unit_outside is not None:
+                sel_outside = torch.where(hold_better, res_hold.unit_outside.to(sel_outside.device), sel_outside)
+            if "hold" not in anchor_sources:
+                anchor_sources.append("hold")
 
     oracle_safe_pct = 100.0 * float(oracle_safe_wb.to(torch.float64).mean().item())
     if sel_outside is not None and res_exact.unit_active_cv_steps is not None:
