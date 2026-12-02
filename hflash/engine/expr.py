@@ -166,13 +166,13 @@ class Graph:
                 for c, k in nd[2]:
                     for v, d in D[k].items():
                         acc.setdefault(v, []).append((c, d))
-                D[i] = {v: self.lincomb(0.0, t) for v, t in acc.items()}
+                D[i] = {v: self.lincomb(0.0, t) for v, t in sorted(acc.items())}
             elif op == "hold":
                 D[i] = D[nd[1]]
             elif op in ("mul", "div"):
                 a, b = nd[1], nd[2]
                 out = {}
-                for v in set(D[a]) | set(D[b]):
+                for v in sorted(set(D[a]) | set(D[b])):
                     if op == "mul":
                         t = [(1.0, self.mul(b, D[a][v]))] if v in D[a] else []
                         if v in D[b]:
