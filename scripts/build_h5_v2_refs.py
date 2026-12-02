@@ -116,7 +116,7 @@ def main() -> int:
                     P0 = ref_batches[0].params(ref_batches[0].seg_at(0))
                     if "dead" in P0:
                         d_u = P0["dead"].amax(dim=(-2, -1)).cpu().numpy()
-                        flagged_set.update(np.flatnonzero(d_u >= 60.0).tolist())
+                        flagged_set.update(np.flatnonzero(d_u > 80.0).tolist())
                 flagged = sorted(flagged_set)
                 if flagged:
                     from hflash.bench.runner import PrivilegedRunner
@@ -153,9 +153,9 @@ def main() -> int:
                         print(f"  [{sname}] dense NMPC fallback on {len(still_bad)} still-inverted unit(s): {still_bad}", flush=True)
                         sb_b = [b.select_units(still_bad) for b in ref_batches]
                         rctl_d = (
-                            OracleNMPC(horizon=16, iters=4, every=6, linear_horizon=60, zone_backoff=0.10, auto_horizon=False)
+                            OracleNMPC(horizon=16, iters=4, every=12, linear_horizon=60, zone_backoff=0.10, auto_horizon=False)
                             if is_mech
-                            else OracleNMPC(horizon=24, iters=4, every=1, linear_horizon=min(sub_h, 100), zone_backoff=0.10, auto_horizon=False)
+                            else OracleNMPC(horizon=24, iters=4, every=6, linear_horizon=min(sub_h, 100), zone_backoff=0.10, auto_horizon=False)
                         )
                         rsub = pr.run(sb_b, rctl_d, steps=args.steps)
                         sub_l = rsub.unit_losses.double().tolist()

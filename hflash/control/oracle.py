@@ -703,7 +703,7 @@ def compute_frozen_oracle_anchor(
                 rctl_dense = OracleNMPC(
                     horizon=24,
                     iters=4,
-                    every=1,
+                    every=6,
                     linear_horizon=min(sub_h, 100),
                     zone_backoff=0.10,
                     auto_horizon=False,
