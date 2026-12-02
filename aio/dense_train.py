@@ -962,7 +962,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         baseline_steps=256,
         base_seed=args.seed,
     )
-    prefetch = AsyncBatchPrefetcher(factory, num_workers=args.prefetch_workers, queue_size=4)
+    prefetch = AsyncBatchPrefetcher(factory, workers=args.prefetch_workers, maxsize=4).start()
     replay: deque[dict[str, Any]] = deque(maxlen=args.replay_cap)
     eval_cache: dict[str, Any] = {}
     metrics_f = (out_dir / "metrics.jsonl").open("a", encoding="utf-8")
@@ -1135,7 +1135,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     save_dense_ckpt(str(out_dir / "best.pt"), policy, sysid, critic, meta=ev_row)
                     print(f"    -> NEW BEST checkpoint saved (mean4={best_h5:+.2f})", flush=True)
     finally:
-        prefetch.close()
+        prefetch.stop()
         metrics_f.close()
         eval_f.close()
     return 0
