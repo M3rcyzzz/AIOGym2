@@ -685,6 +685,8 @@ def compute_frozen_oracle_anchor(
         refs["exact_linear_damped_losses"] = [float(x) for x in res_damped.unit_losses.double().tolist()]
     if res_static is not None:
         refs["static_mpc_losses"] = [float(x) for x in res_static.unit_losses.double().tolist()]
+        refs["static_mpc_safe_pct"] = float(res_static.safe_pct)
+        refs["static_mpc_in_spec_pct"] = float(res_static.in_spec_pct)
 
     if include_hold:
         from hflash.bench.audit import audit_suite_anchors
