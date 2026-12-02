@@ -1789,6 +1789,11 @@ def collect_rollout_chunk(
             rel_snaps[:, t // stride] = parts["rel"]
 
         obs_raw = hflash.observe(batch, st, k, units="normalized", unpaired=False)
+        if unpaired_dev is not None and bool(unpaired_dev.any()):
+            keep_pair = (~unpaired_dev).to(device=obs_raw["pairing"].device, dtype=obs_raw["pairing"].dtype)
+            obs_raw = dict(obs_raw)
+            obs_raw["pairing"] = obs_raw["pairing"] * keep_pair[:, None, None]
+            obs_raw["gain_sign"] = obs_raw["gain_sign"] * keep_pair[:, None]
         pkt = obs_to_aio_packet(
             obs_raw,
             units="normalized",
@@ -1797,7 +1802,7 @@ def collect_rollout_chunk(
             device=device,
             dtype=torch.float32,
         )
-        o_can, s_sign = canonical(pkt, unpaired_dev)
+        o_can, s_sign = canonical(pkt, None)
 
         if t == 0:
             rows_m, link_m = hflash_public_masks(obs_raw, batch.ncv, batch.nmv, pad_to_aio_shape=True)
