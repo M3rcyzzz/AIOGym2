@@ -1,26 +1,32 @@
 {
- "as_of": "2026-12-02T15:16:00+08:00",
+ "as_of": "2026-12-02T17:18:00+08:00",
  "status": {
-  "pill": "Stage 16 r10 sets new 8-track H5 record 39.0 (48×20 39.5 new high, blind +0.7 positive, 6 attributed mech 60.1) · training live toward r20",
-  "pill_zh": "第十六阶段第 10 轮创 8 赛道 H5 新高 39.0（48×20 达 39.5 新高、盲控翻正 +0.7、6 族署名机理 60.1）· 正续训冲刺 r20"
+  "pill": "Stage 16 GRPO stopped (81-round plateau diagnosed) · aligned to Stage 15B r50 (7-track 45.0) · launching dense-gradient PoC",
+  "pill_zh": "已停掉第十六阶段 GRPO（确认 81 轮停滞）· 全站口径对齐 15B r50（45.0）· 启动稠密梯度架构重构"
  },
  "insights": {
-  "finding_title": "Stage 16 r10 (725k env steps, 512-step horizon + universal integrating zones) set a new all-time 8-track H5 record (38.99 vs. 15B r50 38.89), pushing 48×20 to 39.45 (+1.79 vs. static-model MPC) and flipping blind control positive (+0.72).",
-  "finding": "On the exact same frozen evaluation tracks (0 = Hold, 100 = oracle MPC), Stage 16 r10 hit new highs on extra-large synth-48x20 (39.45, all-time low loss 5.50, beating static-model MPC 37.66 by +1.79 and self-tuning PID −1.62 by +41.1), blind unpaired-12x5 (+0.72, +4.72 vs. 15B r50, all-time low loss 46.81), synth-24x10 (35.72), 6 attributed evaluation mechanistic scenes (60.05, 100% safe, TEP 43.13), and Methanol (24.22, 3.5× PID), while 14 MIT evaluation mechanistic scenes held 63.10 (92.9% safe, 7-track main mean 44.45 vs. 15B r50 public peak 45.02).",
-  "bottleneck_title": "Standard 12×5 (32.4) and concurrent faults (21.9) still trail non-integrating performance; simultaneously auditing H5 v2 oracle anchors to eliminate baselines >100.",
-  "bottleneck": "Only 10 outer rounds into the 512-step integrating-zone curriculum, slow integrating-level loops on synth-12x5 (32.43) and fault-12x5 (21.88) have not yet caught up with non-integrating plants (65.3 / 54.2). Separately, our benchmark audit (PR #78) upgraded the causal Oracle-Anchor envelope and stratified mechanistic sampling so upcoming H5 v2 anchors eliminate v1 cases where static-model MPC or PID scored above 100.",
-  "next_title": "Unified all scenes across Hflash, Studio, docs, and site into Training (18 mechanistic + 9 generated) vs. Evaluation (20 mechanistic + frozen tracks); Stage 16 resuming toward r20.",
-  "next": "Stage 16 (muloco-nd16-b) has resumed seamlessly on local RTX 4090 toward r20/r30 (universal stock_p=0.42 & iz_p=0.50 across all 9 generated training scenes, 512-step horizon, K=1/4/8/16 blocks, γ=0.99). Next audit at r20 (~17:30 CST), alongside building audited H5 v2 reference packs."
+  "finding_title": "Public weights remain Stage 15B r50 (7-track H5 45.0; 14 MIT eval mech 64.6, 6 attributed eval mech 59.5, 48×20 37.9).",
+  "finding": "Stage 16 r10 was halted after regressing on 4 of 8 tracks (7-track 44.45 vs. 15B r50 45.02). Forensic ablations across 64 synth-12x5 plants show the model already scores >60 on 31/64 units (median 54.2) without any t=0 model, whereas stripping t=0 models from traditional baselines drops static-model MPC to −4.9 and adaptive RLS MPC to −22.3.",
+  "bottleneck_title": "Five proven root causes explain the 81-round GRPO plateau (r90→r171) — tuning hyperparameters cannot break it.",
+  "bottleneck": "(1) Scalar-return G=4 GRPO over 2,560–10,240 continuous actions has <3% per-step SNR; (2) DeltaNet is near-dead weight (zeroing it lowers raw loss 44.39→43.41; blind/cross sign accuracy stuck at 55–63%, K_eff collapses outside [2, 10]); (3) zone-CV stiffness scale/bandf (17×–143×) is hidden from public Obs, driving 54% of total loss; (4) unpaired train/eval SIGN mismatch (+1 vs. 0); (5) cross-channel lag attention caps at 64 steps, missing dead=128.",
+  "next_title": "Constitutional pivot: keep Hflash 100% black-box (no_grad) and deployment a single neural net, but replace GRPO + DeltaNet.",
+  "next": "Executing a falsifiable 2–3h PoC on RTX 4090: (1) expose public zone tolerance/stiffness & fix unpaired SIGN=0; (2) replace DeltaNet with pure neural in-context dynamics/gain supervision + wider delay coverage; (3) replace scalar GRPO with a training-side Per-CV Decomposed Privileged Critic Q_i(s_priv, b, a) providing dense per-MV action gradients."
  },
  "insights_zh": {
-  "finding_title": "第十六阶段第 10 轮（72.5 万步、512 步长视野 + 全族积分液位）创 8 赛道 H5 全历史新高（38.99 vs 15B r50 的 38.89），48×20 冲上 39.45（领先静态模型MPC +1.79）、盲控翻正至 +0.72。",
-  "finding": "在同一套冻结评测赛道（阀门不动 0 分，oracle MPC 100 分）上，第十六阶段第 10 轮在超大规模 48×20 创 39.45 新高（原始代价 5.50 新低，领先静态模型MPC 37.66 达 +1.79、领先自整定PID −1.62 达 +41.1）、盲控 unpaired-12x5 强势翻正至 +0.72（较 15B r50 暴涨 +4.72、代价 46.81 新低）、24×10 升至 35.72、6 族署名评测机理重上 60 达 60.05（100% 零跳停、TEP 43.13）、甲醇精馏创 24.22 新高（PID 的 3.5 倍）；14 族 MIT 评测机理稳守 63.10（92.9% 安全），7 主赛道均分 44.45（公开峰值仍为 15B r50 的 45.02）。",
-  "bottleneck_title": "标准 12×5（32.4）与并发故障（21.9）仍受慢积分液位拖累；同时准备切换经审计的 H5 v2 满分锚点。",
-  "bottleneck": "512 步长视野与全族积分区间液位仅推进 10 轮，标准 12×5（32.43）与并发故障（21.88）上的慢积分液位尚未追平非积分装置（65.3 / 54.2）。此外，基准升级 PR #78 已加固因果 oracle MPC 包络并改为机理全族分层覆盖，后续切入 H5 v2 锚点后将彻底消除 v1 局部基线超过 100 分的现象。",
-  "next_title": "已将全仓库、Hflash Studio、文档与网站统一为「训练（机理场景 / 生成场景）· 评测」分类；第十六阶段已续训冲刺第 20 轮。",
-  "next": "第十六阶段（muloco-nd16-b）已在本地 RTX 4090 恢复续跑冲刺第 20 / 30 轮（9 类生成训练场景全面开启 stock_p=0.42 与 iz_p=0.50、512 步视野、1/4/8/16 步分块与 γ=0.99），预计 17:30 前完成 r20 复测并同步构建经审计的 H5 v2 参照锚点。"
+  "finding_title": "全站与开源权重统一为第十五阶段 B 第 50 轮（7 主赛道 H5 均分 45.0：14 族 MIT 评测机理 64.6、6 族署名评测机理 59.5、48×20 达 37.9）。",
+  "finding": "第十六阶段 r10 在 4 条主赛道倒退（7 主赛道降至 44.45），已果断止损停训。64 台标准 12×5 逐例解剖证实：在零 t=0 装置模型条件下，现役模型已有 31/64 台超过 60 分（中位 54.2），而同期剥去 t=0 模型的静态模型MPC 跌至 −4.9、在线 RLS 自适应MPC 跌至 −22.3。",
+  "bottleneck_title": "r90→r171 整整 81 轮横盘震荡已查明 5 处结构性根因，继续微调 GRPO 无效。",
+  "bottleneck": "（1）512 步标量总回报 G=4 GRPO 在 2,560–10,240 个连续动作上梯度信噪比不足 3%；（2）DeltaNet 接近死权重（清零后原始代价反降 44.39→43.41，未公开通道符号准确率卡在 55–63%，K_eff 仅在 2–10 甜区有效）；（3）区间 CV 的 17–143 倍刚度 scale/bandf 被接口隐藏，独自贡献 54% 代价；（4）盲控训练 SIGN=+1 与评测 SIGN=0 错位；（5）跨通道滞后注意力止步 64 步，漏掉 dead=128。",
+  "next_title": "架构重构：坚持 Hflash 零可微黑盒调用与部署端单一神经网络，彻底换掉标量 GRPO 与失效 DeltaNet。",
+  "next": "立即在 RTX 4090 开展 2–3 小时快速证伪实验：（1）补齐公开区间容差刚度并修复盲控 SIGN=0；（2）以纯神经在线动态/增益自监督表征与长滞后覆盖取代 DeltaNet；（3）以训练侧逐 CV 分解特权连续 Q Critic（∂Q_i/∂a_j）提供稠密逐阀动作梯度，过门禁后再放量并切换 H5 v2 锚点。"
  },
  "timeline": [
+  {
+   "date": "2026-12-02 17:18",
+   "tone": "bad",
+   "text": "Halted Stage 16 GRPO after forensic ablations proved the 81-round plateau (r90→r171; Stage 16 r10 regressed on 4/8 tracks at 7-track 44.45 vs. 15B r50 45.02) stems from five structural flaws: <3% SNR in scalar G=4 GRPO, near-dead DeltaNet (zeroing lowers raw loss 44.39→43.41; cross sign acc 55–63%), hidden 17×–143× zone-CV scale/bandf stiffness (54% of loss), unpaired train/eval SIGN mismatch (+1 vs. 0), and 64-step lag cutoff missing dead=128. Re-aligned all charts/tables to public Stage 15B r50 and initiated a black-box dense-gradient (Per-CV Privileged Critic + In-Context SysID) PoC.",
+   "text_zh": "止损停掉第十六阶段 GRPO：逐模块消融证实 r90→r171 长达 81 轮横盘（16 r10 在 4/8 赛道倒退、7 主赛道跌至 44.45 vs 15B r50 的 45.02）源于五处硬伤——标量 G=4 GRPO 信噪比不足 3%、DeltaNet 接近死权重（清零反降原始代价 44.39→43.41、交叉符号准确率卡在 55–63%）、区间 CV 17–143 倍刚度被隐藏（占总代价 54%）、盲控训练/评测 SIGN 错位（+1 vs 0）及滞后注意力 64 步截断漏掉 dead=128。全站口径已严格对齐公开版 15B r50，正启动零可微黑盒稠密梯度（逐 CV 特权 Critic + 在线辨识表征）快速证伪实验。"
+  },
   {
    "date": "2026-12-02 15:15",
    "tone": "good",
@@ -786,14 +792,14 @@
  ],
  "runs": [],
  "sim_rl": {
-  "state": "training",
-  "pill": "Stage 16 live toward r20 (r10 hit 8-track H5 record 39.0: 48×20 39.5, blind +0.7, 6 attributed mech 60.1)",
-  "pill_zh": "第十六阶段续跑冲刺 r20（r10 已创 8 赛道 H5 新高 39.0：48×20 达 39.5、盲控 +0.7、6 族署名机理 60.1）",
-  "title": "Stage 16 training on unified Training scenes (18 mechanistic + 9 generated with universal integrating zones, 512-step horizon, K=1/4/8/16 GRPO)",
-  "title_zh": "第十六阶段正在训练场景（18 机理场景 + 9 生成场景，全开积分液位与 512 步长视野）上持续推进",
-  "text": "Stage 16 r10 (725k env steps on RTX 4090) set a new 8-track H5 record of 38.99 (48×20 39.45 beating static-model MPC by +1.79, blind +0.72 positive, 24×10 35.72, 6 attributed evaluation mechanistic scenes 60.05 / 100% safe, Methanol 24.22, 7-track mean 44.45). Resumed seamlessly toward r20 (~17:30 CST) to keep closing the integrating-level gap on 12×5 and faults.",
-  "text_zh": "第十六阶段第 10 轮（RTX 4090、72.5 万步）已创 8 赛道 H5 新高 38.99（48×20 冲上 39.45 领先静态模型MPC +1.79、盲控翻正 +0.72、24×10 达 35.72、6 族署名评测机理 60.05 / 零跳停、甲醇 24.22，7 主赛道 44.45）。已无缝续跑冲刺第 20 轮（预计 17:30 复测），继续缩小 12×5 与故障上的积分液位差距。",
-  "expected_replay": "2026-12-02T18:15:00+08:00"
+  "state": "paused",
+  "pill": "Stage 16 GRPO stopped · redesigning with black-box Per-CV Privileged Critic + In-Context SysID",
+  "pill_zh": "已停掉 GRPO 续训 · 切换至零可微逐 CV 特权 Critic 与在线辨识重构",
+  "title": "Paused GRPO after diagnosing 81-round plateau; preparing 2–3h dense-gradient PoC on RTX 4090",
+  "title_zh": "已确认 81 轮 GRPO 停滞并止损停训，正准备在 RTX 4090 上启动 2–3 小时稠密梯度快速证伪实验",
+  "text": "Stopped Stage 16 GRPO cleanly (all checkpoints archived) after forensic ablations isolated five structural bottlenecks (scalar GRPO <3% SNR, near-dead DeltaNet, hidden 17×–143× zone stiffness, unpaired SIGN mismatch, 64-step lag cutoff). Next step: fix the public zone/unpaired interface and run a fast black-box (Hflash no_grad) Per-CV Privileged Critic + In-Context SysID PoC.",
+  "text_zh": "经逐模块消融锁定五处结构性瓶颈（标量 GRPO 信噪比不足 3%、DeltaNet 接近死权重、区间 17–143 倍刚度被藏、盲控 SIGN 错位、64 步滞后截断）后已平滑停掉第十六阶段（权重完整保留）。下一步修复公开接口盲区并在 Hflash 零可微黑盒下开展逐 CV 特权 Critic + 在线辨识快速证伪实验。",
+  "paused_since": "2026-12-02T17:17:00+08:00"
  },
  "tables": [
   {
@@ -1399,21 +1405,21 @@
  "train_labels": [
   {
    "prefix": "sq-nodiff-16",
-   "en": "Cloud 96 GB · Stage 16 Integrating-Zone & 512-Step K=16 GRPO",
-   "zh": "云端 96 GB · 第十六阶段积分液位 512 步长块强化学习",
-   "show": true
+   "en": "Cloud 96 GB · Stage 16 GRPO (stopped)",
+   "zh": "云端 96 GB · 第十六阶段 GRPO（已停）",
+   "show": false
   },
   {
    "prefix": "muloco-nd16-g",
-   "en": "Local RTX 5090 · Stage 16 Integrating-Zone & 512-Step K=16 GRPO",
-   "zh": "本地 RTX 5090 · 第十六阶段积分液位 512 步长块强化学习",
-   "show": true
+   "en": "Local RTX 5090 · Stage 16 GRPO (stopped)",
+   "zh": "本地 RTX 5090 · 第十六阶段 GRPO（已停）",
+   "show": false
   },
   {
    "prefix": "muloco-nd16-b",
-   "en": "Local RTX 4090 · Stage 16 Integrating-Zone & 512-Step K=16 GRPO",
-   "zh": "本地 RTX 4090 · 第十六阶段积分液位 512 步长块强化学习",
-   "show": true
+   "en": "Local RTX 4090 · Stage 16 GRPO (stopped)",
+   "zh": "本地 RTX 4090 · 第十六阶段 GRPO（已停）",
+   "show": false
   },
   {
    "prefix": "sq-nodiff-15b",
@@ -1627,18 +1633,18 @@
   }
  ],
  "exam_note": {
-  "en": "Bar/dot charts, all 4 replays, and public weights (GitHub / Hugging Face / ModelScope) reflect Stage 15B r50 (cumulative round 151: 7-track 45.0, 14 MIT evaluation mechanistic scenes 64.6, 6 attributed evaluation mechanistic scenes 59.5, 48×20 37.9). The evolution curve below already includes Stage 16 r10 (round 171: new 8-track record 39.0, 48×20 39.5, blind +0.7, 6 attributed mech 60.1).",
-  "zh": "柱状/点图、下方 4 组动态回放及全平台开源权重为第十五阶段 B 第 50 轮（累计第 151 轮：7 主赛道 45.0、14 族 MIT 评测机理 64.6、6 族署名评测机理 59.5、48×20 达 37.9）。下方进化曲线已更新至第十六阶段第 10 轮（累计第 171 轮：8 赛道总均分创 39.0 新高、48×20 冲上 39.5、盲控翻正 +0.7、6 族署名评测机理 60.1）。"
+  "en": "All charts, tables, evolution curve endpoints, all 4 replays, and public weights (GitHub / Hugging Face / ModelScope) are strictly aligned to Stage 15B r50 (cumulative round 151: 7-track 45.0, 14 MIT evaluation mechanistic scenes 64.6, 6 attributed evaluation mechanistic scenes 59.5, 48×20 37.9). Stage 16 r10 regressed on 4/8 tracks (7-track 44.45) and was stopped.",
+  "zh": "下方柱状/点图、表格、进化曲线终点、全部 4 组动态回放及全平台开源权重均严格统一为第十五阶段 B 第 50 轮（累计第 151 轮：7 主赛道 45.0、14 族 MIT 评测机理 64.6、6 族署名评测机理 59.5、48×20 达 37.9）。第十六阶段 r10 在 4/8 赛道倒退（7 主赛道 44.45），已停训不计入公开版。"
  },
  "curve": {
-  "title": "Black-box RL official AIOGym-Bench H5 0–100 lineage (12B r0→82 → 14 r8 → 15 r11 → 15B r50/r60 → 16 r10 [171])",
-  "title_zh": "黑盒强化学习官方 AIOGym-Bench H5 0–100 分进化曲线（12B r0→82 → 14 r8 → 15 r11 → 15B r50/r60 → 16 r10 [171]）",
-  "note": "Every checkpoint is scored on the exact same frozen evaluation H5 tracks (360 steps, strictly excluded from training) with 0 = valves frozen and 100 = oracle MPC. Rounds 0–82: Stage 12B; 90: Stage 14 r8; 101: Stage 15 r11; 111–161: Stage 15B r10→r60 (151 = public peak 45.0); 171: Stage 16 r10 (new 8-track record 39.0, 48×20 39.5, blind +0.7).",
-  "note_zh": "全部轮次均在同一套冻结评测 H5 赛道（360 步、训练全程零接触）与同一套 0 分（阀门不动）/ 100 分（oracle MPC）锚点上评测。0–82 轮为 12B，90 为 14 r8，101 为 15 r11，111–161 为 15B r10→r60（151 为当前公开版 45.0），171 为第十六阶段 r10（8 赛道总均分创 39.0 新高、48×20 达 39.5、盲控翻正 +0.7）。",
+  "title": "Black-box RL official AIOGym-Bench H5 0–100 lineage (12B r0→82 → 14 r8 → 15 r11 → 15B r50 [151])",
+  "title_zh": "黑盒强化学习官方 AIOGym-Bench H5 0–100 分进化曲线（12B r0→82 → 14 r8 → 15 r11 → 15B r50 [151]）",
+  "note": "Every checkpoint is scored on the exact same frozen evaluation H5 tracks (360 steps, strictly excluded from training) with 0 = valves frozen and 100 = oracle MPC. Rounds 0–82: Stage 12B; 90: Stage 14 r8; 101: Stage 15 r11; 111–151: Stage 15B r10→r50 (current public release, 7-track 45.0; later Stage 16 GRPO oscillated flat and was halted).",
+  "note_zh": "全部轮次均在同一套冻结评测 H5 赛道（360 步、训练全程零接触）与同一套 0 分（阀门不动）/ 100 分（oracle MPC）锚点上评测。0–82 轮为 12B，90 为 14 r8，101 为 15 r11，111–151 为 15B r10→r50（当前公开版，7 主赛道 45.0；后续第十六阶段 GRPO 横盘回落已止损停训）。",
   "ymin": -20,
   "ymax": 105,
-  "x_label": "Cumulative RL outer round (0–82: 12B · 90: 14 · 101: 15 · 151: 15B r50 · 171: Stage 16 r10)",
-  "x_label_zh": "累计黑盒强化学习合并轮数（0–82：12B · 90：14 · 101：15 · 151：15B r50 · 171：第十六阶段 r10）",
+  "x_label": "Cumulative RL outer round (0–82: 12B · 90: 14 · 101: 15 · 151: public Stage 15B r50)",
+  "x_label_zh": "累计黑盒强化学习合并轮数（0–82：12B · 90：14 · 101：15 · 151：公开版 15B r50）",
   "series": [
    {
     "key": "all",
@@ -1779,24 +1785,6 @@
     37.9,
     22.4,
     -4.0
-   ],
-   [
-    161,
-    32.6,
-    59.6,
-    36.4,
-    34.8,
-    23.3,
-    -0.6
-   ],
-   [
-    171,
-    32.4,
-    58.6,
-    35.7,
-    39.5,
-    21.9,
-    0.7
    ]
   ],
   "refs": [
