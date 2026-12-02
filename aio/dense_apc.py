@@ -397,14 +397,14 @@ class SpatioTemporalBlock(nn.Module):
 
         # Valid lag mask: t - lag >= 0 (plus self-fallback if t == 0 so softmax never sees all -inf)
         ql_bt = ql.reshape(B * T, h, N, dh)
-        # Include self-key at lag 0 implicitly? Instead use mask with safe fallback on t==0 (zero out t==0 delta!)
-        lb = self.lag_bias[None, :, None, :, None].expand(B * T, h, N, L, N)
-        pb = pair_sym.reshape(B * T, 1, N, 1, N) * self.lag_pair_bias[None, :, None, :, None]
+        dt_q = ql_bt.dtype
+        lb = self.lag_bias.to(dt_q)[None, :, None, :, None]
+        pb = pair_sym.to(dt_q).reshape(B * T, 1, N, 1, N) * self.lag_pair_bias.to(dt_q)[None, :, None, :, None]
         abias = (lb + pb).reshape(B * T, h, N, L * N)
         has_any = on_g.any(dim=-1, keepdim=True)  # (B*T, 1, 1, 1)
         safe_mask = on_g | (~has_any)
         abias = abias.masked_fill(~safe_mask, -1e4)
-        yl = F.scaled_dot_product_attention(ql_bt, kl_g, vl_g, attn_mask=abias.to(ql_bt.dtype))
+        yl = F.scaled_dot_product_attention(ql_bt, kl_g, vl_g, attn_mask=abias)
         yl = yl.transpose(1, 2).reshape(B, T, N, d)
         yl = yl * has_any.reshape(B, T, 1, 1).to(yl.dtype)
         x = x + self.out_l(yl) * on[..., None]
@@ -570,6 +570,7 @@ class DenseAPCNet(nn.Module):
         *,
         gru_h0: Optional[torch.Tensor] = None,
         t_offset: int = 0,
+        grad_ckpt: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Full sequence forward `(B, T, ...)` -> `(mu, log_std, h_cv, h_mv, gru_hn)`."""
         B, T, ncv, _ = cv_feat.shape
@@ -585,8 +586,18 @@ class DenseAPCNet(nn.Module):
         x = x + self.gru_out(g_out) * on[..., None]
 
         pair_sym = self._build_pair_sym(pairing)
+        use_ckpt = bool(grad_ckpt) and torch.is_grad_enabled()
         for blk in self.blocks:
-            x = blk.forward_seq(x, on, pair_sym, t_offset=t_offset)
+            if use_ckpt:
+                x = torch.utils.checkpoint.checkpoint(
+                    lambda x_, on_, ps_: blk.forward_seq(x_, on_, ps_, t_offset=t_offset),
+                    x,
+                    on,
+                    pair_sym,
+                    use_reentrant=False,
+                )
+            else:
+                x = blk.forward_seq(x, on, pair_sym, t_offset=t_offset)
 
         x = self.final_norm(x) * on[..., None]
         h_cv = x[:, :, :ncv]

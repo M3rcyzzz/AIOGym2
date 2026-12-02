@@ -446,20 +446,26 @@ def _episode_forward_belief(
     device: torch.device,
     amp: bool,
     *,
-    chunk_len: int = 128,
+    b_chunk: int = 8,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Compute full-episode `(mu, log_std, h_cv, h_mv)` under `no_grad` for TD(lambda) targets."""
-    B, T = ep["B"], ep["T"]
-    cv_obs = ep["cv_obs"].to(device=device, dtype=torch.float32)
-    mv_obs = ep["mv_obs"].to(device=device, dtype=torch.float32)
-    pair = ep["pair"].to(device=device, dtype=torch.float32)
-    cm = ep["cm"].to(device=device, dtype=torch.float32)
-    mm = ep["mm"].to(device=device, dtype=torch.float32)
-
-    # Full sequence forward fits easily for ~8.5M net at B<=32, T=360!
+    """Compute full-episode `(mu, log_std, h_cv, h_mv)` under `no_grad` in VRAM-lean `b_chunk` slices."""
+    B = ep["B"]
+    mus, lss, hcvs, hmvs = [], [], [], []
+    policy.eval()
     with torch.no_grad(), torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp and device.type == "cuda"):
-        mu, log_std, h_cv, h_mv, _ = policy.forward_seq(cv_obs, mv_obs, pair, cm, mm)
-    return mu.float(), log_std.float(), h_cv.float(), h_mv.float()
+        for b0 in range(0, B, b_chunk):
+            b1 = min(b0 + b_chunk, B)
+            cv_obs = ep["cv_obs"][b0:b1].to(device=device, dtype=torch.float32)
+            mv_obs = ep["mv_obs"][b0:b1].to(device=device, dtype=torch.float32)
+            pair = ep["pair"][b0:b1].to(device=device, dtype=torch.float32)
+            cm = ep["cm"][b0:b1].to(device=device, dtype=torch.float32)
+            mm = ep["mm"][b0:b1].to(device=device, dtype=torch.float32)
+            mu, log_std, h_cv, h_mv, _ = policy.forward_seq(cv_obs, mv_obs, pair, cm, mm)
+            mus.append(mu.float())
+            lss.append(log_std.float())
+            hcvs.append(h_cv.float())
+            hmvs.append(h_mv.float())
+    return torch.cat(mus, dim=0), torch.cat(lss, dim=0), torch.cat(hcvs, dim=0), torch.cat(hmvs, dim=0)
 
 
 @torch.no_grad()
@@ -692,26 +698,17 @@ def train_actor_and_sysid_step(
     cm_full = ep["cm"][:, :t1].to(device=device, dtype=torch.float32)
     mm_full = ep["mm"][:, :t1].to(device=device, dtype=torch.float32)
 
-    # Run prefix `[0, t0)` under no_grad to get exact GRU hidden state, or run full `[0, t1)` cleanly!
+    # Include up to 128 prefix steps for temporal attention context; get exact GRU state at `s_start`
     policy.train()
     sysid.train()
-    if t0 > 0:
-        with torch.no_grad(), torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp and device.type == "cuda"):
-            _, _, _, _, gru_h0 = policy.forward_seq(
-                cv_obs[:, :t0], mv_obs[:, :t0], pair[:, :t0], cm_full[:, :t0], mm_full[:, :t0]
-            )
-    else:
-        gru_h0 = None
-
-    # Include up to 128 prefix steps for temporal attention context if `t0 > 0`
     ctx = min(t0, 128)
     s_start = t0 - ctx
-    if ctx > 0 and s_start > 0:
+    if s_start > 0:
         with torch.no_grad(), torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp and device.type == "cuda"):
             _, _, _, _, gru_h0 = policy.forward_seq(
                 cv_obs[:, :s_start], mv_obs[:, :s_start], pair[:, :s_start], cm_full[:, :s_start], mm_full[:, :s_start]
             )
-    elif s_start == 0:
+    else:
         gru_h0 = None
 
     with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp and device.type == "cuda"):
@@ -723,6 +720,7 @@ def train_actor_and_sysid_step(
             mm_full[:, s_start:t1],
             gru_h0=gru_h0,
             t_offset=s_start,
+            grad_ckpt=True,
         )
 
     mu = mu_w[:, ctx:].float()
