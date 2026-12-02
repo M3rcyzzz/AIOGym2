@@ -101,7 +101,7 @@ def main() -> int:
             ref_batches = batches if ref_name == sname else build_suite_batches(ref_name, n_units=n_units, n_windows=args.n_windows, device=run_dev)
             pack_path = packs_dir / f"{ref_name}_n{n_units}_w{args.n_windows}.npz"
             if not pack_path.exists() or args.force_refs:
-                freeze_pack(ref_batches, pack_path, suite=ref_name)
+                freeze_pack(ref_batches, pack_path, suite_name=ref_name)
             refs = compute_frozen_oracle_anchor(
                 ref_batches,
                 steps=args.steps,
