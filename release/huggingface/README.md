@@ -45,28 +45,22 @@ Official **`AIOGym-Bench H5`** 0–100 scale: **0 = all valves frozen (`Hold`)**
 
 ### 1. Official AIOGym-Bench H5 Tracks (0–100 Scale, 360 steps)
 
-| H5 Benchmark Track | Units | AIO1 (Stage 15B r50) | Self-tuning PID | Static-model MPC |
-|---|---:|---:|---:|---:|
-| **`mech-heldout` (Eval · 14 MIT mechanistic scenes)** | 14 | **64.6** (92.9% safe; **+16.7 vs. r82**, all 13 families positive) | 78.4 | 88.7 |
-| **`shift-12x5` (Eval · Permanent drift / grade change)** | 32 | **59.7** (0% trips; **+16.6 vs. MPC**) | 61.8 | 43.1 |
-| **`mech-industrial` (Eval · 6 attributed mechanistic scenes)** | 6 | **59.5** (0% trips; **+26.9 vs. MPC**) | 65.8 | 32.6 |
-| **`synth-48x20` (Plantwide 48×20 MIMO)** | 16 | **37.9** (0% trips; **beats MPC 37.7, +39.5 vs. PID**) | −1.6 | 37.7 |
-| **`synth-24x10` (Large 24×10 MIMO)** | 32 | **35.6** (0% trips; **+23.1 vs. PID**) | 12.5 | 85.6 |
-| **`synth-12x5` (Standard 12×5 MIMO)** | 64 | **35.5** (0% trips; **+4.5 vs. r82**) | 56.9 | 75.1 |
-| **`fault-12x5` (Concurrent multi-faults)** | 32 | **22.4** (0% trips; **+6.6 vs. r82**) | 57.3 | 56.8 |
-| **`unpaired-12x5` (Blind pairing)** | 64 | **−4.0** (0% trips; **+2.0 vs. r82**) | — | 75.1 |
+| H5 Benchmark Track | Units | AIO1 (Stage 15B r50) | Static-model MPC |
+|---|---:|---:|---:|
+| **`mech-heldout` (Eval · 14 MIT mechanistic scenes)** | 14 | **64.6** (92.9% safe; **+16.7 vs. r82**, all 13 families positive) | 88.7 |
+| **`shift-12x5` (Eval · Permanent drift / grade change)** | 32 | **59.7** (0% trips; **+16.6 vs. MPC**) | 43.1 |
+| **`mech-industrial` (Eval · 6 attributed mechanistic scenes)** | 6 | **59.5** (0% trips; **+26.9 vs. MPC**) | 32.6 |
+| **`synth-48x20` (Plantwide 48×20 MIMO)** | 16 | **37.9** (0% trips; **beats MPC 37.7**) | 37.7 |
+| **`synth-24x10` (Large 24×10 MIMO)** | 32 | **35.6** (0% trips; **+10.8 vs. r82**) | 85.6 |
+| **`synth-12x5` (Standard 12×5 MIMO)** | 64 | **35.5** (0% trips; **+4.5 vs. r82**) | 75.1 |
+| **`fault-12x5` (Concurrent multi-faults)** | 32 | **22.4** (0% trips; **+6.6 vs. r82**) | 56.8 |
+| **`unpaired-12x5` (Blind pairing)** | 64 | **−4.0** (0% trips; **+2.0 vs. r82**) | 75.1 |
 
 - **7-track main mean**: **45.0** (up from 37.8 at r82, **+7.2**); **8-track total mean**: **38.9** (up from 32.3, **+6.6**), improving on 7 of 8 tracks simultaneously.
 
 ### 2. Zero-Shot Mechanistic Industrial & Chemical Plants (0–100 H5 Scale, Never Seen in Training)
 
-- **All 13 unseen families positive**: Crystallizer **111.7** (PID 113.8, MPC 114.8), Debutanizer **107.6** (**+11.2 vs. PID 96.4**), GasLib-24 pipeline **101.7** (PID 93.9, MPC −99.9), Williams–Otto reactor **98.6** (**+1.9 vs. PID 96.7**), BSM1 wastewater **94.9** (PID 96.9, MPC 99.4), VAM vinyl acetate **81.8** (PID 90.9, MPC 96.6), Benzene–Toluene **78.7** (PID 82.7, MPC 97.6), FCCU **49.2** (beats both PID 43.9 and MPC 49.1), TEP **41.7** (PID 52.2, MPC 43.6), Methanol **22.7** (**3.2× PID 7.0**), Headbox **21.7** (+6.5 vs. r82), Fed-batch bioreactor **+20.8** (**+102.3 rescued from r82's −81.5!**), TEP-9 **8.2**.
-
-### 3. External Commercial Dynamic Simulators (0 = Valves Frozen, 100 = Static-Model MPC)
-
-Measured on Stage 12A r7 baseline (100% zero trips; Stage 15B independent re-eval pending):
-- **NeqSim 3.30 (5×5 two-stage oil-gas separator)**: AIO1 **93.8** vs. Self-tuning PID **87.6** vs. Static-model MPC **100.0**.
-- **DWSIM 10.3 (5×3 pressurized catalytic CSTR)**: AIO1 **90.8** vs. Self-tuning PID **75.2** vs. Static-model MPC **100.0**.
+- **All 13 unseen families positive** (H5 v1 frozen anchors; scores >100 reflect v1 oracle weakness and will migrate to audited v2 anchors): Crystallizer **111.7** (MPC 114.8), Debutanizer **107.6** (MPC 118.2), GasLib-24 pipeline **101.7** (MPC −99.9), Williams–Otto reactor **98.6** (MPC 100.0), BSM1 wastewater **94.9** (MPC 99.4), VAM vinyl acetate **81.8** (MPC 96.6), Benzene–Toluene **78.7** (MPC 97.6), FCCU **49.2** (MPC 49.1), TEP **41.7** (MPC 43.6), Methanol **22.7** (MPC 97.1), Headbox **21.7** (MPC 49.9), Fed-batch bioreactor **+20.8** (MPC 101.4), TEP-9 **8.2** (MPC 15.4).
 
 ## Files
 

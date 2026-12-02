@@ -26,7 +26,7 @@ from experiments.external_dynamics.harness import (
     strict_json_dumps,
     summarize_benchmark,
 )
-from hflash.control.baselines import Hold, SIMCPI, StaticMPC
+from hflash.control.baselines import Hold, StaticMPC
 
 
 def _load_plant(plant_key: str) -> tuple[Callable[[], ExternalEnv], list, dict[str, Any]]:
@@ -97,7 +97,7 @@ def run_plant_worker(
     if used_cached_anchors and anchor_blob is not None:
         diag = anchor_blob["step_test_diag"]
         audit = audit_external_env(make_env, diag)
-        for cname in ("hold", "simc_pi", "static_mpc"):
+        for cname in ("hold", "static_mpc"):
             if cname in anchor_blob.get("reference_episodes", {}):
                 results_by_ctl[cname] = anchor_blob["reference_episodes"][cname]
     else:
@@ -111,7 +111,6 @@ def run_plant_worker(
         )
         ref_ctls = {
             "hold": HflashBaselineWrapper(Hold(), paired=True),
-            "simc_pi": HflashBaselineWrapper(SIMCPI(nom, use_dv_ff=False), paired=True),
             "static_mpc": HflashBaselineWrapper(StaticMPC(nom, horizon=60, move_suppression=1.0, use_dv_ff=False), paired=True),
         }
         for cname, ctl in ref_ctls.items():
@@ -182,7 +181,7 @@ def run_plant_worker(
         "checkpoints": ckpt_meta,
         "summary": summary,
         "reference_episodes": {
-            k: results_by_ctl[k] for k in ("hold", "simc_pi", "static_mpc") if k in results_by_ctl
+            k: results_by_ctl[k] for k in ("hold", "static_mpc") if k in results_by_ctl
         },
         "wall_s": round(time.time() - t0, 2),
     }

@@ -43,7 +43,6 @@ def test_top_level_facade_exports_all_high_frequency_apis():
         "SimState",
         "PublicSpec",
         "Hold",
-        "SIMCPI",
         "StaticMPC",
         "StepTestMPC",
         "AdaptiveMPC",
@@ -63,8 +62,9 @@ def test_top_level_facade_exports_all_high_frequency_apis():
         assert name in hflash.__all__, f"hflash.{name} missing from hflash.__all__"
 
     assert isinstance(hflash.__version__, str) and len(hflash.__version__) >= 5
+    assert not hasattr(hflash, "SIMCPI")
     assert len(hflash.FAMILIES) == 9
-    assert len(hflash.MIXTURES) == 5
+    assert len(hflash.MIXTURES) == 6
     assert len(hflash.list_plants()) == 38
     assert len(hflash.list_suites()) == 10
 
@@ -196,7 +196,6 @@ def test_end_to_end_suites_runners_baselines_and_scorecards(
     # Run all public reference controllers + privileged ExactLinearNow
     controllers = [
         ("hold", hflash.Hold(), pub, False),
-        ("simc_pi", hflash.SIMCPI.from_batch(eval_batches[0], horizon=30), pub, False),
         ("static_mpc", hflash.StaticMPC.from_batch(eval_batches[0], horizon=30), pub, False),
         ("adaptive_mpc", hflash.AdaptiveMPC.from_batch(eval_batches[0], horizon=30), pub, False),
         ("exact_linear_now", hflash.ExactLinearNow(horizon=20), priv, True),
@@ -253,7 +252,3 @@ def test_end_to_end_suites_runners_baselines_and_scorecards(
     if bool(excited.any()):
         assert np.allclose(raw_s[excited], 100.0, atol=1e-4)
         assert np.allclose(shaped_s[excited], 100.0, atol=1e-4)
-
-    # On unpaired-12x5, SIMC-PI must transparently fall back to Hold (0.0) without cheating
-    if suite_name == "unpaired-12x5":
-        assert math.isclose(scorecards["simc_pi"]["aiogym_score"], 0.0, abs_tol=1e-4)

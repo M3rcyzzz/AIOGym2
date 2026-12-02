@@ -12,7 +12,7 @@ Held-out, zero-leakage industrial dynamic regression benchmark for AIO neural AP
    - Non-zero paired controllability (`|S_pub[-1, pair[j], j]| >= 0.05`);
    - Nominal `(y0, u0)` strictly inside operating zone, trip, and MV limits;
    - Bit-exact `reset()` determinism (`max |diff| <= 1e-9` across repeated resets).
-4. **Tamper-evident manifest & frozen reference anchors**: Every plant's physical configuration and full episode setpoint trajectories are hashed into `manifest_sha256`. Frozen anchors (`不动`, `自整定PID`, `静态模型MPC`) are reused **only** when `manifest_sha256` matches bit-for-bit.
+4. **Tamper-evident manifest & frozen reference anchors**: Every plant's physical configuration and full episode setpoint trajectories are hashed into `manifest_sha256`. Frozen anchors (`不动`, `静态模型MPC`) are reused **only** when `manifest_sha256` matches bit-for-bit.
 5. **Hard regression gates**: Referee audit PASS, `safe_pct == 100.0%` (zero trips/crashes; trip latches `L_FAIL = 500.0`), strictly beats Hold, and non-regression check when `--compare` is provided.
 
 ## Plants
@@ -29,7 +29,7 @@ Held-out, zero-leakage industrial dynamic regression benchmark for AIO neural AP
 Set `AIOGYM_EXTVAL_DIR` if runtimes live outside `~/.cache/aiogym-extval`.
 
 ```bash
-# 1. Refresh frozen reference anchors (Hold / 自整定PID / 静态模型MPC) and evaluate a checkpoint
+# 1. Refresh frozen reference anchors (Hold / 静态模型MPC) and evaluate a checkpoint
 ~/.cache/aiogym-extval/venv/bin/python -m experiments.external_dynamics.regress \
   --ckpt ~/colab-runs/sq-pure-10/run/best.pt --label stage10-r510 \
   --refresh-anchors \

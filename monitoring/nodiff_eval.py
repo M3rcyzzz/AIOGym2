@@ -2,11 +2,11 @@
 
 Evaluates any checkpoint (and optional baseline comparison checkpoint, e.g. Stage 10 r510) on:
   1. Arena 1: H5 7D diagnostic slices (`build_val_slices_v2`) + `step_load_shock` slice
-     (paired against `SIMCPI` and `StaticMPC` on the exact same batches & seeds) + optional
+     (paired against `StaticMPC` on the exact same batches & seeds) + optional
      internal 3-size unseen (`aio.train --score`).
   2. Arena 2: `mech-heldout` (all 14 MIT permanent held-out families) + `mech-industrial`
      (6 contrib industrial families incl. TEP, VAM, GasLib, Refrig, Badgwell) via official
-     `hflash.PublicRunner` paired against `SIMCPI` and `StaticMPC`.
+     `hflash.PublicRunner` paired against `StaticMPC`.
   3. Arena 3: Optional external black-box hook (`--external-cmd`) for NeqSim 3.30.0 (5x5) +
      DWSIM 10.3.0 (5x3) regression results.
 
@@ -30,7 +30,7 @@ import hflash
 from aio import net as N
 from aio.hflash_adapter import HflashPolicyAdapter
 from hflash.bench.runner import PublicRunner, RolloutResult
-from hflash.control.baselines import Hold, SIMCPI, StaticMPC
+from hflash.control.baselines import Hold, StaticMPC
 
 
 def _clean_float(x: float) -> Optional[float]:
@@ -85,11 +85,11 @@ def eval_batch_paired(
     device: torch.device,
     steps: int,
     unpaired: bool = False,
-    run_pid: bool = True,
+    run_pid: bool = False,
     run_static_mpc: bool = True,
     mpc_horizon: int = 60,
 ) -> dict[str, Any]:
-    """Run paired zero-leakage `PublicRunner` evaluation of `net`, `SIMCPI`, and `StaticMPC` on `batches`."""
+    """Run paired zero-leakage `PublicRunner` evaluation of `net` and `StaticMPC` on `batches`."""
     runner = PublicRunner(unpaired=unpaired)
     b0 = batches[0]
     is_mech = len(getattr(b0, "mech_groups", ())) > 0
@@ -100,9 +100,7 @@ def eval_batch_paired(
     res_net = runner.run(sim_batches, pol, steps=steps)
 
     res_pid = None
-    if run_pid and not unpaired:
-        pid = SIMCPI.from_batch(sim_batches[0], horizon=mpc_horizon, auto_horizon=True)
-        res_pid = runner.run(sim_batches, pid, steps=steps)
+    _ = run_pid
 
     res_mpc = None
     if run_static_mpc:
@@ -210,7 +208,7 @@ def run_eval(argv: Optional[list[str]] = None) -> dict[str, Any]:
     ap.add_argument("--mech-industrial-n", type=int, default=12, help="Units for mech-industrial (6 contrib families incl. TEP)")
     ap.add_argument("--mech-windows", type=int, default=1, help="Windows per mechanistic suite")
     ap.add_argument("--mech-steps", type=int, default=360, help="Steps per mechanistic window")
-    ap.add_argument("--baselines-from", type=Path, default=None, help="Reuse frozen SIMCPI/StaticMPC baselines from a matching prior nodiff_eval JSON (~8x faster)")
+    ap.add_argument("--baselines-from", type=Path, default=None, help="Reuse frozen StaticMPC baselines from a matching prior nodiff_eval JSON (~8x faster)")
     ap.add_argument("--skip-slices", action="store_true")
     ap.add_argument("--skip-mech-heldout", action="store_true")
     ap.add_argument("--skip-mech-industrial", action="store_true")

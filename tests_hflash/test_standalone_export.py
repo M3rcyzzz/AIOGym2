@@ -180,9 +180,9 @@ def test_hflash_examples_run_cleanly(script_name: str):
         scores = {}
         for line in proc.stdout.splitlines():
             parts = [p.strip() for p in line.split("|")]
-            if len(parts) == 6 and parts[0] in ("Hold", "SIMC-PI", "Static-MPC", "Adaptive-MPC", "Oracle-Anchor"):
+            if len(parts) == 6 and parts[0] in ("Hold", "Static-MPC", "Adaptive-MPC", "Oracle-Anchor"):
                 scores[parts[0]] = float(parts[1])
-        assert set(scores) == {"Hold", "SIMC-PI", "Static-MPC", "Adaptive-MPC", "Oracle-Anchor"}, proc.stdout
+        assert set(scores) == {"Hold", "Static-MPC", "Adaptive-MPC", "Oracle-Anchor"}, proc.stdout
         assert abs(scores["Hold"] - 0.0) < 1e-6, scores
         assert abs(scores["Oracle-Anchor"] - 100.0) < 1e-6, scores
         assert scores["Static-MPC"] > 50.0, scores

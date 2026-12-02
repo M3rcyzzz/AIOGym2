@@ -59,7 +59,7 @@ function Bars({ t }: { t: ExamTable }) {
 }
 
 /* one plant a row (Mercy 11-14: "换个更直观的图，绿色换成模型分数"): the network a green dot, the DMC a blue tick, the
-   self-tuning PID a grey tick, the line from the DMC to the network; the axis runs to 110 so a score above 100 shows,
+   static-model MPC a blue tick, the line from the MPC to the network; the axis runs to 110 so a score above 100 shows,
    with the oracle MPC (100) dashed. Rows by the network's score. */
 const AX = 118
 function Dots({ t }: { t: ExamTable }) {

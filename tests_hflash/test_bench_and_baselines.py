@@ -3,13 +3,12 @@
 Verifies:
   1. Zero `aio` imports & zero forbidden terminology across `hflash/`.
   2. Exact local `step_responses` (linear & mechanistic `qtank`/`fccu`).
-  3. Benchmark hierarchy `Hold (0.0) < SIMC-PI < Static-MPC < Oracle-MPC (100.0)` on both
+  3. Benchmark hierarchy `Hold (0.0) < Static-MPC < Oracle-MPC (100.0)` on both
      real coupled multivariable linear batches and mechanistic batches (`qtank`, `fccu`).
   4. `StaticMPC` 100% zero-leakage invariance under post-event `gam`/`wa`/`xv`/`d`/`rhist` tampering.
   5. `AdaptiveMPC` (RLS) significantly outperforming `StaticMPC` under 3x permanent gain drift.
   6. `StepTestMPC` pure public-obs GBN excitation -> regularized FIR ID -> stabilized control.
-  7. `SIMCPI` bad-value / analyzer-hold integral freeze and `unpaired` safe unavailability.
-  8. `fail` / `trip` / `NaN` / `Inf` hard-capped to `L_FAIL = 500.0` (fixing legacy divergence bug).
+  7. `fail` / `trip` / `NaN` / `Inf` hard-capped to `L_FAIL = 500.0` (fixing legacy divergence bug).
   9. Multi-window `own-stay` physical continuity (zero segment teleports / resets).
  10. All 7 `conform()` conformance gates PASS in < 10s, strict JSON rejects NaN/Inf,
      `PublicRunner` hard isolation, `TeacherSidecar`, `ClairvoyantBound`, `pack`, `suites`,
@@ -69,7 +68,6 @@ from hflash.control import (
     ExactLinearNow,
     Hold,
     OracleNMPC,
-    SIMCPI,
     StaticMPC,
     StepTestMPC,
     TeacherSidecar,
@@ -655,12 +653,12 @@ def test_step_responses_matches_finite_difference_linear_and_mech():
 
 
 # ==============================================================================
-# 3. Real Benchmark Hierarchy: Hold (0.0) < SIMC-PI < Static-MPC < Oracle-MPC (100.0)
+# 3. Real Benchmark Hierarchy: Hold (0.0) < Static-MPC < Oracle-MPC (100.0)
 # ==============================================================================
 @pytest.mark.slow
 def test_baseline_hierarchy_mimo_linear_and_mechanistic():
-    """Verify Hold (0.0) < SIMC-PI < Static-MPC < Oracle-MPC (100.0) on coupled MIMO linear,
-    qtank, and fccu batches, printing the实测 scorecard table."""
+    """Verify Hold (0.0) < Static-MPC < Oracle-MPC (100.0) on coupled MIMO linear,
+    qtank, and fccu batches, printing the measured scorecard table."""
     # ---- A. Strongly-coupled MIMO linear batch with process/setpoint/load changes
     b_lin = make_mimo_linear_batch(
         n=6,
@@ -697,13 +695,11 @@ def test_baseline_hierarchy_mimo_linear_and_mechanistic():
 
     scale_lin = FrozenScale.from_refs_dict(refs_lin)
     res_hold = pub.run([b_lin], Hold(), steps=steps_lin)
-    res_pi = pub.run([b_lin], SIMCPI.from_batch(b_lin, horizon=40), steps=steps_lin)
     res_static = pub.run([b_lin], StaticMPC.from_batch(b_lin, horizon=40), steps=steps_lin)
     res_exact = priv.run([b_lin], ExactLinearNow(horizon=30), steps=steps_lin)
 
     cards_lin = {
         "Hold": scale_lin.scorecard(res_hold.unit_losses, safe_pct=res_hold.safe_pct, in_spec_pct=res_hold.in_spec_pct, controller="hold"),
-        "SIMC-PI": scale_lin.scorecard(res_pi.unit_losses, safe_pct=res_pi.safe_pct, in_spec_pct=res_pi.in_spec_pct, controller="simc_pi"),
         "Static-MPC": scale_lin.scorecard(res_static.unit_losses, safe_pct=res_static.safe_pct, in_spec_pct=res_static.in_spec_pct, controller="static_mpc"),
         "ExactLinearNow": scale_lin.scorecard(res_exact.unit_losses, safe_pct=res_exact.safe_pct, in_spec_pct=res_exact.in_spec_pct, controller="exact_linear_now", privileged=True),
         "Oracle-Anchor": scale_lin.scorecard(refs_lin["oracle_losses"], safe_pct=refs_lin["oracle_safe_pct"], in_spec_pct=refs_lin["oracle_in_spec_pct"], controller="oracle_anchor", privileged=True),
@@ -711,7 +707,7 @@ def test_baseline_hierarchy_mimo_linear_and_mechanistic():
     assert 0.0 <= refs_lin["oracle_in_spec_pct"] <= 100.0
     assert math.isclose(cards_lin["Hold"]["aiogym_score"], 0.0, abs_tol=1e-4)
     assert math.isclose(cards_lin["Oracle-Anchor"]["aiogym_score"], 100.0, abs_tol=1e-4)
-    assert cards_lin["Hold"]["aiogym_score"] < cards_lin["SIMC-PI"]["aiogym_score"] < cards_lin["Static-MPC"]["aiogym_score"] < cards_lin["Oracle-Anchor"]["aiogym_score"], (
+    assert cards_lin["Hold"]["aiogym_score"] < cards_lin["Static-MPC"]["aiogym_score"] < cards_lin["Oracle-Anchor"]["aiogym_score"], (
         f"Linear hierarchy violated: { {k: v['aiogym_score'] for k, v in cards_lin.items()} }"
     )
     assert all(c["compliant"] for c in cards_lin.values())
@@ -737,16 +733,14 @@ def test_baseline_hierarchy_mimo_linear_and_mechanistic():
         assert ag_m.passed, f"{pname}: {ag_m.detail}"
         sc_m = FrozenScale.from_refs_dict(refs_m)
         r_h = pub.run([bm], Hold(), steps=n_st)
-        r_p = pub.run([bm], SIMCPI.from_batch(bm, horizon=30), steps=n_st)
         r_s = pub.run([bm], StaticMPC.from_batch(bm, horizon=30), steps=n_st)
         s_h = sc_m.scorecard(r_h.unit_losses, safe_pct=r_h.safe_pct, in_spec_pct=r_h.in_spec_pct)["aiogym_score"]
-        s_p = sc_m.scorecard(r_p.unit_losses, safe_pct=r_p.safe_pct, in_spec_pct=r_p.in_spec_pct)["aiogym_score"]
         s_s = sc_m.scorecard(r_s.unit_losses, safe_pct=r_s.safe_pct, in_spec_pct=r_s.in_spec_pct)["aiogym_score"]
         s_o = sc_m.scorecard(refs_m["oracle_losses"], safe_pct=refs_m["oracle_safe_pct"], in_spec_pct=refs_m["oracle_in_spec_pct"], privileged=True)["aiogym_score"]
         assert 0.0 <= refs_m["oracle_in_spec_pct"] <= 100.0
         assert math.isclose(s_h, 0.0, abs_tol=1e-4)
         assert math.isclose(s_o, 100.0, abs_tol=1e-4)
-        assert s_h < s_p < s_s < s_o, f"{pname} hierarchy violated: Hold={s_h:.2f}, PI={s_p:.2f}, Static={s_s:.2f}, Oracle={s_o:.2f}"
+        assert s_h < s_s < s_o, f"{pname} hierarchy violated: Hold={s_h:.2f}, Static={s_s:.2f}, Oracle={s_o:.2f}"
 
 
 # ==============================================================================
@@ -819,39 +813,6 @@ def test_static_mpc_zero_leakage_under_privileged_tampering():
     a_clean = mpc1.act(ob_clean)
     a_tamp = mpc2.act(ob_tamp)
     assert torch.equal(a_clean, a_tamp), "StaticMPC leaked post-event privileged state!"
-
-
-def test_simc_pi_bad_value_analyzer_freeze_and_unpaired_fallback():
-    b = make_mimo_linear_batch(n=2, nseg=2, seg1_k=2, an_T_row0=4.0, sp_step1=0.12)
-    # Attach bad-quality fault on row 1 for steps 5..14
-    fault = FaultSpec.from_single(batch_size=2, ncv=4, nmv=2, kind="bad", k0=5, dur=10, row_idx=1)
-    b_fault = b.with_faults(fault)
-
-    # 1. Paired mode with bad fault & analyzer hold: runs cleanly, freezes integral on bad channel
-    pi = SIMCPI.from_batch(b_fault, horizon=30)
-    res_ok = PublicRunner().run([b_fault], pi, steps=30)
-    assert res_ok.safe_pct == 100.0
-    assert torch.isfinite(res_ok.unit_losses).all()
-
-    # Direct check: when cv_known == 0 on row 1, MV 1 outputs exactly 0 (frozen error & integral)
-    pi2 = SIMCPI.from_batch(b_fault, horizon=30, use_dv_ff=False)
-    pi2.reset(b_fault.public_spec())
-    st = reset(b_fault, calm=True)
-    for k in range(8):
-        ob = observe(b_fault, st, k)
-        a = pi2.act(ob)
-        if k >= 6:  # bad fault active on row 1 -> cv_known[:, 1] == 0
-            assert float(ob["cv_known"][:, 1].max()) == 0.0
-            assert float(a[:, 1].abs().max()) == 0.0, "SIMC-PI failed to freeze integral during cv_known==0"
-        st, _ = step(b_fault, st, a, k, calm=True)
-
-    # 2. Unpaired mode: explicitly marks unavailable and falls back to zero safely
-    pi_unp = SIMCPI.from_batch(b, horizon=30)
-    res_unp = PublicRunner(unpaired=True).run([b], pi_unp, steps=15)
-    assert pi_unp.available is False
-    assert pi_unp.unavailable_reason is not None
-    res_hold = PublicRunner(unpaired=True).run([b], Hold(), steps=15)
-    assert torch.allclose(res_unp.unit_losses, res_hold.unit_losses, atol=1e-6)
 
 
 # ==============================================================================
@@ -1327,6 +1288,6 @@ def test_build_mech_stratified_and_oracle_dominance_audit():
         refs["oracle_losses"],
         hold_failed=refs["hold_failed"],
         hold_tripped=refs["hold_tripped"],
-        baseline_losses={"static_mpc": refs["static_mpc_losses"], "simc_pi": refs["simc_pi_losses"]},
+        baseline_losses={"static_mpc": refs["static_mpc_losses"]},
     )
     assert g_ok.passed, g_ok.detail

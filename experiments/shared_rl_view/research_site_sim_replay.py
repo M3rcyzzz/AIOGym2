@@ -43,9 +43,6 @@ PLANTS = dict(tep=('Tennessee Eastman (TEP)', 'TEP 田纳西–伊斯曼'), tep9
 
 CONTROLLERS = {
     'aio': ('rl', 'rl', 'AIO model', 'AIO 模型', 'AIO', 'AIO', '', ''),
-    'pi': ('fpi', 'ref', 'Self-tuning PID (baseline)', '自整定PID（基线）', 'Self-tuning PID', '自整定PID',
-           'One PI loop per published pairing, tuned once by the lambda rule on the starting plant\'s exact step response: what a self-tuner gets from a commissioning step test.',
-           '按公布的配对每对一个 PI 回路，用起始装置的精确阶跃响应按 λ 规则整定一次：相当于投运阶跃试验后的自整定。'),
     'dmc': ('dmc', 'dmc', 'Static-model MPC', '静态模型MPC', 'Static MPC', '静态模型MPC',
             'Constrained MPC given the plant\'s exact model once at the start for free, corrected from the instruments alone; blind to unmeasured loads, its model never updated after events. The upper reference of the exam tables.',
             '开头白拿一次装置的准确模型、只用仪表读数校正的带约束 MPC；看不到不可测负荷，事件后模型不更新。考试表里的上参照。'),
@@ -54,7 +51,7 @@ CONTROLLERS = {
                 '知道精确模型、看得见不可测负荷，过程变化后 10–40 个决策才跟上新模型，不知道后面的事件。强参照，不是上限；部署时不存在。'),
     'hold': ('hold', 'baseline', 'No action (MVs held)', '不动（MV 保持）', 'No action', '不动', '', ''),
 }
-ORDER = ('aio', 'pi', 'dmc', 'teacher', 'hold')
+ORDER = ('aio', 'dmc', 'teacher', 'hold')
 
 
 def decimals(res):
@@ -371,7 +368,7 @@ def convert(raw, start_of=None, now=None):
                 "(the target one dead time back) and zone CVs outside their limits, per CV; the seconds equal each controller's score times the step.")
     footnote_zh = (f"固定回放批（{raw['n']} 个回合，种子 {raw['seed']:,}，与训练、验证都不相交）的第 {raw['index']} 个回合，{pick_zh}："
                    f"一个新装置，{shape_zh}；耦合结构{arch_zh}，时间尺度 {st['time_scale']:g} 个决策，纯滞后为时间常数的 {st['dead_ratio']:g} 倍，{nl_zh}；"
-                   f"每 {dt:g} 秒决策一次。{dur_zh}内 {ev_n} 个事件。{con_zh}{rest_zh}数值是各通道量程的 %。同一回合上的参照：自整定PID、静态模型MPC、"
+                   f"每 {dt:g} 秒决策一次。{dur_zh}内 {ev_n} 个事件。{con_zh}{rest_zh}数值是各通道量程的 %。同一回合上的参照：静态模型MPC、"
                    "oracle MPC（训练用的老师）和不动。带外时间与新核心的评分同一口径，从第一个事件起算：跟踪 CV 偏离可达参考（一个纯滞后之前的目标）超出带宽、"
                    "区间 CV 越限，按 CV 逐个累计；秒数等于各控制器的评分乘以步长。")
     start = dict(dt=dt, nm=nm, nt=nt, nr=nr, nz=nz, nd=nd, nq=nq, nchg=0, T=st['time_scale'], dead=st['dead_ratio'], linear=int(st['linear']),

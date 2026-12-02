@@ -959,7 +959,7 @@ def run_arena(
     units: UnitsMode = "physical",
     unpaired: bool = False,
     dims: Optional[str] = None,
-    controllers: Sequence[str] = ("hold", "simc_pi", "static_mpc", "adaptive_mpc"),
+    controllers: Sequence[str] = ("hold", "static_mpc", "adaptive_mpc"),
     include_contrib: bool = True,
 ) -> dict[str, Any]:
     """Run paired identical-episode, identical-noise comparison across selected controllers."""

@@ -1,6 +1,6 @@
 """Generic `--ctl MODULE:FACTORY --arg ARG` controller plugin loader for AIOGym-Bench H5.
 
-Zero `aio` coupling. Supports both built-in benchmark reference aliases (`hold`, `simc_pi`,
+Zero `aio` coupling. Supports both built-in benchmark reference aliases (`hold`,
 `static_mpc`, `step_test_mpc`, `adaptive_mpc`, `exact_linear_now`, `oracle_nmpc`) and arbitrary
 external Python factories specified as `package.module:factory_fn`.
 """
@@ -10,13 +10,12 @@ import importlib
 import inspect
 from typing import Any, Callable, Optional
 
-from hflash.control.baselines import AdaptiveMPC, Hold, SIMCPI, StaticMPC, StepTestMPC
+from hflash.control.baselines import AdaptiveMPC, Hold, StaticMPC, StepTestMPC
 from hflash.control.oracle import ExactLinearNow, OracleNMPC
 from hflash.core.types import ProcessBatch
 
 BUILTIN_CONTROLLERS: tuple[str, ...] = (
     "hold",
-    "simc_pi",
     "static_mpc",
     "step_test_mpc",
     "adaptive_mpc",
@@ -61,11 +60,9 @@ def _build_builtin(
     if name == "oracle_nmpc":
         return OracleNMPC(horizon=min(horizon, 24), linear_horizon=horizon), {"name": "oracle_nmpc", "builtin": True, "privileged": True}
 
-    if name in ("simc_pi", "static_mpc", "adaptive_mpc"):
+    if name in ("static_mpc", "adaptive_mpc"):
         if batch is None:
             raise ValueError(f"Built-in commissioned baseline {name!r} requires `batch` at t=0 for commissioning")
-        if name == "simc_pi":
-            return SIMCPI.from_batch(batch, horizon=horizon), {"name": "simc_pi", "builtin": True, "privileged": False}
         if name == "static_mpc":
             return StaticMPC.from_batch(batch, horizon=horizon), {"name": "static_mpc", "builtin": True, "privileged": False}
         return AdaptiveMPC.from_batch(batch, horizon=horizon), {"name": "adaptive_mpc", "builtin": True, "privileged": False}

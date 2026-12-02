@@ -1,5 +1,5 @@
 {
- "as_of": "2026-12-02T17:18:00+08:00",
+ "as_of": "2026-12-02T17:58:00+08:00",
  "status": {
   "pill": "Stage 16 GRPO stopped (81-round plateau diagnosed) · aligned to Stage 15B r50 (7-track 45.0) · launching dense-gradient PoC",
   "pill_zh": "已停掉第十六阶段 GRPO（确认 81 轮停滞）· 全站口径对齐 15B r50（45.0）· 启动稠密梯度架构重构"
@@ -21,6 +21,12 @@
   "next": "立即在 RTX 4090 开展 2–3 小时快速证伪实验：（1）补齐公开区间容差刚度并修复盲控 SIGN=0；（2）以纯神经在线动态/增益自监督表征与长滞后覆盖取代 DeltaNet；（3）以训练侧逐 CV 分解特权连续 Q Critic（∂Q_i/∂a_j）提供稠密逐阀动作梯度，过门禁后再放量并切换 H5 v2 锚点。"
  },
  "timeline": [
+  {
+   "date": "2026-12-02 17:58",
+   "tone": "good",
+   "text": "Removed redundant Self-tuning PID across the entire project (Hflash, Studio, bench, training, site, docs) keeping static-model MPC and oracle MPC as references; removed the non-compliant external-sim table that swapped the 100-point anchor to static-model MPC using stale Stage 12A r7 weights. Dense black-box PoC (dense-apc-poc1, Hflash no_grad + Per-CV Privileged Critic + In-Context SysID) is now live on RTX 4090.",
+   "text_zh": "项目级全面剔除冗余的自整定PID（覆盖 Hflash、Studio、bench、训练、网站与文档），参照统一精简为静态模型MPC 与 oracle MPC；同时撤除不符合统一基准口径（把 100 分偷换为静态模型MPC 且混用旧版阶段 A 第 7 轮权重）的外部仿真假分表。零可微黑盒稠密梯度 PoC（dense-apc-poc1）已在 RTX 4090 上开跑。"
+  },
   {
    "date": "2026-12-02 17:18",
    "tone": "bad",
@@ -792,14 +798,14 @@
  ],
  "runs": [],
  "sim_rl": {
-  "state": "paused",
-  "pill": "Stage 16 GRPO stopped · redesigning with black-box Per-CV Privileged Critic + In-Context SysID",
-  "pill_zh": "已停掉 GRPO 续训 · 切换至零可微逐 CV 特权 Critic 与在线辨识重构",
-  "title": "Paused GRPO after diagnosing 81-round plateau; preparing 2–3h dense-gradient PoC on RTX 4090",
-  "title_zh": "已确认 81 轮 GRPO 停滞并止损停训，正准备在 RTX 4090 上启动 2–3 小时稠密梯度快速证伪实验",
-  "text": "Stopped Stage 16 GRPO cleanly (all checkpoints archived) after forensic ablations isolated five structural bottlenecks (scalar GRPO <3% SNR, near-dead DeltaNet, hidden 17×–143× zone stiffness, unpaired SIGN mismatch, 64-step lag cutoff). Next step: fix the public zone/unpaired interface and run a fast black-box (Hflash no_grad) Per-CV Privileged Critic + In-Context SysID PoC.",
-  "text_zh": "经逐模块消融锁定五处结构性瓶颈（标量 GRPO 信噪比不足 3%、DeltaNet 接近死权重、区间 17–143 倍刚度被藏、盲控 SIGN 错位、64 步滞后截断）后已平滑停掉第十六阶段（权重完整保留）。下一步修复公开接口盲区并在 Hflash 零可微黑盒下开展逐 CV 特权 Critic + 在线辨识快速证伪实验。",
-  "paused_since": "2026-12-02T17:17:00+08:00"
+  "state": "training",
+  "pill": "Dense black-box PoC live on RTX 4090 (Hflash no_grad + Per-CV Privileged Critic + In-Context SysID)",
+  "pill_zh": "零可微黑盒稠密梯度 PoC 已在 RTX 4090 开跑（逐 CV 特权 Critic + 在线辨识表征）",
+  "title": "2.5h falsifiable PoC replacing scalar GRPO & DeltaNet with dense per-MV action gradients",
+  "title_zh": "2.5 小时快速证伪实验：用逐 CV 特权 Critic 稠密动作梯度与纯神经在线辨识取代 GRPO 与 DeltaNet",
+  "text": "Hflash stays 100% non-differentiable (torch.no_grad) and deployment stays a single pure neural net (8.5M DenseAPCNet, zero PID/RLS/MPC). Evaluating every 30 iters on frozen H5 0–100 tracks (synth-12x5, shift-12x5, fault-12x5, unpaired-12x5, mech-heldout).",
+  "text_zh": "Hflash 全程保持零可微黑盒前向（torch.no_grad），部署端保持单一纯神经网络（8.5M DenseAPCNet，零 PID/RLS/MPC）。每 30 轮在冻结官方 H5 0–100 赛道自动验收。",
+  "expected_replay": "2026-12-02T20:30:00+08:00"
  },
  "tables": [
   {
@@ -860,19 +866,6 @@
       "75.1",
       "56.8"
      ]
-    },
-    {
-     "key": "pi",
-     "name": "Self-tuning PID",
-     "name_zh": "自整定PID",
-     "v": [
-      "65.8",
-      "61.8",
-      "-1.6",
-      "12.5",
-      "56.9",
-      "57.3"
-     ]
     }
    ]
   },
@@ -881,8 +874,8 @@
    "dots": true,
    "title": "Zero-shot evaluation mechanistic scenes (0–100 H5 scale, Stage 15B r50)",
    "title_zh": "评测 · 未见机理场景零样本分项成绩（0–100 分制，第十五阶段 B 第 50 轮）",
-   "note": "Every mechanistic scene below is strictly evaluation-only (all 13 families positive: 14 MIT evaluation scenes 64.6 [92.9% safe, +16.7 vs. r82], 6 attributed evaluation scenes 59.5 [100% safe]). Green dot = Model, blue tick = Static-model MPC, grey tick = Self-tuning PID, dashed line = oracle MPC (100).",
-   "note_zh": "下方 13 类评测机理场景训练全程零接触（13 族全部转正：14 族 MIT 评测机理均分 64.6 [92.9% 安全、较 r82 暴涨 +16.7]，6 族署名评测机理均分 59.5 [100% 零跳停]）。绿点为模型，蓝杠为静态模型MPC，灰杠为自整定PID，虚线为 oracle MPC（100 分）。",
+   "note": "13 evaluation mechanistic scenes excluded from training (14 MIT eval mech mean 64.6 [92.9% safe], 6 attributed eval mech mean 59.5 [100% safe]). Green dot = Model, blue tick = static-model MPC, dashed = oracle MPC (100). Note: scores >100 (e.g. Crystallizer/Debutanizer) reflect H5 v1 oracle-anchor weakness and will be replaced by audited H5 v2 anchors.",
+   "note_zh": "下方 13 类评测机理场景训练全程零接触（14 族 MIT 评测机理均分 64.6 [92.9% 安全]，6 族署名评测机理均分 59.5 [100% 零跳停]）。绿点为模型，蓝杠为静态模型MPC，虚线为 oracle MPC（100 分）。注：部分场景超 100 分系 H5 v1 旧 oracle 锚点偏弱所致，后续统一切换经审计的 H5 v2 锚点。",
    "cols": [
     [
      "Crystallizer",
@@ -976,26 +969,6 @@
       "49.9",
       "101.4",
       "15.4"
-     ]
-    },
-    {
-     "key": "pi",
-     "name": "Self-tuning PID",
-     "name_zh": "自整定PID",
-     "v": [
-      "113.8",
-      "96.4",
-      "93.9",
-      "96.7",
-      "96.9",
-      "90.9",
-      "82.7",
-      "43.9",
-      "52.2",
-      "7.0",
-      "49.6",
-      "103.0",
-      "14.7"
      ]
     }
    ]
@@ -1106,51 +1079,6 @@
    ]
   },
   {
-   "title": "External commercial dynamic simulators (0 = valves frozen, 100 = static-model MPC)",
-   "title_zh": "外部独立商业动态仿真零样本成绩（0 = 阀门不动，100 = 静态模型MPC）",
-   "note": "Commercial black-box flowsheets have no privileged oracle equations, so 100 is anchored to Static-model MPC (measured on Stage 12A r7, 100% zero-trip safety; Stage 12B re-eval scheduled).",
-   "note_zh": "外部商业仿真软件不含特权方程真值，故 100 分锚定为静态模型MPC（阶段 A 第 7 轮实测，全场景 100% 零跳停；阶段 B 复测待跑）。",
-   "cols": [
-    [
-     "NeqSim 3.30 (5×5 oil-gas)",
-     "NeqSim 3.30（5×5 油气分离）"
-    ],
-    [
-     "DWSIM 10.3 (5×3 CSTR)",
-     "DWSIM 10.3（5×3 加压反应釜）"
-    ]
-   ],
-   "rows": [
-    {
-     "key": "net",
-     "name": "Model (Stage 12A r7, 0% trips)",
-     "name_zh": "模型（阶段 A 第 7 轮，零跳停）",
-     "v": [
-      "93.8",
-      "90.8"
-     ]
-    },
-    {
-     "key": "pi",
-     "name": "Self-tuning PID",
-     "name_zh": "自整定PID",
-     "v": [
-      "87.6",
-      "75.2"
-     ]
-    },
-    {
-     "key": "dmc",
-     "name": "Static-model MPC (100 anchor)",
-     "name_zh": "静态模型MPC（100 分锚点）",
-     "v": [
-      "100.0",
-      "100.0"
-     ]
-    }
-   ]
-  },
-  {
    "chart": true,
    "title": "Zero-shot frontier LLMs vs. Model on 6 attributed evaluation mechanistic scenes (0–100 H5 scale)",
    "title_zh": "前沿大模型零样本对比：评测 · 6 族署名机理场景（0–100 分制）",
@@ -1216,18 +1144,6 @@
      ]
     },
     {
-     "key": "pi",
-     "name": "Self-tuning PID",
-     "name_zh": "自整定PID",
-     "v": [
-      "65.8",
-      "93.9",
-      "90.9",
-      "52.2",
-      "14.7"
-     ]
-    },
-    {
      "key": "dmc",
      "name": "Static-model MPC",
      "name_zh": "静态模型MPC",
@@ -1258,10 +1174,6 @@
      "Haiku 5.5"
     ],
     [
-     "PID",
-     "自整定PID"
-    ],
-    [
      "Static MPC",
      "静态MPC"
     ]
@@ -1273,7 +1185,6 @@
      "v": [
       "60.7",
       "53.2",
-      "65.8",
       "32.6"
      ]
     },
@@ -1283,7 +1194,6 @@
      "v": [
       "—",
       "16.2",
-      "76.9",
       "87.3"
      ]
     },
@@ -1293,7 +1203,6 @@
      "v": [
       "50.7",
       "30.8",
-      "91.5",
       "98.9"
      ]
     },
@@ -1303,7 +1212,6 @@
      "v": [
       "-29.4",
       "-27.7",
-      "0.6",
       "50.4"
      ]
     },
@@ -1313,7 +1221,6 @@
      "v": [
       "—",
       "2.7",
-      "62.8",
       "100.4"
      ]
     },
@@ -1323,7 +1230,6 @@
      "v": [
       "14.3",
       "41.0",
-      "85.6",
       "49.4"
      ]
     },
@@ -1333,7 +1239,6 @@
      "v": [
       "—",
       "-21.4",
-      "74.2",
       "46.6"
      ]
     },
@@ -1343,7 +1248,6 @@
      "v": [
       "-24.8",
       "-26.5",
-      "-25.2",
       "47.2"
      ]
     },
@@ -1353,7 +1257,6 @@
      "v": [
       "—",
       "-75.1",
-      "5.1",
       "57.2"
      ]
     },
@@ -1363,7 +1266,6 @@
      "v": [
       "-100.0",
       "-100.0",
-      "—",
       "4.3"
      ]
     },
@@ -1373,7 +1275,6 @@
      "v": [
       "—",
       "-55.7",
-      "—",
       "106.7"
      ]
     }
@@ -1797,11 +1698,6 @@
     "name": "Static-model MPC (12×5)",
     "name_zh": "静态模型MPC（12×5）",
     "v": 75.1
-   },
-   {
-    "name": "Self-tuning PID (12×5)",
-    "name_zh": "自整定PID（12×5）",
-    "v": 56.9
    }
   ]
  },

@@ -138,7 +138,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     if args.refs:
         refs = json.loads(Path(args.refs).read_text(encoding="utf-8"))
         bl_map = {}
-        for k_ref, b_lbl in (("static_mpc_losses", "static_mpc"), ("simc_pi_losses", "simc_pi")):
+        for k_ref, b_lbl in (("static_mpc_losses", "static_mpc"),):
             if isinstance(refs.get(k_ref), list):
                 bl_map[b_lbl] = refs[k_ref]
         gates.append(

@@ -230,7 +230,7 @@ def _make_handler(cors_dev: bool = False) -> type[BaseHTTPRequestHandler]:
                         units="normalized" if body.get("units") == "normalized" else "physical",
                         unpaired=bool(body.get("unpaired", False)),
                         dims=body.get("dims"),
-                        controllers=body.get("controllers", ["hold", "simc_pi", "static_mpc", "adaptive_mpc"]),
+                        controllers=body.get("controllers", ["hold", "static_mpc", "adaptive_mpc"]),
                         include_contrib=bool(body.get("include_contrib", True)),
                     )
                     self._send_json(res)

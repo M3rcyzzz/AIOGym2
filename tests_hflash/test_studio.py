@@ -140,12 +140,12 @@ def test_studio_arena_and_conformance_endpoints(studio_url: str):
             "steps": 60,
             "units": "normalized",
             "unpaired": False,
-            "controllers": ["hold", "simc_pi", "static_mpc"],
+            "controllers": ["hold", "static_mpc", "adaptive_mpc"],
         },
     )
     assert arena["steps"] == 60
-    assert {r["controller"] for r in arena["leaderboard"]} == {"hold", "simc_pi", "static_mpc"}
-    for cid in ("hold", "simc_pi", "static_mpc"):
+    assert {r["controller"] for r in arena["leaderboard"]} == {"hold", "static_mpc", "adaptive_mpc"}
+    for cid in ("hold", "static_mpc", "adaptive_mpc"):
         assert len(arena["controllers"][cid]["y_true"]) == 60
 
     conf = _post_json(f"{studio_url}/api/conform", {"steps": 12})

@@ -270,10 +270,10 @@ function SuiteView({ data }: { data: Data }) {
       <ReplayNote short={data.process === "sim" ? (data.pick?.includes("constrained")
           ? tr("Same episode, plant and events for every controller: the constrained episode with the median static-model MPC score.", "所有控制器同一回合、同一装置和事件：取到过约束工况、静态模型MPC 成绩居中的回合。")
           : tr("Same episode, plant and events for every controller: the one with the median static-model MPC score.", "所有控制器同一回合、同一装置和事件：取静态模型MPC 成绩居中的回合。"))
-        : data.process === "lit" ? tr("Every controller runs the same test scenario and events: the one with the median self-tuning PID score.", "所有控制器跑同一个测试场景和事件：取自整定PID 成绩居中的那个。")
-        : data.process === "net" ? tr("Every controller runs the same test scenario and events: one whose self-tuning PID score is near the test-set median.", "所有控制器跑同一个测试场景和事件：自整定PID 成绩接近测试集中位数的那个。")
-        : HELD_OUT.includes(data.process) || data.process === "proc2" || data.process === "mimo" ? tr("Every controller runs the same test scenario and events: the one with the median self-tuning PID score.", "所有控制器跑同一个测试场景和事件：取自整定PID 成绩居中的那个。")
-        : data.process === "proc" ? tr("Every controller runs the same test scenario and events: the one with the median self-tuning PID score.", "所有控制器跑同一个测试场景和事件：取自整定PID 成绩居中的那个。")
+        : data.process === "lit" ? tr("Every controller runs the same test scenario and events: the one with the median static-model MPC score.", "所有控制器跑同一个测试场景和事件：取静态模型MPC 成绩居中的那个。")
+        : data.process === "net" ? tr("Every controller runs the same test scenario and events: one whose static-model MPC score is near the test-set median.", "所有控制器跑同一个测试场景和事件：静态模型MPC 成绩接近测试集中位数的那个。")
+        : HELD_OUT.includes(data.process) || data.process === "proc2" || data.process === "mimo" ? tr("Every controller runs the same test scenario and events: the one with the median static-model MPC score.", "所有控制器跑同一个测试场景和事件：取静态模型MPC 成绩居中的那个。")
+        : data.process === "proc" ? tr("Every controller runs the same test scenario and events: the one with the median static-model MPC score.", "所有控制器跑同一个测试场景和事件：取静态模型MPC 成绩居中的那个。")
         : tr("Every controller runs the same test scenario and events: the one with the median static-model MPC score.", "所有控制器跑同一个测试场景和事件：取静态模型MPC 成绩居中的那个。")} full={pick(data, "footnote") || undefined} />
     </div>
   )
