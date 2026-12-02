@@ -211,7 +211,6 @@ def format_report_markdown(report: dict[str, Any]) -> str:
 
     display_names = {
         "hold": "不动 (0分锚点)",
-        "simc_pi": "自整定PID (SIMC-PI)",
         "static_mpc": "静态模型MPC (DMC)",
     }
 

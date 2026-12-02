@@ -3,13 +3,12 @@
 Verifies:
   1. Zero `aio` imports & zero forbidden terminology across `hflash/`.
   2. Exact local `step_responses` (linear & mechanistic `qtank`/`fccu`).
-  3. Benchmark hierarchy `Hold (0.0) < SIMC-PI < Static-MPC < Oracle-MPC (100.0)` on both
+  3. Benchmark hierarchy `Hold (0.0) < Static-MPC < Oracle-MPC (100.0)` on both
      real coupled multivariable linear batches and mechanistic batches (`qtank`, `fccu`).
   4. `StaticMPC` 100% zero-leakage invariance under post-event `gam`/`wa`/`xv`/`d`/`rhist` tampering.
   5. `AdaptiveMPC` (RLS) significantly outperforming `StaticMPC` under 3x permanent gain drift.
   6. `StepTestMPC` pure public-obs GBN excitation -> regularized FIR ID -> stabilized control.
-  7. `SIMCPI` bad-value / analyzer-hold integral freeze and `unpaired` safe unavailability.
-  8. `fail` / `trip` / `NaN` / `Inf` hard-capped to `L_FAIL = 500.0` (fixing legacy divergence bug).
+  7. `fail` / `trip` / `NaN` / `Inf` hard-capped to `L_FAIL = 500.0` (fixing legacy divergence bug).
   9. Multi-window `own-stay` physical continuity (zero segment teleports / resets).
  10. All 7 `conform()` conformance gates PASS in < 10s, strict JSON rejects NaN/Inf,
      `PublicRunner` hard isolation, `TeacherSidecar`, `ClairvoyantBound`, `pack`, `suites`,
@@ -654,12 +653,12 @@ def test_step_responses_matches_finite_difference_linear_and_mech():
 
 
 # ==============================================================================
-# 3. Real Benchmark Hierarchy: Hold (0.0) < SIMC-PI < Static-MPC < Oracle-MPC (100.0)
+# 3. Real Benchmark Hierarchy: Hold (0.0) < Static-MPC < Oracle-MPC (100.0)
 # ==============================================================================
 @pytest.mark.slow
 def test_baseline_hierarchy_mimo_linear_and_mechanistic():
-    """Verify Hold (0.0) < SIMC-PI < Static-MPC < Oracle-MPC (100.0) on coupled MIMO linear,
-    qtank, and fccu batches, printing the实测 scorecard table."""
+    """Verify Hold (0.0) < Static-MPC < Oracle-MPC (100.0) on coupled MIMO linear,
+    qtank, and fccu batches, printing the measured scorecard table."""
     # ---- A. Strongly-coupled MIMO linear batch with process/setpoint/load changes
     b_lin = make_mimo_linear_batch(
         n=6,

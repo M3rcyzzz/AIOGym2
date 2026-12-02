@@ -2,7 +2,6 @@
 
 Strictly zero-leakage paired evaluation on any external black-box dynamic plant:
   - Hold       : zero MV move (0-point anchor)
-  - SIMCPI     : hflash official Skogestad SIMC-PI tuned once from t=0 black-box step tests
   - StaticMPC  : hflash official DMC (frozen t=0 step-response model + offset-free observer + QP)
   - AIO1       : latest Stage 10 round-510 pretrained network (`aio.interface.encode` + `aio.net`)
   - AIO1-blind : same AIO1 weights with pairing and gain sign masked out

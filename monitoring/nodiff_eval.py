@@ -2,11 +2,11 @@
 
 Evaluates any checkpoint (and optional baseline comparison checkpoint, e.g. Stage 10 r510) on:
   1. Arena 1: H5 7D diagnostic slices (`build_val_slices_v2`) + `step_load_shock` slice
-     (paired against `SIMCPI` and `StaticMPC` on the exact same batches & seeds) + optional
+     (paired against `StaticMPC` on the exact same batches & seeds) + optional
      internal 3-size unseen (`aio.train --score`).
   2. Arena 2: `mech-heldout` (all 14 MIT permanent held-out families) + `mech-industrial`
      (6 contrib industrial families incl. TEP, VAM, GasLib, Refrig, Badgwell) via official
-     `hflash.PublicRunner` paired against `SIMCPI` and `StaticMPC`.
+     `hflash.PublicRunner` paired against `StaticMPC`.
   3. Arena 3: Optional external black-box hook (`--external-cmd`) for NeqSim 3.30.0 (5x5) +
      DWSIM 10.3.0 (5x3) regression results.
 
