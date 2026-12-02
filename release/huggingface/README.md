@@ -23,9 +23,9 @@ English | [中文](README_zh.md)
 - **Live research progress & replays**: https://m3rcyzzz.club/aio/
 - **ModelScope mirror**: [M3rcyzzz/AIO1](https://www.modelscope.cn/models/M3rcyzzz/AIO1)
 
-## Status (2026-11-30)
+## Status (2026-12-02)
 
-Research checkpoint (**Stage 12B v3, Hub round 82** — 4.56M 384-step black-box RL environment steps, simulation only, **not** validated on real industrial plants). This repository always keeps the latest verified checkpoint; each update replaces the previous release.
+Research checkpoint (**Stage 15B, Hub round 50** — ~8.9M cumulative 384-step black-box RL environment steps across Stages 12B → 14 → 15 → 15B, simulation only, **not** validated on real industrial plants). This is the first checkpoint in project history to cross **45.0** on the official 7-track `AIOGym-Bench H5` 0–100 mean (**45.0**, up **+7.2** from Stage 12B v3 r82's 37.8) and the first to **surpass Static-model MPC on extra-large 48×20 plants (37.9 vs. 37.7)**. This repository always keeps the latest verified checkpoint; each update replaces the previous release.
 
 ## Architecture & Training Summary
 
@@ -34,36 +34,37 @@ Research checkpoint (**Stage 12B v3, Hub round 82** — 4.56M 384-step black-box
   - **12 spatio-temporal Transformer layers** (width 768, 12 heads, RoPE, QK-Norm, KV caching), each combining causal temporal attention (128 steps), multi-lag cross-channel attention across 8 fixed delays (1 to 64 steps) for long dead times, simultaneous cross-channel interaction attention for multivariable coordination, and a 3,072-wide feed-forward network.
   - **Two persistent recurrent memories**: a per-channel multi-timescale EMA (4–2,048 steps) for slow drift and levels, and an online linear-attention coupling memory (DeltaNet) updated in $O(1)$ per step that estimates live valve-to-sensor gains and in-flight moves in the delay pipe, protected by Cauchy outlier filtering against sudden unmeasured load shocks and a steady-state sign guardrail when valve direction is known.
   - **Direct action head** with adaptive step-size scaling and `tanh` rate-limit bounding.
-- **Two-stage black-box training (zero simulator gradients, forward-only [Hflash](https://github.com/M3rcyzzz/Hflash))**:
-  - Training pool: 75% randomized procedural processes (long dead time, inverse response, strong nonlinearity, 4–12× band unmeasured step load shocks, hard limits, 10% faults) + 25% ODE mechanistic development plants (18 families), run purely forward under `torch.no_grad()` with parallel `(B, T)` Transformer updates.
-  - **Stage A (Online DAgger)**: 85% student / 15% teacher rollouts; only paired episodes (75%) imitate a training-only MPC teacher that uses ONLY public instruments (never peeking at hidden loads); blind episodes (25%) never copy the teacher.
-  - **Stage B (384-step Asymmetric PPO)**: optimizes undistorted real control cost plus exact absorbing trip penalties over 384-step horizons ($\gamma = 0.995$) with Dual-Clip PPO, a KL anchor back to Stage A, and a training-only Asymmetric Critic (removed completely at deployment). Multi-GPU training merges weights across cloud and local GPUs via DiLoCo (Muon + AdamW).
+- **Zero-differentiable black-box training (forward-only [Hflash](https://github.com/M3rcyzzz/Hflash))**:
+  - Training pool: 75% randomized procedural processes (long dead time, inverse response, strong nonlinearity, 4–12× band unmeasured step load shocks, hard limits, 15% faults) + 25% ODE mechanistic development plants (18 families), run purely forward under `torch.no_grad()` with parallel `(B, T)` Transformer updates.
+  - **Stage A (Online DAgger warm-up)**: 85% student / 15% teacher rollouts; only paired episodes (75%) imitate a training-only MPC teacher that uses ONLY public instruments (never peeking at hidden loads); blind episodes (25%) never copy the teacher.
+  - **Stage B (384-step Black-Box RL: PPO → Counterfactual GRPO)**: drops both teacher imitation and Critic value networks, running 4 parallel rollouts per identical plant, event, and noise seed (Group Relative Policy Optimization) over 384-step horizons ($\gamma = 0.995$) with **multi-scale 1/4/8-step block exploration** (penetrating slow plant dead times), dim-scaled exploration noise, a moving EMA KL trust region, and matched 1D/2D Muon + AdamW step scales with DiLoCo multi-GPU synchronization.
 
-## Verified Benchmark Results (2026-11-30, Simulation)
+## Verified Benchmark Results (2026-12-02, Simulation)
 
 Official **`AIOGym-Bench H5`** 0–100 scale: **0 = all valves frozen (`Hold`)**, **100 = causal privileged `Oracle-Anchor` (oracle MPC)**, uncapped above 100 with smooth negative floor. Every plant below is strictly excluded from training; all controllers run the exact same unseen plants, events, and noise seeds.
 
 ### 1. Official AIOGym-Bench H5 Tracks (0–100 Scale, 360 steps)
 
-| H5 Benchmark Track | Units | AIO1 (this checkpoint) | Self-tuning PID | Static-model MPC |
+| H5 Benchmark Track | Units | AIO1 (Stage 15B r50) | Self-tuning PID | Static-model MPC |
 |---|---:|---:|---:|---:|
-| **`mech-industrial` (Large industrial plants)** | 6 | **61.4** (0% trips; **+28.8 vs. MPC**) | 65.8 | 32.6 |
-| **`shift-12x5` (Permanent drift / grade change)** | 32 | **59.6** (0% trips; **+16.6 vs. MPC**) | 61.8 | 43.1 |
-| **`mech-heldout` (14 held-out chemical units)** | 14 | **47.9** (85.7% safe; pulled down by fed-batch) | 78.4 | 88.7 |
-| **`synth-12x5` (Standard 12×5 MIMO)** | 64 | **31.0** (0% trips; Stage 12A start 27.2) | 56.9 | 75.1 |
-| **`synth-24x10` (Large 24×10 MIMO)** | 32 | **24.8** (0% trips; **+12.3 vs. PID**) | 12.5 | 85.6 |
-| **`synth-48x20` (Plantwide 48×20 MIMO)** | 16 | **24.0** (0% trips; **+25.6 vs. PID**) | −1.6 | 37.7 |
-| **`fault-12x5` (Concurrent multi-faults)** | 32 | **15.8** (0% trips; r102 20.2) | 57.3 | 56.8 |
-| **`unpaired-12x5` (Blind pairing)** | 64 | **−6.0** (0% trips; r34 +3.1) | — | 75.1 |
+| **`mech-heldout` (14 held-out chemical units)** | 14 | **64.6** (92.9% safe; **+16.7 vs. r82**, all 13 families positive) | 78.4 | 88.7 |
+| **`shift-12x5` (Permanent drift / grade change)** | 32 | **59.7** (0% trips; **+16.6 vs. MPC**) | 61.8 | 43.1 |
+| **`mech-industrial` (Large industrial plants)** | 6 | **59.5** (0% trips; **+26.9 vs. MPC**) | 65.8 | 32.6 |
+| **`synth-48x20` (Plantwide 48×20 MIMO)** | 16 | **37.9** (0% trips; **beats MPC 37.7, +39.5 vs. PID**) | −1.6 | 37.7 |
+| **`synth-24x10` (Large 24×10 MIMO)** | 32 | **35.6** (0% trips; **+23.1 vs. PID**) | 12.5 | 85.6 |
+| **`synth-12x5` (Standard 12×5 MIMO)** | 64 | **35.5** (0% trips; **+4.5 vs. r82**) | 56.9 | 75.1 |
+| **`fault-12x5` (Concurrent multi-faults)** | 32 | **22.4** (0% trips; **+6.6 vs. r82**) | 57.3 | 56.8 |
+| **`unpaired-12x5` (Blind pairing)** | 64 | **−4.0** (0% trips; **+2.0 vs. r82**) | — | 75.1 |
+
+- **7-track main mean**: **45.0** (up from 37.8 at r82, **+7.2**); **8-track total mean**: **38.9** (up from 32.3, **+6.6**), improving on 7 of 8 tracks simultaneously.
 
 ### 2. Zero-Shot Mechanistic Industrial & Chemical Plants (0–100 H5 Scale, Never Seen in Training)
 
-- **Top zero-shot scores**: Crystallizer **112.4** (PID 113.8, MPC 114.8), Debutanizer **108.2** (**+11.8 vs. PID 96.4**), GasLib-24 pipeline **100.5** (PID 93.9, MPC −99.9), Williams–Otto reactor **98.6** (**+1.9 vs. PID 96.7**), BSM1 wastewater **95.0** (PID 96.9, MPC 99.4), VAM vinyl acetate **87.7** (PID 90.9, MPC 96.6), Benzene–Toluene **77.3** (PID 82.7, MPC 97.6), FCCU **49.4** (beats both PID 43.9 and MPC 49.1), TEP **41.5** (PID 52.2, MPC 43.6).
-- **Remaining bottlenecks**: Headbox **15.2**, TEP-9 **9.6**, Methanol **5.7**, Fed-batch bioreactor **−81.5** (PID 103.0, MPC 101.4).
+- **All 13 unseen families positive**: Crystallizer **111.7** (PID 113.8, MPC 114.8), Debutanizer **107.6** (**+11.2 vs. PID 96.4**), GasLib-24 pipeline **101.7** (PID 93.9, MPC −99.9), Williams–Otto reactor **98.6** (**+1.9 vs. PID 96.7**), BSM1 wastewater **94.9** (PID 96.9, MPC 99.4), VAM vinyl acetate **81.8** (PID 90.9, MPC 96.6), Benzene–Toluene **78.7** (PID 82.7, MPC 97.6), FCCU **49.2** (beats both PID 43.9 and MPC 49.1), TEP **41.7** (PID 52.2, MPC 43.6), Methanol **22.7** (**3.2× PID 7.0**), Headbox **21.7** (+6.5 vs. r82), Fed-batch bioreactor **+20.8** (**+102.3 rescued from r82's −81.5!**), TEP-9 **8.2**.
 
 ### 3. External Commercial Dynamic Simulators (0 = Valves Frozen, 100 = Static-Model MPC)
 
-Measured on Stage 12A r7 (100% zero trips; Stage 12B external re-eval scheduled):
+Measured on Stage 12A r7 baseline (100% zero trips; Stage 15B independent re-eval pending):
 - **NeqSim 3.30 (5×5 two-stage oil-gas separator)**: AIO1 **93.8** vs. Self-tuning PID **87.6** vs. Static-model MPC **100.0**.
 - **DWSIM 10.3 (5×3 pressurized catalytic CSTR)**: AIO1 **90.8** vs. Self-tuning PID **75.2** vs. Static-model MPC **100.0**.
 
@@ -105,7 +106,7 @@ u = np.clip(u + move[:len(u)] * du_max, u_min, u_max)
 ## Limitations
 
 - Simulation-only research checkpoint; **never validated on a real industrial plant** and **not safety-certified**.
-- Clear gaps remain on standard `synth-12x5` (31.0 vs. PID 56.9), concurrent faults (`fault-12x5` 15.8), blind pairing (`unpaired-12x5` −6.0), and nonlinear fed-batch reactors.
+- Clear headroom remains on standard `synth-12x5` (35.5 vs. PID 56.9), concurrent faults (`fault-12x5` 22.4), and blind pairing (`unpaired-12x5` −4.0), driven largely by ~10% slow integrating-level tail units.
 
 ## License
 

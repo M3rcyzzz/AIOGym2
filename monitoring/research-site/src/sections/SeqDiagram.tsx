@@ -343,25 +343,25 @@ function TrainingSvg() {
         <rect x="876" y="180" width="144" height="16" rx="3" fill="#ffffff" />
         <text x="879" y="191" fontSize="11" fontWeight="600" fill="var(--ok)">{tr("100%-safe warm start", "100% 零跳停权重热启动")}</text>
 
-        {/* Right Bottom: Stage B Long-Horizon Asymmetric PPO */}
+        {/* Right Bottom: Stage B Counterfactual GRPO */}
         <rect x="702" y="200" width="328" height="128" rx="8" fill="var(--ok-bg)" stroke="var(--chart-3)" strokeWidth="1.7" />
         <text x="866" y="222" textAnchor="middle" fontSize="13" fontWeight="700" fill="var(--ok)">
-          {tr("Stage B · Long-Horizon Asymmetric PPO", "阶段 B · 长视野非对称强化学习（PPO）")}
+          {tr("Stage B · Counterfactual GRPO (384-Step RL)", "阶段 B · 同批多试强化学习（GRPO，384 步）")}
         </text>
         <text x="866" y="242" textAnchor="middle" fontSize="12" fill="var(--fx-black)">
-          {tr("384-step rollouts (γ = 0.995) · real cost + trips", "384 步长视野采样（γ = 0.995）· 真实代价与跳停")}
+          {tr("4 parallel trials per identical plant & noise seed", "同一装置、事件与噪声并行试跑 4 次组内对比")}
         </text>
         <text x="866" y="261" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
-          {tr("Training-only Critic reads Hflash true state +", "仅训练期价值网络读取 Hflash 内部物理真值 +")}
+          {tr("Zero teacher · zero Critic · real cost + trip cliff", "零老师模仿 · 零价值网络 · 直接优化真实代价与跳停")}
         </text>
         <text x="866" y="278" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
-          {tr("model probing progress (rewards exploration)", "模型试阀进度（让盲控主动试阀获得正向优势）")}
+          {tr("1/4/8-step block exploration penetrates dead time", "1/4/8 步多尺度分块探索穿透长纯滞后")}
         </text>
         <text x="866" y="298" textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--ok)">
-          {tr("Per-valve clipped PPO + Stage A KL anchor", "逐阀独立裁剪 PPO + 阶段 A KL 锚点防遗忘")}
+          {tr("Moving EMA KL trust region · KL-free blind probing", "滑动参考策略 KL 信任域 · 盲控免 KL 自由试阀")}
         </text>
         <text x="866" y="316" textAnchor="middle" fontSize="11.5" fill="var(--fx-black-4)">
-          {tr("Breaks past the MPC teacher ceiling directly", "脱离老师限制，直接优化最终控制目标")}
+          {tr("Breaks past static-model MPC directly on 48×20", "脱离老师限制，48×20 已直接反超静态模型MPC")}
         </text>
 
         {/* Arrow Hflash -> Stage B */}
@@ -443,17 +443,17 @@ const TRAIN_NOTES: { h: Item; t: Item }[] = [
     ],
   },
   {
-    h: ["Why two stages: Online DAgger first, then PPO", "为什么分两阶段：先 DAgger 打底，再用 PPO 破上限"],
+    h: ["Why Online DAgger first, then Counterfactual GRPO", "为什么先 DAgger 打底，再用同批多试 GRPO 破上限"],
     t: [
-      "Stage A (Online DAgger) rapidly builds strong, steady-state-accurate closed-loop habits by letting the model drive 85% of rollouts while learning from a realizable public-instrument MPC teacher on paired episodes. Because pure imitation cannot surpass its teacher on long dead times or nonlinear plants, Stage B switches to 384-step Asymmetric PPO on the true control cost and trip penalty — anchored by a lightweight KL penalty to Stage A so stability is never lost.",
-      "阶段 A（在线 DAgger）让模型自己闭环控制 85% 的回合，再对照只看公开仪表的 MPC 老师纠偏，很快就能学出扎实、零静差且零跳停的底座。但纯模仿最高只能逼近老师，因此阶段 B 切换为 384 步长视野 PPO 强化学习，直接优化真实控制代价与跳停惩罚，并加轻量 KL 锚点锁住阶段 A 的稳定性，从而突破老师上限。",
+      "Stage A (Online DAgger) rapidly builds strong, steady-state-accurate closed-loop habits using a realizable public-instrument MPC teacher. Because pure imitation cannot surpass its teacher — and noisy Critic value estimates struggle across vastly different plant scales — Stage B switches to Counterfactual GRPO: running 4 parallel rollouts on the exact same plant, event, and noise seed cancels difficulty variance exactly and optimizes true 384-step control cost directly.",
+      "阶段 A（在线 DAgger）对照只看公开仪表的 MPC 老师快速立住零静差、零跳停底子。但纯模仿最高只能逼近老师，且跨规模装置的价值网络很难估准，因此阶段 B 切换为同批多试 GRPO：在完全相同的装置、事件与噪声下并行试跑 4 次直接对比高低，精确抵消难易度方差，直接优化 384 步真实控制代价。",
     ],
   },
   {
-    h: ["How blind (hidden-pairing) probing is learned", "隐藏配对的盲控与主动试阀是怎么练的"],
+    h: ["Multi-scale block exploration & anti-drift training", "多尺度分块探索与长跑防漂移"],
     t: [
-      "In 25% of training episodes, loop pairings and action directions are hidden. Stage A never copies the teacher on blind episodes (only a tiny linear probe keeps the coupling memory calibrated). In Stage B, the training-only Critic sees both the true plant state from Hflash and how thoroughly the model has excited each valve — so probing an unknown valve early to learn its effect earns higher expected future value and directly reinforces active exploration.",
-      "有 25% 的训练回合完全隐藏回路配对和正反作用。阶段 A 在盲控回合绝不抄老师动作（只靠极小的线性探针校准耦合记忆）；到了阶段 B，仅训练期使用的价值网络（Critic）同时看到 Hflash 内部物理真值和各阀门的试探充分度——主动小幅试阀摸清规律后预期未来收益立刻上升，从而自然学会安全的主动试阀。",
+      "Single-step random noise gets low-pass filtered out by 10–90 step industrial time constants. Holding exploration perturbations constant for 1, 4, or 8 steps excites real physical responses with 0% trips and 3–7× stronger learning signal on 48×20 plants. Pairing a slow-moving EMA KL trust region with matched 1D/2D Muon + AdamW step scales keeps bias drift under control across dozens of rounds.",
+      "单步白噪声会被 10–90 步惯性的工业装置直接滤掉。把探索扰动按 1、4、8 步持续分块后，在零跳停前提下能把 48×20 的有效学习信号放大 3–7 倍；再配合慢速滑动 KL 信任域与 Muon/AdamW 1D/2D 步幅对齐，保证几十轮长跑零漂移。",
     ],
   },
 ]
@@ -497,11 +497,11 @@ export function TrainingDiagram() {
     <figure className="rounded-[10px] border bg-card p-4 sm:p-5">
       <figcaption className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h4 className="text-base font-semibold">{tr("Training architecture: Hflash black-box simulation + DAgger → PPO", "训练结构图：Hflash 黑盒仿真 + 两阶段 DAgger → PPO")}</h4>
+          <h4 className="text-base font-semibold">{tr("Training architecture: Hflash black-box simulation + DAgger → GRPO", "训练结构图：Hflash 黑盒仿真 + 在线 DAgger → 同批多试 GRPO")}</h4>
           <p className="mt-0.5 text-sm text-muted-foreground">
             {tr(
-              "Hflash supplies both the forward-only training pool and isolated mechanistic exams. Stage A warms up via Online DAgger; Stage B optimizes true 384-step control cost via Asymmetric PPO with parallel Transformer updates.",
-              "Hflash 同时承担纯黑盒训练池与严格隔离的机理考场。训练分两阶段：先在线 DAgger 打底，再用 384 步长视野非对称 PPO 优化真实控制代价，全程整段并行更新模型。",
+              "Hflash supplies both the forward-only training pool and isolated mechanistic exams. Stage A warms up via Online DAgger; Stage B optimizes true 384-step control cost directly via Counterfactual GRPO with multi-scale block exploration and parallel Transformer updates.",
+              "Hflash 同时承担纯黑盒训练池与严格隔离的机理考场。训练先用在线 DAgger 打底，再用同批多试 GRPO（配 1/4/8 步多尺度分块探索）直接优化 384 步真实控制代价，全程整段并行更新模型。",
             )}
           </p>
         </div>
