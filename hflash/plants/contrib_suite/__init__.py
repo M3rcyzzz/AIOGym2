@@ -1,7 +1,8 @@
-"""Third-party attributed mechanistic benchmark suite (6 entries, isolated from MIT core_suite).
+"""Attributed evaluation mechanistic plants module (6 entries, isolated from MIT modules for license clarity).
 
-Each entry carries explicit upstream provenance and `LICENSE_NOTICE` metadata.
-No original third-party Fortran, C, MATLAB, or compiled binary files are distributed here.
+All 6 entries belong to the unified Evaluation split (`split='eval'`) and carry explicit upstream
+provenance and `LICENSE_NOTICE` metadata. No original third-party Fortran, C, MATLAB, or compiled
+binary files are distributed here.
 """
 from __future__ import annotations
 

@@ -36,19 +36,14 @@ export function CommandPalette({ open, onClose, catalog, onSelect, lang, tr }: P
 
   const items = React.useMemo<PaletteItem[]>(() => {
     const list: PaletteItem[] = []
-    for (const p of catalog.plants) {
+    for (const p of catalog.plants.filter((x) => x.split === "train")) {
       list.push({
         id: p.alias,
         alias: p.alias,
         title: lang === "zh" ? p.title_zh : p.title,
-        group:
-          p.suite === "modern_suite"
-            ? tr("Modern MIT", "现代 MIT")
-            : p.suite === "core_suite"
-              ? tr("Core MIT", "经典 MIT")
-              : tr("Contrib", "第三方基准"),
+        group: tr("Train · Mech", "训练 · 机理"),
         meta: `${p.ncv}×${p.nmv} · nx=${p.nx}`,
-        search: `${p.id} ${p.alias} ${p.title} ${p.title_zh} ${p.domain} ${p.regime_tags.join(" ")}`.toLowerCase(),
+        search: `${p.id} ${p.alias} ${p.title} ${p.title_zh} ${p.domain} ${p.regime_tags.join(" ")} train mech 训练 机理`.toLowerCase(),
       })
     }
     for (const pr of catalog.priors) {
@@ -56,9 +51,19 @@ export function CommandPalette({ open, onClose, catalog, onSelect, lang, tr }: P
         id: pr.id,
         alias: pr.id,
         title: lang === "zh" ? pr.title_zh : pr.title,
-        group: tr("Prior Family", "反温室先验"),
+        group: tr("Train · Gen", "训练 · 生成"),
         meta: "12×5",
-        search: `${pr.id} ${pr.title} ${pr.title_zh} ${pr.summary}`.toLowerCase(),
+        search: `${pr.id} ${pr.title} ${pr.title_zh} ${pr.summary} ${pr.summary_zh} train gen 训练 生成`.toLowerCase(),
+      })
+    }
+    for (const p of catalog.plants.filter((x) => x.split === "eval")) {
+      list.push({
+        id: p.alias,
+        alias: p.alias,
+        title: lang === "zh" ? p.title_zh : p.title,
+        group: tr("Evaluation", "评测"),
+        meta: `${p.ncv}×${p.nmv} · nx=${p.nx}`,
+        search: `${p.id} ${p.alias} ${p.title} ${p.title_zh} ${p.domain} ${p.regime_tags.join(" ")} eval 评测`.toLowerCase(),
       })
     }
     for (const mx of catalog.mixtures) {
@@ -66,9 +71,9 @@ export function CommandPalette({ open, onClose, catalog, onSelect, lang, tr }: P
         id: mx.id,
         alias: mx.id,
         title: mx.id,
-        group: tr("Curriculum", "课程配比"),
+        group: tr("Train · Mix", "训练 · 配比"),
         meta: `${Object.keys(mx.weights).length} families`,
-        search: `${mx.id} curriculum mixture`.toLowerCase(),
+        search: `${mx.id} train mixture 配比`.toLowerCase(),
       })
     }
     return list
@@ -114,7 +119,7 @@ export function CommandPalette({ open, onClose, catalog, onSelect, lang, tr }: P
                 onClose()
               }
             }}
-            placeholder={tr("Jump to any of 38 plants, 9 priors, or 5 curricula...", "搜索 38 族机理装置、9 大反温室先验或 5 套课程...")}
+            placeholder={tr("Search training (18 mech + 9 gen) or evaluation (20) scenes...", "搜索训练（18 机理 / 9 生成）或评测（20）场景...")}
             className="w-full bg-transparent text-[14px] text-foreground outline-none placeholder:text-muted-foreground"
           />
           <button
@@ -130,7 +135,7 @@ export function CommandPalette({ open, onClose, catalog, onSelect, lang, tr }: P
         <div className="t0-scroll max-h-[360px] overflow-y-auto py-1">
           {filtered.length === 0 ? (
             <div className="px-4 py-8 text-center text-[13px] text-muted-foreground">
-              {tr("No matching plant or prior found.", "未找到匹配的装置或先验场景。")}
+              {tr("No matching scene found.", "未找到匹配的训练或评测场景。")}
             </div>
           ) : (
             filtered.map((it, idx) => (
@@ -167,7 +172,12 @@ export function CommandPalette({ open, onClose, catalog, onSelect, lang, tr }: P
 
         <div className="flex items-center justify-between border-t bg-surface px-3.5 py-1.5 text-[11px] text-muted-foreground">
           <span>↑↓ {tr("Navigate", "选择")} · ↵ {tr("Open", "载入")} · Esc {tr("Close", "关闭")}</span>
-          <span className="num">38 plants · 9 priors · 5 curricula</span>
+          <span className="num">
+            {tr(
+              `Train: ${catalog.counts.train_mech} mech + ${catalog.counts.train_gen} gen · Eval: ${catalog.counts.eval}`,
+              `训练：${catalog.counts.train_mech} 机理 + ${catalog.counts.train_gen} 生成 · 评测：${catalog.counts.eval}`
+            )}
+          </span>
         </div>
       </div>
     </div>

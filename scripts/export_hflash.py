@@ -38,11 +38,13 @@ STANDALONE_README = """# Hflash (`hflash`)
 
 ## Key Features
 
-- **Two-Layer Gym API + Pure Functional Kernel**: Single-plant `hflash.make("FCCU-v1")` (defaults to true physical engineering units), GPU-batched `hflash.make_vec("nodiff_curriculum", num_envs=32, tensors=True)` (zero-copy PyTorch tensors + multi-window `resume_next_window()`), and zero-overhead functional kernel `hflash.reset` / `observe` / `step` / `physics_state`.
-- **9 Anti-Greenhouse Prior Families + 5 Curriculum Mixtures**: Conserving vessel chains (`STOCK`), hard 0%/100% boundary parking, strong nonlinearity & gain reversal, stratified 28–64 step dead times & RHP inverse response, reachable grade transitions with 3–5× drift, low-load turndown stiction, multi-harmonic periodic loads, concurrent 3-slot `FaultSpec`, and pure unmeasured `step_load_shock`.
-- **38 Mechanistic ODE/DAE Plants**: 24 clean-room MIT `core_suite` + 8 clean-room MIT `modern_suite` + 6 isolated third-party `contrib_suite` benchmarks (opt out via `include_contrib=False`), compiled with analytical symbolic Jacobians and L-stable ROS2 implicit solvers.
+- **Two-Layer Gym API + Pure Functional Kernel**: Single-scene `hflash.make("QTank-v1")` (defaults to true physical engineering units), GPU-batched `hflash.make_vec("nodiff_curriculum", num_envs=32, tensors=True)` (zero-copy PyTorch tensors + multi-window `resume_next_window()`), and zero-overhead functional kernel `hflash.reset` / `observe` / `step` / `physics_state`.
+- **Unified Two-Way Taxonomy — Training (18 Mechanistic + 9 Generated Scenes) & Evaluation (20 Mechanistic Scenes + Frozen Tracks)**:
+  - **Training · Mechanistic scenes (18)**: First-principles ODE/DAE industrial units (`hflash.list_plants(split="train")`, MIT).
+  - **Training · Generated scenes (9 + 6 mixtures)**: Conserving vessel chains (`STOCK`), hard 0%/100% boundary parking, strong nonlinearity & gain reversal, stratified 28–64 step dead times & RHP inverse response, reachable grade transitions with 3–5× drift, low-load turndown stiction, multi-harmonic periodic loads, concurrent 3-slot `FaultSpec`, and pure unmeasured `step_load_shock`.
+  - **Evaluation (20 unseen mechanistic scenes + frozen tracks)**: 14 MIT-licensed + 6 isolated attributed mechanistic benchmarks (opt out via `include_contrib=False`) plus frozen MIMO, drift, fault, blind-pairing, and cascade tracks (`AIOGym-Bench H5`), all compiled with analytical symbolic Jacobians and L-stable ROS2 implicit solvers.
 - **AIOGym-Bench H5**: 4 zero-leakage reference tiers (including pure `no_grad` RTI-SQP `OracleNMPC`), 4 core metrics + 1 raw-loss anchor, and 7 sub-second anti-cheat conformance gates (`hflash.conform()` / `python -m hflash.bench check`).
-- **Hflash Studio (macOS / Windows / Linux Web UI)**: Built on the Tier0 Design System & ISA-101 HMI standards; served by Python's stdlib with zero Node.js runtime or extra Python deps—featuring live P&IDs & universal signal-flow topology, Coupling Matrix `K`, privileged `PhysicsState` X-Ray, manual valve sliders, live fault injection, paired multi-controller Arena, and 1-click 7-gate audit.
+- **Hflash Studio (macOS / Windows / Linux Web UI)**: Built on the Tier0 Design System & ISA-101 HMI standards; served by Python's stdlib with zero Node.js runtime or extra Python deps—featuring unified Training / Evaluation browsing, live P&IDs & universal signal-flow topology, Coupling Matrix `K`, privileged `PhysicsState` X-Ray, manual valve sliders, live fault injection, paired multi-controller Arena, and 1-click 7-gate audit.
 
 ## Quick Install
 
@@ -101,7 +103,7 @@ python -m hflash.bench eval --suite synth-12x5 --ctl static_mpc --n 8 --windows 
 
 ## License
 
-Core engine, Studio UI, 24 `core_suite` plants, and 8 `modern_suite` plants are released under the [MIT License](LICENSE). The 6 third-party industrial benchmarks are physically isolated in `hflash/plants/contrib_suite/` with full attribution in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Core engine, Studio UI, and all 32 MIT mechanistic scenes (18 training + 14 evaluation) are released under the [MIT License](LICENSE). The remaining 6 attributed evaluation mechanistic scenes are physically isolated in `hflash/plants/contrib_suite/` with full attribution in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## Upstream Sync
 
@@ -118,11 +120,13 @@ STANDALONE_README_ZH = """# Hflash (`hflash`)
 
 ## 核心特性
 
-- **两层即插即用接口 + 底层函数内核**：单装置标准接口 `hflash.make("FCCU-v1")`（默认真实物理工程单位）、GPU 批量高速向量环境 `hflash.make_vec("nodiff_curriculum", num_envs=32, tensors=True)`（支持零拷贝 PyTorch 张量与跨窗口连续续跑 `resume_next_window()`），以及零封装开销的纯函数步进内核 `hflash.reset` / `hflash.observe` / `hflash.step` / `hflash.physics_state`。
-- **9 大反温室随机训练场景 + 5 套课程配比**：覆盖守恒液位链、硬边界驻停、强非线性与增益反转、大纯滞后与反向响应、跨工况牌号切换、低负荷变滞后、多谐波周期扰动、多发并发故障、纯大幅不可测阶跃负荷冲击（`step_load_shock`）。
-- **38 族工业机理装置**：24 族 MIT 洁净经典装置（`core_suite`）+ 8 族 MIT 洁净现代工业装置（`modern_suite`）+ 6 族第三方署名工业基准（`contrib_suite`，可用 `include_contrib=False` 一键剔除），统一由编译期符号雅可比 + L-稳定 ROS2 隐式求解器驱动。
+- **两层即插即用接口 + 底层函数内核**：单场景标准接口 `hflash.make("QTank-v1")`（默认真实物理工程单位）、GPU 批量高速向量环境 `hflash.make_vec("nodiff_curriculum", num_envs=32, tensors=True)`（支持零拷贝 PyTorch 张量与跨窗口连续续跑 `resume_next_window()`），以及零封装开销的纯函数步进内核 `hflash.reset` / `hflash.observe` / `hflash.step` / `hflash.physics_state`。
+- **统一两分法——训练（18 族机理场景 + 9 类生成场景）与评测（20 族机理场景 + 冻结赛道）**：
+  - **训练 · 机理场景（18 族）**：真实一阶原理 ODE/DAE 工业装置（`hflash.list_plants(split="train")`，MIT 许可）；
+  - **训练 · 生成场景（9 类 + 6 套配比）**：覆盖守恒液位链、硬边界驻停、强非线性与增益反转、大纯滞后与反向响应、跨工况牌号切换、低负荷变滞后、多谐波周期扰动、多发并发故障、纯大幅不可测阶跃负荷冲击（`step_load_shock`）；
+  - **评测（20 族未见机理场景 + 冻结综合赛道）**：含 14 族 MIT 许可与 6 族第三方署名机理装置（可用 `include_contrib=False` 仅保留 MIT 许可）以及多规模多变量、漂移、故障、盲控与串级冻结赛道，统一由编译期符号雅可比 + L-稳定 ROS2 隐式求解器驱动。
 - **AIOGym-Bench H5 客观冻结基准**：4 档零泄漏工业参照（含纯 `no_grad` RTI-SQP `OracleNMPC`）+ 4 个核心数字 + 1 个防虚高兜底 + 7 项 1 秒级自动防作弊门禁（`hflash.conform()` / `python -m hflash.bench check`）。
-- **Hflash Studio 跨平台 Web 工作台（macOS / Windows / Linux）**：零额外 Python 依赖、免安装 Node.js，一条命令启动浏览器交互式控制室（38 族装置 ISA-101 流程画面与通用拓扑流、耦合矩阵、`PhysicsState` X-Ray 透视、手操阀门与实时故障注入、同工况控制器对比竞技场、7 项门禁实时体检）。
+- **Hflash Studio 跨平台 Web 工作台（macOS / Windows / Linux）**：零额外 Python 依赖、免安装 Node.js，一条命令启动浏览器交互式控制室（按「训练（机理/生成）· 评测」分类浏览、ISA-101 流程画面与通用拓扑流、耦合矩阵、`PhysicsState` X-Ray 透视、手操阀门与实时故障注入、同工况控制器对比竞技场、7 项门禁实时体检）。
 
 ## 快速安装
 
@@ -181,7 +185,7 @@ python -m hflash.bench eval --suite synth-12x5 --ctl static_mpc --n 8 --windows 
 
 ## 许可证
 
-核心代码、Studio 前端、24 族 `core_suite` 与 8 族 `modern_suite` 均采用 [MIT 许可证](LICENSE)。6 族第三方工业基准物理隔离在 `hflash/plants/contrib_suite/`，具体署名见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+核心代码、Studio 前端以及 32 族 MIT 机理场景（训练 18 族 + 评测 14 族）均采用 [MIT 许可证](LICENSE)。其余 6 族第三方署名评测场景物理隔离在 `hflash/plants/contrib_suite/`，具体署名见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 ## 上游同步说明
 
@@ -198,11 +202,13 @@ STANDALONE_README_JA = """# Hflash (`hflash`)
 
 ## 主な特徴
 
-- **2 階層 Gym API ＋ 純関数カーネル**：単一装置 `hflash.make("FCCU-v1")`（既定で物理工学単位）、GPU バッチ並列 `hflash.make_vec("nodiff_curriculum", num_envs=32, tensors=True)`（ゼロコピー PyTorch テンソル＋ウィンドウ間連続引き継ぎ `resume_next_window()`）、ゼロオーバーヘッド関数カーネル `hflash.reset` / `observe` / `step` / `physics_state`。
-- **9 つの反温室プロセス事前分布 ＋ 5 カリキュラム配合**：質量保存タンク連鎖（`STOCK`）、0%/100% バルブ境界パーキング、強非線形＆ゲイン反転、28–64 ステップ長大無駄時間＆逆応答、3–5 倍ドリフト付き銘柄切替、低負荷スティクション、多高調波周期外乱、3 スロット同時 `FaultSpec` 故障、大型不可測ステップ負荷外乱（`step_load_shock`）。
-- **38 族の第一原理 ODE/DAE プラント**：クリーンルーム MIT `core_suite` 24 族 ＋ `modern_suite` 8 族 ＋ 物理分離された第三方 `contrib_suite` 6 族（`include_contrib=False` で完全除外可能）。解析ヤコビアン＋L-安定 ROS2 陰解法ソルバで統一駆動。
+- **2 階層 Gym API ＋ 純関数カーネル**：単一シナリオ `hflash.make("QTank-v1")`（既定で物理工学単位）、GPU バッチ並列 `hflash.make_vec("nodiff_curriculum", num_envs=32, tensors=True)`（ゼロコピー PyTorch テンソル＋ウィンドウ間連続引き継ぎ `resume_next_window()`）、ゼロオーバーヘッド関数カーネル `hflash.reset` / `observe` / `step` / `physics_state`。
+- **統一 2 区分——学習（メカニスティック 18 族＋生成 9 種）と評価（メカニスティック 20 族＋凍結トラック）**：
+  - **学習 · メカニスティック（18 族）**：第一原理 ODE/DAE プラント（`hflash.list_plants(split="train")`、MIT）；
+  - **学習 · 生成シナリオ（9 種＋6 配合）**：質量保存タンク連鎖（`STOCK`）、0%/100% バルブ境界パーキング、強非線形＆ゲイン反転、28–64 ステップ長大無駄時間＆逆応答、3–5 倍ドリフト付き銘柄切替、低負荷スティクション、多高調波周期外乱、3 スロット同時 `FaultSpec` 故障、大型不可測ステップ負荷外乱（`step_load_shock`）；
+  - **評価（未見メカニスティック 20 族＋凍結トラック）**：MIT 14 族＋物理分離された帰属明記 6 族（`include_contrib=False` で MIT のみに限定可能）および多規模 MIMO・ドリフト・故障・無ペア・カスケード凍結トラック。解析ヤコビアン＋L-安定 ROS2 陰解法ソルバで統一駆動。
 - **AIOGym-Bench H5 客観・凍結ベンチマーク**：4 段階ゼロリーク参照（純 `no_grad` RTI-SQP `OracleNMPC` を含む）、4 つの主要指標＋1 つの生損失アンカー、1 秒未満で完了する 7 項目自動不正防止関門（`hflash.conform()` / `python -m hflash.bench check`）。
-- **Hflash Studio（macOS / Windows / Linux 対応 Web UI）**：Tier0 Design System と ISA-101 HMI 準拠。Python 標準ライブラリで配信されるため Node.js・追加依存ゼロで起動でき、動的 P&ID＆汎用信号フロー図、結合行列 `K`、特権 `PhysicsState` X-Ray、手動スライダ、リアルタイム故障注入、同条件比較アリーナ、ワンクリック 7 関門監査を完備。
+- **Hflash Studio（macOS / Windows / Linux 対応 Web UI）**：Tier0 Design System と ISA-101 HMI 準拠。Python 標準ライブラリで配信されるため Node.js・追加依存ゼロで起動でき、学習／評価の統一ナビゲーション、動的 P&ID＆汎用信号フロー図、結合行列 `K`、特権 `PhysicsState` X-Ray、手動スライダ、リアルタイム故障注入、同条件比較アリーナ、ワンクリック 7 関門監査を完備。
 
 ## インストール
 
@@ -261,7 +267,7 @@ python -m hflash.bench eval --suite synth-12x5 --ctl static_mpc --n 8 --windows 
 
 ## ライセンス
 
-コア実装、Studio UI、`core_suite` 24 族および `modern_suite` 8 族は [MIT ライセンス](LICENSE) で公開されています。第三方ベンチマーク 6 族は `hflash/plants/contrib_suite/` に物理分離されており、詳細は [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) を参照してください。
+コア実装、Studio UI および MIT メカニスティック 32 族（学習 18 族＋評価 14 族）は [MIT ライセンス](LICENSE) で公開されています。帰属明記の評価シナリオ 6 族は `hflash/plants/contrib_suite/` に物理分離されており、詳細は [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) を参照してください。
 
 ## 上流自動同期について
 

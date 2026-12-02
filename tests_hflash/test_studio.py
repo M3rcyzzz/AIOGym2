@@ -63,14 +63,21 @@ def test_studio_static_bundle_and_health(studio_url: str):
 def test_studio_catalog_counts():
     cat = build_catalog_payload()
     assert cat["counts"] == {
+        "train": 27,
+        "train_mech": 18,
+        "train_gen": 9,
+        "eval": 20,
         "plants": 38,
-        "core": 24,
-        "modern": 8,
-        "contrib": 6,
         "priors": 9,
         "mixtures": 6,
         "suites": 10,
     }
+    train_mech = [p for p in cat["plants"] if p["split"] == "train"]
+    eval_mech = [p for p in cat["plants"] if p["split"] == "eval"]
+    assert len(train_mech) == 18
+    assert len(eval_mech) == 20
+    assert all(p["scene_kind"] == "mech" for p in cat["plants"])
+    assert all(pr["split"] == "train" and pr["scene_kind"] == "gen" for pr in cat["priors"])
     aliases = {p["alias"] for p in cat["plants"]}
     for expected in ("FCCU-v1", "QTank-v1", "PH-v1", "DCChiller-v1", "PEMElectrolyzer-v1", "TEP-v1"):
         assert expected in aliases

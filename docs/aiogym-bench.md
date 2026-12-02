@@ -83,9 +83,9 @@ Run `python -m hflash.bench check` (or `hflash.conform()` in Python) to execute 
 | `synth-12x5` | Synthetic MIMO | 12×5 | 64 × 8 | Standard slot-permuted MIMO suite |
 | `synth-24x10` | Synthetic MIMO | 24×10 | 64 × 8 | Industrial-scale coupled MIMO with zone CVs & spare MVs |
 | `synth-48x20` | Synthetic MIMO | 48×20 | 32 × 8 | Plantwide 48×20 dense-constraint MIMO suite |
-| `mech-dev` | MIT Mech Dev | 12×5 | 72 × 8 | 18 clean-room MIT development ODE/DAE plant families |
-| `mech-heldout` | MIT Mech Heldout | 12×5 | 56 × 8 | 14 permanent clean-room MIT held-out plant families (9 core + 5 modern) |
-| `mech-industrial` | Attributed Mech | 48×20 | 48 × 8 | 6 third-party industrial benchmarks (`contrib_suite`: TEP/TEP9, VAM, GasLib, Refrig, Badgwell) |
+| `mech-dev` | Training · Mech | 12×5 | 72 × 8 | 18 mechanistic training scenes (first-principles ODE/DAE plants) |
+| `mech-heldout` | Evaluation · Mech | 12×5 | 56 × 8 | 14 MIT-licensed mechanistic evaluation scenes (never used in training) |
+| `mech-industrial` | Evaluation · Mech | 48×20 | 48 × 8 | 6 attributed mechanistic evaluation scenes (TEP/TEP9, VAM, GasLib, Refrig, Badgwell; never used in training) |
 | `shift-12x5` | Stress | 12×5 | 64 × 8 | Permanent process drift & grade transitions (tests online adaptation) |
 | `fault-12x5` | Stress | 12×5 | 64 × 8 | Concurrent multi-fault stress (`FaultSpec`) |
 | `unpaired-12x5` | Ablation | 12×5 | 64 × 8 | Blind-pairing view of `synth-12x5` (**excluded from overall mean** to avoid double counting) |

@@ -39,7 +39,8 @@ interface ControlRoomProps {
   onOpenArena: (id: string) => void
 }
 
-type NavFilter = "all" | "modern_suite" | "core_suite" | "contrib_suite" | "priors"
+type NavFilter = "all" | "train" | "eval"
+type TrainSubFilter = "all" | "mech" | "gen"
 type TrendFilter = "tracked" | "all_cv" | "mv" | "loss"
 type ConsoleTab = "actuators" | "faults" | "nudge" | "config"
 
@@ -54,6 +55,7 @@ export function ControlRoom({
 }: ControlRoomProps) {
   // Navigator state
   const [navFilter, setNavFilter] = React.useState<NavFilter>("all")
+  const [trainSubFilter, setTrainSubFilter] = React.useState<TrainSubFilter>("all")
   const [navSearch, setNavSearch] = React.useState("")
   const [mobileNavOpen, setMobileNavOpen] = React.useState(false)
   const [mobileConsoleOpen, setMobileConsoleOpen] = React.useState(false)
@@ -321,58 +323,92 @@ export function ControlRoom({
     [catalog.priors, targetId, session?.plant_name]
   )
 
-  const navItems = React.useMemo(() => {
-    const q = navSearch.trim().toLowerCase()
-    const out: {
-      id: string
-      code: string
-      title: string
-      suite: string
-      dims: string
-      badges: string[]
-    }[] = []
+  type NavItem = {
+    id: string
+    code: string
+    title: string
+    group: "train_mech" | "train_gen" | "eval"
+    dims: string
+    badges: string[]
+  }
 
-    if (navFilter !== "priors") {
-      // Order flagship modern_suite plants first in "All" so default FCCU-v1 is immediately highlighted at top
-      const suiteOrder: Record<string, number> = { modern_suite: 0, core_suite: 1, contrib_suite: 2 }
-      const orderedPlants = [...catalog.plants].sort(
-        (a, b) => (suiteOrder[a.suite] ?? 9) - (suiteOrder[b.suite] ?? 9)
-      )
-      for (const p of orderedPlants) {
-        if (navFilter !== "all" && p.suite !== navFilter) continue
-        const hay = `${p.id} ${p.alias} ${p.title} ${p.title_zh} ${p.domain} ${p.regime_tags.join(" ")}`.toLowerCase()
-        if (q && !hay.includes(q)) continue
-        const badges: string[] = []
-        if (p.suite === "contrib_suite") badges.push("CONTRIB")
-        if (p.heldout) badges.push("HELD")
-        if (p.is_dae) badges.push("DAE")
-        if (p.has_trip) badges.push("TRIP")
-        out.push({
+  const navGroups = React.useMemo(() => {
+    const q = navSearch.trim().toLowerCase()
+    const trainMech: NavItem[] = []
+    const trainGen: NavItem[] = []
+    const evalList: NavItem[] = []
+
+    const showTrainMech = navFilter === "all" || (navFilter === "train" && trainSubFilter !== "gen")
+    const showTrainGen = navFilter === "all" || (navFilter === "train" && trainSubFilter !== "mech")
+    const showEval = navFilter === "all" || navFilter === "eval"
+
+    for (const p of catalog.plants) {
+      const hay = `${p.id} ${p.alias} ${p.title} ${p.title_zh} ${p.domain} ${p.regime_tags.join(" ")}`.toLowerCase()
+      if (q && !hay.includes(q)) continue
+      const badges: string[] = []
+      if (p.is_dae) badges.push("DAE")
+      if (p.has_trip) badges.push("TRIP")
+      if (p.split === "train" && showTrainMech) {
+        trainMech.push({
           id: p.alias,
           code: p.alias,
           title: lang === "zh" ? p.title_zh : p.title,
-          suite: p.suite,
+          group: "train_mech",
+          dims: `${p.ncv}×${p.nmv}`,
+          badges,
+        })
+      } else if (p.split === "eval" && showEval) {
+        evalList.push({
+          id: p.alias,
+          code: p.alias,
+          title: lang === "zh" ? p.title_zh : p.title,
+          group: "eval",
           dims: `${p.ncv}×${p.nmv}`,
           badges,
         })
       }
     }
-    if (navFilter === "all" || navFilter === "priors") {
+
+    if (showTrainGen) {
       for (const pr of catalog.priors) {
-        const hay = `${pr.id} ${pr.title} ${pr.title_zh}`.toLowerCase()
+        const hay = `${pr.id} ${pr.title} ${pr.title_zh} ${pr.summary} ${pr.summary_zh}`.toLowerCase()
         if (q && !hay.includes(q)) continue
-        out.push({
+        trainGen.push({
           id: pr.id,
           code: pr.id,
           title: lang === "zh" ? pr.title_zh : pr.title,
-          suite: "prior",
+          group: "train_gen",
           dims: priorDims,
-          badges: ["PRIOR"],
+          badges: [],
         })
       }
     }
-    return out
-  }, [catalog.plants, catalog.priors, navFilter, navSearch, lang, priorDims])
+
+    const groups: { key: "train_mech" | "train_gen" | "eval"; label: string; items: NavItem[] }[] = []
+    if (trainMech.length > 0) {
+      groups.push({
+        key: "train_mech",
+        label: tr(`Training · Mechanistic (${trainMech.length})`, `训练 · 机理场景 (${trainMech.length})`),
+        items: trainMech,
+      })
+    }
+    if (trainGen.length > 0) {
+      groups.push({
+        key: "train_gen",
+        label: tr(`Training · Generated (${trainGen.length})`, `训练 · 生成场景 (${trainGen.length})`),
+        items: trainGen,
+      })
+    }
+    if (evalList.length > 0) {
+      groups.push({
+        key: "eval",
+        label: tr(`Evaluation (${evalList.length})`, `评测 (${evalList.length})`),
+        items: evalList,
+      })
+    }
+    const total = trainMech.length + trainGen.length + evalList.length
+    return { groups, total }
+  }, [catalog.plants, catalog.priors, navFilter, trainSubFilter, navSearch, lang, priorDims, tr])
 
   const faultSpec = catalog.faults.find((f) => f.kind === faultKind) ?? catalog.faults[0]
   const activeFaultCount = session?.active_faults.filter((f) => f.status === "active").length ?? 0
@@ -393,34 +429,35 @@ export function ControlRoom({
       <div className="border-b px-3 py-2.5">
         <div className="mb-2 flex items-center justify-between">
           <span className="text-[11px] font-semibold tracking-[0.06em] text-muted-foreground uppercase">
-            {tr("Process Source", "过程装置与先验")}
+            {tr("Training & Evaluation", "训练与评测场景")}
           </span>
-          <span className="num text-[11px] text-muted-foreground">{navItems.length}</span>
+          <span className="num text-[11px] text-muted-foreground">{navGroups.total}</span>
         </div>
         <div className="relative">
           <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
           <input
             value={navSearch}
             onChange={(e) => setNavSearch(e.target.value)}
-            placeholder={tr("Filter plants & priors...", "筛选装置、标签或先验...")}
+            placeholder={tr("Search scenes...", "搜索训练或评测场景...")}
             className="w-full rounded-[4px] border bg-background py-1.5 pr-2.5 pl-8 text-[13px] text-foreground outline-none focus:border-ring"
           />
         </div>
-        <div className="mt-2 grid grid-cols-5 gap-1">
+        <div className="mt-2 grid grid-cols-3 gap-1">
           {(
             [
-              ["all", tr("All", "全部")],
-              ["modern_suite", tr("Modern", "现代")],
-              ["core_suite", tr("Core", "经典")],
-              ["contrib_suite", tr("Contrib", "基准")],
-              ["priors", tr("Priors", "先验")],
+              ["all", tr(`All (${catalog.counts.train + catalog.counts.eval})`, `全部 (${catalog.counts.train + catalog.counts.eval})`)],
+              ["train", tr(`Train (${catalog.counts.train})`, `训练 (${catalog.counts.train})`)],
+              ["eval", tr(`Eval (${catalog.counts.eval})`, `评测 (${catalog.counts.eval})`)],
             ] as [NavFilter, string][]
           ).map(([k, lbl]) => (
             <button
               key={k}
               type="button"
-              onClick={() => setNavFilter(k)}
-              className={`rounded-[3px] px-1 py-1 text-center text-[11px] leading-none transition-colors ${
+              onClick={() => {
+                setNavFilter(k)
+                if (k !== "train") setTrainSubFilter("all")
+              }}
+              className={`rounded-[3px] px-1.5 py-1 text-center text-[11px] leading-none transition-colors ${
                 navFilter === k
                   ? "bg-foreground font-medium text-background"
                   : "border bg-background text-muted-foreground hover:text-foreground"
@@ -430,51 +467,82 @@ export function ControlRoom({
             </button>
           ))}
         </div>
+        {navFilter === "train" && (
+          <div className="mt-1.5 grid grid-cols-3 gap-1">
+            {(
+              [
+                ["all", tr("All Train", "全部训练")],
+                ["mech", tr(`Mech (${catalog.counts.train_mech})`, `机理 (${catalog.counts.train_mech})`)],
+                ["gen", tr(`Gen (${catalog.counts.train_gen})`, `生成 (${catalog.counts.train_gen})`)],
+              ] as [TrainSubFilter, string][]
+            ).map(([k, lbl]) => (
+              <button
+                key={k}
+                type="button"
+                onClick={() => setTrainSubFilter(k)}
+                className={`rounded-[3px] px-1 py-1 text-center text-[11px] leading-none transition-colors ${
+                  trainSubFilter === k
+                    ? "border border-foreground/40 bg-accent font-medium text-foreground"
+                    : "border bg-background text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
-      <div className="t0-scroll flex-1 overflow-y-auto divide-y divide-border/70">
-        {navItems.map((it) => {
-          const active = it.id === targetId || (plantMeta && it.code === plantMeta.alias)
-          return (
-            <button
-              key={it.id}
-              type="button"
-              onClick={() => {
-                onTargetChange(it.id)
-                setMobileNavOpen(false)
-              }}
-              className={`flex w-full flex-col gap-0.5 px-3 py-2 text-left transition-colors ${
-                active
-                  ? "bg-accent shadow-[inset_3px_0_0_#b2ed1d]"
-                  : "bg-transparent hover:bg-background"
-              }`}
-            >
-              <div className="flex items-center justify-between gap-2">
-                <span className="num truncate text-[13px] font-semibold text-foreground">{it.code}</span>
-                <span className="num shrink-0 text-[11px] text-muted-foreground">{it.dims}</span>
-              </div>
-              <div className="truncate text-[12px] text-muted-foreground">{it.title}</div>
-              {it.badges.length > 0 && (
-                <div className="mt-0.5 flex flex-wrap gap-1">
-                  {it.badges.map((b) => (
-                    <span
-                      key={b}
-                      className={`rounded-[2px] px-1 py-px text-[10px] font-medium ${
-                        b === "TRIP"
-                          ? "bg-warn-bg text-warn"
-                          : b === "CONTRIB"
-                            ? "border bg-background text-muted-foreground"
-                            : "bg-muted text-muted-foreground"
-                      }`}
-                    >
-                      {b}
-                    </span>
-                  ))}
-                </div>
-              )}
-            </button>
-          )
-        })}
+      <div className="t0-scroll flex-1 overflow-y-auto">
+        {navGroups.groups.map((grp) => (
+          <div key={grp.key} className="border-b last:border-b-0">
+            <div className="sticky top-0 z-10 border-b bg-surface/95 px-3 py-1.5 text-[11px] font-semibold text-muted-foreground backdrop-blur">
+              {grp.label}
+            </div>
+            <div className="divide-y divide-border/70">
+              {grp.items.map((it) => {
+                const active = it.id === targetId || (plantMeta && it.code === plantMeta.alias)
+                return (
+                  <button
+                    key={it.id}
+                    type="button"
+                    onClick={() => {
+                      onTargetChange(it.id)
+                      setMobileNavOpen(false)
+                    }}
+                    className={`flex w-full flex-col gap-0.5 px-3 py-2 text-left transition-colors ${
+                      active
+                        ? "bg-accent shadow-[inset_3px_0_0_#b2ed1d]"
+                        : "bg-transparent hover:bg-background"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="num truncate text-[13px] font-semibold text-foreground">{it.code}</span>
+                      <span className="num shrink-0 text-[11px] text-muted-foreground">{it.dims}</span>
+                    </div>
+                    <div className="truncate text-[12px] text-muted-foreground">{it.title}</div>
+                    {it.badges.length > 0 && (
+                      <div className="mt-0.5 flex flex-wrap gap-1">
+                        {it.badges.map((b) => (
+                          <span
+                            key={b}
+                            className={`rounded-[2px] px-1 py-px text-[10px] font-medium ${
+                              b === "TRIP"
+                                ? "bg-warn-bg text-warn"
+                                : "bg-[#e9f2fc] text-[#2a78d6]"
+                            }`}
+                          >
+                            {b}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </button>
+                )
+              })}
+            </div>
+          </div>
+        ))}
       </div>
 
       {/* Selected Process Dossier */}
@@ -1226,7 +1294,7 @@ export function ControlRoom({
 
                 {session?.source_kind === "prior" && (
                   <div>
-                    <label className="mb-1 block text-[11px] text-muted-foreground">{tr("Prior Scale", "先验规模")}</label>
+                    <label className="mb-1 block text-[11px] text-muted-foreground">{tr("Generated Scene Scale", "生成场景规模")}</label>
                     <select
                       value={priorDims}
                       onChange={(e) => setPriorDims(e.target.value)}

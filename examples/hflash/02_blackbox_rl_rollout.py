@@ -8,7 +8,7 @@ import hflash
 
 def main() -> None:
     torch.manual_seed(0)
-    # Build a batched GPU/CPU process batch from the 9-family anti-greenhouse curriculum
+    # Build a batched GPU/CPU process batch from the 9-family generated training scene mixture
     batch = hflash.build(8, seed=101, dims="12x5", mixture="nodiff_curriculum", permute_slots=False)
 
     # Lightweight actor & privileged critic (only neural networks use autograd; simulator is pure no_grad)

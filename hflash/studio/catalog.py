@@ -1,4 +1,4 @@
-"""Static metadata catalog for Hflash Studio (38 mechanistic plants, 9 priors, 5 mixtures, 10 suites).
+"""Static metadata catalog for Hflash Studio (Training: 18 mechanistic + 9 generated scenes; Evaluation: 20 mechanistic scenes).
 
 Provides rich bilingual (EN/ZH) labels, physical engineering unit hints, schematic routing,
 controller profiles, declarative FaultSpec templates, and event taxonomy without compiling
@@ -340,7 +340,7 @@ def infer_var_unit(plant_name: str, var_name: str, units_mode: str) -> str:
 PRIOR_COPY: dict[str, dict[str, str]] = {
     "standard_v2": {
         "title": "Standard v2 (Conserving STOCK)",
-        "title_zh": "标准通用先验 v2（守恒存量链）",
+        "title_zh": "标准通用场景 v2（守恒存量链）",
         "summary": "Conserving vessel-chain topologies, DOF-closed integrable zones, decoupled band/span & slot permutation.",
         "summary_zh": "质量守恒容器链拓扑、自由度闭合积分区、容差带与量程解耦及通道随机置换。",
     },
@@ -433,7 +433,7 @@ CONTROLLER_CATALOG: list[dict[str, Any]] = [
         "privileged": False,
         "arena_default": False,
         "description": "Pure blind-start engineering baseline: runs GBN step test -> FIR identification -> DMC.",
-        "description_zh": "零先验工程基线：先做 GBN 阶跃测试辨识 FIR，再切入 DMC 控制。",
+        "description_zh": "盲启动工程基线：先做 GBN 阶跃测试辨识 FIR，再切入 DMC 控制。",
     },
     {
         "id": "hold",
@@ -567,6 +567,8 @@ def build_catalog_payload() -> dict[str, Any]:
             {
                 "id": name,
                 "alias": alias,
+                "split": info.split,
+                "scene_kind": "mech",
                 "suite": info.suite,
                 "domain": info.domain,
                 "title": copy.get("title", alias),
@@ -595,6 +597,8 @@ def build_catalog_payload() -> dict[str, Any]:
         priors.append(
             {
                 "id": fam,
+                "split": "train",
+                "scene_kind": "gen",
                 "title": copy.get("title", fam),
                 "title_zh": copy.get("title_zh", fam),
                 "summary": copy.get("summary", ""),
@@ -608,14 +612,17 @@ def build_catalog_payload() -> dict[str, Any]:
     ]
 
     suites = [spec.to_dict() for spec in BENCH_SUITES.values()]
+    n_train_mech = sum(1 for p in plants if p["split"] == "train")
+    n_eval_mech = sum(1 for p in plants if p["split"] == "eval")
 
     return {
         "schema": "hflash-studio-catalog/1.0",
         "counts": {
+            "train": n_train_mech + len(priors),
+            "train_mech": n_train_mech,
+            "train_gen": len(priors),
+            "eval": n_eval_mech,
             "plants": len(plants),
-            "core": sum(1 for p in plants if p["suite"] == "core_suite"),
-            "modern": sum(1 for p in plants if p["suite"] == "modern_suite"),
-            "contrib": sum(1 for p in plants if p["suite"] == "contrib_suite"),
             "priors": len(priors),
             "mixtures": len(mixtures),
             "suites": len(suites),

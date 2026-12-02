@@ -1,4 +1,4 @@
-"""Modern industrial mechanistic plant suite (100% clean-room MIT).
+"""MIT-licensed mechanistic plants module (8 families: 3 training + 5 evaluation, clean-room MIT).
 
 Eight first-principles ODE plants targeting critical industrial dynamics regimes:
   1. fccu              — Fluid Catalytic Cracking Unit (thermal recycle, high condition number, afterburn/dP trips)

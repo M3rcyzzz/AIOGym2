@@ -63,13 +63,22 @@ for k in range(32):
 
 ---
 
-## 2. Nine Anti-Greenhouse Process Priors & Curriculum Presets
+## 2. Scene Taxonomy: Training (Mechanistic + Generated) & Evaluation
 
-Conventional synthetic MIMO benchmarks often act as a "greenhouse": valves stay comfortably mid-range, plants are nearly linear with short delays, vessel inventories never conserve mass, and sensors never fail. Policies trained only in a greenhouse fail on real industrial plants.
+Every scene in `hflash` belongs to one of **two top-level splits**:
 
-`hflash.plants.prior` defines **9 industrial-stress process prior families**, every one verified at construction time via feasibility rejection resampling (`check_operating_point` and `check_ramp_path`, zero post-hoc pruning):
+1. **Training** (`27` scene families):
+   - **Mechanistic scenes (`18`)**: First-principles ODE/DAE industrial units (`hflash.list_plants(split="train")`).
+   - **Generated scenes (`9`)**: Procedural MIMO generators targeting hard industrial regimes (`hflash.plants.prior`).
+2. **Evaluation** (`20` mechanistic scenes + frozen evaluation suites):
+   - **Unseen mechanistic scenes (`20`)**: Strictly isolated from training (`hflash.list_plants(split="eval")`; includes 14 MIT-licensed units and 6 attributed industrial benchmarks with opt-out `include_contrib=False`).
+   - **Frozen evaluation tracks**: Multi-scale generated MIMO, permanent drift, concurrent faults, blind pairing, and cascade tracks (`AIOGym-Bench H5`).
 
-| Family | Industrial Control Challenge Addressed |
+### 2.1 Training · Generated Scenes (9 Families) & Mixtures
+
+`hflash.plants.prior` provides **9 procedural training scene families** covering hard industrial operating regimes. Every operating point and ramp is verified at construction time via feasibility rejection resampling (`check_operating_point` and `check_ramp_path`, zero post-hoc pruning):
+
+| Scene Family | Industrial Control Challenge Addressed |
 |---|---|
 | `standard_v2` | General MIMO anchor: mass-conserving vessel chains (`STOCK`), DOF-closed integrating zones, band/span decoupling, and full CV/MV slot permutation |
 | `boundary_park` | True 0% / 100% hard valve boundary parking, one-sided zone constraints, economic push, and ≥2 parked ↔ active regime switches per window |
@@ -81,23 +90,23 @@ Conventional synthetic MIMO benchmarks often act as a "greenhouse": valves stay 
 | `multi_fault_stress` | Declarative concurrent `FaultSpec` (up to 3 simultaneous slots): bad quality, silent freeze, silent drift, valve sticking, slew degradation, and intermittent packet dropout |
 | `step_load_shock` | Pure large unmeasured step load shocks (4–12 bands, zero setpoint warnings, 45% double-hit same-sign shock, 70–240 step sustained dwell) targeting integral windup/under-integration |
 
-### Five Curriculum Mixtures (`hflash.MIXTURES`) & 7-Axis Validation Slices
+### Training Scene Mixtures (`hflash.MIXTURES`) & 7-Axis Diagnostic Slices
 
-- `core_anchor`: Stable starter curriculum focused on general MIMO and long delays without concurrent faults.
-- `full_curriculum`: Balanced default curriculum covering the first 8 anti-greenhouse families.
+- `core_anchor`: Stable starter mixture focused on general MIMO and long delays without concurrent faults.
+- `full_curriculum`: Balanced mixture covering the first 8 generated training scenes.
 - `hard_frontier`: Elevated share of strong nonlinearity, boundary parking, and long-delay RHP dynamics.
 - `stress_ftc`: Emphasizes low-load turndown, periodic disturbances, and concurrent fault tolerance.
-- `nodiff_curriculum`: Covers all 9 families with reinforced `step_load_shock` (18%) for black-box Online DAgger and asymmetric RL training.
+- `nodiff_curriculum` / `stage13_h5`: Covers all 9 generated training scenes with reinforced `step_load_shock` and hard regimes for black-box Online DAgger and RL training.
 
-Call `hflash.build_val_slices_v2(seed=2_000_000)` to generate 7 diagnostic validation slices (long delay, boundary park, gain reversal, conserving level chain, periodic disturbance, grade transition, and blind unpaired control).
+Call `hflash.build_val_slices_v2(seed=2_000_000)` to generate 7 diagnostic slices (long delay, boundary park, gain reversal, conserving level chain, periodic disturbance, grade transition, and blind unpaired control).
 
 ---
 
-## 3. 38-Plant Mechanistic Suite
+## 3. Mechanistic Scenes (18 Training · 20 Evaluation)
 
-All 38 mechanistic ODE/DAE plants compile through one symbolic expression engine with analytical Jacobians and GPU-batched implicit stepping. Filter plants with `hflash.list_plants()`, or pass `include_contrib=False` to restrict strictly to the 32 clean-room MIT families.
+All 38 mechanistic ODE/DAE plants compile through one symbolic expression engine with analytical Jacobians and GPU-batched implicit stepping. Filter cleanly via `hflash.list_plants(split="train")` or `hflash.list_plants(split="eval")`, or pass `include_contrib=False` whenever strict MIT-only licensing is required.
 
-### 3.1 Core Suite: `core_suite` (24 Families, MIT License)
+### 3.1 Training · Mechanistic Scenes (18 Plants, MIT License)
 
 | Key | Alias | Domain | `nx / nmv / ncv` | Key Dynamic Regimes |
 |---|---|---|---:|---|
@@ -116,32 +125,36 @@ All 38 mechanistic ODE/DAE plants compile through one symbolic expression engine
 | `rsr` | `RSR-v1` | Chemical Plant | 46 / 3 / 5 | Reactor–separator–recycle loop, integrating holdup |
 | `amm` | `Ammonia-v1` | Chemical Reactor | 60 / 3 / 7 | Multi-bed autothermal quench converter, thermal trip |
 | `heater` | `FiredHeater-v1` | Fired Heater | 70 / 4 / 9 | Distributed multi-pass crude heater, pass balancing |
-| `bsm1` | `BSM1-v1` | Wastewater | 145 / 4 / 7 | IWA ASM1 biological nitrogen removal (permanent heldout) |
-| `btcol` | `BTColumn-v1` | Petrochemical | 67 / 3 / 16 | 20-tray benzene–toluene column, trip (permanent heldout) |
-| `meoh` | `MethanolCol-v1` | Petrochemical | 61 / 3 / 16 | 18-tray non-ideal NRTL column, trip (permanent heldout) |
-| `debut` | `Debutanizer-v1` | Refining | 193 / 3 / 16 | 30-tray multicomponent debutanizer, trip (permanent heldout) |
-| `boiler` | `Boiler-v1` | Steam Power | 3 / 3 / 4 | 160 MW Åström–Bell boiler, shrink-and-swell, trip (heldout) |
-| `wo` | `WilliamsOtto-v1` | Chemical Reactor | 10 / 3 / 5 | Williams–Otto reactor–decanter–recycle (permanent heldout) |
-| `mma` | `MMAReactor-v1` | Polymerization | 5 / 2 / 4 | Exothermic MMA CSTR, gel effect & grade (permanent heldout) |
-| `cryst` | `Crystallizer-v1` | Separation | 6 / 2 / 4 | Cooling crystallizer population balance (permanent heldout) |
-| `boiler2` | `DrumBoiler-v1` | Steam Power | 4 / 3 / 4 | 4-state drum boiler, shrink-and-swell & trip (heldout) |
-
-### 3.2 Modern Industrial Suite: `modern_suite` (8 Families, Clean-Room MIT)
-
-| Key | Alias | Domain | `nx / nmv / ncv` | Key Dynamic Regimes |
-|---|---|---|---:|---|
-| `fccu` | `FCCU-v1` | Refining | 8 / 3 / 7 | Reactor–regenerator thermal recycle, CO afterburn & dP trip (heldout) |
 | `multidelay_col` | `MultiDelayCol-v1` | Petrochemical | 67 / 3 / 4 | 3×3 Ogunnaike–Ray column, unequal 5–47 step variable delays |
-| `fedbatch_bio` | `FedBatchBio-v1` | Bioprocess | 7 / 3 / 6 | Time-varying volume & gain, Haldane inhibition, DO (heldout) |
-| `dc_chiller` | `DCChiller-v1` | Data Center | 6 / 3 / 6 | Direct-to-chip CDU & chiller, Gordon–Ng COP, free-cooling park (heldout) |
-| `pem_elec` | `PEMElectrolyzer-v1` | Clean Energy | 5 / 4 / 7 | 50 kW PEM stack, fast pressure / slow thermal, membrane dP trip (heldout) |
 | `heat_rxn` | `HeatRxn-v1` | Chemical Reactor | 10 / 3 / 5 | Heat-integrated FEHE + CSTR, positive thermal feedback, gain reversal |
-| `headbox` | `Headbox-v1` | Pulp & Paper | 10 / 3 / 5 | Pressurized headbox, ultra-fast air pad, 21-step wire delay (heldout) |
 | `interacting_tanks` | `InteractingTanks-v1` | Hydraulics | 5 / 4 / 6 | Series-parallel 4-tank pump network, header droop, mass conservation |
 
-### 3.3 Attributed Industrial Suite: `contrib_suite` (6 Families, Physically Isolated)
+### 3.2 Evaluation · Mechanistic Scenes (20 Plants, Strictly Excluded from Training)
 
-Includes `tep` / `tep9` (Tennessee Eastman Process), `vam` (Vinyl Acetate Monomer), `gaslib` (GasLib-24 transmission network), `refrig` (IFAC 2018 refrigeration DAE), and `badgwell` (Badgwell fired heater). Upstream provenance and licenses are documented in [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md). Pass `include_contrib=False` whenever strict MIT-only isolation is required.
+| Key | Alias | Domain | `nx / nmv / ncv` | License | Key Dynamic Regimes |
+|---|---|---|---:|---|---|
+| `bsm1` | `BSM1-v1` | Wastewater | 145 / 4 / 7 | MIT | IWA ASM1 biological nitrogen removal, multi-timescale recycle |
+| `btcol` | `BTColumn-v1` | Petrochemical | 67 / 3 / 16 | MIT | 20-tray benzene–toluene column, high purity, safety trip |
+| `meoh` | `MethanolCol-v1` | Petrochemical | 61 / 3 / 16 | MIT | 18-tray non-ideal NRTL methanol–water column, safety trip |
+| `debut` | `Debutanizer-v1` | Refining | 193 / 3 / 16 | MIT | 30-tray multicomponent debutanizer, safety trip |
+| `boiler` | `Boiler-v1` | Steam Power | 3 / 3 / 4 | MIT | 160 MW Åström–Bell boiler, shrink-and-swell, safety trip |
+| `wo` | `WilliamsOtto-v1` | Chemical Reactor | 10 / 3 / 5 | MIT | Williams–Otto reactor–decanter–recycle plant |
+| `mma` | `MMAReactor-v1` | Polymerization | 5 / 2 / 4 | MIT | Exothermic MMA CSTR, Trommsdorff gel effect & grade control |
+| `cryst` | `Crystallizer-v1` | Separation | 6 / 2 / 4 | MIT | Cooling crystallizer population balance, slow kinetics |
+| `boiler2` | `DrumBoiler-v1` | Steam Power | 4 / 3 / 4 | MIT | 4-state two-phase drum boiler, shrink-and-swell & trip |
+| `fccu` | `FCCU-v1` | Refining | 8 / 3 / 7 | MIT | Reactor–regenerator thermal recycle, CO afterburn & dP trip |
+| `fedbatch_bio` | `FedBatchBio-v1` | Bioprocess | 7 / 3 / 6 | MIT | Time-varying volume & gain, Haldane inhibition, dissolved oxygen |
+| `dc_chiller` | `DCChiller-v1` | Data Center | 6 / 3 / 6 | MIT | Direct-to-chip CDU & chiller, Gordon–Ng COP, free-cooling park |
+| `pem_elec` | `PEMElectrolyzer-v1` | Clean Energy | 5 / 4 / 7 | MIT | 50 kW PEM stack, fast pressure / slow thermal, membrane dP trip |
+| `headbox` | `Headbox-v1` | Pulp & Paper | 10 / 3 / 5 | MIT | Pressurized headbox, ultra-fast air pad, 21-step wire delay |
+| `tep` | `TEP-v1` | Chemical Plant | 60 / 4 / 17 | Attributed | Tennessee Eastman Process (4-MV), plantwide recycle & trip |
+| `tep9` | `TEP9-v1` | Chemical Plant | 60 / 9 / 17 | Attributed | Tennessee Eastman Process (9-MV) supervisory variant |
+| `vam` | `VAM-v1` | Petrochemical | 312 / 6 / 22 | Attributed | Vinyl Acetate Monomer plantwide gas-recycle process |
+| `gaslib` | `GasLib-v1` | Gas Network | 186 / 4 / 9 | Attributed | GasLib-24 compressible transmission pipeline network |
+| `refrig` | `Refrigeration-v1` | Refrigeration | 4 / 2 / 5 | Attributed | IFAC 2018 two-phase refrigeration DAE cycle |
+| `badgwell` | `BadgwellHeater-v1` | Fired Heater | 28 / 3 / 5 | Attributed | Badgwell multi-pass fired heater benchmark |
+
+> **License note**: The 6 attributed evaluation plants are isolated in `hflash/plants/contrib_suite/` with full provenance in [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md). Pass `include_contrib=False` whenever strict MIT-only licensing is required.
 
 ---
 
@@ -170,9 +183,9 @@ python -m hflash.studio --host 0.0.0.0 --port 7860 --no-browser
 
 Three integrated workspaces (EN / 中文 switchable, Physical ↔ `±σ` Normalized unit switchable, `⌘K` quick jump):
 
-1. **Control Room**: Left-to-right closed-loop layout—38-plant & 9-prior navigator (left); animated ISA-101 P&ID schematics (`FCCU`, `QTank`, `PH`, `DCChiller`, `PEMElectrolyzer`, `ExCSTR`, distillation columns), universal gain/dead-time signal-flow topology, live Coupling Matrix `K`, privileged `PhysicsState` X-Ray delay buffer, and synchronized multi-channel trend deck (center); live controller switcher, direct MV valve sliders, 6-kind declarative `FaultSpec` injector, and setpoint nudge (right); pinned bottom playback, stepping, `Next Win` continuation, and event timeline (`Space` / `→` / `←` / `R`).
+1. **Control Room**: Left-to-right closed-loop layout—unified **Training (18 mechanistic + 9 generated) / Evaluation (20 mechanistic)** navigator (left); animated ISA-101 P&ID schematics (`FCCU`, `QTank`, `PH`, `DCChiller`, `PEMElectrolyzer`, `ExCSTR`, distillation columns), universal gain/dead-time signal-flow topology, live Coupling Matrix `K`, privileged `PhysicsState` X-Ray delay buffer, and synchronized multi-channel trend deck (center); live controller switcher, direct MV valve sliders, 6-kind declarative `FaultSpec` injector, and setpoint nudge (right); pinned bottom playback, stepping, `Next Win` continuation, and event timeline (`Space` / `→` / `←` / `R`).
 2. **Arena**: Identical-seed, identical-noise paired comparison across multiple controllers with the AIOGym-Bench H5 Scorecard, side-by-side ISA-101 replay + multi-controller trend overlays, and RFC-8259 Strict JSON export.
-3. **Catalog & Audit**: One-click live 7-gate conformance audit (`hflash.conform()`) plus filterable 38-plant registry (`MIT Clean-Room Only` / `Heldout` / `Safety Trip`), 9 prior families, and 5 curriculum mixture visualizers.
+3. **Scenes & Audit**: One-click live 7-gate conformance audit (`hflash.conform()`) plus filterable mechanistic scene registry (`Training 18` / `Evaluation 20` / `MIT License Only` / `Safety Trip`), 9 generated training scenes, and 6 scene mixture visualizers.
 
 Frontend source lives in `studio/` (Vite + React + TypeScript + Tailwind v4); rebuild static assets via `cd studio && npm ci && npm run build`.
 

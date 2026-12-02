@@ -19,36 +19,36 @@ const HFLASH_URL = "https://github.com/M3rcyzzz/Hflash"
 
 const HFLASH_ROLES: { tag: Item; h: Item; t: Item }[] = [
   {
-    tag: ["Training pool · forward-only", "训练池 · 纯前向黑盒"],
-    h: ["9 procedural families + 18 mechanistic dev plants", "9 类随机过程族 + 18 类开发机理装置"],
+    tag: ["Training · forward-only", "训练 · 纯前向黑盒"],
+    h: ["18 mechanistic scenes + 9 generated scenes", "18 族机理场景 + 9 类生成场景"],
     t: [
-      "75% randomized plants across 12×5, 24×10, and 48×20 (long dead time, nonlinearity, sudden unmeasured load shocks, hard limits, actuator/sensor faults) + 25% ODE mechanistic plants. Strictly forward-only simulation—no gradients flow through physics.",
-      "75% 为跨 12×5、24×10、48×20 规模的随机装置（覆盖长纯滞后、强非线性、突发不可测负荷冲击、硬约束与执行器/传感器故障），25% 为微分方程机理装置；全程纯黑盒前向运行，不穿过仿真求导。",
+      "Training splits cleanly into two parts: 75% generated scenes across 12×5, 24×10, and 48×20 (9 families covering long dead time, nonlinearity, sudden unmeasured load shocks, hard limits, and faults) + 25% mechanistic scenes (18 ODE/DAE industrial units). Strictly forward-only simulation—no gradients flow through physics.",
+      "训练场景清晰分为两部分：75% 为生成场景（跨 12×5、24×10、48×20 的 9 类程序化多变量场景，覆盖长纯滞后、强非线性、突发不可测负荷冲击、硬约束与故障），25% 为机理场景（18 族真实微分方程装置）；全程纯黑盒前向运行，不穿过仿真求导。",
     ],
   },
   {
-    tag: ["Held-out exams · inside Hflash", "留出考场 · Hflash 内置隔离"],
-    h: ["14 held-out + 6 industrial mechanistic suites", "14 类留出机理 + 6 类工业机理考题"],
+    tag: ["Evaluation · inside Hflash", "评测 · Hflash 内置隔离"],
+    h: ["20 unseen mechanistic scenes + frozen tracks", "20 族未见机理场景 + 冻结综合赛道"],
     t: [
-      "Hard-blocked by automated runtime isolation guards from ever entering training: includes fixed unseen procedural batches, 14 held-out chemical/process units (e.g., boilers, debutanizer, methanol, FCCU, BSM1), and 6 large industrial benchmarks (TEP, vinyl acetate, GasLib, Badgwell).",
-      "由运行时代码守卫硬隔离、永不进入训练：包含固定未见随机测试批、14 类留出化工机理装置（锅炉、脱丁烷塔、甲醇、FCCU、BSM1 等）以及 6 类大型工业考题（TEP、醋酸乙烯、燃气管网、加热炉等）。",
+      "Hard-blocked by automated runtime isolation guards from ever entering training: includes 20 unseen mechanistic scenes (14 MIT-licensed chemical/process units such as boilers, debutanizer, methanol, FCCU, BSM1 + 6 attributed industrial units including TEP, VAM, GasLib, Badgwell) plus frozen multi-scale, drift, fault, and blind-pairing tracks.",
+      "由运行时代码守卫硬隔离、永不进入训练：包含 20 族未见机理场景（14 族 MIT 许可装置［锅炉、脱丁烷塔、甲醇、FCCU、BSM1 等］+ 6 族第三方署名工业装置［TEP、醋酸乙烯、GasLib 燃气管网、Badgwell 加热炉等］）以及固定未见多规模、漂移、故障与盲控赛道。",
     ],
   },
   {
-    tag: ["External exams · outside Hflash", "外部商业考场 · 独立于 Hflash"],
+    tag: ["Evaluation · outside Hflash", "评测 · 外部商业仿真"],
     h: ["NeqSim 3.30 & DWSIM 10.3 dynamic simulators", "NeqSim 3.30 与 DWSIM 10.3 商业级动态仿真"],
     t: [
       "Independent open-source commercial-grade process simulators run strictly zero-shot as final verification: a 5×5 two-stage oil-gas separator (NeqSim) and a 5×3 pressurized catalytic reactor (DWSIM), using completely different thermodynamic and ODE engines.",
-      "独立于 Hflash 之外的外部商业级动态流程仿真软件，仅作最终零样本验收：5×5 两级油气分离系统（NeqSim）与 5×3 加压催化反应釜（DWSIM），热力学与数值求解内核完全不同。",
+      "独立于 Hflash 之外的外部商业级动态流程仿真软件，仅作最终零样本评测：5×5 两级油气分离系统（NeqSim）与 5×3 加压催化反应釜（DWSIM），热力学与数值求解内核完全不同。",
     ],
   },
 ]
 
 const BLOCKS: Block[] = [
-  { h: ["1 · Training ground: Hflash procedural + mechanistic plants", "1 · 训练场：Hflash 随机过程族与开发机理库"], items: [
-    ["Each training step samples parallel batches of diverse industrial processes from Hflash: 75% randomized procedural plants across 12×5, 24×10, and 48×20 scales, plus 25% ODE mechanistic development plants (18 families).", "训练从 Hflash 并行采样高多样性工业装置：75% 为跨 12×5、24×10、48×20 三档规模的随机生成装置，25% 为 18 类微分方程机理开发装置。"],
+  { h: ["1 · Training: mechanistic scenes + generated scenes", "1 · 训练：机理场景与生成场景"], items: [
+    ["Training scenes in Hflash are split strictly into two groups: 75% generated scenes (9 procedural families across 12×5, 24×10, and 48×20 scales) and 25% mechanistic scenes (18 first-principles ODE/DAE industrial units).", "训练场景严格分为两大块：75% 为生成场景（跨 12×5、24×10、48×20 三档规模的 9 类程序化场景），25% 为机理场景（18 族一阶原理微分/代数方程工业装置）。"],
     ["Plant dynamics cover time constants from 2.5 to 90 steps, pure dead times up to 4× the time constant, multi-variable interactions (decoupled, cascade, strong RGA coupling, separation, recycle), inverse response (non-minimum phase), integrating tank levels, nonlinear gain curves, and throughput-dependent delays.", "装置动态涵盖 2.5–90 步时间常数、最高达时间常数 4 倍的纯滞后、强交互与大循环耦合、反向响应（非最小相位）、积分型液位、弯曲非线性增益，以及随负荷变化的时变延迟。"],
-    ["Harsh industrial disturbances and imperfections: large unmeasured step load shocks (4–12× allowed band), gradual setpoint and grade ramps, operating-limit shifts, valve rate limits, stiction, sensor noise, slow analyzers, and 10% actuator/sensor faults.", "涵盖真实工厂的典型冲击与非理想因素：4–12 倍带宽的突发不可测负荷冲击、设定值与牌号渐变、约束限位收紧、阀门速率限制与粘滑、测量噪声、慢分析仪，以及 10% 阀门/传感器故障。"],
+    ["Harsh industrial disturbances and imperfections: large unmeasured step load shocks (4–12× allowed band), gradual setpoint and grade ramps, operating-limit shifts, valve rate limits, stiction, sensor noise, slow analyzers, and 10%–20% actuator/sensor faults.", "涵盖真实工厂的典型冲击与非理想因素：4–12 倍带宽的突发不可测负荷冲击、设定值与牌号渐变、约束限位收紧、阀门速率限制与粘滑、测量噪声、慢分析仪，以及 10%–20% 阀门/传感器故障。"],
     ["75% of training episodes publish the standard loop pairing and valve direction; 25% hide both completely so the model learns to identify loop behavior online from live instrument history.", "75% 的训练回合提供常规回路配对与正反作用方向；25% 完全隐藏，逼迫模型只凭实时仪表变化自主摸清装置规律。"],
   ]},
   { h: ["2 · Deployed model: one pure neural network", "2 · 上线模型：单一独立神经网络"], items: [
@@ -63,8 +63,8 @@ const BLOCKS: Block[] = [
     ["Stage B — Long-Horizon Black-Box RL (PPO → Counterfactual GRPO): drops both teacher imitation and Critic value networks, running 4 parallel rollouts on the exact same plant, event, and noise seed (Group Relative Policy Optimization) over 384-step horizons (γ = 0.995). Comparing the 4 trials directly cancels plant-difficulty variance and optimizes the true undistorted control cost and trip cliff directly.", "阶段 B（长视野纯黑盒强化学习：PPO → 同批多试 GRPO）：彻底脱离老师与价值网络，在完全相同的装置、事件与噪声种子下并行试跑 4 次做组内相对对比（GRPO），消除不同装置难易度带来的方差，在 384 步长视野（γ = 0.995）上直接优化真实未扭曲控制代价与跳停悬崖。"],
     ["Multi-scale block exploration & anti-drift optimization: piecewise-constant 1/4/8-step exploration noise penetrates slow plant dead times without triggering trips, scaled by valve count across 12×5 to 48×20. A moving EMA KL trust region and matched 1D/2D Muon + AdamW step scales keep long multi-GPU runs (via DiLoCo) stable without bias drift.", "多尺度分块探索与防漂移优化：采用 1/4/8 步分块持续探索噪声穿透工业装置的低通纯滞后，并按阀门数缩放幅度适配 12×5 至 48×20；配合滑动参考策略 KL 信任域与 Muon/AdamW 1D/2D 步幅对齐，使多卡协同（DiLoCo）长跑全程零漂移。"],
   ]},
-  { h: ["4 · Evaluation benchmarks and unified scoring", "4 · 零泄漏考场体系与打分标准"], items: [
-    ["Three strictly isolated exam tiers: (1) unseen procedural batches & stress slices; (2) 14 held-out + 6 industrial mechanistic suites in Hflash; (3) external commercial-grade NeqSim 3.30 (5×5) and DWSIM 10.3 (5×3) dynamic simulators.", "三层严格零泄漏考场：（1）未见随机批与高难压力切片；（2）Hflash 14 类留出机理 + 6 类工业机理；（3）完全独立的外部商业仿真 NeqSim 3.30（5×5）与 DWSIM 10.3（5×3）。"],
+  { h: ["4 · Evaluation suites and unified scoring", "4 · 评测体系与统一打分标准"], items: [
+    ["All evaluation scenes are strictly isolated from training: (1) 20 unseen mechanistic scenes in Hflash (14 MIT-licensed + 6 attributed industrial units); (2) frozen multi-scale, permanent drift, concurrent fault, and blind-pairing tracks; and (3) external commercial-grade NeqSim 3.30 (5×5) and DWSIM 10.3 (5×3) dynamic simulators.", "全部评测场景均与训练严格隔离：（1）Hflash 20 族未见机理场景（14 族 MIT 许可 + 6 族第三方署名工业装置）；（2）冻结多规模、永久漂移、并发故障与盲控综合赛道；（3）完全独立的外部商业仿真 NeqSim 3.30（5×5）与 DWSIM 10.3（5×3）。"],
     ["True control cost: counts out-of-band tracking error, zone limit violations, and trips on true noiseless plant values (any trip incurs a severe terminal cliff). On the 0–100 summary scale used in Section 03 charts, 0 = valves frozen and 100 = oracle MPC envelope.", "真实控制代价按装置无噪声真值累计超带宽误差、区间越限与跳停惩罚（任何跳停都计重罚）。第 03 节柱状/折线图采用 0–100 统一分制：0 分 = 阀门不动，100 分 = oracle MPC 上界。"],
     ["Every controller runs the exact same plant, events, and noise seed. Engineering references: self-tuning PID (tuned from exact initial step response), static-model MPC (given the exact initial linear model with public-instrument offset-free observer), and oracle MPC (ideal upper bound knowing true internal state).", "所有控制器均在完全相同的装置、事件与噪声种子下同台对比。三条工程参照：自整定PID（按起始精确阶跃响应整定）、静态模型MPC（持有固定初始精确模型并靠公开仪表无静差校正）、oracle MPC（掌握装置实时真相的理论上限）。"],
   ]},
@@ -72,19 +72,14 @@ const BLOCKS: Block[] = [
 
 const MECH: [Item, Item, string][] = [
   [
-    ["Training development library (Hflash mech-dev)", "开发训练机理库（Hflash mech-dev，可进训练池）"],
-    ["18 classic physical & chemical ODE processes (quadruple tank, pH neutralizer, exothermic CSTR, Van de Vusse reactor, evaporator, distillation column, compressor, heat-exchanger network, building heating, ammonia converter, etc.)", "18 类经典化工与过程微分方程装置（四容水箱、pH 中和槽、放热 CSTR、Van de Vusse 反应器、蒸发器、精馏塔、离心压缩机、换热网络、建筑供暖、合成氨转化炉等）"],
+    ["Training · Mechanistic scenes", "训练 · 机理场景"],
+    ["18 first-principles ODE/DAE industrial units (quadruple tank, pH neutralizer, exothermic CSTR, Van de Vusse reactor, evaporator, distillation column, compressor, heat-exchanger network, building heating, ammonia converter, multi-delay column, heat-integrated reactor, interacting tanks, etc.), paired with 9 generated training scenes.", "18 族一阶原理化工与过程微分方程装置（四容水箱、pH 中和槽、放热 CSTR、Van de Vusse 反应器、蒸发器、精馏塔、离心压缩机、换热网络、建筑供暖、合成氨转化炉、多滞后精馏塔、热集成反应釜、强耦合水箱网等），与 9 类生成场景共同组成训练场景。"],
     "18",
   ],
   [
-    ["Strictly held-out exam suite (Hflash mech-heldout, never trained)", "永久留出机理考场（Hflash mech-heldout，永不进训练）"],
-    ["14 unseen mechanistic processes: industrial boilers, BSM1 wastewater plant, debutanizer, methanol & benzene–toluene columns, FCCU catalytic cracker, fed-batch bioreactor, crystallizer, Williams–Otto reactor, MMA polymerization, PEM electrolyzer, paper headbox, etc.", "14 类未见机理装置：工业锅炉、BSM1 污水处理、脱丁烷塔、甲醇与苯-甲苯精馏塔、FCCU 催化裂化、补料分批生物反应器、结晶器、Williams–Otto 反应器、MMA 聚合、PEM 电解槽、造纸流浆箱等"],
-    "14",
-  ],
-  [
-    ["Large industrial exam suite (Hflash mech-industrial, never trained)", "大型工业机理考场（Hflash mech-industrial，永不进训练）"],
-    ["6 complex industrial benchmarks: Tennessee Eastman Process (TEP, two scales), vinyl acetate plant (VAM), GasLib-24 gas network, and Badgwell fired heater — plus external commercial NeqSim (5×5 separator) and DWSIM (5×3 reactor) outside Hflash.", "6 类大型工业考题：田纳西–伊斯曼过程（TEP 两档规模）、醋酸乙烯装置（VAM）、GasLib-24 燃气管网与 Badgwell 加热炉；此外在 Hflash 之外另有 NeqSim（5×5 油气分离）与 DWSIM（5×3 反应釜）商业仿真考场。"],
-    "6 + 2",
+    ["Evaluation · Mechanistic scenes (strictly never trained)", "评测 · 机理场景（训练全程零接触）"],
+    ["20 unseen mechanistic scenes inside Hflash (14 MIT-licensed units: boilers, BSM1 wastewater, debutanizer, methanol & benzene–toluene columns, FCCU, fed-batch bioreactor, crystallizer, Williams–Otto, MMA polymerization, data-center chiller, PEM electrolyzer, paper headbox; plus 6 attributed industrial units: TEP 4-MV/9-MV, VAM, GasLib-24, IFAC refrigeration, Badgwell heater) + 2 external commercial simulators (NeqSim 5×5 & DWSIM 5×3).", "Hflash 内置 20 族未见机理评测场景（14 族 MIT 许可：工业锅炉、BSM1 污水处理、脱丁烷塔、甲醇与苯-甲苯精馏塔、FCCU 催化裂化、补料分批生物反应器、结晶器、Williams–Otto 反应器、MMA 聚合、数据中心液冷、PEM 电解槽、造纸流浆箱；另 6 族第三方署名工业装置：TEP 两档规模、醋酸乙烯 VAM、GasLib-24 燃气管网、IFAC 制冷与 Badgwell 加热炉）+ 2 套外部商业仿真（NeqSim 5×5 与 DWSIM 5×3）。"],
+    "20 + 2",
   ],
 ]
 
@@ -131,8 +126,8 @@ function HflashCard({ L, tr }: { L: (t: Item) => string; tr: (en: string, zh: st
           </h4>
           <p className="mt-0.5 text-sm text-muted-foreground">
             {tr(
-              "AIOGym2 trains the control model; Hflash is the standalone simulator and benchmark repository providing both the forward-only training pool and strictly isolated exams.",
-              "AIOGym2 负责训练通用控制模型，Hflash 是独立维护的开源仿真与基准仓库，同时提供纯黑盒训练环境与严格隔离的考试题库。",
+              "AIOGym2 trains the control model; Hflash is the standalone simulator and benchmark repository cleanly split into Training (18 mechanistic + 9 generated scenes) and Evaluation (20 unseen mechanistic scenes + frozen tracks).",
+              "AIOGym2 负责训练通用控制模型，Hflash 是独立维护的开源仿真与基准仓库，全部场景统一只分为「训练（18 机理场景 / 9 生成场景）」与「评测（20 未见机理场景 + 冻结赛道）」。",
             )}
           </p>
         </div>
@@ -203,8 +198,8 @@ export function Method() {
     <Section id="method" index="02" title={tr("Model, Hflash simulator, and training method", "模型、Hflash 仿真与训练方法")}>
       <p className="mb-4 max-w-[900px] text-sm leading-relaxed text-foreground/85">
         {tr(
-          "One pretrained neural network acts as a general-purpose APC controller: every step it reads dimensionless instrument history and outputs valve moves directly, with no control formulas, system-identification routine, or online optimizer inside. We run our open-source simulator Hflash strictly as a black box (no gradients through physics) in two stages—Online DAgger followed by 384-step Asymmetric PPO—and verify zero-shot on isolated mechanistic plants plus external commercial simulators (NeqSim and DWSIM).",
-          "我们用一张预训练神经网络直接充当通用先进过程控制器（APC）：每一步只读无量纲历史仪表数据，直接输出各阀门动作增量，内部不写任何控制公式、辨识算法或在线优化求解器。训练侧以纯黑盒方式调用开源仿真引擎 Hflash（不穿过仿真求导），分两阶段推进——先用在线 DAgger 打底，再用 384 步长视野非对称 PPO 强化学习突破老师上限——最后在严格隔离的机理考场与外部商业仿真（NeqSim、DWSIM）上零样本验收。",
+          "One pretrained neural network acts as a general-purpose APC controller: every step it reads dimensionless instrument history and outputs valve moves directly, with no control formulas, system-identification routine, or online optimizer inside. We run our open-source simulator Hflash strictly as a black box (no gradients through physics) on Training scenes (18 mechanistic + 9 generated) in two stages—Online DAgger followed by long-horizon Counterfactual GRPO—and verify zero-shot on isolated Evaluation scenes (20 unseen mechanistic units + frozen tracks) plus external commercial simulators (NeqSim and DWSIM).",
+          "我们用一张预训练神经网络直接充当通用先进过程控制器（APC）：每一步只读无量纲历史仪表数据，直接输出各阀门动作增量，内部不写任何控制公式、辨识算法或在线优化求解器。训练侧以纯黑盒方式在开源引擎 Hflash 的训练场景（18 族机理场景 + 9 类生成场景）上分两阶段推进——先用在线 DAgger 打底，再用长视野同批多试 GRPO 强化学习突破老师上限——最后在严格隔离的评测场景（20 族未见机理 + 冻结综合赛道）与外部商业仿真（NeqSim、DWSIM）上零样本验收。",
         )}
       </p>
 
@@ -217,7 +212,7 @@ export function Method() {
 
       <details className="group mt-4 rounded-[10px] border px-4 py-3">
         <summary className="cursor-pointer text-sm font-semibold">
-          {tr("Full technical specification: Hflash pools, 38 mechanistic families, two-stage training, and scoring", "展开完整技术说明：Hflash 训练池与考场、38 类机理装置、两阶段训练与打分细则")}
+          {tr("Full technical specification: Training vs. Evaluation scenes, two-stage black-box RL, and scoring", "展开完整技术说明：训练与评测场景划分、两阶段黑盒训练与打分细则")}
         </summary>
         <p className="mt-3 mb-3 max-w-[900px] text-sm leading-relaxed text-foreground/85">{L(TERMS)}</p>
         <div className="grid gap-3 lg:grid-cols-2">
@@ -241,11 +236,11 @@ function BlockCard({ b, L }: { b: Block; L: (t: Item) => string }) {
 function MechCard({ L, tr }: { L: (t: Item) => string; tr: (en: string, zh: string) => string }) {
   return (
     <article className="rounded-[10px] border bg-card p-4">
-      <h4 className="mb-2 text-sm font-semibold">{tr("Hflash mechanistic library (38 plants) + external simulators", "Hflash 机理装置库（共 38 类）与外部商业考场")}</h4>
+      <h4 className="mb-2 text-sm font-semibold">{tr("Mechanistic scenes (18 Training · 20 Evaluation) + external simulators", "机理场景清单（训练 18 族 · 评测 20 族）与外部商业仿真")}</h4>
       <p className="mb-2 text-sm leading-relaxed text-foreground/80">
         {tr(
-          "Built from published chemical and process engineering ODE equations inside Hflash. Only the 18 development families may enter training; the 14 held-out and 6 industrial suites (plus external NeqSim and DWSIM) are strictly exam-only.",
-          "基于公开化工与过程工程微分方程构建于 Hflash 仓库中。仅 18 类开发装置允许进入训练池；14 类留出机理、6 类工业机理以及外部 NeqSim / DWSIM 商业仿真均永久隔离、只作考试。",
+          "Built from published chemical and process engineering ODE/DAE equations inside Hflash. Only the 18 training mechanistic scenes may enter training; all 20 evaluation mechanistic scenes (plus external NeqSim and DWSIM) are strictly evaluation-only.",
+          "基于公开化工与过程工程微分/代数方程构建于 Hflash 中。仅 18 族训练机理场景进入训练；其余 20 族评测机理场景以及外部 NeqSim / DWSIM 商业仿真均永久隔离、只作评测。",
         )}
       </p>
       <ul className="space-y-2">{MECH.map(([h, t, c], i) => (

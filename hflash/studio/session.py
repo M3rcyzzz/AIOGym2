@@ -5,6 +5,7 @@ Runs strictly under `torch.no_grad()` on CPU float32 for snappy single-unit inte
 """
 from __future__ import annotations
 
+import copy
 import math
 import threading
 import time
@@ -19,6 +20,7 @@ from hflash.bench.audit import conform
 from hflash.bench.plugin import build_controller
 from hflash.bench.runner import PrivilegedRunner, PublicRunner
 from hflash.bench.scale import BENCH_VERSION, FrozenScale
+from hflash.control.oracle import ExactLinearNow
 from hflash.core.physics_state import extract_physics_state
 from hflash.core.step import observe, reset as core_reset, resume as core_resume, step as core_step
 from hflash.core.types import (
@@ -82,6 +84,11 @@ def _phys_affine(batch: ProcessBatch) -> tuple[torch.Tensor, torch.Tensor, torch
     )
 
 
+_BATCH_CACHE: dict[tuple[str, int, Optional[str], bool, bool], tuple[ProcessBatch, str, str]] = {}
+_BATCH_CACHE_LOCK = threading.Lock()
+_BATCH_CACHE_MAX = 64
+
+
 def _build_single_batch(
     target_id: str,
     *,
@@ -90,10 +97,16 @@ def _build_single_batch(
     permute_slots: bool = False,
     include_contrib: bool = True,
 ) -> tuple[ProcessBatch, str, str]:
-    """Build a single-episode (`n=1`) `ProcessBatch` for any mechanistic plant, prior family, or mixture.
+    """Build (with bounded LRU cache) a single-episode (`n=1`) `ProcessBatch` for any mechanistic or generated scene.
 
     Returns `(batch, source_kind, canonical_name)`.
     """
+    cache_key = (str(target_id), int(seed), str(dims) if dims is not None else None, bool(permute_slots), bool(include_contrib))
+    with _BATCH_CACHE_LOCK:
+        hit = _BATCH_CACHE.get(cache_key)
+    if hit is not None:
+        return copy.copy(hit[0]), hit[1], hit[2]
+
     kind, spec = resolve_env_id(target_id)
     if kind == "mech":
         plants = spec["plants"]
@@ -109,22 +122,28 @@ def _build_single_batch(
             canonical_order=not bool(permute_slots),
             include_contrib=bool(include_contrib),
         )
-        return batch, "mech", pname
+        res = (batch, "mech", pname)
+    else:
+        d_arg = dims or spec.get("dims") or "12x5"
+        fam = spec.get("family")
+        mix = spec.get("mixture")
+        batch = PR.build(
+            1,
+            seed=int(seed),
+            dims=d_arg,
+            family=fam,
+            mixture=mix,
+            device="cpu",
+            dtype=torch.float32,
+            permute_slots=bool(permute_slots),
+        )
+        res = (batch, "prior", str(fam or mix or target_id))
 
-    d_arg = dims or spec.get("dims") or "12x5"
-    fam = spec.get("family")
-    mix = spec.get("mixture")
-    batch = PR.build(
-        1,
-        seed=int(seed),
-        dims=d_arg,
-        family=fam,
-        mixture=mix,
-        device="cpu",
-        dtype=torch.float32,
-        permute_slots=bool(permute_slots),
-    )
-    return batch, "prior", str(fam or mix or target_id)
+    with _BATCH_CACHE_LOCK:
+        if len(_BATCH_CACHE) >= _BATCH_CACHE_MAX:
+            _BATCH_CACHE.pop(next(iter(_BATCH_CACHE)))
+        _BATCH_CACHE[cache_key] = res
+    return copy.copy(res[0]), res[1], res[2]
 
 
 def _extract_struct_and_events(
@@ -512,7 +531,11 @@ class StudioSession:
             self.controller = None
             self.controller_privileged = False
             return
-        ctl, meta = build_controller(controller_id, batch=self.batch, horizon=40)
+        if controller_id == "exact_linear_now":
+            ctl: Any = ExactLinearNow(horizon=40, relinearize_every=15)
+            meta: dict[str, Any] = {"name": "exact_linear_now", "privileged": True}
+        else:
+            ctl, meta = build_controller(controller_id, batch=self.batch, horizon=40)
         is_priv = bool(meta.get("privileged", False))
         if is_priv:
             ctl.reset(self.batch)
@@ -861,7 +884,7 @@ class SessionManager:
     def create(
         self,
         *,
-        target_id: str = "FCCU-v1",
+        target_id: str = "QTank-v1",
         seed: int = 0,
         units: UnitsMode = "physical",
         controller_id: str = "static_mpc",
@@ -930,7 +953,7 @@ class SessionManager:
 @torch.no_grad()
 def run_arena(
     *,
-    target_id: str = "FCCU-v1",
+    target_id: str = "QTank-v1",
     seed: int = 0,
     steps: int = 160,
     units: UnitsMode = "physical",
@@ -966,7 +989,11 @@ def run_arena(
     timings: dict[str, float] = {}
     for cid in ctl_list:
         t0 = time.perf_counter()
-        ctl, meta = build_controller(cid, batch=batch, horizon=40)
+        if cid == "exact_linear_now":
+            ctl: Any = ExactLinearNow(horizon=40, relinearize_every=15)
+            meta: dict[str, Any] = {"name": "exact_linear_now", "privileged": True}
+        else:
+            ctl, meta = build_controller(cid, batch=batch, horizon=40)
         is_priv = bool(meta.get("privileged", False))
         runner = priv_runner if is_priv else pub_runner
         res = runner.run([batch], ctl, steps=n_steps, trace_indices=[0])
