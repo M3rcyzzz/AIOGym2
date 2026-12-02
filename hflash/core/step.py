@@ -139,6 +139,7 @@ def _apply_phys_map_to_obs(obs: Obs, batch: ProcessBatch) -> Obs:
     out["cv_lo"] = (cv_off + obs["cv_lo"] * cv_sc) * cm
     out["cv_hi"] = (cv_off + obs["cv_hi"] * cv_sc) * cm
     out["cv_band"] = (obs["cv_band"] * cv_sc) * cm
+    out["cv_tol"] = (obs["cv_tol"] * cv_sc) * cm
 
     mm = obs["mv_mask"]
     out["mv_pos"] = (mv_off + obs["mv_pos"] * mv_sc) * mm
@@ -179,6 +180,7 @@ def observe(
         lo=t["plo"],
         hi=t["phi"],
         scale=t["scale"],
+        tol=c["bandf"],
         cv_mask=rowm,
         cv_is_tracked=c["trk"],
         cv_is_zone=c["zon"],

@@ -15,6 +15,7 @@ Coordinate conventions:
         cv_lo          = (lo - target) / scale
         cv_hi          = (hi - target) / scale
         cv_band        = 1 * cv_mask
+        cv_tol         = (tol / scale) * cv_mask       (1 for tracked CVs; bandf/scale for zone CVs)
         cv_age         = age (decision steps)
     - MV quantities are affinely mapped to [-1, 1] over `[mv_lo, mv_hi]`:
         mv_pos         = 2 * (u - u_lo) / span - 1
@@ -53,6 +54,7 @@ OBS_KEYS: tuple[str, ...] = (
     "cv_lo",
     "cv_hi",
     "cv_band",
+    "cv_tol",
     "cv_mask",
     "cv_is_tracked",
     "cv_is_zone",
@@ -79,6 +81,7 @@ _CV_1D_KEYS: tuple[str, ...] = (
     "cv_lo",
     "cv_hi",
     "cv_band",
+    "cv_tol",
     "cv_mask",
     "cv_is_tracked",
     "cv_is_zone",
@@ -109,6 +112,7 @@ class Obs(TypedDict):
     cv_lo: ArrayLike
     cv_hi: ArrayLike
     cv_band: ArrayLike
+    cv_tol: ArrayLike
     cv_mask: ArrayLike
     cv_is_tracked: ArrayLike
     cv_is_zone: ArrayLike
@@ -395,6 +399,7 @@ def build_obs(
     lo: ArrayLike,
     hi: ArrayLike,
     scale: ArrayLike,
+    tol: Optional[ArrayLike] = None,
     cv_mask: ArrayLike,
     cv_is_tracked: ArrayLike,
     cv_is_zone: ArrayLike,
@@ -432,6 +437,7 @@ def build_obs(
         lo = np.asarray(lo, dtype=f)
         hi = np.asarray(hi, dtype=f)
         scale = np.asarray(scale, dtype=f)
+        tol = np.asarray(tol, dtype=f) if tol is not None else scale
         cv_mask = np.asarray(cv_mask, dtype=f)
         cv_is_tracked = np.asarray(cv_is_tracked, dtype=f)
         cv_is_zone = np.asarray(cv_is_zone, dtype=f)
@@ -454,6 +460,7 @@ def build_obs(
     one_mv = _ones_like(u)
     known_bool = cv_known > 0
     safe_scale = _clamp_min(scale, 1e-12)
+    safe_tol = _clamp_min(scale if tol is None else tol, 1e-12)
     span = _clamp_min(u_hi - u_lo, 1e-9)
     eff_slew = _minimum(slew, span)
 
@@ -465,6 +472,7 @@ def build_obs(
         cv_lo = ((lo - target) / safe_scale) * cv_mask
         cv_hi = ((hi - target) / safe_scale) * cv_mask
         cv_band = one_cv * cv_mask
+        cv_tol = (safe_tol / safe_scale) * cv_mask
         age_out = cv_age * cv_mask
         mv_pos = (2.0 * (u - u_lo) / span - 1.0) * mv_mask
         mv_prev_pos = (2.0 * (prev_u - u_lo) / span - 1.0) * mv_mask
@@ -479,6 +487,7 @@ def build_obs(
         cv_lo = lo * cv_mask
         cv_hi = hi * cv_mask
         cv_band = scale * cv_mask
+        cv_tol = safe_tol * cv_mask
         dt_b = dt[..., None] if getattr(dt, "ndim", 0) < y.ndim else dt
         age_out = (cv_age * dt_b) * cv_mask
         mv_pos = u * mv_mask
@@ -495,6 +504,7 @@ def build_obs(
         "cv_lo": cv_lo,
         "cv_hi": cv_hi,
         "cv_band": cv_band,
+        "cv_tol": cv_tol,
         "cv_mask": cv_mask,
         "cv_is_tracked": cv_is_tracked * cv_mask,
         "cv_is_zone": cv_is_zone * cv_mask,

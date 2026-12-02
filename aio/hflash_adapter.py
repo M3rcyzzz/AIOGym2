@@ -31,6 +31,7 @@ _CV_1D_KEYS: tuple[str, ...] = (
     "cv_lo",
     "cv_hi",
     "cv_band",
+    "cv_tol",
     "cv_mask",
     "cv_is_tracked",
     "cv_is_zone",
@@ -95,6 +96,8 @@ def _unpermute_obs_to_canonical(
     if row_perm is not None:
         inv_r = _invert_perm(row_perm.to(obs["cv_value"].device, torch.long))
         for key in _CV_1D_KEYS:
+            if key not in out:
+                continue
             x = out[key]
             out[key] = x.index_select(-1, inv_r) if inv_r.ndim == 1 else torch.gather(x, -1, inv_r)
         p = out["pairing"]

@@ -56,8 +56,8 @@ def flatten_obs(obs: Mapping[str, Any], *, batched: bool = False) -> tuple[Any, 
 
 
 def flat_obs_dim(ncv: int, nmv: int) -> int:
-    """Exact width of `flatten_obs` for `(ncv, nmv)`: 14*ncv + 7*nmv + ncv*nmv + 1."""
-    return 14 * ncv + 7 * nmv + ncv * nmv + 1
+    """Exact width of `flatten_obs` for `(ncv, nmv)`: 15*ncv + 7*nmv + ncv*nmv + 1."""
+    return 15 * ncv + 7 * nmv + ncv * nmv + 1
 
 
 class _BaseWrapper(EnvBase):

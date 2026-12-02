@@ -117,7 +117,7 @@ except ImportError:
 
 
 def make_obs_dict_space(ncv: int, nmv: int, *, batch_size: Optional[int] = None) -> DictSpace:
-    """Build the semantic 23-key `DictSpace` for single or batched `Obs`."""
+    """Build the semantic 24-key `DictSpace` for single or batched `Obs`."""
     lead = () if batch_size is None else (int(batch_size),)
     box = lambda *s: Box(-np.inf, np.inf, (*lead, *s), np.float32)  # noqa: E731
     return DictSpace(
@@ -129,6 +129,7 @@ def make_obs_dict_space(ncv: int, nmv: int, *, batch_size: Optional[int] = None)
             "cv_lo": box(ncv),
             "cv_hi": box(ncv),
             "cv_band": box(ncv),
+            "cv_tol": box(ncv),
             "cv_mask": box(ncv),
             "cv_is_tracked": box(ncv),
             "cv_is_zone": box(ncv),
