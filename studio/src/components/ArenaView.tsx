@@ -166,46 +166,37 @@ export function ArenaView({ catalog, initialTargetId, units, lang, tr }: ArenaVi
         <div className="flex flex-wrap items-end gap-3">
           <div className="min-w-[200px] flex-1">
             <label className="mb-1 block text-[11px] font-semibold tracking-[0.04em] text-muted-foreground uppercase">
-              {tr("Plant / Prior", "测试装置 / 先验")}
+              {tr("Scene", "场景选择")}
             </label>
             <select
               value={targetId}
               onChange={(e) => setTargetId(e.target.value)}
               className="w-full rounded-[4px] border bg-background px-2.5 py-1.5 text-[13px] font-medium"
             >
-              <optgroup label={tr("Modern Industrial (MIT)", "现代工业机理 (MIT)")}>
+              <optgroup label={tr(`Training · Mechanistic Scenes (${catalog.counts.train_mech})`, `训练 · 机理场景 (${catalog.counts.train_mech})`)}>
                 {catalog.plants
-                  .filter((p) => p.suite === "modern_suite")
+                  .filter((p) => p.split === "train")
                   .map((p) => (
                     <option key={p.alias} value={p.alias}>
                       {p.alias} — {lang === "zh" ? p.title_zh : p.title}
                     </option>
                   ))}
               </optgroup>
-              <optgroup label={tr("Core Mechanistic (MIT)", "经典机理装置 (MIT)")}>
-                {catalog.plants
-                  .filter((p) => p.suite === "core_suite")
-                  .map((p) => (
-                    <option key={p.alias} value={p.alias}>
-                      {p.alias} — {lang === "zh" ? p.title_zh : p.title}
-                    </option>
-                  ))}
-              </optgroup>
-              <optgroup label={tr("Attributed Industrial (Contrib)", "第三方工业基准 (Contrib)")}>
-                {catalog.plants
-                  .filter((p) => p.suite === "contrib_suite")
-                  .map((p) => (
-                    <option key={p.alias} value={p.alias}>
-                      {p.alias} — {lang === "zh" ? p.title_zh : p.title}
-                    </option>
-                  ))}
-              </optgroup>
-              <optgroup label={tr("Anti-Greenhouse Priors", "反温室合成先验")}>
+              <optgroup label={tr(`Training · Generated Scenes (${catalog.counts.train_gen})`, `训练 · 生成场景 (${catalog.counts.train_gen})`)}>
                 {catalog.priors.map((pr) => (
                   <option key={pr.id} value={pr.id}>
                     {pr.id} — {lang === "zh" ? pr.title_zh : pr.title}
                   </option>
                 ))}
+              </optgroup>
+              <optgroup label={tr(`Evaluation (${catalog.counts.eval})`, `评测 (${catalog.counts.eval})`)}>
+                {catalog.plants
+                  .filter((p) => p.split === "eval")
+                  .map((p) => (
+                    <option key={p.alias} value={p.alias}>
+                      {p.alias} — {lang === "zh" ? p.title_zh : p.title}
+                    </option>
+                  ))}
               </optgroup>
             </select>
           </div>

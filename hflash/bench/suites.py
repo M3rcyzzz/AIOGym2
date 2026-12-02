@@ -1,16 +1,16 @@
 """AIOGym-Bench H5 suite registry and read-only legacy H4 archive reader.
 
-Defines the 10 canonical H5 tracks:
-  - Synthetic MIMO tracks:     `synth-12x5`, `synth-24x10`, `synth-48x20`
-  - MIT-clean mechanistic:     `mech-dev` (18 families), `mech-heldout` (9 core + 5 modern = 14 families)
-  - Attributed industrial:     `mech-industrial` (6 contrib_suite families)
-  - Stress / adaptation:       `shift-12x5`, `fault-12x5`
-  - Ablation (excluded from    `unpaired-12x5` (`ablation_of='synth-12x5'`, `counts_in_overall=False`)
-    overall leaderboard mean):
-  - Multi-rate cascade:        `cascade-2rate`
+All scenes follow the unified two-way taxonomy — Training (18 mechanistic scenes + 9 generated scenes)
+vs Evaluation (20 unseen mechanistic scenes + frozen evaluation tracks):
+  - Training mechanistic check: `mech-dev` (18 mechanistic training scenes)
+  - Evaluation mechanistic:     `mech-heldout` (14 MIT evaluation scenes), `mech-industrial` (6 attributed evaluation scenes; 20 total)
+  - Evaluation generated MIMO:  `synth-12x5`, `synth-24x10`, `synth-48x20`
+  - Evaluation stress tracks:   `shift-12x5`, `fault-12x5`
+  - Evaluation ablation track:  `unpaired-12x5` (`ablation_of='synth-12x5'`, `counts_in_overall=False`)
+  - Evaluation cascade track:   `cascade-2rate`
 
 Uses lazy imports for `hflash.plants.prior` and `hflash.plants.mech_builder` so this module works
-standalone or seamlessly alongside the full prior/mechanistic builders.
+standalone or seamlessly alongside the full generated/mechanistic builders.
 """
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ from typing import Any, Callable, Literal, Optional
 from hflash.bench.scale import BENCH_VERSION
 from hflash.core.types import HORIZON, ProcessBatch
 
-# Exact 14 MIT-clean permanent held-out mechanistic families (9 original MIT + 5 modern_suite)
+# 14 MIT-licensed evaluation mechanistic families (part of the 20-plant evaluation set)
 MECH_HELDOUT_CORE_FAMILIES: tuple[str, ...] = (
     "boiler",
     "boiler2",
@@ -44,7 +44,7 @@ MECH_HELDOUT_MODERN_FAMILIES: tuple[str, ...] = (
 )
 MECH_HELDOUT_FAMILIES: tuple[str, ...] = MECH_HELDOUT_CORE_FAMILIES + MECH_HELDOUT_MODERN_FAMILIES
 
-# 18 MIT-clean development mechanistic families (15 core pool + 3 non-heldout modern_suite)
+# 18 mechanistic training families (`split='train'`, `scene_kind='mech'`)
 MECH_DEV_FAMILIES: tuple[str, ...] = (
     "qtank",
     "ph",
@@ -66,7 +66,7 @@ MECH_DEV_FAMILIES: tuple[str, ...] = (
     "interacting_tanks",
 )
 
-# 6 third-party attributed industrial benchmark families (`contrib_suite`)
+# 6 attributed evaluation mechanistic families (`split='eval'`, `contrib_suite`; part of the 20-plant evaluation set)
 MECH_INDUSTRIAL_FAMILIES: tuple[str, ...] = (
     "tep",
     "tep9",
@@ -139,7 +139,7 @@ SUITES: dict[str, SuiteSpec] = {
     "mech-dev": SuiteSpec(
         name="mech-dev",
         track="mech-core",
-        description="18 MIT-clean development first-principles ODE/DAE plant families (15 core + 3 modern).",
+        description="18 mechanistic training scenes (first-principles ODE/DAE plants).",
         dims=(12, 5, 2, 2),
         n_units=72,
         n_windows=8,
@@ -149,7 +149,7 @@ SUITES: dict[str, SuiteSpec] = {
     "mech-heldout": SuiteSpec(
         name="mech-heldout",
         track="mech-core",
-        description="14 MIT-clean permanent held-out mechanistic plant families (9 original MIT + 5 modern_suite).",
+        description="14 MIT-licensed mechanistic evaluation scenes (never used in training).",
         dims=(12, 5, 2, 2),
         n_units=56,
         n_windows=8,
@@ -159,7 +159,7 @@ SUITES: dict[str, SuiteSpec] = {
     "mech-industrial": SuiteSpec(
         name="mech-industrial",
         track="mech-industrial",
-        description="6 third-party attributed industrial benchmark families (contrib_suite: TEP, VAM, GasLib, Refrig, Badgwell).",
+        description="6 attributed mechanistic evaluation scenes (TEP, VAM, GasLib, Refrig, Badgwell; never used in training).",
         dims=(48, 20, 8, 8),
         n_units=48,
         n_windows=8,

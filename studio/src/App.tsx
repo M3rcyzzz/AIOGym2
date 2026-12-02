@@ -16,7 +16,7 @@ export function App() {
   })
   const [units, setUnits] = React.useState<UnitsMode>("physical")
   const [tab, setTab] = React.useState<WorkspaceTab>("control")
-  const [targetId, setTargetId] = React.useState("FCCU-v1")
+  const [targetId, setTargetId] = React.useState("QTank-v1")
   const [paletteOpen, setPaletteOpen] = React.useState(false)
 
   const [catalog, setCatalog] = React.useState<CatalogPayload | null>(null)
@@ -81,7 +81,7 @@ export function App() {
               [
                 ["control", tr("Control Room", "控制室"), Activity],
                 ["arena", tr("Arena", "竞技场"), Swords],
-                ["catalog", tr("Catalog & Audit", "装置与门禁"), LayoutGrid],
+                ["catalog", tr("Scenes & Audit", "场景与门禁"), LayoutGrid],
               ] as const
             ).map(([id, label, Icon]) => {
               const active = tab === id
@@ -167,7 +167,7 @@ export function App() {
             [
               ["control", tr("Control", "控制室"), Activity],
               ["arena", tr("Arena", "竞技场"), Swords],
-              ["catalog", tr("Catalog", "装置与门禁"), LayoutGrid],
+              ["catalog", tr("Scenes", "场景与门禁"), LayoutGrid],
             ] as const
           ).map(([id, label, Icon]) => {
             const active = tab === id

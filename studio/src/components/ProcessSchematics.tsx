@@ -1008,7 +1008,7 @@ function ColumnSchematic(p: SchematicProps) {
   )
 }
 
-/** UNIVERSAL SIGNAL-FLOW TOPOLOGY — works for ALL 38 mechanistic plants AND ALL 9 prior families! */
+/** UNIVERSAL SIGNAL-FLOW TOPOLOGY — works for ALL mechanistic and generated scenes! */
 function UniversalTopologySchematic(p: SchematicProps) {
   const { struct, tick, xray, activeFaults, selectedCv, selectedMv, onSelectCv, onSelectMv, playing, tr } = p
   const mvs = struct.mvs.slice(0, 10)

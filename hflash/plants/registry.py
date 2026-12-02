@@ -1,18 +1,24 @@
 """Unified registry of all 38 mechanistic process plants in hflash.
 
-Suites:
-  - `core_suite`    (24 MIT-clean families: 15 dev pool + 9 permanent held-out [4 large + 5 classic])
-  - `modern_suite`  (8 MIT-clean modern industrial families: 3 dev + 5 permanent held-out)
-  - `contrib_suite` (6 third-party attributed industrial benchmarks, opt-out via `include_contrib=False`)
+Taxonomy (unified across training, evaluation, Studio, and docs):
+  - `split="train"` (18 mechanistic training scenes, `scene_kind="mech"`):
+      15 from `core_suite` + 3 from `modern_suite` (paired with 9 generated training scenes in `hflash.plants.prior`).
+  - `split="eval"`  (20 mechanistic evaluation scenes, `scene_kind="mech"`):
+      14 MIT-licensed evaluation plants (9 `core_suite` + 5 `modern_suite`) + 6 third-party attributed
+      industrial evaluation plants (`contrib_suite`, opt-out via `include_contrib=False`).
 
-All metadata (`nx`, `nmv`, `ncv`, `has_trip`, `regime_tags`, `domain`, `license`, `heldout`) is stored
-statically so importing this module requires zero symbolic graph compilation; `Plant` instances are
-constructed lazily on demand and cached in `pool()`.
+Internal implementation modules (`core_suite`, `modern_suite`, `contrib_suite`) remain available for
+backward compatibility and license isolation, while `split` (`"train"` | `"eval"`) is the canonical
+user-facing partition.
+
+All metadata (`nx`, `nmv`, `ncv`, `has_trip`, `regime_tags`, `domain`, `license`, `split`, `heldout`)
+is stored statically so importing this module requires zero symbolic graph compilation; `Plant`
+instances are constructed lazily on demand and cached in `pool()`.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Callable, Optional, Sequence
+from typing import Callable, Literal, Optional, Sequence
 
 from hflash.engine.solver import Plant
 from hflash.plants.contrib_suite import CONTRIB_META, CONTRIB_PLANTS
@@ -40,6 +46,8 @@ class PlantInfo:
     ny: int = 0
     dt: float = 1.0
     is_dae: bool = False
+    split: Literal["train", "eval"] = "train"
+    scene_kind: Literal["mech", "gen"] = "mech"
 
     def build(self) -> Plant:
         """Construct a fresh symbolic `Plant` instance."""
@@ -101,13 +109,14 @@ def _build_registry() -> dict[str, PlantInfo]:
     reg: dict[str, PlantInfo] = {}
     for name, builder in CORE_PLANTS.items():
         domain, tags, has_trip, nx, nmv, ncv, nd, nq, ny, dt, is_dae = _CORE_SPECS[name]
+        is_eval = name in HELDOUT_CORE
         reg[name] = PlantInfo(
             name=name,
             suite="core_suite",
             domain=domain,
             regime_tags=tags,
             license="MIT",
-            heldout=(name in HELDOUT_CORE),
+            heldout=is_eval,
             has_trip=has_trip,
             nx=nx,
             nmv=nmv,
@@ -118,17 +127,20 @@ def _build_registry() -> dict[str, PlantInfo]:
             ny=ny,
             dt=dt,
             is_dae=is_dae,
+            split=("eval" if is_eval else "train"),
+            scene_kind="mech",
         )
     for name, builder in MODERN_PLANTS.items():
         meta = MODERN_META[name]
         nx, nmv, ncv, nd, nq, ny, dt, is_dae = _MODERN_DIMS[name]
+        is_eval = bool(meta["heldout_recommended"])
         reg[name] = PlantInfo(
             name=name,
             suite="modern_suite",
             domain=str(meta["domain"]),
             regime_tags=tuple(str(t) for t in meta["regime_tags"]),
             license=str(meta["license"]),
-            heldout=bool(meta["heldout_recommended"]),
+            heldout=is_eval,
             has_trip=True,
             nx=nx,
             nmv=nmv,
@@ -139,6 +151,8 @@ def _build_registry() -> dict[str, PlantInfo]:
             ny=ny,
             dt=dt,
             is_dae=is_dae,
+            split=("eval" if is_eval else "train"),
+            scene_kind="mech",
         )
     for name, builder in CONTRIB_PLANTS.items():
         meta = CONTRIB_META[name]
@@ -160,12 +174,16 @@ def _build_registry() -> dict[str, PlantInfo]:
             ny=ny,
             dt=dt,
             is_dae=is_dae,
+            split="eval",
+            scene_kind="mech",
         )
     return reg
 
 
 REGISTRY: dict[str, PlantInfo] = _build_registry()
 SUITES: tuple[str, ...] = ("core_suite", "modern_suite", "contrib_suite")
+SPLITS: tuple[str, ...] = ("train", "eval")
+SCENE_KINDS: tuple[str, ...] = ("mech", "gen")
 _PLANT_CACHE: dict[str, Plant] = {}
 
 
@@ -184,17 +202,22 @@ def get_plant(name: str, *, include_contrib: bool = True) -> PlantInfo:
 
 def list_plants(
     *,
+    split: Optional[str] = None,
     suite: Optional[str] = None,
     heldout: Optional[bool] = None,
     tag: Optional[str] = None,
     include_contrib: bool = True,
 ) -> list[PlantInfo]:
-    """Filter registered plants by suite, heldout flag, regime tag, and contrib opt-in."""
+    """Filter registered mechanistic plants by split (`'train'` | `'eval'`), suite, heldout flag, regime tag, and contrib opt-in."""
+    if split is not None and split not in SPLITS:
+        raise ValueError(f"Unknown split {split!r}; expected one of {SPLITS}")
     if suite is not None and suite not in SUITES:
         raise ValueError(f"Unknown suite {suite!r}; expected one of {SUITES}")
     out: list[PlantInfo] = []
     for info in REGISTRY.values():
         if not include_contrib and info.suite == "contrib_suite":
+            continue
+        if split is not None and info.split != split:
             continue
         if suite is not None and info.suite != suite:
             continue
@@ -213,13 +236,16 @@ def pool(
 ) -> list[Plant]:
     """Instantiate (with per-process caching) and return `Plant` objects for `names`.
 
-    If `names` is None, returns all non-heldout MIT plants (`core_suite` + `modern_suite`).
-    If `names` is a suite name (`'core_suite'`, `'modern_suite'`, `'contrib_suite'`), expands that suite.
+    If `names` is None, returns all 18 mechanistic training plants (`split='train'`).
+    If `names` is a split (`'train'`, `'eval'`) or module suite name (`'core_suite'`,
+    `'modern_suite'`, `'contrib_suite'`), expands that group.
     """
     if names is None:
-        selected = [info.name for info in list_plants(heldout=False, include_contrib=False)]
+        selected = [info.name for info in list_plants(split="train", include_contrib=False)]
     elif isinstance(names, str):
-        if names in SUITES:
+        if names in SPLITS:
+            selected = [info.name for info in list_plants(split=names, include_contrib=include_contrib)]
+        elif names in SUITES:
             selected = [info.name for info in list_plants(suite=names, include_contrib=include_contrib)]
         else:
             selected = [names]
@@ -228,6 +254,8 @@ def pool(
         for item in names:
             if isinstance(item, Plant):
                 selected.append(item)  # type: ignore[arg-type]
+            elif isinstance(item, str) and item in SPLITS:
+                selected.extend(info.name for info in list_plants(split=item, include_contrib=include_contrib))
             elif isinstance(item, str) and item in SUITES:
                 selected.extend(info.name for info in list_plants(suite=item, include_contrib=include_contrib))
             else:
@@ -248,6 +276,8 @@ def pool(
 __all__ = [
     "PlantInfo",
     "REGISTRY",
+    "SCENE_KINDS",
+    "SPLITS",
     "SUITES",
     "get_plant",
     "list_plants",

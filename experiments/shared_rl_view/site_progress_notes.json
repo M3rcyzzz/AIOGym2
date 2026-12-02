@@ -210,8 +210,8 @@
   {
    "date": "2026-11-29 12:55",
    "tone": "good",
-   "text": "Stage 11 launched from Stage 10 best weights (12×5 48.7, 8-family zero-shot 74.2) on 8 hard anti-greenhouse industrial families (strong nonlinearity, long dead time with inverse response, boundary parking, turndown, multi-faults). One 96 GB cloud GPU and two local GPUs are training in parallel with periodic weight merging (zero bad samples, zero OOM retries across all three cards) while local Apple Silicon evaluation tracks every merged checkpoint without consuming GPU training time.",
-   "text_zh": "第十一阶段已基于第十阶段最佳权重（12×5 达 48.7、八类机理零样本 74.2）正式开训，直攻八类高难反温室工业族（强非线性、长纯滞后伴逆响应、贴边约束、大降负荷与多故障）。云端 96 GB 显卡与两台本地显卡已全部拉起三卡并行训练并接入周期性权重合并（三卡均零坏样本、零显存重试），同时本地端异步自动验证每轮合并权重，不占用任何显卡训练时长。"
+   "text": "Stage 11 launched from Stage 10 best weights (12×5 48.7, 8-family zero-shot 74.2) on 8 hard generated training scenes (strong nonlinearity, long dead time with inverse response, boundary parking, turndown, multi-faults). One 96 GB cloud GPU and two local GPUs are training in parallel with periodic weight merging (zero bad samples, zero OOM retries across all three cards) while local Apple Silicon evaluation tracks every merged checkpoint without consuming GPU training time.",
+   "text_zh": "第十一阶段已基于第十阶段最佳权重（12×5 达 48.7、八类机理零样本 74.2）正式开训，直攻八类高难生成训练场景（强非线性、长纯滞后伴逆响应、贴边约束、大降负荷与多故障）。云端 96 GB 显卡与两台本地显卡已全部拉起三卡并行训练并接入周期性权重合并（三卡均零坏样本、零显存重试），同时本地端异步自动验证每轮合并权重，不占用任何显卡训练时长。"
   },
   {
    "date": "2026-11-29 05:25",
@@ -794,12 +794,12 @@
    "chart": true,
    "title": "Official AIOGym-Bench H5 tracks (0–100 scale, Stage 15B round 50 public release)",
    "title_zh": "AIOGym-Bench H5 官方各赛道基准分（0–100 分制，第十五阶段 B 第 50 轮公开权重）",
-   "note": "0 = valves frozen, 100 = causal oracle MPC (360 steps, 100% zero-trip safety for the Model on all six tracks; 7-track mean 45.0 including mech-heldout 64.6). Unpaired blind control (unpaired-12x5, 64 units): −4.0 at 15B r50 (+2.0 vs. r82; MPC 75.1).",
-   "note_zh": "阀门不动 0 分，oracle MPC 100 分（360 步，模型在下方全部 6 条赛道均为 100% 零跳停；含留出机理 64.6 的 7 主赛道均分达 45.0）。完全隐藏配对盲控 unpaired-12x5（64 台）：15B 第 50 轮 −4.0（较 r82 提升 +2.0，静态模型MPC 75.1）。",
+   "note": "0 = valves frozen, 100 = causal oracle MPC (360 steps, 100% zero-trip safety for the Model on all six evaluation tracks; 7-track mean 45.0 including 14 MIT evaluation mechanistic scenes at 64.6). Unpaired blind control (unpaired-12x5, 64 units): −4.0 at 15B r50 (+2.0 vs. r82; MPC 75.1).",
+   "note_zh": "阀门不动 0 分，oracle MPC 100 分（360 步，模型在下方全部 6 条评测赛道均为 100% 零跳停；含 14 族 MIT 评测机理场景 64.6 的 7 主赛道均分达 45.0）。完全隐藏配对盲控 unpaired-12x5（64 台）：15B 第 50 轮 −4.0（较 r82 提升 +2.0，静态模型MPC 75.1）。",
    "cols": [
     [
-     "mech-industrial (6)",
-     "大型工业机理（6）"
+     "Eval · Attributed mech (6)",
+     "评测 · 署名机理（6）"
     ],
     [
      "shift-12x5 (32)",
@@ -867,10 +867,10 @@
   {
    "chart": true,
    "dots": true,
-   "title": "Zero-shot unseen mechanistic industrial & chemical plants (0–100 H5 scale, Stage 15B r50)",
-   "title_zh": "未见工业与化工机理装置零样本分项成绩（0–100 分制，第十五阶段 B 第 50 轮）",
-   "note": "Every plant below is strictly excluded from training (all 13 families positive: mech-heldout 64.6 [92.9% safe, +16.7 vs. r82], mech-industrial 59.5 [100% safe]). Green dot = Model, blue tick = Static-model MPC, grey tick = Self-tuning PID, dashed line = oracle MPC (100).",
-   "note_zh": "下方 13 类工业与化工机理装置在训练中严格隔离（13 族全部转正：留出机理均分 64.6 [92.9% 安全、较 r82 暴涨 +16.7]，大型工业均分 59.5 [100% 零跳停]）。绿点为模型，蓝杠为静态模型MPC，灰杠为自整定PID，虚线为 oracle MPC（100 分）。",
+   "title": "Zero-shot evaluation mechanistic scenes (0–100 H5 scale, Stage 15B r50)",
+   "title_zh": "评测 · 未见机理场景零样本分项成绩（0–100 分制，第十五阶段 B 第 50 轮）",
+   "note": "Every mechanistic scene below is strictly evaluation-only (all 13 families positive: 14 MIT evaluation scenes 64.6 [92.9% safe, +16.7 vs. r82], 6 attributed evaluation scenes 59.5 [100% safe]). Green dot = Model, blue tick = Static-model MPC, grey tick = Self-tuning PID, dashed line = oracle MPC (100).",
+   "note_zh": "下方 13 类评测机理场景训练全程零接触（13 族全部转正：14 族 MIT 评测机理均分 64.6 [92.9% 安全、较 r82 暴涨 +16.7]，6 族署名评测机理均分 59.5 [100% 零跳停]）。绿点为模型，蓝杠为静态模型MPC，灰杠为自整定PID，虚线为 oracle MPC（100 分）。",
    "cols": [
     [
      "Crystallizer",
@@ -1020,8 +1020,8 @@
      ]
     },
     {
-     "name": "mech-heldout (14, 92.9% safe)",
-     "name_zh": "留出化工机理（14，92.9% 安全）",
+     "name": "Eval · 14 MIT mechanistic (92.9% safe)",
+     "name_zh": "评测 · 14 族 MIT 机理（92.9% 安全）",
      "v": [
       "47.9",
       "63.2",
@@ -1029,8 +1029,8 @@
      ]
     },
     {
-     "name": "shift-12x5 (drift, 32)",
-     "name_zh": "永久漂移 12×5（32）",
+     "name": "Eval · shift-12x5 (drift, 32)",
+     "name_zh": "评测 · 永久漂移 12×5（32）",
      "v": [
       "59.6",
       "57.9",
@@ -1038,8 +1038,8 @@
      ]
     },
     {
-     "name": "mech-industrial (6, 100% safe)",
-     "name_zh": "大型工业机理（6，零跳停）",
+     "name": "Eval · 6 attributed mechanistic (100% safe)",
+     "name_zh": "评测 · 6 族署名机理（零跳停）",
      "v": [
       "61.4",
       "60.2",
@@ -1140,14 +1140,14 @@
   },
   {
    "chart": true,
-   "title": "Zero-shot frontier LLMs vs. Model on official mech-industrial (all 6/6 plants, 0–100 H5 scale)",
-   "title_zh": "前沿大模型零样本对比：官方 mech-industrial 全 6 台大型工业机理（0–100 分制）",
-   "note": "Exact same 6 frozen plants (360 steps, 100% zero-trip safety for all five controllers); Claude uses a strict zero-leakage normalized public-obs harness (20-step history, structured JSON MV output, zero PID/MPC code): Opus ~1.7 s/step ($53.60), Haiku ~5.6 s/step ($1.48), Model ~1 ms/step ($0).",
-   "note_zh": "完全相同的 6 台冻结工业装置（360 步，五款控制器全部 100% 零跳停）；Claude 通过严格零泄漏公开无量纲接口与约束 JSON 直接输出阀位增量（20 步历史、无 PID/MPC 代码）：Opus 约 1.7 秒/步（$53.60）、Haiku 约 5.6 秒/步（$1.48）、模型约 1 毫秒/步（零 API 费）。",
+   "title": "Zero-shot frontier LLMs vs. Model on 6 attributed evaluation mechanistic scenes (0–100 H5 scale)",
+   "title_zh": "前沿大模型零样本对比：评测 · 6 族署名机理场景（0–100 分制）",
+   "note": "Exact same 6 frozen evaluation scenes (360 steps, 100% zero-trip safety for all five controllers); Claude uses a strict zero-leakage normalized public-obs harness (20-step history, structured JSON MV output, zero PID/MPC code): Opus ~1.7 s/step ($53.60), Haiku ~5.6 s/step ($1.48), Model ~1 ms/step ($0).",
+   "note_zh": "完全相同的 6 台冻结评测机理场景（360 步，五款控制器全部 100% 零跳停）；Claude 通过严格零泄漏公开无量纲接口与约束 JSON 直接输出阀位增量（20 步历史、无 PID/MPC 代码）：Opus 约 1.7 秒/步（$53.60）、Haiku 约 5.6 秒/步（$1.48）、模型约 1 毫秒/步（零 API 费）。",
    "cols": [
     [
-     "mech-industrial (6/6)",
-     "大型工业机理总分（6/6）"
+     "Eval · 6 attributed mech",
+     "评测 · 6 族署名机理"
     ],
     [
      "GasLib-24 pipeline",
@@ -1234,8 +1234,8 @@
    "title_zh": "Claude 大模型全 6 赛道零样本评测（逐行严格同台配对）",
    "rowhead": "Track (paired units)",
    "rowhead_zh": "赛道（同台配对）",
-   "note": "Every row compares controllers on the exact same frozen units (360 steps, 20-step LLM history window; total API budget $184.08). Subset rows are NOT directly comparable to full-track Model 15B r50 scores (reference only: industrial 59.5, heldout 64.6, synth-12x5 35.5, shift 59.7, fault 22.4, blind −4.0).",
-   "note_zh": "每行数字均在完全相同的冻结装置上配对测得（360 步、大模型 20 步历史窗，总实验预算 $184.08）。子集行不与全量均分混比（模型 15B 第 50 轮全量仅作参考：工业 59.5、留出机理 64.6、标准 12×5 35.5、漂移 59.7、故障 22.4、盲控 −4.0）。",
+   "note": "Every row compares controllers on the exact same frozen evaluation units (360 steps, 20-step LLM history window; total API budget $184.08). Subset rows are NOT directly comparable to full-track Model 15B r50 scores (reference only: 6 attributed mech 59.5, 14 MIT mech 64.6, synth-12x5 35.5, shift 59.7, fault 22.4, blind −4.0).",
+   "note_zh": "每行数字均在完全相同的冻结评测装置上配对测得（360 步、大模型 20 步历史窗，总实验预算 $184.08）。子集行不与全量均分混比（模型 15B 第 50 轮全量仅作参考：6 族署名机理 59.5、14 族 MIT 机理 64.6、标准 12×5 35.5、漂移 59.7、故障 22.4、盲控 −4.0）。",
    "cols": [
     [
      "Opus 5.5",
@@ -1256,8 +1256,8 @@
    ],
    "rows": [
     {
-     "name": "mech-industrial (all 6/6, 100% safe)",
-     "name_zh": "大型工业机理（全 6 台，零跳停）",
+     "name": "Eval · 6 attributed mech (all 6/6, 100% safe)",
+     "name_zh": "评测 · 6 族署名机理（全 6 台，零跳停）",
      "v": [
       "60.7",
       "53.2",
@@ -1266,8 +1266,8 @@
      ]
     },
     {
-     "name": "mech-heldout (all 14/14 · Haiku 71.4% safe)",
-     "name_zh": "留出机理（全 14 台·Haiku 安全 71.4%）",
+     "name": "Eval · 14 MIT mech (all 14/14 · Haiku 71.4% safe)",
+     "name_zh": "评测 · 14 族 MIT 机理（全 14 台·Haiku 安全 71.4%）",
      "v": [
       "—",
       "16.2",
@@ -1276,8 +1276,8 @@
      ]
     },
     {
-     "name": "mech-heldout (4 plants: WO / BT / BSM1 / FCCU)",
-     "name_zh": "留出机理（4 厂同台：WO/苯甲苯/BSM1/FCCU）",
+     "name": "Eval · 4 MIT mech paired (WO / BT / BSM1 / FCCU)",
+     "name_zh": "评测 · 4 厂机理同台（WO/苯甲苯/BSM1/FCCU）",
      "v": [
       "50.7",
       "30.8",

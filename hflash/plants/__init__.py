@@ -1,4 +1,4 @@
-"""Mechanistic plant suites (38 families), unified registry, process prior, and mech builder."""
+"""Mechanistic scenes (18 training + 20 evaluation), generated training scenes (9 families), registry, and builders."""
 
 from hflash.plants.contrib_suite import CONTRIB_META, CONTRIB_PLANTS, LICENSE_NOTICE
 from hflash.plants.core_suite import CORE_META, CORE_PLANTS, HELDOUT_CORE, LARGE_CORE, POOL_CORE
@@ -25,7 +25,7 @@ from hflash.plants.prior import (
     optimum,
     solve_steady,
 )
-from hflash.plants.registry import REGISTRY, SUITES, PlantInfo, get_plant, list_plants, pool
+from hflash.plants.registry import REGISTRY, SCENE_KINDS, SPLITS, SUITES, PlantInfo, get_plant, list_plants, pool
 
 ALL_PLANTS = {**CORE_PLANTS, **MODERN_PLANTS, **CONTRIB_PLANTS}
 
@@ -49,7 +49,9 @@ __all__ = [
     "POOL_CORE",
     "PlantInfo",
     "REGISTRY",
+    "SCENE_KINDS",
     "SIZES",
+    "SPLITS",
     "SUITES",
     "VAL_SLICES_V2",
     "Menu",

@@ -281,34 +281,34 @@ function TrainingSvg() {
           {tr("Hflash · Open-Source Simulator & Benchmark", "Hflash · 开源黑盒过程仿真与评测引擎")}
         </text>
 
-        {/* Training Pool inside Hflash */}
+        {/* Training Scenes inside Hflash */}
         <rect x="336" y="102" width="322" height="96" rx="6" fill="#ffffff" stroke="var(--chart-3)" strokeWidth="1.4" />
         <text x="348" y="121" fontSize="12" fontWeight="700" fill="var(--ok)">
-          {tr("Training Pool (forward-only, zero grads)", "训练池（纯前向运行，不求仿真梯度）")}
+          {tr("Training (forward-only, zero grads)", "训练（纯前向运行，不求仿真梯度）")}
         </text>
         <text x="348" y="140" fontSize="11.5" fill="var(--fx-black)">
-          {tr("• 9 random families (75%): 12×5, 24×10, 48×20", "• 9 类随机过程族（75%）：12×5 / 24×10 / 48×20")}
+          {tr("• Generated scenes (9, 75%): 12×5 / 24×10 / 48×20", "• 生成场景（9 类，75%）：12×5 / 24×10 / 48×20")}
         </text>
         <text x="348" y="158" fontSize="11.5" fill="var(--fx-black-4)">
           {tr("  load shocks, long dead time, nonlinearity, faults", "  含突发负荷冲击、长纯滞后、强非线性与故障")}
         </text>
         <text x="348" y="176" fontSize="11.5" fill="var(--fx-black)">
-          {tr("• 18 mechanistic dev plants (25%): ODE physics", "• 18 类开发机理装置（25%）：微分方程物理模型")}
+          {tr("• Mechanistic scenes (18, 25%): ODE physics", "• 机理场景（18 族，25%）：微分方程物理模型")}
         </text>
         <text x="348" y="191" fontSize="11" fill="var(--fx-black-4)">
           {tr("  75% published pairing · 25% hidden (blind)", "  75% 告知配对 · 25% 隐藏配对（盲控摸底）")}
         </text>
 
-        {/* Isolated Exam Suites inside & outside Hflash */}
+        {/* Evaluation Scenes inside & outside Hflash */}
         <rect x="336" y="208" width="322" height="108" rx="6" fill="#ffffff" stroke="var(--fx-black-4)" strokeWidth="1.3" strokeDasharray="4 3" />
         <text x="348" y="227" fontSize="12" fontWeight="700" fill="var(--fx-black)">
-          {tr("Zero-Leakage Exams (never in training)", "零泄漏考场（硬隔离，永不进训练）")}
+          {tr("Evaluation (strictly never in training)", "评测（硬隔离，永不进训练）")}
         </text>
         <text x="348" y="246" fontSize="11.5" fill="var(--fx-black-4)">
-          {tr("1. Hflash unseen random batches & hard slices", "1. Hflash 固定未见随机批与压力切片")}
+          {tr("1. 20 unseen mechanistic scenes (FCCU, TEP, VAM…)", "1. 20 族未见机理场景（FCCU、TEP、VAM 等）")}
         </text>
         <text x="348" y="264" fontSize="11.5" fill="var(--fx-black-4)">
-          {tr("2. 14 held-out + 6 industrial (TEP, VAM…)", "2. 14 类留出 + 6 类工业（TEP、VAM 等）")}
+          {tr("2. Frozen MIMO, drift, fault & blind tracks", "2. 冻结多规模、漂移、故障与盲控赛道")}
         </text>
         <text x="348" y="282" fontSize="11.5" fill="var(--chart-1)" fontWeight="600">
           {tr("3. External commercial simulators:", "3. 外部商业级动态仿真（独立于 Hflash）：")}
@@ -438,8 +438,8 @@ const TRAIN_NOTES: { h: Item; t: Item }[] = [
   {
     h: ["Where Hflash sits — and why simulation is strictly black-box", "Hflash 的位置：为什么改为纯黑盒仿真"],
     t: [
-      "Hflash is our open-source high-throughput process simulator and benchmark suite. Earlier differentiable-simulator training truncated ~20% of stiff windows, gave zero gradient on hard plant trips, and excluded black-box ODE plants. Calling Hflash strictly forward-only (torch.no_grad) unlocks all 18 mechanistic development plants for training while keeping 14 held-out + 6 industrial plants and external NeqSim/DWSIM strictly isolated as exams.",
-      "Hflash 是我们开源的高吞吐过程仿真与基准考场。此前穿过可微仿真器求导会在刚性方程上切掉约两成窗口、对联锁跳停没有梯度，也用不上黑盒机理模型。改为纯前向黑盒调用 Hflash（完全不穿仿真求导）后，18 类开发机理装置得以直接进入训练池，同时 14 类留出机理、6 类工业机理以及外部 NeqSim / DWSIM 考场严格隔离。",
+      "Hflash is our open-source high-throughput process simulator and benchmark suite, split cleanly into Training (18 mechanistic + 9 generated scenes) and Evaluation (20 unseen mechanistic scenes + frozen tracks). Calling Hflash strictly forward-only (torch.no_grad) unlocks all 18 mechanistic training scenes while keeping all 20 evaluation mechanistic scenes and external NeqSim/DWSIM strictly isolated.",
+      "Hflash 是我们开源的高吞吐过程仿真与基准平台，全部场景统一只分为「训练（18 机理场景 / 9 生成场景）」与「评测（20 未见机理场景 + 冻结赛道）」。改为纯前向黑盒调用 Hflash（完全不穿仿真求导）后，18 族训练机理场景得以直接参与训练，同时 20 族评测机理场景及外部 NeqSim / DWSIM 严格隔离。",
     ],
   },
   {
@@ -500,8 +500,8 @@ export function TrainingDiagram() {
           <h4 className="text-base font-semibold">{tr("Training architecture: Hflash black-box simulation + DAgger → GRPO", "训练结构图：Hflash 黑盒仿真 + 在线 DAgger → 同批多试 GRPO")}</h4>
           <p className="mt-0.5 text-sm text-muted-foreground">
             {tr(
-              "Hflash supplies both the forward-only training pool and isolated mechanistic exams. Stage A warms up via Online DAgger; Stage B optimizes true 384-step control cost directly via Counterfactual GRPO with multi-scale block exploration and parallel Transformer updates.",
-              "Hflash 同时承担纯黑盒训练池与严格隔离的机理考场。训练先用在线 DAgger 打底，再用同批多试 GRPO（配 1/4/8 步多尺度分块探索）直接优化 384 步真实控制代价，全程整段并行更新模型。",
+              "Hflash provides both Training (18 mechanistic + 9 generated scenes) and isolated Evaluation (20 unseen mechanistic scenes + frozen tracks). Stage A warms up via Online DAgger; Stage B optimizes true control cost directly via Counterfactual GRPO with multi-scale block exploration and parallel Transformer updates.",
+              "Hflash 统一承担训练（18 族机理场景 + 9 类生成场景）与隔离评测（20 族未见机理场景 + 冻结赛道）。训练先用在线 DAgger 打底，再用同批多试 GRPO（配多尺度分块探索）直接优化真实控制代价，全程整段并行更新模型。",
             )}
           </p>
         </div>

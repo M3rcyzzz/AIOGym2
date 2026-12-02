@@ -1,8 +1,8 @@
-"""Single-plant community environment (`SinglePlantEnv` & `make`) supporting all 38 mechanistic plants and prior families.
+"""Single-scene community environment (`SinglePlantEnv` & `make`) covering all training (18 mechanistic + 9 generated) and evaluation (20 mechanistic) scenes.
 
 Works cleanly both with and without `gymnasium` installed. Defaults to `units='physical'` so control
 researchers and RL baselines immediately see true engineering units (Kelvin, bar, cm, mol/s) for single
-mechanistic plants, while also supporting `units='normalized'` for general policies.
+mechanistic scenes, while also supporting `units='normalized'` for general policies.
 """
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from hflash.envs._spaces import Box, EnvBase, make_obs_dict_space
 from hflash.envs.wrappers import flat_obs_dim, flatten_obs
 from hflash.plants import mech_builder as MB
 from hflash.plants import prior as PR
-from hflash.plants.registry import REGISTRY, SUITES
+from hflash.plants.registry import REGISTRY, SPLITS, SUITES
 from hflash.protocol.obs import Obs, PublicSpec
 
 # Friendly versioned Gymnasium-style IDs covering all 38 registered mechanistic plants
@@ -94,8 +94,8 @@ def resolve_env_id(env_id: Union[str, Sequence[str]]) -> tuple[str, dict[str, An
       - Versioned mechanistic aliases (`"ColumnA-v1"`, `"FCCU-v1"`, `"hflash/DCChiller-v1"`, ...)
       - Direct registry plant names (`"fccu"`, `"column"`, `"qtank"`, ...) or suite names (`"modern_suite"`)
       - Sequence of plant names (`("qtank", "fccu")`)
-      - Prior family names (`"standard_v2"`, `"boundary_park"`, ...), mixture names (`"full_curriculum"`),
-        or versioned prior aliases (`"Standard-12x5-v2"`, `"Curriculum-24x10-v2"`).
+      - Generated training scene names (`"standard_v2"`, `"boundary_park"`, ...), mixture names (`"full_curriculum"`),
+        or versioned aliases (`"Standard-12x5-v2"`, `"Curriculum-24x10-v2"`).
     """
     if not isinstance(env_id, str):
         return "mech", {"plants": tuple(env_id)}
@@ -111,7 +111,7 @@ def resolve_env_id(env_id: Union[str, Sequence[str]]) -> tuple[str, dict[str, An
         return "mech", {"plants": (raw,)}
     if low in REGISTRY:
         return "mech", {"plants": (low,)}
-    if raw in SUITES:
+    if raw in SPLITS or raw in SUITES:
         return "mech", {"plants": raw}
     if raw in _PRIOR_ALIASES:
         fam, mix, d = _PRIOR_ALIASES[raw]
@@ -125,7 +125,7 @@ def resolve_env_id(env_id: Union[str, Sequence[str]]) -> tuple[str, dict[str, An
         return "prior", {"family": None, "mixture": raw, "dims": None}
     raise ValueError(
         f"Unknown env_id {env_id!r}. Pass a registered plant name ({len(REGISTRY)} available), "
-        f"alias (e.g. 'ColumnA-v1', 'FCCU-v1', 'QTank-v1'), prior family {PR.FAMILIES}, or mixture {tuple(PR.MIXTURES)}."
+        f"alias (e.g. 'QTank-v1', 'ColumnA-v1', 'FCCU-v1'), generated scene {PR.FAMILIES}, or mixture {tuple(PR.MIXTURES)}."
     )
 
 

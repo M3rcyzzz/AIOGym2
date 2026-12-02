@@ -105,8 +105,16 @@ def test_registry_38_plants_metadata_and_filtering():
     dev_mit = list_plants(heldout=False, include_contrib=False)
     heldout_mit = list_plants(heldout=True, include_contrib=False)
     contrib = list_plants(suite="contrib_suite")
-    assert len(dev_mit) == 18       # 15 core_suite dev + 3 modern_suite dev
-    assert len(heldout_mit) == 14   # 9 core_suite heldout + 5 modern_suite heldout
+    train_plants = list_plants(split="train")
+    eval_plants = list_plants(split="eval")
+    assert len(train_plants) == 18
+    assert len(eval_plants) == 20
+    assert len(list_plants(split="eval", include_contrib=False)) == 14
+    assert {p.name for p in train_plants} == set(MECH_DEV_FAMILIES)
+    assert {p.name for p in eval_plants} == set(MECH_HELDOUT_FAMILIES) | set(MECH_INDUSTRIAL_FAMILIES)
+    assert all(p.scene_kind == "mech" for p in REGISTRY.values())
+    assert len(dev_mit) == 18       # 15 core_suite + 3 modern_suite training mechanistic scenes
+    assert len(heldout_mit) == 14   # 9 core_suite + 5 modern_suite MIT evaluation mechanistic scenes
     assert {p.name for p in dev_mit} == set(MECH_DEV_FAMILIES)
     assert {p.name for p in heldout_mit} == set(MECH_HELDOUT_FAMILIES)
     assert {p.name for p in contrib} == set(MECH_INDUSTRIAL_FAMILIES)
@@ -131,10 +139,11 @@ def test_registry_38_plants_metadata_and_filtering():
         assert info.ncv == ncv, f"{name}: ncv mismatch"
         assert info.has_trip == has_trip, f"{name}: has_trip mismatch"
 
-    # Pool caching & suite expansion
+    # Pool caching & split/suite expansion
     p1 = pool(("qtank", "fccu"))
     p2 = pool(("qtank", "fccu"))
     assert p1[0] is p2[0] and p1[1] is p2[1]
+    assert len(pool("train")) == 18
     assert len(pool("modern_suite")) == 8
 
 

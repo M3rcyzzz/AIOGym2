@@ -1,4 +1,4 @@
-"""MIT-clean core mechanistic plant suite (24 families, zero third-party source code)."""
+"""MIT-licensed mechanistic plants module (24 families: 15 training + 9 evaluation, zero third-party source code)."""
 from __future__ import annotations
 
 from importlib import import_module
@@ -57,13 +57,13 @@ LARGE_CORE: dict[str, Callable[[], Plant]] = {
     "debut": debut,
 }
 
-# Permanent held-out core pool (9 MIT families: 4 large-scale + 5 classic held-out; exact match to MECH_HELDOUT_CORE_FAMILIES)
+# Evaluation subset (9 MIT families: 4 large-scale + 5 classic; exact match to MECH_HELDOUT_CORE_FAMILIES)
 HELDOUT_CORE: dict[str, Callable[[], Plant]] = {
     **LARGE_CORE,
     **{q: _late("hflash.plants.core_suite.heldout", q) for q in ("boiler", "wo", "mma", "cryst", "boiler2")},
 }
 
-# Complete 24-family MIT-clean registry (15 dev pool + 9 permanent held-out)
+# Complete 24-family MIT module (15 training + 9 evaluation)
 CORE_PLANTS: dict[str, Callable[[], Plant]] = {**POOL_CORE, **HELDOUT_CORE}
 
 CORE_META: dict[str, dict[str, object]] = {

@@ -25,9 +25,8 @@ export function CatalogAuditView({
 
   // Filter state
   const [query, setQuery] = React.useState("")
-  const [suiteFilter, setSuiteFilter] = React.useState<"all" | "core_suite" | "modern_suite" | "contrib_suite">("all")
+  const [splitFilter, setSplitFilter] = React.useState<"all" | "train" | "eval">("all")
   const [mitOnly, setMitOnly] = React.useState(false)
-  const [heldoutOnly, setHeldoutOnly] = React.useState(false)
   const [tripOnly, setTripOnly] = React.useState(false)
 
   const runAudit = React.useCallback(async () => {
@@ -50,9 +49,8 @@ export function CatalogAuditView({
   const filteredPlants = React.useMemo(() => {
     const q = query.trim().toLowerCase()
     return catalog.plants.filter((p) => {
-      if (mitOnly && p.suite === "contrib_suite") return false
-      if (suiteFilter !== "all" && p.suite !== suiteFilter) return false
-      if (heldoutOnly && !p.heldout) return false
+      if (mitOnly && p.license !== "MIT") return false
+      if (splitFilter !== "all" && p.split !== splitFilter) return false
       if (tripOnly && !p.has_trip) return false
       if (q) {
         const hay = `${p.id} ${p.alias} ${p.title} ${p.title_zh} ${p.domain} ${p.regime_tags.join(" ")}`.toLowerCase()
@@ -60,7 +58,7 @@ export function CatalogAuditView({
       }
       return true
     })
-  }, [catalog.plants, query, suiteFilter, mitOnly, heldoutOnly, tripOnly])
+  }, [catalog.plants, query, splitFilter, mitOnly, tripOnly])
 
   return (
     <div className="mx-auto flex max-w-[1440px] flex-col gap-6 px-4 py-5 sm:px-6">
@@ -156,20 +154,20 @@ export function CatalogAuditView({
         </div>
       </section>
 
-      {/* SECTION 2: 38 MECHANISTIC PLANTS MATRIX */}
+      {/* SECTION 2: 38 MECHANISTIC SCENES (18 TRAINING · 20 EVALUATION) */}
       <section className="rounded-[4px] border bg-card">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b bg-surface px-4 py-3">
           <div>
             <h2 className="text-[14px] font-semibold text-foreground">
               {tr(
-                `38 Mechanistic Plant Registry (${catalog.counts.core} Core MIT · ${catalog.counts.modern} Modern MIT · ${catalog.counts.contrib} Attributed Contrib)`,
-                `38 族机理装置库（${catalog.counts.core} 经典 MIT · ${catalog.counts.modern} 现代 MIT · ${catalog.counts.contrib} 第三方基准）`
+                `Mechanistic Scenes (${catalog.counts.train_mech} Training · ${catalog.counts.eval} Evaluation)`,
+                `机理场景库（训练 ${catalog.counts.train_mech} 族 · 评测 ${catalog.counts.eval} 族）`
               )}
             </h2>
             <p className="text-[12px] text-muted-foreground">
               {tr(
-                "Compiled symbolic Jacobians + L-stable ROS2 implicit solver under pure torch.no_grad(). Click any plant to launch immediately.",
-                "编译期符号雅可比 + L-稳定 ROS2 隐式求解器，纯 torch.no_grad() 高速前向推进。点击任意装置立即进入控制室或竞技场。"
+                "Compiled symbolic Jacobians + L-stable ROS2 implicit solver under pure torch.no_grad(). Click any scene to launch immediately.",
+                "编译期符号雅可比 + L-稳定 ROS2 隐式求解器，纯 torch.no_grad() 高速前向推进。点击任意场景立即进入控制室或竞技场。"
               )}
             </p>
           </div>
@@ -180,7 +178,7 @@ export function CatalogAuditView({
               <input
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder={tr("Search name, domain, tag...", "搜索装置、领域、标签...")}
+                placeholder={tr("Search name, domain, tag...", "搜索场景、领域、标签...")}
                 className="w-52 rounded-[4px] border bg-background py-1 pr-2.5 pl-8 text-[12px] outline-none focus:border-ring"
               />
             </div>
@@ -188,18 +186,17 @@ export function CatalogAuditView({
             <div className="flex items-center rounded-[4px] border bg-background p-0.5 text-[12px]">
               {(
                 [
-                  ["all", tr("All 38", "全部 38")],
-                  ["modern_suite", tr("Modern 8", "现代 8")],
-                  ["core_suite", tr("Core 24", "经典 24")],
-                  ["contrib_suite", tr("Contrib 6", "第三方 6")],
+                  ["all", tr(`All ${catalog.counts.plants}`, `全部 ${catalog.counts.plants}`)],
+                  ["train", tr(`Training ${catalog.counts.train_mech}`, `训练 · 机理 ${catalog.counts.train_mech}`)],
+                  ["eval", tr(`Evaluation ${catalog.counts.eval}`, `评测 ${catalog.counts.eval}`)],
                 ] as const
               ).map(([k, lbl]) => (
                 <button
                   key={k}
                   type="button"
-                  onClick={() => setSuiteFilter(k)}
+                  onClick={() => setSplitFilter(k)}
                   className={`rounded-[3px] px-2 py-0.5 font-medium ${
-                    suiteFilter === k ? "bg-foreground text-background" : "text-muted-foreground hover:text-foreground"
+                    splitFilter === k ? "bg-foreground text-background" : "text-muted-foreground hover:text-foreground"
                   }`}
                 >
                   {lbl}
@@ -209,11 +206,7 @@ export function CatalogAuditView({
 
             <label className="flex cursor-pointer items-center gap-1.5 rounded-[4px] border bg-background px-2 py-1 text-[12px]">
               <input type="checkbox" checked={mitOnly} onChange={(e) => setMitOnly(e.target.checked)} className="accent-[#050b14]" />
-              <span>{tr("MIT Clean-Room Only", "仅洁净 MIT")}</span>
-            </label>
-            <label className="flex cursor-pointer items-center gap-1.5 rounded-[4px] border bg-background px-2 py-1 text-[12px]">
-              <input type="checkbox" checked={heldoutOnly} onChange={(e) => setHeldoutOnly(e.target.checked)} className="accent-[#050b14]" />
-              <span>{tr("Heldout", "留出考题")}</span>
+              <span>{tr("MIT License Only", "仅 MIT 许可")}</span>
             </label>
             <label className="flex cursor-pointer items-center gap-1.5 rounded-[4px] border bg-background px-2 py-1 text-[12px]">
               <input type="checkbox" checked={tripOnly} onChange={(e) => setTripOnly(e.target.checked)} className="accent-[#050b14]" />
@@ -226,8 +219,8 @@ export function CatalogAuditView({
           <table className="w-full border-collapse text-[13px]">
             <thead>
               <tr className="border-b bg-surface/60 text-left text-[11px] font-semibold text-muted-foreground uppercase">
-                <th className="px-4 py-2">{tr("Plant", "装置")}</th>
-                <th className="px-3 py-2">{tr("Suite & License", "套件 / 许可")}</th>
+                <th className="px-4 py-2">{tr("Scene", "机理场景")}</th>
+                <th className="px-3 py-2">{tr("Split & License", "用途 / 许可")}</th>
                 <th className="px-3 py-2">{tr("Domain", "工业领域")}</th>
                 <th className="px-3 py-2 text-right">nx</th>
                 <th className="px-3 py-2 text-right">CV×MV</th>
@@ -244,11 +237,6 @@ export function CatalogAuditView({
                     <td className="px-4 py-2.5">
                       <div className="flex items-center gap-2">
                         <span className="num font-semibold text-foreground">{p.alias}</span>
-                        {p.heldout && (
-                          <span className="rounded-[2px] border border-foreground/20 bg-muted px-1 py-px text-[10px] font-semibold text-foreground">
-                            HELDOUT
-                          </span>
-                        )}
                         {p.is_dae && (
                           <span className="rounded-[2px] bg-[#e9f2fc] px-1 py-px text-[10px] font-semibold text-[#2a78d6]">
                             DAE
@@ -263,8 +251,18 @@ export function CatalogAuditView({
                       <div className="text-[12px] text-muted-foreground">{lang === "zh" ? p.title_zh : p.title}</div>
                     </td>
                     <td className="px-3 py-2.5 text-[12px]">
-                      <div className="font-medium text-foreground">{p.suite}</div>
-                      <div className="num text-[11px] text-muted-foreground">{p.license}</div>
+                      <div>
+                        <span
+                          className={`inline-block rounded-[2px] px-1.5 py-px text-[11px] font-semibold ${
+                            p.split === "train"
+                              ? "bg-accent text-foreground"
+                              : "border border-foreground/20 bg-muted text-foreground"
+                          }`}
+                        >
+                          {p.split === "train" ? tr("Train · Mech", "训练 · 机理") : tr("Evaluation", "评测")}
+                        </span>
+                      </div>
+                      <div className="num mt-0.5 text-[11px] text-muted-foreground">{p.license}</div>
                     </td>
                     <td className="px-3 py-2.5 text-[12px] text-muted-foreground">
                       {dom ? (lang === "zh" ? dom[1] : dom[0]) : p.domain}
@@ -310,12 +308,12 @@ export function CatalogAuditView({
         </div>
       </section>
 
-      {/* SECTION 3: 9 ANTI-GREENHOUSE PRIORS & 5 CURRICULUM MIXTURES */}
+      {/* SECTION 3: TRAINING GENERATED SCENES & MIXTURES */}
       <div className="grid gap-6 lg:grid-cols-12">
         <section className="rounded-[4px] border bg-card lg:col-span-7">
           <div className="border-b bg-surface px-4 py-3">
             <h2 className="text-[14px] font-semibold">
-              {tr("9 Anti-Greenhouse Process Prior Families", "9 大反温室随机训练场景先验")}
+              {tr(`Training · ${catalog.counts.train_gen} Generated Scenes`, `训练 · ${catalog.counts.train_gen} 类生成场景`)}
             </h2>
             <p className="text-[12px] text-muted-foreground">
               {tr(
@@ -364,7 +362,7 @@ export function CatalogAuditView({
         <section className="rounded-[4px] border bg-card lg:col-span-5">
           <div className="border-b bg-surface px-4 py-3">
             <h2 className="text-[14px] font-semibold">
-              {tr("5 Curriculum Mixtures", "5 套多场景课程配比（MIXTURES）")}
+              {tr(`Training · ${catalog.counts.mixtures} Scene Mixtures`, `训练 · ${catalog.counts.mixtures} 套生成场景配比（MIXTURES）`)}
             </h2>
             <p className="text-[12px] text-muted-foreground">
               {tr("Pass directly into ", "可直接传入 ")}

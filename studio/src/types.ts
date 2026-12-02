@@ -3,9 +3,14 @@ export type UnitsMode = "physical" | "normalized"
 export type WorkspaceTab = "control" | "arena" | "catalog"
 export type StageView = "schematic" | "topology" | "matrix" | "xray"
 
+export type SceneSplit = "train" | "eval"
+export type SceneKind = "mech" | "gen"
+
 export interface PlantCatalogItem {
   id: string
   alias: string
+  split: SceneSplit
+  scene_kind: "mech"
   suite: "core_suite" | "modern_suite" | "contrib_suite"
   domain: string
   title: string
@@ -29,6 +34,8 @@ export interface PlantCatalogItem {
 
 export interface PriorCatalogItem {
   id: string
+  split: "train"
+  scene_kind: "gen"
   title: string
   title_zh: string
   summary: string
@@ -84,10 +91,11 @@ export interface FaultCatalogItem {
 export interface CatalogPayload {
   schema: string
   counts: {
+    train: number
+    train_mech: number
+    train_gen: number
+    eval: number
     plants: number
-    core: number
-    modern: number
-    contrib: number
     priors: number
     mixtures: number
     suites: number
