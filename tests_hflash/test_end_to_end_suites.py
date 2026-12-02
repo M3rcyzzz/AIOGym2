@@ -62,8 +62,9 @@ def test_top_level_facade_exports_all_high_frequency_apis():
         assert name in hflash.__all__, f"hflash.{name} missing from hflash.__all__"
 
     assert isinstance(hflash.__version__, str) and len(hflash.__version__) >= 5
+    assert not hasattr(hflash, "SIMCPI")
     assert len(hflash.FAMILIES) == 9
-    assert len(hflash.MIXTURES) == 5
+    assert len(hflash.MIXTURES) == 6
     assert len(hflash.list_plants()) == 38
     assert len(hflash.list_suites()) == 10
 
