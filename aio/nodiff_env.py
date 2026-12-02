@@ -627,6 +627,8 @@ class NoDiffEnvFactory:
         mech_fams_per_batch: int = 2,
         unpaired_prob: float = 0.22,
         faults_prob: float = 0.10,
+        stock_p: Optional[float] = None,
+        iz_p: Optional[float] = None,
         stay_min: int = 2,
         stay_max: int = 4,
         teacher_mode: Optional[str] = "public_mpc",
@@ -649,6 +651,8 @@ class NoDiffEnvFactory:
         self.mech_fams_per_batch = max(1, min(len(ALLOWED_MECH_DEV), int(mech_fams_per_batch)))
         self.unpaired_prob = float(max(0.0, min(1.0, unpaired_prob)))
         self.faults_prob = float(max(0.0, min(1.0, faults_prob)))
+        self.stock_p = None if stock_p is None else float(max(0.0, min(1.0, stock_p)))
+        self.iz_p = None if iz_p is None else float(max(0.0, min(1.0, iz_p)))
         self.stay_min = max(1, int(stay_min))
         self.stay_max = max(self.stay_min, int(stay_max))
         self.teacher_mode = teacher_mode
@@ -678,6 +682,8 @@ class NoDiffEnvFactory:
             mech_fams_per_batch=self.mech_fams_per_batch,
             unpaired_prob=self.unpaired_prob,
             faults_prob=self.faults_prob,
+            stock_p=self.stock_p,
+            iz_p=self.iz_p,
             stay_min=self.stay_min,
             stay_max=self.stay_max,
             teacher_mode=self.teacher_mode,
@@ -761,6 +767,8 @@ class NoDiffEnvFactory:
                     dtype=torch.float32,
                     permute_slots=True,
                     faults=float(cfg["faults_prob"]),
+                    stock_p=cfg.get("stock_p"),
+                    iz_p=cfg.get("iz_p"),
                 )
             elif mix_name in FAMILY_IDS:
                 batch = hflash.build(
@@ -772,6 +780,8 @@ class NoDiffEnvFactory:
                     dtype=torch.float32,
                     permute_slots=True,
                     faults=float(cfg["faults_prob"]),
+                    stock_p=cfg.get("stock_p"),
+                    iz_p=cfg.get("iz_p"),
                 )
             else:
                 batch = hflash.build(
