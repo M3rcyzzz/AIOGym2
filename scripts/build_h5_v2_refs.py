@@ -62,7 +62,9 @@ def main() -> int:
     ap.add_argument("--n-windows", type=int, default=1)
     ap.add_argument("--suites", type=str, default="all", help="Comma-separated suite names or 'all'")
     ap.add_argument("--ckpts", nargs="*", default=[], help="label=path pairs to evaluate")
-    ap.add_argument("--oracle-every", type=int, default=4, help="OracleNMPC replan cadence")
+    ap.add_argument("--oracle-every", type=int, default=6, help="OracleNMPC replan cadence on linear suites")
+    ap.add_argument("--mech-oracle-every", type=int, default=24, help="OracleNMPC replan cadence on mechanistic ODE suites")
+    ap.add_argument("--summary-name", type=str, default="h5_v2_summary.json", help="Output summary JSON filename")
     ap.add_argument("--force-refs", action="store_true", help="Recompute frozen refs even if file exists")
     args = ap.parse_args()
 
@@ -79,7 +81,7 @@ def main() -> int:
         lbl, pth = item.split("=", 1)
         ckpt_pairs.append((lbl.strip(), pth.strip()))
 
-    summary_path = out_dir / "h5_v2_summary.json"
+    summary_path = out_dir / args.summary_name
     summary: dict[str, Any] = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.exists() else {}
 
     for sname, n_units, ref_name, dev in SUITES:
@@ -87,7 +89,9 @@ def main() -> int:
             continue
         t0 = time.time()
         spec = get_suite(sname)
+        is_mech = bool(spec.families)
         run_dev = dev if (dev == "cuda" and torch.cuda.is_available()) else "cpu"
+        print(f"[{sname}] Starting (n={n_units}, steps={args.steps}, dev={run_dev}, mech={is_mech})...", flush=True)
         batches = build_suite_batches(sname, n_units=n_units, n_windows=args.n_windows, device=run_dev)
         plant_names = batches[0].meta.get("plant_names") if isinstance(batches[0].meta, dict) else None
         if plant_names:
@@ -102,11 +106,17 @@ def main() -> int:
             pack_path = packs_dir / f"{ref_name}_n{n_units}_w{args.n_windows}.npz"
             if not pack_path.exists() or args.force_refs:
                 freeze_pack(ref_batches, pack_path, suite_name=ref_name)
+            if is_mech:
+                o_cfg = dict(horizon=14, iters=3, every=args.mech_oracle_every)
+                e_cfg = dict(horizon=40, relinearize_every=15)
+            else:
+                o_cfg = dict(horizon=24, iters=3, every=args.oracle_every)
+                e_cfg = dict(horizon=48, relinearize_every=10)
             refs = compute_frozen_oracle_anchor(
                 ref_batches,
                 steps=args.steps,
-                oracle_cfg=dict(horizon=32, iters=3, every=args.oracle_every),
-                exact_cfg=dict(horizon=60),
+                oracle_cfg=o_cfg,
+                exact_cfg=e_cfg,
                 include_hold=True,
                 include_robust_envelope=True,
                 include_public_envelope=True,
