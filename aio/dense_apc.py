@@ -930,7 +930,7 @@ def extract_privileged_snapshot(
     P = batch.params(seg, k)
     t = batch.task(seg, k)
     n, ncv, nmv = batch.n, batch.ncv, batch.nmv
-    is_mech = batch.is_mech().to(device=device)
+    is_mech = ((c["mech"] > 0) if "mech" in c else torch.zeros(n, dtype=torch.bool, device=device)).to(device=device)
 
     rowm = (c["rowm"] * (1.0 - c["dvr"]) if batch.blind else c["rowm"]).float().to(device)
     trk = c["trk"].float().to(device)

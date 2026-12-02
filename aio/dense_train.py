@@ -297,6 +297,7 @@ def collect_blackbox_rollout(
     mean_loss = raw_loss_sum / float(steps)
     h5_est = (100.0 * (hold_scale - mean_loss) / hold_scale.clamp_min(1.0)).clamp(-100.0, 110.0)
 
+    is_mech_b = (batch.c["mech"] > 0) if "mech" in batch.c else torch.zeros(B, dtype=torch.bool, device=device)
     # Offload episode bundle cleanly to CPU RAM (keeps GPU VRAM < 6 GB even with replay buffer!)
     return {
         "B": B,
@@ -305,7 +306,7 @@ def collect_blackbox_rollout(
         "nmv": nmv,
         "is_mech": bool(ready.is_mech),
         "told_mask": told_mask.cpu(),
-        "has_linear": (~batch.is_mech()).float().cpu(),
+        "has_linear": (~is_mech_b).float().cpu(),
         "has_teacher": has_teacher.cpu(),
         "cv_obs": cv_obs_seq.cpu(),
         "mv_obs": mv_obs_seq.cpu(),
