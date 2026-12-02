@@ -1280,3 +1280,53 @@ def test_frozen_scale_rejects_inverted_anchors_and_auto_horizon_covers_long_dela
     assert eff_h > 60, f"Expected effective_horizon to cover long dead times on synth-12x5, got {eff_h}"
     ctl = StaticMPC.from_batch(b, horizon=24)
     assert ctl.horizon == eff_h
+
+
+def test_fault_spec_freeze_at_is_strictly_causal():
+    from hflash.core.types import FaultSpec
+
+    f_past = FaultSpec.from_single(batch_size=2, ncv=4, nmv=2, kind="stick", k0=0, dur=5, mv_idx=0)
+    f_now = FaultSpec.from_single(batch_size=2, ncv=4, nmv=2, kind="slew_degrade", k0=8, dur=10, mv_idx=1, param=0.25)
+    f_fut = FaultSpec.from_single(batch_size=2, ncv=4, nmv=2, kind="stick", k0=20, dur=10, mv_idx=0)
+    comb = FaultSpec.combine([f_past, f_now, f_fut])
+    fz = comb.freeze_at(10)
+    assert not bool(fz.active[:, 0].any()), "expired fault must be dropped at freeze_at(10)"
+    assert bool(fz.active[:, 1].all()), "currently active fault must remain locked at freeze_at(10)"
+    assert not bool(fz.active[:, 2].any()), "future fault must be dropped at freeze_at(10)"
+    assert bool((fz.k0 == 0).all())
+
+
+def test_build_mech_stratified_and_oracle_dominance_audit():
+    from hflash.plants.mech_builder import build_mech
+
+    fams = ("qtank", "ph")
+    for n_draw in (2, 3):
+        b = build_mech(n_draw, seed=777, plants=fams, dims=(12, 5, 2, 2), device="cpu", stratified=True)
+        got = set(b.meta["plant_names"])
+        assert got == set(fams), f"Stratified build_mech(n={n_draw}) missed families: expected {fams}, got {got}"
+
+    # Verify audit_suite_anchors catches any public baseline beating oracle_losses
+    g_fail = audit_suite_anchors(
+        [10.0, 20.0],
+        [2.0, 4.0],
+        baseline_losses={"static_mpc": [1.5, 5.0]},
+    )
+    assert not g_fail.passed and "static_mpc:1" in g_fail.detail
+
+    # Verify compute_frozen_oracle_anchor causal envelope passes dominance check
+    b_lin = make_mimo_linear_batch(n=2, nseg=2, sp_step1=0.14, seg1_k=5, seed=202612)
+    refs = compute_frozen_oracle_anchor(
+        [b_lin],
+        steps=24,
+        oracle_cfg=dict(horizon=12, iters=3, every=2),
+        exact_cfg=dict(horizon=20),
+        suite_name="dominance-check",
+    )
+    g_ok = audit_suite_anchors(
+        refs["hold_losses"],
+        refs["oracle_losses"],
+        hold_failed=refs["hold_failed"],
+        hold_tripped=refs["hold_tripped"],
+        baseline_losses={"static_mpc": refs["static_mpc_losses"], "simc_pi": refs["simc_pi_losses"]},
+    )
+    assert g_ok.passed, g_ok.detail

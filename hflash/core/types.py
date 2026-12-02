@@ -196,6 +196,25 @@ class FaultSpec:
             flagged=torch.cat([s.flagged for s in specs], dim=1),
         )
 
+    def freeze_at(self, k: int) -> "FaultSpec":
+        """Freeze declarative faults causally at decision `k`.
+
+        Drops all future (`k0 > k`) and expired (`k >= k0 + dur`) faults, and locks currently active
+        fault slots indefinitely (`k0 = 0, dur = BIG`) so counterfactual lookahead never peeks at
+        future fault start or end times.
+        """
+        on = self.active & (k >= self.k0) & (k < self.k0 + self.dur)
+        return FaultSpec(
+            active=on,
+            kind=self.kind.clone(),
+            row_mask=self.row_mask.clone(),
+            mv_mask=self.mv_mask.clone(),
+            k0=torch.zeros_like(self.k0),
+            dur=torch.full_like(self.dur, BIG),
+            param=self.param.clone(),
+            flagged=self.flagged.clone(),
+        )
+
 
 @dataclass
 class SimState:
@@ -535,7 +554,7 @@ class ProcessBatch:
             dmax=self.dmax,
             seed=self.seed,
             mech_groups=mg_frozen,
-            faults=self.faults,
+            faults=self.faults.freeze_at(k) if self.faults is not None else None,
             row_perm=self.row_perm,
             mv_perm=self.mv_perm,
             blind=self.blind,

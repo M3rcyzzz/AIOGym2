@@ -1281,6 +1281,7 @@ def build_mech(
     valve_cfg: Optional[dict[str, float]] = None,
     canonical_order: bool = False,
     add_delay: bool = True,
+    stratified: bool = False,
 ) -> ProcessBatch:
     """Wrap any 1..38 registered mechanistic plant families into a standard `ProcessBatch`."""
     if n < 1:
@@ -1292,7 +1293,18 @@ def build_mech(
 
     r = Rng(seed, device="cpu", dtype=F)
     rc, rf, ri, rp = r.fork(), r.fork(), r.fork(), r.fork()
-    pid = torch.sort(rc.cat(n, weights or (1.0,) * len(plant_objs))).values
+    if stratified and weights is None:
+        rc.bind(n)
+        n_fams = len(plant_objs)
+        reps, rem = divmod(n, n_fams)
+        parts_pid = [torch.arange(n_fams, dtype=torch.long).repeat(reps)] if reps > 0 else []
+        if rem > 0:
+            r_rem = Rng(seed ^ 0x9E3779B9, device="cpu", dtype=F)
+            perm = torch.argsort(r_rem.u(n_fams))[:rem]
+            parts_pid.append(perm.to(torch.long))
+        pid = torch.sort(torch.cat(parts_pid)).values
+    else:
+        pid = torch.sort(rc.cat(n, weights or (1.0,) * len(plant_objs))).values
     tab_sizes = [int(q.table("fj").count.sum()) for q in plant_objs]
     bucket = torch.tensor([0 if s <= BUCKET else i + 1 for i, s in enumerate(tab_sizes)], dtype=torch.long)[pid]
 

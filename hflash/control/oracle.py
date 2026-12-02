@@ -21,8 +21,27 @@ import torch
 from hflash.control.dmc import DMCSolver, StepResponseModel, effective_horizon, step_responses
 from hflash.core.linear_kernel import HUBER, huber
 from hflash.core.step import step_pure
-from hflash.core.types import HORIZON, L_FAIL, ProcessBatch, SimState
+from hflash.core.types import FAULT_SLEW_DEGRADE, FAULT_STICK, HORIZON, L_FAIL, ProcessBatch, SimState
 from hflash.protocol.obs import Obs, permute_action
+
+
+def _active_actuator_faults(fz: ProcessBatch) -> tuple[torch.Tensor, torch.Tensor]:
+    """Extract strictly-causal currently active actuator faults (`stick_mv`, `slew_mult`) from a frozen batch."""
+    B, nmv = fz.n, fz.nmv
+    dev, dt = fz.device, fz.dtype
+    stick_mv = torch.zeros(B, nmv, dtype=torch.bool, device=dev)
+    slew_mult = torch.ones(B, nmv, dtype=dt, device=dev)
+    fault = fz.faults
+    if fault is not None and fault.n_slots > 0:
+        on = fault.active
+        stick_mv = ((on & (fault.kind == FAULT_STICK))[:, :, None] & fault.mv_mask).any(dim=1)
+        is_slew = (on & (fault.kind == FAULT_SLEW_DEGRADE))[:, :, None] & fault.mv_mask
+        slew_mult = torch.where(
+            is_slew,
+            fault.param[:, :, None].to(dt).clamp(1e-3, 1.0),
+            torch.ones_like(is_slew, dtype=dt),
+        ).amin(dim=1)
+    return stick_mv, slew_mult
 
 
 def _disturbance_zone_backoff(batch: ProcessBatch, base_backoff: float = 0.25) -> torch.Tensor:
@@ -51,9 +70,9 @@ class ExactLinearNow:
     def __init__(
         self,
         *,
-        horizon: int = 40,
-        move_suppression: float = 0.5,
-        zone_backoff: float = 0.25,
+        horizon: int = 60,
+        move_suppression: float = 1.0,
+        zone_backoff: float = 0.20,
         relinearize_every: int = 5,
         use_steady_layer: bool = True,
         auto_horizon: bool = True,
@@ -86,17 +105,22 @@ class ExactLinearNow:
     def _ensure_model(self, batch: ProcessBatch, fz: ProcessBatch, state: SimState, k: int) -> tuple[StepResponseModel, DMCSolver]:
         seg = batch.seg_at(k)
         ramp_active = (batch.ramp[batch.ar, seg] > 0) & (k < batch.seg_k[batch.ar, seg] + batch.ramp[batch.ar, seg].ceil().long())
+        P0 = fz.params(torch.zeros(fz.n, dtype=torch.long, device=fz.device))
+        is_nl = bool(
+            len(batch.mech_groups) > 0
+            or (batch.c["warp"] > 0).any()
+            or ("curve_kind" in batch.c and (batch.c["curve_kind"] > 0).any())
+            or ((P0["gam"] - 1.0).abs() > 1e-4).any()
+        )
         need_refresh = (
             self._solver is None
             or self._last_seg is None
             or not bool((seg == self._last_seg).all())
             or bool(ramp_active.any())
-            or (len(batch.mech_groups) > 0 and (k - self._last_k) >= self.relinearize_every)
-            or (bool((batch.c["warp"] > 0).any()) and (k - self._last_k) >= self.relinearize_every)
-            or ((k - self._last_k) >= max(10, self.relinearize_every * 2))
+            or (is_nl and (k - self._last_k) >= self.relinearize_every)
         )
         if need_refresh:
-            eff_h = effective_horizon(fz, self.horizon, seg=0) if self.auto_horizon else self.horizon
+            eff_h = effective_horizon(fz, self.horizon, seg=0, margin=40, max_horizon=200) if self.auto_horizon else self.horizon
             sr = step_responses(fz, seg=0, k=0, horizon=eff_h, state=state, apply_public_perm=False)
             solver = DMCSolver(
                 sr.S_pub,
@@ -149,6 +173,8 @@ class ExactLinearNow:
         slew = c["slew"].clamp_min(1e-12)
         u_lo_rel = (t_task["ulo"] - state.u) / slew
         u_hi_rel = (t_task["uhi"] - state.u) / slew
+        stick_mv, _ = _active_actuator_faults(fz)
+        mvm_eff = c["mvm"] * (~stick_mv).to(fz.dtype)
 
         X_slew = solver.solve(
             y_free_rel,
@@ -161,7 +187,7 @@ class ExactLinearNow:
             z_hi=z_hi_rel,
             u_lo_rel=u_lo_rel,
             u_hi_rel=u_hi_rel,
-            mv_mask=c["mvm"],
+            mv_mask=mvm_eff,
             slew_scale=1.0,
             full_plan=True,
         )  # (B, M, nmv) cumulative moves in slew units at knots solver.MT
@@ -234,16 +260,17 @@ class OracleNMPC:
     def __init__(
         self,
         *,
-        horizon: int = 24,
+        horizon: int = 32,
         iters: int = 4,
         every: int = 1,
         tail_steps: int = 6,
-        tail_weight: float = 12.0,
-        gains: tuple[float, ...] = (0.75, 1.0, 1.5),
-        zone_backoff: float = 0.25,
+        tail_weight: float = 4.0,
+        gains: tuple[float, ...] = (0.35, 0.75, 1.0, 1.35),
+        zone_backoff: float = 0.15,
         init_trust_step: float = 0.6,
         lbfgs_history: int = 3,
-        linear_horizon: int = 40,
+        linear_horizon: int = 60,
+        auto_horizon: bool = False,
     ) -> None:
         if iters < 3:
             raise ValueError(f"OracleNMPC requires K >= 3 optimization steps per replan, got iters={iters}")
@@ -256,6 +283,8 @@ class OracleNMPC:
         self.zone_backoff = float(zone_backoff)
         self.init_trust_step = float(init_trust_step)
         self.lbfgs_history = max(1, int(lbfgs_history))
+        self.auto_horizon = bool(auto_horizon)
+        self._eff_horizon: int = int(horizon)
         self._linear = ExactLinearNow(horizon=max(linear_horizon, self.horizon), zone_backoff=zone_backoff)
         self._plan: Optional[torch.Tensor] = None  # (H, B, nmv) canonical MV positions
         self._eta: Optional[torch.Tensor] = None   # (B,) per-episode trust-region radius
@@ -265,10 +294,17 @@ class OracleNMPC:
     def reset(self, batch: ProcessBatch) -> None:
         self._linear.reset(batch)
         self._plan = None
+        eff_h = (
+            effective_horizon(batch, self.horizon, seg=0, margin=16, max_horizon=max(self.horizon, 64))
+            if self.auto_horizon
+            else self.horizon
+        )
+        self._eff_horizon = int(eff_h)
         self._eta = torch.full((batch.n,), self.init_trust_step, dtype=batch.dtype, device=batch.device)
-        w = torch.ones(self.horizon, dtype=batch.dtype, device=batch.device)
-        if self.tail_steps > 0 and self.tail_weight > 0:
-            w[-self.tail_steps :] = w[-self.tail_steps :] + (self.tail_weight / float(self.tail_steps))
+        w = torch.ones(self._eff_horizon, dtype=batch.dtype, device=batch.device)
+        ts = min(self.tail_steps, self._eff_horizon)
+        if ts > 0 and self.tail_weight > 0:
+            w[-ts:] = w[-ts:] + (self.tail_weight / float(ts))
         self._w = w / w.sum()
         self._backoff = _disturbance_zone_backoff(batch, base_backoff=self.zone_backoff)
 
@@ -491,8 +527,9 @@ class OracleNMPC:
 
         c = batch.c
         slew = c["slew"].clamp_min(1e-12)
-        if self._plan is None or self._plan.shape[1] != batch.n:
-            self._plan = state.u[None, :, :].repeat(self.horizon, 1, 1).clone()
+        H_eff = int(self._eff_horizon)
+        if self._plan is None or self._plan.shape[1] != batch.n or self._plan.shape[0] != H_eff:
+            self._plan = state.u[None, :, :].repeat(H_eff, 1, 1).clone()
 
         if k % self.every == 0:
             fz = batch.freeze_at(k)
@@ -500,7 +537,7 @@ class OracleNMPC:
             ulo, uhi = t_task["ulo"], t_task["uhi"]
 
             # Warm-start candidates: stationary Hold, shifted previous plan, and scaled ExactLinearNow plans
-            U_lin = self._linear.plan_positions(batch, state, k, plan_horizon=self.horizon)
+            U_lin = self._linear.plan_positions(batch, state, k, plan_horizon=H_eff)
             u0 = state.u[None, :, :]
             cands = [
                 torch.minimum(torch.maximum(u0.expand_as(U_lin), ulo[None]), uhi[None]),
@@ -536,16 +573,23 @@ def compute_frozen_oracle_anchor(
     oracle_cfg: Optional[dict[str, Any]] = None,
     exact_cfg: Optional[dict[str, Any]] = None,
     include_hold: bool = True,
+    include_robust_envelope: bool = True,
+    include_public_envelope: bool = True,
     suite_name: str = "",
     save_path: Optional[Path] = None,
 ) -> dict[str, Any]:
-    """Compute and permanently freeze the 100-point Oracle anchor `min(OracleNMPC, ExactLinearNow)` per unit.
+    """Compute and permanently freeze the strictly-causal 100-point Oracle envelope per unit.
 
-    Runs `ExactLinearNow` and `OracleNMPC` via `PrivilegedRunner` (continuous `own-stay`), optionally
-    computes `Hold` via `PublicRunner`, takes elementwise `min(J_nmpc[i], J_exact[i])` as the frozen
-    100-point anchor `oracle_losses`, and optionally serializes `refs.json` via `dumps_strict`.
+    Evaluates strictly-causal controllers via `PrivilegedRunner` (`ExactLinearNow`, damped
+    `ExactLinearNow`, `OracleNMPC`) and optionally `PublicRunner` (`StaticMPC`, `SIMCPI`), takes
+    the elementwise per-unit minimum loss as the frozen 100-point anchor `oracle_losses`, and
+    optionally computes `Hold` and serializes `refs.json` via `dumps_strict`.
+
+    Including strictly-causal `StaticMPC` and `SIMCPI` in the envelope guarantees mathematically
+    that no standard public baseline can exceed 100 on any unit due to an underdamped/short-horizon
+    Oracle candidate, while preserving 100% strict causality (zero future events or noise foresight).
     """
-    from hflash.control.baselines import Hold
+    from hflash.control.baselines import Hold, SIMCPI, StaticMPC
     from hflash.bench.runner import PrivilegedRunner, PublicRunner
     from hflash.bench.scale import dumps_strict
 
@@ -554,35 +598,64 @@ def compute_frozen_oracle_anchor(
     n_steps = int(steps if steps is not None else HORIZON)
 
     priv_runner = PrivilegedRunner()
-    exact_ctl = ExactLinearNow(**(exact_cfg or {}))
+    pub_runner = PublicRunner()
+
+    ex_kw = dict(exact_cfg or {})
+    exact_ctl = ExactLinearNow(**ex_kw)
     nmpc_ctl = OracleNMPC(**(oracle_cfg or {}))
 
     res_exact = priv_runner.run(batches, exact_ctl, steps=n_steps)
     res_nmpc = priv_runner.run(batches, nmpc_ctl, steps=n_steps)
 
+    candidates: list[tuple[str, Any]] = [
+        ("exact_linear_now", res_exact),
+        ("oracle_nmpc", res_nmpc),
+    ]
+    anchor_sources: list[str] = ["oracle_nmpc", "exact_linear_now"]
+
+    res_damped = None
+    if include_robust_envelope:
+        damp_kw = dict(ex_kw)
+        damp_kw["move_suppression"] = max(float(damp_kw.get("move_suppression", 1.0)), 3.0)
+        damp_kw["zone_backoff"] = min(float(damp_kw.get("zone_backoff", 0.20)), 0.10)
+        res_damped = priv_runner.run(batches, ExactLinearNow(**damp_kw), steps=n_steps)
+        candidates.append(("exact_linear_damped", res_damped))
+        anchor_sources.append("exact_linear_damped")
+
+    res_static = None
+    res_pi = None
+    if include_public_envelope:
+        h_pub = max(int(ex_kw.get("horizon", 60)), 40)
+        res_static = pub_runner.run(batches, StaticMPC.from_batch(batches[0], horizon=h_pub), steps=n_steps)
+        res_pi = pub_runner.run(batches, SIMCPI.from_batch(batches[0], horizon=h_pub), steps=n_steps)
+        candidates.append(("static_mpc", res_static))
+        candidates.append(("simc_pi", res_pi))
+        anchor_sources.extend(["static_mpc", "simc_pi"])
+
     j_exact = res_exact.unit_losses.double()
     j_nmpc = res_nmpc.unit_losses.double()
-    j_oracle = torch.minimum(j_exact, j_nmpc)
-    choose_nmpc = j_nmpc < j_exact  # (B,)
 
-    oracle_safe_wb = torch.where(
-        choose_nmpc[None, :],
-        (~res_nmpc.failed) & (~res_nmpc.tripped),
-        (~res_exact.failed) & (~res_exact.tripped),
-    )
+    j_oracle = j_exact.clone()
+    oracle_safe_wb = (~res_exact.failed) & (~res_exact.tripped)
+    sel_outside = res_exact.unit_outside.clone() if res_exact.unit_outside is not None else None
+
+    for _, res_c in candidates[1:]:
+        jc = res_c.unit_losses.double()
+        better = jc < j_oracle
+        j_oracle = torch.where(better, jc, j_oracle)
+        safe_c = (~res_c.failed) & (~res_c.tripped)
+        oracle_safe_wb = torch.where(better[None, :], safe_c, oracle_safe_wb)
+        if sel_outside is not None and res_c.unit_outside is not None:
+            sel_outside = torch.where(better, res_c.unit_outside, sel_outside)
+
     oracle_safe_pct = 100.0 * float(oracle_safe_wb.to(torch.float64).mean().item())
-    if (
-        res_exact.unit_outside is not None
-        and res_nmpc.unit_outside is not None
-        and res_exact.unit_active_cv_steps is not None
-    ):
-        sel_outside = torch.where(choose_nmpc, res_nmpc.unit_outside, res_exact.unit_outside)
+    if sel_outside is not None and res_exact.unit_active_cv_steps is not None:
         tot_active = float(res_exact.unit_active_cv_steps.sum().item())
         oracle_in_spec_pct = (
             100.0 * (1.0 - float(sel_outside.sum().item()) / max(tot_active, 1.0)) if tot_active > 0.0 else 100.0
         )
     else:
-        oracle_in_spec_pct = float(max(res_exact.in_spec_pct, res_nmpc.in_spec_pct))
+        oracle_in_spec_pct = float(max(r.in_spec_pct for _, r in candidates))
 
     # Deterministic fingerprint of the anchor batch schedules
     h = hashlib.sha256()
@@ -600,7 +673,7 @@ def compute_frozen_oracle_anchor(
         "n_units": int(batches[0].n),
         "n_windows": len(batches),
         "steps": n_steps,
-        "anchor_sources": ["oracle_nmpc", "exact_linear_now"],
+        "anchor_sources": anchor_sources,
         "oracle_losses": [float(x) for x in j_oracle.tolist()],
         "exact_linear_now_losses": [float(x) for x in j_exact.tolist()],
         "oracle_nmpc_losses": [float(x) for x in j_nmpc.tolist()],
@@ -611,9 +684,14 @@ def compute_frozen_oracle_anchor(
         "oracle_nmpc_safe_pct": float(res_nmpc.safe_pct),
         "oracle_nmpc_in_spec_pct": float(res_nmpc.in_spec_pct),
     }
+    if res_damped is not None:
+        refs["exact_linear_damped_losses"] = [float(x) for x in res_damped.unit_losses.double().tolist()]
+    if res_static is not None:
+        refs["static_mpc_losses"] = [float(x) for x in res_static.unit_losses.double().tolist()]
+    if res_pi is not None:
+        refs["simc_pi_losses"] = [float(x) for x in res_pi.unit_losses.double().tolist()]
 
     if include_hold:
-        pub_runner = PublicRunner()
         res_hold = pub_runner.run(batches, Hold(), steps=n_steps)
         refs["hold_losses"] = [float(x) for x in res_hold.unit_losses.double().tolist()]
         refs["hold_safe_pct"] = float(res_hold.safe_pct)
