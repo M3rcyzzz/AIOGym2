@@ -1,5 +1,5 @@
 {
- "as_of": "2026-12-02T11:10:00+08:00",
+ "as_of": "2026-12-02T12:25:00+08:00",
  "status": {
   "pill": "Stage 15B closed (r50 public peak 45.0, r60 44.3 with 24×10 36.4 & blind −0.6) · Stage 16 live targeting 60-pt integrating-level gap",
   "pill_zh": "第十五阶段 B 收官（r50 峰值 45.0 已发版，r60 达 44.3 且 24×10 创 36.4、盲控 −0.6）· 第十六阶段已开训专攻积分液位 60 分鸿沟"
@@ -21,6 +21,12 @@
   "next": "第十六阶段（muloco-nd16-b）已在本地 RTX 4090 从第 50 轮峰值无缝开跑（faults=0.20、lr=1.8e-5、Hub outer_lr=0.40，沿用 PR #68 防漂移护栏）。首轮全 8 赛道 H5 验收将在第十六阶段第 10 轮（约 13:45）执行，剑指标准 12×5 破 45+、故障破 35+、盲控稳定转正、7 主赛道冲上 48–52+。"
  },
  "timeline": [
+  {
+   "date": "2026-12-02 12:20",
+   "tone": "good",
+   "text": "Added zero-shot frontier LLM baselines on AIOGym-Bench H5 (Claude Opus 5.5 mid/fast & Claude Haiku 5.5 high via a strict zero-leakage public-obs JSON harness, 20-step history, zero PID/MPC code): on full mech-industrial (6/6, 100% safe), Opus hits 60.7 (GasLib 102.5, TEP 50.1) and Haiku 53.2 vs. Model 15B r50 (59.5), PID (65.8), and Static-model MPC (32.6). On full mech-heldout (14/14), Haiku drops to 16.2 (71.4% safe vs. Model 64.6 / 92.9% safe), and on paired hard synthetic, fault, and blind-pairing tracks both LLMs struggle while costing $0.22–$8.90/episode at 1.7–7.2 s/step vs. the Model's ~1 ms/step at zero API cost.",
+   "text_zh": "补齐前沿大模型 AIOGym-Bench H5 零样本对照（严格零泄漏公开无量纲接口 + 20 步历史 + 约束 JSON 直接出阀位，无 PID/MPC 代码）：在官方全 6 台大型工业机理（mech-industrial，全员零跳停）上，Claude Opus 5.5（中档快推）拿到 60.7 分（GasLib 102.5、TEP 50.1）、Haiku 5.5（高档）拿到 53.2 分，逼近模型 15B r50（59.5）并大幅甩开静态模型MPC（32.6）。但在全 14 台留出机理上 Haiku 跌至 16.2（71.4% 安全 vs 模型 64.6 / 92.9% 安全），且在长滞后合成、并发故障与盲控赛道均明显吃力，同时单步耗时 1.7–7.2 秒、单回合 API 成本 $0.22–$8.90（模型为毫秒级、零 API 费用）。"
+  },
   {
    "date": "2026-12-02 11:08",
    "tone": "good",
@@ -1128,6 +1134,235 @@
      "v": [
       "100.0",
       "100.0"
+     ]
+    }
+   ]
+  },
+  {
+   "chart": true,
+   "title": "Zero-shot frontier LLMs vs. Model on official mech-industrial (all 6/6 plants, 0–100 H5 scale)",
+   "title_zh": "前沿大模型零样本对比：官方 mech-industrial 全 6 台大型工业机理（0–100 分制）",
+   "note": "Exact same 6 frozen plants (360 steps, 100% zero-trip safety for all five controllers); Claude uses a strict zero-leakage normalized public-obs harness (20-step history, structured JSON MV output, zero PID/MPC code): Opus ~1.7 s/step ($53.60), Haiku ~5.6 s/step ($1.48), Model ~1 ms/step ($0).",
+   "note_zh": "完全相同的 6 台冻结工业装置（360 步，五款控制器全部 100% 零跳停）；Claude 通过严格零泄漏公开无量纲接口与约束 JSON 直接输出阀位增量（20 步历史、无 PID/MPC 代码）：Opus 约 1.7 秒/步（$53.60）、Haiku 约 5.6 秒/步（$1.48）、模型约 1 毫秒/步（零 API 费）。",
+   "cols": [
+    [
+     "mech-industrial (6/6)",
+     "大型工业机理总分（6/6）"
+    ],
+    [
+     "GasLib-24 pipeline",
+     "GasLib 燃气管网"
+    ],
+    [
+     "VAM (312-state)",
+     "VAM 醋酸乙烯"
+    ],
+    [
+     "TEP",
+     "TEP 田纳西–伊斯曼"
+    ],
+    [
+     "TEP-9 (9-MV)",
+     "TEP（9 阀门大版）"
+    ]
+   ],
+   "rows": [
+    {
+     "key": "net",
+     "name": "Model (Stage 15B r50, ~1 ms/step)",
+     "name_zh": "模型（15B 第 50 轮，毫秒级）",
+     "v": [
+      "59.5",
+      "101.7",
+      "81.8",
+      "41.7",
+      "8.2"
+     ]
+    },
+    {
+     "key": "opus",
+     "name": "Claude Opus 5.5 (mid, fast · ~1.7 s/step)",
+     "name_zh": "Claude Opus 5.5（中档快推，~1.7 秒/步）",
+     "v": [
+      "60.7",
+      "102.5",
+      "74.8",
+      "50.1",
+      "12.0"
+     ]
+    },
+    {
+     "key": "haiku",
+     "name": "Claude Haiku 5.5 (high · ~5.6 s/step)",
+     "name_zh": "Claude Haiku 5.5（高档，~5.6 秒/步）",
+     "v": [
+      "53.2",
+      "102.1",
+      "63.4",
+      "39.7",
+      "11.1"
+     ]
+    },
+    {
+     "key": "pi",
+     "name": "Self-tuning PID",
+     "name_zh": "自整定PID",
+     "v": [
+      "65.8",
+      "93.9",
+      "90.9",
+      "52.2",
+      "14.7"
+     ]
+    },
+    {
+     "key": "dmc",
+     "name": "Static-model MPC",
+     "name_zh": "静态模型MPC",
+     "v": [
+      "32.6",
+      "-99.9",
+      "96.6",
+      "43.6",
+      "15.4"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "Zero-shot Claude LLM audit across all 6 H5 tracks (strictly paired same-unit slices)",
+   "title_zh": "Claude 大模型全 6 赛道零样本评测（逐行严格同台配对）",
+   "rowhead": "Track (paired units)",
+   "rowhead_zh": "赛道（同台配对）",
+   "note": "Every row compares controllers on the exact same frozen units (360 steps, 20-step LLM history window; total API budget $184.08). Subset rows are NOT directly comparable to full-track Model 15B r50 scores (reference only: industrial 59.5, heldout 64.6, synth-12x5 35.5, shift 59.7, fault 22.4, blind −4.0).",
+   "note_zh": "每行数字均在完全相同的冻结装置上配对测得（360 步、大模型 20 步历史窗，总实验预算 $184.08）。子集行不与全量均分混比（模型 15B 第 50 轮全量仅作参考：工业 59.5、留出机理 64.6、标准 12×5 35.5、漂移 59.7、故障 22.4、盲控 −4.0）。",
+   "cols": [
+    [
+     "Opus 5.5",
+     "Opus 5.5"
+    ],
+    [
+     "Haiku 5.5",
+     "Haiku 5.5"
+    ],
+    [
+     "PID",
+     "自整定PID"
+    ],
+    [
+     "Static MPC",
+     "静态MPC"
+    ]
+   ],
+   "rows": [
+    {
+     "name": "mech-industrial (all 6/6, 100% safe)",
+     "name_zh": "大型工业机理（全 6 台，零跳停）",
+     "v": [
+      "60.7",
+      "53.2",
+      "65.8",
+      "32.6"
+     ]
+    },
+    {
+     "name": "mech-heldout (all 14/14 · Haiku 71.4% safe)",
+     "name_zh": "留出机理（全 14 台·Haiku 安全 71.4%）",
+     "v": [
+      "—",
+      "16.2",
+      "76.9",
+      "87.3"
+     ]
+    },
+    {
+     "name": "mech-heldout (4 plants: WO / BT / BSM1 / FCCU)",
+     "name_zh": "留出机理（4 厂同台：WO/苯甲苯/BSM1/FCCU）",
+     "v": [
+      "50.7",
+      "30.8",
+      "91.5",
+      "98.9"
+     ]
+    },
+    {
+     "name": "synth-12x5 (first 4 paired)",
+     "name_zh": "标准 12×5（前 4 台同台）",
+     "v": [
+      "-29.4",
+      "-27.7",
+      "0.6",
+      "50.4"
+     ]
+    },
+    {
+     "name": "synth-12x5 (first 16)",
+     "name_zh": "标准 12×5（前 16 台）",
+     "v": [
+      "—",
+      "2.7",
+      "62.8",
+      "100.4"
+     ]
+    },
+    {
+     "name": "shift-12x5 (first 2 paired)",
+     "name_zh": "永久漂移（前 2 台同台）",
+     "v": [
+      "14.3",
+      "41.0",
+      "85.6",
+      "49.4"
+     ]
+    },
+    {
+     "name": "shift-12x5 (first 8)",
+     "name_zh": "永久漂移（前 8 台）",
+     "v": [
+      "—",
+      "-21.4",
+      "74.2",
+      "46.6"
+     ]
+    },
+    {
+     "name": "fault-12x5 (first 2 paired)",
+     "name_zh": "并发故障（前 2 台同台）",
+     "v": [
+      "-24.8",
+      "-26.5",
+      "-25.2",
+      "47.2"
+     ]
+    },
+    {
+     "name": "fault-12x5 (first 8)",
+     "name_zh": "并发故障（前 8 台）",
+     "v": [
+      "—",
+      "-75.1",
+      "5.1",
+      "57.2"
+     ]
+    },
+    {
+     "name": "unpaired-12x5 (first 2 paired, blind)",
+     "name_zh": "盲控 12×5（前 2 台同台）",
+     "v": [
+      "-100.0",
+      "-100.0",
+      "—",
+      "4.3"
+     ]
+    },
+    {
+     "name": "unpaired-12x5 (first 8, blind)",
+     "name_zh": "盲控 12×5（前 8 台）",
+     "v": [
+      "—",
+      "-55.7",
+      "—",
+      "106.7"
      ]
     }
    ]
