@@ -270,7 +270,7 @@ class OracleNMPC:
         init_trust_step: float = 0.6,
         lbfgs_history: int = 3,
         linear_horizon: int = 60,
-        auto_horizon: bool = True,
+        auto_horizon: bool = False,
     ) -> None:
         if iters < 3:
             raise ValueError(f"OracleNMPC requires K >= 3 optimization steps per replan, got iters={iters}")
