@@ -44,7 +44,7 @@ All public baselines run strictly inside the hard-isolated `PublicRunner` (`rese
 | **0-Point Floor** | `Hold` | Zero MV moves | Zero info; strict public interface |
 | **Basic Industrial** | `SIMCPI` | One-shot commissioned Skogestad SIMC-PI with 1st-order filter, bad-quality/analyzer-hold anti-windup, RGA detuning, and public DV feedforward | Single `t=0` commissioning step response; never retuned; safely outputs zero when `unpaired=True` |
 | **Standard Industrial** | `StaticMPC` | Commissioning-model DMC with public offset-free disturbance observer and soft zone-constrained QP | 100% zero leakage. Paired with two pure public-obs baselines: `StepTestMPC` (GBN step test → FIR ID → DMC) and `AdaptiveMPC` (forgetting-factor RLS-DMC for drift) |
-| **100-Point Anchor** | `Oracle-Anchor` | Computed once per suite under `PrivilegedRunner` and permanently frozen: per-unit best of causal `OracleNMPC` and `ExactLinearNow` | Knows current exact equations & true state only—**never future events or noise**. Non-causal `ClairvoyantBound` is strictly offline diagnostic and forbidden from the 0–100 scale |
+| **100-Point Anchor** | `Oracle-Anchor` | Computed once per suite and permanently frozen: per-unit best across strictly causal `OracleNMPC`, tight/damped `ExactLinearNow`, `StaticMPC`, and `SIMCPI` (audited by `audit_suite_anchors` so no public baseline beats 100) | Knows current exact equations & true state only—**never future events, future faults, or noise**. Non-causal `ClairvoyantBound` is strictly offline diagnostic and forbidden from the 0–100 scale |
 
 ---
 

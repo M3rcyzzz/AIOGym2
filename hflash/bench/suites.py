@@ -265,6 +265,7 @@ def build_suite_batches(
             device=device,
             permute_slots=spec.permuted,
             include_contrib=(spec.license_tier == "contrib"),
+            stratified=True,
         )
         batches = [b0]
         cur = b0
@@ -282,6 +283,7 @@ def build_suite_batches(
                     device=device,
                     permute_slots=spec.permuted,
                     include_contrib=(spec.license_tier == "contrib"),
+                    stratified=True,
                 )
             batches.append(cur)
         if spec.unpaired:

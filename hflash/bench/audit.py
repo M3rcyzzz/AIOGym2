@@ -644,9 +644,12 @@ def audit_suite_anchors(
     *,
     hold_failed: Optional[Sequence[bool] | np.ndarray] = None,
     hold_tripped: Optional[Sequence[bool] | np.ndarray] = None,
+    baseline_losses: Optional[dict[str, Sequence[float] | np.ndarray]] = None,
+    dominance_tol: float = 1e-6,
 ) -> GateResult:
-    """Validate suite anchor hygiene: every unit satisfies `J_i^(0) - J_i^(100) >= tau_floor` and
-    `Hold` has zero physical failures and zero safety interlock trips."""
+    """Validate suite anchor hygiene: every unit satisfies `J_i^(0) - J_i^(100) >= tau_floor`,
+    `Hold` has zero physical failures and zero safety interlock trips, and (when `baseline_losses`
+    are provided) no public baseline beats the 100-point `oracle_losses` anchor on any unit."""
     h = np.asarray(hold_losses, dtype=np.float64).reshape(-1)
     o = np.asarray(oracle_losses, dtype=np.float64).reshape(-1)
     if h.size == 0 or h.size != o.size:
@@ -662,10 +665,29 @@ def audit_suite_anchors(
     n_hold_fail = int(np.sum(np.asarray(hold_failed, dtype=bool))) if hold_failed is not None else 0
     n_hold_trip = int(np.sum(np.asarray(hold_tripped, dtype=bool))) if hold_tripped is not None else 0
 
-    passed = (len(low_gap_idx) == 0) and (len(non_pos_idx) == 0) and (n_hold_fail == 0) and (n_hold_trip == 0)
+    dom_failures: list[str] = []
+    if baseline_losses:
+        for bname, bl in baseline_losses.items():
+            b_arr = np.asarray(bl, dtype=np.float64).reshape(-1)
+            if b_arr.size != o.size or not np.all(np.isfinite(b_arr)):
+                dom_failures.append(f"{bname}:invalid")
+                continue
+            beaten = np.nonzero(b_arr < o - float(dominance_tol))[0]
+            if beaten.size > 0:
+                dom_failures.append(f"{bname}:{int(beaten.size)}")
+
+    passed = (
+        (len(low_gap_idx) == 0)
+        and (len(non_pos_idx) == 0)
+        and (n_hold_fail == 0)
+        and (n_hold_trip == 0)
+        and (len(dom_failures) == 0)
+    )
     detail = (
         f"n={h.size}, tau_floor={tau_floor:.4f}, min_gap={float(gaps.min()):.4f}, "
         f"median_gap={float(np.median(gaps)):.4f}, below_floor={len(low_gap_idx)}, "
         f"hold_fail={n_hold_fail}, hold_trip={n_hold_trip}"
     )
+    if baseline_losses:
+        detail += f", oracle_beaten={','.join(dom_failures) if dom_failures else 'none'}"
     return GateResult(name="suite_anchors", passed=passed, detail=detail)
