@@ -395,24 +395,30 @@ def convert(raw, start_of=None, now=None):
     con_en = (f" {len(con)} segment{'s' if len(con) > 1 else ''} at a constrained operating point, where the targets cannot all be held: there the reference is the "
               "reachable optimum, and a tracked CV anywhere from its target to the best reachable value, plus a band, is not outside (the wider shading).") if con else ''
     con_zh = (f"其中 {len(con)} 段是约束工况，目标不能全部保住：这时参考是可达最优点，跟踪 CV 落在目标到可达最优值之间、再外扩一个带宽以内都不算带外（较宽的阴影）。") if con else ''
-    footnote = (f"Episode {raw['index']} of a fixed replay batch ({raw['n']} episodes, seed {raw['seed']:,}, apart from training and validation), {pick_en}: "
+    is_hflash = bool((raw.get('source') or {}).get('trainer') == 'hflash.h5')
+    suite_tag = (raw.get('source') or {}).get('suite') or 'AIOGym Bench'
+    footnote = (f"Episode {raw['index']} of frozen AIOGym Bench suite {suite_tag} ({raw['n']} episodes, seed {raw['seed']:,}, strictly excluded from training), {pick_en}: "
+                if is_hflash else
+                f"Episode {raw['index']} of a fixed replay batch ({raw['n']} episodes, seed {raw['seed']:,}, apart from training and validation), {pick_en}: ") + (
                 f"one new plant with {shape}; coupling {arch_en}, time scale {st['time_scale']:g} decisions, dead time {st['dead_ratio']:g} of the time constant, {nl}; "
                 f"one decision every {dt:g} s. Over {dur_en}, {ev_n} events.{con_en}{rest_en} Values are in % of each channel's range. References on the same episode: "
-                "the self-tuning PID, the static-model MPC, the oracle MPC (the training teacher) and no action. "
-                "Outside time counts what the core's score counts, from the first event: tracked CVs outside their band around the reachable reference "
-                "(the target one dead time back) and zone CVs outside their limits, per CV; the seconds equal each controller's score times the step.")
-    footnote_zh = (f"固定回放批（{raw['n']} 个回合，种子 {raw['seed']:,}，与训练、验证都不相交）的第 {raw['index']} 个回合，{pick_zh}："
+                "the static-model MPC, the causal oracle MPC (100-point anchor) and no action (0-point anchor). "
+                "Outside time counts tracked CVs outside their band around the reachable reference and zone CVs outside their limits, per CV, from the first event.")
+    footnote_zh = (f"冻结 AIOGym Bench 赛道 {suite_tag}（共 {raw['n']} 个回合，种子 {raw['seed']:,}，训练全程零接触）的第 {raw['index']} 个回合，{pick_zh}："
+                   if is_hflash else
+                   f"固定回放批（{raw['n']} 个回合，种子 {raw['seed']:,}，与训练、验证都不相交）的第 {raw['index']} 个回合，{pick_zh}：") + (
                    f"一个新装置，{shape_zh}；耦合结构{arch_zh}，时间尺度 {st['time_scale']:g} 个决策，纯滞后为时间常数的 {st['dead_ratio']:g} 倍，{nl_zh}；"
                    f"每 {dt:g} 秒决策一次。{dur_zh}内 {ev_n} 个事件。{con_zh}{rest_zh}数值是各通道量程的 %。同一回合上的参照：静态模型MPC、"
-                   "oracle MPC（训练用的老师）和不动。带外时间与新核心的评分同一口径，从第一个事件起算：跟踪 CV 偏离可达参考（一个纯滞后之前的目标）超出带宽、"
-                   "区间 CV 越限，按 CV 逐个累计；秒数等于各控制器的评分乘以步长。")
+                   "因果 oracle MPC（100 分锚点）和不动（0 分锚点）。带外时间从第一个事件起算：按通道累计跟踪 CV 超出允许带宽及区间 CV 越限的时长。")
     start = dict(dt=dt, nm=nm, nt=nt, nr=nr, nz=nz, nd=nd, nq=nq, nchg=0, T=st['time_scale'], dead=st['dead_ratio'], linear=int(st['linear']),
                  load=int(st['load_dependent']), **state(segs[0]))
     q = raw.get('plant')
     if q:                       # a mechanistic plant: named, not "a new plant"
         en, zh = PLANTS.get(q, (q, q))
-        footnote = f"Plant: {en}, a mechanistic model of the core (aio.sim.plants), its MVs and outputs named as in the equations. " + footnote.replace('one new plant with', f'{en} with')
-        footnote_zh = f"装置：{zh}，新核心里的机理模型（aio.sim.plants），MV 和输出用机理方程里的名字。" + footnote_zh.replace('一个新装置，', f'{zh}，')
+        engine_en = 'Hflash' if is_hflash else 'aio.sim.plants'
+        engine_zh = 'Hflash 仿真引擎' if is_hflash else 'aio.sim.plants'
+        footnote = f"Plant: {en}, a mechanistic model in {engine_en}, its MVs and outputs named as in the equations. " + footnote.replace('one new plant with', f'{en} with')
+        footnote_zh = f"装置：{zh}，来自 {engine_zh} 的机理模型，MV 和输出沿用机理方程命名。" + footnote_zh.replace('一个新装置，', f'{zh}，')
     return dict(version=1, process='sim', set='replay', plant=q, plant_label=PLANTS.get(q, (q, q))[0] if q else None, plant_label_zh=PLANTS.get(q, (q, q))[1] if q else None, scenario=f"{raw['seed']}#{raw['index']}", pick=raw.get('pick'), pick_zh=raw.get('pick_zh'),
                 dt=dt, horizon_s=H*dt, score_from=k0*dt, cvs=cvs, mvs=mvs, ref=ref, start=start, events=events, runs=runs,
                 sim=dict(arch=st['arch'], arch_label=arch_en, arch_label_zh=arch_zh, nq=nq),

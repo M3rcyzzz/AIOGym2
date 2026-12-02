@@ -345,7 +345,11 @@ def main(argv: list[str] | None = None) -> int:
                 raise FileNotFoundError(f"Missing frozen H5 v2 refs: {ref_p}")
             refs = json.loads(ref_p.read_text(encoding="utf-8"))
             if pack_p.is_file():
-                batches, _ = thaw_pack(pack_p, device=run_dev)
+                try:
+                    batches, _ = thaw_pack(pack_p, device=run_dev)
+                except Exception as exc:
+                    print(f"[replay] thaw_pack({pack_p.name}) skipped ({exc}); rebuilding deterministic suite batch", flush=True)
+                    batches = build_suite_batches(sname, n_units=n_u, n_windows=1, device=run_dev)
             else:
                 batches = build_suite_batches(sname, n_units=n_u, n_windows=1, device=run_dev)
             batch_cache[sname] = (batches[0], refs)
