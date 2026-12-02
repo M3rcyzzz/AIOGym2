@@ -264,6 +264,17 @@ def convert(raw, start_of=None, now=None):
             if back:
                 ev['target'] = [round(100*b[c['row']], 4) for c in cvs if c['tracked']]
             events.append(ev)
+        elif kind == 'grade':
+            nchg += 1
+            a, b = tgt(k-1), tgt(k)
+            moved = [c for c in cvs if c['tracked'] and abs(b[c['row']]-a[c['row']]) > 1e-9]
+            ev = dict(t=t, kind='process', params=dict(nchg=nchg), state=state(s),
+                      label='Grade transition & permanent process drift' + slow_en,
+                      label_zh='跨牌号切换与永久过程漂移' + slow_zh,
+                      short='Grade transition', short_zh='跨牌号漂移')
+            if moved:
+                ev['target'] = [round(100*b[c['row']], 4) for c in cvs if c['tracked']]
+            events.append(ev)
         elif kind != 'process':
             raise ValueError(f'event kind {kind!r} is not known to the page format')
     # ---- runs: the true values, the reachable reference, the core's outside flags
@@ -293,6 +304,12 @@ def convert(raw, start_of=None, now=None):
                    n=H+1, cols=cols, total_s=c['score']*dt, failed=bool(c['failed']), score=c['score'], cost=c['cost'],
                    track_s=sum(per[ch['name']] for ch in cvs if ch['tracked'])*dt, viol_s=sum(per[ch['name']] for ch in cvs if ch['zone'])*dt,
                    **{f"{ch['name']}_s": per[ch['name']]*dt for ch in cvs if ch['tracked']}, **{f"{ch['name']}_viol_s": per[ch['name']]*dt for ch in cvs if ch['zone']})
+        if c.get('h5_score') is not None:
+            run['h5_score'] = round(float(c['h5_score']), 1)
+        if c.get('in_spec_pct') is not None:
+            run['in_spec_pct'] = round(float(c['in_spec_pct']), 1)
+        if c.get('mean_loss') is not None:
+            run['mean_loss'] = round(float(c['mean_loss']), 4)
         if r_ != ref:
             run['ref'] = r_
         # the stretch a tracked CV may take without counting as outside, where it is wider than the band around the
@@ -320,6 +337,24 @@ def convert(raw, start_of=None, now=None):
                 run['label'], run['label_zh'] = f'AIO model · starting weights ({name}), not trained on the core yet', f'AIO 模型 · 起点权重（{name}），还没在新核心上训练'
                 run['note'], run['note_zh'] = 'The round starts from these weights; the trained checkpoint replaces them once it has one.', '本轮从这份权重出发，有了训练后的 checkpoint 就换掉。'
                 meta = dict(run=run_id, seed=seed, which='init', file=src.get('file'), x_pi=None)
+            elif src.get('trainer') == 'hflash.h5':
+                lbl_en = src.get('label') or 'current weights'
+                lbl_zh = src.get('label_zh') or '现行权重'
+                suite_tag = src.get('suite') or 'H5 v2'
+                run['label'] = f'AIO model ({lbl_en})'
+                run['label_zh'] = f'AIO 模型（{lbl_zh}）'
+                run['note'] = f"Current published weights evaluated zero-shot on frozen AIOGym-Bench H5 v2 ({suite_tag}); reads the plant directly from closed-loop history with no step test."
+                run['note_zh'] = f"当前公开发布权重在冻结 AIOGym-Bench H5 v2（{suite_tag}）上的零样本实测；不做阶跃测试，直接从闭环历史读懂装置并输出阀位。"
+                meta = dict(
+                    run=src.get('run') or 'h5-v2',
+                    seed=src.get('seed') or 'frozen',
+                    which=src.get('which') or Path(src.get('file') or 'model.pt').stem,
+                    file=src.get('file'),
+                    suite=suite_tag,
+                    bench_version='H5-v2',
+                    iter=src.get('iter'),
+                    samples=src.get('samples'),
+                )
             else:
                 assert len(parts) >= 3 and src.get('trainer') == 'aio.train', f"not an aio.train checkpoint ({src.get('file')}); pass --start-of for starting weights"
                 run_id, seed, which = parts[-3], parts[-2], parts[-1].removesuffix('.pt')

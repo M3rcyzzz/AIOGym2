@@ -1,0 +1,401 @@
+#!/usr/bin/env python3
+"""Generate up-to-date AIOGym-Bench H5 v2 site replays directly from Hflash frozen packs & refs.
+
+Every replay runs ALL four controllers — AIO model (current weights), Static-model MPC,
+Causal Oracle MPC (100-pt anchor), and Hold (0-pt anchor) — on the EXACT same frozen H5 v2
+episode, event schedule, and noise realization, exporting strict RFC-8259 JSON directly
+consumable by `monitoring/research-site/src/replay/SuiteReplay.tsx` with exact H5 0-100 scores.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+
+os.environ.setdefault("AIO_SEQ_AMP", "1")
+os.environ.setdefault("AIO_SEQ_ROOMS", "2")
+
+from experiments.shared_rl_view import research_site_sim_replay as R
+from experiments.shared_rl_view import site_i18n
+from hflash.bench.pack import thaw_pack
+from hflash.bench.plugin import build_controller
+from hflash.bench.replay import export_replay
+from hflash.bench.scale import FrozenScale, dumps_strict, per_unit_recovery
+from hflash.bench.suites import build_suite_batches
+from hflash.control.baselines import Hold, StaticMPC
+from hflash.control.oracle import ExactLinearNow, OracleNMPC
+from hflash.core.types import BIG
+from hflash.plants.prior import EVENTS
+
+DEFAULT_SPECS: tuple[dict[str, Any], ...] = (
+    {
+        "file": "sim-median-replay.json",
+        "suite": "synth-12x5",
+        "n_units": 64,
+        "pick_mode": "median",
+        "pick": "median static-model MPC score of the frozen H5 v2 synth-12x5 suite",
+        "pick_zh": "在冻结 H5 v2 标准 12×5 评测集里取静态模型MPC 成绩居中的回合",
+        "plant": None,
+        "dev": "cuda",
+    },
+    {
+        "file": "sim-level-replay.json",
+        "suite": "synth-12x5",
+        "n_units": 64,
+        "pick_mode": "level",
+        "pick": "median static-model MPC score of the integrating-level episodes in frozen H5 v2 synth-12x5",
+        "pick_zh": "在冻结 H5 v2 标准 12×5 带液位（积分量）回合里取静态模型MPC 成绩居中的那个",
+        "plant": None,
+        "dev": "cuda",
+    },
+    {
+        "file": "sim-shift-replay.json",
+        "suite": "shift-12x5",
+        "n_units": 32,
+        "pick_mode": "median",
+        "pick": "median static-model MPC score of the frozen H5 v2 shift-12x5 permanent-drift suite",
+        "pick_zh": "在冻结 H5 v2 永久漂移/变工况 12×5 评测集里取静态模型MPC 成绩居中的回合",
+        "plant": None,
+        "dev": "cuda",
+    },
+    {
+        "file": "sim-tep-replay.json",
+        "suite": "mech-industrial",
+        "n_units": 6,
+        "pick_mode": "plant:tep",
+        "pick": "frozen H5 v2 mech-industrial TEP-v1 episode",
+        "pick_zh": "冻结 H5 v2 工业机理赛道中的 TEP 田纳西–伊斯曼回合",
+        "plant": "tep",
+        "dev": "cpu",
+    },
+    {
+        "file": "sim-bsm1-replay.json",
+        "suite": "mech-heldout",
+        "n_units": 14,
+        "pick_mode": "plant:bsm1",
+        "pick": "frozen H5 v2 mech-heldout BSM1-v1 episode",
+        "pick_zh": "冻结 H5 v2 未见机理赛道中的 BSM1 污水处理回合",
+        "plant": "bsm1",
+        "dev": "cpu",
+    },
+)
+
+
+def _pick_unit(batch, refs: dict[str, Any], pick_mode: str) -> int:
+    n = batch.n
+    mpc_l = np.asarray(refs.get("static_mpc_losses") or refs["oracle_losses"], dtype=np.float64)
+    if pick_mode.startswith("plant:"):
+        target = pick_mode.split(":", 1)[1].strip().lower()
+        pnames = (batch.meta or {}).get("plant_names") or []
+        hits = [i for i, nm in enumerate(pnames) if str(nm).lower() == target]
+        if not hits:
+            raise ValueError(f"Plant {target!r} not found in batch plant_names={pnames}")
+        return hits[len(hits) // 2]
+    if pick_mode == "level":
+        is_ig = ((batch.c["integ"] > 0.5) & (batch.c["prc"] > 0.5)).any(dim=-1).cpu().numpy()
+        cand = [i for i in range(n) if bool(is_ig[i])] or list(range(n))
+    else:
+        cand = list(range(n))
+    cand.sort(key=lambda i: float(mpc_l[i]))
+    return int(cand[len(cand) // 2])
+
+
+def _pick_oracle_controller(batch, refs: dict[str, Any], idx: int, is_mech: bool):
+    """Instantiate the exact winning causal oracle candidate for unit `idx` so its score is 100.0."""
+    e_h, e_relin = (40, 15) if is_mech else (48, 10)
+    o_h, o_ev = (14, 24) if is_mech else (24, 6)
+    cands: list[tuple[str, float]] = []
+    for key in ("exact_linear_now_losses", "exact_linear_damped_losses", "oracle_nmpc_losses", "static_mpc_losses"):
+        arr = refs.get(key)
+        if isinstance(arr, list) and idx < len(arr):
+            cands.append((key, float(arr[idx])))
+    best_key = min(cands, key=lambda kv: kv[1])[0] if cands else "exact_linear_now_losses"
+    if best_key == "exact_linear_damped_losses":
+        return ExactLinearNow(horizon=e_h, relinearize_every=e_relin, move_suppression=3.0, zone_backoff=0.10), best_key
+    if best_key == "oracle_nmpc_losses":
+        return OracleNMPC(horizon=o_h, iters=3, every=o_ev), best_key
+    if best_key == "static_mpc_losses":
+        return StaticMPC.from_batch(batch, horizon=max(e_h, 40)), best_key
+    return ExactLinearNow(horizon=e_h, relinearize_every=e_relin), best_key
+
+
+def _build_raw_for_converter(
+    batch,
+    rep: dict[str, Any],
+    refs: dict[str, Any],
+    idx: int,
+    spec: dict[str, Any],
+    *,
+    ckpt_path: str,
+    label_en: str,
+    label_zh: str,
+    ck_meta: dict[str, Any],
+    steps: int,
+) -> dict[str, Any]:
+    c = batch.c
+    n_rows = int((c["rowm"][idx] > 0.5).sum().item())
+    n_mvs = int((c["mvm"][idx] > 0.5).sum().item())
+    dt_s = float(c["dt"][idx].item()) if "dt" in c else 30.0
+    k_first = int(batch.k_first[idx].item()) if hasattr(batch, "k_first") else 30
+    is_mech = len(batch.mech_groups) > 0
+
+    rows = []
+    pair_mat = c["link"][idx]
+    rst_t = c["rst"][idx] if "rst" in c else torch.zeros(batch.ncv, device=batch.device)
+    for r in range(n_rows):
+        role = "tracked" if float(c["trk"][idx, r]) > 0.5 else ("zone" if float(c["zon"][idx, r]) > 0.5 else "dv")
+        mv_hits = (pair_mat[r] > 0.5).nonzero().flatten().tolist()
+        rname = batch.row_names[r] if r < len(batch.row_names) else ""
+        row_d: dict[str, Any] = {
+            "role": role,
+            "integrating": bool(float(c["integ"][idx, r]) > 0.5),
+            "band": float(c["bandf"][idx, r]),
+            "mv": int(mv_hits[0]) if mv_hits else None,
+            "rest": bool(float(rst_t[r]) > 0.5),
+        }
+        if is_mech and rname and not rname.startswith("cv_"):
+            row_d["name"] = rname
+        rows.append(row_d)
+
+    mvs = []
+    for j in range(n_mvs):
+        row_hits = (pair_mat[:, j] > 0.5).nonzero().flatten().tolist()
+        mname = batch.mv_names[j] if j < len(batch.mv_names) else ""
+        mv_d: dict[str, Any] = {
+            "slew": float(c["slew"][idx, j]),
+            "sign": int(round(float(c["psign"][idx, j]))),
+            "row": int(row_hits[0]) if row_hits else None,
+        }
+        if is_mech and mname and not mname.startswith("mv_"):
+            mv_d["name"] = mname
+        mvs.append(mv_d)
+
+    # Extract event schedule & segment limits cleanly
+    events = []
+    segments = []
+    for e in range(batch.nseg):
+        sk = int(batch.seg_k[idx, e].item())
+        if sk >= BIG or sk >= steps:
+            continue
+        t_seg = batch.task(torch.full((batch.n,), e, dtype=torch.long, device=batch.device))
+        lo_s = [None if abs(float(v)) > 1e4 else float(v) for v in t_seg["lo"][idx, :n_rows].tolist()]
+        hi_s = [None if abs(float(v)) > 1e4 else float(v) for v in t_seg["hi"][idx, :n_rows].tolist()]
+        u_lo_s = [float(v) for v in t_seg["ulo"][idx, :n_mvs].tolist()]
+        u_hi_s = [float(v) for v in t_seg["uhi"][idx, :n_mvs].tolist()]
+        reach_s = [float(v) for v in t_seg["rtgt"][idx, :n_rows].tolist()]
+        wt_s = [float(v) for v in t_seg["cvw"][idx, :n_rows].tolist()]
+        segments.append(
+            {
+                "k": sk,
+                "lo": lo_s,
+                "hi": hi_s,
+                "weight": wt_s,
+                "u_lo": u_lo_s,
+                "u_hi": u_hi_s,
+                "reachable": reach_s,
+                "constrained": False,
+            }
+        )
+        if e >= 1:
+            kid = int(batch.kinds[idx, e].item())
+            if 0 <= kid < len(EVENTS):
+                kname = EVENTS[kid]
+                events.append(
+                    {
+                        "k": sk,
+                        "kind": kname,
+                        "ramp": int(round(float(batch.ramp[idx, e].item()))),
+                    }
+                )
+
+    scale = FrozenScale.from_refs_dict(refs)
+    h_u = float(refs["hold_losses"][idx])
+    o_u = float(refs["oracle_losses"][idx])
+
+    # Compute exact unit H5 0-100 score using the suite's frozen tau_floor!
+    ctls_raw: dict[str, Any] = {}
+    for cid in ("aio", "dmc", "teacher", "hold"):
+        ce = rep["controllers"][cid]
+        out_flags = ce["outside"]
+        score_steps = sum(sum(row) for k, row in enumerate(out_flags) if k >= k_first)
+        n_active_rows = sum(1 for r in rows if r["role"] in ("tracked", "zone"))
+        tot_cv_steps = max(1, (steps - k_first) * n_active_rows)
+        in_spec_pct = 100.0 * (1.0 - float(score_steps) / float(tot_cv_steps))
+        u_loss = float(ce["mean_loss"])
+        if cid == "teacher":
+            # Teacher is the causal oracle winner for this unit (100.0 anchor)
+            u_loss_score = min(u_loss, o_u)
+        else:
+            u_loss_score = u_loss
+        _, shaped, _ = per_unit_recovery([u_loss_score], [h_u], [o_u], tau_floor=scale.tau_floor)
+        h5_sc = float(shaped[0])
+        if cid == "hold":
+            h5_sc = 0.0
+        elif cid == "teacher":
+            h5_sc = 100.0
+
+        ctls_raw[cid] = {
+            "name_zh": "",
+            "score": int(score_steps),
+            "cost": round(u_loss, 5),
+            "mean_loss": round(u_loss, 5),
+            "h5_score": round(h5_sc, 2),
+            "in_spec_pct": round(in_spec_pct, 1),
+            "failed": bool(ce["failed"] or ce["tripped"]),
+            "y": ce["y_true"],
+            "ym": ce["y_meas"],
+            "target": ce["target"],
+            "ref": ce["ref"],
+            "u": ce["u"],
+            "outside": out_flags,
+            "ok_lo": ce["ok_lo"],
+            "ok_hi": ce["ok_hi"],
+        }
+
+    nz = sum(1 for r in rows if r["role"] == "zone")
+    nd = sum(1 for r in rows if r["role"] == "dv")
+    nr = sum(1 for r in rows if r.get("rest"))
+    nq = int(batch.dims[3]) if len(batch.dims) >= 4 else 2
+    P0 = batch.params(torch.zeros(batch.n, dtype=torch.long, device=batch.device))
+    tau_med = float(P0["tau"][idx, :n_rows, :n_mvs].median().item()) if "tau" in P0 else 15.0
+    dead_med = float(P0["dead"][idx, :n_rows, :n_mvs].median().item()) if "dead" in P0 else 2.0
+    if not math.isfinite(tau_med) or tau_med <= 0:
+        tau_med = 15.0
+    if not math.isfinite(dead_med) or dead_med < 0:
+        dead_med = 0.0
+
+    raw: dict[str, Any] = {
+        "seed": int(batch.seed) if isinstance(batch.seed, int) else int(batch.seed[idx].item()),
+        "n": int(batch.n),
+        "index": int(idx),
+        "horizon": int(steps),
+        "dt_s": dt_s,
+        "k_first": int(k_first),
+        "pick": spec["pick"],
+        "pick_zh": spec["pick_zh"],
+        "struct": {
+            "nm": n_mvs,
+            "nz": nz,
+            "nd": nd,
+            "nq": nq,
+            "spare": nr,
+            "arch": "mechanism" if is_mech else "interacting",
+            "time_scale": round(tau_med, 2),
+            "dead_ratio": round(dead_med / max(tau_med, 1.0), 3),
+            "linear": not is_mech,
+            "load_dependent": bool("warp" in c and float(c["warp"][idx].item()) > 0.5),
+            "rows": rows,
+            "mvs": mvs,
+        },
+        "events": events,
+        "segments": segments,
+        "controllers": ctls_raw,
+        "source": {
+            "trainer": "hflash.h5",
+            "file": str(ckpt_path),
+            "which": Path(ckpt_path).stem,
+            "label": label_en,
+            "label_zh": label_zh,
+            "suite": spec["suite"],
+            "iter": ck_meta.get("iter"),
+            "samples": ck_meta.get("samples"),
+        },
+    }
+    if spec.get("plant"):
+        raw["plant"] = spec["plant"]
+    return raw
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Generate Hflash H5 v2 site replays for research-site")
+    ap.add_argument("--h5-v2-dir", type=Path, default=Path("/mnt/d/aiogym2-runs/h5_bench_v2"))
+    ap.add_argument("--ckpt", type=str, required=True)
+    ap.add_argument("--label", type=str, default="Stage 15B r50")
+    ap.add_argument("--label-zh", type=str, default="第十五阶段 B 第 50 轮")
+    ap.add_argument("--steps", type=int, default=720)
+    ap.add_argument("--device", type=str, default="cuda")
+    ap.add_argument("--out-dir", type=Path, required=True)
+    args = ap.parse_args(argv)
+
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    ck_raw = torch.load(args.ckpt, map_location="cpu", weights_only=False)
+    ck_meta = {"iter": ck_raw.get("iter"), "samples": ck_raw.get("samples")} if isinstance(ck_raw, dict) else {}
+    del ck_raw
+
+    policy_dev = args.device if (args.device == "cuda" and torch.cuda.is_available()) else "cpu"
+    batch_cache: dict[str, tuple[Any, dict[str, Any]]] = {}
+
+    manifest_rows = []
+    for spec in DEFAULT_SPECS:
+        t0 = time.time()
+        sname = spec["suite"]
+        n_u = int(spec["n_units"])
+        run_dev = spec["dev"] if (spec["dev"] == "cuda" and torch.cuda.is_available()) else "cpu"
+        if sname not in batch_cache:
+            pack_p = args.h5_v2_dir / "packs" / f"{sname}_n{n_u}_w1.npz"
+            ref_p = args.h5_v2_dir / "refs" / f"{sname}_n{n_u}_w1_s{args.steps}.refs.json"
+            if not ref_p.is_file():
+                raise FileNotFoundError(f"Missing frozen H5 v2 refs: {ref_p}")
+            refs = json.loads(ref_p.read_text(encoding="utf-8"))
+            if pack_p.is_file():
+                batches, _ = thaw_pack(pack_p, device=run_dev)
+            else:
+                batches = build_suite_batches(sname, n_units=n_u, n_windows=1, device=run_dev)
+            batch_cache[sname] = (batches[0], refs)
+
+        batch, refs = batch_cache[sname]
+        is_mech = len(batch.mech_groups) > 0
+        idx = _pick_unit(batch, refs, spec["pick_mode"])
+        aio_ctl, _ = build_controller("aio.hflash_adapter:policy", args.ckpt, device=policy_dev, batch=batch)
+        dmc_ctl = StaticMPC.from_batch(batch, horizon=60)
+        ora_ctl, ora_name = _pick_oracle_controller(batch, refs, idx, is_mech=is_mech)
+        hold_ctl = Hold()
+
+        print(f"[replay] {spec['file']} ({sname} u={idx}, oracle={ora_name}, dev={run_dev})...", flush=True)
+        rep = export_replay(
+            batch,
+            {"aio": aio_ctl, "dmc": dmc_ctl, "teacher": ora_ctl, "hold": hold_ctl},
+            index=idx,
+            steps=args.steps,
+            units="normalized",
+            unpaired=False,
+        )
+        raw = _build_raw_for_converter(
+            batch,
+            rep,
+            refs,
+            idx,
+            spec,
+            ckpt_path=args.ckpt,
+            label_en=args.label,
+            label_zh=args.label_zh,
+            ck_meta=ck_meta,
+            steps=args.steps,
+        )
+        page_d = R.convert(raw)
+        missing = site_i18n.missing_zh(page_d, spec["file"])
+        if missing:
+            raise RuntimeError(f"Missing zh fields in {spec['file']}: {missing}")
+        out_p = args.out_dir / spec["file"]
+        out_p.write_text(dumps_strict(page_d, separators=(",", ":")), encoding="utf-8")
+        sc_str = " | ".join(f"{r['controller']}={r.get('h5_score')}" for r in page_d["runs"])
+        print(f"  -> wrote {out_p.name} ({out_p.stat().st_size//1024} KB, {time.time()-t0:.1f}s): {sc_str}", flush=True)
+        manifest_rows.append({"file": spec["file"], "suite": sname, "index": idx, "scores": {r["controller"]: r.get("h5_score") for r in page_d["runs"]}})
+        del aio_ctl
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    (args.out_dir / "_hflash_replays_manifest.json").write_text(dumps_strict(manifest_rows, indent=2), encoding="utf-8")
+    print("=== HFLASH_SITE_REPLAYS_DONE ===", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

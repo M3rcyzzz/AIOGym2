@@ -767,7 +767,7 @@ const simLimText = (lo: number | null, hi: number | null, dec: number, tr: Tr) =
   : hi != null ? tr(`at most ${fx(hi, dec)}%`, `不高于 ${fx(hi, dec)}%`) : lo != null ? tr(`at least ${fx(lo, dec)}%`, `不低于 ${fx(lo, dec)}%`) : tr("no limit", "无限值")
 const sim: Screen = {
   cond: {},
-  conds: (c, tr) => [tr(`Simulation core · one decision every ${c.dt} s`, `新仿真核心 · 每 ${c.dt} 秒决策一次`),
+  conds: (c, tr) => [tr(`Hflash H5 · one decision every ${c.dt} s`, `Hflash H5 · 每 ${c.dt} 秒决策一次`),
     c.nchg ? tr(`plant changes so far: ${c.nchg}`, `已发生装置变化 ${c.nchg} 次`) : tr("plant as at the start", "装置与起点相同")],
   svg: (tr, d) => {
     const { rows, dv, H, top, bottom, mys } = simGeo(d), st = d.start || {}, lab = (c: { label: string; label_zh?: string }) => esc(tr(c.label, c.label_zh || c.label))
