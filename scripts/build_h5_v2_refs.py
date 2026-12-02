@@ -65,6 +65,7 @@ def main() -> int:
     ap.add_argument("--oracle-every", type=int, default=6, help="OracleNMPC replan cadence on linear suites")
     ap.add_argument("--mech-oracle-every", type=int, default=24, help="OracleNMPC replan cadence on mechanistic ODE suites")
     ap.add_argument("--device", type=str, default="auto", choices=("auto", "cpu", "cuda"), help="Override simulation device")
+    ap.add_argument("--ckpt-device", type=str, default="cuda", choices=("cpu", "cuda"), help="Device for neural policy inference")
     ap.add_argument("--summary-name", type=str, default="h5_v2_summary.json", help="Output summary JSON filename")
     ap.add_argument("--force-refs", action="store_true", help="Recompute frozen refs even if file exists")
     args = ap.parse_args()
@@ -110,10 +111,10 @@ def main() -> int:
             if not pack_path.exists() or args.force_refs:
                 freeze_pack(ref_batches, pack_path, suite_name=ref_name)
             if is_mech:
-                o_cfg = dict(horizon=14, iters=3, every=args.mech_oracle_every)
+                o_cfg = dict(horizon=14, iters=3, every=args.mech_oracle_every, linear_horizon=40, auto_horizon=False)
                 e_cfg = dict(horizon=40, relinearize_every=20, auto_horizon=False)
             else:
-                o_cfg = dict(horizon=24, iters=3, every=args.oracle_every)
+                o_cfg = dict(horizon=24, iters=3, every=args.oracle_every, linear_horizon=60, auto_horizon=False)
                 e_cfg = dict(horizon=60, relinearize_every=15, auto_horizon=False)
             refs = compute_frozen_oracle_anchor(
                 ref_batches,
@@ -199,12 +200,13 @@ def main() -> int:
                         flush=True,
                     )
 
-        # Evaluate neural checkpoints on GPU
+        # Evaluate neural checkpoints
         pub_runner = PublicRunner(unpaired=spec.unpaired)
         eval_batches = batches
+        ckpt_dev = args.ckpt_device if (args.ckpt_device == "cuda" and torch.cuda.is_available()) else "cpu"
         for lbl, ckpt_path in ckpt_pairs:
             t1 = time.time()
-            ctl, _ = build_controller("aio.hflash_adapter:policy", ckpt_path, device="cuda", batch=eval_batches[0])
+            ctl, _ = build_controller("aio.hflash_adapter:policy", ckpt_path, device=ckpt_dev, batch=eval_batches[0])
             res = pub_runner.run(eval_batches, ctl, steps=args.steps)
             card = scale.scorecard(
                 res.unit_losses,

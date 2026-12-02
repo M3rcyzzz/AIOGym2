@@ -284,7 +284,12 @@ class OracleNMPC:
         self.lbfgs_history = max(1, int(lbfgs_history))
         self.auto_horizon = bool(auto_horizon)
         self._eff_horizon: int = int(horizon)
-        self._linear = ExactLinearNow(horizon=max(linear_horizon, self.horizon), zone_backoff=zone_backoff)
+        self._linear = ExactLinearNow(
+            horizon=max(linear_horizon, self.horizon),
+            zone_backoff=zone_backoff,
+            relinearize_every=max(5, self.every),
+            auto_horizon=self.auto_horizon,
+        )
         self._plan: Optional[torch.Tensor] = None  # (H, B, nmv) canonical MV positions
         self._eta: Optional[torch.Tensor] = None   # (B,) per-episode trust-region radius
         self._w: Optional[torch.Tensor] = None     # (H,) horizon weights
@@ -444,9 +449,13 @@ class OracleNMPC:
             or ("curve_kind" in fz.c and (fz.c["curve_kind"] > 0).any())
         )
 
-        # Reuse cached local linearization from ExactLinearNow if matching horizon, else compute at state0
-        sr = step_responses(fz, seg=0, k=0, horizon=H, state=state0, apply_public_perm=False)
-        A = _build_knot_jacobian(sr.S, H, knots, mvm)
+        # Reuse cached local linearization from ExactLinearNow if available at matching horizon, else compute at state0
+        sr_cached = self._linear._sr
+        if sr_cached is not None and sr_cached.S.shape[1] > H:
+            sr_S = sr_cached.S[:, : H + 1]
+        else:
+            sr_S = step_responses(fz, seg=0, k=0, horizon=H, state=state0, apply_public_perm=False).S
+        A = _build_knot_jacobian(sr_S, H, knots, mvm)
 
         U = U0.clone()
         J, g_y, h_y, u_seq, st_mid = self._rollout_huber_cost(fz, state0, k0, U, return_sqp=True)
