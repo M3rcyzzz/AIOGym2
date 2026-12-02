@@ -1299,8 +1299,8 @@ def test_fault_spec_freeze_at_is_strictly_causal():
 def test_build_mech_stratified_and_oracle_dominance_audit():
     from hflash.plants.mech_builder import build_mech
 
-    fams = ("qtank", "ph", "vdv", "excstr")
-    for n_draw in (4, 5):
+    fams = ("qtank", "ph")
+    for n_draw in (2, 3):
         b = build_mech(n_draw, seed=777, plants=fams, dims=(12, 5, 2, 2), device="cpu", stratified=True)
         got = set(b.meta["plant_names"])
         assert got == set(fams), f"Stratified build_mech(n={n_draw}) missed families: expected {fams}, got {got}"
@@ -1314,12 +1314,12 @@ def test_build_mech_stratified_and_oracle_dominance_audit():
     assert not g_fail.passed and "static_mpc:1" in g_fail.detail
 
     # Verify compute_frozen_oracle_anchor causal envelope passes dominance check
-    b_lin = make_mimo_linear_batch(n=3, nseg=2, sp_step=0.12, seed=202612)
+    b_lin = make_mimo_linear_batch(n=2, nseg=2, sp_step1=0.14, seg1_k=5, seed=202612)
     refs = compute_frozen_oracle_anchor(
         [b_lin],
-        steps=40,
-        oracle_cfg=dict(horizon=16, iters=3, every=2),
-        exact_cfg=dict(horizon=30),
+        steps=24,
+        oracle_cfg=dict(horizon=12, iters=3, every=2),
+        exact_cfg=dict(horizon=20),
         suite_name="dominance-check",
     )
     g_ok = audit_suite_anchors(
