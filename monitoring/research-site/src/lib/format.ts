@@ -36,8 +36,10 @@ export function brief(s: string | undefined | null): string {
     const c = s[i], next = s[i + 1]
     if (c === "(" || c === "（") depth++
     else if ((c === ")" || c === "）") && depth > 0) depth--
-    else if (depth === 0 && (c === "；" || c === "。" || ((c === ";" || c === ".") && (next === " " || next === undefined))))
+    else if (depth === 0 && (c === "；" || c === "。" || ((c === ";" || c === ".") && (next === " " || next === undefined)))) {
+      if (c === "." && /\b(?:vs|e\.g|i\.e|etc|approx|no|fig|eq)$/i.test(s.slice(0, i))) continue
       return s.slice(0, i).replace(/[，,：:]\s*$/, "").trim()
+    }
   }
   return s.trim()
 }
