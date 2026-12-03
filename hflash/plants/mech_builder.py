@@ -25,6 +25,7 @@ from hflash.core.rng import Rng
 from hflash.core.types import (
     BIG,
     DMAX,
+    FAULT_SLEW_DEGRADE,
     HORIZON,
     NSEG,
     FaultSpec,
@@ -787,6 +788,8 @@ class MechGroup:
             zal=z(NCV),
             tlo=torch.where(trk > 0, nrm(t["tlo"], 0.0), z(NCV)),
             thi=torch.where(trk > 0, nrm(t["thi"], 1.0), z(NCV, v=1.0)),
+            mv_gain=z(NMV, v=1.0),
+            din_shift=z(1, v=0.0),
         )
         ar = torch.arange(k)
         for j in range(NMV):
@@ -874,26 +877,58 @@ class MechGroup:
         U = r.u
         k1 = kind[:, None]
         is_pr = (kind == PR.PROC) | (kind == PR.BOTH)
+        heavy = (menu is not None) and (menu.heavy > 0 or menu.shift > 0)
+        perm_shift = (menu is not None) and (menu.shift > 0)
         q = dict(p)
         a1 = alpha[:, None]
         npar = mp.shape[1]
         has = (t["phi"] > t["plo"]).to(F) * t["pev"]
-        pick_p = r.bern(0.30, k, npar) | r.one_of(has > 0)
+        pick_p = r.bern(0.75 if heavy else 0.30, k, npar) | r.one_of(has > 0)
         plo, phi = t["plo"], t["phi"]
         if menu is not None and menu.proc != 1.0:
             nom = self.M.pnom
             plo = torch.where(plo > 0, torch.maximum(nom + (plo - nom) * menu.proc, 0.25 * plo), nom + (plo - nom) * menu.proc)
             phi = nom + (phi - nom) * menu.proc
         mpc = torch.where(is_pr[:, None] & pick_p & (has > 0), mp + a1 * (plo + (phi - plo) * U(k, npar) - mp), mp)
+        if heavy:
+            # Keep open-loop integrating plants (e.g. boiler drum level) gentle on mp drift so Hold never integrates into trip
+            has_ig = (p["integ"] > 0).any(-1)[:, None]
+            mpc = torch.where(has_ig & is_pr[:, None] & pick_p & (has > 0), mp + 0.20 * a1 * (plo + (phi - plo) * U(k, npar) - mp), mpc)
         sh = r.bern(self.valve_cfg["wear"], k, 2) & is_pr[:, None]
         if menu is not None and menu.drop:
             sh = sh & torch.tensor([name not in menu.drop for name in ("curve", "friction")])[None]
-        q["gam"] = torch.where(sh[:, 0, None] & (p["gam"] != 1.0), (p["gam"] * torch.exp(a1 * U(k, NMV, lo=-0.22, hi=0.22))).clamp(0.6, 1.7), p["gam"])
-        one_mv = torch.nn.functional.one_hot(r.randint(0, NMV - 1, k), NMV).to(F) * p["mvm"] * sh[:, 1, None].to(F)
-        fs = torch.minimum(a1 * U(k, NMV, lo=0.002, hi=0.02), p["fcap"])
-        q["fs"] = torch.where(one_mv > 0, torch.maximum(p["fs"], fs), p["fs"])
-        q["fd"] = torch.where(one_mv > 0, torch.minimum(torch.maximum(p["fd"], fs * U(k, NMV, lo=0.3, hi=1.0)), q["fs"]), p["fd"])
-        if base is not None:
+        if heavy:
+            # Monotone persistent installed-valve-authority drift (no 6x mid-episode reversals, zero premature clamp!)
+            already_hi = p["mv_gain"] > 1.05
+            already_lo = p["mv_gain"] < 0.95
+            go_hi = torch.where(already_hi, torch.ones_like(already_hi), torch.where(already_lo, torch.zeros_like(already_lo), r.bern(0.55, k, NMV)))
+            target_gain = torch.where(go_hi, U(k, NMV, lo=1.90, hi=2.55), U(k, NMV, lo=0.38, hi=0.54))
+            q["mv_gain"] = torch.where(
+                is_pr[:, None] & (p["mvm"] > 0),
+                p["mv_gain"] + a1 * (target_gain - p["mv_gain"]),
+                p["mv_gain"],
+            )
+            target_din = r.randint(1, 3, k).to(F)[:, None]
+            q["din_shift"] = torch.where(
+                is_pr[:, None],
+                torch.maximum(p["din_shift"], (a1 * target_din).round()),
+                p["din_shift"],
+            )
+            wear_mv = (
+                (r.bern(0.45, k, NMV) | r.one_of(p["mvm"] > 0)).to(F)
+                * p["mvm"]
+                * sh[:, 1, None].to(F)
+            )
+            fs = torch.minimum(a1 * U(k, NMV, lo=0.003, hi=0.018), 0.75 * p["fcap"])
+            q["fs"] = torch.where(wear_mv > 0, torch.maximum(p["fs"], fs), p["fs"])
+            q["fd"] = torch.where(wear_mv > 0, torch.minimum(torch.maximum(p["fd"], fs * U(k, NMV, lo=0.35, hi=0.95)), q["fs"]), p["fd"])
+        else:
+            q["gam"] = torch.where(sh[:, 0, None] & (p["gam"] != 1.0), (p["gam"] * torch.exp(a1 * U(k, NMV, lo=-0.22, hi=0.22))).clamp(0.6, 1.7), p["gam"])
+            one_mv = torch.nn.functional.one_hot(r.randint(0, NMV - 1, k), NMV).to(F) * p["mvm"] * sh[:, 1, None].to(F)
+            fs = torch.minimum(a1 * U(k, NMV, lo=0.002, hi=0.02), p["fcap"])
+            q["fs"] = torch.where(one_mv > 0, torch.maximum(p["fs"], fs), p["fs"])
+            q["fd"] = torch.where(one_mv > 0, torch.minimum(torch.maximum(p["fd"], fs * U(k, NMV, lo=0.3, hi=1.0)), q["fs"]), p["fd"])
+        if base is not None and not perm_shift:
             back = (r.bern(PR.RESTORE_P, k) & is_pr)[:, None]
             mpc = torch.where(back, torch.where(pick_p & (has > 0), base[1], mp), mpc)
             valves = r.bern(0.50, k)[:, None]
@@ -960,10 +995,18 @@ class MechGroup:
             away, home, nsp = tail["away"].clone(), tail["home"], tail["turn"].clone()
 
         merge = lambda cond, new, old: tuple({key: _pick(cond, a[key], b[key]) for key in b} if isinstance(b, dict) else _pick(cond, a, b) for a, b in zip(new, old))  # noqa: E731
+        shift_quota: Optional[torch.Tensor] = None
+        if menu is not None and menu.shift > 0:
+            q_val = 1 if float(menu.shift) <= 1.0 else int(round(float(menu.shift)))
+            shift_quota = torch.where(r.bern(min(1.0, float(menu.shift)), k), torch.full((k,), q_val, dtype=torch.long), torch.zeros(k, dtype=torch.long))
         for e in range(len(hist), nseg):
             p, tgt, info, mp, x, w = cur
             exists = (kk < HORIZON - 30) & ~none_ev
             kind = r.cat_rows(mix)
+            if shift_quota is not None:
+                force_shift = (shift_quota > 0) & exists & ~away
+                shift_kind = torch.where(r.bern(0.55, k), torch.full_like(kind, PR.BOTH), torch.full_like(kind, PR.PROC))
+                kind = torch.where(force_shift, shift_kind, kind)
             ok = torch.zeros(k, dtype=torch.bool)
             nxt = cur
             for a_val in PR.ALPHA:
@@ -991,6 +1034,9 @@ class MechGroup:
             pn = nxt[0]
             pn["rtgt"] = torch.where(ok[:, None] & (pn["trk"] > 0), nxt[1], pn["rtgt"])
             nsp = nsp + (ok & ((kind == PR.SP) | (kind == PR.BOTH))).long()
+            if shift_quota is not None:
+                did_shift = ok & ((kind == PR.PROC) | (kind == PR.BOTH))
+                shift_quota = (shift_quota - did_shift.long()).clamp_min(0)
             out = torch.zeros(k, dtype=torch.bool)
             gone = torch.zeros(k, dtype=torch.bool)
             if menu is not None and menu.pulse > 0:
@@ -1039,6 +1085,76 @@ class MechGroup:
 
 
 # ---------------------------------------------------------------- build_mech & next_mech_window
+def _draw_mech_actuator_faults(
+    r: Rng,
+    p0: Mapping[str, torch.Tensor],
+    k_first: torch.Tensor,
+    prob: float,
+    dev: torch.device,
+    dtype: torch.dtype,
+) -> Optional[FaultSpec]:
+    """Attach strictly actuator-side slew-degradation FaultSpec (sluggish/fouled control valves).
+
+    Never alters Hold (which makes zero moves) and never injects synthetic sensor spoofing.
+    """
+    if prob <= 0.0:
+        return None
+    n, ncv = p0["trk"].shape
+    nmv = p0["mvm"].shape[1]
+    slots = 2
+    mvm_b = p0["mvm"] > 0
+    nm = mvm_b.sum(-1)
+    has_f = r.bern(min(1.0, float(prob)), n) & (nm >= 1)
+    if not bool(has_f.any()):
+        return None
+
+    active = torch.zeros(n, slots, dtype=torch.bool)
+    kind = torch.full((n, slots), FAULT_SLEW_DEGRADE, dtype=torch.long)
+    row_mask = torch.zeros(n, slots, ncv, dtype=torch.bool)
+    mv_mask = torch.zeros(n, slots, nmv, dtype=torch.bool)
+    k0 = torch.zeros(n, slots, dtype=torch.long)
+    dur = torch.zeros(n, slots, dtype=torch.long)
+    param = torch.ones(n, slots, dtype=F)
+    flagged = torch.zeros(n, slots, dtype=torch.bool)
+
+    m1 = r.one_of(mvm_b)
+    m2_cand = mvm_b & ~m1
+    m2 = r.one_of(torch.where(m2_cand.any(1, keepdim=True), m2_cand, mvm_b))
+
+    k_lo = torch.maximum(k_first.cpu().long(), torch.full((n,), 35, dtype=torch.long)).clamp_max(HORIZON - 120)
+    d0 = r.randint(140, 260, n)
+    span0 = (HORIZON - 40 - d0 - k_lo).clamp_min(1).to(F)
+    k_s0 = (k_lo.to(F) + r.u(n) * span0).floor().long().clamp(35, HORIZON - 90)
+    a0 = r.u(n, lo=0.22, hi=0.45)
+
+    active[:, 0] = has_f
+    mv_mask[:, 0] = torch.where(has_f[:, None], m1, mv_mask[:, 0])
+    k0[:, 0] = torch.where(has_f, k_s0, k0[:, 0])
+    dur[:, 0] = torch.where(has_f, d0, dur[:, 0])
+    param[:, 0] = torch.where(has_f, a0, param[:, 0])
+
+    has_s2 = has_f & (nm >= 2) & r.bern(0.55, n)
+    d1 = r.randint(120, 240, n)
+    k_s1 = (k_s0 + r.randint(10, 70, n)).clamp(45, HORIZON - 80)
+    a1 = r.u(n, lo=0.25, hi=0.50)
+    active[:, 1] = has_s2
+    mv_mask[:, 1] = torch.where(has_s2[:, None], m2, mv_mask[:, 1])
+    k0[:, 1] = torch.where(has_s2, k_s1, k0[:, 1])
+    dur[:, 1] = torch.where(has_s2, d1, dur[:, 1])
+    param[:, 1] = torch.where(has_s2, a1, param[:, 1])
+
+    return FaultSpec(
+        active=active.to(dev),
+        kind=kind.to(dev),
+        row_mask=row_mask.to(dev),
+        mv_mask=mv_mask.to(dev),
+        k0=k0.to(dev),
+        dur=dur.to(dev),
+        param=param.to(dev, dtype),
+        flagged=flagged.to(dev),
+    )
+
+
 def _assemble_mech_batch(
     *,
     n: int,
@@ -1064,6 +1180,7 @@ def _assemble_mech_batch(
     row_perm_override: Optional[torch.Tensor] = None,
     mv_perm_override: Optional[torch.Tensor] = None,
     window_idx: int = 0,
+    actuator_fault_prob: float = 0.0,
 ) -> ProcessBatch:
     NCV, NMV, ND, NQ, NDQ, NU = PR.sizes_of(dims)
     cat = lambda xs: {q: torch.cat([x[q] for x in xs]) for q in xs[0]} if isinstance(xs[0], dict) else torch.cat(xs)  # noqa: E731
@@ -1085,8 +1202,10 @@ def _assemble_mech_batch(
     dev = torch.device(device)
     to = lambda a: a.to(dev, dtype)  # noqa: E731
     p0 = segs[0]
-    lay, _ = pack_layout(p0, PR.SEG_FIELDS)
-    P_flat = to(torch.stack([flatten_fields(p, PR.SEG_FIELDS) for p in segs], 1))
+    heavy_drift = (menu is not None) and (menu.heavy > 0 or menu.shift > 0)
+    seg_fields = (PR.SEG_FIELDS + ("mv_gain", "din_shift")) if heavy_drift else PR.SEG_FIELDS
+    lay, _ = pack_layout(p0, seg_fields)
+    P_flat = to(torch.stack([flatten_fields(p, seg_fields) for p in segs], 1))
     tasks = [PR.task_arrays(p, t) for p, t in zip(segs, tgts)]
     hold_k = (seg_k + PR.compute_allowances(segs, infos, tasks, field, seg_k, kinds, ramp)).to(dev)
     tlay, _ = pack_layout(tasks[0], PR.TASK_FIELDS)
@@ -1183,11 +1302,14 @@ def _assemble_mech_batch(
     )
 
     un, v = infos[s0]["un"], infos[s0]["v"]
-    if window_idx == 0:
+    if window_idx == 0 and not heavy_drift:
         off = r_init.bern(0.0 if quiet else 0.50, n)[:, None]
         u0 = torch.where(off, torch.minimum(torch.maximum(un + r_init.u(n, NMV, lo=-0.15, hi=0.15), p0["ulo"]), p0["uhi"]), un) * p0["mvm"]
     else:
         u0 = un * p0["mvm"]
+    if heavy_drift:
+        c["u_anchor"] = to(u0)
+        c["q_anchor"] = to(valve_flow(u0, p0["gam"], p0["mvm"]))
     start = dict(un=to(un), u=to(u0), v=to(v), ue=to(infos[s0]["ue"]), tgt=to(tgts[s0]), mx=mx)
 
     if row_perm_override is not None:
@@ -1224,7 +1346,10 @@ def _assemble_mech_batch(
         menu=menu,
         seed=int(seed),
         window=window_idx,
+        actuator_fault_prob=float(actuator_fault_prob),
     )
+
+    fault_spec = _draw_mech_actuator_faults(r_init.fork(), p0, k_first, float(actuator_fault_prob), dev, dtype)
 
     batch = ProcessBatch(
         n=n,
@@ -1246,6 +1371,7 @@ def _assemble_mech_batch(
         dmax=dmax,
         seed=int(seed) + 90_001,
         mech_groups=mgs,
+        faults=fault_spec,
         row_perm=row_perm,
         mv_perm=mv_perm,
         blind=blind,
@@ -1306,6 +1432,7 @@ def build_mech(
     canonical_order: bool = False,
     add_delay: bool = True,
     stratified: bool = False,
+    actuator_fault_prob: float = 0.0,
 ) -> ProcessBatch:
     """Wrap any 1..38 registered mechanistic plant families into a standard `ProcessBatch`."""
     if n < 1:
@@ -1388,6 +1515,7 @@ def build_mech(
         r_init=ri,
         r_perm=rp,
         window_idx=0,
+        actuator_fault_prob=actuator_fault_prob,
     )
 
 
@@ -1456,6 +1584,7 @@ def next_mech_window(
         row_perm_override=mt["row_perm"],
         mv_perm_override=mt["mv_perm"],
         window_idx=int(mt["window"]) + 1,
+        actuator_fault_prob=float(mt.get("actuator_fault_prob", 0.0)),
     )
 
 

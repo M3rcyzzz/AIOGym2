@@ -20,6 +20,8 @@ from hflash.core.linear_kernel import (
     HUBER,
     compute_phi,
     output_curve_deriv,
+    valve_authority_deriv,
+    valve_flow,
     valve_flow_deriv,
 )
 from hflash.core.types import ProcessBatch, SimState
@@ -302,6 +304,9 @@ def step_responses(
     mvm = c["mvm"]
     mvf = c.get("mvf", mvm)
     dq_du = valve_flow_deriv(u_op, P["gam"]) * mvf  # (n, nmv)
+    if "mv_gain" in P and "q_anchor" in c:
+        q_op = valve_flow(u_op, P["gam"], mvf)
+        dq_du = dq_du * valve_authority_deriv(q_op, c["q_anchor"], P["mv_gain"])
     dh_dv = output_curve_deriv(
         v_op,
         P["wa"],
@@ -374,10 +379,16 @@ def step_responses(
                 p_op = g.P[ar, (sg - 1).clamp_min(0)] + w_r * (g.P[ar, sg] - g.P[ar, (sg - 1).clamp_min(0)])
             else:
                 p_op = g.P[ar, sg]
+            din_shift = P.get("din_shift")
+            if din_shift is not None:
+                is_mv_w = g.chan < nmv
+                din_eff = torch.where(is_mv_w, g.din + din_shift[gi].round().long(), g.din).clamp(0, dmax)
+            else:
+                din_eff = g.din.clamp_max(dmax)
             if state is not None:
                 x_op = state.mx[gi, : m.nx]
                 hist = torch.cat((state.buf[gi], state.buf.new_zeros(gi.numel(), dmax + 1, 1)), dim=2)
-                w_op = g.wbase + g.wscale * hist[ar[:, None], g.din.clamp_max(dmax), g.chan]
+                w_op = g.wbase + g.wscale * hist[ar[:, None], din_eff, g.chan]
             else:
                 x_op = batch.start["mx"][gi, : m.nx] if "mx" in batch.start else g.x0
                 w0_shell = torch.cat((batch.start["ue"][gi], P["dlev"][gi]), dim=1) if ndq > 0 else batch.start["ue"][gi]
@@ -388,7 +399,7 @@ def step_responses(
             V_mech_y = _convolve_mech_step(
                 R_mech,
                 c["aa"][gi],
-                g.din,
+                din_eff,
                 g.wscale,
                 dq_du[gi],
                 g.chan,

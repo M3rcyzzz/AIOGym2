@@ -1,26 +1,32 @@
 {
- "as_of": "2026-12-02T17:58:00+08:00",
+ "as_of": "2026-12-03T17:18:00+08:00",
  "status": {
-  "pill": "Stage 16 GRPO stopped (81-round plateau diagnosed) · aligned to Stage 15B r50 (7-track 45.0) · launching dense-gradient PoC",
-  "pill_zh": "已停掉第十六阶段 GRPO（确认 81 轮停滞）· 全站口径对齐 15B r50（45.0）· 启动稠密梯度架构重构"
+  "pill": "AIOGym Bench upgraded (720 steps + industrial drift + NeqSim/DWSIM) · Stage 15B r50 leads static-model MPC (44.1 vs. 43.8)",
+  "pill_zh": "AIOGym Bench 全面升级（720 步 + 工业工况漂移 + 商业仿真同口径）· 公开版 15B r50 7 赛道均分反超静态模型MPC（44.1 vs 43.8）"
  },
  "insights": {
-  "finding_title": "Public weights remain Stage 15B r50 (7-track H5 45.0; 14 MIT eval mech 64.6, 6 attributed eval mech 59.5, 48×20 37.9).",
-  "finding": "Stage 16 r10 was halted after regressing on 4 of 8 tracks (7-track 44.45 vs. 15B r50 45.02). Forensic ablations across 64 synth-12x5 plants show the model already scores >60 on 31/64 units (median 54.2) without any t=0 model, whereas stripping t=0 models from traditional baselines drops static-model MPC to −4.9 and adaptive RLS MPC to −22.3.",
-  "bottleneck_title": "Five proven root causes explain the 81-round GRPO plateau (r90→r171) — tuning hyperparameters cannot break it.",
-  "bottleneck": "(1) Scalar-return G=4 GRPO over 2,560–10,240 continuous actions has <3% per-step SNR; (2) DeltaNet is near-dead weight (zeroing it lowers raw loss 44.39→43.41; blind/cross sign accuracy stuck at 55–63%, K_eff collapses outside [2, 10]); (3) zone-CV stiffness scale/bandf (17×–143×) is hidden from public Obs, driving 54% of total loss; (4) unpaired train/eval SIGN mismatch (+1 vs. 0); (5) cross-channel lag attention caps at 64 steps, missing dead=128.",
-  "next_title": "Constitutional pivot: keep Hflash 100% black-box (no_grad) and deployment a single neural net, but replace GRPO + DeltaNet.",
-  "next": "Executing a falsifiable 2–3h PoC on RTX 4090: (1) expose public zone tolerance/stiffness & fix unpaired SIGN=0; (2) replace DeltaNet with pure neural in-context dynamics/gain supervision + wider delay coverage; (3) replace scalar GRPO with a training-side Per-CV Decomposed Privileged Critic Q_i(s_priv, b, a) providing dense per-MV action gradients."
+  "finding_title": "On upgraded 720-step AIOGym Bench with industrial drift, public Stage 15B r50 surpasses static-model MPC on 7-track mean (44.1 vs. 43.8) and crushes it on every drift/real-plant arena.",
+  "finding": "Model leads static-model MPC by +37.9 on 6 attributed industrial scenes (85.9 vs. 48.0, 100% safe), +27.1 on permanent drift (66.3 vs. 39.2), +21.3 on 14 MIT unseen mechanistic scenes (23.0 vs. 1.7), +50.7 on external NeqSim 3.30 (83.0 vs. 32.3, 100% safe), and +83.6 on external DWSIM 10.3 (45.0 vs. −38.6, 100% safe), with zero scores >100 across all 20 unseen mechanistic families.",
+  "bottleneck_title": "Honest gaps remain on standard/large synthetic MIMO, concurrent faults, blind pairing, and 3 extreme-drift mechanistic units.",
+  "bottleneck": "Model still trails static-model MPC on synth-12x5 (54.0 vs. 69.8), synth-24x10 (27.4 vs. 62.4), synth-48x20 (26.9 vs. 39.4), fault-12x5 (25.2 vs. 46.1), and blind unpaired-12x5 (−11.6), and trips on 3/14 severe-drift held-out mechanistic units (boiler, btcol, fccu) — confirming the five structural bottlenecks diagnosed in scalar G=4 GRPO + DeltaNet.",
+  "next_title": "Launch next-gen zero-differentiable dense-gradient training across dual GPUs (RTX 4090 + RTX 5090).",
+  "next": "With AIOGym Bench, external NeqSim/DWSIM audits, and all 5 dynamic replays locked, resume dual-GPU black-box training (`torch.no_grad()`): expose zone stiffness & unpaired SIGN=0, replace DeltaNet with in-context dynamics/gain supervision + wider lag coverage, and drive per-MV gradients via a training-side Per-CV Privileged Critic."
  },
  "insights_zh": {
-  "finding_title": "全站与开源权重统一为第十五阶段 B 第 50 轮（7 主赛道 H5 均分 45.0：14 族 MIT 评测机理 64.6、6 族署名评测机理 59.5、48×20 达 37.9）。",
-  "finding": "第十六阶段 r10 在 4 条主赛道倒退（7 主赛道降至 44.45），已果断止损停训。64 台标准 12×5 逐例解剖证实：在零 t=0 装置模型条件下，现役模型已有 31/64 台超过 60 分（中位 54.2），而同期剥去 t=0 模型的静态模型MPC 跌至 −4.9、在线 RLS 自适应MPC 跌至 −22.3。",
-  "bottleneck_title": "r90→r171 整整 81 轮横盘震荡已查明 5 处结构性根因，继续微调 GRPO 无效。",
-  "bottleneck": "（1）512 步标量总回报 G=4 GRPO 在 2,560–10,240 个连续动作上梯度信噪比不足 3%；（2）DeltaNet 接近死权重（清零后原始代价反降 44.39→43.41，未公开通道符号准确率卡在 55–63%，K_eff 仅在 2–10 甜区有效）；（3）区间 CV 的 17–143 倍刚度 scale/bandf 被接口隐藏，独自贡献 54% 代价；（4）盲控训练 SIGN=+1 与评测 SIGN=0 错位；（5）跨通道滞后注意力止步 64 步，漏掉 dead=128。",
-  "next_title": "架构重构：坚持 Hflash 零可微黑盒调用与部署端单一神经网络，彻底换掉标量 GRPO 与失效 DeltaNet。",
-  "next": "立即在 RTX 4090 开展 2–3 小时快速证伪实验：（1）补齐公开区间容差刚度并修复盲控 SIGN=0；（2）以纯神经在线动态/增益自监督表征与长滞后覆盖取代 DeltaNet；（3）以训练侧逐 CV 分解特权连续 Q Critic（∂Q_i/∂a_j）提供稠密逐阀动作梯度，过门禁后再放量并切换 H5 v2 锚点。"
+  "finding_title": "升级后的 720 步 AIOGym Bench（含真实工业漂移与外部商业仿真同口径）实测：公开版 15B r50 在 7 主赛道均分反超静态模型MPC（44.1 vs 43.8），并在全部漂移与真实装置考场大幅领先。",
+  "finding": "在统一 0=阀门不动、100=因果 oracle MPC 刻度下，模型在 6 族工业机理领先 +37.9（85.9 vs 48.0，100% 安全）、永久漂移领先 +27.1（66.3 vs 39.2）、14 族留出机理领先 +21.3（23.0 vs 1.7）、外部商业仿真 NeqSim 3.30 领先 +50.7（83.0 vs 32.3，100% 安全）、DWSIM 10.3 领先 +83.6（45.0 vs −38.6，100% 安全），且 20 族未见机理无一例超 100 分锚点失真。",
+  "bottleneck_title": "常规/大规模合成多变量、并发故障、盲控及 3 台强漂移机理装置仍有明确短板。",
+  "bottleneck": "模型在标准 12×5（54.0 vs 69.8）、24×10（27.4 vs 62.4）、48×20（26.9 vs 39.4）、并发故障（25.2 vs 46.1）与盲控（−11.6）仍落后于静态模型MPC，且在强漂移留出机理中仍有 3/14 台跳停（boiler、btcol、fccu），印证了标量 GRPO 低信噪比、DeltaNet 失效与区间刚度盲区五大根因。",
+  "next_title": "完成基准发布后，立即启用双卡（RTX 4090 + RTX 5090）启动下一代零可微稠密梯度黑盒训练。",
+  "next": "坚持 Hflash 零可微纯前向（torch.no_grad()）与部署端单一神经网络，补齐区间容差刚度并修复盲控 SIGN=0，以纯神经在线辨识表征与长滞后覆盖替代 DeltaNet，并用训练侧逐 CV 分解特权 Critic 驱动稠密逐阀动作梯度。"
  },
  "timeline": [
+  {
+   "date": "2026-12-03 17:18",
+   "tone": "good",
+   "text": "Upgraded AIOGym Bench across all 8 tracks (720 steps) and external commercial simulators (NeqSim 3.30, DWSIM 10.3) with genuine industrial plant-model mismatch (C^1 bijective installed-valve authority drift, residence-time transport delay shifts, valve wear/stiction, actuator degradation) and strictly-causal audited oracle MPC anchors (0 = Hold, 100 = oracle MPC, zero PID, zero >100 anchor distortion across all 20 unseen mechanistic families; supersedes all prior 360-step zero-drift scores). Stage 15B r50 leads static-model MPC on 7-track mean (44.1 vs. 43.8), 6 industrial scenes (85.9 vs. 48.0), permanent drift (66.3 vs. 39.2), 14 MIT unseen scenes (23.0 vs. 1.7), NeqSim (83.0 vs. 32.3, 100% safe), and DWSIM (45.0 vs. −38.6, 100% safe); refreshed all 5 Hflash 720-step replays.",
+   "text_zh": "全面升级 AIOGym Bench 全 8 赛道（720 步）及外部商业动态仿真（NeqSim 3.30、DWSIM 10.3），加入真实工业失配（保单调保界阀门流量特性漂移、滞留时间纯滞后增大、阀门卡涩磨损与速率退化）及通过审计的因果 oracle MPC 锚点（0 = 阀门不动，100 = oracle MPC，彻底剔除自整定PID，20 族未见机理无一例超 100 分；此前 360 步无漂移旧版成绩全部作废不再混比）。公开版 15B r50 在 7 主赛道均分（44.1 vs 43.8）、6 族工业机理（85.9 vs 48.0）、永久漂移（66.3 vs 39.2）、14 族留出机理（23.0 vs 1.7）、NeqSim（83.0 vs 32.3，零跳停）与 DWSIM（45.0 vs −38.6，零跳停）全面领先静态模型MPC，并已同步换新全部 5 组 720 步 Hflash 动态回放。"
+  },
   {
    "date": "2026-12-02 17:58",
    "tone": "good",
@@ -798,46 +804,50 @@
  ],
  "runs": [],
  "sim_rl": {
-  "state": "training",
-  "pill": "Dense black-box PoC live on RTX 4090 (Hflash no_grad + Per-CV Privileged Critic + In-Context SysID)",
-  "pill_zh": "零可微黑盒稠密梯度 PoC 已在 RTX 4090 开跑（逐 CV 特权 Critic + 在线辨识表征）",
-  "title": "2.5h falsifiable PoC replacing scalar GRPO & DeltaNet with dense per-MV action gradients",
-  "title_zh": "2.5 小时快速证伪实验：用逐 CV 特权 Critic 稠密动作梯度与纯神经在线辨识取代 GRPO 与 DeltaNet",
-  "text": "Hflash stays 100% non-differentiable (torch.no_grad) and deployment stays a single pure neural net (8.5M DenseAPCNet, zero PID/RLS/MPC). Evaluating every 30 iters on frozen H5 0–100 tracks (synth-12x5, shift-12x5, fault-12x5, unpaired-12x5, mech-heldout).",
-  "text_zh": "Hflash 全程保持零可微黑盒前向（torch.no_grad），部署端保持单一纯神经网络（8.5M DenseAPCNet，零 PID/RLS/MPC）。每 30 轮在冻结官方 H5 0–100 赛道自动验收。",
-  "expected_replay": "2026-12-02T20:30:00+08:00"
+  "state": "paused",
+  "pill": "AIOGym Bench upgrade complete · preparing dual-GPU next-gen black-box training",
+  "pill_zh": "AIOGym Bench 升级与重测收官 · 准备双卡启动下一代黑盒训练",
+  "title": "Benchmark & external commercial sim audit complete; ready for next-gen dense-gradient training on RTX 4090 + RTX 5090",
+  "title_zh": "全套基准与外部商业仿真升级审计完毕，即将启用 RTX 4090 + RTX 5090 启动下一代零可微稠密梯度训练",
+  "text": "Stage 16 GRPO and the initial dense PoC are archived; RTX 4090 (baolong) and RTX 5090 (guomao, daytime only) are ready to launch the next-gen zero-differentiable dense-gradient run evaluated directly on the upgraded 720-step AIOGym Bench.",
+  "text_zh": "第十六阶段 GRPO 与首轮 PoC 已停训归档；baolong（RTX 4090）与 guomao（RTX 5090，夜间 00:00–10:30 严格静音）就绪，即将启动面向新版 720 步 AIOGym Bench 的下一代零可微稠密梯度黑盒训练。",
+  "paused_since": "2026-12-03T17:18:00+08:00"
  },
  "tables": [
   {
    "chart": true,
-   "title": "Official AIOGym-Bench H5 tracks (0–100 scale, Stage 15B round 50 public release)",
-   "title_zh": "AIOGym-Bench H5 官方各赛道基准分（0–100 分制，第十五阶段 B 第 50 轮公开权重）",
-   "note": "0 = valves frozen, 100 = causal oracle MPC (360 steps, 100% zero-trip safety for the Model on all six evaluation tracks; 7-track mean 45.0 including 14 MIT evaluation mechanistic scenes at 64.6). Unpaired blind control (unpaired-12x5, 64 units): −4.0 at 15B r50 (+2.0 vs. r82; MPC 75.1).",
-   "note_zh": "阀门不动 0 分，oracle MPC 100 分（360 步，模型在下方全部 6 条评测赛道均为 100% 零跳停；含 14 族 MIT 评测机理场景 64.6 的 7 主赛道均分达 45.0）。完全隐藏配对盲控 unpaired-12x5（64 台）：15B 第 50 轮 −4.0（较 r82 提升 +2.0，静态模型MPC 75.1）。",
+   "title": "Official AIOGym Bench tracks (0–100 scale, 720 steps, Stage 15B r50 public release)",
+   "title_zh": "AIOGym Bench 官方各赛道基准分（0–100 分制，720 步，第十五阶段 B 第 50 轮）",
+   "note": "0 = valves frozen, 100 = causal oracle MPC. 7-track main mean: Model 44.1 vs. Static-model MPC 43.8 (Model 100% safe on all 5 synthetic + 6 industrial tracks; 78.6% safe on 14 severe-drift MIT mech vs. MPC 64.3%). Blind unpaired-12x5 (64 units): Model −11.6 (100% safe).",
+   "note_zh": "0 = 阀门不动，100 = 因果 oracle MPC。7 条主赛道均分：模型 44.1 vs 静态模型MPC 43.8（模型在全部 5 条合成赛道与 6 族工业机理均为 100% 零跳停；14 族强漂移留出机理安全率 78.6% vs MPC 64.3%）。隐藏配对盲控 unpaired-12x5（64 台）：模型 −11.6（零跳停）。",
    "cols": [
     [
-     "Eval · Attributed mech (6)",
-     "评测 · 署名机理（6）"
+     "Eval · Industrial mech (6)",
+     "评测 · 工业机理（6）"
     ],
     [
-     "shift-12x5 (32)",
+     "shift-12x5 (drift, 32)",
      "永久漂移 12×5（32）"
-    ],
-    [
-     "synth-48x20 (16)",
-     "超大规模 48×20（16）"
-    ],
-    [
-     "synth-24x10 (32)",
-     "大规模 24×10（32）"
     ],
     [
      "synth-12x5 (64)",
      "标准 12×5（64）"
     ],
     [
+     "synth-24x10 (32)",
+     "大规模 24×10（32）"
+    ],
+    [
+     "synth-48x20 (16)",
+     "超大规模 48×20（16）"
+    ],
+    [
      "fault-12x5 (32)",
      "并发故障 12×5（32）"
+    ],
+    [
+     "Eval · MIT mech (14)",
+     "评测 · 留出机理（14）"
     ]
    ],
    "rows": [
@@ -846,12 +856,13 @@
      "name": "Model (Stage 15B r50)",
      "name_zh": "模型（第十五阶段 B 第 50 轮）",
      "v": [
-      "59.5",
-      "59.7",
-      "37.9",
-      "35.6",
-      "35.5",
-      "22.4"
+      "85.9",
+      "66.3",
+      "54.0",
+      "27.4",
+      "26.9",
+      "25.2",
+      "23.0"
      ]
     },
     {
@@ -859,12 +870,13 @@
      "name": "Static-model MPC",
      "name_zh": "静态模型MPC",
      "v": [
-      "32.6",
-      "43.1",
-      "37.7",
-      "85.6",
-      "75.1",
-      "56.8"
+      "48.0",
+      "39.2",
+      "69.8",
+      "62.4",
+      "39.4",
+      "46.1",
+      "1.7"
      ]
     }
    ]
@@ -872,62 +884,90 @@
   {
    "chart": true,
    "dots": true,
-   "title": "Zero-shot evaluation mechanistic scenes (0–100 H5 scale, Stage 15B r50)",
-   "title_zh": "评测 · 未见机理场景零样本分项成绩（0–100 分制，第十五阶段 B 第 50 轮）",
-   "note": "13 evaluation mechanistic scenes excluded from training (14 MIT eval mech mean 64.6 [92.9% safe], 6 attributed eval mech mean 59.5 [100% safe]). Green dot = Model, blue tick = static-model MPC, dashed = oracle MPC (100). Note: scores >100 (e.g. Crystallizer/Debutanizer) reflect H5 v1 oracle-anchor weakness and will be replaced by audited H5 v2 anchors.",
-   "note_zh": "下方 13 类评测机理场景训练全程零接触（14 族 MIT 评测机理均分 64.6 [92.9% 安全]，6 族署名评测机理均分 59.5 [100% 零跳停]）。绿点为模型，蓝杠为静态模型MPC，虚线为 oracle MPC（100 分）。注：部分场景超 100 分系 H5 v1 旧 oracle 锚点偏弱所致，后续统一切换经审计的 H5 v2 锚点。",
+   "title": "All 20 unseen mechanistic scenes with industrial drift (0–100 AIOGym Bench, 720 steps)",
+   "title_zh": "评测 · 全部 20 族未见机理场景零样本成绩（含工业漂移，720 步，0–100 分制）",
+   "note": "All 20 evaluation ODE/DAE scenes excluded from training (14 MIT + 6 attributed; audited causal oracle MPC = 100.0 on every unit, zero scores >100). Green dot = Model (15B r50), blue tick = static-model MPC, dashed = oracle MPC (100).",
+   "note_zh": "全部 20 族评测机理装置训练全程零接触（14 族 MIT + 6 族署名；经审计的因果 oracle MPC 全员 100.0、无一例超 100 失真）。绿点为模型（15B r50），蓝杠为静态模型MPC，虚线为 oracle MPC（100 分）。",
    "cols": [
-    [
-     "Crystallizer",
-     "结晶器"
-    ],
-    [
-     "Debutanizer column",
-     "脱丁烷塔"
-    ],
     [
      "GasLib-24 pipeline",
      "GasLib 燃气管网"
+    ],
+    [
+     "Badgwell 4-stage reactor",
+     "Badgwell 多级反应器"
+    ],
+    [
+     "Data-center chiller",
+     "数据中心冷机"
+    ],
+    [
+     "Industrial refrigeration",
+     "工业制冷循环"
     ],
     [
      "Williams–Otto reactor",
      "Williams–Otto 反应器"
     ],
     [
+     "PEM electrolyzer",
+     "PEM 电解槽"
+    ],
+    [
+     "MMA polymerization",
+     "MMA 聚合釜"
+    ],
+    [
      "BSM1 wastewater",
      "BSM1 污水处理"
+    ],
+    [
+     "TEP-9 (9-MV plantwide)",
+     "TEP（9 阀门大版）"
     ],
     [
      "VAM vinyl acetate",
      "VAM 醋酸乙烯装置"
     ],
     [
-     "Benzene–Toluene col.",
-     "苯–甲苯精馏塔"
-    ],
-    [
-     "FCCU cat cracker",
-     "FCCU 催化裂化"
-    ],
-    [
      "TEP (Tennessee Eastman)",
      "TEP 田纳西–伊斯曼"
+    ],
+    [
+     "Crystallizer",
+     "结晶器"
     ],
     [
      "Methanol column",
      "甲醇精馏塔"
     ],
     [
-     "Paper headbox",
-     "造纸流浆箱"
+     "Drum boiler (2-loop)",
+     "双回路汽包锅炉"
     ],
     [
      "Fed-batch bioreactor",
      "补料分批生物反应器"
     ],
     [
-     "TEP-9 (9-MV plantwide)",
-     "TEP（9 阀门大版）"
+     "Paper headbox",
+     "造纸流浆箱"
+    ],
+    [
+     "Debutanizer column",
+     "脱丁烷塔"
+    ],
+    [
+     "FCCU cat cracker",
+     "FCCU 催化裂化"
+    ],
+    [
+     "Benzene–Toluene col.",
+     "苯–甲苯精馏塔"
+    ],
+    [
+     "Drum boiler (3-loop)",
+     "三回路汽包锅炉"
     ]
    ],
    "rows": [
@@ -936,19 +976,26 @@
      "name": "Model (Stage 15B r50)",
      "name_zh": "模型（第十五阶段 B 第 50 轮）",
      "v": [
-      "111.7",
-      "107.6",
-      "101.7",
-      "98.6",
-      "94.9",
-      "81.8",
-      "78.7",
-      "49.2",
-      "41.7",
-      "22.7",
-      "21.7",
-      "20.8",
-      "8.2"
+      "95.7",
+      "94.7",
+      "93.2",
+      "91.6",
+      "90.1",
+      "88.5",
+      "88.3",
+      "84.5",
+      "79.9",
+      "79.3",
+      "74.0",
+      "63.3",
+      "56.7",
+      "47.2",
+      "17.5",
+      "0.2",
+      "-7.6",
+      "-100.0",
+      "-100.0",
+      "-100.0"
      ]
     },
     {
@@ -956,42 +1003,94 @@
      "name": "Static-model MPC",
      "name_zh": "静态模型MPC",
      "v": [
-      "114.8",
-      "118.2",
-      "-99.9",
+      "96.3",
+      "77.8",
+      "73.1",
+      "99.6",
+      "52.2",
+      "92.3",
+      "89.5",
+      "-34.8",
+      "-44.1",
+      "-41.9",
       "100.0",
-      "99.4",
-      "96.6",
-      "97.6",
-      "49.1",
-      "43.6",
-      "97.1",
-      "49.9",
-      "101.4",
-      "15.4"
+      "31.1",
+      "95.5",
+      "-100.0",
+      "-100.0",
+      "-100.0",
+      "-100.0",
+      "27.7",
+      "-100.0",
+      "96.6"
      ]
     }
    ]
   },
   {
-   "title": "Recent black-box RL milestones on all 8 frozen H5 tracks (0–100 scale)",
-   "title_zh": "近期黑盒强化学习里程碑（全 8 条冻结 H5 赛道，0–100 分制）",
-   "note": "Exact paired 360-step scores on all 8 frozen unseen H5 tracks (0 = valves frozen, 100 = oracle MPC). Stage 15B r50 is our new public release, crossing 45.0 on the 7 main tracks (+7.2 vs. previous public r82) and 38.9 across all 8 tracks while beating r82 on 7/8 tracks and surpassing static-model MPC on 48×20 (37.9 vs. 37.7).",
-   "note_zh": "全部 8 条冻结未见 H5 赛道同场 360 步配对实测（阀门不动 0 分，oracle MPC 100 分）。第十五阶段 B 第 50 轮现为最新公开权重：7 主赛道首破 45.0（较旧版 r82 提升 +7.2）、8 赛道总均分达 38.9，7/8 赛道全面胜出旧版 r82，并在 48×20 上继续反超静态模型MPC（37.9 vs 37.7）。",
-   "rowhead": "H5 Track",
-   "rowhead_zh": "官方 H5 赛道",
+   "chart": true,
+   "title": "External independent commercial simulators (same AIOGym Bench 0–100 scale, 0 = Hold, 100 = causal oracle MPC)",
+   "title_zh": "外部独立商业动态仿真零样本成绩（与 AIOGym Bench 同口径：0 = 阀门不动，100 = 因果 oracle MPC）",
+   "note": "6 industrial-drift episodes per simulator (valve authority drift + residence-time transport delay + actuator slew degradation; 5/5 referee & anchor audits PASS). Model is 100% zero-trip safe on both NeqSim 3.30 (+50.7 vs. MPC) and DWSIM 10.3 (+83.6 vs. MPC, where MPC trips on 1/6 episode).",
+   "note_zh": "两款外部商业仿真各 6 个含真实漂移回合（阀门流量特性漂移 + 滞留纯滞后增大 + 执行器速率退化；全部 5 项物理裁判与锚点审计 PASS）。模型在 NeqSim 3.30（领先静态模型MPC +50.7）与 DWSIM 10.3（领先 +83.6，MPC 跳停 1/6 回合）均 100% 零跳停。",
    "cols": [
     [
-     "r82 (prev public)",
-     "上一公开版 r82"
+     "NeqSim 3.30 (5×5 Oil-Gas)",
+     "NeqSim 3.30（5×5 油气分离）"
     ],
     [
-     "Stage 15B r40",
+     "DWSIM 10.3 (5×3 Catalytic CSTR)",
+     "DWSIM 10.3（5×3 催化反应釜）"
+    ]
+   ],
+   "rows": [
+    {
+     "key": "net",
+     "name": "Model (Stage 15B r50, 100% safe)",
+     "name_zh": "模型（15B 第 50 轮，100% 零跳停）",
+     "v": [
+      "83.0",
+      "45.0"
+     ]
+    },
+    {
+     "key": "dmc",
+     "name": "Static-model MPC",
+     "name_zh": "静态模型MPC",
+     "v": [
+      "32.3",
+      "-38.6"
+     ]
+    }
+   ]
+  },
+  {
+   "title": "Black-box RL milestones on all 8 official 720-step AIOGym Bench tracks (0–100 scale)",
+   "title_zh": "黑盒强化学习里程碑（全 8 条官方 720 步 AIOGym Bench 赛道，0–100 分制）",
+   "note": "Strictly paired 720-step scores on identical frozen unseen packs and audited causal oracle MPC anchors (0 = Hold, 100 = oracle MPC). Public release Stage 15B r50 lifts 7-track mean +4.8 over previous public r82 (44.1 vs. 39.3) and edges past static-model MPC (43.8).",
+   "note_zh": "全 8 条冻结未见赛道 720 步同场配对实测（0 = 阀门不动，100 = 因果 oracle MPC）。公开版 15B r50 将 7 主赛道均分较旧公开版 r82 拉升 +4.8（44.1 vs 39.3）并反超静态模型MPC（43.8）。",
+   "rowhead": "AIOGym Bench Track",
+   "rowhead_zh": "AIOGym Bench 赛道",
+   "cols": [
+    [
+     "r82 (prev)",
+     "旧版 r82"
+    ],
+    [
+     "Stage 14 r8",
+     "14 第 8 轮"
+    ],
+    [
+     "15B r40",
      "15B 第 40 轮"
     ],
     [
-     "Stage 15B r50 (public)",
-     "15B 第 50 轮（公开版）"
+     "15B r50 (public)",
+     "15B 第 50 轮"
+    ],
+    [
+     "Static MPC",
+     "静态模型MPC"
     ]
    ],
    "rows": [
@@ -999,283 +1098,99 @@
      "name": "7-track main mean",
      "name_zh": "7 条主赛道均分",
      "v": [
-      "37.8",
-      "44.6",
-      "45.0"
+      "39.3",
+      "40.9",
+      "44.5",
+      "44.1",
+      "43.8"
      ]
     },
     {
-     "name": "Eval · 14 MIT mechanistic (92.9% safe)",
-     "name_zh": "评测 · 14 族 MIT 机理（92.9% 安全）",
+     "name": "Eval · 6 industrial mech (100% safe)",
+     "name_zh": "评测 · 6 族工业机理（零跳停）",
      "v": [
-      "47.9",
-      "63.2",
-      "64.6"
+      "87.3",
+      "86.1",
+      "87.2",
+      "85.9",
+      "48.0"
      ]
     },
     {
      "name": "Eval · shift-12x5 (drift, 32)",
      "name_zh": "评测 · 永久漂移 12×5（32）",
      "v": [
-      "59.6",
-      "57.9",
-      "59.7"
-     ]
-    },
-    {
-     "name": "Eval · 6 attributed mechanistic (100% safe)",
-     "name_zh": "评测 · 6 族署名机理（零跳停）",
-     "v": [
-      "61.4",
-      "60.2",
-      "59.5"
-     ]
-    },
-    {
-     "name": "synth-48x20 (extra-large, 16)",
-     "name_zh": "超大规模 48×20（16）",
-     "v": [
-      "24.0",
-      "38.5",
-      "37.9"
-     ]
-    },
-    {
-     "name": "synth-24x10 (large, 32)",
-     "name_zh": "大规模 24×10（32）",
-     "v": [
-      "24.8",
-      "35.1",
-      "35.6"
+      "69.1",
+      "68.3",
+      "65.8",
+      "66.3",
+      "39.2"
      ]
     },
     {
      "name": "synth-12x5 (standard, 64)",
      "name_zh": "标准 12×5（64）",
      "v": [
-      "31.0",
-      "31.5",
-      "35.5"
+      "46.4",
+      "50.9",
+      "49.9",
+      "54.0",
+      "69.8"
+     ]
+    },
+    {
+     "name": "synth-24x10 (large, 32)",
+     "name_zh": "大规模 24×10（32）",
+     "v": [
+      "20.0",
+      "22.1",
+      "25.9",
+      "27.4",
+      "62.4"
+     ]
+    },
+    {
+     "name": "synth-48x20 (plantwide, 16)",
+     "name_zh": "超大规模 48×20（16）",
+     "v": [
+      "12.2",
+      "13.6",
+      "33.2",
+      "26.9",
+      "39.4"
      ]
     },
     {
      "name": "fault-12x5 (faults, 32)",
      "name_zh": "并发故障 12×5（32）",
      "v": [
-      "15.8",
-      "25.5",
-      "22.4"
+      "24.1",
+      "26.9",
+      "24.1",
+      "25.2",
+      "46.1"
+     ]
+    },
+    {
+     "name": "Eval · 14 MIT mech (drift, 78.6% safe)",
+     "name_zh": "评测 · 14 族留出机理（安全 78.6%）",
+     "v": [
+      "16.1",
+      "18.5",
+      "25.4",
+      "23.0",
+      "1.7"
      ]
     },
     {
      "name": "unpaired-12x5 (blind, 64)",
      "name_zh": "隐藏配对盲控 12×5（64）",
      "v": [
-      "-6.0",
-      "-5.8",
-      "-4.0"
-     ]
-    }
-   ]
-  },
-  {
-   "chart": true,
-   "title": "Zero-shot frontier LLMs vs. Model on 6 attributed evaluation mechanistic scenes (0–100 H5 scale)",
-   "title_zh": "前沿大模型零样本对比：评测 · 6 族署名机理场景（0–100 分制）",
-   "note": "Exact same 6 frozen evaluation scenes (360 steps, 100% zero-trip safety for all five controllers); Claude uses a strict zero-leakage normalized public-obs harness (20-step history, structured JSON MV output, zero PID/MPC code): Opus ~1.7 s/step ($53.60), Haiku ~5.6 s/step ($1.48), Model ~1 ms/step ($0).",
-   "note_zh": "完全相同的 6 台冻结评测机理场景（360 步，五款控制器全部 100% 零跳停）；Claude 通过严格零泄漏公开无量纲接口与约束 JSON 直接输出阀位增量（20 步历史、无 PID/MPC 代码）：Opus 约 1.7 秒/步（$53.60）、Haiku 约 5.6 秒/步（$1.48）、模型约 1 毫秒/步（零 API 费）。",
-   "cols": [
-    [
-     "Eval · 6 attributed mech",
-     "评测 · 6 族署名机理"
-    ],
-    [
-     "GasLib-24 pipeline",
-     "GasLib 燃气管网"
-    ],
-    [
-     "VAM (312-state)",
-     "VAM 醋酸乙烯"
-    ],
-    [
-     "TEP",
-     "TEP 田纳西–伊斯曼"
-    ],
-    [
-     "TEP-9 (9-MV)",
-     "TEP（9 阀门大版）"
-    ]
-   ],
-   "rows": [
-    {
-     "key": "net",
-     "name": "Model (Stage 15B r50, ~1 ms/step)",
-     "name_zh": "模型（15B 第 50 轮，毫秒级）",
-     "v": [
-      "59.5",
-      "101.7",
-      "81.8",
-      "41.7",
-      "8.2"
-     ]
-    },
-    {
-     "key": "opus",
-     "name": "Claude Opus 5.5 (mid, fast · ~1.7 s/step)",
-     "name_zh": "Claude Opus 5.5（中档快推，~1.7 秒/步）",
-     "v": [
-      "60.7",
-      "102.5",
-      "74.8",
-      "50.1",
-      "12.0"
-     ]
-    },
-    {
-     "key": "haiku",
-     "name": "Claude Haiku 5.5 (high · ~5.6 s/step)",
-     "name_zh": "Claude Haiku 5.5（高档，~5.6 秒/步）",
-     "v": [
-      "53.2",
-      "102.1",
-      "63.4",
-      "39.7",
-      "11.1"
-     ]
-    },
-    {
-     "key": "dmc",
-     "name": "Static-model MPC",
-     "name_zh": "静态模型MPC",
-     "v": [
-      "32.6",
-      "-99.9",
-      "96.6",
-      "43.6",
-      "15.4"
-     ]
-    }
-   ]
-  },
-  {
-   "title": "Zero-shot Claude LLM audit across all 6 H5 tracks (strictly paired same-unit slices)",
-   "title_zh": "Claude 大模型全 6 赛道零样本评测（逐行严格同台配对）",
-   "rowhead": "Track (paired units)",
-   "rowhead_zh": "赛道（同台配对）",
-   "note": "Every row compares controllers on the exact same frozen evaluation units (360 steps, 20-step LLM history window; total API budget $184.08). Subset rows are NOT directly comparable to full-track Model 15B r50 scores (reference only: 6 attributed mech 59.5, 14 MIT mech 64.6, synth-12x5 35.5, shift 59.7, fault 22.4, blind −4.0).",
-   "note_zh": "每行数字均在完全相同的冻结评测装置上配对测得（360 步、大模型 20 步历史窗，总实验预算 $184.08）。子集行不与全量均分混比（模型 15B 第 50 轮全量仅作参考：6 族署名机理 59.5、14 族 MIT 机理 64.6、标准 12×5 35.5、漂移 59.7、故障 22.4、盲控 −4.0）。",
-   "cols": [
-    [
-     "Opus 5.5",
-     "Opus 5.5"
-    ],
-    [
-     "Haiku 5.5",
-     "Haiku 5.5"
-    ],
-    [
-     "Static MPC",
-     "静态MPC"
-    ]
-   ],
-   "rows": [
-    {
-     "name": "Eval · 6 attributed mech (all 6/6, 100% safe)",
-     "name_zh": "评测 · 6 族署名机理（全 6 台，零跳停）",
-     "v": [
-      "60.7",
-      "53.2",
-      "32.6"
-     ]
-    },
-    {
-     "name": "Eval · 14 MIT mech (all 14/14 · Haiku 71.4% safe)",
-     "name_zh": "评测 · 14 族 MIT 机理（全 14 台·Haiku 安全 71.4%）",
-     "v": [
-      "—",
-      "16.2",
-      "87.3"
-     ]
-    },
-    {
-     "name": "Eval · 4 MIT mech paired (WO / BT / BSM1 / FCCU)",
-     "name_zh": "评测 · 4 厂机理同台（WO/苯甲苯/BSM1/FCCU）",
-     "v": [
-      "50.7",
-      "30.8",
-      "98.9"
-     ]
-    },
-    {
-     "name": "synth-12x5 (first 4 paired)",
-     "name_zh": "标准 12×5（前 4 台同台）",
-     "v": [
-      "-29.4",
-      "-27.7",
-      "50.4"
-     ]
-    },
-    {
-     "name": "synth-12x5 (first 16)",
-     "name_zh": "标准 12×5（前 16 台）",
-     "v": [
-      "—",
-      "2.7",
-      "100.4"
-     ]
-    },
-    {
-     "name": "shift-12x5 (first 2 paired)",
-     "name_zh": "永久漂移（前 2 台同台）",
-     "v": [
-      "14.3",
-      "41.0",
-      "49.4"
-     ]
-    },
-    {
-     "name": "shift-12x5 (first 8)",
-     "name_zh": "永久漂移（前 8 台）",
-     "v": [
-      "—",
-      "-21.4",
-      "46.6"
-     ]
-    },
-    {
-     "name": "fault-12x5 (first 2 paired)",
-     "name_zh": "并发故障（前 2 台同台）",
-     "v": [
-      "-24.8",
-      "-26.5",
-      "47.2"
-     ]
-    },
-    {
-     "name": "fault-12x5 (first 8)",
-     "name_zh": "并发故障（前 8 台）",
-     "v": [
-      "—",
-      "-75.1",
-      "57.2"
-     ]
-    },
-    {
-     "name": "unpaired-12x5 (first 2 paired, blind)",
-     "name_zh": "盲控 12×5（前 2 台同台）",
-     "v": [
-      "-100.0",
-      "-100.0",
-      "4.3"
-     ]
-    },
-    {
-     "name": "unpaired-12x5 (first 8, blind)",
-     "name_zh": "盲控 12×5（前 8 台）",
-     "v": [
-      "—",
-      "-55.7",
-      "106.7"
+      "-4.9",
+      "-5.1",
+      "-7.2",
+      "-11.6",
+      "—"
      ]
     }
    ]
@@ -1291,6 +1206,11 @@
    "file": "sim-median-replay.json",
    "label": "Typical plant",
    "label_zh": "一般装置"
+  },
+  {
+   "file": "sim-shift-replay.json",
+   "label": "Permanent drift",
+   "label_zh": "永久漂移装置"
   },
   {
    "file": "sim-tep-replay.json",
@@ -1534,18 +1454,18 @@
   }
  ],
  "exam_note": {
-  "en": "All charts, tables, evolution curve endpoints, all 4 replays, and public weights (GitHub / Hugging Face / ModelScope) are strictly aligned to Stage 15B r50 (cumulative round 151: 7-track 45.0, 14 MIT evaluation mechanistic scenes 64.6, 6 attributed evaluation mechanistic scenes 59.5, 48×20 37.9). Stage 16 r10 regressed on 4/8 tracks (7-track 44.45) and was stopped.",
-  "zh": "下方柱状/点图、表格、进化曲线终点、全部 4 组动态回放及全平台开源权重均严格统一为第十五阶段 B 第 50 轮（累计第 151 轮：7 主赛道 45.0、14 族 MIT 评测机理 64.6、6 族署名评测机理 59.5、48×20 达 37.9）。第十六阶段 r10 在 4/8 赛道倒退（7 主赛道 44.45），已停训不计入公开版。"
+  "en": "All charts, tables, evolution curve endpoints, all 5 replays, and open weights are aligned to Stage 15B r50 on the upgraded 720-step AIOGym Bench (0 = valves frozen, 100 = causal oracle MPC; industrial plant-model drift active on all mechanistic & external commercial suites; prior 360-step zero-drift scores are superseded).",
+  "zh": "下方全部图表、进化曲线、5 组 720 步动态回放及开源权重均严格统一为第十五阶段 B 第 50 轮在升级版 AIOGym Bench 上的配对实测（0 = 阀门不动，100 = 因果 oracle MPC；机理与商业仿真均含真实工业工况漂移；此前 360 步无漂移旧成绩已作废）。"
  },
  "curve": {
-  "title": "Black-box RL official AIOGym-Bench H5 0–100 lineage (12B r0→82 → 14 r8 → 15 r11 → 15B r50 [151])",
-  "title_zh": "黑盒强化学习官方 AIOGym-Bench H5 0–100 分进化曲线（12B r0→82 → 14 r8 → 15 r11 → 15B r50 [151]）",
-  "note": "Every checkpoint is scored on the exact same frozen evaluation H5 tracks (360 steps, strictly excluded from training) with 0 = valves frozen and 100 = oracle MPC. Rounds 0–82: Stage 12B; 90: Stage 14 r8; 101: Stage 15 r11; 111–151: Stage 15B r10→r50 (current public release, 7-track 45.0; later Stage 16 GRPO oscillated flat and was halted).",
-  "note_zh": "全部轮次均在同一套冻结评测 H5 赛道（360 步、训练全程零接触）与同一套 0 分（阀门不动）/ 100 分（oracle MPC）锚点上评测。0–82 轮为 12B，90 为 14 r8，101 为 15 r11，111–151 为 15B r10→r50（当前公开版，7 主赛道 45.0；后续第十六阶段 GRPO 横盘回落已止损停训）。",
+  "title": "Black-box RL official AIOGym Bench 0–100 lineage (720 steps, 12B r0→82 → 14 r8 → 15B r10→r50 [151])",
+  "title_zh": "黑盒强化学习官方 AIOGym Bench 0–100 分进化曲线（720 步，12B r0→82 → 14 r8 → 15B r10→r50 [151]）",
+  "note": "Every checkpoint is scored on the exact same frozen 720-step AIOGym Bench evaluation tracks (strictly excluded from training) with 0 = valves frozen and 100 = causal oracle MPC. Rounds 0–82: Stage 12B; 90: Stage 14 r8; 111–151: Stage 15B r10→r50 (current public release).",
+  "note_zh": "全部轮次均在同一套冻结 720 步 AIOGym Bench 评测赛道（训练全程零接触）与同一套 0 分（阀门不动）/ 100 分（因果 oracle MPC）锚点上配对评测。0–82 轮为 12B，90 为 14 r8，111–151 为 15B r10→r50（当前公开版）。",
   "ymin": -20,
   "ymax": 105,
-  "x_label": "Cumulative RL outer round (0–82: 12B · 90: 14 · 101: 15 · 151: public Stage 15B r50)",
-  "x_label_zh": "累计黑盒强化学习合并轮数（0–82：12B · 90：14 · 101：15 · 151：公开版 15B r50）",
+  "x_label": "Cumulative RL outer round (0–82: 12B · 90: 14 · 111–151: Stage 15B r10→r50)",
+  "x_label_zh": "累计黑盒强化学习合并轮数（0–82：12B · 90：14 · 111–151：第十五阶段 B r10→r50）",
   "series": [
    {
     "key": "all",
@@ -1581,111 +1501,84 @@
   "points": [
    [
     0,
-    27.2,
-    60.1,
-    15.3,
-    12.6,
-    14.3,
-    -4.2
-   ],
-   [
-    15,
-    30.4,
-    60.6,
-    19.0,
-    15.5,
-    12.7,
-    -6.1
+    41.4,
+    68.5,
+    16.5,
+    5.8,
+    18.8,
+    -7.2
    ],
    [
     34,
-    30.7,
-    57.5,
-    21.8,
-    9.6,
-    21.3,
-    3.1
-   ],
-   [
-    57,
-    29.6,
-    56.9,
-    25.2,
-    16.0,
-    21.0,
-    0.6
+    41.1,
+    68.4,
+    18.6,
+    7.2,
+    24.8,
+    -4.3
    ],
    [
     82,
-    31.0,
-    59.6,
-    24.8,
-    24.0,
-    15.8,
-    -6.0
+    46.4,
+    69.0,
+    20.0,
+    12.2,
+    24.1,
+    -4.8
    ],
    [
     90,
-    35.2,
-    59.5,
-    26.1,
-    24.8,
-    18.7,
-    4.3
-   ],
-   [
-    101,
-    36.4,
-    59.9,
-    27.7,
-    28.9,
-    21.7,
-    -2.2
+    50.9,
+    68.3,
+    22.1,
+    13.6,
+    26.9,
+    -5.0
    ],
    [
     111,
-    34.4,
-    60.8,
-    28.3,
-    29.9,
-    21.6,
-    -2.4
+    47.5,
+    69.0,
+    22.0,
+    20.1,
+    23.6,
+    -9.5
    ],
    [
     121,
-    32.2,
-    58.2,
-    31.5,
-    26.6,
-    26.6,
-    -0.8
+    47.9,
+    67.2,
+    23.4,
+    25.4,
+    26.2,
+    -6.0
    ],
    [
     131,
-    35.0,
-    58.7,
-    34.5,
-    27.9,
-    26.4,
-    -4.7
+    50.1,
+    67.7,
+    24.0,
+    28.4,
+    24.4,
+    -5.9
    ],
    [
     141,
-    31.5,
-    57.9,
-    35.1,
-    38.5,
-    25.5,
-    -5.8
+    49.9,
+    65.8,
+    25.9,
+    33.2,
+    24.1,
+    -7.2
    ],
    [
     151,
-    35.5,
-    59.7,
-    35.6,
-    37.9,
-    22.4,
-    -4.0
+    54.0,
+    66.3,
+    27.4,
+    26.9,
+    25.2,
+    -11.6
    ]
   ],
   "refs": [
@@ -1697,7 +1590,7 @@
    {
     "name": "Static-model MPC (12×5)",
     "name_zh": "静态模型MPC（12×5）",
-    "v": 75.1
+    "v": 69.8
    }
   ]
  },

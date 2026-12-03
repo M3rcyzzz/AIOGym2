@@ -47,7 +47,7 @@ def _run_unit_candidate(args: tuple[str, int, str, int]) -> dict[str, Any]:
     elif cand_name == "exact_linear_now":
         res = priv.run(
             sub,
-            ExactLinearNow(horizon=40, relinearize_every=30, auto_horizon=False, fast_mech_free=True),
+            ExactLinearNow(horizon=40, relinearize_every=20, auto_horizon=False, fast_mech_free=True),
             steps=steps,
         )
     elif cand_name == "exact_linear_damped":
@@ -57,16 +57,63 @@ def _run_unit_candidate(args: tuple[str, int, str, int]) -> dict[str, Any]:
                 horizon=40,
                 move_suppression=3.0,
                 zone_backoff=0.10,
-                relinearize_every=30,
+                relinearize_every=20,
                 auto_horizon=False,
                 fast_mech_free=True,
+            ),
+            steps=steps,
+        )
+    elif cand_name == "exact_linear_heavy":
+        res = priv.run(
+            sub,
+            ExactLinearNow(
+                horizon=40,
+                move_suppression=8.0,
+                zone_backoff=0.10,
+                relinearize_every=15,
+                auto_horizon=False,
+                fast_mech_free=True,
+            ),
+            steps=steps,
+        )
+    elif cand_name == "exact_linear_smith":
+        res = priv.run(
+            sub,
+            ExactLinearNow(
+                horizon=60,
+                move_suppression=20.0,
+                zone_backoff=0.10,
+                relinearize_every=15,
+                use_steady_layer=False,
+                auto_horizon=False,
+                fast_mech_free=True,
+                obs_gain=0.28,
+                integ_l1=0.18,
+                integ_l2=0.008,
+            ),
+            steps=steps,
+        )
+    elif cand_name == "exact_linear_ultra":
+        res = priv.run(
+            sub,
+            ExactLinearNow(
+                horizon=60,
+                move_suppression=80.0,
+                zone_backoff=0.10,
+                relinearize_every=20,
+                use_steady_layer=False,
+                auto_horizon=False,
+                fast_mech_free=True,
+                obs_gain=0.25,
+                integ_l1=0.15,
+                integ_l2=0.005,
             ),
             steps=steps,
         )
     elif cand_name == "oracle_nmpc":
         res = priv.run(
             sub,
-            OracleNMPC(horizon=8, iters=3, every=90, linear_horizon=40, auto_horizon=False),
+            OracleNMPC(horizon=8, iters=3, every=60, linear_horizon=40, auto_horizon=False),
             steps=steps,
         )
     else:
@@ -108,7 +155,16 @@ def build_suite_parallel(suite_name: str, n_units: int, steps: int, out_dir: Pat
             h.update(t.detach().cpu().numpy().tobytes())
     batch_sha256 = h.hexdigest()
 
-    cands = ("oracle_nmpc", "exact_linear_now", "exact_linear_damped", "static_mpc", "hold")
+    cands = (
+        "oracle_nmpc",
+        "exact_linear_now",
+        "exact_linear_damped",
+        "exact_linear_heavy",
+        "exact_linear_smith",
+        "exact_linear_ultra",
+        "static_mpc",
+        "hold",
+    )
     pnames = list(batches[0].meta.get("plant_names") or [f"u{i}" for i in range(n_units)])
     slow_order = {"vam": 0, "refrig": 1, "tep": 2, "tep9": 3, "gaslib": 4, "bsm1": 5, "debut": 6, "meoh": 7}
     unit_order = sorted(range(n_units), key=lambda i: slow_order.get(str(pnames[i]).lower(), 50))
@@ -127,10 +183,19 @@ def build_suite_parallel(suite_name: str, n_units: int, steps: int, out_dir: Pat
     oracle_safe_count = 0
     oracle_out = 0.0
     oracle_act = 0.0
-    anchor_sources = ["exact_linear_now", "oracle_nmpc", "exact_linear_damped", "static_mpc"]
+    pool_names = (
+        "exact_linear_now",
+        "oracle_nmpc",
+        "exact_linear_damped",
+        "exact_linear_heavy",
+        "exact_linear_smith",
+        "exact_linear_ultra",
+        "static_mpc",
+    )
+    anchor_sources = list(pool_names)
     used_hold = False
     for u in range(n_units):
-        pool_c = [results[(u, c)] for c in ("exact_linear_now", "oracle_nmpc", "exact_linear_damped", "static_mpc")]
+        pool_c = [results[(u, c)] for c in pool_names]
         best = min(pool_c, key=lambda d: d["loss"])
         if results[(u, "hold")]["loss"] < best["loss"]:
             best = results[(u, "hold")]
@@ -177,6 +242,9 @@ def build_suite_parallel(suite_name: str, n_units: int, steps: int, out_dir: Pat
         "exact_linear_now_losses": _arr("exact_linear_now", "loss"),
         "oracle_nmpc_losses": _arr("oracle_nmpc", "loss"),
         "exact_linear_damped_losses": _arr("exact_linear_damped", "loss"),
+        "exact_linear_heavy_losses": _arr("exact_linear_heavy", "loss"),
+        "exact_linear_smith_losses": _arr("exact_linear_smith", "loss"),
+        "exact_linear_ultra_losses": _arr("exact_linear_ultra", "loss"),
         "static_mpc_losses": static_l,
         "hold_losses": hold_l,
         "oracle_safe_pct": 100.0 * oracle_safe_count / max(n_units, 1),

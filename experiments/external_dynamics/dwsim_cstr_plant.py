@@ -157,6 +157,12 @@ class DwsimCstrEnv(ExternalEnv):
         self._feed_p_delta_bar: float = 0.0
         self._feed_t_delta_c: float = 0.0
         self._prod_p_delta_bar: float = 0.0
+        self._mv_eff: np.ndarray = np.ones(3, dtype=np.float64)
+        self._mv_gamma: np.ndarray = np.ones(3, dtype=np.float64)
+        self._mv_bias: np.ndarray = np.zeros(3, dtype=np.float64)
+        self._mv_slew_mult: np.ndarray = np.ones(3, dtype=np.float64)
+        self._mv_delay: np.ndarray = np.zeros(3, dtype=np.int64)
+        self._u_hist: list[np.ndarray] = []
         y0 = self.reset()
         self.config = PlantConfig(
             name="DWSIM10_Catalytic_CSTR_5x3",
@@ -217,8 +223,68 @@ class DwsimCstrEnv(ExternalEnv):
         self._feed_p_delta_bar = 0.0
         self._feed_t_delta_c = 0.0
         self._prod_p_delta_bar = 0.0
+        self._mv_eff = np.ones(3, dtype=np.float64)
+        self._mv_gamma = np.ones(3, dtype=np.float64)
+        self._mv_bias = np.zeros(3, dtype=np.float64)
+        self._mv_slew_mult = np.ones(3, dtype=np.float64)
+        self._mv_delay = np.zeros(3, dtype=np.int64)
+        self._u_hist = [self.config.u0.copy() for _ in range(16)] if hasattr(self, "config") else []
         self._started = False
         return self._read_y()
+
+    def set_equipment_drift(
+        self,
+        *,
+        mv_eff: np.ndarray | list[float] | None = None,
+        mv_gamma: np.ndarray | list[float] | None = None,
+        mv_bias: np.ndarray | list[float] | None = None,
+        mv_slew_mult: np.ndarray | list[float] | None = None,
+        mv_delay: np.ndarray | list[int] | None = None,
+    ) -> None:
+        if mv_eff is not None:
+            self._mv_eff = np.asarray(mv_eff, dtype=np.float64).copy()
+        if mv_gamma is not None:
+            self._mv_gamma = np.asarray(mv_gamma, dtype=np.float64).copy()
+        if mv_bias is not None:
+            self._mv_bias = np.asarray(mv_bias, dtype=np.float64).copy()
+        if mv_slew_mult is not None:
+            self._mv_slew_mult = np.asarray(mv_slew_mult, dtype=np.float64).copy()
+        if mv_delay is not None:
+            self._mv_delay = np.clip(np.asarray(mv_delay, dtype=np.int64), 0, 12).copy()
+
+    def _effective_u(self, u: np.ndarray) -> np.ndarray:
+        """C^1 bijective installed-valve-authority curve on [mv_lo, mv_hi] anchored at u0 (exact identity at t=0)."""
+        cfg = self.config
+        lo, hi = cfg.mv_lo, cfg.mv_hi
+        span = np.maximum(hi - lo, 1e-12)
+        z = np.clip((np.asarray(u, dtype=np.float64) - lo) / span, 0.0, 1.0)
+        z0 = np.clip((cfg.u0 - lo) / span, 1e-4, 1.0 - 1e-4)
+        g = np.clip(self._mv_eff, 0.15, 6.0)
+        hi_m = z >= z0
+        sp = np.clip((z - z0) / (1.0 - z0), 0.0, 1.0)
+        sm = np.clip((z0 - z) / z0, 0.0, 1.0)
+        fp = z0 + (1.0 - z0) * (g * sp) / np.maximum(1.0 + (g - 1.0) * sp, 1e-9)
+        fm = z0 - z0 * (g * sm) / np.maximum(1.0 + (g - 1.0) * sm, 1e-9)
+        z_eff = np.clip(np.where(hi_m, fp, fm) + self._mv_bias, 0.0, 1.0)
+        return lo + span * z_eff
+
+    def current_mv_gain_scale(self, u: np.ndarray) -> np.ndarray:
+        """Exact C^1 analytical derivative d(u_eff)/du > 0 everywhere on [mv_lo, mv_hi]."""
+        cfg = self.config
+        lo, hi = cfg.mv_lo, cfg.mv_hi
+        span = np.maximum(hi - lo, 1e-12)
+        z = np.clip((np.asarray(u, dtype=np.float64) - lo) / span, 0.0, 1.0)
+        z0 = np.clip((cfg.u0 - lo) / span, 1e-4, 1.0 - 1e-4)
+        g = np.clip(self._mv_eff, 0.15, 6.0)
+        s = np.where(z >= z0, np.clip((z - z0) / (1.0 - z0), 0.0, 1.0), np.clip((z0 - z) / z0, 0.0, 1.0))
+        denom = np.maximum(1.0 + (g - 1.0) * s, 1e-6)
+        return g / (denom * denom)
+
+    def current_slew_mult(self) -> np.ndarray:
+        return self._mv_slew_mult.copy()
+
+    def current_mv_delay(self) -> np.ndarray:
+        return self._mv_delay.copy()
 
     def current_disturbance(self) -> np.ndarray:
         """Normalized causal external disturbance vector [feed_P, feed_T, prod_P] (privileged oracle only)."""
@@ -263,9 +329,19 @@ class DwsimCstrEnv(ExternalEnv):
         try:
             M = _DWSIM_MODS
             objs = self._st["objs"]
-            objs["V-01"].OpeningPct = float(u[0])
-            objs["V-02"].OpeningPct = float(u[1])
-            objs["e1"].EnergyFlow = float(u[2])
+            ue_now = self._effective_u(u)
+            if not self._u_hist:
+                self._u_hist = [self.config.u0.copy() for _ in range(16)]
+            self._u_hist.append(ue_now.copy())
+            if len(self._u_hist) > 24:
+                self._u_hist.pop(0)
+            ue = np.empty_like(ue_now)
+            for j in range(3):
+                dj = int(min(max(0, self._mv_delay[j]), len(self._u_hist) - 1))
+                ue[j] = self._u_hist[-1 - dj][j]
+            objs["V-01"].OpeningPct = float(ue[0])
+            objs["V-02"].OpeningPct = float(ue[1])
+            objs["e1"].EnergyFlow = float(ue[2])
             ro = M["IntegratorRunOptions"]()
             ro.RestoreInitialState = False
             ro.EnableHistorian = False
@@ -287,7 +363,7 @@ class DwsimCstrEnv(ExternalEnv):
 
 
 def dwsim_cstr_episodes(steps: int = 150) -> list[EpisodeSpec]:
-    """Six paired multi-objective CSTR industrial episodes (7.5 min each at dt=3s)."""
+    """Six paired multi-objective CSTR industrial episodes with genuine plant-model mismatch (7.5 min each at dt=3s)."""
 
     def _const_sp(k: int, y0: np.ndarray) -> np.ndarray:
         return y0.copy()
@@ -295,69 +371,115 @@ def dwsim_cstr_episodes(steps: int = 150) -> list[EpisodeSpec]:
     def _ep1_sp(k: int, y0: np.ndarray) -> np.ndarray:
         sp = y0.copy()
         if 15 <= k < 80:
-            sp[0] = 70.0   # Throughput +7.2 kg/s
-            sp[2] = 78.0   # Temp +2.6 C
+            sp[0] = 71.0   # Throughput +8.2 kg/s
+            sp[2] = 78.2   # Temp +2.8 C
         elif k >= 80:
-            sp[0] = 55.0   # Throughput -7.8 kg/s
-            sp[2] = 73.0   # Temp -2.4 C
+            sp[0] = 54.0   # Throughput -8.8 kg/s
+            sp[2] = 72.8   # Temp -2.6 C
         return sp
+
+    def _ep1_dist(k: int, env: DwsimCstrEnv) -> None:
+        if 15 <= k <= 35:
+            f = (k - 15) / 20.0
+            # Progressive monotone V-01 erosion (3.2x) + V-02 plugging (0.36x) + jacket fouling (0.32x) + transport delay (+3..4 steps)
+            env.set_equipment_drift(
+                mv_eff=1.0 + np.array([2.20, -0.64, -0.68]) * f,
+                mv_delay=np.round(np.array([3, 3, 4]) * f).astype(np.int64),
+            )
 
     def _ep2_dist(k: int, env: DwsimCstrEnv) -> None:
         if k == 15:
-            env.set_disturbances(feed_p_delta_bar=+4.0)
+            env.set_disturbances(feed_p_delta_bar=+4.2)
         elif k == 80:
-            env.set_disturbances(feed_p_delta_bar=-3.5)
+            env.set_disturbances(feed_p_delta_bar=-3.8)
+        if 15 <= k <= 35:
+            f = (k - 15) / 20.0
+            env.set_equipment_drift(
+                mv_eff=1.0 + np.array([2.25, -0.62, -0.66]) * f,
+                mv_slew_mult=1.0 - np.array([0.0, 0.58, 0.0]) * f,
+                mv_delay=np.round(np.array([4, 3, 4]) * f).astype(np.int64),
+            )
 
     def _ep3_dist(k: int, env: DwsimCstrEnv) -> None:
         if k == 15:
-            env.set_disturbances(feed_t_delta_c=+9.0)
+            env.set_disturbances(feed_t_delta_c=+9.5)
         elif k == 80:
-            env.set_disturbances(feed_t_delta_c=-8.0)
+            env.set_disturbances(feed_t_delta_c=-8.5)
+        if 15 <= k <= 35:
+            f = (k - 15) / 20.0
+            env.set_equipment_drift(
+                mv_eff=1.0 + np.array([-0.62, 2.20, -0.68]) * f,
+                mv_slew_mult=1.0 - np.array([0.0, 0.0, 0.50]) * f,
+                mv_delay=np.round(np.array([3, 4, 4]) * f).astype(np.int64),
+            )
 
     def _ep4_sp(k: int, y0: np.ndarray) -> np.ndarray:
         sp = y0.copy()
         if 15 <= k < 80:
-            sp[1] = 27.6   # Pressure -1.5 bar
-            sp[2] = 79.0   # Temp +3.6 C
+            sp[1] = 27.5   # Pressure -1.6 bar
+            sp[2] = 79.2   # Temp +3.8 C
         elif k >= 80:
-            sp[1] = 30.6   # Pressure +1.5 bar
-            sp[2] = 72.5   # Temp -2.9 C
+            sp[1] = 30.7   # Pressure +1.6 bar
+            sp[2] = 72.3   # Temp -3.1 C
         return sp
+
+    def _ep4_dist(k: int, env: DwsimCstrEnv) -> None:
+        if 15 <= k <= 35:
+            f = (k - 15) / 20.0
+            env.set_equipment_drift(
+                mv_eff=1.0 + np.array([-0.62, 2.30, -0.66]) * f,
+                mv_slew_mult=1.0 - np.array([0.50, 0.0, 0.45]) * f,
+                mv_delay=np.round(np.array([3, 4, 4]) * f).astype(np.int64),
+            )
 
     def _ep5_dist(k: int, env: DwsimCstrEnv) -> None:
         if k == 15:
-            env.set_disturbances(prod_p_delta_bar=+3.0)
+            env.set_disturbances(prod_p_delta_bar=+3.2)
         elif k == 80:
-            env.set_disturbances(prod_p_delta_bar=-2.5)
+            env.set_disturbances(prod_p_delta_bar=-2.8)
+        if 15 <= k <= 35:
+            f = (k - 15) / 20.0
+            env.set_equipment_drift(
+                mv_eff=1.0 + np.array([2.20, -0.64, -0.60]) * f,
+                mv_slew_mult=1.0 - np.array([0.0, 0.60, 0.0]) * f,
+                mv_delay=np.round(np.array([4, 3, 3]) * f).astype(np.int64),
+            )
 
     def _ep6_sp(k: int, y0: np.ndarray) -> np.ndarray:
         sp = y0.copy()
         if 15 <= k < 60:
-            sp[0] = 69.0
-            sp[2] = 77.5
+            sp[0] = 69.5
+            sp[2] = 77.8
         elif 60 <= k < 105:
-            sp[0] = 57.0
-            sp[1] = 28.0
-            sp[2] = 74.0
+            sp[0] = 56.5
+            sp[1] = 27.8
+            sp[2] = 73.8
         elif k >= 105:
-            sp[0] = 66.0
-            sp[1] = 30.0
-            sp[2] = 78.5
+            sp[0] = 66.5
+            sp[1] = 30.2
+            sp[2] = 78.8
         return sp
 
     def _ep6_dist(k: int, env: DwsimCstrEnv) -> None:
         if k == 15:
-            env.set_disturbances(feed_p_delta_bar=+3.0, feed_t_delta_c=+5.0)
+            env.set_disturbances(feed_p_delta_bar=+3.2, feed_t_delta_c=+5.5)
         elif k == 60:
-            env.set_disturbances(feed_p_delta_bar=-2.5, feed_t_delta_c=-6.0, prod_p_delta_bar=+2.0)
+            env.set_disturbances(feed_p_delta_bar=-2.8, feed_t_delta_c=-6.5, prod_p_delta_bar=+2.2)
         elif k == 105:
-            env.set_disturbances(feed_p_delta_bar=+2.0, feed_t_delta_c=+4.0, prod_p_delta_bar=-1.5)
+            env.set_disturbances(feed_p_delta_bar=+2.2, feed_t_delta_c=+4.5, prod_p_delta_bar=-1.8)
+        if 15 <= k <= 40:
+            f = (k - 15) / 25.0
+            env.set_equipment_drift(
+                mv_eff=1.0 + np.array([2.25, -0.62, -0.66]) * f,
+                mv_slew_mult=1.0 - np.array([0.0, 0.55, 0.45]) * f,
+                mv_delay=np.round(np.array([4, 3, 4]) * f).astype(np.int64),
+            )
 
     return [
-        EpisodeSpec("ep1_throughput_grade", steps, 15, 2001, _ep1_sp, lambda k, e: None, "Throughput (+7.2/-7.8 kg/s) + Temp SP shift, holding P/L/xAc"),
-        EpisodeSpec("ep2_feed_P_surge", steps, 15, 2002, _const_sp, _ep2_dist, "Upstream feed pressure +4.0 / -3.5 bar hydraulic-cooling upset"),
-        EpisodeSpec("ep3_feed_T_exotherm", steps, 15, 2003, _const_sp, _ep3_dist, "Feed temperature +9 / -8 C thermal-kinetic disturbance"),
-        EpisodeSpec("ep4_P_T_mimo_sp", steps, 15, 2004, _ep4_sp, lambda k, e: None, "Pressure (-1.5/+1.5 bar) + Temp (+3.6/-2.9 C) SP while holding W"),
-        EpisodeSpec("ep5_backpressure", steps, 15, 2005, _const_sp, _ep5_dist, "Downstream header back-pressure +3.0 / -2.5 bar disturbance"),
-        EpisodeSpec("ep6_combined_stress", steps, 15, 2006, _ep6_sp, _ep6_dist, "3-segment combined feed P/T + back-pressure + MIMO SP steps"),
+        EpisodeSpec("ep1_throughput_grade_wear", steps, 15, 2001, _ep1_sp, _ep1_dist, "Throughput/Temp grade shift + V-01/V-02 valve wear & jacket fouling"),
+        EpisodeSpec("ep2_feed_P_surge_fouling", steps, 15, 2002, _const_sp, _ep2_dist, "Feed pressure surge + valve erosion/fouling & sluggish outlet valve"),
+        EpisodeSpec("ep3_feed_T_exotherm_drift", steps, 15, 2003, _const_sp, _ep3_dist, "Feed temperature exotherm + severe jacket UA drift & nonlinear trim"),
+        EpisodeSpec("ep4_P_T_mimo_trim_drift", steps, 15, 2004, _ep4_sp, _ep4_dist, "Pressure/Temp MIMO SP + all-channel trim & capacity mismatch"),
+        EpisodeSpec("ep5_backpressure_sluggish", steps, 15, 2005, _const_sp, _ep5_dist, "Downstream back-pressure swing + V-02 plugging & slew degradation"),
+        EpisodeSpec("ep6_combined_mismatch", steps, 15, 2006, _ep6_sp, _ep6_dist, "3-segment feed P/T + back-pressure + MIMO SP + severe equipment drift"),
     ]

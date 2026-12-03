@@ -77,6 +77,36 @@ def valve_flow_inv(q: torch.Tensor, gam: torch.Tensor, eps_u: float = EPS_U) -> 
     return inner ** (1.0 / gam) - eps_u
 
 
+def valve_authority(q: torch.Tensor, q0: torch.Tensor, gain: torch.Tensor) -> torch.Tensor:
+    """C^1 monotone bijective installed-valve-authority curve on [0, 1] anchored at q0 with slope `gain` at q0.
+
+    Maps 0 -> 0, q0 -> q0, 1 -> 1 strictly monotonically with zero premature saturation clamping.
+    Exact identity when gain == 1.
+    """
+    g = gain.clamp(0.15, 6.0)
+    q_c = q.clamp(0.0, 1.0)
+    q0_c = q0.clamp(1e-4, 1.0 - 1e-4)
+    hi = q_c >= q0_c
+    sp = ((q_c - q0_c) / (1.0 - q0_c)).clamp(0.0, 1.0)
+    sm = ((q0_c - q_c) / q0_c).clamp(0.0, 1.0)
+    fp = q0_c + (1.0 - q0_c) * (g * sp) / (1.0 + (g - 1.0) * sp).clamp_min(1e-9)
+    fm = q0_c - q0_c * (g * sm) / (1.0 + (g - 1.0) * sm).clamp_min(1e-9)
+    return torch.where(hi, fp, fm).clamp(0.0, 1.0)
+
+
+def valve_authority_deriv(q: torch.Tensor, q0: torch.Tensor, gain: torch.Tensor) -> torch.Tensor:
+    """Exact C^1 analytical derivative d(valve_authority)/dq > 0 everywhere on [0, 1]."""
+    g = gain.clamp(0.15, 6.0)
+    q_c = q.clamp(0.0, 1.0)
+    q0_c = q0.clamp(1e-4, 1.0 - 1e-4)
+    hi = q_c >= q0_c
+    sp = ((q_c - q0_c) / (1.0 - q0_c)).clamp(0.0, 1.0)
+    sm = ((q0_c - q_c) / q0_c).clamp(0.0, 1.0)
+    s = torch.where(hi, sp, sm)
+    denom = (1.0 + (g - 1.0) * s).clamp_min(1e-6)
+    return g / (denom * denom)
+
+
 # ---------------------------------------------------------------- 4-family smooth output curves
 def apply_output_curve(
     v: torch.Tensor,
@@ -311,6 +341,7 @@ def _advance_mech_groups(
     seg: torch.Tensor,
     k: int,
     guard_mode: Literal["adaptive", "static_guarded", "fixed"] = "adaptive",
+    din_shift: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     ncv = batch.ncv
     n, mx = batch.n, st.mx
@@ -319,7 +350,12 @@ def _advance_mech_groups(
     for g in batch.mech_groups:
         i, ar, m = g.idx, g.ar, g.m
         hist = torch.cat((buf[i], buf.new_zeros(i.numel(), batch.dmax + 1, 1)), dim=2)
-        win = g.wbase + g.wscale * hist[ar[:, None], g.din.clamp_max(batch.dmax), g.chan]
+        if din_shift is not None:
+            is_mv = g.chan < batch.nmv
+            din_eff = torch.where(is_mv, g.din + din_shift[i].round().long(), g.din).clamp(0, batch.dmax)
+        else:
+            din_eff = g.din.clamp_max(batch.dmax)
+        win = g.wbase + g.wscale * hist[ar[:, None], din_eff, g.chan]
         sg = seg[i]
         w_ramp = ((k + 1 - batch.seg_k[i, sg]).to(buf.dtype) / batch.ramp[i, sg].clamp_min(1.0)).clamp(0.0, 1.0)[:, None]
         p0, p1 = g.P[ar, (sg - 1).clamp_min(0)], g.P[ar, sg]
@@ -427,7 +463,12 @@ def step_linear(
             fs_eff = fs_eff * (1.0 + c["c_seat"] * torch.exp(-st.xv.clamp_min(0.0) / 0.12))
         xv = torch.where(dl.abs() > fs_eff, ua - torch.sign(dl) * P["fd"], st.xv).clamp(0.0, 1.0)
         xv = torch.where(stick_mv, st.xv, xv)
-        ue = valve_flow(xv, P["gam"], c.get("mvf", mvm))
+        mvf = c.get("mvf", mvm)
+        q_raw = valve_flow(xv, P["gam"], mvf)
+        if "mv_gain" in P and "q_anchor" in c:
+            ue = valve_authority(q_raw, c["q_anchor"], P["mv_gain"]) * mvf
+        else:
+            ue = q_raw
 
         # ---- disturbances: OU wander + scheduled level + multi-harmonic/pulse periodic channels
         if ndq > 0:
@@ -483,7 +524,7 @@ def step_linear(
         mx = st.mx
         trip = torch.zeros(n, dtype=torch.bool, device=batch.device)
         if batch.mech_groups:
-            vm, mx, trip = _advance_mech_groups(batch, st, buf, seg, k, guard_mode=guard_mode)
+            vm, mx, trip = _advance_mech_groups(batch, st, buf, seg, k, guard_mode=guard_mode, din_shift=P.get("din_shift"))
             mr = c["mrow"] > 0
             v = torch.where(mr, vm, v)
             fl = torch.where(mr, torch.where(c["integ"] > 0, (vm - v0) * c["tint"], vm), fl)

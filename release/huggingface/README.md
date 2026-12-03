@@ -19,13 +19,13 @@ English | [中文](README_zh.md)
 - **Plant-agnostic interface**: receives only normalized public instrument readings (controlled variables, setpoints, bands, limits, priorities, measured disturbances, valve openings, rate limits, optional loop pairing and directions, and step interval). It infers plant dynamics, dead time, and operating drift directly from its own closed-loop history.
 
 - **Code repository**: [M3rcyzzz/AIOGym2](https://github.com/M3rcyzzz/AIOGym2)
-- **Open-source process simulator & H5 benchmark**: [M3rcyzzz/Hflash](https://github.com/M3rcyzzz/Hflash)
+- **Open-source process simulator & AIOGym Bench**: [M3rcyzzz/Hflash](https://github.com/M3rcyzzz/Hflash)
 - **Live research progress & replays**: https://m3rcyzzz.club/aio/
 - **ModelScope mirror**: [M3rcyzzz/AIO1](https://www.modelscope.cn/models/M3rcyzzz/AIO1)
 
-## Status (2026-12-02)
+## Status (2026-12-03)
 
-Research checkpoint (**Stage 15B, Hub round 50** — ~8.9M cumulative 384-step black-box RL environment steps across Stages 12B → 14 → 15 → 15B, simulation only, **not** validated on real industrial plants). This is the first checkpoint in project history to cross **45.0** on the official 7-track `AIOGym-Bench H5` 0–100 mean (**45.0**, up **+7.2** from Stage 12B v3 r82's 37.8) and the first to **surpass Static-model MPC on extra-large 48×20 plants (37.9 vs. 37.7)**. This repository always keeps the latest verified checkpoint; each update replaces the previous release.
+Research checkpoint (**Stage 15B, Hub round 50** — ~8.9M cumulative 384-step black-box RL environment steps across Stages 12B → 14 → 15 → 15B, simulation only, **not** validated on real industrial plants). On the upgraded 720-step **`AIOGym Bench`** (with persistent industrial drift on all mechanistic and external commercial suites), this release achieves **44.1** across the 7 main tracks (**+4.8** over r82's 39.3, **surpassing Static-model MPC at 43.8**) and decisively beats Static-model MPC on every drift and real-plant arena (`mech-industrial` **85.9 vs. 48.0**, `shift-12x5` **66.3 vs. 39.2**, `mech-heldout` **23.0 vs. 1.7**, external **NeqSim 3.30** **83.0 vs. 32.3**, external **DWSIM 10.3** **45.0 vs. −38.6**). This repository always keeps the latest verified checkpoint; each update replaces the previous release.
 
 ## Architecture & Training Summary
 
@@ -39,28 +39,35 @@ Research checkpoint (**Stage 15B, Hub round 50** — ~8.9M cumulative 384-step b
   - **Stage A (Online DAgger warm-up)**: 85% student / 15% teacher rollouts; only paired episodes (75%) imitate a training-only MPC teacher that uses ONLY public instruments (never peeking at hidden loads); blind episodes (25%) never copy the teacher.
   - **Stage B (384-step Black-Box RL: PPO → Counterfactual GRPO)**: drops both teacher imitation and Critic value networks, running 4 parallel rollouts per identical plant, event, and noise seed (Group Relative Policy Optimization) over 384-step horizons ($\gamma = 0.995$) with **multi-scale 1/4/8-step block exploration** (penetrating slow plant dead times), dim-scaled exploration noise, a moving EMA KL trust region, and matched 1D/2D Muon + AdamW step scales with DiLoCo multi-GPU synchronization.
 
-## Verified Benchmark Results (2026-12-02, Simulation)
+## Verified Benchmark Results (2026-12-03, Simulation)
 
-Official **`AIOGym-Bench H5`** 0–100 scale: **0 = all valves frozen (`Hold`)**, **100 = causal privileged `Oracle-Anchor` (oracle MPC)**, uncapped above 100 with smooth negative floor. Every plant below is strictly excluded from training; all controllers run the exact same unseen plants, events, and noise seeds.
+Official **`AIOGym Bench`** 0–100 scale: **0 = all valves frozen (`Hold`)**, **100 = strictly-causal privileged `oracle MPC`** (audited with zero scores >100 across all 20 unseen mechanistic scenes; prior 360-step zero-drift scores are superseded). Every plant below is strictly excluded from training; all controllers run the exact same unseen plants, industrial drift schedules, events, and noise seeds.
 
-### 1. Official AIOGym-Bench H5 Tracks (0–100 Scale, 360 steps)
+### 1. Official AIOGym Bench Tracks (0–100 Scale, 720 steps)
 
-| H5 Benchmark Track | Units | AIO1 (Stage 15B r50) | Static-model MPC |
+| AIOGym Bench Track | Units | AIO1 (Stage 15B r50) | Static-model MPC |
 |---|---:|---:|---:|
-| **`mech-heldout` (Eval · 14 MIT mechanistic scenes)** | 14 | **64.6** (92.9% safe; **+16.7 vs. r82**, all 13 families positive) | 88.7 |
-| **`shift-12x5` (Eval · Permanent drift / grade change)** | 32 | **59.7** (0% trips; **+16.6 vs. MPC**) | 43.1 |
-| **`mech-industrial` (Eval · 6 attributed mechanistic scenes)** | 6 | **59.5** (0% trips; **+26.9 vs. MPC**) | 32.6 |
-| **`synth-48x20` (Plantwide 48×20 MIMO)** | 16 | **37.9** (0% trips; **beats MPC 37.7**) | 37.7 |
-| **`synth-24x10` (Large 24×10 MIMO)** | 32 | **35.6** (0% trips; **+10.8 vs. r82**) | 85.6 |
-| **`synth-12x5` (Standard 12×5 MIMO)** | 64 | **35.5** (0% trips; **+4.5 vs. r82**) | 75.1 |
-| **`fault-12x5` (Concurrent multi-faults)** | 32 | **22.4** (0% trips; **+6.6 vs. r82**) | 56.8 |
-| **`unpaired-12x5` (Blind pairing)** | 64 | **−4.0** (0% trips; **+2.0 vs. r82**) | 75.1 |
+| **`mech-industrial` (Eval · 6 attributed industrial scenes, drift)** | 6 | **85.9** (100% safe; **+37.9 vs. MPC**) | 48.0 |
+| **`shift-12x5` (Eval · Permanent drift / grade change)** | 32 | **66.3** (100% safe; **+27.1 vs. MPC**) | 39.2 |
+| **`synth-12x5` (Standard 12×5 MIMO)** | 64 | **54.0** (100% safe; **+7.6 vs. r82**) | 69.8 |
+| **`synth-24x10` (Large 24×10 MIMO)** | 32 | **27.4** (100% safe; **+7.4 vs. r82**) | 62.4 |
+| **`synth-48x20` (Plantwide 48×20 MIMO)** | 16 | **26.9** (100% safe; r40 **33.2**, **+14.7 vs. r82**) | 39.4 |
+| **`fault-12x5` (Concurrent multi-faults)** | 32 | **25.2** (100% safe; **+1.1 vs. r82**) | 46.1 |
+| **`mech-heldout` (Eval · 14 MIT mechanistic scenes, strong drift)** | 14 | **23.0** (78.6% safe; **+21.3 vs. MPC**) | 1.7 |
+| **`unpaired-12x5` (Blind pairing)** | 64 | **−11.6** (100% safe) | — |
 
-- **7-track main mean**: **45.0** (up from 37.8 at r82, **+7.2**); **8-track total mean**: **38.9** (up from 32.3, **+6.6**), improving on 7 of 8 tracks simultaneously.
+- **7-track main mean**: **44.1** (up from 39.3 at r82, **+4.8**; **beats Static-model MPC 43.8**).
 
-### 2. Zero-Shot Mechanistic Industrial & Chemical Plants (0–100 H5 Scale, Never Seen in Training)
+### 2. All 20 Zero-Shot Mechanistic Industrial & Chemical Plants (720 steps, Industrial Drift)
 
-- **All 13 unseen families positive** (H5 v1 frozen anchors; scores >100 reflect v1 oracle weakness and will migrate to audited v2 anchors): Crystallizer **111.7** (MPC 114.8), Debutanizer **107.6** (MPC 118.2), GasLib-24 pipeline **101.7** (MPC −99.9), Williams–Otto reactor **98.6** (MPC 100.0), BSM1 wastewater **94.9** (MPC 99.4), VAM vinyl acetate **81.8** (MPC 96.6), Benzene–Toluene **78.7** (MPC 97.6), FCCU **49.2** (MPC 49.1), TEP **41.7** (MPC 43.6), Methanol **22.7** (MPC 97.1), Headbox **21.7** (MPC 49.9), Fed-batch bioreactor **+20.8** (MPC 101.4), TEP-9 **8.2** (MPC 15.4).
+- Audited causal `oracle MPC` = 100.0 (zero >100 distortion): GasLib-24 **95.7** (MPC 96.3), Badgwell **94.7** (MPC 77.8), DC Chiller **93.2** (MPC 73.1), Refrig **91.6** (MPC 99.6), Williams–Otto **90.1** (MPC 52.2), PEM Electrolyzer **88.5** (MPC 92.3), MMA **88.3** (MPC 89.5), BSM1 **84.5** (MPC −34.8), TEP-9 **79.9** (MPC −44.1), VAM **79.3** (MPC −41.9), TEP **74.0** (MPC 100.0), Crystallizer **63.3** (MPC 31.1), Methanol **56.7** (MPC 95.5), Boiler2 **47.2** (MPC −100.0), Fed-batch bioreactor **17.5** (MPC −100.0), Headbox **0.2** (MPC −100.0), Debutanizer **−7.6** (MPC −100.0), FCCU **−100.0** (MPC 27.7), Benzene–Toluene **−100.0** (MPC −100.0), Boiler **−100.0** (MPC 96.6).
+
+### 3. External Independent Commercial Dynamic Simulators (Same 0–100 AIOGym Bench Scale)
+
+| Commercial Simulator (6 industrial-drift episodes each) | AIO1 (Stage 15B r50) | Static-model MPC | oracle MPC |
+|---|---:|---:|---:|
+| **NeqSim 3.30 (5×5 two-stage oil-gas separator, SRK EOS)** | **83.0** (100% safe; **+50.7 vs. MPC**) | 32.3 (100% safe) | 100.0 |
+| **DWSIM 10.3 (5×3 pressurized catalytic CSTR, native .NET 10)** | **45.0** (100% safe; **+83.6 vs. MPC**) | −38.6 (83.3% safe) | 100.0 |
 
 ## Files
 
@@ -100,7 +107,7 @@ u = np.clip(u + move[:len(u)] * du_max, u_min, u_max)
 ## Limitations
 
 - Simulation-only research checkpoint; **never validated on a real industrial plant** and **not safety-certified**.
-- Clear headroom remains on standard `synth-12x5` (35.5 vs. PID 56.9), concurrent faults (`fault-12x5` 22.4), and blind pairing (`unpaired-12x5` −4.0), driven largely by ~10% slow integrating-level tail units.
+- Clear headroom remains on standard/large synthetic MIMO (`synth-12x5` 54.0 vs. Static-model MPC 69.8, `24×10` 27.4, `48×20` 26.9), concurrent faults (`fault-12x5` 25.2), blind pairing (`unpaired-12x5` −11.6), and 3/14 severe-drift held-out mechanistic units (`boiler`, `btcol`, `fccu`).
 
 ## License
 

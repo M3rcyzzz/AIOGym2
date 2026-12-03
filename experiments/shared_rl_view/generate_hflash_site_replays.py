@@ -110,20 +110,40 @@ def _pick_unit(batch, refs: dict[str, Any], pick_mode: str) -> int:
 def _pick_oracle_controller(batch, refs: dict[str, Any], idx: int, is_mech: bool):
     """Instantiate the exact winning causal oracle candidate for unit `idx` so its score is 100.0."""
     e_h, e_relin = (40, 20) if is_mech else (60, 15)
-    o_h, o_ev = (14, 24) if is_mech else (24, 6)
+    o_h, o_ev = (8, 60) if is_mech else (24, 6)
     cands: list[tuple[str, float]] = []
-    for key in ("exact_linear_now_losses", "exact_linear_damped_losses", "oracle_nmpc_losses", "static_mpc_losses"):
+    for key in (
+        "exact_linear_now_losses",
+        "exact_linear_damped_losses",
+        "exact_linear_heavy_losses",
+        "exact_linear_smith_losses",
+        "exact_linear_ultra_losses",
+        "oracle_nmpc_losses",
+        "static_mpc_losses",
+    ):
         arr = refs.get(key)
         if isinstance(arr, list) and idx < len(arr):
             cands.append((key, float(arr[idx])))
     best_key = min(cands, key=lambda kv: kv[1])[0] if cands else "exact_linear_now_losses"
+    if best_key == "exact_linear_ultra_losses":
+        return ExactLinearNow(
+            horizon=60, relinearize_every=20, auto_horizon=False, move_suppression=80.0, zone_backoff=0.10,
+            use_steady_layer=False, fast_mech_free=True, obs_gain=0.25, integ_l1=0.15, integ_l2=0.005,
+        ), best_key
+    if best_key == "exact_linear_smith_losses":
+        return ExactLinearNow(
+            horizon=60, relinearize_every=15, auto_horizon=False, move_suppression=20.0, zone_backoff=0.10,
+            use_steady_layer=False, fast_mech_free=True, obs_gain=0.28, integ_l1=0.18, integ_l2=0.008,
+        ), best_key
+    if best_key == "exact_linear_heavy_losses":
+        return ExactLinearNow(horizon=e_h, relinearize_every=15, auto_horizon=False, move_suppression=8.0, zone_backoff=0.10, fast_mech_free=True), best_key
     if best_key == "exact_linear_damped_losses":
-        return ExactLinearNow(horizon=e_h, relinearize_every=e_relin, auto_horizon=False, move_suppression=3.0, zone_backoff=0.10), best_key
+        return ExactLinearNow(horizon=e_h, relinearize_every=e_relin, auto_horizon=False, move_suppression=3.0, zone_backoff=0.10, fast_mech_free=True), best_key
     if best_key == "oracle_nmpc_losses":
         return OracleNMPC(horizon=o_h, iters=3, every=o_ev, linear_horizon=e_h, auto_horizon=False), best_key
     if best_key == "static_mpc_losses":
         return StaticMPC.from_batch(batch, horizon=max(e_h, 40)), best_key
-    return ExactLinearNow(horizon=e_h, relinearize_every=e_relin, auto_horizon=False), best_key
+    return ExactLinearNow(horizon=e_h, relinearize_every=e_relin, auto_horizon=False, fast_mech_free=True), best_key
 
 
 def _build_raw_for_converter(

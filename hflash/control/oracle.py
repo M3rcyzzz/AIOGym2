@@ -77,6 +77,9 @@ class ExactLinearNow:
         use_steady_layer: bool = True,
         auto_horizon: bool = True,
         fast_mech_free: bool = True,
+        obs_gain: Optional[float] = None,
+        integ_l1: Optional[float] = None,
+        integ_l2: Optional[float] = None,
     ) -> None:
         self.horizon = int(horizon)
         self.move_suppression = float(move_suppression)
@@ -85,6 +88,31 @@ class ExactLinearNow:
         self.use_steady_layer = bool(use_steady_layer)
         self.auto_horizon = bool(auto_horizon)
         self.fast_mech_free = bool(fast_mech_free)
+        # Smith-stable dead-time/stiction observer gains (automatically softer for heavy/damped modes)
+        if obs_gain is not None:
+            self.obs_gain = float(obs_gain)
+        elif self.move_suppression >= 5.0:
+            self.obs_gain = 0.40
+        elif self.move_suppression >= 2.0:
+            self.obs_gain = 0.60
+        else:
+            self.obs_gain = 0.85
+        if integ_l1 is not None:
+            self.integ_l1 = float(integ_l1)
+        elif self.move_suppression >= 5.0:
+            self.integ_l1 = 0.28
+        elif self.move_suppression >= 2.0:
+            self.integ_l1 = 0.45
+        else:
+            self.integ_l1 = 0.65
+        if integ_l2 is not None:
+            self.integ_l2 = float(integ_l2)
+        elif self.move_suppression >= 5.0:
+            self.integ_l2 = 0.015
+        elif self.move_suppression >= 2.0:
+            self.integ_l2 = 0.035
+        else:
+            self.integ_l2 = 0.08
         self._solver: Optional[DMCSolver] = None
         self._sr: Optional[StepResponseModel] = None
         self._last_seg: Optional[torch.Tensor] = None
@@ -167,7 +195,7 @@ class ExactLinearNow:
         integ = sr.integ.to(dev)
         if self._y_free is None or self._prev_u is None or self._y_free.shape != (B, P + 1, ncv) or k != self._last_step_k + 1:
             self._y_free = state.yt[:, None, :].expand(B, P + 1, ncv).clone()
-            self._prev_u = state.u.clone()
+            self._prev_u = state.xv.clone()
             self._last_step_k = int(k)
             return self._y_free[:, 1:]
 
@@ -177,8 +205,8 @@ class ExactLinearNow:
         tail = torch.where(integ[:, None, :], tail_ig, tail_sr)
         yf = torch.cat((self._y_free[:, 1:], tail), dim=1)
 
-        # 2. Superpose realized MV move du = u(k) - u(k-1) through exact local step-response matrix sr.S
-        du = state.u - self._prev_u
+        # 2. Superpose realized stem move du = xv(k) - xv(k-1) (avoids phantom steps under valve stiction)
+        du = state.xv - self._prev_u
         S = sr.S.to(dev, dt)
         S_tail_sr = S[:, P : P + 1]
         S_tail_ig = 2.0 * S[:, P : P + 1] - S[:, P - 1 : P]
@@ -186,15 +214,15 @@ class ExactLinearNow:
         S_shift = torch.cat((S[:, 1 : P + 1], S_last), dim=1)  # (B, P+1, ncv, nmv)
         yf = yf + torch.einsum("blij,bj->bli", S_shift, du)
 
-        # 3. Exact noiseless output innovation (full gain on self-regulating, double-integrator on integrating)
+        # 3. Smith-stable causal output innovation (damped under long dead times / stiction)
         innov = state.yt - yf[:, 0]
         t_grid = torch.arange(P + 1, dtype=dt, device=dev)[None, :, None]
-        sr_corr = innov[:, None, :]
-        ig_corr = (0.75 * innov)[:, None, :] + (0.12 * innov)[:, None, :] * t_grid
+        sr_corr = (self.obs_gain * innov)[:, None, :]
+        ig_corr = (self.integ_l1 * innov)[:, None, :] + (self.integ_l2 * innov)[:, None, :] * t_grid
         yf = yf + torch.where(integ[:, None, :], ig_corr, sr_corr)
 
         self._y_free = yf
-        self._prev_u = state.u.clone()
+        self._prev_u = state.xv.clone()
         self._last_step_k = int(k)
         return yf[:, 1:]
 
@@ -256,7 +284,9 @@ class ExactLinearNow:
         """Compute strictly causal exact-model DMC move `(B, nmv)` in public MV order."""
         U_plan = self.plan_positions(batch, state, k, plan_horizon=1)  # (1, B, nmv)
         c = batch.c
-        a_can = ((U_plan[0] - state.u) / c["slew"].clamp_min(1e-12)).clamp(-1.0, 1.0) * c["mvm"]
+        _, slew_mult = _active_actuator_faults(batch.freeze_at(k))
+        slew_eff = (c["slew"] * slew_mult).clamp_min(1e-12)
+        a_can = ((U_plan[0] - state.u) / slew_eff).clamp(-1.0, 1.0) * c["mvm"]
         if batch.mv_perm is not None:
             return permute_action(a_can, batch.mv_perm)
         return a_can
