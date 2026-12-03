@@ -19,9 +19,174 @@ const COLOUR: Record<string, string> = {
   steptest: "var(--chart-2)",
   opus: "var(--chart-2)",
   haiku: "var(--fx-black-4)",
+  astra: "var(--chart-1)",
+  luna: "var(--chart-1)",
+  neon: "var(--chart-4)",
   pi: "var(--fx-black-2)",
 }
-const num = (s: string) => { const v = Number(s); return Number.isFinite(v) ? v : null }
+const num = (s: string) => { const t = s.trim(); if (!t) return null; const v = Number(t); return Number.isFinite(v) ? v : null }
+
+/* Multi-controller Cleveland dot-plot on a shared [-40, 120] AIOGym Bench scale:
+   each lab has both a distinct Tier0 colour and a distinct geometric mark so overlapping
+   points and colour-blind views stay readable (■ Model, | Static-model MPC, ◆/◇ Claude,
+   ▲/△ OpenAI, ● Gemini). Clicking/tapping any row expands every controller's exact score. */
+function Mark({ k, size = 12 }: { k: string; size?: number }) {
+  const s = size, h = s / 2
+  return (
+    <svg width={s} height={s} viewBox={`0 0 ${s} ${s}`} className="block shrink-0 overflow-visible" aria-hidden>
+      {k === "net" && <rect x={1.5} y={1.5} width={s - 3} height={s - 3} rx={1.5} fill="var(--fx-deep-green)" stroke="#ffffff" strokeWidth={1} />}
+      {k === "dmc" && <line x1={h} y1={0.5} x2={h} y2={s - 0.5} stroke="var(--fx-black-4)" strokeWidth={2.2} strokeLinecap="round" />}
+      {k === "opus" && <polygon points={`${h},0.8 ${s - 0.8},${h} ${h},${s - 0.8} 0.8,${h}`} fill="var(--chart-2)" stroke="#ffffff" strokeWidth={0.9} />}
+      {k === "haiku" && <polygon points={`${h},1.4 ${s - 1.4},${h} ${h},${s - 1.4} 1.4,${h}`} fill="#ffffff" stroke="var(--chart-2)" strokeWidth={1.7} />}
+      {k === "astra" && <polygon points={`${h},1 ${s - 0.8},${s - 1.2} 0.8,${s - 1.2}`} fill="var(--chart-1)" stroke="#ffffff" strokeWidth={0.9} />}
+      {k === "luna" && <polygon points={`${h},1.8 ${s - 1.5},${s - 1.5} 1.5,${s - 1.5}`} fill="#ffffff" stroke="var(--chart-1)" strokeWidth={1.7} />}
+      {k === "neon" && <circle cx={h} cy={h} r={h - 1.2} fill="var(--chart-4)" stroke="#ffffff" strokeWidth={1} />}
+      {!["net", "dmc", "opus", "haiku", "astra", "luna", "neon"].includes(k) && (
+        <circle cx={h} cy={h} r={h - 1.5} fill="var(--fx-black-2)" />
+      )}
+    </svg>
+  )
+}
+
+const MARK_ORDER: Record<string, number> = { dmc: 0, luna: 1, haiku: 2, opus: 3, astra: 4, neon: 5, net: 6 }
+
+function CompareDots({ t }: { t: ExamTable }) {
+  const { tr, pick } = useLang()
+  const [open, setOpen] = React.useState<number | null>(null)
+  const xmin = t.xmin ?? -40
+  const xmax = t.xmax ?? 120
+  const span = Math.max(1, xmax - xmin)
+  const cl = (v: number) => Math.max(xmin, Math.min(xmax, v))
+  const pct = (v: number) => ((cl(v) - xmin) / span) * 100
+  const netRow = t.rows.find((r) => r.key === "net")
+
+  const rowMarkers = (j: number) => {
+    const raw = t.rows
+      .map((r) => ({ r, k: r.key ?? "", v: num(r.v[j] ?? "") }))
+      .filter((x): x is { r: ExamTable["rows"][number]; k: string; v: number } => x.v != null)
+    const nonTick = raw
+      .filter((x) => x.k !== "dmc")
+      .map((x) => ({ ...x, x: pct(x.v), dy: 0 }))
+      .sort((a, b) => a.x - b.x || (MARK_ORDER[a.k] ?? 9) - (MARK_ORDER[b.k] ?? 9))
+    // deterministic vertical stagger when two non-tick markers land within 2.4% of each other
+    let i = 0
+    while (i < nonTick.length) {
+      let end = i + 1
+      while (end < nonTick.length && nonTick[end].x - nonTick[end - 1].x < 2.4) end++
+      const m = end - i
+      if (m > 1) {
+        const spread = Math.min(16, (m - 1) * 6.5)
+        for (let idx = 0; idx < m; idx++) {
+          nonTick[i + idx].dy = -spread / 2 + (spread * idx) / (m - 1)
+        }
+      }
+      i = end
+    }
+    const ticks = raw.filter((x) => x.k === "dmc").map((x) => ({ ...x, x: pct(x.v), dy: 0 }))
+    return [...ticks, ...nonTick].sort((a, b) => (MARK_ORDER[a.k] ?? 9) - (MARK_ORDER[b.k] ?? 9))
+  }
+
+  return (
+    <figure className="rounded-[10px] border p-4">
+      <figcaption>
+        <h4 className="text-sm font-semibold">{pick(t, "title")}</h4>
+        {pick(t, "note") && <p className="mt-0.5 text-[13px] text-muted-foreground">{pick(t, "note")}</p>}
+      </figcaption>
+      <ul className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[13px] text-muted-foreground" aria-label={tr("Legend", "图例")}>
+        {t.rows.map((r) => (
+          <li key={r.key ?? r.name} className="flex items-center gap-1.5">
+            <Mark k={r.key ?? ""} size={12} />
+            <span>{pick(r, "name")}</span>
+          </li>
+        ))}
+        <li className="flex items-center gap-1.5">
+          <i className="inline-block h-3.5 border-l border-dashed border-[var(--fx-black-4)]" />
+          <span>{tr("100: oracle MPC", "100：oracle MPC")}</span>
+        </li>
+      </ul>
+      <div className="mt-3 hidden items-center gap-x-3 pb-1 text-[12px] text-muted-foreground sm:grid sm:grid-cols-[15rem_1fr_3.5rem]">
+        <span>{tr("Benchmark (tap row for scores)", "评测项（点击行展开精确分）")}</span>
+        <span className="text-right">{tr("← Clamped at −40 · 0 Frozen · 100 oracle MPC", "← 低于 −40 贴左截断 · 0 阀门不动 · 100 oracle MPC")}</span>
+        <span className="text-right font-medium text-foreground">{tr("Model", "模型")}</span>
+      </div>
+      <div className="flex flex-col">
+        {t.cols.map((c, j) => {
+          const meta = t.col_meta?.[j]
+          const isGroup = !!meta?.group
+          const markers = rowMarkers(j)
+          const netV = netRow ? num(netRow.v[j] ?? "") : null
+          const isOpen = open === j
+          const tooltip = `${tr(c[0], c[1])}${meta?.sub ? ` (${tr(meta.sub, meta.sub_zh ?? meta.sub)})` : ""}: ` +
+            [...markers].sort((a, b) => b.v - a.v).map((m) => `${pick(m.r, m.r.short ? "short" : "name")} ${m.v.toFixed(1)}`).join(" · ")
+          return (
+            <div key={j} className={cn(isGroup && j > 0 ? "mt-2 border-t pt-2" : "border-t border-[var(--grid)] first:border-t-0")}>
+              <button
+                type="button"
+                onClick={() => setOpen(isOpen ? null : j)}
+                title={tooltip}
+                aria-expanded={isOpen}
+                className={cn(
+                  "grid w-full cursor-pointer grid-cols-[1fr_auto] items-center gap-x-3 rounded-[4px] py-1.5 text-left transition-colors hover:bg-[var(--surface)] sm:grid-cols-[15rem_1fr_3.5rem]",
+                  isOpen && "bg-[var(--surface)]",
+                )}
+              >
+                <span className={cn("col-start-1 row-start-1 flex items-baseline gap-1.5 truncate text-sm sm:col-start-auto sm:row-start-auto", isGroup ? "font-semibold text-foreground" : "pl-3 text-foreground/85")}>
+                  <span className="truncate">{tr(c[0], c[1])}</span>
+                  {meta?.sub && <span className="shrink-0 text-[12px] font-normal text-muted-foreground">{tr(meta.sub, meta.sub_zh ?? meta.sub)}</span>}
+                </span>
+                <span className="relative col-span-2 row-start-2 h-[30px] sm:col-span-1 sm:row-start-auto">
+                  <span className="absolute inset-x-0 top-1/2 h-px bg-[var(--grid)]" />
+                  <span className="absolute inset-y-0 border-l border-dotted border-[var(--fx-black-1)]" style={{ left: "0%" }} />
+                  <span className="absolute inset-y-0 border-l border-dashed border-[var(--fx-black-2)]" style={{ left: `${pct(0)}%` }} />
+                  <span className="absolute inset-y-0 border-l border-[var(--grid)]" style={{ left: `${pct(50)}%` }} />
+                  <span className="absolute inset-y-0 border-l border-dashed border-[var(--fx-black-4)]" style={{ left: `${pct(100)}%` }} />
+                  {markers.map((m) => (
+                    <span
+                      key={m.k || m.r.name}
+                      className="absolute top-1/2 -translate-x-1/2 -translate-y-1/2"
+                      style={{ left: `${m.x}%`, marginTop: `${m.dy}px` }}
+                    >
+                      <Mark k={m.k} size={m.k === "dmc" ? 15 : 12} />
+                    </span>
+                  ))}
+                </span>
+                <span className={cn("num col-start-2 row-start-1 text-right text-sm sm:col-start-auto sm:row-start-auto", isGroup && "font-semibold")}>
+                  {netV != null ? netV.toFixed(1) : "—"}
+                </span>
+              </button>
+              {isOpen && (
+                <div className="mb-1.5 mt-0.5 flex flex-wrap gap-x-3.5 gap-y-1 rounded-[4px] bg-[var(--surface)] px-3 py-1.5 text-[13px] text-foreground/90 sm:ml-[15rem]">
+                  {[...markers].sort((a, b) => b.v - a.v).map((m) => (
+                    <span key={m.k || m.r.name} className="inline-flex items-center gap-1.5">
+                      <Mark k={m.k} size={11} />
+                      <span className="text-muted-foreground">{pick(m.r, m.r.short ? "short" : "name")}</span>
+                      <b className="num font-semibold text-foreground">{m.v.toFixed(1)}</b>
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          )
+        })}
+      </div>
+      <div className="relative mt-1.5 h-5 text-[12px] text-muted-foreground sm:ml-[calc(15rem+0.75rem)] sm:mr-[calc(3.5rem+0.75rem)]" aria-hidden>
+        <span className="num absolute left-0">≤{xmin}</span>
+        <span className="num absolute -translate-x-1/2 whitespace-nowrap" style={{ left: `${pct(0)}%` }}>
+          <span className="hidden sm:inline">{tr("0 Frozen", "0 阀门不动")}</span>
+          <span className="sm:hidden">0</span>
+        </span>
+        <span className="num absolute -translate-x-1/2" style={{ left: `${pct(50)}%` }}>50</span>
+        <span className="num absolute -translate-x-1/2 whitespace-nowrap" style={{ left: `${pct(100)}%` }}>
+          <span className="hidden sm:inline">{tr("100 oracle MPC", "100 oracle MPC")}</span>
+          <span className="sm:hidden">100</span>
+        </span>
+      </div>
+      <p className="mt-1 text-[13px] text-muted-foreground sm:hidden">
+        {tr("Tap any row to view every controller's exact score. Values below −40 are clamped at the left edge.", "点击任意行展开全部控制器精确分；低于 −40 的分数贴左截断显示。")}
+      </p>
+    </figure>
+  )
+}
 
 function Bars({ t }: { t: ExamTable }) {
   const { tr, pick } = useLang()
@@ -235,7 +400,7 @@ export function Exam({ p }: { p: Progress | null }) {
       {p.exam_note && <p className="mb-3 max-w-[860px] rounded-[10px] border border-[var(--warn)] px-3 py-2 text-sm font-medium">{tr(p.exam_note.en, p.exam_note.zh)}</p>}
       <div className="flex flex-col gap-4">
         {p.curve && <Curve c={p.curve} />}
-        {tables.filter((t) => t.chart).map((t, i) => t.dots ? <Dots key={i} t={t} /> : <Bars key={i} t={t} />)}
+        {tables.filter((t) => t.chart).map((t, i) => t.compare ? <CompareDots key={i} t={t} /> : t.dots ? <Dots key={i} t={t} /> : <Bars key={i} t={t} />)}
         {tables.filter((t) => !t.chart).map((t, i) => <Table key={i} t={t} />)}
       </div>
       {rep && (

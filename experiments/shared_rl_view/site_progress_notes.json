@@ -28,6 +28,12 @@
    "text_zh": "全面升级 AIOGym Bench 全 8 赛道（720 步）及外部商业动态仿真（NeqSim 3.30、DWSIM 10.3），加入真实工业失配（保单调保界阀门流量特性漂移、滞留时间纯滞后增大、阀门卡涩磨损与速率退化）及通过审计的因果 oracle MPC 锚点（0 = 阀门不动，100 = oracle MPC，彻底剔除自整定PID，20 族未见机理无一例超 100 分；此前 360 步无漂移旧版成绩全部作废不再混比）。公开版 15B r50 在 7 主赛道均分（44.1 vs 43.8）、6 族工业机理（85.9 vs 48.0）、永久漂移（66.3 vs 39.2）、14 族留出机理（23.0 vs 1.7）、NeqSim（83.0 vs 32.3，零跳停）与 DWSIM（45.0 vs −38.6，零跳停）全面领先静态模型MPC，并已同步换新全部 5 组 720 步 Hflash 动态回放。"
   },
   {
+   "date": "2026-12-02 19:35",
+   "tone": "good",
+   "text": "Updated Section 03 with a unified multi-controller dot-plot across AIO Model (15B r50), static-model MPC, Claude 5.5 (Opus/Haiku), OpenAI (Astra 6.2/Luna 6), and Gemini 4 Neon on strictly paired, bug-free AIOGym Bench subsets (6/6 industrial, 10 clean held-out mechanistic, 14 clean synth-12x5; removing distorted bad-anchor, k=0-trip, drift, and harness-mismatched slices). On clean 10-unit held-out mechanistic scenes, Model 15B r50 leads all zero-shot LLMs at 72.7 (100% safe; FCCU 98.4 vs. all LLMs −12.6 to −99.5) vs. Astra 6.2 Med 51.1, Gemini 4 Neon 18.9, Haiku 5.5 17.3, and Luna 6 −6.1.",
+   "text_zh": "更新第 03 节为五方同口径多控制器点图（AIO 模型 15B r50、静态模型MPC、Claude 5.5、OpenAI Astra 6.2/Luna 6、Gemini 4 Neon），仅保留全员跑过且经审计无失真的 AIOGym Bench 纯净切片（工业机理全 6 台、留出机理纯净 10 台、标准合成 12×5 纯净 14 台），剔除受旧坏锚、k=0 必跳停、跨版本漂移及滤波口径差异影响的单元与赛道。在留出机理纯净 10 台上，模型 15B r50 以 72.7（100% 安全，正常 FCCU 98.4 vs 全部大模型 −12.6 至 −99.5）领先全部零样本大模型（Astra 6.2 中档 51.1、Gemini 4 Neon 18.9、Haiku 5.5 17.3、Luna 6 −6.1）。"
+  },
+  {
    "date": "2026-12-02 17:58",
    "tone": "good",
    "text": "Removed redundant Self-tuning PID across the entire project (Hflash, Studio, bench, training, site, docs) keeping static-model MPC and oracle MPC as references; removed the non-compliant external-sim table that swapped the 100-point anchor to static-model MPC using stale Stage 12A r7 weights. Dense black-box PoC (dense-apc-poc1, Hflash no_grad + Per-CV Privileged Critic + In-Context SysID) is now live on RTX 4090.",
