@@ -1,8 +1,8 @@
 {
- "as_of": "2026-12-03T22:42:00+08:00",
+ "as_of": "2026-12-04T07:00:00+08:00",
  "status": {
-  "pill": "DenseAPC v2 live on 4090 · Stage 15B r50 audited",
-  "pill_zh": "DenseAPC v2 4090 续训中 · 15B r50 已审计"
+  "pill": "DenseAPC v2 +32.0 @ it650 (4090) · 15B r50 audited",
+  "pill_zh": "DenseAPC v2 4090 达 +32.0 · 15B r50 已审计"
  },
  "insights": {
   "finding_title": "Matches Static-model MPC on 6 industrial plants (89.7 vs. 90.3) and leads strongly under drift.",
@@ -21,6 +21,12 @@
   "next": "保持上线端单一纯神经网络不变，引入纯神经多滞后配对记忆（1–128 步）、覆盖 18 族漂移训练机理与盲控蒸馏的在线 DAgger，以及校准悲观逐 CV Critic 与 EMA 信任域。"
  },
  "timeline": [
+  {
+   "date": "2026-12-04 06:58",
+   "tone": "good",
+   "text": "DenseAPC v2 8.5M gate (RTX 4090) activated its calibrated TD3+BC Critic at iter 428 and hit a new 5-track high of +31.98 at iter 650 (3.09M steps from scratch: shift-12x5 +55.6 [med +80.8], synth-12x5 +47.5, fault-12x5 +17.1 [med +52.7], mech-heldout +7.7 [med +45.1], blind −18.1; NeuralPairMemory unpaired/blind sign accuracy reached 70–81%).",
+   "text_zh": "DenseAPC v2 8.5M 门禁（RTX 4090）于第 428 轮激活校准版 TD3+BC Critic 梯度，第 650 轮（从零训 309 万步）创 5 赛道新高 +31.98（漂移 +55.6 / 中位 +80.8、标准 12×5 +47.5、故障 +17.1 / 中位 +52.7、留出机理稳正至 +7.7 / 中位 +45.1、盲控 −18.1；纯神经配对记忆盲控符号准确率达 70–81%）。"
+  },
   {
    "date": "2026-12-03 22:40",
    "tone": "good",
@@ -823,13 +829,13 @@
  "runs": [],
  "sim_rl": {
   "state": "training",
-  "pill": "4090 training live · 5090 resumes 10:30 CST",
-  "pill_zh": "4090 单卡续训中 · 5090 明早 10:30 恢复",
+  "pill": "4090 live (+32.0 @ it650) · 5090 at 10:30 CST",
+  "pill_zh": "4090 续训中（it650 +32.0）· 5090 10:30 恢复",
   "title": "DenseAPC v2 black-box RL",
   "title_zh": "DenseAPC v2 黑盒强化学习",
-  "text": "RTX 4090 (baolong, 12×5 gate) is training continuously on the recalibrated 720-step AIOGym Bench targeting Static-model MPC (58.6). RTX 5090 (guomao, 25M multi-size) resumes after the 00:00–10:30 CST quiet window.",
-  "text_zh": "baolong（RTX 4090，12×5 门禁）全天候续训中，对标校准版 720 步 AIOGym Bench 的静态模型MPC（58.6）；guomao（RTX 5090，25M 全规模）将在 00:00–10:30 夜间静音窗结束后恢复。",
-  "expected_replay": "2026-12-04T06:00:00+08:00"
+  "text": "RTX 4090 (baolong, 8.5M 12×5 gate) activated TD3+BC Critic RL at iter 428 and reached +31.98 at iter 650 (shift +55.6, synth +47.5, mech-heldout +7.7, blind −18.1). RTX 5090 (guomao, 25M multi-size) resumes after the 00:00–10:30 CST quiet window.",
+  "text_zh": "baolong（RTX 4090，8.5M 12×5 门禁）于第 428 轮开启 TD3+BC Critic 梯度并推至第 650 轮 +31.98（漂移 +55.6、标准 +47.5、留出机理 +7.7、盲控 −18.1）；guomao（RTX 5090，25M 全规模）将在 00:00–10:30 静音窗结束后恢复。",
+  "expected_replay": "2026-12-04T11:30:00+08:00"
  },
  "tables": [
   {
