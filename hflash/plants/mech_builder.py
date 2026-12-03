@@ -898,30 +898,30 @@ class MechGroup:
         if menu is not None and menu.drop:
             sh = sh & torch.tensor([name not in menu.drop for name in ("curve", "friction")])[None]
         if heavy:
-            # Monotone persistent installed-valve-authority drift (no 6x mid-episode reversals, zero premature clamp!)
+            # Monotone realistic industrial installed-valve-authority drift (±35%–65%, no 3.8x blowups)
             already_hi = p["mv_gain"] > 1.05
             already_lo = p["mv_gain"] < 0.95
-            go_hi = torch.where(already_hi, torch.ones_like(already_hi), torch.where(already_lo, torch.zeros_like(already_lo), r.bern(0.55, k, NMV)))
-            target_gain = torch.where(go_hi, U(k, NMV, lo=1.90, hi=2.55), U(k, NMV, lo=0.38, hi=0.54))
+            go_hi = torch.where(already_hi, torch.ones_like(already_hi), torch.where(already_lo, torch.zeros_like(already_lo), r.bern(0.50, k, NMV)))
+            target_gain = torch.where(go_hi, U(k, NMV, lo=1.35, hi=1.65), U(k, NMV, lo=0.55, hi=0.72))
             q["mv_gain"] = torch.where(
                 is_pr[:, None] & (p["mvm"] > 0),
                 p["mv_gain"] + a1 * (target_gain - p["mv_gain"]),
                 p["mv_gain"],
             )
-            target_din = r.randint(1, 3, k).to(F)[:, None]
+            target_din = r.randint(1, 2, k).to(F)[:, None]
             q["din_shift"] = torch.where(
                 is_pr[:, None],
                 torch.maximum(p["din_shift"], (a1 * target_din).round()),
                 p["din_shift"],
             )
             wear_mv = (
-                (r.bern(0.45, k, NMV) | r.one_of(p["mvm"] > 0)).to(F)
+                (r.bern(0.40, k, NMV) | r.one_of(p["mvm"] > 0)).to(F)
                 * p["mvm"]
                 * sh[:, 1, None].to(F)
             )
-            fs = torch.minimum(a1 * U(k, NMV, lo=0.003, hi=0.018), 0.75 * p["fcap"])
+            fs = torch.minimum(a1 * U(k, NMV, lo=0.002, hi=0.012), 0.60 * p["fcap"])
             q["fs"] = torch.where(wear_mv > 0, torch.maximum(p["fs"], fs), p["fs"])
-            q["fd"] = torch.where(wear_mv > 0, torch.minimum(torch.maximum(p["fd"], fs * U(k, NMV, lo=0.35, hi=0.95)), q["fs"]), p["fd"])
+            q["fd"] = torch.where(wear_mv > 0, torch.minimum(torch.maximum(p["fd"], fs * U(k, NMV, lo=0.35, hi=0.90)), q["fs"]), p["fd"])
         else:
             q["gam"] = torch.where(sh[:, 0, None] & (p["gam"] != 1.0), (p["gam"] * torch.exp(a1 * U(k, NMV, lo=-0.22, hi=0.22))).clamp(0.6, 1.7), p["gam"])
             one_mv = torch.nn.functional.one_hot(r.randint(0, NMV - 1, k), NMV).to(F) * p["mvm"] * sh[:, 1, None].to(F)
@@ -1125,7 +1125,7 @@ def _draw_mech_actuator_faults(
     d0 = r.randint(140, 260, n)
     span0 = (HORIZON - 40 - d0 - k_lo).clamp_min(1).to(F)
     k_s0 = (k_lo.to(F) + r.u(n) * span0).floor().long().clamp(35, HORIZON - 90)
-    a0 = r.u(n, lo=0.22, hi=0.45)
+    a0 = r.u(n, lo=0.40, hi=0.65)
 
     active[:, 0] = has_f
     mv_mask[:, 0] = torch.where(has_f[:, None], m1, mv_mask[:, 0])
@@ -1133,10 +1133,10 @@ def _draw_mech_actuator_faults(
     dur[:, 0] = torch.where(has_f, d0, dur[:, 0])
     param[:, 0] = torch.where(has_f, a0, param[:, 0])
 
-    has_s2 = has_f & (nm >= 2) & r.bern(0.55, n)
+    has_s2 = has_f & (nm >= 2) & r.bern(0.45, n)
     d1 = r.randint(120, 240, n)
     k_s1 = (k_s0 + r.randint(10, 70, n)).clamp(45, HORIZON - 80)
-    a1 = r.u(n, lo=0.25, hi=0.50)
+    a1 = r.u(n, lo=0.45, hi=0.70)
     active[:, 1] = has_s2
     mv_mask[:, 1] = torch.where(has_s2[:, None], m2, mv_mask[:, 1])
     k0[:, 1] = torch.where(has_s2, k_s1, k0[:, 1])

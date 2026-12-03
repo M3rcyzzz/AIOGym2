@@ -142,7 +142,7 @@ def _pick_oracle_controller(batch, refs: dict[str, Any], idx: int, is_mech: bool
     if best_key == "oracle_nmpc_losses":
         return OracleNMPC(horizon=o_h, iters=3, every=o_ev, linear_horizon=e_h, auto_horizon=False), best_key
     if best_key == "static_mpc_losses":
-        return StaticMPC.from_batch(batch, horizon=max(e_h, 40)), best_key
+        return StaticMPC.from_batch(batch, horizon=max(e_h, 60), robust=is_mech), best_key
     return ExactLinearNow(horizon=e_h, relinearize_every=e_relin, auto_horizon=False, fast_mech_free=True), best_key
 
 
@@ -378,7 +378,7 @@ def main(argv: list[str] | None = None) -> int:
         is_mech = len(batch.mech_groups) > 0
         idx = _pick_unit(batch, refs, spec["pick_mode"])
         aio_ctl, _ = build_controller("aio.hflash_adapter:policy", args.ckpt, device=policy_dev, batch=batch)
-        dmc_ctl = StaticMPC.from_batch(batch, horizon=60)
+        dmc_ctl = StaticMPC.from_batch(batch, horizon=60, robust=is_mech)
         ora_ctl, ora_name = _pick_oracle_controller(batch, refs, idx, is_mech=is_mech)
         hold_ctl = Hold()
 

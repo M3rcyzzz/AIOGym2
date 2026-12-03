@@ -54,6 +54,12 @@ class Graph:
     def __init__(self):
         self.nodes, self.key = [], {}
 
+    def copy(self):
+        c = Graph()
+        c.nodes = list(self.nodes)
+        c.key = dict(self.key)
+        return c
+
     def _node(self, nd):
         i = self.key.get(nd)
         if i is None:

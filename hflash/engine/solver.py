@@ -151,7 +151,9 @@ class Plant:
     def table(self, kind):
         """'f': right-hand sides; 'fj': with df/dx; 'y': outputs; 'lin': f, y and every first derivative."""
         if kind not in self._tab:
-            g = self.g
+            # Copy the symbolic graph so compiling one table kind (e.g. 'lin') never
+            # mutates node IDs or the compiled SHA-1 fingerprint of another (e.g. 'fj').
+            g = self.g.copy()
             assert sorted(self.rhs) == list(range(self.nx)), f"{self.name}: every state needs a right-hand side"
             f = [self.rhs[i] for i in range(self.nx)]
             y = [o["node"] for o in self.ys]

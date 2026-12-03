@@ -218,8 +218,27 @@ class StaticMPC:
         self._reset_internal()
 
     @classmethod
-    def from_batch(cls, batch: ProcessBatch, *, horizon: int = DEFAULT_HORIZON, auto_horizon: bool = True, **kwargs) -> "StaticMPC":
-        """Extract frozen t=0 commissioning `NominalModel` from `batch` and discard `batch` completely."""
+    def from_batch(
+        cls,
+        batch: ProcessBatch,
+        *,
+        horizon: int = DEFAULT_HORIZON,
+        auto_horizon: bool = True,
+        robust: bool = False,
+        **kwargs,
+    ) -> "StaticMPC":
+        """Extract frozen t=0 commissioning `NominalModel` from `batch` and discard `batch` completely.
+
+        When `robust=True`, applies standard industrial commissioning damping (`move_suppression=3.0`,
+        `bias_gain=0.35`, `integ_l1=0.35`, `integ_l2=0.03`, `horizon>=60`) using ONLY the frozen t=0
+        model so StaticMPC remains well-tuned under real-plant gain/dead-time drift.
+        """
+        if robust:
+            horizon = max(int(horizon), 60)
+            kwargs.setdefault("move_suppression", 3.0)
+            kwargs.setdefault("bias_gain", 0.35)
+            kwargs.setdefault("integ_l1", 0.35)
+            kwargs.setdefault("integ_l2", 0.03)
         eff_h = effective_horizon(batch, horizon, seg=0) if auto_horizon else int(horizon)
         nom = step_responses(batch, seg=0, k=0, horizon=eff_h, apply_public_perm=True).to_nominal_model()
         return cls(nom, horizon=eff_h, **kwargs)

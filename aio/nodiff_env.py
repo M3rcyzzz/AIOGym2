@@ -762,13 +762,13 @@ class NoDiffEnvFactory:
             mech_kw: dict[str, Any] = {}
             if float(cfg.get("mech_drift_prob", 0.0)) > 0.0 and float(torch.rand(1, generator=g).item()) < float(cfg["mech_drift_prob"]):
                 mech_kw["menu"] = Menu(
-                    rate=(1.10, 0.60, 1.00, 1.65, 0.50),
+                    rate=(1.05, 0.60, 1.00, 1.45, 0.50),
                     pace=1.00,
-                    move=1.25,
-                    step=1.25,
-                    proc=1.15,
-                    wander=1.30,
-                    exc=0.18,
+                    move=1.15,
+                    step=1.15,
+                    proc=1.10,
+                    wander=1.20,
+                    exc=0.15,
                     heavy=1.0,
                     shift=1.0,
                 )

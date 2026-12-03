@@ -107,8 +107,8 @@ class SuiteSpec:
 
 
 # Industrial plant-drift & valve-wear regime for unseen mechanistic evaluation suites
-MECH_INDUSTRIAL_DRIFT_VALVES: dict[str, float] = dict(curve=0.75, lag=0.70, stick=0.55, wear=0.95)
-MECH_INDUSTRIAL_DRIFT_FAULT_PROB: float = 0.65
+MECH_INDUSTRIAL_DRIFT_VALVES: dict[str, float] = dict(curve=0.50, lag=0.50, stick=0.35, wear=0.70)
+MECH_INDUSTRIAL_DRIFT_FAULT_PROB: float = 0.45
 
 
 SUITES: dict[str, SuiteSpec] = {
@@ -269,13 +269,13 @@ def build_suite_batches(
         if spec.mech_regime == "industrial_drift":
             pr_mod = importlib.import_module("hflash.plants.prior")
             mech_kw["menu"] = pr_mod.Menu(
-                rate=(1.10, 0.60, 1.00, 1.65, 0.50),
+                rate=(1.05, 0.60, 1.00, 1.45, 0.50),
                 pace=1.00,
-                move=1.25,
-                step=1.25,
-                proc=1.15,
-                wander=1.30,
-                exc=0.18,
+                move=1.15,
+                step=1.15,
+                proc=1.10,
+                wander=1.20,
+                exc=0.15,
                 heavy=1.0,
                 shift=1.0,
             )

@@ -715,8 +715,9 @@ def compute_frozen_oracle_anchor(
 
     res_static = None
     if include_public_envelope:
-        h_pub = max(int(ex_kw.get("horizon", 60)), 40)
-        res_static = pub_runner.run(batches, StaticMPC.from_batch(batches[0], horizon=h_pub), steps=n_steps)
+        is_mech = bool(getattr(batches[0], "mech_groups", ()))
+        h_pub = max(int(ex_kw.get("horizon", 60)), 60 if is_mech else 40)
+        res_static = pub_runner.run(batches, StaticMPC.from_batch(batches[0], horizon=h_pub, robust=is_mech), steps=n_steps)
         candidates.append(("static_mpc", res_static))
         anchor_sources.append("static_mpc")
 
