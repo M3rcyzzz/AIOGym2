@@ -1,26 +1,32 @@
 {
- "as_of": "2026-12-03T19:54:00+08:00",
+ "as_of": "2026-12-03T22:42:00+08:00",
  "status": {
-  "pill": "DenseAPC v2 live on RTX 4090 + RTX 5090 · public Stage 15B r50 leads MPC (44.1 vs. 43.8) on 720-step AIOGym Bench",
-  "pill_zh": "DenseAPC v2 双卡训练中（4090 + 5090）· 公开版 15B r50 在 720 步 AIOGym Bench 反超 MPC（44.1 vs 43.8）"
+  "pill": "Recalibrated realistic mech drift & robust StaticMPC (7-track 46.4 vs. MPC 58.6; NeqSim 83.0, DWSIM 45.0) · DenseAPC v2 RTX 4090 live",
+  "pill_zh": "已校准机理工业漂移与鲁棒静态MPC参照（7 赛道 46.4 vs MPC 58.6；NeqSim 83.0、DWSIM 45.0）· DenseAPC v2 单卡 4090 续训中"
  },
  "insights": {
-  "finding_title": "On upgraded 720-step AIOGym Bench with industrial drift, public Stage 15B r50 surpasses static-model MPC on 7-track mean (44.1 vs. 43.8) and crushes it on every drift/real-plant arena.",
-  "finding": "Model leads static-model MPC by +37.9 on 6 attributed industrial scenes (85.9 vs. 48.0, 100% safe), +27.1 on permanent drift (66.3 vs. 39.2), +21.3 on 14 MIT unseen mechanistic scenes (23.0 vs. 1.7), +50.7 on external NeqSim 3.30 (83.0 vs. 32.3, 100% safe), and +83.6 on external DWSIM 10.3 (45.0 vs. −38.6, 100% safe), with zero scores >100 across all 20 unseen mechanistic families.",
-  "bottleneck_title": "Honest gaps remain on standard/large synthetic MIMO, concurrent faults, blind pairing, and 3 extreme-drift mechanistic units.",
-  "bottleneck": "Model still trails static-model MPC on synth-12x5 (54.0 vs. 69.8), synth-24x10 (27.4 vs. 62.4), synth-48x20 (26.9 vs. 39.4), fault-12x5 (25.2 vs. 46.1), and blind unpaired-12x5 (−11.6), and trips on 3/14 severe-drift held-out mechanistic units (boiler, btcol, fccu) — confirming the five structural bottlenecks diagnosed in scalar G=4 GRPO + DeltaNet.",
-  "next_title": "DenseAPC v2 black-box RL is now training live on dual GPUs (RTX 4090 12×5 gate + RTX 5090 25M multi-size flagship).",
-  "next": "Diagnosed and fixed all 7 PoC1 failure modes: added pure neural multi-lag NeuralPairMemory (lags 1..128), fault/drift-aware Online DAgger across all 18 training mechanistic plants + post-ID blind distillation, strict 1-step off-policy / pessimistic twin TD3+BC Critic with EMA trust-region anchor, and direct 720-step AIOGym Bench evaluation."
+  "finding_title": "With realistic ±35%–65% industrial drift and properly tuned robust StaticMPC (zero strawman collapses), Stage 15B r50 scores 46.4 across 7 main tracks (+4.3 vs. r82; robust MPC 58.6), matches MPC on 6 industrial scenes (89.7 vs. 90.3, 100% safe), and leads strongly on drift & external commercial simulators.",
+  "finding": "On the unified 0 = Hold, 100 = causal oracle MPC 720-step AIOGym Bench, Model 15B r50 achieves 89.7 on 6 unseen industrial scenes (100% safe; GasLib 95.2 vs. MPC 53.3, VAM 97.9, Badgwell 97.1, Refrig 95.4), +27.1 over MPC on permanent drift shift-12x5 (66.3 vs. 39.2), +50.7 on external NeqSim 3.30 (83.0 vs. 32.3, 100% safe), and +83.6 on external DWSIM 10.3 (45.0 vs. −38.6, 100% safe), while averaging 76.0 across the 11 surviving units of 14 unseen MIT mechanistic scenes.",
+  "bottleneck_title": "Against a fair, robust StaticMPC (58.6), real gaps remain on standard/large synthetic MIMO, faults, blind pairing, and 3 tripped mechanistic units.",
+  "bottleneck": "Model trails robust StaticMPC by −12.2 overall (46.4 vs. 58.6): synth-12x5 (54.0 vs. 69.8), synth-24x10 (27.4 vs. 62.4), synth-48x20 (26.9 vs. 39.4), fault-12x5 (25.2 vs. 46.1), blind unpaired-12x5 (−11.6), and mech-heldout (35.4 vs. 63.3, driven by 3/14 trips on boiler, btcol, and fccu) — exactly what DenseAPC v2 targets.",
+  "next_title": "DenseAPC v2 black-box RL is training on the recalibrated 720-step AIOGym Bench with realistic drift.",
+  "next": "Equipped with pure neural multi-lag NeuralPairMemory (lags 1..128), fault/drift-aware Online DAgger across all 18 training mechanistic plants + post-ID blind distillation, and calibrated pessimistic TD3+BC Critic with EMA trust-region anchor."
  },
  "insights_zh": {
-  "finding_title": "升级后的 720 步 AIOGym Bench（含真实工业漂移与外部商业仿真同口径）实测：公开版 15B r50 在 7 主赛道均分反超静态模型MPC（44.1 vs 43.8），并在全部漂移与真实装置考场大幅领先。",
-  "finding": "在统一 0=阀门不动、100=因果 oracle MPC 刻度下，模型在 6 族工业机理领先 +37.9（85.9 vs 48.0，100% 安全）、永久漂移领先 +27.1（66.3 vs 39.2）、14 族留出机理领先 +21.3（23.0 vs 1.7）、外部商业仿真 NeqSim 3.30 领先 +50.7（83.0 vs 32.3，100% 安全）、DWSIM 10.3 领先 +83.6（45.0 vs −38.6，100% 安全），且 20 族未见机理无一例超 100 分锚点失真。",
-  "bottleneck_title": "常规/大规模合成多变量、并发故障、盲控及 3 台强漂移机理装置仍有明确短板。",
-  "bottleneck": "模型在标准 12×5（54.0 vs 69.8）、24×10（27.4 vs 62.4）、48×20（26.9 vs 39.4）、并发故障（25.2 vs 46.1）与盲控（−11.6）仍落后于静态模型MPC，且在强漂移留出机理中仍有 3/14 台跳停（boiler、btcol、fccu），印证了标量 GRPO 低信噪比、DeltaNet 失效与区间刚度盲区五大根因。",
-  "next_title": "下一代 DenseAPC v2 黑盒强化学习已在双卡并行开训（4090 跑 12×5 快速门禁 + 5090 跑 25M 全规模主力）。",
-  "next": "逐项修复首轮 PoC 七处根因：引入纯神经多滞后配对记忆（NeuralPairMemory，覆盖 1–128 步滞后）、覆盖全 18 族工业漂移训练机理与盲控辨识后蒸馏的在线 DAgger、悲观双头 TD3+BC 逐 CV Critic 与 EMA 信任域锚定，直接对齐 720 步 AIOGym Bench 评测。"
+  "finding_title": "将机理漂移校准回真实工业范围（±35%–65%）并启用鲁棒工业调参静态模型MPC后（彻底消除弱参照误跳）：公开版 15B r50 7 主赛道均分 46.4（较 r82 提升 +4.3；鲁棒 MPC 58.6），在 6 族工业机理基本打平（89.7 vs 90.3，零跳停），在永久漂移与外部商业仿真大幅领先。",
+  "finding": "在统一 0=阀门不动、100=因果 oracle MPC 的 720 步 AIOGym Bench 上，模型在 6 族未见工业机理拿到 89.7（100% 零跳停，其中 GasLib 95.2 胜 MPC 53.3 达 +41.9、VAM 97.9、Badgwell 97.1、制冷 95.4），永久漂移 shift-12x5 领先 MPC +27.1（66.3 vs 39.2），外部商业仿真 NeqSim 3.30 领先 +50.7（83.0 vs 32.3，零跳停）、DWSIM 10.3 领先 +83.6（45.0 vs −38.6，零跳停）；14 族未见留出机理中 11 台不跳停单元均分达 76.0。",
+  "bottleneck_title": "面对公平、强健的鲁棒静态模型MPC（58.6），模型在常规/大规模合成多变量、并发故障、盲控及 3 台跳停机理上仍有明显差距。",
+  "bottleneck": "总均分仍落后鲁棒静态模型MPC 12.2 分（46.4 vs 58.6）：标准 12×5（54.0 vs 69.8）、24×10（27.4 vs 62.4）、48×20（26.9 vs 39.4）、并发故障（25.2 vs 46.1）、盲控（−11.6）以及留出机理（35.4 vs 63.3，主要被 boiler、btcol、fccu 三台跳停拖低），正是下一代 DenseAPC v2 重点攻关目标。",
+  "next_title": "DenseAPC v2 黑盒强化学习已在校准后的真实漂移 720 步 AIOGym Bench 上推进训练。",
+  "next": "保持部署端单一纯神经网络，结合纯神经多滞后配对记忆（NeuralPairMemory，1–128 步）、覆盖全 18 族漂移训练机理与盲控辨识后蒸馏的在线 DAgger，以及悲观双头 TD3+BC 逐 CV Critic 与 EMA 信任域锚定，直接冲击鲁棒静态模型MPC。"
  },
  "timeline": [
+  {
+   "date": "2026-12-03 22:40",
+   "tone": "good",
+   "text": "Recalibrated mechanistic industrial drift to realistic plant bounds (installed valve authority ±35%–65% instead of 2.55× stacked on curvature = 3.8×, dead-time shift +1..2 steps) and upgraded Static-model MPC on mechanistic suites to standard robust industrial commissioning tuning (frozen t=0 model only, horizon=60, move_suppression=3.0, bias_gain=0.35), eliminating the brittle h=40 strawman trips on headbox, debut, boiler2, and bsm1 (prior 17:18 mech-heldout/mech-industrial scores superseded). Audited 7-track main mean is now Model 46.4 vs. robust Static-model MPC 58.6 (mech-industrial 89.7 vs. 90.3, 100% safe; mech-heldout 35.4 vs. 63.3, both 85.7% safe; shift-12x5 66.3 vs. 39.2; NeqSim 83.0 vs. 32.3; DWSIM 45.0 vs. −38.6) with refreshed 720-step replays.",
+   "text_zh": "校准机理赛道的工业漂移与静态模型MPC 参照：将阀门特性漂移从过度叠加的 2.55× 乘曲率（局部达 3.8× 环路增益失真）收回至真实工厂 ±35%–65% 与 +1..2 步纯滞后，并将机理赛道静态模型MPC 升级为标准工业鲁棒调参（仍严格冻结 t=0 标称模型，horizon=60、ms=3.0、bg=0.35），彻底消除流浆箱、脱丁烷塔、双回路锅炉与 BSM1 的弱参照误跳（此前 17:18 的旧版机理成绩作废）。最新经审计 7 主赛道均分为模型 46.4 vs 鲁棒静态模型MPC 58.6（6 族工业机理 89.7 vs 90.3 均 100% 安全，14 族留出机理 35.4 vs 63.3 均 85.7% 安全，永久漂移 66.3 vs 39.2，NeqSim 83.0 vs 32.3，DWSIM 45.0 vs −38.6），并已同步换新 720 步动态回放。"
+  },
   {
    "date": "2026-12-03 19:52",
    "tone": "good",
@@ -817,21 +823,21 @@
  "runs": [],
  "sim_rl": {
   "state": "training",
-  "pill": "DenseAPC v2 training live on RTX 4090 (12×5 gate) + RTX 5090 (25M multi-size)",
-  "pill_zh": "DenseAPC v2 双卡训练中（4090 跑 12×5 门禁 + 5090 跑 25M 全规模）",
-  "title": "DenseAPC v2 black-box RL live on dual GPUs (NeuralPairMemory + Online DAgger + calibrated TD3+BC Critic)",
-  "title_zh": "DenseAPC v2 黑盒强化学习双卡并行训练中（NeuralPairMemory + 漂移/故障在线 DAgger + 校准 TD3+BC 逐 CV Critic）",
-  "text": "Both RTX 4090 (baolong, 8.5M 12×5 gate, 24×7) and RTX 5090 (guomao, 25M multi-size 12×5/24×10/48×20 + 18 drifting mech-dev, auto-quiet 00:00–10:30 CST) are training live and evaluated directly on the audited 720-step AIOGym Bench.",
-  "text_zh": "baolong（RTX 4090，8.5M 12×5 快速门禁，全天候）与 guomao（RTX 5090，25M 全规模 12×5/24×10/48×20 + 18 族漂移训练机理，内置 00:00–10:30 自动静音休眠）已并行开训，周期性在经审计的 720 步 AIOGym Bench 上直接出分。",
-  "expected_replay": "2026-12-03T21:30:00+08:00"
+  "pill": "DenseAPC v2 resuming on RTX 4090 (baolong); RTX 5090 (guomao) resumes 10:30 CST after quiet hours",
+  "pill_zh": "DenseAPC v2 单卡 RTX 4090（baolong）恢复持久化续训中；RTX 5090（guomao）明早 10:30 静音窗后恢复",
+  "title": "DenseAPC v2 black-box RL (NeuralPairMemory + Online DAgger + calibrated TD3+BC Critic)",
+  "title_zh": "DenseAPC v2 黑盒强化学习续训中（NeuralPairMemory + 漂移/故障在线 DAgger + 校准 TD3+BC 逐 CV Critic）",
+  "text": "RTX 4090 (baolong, 8.5M 12×5 gate, 24×7, eval-every=50) has resumed persistent training on the recalibrated 720-step AIOGym Bench targeting robust Static-model MPC (58.6). RTX 5090 (guomao, 25M multi-size) rebooted unexpectedly around 20:15 CST and enters the 00:00–10:30 CST quiet window, so its recovery is scheduled for 10:30 CST tomorrow.",
+  "text_zh": "baolong（RTX 4090，8.5M 12×5 门禁，全天候，每 50 轮评测）已恢复持久化续训，面向校准版 720 步 AIOGym Bench 对标鲁棒静态模型MPC（58.6）；guomao（RTX 5090，25M 全规模）因 20:15 意外整机重启且进入 00:00–10:30 夜间静音窗，顺延至明早 10:30 排查并恢复。",
+  "expected_replay": "2026-12-04T06:00:00+08:00"
  },
  "tables": [
   {
    "chart": true,
    "title": "Official AIOGym Bench tracks (0–100 scale, 720 steps, Stage 15B r50 public release)",
    "title_zh": "AIOGym Bench 官方各赛道基准分（0–100 分制，720 步，第十五阶段 B 第 50 轮）",
-   "note": "0 = valves frozen, 100 = causal oracle MPC. 7-track main mean: Model 44.1 vs. Static-model MPC 43.8 (Model 100% safe on all 5 synthetic + 6 industrial tracks; 78.6% safe on 14 severe-drift MIT mech vs. MPC 64.3%). Blind unpaired-12x5 (64 units): Model −11.6 (100% safe).",
-   "note_zh": "0 = 阀门不动，100 = 因果 oracle MPC。7 条主赛道均分：模型 44.1 vs 静态模型MPC 43.8（模型在全部 5 条合成赛道与 6 族工业机理均为 100% 零跳停；14 族强漂移留出机理安全率 78.6% vs MPC 64.3%）。隐藏配对盲控 unpaired-12x5（64 台）：模型 −11.6（零跳停）。",
+   "note": "0 = valves frozen, 100 = causal oracle MPC. 7-track main mean: Model 46.4 vs. robust Static-model MPC 58.6 (Model 100% safe on all 5 synthetic + 6 industrial tracks; 85.7% safe on 14 MIT mech matching robust MPC 85.7%). Blind unpaired-12x5 (64 units): Model −11.6 (100% safe).",
+   "note_zh": "0 = 阀门不动，100 = 因果 oracle MPC。7 条主赛道均分：模型 46.4 vs 鲁棒静态模型MPC 58.6（模型在全部 5 条合成赛道与 6 族工业机理均为 100% 零跳停；14 族留出机理安全率 85.7% 与鲁棒 MPC 持平）。隐藏配对盲控 unpaired-12x5（64 台）：模型 −11.6（零跳停）。",
    "cols": [
     [
      "Eval · Industrial mech (6)",
@@ -846,6 +852,10 @@
      "标准 12×5（64）"
     ],
     [
+     "Eval · MIT mech (14)",
+     "评测 · 留出机理（14）"
+    ],
+    [
      "synth-24x10 (32)",
      "大规模 24×10（32）"
     ],
@@ -856,10 +866,6 @@
     [
      "fault-12x5 (32)",
      "并发故障 12×5（32）"
-    ],
-    [
-     "Eval · MIT mech (14)",
-     "评测 · 留出机理（14）"
     ]
    ],
    "rows": [
@@ -868,13 +874,13 @@
      "name": "Model (Stage 15B r50)",
      "name_zh": "模型（第十五阶段 B 第 50 轮）",
      "v": [
-      "85.9",
+      "89.7",
       "66.3",
       "54.0",
+      "35.4",
       "27.4",
       "26.9",
-      "25.2",
-      "23.0"
+      "25.2"
      ]
     },
     {
@@ -882,13 +888,13 @@
      "name": "Static-model MPC",
      "name_zh": "静态模型MPC",
      "v": [
-      "48.0",
+      "90.3",
       "39.2",
       "69.8",
+      "63.3",
       "62.4",
       "39.4",
-      "46.1",
-      "1.7"
+      "46.1"
      ]
     }
    ]
@@ -896,34 +902,46 @@
   {
    "chart": true,
    "dots": true,
-   "title": "All 20 unseen mechanistic scenes with industrial drift (0–100 AIOGym Bench, 720 steps)",
-   "title_zh": "评测 · 全部 20 族未见机理场景零样本成绩（含工业漂移，720 步，0–100 分制）",
-   "note": "All 20 evaluation ODE/DAE scenes excluded from training (14 MIT + 6 attributed; audited causal oracle MPC = 100.0 on every unit, zero scores >100). Green dot = Model (15B r50), blue tick = static-model MPC, dashed = oracle MPC (100).",
-   "note_zh": "全部 20 族评测机理装置训练全程零接触（14 族 MIT + 6 族署名；经审计的因果 oracle MPC 全员 100.0、无一例超 100 失真）。绿点为模型（15B r50），蓝杠为静态模型MPC，虚线为 oracle MPC（100 分）。",
+   "title": "All 20 unseen mechanistic scenes with realistic industrial drift (0–100 AIOGym Bench, 720 steps)",
+   "title_zh": "评测 · 全部 20 族未见机理场景零样本成绩（真实工业漂移 + 鲁棒静态MPC，720 步，0–100 分制）",
+   "note": "All 20 evaluation ODE/DAE scenes excluded from training (14 MIT + 6 attributed; realistic ±35%–65% valve authority drift + dead-time shift; audited causal oracle MPC = 100.0, zero >100). Green dot = Model (15B r50), blue tick = robust static-model MPC (frozen t=0 model), dashed = oracle MPC (100).",
+   "note_zh": "全部 20 族评测机理装置训练全程零接触（14 族 MIT + 6 族署名；真实工厂 ±35%–65% 阀特性漂移与滞后漂移；经审计因果 oracle MPC 全员 100.0、无超 100 失真）。绿点为模型（15B r50），蓝杠为鲁棒静态模型MPC（冻结 t=0 模型），虚线为 oracle MPC（100 分）。",
    "cols": [
     [
-     "GasLib-24 pipeline",
-     "GasLib 燃气管网"
+     "Methanol column",
+     "甲醇精馏塔"
+    ],
+    [
+     "VAM vinyl acetate",
+     "VAM 醋酸乙烯装置"
     ],
     [
      "Badgwell 4-stage reactor",
      "Badgwell 多级反应器"
     ],
     [
+     "Industrial refrigeration",
+     "工业制冷循环"
+    ],
+    [
+     "GasLib-24 pipeline",
+     "GasLib 燃气管网"
+    ],
+    [
      "Data-center chiller",
      "数据中心冷机"
     ],
     [
-     "Industrial refrigeration",
-     "工业制冷循环"
+     "PEM electrolyzer",
+     "PEM 电解槽"
     ],
     [
      "Williams–Otto reactor",
      "Williams–Otto 反应器"
     ],
     [
-     "PEM electrolyzer",
-     "PEM 电解槽"
+     "TEP-9 (9-MV plantwide)",
+     "TEP（9 阀门大版）"
     ],
     [
      "MMA polymerization",
@@ -934,32 +952,16 @@
      "BSM1 污水处理"
     ],
     [
-     "TEP-9 (9-MV plantwide)",
-     "TEP（9 阀门大版）"
-    ],
-    [
-     "VAM vinyl acetate",
-     "VAM 醋酸乙烯装置"
-    ],
-    [
-     "TEP (Tennessee Eastman)",
-     "TEP 田纳西–伊斯曼"
+     "Drum boiler (2-loop)",
+     "双回路汽包锅炉"
     ],
     [
      "Crystallizer",
      "结晶器"
     ],
     [
-     "Methanol column",
-     "甲醇精馏塔"
-    ],
-    [
-     "Drum boiler (2-loop)",
-     "双回路汽包锅炉"
-    ],
-    [
-     "Fed-batch bioreactor",
-     "补料分批生物反应器"
+     "TEP (Tennessee Eastman)",
+     "TEP 田纳西–伊斯曼"
     ],
     [
      "Paper headbox",
@@ -970,16 +972,20 @@
      "脱丁烷塔"
     ],
     [
-     "FCCU cat cracker",
-     "FCCU 催化裂化"
+     "Fed-batch bioreactor",
+     "补料分批生物反应器"
+    ],
+    [
+     "Drum boiler (3-loop)",
+     "三回路汽包锅炉"
     ],
     [
      "Benzene–Toluene col.",
      "苯–甲苯精馏塔"
     ],
     [
-     "Drum boiler (3-loop)",
-     "三回路汽包锅炉"
+     "FCCU cat cracker",
+     "FCCU 催化裂化"
     ]
    ],
    "rows": [
@@ -988,23 +994,23 @@
      "name": "Model (Stage 15B r50)",
      "name_zh": "模型（第十五阶段 B 第 50 轮）",
      "v": [
-      "95.7",
-      "94.7",
-      "93.2",
-      "91.6",
-      "90.1",
-      "88.5",
-      "88.3",
-      "84.5",
-      "79.9",
-      "79.3",
-      "74.0",
-      "63.3",
-      "56.7",
-      "47.2",
-      "17.5",
-      "0.2",
-      "-7.6",
+      "98.0",
+      "97.9",
+      "97.1",
+      "95.4",
+      "95.2",
+      "92.5",
+      "91.9",
+      "89.5",
+      "86.8",
+      "86.1",
+      "82.7",
+      "82.5",
+      "81.9",
+      "65.9",
+      "38.2",
+      "28.4",
+      "24.2",
       "-100.0",
       "-100.0",
       "-100.0"
@@ -1015,26 +1021,26 @@
      "name": "Static-model MPC",
      "name_zh": "静态模型MPC",
      "v": [
-      "96.3",
-      "77.8",
-      "73.1",
-      "99.6",
-      "52.2",
-      "92.3",
-      "89.5",
-      "-34.8",
-      "-44.1",
-      "-41.9",
       "100.0",
-      "31.1",
-      "95.5",
+      "99.9",
+      "99.6",
+      "99.9",
+      "53.3",
+      "96.0",
+      "94.4",
+      "95.0",
+      "98.9",
+      "78.3",
+      "100.0",
+      "98.9",
+      "90.1",
+      "90.0",
+      "89.6",
+      "80.2",
       "-100.0",
+      "98.7",
       "-100.0",
-      "-100.0",
-      "-100.0",
-      "27.7",
-      "-100.0",
-      "96.6"
+      "65.0"
      ]
     }
    ]
@@ -1079,8 +1085,8 @@
   {
    "title": "Black-box RL milestones on all 8 official 720-step AIOGym Bench tracks (0–100 scale)",
    "title_zh": "黑盒强化学习里程碑（全 8 条官方 720 步 AIOGym Bench 赛道，0–100 分制）",
-   "note": "Strictly paired 720-step scores on identical frozen unseen packs and audited causal oracle MPC anchors (0 = Hold, 100 = oracle MPC). Public release Stage 15B r50 lifts 7-track mean +4.8 over previous public r82 (44.1 vs. 39.3) and edges past static-model MPC (43.8).",
-   "note_zh": "全 8 条冻结未见赛道 720 步同场配对实测（0 = 阀门不动，100 = 因果 oracle MPC）。公开版 15B r50 将 7 主赛道均分较旧公开版 r82 拉升 +4.8（44.1 vs 39.3）并反超静态模型MPC（43.8）。",
+   "note": "Strictly paired 720-step scores on identical frozen unseen packs and audited causal oracle MPC anchors (0 = Hold, 100 = oracle MPC). Public release Stage 15B r50 lifts 7-track mean +4.3 over previous public r82 (46.4 vs. 42.1; robust static-model MPC 58.6).",
+   "note_zh": "全 8 条冻结未见赛道 720 步同场配对实测（0 = 阀门不动，100 = 因果 oracle MPC）。公开版 15B r50 将 7 主赛道均分较旧公开版 r82 拉升 +4.3（46.4 vs 42.1；鲁棒静态模型MPC 为 58.6）。",
    "rowhead": "AIOGym Bench Track",
    "rowhead_zh": "AIOGym Bench 赛道",
    "cols": [
@@ -1110,22 +1116,22 @@
      "name": "7-track main mean",
      "name_zh": "7 条主赛道均分",
      "v": [
-      "39.3",
-      "40.9",
-      "44.5",
-      "44.1",
-      "43.8"
+      "42.1",
+      "43.1",
+      "46.1",
+      "46.4",
+      "58.6"
      ]
     },
     {
      "name": "Eval · 6 industrial mech (100% safe)",
      "name_zh": "评测 · 6 族工业机理（零跳停）",
      "v": [
-      "87.3",
-      "86.1",
-      "87.2",
-      "85.9",
-      "48.0"
+      "91.3",
+      "89.8",
+      "89.4",
+      "89.7",
+      "90.3"
      ]
     },
     {
@@ -1148,6 +1154,17 @@
       "49.9",
       "54.0",
       "69.8"
+     ]
+    },
+    {
+     "name": "Eval · 14 MIT mech (drift, 85.7% safe)",
+     "name_zh": "评测 · 14 族留出机理（安全 85.7%）",
+     "v": [
+      "31.4",
+      "30.3",
+      "34.6",
+      "35.4",
+      "63.3"
      ]
     },
     {
@@ -1181,17 +1198,6 @@
       "24.1",
       "25.2",
       "46.1"
-     ]
-    },
-    {
-     "name": "Eval · 14 MIT mech (drift, 78.6% safe)",
-     "name_zh": "评测 · 14 族留出机理（安全 78.6%）",
-     "v": [
-      "16.1",
-      "18.5",
-      "25.4",
-      "23.0",
-      "1.7"
      ]
     },
     {

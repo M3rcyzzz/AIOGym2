@@ -1131,3 +1131,14 @@ def test_mech_industrial_drift_anchored_gain_and_freeze_roundtrip(tmp_path):
         st1, out1 = step(b1, st1, a, k, guard_mode="adaptive", unpermute=True)
         assert torch.allclose(out0.loss, out1.loss, atol=1e-6, rtol=1e-6)
         assert torch.allclose(st0.yt, st1.yt, atol=1e-6, rtol=1e-6)
+
+
+def test_plant_fingerprint_order_independent():
+    """Calling table('lin') before table('fj') must not mutate Graph node IDs or plant_fingerprint()."""
+    from hflash.plants.mech_builder import plant_fingerprint
+
+    build_bsm1 = CORE_PLANTS["bsm1"]
+    p_fresh = build_bsm1()
+    p_after_lin = build_bsm1()
+    p_after_lin.table("lin")
+    assert plant_fingerprint(p_fresh) == plant_fingerprint(p_after_lin)

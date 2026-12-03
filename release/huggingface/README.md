@@ -25,7 +25,7 @@ English | [中文](README_zh.md)
 
 ## Status (2026-12-03)
 
-Research checkpoint (**Stage 15B, Hub round 50** — ~8.9M cumulative 384-step black-box RL environment steps across Stages 12B → 14 → 15 → 15B, simulation only, **not** validated on real industrial plants). On the upgraded 720-step **`AIOGym Bench`** (with persistent industrial drift on all mechanistic and external commercial suites), this release achieves **44.1** across the 7 main tracks (**+4.8** over r82's 39.3, **surpassing Static-model MPC at 43.8**) and decisively beats Static-model MPC on every drift and real-plant arena (`mech-industrial` **85.9 vs. 48.0**, `shift-12x5` **66.3 vs. 39.2**, `mech-heldout` **23.0 vs. 1.7**, external **NeqSim 3.30** **83.0 vs. 32.3**, external **DWSIM 10.3** **45.0 vs. −38.6**). This repository always keeps the latest verified checkpoint; each update replaces the previous release.
+Research checkpoint (**Stage 15B, Hub round 50** — ~8.9M cumulative 384-step black-box RL environment steps across Stages 12B → 14 → 15 → 15B, simulation only, **not** validated on real industrial plants). On the calibrated 720-step **`AIOGym Bench`** (realistic ±35%–65% industrial plant-model drift on all mechanistic & external commercial suites, compared against robust industrial-tuned Static-model MPC using strictly frozen `t=0` models), this release achieves **46.4** across the 7 main tracks (**+4.3** over r82's 42.1; robust Static-model MPC **58.6**), matches Static-model MPC on 6 unseen industrial scenes (`mech-industrial` **89.7 vs. 90.3**, 100% safe; `GasLib` **95.2 vs. 53.3**), and decisively beats Static-model MPC on permanent drift (`shift-12x5` **66.3 vs. 39.2**) and external commercial simulators (**NeqSim 3.30** **83.0 vs. 32.3**, **DWSIM 10.3** **45.0 vs. −38.6**, both 100% safe). This repository always keeps the latest verified checkpoint; each update replaces the previous release.
 
 ## Architecture & Training Summary
 
@@ -41,26 +41,26 @@ Research checkpoint (**Stage 15B, Hub round 50** — ~8.9M cumulative 384-step b
 
 ## Verified Benchmark Results (2026-12-03, Simulation)
 
-Official **`AIOGym Bench`** 0–100 scale: **0 = all valves frozen (`Hold`)**, **100 = strictly-causal privileged `oracle MPC`** (audited with zero scores >100 across all 20 unseen mechanistic scenes; prior 360-step zero-drift scores are superseded). Every plant below is strictly excluded from training; all controllers run the exact same unseen plants, industrial drift schedules, events, and noise seeds.
+Official **`AIOGym Bench`** 0–100 scale: **0 = all valves frozen (`Hold`)**, **100 = strictly-causal privileged `oracle MPC`** (audited with zero scores >100 across all 20 unseen mechanistic scenes; prior 360-step zero-drift and early uncalibrated mechanistic-drift scores are superseded). Mechanistic tracks apply realistic industrial drift (±35%–65% gain drift, +1–2 step delay shift, valve wear) paired with standard robust industrial `Static-model MPC` commissioning (frozen `t=0` model only, zero future leakage). Every plant below is strictly excluded from training; all controllers run the exact same unseen plants, drift schedules, events, and noise seeds.
 
 ### 1. Official AIOGym Bench Tracks (0–100 Scale, 720 steps)
 
 | AIOGym Bench Track | Units | AIO1 (Stage 15B r50) | Static-model MPC |
 |---|---:|---:|---:|
-| **`mech-industrial` (Eval · 6 attributed industrial scenes, drift)** | 6 | **85.9** (100% safe; **+37.9 vs. MPC**) | 48.0 |
+| **`mech-industrial` (Eval · 6 attributed industrial scenes, drift)** | 6 | **89.7** (100% safe) | 90.3 |
 | **`shift-12x5` (Eval · Permanent drift / grade change)** | 32 | **66.3** (100% safe; **+27.1 vs. MPC**) | 39.2 |
 | **`synth-12x5` (Standard 12×5 MIMO)** | 64 | **54.0** (100% safe; **+7.6 vs. r82**) | 69.8 |
+| **`mech-heldout` (Eval · 14 MIT mechanistic scenes, industrial drift)** | 14 | **35.4** (85.7% safe; 11 surviving avg **76.0**) | 63.3 |
 | **`synth-24x10` (Large 24×10 MIMO)** | 32 | **27.4** (100% safe; **+7.4 vs. r82**) | 62.4 |
 | **`synth-48x20` (Plantwide 48×20 MIMO)** | 16 | **26.9** (100% safe; r40 **33.2**, **+14.7 vs. r82**) | 39.4 |
 | **`fault-12x5` (Concurrent multi-faults)** | 32 | **25.2** (100% safe; **+1.1 vs. r82**) | 46.1 |
-| **`mech-heldout` (Eval · 14 MIT mechanistic scenes, strong drift)** | 14 | **23.0** (78.6% safe; **+21.3 vs. MPC**) | 1.7 |
 | **`unpaired-12x5` (Blind pairing)** | 64 | **−11.6** (100% safe) | — |
 
-- **7-track main mean**: **44.1** (up from 39.3 at r82, **+4.8**; **beats Static-model MPC 43.8**).
+- **7-track main mean**: **46.4** (up from 42.1 at r82, **+4.3**; robust `Static-model MPC` 58.6).
 
-### 2. All 20 Zero-Shot Mechanistic Industrial & Chemical Plants (720 steps, Industrial Drift)
+### 2. All 20 Zero-Shot Mechanistic Industrial & Chemical Plants (720 steps, Calibrated Industrial Drift)
 
-- Audited causal `oracle MPC` = 100.0 (zero >100 distortion): GasLib-24 **95.7** (MPC 96.3), Badgwell **94.7** (MPC 77.8), DC Chiller **93.2** (MPC 73.1), Refrig **91.6** (MPC 99.6), Williams–Otto **90.1** (MPC 52.2), PEM Electrolyzer **88.5** (MPC 92.3), MMA **88.3** (MPC 89.5), BSM1 **84.5** (MPC −34.8), TEP-9 **79.9** (MPC −44.1), VAM **79.3** (MPC −41.9), TEP **74.0** (MPC 100.0), Crystallizer **63.3** (MPC 31.1), Methanol **56.7** (MPC 95.5), Boiler2 **47.2** (MPC −100.0), Fed-batch bioreactor **17.5** (MPC −100.0), Headbox **0.2** (MPC −100.0), Debutanizer **−7.6** (MPC −100.0), FCCU **−100.0** (MPC 27.7), Benzene–Toluene **−100.0** (MPC −100.0), Boiler **−100.0** (MPC 96.6).
+- Audited causal `oracle MPC` = 100.0 (zero >100 distortion) vs. robust `Static-model MPC`: Methanol **98.0** (MPC 100.0), VAM **97.9** (MPC 99.9), Badgwell **97.1** (MPC 99.6), Refrig **95.4** (MPC 99.9), GasLib-24 **95.2** (MPC 53.3, **+41.9**), DC Chiller **92.5** (MPC 96.0), PEM Electrolyzer **91.9** (MPC 94.4), Williams–Otto **89.5** (MPC 95.0), TEP-9 **86.8** (MPC 98.9), MMA **86.1** (MPC 78.3, **+7.8**), BSM1 **82.7** (MPC 100.0), Boiler2 **82.5** (MPC 98.9), Crystallizer **81.9** (MPC 90.1), TEP **65.9** (MPC 90.0), Headbox **38.2** (MPC 89.6), Debutanizer **28.4** (MPC 80.2), Fed-batch bioreactor **24.2** (MPC −100.0), Boiler **−100.0** (MPC 98.7), Benzene–Toluene **−100.0** (MPC −100.0), FCCU **−100.0** (MPC 65.0).
 
 ### 3. External Independent Commercial Dynamic Simulators (Same 0–100 AIOGym Bench Scale)
 

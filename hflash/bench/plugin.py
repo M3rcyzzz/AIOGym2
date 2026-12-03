@@ -64,7 +64,8 @@ def _build_builtin(
         if batch is None:
             raise ValueError(f"Built-in commissioned baseline {name!r} requires `batch` at t=0 for commissioning")
         if name == "static_mpc":
-            return StaticMPC.from_batch(batch, horizon=horizon), {"name": "static_mpc", "builtin": True, "privileged": False}
+            is_mech = bool(getattr(batch, "mech_groups", ()))
+            return StaticMPC.from_batch(batch, horizon=horizon, robust=is_mech), {"name": "static_mpc", "builtin": True, "privileged": False}
         return AdaptiveMPC.from_batch(batch, horizon=horizon), {"name": "adaptive_mpc", "builtin": True, "privileged": False}
 
     raise KeyError(f"Unknown built-in controller alias: {alias!r}")

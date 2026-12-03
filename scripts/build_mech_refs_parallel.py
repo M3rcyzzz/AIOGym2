@@ -43,7 +43,7 @@ def _run_unit_candidate(args: tuple[str, int, str, int]) -> dict[str, Any]:
     if cand_name == "hold":
         res = pub.run(sub, Hold(), steps=steps)
     elif cand_name == "static_mpc":
-        res = pub.run(sub, StaticMPC.from_batch(sub[0], horizon=40), steps=steps)
+        res = pub.run(sub, StaticMPC.from_batch(sub[0], horizon=60, robust=True), steps=steps)
     elif cand_name == "exact_linear_now":
         res = priv.run(
             sub,
