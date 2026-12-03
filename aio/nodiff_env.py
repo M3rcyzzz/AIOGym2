@@ -43,14 +43,17 @@ from aio.hflash_adapter import (
 from hflash.bench.suites import (
     MECH_DEV_FAMILIES,
     MECH_HELDOUT_FAMILIES,
+    MECH_INDUSTRIAL_DRIFT_FAULT_PROB,
+    MECH_INDUSTRIAL_DRIFT_VALVES,
     MECH_INDUSTRIAL_FAMILIES,
 )
 from hflash.control.baselines import AdaptiveMPC, StaticMPC
 from hflash.control.dmc import DMCSolver, effective_horizon, step_responses
+from hflash.control.oracle import _active_actuator_faults
 from hflash.core.rng import _mix as _hf_mix, _s64 as _hf_s64
 from hflash.core.types import HORIZON, FaultSpec, MechGroupRuntime, ProcessBatch, SimState
-from hflash.plants.prior import FAMILY_IDS, MIXTURES
-from hflash.protocol.obs import Obs, PublicSpec, make_spec
+from hflash.plants.prior import FAMILY_IDS, MIXTURES, Menu
+from hflash.protocol.obs import Obs, PublicSpec, make_spec, permute_action
 
 # ==============================================================================
 # 1. Strict Zero-Leakage Isolation Guards
@@ -255,6 +258,27 @@ class PublicMPCTeacher:
             return True
         return False
 
+    def to(self, device: torch.device | str) -> "PublicMPCTeacher":
+        """Move teacher step-response matrices & DMC solver to `device` for fast batched rollouts."""
+        dev = torch.device(device)
+        self.gain_pub = self.gain_pub.to(device=dev)
+        if isinstance(self._ctl, StaticMPC):
+            if self._ctl._S_pub.device != dev:
+                self._ctl._S_pub = self._ctl._S_pub.to(device=dev)
+                self._ctl._Sd_pub = self._ctl._Sd_pub.to(device=dev)
+                self._ctl._integ = self._ctl._integ.to(device=dev)
+                self._ctl._zwr = self._ctl._zwr.to(device=dev)
+                self._ctl._solver = DMCSolver(
+                    self._ctl._S_pub,
+                    horizon=self._ctl.horizon,
+                    move_suppression=self._ctl.move_suppression,
+                    zone_backoff=self._ctl.zone_backoff,
+                    use_steady_layer=self._ctl.use_steady_layer,
+                    integ=self._ctl._integ,
+                    zone_weight_ratio=self._ctl._zwr,
+                )
+        return self
+
     def reset(self, batch: ProcessBatch) -> None:
         self._last_relin_k = 0
         self._needs_relin = self._detect_needs_relin(batch)
@@ -318,7 +342,22 @@ class PublicMPCTeacher:
         """Compute teacher move `(B, nmv)` in public MV order in `[-1, 1]`."""
         if batch is not None and self._needs_relin:
             self._maybe_refresh_local_slope(batch, state, k)
-        a = self._ctl.act(obs)
+        obs_in = obs
+        if batch is not None and self.mode == "public_mpc" and batch.faults is not None and batch.faults.n_slots > 0:
+            fz = batch.freeze_at(k)
+            stick_mv, _ = _active_actuator_faults(fz)
+            if bool(stick_mv.any()):
+                stick_pub = (
+                    (permute_action(stick_mv.to(dtype=batch.dtype), batch.mv_perm) > 0.5)
+                    if batch.mv_perm is not None
+                    else stick_mv
+                )
+                obs_in = dict(obs)
+                mvm_t = obs["mv_mask"]
+                dev_m = mvm_t.device if isinstance(mvm_t, torch.Tensor) else batch.device
+                dt_m = mvm_t.dtype if isinstance(mvm_t, torch.Tensor) else torch.float32
+                obs_in["mv_mask"] = mvm_t * (~stick_pub.to(device=dev_m)).to(dtype=dt_m)
+        a = self._ctl.act(obs_in)
         return a.nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0)
 
 
@@ -625,6 +664,7 @@ class NoDiffEnvFactory:
         mech_prob: float = 0.25,
         mech_batch: int = 16,
         mech_fams_per_batch: int = 2,
+        mech_drift_prob: float = 0.0,
         unpaired_prob: float = 0.22,
         faults_prob: float = 0.10,
         stock_p: Optional[float] = None,
@@ -649,6 +689,7 @@ class NoDiffEnvFactory:
         self.mech_prob = float(max(0.0, min(1.0, mech_prob)))
         self.mech_batch = max(1, int(mech_batch))
         self.mech_fams_per_batch = max(1, min(len(ALLOWED_MECH_DEV), int(mech_fams_per_batch)))
+        self.mech_drift_prob = float(max(0.0, min(1.0, mech_drift_prob)))
         self.unpaired_prob = float(max(0.0, min(1.0, unpaired_prob)))
         self.faults_prob = float(max(0.0, min(1.0, faults_prob)))
         self.stock_p = None if stock_p is None else float(max(0.0, min(1.0, stock_p)))
@@ -680,6 +721,7 @@ class NoDiffEnvFactory:
             mech_prob=self.mech_prob,
             mech_batch=self.mech_batch,
             mech_fams_per_batch=self.mech_fams_per_batch,
+            mech_drift_prob=self.mech_drift_prob,
             unpaired_prob=self.unpaired_prob,
             faults_prob=self.faults_prob,
             stock_p=self.stock_p,
@@ -717,6 +759,21 @@ class NoDiffEnvFactory:
             k_fams = min(int(cfg.get("mech_fams_per_batch", 2)), len(ALLOWED_MECH_DEV))
             perm = torch.randperm(len(ALLOWED_MECH_DEV), generator=g)[:k_fams].tolist()
             picked_plants = tuple(ALLOWED_MECH_DEV[i] for i in perm)
+            mech_kw: dict[str, Any] = {}
+            if float(cfg.get("mech_drift_prob", 0.0)) > 0.0 and float(torch.rand(1, generator=g).item()) < float(cfg["mech_drift_prob"]):
+                mech_kw["menu"] = Menu(
+                    rate=(1.10, 0.60, 1.00, 1.65, 0.50),
+                    pace=1.00,
+                    move=1.25,
+                    step=1.25,
+                    proc=1.15,
+                    wander=1.30,
+                    exc=0.18,
+                    heavy=1.0,
+                    shift=1.0,
+                )
+                mech_kw["valve_cfg"] = dict(MECH_INDUSTRIAL_DRIFT_VALVES)
+                mech_kw["actuator_fault_prob"] = MECH_INDUSTRIAL_DRIFT_FAULT_PROB
             batch = hflash.build_mech(
                 n,
                 seed=seed,
@@ -726,6 +783,7 @@ class NoDiffEnvFactory:
                 dtype=torch.float32,
                 permute_slots=True,
                 include_contrib=False,
+                **mech_kw,
             )
             assert_zero_leakage(batch, seed=seed)
         else:
