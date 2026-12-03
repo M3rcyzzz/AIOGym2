@@ -1,11 +1,14 @@
-"""Pure end-to-end neural APC architecture (`DenseAPCNet`) + training-side privileged modules
-(`SysIDHeads`, `PrivilegedCVCritic`) for zero-differentiable black-box Hflash training.
+"""Pure end-to-end neural APC architecture (`DenseAPCNet` v2 with `NeuralPairMemory`) plus
+training-side privileged modules (`SysIDHeads`, `PrivilegedCVCritic`) for black-box RL on Hflash.
 
 Deployment guarantee:
   - `DenseAPCNet` is ONE standalone pretrained neural network mapping public `Obs` history
     directly to MV move increments `a_t in [-1, 1]^{nmv}` via `DenseAPCController`.
   - Zero PID, zero RLS, zero MPC solver, zero hardcoded Erlang/DeltaNet equations, and zero
     privileged inputs or auxiliary heads exist at deployment.
+  - `NeuralPairMemory` is a pure neural multi-lag bilinear cross-correlation + learned
+    multi-timescale EMA edge representation `z_pair[i, j]` (100% permutation-equivariant and
+    plant-size-agnostic across 12x5, 24x10, 48x20, and external industrial plants).
   - All system-ID heads (`SysIDHeads`) and per-CV decomposed privileged critics
     (`PrivilegedCVCritic`) are strictly training-side only and discarded on export.
 """
@@ -30,6 +33,8 @@ PRIV_CV = 26
 PRIV_MV = 12
 PRIV_EDGE = 6
 DEFAULT_LAGS: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64, 96, 128)
+DEFAULT_PAIR_LAGS: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64, 128)
+MAX_ROPE_POS: int = 4096
 
 
 def symlog(x: torch.Tensor) -> torch.Tensor:
@@ -219,7 +224,7 @@ def encode_public_obs(
 
 
 # ==============================================================================
-# 2. Pure Neural Spatio-Temporal Backbone (`DenseAPCNet`, ~8.5M params)
+# 2. Pure Neural Pair-Memory + Spatio-Temporal Backbone (`DenseAPCNet` v2)
 # ==============================================================================
 class RMSNorm(nn.Module):
     def __init__(self, d: int, eps: float = 1e-6) -> None:
@@ -233,22 +238,29 @@ class RMSNorm(nn.Module):
         return (y * self.weight.float()).to(x.dtype)
 
 
-def _rotary_cs(dh: int, pos: torch.Tensor, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
-    # pos: (T,) or scalar
+def _build_rope_tables(dh: int, max_pos: int = MAX_ROPE_POS) -> tuple[torch.Tensor, torch.Tensor]:
     half = dh // 2
-    inv = 1.0 / (10000.0 ** (torch.arange(0, half, device=pos.device, dtype=torch.float32) / half))
-    ang = pos.float().unsqueeze(-1) * inv.unsqueeze(0)
-    return ang.cos().to(dtype), ang.sin().to(dtype)
+    inv = 1.0 / (10000.0 ** (torch.arange(0, half, dtype=torch.float32) / half))
+    pos = torch.arange(0, max_pos, dtype=torch.float32)
+    ang = pos.unsqueeze(-1) * inv.unsqueeze(0)
+    return ang.cos(), ang.sin()
 
 
 def _apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-    # x: (..., T, dh), cos/sin: (T, dh//2)
     half = x.shape[-1] // 2
     x1, x2 = x[..., :half], x[..., half:]
     while cos.ndim < x1.ndim:
         cos = cos.unsqueeze(0)
         sin = sin.unsqueeze(0)
     return torch.cat((x1 * cos - x2 * sin, x2 * cos + x1 * sin), dim=-1)
+
+
+@dataclass
+class PairCache:
+    ema: torch.Tensor  # (B, ncv, nmv, 2 * D_raw) float32
+    km_ring: torch.Tensor  # (B, nmv, W_p, L_p, k_p)
+    ptr: int
+    filled: int
 
 
 @dataclass
@@ -264,18 +276,280 @@ class LayerCache:
 @dataclass
 class PolicyState:
     gru_h: torch.Tensor  # (1, B*N, d)
+    pair: Optional[PairCache]
     layers: list[LayerCache]
     step: int
 
 
+class NeuralPairMemory(nn.Module):
+    """Pure neural multi-lag causal cross-correlation + learned multi-timescale EMA edge state.
+
+    Gives every `(CV_i, MV_j)` pair an explicit, permutation-equivariant, size-agnostic memory
+    `z_pair[i, j] in R^{d_pair}` spanning lags `1..128` (zero hardcoded RLS/DeltaNet math!).
+    `forward_seq` (exact chunked cuBLAS GEMM) and `forward_step` (O(1) ring step) match to <1e-4.
+    """
+
+    def __init__(
+        self,
+        d: int = 256,
+        d_pair: int = 32,
+        pair_lags: tuple[int, ...] = DEFAULT_PAIR_LAGS,
+        k_per_lag: int = 4,
+    ) -> None:
+        super().__init__()
+        self.d = d
+        self.d_pair = d_pair
+        self.pair_lags = tuple(sorted(set(int(x) for x in pair_lags if int(x) >= 1)))
+        self.n_lags = len(self.pair_lags)
+        self.max_lag = max(self.pair_lags)
+        self.k_p = int(k_per_lag)
+        self.d_raw = self.n_lags * self.k_p
+        self.c_ema = 2 * self.d_raw
+
+        self.qn = RMSNorm(d)
+        self.kn = RMSNorm(d)
+        self.q_proj = nn.Linear(d, self.d_raw, bias=False)
+        self.k_proj = nn.Linear(d, self.d_raw, bias=False)
+        # Pure neural CV excitation/outlier gate (learns automatically to gate out load spikes/bad sensors)
+        self.cv_gate = nn.Linear(d, 1)
+        nn.init.zeros_(self.cv_gate.weight)
+        nn.init.constant_(self.cv_gate.bias, 0.5)
+
+        # Learned 2-timescale decay rates: fast (~0.90, drift tracking) + slow (~0.990, steady blind SysID)
+        init_logits = torch.empty(self.c_ema, dtype=torch.float32)
+        init_logits[: self.d_raw] = math.log(0.90 / 0.10)
+        init_logits[self.d_raw :] = math.log(0.990 / 0.010)
+        self.decay_logits = nn.Parameter(init_logits)
+
+        self.out_proj = nn.Sequential(
+            nn.Linear(self.c_ema + 1, d_pair),
+            RMSNorm(d_pair),
+            nn.SiLU(),
+            nn.Linear(d_pair, d_pair),
+        )
+        nn.init.normal_(self.out_proj[-1].weight, std=0.02)
+        nn.init.zeros_(self.out_proj[-1].bias)
+
+        # Lightweight low-rank pair-to-node message so MV/CV tokens see live identified couplings immediately
+        self.cv_sum = nn.Linear(d, d_pair, bias=False)
+        self.mv_sum = nn.Linear(d, d_pair, bias=False)
+        self.msg_mv_out = nn.Linear(2 * d_pair, d, bias=False)
+        self.msg_cv_out = nn.Linear(d_pair, d, bias=False)
+        nn.init.normal_(self.msg_mv_out.weight, std=0.02)
+        nn.init.normal_(self.msg_cv_out.weight, std=0.02)
+
+        self.register_buffer("_lag_t", torch.tensor(self.pair_lags, dtype=torch.long), persistent=False)
+        self.register_buffer("_lag_ar", torch.arange(self.n_lags, dtype=torch.long), persistent=False)
+
+    def _gammas(self) -> torch.Tensor:
+        return torch.sigmoid(self.decay_logits.float()).clamp(0.50, 0.998)
+
+    def _extract_km_prefix(self, cache: PairCache) -> torch.Tensor:
+        """Extract chronological last `max_lag` entries from `cache.km_ring` -> `(B, max_lag, nmv, L_p, k_p)`."""
+        W_p = self.max_lag + 1
+        offsets = torch.arange(self.max_lag, 0, -1, device=cache.km_ring.device, dtype=torch.long)
+        slots = (cache.ptr - offsets) % W_p
+        # km_ring: (B, nmv, W_p, L_p, k_p) -> select slots -> (B, max_lag, nmv, L_p, k_p)
+        pref = cache.km_ring.index_select(2, slots).permute(0, 2, 1, 3, 4)
+        valid = (offsets <= cache.filled).to(pref.dtype)[None, :, None, None, None]
+        return pref * valid
+
+    def _pack_cache_from_seq(
+        self,
+        e_final: torch.Tensor,
+        k_pad: torch.Tensor,
+        prev_filled: int,
+        T: int,
+    ) -> PairCache:
+        """Pack exact `PairCache` at the end of a sequence so chunked continuation matches `forward_step`."""
+        B, _, nmv, L_p, k_p = k_pad.shape
+        W_p = self.max_lag + 1
+        # Chronological last `max_lag` entries sit at k_pad[:, -max_lag:]
+        tail = k_pad[:, -self.max_lag :].permute(0, 2, 1, 3, 4).contiguous()  # (B, nmv, max_lag, L_p, k_p)
+        ring = tail.new_zeros(B, nmv, W_p, L_p, k_p)
+        ring[:, :, : self.max_lag] = tail
+        return PairCache(
+            ema=e_final.detach(),
+            km_ring=ring.detach(),
+            ptr=self.max_lag % W_p,
+            filled=min(prev_filled + T, self.max_lag),
+        )
+
+    def _node_messages(
+        self,
+        h_cv: torch.Tensor,
+        h_mv: torch.Tensor,
+        z_pair: torch.Tensor,
+        cm: torch.Tensor,
+        mm: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # h_cv: (..., ncv, d), h_mv: (..., nmv, d), z_pair: (..., ncv, nmv, d_pair)
+        cv_s = self.cv_sum(h_cv) * cm[..., None]
+        mv_s = self.mv_sum(h_mv) * mm[..., None]
+        ncv_cnt = cm.sum(dim=-1, keepdim=True).clamp_min(1.0)[..., None]  # (..., 1, 1)
+        nmv_cnt = mm.sum(dim=-1, keepdim=True).clamp_min(1.0)[..., None]
+
+        # MV j aggregates pair-weighted CV summaries + mean pair state across active CVs
+        m_cv_to_mv = torch.einsum("...ijd,...id->...jd", z_pair, cv_s) / ncv_cnt
+        z_mv_mean = (z_pair * cm[..., :, None, None]).sum(dim=-3) / ncv_cnt
+        d_mv = self.msg_mv_out(torch.cat((m_cv_to_mv, z_mv_mean), dim=-1)) * mm[..., None]
+
+        # CV i aggregates pair-weighted MV summaries across active MVs
+        m_mv_to_cv = torch.einsum("...ijd,...jd->...id", z_pair, mv_s) / nmv_cnt
+        d_cv = self.msg_cv_out(m_mv_to_cv) * cm[..., None]
+        return d_cv, d_mv
+
+    def forward_seq(
+        self,
+        h_cv: torch.Tensor,
+        h_mv: torch.Tensor,
+        pair_pub: torch.Tensor,
+        cm: torch.Tensor,
+        mm: torch.Tensor,
+        *,
+        pair_state0: Optional[PairCache] = None,
+        ema_block: int = 128,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, PairCache]:
+        """Exact parallel `(B, T)` pair-memory forward returning `(z_pair, d_cv, d_mv, end_cache)`."""
+        B, T, ncv, _ = h_cv.shape
+        nmv = h_mv.shape[2]
+        dev = h_cv.device
+        dt = h_cv.dtype
+
+        qn_c = self.qn(h_cv)
+        q = torch.tanh(self.q_proj(qn_c)).reshape(B, T, ncv, self.n_lags, self.k_p)
+        g_cv = torch.sigmoid(self.cv_gate(qn_c)).reshape(B, T, ncv, 1, 1)
+        q_g = (q * g_cv) * cm[..., None, None]
+
+        k = torch.tanh(self.k_proj(self.kn(h_mv))).reshape(B, T, nmv, self.n_lags, self.k_p) * mm[..., None, None]
+
+        if pair_state0 is not None:
+            km_pref = self._extract_km_prefix(pair_state0).to(device=dev, dtype=k.dtype)
+            e_carry = pair_state0.ema.to(device=dev, dtype=torch.float32)
+            prev_filled = pair_state0.filled
+        else:
+            km_pref = k.new_zeros(B, self.max_lag, nmv, self.n_lags, self.k_p)
+            e_carry = torch.zeros(B, ncv, nmv, self.c_ema, device=dev, dtype=torch.float32)
+            prev_filled = 0
+
+        k_pad = torch.cat((km_pref, k), dim=1)  # (B, T + max_lag, nmv, L_p, k_p)
+        t_idx = torch.arange(T, device=dev, dtype=torch.long)[:, None] + self.max_lag - self._lag_t[None, :]  # (T, L_p)
+        k_pad_t = k_pad.permute(0, 3, 1, 2, 4)  # (B, L_p, T + max_lag, nmv, k_p)
+        idx_exp = t_idx.transpose(0, 1)[None, :, :, None, None].expand(B, self.n_lags, T, nmv, self.k_p)
+        k_lag = torch.gather(k_pad_t, 2, idx_exp).permute(0, 2, 3, 1, 4)  # (B, T, nmv, L_p, k_p)
+
+        # Pairwise lag outer-product feature psi: (B, T, ncv, nmv, D_raw)
+        psi = (q_g.unsqueeze(3) * k_lag.unsqueeze(2)).reshape(B, T, ncv, nmv, self.d_raw).float()
+        pair_m = (cm[..., :, None] * mm[..., None, :]).float()
+        psi = psi * pair_m[..., None]
+
+        # Exact multi-timescale causal EMA in FP32 via chunked batched cuBLAS GEMM
+        gam = self._gammas()  # (C,) float32
+        one_m_g = 1.0 - gam
+        C = self.c_ema
+        N_p = B * ncv * nmv
+
+        e_chunks: list[torch.Tensor] = []
+        e_c = e_carry.reshape(N_p, C).transpose(0, 1).contiguous()  # (C, N_p)
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
+            for s0 in range(0, T, ema_block):
+                s1 = min(s0 + ema_block, T)
+                Lc = s1 - s0
+                u_s = psi[:, s0:s1]  # (B, Lc, ncv, nmv, D_raw)
+                u_2 = torch.cat((u_s, u_s), dim=-1)  # (B, Lc, ncv, nmv, C)
+                # (C, N_p, Lc)
+                u_mat = u_2.permute(4, 0, 2, 3, 1).reshape(C, N_p, Lc)
+
+                ar = torch.arange(Lc, device=dev, dtype=torch.long)
+                diff = ar[:, None] - ar[None, :]  # (Lc, Lc), >=0 on lower triangle
+                causal = diff >= 0
+                d_clamped = diff.clamp_min(0).float()
+                # M[c, t, s] = (1 - gam[c]) * gam[c]^(t - s) for t >= s else 0
+                M = (gam[:, None, None] ** d_clamped[None, :, :]) * one_m_g[:, None, None]
+                M = M.masked_fill(~causal[None, :, :], 0.0)
+                P_car = gam[:, None] ** (ar.float() + 1.0)[None, :]  # (C, Lc)
+
+                # e_mat[c, p, t] = sum_{s<=t} u_mat[c, p, s] * M[c, t, s] + e_c[c, p] * P_car[c, t]
+                e_mat = torch.bmm(u_mat, M.transpose(1, 2)) + e_c.unsqueeze(-1) * P_car.unsqueeze(1)
+                e_c = e_mat[:, :, -1]
+                e_chunks.append(e_mat.reshape(C, B, ncv, nmv, Lc).permute(1, 4, 2, 3, 0))
+
+        e_seq = torch.cat(e_chunks, dim=1)  # (B, T, ncv, nmv, C) float32
+        e_final = e_c.transpose(0, 1).reshape(B, ncv, nmv, C)
+        end_cache = self._pack_cache_from_seq(e_final, k_pad, prev_filled, T)
+
+        z_in = torch.cat((e_seq.to(dt), pair_pub.to(dt).unsqueeze(-1)), dim=-1)
+        z_pair = self.out_proj(z_in) * (cm[..., :, None] * mm[..., None, :])[..., None]
+        d_cv, d_mv = self._node_messages(h_cv, h_mv, z_pair, cm, mm)
+        return z_pair, d_cv, d_mv, end_cache
+
+    def forward_step(
+        self,
+        h_cv: torch.Tensor,
+        h_mv: torch.Tensor,
+        pair_pub: torch.Tensor,
+        cm: torch.Tensor,
+        mm: torch.Tensor,
+        cache: Optional[PairCache],
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, PairCache]:
+        """Exact O(1) single-step pair-memory forward (`h_cv: (B, 1, ncv, d)`), bit-compatible with `forward_seq`."""
+        B, _, ncv, _ = h_cv.shape
+        nmv = h_mv.shape[2]
+        dev = h_cv.device
+        dt = h_cv.dtype
+        W_p = self.max_lag + 1
+
+        if cache is None:
+            cache = PairCache(
+                ema=torch.zeros(B, ncv, nmv, self.c_ema, device=dev, dtype=torch.float32),
+                km_ring=h_mv.new_zeros(B, nmv, W_p, self.n_lags, self.k_p),
+                ptr=0,
+                filled=0,
+            )
+
+        qn_c = self.qn(h_cv[:, 0])
+        q = torch.tanh(self.q_proj(qn_c)).reshape(B, ncv, self.n_lags, self.k_p)
+        g_cv = torch.sigmoid(self.cv_gate(qn_c)).reshape(B, ncv, 1, 1)
+        q_g = (q * g_cv) * cm[:, 0, :, None, None]
+
+        k_cur = torch.tanh(self.k_proj(self.kn(h_mv[:, 0]))).reshape(B, nmv, self.n_lags, self.k_p) * mm[:, 0, :, None, None]
+
+        # Gather valid past k lags purely on GPU (zero CPU->GPU sync!)
+        ptr = cache.ptr
+        slots = (ptr - self._lag_t) % W_p  # (L_p,)
+        valid = (self._lag_t <= cache.filled).to(k_cur.dtype)  # (L_p,)
+        # km_ring: (B, nmv, W_p, L_p, k_p) -> gather (slot_l, l) for each lag l -> (B, nmv, L_p, k_p)
+        k_lag = cache.km_ring[:, :, slots, self._lag_ar, :] * valid[None, None, :, None]
+
+        # Store current k into ring AFTER reading past lags
+        cache.km_ring[:, :, ptr] = k_cur
+        cache.ptr = (ptr + 1) % W_p
+        cache.filled = min(cache.filled + 1, self.max_lag)
+
+        psi = (q_g.unsqueeze(2) * k_lag.unsqueeze(1)).reshape(B, ncv, nmv, self.d_raw).float()
+        pair_m = (cm[:, 0, :, None] * mm[:, 0, None, :]).float()
+        psi = psi * pair_m[..., None]
+
+        gam = self._gammas()
+        u_step = torch.cat((psi, psi), dim=-1)
+        cache.ema = gam * cache.ema + (1.0 - gam) * u_step
+
+        z_in = torch.cat((cache.ema.to(dt), pair_pub[:, 0].to(dt).unsqueeze(-1)), dim=-1)
+        z_pair_0 = self.out_proj(z_in) * (cm[:, 0, :, None] * mm[:, 0, None, :])[..., None]
+        z_pair = z_pair_0.unsqueeze(1)
+        d_cv, d_mv = self._node_messages(h_cv, h_mv, z_pair, cm, mm)
+        return z_pair, d_cv, d_mv, cache
+
+
 class SpatioTemporalBlock(nn.Module):
     """One pure neural block: Causal Time Attn (w=256) -> Multi-Lag Cross-Channel Attn (1..128) ->
-    Same-Step Spatial Attn -> SwiGLU FFN. Zero hardcoded physics/identification equations."""
+    Pair-Memory-Guided Same-Step Spatial Attn -> SwiGLU FFN."""
 
     def __init__(
         self,
         d: int,
         n_heads: int,
+        d_pair: int = 32,
         window: int = 256,
         lags: tuple[int, ...] = DEFAULT_LAGS,
     ) -> None:
@@ -284,6 +558,7 @@ class SpatioTemporalBlock(nn.Module):
         self.d = d
         self.h = n_heads
         self.dh = d // n_heads
+        self.d_pair = d_pair
         self.window = window
         self.lags = tuple(lags)
 
@@ -294,7 +569,7 @@ class SpatioTemporalBlock(nn.Module):
         self.kn_t = RMSNorm(self.dh)
         self.out_t = nn.Linear(d, d, bias=False)
 
-        # 2. Multi-lag cross-channel attention (lags 1..128 -> directly covers dead=128!)
+        # 2. Multi-lag cross-channel attention (lags 1..128)
         self.n_l = RMSNorm(d)
         self.q_l = nn.Linear(d, d, bias=False)
         self.kv_l = nn.Linear(d, 2 * d, bias=False)
@@ -304,12 +579,14 @@ class SpatioTemporalBlock(nn.Module):
         self.lag_pair_bias = nn.Parameter(torch.zeros(n_heads, len(self.lags)))
         self.out_l = nn.Linear(d, d, bias=False)
 
-        # 3. Same-step spatial all-channel attention
+        # 3. Same-step spatial all-channel attention (guided by live `z_pair` + `pair_pub`)
         self.n_s = RMSNorm(d)
         self.qkv_s = nn.Linear(d, 3 * d, bias=False)
         self.qn_s = RMSNorm(self.dh)
         self.kn_s = RMSNorm(self.dh)
         self.pair_bias = nn.Parameter(torch.zeros(n_heads))
+        self.z_edge_bias = nn.Linear(d_pair, n_heads, bias=False)
+        nn.init.normal_(self.z_edge_bias.weight, std=0.02)
         self.out_s = nn.Linear(d, d, bias=False)
 
         # 4. SwiGLU FFN
@@ -318,17 +595,24 @@ class SpatioTemporalBlock(nn.Module):
         self.w12 = nn.Linear(d, 2 * ff, bias=False)
         self.w3 = nn.Linear(ff, d, bias=False)
 
-        # Small residual init for stable deep optimization
         for lin in (self.out_t, self.out_l, self.out_s, self.w3):
             nn.init.normal_(lin.weight, std=0.02 / math.sqrt(6.0))
+
+        # Pre-registered GPU buffers eliminate ALL CPU->GPU syncs inside `forward_step`!
+        cos_t, sin_t = _build_rope_tables(self.dh, MAX_ROPE_POS)
+        self.register_buffer("_rope_cos", cos_t, persistent=False)
+        self.register_buffer("_rope_sin", sin_t, persistent=False)
+        self.register_buffer("_lag_t", torch.tensor(self.lags, dtype=torch.long), persistent=False)
 
     def _spatial_and_ffn(
         self,
         x: torch.Tensor,
         on: torch.Tensor,
         pair_sym: torch.Tensor,
+        z_pair: torch.Tensor,
+        ncv: int,
     ) -> torch.Tensor:
-        # x: (B, T, N, d), on: (B, T, N) bool/float, pair_sym: (B, T, N, N)
+        # x: (B, T, N, d), z_pair: (B, T, ncv, nmv, d_pair)
         B, T, N, d = x.shape
         h, dh = self.h, self.dh
         bt = B * T
@@ -336,13 +620,19 @@ class SpatioTemporalBlock(nn.Module):
         q, k = self.qn_s(q), self.kn_s(k)
 
         on_k = (on.reshape(bt, N) > 0.5)[:, None, None, :]  # (bt, 1, 1, N)
-        bias = pair_sym.reshape(bt, 1, N, N) * self.pair_bias[None, :, None, None]
+        bias = pair_sym.reshape(bt, 1, N, N).to(q.dtype) * self.pair_bias.to(q.dtype)[None, :, None, None]
+
+        # Inject dynamic NeuralPairMemory edge bias symmetrically on CV<->MV blocks
+        zb = self.z_edge_bias(z_pair).to(q.dtype).reshape(bt, ncv, N - ncv, h).permute(0, 3, 1, 2)  # (bt, h, ncv, nmv)
+        bias = bias.clone()
+        bias[:, :, :ncv, ncv:] = bias[:, :, :ncv, ncv:] + zb
+        bias[:, :, ncv:, :ncv] = bias[:, :, ncv:, :ncv] + zb.transpose(-1, -2)
+
         bias = bias.masked_fill(~on_k, -1e4)
-        y = F.scaled_dot_product_attention(q, k, v, attn_mask=bias.to(q.dtype))
+        y = F.scaled_dot_product_attention(q, k, v, attn_mask=bias)
         y = y.transpose(1, 2).reshape(B, T, N, d)
         x = x + self.out_s(y) * on[..., None]
 
-        # SwiGLU
         u, g = self.w12(self.n_f(x)).chunk(2, dim=-1)
         x = x + self.w3(F.silu(g) * u) * on[..., None]
         return x
@@ -352,10 +642,12 @@ class SpatioTemporalBlock(nn.Module):
         x: torch.Tensor,
         on: torch.Tensor,
         pair_sym: torch.Tensor,
+        z_pair: torch.Tensor,
+        ncv: int,
         *,
         t_offset: int = 0,
     ) -> torch.Tensor:
-        """Full sequence forward `(B, T, N, d)` with exact causal temporal + lag-1..128 + spatial attention."""
+        """Full sequence forward `(B, T, N, d)` with exact causal temporal + lag-1..128 + pair-guided spatial attn."""
         B, T, N, d = x.shape
         h, dh = self.h, self.dh
 
@@ -363,8 +655,8 @@ class SpatioTemporalBlock(nn.Module):
         xt = self.n_t(x).transpose(1, 2).reshape(B * N, T, d)
         q, k, v = self.qkv_t(xt).reshape(B * N, T, 3, h, dh).permute(2, 0, 3, 1, 4).unbind(0)
         q, k = self.qn_t(q), self.kn_t(k)
-        pos = torch.arange(t_offset, t_offset + T, device=x.device)
-        cos, sin = _rotary_cs(dh, pos, q.dtype)
+        cos = self._rope_cos[t_offset : t_offset + T].to(q.dtype)
+        sin = self._rope_sin[t_offset : t_offset + T].to(q.dtype)
         q, k = _apply_rope(q, cos, sin), _apply_rope(k, cos, sin)
 
         if T <= self.window:
@@ -379,29 +671,27 @@ class SpatioTemporalBlock(nn.Module):
 
         # 2. Multi-lag cross-channel attention (lags 1..128)
         xl = self.n_l(x)
-        ql = self.qn_l(self.q_l(xl).reshape(B, T, N, h, dh)).permute(0, 1, 3, 2, 4)  # (B, T, h, N, dh)
-        kl, vl = self.kv_l(xl).reshape(B, T, N, 2, h, dh).permute(3, 0, 1, 4, 2, 5).unbind(0)  # (B, T, h, N, dh)
+        ql = self.qn_l(self.q_l(xl).reshape(B, T, N, h, dh)).permute(0, 1, 3, 2, 4)
+        kl, vl = self.kv_l(xl).reshape(B, T, N, 2, h, dh).permute(3, 0, 1, 4, 2, 5).unbind(0)
         kl = self.kn_l(kl)
 
         L = len(self.lags)
         max_lag = self.lags[-1]
-        # Pad time dimension on the left by max_lag for clean vectorized gathering
-        kl_pad = F.pad(kl, (0, 0, 0, 0, 0, 0, max_lag, 0))  # (B, T+max_lag, h, N, dh)
+        kl_pad = F.pad(kl, (0, 0, 0, 0, 0, 0, max_lag, 0))
         vl_pad = F.pad(vl, (0, 0, 0, 0, 0, 0, max_lag, 0))
-        on_pad = F.pad(on, (0, 0, max_lag, 0))  # (B, T+max_lag, N)
+        on_pad = F.pad(on, (0, 0, max_lag, 0))
 
-        t_idx = torch.arange(T, device=x.device)[:, None] + max_lag - torch.tensor(self.lags, device=x.device)[None, :]  # (T, L)
+        t_idx = torch.arange(T, device=x.device)[:, None] + max_lag - self._lag_t[None, :]
         kl_g = kl_pad[:, t_idx].permute(0, 1, 3, 2, 4, 5).reshape(B * T, h, L * N, dh)
         vl_g = vl_pad[:, t_idx].permute(0, 1, 3, 2, 4, 5).reshape(B * T, h, L * N, dh)
-        on_g = (on_pad[:, t_idx] > 0.5).reshape(B * T, 1, 1, L * N)  # (B*T, 1, 1, L*N)
+        on_g = (on_pad[:, t_idx] > 0.5).reshape(B * T, 1, 1, L * N)
 
-        # Valid lag mask: t - lag >= 0 (plus self-fallback if t == 0 so softmax never sees all -inf)
         ql_bt = ql.reshape(B * T, h, N, dh)
         dt_q = ql_bt.dtype
         lb = self.lag_bias.to(dt_q)[None, :, None, :, None]
         pb = pair_sym.to(dt_q).reshape(B * T, 1, N, 1, N) * self.lag_pair_bias.to(dt_q)[None, :, None, :, None]
         abias = (lb + pb).reshape(B * T, h, N, L * N)
-        has_any = on_g.any(dim=-1, keepdim=True)  # (B*T, 1, 1, 1)
+        has_any = on_g.any(dim=-1, keepdim=True)
         safe_mask = on_g | (~has_any)
         abias = abias.masked_fill(~safe_mask, -1e4)
         yl = F.scaled_dot_product_attention(ql_bt, kl_g, vl_g, attn_mask=abias)
@@ -409,36 +699,39 @@ class SpatioTemporalBlock(nn.Module):
         yl = yl * has_any.reshape(B, T, 1, 1).to(yl.dtype)
         x = x + self.out_l(yl) * on[..., None]
 
-        return self._spatial_and_ffn(x, on, pair_sym)
+        return self._spatial_and_ffn(x, on, pair_sym, z_pair, ncv)
 
     def forward_step(
         self,
         x: torch.Tensor,
         on: torch.Tensor,
         pair_sym: torch.Tensor,
+        z_pair: torch.Tensor,
+        ncv: int,
         cache: Optional[LayerCache],
         step: int,
     ) -> tuple[torch.Tensor, LayerCache]:
-        """Exact O(W) single-step cached forward (`x: (B, 1, N, d)`), bit-compatible with `forward_seq`."""
+        """Exact O(W) single-step cached forward with ZERO CPU->GPU syncs."""
         B, _, N, d = x.shape
         h, dh, W = self.h, self.dh, self.window
 
-        if cache is None:
-            cache = LayerCache(
-                k_ring=x.new_zeros(B * N, h, W, dh),
-                v_ring=x.new_zeros(B * N, h, W, dh),
-                k_lag_ring=x.new_zeros(B, h, W, N, dh),
-                v_lag_ring=x.new_zeros(B, h, W, N, dh),
-                ptr=0,
-                filled=0,
-            )
-
-        # 1. Per-token causal temporal attention with ring KV cache
+        # 1. Per-token causal temporal attention with ring KV cache (zero H2D sync RoPE lookup)
         xt = self.n_t(x).reshape(B * N, 1, d)
         q, k, v = self.qkv_t(xt).reshape(B * N, 1, 3, h, dh).permute(2, 0, 3, 1, 4).unbind(0)
         q, k = self.qn_t(q), self.kn_t(k)
-        pos = torch.tensor([step], device=x.device)
-        cos, sin = _rotary_cs(dh, pos, q.dtype)
+
+        if cache is None:
+            cache = LayerCache(
+                k_ring=torch.zeros(B * N, h, W, dh, device=x.device, dtype=q.dtype),
+                v_ring=torch.zeros(B * N, h, W, dh, device=x.device, dtype=q.dtype),
+                k_lag_ring=torch.zeros(B, h, W, N, dh, device=x.device, dtype=q.dtype),
+                v_lag_ring=torch.zeros(B, h, W, N, dh, device=x.device, dtype=q.dtype),
+                ptr=0,
+                filled=0,
+            )
+        s_clamped = step if step < MAX_ROPE_POS else (step % MAX_ROPE_POS)
+        cos = self._rope_cos[s_clamped : s_clamped + 1].to(q.dtype)
+        sin = self._rope_sin[s_clamped : s_clamped + 1].to(q.dtype)
         q, k = _apply_rope(q, cos, sin), _apply_rope(k, cos, sin)
 
         ptr = cache.ptr
@@ -456,46 +749,44 @@ class SpatioTemporalBlock(nn.Module):
         yt = yt.transpose(1, 2).reshape(B, N, 1, d).transpose(1, 2)
         x = x + self.out_t(yt) * on[..., None]
 
-        # 2. Multi-lag cross-channel attention using ring buffer
+        # 2. Multi-lag cross-channel attention using ring buffer (100% GPU indexing)
         xl = self.n_l(x)
-        ql = self.qn_l(self.q_l(xl).reshape(B, 1, N, h, dh)).permute(0, 1, 3, 2, 4)[:, 0]  # (B, h, N, dh)
+        ql = self.qn_l(self.q_l(xl).reshape(B, 1, N, h, dh)).permute(0, 1, 3, 2, 4)[:, 0]
         kl, vl = self.kv_l(xl).reshape(B, 1, N, 2, h, dh).permute(3, 0, 1, 4, 2, 5).unbind(0)
-        kl = self.kn_l(kl)[:, 0]  # (B, h, N, dh)
+        kl = self.kn_l(kl)[:, 0]
         vl = vl[:, 0]
 
         L = len(self.lags)
-        # Gather valid lags BEFORE overwriting slot `ptr` (all lags >= 1!)
-        lag_slots = [(ptr - lag) % W for lag in self.lags]
-        lag_ok = [lag < filled for lag in self.lags]
-        if any(lag_ok):
-            idx_t = torch.tensor(lag_slots, device=x.device, dtype=torch.long)
-            ok_t = torch.tensor(lag_ok, device=x.device, dtype=torch.bool)
+        if filled > self.lags[0]:
+            idx_t = (ptr - self._lag_t) % W
+            ok_t = self._lag_t < filled
             kl_g = cache.k_lag_ring.index_select(2, idx_t).reshape(B, h, L * N, dh)
             vl_g = cache.v_lag_ring.index_select(2, idx_t).reshape(B, h, L * N, dh)
-            on_l = (on[:, 0] > 0.5)[:, None, None, :]  # (B, 1, 1, N)
+            on_l = (on[:, 0] > 0.5)[:, None, None, :]
             valid_g = (ok_t[None, None, :, None] & on_l.unsqueeze(2)).reshape(B, 1, 1, L * N)
-            lb = self.lag_bias[None, :, None, :, None].expand(B, h, N, L, N)
-            pb = pair_sym[:, 0, None, :, None, :] * self.lag_pair_bias[None, :, None, :, None]
+            dt_q = ql.dtype
+            lb = self.lag_bias.to(dt_q)[None, :, None, :, None].expand(B, h, N, L, N)
+            pb = pair_sym[:, 0, None, :, None, :].to(dt_q) * self.lag_pair_bias.to(dt_q)[None, :, None, :, None]
             abias = (lb + pb).reshape(B, h, N, L * N).masked_fill(~valid_g, -1e4)
-            yl = F.scaled_dot_product_attention(ql, kl_g, vl_g, attn_mask=abias.to(ql.dtype))
+            yl = F.scaled_dot_product_attention(ql, kl_g, vl_g, attn_mask=abias)
             yl = yl.transpose(1, 2).reshape(B, 1, N, d)
             x = x + self.out_l(yl) * on[..., None]
 
-        # Now store current step's lag KV into ring slot `ptr`
         cache.k_lag_ring[:, :, ptr] = kl
         cache.v_lag_ring[:, :, ptr] = vl
         cache.ptr = (ptr + 1) % W
         cache.filled = filled
 
-        x = self._spatial_and_ffn(x, on, pair_sym)
+        x = self._spatial_and_ffn(x, on, pair_sym, z_pair, ncv)
         return x, cache
 
 
 class DenseAPCNet(nn.Module):
-    """Standalone pure end-to-end neural APC policy (~8.5M params at d=256, L=6).
+    """Standalone pure end-to-end neural APC policy (~9.2M params at d=256, L=6).
 
-    Combines a per-token learned GRU (infinite horizon for slow integrating levels) with
-    6 layers of Causal Temporal (w=256) + Multi-Lag (1..128) + Spatial Transformer blocks.
+    Combines a per-token learned GRU (infinite horizon for slow integrating levels),
+    a pure neural multi-lag `NeuralPairMemory` (`z_pair[i, j]` across lags 1..128), and
+    6 layers of Causal Temporal (w=256) + Multi-Lag (1..128) + Pair-Guided Spatial Transformer blocks.
     """
 
     def __init__(
@@ -503,42 +794,52 @@ class DenseAPCNet(nn.Module):
         d: int = 256,
         n_layers: int = 6,
         n_heads: int = 8,
+        d_pair: int = 32,
         window: int = 256,
         lags: tuple[int, ...] = DEFAULT_LAGS,
+        pair_lags: Optional[tuple[int, ...]] = None,
     ) -> None:
         super().__init__()
         self.d = d
         self.n_layers = n_layers
         self.n_heads = n_heads
+        self.d_pair = d_pair
         self.window = window
         self.lags = tuple(lags)
+        self.pair_lags = tuple(pair_lags) if pair_lags is not None else tuple(
+            x for x in DEFAULT_PAIR_LAGS if x <= max(self.lags)
+        )
+        if not self.pair_lags:
+            self.pair_lags = self.lags
 
         self.cv_enc = nn.Sequential(nn.Linear(CF_V2, d), nn.SiLU(), nn.Linear(d, d))
         self.mv_enc = nn.Sequential(nn.Linear(MF_V2, d), nn.SiLU(), nn.Linear(d, d))
         self.type_emb = nn.Parameter(torch.randn(2, d) * 0.02)
 
-        # Pure learned per-token GRU front-end (infinite horizon memory, zero hardcoded equations!)
+        # Pure learned per-token GRU front-end (infinite horizon memory)
         self.gru_norm = RMSNorm(d)
         self.gru = nn.GRU(d, d, num_layers=1, batch_first=True)
         self.gru_out = nn.Linear(d, d, bias=False)
         nn.init.normal_(self.gru_out.weight, std=0.02)
 
+        # Pure neural multi-lag pairwise correlation memory (zero hardcoded RLS equations!)
+        self.pair_mem = NeuralPairMemory(d=d, d_pair=d_pair, pair_lags=self.pair_lags)
+
         self.blocks = nn.ModuleList(
-            [SpatioTemporalBlock(d, n_heads, window=window, lags=self.lags) for _ in range(n_layers)]
+            [
+                SpatioTemporalBlock(d, n_heads, d_pair=d_pair, window=window, lags=self.lags)
+                for _ in range(n_layers)
+            ]
         )
         self.final_norm = RMSNorm(d)
 
-        # State/belief-dependent stochastic policy head (mu, log_std)
+        # Direct deterministic policy head (a = tanh(mu) * mv_mask)
         self.mu_head = nn.Sequential(nn.Linear(d, d // 2), nn.SiLU(), nn.Linear(d // 2, 1))
-        self.log_std_head = nn.Sequential(nn.Linear(d, d // 2), nn.SiLU(), nn.Linear(d // 2, 1))
         nn.init.zeros_(self.mu_head[-1].weight)
         nn.init.zeros_(self.mu_head[-1].bias)
-        nn.init.zeros_(self.log_std_head[-1].weight)
-        nn.init.constant_(self.log_std_head[-1].bias, -1.6)  # initial std ~ 0.20
 
     @staticmethod
     def _build_pair_sym(pairing: torch.Tensor) -> torch.Tensor:
-        # pairing: (..., ncv, nmv) -> symmetric (..., ncv+nmv, ncv+nmv)
         lead = pairing.shape[:-2]
         ncv, nmv = pairing.shape[-2], pairing.shape[-1]
         N = ncv + nmv
@@ -569,10 +870,11 @@ class DenseAPCNet(nn.Module):
         mv_mask: torch.Tensor,
         *,
         gru_h0: Optional[torch.Tensor] = None,
+        pair_state0: Optional[PairCache] = None,
         t_offset: int = 0,
         grad_ckpt: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Full sequence forward `(B, T, ...)` -> `(mu, log_std, h_cv, h_mv, gru_hn)`."""
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, PairCache]:
+        """Full sequence forward `(B, T, ...)` -> `(mu, h_cv, h_mv, z_pair, gru_hn, pair_end)`."""
         B, T, ncv, _ = cv_feat.shape
         nmv = mv_feat.shape[2]
         N = ncv + nmv
@@ -585,26 +887,32 @@ class DenseAPCNet(nn.Module):
         g_out = g_out.to(x.dtype).reshape(B, N, T, self.d).transpose(1, 2)
         x = x + self.gru_out(g_out) * on[..., None]
 
+        # Pure neural multi-lag pair memory + immediate pair-to-node message
+        z_pair, d_cv, d_mv, pair_end = self.pair_mem.forward_seq(
+            x[:, :, :ncv], x[:, :, ncv:], pairing, cv_mask, mv_mask, pair_state0=pair_state0
+        )
+        x = x + torch.cat((d_cv, d_mv), dim=2)
+
         pair_sym = self._build_pair_sym(pairing)
         use_ckpt = bool(grad_ckpt) and torch.is_grad_enabled()
         for blk in self.blocks:
             if use_ckpt:
                 x = torch.utils.checkpoint.checkpoint(
-                    lambda x_, on_, ps_: blk.forward_seq(x_, on_, ps_, t_offset=t_offset),
+                    lambda x_, on_, ps_, zp_: blk.forward_seq(x_, on_, ps_, zp_, ncv, t_offset=t_offset),
                     x,
                     on,
                     pair_sym,
+                    z_pair,
                     use_reentrant=False,
                 )
             else:
-                x = blk.forward_seq(x, on, pair_sym, t_offset=t_offset)
+                x = blk.forward_seq(x, on, pair_sym, z_pair, ncv, t_offset=t_offset)
 
         x = self.final_norm(x) * on[..., None]
         h_cv = x[:, :, :ncv]
         h_mv = x[:, :, ncv:]
         mu = self.mu_head(h_mv)[..., 0] * mv_mask
-        log_std = self.log_std_head(h_mv)[..., 0].clamp(-4.5, 0.25)
-        return mu, log_std, h_cv, h_mv, gru_hn
+        return mu, h_cv, h_mv, z_pair, gru_hn, pair_end
 
     def forward_step(
         self,
@@ -615,7 +923,7 @@ class DenseAPCNet(nn.Module):
         mv_mask: torch.Tensor,
         state: Optional[PolicyState] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, PolicyState]:
-        """Exact O(W) single-step rollout forward `(B, ncv, ...)` -> `(mu, log_std, h_cv, h_mv, new_state)`."""
+        """Exact O(W) single-step rollout forward `(B, ncv, ...)` -> `(mu, h_cv, h_mv, z_pair, new_state)`."""
         B, ncv, _ = cv_feat.shape
         nmv = mv_feat.shape[1]
         N = ncv + nmv
@@ -623,10 +931,12 @@ class DenseAPCNet(nn.Module):
 
         if state is None:
             gru_h0 = x.new_zeros(1, B * N, self.d, dtype=torch.float32)
+            pair_cache: Optional[PairCache] = None
             layer_caches: list[Optional[LayerCache]] = [None] * self.n_layers
             step = 0
         else:
             gru_h0 = state.gru_h
+            pair_cache = state.pair
             layer_caches = list(state.layers)
             step = state.step
 
@@ -636,49 +946,38 @@ class DenseAPCNet(nn.Module):
         g_out = g_out.to(x.dtype).reshape(B, 1, N, self.d)
         x = x + self.gru_out(g_out) * on[..., None]
 
+        z_pair, d_cv, d_mv, pair_next = self.pair_mem.forward_step(
+            x[:, :, :ncv], x[:, :, ncv:], pairing[:, None], cv_mask[:, None], mv_mask[:, None], pair_cache
+        )
+        x = x + torch.cat((d_cv, d_mv), dim=2)
+
         pair_sym = self._build_pair_sym(pairing[:, None])
         new_caches: list[LayerCache] = []
         for blk, lc in zip(self.blocks, layer_caches):
-            x, nlc = blk.forward_step(x, on, pair_sym, lc, step)
+            x, nlc = blk.forward_step(x, on, pair_sym, z_pair, ncv, lc, step)
             new_caches.append(nlc)
 
         x = self.final_norm(x) * on[..., None]
         h_cv = x[:, 0, :ncv]
         h_mv = x[:, 0, ncv:]
         mu = self.mu_head(h_mv)[..., 0] * mv_mask
-        log_std = self.log_std_head(h_mv)[..., 0].clamp(-4.5, 0.25)
-        return mu, log_std, h_cv, h_mv, PolicyState(gru_h=gru_hn, layers=new_caches, step=step + 1)
-
-    def sample_action(
-        self,
-        mu: torch.Tensor,
-        log_std: torch.Tensor,
-        mv_mask: torch.Tensor,
-        *,
-        deterministic: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Reparameterized squashed Gaussian sample `(a, log_prob)` per step."""
-        if deterministic:
-            a = torch.tanh(mu) * mv_mask
-            return a, torch.zeros_like(mu[..., 0])
-        std = log_std.exp()
-        eps = torch.randn_like(mu)
-        z = mu + std * eps
-        a = torch.tanh(z)
-        # Exact squashed Gaussian log-prob summed over active MVs (normalized by active MV count)
-        log_p_z = -0.5 * (((z - mu) / std.clamp_min(1e-6)) ** 2 + 2.0 * log_std + math.log(2.0 * math.pi))
-        log_det = 2.0 * (math.log(2.0) - z - F.softplus(-2.0 * z))
-        log_p_mv = (log_p_z - log_det) * mv_mask
-        log_p = log_p_mv.sum(dim=-1) / mv_mask.sum(dim=-1).clamp_min(1.0)
-        return a * mv_mask, log_p
+        return (
+            mu,
+            h_cv,
+            h_mv,
+            z_pair[:, 0],
+            PolicyState(gru_h=gru_hn, pair=pair_next, layers=new_caches, step=step + 1),
+        )
 
     def config(self) -> dict[str, Any]:
         return {
             "d": self.d,
             "n_layers": self.n_layers,
             "n_heads": self.n_heads,
+            "d_pair": self.d_pair,
             "window": self.window,
             "lags": list(self.lags),
+            "pair_lags": list(self.pair_lags),
         }
 
 
@@ -686,7 +985,7 @@ class DenseAPCNet(nn.Module):
 # 3. Standalone Deployment Controller (compatible with `hflash.bench.runner`)
 # ==============================================================================
 class DenseAPCController:
-    """Zero-leakage public controller wrapper for `DenseAPCNet` (runs on `PublicRunner` / H5)."""
+    """Zero-leakage public controller wrapper for `DenseAPCNet` (runs on `PublicRunner` / AIOGym Bench)."""
 
     def __init__(self, net: DenseAPCNet, device: Optional[torch.device] = None, amp: bool = True) -> None:
         self.net = net
@@ -701,6 +1000,8 @@ class DenseAPCController:
 
     @torch.no_grad()
     def act(self, obs: Obs) -> torch.Tensor:
+        ref = obs["cv_value"]
+        out_dev = ref.device if isinstance(ref, torch.Tensor) else self.device
         cv_f, mv_f, pair, cm, mm, s_sign = encode_public_obs(
             obs, self._prev_act, device=self.device, dtype=torch.float32
         )
@@ -719,23 +1020,24 @@ class DenseAPCController:
         a_can = torch.tanh(mu.float()) * mm
         a_pub = a_can * s_sign
         self._prev_act = a_pub[0] if unbatched else a_pub
-        return a_pub[0] if unbatched else a_pub
+        res = a_pub[0] if unbatched else a_pub
+        return res.to(out_dev) if res.device != out_dev else res
 
 
 # ==============================================================================
 # 4. Training-Side ONLY: In-Context System-ID Auxiliary Heads
 # ==============================================================================
 class SysIDHeads(nn.Module):
-    """Supervises the policy Transformer's own tokens to infer plant gains, signs, dead-time,
-    integrators, denoised drift, and multi-horizon dynamics from public history alone.
-    Discarded completely at deployment."""
+    """Supervises the policy Transformer's tokens + `NeuralPairMemory` (`z_pair`) to infer plant
+    gains, signs, dead-time, integrators, denoised drift, and multi-horizon dynamics from public
+    history alone. Discarded completely at deployment."""
 
-    def __init__(self, d: int = 256, d_pair: int = 64) -> None:
+    def __init__(self, d: int = 256, d_pair_in: int = 32, d_pair: int = 64) -> None:
         super().__init__()
         self.q_cv = nn.Linear(d, d_pair)
         self.k_mv = nn.Linear(d, d_pair)
         self.pair_mlp = nn.Sequential(
-            nn.Linear(3 * d_pair, d_pair),
+            nn.Linear(3 * d_pair + d_pair_in, d_pair),
             nn.SiLU(),
             nn.Linear(d_pair, 4),  # [sign_tanh, log_keff, dead_norm, couple_logit]
         )
@@ -745,14 +1047,18 @@ class SysIDHeads(nn.Module):
             nn.Linear(d // 2, 5),  # [integ_logit, err_true, dy_true, fut_4, fut_16]
         )
 
-    def forward(self, h_cv: torch.Tensor, h_mv: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        # h_cv: (..., ncv, d), h_mv: (..., nmv, d)
+    def forward(
+        self,
+        h_cv: torch.Tensor,
+        h_mv: torch.Tensor,
+        z_pair: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         qc = self.q_cv(h_cv)
         km = self.k_mv(h_mv)
         ncv, nmv = qc.shape[-2], km.shape[-2]
         qe = qc.unsqueeze(-2).expand(*qc.shape[:-1], nmv, qc.shape[-1])
         ke = km.unsqueeze(-3).expand(*km.shape[:-2], ncv, nmv, km.shape[-1])
-        pf = torch.cat((qe, ke, qe * ke), dim=-1)
+        pf = torch.cat((qe, ke, qe * ke, z_pair), dim=-1)
         pair_out = self.pair_mlp(pf)
         cv_out = self.cv_mlp(h_cv)
         return pair_out, cv_out
@@ -764,10 +1070,9 @@ class SysIDHeads(nn.Module):
 class _PrivCriticBranch(nn.Module):
     """Single branch of the Per-CV Decomposed Privileged Critic.
 
-    Receives exact training-side Markov physics `(p_cv, p_mv, p_edge)`, stopped student belief
-    `(b_cv, b_mv)`, and live differentiable action `a_prop`, plus an explicit differentiable
-    physical gain projection `K_eff @ a_prop` so `dQ_i / da_j` is razor-sharp across
-    `K_eff in [0.08, 80.5]` and `zrat in [1, 143]`.
+    Receives exact training-side Markov physics `(p_cv, p_mv, p_edge)`, live action `a_prop`,
+    and student belief `(b_cv, b_mv)` STRICTLY on blind (`told == 0`) states — so on told states
+    `Q(p_t, a_t)` is 100% Markov with zero branch-0 belief corruption in CRN counterfactuals.
     """
 
     def __init__(self, d_pol: int = 256, d_q: int = 192, n_heads: int = 6, n_layers: int = 3) -> None:
@@ -776,7 +1081,6 @@ class _PrivCriticBranch(nn.Module):
         self.h = n_heads
         self.dh = d_q // n_heads
 
-        # CV input: PRIV_CV (26) + 5 action-projected linear-effect terms + projected student belief
         self.cv_in = nn.Sequential(nn.Linear(PRIV_CV + 5 + 64, d_q), nn.LayerNorm(d_q), nn.SiLU(), nn.Linear(d_q, d_q))
         self.mv_in = nn.Sequential(nn.Linear(PRIV_MV + 64, d_q), nn.LayerNorm(d_q), nn.SiLU(), nn.Linear(d_q, d_q))
         self.b_cv_proj = nn.Linear(d_pol, 64)
@@ -791,7 +1095,6 @@ class _PrivCriticBranch(nn.Module):
             [nn.Sequential(nn.Linear(d_q, 2 * d_q), nn.SiLU(), nn.Linear(2 * d_q, d_q)) for _ in range(n_layers)]
         )
         self.final_norm = nn.LayerNorm(d_q)
-        # Predicts symlog(Hold-normalized discounted future CV cost) >= 0
         self.cv_q_head = nn.Sequential(nn.Linear(d_q, d_q // 2), nn.SiLU(), nn.Linear(d_q // 2, 1))
         self.mv_q_head = nn.Sequential(nn.Linear(d_q, d_q // 2), nn.SiLU(), nn.Linear(d_q // 2, 1))
 
@@ -808,18 +1111,16 @@ class _PrivCriticBranch(nn.Module):
         cv_mask: torch.Tensor,
         mv_mask: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Forward returning `(q_cv_symlog: (B, ncv), q_mv_symlog: (B, nmv))` (both >= 0)."""
         B, ncv, _ = p_cv.shape
         nmv = p_mv_base.shape[1]
         N = ncv + nmv
 
         a_m = a_prop * mv_mask
-        # Exact differentiable immediate linear action impact in bandf loss units!
-        dy_all = (k_eff_raw * a_m[:, None, :]).sum(dim=-1)  # (B, ncv)
+        dy_all = (k_eff_raw * a_m[:, None, :]).sum(dim=-1)
         dy_fast = (k_eff_raw * dead_fast_mask * a_m[:, None, :]).sum(dim=-1)
-        err_now = symexp(p_cv[..., 0])  # err_ref_bandf * trk
-        vlo_now = symexp(p_cv[..., 2])  # viol_lo_bandf * zon
-        vhi_now = symexp(p_cv[..., 3])  # viol_hi_bandf * zon
+        err_now = symexp(p_cv[..., 0])
+        vlo_now = symexp(p_cv[..., 2])
+        vhi_now = symexp(p_cv[..., 3])
         act_cv_proj = torch.stack(
             (
                 symlog(dy_all),
@@ -831,22 +1132,26 @@ class _PrivCriticBranch(nn.Module):
             dim=-1,
         )
 
-        # Append live differentiable action terms onto MV privileged features
         u_cmd = p_mv_base[..., 0]
         slew_n = p_mv_base[..., 3]
         u_next = (u_cmd + slew_n * a_m).clamp(-1.0, 1.0)
         p_mv_full = torch.cat(
             (p_mv_base, a_m[..., None], (a_m * a_m)[..., None], a_m.abs()[..., None], u_next[..., None]),
             dim=-1,
-        )  # (B, nmv, 8 + 4 = 12 = PRIV_MV)
+        )
 
-        hc = self.cv_in(torch.cat((p_cv, act_cv_proj, self.b_cv_proj(b_cv)), dim=-1)) * cv_mask[..., None]
-        hm = self.mv_in(torch.cat((p_mv_full, self.b_mv_proj(b_mv)), dim=-1)) * mv_mask[..., None]
+        # Mask student belief strictly to blind states (`p_cv[..., 24]` is `told_row * rowm`)
+        told_any = (p_cv[..., 24].amax(dim=-1, keepdim=True) > 0.5).float()  # (B, 1)
+        blind_w = (1.0 - told_any)[..., None]  # (B, 1, 1)
+        b_cv_m = self.b_cv_proj(b_cv) * blind_w
+        b_mv_m = self.b_mv_proj(b_mv) * blind_w
+
+        hc = self.cv_in(torch.cat((p_cv, act_cv_proj, b_cv_m), dim=-1)) * cv_mask[..., None]
+        hm = self.mv_in(torch.cat((p_mv_full, b_mv_m), dim=-1)) * mv_mask[..., None]
         x = torch.cat((hc, hm), dim=1)
         on = torch.cat((cv_mask, mv_mask), dim=1)
 
-        # Edge bias over (N, N)
-        eb_cm = self.edge_bias(p_edge).permute(0, 3, 1, 2)  # (B, h, ncv, nmv)
+        eb_cm = self.edge_bias(p_edge).permute(0, 3, 1, 2)
         eb = x.new_zeros(B, self.h, N, N)
         eb[:, :, :ncv, ncv:] = eb_cm
         eb[:, :, ncv:, :ncv] = eb_cm.transpose(-1, -2)
@@ -897,7 +1202,7 @@ class PrivilegedCVCritic(nn.Module):
 
 
 # ==============================================================================
-# 6. Training-Side Privileged Feature & Exact Per-CV Cost Extraction (`no_grad`)
+# 6. Training-Side Privileged Feature & Exact Per-CV Cost Extraction
 # ==============================================================================
 @torch.no_grad()
 def extract_per_cv_cost(batch: ProcessBatch, out: StepOut, k: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -910,13 +1215,11 @@ def extract_per_cv_cost(batch: ProcessBatch, out: StepOut, k: int) -> tuple[torc
     n_row = (c["trk"] + c["zon"]).sum(dim=-1).clamp_min(1.0).float()
     stopped = out.fail | out.trip
     if bool(stopped.any()):
-        # Distribute trip/fail penalty across active process CVs so critic sees absorbing cliff
         prc = (c["trk"] + c["zon"]).clamp_max(1.0).float()
         cv_cost = torch.where(stopped[:, None], 500.0 * prc, cv_cost)
     if batch.row_perm is not None:
         rp = batch.row_perm.to(device=cv_cost.device, dtype=torch.long)
         cv_cost = cv_cost.index_select(1, rp) if rp.ndim == 1 else torch.gather(cv_cost, 1, rp)
-    # Return un-divided per-CV cost in public CV order (mean over active process CVs + out.move == out.loss!)
     return cv_cost, (out.move.float() * n_row)
 
 
@@ -931,11 +1234,7 @@ def extract_privileged_snapshot(
     s_sign: torch.Tensor,
     device: torch.device,
 ) -> dict[str, torch.Tensor]:
-    """Extract exact training-side Markov privileged tensors (canonical MV frame matching `s_sign`).
-
-    Never touches autograd through Hflash (`@torch.no_grad()`). Works uniformly across all
-    9 generated synthetic families AND all 18 mechanistic ODE/DAE families.
-    """
+    """Extract exact training-side Markov privileged tensors (canonical MV frame matching `s_sign`)."""
     c = batch.c
     seg = batch.seg_at(k)
     P = batch.params(seg, k)
@@ -973,14 +1272,12 @@ def extract_privileged_snapshot(
     mhi_b = F.relu(hi - yt) / bandf * zon
     dy_true_b = (yt - pyt) / bandf * rowm
 
-    # Valve & canonical sign alignment (so critic `a_prop` is in exact policy canonical frame!)
     u_lo = t["ulo"].float().to(device)
     u_hi = t["uhi"].float().to(device)
     span = (u_hi - u_lo).clamp_min(1e-6)
     slew = c["slew"].float().to(device)
     slew_n = 2.0 * torch.minimum(slew, span) / span
 
-    # Unpermute `s_sign` from public MV order back to canonical plant MV order BEFORE applying to plant tensors
     s_dev = s_sign.to(device=device, dtype=torch.float32)
     if batch.mv_perm is not None:
         from hflash.protocol.obs import unpermute_action
@@ -991,7 +1288,6 @@ def extract_privileged_snapshot(
     xv_can = (2.0 * (st.xv.float().to(device) - u_lo) / span - 1.0) * s_dev
     head_lo = (1.0 + u_cmd_can).clamp(0.0, 2.0)
     head_hi = (1.0 - u_cmd_can).clamp(0.0, 2.0)
-    # Stuck/stiction indicator: |u_cmd - xv|
     stuck = ((st.u - st.xv).abs().float().to(device) / slew.clamp_min(1e-6)).clamp(0.0, 5.0)
 
     p_mv_base = (
@@ -1000,32 +1296,32 @@ def extract_privileged_snapshot(
             dim=-1,
         )
         * mvm[..., None]
-    )  # (n, nmv, 8)
+    )
 
-    # Edge features: exact linear K_eff in canonical MV frame & bandf units (0-masked on mech plants)
-    lin_mask = (~is_mech).float()[:, None, None]  # (n, 1, 1)
+    lin_mask = (~is_mech).float()[:, None, None]
     K_mv = P["K"][:, :, :nmv].float().to(device) * lin_mask
-    # Action a_can in [-1, 1] shifts u by (s_sign * slew * a_can), so d(y/bandf)/d(a_can) = K * s_sign * slew / bandf!
     k_eff_raw = (K_mv * s_dev[:, None, :] * slew[:, None, :] / bandf[:, :, None]).clamp(-150.0, 150.0)
     k_eff_raw = k_eff_raw * prc[:, :, None] * mvm[:, None, :]
 
     dd_mv = st.dead_steps[:, :, :nmv].float().to(device) * lin_mask
     dead_fast = (dd_mv <= 8.0).float() * lin_mask
-    # Approximate dominant time constant from real pole p1r (tau = -1/p1r)
     p1r = P["p1r"][:, :, :nmv].float().to(device).clamp_max(-1e-3)
     tau_mv = (-1.0 / p1r).clamp(0.5, 128.0) * lin_mask
 
-    # In-flight delay buffer pipeline summary (exact Markov state for dead=1..128!)
-    buf_mv = st.buf[:, :, :nmv].float().to(device)  # (n, D, nmv)
+    buf_mv = st.buf[:, :, :nmv].float().to(device)
     d_len = buf_mv.shape[1]
     dd_idx = dd_mv.round().clamp(0, d_len - 1).long()
     b_exp = buf_mv.transpose(1, 2)[:, None, :, :].expand(n, ncv, nmv, d_len)
     buf_exit = torch.gather(b_exp, 3, dd_idx[..., None])[..., 0]
-    mode_mv = 0.5 * (st.sr[:, :, :nmv, 0] + st.sr[:, :, :nmv, 1] - st.si[:, :, :nmv, 0] - st.si[:, :, :nmv, 1]).float().to(device)
+    mode_mv = (
+        0.5
+        * (st.sr[:, :, :nmv, 0] + st.sr[:, :, :nmv, 1] - st.si[:, :, :nmv, 0] - st.si[:, :, :nmv, 1])
+        .float()
+        .to(device)
+    )
     pipe_mis = ((buf_exit - mode_mv) * lin_mask).clamp(-5.0, 5.0)
 
-    # Exact in-flight and total-u committed CV effects in bandf units!
-    u_now_phys = buf_mv[:, 0]  # (n, nmv)
+    u_now_phys = buf_mv[:, 0]
     in_flight_eff = (K_mv * (u_now_phys[:, None, :] - buf_exit) / bandf[:, :, None]).sum(dim=-1)
     total_u_eff = (K_mv * (u_now_phys[:, None, :] - mode_mv) / bandf[:, :, None]).sum(dim=-1)
 
@@ -1096,7 +1392,6 @@ def extract_privileged_snapshot(
         * rowm[..., None]
     )
 
-    # Permute privileged CV/MV tensors if batch has row_perm / mv_perm so slots match policy tokens 1-to-1!
     if batch.row_perm is not None:
         rp = batch.row_perm.to(device=device, dtype=torch.long)
         if rp.ndim == 1:
@@ -1145,7 +1440,6 @@ def extract_privileged_snapshot(
         "cv_mask": rowm,
         "mv_mask": mvm,
         "has_linear": (~is_mech).float(),
-        # Exact SysID supervision targets (already aligned with public permuted order & canonical MV sign!)
         "integ": integ,
         "err_true": symlog(err_ref_b),
         "dy_true": symlog(dy_true_b),
@@ -1159,19 +1453,36 @@ def save_dense_ckpt(
     policy: DenseAPCNet,
     sysid: Optional[SysIDHeads] = None,
     critic: Optional[PrivilegedCVCritic] = None,
+    *,
+    policy_ema: Optional[DenseAPCNet] = None,
+    critic_targ: Optional[PrivilegedCVCritic] = None,
+    opt_pi: Optional[torch.optim.Optimizer] = None,
+    opt_q: Optional[torch.optim.Optimizer] = None,
     meta: Optional[dict[str, Any]] = None,
 ) -> None:
     payload: dict[str, Any] = {
-        "arch": "dense_apc_v1",
+        "arch": "dense_apc_v2",
         "policy_cfg": policy.config(),
         "policy": policy.state_dict(),
         "meta": meta or {},
     }
+    if policy_ema is not None:
+        payload["policy_ema"] = policy_ema.state_dict()
     if sysid is not None:
         payload["sysid"] = sysid.state_dict()
     if critic is not None:
         payload["critic"] = critic.state_dict()
-    torch.save(payload, path)
+    if critic_targ is not None:
+        payload["critic_targ"] = critic_targ.state_dict()
+    if opt_pi is not None:
+        payload["opt_pi"] = opt_pi.state_dict()
+    if opt_q is not None:
+        payload["opt_q"] = opt_q.state_dict()
+    tmp = f"{path}.tmp"
+    torch.save(payload, tmp)
+    import os
+
+    os.replace(tmp, path)
 
 
 def load_dense_policy(path: str, device: torch.device | str = "cpu") -> tuple[DenseAPCNet, dict[str, Any]]:

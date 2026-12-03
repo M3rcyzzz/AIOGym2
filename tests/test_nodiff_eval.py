@@ -54,7 +54,7 @@ def test_nodiff_eval_paired_mech_heldout_and_strict_json_smoke(tmp_path: Path):
     assert "by_family" in ho and len(ho["by_family"]) >= 1
     assert rep["elapsed_s"] >= 0.0
 
-    # Verify --baselines-from reuses frozen PID/StaticMPC numbers identically while adding vs_ref_model
+    # Verify --baselines-from reuses frozen StaticMPC numbers identically while adding vs_ref_model
     out_cached = tmp_path / "scorecard_cached.json"
     rep2 = run_eval(
         [
@@ -71,10 +71,9 @@ def test_nodiff_eval_paired_mech_heldout_and_strict_json_smoke(tmp_path: Path):
         ]
     )
     ho2 = rep2["arenas"]["mech_heldout"]
-    assert ho2["pid_mean_loss"] == ho["pid_mean_loss"]
+    assert "pid_mean_loss" not in ho2 and "pid_mean_loss" not in ho
     assert ho2["static_mpc_mean_loss"] == ho["static_mpc_mean_loss"]
     assert ho2["ref_model_mean_loss"] == ho["mean_loss"]
-    assert ho2["vs_pid"] == ho["vs_pid"]
     assert ho2["vs_static_mpc"] == ho["vs_static_mpc"]
     for fam, fv in ho["by_family"].items():
         assert ho2["by_family"][fam]["static_mpc_mean_loss"] == fv["static_mpc_mean_loss"]
