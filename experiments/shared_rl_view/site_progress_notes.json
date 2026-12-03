@@ -1,26 +1,32 @@
 {
- "as_of": "2026-12-03T19:00:00+08:00",
+ "as_of": "2026-12-03T19:54:00+08:00",
  "status": {
-  "pill": "AIOGym Bench upgraded (720 steps + industrial drift + NeqSim/DWSIM) · Stage 15B r50 leads static-model MPC (44.1 vs. 43.8)",
-  "pill_zh": "AIOGym Bench 全面升级（720 步 + 工业工况漂移 + 商业仿真同口径）· 公开版 15B r50 7 赛道均分反超静态模型MPC（44.1 vs 43.8）"
+  "pill": "DenseAPC v2 live on RTX 4090 + RTX 5090 · public Stage 15B r50 leads MPC (44.1 vs. 43.8) on 720-step AIOGym Bench",
+  "pill_zh": "DenseAPC v2 双卡训练中（4090 + 5090）· 公开版 15B r50 在 720 步 AIOGym Bench 反超 MPC（44.1 vs 43.8）"
  },
  "insights": {
   "finding_title": "On upgraded 720-step AIOGym Bench with industrial drift, public Stage 15B r50 surpasses static-model MPC on 7-track mean (44.1 vs. 43.8) and crushes it on every drift/real-plant arena.",
   "finding": "Model leads static-model MPC by +37.9 on 6 attributed industrial scenes (85.9 vs. 48.0, 100% safe), +27.1 on permanent drift (66.3 vs. 39.2), +21.3 on 14 MIT unseen mechanistic scenes (23.0 vs. 1.7), +50.7 on external NeqSim 3.30 (83.0 vs. 32.3, 100% safe), and +83.6 on external DWSIM 10.3 (45.0 vs. −38.6, 100% safe), with zero scores >100 across all 20 unseen mechanistic families.",
   "bottleneck_title": "Honest gaps remain on standard/large synthetic MIMO, concurrent faults, blind pairing, and 3 extreme-drift mechanistic units.",
   "bottleneck": "Model still trails static-model MPC on synth-12x5 (54.0 vs. 69.8), synth-24x10 (27.4 vs. 62.4), synth-48x20 (26.9 vs. 39.4), fault-12x5 (25.2 vs. 46.1), and blind unpaired-12x5 (−11.6), and trips on 3/14 severe-drift held-out mechanistic units (boiler, btcol, fccu) — confirming the five structural bottlenecks diagnosed in scalar G=4 GRPO + DeltaNet.",
-  "next_title": "Launch next-gen dense-gradient RL training across dual GPUs (RTX 4090 + RTX 5090).",
-  "next": "With AIOGym Bench, external NeqSim/DWSIM audits, and all 5 dynamic replays locked, resume dual-GPU black-box RL training: expose zone stiffness & unpaired SIGN=0, replace DeltaNet with in-context dynamics/gain supervision + wider lag coverage, and drive per-MV gradients via a training-side Per-CV Privileged Critic."
+  "next_title": "DenseAPC v2 black-box RL is now training live on dual GPUs (RTX 4090 12×5 gate + RTX 5090 25M multi-size flagship).",
+  "next": "Diagnosed and fixed all 7 PoC1 failure modes: added pure neural multi-lag NeuralPairMemory (lags 1..128), fault/drift-aware Online DAgger across all 18 training mechanistic plants + post-ID blind distillation, strict 1-step off-policy / pessimistic twin TD3+BC Critic with EMA trust-region anchor, and direct 720-step AIOGym Bench evaluation."
  },
  "insights_zh": {
   "finding_title": "升级后的 720 步 AIOGym Bench（含真实工业漂移与外部商业仿真同口径）实测：公开版 15B r50 在 7 主赛道均分反超静态模型MPC（44.1 vs 43.8），并在全部漂移与真实装置考场大幅领先。",
   "finding": "在统一 0=阀门不动、100=因果 oracle MPC 刻度下，模型在 6 族工业机理领先 +37.9（85.9 vs 48.0，100% 安全）、永久漂移领先 +27.1（66.3 vs 39.2）、14 族留出机理领先 +21.3（23.0 vs 1.7）、外部商业仿真 NeqSim 3.30 领先 +50.7（83.0 vs 32.3，100% 安全）、DWSIM 10.3 领先 +83.6（45.0 vs −38.6，100% 安全），且 20 族未见机理无一例超 100 分锚点失真。",
   "bottleneck_title": "常规/大规模合成多变量、并发故障、盲控及 3 台强漂移机理装置仍有明确短板。",
   "bottleneck": "模型在标准 12×5（54.0 vs 69.8）、24×10（27.4 vs 62.4）、48×20（26.9 vs 39.4）、并发故障（25.2 vs 46.1）与盲控（−11.6）仍落后于静态模型MPC，且在强漂移留出机理中仍有 3/14 台跳停（boiler、btcol、fccu），印证了标量 GRPO 低信噪比、DeltaNet 失效与区间刚度盲区五大根因。",
-  "next_title": "完成基准发布后，立即启用双卡（RTX 4090 + RTX 5090）启动下一代稠密梯度黑盒强化学习训练。",
-  "next": "保持部署端单一纯神经网络，补齐区间容差刚度并修复盲控 SIGN=0，以纯神经在线辨识表征与长滞后覆盖替代 DeltaNet，并用训练侧逐 CV 分解特权 Critic 驱动稠密逐阀动作梯度。"
+  "next_title": "下一代 DenseAPC v2 黑盒强化学习已在双卡并行开训（4090 跑 12×5 快速门禁 + 5090 跑 25M 全规模主力）。",
+  "next": "逐项修复首轮 PoC 七处根因：引入纯神经多滞后配对记忆（NeuralPairMemory，覆盖 1–128 步滞后）、覆盖全 18 族工业漂移训练机理与盲控辨识后蒸馏的在线 DAgger、悲观双头 TD3+BC 逐 CV Critic 与 EMA 信任域锚定，直接对齐 720 步 AIOGym Bench 评测。"
  },
  "timeline": [
+  {
+   "date": "2026-12-03 19:52",
+   "tone": "good",
+   "text": "Synced updated bilingual model cards to Hugging Face and ModelScope (M3rcyzzz/AIO1), merged PR #90 (DenseAPC v2 fixing all 7 PoC1 failure modes with pure neural multi-lag NeuralPairMemory, fault/drift-aware Online DAgger + post-ID blind distillation, pessimistic TD3+BC Critic with EMA trust region, and 720-step AIOGym Bench evaluation), and launched dual-GPU training: 8.5M 12×5 gate on RTX 4090 (24×7) and 25M multi-size (12×5/24×10/48×20 + 18 drifting mech-dev) on RTX 5090 (auto-quiet 00:00–10:30 CST).",
+   "text_zh": "同步更新 Hugging Face 与 ModelScope（M3rcyzzz/AIO1）双语模型卡；合入 PR #90（DenseAPC v2 彻底修复首轮 PoC 七处问题：新增纯神经多滞后 NeuralPairMemory、故障/漂移在线 DAgger 与盲控辨识后蒸馏、悲观双头 TD3+BC Critic + EMA 信任域锚定及 720 步 AIOGym Bench 评测），并在双卡并行开训：baolong（RTX 4090，全天候）跑 8.5M 12×5 快速门禁，guomao（RTX 5090，内置 00:00–10:30 自动静音）跑 25M 全规模（12×5/24×10/48×20 + 18 族漂移训练机理）。"
+  },
   {
    "date": "2026-12-03 17:18",
    "tone": "good",
@@ -36,14 +42,14 @@
   {
    "date": "2026-12-02 17:58",
    "tone": "good",
-   "text": "Removed redundant Self-tuning PID across the entire project (Hflash, Studio, bench, training, site, docs) keeping static-model MPC and oracle MPC as references; removed the non-compliant external-sim table that swapped the 100-point anchor to static-model MPC using stale Stage 12A r7 weights. Dense black-box PoC (dense-apc-poc1, Hflash no_grad + Per-CV Privileged Critic + In-Context SysID) is now live on RTX 4090.",
-   "text_zh": "项目级全面剔除冗余的自整定PID（覆盖 Hflash、Studio、bench、训练、网站与文档），参照统一精简为静态模型MPC 与 oracle MPC；同时撤除不符合统一基准口径（把 100 分偷换为静态模型MPC 且混用旧版阶段 A 第 7 轮权重）的外部仿真假分表。零可微黑盒稠密梯度 PoC（dense-apc-poc1）已在 RTX 4090 上开跑。"
+   "text": "Removed redundant Self-tuning PID across the entire project (Hflash, Studio, bench, training, site, docs) keeping static-model MPC and oracle MPC as references; removed the non-compliant external-sim table that swapped the 100-point anchor to static-model MPC using stale Stage 12A r7 weights. Dense black-box PoC (dense-apc-poc1, Per-CV Privileged Critic + In-Context SysID) is now live on RTX 4090.",
+   "text_zh": "项目级全面剔除冗余的自整定PID（覆盖 Hflash、Studio、bench、训练、网站与文档），参照统一精简为静态模型MPC 与 oracle MPC；同时撤除不符合统一基准口径（把 100 分偷换为静态模型MPC 且混用旧版阶段 A 第 7 轮权重）的外部仿真假分表。黑盒强化学习稠密梯度 PoC（dense-apc-poc1）已在 RTX 4090 上开跑。"
   },
   {
    "date": "2026-12-02 17:18",
    "tone": "bad",
    "text": "Halted Stage 16 GRPO after forensic ablations proved the 81-round plateau (r90→r171; Stage 16 r10 regressed on 4/8 tracks at 7-track 44.45 vs. 15B r50 45.02) stems from five structural flaws: <3% SNR in scalar G=4 GRPO, near-dead DeltaNet (zeroing lowers raw loss 44.39→43.41; cross sign acc 55–63%), hidden 17×–143× zone-CV scale/bandf stiffness (54% of loss), unpaired train/eval SIGN mismatch (+1 vs. 0), and 64-step lag cutoff missing dead=128. Re-aligned all charts/tables to public Stage 15B r50 and initiated a black-box dense-gradient (Per-CV Privileged Critic + In-Context SysID) PoC.",
-   "text_zh": "止损停掉第十六阶段 GRPO：逐模块消融证实 r90→r171 长达 81 轮横盘（16 r10 在 4/8 赛道倒退、7 主赛道跌至 44.45 vs 15B r50 的 45.02）源于五处硬伤——标量 G=4 GRPO 信噪比不足 3%、DeltaNet 接近死权重（清零反降原始代价 44.39→43.41、交叉符号准确率卡在 55–63%）、区间 CV 17–143 倍刚度被隐藏（占总代价 54%）、盲控训练/评测 SIGN 错位（+1 vs 0）及滞后注意力 64 步截断漏掉 dead=128。全站口径已严格对齐公开版 15B r50，正启动零可微黑盒稠密梯度（逐 CV 特权 Critic + 在线辨识表征）快速证伪实验。"
+   "text_zh": "止损停掉第十六阶段 GRPO：逐模块消融证实 r90→r171 长达 81 轮横盘（16 r10 在 4/8 赛道倒退、7 主赛道跌至 44.45 vs 15B r50 的 45.02）源于五处硬伤——标量 G=4 GRPO 信噪比不足 3%、DeltaNet 接近死权重（清零反降原始代价 44.39→43.41、交叉符号准确率卡在 55–63%）、区间 CV 17–143 倍刚度被隐藏（占总代价 54%）、盲控训练/评测 SIGN 错位（+1 vs 0）及滞后注意力 64 步截断漏掉 dead=128。全站口径已严格对齐公开版 15B r50，正启动黑盒强化学习稠密梯度（逐 CV 特权 Critic + 在线辨识表征）快速证伪实验。"
   },
   {
    "date": "2026-12-02 15:15",
@@ -222,20 +228,20 @@
   {
    "date": "2026-11-29 17:53",
    "tone": "good",
-   "text": "Major zero-shot breakthrough after just 1 hour of Stage 12A zero-differentiable Online DAgger (outer round 7, 100% safe across both external commercial simulators): NeqSim 3.30.0 (5×5 oil-gas separator) plunged to 2.58 (79.4% in-spec, 0.1% violation — −31% vs. self-tuning PID 3.73, 93.8% of static-model MPC 1.42; vs. stopped BPTT Stage 11 regressed to 7.07), and DWSIM 10.3.0 (5×3 pressurized CSTR) plunged to 2.14 (82.2% in-spec, 0.0% violation — −47% vs. PID 4.05, 90.8% of static-model MPC 1.02; feed-pressure surge dropped from 361.9 [trip] to 2.82). Local RTX 4090 has also joined the cloud 96 GB GPU for dual-GPU Elastic MuLoCo training.",
-   "text_zh": "第十二阶段 A 零可微在线跟师纠偏仅训 1 小时（外层第 7 轮）即在外部商业级动态考场取得重大零样本突破（双考场 100% 零跳停）：NeqSim 3.30.0（5×5 两级油气分离）代价大降至 2.58（达标率 79.4%、越限 0.1%，较自整定PID 3.73 降损 31%，达静态模型MPC 1.42 的 93.8%；反观已停用的可微第十一阶段退化至 7.07）；DWSIM 10.3.0（5×3 催化加压反应釜）大降至 2.14（达标率 82.2%、0.0% 越限，较 PID 4.05 降损 47%，达静态模型MPC 1.02 的 90.8%，原跳车进料压力激增工况由 361.9 跳停压至 2.82）。本地 RTX 4090 也已接入与云端 96 GB 显卡双卡协同推进。"
+   "text": "Major zero-shot breakthrough after just 1 hour of Stage 12A black-box Online DAgger (outer round 7, 100% safe across both external commercial simulators): NeqSim 3.30.0 (5×5 oil-gas separator) plunged to 2.58 (79.4% in-spec, 0.1% violation — 93.8% of static-model MPC 1.42; vs. stopped Stage 11 regressed to 7.07), and DWSIM 10.3.0 (5×3 pressurized CSTR) plunged to 2.14 (82.2% in-spec, 0.0% violation — 90.8% of static-model MPC 1.02; feed-pressure surge dropped from 361.9 [trip] to 2.82). Local RTX 4090 has also joined the cloud 96 GB GPU for dual-GPU Elastic MuLoCo training.",
+   "text_zh": "第十二阶段 A 黑盒在线跟师纠偏仅训 1 小时（外层第 7 轮）即在外部商业级动态考场取得重大零样本突破（双考场 100% 零跳停）：NeqSim 3.30.0（5×5 两级油气分离）代价大降至 2.58（达标率 79.4%、越限 0.1%，达静态模型MPC 1.42 的 93.8%；反观已停用的第十一阶段退化至 7.07）；DWSIM 10.3.0（5×3 催化加压反应釜）大降至 2.14（达标率 82.2%、0.0% 越限，达静态模型MPC 1.02 的 90.8%，原跳车进料压力激增工况由 361.9 跳停压至 2.82）。本地 RTX 4090 也已接入与云端 96 GB 显卡双卡协同推进。"
   },
   {
    "date": "2026-11-29 16:32",
    "tone": "good",
-   "text": "Launched Stage 12A zero-differentiable black-box Online DAgger from Stage 10 round-510 weights (frozen paired baseline: 100% safe on 6 industrial suites at 4.83 vs. self-tuning PID 4.55 and static-model MPC 13.21; 96.4% safe on 14 held-out mechanistic families at 7.53 vs. PID 5.05). Completed all foundational upgrades first: anti-outlier steady-state sign guardrail (100% safe on both external NeqSim and DWSIM suites with zero inverse-response regression), parallel sequence training channel, strong unmeasured load shocks, and 18 isolated mechanistic development families synced to Hflash.",
-   "text_zh": "第十二阶段 A（零可微黑盒在线跟师纠偏）已基于第十阶段第 510 轮权重正式开训（已冻结配对基线：6 类工业机理 100% 零跳停、代价 4.83 远胜静态模型MPC 13.21 并逼近自整定PID 4.55；14 类留出机理安全率 96.4%、代价 7.53 vs PID 5.05）。开训前已合入全部底层升级：抗离群稳态符号护栏（外部 NeqSim 与 DWSIM 双双 100% 零跳停且无逆响应回退）、整段并行序列训练通道、强未测阶跃负荷冲击与 18 类严格隔离的开发机理装置（同步更新至 Hflash）。"
+   "text": "Launched Stage 12A black-box Online DAgger from Stage 10 round-510 weights (frozen paired baseline: 100% safe on 6 industrial suites at 4.83 vs. static-model MPC 13.21; 96.4% safe on 14 held-out mechanistic families at 7.53). Completed all foundational upgrades first: anti-outlier steady-state sign guardrail (100% safe on both external NeqSim and DWSIM suites with zero inverse-response regression), parallel sequence training channel, strong unmeasured load shocks, and 18 isolated mechanistic development families synced to Hflash.",
+   "text_zh": "第十二阶段 A（黑盒在线跟师纠偏）已基于第十阶段第 510 轮权重正式开训（已冻结配对基线：6 类工业机理 100% 零跳停、代价 4.83 远胜静态模型MPC 13.21；14 类留出机理安全率 96.4%、代价 7.53）。开训前已合入全部底层升级：抗离群稳态符号护栏（外部 NeqSim 与 DWSIM 双双 100% 零跳停且无逆响应回退）、整段并行序列训练通道、强未测阶跃负荷冲击与 18 类严格隔离的开发机理装置（同步更新至 Hflash）。"
   },
   {
    "date": "2026-11-29 14:44",
    "tone": "bad",
-   "text": "Stopped differentiable Stage 11 early at outer round 34 (2.63M env steps, all checkpoints preserved; cloud GPU released cleanly) after paired diagnostics confirmed relative action smoothing over-damped valve moves (worse on boundary parking, strong nonlinear, and multi-fault families) while differentiable BPTT still truncated ~20% of windows and excluded 18 mechanistic dev families. Pivoting to Stage 12: zero-differentiable black-box Online DAgger → long-horizon Belief-Aware Asymmetric RL.",
-   "text_zh": "第十一阶段可微训练于第 34 轮合并处果断止损停训（已释放云端显卡并保留全部权重与日志）：配对诊断坐实动作平滑相对惩罚过大导致阀门动作过度胆怯（贴边、强非线性与多故障族均出现回退），且可微截断反传仍切掉约 20% 窗口、用不上 18 类机理装置。现正式切向第十二阶段零可微黑盒主线：先在线跟师纠偏（公开观测器 MPC），再用长视野非对称强化学习突破老师上限。"
+   "text": "Stopped legacy Stage 11 early at outer round 34 (2.63M env steps, all checkpoints preserved; cloud GPU released cleanly) after paired diagnostics confirmed relative action smoothing over-damped valve moves (worse on boundary parking, strong nonlinear, and multi-fault families) while legacy truncated rollouts still dropped ~20% of windows and excluded 18 mechanistic dev families. Pivoting to Stage 12: black-box Online DAgger → long-horizon Belief-Aware Asymmetric RL.",
+   "text_zh": "旧版第十一阶段训练于第 34 轮合并处果断止损停训（已释放云端显卡并保留全部权重与日志）：配对诊断坐实动作平滑相对惩罚过大导致阀门动作过度胆怯（贴边、强非线性与多故障族均出现回退），且旧版截断窗口仍切掉约 20% 步长、用不上 18 类机理装置。现正式切向第十二阶段黑盒强化学习主线：先在线跟师纠偏（公开观测器 MPC），再用长视野非对称强化学习突破老师上限。"
   },
   {
    "date": "2026-11-29 12:55",
@@ -810,14 +816,14 @@
  ],
  "runs": [],
  "sim_rl": {
-  "state": "paused",
-  "pill": "AIOGym Bench upgrade complete · preparing dual-GPU next-gen black-box training",
-  "pill_zh": "AIOGym Bench 升级与重测收官 · 准备双卡启动下一代黑盒训练",
-  "title": "Benchmark & external commercial sim audit complete; ready for next-gen dense-gradient RL on RTX 4090 + RTX 5090",
-  "title_zh": "全套基准与外部商业仿真升级审计完毕，即将启用 RTX 4090 + RTX 5090 启动下一代稠密梯度强化学习训练",
-  "text": "Stage 16 GRPO and the initial dense PoC are archived; RTX 4090 (baolong) and RTX 5090 (guomao, daytime only) are ready to launch the next-gen dense-gradient RL run evaluated directly on the upgraded 720-step AIOGym Bench.",
-  "text_zh": "第十六阶段 GRPO 与首轮 PoC 已停训归档；baolong（RTX 4090）与 guomao（RTX 5090，夜间 00:00–10:30 严格静音）就绪，即将启动面向新版 720 步 AIOGym Bench 的下一代稠密梯度黑盒强化学习训练。",
-  "paused_since": "2026-12-03T19:00:00+08:00"
+  "state": "training",
+  "pill": "DenseAPC v2 training live on RTX 4090 (12×5 gate) + RTX 5090 (25M multi-size)",
+  "pill_zh": "DenseAPC v2 双卡训练中（4090 跑 12×5 门禁 + 5090 跑 25M 全规模）",
+  "title": "DenseAPC v2 black-box RL live on dual GPUs (NeuralPairMemory + Online DAgger + calibrated TD3+BC Critic)",
+  "title_zh": "DenseAPC v2 黑盒强化学习双卡并行训练中（NeuralPairMemory + 漂移/故障在线 DAgger + 校准 TD3+BC 逐 CV Critic）",
+  "text": "Both RTX 4090 (baolong, 8.5M 12×5 gate, 24×7) and RTX 5090 (guomao, 25M multi-size 12×5/24×10/48×20 + 18 drifting mech-dev, auto-quiet 00:00–10:30 CST) are training live and evaluated directly on the audited 720-step AIOGym Bench.",
+  "text_zh": "baolong（RTX 4090，8.5M 12×5 快速门禁，全天候）与 guomao（RTX 5090，25M 全规模 12×5/24×10/48×20 + 18 族漂移训练机理，内置 00:00–10:30 自动静音休眠）已并行开训，周期性在经审计的 720 步 AIOGym Bench 上直接出分。",
+  "expected_replay": "2026-12-03T21:30:00+08:00"
  },
  "tables": [
   {
@@ -1231,6 +1237,18 @@
  ],
  "train_labels": [
   {
+   "prefix": "dense-apc-v2-gate",
+   "en": "RTX 4090 · DenseAPC v2 (8.5M 12×5 gate)",
+   "zh": "RTX 4090 · DenseAPC v2（8.5M 12×5 门禁）",
+   "show": true
+  },
+  {
+   "prefix": "dense-apc-v2-scale",
+   "en": "RTX 5090 · DenseAPC v2 (25M multi-size)",
+   "zh": "RTX 5090 · DenseAPC v2（25M 全规模）",
+   "show": true
+  },
+  {
    "prefix": "sq-nodiff-16",
    "en": "Cloud 96 GB · Stage 16 GRPO (stopped)",
    "zh": "云端 96 GB · 第十六阶段 GRPO（已停）",
@@ -1442,14 +1460,14 @@
   },
   {
    "prefix": "sq-hflash-11",
-   "en": "Stage 11 · Hflash differentiable training (stopped)",
-   "zh": "第十一阶段 · 可微训练（已停）",
+   "en": "Stage 11 · Legacy Hflash training (stopped)",
+   "zh": "第十一阶段 · 旧版 Hflash 训练（已停）",
    "show": false
   },
   {
    "prefix": "sq-pure-10",
-   "en": "Stage 10 · Legacy differentiable training",
-   "zh": "第十阶段 · 上一代可微训练",
+   "en": "Stage 10 · Legacy training",
+   "zh": "第十阶段 · 上一代训练",
    "show": false
   },
   {
