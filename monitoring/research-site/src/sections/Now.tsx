@@ -3,22 +3,26 @@ import { useLang } from "@/lib/i18n"
 import type { Progress } from "@/lib/data"
 import { TrainBars } from "@/sections/TrainBars"
 
-/* 01 · the task and training as they stand (Mercy 11-12: the old per-plant tabs, one-episode replays and the
-   "a new plant every episode" framing no longer mean anything and were removed). Fixed wording lives here;
-   numbers and run states come from the notes (sim_rl) and train-status.json, never typed into this file. Key points only. */
+/* 01 · current training focus and live worker progress bars. Numbers and states come from
+   progress.json (sim_rl) and train-status.json, never hardcoded in TSX. */
 
 export function Now({ p }: { p: Progress | null }) {
   const { tr, pick } = useLang()
   const s = p?.sim_rl
   return (
     <Section id="tasks" index="01" title={tr("What it trains on now", "现在在练什么")}>
-      {s && (
-        <div className="mb-4 flex flex-col gap-2">
-          <StatusBadge running={s.state === "training"}>{pick(s, "pill")}</StatusBadge>
-          <p className="max-w-[860px] text-sm leading-relaxed text-foreground/80">{pick(s, "text")}</p>
-        </div>
-      )}
-      <TrainBars p={p} />
+      <div className="flex flex-col gap-3">
+        {s && (
+          <div className="rounded-[10px] border bg-card px-4 py-3">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <StatusBadge running={s.state === "training"}>{pick(s, "pill")}</StatusBadge>
+              {pick(s, "title") && <span className="text-sm font-semibold text-foreground">{pick(s, "title")}</span>}
+            </div>
+            <p className="mt-2 max-w-[860px] text-sm leading-relaxed text-foreground/80">{pick(s, "text")}</p>
+          </div>
+        )}
+        <TrainBars p={p} />
+      </div>
     </Section>
   )
 }

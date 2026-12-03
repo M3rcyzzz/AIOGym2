@@ -30,9 +30,9 @@ export function Insights({ p }: { p: Progress | null }) {
     <Section id="insights" index="04" title={tr("Findings and next steps", "结论与下一步")} aside={<Prov stale={stale ? pick(stale, "text") : undefined}>{tr(`Written ${when(p.notes_as_of, "en")} (UTC+8)`, `写于 ${when(p.notes_as_of, "zh")}（北京时间）`)}</Prov>}>
       <div className="grid gap-3 lg:grid-cols-3">
         {cards.map(([k, label], i) => (
-          <article key={k} className={i === 2 ? "rounded-[10px] border border-[var(--fx-black)] bg-[var(--fx-black)] p-5 text-white" : "rounded-[10px] border bg-card p-5"}>
-            <span className={i === 2 ? "text-sm font-medium text-[var(--fx-lime)]" : "text-sm font-medium text-muted-foreground"}>{label}</span>
-            <h3 className="mt-1 mb-2 text-[17px] leading-snug font-semibold">{ins[`${k}_title`]}</h3>
+          <article key={k} className={i === 2 ? "rounded-[10px] border border-[var(--fx-black)] bg-[var(--fx-black)] p-4 text-white sm:p-5" : "rounded-[10px] border bg-card p-4 sm:p-5"}>
+            <span className={i === 2 ? "text-[13px] font-medium text-[var(--fx-lime)]" : "text-[13px] font-medium text-muted-foreground"}>{label}</span>
+            <h3 className="mt-1 mb-2 text-base leading-snug font-semibold">{ins[`${k}_title`]}</h3>
             <p className={i === 2 ? "text-sm leading-relaxed text-white/80" : "text-sm leading-relaxed text-foreground/80"}>{ins[k]}</p>
           </article>
         ))}

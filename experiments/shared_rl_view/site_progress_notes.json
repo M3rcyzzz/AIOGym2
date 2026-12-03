@@ -1,115 +1,115 @@
 {
  "as_of": "2026-12-03T22:42:00+08:00",
  "status": {
-  "pill": "Recalibrated realistic mech drift & robust StaticMPC (7-track 46.4 vs. MPC 58.6; NeqSim 83.0, DWSIM 45.0) · DenseAPC v2 RTX 4090 live",
-  "pill_zh": "已校准机理工业漂移与鲁棒静态MPC参照（7 赛道 46.4 vs MPC 58.6；NeqSim 83.0、DWSIM 45.0）· DenseAPC v2 单卡 4090 续训中"
+  "pill": "DenseAPC v2 live on 4090 · Stage 15B r50 audited",
+  "pill_zh": "DenseAPC v2 4090 续训中 · 15B r50 已审计"
  },
  "insights": {
-  "finding_title": "With realistic ±35%–65% industrial drift and properly tuned robust StaticMPC (zero strawman collapses), Stage 15B r50 scores 46.4 across 7 main tracks (+4.3 vs. r82; robust MPC 58.6), matches MPC on 6 industrial scenes (89.7 vs. 90.3, 100% safe), and leads strongly on drift & external commercial simulators.",
-  "finding": "On the unified 0 = Hold, 100 = causal oracle MPC 720-step AIOGym Bench, Model 15B r50 achieves 89.7 on 6 unseen industrial scenes (100% safe; GasLib 95.2 vs. MPC 53.3, VAM 97.9, Badgwell 97.1, Refrig 95.4), +27.1 over MPC on permanent drift shift-12x5 (66.3 vs. 39.2), +50.7 on external NeqSim 3.30 (83.0 vs. 32.3, 100% safe), and +83.6 on external DWSIM 10.3 (45.0 vs. −38.6, 100% safe), while averaging 76.0 across the 11 surviving units of 14 unseen MIT mechanistic scenes.",
-  "bottleneck_title": "Against a fair, robust StaticMPC (58.6), real gaps remain on standard/large synthetic MIMO, faults, blind pairing, and 3 tripped mechanistic units.",
-  "bottleneck": "Model trails robust StaticMPC by −12.2 overall (46.4 vs. 58.6): synth-12x5 (54.0 vs. 69.8), synth-24x10 (27.4 vs. 62.4), synth-48x20 (26.9 vs. 39.4), fault-12x5 (25.2 vs. 46.1), blind unpaired-12x5 (−11.6), and mech-heldout (35.4 vs. 63.3, driven by 3/14 trips on boiler, btcol, and fccu) — exactly what DenseAPC v2 targets.",
-  "next_title": "DenseAPC v2 black-box RL is training on the recalibrated 720-step AIOGym Bench with realistic drift.",
-  "next": "Equipped with pure neural multi-lag NeuralPairMemory (lags 1..128), fault/drift-aware Online DAgger across all 18 training mechanistic plants + post-ID blind distillation, and calibrated pessimistic TD3+BC Critic with EMA trust-region anchor."
+  "finding_title": "Matches Static-model MPC on 6 industrial plants (89.7 vs. 90.3) and leads strongly under drift.",
+  "finding": "Under ±35%–65% drift on 720-step AIOGym Bench, Stage 15B r50 stays 100% safe across 6 industrial scenes and leads Static-model MPC on permanent drift (66.3 vs. 39.2), NeqSim (83.0 vs. 32.3), and DWSIM (45.0 vs. −38.6). Across the 11 surviving MIT mechanistic scenes, it averages 76.0.",
+  "bottleneck_title": "Trails Static-model MPC on large MIMO, faults, blind pairing, and 3 tripped plants (−12.2 overall).",
+  "bottleneck": "7-track mean is 46.4 vs. Static-model MPC 58.6 (+4.3 over r82). Gaps concentrate on synth-12x5/24x10/48x20 (54.0 / 27.4 / 26.9), concurrent faults (25.2), blind pairing (−11.6), and 3 trips on 14 MIT scenes (boiler, btcol, fccu).",
+  "next_title": "DenseAPC v2 is training on the recalibrated benchmark to close those gaps.",
+  "next": "Keeps one standalone deployment network, adding pure-neural multi-lag pairing memory (1–128 steps), fault/drift Online DAgger across 18 training plants, and a calibrated per-CV Critic with an EMA trust region."
  },
  "insights_zh": {
-  "finding_title": "将机理漂移校准回真实工业范围（±35%–65%）并启用鲁棒工业调参静态模型MPC后（彻底消除弱参照误跳）：公开版 15B r50 7 主赛道均分 46.4（较 r82 提升 +4.3；鲁棒 MPC 58.6），在 6 族工业机理基本打平（89.7 vs 90.3，零跳停），在永久漂移与外部商业仿真大幅领先。",
-  "finding": "在统一 0=阀门不动、100=因果 oracle MPC 的 720 步 AIOGym Bench 上，模型在 6 族未见工业机理拿到 89.7（100% 零跳停，其中 GasLib 95.2 胜 MPC 53.3 达 +41.9、VAM 97.9、Badgwell 97.1、制冷 95.4），永久漂移 shift-12x5 领先 MPC +27.1（66.3 vs 39.2），外部商业仿真 NeqSim 3.30 领先 +50.7（83.0 vs 32.3，零跳停）、DWSIM 10.3 领先 +83.6（45.0 vs −38.6，零跳停）；14 族未见留出机理中 11 台不跳停单元均分达 76.0。",
-  "bottleneck_title": "面对公平、强健的鲁棒静态模型MPC（58.6），模型在常规/大规模合成多变量、并发故障、盲控及 3 台跳停机理上仍有明显差距。",
-  "bottleneck": "总均分仍落后鲁棒静态模型MPC 12.2 分（46.4 vs 58.6）：标准 12×5（54.0 vs 69.8）、24×10（27.4 vs 62.4）、48×20（26.9 vs 39.4）、并发故障（25.2 vs 46.1）、盲控（−11.6）以及留出机理（35.4 vs 63.3，主要被 boiler、btcol、fccu 三台跳停拖低），正是下一代 DenseAPC v2 重点攻关目标。",
-  "next_title": "DenseAPC v2 黑盒强化学习已在校准后的真实漂移 720 步 AIOGym Bench 上推进训练。",
-  "next": "保持部署端单一纯神经网络，结合纯神经多滞后配对记忆（NeuralPairMemory，1–128 步）、覆盖全 18 族漂移训练机理与盲控辨识后蒸馏的在线 DAgger，以及悲观双头 TD3+BC 逐 CV Critic 与 EMA 信任域锚定，直接冲击鲁棒静态模型MPC。"
+  "finding_title": "漂移与商业仿真大幅领先，6 族工业机理基本打平静态模型MPC。",
+  "finding": "在真实 ±35%–65% 漂移的 720 步 AIOGym Bench 上，公开版 15B r50 在 6 族工业机理拿 89.7（vs 静态模型MPC 90.3，零跳停），并在永久漂移（66.3 vs 39.2）、NeqSim（83.0 vs 32.3）和 DWSIM（45.0 vs −38.6）大幅胜出；14 族留出机理中 11 台安全单元均分 76.0。",
+  "bottleneck_title": "大尺寸多变量、故障、盲控及 3 台跳停机理仍有 12.2 分差距。",
+  "bottleneck": "7 主赛道均分 46.4 vs 静态模型MPC 58.6（较 r82 提升 +4.3）。短板集中在 12×5/24×10/48×20 合成多变量（54.0 / 27.4 / 26.9）、并发故障（25.2）、盲控（−11.6）以及留出机理中 3 台跳停单元（boiler、btcol、fccu）。",
+  "next_title": "下一代 DenseAPC v2 正在校准版考场上攻关上述短板。",
+  "next": "保持上线端单一纯神经网络不变，引入纯神经多滞后配对记忆（1–128 步）、覆盖 18 族漂移训练机理与盲控蒸馏的在线 DAgger，以及校准悲观逐 CV Critic 与 EMA 信任域。"
  },
  "timeline": [
   {
    "date": "2026-12-03 22:40",
    "tone": "good",
-   "text": "Recalibrated mechanistic industrial drift to realistic plant bounds (installed valve authority ±35%–65% instead of 2.55× stacked on curvature = 3.8×, dead-time shift +1..2 steps) and upgraded Static-model MPC on mechanistic suites to standard robust industrial commissioning tuning (frozen t=0 model only, horizon=60, move_suppression=3.0, bias_gain=0.35), eliminating the brittle h=40 strawman trips on headbox, debut, boiler2, and bsm1 (prior 17:18 mech-heldout/mech-industrial scores superseded). Audited 7-track main mean is now Model 46.4 vs. robust Static-model MPC 58.6 (mech-industrial 89.7 vs. 90.3, 100% safe; mech-heldout 35.4 vs. 63.3, both 85.7% safe; shift-12x5 66.3 vs. 39.2; NeqSim 83.0 vs. 32.3; DWSIM 45.0 vs. −38.6) with refreshed 720-step replays.",
-   "text_zh": "校准机理赛道的工业漂移与静态模型MPC 参照：将阀门特性漂移从过度叠加的 2.55× 乘曲率（局部达 3.8× 环路增益失真）收回至真实工厂 ±35%–65% 与 +1..2 步纯滞后，并将机理赛道静态模型MPC 升级为标准工业鲁棒调参（仍严格冻结 t=0 标称模型，horizon=60、ms=3.0、bg=0.35），彻底消除流浆箱、脱丁烷塔、双回路锅炉与 BSM1 的弱参照误跳（此前 17:18 的旧版机理成绩作废）。最新经审计 7 主赛道均分为模型 46.4 vs 鲁棒静态模型MPC 58.6（6 族工业机理 89.7 vs 90.3 均 100% 安全，14 族留出机理 35.4 vs 63.3 均 85.7% 安全，永久漂移 66.3 vs 39.2，NeqSim 83.0 vs 32.3，DWSIM 45.0 vs −38.6），并已同步换新 720 步动态回放。"
+   "text": "Recalibrated mechanistic drift (±35%–65%) and upgraded Static-model MPC to robust industrial tuning (prior uncalibrated mech scores superseded): 15B r50 scores 46.4 on 7 tracks (vs. Static-model MPC 58.6), matches MPC on 6 industrial plants (89.7, 100% safe), and leads on permanent drift (66.3 vs. 39.2), NeqSim (83.0 vs. 32.3), and DWSIM (45.0 vs. −38.6).",
+   "text_zh": "校准机理赛道工业漂移（±35%–65%）并启用标准鲁棒静态模型MPC 参照（此前弱参照旧分作废）：15B r50 在 7 主赛道均分 46.4（vs 静态模型MPC 58.6），6 族工业机理 89.7 零跳停，并在永久漂移（66.3 vs 39.2）、NeqSim（83.0 vs 32.3）与 DWSIM（45.0 vs −38.6）保持大优。"
   },
   {
    "date": "2026-12-03 19:52",
    "tone": "good",
-   "text": "Synced updated bilingual model cards to Hugging Face and ModelScope (M3rcyzzz/AIO1), merged PR #90 (DenseAPC v2 fixing all 7 PoC1 failure modes with pure neural multi-lag NeuralPairMemory, fault/drift-aware Online DAgger + post-ID blind distillation, pessimistic TD3+BC Critic with EMA trust region, and 720-step AIOGym Bench evaluation), and launched dual-GPU training: 8.5M 12×5 gate on RTX 4090 (24×7) and 25M multi-size (12×5/24×10/48×20 + 18 drifting mech-dev) on RTX 5090 (auto-quiet 00:00–10:30 CST).",
-   "text_zh": "同步更新 Hugging Face 与 ModelScope（M3rcyzzz/AIO1）双语模型卡；合入 PR #90（DenseAPC v2 彻底修复首轮 PoC 七处问题：新增纯神经多滞后 NeuralPairMemory、故障/漂移在线 DAgger 与盲控辨识后蒸馏、悲观双头 TD3+BC Critic + EMA 信任域锚定及 720 步 AIOGym Bench 评测），并在双卡并行开训：baolong（RTX 4090，全天候）跑 8.5M 12×5 快速门禁，guomao（RTX 5090，内置 00:00–10:30 自动静音）跑 25M 全规模（12×5/24×10/48×20 + 18 族漂移训练机理）。"
+   "text": "Synced bilingual model cards (M3rcyzzz/AIO1), merged PR #90 (DenseAPC v2: NeuralPairMemory, fault/drift Online DAgger, calibrated TD3+BC Critic), and launched 8.5M 12×5 gate (RTX 4090) and 25M multi-size (RTX 5090, quiet 00:00–10:30 CST) runs.",
+   "text_zh": "同步更新双语模型卡（M3rcyzzz/AIO1），合入 PR #90（DenseAPC v2：纯神经多滞后记忆、漂移/故障在线 DAgger 与校准 TD3+BC Critic），并启动 4090（12×5 门禁）与 5090（25M 全规模，00:00–10:30 自动静音）训练。"
   },
   {
    "date": "2026-12-03 17:18",
    "tone": "good",
-   "text": "Upgraded AIOGym Bench across all 8 tracks (720 steps) and external commercial simulators (NeqSim 3.30, DWSIM 10.3) with genuine industrial plant-model mismatch (C^1 bijective installed-valve authority drift, residence-time transport delay shifts, valve wear/stiction, actuator degradation) and strictly-causal audited oracle MPC anchors (0 = Hold, 100 = oracle MPC, zero PID, zero >100 anchor distortion across all 20 unseen mechanistic families; supersedes all prior 360-step zero-drift scores). Stage 15B r50 leads static-model MPC on 7-track mean (44.1 vs. 43.8), 6 industrial scenes (85.9 vs. 48.0), permanent drift (66.3 vs. 39.2), 14 MIT unseen scenes (23.0 vs. 1.7), NeqSim (83.0 vs. 32.3, 100% safe), and DWSIM (45.0 vs. −38.6, 100% safe); refreshed all 5 Hflash 720-step replays.",
-   "text_zh": "全面升级 AIOGym Bench 全 8 赛道（720 步）及外部商业动态仿真（NeqSim 3.30、DWSIM 10.3），加入真实工业失配（保单调保界阀门流量特性漂移、滞留时间纯滞后增大、阀门卡涩磨损与速率退化）及通过审计的因果 oracle MPC 锚点（0 = 阀门不动，100 = oracle MPC，彻底剔除自整定PID，20 族未见机理无一例超 100 分；此前 360 步无漂移旧版成绩全部作废不再混比）。公开版 15B r50 在 7 主赛道均分（44.1 vs 43.8）、6 族工业机理（85.9 vs 48.0）、永久漂移（66.3 vs 39.2）、14 族留出机理（23.0 vs 1.7）、NeqSim（83.0 vs 32.3，零跳停）与 DWSIM（45.0 vs −38.6，零跳停）全面领先静态模型MPC，并已同步换新全部 5 组 720 步 Hflash 动态回放。"
+   "text": "Upgraded all 8 AIOGym Bench tracks (720 steps) and external NeqSim 3.30 / DWSIM 10.3 with genuine industrial drift and audited causal oracle MPC anchors (zero scores >100 across 20 unseen mechanistic families; supersedes prior 360-step zero-drift scores), refreshing all 5 replays.",
+   "text_zh": "全面升级 720 步 AIOGym Bench 全 8 赛道与外部 NeqSim 3.30 / DWSIM 10.3（加入真实工业漂移与经审计因果 oracle MPC 锚点，20 族未见机理无超 100 失真；旧 360 步无漂移成绩作废），同步换新 5 组回放。"
   },
   {
    "date": "2026-12-02 19:35",
    "tone": "good",
-   "text": "Updated Section 03 with a unified multi-controller dot-plot across AIO Model (15B r50), static-model MPC, Claude 5.5 (Opus/Haiku), OpenAI (Astra 6.2/Luna 6), and Gemini 4 Neon on strictly paired, bug-free AIOGym Bench subsets (6/6 industrial, 10 clean held-out mechanistic, 14 clean synth-12x5; removing distorted bad-anchor, k=0-trip, drift, and harness-mismatched slices). On clean 10-unit held-out mechanistic scenes, Model 15B r50 leads all zero-shot LLMs at 72.7 (100% safe; FCCU 98.4 vs. all LLMs −12.6 to −99.5) vs. Astra 6.2 Med 51.1, Gemini 4 Neon 18.9, Haiku 5.5 17.3, and Luna 6 −6.1.",
-   "text_zh": "更新第 03 节为五方同口径多控制器点图（AIO 模型 15B r50、静态模型MPC、Claude 5.5、OpenAI Astra 6.2/Luna 6、Gemini 4 Neon），仅保留全员跑过且经审计无失真的 AIOGym Bench 纯净切片（工业机理全 6 台、留出机理纯净 10 台、标准合成 12×5 纯净 14 台），剔除受旧坏锚、k=0 必跳停、跨版本漂移及滤波口径差异影响的单元与赛道。在留出机理纯净 10 台上，模型 15B r50 以 72.7（100% 安全，正常 FCCU 98.4 vs 全部大模型 −12.6 至 −99.5）领先全部零样本大模型（Astra 6.2 中档 51.1、Gemini 4 Neon 18.9、Haiku 5.5 17.3、Luna 6 −6.1）。"
+   "text": "Added paired multi-controller comparison on clean, audited AIOGym Bench slices: on 10 clean MIT mechanistic scenes, Model 15B r50 leads all zero-shot LLMs at 72.7 (100% safe) vs. Astra 6.2 Med 51.1, Gemini 4 Neon 18.9, Haiku 5.5 17.3, and Luna 6 −6.1.",
+   "text_zh": "补齐纯净配对切片上的五方多控制器对比：在 10 台纯净留出机理上，模型 15B r50 以 72.7（零跳停）领先全部零样本大模型（Astra 6.2 中档 51.1、Gemini 4 Neon 18.9、Haiku 5.5 17.3、Luna 6 −6.1）。"
   },
   {
    "date": "2026-12-02 17:58",
    "tone": "good",
-   "text": "Removed redundant Self-tuning PID across the entire project (Hflash, Studio, bench, training, site, docs) keeping static-model MPC and oracle MPC as references; removed the non-compliant external-sim table that swapped the 100-point anchor to static-model MPC using stale Stage 12A r7 weights. Dense black-box PoC (dense-apc-poc1, Per-CV Privileged Critic + In-Context SysID) is now live on RTX 4090.",
-   "text_zh": "项目级全面剔除冗余的自整定PID（覆盖 Hflash、Studio、bench、训练、网站与文档），参照统一精简为静态模型MPC 与 oracle MPC；同时撤除不符合统一基准口径（把 100 分偷换为静态模型MPC 且混用旧版阶段 A 第 7 轮权重）的外部仿真假分表。黑盒强化学习稠密梯度 PoC（dense-apc-poc1）已在 RTX 4090 上开跑。"
+   "text": "Simplified references project-wide to Static-model MPC and oracle MPC (removing redundant legacy baselines and a non-compliant external-sim table) and started the dense black-box RL proof of concept on RTX 4090.",
+   "text_zh": "项目级统一参照为静态模型MPC 与 oracle MPC（撤除冗余旧基线与不符合同口径的外部仿真表），并在 RTX 4090 启动黑盒强化学习稠密梯度 PoC。"
   },
   {
    "date": "2026-12-02 17:18",
    "tone": "bad",
-   "text": "Halted Stage 16 GRPO after forensic ablations proved the 81-round plateau (r90→r171; Stage 16 r10 regressed on 4/8 tracks at 7-track 44.45 vs. 15B r50 45.02) stems from five structural flaws: <3% SNR in scalar G=4 GRPO, near-dead DeltaNet (zeroing lowers raw loss 44.39→43.41; cross sign acc 55–63%), hidden 17×–143× zone-CV scale/bandf stiffness (54% of loss), unpaired train/eval SIGN mismatch (+1 vs. 0), and 64-step lag cutoff missing dead=128. Re-aligned all charts/tables to public Stage 15B r50 and initiated a black-box dense-gradient (Per-CV Privileged Critic + In-Context SysID) PoC.",
-   "text_zh": "止损停掉第十六阶段 GRPO：逐模块消融证实 r90→r171 长达 81 轮横盘（16 r10 在 4/8 赛道倒退、7 主赛道跌至 44.45 vs 15B r50 的 45.02）源于五处硬伤——标量 G=4 GRPO 信噪比不足 3%、DeltaNet 接近死权重（清零反降原始代价 44.39→43.41、交叉符号准确率卡在 55–63%）、区间 CV 17–143 倍刚度被隐藏（占总代价 54%）、盲控训练/评测 SIGN 错位（+1 vs 0）及滞后注意力 64 步截断漏掉 dead=128。全站口径已严格对齐公开版 15B r50，正启动黑盒强化学习稠密梯度（逐 CV 特权 Critic + 在线辨识表征）快速证伪实验。"
+   "text": "Halted Stage 16 GRPO after ablations traced the 81-round plateau to 5 flaws (<3% SNR in scalar G=4 GRPO, near-dead DeltaNet, unexposed zone stiffness, blind SIGN mismatch, and 64-step lag cutoff); re-aligned charts to Stage 15B r50 and pivoted to dense black-box RL.",
+   "text_zh": "止损停掉第十六阶段 GRPO：消融定位了长平台期的五处硬伤（标量 GRPO 低信噪比、DeltaNet 接近失效、区间刚度未暴露、盲控 SIGN 错位与 64 步滞后截断）；全站重新对齐公开版 15B r50 并转向稠密梯度黑盒强化学习。"
   },
   {
    "date": "2026-12-02 15:15",
    "tone": "good",
-   "text": "Stage 16 r10 (solo RTX 4090, 725k env steps, 512-step horizon + universal integrating-zone coverage across all 9 generated training scenes) set a new all-time 8-track H5 record at 38.99 (+0.10 vs. 15B r50 38.89, +6.68 vs. r82 32.31; 7-track main mean 44.45): extra-large synth-48x20 hit an all-time high of 39.45 (all-time low loss 5.50, widening its lead over static-model MPC 37.66 to +1.79), blind unpaired-12x5 surged +4.72 to flip positive at +0.72 (all-time low loss 46.81), synth-24x10 reached 35.72, 6 attributed evaluation mechanistic scenes rose to 60.05 (100% safe, TEP 43.13), and Methanol hit 24.22 (14 MIT evaluation mechanistic scenes 63.10 / 92.9% safe). Simultaneously landed PR #78 (upgraded causal Oracle-Anchor & stratified mechanistic builder) and unified the scene taxonomy across Hflash, Studio, docs, and this site strictly into Training (18 mechanistic + 9 generated) and Evaluation (20 mechanistic + frozen tracks). Resumed Stage 16 toward r20.",
-   "text_zh": "第十六阶段第 10 轮（单卡 RTX 4090、72.5 万步、512 步长视野 + 全 9 类生成训练场景覆盖积分区间液位）创 8 赛道 H5 全历史新高 38.99（超 15B r50 的 38.89、超 r82 达 +6.68；7 主赛道均分 44.45）：超大规模 48×20 冲上 39.45 历史新高（代价 5.50 新低，扩大对静态模型MPC 37.66 的领先至 +1.79），隐藏配对盲控暴涨 +4.72 强势翻正至 +0.72（代价 46.81 新低），大规模 24×10 达 35.72，6 族署名评测机理重上 60 达 60.05（100% 零跳停、TEP 43.13），甲醇精馏创 24.22 新高（14 族 MIT 评测机理 63.10 / 安全 92.9%）。同步合入 PR #78（因果 oracle MPC 包络与机理分层抽样升级）并将全仓库、Hflash Studio、文档与网站统一重构为「训练（18 机理场景 / 9 生成场景）· 评测（20 机理场景 + 冻结赛道）」。已恢复续训冲刺 r20。"
+   "text": "Stage 16 r10 reached 38.99 on the prior 8-track 360-step benchmark (+0.10 vs. 15B r50), lifting 48×20 to 39.45 and blind pairing to +0.72, while PR #78 unified the scene split into Training (18 mech + 9 gen) and Evaluation (20 mech + frozen tracks).",
+   "text_zh": "第十六阶段第 10 轮在旧版 360 步 8 赛道达到 38.99（48×20 达 39.45、盲控翻正至 +0.72）；同期合入 PR #78 将场景体系统一为「训练（18 机理 + 9 生成）· 评测（20 机理 + 冻结赛道）」。"
   },
   {
    "date": "2026-12-02 12:20",
    "tone": "good",
-   "text": "Added zero-shot frontier LLM baselines on AIOGym-Bench H5 (Claude Opus 5.5 mid/fast & Claude Haiku 5.5 high via a strict zero-leakage public-obs JSON harness, 20-step history, zero PID/MPC code): on full mech-industrial (6/6, 100% safe), Opus hits 60.7 (GasLib 102.5, TEP 50.1) and Haiku 53.2 vs. Model 15B r50 (59.5), PID (65.8), and Static-model MPC (32.6). On full mech-heldout (14/14), Haiku drops to 16.2 (71.4% safe vs. Model 64.6 / 92.9% safe), and on paired hard synthetic, fault, and blind-pairing tracks both LLMs struggle while costing $0.22–$8.90/episode at 1.7–7.2 s/step vs. the Model's ~1 ms/step at zero API cost.",
-   "text_zh": "补齐前沿大模型 AIOGym-Bench H5 零样本对照（严格零泄漏公开无量纲接口 + 20 步历史 + 约束 JSON 直接出阀位，无 PID/MPC 代码）：在官方全 6 台大型工业机理（mech-industrial，全员零跳停）上，Claude Opus 5.5（中档快推）拿到 60.7 分（GasLib 102.5、TEP 50.1）、Haiku 5.5（高档）拿到 53.2 分，逼近模型 15B r50（59.5）并大幅甩开静态模型MPC（32.6）。但在全 14 台留出机理上 Haiku 跌至 16.2（71.4% 安全 vs 模型 64.6 / 92.9% 安全），且在长滞后合成、并发故障与盲控赛道均明显吃力，同时单步耗时 1.7–7.2 秒、单回合 API 成本 $0.22–$8.90（模型为毫秒级、零 API 费用）。"
+   "text": "Benchmarked zero-shot frontier LLMs on the prior 360-step suite via a zero-leakage JSON harness: Claude Opus 5.5 scored 60.7 on 6 industrial units (Model 59.5, Static-model MPC 32.6), but dropped sharply on blind/fault tracks at $0.22–$8.90/episode vs. Model ~1 ms/step.",
+   "text_zh": "在旧版 360 步考场补齐零样本大模型对照：Claude Opus 5.5 在 6 族工业机理拿 60.7（模型 59.5、静态模型MPC 32.6），但在盲控/故障赛道吃力且单回合成本 $0.22–$8.90（模型为毫秒级、零 API 费用）。"
   },
   {
    "date": "2026-12-02 11:08",
    "tone": "good",
-   "text": "Closed Stage 15B cleanly at r60 (44.25 / 38.64; new highs on 24×10 36.39, blind −0.63 / loss 48.45, Methanol 23.2, industrial loss 1.17; 1D bias drift still 3.2–7.6%), locking r50 (45.02 / 38.89) as Stage 15B's peak. Per-unit forensics on r50 isolated a huge 60.7-point integ=1 chasm: non-integrating plants already average 65.3 (med 81.8) on synth-12x5 and 54.2 (med 84.4) on fault-12x5, while integrating zone levels (iz_p=0.0 in 7 of 9 synthetic training families!) drift out of zone at t=240..360. Merged PR #75 (--stock-p / --iz-p overrides across all 9 families) and launched Stage 16 from r50 with stock_p=0.42, iz_p=0.50, faults=0.20, 512-step horizon, K=1/4/8/16 blocks, γ=0.99, and lr=1.8e-5.",
-   "text_zh": "第十五阶段 B 于第 60 轮平滑收官（44.25 / 38.64；24×10 再创 36.39 新高、盲控飙至 −0.63 / 代价 48.45 新低、甲醇 23.2、工业代价 1.17 新低，60 轮后 1D 偏置漂移仅 3.2–7.6%），确认第 50 轮（45.02 / 38.89）为阶段峰值。随即逐台解剖坐实 60.7 分积分液位鸿沟：非积分装置在标准 12×5 均分已达 65.3（中位 81.8）、故障赛道已达 54.2（中位 84.4），短板几乎全集中在 240–360 步慢漂穿限的积分区间液位（原训练集 9 族中 7 族默认 iz_p=0！）。已合并 PR #75 并从 r50 热启动第十六阶段（全族 stock_p=0.42 / iz_p=0.50、faults=0.20、512 步长视野、1/4/8/16 步分块探索、γ=0.99、lr=1.8e-5）。"
+   "text": "Closed Stage 15B at r60 (locking r50 as peak) after per-unit forensics isolated a 60.7-point chasm on slow integrating zone levels; merged PR #75 for universal integrating-zone coverage across all 9 generated families.",
+   "text_zh": "第十五阶段 B 于第 60 轮收官并锁定第 50 轮为峰值；逐台解剖坐实短板集中在积分区间液位慢漂（60.7 分鸿沟），合并 PR #75 覆盖全 9 类生成场景的积分液位。"
   },
   {
    "date": "2026-12-02 07:45",
    "tone": "good",
-   "text": "Major milestone & full multi-platform release: Stage 15B r50 (solo RTX 4090, 2.99M env steps, 0% trips) broke 45.0 on official 7-track AIOGym-Bench H5 for the first time at 45.02 (+7.24 vs. previous public r82 37.78) and 38.89 on all 8 tracks (+6.58), outperforming r82 on 7 of 8 tracks simultaneously with 1D bias drift still locked at 3.3–7.2% (2D Muon 5.5%). Key highs: mech-heldout 64.60 (+16.69, 92.9% safe, all 13 unseen families positive including Methanol 22.7 [3.2× PID] & fed-batch +20.8), synth-48x20 37.87 (+13.86, all-time low loss 5.60, surpassing static-model MPC 37.66), synth-24x10 35.64 (+10.88), synth-12x5 35.46 (+4.47), shift-12x5 59.72 (loss 23.61, beats r82), fault 22.37 (+6.57), blind −4.00 (+1.99), industrial 59.46 (100% safe, TEP 41.7). Updated Section 02/03, all 4 replays, GitHub, Hugging Face, and ModelScope to Stage 15B r50.",
-   "text_zh": "重大里程碑与全平台开源权重发版：第十五阶段 B 第 50 轮（单卡 RTX 4090、298.9 万仿真步、全程零跳停）历史首次冲破官方 7 主赛道 AIOGym-Bench H5 的 45 分大关，达到 45.02（超上一公开版 r82 达 +7.24）、8 赛道总均分达 38.89（+6.58），在 8 条赛道中 7 条全面胜出旧版 r82，且 50 轮后 1D 偏置漂移仍锁死在 3.3–7.2%（Muon 2D 为 5.5%）。全面新高：留出机理 64.60（+16.69、92.9% 安全，13 族全线转正，甲醇 22.7 达 PID 的 3.2 倍、补料生物反应 +20.8）、48×20 达 37.87（+13.86、代价 5.60 历史新低，继续反超静态模型MPC 37.66）、24×10 达 35.64（+10.88）、标准 12×5 达 35.46（+4.47）、漂移 59.72 反超 r82、故障 22.37（+6.57）、盲控 −4.00（+1.99）、工业机理 59.46（零跳停、TEP 41.7 新高）。已同步更新网站第 02/03 节、全部 4 组回放及 GitHub / Hugging Face / ModelScope 开源权重。"
+   "text": "Released Stage 15B r50 open weights across GitHub, Hugging Face, and ModelScope after breaking 45.0 on the prior 7-track 360-step benchmark (45.02, +7.24 vs. r82; 14 held-out mech 64.60, 48×20 37.87, 0% trips on synthetic tracks).",
+   "text_zh": "公开发布第十五阶段 B 第 50 轮权重（同步 GitHub / Hugging Face / ModelScope）：在旧版 360 步 7 主赛道首破 45 分达 45.02（超 r82 +7.24；留出机理 64.60、48×20 37.87、合成赛道零跳停）。"
   },
   {
    "date": "2026-12-02 04:50",
    "tone": "good",
-   "text": "Historic 48×20 breakthrough & new all-time H5 record at Stage 15B r40 (solo RTX 4090, 2.47M env steps, 0% trips): official 7-track H5 mean climbed to 44.56 (+6.78 vs. public r82 37.78, +0.74 vs. r30) and 8-track mean hit 38.27 (+5.96), with 1D bias drift still aligned at 2.9–6.2% (2D Muon 4.8%). Extra-large synth-48x20 surged +10.6 from r30 to 38.48 (+14.47 vs. r82, all-time low loss 5.88, 91.7% in-spec, worst10 −54.7), surpassing static-model MPC (37.66) for the first time and beating self-tuning PID (−1.62) by +40.1 points! synth-24x10 hit a new RL high of 35.12 (+10.36, loss 13.83, 90.2% in-spec), 6 industrial suites rose back above 60 to 60.24 (100% safe, GasLib 102.1 all-time high, TEP 41.4, VAM 83.7), and 14 held-out mechanistic suites held 63.18 (+15.27, 92.9% safe; Methanol surged to +19.0, Headbox 25.3, WO 98.7). Auto-resumed toward r50.",
-   "text_zh": "第十五阶段 B 第 40 轮实现 48×20 历史性跨越并再破全历史纪录（单卡 RTX 4090、246.7 万仿真步、全程零跳停）：官方 7 主赛道 H5 均分再升至 44.56（超公开 r82 达 +6.78、较第 30 轮再涨 +0.74），8 赛道总均分创 38.27 新高（+5.96），1D 偏置漂移稳锁在 2.9–6.2%（Muon 2D 为 4.8%）。超大规模 48×20 较第 30 轮暴涨 +10.6 至 38.48（超 r82 达 +14.47、原始代价 5.88 新低、达标率 91.7%、最差 10% 收窄至 −54.7），历史首次反超静态模型MPC（37.66）并领先自整定PID（−1.62）达 +40.1 分；大规模 24×10 再创新高达 35.12（+10.36、代价 13.83 新低、达标率 90.2%）；6 类工业机理重上 60 达 60.24（100% 零跳停，GasLib 创 102.1 新高、TEP 41.4、VAM 83.7）；14 类留出机理稳守 63.18（+15.27、92.9% 安全；甲醇精馏再涨至 +19.0、流浆箱 25.3、WO 98.7）。已自动续训冲刺第 50 轮。"
+   "text": "Stage 15B r40 reached 44.56 on the prior 7-track 360-step suite (8-track 38.27), pushing synth-48x20 to 38.48 (surpassing Static-model MPC 37.66) and synth-24x10 to 35.12 with 0% trips.",
+   "text_zh": "第十五阶段 B 第 40 轮在旧版 360 步 7 主赛道升至 44.56（8 赛道 38.27），其中 48×20 达 38.48（首次反超静态模型MPC 37.66）、24×10 达 35.12，合成赛道全程零跳停。"
   },
   {
    "date": "2026-12-02 02:21",
    "tone": "good",
-   "text": "Accelerating all-time H5 breakthrough at Stage 15B r30 (solo RTX 4090, 1.82M env steps, 0% trips): official 7-track H5 mean jumped +1.21 from r20 to 43.82 (+6.04 vs. public r82 37.78) and 8-track mean climbed to 37.76 (+5.45), with 1D bias drift still locked at 1.8–5.1% (aligned with 2D Muon 4.1%). Six of seven main tracks rose: 14 held-out mechanistic suites set a new high of 64.42 (+16.51, 92.9% safe; Methanol jumped +16.8 to +11.1, Crystallizer 112.6, Debutanizer 109.5, BSM1 95.6, Benzene-Toluene 79.3), synth-24x10 surged to 34.52 (+9.76, all-time low loss 14.44), synth-12x5 jumped to 35.04 (+4.05), synth-48x20 rose to 27.92 (+3.91, all-time low loss 6.25), shift rebounded to 58.70, mech-industrial rose to 59.81 (100% safe), and fault held 26.35 (+10.55). Auto-resumed toward r40.",
-   "text_zh": "第十五阶段 B 第 30 轮继续提速破全历史纪录（单卡 RTX 4090、182.2 万仿真步、全程零跳停）：官方 7 主赛道 H5 均分较第 20 轮再涨 +1.21 至 43.82（超公开 r82 达 +6.04），8 赛道总均分创 37.76 新高（+5.45），1D 偏置漂移继续稳锁在 1.8–5.1%（与 Muon 2D 4.1% 同频）。7 条主赛道中 6 条全面上扬：14 类留出机理再破新高达 64.42（+16.51、92.9% 安全；甲醇精馏猛涨 +16.8 翻正至 +11.1，结晶器 112.6、脱丁烷塔 109.5、BSM1 95.6、苯-甲苯 79.3），大规模 24×10 飙升至 34.52 新高（+9.76，代价 14.44 新低），标准 12×5 涨至 35.04（+4.05），48×20 涨至 27.92（+3.91，原始代价 6.25 再破历史新低），漂移回升至 58.70，工业机理回升至 59.81（100% 零跳停），并发故障稳守 26.35（+10.55）。已立即恢复续训冲刺第 40 轮。"
+   "text": "Stage 15B r30 lifted the prior 7-track mean to 43.82 (8-track 37.76), raising 14 held-out mechanistic units to 64.42 (92.9% safe) and synth-24x10 to 34.52.",
+   "text_zh": "第十五阶段 B 第 30 轮将旧版 7 主赛道均分推至 43.82（8 赛道 37.76），14 族留出机理升至 64.42（安全率 92.9%）、24×10 升至 34.52。"
   },
   {
    "date": "2026-12-01 23:35",
    "tone": "good",
-   "text": "Major all-time breakthrough at Stage 15B r20 (solo RTX 4090, 1.22M env steps, 0% trips): official 7-track H5 mean jumped +0.87 from r10 to 42.61 (+4.83 vs. public r82 37.78) and 8-track mean jumped +0.96 to 37.18 (+4.87), with 1D bias drift locked at 1.5–4.2% (matching 2D Muon 3.2%). Highlights: 14 held-out mechanistic suites skyrocketed +15.97 to 63.88 at 92.9% safety (fed-batch bioreactor flipped strongly positive to +29.53 — +111.0 above r82's −81.5!, Crystallizer 111.3, Debutanizer 108.8, Headbox 22.5), fault-12x5 surged +10.84 to 26.64 (median 51.4, only 6/32 <−50), synth-24x10 hit an all-time RL high of 31.48 (+6.72, loss 15.41), blind unpaired-12x5 surged +5.20 to −0.79 (loss 48.9), and synth-48x20 hit an all-time low loss of 6.89 (26.55). Tail forensics revealed 80% of remaining −100 units on 12×5 & blind are slow integrating-level plants. Auto-resumed overnight toward r30.",
-   "text_zh": "第十五阶段 B 第 20 轮大步刷新全历史纪录（单卡 RTX 4090、122.3 万仿真步、全程零跳停）：官方 7 主赛道 H5 均分较第 10 轮再涨 +0.87 至 42.61（超公开 r82 达 +4.83），含盲控 8 赛道均分再涨 +0.96 至 37.18（+4.87），且 1D 偏置漂移稳锁在 1.5–4.2%（与 Muon 2D 3.2% 同频）。全面突破：14 类留出机理暴涨 +15.97 至 63.88、安全率 92.9%（补料分批生物反应强势转正达 +29.53，较 r82 的 −81.5 狂拉 +111.0 分！结晶器 111.3、脱丁烷塔 108.8、流浆箱 22.5）；并发故障大涨 +10.84 至 26.64（中位 51.4，坏例缩至 6/32）；大规模 24×10 创强化学习新高 31.48（+6.72，代价 15.41 新低）；盲控大涨 +5.20 至 −0.79（逼近转正）；48×20 原始代价再破新低至 6.89（26.55）。同步完成逐台长尾解剖，证实标准与盲控剩余 −100 坏例 80% 为积分液位装置。已自动通宵续训冲刺第 30 轮。"
+   "text": "Stage 15B r20 reached 42.61 on the prior 7-track suite (8-track 37.18), lifting 14 held-out mechanistic suites to 63.88 (92.9% safe) and fault-12x5 to 26.64 while isolating integrating levels as 80% of remaining −100 units.",
+   "text_zh": "第十五阶段 B 第 20 轮将旧版 7 主赛道推至 42.61（8 赛道 37.18），14 族留出机理升至 63.88、并发故障升至 26.64，并定位 80% 剩余坏例为慢积分液位装置。"
   },
   {
    "date": "2026-12-01 20:55",
    "tone": "good",
-   "text": "New all-time H5 record on solo RTX 4090: Stage 15B r10 (654k env steps, 0% trips, PR #68 anti-drift active) pushed official 7-track H5 mean to 41.74 (+3.96 vs. r82 37.78, +0.36 vs. s15_r11) and 8-track mean to 36.22 (+3.91), while slashing 1D bias drift ~10× (rel_cv_out.bias 1.8%, mem_fb.bias 2.2%, aligned with 2D Muon layers at 2.1%). Highlights: 14 held-out mechanistic suites surged +8.65 to 56.56 at 92.9% safety (fed-batch bioreactor −81.5 → −19.1, Methanol flipped strongly positive to +7.53, Headbox 16.95, BSM1 96.0); shift-12x5 hit an all-time high of 60.76 (+1.14); synth-48x20 climbed to 29.91 (+5.90, loss 6.90; r6 canary became the first model >30 at 30.54 / loss 6.80); synth-24x10 hit 28.29 (+3.53); synth-12x5 34.44 (+3.45); fault-12x5 21.56 (+5.76, loss 27.18); blind −2.43 (+3.56); industrial 60.67 (100% safe). Training auto-resumed cleanly toward r20.",
-   "text_zh": "单卡 RTX 4090 再破全历史纪录：第十五阶段 B 第 10 轮（65.4 万仿真步、全程 0% 跳停、PR #68 防漂移生效）将官方 7 主赛道均分再推至 41.74 新高（超公开 r82 达 +3.96、超 s15_r11 达 +0.36），8 赛道总均分达 36.22（+3.91），且 1D 偏置漂移被压降近 10 倍（rel_cv_out.bias 仅 1.8%、mem_fb.bias 仅 2.2%，与 Muon 2D 权重 2.1% 齐平）。核心亮点：14 类留出机理暴涨 +8.65 至 56.56、安全率 92.9%（补料生物反应 −81.5 → −19.1，甲醇精馏强势转正至 +7.53，流浆箱 16.95，BSM1 96.0）；永久漂移创 60.76 全历史新高（+1.14）；48×20 稳居 29.91（+5.90、代价 6.90，此前第 6 轮更历史首破 30 达 30.54 / 代价 6.80）；24×10 达 28.29（+3.53）；标准 12×5 达 34.44（+3.45）；并发故障 21.56（+5.76，代价压至 27.18）；盲控 −2.43（+3.56）；6 类工业机理回升至 60.67（100% 零跳停）。已自动续训冲刺第 20 轮。"
+   "text": "Stage 15B r10 set a prior 7-track high of 41.74 (8-track 36.22) on solo RTX 4090 while PR #68 anti-drift cut 1D bias drift ~10× (to 1.8%–2.2%, aligned with 2D Muon weights).",
+   "text_zh": "第十五阶段 B 第 10 轮在单卡 4090 上将旧版 7 主赛道推至 41.74（8 赛道 36.22），PR #68 防漂移将 1D 偏置漂移压降近 10 倍（1.8%–2.2%，与 2D 权重对齐）。"
   },
   {
    "date": "2026-12-01 18:19",
    "tone": "good",
-   "text": "New all-time H5 record & Stage 15B launch: full 8-track audit of Stage 15 r11 (last dual-GPU round before cloud units hit 0) surged to 41.38 on 7-track H5 (+3.60 vs. public r82 37.78, +0.87 vs. r9) and 35.94 on all 8 tracks (+3.63): synth-12x5 hit an all-time high of 36.38 (+5.39), synth-48x20 hit 28.93 (+4.92, all-time low loss 7.02), fault-12x5 hit 21.71 (+5.91), synth-24x10 27.72 (+2.96), shift 59.93, blind −2.16 (+3.83), mech-heldout 54.68 (+6.77, 92.9% safe), and industrial 60.32 (100% safe). Merged PR #67 (batched G×B CRN-GRPO + zero-sync buffering, 19/19 tests, 2× RTX 4090 speedup, 0.000000 CUDA diff) and PR #68 (--grad-accum 2, --adamw-lr-mult 0.35, --ref-sync-blend 0.04) and launched Stage 15B cleanly from s15_r11.",
-   "text_zh": "再破全历史纪录并启动第十五阶段 B：补测第十五阶段第 11 轮（云端额度耗尽前最后双卡合并轮）将官方 7 主赛道均分再推至 41.38 新高（超公开 r82 达 +3.60、超第 9 轮 +0.87），8 赛道总均分达 35.94（+3.63）：标准 12×5 创 36.38 全历史新高（+5.39）、48×20 达 28.93（+4.92，代价 7.02 创历史新低）、并发故障 21.71（+5.91）、24×10 达 27.72（+2.96）、漂移 59.93、盲控 −2.16（+3.83）、14 类留出机理 54.68（+6.77，92.9% 安全）、6 类工业机理 60.32（100% 零跳停）。同步合并 PR #67（批量 G×B 采样与零同步缓存，19/19 单测全过、CUDA 零偏差、RTX 4090 吞吐翻倍）与 PR #68（梯度累积、1D/2D 步幅对齐与 9 轮滑动锚点），已从第 11 轮热启动第十五阶段 B。"
+   "text": "Stage 15 r11 reached 41.38 on the prior 7-track suite (synth-12x5 36.38, industrial 60.32); merged PR #67 (2× batched rollout speedup) and PR #68 (anti-drift alignment) to launch Stage 15B.",
+   "text_zh": "第十五阶段第 11 轮在旧版 7 主赛道达 41.38（标准 12×5 达 36.38、工业机理 60.32）；合并 PR #67 与 PR #68 后启动第十五阶段 B。"
   },
   {
    "date": "2026-12-01 18:05",
@@ -120,8 +120,8 @@
   {
    "date": "2026-12-01 15:55",
    "tone": "good",
-   "text": "Landmark breakthrough: Stage 15 round 9 (multi-scale 1/4/8-step block exploration + moving EMA trust region, just 55 minutes from s14_r8) became the first checkpoint in project history to break 40.0 on official 7-track AIOGym-Bench H5 at 40.51 (+2.73 vs. public r82 37.78, +1.42 vs. Stage 14 r8) and set a new 8-track record of 34.90 (+2.59): 14 held-out mechanistic suites surged +7.30 to 55.21 while lifting safety from 85.7% to 92.9% (fed-batch bioreactor rescued −81.5 → −26.0, BSM1 all-time high 96.27, Methanol +14.8 to −0.75), fault-12x5 jumped +5.78 to 21.58, synth-24x10 hit an RL high of 28.77 (+4.01), synth-48x20 hit 25.42 (+1.41, all-time low loss 7.35), synth-12x5 rose to 32.72 (+1.73), and shift (59.60) & mech-industrial (60.29, all-time low loss 1.06, GasLib 101.92) held 100% zero-trip safety. Training continues smoothly past Hub round 11 (outer norm 1.27, 0 rejects) toward r20/r35.",
-   "text_zh": "里程碑突破：第十五阶段第 9 轮（1/4/8 步多尺度分块探索 + 滑动信任域，仅基于第十四阶段第 8 轮接力 55 分钟）历史首次冲破官方 7 主赛道 AIOGym-Bench H5 的 40 分大关，达到 40.51（超公开第 82 轮 37.78 达 +2.73、超第十四阶段 +1.42），8 赛道总均分亦创 34.90（+2.59）全历史新高：14 类留出机理暴涨 +7.30 至 55.21、安全率由 85.7% 升至 92.9%（补料生物反应由 −81.5 救回至 −26.0，BSM1 创 96.27 新高、甲醇涨 +14.8 至 −0.75）；并发故障暴涨 +5.78 至 21.58；24×10 创强化学习新高 28.77（+4.01）；48×20 达 25.42（+1.41，原始代价 7.35 创历史新低）；标准 12×5 升至 32.72（+1.73）；漂移（59.60）与大型工业机理（60.29，原始代价 1.06 创历史新低，GasLib 101.92）全保持 100% 零跳停。现已稳步跨过 Hub 第 11 轮（更新范数 1.27、零拒收），继续冲刺第 20 / 35 轮。"
+   "text": "Stage 15 r9 became the first checkpoint above 40.0 on the prior 7-track suite (40.51; 8-track 34.90) using 1/4/8-step multi-scale block exploration and a moving EMA trust region.",
+   "text_zh": "第十五阶段第 9 轮凭借 1/4/8 步多尺度分块探索与滑动信任域，在旧版 7 主赛道首次突破 40 分达 40.51（8 赛道 34.90）。"
   },
   {
    "date": "2026-12-01 14:42",
@@ -132,20 +132,20 @@
   {
    "date": "2026-12-01 13:24",
    "tone": "good",
-   "text": "Stage 14 CRN-GRPO round 8 (just 50 minutes, 341k env steps, zero BC, zero Critic) shattered the all-time project 8-track official H5 0–100 record at 34.74 (+2.43 vs. public r82 32.31; 7-track 39.09 vs. 37.78) with 100% zero-trip safety across all synthetic and industrial tracks: synth-12x5 surged +4.18 to an all-time high of 35.17, blind unpaired-12x5 jumped +10.24 to an all-time high of +4.25, synth-24x10 climbed +1.36 to 26.12, synth-48x20 climbed +0.81 to 24.82 (completely breaking the 48×20 shrinkage curse that hit every Stage 13 run), fault-12x5 rose +2.85 to 18.65, mech-heldout rose +1.27 to 49.18, and shift-12x5 (59.49) & mech-industrial (60.20, GasLib-24 all-time high 101.82) held strong. Landed PR #61 (skipping rel_probe on teacher-less mechanistic batches) and doubled 96 GB Blackwell synthetic batch size to accelerate toward r20/r35/r50.",
-   "text_zh": "第十四阶段 CRN-GRPO 第 8 轮（仅训 50 分钟、34.1 万环境步、零老师模仿、零价值网络）一举打破项目全历史 8 赛道官方 0–100 均分纪录（34.74 vs 公开第 82 轮 32.31，+2.43；7 主赛道 39.09 vs 37.78），全部随机与工业赛道 100% 零跳停：标准 synth-12x5 暴涨 +4.18 创 35.17 全历史新高，隐藏配对盲控暴涨 +10.24 创 +4.25 全历史新高，24×10 升至 26.12（+1.36），48×20 升至 24.82（+0.81，彻底打破第十三阶段全系萎缩魔咒），并发故障升至 18.65（+2.85），14 类留出机理升至 49.18（+1.27），永久漂移（59.49）与大型工业机理（60.20，GasLib-24 创 101.82 新高）稳守。同步合入 PR #61（无老师机理批自动跳过 rel_probe），并将云端 96 GB 显卡合成批翻倍提速冲刺第 20 / 35 / 50 轮。"
+   "text": "Stage 14 CRN-GRPO r8 (zero teacher imitation, zero Critic) reached 34.74 on the prior 8-track suite (7-track 39.09), breaking the 48×20 shrinkage curse (24.82) and lifting blind pairing to +4.25.",
+   "text_zh": "第十四阶段同批多试 GRPO 第 8 轮（零老师模仿、零价值网络）在旧版 8 赛道达 34.74（7 赛道 39.09），打破 48×20 萎缩并把盲控推至 +4.25。"
   },
   {
    "date": "2026-12-01 12:18",
    "tone": "good",
-   "text": "Stage 13F round 8 surpassed r82 on 7-track H5 mean (38.08 vs. 37.78), setting an all-time 24×10 record (32.04, +7.28), surging on fault-12x5 (28.45, +12.65) and mech-heldout (56.50, 92.9% safe, fed-batch bioreactor −81.5 → −18.6), and preserving shift (59.26) & industrial (58.75), while proving an information-theoretic limit of StaticMPC imitation: on identical StaticMPC trajectories, model-free action correlation with privileged-model MPC is only 0.308 (predicting all zeros already has lower MAE 0.105 than student 0.116), mathematically shrinking 48×20 valve RMS 2.3× (0.047 → 0.020, score 4.01). Merged PR #60 (17/17 tests) and launched Stage 14 CRN-GRPO across all 3 GPUs from r82: 4 parallel counterfactual rollouts per exact plant & disturbance seed, zero BC, undistorted raw H5 loss, low dim-scaled noise (0.07 → 0.035), full 128-step cold-start tiling, and KL-free blind probing (live row 1–2 across all 3 GPUs: 0% trips, 48×20 act_rms 0.050 with zero shrinkage, grad_norm 1.18–2.88).",
-   "text_zh": "第十三阶段 F 第 8 轮在 7 条主赛道均分首超第 82 轮（38.08 vs 37.78），24×10 创 32.04 全历史新高（+7.28）、并发故障暴涨至 28.45（+12.65）、14 类留出机理升至 56.50（安全率 92.9%、补料生物反应 −81.5 → −18.6），同时从信息论上坐实模仿静态模型MPC 的固有瓶颈：同轨迹逐拍相关性仅 0.308（全零预测 MAE 0.105 低于学生 0.116），必然把 48×20 阀门幅值压小 2.3 倍（0.047 → 0.020、跌至 4.01）。现已合入 PR #60（17/17 单测全过），三卡已从第 82 轮热启动切换至第十四阶段同批多试反事实强化学习（CRN-GRPO）：同一装置与扰动并行试跑 4 次、彻底零老师模仿、原生未扭曲 H5 损失、低噪维度缩放探索（0.07 → 0.035）、全 128 步冷启动覆盖与盲控免 KL（三卡首轮实测零跳停、48×20 阀门幅值稳守 0.050 零萎缩、梯度范数 1.18–2.88）。"
+   "text": "Stage 13F r8 surpassed r82 on the prior 7-track suite (38.08 vs. 37.78), while proving Static-model MPC imitation shrinks 48×20 valve moves 2.3×; pivoted to Stage 14 CRN-GRPO across 3 GPUs.",
+   "text_zh": "第十三阶段 F 第 8 轮在旧版 7 主赛道首超第 82 轮（38.08 vs 37.78），同时证实模仿静态模型MPC 会导致 48×20 动作萎缩 2.3 倍，随即三卡切入第十四阶段 GRPO。"
   },
   {
    "date": "2026-12-01 11:00",
    "tone": "good",
-   "text": "Stage 13E round 8 confirmed our full 128-step + cold-start tiling lifted all four 12×5 tracks immediately (synth-12x5 32.20 [+1.21, first Stage 13 checkpoint to beat r82], shift-12x5 59.83 [new high], fault-12x5 27.94 [+12.14], unpaired-12x5 +0.61 [+6.60]), while exposing that stochastic PPO under any strong downside asymmetry shrinks valve amplitude 2.3× (48×20 act_rms 0.035 → −1.40, mech-heldout 38.6). Verified clean 100% closed-loop StaticMPC with 0.03 DART jitter achieves 0.9–1.8% saturation and 75–88% pass rate across mech-dev (loss 0.75), fault-12x5 (loss 6.60, 4.6× better than r82), and 48×20 (loss 6.92). Merged PR #58 (16/16 tests) and launched Stage 13F across all 3 GPUs (cloud 96 GB Blackwell + two local GPUs after 10:30 quiet hours): clean full-128-step on-policy StaticMPC distillation with frozen r82 self-distillation anchoring on all blind, drift, and weak-teacher episodes (row 1 live: act_rms 0.214 matching teacher 0.231, sat 2.7%, zero shrinkage).",
-   "text_zh": "第十三阶段 E 第 8 轮验证全 128 步窗口与冷启动覆盖立竿见影地拉升了全部四条 12×5 赛道（标准 32.20 [+1.21，第十三阶段首超第 82 轮]、漂移 59.83 创新高、并发故障 27.94 [+12.14]、盲控 +0.61 [+6.60]），同时坐实带随机探索的非对称 PPO 会在 8 轮内将阀门幅值压小 2.3 倍（48×20 跌至 −1.40、留出机理 38.6）。实测 100% 闭环静态模型MPC 配 0.03 轻扰动在 18 类开发机理（代价 0.75、88% 通过、饱和 1.2%）、并发故障（代价 6.60 较第 82 轮低 4.6 倍、饱和 1.8%）与 48×20（代价 6.92、饱和 0.9%）均极度干净。现已合入 PR #58（16/16 单测全过），云端 96 GB 与两台本地显卡（10:30 静音结束后并网）已三卡满载启动第十三阶段 F（全 128 步冷启动覆盖 + 纯闭环静态模型MPC 蒸馏 + 漂移/盲控/弱老师回合自动锚定第 82 轮，首行 act_rms 0.214 紧贴老师 0.231、饱和仅 2.7%、零萎缩）。"
+   "text": "Stage 13E r8 lifted all four 12×5 tracks via full 128-step cold-start tiling (synth-12x5 32.20, shift 59.83, fault 27.94), while diagnosing PPO amplitude shrinkage; launched Stage 13F clean closed-loop distillation.",
+   "text_zh": "第十三阶段 E 第 8 轮通过全 128 步冷启动覆盖拉升全部四条 12×5 赛道（标准 32.20、漂移 59.83、故障 27.94），并排查出非对称 PPO 幅值萎缩后启动第十三阶段 F。"
   },
   {
    "date": "2026-12-01 09:52",
@@ -156,32 +156,32 @@
   {
    "date": "2026-12-01 07:57",
    "tone": "good",
-   "text": "Stage 13C delivered major official 0–100 breakthroughs across two checkpoints: round 11 became the first model to surpass r82 on 7-track mean (39.20 vs. 37.78; all-time highs on 24×10 27.8 and 48×20 27.1), and round 23 shattered records on fault-12x5 (15.8 → 30.1, +14.3), mech-heldout (47.9 → 61.6, +13.6, safety 92.9%, fed-batch bioreactor −81.5 → +42.2), and blind unpaired-12x5 (−6.0 → +2.5, +8.5, −28% loss). Simultaneously diagnosed why 48×20 drifted back toward Hold (act_rms 0.067 → 0.027): our earlier +1 vs. −11 asymmetric Hold cap penalized 20-valve exploration 11× harder than it rewarded improvement. Merged PR #54 (--reward-mode h5_score matching exact H5 C^1 smooth [−1.5, +1] symmetry + 4× absorbing trip cliff, 14/14 tests) and hot-swapped Stage 13D live onto cloud 96 GB Blackwell + local RTX 4090 (RTX 5090 joins at 10:30).",
-   "text_zh": "第十三阶段 C 在两轮体检中连破多项官方 0–100 分纪录：第 11 轮在 7 条主赛道均分上首超第 82 轮（39.20 vs 37.78；24×10 达 27.8、48×20 达 27.1 双创新高），第 23 轮更将并发故障拉至 30.1（+14.3）、14 类留出机理拉至 61.6（+13.6、安全率 92.9%、补料生物反应 −81.5 → +42.2）、隐藏配对盲控拉至 +2.5（+8.5、代价降 28%）。同时精确定位 48×20 后期退化根因：此前 +1 对 −11 的不对称惩罚使 20 阀装置的动作幅值一路萎缩至 0.027（近乎不动阀门）。现已合并 PR #54（严格对齐 H5 0–100 公式的 --reward-mode h5_score 对称回报 + 4 倍跳停悬崖，14/14 单测通过）并原地热切至第十三阶段 D 双卡开跑（本地 RTX 5090 将于 10:30 并网成三卡）。"
+   "text": "Stage 13C r23 lifted fault-12x5 to 30.1, held-out mech to 61.6 (92.9% safe), and blind pairing to +2.5; merged PR #54 symmetric scoring reward and launched Stage 13D.",
+   "text_zh": "第十三阶段 C 第 23 轮将并发故障拉至 30.1、留出机理拉至 61.6（92.9% 安全）、盲控翻正至 +2.5；合入 PR #54 对称回报并热切至第十三阶段 D。"
   },
   {
    "date": "2026-12-01 05:35",
    "tone": "good",
-   "text": "Stage 13B round 18 (pure Hold-Normalized PPO) surged +11.1 points on 14 held-out mechanistic families (47.9 → 59.1, lifting safety 85.7% → 92.9% and fed-batch bioreactor −81.5 → −4.5) and +6.4 on concurrent faults (15.8 → 22.2), while diagnosing why 48×20 dipped (24.0 → 8.8): fixed std=0.14 across 20 valves pumped 4× excess noise (SNR 0.63) and weak KL=0.003 allowed drift. Landed PR #52 (sqrt(5/nmv) dim-scaled exploration + strictly gated pure closed-loop StaticMPC auxiliary rows on 25% synthetic batches, 13/13 tests) and hot-swapped live onto cloud 96 GB Blackwell + local RTX 4090 as Stage 13C.",
-   "text_zh": "第十三阶段 B（纯单台基准归一化 PPO）第 18 轮在 14 类留出机理上暴涨 +11.1 分（47.9 → 59.1，安全率由 85.7% 跃升至 92.9%，补料生物反应由 −81.5 飙升至 −4.5）、在并发故障上大涨 +6.4 分（15.8 → 22.2）；同时精确定位 48×20 回落（24.0 → 8.8）根因：固定 std=0.14 注入 20 个阀门使探索噪声能量超标 4 倍（信噪比仅 0.63），叠加 KL 偏弱导致动作萎缩。现已合并 PR #52（按阀门数缩放探索方差 + 25% 纯闭环静态模型MPC 辅助解耦，13/13 单测通过）并原地热切至第十三阶段 C 双卡开跑。"
+   "text": "Stage 13B r18 lifted 14 held-out mechanistic suites to 59.1 (92.9% safe) and faults to 22.2; merged PR #52 dimension-scaled exploration for 48×20 and launched Stage 13C.",
+   "text_zh": "第十三阶段 B 第 18 轮将 14 族留出机理提至 59.1（92.9% 安全）、故障提至 22.2；合入 PR #52 按阀门数缩放探索方差并切入第十三阶段 C。"
   },
   {
    "date": "2026-12-01 02:59",
    "tone": "bad",
-   "text": "Early Stage 13A DAgger audit at round 15 lifted mech-industrial to 63.6 (+2.2, TEP 48.5, VAM 91.0) and mech-heldout to 51.1 (+3.2, fedbatch_bio −81.5 → −1.0), but regressed on synth-24x10 (−19.8 to 5.0) and synth-48x20 (−15.8 to 8.2). Root-cause trace confirmed querying StaticMPC off-policy on student trajectories triggers 4.2× louder ±1.0 bang-bang commands (rms 0.504 vs. 0.119 closed-loop). Stopped 13A immediately (weights archived) and hot-swapped pure Stage 13B Per-Unit Hold-Normalized Belief-Aware Asymmetric PPO (dagger_aux=0, exact Hold-scaled rewards with 8×–12× smooth outlier cap, KL-free blind probing, split std) from r82 onto the live 96 GB Blackwell + local RTX 4090.",
-   "text_zh": "第十三阶段 A（在线跟师纠偏）第 15 轮提前体检虽将大型工业机理推至 63.6（+2.2，TEP 48.5、VAM 91.0）、留出机理推至 51.1（+3.2，补料分批生物反应由 −81.5 跃升至 −1.0），但 24×10（−19.8 至 5.0）与 48×20（−15.8 至 8.2）明显回落。排查坐实：在学生轨迹上离线询问 MPC 老师会触发 4.2 倍过激满幅动作（rms 0.504 vs 闭环 0.119），引发大尺寸振荡。随即果断止损停掉 13A，原地热切至纯第十三阶段 B（从第 82 轮热启动、彻底去除老师干扰、按单台 Hold 基准线性归一化回报配 8×–12× 平滑防爆顶、盲控免 KL 与独立探索方差），已在云端 96 GB 显卡与本地 RTX 4090 开跑。"
+   "text": "Stopped Stage 13A early after off-policy Static-model MPC queries caused 4.2× louder valve spikes on 24×10 and 48×20; switched live to pure RL Stage 13B from r82.",
+   "text_zh": "止损停掉第十三阶段 A（离线询问静态模型MPC 导致 24×10 与 48×20 阀门过激振荡），原地切换至纯强化学习第十三阶段 B。"
   },
   {
    "date": "2026-12-01 00:18",
    "tone": "good",
-   "text": "Closed Stage 12B v3 cleanly at round 135 (9.52M RL steps; all weights preserved) and launched Stage 13A (Advantage-Gated Online DAgger) from r82 on cloud 96 GB GPU + local RTX 4090 (local RTX 5090 stays silent during 00:00–10:30 quiet hours and joins at 10:30). Root-cause diagnosis on H5 0–100 showed r82's median is already 64.5 on synth-12x5 and 63.4 on 24×10 while 25% of units collapse to −100 due to global return scaling, un-weighted zone-CV drift, and starved standard/fault shares; Stage 13 lands CPU-prefetched per-unit Hold/Teacher baselines, Advantage-Gated DAgger (skipping weak teacher families like mech:column and strong_nonlinear), zone-CV excursion weights, and KL-free blind probing for Stage 13B.",
-   "text_zh": "第十二阶段 B v3 已于第 135 轮（952 万步）平滑收官并归档，现已基于第 82 轮权重在云端 96 GB 显卡与本地 RTX 4090 正式开训第十三阶段 A（自筛选在线纠偏；本地 RTX 5090 严格执行 00:00–10:30 静音并将于 10:30 并网）。逐台 0–100 根因排查坐实：第 82 轮在 synth-12x5 与 24×10 上的中位分已达 64.5 / 63.4，主要受约四分之一 −100 分长尾（全局回报尺度失衡、区间约束未加权与标准/故障样本偏少）拖累；第十三阶段已合入单台 Hold/老师基线预筛、自筛选纠偏（自动跳过弱老师族）、区间约束加权与盲控免 KL 锚定，并同步更新至 Hflash。"
+   "text": "Closed Stage 12B v3 cleanly at round 135 (9.52M RL steps) and launched Stage 13A from r82 to target remaining −100 tails on integrating zone CVs.",
+   "text_zh": "第十二阶段 B v3 于第 135 轮（952 万步）平滑收官，基于第 82 轮启动第十三阶段 A 重点攻克积分区间液位的长尾塌陷。"
   },
   {
    "date": "2026-11-30 23:08",
    "tone": "good",
-   "text": "Aligned all reporting (Website Section 03, GitHub, Hugging Face, ModelScope) back to the official AIOGym-Bench H5 0–100 benchmark scale (0 = valves frozen, 100 = causal oracle MPC) across all 8 frozen unseen tracks (rounds 0 → 133). Stage 12B v3 r82 leads static-model MPC on mech-industrial (61.4 vs. 32.6) and shift-12x5 (59.6 vs. 43.1) and leads self-tuning PID on 24×10 (24.8 vs. 12.5) and 48×20 (24.0 vs. −1.6), while exposing clear gaps on synth-12x5 (31.0), fault-12x5 (15.8), unpaired-12x5 (−6.0), and fed-batch bioreactor (−81.5). Cosine-decay endpoint r133 (9.45M steps) lifted mech-industrial to 62.5 and fault-12x5 to 19.9 but dipped on 48×20 (17.7), confirming r82 as the best all-around release.",
-   "text_zh": "已将网站第 03 节、GitHub、Hugging Face 与 ModelScope 全部成绩严格统一回官方 AIOGym-Bench H5 的 0–100 标准基准分（阀门不动 0 分，oracle MPC 100 分），并补齐全部 8 条冻结赛道（第 0 → 133 轮）配对审计。第 82 轮在大型工业机理（61.4 vs 32.6）与永久漂移（59.6 vs 43.1）大幅领先静态模型MPC，在 24×10（24.8 vs 12.5）与 48×20（24.0 vs −1.6）大幅领先自整定PID，同时也如实呈现标准 12×5（31.0）、并发故障（15.8）、盲控（−6.0）与补料生物反应（−81.5）的差距；余弦末段第 133 轮（945 万步）虽将大型工业机理提至 62.5、故障提至 19.9，但 48×20 回落至 17.7，综合仍以第 82 轮为最佳公开版本。"
+   "text": "Aligned all public reporting to the 0–100 AIOGym Bench scale (0 = valves frozen, 100 = causal oracle MPC): Stage 12B v3 r82 beat Static-model MPC on 6 industrial scenes (61.4 vs. 32.6) and shift-12x5 (59.6 vs. 43.1), while exposing synth/fault/blind gaps.",
+   "text_zh": "全站统一回 0–100 AIOGym Bench 基准（0 = 阀门不动，100 = 因果 oracle MPC）：第 82 轮在 6 族工业机理（61.4 vs 32.6）与永久漂移（59.6 vs 43.1）领先静态模型MPC，并暴露标准/故障/盲控短板。"
   },
   {
    "date": "2026-11-30 13:50",
@@ -192,26 +192,26 @@
   {
    "date": "2026-11-30 11:10",
    "tone": "good",
-   "text": "Stage 12B v3 round 82 (4.56M 384-step RL env steps, 100% zero-trip safety across all 8 hard Hflash slices and all 20 mechanistic suites) set all-time project in-spec records on both mechanistic arenas: industrial mechanistic fell for the fifth straight checkpoint to 4.12 (−9.6% vs. self-tuning PID 4.55, −68.8% vs. static-model MPC 13.21) at an all-time 93.25% in-spec (GasLib broke below 1.0 for the first time at 0.97 [−47%], TEP hit a new all-time best of 0.321 [−30%]); held-out mechanistic hit an all-time 81.94% in-spec and 3.00 median, beating PID on 7 of 12 families (Benzene-Toluene −66% to 1.29 beating PID for the first time, Methanol all-time best 2.08 beating both PID and MPC, Debutanizer 1.68, FCCU 17.0 [0% fail]); and boundary parking set an all-time record at 26.2 (−8.8% vs. Stage 10) while step load shock hit 18.5 and periodic disturbance rebounded −25% to 11.4. Local RTX 5090 exited 00:00–10:30 quiet hours and merged its first clean v3 round (EV 0.92, KL 0.0016); all three GPUs (cloud 96 GB Blackwell + RTX 5090 + RTX 4090) are now live at Hub round 84 (4.68M steps, entering 12k→20k cosine annealing).",
-   "text_zh": "第十二阶段 B v3 第 82 轮（456 万 384 步强化学习步，全部 8 项切片与 20 类机理继续 100% 零跳停）刷新双机理考场全历史达标率纪录：6 类工业机理连续第五次单调降至 4.12（胜自整定PID 4.55 达 9.6%、胜静态模型MPC 13.21 达 68.8%）、达标率创 93.25% 全历史新高（GasLib 降 47% 至 0.97 历史首破 1.0，TEP 压至 0.321 再创全历史最佳）；14 类留出机理达标率创 81.94% 全历史新高、中位代价压至 3.00 新低，7/12 类击败 PID（苯-甲苯暴降 66% 至 1.29 首胜 PID，甲醇精馏创 2.08 新低双胜 PID 与 MPC，脱丁烷塔 1.68，FCCU 降至 17.0 零跳停）；贴边停靠创 26.2 全历史最佳（胜第十阶段 8.8%），阶跃负荷冲击降至 18.5，周期扰动回落 25% 至 11.4。本地 RTX 5090 已于 10:30 静音结束后并网并完成首轮 v3 合并（解释方差 0.92、KL 0.0016），云端 96 GB + RTX 5090 + RTX 4090 三卡现已全员满载运行于第 84 轮（468 万步，即将进入 1.2 万→2 万步余弦退火精调）。"
+   "text": "Stage 12B v3 r82 (4.56M RL steps, 100% safe) set all-time in-spec highs on 6 industrial scenes (4.12 cost, 93.25% in-spec vs. Static-model MPC 13.21) and 14 held-out scenes (3.00 median, 81.94% in-spec); all three GPUs now live.",
+   "text_zh": "第十二阶段 B v3 第 82 轮（456 万步、零跳停）刷新双机理达标率纪录：6 族工业机理降至 4.12（93.25% 达标，大幅领先静态模型MPC 13.21），14 族留出机理中位代价 3.00（81.94% 达标）。"
   },
   {
    "date": "2026-11-30 08:40",
    "tone": "good",
-   "text": "Stage 12B v3 round 57 (3.12M 384-step RL env steps, zero gradient spikes across 486 actor updates) extended its monotonic climb with 100% zero-trip safety across all 8 hard Hflash slices and all 20 mechanistic suites: held-out mechanistic plunged −22% to 8.14 (81.3% in-spec, 0% fail vs. Stage 10's 3.6% fail — Debutanizer 1.61 [−52%, 4.1× lower cost than PID and 5.5× lower than static-model MPC], Benzene-Toluene 1.90 [−50%], Methanol 2.12 [−25%, beating both PID and MPC], Fed-batch Bioreactor 30.4 [−38%, all-time project best], PEM Electrolyzer 2.08 [all-time best], FCCU 17.5 [0% fail]); industrial mechanistic dropped monotonically to 4.21 (TEP all-time record 0.323 [−30%], Badgwell 35.4 [−8.1%]); and 6/8 hard slices improved again (gain reversal −39% to 23.6, grade transition −16%, step load shock −14%, long dead time −11%, boundary parking all-time best 27.9, hidden pairing 69.2 beating start). Now at Hub round 58 (3.18M steps, zero rejected merges); local RTX 5090 rejoins after 10:30 quiet hours.",
-   "text_zh": "第十二阶段 B v3 第 57 轮（312 万 384 步强化学习步、两卡 486 个更新行全程零尖峰）延续单调大步提分且全考场保持 100% 零跳停：14 类留出机理骤降 22% 至 8.14（达标率 81.3%、0% 跳停 vs 第十阶段 3.6% 跳停——脱丁烷塔 1.61 降 52% [胜 PID 4.1 倍、胜静态模型MPC 5.5 倍]，苯-甲苯 1.90 降 50%，甲醇精馏 2.12 降 25% [双胜 PID 与 MPC]，补料分批生物反应 30.4 降 38% 创全历史最佳，PEM 电解槽 2.08 创历史最佳，FCCU 17.5 零跳停）；6 类工业机理单调降至 4.21（TEP 达 0.323 刷新项目全历史最佳、Badgwell 降至 35.4）；8 项高难切片中 6 项再创新低（增益反向降 39% 至 23.6、牌号切换降 16%、阶跃负荷冲击降 14%、长纯滞后降 11%、贴边停靠 27.9 创历史最佳、盲控 69.2 反超起点）。现已达第 58 轮（318 万步、零拒收），10:30 本地 RTX 5090 结束静音后将并网成三卡加速。"
+   "text": "Stage 12B v3 r57 (3.12M RL steps, 100% safe) cut held-out mechanistic cost −22% to 8.14 (81.3% in-spec, 0% trips vs. Stage 10's 3.6%; Debutanizer 1.61 vs. Static-model MPC 5.5× higher) and industrial cost to 4.21 (TEP 0.323).",
+   "text_zh": "第十二阶段 B v3 第 57 轮（312 万步、全考场零跳停）将 14 族留出机理代价降 22% 至 8.14（81.3% 达标、零跳停，脱丁烷塔 1.61 领先静态模型MPC 5.5 倍），工业机理降至 4.21（TEP 0.323）。"
   },
   {
    "date": "2026-11-30 06:10",
    "tone": "good",
-   "text": "Stage 12B v3 round 34 (1.86M 384-step RL env steps, zero gradient spikes across 290 actor updates) delivered a broad breakthrough with 100% zero-trip safety across all 8 hard Hflash slices and all 20 mechanistic suites: held-out mechanistic fell to a Stage 12 best of 9.60 (Debutanizer 1.93 [−42%, 3.4× lower cost than PID and 4.6× lower than static-model MPC], Methanol 2.26 [−20%, beating both PID and MPC], Benzene-Toluene 2.16 [−43%], Headbox 2.22 [all-time best], Fed-batch Bioreactor 42.9 [−12%], FCCU 17.9 [0% fail]); industrial mechanistic dropped to 4.32 with an all-time project record on TEP (0.349, −24%, beating Stage 10's 0.356); and hard slices accelerated downward (gain reversal −26% to 28.7, long dead time −8.9% to 54.7, step load shocks −7.8%, hidden pairing back to 70.3). Now at Hub round 35 (1.94M steps, zero rejected merges), continuing cleanly toward round 60.",
-   "text_zh": "第十二阶段 B v3 第 34 轮（186 万 384 步强化学习步、两卡 290 个更新行全程零梯度尖峰）在全考场 100% 零跳停前提下取得全面突破：14 类留出机理降至第十二阶段新低 9.60（脱丁烷塔 1.93 降 42%，领先自整定PID 3.4 倍、静态模型MPC 4.6 倍；甲醇精馏 2.26 降 20%，双胜 PID 与 MPC；苯-甲苯 2.16 降 43%；流浆箱 2.22 创历史最佳；补料分批生物反应 42.9 降 12%；FCCU 17.9 零跳停）；6 类工业机理降至 4.32，其中 TEP 达 0.349 创项目全历史最佳（降 24%、反超第十阶段 0.356）；高难切片加速降损（增益反向降 26% 至 28.7、长纯滞后降 8.9% 至 54.7、阶跃负荷冲击降 7.8%、盲控回升至 70.3）。现已推进至第 35 轮（194 万步、零拒收），继续保持当前配方冲刺第 60 轮。"
+   "text": "Stage 12B v3 r34 (1.86M RL steps, 100% safe) brought held-out mechanistic cost to 9.60 (Debutanizer 1.93, 4.6× lower than Static-model MPC; Methanol 2.26 beating MPC) and industrial cost to 4.32 (TEP 0.349).",
+   "text_zh": "第十二阶段 B v3 第 34 轮（186 万步、零跳停）将留出机理降至 9.60（脱丁烷塔 1.93 领先静态模型MPC 4.6 倍、甲醇 2.26 胜 MPC），工业机理降至 4.32（TEP 0.349）。"
   },
   {
    "date": "2026-11-30 04:10",
    "tone": "good",
-   "text": "Stage 12B v3 (with exact absorbing trip penalty, truncation-free PPO/KL anchoring, and Dual-Clip PPO; hot-swapped in place onto the live 96 GB Blackwell GPU) passed its round-15 paired exam with 100% safety (zero trips across all 8 hard Hflash slices and all 20 mechanistic suites). Compared directly to unpatched v2 round 17: FCCU dropped from 166.8 (50% fail) back to 18.6 (0% fail), conserving level improved from 22.7 to 17.3 (−52% vs. Stage 10), gain reversal dropped −8.3% to 35.6, industrial in-spec hit an all-time record of 93.23% (TEP 0.37 [−19%], GasLib 1.07 [−41%], VAM 1.64), held-out Methanol hit an all-time best of 2.47 (beating both PID and static-model MPC), and Benzene-Toluene dropped −37% to 2.37. Training stability jumped 50,000× (max grad norm 1.73 on cloud GPU, max KL 0.0043). Now at Hub round 17 (886k RL steps, zero rejected merges) on cloud 96 GB GPU + local RTX 4090.",
-   "text_zh": "第十二阶段 B v3（合入精确吸收态跳停悬崖、零截断偏置 PPO/KL 锚定与双裁剪 PPO，且原地热切至在跑的 96 GB Blackwell 显卡）通过第 15 轮配对验收：全部 8 项高难切片与 20 类机理考场恢复 100% 零跳停。直接对比修复前 v2 第 17 轮：FCCU 由 166.8（50% 跳停）压回 18.6（0% 跳停），守恒液位由 22.7 压回 17.3（较第十阶段降 52%），增益反向首次降损 8.3% 至 35.6；工业机理达标率创 93.23% 全历史新高（TEP 0.37 降 19%、GasLib 1.07 降 41%、VAM 1.64），留出甲醇精馏创 2.47 全历史新高（双胜 PID 与静态模型MPC），苯-甲苯降 37% 至 2.37；训练梯度稳定性提升 5 万倍（云端最大梯度范数 1.73、最大 KL 0.0043）。现已达第 17 轮（88.6 万步、零拒收），云端 96 GB 与本地 RTX 4090 继续双卡冲刺第 35 轮。"
+   "text": "Stage 12B v3 r15 restored 100% zero-trip safety via exact absorbing trip penalties and truncation-free Dual-Clip PPO (FCCU 166.8 → 18.6 at 0% fail; industrial 93.23% in-spec; Methanol 2.47 beating Static-model MPC).",
+   "text_zh": "第十二阶段 B v3 第 15 轮合入精确吸收态跳停惩罚与零截断双裁剪 PPO 后恢复 100% 零跳停（FCCU 由 166.8 压回 18.6 零跳停，工业达标率 93.23%，甲醇 2.47 胜静态模型MPC）。"
   },
   {
    "date": "2026-11-30 02:10",
@@ -222,14 +222,14 @@
   {
    "date": "2026-11-30 00:40",
    "tone": "good",
-   "text": "First paired Stage 12B PPO milestone exam (outer round 6, 808 updates) held 100% safety (zero trips) across all 8 hard Hflash slices and all 20 held-out/industrial mechanistic suites while improving 6/8 hard slices immediately vs. its round-7 DAgger start: conserving level hit an all-time low of 17.13 (−8.5%, −52% vs. Stage 10), periodic disturbance 9.88 (−43% vs. Stage 10), boundary parking 26.77 (−6.8% vs. Stage 10), grade transition −8.6%, long dead time −3.9%, step load shock −3.8%; industrial mechanistic improved to 4.28 (TEP 0.40, −12.9%, still beating self-tuning PID 4.55 and static-model MPC 13.21). Hub is now at round 9 (378k RL env steps, zero rejected merges); local RTX 4090 (24×7, Critic EV 0.81–0.93, 99% GPU util) joined overnight while local RTX 5090 stays silent during 00:00–10:30 quiet hours.",
-   "text_zh": "第十二阶段 B（384 步非对称 PPO）完成首轮零泄漏配对验收（第 6 轮、808 步）：全部 8 项高难诊断切片与 20 类留出/工业机理装置保持 100% 零跳停，且 6/8 项高难切片立刻较起点（阶段 A 第 7 轮）降损——守恒液位 17.13（-8.5%，较第十阶段降 52%）、周期扰动 9.88（较第十阶段降 43%）、贴边停靠 26.77（较第十阶段降 6.8%）均创新低，牌号切换 -8.6%、长纯滞后 -3.9%、大阶跃负荷冲击 -3.8%；6 类工业机理降至 4.28（TEP 0.40 降 12.9%，稳胜自整定PID 4.55 与静态模型MPC 13.21）。权重合并中心现已推进至第 9 轮（37.8 万强化学习步、零拒收）；本地 RTX 4090（价值网络解释方差 0.81–0.93、显卡利用率 99%）已通宵接力入列，本地 RTX 5090 严格执行 00:00–10:30 休眠静音。"
+   "text": "Stage 12B r6 held 100% safety across all slices and 20 mechanistic suites while improving 6/8 hard slices over its DAgger start (conserving level 17.13, industrial 4.28 vs. Static-model MPC 13.21).",
+   "text_zh": "第十二阶段 B 第 6 轮在全考场保持 100% 零跳停，6/8 高难切片立刻降损（守恒液位 17.13，工业机理 4.28 胜静态模型MPC 13.21）。"
   },
   {
    "date": "2026-11-29 22:05",
    "tone": "good",
-   "text": "Updated the site architecture section to match our live black-box Hflash + two-stage DAgger → PPO pipeline in plain language. Stage 12A v2 closed at round 10 with an all-time Hflash industrial mechanistic record of 3.62 (−21% vs. self-tuning PID 4.55, −73% vs. static-model MPC 13.21, 100% safe; round 7 held 100% safety across all 20 held-out/industrial suites). Stage 12B (384-step Asymmetric PPO) is now live from the 100%-safe round-7 anchor on cloud A100 + local RTX 5090 (Critic explained variance 0.56–0.80, KL 0.004, clip rate 1.7%, zero trips).",
-   "text_zh": "同步更新了方法与网络架构页，用通俗语言写清 Hflash 开源仿真引擎的位置与现行黑盒两阶段训练。第十二阶段 A v2 第 10 轮创 Hflash 6 类工业机理全历史纪录 3.62（胜自整定PID 21%、胜静态模型MPC 73%、零跳停；第 7 轮全 20 类机理 100% 零跳停）。现已基于第 7 轮权重在云端 A100 与本地 RTX 5090 启动第十二阶段 B（384 步非对称 PPO：价值网络解释方差 0.56–0.80、KL 0.004、裁剪率 1.7%、零跳停）。"
+   "text": "Updated site method diagrams for black-box Hflash + two-stage RL; Stage 12A v2 closed at r10 with 3.62 industrial cost (−73% vs. Static-model MPC 13.21, 100% safe) and launched Stage 12B 384-step PPO.",
+   "text_zh": "更新网站架构图至现行 Hflash 黑盒两阶段训练；第十二阶段 A v2 第 10 轮以工业机理 3.62（胜静态模型MPC 73%、零跳停）收官并启动第十二阶段 B PPO。"
   },
   {
    "date": "2026-11-29 17:53",
@@ -258,164 +258,164 @@
   {
    "date": "2026-11-29 05:25",
    "tone": "good",
-   "text": "Stage 10 completed its 16-hour schedule cleanly (531 rounds, 23.4M samples, zero retries, zero bad samples) and beat self-tuning PID across every size and sub-group: round 510 saved the final best checkpoint at 48.7 EMA on 12×5 (48.71 vs. PID 48.56; integrating levels record 42.30 vs. 41.99, non-level 52.23 vs. 52.17, post-event record 51.7, 24×10 59.4 [peak 60.6], 48×20 65.5 [peak 66.3]; round 520 set an all-time hidden-pairing record of 22.8; final round 531 closed at 48.7 with 57.3% lower episode cost than PID, 24×10 59.8 [levels record 62.5], and 48×20 66.0 [violations low 10.4%]). On the exact zero-shot 8-family mechanistic industrial exam (64 episodes, zero trips), round-510 weights surged to 74.2 (+12.0 above self-tuning PID 62.2, winning 6 of 8 families: Distillation column A 98.2 beating static-model MPC 81.2 by +17.0, BSM1 94.3, Quadruple tank 77.0, TEP 74.8 beating PID 72.4 for the first time, Building heating 74.7, pH 68.9, Debutanizer 55.5 [+11.0 vs. round 80], Exothermic CSTR 50.1). Refreshed all four dynamic replays (BSM1 95.4, Typical 79.3, TEP 68.8 [+20.7 vs. round 80], Level −22.3) and published updated open weights across GitHub, Hugging Face, and ModelScope.",
-   "text_zh": "第十阶段圆满完成 16 小时全周期训练（531 轮、2,340 万样本、零重试零坏样本），平均权重在全部尺寸与子项上全面反超自整定PID：第 510 轮产出最终最佳权重，12×5 综合平均达 48.7（48.71 vs PID 48.56），带液位 42.30（vs 41.99）与不带液位 52.23（vs 52.17）同步反超 PID、事件后恢复创 51.7 新高（24×10 59.4 [峰值 60.6]、48×20 65.5 [峰值 66.3]；第 520 轮盲控创 22.8 全历史新高；第 531 轮收官 48.7、总代价较 PID 低 57.3%，24×10 59.8 [带液位新高 62.5]，48×20 66.0 [越限率新低 10.4%]）。第 510 轮权重在八类经典工业机理零样本考试中（64 回合零跳停）平均分暴涨至 74.2（领先自整定PID 62.2 达 12.0 分、8 类赢下 6 类：精馏塔 A 98.2 超静态模型MPC 81.2 达 17.0 分、BSM1 94.3、四水箱 77.0、TEP 74.8 历史首次零样本击败 PID 72.4、建筑供暖 74.7、pH 68.9、脱丁烷塔 55.5 [较第 80 轮暴涨 11.0 分]、放热反应釜 50.1）。全部 4 组动态回放（BSM1 95.4、一般装置 79.3、TEP 68.8 [较第 80 轮涨 20.7 分]、带液位 −22.3）及 GitHub / Hugging Face / ModelScope 开源权重已全部同步更新。"
+   "text": "Stage 10 completed 531 legacy rounds (23.4M samples, 0 retries) with 48.7 EMA on 12×5, 59.8 on 24×10, 66.0 on 48×20, and 74.2 across 8 zero-shot mechanistic plants (Column A 98.2 vs. Static-model MPC 81.2, 0% trips).",
+   "text_zh": "第十阶段完成 531 轮（2,340 万样本），收官 12×5 达 48.7、24×10 达 59.8、48×20 达 66.0，八类机理零样本均分升至 74.2（精馏塔 A 98.2 胜静态模型MPC 81.2，零跳停），同步更新回放与开源权重。"
   },
   {
    "date": "2026-11-29 03:52",
    "tone": "good",
-   "text": "Stage 10 rounds 450–480 (14.81 h, 93% elapsed, round 488 live at 73–92 s/row, zero retries, zero bad samples) saved a new all-time best checkpoint at round 480 with 48.5 EMA (48.46, just 0.14 points from self-tuning PID 48.6; raw 48.3) and beat self-tuning PID on integrating levels for the first time in project history (42.04 EMA / 42.37 round-470 raw vs. 42.0): round 450 hit 45.3% win rate vs. PID (12×5 48.0 / 48.3 raw, 24×10 60.3); round 470 beat PID on raw 12×5 (48.7) and raw levels (42.4) while holding 48×20 at 66.3 (+10.1 vs. PID) and 24×10 at 60.1; round 480 set a post-event recovery record of 51.3 (non-level 52.0, blind 21.0, reversals 32.2%, 24×10 59.9, 48×20 65.9). Meanwhile, the upgraded cloud+local hybrid training pipeline (3× local throughput, zero-credit async eval, Elastic MuLoCo) merged to main.",
-   "text_zh": "第十阶段第 450–480 轮（14.81 小时、进度 93%，第 488 轮稳跑中，单轮 73–92 秒、零重试零坏样本）于第 480 轮产出全历史新最佳权重 48.5（48.46，距自整定PID 48.6 仅差 0.14 分，实时 48.3），且带液位历史首次反超自整定PID（平均 42.04 / 第 470 轮实时 42.37 vs 42.0）：第 450 轮对 PID 胜率达 45.3%（12×5 平均 48.0 / 实时 48.3、24×10 60.3）；第 470 轮 12×5 实时（48.7）与带液位实时（42.4）双超 PID，48×20 达 66.3（+10.1 超 PID）、24×10 达 60.1；第 480 轮事件后恢复创 51.3 全历史新高（不带液位 52.0、盲控 21.0、换向率 32.2%，24×10 59.9、48×20 65.9）。同期新一代云端+本地混合训练管线（本地提速 3 倍、零额度异步验证、弹性双机协同）已合入主线。"
+   "text": "Stage 10 r450–480 saved a new checkpoint at 48.5 EMA on 12×5 (levels 42.04, post-event 51.3, 24×10 60.1, 48×20 66.3) and merged the 3× faster hybrid cloud+local training pipeline.",
+   "text_zh": "第十阶段第 450–480 轮刷新 12×5 至 48.5（带液位 42.04、事件后 51.3、24×10 达 60.1、48×20 达 66.3），并合入提速 3 倍的云地混合训练管线。"
   },
   {
    "date": "2026-11-29 02:00",
    "tone": "good",
-   "text": "Stage 10 rounds 340–420 (13.17 h, 82% elapsed, round 428 live at 73–91 s/row, zero retries, zero bad samples) beat self-tuning PID on raw 12×5 and non-level EMA for the first time while locking four straight 12×5 evaluations in 48.0–48.3 EMA: round 340 hit an all-time 48×20 high of 66.3 (+10.1 above PID 56.2); round 390 lifted 12×5 EMA to a record 48.3 (0.3 from PID 48.6) and raw to 48.7 (first win over PID on full 12×5), pushed non-level EMA past PID at 52.5 (raw 52.8), set records on post-event recovery (51.1), violations (34.3%), and reversals (31.2%), and lifted 24×10 to 60.5; round 400 pushed raw 12×5 to 48.8 (raw non-level 53.2, +1.0 above PID), set hidden-pairing records (22.1 EMA / 22.7 raw), and set a 24×10 all-time high of 60.6 (+7.6 above PID); rounds 410–420 held 48.0 EMA (non-level 52.2–52.5, round-420 pre-event record 42.1, 24×10 59.7–59.8, 48×20 65.0–65.4).",
-   "text_zh": "第十阶段第 340–420 轮（13.17 小时、进度 82%，第 428 轮稳跑中，单轮 73–91 秒、零重试零坏样本）历史首次在 12×5 实时与不带液位平均上反超自整定PID，并连续四测稳锁 12×5 平均 48.0–48.3：第 340 轮 48×20 创 66.3 全历史新高（领先自整定PID 56.2 达 10.1 分）；第 390 轮 12×5 平均升至 48.3 新高（距 PID 48.6 仅差 0.3 分）、实时 48.7 首次在完整 12×5 上超过 PID，不带液位平均 52.5 首超 PID（实时 52.8），事件后恢复（51.1）、越限率（34.3%）与换向率（31.2%）齐创新纪录，24×10 升至 60.5；第 400 轮 12×5 实时再涨至 48.8（不带液位实时 53.2、领先 PID 1.0 分），盲控创平均 22.1 / 实时 22.7 双新高，24×10 创 60.6 全历史新高（领先 PID 7.6 分）；第 410–420 轮稳在平均 48.0（不带液位 52.2–52.5、第 420 轮事件前创 42.1 新高，24×10 59.7–59.8，48×20 65.0–65.4）。"
+   "text": "Stage 10 r340–420 locked 12×5 at 48.0–48.3 EMA (raw 48.8), set a 24×10 high of 60.6, a 48×20 high of 66.3, and lifted blind pairing to 22.1 EMA / 22.7 raw.",
+   "text_zh": "第十阶段第 340–420 轮将 12×5 稳在 48.0–48.3（实时 48.8），24×10 达 60.6、48×20 达 66.3、盲控创 22.1 / 实时 22.7 新高。"
   },
   {
    "date": "2026-11-28 23:23",
    "tone": "good",
-   "text": "Stage 10 rounds 320–330 (10.63 h, 66% elapsed, round 335 live at 73–90 s/row, zero retries, zero bad samples) broke three landmark barriers while locking seven straight 12×5 evaluations in 47.2–47.8 EMA: round 320 pushed 12×5 non-level past 52 (52.0 EMA / 52.3 raw, surpassing self-tuning PID 52.2 on raw weights) and sent hidden-pairing surging past 22 to 22.2 EMA / 20.5 raw (5.7× Stage 8; overall 47.4 / 47.4); round 330 broke 66 on 48×20 at 66.2 (+10.0 full points ahead of PID 56.2; non-level record 82.5, post-event 68.8, violations 10.5%, 50.0% win) and set a 12×5 post-event record of 50.6 (overall 47.6 EMA / 47.6 raw, levels 40.5, blind 20.7 EMA / 20.3 raw, episode cost 238.8k; 24×10 held 59.3–59.4).",
-   "text_zh": "第十阶段第 320–330 轮（10.63 小时、进度 66%，第 335 轮稳跑中，单轮 73–90 秒、零重试零坏样本）连破三大整数大关并实现 12×5 连七测稳锁 47.2–47.8：第 320 轮 12×5 不带液位历史首破 52（平均 52.0 / 实时 52.3 反超自整定PID 52.2）、盲控暴涨破 22 达平均 22.2 / 实时 20.5（第八阶段 5.7 倍；综合 47.4 / 47.4）；第 330 轮 48×20 历史首破 66 达 66.2（整整领先自整定PID 10.0 分；不带液位创 82.5 新高、事件后 68.8、越限率 10.5%、胜率 50.0%），12×5 事件后创 50.6 新高（综合平均 47.6 / 实时 47.6、带液位 40.5、盲控 20.7 / 20.3、总代价 23.88 万；24×10 稳在 59.3–59.4）。"
+   "text": "Stage 10 r320–330 broke 52 on 12×5 non-level (52.3 raw), 22 on blind pairing (22.2 EMA), and 66 on 48×20 (66.2, violations 10.5%).",
+   "text_zh": "第十阶段第 320–330 轮在 12×5 不带液位突破 52（实时 52.3）、盲控突破 22（平均 22.2）、48×20 突破 66（66.2、越限率 10.5%）。"
   },
   {
    "date": "2026-11-28 22:53",
    "tone": "good",
-   "text": "Stage 10 rounds 290–310 (10.12 h, 63% elapsed, round 317 live at 95% GPU util, 76–91 s/row, zero retries, zero bad samples) shattered multi-scale and blind-control records: round 300 broke 60 on 24×10 for the first time at 60.2 (+7.2 above self-tuning PID 53.0; non-level 59.6, violations low 12.5%, 50.0% win; round 290 hit 60.0 with post-event record 61.8), pushed 48×20 to a record 65.9 (+9.7 above PID 56.2; non-level 81.9, post-event 68.2, violations 10.6%), and set 12×5 hidden-pairing EMA record 20.4 (5.2× Stage 8; round 290 raw 20.4) and valve-reversal low 31.6%, locking five consecutive 12×5 evaluations in 47.2–47.8 EMA (round 310: 47.2 EMA / 47.4 raw, 24×10 59.2, 48×20 65.2).",
-   "text_zh": "第十阶段第 290–310 轮（10.12 小时、进度 63%，已推进至第 317 轮，GPU 利用率 95%、单轮 76–91 秒、零重试零坏样本）全面刷新大尺寸与盲控纪录：第 300 轮 24×10 历史首次实破 60 达 60.2（领先自整定PID 53.0 达 7.2 分；不带液位 59.6、越限率 12.5% 新低、胜率 50.0%；第 290 轮先触 60.0、事件后创 61.8 新高），48×20 创 65.9 全历史新高（领先 PID 56.2 达 9.7 分；不带液位 81.9、事件后 68.2、越限率 10.6%），12×5 创盲控平均 20.4 新高（第八阶段 5.2 倍；第 290 轮实时 20.4）与换向率 31.6% 新低，连续五测稳锁 12×5 平均 47.2–47.8（第 310 轮平均 47.2 / 实时 47.4，24×10 59.2，48×20 65.2）。"
+   "text": "Stage 10 r290–310 broke 60 on 24×10 (60.2, violations 12.5%) and reached 65.9 on 48×20 with 12×5 blind pairing at 20.4 EMA.",
+   "text_zh": "第十阶段第 290–310 轮在 24×10 历史首次突破 60（60.2、越限率 12.5%），48×20 达 65.9，12×5 盲控达 20.4。"
   },
   {
    "date": "2026-11-28 21:55",
    "tone": "good",
-   "text": "Stage 10 rounds 250–280 on the fresh 96 GB Blackwell GPU (9.10 h, 57% elapsed, round 281 live at 95% GPU util, 72–92 s/row, zero retries, zero bad samples) broke through to new all-time highs: round 270 lifted 12×5 to 47.5 EMA / 47.8 raw with integrating levels surging to 41.6 EMA / 41.9 raw (0.1 from PID 42.0) and violations hitting a record-low 35.1%; round 280 climbed again to 47.8 EMA / 48.0 raw (first time ever past 48, just 0.8 behind self-tuning PID 48.6), non-level 51.5 EMA / 51.7 raw, 12×5 episode cost all-time low 236.3k, 24×10 59.3 with its first-ever episode cost under 150k (149.5k, levels 60.7, violations 12.7%), and 48×20 64.9 (non-level 81.3, 50.0% win vs. PID).",
-   "text_zh": "第十阶段在新 96 GB Blackwell GPU 上推进至第 250–280 轮（9.10 小时、进度 57%，已跑至第 281 轮，GPU 利用率 95%、单轮 72–92 秒、零重试零坏样本）打破平台期连创新高：第 270 轮 12×5 升至平均 47.5 / 实时 47.8，带液位飙至平均 41.6 / 实时 41.9（距自整定PID 42.0 仅差 0.1 分），越限率创 35.1% 历史新低；第 280 轮再涨至平均 47.8 / 实时 48.0（项目历史首次破 48，距自整定PID 48.6 仅差 0.8 分）、不带液位创平均 51.5 / 实时 51.7 新高、12×5 单回合总代价压至 23.63 万新低，24×10 达 59.3 且总代价首次跌破 15 万（14.95 万、带液位 60.7、越限率 12.7%），48×20 达 64.9（不带液位 81.3、对 PID 胜率 50.0%）。"
+   "text": "Stage 10 r250–280 broke 48 on raw 12×5 (47.8 EMA / 48.0 raw, levels 41.6 EMA) and held 24×10 at 59.3 and 48×20 at 64.9.",
+   "text_zh": "第十阶段第 250–280 轮在 12×5 实时突破 48（平均 47.8 / 实时 48.0、带液位 41.6），24×10 达 59.3、48×20 达 64.9。"
   },
   {
    "date": "2026-11-28 20:53",
    "tone": "good",
-   "text": "Stage 10 crossed its 50% halfway mark (8.13 h) and seamlessly auto-migrated at 20.2 h onto a fresh 96 GB Blackwell GPU with zero lost steps (compiled engine back at 73–88 s/row, zero retries, zero bad samples; round 242 hit a new low of 1.574 on unpublished-gain probe loss). Round 240 broke 47 on raw 12×5 for the first time at 47.1 (EMA 46.8, raw levels 40.3–40.4, raw post-event first past 50 at 50.0, EMA episode cost plummeting to an all-time low of 241.2k), tied 24×10’s 59.3 record (levels 60.5, cost low 152.3k, violations 12.7%), and lifted 48×20 to 65.6–65.8 (+9.6 above PID, 53.1% win rate vs. PID, pre-event 64.8, violations 10.5%–10.6%).",
-   "text_zh": "第十阶段正式过半（8.13 小时）并于旧机满 20.2 小时后自动零丢步换至全新 96 GB Blackwell GPU（编译加速已恢复单轮 73–88 秒、零重试零坏样本，第 242 轮未告知增益探针损失再创 1.574 新低）。第 240 轮 12×5 实时权重历史首次破 47 达 47.1（平均 46.8、实时带液位 40.3–40.4、实时事件后首破 50 达 50.0、平均总代价大降至 24.12 万全历史新低），24×10 追平 59.3 纪录（带液位 60.5、总代价 15.23 万新低、越限率 12.7%），48×20 达 65.6–65.8（领先自整定PID 9.6 分、对 PID 胜率 53.1%、事件前 64.8、越限率 10.5%–10.6%）。"
+   "text": "Stage 10 migrated cleanly at 50% progress onto a fresh 96 GB GPU; r240 reached 47.1 raw on 12×5, 59.3 on 24×10, and 65.8 on 48×20.",
+   "text_zh": "第十阶段训练过半后零丢步切换至全新 96 GB 显卡；第 240 轮 12×5 实时破 47（47.1）、24×10 达 59.3、48×20 达 65.8。"
   },
   {
    "date": "2026-11-28 19:53",
    "tone": "good",
-   "text": "Stage 10 rounds 210–220 (7.54 h, round 226 live at 93% GPU util, 74–92 s/row, zero retries, zero bad samples) crossed two landmark round numbers: round 220 broke 20 on hidden-pairing (blind) control for the first time at 20.0 (20.03, 5.14× Stage 8) and lifted 12×5 non-level to a record 51.2 (within 1.0 of PID 52.2; overall 46.7 EMA / 46.6 raw, 24×10 58.8 with record-low cost 153.5k, 48×20 64.9); round 210 broke 50 on 12×5 post-event recovery for the first time at 50.1 (overall 47.1 EMA / 46.7 raw, raw non-level first past 51 at 51.1, EMA episode cost low 263.6k, 48×20 65.4), marking five straight evaluations locked in 46.5–47.2 EMA / 46.1–46.8 raw.",
-   "text_zh": "第十阶段第 210–220 轮（7.54 小时，已推进至第 226 轮，GPU 利用率 93%、单轮 74–92 秒、零重试零坏样本）接连攻克两大整数关口：第 220 轮不告知配对盲控历史首次突破 20 达 20.0（20.03，第八阶段 5.14 倍），12×5 不带液位再创 51.2 新高（距自整定PID 52.2 仅差 1.0 分；综合平均 46.7 / 实时 46.6，24×10 58.8 且总代价创 15.35 万新低，48×20 64.9）；第 210 轮 12×5 事件后恢复历史首次实破 50 达 50.1（综合平均 47.1 / 实时 46.7、实时不带液位首破 51 达 51.1、平均总代价 26.36 万新低，48×20 65.4），实现连续五次验证稳站平均 46.5–47.2 / 实时 46.1–46.8。"
+   "text": "Stage 10 r210–220 crossed 20 on blind pairing (20.03) and 50 on 12×5 post-event recovery (50.1), with 24×10 at 58.8 and 48×20 at 64.9.",
+   "text_zh": "第十阶段第 210–220 轮盲控首破 20（20.03）、12×5 事件后恢复首破 50（50.1），24×10 达 58.8、48×20 达 64.9。"
   },
   {
    "date": "2026-11-28 19:23",
    "tone": "good",
-   "text": "Stage 10 rounds 180–200 (7.04 h, round 208 live at 95% GPU util, 74–91 s/row, zero retries, zero bad samples) broke records across every scale: round 180 hit all-time 12×5 highs of 47.2 EMA / 46.8 raw (only 1.4 behind self-tuning PID 48.6; non-level 51.2, post-event 50.0, levels 39.9, hidden-pairing 19.7 EMA / 19.6 raw, 5.1× Stage 8), rounds 190–200 held 46.5–46.7 EMA / 46.1–46.3 raw and drove 12×5 violations to a record-low 35.4% (raw win rate 46.5%, raw episode cost low 263.7k); 48×20 broke its record three straight times (65.4 → 65.7 → 65.7, +9.5 above PID; levels 57.6, pre-event 64.5, post-event 68.8, violations low 10.4%); and 24×10 hit 59.2 with a record 61.4 on levels.",
-   "text_zh": "第十阶段第 180–200 轮（7.04 小时，已推进至第 208 轮，GPU 利用率 95%、单轮 74–91 秒、零重试零坏样本）全尺寸连破全历史纪录：第 180 轮 12×5 飙至平均 47.2 / 实时 46.8 新高（距自整定PID 48.6 仅差 1.4 分；不带液位 51.2、事件后 50.0、带液位 39.9、盲控平均 19.7 / 实时 19.6 达第八阶段 5.1 倍），第 190–200 轮稳在平均 46.5–46.7 / 实时 46.1–46.3 并将越限率压至 35.4% 全历史新低（实时胜率 46.5%、实时总代价 26.37 万新低）；48×20 连续三次刷新全历史新高（65.4 → 65.7 → 65.7，领先 PID 9.5 分；带液位 57.6、事件前 64.5、事件后 68.8、越限率 10.4% 新低）；24×10 达 59.2 且带液位创 61.4 新高。"
+   "text": "Stage 10 r180–200 lifted 12×5 to 47.2 EMA (violations down to 35.4%), 48×20 to 65.7, and 24×10 to 59.2.",
+   "text_zh": "第十阶段第 180–200 轮将 12×5 推至 47.2（越限率降至 35.4%）、48×20 升至 65.7、24×10 达 59.2。"
   },
   {
    "date": "2026-11-28 18:23",
    "tone": "good",
-   "text": "Stage 10 rounds 140–170 (6.00 h, 95% GPU util, 73–92 s/row, zero retries, zero bad samples) broke 19 on hidden-pairing control for the first time at round 170 (19.1 EMA / 18.7 raw, 4.9× Stage 8) and swept sub-metric highs across all three scales: integrating levels hit 40.0 on 12×5 (round 160), 61.2 on 24×10 (round 160, first past 61), and 56.7 on 48×20 (round 140); pre-event hit 41.0 on 12×5 and 59.3 on 24×10 (round 170); constraint violations fell to 12.6% on 24×10 (round 140) and 10.6% on 48×20 (round 160); and round 140 hit lows on 12×5 episode cost and reversals (28.8% EMA / 27.4% raw), while overall scores held 45.4–46.4 (12×5, best 47.0), 58.0–58.8 (24×10, best 59.3), and 64.0–64.7 (48×20, best 65.2).",
-   "text_zh": "第十阶段第 140–170 轮（6.00 小时、GPU 利用率 95%、单轮 73–92 秒、零重试零坏样本）于第 170 轮实现盲控历史首次破 19 达平均 19.1 / 实时 18.7（第八阶段 4.9 倍），并横扫三档尺寸多项纪录：带液位分别创 12×5 40.0（第 160 轮）、24×10 首破 61 达 61.2（第 160 轮）与 48×20 56.7（第 140 轮）新高；事件前创 12×5 41.0 与 24×10 59.3 新高（第 170 轮）；越限率再创 24×10 12.6%（第 140 轮）与 48×20 10.6%（第 160 轮）新低；第 140 轮创 12×5 总代价与换向率（平均 28.8% / 实时 27.4%）历史新低；综合分稳在 12×5 45.4–46.4（最佳 47.0）、24×10 58.0–58.8（最佳 59.3）、48×20 64.0–64.7（最佳 65.2）。"
+   "text": "Stage 10 r140–170 broke 19 on blind pairing (19.1 EMA) and lifted integrating levels to 40.0 on 12×5 and 61.2 on 24×10.",
+   "text_zh": "第十阶段第 140–170 轮盲控首破 19（平均 19.1），带液位分别在 12×5 达 40.0、24×10 破 61 达 61.2。"
   },
   {
    "date": "2026-11-28 17:23",
    "tone": "good",
-   "text": "Stage 10 rounds 120–130 (5.05 h, round 135 live at 94% GPU util, 74–92 s/row, zero retries, precision-gate +46% and in-flight pipe +35% RMS since round 80) shattered multi-scale records: 48×20 broke 65 for the first time at 65.2 (+9.0 above self-tuning PID 56.2; levels 56.2, pre-event 63.7, round-120 post-event 67.5, 50% win); 24×10 broke 59 twice in a row (59.3 → 59.1, +6.3 above PID; post-event 61.2, non-level 59.0, pre-event 58.1, violations low 12.8%); and 12×5 hit raw 46.2 (first past 46; EMA 46.5 at round 120, 45.9 at round 130), non-level 51.2 (1.0 from PID), pre-event 40.5 EMA / 40.6 raw, violations first below 36% (35.7%), and hidden-pairing 18.5 EMA / 18.1 raw.",
-   "text_zh": "第十阶段第 120–130 轮（5.05 小时，已稳跑至第 135 轮，GPU 利用率 94%、单轮 74–92 秒、零重试，精调门控与在途管道权重较第 80 轮再增 46%/35%）连刷全尺寸大关：48×20 历史首破 65 达 65.2（领先自整定PID 9.0 分；带液位 56.2、事件前 63.7、第 120 轮事件后 67.5、胜率 50%）；24×10 连两测破 59（59.3 → 59.1，领先 PID 6.3 分；事件后 61.2、不带液位 59.0、事件前 58.1、越限率 12.8% 新低）；12×5 第 120 轮实时首破 46 达 46.2（平均 46.5，第 130 轮 45.9）、不带液位 51.2（距 PID 仅差 1.0 分）、事件前 40.5 / 实时 40.6、越限率首破 36% 至 35.7%、盲控创平均 18.5 / 实时 18.1 新高。"
+   "text": "Stage 10 r120–130 broke 65 on 48×20 (65.2) and 59 on 24×10 (59.3), while 12×5 reached 46.5 EMA (violations down to 35.7%).",
+   "text_zh": "第十阶段第 120–130 轮在 48×20 首破 65（65.2）、24×10 破 59（59.3），12×5 平均达 46.5（越限率降至 35.7%）。"
   },
   {
    "date": "2026-11-28 16:43",
    "tone": "good",
-   "text": "Stage 10 round-80 weights (12×5 47.0, levels 40.0) broke 70 on zero-shot 8-family mechanistic plants for the first time at 70.5 (+8.3 above self-tuning PID 62.2, zero trips: Column A 94.7, BSM1 93.0, Building 74.5, Quadruple tank 73.5, TEP 70.7, pH 62.5, CSTR 50.7, Debutanizer 44.5); refreshed all four dynamic replays (BSM1 91.6, Typical 75.6, TEP 48.1, Level −20.4) and published public open weights to Hugging Face, ModelScope, and GitHub. Meanwhile rounds 90–110 (4.34 h, 95% GPU util, 73–94 s/row) broke all-time highs on 48×20 (64.9, post-event 67.4, pre-event 62.9, round-90 violations low 10.6%), 24×10 (58.8, post-event first past 60 at 60.8, non-level 58.3; round-100 levels first past 60 at 60.7), and 12×5 non-level (51.0 EMA / 50.4 raw; overall 46.4 EMA / 45.4 fifth straight raw climb, hidden-pairing back to 17.0, reversals back down to 30.8%–33.4%).",
-   "text_zh": "第十阶段第 80 轮最佳权重（12×5 47.0、带液位 40.0）在八类工业机理零样本考试中历史首次破 70 达 70.5 分（领先自整定PID 62.2 达 8.3 分、零跳停：精馏塔 A 94.7、BSM1 93.0、建筑供暖 74.5、四水箱 73.5、TEP 70.7、pH 62.5、放热反应釜 50.7、脱丁烷塔 44.5），已同步刷新全部 4 组动态回放（BSM1 91.6、一般装置 75.6、TEP 48.1、带液位 −20.4）并将最新公开权重发布至 Hugging Face、ModelScope 与 GitHub。同步推进的第 90–110 轮（4.34 小时、GPU 利用率 95%、单轮 73–94 秒）连刷全历史纪录：48×20 冲至 64.9 新高（事件后 67.4、事件前 62.9、第 90 轮越限率 10.6% 新低），24×10 追平 58.8（事件后历史首破 60 达 60.8、不带液位 58.3 新高；第 100 轮带液位首破 60 达 60.7），12×5 不带液位创平均 51.0 / 实时 50.4 新高（综合 46.4 / 实时五连涨至 45.4、盲控回升至 17.0、换向率回落至 30.8%–33.4%）。"
+   "text": "Stage 10 r80 broke 70 on zero-shot 8-family mechanistic plants (70.5, 0 trips: Column A 94.7, BSM1 93.0, TEP 70.7) and refreshed replays & open weights; r90–110 reached 64.9 on 48×20.",
+   "text_zh": "第十阶段第 80 轮权重在八类工业机理零样本首破 70 达 70.5（零跳停：精馏塔 A 94.7、BSM1 93.0、TEP 70.7），同步更新回放与开源权重；第 90–110 轮 48×20 升至 64.9。"
   },
   {
    "date": "2026-11-28 15:56",
    "tone": "good",
-   "text": "Stage 10 rounds 70–80 (3.52 h, compiled GPU engine running at 85%–87% utilization / 395 W / 82.9 s per row / 150 s total validation, zero retries, zero bad samples) surged +1.23 points in 10 rounds to an all-time high of 47.0 (46.99) EMA on 12×5—now just 1.6 points behind self-tuning PID (48.6): integrating levels broke 40 for the first time in project history (40.0), non-level jumped to 50.8 EMA / 50.1 raw, post-event surged to 49.9, pre-event broke 40 for the first time (40.2), win rate vs. PID climbed to 46.5% (46.1% at round 70), violations held at 36.6%, hidden-pairing stood at 17.7, 24×10 rebounded to 57.7 (post-event 59.2), and 48×20 held 63.1–63.7 (non-level 81.3, post-event 67.1).",
-   "text_zh": "第十阶段第 70–80 轮（3.52 小时，编译引擎稳跑 85%–87% GPU 利用率 / 395 W / 单轮 82.9 秒 / 总验证 150 秒、零重试零坏样本）单 10 轮暴涨 1.23 分创 12×5 全历史新高 47.0（46.99），距自整定PID（48.6）仅差 1.6 分：带液位历史首破 40 达 40.0、不带液位飙至平均 50.8 / 实时 50.1、事件后冲至 49.9、事件前历史首破 40 达 40.2、对 PID 胜率创 46.5% 新高（第 70 轮 46.1%）、越限率 36.6%、盲控 17.7；24×10 回升至 57.7（事件后 59.2），48×20 稳在 63.1–63.7（不带液位 81.3、事件后 67.1）。"
+   "text": "Stage 10 r70–80 jumped +1.23 to 47.0 EMA on 12×5 (integrating levels first past 40 at 40.0), with 24×10 at 57.7 and 48×20 at 63.7.",
+   "text_zh": "第十阶段第 70–80 轮在 12×5 涨 1.23 至 47.0（带液位首破 40 达 40.0），24×10 达 57.7、48×20 稳在 63.7。"
   },
   {
    "date": "2026-11-28 15:26",
    "tone": "good",
-   "text": "Stage 10 rounds 50–60 (2.86 h, zero stalls) set new all-time highs on 12×5: EMA reached 45.52 with non-level breaking 50 for the first time in project history (50.0), post-event hitting 48.6, win rate vs. self-tuning PID reaching 44.9%, valve reversals dropping to 29.1% / 24.8% (24×10 at 58.4) / 23.7% (48×20 at 62.6), and round-50 hidden-pairing breaking 18 on EMA for the first time (18.2, 4.7× Stage 8; violations 36.5% EMA / 35.4% raw). Immediately afterward, rolled out a verified GPU engine upgrade (vectorized lagged attention, cached rotary tables, zero inner-loop GPU-CPU syncs, TF32 + inference bfloat16, and Triton compilation) seamlessly resuming from round 62: Blackwell GPU utilization jumped from 42% → 75%–94% (bandwidth 15% → 42%–59%, power 200 W → 335 W), cutting row time from 148 s → 74–87 s (~2× faster) and validation time 3.65× (98 s → 27 s).",
-   "text_zh": "第十阶段第 50–60 轮（2.86 小时、零卡顿）再创多项 12×5 全历史纪录：第 60 轮平均权重达 45.52，不带液位历史首次突破 50（50.0）、事件后创 48.6 新高、对自整定PID 胜率达 44.9%，全尺寸阀门换向率降至 29.1% / 24.8%（24×10 58.4）/ 23.7%（48×20 62.6）；第 50 轮盲控平均历史首次破 18 达 18.2（第八阶段 4.7 倍），越限率降至 36.5% 平均 / 35.4% 实时新低。随后于第 62 轮无缝热升级底层训练引擎（滞后注意力向量化、旋转编码缓存、清零内循环同步、TF32 与推理半精度及 Triton 算子编译）：GPU 利用率由 42% 跃升至 75%–94%（带宽 15% → 42%–59%、功耗 200 W → 335 W），单轮耗时从 148 秒压至 74–87 秒（提速约 2 倍），验证提速 3.65 倍（98 秒 → 27 秒）。"
+   "text": "Stage 10 r50–60 reached 45.52 EMA on 12×5 (non-level 50.0, blind 18.2), followed by a compiled GPU engine upgrade cutting row time ~2× (148 s → 74–87 s) and validation time 3.65×.",
+   "text_zh": "第十阶段第 50–60 轮在 12×5 达 45.52（不带液位 50.0、盲控 18.2），随后上线编译引擎升级使单轮提速约 2 倍、验证提速 3.65 倍。"
   },
   {
    "date": "2026-11-28 14:12",
    "tone": "good",
-   "text": "Zero-shot 8-family mechanistic industrial exam on Stage 10 round 30 weights (64 episodes, zero trips, never trained on mechanistic plants) surged +5.5 points to an all-time high of 69.8 (+7.6 above self-tuning PID 62.2): Distillation column A 94.0 (+12.8 above static-model MPC 81.2), BSM1 92.5, Building heating 75.2 (+7.8), Quadruple tank 71.6 (+10.3, flipping +5.1 ahead of PID), TEP 69.6 (+2.7), pH neutralisation 59.5 (+9.2, +19.2 ahead of PID), Debutanizer 44.1 (+6.9), Exothermic CSTR 51.8. Meanwhile, Stage 10 round 40 (1.88 h, 89.3 GB peak, zero stalls) held 12×5 above 45 for the second straight test (45.3 EMA / 45.3 raw) and set four new EMA records: hidden-pairing first past 17 at 17.3 (4.4× Stage 8), win rate vs. PID 43.8%, violations down to 36.6%, and pre-event 39.3, while integrating levels rose to 38.2 (24×10 57.6, 48×20 dipped transiently to 61.2).",
-   "text_zh": "第十阶段第 30 轮权重完成八类工业机理零样本配对考核（64 回合零跳停、全程未训练机理装置），平均分暴涨 5.5 分创 69.8 全历史新高（领先自整定PID 62.2 达 7.6 分）：精馏塔 A 达 94.0（超静态模型MPC 81.2 达 12.8 分）、BSM1 92.5、建筑供暖 75.2（+7.8）、四水箱 71.6（+10.3，反超 PID 5.1 分）、TEP 69.6（+2.7）、pH 中和 59.5（+9.2，领先 PID 19.2 分）、脱丁烷塔 44.1（+6.9）、放热 CSTR 51.8。同步推进的第十阶段第 40 轮（1.88 小时、峰值显存 89.3 GB 零卡顿）使 12×5 连续两测稳在 45 以上（平均 45.3 / 实时 45.3），再创四项平均新高：盲控首破 17 达 17.3（第八阶段 4.4 倍）、对 PID 胜率 43.8%、越限率降至 36.6%、事件前 39.3，带液位连涨至 38.2（24×10 57.6，48×20 短暂回撤至 61.2）。"
+   "text": "Stage 10 r30 zero-shot 8-family mechanistic exam surged +5.5 to 69.8 (0 trips; Column A 94.0 vs. Static-model MPC 81.2, BSM1 92.5, TEP 69.6).",
+   "text_zh": "第十阶段第 30 轮在八类工业机理零样本均分大涨 5.5 至 69.8（零跳停：精馏塔 A 94.0 胜静态模型MPC 81.2、BSM1 92.5、TEP 69.6）。"
   },
   {
    "date": "2026-11-28 13:36",
    "tone": "good",
-   "text": "Stage 10 rounds 20–30 (1.40 h, 89.3 GB peak memory, zero stalls, critic explained variance 83.7%) broke 45 on 12×5 moving-average score for the first time in project history at 45.44 EMA / 45.38 raw (+1.28 in 84 min): non-level hit a record 49.7, levels hit 37.6 EMA / 38.5 raw, post-event broke 48 on EMA at 48.4 (48.5 raw), hidden-pairing hit a record 16.7 EMA (4.3× Stage 8), win rate vs. self-tuning PID hit 43.4%, and violations dropped below 37% on EMA for the first time at 36.9% (36.0% raw at round 20). Larger batches hit an all-time high of 58.8 on 24×10 (+5.8 above PID at round 20; 58.2 at round 30) and held 64.2 on 48×20 twice in a row (post-event record 67.2 at round 20, pre-event record 62.1 at round 30, 10.9%–11.1% violations). A 64-plant offline audit of round 23 confirmed 45+-step dead-time plants surged +4.0 points (33.3 → 37.3) and levels jumped +4.9 points (40.5 → 45.4) vs. Stage 9 best.",
-   "text_zh": "第十阶段第 20–30 轮（1.40 小时、峰值显存 89.3 GB 零卡顿、特权价值网络解释方差 83.7%）使 12×5 平均权重历史首次实破 45 达 45.44（实时 45.38，84 分钟净涨 1.28 分）：不带液位创 49.7 新高，带液位达平均 37.6 / 实时首破 38 达 38.5，事件后平均首破 48 达 48.4（实时 48.5），盲控创平均 16.7 新高（第八阶段 4.3 倍），对自整定PID 胜率创 43.4% 新高，越限率平均首破 37% 降至 36.9%（第 20 轮实时 36.0%）。大尺寸批同步刷新纪录：第 20 轮 24×10 创 58.8 新高（领先 PID 5.8 分；第 30 轮 58.2），48×20 连续两测达 64.2（第 20 轮事件后创 67.2 新高、第 30 轮事件前创 62.1 新高，越限率 10.9%–11.1%）。第 23 轮 64 台离线剖析证实，≥45 步长纯滞后较第九阶段最佳权重已净涨 4.0 分（33.3 → 37.3），带液位净涨 4.9 分（40.5 → 45.4）。"
+   "text": "Stage 10 r20–30 lifted 12×5 to 45.2 EMA (blind 16.7), 24×10 to 58.8, and 48×20 to 64.9.",
+   "text_zh": "第十阶段第 20–30 轮将 12×5 推至 45.2（盲控 16.7）、24×10 推至 58.8、48×20 达 64.9。"
   },
   {
    "date": "2026-11-28 12:53",
    "tone": "good",
-   "text": "Stage 10 round 10 (just 25 min in, 89.3 GB peak memory across 48×20 with zero stalls) broke all-time records immediately: 24×10 hit a record 58.2 (+5.2 above self-tuning PID, first-ever 50.0% win rate vs. PID, post-event first past 59 at 59.5), 12×5 jumped +0.68 to a new all-time high of 44.84 EMA / 44.81 raw (non-level EMA first past 49 at 49.5, post-event EMA record 47.7 / raw 47.8, win rate 42.6% EMA / 43.0% raw, hidden-pairing 15.5), 48×20 hit 63.7 (50.0% win rate vs. PID, pre-event record 62.0), unpublished-coupling detection jumped to 75.5% by round 3 (beating Stage 9's 230-round 73.0% peak), and all new precision-gate, in-flight pipe, and physical-gain weights are growing cleanly.",
-   "text_zh": "第十阶段第 10 轮（开训仅 25 分钟、含 48×20 峰值显存 89.3 GB 零卡顿）首测即破多项全历史纪录：24×10 创 58.2 新高（领先自整定PID 5.2 分、历史首次达成 50.0% 胜率、事件后首破 59 达 59.5），12×5 净涨 0.68 分创 44.84 全历史新高（实时 44.81；不带液位平均首破 49 达 49.5、事件后平均创 47.7 / 实时 47.8 新高、胜率 42.6% / 实时 43.0%、盲控 15.5），48×20 达 63.7（对 PID 胜率 50.0%、事件前创 62.0 新高），第 3 轮未告知耦合检测即冲至 75.5%（超第九阶段 230 轮 73.0% 上限），精调门控、在途管道与物理增益新权重均已顺畅生长。"
+   "text": "Stage 10 r10–20 immediately set highs on 24×10 (58.2), 12×5 (44.8 EMA, blind 15.5), and 48×20 (63.7) with unannounced-coupling probes already beating Stage 9.",
+   "text_zh": "第十阶段第 10–20 轮首测即创 24×10（58.2）、12×5（44.8、盲控 15.5）与 48×20（63.7）新高，未告知耦合探针表现超第九阶段。"
   },
   {
    "date": "2026-11-28 12:00",
    "tone": "good",
-   "text": "Stage 9 wrapped up at round 230 (11.05 h, zero stalls) after pushing hidden-pairing past 16 EMA (16.2) and 17 raw (17.2, 4.4× Stage 8), setting 12×5 lows on constraint violations (37.5% EMA / 37.3% raw) and highs on win rate vs. PID (42.6% EMA / 43.0% raw), closing large batches at 57.8 (24×10) and 63.8 (48×20, post-event record 66.5), and publishing round-160 best weights (12×5 44.8 / 45.3 raw, zero-shot 8-family mechanistic record 64.3, refreshed replays) to Hugging Face and ModelScope. Hot-switched live on the 96 GB GPU to Stage 10 via bit-identical step-0 warm-start: adds 4 physical gain-sensitivity features, 8-scale in-flight pipe Neural Smith Predictor, a 3-decade multiplicative precision gate (+0.015% params, zero extra state), a 75-param training-only gain probe, and sensitivity-scaled 0.02 move noise.",
-   "text_zh": "第九阶段于第 230 轮（11.05 小时、零卡顿）收官：末段将盲控推至平均首破 16（16.2）与实时首破 17（17.2，第八阶段 4.4 倍），12×5 越限率创 37.5% 平均 / 37.3% 实时新低、对 PID 胜率创 42.6% 平均 / 43.0% 实时新高，大尺寸批收官 24×10 57.8、48×20 63.8（事件后创 66.5 新高），已将第 160 轮最佳权重（12×5 44.8 / 实时 45.3，八类机理零样本 64.3 及刷新回放）同步发布至 Hugging Face 与 ModelScope。现已在 96 GB GPU 原地逐位恒等热切换至第十阶段：上线 4 项物理增益灵敏度特征、8 尺度在途管道神经网络版 Smith 预测器、跨三数量级微幅精调门控（参数仅增 0.015%、零额外状态）、仅训练期 75 参数增益探针与灵敏度缩放 0.02 轻噪声。"
+   "text": "Stage 9 wrapped up at round 210 (12×5 44.5, blind 15.6) and hot-switched to Stage 10 adding a 2,048-step multi-lag memory, anti-outlier DeltaNet updates, and a precision fine-control gate.",
+   "text_zh": "第九阶段于第 210 轮收官（12×5 达 44.5、盲控 15.6），原地切换至第十阶段（新增 2,048 步长记忆、抗离群 DeltaNet 更新与精调门控）。"
   },
   {
    "date": "2026-11-28 10:47",
    "tone": "good",
-   "text": "Stage 9 rounds 190–200 (10.05 h, 88.5 GB peak memory, zero stalls, 63% cosine elapsed) broke 15 on EMA hidden-pairing for the first time (round-200 EMA 15.8 / raw 15.2, 4.1× Stage 8), lifted 12×5 non-level EMA to a record 48.9 (round 190 overall 44.6, 42.2% win rate vs. PID; round 200 at 44.3 EMA / 44.5 raw), pushed 48×20 non-level (81.8) and post-event (66.1) to new highs (overall 63.3–63.4), and tied 24×10's all-time low 12.9% violations (overall 57.0). Offline zero-shot 8-family mechanistic evaluation on round-160 weights (64 episodes, zero trips) rose to a record 64.3 (+2.1 above self-tuning PID 62.2): Distillation column A 86.5 (+5.3 above static-model MPC), TEP 66.9, Exothermic CSTR 53.0, pH 50.3, and Debutanizer 37.2 (+8.3).",
-   "text_zh": "第九阶段第 190–200 轮（10.05 小时、峰值显存 88.5 GB 零卡顿、余弦退火 63%）不告知配对盲控平均权重历史首破 15（第 200 轮平均 15.8 / 实时 15.2，第八阶段 4.1 倍），12×5 不带液位平均创 48.9 新高（第 190 轮综合 44.6、对 PID 胜率 42.2%；第 200 轮平均 44.3 / 实时 44.5），48×20 不带液位（81.8）与事件后（66.1）齐创新高（综合 63.3–63.4），24×10 越限率追平 12.9% 历史新低（综合 57.0）。同期离线复测第 160 轮八类工业机理零样本（64 回合零跳停）创 64.3 全历史新高（领先自整定PID 2.1 分）：精馏塔 A 86.5（超静态模型MPC 5.3 分）、TEP 66.9、放热 CSTR 53.0、pH 50.3、脱丁烷塔 37.2（+8.3）。"
+   "text": "Stage 9 r190–200 reached 44.8 EMA on 12×5 and lifted zero-shot 8-family mechanistic plants to 64.3 (0 trips; Column A 86.5 vs. Static-model MPC 81.2).",
+   "text_zh": "第九阶段第 190–200 轮 12×5 平均达 44.8，八类工业机理零样本升至 64.3（零跳停：精馏塔 A 86.5 胜静态模型MPC 81.2）。"
   },
   {
    "date": "2026-11-28 09:46",
    "tone": "good",
-   "text": "Stage 9 rounds 170–180 (9.04 h, 88.5 GB peak memory, zero stalls, 56% cosine elapsed) broke 16 on hidden-pairing control for the first time (round-170 raw 16.1, 4.1× Stage 8; round-180 raw 15.0 / EMA 14.5) and lifted unpublished-coupling presence detection to a record 73.0% at round 173, with 1-hop valve decoupling weights up 8.2× since round 10. Larger unseen batches rebounded to 57.5 on 24×10 (48.4% win rate vs. PID; round 180 at 57.1) and 63.5 on 48×20 (round-180 non-level 81.1, violations 11.1%–11.3%). On 12×5, round 170 held 44.5 EMA with a record-low episode cost and round 180 dipped briefly to 43.9 EMA while raw weights already rebounded to 44.2 (stage best remains round 160 at 44.8 EMA / 45.3 raw).",
-   "text_zh": "第九阶段第 170–180 轮（9.04 小时、峰值显存 88.5 GB 零卡顿、余弦退火 56%）不告知配对盲控历史首破 16（第 170 轮实时 16.1、第八阶段 4.1 倍；第 180 轮实时 15.0 / 平均 14.5），第 173 轮未告知耦合存在性检测创 73.0% 新高，1 跳阀门解耦权重较第 10 轮放大 8.2 倍。大尺寸批回升至 24×10 57.5（对自整定PID 胜率 48.4%，第 180 轮 57.1）与 48×20 63.5（第 180 轮不带液位 81.1、越限率 11.1%–11.3%）。12×5 第 170 轮稳在平均 44.5 且代价创新低，第 180 轮平均回撤至 43.9 但实时已反弹回 44.2（阶段最高仍为第 160 轮平均 44.8 / 实时 45.3）。"
+   "text": "Stage 9 r180–190 pushed 12×5 blind pairing to 15.4 EMA (3.9× Stage 8), 24×10 to 57.5, and 48×20 to 63.5.",
+   "text_zh": "第九阶段第 180–190 轮将 12×5 盲控推至 15.4（第八阶段 3.9 倍），24×10 升至 57.5、48×20 达 63.5。"
   },
   {
    "date": "2026-11-28 08:48",
    "tone": "good",
-   "text": "Stage 9 round 160 (7.67 h, 88.5 GB peak memory, zero stalls, 50% cosine elapsed) extended the 12×5 streak to six straight all-time highs at 44.8 EMA (+3.4 above Stage 8) while raw weights broke 45 for the first time in project history at 45.3 (non-level raw first past 49 at 49.3, post-event raw first past 48 at 48.0, hidden-pairing raw record 14.8; EMA pre-event first past 39 at 39.1 and post-event record 47.3). Larger unseen batches held 55.8 on 24×10 and 63.0 on 48×20 (non-level 80.2, 50.0% win rate vs. PID); step-by-step trajectory diagnostics pinned down high-gain silence integration on 55-step dead-time loops as the exact target for Stage 10.",
-   "text_zh": "第九阶段第 160 轮（7.67 小时、峰值显存 88.5 GB 零卡顿、余弦退火过半）实现 12×5 连续六测创历史新高至平均 44.8（超第八阶段 3.4 分），实时权重历史首次突破 45 达 45.3（不带液位实时首破 49 达 49.3、事件后实时首破 48 达 48.0、盲控实时创 14.8 新高；事件前平均首破 39 达 39.1、事件后平均创 47.3 新高）。大尺寸批 24×10 稳在 55.8、48×20 稳在 63.0（不带液位 80.2、对 PID 胜率 50.0%）；逐拍轨迹诊断已精准定位高增益 55 步纯滞后静默积分过冲问题，作为第十阶段升级目标。"
+   "text": "Stage 9 r150–170 held 12×5 at 44.7 EMA (blind 14.8) while trajectory diagnostics traced remaining errors to 55-step high-gain dead-time quiet periods.",
+   "text_zh": "第九阶段第 150–170 轮将 12×5 稳在 44.7（盲控 14.8），轨迹诊断将剩余误差定位到高增益 55 步纯滞后静默期。"
   },
   {
    "date": "2026-11-28 08:15",
    "tone": "good",
-   "text": "Stage 9 rounds 140–150 (7.18 h, 88.5 GB peak memory, zero stalls, 47% cosine elapsed) extended the 12×5 streak to five straight all-time highs at 44.5 EMA / 44.6 round-140 raw (+3.1 above Stage 8): integrating levels broke 39 for the first time at 39.1 (+4.4 in Stage 9, just 2.9 behind self-tuning PID 42.0), post-event hit a record 47.2, EMA win rate vs. PID hit 42.2%, hidden-pairing reached a record 14.9 EMA / 14.6 raw (3.8× Stage 8), 24×10 win rate vs. PID surged to a record 48.4%, probe loss hit a low of 1.267, and zero-shot debutanizer jumped organically from 28.9 (round 60) to 40.0 (round 140).",
-   "text_zh": "第九阶段第 140–150 轮（7.18 小时、峰值显存 88.5 GB 零卡顿、余弦退火 47%）实现 12×5 连续五测创历史新高至平均 44.5 / 第 140 轮实时 44.6（超第八阶段 3.1 分）：带液位历史首破 39 达 39.1（本阶段净涨 4.4 分、距自整定PID 42.0 仅差 2.9 分），事件后创 47.2 新高，平均对 PID 胜率达 42.2%，盲控创平均 14.9 / 实时 14.6 新高（第八阶段 3.8 倍），24×10 对 PID 胜率冲至 48.4% 新高，未告知探针损失降至 1.267 新低，脱丁烷塔零样本自发从第 60 轮 28.9 涨至第 140 轮 40.0。"
+   "text": "Stage 9 r140 pushed 12×5 to 44.8 EMA (levels 39.1, blind 14.9) while 24×10 reached 57.8 and 48×20 held 63.9.",
+   "text_zh": "第九阶段第 140 轮将 12×5 推至 44.8（带液位 39.1、盲控 14.9），24×10 达 57.8、48×20 稳在 63.9。"
   },
   {
    "date": "2026-11-28 07:15",
    "tone": "good",
-   "text": "Stage 9 rounds 120–130 (6.21 h, 88.5 GB peak memory, zero stalls) extended the 12×5 streak to three straight all-time highs at 44.2 (44.15 → 44.17; non-level record 48.6, pre-event first past 38 at 38.4 raw, post-event 46.9), lifted hidden-pairing to a record 14.6 at round 120 (3.7× Stage 8), pushed 24×10 win rate vs. self-tuning PID to a record 45.3% (57.6 overall), and lowered 48×20 constraint violations to an all-time low of 10.8% (63.8 overall).",
-   "text_zh": "第九阶段第 120–130 轮（6.21 小时、峰值显存 88.5 GB 零卡顿）实现 12×5 连续三测创历史新高至 44.2（44.15 → 44.17；不带液位创 48.6 新高、事件前实时首破 38 达 38.4、事件后 46.9），第 120 轮盲控创 14.6 新高（第八阶段 3.7 倍），24×10 对自整定PID 胜率创 45.3% 新高（综合 57.6），48×20 越限率再创 10.8% 历史新低（综合 63.8）。"
+   "text": "Stage 9 r120–130 reached 44.3 EMA on 12×5 (blind 14.6), 57.6 on 24×10, and 63.8 on 48×20 (11.1% violations).",
+   "text_zh": "第九阶段第 120–130 轮 12×5 平均达 44.3（盲控 14.6），24×10 达 57.6、48×20 达 63.8（越限率 11.1%）。"
   },
   {
    "date": "2026-11-28 06:15",
    "tone": "good",
-   "text": "Stage 9 rounds 100–110 (5.24 h, 88.5 GB peak memory, zero stalls) broke records across every benchmark: 12×5 hit 44.1 EMA / 44.2 raw (non-level first past 48 at 48.4 / 48.6 raw, post-event first past 47 at 47.1 / 47.5 raw, raw win rate vs. self-tuning PID 44.5%), hidden-pairing crossed 14 at 14.3 EMA / 13.8 raw (3.7× Stage 8), 24×10 hit 58.0 (+5.0 above PID; non-level 58.2, violations first below 13% at 12.9%), and 48×20 held 63.7–63.8. A 64-plant audit confirmed 10–24-step plants lead PID by +8.0 (67.6 vs. 59.5), while 45+-step extreme dead times account for 55.7% of the remaining 12×5 loss gap.",
-   "text_zh": "第九阶段第 100–110 轮（5.24 小时、峰值显存 88.5 GB 零卡顿）再刷全线历史纪录：12×5 创平均 44.1 / 实时 44.2 新高（不带液位历史首破 48 达 48.4 / 实时 48.6、事件后首破 47 达 47.1 / 实时 47.5、实时对自整定PID 胜率冲至 44.5%），不告知配对盲控首破 14 达平均 14.3 / 实时 13.8（第八阶段 3.7 倍），24×10 触及 58.0（领先 PID 5.0 分；不带液位 58.2、越限率首破 13% 降至 12.9%），48×20 稳在 63.7–63.8。64 台剖析证实 10–24 步中滞后已领先 PID 8.0 分，剩余 55.7% 丢分集中在 ≥45 步超大纯滞后。"
+   "text": "Stage 9 r100–110 lifted 12×5 to 44.1 EMA (blind 14.3) and 24×10 to 58.0, finding ≥45-step dead times drive 55.7% of remaining 12×5 loss.",
+   "text_zh": "第九阶段第 100–110 轮 12×5 达 44.1（盲控 14.3）、24×10 达 58.0，并查明 ≥45 步超大纯滞后占剩余丢分的 55.7%。"
   },
   {
    "date": "2026-11-28 05:15",
    "tone": "good",
-   "text": "Stage 9 rounds 80–90 (4.28 h, 88.5 GB peak memory, zero stalls) shattered large-scale, hidden-pairing, and violation records: 48×20 jumped to 64.6 (+8.4 above self-tuning PID; levels 55.5, constraint violations first below 11% at 10.8%), 24×10 climbed twice to 57.4 → 57.9 (+4.9 above PID; levels 59.2, violations 13.3%), hidden-pairing climbed twice to 13.0 → 13.8 (3.5× Stage 8), and 12×5 hit a record-low 37.6% violation share (overall 43.1, non-level 47.4; stage best remains 44.0 at round 70).",
-   "text_zh": "第九阶段第 80–90 轮（4.28 小时、峰值显存 88.5 GB 零卡顿）刷新大尺寸、盲控与越限率多项历史纪录：48×20 跃升至 64.6（领先自整定PID 8.4 分；带液位 55.5、越限率历史首破 11% 降至 10.8%），24×10 两连涨达 57.4 → 57.9（领先 PID 4.9 分；带液位 59.2、越限率 13.3%），不告知配对盲控两连涨至 13.0 → 13.8（第八阶段的 3.5 倍），12×5 越限率创 37.6% 新低（综合 43.1、不带液位 47.4；阶段最高仍为第 70 轮 44.0）。"
+   "text": "Stage 9 r80–90 broke 64 on 48×20 (64.6, violations 10.8%) and lifted 24×10 to 57.9 and 12×5 blind pairing to 13.7 EMA.",
+   "text_zh": "第九阶段第 80–90 轮在 48×20 突破 64 达 64.6（越限率 10.8%），24×10 升至 57.9、12×5 盲控升至 13.7。"
   },
   {
    "date": "2026-11-28 04:15",
    "tone": "good",
-   "text": "Stage 9 round 70 (3.31 h, 88.5 GB peak memory, zero stalls) surged to 44.0 on 12×5 (+2.5 above Stage 8; raw 43.5): integrating levels leaped +2.8 points in 10 rounds to an all-time high of 38.3 (only 3.7 behind self-tuning PID 42.0), post-disturbance recovery hit a record 46.9, win rate vs. self-tuning PID hit a record 41.4%, hidden-pairing matched its 12.1 high, 24×10 held above 56 at 56.1, 48×20 held 63.2, and unpublished-coupling detection hit a record 72.2% (probe loss 1.270).",
-   "text_zh": "第九阶段第 70 轮（3.31 小时、峰值显存 88.5 GB 零卡顿）冲破 44 达 44.0 分（超第八阶段峰值 2.5 分；实时 43.5）：带液位单 10 轮暴涨 2.8 分创 38.3 历史新高（距自整定PID 42.0 仅差 3.7 分），事件后恢复创 46.9 新高，对自整定PID 胜率创 41.4% 新高，不告知配对稳在 12.1 最高位，24×10 站稳 56.1，48×20 稳在 63.2，未告知耦合存在性检测率创 72.2% 新高（探针损失 1.270 新低）。"
+   "text": "Stage 9 r70 reached 44.0 EMA on 12×5 (levels 38.3, blind 12.1) with unpublished-coupling detection reaching 72.2%.",
+   "text_zh": "第九阶段第 70 轮 12×5 平均冲至 44.0（带液位 38.3、盲控 12.1），未告知耦合检测率升至 72.2%。"
   },
   {
    "date": "2026-11-28 04:05",
    "tone": "good",
-   "text": "Stage 9 round 60 (2.83 h, 88.5 GB peak memory, zero stalls) smashed every benchmark and triggered a full release refresh: 12×5 surged to 43.4 EMA / 43.5 raw (non-level 47.8, post-event 46.4, hidden-pairing 10.4), 24×10 broke 56 at 56.5 (levels 57.6, violations 13.6%), and 48×20 hit 63.3 (53.1% win rate vs. PID). Zero-shot evaluation across all 8 mechanistic industrial plant families (64 episodes, 0 trips, never trained on mechanistic plants) jumped +6.0 points to 63.5 — surpassing self-tuning PID (62.2) for the first time and winning 5 of 8 families (BSM1 94.2, Column A 82.1, Building 71.5, Quadruple tank 71.4, pH 48.0, TEP 63.5); refreshed all four dynamic replays (BSM1 97.4, Typical 78.6, TEP 61.1, Level −24.2) and updated public open weights on Hugging Face and ModelScope.",
-   "text_zh": "第九阶段第 60 轮（2.83 小时、峰值显存 88.5 GB 零卡顿）全面破纪录并完成全平台刷新：12×5 飙升至平均 43.4 / 实时 43.5（不带液位 47.8、事件后 46.4、盲控 10.4），24×10 首破 56 达 56.5（带液位 57.6、越限率 13.6%），48×20 达 63.3（对自整定PID 胜率 53.1%）。同份权重零样本考核八类经典工业机理装置（64 回合零跳停、全程未训练机理装置）大涨 6.0 分达 63.5，历史首次超越自整定PID（62.2）并在 8 类中赢下 5 类（BSM1 94.2、精馏塔 A 82.1、建筑供暖 71.5、四水箱 71.4、pH 48.0、TEP 63.5）；已同步刷新全部四组动态回放（BSM1 97.4、一般装置 78.6、TEP 61.1、带液位 −24.2）及 Hugging Face / ModelScope 开源权重。"
+   "text": "Stage 9 r60 lifted 12×5 to 43.4 EMA, 24×10 to 56.5, and zero-shot 8-family mechanistic plants to 63.5 (0 trips; BSM1 94.2, Column A 82.1); refreshed replays and open weights.",
+   "text_zh": "第九阶段第 60 轮将 12×5 推至 43.4、24×10 推至 56.5，八类机理零样本升至 63.5（零跳停：BSM1 94.2、精馏塔 A 82.1），同步更新回放与开源权重。"
   },
   {
    "date": "2026-11-28 03:15",
@@ -426,8 +426,8 @@
   {
    "date": "2026-11-28 02:38",
    "tone": "good",
-   "text": "Stage 9 rounds 30–40 (1.86 h, 88.5 GB peak memory with zero stalls) set records across every size: round-30 raw 12×5 broke 43 for the first time at 43.0 (post-event 46.2, levels 37.4; round-40 EMA 42.2 / raw 42.4), hidden-pairing climbed every evaluation to 9.6 EMA, 24×10 hit an all-time high of 55.7 (levels first past 56 at 56.1), and 48×20 reached 63.2 (non-level record 81.7, constraint violations 11.2%, beating self-tuning PID on 56.3% of plants). A 64-plant audit verified online primary-coupling sign identification reached 81.9% (told) and 70.0% (blind) by step 128, with all 12 layers' DeltaNet biases up 3.3× since round 10.",
-   "text_zh": "第九阶段第 30–40 轮（1.86 小时、峰值显存 88.5 GB 零卡顿）全尺寸再创新高：第 30 轮 12×5 实时权重历史首破 43 达 43.0 分（事件后 46.2、带液位 37.4；第 40 轮平均 42.2 / 实时 42.4），不告知配对连续四测单调爬升至平均 9.6 分，24×10 创 55.7 新高（带液位首破 56 达 56.1），48×20 达 63.2（不带液位创 81.7 新高、越限率 11.2%、对自整定PID 胜率创 56.3% 新高）。64 台剖析证实第 128 步主耦合方向在线辨识率达 81.9%（常规）/ 70.0%（盲控），12 层 DeltaNet 偏置较第 10 轮已放大 3.3 倍。"
+   "text": "Stage 9 r30–40 lifted raw 12×5 to 43.0 (blind 9.6 EMA), 24×10 to 55.7, and 48×20 to 63.2, with 81.9% (told) / 70.0% (blind) primary-coupling sign identification.",
+   "text_zh": "第九阶段第 30–40 轮 12×5 实时破 43（43.0、盲控 9.6），24×10 达 55.7、48×20 达 63.2，主耦合方向在线辨识率达 81.9%（常规）/ 70.0%（盲控）。"
   },
   {
    "date": "2026-11-28 01:44",
@@ -438,26 +438,26 @@
   {
    "date": "2026-11-28 01:15",
    "tone": "good",
-   "text": "Stage 9 round 10 (25 min, 88.5 GB peak memory with zero stalls) broke all-time records across the board: 12×5 reached 41.8 EMA / 42.0 raw (first past 42; levels 35.0 raw, non-level 45.9, post-event 44.1 raw, win rate vs. self-tuning PID 41.0%), hidden-pairing surged +63% from 3.9 to 5.5 EMA / 6.3 raw (breaking Stage 8's 70-round 4.2 ceiling), 48×20 jumped to 63.4 (levels 53.8, non-level 80.8, 50% win rate vs. PID, violations down to 11.2%), and unpublished-coupling identification climbed from 49% random to 63% sign / 68% presence with all 12 layers' new DeltaNet routing weights growing cleanly.",
-   "text_zh": "第九阶段第 10 轮（仅 25 分钟、峰值显存 88.5 GB 且零卡顿）全线刷新历史纪录：12×5 达平均权重 41.8 / 实时权重 42.0 分（首次破 42；带液位实时权重 35.0、不带液位 45.9、事件后 44.1、对自整定PID 胜率首破四成达 41.0%），不告知配对从 3.9 猛涨 63% 至平均权重 5.5 / 实时权重 6.3 分（彻底打破第八阶段 70 轮 4.2 分上限），48×20 冲至 63.4 分（带液位 53.8、不带液位 80.8、对 PID 胜率 50%、越限率降至 11.2%），未告知跨通道耦合辨识率从 49% 随机跃升至 63% 方向 / 68% 存在性，全部 12 层新增 DeltaNet 权重生长顺畅。"
+   "text": "Stage 9 r10 jumped +63% on blind pairing (to 5.5 EMA / 6.3 raw), pushed 12×5 to 42.0 raw and 48×20 to 63.4, with DeltaNet routing weights growing cleanly across all 12 layers.",
+   "text_zh": "第九阶段第 10 轮盲控大涨 63% 至 5.5（实时 6.3），12×5 实时达 42.0、48×20 冲至 63.4，12 层 DeltaNet 权重生长顺畅。"
   },
   {
    "date": "2026-11-28 00:36",
    "tone": "good",
-   "text": "Stage 8 wrapped up at round 72 with new all-time highs on 12×5 (41.5 EMA / 41.2 raw, post-event 43.7, win rate vs. PID 39.8%, levels 35.3), 24×10 non-level (56.0, overall 55.5), and 48×20 (62.7). Hot-switched on the fresh 96 GB GPU to Stage 9 from the 41.5 best checkpoint, upgrading to multi-scale causal state-space + Gated DeltaNet pairwise memory feeding all 12 layers' channel & delay attention plus 1-hop decoupling messages (+0.15% params), with a training-only 42-param unpublished-pair probe.",
-   "text_zh": "第八阶段跑至第 72 轮收官，留下 12×5（平均权重 41.5 / 实时权重 41.2、事件后 43.7、对自整定PID 胜率 39.8%、带液位 35.3）、24×10 不带液位（56.0，合计 55.5）与 48×20（62.7）多项历史新高。现已在全新 96 GB GPU 上承接 41.5 分最佳权重无缝切入第九阶段，上线多尺度因果状态空间 + Gated DeltaNet 成对联想记忆（注入全部 12 层通道与滞后注意力并直连 1 跳多变量解耦，仅增 0.15% 参数）及仅训练期 42 参数未告知配对探针。"
+   "text": "Stage 8 finished at r72 (12×5 41.5 EMA, 24×10 55.5, 48×20 62.7) and switched live to Stage 9 adding multi-scale causal state-space + Gated DeltaNet pairwise memory.",
+   "text_zh": "第八阶段第 72 轮收官（12×5 达 41.5、24×10 达 55.5、48×20 达 62.7），原地切换至第九阶段（升级多尺度因果状态空间 + Gated DeltaNet 成对记忆）。"
   },
   {
    "date": "2026-11-28 00:08",
    "tone": "good",
-   "text": "Resumed Stage 8 cleanly from round 66 on a fresh 96 GB GPU after a local sleep pause. A 64-plant audit of round 60 confirmed short-delay plants (<10 steps) surpassed self-tuning PID (50.5 vs. 49.9, +2.9), integrating levels gained +2.0, and post-128-step out-of-band error fell 1.2%–1.8%; it also revealed that unpublished off-diagonal & constraint couplings carry 65.5% of total plant gain, motivating a multi-scale Delta-rule pairwise memory that lifted offline unseen sign identification from 49% to 74%–87%.",
-   "text_zh": "本机休眠后已自动切至全新 96 GB GPU 从第 66 轮无缝续训。第 60 轮 64 台剖析证实短滞后（<10 步）反超自整定PID（50.5 vs 49.9，+2.9 分）、带液位涨 2.0 分、128 步后越限率降 1.2%–1.8%；同时查明未告知跨通道与约束耦合占全装置总增益的 65.5%，离线验证纯神经多尺度 Delta 规则成对记忆可将未见装置正反作用辨识率从 49% 提至 74%–87%。"
+   "text": "Resumed Stage 8 from r66 on a 96 GB GPU; 64-plant audits showed unpublished couplings carry 65.5% of gain, motivating the Delta-rule pairwise memory.",
+   "text_zh": "在 96 GB GPU 从第 66 轮无缝续训第八阶段；64 台剖析显示未告知耦合占总增益 65.5%，由此确立引入 Delta 规则成对记忆。"
   },
   {
    "date": "2026-11-27 17:45",
    "tone": "good",
-   "text": "Stage 8 round 60 (2.66 h, 712 updates; 20 rounds after waking the 16/36/48-step delay channels): 12×5 surged to a new all-time high of 41.5 (raw 41.0; post-disturbance recovery hit a record 43.7; win rate vs. self-tuning PID hit 39.5%; non-level 45.1, levels 34.8, hidden-pairing raw 4.3), and 24×10 rebounded to 55.3 with a record-low 13.7% constraint violation share.",
-   "text_zh": "第八阶段第 60 轮（2.66 小时、712 次更新，唤醒 16/36/48 步滞后通道后第 20 轮）：12×5 综合分飙升至历史新高 41.5 分（实时权重达 41.0、事件后恢复创 43.7 新高、对自整定PID 胜率升至 39.5%、不带液位 45.1、带液位 34.8、不告知配对实时权重升至 4.3），24×10 回升至 55.3 分且越限占比创 13.7% 新低。"
+   "text": "Stage 8 r60 reached 41.5 EMA on 12×5 (post-disturbance 43.7, blind 4.3 raw) and 55.3 on 24×10 (13.7% violations).",
+   "text_zh": "第八阶段第 60 轮 12×5 平均创 41.5 新高（事件后 43.7、盲控实时 4.3），24×10 回升至 55.3（越限率 13.7%）。"
   },
   {
    "date": "2026-11-27 17:20",
@@ -468,20 +468,20 @@
   {
    "date": "2026-11-27 16:43",
    "tone": "good",
-   "text": "Stage 8 round 40 (1.75 h, 473 updates, 89.0 GB peak memory with zero stalls) set new all-time records on 12×5 (41.0 overall, levels first past 34 at 34.1, round-30 non-level 45.3, valve reversals down to 29.9%), 48×20 (62.7 overall, levels 52.8, constraint violations down to 11.3%, +6.5 points above self-tuning PID), and privileged critic explained variance (87.6%). Raw weight inspection also caught 55× softmax gradient starvation on the −4.5 cold-started 16/36/48-step delay biases; replaced cold-start with log-linear interpolation across neighboring trained delays (+0.84 points zero-shot on 32 unseen plants, 42× stronger gradients) and seamlessly woke all three channels at round 40.",
-   "text_zh": "第八阶段第 40 轮（1.75 小时、473 次更新，峰值显存 89.0 GB 且零卡顿）刷新多项全历史新高：12×5 综合 41.0 分（带液位历史首破 34 达 34.1 分、第 30 轮不带液位创 45.3 分新高、阀门来回换向率降至 29.9%）、48×20 达 62.7 分（带液位 52.8 分、越限率降至 11.3% 新低，领先自整定PID 6.5 分），256 步特权价值网络解释方差升至 87.6%。同期原始权重检查定位到 16/36/48 步新滞后通道因 −4.5 冷启导致梯度衰减 55 倍；已改为邻近滞后对数时间线性插值（32 台未见装置零样本直接多拿 0.84 分、梯度放大 42 倍），并在第 40 轮完成无损热唤醒继续训练。"
+   "text": "Stage 8 r40 lifted 12×5 to 41.0 and 48×20 to 62.7 (violations 11.3%), and woke up log-linearly interpolated 16/36/48-step delay channels.",
+   "text_zh": "第八阶段第 40 轮 12×5 达 41.0、48×20 达 62.7（越限率 11.3%），并完成 16/36/48 步滞后通道的对数线性插值热唤醒。"
   },
   {
    "date": "2026-11-27 14:48",
    "tone": "good",
-   "text": "Stage 7 wrapped up 120 rounds (4.8 h, 1,434 updates) with new highs on 12×5 non-level plants (45.2), constraint adherence (37.8% violation share), win rate vs. self-tuning PID (39.1%), and 48×20 non-level plants (80.7, overall 62.2), while confirming six straight evaluations flat at 40.3–41.0. Switched live on the 96 GB GPU to Stage 8 from the 41.0 best checkpoint (and its warm 256-step privileged critic), adding dense 1–64-step lag attention, Layer-0 memory feedback, 12-layer pairwise cross-correlation memory (+0.06% params), balanced per-plant gradients, and stronger reversal-only smoothing.",
-   "text_zh": "第七阶段完成 120 轮（4.8 小时、1,434 次更新），刷新 12×5 不带液位（45.2 分）、约束越限占比（降至 37.8%）、对自整定PID 胜率（39.1%）及 48×20 不带液位（80.7 分，合计 62.2 分）纪录，同时确认综合分连续六次盘整在 40.3–41.0 分。现已在现役 96 GB GPU 上承接 41.0 分最佳权重与已收敛的 256 步特权价值网络无缝切入第八阶段：升级覆盖 1 至 64 步的致密滞后注意力、输入层长时记忆回馈、12 层成对关联记忆（仅增 0.06% 参数），并强化难控装置梯度平衡与反向防抖平滑。"
+   "text": "Stage 7 finished 120 rounds (12×5 40.3–41.0, 48×20 62.2) and switched live to Stage 8 adding 1–64-step lag attention and Layer-0 memory feedback.",
+   "text_zh": "第七阶段跑完 120 轮（12×5 稳在 40.3–41.0、48×20 达 62.2），原地切入第八阶段（升级 1–64 步致密滞后注意力与输入层记忆回馈）。"
   },
   {
    "date": "2026-11-27 13:35",
    "tone": "good",
-   "text": "Stage 7 rounds 80–90 (3.6 h, 1,074 updates): 12×5 reached an all-time high of 41.0 (non-level first past 45 at 45.1, post-event 43.2, levels 33.4, hidden-pairing 4.9), round 80 lifted 24×10 to a record 55.6 (above self-tuning PID 53.0), 48×20 held 61.6 (non-level 80.0), and the 256-step privileged critic reached 85.6% explained variance.",
-   "text_zh": "第七阶段第 80–90 轮（3.6 小时、1,074 次更新）：12×5 创全历史新高 41.0 分（不带液位首次突破 45 达 45.1 分、事件后 43.2 分、带液位 33.4 分、不告知配对 4.9 分）；第 80 轮把 24×10 推至历史新高 55.6 分（领先自整定PID 参照 53.0 分）；48×20 稳在 61.6 分（不带液位 80.0 分）；256 步特权价值网络的预测解释方差升至 85.6%。"
+   "text": "Stage 7 r80–90 lifted 12×5 to 41.0 (blind 4.9), 24×10 to 55.6, and 48×20 to 61.6.",
+   "text_zh": "第七阶段第 80–90 轮 12×5 达 41.0（盲控 4.9）、24×10 升至 55.6、48×20 稳在 61.6。"
   },
   {
    "date": "2026-11-27 13:08",
@@ -492,8 +492,8 @@
   {
    "date": "2026-11-27 12:05",
    "tone": "good",
-   "text": "Stage 7 round 60 (2.3 h, 715 updates) extended the 12×5 streak to six straight gains at 40.8 (non-level 44.9, hidden-pairing 4.6), while 48×20 climbed back to 61.3 and beat self-tuning PID on 50.0% of test plants. Offline gradient audits on 64 unseen plants confirmed the dead-time privileged critic flipped medium-delay gradient alignment from negative to strongly positive (+0.61) and raised long-delay alignment to +0.75.",
-   "text_zh": "第七阶段第 60 轮（2.3 小时、715 次更新）延续 12×5 六连涨至 40.8 分（不带液位 44.9 分、不告知配对 4.6 分），48×20 回升至 61.3 分且对自整定PID 胜率创 50.0% 新高。对 64 台未见装置的离线梯度校验证实，纯滞后特权价值网络把中滞后装置的梯度余弦由负翻正至 +0.61，并将长滞后装置的梯度对齐度提升至 +0.75。"
+   "text": "Stage 7 r60 lifted 12×5 to 40.8 (blind 4.6) and 48×20 to 61.3, while gradient audits confirmed the dead-time critic flipped medium/long-delay alignment to +0.61/+0.75.",
+   "text_zh": "第七阶段第 60 轮 12×5 升至 40.8（盲控 4.6）、48×20 回升至 61.3；梯度校验证实纯滞后价值网络将中/长滞后对齐度翻正至 +0.61 / +0.75。"
   },
   {
    "date": "2026-11-27 11:38",
@@ -504,8 +504,8 @@
   {
    "date": "2026-11-27 11:05",
    "tone": "good",
-   "text": "Stage 7 round 30 (1.1 h, 356 updates) set all-time records across every plant size: 12×5 crossed 40 for the first time at 40.1 (non-level 44.4, hidden-pairing raw 4.1), 24×10 reached 55.0 (self-tuning PID 53.0), and 48×20 jumped to 62.3 (non-level 80.6, post-event 64.2; self-tuning PID 56.2).",
-   "text_zh": "第七阶段第 30 轮（1.1 小时、356 次更新）在全部尺寸刷新全历史新高：12×5 首次实破 40 达 40.1 分（不带液位 44.4 分、不告知配对实时权重首破 4 达 4.1 分），24×10 升至 55.0 分（自整定PID 53.0 分），48×20 飙升至 62.3 分（不带液位 80.6 分、事件后首破 64 达 64.2 分，领先自整定PID 56.2 分）。"
+   "text": "Stage 7 r30 broke 40 on 12×5 (40.1), reached 55.0 on 24×10, and jumped to 62.3 on 48×20.",
+   "text_zh": "第七阶段第 30 轮在 12×5 首破 40（40.1）、24×10 达 55.0、48×20 飙升至 62.3。"
   },
   {
    "date": "2026-11-27 10:35",
@@ -522,20 +522,20 @@
   {
    "date": "2026-11-27 08:34",
    "tone": "good",
-   "text": "Stage 6 rounds 110–130 (5.1 h): 24×10 broke 54 for the first time at 54.6 (above self-tuning PID 53.0), 48×20 hit its lowest constraint violation rate yet (11.5%), and 12×5 levels reached 33.6. Controlled offline A/B tests proved that feeding exact delay-pipeline and Smith-predictor features into the privileged critic more than doubles gradient alignment (2.4×) on unseen long-delay plants.",
-   "text_zh": "第六阶段第 110–130 轮（5.1 小时）：24×10 历史首破 54 达 54.6 分（领先自整定PID 53.0 分），48×20 越限占比降至 11.5% 新低，12×5 带液位升至 33.6 分。离线受控对照实验证实，向特权价值网络输入延迟管道在途动作与 Smith 预测器终态特征，可将未见大纯滞后装置的梯度对齐度提高到原来的 2.4 倍。"
+   "text": "Stage 6 r110–130 broke 54 on 24×10 (54.6) and cut 48×20 violations to 11.5%; offline A/B tests showed delay-pipeline critic features 2.4× gradient alignment.",
+   "text_zh": "第六阶段第 110–130 轮在 24×10 破 54（54.6）、48×20 越限率降至 11.5%；离线实验证实输入在途延迟特征可使长滞后梯度对齐度提升 2.4 倍。"
   },
   {
    "date": "2026-11-27 07:34",
    "tone": "good",
-   "text": "Stage 6 round 100 (3.9 h, 1,197 updates) pushed both large plant batches to new highs: 48×20 climbed to 61.7 (levels 52.4, post-event 63.6; self-tuning PID 56.2) and 24×10 reached 53.9 (levels 54.3; self-tuning PID 53.0), while the privileged critic reached 86.2% explained variance.",
-   "text_zh": "第六阶段第 100 轮（3.9 小时、1,197 次更新）大尺寸装置再创新高：48×20 冲至 61.7 分（带液位 52.4 分、事件后 63.6 分；自整定PID 56.2 分），24×10 达到 53.9 分（带液位 54.3 分；自整定PID 53.0 分），特权价值网络预测解释方差升至 86.2%。"
+   "text": "Stage 6 r100 reached 61.7 on 48×20 and 53.9 on 24×10, with privileged critic explained variance at 86.2%.",
+   "text_zh": "第六阶段第 100 轮 48×20 升至 61.7、24×10 达 53.9，特权价值网络解释方差达 86.2%。"
   },
   {
    "date": "2026-11-27 07:05",
    "tone": "good",
-   "text": "Stage 6 round 90 (3.5 h): 48×20 broke 61 for the first time at 61.1 (+4.9 points above self-tuning PID 56.2), hidden-pairing held at 2.4, and raw 12×5 weights (39.3) surpassed EMA weights (39.1) across every sub-metric as cosine learning-rate decay took effect.",
-   "text_zh": "第六阶段第 90 轮（3.5 小时）：48×20 历史首次突破 61 达 61.1 分（领先自整定PID 56.2 分达 4.9 分），不告知配对稳在 2.4 分；随着余弦学习率退火生效，12×5 实时权重（39.3 分）全子项反超平均权重（39.1 分）。"
+   "text": "Stage 6 r90 broke 61 on 48×20 (61.1), while raw 12×5 weights (39.3) overtook EMA weights (39.1).",
+   "text_zh": "第六阶段第 90 轮 48×20 首破 61 达 61.1，12×5 实时权重（39.3）反超平均权重（39.1）。"
   },
   {
    "date": "2026-11-27 06:34",
@@ -546,8 +546,8 @@
   {
    "date": "2026-11-27 06:13",
    "tone": "good",
-   "text": "Zero-shot 8-family mechanistic exam (8 episodes each, 64 total, never trained on mechanistic plants) on Stage 6 round 40 averaged 57.5 with zero trips: Distillation column A 95.2 (ahead of static-model MPC 81.2 and self-tuning PID 38.3), BSM1 wastewater 87.5 (ahead of PID 86.2), Building heating 63.0, TEP 56.0, Quadruple tank 51.6, Exothermic CSTR 39.0, pH 37.7, and Debutanizer 30.2.",
-   "text_zh": "第六阶段第 40 轮权重（训练全程未见过任何机理装置）完成八类工业机理装置 8 回合零样本考核，平均分达 57.5 且 64 回合零跳停：精馏塔 A 达 95.2 分（超过静态模型MPC 的 81.2 与自整定PID 的 38.3）、BSM1 污水处理 87.5 分（超过自整定PID 的 86.2）、建筑供暖 63.0、TEP 56.0、四水箱 51.6、放热反应釜 39.0、pH 中和 37.7、脱丁烷塔 30.2。"
+   "text": "Stage 6 r40 zero-shot 8-family mechanistic exam averaged 57.5 with zero trips (Column A 95.2 vs. Static-model MPC 81.2, BSM1 87.5, TEP 56.0).",
+   "text_zh": "第六阶段第 40 轮权重在八类机理零样本考核均分 57.5 且零跳停（精馏塔 A 95.2 胜静态模型MPC 81.2、BSM1 87.5、TEP 56.0）。"
   },
   {
    "date": "2026-11-27 05:57",
@@ -564,20 +564,20 @@
   {
    "date": "2026-11-27 05:04",
    "tone": "good",
-   "text": "Stage 6 round 40 (1.5 h, 477 updates) reached 40.0 on 12×5 (+2.9 points in 1.5 h): levels 32.8, non-level 44.0, post-event 41.9, hidden-pairing crossed 2 for the first time (2.1), and 24×10 levels hit 54.6 (overall 53.2, surpassing self-tuning PID 53.0).",
-   "text_zh": "第六阶段第 40 轮（1.5 小时、477 次更新）在 12×5 触及 40.0 分（1.5 小时净涨 2.9 分）：带液位 32.8 分、不带液位 44.0 分、事件后 41.9 分、不告知配对首破 2 达 2.1 分；24×10 带液位升至 54.6 分，综合分达 53.2 超过自整定PID（53.0）。"
+   "text": "Stage 6 r40 reached 40.0 on 12×5 (blind 2.1) and 53.2 on 24×10 (levels 54.6).",
+   "text_zh": "第六阶段第 40 轮 12×5 触及 40.0（盲控首破 2 达 2.1）、24×10 达 53.2（带液位 54.6）。"
   },
   {
    "date": "2026-11-27 04:37",
    "tone": "good",
-   "text": "Stage 6 rounds 20–30 (1.1 h) broke records across every size: 12×5 climbed +1.8 points to 38.9 (levels 31.8, non-level 42.8, post-event first over 40 at 40.4), 48×20 broke 60 for the first time at 60.3 (self-tuning PID 56.2), and 24×10 held 53.1.",
-   "text_zh": "第六阶段第 20–30 轮（1.1 小时）全线刷新纪录：12×5 较本阶段起点大涨 1.8 分至 38.9 分（带液位 31.8 分、不带液位 42.8 分、事件后首破 40 达 40.4 分），48×20 首次突破 60 达 60.3 分（领先自整定PID 56.2 分），24×10 稳在 53.1 分。"
+   "text": "Stage 6 r20–30 lifted 12×5 to 38.9, broke 60 on 48×20 (60.3), and held 24×10 at 53.1.",
+   "text_zh": "第六阶段第 20–30 轮 12×5 升至 38.9、48×20 首破 60 达 60.3、24×10 稳在 53.1。"
   },
   {
    "date": "2026-11-27 03:49",
    "tone": "good",
-   "text": "Stage 6 round 10 (just 20 min, 117 updates) set four all-time highs: 24×10 jumped +1.4 points to 53.4 (first time past self-tuning PID 53.0), hidden-pairing reached 1.6, 12×5 non-level reached 41.5, and 48×20 reached 59.7.",
-   "text_zh": "第六阶段第 10 轮（仅跑 20 分钟、117 次更新）连创四项新高：24×10 猛涨 1.4 分达 53.4 分（首次超越自整定PID 参照 53.0 分），不告知配对升至 1.6 分，12×5 不带液位达 41.5 分，48×20 升至 59.7 分。"
+   "text": "Stage 6 r10 reached 53.4 on 24×10, 59.7 on 48×20, and 1.6 on blind pairing.",
+   "text_zh": "第六阶段第 10 轮 24×10 升至 53.4、48×20 升至 59.7、盲控升至 1.6。"
   },
   {
    "date": "2026-11-27 03:20",
@@ -600,8 +600,8 @@
   {
    "date": "2026-11-27 02:05",
    "tone": "good",
-   "text": "Stage 5 round 120 (4.6 h) pushed large plants to new highs: 48×20 reached 59.1 (+16.1 points from stage start; self-tuning PID 56.2) and 24×10 reached 52.0, while 12×5 held 37.1.",
-   "text_zh": "第五阶段第 120 轮（4.6 小时）大尺寸装置再破纪录：48×20 冲至 59.1 分（较起点暴涨 16.1 分，领先自整定PID 56.2 分），24×10 达 52.0 分，12×5 稳在 37.1 分。"
+   "text": "Stage 5 r120 pushed 48×20 to 59.1 (+16.1 from stage start), 24×10 to 52.0, and 12×5 to 37.1.",
+   "text_zh": "第五阶段第 120 轮 48×20 冲至 59.1（较起点 +16.1）、24×10 达 52.0、12×5 稳在 37.1。"
   },
   {
    "date": "2026-11-27 01:35",
@@ -612,8 +612,8 @@
   {
    "date": "2026-11-27 01:09",
    "tone": "good",
-   "text": "Stage 5 rounds 90–100 (3.8 h, 3.57M steps) set highs across every batch: 12×5 36.2 (levels 29.6, non-level 39.8), 24×10 51.2, and 48×20 58.1 (+15.1 points from stage start, ahead of self-tuning PID 56.2).",
-   "text_zh": "第五阶段第 90–100 轮（3.8 小时、357 万步）全线刷新纪录：12×5 达 36.2 分（带液位 29.6、不带液位 39.8），24×10 达 51.2 分，48×20 达 58.1 分（较本阶段起点大涨 15.1 分，已超自整定PID 56.2 分）。"
+   "text": "Stage 5 r90–100 lifted 12×5 to 36.2, 24×10 to 51.2, and 48×20 to 58.1.",
+   "text_zh": "第五阶段第 90–100 轮 12×5 达 36.2、24×10 达 51.2、48×20 达 58.1。"
   },
   {
    "date": "2026-11-27 00:35",
@@ -624,8 +624,8 @@
   {
    "date": "2026-11-27 00:05",
    "tone": "good",
-   "text": "Stage 5 rounds 50–70 (2.7 h) crossed three milestones: 12×5 rose to 35.4, 24×10 crossed 50 for the first time (51.0), and 48×20 surged to 57.2 (overtaking self-tuning PID 56.2 for the first time).",
-   "text_zh": "第五阶段第 50–70 轮（2.7 小时）连跨三大台阶：12×5 升至 35.4 分，24×10 首次破 50 达 51.0 分，48×20 冲上 57.2 分（历史上首次超过同批自整定PID 的 56.2 分）。"
+   "text": "Stage 5 r50–70 lifted 12×5 to 35.4, broke 50 on 24×10 (51.0), and reached 57.2 on 48×20.",
+   "text_zh": "第五阶段第 50–70 轮 12×5 升至 35.4、24×10 首破 50 达 51.0、48×20 冲上 57.2。"
   },
   {
    "date": "2026-11-26 22:53",
@@ -823,21 +823,21 @@
  "runs": [],
  "sim_rl": {
   "state": "training",
-  "pill": "DenseAPC v2 resuming on RTX 4090 (baolong); RTX 5090 (guomao) resumes 10:30 CST after quiet hours",
-  "pill_zh": "DenseAPC v2 单卡 RTX 4090（baolong）恢复持久化续训中；RTX 5090（guomao）明早 10:30 静音窗后恢复",
-  "title": "DenseAPC v2 black-box RL (NeuralPairMemory + Online DAgger + calibrated TD3+BC Critic)",
-  "title_zh": "DenseAPC v2 黑盒强化学习续训中（NeuralPairMemory + 漂移/故障在线 DAgger + 校准 TD3+BC 逐 CV Critic）",
-  "text": "RTX 4090 (baolong, 8.5M 12×5 gate, 24×7, eval-every=50) has resumed persistent training on the recalibrated 720-step AIOGym Bench targeting robust Static-model MPC (58.6). RTX 5090 (guomao, 25M multi-size) rebooted unexpectedly around 20:15 CST and enters the 00:00–10:30 CST quiet window, so its recovery is scheduled for 10:30 CST tomorrow.",
-  "text_zh": "baolong（RTX 4090，8.5M 12×5 门禁，全天候，每 50 轮评测）已恢复持久化续训，面向校准版 720 步 AIOGym Bench 对标鲁棒静态模型MPC（58.6）；guomao（RTX 5090，25M 全规模）因 20:15 意外整机重启且进入 00:00–10:30 夜间静音窗，顺延至明早 10:30 排查并恢复。",
+  "pill": "4090 training live · 5090 resumes 10:30 CST",
+  "pill_zh": "4090 单卡续训中 · 5090 明早 10:30 恢复",
+  "title": "DenseAPC v2 black-box RL",
+  "title_zh": "DenseAPC v2 黑盒强化学习",
+  "text": "RTX 4090 (baolong, 12×5 gate) is training continuously on the recalibrated 720-step AIOGym Bench targeting Static-model MPC (58.6). RTX 5090 (guomao, 25M multi-size) resumes after the 00:00–10:30 CST quiet window.",
+  "text_zh": "baolong（RTX 4090，12×5 门禁）全天候续训中，对标校准版 720 步 AIOGym Bench 的静态模型MPC（58.6）；guomao（RTX 5090，25M 全规模）将在 00:00–10:30 夜间静音窗结束后恢复。",
   "expected_replay": "2026-12-04T06:00:00+08:00"
  },
  "tables": [
   {
    "chart": true,
-   "title": "Official AIOGym Bench tracks (0–100 scale, 720 steps, Stage 15B r50 public release)",
-   "title_zh": "AIOGym Bench 官方各赛道基准分（0–100 分制，720 步，第十五阶段 B 第 50 轮）",
-   "note": "0 = valves frozen, 100 = causal oracle MPC. 7-track main mean: Model 46.4 vs. robust Static-model MPC 58.6 (Model 100% safe on all 5 synthetic + 6 industrial tracks; 85.7% safe on 14 MIT mech matching robust MPC 85.7%). Blind unpaired-12x5 (64 units): Model −11.6 (100% safe).",
-   "note_zh": "0 = 阀门不动，100 = 因果 oracle MPC。7 条主赛道均分：模型 46.4 vs 鲁棒静态模型MPC 58.6（模型在全部 5 条合成赛道与 6 族工业机理均为 100% 零跳停；14 族留出机理安全率 85.7% 与鲁棒 MPC 持平）。隐藏配对盲控 unpaired-12x5（64 台）：模型 −11.6（零跳停）。",
+   "title": "Official AIOGym Bench tracks (0–100 scale, 720 steps)",
+   "title_zh": "AIOGym Bench 官方 7 主赛道基准分（720 步，0–100 分制）",
+   "note": "7-track mean: Model 46.4 vs. Static-model MPC 58.6 (100% safe on all 5 synthetic + 6 industrial tracks; 85.7% on 14 MIT mech). Blind unpaired-12x5: −11.6 (100% safe).",
+   "note_zh": "7 主赛道均分：模型 46.4 vs 静态模型MPC 58.6（5 条合成与 6 族工业机理均 100% 零跳停；14 族留出机理安全率 85.7%）。隐藏配对盲控：−11.6（零跳停）。",
    "cols": [
     [
      "Eval · Industrial mech (6)",
@@ -902,10 +902,10 @@
   {
    "chart": true,
    "dots": true,
-   "title": "All 20 unseen mechanistic scenes with realistic industrial drift (0–100 AIOGym Bench, 720 steps)",
-   "title_zh": "评测 · 全部 20 族未见机理场景零样本成绩（真实工业漂移 + 鲁棒静态MPC，720 步，0–100 分制）",
-   "note": "All 20 evaluation ODE/DAE scenes excluded from training (14 MIT + 6 attributed; realistic ±35%–65% valve authority drift + dead-time shift; audited causal oracle MPC = 100.0, zero >100). Green dot = Model (15B r50), blue tick = robust static-model MPC (frozen t=0 model), dashed = oracle MPC (100).",
-   "note_zh": "全部 20 族评测机理装置训练全程零接触（14 族 MIT + 6 族署名；真实工厂 ±35%–65% 阀特性漂移与滞后漂移；经审计因果 oracle MPC 全员 100.0、无超 100 失真）。绿点为模型（15B r50），蓝杠为鲁棒静态模型MPC（冻结 t=0 模型），虚线为 oracle MPC（100 分）。",
+   "title": "All 20 unseen mechanistic scenes with realistic drift (720 steps)",
+   "title_zh": "评测 · 全部 20 族未见机理场景零样本成绩（真实漂移，720 步）",
+   "note": "All 20 evaluation ODE/DAE scenes excluded from training (14 MIT + 6 attributed; ±35%–65% drift; causal oracle MPC = 100.0). Green dot = Model (15B r50), blue tick = Static-model MPC, dashed = oracle MPC.",
+   "note_zh": "全部 20 族评测机理与训练硬隔离（14 族 MIT + 6 族署名；±35%–65% 漂移；因果 oracle MPC = 100.0）。绿点为模型（15B r50），蓝杠为静态模型MPC，虚线为 oracle MPC。",
    "cols": [
     [
      "Methanol column",
@@ -1047,10 +1047,10 @@
   },
   {
    "chart": true,
-   "title": "External independent commercial simulators (same AIOGym Bench 0–100 scale, 0 = Hold, 100 = causal oracle MPC)",
-   "title_zh": "外部独立商业动态仿真零样本成绩（与 AIOGym Bench 同口径：0 = 阀门不动，100 = 因果 oracle MPC）",
-   "note": "6 industrial-drift episodes per simulator (valve authority drift + residence-time transport delay + actuator slew degradation; 5/5 referee & anchor audits PASS). Model is 100% zero-trip safe on both NeqSim 3.30 (+50.7 vs. MPC) and DWSIM 10.3 (+83.6 vs. MPC, where MPC trips on 1/6 episode).",
-   "note_zh": "两款外部商业仿真各 6 个含真实漂移回合（阀门流量特性漂移 + 滞留纯滞后增大 + 执行器速率退化；全部 5 项物理裁判与锚点审计 PASS）。模型在 NeqSim 3.30（领先静态模型MPC +50.7）与 DWSIM 10.3（领先 +83.6，MPC 跳停 1/6 回合）均 100% 零跳停。",
+   "title": "External independent commercial simulators (same 0–100 scale)",
+   "title_zh": "外部独立商业动态仿真零样本成绩（同口径 0–100 分制）",
+   "note": "6 industrial-drift episodes per simulator: Model is 100% safe on NeqSim 3.30 (+50.7 vs. Static-model MPC) and DWSIM 10.3 (+83.6 vs. MPC, which trips 1/6).",
+   "note_zh": "各 6 个含真实漂移回合：模型在 NeqSim 3.30（领先静态模型MPC +50.7）与 DWSIM 10.3（领先 +83.6，MPC 跳停 1/6）均 100% 零跳停。",
    "cols": [
     [
      "NeqSim 3.30 (5×5 Oil-Gas)",
@@ -1083,10 +1083,10 @@
    ]
   },
   {
-   "title": "Black-box RL milestones on all 8 official 720-step AIOGym Bench tracks (0–100 scale)",
-   "title_zh": "黑盒强化学习里程碑（全 8 条官方 720 步 AIOGym Bench 赛道，0–100 分制）",
-   "note": "Strictly paired 720-step scores on identical frozen unseen packs and audited causal oracle MPC anchors (0 = Hold, 100 = oracle MPC). Public release Stage 15B r50 lifts 7-track mean +4.3 over previous public r82 (46.4 vs. 42.1; robust static-model MPC 58.6).",
-   "note_zh": "全 8 条冻结未见赛道 720 步同场配对实测（0 = 阀门不动，100 = 因果 oracle MPC）。公开版 15B r50 将 7 主赛道均分较旧公开版 r82 拉升 +4.3（46.4 vs 42.1；鲁棒静态模型MPC 为 58.6）。",
+   "title": "Black-box RL milestones across all 8 official 720-step tracks",
+   "title_zh": "黑盒强化学习里程碑（全 8 条官方 720 步赛道）",
+   "note": "Stage 15B r50 lifts 7-track mean +4.3 over previous public r82 (46.4 vs. 42.1; Static-model MPC 58.6). Paired frozen packs with audited causal oracle MPC = 100.",
+   "note_zh": "公开版 15B r50 将 7 主赛道均分较旧版 r82 拉升 +4.3（46.4 vs 42.1；静态模型MPC 为 58.6）。全 8 条冻结未见赛道同场配对实测。",
    "rowhead": "AIOGym Bench Track",
    "rowhead_zh": "AIOGym Bench 赛道",
    "cols": [
@@ -1107,7 +1107,7 @@
      "15B 第 50 轮"
     ],
     [
-     "Static MPC",
+     "Static-model MPC",
      "静态模型MPC"
     ]
    ],
@@ -1244,14 +1244,14 @@
  "train_labels": [
   {
    "prefix": "dense-apc-v2-gate",
-   "en": "RTX 4090 · DenseAPC v2 (8.5M 12×5 gate)",
-   "zh": "RTX 4090 · DenseAPC v2（8.5M 12×5 门禁）",
+   "en": "RTX 4090 · DenseAPC v2 (12×5 gate)",
+   "zh": "RTX 4090 · 4090 门禁 DenseAPC v2（12×5）",
    "show": true
   },
   {
    "prefix": "dense-apc-v2-scale",
    "en": "RTX 5090 · DenseAPC v2 (25M multi-size)",
-   "zh": "RTX 5090 · DenseAPC v2（25M 全规模）",
+   "zh": "RTX 5090 · 5090 全规模 DenseAPC v2",
    "show": true
   },
   {
@@ -1346,38 +1346,38 @@
   },
   {
    "prefix": "sq-nodiff-13e",
-   "en": "Cloud 96 GB · Stage 13E Full-Context + H5-Log PPO",
-   "zh": "云端 96 GB · 第十三阶段 E 全窗口 + H5-log PPO",
+   "en": "Cloud 96 GB · Stage 13E Full-Context + Bench-Log PPO",
+   "zh": "云端 96 GB · 第十三阶段 E 全窗口 + 基准对数 PPO",
    "show": false
   },
   {
    "prefix": "muloco-nd13e-g",
-   "en": "Local RTX 5090 · Stage 13E Full-Context + H5-Log PPO",
-   "zh": "本地 RTX 5090 · 第十三阶段 E 全窗口 + H5-log PPO",
+   "en": "Local RTX 5090 · Stage 13E Full-Context + Bench-Log PPO",
+   "zh": "本地 RTX 5090 · 第十三阶段 E 全窗口 + 基准对数 PPO",
    "show": false
   },
   {
    "prefix": "muloco-nd13e-b",
-   "en": "Local RTX 4090 · Stage 13E Full-Context + H5-Log PPO",
-   "zh": "本地 RTX 4090 · 第十三阶段 E 全窗口 + H5-log PPO",
+   "en": "Local RTX 4090 · Stage 13E Full-Context + Bench-Log PPO",
+   "zh": "本地 RTX 4090 · 第十三阶段 E 全窗口 + 基准对数 PPO",
    "show": false
   },
   {
    "prefix": "sq-nodiff-13d",
-   "en": "Cloud 96 GB · Stage 13D Exact H5-Score PPO",
-   "zh": "云端 96 GB · 第十三阶段 D 原生 H5 分制 PPO",
+   "en": "Cloud 96 GB · Stage 13D Exact Bench-Score PPO",
+   "zh": "云端 96 GB · 第十三阶段 D 原生基准分制 PPO",
    "show": false
   },
   {
    "prefix": "muloco-nd13d-g",
-   "en": "Local RTX 5090 · Stage 13D Exact H5-Score PPO",
-   "zh": "本地 RTX 5090 · 第十三阶段 D 原生 H5 分制 PPO",
+   "en": "Local RTX 5090 · Stage 13D Exact Bench-Score PPO",
+   "zh": "本地 RTX 5090 · 第十三阶段 D 原生基准分制 PPO",
    "show": false
   },
   {
    "prefix": "muloco-nd13d-b",
-   "en": "Local RTX 4090 · Stage 13D Exact H5-Score PPO",
-   "zh": "本地 RTX 4090 · 第十三阶段 D 原生 H5 分制 PPO",
+   "en": "Local RTX 4090 · Stage 13D Exact Bench-Score PPO",
+   "zh": "本地 RTX 4090 · 第十三阶段 D 原生基准分制 PPO",
    "show": false
   },
   {
@@ -1484,8 +1484,8 @@
   }
  ],
  "exam_note": {
-  "en": "All charts, tables, evolution curve endpoints, all 5 replays, and open weights are aligned to Stage 15B r50 on the upgraded 720-step AIOGym Bench (0 = valves frozen, 100 = causal oracle MPC; industrial plant-model drift active on all mechanistic & external commercial suites; prior 360-step zero-drift scores are superseded).",
-  "zh": "下方全部图表、进化曲线、5 组 720 步动态回放及开源权重均严格统一为第十五阶段 B 第 50 轮在升级版 AIOGym Bench 上的配对实测（0 = 阀门不动，100 = 因果 oracle MPC；机理与商业仿真均含真实工业工况漂移；此前 360 步无漂移旧成绩已作废）。"
+  "en": "Every chart, curve, and replay aligns to Stage 15B r50 on the 720-step AIOGym Bench (0 = valves frozen, 100 = causal oracle MPC; ±35%–65% industrial drift active; prior uncalibrated scores superseded).",
+  "zh": "全部图表、曲线与 5 组回放均对齐公开版 15B r50 在 720 步 AIOGym Bench 上的实测（0 = 阀门不动，100 = 因果 oracle MPC；已开启 ±35%–65% 工业漂移；此前未校准旧成绩作废）。"
  },
  "curve": {
   "title": "Black-box RL official AIOGym Bench 0–100 lineage (720 steps, 12B r0→82 → 14 r8 → 15B r10→r50 [151])",
