@@ -1,5 +1,5 @@
 {
- "as_of": "2026-12-03T17:18:00+08:00",
+ "as_of": "2026-12-03T19:00:00+08:00",
  "status": {
   "pill": "AIOGym Bench upgraded (720 steps + industrial drift + NeqSim/DWSIM) · Stage 15B r50 leads static-model MPC (44.1 vs. 43.8)",
   "pill_zh": "AIOGym Bench 全面升级（720 步 + 工业工况漂移 + 商业仿真同口径）· 公开版 15B r50 7 赛道均分反超静态模型MPC（44.1 vs 43.8）"
@@ -9,16 +9,16 @@
   "finding": "Model leads static-model MPC by +37.9 on 6 attributed industrial scenes (85.9 vs. 48.0, 100% safe), +27.1 on permanent drift (66.3 vs. 39.2), +21.3 on 14 MIT unseen mechanistic scenes (23.0 vs. 1.7), +50.7 on external NeqSim 3.30 (83.0 vs. 32.3, 100% safe), and +83.6 on external DWSIM 10.3 (45.0 vs. −38.6, 100% safe), with zero scores >100 across all 20 unseen mechanistic families.",
   "bottleneck_title": "Honest gaps remain on standard/large synthetic MIMO, concurrent faults, blind pairing, and 3 extreme-drift mechanistic units.",
   "bottleneck": "Model still trails static-model MPC on synth-12x5 (54.0 vs. 69.8), synth-24x10 (27.4 vs. 62.4), synth-48x20 (26.9 vs. 39.4), fault-12x5 (25.2 vs. 46.1), and blind unpaired-12x5 (−11.6), and trips on 3/14 severe-drift held-out mechanistic units (boiler, btcol, fccu) — confirming the five structural bottlenecks diagnosed in scalar G=4 GRPO + DeltaNet.",
-  "next_title": "Launch next-gen zero-differentiable dense-gradient training across dual GPUs (RTX 4090 + RTX 5090).",
-  "next": "With AIOGym Bench, external NeqSim/DWSIM audits, and all 5 dynamic replays locked, resume dual-GPU black-box training (`torch.no_grad()`): expose zone stiffness & unpaired SIGN=0, replace DeltaNet with in-context dynamics/gain supervision + wider lag coverage, and drive per-MV gradients via a training-side Per-CV Privileged Critic."
+  "next_title": "Launch next-gen dense-gradient RL training across dual GPUs (RTX 4090 + RTX 5090).",
+  "next": "With AIOGym Bench, external NeqSim/DWSIM audits, and all 5 dynamic replays locked, resume dual-GPU black-box RL training: expose zone stiffness & unpaired SIGN=0, replace DeltaNet with in-context dynamics/gain supervision + wider lag coverage, and drive per-MV gradients via a training-side Per-CV Privileged Critic."
  },
  "insights_zh": {
   "finding_title": "升级后的 720 步 AIOGym Bench（含真实工业漂移与外部商业仿真同口径）实测：公开版 15B r50 在 7 主赛道均分反超静态模型MPC（44.1 vs 43.8），并在全部漂移与真实装置考场大幅领先。",
   "finding": "在统一 0=阀门不动、100=因果 oracle MPC 刻度下，模型在 6 族工业机理领先 +37.9（85.9 vs 48.0，100% 安全）、永久漂移领先 +27.1（66.3 vs 39.2）、14 族留出机理领先 +21.3（23.0 vs 1.7）、外部商业仿真 NeqSim 3.30 领先 +50.7（83.0 vs 32.3，100% 安全）、DWSIM 10.3 领先 +83.6（45.0 vs −38.6，100% 安全），且 20 族未见机理无一例超 100 分锚点失真。",
   "bottleneck_title": "常规/大规模合成多变量、并发故障、盲控及 3 台强漂移机理装置仍有明确短板。",
   "bottleneck": "模型在标准 12×5（54.0 vs 69.8）、24×10（27.4 vs 62.4）、48×20（26.9 vs 39.4）、并发故障（25.2 vs 46.1）与盲控（−11.6）仍落后于静态模型MPC，且在强漂移留出机理中仍有 3/14 台跳停（boiler、btcol、fccu），印证了标量 GRPO 低信噪比、DeltaNet 失效与区间刚度盲区五大根因。",
-  "next_title": "完成基准发布后，立即启用双卡（RTX 4090 + RTX 5090）启动下一代零可微稠密梯度黑盒训练。",
-  "next": "坚持 Hflash 零可微纯前向（torch.no_grad()）与部署端单一神经网络，补齐区间容差刚度并修复盲控 SIGN=0，以纯神经在线辨识表征与长滞后覆盖替代 DeltaNet，并用训练侧逐 CV 分解特权 Critic 驱动稠密逐阀动作梯度。"
+  "next_title": "完成基准发布后，立即启用双卡（RTX 4090 + RTX 5090）启动下一代稠密梯度黑盒强化学习训练。",
+  "next": "保持部署端单一纯神经网络，补齐区间容差刚度并修复盲控 SIGN=0，以纯神经在线辨识表征与长滞后覆盖替代 DeltaNet，并用训练侧逐 CV 分解特权 Critic 驱动稠密逐阀动作梯度。"
  },
  "timeline": [
   {
@@ -813,11 +813,11 @@
   "state": "paused",
   "pill": "AIOGym Bench upgrade complete · preparing dual-GPU next-gen black-box training",
   "pill_zh": "AIOGym Bench 升级与重测收官 · 准备双卡启动下一代黑盒训练",
-  "title": "Benchmark & external commercial sim audit complete; ready for next-gen dense-gradient training on RTX 4090 + RTX 5090",
-  "title_zh": "全套基准与外部商业仿真升级审计完毕，即将启用 RTX 4090 + RTX 5090 启动下一代零可微稠密梯度训练",
-  "text": "Stage 16 GRPO and the initial dense PoC are archived; RTX 4090 (baolong) and RTX 5090 (guomao, daytime only) are ready to launch the next-gen zero-differentiable dense-gradient run evaluated directly on the upgraded 720-step AIOGym Bench.",
-  "text_zh": "第十六阶段 GRPO 与首轮 PoC 已停训归档；baolong（RTX 4090）与 guomao（RTX 5090，夜间 00:00–10:30 严格静音）就绪，即将启动面向新版 720 步 AIOGym Bench 的下一代零可微稠密梯度黑盒训练。",
-  "paused_since": "2026-12-03T17:18:00+08:00"
+  "title": "Benchmark & external commercial sim audit complete; ready for next-gen dense-gradient RL on RTX 4090 + RTX 5090",
+  "title_zh": "全套基准与外部商业仿真升级审计完毕，即将启用 RTX 4090 + RTX 5090 启动下一代稠密梯度强化学习训练",
+  "text": "Stage 16 GRPO and the initial dense PoC are archived; RTX 4090 (baolong) and RTX 5090 (guomao, daytime only) are ready to launch the next-gen dense-gradient RL run evaluated directly on the upgraded 720-step AIOGym Bench.",
+  "text_zh": "第十六阶段 GRPO 与首轮 PoC 已停训归档；baolong（RTX 4090）与 guomao（RTX 5090，夜间 00:00–10:30 严格静音）就绪，即将启动面向新版 720 步 AIOGym Bench 的下一代稠密梯度黑盒强化学习训练。",
+  "paused_since": "2026-12-03T19:00:00+08:00"
  },
  "tables": [
   {
