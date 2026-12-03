@@ -6,7 +6,7 @@
 核验与门禁另见 `docs/verification-policy.md`：只保留六项检查，不要加回哈希冻结和收据链。
 发布版本的保留规则见 `docs/site-release-retention.md`。
 Colab 上跑任务（Mac 起跑、断了自动换机续跑）见 `docs/colab.md`。
-叫法（Mercy 11-14，2026-12-02 修订）：README、文档、模型卡和网站上，我们的网络叫“模型”；知道装置真相、当 100 分的叫“oracle MPC”，准确模型、不更新的 DMC 叫“静态模型MPC”，自己做测试的叫“阶跃测试 + 静态模型MPC”。**评测基准统一叫 `AIOGym Bench`（严禁在网页、文档、README、Studio、模型卡中再写 `H5` / `H5 v2` / `AIOGym-Bench H5`）。自整定PID（`SIMCPI`）已于 2026-12-02 按 Mercy 指令项目级全面剔除**（Hflash、Studio、bench、训练、网站、文档均不再保留，参照只用静态模型MPC 与 oracle MPC）。**严禁在任何表格或外部商业仿真中把 100 分锚点偷换为静态模型MPC，也严禁把旧轮次权重与当前版混放；外部商业仿真一律与 AIOGym Bench 同口径（0 = 不动，100 = 因果 oracle MPC）。** 代码里的其余名字不改。
+叫法（Mercy 11-14，2026-12-02 / 12-03 修订）：README、文档、模型卡和网站上，我们的网络叫“模型”；知道装置真相、当 100 分的叫“oracle MPC”，准确模型、不更新的 DMC 叫“静态模型MPC”，自己做测试的叫“阶跃测试 + 静态模型MPC”。**评测基准统一叫 `AIOGym Bench`（严禁在网页、文档、README、Studio、模型卡中再写 `H5` / `H5 v2` / `AIOGym-Bench H5`）。自整定PID（`SIMCPI`）已于 2026-12-02 按 Mercy 指令项目级全面剔除**（Hflash、Studio、bench、训练、网站、文档均不再保留，参照只用静态模型MPC 与 oracle MPC）。**严禁在网页、文档、README、模型卡或汇报中再写“零可微”“可微/不可微”“不穿仿真求导”这类措辞**（按 2026-12-03 Mercy 指令，直接叫“黑盒强化学习 / 强化学习训练”即可，无需再提可微）。**严禁在任何表格或外部商业仿真中把 100 分锚点偷换为静态模型MPC，也严禁把旧轮次权重与当前版混放；外部商业仿真一律与 AIOGym Bench 同口径（0 = 不动，100 = 因果 oracle MPC）。** 代码里的其余名字不改。
 文档（Mercy 11-12：“去掉过时内容，保持简洁最新”）：README、`docs/`、`release/` 的模型卡只写现行做法和结论，只说重点；过时内容直接删，git 历史留着。实验经过不进 `docs/sim.md`；预登记写在 `docs/heldout.md`，判完就删。
 
 ## 根本原则（Mercy 2026-11-10 定，高于本文件其余各条）
@@ -134,9 +134,9 @@ Colab 上跑任务（Mac 起跑、断了自动换机续跑）见 `docs/colab.md`
 - 不要让用户做文字确认。
 - 服务器 `/home/ubuntu` 下的旧 `aio-*.tar.gz` 未经用户同意不清理。
 
-### 算力、零可微主线与 Hflash 仓库同步硬约束（Mercy 2026-11-29 定）
+### 算力、训练主线与 Hflash 仓库同步硬约束（Mercy 2026-11-29 定，12-03 修订）
 
-- **训练路线**：训练侧彻底放弃“穿过可微仿真器做截断 BPTT”，全面采用“零可微黑盒仿真（`torch.no_grad()`）+ 在线跟师纠偏（Online DAgger）→ 黑盒非对称强化学习（Belief-Aware Asymmetric PPO / GRPO）”。严禁将 `mech-heldout`（14 族）、`contrib_suite`（6 族）或外部 NeqSim / DWSIM 考题掺入训练池。
+- **训练路线**：仿真侧全程黑盒前向运行（`torch.no_grad()`），训练只做标准强化学习 / 在线纠偏（Online DAgger / PPO / GRPO / 稠密 Critic 强化学习），不再对仿真器求导。严禁将 `mech-heldout`（14 族）、`contrib_suite`（6 族）或外部 NeqSim / DWSIM 考题掺入训练池。
 - **Hflash 公开仓库同步**：凡涉及仿真环境、装置先验、机理库或 benchmark（`hflash/**`、`tests_hflash/**`、`docs/hflash.md`、`docs/aiogym-bench.md` 等）的变更，合并到 `main` 前必须通过 `python -m hflash.bench check` 及 `pytest tests_hflash/test_core_and_engine.py tests_hflash/test_standalone_export.py tests/test_sync_hflash.py`，确保 `.github/workflows/sync-hflash.yml`（或 `scripts/sync_hflash.py`）持续同步更新独立仓库 `M3rcyzzz/Hflash`，长期保持该仓库新鲜度与逐字节纯净。
 - **算力与静音铁律**：
   1. **绝不把 Mac 当算力**（Mac 易发烫）：Mac 仅跑 `<1%` CPU 的轻量协调中枢（`diloco_hub`）与监控调度，不在 Mac 上跑任何训练、本地验证或消融评估；

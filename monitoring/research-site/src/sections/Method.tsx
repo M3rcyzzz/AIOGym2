@@ -19,11 +19,11 @@ const HFLASH_URL = "https://github.com/M3rcyzzz/Hflash"
 
 const HFLASH_ROLES: { tag: Item; h: Item; t: Item }[] = [
   {
-    tag: ["Training · forward-only", "训练 · 纯前向黑盒"],
+    tag: ["Training · black-box RL", "训练 · 黑盒闭环采样"],
     h: ["18 mechanistic scenes + 9 generated scenes", "18 族机理场景 + 9 类生成场景"],
     t: [
-      "Training splits cleanly into two parts: 75% generated scenes across 12×5, 24×10, and 48×20 (9 families covering long dead time, nonlinearity, sudden unmeasured load shocks, hard limits, and faults) + 25% mechanistic scenes (18 ODE/DAE industrial units). Strictly forward-only simulation—no gradients flow through physics.",
-      "训练场景清晰分为两部分：75% 为生成场景（跨 12×5、24×10、48×20 的 9 类程序化多变量场景，覆盖长纯滞后、强非线性、突发不可测负荷冲击、硬约束与故障），25% 为机理场景（18 族真实微分方程装置）；全程纯黑盒前向运行，不穿过仿真求导。",
+      "Training splits cleanly into two parts: 75% generated scenes across 12×5, 24×10, and 48×20 (9 families covering long dead time, nonlinearity, sudden unmeasured load shocks, hard limits, and faults) + 25% mechanistic scenes (18 ODE/DAE industrial units), rolled out closed-loop as a standard black-box RL environment.",
+      "训练场景清晰分为两部分：75% 为生成场景（跨 12×5、24×10、48×20 的 9 类程序化多变量场景，覆盖长纯滞后、强非线性、突发不可测负荷冲击、硬约束与故障），25% 为机理场景（18 族真实微分方程装置），作为标准黑盒强化学习环境闭环采样。",
     ],
   },
   {

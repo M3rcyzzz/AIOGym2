@@ -252,10 +252,10 @@ function TrainingSvg() {
           {tr("Decoupled Rollout & Learn", "采样与训练彻底解耦")}
         </text>
         <text x="126" y="210" textAnchor="middle" fontSize="11.5" fill="#cbd5e1">
-          {tr("Rollout: forward-only (no_grad)", "采样：纯前向黑盒（不建求导图）")}
+          {tr("Rollout: black-box closed-loop", "采样：黑盒闭环交互")}
         </text>
         <text x="126" y="227" textAnchor="middle" fontSize="11.5" fill="#cbd5e1">
-          {tr("Update: parallel Transformer", "更新：整段并行 Transformer 反向")}
+          {tr("Update: parallel Transformer", "更新：整段并行 Transformer 更新")}
         </text>
 
         {/* Right big dashed box: Training & Evaluation Infrastructure (removed at deployment) */}
@@ -271,8 +271,8 @@ function TrainingSvg() {
         <line x1="324" y1="128" x2="244" y2="128" stroke="var(--fx-black)" strokeWidth="1.8" markerEnd="url(#t-ink)" />
         <text x="280" y="146" textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--fx-black)">{tr("o_t", "读数 o_t")}</text>
         <rect x="247" y="160" width="52" height="34" rx="5" fill="var(--ok-bg)" stroke="var(--chart-3)" />
-        <text x="273" y="175" textAnchor="middle" fontSize="11" fontWeight="700" fill="var(--ok)">{tr("no_grad", "纯黑盒")}</text>
-        <text x="273" y="189" textAnchor="middle" fontSize="10.5" fill="var(--ok)">{tr("black-box", "无反传")}</text>
+        <text x="273" y="175" textAnchor="middle" fontSize="11" fontWeight="700" fill="var(--ok)">{tr("black-box", "黑盒")}</text>
+        <text x="273" y="189" textAnchor="middle" fontSize="10.5" fill="var(--ok)">{tr("closed-loop", "闭环")}</text>
 
         {/* CENTER STAR BOX: Hflash Open-Source Black-Box Simulator & Benchmark */}
         <rect x="324" y="56" width="346" height="272" rx="9" fill="#f0f7ff" stroke="var(--chart-1)" strokeWidth="2" />
@@ -436,10 +436,10 @@ const NET_NOTES: { h: Item; t: Item }[] = [
 
 const TRAIN_NOTES: { h: Item; t: Item }[] = [
   {
-    h: ["Where Hflash sits — and why simulation is strictly black-box", "Hflash 的位置：为什么改为纯黑盒仿真"],
+    h: ["Where Hflash sits in training and evaluation", "Hflash 在训练与评测中的角色"],
     t: [
-      "Hflash is our open-source high-throughput process simulator and benchmark suite, split cleanly into Training (18 mechanistic + 9 generated scenes) and Evaluation (20 unseen mechanistic scenes + frozen tracks). Calling Hflash strictly forward-only (torch.no_grad) unlocks all 18 mechanistic training scenes while keeping all 20 evaluation mechanistic scenes and external NeqSim/DWSIM strictly isolated.",
-      "Hflash 是我们开源的高吞吐过程仿真与基准平台，全部场景统一只分为「训练（18 机理场景 / 9 生成场景）」与「评测（20 未见机理场景 + 冻结赛道）」。改为纯前向黑盒调用 Hflash（完全不穿仿真求导）后，18 族训练机理场景得以直接参与训练，同时 20 族评测机理场景及外部 NeqSim / DWSIM 严格隔离。",
+      "Hflash is our open-source high-throughput process simulator and benchmark suite, split cleanly into Training (18 mechanistic + 9 generated scenes) and Evaluation (20 unseen mechanistic scenes + frozen tracks). Running Hflash as a standard black-box simulator unlocks all 18 mechanistic training scenes while keeping all 20 evaluation mechanistic scenes and external NeqSim/DWSIM strictly isolated.",
+      "Hflash 是我们开源的高吞吐过程仿真与基准平台，全部场景统一只分为「训练（18 机理场景 / 9 生成场景）」与「评测（20 未见机理场景 + 冻结赛道）」。全部 18 族训练机理场景直接以黑盒环境参与强化学习训练，同时 20 族评测机理场景及外部 NeqSim / DWSIM 严格隔离。",
     ],
   },
   {
