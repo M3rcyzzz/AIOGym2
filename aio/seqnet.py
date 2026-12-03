@@ -1057,6 +1057,11 @@ def ctx_size(ncv, nmv, w=W, mem=0, edge=0, rel=0):
     return w*(size(ncv, nmv)+nmv)+1+(ncv+nmv)*mem+ncv*nmv*edge+(rel_state_size(ncv, nmv) if rel else 0)
 
 
+def _tensor_ver(t):
+    """Return tensor `_version` when tracked; None for `torch.inference_mode()` inference tensors."""
+    return None if t.is_inference() else t._version
+
+
 class Room:
     """What the time attention needs of the last decisions of a batch of plants, kept so that a new decision is the only
     one computed: per layer the keys (turned to their positions) and values of the w+1 last, in a ring (bfloat16
@@ -1065,10 +1070,17 @@ class Room:
 
     def __init__(self, layers, b, N, h, S, dh, dev):
         dt = torch.bfloat16 if dev.type == 'cuda' else torch.float32                       # (not float16: past 65504 a key turns inf, the moves NaN; sq-big-s1 11-20)
-        self.K = [torch.zeros(b*N, h, S, dh, device=dev, dtype=dt) for _ in range(layers)]
-        self.V = [torch.zeros(b*N, h, S, dh, device=dev, dtype=dt) for _ in range(layers)]
-        self.there = torch.zeros(b, S, dtype=torch.bool, device=dev)
-        self.where = torch.full((S,), -10**9, dtype=torch.long, device=dev)                  # the position of the decision in a slot
+        if torch.is_inference_mode_enabled():
+            with torch.inference_mode(False), torch.no_grad():
+                self.K = [torch.zeros(b*N, h, S, dh, device=dev, dtype=dt) for _ in range(layers)]
+                self.V = [torch.zeros(b*N, h, S, dh, device=dev, dtype=dt) for _ in range(layers)]
+                self.there = torch.zeros(b, S, dtype=torch.bool, device=dev)
+                self.where = torch.full((S,), -10**9, dtype=torch.long, device=dev)        # the position of the decision in a slot
+        else:
+            self.K = [torch.zeros(b*N, h, S, dh, device=dev, dtype=dt) for _ in range(layers)]
+            self.V = [torch.zeros(b*N, h, S, dh, device=dev, dtype=dt) for _ in range(layers)]
+            self.there = torch.zeros(b, S, dtype=torch.bool, device=dev)
+            self.where = torch.full((S,), -10**9, dtype=torch.long, device=dev)            # the position of the decision in a slot
         self.at, self.pos, self.raw, self.n, self.used = 0, 0, None, None, 0
         self.read = False                                                                   # a graph was made on the ring since it was last written
         self.late, self.late_pos, self.late_live = [[] for _ in range(layers)], [], []       # the decisions made with a graph (Layer.step_graph): in the ring once it is done with (`settle`)
@@ -1202,20 +1214,21 @@ class SeqAIO(nn.Module):
         self.clock += 1
         rs = self.rooms.get(key, ())
         if hidden is not None:
+            h_ver = _tensor_ver(hidden)
             for r in rs:
                 ref = r._last_h_ref
                 if ref is not None and ref() is hidden:
-                    if hidden._version == r._last_h_ver:
+                    if h_ver is not None and h_ver == r._last_h_ver:
                         r.used = self.clock
                         if lane_tag is not None and not self.peeking:
                             r.lane_tag = lane_tag
                         return r
-                    break                                                                                # in-place mutation on `hidden`: must run full equality check
+                    break                                                                                # in-place mutation or inference tensor: must run full equality check
             if lane_tag is not None:
                 for r in rs:
                     if r.lane_tag == lane_tag:
                         ref = r._last_h_ref
-                        if ref is None or ref() is not hidden or hidden._version == r._last_h_ver:
+                        if ref is None or ref() is not hidden or (h_ver is not None and h_ver == r._last_h_ver):
                             r.used = self.clock
                             return r
         flat, some = past.reshape(b, -1), n > 0
@@ -1428,7 +1441,7 @@ class SeqAIO(nn.Module):
                 hidden = hidden+0.*mean.sum()                                                                # (the state says that a graph goes with it)
             if not self.peeking or torch.is_grad_enabled():
                 r.raw, r.n = past_next.reshape(b, w*f), n_next
-                r._last_h_ref, r._last_h_ver = weakref.ref(hidden), hidden._version
+                r._last_h_ref, r._last_h_ver = weakref.ref(hidden), _tensor_ver(hidden)
                 if lane_tag is not None:
                     r.lane_tag = lane_tag
             return mean, when.float()*mask, mask, (None if lab is None else lab.float()), hidden

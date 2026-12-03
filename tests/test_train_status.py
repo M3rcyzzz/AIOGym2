@@ -1,0 +1,107 @@
+"""Unit tests for monitoring.train_status DenseAPC v2 & standalone worker run discovery."""
+import json
+import os
+import subprocess
+
+from monitoring import train_status as ts
+
+
+def test_worker_probe_discovers_standalone_dense_train_and_eval_history(tmp_path):
+    now = 1_796_312_000.0
+    d = tmp_path / "dense-apc-v2-gate"
+    d.mkdir()
+    (d / "run.sh").write_text(
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        "cd /root/AIOGym2\n"
+        "exec /root/AIOGym2/.venv/bin/python -u -m aio.dense_train \\\n"
+        "  --out /mnt/d/aiogym2-runs/dense-apc-v2-gate \\\n"
+        "  --eval-every 50 --hours 24.0\n",
+        encoding="utf-8",
+    )
+    mp = d / "metrics.jsonl"
+    mp.write_text(
+        json.dumps({"iter": 35, "elapsed_min": 18.24, "dt_roll": 42.0, "dt_upd": 13.7}) + "\n"
+        + json.dumps({"iter": 36, "elapsed_min": 19.22, "dt_roll": 51.5, "dt_upd": 7.3}) + "\n",
+        encoding="utf-8",
+    )
+    (d / "eval_history.jsonl").write_text(
+        json.dumps({
+            "iter": 20,
+            "main_mean": -17.57,
+            "suites": {"synth-12x5": {"score": 7.01}, "mech-heldout": {"score": -56.07}},
+        }) + "\n"
+        + json.dumps({
+            "iter": 40,
+            "main_mean": 4.25,
+            "suites": {"synth-12x5": {"score": 21.3}, "mech-heldout": {"score": -12.4}},
+        }) + "\n",
+        encoding="utf-8",
+    )
+    os.utime(mp, (now - 120, now - 120))
+
+    # Also add an expired standalone run (> 24h old) to verify keep_h filtering
+    old_d = tmp_path / "dense-apc-poc1"
+    old_d.mkdir()
+    (old_d / "run.sh").write_text("python -m aio.dense_train --hours 12\n", encoding="utf-8")
+    old_mp = old_d / "metrics.jsonl"
+    old_mp.write_text(json.dumps({"iter": 10, "elapsed_min": 5.0, "dt_roll": 20.0, "dt_upd": 5.0}) + "\n", encoding="utf-8")
+    os.utime(old_mp, (now - 48 * 3600, now - 48 * 3600))
+
+    probe = ts._worker_probe_script(runs_roots=[str(tmp_path)])
+    res = subprocess.run(["bash", "-s"], input=probe, text=True, capture_output=True, check=True)
+    payload = json.loads(res.stdout.strip().splitlines()[-1])
+    by_name = {j["job"]: j for j in payload["jobs"]}
+    assert "dense-apc-v2-gate" in by_name
+    assert "dense-apc-poc1" in by_name
+
+    # Stale standalone run filtered out by keep_h=24
+    assert ts._worker_run_status("baolong", by_name["dense-apc-poc1"], keep_h=24.0, now=now) is None
+
+    # Active resumed run with old metrics_mtime stays 'running' when proc_started is fresh
+    rec = dict(by_name["dense-apc-v2-gate"], running=True, metrics_mtime=now - 7200, proc_started=now - 30)
+    item = ts._worker_run_status("baolong", rec, keep_h=24.0, now=now)
+    assert item is not None
+    assert item["state"] == "running"
+    assert item["rows"] == 36
+    assert item["cap_hours"] == 24.0
+    assert abs(item["hours"] - 0.3203) < 1e-4
+    assert abs(item["t_row"] - 57.2) < 0.2
+    assert item["eval"]["pts"] == 4.25
+    assert item["eval"]["best_pts"] == 4.25
+    assert item["eval"]["best_iter"] == 40
+    assert item["eval"]["sizes"] == {"synth-12x5": 21.3, "mech-heldout": -12.4}
+    json.dumps(item, allow_nan=False)
+
+    # Hung resumed run (both metrics_mtime and proc_started old) transitions to 'quiet'
+    hung = dict(by_name["dense-apc-v2-gate"], running=True, metrics_mtime=now - 7200, proc_started=now - 4000)
+    item_hung = ts._worker_run_status("baolong", hung, keep_h=24.0, now=now)
+    assert item_hung["state"] == "quiet"
+
+
+def test_collect_includes_dense_train_colab_jobs(tmp_path, monkeypatch):
+    monkeypatch.setattr(ts, "ROOT", tmp_path)
+    now = 1_796_312_000.0
+    jd = tmp_path / "dense-colab-1"
+    (jd / "run").mkdir(parents=True)
+    (jd / "job.json").write_text(
+        json.dumps({
+            "name": "dense-colab-1",
+            "cmd": ["python", "-m", "aio.dense_train", "--out", "{run}", "--hours", "12"],
+            "starts": [{"time": now - 600}],
+        }),
+        encoding="utf-8",
+    )
+    mp = jd / "run" / "metrics.jsonl"
+    mp.write_text(json.dumps({"iter": 5, "elapsed_min": 6.0, "dt_roll": 30.0, "dt_upd": 10.0}) + "\n", encoding="utf-8")
+    os.utime(mp, (now - 10, now - 10))
+
+    c = ts.collect(now=now)
+    assert len(c["runs"]) == 1
+    r = c["runs"][0]
+    assert r["name"] == "dense-colab-1"
+    assert r["state"] == "running"
+    assert r["rows"] == 5
+    assert r["t_row"] == 40.0
+    assert abs(r["hours"] - 0.1) < 1e-4
+    json.dumps(c, allow_nan=False)

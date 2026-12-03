@@ -18,16 +18,51 @@ from pathlib import Path
 ROOT = Path(os.environ.get('AIO_COLAB_ROOT', Path.home()/'colab-runs'))
 DEST = '/home/ubuntu/decks/aio/train-status.json'
 TRAIN_HOURS = 2.     # aio.train's default --hours
+TRAIN_MODULES = ('aio.train', 'aio.nodiff_train', 'aio.dense_train')
 WORKER_TIMEOUT = 5.0
 WORKER_WSL = {
     'guomao': ('Ubuntu-24.04', 'root'),
     'baolong': ('Ubuntu', 'root'),
 }
 WORKER_RUNS_ROOT = '/root/aio-runs'
+WORKER_RUNS_ROOTS = ('/root/aio-runs', '/mnt/d/aiogym2-runs')
 
 
 def _finite(x):
     return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+
+
+def _is_train_cmd(cmd):
+    return any(m in cmd for m in TRAIN_MODULES)
+
+
+def _row_t_row(r):
+    if not isinstance(r, dict):
+        return None
+    if _finite(r.get('t_row')):
+        return float(r['t_row'])
+    dr, du = r.get('dt_roll'), r.get('dt_upd')
+    if _finite(dr) and _finite(du):
+        return float(dr) + float(du)
+    return None
+
+
+def _row_hours(r):
+    if not isinstance(r, dict):
+        return None
+    if _finite(r.get('hours')):
+        return float(r['hours'])
+    if _finite(r.get('elapsed_min')):
+        return round(float(r['elapsed_min']) / 60.0, 4)
+    return None
+
+
+def _total_rows(cmd):
+    for opt in ('--rows', '--iters', '--max-iters'):
+        v = flag(cmd, opt, int)
+        if v is not None:
+            return None if v >= 10**8 else v
+    return None
 
 
 def words(cmd):
@@ -70,9 +105,10 @@ def tail(path, n=6):
 def _extract_eval_pts(rec):
     if not isinstance(rec, dict):
         return None
-    pts = rec.get('pts')
-    if _finite(pts):
-        return float(pts)
+    for key in ('pts', 'main_mean'):
+        pts = rec.get(key)
+        if _finite(pts):
+            return float(pts)
     val = rec.get('val')
     if isinstance(val, dict) and _finite(val.get('pts')):
         return float(val['pts'])
@@ -110,11 +146,11 @@ def summarize_eval_records(rows, best_doc=None):
             out['iter'] = int(latest['iter'])
         if _finite(latest.get('evaluated_at')):
             out['at'] = round(float(latest['evaluated_at']))
-        vs = latest.get('val_sizes')
+        vs = latest.get('val_sizes') or latest.get('suites')
         if isinstance(vs, dict):
             sz = {}
             for k, v in vs.items():
-                p = v.get('pts') if isinstance(v, dict) else v
+                p = (v.get('pts') if _finite(v.get('pts')) else v.get('score')) if isinstance(v, dict) else v
                 if _finite(p):
                     sz[str(k)] = round(float(p), 2)
             if sz:
@@ -130,21 +166,22 @@ def summarize_eval_records(rows, best_doc=None):
 
 
 def eval_summary(run_dir):
-    """Read sidecar eval.jsonl and best_eval.json from a run directory without touching metrics.jsonl."""
+    """Read sidecar eval.jsonl / eval_history.jsonl and best_eval.json without touching metrics.jsonl."""
     d = Path(run_dir)
     rows = []
-    eval_log = d/'eval.jsonl'
-    if eval_log.exists():
-        try:
-            for line in eval_log.read_text(encoding='utf-8', errors='replace').splitlines():
-                try:
-                    r = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(r, dict):
-                    rows.append(r)
-        except OSError:
-            pass
+    for fname in ('eval.jsonl', 'eval_history.jsonl'):
+        eval_log = d/fname
+        if eval_log.exists():
+            try:
+                for line in eval_log.read_text(encoding='utf-8', errors='replace').splitlines():
+                    try:
+                        r = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(r, dict):
+                        rows.append(r)
+            except OSError:
+                pass
     best_doc = None
     best_file = d/'best_eval.json'
     if best_file.exists():
@@ -174,17 +211,15 @@ def run_status(job, sub, now):
     d = ROOT/job['name']/'run'/(sub.get('name') or '')
     rows = tail(d/'metrics.jsonl')
     last = rows[-1] if rows else {}
-    total = flag(cmd, '--rows', int)
-    is_train = ('aio.train' in cmd) or ('aio.nodiff_train' in cmd)
+    total = _total_rows(cmd)
+    is_train = _is_train_cmd(cmd)
     cap_h = flag(cmd, '--hours') if is_train else None
     if cap_h is None and is_train:
         cap_h = TRAIN_HOURS
-    if total is not None and total >= 10**8:
-        total = None
-    t = [r['t_row'] for r in rows if _finite(r.get('t_row'))]
+    t = [v for r in rows if (v := _row_t_row(r)) is not None]
     t_row = sum(t)/len(t) if t else None
     done_rows = int(last.get('iter', 0))
-    hours = last.get('hours')
+    hours = _row_hours(last)
     seen = (d/'metrics.jsonl').stat().st_mtime if (d/'metrics.jsonl').exists() else None
     end = job.get('done')
     code = exits(job['name']).get(sub.get('name') or '', end.get('code') if end else None)
@@ -213,60 +248,209 @@ def run_status(job, sub, now):
     return {k: v for k, v in out.items() if v is not None and not (isinstance(v, float) and not math.isfinite(v))}
 
 
-def _worker_probe_script(runs_root=WORKER_RUNS_ROOT):
+def _worker_probe_script(runs_root=WORKER_RUNS_ROOT, runs_roots=None):
+    if runs_roots is None:
+        roots = list(WORKER_RUNS_ROOTS) if runs_root == WORKER_RUNS_ROOT else [runs_root]
+    else:
+        roots = list(runs_roots)
     return f'''python3 - <<'PY'
-import json, os, time
+import json, os, shlex, subprocess, time
 from pathlib import Path
 
-root = Path({runs_root!r})
-jobs = []
-if root.exists():
+roots = [Path(r) for r in {roots!r}]
+train_mods = {list(TRAIN_MODULES)!r}
+
+def rj(path):
+    try:
+        return json.loads(path.read_text())
+    except Exception:
+        return None
+
+def tjl(path, n=6, require_iter=False):
+    try:
+        with open(path, 'rb') as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 64 * 1024))
+            lines = f.read().decode('utf-8', 'replace').splitlines()
+    except OSError:
+        return []
+    out = []
+    for x in lines:
+        try:
+            r = json.loads(x)
+        except ValueError:
+            continue
+        if isinstance(r, dict) and (not require_iter or ('iter' in r and 'final' not in r)):
+            out.append(r)
+    return out[-n:]
+
+def parse_run_sh(path):
+    try:
+        raw = path.read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return None
+    joined = raw.replace('\\\\\\n', ' ')
+    for line in joined.splitlines():
+        s = line.strip()
+        if not s or s.startswith('#'):
+            continue
+        if any(m in s for m in train_mods):
+            if s.startswith('exec '):
+                s = s[5:].strip()
+            try:
+                toks = shlex.split(s)
+            except ValueError:
+                toks = s.split()
+            return toks
+    return None
+
+def live_proc_cmds():
+    out = []
+    proc = Path('/proc')
+    if not proc.exists():
+        return out
+    for p in proc.iterdir():
+        if not p.name.isdigit():
+            continue
+        try:
+            st = (p / 'stat').read_text()
+            if st.rsplit(')', 1)[1].split()[0] in 'ZX':
+                continue
+            raw = (p / 'cmdline').read_bytes().decode('utf-8', 'replace')
+            toks = [x for x in raw.split('\\x00') if x]
+            if any(m in toks for m in train_mods):
+                out.append((toks, p.stat().st_mtime))
+        except OSError:
+            continue
+    return out
+
+def match_live_cmd(d, procs):
+    targets = {{str(d)}}
+    try:
+        targets.add(str(d.resolve()))
+    except OSError:
+        pass
+    for toks, p_start in procs:
+        for i, tok in enumerate(toks):
+            val = None
+            if tok == '--out' and i + 1 < len(toks):
+                val = toks[i + 1]
+            elif tok.startswith('--out='):
+                val = tok.split('=', 1)[1]
+            if val is not None:
+                cands = {{val.rstrip('/')}}
+                try:
+                    cands.add(str(Path(val).resolve()))
+                except OSError:
+                    pass
+                if targets & cands:
+                    return toks, p_start
+    return None, None
+
+def probe_gpu():
+    try:
+        r = subprocess.run(
+            ['nvidia-smi', '--query-gpu=temperature.gpu,power.draw,utilization.gpu,memory.used,memory.total', '--format=csv,noheader,nounits'],
+            capture_output=True, text=True, timeout=3,
+        )
+        if r.returncode != 0:
+            return None
+        parts = [x.strip() for x in r.stdout.strip().splitlines()[0].split(',')]
+        if len(parts) >= 5:
+            return dict(
+                temp_c=float(parts[0]),
+                power_w=float(parts[1]),
+                util_pct=float(parts[2]),
+                mem_used_mb=float(parts[3]),
+                mem_total_mb=float(parts[4]),
+            )
+    except Exception:
+        return None
+    return None
+
+procs = live_proc_cmds()
+gpu_cache = None
+by_name = {{}}
+
+for root in roots:
+    if not root.exists():
+        continue
+    seen_dirs = set()
     for p in sorted(root.glob('*/job.json')):
         d = p.parent
-        def rj(path):
-            try:
-                return json.loads(path.read_text())
-            except Exception:
-                return None
-        def tjl(path, n=6, require_iter=False):
-            try:
-                with open(path, 'rb') as f:
-                    f.seek(0, 2)
-                    f.seek(max(0, f.tell() - 64 * 1024))
-                    lines = f.read().decode('utf-8', 'replace').splitlines()
-            except OSError:
-                return []
-            out = []
-            for x in lines:
-                try:
-                    r = json.loads(x)
-                except ValueError:
-                    continue
-                if isinstance(r, dict) and (not require_iter or ('iter' in r and 'final' not in r)):
-                    out.append(r)
-            return out[-n:]
+        seen_dirs.add(d)
         pid_s = (d/'pid').read_text().strip() if (d/'pid').exists() else ''
         alive = False
+        proc_started = None
         if pid_s.isdigit():
             try:
                 st = Path(f'/proc/{{pid_s}}/stat').read_text()
                 cmd_b = Path(f'/proc/{{pid_s}}/cmdline').read_bytes().decode('utf-8', 'replace')
                 alive = (st.rsplit(')', 1)[1].split()[0] not in 'ZX') and ('runner.py' in cmd_b or 'aio.' in cmd_b or 'python' in cmd_b.lower())
+                if alive:
+                    proc_started = Path(f'/proc/{{pid_s}}').stat().st_mtime
             except OSError:
                 pass
-        mp = d/'run'/'metrics.jsonl'
-        jobs.append(dict(
+        if not alive:
+            m_cmd, m_start = match_live_cmd(d, procs)
+            if m_cmd is not None:
+                alive, proc_started = True, m_start
+        mp = (d/'run'/'metrics.jsonl') if (d/'run'/'metrics.jsonl').exists() else (d/'metrics.jsonl')
+        ev_rows = tjl(d/'run'/'eval.jsonl', 64, require_iter=False) + tjl(d/'run'/'eval_history.jsonl', 64, require_iter=False) + tjl(d/'eval_history.jsonl', 64, require_iter=False)
+        rec = dict(
             job=d.name,
             spec=rj(p),
             running=alive,
+            proc_started=proc_started,
             exit=rj(d/'exit'),
             heartbeat=rj(d/'heartbeat.json'),
             metrics=tjl(mp, 6, require_iter=True),
             metrics_mtime=mp.stat().st_mtime if mp.exists() else None,
-            eval_rows=tjl(d/'run'/'eval.jsonl', 64, require_iter=False),
-            best_eval=rj(d/'run'/'best_eval.json'),
-        ))
-print(json.dumps(dict(now=time.time(), jobs=jobs)))
+            eval_rows=ev_rows[-64:],
+            best_eval=rj(d/'run'/'best_eval.json') or rj(d/'best_eval.json'),
+        )
+        prev = by_name.get(d.name)
+        if prev is None or (rec['running'] and not prev['running']) or ((rec['metrics_mtime'] or 0) > (prev['metrics_mtime'] or 0)):
+            by_name[d.name] = rec
+    for mp in sorted(root.glob('*/metrics.jsonl')):
+        d = mp.parent
+        if d in seen_dirs:
+            continue
+        live_cmd, proc_started = match_live_cmd(d, procs)
+        sh_cmd = parse_run_sh(d / 'run.sh')
+        cmd = live_cmd or sh_cmd
+        if not cmd:
+            continue
+        alive = live_cmd is not None
+        hb = rj(d / 'heartbeat.json')
+        if hb is None and alive:
+            if gpu_cache is None:
+                gpu_cache = probe_gpu() or {{}}
+            if gpu_cache:
+                hb = dict(gpu=gpu_cache)
+        try:
+            started = (d / 'run.sh').stat().st_mtime if (d / 'run.sh').exists() else mp.stat().st_mtime
+        except OSError:
+            started = None
+        ev_rows = tjl(d/'eval.jsonl', 64, require_iter=False) + tjl(d/'eval_history.jsonl', 64, require_iter=False)
+        rec = dict(
+            job=d.name,
+            spec=dict(cmd=cmd, started=started),
+            standalone=True,
+            running=alive,
+            proc_started=proc_started,
+            exit=rj(d/'exit'),
+            heartbeat=hb,
+            metrics=tjl(mp, 6, require_iter=True),
+            metrics_mtime=mp.stat().st_mtime if mp.exists() else None,
+            eval_rows=ev_rows[-64:],
+            best_eval=rj(d/'best_eval.json'),
+        )
+        prev = by_name.get(d.name)
+        if prev is None or (rec['running'] and not prev['running']) or ((rec['metrics_mtime'] or 0) > (prev['metrics_mtime'] or 0)):
+            by_name[d.name] = rec
+
+print(json.dumps(dict(now=time.time(), jobs=list(by_name.values()))))
 PY
 '''
 
@@ -274,7 +458,7 @@ PY
 def _worker_run_status(host, rec, keep_h, now):
     spec = rec.get('spec') or {}
     cmd = words(spec.get('cmd') or [])
-    is_train = ('aio.train' in cmd) or ('aio.nodiff_train' in cmd)
+    is_train = _is_train_cmd(cmd)
     if cmd and not is_train:
         return None
     end = rec.get('exit')
@@ -282,15 +466,17 @@ def _worker_run_status(host, rec, keep_h, now):
         return None
     rows = rec.get('metrics') or []
     last = rows[-1] if rows else {}
-    total = flag(cmd, '--rows', int) if cmd else None
+    total = _total_rows(cmd) if cmd else None
     cap_h = flag(cmd, '--hours') if is_train else None
-    if total is not None and total >= 10**8:
-        total = None
-    t = [r['t_row'] for r in rows if _finite(r.get('t_row'))]
+    t = [v for r in rows if (v := _row_t_row(r)) is not None]
     t_row = sum(t)/len(t) if t else None
     done_rows = int(last.get('iter', 0))
-    hours = last.get('hours')
+    hours = _row_hours(last)
     seen = rec.get('metrics_mtime')
+    proc_started = rec.get('proc_started')
+    fresh_at = max([x for x in (seen, proc_started) if _finite(x)], default=None)
+    if rec.get('standalone') and not rec.get('running') and _finite(seen) and now - seen > keep_h * 3600:
+        return None
     code = end.get('code') if isinstance(end, dict) else None
     if total and done_rows >= total:
         state = 'done'
@@ -298,7 +484,7 @@ def _worker_run_status(host, rec, keep_h, now):
         state = 'done' if code == 0 else 'stopped'
     elif not rec.get('running'):
         state = 'stopped'
-    elif seen and now - seen > max(4*(t_row or 0), 1800) + 900:
+    elif fresh_at and now - fresh_at > max(4*(t_row or 0), 1800) + 900:
         state = 'quiet'
     else:
         state = 'running'
@@ -387,7 +573,7 @@ def collect(keep_h=24., now=None, workers=None, worker_timeout=WORKER_TIMEOUT, c
         subs = job.get('pack') or [dict(name='', cmd=job.get('cmd') or [])]
         for s in subs:
             wds = words(s.get('cmd', []))
-            if 'aio.train' not in wds and 'aio.nodiff_train' not in wds:
+            if not _is_train_cmd(wds):
                 continue                                          # rereads and benches are not training
             try:
                 runs.append(run_status(job, s, now))
