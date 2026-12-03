@@ -28,7 +28,7 @@ def _cmd_list(args: argparse.Namespace) -> int:
         }
         print(dumps_strict(payload, indent=2))
         return 0
-    print(f"AIOGym-Bench {BENCH_VERSION} Suites ({len(suites)} total; {len(leaderboard_suites())} in overall leaderboard):")
+    print(f"AIOGym Bench Suites ({len(suites)} total; {len(leaderboard_suites())} in overall leaderboard):")
     for s in suites:
         flag = f" [ablation of {s.ablation_of}, excluded from overall]" if s.ablation_of else ""
         print(
@@ -175,11 +175,11 @@ def _cmd_audit(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="python -m hflash.bench",
-        description=f"AIOGym-Bench {BENCH_VERSION} evaluation, conformance, and audit CLI.",
+        description="AIOGym Bench evaluation, conformance, and audit CLI.",
     )
     sub = ap.add_subparsers(dest="command", required=True)
 
-    p_list = sub.add_parser("list", help="List registered AIOGym-Bench H5 suites.")
+    p_list = sub.add_parser("list", help="List registered AIOGym Bench suites.")
     p_list.add_argument("--leaderboard-only", action="store_true", help="Exclude ablation suites.")
     p_list.add_argument("--json", action="store_true", help="Emit strict JSON output.")
 
@@ -190,8 +190,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_check.add_argument("--suite", default=None)
     p_check.add_argument("--json", action="store_true")
 
-    p_eval = sub.add_parser("eval", help="Evaluate a controller on an AIOGym-Bench H5 suite.")
-    p_eval.add_argument("--suite", required=True, help="Registered H5 suite name.")
+    p_eval = sub.add_parser("eval", help="Evaluate a controller on an AIOGym Bench suite.")
+    p_eval.add_argument("--suite", required=True, help="Registered AIOGym Bench suite name.")
     p_eval.add_argument(
         "--ctl",
         required=True,

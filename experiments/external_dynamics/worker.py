@@ -19,6 +19,7 @@ from experiments.external_dynamics.harness import (
     HflashBaselineWrapper,
     audit_external_env,
     checkpoint_provenance,
+    compute_external_oracle_anchor,
     identify_nominal_model_from_step_tests,
     manifest_sha256,
     plant_manifest,
@@ -80,24 +81,31 @@ def run_plant_worker(
     manifest = plant_manifest(cfg, eps)
     m_sha = manifest_sha256(manifest)
 
-    # Check frozen anchor cache validity (requires EXACT manifest SHA-256 match!)
+    # Check frozen anchor cache validity (requires EXACT manifest SHA-256 match + causal oracle anchor!)
     anchor_blob: dict[str, Any] | None = None
     used_cached_anchors = False
     if anchors_path is not None and anchors_path.is_file() and not save_anchors:
         loaded = json.loads(anchors_path.read_text(encoding="utf-8"))
         cached_plant = loaded.get("plants", {}).get(plant_key) if "plants" in loaded else loaded
-        if isinstance(cached_plant, dict) and cached_plant.get("manifest_sha256") == m_sha:
+        ref_eps_cached = cached_plant.get("reference_episodes", {}) if isinstance(cached_plant, dict) else {}
+        if (
+            isinstance(cached_plant, dict)
+            and cached_plant.get("manifest_sha256") == m_sha
+            and all(k in ref_eps_cached for k in ("hold", "static_mpc", "oracle"))
+        ):
             anchor_blob = cached_plant
             used_cached_anchors = True
-            print(f"[{plant_key}] Loaded verified frozen anchors (manifest {m_sha[:12]})", flush=True)
+            print(f"[{plant_key}] Loaded verified frozen H5 anchors (manifest {m_sha[:12]})", flush=True)
         else:
-            print(f"[{plant_key}] Anchor manifest mismatch or missing — recomputing fresh anchors...", flush=True)
+            print(f"[{plant_key}] Anchor manifest mismatch or missing causal oracle — recomputing fresh H5 anchors...", flush=True)
 
     results_by_ctl: dict[str, list[dict[str, Any]]] = {}
+    oracle_meta: dict[str, Any] = {}
     if used_cached_anchors and anchor_blob is not None:
         diag = anchor_blob["step_test_diag"]
         audit = audit_external_env(make_env, diag)
-        for cname in ("hold", "static_mpc"):
+        oracle_meta = anchor_blob.get("oracle_meta", {})
+        for cname in ("hold", "static_mpc", "oracle"):
             if cname in anchor_blob.get("reference_episodes", {}):
                 results_by_ctl[cname] = anchor_blob["reference_episodes"][cname]
     else:
@@ -123,6 +131,23 @@ def run_plant_worker(
                     r.pop("trace", None)
                 ep_res.append(r)
             results_by_ctl[cname] = ep_res
+
+        print(f"[{plant_key}] Computing causal privileged Oracle MPC (100-point H5 anchor)...", flush=True)
+        oracle_eps, oracle_meta = compute_external_oracle_anchor(
+            make_env,
+            nom,
+            eps,
+            static_mpc_eps=results_by_ctl["static_mpc"],
+            hold_eps=results_by_ctl["hold"],
+            horizon=60,
+            save_traces=save_traces,
+        )
+        results_by_ctl["oracle"] = oracle_eps
+        oa = oracle_meta.get("anchor_audit", {})
+        print(
+            f"[{plant_key}] Causal Oracle MPC anchor_audit={'PASS' if oa.get('passed') else 'FAIL'} | {oa.get('detail', '')}",
+            flush=True,
+        )
 
     if not audit["passed"]:
         failed_checks = [c for c in audit["checks"] if not c["passed"]]
@@ -178,10 +203,11 @@ def run_plant_worker(
         "used_cached_anchors": used_cached_anchors,
         "step_test_diag": diag,
         "audit": audit,
+        "oracle_meta": oracle_meta,
         "checkpoints": ckpt_meta,
         "summary": summary,
         "reference_episodes": {
-            k: results_by_ctl[k] for k in ("hold", "static_mpc") if k in results_by_ctl
+            k: results_by_ctl[k] for k in ("hold", "static_mpc", "oracle") if k in results_by_ctl
         },
         "wall_s": round(time.time() - t0, 2),
     }
@@ -198,7 +224,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--plant", required=True, choices=("neqsim", "dwsim"))
     ap.add_argument("--ckpt", action="append", default=[], help="Checkpoint path(s) to evaluate")
     ap.add_argument("--label", action="append", default=[], help="Label(s) matching --ckpt")
-    ap.add_argument("--device", default="mps", choices=("mps", "cpu"))
+    ap.add_argument("--device", default="cpu", choices=("cuda", "mps", "cpu"))
     ap.add_argument("--include-blind", action="store_true")
     ap.add_argument("--anchors", type=Path, default=None)
     ap.add_argument("--save-anchors", action="store_true")

@@ -1079,3 +1079,55 @@ def test_mech_u0_startup_perturbation_never_trips_hold():
         st, out = step(batch, st, zero_a, k, guard_mode="adaptive", calm=True, unpermute=True)
         assert not bool(out.trip.any()), f"Hold tripped on fccu at startup step k={k}"
         assert not bool(out.fail.any()), f"Hold failed on fccu at startup step k={k}"
+
+
+def test_select_units_bit_exact_linear_and_mech():
+    """ProcessBatch.select_units must reproduce full-batch trajectories bit-for-bit."""
+    from hflash.plants import prior
+    from hflash.plants.mech_builder import build_mech
+
+    b_lin = prior.build(8, seed=12345, dims="12x5", device="cpu")
+    picks = [1, 5, 6]
+    b_sub = b_lin.select_units(picks)
+    st_f, st_s = reset(b_lin), reset(b_sub)
+    for k in range(12):
+        a_f = torch.full((b_lin.n, b_lin.nmv), 0.15 * ((-1) ** k), dtype=b_lin.dtype)
+        a_s = a_f[picks]
+        st_f, out_f = step(b_lin, st_f, a_f, k, guard_mode="adaptive", unpermute=True)
+        st_s, out_s = step(b_sub, st_s, a_s, k, guard_mode="adaptive", unpermute=True)
+        assert torch.allclose(out_f.loss[picks], out_s.loss, atol=1e-6, rtol=1e-6)
+        assert torch.allclose(st_f.yt[picks], st_s.yt, atol=1e-6, rtol=1e-6)
+
+    b_m = build_mech(6, seed=23456, plants=("boiler", "wo"), dims=(12, 5, 2, 2), device="cpu")
+    mpicks = [1, 4]
+    b_ms = b_m.select_units(mpicks)
+    assert b_ms.meta["plant_names"] == [b_m.meta["plant_names"][i] for i in mpicks]
+    st_mf, st_ms = reset(b_m), reset(b_ms)
+    for k in range(8):
+        a_f = torch.zeros(b_m.n, b_m.nmv, dtype=b_m.dtype)
+        a_s = a_f[mpicks]
+        st_mf, out_mf = step(b_m, st_mf, a_f, k, guard_mode="adaptive", unpermute=True)
+        st_ms, out_ms = step(b_ms, st_ms, a_s, k, guard_mode="adaptive", unpermute=True)
+        assert torch.allclose(out_mf.loss[mpicks], out_ms.loss, atol=1e-6, rtol=1e-6)
+
+
+def test_mech_industrial_drift_anchored_gain_and_freeze_roundtrip(tmp_path):
+    """Industrial-drift mech suites carry operating-point-anchored mv_gain + din_shift and round-trip via freeze_mech."""
+    from hflash.bench.suites import build_suite_batches
+    from hflash.plants.mech_builder import freeze_mech, thaw_mech
+
+    b0 = build_suite_batches("mech-heldout", n_units=2, n_windows=1, seed=505_001, device="cpu")[0]
+    assert "mv_gain" in b0.lay and "din_shift" in b0.lay
+    assert "u_anchor" in b0.c and "q_anchor" in b0.c
+    p_end = b0.params(torch.full((b0.n,), b0.nseg - 1, dtype=torch.long))
+    assert float((p_end["mv_gain"] - 1.0).abs().max().item()) > 0.25
+
+    pack = freeze_mech([b0], tmp_path / "mech_drift.npz")
+    b1 = thaw_mech(pack, device="cpu")[0]
+    st0, st1 = reset(b0), reset(b1)
+    for k in range(10):
+        a = torch.full((b0.n, b0.nmv), 0.1 * ((-1) ** k), dtype=b0.dtype)
+        st0, out0 = step(b0, st0, a, k, guard_mode="adaptive", unpermute=True)
+        st1, out1 = step(b1, st1, a, k, guard_mode="adaptive", unpermute=True)
+        assert torch.allclose(out0.loss, out1.loss, atol=1e-6, rtol=1e-6)
+        assert torch.allclose(st0.yt, st1.yt, atol=1e-6, rtol=1e-6)

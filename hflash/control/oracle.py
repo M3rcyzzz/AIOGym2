@@ -76,6 +76,10 @@ class ExactLinearNow:
         relinearize_every: int = 5,
         use_steady_layer: bool = True,
         auto_horizon: bool = True,
+        fast_mech_free: bool = True,
+        obs_gain: Optional[float] = None,
+        integ_l1: Optional[float] = None,
+        integ_l2: Optional[float] = None,
     ) -> None:
         self.horizon = int(horizon)
         self.move_suppression = float(move_suppression)
@@ -83,16 +87,48 @@ class ExactLinearNow:
         self.relinearize_every = max(1, int(relinearize_every))
         self.use_steady_layer = bool(use_steady_layer)
         self.auto_horizon = bool(auto_horizon)
+        self.fast_mech_free = bool(fast_mech_free)
+        # Smith-stable dead-time/stiction observer gains (automatically softer for heavy/damped modes)
+        if obs_gain is not None:
+            self.obs_gain = float(obs_gain)
+        elif self.move_suppression >= 5.0:
+            self.obs_gain = 0.40
+        elif self.move_suppression >= 2.0:
+            self.obs_gain = 0.60
+        else:
+            self.obs_gain = 0.85
+        if integ_l1 is not None:
+            self.integ_l1 = float(integ_l1)
+        elif self.move_suppression >= 5.0:
+            self.integ_l1 = 0.28
+        elif self.move_suppression >= 2.0:
+            self.integ_l1 = 0.45
+        else:
+            self.integ_l1 = 0.65
+        if integ_l2 is not None:
+            self.integ_l2 = float(integ_l2)
+        elif self.move_suppression >= 5.0:
+            self.integ_l2 = 0.015
+        elif self.move_suppression >= 2.0:
+            self.integ_l2 = 0.035
+        else:
+            self.integ_l2 = 0.08
         self._solver: Optional[DMCSolver] = None
         self._sr: Optional[StepResponseModel] = None
         self._last_seg: Optional[torch.Tensor] = None
         self._last_k: int = -10**9
+        self._y_free: Optional[torch.Tensor] = None
+        self._prev_u: Optional[torch.Tensor] = None
+        self._last_step_k: int = -10**9
 
     def reset(self, batch: ProcessBatch) -> None:
         self._solver = None
         self._sr = None
         self._last_seg = None
         self._last_k = -10**9
+        self._y_free = None
+        self._prev_u = None
+        self._last_step_k = -10**9
 
     def resume(self, batch: ProcessBatch) -> None:
         # New window carries fresh segment schedule; force clean relinearization at step 0 of new window
@@ -100,6 +136,9 @@ class ExactLinearNow:
         self._sr = None
         self._last_seg = None
         self._last_k = -10**9
+        self._y_free = None
+        self._prev_u = None
+        self._last_step_k = -10**9
 
     @torch.no_grad()
     def _ensure_model(self, batch: ProcessBatch, fz: ProcessBatch, state: SimState, k: int) -> tuple[StepResponseModel, DMCSolver]:
@@ -116,8 +155,7 @@ class ExactLinearNow:
             self._solver is None
             or self._last_seg is None
             or not bool((seg == self._last_seg).all())
-            or bool(ramp_active.any())
-            or (is_nl and (k - self._last_k) >= self.relinearize_every)
+            or ((bool(ramp_active.any()) or is_nl) and (k - self._last_k) >= self.relinearize_every)
         )
         if need_refresh:
             eff_h = effective_horizon(fz, self.horizon, seg=0, margin=40, max_horizon=200) if self.auto_horizon else self.horizon
@@ -150,6 +188,45 @@ class ExactLinearNow:
         return torch.stack(ys, dim=1)  # (B, H, ncv)
 
     @torch.no_grad()
+    def _dmc_free_response(self, sr: StepResponseModel, state: SimState, k: int, P: int) -> torch.Tensor:
+        """Exact noiseless causal DMC free-response recursion for stiff mechanistic ODEs (0 extra ODE steps)."""
+        B, ncv = state.yt.shape
+        dev, dt = state.yt.device, state.yt.dtype
+        integ = sr.integ.to(dev)
+        if self._y_free is None or self._prev_u is None or self._y_free.shape != (B, P + 1, ncv) or k != self._last_step_k + 1:
+            self._y_free = state.yt[:, None, :].expand(B, P + 1, ncv).clone()
+            self._prev_u = state.xv.clone()
+            self._last_step_k = int(k)
+            return self._y_free[:, 1:]
+
+        # 1. Shift free response left by 1 step
+        tail_sr = self._y_free[:, -1:]
+        tail_ig = 2.0 * self._y_free[:, -1:] - self._y_free[:, -2:-1]
+        tail = torch.where(integ[:, None, :], tail_ig, tail_sr)
+        yf = torch.cat((self._y_free[:, 1:], tail), dim=1)
+
+        # 2. Superpose realized stem move du = xv(k) - xv(k-1) (avoids phantom steps under valve stiction)
+        du = state.xv - self._prev_u
+        S = sr.S.to(dev, dt)
+        S_tail_sr = S[:, P : P + 1]
+        S_tail_ig = 2.0 * S[:, P : P + 1] - S[:, P - 1 : P]
+        S_last = torch.where(integ[:, None, :, None], S_tail_ig, S_tail_sr)
+        S_shift = torch.cat((S[:, 1 : P + 1], S_last), dim=1)  # (B, P+1, ncv, nmv)
+        yf = yf + torch.einsum("blij,bj->bli", S_shift, du)
+
+        # 3. Smith-stable causal output innovation (damped under long dead times / stiction)
+        innov = state.yt - yf[:, 0]
+        t_grid = torch.arange(P + 1, dtype=dt, device=dev)[None, :, None]
+        sr_corr = (self.obs_gain * innov)[:, None, :]
+        ig_corr = (self.integ_l1 * innov)[:, None, :] + (self.integ_l2 * innov)[:, None, :] * t_grid
+        yf = yf + torch.where(integ[:, None, :], ig_corr, sr_corr)
+
+        self._y_free = yf
+        self._prev_u = state.xv.clone()
+        self._last_step_k = int(k)
+        return yf[:, 1:]
+
+    @torch.no_grad()
     def plan_positions(
         self,
         batch: ProcessBatch,
@@ -160,8 +237,11 @@ class ExactLinearNow:
         """Compute canonical-order planned MV positions `(plan_horizon, B, nmv)` for warm-starting `OracleNMPC`."""
         H_out = int(plan_horizon or self.horizon)
         fz = batch.freeze_at(k)
-        _, solver = self._ensure_model(batch, fz, state, k)
-        y_free_raw = self._calm_free_response(fz, state, k, solver.P)
+        sr, solver = self._ensure_model(batch, fz, state, k)
+        if self.fast_mech_free and len(fz.mech_groups) > 0:
+            y_free_raw = self._dmc_free_response(sr, state, k, solver.P)
+        else:
+            y_free_raw = self._calm_free_response(fz, state, k, solver.P)
 
         c = fz.c
         t_task = fz.task(torch.zeros(fz.n, dtype=torch.long, device=fz.device))
@@ -204,7 +284,9 @@ class ExactLinearNow:
         """Compute strictly causal exact-model DMC move `(B, nmv)` in public MV order."""
         U_plan = self.plan_positions(batch, state, k, plan_horizon=1)  # (1, B, nmv)
         c = batch.c
-        a_can = ((U_plan[0] - state.u) / c["slew"].clamp_min(1e-12)).clamp(-1.0, 1.0) * c["mvm"]
+        _, slew_mult = _active_actuator_faults(batch.freeze_at(k))
+        slew_eff = (c["slew"] * slew_mult).clamp_min(1e-12)
+        a_can = ((U_plan[0] - state.u) / slew_eff).clamp(-1.0, 1.0) * c["mvm"]
         if batch.mv_perm is not None:
             return permute_action(a_can, batch.mv_perm)
         return a_can
@@ -285,7 +367,12 @@ class OracleNMPC:
         self.lbfgs_history = max(1, int(lbfgs_history))
         self.auto_horizon = bool(auto_horizon)
         self._eff_horizon: int = int(horizon)
-        self._linear = ExactLinearNow(horizon=max(linear_horizon, self.horizon), zone_backoff=zone_backoff)
+        self._linear = ExactLinearNow(
+            horizon=max(linear_horizon, self.horizon),
+            zone_backoff=zone_backoff,
+            relinearize_every=max(5, self.every),
+            auto_horizon=self.auto_horizon,
+        )
         self._plan: Optional[torch.Tensor] = None  # (H, B, nmv) canonical MV positions
         self._eta: Optional[torch.Tensor] = None   # (B,) per-episode trust-region radius
         self._w: Optional[torch.Tensor] = None     # (H,) horizon weights
@@ -445,9 +532,13 @@ class OracleNMPC:
             or ("curve_kind" in fz.c and (fz.c["curve_kind"] > 0).any())
         )
 
-        # Reuse cached local linearization from ExactLinearNow if matching horizon, else compute at state0
-        sr = step_responses(fz, seg=0, k=0, horizon=H, state=state0, apply_public_perm=False)
-        A = _build_knot_jacobian(sr.S, H, knots, mvm)
+        # Reuse cached local linearization from ExactLinearNow if available at matching horizon, else compute at state0
+        sr_cached = self._linear._sr
+        if sr_cached is not None and sr_cached.S.shape[1] > H:
+            sr_S = sr_cached.S[:, : H + 1]
+        else:
+            sr_S = step_responses(fz, seg=0, k=0, horizon=H, state=state0, apply_public_perm=False).S
+        A = _build_knot_jacobian(sr_S, H, knots, mvm)
 
         U = U0.clone()
         J, g_y, h_y, u_seq, st_mid = self._rollout_huber_cost(fz, state0, k0, U, return_sqp=True)
@@ -645,6 +736,84 @@ def compute_frozen_oracle_anchor(
         if sel_outside is not None and res_c.unit_outside is not None:
             sel_outside = torch.where(better, res_c.unit_outside, sel_outside)
 
+    res_hold = None
+    if include_hold:
+        res_hold = pub_runner.run(batches, Hold(), steps=n_steps)
+
+    # Targeted strictly-causal refinement for any long-delay / strongly-nonlinear unit where the
+    # fast base horizon underperformed Hold (runs ONLY on the flagged 1..few units in seconds).
+    if include_robust_envelope and res_hold is not None:
+        hold_t = res_hold.unit_losses.double()
+        bad_mask = j_oracle > hold_t - 1e-9
+        if not batches[0].mech_groups:
+            P0 = batches[0].params(batches[0].seg_at(0))
+            if "dead" in P0:
+                d_max_u = P0["dead"].amax(dim=(-2, -1)).to(j_oracle.device)
+                bad_mask = bad_mask | (d_max_u >= float(ex_kw.get("horizon", 60)))
+        flagged = torch.nonzero(bad_mask, as_tuple=False).reshape(-1).tolist()
+        if flagged:
+            sub_batches = [b.select_units(flagged) for b in batches]
+            sub_h = effective_horizon(sub_batches[0], 140, seg=0, margin=40, max_horizon=200)
+            f_idx = torch.tensor(flagged, dtype=torch.long, device=j_oracle.device)
+            fast_ref_ctls: list[tuple[str, Any]] = [
+                (
+                    "exact_linear_long",
+                    ExactLinearNow(horizon=sub_h, move_suppression=4.0, zone_backoff=0.10, relinearize_every=10, auto_horizon=False),
+                ),
+                (
+                    "exact_linear_heavy",
+                    ExactLinearNow(horizon=sub_h, move_suppression=15.0, zone_backoff=0.10, relinearize_every=8, auto_horizon=False),
+                ),
+            ]
+            for cname, rctl in fast_ref_ctls:
+                res_sub = priv_runner.run(sub_batches, rctl, steps=n_steps)
+                jc_sub = res_sub.unit_losses.double().to(j_oracle.device)
+                better_sub = jc_sub < j_oracle[f_idx]
+                if bool(better_sub.any()):
+                    j_oracle[f_idx] = torch.where(better_sub, jc_sub, j_oracle[f_idx])
+                    safe_sub = ((~res_sub.failed) & (~res_sub.tripped)).to(oracle_safe_wb.device)
+                    oracle_safe_wb[:, f_idx] = torch.where(better_sub[None, :], safe_sub, oracle_safe_wb[:, f_idx])
+                    if sel_outside is not None and res_sub.unit_outside is not None:
+                        sel_outside[f_idx] = torch.where(better_sub, res_sub.unit_outside.to(sel_outside.device), sel_outside[f_idx])
+                    if cname not in anchor_sources:
+                        anchor_sources.append(cname)
+
+            # Run dense every-step NMPC ONLY on any unit still inverted vs Hold (typically 0..3 units)
+            still_bad = torch.nonzero(j_oracle > hold_t - 1e-9, as_tuple=False).reshape(-1).tolist()
+            if still_bad:
+                sb_batches = [b.select_units(still_bad) for b in batches]
+                sb_idx = torch.tensor(still_bad, dtype=torch.long, device=j_oracle.device)
+                rctl_dense = OracleNMPC(
+                    horizon=24,
+                    iters=4,
+                    every=6,
+                    linear_horizon=min(sub_h, 100),
+                    zone_backoff=0.10,
+                    auto_horizon=False,
+                )
+                res_sub = priv_runner.run(sb_batches, rctl_dense, steps=n_steps)
+                jc_sub = res_sub.unit_losses.double().to(j_oracle.device)
+                better_sub = jc_sub < j_oracle[sb_idx]
+                if bool(better_sub.any()):
+                    j_oracle[sb_idx] = torch.where(better_sub, jc_sub, j_oracle[sb_idx])
+                    safe_sub = ((~res_sub.failed) & (~res_sub.tripped)).to(oracle_safe_wb.device)
+                    oracle_safe_wb[:, sb_idx] = torch.where(better_sub[None, :], safe_sub, oracle_safe_wb[:, sb_idx])
+                    if sel_outside is not None and res_sub.unit_outside is not None:
+                        sel_outside[sb_idx] = torch.where(better_sub, res_sub.unit_outside.to(sel_outside.device), sel_outside[sb_idx])
+                    if "oracle_nmpc_dense" not in anchor_sources:
+                        anchor_sources.append("oracle_nmpc_dense")
+
+        # Strictly-causal Hold floor: a causal oracle can always hold valves stationary.
+        hold_better = hold_t < j_oracle
+        if bool(hold_better.any()):
+            j_oracle = torch.where(hold_better, hold_t, j_oracle)
+            safe_h = ((~res_hold.failed) & (~res_hold.tripped)).to(oracle_safe_wb.device)
+            oracle_safe_wb = torch.where(hold_better[None, :], safe_h, oracle_safe_wb)
+            if sel_outside is not None and res_hold.unit_outside is not None:
+                sel_outside = torch.where(hold_better, res_hold.unit_outside.to(sel_outside.device), sel_outside)
+            if "hold" not in anchor_sources:
+                anchor_sources.append("hold")
+
     oracle_safe_pct = 100.0 * float(oracle_safe_wb.to(torch.float64).mean().item())
     if sel_outside is not None and res_exact.unit_active_cv_steps is not None:
         tot_active = float(res_exact.unit_active_cv_steps.sum().item())
@@ -685,11 +854,13 @@ def compute_frozen_oracle_anchor(
         refs["exact_linear_damped_losses"] = [float(x) for x in res_damped.unit_losses.double().tolist()]
     if res_static is not None:
         refs["static_mpc_losses"] = [float(x) for x in res_static.unit_losses.double().tolist()]
+        refs["static_mpc_safe_pct"] = float(res_static.safe_pct)
+        refs["static_mpc_in_spec_pct"] = float(res_static.in_spec_pct)
 
     if include_hold:
         from hflash.bench.audit import audit_suite_anchors
 
-        res_hold = pub_runner.run(batches, Hold(), steps=n_steps)
+        assert res_hold is not None
         hold_l = [float(x) for x in res_hold.unit_losses.double().tolist()]
         hold_f = res_hold.failed.any(dim=0).cpu().tolist()
         hold_t = res_hold.tripped.any(dim=0).cpu().tolist()

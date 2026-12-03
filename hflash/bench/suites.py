@@ -96,6 +96,7 @@ class SuiteSpec:
     prior_family: Optional[str] = None
     ablation_of: Optional[str] = None
     counts_in_overall: bool = True
+    mech_regime: Literal["default", "industrial_drift"] = "default"
     version: str = BENCH_VERSION
 
     def to_dict(self) -> dict[str, Any]:
@@ -103,6 +104,11 @@ class SuiteSpec:
         d["dims"] = list(self.dims)
         d["families"] = list(self.families)
         return d
+
+
+# Industrial plant-drift & valve-wear regime for unseen mechanistic evaluation suites
+MECH_INDUSTRIAL_DRIFT_VALVES: dict[str, float] = dict(curve=0.75, lag=0.70, stick=0.55, wear=0.95)
+MECH_INDUSTRIAL_DRIFT_FAULT_PROB: float = 0.65
 
 
 SUITES: dict[str, SuiteSpec] = {
@@ -149,23 +155,25 @@ SUITES: dict[str, SuiteSpec] = {
     "mech-heldout": SuiteSpec(
         name="mech-heldout",
         track="mech-core",
-        description="14 MIT-licensed mechanistic evaluation scenes (never used in training).",
+        description="14 MIT-licensed mechanistic evaluation scenes with persistent industrial drift, valve wear & actuator degradation (never used in training).",
         dims=(12, 5, 2, 2),
         n_units=56,
         n_windows=8,
-        seed=505_001,
+        seed=505_101,
         families=MECH_HELDOUT_FAMILIES,
+        mech_regime="industrial_drift",
     ),
     "mech-industrial": SuiteSpec(
         name="mech-industrial",
         track="mech-industrial",
-        description="6 attributed mechanistic evaluation scenes (TEP, VAM, GasLib, Refrig, Badgwell; never used in training).",
+        description="6 attributed mechanistic evaluation scenes (TEP, VAM, GasLib, Refrig, Badgwell) with persistent industrial drift, valve wear & actuator degradation (never used in training).",
         dims=(48, 20, 8, 8),
         n_units=48,
         n_windows=8,
         seed=506_001,
         license_tier="contrib",
         families=MECH_INDUSTRIAL_FAMILIES,
+        mech_regime="industrial_drift",
     ),
     "shift-12x5": SuiteSpec(
         name="shift-12x5",
@@ -257,6 +265,22 @@ def build_suite_batches(
                 f"Suite {name!r} requires `hflash.plants.mech_builder` (not yet installed in this worktree) "
                 "or a frozen `.npz` pack via `--pack` / dependency-injected `builder=`."
             ) from exc
+        mech_kw: dict[str, Any] = {}
+        if spec.mech_regime == "industrial_drift":
+            pr_mod = importlib.import_module("hflash.plants.prior")
+            mech_kw["menu"] = pr_mod.Menu(
+                rate=(1.10, 0.60, 1.00, 1.65, 0.50),
+                pace=1.00,
+                move=1.25,
+                step=1.25,
+                proc=1.15,
+                wander=1.30,
+                exc=0.18,
+                heavy=1.0,
+                shift=1.0,
+            )
+            mech_kw["valve_cfg"] = dict(MECH_INDUSTRIAL_DRIFT_VALVES)
+            mech_kw["actuator_fault_prob"] = MECH_INDUSTRIAL_DRIFT_FAULT_PROB
         b0 = mb.build_mech(
             n,
             seed=sd,
@@ -266,6 +290,7 @@ def build_suite_batches(
             permute_slots=spec.permuted,
             include_contrib=(spec.license_tier == "contrib"),
             stratified=True,
+            **mech_kw,
         )
         batches = [b0]
         cur = b0
@@ -284,6 +309,7 @@ def build_suite_batches(
                     permute_slots=spec.permuted,
                     include_contrib=(spec.license_tier == "contrib"),
                     stratified=True,
+                    **mech_kw,
                 )
             batches.append(cur)
         if spec.unpaired:

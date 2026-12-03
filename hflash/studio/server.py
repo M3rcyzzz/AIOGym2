@@ -335,7 +335,7 @@ def launch(
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(
         prog="hflash-studio",
-        description="Launch Hflash Studio — cross-platform Web UI for interactive process control & AIOGym-Bench H5.",
+        description="Launch Hflash Studio — cross-platform Web UI for interactive process control & AIOGym Bench.",
     )
     ap.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1; use 0.0.0.0 for LAN/SSH)")
     ap.add_argument("--port", type=int, default=7860, help="Bind port (default: 7860; auto-increments if busy)")

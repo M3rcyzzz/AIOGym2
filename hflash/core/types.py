@@ -215,6 +215,10 @@ class FaultSpec:
             flagged=self.flagged.clone(),
         )
 
+    def select_units(self, idx: torch.Tensor) -> "FaultSpec":
+        """Slice a subset of batch episodes along axis 0."""
+        return FaultSpec(**{f.name: getattr(self, f.name)[idx].clone() for f in fields(self)})
+
 
 @dataclass
 class SimState:
@@ -507,6 +511,97 @@ class ProcessBatch:
         out = copy.copy(self)
         out.faults = faults.to(self.device, self.dtype) if faults is not None else None
         return out
+
+    def select_units(self, indices: Union[Sequence[int], torch.Tensor]) -> "ProcessBatch":
+        """Slice a subset of units with bit-exact preservation of stateless PRNG seeds and mechanistic groups."""
+        from hflash.core.rng import _mix, _s64
+
+        idx_list = [int(i) for i in (indices.tolist() if isinstance(indices, torch.Tensor) else indices)]
+        if not idx_list:
+            raise ValueError("select_units requires at least one unit index")
+        idx = torch.tensor(idx_list, dtype=torch.long, device=self.device)
+        m = len(idx_list)
+
+        if isinstance(self.seed, torch.Tensor):
+            s_flat = self.seed.to(self.device, torch.int64).reshape(-1)
+            sub_seed: Union[int, torch.Tensor] = (s_flat.expand(self.n)[idx] if s_flat.numel() == 1 else s_flat[idx]).clone()
+        else:
+            sub_seed = (
+                torch.full((m,), _s64(int(self.seed)), dtype=torch.int64, device=self.device)
+                + _mix(idx.to(torch.int64))
+            )
+
+        def _slice_dict(d: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+            return {k: (v[idx].clone() if v.ndim > 0 and v.shape[0] == self.n else v.clone()) for k, v in d.items()}
+
+        old_to_new: dict[int, list[int]] = {}
+        for new_i, old_i in enumerate(idx_list):
+            old_to_new.setdefault(old_i, []).append(new_i)
+
+        mg_sub: list[MechGroupRuntime] = []
+        for g in self.mech_groups:
+            g_old = g.idx.tolist()
+            sel_local: list[int] = []
+            sel_new: list[int] = []
+            for loc_i, orig_u in enumerate(g_old):
+                for ni in old_to_new.get(orig_u, ()):
+                    sel_local.append(loc_i)
+                    sel_new.append(ni)
+            if not sel_local:
+                continue
+            loc_t = torch.tensor(sel_local, dtype=torch.long, device=self.device)
+            new_t = torch.tensor(sel_new, dtype=torch.long, device=self.device)
+            mg_sub.append(
+                MechGroupRuntime(
+                    idx=new_t,
+                    ar=torch.arange(len(sel_local), dtype=torch.long, device=self.device),
+                    m=g.m.sub(loc_t),
+                    din=g.din[loc_t].clone(),
+                    chan=g.chan[loc_t].clone(),
+                    wbase=g.wbase[loc_t].clone(),
+                    wscale=g.wscale[loc_t].clone(),
+                    rlo=g.rlo[loc_t].clone(),
+                    rspan=g.rspan[loc_t].clone(),
+                    orow=g.orow[loc_t].clone(),
+                    P=g.P[loc_t].clone(),
+                    x0=g.x0[loc_t].clone(),
+                )
+            )
+
+        meta_sub = dict(self.meta)
+        pnames = meta_sub.get("plant_names")
+        if isinstance(pnames, (list, tuple)) and len(pnames) == self.n:
+            meta_sub["plant_names"] = [pnames[i] for i in idx_list]
+
+        return ProcessBatch(
+            n=m,
+            dims=(self.ncv, self.nmv, self.nd, self.nq),
+            P=self.P[idx].clone(),
+            lay=self.lay,
+            T=self.T[idx].clone(),
+            tlay=self.tlay,
+            c=_slice_dict(self.c),
+            start=_slice_dict(self.start),
+            seg_k=self.seg_k[idx].clone(),
+            kinds=self.kinds[idx].clone(),
+            ramp=self.ramp[idx].clone(),
+            hold_k=self.hold_k[idx].clone(),
+            k_first=self.k_first[idx].clone(),
+            settled_k=self.settled_k[idx].clone(),
+            tgt_ramp=self.tgt_ramp[idx].clone() if self.tgt_ramp is not None else None,
+            s0=self.s0,
+            dmax=self.dmax,
+            seed=sub_seed,
+            mech_groups=mg_sub,
+            faults=self.faults.select_units(idx) if self.faults is not None else None,
+            row_perm=self.row_perm[idx].clone() if self.row_perm is not None else None,
+            mv_perm=self.mv_perm[idx].clone() if self.mv_perm is not None else None,
+            blind=self.blind,
+            row_names=self.row_names,
+            mv_names=self.mv_names,
+            family_id=self.family_id[idx].clone() if self.family_id is not None else None,
+            meta=meta_sub,
+        )
 
     def freeze_at(self, k: int) -> "ProcessBatch":
         """Return a new ProcessBatch frozen at decision `k` (all future events removed, current ramps locked).

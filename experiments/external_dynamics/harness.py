@@ -26,9 +26,11 @@ import torch
 from aio import interface as IF
 from aio import net as N
 from aio.frame import canonical
+from hflash.bench.audit import audit_suite_anchors
 from hflash.bench.loss import HUBER_DELTA, MOVE_WEIGHT, ZONE_WEIGHT, step_huber_loss
-from hflash.control.baselines import Hold, StaticMPC
-from hflash.control.dmc import NominalModel
+from hflash.bench.scale import FrozenScale, per_unit_recovery
+from hflash.control.baselines import AdaptiveMPC, Hold, StaticMPC
+from hflash.control.dmc import DMCSolver, NominalModel
 from hflash.core.types import L_FAIL
 from hflash.protocol.obs import PublicSpec, make_spec
 
@@ -80,6 +82,7 @@ class ExternalEnv:
     """Minimal interface an external simulator plant must implement."""
 
     config: PlantConfig
+    disturbance_dim: int = 0
 
     def reset(self) -> np.ndarray:
         """Reset plant cleanly to nominal steady state and return true y0 (ncv,)."""
@@ -92,6 +95,26 @@ class ExternalEnv:
     def apply_disturbance(self, k: int, ep: EpisodeSpec) -> None:
         ep.disturbance_fn(k, self)
 
+    def current_disturbance(self) -> np.ndarray:
+        """Causal current disturbance vector (privileged oracle feed-forward only)."""
+        return np.zeros(int(self.disturbance_dim), dtype=np.float64)
+
+    def apply_disturbance_step(self, idx: int, step_val: float = 1.0) -> None:
+        """Apply a unit step on external disturbance channel `idx` (privileged oracle step-response ID only)."""
+        raise NotImplementedError
+
+    def current_mv_gain_scale(self, u: np.ndarray) -> np.ndarray:
+        """Causal instantaneous local MV gain multiplier d(u_eff)/du at step k (privileged oracle only)."""
+        return np.ones(len(self.config.mv_names), dtype=np.float64)
+
+    def current_slew_mult(self) -> np.ndarray:
+        """Current physical actuator slew multiplier in (0, 1] (degraded/sluggish valves)."""
+        return np.ones(len(self.config.mv_names), dtype=np.float64)
+
+    def current_mv_delay(self) -> np.ndarray:
+        """Current extra physical transport/analyzer dead time in integer steps >= 0 per MV."""
+        return np.zeros(len(self.config.mv_names), dtype=np.int64)
+
 
 def build_hflash_obs(
     cfg: PlantConfig,
@@ -103,39 +126,84 @@ def build_hflash_obs(
     u_prev: np.ndarray,
     *,
     paired: bool = True,
+    dv_vals: Optional[np.ndarray] = None,
+    dv_prev: Optional[np.ndarray] = None,
+    slew_mult: Optional[np.ndarray] = None,
 ) -> dict[str, torch.Tensor]:
-    """Construct an exact `hflash` public `Obs` dict in normalized coordinates."""
+    """Construct an exact `hflash` public `Obs` dict in normalized coordinates.
+
+    `dv_vals`/`dv_prev` are appended as `cv_is_dv=1` rows ONLY when called by the privileged causal
+    external Oracle MPC; public controllers (`StaticMPC`, `AIO1Wrapper`) never pass them.
+    """
     ncv, nmv = len(cfg.cv_names), len(cfg.mv_names)
+    nd = int(len(dv_vals)) if dv_vals is not None else 0
     scale = cfg.cv_band
     span = cfg.mv_hi - cfg.mv_lo
-    pair = np.zeros((ncv, nmv), dtype=np.float32)
+    pair = np.zeros((ncv + nd, nmv), dtype=np.float32)
     sign = np.zeros(nmv, dtype=np.float32)
     if paired:
         for j, i in enumerate(cfg.pairing):
             pair[i, j] = 1.0
         sign = np.sign(cfg.gain_sign).astype(np.float32)
 
+    cv_val = (y_meas - sp) / scale
+    cv_prv = (y_prev - sp) / scale
+    cv_tgt = np.zeros(ncv, dtype=np.float64)
+    cv_ptg = (sp_prev - sp) / scale
+    cv_lo = (cfg.cv_lo - sp) / scale
+    cv_hi = (cfg.cv_hi - sp) / scale
+    cv_band = np.ones(ncv, dtype=np.float64)
+    cv_mask = np.ones(ncv, dtype=np.float64)
+    cv_trk = cfg.cv_tracked
+    cv_zon = cfg.cv_zone
+    cv_dv = np.zeros(ncv, dtype=np.float64)
+    cv_kn = np.ones(ncv, dtype=np.float64)
+    cv_age = np.zeros(ncv, dtype=np.float64)
+    cv_pri = cfg.cv_priority
+
+    if nd > 0 and dv_vals is not None:
+        dv_c = np.asarray(dv_vals, dtype=np.float64)
+        dv_p = np.asarray(dv_prev, dtype=np.float64) if dv_prev is not None else dv_c
+        z_d = np.zeros(nd, dtype=np.float64)
+        o_d = np.ones(nd, dtype=np.float64)
+        cv_val = np.concatenate([cv_val, dv_c])
+        cv_prv = np.concatenate([cv_prv, dv_p])
+        cv_tgt = np.concatenate([cv_tgt, z_d])
+        cv_ptg = np.concatenate([cv_ptg, z_d])
+        cv_lo = np.concatenate([cv_lo, np.full(nd, -1e6)])
+        cv_hi = np.concatenate([cv_hi, np.full(nd, +1e6)])
+        cv_band = np.concatenate([cv_band, o_d])
+        cv_mask = np.concatenate([cv_mask, o_d])
+        cv_trk = np.concatenate([cv_trk, z_d])
+        cv_zon = np.concatenate([cv_zon, z_d])
+        cv_dv = np.concatenate([cv_dv, o_d])
+        cv_kn = np.concatenate([cv_kn, o_d])
+        cv_age = np.concatenate([cv_age, z_d])
+        cv_pri = np.concatenate([cv_pri, z_d])
+
+    eff_slew = cfg.mv_slew if slew_mult is None else (cfg.mv_slew * np.clip(np.asarray(slew_mult, dtype=np.float64), 1e-3, 1.0))
     t = lambda a: torch.as_tensor(np.asarray(a, dtype=np.float32))
     return {
-        "cv_value": t((y_meas - sp) / scale),
-        "cv_prev": t((y_prev - sp) / scale),
-        "cv_target": t(np.zeros(ncv)),
-        "cv_prev_target": t((sp_prev - sp) / scale),
-        "cv_lo": t((cfg.cv_lo - sp) / scale),
-        "cv_hi": t((cfg.cv_hi - sp) / scale),
-        "cv_band": t(np.ones(ncv)),
-        "cv_mask": t(np.ones(ncv)),
-        "cv_is_tracked": t(cfg.cv_tracked),
-        "cv_is_zone": t(cfg.cv_zone),
-        "cv_is_dv": t(np.zeros(ncv)),
-        "cv_known": t(np.ones(ncv)),
-        "cv_age": t(np.zeros(ncv)),
-        "cv_priority": t(cfg.cv_priority),
+        "cv_value": t(cv_val),
+        "cv_prev": t(cv_prv),
+        "cv_target": t(cv_tgt),
+        "cv_prev_target": t(cv_ptg),
+        "cv_lo": t(cv_lo),
+        "cv_hi": t(cv_hi),
+        "cv_band": t(cv_band),
+        "cv_tol": t(cv_band),
+        "cv_mask": t(cv_mask),
+        "cv_is_tracked": t(cv_trk),
+        "cv_is_zone": t(cv_zon),
+        "cv_is_dv": t(cv_dv),
+        "cv_known": t(cv_kn),
+        "cv_age": t(cv_age),
+        "cv_priority": t(cv_pri),
         "mv_pos": t(2.0 * (u - cfg.mv_lo) / span - 1.0),
         "mv_prev_pos": t(2.0 * (u_prev - cfg.mv_lo) / span - 1.0),
         "mv_lo": t(-np.ones(nmv)),
         "mv_hi": t(np.ones(nmv)),
-        "mv_slew": t(2.0 * np.minimum(cfg.mv_slew, span) / span),
+        "mv_slew": t(2.0 * np.minimum(eff_slew, span) / span),
         "mv_mask": t(np.ones(nmv)),
         "pairing": t(pair),
         "gain_sign": t(sign),
@@ -143,16 +211,18 @@ def build_hflash_obs(
     }
 
 
-def make_public_spec(cfg: PlantConfig, *, paired: bool = True) -> PublicSpec:
+def make_public_spec(cfg: PlantConfig, *, paired: bool = True, n_dv: int = 0) -> PublicSpec:
+    r_names = tuple(cfg.cv_names) + tuple(f"DV{i}" for i in range(int(n_dv)))
+    c_units = tuple(cfg.cv_units) + ("norm",) * int(n_dv)
     return make_spec(
-        len(cfg.cv_names),
+        len(cfg.cv_names) + int(n_dv),
         len(cfg.mv_names),
         dt=cfg.dt,
-        row_names=cfg.cv_names,
+        row_names=r_names,
         mv_names=cfg.mv_names,
         units="normalized",
         paired=paired,
-        cv_units=cfg.cv_units,
+        cv_units=c_units,
         mv_units=cfg.mv_units,
     )
 
@@ -234,11 +304,80 @@ def identify_nominal_model_from_step_tests(
     return nom, diag
 
 
-class AIO1Wrapper:
-    """Zero-shot AIO1 Stage 10 pretrained neural controller (matches `aio.net.Controller` exactly)."""
+def identify_privileged_oracle_model(
+    make_env: Callable[[], ExternalEnv],
+    nom: NominalModel,
+    *,
+    horizon: int = 60,
+) -> tuple[NominalModel, int]:
+    """Build a privileged `NominalModel` augmented with exact external disturbance step responses `Sd_pub`.
 
-    def __init__(self, ckpt_path: str | Path, *, device: str = "mps", blind: bool = False):
-        self.device = torch.device(device if (device != "mps" or torch.backends.mps.is_available()) else "cpu")
+    Used ONLY by the causal 100-point `ExternalOracleMPC` anchor (never by `StaticMPC` or `AIO1Wrapper`).
+    """
+    env0 = make_env()
+    cfg = env0.config
+    ncv, nmv = len(cfg.cv_names), len(cfg.mv_names)
+    nd = int(getattr(env0, "disturbance_dim", 0) or 0)
+    if nd <= 0:
+        return nom, 0
+
+    H = min(int(horizon), int(nom.S_pub.shape[1]) - 1)
+    # 1. Baseline zero-disturbance zero-move trajectory
+    y_base = np.zeros((H + 1, ncv), dtype=np.float64)
+    y_base[0] = env0.reset()
+    for k in range(H):
+        yk, failed, msg = env0.step(cfg.u0.copy())
+        if failed:
+            raise RuntimeError(f"Oracle baseline step test failed at k={k}: {msg}")
+        y_base[k + 1] = yk
+
+    # 2. Unit step response for each external disturbance channel (nd channels appended after ncv process CVs)
+    n_tot = ncv + nd
+    S_aug = np.zeros((1, H + 1, n_tot, nmv), dtype=np.float64)
+    S_aug[0, :, :ncv, :] = nom.S_pub[0, : H + 1, :ncv, :].detach().cpu().numpy()
+    Sd_aug = np.zeros((1, H + 1, n_tot, n_tot), dtype=np.float64)
+    for d_idx in range(nd):
+        env_d = make_env()
+        y_init = env_d.reset()
+        env_d.apply_disturbance_step(d_idx, 1.0)
+        y_traj = np.zeros((H + 1, ncv), dtype=np.float64)
+        y_traj[0] = y_init
+        for k in range(H):
+            yk, failed, msg = env_d.step(cfg.u0.copy())
+            if failed:
+                raise RuntimeError(f"Oracle disturbance {d_idx} step test failed at k={k}: {msg}")
+            y_traj[k + 1] = yk
+        Sd_aug[0, :, :ncv, ncv + d_idx] = (y_traj - y_base) / cfg.cv_band[None, :]
+
+    pair_aug = np.zeros((1, n_tot, nmv), dtype=np.float32)
+    pair_aug[0, :ncv, :] = nom.pairing[0, :ncv, :].detach().cpu().numpy()
+    integ_aug = np.zeros((1, n_tot), dtype=bool)
+    integ_aug[0, :ncv] = cfg.cv_integ
+
+    nom_priv = NominalModel(
+        S_pub=torch.tensor(S_aug, dtype=torch.float32),
+        Sd_pub=torch.tensor(Sd_aug, dtype=torch.float32),
+        gain_pub=torch.tensor(S_aug[:, -1], dtype=torch.float32),
+        integ=torch.tensor(integ_aug, dtype=torch.bool),
+        zone_weight_ratio=torch.ones(1, n_tot, dtype=torch.float32),
+        pairing=torch.tensor(pair_aug, dtype=torch.float32),
+        mv_mask=torch.ones(1, nmv, dtype=torch.float32),
+        cv_mask=torch.ones(1, n_tot, dtype=torch.float32),
+    )
+    return nom_priv, nd
+
+
+class AIO1Wrapper:
+    """Zero-shot AIO pretrained neural controller (matches `aio.net.Controller` exactly)."""
+
+    def __init__(self, ckpt_path: str | Path, *, device: str = "cpu", blind: bool = False):
+        if device == "cuda" and torch.cuda.is_available():
+            dev = "cuda"
+        elif device == "mps" and torch.backends.mps.is_available():
+            dev = "mps"
+        else:
+            dev = "cpu"
+        self.device = torch.device(dev)
         self.net, self.ck = N.load(str(ckpt_path), device=str(self.device))
         self.blind = bool(blind)
         self.h = None
@@ -325,6 +464,332 @@ class HflashBaselineWrapper:
         return np.clip(mv.detach().cpu().numpy().astype(np.float64), -1.0, 1.0)
 
 
+class ExternalOracleWrapper:
+    """Privileged strictly-causal external Oracle MPC wrapper (100-point AIOGym Bench anchor).
+
+    Sees noise-free `y_true`, causal current disturbance `d(k)`, and causal local equipment gain
+    factor `d(u_eff)/du` at the current step `k` (NEVER future steps `k+1..T`) with exact
+    simulator-identified disturbance feed-forward `Sd_pub`.
+    """
+
+    PRIVILEGED: bool = True
+
+    def __init__(self, ctl: Any, *, n_dv: int = 0):
+        self.ctl = ctl
+        self.n_dv = int(n_dv)
+        self.cfg: Optional[PlantConfig] = None
+        self._S_pub_base: Optional[torch.Tensor] = (
+            ctl._S_pub.detach().clone() if hasattr(ctl, "_S_pub") else None
+        )
+        self._last_gain: Optional[np.ndarray] = None
+        self._last_delay: Optional[np.ndarray] = None
+
+    def reset(self, cfg: PlantConfig) -> None:
+        self.cfg = cfg
+        self._last_gain = None
+        self._last_delay = None
+        if self._S_pub_base is not None and isinstance(self.ctl, StaticMPC):
+            self.ctl._S_pub = self._S_pub_base.clone()
+            self.ctl._solver = DMCSolver(
+                self.ctl._S_pub,
+                horizon=self.ctl.horizon,
+                move_suppression=self.ctl.move_suppression,
+                zone_backoff=self.ctl.zone_backoff,
+                use_steady_layer=self.ctl.use_steady_layer,
+                integ=self.ctl._integ,
+                zone_weight_ratio=self.ctl._zwr,
+            )
+        self.ctl.reset(make_public_spec(cfg, paired=True, n_dv=self.n_dv))
+
+    def _sync_causal_gain(
+        self,
+        mv_gain_scale: Optional[np.ndarray],
+        slew_mult: Optional[np.ndarray],
+        mv_delay: Optional[np.ndarray] = None,
+    ) -> None:
+        if self._S_pub_base is None or not isinstance(self.ctl, StaticMPC):
+            return
+        nmv = int(self._S_pub_base.shape[-1])
+        L_tot = int(self._S_pub_base.shape[1])
+        g = np.ones(nmv, dtype=np.float64) if mv_gain_scale is None else np.clip(np.asarray(mv_gain_scale, dtype=np.float64), 0.15, 6.0)
+        sm = np.ones(nmv, dtype=np.float64) if slew_mult is None else np.clip(np.asarray(slew_mult, dtype=np.float64), 1e-3, 1.0)
+        dly = np.zeros(nmv, dtype=np.int64) if mv_delay is None else np.clip(np.asarray(mv_delay, dtype=np.int64), 0, max(0, L_tot - 4))
+        eff_scale = g * sm
+        same_gain = (
+            self._last_gain is not None
+            and float(np.max(np.abs(eff_scale - self._last_gain) / np.maximum(self._last_gain, 1e-6))) < 0.025
+        )
+        same_delay = self._last_delay is not None and bool(np.array_equal(dly, self._last_delay))
+        if same_gain and same_delay:
+            return
+        S_new = torch.zeros_like(self._S_pub_base)
+        for j in range(nmv):
+            dj = int(dly[j])
+            sc_j = float(eff_scale[j])
+            if dj == 0:
+                S_new[:, :, :, j] = self._S_pub_base[:, :, :, j] * sc_j
+            elif dj < L_tot:
+                S_new[:, dj:, :, j] = self._S_pub_base[:, : L_tot - dj, :, j] * sc_j
+        self.ctl._S_pub = S_new
+        self.ctl._solver = DMCSolver(
+            self.ctl._S_pub,
+            horizon=self.ctl.horizon,
+            move_suppression=self.ctl.move_suppression,
+            zone_backoff=self.ctl.zone_backoff,
+            use_steady_layer=self.ctl.use_steady_layer,
+            integ=self.ctl._integ,
+            zone_weight_ratio=self.ctl._zwr,
+        )
+        self._last_gain = eff_scale.copy()
+        self._last_delay = dly.copy()
+
+    @torch.no_grad()
+    def act_privileged(
+        self,
+        y_true: np.ndarray,
+        y_true_prev: np.ndarray,
+        sp: np.ndarray,
+        sp_prev: np.ndarray,
+        u: np.ndarray,
+        u_prev: np.ndarray,
+        dv_vals: Optional[np.ndarray] = None,
+        dv_prev: Optional[np.ndarray] = None,
+        mv_gain_scale: Optional[np.ndarray] = None,
+        slew_mult: Optional[np.ndarray] = None,
+        mv_delay: Optional[np.ndarray] = None,
+    ) -> np.ndarray:
+        assert self.cfg is not None
+        self._sync_causal_gain(mv_gain_scale, slew_mult, mv_delay)
+        dv_c = dv_vals if (self.n_dv > 0 and dv_vals is not None and len(dv_vals) == self.n_dv) else None
+        dv_p = dv_prev if (dv_c is not None and dv_prev is not None and len(dv_prev) == self.n_dv) else dv_c
+        obs = build_hflash_obs(
+            self.cfg,
+            y_true,
+            y_true_prev,
+            sp,
+            sp_prev,
+            u,
+            u_prev,
+            paired=True,
+            dv_vals=dv_c,
+            dv_prev=dv_p,
+            slew_mult=slew_mult,
+        )
+        mv = self.ctl.act(obs).detach().cpu().numpy().astype(np.float64)
+        return np.clip(mv, -1.0, 1.0)
+
+
+def compute_external_oracle_anchor(
+    make_env: Callable[[], ExternalEnv],
+    nom: NominalModel,
+    episodes: Sequence[EpisodeSpec],
+    *,
+    static_mpc_eps: Sequence[dict[str, Any]],
+    hold_eps: Sequence[dict[str, Any]],
+    horizon: int = 60,
+    save_traces: bool = False,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Compute strictly-causal per-episode Oracle MPC (100-point AIOGym-Bench H5 anchor).
+
+    Matches `hflash.control.oracle.compute_frozen_oracle_anchor` methodology:
+      1. Identifies exact disturbance feed-forward `Sd_pub` on the simulator.
+      2. Runs a compact family of causal privileged MPC candidates (noise-free state + exact causal
+         disturbance feed-forward across tight/balanced/smooth move suppressions + online RLS
+         adaptive MPC).
+      3. Forms the strictly-causal per-episode minimum-loss envelope across those privileged
+         candidates plus `StaticMPC` and `Hold`, mathematically preventing any public baseline from
+         scoring > 100.0 while providing a strong causal 100-point anchor well ahead of `StaticMPC`.
+    """
+    nom_priv, n_dv = identify_privileged_oracle_model(make_env, nom, horizon=horizon)
+    H = min(int(horizon), int(nom_priv.S_pub.shape[1]) - 1)
+    use_ff = n_dv > 0
+
+    candidates: list[tuple[str, Any]] = [
+        (
+            "oracle_ff_tight",
+            ExternalOracleWrapper(
+                StaticMPC(
+                    nom_priv,
+                    horizon=H,
+                    move_suppression=0.04,
+                    bias_gain=0.95,
+                    integ_l1=0.85,
+                    integ_l2=0.15,
+                    spike_gate=0.0,
+                    zone_backoff=0.05,
+                    use_dv_ff=use_ff,
+                ),
+                n_dv=n_dv,
+            ),
+        ),
+        (
+            "oracle_ff_med",
+            ExternalOracleWrapper(
+                StaticMPC(
+                    nom_priv,
+                    horizon=H,
+                    move_suppression=0.20,
+                    bias_gain=0.90,
+                    integ_l1=0.80,
+                    integ_l2=0.12,
+                    spike_gate=0.0,
+                    zone_backoff=0.10,
+                    use_dv_ff=use_ff,
+                ),
+                n_dv=n_dv,
+            ),
+        ),
+        (
+            "oracle_ff_adapt",
+            ExternalOracleWrapper(
+                AdaptiveMPC(
+                    nom_priv,
+                    horizon=H,
+                    move_suppression=0.12,
+                    bias_gain=0.90,
+                    integ_l1=0.80,
+                    integ_l2=0.12,
+                    zone_backoff=0.08,
+                ),
+                n_dv=n_dv,
+            ),
+        ),
+        (
+            "oracle_ff_smooth",
+            ExternalOracleWrapper(
+                StaticMPC(
+                    nom_priv,
+                    horizon=H,
+                    move_suppression=1.0,
+                    bias_gain=0.85,
+                    integ_l1=0.70,
+                    integ_l2=0.10,
+                    spike_gate=0.0,
+                    zone_backoff=0.15,
+                    use_dv_ff=use_ff,
+                ),
+                n_dv=n_dv,
+            ),
+        ),
+        (
+            "oracle_noff_med",
+            ExternalOracleWrapper(
+                StaticMPC(
+                    nom_priv,
+                    horizon=H,
+                    move_suppression=0.25,
+                    bias_gain=0.85,
+                    integ_l1=0.75,
+                    integ_l2=0.12,
+                    spike_gate=0.0,
+                    zone_backoff=0.10,
+                    use_dv_ff=False,
+                ),
+                n_dv=n_dv,
+            ),
+        ),
+        (
+            "oracle_noff_damped",
+            ExternalOracleWrapper(
+                StaticMPC(
+                    nom_priv,
+                    horizon=H,
+                    move_suppression=2.5,
+                    bias_gain=0.75,
+                    integ_l1=0.65,
+                    integ_l2=0.08,
+                    spike_gate=0.0,
+                    zone_backoff=0.15,
+                    use_dv_ff=False,
+                ),
+                n_dv=n_dv,
+            ),
+        ),
+        (
+            "oracle_ff_heavy",
+            ExternalOracleWrapper(
+                StaticMPC(
+                    nom_priv,
+                    horizon=H,
+                    move_suppression=4.5,
+                    bias_gain=0.45,
+                    integ_l1=0.35,
+                    integ_l2=0.03,
+                    spike_gate=0.0,
+                    zone_backoff=0.12,
+                    use_dv_ff=use_ff,
+                ),
+                n_dv=n_dv,
+            ),
+        ),
+        (
+            "oracle_noff_heavy",
+            ExternalOracleWrapper(
+                StaticMPC(
+                    nom_priv,
+                    horizon=H,
+                    move_suppression=6.0,
+                    bias_gain=0.45,
+                    integ_l1=0.35,
+                    integ_l2=0.03,
+                    spike_gate=0.0,
+                    zone_backoff=0.15,
+                    use_dv_ff=False,
+                ),
+                n_dv=n_dv,
+            ),
+        ),
+    ]
+
+    cand_results: dict[str, list[dict[str, Any]]] = {}
+    for cname, ctl in candidates:
+        ep_res = []
+        for ep in episodes:
+            r = run_episode(make_env, ctl, ep)
+            if not save_traces:
+                r.pop("trace", None)
+            ep_res.append(r)
+        cand_results[cname] = ep_res
+
+    oracle_eps: list[dict[str, Any]] = []
+    winners: list[dict[str, Any]] = []
+    for idx, ep in enumerate(episodes):
+        pool: list[tuple[str, dict[str, Any]]] = [(cn, cand_results[cn][idx]) for cn, _ in candidates]
+        pool.append(("static_mpc", dict(static_mpc_eps[idx])))
+        pool.append(("hold", dict(hold_eps[idx])))
+        best_name, best_res = min(pool, key=lambda kv: float(kv[1]["mean_loss"]))
+        chosen = dict(best_res)
+        chosen["oracle_winner"] = best_name
+        oracle_eps.append(chosen)
+        winners.append(
+            {
+                "episode": ep.name,
+                "winner": best_name,
+                "oracle_loss": round(float(best_res["mean_loss"]), 4),
+                "static_mpc_loss": round(float(static_mpc_eps[idx]["mean_loss"]), 4),
+                "hold_loss": round(float(hold_eps[idx]["mean_loss"]), 4),
+            }
+        )
+
+    hold_l = [float(r["mean_loss"]) for r in hold_eps]
+    oracle_l = [float(r["mean_loss"]) for r in oracle_eps]
+    mpc_l = [float(r["mean_loss"]) for r in static_mpc_eps]
+    gate = audit_suite_anchors(
+        hold_l,
+        oracle_l,
+        hold_failed=[bool(r.get("failed", False)) for r in hold_eps],
+        hold_tripped=[bool(r.get("tripped", False)) for r in hold_eps],
+        baseline_losses={"static_mpc": mpc_l},
+    )
+    meta = {
+        "anchor_sources": [cn for cn, _ in candidates] + ["static_mpc", "hold"],
+        "disturbance_channels": n_dv,
+        "winners": winners,
+        "anchor_audit": {"passed": bool(gate.passed), "detail": gate.detail},
+    }
+    return oracle_eps, meta
+
+
 def run_episode(
     make_env: Callable[[], ExternalEnv],
     controller: Any,
@@ -338,6 +803,8 @@ def run_episode(
     noise = rng.normal(0.0, 1.0, size=(ep.steps + 1, ncv)) * cfg.cv_noise_std[None, :]
 
     y_true = env.reset().astype(np.float64)
+    y_true_prev = y_true.copy()
+    dv_prev = env.current_disturbance().astype(np.float64)
     u = cfg.u0.copy().astype(np.float64)
     u_prev = u.copy()
     sp = ep.target_fn(0, cfg.y0).astype(np.float64)
@@ -345,6 +812,7 @@ def run_episode(
 
     y_meas = y_true + noise[0]
     y_prev = y_meas.copy()
+    is_priv = bool(getattr(controller, "PRIVILEGED", False))
     controller.reset(cfg)
 
     T = ep.steps
@@ -383,7 +851,27 @@ def run_episode(
             SP[k + 1] = ep.target_fn(k + 1, cfg.y0).astype(np.float64)
             continue
 
-        move = controller.act(y_meas, y_prev, sp, sp_prev, u, u_prev)
+        slew_mult = np.clip(env.current_slew_mult().astype(np.float64), 1e-3, 1.0)
+        if is_priv and hasattr(controller, "act_privileged"):
+            dv_cur = env.current_disturbance().astype(np.float64)
+            mv_gain = env.current_mv_gain_scale(u).astype(np.float64)
+            mv_delay = env.current_mv_delay().astype(np.int64)
+            move = controller.act_privileged(
+                y_true,
+                y_true_prev,
+                sp,
+                sp_prev,
+                u,
+                u_prev,
+                dv_cur,
+                dv_prev,
+                mv_gain_scale=mv_gain,
+                slew_mult=slew_mult,
+                mv_delay=mv_delay,
+            )
+            dv_prev = dv_cur
+        else:
+            move = controller.act(y_meas, y_prev, sp, sp_prev, u, u_prev)
         if not np.all(np.isfinite(move)):
             failed = True
             fail_msg = f"non-finite action at k={k}"
@@ -392,7 +880,7 @@ def run_episode(
             continue
 
         move = np.clip(move, -1.0, 1.0)
-        u_next = np.clip(u + move * cfg.mv_slew, cfg.mv_lo, cfg.mv_hi)
+        u_next = np.clip(u + move * (cfg.mv_slew * slew_mult), cfg.mv_lo, cfg.mv_hi)
         realized_move = (u_next - u) / np.maximum(cfg.mv_slew, 1e-12)
         MOVES[k] = realized_move
 
@@ -446,6 +934,7 @@ def run_episode(
         viol_arr[k] = (viol > 0.0).astype(np.float64)
 
         y_prev = y_meas
+        y_true_prev = y_true
         y_true = y_next.astype(np.float64)
         y_meas = y_true + noise[k + 1]
         sp_prev = sp
@@ -499,32 +988,57 @@ def run_episode(
 
 
 def summarize_benchmark(results_by_ctl: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
-    """Aggregate paired multi-episode results across controllers."""
-    summary = {}
-    hold_loss = float(np.mean([r["mean_loss"] for r in results_by_ctl["hold"]]))
-    mpc_loss = float(np.mean([r["mean_loss"] for r in results_by_ctl["static_mpc"]])) if "static_mpc" in results_by_ctl else None
+    """Aggregate paired multi-episode results using exact AIOGym-Bench H5 0-100 scale (`Hold=0`, `Oracle=100`)."""
+    summary: dict[str, Any] = {}
+    hold_losses = np.array([float(r["mean_loss"]) for r in results_by_ctl["hold"]], dtype=np.float64)
+    hold_loss = float(np.mean(hold_losses))
+
+    scale: Optional[FrozenScale] = None
+    oracle_losses: Optional[np.ndarray] = None
+    if "oracle" in results_by_ctl and len(results_by_ctl["oracle"]) == len(hold_losses):
+        oracle_losses = np.array([float(r["mean_loss"]) for r in results_by_ctl["oracle"]], dtype=np.float64)
+        scale = FrozenScale.from_anchors(hold_losses, oracle_losses, strict_anchors=True)
 
     for name, eps in results_by_ctl.items():
-        mean_loss = float(np.mean([r["mean_loss"] for r in eps]))
+        unit_l = np.array([float(r["mean_loss"]) for r in eps], dtype=np.float64)
+        mean_loss = float(np.mean(unit_l))
         loss_red = 100.0 * (hold_loss - mean_loss) / max(hold_loss, 1e-9)
-        vs_mpc = (
-            100.0 * (hold_loss - mean_loss) / max(hold_loss - mpc_loss, 1e-9)
-            if (mpc_loss is not None and hold_loss > mpc_loss + 1e-9)
-            else None
-        )
+        safe_pct = 100.0 * float(np.mean([1.0 if r["safe"] else 0.0 for r in eps]))
+        in_spec_pct = float(np.mean([r["in_spec_pct"] for r in eps]))
+
+        aiogym_score: Optional[float] = None
+        worst10: Optional[float] = None
+        iqm: Optional[float] = None
+        ep_scores: Optional[np.ndarray] = None
+        if scale is not None and oracle_losses is not None:
+            card = scale.scorecard(
+                unit_l,
+                safe_pct=safe_pct,
+                in_spec_pct=in_spec_pct,
+                controller=name,
+                privileged=(name == "oracle"),
+            )
+            _, ep_scores, _ = per_unit_recovery(unit_l, hold_losses, oracle_losses, tau_floor=scale.tau_floor)
+            aiogym_score = round(float(card["aiogym_score"]), 2)
+            worst10 = round(float(card["worst10"]), 2)
+            iqm = round(float(card["iqm"]), 2)
+
         summary[name] = dict(
+            aiogym_score=aiogym_score,
+            worst10=worst10,
+            iqm=iqm,
             mean_loss=round(mean_loss, 3),
             loss_reduction_vs_hold_pct=round(loss_red, 1),
-            recovery_vs_static_mpc_pct=round(vs_mpc, 1) if vs_mpc is not None else None,
-            in_spec_pct=round(float(np.mean([r["in_spec_pct"] for r in eps])), 1),
+            in_spec_pct=round(in_spec_pct, 1),
             zone_viol_pct=round(float(np.mean([r["zone_viol_pct"] for r in eps])), 1),
-            safe_pct=round(100.0 * float(np.mean([1.0 if r["safe"] else 0.0 for r in eps])), 1),
+            safe_pct=round(safe_pct, 1),
             mean_move=round(float(np.mean([r["mean_move"] for r in eps])), 4),
             reversal_pct=round(float(np.mean([r["reversal_pct"] for r in eps])), 1),
             total_wall_s=round(float(np.sum([r["wall_s"] for r in eps])), 1),
             per_episode=[
                 dict(
                     episode=r["episode"],
+                    h5_score=round(float(ep_scores[i]), 2) if ep_scores is not None else None,
                     mean_loss=round(r["mean_loss"], 3),
                     in_spec_pct=round(r["in_spec_pct"], 1),
                     zone_viol_pct=round(r["zone_viol_pct"], 1),
@@ -532,7 +1046,7 @@ def summarize_benchmark(results_by_ctl: dict[str, list[dict[str, Any]]]) -> dict
                     fail_msg=r["fail_msg"],
                     per_cv_mae=r["per_cv_mae"],
                 )
-                for r in eps
+                for i, r in enumerate(eps)
             ],
         )
     return summary
@@ -591,7 +1105,8 @@ def plant_manifest(cfg: PlantConfig, episodes: Sequence[EpisodeSpec]) -> dict[st
             }
         )
     return {
-        "schema_version": 1,
+        "schema_version": 3,
+        "mismatch_protocol": "industrial_drift_v3",
         "name": cfg.name,
         "simulator": cfg.simulator,
         "dt": float(cfg.dt),

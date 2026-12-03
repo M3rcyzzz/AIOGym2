@@ -1,0 +1,1687 @@
+{
+  "schema_version": 1,
+  "timestamp_utc": "2026-12-03T06:49:22Z",
+  "git": {
+    "head": "20104ee293f787909794c423003f3b7203ea70cf",
+    "short": "20104ee",
+    "branch": "h5-v2-recompute-external-and-replays",
+    "dirty_core": true
+  },
+  "total_wall_s": 1043.89,
+  "plants": {
+    "neqsim": {
+      "plant_key": "neqsim",
+      "plant_name": "NeqSim_TwoStage_OilGas_5x5",
+      "simulator_provenance": {
+        "simulator": "NeqSim",
+        "version": "3.30.0",
+        "plant_key": "neqsim"
+      },
+      "manifest_sha256": "52168906e5da4be8f9ca62ccc51fa64ef06f64e94acfcd16786a7556ab5e1729",
+      "manifest": {
+        "schema_version": 3,
+        "mismatch_protocol": "industrial_drift_v3",
+        "name": "NeqSim_TwoStage_OilGas_5x5",
+        "simulator": "NeqSim 3.30.0 (SRK EOS, multiphase dynamic)",
+        "dt": 5.0,
+        "cv_names": [
+          "HP_P",
+          "HP_L",
+          "LP_P",
+          "LP_L",
+          "LP_T"
+        ],
+        "cv_units": [
+          "bara",
+          "frac",
+          "bara",
+          "frac",
+          "C"
+        ],
+        "mv_names": [
+          "HP_gas_v",
+          "HP_liq_v",
+          "LP_gas_v",
+          "LP_liq_v",
+          "LP_heat_kW"
+        ],
+        "mv_units": [
+          "%",
+          "%",
+          "%",
+          "%",
+          "kW"
+        ],
+        "y0": [
+          45.0,
+          0.5,
+          12.0,
+          0.5,
+          50.0
+        ],
+        "u0": [
+          50.0,
+          50.0,
+          50.0,
+          50.0,
+          196.29161935
+        ],
+        "cv_band": [
+          0.4,
+          0.015,
+          0.25,
+          0.015,
+          0.4
+        ],
+        "cv_lo": [
+          41.0,
+          0.35,
+          10.0,
+          0.35,
+          45.0
+        ],
+        "cv_hi": [
+          49.0,
+          0.65,
+          14.0,
+          0.65,
+          55.0
+        ],
+        "cv_tracked": [
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "cv_zone": [
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "cv_integ": [
+          false,
+          true,
+          false,
+          true,
+          false
+        ],
+        "cv_priority": [
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "cv_noise_std": [
+          0.04,
+          0.0015,
+          0.025,
+          0.0015,
+          0.04
+        ],
+        "cv_trip_lo": [
+          33.0,
+          0.08,
+          6.0,
+          0.08,
+          25.0
+        ],
+        "cv_trip_hi": [
+          58.0,
+          0.92,
+          19.0,
+          0.92,
+          80.0
+        ],
+        "mv_lo": [
+          5.0,
+          5.0,
+          5.0,
+          5.0,
+          0.0
+        ],
+        "mv_hi": [
+          95.0,
+          95.0,
+          95.0,
+          95.0,
+          588.87485804
+        ],
+        "mv_slew": [
+          5.0,
+          5.0,
+          5.0,
+          5.0,
+          29.4437429
+        ],
+        "pairing": [
+          0,
+          1,
+          2,
+          3,
+          4
+        ],
+        "gain_sign": [
+          -1.0,
+          -1.0,
+          -1.0,
+          -1.0,
+          1.0
+        ],
+        "loss_spec": {
+          "huber_delta": 3.0,
+          "zone_weight": 10.0,
+          "move_weight": 0.001,
+          "l_fail": 500.0
+        },
+        "episodes": [
+          {
+            "name": "ep1_wellhead_surge_wear",
+            "steps": 180,
+            "k_first": 15,
+            "seed": 1001,
+            "description": "Wellhead choke surge/drop + multi-valve trim wear & Cv drift",
+            "sp_trajectory_sha256": "634eef9601d4ebdb47c7105000fdf7ac310d3ecf2ef63a201291b3669c203042"
+          },
+          {
+            "name": "ep2_multivar_sp_fouling",
+            "steps": 180,
+            "k_first": 15,
+            "seed": 1002,
+            "description": "Coordinated MIMO SP steps + heater UA fouling (48%) & valve erosion",
+            "sp_trajectory_sha256": "c85d2ae564db5c2da18c14ca4d7f9a75868e5c64362b05b76f5b3eed7740158b"
+          },
+          {
+            "name": "ep3_feed_PT_trim_drift",
+            "steps": 180,
+            "k_first": 15,
+            "seed": 1003,
+            "description": "Wellhead P/T swings + nonlinear valve trim & gain regime reversal",
+            "sp_trajectory_sha256": "634eef9601d4ebdb47c7105000fdf7ac310d3ecf2ef63a201291b3669c203042"
+          },
+          {
+            "name": "ep4_level_slug_sluggish",
+            "steps": 180,
+            "k_first": 15,
+            "seed": 1004,
+            "description": "HP/LP level shifts + choke slug + valve slew degradation & Cv drift",
+            "sp_trajectory_sha256": "82949a4f6c4584fe64c8ac250fac33a6da646699efe6814b4a1dc6a186620bb9"
+          },
+          {
+            "name": "ep5_turndown_mismatch",
+            "steps": 180,
+            "k_first": 15,
+            "seed": 1005,
+            "description": "Low-load turndown ramp with progressive fouling & steep nonlinear trim",
+            "sp_trajectory_sha256": "2bf0e11711cc217624384dfc792be46a5b0c29486fb06f9544155e545bcba813"
+          },
+          {
+            "name": "ep6_combined_mismatch",
+            "steps": 180,
+            "k_first": 15,
+            "seed": 1006,
+            "description": "3-segment combined wellhead upsets, MIMO SP & severe plant-model drift",
+            "sp_trajectory_sha256": "19ea8544ae17266cbf4c63e12dfd6bf19deb8705c7f3c321541d0a9d4e29449c"
+          }
+        ]
+      },
+      "used_cached_anchors": false,
+      "step_test_diag": {
+        "horizon": 60,
+        "hold_max_drift_bands": {
+          "HP_P": 0.0,
+          "HP_L": 0.0,
+          "LP_P": 0.0,
+          "LP_L": 0.0,
+          "LP_T": 0.0001
+        },
+        "terminal_gain_pub": [
+          [
+            -3.0834,
+            -0.2753,
+            -0.0173,
+            -0.0035,
+            0.0032
+          ],
+          [
+            0.175,
+            -0.8626,
+            -0.0366,
+            -0.0081,
+            0.0061
+          ],
+          [
+            -0.8624,
+            1.7829,
+            -1.6815,
+            -0.3388,
+            0.3236
+          ],
+          [
+            -0.0895,
+            1.0417,
+            0.0854,
+            -1.123,
+            -0.0203
+          ],
+          [
+            -0.2706,
+            -0.1856,
+            -0.9065,
+            -0.1811,
+            1.9285
+          ]
+        ],
+        "paired_empirical_signs": [
+          -1.0,
+          -1.0,
+          -1.0,
+          -1.0,
+          1.0
+        ],
+        "paired_configured_signs": [
+          -1.0,
+          -1.0,
+          -1.0,
+          -1.0,
+          1.0
+        ]
+      },
+      "audit": {
+        "passed": true,
+        "checks": [
+          {
+            "name": "steady_state_hold_drift",
+            "passed": true,
+            "detail": "max_drift=0.0001 bands (limit <= 0.05)"
+          },
+          {
+            "name": "paired_sign_consistency",
+            "passed": true,
+            "detail": "empirical=[-1.0, -1.0, -1.0, -1.0, 1.0] vs configured=[-1.0, -1.0, -1.0, -1.0, 1.0]"
+          },
+          {
+            "name": "nonzero_paired_controllability",
+            "passed": true,
+            "detail": "min_abs_paired_gain=0.8626 (limit >= 0.05)"
+          },
+          {
+            "name": "operating_point_margin",
+            "passed": true,
+            "detail": "y0_in_zone=True, y0_in_trip=True, u0_in_mv=True"
+          },
+          {
+            "name": "reset_determinism",
+            "passed": true,
+            "detail": "max_abs_diff=0.000e+00 over 5 probe steps"
+          }
+        ]
+      },
+      "oracle_meta": {
+        "anchor_sources": [
+          "oracle_ff_tight",
+          "oracle_ff_med",
+          "oracle_ff_adapt",
+          "oracle_ff_smooth",
+          "oracle_noff_med",
+          "oracle_noff_damped",
+          "oracle_ff_heavy",
+          "oracle_noff_heavy",
+          "static_mpc",
+          "hold"
+        ],
+        "disturbance_channels": 3,
+        "winners": [
+          {
+            "episode": "ep1_wellhead_surge_wear",
+            "winner": "oracle_ff_tight",
+            "oracle_loss": 0.4612,
+            "static_mpc_loss": 13.7828,
+            "hold_loss": 11.3839
+          },
+          {
+            "episode": "ep2_multivar_sp_fouling",
+            "winner": "oracle_ff_smooth",
+            "oracle_loss": 3.729,
+            "static_mpc_loss": 16.3781,
+            "hold_loss": 13.8345
+          },
+          {
+            "episode": "ep3_feed_PT_trim_drift",
+            "winner": "oracle_ff_tight",
+            "oracle_loss": 0.2083,
+            "static_mpc_loss": 8.9119,
+            "hold_loss": 8.8712
+          },
+          {
+            "episode": "ep4_level_slug_sluggish",
+            "winner": "static_mpc",
+            "oracle_loss": 6.9661,
+            "static_mpc_loss": 6.9661,
+            "hold_loss": 13.3775
+          },
+          {
+            "episode": "ep5_turndown_mismatch",
+            "winner": "oracle_ff_heavy",
+            "oracle_loss": 0.7988,
+            "static_mpc_loss": 11.4998,
+            "hold_loss": 45.4771
+          },
+          {
+            "episode": "ep6_combined_mismatch",
+            "winner": "oracle_ff_heavy",
+            "oracle_loss": 14.8015,
+            "static_mpc_loss": 22.2547,
+            "hold_loss": 35.6654
+          }
+        ],
+        "anchor_audit": {
+          "passed": true,
+          "detail": "n=6, tau_floor=1.0514, min_gap=6.4114, median_gap=10.5141, below_floor=0, hold_fail=0, hold_trip=0, oracle_beaten=none"
+        }
+      },
+      "checkpoints": {
+        "s15b_r50": {
+          "filename": "s15b_r50.pt",
+          "sha256": "1889c30550bbda3a9a77d68f904153cc3dfeb3cb1b52c93d924d7ff442c0fbbb",
+          "size_bytes": 262627731,
+          "iter": 50,
+          "samples": 2989056,
+          "sim": "aio.sim",
+          "seq": "d768,l12,h12,m64,g2,q1,u1,f1,r2",
+          "unpaired": 0.25
+        }
+      },
+      "summary": {
+        "hold": {
+          "aiogym_score": 0.0,
+          "worst10": 0.0,
+          "iqm": 0.0,
+          "mean_loss": 21.435,
+          "loss_reduction_vs_hold_pct": 0.0,
+          "in_spec_pct": 39.0,
+          "zone_viol_pct": 5.4,
+          "safe_pct": 100.0,
+          "mean_move": 0.0,
+          "reversal_pct": 0.0,
+          "total_wall_s": 32.7,
+          "per_episode": [
+            {
+              "episode": "ep1_wellhead_surge_wear",
+              "h5_score": 0.0,
+              "mean_loss": 11.384,
+              "in_spec_pct": 49.5,
+              "zone_viol_pct": 7.6,
+              "safe": true,
+              "fail_msg": "",
+              "per_cv_mae": {
+                "HP_P": 3.5786,
+                "HP_L": 0.0191,
+                "LP_P": 0.4927,
+                "LP_L": 0.0035,
+                "LP_T": 0.2346
+              }
+            },
+            {
+              "episode": "ep2_multivar_sp_fouling",
+              "h5_score": 0.0,
+              "mean_loss": 13.835,
+              "in_spec_pct": 40.0,
+              "zone_viol_pct": 0.0,
+              "safe": true,
+              "fail_msg": "",
+              "per_cv_mae": {
+                "HP_P": 1.9915,
+                "HP_L": 0.0,
+                "LP_P": 1.2,
+                "LP_L": 0.0,
+                "LP_T": 2.5
+              }
+            },
+            {
+              "episode": "ep3_feed_PT_trim_drift",
+              "h5_score": 0.0,
+              "mean_loss": 8.871,
+              "in_spec_pct": 44.0,
+              "zone_viol_pct": 0.0,
+              "safe": true,
+              "fail_msg": "",
+              "per_cv_mae": {
+                "HP_P": 2.9082,
+                "HP_L": 0.0115,
+                "LP_P": 0.3739,
+                "LP_L": 0.0028,
+                "LP_T": 0.8591
+              }
+            },
+            {
+              "episode": "ep4_level_slug_sluggish",
+              "h5_score": 0.0,
+              "mean_loss": 13.378,
+              "in_spec_pct": 26.7,
+              "zone_viol_pct": 0.0,
+              "safe": true,
+              "fail_msg": "",
+              "per_cv_mae": {
+                "HP_P": 2.6577,
+                "HP_L": 0.0603,
+                "LP_P": 0.3656,
+                "LP_L": 0.0667,
+                "LP_T": 0.1749
+              }
+            },
+            {
+              "episode": "ep5_turndown_mismatch",
+              "h5_score": 0.0,
+              "mean_loss": 45.477,
+              "in_spec_pct": 35.8,
+              "zone_viol_pct": 14.5,
+              "safe": true,
+              "fail_msg": "",
+              "per_cv_mae": {
+                "HP_P": 4.6744,
+                "HP_L": 0.0343,
+                "LP_P": 0.7518,
+                "LP_L": 0.0053,
+                "LP_T": 1.3858
+              }
+            },
+            {
+              "episode": "ep6_combined_mismatch",
+              "h5_score": 0.0,
+              "mean_loss": 35.665,
+              "in_spec_pct": 37.9,
+              "zone_viol_pct": 10.1,
+              "safe": true,
+              "fail_msg": "",
+              "per_cv_mae": {
+                "HP_P": 5.3776,
+                "HP_L": 0.0197,
+                "LP_P": 0.6648,
+                "LP_L": 0.0034,
+                "LP_T": 1.4215
+              }
+            }
+          ]
+        },
+        "static_mpc": {
+          "aiogym_score": 32.26,
+          "worst10": -25.17,
+          "iqm": 30.34,
+          "mean_loss": 13.299,
+          "loss_reduction_vs_hold_pct": 38.0,
+          "in_spec_pct": 50.8,
+          "zone_viol_pct": 4.3,
+          "safe_pct": 100.0,
+          "mean_move": 0.5792,
+          "reversal_pct": 9.0,
+          "total_wall_s": 54.8,
+          "per_episode": [
+            {
+              "episode": "ep1_wellhead_surge_wear",
+              "h5_score": -21.62,
+              "mean_loss": 13.783,
+              "in_spec_pct": 61.3,
+              "zone_viol_pct": 5.6,
+              "safe": true,
+              "fail_msg": "",
+              "per_cv_mae": {
+                "HP_P": 2.5208,
+                "HP_L": 0.0056,
+                "LP_P": 0.4887,
+                "LP_L": 0.0061,
+                "LP_T": 0.312
+              }
+            },
+            {
+              "episode": "ep2_multivar_sp_fouling",
+              "h5_score": -24.65,
+              "mean_loss": 16.378,
+              "in_spec_pct": 37.8,
+              "zone_viol_pct": 5.7,
+              "safe": true,
+              "fail_msg": "",
+              "per_cv_mae": {
+                "HP_P": 2.4921,
+                "HP_L": 0.0133,
+                "LP_P": 0.6433,
+                "LP_L": 0.0149,
+                "LP_T": 1.3945
+              }
+            },
+            {
+              "episode": "ep3_feed_PT_trim_drift",
+              "h5_score": -0.47,
+              "mean_loss": 8.912,
+              "in_spec_pct": 61.2,
+              "zone_viol_pct": 3.9,
+              "safe": true,
+              "fail_msg": "",
+              "per_cv_mae": {
+                "HP_P": 2.246,
+                "HP_L": 0.0059,
+                "LP_P": 0.5018,
+                "LP_L": 0.0065,
+                "LP_T": 0.3397
+              }
+            },
+            {
+              "episode": "ep4_level_slug_sluggish",
+              "h5_score": 100.0,
+              "mean_loss": 6.966,
+              "in_spec_pct": 44.6,
+              "zone_viol_pct": 0.0,
+              "safe": true,
+              "fail_msg": "",
+              "per_cv_mae": {
+                "HP_P": 0.5384,
+                "HP_L": 0.0583,
+                "LP_P": 0.3966,
+                "LP_L": 0.0413,
+                "LP_T": 0.2491
+              }
+            },
+            {
+              "episode": "ep5_turndown_mismatch",
+              "h5_score": 76.05,
+              "mean_loss": 11.5,
+              "in_spec_pct": 56.8,
+              "zone_viol_pct": 4.1,
+              "safe": true,
+              "fail_msg": "",
+              "per_cv_mae": {
+                "HP_P": 1.9304,
+                "HP_L": 0.0122,
+                "LP_P": 0.5094,
+                "LP_L": 0.0082,
+                "LP_T": 0.5863
+              }
+            },
+            {
+              "episode": "ep6_combined_mismatch",
+              "h5_score": 64.28,
+              "mean_loss": 22.255,
+              "in_spec_pct": 42.8,
+              "zone_viol_pct": 6.7,
+              "safe": true,
+              "fail_msg": "",
+              "per_cv_mae": {
+                "HP_P": 2.6026,
+                "HP_L": 0.0156,
+                "LP_P": 0.738,
+                "LP_L": 0.0188,
+                "LP_T": 1.1772
+              }
+            }
+          ]
+        },
+        "oracle": {
+          "aiogym_score": 100.0,
+          "worst10": 100.0,
+          "iqm": 100.0,
+          "mean_loss": 4.494,
+          "loss_reduction_vs_hold_pct": 79.0,
+          "in_spec_pct": 77.6,
+          "zone_viol_pct": 0.5,
+          "safe_pct": 100.0,
+          "mean_move": 0.2406,
+          "reversal_pct": 6.6,
+          "total_wall_s": 43.5,
+          "per_episode": [
+            {
+              "episode": "ep1_wellhead_surge_wear",
+              "h5_score": 100.0,
+              "mean_loss": 0.461,
+              "in_spec_pct": 95.0,
+              "zone_viol_pct": 0.0,
+              "safe": true,
+              "fail_msg": "",
+              "per_cv_mae": {
+                "HP_P": 0.272,
+                "HP_L": 0.0018,
+                "LP_P": 0.1008,
+                "LP_L": 0.0014,
+                "LP_T": 0.108
+              }
+            },
+            {
+              "episode": "ep2_multivar_sp_fouling",
+              "h5_score": 100.0,
+              "mean_loss": 3.729,
+              "in_spec_pct": 77.8,
+              "zone_viol_pct": 0.0,
+              "safe": true,
+              "fail_msg": "",
+              "per_cv_mae": {
+                "HP_P": 0.3896,
+                "HP_L": 0.0061,
+                "LP_P": 0.3209,
+                "LP_L": 0.0064,
+                "LP_T": 1.03
+              }
+            },
+            {
+              "episode": "ep3_feed_PT_trim_drift",
+              "h5_score": 100.0,
+              "mean_loss": 0.208,
+              "in_spec_pct": 98.3,
+              "zone_viol_pct": 0.0,
+              "safe": true,
+              "fail_msg": "",
+              "per_cv_mae": {
+                "HP_P": 0.1673,
+                "HP_L": 0.0015,
+                "LP_P": 0.0875,
+                "LP_L": 0.0013,
+                "LP_T": 0.104
+              }
+            },
+            {
+              "episode": "ep4_level_slug_sluggish",
+              "h5_score": 100.0,
+              "mean_loss": 6.966,
+              "in_spec_pct": 44.6,
+              "zone_viol_pct": 0.0,
+              "safe": true,
+              "fail_msg": "",
+              "per_cv_mae": {
+                "HP_P": 0.5384,
+                "HP_L": 0.0583,
+                "LP_P": 0.3966,
+                "LP_L": 0.0413,
+                "LP_T": 0.2491
+              }
+            },
+            {
+              "episode": "ep5_turndown_mismatch",
+              "h5_score": 100.0,
+              "mean_loss": 0.799,
+              "in_spec_pct": 88.6,
+              "zone_viol_pct": 0.0,
+              "safe": true,
+              "fail_msg": "",
+              "per_cv_mae": {
+                "HP_P": 0.0414,
+                "HP_L": 0.0061,
+                "LP_P": 0.0858,
+                "LP_L": 0.0013,
+                "LP_T": 0.4862
+              }
+            },
+            {
+              "episode": "ep6_combined_mismatch",
+              "h5_score": 100.0,
+              "mean_loss": 14.801,
+              "in_spec_pct": 61.5,
+              "zone_viol_pct": 3.0,
+              "safe": true,
+              "fail_msg": "",
+              "per_cv_mae": {
+                "HP_P": 1.8867,
+                "HP_L": 0.0081,
+                "LP_P": 0.3837,
+                "LP_L": 0.004,
+                "LP_T": 1.1443
+              }
+            }
+          ]
+        },
+        "s15b_r50": {
+          "aiogym_score": 83.0,
+          "worst10": 22.51,
+          "iqm": 91.43,
+          "mean_loss": 5.903,
+          "loss_reduction_vs_hold_pct": 72.5,
+          "in_spec_pct": 59.9,
+          "zone_viol_pct": 0.8,
+          "safe_pct": 100.0,
+          "mean_move": 0.1366,
+          "reversal_pct": 27.7,
+          "total_wall_s": 64.7,
+          "per_episode": [
+            {
+              "episode": "ep1_wellhead_surge_wear",
+              "h5_score": 90.31,
+              "mean_loss": 1.519,
+              "in_spec_pct": 79.2,
+              "zone_viol_pct": 0.0,
+              "safe": true,
+              "fail_msg": "",
+              "per_cv_mae": {
+                "HP_P": 0.6073,
+                "HP_L": 0.0211,
+                "LP_P": 0.0797,
+                "LP_L": 0.0083,
+                "LP_T": 0.124
+              }
+            },
+            {
+              "episode": "ep2_multivar_sp_fouling",
+              "h5_score": 84.96,
+              "mean_loss": 5.248,
+              "in_spec_pct": 73.1,
+              "zone_viol_pct": 0.7,
+              "safe": true,
+              "fail_msg": "",
+              "per_cv_mae": {
+                "HP_P": 0.8836,
+                "HP_L": 0.005,
+                "LP_P": 0.4616,
+                "LP_L": 0.0062,
+                "LP_T": 1.0623
+              }
+            },
+            {
+              "episode": "ep3_feed_PT_trim_drift",
+              "h5_score": 95.52,
+              "mean_loss": 0.597,
+              "in_spec_pct": 86.9,
+              "zone_viol_pct": 0.0,
+              "safe": true,
+              "fail_msg": "",
+              "per_cv_mae": {
+                "HP_P": 0.3359,
+                "HP_L": 0.0138,
+                "LP_P": 0.0438,
+                "LP_L": 0.0042,
+                "LP_T": 0.1327
+              }
+            },
+            {
+              "episode": "ep4_level_slug_sluggish",
+              "h5_score": 22.51,
+              "mean_loss": 11.935,
+              "in_spec_pct": 26.7,
+              "zone_viol_pct": 1.8,
+              "safe": true,
+              "fail_msg": "",
+              "per_cv_mae": {
+                "HP_P": 1.607,
+                "HP_L": 0.0472,
+                "LP_P": 1.3206,
+                "LP_L": 0.0312,
+                "LP_T": 0.4606
+              }
+            },
+            {
+              "episode": "ep5_turndown_mismatch",
+              "h5_score": 93.73,
+              "mean_loss": 3.598,
+              "in_spec_pct": 48.7,
+              "zone_viol_pct": 0.0,
+              "safe": true,
+              "fail_msg": "",
+              "per_cv_mae": {
+                "HP_P": 0.6065,
+                "HP_L": 0.0225,
+                "LP_P": 0.1927,
+                "LP_L": 0.0136,
+                "LP_T": 0.9846
+              }
+            },
+            {
+              "episode": "ep6_combined_mismatch",
+              "h5_score": 110.94,
+              "mean_loss": 12.518,
+              "in_spec_pct": 44.8,
+              "zone_viol_pct": 2.5,
+              "safe": true,
+              "fail_msg": "",
+              "per_cv_mae": {
+                "HP_P": 2.265,
+                "HP_L": 0.018,
+                "LP_P": 0.4012,
+                "LP_L": 0.0095,
+                "LP_T": 1.3095
+              }
+            }
+          ]
+        }
+      },
+      "wall_s": 528.28
+    },
+    "dwsim": {
+      "plant_key": "dwsim",
+      "plant_name": "DWSIM10_Catalytic_CSTR_5x3",
+      "simulator_provenance": {
+        "simulator": "DWSIM",
+        "version": "10.3.0",
+        "plant_key": "dwsim"
+      },
+      "manifest_sha256": "cb87949166b6c72e5adefd8b9394a931d601de3d94b80b019711551a5b6022db",
+      "manifest": {
+        "schema_version": 3,
+        "mismatch_protocol": "industrial_drift_v3",
+        "name": "DWSIM10_Catalytic_CSTR_5x3",
+        "simulator": "DWSIM 10.3.0 (Native .NET 10, Pressure-Flow CSTR)",
+        "dt": 3.0,
+        "cv_names": [
+          "Throughput_W",
+          "Reactor_P",
+          "Reactor_T",
+          "Level_L",
+          "AceticAcid_xAc"
+        ],
+        "cv_units": [
+          "kg/s",
+          "bar",
+          "C",
+          "cm",
+          "mol%"
+        ],
+        "mv_names": [
+          "V01_feed",
+          "V02_out",
+          "e1_duty_kW"
+        ],
+        "mv_units": [
+          "%",
+          "%",
+          "kW"
+        ],
+        "y0": [
+          62.83041416,
+          29.08496229,
+          75.3751027,
+          4.20991053,
+          0.14556474
+        ],
+        "u0": [
+          50.0,
+          50.0,
+          4000.0
+        ],
+        "cv_band": [
+          1.5,
+          0.4,
+          0.5,
+          0.15,
+          0.015
+        ],
+        "cv_lo": [
+          42.0,
+          26.5,
+          70.0,
+          3.75,
+          0.125
+        ],
+        "cv_hi": [
+          84.0,
+          31.8,
+          82.0,
+          4.65,
+          0.35
+        ],
+        "cv_tracked": [
+          1.0,
+          1.0,
+          1.0,
+          0.0,
+          0.0
+        ],
+        "cv_zone": [
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "cv_integ": [
+          false,
+          false,
+          false,
+          false,
+          false
+        ],
+        "cv_priority": [
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        "cv_noise_std": [
+          0.15,
+          0.04,
+          0.05,
+          0.015,
+          0.0015
+        ],
+        "cv_trip_lo": [
+          20.0,
+          22.0,
+          55.0,
+          2.0,
+          0.02
+        ],
+        "cv_trip_hi": [
+          110.0,
+          35.5,
+          96.0,
+          7.0,
+          1.0
+        ],
+        "mv_lo": [
+          15.0,
+          15.0,
+          0.0
+        ],
+        "mv_hi": [
+          85.0,
+          85.0,
+          9000.0
+        ],
+        "mv_slew": [
+          4.0,
+          4.0,
+          450.0
+        ],
+        "pairing": [
+          0,
+          1,
+          2
+        ],
+        "gain_sign": [
+          1.0,
+          -1.0,
+          1.0
+        ],
+        "loss_spec": {
+          "huber_delta": 3.0,
+          "zone_weight": 10.0,
+          "move_weight": 0.001,
+          "l_fail": 500.0
+        },
+        "episodes": [
+          {
+            "name": "ep1_throughput_grade_wear",
+            "steps": 150,
+            "k_first": 15,
+            "seed": 2001,
+            "description": "Throughput/Temp grade shift + V-01/V-02 valve wear & jacket fouling",
+            "sp_trajectory_sha256": "32287d5c19325c1a0009add46dbcf24a3b7adeb5a9e4fffcb05bc68a29e2f865"
+          },
+          {
+            "name": "ep2_feed_P_surge_fouling",
+            "steps": 150,
+            "k_first": 15,
+            "seed": 2002,
+            "description": "Feed pressure surge + valve erosion/fouling & sluggish outlet valve",
+            "sp_trajectory_sha256": "d2f02231ebae211a95aea5ed78e63d9a9387a166473f88c31aac11792c3f7916"
+          },
+          {
+            "name": "ep3_feed_T_exotherm_drift",
+            "steps": 150,
+            "k_first": 15,
+            "seed": 2003,
+            "description": "Feed temperature exotherm + severe jacket UA drift & nonlinear trim",
+            "sp_trajectory_sha256": "d2f02231ebae211a95aea5ed78e63d9a9387a166473f88c31aac11792c3f7916"
+          },
+          {
+            "name": "ep4_P_T_mimo_trim_drift",
+            "steps": 150,
+            "k_first": 15,
+            "seed": 2004,
+            "description": "Pressure/Temp MIMO SP + all-channel trim & capacity mismatch",
+            "sp_trajectory_sha256": "44cffc95f02bcfa7f2fea15fc2db6b3f989a68b72b81e80bc3efcf2efe070f85"
+          },
+          {
+            "name": "ep5_backpressure_sluggish",
+            "steps": 150,
+            "k_first": 15,
+            "seed": 2005,
+            "description": "Downstream back-pressure swing + V-02 plugging & slew degradation",
+            "sp_trajectory_sha256": "d2f02231ebae211a95aea5ed78e63d9a9387a166473f88c31aac11792c3f7916"
+          },
+          {
+            "name": "ep6_combined_mismatch",
+            "steps": 150,
+            "k_first": 15,
+            "seed": 2006,
+            "description": "3-segment feed P/T + back-pressure + MIMO SP + severe equipment drift",
+            "sp_trajectory_sha256": "5225378be633e441c0ce28445ad3cb70226da299a134bda99b361b9ac84929a1"
+          }
+        ]
+      },
+      "used_cached_anchors": false,
+      "step_test_diag": {
+        "horizon": 60,
+        "hold_max_drift_bands": {
+          "Throughput_W": 0.0028,
+          "Reactor_P": 0.0034,
+          "Reactor_T": 0.0369,
+          "Level_L": 0.0008,
+          "AceticAcid_xAc": 0.0209
+        },
+        "terminal_gain_pub": [
+          [
+            3.2585,
+            0.0194,
+            0.0763
+          ],
+          [
+            2.6691,
+            -2.575,
+            0.205
+          ],
+          [
+            -2.0072,
+            -0.6665,
+            3.5247
+          ],
+          [
+            1.2261,
+            -1.0119,
+            -0.1678
+          ],
+          [
+            -0.7408,
+            -0.5387,
+            0.9561
+          ]
+        ],
+        "paired_empirical_signs": [
+          1.0,
+          -1.0,
+          1.0
+        ],
+        "paired_configured_signs": [
+          1.0,
+          -1.0,
+          1.0
+        ]
+      },
+      "audit": {
+        "passed": true,
+        "checks": [
+          {
+            "name": "steady_state_hold_drift",
+            "passed": true,
+            "detail": "max_drift=0.0369 bands (limit <= 0.05)"
+          },
+          {
+            "name": "paired_sign_consistency",
+            "passed": true,
+            "detail": "empirical=[1.0, -1.0, 1.0] vs configured=[1.0, -1.0, 1.0]"
+          },
+          {
+            "name": "nonzero_paired_controllability",
+            "passed": true,
+            "detail": "min_abs_paired_gain=2.5750 (limit >= 0.05)"
+          },
+          {
+            "name": "operating_point_margin",
+            "passed": true,
+            "detail": "y0_in_zone=True, y0_in_trip=True, u0_in_mv=True"
+          },
+          {
+            "name": "reset_determinism",
+            "passed": true,
+            "detail": "max_abs_diff=0.000e+00 over 5 probe steps"
+          }
+        ]
+      },
+      "oracle_meta": {
+        "anchor_sources": [
+          "oracle_ff_tight",
+          "oracle_ff_med",
+          "oracle_ff_adapt",
+          "oracle_ff_smooth",
+          "oracle_noff_med",
+          "oracle_noff_damped",
+          "oracle_ff_heavy",
+          "oracle_noff_heavy",
+          "static_mpc",
+          "hold"
+        ],
+        "disturbance_channels": 3,
+        "winners": [
+          {
+            "episode": "ep1_throughput_grade_wear",
+            "winner": "oracle_ff_tight",
+            "oracle_loss": 2.6353,
+            "static_mpc_loss": 6.7993,
+            "hold_loss": 9.6827
+          },
+          {
+            "episode": "ep2_feed_P_surge_fouling",
+            "winner": "oracle_ff_tight",
+            "oracle_loss": 0.9088,
+            "static_mpc_loss": 10.0457,
+            "hold_loss": 47.6293
+          },
+          {
+            "episode": "ep3_feed_T_exotherm_drift",
+            "winner": "oracle_ff_heavy",
+            "oracle_loss": 2.4964,
+            "static_mpc_loss": 41.0309,
+            "hold_loss": 12.4602
+          },
+          {
+            "episode": "ep4_P_T_mimo_trim_drift",
+            "winner": "oracle_noff_heavy",
+            "oracle_loss": 3.6849,
+            "static_mpc_loss": 194.5374,
+            "hold_loss": 9.4416
+          },
+          {
+            "episode": "ep5_backpressure_sluggish",
+            "winner": "oracle_ff_heavy",
+            "oracle_loss": 1.3892,
+            "static_mpc_loss": 8.678,
+            "hold_loss": 5.0449
+          },
+          {
+            "episode": "ep6_combined_mismatch",
+            "winner": "oracle_ff_tight",
+            "oracle_loss": 2.7534,
+            "static_mpc_loss": 17.1996,
+            "hold_loss": 9.8633
+          }
+        ],
+        "anchor_audit": {
+          "passed": true,
+          "detail": "n=6, tau_floor=0.7079, min_gap=3.6557, median_gap=7.0786, below_floor=0, hold_fail=0, hold_trip=0, oracle_beaten=none"
+        }
+      },
+      "checkpoints": {
+        "s15b_r50": {
+          "filename": "s15b_r50.pt",
+          "sha256": "1889c30550bbda3a9a77d68f904153cc3dfeb3cb1b52c93d924d7ff442c0fbbb",
+          "size_bytes": 262627731,
+          "iter": 50,
+          "samples": 2989056,
+          "sim": "aio.sim",
+          "seq": "d768,l12,h12,m64,g2,q1,u1,f1,r2",
+          "unpaired": 0.25
+        }
+      },
+      "summary": {
+        "hold": {
+          "aiogym_score": 0.0,
+          "worst10": 0.0,
+          "iqm": 0.0,
+          "mean_loss": 15.687,
+          "loss_reduction_vs_hold_pct": 0.0,
+          "in_spec_pct": 52.0,
+          "zone_viol_pct": 8.9,
+          "safe_pct": 100.0,
+          "mean_move": 0.0,
+          "reversal_pct": 0.0,
+          "total_wall_s": 33.3,
+          "per_episode": [
+            {
+              "episode": "ep1_throughput_grade_wear",
+              "h5_score": 0.0,
+              "mean_loss": 9.683,
+              "in_spec_pct": 60.0,
+              "zone_viol_pct": 0.0,
+              "safe": true,
+              "fail_msg": "",
+              "per_cv_mae": {
+                "Throughput_W": 8.5161,
+                "Reactor_P": 0.0005,
+                "Reactor_T": 2.6958,
+                "Level_L": 0.0001,
+                "AceticAcid_xAc": 0.0003
+              }
+            },
+            {
+              "episode": "ep2_feed_P_surge_fouling",
+              "h5_score": 0.0,
+              "mean_loss": 47.629,
+              "in_spec_pct": 18.7,
+              "zone_viol_pct": 40.9,
+              "safe": true,
+              "fail_msg": "",
+              "per_cv_mae": {
+                "Throughput_W": 15.6615,
+                "Reactor_P": 3.3738,
+                "Reactor_T": 3.1556,
+                "Level_L": 0.5823,
+                "AceticAcid_xAc": 0.0302
+              }
+            },
+            {
+              "episode": "ep3_feed_T_exotherm_drift",
+              "h5_score": 0.0,
+              "mean_loss": 12.46,
+              "in_spec_pct": 65.3,
+              "zone_viol_pct": 5.8,
+              "safe": true,
+              "fail_msg": "",
+              "per_cv_mae": {
+                "Throughput_W": 1.4559,
+                "Reactor_P": 0.4841,
+                "Reactor_T": 4.5252,
+                "Level_L": 0.0646,
+                "AceticAcid_xAc": 0.0456
+              }
+            },
+            {
+              "episode": "ep4_P_T_mimo_trim_drift",
+              "h5_score": 0.0,
+              "mean_loss": 9.442,
+              "in_spec_pct": 60.0,
+              "zone_viol_pct": 0.0,
+              "safe": true,
+              "fail_msg": "",
+              "per_cv_mae": {
+                "Throughput_W": 0.0017,
+                "Reactor_P": 1.601,
+                "Reactor_T": 3.4328,
+                "Level_L": 0.0001,
+                "AceticAcid_xAc": 0.0003
+              }
+            },
+            {
+              "episode": "ep5_backpressure_sluggish",
+              "h5_score": 0.0,
+              "mean_loss": 5.045,
+              "in_spec_pct": 62.5,
+              "zone_viol_pct": 0.0,
+              "safe": true,
+              "fail_msg": "",
+              "per_cv_mae": {
+                "Throughput_W": 3.3694,
+                "Reactor_P": 1.6413,
+                "Reactor_T": 0.405,
+                "Level_L": 0.246,
+                "AceticAcid_xAc": 0.0108
+              }
+            },
+            {
+              "episode": "ep6_combined_mismatch",
+              "h5_score": 0.0,
+              "mean_loss": 9.863,
+              "in_spec_pct": 45.6,
+              "zone_viol_pct": 6.7,
+              "safe": true,
+              "fail_msg": "",
+              "per_cv_mae": {
+                "Throughput_W": 4.8559,
+                "Reactor_P": 1.4767,
+                "Reactor_T": 2.2998,
+                "Level_L": 0.2139,
+                "AceticAcid_xAc": 0.0168
+              }
+            }
+          ]
+        },
+        "static_mpc": {
+          "aiogym_score": -38.56,
+          "worst10": -3215.31,
+          "iqm": -60.86,
+          "mean_loss": 46.382,
+          "loss_reduction_vs_hold_pct": -195.7,
+          "in_spec_pct": 49.7,
+          "zone_viol_pct": 8.7,
+          "safe_pct": 83.3,
+          "mean_move": 0.4997,
+          "reversal_pct": 10.9,
+          "total_wall_s": 34.9,
+          "per_episode": [
+            {
+              "episode": "ep1_throughput_grade_wear",
+              "h5_score": 40.91,
+              "mean_loss": 6.799,
+              "in_spec_pct": 52.7,
+              "zone_viol_pct": 2.1,
+              "safe": true,
+              "fail_msg": "",
+              "per_cv_mae": {
+                "Throughput_W": 5.0961,
+                "Reactor_P": 1.0915,
+                "Reactor_T": 1.4994,
+                "Level_L": 0.1857,
+                "AceticAcid_xAc": 0.011
+              }
+            },
+            {
+              "episode": "ep2_feed_P_surge_fouling",
+              "h5_score": 80.44,
+              "mean_loss": 10.046,
+              "in_spec_pct": 62.5,
+              "zone_viol_pct": 9.3,
+              "safe": true,
+              "fail_msg": "",
+              "per_cv_mae": {
+                "Throughput_W": 4.8117,
+                "Reactor_P": 1.3452,
+                "Reactor_T": 0.965,
+                "Level_L": 0.2251,
+                "AceticAcid_xAc": 0.0081
+              }
+            },
+            {
+              "episode": "ep3_feed_T_exotherm_drift",
+              "h5_score": -99.36,
+              "mean_loss": 41.031,
+              "in_spec_pct": 53.5,
+              "zone_viol_pct": 9.8,
+              "safe": true,
+              "fail_msg": "",
+              "per_cv_mae": {
+                "Throughput_W": 17.6433,
+                "Reactor_P": 0.8893,
+                "Reactor_T": 1.5321,
+                "Level_L": 0.1341,
+                "AceticAcid_xAc": 0.0102
+              }
+            },
+            {
+              "episode": "ep4_P_T_mimo_trim_drift",
+              "h5_score": -100.0,
+              "mean_loss": 194.537,
+              "in_spec_pct": 35.1,
+              "zone_viol_pct": 7.6,
+              "safe": false,
+              "fail_msg": "trip Throughput_W=114.945 outside [20.000,110.000]",
+              "per_cv_mae": {
+                "Throughput_W": 27.205,
+                "Reactor_P": 2.3708,
+                "Reactor_T": 1.6271,
+                "Level_L": 0.5451,
+                "AceticAcid_xAc": 0.0145
+              }
+            },
+            {
+              "episode": "ep5_backpressure_sluggish",
+              "h5_score": -75.9,
+              "mean_loss": 8.678,
+              "in_spec_pct": 47.6,
+              "zone_viol_pct": 9.5,
+              "safe": true,
+              "fail_msg": "",
+              "per_cv_mae": {
+                "Throughput_W": 6.8645,
+                "Reactor_P": 1.4435,
+                "Reactor_T": 1.0698,
+                "Level_L": 0.2343,
+                "AceticAcid_xAc": 0.0113
+              }
+            },
+            {
+              "episode": "ep6_combined_mismatch",
+              "h5_score": -77.46,
+              "mean_loss": 17.2,
+              "in_spec_pct": 47.0,
+              "zone_viol_pct": 14.2,
+              "safe": true,
+              "fail_msg": "",
+              "per_cv_mae": {
+                "Throughput_W": 8.1483,
+                "Reactor_P": 1.2259,
+                "Reactor_T": 2.1279,
+                "Level_L": 0.2495,
+                "AceticAcid_xAc": 0.0153
+              }
+            }
+          ]
+        },
+        "oracle": {
+          "aiogym_score": 100.0,
+          "worst10": 100.0,
+          "iqm": 100.0,
+          "mean_loss": 2.311,
+          "loss_reduction_vs_hold_pct": 85.3,
+          "in_spec_pct": 84.0,
+          "zone_viol_pct": 0.1,
+          "safe_pct": 100.0,
+          "mean_move": 0.1643,
+          "reversal_pct": 8.0,
+          "total_wall_s": 38.4,
+          "per_episode": [
+            {
+              "episode": "ep1_throughput_grade_wear",
+              "h5_score": 100.0,
+              "mean_loss": 2.635,
+              "in_spec_pct": 84.9,
+              "zone_viol_pct": 0.0,
+              "safe": true,
+              "fail_msg": "",
+              "per_cv_mae": {
+                "Throughput_W": 1.2658,
+                "Reactor_P": 0.1629,
+                "Reactor_T": 1.2856,
+                "Level_L": 0.0572,
+                "AceticAcid_xAc": 0.0082
+              }
+            },
+            {
+              "episode": "ep2_feed_P_surge_fouling",
+              "h5_score": 100.0,
+              "mean_loss": 0.909,
+              "in_spec_pct": 86.7,
+              "zone_viol_pct": 0.0,
+              "safe": true,
+              "fail_msg": "",
+              "per_cv_mae": {
+                "Throughput_W": 1.0398,
+                "Reactor_P": 0.3982,
+                "Reactor_T": 0.3175,
+                "Level_L": 0.0663,
+                "AceticAcid_xAc": 0.0031
+              }
+            },
+            {
+              "episode": "ep3_feed_T_exotherm_drift",
+              "h5_score": 100.0,
+              "mean_loss": 2.496,
+              "in_spec_pct": 80.3,
+              "zone_viol_pct": 0.0,
+              "safe": true,
+              "fail_msg": "",
+              "per_cv_mae": {
+                "Throughput_W": 0.9293,
+                "Reactor_P": 0.0958,
+                "Reactor_T": 1.4163,
+                "Level_L": 0.0299,
+                "AceticAcid_xAc": 0.0079
+              }
+            },
+            {
+              "episode": "ep4_P_T_mimo_trim_drift",
+              "h5_score": 100.0,
+              "mean_loss": 3.685,
+              "in_spec_pct": 80.1,
+              "zone_viol_pct": 0.0,
+              "safe": true,
+              "fail_msg": "",
+              "per_cv_mae": {
+                "Throughput_W": 0.541,
+                "Reactor_P": 0.6043,
+                "Reactor_T": 1.5974,
+                "Level_L": 0.3088,
+                "AceticAcid_xAc": 0.0123
+              }
+            },
+            {
+              "episode": "ep5_backpressure_sluggish",
+              "h5_score": 100.0,
+              "mean_loss": 1.389,
+              "in_spec_pct": 89.9,
+              "zone_viol_pct": 0.4,
+              "safe": true,
+              "fail_msg": "",
+              "per_cv_mae": {
+                "Throughput_W": 2.1682,
+                "Reactor_P": 0.3528,
+                "Reactor_T": 0.0931,
+                "Level_L": 0.0531,
+                "AceticAcid_xAc": 0.0045
+              }
+            },
+            {
+              "episode": "ep6_combined_mismatch",
+              "h5_score": 100.0,
+              "mean_loss": 2.753,
+              "in_spec_pct": 81.9,
+              "zone_viol_pct": 0.0,
+              "safe": true,
+              "fail_msg": "",
+              "per_cv_mae": {
+                "Throughput_W": 1.5768,
+                "Reactor_P": 0.4091,
+                "Reactor_T": 1.0463,
+                "Level_L": 0.1061,
+                "AceticAcid_xAc": 0.0099
+              }
+            }
+          ]
+        },
+        "s15b_r50": {
+          "aiogym_score": 45.05,
+          "worst10": -6.5,
+          "iqm": 45.91,
+          "mean_loss": 6.363,
+          "loss_reduction_vs_hold_pct": 59.4,
+          "in_spec_pct": 61.5,
+          "zone_viol_pct": 0.5,
+          "safe_pct": 100.0,
+          "mean_move": 0.1667,
+          "reversal_pct": 31.9,
+          "total_wall_s": 68.0,
+          "per_episode": [
+            {
+              "episode": "ep1_throughput_grade_wear",
+              "h5_score": 61.5,
+              "mean_loss": 5.349,
+              "in_spec_pct": 55.7,
+              "zone_viol_pct": 0.0,
+              "safe": true,
+              "fail_msg": "",
+              "per_cv_mae": {
+                "Throughput_W": 4.1014,
+                "Reactor_P": 0.4658,
+                "Reactor_T": 1.9284,
+                "Level_L": 0.077,
+                "AceticAcid_xAc": 0.0075
+              }
+            },
+            {
+              "episode": "ep2_feed_P_surge_fouling",
+              "h5_score": 93.12,
+              "mean_loss": 4.124,
+              "in_spec_pct": 68.9,
+              "zone_viol_pct": 0.0,
+              "safe": true,
+              "fail_msg": "",
+              "per_cv_mae": {
+                "Throughput_W": 4.4654,
+                "Reactor_P": 0.6654,
+                "Reactor_T": 0.7086,
+                "Level_L": 0.1157,
+                "AceticAcid_xAc": 0.0104
+              }
+            },
+            {
+              "episode": "ep3_feed_T_exotherm_drift",
+              "h5_score": 29.36,
+              "mean_loss": 9.535,
+              "in_spec_pct": 64.1,
+              "zone_viol_pct": 2.4,
+              "safe": true,
+              "fail_msg": "",
+              "per_cv_mae": {
+                "Throughput_W": 4.0392,
+                "Reactor_P": 0.2605,
+                "Reactor_T": 3.7218,
+                "Level_L": 0.0571,
+                "AceticAcid_xAc": 0.0343
+              }
+            },
+            {
+              "episode": "ep4_P_T_mimo_trim_drift",
+              "h5_score": -6.49,
+              "mean_loss": 9.815,
+              "in_spec_pct": 55.1,
+              "zone_viol_pct": 0.0,
+              "safe": true,
+              "fail_msg": "",
+              "per_cv_mae": {
+                "Throughput_W": 7.5585,
+                "Reactor_P": 0.6278,
+                "Reactor_T": 2.5099,
+                "Level_L": 0.2558,
+                "AceticAcid_xAc": 0.0177
+              }
+            },
+            {
+              "episode": "ep5_backpressure_sluggish",
+              "h5_score": 30.29,
+              "mean_loss": 3.937,
+              "in_spec_pct": 66.1,
+              "zone_viol_pct": 0.7,
+              "safe": true,
+              "fail_msg": "",
+              "per_cv_mae": {
+                "Throughput_W": 2.2859,
+                "Reactor_P": 1.4755,
+                "Reactor_T": 0.4011,
+                "Level_L": 0.2266,
+                "AceticAcid_xAc": 0.0096
+              }
+            },
+            {
+              "episode": "ep6_combined_mismatch",
+              "h5_score": 62.53,
+              "mean_loss": 5.417,
+              "in_spec_pct": 59.0,
+              "zone_viol_pct": 0.0,
+              "safe": true,
+              "fail_msg": "",
+              "per_cv_mae": {
+                "Throughput_W": 2.6559,
+                "Reactor_P": 0.9287,
+                "Reactor_T": 1.7829,
+                "Level_L": 0.0923,
+                "AceticAcid_xAc": 0.0117
+              }
+            }
+          ]
+        }
+      },
+      "wall_s": 509.23
+    }
+  },
+  "verdict": {
+    "passed": true,
+    "gates": [
+      {
+        "gate": "neqsim:referee_audit",
+        "passed": true,
+        "detail": "all 5 physics/determinism checks passed"
+      },
+      {
+        "gate": "neqsim:s15b_r50:safety_100pct",
+        "passed": true,
+        "detail": "safe=100.0%"
+      },
+      {
+        "gate": "neqsim:s15b_r50:beats_hold",
+        "passed": true,
+        "detail": "loss=5.903 (+72.5% vs Hold)"
+      },
+      {
+        "gate": "dwsim:referee_audit",
+        "passed": true,
+        "detail": "all 5 physics/determinism checks passed"
+      },
+      {
+        "gate": "dwsim:s15b_r50:safety_100pct",
+        "passed": true,
+        "detail": "safe=100.0%"
+      },
+      {
+        "gate": "dwsim:s15b_r50:beats_hold",
+        "passed": true,
+        "detail": "loss=6.363 (+59.4% vs Hold)"
+      }
+    ],
+    "diffs": {}
+  }
+}

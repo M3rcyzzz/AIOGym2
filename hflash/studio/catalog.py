@@ -432,8 +432,8 @@ CONTROLLER_CATALOG: list[dict[str, Any]] = [
         "tier": "public",
         "privileged": False,
         "arena_default": True,
-        "description": "Zero-move baseline defining the 0-point reference anchor of AIOGym-Bench H5.",
-        "description_zh": "操纵变量保持不动，定义 AIOGym-Bench H5 的 0 分参照基线。",
+        "description": "Zero-move baseline defining the 0-point reference anchor of AIOGym Bench.",
+        "description_zh": "操纵变量保持不动，定义 AIOGym Bench 的 0 分参照基线。",
     },
     {
         "id": "exact_linear_now",
