@@ -1,8 +1,8 @@
 {
- "as_of": "2026-12-04T07:00:00+08:00",
+ "as_of": "2026-12-04T10:00:00+08:00",
  "status": {
-  "pill": "DenseAPC v2 +32.0 @ it650 (4090) · 15B r50 audited",
-  "pill_zh": "DenseAPC v2 4090 达 +32.0 · 15B r50 已审计"
+  "pill": "DenseAPC v2 plateau @ +32.0 (it900) · v2.1 fixes queued",
+  "pill_zh": "DenseAPC v2 平台期（峰值 +32.0）· 拟修 v2.1 再扩 5090"
  },
  "insights": {
   "finding_title": "Matches Static-model MPC on 6 industrial plants (89.7 vs. 90.3) and leads strongly under drift.",
@@ -21,6 +21,12 @@
   "next": "保持上线端单一纯神经网络不变，引入纯神经多滞后配对记忆（1–128 步）、覆盖 18 族漂移训练机理与盲控蒸馏的在线 DAgger，以及校准悲观逐 CV Critic 与 EMA 信任域。"
  },
  "timeline": [
+  {
+   "date": "2026-12-04 10:00",
+   "tone": "bad",
+   "text": "DenseAPC v2 8.5M gate (RTX 4090) plateaued at +24.7 to +32.0 across iters 650–900 (4.37M steps; peak +31.98 @ it650, latest +24.66 @ it900), even as NeuralPairMemory reached 77–86% blind sign accuracy, blind median hit 0, and fault-12x5 hit +21.2. Five v2.0 training bottlenecks (constant LR, raw-policy eval, counterfactual step/bootstrap mismatch, 360-step rollout vs. 720-step exam, off-policy shock weight) are queued for v2.1 before scaling to RTX 5090.",
+   "text_zh": "DenseAPC v2 8.5M 门禁（RTX 4090）在第 650–900 轮（437 万步）进入 +24.7 至 +32.0 平台期（峰值仍为 it650 的 +31.98，it900 为 +24.66），尽管纯神经配对记忆盲控符号准确率已达 77–86%、盲控中位数触及 0 且故障赛道创新高 +21.2。已定位恒定学习率、非 EMA 评测、反事实步长失配、360 步训练短于 720 步考场等 5 处瓶颈，拟在 v2.1 修复后再上 5090 扩 25M。"
+  },
   {
    "date": "2026-12-04 06:58",
    "tone": "good",
@@ -829,13 +835,13 @@
  "runs": [],
  "sim_rl": {
   "state": "training",
-  "pill": "4090 live (+32.0 @ it650) · 5090 at 10:30 CST",
-  "pill_zh": "4090 续训中（it650 +32.0）· 5090 10:30 恢复",
+  "pill": "4090 live (plateau @ +32.0, it940) · 5090 at 10:30",
+  "pill_zh": "4090 续训中（it940，峰值 +32.0）· 5090 10:30 解禁",
   "title": "DenseAPC v2 black-box RL",
   "title_zh": "DenseAPC v2 黑盒强化学习",
-  "text": "RTX 4090 (baolong, 8.5M 12×5 gate) activated TD3+BC Critic RL at iter 428 and reached +31.98 at iter 650 (shift +55.6, synth +47.5, mech-heldout +7.7, blind −18.1). RTX 5090 (guomao, 25M multi-size) resumes after the 00:00–10:30 CST quiet window.",
-  "text_zh": "baolong（RTX 4090，8.5M 12×5 门禁）于第 428 轮开启 TD3+BC Critic 梯度并推至第 650 轮 +31.98（漂移 +55.6、标准 +47.5、留出机理 +7.7、盲控 −18.1）；guomao（RTX 5090，25M 全规模）将在 00:00–10:30 静音窗结束后恢复。",
-  "expected_replay": "2026-12-04T11:30:00+08:00"
+  "text": "RTX 4090 (baolong, 8.5M gate) reached iter 940 (4.58M steps): architecture validated (NeuralPairMemory up to 77–86% blind sign accuracy, shift median +83, fault +21.2), while 5-track mean plateaued at +24.7–32.0 (peak +31.98 @ it650). Five v2.1 training fixes are queued ahead of RTX 5090 25M scale-up after 10:30 CST.",
+  "text_zh": "baolong（RTX 4090，8.5M 门禁）已训至第 940 轮（458 万步）：架构已验证（纯神经配对记忆盲控准确率最高 77–86%、漂移中位 +83、故障 +21.2），但 5 赛道均值在 +24.7–32.0 平台震荡（峰值 it650 +31.98）；待 10:30 静音窗结束后先合入 v2.1 训练修复，再启 guomao 5090 25M 主线。",
+  "expected_replay": "2026-12-04T13:00:00+08:00"
  },
  "tables": [
   {
