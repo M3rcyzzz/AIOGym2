@@ -105,3 +105,24 @@ def test_collect_includes_dense_train_colab_jobs(tmp_path, monkeypatch):
     assert r["t_row"] == 40.0
     assert abs(r["hours"] - 0.1) < 1e-4
     json.dumps(c, allow_nan=False)
+
+
+def test_poll_worker_uses_compact_ssh_kex_opts_and_fallback(monkeypatch):
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        if len(calls) == 1:
+            return subprocess.CompletedProcess(cmd, 2, stdout="", stderr="unrecognized arguments")
+        return subprocess.CompletedProcess(cmd, 0, stdout='{"jobs":[]}\n', stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    runs = ts.poll_worker("guomao", now=1_796_312_000.0)
+    assert runs == []
+    assert len(calls) == 2
+    assert "--worker-probe" in calls[0][0][-1]
+    assert calls[0][1].get("stdin") == subprocess.DEVNULL
+    assert "KexAlgorithms=curve25519-sha256" in calls[0][0]
+    assert "HostKeyAlgorithms=ssh-ed25519" in calls[0][0]
+    assert "bash -s" in calls[1][0][-1]
+    assert calls[0][1].get("timeout") == ts.WORKER_TIMEOUT

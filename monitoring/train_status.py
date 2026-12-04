@@ -19,7 +19,13 @@ ROOT = Path(os.environ.get('AIO_COLAB_ROOT', Path.home()/'colab-runs'))
 DEST = '/home/ubuntu/decks/aio/train-status.json'
 TRAIN_HOURS = 2.     # aio.train's default --hours
 TRAIN_MODULES = ('aio.train', 'aio.nodiff_train', 'aio.dense_train')
-WORKER_TIMEOUT = 5.0
+WORKER_TIMEOUT = 10.0
+WORKER_SSH_OPTS = (
+    '-o', 'KexAlgorithms=curve25519-sha256',
+    '-o', 'Ciphers=aes128-gcm@openssh.com',
+    '-o', 'MACs=hmac-sha2-256',
+    '-o', 'HostKeyAlgorithms=ssh-ed25519',
+)
 WORKER_WSL = {
     'guomao': ('Ubuntu-24.04', 'root'),
     'baolong': ('Ubuntu', 'root'),
@@ -517,17 +523,30 @@ def _worker_run_status(host, rec, keep_h, now):
 def poll_worker(host, keep_h=24., now=None, timeout=WORKER_TIMEOUT):
     """Poll one remote WSL2/Linux worker over SSH with strict timeout -> list of TrainRun dicts."""
     now = now or time.time()
-    ssh_cmd = ['ssh', '-o', 'BatchMode=yes', '-o', f'ConnectTimeout={max(1, int(timeout))}', host]
-    if host in WORKER_WSL:
-        distro, user = WORKER_WSL[host]
-        ssh_cmd.append(f'wsl -d {distro} -u {user} -- bash -s')
-    else:
-        ssh_cmd += ['bash', '-s']
+    base_ssh = [
+        'ssh', '-o', 'BatchMode=yes', '-o', f'ConnectTimeout={max(1, int(timeout))}',
+        *WORKER_SSH_OPTS, host,
+    ]
+    def _wrap(cmd_str):
+        if host in WORKER_WSL:
+            distro, user = WORKER_WSL[host]
+            return base_ssh + [f'wsl -d {distro} -u {user} -- {cmd_str}']
+        return base_ssh + [cmd_str]
+
+    # MTU-safe fast path (~90B request, zero stdin): avoids dropping large stdin scripts on low-MTU VPN/Tailscale links
     p = subprocess.run(
-        ssh_cmd, input=_worker_probe_script(), text=True, encoding='utf-8', errors='replace',
-        capture_output=True, timeout=timeout, check=True,
+        _wrap('PYTHONPATH=/root/AIOGym2 python3 -m monitoring.train_status --worker-probe'),
+        stdin=subprocess.DEVNULL, text=True, encoding='utf-8', errors='replace',
+        capture_output=True, timeout=timeout,
     )
-    payload = json.loads(p.stdout.strip().splitlines()[-1])
+    lines = [ln for ln in (p.stdout or '').strip().splitlines() if ln.strip()]
+    if p.returncode != 0 or not lines or not lines[-1].lstrip().startswith('{'):
+        p = subprocess.run(
+            _wrap('bash -s'), input=_worker_probe_script(), text=True, encoding='utf-8', errors='replace',
+            capture_output=True, timeout=timeout, check=True,
+        )
+        lines = [ln for ln in (p.stdout or '').strip().splitlines() if ln.strip()]
+    payload = json.loads(lines[-1])
     runs = []
     for rec in payload.get('jobs') or ():
         item = _worker_run_status(host, rec, keep_h, now)
@@ -631,9 +650,13 @@ def main():
     ap.add_argument('--every', type=int, default=0, help='seconds between pushes (0: once)')
     ap.add_argument('--keep', type=float, default=24., help='hours a finished job stays listed')
     ap.add_argument('--workers', default='', help='comma-separated WSL2 worker hosts to poll (e.g. guomao,baolong)')
-    ap.add_argument('--worker-timeout', type=float, default=WORKER_TIMEOUT, help='per-worker SSH timeout in seconds (default 5)')
+    ap.add_argument('--worker-timeout', type=float, default=WORKER_TIMEOUT, help='per-worker SSH timeout in seconds (default 10)')
     ap.add_argument('--worker-cache', type=Path, default=None, help='path for graceful stale worker cache fallback')
+    ap.add_argument('--worker-probe', action='store_true', help='run local worker probe and print JSON (MTU-safe zero-stdin path)')
     a = ap.parse_args()
+    if a.worker_probe:
+        subprocess.run(['bash', '-s'], input=_worker_probe_script(), text=True, check=True)
+        return
     while True:
         data = collect(a.keep, workers=a.workers, worker_timeout=a.worker_timeout, cache_path=a.worker_cache)
         if a.push:
