@@ -1,8 +1,8 @@
 {
- "as_of": "2026-12-04T14:00:00+08:00",
+ "as_of": "2026-12-04T16:00:00+08:00",
  "status": {
-  "pill": "DenseAPC v2 surges to +35.1 @ it1250 · shift +60.0",
-  "pill_zh": "DenseAPC v2 再破新高 +35.1（it1250）· 漂移破 +60.0"
+  "pill": "DenseAPC v2 (8.5M) breaks +40.3 @ it1450 · beats 131M on faults & blind",
+  "pill_zh": "DenseAPC v2（8.5M）破 +40.3（it1450）· 故障与盲控反超 131M"
  },
  "insights": {
   "finding_title": "Matches Static-model MPC on 6 industrial plants (89.7 vs. 90.3) and leads strongly under drift.",
@@ -21,6 +21,12 @@
   "next": "保持上线端单一纯神经网络不变，引入纯神经多滞后配对记忆（1–128 步）、覆盖 18 族漂移训练机理与盲控蒸馏的在线 DAgger，以及校准悲观逐 CV Critic 与 EMA 信任域。"
  },
  "timeline": [
+  {
+   "date": "2026-12-04 16:00",
+   "tone": "good",
+   "text": "DenseAPC v2 8.5M gate (RTX 4090) smashed through +40 to +40.34 on the 4 main tracks at iter 1450 (7.08M steps, +5.20 over it1250, within 4.9 pts of 131M 15B r50's 45.2): fault-12x5 hit +26.6 (beating 131M 15B r50's 25.2), blind unpaired-12x5 hit −3.7 (med +7, +7.9 ahead of 15B r50), shift-12x5 hit +61.8 (+22.6 ahead of Static-model MPC), mech-heldout surged to +21.4 (79% safe), and synth-12x5 hit +51.6 (med +74).",
+   "text_zh": "DenseAPC v2 8.5M 门禁（RTX 4090）在第 1450 轮（708 万步）强势冲破 +40，4 主赛道均值跃升至 +40.34（较 it1250 暴涨 +5.20，15 倍小模型已逼近 131M 公开版 15B r50 的同口径 45.2）：并发故障 fault-12x5 达 +26.6（反超 131M 15B r50 的 25.2）、盲控 −3.7（中位 +7，领先 15B r50 达 +7.9 分）、永久漂移 +61.8（领先静态模型MPC +22.6 分）、14 族留出机理飙至 +21.4（安全率 79%）、标准 12×5 达 +51.6（中位 +74）。"
+  },
   {
    "date": "2026-12-04 14:00",
    "tone": "good",
@@ -847,13 +853,13 @@
  "runs": [],
  "sim_rl": {
   "state": "training",
-  "pill": "4090 live (+35.1 @ it1250) · 5090 ready for v2.1",
-  "pill_zh": "4090 续训中（it1250 +35.1）· 5090 待启 v2.1",
+  "pill": "4090 live (+40.3 @ it1450) · 5090 ready for 25M",
+  "pill_zh": "4090 续训中（it1450 +40.3）· 5090 待启 25M",
   "title": "DenseAPC v2 black-box RL",
   "title_zh": "DenseAPC v2 黑盒强化学习",
-  "text": "RTX 4090 (baolong, 8.5M gate) surged to +35.14 at iter 1250 (6.11M steps: shift +60.0, mech-heldout +11.0 [med +61, 79% safe], fault +21.4, synth +48.2, blind −7.3 [peak −2.1 @ it1050]). RTX 5090 (guomao) is synced and ready for DenseAPC v2.1 25M scale-up.",
-  "text_zh": "baolong（RTX 4090，8.5M 门禁）第 1250 轮跃升至 +35.14（611 万步：漂移 +60.0、留出机理 +11.0 / 中位 +61 / 安全率 79%、故障 +21.4、标准 +48.2、盲控 −7.3 / 峰值 it1050 −2.1）；guomao（RTX 5090）已同步主干就绪，待合入 v2.1 修正后启 25M 主线。",
-  "expected_replay": "2026-12-04T17:00:00+08:00"
+  "text": "RTX 4090 (baolong, 8.5M gate) surged to +40.34 at iter 1450 (7.08M steps: shift +61.8, synth +51.6, fault +26.6, mech-heldout +21.4 [79% safe], blind −3.7 [med +7])—already beating 131M 15B r50 on both faults (+26.6 vs. 25.2) and blind pairing (−3.7 vs. −11.6). RTX 5090 (guomao) is synced and ready for 25M scale-up.",
+  "text_zh": "baolong（RTX 4090，8.5M 门禁）第 1450 轮强势冲破 +40.34（708 万步：漂移 +61.8、标准 +51.6、故障 +26.6、留出机理 +21.4 / 安全率 79%、盲控 −3.7 / 中位 +7），8.5M 小模型已在故障（+26.6 vs 25.2）与盲控（−3.7 vs −11.6）双双反超 131M 15B r50；guomao（RTX 5090）已同步主干待启 25M 扩模。",
+  "expected_replay": "2026-12-04T19:00:00+08:00"
  },
  "tables": [
   {
