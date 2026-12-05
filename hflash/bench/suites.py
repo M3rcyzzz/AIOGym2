@@ -1,4 +1,4 @@
-"""AIOGym-Bench H5 suite registry and read-only legacy H4 archive reader.
+"""AIOGym Bench suite registry and read-only legacy H4 archive reader.
 
 All scenes follow the unified two-way taxonomy — Training (18 mechanistic scenes + 9 generated scenes)
 vs Evaluation (20 unseen mechanistic scenes + frozen evaluation tracks):
@@ -79,7 +79,7 @@ MECH_INDUSTRIAL_FAMILIES: tuple[str, ...] = (
 
 @dataclass(frozen=True)
 class SuiteSpec:
-    """Declarative specification for one AIOGym-Bench H5 evaluation suite."""
+    """Declarative specification for one AIOGym Bench evaluation suite."""
 
     name: str
     track: Literal["synth", "mech-core", "mech-industrial", "stress", "ablation", "cascade"]
@@ -223,7 +223,7 @@ SUITES: dict[str, SuiteSpec] = {
 
 def get_suite(name: str) -> SuiteSpec:
     if name not in SUITES:
-        raise KeyError(f"Unknown AIOGym-Bench H5 suite {name!r}; available: {', '.join(SUITES)}")
+        raise KeyError(f"Unknown AIOGym Bench suite {name!r}; available: {', '.join(SUITES)}")
     return SUITES[name]
 
 
@@ -232,7 +232,7 @@ def list_suites(*, include_ablations: bool = True) -> list[SuiteSpec]:
 
 
 def leaderboard_suites() -> list[str]:
-    """Canonical suite names that count toward the overall AIOGym-Bench H5 aggregate score.
+    """Canonical suite names that count toward the overall AIOGym Bench aggregate score.
 
     Explicitly excludes ablation suites (`unpaired-12x5`) to prevent double-counting.
     """
@@ -352,7 +352,7 @@ def read_legacy_h4(path: Path | str) -> dict[str, Any]:
     """Read-only parser for historical H4 `.refs.json` or H4 scorecard files.
 
     Stamps explicit `compatible_with_h5 = False` metadata so historical H4 numbers are never
-    silently mixed with AIOGym-Bench H5 results.
+    silently mixed with AIOGym Bench results.
     """
     p = Path(path)
     raw = json.loads(p.read_text(encoding="utf-8"))
@@ -366,7 +366,7 @@ def read_legacy_h4(path: Path | str) -> dict[str, Any]:
         "read_only": True,
         "warning": (
             "Read-only legacy H4 archive (uses outside-count metric & legacy teacher-lead protocol). "
-            "NEVER compare directly against AIOGym-Bench H5 Huber-loss own-stay scores."
+            "NEVER compare directly against AIOGym Bench Huber-loss own-stay scores."
         ),
         "source_path": str(p),
         "exam": raw.get("exam"),

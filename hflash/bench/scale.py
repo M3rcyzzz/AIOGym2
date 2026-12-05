@@ -1,4 +1,4 @@
-"""Objective, frozen 0-100 scoring scale and strict scorecard serialization for AIOGym-Bench H5.
+"""Objective, frozen 0-100 scoring scale and strict scorecard serialization for AIOGym Bench.
 
 Formula (per unit `i = 0..N-1`):
   - Gap floor:        tau_floor = 0.1 * median_j(J_j^(0) - J_j^(100))
@@ -150,7 +150,7 @@ def paired_bootstrap_ci95(
 
 @dataclass(frozen=True)
 class FrozenScale:
-    """Frozen 0-100 AIOGym-Bench H5 scale bound to one benchmark suite's Hold and Oracle anchors."""
+    """Frozen 0-100 AIOGym Bench scale bound to one benchmark suite's Hold and Oracle anchors."""
 
     hold_losses: np.ndarray
     oracle_losses: np.ndarray

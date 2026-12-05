@@ -2,9 +2,7 @@
 
 **English** | [简体中文](aiogym-bench.zh-CN.md) | [日本語](aiogym-bench.ja.md)
 
-`AIOGym Bench` is the built-in evaluation standard of `hflash`. It exists for one goal: **evaluating every process controller—classical PID, industrial MPC, reinforcement learning, or pretrained end-to-end neural policies—on one fair, tamper-proof, interpretable scale.**
-
-Historical benchmark pitfalls (moving scales, per-segment resets that hide divergence, zeroed-out losses after blowups, or clairvoyant future-peeking bounds leaking into the 0–100 score) are eliminated by construction in AIOGym Bench.
+`AIOGym Bench` is the built-in evaluation suite of `hflash` for comparing classical PID, industrial MPC, reinforcement learning, and pretrained neural controllers under identical scenarios, disturbances, and noise realizations.
 
 ---
 
@@ -17,7 +15,7 @@ The per-step control loss uses a Huber objective robust to large outliers, **ave
 - Zone constraint violations carry a 10× weight;
 - MV move penalties carry a 0.001 weight (suppressing gratuitous chatter);
 - The sum is divided by $N_{\text{row}}$;
-- **Any numerical blowup, safety interlock `trip`, or `NaN`/`Inf` action immediately latches failure and charges `L_FAIL = 500.0` for every remaining step in that window**, closing the "blow up and get low loss" loophole.
+- **Any numerical blowup, safety interlock `trip`, or `NaN`/`Inf` action immediately latches failure and charges `L_FAIL = 500.0` for every remaining step in that window**.
 
 Denote unit `i`'s multi-window mean loss as $J_i(\pi)$, anchored against two permanently frozen causal references:
 - **0-point anchor $J_i^{(0)}$**: zero-move `Hold` baseline;
@@ -55,13 +53,13 @@ Every evaluation emits strict RFC-8259 JSON (rejecting `NaN` / `Infinity`) ancho
 2. **`worst10`**: Mean of the worst 10% of units using **untruncated raw $s_i$**.
 3. **`safe_pct`**: Percentage of unit-windows with zero numerical failure and zero safety trips (`compliant` is `true` iff `safe_pct == 100.0`).
 4. **`in_spec_pct`**: Percentage of active CV-steps whose true value stays inside allowed band/zone limits.
-5. **`mean_loss`** *(anti-inflation raw anchor)*: Raw mean Huber control loss. On integrating or unstable plants where `Hold` drifts far away, recovery % alone can look deceptively high; `mean_loss` immediately reveals true physical tightness.
+5. **`mean_loss`**: Raw mean Huber control loss alongside the normalized 0–100 recovery score.
 
 Diagnostics also include interquartile mean (`iqm`), paired bootstrap 95% CI (`ci95`), `% worse than Hold` (`worse_pct`), and slices (`self_regulating`, `integrating_unstable`, `pre_event`, `post_event`).
 
 ---
 
-## 4. Seven Automated Anti-Cheat Conformance Gates (`hflash.conform()`)
+## 4. Seven Automated Conformance Gates (`hflash.conform()`)
 
 Run `python -m hflash.bench check` (or `hflash.conform()` in Python) to execute all 7 hard gates in < 1 second:
 
@@ -90,8 +88,6 @@ Run `python -m hflash.bench check` (or `hflash.conform()` in Python) to execute 
 | `unpaired-12x5` | Ablation | 12×5 | 64 × 8 | Blind-pairing view of `synth-12x5` (**excluded from overall mean** to avoid double counting) |
 | `cascade-2rate` | Multi-Rate | 12×5 | 32 × 6 | Two-rate slow/fast cascade & dynamic limit narrowing |
 
-> **Legacy H4 Archives**: `hflash.bench.read_legacy_h4()` provides a read-only parser explicitly stamped `compatible_with_h5 = false`. Never compare legacy H4 scores directly against AIOGym Bench.
-
 ---
 
 ## 6. CLI Quickstart & Custom Controller Plugin
@@ -100,7 +96,7 @@ Run `python -m hflash.bench check` (or `hflash.conform()` in Python) to execute 
 # List all 10 official suites
 python -m hflash.bench list
 
-# Run all 7 anti-cheat conformance gates (< 1 s)
+# Run all 7 conformance gates (< 1 s)
 python -m hflash.bench check
 
 # Evaluate a built-in baseline

@@ -150,7 +150,7 @@ def test_distillation_columns_btcol_meoh_debut_build_and_freeze_thaw(tmp_path: p
 
 
 # ==============================================================================
-# 3. Full end-to-end AIOGym-Bench H5 evaluation across suites, controllers, & FrozenScale
+# 3. Full end-to-end AIOGym Bench evaluation across suites, controllers, & FrozenScale
 # ==============================================================================
 @pytest.mark.slow
 @pytest.mark.parametrize(

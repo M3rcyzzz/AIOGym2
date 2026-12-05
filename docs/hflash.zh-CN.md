@@ -96,7 +96,7 @@ for k in range(32):
 - `full_curriculum`：均衡覆盖前 8 类生成训练场景的默认配比；
 - `hard_frontier`：提高强非线性、硬边界和大纯滞后占比，专门打磨高难工况；
 - `stress_ftc`：强化低负荷、周期扰动与多发并发故障，专门训练容错控制能力；
-- `nodiff_curriculum` / `stage13_h5`：覆盖全部 9 类生成训练场景并强化 `step_load_shock` 与高难工况，面向黑盒跟师纠偏（Online DAgger）与强化学习训练。
+- `nodiff_curriculum`：覆盖全部 9 类生成训练场景并强化 `step_load_shock` 与高难工况，面向黑盒跟师纠偏（Online DAgger）与强化学习训练。
 
 调用 `hflash.build_val_slices_v2(seed=2_000_000)` 可一键构建 7 维专项诊断切片（大纯滞后、硬边界驻停、增益反转、守恒液位链、周期扰动、牌号切换与降量、无配对盲控），用于训练中精准定位短板。
 
@@ -192,8 +192,8 @@ python -m hflash.studio --host 0.0.0.0 --port 7860 --no-browser
 
 ## 六、基准评测与独立发布仓同步
 
-- 完整的 4 档参照、4 个核心数字、1 个防虚高兜底与 7 项防作弊门禁说明，请阅读 [docs/aiogym-bench.zh-CN.md](aiogym-bench.zh-CN.md)。
-- **主仓与独立仓双向治理规则**：`M3rcyzzz/AIOGym2` 是唯一开发源码主仓，[`M3rcyzzz/Hflash`](https://github.com/M3rcyzzz/Hflash) 是面向社区发布的独立发行仓（零训练侧依赖）。每次 `AIOGym2` 的 `main` 分支合并涉及 `hflash/`、`studio/`、`tests_hflash/`、`examples/hflash/` 或 Hflash 官方文档的改动时，GitHub Actions 会自动跑完合规检查与 7 项 `conform()` 门禁，并将干净镜像逐字节推送到 `M3rcyzzz/Hflash` `main`。
+- **AIOGym Bench 评测规范**：[docs/aiogym-bench.zh-CN.md](aiogym-bench.zh-CN.md)。
+- **独立镜像仓库**：[`M3rcyzzz/Hflash`](https://github.com/M3rcyzzz/Hflash) 同步自 `M3rcyzzz/AIOGym2`。
 
 ```bash
 # 在 AIOGym2 主仓中校验是否与 M3rcyzzz/Hflash 逐字节一致

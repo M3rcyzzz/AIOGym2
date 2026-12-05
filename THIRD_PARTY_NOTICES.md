@@ -2,7 +2,7 @@
 
 This repository is licensed under the **MIT License** ([LICENSE](LICENSE), Copyright (c) 2026 Mercy Zhang), except for specific third-party data files, third-party licensed benchmark assets, and industrial code-transcription modules itemized below.
 
-All provenance, version, and license statements below are verified directly against the repository sources (`aio/sim/plants*.py`, `aio/sim/props_fit.py`, `aio/sim/validate/`, `data/`, `docs/validation.md`, and `docs/validation-data.md`).
+All provenance, version, and license statements below are verified directly against the repository sources (`aio/sim/plants*.py`, `aio/sim/props_fit.py`, `aio/sim/validate/`, `data/`).
 
 ---
 
@@ -126,7 +126,7 @@ The following tools and datasets are used exclusively offline for property-table
 - **`CoolProp`** (optional `[validate]` dependency; `CoolProp 7` noted in `aio/sim/plants_refrig.py`): used offline in `aio/sim/props_fit.py`, `aio/sim/validate/refprops.py`, `aio/sim/validate/columns.py`, and for R404A fits in `aio/sim/plants_refrig.py` (IAPWS-95, reference Helmholtz EOS, GERG-2008, Bell & Lemmon 2016). Not imported at simulator runtime; see upstream CoolProp package for license terms.
 - **`thermo`** (optional `[validate]` dependency; `thermo 0.6.1` noted in `aio/sim/plants_htr.py`): used offline in `aio/sim/props_fit.py`, `aio/sim/validate/refprops.py`, `aio/sim/validate/columns.py`, and for flue-gas enthalpy fits in `aio/sim/plants_htr.py` (Peng-Robinson + ChemSep $k_{ij}$, ChemSep NRTL, modified UNIFAC-Dortmund `DOUFIP2016`/`DOUFSG`). Not imported at simulator runtime; see upstream `thermo` package for license terms.
 - **`DaISy`** (KU Leuven, Database for the Identification of Systems): `https://ftp.esat.kuleuven.be/pub/SISTA/data/` (`process_industry/` and `thermic/`). Noted in `aio/sim/validate/fetch.py` as `free for research, cite DaISy`. Not distributed in this repository.
-- **`BOPTEST`** (IBPSA Project 1): `https://github.com/ibpsa/project1-boptest` (tested against commit `a29024f`, `1.0.0-dev`, as recorded in `docs/validation.md`), licensed under **BSD-3-Clause**. Accessed via REST interface (`aio/sim/validate/boptest.py`, `aio/sim/validate/boptest_serve.py`); upstream FMUs and code are not distributed in this repository.
+- **`BOPTEST`** (IBPSA Project 1): `https://github.com/ibpsa/project1-boptest` (tested against commit `a29024f`, `1.0.0-dev`), licensed under **BSD-3-Clause**. Accessed via REST interface (`aio/sim/validate/boptest.py`, `aio/sim/validate/boptest_serve.py`); upstream FMUs and code are not distributed in this repository.
 - **Additional external datasets downloaded on demand via `aio/sim/validate/fetch.py`** (not distributed in this repository):
   - Skogestad Column A MATLAB files (`https://skoge.folk.ntnu.no/book/matlab_m/cola/`, license: none stated);
   - Zenodo `CC BY 4.0` datasets: CSTH pilot plant (`10093059`, Thornhill, Patwardhan & Shah 2008), TUM continuous distillation (`17628963`), Batch distillation 119 runs (`20411905`, Arweiler et al.), PRONTO multiphase flow (`1341583`, Cranfield), Manipal pilot column (`22763516`);

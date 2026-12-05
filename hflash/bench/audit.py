@@ -379,7 +379,7 @@ def conform(
     linear_batch: Optional[ProcessBatch] = None,
     mech_batch: Optional[ProcessBatch] = None,
 ) -> list[GateResult]:
-    """Execute all 7 automated AIOGym-Bench H5 conformance gates (target runtime < 10s)."""
+    """Execute all 7 automated AIOGym Bench conformance gates (target runtime < 10s)."""
     results: list[GateResult] = []
     lin_b = linear_batch if linear_batch is not None else _build_audit_linear_batch(n=4, nseg=2, seed=9001)
     mech_b = mech_batch if mech_batch is not None else _build_audit_mech_batch("qtank", n=2)

@@ -1,4 +1,4 @@
-"""GasLib-24 gas network as data for the mechanism engine (docs/sim.md, 'GasLib').
+"""GasLib-24 gas network as data for the mechanism engine.
 
 The network GasLib-24 (gaslib.zib.de, CC BY 3.0; Pfetsch et al. 2015) in the edge list of morgen (Himpe, Grundel,
 Benner 2021; networks/GasLib24.net, BSD-2): 20 pipes of 10 m to 100 km, three compressor stations, one valve,

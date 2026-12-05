@@ -1,4 +1,4 @@
-"""Decoupled replay exporter for AIOGym-Bench H5 (zero `aio` coupling).
+"""Decoupled replay exporter for AIOGym Bench (zero `aio` coupling).
 
 Runs every compared controller on the EXACT same episode, same event schedule, and same noise
 realization, exporting strict RFC-8259 JSON via `dumps_strict`.

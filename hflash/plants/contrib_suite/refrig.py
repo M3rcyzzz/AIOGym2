@@ -1,4 +1,4 @@
-"""IFAC PID 2018 refrigeration benchmark as data for the mechanism engine (docs/sim.md, 'Refrigeration').
+"""IFAC PID 2018 refrigeration benchmark as data for the mechanism engine.
 
 The one-stage vapour-compression cycle of Bejarano, Alfaya, Rodriguez, Ortega and Morilla (Benchmark PID 2018, UNED;
 R404A, evaporator secondary 60 % propylene glycol, condenser secondary air): compressor speed and expansion valve

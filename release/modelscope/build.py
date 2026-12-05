@@ -40,8 +40,18 @@ def main():
     en = re.sub(r'\A---\n.*?\n---\n+', '', en, flags=re.S)           # HF front matter
     en = en.replace('[中文](README_zh.md)', '[中文](README.md)')
     en = en.replace('[README_zh.md](README_zh.md)', '[README.md](README.md)')
+    en = en.replace('from huggingface_hub import snapshot_download', 'from modelscope import snapshot_download')
+    en = en.replace(
+        '[ModelScope](https://www.modelscope.cn/models/M3rcyzzz/AIO1)',
+        '[Hugging Face](https://huggingface.co/M3rcyzzz/AIO1)',
+    )
     zh = (a.hf/'README_zh.md').read_text(encoding='utf-8')
     zh = zh.replace('[English](README.md)', '[English](README_en.md)')
+    zh = zh.replace('from huggingface_hub import snapshot_download', 'from modelscope import snapshot_download')
+    zh = zh.replace(
+        '[ModelScope](https://www.modelscope.cn/models/M3rcyzzz/AIO1)',
+        '[Hugging Face](https://huggingface.co/M3rcyzzz/AIO1)',
+    )
     note = (f'> 本仓库与 Hugging Face [M3rcyzzz/AIO1](https://huggingface.co/M3rcyzzz/AIO1) 同步，文件相同。'
             f'ModelScope 下载：`from modelscope import snapshot_download; snapshot_download("{a.ms_repo}")`。\n\n')
     zh = zh.replace('\n\nAIO1 是', '\n\n'+note+'AIO1 是', 1)

@@ -1,4 +1,4 @@
-"""The held-out plants as data for the mechanism engine (docs/heldout.md, docs/sim.md 'TEP and BSM1').
+"""The held-out plants as data for the mechanism engine.
 
 The four families no run trains on, written once as tables: equation by equation the plants of the
 previous generation's held-out environments (compared with what those gave in tests/test_plants_heldout.py), at

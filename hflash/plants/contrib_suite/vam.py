@@ -1,4 +1,4 @@
-"""Vinyl acetate monomer plant as data for the mechanism engine (docs/sim.md, 'VAM').
+"""Vinyl acetate monomer plant as data for the mechanism engine.
 
 The plant of Luyben and Tyreus (Comput. Chem. Eng. 22, 1998) as coded in C by Chen, Dave, McAvoy and Luyben
 (Ind. Eng. Chem. Res. 42, 2003), routine by routine: vaporizer, plug-flow reactor (ten sections), feed-effluent

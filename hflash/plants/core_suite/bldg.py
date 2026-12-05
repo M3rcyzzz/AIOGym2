@@ -1,8 +1,8 @@
-"""Building heating as data for the mechanism engine (docs/sim.md, 'Buildings').
+"""Building heating as data for the mechanism engine.
 
 Two rooms heated by radiators off one boiler loop. What it adds to the plants of the engine: a response with a
 fast part and a tail of days behind it (the air and the radiators answer in minutes, the walls in days), which
-the linear prior does not reach (docs/sim.md, the clock), on a unit whose loads (weather, sun, occupants) are
+the linear prior does not reach, on a unit whose loads (weather, sun, occupants) are
 as large as its inputs.
 
 Zones: the two-element reduced-order zone of VDI 6007 (the structure of IBPSA ThermalZones.ReducedOrder.RC.
