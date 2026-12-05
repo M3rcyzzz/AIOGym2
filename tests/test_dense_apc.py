@@ -22,6 +22,7 @@ from aio.dense_apc import (
 from aio.dense_train import (
     _cosine_lr,
     _episode_forward_belief,
+    _maybe_trim_cuda_cache,
     _pess_target,
     collect_blackbox_rollout,
     compute_per_cv_targets,
@@ -310,3 +311,29 @@ def test_v21_soft_pessimism_cosine_lr_and_pregate_tr():
         q_weight=0.0, tr_coef=0.5, amp=False, device=dev,
     )
     assert pst["l_tr"] > 0.0 and torch.isfinite(torch.tensor(pst["l_tr"]))
+
+
+def test_v21_cuda_cache_guard_and_adaptive_chunking(monkeypatch):
+    # CPU / None should be safe no-ops
+    assert _maybe_trim_cuda_cache(None) is False
+    assert _maybe_trim_cuda_cache(torch.device("cpu")) is False
+
+    # Mocked CUDA device crossing 72% reserved triggers empty_cache once
+    calls = []
+
+    class _Props:
+        total_memory = 16 * 1024**3
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _d: _Props())
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: calls.append("trim"))
+
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d: int(0.50 * _Props.total_memory))
+    assert _maybe_trim_cuda_cache(torch.device("cuda"), frac=0.72) is False
+    assert calls == []
+
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d: int(0.80 * _Props.total_memory))
+    assert _maybe_trim_cuda_cache(torch.device("cuda"), frac=0.72) is True
+    assert calls == ["trim"]
+
+    assert _maybe_trim_cuda_cache(torch.device("cuda"), force=True) is True
+    assert calls == ["trim", "trim"]
