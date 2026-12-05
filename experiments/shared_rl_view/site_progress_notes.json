@@ -1,8 +1,8 @@
 {
- "as_of": "2026-12-05T22:48:00+08:00",
+ "as_of": "2026-12-06T02:00:00+08:00",
  "status": {
-  "pill": "DenseAPC v2.1 live on 5090+4090 · v2 EMA blind +8.8",
-  "pill_zh": "DenseAPC v2.1 双卡开训（5090+4090）· v2 EMA 盲控 +8.8"
+  "pill": "DenseAPC v2.1 8.5M @ it200 (+32.3, synth +56.3) · 5090 quiet",
+  "pill_zh": "DenseAPC v2.1 8.5M 达 +32.3（12×5 +56.3）· 5090 夜间静音"
  },
  "insights": {
   "finding_title": "Matches Static-model MPC on 6 industrial plants (89.7 vs. 90.3) and leads strongly under drift.",
@@ -21,6 +21,12 @@
   "next": "保持上线端单一纯神经网络不变，引入纯神经多滞后配对记忆（1–128 步）、覆盖 18 族漂移训练机理与盲控蒸馏的在线 DAgger，以及校准悲观逐 CV Critic 与 EMA 信任域。"
  },
  "timeline": [
+  {
+   "date": "2026-12-06 02:00",
+   "tone": "good",
+   "text": "DenseAPC v2.1 8.5M gate (RTX 4090, --eval-ema) surged to +32.32 on 4 tracks in just 3h (iter 200, 1.06M steps): synth-12x5 hit +56.3 (med +75, matching v2.0's 24h raw score in 3h and beating 131M 15B r50's 54.0), shift-12x5 +60.0 (med +79), fault-12x5 +12.8, and mech-heldout turned positive at +0.3 (med +25, 79% safe). RTX 5090 (25M multi-size) hit synth-12x5 +14.5 / mech-industrial +14.9 at iter 50 and cleanly entered its 00:00–10:30 CST quiet sleep at iter 85 (auto-resumes 10:30 CST).",
+   "text_zh": "DenseAPC v2.1 8.5M 门禁（RTX 4090，--eval-ema）仅用 3 小时（第 200 轮 / 106 万步）即冲上 4 主赛道 +32.32：标准 12×5 达 +56.3（中位 +75，3 小时追平 v2.0 24 小时 raw 成绩并反超 131M 15B r50 的 54.0）、漂移 +60.0（中位 +79）、故障 +12.8、留出机理翻正至 +0.3（中位 +25 / 安全率 79%）。RTX 5090（25M 全规模）第 50 轮起步即达标准 +14.5 / 工业机理 +14.9，第 85 轮后于 00:00 准点进入 00:00–10:30 静音休眠（10:30 自动续跑）。"
+  },
   {
    "date": "2026-12-05 22:45",
    "tone": "good",
@@ -871,13 +877,13 @@
  "runs": [],
  "sim_rl": {
   "state": "training",
-  "pill": "v2.1 dual-GPU live · 5090 25M + 4090 gate",
-  "pill_zh": "v2.1 双卡开训中 · 5090 25M + 4090 门禁",
+  "pill": "v2.1 4090 @ it200 (+32.3) · 5090 quiet till 10:30",
+  "pill_zh": "v2.1 4090 达 +32.3 · 5090 静音休眠至 10:30",
   "title": "DenseAPC v2.1 black-box RL",
   "title_zh": "DenseAPC v2.1 黑盒强化学习",
-  "text": "Both RTX 5090 (guomao, 25M multi-size 12×5/24×10/48×20, auto-quiet 00:00–10:30 CST) and RTX 4090 (baolong, 8.5M 12×5 gate, 24×7) are live on DenseAPC v2.1 (PR #103) with --eval-ema, soft-pessimistic Critic, exact 1-step counterfactuals, cosine LR, and 30% 720-step rollouts.",
-  "text_zh": "guomao（RTX 5090，25M 全规模 12×5/24×10/48×20，内置 00:00–10:30 自动静音）与 baolong（RTX 4090，8.5M 门禁，全天候）已双卡开跑 DenseAPC v2.1（PR #103）：启用 --eval-ema、软悲观 Critic、精确单步反事实、余弦学习率与 30% 720 步长程训练。",
-  "expected_replay": "2026-12-06T02:00:00+08:00"
+  "text": "RTX 4090 (baolong, 8.5M 12×5 gate, 24×7) hit +32.32 on 4 tracks at iter 200 (3h, synth-12x5 +56.3, shift +60.0, mech-heldout +0.3) with Critic EV at 0.98. RTX 5090 (guomao, 25M multi-size) completed iter 85 and is cleanly sleeping for 00:00–10:30 CST quiet hours before auto-resuming.",
+  "text_zh": "baolong（RTX 4090，8.5M 门禁，全天候）3 小时第 200 轮 4 主赛道已达 +32.32（标准 12×5 +56.3、漂移 +60.0、留出机理 +0.3），Critic 解释方差达 0.98。guomao（RTX 5090，25M 全规模）跑完第 85 轮后已于 00:00 准点进入静音休眠，10:30 CST 自动续跑。",
+  "expected_replay": "2026-12-06T05:00:00+08:00"
  },
  "tables": [
   {
