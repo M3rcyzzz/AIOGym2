@@ -1,8 +1,8 @@
 {
- "as_of": "2026-12-05T22:08:00+08:00",
+ "as_of": "2026-12-05T22:48:00+08:00",
  "status": {
-  "pill": "DenseAPC v2 (8.5M) 24h gate complete @ +42.7 · blind +7.7",
-  "pill_zh": "DenseAPC v2（8.5M）24h 门禁收官 +42.7 · 盲控峰值 +7.7"
+  "pill": "DenseAPC v2.1 live on 5090+4090 · v2 EMA blind +8.8",
+  "pill_zh": "DenseAPC v2.1 双卡开训（5090+4090）· v2 EMA 盲控 +8.8"
  },
  "insights": {
   "finding_title": "Matches Static-model MPC on 6 industrial plants (89.7 vs. 90.3) and leads strongly under drift.",
@@ -21,6 +21,12 @@
   "next": "保持上线端单一纯神经网络不变，引入纯神经多滞后配对记忆（1–128 步）、覆盖 18 族漂移训练机理与盲控蒸馏的在线 DAgger，以及校准悲观逐 CV Critic 与 EMA 信任域。"
  },
  "timeline": [
+  {
+   "date": "2026-12-05 22:45",
+   "tone": "good",
+   "text": "Auditing DenseAPC v2's 24h best.pt across all 8 tracks revealed policy_ema beats raw weights on 7 of 8 tracks (+5.3 on 7-track mean to +37.8; synth-12x5 +61.4 [+7.4 over 131M 15B r50], mech-industrial +75.5 [med +91.5, 100% safe], blind unpaired-12x5 +8.8 [+20.4 over 15B r50], mech-heldout +26.3 [med +72.8]). Merged DenseAPC v2.1 (PR #103: soft-pessimistic Critic, exact 1-step CF, cosine LR, 30% 720-step rollouts, --eval-ema) and launched both RTX 5090 (25M multi-size, quiet 00:00–10:30 CST) and RTX 4090 (8.5M gate).",
+   "text_zh": "全 8 赛道体检证实 DenseAPC v2 24h 最佳权重的 policy_ema 在 7/8 赛道全面胜出（7 赛道均分暴涨 +5.3 至 +37.8：标准 12×5 达 +61.4 反超 131M 15B r50 +7.4 分、工业机理 +75.5 / 中位 +91.5 零跳停、盲控飙至 +8.8 领先 15B r50 达 +20.4 分、留出机理 +26.3 / 中位 +72.8）。已合入 DenseAPC v2.1（PR #103：软悲观 Critic、精确单步反事实、余弦学习率、30% 720 步混合长程与 --eval-ema），并双卡同步开训 RTX 5090（25M 全规模，00:00–10:30 自动静音）与 RTX 4090（8.5M 门禁）。"
+  },
   {
    "date": "2026-12-04 23:34",
    "tone": "good",
@@ -864,14 +870,14 @@
  ],
  "runs": [],
  "sim_rl": {
-  "state": "paused",
-  "pill": "4090 24h gate done (+42.7) · ready for 25M scale-up",
-  "pill_zh": "4090 24h 门禁完成（+42.7）· 待启 25M 扩模",
-  "title": "DenseAPC v2 black-box RL",
-  "title_zh": "DenseAPC v2 黑盒强化学习",
-  "text": "RTX 4090 (baolong, 8.5M gate) finished 24.0h (2,113 iters / 10.29M steps) with best.pt +42.68 @ it2050 (synth +56.3, shift +62.1 [peak +65.0], fault +27.1, mech-heldout +25.1 [med +66.2], blind peak +7.7 @ it1950)—already beating 131M 15B r50 on synth, fault, and blind pairing. Paused awaiting v2.1 training fixes and 25M multi-size launch on RTX 5090 (guomao).",
-  "text_zh": "baolong（RTX 4090，8.5M 门禁）已完成 24h 全程（2113 轮 / 1029 万步），best.pt 定格第 2050 轮 +42.68（标准 +56.3、漂移 +62.1 / 峰值 +65.0、故障 +27.1、留出机理 +25.1 / 中位 +66.2、盲控峰值 +7.7），8.5M 小模型已在标准、故障与盲控三赛道反超 131M 15B r50。当前暂歇，待合入 v2.1 修正后在 guomao（RTX 5090）启动 25M 全规模主线。",
-  "paused_since": "2026-12-05T22:08:00+08:00"
+  "state": "training",
+  "pill": "v2.1 dual-GPU live · 5090 25M + 4090 gate",
+  "pill_zh": "v2.1 双卡开训中 · 5090 25M + 4090 门禁",
+  "title": "DenseAPC v2.1 black-box RL",
+  "title_zh": "DenseAPC v2.1 黑盒强化学习",
+  "text": "Both RTX 5090 (guomao, 25M multi-size 12×5/24×10/48×20, auto-quiet 00:00–10:30 CST) and RTX 4090 (baolong, 8.5M 12×5 gate, 24×7) are live on DenseAPC v2.1 (PR #103) with --eval-ema, soft-pessimistic Critic, exact 1-step counterfactuals, cosine LR, and 30% 720-step rollouts.",
+  "text_zh": "guomao（RTX 5090，25M 全规模 12×5/24×10/48×20，内置 00:00–10:30 自动静音）与 baolong（RTX 4090，8.5M 门禁，全天候）已双卡开跑 DenseAPC v2.1（PR #103）：启用 --eval-ema、软悲观 Critic、精确单步反事实、余弦学习率与 30% 720 步长程训练。",
+  "expected_replay": "2026-12-06T02:00:00+08:00"
  },
  "tables": [
   {
@@ -1285,16 +1291,28 @@
  ],
  "train_labels": [
   {
-   "prefix": "dense-apc-v2-gate",
-   "en": "RTX 4090 · DenseAPC v2 (12×5 gate)",
-   "zh": "RTX 4090 · 4090 门禁 DenseAPC v2（12×5）",
+   "prefix": "dense-apc-v21-25m",
+   "en": "RTX 5090 · DenseAPC v2.1 (25M multi-size)",
+   "zh": "RTX 5090 · 5090 全规模 DenseAPC v2.1（25M）",
    "show": true
   },
   {
-   "prefix": "dense-apc-v2-scale",
-   "en": "RTX 5090 · DenseAPC v2 (25M multi-size)",
-   "zh": "RTX 5090 · 5090 全规模 DenseAPC v2",
+   "prefix": "dense-apc-v21-gate",
+   "en": "RTX 4090 · DenseAPC v2.1 (8.5M gate)",
+   "zh": "RTX 4090 · 4090 门禁 DenseAPC v2.1（8.5M）",
    "show": true
+  },
+  {
+   "prefix": "dense-apc-v2-gate",
+   "en": "RTX 4090 · DenseAPC v2 (24h done, EMA +43.8)",
+   "zh": "RTX 4090 · DenseAPC v2 24h 门禁（已完成，EMA +43.8）",
+   "show": false
+  },
+  {
+   "prefix": "dense-apc-v2-scale",
+   "en": "RTX 5090 · DenseAPC v2 (superseded)",
+   "zh": "RTX 5090 · DenseAPC v2（已升级至 v2.1）",
+   "show": false
   },
   {
    "prefix": "sq-nodiff-16",
