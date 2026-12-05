@@ -4,7 +4,6 @@
 % Strictly compiled from verified citations recorded in:
 %   - aio/sim/plants*.py, aio/sim/props_fit.py, aio/sim/lit.py
 %   - aio/sim/validate/*.py, aio/sim/validate/data/README.md, data/bsm1/README.md
-%   - docs/validation.md, docs/validation-data.md, docs/sim.md, docs/heldout.md
 %
 % Fields not present in repository sources (e.g., DOIs, end pages, or unrecorded
 % author initials) are intentionally omitted rather than fabricated.
@@ -309,7 +308,7 @@
   author = {Bell and {\AA}str{\"o}m},
   title  = {Dynamic model for a 160 {MW} drum boiler-turbine unit (operating point 4)},
   year   = {1987},
-  note   = {See also Pellegrinetti \& Bentsman (1996) cited in docs/heldout.md. Plant key: boiler (aio/sim/plants\_heldout.py)}
+  note   = {See also Pellegrinetti \& Bentsman (1996). Plant key: boiler (aio/sim/plants\_heldout.py)}
 }
 
 @misc{williams1960otto,
@@ -425,7 +424,7 @@
   author = {Bell and Lemmon},
   title  = {Multi-fluid {Helmholtz} mixing parameters for benzene--toluene},
   year   = {2016},
-  note   = {Reference property comparison in aio/sim/validate/refprops.py and docs/validation.md}
+  note   = {Reference property comparison in aio/sim/validate/refprops.py}
 }
 
 % ------------------------------------------------------------------------------
@@ -493,14 +492,14 @@
   title   = {Limitations of dynamic matrix control},
   journal = {Computers \& Chemical Engineering},
   year    = {1995},
-  note    = {Referenced in docs/sim.md regarding DMC behavior on lightly damped plants}
+  note    = {DMC behavior on lightly damped plants}
 }
 
 @misc{qin2003mpc,
   author = {Qin and Badgwell},
   title  = {Industrial model predictive control target calculation and nonsquare plants},
   year   = {2003},
-  note   = {Referenced in docs/sim.md for resting-value prioritization on fat plants}
+  note   = {Resting-value prioritization on nonsquare plants}
 }
 
 % ------------------------------------------------------------------------------
@@ -511,7 +510,7 @@
   author       = {{IBPSA Project 1}},
   title        = {{BOPTEST}: Building Optimization Performance Tests},
   howpublished = {\url{https://github.com/ibpsa/project1-boptest}},
-  note         = {BSD-3-Clause; evaluated at commit a29024f (1.0.0-dev) in aio/sim/validate/boptest.py and docs/validation.md}
+  note         = {BSD-3-Clause; evaluated at commit a29024f (1.0.0-dev) in aio/sim/validate/boptest.py}
 }
 
 @misc{daisy_kuleuven,
@@ -541,21 +540,21 @@
   title        = {Continuous distillation pilot plant dataset (580 h, 30 s)},
   howpublished = {Scientific Data / Zenodo record 17628963, \url{https://zenodo.org/records/17628963}},
   year         = {2026},
-  note         = {CC BY 4.0; documented in docs/validation-data.md and aio/sim/validate/fetch.py}
+  note         = {CC BY 4.0; fetched in aio/sim/validate/fetch.py}
 }
 
 @misc{arweiler_batch_distillation,
   author       = {Arweiler and others},
   title        = {Batch distillation dataset (119 runs with paired simulations)},
   howpublished = {Zenodo record 20411905, \url{https://zenodo.org/records/20411905}},
-  note         = {CC BY 4.0; documented in docs/validation-data.md and aio/sim/validate/fetch.py}
+  note         = {CC BY 4.0; fetched in aio/sim/validate/fetch.py}
 }
 
 @misc{pronto_cranfield,
   author       = {{Cranfield University}},
   title        = {{PRONTO} heterogeneous benchmark dataset for multiphase flow},
   howpublished = {Zenodo record 1341583, \url{https://zenodo.org/records/1341583}},
-  note         = {CC BY 4.0; documented in docs/validation-data.md and aio/sim/validate/fetch.py}
+  note         = {CC BY 4.0; fetched in aio/sim/validate/fetch.py}
 }
 
 @misc{manipal2026column,

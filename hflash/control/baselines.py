@@ -1,4 +1,4 @@
-"""Public zero-leakage reference controllers for AIOGym-Bench H5.
+"""Public zero-leakage reference controllers for AIOGym Bench.
 
 All controllers in this module strictly implement `PublicController` (`reset(spec: PublicSpec)` +
 `act(obs: Obs) -> Tensor`) and NEVER touch `ProcessBatch`, `SimState`, or post-commissioning plant
@@ -142,7 +142,7 @@ def _fresh_mask(
 # 1. Hold (0-point anchor)
 # ==============================================================================
 class Hold:
-    """Zero-move baseline (0-point anchor of AIOGym-Bench H5)."""
+    """Zero-move baseline (0-point anchor of AIOGym Bench)."""
 
     PRIVILEGED: bool = False
 

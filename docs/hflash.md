@@ -96,7 +96,7 @@ Every scene in `hflash` belongs to one of **two top-level splits**:
 - `full_curriculum`: Balanced mixture covering the first 8 generated training scenes.
 - `hard_frontier`: Elevated share of strong nonlinearity, boundary parking, and long-delay RHP dynamics.
 - `stress_ftc`: Emphasizes low-load turndown, periodic disturbances, and concurrent fault tolerance.
-- `nodiff_curriculum` / `stage13_h5`: Covers all 9 generated training scenes with reinforced `step_load_shock` and hard regimes for black-box Online DAgger and RL training.
+- `nodiff_curriculum`: Covers all 9 generated training scenes with reinforced `step_load_shock` and hard regimes for black-box Online DAgger and RL training.
 
 Call `hflash.build_val_slices_v2(seed=2_000_000)` to generate 7 diagnostic slices (long delay, boundary park, gain reversal, conserving level chain, periodic disturbance, grade transition, and blind unpaired control).
 
@@ -193,8 +193,8 @@ Frontend source lives in `studio/` (Vite + React + TypeScript + Tailwind v4); re
 
 ## 6. Benchmark Specification & Upstream Sync
 
-- Read the complete AIOGym Bench scoring rules, 4 reference tiers, 7 anti-cheat gates, and 10 evaluation suites in [docs/aiogym-bench.md](aiogym-bench.md).
-- **Upstream Sync Governance**: `M3rcyzzz/AIOGym2` is the upstream development monorepo, and [`M3rcyzzz/Hflash`](https://github.com/M3rcyzzz/Hflash) is the clean standalone public mirror (zero training-side coupling). Every merge to `AIOGym2` `main` touching `hflash/`, `studio/`, `tests_hflash/`, `examples/hflash/`, or official Hflash docs runs 7-gate conformance + hygiene verification in GitHub Actions and pushes a byte-exact mirror commit to `M3rcyzzz/Hflash` `main`.
+- **AIOGym Bench Specification**: Read the scoring rules, reference tiers, conformance gates, and 10 evaluation suites in [docs/aiogym-bench.md](aiogym-bench.md).
+- **Standalone Mirror**: [`M3rcyzzz/Hflash`](https://github.com/M3rcyzzz/Hflash) mirrors `hflash` from `M3rcyzzz/AIOGym2`.
 
 ```bash
 # Verify byte-for-byte sync from upstream AIOGym2

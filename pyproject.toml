@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "aiogym2"
 version = "0.2.0"
-description = "AIO: one pretrained end-to-end neural network as a general APC controller (differentiable process simulator, spatio-temporal attention policy, trainer)"
+description = "AIOGym2: pretrained end-to-end neural network for multivariable advanced process control"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 # Install PyTorch first for your CUDA/MPS/CPU environment

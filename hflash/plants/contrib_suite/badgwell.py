@@ -1,4 +1,4 @@
-"""Badgwell's fired heater as data for the mechanism engine (docs/sim.md, 'Fired heater (Badgwell)').
+"""Badgwell's fired heater as data for the mechanism engine.
 
 The 5x5 linear fired heater of the 1998 MPC workshop as Badgwell's mpcsim case gives it (make_heater_cont.m of the
 Georgia Tech ChBE 4412 fired heater package): pass flows 1 and 2 and fuel gas (setpoints of their flow

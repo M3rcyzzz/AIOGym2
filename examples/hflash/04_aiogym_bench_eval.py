@@ -1,4 +1,4 @@
-"""Example 04: End-to-end AIOGym-Bench H5 evaluation with Hold, Static-MPC, Adaptive-MPC, and Oracle-Anchor."""
+"""Example 04: End-to-end AIOGym Bench evaluation with Hold, Static-MPC, Adaptive-MPC, and Oracle-Anchor."""
 from __future__ import annotations
 
 import hflash
@@ -28,7 +28,7 @@ def main() -> None:
         ("Adaptive-MPC", hflash.AdaptiveMPC.from_batch(batches[0])),
     ]
 
-    print(f"AIOGym-Bench H5 quick scorecard ({suite}, n={batches[0].n}, steps={steps}):")
+    print(f"AIOGym Bench quick scorecard ({suite}, n={batches[0].n}, steps={steps}):")
     print(f"{'Controller':14s} | {'Score':>7s} | {'Worst10':>8s} | {'Safe%':>6s} | {'InSpec%':>7s} | {'MeanLoss':>9s}")
     print("-" * 68)
     for name, ctl in controllers:

@@ -1,4 +1,4 @@
-"""Causal privileged 100-point Oracle controllers and frozen anchor generator for AIOGym-Bench H5.
+"""Causal privileged 100-point Oracle controllers and frozen anchor generator for AIOGym Bench.
 
 Provides:
   - `ExactLinearNow`: strictly causal privileged DMC using the exact current local linearization

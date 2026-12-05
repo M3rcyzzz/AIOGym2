@@ -1,4 +1,4 @@
-"""A two-pass crude heater with natural draft as data for the mechanism engine (docs/sim.md, 'Fired heater').
+"""A two-pass crude heater with natural draft as data for the mechanism engine.
 
 The heater 21 H-1 of the crude unit at Homs, whose data sheet is printed in Ibrahim and Al-Qassimi, "Simulation
 of heat transfer in the convection section of fired process heaters", Periodica Polytechnica Chem. Eng. 54(1),

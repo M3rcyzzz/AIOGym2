@@ -1,4 +1,4 @@
-"""A turbine-driven centrifugal compressor as data for the mechanism engine (docs/sim.md, 'Compressor').
+"""A turbine-driven centrifugal compressor as data for the mechanism engine.
 
 The rig of Gravdahl, Willems, de Jager and Egeland, "Modeling of surge in free-spool centrifugal compressors:
 experimental validation", J. Propulsion and Power 20(5), 2004 (and their CDC 2000 paper on the same rig): a
@@ -16,13 +16,13 @@ loading, as printed; isentropic to the pressure ratio; in reversed flow cn m^2 +
 does not print everything it computes with. Read from it here: Ca3 as the radial velocity at the impeller
 exit, m/(rho01 pi D2 b2). Fitted to what it does print (CHI, KF below): the share of the swirl sigma U2 that
 meets the diffuser vanes, and the friction number. The facts of the fit and the ones left to check it are in
-tests/test_comp.py and docs/sim.md; the paper's map (its Fig. 6) could not be read and is not among them.
+tests/test_comp.py; the paper's map (its Fig. 6) could not be read and is not among them.
 Inlet air at 293 K and 1.013 bar (not printed); the rotor inertia from the speed swing in surge.
 
 At the plant's own steps (a decision of 1 s) the pressure-flow mode (24 Hz) is collapsed by the integrator: to
 the right of the peak that is what it does in the machine, to the left of it the engine follows the
 equilibrium where the machine would cycle. The surge margin is a limited row; nothing here scores or trains
-what happens in surge, and there is no anti-surge law (Mercy, 11-11). The cycle itself is in the equations:
+what happens in surge, and there is no anti-surge law. The cycle itself is in the equations:
 the tests run them at steps of a fraction of a millisecond against the paper's surge frequency.
 
 Not here: choke, rotating stall, recirculation at low flow, the reversed-flow torque beyond the paper's

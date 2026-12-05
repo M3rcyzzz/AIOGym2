@@ -1,4 +1,4 @@
-"""IWA Benchmark Simulation Model No. 1 as data for the mechanism engine (docs/sim.md, 'TEP and BSM1').
+"""IWA Benchmark Simulation Model No. 1 as data for the mechanism engine.
 
 BSM1 (Alex et al. 2008; Gernaey et al. 2014): five activated-sludge reactors in series (two anoxic of
 1000 m3, three aerated of 1333 m3; ASM1, thirteen components each) and a ten-layer Takacs secondary settler

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "hflash"
 version = "0.1.0"
-description = "GPU-batched process control simulator, 38-plant mechanistic suite, and AIOGym-Bench H5 evaluation toolkit"
+description = "GPU-batched industrial process simulator and AIOGym Bench evaluation suite"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }

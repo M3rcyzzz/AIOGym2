@@ -1,4 +1,4 @@
-"""AIOGym-Bench H5: objective, frozen, zero-leakage evaluation and conformance system."""
+"""AIOGym Bench: objective, frozen, zero-leakage evaluation and conformance system."""
 
 from hflash.bench.audit import PUBLIC_STATE_FIELDS, GateResult, audit_suite_anchors, conform
 from hflash.bench.loss import HUBER_DELTA, L_FAIL, MOVE_WEIGHT, ZONE_WEIGHT, multi_window_loss, step_huber_loss, window_loss

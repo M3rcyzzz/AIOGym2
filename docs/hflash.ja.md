@@ -96,7 +96,7 @@ for k in range(32):
 - `full_curriculum`：最初の 8 種を均等にカバーする標準配合。
 - `hard_frontier`：強非線形・境界パーキング・長大無駄時間逆応答の比率を高めた高難度配合。
 - `stress_ftc`：低負荷・周期外乱・複合故障を重点強化した耐故障制御配合。
-- `nodiff_curriculum` / `stage13_h5`：全 9 種を網羅し `step_load_shock` と高難度領域を強化した、ブラックボックス Online DAgger・RL 向け配合。
+- `nodiff_curriculum`：全 9 種を網羅し `step_load_shock` と高難度領域を強化した、ブラックボックス Online DAgger・RL 向け配合。
 
 `hflash.build_val_slices_v2(seed=2_000_000)` により、長大無駄時間・境界パーキング・ゲイン反転・保存液位連鎖・周期外乱・銘柄切替・ブラインド無ペア制御の 7 軸診断スライスを一括構築できます。
 
@@ -192,8 +192,8 @@ python -m hflash.studio --host 0.0.0.0 --port 7860 --no-browser
 
 ## 6. ベンチマーク仕様と上流自動同期
 
-- 4 段階参照コントローラ・4 つの主要指標・1 つの底上げ防止アンカー・7 関門監査・10 公式スイートの詳細は [docs/aiogym-bench.ja.md](aiogym-bench.ja.md) を参照してください。
-- **上流同期ガバナンス**：開発モノレポ `M3rcyzzz/AIOGym2` の `main` へ `hflash/`・`studio/`・`tests_hflash/`・`examples/hflash/`・公式ドキュメントの変更がマージされるたび、GitHub Actions が 7 関門監査と衛生チェックを実行し、クリーンな独立ミラー [`M3rcyzzz/Hflash`](https://github.com/M3rcyzzz/Hflash) へバイト単位で自動同期します。
+- **AIOGym Bench 評価仕様**：[docs/aiogym-bench.ja.md](aiogym-bench.ja.md)。
+- **独立ミラー**：[`M3rcyzzz/Hflash`](https://github.com/M3rcyzzz/Hflash) は `M3rcyzzz/AIOGym2` から自動同期されます。
 
 ```bash
 # 上流 AIOGym2 からバイト単位同期を検証

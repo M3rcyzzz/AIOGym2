@@ -1,4 +1,4 @@
-"""Comprehensive tests for hflash/control and hflash/bench (AIOGym-Bench H5).
+"""Comprehensive tests for hflash/control and hflash/bench (AIOGym Bench).
 
 Verifies:
   1. Zero `aio` imports & zero forbidden terminology across `hflash/`.

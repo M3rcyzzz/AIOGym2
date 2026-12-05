@@ -1,5 +1,4 @@
-"""A quench-cooled ammonia synthesis converter with its feed-effluent exchanger, as data for the mechanism engine
-(docs/sim.md, 'Fixed bed').
+"""A quench-cooled ammonia synthesis converter with its feed-effluent exchanger, as data for the mechanism engine.
 
 The reactor of Morud and Skogestad, "Analysis of instability in an industrial ammonia reactor", AIChE J. 44(4),
 1998, 888: three catalyst beds in series, fresh feed mixed in before each (the quench), and the rest of the feed

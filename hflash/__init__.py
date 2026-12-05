@@ -1,4 +1,4 @@
-"""hflash: standalone GPU-batched process control simulator, 38-plant mechanistic suite, and AIOGym-Bench H5.
+"""hflash: standalone GPU-batched process control simulator, 38-plant mechanistic suite, and AIOGym Bench.
 
 Top-level symbols are exposed lazily (PEP 562) so importing `hflash` or
 `hflash.protocol` works without a hard `torch` dependency (NumPy only).
@@ -98,7 +98,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "ExactLinearNow": ("hflash.control", "ExactLinearNow"),
     "TeacherSidecar": ("hflash.control", "TeacherSidecar"),
     "compute_frozen_oracle_anchor": ("hflash.control", "compute_frozen_oracle_anchor"),
-    # AIOGym-Bench H5
+    # AIOGym Bench
     "FrozenScale": ("hflash.bench", "FrozenScale"),
     "PublicRunner": ("hflash.bench", "PublicRunner"),
     "PrivilegedRunner": ("hflash.bench", "PrivilegedRunner"),

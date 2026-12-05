@@ -1,4 +1,4 @@
-"""Tennessee Eastman as data for the mechanism engine (docs/sim.md, 'TEP and BSM1').
+"""Tennessee Eastman as data for the mechanism engine.
 
 The process of Downs & Vogel (Comput. Chem. Eng. 17(3), 1993) written once as expressions, equation by
 equation after their routine TEFUNC: reactor, product separator with condenser, stripper and the vapour

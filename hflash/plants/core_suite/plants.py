@@ -1,4 +1,4 @@
-"""Named plants as data for the mechanism engine (docs/sim.md, 'Plants').
+"""Named plants as data for the mechanism engine.
 
 Each function writes a plant's published equations once and returns the `Plant` (a table). Sources are in
 the docstrings; the older per-family environments these replace are compared equation by equation in

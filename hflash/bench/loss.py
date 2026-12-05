@@ -1,4 +1,4 @@
-"""Unified Huber control loss and capped failure-window loss for AIOGym-Bench H5.
+"""Unified Huber control loss and capped failure-window loss for AIOGym Bench.
 
 Fixes the legacy divergence under-penalty bug: once a unit triggers `fail`, `trip`, or produces a
 non-finite (`NaN`/`Inf`) action at decision `k_stop`, EVERY remaining step `k >= k_stop` in that

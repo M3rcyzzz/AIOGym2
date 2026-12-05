@@ -1,4 +1,4 @@
-"""Command-line interface for AIOGym-Bench H5: `python -m hflash.bench {list,check,eval,audit}`."""
+"""Command-line interface for AIOGym Bench: `python -m hflash.bench {list,check,eval,audit}`."""
 from __future__ import annotations
 
 import argparse

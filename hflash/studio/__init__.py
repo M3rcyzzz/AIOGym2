@@ -1,4 +1,4 @@
-"""Hflash Studio — cross-platform Web UI/UX workbench for interactive process control & AIOGym-Bench H5."""
+"""Hflash Studio — cross-platform Web UI/UX workbench for interactive process control & AIOGym Bench."""
 from hflash.studio.catalog import build_catalog_payload
 from hflash.studio.server import STATIC_DIR, StudioHTTPServer, StudioState, create_server, launch, main
 from hflash.studio.session import SessionManager, StudioSession, run_arena, run_conformance

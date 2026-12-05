@@ -1,4 +1,4 @@
-"""Generic `--ctl MODULE:FACTORY --arg ARG` controller plugin loader for AIOGym-Bench H5.
+"""Generic `--ctl MODULE:FACTORY --arg ARG` controller plugin loader for AIOGym Bench.
 
 Zero `aio` coupling. Supports both built-in benchmark reference aliases (`hold`,
 `static_mpc`, `step_test_mpc`, `adaptive_mpc`, `exact_linear_now`, `oracle_nmpc`) and arbitrary
