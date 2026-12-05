@@ -60,12 +60,29 @@ from hflash.bench.suites import build_suite_batches
 # ==============================================================================
 # 0. Quiet-Hours Helper (Strict `00:00-10:30` CST guard for `guomao`)
 # ==============================================================================
-def _maybe_sleep_quiet_hours(spec: str, tz_name: str = "Asia/Shanghai") -> None:
+def _maybe_trim_cuda_cache(device: Optional[torch.device], *, frac: float = 0.72, force: bool = False) -> bool:
+    """Release fragmented PyTorch CUDA cache before WSL2 WDDM spills to PCIe system RAM."""
+    if device is None or device.type != "cuda":
+        return False
+    if force:
+        torch.cuda.empty_cache()
+        return True
+    total = int(torch.cuda.get_device_properties(device).total_memory)
+    if total > 0 and torch.cuda.memory_reserved(device) > frac * float(total):
+        torch.cuda.empty_cache()
+        return True
+    return False
+
+
+def _maybe_sleep_quiet_hours(
+    spec: str, tz_name: str = "Asia/Shanghai", device: Optional[torch.device] = None
+) -> None:
     if not spec:
         return
     sec = quiet_sleep_seconds(spec, tz_name=tz_name)
     if sec <= 0.0:
         return
+    _maybe_trim_cuda_cache(device, force=True)
     print(f"[QuietHours] Entering quiet window ({spec} {tz_name}); sleeping {sec/60.0:.1f} min...", flush=True)
     while True:
         rem = quiet_sleep_seconds(spec, tz_name=tz_name)
@@ -510,13 +527,20 @@ def _episode_forward_belief(
     *,
     b_chunk: int = 8,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Compute full-episode `(mu, h_cv, h_mv)` under `no_grad` in VRAM-lean `b_chunk` slices."""
-    B = ep["B"]
+    """Compute full-episode `(mu, h_cv, h_mv)` under `no_grad` in VRAM-lean adaptive `b_chunk` slices."""
+    B = int(ep["B"])
+    T = int(ep.get("T", 0))
+    ncv = int(ep.get("ncv", 0))
+    eff_chunk = max(1, int(b_chunk))
+    if T > 400 and ncv > 24:
+        eff_chunk = min(eff_chunk, 2)
+    elif T > 400 or ncv > 16:
+        eff_chunk = min(eff_chunk, 4)
     mus, hcvs, hmvs = [], [], []
     policy.eval()
     with torch.no_grad(), torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp and device.type == "cuda"):
-        for b0 in range(0, B, b_chunk):
-            b1 = min(b0 + b_chunk, B)
+        for b0 in range(0, B, eff_chunk):
+            b1 = min(b0 + eff_chunk, B)
             cv_obs = ep["cv_obs"][b0:b1].to(device=device, dtype=torch.float32)
             mv_obs = ep["mv_obs"][b0:b1].to(device=device, dtype=torch.float32)
             pair = ep["pair"][b0:b1].to(device=device, dtype=torch.float32)
@@ -1168,7 +1192,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     try:
         for it in range(start_iter + 1, start_iter + args.max_iters + 1):
-            _maybe_sleep_quiet_hours(args.quiet_hours)
+            _maybe_sleep_quiet_hours(args.quiet_hours, device=device)
 
             elapsed_h = (time.time() - t_start) / 3600.0
             if elapsed_h >= args.hours:
@@ -1278,6 +1302,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     )
                     soft_update(critic, critic_targ, args.tau)
                     q_stats_all.append(qst)
+                del mu_a, hcv_a, hmv_a, y_cv, y_mv, v_cv
 
             _ev_vals = [x["q_ev"] for x in q_stats_all if math.isfinite(x["q_ev"])]
             _cf_vals = [x["cf_sgn_match"] for x in q_stats_all if math.isfinite(x["cf_sgn_match"])]
@@ -1333,6 +1358,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             soft_update(policy, policy_ema, args.tau_ema)
             if it == args.warmup_iters:
                 policy_ema.load_state_dict(policy.state_dict())
+            _maybe_trim_cuda_cache(device, frac=0.72)
             dt_upd = time.time() - t_u0
 
             def _avg(lst: list[dict[str, float]], key: str) -> float:
@@ -1383,7 +1409,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 )
 
             if it % args.eval_every == 0 or it == args.warmup_iters:
-                _maybe_sleep_quiet_hours(args.quiet_hours)
+                _maybe_sleep_quiet_hours(args.quiet_hours, device=device)
                 t_e0 = time.time()
                 use_ema_eval = bool(args.eval_ema and it > args.warmup_iters)
                 eval_pol = policy_ema if use_ema_eval else policy
