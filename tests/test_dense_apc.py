@@ -20,7 +20,9 @@ from aio.dense_apc import (
     save_dense_ckpt,
 )
 from aio.dense_train import (
+    _cosine_lr,
     _episode_forward_belief,
+    _pess_target,
     collect_blackbox_rollout,
     compute_per_cv_targets,
     evaluate_aiogym_bench,
@@ -266,3 +268,45 @@ def test_evaluate_aiogym_bench_and_prbs_fast_path(tmp_path):
     ready = factory.build_one(force_mech=False)
     ep = collect_blackbox_rollout(ready, policy, steps=36, device=dev, amp=False, mode="prbs", n_cf_steps=2, k_cf=8)
     assert len(ep["cf_records"]) == 2 and ep["act_can"].abs().max().item() > 0.05 and ep["mode"] == "prbs"
+
+
+def test_v21_soft_pessimism_cosine_lr_and_pregate_tr():
+    q1 = torch.tensor([2.0, 5.0])
+    q2 = torch.tensor([4.0, 3.0])
+    assert torch.allclose(_pess_target(q1, q2, 0.0), torch.tensor([3.0, 4.0]))
+    assert torch.allclose(_pess_target(q1, q2, 0.5), torch.maximum(q1, q2))
+    soft = _pess_target(q1, q2, 0.15)
+    assert torch.all((soft > 0.5 * (q1 + q2)) & (soft < torch.maximum(q1, q2)))
+
+    assert _cosine_lr(3e-4, 10, 40, 2000, 0.15) == 3e-4
+    mid = _cosine_lr(3e-4, 1040, 40, 2000, 0.15)
+    assert abs(mid - 3e-4 * 0.575) < 1e-8
+    assert abs(_cosine_lr(3e-4, 5000, 40, 2000, 0.15) - 3e-4 * 0.15) < 1e-10
+
+    # Pre-gate TR anchor must work even when q_weight == 0.0 (e.g., PRBS batches before Critic calibration)
+    torch.manual_seed(7)
+    dev = torch.device("cpu")
+    policy = DenseAPCNet(d=32, n_layers=1, n_heads=2, d_pair=8, window=16, lags=(1, 2, 4)).to(dev)
+    policy_ema = copy.deepcopy(policy)
+    for p in policy_ema.parameters():
+        p.data.add_(0.05)
+    sysid = SysIDHeads(d=32, d_pair_in=8, d_pair=8).to(dev)
+    critic = PrivilegedCVCritic(d_pol=32, d_q=32, n_heads=2, n_layers=1).to(dev)
+    opt_pi = torch.optim.AdamW(list(policy.parameters()) + list(sysid.parameters()), lr=1e-3)
+    factory = NoDiffEnvFactory(
+        mixture="stage13_h5",
+        size_weights=((12, 5, 1.0),),
+        batch_by_size={(12, 5): 2},
+        mech_prob=0.0,
+        precompute_baselines=False,
+        base_seed=77,
+    )
+    ep = collect_blackbox_rollout(
+        factory.build_one(force_mech=False), policy, steps=20, device=dev, amp=False, mode="prbs", n_cf_steps=1, k_cf=4, m_pert=1
+    )
+    pst = train_actor_and_sysid_step(
+        policy, policy_ema, sysid, critic, opt_pi, ep,
+        chunk_len=16, sysid_coef=0.6, bc_coef=0.0, blind_dag_start=8, blind_dag_mult=0.5,
+        q_weight=0.0, tr_coef=0.5, amp=False, device=dev,
+    )
+    assert pst["l_tr"] > 0.0 and torch.isfinite(torch.tensor(pst["l_tr"]))

@@ -77,6 +77,20 @@ def _maybe_sleep_quiet_hours(spec: str, tz_name: str = "Asia/Shanghai") -> None:
 
 # ==============================================================================
 # 1. Black-Box Rollout + Online DAgger + Sustained CRN-CF Collector (`no_grad`)
+def _pess_target(q1: torch.Tensor, q2: torch.Tensor, beta_pess: float = 0.15) -> torch.Tensor:
+    """Calibrated soft-pessimistic cost target `mean + beta * |q1 - q2|` (`beta=0.5` == `max(q1, q2)`)."""
+    return 0.5 * (q1 + q2) + float(beta_pess) * (q1 - q2).abs()
+
+
+def _cosine_lr(base_lr: float, it: int, warmup_iters: int, decay_iters: int, min_frac: float) -> float:
+    """Smooth post-warmup cosine LR decay with non-zero floor for sustained RL fine-tuning."""
+    if decay_iters <= 0 or it <= warmup_iters or min_frac >= 1.0:
+        return float(base_lr)
+    prog = min(1.0, float(it - warmup_iters) / float(decay_iters))
+    cos_w = 0.5 * (1.0 + math.cos(math.pi * prog))
+    return float(base_lr) * (float(min_frac) + (1.0 - float(min_frac)) * cos_w)
+
+
 # ==============================================================================
 @torch.no_grad()
 def collect_blackbox_rollout(
@@ -93,7 +107,7 @@ def collect_blackbox_rollout(
     noise_block_choices: tuple[int, ...] = (1, 4, 8, 16),
     n_cf_steps: int = 8,
     k_cf: int = 12,
-    m_pert: int = 4,
+    m_pert: int = 1,
     query_teacher: bool = True,
     rng: Optional[torch.Generator] = None,
 ) -> dict[str, Any]:
@@ -527,14 +541,16 @@ def compute_per_cv_targets(
     lam: float,
     is_fresh_onpolicy: bool,
     target_noise: float = 0.08,
+    beta_pess: float = 0.15,
     device: torch.device,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Compute exact per-CV & per-MV pessimistic Bellman targets in `symlog` space.
+    """Compute exact per-CV & per-MV soft-pessimistic Bellman targets in `symlog` space.
 
     - Fresh on-policy (`mode == 'policy'`) episodes use `TD(lam)`.
     - Off-policy (`prbs`, `teacher_noisy`, or older replay) episodes STRICTLY use 1-step Bellman
       (`lam = 0.0`) so off-policy PRBS/teacher trajectories NEVER corrupt `Q^pi`!
-    - Always uses pessimistic twin cost bound `symexp(max(Q1_targ, Q2_targ))` + TD3 target smoothing.
+    - Uses calibrated soft-pessimistic twin target `_pess_target(Q1, Q2, beta_pess)` to prevent
+      unbounded compounding cost inflation under `gamma=0.99` while keeping hard `max` in actor RL.
     """
     B, T, ncv, nmv = ep["B"], ep["T"], ep["ncv"], ep["nmv"]
     mm_all = ep["mm"].to(device=device, dtype=torch.float32)
@@ -553,9 +569,8 @@ def compute_per_cv_targets(
         ib, it = flat_b[s0:s1], flat_t[s0:s1]
         priv = _slice_priv(ep, ib, it, device)
         q1c, q2c, q1m, q2m = critic_targ(priv, h_cv_all[ib, it], h_mv_all[ib, it], a_pol[ib, it])
-        # Pessimistic upper bound on cost (symmetric to min(Q1, Q2) in reward maximization)
-        v_cv[ib, it] = symexp(torch.maximum(q1c, q2c))
-        v_mv[ib, it] = symexp(torch.maximum(q1m, q2m))
+        v_cv[ib, it] = symexp(_pess_target(q1c, q2c, beta_pess))
+        v_mv[ib, it] = symexp(_pess_target(q1m, q2m, beta_pess))
 
     cv_cost = ep["cv_cost"].to(device=device, dtype=torch.float32)
     mv_cost = ep["mv_cost"].to(device=device, dtype=torch.float32)
@@ -603,6 +618,7 @@ def train_critic_step(
     gamma: float,
     cf_weight: float,
     batch_states: int,
+    beta_pess: float = 0.15,
     device: torch.device,
 ) -> dict[str, float]:
     """Update Twin Per-CV Privileged Critic on Bellman targets + sustained CRN counterfactual pairs."""
@@ -665,7 +681,7 @@ def train_critic_step(
                 }
                 a_end = torch.tanh(mu_all[:, k_end]) * priv0["mv_mask"]
                 q1e, q2e, _, _ = critic_targ(priv_end, h_cv_all[:, k_end].detach(), h_mv_all[:, k_end].detach(), a_end)
-                v1_end = symexp(torch.maximum(q1e, q2e))
+                v1_end = symexp(_pess_target(q1e, q2e, beta_pess))
                 done0 = ep["done"][:, k0 + k_cf_ep - 1].to(device=device, dtype=torch.float32)[:, None]
                 done1 = rec["cf_done"][:, -1].to(device=device, dtype=torch.float32)[:, None]
                 y0_raw = (c0_k + (gamma ** k_cf_ep) * (1.0 - done0) * v0_end).clamp(0.0, 5e4)
@@ -815,33 +831,33 @@ def train_actor_and_sysid_step(
             (q_mv_pess * priv_s["mv_mask"]).sum(dim=-1) / priv_s["mv_mask"].sum(dim=-1).clamp_min(1.0)
         )
         l_q_raw = q_per_ep.mean()
-        # TD3+BC scale normalization keeps Q gradient magnitude O(1) across plants and prevents blowup
-        q_scale = l_q_raw.detach().abs().clamp_min(1.0)
+        # Bounded TD3+BC scale normalization keeps Q gradient O(1) without shrinking as Q grows
+        q_scale = l_q_raw.detach().abs().clamp(1.0, 4.0)
         l_q_term = float(q_weight) * (l_q_raw / q_scale)
         for p in critic.parameters():
             p.requires_grad_(True)
 
-        if tr_coef > 0.0:
-            policy_ema.eval()
-            with torch.no_grad(), torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp and device.type == "cuda"):
-                if s_start > 0:
-                    _, _, _, _, e_h0, e_p0 = policy_ema.forward_seq(
-                        cv_obs[:, :s_start], mv_obs[:, :s_start], pair[:, :s_start], cm_full[:, :s_start], mm_full[:, :s_start]
-                    )
-                else:
-                    e_h0, e_p0 = None, None
-                mu_ema_w, _, _, _, _, _ = policy_ema.forward_seq(
-                    cv_obs[:, s_start:t1],
-                    mv_obs[:, s_start:t1],
-                    pair[:, s_start:t1],
-                    cm_full[:, s_start:t1],
-                    mm_full[:, s_start:t1],
-                    gru_h0=e_h0,
-                    pair_state0=e_p0,
-                    t_offset=s_start,
+    if tr_coef > 0.0:
+        policy_ema.eval()
+        with torch.no_grad(), torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp and device.type == "cuda"):
+            if s_start > 0:
+                _, _, _, _, e_h0, e_p0 = policy_ema.forward_seq(
+                    cv_obs[:, :s_start], mv_obs[:, :s_start], pair[:, :s_start], cm_full[:, :s_start], mm_full[:, :s_start]
                 )
-            a_ema = torch.tanh(mu_ema_w[:, ctx:].float()) * mm
-            l_tr = ((a_det - a_ema).square() * mm).sum() / mm.sum().clamp_min(1.0)
+            else:
+                e_h0, e_p0 = None, None
+            mu_ema_w, _, _, _, _, _ = policy_ema.forward_seq(
+                cv_obs[:, s_start:t1],
+                mv_obs[:, s_start:t1],
+                pair[:, s_start:t1],
+                cm_full[:, s_start:t1],
+                mm_full[:, s_start:t1],
+                gru_h0=e_h0,
+                pair_state0=e_p0,
+                t_offset=s_start,
+            )
+        a_ema = torch.tanh(mu_ema_w[:, ctx:].float()) * mm
+        l_tr = ((a_det - a_ema).square() * mm).sum() / mm.sum().clamp_min(1.0)
 
     # 3. Advantage-Gated Online DAgger (all told steps + post-ID blind steps `t >= blind_dag_start`)
     l_bc = torch.zeros((), device=device)
@@ -1003,14 +1019,17 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--stock-p", type=float, default=0.45)
     ap.add_argument("--iz-p", type=float, default=0.55)
     ap.add_argument("--steps", type=int, default=360)
+    ap.add_argument("--long-steps", type=int, default=720)
+    ap.add_argument("--long-rollout-prob", type=float, default=0.30)
     ap.add_argument("--chunk-len", type=int, default=128)
     ap.add_argument("--gamma", type=float, default=0.99)
     ap.add_argument("--lam", type=float, default=0.80)
+    ap.add_argument("--beta-pess", type=float, default=0.15)
     ap.add_argument("--tau", type=float, default=0.01)
-    ap.add_argument("--tau-ema", type=float, default=0.01)
+    ap.add_argument("--tau-ema", type=float, default=0.02)
     ap.add_argument("--k-cf", type=int, default=12)
     ap.add_argument("--n-cf-steps", type=int, default=8)
-    ap.add_argument("--m-pert", type=int, default=4)
+    ap.add_argument("--m-pert", type=int, default=1)
     ap.add_argument("--cf-weight", type=float, default=2.0)
     ap.add_argument("--sysid-coef", type=float, default=0.6)
     ap.add_argument("--bc-coef", type=float, default=1.0)
@@ -1029,10 +1048,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--replay-cap", type=int, default=16)
     ap.add_argument("--lr-pi", type=float, default=3e-4)
     ap.add_argument("--lr-q", type=float, default=5e-4)
+    ap.add_argument("--lr-min-frac", type=float, default=0.15)
+    ap.add_argument("--lr-decay-iters", type=int, default=2000)
     ap.add_argument("--hours", type=float, default=2.5)
     ap.add_argument("--max-iters", type=int, default=10000)
     ap.add_argument("--eval-every", type=int, default=25)
     ap.add_argument("--eval-full", action="store_true", default=False)
+    ap.add_argument("--eval-ema", action="store_true", default=False)
     ap.add_argument("--quiet-hours", type=str, default="", help="Optional CST quiet window e.g. '00:00-10:30' for guomao")
     ap.add_argument("--seed", type=int, default=20261203)
     ap.add_argument("--amp", action="store_true", default=True)
@@ -1064,6 +1086,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     start_iter = 0
     best_main = -1e9
     total_env_steps = 0
+    q_ev_ema = 0.0
+    cf_sgn_ema = 0.5
+    q_grad_active = False
+    q_active_iter = 0
     if args.resume:
         ck = torch.load(args.resume, map_location=device, weights_only=False)
         policy.load_state_dict(ck["policy"])
@@ -1085,9 +1111,17 @@ def main(argv: Optional[list[str]] = None) -> int:
             opt_q.load_state_dict(ck["opt_q"])
         meta_r = ck.get("meta") or {}
         start_iter = int(meta_r.get("iter", 0))
-        best_main = float(meta_r.get("main_mean", best_main))
+        best_main = float(meta_r.get("best_main", meta_r.get("main_mean", best_main)))
         total_env_steps = int(meta_r.get("env_steps", 0))
-        print(f"[DenseAPC v2] Resumed from {args.resume} at iter={start_iter} best_main={best_main:+.2f}", flush=True)
+        q_ev_ema = float(meta_r.get("q_ev_ema", q_ev_ema))
+        cf_sgn_ema = float(meta_r.get("cf_sgn_ema", cf_sgn_ema))
+        q_grad_active = bool(meta_r.get("q_grad_active", q_grad_active))
+        q_active_iter = int(meta_r.get("q_active_iter", q_active_iter))
+        print(
+            f"[DenseAPC v2.1] Resumed from {args.resume} at iter={start_iter} "
+            f"best_main={best_main:+.2f} q_active={q_grad_active}",
+            flush=True,
+        )
 
     n_pol = sum(p.numel() for p in policy.parameters())
     n_q = sum(p.numel() for p in critic.parameters())
@@ -1130,10 +1164,6 @@ def main(argv: Optional[list[str]] = None) -> int:
     eval_f = (out_dir / "eval_history.jsonl").open("a", encoding="utf-8")
 
     t_start = time.time()
-    q_ev_ema = 0.0
-    cf_sgn_ema = 0.5
-    q_grad_active = False
-    q_active_iter = 0
     eval_suites = FULL_8TRACK_SUITES_720 if args.eval_full else DEFAULT_CANARY_SUITES_720
 
     try:
@@ -1142,8 +1172,15 @@ def main(argv: Optional[list[str]] = None) -> int:
 
             elapsed_h = (time.time() - t_start) / 3600.0
             if elapsed_h >= args.hours:
-                print(f"[DenseAPC v2] Reached time budget {args.hours}h at iter {it-1}, stopping cleanly.", flush=True)
+                print(f"[DenseAPC v2.1] Reached time budget {args.hours}h at iter {it-1}, stopping cleanly.", flush=True)
                 break
+
+            lr_pi_cur = _cosine_lr(args.lr_pi, it, args.warmup_iters, args.lr_decay_iters, args.lr_min_frac)
+            lr_q_cur = _cosine_lr(args.lr_q, it, args.warmup_iters, args.lr_decay_iters, max(0.25, args.lr_min_frac))
+            for pg in opt_pi.param_groups:
+                pg["lr"] = lr_pi_cur
+            for pg in opt_q.param_groups:
+                pg["lr"] = lr_q_cur
 
             ready = prefetch.get()
             in_warmup = it <= args.warmup_iters
@@ -1169,11 +1206,20 @@ def main(argv: Optional[list[str]] = None) -> int:
                 prog = min(1.0, float(it - args.warmup_iters) / 160.0)
                 bc_cur = float(args.bc_floor) + (float(args.bc_coef) - float(args.bc_floor)) * (1.0 - prog)
 
+            use_long = (
+                not in_warmup
+                and mode == "policy"
+                and args.long_rollout_prob > 0.0
+                and args.long_steps > args.steps
+                and float(torch.rand(1, generator=rng).item()) < args.long_rollout_prob
+            )
+            roll_steps = int(args.long_steps) if use_long else int(args.steps)
+
             t_r0 = time.time()
             ep = collect_blackbox_rollout(
                 ready,
                 policy,
-                steps=args.steps,
+                steps=roll_steps,
                 device=device,
                 amp=args.amp,
                 mode=mode,
@@ -1209,6 +1255,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     gamma=args.gamma,
                     lam=args.lam,
                     is_fresh_onpolicy=is_newest,
+                    beta_pess=args.beta_pess,
                     device=device,
                 )
                 for _ in range(q_per_ep):
@@ -1226,6 +1273,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                         gamma=args.gamma,
                         cf_weight=args.cf_weight,
                         batch_states=1024,
+                        beta_pess=args.beta_pess,
                         device=device,
                     )
                     soft_update(critic, critic_targ, args.tau)
@@ -1276,13 +1324,15 @@ def main(argv: Optional[list[str]] = None) -> int:
                     blind_dag_start=args.blind_dag_start,
                     blind_dag_mult=args.blind_dag_mult,
                     q_weight=q_w_cur,
-                    tr_coef=args.tr_coef if q_grad_active else 0.0,
+                    tr_coef=args.tr_coef if (q_grad_active or ep_p["mode"] == "prbs") else 0.0,
                     amp=args.amp,
                     device=device,
                 )
                 pi_stats_all.append(pst)
 
             soft_update(policy, policy_ema, args.tau_ema)
+            if it == args.warmup_iters:
+                policy_ema.load_state_dict(policy.state_dict())
             dt_upd = time.time() - t_u0
 
             def _avg(lst: list[dict[str, float]], key: str) -> float:
@@ -1335,17 +1385,29 @@ def main(argv: Optional[list[str]] = None) -> int:
             if it % args.eval_every == 0 or it == args.warmup_iters:
                 _maybe_sleep_quiet_hours(args.quiet_hours)
                 t_e0 = time.time()
+                use_ema_eval = bool(args.eval_ema and it > args.warmup_iters)
+                eval_pol = policy_ema if use_ema_eval else policy
                 ev = evaluate_aiogym_bench(
-                    policy, Path(args.refs_dir), device, suites=eval_suites, steps=720, cached_batches=eval_cache
+                    eval_pol, Path(args.refs_dir), device, suites=eval_suites, steps=720, cached_batches=eval_cache
                 )
                 dt_ev = time.time() - t_e0
                 main_scores = [v["score"] for k, v in ev.items() if k != "unpaired-12x5"]
                 main_mean = float(np.mean(main_scores)) if main_scores else -1e9
+                is_new_best = main_mean > best_main
+                if is_new_best:
+                    best_main = main_mean
                 ev_row = {
                     "iter": it,
                     "elapsed_min": row["elapsed_min"],
                     "env_steps": total_env_steps,
                     "main_mean": round(main_mean, 2),
+                    "best_main": round(best_main, 2),
+                    "eval_source": "policy_ema" if use_ema_eval else "policy",
+                    "lr_pi": round(lr_pi_cur, 7),
+                    "q_ev_ema": round(q_ev_ema, 4),
+                    "cf_sgn_ema": round(cf_sgn_ema, 4),
+                    "q_grad_active": bool(q_grad_active),
+                    "q_active_iter": int(q_active_iter),
                     "suites": ev,
                 }
                 eval_f.write(json.dumps(ev_row) + "\n")
@@ -1355,8 +1417,9 @@ def main(argv: Optional[list[str]] = None) -> int:
                 if "synth-12x5" in ev and "q0" in ev["synth-12x5"]:
                     s0 = ev["synth-12x5"]
                     keff_str = f" | Keff=[{s0['q0']},{s0['q1']},{s0['q2']},{s0['q3']}]"
+                src_tag = " EMA" if use_ema_eval else ""
                 print(
-                    f"*** [AIOGym Bench it={it} | {row['elapsed_min']:.1f}m | {dt_ev:.1f}s] "
+                    f"*** [AIOGym Bench it={it}{src_tag} | {row['elapsed_min']:.1f}m | {dt_ev:.1f}s] "
                     f"main={main_mean:+.2f} | {summary}{keff_str}",
                     flush=True,
                 )
@@ -1371,11 +1434,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                     opt_q=opt_q,
                     meta=ev_row,
                 )
-                if main_mean > best_main:
-                    best_main = main_mean
+                if is_new_best:
                     save_dense_ckpt(
                         str(out_dir / "best.pt"),
-                        policy,
+                        eval_pol,
                         sysid,
                         critic,
                         policy_ema=policy_ema,
@@ -1384,7 +1446,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                         opt_q=opt_q,
                         meta=ev_row,
                     )
-                    print(f"    -> NEW BEST checkpoint saved (main={best_main:+.2f})", flush=True)
+                    print(f"    -> NEW BEST checkpoint saved (main={best_main:+.2f}, src={ev_row['eval_source']})", flush=True)
     finally:
         prefetch.stop()
         metrics_f.close()
