@@ -1,8 +1,8 @@
 {
- "as_of": "2026-12-06T17:55:00+08:00",
+ "as_of": "2026-12-06T21:00:00+08:00",
  "status": {
-  "pill": "DenseAPC v2.1 dual-GPU on PR #110 · 8.5M blind +5.9, Q-RL live",
-  "pill_zh": "DenseAPC v2.1 双卡升级 PR #110 · 8.5M 盲控 +5.9、Q-RL 激活"
+  "pill": "DenseAPC v2.1 25M mech-ind +80.1 (Q-RL @ it172) · 8.5M rebounding",
+  "pill_zh": "DenseAPC v2.1 25M 工业机理 +80.1（it172 激活 Q-RL）· 8.5M 连续反弹"
  },
  "insights": {
   "finding_title": "Matches Static-model MPC on 6 industrial plants (89.7 vs. 90.3) and leads strongly under drift.",
@@ -21,6 +21,12 @@
   "next": "保持上线端单一纯神经网络不变，引入纯神经多滞后配对记忆（1–128 步）、覆盖 18 族漂移训练机理与盲控蒸馏的在线 DAgger，以及校准悲观逐 CV Critic 与 EMA 信任域。"
  },
  "timeline": [
+  {
+   "date": "2026-12-06 21:00",
+   "tone": "good",
+   "text": "DenseAPC v2.1 25M multi-size (RTX 5090, PR #110) sailed through 3 straight full 8-track evals with zero WDDM crashes: iter 150 (612k steps) jumped +24.0 pts on 7 tracks to +22.73 (synth-12x5 +54.7 [med +77], shift +56.9, synth-24x10 med +22, mech-industrial +62.1), iter 172 unlocked the strict Critic gate (q_ev=0.96, cf=0.78, q steady 3.6–4.5), and iter 200 drove mech-industrial to +80.1 (100% safe, beating v2.0 24h EMA's +75.5 in 2.5h). Meanwhile RTX 4090 8.5M rebounded 4 straight evals post-PR #110 (+28.58 → +30.80 at iter 1400; blind +2.2 [med +12], logK MAE 0.70).",
+   "text_zh": "DenseAPC v2.1 25M 全规模（RTX 5090，PR #110）连续三次零蓝屏通关全 8 赛道评测：第 150 轮（61.2 万步）7 赛道总分单轮大涨 +24.0 至 +22.73（标准 12×5 +54.7 [m+77]、漂移 +56.9、24×10 中位翻正 +22、工业机理 +62.1），第 172 轮提前冲破严格 Critic 门控（q_ev=0.96、cf=0.78，q 稳在 3.6–4.5），第 200 轮工业机理飙至 +80.1（零跳停，2.5h 反超 v2.0 24h EMA 的 +75.5）。同步 RTX 4090 8.5M 在 PR #110 后连涨 4 轮（+28.58 → +30.80 @ it1400；盲控 +2.2 [m+12]，增益误差 0.70）。"
+  },
   {
    "date": "2026-12-06 17:55",
    "tone": "good",
@@ -895,13 +901,13 @@
  "runs": [],
  "sim_rl": {
   "state": "training",
-  "pill": "v2.1 dual-GPU on PR #110 · 4090 @ it1200 + 5090 25M live",
-  "pill_zh": "v2.1 双卡升级 PR #110 · 4090 @ it1200 + 5090 25M 运行中",
+  "pill": "v2.1 5090 25M @ it230 (mech-ind +80.1, Q-RL live) · 4090 @ it1410",
+  "pill_zh": "v2.1 5090 25M 工业机理 +80.1（Q-RL 激活）· 4090 达 it1410",
   "title": "DenseAPC v2.1 black-box RL",
   "title_zh": "DenseAPC v2.1 黑盒强化学习",
-  "text": "Both RTX 4090 (baolong, 8.5M gate, resumed at iter 1200 with Q-RL active, peak 4-track +37.93, peak blind +5.9 [med +15]) and RTX 5090 (guomao, 25M multi-size, resumed at iter 50, quiet 00:00–10:30 CST) are live on PR #110 (micro-batched eval + matched actor soft-pessimism + balanced Q/BC 0.15/0.30).",
-  "text_zh": "baolong（RTX 4090，8.5M 门禁，第 1200 轮 Q-RL 激活态续训，峰值 +37.93 / 盲控 +5.9）与 guomao（RTX 5090，25M 全规模，第 50 轮续训，00:00–10:30 自动静音）均已升级 PR #110（微批次防蓝屏评测 + 匹配软悲观 Actor + 0.15/0.30 Q/BC 平衡）全速运行。",
-  "expected_replay": "2026-12-06T21:00:00+08:00"
+  "text": "RTX 5090 (guomao, 25M multi-size, quiet 00:00–10:30 CST) passed iter 230 (1.01M steps) with Q-RL active since iter 172 (q 3.6–4.5, 7-track peak +22.73 @ it150, mech-industrial +80.1 @ it200, zero crashes). RTX 4090 (baolong, 8.5M gate) passed iter 1410 (8.32M steps) rebounding 4 straight evals post-PR #110 (+28.58 → +30.80).",
+  "text_zh": "guomao（RTX 5090，25M 全规模，00:00–10:30 自动静音）已至第 230 轮（101 万步），第 172 轮激活 Q-RL 后 q 稳在 3.6–4.5，7 赛道峰值 +22.73、工业机理达 +80.1（零跳停、零蓝屏）。baolong（RTX 4090，8.5M 门禁）已至第 1410 轮（832 万步），PR #110 后连续 4 轮反弹至 +30.80。",
+  "expected_replay": "2026-12-07T00:15:00+08:00"
  },
  "tables": [
   {
