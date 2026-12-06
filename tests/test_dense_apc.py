@@ -337,3 +337,17 @@ def test_v21_cuda_cache_guard_and_adaptive_chunking(monkeypatch):
 
     assert _maybe_trim_cuda_cache(torch.device("cuda"), force=True) is True
     assert calls == ["trim", "trim"]
+
+
+def test_controller_microbatch_parity_and_actor_soft_pess():
+    torch.manual_seed(11)
+    dev = torch.device("cpu")
+    net = DenseAPCNet(d=48, n_layers=2, n_heads=4, d_pair=12, window=16, lags=(1, 2, 4)).to(dev)
+    net.eval()
+    b = hflash.build(6, seed=10_000_333, dims="12x5", family="standard_v2", device="cpu")
+    ctl_full = DenseAPCController(net, device=dev, amp=False, max_batch=None)
+    ctl_chunk = DenseAPCController(net, device=dev, amp=False, max_batch=2)
+    res_full = PublicRunner(unpaired=False).run([b], ctl_full, steps=16)
+    res_chunk = PublicRunner(unpaired=False).run([b], ctl_chunk, steps=16)
+    assert torch.allclose(res_full.unit_losses, res_chunk.unit_losses, atol=1e-4, rtol=1e-4)
+    assert _contains_forbidden_ref(ctl_chunk) is None
