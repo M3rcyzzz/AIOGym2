@@ -1,8 +1,8 @@
 {
- "as_of": "2026-12-06T21:00:00+08:00",
+ "as_of": "2026-12-07T00:15:00+08:00",
  "status": {
-  "pill": "DenseAPC v2.1 25M mech-ind +80.1 (Q-RL @ it172) · 8.5M rebounding",
-  "pill_zh": "DenseAPC v2.1 25M 工业机理 +80.1（it172 激活 Q-RL）· 8.5M 连续反弹"
+  "pill": "DenseAPC v2.1 25M mech-ind +91.4 (beats Static-model MPC) · 8.5M blind +11.7",
+  "pill_zh": "DenseAPC v2.1 25M 工业机理 +91.4 反超静态模型MPC · 8.5M 盲控 +11.7"
  },
  "insights": {
   "finding_title": "Matches Static-model MPC on 6 industrial plants (89.7 vs. 90.3) and leads strongly under drift.",
@@ -21,6 +21,12 @@
   "next": "保持上线端单一纯神经网络不变，引入纯神经多滞后配对记忆（1–128 步）、覆盖 18 族漂移训练机理与盲控蒸馏的在线 DAgger，以及校准悲观逐 CV Critic 与 EMA 信任域。"
  },
  "timeline": [
+  {
+   "date": "2026-12-07 00:15",
+   "tone": "good",
+   "text": "DenseAPC v2.1 25M multi-size (RTX 5090, PR #110) finished iter 400 (1.75M steps, 7 straight zero-crash full 8-track evals) with a new best 7-track mean (+23.97) before entering scheduled 00:00–10:30 CST quiet sleep: mech-industrial climbed 8 straight evals to +91.4 (med +91, 100% safe), beating both Static-model MPC (+90.3) and 131M 15B r50 (+89.7) with 5× fewer parameters; mech-heldout flipped positive (+4.5, med +63, 79% safe) and fault-12x5 reached +18.4 (med +40 @ it400). On RTX 4090 (24×7), 8.5M gate hit double records at iter 1550–1600: blind unpaired-12x5 doubled to +11.7 / +11.0 (med +11, 100% safe, +23 pts ahead of 15B r50), fault-12x5 surged to +22.1 (med +55), main hit +33.91 (@ it1500), and Critic cf reached 0.83 (ev=0.99).",
+   "text_zh": "DenseAPC v2.1 25M 全规模（RTX 5090，PR #110）完成第 400 轮（175 万步、连续 7 次零蓝屏通关全 8 赛道评测）并刷新 7 赛道总分新高（+23.97），随后准点进入 00:00–10:30 CST 静音休眠：6 族工业机理 8 连涨飙至 +91.4（中位 +91、零跳停），以 1/5 参数量反超静态模型MPC（+90.3）与 131M 15B r50（+89.7）；14 族留出机理翻正至 +4.5（中位 +63、安全率 79%），故障赛道达 +18.4（第 400 轮中位 +40）。同步 RTX 4090 8.5M 门禁（24×7）在第 1550–1600 轮创双项新高：盲控翻倍并连稳 +11.7 / +11.0（中位 +11、零跳停，领先 15B r50 逾 23 分），故障飙至 +22.1（中位 +55），主分反弹至 +33.91（@ it1500），Critic 反事实符号精度突破 0.83（ev=0.99）。"
+  },
   {
    "date": "2026-12-06 21:00",
    "tone": "good",
@@ -901,13 +907,13 @@
  "runs": [],
  "sim_rl": {
   "state": "training",
-  "pill": "v2.1 5090 25M @ it230 (mech-ind +80.1, Q-RL live) · 4090 @ it1410",
-  "pill_zh": "v2.1 5090 25M 工业机理 +80.1（Q-RL 激活）· 4090 达 it1410",
+  "pill": "v2.1 5090 25M quiet sleep @ it400 (+91.4 mech-ind) · 4090 live @ it1625",
+  "pill_zh": "v2.1 5090 25M 静音休眠 @ it400（工业机理 +91.4）· 4090 运行至 it1625",
   "title": "DenseAPC v2.1 black-box RL",
   "title_zh": "DenseAPC v2.1 黑盒强化学习",
-  "text": "RTX 5090 (guomao, 25M multi-size, quiet 00:00–10:30 CST) passed iter 230 (1.01M steps) with Q-RL active since iter 172 (q 3.6–4.5, 7-track peak +22.73 @ it150, mech-industrial +80.1 @ it200, zero crashes). RTX 4090 (baolong, 8.5M gate) passed iter 1410 (8.32M steps) rebounding 4 straight evals post-PR #110 (+28.58 → +30.80).",
-  "text_zh": "guomao（RTX 5090，25M 全规模，00:00–10:30 自动静音）已至第 230 轮（101 万步），第 172 轮激活 Q-RL 后 q 稳在 3.6–4.5，7 赛道峰值 +22.73、工业机理达 +80.1（零跳停、零蓝屏）。baolong（RTX 4090，8.5M 门禁）已至第 1410 轮（832 万步），PR #110 后连续 4 轮反弹至 +30.80。",
-  "expected_replay": "2026-12-07T00:15:00+08:00"
+  "text": "RTX 5090 (guomao, 25M multi-size) saved iter 400 NEW BEST (+23.97 7-track, mech-industrial +91.4 [med +91], mech-heldout +4.5 [med +63]) and entered scheduled 00:00–10:30 CST quiet sleep (0% GPU, 21W, auto-resumes 10:30 CST). RTX 4090 (baolong, 8.5M gate, 24×7) is live past iter 1625 (9.63M steps; blind unpaired +11.7/+11.0, fault +22.1, cf up to 0.83).",
+  "text_zh": "guomao（RTX 5090，25M 全规模）在存盘第 400 轮新高（7 赛道 +23.97、工业机理 +91.4 [中位 +91]、留出机理翻正 +4.5 [中位 +63]）后已准点进入 00:00–10:30 CST 静音休眠（0% GPU、21W，10:30 自动续训）。baolong（RTX 4090，8.5M 门禁，24×7）持续运行过第 1625 轮（963 万步；盲控连稳 +11.7/+11.0、故障 +22.1，Critic 精度达 0.83）。",
+  "expected_replay": "2026-12-07T08:30:00+08:00"
  },
  "tables": [
   {
