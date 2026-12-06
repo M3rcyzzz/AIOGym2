@@ -1,8 +1,8 @@
 {
- "as_of": "2026-12-06T05:00:00+08:00",
+ "as_of": "2026-12-06T08:00:00+08:00",
  "status": {
-  "pill": "DenseAPC v2.1 8.5M @ it350 (+37.7, 3.4× faster) · 5090 quiet",
-  "pill_zh": "DenseAPC v2.1 8.5M 达 +37.7（提速 3.4×）· 5090 静音中"
+  "pill": "DenseAPC v2.1 8.5M @ it550 (fault +25.3, blind −14.4) · 5090 wakes 10:30",
+  "pill_zh": "DenseAPC v2.1 8.5M 故障 +25.3 / 盲控 −14.4 · 5090 10:30 续跑"
  },
  "insights": {
   "finding_title": "Matches Static-model MPC on 6 industrial plants (89.7 vs. 90.3) and leads strongly under drift.",
@@ -21,6 +21,12 @@
   "next": "保持上线端单一纯神经网络不变，引入纯神经多滞后配对记忆（1–128 步）、覆盖 18 族漂移训练机理与盲控蒸馏的在线 DAgger，以及校准悲观逐 CV Critic 与 EMA 信任域。"
  },
  "timeline": [
+  {
+   "date": "2026-12-06 08:00",
+   "tone": "good",
+   "text": "DenseAPC v2.1 8.5M gate (RTX 4090, --eval-ema) reached iter 575 (3.32M steps) with PR #107 VRAM trim holding steady at 11.1 GiB and 8–11s/update: iter 500–550 set new v2.1 highs on fault-12x5 (+25.3 [med +59], beating 131M 15B r50's 25.2 3× earlier than v2.0), shift-12x5 (+61.9 [med +82]), blind unpaired-12x5 (−14.4 [med −8], +16 pts in 100 iters), and mech-heldout median (+71). With Critic EV at 0.99 while 1-step counterfactual sign accuracy plateaued near 0.71, iter 600 will resume with --m-pert 2 --cf-weight 4.0 to break the pre-gate bootstrap deadlock before RTX 5090 wakes at 10:30 CST.",
+   "text_zh": "DenseAPC v2.1 8.5M 门禁（RTX 4090，--eval-ema）推进至第 575 轮（332 万步），PR #107 显存保护连续 225 轮稳控 11.1 GiB / 8–11s 更新：第 500–550 轮刷新多项 v2.1 新高——并发故障 fault-12x5 达 +25.3（中位 +59，较 v2.0 提前 3 倍反超 131M 15B r50 的 25.2）、漂移 +61.9（中位 +82）、盲控 100 轮飙升 +16 分至 −14.4（中位 −8）、留出机理中位达 +71。鉴于 Critic 解释方差已达 0.99 而单步反事实准确率停在 ~0.71，拟于第 600 轮热切 --m-pert 2 --cf-weight 4.0 破除门控前自举瓶颈，验证后于 10:30 同步应用至 RTX 5090。"
+  },
   {
    "date": "2026-12-06 05:00",
    "tone": "good",
@@ -883,13 +889,13 @@
  "runs": [],
  "sim_rl": {
   "state": "training",
-  "pill": "v2.1 4090 @ it350 (+37.74) · 5090 quiet till 10:30",
-  "pill_zh": "v2.1 4090 达 +37.74 · 5090 静音休眠至 10:30",
+  "pill": "v2.1 4090 @ it575 (best +37.74, fault +25.3) · 5090 wakes 10:30",
+  "pill_zh": "v2.1 4090 推进至 it575（故障 +25.3）· 5090 10:30 续跑",
   "title": "DenseAPC v2.1 black-box RL",
   "title_zh": "DenseAPC v2.1 黑盒强化学习",
-  "text": "RTX 4090 (baolong, 8.5M gate, 24×7) hit +37.74 on 4 tracks at iter 350 (5.7h / 1.98M steps, mech-heldout +18.3, fault +19.8) and hot-resumed on PR #107's CUDA cache guard at full 6–10s update speed. RTX 5090 (guomao, 25M multi-size) remains cleanly sleeping through 00:00–10:30 CST quiet hours.",
-  "text_zh": "baolong（RTX 4090，8.5M 门禁，全天候）仅 5.7h 第 350 轮即达 4 主赛道 +37.74（留出机理 +18.3、故障 +19.8），现已零损热衔接 PR #107 显存保护并恢复 6–10s 全速训练。guomao（RTX 5090，25M 全规模）持续静音休眠，10:30 CST 自动续跑。",
-  "expected_replay": "2026-12-06T08:00:00+08:00"
+  "text": "RTX 4090 (baolong, 8.5M gate) reached iter 575 (3.32M steps; best 4-track +37.74, fault +25.3, shift +61.9, blind −14.4, mech-heldout med +71) and will hot-tune Critic CF signal (--m-pert 2 --cf-weight 4.0) at iter 600 to unlock TD3+BC RL. RTX 5090 (guomao, 25M multi-size) auto-resumes from quiet sleep at 10:30 CST.",
+  "text_zh": "baolong（RTX 4090，8.5M 门禁）已至第 575 轮（332 万步；4 主赛道峰值 +37.74，故障 +25.3、漂移 +61.9、盲控 −14.4、留出机理中位 +71），拟于第 600 轮微调 Critic 反事实信号（--m-pert 2 --cf-weight 4.0）解锁 TD3+BC 强化学习。guomao（RTX 5090，25M 全规模）将于 10:30 CST 自动唤醒续训。",
+  "expected_replay": "2026-12-06T11:30:00+08:00"
  },
  "tables": [
   {
