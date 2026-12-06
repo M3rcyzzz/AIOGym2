@@ -987,16 +987,30 @@ class DenseAPCNet(nn.Module):
 class DenseAPCController:
     """Zero-leakage public controller wrapper for `DenseAPCNet` (runs on `PublicRunner` / AIOGym Bench)."""
 
-    def __init__(self, net: DenseAPCNet, device: Optional[torch.device] = None, amp: bool = True) -> None:
+    def __init__(
+        self,
+        net: DenseAPCNet,
+        device: Optional[torch.device] = None,
+        amp: bool = True,
+        *,
+        max_batch: Optional[int] = None,
+        sync_every: int = 16,
+    ) -> None:
         self.net = net
         self.device = device if device is not None else next(net.parameters()).device
         self.amp = bool(amp) and self.device.type == "cuda"
+        self.max_batch = max_batch
+        self.sync_every = max(0, int(sync_every))
         self._state: Optional[PolicyState] = None
+        self._states: list[Optional[PolicyState]] = []
         self._prev_act: Optional[torch.Tensor] = None
+        self._step_cnt: int = 0
 
     def reset(self, spec: PublicSpec) -> None:  # noqa: ARG002
         self._state = None
+        self._states = []
         self._prev_act = None
+        self._step_cnt = 0
 
     @torch.no_grad()
     def act(self, obs: Obs) -> torch.Tensor:
@@ -1015,8 +1029,34 @@ class DenseAPCController:
                 mm[None],
                 s_sign[None],
             )
+        B, ncv = int(cv_f.shape[0]), int(cv_f.shape[1])
+        if self.max_batch is not None:
+            eff_max_b = max(1, int(self.max_batch))
+        elif self.device.type == "cuda":
+            eff_max_b = 4 if ncv >= 40 else (8 if ncv >= 20 else 16)
+        else:
+            eff_max_b = B
+
         with torch.amp.autocast(device_type=self.device.type, dtype=torch.bfloat16, enabled=self.amp):
-            mu, _, _, _, self._state = self.net.forward_step(cv_f, mv_f, pair, cm, mm, self._state)
+            if B <= eff_max_b:
+                mu, _, _, _, self._state = self.net.forward_step(cv_f, mv_f, pair, cm, mm, self._state)
+            else:
+                n_chunks = (B + eff_max_b - 1) // eff_max_b
+                if len(self._states) != n_chunks:
+                    self._states = [None] * n_chunks
+                mus = []
+                for ci in range(n_chunks):
+                    b0 = ci * eff_max_b
+                    b1 = min(b0 + eff_max_b, B)
+                    mu_c, _, _, _, st_c = self.net.forward_step(
+                        cv_f[b0:b1], mv_f[b0:b1], pair[b0:b1], cm[b0:b1], mm[b0:b1], self._states[ci]
+                    )
+                    self._states[ci] = st_c
+                    mus.append(mu_c)
+                mu = torch.cat(mus, dim=0)
+        self._step_cnt += 1
+        if self.device.type == "cuda" and self.sync_every > 0 and (self._step_cnt % self.sync_every == 0):
+            torch.cuda.synchronize(self.device)
         a_can = torch.tanh(mu.float()) * mm
         a_pub = a_can * s_sign
         self._prev_act = a_pub[0] if unbatched else a_pub

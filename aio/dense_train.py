@@ -778,6 +778,7 @@ def train_actor_and_sysid_step(
     blind_dag_mult: float,
     q_weight: float,
     tr_coef: float,
+    beta_pess: float = 0.15,
     amp: bool,
     device: torch.device,
 ) -> dict[str, float]:
@@ -848,15 +849,16 @@ def train_actor_and_sysid_step(
         a_s = a_det[ib_l.to(device), it_l.to(device)]
 
         q1c, q2c, q1m, q2m = critic(priv_s, b_cv_s, b_mv_s, a_s)
-        q_cv_pess = torch.maximum(q1c, q2c)
-        q_mv_pess = torch.maximum(q1m, q2m)
+        # Match Critic's calibrated soft-pessimism so actor isn't over-penalized into timid valve freezing
+        q_cv_pess = _pess_target(q1c, q2c, beta_pess)
+        q_mv_pess = _pess_target(q1m, q2m, beta_pess)
         prc_m = (priv_s["p_cv"][..., 15] + priv_s["p_cv"][..., 16]).clamp(0.0, 1.0) * priv_s["cv_mask"]
         q_per_ep = (q_cv_pess * prc_m).sum(dim=-1) / prc_m.sum(dim=-1).clamp_min(1.0) + 0.1 * (
             (q_mv_pess * priv_s["mv_mask"]).sum(dim=-1) / priv_s["mv_mask"].sum(dim=-1).clamp_min(1.0)
         )
         l_q_raw = q_per_ep.mean()
-        # Bounded TD3+BC scale normalization keeps Q gradient O(1) without shrinking as Q grows
-        q_scale = l_q_raw.detach().abs().clamp(1.0, 4.0)
+        # Exact TD3+BC scale normalization (soft-pessimistic Critic keeps Q bounded without clamp distortion)
+        q_scale = l_q_raw.detach().abs().clamp_min(1.0)
         l_q_term = float(q_weight) * (l_q_raw / q_scale)
         for p in critic.parameters():
             p.requires_grad_(True)
@@ -958,6 +960,7 @@ def evaluate_aiogym_bench(
 ) -> dict[str, dict[str, float]]:
     """Run exact frozen audited AIOGym Bench 0-100 evaluation on GPU (0 = Hold, 100 = causal oracle MPC)."""
     policy.eval()
+    _maybe_trim_cuda_cache(device, force=True)
     results: dict[str, dict[str, float]] = {}
     for name, n_units, ref_file in suites:
         rpath = refs_dir / ref_file
@@ -1053,14 +1056,14 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--tau-ema", type=float, default=0.02)
     ap.add_argument("--k-cf", type=int, default=12)
     ap.add_argument("--n-cf-steps", type=int, default=8)
-    ap.add_argument("--m-pert", type=int, default=1)
-    ap.add_argument("--cf-weight", type=float, default=2.0)
+    ap.add_argument("--m-pert", type=int, default=2)
+    ap.add_argument("--cf-weight", type=float, default=4.0)
     ap.add_argument("--sysid-coef", type=float, default=0.6)
     ap.add_argument("--bc-coef", type=float, default=1.0)
-    ap.add_argument("--bc-floor", type=float, default=0.20)
+    ap.add_argument("--bc-floor", type=float, default=0.30)
     ap.add_argument("--blind-dag-start", type=int, default=48)
     ap.add_argument("--blind-dag-mult", type=float, default=0.50)
-    ap.add_argument("--q-coef", type=float, default=0.25)
+    ap.add_argument("--q-coef", type=float, default=0.15)
     ap.add_argument("--tr-coef", type=float, default=0.50)
     ap.add_argument("--q-ev-gate", type=float, default=0.72)
     ap.add_argument("--cf-sgn-gate", type=float, default=0.78)
@@ -1350,6 +1353,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     blind_dag_mult=args.blind_dag_mult,
                     q_weight=q_w_cur,
                     tr_coef=args.tr_coef if (q_grad_active or ep_p["mode"] == "prbs") else 0.0,
+                    beta_pess=args.beta_pess,
                     amp=args.amp,
                     device=device,
                 )
