@@ -1,8 +1,8 @@
 {
- "as_of": "2026-12-06T08:00:00+08:00",
+ "as_of": "2026-12-06T17:55:00+08:00",
  "status": {
-  "pill": "DenseAPC v2.1 8.5M @ it550 (fault +25.3, blind −14.4) · 5090 wakes 10:30",
-  "pill_zh": "DenseAPC v2.1 8.5M 故障 +25.3 / 盲控 −14.4 · 5090 10:30 续跑"
+  "pill": "DenseAPC v2.1 dual-GPU on PR #110 · 8.5M blind +5.9, Q-RL live",
+  "pill_zh": "DenseAPC v2.1 双卡升级 PR #110 · 8.5M 盲控 +5.9、Q-RL 激活"
  },
  "insights": {
   "finding_title": "Matches Static-model MPC on 6 industrial plants (89.7 vs. 90.3) and leads strongly under drift.",
@@ -21,6 +21,12 @@
   "next": "保持上线端单一纯神经网络不变，引入纯神经多滞后配对记忆（1–128 步）、覆盖 18 族漂移训练机理与盲控蒸馏的在线 DAgger，以及校准悲观逐 CV Critic 与 EMA 信任域。"
  },
  "timeline": [
+  {
+   "date": "2026-12-06 17:55",
+   "tone": "good",
+   "text": "DenseAPC v2.1 8.5M gate (RTX 4090) broke positive on blind unpaired-12x5 (+5.9 [med +15, 100% safe] at iter 800, +17.5 ahead of 131M 15B r50) and unlocked its strict Critic gate at iter 811 (q_ev=0.98, cf=0.79) with q rock-steady at 4.8–5.3. Merged PR #110 to fix two issues caught in live patrol: (1) micro-batched CUDA evaluation + periodic sync eliminating RTX 5090 Windows WDDM 0x133 TDR crashes on 48×20 eval (verified bit-exact in 69s), and (2) matched actor soft-pessimism + balanced Q/BC weight (0.15 / 0.30) to stop post-RL valve freezing (rms 0.47→0.19); both RTX 4090 (from it1200) and RTX 5090 25M (from it50) are live.",
+   "text_zh": "DenseAPC v2.1 8.5M 门禁（RTX 4090）在第 800 轮盲控转正至 +5.9（中位 +15 / 零跳停，领先 131M 15B r50 达 +17.5 分），并于第 811 轮冲破严格 Critic 门控（q_ev=0.98、cf=0.79）且 q 值稳在 4.8–5.3。巡检定位并合入 PR #110 修复两项实测问题：（1）推理微批次与周期同步，根除 RTX 5090 在 48×20 评测触发的 WDDM 0x133 蓝屏（69s 实测逐位一致通过）；（2）Actor 改用匹配软悲观并平衡 Q/BC 权重（0.15 / 0.30），消除激活 Q-RL 后的阀位过度保守（rms 0.47→0.19）。双卡已同步热续训。"
+  },
   {
    "date": "2026-12-06 08:00",
    "tone": "good",
@@ -889,13 +895,13 @@
  "runs": [],
  "sim_rl": {
   "state": "training",
-  "pill": "v2.1 4090 @ it575 (best +37.74, fault +25.3) · 5090 wakes 10:30",
-  "pill_zh": "v2.1 4090 推进至 it575（故障 +25.3）· 5090 10:30 续跑",
+  "pill": "v2.1 dual-GPU on PR #110 · 4090 @ it1200 + 5090 25M live",
+  "pill_zh": "v2.1 双卡升级 PR #110 · 4090 @ it1200 + 5090 25M 运行中",
   "title": "DenseAPC v2.1 black-box RL",
   "title_zh": "DenseAPC v2.1 黑盒强化学习",
-  "text": "RTX 4090 (baolong, 8.5M gate) reached iter 575 (3.32M steps; best 4-track +37.74, fault +25.3, shift +61.9, blind −14.4, mech-heldout med +71) and will hot-tune Critic CF signal (--m-pert 2 --cf-weight 4.0) at iter 600 to unlock TD3+BC RL. RTX 5090 (guomao, 25M multi-size) auto-resumes from quiet sleep at 10:30 CST.",
-  "text_zh": "baolong（RTX 4090，8.5M 门禁）已至第 575 轮（332 万步；4 主赛道峰值 +37.74，故障 +25.3、漂移 +61.9、盲控 −14.4、留出机理中位 +71），拟于第 600 轮微调 Critic 反事实信号（--m-pert 2 --cf-weight 4.0）解锁 TD3+BC 强化学习。guomao（RTX 5090，25M 全规模）将于 10:30 CST 自动唤醒续训。",
-  "expected_replay": "2026-12-06T11:30:00+08:00"
+  "text": "Both RTX 4090 (baolong, 8.5M gate, resumed at iter 1200 with Q-RL active, peak 4-track +37.93, peak blind +5.9 [med +15]) and RTX 5090 (guomao, 25M multi-size, resumed at iter 50, quiet 00:00–10:30 CST) are live on PR #110 (micro-batched eval + matched actor soft-pessimism + balanced Q/BC 0.15/0.30).",
+  "text_zh": "baolong（RTX 4090，8.5M 门禁，第 1200 轮 Q-RL 激活态续训，峰值 +37.93 / 盲控 +5.9）与 guomao（RTX 5090，25M 全规模，第 50 轮续训，00:00–10:30 自动静音）均已升级 PR #110（微批次防蓝屏评测 + 匹配软悲观 Actor + 0.15/0.30 Q/BC 平衡）全速运行。",
+  "expected_replay": "2026-12-06T21:00:00+08:00"
  },
  "tables": [
   {
