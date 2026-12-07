@@ -1,8 +1,8 @@
 {
- "as_of": "2026-12-07T08:30:00+08:00",
+ "as_of": "2026-12-07T12:00:00+08:00",
  "status": {
-  "pill": "DenseAPC v2.1 25M mech-ind +91.4 (beats Static-model MPC) · 8.5M blind +16.8",
-  "pill_zh": "DenseAPC v2.1 25M 工业机理 +91.4 反超静态模型MPC · 8.5M 盲控 +16.8"
+  "pill": "DenseAPC v2.1 25M mech-ind +93.4 (+3.1 over Static-model MPC) · 8.5M blind +17.9 / mech-held +17.6",
+  "pill_zh": "DenseAPC v2.1 25M 工业机理 +93.4（超静态模型MPC +3.1）· 8.5M 盲控 +17.9 / 留出机理 +17.6"
  },
  "insights": {
   "finding_title": "Matches Static-model MPC on 6 industrial plants (89.7 vs. 90.3) and leads strongly under drift.",
@@ -21,6 +21,12 @@
   "next": "保持上线端单一纯神经网络不变，引入纯神经多滞后配对记忆（1–128 步）、覆盖 18 族漂移训练机理与盲控蒸馏的在线 DAgger，以及校准悲观逐 CV Critic 与 EMA 信任域。"
  },
  "timeline": [
+  {
+   "date": "2026-12-07 12:00",
+   "tone": "good",
+   "text": "RTX 5090 (DenseAPC v2.1 25M multi-size) auto-resumed at 10:30 CST and set a new best 7-track mean (+25.79, 8th straight zero-crash full 8-track eval) at iter 450 (2.01M steps): mech-industrial climbed 9 straight evals to +93.4 (med +93, 100% safe), now +3.1 pts ahead of Static-model MPC (+90.3) and +3.7 ahead of 131M 15B r50 (+89.7) with 5× fewer parameters; synth-24x10 median jumped +45 pts (−51→−6, mean −12.3), synth-48x20 median +17, shift-12x5 +54.3 (med +79), fault-12x5 med +49, and blind unpaired climbed to −26.0 (6th straight gain). On RTX 4090, the 8.5M light-Q ablation (q_coef=0.06, bc_floor=0.50) broke records across iter 2150–2350: blind unpaired-12x5 peaked at +17.9 (med +22–26, +29.5 ahead of 15B r50) and 14-plant mech-heldout climbed to +17.6 (med +82, 4 straight evals ≥+14.8 / med +72–82).",
+   "text_zh": "RTX 5090（DenseAPC v2.1 25M 全规模）在 10:30 CST 准点自动续训后，第 450 轮（201.5 万步，第 8 次零蓝屏全 8 赛道评测）再刷 7 赛道总分新高（+25.79）：6 族工业机理 9 连涨飙至 +93.4（中位 +93、零跳停），以 1/5 参数量领先静态模型MPC（+90.3）达 +3.1 分、领先 131M 15B r50（+89.7）达 +3.7 分；24×10 中位暴涨 +45（−51→−6，均值 −12.3），48×20 中位 +17，漂移 +54.3（中位 +79），故障中位 +49，盲控 6 连涨至 −26.0。同步 RTX 4090 8.5M 轻 Q-RL 消融（q_coef=0.06、bc_floor=0.50）在第 2150–2350 轮连破纪录：隐藏配对盲控达 +17.9（中位 +22–26，领先 15B r50 达 +29.5 分），14 族留出机理飙至 +17.6（中位 +82，连续 4 轮稳居 +14.8 以上 / 中位 +72–82）。"
+  },
   {
    "date": "2026-12-07 08:30",
    "tone": "good",
@@ -913,13 +919,13 @@
  "runs": [],
  "sim_rl": {
   "state": "training",
-  "pill": "v2.1 5090 25M wakes 10:30 @ it400 (+91.4 mech-ind) · 4090 light-Q @ it2135 (blind +16.8)",
-  "pill_zh": "v2.1 5090 25M 10:30 续训 it400（工业机理 +91.4）· 4090 轻 Q 消融 it2135（盲控 +16.8）",
+  "pill": "v2.1 5090 25M live @ it480 (+93.4 mech-ind, NEW BEST +25.79) · 4090 @ it2355 (+17.9 blind / +17.6 mech-held)",
+  "pill_zh": "v2.1 5090 25M 运行至 it480（工业机理 +93.4、新高 +25.79）· 4090 it2355（盲控 +17.9 / 留出机理 +17.6）",
   "title": "DenseAPC v2.1 black-box RL",
   "title_zh": "DenseAPC v2.1 黑盒强化学习",
-  "text": "RTX 5090 (guomao, 25M multi-size) is completing scheduled 00:00–10:30 CST quiet sleep (0% GPU, 21W) after saving iter 400 NEW BEST (+23.97 7-track, mech-industrial +91.4 [med +91], mech-heldout +4.5 [med +63]) and auto-resumes at 10:30 CST. RTX 4090 (baolong, 8.5M) completed 2,000 iters (11.8M steps) and is running light-Q ablation past iter 2135 (12.66M steps; peak blind unpaired +16.8 [med +27 @ it2000], mech-heldout +11.6 [med +64]).",
-  "text_zh": "guomao（RTX 5090，25M 全规模）存盘第 400 轮新高（7 赛道 +23.97、工业机理 +91.4 [中位 +91]、留出机理 +4.5 [中位 +63]）后正处于 00:00–10:30 CST 静音休眠（0% GPU、21W），将于 10:30 CST 自动续训。baolong（RTX 4090，8.5M）已完成 2000 轮（1180 万步）并切入轻 Q-RL 消融运行过第 2135 轮（1266 万步；盲控峰值 +16.8 [中位 +27]、留出机理 +11.6 [中位 +64]）。",
-  "expected_replay": "2026-12-07T12:00:00+08:00"
+  "text": "Both GPUs are live on PR #110: RTX 5090 (guomao, 25M multi-size, quiet 00:00–10:30 CST) auto-resumed at 10:30 CST and is past iter 480 (2.16M steps; iter 450 NEW BEST +25.79 7-track, mech-industrial +93.4 [med +93], cf up to 0.83, logK MAE 0.71). RTX 4090 (baolong, 8.5M light-Q ablation) is past iter 2355 (13.95M steps; blind unpaired peak +17.9 [med +26], mech-heldout peak +17.6 [med +82]).",
+  "text_zh": "双卡正在 PR #110 上全速推进：guomao（RTX 5090，25M 全规模，00:00–10:30 自动静音）已于 10:30 准点自动续训并推进过第 480 轮（216 万步；第 450 轮刷新 7 赛道新高 +25.79、工业机理 +93.4 [中位 +93]，cf 达 0.83、logK MAE 降至 0.71）。baolong（RTX 4090，8.5M 轻 Q-RL 消融）推进过第 2355 轮（1395 万步；盲控峰值 +17.9 [中位 +26]、留出机理峰值 +17.6 [中位 +82]）。",
+  "expected_replay": "2026-12-07T16:00:00+08:00"
  },
  "tables": [
   {
