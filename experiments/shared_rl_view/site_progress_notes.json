@@ -1,8 +1,8 @@
 {
- "as_of": "2026-12-07T12:00:00+08:00",
+ "as_of": "2026-12-07T16:00:00+08:00",
  "status": {
-  "pill": "DenseAPC v2.1 25M mech-ind +93.4 (+3.1 over Static-model MPC) · 8.5M blind +17.9 / mech-held +17.6",
-  "pill_zh": "DenseAPC v2.1 25M 工业机理 +93.4（超静态模型MPC +3.1）· 8.5M 盲控 +17.9 / 留出机理 +17.6"
+  "pill": "DenseAPC v2.1 25M main +29.4 / mech-ind +93.4 · 8.5M main +38.22 / blind +21.6",
+  "pill_zh": "DenseAPC v2.1 25M 7赛道 +29.4 / 工业机理 +93.4 · 8.5M 主分 +38.22 / 盲控 +21.6"
  },
  "insights": {
   "finding_title": "Matches Static-model MPC on 6 industrial plants (89.7 vs. 90.3) and leads strongly under drift.",
@@ -21,6 +21,12 @@
   "next": "保持上线端单一纯神经网络不变，引入纯神经多滞后配对记忆（1–128 步）、覆盖 18 族漂移训练机理与盲控蒸馏的在线 DAgger，以及校准悲观逐 CV Critic 与 EMA 信任域。"
  },
  "timeline": [
+  {
+   "date": "2026-12-07 16:00",
+   "tone": "good",
+   "text": "Dual-GPU afternoon surge across all tracks: RTX 5090 (DenseAPC v2.1 25M multi-size, 12 straight zero-crash full 8-track evals, past 3.07M steps) hit a new best 7-track mean +29.40 at iter 550 (mech-heldout +15.1, shift med +86, fault +20.2), pushed fault-12x5 to +21.1 (med +51) and mech-industrial med to +94 (+93.3, 5 straight evals beating Static-model MPC's +90.3) at iter 600, and broke out on large MIMO at iter 650 (synth-24x10 −1.1 [med +13], synth-48x20 −20.1 [med −34, +45 jump], synth-12x5 +52.7 [med +76]). On RTX 4090 (8.5M), light-Q ablation finished iter 2500 with a new blind unpaired-12x5 record of +21.6 (med +21, 100% safe, +33.2 pts ahead of 131M 15B r50); switching cleanly to an uncorrupted best.pt resume (v21c-from-best, q_coef=0.06, bc_floor=0.50) immediately set a new 8.5M 4-track record of +38.22 on its first eval (iter 650: synth +53.3, shift +62.6 [med +82], fault +21.2 [med +62], mech-heldout +15.8 [med +72]).",
+   "text_zh": "双卡午后全赛道再迎突破：RTX 5090（DenseAPC v2.1 25M 全规模，连续 12 次零蓝屏全 8 赛道评测、跨过 307 万步）第 550 轮刷新 7 赛道总分新高 +29.40（留出机理 +15.1、漂移中位 +86、故障 +20.2），第 600 轮故障飙至 +21.1（中位 +51）、工业机理中位冲上 +94（+93.3，连续 5 轮稳超静态模型MPC +90.3），第 650 轮大尺寸多变量大突破（24×10 升至 −1.1 [中位 +13]、48×20 升至 −20.1 [中位暴涨 +45 至 −34]、12×5 +52.7 [中位 +76]）。同步 RTX 4090（8.5M）轻 Q 消融第 2500 轮收官盲控创新高 +21.6（中位 +21、零跳停，领先 131M 15B r50 达 +33.2 分）；随后改从未受污染的 best.pt 续训（v21c-from-best，q_coef=0.06、bc_floor=0.50），首评（第 650 轮）即破 8.5M 主分历史新高 +38.22（合成 +53.3、漂移 +62.6 [中位 +82]、故障 +21.2 [中位 +62]、留出机理 +15.8 [中位 +72]）。"
+  },
   {
    "date": "2026-12-07 12:00",
    "tone": "good",
@@ -919,13 +925,13 @@
  "runs": [],
  "sim_rl": {
   "state": "training",
-  "pill": "v2.1 5090 25M live @ it480 (+93.4 mech-ind, NEW BEST +25.79) · 4090 @ it2355 (+17.9 blind / +17.6 mech-held)",
-  "pill_zh": "v2.1 5090 25M 运行至 it480（工业机理 +93.4、新高 +25.79）· 4090 it2355（盲控 +17.9 / 留出机理 +17.6）",
+  "pill": "v2.1 5090 25M @ it685 (main +29.4, 24×10 −1.1, mech-ind +93.4) · 4090 v21c @ it690 (+38.22 NEW BEST)",
+  "pill_zh": "v2.1 5090 25M 达 it685（主分 +29.4、24×10 −1.1、工业机理 +93.4）· 4090 v21c it690（新高 +38.22）",
   "title": "DenseAPC v2.1 black-box RL",
   "title_zh": "DenseAPC v2.1 黑盒强化学习",
-  "text": "Both GPUs are live on PR #110: RTX 5090 (guomao, 25M multi-size, quiet 00:00–10:30 CST) auto-resumed at 10:30 CST and is past iter 480 (2.16M steps; iter 450 NEW BEST +25.79 7-track, mech-industrial +93.4 [med +93], cf up to 0.83, logK MAE 0.71). RTX 4090 (baolong, 8.5M light-Q ablation) is past iter 2355 (13.95M steps; blind unpaired peak +17.9 [med +26], mech-heldout peak +17.6 [med +82]).",
-  "text_zh": "双卡正在 PR #110 上全速推进：guomao（RTX 5090，25M 全规模，00:00–10:30 自动静音）已于 10:30 准点自动续训并推进过第 480 轮（216 万步；第 450 轮刷新 7 赛道新高 +25.79、工业机理 +93.4 [中位 +93]，cf 达 0.83、logK MAE 降至 0.71）。baolong（RTX 4090，8.5M 轻 Q-RL 消融）推进过第 2355 轮（1395 万步；盲控峰值 +17.9 [中位 +26]、留出机理峰值 +17.6 [中位 +82]）。",
-  "expected_replay": "2026-12-07T16:00:00+08:00"
+  "text": "Both GPUs are live on PR #110: RTX 5090 (guomao, 25M multi-size, quiet 00:00–10:30 CST) passed iter 685 (3.07M steps; 7-track peak +29.40 @ it550, mech-industrial +93.4 [med +94], fault +21.1, synth-24x10 −1.1 [med +13], synth-48x20 −20.1, 12 zero-crash evals). RTX 4090 (baolong, 8.5M) archived light-Q at iter 2500 (blind unpaired +21.6, +33.2 ahead of 15B r50) and launched clean v21c-from-best past iter 690 (4.05M steps; iter 650 NEW BEST +38.22).",
+  "text_zh": "双卡正在 PR #110 上全速推进：guomao（RTX 5090，25M 全规模，00:00–10:30 自动静音）已跨过第 685 轮（307 万步；7 赛道峰值 +29.40、工业机理 +93.4 [中位 +94]、故障 +21.1、24×10 −1.1 [中位 +13]、48×20 −20.1，连续 12 次零蓝屏评测）。baolong（RTX 4090，8.5M）完成轻 Q 消融第 2500 轮归档（盲控 +21.6，领先 15B r50 +33.2 分）并启动纯净 v21c-from-best 过第 690 轮（405 万步；首评即破新高 +38.22）。",
+  "expected_replay": "2026-12-07T20:00:00+08:00"
  },
  "tables": [
   {
