@@ -72,8 +72,9 @@ export type Progress = {
   /* the unified simulation core (aio/sim): its own notice until its first round has a trained learner in the replay */
   sim_rl?: Notice | null
   tables?: ExamTable[] | null
-  /* validation score by training round of the run in training (notes `curve`; points: [round, score per series...], null where not read) */
+  /* validation score by training round of the run in training (notes `curve` / `curves`; points: [round, score per series...], null where not read) */
   curve?: ScoreCurve | null
+  curves?: ScoreCurve[] | null
   /* plain names for the training runs' codes in train-status.json (TrainBars) */
   train_labels?: { prefix: string; en: string; zh: string; show?: boolean }[] | null
   exam_note?: { en: string; zh: string } | null
@@ -139,6 +140,6 @@ export function simScale(cfg: Seed["config"]) {
 }
 
 /* a score table of the notes (same batch); `chart` draws it as bars, a row's `key` picks its controller colour */
-export type ScoreCurve = { title: string; title_zh?: string; note: string; note_zh?: string; unit?: string; ymin?: number; ymax?: number; x_label?: string; x_label_zh?: string; series: { key: string; name: string; name_zh?: string }[]; points: (number | null)[][]; refs?: { name: string; name_zh?: string; v: number }[] }
+export type ScoreCurve = { label?: string; label_zh?: string; title: string; title_zh?: string; note: string; note_zh?: string; unit?: string; ymin?: number; ymax?: number; x_label?: string; x_label_zh?: string; series: { key: string; name: string; name_zh?: string }[]; points: (number | null)[][]; refs?: { name: string; name_zh?: string; v: number }[] }
 export type ExamColMeta = { group?: boolean; sub?: string; sub_zh?: string }
 export type ExamTable = { chart?: boolean; dots?: boolean; compare?: boolean; xmin?: number; xmax?: number; col_meta?: ExamColMeta[]; rowhead?: string; rowhead_zh?: string; title: string; title_zh?: string; note: string; note_zh?: string; cols: [string, string][]; rows: { key?: string; name: string; name_zh?: string; short?: string; short_zh?: string; v: string[] }[] }
