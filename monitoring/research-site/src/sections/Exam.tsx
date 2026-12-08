@@ -324,6 +324,7 @@ const LINE: Record<string, { c: string; w: number; dash?: string }> = {
   all: { c: "var(--fx-black)", w: 2.4 }, other: { c: "var(--chart-3)", w: 1.8 }, level: { c: "var(--chart-1)", w: 1.8 },
   s24: { c: "var(--chart-2)", w: 1.8 }, s48: { c: "var(--chart-2)", w: 1.8, dash: "5 4" },
   blind: { c: "var(--fx-black-2)", w: 1.8 },
+  ind: { c: "var(--fx-deep-green)", w: 2.2 }, ho: { c: "var(--chart-4)", w: 1.8, dash: "3 3" },
 }
 function Curve({ c }: { c: ScoreCurve }) {
   const { tr, pick } = useLang()
@@ -436,13 +437,16 @@ export function Exam({ p }: { p: Progress | null }) {
   const tables = p?.tables || []
   const reps = p?.replays || []
   const [k, setK] = React.useState(0)
+  const [ci, setCi] = React.useState(0)
   if (!p) return null
   const rep = reps[Math.min(k, reps.length - 1)]
+  const curveList = [...(p.curves || []), ...(p.curve ? [p.curve] : [])]
+  const activeCurve = curveList[Math.min(ci, Math.max(0, curveList.length - 1))]
   const barCharts = tables.filter((t) => t.chart && !t.dots && !t.compare)
   const compareCharts = tables.filter((t) => t.chart && t.compare)
   const dotCharts = tables.filter((t) => t.chart && t.dots)
   const plainTables = tables.filter((t) => !t.chart)
-  const hasLineage = Boolean(p.curve || plainTables.length)
+  const hasLineage = Boolean(curveList.length || plainTables.length)
 
   return (
     <Section id="exam" index="03" title={tr("Exam scores", "考试成绩")}>
@@ -472,7 +476,23 @@ export function Exam({ p }: { p: Progress | null }) {
             )}
             {hasLineage && (
               <TabsContent value="lineage" className="mt-2 flex flex-col gap-4">
-                {p.curve && <Curve c={p.curve} />}
+                {curveList.length > 1 && (
+                  <div role="tablist" aria-label={tr("Training lineage", "训练曲线")} className="no-scrollbar flex gap-1 overflow-x-auto pb-0.5">
+                    {curveList.map((c, i) => (
+                      <button
+                        key={c.label || c.title}
+                        type="button"
+                        role="tab"
+                        aria-selected={i === ci}
+                        onClick={() => setCi(i)}
+                        className={cn("shrink-0 rounded-md border px-3 py-1.5 text-sm", i === ci ? "border-[var(--fx-black)] bg-[var(--fx-black)] text-white" : "text-muted-foreground hover:bg-accent")}
+                      >
+                        {c.label ? pick(c, "label") : pick(c, "title")}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {activeCurve && <Curve c={activeCurve} />}
                 {plainTables.map((t, i) => <Table key={i} t={t} />)}
               </TabsContent>
             )}

@@ -1,8 +1,8 @@
 {
- "as_of": "2026-12-07T16:00:00+08:00",
+ "as_of": "2026-12-08T15:35:00+08:00",
  "status": {
-  "pill": "DenseAPC v2.1 25M main +29.4 / mech-ind +93.4 · 8.5M main +38.22 / blind +21.6",
-  "pill_zh": "DenseAPC v2.1 25M 7赛道 +29.4 / 工业机理 +93.4 · 8.5M 主分 +38.22 / 盲控 +21.6"
+  "pill": "DenseAPC v2.1 8.5M it1900: synth +57.2 / fault +26.8 / blind +14.1 (beats 131M on 3 tracks) · 25M main +30.0 / 24×10 +1.1",
+  "pill_zh": "DenseAPC v2.1 8.5M it1900：标准 +57.2 / 故障 +26.8 / 盲控 +14.1（三赛道反超 131M）· 25M 7赛道 +30.0 / 24×10 +1.1"
  },
  "insights": {
   "finding_title": "Matches Static-model MPC on 6 industrial plants (89.7 vs. 90.3) and leads strongly under drift.",
@@ -21,6 +21,12 @@
   "next": "保持上线端单一纯神经网络不变，引入纯神经多滞后配对记忆（1–128 步）、覆盖 18 族漂移训练机理与盲控蒸馏的在线 DAgger，以及校准悲观逐 CV Critic 与 EMA 信任域。"
  },
  "timeline": [
+  {
+   "date": "2026-12-08 15:35",
+   "tone": "good",
+   "text": "Overnight breakthroughs on both GPUs: RTX 4090 (DenseAPC v2.1 8.5M v21c-from-best, light-Q 0.06/0.50) completed its 20h budget at iter 1921 (11.32M steps) with a new all-time v2.1 4-track best of +39.77 at iter 1900—beating the 15× larger 131M public 15B r50 on three tracks in a single checkpoint: synth-12x5 +57.2 (med +78.3 vs. 131M 54.0), fault-12x5 +26.8 (peak +27.0 @ it1700 vs. 25.2), and blind unpaired-12x5 +14.1 (peak +19.6 @ it1300 vs. −11.6, +25.7 pts ahead), alongside shift-12x5 +62.6 (peak +64.0) and mech-heldout +12.4. On RTX 5090 (25M multi-size, 3 straight compliant 00:00–10:30 CST quiet sleeps), hot-switching to light-Q (0.06/0.50) at iter 800 pushed 7-track mean past +30 to a new best +30.01 at iter 1150 (5.17M steps): synth-24x10 turned positive (+1.1, med +14.1, peak med +26.9), synth-48x20 surged to −12.2 (peak −11.2 @ it1250), blind unpaired turned strongly positive (+5.0, peak +10.1 @ it1050), and mech-industrial held +90.7 (peak +93.4 @ it450); now past iter 1315. Added live DenseAPC v2.1 curves and milestone columns to the exam lineage view.",
+   "text_zh": "双卡隔夜连破里程碑：RTX 4090（DenseAPC v2.1 8.5M v21c-from-best，轻 Q 0.06/0.50）满额跑完 20 小时预算至第 1921 轮（1132 万步），收官前第 1900 轮创 v2.1 四赛道新高 +39.77——单权重以 1/15 参数量在三条赛道同时反超 131M 公开版 15B r50：标准 12×5 +57.2（中位 +78.3 vs 54.0）、并发故障 +26.8（it1700 峰值 +27.0 vs 25.2）、盲控 +14.1（it1300 峰值 +19.6 vs −11.6，领先 +25.7 分），同时永久漂移 +62.6（峰值 +64.0）、留出机理 +12.4。RTX 5090（25M 全规模，连续三晚 100% 严守 00:00–10:30 CST 静音休眠）在 it800 热切轻 Q（0.06/0.50）后，于第 1150 轮（517 万步）冲破 +30 刷新 7 赛道新高 +30.01：大规模 24×10 首次转正（+1.1，中位 +14.1，峰值中位 +26.9）、超大规模 48×20 升至 −12.2（it1250 峰值 −11.2）、盲控强势转正（+5.0，it1050 峰值 +10.1）、6 族工业机理稳守 +90.7（it450 峰值 +93.4），现正跨过第 1315 轮继续余弦退火。官网同步上线 DenseAPC v2.1 实时进化曲线与 8 赛道对比列。"
+  },
   {
    "date": "2026-12-07 16:00",
    "tone": "good",
@@ -925,13 +931,13 @@
  "runs": [],
  "sim_rl": {
   "state": "training",
-  "pill": "v2.1 5090 25M @ it685 (main +29.4, 24×10 −1.1, mech-ind +93.4) · 4090 v21c @ it690 (+38.22 NEW BEST)",
-  "pill_zh": "v2.1 5090 25M 达 it685（主分 +29.4、24×10 −1.1、工业机理 +93.4）· 4090 v21c it690（新高 +38.22）",
+  "pill": "v2.1 5090 25M @ it1315 (best +30.01, 24×10 +1.1, blind +10.1) · 4090 8.5M it1900 done (+39.77, beats 131M on 3 tracks)",
+  "pill_zh": "v2.1 5090 25M 达 it1315（新高 +30.01、24×10 +1.1、盲控 +10.1）· 4090 8.5M it1900 收官（+39.77，三赛道超 131M）",
   "title": "DenseAPC v2.1 black-box RL",
   "title_zh": "DenseAPC v2.1 黑盒强化学习",
-  "text": "Both GPUs are live on PR #110: RTX 5090 (guomao, 25M multi-size, quiet 00:00–10:30 CST) passed iter 685 (3.07M steps; 7-track peak +29.40 @ it550, mech-industrial +93.4 [med +94], fault +21.1, synth-24x10 −1.1 [med +13], synth-48x20 −20.1, 12 zero-crash evals). RTX 4090 (baolong, 8.5M) archived light-Q at iter 2500 (blind unpaired +21.6, +33.2 ahead of 15B r50) and launched clean v21c-from-best past iter 690 (4.05M steps; iter 650 NEW BEST +38.22).",
-  "text_zh": "双卡正在 PR #110 上全速推进：guomao（RTX 5090，25M 全规模，00:00–10:30 自动静音）已跨过第 685 轮（307 万步；7 赛道峰值 +29.40、工业机理 +93.4 [中位 +94]、故障 +21.1、24×10 −1.1 [中位 +13]、48×20 −20.1，连续 12 次零蓝屏评测）。baolong（RTX 4090，8.5M）完成轻 Q 消融第 2500 轮归档（盲控 +21.6，领先 15B r50 +33.2 分）并启动纯净 v21c-from-best 过第 690 轮（405 万步；首评即破新高 +38.22）。",
-  "expected_replay": "2026-12-07T20:00:00+08:00"
+  "text": "RTX 5090 (guomao, 25M multi-size, light-Q 0.06/0.50, quiet 00:00–10:30 CST) passed iter 1315 (5.95M steps): iter 1150 broke +30 on 7 tracks (+30.01, synth-24x10 +1.1, synth-48x20 −12.2, mech-industrial +90.7 [peak +93.4], blind +5.0 [peak +10.1 @ it1050]). RTX 4090 (baolong, 8.5M v21c-from-best) finished its 20h run at iter 1921 with iter 1900 best +39.77 (synth-12x5 +57.2, fault-12x5 +26.8, blind +14.1—beating 131M 15B r50 on all three).",
+  "text_zh": "RTX 5090（guomao，25M 全规模，轻 Q 0.06/0.50，00:00–10:30 自动静音）已跨过第 1315 轮（595 万步）：第 1150 轮 7 赛道破 +30 新高（+30.01，24×10 转正 +1.1、48×20 −12.2、工业机理 +90.7 [峰值 +93.4]、盲控 +5.0 [it1050 峰值 +10.1]）。RTX 4090（baolong，8.5M v21c）满额收官于第 1921 轮，第 1900 轮创 +39.77 新高（标准 12×5 +57.2、并发故障 +26.8、盲控 +14.1，三项同时超越 131M 15B r50）。",
+  "expected_replay": "2026-12-09T12:00:00+08:00"
  },
  "tables": [
   {
@@ -1185,28 +1191,28 @@
    ]
   },
   {
-   "title": "Black-box RL milestones across all 8 official 720-step tracks",
-   "title_zh": "黑盒强化学习里程碑（全 8 条官方 720 步赛道）",
-   "note": "Stage 15B r50 lifts 7-track mean +4.3 over previous public r82 (46.4 vs. 42.1; Static-model MPC 58.6). Paired frozen packs with audited causal oracle MPC = 100.",
-   "note_zh": "公开版 15B r50 将 7 主赛道均分较旧版 r82 拉升 +4.3（46.4 vs 42.1；静态模型MPC 为 58.6）。全 8 条冻结未见赛道同场配对实测。",
+   "title": "Milestones across all 8 official 720-step tracks (131M public vs. DenseAPC v2.1)",
+   "title_zh": "全 8 条官方 720 步赛道里程碑（131M 公开版 vs DenseAPC v2.1）",
+   "note": "Every column is one single checkpoint on the exact same frozen 720-step AIOGym Bench (0 = valves frozen, 100 = causal oracle MPC). DenseAPC v2.1 8.5M (it1900, 4-track main 39.8) already beats 15× larger 131M 15B r50 on synth-12x5 (57.2 vs. 54.0), fault-12x5 (26.8 vs. 25.2), and blind unpaired (+14.1 vs. −11.6; v21b ablation hit +21.6). DenseAPC v2.1 25M is still training past it1315 (peaks: mech-industrial 93.4 @ it450, blind +10.1 @ it1050, 48×20 −11.2 @ it1250).",
+   "note_zh": "每一列均为单一权重在同一套冻结 720 步 AIOGym Bench（0 = 阀门不动，100 = 因果 oracle MPC）上的配对实测。DenseAPC v2.1 8.5M（it1900，4 主赛道均分 39.8）以 1/15 参数量已在标准 12×5（57.2 vs 54.0）、并发故障（26.8 vs 25.2）与盲控（+14.1 vs −11.6；v21b 消融峰值 +21.6）三项反超 131M 公开版；25M 全规模仍在训练中（各赛道峰值：工业机理 93.4 @ it450、盲控 +10.1 @ it1050、48×20 −11.2 @ it1250）。",
    "rowhead": "AIOGym Bench Track",
    "rowhead_zh": "AIOGym Bench 赛道",
    "cols": [
     [
-     "r82 (prev)",
-     "旧版 r82"
+     "r82 (131M prev)",
+     "旧版 131M r82"
     ],
     [
-     "Stage 14 r8",
-     "14 第 8 轮"
+     "15B r50 (131M public)",
+     "131M 15B 第 50 轮"
     ],
     [
-     "15B r40",
-     "15B 第 40 轮"
+     "v2.1 8.5M (it1900)",
+     "v2.1 8.5M it1900"
     ],
     [
-     "15B r50 (public)",
-     "15B 第 50 轮"
+     "v2.1 25M (it1150)",
+     "v2.1 25M it1150"
     ],
     [
      "Static-model MPC",
@@ -1219,9 +1225,9 @@
      "name_zh": "7 条主赛道均分",
      "v": [
       "42.1",
-      "43.1",
-      "46.1",
       "46.4",
+      "—",
+      "30.0",
       "58.6"
      ]
     },
@@ -1230,9 +1236,9 @@
      "name_zh": "评测 · 6 族工业机理（零跳停）",
      "v": [
       "91.3",
-      "89.8",
-      "89.4",
       "89.7",
+      "—",
+      "90.7",
       "90.3"
      ]
     },
@@ -1241,9 +1247,9 @@
      "name_zh": "评测 · 永久漂移 12×5（32）",
      "v": [
       "69.1",
-      "68.3",
-      "65.8",
       "66.3",
+      "62.6",
+      "53.8",
       "39.2"
      ]
     },
@@ -1252,20 +1258,20 @@
      "name_zh": "标准 12×5（64）",
      "v": [
       "46.4",
-      "50.9",
-      "49.9",
       "54.0",
+      "57.2",
+      "49.6",
       "69.8"
      ]
     },
     {
-     "name": "Eval · 14 MIT mech (drift, 85.7% safe)",
-     "name_zh": "评测 · 14 族留出机理（安全 85.7%）",
+     "name": "Eval · 14 MIT mech (drift)",
+     "name_zh": "评测 · 14 族留出机理（含漂移）",
      "v": [
       "31.4",
-      "30.3",
-      "34.6",
       "35.4",
+      "12.4",
+      "7.2",
       "63.3"
      ]
     },
@@ -1274,9 +1280,9 @@
      "name_zh": "大规模 24×10（32）",
      "v": [
       "20.0",
-      "22.1",
-      "25.9",
       "27.4",
+      "—",
+      "1.1",
       "62.4"
      ]
     },
@@ -1285,9 +1291,9 @@
      "name_zh": "超大规模 48×20（16）",
      "v": [
       "12.2",
-      "13.6",
-      "33.2",
       "26.9",
+      "—",
+      "-12.2",
       "39.4"
      ]
     },
@@ -1296,9 +1302,9 @@
      "name_zh": "并发故障 12×5（32）",
      "v": [
       "24.1",
-      "26.9",
-      "24.1",
       "25.2",
+      "26.8",
+      "19.9",
       "46.1"
      ]
     },
@@ -1307,9 +1313,9 @@
      "name_zh": "隐藏配对盲控 12×5（64）",
      "v": [
       "-4.9",
-      "-5.1",
-      "-7.2",
       "-11.6",
+      "14.1",
+      "5.0",
       "—"
      ]
     }
@@ -1351,10 +1357,28 @@
    "show": true
   },
   {
-   "prefix": "dense-apc-v21-gate",
-   "en": "RTX 4090 · DenseAPC v2.1 (8.5M gate)",
-   "zh": "RTX 4090 · 4090 门禁 DenseAPC v2.1（8.5M）",
+   "prefix": "dense-apc-v21d",
+   "en": "RTX 4090 · DenseAPC v2.1 (8.5M mech polish)",
+   "zh": "RTX 4090 · 4090 DenseAPC v2.1（8.5M 机理精调）",
    "show": true
+  },
+  {
+   "prefix": "dense-apc-v21c-from-best",
+   "en": "RTX 4090 · DenseAPC v2.1 (8.5M light-Q)",
+   "zh": "RTX 4090 · 4090 DenseAPC v2.1（8.5M 轻 Q-RL）",
+   "show": true
+  },
+  {
+   "prefix": "dense-apc-v21b-lightq",
+   "en": "RTX 4090 · DenseAPC v2.1 (8.5M light-Q ablation, done)",
+   "zh": "RTX 4090 · DenseAPC v2.1 轻 Q 消融（已收官）",
+   "show": false
+  },
+  {
+   "prefix": "dense-apc-v21-gate",
+   "en": "RTX 4090 · DenseAPC v2.1 (8.5M gate, done)",
+   "zh": "RTX 4090 · DenseAPC v2.1 8.5M 门禁（已收官）",
+   "show": false
   },
   {
    "prefix": "dense-apc-v2-gate",
@@ -1602,10 +1626,10 @@
   "zh": "全部图表、曲线与 5 组回放均对齐公开版 15B r50 在 720 步 AIOGym Bench 上的实测（0 = 阀门不动，100 = 因果 oracle MPC；已开启 ±35%–65% 工业漂移；此前未校准旧成绩作废）。"
  },
  "curve": {
-  "title": "Black-box RL official AIOGym Bench 0–100 lineage (720 steps, 12B r0→82 → 14 r8 → 15B r10→r50 [151])",
-  "title_zh": "黑盒强化学习官方 AIOGym Bench 0–100 分进化曲线（720 步，12B r0→82 → 14 r8 → 15B r10→r50 [151]）",
-  "note": "Every checkpoint is scored on the exact same frozen 720-step AIOGym Bench evaluation tracks (strictly excluded from training) with 0 = valves frozen and 100 = causal oracle MPC. Rounds 0–82: Stage 12B; 90: Stage 14 r8; 111–151: Stage 15B r10→r50 (current public release).",
-  "note_zh": "全部轮次均在同一套冻结 720 步 AIOGym Bench 评测赛道（训练全程零接触）与同一套 0 分（阀门不动）/ 100 分（因果 oracle MPC）锚点上配对评测。0–82 轮为 12B，90 为 14 r8，111–151 为 15B r10→r50（当前公开版）。",
+  "title": "Archived 131M public lineage (frozen at 15B r50 [151], superseded by DenseAPC v2.1)",
+  "title_zh": "归档 · 旧代 131M 公开版进化曲线（已封板于 15B r50 [151]，现迭代转向 DenseAPC v2.1）",
+  "note": "Frozen 131M archive (12B r0→82 → 14 r8 → 15B r10→r50). This lineage plateaued on drift (68.5→66.3) and regressed on blind control (−7.2→−11.6), which motivated switching to DenseAPC v2.1. Note: 69.8 is Static-model MPC on synth-12×5 only (on shift-12×5 it scores 39.2).",
+  "note_zh": "已停跑封板的旧代 131M 公开版轨迹（12B r0→82 → 14 r8 → 15B r10→r50）。该代在漂移赛道横盘（68.5→66.3）、盲控跌至 −11.6，正是转向 DenseAPC v2.1 的直接动因。注：69.8 虚线仅对应标准 12×5（静态模型MPC 在永久漂移 12×5 上为 39.2）。",
   "ymin": -20,
   "ymax": 105,
   "x_label": "Cumulative RL outer round (0–82: 12B · 90: 14 · 111–151: Stage 15B r10→r50)",
@@ -1732,11 +1756,13 @@
     "v": 100.0
    },
    {
-    "name": "Static-model MPC (12×5)",
-    "name_zh": "静态模型MPC（12×5）",
+    "name": "Static-model MPC (synth-12×5)",
+    "name_zh": "静态模型MPC（标准 12×5）",
     "v": 69.8
    }
-  ]
+  ],
+  "label": "131M Public (frozen)",
+  "label_zh": "131M 公开版（已封板）"
  },
  "model": {
   "repo": "M3rcyzzz/AIO1",
@@ -1765,5 +1791,717 @@
     "url": "https://github.com/M3rcyzzz/Hflash"
    }
   ]
- }
+ },
+ "curves": [
+  {
+   "label": "DenseAPC v2.1 · 25M (5090 live)",
+   "label_zh": "DenseAPC v2.1 · 25M 全规模（5090 实时）",
+   "title": "DenseAPC v2.1 25M full 8-track curve (RTX 5090, iter 100→1300, training)",
+   "title_zh": "DenseAPC v2.1 25M 全 8 赛道进化曲线（RTX 5090，it 100→1300，训练中）",
+   "note": "Trained from scratch with 5× fewer parameters than 131M. 6 industrial mech climbed from +21.8 to +93.4 (beating Static-model MPC 90.3); after hot-switching to light-Q (0.06/0.50) at iter 800, 7-track mean crossed +30.0 (it1150), synth-24×10 turned positive (+1.1), and blind unpaired surged from −41.1 to +10.1 (it1050) / +6.3 (it1300).",
+   "note_zh": "仅 1/5 参数量从零开训。6 族工业机理从 +21.8 飙至 +93.4（超越静态模型MPC 90.3）；it800 热切轻 Q（0.06/0.50）后，7 赛道总分在 it1150 破 +30.0、24×10 首次转正（+1.1）、盲控从 −41.1 逆袭至 +10.1（it1050）/ +6.3（it1300）。",
+   "ymin": -80,
+   "ymax": 105,
+   "x_label": "Training iteration (iter 100→1300 · it800 switched to light-Q 0.06/0.50)",
+   "x_label_zh": "训练迭代轮数（it 100→1300 · it800 切换轻 Q 0.06/0.50）",
+   "series": [
+    {
+     "key": "ind",
+     "name": "6 industrial mech",
+     "name_zh": "6 族工业机理"
+    },
+    {
+     "key": "other",
+     "name": "shift-12x5 (drift)",
+     "name_zh": "永久漂移 12×5"
+    },
+    {
+     "key": "all",
+     "name": "synth-12x5",
+     "name_zh": "标准 12×5"
+    },
+    {
+     "key": "level",
+     "name": "fault-12x5",
+     "name_zh": "并发故障 12×5"
+    },
+    {
+     "key": "ho",
+     "name": "14 MIT mech",
+     "name_zh": "14 族留出机理"
+    },
+    {
+     "key": "blind",
+     "name": "unpaired-12x5 (blind)",
+     "name_zh": "盲控 12×5"
+    },
+    {
+     "key": "s24",
+     "name": "synth-24x10",
+     "name_zh": "大规模 24×10"
+    },
+    {
+     "key": "s48",
+     "name": "synth-48x20",
+     "name_zh": "超大规模 48×20"
+    }
+   ],
+   "points": [
+    [
+     100,
+     21.8,
+     44.2,
+     42.4,
+     0.3,
+     -27.1,
+     -34.1,
+     -29.9,
+     -60.8
+    ],
+    [
+     150,
+     62.1,
+     56.9,
+     54.7,
+     6.7,
+     -4.9,
+     -33.8,
+     -5.2,
+     -11.2
+    ],
+    [
+     200,
+     80.1,
+     35.4,
+     36.9,
+     5.5,
+     -27.4,
+     -41.1,
+     -24.1,
+     -31.4
+    ],
+    [
+     250,
+     84.9,
+     49.4,
+     40.6,
+     13.1,
+     -19.6,
+     -39.4,
+     -14.9,
+     -22.6
+    ],
+    [
+     300,
+     88.6,
+     53.8,
+     42.0,
+     14.8,
+     -13.9,
+     -36.8,
+     -14.1,
+     -23.2
+    ],
+    [
+     350,
+     90.8,
+     52.8,
+     44.5,
+     18.4,
+     -4.3,
+     -29.7,
+     -16.9,
+     -24.8
+    ],
+    [
+     400,
+     91.4,
+     52.7,
+     47.3,
+     17.6,
+     4.5,
+     -29.1,
+     -18.9,
+     -26.8
+    ],
+    [
+     450,
+     93.4,
+     54.3,
+     48.1,
+     17.6,
+     3.2,
+     -26.0,
+     -12.3,
+     -23.8
+    ],
+    [
+     500,
+     92.6,
+     55.9,
+     51.1,
+     12.9,
+     12.0,
+     -26.9,
+     -7.5,
+     -23.9
+    ],
+    [
+     550,
+     92.8,
+     55.8,
+     52.4,
+     20.2,
+     15.1,
+     -27.4,
+     -5.5,
+     -25.0
+    ],
+    [
+     600,
+     93.3,
+     56.1,
+     51.4,
+     21.1,
+     9.9,
+     -27.1,
+     -5.5,
+     -28.0
+    ],
+    [
+     650,
+     92.1,
+     55.1,
+     52.7,
+     12.5,
+     11.0,
+     -28.3,
+     -1.1,
+     -20.1
+    ],
+    [
+     700,
+     92.5,
+     53.6,
+     51.7,
+     12.7,
+     13.2,
+     -23.5,
+     -4.8,
+     -17.6
+    ],
+    [
+     750,
+     93.1,
+     51.4,
+     48.1,
+     8.4,
+     7.7,
+     -22.5,
+     -7.7,
+     -22.0
+    ],
+    [
+     800,
+     92.7,
+     49.5,
+     45.6,
+     19.5,
+     6.9,
+     -10.3,
+     -11.0,
+     -21.9
+    ],
+    [
+     850,
+     92.0,
+     44.5,
+     40.7,
+     11.6,
+     -11.8,
+     -5.5,
+     -8.3,
+     -21.9
+    ],
+    [
+     900,
+     92.0,
+     48.1,
+     41.6,
+     10.7,
+     -15.3,
+     -2.9,
+     -8.1,
+     -21.9
+    ],
+    [
+     950,
+     91.2,
+     49.8,
+     42.7,
+     12.0,
+     1.7,
+     -2.5,
+     -7.1,
+     -25.7
+    ],
+    [
+     1000,
+     91.5,
+     49.1,
+     40.8,
+     8.3,
+     -4.0,
+     3.0,
+     -0.9,
+     -20.5
+    ],
+    [
+     1050,
+     90.6,
+     51.7,
+     46.8,
+     8.7,
+     -4.1,
+     10.1,
+     -4.2,
+     -12.8
+    ],
+    [
+     1100,
+     90.2,
+     51.3,
+     48.0,
+     13.1,
+     2.5,
+     0.7,
+     -0.2,
+     -12.7
+    ],
+    [
+     1150,
+     90.7,
+     53.8,
+     49.6,
+     19.9,
+     7.2,
+     5.0,
+     1.1,
+     -12.2
+    ],
+    [
+     1200,
+     86.0,
+     54.8,
+     50.3,
+     14.6,
+     7.4,
+     -2.7,
+     -7.3,
+     -14.6
+    ],
+    [
+     1250,
+     75.6,
+     52.5,
+     51.8,
+     12.2,
+     5.9,
+     1.1,
+     -7.2,
+     -11.2
+    ],
+    [
+     1300,
+     76.5,
+     53.1,
+     50.5,
+     9.4,
+     6.2,
+     6.3,
+     -7.0,
+     -16.5
+    ]
+   ],
+   "refs": [
+    {
+     "name": "oracle MPC",
+     "name_zh": "oracle MPC",
+     "v": 100.0
+    },
+    {
+     "name": "Static-model MPC (6 industrial)",
+     "name_zh": "静态模型MPC（6 族工业机理）",
+     "v": 90.3
+    },
+    {
+     "name": "Static-model MPC (synth-12×5)",
+     "name_zh": "静态模型MPC（标准 12×5）",
+     "v": 69.8
+    }
+   ]
+  },
+  {
+   "label": "DenseAPC v2.1 · 8.5M (4090)",
+   "label_zh": "DenseAPC v2.1 · 8.5M 门禁（4090）",
+   "title": "DenseAPC v2.1 8.5M trajectory (RTX 4090, iter 50→1900, 15× smaller than 131M)",
+   "title_zh": "DenseAPC v2.1 8.5M 门禁进化曲线（RTX 4090，it 50→1900，1/15 参数量）",
+   "note": "Combined clean trajectory: v21-gate (iter 50–600) → v21c-from-best light-Q 0.06/0.50 (iter 650–1900). At iter 1900 (main +39.8), this 8.5M model beats 131M 15B r50 on synth-12×5 (+57.2 vs. +54.0), fault-12×5 (+26.8 vs. +25.2), and blind unpaired (+14.1 vs. −11.6; peaked +19.6 @ it1300).",
+   "note_zh": "纯净续训轨迹：v21-gate（it 50–600）→ v21c-from-best 轻 Q 0.06/0.50（it 650–1900）。第 1900 轮（4 主赛道 +39.8）以 8.5M 参数量同时在标准 12×5（+57.2 vs +54.0）、并发故障（+26.8 vs +25.2）与盲控（+14.1 vs −11.6，it1300 峰值 +19.6）反超 131M 公开版。",
+   "ymin": -60,
+   "ymax": 105,
+   "x_label": "Training iteration (iter 50→600 pre-RL · iter 650→1900 light-Q 0.06/0.50)",
+   "x_label_zh": "训练迭代轮数（it 50→600 门控前 · it 650→1900 轻 Q 0.06/0.50）",
+   "series": [
+    {
+     "key": "other",
+     "name": "shift-12x5 (drift)",
+     "name_zh": "永久漂移 12×5"
+    },
+    {
+     "key": "all",
+     "name": "synth-12x5",
+     "name_zh": "标准 12×5"
+    },
+    {
+     "key": "level",
+     "name": "fault-12x5",
+     "name_zh": "并发故障 12×5"
+    },
+    {
+     "key": "blind",
+     "name": "unpaired-12x5 (blind)",
+     "name_zh": "盲控 12×5"
+    },
+    {
+     "key": "ho",
+     "name": "14 MIT mech",
+     "name_zh": "14 族留出机理"
+    }
+   ],
+   "points": [
+    [
+     50,
+     36.6,
+     -12.8,
+     -1.2,
+     -41.0,
+     -27.1
+    ],
+    [
+     100,
+     52.5,
+     44.4,
+     6.3,
+     -32.1,
+     -12.3
+    ],
+    [
+     150,
+     59.0,
+     54.2,
+     11.2,
+     -36.5,
+     -7.4
+    ],
+    [
+     200,
+     60.0,
+     56.3,
+     12.8,
+     -28.9,
+     0.3
+    ],
+    [
+     250,
+     58.3,
+     52.8,
+     15.8,
+     -36.2,
+     8.9
+    ],
+    [
+     300,
+     59.5,
+     48.6,
+     16.5,
+     -32.0,
+     10.6
+    ],
+    [
+     350,
+     58.9,
+     53.9,
+     19.8,
+     -31.1,
+     18.3
+    ],
+    [
+     400,
+     57.2,
+     52.8,
+     19.3,
+     -30.1,
+     -2.7
+    ],
+    [
+     450,
+     56.7,
+     52.5,
+     17.6,
+     -20.2,
+     8.6
+    ],
+    [
+     500,
+     61.9,
+     52.6,
+     25.3,
+     -14.4,
+     7.0
+    ],
+    [
+     550,
+     60.2,
+     53.7,
+     19.5,
+     -19.4,
+     11.7
+    ],
+    [
+     600,
+     62.7,
+     55.0,
+     23.4,
+     -10.8,
+     10.5
+    ],
+    [
+     650,
+     62.6,
+     53.3,
+     21.2,
+     -9.2,
+     15.8
+    ],
+    [
+     700,
+     61.0,
+     54.9,
+     20.6,
+     -5.8,
+     13.3
+    ],
+    [
+     750,
+     64.0,
+     55.9,
+     24.9,
+     -8.4,
+     12.3
+    ],
+    [
+     800,
+     63.0,
+     58.4,
+     22.0,
+     -6.1,
+     12.5
+    ],
+    [
+     850,
+     64.0,
+     55.6,
+     22.9,
+     2.1,
+     15.8
+    ],
+    [
+     900,
+     60.8,
+     56.1,
+     16.5,
+     -2.3,
+     4.6
+    ],
+    [
+     950,
+     63.1,
+     55.5,
+     18.6,
+     -5.9,
+     1.1
+    ],
+    [
+     1000,
+     62.2,
+     56.0,
+     24.8,
+     0.1,
+     4.9
+    ],
+    [
+     1050,
+     63.8,
+     55.6,
+     25.4,
+     2.4,
+     6.2
+    ],
+    [
+     1100,
+     62.0,
+     55.5,
+     23.7,
+     11.4,
+     3.4
+    ],
+    [
+     1150,
+     60.9,
+     53.5,
+     23.1,
+     14.6,
+     2.3
+    ],
+    [
+     1200,
+     60.8,
+     52.7,
+     23.9,
+     15.0,
+     -2.1
+    ],
+    [
+     1250,
+     59.6,
+     53.4,
+     26.4,
+     13.8,
+     -2.6
+    ],
+    [
+     1300,
+     59.0,
+     52.1,
+     26.0,
+     19.6,
+     -4.0
+    ],
+    [
+     1350,
+     59.3,
+     52.6,
+     25.0,
+     6.1,
+     -0.1
+    ],
+    [
+     1400,
+     59.8,
+     54.1,
+     27.0,
+     4.7,
+     -0.9
+    ],
+    [
+     1450,
+     60.3,
+     56.0,
+     25.1,
+     0.2,
+     4.3
+    ],
+    [
+     1500,
+     61.6,
+     58.2,
+     23.0,
+     3.2,
+     3.5
+    ],
+    [
+     1550,
+     63.0,
+     55.5,
+     19.7,
+     10.0,
+     11.8
+    ],
+    [
+     1600,
+     61.4,
+     55.2,
+     23.0,
+     11.7,
+     12.5
+    ],
+    [
+     1650,
+     63.5,
+     55.0,
+     20.2,
+     10.9,
+     13.3
+    ],
+    [
+     1700,
+     63.7,
+     56.7,
+     27.0,
+     13.2,
+     9.8
+    ],
+    [
+     1750,
+     63.7,
+     55.5,
+     23.3,
+     8.6,
+     10.0
+    ],
+    [
+     1800,
+     62.3,
+     55.0,
+     22.8,
+     9.0,
+     14.4
+    ],
+    [
+     1850,
+     63.2,
+     55.0,
+     21.3,
+     18.3,
+     10.9
+    ],
+    [
+     1900,
+     62.6,
+     57.2,
+     26.8,
+     14.1,
+     12.4
+    ]
+   ],
+   "refs": [
+    {
+     "name": "oracle MPC",
+     "name_zh": "oracle MPC",
+     "v": 100.0
+    },
+    {
+     "name": "Static-model MPC (synth-12×5)",
+     "name_zh": "静态模型MPC（标准 12×5）",
+     "v": 69.8
+    },
+    {
+     "name": "131M 15B r50 (synth-12×5)",
+     "name_zh": "131M 15B r50（标准 12×5）",
+     "v": 54.0
+    }
+   ]
+  }
+ ]
 }

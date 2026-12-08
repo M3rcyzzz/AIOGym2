@@ -560,7 +560,7 @@ def build(host='baolong', previous=None, remote=None, now=None):
     now = now or dt.datetime.now(CST)
     out = dict(generated_at=now.isoformat(timespec='minutes'), generated_label=now.strftime('%Y-%m-%d %H:%M (UTC+8)'),
                notes_as_of=notes['as_of'], status=notes['status'], insights=notes['insights'],
-               insights_zh=notes['insights_zh'], timeline=notes['timeline'], p0_refs=notes.get('p0_refs'), tep_rl=notes.get('tep_rl'), suite_rl=notes.get('suite_rl'), zoo_rl=notes.get('zoo_rl'), expand_rl=notes.get('expand_rl'), heldout_rl=notes.get('heldout_rl'), lit_rl=notes.get('lit_rl'), mimo_rl=notes.get('mimo_rl'), sim_rl=notes.get('sim_rl'), tables=notes.get('tables'), curve=notes.get('curve'), train_labels=notes.get('train_labels'), exam_note=notes.get('exam_note'), replays=notes.get('replays'), model=notes.get('model'),
+               insights_zh=notes['insights_zh'], timeline=notes['timeline'], p0_refs=notes.get('p0_refs'), tep_rl=notes.get('tep_rl'), suite_rl=notes.get('suite_rl'), zoo_rl=notes.get('zoo_rl'), expand_rl=notes.get('expand_rl'), heldout_rl=notes.get('heldout_rl'), lit_rl=notes.get('lit_rl'), mimo_rl=notes.get('mimo_rl'), sim_rl=notes.get('sim_rl'), tables=notes.get('tables'), curve=notes.get('curve'), curves=notes.get('curves'), train_labels=notes.get('train_labels'), exam_note=notes.get('exam_note'), replays=notes.get('replays'), model=notes.get('model'),
                superseded=notes.get('superseded'))
     try:
         remote = remote if remote is not None else fetch(host)
