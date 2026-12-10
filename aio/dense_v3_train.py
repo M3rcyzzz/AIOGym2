@@ -102,7 +102,7 @@ def build_muon_adamw(
     lr: float,
     weight_decay: float = 1e-2,
     muon_mom: float = 0.95,
-    routing_lr_mult: float = 1.5,
+    routing_lr_mult: float = 1.2,
 ) -> MuonAdamW:
     """Hybrid Muon (2D Transformer/pair/FFN hidden weights) + decoupled AdamW (1D, emb, GRU, heads)."""
     muon_params: list[nn.Parameter] = []
@@ -995,17 +995,17 @@ def _compute_world_and_plan_loss(
             l_plan = (F.smooth_l1_loss(plan_pred, p_tgt, beta=0.10, reduction="none") * w_pl).sum() / w_pl.sum().clamp_min(1.0)
 
     total = (
-        1.8 * l_sgn
+        2.2 * l_sgn
         + 0.8 * l_logk
         + 0.6 * l_dead
         + 0.4 * l_coup
-        + 0.6 * l_integ
-        + 0.5 * l_err
-        + 0.5 * l_dy
-        + 0.4 * sum(fut_losses)
-        + 0.8 * l_infl
-        + 0.5 * l_dist
-        + 0.7 * l_plan
+        + 0.5 * l_integ
+        + 0.4 * l_err
+        + 0.4 * l_dy
+        + 0.25 * sum(fut_losses)
+        + 0.5 * l_infl
+        + 0.35 * l_dist
+        + 0.8 * l_plan
     )
 
     with torch.no_grad():
@@ -1226,7 +1226,7 @@ def train_tree_rl_step(
     if max_branch_chunk is not None:
         br_step = max(1, min(int(max_branch_chunk), K_pol))
     else:
-        br_step = 2 if ep["ncv"] >= 48 else (4 if ep["ncv"] >= 24 else K_pol)
+        br_step = 1 if ep["ncv"] >= 48 else (2 if ep["ncv"] >= 24 else 4)
     ppo_vals, awr_vals, kl_vals, clip_vals = [], [], [], []
 
     for u0 in range(0, Bf, mu_step):
@@ -1361,10 +1361,8 @@ def train_tree_rl_step(
                     w_win = (awr_w[wi] * gap_w[wi])[:, None, None] * b_mm[wi, gi]
                     l_awr = (F.smooth_l1_loss(a_det_win, a_tgt_win, beta=0.08, reduction="none") * w_win).sum() / awr_denom
 
-            # 3. Size-invariant analytic Gaussian KL trust region to EMA anchor
-            std_cur = lstd.exp()
-            std_ema = lstd_ema.exp()
-            kl_j = (lstd_ema - lstd) + (std_cur.square() + (mu - mu_ema).square()) / (2.0 * std_ema.square().clamp_min(1e-6)) - 0.5
+            # 3. Bounded action-space trust region to EMA anchor (avoids 1/(2*std^2) pre-tanh KL explosion!)
+            kl_j = (torch.tanh(mu) - torch.tanh(mu_ema)).square() + 0.15 * (lstd - lstd_ema).square()
             l_kl = (kl_j * b_mm).sum() / kl_denom
 
             loss = (ppo_coef * l_ppo + awr_coef * l_awr + kl_coef * l_kl - ent_coef * l_ent) * scale_u
@@ -1529,11 +1527,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--oracle-coef", type=float, default=1.0)
     ap.add_argument("--oracle-floor", type=float, default=0.25)
     ap.add_argument("--oracle-decay-iters", type=int, default=400)
-    ap.add_argument("--world-coef", type=float, default=0.65)
+    ap.add_argument("--world-coef", type=float, default=0.35)
     ap.add_argument("--tr-coef", type=float, default=0.20)
     ap.add_argument("--ppo-coef", type=float, default=0.35)
     ap.add_argument("--awr-coef", type=float, default=0.50)
-    ap.add_argument("--kl-coef", type=float, default=0.08)
+    ap.add_argument("--kl-coef", type=float, default=0.25)
     ap.add_argument("--ent-coef", type=float, default=0.004)
     ap.add_argument("--blind-dag-start", type=int, default=48)
     ap.add_argument("--blind-dag-mult", type=float, default=0.50)
@@ -1544,7 +1542,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--rl-epochs", type=int, default=2)
     ap.add_argument("--replay-cap", type=int, default=12)
     ap.add_argument("--tau-ema", type=float, default=0.02)
-    ap.add_argument("--lr", type=float, default=4e-4)
+    ap.add_argument("--lr", type=float, default=2e-4)
     ap.add_argument("--lr-min-frac", type=float, default=0.12)
     ap.add_argument("--lr-decay-iters", type=int, default=2000)
     ap.add_argument("--warmup-iters", type=int, default=15)
@@ -1708,33 +1706,11 @@ def main(argv: Optional[list[str]] = None) -> int:
             replay.append(ep)
 
             t_u0 = time.time()
-            base_stats: list[dict[str, float]] = []
-            for bi in range(args.base_steps):
-                ep_b = replay[-1] if bi == 0 else _sample_replay_v3(replay, args.replay_priority, rng=rng)
-                mb = mb_by_ncv.get(ep_b["ncv"], args.mb_12)
-                st_b = train_base_step(
-                    policy,
-                    policy_ema,
-                    aux,
-                    opt,
-                    ep_b,
-                    chunk_len=args.chunk_len,
-                    micro_batch=mb,
-                    oracle_coef=orc_w,
-                    world_coef=args.world_coef,
-                    tr_coef=args.tr_coef if (not in_warmup or ep_b["mode"] == "prbs") else 0.0,
-                    blind_dag_start=args.blind_dag_start,
-                    blind_dag_mult=args.blind_dag_mult,
-                    tail_weight_max=args.tail_weight_max,
-                    amp=args.amp,
-                    device=device,
-                )
-                base_stats.append(st_b)
-
+            # 1. Run Cloned-Tree RL FIRST while trajectories are 100% strictly on-policy (ratio == 1.0 on epoch 0!)
             rl_stats: list[dict[str, float]] = []
             if ep["tree_records"] and args.rl_epochs > 0:
-                # Micro-batch units so Bu * K_pol stays strictly within 16GB/24GB VRAM (zero WDDM spill!)
-                mu_u = 1 if ep["ncv"] >= 24 else 2
+                # mu_u=1 + br_step=4/2/1 keeps every T=288 backward burst WDDM-safe on 16GB/24GB cards!
+                mu_u = 1
                 for _ in range(args.rl_epochs):
                     for rec in ep["tree_records"]:
                         st_r = train_tree_rl_step(
@@ -1754,6 +1730,30 @@ def main(argv: Optional[list[str]] = None) -> int:
                         rl_stats.append(st_r)
                 # Free heavy tree tensors immediately after on-policy RL update (keep base episode in replay)
                 ep["tree_records"] = []
+
+            # 2. Run micro-batched Oracle-DAgger + World-Model + Multi-Step Plan replay updates
+            base_stats: list[dict[str, float]] = []
+            for bi in range(args.base_steps):
+                ep_b = replay[-1] if bi == 0 else _sample_replay_v3(replay, args.replay_priority, rng=rng)
+                mb = mb_by_ncv.get(ep_b["ncv"], args.mb_12)
+                st_b = train_base_step(
+                    policy,
+                    policy_ema,
+                    aux,
+                    opt,
+                    ep_b,
+                    chunk_len=args.chunk_len,
+                    micro_batch=mb,
+                    oracle_coef=orc_w,
+                    world_coef=args.world_coef,
+                    tr_coef=args.tr_coef if not in_warmup else 0.0,
+                    blind_dag_start=args.blind_dag_start,
+                    blind_dag_mult=args.blind_dag_mult,
+                    tail_weight_max=args.tail_weight_max,
+                    amp=args.amp,
+                    device=device,
+                )
+                base_stats.append(st_b)
 
             soft_update(policy, policy_ema, args.tau_ema)
             if it == args.warmup_iters:
