@@ -1190,6 +1190,7 @@ def train_tree_rl_step(
     kl_coef: float,
     ent_coef: float,
     clip_eps: float = 0.20,
+    max_branch_chunk: Optional[int] = None,
     amp: bool,
     device: torch.device,
 ) -> dict[str, float]:
@@ -1209,6 +1210,10 @@ def train_tree_rl_step(
     opt.zero_grad(set_to_none=True)
 
     mu_step = max(1, min(int(micro_units), Bf))
+    if max_branch_chunk is not None:
+        br_step = max(1, min(int(max_branch_chunk), K_pol))
+    else:
+        br_step = 2 if ep["ncv"] >= 48 else (4 if ep["ncv"] >= 24 else K_pol)
     ppo_vals, awr_vals, kl_vals, clip_vals = [], [], [], []
 
     for u0 in range(0, Bf, mu_step):
@@ -1216,8 +1221,9 @@ def train_tree_rl_step(
         Bu = u1 - u0
         scale_u = float(Bu) / float(Bf)
         orig_idx = idx_b[u0:u1]
+        N_tok = ep["ncv"] + ep["nmv"]
 
-        # Reconstruct exact prefix states up to s_start for these Bu units, then expand across K_pol!
+        # Reconstruct exact prefix states up to s_start once per unit micro-batch
         if s_start > 0:
             p_cv0 = ep["cv_obs"][orig_idx, :s_start].to(device=device, dtype=torch.float32)
             p_mv0 = ep["mv_obs"][orig_idx, :s_start].to(device=device, dtype=torch.float32)
@@ -1227,107 +1233,139 @@ def train_tree_rl_step(
             with torch.no_grad(), torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp and device.type == "cuda"):
                 _, _, _, _, _, gh_b, ms_b, ps_b = policy.forward_seq(p_cv0, p_mv0, p_pr0, p_cm0, p_mm0)
                 _, _, _, _, _, e_gh_b, e_ms_b, e_ps_b = policy_ema.forward_seq(p_cv0, p_mv0, p_pr0, p_cm0, p_mm0)
-            N_tok = ep["ncv"] + ep["nmv"]
-            rep_k = torch.arange(Bu, device=device).repeat_interleave(K_pol)
-            gh0 = gh_b.reshape(2, Bu, N_tok, policy.d)[:, rep_k].reshape(2, Bu * K_pol * N_tok, policy.d).contiguous()
-            ms0 = ms_b[rep_k].contiguous()
-            ps0 = dataclasses.replace(ps_b, ema=ps_b.ema[rep_k].contiguous(), km_ring=ps_b.km_ring[rep_k].contiguous())
-            e_gh0 = e_gh_b.reshape(2, Bu, N_tok, policy.d)[:, rep_k].reshape(2, Bu * K_pol * N_tok, policy.d).contiguous()
-            e_ms0 = e_ms_b[rep_k].contiguous()
-            e_ps0 = dataclasses.replace(e_ps_b, ema=e_ps_b.ema[rep_k].contiguous(), km_ring=e_ps_b.km_ring[rep_k].contiguous())
         else:
-            gh0 = ms0 = ps0 = e_gh0 = e_ms0 = e_ps0 = None
-
-        # Assemble [ctx prefix (repeated K_pol) + H_f branch trajectory] -> shape (Bu * K_pol, ctx + H_f, ...)
-        b_cv = rec["cv_obs"][u0:u1].to(device=device, dtype=torch.float32)  # (Bu, K_pol, H_f, ncv, 20)
-        b_mv = rec["mv_obs"][u0:u1].to(device=device, dtype=torch.float32)
-        b_pr = rec["pair"][u0:u1].to(device=device, dtype=torch.float32)
-        b_cm = rec["cm"][u0:u1].to(device=device, dtype=torch.float32)
-        b_mm = rec["mm"][u0:u1].to(device=device, dtype=torch.float32)
+            gh_b = ms_b = ps_b = e_gh_b = e_ms_b = e_ps_b = None
 
         if ctx > 0:
-            c_cv = ep["cv_obs"][orig_idx, s_start:k0].to(device=device, dtype=torch.float32)[:, None].expand(-1, K_pol, -1, -1, -1)
-            c_mv = ep["mv_obs"][orig_idx, s_start:k0].to(device=device, dtype=torch.float32)[:, None].expand(-1, K_pol, -1, -1, -1)
-            c_pr = ep["pair"][orig_idx, s_start:k0].to(device=device, dtype=torch.float32)[:, None].expand(-1, K_pol, -1, -1, -1)
-            c_cm = ep["cm"][orig_idx, s_start:k0].to(device=device, dtype=torch.float32)[:, None].expand(-1, K_pol, -1, -1)
-            c_mm = ep["mm"][orig_idx, s_start:k0].to(device=device, dtype=torch.float32)[:, None].expand(-1, K_pol, -1, -1)
-            cv_in = torch.cat((c_cv, b_cv), dim=2).reshape(Bu * K_pol, ctx + H_f, ep["ncv"], 20)
-            mv_in = torch.cat((c_mv, b_mv), dim=2).reshape(Bu * K_pol, ctx + H_f, ep["nmv"], 8)
-            pr_in = torch.cat((c_pr, b_pr), dim=2).reshape(Bu * K_pol, ctx + H_f, ep["ncv"], ep["nmv"])
-            cm_in = torch.cat((c_cm, b_cm), dim=2).reshape(Bu * K_pol, ctx + H_f, ep["ncv"])
-            mm_in = torch.cat((c_mm, b_mm), dim=2).reshape(Bu * K_pol, ctx + H_f, ep["nmv"])
+            c_cv_u = ep["cv_obs"][orig_idx, s_start:k0].to(device=device, dtype=torch.float32)
+            c_mv_u = ep["mv_obs"][orig_idx, s_start:k0].to(device=device, dtype=torch.float32)
+            c_pr_u = ep["pair"][orig_idx, s_start:k0].to(device=device, dtype=torch.float32)
+            c_cm_u = ep["cm"][orig_idx, s_start:k0].to(device=device, dtype=torch.float32)
+            c_mm_u = ep["mm"][orig_idx, s_start:k0].to(device=device, dtype=torch.float32)
         else:
-            cv_in = b_cv.reshape(Bu * K_pol, H_f, ep["ncv"], 20)
-            mv_in = b_mv.reshape(Bu * K_pol, H_f, ep["nmv"], 8)
-            pr_in = b_pr.reshape(Bu * K_pol, H_f, ep["ncv"], ep["nmv"])
-            cm_in = b_cm.reshape(Bu * K_pol, H_f, ep["ncv"])
-            mm_in = b_mm.reshape(Bu * K_pol, H_f, ep["nmv"])
+            c_cv_u = c_mv_u = c_pr_u = c_cm_u = c_mm_u = None
 
-        with torch.no_grad(), torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp and device.type == "cuda"):
-            mu_ema_all, lstd_ema_all, _, _, _, _, _, _ = policy_ema.forward_seq(
-                cv_in, mv_in, pr_in, cm_in, mm_in, gru_h0=e_gh0, ms_ema0=e_ms0, pair_state0=e_ps0, t_offset=s_start
-            )
-            mu_ema = mu_ema_all[:, ctx:].float().reshape(Bu, K_pol, H_f, ep["nmv"])
-            lstd_ema = lstd_ema_all[:, ctx:].float().reshape(Bu, K_pol, H_f, ep["nmv"])
-            del mu_ema_all, lstd_ema_all, e_gh0, e_ms0, e_ps0
-
-        with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp and device.type == "cuda"):
-            mu_all, lstd_all, _, _, _, _, _, _ = policy.forward_seq(
-                cv_in, mv_in, pr_in, cm_in, mm_in, gru_h0=gh0, ms_ema0=ms0, pair_state0=ps0, t_offset=s_start, grad_ckpt=True
-            )
-
-        mu = mu_all[:, ctx:].float().reshape(Bu, K_pol, H_f, ep["nmv"])
-        lstd = lstd_all[:, ctx:].float().reshape(Bu, K_pol, H_f, ep["nmv"])
-        mm = b_mm  # (Bu, K_pol, H_f, nmv)
-
-        a_raw = rec["a_raw"][u0:u1].to(device=device, dtype=torch.float32)
-        a_exec = rec["a_exec"][u0:u1].to(device=device, dtype=torch.float32)
-        old_lp = rec["old_lp"][u0:u1].to(device=device, dtype=torch.float32)
-        adv = rec["adv"][u0:u1].to(device=device, dtype=torch.float32)
+        # Precompute exact unit-level denominators so branch micro-batching has bit-identical gradients!
         gap_w = rec["gap_w"][u0:u1].to(device=device, dtype=torch.float32)  # (Bu,)
         best_g = rec["best_g"][u0:u1].to(device=device, dtype=torch.long)
         awr_w = rec["awr_w"][u0:u1].to(device=device, dtype=torch.float32)  # (Bu,)
+        mm_u_all = rec["mm"][u0:u1].to(device=device, dtype=torch.float32)  # (Bu, K_pol, H_f, nmv)
 
-        # 1. Exact Clipped PPO/GRPO loss on stochastic branches 1..n_ppo_br-1
-        l_ppo = torch.zeros((), device=device)
-        l_ent = torch.zeros((), device=device)
-        clip_frac = 0.0
-        if ppo_coef > 0.0 and n_ppo_br > 1:
-            new_lp, ent = _mv_mean_log_prob(
-                a_raw[:, 1:n_ppo_br], mu[:, 1:n_ppo_br], lstd[:, 1:n_ppo_br], mm[:, 1:n_ppo_br]
-            )
-            old_lp_s = old_lp[:, 1:n_ppo_br]
-            adv_s = adv[:, 1:n_ppo_br]
-            ratio = (new_lp - old_lp_s).clamp(-4.0, 4.0).exp()
-            surr1 = ratio * adv_s
-            surr2 = ratio.clamp(1.0 - clip_eps, 1.0 + clip_eps) * adv_s
-            gw = gap_w[:, None, None]
-            l_ppo = -(torch.minimum(surr1, surr2) * gw).sum() / (gw.expand_as(surr1).sum().clamp_min(1.0))
-            l_ent = ent.mean()
-            clip_frac = float(((ratio - 1.0).abs() > clip_eps).float().mean().item())
+        ppo_denom = float((gap_w.sum() * max(1, n_ppo_br - 1) * H_f).clamp_min(1.0).item())
+        ent_denom = float(max(1, Bu * max(1, n_ppo_br - 1) * H_f))
+        ar_u = torch.arange(Bu, device=device)
+        awr_denom = float(((awr_w * gap_w)[:, None, None] * mm_u_all[ar_u, best_g]).sum().clamp_min(1.0).item())
+        kl_denom = float(mm_u_all.sum().clamp_min(1.0).item())
 
-        # 2. Best-of-K Realizable Self-Imitation (AWR) on winning branch g* (whenever J_best < J_det)
-        l_awr = torch.zeros((), device=device)
-        if awr_coef > 0.0 and bool((awr_w > 0.0).any()):
-            ar = torch.arange(Bu, device=device)
-            a_det_win = torch.tanh(mu[ar, best_g]) * mm[ar, best_g]  # (Bu, H_f, nmv)
-            a_tgt_win = a_exec[ar, best_g]
-            w_win = (awr_w * gap_w)[:, None, None] * mm[ar, best_g]
-            l_awr = (F.smooth_l1_loss(a_det_win, a_tgt_win, beta=0.08, reduction="none") * w_win).sum() / w_win.sum().clamp_min(1.0)
+        u_ppo_sum = 0.0
+        u_awr_sum = 0.0
+        u_kl_sum = 0.0
+        u_clip_num = 0.0
+        u_clip_den = 0.0
 
-        # 3. Size-invariant analytic Gaussian KL trust region to EMA anchor
-        std_cur = lstd.exp()
-        std_ema = lstd_ema.exp()
-        kl_j = (lstd_ema - lstd) + (std_cur.square() + (mu - mu_ema).square()) / (2.0 * std_ema.square().clamp_min(1e-6)) - 0.5
-        l_kl = (kl_j * mm).sum() / mm.sum().clamp_min(1.0)
+        for g0 in range(0, K_pol, br_step):
+            g1 = min(g0 + br_step, K_pol)
+            Kg = g1 - g0
 
-        loss = (ppo_coef * l_ppo + awr_coef * l_awr + kl_coef * l_kl - ent_coef * l_ent) * scale_u
-        loss.backward()
+            if s_start > 0:
+                assert gh_b is not None and ms_b is not None and ps_b is not None
+                assert e_gh_b is not None and e_ms_b is not None and e_ps_b is not None
+                rep_k = torch.arange(Bu, device=device).repeat_interleave(Kg)
+                gh0 = gh_b.reshape(2, Bu, N_tok, policy.d)[:, rep_k].reshape(2, Bu * Kg * N_tok, policy.d).contiguous()
+                ms0 = ms_b[rep_k].contiguous()
+                ps0 = dataclasses.replace(ps_b, ema=ps_b.ema[rep_k].contiguous(), km_ring=ps_b.km_ring[rep_k].contiguous())
+                e_gh0 = e_gh_b.reshape(2, Bu, N_tok, policy.d)[:, rep_k].reshape(2, Bu * Kg * N_tok, policy.d).contiguous()
+                e_ms0 = e_ms_b[rep_k].contiguous()
+                e_ps0 = dataclasses.replace(e_ps_b, ema=e_ps_b.ema[rep_k].contiguous(), km_ring=e_ps_b.km_ring[rep_k].contiguous())
+            else:
+                gh0 = ms0 = ps0 = e_gh0 = e_ms0 = e_ps0 = None
 
-        ppo_vals.append(float(l_ppo.item()))
-        awr_vals.append(float(l_awr.item()))
-        kl_vals.append(float(l_kl.item()))
-        clip_vals.append(clip_frac)
+            b_cv = rec["cv_obs"][u0:u1, g0:g1].to(device=device, dtype=torch.float32)
+            b_mv = rec["mv_obs"][u0:u1, g0:g1].to(device=device, dtype=torch.float32)
+            b_pr = rec["pair"][u0:u1, g0:g1].to(device=device, dtype=torch.float32)
+            b_cm = rec["cm"][u0:u1, g0:g1].to(device=device, dtype=torch.float32)
+            b_mm = mm_u_all[:, g0:g1]
+
+            if ctx > 0:
+                assert c_cv_u is not None and c_mv_u is not None and c_pr_u is not None and c_cm_u is not None and c_mm_u is not None
+                cv_in = torch.cat((c_cv_u[:, None].expand(-1, Kg, -1, -1, -1), b_cv), dim=2).reshape(Bu * Kg, ctx + H_f, ep["ncv"], 20)
+                mv_in = torch.cat((c_mv_u[:, None].expand(-1, Kg, -1, -1, -1), b_mv), dim=2).reshape(Bu * Kg, ctx + H_f, ep["nmv"], 8)
+                pr_in = torch.cat((c_pr_u[:, None].expand(-1, Kg, -1, -1, -1), b_pr), dim=2).reshape(Bu * Kg, ctx + H_f, ep["ncv"], ep["nmv"])
+                cm_in = torch.cat((c_cm_u[:, None].expand(-1, Kg, -1, -1), b_cm), dim=2).reshape(Bu * Kg, ctx + H_f, ep["ncv"])
+                mm_in = torch.cat((c_mm_u[:, None].expand(-1, Kg, -1, -1), b_mm), dim=2).reshape(Bu * Kg, ctx + H_f, ep["nmv"])
+            else:
+                cv_in = b_cv.reshape(Bu * Kg, H_f, ep["ncv"], 20)
+                mv_in = b_mv.reshape(Bu * Kg, H_f, ep["nmv"], 8)
+                pr_in = b_pr.reshape(Bu * Kg, H_f, ep["ncv"], ep["nmv"])
+                cm_in = b_cm.reshape(Bu * Kg, H_f, ep["ncv"])
+                mm_in = b_mm.reshape(Bu * Kg, H_f, ep["nmv"])
+
+            with torch.no_grad(), torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp and device.type == "cuda"):
+                mu_ema_all, lstd_ema_all, _, _, _, _, _, _ = policy_ema.forward_seq(
+                    cv_in, mv_in, pr_in, cm_in, mm_in, gru_h0=e_gh0, ms_ema0=e_ms0, pair_state0=e_ps0, t_offset=s_start
+                )
+                mu_ema = mu_ema_all[:, ctx:].float().reshape(Bu, Kg, H_f, ep["nmv"])
+                lstd_ema = lstd_ema_all[:, ctx:].float().reshape(Bu, Kg, H_f, ep["nmv"])
+                del mu_ema_all, lstd_ema_all, e_gh0, e_ms0, e_ps0
+
+            with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp and device.type == "cuda"):
+                mu_all, lstd_all, _, _, _, _, _, _ = policy.forward_seq(
+                    cv_in, mv_in, pr_in, cm_in, mm_in, gru_h0=gh0, ms_ema0=ms0, pair_state0=ps0, t_offset=s_start, grad_ckpt=True
+                )
+
+            mu = mu_all[:, ctx:].float().reshape(Bu, Kg, H_f, ep["nmv"])
+            lstd = lstd_all[:, ctx:].float().reshape(Bu, Kg, H_f, ep["nmv"])
+
+            # 1. Exact Clipped PPO/GRPO slice on stochastic branches overlapping [1, n_ppo_br)
+            l_ppo = torch.zeros((), device=device)
+            l_ent = torch.zeros((), device=device)
+            p_lo = max(1, g0)
+            p_hi = min(n_ppo_br, g1)
+            if ppo_coef > 0.0 and p_hi > p_lo:
+                sl = slice(p_lo - g0, p_hi - g0)
+                a_raw_s = rec["a_raw"][u0:u1, p_lo:p_hi].to(device=device, dtype=torch.float32)
+                old_lp_s = rec["old_lp"][u0:u1, p_lo:p_hi].to(device=device, dtype=torch.float32)
+                adv_s = rec["adv"][u0:u1, p_lo:p_hi].to(device=device, dtype=torch.float32)
+                new_lp, ent = _mv_mean_log_prob(a_raw_s, mu[:, sl], lstd[:, sl], b_mm[:, sl])
+                ratio = (new_lp - old_lp_s).clamp(-4.0, 4.0).exp()
+                surr1 = ratio * adv_s
+                surr2 = ratio.clamp(1.0 - clip_eps, 1.0 + clip_eps) * adv_s
+                gw = gap_w[:, None, None]
+                l_ppo = -(torch.minimum(surr1, surr2) * gw).sum() / ppo_denom
+                l_ent = ent.sum() / ent_denom
+                u_clip_num += float(((ratio - 1.0).abs() > clip_eps).float().sum().item())
+                u_clip_den += float(ratio.numel())
+
+            # 2. Best-of-K Realizable Self-Imitation (AWR) on winning branch g* falling inside [g0, g1)
+            l_awr = torch.zeros((), device=device)
+            if awr_coef > 0.0:
+                in_win = (awr_w > 0.0) & (best_g >= g0) & (best_g < g1)
+                if bool(in_win.any()):
+                    wi = in_win.nonzero().flatten()
+                    gi = best_g[wi] - g0
+                    a_det_win = torch.tanh(mu[wi, gi]) * b_mm[wi, gi]
+                    a_tgt_win = rec["a_exec"][u0:u1][wi.cpu(), best_g[wi].cpu()].to(device=device, dtype=torch.float32)
+                    w_win = (awr_w[wi] * gap_w[wi])[:, None, None] * b_mm[wi, gi]
+                    l_awr = (F.smooth_l1_loss(a_det_win, a_tgt_win, beta=0.08, reduction="none") * w_win).sum() / awr_denom
+
+            # 3. Size-invariant analytic Gaussian KL trust region to EMA anchor
+            std_cur = lstd.exp()
+            std_ema = lstd_ema.exp()
+            kl_j = (lstd_ema - lstd) + (std_cur.square() + (mu - mu_ema).square()) / (2.0 * std_ema.square().clamp_min(1e-6)) - 0.5
+            l_kl = (kl_j * b_mm).sum() / kl_denom
+
+            loss = (ppo_coef * l_ppo + awr_coef * l_awr + kl_coef * l_kl - ent_coef * l_ent) * scale_u
+            loss.backward()
+
+            u_ppo_sum += float(l_ppo.item())
+            u_awr_sum += float(l_awr.item())
+            u_kl_sum += float(l_kl.item())
+            del mu_all, lstd_all, mu, lstd, mu_ema, lstd_ema, loss
+
+        ppo_vals.append(u_ppo_sum)
+        awr_vals.append(u_awr_sum)
+        kl_vals.append(u_kl_sum)
+        clip_vals.append(u_clip_num / max(1.0, u_clip_den))
 
     gn = float(nn.utils.clip_grad_norm_(policy.parameters(), 1.5).item())
     opt.step()
