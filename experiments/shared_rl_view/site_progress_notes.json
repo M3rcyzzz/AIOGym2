@@ -1,121 +1,127 @@
 {
- "as_of": "2026-12-10T16:15:00+08:00",
+ "as_of": "2026-12-10T21:25:00+08:00",
  "status": {
-  "pill": "DenseAPC v2.2 live: 8.5M multi-size 7-track record +32.65 (24×10 +12.3 [m+55], mech-heldout +19.9) · 25M mech-heldout +17.3 [m+67]",
-  "pill_zh": "DenseAPC v2.2 双卡开跑：8.5M 全规模创 7 赛道新高 +32.65（24×10 +12.3 [中位 +55]、留出机理 +19.9）· 25M 留出机理 +17.3 [中位 +67]"
+  "pill": "DenseAPC v2.2 running: 8.5M multi-size at 33.7, 25M at 32.1 (7-track) · public release remains 131M 15B r50 (46.4)",
+  "pill_zh": "DenseAPC v2.2 训练中：8.5M 全规模 7 赛道 33.7、25M 为 32.1 · 公开版仍为 131M 15B r50（46.4）"
  },
  "insights": {
-  "finding_title": "Matches Static-model MPC on 6 industrial plants (89.7 vs. 90.3) and leads strongly under drift.",
-  "finding": "Under ±35%–65% drift on 720-step AIOGym Bench, Stage 15B r50 stays 100% safe across 6 industrial scenes and leads Static-model MPC on permanent drift (66.3 vs. 39.2), NeqSim (83.0 vs. 32.3), and DWSIM (45.0 vs. −38.6). Across the 11 surviving MIT mechanistic scenes, it averages 76.0.",
-  "bottleneck_title": "Trails Static-model MPC on large MIMO, faults, blind pairing, and 3 tripped plants (−12.2 overall).",
-  "bottleneck": "7-track mean is 46.4 vs. Static-model MPC 58.6 (+4.3 over r82). Gaps concentrate on synth-12x5/24x10/48x20 (54.0 / 27.4 / 26.9), concurrent faults (25.2), blind pairing (−11.6), and 3 trips on 14 MIT scenes (boiler, btcol, fccu).",
-  "next_title": "DenseAPC v2 is training on the recalibrated benchmark to close those gaps.",
-  "next": "Keeps one standalone deployment network, adding pure-neural multi-lag pairing memory (1–128 steps), fault/drift Online DAgger across 18 training plants, and a calibrated per-CV Critic with an EMA trust region."
+  "finding_title": "Performs close to Static-model MPC on 6 industrial plants and higher under severe drift.",
+  "finding": "On the 720-step AIOGym Bench with ±35%–65% drift, the published 131M checkpoint (Stage 15B r50) completes all 6 industrial plants without tripping (89.7 vs. Static-model MPC 90.3) and records higher scores when dynamics shift away from t=0: permanent drift 12×5 (66.3 vs. 39.2), NeqSim (83.0 vs. 32.3), and DWSIM (45.0 vs. −38.6). Across the 11 of 14 MIT mechanistic plants where it does not trip, its mean score is 76.0.",
+  "bottleneck_title": "Trails Static-model MPC by 12.2 points overall across large MIMO, faults, blind control, and 3 trips.",
+  "bottleneck": "Across the 7 main tracks, Stage 15B r50 averages 46.4 versus Static-model MPC's 58.6 (compared with 42.1 at r82). Lower scores concentrate on standard and large synthetic plants (12×5 / 24×10 / 48×20 at 54.0 / 27.4 / 26.9 vs. 69.8 / 62.4 / 39.4), concurrent faults (25.2 vs. 46.1), blind pairing (−11.6), and 3 safety trips among the 14 MIT mechanistic plants (boiler, btcol, fccu).",
+  "next_title": "DenseAPC v2.2 is testing whether tail weighting and pure-neural pairing memory narrow these gaps.",
+  "next": "Keeping the same standalone deployment interface, DenseAPC v2 replaces DeltaNet with a 1–128 step pure-neural pairing memory and trains via Online DAgger plus a per-CV Critic. At 8.5M and 25M parameters, v2.1 and v2.2 have lifted blind pairing from −11.6 to 15.5–25.4 and matched or exceeded 131M on several 12×5 and industrial tracks, while overall 7-track means (32.1–33.7) still trail the 131M release and remain under investigation."
  },
  "insights_zh": {
-  "finding_title": "漂移与商业仿真大幅领先，6 族工业机理基本打平静态模型MPC。",
-  "finding": "在真实 ±35%–65% 漂移的 720 步 AIOGym Bench 上，公开版 15B r50 在 6 族工业机理拿 89.7（vs 静态模型MPC 90.3，零跳停），并在永久漂移（66.3 vs 39.2）、NeqSim（83.0 vs 32.3）和 DWSIM（45.0 vs −38.6）大幅胜出；14 族留出机理中 11 台安全单元均分 76.0。",
-  "bottleneck_title": "大尺寸多变量、故障、盲控及 3 台跳停机理仍有 12.2 分差距。",
-  "bottleneck": "7 主赛道均分 46.4 vs 静态模型MPC 58.6（较 r82 提升 +4.3）。短板集中在 12×5/24×10/48×20 合成多变量（54.0 / 27.4 / 26.9）、并发故障（25.2）、盲控（−11.6）以及留出机理中 3 台跳停单元（boiler、btcol、fccu）。",
-  "next_title": "下一代 DenseAPC v2 正在校准版考场上攻关上述短板。",
-  "next": "保持上线端单一纯神经网络不变，引入纯神经多滞后配对记忆（1–128 步）、覆盖 18 族漂移训练机理与盲控蒸馏的在线 DAgger，以及校准悲观逐 CV Critic 与 EMA 信任域。"
+  "finding_title": "在 6 族工业机理接近静态模型MPC，在强漂移场景得分高于参照。",
+  "finding": "在开启 ±35%–65% 漂移的 720 步 AIOGym Bench 上，公开版 131M 权重（15B r50）在 6 族工业机理均未发生跳停，均分为 89.7（静态模型MPC 为 90.3）。当装置特性偏离初始工作点时，其得分高于静态模型MPC：永久漂移 12×5 为 66.3（对照 39.2），NeqSim 为 83.0（对照 32.3），DWSIM 为 45.0（对照 −38.6）。在 14 族 MIT 留出机理中未跳停的 11 台装置上，均分为 76.0。",
+  "bottleneck_title": "7 赛道总均分低于静态模型MPC 12.2 分，差距集中在大规模、故障、盲控与 3 台跳停。",
+  "bottleneck": "在 7 条主赛道上，公开版 15B r50 均分为 46.4，低于静态模型MPC 的 58.6（较上一公开版 r82 的 42.1 上升 4.3 分）。差距主要集中在标准及大规模合成多变量（12×5 / 24×10 / 48×20 为 54.0 / 27.4 / 26.9，对照 69.8 / 62.4 / 39.4）、并发故障（25.2，对照 46.1）、隐藏配对盲控（−11.6），以及 14 族留出机理中发生跳停的 3 台装置（boiler、btcol、fccu）。",
+  "next_title": "DenseAPC v2.2 正在验证尾部加权与纯神经配对记忆能否缩小上述差距。",
+  "next": "在维持部署端单一独立网络的前提下，DenseAPC v2 用 1–128 步纯神经配对记忆替代了 DeltaNet，并采用在线 DAgger 加逐 CV Critic 训练。在 8.5M 与 25M 参数规模下，v2.1/v2.2 已将隐藏配对盲控由 −11.6 提升至 15.5–25.4，部分 12×5 与工业机理得分接近或高于 131M，但 7 赛道总均分（32.1–33.7）仍低于 131M 公开版，目前仍在持续观察。"
  },
  "timeline": [
   {
+   "date": "2026-12-10 21:25",
+   "tone": "good",
+   "text": "Ten hours into DenseAPC v2.2 on both GPUs, both smaller networks have improved over their v2.1 peaks while still trailing the frozen 131M public release (46.4) overall. On RTX 4090, 8.5M multi-size reached 33.74 on 7 tracks at iter 450 (synth-12x5 58.2, 24×10 18.6, 48×20 −4.4, fault 23.2, 14 MIT 10.0) and 33.47 at iter 500 (6 industrial plants 92.5 [median 93, 0 trips], blind 15.5, while 14 MIT dropped to 3.3). On RTX 5090, 25M multi-size reached 32.10 at iter 250 (14 MIT 21.0, industrial 83.8) and scored 29.17 at iter 400 (24×10 11.7, 14 MIT 17.7 with safety rising to 86% [12/14], while one industrial plant pulled the 6-plant mean to 61.0 [median 90]). Public weights on Hugging Face and ModelScope remain Stage 15B r50 pending stronger 7-track and 48×20 results.",
+   "text_zh": "DenseAPC v2.2 在双卡运行约 10 小时后，两路小参数模型均较各自 v2.1 峰值有所提升，但整体仍低于封板的 131M 公开版（46.4）。RTX 4090 上的 8.5M 全规模网络在第 450 轮 7 主赛道达到 33.74（标准 12×5 为 58.2、24×10 为 18.6、48×20 为 −4.4、并发故障 23.2、14 族留出机理 10.0），第 500 轮为 33.47（6 族工业机理升至 92.5 [中位 93，零跳停]、盲控 15.5，但留出机理回落至 3.3）。RTX 5090 上的 25M 全规模网络在第 250 轮达到 32.10（留出机理 21.0、工业机理 83.8），第 400 轮为 29.17（24×10 为 11.7、留出机理 17.7 且安全率升至 86% [12/14]，但 1 台工业装置拉低 6 族均值至 61.0 [中位 90]）。在 7 赛道均分与 48×20 进一步提升前，Hugging Face 与 ModelScope 公开权重继续保持 15B r50 不变。"
+  },
+  {
    "date": "2026-12-10 16:15",
    "tone": "good",
-   "text": "Merged DenseAPC v2.2 (PR #121: per-unit tail-risk upweighting up to 3.5×, prioritized replay for failing/tripped batches, 55%–60% 720-step rollouts, and a 20m pre-eval quiet-hours buffer) targeting the long-deadtime and high-gain tail units behind v2.1's mean-vs-median gap. Within 3–5 hours on both GPUs, RTX 4090 (8.5M multi-size, warm-started from v21c best.pt, now past iter 275 / 1.23M steps) shattered the all-time DenseAPC 7-track record at +32.65 (@ it150, beating 25M v2.1's 48h best of +31.82 with 3× fewer parameters) and followed with +32.02 (@ it200) and +31.40 (@ it250)—setting new DenseAPC records on synth-24x10 (+12.3, med +55), mech-heldout (+19.9, 79% safe), hardest gain quartile Keff q3 (+42.8; synth-12x5 +57.2), and blind unpaired +17.5 (@ it250). On RTX 5090 (25M multi-size, warm-started from v21-25m best.pt, now past iter 225 / 1.02M steps), iter 50 opened at +31.62 (mech-industrial +92.5) and iter 200 rebounded +3.12 to +29.50 with new 25M highs on mech-heldout (+17.3, med +67), synth-24x10 median (+54), synth-48x20 (−5.5, med +30), and fault-12x5 (+19.8, med +58).",
-   "text_zh": "合入 DenseAPC v2.2（PR #121：针对 v2.1 均值落后中位数根因——长纯滞后与高增益尾部坏例——引入最高 3.5× 逐装置尾部加权、困难回合优先回放、55%–60% 720 步长程训练及评测前 20 分钟静音缓冲）并双卡开跑。仅 3–5 小时内，RTX 4090（8.5M 首次全规模，自 v21c best.pt 热启动，已跨过第 275 轮 / 123 万步）于 it150 以 1/3 参数量刷新全项目 DenseAPC 7 赛道纪录至 +32.65（反超 25M v2.1 48h 峰值 +31.82），it200/250 续稳 +32.02 / +31.40，并连破大规模 24×10（+12.3，中位 +55）、14 族留出机理（+19.9，安全率 79%）、最难高增益四分位 Keff q3（+42.8；标准 12×5 +57.2）与盲控（+17.5 @ it250）多项纪录。RTX 5090（25M 全规模，已过第 225 轮 / 102 万步）首评 +31.62（工业机理 +92.5），it200 强势反弹 +3.12 至 +29.50，刷新 25M 留出机理新高 +17.3（中位 +67）、24×10 中位 +54、48×20 −5.5（中位 +30）与并发故障 +19.8（中位 +58）。"
+   "text": "Launched DenseAPC v2.2 (PR #121) on both GPUs to test whether per-unit tail weighting (up to 3.5×), prioritized replay on low-scoring batches, and 55%–60% 720-step rollouts reduce the −100 tail failures seen in v2.1. In the first 5 hours, the warm-started 8.5M multi-size run on RTX 4090 reached 32.65 on 7 tracks at iter 150 (holding 32.02 at iter 200 and 31.40 at iter 250, with 24×10 up to 12.3 and 14 MIT plants at 18.2–19.9). On RTX 5090, the 25M run opened at 31.62 (iter 50), dipped to 25.65–26.38 during initial warm-restart adaptation as one industrial unit dropped, and recovered to 29.50 at iter 200 (14 MIT plants 17.3, 48×20 −5.5).",
+   "text_zh": "在双卡启动 DenseAPC v2.2（PR #121），验证最高 3.5 倍逐装置尾部加权、低分批次优先回放与 55%–60% 720 步长程采样能否减少 v2.1 中的 −100 尾部失败。前 5 小时内，RTX 4090 上热启动的 8.5M 全规模网络在第 150 轮达到 7 赛道 32.65（第 200、250 轮分别为 32.02 与 31.40，其中 24×10 升至 12.3，14 族留出机理在 18.2–19.9 之间）。RTX 5090 上的 25M 网络首评为 31.62（第 50 轮），随后受热重启学习率与 1 台工业装置波动影响回落至 25.65–26.38，并在第 200 轮回升至 29.50（留出机理 17.3、48×20 为 −5.5）。"
   },
   {
    "date": "2026-12-10 10:30",
    "tone": "good",
-   "text": "Both DenseAPC v2.1 runs completed their full budgets cleanly with strong cosine-anneal finishes: RTX 5090 (25M multi-size, 48h done at iter 2178 / 9.71M steps) set a new all-time v2.1 7-track best of +31.82 at iter 1900 (synth-48x20 −2.8, mech-industrial +89.4, mech-heldout +14.0, fault +16.3, blind +9.5) and +31.74 at iter 2050—beating 131M 15B r50 on synth-12x5 (+54.3 vs. 54.0), mech-industrial (+91.0 vs. 89.7 & Static-model MPC 90.3), and blind unpaired (+15.7 vs. −11.6; peak +16.0 @ it1950), while pushing synth-24x10 to +9.9 (@ it1850) and synth-48x20 to −0.8 (med +32.0 @ it1950). RTX 4090 (8.5M v21d-mech-polish, 24h done at iter 3250 / 18.10M steps) pushed blind unpaired to an all-time project record of +25.4 (med +35.4 @ it3050, +37.0 pts ahead of 131M) and zero-shot 24×10 median to +53.3. Per-unit tail diagnostics are underway to close the remaining mean-vs-median gap in DenseAPC v2.2.",
-   "text_zh": "DenseAPC v2.1 双卡均满额圆满收官并在余弦退火末段连刷新高：RTX 5090（25M 全规模，48h 收官于第 2178 轮 / 971 万步）在 it1900 刷新全 7 赛道历史新高 +31.82（48×20 −2.8、工业机理 +89.4、留出机理 +14.0、故障 +16.3、盲控 +9.5），it2050 再达 +31.74——单权重同时反超 131M 公开版于标准 12×5（+54.3 vs 54.0）、6 族工业机理（+91.0 vs 89.7 及静态模型MPC 90.3）与盲控（+15.7 vs −11.6，it1950 峰值 +16.0），并把 24×10 推至 +9.9（@ it1850）、48×20 推至 −0.8（it1950 中位 +32.0）。RTX 4090（8.5M v21d，24h 收官于第 3250 轮 / 1810 万步）将盲控推至全项目纪录 +25.4（中位 +35.4 @ it3050，超 131M +37.0 分）、零样本 24×10 中位达 +53.3。现正针对 10–15% 尾部困难回合做逐装置诊断，筹备下一阶段 DenseAPC v2.2。"
+   "text": "Both DenseAPC v2.1 runs finished their full time budgets. On RTX 5090 (25M multi-size, 48h, iter 2178 / 9.71M steps), 7-track mean reached 31.82 at iter 1900 and 31.74 at iter 2050 (synth-12x5 54.3, industrial 91.0, 48×20 −0.8 with median 26.2, blind 15.7; 24×10 reached 9.9 at iter 1850). On RTX 4090 (8.5M v21d, 24h, iter 3250 / 18.10M steps), blind pairing reached 25.4 (median 35.4 at iter 3050), while fault and 14 MIT scores drifted down in the final iterations. Per-unit diagnostics traced the gap between medians (45–85) and means (~31) primarily to long-deadtime (56–128 step) and high-gain units scoring −100, motivating DenseAPC v2.2.",
+   "text_zh": "两路 DenseAPC v2.1 训练跑满预定预算。RTX 5090（25M 全规模，48 小时，第 2178 轮 / 971 万步）在 7 主赛道分别于第 1900 轮与第 2050 轮取得 31.82 与 31.74（标准 12×5 为 54.3、工业机理 91.0、48×20 为 −0.8 [中位 26.2]、盲控 15.7；24×10 在第 1850 轮为 9.9）。RTX 4090（8.5M v21d，24 小时，第 3250 轮 / 1810 万步）将盲控推至 25.4（第 3050 轮中位 35.4），但后期故障与 14 族留出机理分数有所回落。逐台排查确认均值（约 31）明显低于中位数（45–85）主要源于 56–128 步长纯滞后与高增益单元的 −100 失稳，由此设计了 DenseAPC v2.2。"
   },
   {
    "date": "2026-12-09 10:30",
    "tone": "good",
-   "text": "Overnight RTX 4090 (8.5M v21d-mech-polish, 16.56M steps, 18.6h/24h) shattered three all-time DenseAPC records across iter 2450–2950: blind unpaired-12x5 surged to +24.6 (@ it2550; +24.1 @ it2850; all-time median +37 @ it2800, 100% safe, +36.2 pts ahead of 131M 15B r50), 6 industrial mech climbed +22.7 pts from +59.6 to +82.3 (med +92 @ it2650, holding +77–80 across it2700–2950, 100% safe), zero-shot synth-24x10 hit +7.6 (@ it2700; all-time median +53 @ it2550 despite zero 24×10 training), and 7-track main climbed back to +29.86 (@ it2900). RTX 5090 (25M multi-size, it1760) completed its 4th straight compliant 00:00–10:30 CST quiet sleep (0% GPU, 21W, 33°C) and auto-resumes toward iter 2000 at 10:30 CST.",
-   "text_zh": "夜间 RTX 4090（8.5M v21d-mech-polish，1656 万步、18.6h/24h）在第 2450–2950 轮连破三项全项目纪录：盲控飙至历史新高 +24.6（@ it2550；it2850 稳在 +24.1；it2800 中位创新高 +37，零跳停，反超 131M 公开版达 +36.2 分），6 族工业机理自起步 +59.6 猛涨 +22.7 分至 +82.3（中位 +92 @ it2650，it2700–2950 稳居 +77–80，零跳停），从未训过 24×10 的零样本 24×10 飙至 +7.6（it2550 中位创全项目新高 +53），it2900 7 赛道总分回冲 +29.86。RTX 5090（25M 全规模，it1760）连续第 4 晚 100% 严守 00:00–10:30 CST 静音休眠（0% GPU、21W、33°C），于 10:30 CST 自动唤醒冲刺第 2000 轮。"
+   "text": "Overnight on RTX 4090, 8.5M v21d-mech-polish (iter 2450–2950, 16.56M steps) raised blind pairing to 24.6 (iter 2550; median 37 at iter 2800, 0 trips), lifted 6 industrial plants from 59.6 to 82.3 (iter 2650, holding 77–80 through iter 2950), and reached 7.6 on zero-shot 24×10 (iter 2700; 7-track mean 29.86 at iter 2900), while 48×20 remained negative without multi-size training. RTX 5090 (25M, iter 1760) completed its fourth 00:00–10:30 CST quiet sleep and resumed on schedule.",
+   "text_zh": "夜间 RTX 4090 上的 8.5M v21d-mech-polish（第 2450–2950 轮，1656 万步）将盲控提至 24.6（第 2550 轮；第 2800 轮中位 37，零跳停），6 族工业机理从起步的 59.6 升至 82.3（第 2650 轮，后续稳在 77–80），未训 24×10 下的零样本 24×10 达 7.6（第 2900 轮 7 赛道均分 29.86），而未训大尺寸的 48×20 仍为负分。RTX 5090（25M，第 1760 轮）完成连续第 4 晚 00:00–10:30 静音休眠并按时恢复。"
   },
   {
    "date": "2026-12-09 00:00",
    "tone": "good",
-   "text": "Late-evening large-MIMO and 8.5M breakthroughs: RTX 5090 (DenseAPC v2.1 25M, 7.88M steps, entering scheduled 00:00–10:30 CST quiet sleep after iter 1750) surged on large-scale MIMO—synth-24x10 logged 7 straight positive evals peaking at +7.8 (med +44.6 @ it1650), synth-48x20 reached −6.2 with 5 straight positive medians peaking at +29.1 (@ it1650), shift-12x5 hit a 25M record +57.4 (@ it1500), mech-heldout hit +15.6 (@ it1400), and mech-industrial rebounded to +88.2 (@ it1750, main +28.57). On RTX 4090 (24×7), 8.5M v21d-mech-polish (resumed from v21c it1900 with --eval-full and 42% mechanistic share) passed iter 2350 (13.6M steps): broke +30 on all 7 tracks at iter 2200 (+30.07, with zero-shot synth-24x10 +6.4 [med +34.8 @ it2250] despite zero 24×10/48×20 training), set all-time v2.1 highs on fault-12x5 (+30.9 @ it1950, +5.7 ahead of 131M 15B r50), synth-12x5 (+59.7 @ it2250, +5.7 ahead of 131M), and blind unpaired (+20.4, med +33.1 @ it2100, +32.0 ahead of 131M).",
-   "text_zh": "晚间双卡大尺寸与 8.5M 全赛道连刷纪录：RTX 5090（DenseAPC v2.1 25M，788 万步，it1750 落盘后准点进入 00:00–10:30 CST 静音休眠）在大尺寸多变量强势爆发——大规模 24×10 连续 7 轮正分、it1650 飙至新高 +7.8（中位 +44.6），超大规模 48×20 达 −6.2 且连续 5 轮中位正分（it1650 中位高达 +29.1），永久漂移于 it1500 创 25M 新高 +57.4、留出机理于 it1400 达 +15.6，it1750 工业机理强劲回升至 +88.2（7 赛道 +28.57）。同步 RTX 4090（24×7）8.5M v21d-mech-polish（从 v21c it1900 续训，开启全 8 赛道评测与 42% 机理配比）已跨过第 2350 轮（1360 万步）：it2200 首次以 8.5M 参数量实现 7 赛道总分破 +30（+30.07，零样本 24×10 飙至 +6.4 / it2250 中位 +34.8），并连刷并发故障 +30.9（@ it1950，超 131M +5.7 分）、标准 12×5 +59.7（@ it2250，超 131M +5.7 分）与盲控 +20.4（中位 +33.1 @ it2100，超 131M +32.0 分）。"
+   "text": "Before entering its 00:00–10:30 CST quiet window at iter 1750 (7.88M steps), the RTX 5090 25M run posted seven consecutive positive 24×10 evaluations (up to 7.8, median 44.6 at iter 1650), reached −6.2 on 48×20 (median 29.1), and recovered to 88.2 on 6 industrial plants (7-track mean 28.57). On RTX 4090, 8.5M v21d (resumed from v21c iter 1900 with 42% mechanistic share) reached 30.07 on 7 tracks at iter 2200, with single-eval highs of 30.9 on faults (iter 1950), 59.7 on synth-12x5 (iter 2250), and 20.4 on blind pairing (iter 2100).",
+   "text_zh": "RTX 5090 上的 25M 训练在进入 00:00–10:30 静音休眠前跑完第 1750 轮（788 万步）：24×10 连续 7 次评测为正（最高 7.8，第 1650 轮中位 44.6），48×20 升至 −6.2（中位 29.1），6 族工业机理回升至 88.2（7 赛道均分 28.57）。同步 RTX 4090 上的 8.5M v21d（从 v21c 第 1900 轮续训，机理占比 42%）在第 2200 轮 7 赛道达到 30.07，期间并发故障、标准 12×5 与盲控分别录得 30.9、59.7 与 20.4。"
   },
   {
    "date": "2026-12-08 15:35",
    "tone": "good",
-   "text": "Overnight breakthroughs on both GPUs: RTX 4090 (DenseAPC v2.1 8.5M v21c-from-best, light-Q 0.06/0.50) completed its 20h budget at iter 1921 (11.32M steps) with a new all-time v2.1 4-track best of +39.77 at iter 1900—beating the 15× larger 131M public 15B r50 on three tracks in a single checkpoint: synth-12x5 +57.2 (med +78.3 vs. 131M 54.0), fault-12x5 +26.8 (peak +27.0 @ it1700 vs. 25.2), and blind unpaired-12x5 +14.1 (peak +19.6 @ it1300 vs. −11.6, +25.7 pts ahead), alongside shift-12x5 +62.6 (peak +64.0) and mech-heldout +12.4. On RTX 5090 (25M multi-size, 3 straight compliant 00:00–10:30 CST quiet sleeps), hot-switching to light-Q (0.06/0.50) at iter 800 pushed 7-track mean past +30 to a new best +30.01 at iter 1150 (5.17M steps): synth-24x10 turned positive (+1.1, med +14.1, peak med +26.9), synth-48x20 surged to −12.2 (peak −11.2 @ it1250), blind unpaired turned strongly positive (+5.0, peak +10.1 @ it1050), and mech-industrial held +90.7 (peak +93.4 @ it450); now past iter 1315. Added live DenseAPC v2.1 curves and milestone columns to the exam lineage view.",
-   "text_zh": "双卡隔夜连破里程碑：RTX 4090（DenseAPC v2.1 8.5M v21c-from-best，轻 Q 0.06/0.50）满额跑完 20 小时预算至第 1921 轮（1132 万步），收官前第 1900 轮创 v2.1 四赛道新高 +39.77——单权重以 1/15 参数量在三条赛道同时反超 131M 公开版 15B r50：标准 12×5 +57.2（中位 +78.3 vs 54.0）、并发故障 +26.8（it1700 峰值 +27.0 vs 25.2）、盲控 +14.1（it1300 峰值 +19.6 vs −11.6，领先 +25.7 分），同时永久漂移 +62.6（峰值 +64.0）、留出机理 +12.4。RTX 5090（25M 全规模，连续三晚 100% 严守 00:00–10:30 CST 静音休眠）在 it800 热切轻 Q（0.06/0.50）后，于第 1150 轮（517 万步）冲破 +30 刷新 7 赛道新高 +30.01：大规模 24×10 首次转正（+1.1，中位 +14.1，峰值中位 +26.9）、超大规模 48×20 升至 −12.2（it1250 峰值 −11.2）、盲控强势转正（+5.0，it1050 峰值 +10.1）、6 族工业机理稳守 +90.7（it450 峰值 +93.4），现正跨过第 1315 轮继续余弦退火。官网同步上线 DenseAPC v2.1 实时进化曲线与 8 赛道对比列。"
+   "text": "On RTX 4090, DenseAPC v2.1 8.5M (v21c-from-best, q_coef 0.06, bc_floor 0.50) finished its 20h schedule at iter 1921 (11.32M steps), reaching 39.77 on the 4-track suite at iter 1900 (synth-12x5 57.2, fault 26.8, shift 62.6, 14 MIT plants 12.4, blind 14.1). On RTX 5090 (25M multi-size), switching to the same lighter Q weighting at iter 800 raised the 7-track mean to 30.01 at iter 1150 (5.17M steps: 24×10 1.1, 48×20 −12.2, blind 5.0, industrial 90.7). Added DenseAPC v2.1 trajectory tabs and columns to Section 03.",
+   "text_zh": "RTX 4090 上的 DenseAPC v2.1 8.5M（v21c-from-best，q_coef 0.06、bc_floor 0.50）跑完 20 小时至第 1921 轮（1132 万步），第 1900 轮在 4 主赛道达到 39.77（标准 12×5 为 57.2、并发故障 26.8、永久漂移 62.6、14 族留出机理 12.4、盲控 14.1）。RTX 5090（25M 全规模）在第 800 轮切换相同轻 Q 权重后，第 1150 轮（517 万步）7 赛道均分升至 30.01（24×10 为 1.1、48×20 为 −12.2、盲控 5.0、工业机理 90.7）。网站第 03 节同步补充了 DenseAPC v2.1 曲线页签与对比列。"
   },
   {
    "date": "2026-12-07 16:00",
    "tone": "good",
-   "text": "Dual-GPU afternoon surge across all tracks: RTX 5090 (DenseAPC v2.1 25M multi-size, 12 straight zero-crash full 8-track evals, past 3.07M steps) hit a new best 7-track mean +29.40 at iter 550 (mech-heldout +15.1, shift med +86, fault +20.2), pushed fault-12x5 to +21.1 (med +51) and mech-industrial med to +94 (+93.3, 5 straight evals beating Static-model MPC's +90.3) at iter 600, and broke out on large MIMO at iter 650 (synth-24x10 −1.1 [med +13], synth-48x20 −20.1 [med −34, +45 jump], synth-12x5 +52.7 [med +76]). On RTX 4090 (8.5M), light-Q ablation finished iter 2500 with a new blind unpaired-12x5 record of +21.6 (med +21, 100% safe, +33.2 pts ahead of 131M 15B r50); switching cleanly to an uncorrupted best.pt resume (v21c-from-best, q_coef=0.06, bc_floor=0.50) immediately set a new 8.5M 4-track record of +38.22 on its first eval (iter 650: synth +53.3, shift +62.6 [med +82], fault +21.2 [med +62], mech-heldout +15.8 [med +72]).",
-   "text_zh": "双卡午后全赛道再迎突破：RTX 5090（DenseAPC v2.1 25M 全规模，连续 12 次零蓝屏全 8 赛道评测、跨过 307 万步）第 550 轮刷新 7 赛道总分新高 +29.40（留出机理 +15.1、漂移中位 +86、故障 +20.2），第 600 轮故障飙至 +21.1（中位 +51）、工业机理中位冲上 +94（+93.3，连续 5 轮稳超静态模型MPC +90.3），第 650 轮大尺寸多变量大突破（24×10 升至 −1.1 [中位 +13]、48×20 升至 −20.1 [中位暴涨 +45 至 −34]、12×5 +52.7 [中位 +76]）。同步 RTX 4090（8.5M）轻 Q 消融第 2500 轮收官盲控创新高 +21.6（中位 +21、零跳停，领先 131M 15B r50 达 +33.2 分）；随后改从未受污染的 best.pt 续训（v21c-from-best，q_coef=0.06、bc_floor=0.50），首评（第 650 轮）即破 8.5M 主分历史新高 +38.22（合成 +53.3、漂移 +62.6 [中位 +82]、故障 +21.2 [中位 +62]、留出机理 +15.8 [中位 +72]）。"
+   "text": "On RTX 5090, DenseAPC v2.1 25M reached iter 650 (3.07M steps) without driver resets: 7-track mean rose to 29.40 at iter 550 (14 MIT 15.1, fault 20.2), industrial plants reached 93.3 at iter 600, and iter 650 moved 24×10 to −1.1 (median 13) and 48×20 to −20.1. On RTX 4090 (8.5M), the light-Q ablation finished iter 2500 with blind pairing at 21.6; resuming from the pre-drift best.pt (v21c-from-best, q_coef 0.06, bc_floor 0.50) opened at 38.22 on 4 tracks at iter 650 (synth 53.3, shift 62.6, fault 21.2, 14 MIT 15.8).",
+   "text_zh": "RTX 5090 上的 DenseAPC v2.1 25M 稳定推至第 650 轮（307 万步，连续 12 次评测无驱动重置）：第 550 轮 7 赛道均分升至 29.40（留出机理 15.1、故障 20.2），第 600 轮 6 族工业机理达 93.3，第 650 轮 24×10 升至 −1.1（中位 13）、48×20 升至 −20.1。RTX 4090（8.5M）轻 Q 消融于第 2500 轮收尾（盲控 21.6）；改从漂移前的 best.pt 续训（v21c-from-best，q_coef 0.06、bc_floor 0.50）后，第 650 轮首评在 4 赛道达到 38.22（标准 53.3、漂移 62.6、故障 21.2、留出机理 15.8）。"
   },
   {
    "date": "2026-12-07 12:00",
    "tone": "good",
-   "text": "RTX 5090 (DenseAPC v2.1 25M multi-size) auto-resumed at 10:30 CST and set a new best 7-track mean (+25.79, 8th straight zero-crash full 8-track eval) at iter 450 (2.01M steps): mech-industrial climbed 9 straight evals to +93.4 (med +93, 100% safe), now +3.1 pts ahead of Static-model MPC (+90.3) and +3.7 ahead of 131M 15B r50 (+89.7) with 5× fewer parameters; synth-24x10 median jumped +45 pts (−51→−6, mean −12.3), synth-48x20 median +17, shift-12x5 +54.3 (med +79), fault-12x5 med +49, and blind unpaired climbed to −26.0 (6th straight gain). On RTX 4090, the 8.5M light-Q ablation (q_coef=0.06, bc_floor=0.50) broke records across iter 2150–2350: blind unpaired-12x5 peaked at +17.9 (med +22–26, +29.5 ahead of 15B r50) and 14-plant mech-heldout climbed to +17.6 (med +82, 4 straight evals ≥+14.8 / med +72–82).",
-   "text_zh": "RTX 5090（DenseAPC v2.1 25M 全规模）在 10:30 CST 准点自动续训后，第 450 轮（201.5 万步，第 8 次零蓝屏全 8 赛道评测）再刷 7 赛道总分新高（+25.79）：6 族工业机理 9 连涨飙至 +93.4（中位 +93、零跳停），以 1/5 参数量领先静态模型MPC（+90.3）达 +3.1 分、领先 131M 15B r50（+89.7）达 +3.7 分；24×10 中位暴涨 +45（−51→−6，均值 −12.3），48×20 中位 +17，漂移 +54.3（中位 +79），故障中位 +49，盲控 6 连涨至 −26.0。同步 RTX 4090 8.5M 轻 Q-RL 消融（q_coef=0.06、bc_floor=0.50）在第 2150–2350 轮连破纪录：隐藏配对盲控达 +17.9（中位 +22–26，领先 15B r50 达 +29.5 分），14 族留出机理飙至 +17.6（中位 +82，连续 4 轮稳居 +14.8 以上 / 中位 +72–82）。"
+   "text": "After resuming at 10:30 CST, RTX 5090 (25M multi-size) reached 25.79 on 7 tracks at iter 450 (2.01M steps): 6 industrial plants rose to 93.4 (median 93, 0 trips), 24×10 improved to −12.3 (median −6), shift-12x5 reached 54.3, and blind pairing climbed to −26.0. On RTX 4090, the 8.5M light-Q ablation (q_coef 0.06, bc_floor 0.50) reached 17.9 on blind pairing and 17.6 on 14 MIT plants (median 82) across iters 2150–2350.",
+   "text_zh": "RTX 5090（25M 全规模）在 10:30 自动续训后，第 450 轮（201.5 万步）7 赛道均分升至 25.79：6 族工业机理升至 93.4（中位 93，零跳停），24×10 升至 −12.3（中位 −6），漂移 54.3，盲控升至 −26.0。RTX 4090 上的 8.5M 轻 Q 消融（q_coef 0.06、bc_floor 0.50）在第 2150–2350 轮将盲控提至 17.9、14 族留出机理提至 17.6（中位 82）。"
   },
   {
    "date": "2026-12-07 08:30",
    "tone": "good",
-   "text": "Overnight on RTX 4090 (24×7), DenseAPC v2.1 8.5M gate completed its full 2,000-iter (11.80M steps) curve with blind unpaired-12x5 surging to +16.3 (med +26 @ it1700) and +15.6 (med +27 @ it2000, 100% safe) and mech-heldout reaching +11.6 (med +64 @ it1700, 79% safe) while main plateaued near +30–31.6 (vs. +37.93 pre-RL). Switched RTX 4090 cleanly at it=2000 to a controlled light-Q ablation (q_coef=0.06, bc_floor=0.50), immediately pushing blind unpaired-12x5 to a new record +16.8 (med +22, +28.4 pts ahead of 131M 15B r50) at it=2050 and holding +11.6 at it=2100. RTX 5090 25M remained cleanly asleep through the 00:00–10:30 CST quiet window (0% GPU, 21W) and auto-resumes from iter 400 (+91.4 mech-industrial) at 10:30 CST.",
-   "text_zh": "夜间 RTX 4090（24×7）完成 DenseAPC v2.1 8.5M 门禁完整 2000 轮（1180 万步）曲线：隐藏配对盲控飙至 +16.3（中位 +26 @ it1700）与 +15.6（中位 +27 @ it2000，零跳停），14 族留出机理达 +11.6（中位 +64 @ it1700，安全率 79%），主分稳定在 +30–31.6 平台。收官 it=2000 后保留原目录并切换轻 Q-RL 单变量消融（q_coef=0.06、bc_floor=0.50），第 2050 轮盲控再创新高 +16.8（中位 +22，领先 131M 15B r50 达 +28.4 分），第 2100 轮保持 +11.6。RTX 5090 25M 旗舰全程严守 00:00–10:30 CST 静音休眠（0% GPU、21W），将于 10:30 CST 从第 400 轮（工业机理 +91.4）自动续训。"
+   "text": "Overnight on RTX 4090, DenseAPC v2.1 8.5M gate completed 2,000 iterations (11.80M steps): blind pairing rose to 15.6–16.3 (median 26–27, 0 trips) and 14 MIT plants reached 11.6 at iter 1700, while the 4-track mean stayed on a 30–31.6 plateau (below its 37.93 pre-RL checkpoint). Switching at iter 2000 to a lighter Q weighting (q_coef 0.06, bc_floor 0.50) brought blind pairing to 16.8 at iter 2050 and 11.6 at iter 2100. RTX 5090 remained idle through its 00:00–10:30 CST quiet window.",
+   "text_zh": "夜间 RTX 4090 完成 DenseAPC v2.1 8.5M 门禁 2000 轮（1180 万步）：盲控升至 15.6–16.3（中位 26–27，零跳停），14 族留出机理在第 1700 轮达 11.6，但 4 赛道均分停留在 30–31.6 平台（低于激活 Q 梯度前的 37.93）。随后在第 2000 轮切入轻 Q 消融（q_coef 0.06、bc_floor 0.50），第 2050、2100 轮盲控分别为 16.8 与 11.6。RTX 5090 按计划处于 00:00–10:30 静音休眠。"
   },
   {
    "date": "2026-12-07 00:15",
    "tone": "good",
-   "text": "DenseAPC v2.1 25M multi-size (RTX 5090, PR #110) finished iter 400 (1.75M steps, 7 straight zero-crash full 8-track evals) with a new best 7-track mean (+23.97) before entering scheduled 00:00–10:30 CST quiet sleep: mech-industrial climbed 8 straight evals to +91.4 (med +91, 100% safe), beating both Static-model MPC (+90.3) and 131M 15B r50 (+89.7) with 5× fewer parameters; mech-heldout flipped positive (+4.5, med +63, 79% safe) and fault-12x5 reached +18.4 (med +40 @ it400). On RTX 4090 (24×7), 8.5M gate hit double records at iter 1550–1600: blind unpaired-12x5 doubled to +11.7 / +11.0 (med +11, 100% safe, +23 pts ahead of 15B r50), fault-12x5 surged to +22.1 (med +55), main hit +33.91 (@ it1500), and Critic cf reached 0.83 (ev=0.99).",
-   "text_zh": "DenseAPC v2.1 25M 全规模（RTX 5090，PR #110）完成第 400 轮（175 万步、连续 7 次零蓝屏通关全 8 赛道评测）并刷新 7 赛道总分新高（+23.97），随后准点进入 00:00–10:30 CST 静音休眠：6 族工业机理 8 连涨飙至 +91.4（中位 +91、零跳停），以 1/5 参数量反超静态模型MPC（+90.3）与 131M 15B r50（+89.7）；14 族留出机理翻正至 +4.5（中位 +63、安全率 79%），故障赛道达 +18.4（第 400 轮中位 +40）。同步 RTX 4090 8.5M 门禁（24×7）在第 1550–1600 轮创双项新高：盲控翻倍并连稳 +11.7 / +11.0（中位 +11、零跳停，领先 15B r50 逾 23 分），故障飙至 +22.1（中位 +55），主分反弹至 +33.91（@ it1500），Critic 反事实符号精度突破 0.83（ev=0.99）。"
+   "text": "Before entering quiet sleep at iter 400 (1.75M steps), RTX 5090 (25M multi-size) raised its 7-track mean to 23.97: 6 industrial plants reached 91.4 (0 trips), 14 MIT plants turned positive at 4.5 (median 63, 79% safe), and faults reached 18.4. On RTX 4090, the 8.5M gate reached 11.0–11.7 on blind pairing and 22.1 on faults across iters 1550–1600, with 4-track mean at 33.91 (iter 1500) and Critic counterfactual sign accuracy at 0.83.",
+   "text_zh": "RTX 5090（25M 全规模）在进入静音休眠前完成第 400 轮（175 万步），7 赛道均分升至 23.97：6 族工业机理达 91.4（零跳停），14 族留出机理转正至 4.5（中位 63，安全率 79%），并发故障达 18.4。RTX 4090 8.5M 门禁在第 1550–1600 轮盲控达 11.0–11.7、并发故障达 22.1，第 1500 轮 4 赛道均分回升至 33.91，Critic 反事实符号精度升至 0.83。"
   },
   {
    "date": "2026-12-06 21:00",
    "tone": "good",
-   "text": "DenseAPC v2.1 25M multi-size (RTX 5090, PR #110) sailed through 3 straight full 8-track evals with zero WDDM crashes: iter 150 (612k steps) jumped +24.0 pts on 7 tracks to +22.73 (synth-12x5 +54.7 [med +77], shift +56.9, synth-24x10 med +22, mech-industrial +62.1), iter 172 unlocked the strict Critic gate (q_ev=0.96, cf=0.78, q steady 3.6–4.5), and iter 200 drove mech-industrial to +80.1 (100% safe, beating v2.0 24h EMA's +75.5 in 2.5h). Meanwhile RTX 4090 8.5M rebounded 4 straight evals post-PR #110 (+28.58 → +30.80 at iter 1400; blind +2.2 [med +12], logK MAE 0.70).",
-   "text_zh": "DenseAPC v2.1 25M 全规模（RTX 5090，PR #110）连续三次零蓝屏通关全 8 赛道评测：第 150 轮（61.2 万步）7 赛道总分单轮大涨 +24.0 至 +22.73（标准 12×5 +54.7 [m+77]、漂移 +56.9、24×10 中位翻正 +22、工业机理 +62.1），第 172 轮提前冲破严格 Critic 门控（q_ev=0.96、cf=0.78，q 稳在 3.6–4.5），第 200 轮工业机理飙至 +80.1（零跳停，2.5h 反超 v2.0 24h EMA 的 +75.5）。同步 RTX 4090 8.5M 在 PR #110 后连涨 4 轮（+28.58 → +30.80 @ it1400；盲控 +2.2 [m+12]，增益误差 0.70）。"
+   "text": "After the PR #110 evaluation and pessimism fixes, RTX 5090 (25M multi-size) completed three full 8-track evaluations without driver resets: iter 150 (612k steps) reached 22.73 on 7 tracks (synth-12x5 54.7, shift 56.9, industrial 62.1), the Critic gate opened at iter 172 (q_ev 0.96, cf 0.78), and iter 200 lifted 6 industrial plants to 80.1 (0 trips). On RTX 4090, 8.5M recovered across four evaluations after PR #110 (28.58 → 30.80 at iter 1400, blind pairing 2.2).",
+   "text_zh": "合入 PR #110 修复评测超时与软悲观匹配后，RTX 5090（25M 全规模）连续 3 次正常完成全 8 赛道评测：第 150 轮（61.2 万步）7 赛道均分升至 22.73（标准 12×5 为 54.7、漂移 56.9、工业机理 62.1），第 172 轮通过 Critic 门控（q_ev 0.96、cf 0.78），第 200 轮 6 族工业机理升至 80.1（零跳停）。RTX 4090 8.5M 在 PR #110 后连续 4 轮回升（28.58 → 第 1400 轮 30.80，盲控 2.2）。"
   },
   {
    "date": "2026-12-06 17:55",
    "tone": "good",
-   "text": "DenseAPC v2.1 8.5M gate (RTX 4090) broke positive on blind unpaired-12x5 (+5.9 [med +15, 100% safe] at iter 800, +17.5 ahead of 131M 15B r50) and unlocked its strict Critic gate at iter 811 (q_ev=0.98, cf=0.79) with q rock-steady at 4.8–5.3. Merged PR #110 to fix two issues caught in live patrol: (1) micro-batched CUDA evaluation + periodic sync eliminating RTX 5090 Windows WDDM 0x133 TDR crashes on 48×20 eval (verified bit-exact in 69s), and (2) matched actor soft-pessimism + balanced Q/BC weight (0.15 / 0.30) to stop post-RL valve freezing (rms 0.47→0.19); both RTX 4090 (from it1200) and RTX 5090 25M (from it50) are live.",
-   "text_zh": "DenseAPC v2.1 8.5M 门禁（RTX 4090）在第 800 轮盲控转正至 +5.9（中位 +15 / 零跳停，领先 131M 15B r50 达 +17.5 分），并于第 811 轮冲破严格 Critic 门控（q_ev=0.98、cf=0.79）且 q 值稳在 4.8–5.3。巡检定位并合入 PR #110 修复两项实测问题：（1）推理微批次与周期同步，根除 RTX 5090 在 48×20 评测触发的 WDDM 0x133 蓝屏（69s 实测逐位一致通过）；（2）Actor 改用匹配软悲观并平衡 Q/BC 权重（0.15 / 0.30），消除激活 Q-RL 后的阀位过度保守（rms 0.47→0.19）。双卡已同步热续训。"
+   "text": "On RTX 4090, DenseAPC v2.1 8.5M reached 5.9 on blind pairing at iter 800 (median 15, 0 trips) and passed its Critic gate at iter 811 (q_ev 0.98, cf 0.79). Merged PR #110 to fix two issues observed in live runs: (1) micro-batched CUDA evaluation to prevent Windows WDDM 0x133 TDR resets on 48×20 eval on RTX 5090, and (2) matching actor soft-pessimism with balanced Q/BC weights (0.15 / 0.30) after post-RL valve activity dropped (rms 0.47 → 0.19). Resumed both GPUs cleanly.",
+   "text_zh": "RTX 4090 上的 DenseAPC v2.1 8.5M 在第 800 轮盲控转正至 5.9（中位 15，零跳停），并于第 811 轮通过 Critic 门控（q_ev 0.98、cf 0.79）。合入 PR #110 修复两处实测问题：（1）推理微批次与周期同步，解决 RTX 5090 在 48×20 评测时触发 Windows WDDM 0x133 驱动重置；（2）将 Actor 改为与 Critic 一致的软悲观并调整 Q/BC 权重（0.15 / 0.30），缓解激活 Q-RL 后阀位动作偏保守（rms 由 0.47 降至 0.19）的问题。双卡已续跑。"
   },
   {
    "date": "2026-12-06 08:00",
    "tone": "good",
-   "text": "DenseAPC v2.1 8.5M gate (RTX 4090, --eval-ema) reached iter 575 (3.32M steps) with PR #107 VRAM trim holding steady at 11.1 GiB and 8–11s/update: iter 500–550 set new v2.1 highs on fault-12x5 (+25.3 [med +59], beating 131M 15B r50's 25.2 3× earlier than v2.0), shift-12x5 (+61.9 [med +82]), blind unpaired-12x5 (−14.4 [med −8], +16 pts in 100 iters), and mech-heldout median (+71). With Critic EV at 0.99 while 1-step counterfactual sign accuracy plateaued near 0.71, iter 600 will resume with --m-pert 2 --cf-weight 4.0 to break the pre-gate bootstrap deadlock before RTX 5090 wakes at 10:30 CST.",
-   "text_zh": "DenseAPC v2.1 8.5M 门禁（RTX 4090，--eval-ema）推进至第 575 轮（332 万步），PR #107 显存保护连续 225 轮稳控 11.1 GiB / 8–11s 更新：第 500–550 轮刷新多项 v2.1 新高——并发故障 fault-12x5 达 +25.3（中位 +59，较 v2.0 提前 3 倍反超 131M 15B r50 的 25.2）、漂移 +61.9（中位 +82）、盲控 100 轮飙升 +16 分至 −14.4（中位 −8）、留出机理中位达 +71。鉴于 Critic 解释方差已达 0.99 而单步反事实准确率停在 ~0.71，拟于第 600 轮热切 --m-pert 2 --cf-weight 4.0 破除门控前自举瓶颈，验证后于 10:30 同步应用至 RTX 5090。"
+   "text": "DenseAPC v2.1 8.5M gate on RTX 4090 reached iter 575 (3.32M steps) with PR #107 VRAM trimming keeping memory near 11.1 GiB (8–11s/update). Across iters 500–550, fault-12x5 reached 25.3 (median 59), shift-12x5 reached 61.9, and blind pairing improved to −14.4. Because Critic explained variance reached 0.99 while 1-step counterfactual sign accuracy stalled near 0.71, iter 600 will switch to 2-step perturbations (--m-pert 2 --cf-weight 4.0) to test whether sustained excitation helps pass the Critic gate.",
+   "text_zh": "RTX 4090 上的 DenseAPC v2.1 8.5M 门禁推进至第 575 轮（332 万步），PR #107 显存缓存回收使显存保持在 11.1 GiB 左右（每轮更新 8–11 秒）。第 500–550 轮并发故障达 25.3（中位 59）、漂移 61.9、盲控改善至 −14.4。由于 Critic 解释方差已达 0.99 但单步反事实符号精度停留在 0.71 附近，计划于第 600 轮切换 2 步持续扰动（--m-pert 2 --cf-weight 4.0），检验能否顺利通过 Critic 门控。"
   },
   {
    "date": "2026-12-06 05:00",
    "tone": "good",
-   "text": "DenseAPC v2.1 8.5M gate (RTX 4090, --eval-ema) surged to +37.74 on 4 tracks at iter 350 (5.7h / 1.98M steps — 3.4× faster than v2.0): mech-heldout jumped to +18.3 (med +59, 79% safe), fault-12x5 hit +19.8 (med +54), shift-12x5 +58.9 (med +82), synth-12x5 +53.9 (med +72), and NeuralPairMemory blind sign accuracy climbed to 77%. Merged PR #107 (CUDA cache high-water trim + adaptive belief chunking) and hot-resumed at iter 350, eliminating a 4× WDDM shared-memory slowdown (update latency 40s → 6–10s, VRAM capped ~11.1 GiB).",
-   "text_zh": "DenseAPC v2.1 8.5M 门禁（RTX 4090，--eval-ema）在第 350 轮（5.7h / 198 万步，较 v2.0 收敛提速 3.4×）冲上 4 主赛道新高 +37.74：14 族留出机理跃升至 +18.3（中位 +59 / 安全率 79%）、并发故障 +19.8（中位 +54）、永久漂移 +58.9（中位 +82）、标准 12×5 稳在 +53.9（中位 +72），纯神经配对记忆盲控准确率升至 77%。同期合入 PR #107（显存高水位缓存回收 + 长程自适应分块）并在第 350 轮零损热续训，根治 WSL2 显存溢出导致的 4× 降速（单轮更新耗时 40s → 6–10s，显存稳控 11.1 GiB）。"
+   "text": "DenseAPC v2.1 8.5M gate on RTX 4090 reached 37.74 on the 4-track suite at iter 350 (5.7h / 1.98M steps: 14 MIT 18.3 [79% safe], fault 19.8, shift 58.9, synth-12x5 53.9; NeuralPairMemory blind sign accuracy 77%). Merged PR #107 (CUDA cache high-water trim and adaptive chunking) and resumed at iter 350, resolving a WSL2 shared-memory slowdown (update latency dropped from ~40s to 6–10s, VRAM capped near 11.1 GiB).",
+   "text_zh": "RTX 4090 上的 DenseAPC v2.1 8.5M 门禁在第 350 轮（5.7 小时 / 198 万步）在 4 主赛道达到 37.74（14 族留出机理 18.3 [安全率 79%]、并发故障 19.8、永久漂移 58.9、标准 12×5 为 53.9，纯神经配对记忆盲控符号准确率 77%）。同期合入 PR #107（显存高水位回收与自适应分块）并原地续训，解决了 WSL2 显存溢出到共享内存引起的降速（单轮更新由约 40 秒降至 6–10 秒，显存稳在 11.1 GiB）。"
   },
   {
    "date": "2026-12-06 02:00",
    "tone": "good",
-   "text": "DenseAPC v2.1 8.5M gate (RTX 4090, --eval-ema) surged to +32.32 on 4 tracks in just 3h (iter 200, 1.06M steps): synth-12x5 hit +56.3 (med +75, matching v2.0's 24h raw score in 3h and beating 131M 15B r50's 54.0), shift-12x5 +60.0 (med +79), fault-12x5 +12.8, and mech-heldout turned positive at +0.3 (med +25, 79% safe). RTX 5090 (25M multi-size) hit synth-12x5 +14.5 / mech-industrial +14.9 at iter 50 and cleanly entered its 00:00–10:30 CST quiet sleep at iter 85 (auto-resumes 10:30 CST).",
-   "text_zh": "DenseAPC v2.1 8.5M 门禁（RTX 4090，--eval-ema）仅用 3 小时（第 200 轮 / 106 万步）即冲上 4 主赛道 +32.32：标准 12×5 达 +56.3（中位 +75，3 小时追平 v2.0 24 小时 raw 成绩并反超 131M 15B r50 的 54.0）、漂移 +60.0（中位 +79）、故障 +12.8、留出机理翻正至 +0.3（中位 +25 / 安全率 79%）。RTX 5090（25M 全规模）第 50 轮起步即达标准 +14.5 / 工业机理 +14.9，第 85 轮后于 00:00 准点进入 00:00–10:30 静音休眠（10:30 自动续跑）。"
+   "text": "DenseAPC v2.1 8.5M gate on RTX 4090 reached 32.32 on 4 tracks at iter 200 (3h / 1.06M steps: synth-12x5 56.3, shift 60.0, fault 12.8, 14 MIT 0.3 at 79% safe). RTX 5090 (25M multi-size) logged synth-12x5 14.5 and industrial 14.9 at iter 50, then entered its scheduled 00:00–10:30 CST quiet sleep at iter 85.",
+   "text_zh": "RTX 4090 上的 DenseAPC v2.1 8.5M 门禁在 3 小时（第 200 轮 / 106 万步）在 4 主赛道达到 32.32（标准 12×5 为 56.3、漂移 60.0、并发故障 12.8、14 族留出机理 0.3 [安全率 79%]）。RTX 5090（25M 全规模）第 50 轮标准与工业机理起步为 14.5 / 14.9，第 85 轮后按计划进入 00:00–10:30 静音休眠。"
   },
   {
    "date": "2026-12-05 22:45",
    "tone": "good",
-   "text": "Auditing DenseAPC v2's 24h best.pt across all 8 tracks revealed policy_ema beats raw weights on 7 of 8 tracks (+5.3 on 7-track mean to +37.8; synth-12x5 +61.4 [+7.4 over 131M 15B r50], mech-industrial +75.5 [med +91.5, 100% safe], blind unpaired-12x5 +8.8 [+20.4 over 15B r50], mech-heldout +26.3 [med +72.8]). Merged DenseAPC v2.1 (PR #103: soft-pessimistic Critic, exact 1-step CF, cosine LR, 30% 720-step rollouts, --eval-ema) and launched both RTX 5090 (25M multi-size, quiet 00:00–10:30 CST) and RTX 4090 (8.5M gate).",
-   "text_zh": "全 8 赛道体检证实 DenseAPC v2 24h 最佳权重的 policy_ema 在 7/8 赛道全面胜出（7 赛道均分暴涨 +5.3 至 +37.8：标准 12×5 达 +61.4 反超 131M 15B r50 +7.4 分、工业机理 +75.5 / 中位 +91.5 零跳停、盲控飙至 +8.8 领先 15B r50 达 +20.4 分、留出机理 +26.3 / 中位 +72.8）。已合入 DenseAPC v2.1（PR #103：软悲观 Critic、精确单步反事实、余弦学习率、30% 720 步混合长程与 --eval-ema），并双卡同步开训 RTX 5090（25M 全规模，00:00–10:30 自动静音）与 RTX 4090（8.5M 门禁）。"
+   "text": "Evaluating DenseAPC v2's 24h best.pt across all 8 tracks showed that policy_ema outperformed raw weights on 7 of 8 tracks (7-track mean 37.8 vs. 32.5: synth-12x5 61.4, industrial 75.5 [0 trips], blind 8.8, 14 MIT 26.3). Merged DenseAPC v2.1 (PR #103: soft-pessimistic Critic, exact 1-step counterfactuals, cosine LR decay, 30% 720-step rollouts, and --eval-ema) and launched fresh 25M (RTX 5090) and 8.5M (RTX 4090) runs.",
+   "text_zh": "在全 8 赛道复测 DenseAPC v2 24 小时最佳权重时发现，policy_ema 在 7/8 赛道高于实时权重（7 赛道均分 37.8 vs 32.5：标准 12×5 为 61.4、工业机理 75.5 [零跳停]、盲控 8.8、留出机理 26.3）。随后合入 DenseAPC v2.1（PR #103：软悲观 Critic、精确单步反事实、余弦学习率衰减、30% 720 步混合长程采样与 --eval-ema），并在 RTX 5090（25M 全规模）与 RTX 4090（8.5M 门禁）启动新一轮训练。"
   },
   {
    "date": "2026-12-04 23:34",
    "tone": "good",
-   "text": "DenseAPC v2 8.5M gate (RTX 4090) completed its 24h budget cleanly at iter 2113 (10.29M steps from scratch), peaking at +42.68 on the 4 main tracks at iter 2050 (within 2.5 pts of 131M Stage 15B r50's 45.2 with a 15× smaller model): synth-12x5 +56.3 (med +75.5, beats 131M 15B r50's 54.0), shift-12x5 +62.1 (peak +65.0 @ it2000), fault-12x5 +27.1 (beats 15B r50's 25.2), mech-heldout +25.1 (med +66.2, 79% safe), and blind unpaired-12x5 turned positive up to +7.7 (med +16.5 @ it1950, +19.3 ahead of 15B r50; NeuralPairMemory blind sign accuracy reached 92%).",
-   "text_zh": "DenseAPC v2 8.5M 门禁（RTX 4090）于第 2113 轮（从零训 1029 万步）圆满完成 24h 预算，第 2050 轮创 4 主赛道收官新高 +42.68（15 倍小模型距 131M 公开版 15B r50 同口径 45.2 仅差 2.5 分）：标准 12×5 达 +56.3（中位 +75.5，反超 131M 15B r50 的 54.0）、漂移 +62.1（it2000 峰值 +65.0）、并发故障 +27.1（反超 15B r50 的 25.2）、14 族留出机理 +25.1（中位 +66.2 / 安全率 79%）；隐藏配对盲控四度转正、it1950 峰值达 +7.7（中位 +16.5，领先 15B r50 达 +19.3 分；纯神经配对记忆盲控准确率摸高 92%）。"
+   "text": "DenseAPC v2 8.5M gate on RTX 4090 completed its 24h schedule at iter 2113 (10.29M steps from scratch), reaching 42.68 on the 4-track suite at iter 2050 (compared with 131M Stage 15B r50's 45.2 on the same 4 tracks): synth-12x5 56.3, shift-12x5 62.1 (65.0 at iter 2000), fault-12x5 27.1, 14 MIT 25.1 (79% safe), and blind pairing up to 7.7 (median 16.5 at iter 1950; NeuralPairMemory blind sign accuracy 92%).",
+   "text_zh": "RTX 4090 上的 DenseAPC v2 8.5M 门禁在第 2113 轮（从零训 1029 万步）完成 24 小时预算，第 2050 轮在 4 主赛道达到 42.68（同口径 131M 15B r50 为 45.2）：标准 12×5 为 56.3、漂移 62.1（第 2000 轮 65.0）、并发故障 27.1、14 族留出机理 25.1（安全率 79%），盲控在第 1950 轮达到 7.7（中位 16.5，纯神经配对记忆盲控符号准确率 92%）。"
   },
   {
    "date": "2026-12-04 19:00",
@@ -126,20 +132,20 @@
   {
    "date": "2026-12-04 16:00",
    "tone": "good",
-   "text": "DenseAPC v2 8.5M gate (RTX 4090) smashed through +40 to +40.34 on the 4 main tracks at iter 1450 (7.08M steps, +5.20 over it1250, within 4.9 pts of 131M 15B r50's 45.2): fault-12x5 hit +26.6 (beating 131M 15B r50's 25.2), blind unpaired-12x5 hit −3.7 (med +7, +7.9 ahead of 15B r50), shift-12x5 hit +61.8 (+22.6 ahead of Static-model MPC), mech-heldout surged to +21.4 (79% safe), and synth-12x5 hit +51.6 (med +74).",
-   "text_zh": "DenseAPC v2 8.5M 门禁（RTX 4090）在第 1450 轮（708 万步）强势冲破 +40，4 主赛道均值跃升至 +40.34（较 it1250 暴涨 +5.20，15 倍小模型已逼近 131M 公开版 15B r50 的同口径 45.2）：并发故障 fault-12x5 达 +26.6（反超 131M 15B r50 的 25.2）、盲控 −3.7（中位 +7，领先 15B r50 达 +7.9 分）、永久漂移 +61.8（领先静态模型MPC +22.6 分）、14 族留出机理飙至 +21.4（安全率 79%）、标准 12×5 达 +51.6（中位 +74）。"
+   "text": "DenseAPC v2 8.5M gate on RTX 4090 reached 40.34 on the 4-track suite at iter 1450 (7.08M steps, up 5.20 from iter 1250; vs. 131M 15B r50 at 45.2): fault-12x5 reached 26.6, blind pairing improved to −3.7 (median 7), shift-12x5 reached 61.8, 14 MIT plants reached 21.4 (79% safe), and synth-12x5 reached 51.6.",
+   "text_zh": "RTX 4090 上的 DenseAPC v2 8.5M 门禁在第 1450 轮（708 万步）4 主赛道达到 40.34（较第 1250 轮提升 5.20，同口径 131M 15B r50 为 45.2）：并发故障 26.6、盲控改善至 −3.7（中位 7）、永久漂移 61.8、14 族留出机理 21.4（安全率 79%）、标准 12×5 为 51.6。"
   },
   {
    "date": "2026-12-04 14:00",
    "tone": "good",
-   "text": "DenseAPC v2 8.5M gate (RTX 4090) broke out to a new 5-track best of +35.14 at iter 1250 (6.11M steps, +2.03 over it1150): shift-12x5 crossed +60.0 (med +81, +20.8 ahead of Static-model MPC 39.2), mech-heldout held +11.0 with a new median high of +61 (79% safe), fault-12x5 hit +21.4, synth-12x5 +48.2 (med +71), and blind unpaired-12x5 scored −7.3 (med +2, +4.3 ahead of 131M 15B r50).",
-   "text_zh": "DenseAPC v2 8.5M 门禁（RTX 4090）在第 1250 轮（611 万步）强势跃升至 5 赛道新高 +35.14（较 it1150 再涨 +2.03）：永久漂移 shift-12x5 破 +60.0（中位 +81，领先静态模型MPC 39.2 达 +20.8 分）、14 族留出机理稳在 +11.0 且中位刷新新高 +61（安全率 79%）、并发故障 +21.4、标准 12×5 +48.2（中位 +71）、盲控 −7.3（中位 +2，领先 131M 15B r50 达 +4.3 分）。"
+   "text": "DenseAPC v2 8.5M gate on RTX 4090 reached 35.14 on the 4-track suite at iter 1250 (6.11M steps, up 2.03 from iter 1150): shift-12x5 reached 60.0 (median 81), 14 MIT plants held 11.0 (median 61, 79% safe), fault-12x5 reached 21.4, synth-12x5 48.2, and blind pairing −7.3 (median 2).",
+   "text_zh": "RTX 4090 上的 DenseAPC v2 8.5M 门禁在第 1250 轮（611 万步）在 4 主赛道升至 35.14（较第 1150 轮上升 2.03）：永久漂移 60.0（中位 81）、14 族留出机理 11.0（中位 61，安全率 79%）、并发故障 21.4、标准 12×5 为 48.2、盲控 −7.3（中位 2）。"
   },
   {
    "date": "2026-12-04 12:28",
    "tone": "good",
-   "text": "DenseAPC v2 8.5M gate (RTX 4090) broke its 500-iter plateau with a new 5-track best of +33.11 at iter 1150 (5.61M steps: mech-heldout hit a new high of +11.5 [med +45, 79% safe], shift +55.5, synth +48.6 [med +70], fault +16.8); at iter 1050 its blind unpaired-12x5 peaked at −2.1 (med +12, 100% safe), beating 131M Stage 15B r50 (−11.6) by +9.5 pts. RTX 5090 (guomao) is synced to main and ready for v2.1 fixes before 25M scale-up.",
-   "text_zh": "DenseAPC v2 8.5M 门禁（RTX 4090）在第 1150 轮（561 万步）打破 500 轮平台期，创 5 赛道新高 +33.11（留出机理刷新新高 +11.5 / 中位 +45 / 安全率 79%，漂移 +55.5、标准 +48.6 / 中位 +70、故障 +16.8）；且第 1050 轮盲控赛道飙至 −2.1（中位 +12、零跳停），8.5M 小模型反超 131M 公开版 15B r50（−11.6）达 +9.5 分。5090（guomao）已同步最新主干，待合入 v2.1 修正后启 25M 主线。"
+   "text": "DenseAPC v2 8.5M gate on RTX 4090 moved past its 500-iter plateau to 33.11 at iter 1150 (5.61M steps: 14 MIT 11.5 [79% safe], shift 55.5, synth 48.6, fault 16.8); at iter 1050 blind pairing reached −2.1 (median 12, 0 trips). RTX 5090 was synced to main while awaiting the v2.1 fixes before launching 25M training.",
+   "text_zh": "RTX 4090 上的 DenseAPC v2 8.5M 门禁在第 1150 轮（561 万步）走出 500 轮平台期，4 赛道均分升至 33.11（留出机理 11.5 [安全率 79%]、漂移 55.5、标准 48.6、故障 16.8）；第 1050 轮盲控为 −2.1（中位 12，零跳停）。RTX 5090 已同步主干，待 v2.1 修正合入后启动 25M 训练。"
   },
   {
    "date": "2026-12-04 10:00",
@@ -186,8 +192,8 @@
   {
    "date": "2026-12-02 17:18",
    "tone": "bad",
-   "text": "Halted Stage 16 GRPO after ablations traced the 81-round plateau to 5 flaws (<3% SNR in scalar G=4 GRPO, near-dead DeltaNet, unexposed zone stiffness, blind SIGN mismatch, and 64-step lag cutoff); re-aligned charts to Stage 15B r50 and pivoted to dense black-box RL.",
-   "text_zh": "止损停掉第十六阶段 GRPO：消融定位了长平台期的五处硬伤（标量 GRPO 低信噪比、DeltaNet 接近失效、区间刚度未暴露、盲控 SIGN 错位与 64 步滞后截断）；全站重新对齐公开版 15B r50 并转向稠密梯度黑盒强化学习。"
+   "text": "Stopped Stage 16 GRPO after ablations linked its 81-round plateau to five structural factors: low signal-to-noise ratio (<3%) in scalar G=4 GRPO, weak DeltaNet updates, unexposed zone stiffness, blind SIGN mismatch, and a 64-step lag cutoff. Re-aligned published benchmarks to Stage 15B r50 and moved to dense-gradient black-box RL.",
+   "text_zh": "停止第十六阶段 GRPO 训练：消融分析将其 81 轮平台期归因于五项结构性因素（标量 GRPO 信噪比低于 3%、DeltaNet 更新偏弱、区间刚度未暴露、盲控符号位错位及 64 步滞后截断）。全站图表重新对齐至公开版 15B r50，研究转向稠密梯度黑盒强化学习。"
   },
   {
    "date": "2026-12-02 15:15",
@@ -204,8 +210,8 @@
   {
    "date": "2026-12-02 11:08",
    "tone": "good",
-   "text": "Closed Stage 15B at r60 (locking r50 as peak) after per-unit forensics isolated a 60.7-point chasm on slow integrating zone levels; merged PR #75 for universal integrating-zone coverage across all 9 generated families.",
-   "text_zh": "第十五阶段 B 于第 60 轮收官并锁定第 50 轮为峰值；逐台解剖坐实短板集中在积分区间液位慢漂（60.7 分鸿沟），合并 PR #75 覆盖全 9 类生成场景的积分液位。"
+   "text": "Closed Stage 15B at r60 and retained r50 as the release checkpoint after per-unit analysis identified a 60.7-point gap on slow integrating zone levels; merged PR #75 to include integrating-zone dynamics across all 9 generated training families.",
+   "text_zh": "第十五阶段 B 于第 60 轮结束并锁定第 50 轮为发布权重；逐台分析显示主要丢分集中在慢漂积分区间液位（相差 60.7 分），随后合入 PR #75 使全部 9 类生成训练场景均覆盖积分区间液位。"
   },
   {
    "date": "2026-12-02 07:45",
@@ -217,7 +223,7 @@
    "date": "2026-12-02 04:50",
    "tone": "good",
    "text": "Stage 15B r40 reached 44.56 on the prior 7-track 360-step suite (8-track 38.27), pushing synth-48x20 to 38.48 (surpassing Static-model MPC 37.66) and synth-24x10 to 35.12 with 0% trips.",
-   "text_zh": "第十五阶段 B 第 40 轮在旧版 360 步 7 主赛道升至 44.56（8 赛道 38.27），其中 48×20 达 38.48（首次反超静态模型MPC 37.66）、24×10 达 35.12，合成赛道全程零跳停。"
+   "text_zh": "第十五阶段 B 第 40 轮在旧版 360 步 7 主赛道升至 44.56（8 赛道 38.27），其中 48×20 达 38.48（首次高于静态模型MPC 37.66）、24×10 达 35.12，合成赛道全程零跳停。"
   },
   {
    "date": "2026-12-02 02:21",
@@ -259,12 +265,12 @@
    "date": "2026-12-01 14:42",
    "tone": "good",
    "text": "Stage 14 CRN-GRPO round-15 audit lifted 48×20 further to 26.02 (+2.01), shift-12x5 to a new high of 59.87, and mech-industrial to 61.21 (GasLib 101.94, 100% safe), while synth-12x5 (32.58) and blind (−2.08) oscillated back from r8 (7-track mean flat at 39.03 vs. r8 39.09). Diagnosis exposed two physics/RL bottlenecks: 1-step white noise is low-pass attenuated by 10–90 step plant time constants, and fixed kl_coef=0.015 to frozen r82 capped drift at RMS(Δmean) ≈ 0.09. Real 131M-weight measurements confirmed piecewise-constant 4–8 step block exploration multiplies grpo_std 2.56×–2.86× on 12×5 and 3.55×–7.52× on 48×20 with 0% trips and lower mean loss. Merged PR #64 (18/18 tests) and launched Stage 15 from s14_r8 (34.74 record) on cloud 96 GB Blackwell + local RTX 4090 with multi-scale block exploration (K=1/4/8) and a moving EMA trust region (--ref-ema 0.9985, kl_coef=0.006).",
-   "text_zh": "第十四阶段第 15 轮全 8 赛道复测将 48×20 续拉至 26.02（+2.01）、漂移推至 59.87 新高、工业机理稳在 61.21（GasLib 101.94、100% 零跳停），但标准 12×5（32.58）与盲控（−2.08）较第 8 轮回摆，7 赛道均分停在 39.03（与第 8 轮 39.09 持平）。随即定位两处本质瓶颈：单步白噪声被物理装置低通滤除，且永久锚定旧 r82 的 kl_coef=0.015 把策略锁死在半径 0.09 内。用真实 1.31 亿参数权重实测证实：4–8 步分块持续探索可在 0% 跳停前提下把 12×5 信号标准差放大 2.56–2.86 倍、48×20 暴涨 3.55–7.52 倍且平均代价更低。现已合入 PR #64（18/18 单测全过），云端 96 GB 与本地 RTX 4090 已从第十四阶段第 8 轮（34.74 纪录）热启动切入第十五阶段（1/4/8 步多尺度分块探索 + 滑动 EMA 信任域）。"
+   "text_zh": "第十四阶段第 15 轮全 8 赛道复测将 48×20 续拉至 26.02（+2.01）、漂移推至 59.87 新高、工业机理稳在 61.21（GasLib 101.94、100% 零跳停），但标准 12×5（32.58）与盲控（−2.08）较第 8 轮回摆，7 赛道均分停在 39.03（与第 8 轮 39.09 持平）。随即定位两处本质瓶颈：单步白噪声被物理装置低通滤除，且永久锚定旧 r82 的 kl_coef=0.015 把策略锁死在半径 0.09 内。用真实 1.31 亿参数权重实测证实：4–8 步分块持续探索可在 0% 跳停前提下把 12×5 信号标准差放大 2.56–2.86 倍、48×20 上升 3.55–7.52 倍且平均代价更低。现已合入 PR #64（18/18 单测全过），云端 96 GB 与本地 RTX 4090 已从第十四阶段第 8 轮（34.74 纪录）热启动切入第十五阶段（1/4/8 步多尺度分块探索 + 滑动 EMA 信任域）。"
   },
   {
    "date": "2026-12-01 13:24",
    "tone": "good",
-   "text": "Stage 14 CRN-GRPO r8 (zero teacher imitation, zero Critic) reached 34.74 on the prior 8-track suite (7-track 39.09), breaking the 48×20 shrinkage curse (24.82) and lifting blind pairing to +4.25.",
+   "text": "Stage 14 CRN-GRPO r8 (zero teacher imitation, zero Critic) reached 34.74 on the prior 8-track suite (7-track 39.09), breaking the 48×20 shrinkage issue (24.82) and lifting blind pairing to +4.25.",
    "text_zh": "第十四阶段同批多试 GRPO 第 8 轮（零老师模仿、零价值网络）在旧版 8 赛道达 34.74（7 赛道 39.09），打破 48×20 萎缩并把盲控推至 +4.25。"
   },
   {
@@ -283,7 +289,7 @@
    "date": "2026-12-01 09:52",
    "tone": "bad",
    "text": "Early Stage 13D audit at round 13 kept valve activity healthy and lifted fault-12x5 (+5.5 to 21.3) and unpaired-12x5 (+5.2 to −0.8, median +16.1), but dropped on 24×10 (−10.3 to 14.5), 48×20 (−8.4 to 15.6), and mech-heldout (−3.7 to 44.2; 7-track mean 34.73 vs. r82 37.78). Per-unit forensic tracing exposed four deep structural bugs: (1) step-level −1.5·tanh cap dulled >4× Hold blowup penalties by 93%; (2) training windows had zero gradient on cold-start steps t = 0..63, leaving calm-start kicks (rms 0.08–0.12 at zero error) and early blind probing untrained; (3) 64-step prefix context truncated 80–128 step dead times vs. 128-step deployment; and (4) zone-CV limit violations were underweighted vs. their 10× cost. Stopped 13D early (weights archived), landed all four fixes in PR #56 (15/15 tests passed), and hot-swapped live into Stage 13E on cloud 96 GB Blackwell + RTX 4090 (RTX 5090 joins at 10:30).",
-   "text_zh": "第十三阶段 D 第 13 轮提前体检虽保住了阀门活跃度并拉升故障（+5.5 至 21.3）与盲控（+5.2 至 −0.8、中位 +16.1），但 24×10（−10.3 至 14.5）、48×20（−8.4 至 15.6）与留出机理（−3.7 至 44.2）回落，7 赛道均分降至 34.73（低于第 82 轮 37.78）。随即逐台逐拍深挖定位出四处底层缺陷：（1）逐拍 −1.5·tanh 封顶在 4 倍基准外丢掉 93% 惩罚梯度；（2）训练切片一直跳过前 64 步冷启动，导致零误差误踢（幅值 0.08–0.12）与早期盲控试阀全程零梯度；（3）训练前文仅 64 步，截断了坏例 80–128 步纯滞后且与在线 128 步窗口失配；（4）区间约束越限加权偏轻。已果断止损停掉 13D（权重日志完整保留），合入 PR #56 一次性修齐四项（15/15 单测全过），并原地热切第十三阶段 E 双卡开跑（本地 RTX 5090 将于 10:30 并网成三卡）。"
+   "text_zh": "第十三阶段 D 第 13 轮提前体检虽保住了阀门活跃度并拉升故障（+5.5 至 21.3）与盲控（+5.2 至 −0.8、中位 +16.1），但 24×10（−10.3 至 14.5）、48×20（−8.4 至 15.6）与留出机理（−3.7 至 44.2）回落，7 赛道均分降至 34.73（低于第 82 轮 37.78）。随即逐台逐拍深挖定位出四处底层缺陷：（1）逐拍 −1.5·tanh 封顶在 4 倍基准外丢掉 93% 惩罚梯度；（2）训练切片一直跳过前 64 步冷启动，导致零误差误踢（幅值 0.08–0.12）与早期盲控试阀全程零梯度；（3）训练前文仅 64 步，截断了坏例 80–128 步纯滞后且与在线 128 步窗口失配；（4）区间约束越限加权偏轻。已提前停止 13D（权重日志完整保留），合入 PR #56 一次性修齐四项（15/15 单测全过），并原地热切第十三阶段 E 双卡开跑（本地 RTX 5090 将于 10:30 并网成三卡）。"
   },
   {
    "date": "2026-12-01 07:57",
@@ -307,7 +313,7 @@
    "date": "2026-12-01 00:18",
    "tone": "good",
    "text": "Closed Stage 12B v3 cleanly at round 135 (9.52M RL steps) and launched Stage 13A from r82 to target remaining −100 tails on integrating zone CVs.",
-   "text_zh": "第十二阶段 B v3 于第 135 轮（952 万步）平滑收官，基于第 82 轮启动第十三阶段 A 重点攻克积分区间液位的长尾塌陷。"
+   "text_zh": "第十二阶段 B v3 于第 135 轮（952 万步）平滑收官，基于第 82 轮启动第十三阶段 A 重点攻克积分区间液位的长尾失稳。"
   },
   {
    "date": "2026-11-30 23:08",
@@ -324,8 +330,8 @@
   {
    "date": "2026-11-30 11:10",
    "tone": "good",
-   "text": "Stage 12B v3 r82 (4.56M RL steps, 100% safe) set all-time in-spec highs on 6 industrial scenes (4.12 cost, 93.25% in-spec vs. Static-model MPC 13.21) and 14 held-out scenes (3.00 median, 81.94% in-spec); all three GPUs now live.",
-   "text_zh": "第十二阶段 B v3 第 82 轮（456 万步、零跳停）刷新双机理达标率纪录：6 族工业机理降至 4.12（93.25% 达标，大幅领先静态模型MPC 13.21），14 族留出机理中位代价 3.00（81.94% 达标）。"
+   "text": "Stage 12B v3 r82 (4.56M RL steps, 100% safe) set higher in-spec rates on 6 industrial scenes (4.12 cost, 93.25% in-spec vs. Static-model MPC 13.21) and 14 held-out scenes (3.00 median, 81.94% in-spec); all three GPUs now live.",
+   "text_zh": "第十二阶段 B v3 第 82 轮（456 万步、零跳停）刷新双机理达标率纪录：6 族工业机理降至 4.12（93.25% 达标，高于静态模型MPC 13.21），14 族留出机理中位代价 3.00（81.94% 达标）。"
   },
   {
    "date": "2026-11-30 08:40",
@@ -349,7 +355,7 @@
    "date": "2026-11-30 02:10",
    "tone": "bad",
    "text": "Early paired audit at Stage 12B v2 round 17 caught a classic RL reward-hacking bug before wasting compute: although long dead time (−13%), step load shocks (−16%), and industrial cost (4.10) improved, FCCU tripped (50% fail) and integrating levels drifted (+21%). Root-cause check confirmed (1) tripping charged only a one-step −500 and terminated early (cheaper than −6,000..−12,000 for fighting through hard plants), (2) 384-step rollout vs. 64-step parallel update windows injected truncation bias into PPO and KL, and (3) unclipped negative-advantage ratios spiked grad norms to 3,764–101,559. Stopped v2 cleanly (all checkpoints preserved), landed all three fixes with 11/11 unit tests, and relaunched clean Stage 12B v3.",
-   "text_zh": "第十二阶段 B v2 第 17 轮提前配对审计及时截获三处原则性 RL 缺陷：尽管长纯滞后（-13%）、阶跃负荷冲击（-16%）与工业均损（4.10）明显改善，但留出 FCCU 出现 50% 跳停且积分液位回退（+21%）。根因坐实为：（1）跳停仅扣一步 -500 便提前结束回合，反而比硬撑高难装置累计 -6,000~-12,000 代价更“划算”；（2）384 步采样与 64 步并行更新窗存在截断偏置，污染 PPO 与 KL 梯度；（3）负优势比值未做双裁剪导致梯度范数偶发飙至 3,764–101,559。随即平滑停掉 v2（原样保留全部权重），补齐三项修复与 11 项单测后重启干净的 Stage 12B v3。"
+   "text_zh": "第十二阶段 B v2 第 17 轮提前配对审计及时截获三处原则性 RL 缺陷：尽管长纯滞后（-13%）、阶跃负荷冲击（-16%）与工业均损（4.10）明显改善，但留出 FCCU 出现 50% 跳停且积分液位回退（+21%）。根因坐实为：（1）跳停仅扣一步 -500 便提前结束回合，反而比硬撑高难装置累计 -6,000~-12,000 代价更“划算”；（2）384 步采样与 64 步并行更新窗存在截断偏置，污染 PPO 与 KL 梯度；（3）负优势比值未做双裁剪导致梯度范数偶发升至 3,764–101,559。随即平滑停掉 v2（原样保留全部权重），补齐三项修复与 11 项单测后重启干净的 Stage 12B v3。"
   },
   {
    "date": "2026-11-30 00:40",
@@ -366,26 +372,26 @@
   {
    "date": "2026-11-29 17:53",
    "tone": "good",
-   "text": "Major zero-shot breakthrough after just 1 hour of Stage 12A black-box Online DAgger (outer round 7, 100% safe across both external commercial simulators): NeqSim 3.30.0 (5×5 oil-gas separator) plunged to 2.58 (79.4% in-spec, 0.1% violation — 93.8% of static-model MPC 1.42; vs. stopped Stage 11 regressed to 7.07), and DWSIM 10.3.0 (5×3 pressurized CSTR) plunged to 2.14 (82.2% in-spec, 0.0% violation — 90.8% of static-model MPC 1.02; feed-pressure surge dropped from 361.9 [trip] to 2.82). Local RTX 4090 has also joined the cloud 96 GB GPU for dual-GPU Elastic MuLoCo training.",
-   "text_zh": "第十二阶段 A 黑盒在线跟师纠偏仅训 1 小时（外层第 7 轮）即在外部商业级动态考场取得重大零样本突破（双考场 100% 零跳停）：NeqSim 3.30.0（5×5 两级油气分离）代价大降至 2.58（达标率 79.4%、越限 0.1%，达静态模型MPC 1.42 的 93.8%；反观已停用的第十一阶段退化至 7.07）；DWSIM 10.3.0（5×3 催化加压反应釜）大降至 2.14（达标率 82.2%、0.0% 越限，达静态模型MPC 1.02 的 90.8%，原跳车进料压力激增工况由 361.9 跳停压至 2.82）。本地 RTX 4090 也已接入与云端 96 GB 显卡双卡协同推进。"
+   "text": "Zero-shot improvement after just 1 hour of Stage 12A black-box Online DAgger (outer round 7, 100% safe across both external commercial simulators): NeqSim 3.30.0 (5×5 oil-gas separator) dropped to 2.58 (79.4% in-spec, 0.1% violation — 93.8% of static-model MPC 1.42; vs. stopped Stage 11 regressed to 7.07), and DWSIM 10.3.0 (5×3 pressurized CSTR) dropped to 2.14 (82.2% in-spec, 0.0% violation — 90.8% of static-model MPC 1.02; feed-pressure spike dropped from 361.9 [trip] to 2.82). Local RTX 4090 has also joined the cloud 96 GB GPU for dual-GPU Elastic MuLoCo training.",
+   "text_zh": "第十二阶段 A 黑盒在线跟师纠偏仅训 1 小时（外层第 7 轮）即在外部商业级动态考场取得零样本改善（双考场 100% 零跳停）：NeqSim 3.30.0（5×5 两级油气分离）代价降至 2.58（达标率 79.4%、越限 0.1%，达静态模型MPC 1.42 的 93.8%；反观已停用的第十一阶段退化至 7.07）；DWSIM 10.3.0（5×3 催化加压反应釜）降至 2.14（达标率 82.2%、0.0% 越限，达静态模型MPC 1.02 的 90.8%，原跳车进料压力激增工况由 361.9 跳停压至 2.82）。本地 RTX 4090 也已接入与云端 96 GB 显卡双卡协同推进。"
   },
   {
    "date": "2026-11-29 16:32",
    "tone": "good",
    "text": "Launched Stage 12A black-box Online DAgger from Stage 10 round-510 weights (frozen paired baseline: 100% safe on 6 industrial suites at 4.83 vs. static-model MPC 13.21; 96.4% safe on 14 held-out mechanistic families at 7.53). Completed all foundational upgrades first: anti-outlier steady-state sign guardrail (100% safe on both external NeqSim and DWSIM suites with zero inverse-response regression), parallel sequence training channel, strong unmeasured load shocks, and 18 isolated mechanistic development families synced to Hflash.",
-   "text_zh": "第十二阶段 A（黑盒在线跟师纠偏）已基于第十阶段第 510 轮权重正式开训（已冻结配对基线：6 类工业机理 100% 零跳停、代价 4.83 远胜静态模型MPC 13.21；14 类留出机理安全率 96.4%、代价 7.53）。开训前已合入全部底层升级：抗离群稳态符号护栏（外部 NeqSim 与 DWSIM 双双 100% 零跳停且无逆响应回退）、整段并行序列训练通道、强未测阶跃负荷冲击与 18 类严格隔离的开发机理装置（同步更新至 Hflash）。"
+   "text_zh": "第十二阶段 A（黑盒在线跟师纠偏）已基于第十阶段第 510 轮权重正式开训（已冻结配对基线：6 类工业机理 100% 零跳停、代价 4.83 高于静态模型MPC 13.21；14 类留出机理安全率 96.4%、代价 7.53）。开训前已合入全部底层升级：抗离群稳态符号护栏（外部 NeqSim 与 DWSIM 双双 100% 零跳停且无逆响应回退）、整段并行序列训练通道、强未测阶跃负荷冲击与 18 类严格隔离的开发机理装置（同步更新至 Hflash）。"
   },
   {
    "date": "2026-11-29 14:44",
    "tone": "bad",
    "text": "Stopped legacy Stage 11 early at outer round 34 (2.63M env steps, all checkpoints preserved; cloud GPU released cleanly) after paired diagnostics confirmed relative action smoothing over-damped valve moves (worse on boundary parking, strong nonlinear, and multi-fault families) while legacy truncated rollouts still dropped ~20% of windows and excluded 18 mechanistic dev families. Pivoting to Stage 12: black-box Online DAgger → long-horizon Belief-Aware Asymmetric RL.",
-   "text_zh": "旧版第十一阶段训练于第 34 轮合并处果断止损停训（已释放云端显卡并保留全部权重与日志）：配对诊断坐实动作平滑相对惩罚过大导致阀门动作过度胆怯（贴边、强非线性与多故障族均出现回退），且旧版截断窗口仍切掉约 20% 步长、用不上 18 类机理装置。现正式切向第十二阶段黑盒强化学习主线：先在线跟师纠偏（公开观测器 MPC），再用长视野非对称强化学习突破老师上限。"
+   "text_zh": "旧版第十一阶段训练于第 34 轮合并处提前停止（已释放云端显卡并保留全部权重与日志）：配对诊断坐实动作平滑相对惩罚过大导致阀门动作过度胆怯（贴边、强非线性与多故障族均出现回退），且旧版截断窗口仍切掉约 20% 步长、用不上 18 类机理装置。现正式切向第十二阶段黑盒强化学习主线：先在线跟师纠偏（公开观测器 MPC），再用长视野非对称强化学习突破老师上限。"
   },
   {
    "date": "2026-11-29 12:55",
    "tone": "good",
    "text": "Stage 11 launched from Stage 10 best weights (12×5 48.7, 8-family zero-shot 74.2) on 8 hard generated training scenes (strong nonlinearity, long dead time with inverse response, boundary parking, turndown, multi-faults). One 96 GB cloud GPU and two local GPUs are training in parallel with periodic weight merging (zero bad samples, zero OOM retries across all three cards) while local Apple Silicon evaluation tracks every merged checkpoint without consuming GPU training time.",
-   "text_zh": "第十一阶段已基于第十阶段最佳权重（12×5 达 48.7、八类机理零样本 74.2）正式开训，直攻八类高难生成训练场景（强非线性、长纯滞后伴逆响应、贴边约束、大降负荷与多故障）。云端 96 GB 显卡与两台本地显卡已全部拉起三卡并行训练并接入周期性权重合并（三卡均零坏样本、零显存重试），同时本地端异步自动验证每轮合并权重，不占用任何显卡训练时长。"
+   "text_zh": "第十一阶段已基于第十阶段最佳权重（12×5 达 48.7、八类机理零样本 74.2）正式开训，直攻八类高难生成训练场景（强非线性、长纯滞后伴逆响应、贴边约束、宽幅降负荷与多故障）。云端 96 GB 显卡与两台本地显卡已全部拉起三卡并行训练并接入周期性权重合并（三卡均零坏样本、零显存重试），同时本地端异步自动验证每轮合并权重，不占用任何显卡训练时长。"
   },
   {
    "date": "2026-11-29 05:25",
@@ -474,8 +480,8 @@
   {
    "date": "2026-11-28 14:12",
    "tone": "good",
-   "text": "Stage 10 r30 zero-shot 8-family mechanistic exam surged +5.5 to 69.8 (0 trips; Column A 94.0 vs. Static-model MPC 81.2, BSM1 92.5, TEP 69.6).",
-   "text_zh": "第十阶段第 30 轮在八类工业机理零样本均分大涨 5.5 至 69.8（零跳停：精馏塔 A 94.0 胜静态模型MPC 81.2、BSM1 92.5、TEP 69.6）。"
+   "text": "Stage 10 r30 zero-shot 8-family mechanistic exam rose +5.5 to 69.8 (0 trips; Column A 94.0 vs. Static-model MPC 81.2, BSM1 92.5, TEP 69.6).",
+   "text_zh": "第十阶段第 30 轮在八类工业机理零样本均分上升 5.5 至 69.8（零跳停：精馏塔 A 94.0 胜静态模型MPC 81.2、BSM1 92.5、TEP 69.6）。"
   },
   {
    "date": "2026-11-28 13:36",
@@ -552,8 +558,8 @@
   {
    "date": "2026-11-28 03:15",
    "tone": "good",
-   "text": "Stage 9 round 50 (2.34 h, 88.5 GB peak memory with zero stalls) shattered double digits on hidden-pairing control at 12.1 EMA / 12.1 raw (3.1× Stage 8's 70-round ceiling, five straight gains from 3.9), set all-time lows on 12×5 valve reversals (27.8%) and constraint violations (37.8% on 12×5, 11.2% on 48×20), lifted 48×20 levels to a record 53.9 (overall 63.2; 12×5 held 42.1), and pushed unpublished-coupling sign accuracy to a record 65.5% with 1-hop decoupling weights accelerating (3.8× round 10).",
-   "text_zh": "第九阶段第 50 轮（2.34 小时、峰值显存 88.5 GB 零卡顿）不告知配对盲控一举冲破两位数达平均 12.1 / 实时 12.1 分（第八阶段 70 轮上限的 3.1 倍，自 3.9 起五连涨），12×5 阀门换向率（27.8%）与越限率（37.8%）及 48×20 越限率（11.2%）齐创历史新低，48×20 带液位创 53.9 新高（合计 63.2；12×5 稳在 42.1），未告知耦合全配对方向辨识率创 65.5% 新高且 1 跳解耦权重加速生长（第 10 轮的 3.8 倍）。"
+   "text": "Stage 9 round 50 (2.34 h, 88.5 GB peak memory with zero stalls) crossed double digits on hidden-pairing control at 12.1 EMA / 12.1 raw (3.1× Stage 8's 70-round ceiling, five straight gains from 3.9), set stage lows on 12×5 valve reversals (27.8%) and constraint violations (37.8% on 12×5, 11.2% on 48×20), lifted 48×20 levels to a record 53.9 (overall 63.2; 12×5 held 42.1), and pushed unpublished-coupling sign accuracy to a record 65.5% with 1-hop decoupling weights accelerating (3.8× round 10).",
+   "text_zh": "第九阶段第 50 轮（2.34 小时、峰值显存 88.5 GB 零卡顿）不告知配对盲控突破两位数达平均 12.1 / 实时 12.1 分（第八阶段 70 轮上限的 3.1 倍，自 3.9 起五连续上升），12×5 阀门换向率（27.8%）与越限率（37.8%）及 48×20 越限率（11.2%）均降至阶段新低，48×20 带液位创 53.9 新高（合计 63.2；12×5 稳在 42.1），未告知耦合全配对方向辨识率创 65.5% 新高且 1 跳解耦权重加速生长（第 10 轮的 3.8 倍）。"
   },
   {
    "date": "2026-11-28 02:38",
@@ -564,14 +570,14 @@
   {
    "date": "2026-11-28 01:44",
    "tone": "good",
-   "text": "Stage 9 round 20 (50 min, 88.5 GB peak memory with zero stalls) accelerated sharply across every metric: 12×5 jumped +0.9 to an all-time high of 42.7 EMA / 42.3 raw (non-level first past 46 at 46.4, levels first past 36 at 36.2 raw / 35.9 EMA, post-event 44.9, violations down to 38.2% raw), hidden-pairing surged 2.5× from stage start to 8.3 EMA / 9.7 raw, 24×10 tied its record at 55.6, 48×20 held 62.9, and unpublished-pair detection crossed 70% (64% sign on 12×5).",
-   "text_zh": "第九阶段第 20 轮（仅 50 分钟、峰值显存 88.5 GB 零卡顿）全面加速暴涨：12×5 单次猛涨 0.9 分创全历史新高 42.7（实时 42.3；不带液位首破 46 达 46.4、带液位实时首破 36 达 36.2 / 平均 35.9、事件后 44.9、越限率实时降至 38.2%），不告知配对较本阶段起点翻升 2.5 倍达平均 8.3 / 实时 9.7，24×10 追平历史最高 55.6，48×20 稳在 62.9，未告知耦合存在性检测破七成（12×5 方向辨识达 64%）。"
+   "text": "Stage 9 round 20 (50 min, 88.5 GB peak memory with zero stalls) improved across tracked validation metrics: 12×5 jumped +0.9 to a stage high of 42.7 EMA / 42.3 raw (non-level first past 46 at 46.4, levels first past 36 at 36.2 raw / 35.9 EMA, post-event 44.9, violations down to 38.2% raw), hidden-pairing rose 2.5× from stage start to 8.3 EMA / 9.7 raw, 24×10 tied its record at 55.6, 48×20 held 62.9, and unpublished-pair detection crossed 70% (64% sign on 12×5).",
+   "text_zh": "第九阶段第 20 轮（仅 50 分钟、峰值显存 88.5 GB 零卡顿）各项验证指标上升：12×5 单次上升 0.9 分创全历史新高 42.7（实时 42.3；不带液位首破 46 达 46.4、带液位实时首破 36 达 36.2 / 平均 35.9、事件后 44.9、越限率实时降至 38.2%），不告知配对较本阶段起点翻升 2.5 倍达平均 8.3 / 实时 9.7，24×10 追平历史最高 55.6，48×20 稳在 62.9，未告知耦合存在性检测破七成（12×5 方向辨识达 64%）。"
   },
   {
    "date": "2026-11-28 01:15",
    "tone": "good",
    "text": "Stage 9 r10 jumped +63% on blind pairing (to 5.5 EMA / 6.3 raw), pushed 12×5 to 42.0 raw and 48×20 to 63.4, with DeltaNet routing weights growing cleanly across all 12 layers.",
-   "text_zh": "第九阶段第 10 轮盲控大涨 63% 至 5.5（实时 6.3），12×5 实时达 42.0、48×20 冲至 63.4，12 层 DeltaNet 权重生长顺畅。"
+   "text_zh": "第九阶段第 10 轮盲控上升 63% 至 5.5（实时 6.3），12×5 实时达 42.0、48×20 冲至 63.4，12 层 DeltaNet 权重生长顺畅。"
   },
   {
    "date": "2026-11-28 00:36",
@@ -594,8 +600,8 @@
   {
    "date": "2026-11-27 17:20",
    "tone": "good",
-   "text": "Stage 8 round 50 (first evaluation after waking up the 16/36/48-step delay channels): 12×5 integrating levels jumped +1.2 points to an all-time high of 35.3 (first time past 35; pre-event score hit a record 36.8, overall 40.9), and all three new memory/delay modules are growing rapidly.",
-   "text_zh": "第八阶段第 50 轮（唤醒 16/36/48 步滞后通道后首测）：12×5 带液位单次猛涨 1.2 分创历史新高 35.3 分（历史上首次突破 35；事件前得分 36.8 创新高，综合 40.9），三项新增记忆与滞后模块均已全速生长。"
+   "text": "Stage 8 round 50 (first evaluation after waking up the 16/36/48-step delay channels): 12×5 integrating levels jumped +1.2 points to a stage high of 35.3 (first time past 35; pre-event score hit a record 36.8, overall 40.9), and all three new memory/delay modules are growing rapidly.",
+   "text_zh": "第八阶段第 50 轮（唤醒 16/36/48 步滞后通道后首测）：12×5 带液位单次上升 1.2 分创历史新高 35.3 分（历史上首次突破 35；事件前得分 36.8 创新高，综合 40.9），三项新增记忆与滞后模块均已正常更新。"
   },
   {
    "date": "2026-11-27 16:43",
@@ -619,7 +625,7 @@
    "date": "2026-11-27 13:08",
    "tone": "good",
    "text": "Stage 7 migrated seamlessly onto a fresh 96 GB GPU with zero lost steps and posted seven consecutive 12×5 improvements by round 70 (2.8 h): 40.9 EMA / 41.0 raw (levels hit a record 33.8, post-event 42.9), 24×10 crossed 55 for the first time at 55.2 (levels 55.3), and a 64-plant audit confirmed long-delay plants (25+ steps) began climbing alongside +6.7-point gains on short-delay and level plants.",
-   "text_zh": "第七阶段零丢步无缝换至全新 96 GB GPU，至第 70 轮（2.8 小时）实现 12×5 验证七连涨：平均权重 40.9 分、实时权重首次触及 41.0 分（带液位创历史新高 33.8 分、事件后 42.9 分）；24×10 历史首破 55 达 55.2 分（带液位 55.3 分）；64 台对照剖析证实纯滞后 25 步以上的装置开始放量提分，短滞后与液位装置均较起点大涨 6.7 分。"
+   "text_zh": "第七阶段零丢步无缝换至全新 96 GB GPU，至第 70 轮（2.8 小时）实现 12×5 验证七连续上升：平均权重 40.9 分、实时权重首次触及 41.0 分（带液位创历史新高 33.8 分、事件后 42.9 分）；24×10 历史首破 55 达 55.2 分（带液位 55.3 分）；64 台对照剖析证实纯滞后 25 步以上的装置开始得分上升，短滞后与液位装置均较起点上升 6.7 分。"
   },
   {
    "date": "2026-11-27 12:05",
@@ -631,13 +637,13 @@
    "date": "2026-11-27 11:38",
    "tone": "good",
    "text": "Stage 7 rounds 40–50 (1.9 h, 595 updates) broke cleanly past the 110-round 40-point plateau with five straight gains: 12×5 reached 40.5 on both EMA and raw weights (non-level 44.5, levels 33.6 at round 40, hidden-pairing 4.5), and 24×10 level plants reached a new high of 55.3.",
-   "text_zh": "第七阶段第 40–50 轮（1.9 小时、595 次更新）连续五次上涨，彻底突破此前持续 110 轮的 40 分平台：12×5 平均权重与实时权重双双突破 40 达 40.5 分（不带液位 44.5 分、带液位第 40 轮达 33.6 分、不告知配对达 4.5 分），24×10 带液位创 55.3 分新高。"
+   "text_zh": "第七阶段第 40–50 轮（1.9 小时、595 次更新）连续五次上涨，突破了此前持续 110 轮的 40 分平台：12×5 平均权重与实时权重双双突破 40 达 40.5 分（不带液位 44.5 分、带液位第 40 轮达 33.6 分、不告知配对达 4.5 分），24×10 带液位创 55.3 分新高。"
   },
   {
    "date": "2026-11-27 11:05",
    "tone": "good",
    "text": "Stage 7 r30 broke 40 on 12×5 (40.1), reached 55.0 on 24×10, and jumped to 62.3 on 48×20.",
-   "text_zh": "第七阶段第 30 轮在 12×5 首破 40（40.1）、24×10 达 55.0、48×20 飙升至 62.3。"
+   "text_zh": "第七阶段第 30 轮在 12×5 首破 40（40.1）、24×10 达 55.0、48×20 升至 62.3。"
   },
   {
    "date": "2026-11-27 10:35",
@@ -667,7 +673,7 @@
    "date": "2026-11-27 07:05",
    "tone": "good",
    "text": "Stage 6 r90 broke 61 on 48×20 (61.1), while raw 12×5 weights (39.3) overtook EMA weights (39.1).",
-   "text_zh": "第六阶段第 90 轮 48×20 首破 61 达 61.1，12×5 实时权重（39.3）反超平均权重（39.1）。"
+   "text_zh": "第六阶段第 90 轮 48×20 首破 61 达 61.1，12×5 实时权重（39.3）高于平均权重（39.1）。"
   },
   {
    "date": "2026-11-27 06:34",
@@ -691,7 +697,7 @@
    "date": "2026-11-27 05:47",
    "tone": "good",
    "text": "Stage 6 rounds 50–60 (2.3 h): hidden-pairing control broke 3 points for the first time (3.2), 48×20 held above 60 twice in a row (60.2, non-level peak 79.1), and a 64-plant audit confirmed the upper quartile jumped +9.4 points (52.7 → 62.1) with global under-driving solved.",
-   "text_zh": "第六阶段第 50–60 轮（2.3 小时）：不告知配对工况历史首次突破 3 分达 3.2 分，48×20 连续两次站稳 60.2 分（不带液位峰值 79.1 分）；64 台对照剖析证实上四分位成绩大涨 9.4 分（52.7 → 62.1），此前普遍动作偏小的问题已解决。"
+   "text_zh": "第六阶段第 50–60 轮（2.3 小时）：不告知配对工况历史首次突破 3 分达 3.2 分，48×20 连续两次站稳 60.2 分（不带液位峰值 79.1 分）；64 台对照剖析证实上四分位成绩上升 9.4 分（52.7 → 62.1），此前普遍动作偏小的问题已解决。"
   },
   {
    "date": "2026-11-27 05:04",
@@ -739,7 +745,7 @@
    "date": "2026-11-27 01:35",
    "tone": "good",
    "text": "Stage 5 round 110 (4.2 h) jumped +1.2 points in 23 minutes to 37.4 overall (+6.4 points from stage start), crossing 30 on 12×5 level plants (30.3) and 41 on non-level plants (41.3) for the first time while cutting constraint violations.",
-   "text_zh": "第五阶段第 110 轮（4.2 小时）23 分钟内猛涨 1.2 分至 37.4 分（较本阶段起点涨 6.4 分），12×5 带液位首次破 30（30.3 分）、不带液位首次破 41（41.3 分），约束越限率继续下降。"
+   "text_zh": "第五阶段第 110 轮（4.2 小时）23 分钟内上升 1.2 分至 37.4 分（较本阶段起点涨 6.4 分），12×5 带液位首次破 30（30.3 分）、不带液位首次破 41（41.3 分），约束越限率继续下降。"
   },
   {
    "date": "2026-11-27 01:09",
@@ -774,14 +780,14 @@
   {
    "date": "2026-11-26 22:05",
    "tone": "good",
-   "text": "Stage 5 round 20 (45 min) reached all-time highs on every metric: 12×5 33.2 (levels 26.2, non-level 37.1), 24×10 44.8, 48×20 50.9, and hidden-pairing −3.4 (+3.6 points in 45 min), with the fixed-horizon privileged critic reaching 75–80% explained variance.",
+   "text": "Stage 5 round 20 (45 min) reached new stage highs across validation metrics: 12×5 33.2 (levels 26.2, non-level 37.1), 24×10 44.8, 48×20 50.9, and hidden-pairing −3.4 (+3.6 points in 45 min), with the fixed-horizon privileged critic reaching 75–80% explained variance.",
    "text_zh": "第五阶段第 20 轮（45 分钟）全部指标再创新高：12×5 达 33.2 分（带液位 26.2、不带液位 37.1），24×10 达 44.8 分，48×20 达 50.9 分，不告知配对升至 −3.4 分（45 分钟涨 3.6 分）；定长特权价值网络解释方差升至 75–80%。"
   },
   {
    "date": "2026-11-26 21:39",
    "tone": "good",
-   "text": "Stage 5 round 10 (19.5 min, 118 updates) broke every record: 12×5 32.4, 24×10 44.2, 48×20 crossed 50 for the first time (50.4), and hidden-pairing improved to −4.7; the fixed-horizon privileged critic stayed completely drift-free and enabled uniform learning across all 12 layers.",
-   "text_zh": "第五阶段第 10 轮（仅 19.5 分钟、118 次更新）全线破纪录：12×5 达 32.4 分、24×10 达 44.2 分、48×20 首次突破 50 达 50.4 分、不告知配对升至 −4.7 分；定长特权价值网络彻底消除自举漂移，全网 12 层首次实现均匀更新。"
+   "text": "Stage 5 round 10 (19.5 min, 118 updates) improved across all tracked validation batches: 12×5 32.4, 24×10 44.2, 48×20 crossed 50 for the first time (50.4), and hidden-pairing improved to −4.7; the fixed-horizon privileged critic stayed stable without drift and enabled uniform learning across all 12 layers.",
+   "text_zh": "第五阶段第 10 轮（仅 19.5 分钟、118 次更新）各项验证指标均有上升：12×5 达 32.4 分、24×10 达 44.2 分、48×20 首次突破 50 达 50.4 分、不告知配对升至 −4.7 分；定长特权价值网络消除了自举漂移，全网 12 层首次实现均匀更新。"
   },
   {
    "date": "2026-11-26 21:12",
@@ -792,14 +798,14 @@
   {
    "date": "2026-11-26 20:38",
    "tone": "good",
-   "text": "Major training efficiency upgrade launched as Stage 4 on the 96 GB GPU (4× batch size): added layer-wise activation checkpointing, a training-only privileged value network reading true simulator states, hybrid Muon + AdamW optimization with higher learning rates for routing biases, and validation caching.",
-   "text_zh": "上线第四阶段重大提效升级（4 倍并行批次）：引入分层激活重算大幅省显存、新增读取仿真器内部真值的训练期特权价值网络、换用 Muon + AdamW 混合优化器并提高注意力路由偏置学习率，配合验证集缓存提速。"
+   "text": "Training efficiency update launched as Stage 4 on the 96 GB GPU (4× batch size): added layer-wise activation checkpointing, a training-only privileged value network reading true simulator states, hybrid Muon + AdamW optimization with higher learning rates for routing biases, and validation caching.",
+   "text_zh": "上线第四阶段训练效率更新（4 倍并行批次）：引入分层激活重算降低显存占用、新增读取仿真器内部真值的训练期特权价值网络、换用 Muon + AdamW 混合优化器并提高注意力路由偏置学习率，配合验证集缓存提速。"
   },
   {
    "date": "2026-11-26 20:16",
    "tone": "good",
    "text": "Stage 3 confirmed width-aware output scaling eliminated the severe −19-point validation drops in raw weights (EMA 30.9 vs. raw 30.8, new hidden-pairing high −5.3), while profiling showed low batch size and uneven layer gradients were the remaining speed bottleneck.",
-   "text_zh": "第三阶段证实宽度自适应输出缩放彻底根治了实时权重骤降 19 分的震荡问题（平均权重 30.9 vs 实时权重 30.8、不告知配对创新高 −5.3 分），同时剖析定位出小批次噪声与浅层垄断梯度是拖慢收敛的剩余主因。"
+   "text_zh": "第三阶段证实宽度自适应输出缩放消除了实时权重骤降 19 分的震荡问题（平均权重 30.9 vs 实时权重 30.8、不告知配对创新高 −5.3 分），同时剖析定位出小批次噪声与浅层垄断梯度是拖慢收敛的剩余主因。"
   },
   {
    "date": "2026-11-26 19:52",
@@ -810,7 +816,7 @@
   {
    "date": "2026-11-26 18:14",
    "tone": "good",
-   "text": "Stage 2 broke 30 points at round 55 (2.5 h on Colab 96 GB GPU), setting new all-time highs on every validation batch: 12×5 30.4 (levels 23.0, non-level 34.6), 24×10 43.6, 48×20 49.1, and hidden-pairing −5.6.",
+   "text": "Stage 2 broke 30 points at round 55 (2.5 h on Colab 96 GB GPU), setting new stage highs on every validation batch: 12×5 30.4 (levels 23.0, non-level 34.6), 24×10 43.6, 48×20 49.1, and hidden-pairing −5.6.",
    "text_zh": "第二阶段在第 55 轮（2.5 小时）突破 30 分，全部验证批同步刷新历史新高：12×5 达 30.4 分（带液位 23.0、不带液位 34.6），24×10 达 43.6 分，48×20 达 49.1 分，不告知配对升至 −5.6 分。"
   },
   {
@@ -955,12 +961,12 @@
  "runs": [],
  "sim_rl": {
   "state": "training",
-  "pill": "v2.1 done: 5090 25M +31.82 (48×20 −0.8, blind +16.0, ind +91.0) · 4090 8.5M blind +25.4 — diagnosing tail gap for v2.2",
-  "pill_zh": "v2.1 双卡收官：5090 25M +31.82（48×20 −0.8、盲控 +16.0、工业 +91.0）· 4090 8.5M 盲控 +25.4 — 诊断长尾筹备 v2.2",
-  "title": "DenseAPC v2.1 complete · preparing v2.2",
-  "title_zh": "DenseAPC v2.1 双卡收官 · 筹备 v2.2",
-  "text": "RTX 5090 (25M, 48h done at iter 2178 / 9.71M steps) peaked at 7-track +31.82 (@ it1900) and +31.74 (@ it2050: synth-12x5 +54.3, mech-industrial +91.0, synth-48x20 −0.8 [med +32], synth-24x10 peak +9.9, blind +16.0). RTX 4090 (8.5M v21d, 24h done at iter 3250 / 18.10M steps) set an all-time blind record +25.4 (med +35.4, +37.0 ahead of 131M). Medians already approach targets across tracks; running per-unit tail diagnostics before launching v2.2.",
-  "text_zh": "RTX 5090（25M，48h 收官于 it2178 / 971 万步）7 赛道峰值达 +31.82（@ it1900）与 +31.74（@ it2050：标准 +54.3、工业机理 +91.0、48×20 −0.8 [中位 +32]、24×10 峰值 +9.9、盲控 +16.0）。RTX 4090（8.5M v21d，24h 收官于 it3250 / 1810 万步）盲控创全项目纪录 +25.4（中位 +35.4，超 131M +37.0 分）。各赛道中位数已逼近目标，正定位长尾困难回合根因后启动 v2.2。",
+  "pill": "DenseAPC v2.2 running on 2 GPUs (8.5M iter 550 · 25M iter 450)",
+  "pill_zh": "DenseAPC v2.2 双卡训练中（8.5M 第 550 轮 · 25M 第 450 轮）",
+  "title": "Testing tail-risk weighting and prioritized replay on smaller multi-size networks",
+  "title_zh": "在较小参数规模的全尺寸网络上验证尾部加权与优先回放",
+  "text": "After DenseAPC v2.1 finished its scheduled runs (25M reaching 31.8 on 7 tracks; 8.5M reaching 25.4 on blind pairing), per-unit analysis showed that median scores were much higher than means because roughly 10%–15% of long-deadtime or high-gain units dropped to −100. DenseAPC v2.2 adds per-unit tail weighting (up to 3.5×), prioritized replay for low-scoring batches, and a higher share of 720-step rollouts (55%–60%). Two warm-started runs are active: the 8.5M multi-size run on RTX 4090 has reached 33.7 on 7 tracks (iter 450, with 24×10 at 18.6; iter 500 reached 92.5 on 6 industrial plants), and the 25M run on RTX 5090 has reached 32.1 (iter 250, with 14 MIT plants up to 21.0 and 86% safe at iter 400). Both models remain below the published 131M checkpoint (46.4) and Static-model MPC (58.6) on 7-track mean and 48×20, and still fluctuate across evaluations on the 14 held-out mechanistic plants.",
+  "text_zh": "DenseAPC v2.1 完成预定训练预算后（25M 在 7 主赛道最高 31.8，8.5M 在盲控赛道达到 25.4），逐台排查显示各赛道中位数明显高于均值，主要原因是约 10%–15% 的长纯滞后或高增益装置跌至 −100。DenseAPC v2.2 据此加入了最高 3.5 倍的逐装置尾部加权、低分批次优先回放，并将 720 步长程采样比例提高至 55%–60%。目前两路热启动实验正在并行推进：RTX 4090 上的 8.5M 全规模网络在 7 主赛道达到 33.7（第 450 轮，其中 24×10 升至 18.6；第 500 轮 6 族工业机理达到 92.5）；RTX 5090 上的 25M 网络达到 32.1（第 250 轮，14 族留出机理最高 21.0，第 400 轮安全率升至 86%）。两路小模型在 7 赛道总均分与 48×20 上仍低于已发布的 131M 权重（46.4）和静态模型MPC（58.6），且在 14 族留出机理上仍有轮间波动。",
   "expected_replay": "2026-12-11T12:00:00+08:00"
  },
  "tables": [
@@ -968,8 +974,8 @@
    "chart": true,
    "title": "Official AIOGym Bench tracks (0–100 scale, 720 steps)",
    "title_zh": "AIOGym Bench 官方 7 主赛道基准分（720 步，0–100 分制）",
-   "note": "7-track mean: Model 46.4 vs. Static-model MPC 58.6 (100% safe on all 5 synthetic + 6 industrial tracks; 85.7% on 14 MIT mech). Blind unpaired-12x5: −11.6 (100% safe).",
-   "note_zh": "7 主赛道均分：模型 46.4 vs 静态模型MPC 58.6（5 条合成与 6 族工业机理均 100% 零跳停；14 族留出机理安全率 85.7%）。隐藏配对盲控：−11.6（零跳停）。",
+   "note": "7-track mean: Model 46.4 vs. Static-model MPC 58.6. Model records 0 trips across all 5 synthetic and 6 industrial tracks and 78.6% safe (11/14) on the 14 MIT mechanistic plants; on blind unpaired-12x5 it scores −11.6 with 0 trips.",
+   "note_zh": "7 条主赛道均分：模型 46.4，静态模型MPC 58.6。模型在全部合成与 6 族工业机理赛道零跳停，在 14 族 MIT 留出机理上为 11/14 安全（78.6%）；在隐藏配对盲控 12×5 上得分为 −11.6（零跳停）。",
    "cols": [
     [
      "Eval · Industrial mech (6)",
@@ -1181,8 +1187,8 @@
    "chart": true,
    "title": "External independent commercial simulators (same 0–100 scale)",
    "title_zh": "外部独立商业动态仿真零样本成绩（同口径 0–100 分制）",
-   "note": "6 industrial-drift episodes per simulator: Model is 100% safe on NeqSim 3.30 (+50.7 vs. Static-model MPC) and DWSIM 10.3 (+83.6 vs. MPC, which trips 1/6).",
-   "note_zh": "各 6 个含真实漂移回合：模型在 NeqSim 3.30（领先静态模型MPC +50.7）与 DWSIM 10.3（领先 +83.6，MPC 跳停 1/6）均 100% 零跳停。",
+   "note": "6 industrial-drift episodes per simulator: Model scores 83.0 on NeqSim 3.30 and 45.0 on DWSIM 10.3 with 0 trips; Static-model MPC scores 32.3 on NeqSim and −38.6 on DWSIM (1/6 trips).",
+   "note_zh": "每个外部仿真器运行 6 个含漂移回合：模型在 NeqSim 3.30 得 83.0、在 DWSIM 10.3 得 45.0（均零跳停）；静态模型MPC 分别为 32.3 与 −38.6（DWSIM 跳停 1/6）。",
    "cols": [
     [
      "NeqSim 3.30 (5×5 Oil-Gas)",
@@ -1217,8 +1223,8 @@
   {
    "title": "Milestones across all 8 official 720-step tracks (131M public vs. DenseAPC v2.1)",
    "title_zh": "全 8 条官方 720 步赛道里程碑（131M 公开版 vs DenseAPC v2.1）",
-   "note": "Every column is one single checkpoint on the exact same frozen 720-step AIOGym Bench (0 = valves frozen, 100 = causal oracle MPC). DenseAPC v2.1 25M (it2050 shown: 7-track +31.7, synth-12x5 +54.3, mech-ind +91.0, 48×20 −0.8 [med +26], blind +15.7; it1900 peaked at +31.8, it1850 24×10 +9.9, it450 mech-ind +93.4) uses 5× fewer params than 131M. DenseAPC v2.1 8.5M (v21d it3050 shown: 7-track +29.3, blind +25.4 [med +35.4], zero-shot 24×10 +4.2 [med +53.3]; peaks: 7-track +30.1, synth +59.7, fault +30.9, mech-ind +82.3) uses 15× fewer params and never trained on 24×10/48×20.",
-   "note_zh": "每一列均为单一权重在同一套冻结 720 步 AIOGym Bench（0 = 阀门不动，100 = 因果 oracle MPC）上的配对实测。DenseAPC v2.1 25M（表列 it2050：7 赛道 +31.7、标准 +54.3、工业机理 +91.0、48×20 −0.8 [中位 +26]、盲控 +15.7；it1900 峰值 +31.8、it1850 24×10 +9.9、it450 工业机理 +93.4）仅 1/5 参数量；8.5M（表列 v21d it3050：7 赛道 +29.3、盲控 +25.4 [中位 +35.4]、零样本 24×10 +4.2 [中位 +53.3]；峰值：7 赛道 +30.1、标准 +59.7、故障 +30.9、工业机理 +82.3）仅 1/15 参数量且未训 24×10/48×20。",
+   "note": "Each column evaluates a single checkpoint on the same frozen 720-step AIOGym Bench (0 = valves frozen, 100 = causal oracle MPC). DenseAPC v2.1 runs at 8.5M (15× fewer parameters, trained on 12×5 only) and 25M (5× fewer parameters, multi-size) raise blind pairing (15.7–25.4 vs. −11.6) and match 131M on synth-12x5 and 6 industrial plants, while remaining below 131M 15B r50 and Static-model MPC on 7-track mean, 14 MIT plants, 24×10, and 48×20. Ongoing DenseAPC v2.2 runs have reached 33.7 (8.5M) and 32.1 (25M) so far.",
+   "note_zh": "每一列均为单个权重在同一套冻结 720 步 AIOGym Bench（0 = 阀门不动，100 = 因果 oracle MPC）上的配对实测。较小参数规模的 DenseAPC v2.1（8.5M 仅训 12×5，25M 含全尺寸）将盲控由 −11.6 提高至 15.7–25.4，并在标准 12×5 与 6 族工业机理接近 131M 公开版，但在 7 赛道均分、14 族留出机理、24×10 与 48×20 上仍低于 131M 15B r50 和静态模型MPC。正在进行的 DenseAPC v2.2 目前最高分别为 33.7（8.5M）与 32.1（25M）。",
    "rowhead": "AIOGym Bench Track",
    "rowhead_zh": "AIOGym Bench 赛道",
    "cols": [
@@ -1376,14 +1382,14 @@
  "train_labels": [
   {
    "prefix": "dense-apc-v22-25m",
-   "en": "RTX 5090 · DenseAPC v2.2 (25M multi-size tail-risk)",
-   "zh": "RTX 5090 · 5090 全规模 DenseAPC v2.2（25M 尾部抗爆）",
+   "en": "RTX 5090 · DenseAPC v2.2 (25M multi-size)",
+   "zh": "RTX 5090 · 5090 全规模 DenseAPC v2.2（25M）",
    "show": true
   },
   {
    "prefix": "dense-apc-v22-8m",
-   "en": "RTX 4090 · DenseAPC v2.2 (8.5M multi-size tail-risk)",
-   "zh": "RTX 4090 · 4090 全规模 DenseAPC v2.2（8.5M 尾部抗爆）",
+   "en": "RTX 4090 · DenseAPC v2.2 (8.5M multi-size)",
+   "zh": "RTX 4090 · 4090 全规模 DenseAPC v2.2（8.5M）",
    "show": true
   },
   {
@@ -1658,14 +1664,14 @@
   }
  ],
  "exam_note": {
-  "en": "Every chart, curve, and replay aligns to Stage 15B r50 on the 720-step AIOGym Bench (0 = valves frozen, 100 = causal oracle MPC; ±35%–65% industrial drift active; prior uncalibrated scores superseded).",
-  "zh": "全部图表、曲线与 5 组回放均对齐公开版 15B r50 在 720 步 AIOGym Bench 上的实测（0 = 阀门不动，100 = 因果 oracle MPC；已开启 ±35%–65% 工业漂移；此前未校准旧成绩作废）。"
+  "en": "Charts, curves, and replays below report Stage 15B r50 (131M public release) on the 720-step AIOGym Bench (0 = valves frozen, 100 = causal oracle MPC, ±35%–65% industrial drift active; earlier uncalibrated scores are retired). The lineage tab also plots the ongoing smaller DenseAPC v2.1 runs on the same scale.",
+  "zh": "下方图表、曲线与 5 组回放展示公开版 131M 权重（15B r50）在 720 步 AIOGym Bench 上的实测结果（0 = 阀门不动，100 = 因果 oracle MPC，开启 ±35%–65% 工业漂移；此前未校准的旧版成绩已停用）。进化曲线页签同时收录了同一口径下较小参数规模 DenseAPC v2.1 的训练轨迹。"
  },
  "curve": {
-  "title": "Archived 131M public lineage (frozen at 15B r50 [151], superseded by DenseAPC v2.1)",
-  "title_zh": "归档 · 旧代 131M 公开版进化曲线（已封板于 15B r50 [151]，现迭代转向 DenseAPC v2.1）",
-  "note": "Frozen 131M archive (12B r0→82 → 14 r8 → 15B r10→r50). This lineage plateaued on drift (68.5→66.3) and regressed on blind control (−7.2→−11.6), which motivated switching to DenseAPC v2.1. Note: 69.8 is Static-model MPC on synth-12×5 only (on shift-12×5 it scores 39.2).",
-  "note_zh": "已停跑封板的旧代 131M 公开版轨迹（12B r0→82 → 14 r8 → 15B r10→r50）。该代在漂移赛道横盘（68.5→66.3）、盲控跌至 −11.6，正是转向 DenseAPC v2.1 的直接动因。注：69.8 虚线仅对应标准 12×5（静态模型MPC 在永久漂移 12×5 上为 39.2）。",
+  "title": "Archived 131M public lineage (15B r50 [151], frozen)",
+  "title_zh": "归档 · 131M 公开版训练轨迹（封板于 15B r50 [151]）",
+  "note": "Frozen 131M trajectory (12B r0→82 → 14 r8 → 15B r10→r50). Scores stayed roughly flat on permanent drift (68.5→66.3) and declined on blind pairing (−7.2→−11.6), which led to exploring the DenseAPC v2 architecture. The 69.8 dashed line is Static-model MPC on synth-12×5 only (its score on shift-12×5 is 39.2).",
+  "note_zh": "已封板的 131M 公开版轨迹（12B r0→82 → 14 r8 → 15B r10→r50）。该路线在永久漂移上趋平（68.5→66.3）、盲控降至 −11.6，随后转向 DenseAPC v2 架构实验。图中 69.8 虚线仅代表静态模型MPC 在标准 12×5 的得分（其在永久漂移 12×5 为 39.2）。",
   "ymin": -20,
   "ymax": 105,
   "x_label": "Cumulative RL outer round (0–82: 12B · 90: 14 · 111–151: Stage 15B r10→r50)",
@@ -1832,10 +1838,10 @@
   {
    "label": "DenseAPC v2.1 · 25M (5090)",
    "label_zh": "DenseAPC v2.1 · 25M 全规模（5090）",
-   "title": "DenseAPC v2.1 25M full 8-track curve (RTX 5090, iter 100→2150, 48h done)",
-   "title_zh": "DenseAPC v2.1 25M 全 8 赛道进化曲线（RTX 5090，it 100→2150，48h 收官）",
-   "note": "48h run from scratch (5× smaller than 131M). Peaked at 7-track +31.82 (@ it1900) and +31.74 (@ it2050: mech-industrial +91.0 [peak +93.4], synth-12x5 +54.3, synth-48x20 −0.8 [med +32.0 @ it1950], synth-24x10 peak +9.9 @ it1850, blind +16.0 @ it1950).",
-   "note_zh": "1/5 参数量从零训满 48h。7 赛道峰值达 +31.82（@ it1900）与 +31.74（@ it2050：6 族工业机理 +91.0 [峰值 +93.4]、标准 12×5 +54.3、48×20 −0.8 [it1950 中位 +32.0]、24×10 峰值 +9.9 @ it1850、盲控峰值 +16.0 @ it1950）。",
+   "title": "DenseAPC v2.1 25M 8-track trajectory (RTX 5090, iter 100→2150, 48h)",
+   "title_zh": "DenseAPC v2.1 25M 8 赛道训练轨迹（RTX 5090，it 100→2150，48h）",
+   "note": "48h run from scratch at 25M parameters (5× smaller than 131M). Reached 31.8 on 7 tracks (iter 1900) and 31.7 at iter 2050 (industrial 91.0, synth-12x5 54.3, 48×20 −0.8 [median 26.2], blind 15.7), while trailing 131M on 24×10, 48×20, fault, and 14 MIT plants.",
+   "note_zh": "25M 参数（131M 的 1/5）从零训练 48 小时的完整轨迹。7 赛道最高为 31.8（第 1900 轮），第 2050 轮为 31.7（工业机理 91.0、标准 12×5 为 54.3、48×20 为 −0.8 [中位 26.2]、盲控 15.7），但在 24×10、48×20、并发故障与 14 族留出机理上仍低于 131M。",
    "ymin": -80,
    "ymax": 105,
    "x_label": "Training iteration (iter 100→2150 · it800 switched to light-Q 0.06/0.50)",
@@ -2367,10 +2373,10 @@
   {
    "label": "DenseAPC v2.1 · 8.5M (4090)",
    "label_zh": "DenseAPC v2.1 · 8.5M 门禁（4090）",
-   "title": "DenseAPC v2.1 8.5M trajectory (RTX 4090, iter 50→3250, 15× smaller than 131M)",
-   "title_zh": "DenseAPC v2.1 8.5M 进化曲线（RTX 4090，it 50→3250，1/15 参数量）",
-   "note": "Complete 8.5M trajectory: v21-gate (it 50–600) → v21c light-Q (it 650–1900) → v21d mech-polish (it 1950–3250). Peaked at blind unpaired +25.4 (med +35.4 @ it3050, +37.0 ahead of 131M), 6 industrial mech +82.3 (med +92), synth-12×5 +59.7, fault-12×5 +30.9, and zero-shot 24×10 +7.6 (med +53.3).",
-   "note_zh": "完整 8.5M 轨迹：v21-gate（it 50–600）→ v21c 轻 Q（it 650–1900）→ v21d 机理精调（it 1950–3250）。各赛道峰值：盲控 +25.4（中位 +35.4 @ it3050，超 131M +37.0 分）、6 族工业机理 +82.3（中位 +92）、标准 12×5 +59.7、并发故障 +30.9、零样本 24×10 +7.6（中位 +53.3）。",
+   "title": "DenseAPC v2.1 8.5M trajectory (RTX 4090, iter 50→3250, 12×5 training)",
+   "title_zh": "DenseAPC v2.1 8.5M 训练轨迹（RTX 4090，it 50→3250，仅训 12×5）",
+   "note": "Combined 8.5M sequence across v21-gate (it 50–600), v21c light-Q (it 650–1900), and v21d mech-polish (it 1950–3250). Blind pairing reached 25.4 (median 35.4 at iter 3050) and 6 industrial plants reached 82.3, whereas 14 MIT plants and fault scores declined in late v21d iterations and 48×20 remained negative without multi-size training.",
+   "note_zh": "8.5M 参数跨阶段连续轨迹：v21-gate（it 50–600）→ v21c 轻 Q（it 650–1900）→ v21d 机理微调（it 1950–3250）。盲控最高达到 25.4（第 3050 轮中位 35.4），6 族工业机理升至 82.3；但在 v21d 后期 14 族留出机理与故障分数有所回落，且未训大尺寸时 48×20 仍为负分。",
    "ymin": -60,
    "ymax": 105,
    "x_label": "Training iteration (50→600 pre-RL · 650→1900 light-Q · 1950→3250 mech-polish)",

@@ -99,7 +99,7 @@ const SPEC_BLOCKS: Block[] = [
       ],
       [
         "Active DenseAPC v2: fault/drift Online DAgger across all 18 training mechanistic units + post-ID blind distillation, paired with a training-only calibrated per-CV TD3+BC Critic.",
-        "在研 DenseAPC v2：升级覆盖全 18 族漂移训练机理的在线 DAgger 与盲控辨识后蒸馏，配合仅训练期使用的校准逐 CV TD3+BC Critic 专攻大尺寸与跳停短板。",
+        "在研 DenseAPC v2：使用覆盖全 18 族漂移训练机理的在线 DAgger 与盲控辨识后蒸馏，配合仅在训练期使用的校准逐 CV TD3+BC Critic，验证大尺寸多变量、并发故障与跳停控制表现。",
       ],
     ],
   },
@@ -210,7 +210,7 @@ export function Method() {
                   <span className="text-[13px] font-semibold text-[var(--chart-1)]">{tr("Evaluation pool · strictly never trained", "评测池 · 运行时硬隔离，永不进训练")}</span>
                   <p className="mt-1 text-sm font-semibold">{tr("20 unseen mechanistic plants + frozen tracks + NeqSim & DWSIM", "20 族未见机理 + 冻结综合赛道 + 外部商业仿真")}</p>
                   <p className="mt-0.5 text-[13px] leading-relaxed text-foreground/80">
-                    {tr("Includes 14 MIT + 6 attributed ODE/DAE scenes (TEP, VAM, GasLib, Badgwell, Refrig) plus external NeqSim 3.30 & DWSIM 10.3.", "含 14 族 MIT 与 6 族署名机理（TEP、VAM、GasLib、Badgwell、制冷）以及外部 NeqSim 3.30 与 DWSIM 10.3 零样本终考。")}
+                    {tr("Includes 14 MIT + 6 attributed ODE/DAE scenes (TEP, VAM, GasLib, Badgwell, Refrig) plus external NeqSim 3.30 & DWSIM 10.3.", "含 14 族 MIT 与 6 族署名机理（TEP、VAM、GasLib、Badgwell、制冷），以及外部 NeqSim 3.30 与 DWSIM 10.3 零样本评测。")}
                   </p>
                 </div>
               </div>

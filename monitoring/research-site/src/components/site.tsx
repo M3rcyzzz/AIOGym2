@@ -29,10 +29,9 @@ export function Stat({ value, unit, label, tone }: { value: React.ReactNode; uni
   )
 }
 
-/* a log entry opens with its verdict (user 11-09: every entry starts with good or bad news, a clear view) */
-export function News({ tone, tr }: { tone?: "good" | "bad"; tr: Tr }) {
-  if (!tone) return null
-  return <span className={cn("font-medium", tone === "good" ? "text-ok" : "text-warn")}>{tone === "good" ? tr("Good news: ", "好消息：") : tr("Bad news: ", "坏消息：")}</span>
+/* Kept for schema compatibility; progress log entries render directly as neutral engineering narrative without Good/Bad verdicts. */
+export function News({ tone: _tone, tr: _tr }: { tone?: "good" | "bad"; tr: Tr }) {
+  return null
 }
 
 export function StatusBadge({ running, children }: { running?: boolean; children: React.ReactNode }) {

@@ -5,7 +5,7 @@ import { Badge } from "@/components/ui/badge"
 import { Skeleton } from "@/components/ui/skeleton"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { TooltipProvider } from "@/components/ui/tooltip"
-import { News, Stat, StatusBadge } from "@/components/site"
+import { Stat, StatusBadge } from "@/components/site"
 import { useLang, type Tr } from "@/lib/i18n"
 import { useJSON, type ExamTable, type Progress } from "@/lib/data"
 import { brief, when } from "@/lib/format"
@@ -68,45 +68,42 @@ function HeroScoreboard({ p, tr }: { p: Progress | null; tr: Tr }) {
 
   return (
     <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4">
+      {meanNet != null && (
+        <Stat
+          value={meanNet.toFixed(1)}
+          unit={meanMpc != null ? `vs ${meanMpc.toFixed(1)}` : undefined}
+          label={tr(
+            "7-track AIOGym Bench mean (vs. Static-model MPC)",
+            "7 条主赛道均分（对照静态模型MPC）",
+          )}
+        />
+      )}
       {indNet != null && (
         <Stat
-          tone="good"
           value={indNet.toFixed(1)}
           unit="/ 100"
           label={tr(
-            `6 unseen industrial plants (100% safe · Static-model MPC ${indMpc?.toFixed(1) ?? "—"})`,
+            `6 unseen industrial plants (0 trips · Static-model MPC ${indMpc?.toFixed(1) ?? "—"})`,
             `6 族未见工业机理（零跳停 · 静态模型MPC ${indMpc?.toFixed(1) ?? "—"}）`,
           )}
         />
       )}
       {shiftNet != null && (
         <Stat
-          tone="good"
           value={shiftNet.toFixed(1)}
-          unit={shiftMpc != null ? `+${(shiftNet - shiftMpc).toFixed(1)}` : undefined}
+          unit={shiftMpc != null ? `vs ${shiftMpc.toFixed(1)}` : undefined}
           label={tr(
-            `Permanent drift (Static-model MPC ${shiftMpc?.toFixed(1) ?? "—"})`,
-            `永久漂移赛道（静态模型MPC ${shiftMpc?.toFixed(1) ?? "—"}）`,
+            `Permanent drift 12×5 (Static-model MPC ${shiftMpc?.toFixed(1) ?? "—"})`,
+            `永久漂移 12×5（静态模型MPC ${shiftMpc?.toFixed(1) ?? "—"}）`,
           )}
         />
       )}
       {neqNet != null && dwNet != null && (
         <Stat
-          tone="good"
           value={`${neqNet.toFixed(1)} / ${dwNet.toFixed(1)}`}
           label={tr(
-            `NeqSim & DWSIM zero-shot (Static-model MPC ${neqMpc?.toFixed(1) ?? "—"} / ${dwMpc?.toFixed(1) ?? "—"})`,
+            `NeqSim / DWSIM zero-shot (Static-model MPC ${neqMpc?.toFixed(1) ?? "—"} / ${dwMpc?.toFixed(1) ?? "—"})`,
             `NeqSim / DWSIM 外部仿真（静态模型MPC ${neqMpc?.toFixed(1) ?? "—"} / ${dwMpc?.toFixed(1) ?? "—"}）`,
-          )}
-        />
-      )}
-      {meanNet != null && (
-        <Stat
-          value={meanNet.toFixed(1)}
-          unit={meanMpc != null ? `vs ${meanMpc.toFixed(1)}` : undefined}
-          label={tr(
-            "7-track AIOGym Bench mean vs. Static-model MPC",
-            "7 主赛道均分 vs 静态模型MPC（短板攻关中）",
           )}
         />
       )}
@@ -162,7 +159,6 @@ export function App() {
             <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 border-t pt-3 text-sm leading-relaxed text-muted-foreground">
               <p className="min-w-0 flex-1">
                 <span className="num mr-2 text-foreground">{when(latest.date, lang)}</span>
-                <News tone={latest.tone} tr={tr} />
                 {brief(pick(latest, "text"))}
               </p>
               <span className="flex shrink-0 items-center gap-3 text-[13px]">
