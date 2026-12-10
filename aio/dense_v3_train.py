@@ -102,9 +102,10 @@ def build_muon_adamw(
     lr: float,
     weight_decay: float = 1e-2,
     muon_mom: float = 0.95,
-    routing_lr_mult: float = 1.2,
+    muon_lr_mult: float = 4.0,
+    routing_lr_mult: float = 6.0,
 ) -> MuonAdamW:
-    """Hybrid Muon (2D Transformer/pair/FFN hidden weights) + decoupled AdamW (1D, emb, GRU, heads)."""
+    """Hybrid Muon (2D Transformer/pair/FFN hidden weights, Moonlight-matched 4x LR) + decoupled AdamW."""
     muon_params: list[nn.Parameter] = []
     adam_decay: list[nn.Parameter] = []
     adam_nodecay: list[nn.Parameter] = []
@@ -120,12 +121,11 @@ def build_muon_adamw(
         "cv_gate",
     )
     non_muon_prefixes = ("cv_enc", "mv_enc", "type_emb", "gru", "mu_coarse", "mu_fine", "log_std_head")
-    head_prefixes = ("mu_coarse", "mu_fine", "log_std_head")
 
     for name, p in policy.named_parameters():
         if not p.requires_grad:
             continue
-        if any(k in name for k in routing_keys) or name.startswith(head_prefixes):
+        if any(k in name for k in routing_keys):
             adam_routing.append(p)
         elif p.ndim == 2 and not name.startswith(non_muon_prefixes) and min(p.shape) >= 16:
             muon_params.append(p)
@@ -144,13 +144,30 @@ def build_muon_adamw(
 
     groups = []
     if muon_params:
-        groups.append({"params": muon_params, "kind": "muon", "lr": lr, "lr_mult": 1.0, "weight_decay": weight_decay, "momentum": muon_mom})
+        groups.append(
+            {
+                "params": muon_params,
+                "kind": "muon",
+                "lr": lr * muon_lr_mult,
+                "lr_mult": muon_lr_mult,
+                "weight_decay": weight_decay,
+                "momentum": muon_mom,
+            }
+        )
     if adam_decay:
         groups.append({"params": adam_decay, "kind": "adamw", "lr": lr, "lr_mult": 1.0, "weight_decay": weight_decay})
     if adam_nodecay:
         groups.append({"params": adam_nodecay, "kind": "adamw", "lr": lr, "lr_mult": 1.0, "weight_decay": 0.0})
     if adam_routing:
-        groups.append({"params": adam_routing, "kind": "adamw", "lr": lr * routing_lr_mult, "lr_mult": routing_lr_mult, "weight_decay": 0.0})
+        groups.append(
+            {
+                "params": adam_routing,
+                "kind": "adamw",
+                "lr": lr * routing_lr_mult,
+                "lr_mult": routing_lr_mult,
+                "weight_decay": 0.0,
+            }
+        )
     return MuonAdamW(groups, lr=lr)
 
 
@@ -1538,11 +1555,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--blind-probe-std", type=float, default=0.22)
     ap.add_argument("--tail-weight-max", type=float, default=3.5)
     ap.add_argument("--replay-priority", type=float, default=1.5)
-    ap.add_argument("--base-steps", type=int, default=6)
+    ap.add_argument("--base-steps", type=int, default=8)
     ap.add_argument("--rl-epochs", type=int, default=2)
     ap.add_argument("--replay-cap", type=int, default=12)
     ap.add_argument("--tau-ema", type=float, default=0.02)
     ap.add_argument("--lr", type=float, default=2e-4)
+    ap.add_argument("--muon-lr-mult", type=float, default=4.0)
+    ap.add_argument("--routing-lr-mult", type=float, default=6.0)
     ap.add_argument("--lr-min-frac", type=float, default=0.12)
     ap.add_argument("--lr-decay-iters", type=int, default=2000)
     ap.add_argument("--warmup-iters", type=int, default=15)
@@ -1573,7 +1592,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     for p in policy_ema.parameters():
         p.requires_grad_(False)
     aux = AuxWorldHeadsV3(d=args.d, d_pair_in=args.d_pair).to(device)
-    opt = build_muon_adamw(policy, aux, lr=args.lr)
+    opt = build_muon_adamw(
+        policy,
+        aux,
+        lr=args.lr,
+        muon_lr_mult=args.muon_lr_mult,
+        routing_lr_mult=args.routing_lr_mult,
+    )
 
     start_iter = 0
     best_main = -1e9
@@ -1585,7 +1610,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         if "aux" in ck:
             aux.load_state_dict(ck["aux"])
         if "opt" in ck:
-            opt.load_state_dict(ck["opt"])
+            saved_mults = [pg.get("lr_mult", 1.0) for pg in opt.param_groups]
+            try:
+                opt.load_state_dict(ck["opt"])
+                for pg, mult in zip(opt.param_groups, saved_mults):
+                    pg["lr_mult"] = mult
+            except ValueError as exc:
+                print(f"[DenseAPC v3] Optimizer group layout changed ({exc}); starting fresh opt state.", flush=True)
         meta_r = ck.get("meta") or {}
         start_iter = 0 if args.reset_iter else int(meta_r.get("iter", 0))
         best_main = -1e9 if args.reset_best else float(meta_r.get("best_main", meta_r.get("main_mean", best_main)))
