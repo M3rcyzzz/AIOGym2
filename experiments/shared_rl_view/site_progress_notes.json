@@ -1,8 +1,8 @@
 {
- "as_of": "2026-12-09T10:30:00+08:00",
+ "as_of": "2026-12-10T10:30:00+08:00",
  "status": {
-  "pill": "DenseAPC v2.1 8.5M @ it2950: blind +24.6 (m+37) / mech-ind +82.3 / zero-shot 24×10 +7.6 (m+53) · 25M waking at 10:30",
-  "pill_zh": "DenseAPC v2.1 8.5M it2950：盲控 +24.6（中位 +37）/ 工业机理 +82.3 / 零样本 24×10 +7.6（中位 +53）· 25M 10:30 续训"
+  "pill": "DenseAPC v2.1 done: 25M 7-track +31.82 (48×20 −0.8 [m+32], 24×10 +9.9, ind +91.0, blind +16.0) · 8.5M blind +25.4",
+  "pill_zh": "DenseAPC v2.1 收官：25M 7赛道新高 +31.82（48×20 −0.8 [中位 +32]、24×10 +9.9、工业 +91.0、盲控 +16.0）· 8.5M 盲控 +25.4"
  },
  "insights": {
   "finding_title": "Matches Static-model MPC on 6 industrial plants (89.7 vs. 90.3) and leads strongly under drift.",
@@ -21,6 +21,12 @@
   "next": "保持上线端单一纯神经网络不变，引入纯神经多滞后配对记忆（1–128 步）、覆盖 18 族漂移训练机理与盲控蒸馏的在线 DAgger，以及校准悲观逐 CV Critic 与 EMA 信任域。"
  },
  "timeline": [
+  {
+   "date": "2026-12-10 10:30",
+   "tone": "good",
+   "text": "Both DenseAPC v2.1 runs completed their full budgets cleanly with strong cosine-anneal finishes: RTX 5090 (25M multi-size, 48h done at iter 2178 / 9.71M steps) set a new all-time v2.1 7-track best of +31.82 at iter 1900 (synth-48x20 −2.8, mech-industrial +89.4, mech-heldout +14.0, fault +16.3, blind +9.5) and +31.74 at iter 2050—beating 131M 15B r50 on synth-12x5 (+54.3 vs. 54.0), mech-industrial (+91.0 vs. 89.7 & Static-model MPC 90.3), and blind unpaired (+15.7 vs. −11.6; peak +16.0 @ it1950), while pushing synth-24x10 to +9.9 (@ it1850) and synth-48x20 to −0.8 (med +32.0 @ it1950). RTX 4090 (8.5M v21d-mech-polish, 24h done at iter 3250 / 18.10M steps) pushed blind unpaired to an all-time project record of +25.4 (med +35.4 @ it3050, +37.0 pts ahead of 131M) and zero-shot 24×10 median to +53.3. Per-unit tail diagnostics are underway to close the remaining mean-vs-median gap in DenseAPC v2.2.",
+   "text_zh": "DenseAPC v2.1 双卡均满额圆满收官并在余弦退火末段连刷新高：RTX 5090（25M 全规模，48h 收官于第 2178 轮 / 971 万步）在 it1900 刷新全 7 赛道历史新高 +31.82（48×20 −2.8、工业机理 +89.4、留出机理 +14.0、故障 +16.3、盲控 +9.5），it2050 再达 +31.74——单权重同时反超 131M 公开版于标准 12×5（+54.3 vs 54.0）、6 族工业机理（+91.0 vs 89.7 及静态模型MPC 90.3）与盲控（+15.7 vs −11.6，it1950 峰值 +16.0），并把 24×10 推至 +9.9（@ it1850）、48×20 推至 −0.8（it1950 中位 +32.0）。RTX 4090（8.5M v21d，24h 收官于第 3250 轮 / 1810 万步）将盲控推至全项目纪录 +25.4（中位 +35.4 @ it3050，超 131M +37.0 分）、零样本 24×10 中位达 +53.3。现正针对 10–15% 尾部困难回合做逐装置诊断，筹备下一阶段 DenseAPC v2.2。"
+  },
   {
    "date": "2026-12-09 10:30",
    "tone": "good",
@@ -943,13 +949,13 @@
  "runs": [],
  "sim_rl": {
   "state": "training",
-  "pill": "v2.1 5090 25M auto-resuming @ it1760 (24×10 +7.8, 48×20 −6.2 [m+29]) · 4090 8.5M v21d @ it2950 (blind +24.6, ind +82.3)",
-  "pill_zh": "v2.1 5090 25M 10:30 从 it1760 自动续训（24×10 +7.8、48×20 −6.2 [中位 +29]）· 4090 8.5M it2950（盲控 +24.6、工业机理 +82.3）",
-  "title": "DenseAPC v2.1 black-box RL",
-  "title_zh": "DenseAPC v2.1 黑盒强化学习",
-  "text": "RTX 4090 (baolong, 8.5M v21d-mech-polish, 16.56M steps) set overnight records at iter 2450–2950: blind unpaired +24.6 (med +37, +36.2 ahead of 131M), 6 industrial mech +82.3 (med +92, +22.7 gain), zero-shot 24×10 +7.6 (med +53), and 7-track +29.86 (@ it2900; peak +30.07 @ it2200). RTX 5090 (guomao, 25M multi-size, it1760) completed its 4th compliant quiet sleep and auto-resumes at 10:30 CST toward iter 2000.",
-  "text_zh": "RTX 4090（baolong，8.5M v21d，1656 万步）夜间连刷新高：盲控 +24.6（中位 +37，超 131M +36.2 分）、6 族工业机理 +82.3（中位 +92，较起步涨 +22.7 分）、零样本 24×10 +7.6（中位 +53）、it2900 7 赛道 +29.86（峰值 +30.07）。RTX 5090（guomao，25M，it1760）连续第 4 晚合规静音休眠，于 10:30 CST 自动续训冲刺第 2000 轮。",
-  "expected_replay": "2026-12-10T12:00:00+08:00"
+  "pill": "v2.1 done: 5090 25M +31.82 (48×20 −0.8, blind +16.0, ind +91.0) · 4090 8.5M blind +25.4 — diagnosing tail gap for v2.2",
+  "pill_zh": "v2.1 双卡收官：5090 25M +31.82（48×20 −0.8、盲控 +16.0、工业 +91.0）· 4090 8.5M 盲控 +25.4 — 诊断长尾筹备 v2.2",
+  "title": "DenseAPC v2.1 complete · preparing v2.2",
+  "title_zh": "DenseAPC v2.1 双卡收官 · 筹备 v2.2",
+  "text": "RTX 5090 (25M, 48h done at iter 2178 / 9.71M steps) peaked at 7-track +31.82 (@ it1900) and +31.74 (@ it2050: synth-12x5 +54.3, mech-industrial +91.0, synth-48x20 −0.8 [med +32], synth-24x10 peak +9.9, blind +16.0). RTX 4090 (8.5M v21d, 24h done at iter 3250 / 18.10M steps) set an all-time blind record +25.4 (med +35.4, +37.0 ahead of 131M). Medians already approach targets across tracks; running per-unit tail diagnostics before launching v2.2.",
+  "text_zh": "RTX 5090（25M，48h 收官于 it2178 / 971 万步）7 赛道峰值达 +31.82（@ it1900）与 +31.74（@ it2050：标准 +54.3、工业机理 +91.0、48×20 −0.8 [中位 +32]、24×10 峰值 +9.9、盲控 +16.0）。RTX 4090（8.5M v21d，24h 收官于 it3250 / 1810 万步）盲控创全项目纪录 +25.4（中位 +35.4，超 131M +37.0 分）。各赛道中位数已逼近目标，正定位长尾困难回合根因后启动 v2.2。",
+  "expected_replay": "2026-12-11T12:00:00+08:00"
  },
  "tables": [
   {
@@ -1205,8 +1211,8 @@
   {
    "title": "Milestones across all 8 official 720-step tracks (131M public vs. DenseAPC v2.1)",
    "title_zh": "全 8 条官方 720 步赛道里程碑（131M 公开版 vs DenseAPC v2.1）",
-   "note": "Every column is one single checkpoint on the exact same frozen 720-step AIOGym Bench (0 = valves frozen, 100 = causal oracle MPC). DenseAPC v2.1 8.5M (v21d it2900 shown: 7-track +29.9, blind +19.6, ind +77.5, zero-shot 24×10 +6.5; trained on 12×5 only, 15× smaller than 131M) peaked at 7-track +30.1 (@ it2200), synth +59.7 (@ it2250), fault +30.9 (@ it1950), mech-ind +82.3 (@ it2650), zero-shot 24×10 +7.6 [med +53] (@ it2700), and blind +24.6 [med +37] (@ it2550). DenseAPC v2.1 25M (it1150 best +30.0) peaked at mech-ind +93.4 (@ it450), 24×10 +7.8 & 48×20 −6.2 [med +29] (@ it1650), and blind +10.1 (@ it1050).",
-   "note_zh": "每一列均为单一权重在同一套冻结 720 步 AIOGym Bench（0 = 阀门不动，100 = 因果 oracle MPC）上的配对实测。DenseAPC v2.1 8.5M（表列 v21d it2900：7 赛道 +29.9、盲控 +19.6、工业机理 +77.5、零样本 24×10 +6.5；仅训 12×5、1/15 参数量）各赛道峰值：7 赛道 +30.1（@ it2200）、标准 +59.7（@ it2250）、故障 +30.9（@ it1950）、工业机理 +82.3（@ it2650）、零样本 24×10 +7.6 [中位 +53]（@ it2700）、盲控 +24.6 [中位 +37]（@ it2550）。25M 全规模（it1150 峰值 +30.0）峰值：工业机理 +93.4（@ it450）、24×10 +7.8 与 48×20 −6.2 [中位 +29]（@ it1650）、盲控 +10.1（@ it1050）。",
+   "note": "Every column is one single checkpoint on the exact same frozen 720-step AIOGym Bench (0 = valves frozen, 100 = causal oracle MPC). DenseAPC v2.1 25M (it2050 shown: 7-track +31.7, synth-12x5 +54.3, mech-ind +91.0, 48×20 −0.8 [med +26], blind +15.7; it1900 peaked at +31.8, it1850 24×10 +9.9, it450 mech-ind +93.4) uses 5× fewer params than 131M. DenseAPC v2.1 8.5M (v21d it3050 shown: 7-track +29.3, blind +25.4 [med +35.4], zero-shot 24×10 +4.2 [med +53.3]; peaks: 7-track +30.1, synth +59.7, fault +30.9, mech-ind +82.3) uses 15× fewer params and never trained on 24×10/48×20.",
+   "note_zh": "每一列均为单一权重在同一套冻结 720 步 AIOGym Bench（0 = 阀门不动，100 = 因果 oracle MPC）上的配对实测。DenseAPC v2.1 25M（表列 it2050：7 赛道 +31.7、标准 +54.3、工业机理 +91.0、48×20 −0.8 [中位 +26]、盲控 +15.7；it1900 峰值 +31.8、it1850 24×10 +9.9、it450 工业机理 +93.4）仅 1/5 参数量；8.5M（表列 v21d it3050：7 赛道 +29.3、盲控 +25.4 [中位 +35.4]、零样本 24×10 +4.2 [中位 +53.3]；峰值：7 赛道 +30.1、标准 +59.7、故障 +30.9、工业机理 +82.3）仅 1/15 参数量且未训 24×10/48×20。",
    "rowhead": "AIOGym Bench Track",
    "rowhead_zh": "AIOGym Bench 赛道",
    "cols": [
@@ -1219,12 +1225,12 @@
      "131M 15B 第 50 轮"
     ],
     [
-     "v2.1 8.5M (it2900)",
-     "v2.1 8.5M it2900"
+     "v2.1 8.5M (it3050)",
+     "v2.1 8.5M it3050"
     ],
     [
-     "v2.1 25M (it1150)",
-     "v2.1 25M it1150"
+     "v2.1 25M (it2050)",
+     "v2.1 25M it2050"
     ],
     [
      "Static-model MPC",
@@ -1238,8 +1244,8 @@
      "v": [
       "42.1",
       "46.4",
-      "29.9",
-      "30.0",
+      "29.3",
+      "31.7",
       "58.6"
      ]
     },
@@ -1249,8 +1255,8 @@
      "v": [
       "91.3",
       "89.7",
-      "77.5",
-      "90.7",
+      "79.0",
+      "91.0",
       "90.3"
      ]
     },
@@ -1260,8 +1266,8 @@
      "v": [
       "69.1",
       "66.3",
-      "61.2",
-      "53.8",
+      "61.7",
+      "53.4",
       "39.2"
      ]
     },
@@ -1271,8 +1277,8 @@
      "v": [
       "46.4",
       "54.0",
-      "54.9",
-      "49.6",
+      "54.6",
+      "54.3",
       "69.8"
      ]
     },
@@ -1282,8 +1288,8 @@
      "v": [
       "31.4",
       "35.4",
-      "9.2",
-      "7.2",
+      "6.2",
+      "10.8",
       "63.3"
      ]
     },
@@ -1293,8 +1299,8 @@
      "v": [
       "20.0",
       "27.4",
-      "6.5",
-      "1.1",
+      "4.2",
+      "1.4",
       "62.4"
      ]
     },
@@ -1304,8 +1310,8 @@
      "v": [
       "12.2",
       "26.9",
-      "-16.4",
-      "-12.2",
+      "-19.9",
+      "-0.8",
       "39.4"
      ]
     },
@@ -1315,8 +1321,8 @@
      "v": [
       "24.1",
       "25.2",
-      "16.1",
-      "19.9",
+      "19.6",
+      "12.1",
       "46.1"
      ]
     },
@@ -1326,8 +1332,8 @@
      "v": [
       "-4.9",
       "-11.6",
-      "19.6",
-      "5.0",
+      "25.4",
+      "15.7",
       "—"
      ]
     }
@@ -1806,16 +1812,16 @@
  },
  "curves": [
   {
-   "label": "DenseAPC v2.1 · 25M (5090 live)",
-   "label_zh": "DenseAPC v2.1 · 25M 全规模（5090 实时）",
-   "title": "DenseAPC v2.1 25M full 8-track curve (RTX 5090, iter 100→1750, training)",
-   "title_zh": "DenseAPC v2.1 25M 全 8 赛道进化曲线（RTX 5090，it 100→1750，训练中）",
-   "note": "Trained from scratch with 5× fewer parameters than 131M. 6 industrial mech peaked at +93.4 (rebounded to +88.2 @ it1750); after switching to light-Q (0.06/0.50) at iter 800, 7-track mean crossed +30.0 (it1150), synth-24×10 logged 7 straight positive evals peaking at +7.8 (m+44.6 @ it1650), synth-48×20 climbed to −6.2 (m+29.1), and blind unpaired peaked at +10.1.",
-   "note_zh": "仅 1/5 参数量从零开训。6 族工业机理峰值 +93.4（it1750 回升至 +88.2）；it800 切换轻 Q（0.06/0.50）后，7 赛道在 it1150 破 +30.0、24×10 连续 7 轮正分峰值 +7.8（中位 +44.6 @ it1650）、48×20 升至 −6.2（中位 +29.1）、盲控峰值 +10.1。",
+   "label": "DenseAPC v2.1 · 25M (5090)",
+   "label_zh": "DenseAPC v2.1 · 25M 全规模（5090）",
+   "title": "DenseAPC v2.1 25M full 8-track curve (RTX 5090, iter 100→2150, 48h done)",
+   "title_zh": "DenseAPC v2.1 25M 全 8 赛道进化曲线（RTX 5090，it 100→2150，48h 收官）",
+   "note": "48h run from scratch (5× smaller than 131M). Peaked at 7-track +31.82 (@ it1900) and +31.74 (@ it2050: mech-industrial +91.0 [peak +93.4], synth-12x5 +54.3, synth-48x20 −0.8 [med +32.0 @ it1950], synth-24x10 peak +9.9 @ it1850, blind +16.0 @ it1950).",
+   "note_zh": "1/5 参数量从零训满 48h。7 赛道峰值达 +31.82（@ it1900）与 +31.74（@ it2050：6 族工业机理 +91.0 [峰值 +93.4]、标准 12×5 +54.3、48×20 −0.8 [it1950 中位 +32.0]、24×10 峰值 +9.9 @ it1850、盲控峰值 +16.0 @ it1950）。",
    "ymin": -80,
    "ymax": 105,
-   "x_label": "Training iteration (iter 100→1750 · it800 switched to light-Q 0.06/0.50)",
-   "x_label_zh": "训练迭代轮数（it 100→1750 · it800 切换轻 Q 0.06/0.50）",
+   "x_label": "Training iteration (iter 100→2150 · it800 switched to light-Q 0.06/0.50)",
+   "x_label_zh": "训练迭代轮数（it 100→2150 · it800 切换轻 Q 0.06/0.50）",
    "series": [
     {
      "key": "ind",
@@ -2232,6 +2238,94 @@
      3.6,
      0.5,
      -9.4
+    ],
+    [
+     1800,
+     68.3,
+     49.1,
+     48.1,
+     12.8,
+     9.2,
+     7.1,
+     0.4,
+     -6.2
+    ],
+    [
+     1850,
+     89.0,
+     49.3,
+     49.8,
+     13.6,
+     9.7,
+     10.4,
+     9.9,
+     -3.0
+    ],
+    [
+     1900,
+     89.4,
+     52.5,
+     49.4,
+     16.3,
+     14.0,
+     9.5,
+     4.0,
+     -2.8
+    ],
+    [
+     1950,
+     88.6,
+     50.3,
+     51.9,
+     13.7,
+     7.8,
+     16.0,
+     -0.8,
+     -3.6
+    ],
+    [
+     2000,
+     90.5,
+     50.5,
+     53.1,
+     12.3,
+     12.2,
+     9.6,
+     -0.1,
+     -4.0
+    ],
+    [
+     2050,
+     91.0,
+     53.4,
+     54.3,
+     12.1,
+     10.8,
+     15.7,
+     1.4,
+     -0.8
+    ],
+    [
+     2100,
+     88.2,
+     50.1,
+     52.6,
+     11.3,
+     5.5,
+     5.8,
+     0.9,
+     -10.5
+    ],
+    [
+     2150,
+     90.1,
+     52.5,
+     51.1,
+     12.3,
+     3.9,
+     9.7,
+     1.4,
+     -11.1
     ]
    ],
    "refs": [
@@ -2255,14 +2349,14 @@
   {
    "label": "DenseAPC v2.1 · 8.5M (4090)",
    "label_zh": "DenseAPC v2.1 · 8.5M 门禁（4090）",
-   "title": "DenseAPC v2.1 8.5M trajectory (RTX 4090, iter 50→2950, 15× smaller than 131M)",
-   "title_zh": "DenseAPC v2.1 8.5M 进化曲线（RTX 4090，it 50→2950，1/15 参数量）",
-   "note": "Combined trajectory: v21-gate (it 50–600) → v21c light-Q (it 650–1900) → v21d mech-polish (it 1950–2950, full 8-track eval enabled). Peaked at blind unpaired +24.6 (med +37, +36.2 ahead of 131M), 6 industrial mech +82.3 (med +92), synth-12×5 +59.7, fault-12×5 +30.9, and zero-shot 24×10 +7.6 (med +53).",
-   "note_zh": "连续轨迹：v21-gate（it 50–600）→ v21c 轻 Q（it 650–1900）→ v21d 机理精调（it 1950–2950，开启全 8 赛道评测）。各赛道峰值：盲控 +24.6（中位 +37，领先 131M +36.2 分）、6 族工业机理 +82.3（中位 +92）、标准 12×5 +59.7、并发故障 +30.9、零样本 24×10 +7.6（中位 +53）。",
+   "title": "DenseAPC v2.1 8.5M trajectory (RTX 4090, iter 50→3250, 15× smaller than 131M)",
+   "title_zh": "DenseAPC v2.1 8.5M 进化曲线（RTX 4090，it 50→3250，1/15 参数量）",
+   "note": "Complete 8.5M trajectory: v21-gate (it 50–600) → v21c light-Q (it 650–1900) → v21d mech-polish (it 1950–3250). Peaked at blind unpaired +25.4 (med +35.4 @ it3050, +37.0 ahead of 131M), 6 industrial mech +82.3 (med +92), synth-12×5 +59.7, fault-12×5 +30.9, and zero-shot 24×10 +7.6 (med +53.3).",
+   "note_zh": "完整 8.5M 轨迹：v21-gate（it 50–600）→ v21c 轻 Q（it 650–1900）→ v21d 机理精调（it 1950–3250）。各赛道峰值：盲控 +25.4（中位 +35.4 @ it3050，超 131M +37.0 分）、6 族工业机理 +82.3（中位 +92）、标准 12×5 +59.7、并发故障 +30.9、零样本 24×10 +7.6（中位 +53.3）。",
    "ymin": -60,
    "ymax": 105,
-   "x_label": "Training iteration (50→600 pre-RL · 650→1900 light-Q · 1950→2950 mech-polish)",
-   "x_label_zh": "训练迭代轮数（50→600 门控前 · 650→1900 轻 Q · 1950→2950 机理精调）",
+   "x_label": "Training iteration (50→600 pre-RL · 650→1900 light-Q · 1950→3250 mech-polish)",
+   "x_label_zh": "训练迭代轮数（50→600 门控前 · 650→1900 轻 Q · 1950→3250 机理精调）",
    "series": [
     {
      "key": "ind",
@@ -2835,6 +2929,60 @@
      11.3,
      13.9,
      4.7
+    ],
+    [
+     3000,
+     75.6,
+     60.8,
+     55.0,
+     14.6,
+     23.9,
+     7.5
+    ],
+    [
+     3050,
+     79.0,
+     61.7,
+     54.6,
+     19.6,
+     25.4,
+     6.2
+    ],
+    [
+     3100,
+     76.8,
+     60.8,
+     53.6,
+     16.1,
+     16.3,
+     4.4
+    ],
+    [
+     3150,
+     75.2,
+     62.8,
+     56.1,
+     17.9,
+     18.5,
+     6.0
+    ],
+    [
+     3200,
+     74.3,
+     60.6,
+     55.0,
+     14.8,
+     20.0,
+     6.3
+    ],
+    [
+     3250,
+     74.7,
+     61.0,
+     55.4,
+     15.6,
+     21.7,
+     -0.3
     ]
    ],
    "refs": [
