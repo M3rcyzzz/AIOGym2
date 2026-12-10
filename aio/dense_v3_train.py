@@ -120,11 +120,12 @@ def build_muon_adamw(
         "cv_gate",
     )
     non_muon_prefixes = ("cv_enc", "mv_enc", "type_emb", "gru", "mu_coarse", "mu_fine", "log_std_head")
+    head_prefixes = ("mu_coarse", "mu_fine", "log_std_head")
 
     for name, p in policy.named_parameters():
         if not p.requires_grad:
             continue
-        if any(k in name for k in routing_keys):
+        if any(k in name for k in routing_keys) or name.startswith(head_prefixes):
             adam_routing.append(p)
         elif p.ndim == 2 and not name.startswith(non_muon_prefixes) and min(p.shape) >= 16:
             muon_params.append(p)
@@ -458,6 +459,7 @@ def collect_base_and_tree(
     fork_k: int = 8,
     fork_horizon: int = 160,
     gamma: float = 0.99,
+    cuda_sync_every: int = 16,
     rng: Optional[torch.Generator] = None,
 ) -> dict[str, Any]:
     """Run high-throughput base rollout (CPU ODE for mech, GPU for linear) + parallel cloned-tree RL."""
@@ -614,6 +616,8 @@ def collect_base_and_tree(
         dd_norm_seq[:, k] = priv["dd_norm"].half().cpu()
         inflight_seq[:, k] = priv["p_cv"][..., 10].half().cpu()
         dist_eff_seq[:, k] = priv["p_cv"][..., 12].half().cpu()
+        if device.type == "cuda" and cuda_sync_every > 0 and ((k + 1) % cuda_sync_every == 0):
+            torch.cuda.synchronize(device)
 
     dt_base = time.time() - t_base0
     # Free base-rollout KV caches before expanding cloned-tree branches!
@@ -791,6 +795,8 @@ def collect_base_and_tree(
             br_araw[:, t] = a_raw_p.cpu()
             br_aexec[:, t] = a_can_p.cpu()
             br_oldlp[:, t] = old_lp_p.cpu()
+            if device.type == "cuda" and cuda_sync_every > 0 and ((t + 1) % cuda_sync_every == 0):
+                torch.cuda.synchronize(device)
 
         tree_env_steps += BK * H_f
 
@@ -820,15 +826,20 @@ def collect_base_and_tree(
             elif trip_det[li] < 0.5 and float(J_det[li]) <= 1.02 * float(J_orc[li]) + 0.05:
                 oracle_gate[orig_b] = min(float(oracle_gate[orig_b]), 0.05)
 
-        # Group-normalized per-step CRN advantages across student branches 0..K-3 (det + stochastic)
+        # Group-normalized per-step CRN advantages: zero-mean strictly across stochastic branches 1..n_ppo_br-1
+        # (falls back to including branch 0 only when there is just 1 stochastic branch, e.g. K=4).
         n_ppo_br = max(2, K_pol - 1)
-        G_ppo = G[:, :n_ppo_br, :]  # (Bf, n_ppo_br, H_f)
-        g_mu = G_ppo.mean(dim=1, keepdim=True)
-        g_sd = G_ppo.std(dim=1, keepdim=True).clamp_min(1e-2)
-        adv_ppo = (-(G_ppo - g_mu) / g_sd).clamp(-3.0, 3.0)  # (Bf, n_ppo_br, H_f)
-        # Zero advantage on deterministic branch 0 (only stochastic branches 1..n_ppo_br-1 carry PPO grad)
         adv_full = torch.zeros(Bf, K_pol, H_f, dtype=torch.float32)
-        adv_full[:, 1:n_ppo_br, :] = adv_ppo[:, 1:n_ppo_br, :]
+        if n_ppo_br >= 3:
+            G_st = G[:, 1:n_ppo_br, :]  # (Bf, n_ppo_br - 1, H_f)
+            g_mu = G_st.mean(dim=1, keepdim=True)
+            g_sd = G_st.std(dim=1, keepdim=True).clamp_min(1e-2)
+            adv_full[:, 1:n_ppo_br, :] = (-(G_st - g_mu) / g_sd).clamp(-3.0, 3.0)
+        else:
+            G_ppo = G[:, :n_ppo_br, :]
+            g_mu = G_ppo.mean(dim=1, keepdim=True)
+            g_sd = G_ppo.std(dim=1, keepdim=True).clamp_min(1e-2)
+            adv_full[:, 1:n_ppo_br, :] = (-(G_ppo - g_mu) / g_sd).clamp(-3.0, 3.0)[:, 1:n_ppo_br, :]
 
         # Best-of-K realizable winning branch among 0..K_pol-1 (det, stochastic, or hybrid)
         J_pol = J_mean[:, :K_pol]  # (Bf, K_pol)
@@ -978,7 +989,7 @@ def _compute_world_and_plan_loss(
     if bool(ep["has_oracle"][b_sl].any()):
         ho = ep["has_oracle"][b_sl].to(device=device, dtype=torch.float32)[:, None, None, None]
         elig = torch.where(told[:, None, None], torch.ones_like(mm), (t_idx >= 48).float()[None, :, None] * 0.5)[..., None]
-        w_pl = ho * elig * mm[..., None]
+        w_pl = (ho * elig * mm[..., None]).expand_as(plan_pred)
         p_tgt = ep["oracle_plan"][b_sl, t0:t1].to(device=device, dtype=torch.float32)
         if float(w_pl.sum().item()) > 0.0:
             l_plan = (F.smooth_l1_loss(plan_pred, p_tgt, beta=0.10, reduction="none") * w_pl).sum() / w_pl.sum().clamp_min(1.0)
@@ -1160,6 +1171,8 @@ def train_base_step(
 
         loss = (oracle_coef * l_orc + world_coef * l_world + tr_coef * l_tr) * scale_mb
         loss.backward()
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
 
         acc_stats["l_orc"].append(float(l_orc.item()))
         acc_stats["l_tr"].append(float(l_tr.item()))
@@ -1356,6 +1369,8 @@ def train_tree_rl_step(
 
             loss = (ppo_coef * l_ppo + awr_coef * l_awr + kl_coef * l_kl - ent_coef * l_ent) * scale_u
             loss.backward()
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
 
             u_ppo_sum += float(l_ppo.item())
             u_awr_sum += float(l_awr.item())
@@ -1507,8 +1522,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--fork-batch-48", type=int, default=2)
     ap.add_argument("--fork-k", type=int, default=8)
     ap.add_argument("--fork-horizon", type=int, default=160)
-    ap.add_argument("--tree-start-iter", type=int, default=15)
+    ap.add_argument("--tree-start-iter", type=int, default=20)
     ap.add_argument("--tree-every", type=int, default=1)
+    ap.add_argument("--cuda-sync-every", type=int, default=16)
     ap.add_argument("--gamma", type=float, default=0.99)
     ap.add_argument("--oracle-coef", type=float, default=1.0)
     ap.add_argument("--oracle-floor", type=float, default=0.25)
@@ -1531,7 +1547,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--lr", type=float, default=4e-4)
     ap.add_argument("--lr-min-frac", type=float, default=0.12)
     ap.add_argument("--lr-decay-iters", type=int, default=2000)
-    ap.add_argument("--warmup-iters", type=int, default=25)
+    ap.add_argument("--warmup-iters", type=int, default=15)
     ap.add_argument("--hours", type=float, default=36.0)
     ap.add_argument("--max-iters", type=int, default=10000)
     ap.add_argument("--eval-every", type=int, default=50)
@@ -1628,9 +1644,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                 print(f"[DenseAPC v3] Reached budget {args.hours}h at iter {it-1}, stopping cleanly.", flush=True)
                 break
 
-            # Linear warmup then smooth cosine LR decay
+            # Linear warmup (from 0.15*lr -> 1.0*lr) then smooth cosine LR decay
             if args.warmup_iters > 0 and it <= args.warmup_iters:
-                lr_cur = float(args.lr) * float(it) / float(args.warmup_iters)
+                frac = float(it) / float(args.warmup_iters)
+                lr_cur = float(args.lr) * (0.15 + 0.85 * frac)
             else:
                 lr_cur = _cosine_lr(args.lr, it, args.warmup_iters, args.lr_decay_iters, args.lr_min_frac)
             _set_opt_lr(opt, lr_cur)
@@ -1639,7 +1656,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             in_warmup = it <= args.warmup_iters
             u = float(torch.rand(1, generator=rng).item())
             if in_warmup:
-                mode = "oracle_noisy" if u < 0.35 else ("prbs" if u < 0.50 else "policy")
+                mode = "oracle_noisy" if u < 0.45 else ("prbs" if u < 0.70 else "policy")
                 orc_w = float(args.oracle_coef)
             else:
                 mode = "oracle_noisy" if u < 0.06 else ("prbs" if u < 0.14 else "policy")
@@ -1656,9 +1673,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                 and float(torch.rand(1, generator=rng).item()) < args.long_rollout_prob
             )
             roll_steps = int(args.long_steps) if use_long else int(args.steps)
+            eff_tree_start = max(int(args.tree_start_iter), int(args.warmup_iters) + 1)
             do_tree = (
                 mode == "policy"
-                and it >= args.tree_start_iter
+                and it >= eff_tree_start
                 and (it % max(1, args.tree_every) == 0)
                 and args.n_forks > 0
             )
@@ -1682,6 +1700,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 fork_k=args.fork_k,
                 fork_horizon=args.fork_horizon,
                 gamma=args.gamma,
+                cuda_sync_every=args.cuda_sync_every,
                 rng=rng,
             )
             iter_steps = ep["B"] * ep["T"] + int(ep["tree_env_steps"])

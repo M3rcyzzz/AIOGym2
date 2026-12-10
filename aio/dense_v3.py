@@ -1050,7 +1050,7 @@ class DenseAPCControllerV3:
         if self.max_batch is not None:
             eff_max_b = max(1, int(self.max_batch))
         elif self.device.type == "cuda":
-            eff_max_b = 4 if ncv >= 40 else (8 if ncv >= 20 else 16)
+            eff_max_b = 4 if ncv >= 40 else (16 if ncv >= 20 else 32)
         else:
             eff_max_b = B
 
