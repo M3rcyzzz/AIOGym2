@@ -1379,18 +1379,30 @@
    "label_zh": "BSM1 污水处理"
   }
  ],
- "train_labels": [
+  "train_labels": [
   {
-   "prefix": "dense-apc-v22-25m",
-   "en": "RTX 5090 · DenseAPC v2.2 (25M multi-size)",
-   "zh": "RTX 5090 · 5090 全规模 DenseAPC v2.2（25M）",
+   "prefix": "dense-apc-v3-48m",
+   "en": "RTX 5090 · DenseAPC v3 (48M multi-size, tree RL)",
+   "zh": "RTX 5090 · 5090 全规模 DenseAPC v3（48M，树状强化学习）",
    "show": true
   },
   {
-   "prefix": "dense-apc-v22-8m",
-   "en": "RTX 4090 · DenseAPC v2.2 (8.5M multi-size)",
-   "zh": "RTX 4090 · 4090 全规模 DenseAPC v2.2（8.5M）",
+   "prefix": "dense-apc-v3-18m",
+   "en": "RTX 4090 · DenseAPC v3 (18M multi-size, tree RL)",
+   "zh": "RTX 4090 · 4090 全规模 DenseAPC v3（18M，树状强化学习）",
    "show": true
+  },
+  {
+   "prefix": "dense-apc-v22-25m",
+   "en": "RTX 5090 · DenseAPC v2.2 (25M multi-size, done)",
+   "zh": "RTX 5090 · 5090 全规模 DenseAPC v2.2（25M，已收官）",
+   "show": false
+  },
+  {
+   "prefix": "dense-apc-v22-8m",
+   "en": "RTX 4090 · DenseAPC v2.2 (8.5M multi-size, done)",
+   "zh": "RTX 4090 · 4090 全规模 DenseAPC v2.2（8.5M，已收官）",
+   "show": false
   },
   {
    "prefix": "dense-apc-v21-25m",

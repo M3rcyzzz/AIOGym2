@@ -18,7 +18,7 @@ from pathlib import Path
 ROOT = Path(os.environ.get('AIO_COLAB_ROOT', Path.home()/'colab-runs'))
 DEST = '/home/ubuntu/decks/aio/train-status.json'
 TRAIN_HOURS = 2.     # aio.train's default --hours
-TRAIN_MODULES = ('aio.train', 'aio.nodiff_train', 'aio.dense_train')
+TRAIN_MODULES = ('aio.train', 'aio.nodiff_train', 'aio.dense_train', 'aio.dense_v3_train')
 WORKER_TIMEOUT = 10.0
 WORKER_SSH_OPTS = (
     '-o', 'KexAlgorithms=curve25519-sha256',
