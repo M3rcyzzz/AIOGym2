@@ -1,8 +1,8 @@
 {
- "as_of": "2026-12-10T10:30:00+08:00",
+ "as_of": "2026-12-10T16:15:00+08:00",
  "status": {
-  "pill": "DenseAPC v2.1 done: 25M 7-track +31.82 (48×20 −0.8 [m+32], 24×10 +9.9, ind +91.0, blind +16.0) · 8.5M blind +25.4",
-  "pill_zh": "DenseAPC v2.1 收官：25M 7赛道新高 +31.82（48×20 −0.8 [中位 +32]、24×10 +9.9、工业 +91.0、盲控 +16.0）· 8.5M 盲控 +25.4"
+  "pill": "DenseAPC v2.2 live: 8.5M multi-size 7-track record +32.65 (24×10 +12.3 [m+55], mech-heldout +19.9) · 25M mech-heldout +17.3 [m+67]",
+  "pill_zh": "DenseAPC v2.2 双卡开跑：8.5M 全规模创 7 赛道新高 +32.65（24×10 +12.3 [中位 +55]、留出机理 +19.9）· 25M 留出机理 +17.3 [中位 +67]"
  },
  "insights": {
   "finding_title": "Matches Static-model MPC on 6 industrial plants (89.7 vs. 90.3) and leads strongly under drift.",
@@ -21,6 +21,12 @@
   "next": "保持上线端单一纯神经网络不变，引入纯神经多滞后配对记忆（1–128 步）、覆盖 18 族漂移训练机理与盲控蒸馏的在线 DAgger，以及校准悲观逐 CV Critic 与 EMA 信任域。"
  },
  "timeline": [
+  {
+   "date": "2026-12-10 16:15",
+   "tone": "good",
+   "text": "Merged DenseAPC v2.2 (PR #121: per-unit tail-risk upweighting up to 3.5×, prioritized replay for failing/tripped batches, 55%–60% 720-step rollouts, and a 20m pre-eval quiet-hours buffer) targeting the long-deadtime and high-gain tail units behind v2.1's mean-vs-median gap. Within 3–5 hours on both GPUs, RTX 4090 (8.5M multi-size, warm-started from v21c best.pt, now past iter 275 / 1.23M steps) shattered the all-time DenseAPC 7-track record at +32.65 (@ it150, beating 25M v2.1's 48h best of +31.82 with 3× fewer parameters) and followed with +32.02 (@ it200) and +31.40 (@ it250)—setting new DenseAPC records on synth-24x10 (+12.3, med +55), mech-heldout (+19.9, 79% safe), hardest gain quartile Keff q3 (+42.8; synth-12x5 +57.2), and blind unpaired +17.5 (@ it250). On RTX 5090 (25M multi-size, warm-started from v21-25m best.pt, now past iter 225 / 1.02M steps), iter 50 opened at +31.62 (mech-industrial +92.5) and iter 200 rebounded +3.12 to +29.50 with new 25M highs on mech-heldout (+17.3, med +67), synth-24x10 median (+54), synth-48x20 (−5.5, med +30), and fault-12x5 (+19.8, med +58).",
+   "text_zh": "合入 DenseAPC v2.2（PR #121：针对 v2.1 均值落后中位数根因——长纯滞后与高增益尾部坏例——引入最高 3.5× 逐装置尾部加权、困难回合优先回放、55%–60% 720 步长程训练及评测前 20 分钟静音缓冲）并双卡开跑。仅 3–5 小时内，RTX 4090（8.5M 首次全规模，自 v21c best.pt 热启动，已跨过第 275 轮 / 123 万步）于 it150 以 1/3 参数量刷新全项目 DenseAPC 7 赛道纪录至 +32.65（反超 25M v2.1 48h 峰值 +31.82），it200/250 续稳 +32.02 / +31.40，并连破大规模 24×10（+12.3，中位 +55）、14 族留出机理（+19.9，安全率 79%）、最难高增益四分位 Keff q3（+42.8；标准 12×5 +57.2）与盲控（+17.5 @ it250）多项纪录。RTX 5090（25M 全规模，已过第 225 轮 / 102 万步）首评 +31.62（工业机理 +92.5），it200 强势反弹 +3.12 至 +29.50，刷新 25M 留出机理新高 +17.3（中位 +67）、24×10 中位 +54、48×20 −5.5（中位 +30）与并发故障 +19.8（中位 +58）。"
+  },
   {
    "date": "2026-12-10 10:30",
    "tone": "good",
@@ -1382,21 +1388,21 @@
   },
   {
    "prefix": "dense-apc-v21-25m",
-   "en": "RTX 5090 · DenseAPC v2.1 (25M multi-size)",
-   "zh": "RTX 5090 · 5090 全规模 DenseAPC v2.1（25M）",
-   "show": true
+   "en": "RTX 5090 · DenseAPC v2.1 (25M multi-size, done)",
+   "zh": "RTX 5090 · 5090 全规模 DenseAPC v2.1（25M，已收官）",
+   "show": false
   },
   {
    "prefix": "dense-apc-v21d",
-   "en": "RTX 4090 · DenseAPC v2.1 (8.5M mech polish)",
-   "zh": "RTX 4090 · 4090 DenseAPC v2.1（8.5M 机理精调）",
-   "show": true
+   "en": "RTX 4090 · DenseAPC v2.1 (8.5M mech polish, done)",
+   "zh": "RTX 4090 · 4090 DenseAPC v2.1（8.5M 机理精调，已收官）",
+   "show": false
   },
   {
    "prefix": "dense-apc-v21c-from-best",
-   "en": "RTX 4090 · DenseAPC v2.1 (8.5M light-Q)",
-   "zh": "RTX 4090 · 4090 DenseAPC v2.1（8.5M 轻 Q-RL）",
-   "show": true
+   "en": "RTX 4090 · DenseAPC v2.1 (8.5M light-Q, done)",
+   "zh": "RTX 4090 · 4090 DenseAPC v2.1（8.5M 轻 Q-RL，已收官）",
+   "show": false
   },
   {
    "prefix": "dense-apc-v21b-lightq",
