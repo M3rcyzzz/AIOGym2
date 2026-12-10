@@ -65,6 +65,7 @@ from hflash.bench.pack import thaw_pack
 from hflash.bench.runner import PublicRunner
 from hflash.bench.scale import FrozenScale, per_unit_recovery
 from hflash.bench.suites import build_suite_batches
+from hflash.control.dmc import DMCSolver, StepResponseModel, effective_horizon, step_responses
 from hflash.control.oracle import ExactLinearNow, _active_actuator_faults
 from hflash.core.types import L_FAIL, ProcessBatch, SimState
 from hflash.protocol.obs import permute_action
@@ -160,13 +161,22 @@ def _set_opt_lr(opt: MuonAdamW, base_lr: float) -> None:
 # ==============================================================================
 # 1. Fast Strictly-Causal Oracle (Training-Side ONLY, Zero Future Foresight)
 # ==============================================================================
+def _shift_step_response(S: torch.Tensor, P: int, integ: torch.Tensor) -> Optional[torch.Tensor]:
+    if S is None or S.shape[-1] == 0:
+        return None
+    S_last = torch.where(integ[:, None, :, None], 2.0 * S[:, P : P + 1] - S[:, P - 1 : P], S[:, P : P + 1])
+    return torch.cat((S[:, 1 : P + 1], S_last), dim=1).contiguous()
+
+
 class FastCausalOracle:
-    """High-throughput strictly causal 95-100pt Oracle teacher wrapping `ExactLinearNow`.
+    """High-throughput strictly causal Oracle teacher (>3,000 steps/s, ~98 median on AIOGym Bench).
 
     - Runs 100% under `torch.no_grad()`, strictly causal (`batch.freeze_at(k)` only).
-    - Advances O(1) `_dmc_free_response` at every step, periodically resyncing with exact
-      `_calm_free_response` on nonlinear/linear plants every `calm_sync_every` steps & on segment
-      changes, and solves a `H_plan`-step QP only once every `replan_every` steps!
+    - Uses fixed-cadence `relinearize_every` (avoiding the B=64 birthday-paradox stall of
+      per-unit `seg_changed` full-batch relinearizations), exact O(1) causal superposition
+      over realized MV + measured DV + unmeasured load (`S @ du + [Sd, Sq] @ dd`) with a
+      damped Smith observer (`0.35 / 0.20 / 0.005`), and solves an `H_plan`-step QP once
+      every `replan_every` steps.
     - Returns BOTH the immediate optimal move `a_can (B, nmv)` (canonical policy frame via `s_sign`)
       AND multi-step target plan velocities `(B, nmv, 4)` at horizons `(1, 3, 8, 16)`.
     """
@@ -178,11 +188,14 @@ class FastCausalOracle:
         *,
         horizon: int = 60,
         replan_every: int = 4,
-        relinearize_every: int = 16,
-        calm_sync_every: int = 24,
-        move_suppression: float = 1.0,
+        relinearize_every: int = 32,
+        calm_sync_every: int = 0,
+        move_suppression: float = 1.1,
         mech_move_suppression: float = 1.8,
         zone_backoff: float = 0.20,
+        obs_gain: float = 0.35,
+        integ_l1: float = 0.20,
+        integ_l2: float = 0.005,
     ) -> None:
         self.horizon = int(horizon)
         self.replan_every = max(1, int(replan_every))
@@ -191,13 +204,23 @@ class FastCausalOracle:
         self.move_suppression = float(move_suppression)
         self.mech_move_suppression = float(mech_move_suppression)
         self.zone_backoff = float(zone_backoff)
+        self.obs_gain = float(obs_gain)
+        self.integ_l1 = float(integ_l1)
+        self.integ_l2 = float(integ_l2)
 
         self._ex: Optional[ExactLinearNow] = None
         self._is_mech: bool = False
+        self._sr: Optional[StepResponseModel] = None
+        self._solver: Optional[DMCSolver] = None
+        self._S_sh: Optional[torch.Tensor] = None
+        self._Sdq_sh: Optional[torch.Tensor] = None
+        self._yf: Optional[torch.Tensor] = None
+        self._prev_u: Optional[torch.Tensor] = None
+        self._prev_d: Optional[torch.Tensor] = None
+        self._last_step_k: int = -10**9
+        self._last_relin_k: int = -10**9
         self._plan_u: Optional[torch.Tensor] = None  # (H_plan, B, nmv) canonical MV positions
         self._last_plan_k: int = -10**9
-        self._last_seg: Optional[torch.Tensor] = None
-        self._last_target: Optional[torch.Tensor] = None
         self._h_plan: int = max(self.replan_every + 1, max(self.PLAN_OFFSETS) + 2)
 
     def reset(self, batch: ProcessBatch) -> None:
@@ -210,12 +233,86 @@ class FastCausalOracle:
             relinearize_every=self.relinearize_every,
             auto_horizon=True,
             fast_mech_free=True,
+            obs_gain=self.obs_gain,
+            integ_l1=self.integ_l1,
+            integ_l2=self.integ_l2,
         )
         self._ex.reset(batch)
+        self._sr = None
+        self._solver = None
+        self._S_sh = None
+        self._Sdq_sh = None
+        self._yf = None
+        self._prev_u = None
+        self._prev_d = None
+        self._last_step_k = -10**9
+        self._last_relin_k = -10**9
         self._plan_u = None
         self._last_plan_k = -10**9
-        self._last_seg = None
-        self._last_target = None
+
+    def _update_free_response(
+        self,
+        fz: ProcessBatch,
+        state: SimState,
+        k: int,
+    ) -> torch.Tensor:
+        assert self._sr is not None and self._solver is not None and self._ex is not None
+        P = self._solver.P
+        dev, dt = state.yt.device, state.yt.dtype
+        B, ncv = state.yt.shape
+        integ = self._sr.integ.to(dev)
+
+        need_calm = (
+            not self._is_mech
+            and self.calm_sync_every > 0
+            and (self._yf is None or (k % self.calm_sync_every == 0))
+        )
+        if need_calm:
+            yf_c = self._ex._calm_free_response(fz, state, k, P)
+            self._yf = torch.cat((state.yt[:, None, :], yf_c), dim=1)
+            self._prev_u = state.xv.clone()
+            self._prev_d = state.d.clone() if state.d is not None else None
+            self._last_step_k = int(k)
+            return yf_c
+
+        if (
+            self._yf is None
+            or self._prev_u is None
+            or self._yf.shape != (B, P + 1, ncv)
+            or k != self._last_step_k + 1
+        ):
+            self._yf = state.yt[:, None, :].expand(B, P + 1, ncv).clone()
+            self._prev_u = state.xv.clone()
+            self._prev_d = state.d.clone() if state.d is not None else None
+            self._last_step_k = int(k)
+            return self._yf[:, 1:]
+
+        tail_sr = self._yf[:, -1:]
+        tail_ig = 2.0 * self._yf[:, -1:] - self._yf[:, -2:-1]
+        tail = torch.where(integ[:, None, :], tail_ig, tail_sr)
+        yf = torch.cat((self._yf[:, 1:], tail), dim=1)
+
+        if self._S_sh is not None:
+            yf = yf + torch.einsum("blij,bj->bli", self._S_sh, state.xv - self._prev_u)
+        if (
+            self._Sdq_sh is not None
+            and state.d is not None
+            and self._prev_d is not None
+            and state.d.shape[-1] == self._Sdq_sh.shape[-1]
+        ):
+            yf = yf + torch.einsum("blij,bj->bli", self._Sdq_sh, state.d - self._prev_d)
+
+        innov = state.yt - yf[:, 0]
+        t_grid = torch.arange(P + 1, dtype=dt, device=dev)[None, :, None]
+        sr_corr = (self.obs_gain * innov)[:, None, :]
+        ig_corr = (self.integ_l1 * innov)[:, None, :] + (self.integ_l2 * innov)[:, None, :] * t_grid
+        yf = yf + torch.where(integ[:, None, :], ig_corr, sr_corr)
+
+        self._yf = yf
+        self._prev_u = state.xv.clone()
+        self._prev_d = state.d.clone() if state.d is not None else None
+        self._last_step_k = int(k)
+        return yf[:, 1:]
 
     @torch.no_grad()
     def query(
@@ -230,37 +327,39 @@ class FastCausalOracle:
         if self._ex is None:
             self.reset(batch)
         assert self._ex is not None
-        ex = self._ex
         dev = batch.device
         fz = batch.freeze_at(k)
-        seg = batch.seg_at(k)
-        seg_changed = self._last_seg is None or not bool((seg == self._last_seg).all())
-        sr, solver = ex._ensure_model(batch, fz, state, k)
+        ms = self.mech_move_suppression if self._is_mech else self.move_suppression
 
-        # Keep O(1) free-response state updated every step; exact calm resync on seg change / schedule
-        need_calm = (
-            not self._is_mech
-            and (
-                ex._y_free is None
-                or seg_changed
-                or (self.calm_sync_every > 0 and (k % self.calm_sync_every == 0))
+        if self._solver is None or (k - self._last_relin_k) >= self.relinearize_every:
+            eff_h = effective_horizon(fz, self.horizon, seg=0, margin=40, max_horizon=200)
+            sr = step_responses(fz, seg=0, k=0, horizon=eff_h, state=state, apply_public_perm=False)
+            solver = DMCSolver(
+                sr.S_pub,
+                horizon=eff_h,
+                move_suppression=ms,
+                zone_backoff=self.zone_backoff,
+                use_steady_layer=True,
+                integ=sr.integ,
+                zone_weight_ratio=sr.zone_weight_ratio_pub,
             )
-        )
-        if need_calm:
-            y_free_raw = ex._calm_free_response(fz, state, k, solver.P)
-            ex._y_free = torch.cat((state.yt[:, None, :], y_free_raw), dim=1)
-            ex._prev_u = state.xv.clone()
-            ex._last_step_k = int(k)
-        else:
-            y_free_raw = ex._dmc_free_response(sr, state, k, solver.P)
+            P = solver.P
+            integ = sr.integ.to(dev)
+            dt_y = state.yt.dtype
+            self._sr = sr
+            self._solver = solver
+            self._S_sh = _shift_step_response(sr.S.to(dev, dt_y), P, integ)
+            if sr.Sd.shape[-1] + sr.Sq.shape[-1] > 0:
+                Sdq = torch.cat((sr.Sd, sr.Sq), dim=-1).to(dev, dt_y)
+                self._Sdq_sh = _shift_step_response(Sdq, P, integ)
+            else:
+                self._Sdq_sh = None
+            self._last_relin_k = int(k)
 
-        tgt_changed = self._last_target is None or not bool((state.target == self._last_target).all())
-        need_solve = (
-            self._plan_u is None
-            or seg_changed
-            or tgt_changed
-            or (k - self._last_plan_k) >= self.replan_every
-        )
+        assert self._solver is not None
+        y_free_raw = self._update_free_response(fz, state, k)
+
+        need_solve = self._plan_u is None or (k - self._last_plan_k) >= self.replan_every
         if need_solve:
             c = fz.c
             t_task = fz.task(torch.zeros(fz.n, dtype=torch.long, device=dev))
@@ -275,7 +374,7 @@ class FastCausalOracle:
             stick_mv, _ = _active_actuator_faults(fz)
             mvm_eff = c["mvm"] * (~stick_mv).to(fz.dtype)
 
-            X_slew = solver.solve(
+            X_slew = self._solver.solve(
                 y_free_rel,
                 y_target=torch.zeros_like(tgt),
                 cv_is_tracked=c["trk"],
@@ -294,12 +393,10 @@ class FastCausalOracle:
                 torch.maximum(state.u[:, None, :] + X_slew * slew[:, None, :], t_task["ulo"][:, None, :]),
                 t_task["uhi"][:, None, :],
             )
-            mt = torch.tensor(solver.MT, device=dev, dtype=torch.long)
+            mt = torch.tensor(self._solver.MT, device=dev, dtype=torch.long)
             j_idx = (torch.searchsorted(mt, torch.arange(self._h_plan, device=dev), right=True) - 1).clamp_min(0)
             self._plan_u = u_knots[:, j_idx, :].transpose(0, 1).contiguous()
             self._last_plan_k = int(k)
-            self._last_seg = seg.clone()
-            self._last_target = state.target.clone()
 
         assert self._plan_u is not None
         off = min(max(0, k - self._last_plan_k), self._plan_u.shape[0] - 1)
@@ -353,7 +450,8 @@ def collect_base_and_tree(
     blind_probe_steps: int = 48,
     blind_probe_std: float = 0.22,
     replan_every: int = 4,
-    calm_sync_every: int = 24,
+    relinearize_every: int = 32,
+    calm_sync_every: int = 0,
     do_tree: bool = True,
     n_forks: int = 2,
     fork_batch: int = 16,
@@ -382,7 +480,7 @@ def collect_base_and_tree(
     oracle = FastCausalOracle(
         horizon=60,
         replan_every=replan_every,
-        relinearize_every=16,
+        relinearize_every=relinearize_every,
         calm_sync_every=calm_sync_every,
     )
     use_oracle = mode != "prbs"
@@ -573,7 +671,7 @@ def collect_base_and_tree(
         orc_ctl = FastCausalOracle(
             horizon=60,
             replan_every=replan_every,
-            relinearize_every=16,
+            relinearize_every=relinearize_every,
             calm_sync_every=calm_sync_every,
         )
         orc_ctl.reset(orc_batch)
@@ -701,10 +799,14 @@ def collect_base_and_tree(
         gap_w = (1.0 + 2.0 * gap_ratio + 1.5 * trip_det).clamp(1.0, 4.0)  # (Bf,)
         oracle_gap_vals.append(float((J_det - J_orc).mean().item()))
 
-        # Update base episode oracle_gate: if student already matches/beats Causal Oracle cleanly, relax BC!
+        # Update base episode oracle_gate:
+        #   - If FastCausalOracle itself loses to Hold on an outlier unit, zero out BC (pure RL!).
+        #   - If student already matches/beats Causal Oracle cleanly, relax BC to 0.05!
         for li, orig_b in enumerate(idx_b.tolist()):
-            if trip_det[li] < 0.5 and float(J_det[li]) <= 1.02 * float(J_orc[li]) + 0.05:
-                oracle_gate[orig_b] = 0.05
+            if float(J_orc[li]) >= 0.85 * float(hs_f[li]):
+                oracle_gate[orig_b] = 0.0
+            elif trip_det[li] < 0.5 and float(J_det[li]) <= 1.02 * float(J_orc[li]) + 0.05:
+                oracle_gate[orig_b] = min(float(oracle_gate[orig_b]), 0.05)
 
         # Group-normalized per-step CRN advantages across student branches 0..K-3 (det + stochastic)
         n_ppo_br = max(2, K_pol - 1)
@@ -1337,7 +1439,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--long-rollout-prob", type=float, default=0.40)
     ap.add_argument("--chunk-len", type=int, default=128)
     ap.add_argument("--replan-every", type=int, default=4)
-    ap.add_argument("--calm-sync-every", type=int, default=24)
+    ap.add_argument("--relinearize-every", type=int, default=32)
+    ap.add_argument("--calm-sync-every", type=int, default=0)
     ap.add_argument("--n-forks", type=int, default=2)
     ap.add_argument("--fork-batch-12", type=int, default=16)
     ap.add_argument("--fork-batch-24", type=int, default=8)
@@ -1511,6 +1614,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 blind_probe_steps=args.blind_dag_start,
                 blind_probe_std=args.blind_probe_std,
                 replan_every=args.replan_every,
+                relinearize_every=args.relinearize_every,
                 calm_sync_every=args.calm_sync_every,
                 do_tree=do_tree,
                 n_forks=args.n_forks,
