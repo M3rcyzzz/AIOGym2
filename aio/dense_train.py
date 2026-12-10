@@ -23,7 +23,7 @@ import math
 import time
 from collections import deque
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 import numpy as np
 import torch
@@ -74,22 +74,87 @@ def _maybe_trim_cuda_cache(device: Optional[torch.device], *, frac: float = 0.72
     return False
 
 
+def _quiet_margin_sleep_seconds(
+    spec: str,
+    tz_name: str = "Asia/Shanghai",
+    *,
+    margin_sec: float = 0.0,
+    now: Optional[float] = None,
+) -> float:
+    """Return seconds to sleep if currently inside quiet hours OR within `margin_sec` of entering them."""
+    if not spec:
+        return 0.0
+    t_now = time.time() if now is None else float(now)
+    sec = quiet_sleep_seconds(spec, tz_name=tz_name, now=t_now)
+    if sec > 0.0:
+        return float(sec)
+    if margin_sec > 0.0:
+        for frac in (0.5, 1.0):
+            dt = float(margin_sec) * frac
+            sec_f = quiet_sleep_seconds(spec, tz_name=tz_name, now=t_now + dt)
+            if sec_f > 0.0:
+                return dt + float(sec_f)
+    return 0.0
+
+
 def _maybe_sleep_quiet_hours(
-    spec: str, tz_name: str = "Asia/Shanghai", device: Optional[torch.device] = None
+    spec: str,
+    tz_name: str = "Asia/Shanghai",
+    device: Optional[torch.device] = None,
+    *,
+    margin_sec: float = 0.0,
 ) -> None:
     if not spec:
         return
-    sec = quiet_sleep_seconds(spec, tz_name=tz_name)
+    sec = _quiet_margin_sleep_seconds(spec, tz_name=tz_name, margin_sec=margin_sec)
     if sec <= 0.0:
         return
     _maybe_trim_cuda_cache(device, force=True)
-    print(f"[QuietHours] Entering quiet window ({spec} {tz_name}); sleeping {sec/60.0:.1f} min...", flush=True)
+    m_note = f" (pre-eval margin {margin_sec/60.0:.0f}m)" if margin_sec > 0.0 else ""
+    print(f"[QuietHours] Entering quiet window ({spec} {tz_name}){m_note}; sleeping {sec/60.0:.1f} min...", flush=True)
     while True:
-        rem = quiet_sleep_seconds(spec, tz_name=tz_name)
+        rem = _quiet_margin_sleep_seconds(spec, tz_name=tz_name, margin_sec=margin_sec)
         if rem <= 0.0:
             print(f"[QuietHours] Quiet window ended ({spec} {tz_name}); resuming training!", flush=True)
             return
         time.sleep(min(60.0, rem))
+
+
+def _compute_unit_tail_weights(ep: dict[str, Any], max_w: float, device: torch.device) -> torch.Tensor:
+    """Upweight struggling / tripped tail units (e.g., long-deadtime or high-K_eff blowups) in [1, max_w]."""
+    B = int(ep["B"])
+    if max_w <= 1.0 or ep.get("mode") == "prbs" or "unit_score" not in ep:
+        return torch.ones(B, dtype=torch.float32, device=device)
+    u_sc = ep["unit_score"].to(device=device, dtype=torch.float32)
+    u_tr = ep.get("unit_trip")
+    trip = u_tr.to(device=device, dtype=torch.float32) if u_tr is not None else torch.zeros_like(u_sc)
+    w = 1.0 + (40.0 - u_sc).clamp_min(0.0) / 50.0 + 1.5 * trip
+    return w.clamp(1.0, float(max_w))
+
+
+def _sample_replay_episode(
+    replay: Sequence[dict[str, Any]],
+    priority: float = 0.0,
+    rng: Optional[torch.Generator] = None,
+) -> dict[str, Any]:
+    """Sample a replay episode, optionally prioritizing low-score / tripped non-PRBS batches."""
+    n = len(replay)
+    if n <= 1 or priority <= 0.0:
+        idx = int(torch.randint(0, n, (1,), generator=rng).item())
+        return replay[idx]
+    weights: list[float] = []
+    for ep in replay:
+        if ep.get("mode") == "prbs":
+            w = 1.0
+        else:
+            sc = float(ep.get("ep_score_est", 40.0))
+            tr = float(ep.get("trip_rate", 0.0))
+            hard = min(1.5, max(0.0, (40.0 - sc) / 100.0)) + 1.5 * tr
+            w = 1.0 + float(priority) * hard
+        weights.append(w)
+    wt = torch.tensor(weights, dtype=torch.float32)
+    idx = int(torch.multinomial(wt, 1, generator=rng).item())
+    return replay[idx]
 
 
 # ==============================================================================
@@ -417,6 +482,8 @@ def collect_blackbox_rollout(
         "ep_loss": float(mean_loss.mean().item()),
         "ep_score_est": float(score_est.mean().item()),
         "trip_rate": float(dead.float().mean().item()),
+        "unit_score": score_est.cpu(),
+        "unit_trip": dead.float().cpu(),
     }
 
 
@@ -779,6 +846,7 @@ def train_actor_and_sysid_step(
     q_weight: float,
     tr_coef: float,
     beta_pess: float = 0.15,
+    tail_weight_max: float = 1.0,
     amp: bool,
     device: torch.device,
 ) -> dict[str, float]:
@@ -828,6 +896,7 @@ def train_actor_and_sysid_step(
 
     # 1. Dense In-Context System-ID loss on Transformer tokens + NeuralPairMemory `z_pair`
     l_sysid, sys_stats = _compute_sysid_loss(sysid, h_cv, h_mv, z_pair, ep, t0, t1, device)
+    tail_w = _compute_unit_tail_weights(ep, tail_weight_max, device)
 
     # 2. Calibrated TD3+BC Dense Per-MV Action-Gradient Loss `dQ/da` + EMA Policy Trust Region
     l_q_raw = torch.zeros((), device=device)
@@ -856,7 +925,8 @@ def train_actor_and_sysid_step(
         q_per_ep = (q_cv_pess * prc_m).sum(dim=-1) / prc_m.sum(dim=-1).clamp_min(1.0) + 0.1 * (
             (q_mv_pess * priv_s["mv_mask"]).sum(dim=-1) / priv_s["mv_mask"].sum(dim=-1).clamp_min(1.0)
         )
-        l_q_raw = q_per_ep.mean()
+        tw_s = tail_w[ib_l.to(device)]
+        l_q_raw = (q_per_ep * tw_s).sum() / tw_s.sum().clamp_min(1.0)
         # Exact TD3+BC scale normalization (soft-pessimistic Critic keeps Q bounded without clamp distortion)
         q_scale = l_q_raw.detach().abs().clamp_min(1.0)
         l_q_term = float(q_weight) * (l_q_raw / q_scale)
@@ -899,7 +969,7 @@ def train_actor_and_sysid_step(
         err_mag = ep["err_true"][:, t0:t1].to(device=device, dtype=torch.float32).abs().amax(dim=-1, keepdim=True)
         shock_w = (1.0 + 0.35 * err_mag).clamp(1.0, 3.0)
         t_can = ep["teacher_can"][:, t0:t1].to(device=device, dtype=torch.float32)
-        w_bc = ht * dag_g * elig_w * shock_w * mm
+        w_bc = ht * dag_g * elig_w * shock_w * tail_w[:, None, None] * mm
         if float(w_bc.sum().item()) > 0.0:
             l_bc = (F.smooth_l1_loss(a_det, t_can, beta=0.10, reduction="none") * w_bc).sum() / w_bc.sum().clamp_min(1.0)
 
@@ -1065,6 +1135,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--blind-dag-mult", type=float, default=0.50)
     ap.add_argument("--q-coef", type=float, default=0.15)
     ap.add_argument("--tr-coef", type=float, default=0.50)
+    ap.add_argument("--tail-weight-max", type=float, default=3.5)
+    ap.add_argument("--replay-priority", type=float, default=1.5)
     ap.add_argument("--q-ev-gate", type=float, default=0.72)
     ap.add_argument("--cf-sgn-gate", type=float, default=0.78)
     ap.add_argument("--warmup-iters", type=int, default=40)
@@ -1083,6 +1155,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--eval-full", action="store_true", default=False)
     ap.add_argument("--eval-ema", action="store_true", default=False)
     ap.add_argument("--quiet-hours", type=str, default="", help="Optional CST quiet window e.g. '00:00-10:30' for guomao")
+    ap.add_argument("--quiet-eval-margin-min", type=float, default=20.0, help="Pre-eval quiet buffer minutes so evals never spill past quiet start")
+    ap.add_argument("--reset-iter", action="store_true", default=False, help="Reset iter counter & cosine schedule on warm-start resume")
+    ap.add_argument("--reset-best", action="store_true", default=False, help="Reset best_main tracker on resume (e.g. when switching eval suites)")
     ap.add_argument("--seed", type=int, default=20261203)
     ap.add_argument("--amp", action="store_true", default=True)
     ap.add_argument("--prefetch-workers", type=int, default=3)
@@ -1137,15 +1212,16 @@ def main(argv: Optional[list[str]] = None) -> int:
         if "opt_q" in ck:
             opt_q.load_state_dict(ck["opt_q"])
         meta_r = ck.get("meta") or {}
-        start_iter = int(meta_r.get("iter", 0))
-        best_main = float(meta_r.get("best_main", meta_r.get("main_mean", best_main)))
-        total_env_steps = int(meta_r.get("env_steps", 0))
+        start_iter = 0 if args.reset_iter else int(meta_r.get("iter", 0))
+        best_main = -1e9 if args.reset_best else float(meta_r.get("best_main", meta_r.get("main_mean", best_main)))
+        total_env_steps = 0 if args.reset_iter else int(meta_r.get("env_steps", 0))
         q_ev_ema = float(meta_r.get("q_ev_ema", q_ev_ema))
         cf_sgn_ema = float(meta_r.get("cf_sgn_ema", cf_sgn_ema))
         q_grad_active = bool(meta_r.get("q_grad_active", q_grad_active))
-        q_active_iter = int(meta_r.get("q_active_iter", q_active_iter))
+        q_active_iter = 0 if args.reset_iter else int(meta_r.get("q_active_iter", q_active_iter))
         print(
-            f"[DenseAPC v2.1] Resumed from {args.resume} at iter={start_iter} "
+            f"[DenseAPC v2.2] Resumed from {args.resume} at iter={start_iter} "
+            f"(reset_iter={args.reset_iter} reset_best={args.reset_best}) "
             f"best_main={best_main:+.2f} q_active={q_grad_active}",
             flush=True,
         )
@@ -1153,8 +1229,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     n_pol = sum(p.numel() for p in policy.parameters())
     n_q = sum(p.numel() for p in critic.parameters())
     print(
-        f"[DenseAPC v2] device={device} | policy={n_pol/1e6:.2f}M | critic={n_q/1e6:.2f}M | "
-        f"sizes={args.sizes} | quiet='{args.quiet_hours}' | out={out_dir}",
+        f"[DenseAPC v2.2] device={device} | policy={n_pol/1e6:.2f}M | critic={n_q/1e6:.2f}M | "
+        f"sizes={args.sizes} | tail_w={args.tail_weight_max} prio={args.replay_priority} | "
+        f"quiet='{args.quiet_hours}' (+{args.quiet_eval_margin_min:.0f}m eval buf) | out={out_dir}",
         flush=True,
     )
 
@@ -1195,11 +1272,11 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     try:
         for it in range(start_iter + 1, start_iter + args.max_iters + 1):
-            _maybe_sleep_quiet_hours(args.quiet_hours, device=device)
+            _maybe_sleep_quiet_hours(args.quiet_hours, device=device, margin_sec=120.0)
 
             elapsed_h = (time.time() - t_start) / 3600.0
             if elapsed_h >= args.hours:
-                print(f"[DenseAPC v2.1] Reached time budget {args.hours}h at iter {it-1}, stopping cleanly.", flush=True)
+                print(f"[DenseAPC v2.2] Reached time budget {args.hours}h at iter {it-1}, stopping cleanly.", flush=True)
                 break
 
             lr_pi_cur = _cosine_lr(args.lr_pi, it, args.warmup_iters, args.lr_decay_iters, args.lr_min_frac)
@@ -1271,7 +1348,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             q_per_ep = max(1, args.q_steps // n_q_eps)
             for ei in range(n_q_eps):
                 is_newest = ei == 0
-                ep_q = replay[-1] if is_newest else replay[int(torch.randint(0, len(replay), (1,)).item())]
+                ep_q = replay[-1] if is_newest else _sample_replay_episode(replay, args.replay_priority, rng=rng)
                 mu_a, hcv_a, hmv_a = _episode_forward_belief(policy, ep_q, device, args.amp)
                 y_cv, y_mv, v_cv, _ = compute_per_cv_targets(
                     critic_targ,
@@ -1338,7 +1415,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 q_w_cur = 0.0
 
             for ps_i in range(args.pi_steps):
-                ep_p = replay[-1] if ps_i == 0 else replay[int(torch.randint(0, len(replay), (1,)).item())]
+                ep_p = replay[-1] if ps_i == 0 else _sample_replay_episode(replay, args.replay_priority, rng=rng)
                 pst = train_actor_and_sysid_step(
                     policy,
                     policy_ema,
@@ -1354,6 +1431,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     q_weight=q_w_cur,
                     tr_coef=args.tr_coef if (q_grad_active or ep_p["mode"] == "prbs") else 0.0,
                     beta_pess=args.beta_pess,
+                    tail_weight_max=args.tail_weight_max,
                     amp=args.amp,
                     device=device,
                 )
@@ -1378,6 +1456,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 "mech": ep["is_mech"],
                 "ep_loss": round(ep["ep_loss"], 3),
                 "ep_score_est": round(ep["ep_score_est"], 2),
+                "ep_p10": round(float(torch.quantile(ep["unit_score"], 0.10).item()), 1),
                 "trip": round(ep["trip_rate"], 3),
                 "q_td": round(_avg(q_stats_all, "l_q_td"), 4),
                 "q_cf": round(_avg(q_stats_all, "l_q_cf"), 4),
@@ -1413,7 +1492,9 @@ def main(argv: Optional[list[str]] = None) -> int:
                 )
 
             if it % args.eval_every == 0 or it == args.warmup_iters:
-                _maybe_sleep_quiet_hours(args.quiet_hours, device=device)
+                _maybe_sleep_quiet_hours(
+                    args.quiet_hours, device=device, margin_sec=max(0.0, float(args.quiet_eval_margin_min)) * 60.0
+                )
                 t_e0 = time.time()
                 use_ema_eval = bool(args.eval_ema and it > args.warmup_iters)
                 eval_pol = policy_ema if use_ema_eval else policy
