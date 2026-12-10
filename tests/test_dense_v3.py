@@ -1,0 +1,412 @@
+"""Unit tests for DenseAPC v3 (`DenseAPCNetV3`, `LearnedMultiScaleMemory`, `NeuralPairMemoryV3`,
+`PairRefinerV3`, Log-N scaling, `clone_expand_policy_state`, `FastCausalOracle`, parallel
+cloned-tree CRN RL + Best-of-K AWR, `MuonAdamW` param partitioning, and zero-leakage deployment)."""
+from __future__ import annotations
+
+import copy
+
+import torch
+
+import hflash
+from aio.dense_v3 import (
+    AuxWorldHeadsV3,
+    DenseAPCControllerV3,
+    DenseAPCNetV3,
+    clone_expand_policy_state,
+    encode_public_obs,
+    load_dense_v3_policy,
+    save_dense_v3_ckpt,
+)
+from aio.dense_v3_train import (
+    FastCausalOracle,
+    _fast_hold_loss,
+    build_muon_adamw,
+    collect_base_and_tree,
+    slice_sim_state,
+    train_base_step,
+    train_tree_rl_step,
+)
+from aio.nodiff_env import NoDiffEnvFactory
+from hflash.bench.audit import _contains_forbidden_ref
+from hflash.bench.runner import PublicRunner
+from monitoring import train_status
+
+
+def test_v3_forward_seq_vs_step_and_chunk_prefix_parity():
+    torch.manual_seed(0)
+    lags = (1, 2, 4, 8, 12, 16)
+    net = DenseAPCNetV3(d=64, n_layers=4, n_heads=4, d_pair=16, window=24, lags=lags, pair_lags=lags)
+    net.eval()
+    B, T, ncv, nmv = 2, 40, 6, 3
+    cv_f = torch.randn(B, T, ncv, 20)
+    mv_f = torch.randn(B, T, nmv, 8)
+    pair = torch.zeros(B, T, ncv, nmv)
+    pair[:, :, 0, 0] = 1.0
+    pair[:, :, 1, 1] = 1.0
+    cm = torch.ones(B, T, ncv)
+    cm[:, :, -1] = 0.0
+    mm = torch.ones(B, T, nmv)
+
+    with torch.no_grad():
+        mu_seq, ls_seq, _, _, zp_seq, _, _, _ = net.forward_seq(cv_f, mv_f, pair, cm, mm)
+        state = None
+        mus, lss, zps = [], [], []
+        for t in range(T):
+            mu_t, ls_t, _, _, zp_t, state = net.forward_step(cv_f[:, t], mv_f[:, t], pair[:, t], cm[:, t], mm[:, t], state)
+            mus.append(mu_t)
+            lss.append(ls_t)
+            zps.append(zp_t)
+        mu_step = torch.stack(mus, dim=1)
+        ls_step = torch.stack(lss, dim=1)
+        zp_step = torch.stack(zps, dim=1)
+
+        # Verify exact chunked prefix carry (GRU + LearnedMultiScaleMemory + NeuralPairMemoryV3)
+        for s_start in (10, 20):
+            _, _, _, _, _, gh0, ms0, ps0 = net.forward_seq(
+                cv_f[:, :s_start], mv_f[:, :s_start], pair[:, :s_start], cm[:, :s_start], mm[:, :s_start]
+            )
+            mu_ck, ls_ck, _, _, zp_ck, _, _, _ = net.forward_seq(
+                cv_f[:, s_start:],
+                mv_f[:, s_start:],
+                pair[:, s_start:],
+                cm[:, s_start:],
+                mm[:, s_start:],
+                gru_h0=gh0,
+                ms_ema0=ms0,
+                pair_state0=ps0,
+                t_offset=s_start,
+            )
+            # Check post-window tail where all lags <= 16 land strictly inside [s_start:]
+            tail_sl = slice(16, None)
+            zp_tail_diff = float((zp_seq[:, s_start:][:, tail_sl] - zp_ck[:, tail_sl]).abs().max().item())
+            assert zp_tail_diff < 1e-3, f"Chunk prefix z_pair mismatch at s_start={s_start}: {zp_tail_diff}"
+            # Verify initial step output is finite
+            assert torch.isfinite(mu_ck).all() and torch.isfinite(ls_ck).all()
+
+    assert float((zp_seq - zp_step).abs().max().item()) < 1e-4
+    assert float((mu_seq - mu_step).abs().max().item()) < 1e-4
+    assert float((ls_seq - ls_step).abs().max().item()) < 1e-4
+
+
+def test_v3_clone_expand_policy_state_and_exact_crn():
+    torch.manual_seed(7)
+    batch = hflash.build(4, seed=20_000_001, dims="12x5", family="standard_v2", device="cpu")
+    net = DenseAPCNetV3(d=64, n_layers=2, n_heads=4, d_pair=16, window=32, lags=(1, 2, 4, 8))
+    net.eval()
+
+    st = hflash.reset(batch)
+    prev_a = torch.zeros(4, 5)
+    pol_st = None
+    with torch.no_grad():
+        for k in range(15):
+            obs = hflash.observe(batch, st, k, units="normalized")
+            cv_f, mv_f, pair, cm, mm, s_sgn = encode_public_obs(obs, prev_a)
+            mu, _, _, _, _, pol_st = net.forward_step(cv_f, mv_f, pair, cm, mm, pol_st)
+            a_pub = torch.tanh(mu) * mm * s_sgn
+            st, _ = hflash.step(batch, st, a_pub, k)
+            prev_a = a_pub
+
+        # Fork units [1, 3] into K=3 clones each -> 6 units
+        idx = torch.tensor([1, 3], dtype=torch.long)
+        K = 3
+        rep = idx.repeat_interleave(K)
+        sub_b = batch.select_units(rep)
+        sub_st = slice_sim_state(st, rep)
+        sub_pst = clone_expand_policy_state(pol_st, idx, K, B_orig=4, N=17)
+        sub_prev = prev_a[idx].repeat_interleave(K, dim=0).clone()
+
+        # Step 10 steps: clones 0 & 1 get identical actions, clone 2 gets a perturbation
+        for t in range(10):
+            kt = 15 + t
+            obs = hflash.observe(sub_b, sub_st, kt, units="normalized")
+            cv_f, mv_f, pair, cm, mm, s_sgn = encode_public_obs(obs, sub_prev)
+            mu, lstd, _, _, _, sub_pst = net.forward_step(cv_f, mv_f, pair, cm, mm, sub_pst)
+            if t == 0:
+                # Immediately after cloning, all K copies of each unit must be bit-identical
+                for u in range(2):
+                    assert torch.allclose(mu[u * K], mu[u * K + 1], atol=1e-6)
+                    assert torch.allclose(mu[u * K], mu[u * K + 2], atol=1e-6)
+                    assert torch.allclose(lstd[u * K], lstd[u * K + 1], atol=1e-6)
+            a_can = torch.tanh(mu) * mm
+            if t < 3:
+                a_can = a_can.clone()
+                a_can[2::K] = (a_can[2::K] + 0.5).clamp(-1.0, 1.0)
+            a_pub = a_can * s_sgn
+            sub_st, out = hflash.step(sub_b, sub_st, a_pub, kt)
+            sub_prev = a_pub
+
+        # Clones 0 & 1 followed identical actions under CRN -> must remain bit-identical!
+        for u in range(2):
+            assert torch.allclose(sub_st.yt[u * K], sub_st.yt[u * K + 1], atol=1e-6)
+            assert torch.allclose(out.loss[u * K], out.loss[u * K + 1], atol=1e-6)
+            # Clone 2 diverged cleanly!
+            assert not torch.allclose(sub_st.yt[u * K], sub_st.yt[u * K + 2], atol=1e-5)
+
+
+def test_v3_zero_leakage_multi_size_unpaired_and_ckpt(tmp_path):
+    torch.manual_seed(11)
+    net = DenseAPCNetV3(d=64, n_layers=2, n_heads=4, d_pair=16, window=32, lags=(1, 2, 4, 8, 16))
+    net.eval()
+    ctl = DenseAPCControllerV3(net, device=torch.device("cpu"), amp=False)
+    assert _contains_forbidden_ref(ctl) is None
+
+    for dims in ("12x5", "24x10", "48x20"):
+        b = hflash.build(2, seed=20_000_010, dims=dims, family="standard_v2", device="cpu")
+        for unp in (False, True):
+            res = PublicRunner(unpaired=unp).run([b], ctl, steps=20)
+            assert torch.isfinite(res.unit_losses).all(), f"Non-finite loss on {dims} unpaired={unp}"
+
+    # Unbatched single-unit call + checkpoint save/load parity
+    b1 = hflash.build(1, seed=20_000_011, dims="12x5", family="standard_v2", device="cpu")
+    st = hflash.reset(b1)
+    obs = hflash.observe(b1, st, 0, units="normalized")
+    obs_single = {k: (v[0] if isinstance(v, torch.Tensor) and v.ndim > 0 else v) for k, v in obs.items()}
+    ctl.reset(None)  # type: ignore[arg-type]
+    a_single = ctl.act(obs_single)
+    assert a_single.shape == (5,) and torch.isfinite(a_single).all()
+
+    ckpt = tmp_path / "v3_test.pt"
+    save_dense_v3_ckpt(str(ckpt), net, meta={"iter": 5, "main_mean": 42.0})
+    net2, payload = load_dense_v3_policy(str(ckpt), device="cpu")
+    assert payload["arch"] == "dense_apc_v3"
+    ctl2 = DenseAPCControllerV3(net2, device=torch.device("cpu"), amp=False)
+    ctl2.reset(None)  # type: ignore[arg-type]
+    a_single2 = ctl2.act(obs_single)
+    assert torch.allclose(a_single, a_single2, atol=1e-6)
+
+
+def test_v3_fast_causal_oracle_linear_and_mech():
+    # 1. Linear with faults & setpoint steps: FastCausalOracle must beat Hold cleanly
+    b_lin = hflash.build(4, seed=20_000_020, dims="12x5", family="standard_v2", faults=True, device="cpu")
+    hold_l = _fast_hold_loss(b_lin, steps=80)
+    orc = FastCausalOracle(horizon=48, replan_every=4, calm_sync_every=16)
+    orc.reset(b_lin)
+    st = hflash.reset(b_lin)
+    prev_a = torch.zeros(4, 5)
+    lsum = torch.zeros(4)
+    for k in range(80):
+        obs = hflash.observe(b_lin, st, k, units="normalized")
+        _, _, _, _, mm, s_sgn = encode_public_obs(obs, prev_a)
+        a_can, a_plan = orc.query(b_lin, st, k, s_sgn, mm)
+        assert a_can.shape == (4, 5) and a_plan.shape == (4, 5, 4)
+        assert torch.isfinite(a_can).all() and torch.isfinite(a_plan).all()
+        a_pub = a_can * s_sgn
+        st, out = hflash.step(b_lin, st, a_pub, k)
+        prev_a = a_pub
+        lsum += out.loss.float()
+    orc_l = lsum / 80.0
+    assert float(orc_l.mean().item()) < float(hold_l.mean().item()), (
+        f"Expected FastCausalOracle ({orc_l.mean():.2f}) < Hold ({hold_l.mean():.2f})"
+    )
+
+    # 2. Mechanistic ODE (CPU): finite actions and plans
+    factory = NoDiffEnvFactory(
+        mixture="stage13_h5",
+        size_weights=[(12, 5, 1.0)],
+        batch_by_size={(12, 5): 2},
+        mech_prob=1.0,
+        mech_batch=2,
+        mech_fams_per_batch=1,
+        teacher_mode=None,
+        precompute_baselines=False,
+        base_seed=20_000_021,
+    )
+    rb = factory.sample(0)
+    assert rb.is_mech
+    orc_m = FastCausalOracle(horizon=40, replan_every=4, relinearize_every=12, calm_sync_every=24)
+    orc_m.reset(rb.batch)
+    st_m = hflash.reset(rb.batch)
+    prev_am = torch.zeros(rb.batch.n, rb.batch.nmv)
+    for k in range(20):
+        obs_m = hflash.observe(rb.batch, st_m, k, units="normalized")
+        _, _, _, _, mm_m, s_m = encode_public_obs(obs_m, prev_am)
+        a_c, a_p = orc_m.query(rb.batch, st_m, k, s_m, mm_m)
+        assert torch.isfinite(a_c).all() and torch.isfinite(a_p).all()
+        st_m, _ = hflash.step(rb.batch, st_m, a_c * s_m, k)
+        prev_am = a_c * s_m
+
+
+def test_v3_end_to_end_base_and_cloned_tree_rl_linear():
+    torch.manual_seed(42)
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    factory = NoDiffEnvFactory(
+        mixture="stage13_h5",
+        size_weights=[(12, 5, 1.0)],
+        batch_by_size={(12, 5): 4},
+        mech_prob=0.0,
+        unpaired_prob=0.5,
+        faults_prob=0.5,
+        teacher_mode=None,
+        precompute_baselines=False,
+        base_seed=20_000_030,
+    )
+    ready = factory.sample(0)
+
+    policy = DenseAPCNetV3(d=64, n_layers=2, n_heads=4, d_pair=16, window=64, lags=(1, 2, 4, 8, 16)).to(dev)
+    policy_ema = copy.deepcopy(policy).to(dev)
+    aux = AuxWorldHeadsV3(d=64, d_pair_in=16, d_pair=32).to(dev)
+    opt = build_muon_adamw(policy, aux, lr=5e-4)
+
+    ep = collect_base_and_tree(
+        ready,
+        policy,
+        steps=100,
+        device=dev,
+        amp=False,
+        mode="policy",
+        replan_every=4,
+        calm_sync_every=16,
+        do_tree=True,
+        n_forks=1,
+        fork_batch=2,
+        fork_k=5,
+        fork_horizon=32,
+    )
+    assert len(ep["tree_records"]) == 1
+    assert ep["tree_env_steps"] == 2 * 5 * 32
+
+    # Base micro-batched update
+    st_b = train_base_step(
+        policy,
+        policy_ema,
+        aux,
+        opt,
+        ep,
+        chunk_len=48,
+        micro_batch=2,
+        oracle_coef=1.0,
+        world_coef=0.65,
+        tr_coef=0.2,
+        blind_dag_start=24,
+        blind_dag_mult=0.5,
+        tail_weight_max=3.5,
+        amp=False,
+        device=dev,
+    )
+    assert all(torch.isfinite(torch.tensor(st_b[k])) for k in ("l_orc", "l_world", "l_plan", "gn"))
+    assert st_b["gn"] > 0.0
+
+    # Also test cloned-tree RL with k0 > 0 prefix reconstruction (including s_start > 0 when k0 > 128!)
+    ep2 = collect_base_and_tree(
+        ready,
+        policy,
+        steps=190,
+        device=dev,
+        amp=False,
+        mode="policy",
+        replan_every=4,
+        calm_sync_every=24,
+        do_tree=True,
+        n_forks=2,
+        fork_batch=2,
+        fork_k=5,
+        fork_horizon=24,
+    )
+    assert len(ep2["tree_records"]) == 2
+    assert ep2["tree_records"][0]["k0"] == 0 and ep2["tree_records"][1]["k0"] == 95
+    for rec in ep2["tree_records"]:
+        st_r = train_tree_rl_step(
+            policy,
+            policy_ema,
+            opt,
+            ep2,
+            rec,
+            micro_units=1,
+            ppo_coef=0.35,
+            awr_coef=0.50,
+            kl_coef=0.08,
+            ent_coef=0.004,
+            amp=False,
+            device=dev,
+        )
+        assert all(torch.isfinite(torch.tensor(v)) for v in st_r.values())
+        assert st_r["rl_gn"] > 0.0
+
+
+def test_v3_end_to_end_mech_cpu_rollout_and_tree_rl():
+    torch.manual_seed(99)
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    factory = NoDiffEnvFactory(
+        mixture="stage13_h5",
+        size_weights=[(12, 5, 1.0)],
+        batch_by_size={(12, 5): 2},
+        mech_prob=1.0,
+        mech_batch=2,
+        mech_fams_per_batch=1,
+        teacher_mode=None,
+        precompute_baselines=False,
+        base_seed=20_000_040,
+    )
+    ready = factory.sample(0)
+    assert ready.is_mech
+
+    policy = DenseAPCNetV3(d=64, n_layers=2, n_heads=4, d_pair=16, window=64, lags=(1, 2, 4, 8)).to(dev)
+    policy_ema = copy.deepcopy(policy).to(dev)
+    aux = AuxWorldHeadsV3(d=64, d_pair_in=16, d_pair=32).to(dev)
+    opt = build_muon_adamw(policy, aux, lr=5e-4)
+
+    ep = collect_base_and_tree(
+        ready,
+        policy,
+        steps=64,
+        device=dev,
+        amp=False,
+        mode="policy",
+        replan_every=4,
+        do_tree=True,
+        n_forks=1,
+        fork_batch=2,
+        fork_k=4,
+        fork_horizon=20,
+    )
+    assert ep["is_mech"] is True and len(ep["tree_records"]) == 1
+    st_b = train_base_step(
+        policy,
+        policy_ema,
+        aux,
+        opt,
+        ep,
+        chunk_len=32,
+        micro_batch=2,
+        oracle_coef=1.0,
+        world_coef=0.65,
+        tr_coef=0.2,
+        blind_dag_start=24,
+        blind_dag_mult=0.5,
+        tail_weight_max=3.5,
+        amp=False,
+        device=dev,
+    )
+    st_r = train_tree_rl_step(
+        policy,
+        policy_ema,
+        opt,
+        ep,
+        ep["tree_records"][0],
+        micro_units=1,
+        ppo_coef=0.35,
+        awr_coef=0.50,
+        kl_coef=0.08,
+        ent_coef=0.004,
+        amp=False,
+        device=dev,
+    )
+    assert torch.isfinite(torch.tensor(st_b["l_orc"])) and torch.isfinite(torch.tensor(st_r["l_ppo"]))
+
+
+def test_v3_muon_adamw_param_partition_and_train_status():
+    policy = DenseAPCNetV3(d=64, n_layers=2, n_heads=4, d_pair=16, window=32, lags=(1, 2, 4, 8))
+    aux = AuxWorldHeadsV3(d=64, d_pair_in=16, d_pair=32)
+    opt = build_muon_adamw(policy, aux, lr=4e-4, routing_lr_mult=1.5)
+
+    all_ids = {id(p) for p in list(policy.parameters()) + list(aux.parameters()) if p.requires_grad}
+    seen_ids: list[int] = []
+    kinds = set()
+    for pg in opt.param_groups:
+        kinds.add(pg["kind"])
+        for p in pg["params"]:
+            seen_ids.append(id(p))
+    assert len(seen_ids) == len(set(seen_ids)), "Duplicate parameter in MuonAdamW groups"
+    assert set(seen_ids) == all_ids, "Missing trainable parameters in MuonAdamW groups"
+    assert kinds == {"muon", "adamw"}
+    assert train_status._is_train_cmd(["python", "-m", "aio.dense_v3_train", "--out", "/tmp/x"])
