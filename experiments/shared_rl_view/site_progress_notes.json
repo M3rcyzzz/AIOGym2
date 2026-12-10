@@ -1369,6 +1369,18 @@
  ],
  "train_labels": [
   {
+   "prefix": "dense-apc-v22-25m",
+   "en": "RTX 5090 · DenseAPC v2.2 (25M multi-size tail-risk)",
+   "zh": "RTX 5090 · 5090 全规模 DenseAPC v2.2（25M 尾部抗爆）",
+   "show": true
+  },
+  {
+   "prefix": "dense-apc-v22-8m",
+   "en": "RTX 4090 · DenseAPC v2.2 (8.5M multi-size tail-risk)",
+   "zh": "RTX 4090 · 4090 全规模 DenseAPC v2.2（8.5M 尾部抗爆）",
+   "show": true
+  },
+  {
    "prefix": "dense-apc-v21-25m",
    "en": "RTX 5090 · DenseAPC v2.1 (25M multi-size)",
    "zh": "RTX 5090 · 5090 全规模 DenseAPC v2.1（25M）",

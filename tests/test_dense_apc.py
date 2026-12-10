@@ -20,10 +20,13 @@ from aio.dense_apc import (
     save_dense_ckpt,
 )
 from aio.dense_train import (
+    _compute_unit_tail_weights,
     _cosine_lr,
     _episode_forward_belief,
     _maybe_trim_cuda_cache,
     _pess_target,
+    _quiet_margin_sleep_seconds,
+    _sample_replay_episode,
     collect_blackbox_rollout,
     compute_per_cv_targets,
     evaluate_aiogym_bench,
@@ -351,3 +354,71 @@ def test_controller_microbatch_parity_and_actor_soft_pess():
     res_chunk = PublicRunner(unpaired=False).run([b], ctl_chunk, steps=16)
     assert torch.allclose(res_full.unit_losses, res_chunk.unit_losses, atol=1e-4, rtol=1e-4)
     assert _contains_forbidden_ref(ctl_chunk) is None
+
+
+def test_v22_tail_weights_prioritized_replay_and_quiet_margin():
+    from datetime import datetime, timedelta, timezone
+
+    dev = torch.device("cpu")
+    ep_pol = {
+        "B": 4,
+        "mode": "policy",
+        "unit_score": torch.tensor([80.0, 15.0, -60.0, -100.0]),
+        "unit_trip": torch.tensor([0.0, 0.0, 0.0, 1.0]),
+    }
+    tw = _compute_unit_tail_weights(ep_pol, max_w=3.5, device=dev)
+    assert torch.allclose(tw, torch.tensor([1.0, 1.5, 3.0, 3.5]), atol=1e-5)
+    # PRBS episodes must stay unweighted so random excitation trips don't skew gradients
+    assert torch.allclose(_compute_unit_tail_weights({**ep_pol, "mode": "prbs"}, max_w=3.5, device=dev), torch.ones(4))
+    assert torch.allclose(_compute_unit_tail_weights(ep_pol, max_w=1.0, device=dev), torch.ones(4))
+
+    # Prioritized replay must oversample failing/tripped policy batches over easy or PRBS batches
+    replay = [
+        {"id": "easy", "mode": "policy", "ep_score_est": 65.0, "trip_rate": 0.0},
+        {"id": "hard", "mode": "policy", "ep_score_est": -60.0, "trip_rate": 0.5},
+        {"id": "prbs", "mode": "prbs", "ep_score_est": -90.0, "trip_rate": 0.8},
+    ]
+    g = torch.Generator().manual_seed(42)
+    counts = {"easy": 0, "hard": 0, "prbs": 0}
+    for _ in range(600):
+        counts[_sample_replay_episode(replay, priority=1.5, rng=g)["id"]] += 1
+    assert counts["hard"] > 2.2 * counts["easy"], f"Expected prioritized replay to favor hard episode: {counts}"
+    assert abs(counts["easy"] - counts["prbs"]) < 60, f"Expected PRBS at neutral weight: {counts}"
+
+    # Pre-eval quiet-hours margin prevents an eval starting at 23:45 CST from spilling past 00:00 CST
+    cst = timezone(timedelta(hours=8))
+    t_2330 = datetime(2026, 12, 10, 23, 30, 0, tzinfo=cst).timestamp()
+    t_2345 = datetime(2026, 12, 10, 23, 45, 0, tzinfo=cst).timestamp()
+    t_0300 = datetime(2026, 12, 10, 3, 0, 0, tzinfo=cst).timestamp()
+    t_1031 = datetime(2026, 12, 10, 10, 31, 0, tzinfo=cst).timestamp()
+    assert _quiet_margin_sleep_seconds("00:00-10:30", margin_sec=1200.0, now=t_2330) == 0.0
+    assert abs(_quiet_margin_sleep_seconds("00:00-10:30", margin_sec=1200.0, now=t_2345) - 38700.0) < 1.0
+    assert abs(_quiet_margin_sleep_seconds("00:00-10:30", margin_sec=1200.0, now=t_0300) - 27000.0) < 1.0
+    assert _quiet_margin_sleep_seconds("00:00-10:30", margin_sec=1200.0, now=t_1031) == 0.0
+
+    # End-to-end check that rollout records unit_score/unit_trip and actor step accepts tail_weight_max=3.5
+    torch.manual_seed(19)
+    policy = DenseAPCNet(d=32, n_layers=1, n_heads=2, d_pair=8, window=16, lags=(1, 2, 4)).to(dev)
+    policy_ema = copy.deepcopy(policy)
+    sysid = SysIDHeads(d=32, d_pair_in=8, d_pair=8).to(dev)
+    critic = PrivilegedCVCritic(d_pol=32, d_q=32, n_heads=2, n_layers=1).to(dev)
+    opt_pi = torch.optim.AdamW(list(policy.parameters()) + list(sysid.parameters()), lr=1e-3)
+    factory = NoDiffEnvFactory(
+        mixture="stage13_h5",
+        size_weights=((12, 5, 1.0),),
+        batch_by_size={(12, 5): 3},
+        mech_prob=0.0,
+        precompute_baselines=True,
+        baseline_steps=16,
+        base_seed=2026,
+    )
+    ep = collect_blackbox_rollout(
+        factory.build_one(force_mech=False), policy, steps=20, device=dev, amp=False, mode="policy", n_cf_steps=1, k_cf=4, m_pert=1
+    )
+    assert ep["unit_score"].shape == (3,) and ep["unit_trip"].shape == (3,)
+    pst = train_actor_and_sysid_step(
+        policy, policy_ema, sysid, critic, opt_pi, ep,
+        chunk_len=16, sysid_coef=0.6, bc_coef=0.55, blind_dag_start=8, blind_dag_mult=0.5,
+        q_weight=0.06, tr_coef=0.5, tail_weight_max=3.5, amp=False, device=dev,
+    )
+    assert pst["pi_gn"] > 0.0 and torch.isfinite(torch.tensor(pst["l_bc"])) and torch.isfinite(torch.tensor(pst["l_q_pi"]))
