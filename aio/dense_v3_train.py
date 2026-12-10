@@ -532,9 +532,14 @@ def collect_base_and_tree(
                 {
                     "k0": int(k),
                     "st": st.clone(),
-                    "prev_act": prev_act_pub.clone(),
+                    "prev_act": prev_act_pub.cpu().clone(),
                     "pol_state": clone_expand_policy_state(
-                        pol_state, torch.arange(B, device=device), 1, B_orig=B, N=N_tok
+                        pol_state,
+                        torch.arange(B, dtype=torch.long),
+                        1,
+                        B_orig=B,
+                        N=N_tok,
+                        dst_device=torch.device("cpu"),
                     ),
                     "loss_so_far": raw_loss_sum.clone(),
                     "dead_so_far": dead.clone(),
@@ -611,6 +616,10 @@ def collect_base_and_tree(
         dist_eff_seq[:, k] = priv["p_cv"][..., 12].half().cpu()
 
     dt_base = time.time() - t_base0
+    # Free base-rollout KV caches before expanding cloned-tree branches!
+    del pol_state
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
     mean_loss = raw_loss_sum / float(steps)
     score_est = (100.0 * (hold_scale - mean_loss) / hold_scale.clamp_min(1.0)).clamp(-100.0, 110.0)
     oracle_gate = torch.ones(B, dtype=torch.float32)
@@ -661,8 +670,11 @@ def collect_base_and_tree(
         pol_mask_bk = (torch.arange(BK) % K) < K_pol
         pol_idx_bk = pol_mask_bk.nonzero().flatten()  # (Bf * K_pol,)
         pol_idx_dev = pol_idx_bk.to(device=device)
-        sub_pol_st = clone_expand_policy_state(snap["pol_state"], idx_b, K_pol, B_orig=B, N=N_tok)
-        prev_act_pol = snap["prev_act"][idx_b.to(device)].repeat_interleave(K_pol, dim=0).clone()
+        sub_pol_st = clone_expand_policy_state(
+            snap["pol_state"], idx_b, K_pol, B_orig=B, N=N_tok, dst_device=device
+        )
+        snap["pol_state"] = None
+        prev_act_pol = snap["prev_act"][idx_b].to(device=device).repeat_interleave(K_pol, dim=0).clone()
 
         # Oracle runs ONLY on hybrid branch (K-2) and pure Oracle branch (K-1) -> only 2*Bf units!
         orc_mask_bk = (torch.arange(BK) % K) >= (K - 2)
@@ -849,6 +861,9 @@ def collect_base_and_tree(
                 "gap_w": gap_w,
             }
         )
+        del sub_pol_st, sub_batch, sub_st, orc_batch, orc_ctl
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
 
     dt_tree = time.time() - t_tree0
     is_mech_b = (batch.c["mech"] > 0) if "mech" in batch.c else torch.zeros(B, dtype=torch.bool, device=sim_dev)
@@ -1066,6 +1081,30 @@ def train_base_step(
         cm_full = ep["cm"][b_sl, :t1].to(device=device, dtype=torch.float32)
         mm_full = ep["mm"][b_sl, :t1].to(device=device, dtype=torch.float32)
 
+        # Compute EMA anchor BEFORE policy autograd forward so their activations never overlap in VRAM!
+        a_ema = None
+        if tr_coef > 0.0:
+            with torch.no_grad(), torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp and device.type == "cuda"):
+                if s_start > 0:
+                    _, _, _, _, _, e_gh0, e_ms0, e_ps0 = policy_ema.forward_seq(
+                        cv_obs[:, :s_start], mv_obs[:, :s_start], pair[:, :s_start], cm_full[:, :s_start], mm_full[:, :s_start]
+                    )
+                else:
+                    e_gh0 = e_ms0 = e_ps0 = None
+                mu_e, _, _, _, _, _, _, _ = policy_ema.forward_seq(
+                    cv_obs[:, s_start:t1],
+                    mv_obs[:, s_start:t1],
+                    pair[:, s_start:t1],
+                    cm_full[:, s_start:t1],
+                    mm_full[:, s_start:t1],
+                    gru_h0=e_gh0,
+                    ms_ema0=e_ms0,
+                    pair_state0=e_ps0,
+                    t_offset=s_start,
+                )
+                a_ema = torch.tanh(mu_e[:, ctx:].float()) * mm_full[:, t0:t1]
+                del mu_e, e_gh0, e_ms0, e_ps0
+
         if s_start > 0:
             with torch.no_grad(), torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp and device.type == "cuda"):
                 _, _, _, _, _, gh0, ms0, ps0 = policy.forward_seq(
@@ -1116,26 +1155,7 @@ def train_base_step(
                 l_orc = (F.smooth_l1_loss(a_det, o_can, beta=0.08, reduction="none") * w_o).sum() / w_o.sum().clamp_min(1.0)
 
         l_tr = torch.zeros((), device=device)
-        if tr_coef > 0.0:
-            with torch.no_grad(), torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp and device.type == "cuda"):
-                if s_start > 0:
-                    _, _, _, _, _, e_gh0, e_ms0, e_ps0 = policy_ema.forward_seq(
-                        cv_obs[:, :s_start], mv_obs[:, :s_start], pair[:, :s_start], cm_full[:, :s_start], mm_full[:, :s_start]
-                    )
-                else:
-                    e_gh0 = e_ms0 = e_ps0 = None
-                mu_e, _, _, _, _, _, _, _ = policy_ema.forward_seq(
-                    cv_obs[:, s_start:t1],
-                    mv_obs[:, s_start:t1],
-                    pair[:, s_start:t1],
-                    cm_full[:, s_start:t1],
-                    mm_full[:, s_start:t1],
-                    gru_h0=e_gh0,
-                    ms_ema0=e_ms0,
-                    pair_state0=e_ps0,
-                    t_offset=s_start,
-                )
-            a_ema = torch.tanh(mu_e[:, ctx:].float()) * mm
+        if a_ema is not None:
             l_tr = ((a_det - a_ema).square() * mm).sum() / mm.sum().clamp_min(1.0)
 
         loss = (oracle_coef * l_orc + world_coef * l_world + tr_coef * l_tr) * scale_mb
@@ -1243,19 +1263,21 @@ def train_tree_rl_step(
             cm_in = b_cm.reshape(Bu * K_pol, H_f, ep["ncv"])
             mm_in = b_mm.reshape(Bu * K_pol, H_f, ep["nmv"])
 
+        with torch.no_grad(), torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp and device.type == "cuda"):
+            mu_ema_all, lstd_ema_all, _, _, _, _, _, _ = policy_ema.forward_seq(
+                cv_in, mv_in, pr_in, cm_in, mm_in, gru_h0=e_gh0, ms_ema0=e_ms0, pair_state0=e_ps0, t_offset=s_start
+            )
+            mu_ema = mu_ema_all[:, ctx:].float().reshape(Bu, K_pol, H_f, ep["nmv"])
+            lstd_ema = lstd_ema_all[:, ctx:].float().reshape(Bu, K_pol, H_f, ep["nmv"])
+            del mu_ema_all, lstd_ema_all, e_gh0, e_ms0, e_ps0
+
         with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp and device.type == "cuda"):
             mu_all, lstd_all, _, _, _, _, _, _ = policy.forward_seq(
                 cv_in, mv_in, pr_in, cm_in, mm_in, gru_h0=gh0, ms_ema0=ms0, pair_state0=ps0, t_offset=s_start, grad_ckpt=True
             )
-            with torch.no_grad():
-                mu_ema_all, lstd_ema_all, _, _, _, _, _, _ = policy_ema.forward_seq(
-                    cv_in, mv_in, pr_in, cm_in, mm_in, gru_h0=e_gh0, ms_ema0=e_ms0, pair_state0=e_ps0, t_offset=s_start
-                )
 
         mu = mu_all[:, ctx:].float().reshape(Bu, K_pol, H_f, ep["nmv"])
         lstd = lstd_all[:, ctx:].float().reshape(Bu, K_pol, H_f, ep["nmv"])
-        mu_ema = mu_ema_all[:, ctx:].float().reshape(Bu, K_pol, H_f, ep["nmv"])
-        lstd_ema = lstd_ema_all[:, ctx:].float().reshape(Bu, K_pol, H_f, ep["nmv"])
         mm = b_mm  # (Bu, K_pol, H_f, nmv)
 
         a_raw = rec["a_raw"][u0:u1].to(device=device, dtype=torch.float32)
@@ -1442,9 +1464,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--relinearize-every", type=int, default=32)
     ap.add_argument("--calm-sync-every", type=int, default=0)
     ap.add_argument("--n-forks", type=int, default=2)
-    ap.add_argument("--fork-batch-12", type=int, default=16)
-    ap.add_argument("--fork-batch-24", type=int, default=8)
-    ap.add_argument("--fork-batch-48", type=int, default=4)
+    ap.add_argument("--fork-batch-12", type=int, default=8)
+    ap.add_argument("--fork-batch-24", type=int, default=4)
+    ap.add_argument("--fork-batch-48", type=int, default=2)
     ap.add_argument("--fork-k", type=int, default=8)
     ap.add_argument("--fork-horizon", type=int, default=160)
     ap.add_argument("--tree-start-iter", type=int, default=15)
@@ -1654,8 +1676,8 @@ def main(argv: Optional[list[str]] = None) -> int:
 
             rl_stats: list[dict[str, float]] = []
             if ep["tree_records"] and args.rl_epochs > 0:
-                # Micro-batch units so Bu * K_pol stays VRAM-lean on 16GB/24GB
-                mu_u = 1 if ep["ncv"] >= 48 else (2 if ep["ncv"] >= 24 else 4)
+                # Micro-batch units so Bu * K_pol stays strictly within 16GB/24GB VRAM (zero WDDM spill!)
+                mu_u = 1 if ep["ncv"] >= 24 else 2
                 for _ in range(args.rl_epochs):
                     for rec in ep["tree_records"]:
                         st_r = train_tree_rl_step(

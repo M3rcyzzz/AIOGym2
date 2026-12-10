@@ -421,10 +421,11 @@ class PairRefinerV3(nn.Module):
 class LayerCacheV3:
     k_ring: torch.Tensor      # (B*N, H, W, dh)
     v_ring: torch.Tensor      # (B*N, H, W, dh)
-    k_lag_ring: torch.Tensor  # (B, H, W, N, dh)
-    v_lag_ring: torch.Tensor  # (B, H, W, N, dh)
+    k_lag_ring: torch.Tensor  # (B, H, W_lag, N, dh)
+    v_lag_ring: torch.Tensor  # (B, H, W_lag, N, dh)
     ptr: int
     filled: int
+    lag_ptr: int = 0
 
 
 @dataclass
@@ -443,25 +444,27 @@ def clone_expand_policy_state(
     *,
     B_orig: int,
     N: int,
+    dst_device: Optional[torch.device] = None,
 ) -> Optional[PolicyStateV3]:
-    """Slice `idx_b` units from `PolicyStateV3` and expand each into `K` independent clones on GPU."""
+    """Slice `idx_b` units from `PolicyStateV3` and expand each into `K` independent clones."""
     if state is None:
         return None
-    dev = state.gru_h.device
-    idx = idx_b.to(device=dev, dtype=torch.long)
+    src_dev = state.gru_h.device
+    tgt_dev = src_dev if dst_device is None else dst_device
+    idx = idx_b.to(device=src_dev, dtype=torch.long)
     rep = idx.repeat_interleave(int(K))
     B_new = int(rep.numel())
 
     # gru_h: (n_layers, B_orig * N, d)
     nl, _, d = state.gru_h.shape
-    gh = state.gru_h.reshape(nl, B_orig, N, d)[:, rep].reshape(nl, B_new * N, d).contiguous().clone()
-    ms = state.ms_ema[rep].contiguous().clone()
+    gh = state.gru_h.reshape(nl, B_orig, N, d)[:, rep].reshape(nl, B_new * N, d).to(device=tgt_dev).contiguous().clone()
+    ms = state.ms_ema[rep].to(device=tgt_dev).contiguous().clone()
 
     pair_new: Optional[PairCache] = None
     if state.pair is not None:
         pair_new = PairCache(
-            ema=state.pair.ema[rep].contiguous().clone(),
-            km_ring=state.pair.km_ring[rep].contiguous().clone(),
+            ema=state.pair.ema[rep].to(device=tgt_dev).contiguous().clone(),
+            km_ring=state.pair.km_ring[rep].to(device=tgt_dev).contiguous().clone(),
             ptr=state.pair.ptr,
             filled=state.pair.filled,
         )
@@ -469,11 +472,21 @@ def clone_expand_policy_state(
     layers_new: list[LayerCacheV3] = []
     for lc in state.layers:
         _, H, W, dh = lc.k_ring.shape
-        kr = lc.k_ring.reshape(B_orig, N, H, W, dh)[rep].reshape(B_new * N, H, W, dh).contiguous().clone()
-        vr = lc.v_ring.reshape(B_orig, N, H, W, dh)[rep].reshape(B_new * N, H, W, dh).contiguous().clone()
-        klr = lc.k_lag_ring[rep].contiguous().clone()
-        vlr = lc.v_lag_ring[rep].contiguous().clone()
-        layers_new.append(LayerCacheV3(k_ring=kr, v_ring=vr, k_lag_ring=klr, v_lag_ring=vlr, ptr=lc.ptr, filled=lc.filled))
+        kr = lc.k_ring.reshape(B_orig, N, H, W, dh)[rep].reshape(B_new * N, H, W, dh).to(device=tgt_dev).contiguous().clone()
+        vr = lc.v_ring.reshape(B_orig, N, H, W, dh)[rep].reshape(B_new * N, H, W, dh).to(device=tgt_dev).contiguous().clone()
+        klr = lc.k_lag_ring[rep].to(device=tgt_dev).contiguous().clone()
+        vlr = lc.v_lag_ring[rep].to(device=tgt_dev).contiguous().clone()
+        layers_new.append(
+            LayerCacheV3(
+                k_ring=kr,
+                v_ring=vr,
+                k_lag_ring=klr,
+                v_lag_ring=vlr,
+                ptr=lc.ptr,
+                filled=lc.filled,
+                lag_ptr=lc.lag_ptr,
+            )
+        )
 
     return PolicyStateV3(gru_h=gh, ms_ema=ms, pair=pair_new, layers=layers_new, step=state.step)
 
@@ -681,6 +694,7 @@ class SpatioTemporalBlockV3(nn.Module):
     ) -> tuple[torch.Tensor, LayerCacheV3]:
         B, _, N, d = x.shape
         h, dh, W = self.h, self.dh, self.window
+        W_lag = self.lags[-1] + 1
 
         # 1. Temporal attention with ring KV cache
         xt = self.n_t(x).reshape(B * N, 1, d)
@@ -691,10 +705,11 @@ class SpatioTemporalBlockV3(nn.Module):
             cache = LayerCacheV3(
                 k_ring=torch.zeros(B * N, h, W, dh, device=x.device, dtype=q.dtype),
                 v_ring=torch.zeros(B * N, h, W, dh, device=x.device, dtype=q.dtype),
-                k_lag_ring=torch.zeros(B, h, W, N, dh, device=x.device, dtype=q.dtype),
-                v_lag_ring=torch.zeros(B, h, W, N, dh, device=x.device, dtype=q.dtype),
+                k_lag_ring=torch.zeros(B, h, W_lag, N, dh, device=x.device, dtype=q.dtype),
+                v_lag_ring=torch.zeros(B, h, W_lag, N, dh, device=x.device, dtype=q.dtype),
                 ptr=0,
                 filled=0,
+                lag_ptr=0,
             )
         s_clamped = step if step < MAX_ROPE_POS else (step % MAX_ROPE_POS)
         cos = self._rope_cos[s_clamped : s_clamped + 1].to(q.dtype)
@@ -725,8 +740,9 @@ class SpatioTemporalBlockV3(nn.Module):
         vl = vl[:, 0]
 
         L = len(self.lags)
+        lptr = cache.lag_ptr
         if filled > self.lags[0]:
-            idx_t = (ptr - self._lag_t) % W
+            idx_t = (lptr - self._lag_t) % W_lag
             ok_t = self._lag_t < filled
             kl_g = cache.k_lag_ring.index_select(2, idx_t).reshape(B, h, L * N, dh)
             vl_g = cache.v_lag_ring.index_select(2, idx_t).reshape(B, h, L * N, dh)
@@ -743,9 +759,10 @@ class SpatioTemporalBlockV3(nn.Module):
             yl = yl * has_any.reshape(B, 1, 1, 1).to(yl.dtype)
             x = x + self.out_l(yl) * on[..., None]
 
-        cache.k_lag_ring[:, :, ptr] = kl
-        cache.v_lag_ring[:, :, ptr] = vl
+        cache.k_lag_ring[:, :, lptr] = kl
+        cache.v_lag_ring[:, :, lptr] = vl
         cache.ptr = (ptr + 1) % W
+        cache.lag_ptr = (lptr + 1) % W_lag
         cache.filled = filled
 
         x = self._spatial_and_ffn(x, on, pair_sym, z_pair, ncv)
