@@ -2,7 +2,7 @@ import * as React from "react"
 import { ChevronDown } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
-import { News, Prov, Section } from "@/components/site"
+import { Prov, Section } from "@/components/site"
 import { useLang } from "@/lib/i18n"
 import type { Progress } from "@/lib/data"
 import { when } from "@/lib/format"
@@ -15,7 +15,7 @@ export function Insights({ p }: { p: Progress | null }) {
   if (!p) return null
   const ins = lang === "zh" ? p.insights_zh : p.insights
   const stale = p.freshness?.blocks?.notes?.stale
-  const cards = [["finding", tr("Finding", "发现")], ["bottleneck", tr("Bottleneck", "瓶颈")], ["next", tr("Next", "下一步")]] as const
+  const cards = [["finding", tr("Observed strengths", "当前有效范围")], ["bottleneck", tr("Observed limits", "当前局限")], ["next", tr("Ongoing experiments", "当前实验")]] as const
   const tl = p.timeline || []
   const item = (e: (typeof tl)[number], i: number) => (
     <li key={i} className="grid gap-0.5 border-t py-2.5 text-sm first:border-t-0 sm:grid-cols-[120px_1fr] sm:gap-3">
@@ -23,7 +23,7 @@ export function Insights({ p }: { p: Progress | null }) {
         <time className="num" dateTime={e.date.replace(" ", "T")}>{when(e.date, lang)}</time>
         {e.auto && <span className="ml-1.5 text-[13px]" title={tr("Read from the training machine", "从训练机自动读取")}>{tr("auto", "自动")}</span>}
       </span>
-      <p className="leading-relaxed"><News tone={e.tone} tr={tr} />{pick(e, "text")}</p>
+      <p className="leading-relaxed">{pick(e, "text")}</p>
     </li>
   )
   return (
