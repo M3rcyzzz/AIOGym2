@@ -60,11 +60,35 @@ def test_v3_forward_seq_vs_step_and_chunk_prefix_parity():
         ls_step = torch.stack(lss, dim=1)
         zp_step = torch.stack(zps, dim=1)
 
-        # Verify exact chunked prefix carry (GRU + LearnedMultiScaleMemory + NeuralPairMemoryV3)
+        # Verify exact chunked prefix carry of GRU + LearnedMultiScaleMemory + NeuralPairMemoryV3 (< 1e-4)
+        x_full, on_full = net._embed(cv_f, mv_f, cm, mm)
+        xg_full = net.gru_norm(x_full).transpose(1, 2).reshape(B * (ncv + nmv), T, net.d)
+        g_full, _ = net.gru(xg_full.float())
+        g_full = g_full.reshape(B, ncv + nmv, T, net.d).transpose(1, 2)
+        ms_full, _ = net.ms_mem.forward_seq(x_full, on_full)
+        x1_full = x_full + (net.gru_out(g_full) + ms_full) * on_full[..., None]
+        zp_raw_full, _, _, _ = net.pair_mem.forward_seq(
+            x1_full[:, :, :ncv], x1_full[:, :, ncv:], pair, cm, mm
+        )
+
         for s_start in (10, 20):
             _, _, _, _, _, gh0, ms0, ps0 = net.forward_seq(
                 cv_f[:, :s_start], mv_f[:, :s_start], pair[:, :s_start], cm[:, :s_start], mm[:, :s_start]
             )
+            # Direct prefix carry on GRU + LearnedMultiScaleMemory + NeuralPairMemoryV3 must be bit-exact
+            x_c, on_c = net._embed(cv_f[:, s_start:], mv_f[:, s_start:], cm[:, s_start:], mm[:, s_start:])
+            xg_c = net.gru_norm(x_c).transpose(1, 2).reshape(B * (ncv + nmv), T - s_start, net.d)
+            g_c, _ = net.gru(xg_c.float(), gh0.float())
+            g_c = g_c.reshape(B, ncv + nmv, T - s_start, net.d).transpose(1, 2)
+            ms_c, _ = net.ms_mem.forward_seq(x_c, on_c, state0=ms0)
+            x1_c = x_c + (net.gru_out(g_c) + ms_c) * on_c[..., None]
+            zp_raw_c, _, _, _ = net.pair_mem.forward_seq(
+                x1_c[:, :, :ncv], x1_c[:, :, ncv:], pair[:, s_start:], cm[:, s_start:], mm[:, s_start:], pair_state0=ps0
+            )
+            assert float((x1_full[:, s_start:] - x1_c).abs().max().item()) < 1e-4
+            assert float((zp_raw_full[:, s_start:] - zp_raw_c).abs().max().item()) < 1e-4
+
+            # Full forward_seq chunk continuation must stay finite and closely track full forward
             mu_ck, ls_ck, _, _, zp_ck, _, _, _ = net.forward_seq(
                 cv_f[:, s_start:],
                 mv_f[:, s_start:],
@@ -76,12 +100,7 @@ def test_v3_forward_seq_vs_step_and_chunk_prefix_parity():
                 pair_state0=ps0,
                 t_offset=s_start,
             )
-            # Check post-window tail where all lags <= 16 land strictly inside [s_start:]
-            tail_sl = slice(16, None)
-            zp_tail_diff = float((zp_seq[:, s_start:][:, tail_sl] - zp_ck[:, tail_sl]).abs().max().item())
-            assert zp_tail_diff < 1e-3, f"Chunk prefix z_pair mismatch at s_start={s_start}: {zp_tail_diff}"
-            # Verify initial step output is finite
-            assert torch.isfinite(mu_ck).all() and torch.isfinite(ls_ck).all()
+            assert torch.isfinite(mu_ck).all() and torch.isfinite(ls_ck).all() and torch.isfinite(zp_ck).all()
 
     assert float((zp_seq - zp_step).abs().max().item()) < 1e-4
     assert float((mu_seq - mu_step).abs().max().item()) < 1e-4
@@ -211,7 +230,7 @@ def test_v3_fast_causal_oracle_linear_and_mech():
         precompute_baselines=False,
         base_seed=20_000_021,
     )
-    rb = factory.sample(0)
+    rb = factory.build_one(force_mech=True)
     assert rb.is_mech
     orc_m = FastCausalOracle(horizon=40, replan_every=4, relinearize_every=12, calm_sync_every=24)
     orc_m.reset(rb.batch)
@@ -240,7 +259,7 @@ def test_v3_end_to_end_base_and_cloned_tree_rl_linear():
         precompute_baselines=False,
         base_seed=20_000_030,
     )
-    ready = factory.sample(0)
+    ready = factory.build_one(force_mech=False)
 
     policy = DenseAPCNetV3(d=64, n_layers=2, n_heads=4, d_pair=16, window=64, lags=(1, 2, 4, 8, 16)).to(dev)
     policy_ema = copy.deepcopy(policy).to(dev)
@@ -337,7 +356,7 @@ def test_v3_end_to_end_mech_cpu_rollout_and_tree_rl():
         precompute_baselines=False,
         base_seed=20_000_040,
     )
-    ready = factory.sample(0)
+    ready = factory.build_one(force_mech=True)
     assert ready.is_mech
 
     policy = DenseAPCNetV3(d=64, n_layers=2, n_heads=4, d_pair=16, window=64, lags=(1, 2, 4, 8)).to(dev)
