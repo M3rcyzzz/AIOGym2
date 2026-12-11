@@ -731,6 +731,8 @@ def test_v32_zlag_bias_mu_gate_and_damped_tree_rl():
     )
     ready = factory.build_one(force_mech=False)
     pol = DenseAPCNetV3(d=64, n_layers=2, n_heads=4, d_pair=16, window=48, lags=lags, pair_lags=lags).to(dev)
+    with torch.no_grad():
+        pol.mu_coarse[-1].weight.normal_(std=0.05)
     pol_ema = copy.deepcopy(pol).to(dev)
     aux = AuxWorldHeadsV3(d=64, d_pair_in=16, d_pair=32).to(dev)
     opt = build_muon_adamw(pol, aux, lr=3e-4)
@@ -738,7 +740,7 @@ def test_v32_zlag_bias_mu_gate_and_damped_tree_rl():
     ep = collect_base_and_tree(
         ready,
         pol,
-        steps=80,
+        steps=180,
         device=dev,
         amp=False,
         mode="policy",
