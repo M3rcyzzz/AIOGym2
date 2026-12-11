@@ -465,25 +465,40 @@ def clone_expand_policy_state(
     N: int,
     dst_device: Optional[torch.device] = None,
 ) -> Optional[PolicyStateV3]:
-    """Slice `idx_b` units from `PolicyStateV3` and expand each into `K` independent clones."""
+    """Slice `idx_b` units from `PolicyStateV3` and expand each into `K` independent clones.
+
+    Transfers ONLY the unique `len(idx_b)` units across CPU<->CUDA (per-layer synced to keep
+    Windows WSL2 WDDM DMA queues shallow) and performs `K`-fold expansion on `dst_device`.
+    """
     if state is None:
         return None
     src_dev = state.gru_h.device
     tgt_dev = src_dev if dst_device is None else dst_device
+    cross_dev = src_dev != tgt_dev
     idx = idx_b.to(device=src_dev, dtype=torch.long)
-    rep = idx.repeat_interleave(int(K))
-    B_new = int(rep.numel())
+    K_int = int(K)
+    Bu = int(idx.numel())
+    B_new = Bu * K_int
+
+    def _move_and_expand(t: torch.Tensor, batch_dim: int = 0) -> torch.Tensor:
+        t_dst = t.to(device=tgt_dev).contiguous()
+        if K_int > 1:
+            t_dst = t_dst.repeat_interleave(K_int, dim=batch_dim).contiguous()
+        else:
+            t_dst = t_dst.clone()
+        return t_dst
 
     # gru_h: (n_layers, B_orig * N, d)
     nl, _, d = state.gru_h.shape
-    gh = state.gru_h.reshape(nl, B_orig, N, d)[:, rep].reshape(nl, B_new * N, d).to(device=tgt_dev).contiguous().clone()
-    ms = state.ms_ema[rep].to(device=tgt_dev).contiguous().clone()
+    gh_u = state.gru_h.reshape(nl, B_orig, N, d)[:, idx]
+    gh = _move_and_expand(gh_u, batch_dim=1).reshape(nl, B_new * N, d).contiguous()
+    ms = _move_and_expand(state.ms_ema[idx], batch_dim=0)
 
     pair_new: Optional[PairCache] = None
     if state.pair is not None:
         pair_new = PairCache(
-            ema=state.pair.ema[rep].to(device=tgt_dev).contiguous().clone(),
-            km_ring=state.pair.km_ring[rep].to(device=tgt_dev).contiguous().clone(),
+            ema=_move_and_expand(state.pair.ema[idx], batch_dim=0),
+            km_ring=_move_and_expand(state.pair.km_ring[idx], batch_dim=0),
             ptr=state.pair.ptr,
             filled=state.pair.filled,
         )
@@ -491,10 +506,15 @@ def clone_expand_policy_state(
     layers_new: list[LayerCacheV3] = []
     for lc in state.layers:
         _, H, W, dh = lc.k_ring.shape
-        kr = lc.k_ring.reshape(B_orig, N, H, W, dh)[rep].reshape(B_new * N, H, W, dh).to(device=tgt_dev).contiguous().clone()
-        vr = lc.v_ring.reshape(B_orig, N, H, W, dh)[rep].reshape(B_new * N, H, W, dh).to(device=tgt_dev).contiguous().clone()
-        klr = lc.k_lag_ring[rep].to(device=tgt_dev).contiguous().clone()
-        vlr = lc.v_lag_ring[rep].to(device=tgt_dev).contiguous().clone()
+        kr = _move_and_expand(lc.k_ring.reshape(B_orig, N, H, W, dh)[idx], batch_dim=0).reshape(B_new * N, H, W, dh).contiguous()
+        vr = _move_and_expand(lc.v_ring.reshape(B_orig, N, H, W, dh)[idx], batch_dim=0).reshape(B_new * N, H, W, dh).contiguous()
+        klr = _move_and_expand(lc.k_lag_ring[idx], batch_dim=0)
+        vlr = _move_and_expand(lc.v_lag_ring[idx], batch_dim=0)
+        if cross_dev:
+            if tgt_dev.type == "cuda":
+                torch.cuda.synchronize(tgt_dev)
+            elif src_dev.type == "cuda":
+                torch.cuda.synchronize(src_dev)
         layers_new.append(
             LayerCacheV3(
                 k_ring=kr,

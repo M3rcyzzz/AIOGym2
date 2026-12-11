@@ -559,19 +559,32 @@ def collect_base_and_tree(
     t_base0 = time.time()
     for k in range(steps):
         if k in fork_steps:
+            # At k > 0, snapshot ONLY the top `min(B, 2*eff_fb)` candidate units (6x smaller PCIe DMA!)
+            if pol_state is not None:
+                alive_now = (~dead).cpu()
+                loss_now = (raw_loss_sum / float(max(1, k))).cpu()
+                sc_now = (100.0 * (hold_scale.cpu() - loss_now) / hold_scale.cpu().clamp_min(1.0)).clamp(-100.0, 110.0)
+                prio_now = torch.where(alive_now, -sc_now + 45.0 * unp_sim.cpu().float(), torch.full_like(sc_now, -1e9))
+                n_cand = min(B, max(eff_fb, min(B, 2 * eff_fb)))
+                cand_idx = torch.topk(prio_now, k=n_cand).indices.sort().values
+                pol_snap = clone_expand_policy_state(
+                    pol_state,
+                    cand_idx,
+                    1,
+                    B_orig=B,
+                    N=N_tok,
+                    dst_device=torch.device("cpu"),
+                )
+            else:
+                cand_idx = torch.arange(B, dtype=torch.long)
+                pol_snap = None
             snaps.append(
                 {
                     "k0": int(k),
                     "st": st.clone(),
                     "prev_act": prev_act_pub.cpu().clone(),
-                    "pol_state": clone_expand_policy_state(
-                        pol_state,
-                        torch.arange(B, dtype=torch.long),
-                        1,
-                        B_orig=B,
-                        N=N_tok,
-                        dst_device=torch.device("cpu"),
-                    ),
+                    "cand_idx": cand_idx,
+                    "pol_state": pol_snap,
                     "loss_so_far": raw_loss_sum.clone(),
                     "dead_so_far": dead.clone(),
                 }
@@ -674,15 +687,17 @@ def collect_base_and_tree(
         if H_f < 16:
             continue
 
-        # Select hardest + blind units (always alive at k0)
-        alive_k0 = (~snap["dead_so_far"]).cpu()
+        # Select hardest + blind units among snap's candidate pool (always alive at k0)
+        cand_idx = snap["cand_idx"]  # (B_cand,) CPU long
+        alive_k0 = (~snap["dead_so_far"]).cpu()[cand_idx]
         if not bool(alive_k0.any()):
             continue
         # Priority score: lower episode score + blind bonus + alive filter
-        prio_sc = -score_est.cpu() + 45.0 * unp_sim.cpu().float()
-        prio_sc = torch.where(alive_k0, prio_sc, torch.full_like(prio_sc, -1e9))
+        prio_cand = -score_est.cpu()[cand_idx] + 45.0 * unp_sim.cpu().float()[cand_idx]
+        prio_cand = torch.where(alive_k0, prio_cand, torch.full_like(prio_cand, -1e9))
         n_pick = min(eff_fb, int(alive_k0.sum().item()))
-        idx_b = torch.topk(prio_sc, k=n_pick).indices.sort().values  # (Bf,) CPU long
+        local_pos = torch.topk(prio_cand, k=n_pick).indices.sort().values  # (Bf,) indices inside cand_idx
+        idx_b = cand_idx[local_pos]  # (Bf,) original batch indices
 
         Bf = int(idx_b.numel())
         K = int(eff_k)
@@ -702,7 +717,7 @@ def collect_base_and_tree(
         pol_idx_bk = pol_mask_bk.nonzero().flatten()  # (Bf * K_pol,)
         pol_idx_dev = pol_idx_bk.to(device=device)
         sub_pol_st = clone_expand_policy_state(
-            snap["pol_state"], idx_b, K_pol, B_orig=B, N=N_tok, dst_device=device
+            snap["pol_state"], local_pos, K_pol, B_orig=int(cand_idx.numel()), N=N_tok, dst_device=device
         )
         snap["pol_state"] = None
         prev_act_pol = snap["prev_act"][idx_b].to(device=device).repeat_interleave(K_pol, dim=0).clone()
