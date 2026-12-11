@@ -437,6 +437,65 @@ class PairRefinerV3(nn.Module):
         return (z_pair + upd) * pm
 
 
+class AxialPairMixV3(nn.Module):
+    """Size-invariant pure-neural Pairformer axial row/column edge mixer.
+
+    Lets edge `(i, j)` exchange context with all other MVs driving CV `i` (row competition)
+    and all other CVs affected by MV `j` (column cross-coupling) via multi-head attention
+    pooling and a zero-init residual MLP, preserving exact warm-start identity at step 0
+    while decoupling strong off-diagonal MIMO interactions.
+    """
+
+    def __init__(self, d_pair: int) -> None:
+        super().__init__()
+        self.d_pair = int(d_pair)
+        self.att_heads = 4 if (self.d_pair % 4 == 0) else 1
+        self.norm = RMSNorm(self.d_pair)
+        self.row_val = nn.Linear(self.d_pair, self.d_pair, bias=False)
+        self.col_val = nn.Linear(self.d_pair, self.d_pair, bias=False)
+        self.row_att = nn.Linear(self.d_pair, self.att_heads, bias=False)
+        self.col_att = nn.Linear(self.d_pair, self.att_heads, bias=False)
+        nn.init.normal_(self.row_att.weight, std=0.02)
+        nn.init.normal_(self.col_att.weight, std=0.02)
+        self.mlp_in = nn.Linear(5 * self.d_pair, 2 * self.d_pair)
+        self.mlp_out = nn.Linear(2 * self.d_pair, self.d_pair)
+        nn.init.zeros_(self.mlp_out.weight)
+        nn.init.zeros_(self.mlp_out.bias)
+
+    def forward(
+        self,
+        z_pair: torch.Tensor,
+        cm: torch.Tensor,
+        mm: torch.Tensor,
+    ) -> torch.Tensor:
+        # z_pair: (..., ncv, nmv, dp); cm: (..., ncv); mm: (..., nmv)
+        ncv, nmv, dp = z_pair.shape[-3], z_pair.shape[-2], z_pair.shape[-1]
+        H = self.att_heads
+        dh_p = dp // H
+        pm = (cm[..., :, None] * mm[..., None, :])[..., None]
+        zn = self.norm(z_pair) * pm
+
+        # Row context across MVs for each CV i
+        mm_ok = (mm > 0.5)[..., None, :, None]
+        e_row = self.row_att(zn)
+        w_row = torch.softmax(e_row.float().masked_fill(~mm_ok, -1e4), dim=-2).to(zn.dtype) * mm[..., None, :, None]
+        v_row = self.row_val(zn).reshape(*zn.shape[:-1], H, dh_p)
+        ctx_row = (v_row * w_row.unsqueeze(-1)).sum(dim=-3).reshape(*zn.shape[:-2], dp)
+        ctx_row_e = ctx_row.unsqueeze(-2).expand(*zn.shape[:-2], nmv, dp)
+
+        # Column context across CVs for each MV j
+        cm_ok = (cm > 0.5)[..., :, None, None]
+        e_col = self.col_att(zn)
+        w_col = torch.softmax(e_col.float().masked_fill(~cm_ok, -1e4), dim=-3).to(zn.dtype) * cm[..., :, None, None]
+        v_col = self.col_val(zn).reshape(*zn.shape[:-1], H, dh_p)
+        ctx_col = (v_col * w_col.unsqueeze(-1)).sum(dim=-4).reshape(*zn.shape[:-3], nmv, dp)
+        ctx_col_e = ctx_col.unsqueeze(-3).expand(*zn.shape[:-3], ncv, nmv, dp)
+
+        feat = torch.cat((zn, ctx_row_e, ctx_col_e, zn * ctx_row_e, zn * ctx_col_e), dim=-1)
+        upd = self.mlp_out(F.silu(self.mlp_in(feat)))
+        return (z_pair + upd) * pm
+
+
 # ==============================================================================
 # 3. Size-Invariant Pair-Guided Spatio-Temporal Block (`SpatioTemporalBlockV3`)
 # ==============================================================================
@@ -588,6 +647,16 @@ class SpatioTemporalBlockV3(nn.Module):
         self.log_n_scale_s = nn.Parameter(torch.full((n_heads,), 0.15))
         self.z_edge_bias = nn.Linear(d_pair, n_heads, bias=False)
         nn.init.normal_(self.z_edge_bias.weight, std=0.02)
+        # Pure-neural 2-hop MV<->MV & CV<->CV shared-neighbor spatial attention bias
+        # (asymmetric normal_ q x zero_ k -> exact 0.0 at warm-start with non-zero step-1 grad!)
+        self.z_mv_q = nn.Linear(d_pair, n_heads, bias=False)
+        self.z_mv_k = nn.Linear(d_pair, n_heads, bias=False)
+        self.z_cv_q = nn.Linear(d_pair, n_heads, bias=False)
+        self.z_cv_k = nn.Linear(d_pair, n_heads, bias=False)
+        nn.init.normal_(self.z_mv_q.weight, std=0.05)
+        nn.init.zeros_(self.z_mv_k.weight)
+        nn.init.normal_(self.z_cv_q.weight, std=0.05)
+        nn.init.zeros_(self.z_cv_k.weight)
         self.out_s = nn.Linear(d, d, bias=False)
 
         # Pair-gated CV<->MV residual value injection with size-invariant edge-attentive pooling
@@ -647,18 +716,35 @@ class SpatioTemporalBlockV3(nn.Module):
         on_k = (on.reshape(bt, N) > 0.5)[:, None, None, :]
         bias = pair_sym.reshape(bt, 1, N, N).to(q.dtype) * self.pair_bias.to(q.dtype)[None, :, None, None]
 
-        zb = self.z_edge_bias(z_pair).to(q.dtype).reshape(bt, ncv, N - ncv, h).permute(0, 3, 1, 2)
+        cm = on[:, :, :ncv]
+        mm = on[:, :, ncv:]
+        nmv = N - ncv
+        z_bt = z_pair.reshape(bt, ncv, nmv, self.d_pair)
+        pm_bt = (cm[..., :, None] * mm[..., None, :]).reshape(bt, ncv, nmv, 1).to(q.dtype)
+        zb = self.z_edge_bias(z_bt).to(q.dtype).permute(0, 3, 1, 2)
         bias = bias.clone()
         bias[:, :, :ncv, ncv:] = bias[:, :, :ncv, ncv:] + zb
         bias[:, :, ncv:, :ncv] = bias[:, :, ncv:, :ncv] + zb.transpose(-1, -2)
+
+        # 2-hop MV<->MV and CV<->CV shared-neighbor coupling bias (size-invariant via sqrt(active))
+        n_cv_s = cm.float().sum(dim=-1).clamp_min(1.0).sqrt().reshape(bt, 1, 1, 1).to(q.dtype)
+        n_mv_s = mm.float().sum(dim=-1).clamp_min(1.0).sqrt().reshape(bt, 1, 1, 1).to(q.dtype)
+        zmq = self.z_mv_q(z_bt).to(q.dtype) * pm_bt
+        zmk = self.z_mv_k(z_bt).to(q.dtype) * pm_bt
+        b_mm_r = torch.einsum("bikh,bilh->bhkl", zmq, zmk) / n_cv_s
+        b_mm = 4.0 * torch.tanh(0.125 * (b_mm_r + b_mm_r.transpose(-1, -2)))
+        zcq = self.z_cv_q(z_bt).to(q.dtype) * pm_bt
+        zck = self.z_cv_k(z_bt).to(q.dtype) * pm_bt
+        b_cc_r = torch.einsum("bikh,bjkh->bhij", zcq, zck) / n_mv_s
+        b_cc = 4.0 * torch.tanh(0.125 * (b_cc_r + b_cc_r.transpose(-1, -2)))
+        bias[:, :, :ncv, :ncv] = bias[:, :, :ncv, :ncv] + b_cc
+        bias[:, :, ncv:, ncv:] = bias[:, :, ncv:, ncv:] + b_mm
         bias = bias.masked_fill(~on_k, -1e4)
 
         y = F.scaled_dot_product_attention(q, k, v, attn_mask=bias)
         y = y.transpose(1, 2).reshape(B, T, N, d)
 
         # Pairformer-style pair-gated cross-channel value injection with size-invariant edge attention
-        cm = on[:, :, :ncv]
-        mm = on[:, :, ncv:]
         Hp = self.pv_att_heads
         dh_p = self.d_pair // Hp
         xn_cv = xn[:, :, :ncv]
@@ -887,9 +973,11 @@ class DenseAPCNetV3(nn.Module):
         nn.init.normal_(self.gru_out.weight, std=0.02)
         self.ms_mem = LearnedMultiScaleMemory(d)
 
-        # 12-lag pure neural pair memory + mid-network pair refiner
+        # 12-lag pure neural pair memory + 2-stage Pairformer axial edge decoupling
         self.pair_mem = NeuralPairMemoryV3(d=d, d_pair=d_pair, pair_lags=self.pair_lags)
+        self.pair_axial0 = AxialPairMixV3(d_pair=d_pair)
         self.pair_refiner = PairRefinerV3(d=d, d_pair=d_pair)
+        self.pair_axial1 = AxialPairMixV3(d_pair=d_pair)
 
         self.blocks = nn.ModuleList(
             [
@@ -1022,10 +1110,11 @@ class DenseAPCNetV3(nn.Module):
         ms_delta, ms_end = self.ms_mem.forward_seq(x, on, state0=ms_ema0)
         x = x + (self.gru_out(g_out) + ms_delta) * on[..., None]
 
-        # 12-lag pure neural pair memory
+        # 12-lag pure neural pair memory + early axial edge decoupling
         z_pair, d_cv, d_mv, pair_end = self.pair_mem.forward_seq(
             x[:, :, :ncv], x[:, :, ncv:], pairing, cv_mask, mv_mask, pair_state0=pair_state0
         )
+        z_pair = self.pair_axial0(z_pair, cv_mask, mv_mask)
         x = x + torch.cat((d_cv, d_mv), dim=2)
 
         pair_sym = self._build_pair_sym(pairing)
@@ -1033,6 +1122,7 @@ class DenseAPCNetV3(nn.Module):
         for li, blk in enumerate(self.blocks):
             if li == self.refine_at:
                 z_pair = self.pair_refiner(x[:, :, :ncv], x[:, :, ncv:], z_pair, cv_mask, mv_mask)
+                z_pair = self.pair_axial1(z_pair, cv_mask, mv_mask)
             if use_ckpt:
                 x = torch.utils.checkpoint.checkpoint(
                     lambda x_, on_, ps_, zp_, b_=blk: b_.forward_seq(x_, on_, ps_, zp_, ncv, t_offset=t_offset),
@@ -1093,6 +1183,7 @@ class DenseAPCNetV3(nn.Module):
         z_pair, d_cv, d_mv, pair_next = self.pair_mem.forward_step(
             x[:, :, :ncv], x[:, :, ncv:], pairing[:, None], cv_mask[:, None], mv_mask[:, None], pair_cache
         )
+        z_pair = self.pair_axial0(z_pair, cv_mask[:, None], mv_mask[:, None])
         x = x + torch.cat((d_cv, d_mv), dim=2)
 
         pair_sym = self._build_pair_sym(pairing[:, None])
@@ -1100,6 +1191,7 @@ class DenseAPCNetV3(nn.Module):
         for li, (blk, lc) in enumerate(zip(self.blocks, layer_caches)):
             if li == self.refine_at:
                 z_pair = self.pair_refiner(x[:, :, :ncv], x[:, :, ncv:], z_pair, cv_mask[:, None], mv_mask[:, None])
+                z_pair = self.pair_axial1(z_pair, cv_mask[:, None], mv_mask[:, None])
             x, nlc = blk.forward_step(x, on, pair_sym, z_pair, ncv, lc, step)
             new_caches.append(nlc)
 
@@ -1289,7 +1381,8 @@ def load_dense_v3_policy(path: str, device: torch.device | str = "cpu") -> tuple
     ck = torch.load(path, map_location=device, weights_only=False)
     net = DenseAPCNetV3(**ck["policy_cfg"]).to(device)
     missing, unexpected = net.load_state_dict(ck["policy"], strict=False)
-    if unexpected or any(not any(tag in k for tag in ("att_c2m", "att_m2c", "pv_att_")) for k in missing):
+    allowed_new = ("att_c2m", "att_m2c", "pv_att_", "z_lag_bias", "mu_gate", "pair_axial", "z_mv_", "z_cv_")
+    if unexpected or any(not any(tag in k for tag in allowed_new) for k in missing):
         raise RuntimeError(f"Incompatible DenseAPCNetV3 checkpoint: missing={missing} unexpected={unexpected}")
     net.eval()
     return net, ck
@@ -1297,6 +1390,7 @@ def load_dense_v3_policy(path: str, device: torch.device | str = "cpu") -> tuple
 
 __all__ = [
     "AuxWorldHeadsV3",
+    "AxialPairMixV3",
     "DEFAULT_LAGS_V3",
     "DEFAULT_PAIR_LAGS_V3",
     "DenseAPCControllerV3",

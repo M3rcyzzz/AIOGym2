@@ -14,6 +14,7 @@ from aio.dense_v3 import (
     DenseAPCNetV3,
     clone_expand_policy_state,
     encode_public_obs,
+    extract_privileged_snapshot,
     load_dense_v3_policy,
     save_dense_v3_ckpt,
 )
@@ -793,6 +794,171 @@ def test_v32_zlag_bias_mu_gate_and_damped_tree_rl():
     # Confirm zero-init routing heads actually received parameter updates!
     assert float(pol.blocks[0].z_lag_bias.weight.abs().max().item()) > 0.0
     assert float(pol.mu_gate[-1].weight.abs().max().item()) > 0.0
+
+
+def test_v33_pairformer_axial_2hop_mech_jacobian_and_pair_drop(tmp_path):
+    torch.manual_seed(71)
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    lags = (1, 2, 4, 8)
+    net = DenseAPCNetV3(d=64, n_layers=2, n_heads=4, d_pair=16, window=24, lags=lags, pair_lags=lags).to(dev)
+    # Populate non-zero weights on Pairformer axial mixers & 2-hop MV<->MV / CV<->CV projections
+    with torch.no_grad():
+        for name, p in net.named_parameters():
+            if any(t in name for t in ("pair_axial", "z_mv_", "z_cv_")):
+                p.normal_(0.0, 0.12)
+    net.eval()
+    assert _contains_forbidden_ref(DenseAPCControllerV3(net, device=dev, amp=False)) is None
+
+    B, T, ncv, nmv = 2, 24, 8, 4
+    cv_f = torch.randn(B, T, ncv, 20, device=dev)
+    mv_f = torch.randn(B, T, nmv, 8, device=dev)
+    pair = (torch.rand(B, T, ncv, nmv, device=dev) > 0.65).float()
+    cm = torch.ones(B, T, ncv, device=dev)
+    mm = torch.ones(B, T, nmv, device=dev)
+    cm[:, :, -1] = 0.0
+    mm[:, :, -1] = 0.0
+    with torch.no_grad():
+        mu_seq, _, _, _, zp_seq, _, _, _ = net.forward_seq(cv_f, mv_f, pair, cm, mm)
+        st = None
+        mus, zps = [], []
+        for t in range(T):
+            mu_t, _, _, _, zp_t, st = net.forward_step(cv_f[:, t], mv_f[:, t], pair[:, t], cm[:, t], mm[:, t], st)
+            mus.append(mu_t)
+            zps.append(zp_t)
+        mu_step = torch.stack(mus, dim=1)
+        zp_step = torch.stack(zps, dim=1)
+        assert float((mu_seq - mu_step).abs().max().item()) < 1e-4
+        assert float((zp_seq - zp_step).abs().max().item()) < 1e-4
+
+    # Verify exact zero-init warm-start identity from a v3.1/v3.2 checkpoint (missing pair_axial / z_mv_ / z_cv_)
+    base_net = DenseAPCNetV3(d=64, n_layers=2, n_heads=4, d_pair=16, window=24, lags=lags, pair_lags=lags).to(dev)
+    with torch.no_grad():
+        base_net.mu_coarse[-1].weight.normal_(0.0, 0.05)
+    base_net.eval()
+    sd_old = {
+        k: v.clone()
+        for k, v in base_net.state_dict().items()
+        if not any(t in k for t in ("pair_axial", "z_mv_", "z_cv_", "z_lag_bias", "mu_gate"))
+    }
+    ckpt_p = tmp_path / "v31_compat.pt"
+    torch.save({"arch": "dense_apc_v3", "policy_cfg": base_net.config(), "policy": sd_old, "meta": {}}, ckpt_p)
+    loaded_net, _ = load_dense_v3_policy(str(ckpt_p), device=dev)
+    with torch.no_grad():
+        mu0 = base_net.forward_seq(cv_f, mv_f, pair, cm, mm)[0]
+        mu1 = loaded_net.forward_seq(cv_f, mv_f, pair, cm, mm)[0]
+        assert float((mu0 - mu1).abs().max().item()) < 1e-5
+
+    # Verify exact sign parity between FastCausalOracle.current_keff_public and priv["k_eff_raw"] on linear plants
+    lin_fac = NoDiffEnvFactory(
+        mixture="stage13_h5",
+        size_weights=[(12, 5, 1.0)],
+        batch_by_size={(12, 5): 4},
+        mech_prob=0.0,
+        unpaired_prob=0.0,
+        faults_prob=0.0,
+        teacher_mode=None,
+        precompute_baselines=False,
+        base_seed=20_000_091,
+    )
+    lin_ready = lin_fac.build_one(force_mech=False)
+    lb = lin_ready.batch.to(dev)
+    lst = hflash.reset(lb)
+    obs0 = hflash.observe(lb, lst, 0, units="normalized", unpaired=False)
+    _, _, _, _, mm0, sgn0 = encode_public_obs(obs0, None, device=dev, dtype=torch.float32)
+    priv0 = extract_privileged_snapshot(lb, lst, lst.yt, 0, told_mask=torch.ones(4, dtype=torch.bool, device=dev), s_sign=sgn0, device=dev)
+    orc = FastCausalOracle(horizon=60, replan_every=2, relinearize_every=16)
+    orc.reset(lb)
+    orc.ensure_linearized(lb, lst, 0)
+    k_sr = orc.current_keff_public(lb, sgn0, mm0).to(dev)
+    strong = (priv0["k_eff_raw"].abs() > 0.3) & (k_sr.abs() > 0.3)
+    assert bool(strong.any())
+    assert float(((priv0["k_eff_raw"][strong] * k_sr[strong]) > 0).float().mean().item()) > 0.95
+
+    # Verify mechanistic Jacobian supervision (both policy & PRBS!), partial pairing-dropout, and step-1 grads!
+    mech_fac = NoDiffEnvFactory(
+        mixture="stage13_h5",
+        size_weights=[(12, 5, 1.0)],
+        batch_by_size={(12, 5): 2},
+        mech_prob=1.0,
+        mech_batch=2,
+        mech_fams_per_batch=1,
+        unpaired_prob=0.0,
+        teacher_mode=None,
+        precompute_baselines=False,
+        base_seed=20_000_095,
+    )
+    m_ready = mech_fac.build_one(force_mech=True)
+    pol = DenseAPCNetV3(d=64, n_layers=2, n_heads=4, d_pair=16, window=48, lags=lags, pair_lags=lags).to(dev)
+    with torch.no_grad():
+        pol.mu_coarse[-1].weight.normal_(std=0.05)
+    pol_ema = copy.deepcopy(pol).to(dev)
+    aux = AuxWorldHeadsV3(d=64, d_pair_in=16, d_pair=32).to(dev)
+    opt = build_muon_adamw(pol, aux, lr=5e-4)
+
+    ep_m = collect_base_and_tree(
+        m_ready,
+        pol,
+        steps=48,
+        device=dev,
+        amp=False,
+        mode="policy",
+        pair_drop_prob=1.0,
+        replan_every=2,
+        relinearize_every=16,
+        do_tree=True,
+        n_forks=1,
+        fork_batch=2,
+        fork_k=6,
+        fork_horizon=20,
+        rng=torch.Generator().manual_seed(23),
+    )
+    assert bool(ep_m["has_keff"].all()) and float(ep_m["keff"].abs().max().item()) > 0.1
+    assert "log_stiff" in ep_m and ep_m["log_stiff"].shape == (2, 48, m_ready.batch.ncv)
+    # Check PRBS mechanistic episode ALSO collects non-zero exact Jacobians!
+    ep_prbs = collect_base_and_tree(
+        m_ready,
+        pol,
+        steps=24,
+        device=dev,
+        amp=False,
+        mode="prbs",
+        pair_drop_prob=0.5,
+        relinearize_every=12,
+        do_tree=False,
+        rng=torch.Generator().manual_seed(29),
+    )
+    assert bool(ep_prbs["has_keff"].all()) and float(ep_prbs["keff"].abs().max().item()) > 0.1
+
+    # Verify partial pairing dropout reduced published link count on told episodes
+    raw_links = float(hflash.observe(m_ready.batch, hflash.reset(m_ready.batch), 0, units="normalized", unpaired=False)["pairing"].sum().item())
+    kept_links = float(ep_m["pair"][:, 0].float().sum().item())
+    assert kept_links < raw_links
+
+    st_b = train_base_step(
+        pol,
+        pol_ema,
+        aux,
+        opt,
+        ep_m,
+        chunk_len=24,
+        micro_batch=2,
+        oracle_coef=0.5,
+        world_coef=0.4,
+        tr_coef=0.2,
+        blind_dag_start=16,
+        blind_dag_mult=0.5,
+        tail_weight_max=3.5,
+        amp=False,
+        device=dev,
+    )
+    assert torch.isfinite(torch.tensor(st_b["l_world"]))
+    assert torch.isfinite(torch.tensor(st_b["logk_mae"]))
+    # Verify non-zero step-1 gradient updates into zero-init Pairformer axial mixers & 2-hop MV/CV bias!
+    assert float(pol.pair_axial0.mlp_out.weight.abs().max().item()) > 0.0
+    assert float(pol.pair_axial1.mlp_out.weight.abs().max().item()) > 0.0
+    assert float(pol.blocks[0].z_mv_k.weight.abs().max().item()) > 0.0
+    assert float(pol.blocks[0].z_cv_k.weight.abs().max().item()) > 0.0
+
 
 
 

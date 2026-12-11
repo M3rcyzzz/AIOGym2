@@ -134,6 +134,9 @@ def build_muon_adamw(
         "pv_att_",
         "z_lag_bias",
         "mu_gate",
+        "pair_axial",
+        "z_mv_",
+        "z_cv_",
     )
     non_muon_prefixes = ("cv_enc", "mv_enc", "type_emb", "gru", "mu_coarse", "mu_fine", "mu_gate", "log_std_head")
 
@@ -455,6 +458,45 @@ class FastCausalOracle:
         a_plan_can = torch.stack(plan_list, dim=-1)  # (B, nmv, 4)
         return a_can_0, a_plan_can
 
+    @torch.no_grad()
+    def ensure_linearized(self, batch: ProcessBatch, state: SimState, k: int) -> None:
+        """Refresh `self._sr` local linearization without running the QP solver (e.g. for mech PRBS Jacobian ID)."""
+        if self._ex is None:
+            self.reset(batch)
+        if self._sr is None or (k - self._last_relin_k) >= self.relinearize_every:
+            fz = batch.freeze_at(k)
+            eff_h = effective_horizon(fz, self.horizon, seg=0, margin=40, max_horizon=200)
+            self._sr = step_responses(fz, seg=0, k=0, horizon=eff_h, state=state, apply_public_perm=False)
+            self._last_relin_k = int(k)
+
+    @torch.no_grad()
+    def current_keff_public(
+        self,
+        batch: ProcessBatch,
+        s_sign_pub: torch.Tensor,
+        mv_mask_pub: torch.Tensor,
+    ) -> Optional[torch.Tensor]:
+        """Exact local MIMO Jacobian `(B, ncv, nmv)` in `(y / bandf) per (du / slew)` canonical public frame."""
+        if self._sr is None:
+            return None
+        sr = self._sr
+        g = sr.gain_pub.float() * sr.zone_weight_ratio_pub.float()[:, :, None]
+        if batch.row_perm is not None:
+            rp = batch.row_perm.to(device=g.device, dtype=torch.long)
+            if rp.ndim == 1:
+                g = g.index_select(1, rp)
+            else:
+                g = torch.gather(g, 1, rp[:, :, None].expand(-1, -1, g.shape[2]))
+        if batch.mv_perm is not None:
+            mp = batch.mv_perm.to(device=g.device, dtype=torch.long)
+            if mp.ndim == 1:
+                g = g.index_select(2, mp)
+            else:
+                g = torch.gather(g, 2, mp[:, None, :].expand(-1, g.shape[1], -1))
+        s_dev = s_sign_pub.to(device=g.device, dtype=torch.float32)
+        mm_dev = mv_mask_pub.to(device=g.device, dtype=torch.float32)
+        return (g * s_dev[:, None, :] * mm_dev[:, None, :]).nan_to_num(0.0, 0.0, 0.0).clamp(-150.0, 150.0)
+
 
 # ==============================================================================
 # 2. High-Throughput Base Rollout + Parallel Cloned-Tree Long-Horizon RL
@@ -485,6 +527,7 @@ def collect_base_and_tree(
     blind_probe_steps: int = 48,
     blind_probe_std: float = 0.22,
     base_noise_scale: float = 0.30,
+    pair_drop_prob: float = 0.0,
     replan_every: int = 4,
     relinearize_every: int = 32,
     calm_sync_every: int = 0,
@@ -511,6 +554,21 @@ def collect_base_and_tree(
     told_sim = ~unp_sim
     keep_pair = told_sim.to(dtype=batch.dtype)
     told_dev = told_sim.to(device=device)
+    is_mech_b = (batch.c["mech"] > 0) if "mech" in batch.c else torch.zeros(B, dtype=torch.bool, device=sim_dev)
+    is_mech_dev = is_mech_b.to(device=device)
+
+    # Partial pairing-dropout augmentation on a fraction of told episodes (keeps gain_sign intact,
+    # drops 30-70% of published pairing links consistently across base + cloned-tree rollouts!)
+    ep_pair_keep = torch.ones(B, ncv, nmv, device=sim_dev, dtype=batch.dtype)
+    has_pair_drop = False
+    if pair_drop_prob > 0.0 and bool(told_sim.any()):
+        u_drop = torch.rand(B, generator=rng).to(sim_dev) < float(pair_drop_prob)
+        drop_u = told_sim & u_drop
+        if bool(drop_u.any()):
+            rates = 0.30 + 0.40 * torch.rand(B, 1, 1, generator=rng).to(sim_dev)
+            edge_keep = (torch.rand(B, ncv, nmv, generator=rng).to(sim_dev) >= rates).to(dtype=batch.dtype)
+            ep_pair_keep = torch.where(drop_u[:, None, None], edge_keep, ep_pair_keep)
+            has_pair_drop = True
 
     if ready.hold_loss is not None:
         hold_scale = ready.hold_loss.to(device=sim_dev, dtype=torch.float32).clamp(0.5, 200.0)
@@ -524,7 +582,7 @@ def collect_base_and_tree(
         calm_sync_every=calm_sync_every,
     )
     use_oracle = mode != "prbs"
-    if use_oracle:
+    if use_oracle or bool(is_mech_b.any()):
         oracle.reset(batch)
 
     st = hflash.reset(batch)
@@ -545,6 +603,7 @@ def collect_base_and_tree(
     integ_seq = torch.zeros(B, steps, ncv, dtype=torch.float16)
     err_true_seq = torch.zeros(B, steps, ncv, dtype=torch.float16)
     zon_viol_seq = torch.zeros(B, steps, ncv, dtype=torch.float16)
+    log_stiff_seq = torch.zeros(B, steps, ncv, dtype=torch.float16)
     dy_true_seq = torch.zeros(B, steps, ncv, dtype=torch.float16)
     yt_bandf_seq = torch.zeros(B, steps, ncv, dtype=torch.float32)
     dd_norm_seq = torch.zeros(B, steps, ncv, nmv, dtype=torch.float16)
@@ -619,9 +678,9 @@ def collect_base_and_tree(
             )
 
         obs_raw = hflash.observe(batch, st, k, units="normalized", unpaired=False)
-        if bool(unp_sim.any()):
+        if bool(unp_sim.any()) or has_pair_drop:
             obs = dict(obs_raw)
-            obs["pairing"] = obs_raw["pairing"] * keep_pair[:, None, None]
+            obs["pairing"] = obs_raw["pairing"] * keep_pair[:, None, None] * ep_pair_keep
             obs["gain_sign"] = obs_raw["gain_sign"] * keep_pair[:, None]
         else:
             obs = obs_raw
@@ -640,6 +699,8 @@ def collect_base_and_tree(
             oracle_can_seq[:, k] = a_o_can.cpu()
             oracle_plan_seq[:, k] = a_o_plan.half().cpu()
             a_o_can = a_o_can.to(device=device)
+        elif bool(is_mech_b.any()):
+            oracle.ensure_linearized(batch, st, k)
 
         if mode == "prbs":
             if k % max(4, nb) == 0:
@@ -679,10 +740,16 @@ def collect_base_and_tree(
         cm_seq[:, k] = cm.half().cpu()
         mm_seq[:, k] = mm.half().cpu()
 
-        keff_seq[:, k] = priv["k_eff_raw"].half().cpu()
+        keff_cur = priv["k_eff_raw"]
+        if bool(is_mech_b.any()):
+            k_mech = oracle.current_keff_public(batch, s_sign, mm)
+            if k_mech is not None:
+                keff_cur = torch.where(is_mech_dev[:, None, None], k_mech.to(device=device), keff_cur)
+        keff_seq[:, k] = keff_cur.half().cpu()
         integ_seq[:, k] = priv["integ"].half().cpu()
         err_true_seq[:, k] = priv["err_true"].half().cpu()
         zon_viol_seq[:, k] = (priv["p_cv"][..., 2] + priv["p_cv"][..., 3]).half().cpu()
+        log_stiff_seq[:, k] = priv["p_cv"][..., 13].half().cpu()
         dy_true_seq[:, k] = priv["dy_true"].half().cpu()
         yt_bandf_seq[:, k] = priv["yt_bandf"].cpu()
         dd_norm_seq[:, k] = priv["dd_norm"].half().cpu()
@@ -739,6 +806,7 @@ def collect_base_and_tree(
         sub_unp_sim = unp_sim[rep_idx.to(sim_dev)]
         sub_told_sim = ~sub_unp_sim
         sub_keep_pair = sub_told_sim.to(dtype=sub_batch.dtype)
+        sub_ep_pair_keep = ep_pair_keep[rep_idx.to(sim_dev)]
         sub_told_dev = sub_told_sim.to(device=device)
 
         # Policy runs on branches 0..K-2 (K_pol = K - 1); Branch K-1 is pure Causal Oracle continuation!
@@ -789,9 +857,9 @@ def collect_base_and_tree(
         for t in range(H_f):
             kt = k0 + t
             obs_all_raw = hflash.observe(sub_batch, sub_st, kt, units="normalized", unpaired=False)
-            if bool(sub_unp_sim.any()):
+            if bool(sub_unp_sim.any()) or has_pair_drop:
                 obs_all = dict(obs_all_raw)
-                obs_all["pairing"] = obs_all_raw["pairing"] * sub_keep_pair[:, None, None]
+                obs_all["pairing"] = obs_all_raw["pairing"] * sub_keep_pair[:, None, None] * sub_ep_pair_keep
                 obs_all["gain_sign"] = obs_all_raw["gain_sign"] * sub_keep_pair[:, None]
             else:
                 obs_all = obs_all_raw
@@ -931,10 +999,15 @@ def collect_base_and_tree(
             g_sd = G_ppo.std(dim=1, keepdim=True).clamp_min(1e-2)
             adv_full[:, 1:n_ppo_br, :] = (-(G_ppo - g_mu) / g_sd).clamp(-3.0, 3.0)[:, 1:n_ppo_br, :]
 
-        # Best-of-K realizable winning branch among 0..K_pol-1 (det, stochastic, damped self-policy, or verified hybrid)
+        # Best-of-K realizable winning branch among 0..K_pol-1 (det, stochastic, gated damped self-policy, or verified hybrid)
         J_pol = J_mean[:, :K_pol].clone()  # (Bf, K_pol)
         # Never allow hybrid oracle branch into AWR when FastCausalOracle failed/tripped on this unit!
         J_pol[:, K_pol - 1] = torch.where(orc_ok, J_pol[:, K_pol - 1], torch.full_like(J_pol[:, K_pol - 1], 1e9))
+        # Gate damped self-policy branch (K_pol - 2) strictly to tripping or failing units (J_det > 0.70 * hold)
+        # so it rescues runaway/oscillating plants without over-damping healthy high-scoring units!
+        if has_damp_br:
+            fragile_det = (trip_det > 0.5) | (J_det > 0.70 * hs_f)
+            J_pol[:, K_pol - 2] = torch.where(fragile_det, J_pol[:, K_pol - 2], torch.full_like(J_pol[:, K_pol - 2], 1e9))
         best_g = J_pol.argmin(dim=1)  # (Bf,)
         ar_bf = torch.arange(Bf)
         J_best = J_pol[ar_bf, best_g]
@@ -974,7 +1047,7 @@ def collect_base_and_tree(
             torch.cuda.empty_cache()
 
     dt_tree = time.time() - t_tree0
-    is_mech_b = (batch.c["mech"] > 0) if "mech" in batch.c else torch.zeros(B, dtype=torch.bool, device=sim_dev)
+    has_keff_b = torch.ones(B, dtype=torch.float32) if oracle._sr is not None else (~is_mech_b).float().cpu()
     return {
         "B": B,
         "T": steps,
@@ -984,6 +1057,7 @@ def collect_base_and_tree(
         "is_mech": is_mech,
         "told_mask": told_sim.cpu(),
         "has_linear": (~is_mech_b).float().cpu(),
+        "has_keff": has_keff_b,
         "has_oracle": torch.full((B,), bool(use_oracle), dtype=torch.bool),
         "oracle_gate": oracle_gate,
         "oracle_verified": oracle_verified,
@@ -998,6 +1072,7 @@ def collect_base_and_tree(
         "integ": integ_seq,
         "err_true": err_true_seq,
         "zon_viol": zon_viol_seq,
+        "log_stiff": log_stiff_seq,
         "dy_true": dy_true_seq,
         "yt_bandf": yt_bandf_seq,
         "dd_norm": dd_norm_seq,
@@ -1041,6 +1116,7 @@ def _compute_world_and_plan_loss(
     dd_n = ep["dd_norm"][b_sl, t0:t1].to(device=device, dtype=torch.float32)
     pair_pub = ep["pair"][b_sl, t0:t1].to(device=device, dtype=torch.float32)
     has_lin = ep["has_linear"][b_sl].to(device=device, dtype=torch.float32)[:, None, None, None]
+    has_keff = ep.get("has_keff", ep["has_linear"])[b_sl].to(device=device, dtype=torch.float32)[:, None, None, None]
     told = ep["told_mask"][b_sl].to(device=device, dtype=torch.bool)
 
     integ = ep["integ"][b_sl, t0:t1].to(device=device, dtype=torch.float32)
@@ -1068,18 +1144,28 @@ def _compute_world_and_plan_loss(
     l_infl = (F.smooth_l1_loss(cv_pred[..., 7], infl_t, reduction="none") * lin_cv).sum() / lin_cv_sum
     l_dist = (F.smooth_l1_loss(cv_pred[..., 8], dist_t, reduction="none") * lin_cv).sum() / lin_cv_sum
 
-    pm = cm[:, :, :, None] * mm[:, :, None, :] * has_lin
+    pm_k = cm[:, :, :, None] * mm[:, :, None, :] * has_keff
+    pm_lin = cm[:, :, :, None] * mm[:, :, None, :] * has_lin
     zon_v = (
         ep["zon_viol"][b_sl, t0:t1].to(device=device, dtype=torch.float32).clamp(0.0, 3.0)
         if "zon_viol" in ep
         else torch.zeros_like(cm)
     )
-    unpub_w = torch.where(
-        (pair_pub < 0.5) | (~told[:, None, None, None]),
-        3.5 + 2.5 * zon_v[..., None],
-        1.0 + 1.5 * zon_v[..., None],
+    log_stiff = (
+        ep["log_stiff"][b_sl, t0:t1].to(device=device, dtype=torch.float32).clamp(0.0, 5.5)
+        if "log_stiff" in ep
+        else torch.zeros_like(cm)
     )
-    pm_id = pm * (t_idx >= 12).float()[None, :, None, None]
+    stiff_boost = 1.0 + 0.5 * log_stiff[..., None]
+    is_unpub = (pair_pub < 0.5) | (~told[:, None, None, None])
+    unpub_w = torch.where(
+        is_unpub,
+        (5.0 + 2.5 * zon_v[..., None]) * stiff_boost,
+        (1.0 + 1.5 * zon_v[..., None]) * (1.0 + 0.25 * log_stiff[..., None]),
+    )
+    t_ge_12 = (t_idx >= 12).float()[None, :, None, None]
+    pm_id = pm_k * t_ge_12
+    pm_lin_id = pm_lin * t_ge_12
     active_k = (keff.abs() > 0.05).float()
     sgn_tgt = torch.where(active_k > 0.5, torch.sign(keff), torch.zeros_like(keff))
     logk_tgt = torch.log(keff.abs() + 1e-2)
@@ -1087,10 +1173,12 @@ def _compute_world_and_plan_loss(
 
     w_sgn = pm_id * unpub_w * (0.3 + 2.0 * active_k)
     l_sgn = (F.smooth_l1_loss(sgn_pred, sgn_tgt, reduction="none") * w_sgn).sum() / w_sgn.sum().clamp_min(1.0)
-    w_k = pm_id * active_k
+    w_k = pm_id * active_k * torch.where(is_unpub, 2.5 * stiff_boost, torch.ones_like(stiff_boost))
     l_logk = (F.smooth_l1_loss(pair_pred[..., 1], logk_tgt, reduction="none") * w_k).sum() / w_k.sum().clamp_min(1.0)
-    l_dead = (F.smooth_l1_loss(torch.sigmoid(pair_pred[..., 2]), dd_n, reduction="none") * w_k).sum() / w_k.sum().clamp_min(1.0)
-    l_coup = (F.binary_cross_entropy_with_logits(pair_pred[..., 3], active_k, reduction="none") * pm_id).sum() / pm_id.sum().clamp_min(1.0)
+    w_dead = pm_lin_id * active_k
+    l_dead = (F.smooth_l1_loss(torch.sigmoid(pair_pred[..., 2]), dd_n, reduction="none") * w_dead).sum() / w_dead.sum().clamp_min(1.0)
+    w_coup = pm_id * torch.where(is_unpub, 2.0 * stiff_boost, torch.ones_like(stiff_boost))
+    l_coup = (F.binary_cross_entropy_with_logits(pair_pred[..., 3], active_k, reduction="none") * w_coup).sum() / w_coup.sum().clamp_min(1.0)
 
     # Multi-step receding-horizon Oracle action plan supervision (strictly told + post-ID blind)
     l_plan = torch.zeros((), device=device)
@@ -1674,6 +1762,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--mech-batch", type=int, default=8)
     ap.add_argument("--mech-drift-prob", type=float, default=0.60)
     ap.add_argument("--unpaired", type=float, default=0.25)
+    ap.add_argument("--pair-drop-prob", type=float, default=0.30)
     ap.add_argument("--faults", type=float, default=0.35)
     ap.add_argument("--stock-p", type=float, default=0.45)
     ap.add_argument("--iz-p", type=float, default=0.55)
@@ -1776,11 +1865,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         ema_src = ck.get("policy_ema", ck["policy"])
         miss_p, unexp_p = policy.load_state_dict(pol_src, strict=False)
         miss_e, unexp_e = policy_ema.load_state_dict(ema_src, strict=False)
-        allowed_new = ("att_c2m", "att_m2c", "pv_att_", "z_lag_bias", "mu_gate")
+        allowed_new = ("att_c2m", "att_m2c", "pv_att_", "z_lag_bias", "mu_gate", "pair_axial", "z_mv_", "z_cv_")
         if unexp_p or unexp_e or any(not any(t in k for t in allowed_new) for k in miss_p + miss_e):
             raise RuntimeError(f"Incompatible resume ckpt: missing={miss_p} unexpected={unexp_p}")
         if miss_p:
-            print(f"[DenseAPC v3] Warm-started {len(miss_p)} zero-init v3.1 edge-attention weights.", flush=True)
+            print(f"[DenseAPC v3] Warm-started {len(miss_p)} zero-init v3.x architectural weights.", flush=True)
         if "aux" in ck:
             aux.load_state_dict(ck["aux"])
         if "opt" in ck and not miss_p and not args.resume_from_ema:
@@ -1895,6 +1984,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 blind_probe_steps=args.blind_dag_start,
                 blind_probe_std=args.blind_probe_std,
                 base_noise_scale=args.base_noise_scale,
+                pair_drop_prob=args.pair_drop_prob,
                 replan_every=args.replan_every,
                 relinearize_every=args.relinearize_every,
                 calm_sync_every=args.calm_sync_every,
