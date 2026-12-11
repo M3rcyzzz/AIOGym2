@@ -132,8 +132,10 @@ def build_muon_adamw(
         "att_c2m",
         "att_m2c",
         "pv_att_",
+        "z_lag_bias",
+        "mu_gate",
     )
-    non_muon_prefixes = ("cv_enc", "mv_enc", "type_emb", "gru", "mu_coarse", "mu_fine", "log_std_head")
+    non_muon_prefixes = ("cv_enc", "mv_enc", "type_emb", "gru", "mu_coarse", "mu_fine", "mu_gate", "log_std_head")
 
     for name, p in policy.named_parameters():
         if not p.requires_grad:
@@ -220,15 +222,15 @@ class FastCausalOracle:
         self,
         *,
         horizon: int = 60,
-        replan_every: int = 4,
-        relinearize_every: int = 32,
+        replan_every: int = 2,
+        relinearize_every: int = 16,
         calm_sync_every: int = 0,
-        move_suppression: float = 1.1,
-        mech_move_suppression: float = 1.8,
+        move_suppression: float = 1.6,
+        mech_move_suppression: float = 2.2,
         zone_backoff: float = 0.20,
-        obs_gain: float = 0.35,
-        integ_l1: float = 0.20,
-        integ_l2: float = 0.005,
+        obs_gain: float = 0.55,
+        integ_l1: float = 0.40,
+        integ_l2: float = 0.015,
     ) -> None:
         self.horizon = int(horizon)
         self.replan_every = max(1, int(replan_every))
@@ -558,11 +560,20 @@ def collect_base_and_tree(
     eff_h = min(fork_horizon, 96) if is_mech else fork_horizon
     eff_fb = min(B, max(2, fork_batch // 2) if is_mech else fork_batch)
 
-    # Fork checkpoints: k0=0 (cold-start + blind probing) and mid/late-episode crisis window (catches k=420..720 zone drift!)
+    # Fork checkpoints: k0=0 (cold-start + blind probing), mid-episode, and late-episode crisis window (k=360..720!)
     fork_steps: set[int] = set()
     if do_tree and mode == "policy" and steps >= 64 and n_forks > 0:
         fork_steps.add(0)
-        if n_forks >= 2 and steps >= 180:
+        if n_forks >= 3 and steps >= 360:
+            mid_lo = max(64, steps // 5)
+            mid_hi = max(mid_lo + 1, steps // 2 - 24)
+            k0_mid = int(torch.randint(mid_lo, mid_hi, (1,), generator=rng).item()) if rng is not None else (steps // 3)
+            late_lo = steps // 2
+            late_hi = max(late_lo + 1, steps - eff_h + 1)
+            k0_late = int(torch.randint(late_lo, late_hi, (1,), generator=rng).item()) if rng is not None else ((2 * steps) // 3)
+            fork_steps.add(k0_mid)
+            fork_steps.add(k0_late)
+        elif n_forks >= 2 and steps >= 180:
             lo_k = steps // 3
             hi_k = max(lo_k + 1, steps - eff_h + 1)
             k0_2 = int(torch.randint(lo_k, hi_k, (1,), generator=rng).item()) if rng is not None else (steps // 2)
@@ -689,6 +700,7 @@ def collect_base_and_tree(
     mean_loss = raw_loss_sum / float(steps)
     score_est = (100.0 * (hold_scale - mean_loss) / hold_scale.clamp_min(1.0)).clamp(-100.0, 110.0)
     oracle_gate = torch.ones(B, dtype=torch.float32)
+    oracle_verified = torch.zeros(B, dtype=torch.bool)
 
     # ------------------------------------------------------------------
     # Parallel Cloned-Tree Long-Horizon RL Rollouts (`H_fork = 160` > dead_max=128!)
@@ -800,17 +812,26 @@ def collect_base_and_tree(
                 fresh = torch.randn(Bf * K_pol, nmv, device=device)
                 eps_br = torch.where(refresh[:, None], fresh, eps_br)
 
-            # Branch 0: deterministic; Branches 1..K_pol-2: stochastic; Branch K_pol-1: hybrid lookahead
+            # Branch 0: deterministic; Branches 1..n_ppo_br-1: stochastic;
+            # Optional Branch K_pol-2 (when K_pol >= 5): 100% realizable damped self-policy (0.35 * a_det)
+            # that immediately wins on oscillating / high-Keff / safety-tripping units with zero oracle!
+            # Branch K_pol-1: hybrid oracle lookahead (first 32 steps on told units).
+            has_damp_br = K_pol >= 5
             is_det = br_ids_pol == 0
+            is_damp = (br_ids_pol == (K_pol - 2)) if has_damp_br else torch.zeros_like(is_det)
             is_hyb = br_ids_pol == (K_pol - 1)
             blind_probe_m = (~sub_told_dev[pol_idx_dev]) & (kt < blind_probe_steps)
             std_eff = torch.where(
-                is_det[:, None],
+                (is_det | is_damp)[:, None],
                 torch.zeros_like(std_pf),
                 torch.where(blind_probe_m[:, None], (std_pf * 1.8).clamp(0.14, 0.45), std_pf),
             )
             a_raw_p = (mu_pf + std_eff * eps_br).clamp(-4.0, 4.0)
             a_can_p = torch.tanh(a_raw_p) * mm_p
+            if has_damp_br and bool(is_damp.any()):
+                a_damp_can = (0.35 * torch.tanh(mu_pf)).clamp(-0.995, 0.995) * mm_p
+                a_can_p = torch.where(is_damp[:, None], a_damp_can, a_can_p)
+                a_raw_p = torch.where(is_damp[:, None], torch.atanh(a_damp_can.clamp(-0.995, 0.995)), a_raw_p)
 
             # Query FastCausalOracle on hybrid (first 32 steps) + pure Oracle branch (all H_f steps)
             st_orc = slice_sim_state(sub_st, orc_idx_sim)
@@ -871,24 +892,33 @@ def collect_base_and_tree(
         J_mean = L_bk.mean(dim=-1)  # (Bf, K)
         J_det = J_mean[:, 0]
         J_orc = J_mean[:, K - 1]
-        trip_det = br_dead.reshape(Bf, K)[:, 0].float().cpu()
-        hs_f = hold_scale[idx_b.to(sim_dev)].cpu().clamp_min(1.0)
-        gap_ratio = F.relu(J_det - J_orc) / hs_f
-        gap_w = (1.0 + 2.0 * gap_ratio + 1.5 * trip_det).clamp(1.0, 4.0)  # (Bf,)
+        dead_bk = br_dead.reshape(Bf, K).float().cpu()
+        trip_det = dead_bk[:, 0]
+        trip_orc = dead_bk[:, K - 1]
+        hs_f = hold_scale[idx_b.to(sim_dev)].cpu().clamp_min(0.5)
+        orc_ok = (J_orc < 0.75 * hs_f) & (trip_orc < 0.5)
+        J_ref = torch.where(orc_ok, torch.minimum(J_orc, hs_f), hs_f)
+        bench_denom = (hs_f - J_ref).clamp_min(0.5)
+        bench_drop = F.relu(J_det - J_ref) / bench_denom
+        lose_hold = (J_det > hs_f).float()
+        gap_w = (1.0 + 1.5 * bench_drop + 1.5 * lose_hold + 2.0 * trip_det).clamp(1.0, 5.0)  # (Bf,)
         oracle_gap_vals.append(float((J_det - J_orc).mean().item()))
 
-        # Update base episode oracle_gate:
-        #   - If FastCausalOracle itself loses to Hold on an outlier unit, zero out BC (pure RL!).
-        #   - If student already matches/beats Causal Oracle cleanly, relax BC to 0.05!
+        # Update base episode oracle_gate & oracle_verified:
+        #   - If FastCausalOracle loses to Hold (>=0.75*hold) or trips, zero out BC (pure RL + damped self-imitation!).
+        #   - Otherwise mark verified; if student already matches/beats Oracle cleanly, relax BC to 0.05!
         for li, orig_b in enumerate(idx_b.tolist()):
-            if float(J_orc[li]) >= 0.85 * float(hs_f[li]):
+            if not bool(orc_ok[li].item()):
                 oracle_gate[orig_b] = 0.0
-            elif trip_det[li] < 0.5 and float(J_det[li]) <= 1.02 * float(J_orc[li]) + 0.05:
-                oracle_gate[orig_b] = min(float(oracle_gate[orig_b]), 0.05)
+                oracle_verified[orig_b] = False
+            else:
+                oracle_verified[orig_b] = True
+                if trip_det[li] < 0.5 and float(J_det[li]) <= 1.02 * float(J_orc[li]) + 0.05:
+                    oracle_gate[orig_b] = min(float(oracle_gate[orig_b]), 0.05)
 
-        # Group-normalized per-step CRN advantages: zero-mean strictly across stochastic branches 1..n_ppo_br-1
-        # (falls back to including branch 0 only when there is just 1 stochastic branch, e.g. K=4).
-        n_ppo_br = max(2, K_pol - 1)
+        # Group-normalized per-step CRN advantages strictly across on-policy stochastic branches 1..n_ppo_br-1
+        has_damp_br = K_pol >= 5
+        n_ppo_br = (K_pol - 2) if has_damp_br else max(2, K_pol - 1)
         adv_full = torch.zeros(Bf, K_pol, H_f, dtype=torch.float32)
         if n_ppo_br >= 3:
             G_st = G[:, 1:n_ppo_br, :]  # (Bf, n_ppo_br - 1, H_f)
@@ -901,12 +931,18 @@ def collect_base_and_tree(
             g_sd = G_ppo.std(dim=1, keepdim=True).clamp_min(1e-2)
             adv_full[:, 1:n_ppo_br, :] = (-(G_ppo - g_mu) / g_sd).clamp(-3.0, 3.0)[:, 1:n_ppo_br, :]
 
-        # Best-of-K realizable winning branch among 0..K_pol-1 (det, stochastic, or hybrid)
-        J_pol = J_mean[:, :K_pol]  # (Bf, K_pol)
+        # Best-of-K realizable winning branch among 0..K_pol-1 (det, stochastic, damped self-policy, or verified hybrid)
+        J_pol = J_mean[:, :K_pol].clone()  # (Bf, K_pol)
+        # Never allow hybrid oracle branch into AWR when FastCausalOracle failed/tripped on this unit!
+        J_pol[:, K_pol - 1] = torch.where(orc_ok, J_pol[:, K_pol - 1], torch.full_like(J_pol[:, K_pol - 1], 1e9))
         best_g = J_pol.argmin(dim=1)  # (Bf,)
-        J_best = J_pol[torch.arange(Bf), best_g]
+        ar_bf = torch.arange(Bf)
+        J_best = J_pol[ar_bf, best_g]
+        trip_best = dead_bk[ar_bf, best_g]
         won = (best_g > 0) & (J_best < J_det - 1e-3)
-        awr_w = (((J_det - J_best) / (J_det - J_orc).abs().clamp_min(0.5)).clamp(0.15, 1.5) * won.float())  # (Bf,)
+        saved_trip = won & (trip_det > 0.5) & (trip_best < 0.5)
+        awr_raw = ((J_det - J_best) / (J_det - J_ref).abs().clamp_min(0.5)).clamp(0.20, 2.0) * won.float()
+        awr_w = torch.where(saved_trip, torch.full_like(awr_raw, 2.0), awr_raw)  # (Bf,)
         win_rate_vals.append(float(won.float().mean().item()))
 
         # Save compact tree record for parallel sequence PPO + AWR update
@@ -950,6 +986,7 @@ def collect_base_and_tree(
         "has_linear": (~is_mech_b).float().cpu(),
         "has_oracle": torch.full((B,), bool(use_oracle), dtype=torch.bool),
         "oracle_gate": oracle_gate,
+        "oracle_verified": oracle_verified,
         "cv_obs": cv_obs_seq,
         "mv_obs": mv_obs_seq,
         "pair": pair_seq,
@@ -1245,7 +1282,13 @@ def train_base_step(
             )
             shock_w = (1.0 + 0.35 * err_mag + 1.25 * zon_mag).clamp(1.0, 5.0)
             o_can = ep["oracle_can"][b_sl, t0:t1].to(device=device, dtype=torch.float32)
-            w_o = ho * og * elig * shock_w * tail_w[:, None, None] * mm
+            ov = ep.get("oracle_verified")
+            if ov is not None:
+                ov_b = ov[b_sl].to(device=device, dtype=torch.bool)
+                tail_orc = torch.where(ov_b, tail_w, tail_w.clamp_max(1.0))
+            else:
+                tail_orc = tail_w.clamp_max(1.5)
+            w_o = ho * og * elig * shock_w * tail_orc[:, None, None] * mm
             if float(w_o.sum().item()) > 0.0:
                 l_orc = (F.smooth_l1_loss(a_det, o_can, beta=0.08, reduction="none") * w_o).sum() / w_o.sum().clamp_min(1.0)
 
@@ -1733,7 +1776,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         ema_src = ck.get("policy_ema", ck["policy"])
         miss_p, unexp_p = policy.load_state_dict(pol_src, strict=False)
         miss_e, unexp_e = policy_ema.load_state_dict(ema_src, strict=False)
-        allowed_new = ("att_c2m", "att_m2c", "pv_att_")
+        allowed_new = ("att_c2m", "att_m2c", "pv_att_", "z_lag_bias", "mu_gate")
         if unexp_p or unexp_e or any(not any(t in k for t in allowed_new) for k in miss_p + miss_e):
             raise RuntimeError(f"Incompatible resume ckpt: missing={miss_p} unexpected={unexp_p}")
         if miss_p:

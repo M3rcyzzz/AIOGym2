@@ -680,4 +680,118 @@ def test_v31_sim_device_cpu_and_sync_layers():
     assert torch.isfinite(torch.tensor(st_b["l_orc"])) and torch.isfinite(torch.tensor(st_r["l_ppo"]))
 
 
+def test_v32_zlag_bias_mu_gate_and_damped_tree_rl():
+    torch.manual_seed(53)
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    lags = (1, 2, 4, 8)
+    net = DenseAPCNetV3(d=64, n_layers=2, n_heads=4, d_pair=16, window=24, lags=lags, pair_lags=lags).to(dev)
+    # Give non-zero weights to z_lag_bias & mu_gate to verify exact forward_seq == forward_step parity!
+    with torch.no_grad():
+        for blk in net.blocks:
+            blk.z_lag_bias.weight.normal_(std=0.05)
+        net.mu_gate[-1].weight.normal_(std=0.05)
+        net.mu_gate[-1].bias.fill_(-0.3)
+    net.eval()
+    assert _contains_forbidden_ref(DenseAPCControllerV3(net, device=dev, amp=False)) is None
+
+    B, T, ncv, nmv = 2, 24, 6, 3
+    cv_f = torch.randn(B, T, ncv, 20, device=dev)
+    mv_f = torch.randn(B, T, nmv, 8, device=dev)
+    pair = torch.zeros(B, T, ncv, nmv, device=dev)
+    pair[:, :, 0, 0] = 1.0
+    cm = torch.ones(B, T, ncv, device=dev)
+    mm = torch.ones(B, T, nmv, device=dev)
+    with torch.no_grad():
+        mu_seq, ls_seq, _, _, _, _, _, _ = net.forward_seq(cv_f, mv_f, pair, cm, mm)
+        st = None
+        mus = []
+        for t in range(T):
+            mu_t, _, _, _, _, st = net.forward_step(cv_f[:, t], mv_f[:, t], pair[:, t], cm[:, t], mm[:, t], st)
+            mus.append(mu_t)
+        mu_step = torch.stack(mus, dim=1)
+        assert float((mu_seq - mu_step).abs().max().item()) < 1e-4
+
+    # Verify v3.1 -> v3.2 zero-init warm-start compatibility (missing z_lag_bias & mu_gate)
+    sd_v31 = {k: v.clone() for k, v in net.state_dict().items() if "z_lag_bias" not in k and "mu_gate" not in k}
+    net_ws = DenseAPCNetV3(d=64, n_layers=2, n_heads=4, d_pair=16, window=24, lags=lags, pair_lags=lags).to(dev)
+    miss, unexp = net_ws.load_state_dict(sd_v31, strict=False)
+    assert not unexp and all(("z_lag_bias" in k or "mu_gate" in k) for k in miss)
+
+    # Verify 3-fork K=8 cloned tree with damped self-policy branch (g=5), oracle_verified gating, and clean grads
+    factory = NoDiffEnvFactory(
+        mixture="stage13_h5",
+        size_weights=[(12, 5, 1.0)],
+        batch_by_size={(12, 5): 4},
+        mech_prob=0.0,
+        unpaired_prob=0.25,
+        faults_prob=0.25,
+        teacher_mode=None,
+        precompute_baselines=False,
+        base_seed=20_000_088,
+    )
+    ready = factory.build_one(force_mech=False)
+    pol = DenseAPCNetV3(d=64, n_layers=2, n_heads=4, d_pair=16, window=48, lags=lags, pair_lags=lags).to(dev)
+    pol_ema = copy.deepcopy(pol).to(dev)
+    aux = AuxWorldHeadsV3(d=64, d_pair_in=16, d_pair=32).to(dev)
+    opt = build_muon_adamw(pol, aux, lr=3e-4)
+
+    ep = collect_base_and_tree(
+        ready,
+        pol,
+        steps=80,
+        device=dev,
+        amp=False,
+        mode="policy",
+        replan_every=2,
+        relinearize_every=16,
+        do_tree=True,
+        n_forks=2,
+        fork_batch=2,
+        fork_k=8,
+        fork_horizon=24,
+        rng=torch.Generator().manual_seed(17),
+    )
+    assert "oracle_verified" in ep and ep["oracle_verified"].shape == (4,)
+    assert len(ep["tree_records"]) == 2
+    assert ep["tree_records"][0]["K_pol"] == 7 and ep["tree_records"][0]["n_ppo_br"] == 5
+
+    st_r = train_tree_rl_step(
+        pol,
+        pol_ema,
+        opt,
+        ep,
+        ep["tree_records"],
+        micro_units=1,
+        ppo_coef=0.55,
+        awr_coef=0.75,
+        kl_coef=0.25,
+        snap_old_lp=True,
+        max_branch_chunk=2,
+        amp=False,
+        device=dev,
+    )
+    st_b = train_base_step(
+        pol,
+        pol_ema,
+        aux,
+        opt,
+        ep,
+        chunk_len=32,
+        micro_batch=2,
+        oracle_coef=0.45,
+        world_coef=0.35,
+        tr_coef=0.20,
+        blind_dag_start=24,
+        blind_dag_mult=0.5,
+        tail_weight_max=4.0,
+        amp=False,
+        device=dev,
+    )
+    assert torch.isfinite(torch.tensor(st_r["l_ppo"])) and torch.isfinite(torch.tensor(st_b["l_orc"]))
+    # Confirm zero-init routing heads actually received parameter updates!
+    assert float(pol.blocks[0].z_lag_bias.weight.abs().max().item()) > 0.0
+    assert float(pol.mu_gate[-1].weight.abs().max().item()) > 0.0
+
+
+
 

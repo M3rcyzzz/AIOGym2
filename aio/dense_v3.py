@@ -574,6 +574,8 @@ class SpatioTemporalBlockV3(nn.Module):
         self.kn_l = RMSNorm(self.dh)
         self.lag_bias = nn.Parameter(torch.zeros(n_heads, len(self.lags)))
         self.lag_pair_bias = nn.Parameter(torch.zeros(n_heads, len(self.lags)))
+        self.z_lag_bias = nn.Linear(d_pair, n_heads * len(self.lags), bias=False)
+        nn.init.zeros_(self.z_lag_bias.weight)
         self.log_n_scale_l = nn.Parameter(torch.full((n_heads,), 0.15))
         self.out_l = nn.Linear(d, d, bias=False)
 
@@ -731,7 +733,11 @@ class SpatioTemporalBlockV3(nn.Module):
         dt_q = ql_bt.dtype
         lb = self.lag_bias.to(dt_q)[None, :, None, :, None]
         pb = pair_sym.to(dt_q).reshape(B * T, 1, N, 1, N) * self.lag_pair_bias.to(dt_q)[None, :, None, :, None]
-        abias = (lb + pb).reshape(B * T, h, N, L * N)
+        abias_5d = lb + pb
+        zlb = self.z_lag_bias(z_pair).to(dt_q).reshape(B * T, ncv, N - ncv, h, L).permute(0, 3, 1, 4, 2)
+        abias_5d[:, :, :ncv, :, ncv:] = abias_5d[:, :, :ncv, :, ncv:] + zlb
+        abias_5d[:, :, ncv:, :, :ncv] = abias_5d[:, :, ncv:, :, :ncv] + zlb.permute(0, 1, 4, 3, 2)
+        abias = abias_5d.reshape(B * T, h, N, L * N)
         has_any = on_g.any(dim=-1, keepdim=True)
         safe_mask = on_g | (~has_any)
         abias = abias.masked_fill(~safe_mask, -1e4)
@@ -813,7 +819,11 @@ class SpatioTemporalBlockV3(nn.Module):
             dt_q = ql.dtype
             lb = self.lag_bias.to(dt_q)[None, :, None, :, None].expand(B, h, N, L, N)
             pb = pair_sym[:, 0, None, :, None, :].to(dt_q) * self.lag_pair_bias.to(dt_q)[None, :, None, :, None]
-            abias = (lb + pb).reshape(B, h, N, L * N).masked_fill(~safe_g, -1e4)
+            abias_5d = lb + pb
+            zlb = self.z_lag_bias(z_pair[:, 0]).to(dt_q).reshape(B, ncv, N - ncv, h, L).permute(0, 3, 1, 4, 2)
+            abias_5d[:, :, :ncv, :, ncv:] = abias_5d[:, :, :ncv, :, ncv:] + zlb
+            abias_5d[:, :, ncv:, :, :ncv] = abias_5d[:, :, ncv:, :, :ncv] + zlb.permute(0, 1, 4, 3, 2)
+            abias = abias_5d.reshape(B, h, N, L * N).masked_fill(~safe_g, -1e4)
             yl = F.scaled_dot_product_attention(ql, kl_g, vl_g, attn_mask=abias)
             yl = yl.transpose(1, 2).reshape(B, 1, N, d)
             yl = yl * has_any.reshape(B, 1, 1, 1).to(yl.dtype)
@@ -889,14 +899,17 @@ class DenseAPCNetV3(nn.Module):
         )
         self.final_norm = RMSNorm(d)
 
-        # Dual-scale precision policy mean + learned state-dependent exploration std
+        # Dual-scale precision policy mean + pure-neural multiplicative amplitude gate + learned exploration std
         self.mu_coarse = nn.Sequential(nn.Linear(d, d // 2), nn.SiLU(), nn.Linear(d // 2, 1))
         self.mu_fine = nn.Sequential(nn.Linear(d, d // 2), nn.SiLU(), nn.Linear(d // 2, 1))
+        self.mu_gate = nn.Sequential(nn.Linear(d, d // 2), nn.SiLU(), nn.Linear(d // 2, 1))
         self.log_std_head = nn.Sequential(nn.Linear(d, d // 2), nn.SiLU(), nn.Linear(d // 2, 1))
         nn.init.zeros_(self.mu_coarse[-1].weight)
         nn.init.zeros_(self.mu_coarse[-1].bias)
         nn.init.zeros_(self.mu_fine[-1].weight)
         nn.init.zeros_(self.mu_fine[-1].bias)
+        nn.init.zeros_(self.mu_gate[-1].weight)
+        nn.init.zeros_(self.mu_gate[-1].bias)
         nn.init.zeros_(self.log_std_head[-1].weight)
         nn.init.constant_(self.log_std_head[-1].bias, -2.2)
 
@@ -924,7 +937,8 @@ class DenseAPCNetV3(nn.Module):
         return x * on[..., None], on
 
     def _readout(self, h_mv: torch.Tensor, mv_mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        mu = (self.mu_coarse(h_mv)[..., 0] + 0.15 * torch.tanh(self.mu_fine(h_mv)[..., 0])) * mv_mask
+        damp = 2.0 * torch.sigmoid(self.mu_gate(h_mv)[..., 0])
+        mu = damp * (self.mu_coarse(h_mv)[..., 0] + 0.15 * torch.tanh(self.mu_fine(h_mv)[..., 0])) * mv_mask
         log_std = self.log_std_head(h_mv)[..., 0].clamp(LOG_STD_MIN, LOG_STD_MAX) * mv_mask + (-2.2) * (1.0 - mv_mask)
         return mu, log_std
 
