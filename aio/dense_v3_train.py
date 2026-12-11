@@ -478,6 +478,7 @@ def collect_base_and_tree(
     n_forks: int = 2,
     fork_batch: int = 16,
     fork_k: int = 8,
+    fork_k_48: int = 0,
     fork_horizon: int = 160,
     gamma: float = 0.99,
     cuda_sync_every: int = 16,
@@ -538,6 +539,8 @@ def collect_base_and_tree(
     dead = torch.zeros(B, dtype=torch.bool, device=sim_dev)
 
     eff_k = min(max(4, fork_k), 6) if is_mech else max(4, fork_k)
+    if (not is_mech) and ncv >= 48 and int(fork_k_48) >= 4:
+        eff_k = int(fork_k_48)
     eff_h = min(fork_horizon, 96) if is_mech else fork_horizon
     eff_fb = min(B, max(2, fork_batch // 2) if is_mech else fork_batch)
 
@@ -1621,6 +1624,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--fork-batch-24", type=int, default=4)
     ap.add_argument("--fork-batch-48", type=int, default=2)
     ap.add_argument("--fork-k", type=int, default=8)
+    ap.add_argument("--fork-k-48", type=int, default=0)
     ap.add_argument("--fork-horizon", type=int, default=160)
     ap.add_argument("--tree-start-iter", type=int, default=20)
     ap.add_argument("--tree-every", type=int, default=1)
@@ -1826,6 +1830,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 n_forks=args.n_forks,
                 fork_batch=f_batch,
                 fork_k=args.fork_k,
+                fork_k_48=args.fork_k_48,
                 fork_horizon=args.fork_horizon,
                 gamma=args.gamma,
                 cuda_sync_every=args.cuda_sync_every,
