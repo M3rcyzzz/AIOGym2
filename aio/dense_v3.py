@@ -255,18 +255,16 @@ class NeuralPairMemoryV3(nn.Module):
         e_c2m = self.att_c2m_e(z_pair) + self.att_c2m_cv(h_cv).unsqueeze(-2)
         cm_ok = (cm > 0.5)[..., :, None, None]
         w_c2m = torch.softmax(e_c2m.float().masked_fill(~cm_ok, -1e4), dim=-3).to(z_pair.dtype) * cm[..., :, None, None]
-        zp_h = z_pair.reshape(*z_pair.shape[:-1], H, dh_p)
-        cv_h = cv_s.reshape(*cv_s.shape[:-1], H, dh_p)
-        zp_w_c2m = zp_h * w_c2m[..., None]
-        m_cv_to_mv = torch.einsum("...ijhd,...ihd->...jhd", zp_w_c2m, cv_h).reshape(*mm.shape, self.d_pair)
-        z_mv_mean = zp_w_c2m.sum(dim=-4).reshape(*mm.shape, self.d_pair)
+        zp_w_c2m = (z_pair.reshape(*z_pair.shape[:-1], H, dh_p) * w_c2m.unsqueeze(-1)).reshape_as(z_pair)
+        m_cv_to_mv = torch.einsum("...ijd,...id->...jd", zp_w_c2m, cv_s)
+        z_mv_mean = zp_w_c2m.sum(dim=-3)
         d_mv = self.msg_mv_out(torch.cat((m_cv_to_mv, z_mv_mean), dim=-1)) * mm[..., None]
 
         e_m2c = self.att_m2c_e(z_pair) + self.att_m2c_mv(h_mv).unsqueeze(-3)
         mm_ok = (mm > 0.5)[..., None, :, None]
         w_m2c = torch.softmax(e_m2c.float().masked_fill(~mm_ok, -1e4), dim=-2).to(z_pair.dtype) * mm[..., None, :, None]
-        mv_h = mv_s.reshape(*mv_s.shape[:-1], H, dh_p)
-        m_mv_to_cv = torch.einsum("...ijhd,...jhd->...ihd", zp_h * w_m2c[..., None], mv_h).reshape(*cm.shape, self.d_pair)
+        zp_w_m2c = (z_pair.reshape(*z_pair.shape[:-1], H, dh_p) * w_m2c.unsqueeze(-1)).reshape_as(z_pair)
+        m_mv_to_cv = torch.einsum("...ijd,...jd->...id", zp_w_m2c, mv_s)
         d_cv = self.msg_cv_out(m_mv_to_cv) * cm[..., None]
         return d_cv, d_mv
 
@@ -639,21 +637,16 @@ class SpatioTemporalBlockV3(nn.Module):
         dh_p = self.d_pair // Hp
         xn_cv = xn[:, :, :ncv]
         xn_mv = xn[:, :, ncv:]
-        cv_v = (self.pv_cv_in(xn_cv) * cm[..., None]).reshape(B, T, ncv, Hp, dh_p)
-        mv_v = (self.pv_mv_in(xn_mv) * mm[..., None]).reshape(B, T, N - ncv, Hp, dh_p)
-        ew = (torch.tanh(self.pv_edge_w(z_pair)) * (cm[..., :, None] * mm[..., None, :])[..., None]).reshape(
-            B, T, ncv, N - ncv, Hp, dh_p
-        )
+        cv_v = self.pv_cv_in(xn_cv) * cm[..., None]
+        mv_v = self.pv_mv_in(xn_mv) * mm[..., None]
+        ew = torch.tanh(self.pv_edge_w(z_pair)) * (cm[..., :, None] * mm[..., None, :])[..., None]
+        ew_h = ew.reshape(B, T, ncv, N - ncv, Hp, dh_p)
         e_c2m = self.pv_att_c2m_e(z_pair) + self.pv_att_c2m_cv(xn_cv).unsqueeze(-2)
         w_c2m = torch.softmax(e_c2m.float().masked_fill(~(cm > 0.5)[..., :, None, None], -1e4), dim=-3).to(ew.dtype) * cm[..., :, None, None]
         e_m2c = self.pv_att_m2c_e(z_pair) + self.pv_att_m2c_mv(xn_mv).unsqueeze(-3)
         w_m2c = torch.softmax(e_m2c.float().masked_fill(~(mm > 0.5)[..., None, :, None], -1e4), dim=-2).to(ew.dtype) * mm[..., None, :, None]
-        d_mv = self.pv_mv_out(
-            torch.einsum("btijhd,btihd->btjhd", ew * w_c2m[..., None], cv_v).reshape(B, T, N - ncv, self.d_pair)
-        ) * mm[..., None]
-        d_cv = self.pv_cv_out(
-            torch.einsum("btijhd,btjhd->btihd", ew * w_m2c[..., None], mv_v).reshape(B, T, ncv, self.d_pair)
-        ) * cm[..., None]
+        d_mv = self.pv_mv_out(torch.einsum("btijd,btid->btjd", (ew_h * w_c2m.unsqueeze(-1)).reshape_as(ew), cv_v)) * mm[..., None]
+        d_cv = self.pv_cv_out(torch.einsum("btijd,btjd->btid", (ew_h * w_m2c.unsqueeze(-1)).reshape_as(ew), mv_v)) * cm[..., None]
 
         x = x + (self.out_s(y) + torch.cat((d_cv, d_mv), dim=2)) * on[..., None]
 

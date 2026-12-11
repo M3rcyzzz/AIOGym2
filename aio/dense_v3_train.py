@@ -1152,12 +1152,16 @@ def train_base_step(
                 )
                 a_ema = torch.tanh(mu_e[:, ctx:].float()) * mm_full[:, t0:t1]
                 del mu_e, e_gh0, e_ms0, e_ps0
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
 
         if s_start > 0:
             with torch.no_grad(), torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp and device.type == "cuda"):
                 _, _, _, _, _, gh0, ms0, ps0 = policy.forward_seq(
                     cv_obs[:, :s_start], mv_obs[:, :s_start], pair[:, :s_start], cm_full[:, :s_start], mm_full[:, :s_start]
                 )
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
         else:
             gh0 = ms0 = ps0 = None
 
@@ -1174,6 +1178,8 @@ def train_base_step(
                 t_offset=s_start,
                 grad_ckpt=True,
             )
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
 
         mu = mu_w[:, ctx:].float()
         lstd = lstd_w[:, ctx:].float()
@@ -1378,11 +1384,15 @@ def train_tree_rl_step(
                     mu_ema = mu_ema_all[:, ctx:].float().reshape(Bu, Kg, H_f, ep["nmv"])
                     lstd_ema = lstd_ema_all[:, ctx:].float().reshape(Bu, Kg, H_f, ep["nmv"])
                     del mu_ema_all, lstd_ema_all, e_gh0, e_ms0, e_ps0
+                if device.type == "cuda":
+                    torch.cuda.synchronize(device)
 
                 with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp and device.type == "cuda"):
                     mu_all, lstd_all, _, _, _, _, _, _ = policy.forward_seq(
                         cv_in, mv_in, pr_in, cm_in, mm_in, gru_h0=gh0, ms_ema0=ms0, pair_state0=ps0, t_offset=s_start, grad_ckpt=True
                     )
+                if device.type == "cuda":
+                    torch.cuda.synchronize(device)
 
                 mu = mu_all[:, ctx:].float().reshape(Bu, Kg, H_f, ep["nmv"])
                 lstd = lstd_all[:, ctx:].float().reshape(Bu, Kg, H_f, ep["nmv"])
