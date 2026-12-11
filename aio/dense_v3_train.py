@@ -1318,7 +1318,8 @@ def train_tree_rl_step(
         n_ppo_br = int(r["n_ppo_br"])
         idx_b = r["idx_b"]  # (Bf,)
 
-        ctx = min(k0, 128)
+        max_ctx = min(128, max(0, int(policy.window) - H_f))
+        ctx = min(k0, max_ctx)
         s_start = k0 - ctx
 
         mu_step = max(1, min(int(micro_units), Bf))
