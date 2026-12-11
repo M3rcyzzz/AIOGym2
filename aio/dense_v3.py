@@ -46,7 +46,7 @@ from hflash.protocol.obs import Obs, PublicSpec
 DEFAULT_LAGS_V3: tuple[int, ...] = (1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128)
 DEFAULT_PAIR_LAGS_V3: tuple[int, ...] = (1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128)
 LOG_STD_MIN: float = -4.0
-LOG_STD_MAX: float = -0.65
+LOG_STD_MAX: float = -1.20
 
 
 # ==============================================================================
@@ -190,6 +190,15 @@ class NeuralPairMemoryV3(nn.Module):
 
         self.cv_sum = nn.Linear(d, d_pair, bias=False)
         self.mv_sum = nn.Linear(d, d_pair, bias=False)
+        self.att_heads = 4 if (d_pair % 4 == 0) else 1
+        self.att_c2m_e = nn.Linear(d_pair, self.att_heads, bias=False)
+        self.att_c2m_cv = nn.Linear(d, self.att_heads, bias=False)
+        self.att_m2c_e = nn.Linear(d_pair, self.att_heads, bias=False)
+        self.att_m2c_mv = nn.Linear(d, self.att_heads, bias=False)
+        nn.init.zeros_(self.att_c2m_e.weight)
+        nn.init.zeros_(self.att_c2m_cv.weight)
+        nn.init.zeros_(self.att_m2c_e.weight)
+        nn.init.zeros_(self.att_m2c_mv.weight)
         self.msg_mv_out = nn.Linear(2 * d_pair, d, bias=False)
         self.msg_cv_out = nn.Linear(d_pair, d, bias=False)
         nn.init.normal_(self.msg_mv_out.weight, std=0.02)
@@ -236,16 +245,26 @@ class NeuralPairMemoryV3(nn.Module):
         cm: torch.Tensor,
         mm: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        H = self.att_heads
+        dh_p = self.d_pair // H
         cv_s = self.cv_sum(h_cv) * cm[..., None]
         mv_s = self.mv_sum(h_mv) * mm[..., None]
-        ncv_cnt = cm.sum(dim=-1, keepdim=True).clamp_min(1.0)[..., None]
-        nmv_cnt = mm.sum(dim=-1, keepdim=True).clamp_min(1.0)[..., None]
 
-        m_cv_to_mv = torch.einsum("...ijd,...id->...jd", z_pair, cv_s) / ncv_cnt
-        z_mv_mean = (z_pair * cm[..., :, None, None]).sum(dim=-3) / ncv_cnt
+        # Multi-head learned edge-attentive pooling (zero-init -> exact 1/N mean at step 0,
+        # immediately sharpens to O(1) sparse CV<->MV routing with zero 1/N dilution on 24x10 & 48x20!)
+        e_c2m = self.att_c2m_e(z_pair) + self.att_c2m_cv(h_cv).unsqueeze(-2)
+        cm_ok = (cm > 0.5)[..., :, None, None]
+        w_c2m = torch.softmax(e_c2m.float().masked_fill(~cm_ok, -1e4), dim=-3).to(z_pair.dtype) * cm[..., :, None, None]
+        zp_w_c2m = (z_pair.reshape(*z_pair.shape[:-1], H, dh_p) * w_c2m.unsqueeze(-1)).reshape_as(z_pair)
+        m_cv_to_mv = torch.einsum("...ijd,...id->...jd", zp_w_c2m, cv_s)
+        z_mv_mean = zp_w_c2m.sum(dim=-3)
         d_mv = self.msg_mv_out(torch.cat((m_cv_to_mv, z_mv_mean), dim=-1)) * mm[..., None]
 
-        m_mv_to_cv = torch.einsum("...ijd,...jd->...id", z_pair, mv_s) / nmv_cnt
+        e_m2c = self.att_m2c_e(z_pair) + self.att_m2c_mv(h_mv).unsqueeze(-3)
+        mm_ok = (mm > 0.5)[..., None, :, None]
+        w_m2c = torch.softmax(e_m2c.float().masked_fill(~mm_ok, -1e4), dim=-2).to(z_pair.dtype) * mm[..., None, :, None]
+        zp_w_m2c = (z_pair.reshape(*z_pair.shape[:-1], H, dh_p) * w_m2c.unsqueeze(-1)).reshape_as(z_pair)
+        m_mv_to_cv = torch.einsum("...ijd,...jd->...id", zp_w_m2c, mv_s)
         d_cv = self.msg_cv_out(m_mv_to_cv) * cm[..., None]
         return d_cv, d_mv
 
@@ -446,25 +465,40 @@ def clone_expand_policy_state(
     N: int,
     dst_device: Optional[torch.device] = None,
 ) -> Optional[PolicyStateV3]:
-    """Slice `idx_b` units from `PolicyStateV3` and expand each into `K` independent clones."""
+    """Slice `idx_b` units from `PolicyStateV3` and expand each into `K` independent clones.
+
+    Transfers ONLY the unique `len(idx_b)` units across CPU<->CUDA (per-layer synced to keep
+    Windows WSL2 WDDM DMA queues shallow) and performs `K`-fold expansion on `dst_device`.
+    """
     if state is None:
         return None
     src_dev = state.gru_h.device
     tgt_dev = src_dev if dst_device is None else dst_device
+    cross_dev = src_dev != tgt_dev
     idx = idx_b.to(device=src_dev, dtype=torch.long)
-    rep = idx.repeat_interleave(int(K))
-    B_new = int(rep.numel())
+    K_int = int(K)
+    Bu = int(idx.numel())
+    B_new = Bu * K_int
+
+    def _move_and_expand(t: torch.Tensor, batch_dim: int = 0) -> torch.Tensor:
+        t_dst = t.to(device=tgt_dev).contiguous()
+        if K_int > 1:
+            t_dst = t_dst.repeat_interleave(K_int, dim=batch_dim).contiguous()
+        else:
+            t_dst = t_dst.clone()
+        return t_dst
 
     # gru_h: (n_layers, B_orig * N, d)
     nl, _, d = state.gru_h.shape
-    gh = state.gru_h.reshape(nl, B_orig, N, d)[:, rep].reshape(nl, B_new * N, d).to(device=tgt_dev).contiguous().clone()
-    ms = state.ms_ema[rep].to(device=tgt_dev).contiguous().clone()
+    gh_u = state.gru_h.reshape(nl, B_orig, N, d)[:, idx]
+    gh = _move_and_expand(gh_u, batch_dim=1).reshape(nl, B_new * N, d).contiguous()
+    ms = _move_and_expand(state.ms_ema[idx], batch_dim=0)
 
     pair_new: Optional[PairCache] = None
     if state.pair is not None:
         pair_new = PairCache(
-            ema=state.pair.ema[rep].to(device=tgt_dev).contiguous().clone(),
-            km_ring=state.pair.km_ring[rep].to(device=tgt_dev).contiguous().clone(),
+            ema=_move_and_expand(state.pair.ema[idx], batch_dim=0),
+            km_ring=_move_and_expand(state.pair.km_ring[idx], batch_dim=0),
             ptr=state.pair.ptr,
             filled=state.pair.filled,
         )
@@ -472,10 +506,15 @@ def clone_expand_policy_state(
     layers_new: list[LayerCacheV3] = []
     for lc in state.layers:
         _, H, W, dh = lc.k_ring.shape
-        kr = lc.k_ring.reshape(B_orig, N, H, W, dh)[rep].reshape(B_new * N, H, W, dh).to(device=tgt_dev).contiguous().clone()
-        vr = lc.v_ring.reshape(B_orig, N, H, W, dh)[rep].reshape(B_new * N, H, W, dh).to(device=tgt_dev).contiguous().clone()
-        klr = lc.k_lag_ring[rep].to(device=tgt_dev).contiguous().clone()
-        vlr = lc.v_lag_ring[rep].to(device=tgt_dev).contiguous().clone()
+        kr = _move_and_expand(lc.k_ring.reshape(B_orig, N, H, W, dh)[idx], batch_dim=0).reshape(B_new * N, H, W, dh).contiguous()
+        vr = _move_and_expand(lc.v_ring.reshape(B_orig, N, H, W, dh)[idx], batch_dim=0).reshape(B_new * N, H, W, dh).contiguous()
+        klr = _move_and_expand(lc.k_lag_ring[idx], batch_dim=0)
+        vlr = _move_and_expand(lc.v_lag_ring[idx], batch_dim=0)
+        if cross_dev:
+            if tgt_dev.type == "cuda":
+                torch.cuda.synchronize(tgt_dev)
+            elif src_dev.type == "cuda":
+                torch.cuda.synchronize(src_dev)
         layers_new.append(
             LayerCacheV3(
                 k_ring=kr,
@@ -545,10 +584,19 @@ class SpatioTemporalBlockV3(nn.Module):
         nn.init.normal_(self.z_edge_bias.weight, std=0.02)
         self.out_s = nn.Linear(d, d, bias=False)
 
-        # Pair-gated CV<->MV residual value injection (2D decoupling through depth)
+        # Pair-gated CV<->MV residual value injection with size-invariant edge-attentive pooling
+        self.pv_att_heads = 4 if (d_pair % 4 == 0) else 1
         self.pv_cv_in = nn.Linear(d, d_pair, bias=False)
         self.pv_mv_in = nn.Linear(d, d_pair, bias=False)
         self.pv_edge_w = nn.Linear(d_pair, d_pair, bias=False)
+        self.pv_att_c2m_e = nn.Linear(d_pair, self.pv_att_heads, bias=False)
+        self.pv_att_c2m_cv = nn.Linear(d, self.pv_att_heads, bias=False)
+        self.pv_att_m2c_e = nn.Linear(d_pair, self.pv_att_heads, bias=False)
+        self.pv_att_m2c_mv = nn.Linear(d, self.pv_att_heads, bias=False)
+        nn.init.zeros_(self.pv_att_c2m_e.weight)
+        nn.init.zeros_(self.pv_att_c2m_cv.weight)
+        nn.init.zeros_(self.pv_att_m2c_e.weight)
+        nn.init.zeros_(self.pv_att_m2c_mv.weight)
         self.pv_cv_out = nn.Linear(d_pair, d, bias=False)
         self.pv_mv_out = nn.Linear(d_pair, d, bias=False)
         nn.init.normal_(self.pv_cv_out.weight, std=0.02 / math.sqrt(6.0))
@@ -602,16 +650,23 @@ class SpatioTemporalBlockV3(nn.Module):
         y = F.scaled_dot_product_attention(q, k, v, attn_mask=bias)
         y = y.transpose(1, 2).reshape(B, T, N, d)
 
-        # Pairformer-style pair-gated cross-channel value injection
+        # Pairformer-style pair-gated cross-channel value injection with size-invariant edge attention
         cm = on[:, :, :ncv]
         mm = on[:, :, ncv:]
-        cv_v = self.pv_cv_in(xn[:, :, :ncv]) * cm[..., None]
-        mv_v = self.pv_mv_in(xn[:, :, ncv:]) * mm[..., None]
+        Hp = self.pv_att_heads
+        dh_p = self.d_pair // Hp
+        xn_cv = xn[:, :, :ncv]
+        xn_mv = xn[:, :, ncv:]
+        cv_v = self.pv_cv_in(xn_cv) * cm[..., None]
+        mv_v = self.pv_mv_in(xn_mv) * mm[..., None]
         ew = torch.tanh(self.pv_edge_w(z_pair)) * (cm[..., :, None] * mm[..., None, :])[..., None]
-        ncv_cnt = cm.sum(dim=-1, keepdim=True).clamp_min(1.0)[..., None]
-        nmv_cnt = mm.sum(dim=-1, keepdim=True).clamp_min(1.0)[..., None]
-        d_mv = self.pv_mv_out(torch.einsum("btijd,btid->btjd", ew, cv_v) / ncv_cnt) * mm[..., None]
-        d_cv = self.pv_cv_out(torch.einsum("btijd,btjd->btid", ew, mv_v) / nmv_cnt) * cm[..., None]
+        ew_h = ew.reshape(B, T, ncv, N - ncv, Hp, dh_p)
+        e_c2m = self.pv_att_c2m_e(z_pair) + self.pv_att_c2m_cv(xn_cv).unsqueeze(-2)
+        w_c2m = torch.softmax(e_c2m.float().masked_fill(~(cm > 0.5)[..., :, None, None], -1e4), dim=-3).to(ew.dtype) * cm[..., :, None, None]
+        e_m2c = self.pv_att_m2c_e(z_pair) + self.pv_att_m2c_mv(xn_mv).unsqueeze(-3)
+        w_m2c = torch.softmax(e_m2c.float().masked_fill(~(mm > 0.5)[..., None, :, None], -1e4), dim=-2).to(ew.dtype) * mm[..., None, :, None]
+        d_mv = self.pv_mv_out(torch.einsum("btijd,btid->btjd", (ew_h * w_c2m.unsqueeze(-1)).reshape_as(ew), cv_v)) * mm[..., None]
+        d_cv = self.pv_cv_out(torch.einsum("btijd,btjd->btid", (ew_h * w_m2c.unsqueeze(-1)).reshape_as(ew), mv_v)) * cm[..., None]
 
         x = x + (self.out_s(y) + torch.cat((d_cv, d_mv), dim=2)) * on[..., None]
 
@@ -1158,7 +1213,9 @@ def save_dense_v3_ckpt(
 def load_dense_v3_policy(path: str, device: torch.device | str = "cpu") -> tuple[DenseAPCNetV3, dict[str, Any]]:
     ck = torch.load(path, map_location=device, weights_only=False)
     net = DenseAPCNetV3(**ck["policy_cfg"]).to(device)
-    net.load_state_dict(ck["policy"])
+    missing, unexpected = net.load_state_dict(ck["policy"], strict=False)
+    if unexpected or any(not any(tag in k for tag in ("att_c2m", "att_m2c", "pv_att_")) for k in missing):
+        raise RuntimeError(f"Incompatible DenseAPCNetV3 checkpoint: missing={missing} unexpected={unexpected}")
     net.eval()
     return net, ck
 
