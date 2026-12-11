@@ -1,26 +1,38 @@
 {
- "as_of": "2026-12-10T21:25:00+08:00",
+ "as_of": "2026-12-11T21:50:00+08:00",
  "status": {
-  "pill": "DenseAPC v2.2 running: 8.5M multi-size at 33.7, 25M at 32.1 (7-track) · public release remains 131M 15B r50 (46.4)",
-  "pill_zh": "DenseAPC v2.2 训练中：8.5M 全规模 7 赛道 33.7、25M 为 32.1 · 公开版仍为 131M 15B r50（46.4）"
+  "pill": "DenseAPC v3.1 running: 18.8M at 54.5 (7-track, vs. 131M 46.4 and Static-model MPC 58.6) · 27M started on RTX 5090 · public release remains 131M 15B r50",
+  "pill_zh": "DenseAPC v3.1 训练中：18.8M 7 赛道 54.5（131M 公开版 46.4，静态模型MPC 58.6）· RTX 5090 已启动 27M · 公开权重暂仍为 131M 15B r50"
  },
  "insights": {
   "finding_title": "Performs close to Static-model MPC on 6 industrial plants and higher under severe drift.",
   "finding": "On the 720-step AIOGym Bench with ±35%–65% drift, the published 131M checkpoint (Stage 15B r50) completes all 6 industrial plants without tripping (89.7 vs. Static-model MPC 90.3) and records higher scores when dynamics shift away from t=0: permanent drift 12×5 (66.3 vs. 39.2), NeqSim (83.0 vs. 32.3), and DWSIM (45.0 vs. −38.6). Across the 11 of 14 MIT mechanistic plants where it does not trip, its mean score is 76.0.",
   "bottleneck_title": "Trails Static-model MPC by 12.2 points overall across large MIMO, faults, blind control, and 3 trips.",
   "bottleneck": "Across the 7 main tracks, Stage 15B r50 averages 46.4 versus Static-model MPC's 58.6 (compared with 42.1 at r82). Lower scores concentrate on standard and large synthetic plants (12×5 / 24×10 / 48×20 at 54.0 / 27.4 / 26.9 vs. 69.8 / 62.4 / 39.4), concurrent faults (25.2 vs. 46.1), blind pairing (−11.6), and 3 safety trips among the 14 MIT mechanistic plants (boiler, btcol, fccu).",
-  "next_title": "DenseAPC v2.2 is testing whether tail weighting and pure-neural pairing memory narrow these gaps.",
-  "next": "Keeping the same standalone deployment interface, DenseAPC v2 replaces DeltaNet with a 1–128 step pure-neural pairing memory and trains via Online DAgger plus a per-CV Critic. At 8.5M and 25M parameters, v2.1 and v2.2 have lifted blind pairing from −11.6 to 15.5–25.4 and matched or exceeded 131M on several 12×5 and industrial tracks, while overall 7-track means (32.1–33.7) still trail the 131M release and remain under investigation."
+  "next_title": "DenseAPC v3.1 (18.8M) reaches 54.5 on 7 tracks, while 48×20, 24×10 tails, and 3 trips remain open.",
+  "next": "Keeping the same standalone pure-neural deployment interface, DenseAPC v3 replaces serial rollouts with high-throughput simulation, a training-only causal oracle, and 160-step cloned-tree black-box RL; v3.1 adds 4-head edge-attentive pooling, zone-violation weighting, and Dual-Clip PPO. At 18.8M parameters (one-seventh of 131M), v3.1 reaches 54.5 on the 7 main tracks at iter 50 and 54.0 at iter 100 (synth-12x5 79.7, shift-12x5 75.9, fault-12x5 48.0, 14 MIT plants 47.0, 24×10 33.6, blind 27.8), while remaining behind Static-model MPC (58.6) and behind 131M on 48×20 (13.7–19.1 vs. 26.9) and 6 industrial plants (83.1–84.8 vs. 89.7), with the same 3 trips on 14 MIT plants. A 27M v3.1 run has just started on RTX 5090."
  },
  "insights_zh": {
   "finding_title": "在 6 族工业机理接近静态模型MPC，在强漂移场景得分高于参照。",
   "finding": "在开启 ±35%–65% 漂移的 720 步 AIOGym Bench 上，公开版 131M 权重（15B r50）在 6 族工业机理均未发生跳停，均分为 89.7（静态模型MPC 为 90.3）。当装置特性偏离初始工作点时，其得分高于静态模型MPC：永久漂移 12×5 为 66.3（对照 39.2），NeqSim 为 83.0（对照 32.3），DWSIM 为 45.0（对照 −38.6）。在 14 族 MIT 留出机理中未跳停的 11 台装置上，均分为 76.0。",
   "bottleneck_title": "7 赛道总均分低于静态模型MPC 12.2 分，差距集中在大规模、故障、盲控与 3 台跳停。",
   "bottleneck": "在 7 条主赛道上，公开版 15B r50 均分为 46.4，低于静态模型MPC 的 58.6（较上一公开版 r82 的 42.1 上升 4.3 分）。差距主要集中在标准及大规模合成多变量（12×5 / 24×10 / 48×20 为 54.0 / 27.4 / 26.9，对照 69.8 / 62.4 / 39.4）、并发故障（25.2，对照 46.1）、隐藏配对盲控（−11.6），以及 14 族留出机理中发生跳停的 3 台装置（boiler、btcol、fccu）。",
-  "next_title": "DenseAPC v2.2 正在验证尾部加权与纯神经配对记忆能否缩小上述差距。",
-  "next": "在维持部署端单一独立网络的前提下，DenseAPC v2 用 1–128 步纯神经配对记忆替代了 DeltaNet，并采用在线 DAgger 加逐 CV Critic 训练。在 8.5M 与 25M 参数规模下，v2.1/v2.2 已将隐藏配对盲控由 −11.6 提升至 15.5–25.4，部分 12×5 与工业机理得分接近或高于 131M，但 7 赛道总均分（32.1–33.7）仍低于 131M 公开版，目前仍在持续观察。"
+  "next_title": "DenseAPC v3.1（18.8M）7 赛道升至 54.5，48×20、24×10 尾部与 3 台跳停仍待解决。",
+  "next": "在维持部署端单一纯神经网络的前提下，DenseAPC v3 改用高吞吐仿真、仅训练期使用的因果 oracle 与 160 步克隆树黑盒强化学习；v3.1 进一步加入 4 头边注意力池化、区间违限加权与 Dual-Clip PPO。仅 18.8M 参数（131M 的 1/7）在第 50 轮达到 7 主赛道 54.5、第 100 轮为 54.0（标准 12×5 达 79.7、漂移 75.9、并发故障 48.0、14 族留出机理 47.0、24×10 达 33.6、盲控 27.8），但总均分仍低于静态模型MPC（58.6），且在 48×20（13.7–19.1 vs 26.9）与 6 族工业机理（83.1–84.8 vs 89.7）仍低于 131M，14 族留出机理仍存在 3 台跳停。RTX 5090 上已启动 27M v3.1 缩放实验。"
  },
  "timeline": [
+  {
+   "date": "2026-12-11 21:50",
+   "tone": "good",
+   "text": "DenseAPC v3.1 (18.8M, RTX 4090, warm-started from v3.0 best at 52.43) completed its iter 50 and iter 100 8-track 720-step EMA evaluations. At iter 50 (2h), 7-track mean rose to 54.54 (synth-12x5 79.6, shift-12x5 75.9, fault-12x5 48.0, 14 MIT plants 46.6 [78.6% safe], 6 industrial plants 83.1, 24×10 29.6, 48×20 19.1 [median 62.6], blind 16.5). At iter 100 (4h, 1.81M steps), 7-track mean held at 54.00: five tracks set new highs for this architecture (synth-12x5 79.7 [median 91.3], 24×10 33.6 [median 65.7], 14 MIT 47.0 [median 89.2], 6 industrial 84.8, and blind 27.8 [median 47.8]), while 48×20 swung back to 13.7 (median 58.6) and fault eased to 44.4. On RTX 5090, the 44.7M run (iter 50 EMA 1.24) hit repeated Windows WDDM TDR resets (nvlddmkm Event 153); after adding CPU FP64 simulation, per-layer sync, and AdamW support (PRs #130–#132), RTX 5090 switched to a 27.1M v3.1 run (d=384, L=8, h=12, AdamW, now past iter 20) within its previously stable 59h envelope.",
+   "text_zh": "RTX 4090 上的 DenseAPC v3.1（18.8M，接续 v3.0 峰值 52.43 热启）完成第 50 与第 100 轮 8 赛道 720 步 EMA 评测。第 50 轮（2 小时）7 主赛道均分升至 54.54（标准 12×5 为 79.6、漂移 75.9、故障 48.0、14 族留出机理 46.6 [安全率 78.6%]、6 族工业机理 83.1、24×10 为 29.6、48×20 升至 19.1 [中位 62.6]、盲控 16.5）。第 100 轮（4 小时 / 181 万步）7 赛道均分为 54.00：5 条赛道刷新新高（标准 12×5 达 79.7 [中位 91.3]、24×10 达 33.6 [中位 65.7]、14 族留出机理 47.0 [中位 89.2]、6 族工业机理 84.8、盲控升至 27.8 [中位 47.8]），但 48×20 回落至 13.7（中位 58.6）、并发故障为 44.4。RTX 5090 上 44.7M 训练（第 50 轮 1.24）因 Windows WDDM 驱动重置（nvlddmkm Event 153）多次中断；合入 CPU FP64 仿真、分层同步与 AdamW 选项（PR #130–#132）后，已切换至此前连续 59 小时零重置的硬件包络启动 27.1M v3.1 训练（现已过第 20 轮）。"
+  },
+  {
+   "date": "2026-12-11 16:30",
+   "tone": "good",
+   "text": "DenseAPC v3.0 (18.7M pure neural, RTX 4090) finished 450 iterations (9.38M steps, 15.5h from scratch), peaking at 52.43 on the 7 main tracks at iter 350 (6.0 points above the 131M public checkpoint 46.4) before dipping to 51.86 (iter 400) and 51.15 (iter 450). Per-unit and per-CV diagnostics showed a 29-point gap between 7-track medians (81.5) and means (52.4), traced to two causes: (1) 1/N mean pooling diluted unpublished high-stiffness zone CV alarms on 24×10 and 48×20, leaving 48×20 at 9.4–11.7 despite a 62.1 median; and (2) unanchored exploration entropy pushed action std to 0.47 after iter 350, causing PPO loss spikes. PR #129 addressed both with zero-initialized 4-head edge-attentive pooling, zone-violation weighting, late-episode forking, Dual-Clip PPO, and a target-std anchor (0.16).",
+   "text_zh": "RTX 4090 上的 DenseAPC v3.0（18.7M 纯神经）从零训完 450 轮（938 万步，15.5 小时），第 350 轮 7 主赛道峰值达 52.43（较 131M 公开版 46.4 高 6.0 分），随后在第 400、450 轮回落至 51.86 与 51.15。逐装置与逐 CV 排查显示 7 赛道中位均值（81.5）与算术均值（52.4）相差 29 分，主要源于两处机制：（1）1/N 均值池化在 24×10 与 48×20 上稀释了未公开高刚度区间 CV 的越限信号，使 48×20 中位数达 62.1 但均值仅 9.4–11.7；（2）第 350 轮后无锚定探索熵将动作标准差推高至 0.47，引发 PPO 损失尖峰。PR #129 以零初始化 4 头边注意力池化、区间违限加权、后段分叉、Dual-Clip PPO 与目标标准差锚定（0.16）予以修正。"
+  },
   {
    "date": "2026-12-10 21:25",
    "tone": "good",
@@ -961,13 +973,13 @@
  "runs": [],
  "sim_rl": {
   "state": "training",
-  "pill": "DenseAPC v2.2 running on 2 GPUs (8.5M iter 550 · 25M iter 450)",
-  "pill_zh": "DenseAPC v2.2 双卡训练中（8.5M 第 550 轮 · 25M 第 450 轮）",
-  "title": "Testing tail-risk weighting and prioritized replay on smaller multi-size networks",
-  "title_zh": "在较小参数规模的全尺寸网络上验证尾部加权与优先回放",
-  "text": "After DenseAPC v2.1 finished its scheduled runs (25M reaching 31.8 on 7 tracks; 8.5M reaching 25.4 on blind pairing), per-unit analysis showed that median scores were much higher than means because roughly 10%–15% of long-deadtime or high-gain units dropped to −100. DenseAPC v2.2 adds per-unit tail weighting (up to 3.5×), prioritized replay for low-scoring batches, and a higher share of 720-step rollouts (55%–60%). Two warm-started runs are active: the 8.5M multi-size run on RTX 4090 has reached 33.7 on 7 tracks (iter 450, with 24×10 at 18.6; iter 500 reached 92.5 on 6 industrial plants), and the 25M run on RTX 5090 has reached 32.1 (iter 250, with 14 MIT plants up to 21.0 and 86% safe at iter 400). Both models remain below the published 131M checkpoint (46.4) and Static-model MPC (58.6) on 7-track mean and 48×20, and still fluctuate across evaluations on the 14 held-out mechanistic plants.",
-  "text_zh": "DenseAPC v2.1 完成预定训练预算后（25M 在 7 主赛道最高 31.8，8.5M 在盲控赛道达到 25.4），逐台排查显示各赛道中位数明显高于均值，主要原因是约 10%–15% 的长纯滞后或高增益装置跌至 −100。DenseAPC v2.2 据此加入了最高 3.5 倍的逐装置尾部加权、低分批次优先回放，并将 720 步长程采样比例提高至 55%–60%。目前两路热启动实验正在并行推进：RTX 4090 上的 8.5M 全规模网络在 7 主赛道达到 33.7（第 450 轮，其中 24×10 升至 18.6；第 500 轮 6 族工业机理达到 92.5）；RTX 5090 上的 25M 网络达到 32.1（第 250 轮，14 族留出机理最高 21.0，第 400 轮安全率升至 86%）。两路小模型在 7 赛道总均分与 48×20 上仍低于已发布的 131M 权重（46.4）和静态模型MPC（58.6），且在 14 族留出机理上仍有轮间波动。",
-  "expected_replay": "2026-12-11T12:00:00+08:00"
+  "pill": "DenseAPC v3.1 running on 2 GPUs (18.8M iter 100 · 27.1M iter 20)",
+  "pill_zh": "DenseAPC v3.1 双卡训练中（18.8M 第 100 轮 · 27.1M 第 20 轮）",
+  "title": "Testing edge-attentive pooling and cloned-tree black-box RL across 18.8M and 27.1M models",
+  "title_zh": "在 18.8M 与 27.1M 纯神经网络上验证边注意力池化与克隆树黑盒强化学习",
+  "text": "DenseAPC v3 replaced serial rollouts and short counterfactuals with high-throughput simulation, a training-only causal oracle, and 160-step parallel cloned-tree RL. At 18.7M parameters (one-seventh of 131M), v3.0 reached 52.4 on the 7 main tracks from scratch in 15.5h, before per-CV diagnostics traced the remaining gap between medians (81.5) and means (52.4) to 1/N pooling dilution on unpublished zone CVs and late-stage exploration std drift. DenseAPC v3.1 adds zero-initialized 4-head edge-attentive pooling, zone-violation weighting, Dual-Clip PPO, and a target-std anchor (0.16). Warm-started on RTX 4090, 18.8M v3.1 reached 54.5 at iter 50 and 54.0 at iter 100 (synth-12x5 79.7, shift 74.7–75.9, fault 44.4–48.0, 14 MIT plants 47.0 [78.6% safe], 6 industrial 84.8, 24×10 33.6, blind 27.8), while 48×20 still fluctuates between 13.7 and 19.1. On RTX 5090, a 27.1M v3.1 scaling run (d=384, L=8, h=12, AdamW) is past iter 20 after replacing a 44.7M run that hit Windows WDDM driver resets.",
+  "text_zh": "DenseAPC v3 将原有串行采样与短视反事实替换为高吞吐仿真、仅训练期使用的因果 oracle 与 160 步并行克隆树黑盒强化学习。仅 18.7M 参数（131M 的 1/7）的 v3.0 从零训练 15.5 小时即在 7 主赛道达到 52.4；逐 CV 排查显示中位数（81.5）与均值（52.4）的差距主要来自 1/N 均值池化对未公开区间 CV 信号的稀释，以及后期探索标准差漂移。DenseAPC v3.1 据此引入零初始化 4 头边注意力池化、区间违限加权、Dual-Clip PPO 与目标标准差锚定（0.16）。RTX 4090 上续训的 18.8M v3.1 在第 50 轮升至 54.5、第 100 轮为 54.0（标准 12×5 达 79.7、漂移 74.7–75.9、并发故障 44.4–48.0、14 族留出机理 47.0 [安全率 78.6%]、6 族工业机理 84.8、24×10 达 33.6、盲控 27.8），但 48×20 仍在 13.7–19.1 之间波动。RTX 5090 在替换屡次触发 Windows WDDM 驱动重置的 44.7M 配置后，已启动 27.1M v3.1 稳态缩放训练（已过第 20 轮）。",
+  "expected_replay": "2026-12-13T12:00:00+08:00"
  },
  "tables": [
   {
@@ -1221,10 +1233,10 @@
    ]
   },
   {
-   "title": "Milestones across all 8 official 720-step tracks (131M public vs. DenseAPC v2.1)",
-   "title_zh": "全 8 条官方 720 步赛道里程碑（131M 公开版 vs DenseAPC v2.1）",
-   "note": "Each column evaluates a single checkpoint on the same frozen 720-step AIOGym Bench (0 = valves frozen, 100 = causal oracle MPC). DenseAPC v2.1 runs at 8.5M (15× fewer parameters, trained on 12×5 only) and 25M (5× fewer parameters, multi-size) raise blind pairing (15.7–25.4 vs. −11.6) and match 131M on synth-12x5 and 6 industrial plants, while remaining below 131M 15B r50 and Static-model MPC on 7-track mean, 14 MIT plants, 24×10, and 48×20. Ongoing DenseAPC v2.2 runs have reached 33.7 (8.5M) and 32.1 (25M) so far.",
-   "note_zh": "每一列均为单个权重在同一套冻结 720 步 AIOGym Bench（0 = 阀门不动，100 = 因果 oracle MPC）上的配对实测。较小参数规模的 DenseAPC v2.1（8.5M 仅训 12×5，25M 含全尺寸）将盲控由 −11.6 提高至 15.7–25.4，并在标准 12×5 与 6 族工业机理接近 131M 公开版，但在 7 赛道均分、14 族留出机理、24×10 与 48×20 上仍低于 131M 15B r50 和静态模型MPC。正在进行的 DenseAPC v2.2 目前最高分别为 33.7（8.5M）与 32.1（25M）。",
+   "title": "Milestones across all 8 official 720-step tracks (131M public vs. DenseAPC v2.1 & v3.1)",
+   "title_zh": "全 8 条官方 720 步赛道里程碑（131M 公开版 vs DenseAPC v2.1 / v3.1）",
+   "note": "Each column evaluates a single checkpoint on the same frozen 720-step AIOGym Bench (0 = valves frozen, 100 = causal oracle MPC). At 18.8M parameters (one-seventh of 131M), DenseAPC v3.1 surpasses 131M 15B r50 on 7-track mean (54.5 at iter 50, 54.0 at iter 100 vs. 46.4) and on 6 of 8 tracks, and exceeds Static-model MPC on synth-12x5, shift-12x5, and fault-12x5, while still trailing Static-model MPC overall (58.6) and trailing 131M on 48×20 (13.7–19.1 vs. 26.9) and 6 industrial plants (83.1–84.8 vs. 89.7).",
+   "note_zh": "每一列均为单个权重在同一套冻结 720 步 AIOGym Bench（0 = 阀门不动，100 = 因果 oracle MPC）上的配对实测。仅 18.8M 参数（131M 的 1/7）的 DenseAPC v3.1 在 7 赛道均分（第 50 轮 54.5、第 100 轮 54.0 vs 46.4）与 6/8 赛道上超过 131M 公开版，并在标准 12×5、永久漂移 12×5 与并发故障 12×5 上超过静态模型MPC；但在 7 赛道总分上仍低于静态模型MPC（58.6），且在 48×20（13.7–19.1 vs 26.9）与 6 族工业机理（83.1–84.8 vs 89.7）上仍低于 131M。",
    "rowhead": "AIOGym Bench Track",
    "rowhead_zh": "AIOGym Bench 赛道",
    "cols": [
@@ -1237,12 +1249,16 @@
      "131M 15B 第 50 轮"
     ],
     [
-     "v2.1 8.5M (it3050)",
-     "v2.1 8.5M it3050"
-    ],
-    [
      "v2.1 25M (it2050)",
      "v2.1 25M it2050"
+    ],
+    [
+     "v3.1 18.8M (it50)",
+     "v3.1 18.8M it50"
+    ],
+    [
+     "v3.1 18.8M (it100)",
+     "v3.1 18.8M it100"
     ],
     [
      "Static-model MPC",
@@ -1256,8 +1272,9 @@
      "v": [
       "42.1",
       "46.4",
-      "29.3",
       "31.7",
+      "54.5",
+      "54.0",
       "58.6"
      ]
     },
@@ -1267,8 +1284,9 @@
      "v": [
       "91.3",
       "89.7",
-      "79.0",
       "91.0",
+      "83.1",
+      "84.8",
       "90.3"
      ]
     },
@@ -1278,8 +1296,9 @@
      "v": [
       "69.1",
       "66.3",
-      "61.7",
       "53.4",
+      "75.9",
+      "74.7",
       "39.2"
      ]
     },
@@ -1289,8 +1308,9 @@
      "v": [
       "46.4",
       "54.0",
-      "54.6",
       "54.3",
+      "79.6",
+      "79.7",
       "69.8"
      ]
     },
@@ -1300,8 +1320,9 @@
      "v": [
       "31.4",
       "35.4",
-      "6.2",
       "10.8",
+      "46.6",
+      "47.0",
       "63.3"
      ]
     },
@@ -1311,8 +1332,9 @@
      "v": [
       "20.0",
       "27.4",
-      "4.2",
       "1.4",
+      "29.6",
+      "33.6",
       "62.4"
      ]
     },
@@ -1322,8 +1344,9 @@
      "v": [
       "12.2",
       "26.9",
-      "-19.9",
       "-0.8",
+      "19.1",
+      "13.7",
       "39.4"
      ]
     },
@@ -1333,8 +1356,9 @@
      "v": [
       "24.1",
       "25.2",
-      "19.6",
       "12.1",
+      "48.0",
+      "44.4",
       "46.1"
      ]
     },
@@ -1344,8 +1368,9 @@
      "v": [
       "-4.9",
       "-11.6",
-      "25.4",
       "15.7",
+      "16.5",
+      "27.8",
       "—"
      ]
     }
@@ -1379,18 +1404,30 @@
    "label_zh": "BSM1 污水处理"
   }
  ],
-  "train_labels": [
+ "train_labels": [
   {
-   "prefix": "dense-apc-v3-48m",
-   "en": "RTX 5090 · DenseAPC v3 (48M multi-size, tree RL)",
-   "zh": "RTX 5090 · 5090 全规模 DenseAPC v3（48M，树状强化学习）",
+   "prefix": "dense-apc-v31-18m",
+   "en": "RTX 4090 · DenseAPC v3.1 (18.8M, edge-attn + Dual-Clip RL)",
+   "zh": "RTX 4090 · DenseAPC v3.1（18.8M，边注意力 + 克隆树 RL）",
+   "show": true
+  },
+  {
+   "prefix": "dense-apc-v31-27m",
+   "en": "RTX 5090 · DenseAPC v3.1 (27.1M, WDDM-stable scaling)",
+   "zh": "RTX 5090 · DenseAPC v3.1（27.1M，稳态参数缩放）",
    "show": true
   },
   {
    "prefix": "dense-apc-v3-18m",
-   "en": "RTX 4090 · DenseAPC v3 (18M multi-size, tree RL)",
-   "zh": "RTX 4090 · 4090 全规模 DenseAPC v3（18M，树状强化学习）",
-   "show": true
+   "en": "RTX 4090 · DenseAPC v3.0 (18.7M, done, peak 52.4)",
+   "zh": "RTX 4090 · DenseAPC v3.0（18.7M，已收官，峰值 52.4）",
+   "show": false
+  },
+  {
+   "prefix": "dense-apc-v3-48m",
+   "en": "RTX 5090 · DenseAPC v3.0 (44.7M, paused at it50)",
+   "zh": "RTX 5090 · DenseAPC v3.0（44.7M，停于第 50 轮）",
+   "show": false
   },
   {
    "prefix": "dense-apc-v22-25m",
@@ -1847,6 +1884,189 @@
   ]
  },
  "curves": [
+  {
+   "label": "DenseAPC v3/v3.1 · 18.8M (4090)",
+   "label_zh": "DenseAPC v3/v3.1 · 18.8M（4090）",
+   "title": "DenseAPC v3.0 → v3.1 18.8M 8-track trajectory (RTX 4090, it 15→350 + v3.1 it 50→100)",
+   "title_zh": "DenseAPC v3.0 → v3.1 18.8M 全 8 赛道训练轨迹（RTX 4090，v3.0 it 15→350 + v3.1 it 50→100）",
+   "note": "18.8M pure-neural network (one-seventh of 131M) trained from scratch on RTX 4090: v3.0 reached 52.43 on 7 tracks at iter 350 (11.4h); continuing with v3.1 (edge-attentive pooling + Dual-Clip PPO, plotted at 400 and 450) reached 54.54 at v3.1 iter 50 and 54.00 at v3.1 iter 100 (synth-12x5 79.7, shift 74.7–75.9, industrial 84.8, 14 MIT 47.0, 24×10 33.6, blind 27.8, while 48×20 remains volatile between 13.7 and 19.1).",
+   "note_zh": "18.8M 纯神经网络（131M 的 1/7）在单张 RTX 4090 上从零训练：v3.0 在第 350 轮（11.4h）达到 7 赛道 52.43；续接 v3.1（边注意力池化 + Dual-Clip PPO，横轴标注在 400 与 450）在第 50 轮升至 54.54、第 100 轮为 54.00（标准 12×5 达 79.7、漂移 74.7–75.9、工业机理 84.8、14 族留出机理 47.0、24×10 达 33.6、盲控 27.8，而 48×20 仍在 13.7–19.1 之间波动）。",
+   "ymin": -60,
+   "ymax": 105,
+   "x_label": "Cumulative iteration (15–350: v3.0 from scratch · 400, 450: v3.1 +50, +100)",
+   "x_label_zh": "累计迭代轮数（15–350：v3.0 从零训练 · 400、450：v3.1 续训 +50、+100）",
+   "series": [
+    {
+     "key": "ind",
+     "name": "6 industrial mech",
+     "name_zh": "6 族工业机理"
+    },
+    {
+     "key": "other",
+     "name": "shift-12x5 (drift)",
+     "name_zh": "永久漂移 12×5"
+    },
+    {
+     "key": "all",
+     "name": "synth-12x5",
+     "name_zh": "标准 12×5"
+    },
+    {
+     "key": "level",
+     "name": "fault-12x5",
+     "name_zh": "并发故障 12×5"
+    },
+    {
+     "key": "ho",
+     "name": "14 MIT mech",
+     "name_zh": "14 族留出机理"
+    },
+    {
+     "key": "blind",
+     "name": "unpaired-12x5 (blind)",
+     "name_zh": "盲控 12×5"
+    },
+    {
+     "key": "s24",
+     "name": "synth-24x10",
+     "name_zh": "大规模 24×10"
+    },
+    {
+     "key": "s48",
+     "name": "synth-48x20",
+     "name_zh": "超大规模 48×20"
+    }
+   ],
+   "refs": [
+    {
+     "name": "oracle MPC",
+     "name_zh": "oracle MPC",
+     "v": 100.0
+    },
+    {
+     "name": "Static-model MPC (6 industrial)",
+     "name_zh": "静态模型MPC（6 族工业机理）",
+     "v": 90.3
+    },
+    {
+     "name": "Static-model MPC (synth-12×5)",
+     "name_zh": "静态模型MPC（标准 12×5）",
+     "v": 69.8
+    }
+   ],
+   "points": [
+    [
+     15,
+     -14.2,
+     12.4,
+     -24.0,
+     -15.8,
+     -34.2,
+     -21.4,
+     -39.7,
+     -39.7
+    ],
+    [
+     50,
+     -3.2,
+     18.2,
+     -6.4,
+     -2.6,
+     -48.9,
+     -20.1,
+     -21.5,
+     -2.3
+    ],
+    [
+     100,
+     23.8,
+     58.5,
+     42.2,
+     25.4,
+     5.6,
+     -14.8,
+     8.0,
+     18.8
+    ],
+    [
+     150,
+     63.9,
+     67.0,
+     66.7,
+     30.5,
+     28.6,
+     -16.2,
+     21.4,
+     13.5
+    ],
+    [
+     200,
+     66.4,
+     68.8,
+     71.8,
+     31.6,
+     42.8,
+     -6.0,
+     23.1,
+     13.5
+    ],
+    [
+     250,
+     71.0,
+     71.5,
+     75.4,
+     40.3,
+     45.9,
+     7.7,
+     22.6,
+     10.5
+    ],
+    [
+     300,
+     79.1,
+     74.6,
+     76.4,
+     44.5,
+     43.5,
+     12.8,
+     26.6,
+     10.9
+    ],
+    [
+     350,
+     82.0,
+     75.1,
+     78.6,
+     46.1,
+     44.0,
+     16.9,
+     29.6,
+     11.7
+    ],
+    [
+     400,
+     83.1,
+     75.9,
+     79.6,
+     48.0,
+     46.6,
+     16.5,
+     29.6,
+     19.1
+    ],
+    [
+     450,
+     84.8,
+     74.7,
+     79.7,
+     44.4,
+     47.0,
+     27.8,
+     33.6,
+     13.7
+    ]
+   ]
+  },
   {
    "label": "DenseAPC v2.1 · 25M (5090)",
    "label_zh": "DenseAPC v2.1 · 25M 全规模（5090）",
