@@ -428,6 +428,9 @@ def test_v3_muon_adamw_param_partition_and_train_status():
     assert len(seen_ids) == len(set(seen_ids)), "Duplicate parameter in MuonAdamW groups"
     assert set(seen_ids) == all_ids, "Missing trainable parameters in MuonAdamW groups"
     assert kinds == {"muon", "adamw"}
+    opt_aw = build_muon_adamw(policy, aux, lr=4e-4, routing_lr_mult=1.5, opt_kind="adamw")
+    assert isinstance(opt_aw, torch.optim.AdamW)
+    assert {id(p) for pg in opt_aw.param_groups for p in pg["params"]} == all_ids
     assert train_status._is_train_cmd(["python", "-m", "aio.dense_v3_train", "--out", "/tmp/x"])
 
 
