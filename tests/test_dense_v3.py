@@ -429,3 +429,123 @@ def test_v3_muon_adamw_param_partition_and_train_status():
     assert set(seen_ids) == all_ids, "Missing trainable parameters in MuonAdamW groups"
     assert kinds == {"muon", "adamw"}
     assert train_status._is_train_cmd(["python", "-m", "aio.dense_v3_train", "--out", "/tmp/x"])
+
+
+def test_v31_edge_attention_warmstart_parity_and_gradients(tmp_path):
+    torch.manual_seed(17)
+    lags = (1, 2, 4, 8)
+    net = DenseAPCNetV3(d=64, n_layers=2, n_heads=4, d_pair=16, window=24, lags=lags, pair_lags=lags)
+    # Verify non-zero edge-attention weights keep exact forward_seq == forward_step parity (<1e-4)
+    with torch.no_grad():
+        for name, p in net.named_parameters():
+            if any(t in name for t in ("att_c2m", "att_m2c", "pv_att_")):
+                p.normal_(0.0, 0.35)
+    net.eval()
+    B, T, ncv, nmv = 2, 24, 10, 4
+    cv_f = torch.randn(B, T, ncv, 20)
+    mv_f = torch.randn(B, T, nmv, 8)
+    pair = (torch.rand(B, T, ncv, nmv) > 0.7).float()
+    cm = torch.ones(B, T, ncv)
+    cm[:, :, -2:] = 0.0
+    mm = torch.ones(B, T, nmv)
+    with torch.no_grad():
+        mu_seq, ls_seq, _, _, zp_seq, _, _, _ = net.forward_seq(cv_f, mv_f, pair, cm, mm)
+        st = None
+        mus, lss = [], []
+        for t in range(T):
+            mt, lst, _, _, _, st = net.forward_step(cv_f[:, t], mv_f[:, t], pair[:, t], cm[:, t], mm[:, t], st)
+            mus.append(mt)
+            lss.append(lst)
+        assert float((mu_seq - torch.stack(mus, dim=1)).abs().max().item()) < 1e-4
+        assert float((ls_seq - torch.stack(lss, dim=1)).abs().max().item()) < 1e-4
+
+    # Verify v3.0 legacy checkpoint (missing att_* / pv_att_*) loads cleanly via load_dense_v3_policy
+    net_v30 = DenseAPCNetV3(d=64, n_layers=2, n_heads=4, d_pair=16, window=24, lags=lags, pair_lags=lags)
+    sd_v30 = {k: v for k, v in net_v30.state_dict().items() if not any(t in k for t in ("att_c2m", "att_m2c", "pv_att_"))}
+    ck_path = tmp_path / "legacy_v30.pt"
+    torch.save({"arch": "dense_apc_v3", "policy_cfg": net_v30.config(), "policy": sd_v30, "meta": {}}, ck_path)
+    loaded, _ = load_dense_v3_policy(str(ck_path), device="cpu")
+    with torch.no_grad():
+        m0, *_ = net_v30.forward_seq(cv_f, mv_f, pair, cm, mm)
+        m1, *_ = loaded.forward_seq(cv_f, mv_f, pair, cm, mm)
+    assert torch.allclose(m0, m1, atol=1e-6)
+
+
+def test_v31_dual_clip_joint_forks_and_target_std_anchor():
+    torch.manual_seed(23)
+    dev = torch.device("cpu")
+    factory = NoDiffEnvFactory(
+        mixture="stage13_h5",
+        size_weights=[(12, 5, 1.0)],
+        batch_by_size={(12, 5): 4},
+        mech_prob=0.0,
+        unpaired_prob=0.25,
+        faults_prob=0.3,
+        teacher_mode=None,
+        precompute_baselines=False,
+        base_seed=20_000_055,
+    )
+    ready = factory.build_one(force_mech=False)
+    policy = DenseAPCNetV3(d=64, n_layers=2, n_heads=4, d_pair=16, window=48, lags=(1, 2, 4, 8)).to(dev)
+    # Push log_std bias high to verify target-std anchor pulls it down cleanly
+    with torch.no_grad():
+        policy.log_std_head[-1].bias.fill_(-1.25)
+    policy_ema = copy.deepcopy(policy).to(dev)
+    aux = AuxWorldHeadsV3(d=64, d_pair_in=16, d_pair=32).to(dev)
+    opt = build_muon_adamw(policy, aux, lr=5e-4, muon_lr_mult=4.0, routing_lr_mult=6.0)
+
+    ep = collect_base_and_tree(
+        ready,
+        policy,
+        steps=180,
+        device=dev,
+        amp=False,
+        mode="policy",
+        replan_every=4,
+        do_tree=True,
+        n_forks=2,
+        fork_batch=2,
+        fork_k=6,
+        fork_horizon=24,
+        rng=torch.Generator().manual_seed(7),
+    )
+    assert "zon_viol" in ep and len(ep["tree_records"]) == 2
+    st0 = train_tree_rl_step(
+        policy,
+        policy_ema,
+        opt,
+        ep,
+        ep["tree_records"],
+        micro_units=1,
+        ppo_coef=0.35,
+        awr_coef=0.50,
+        kl_coef=0.25,
+        ent_coef=0.0,
+        target_std=0.16,
+        std_anchor_coef=0.06,
+        snap_old_lp=True,
+        amp=False,
+        device=dev,
+    )
+    assert st0["approx_kl"] == 0.0
+    assert abs(st0["l_ppo"]) < 1e-4
+    st1 = train_tree_rl_step(
+        policy,
+        policy_ema,
+        opt,
+        ep,
+        ep["tree_records"],
+        micro_units=1,
+        ppo_coef=0.35,
+        awr_coef=0.50,
+        kl_coef=0.25,
+        ent_coef=0.0,
+        target_std=0.16,
+        std_anchor_coef=0.06,
+        snap_old_lp=False,
+        amp=False,
+        device=dev,
+    )
+    assert all(torch.isfinite(torch.tensor(v)) for v in st1.values())
+    assert float(policy.log_std_head[-1].bias.item()) < -1.25
+

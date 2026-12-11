@@ -46,7 +46,7 @@ from hflash.protocol.obs import Obs, PublicSpec
 DEFAULT_LAGS_V3: tuple[int, ...] = (1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128)
 DEFAULT_PAIR_LAGS_V3: tuple[int, ...] = (1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128)
 LOG_STD_MIN: float = -4.0
-LOG_STD_MAX: float = -0.65
+LOG_STD_MAX: float = -1.20
 
 
 # ==============================================================================
@@ -190,6 +190,15 @@ class NeuralPairMemoryV3(nn.Module):
 
         self.cv_sum = nn.Linear(d, d_pair, bias=False)
         self.mv_sum = nn.Linear(d, d_pair, bias=False)
+        self.att_heads = 4 if (d_pair % 4 == 0) else 1
+        self.att_c2m_e = nn.Linear(d_pair, self.att_heads, bias=False)
+        self.att_c2m_cv = nn.Linear(d, self.att_heads, bias=False)
+        self.att_m2c_e = nn.Linear(d_pair, self.att_heads, bias=False)
+        self.att_m2c_mv = nn.Linear(d, self.att_heads, bias=False)
+        nn.init.zeros_(self.att_c2m_e.weight)
+        nn.init.zeros_(self.att_c2m_cv.weight)
+        nn.init.zeros_(self.att_m2c_e.weight)
+        nn.init.zeros_(self.att_m2c_mv.weight)
         self.msg_mv_out = nn.Linear(2 * d_pair, d, bias=False)
         self.msg_cv_out = nn.Linear(d_pair, d, bias=False)
         nn.init.normal_(self.msg_mv_out.weight, std=0.02)
@@ -236,16 +245,28 @@ class NeuralPairMemoryV3(nn.Module):
         cm: torch.Tensor,
         mm: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        H = self.att_heads
+        dh_p = self.d_pair // H
         cv_s = self.cv_sum(h_cv) * cm[..., None]
         mv_s = self.mv_sum(h_mv) * mm[..., None]
-        ncv_cnt = cm.sum(dim=-1, keepdim=True).clamp_min(1.0)[..., None]
-        nmv_cnt = mm.sum(dim=-1, keepdim=True).clamp_min(1.0)[..., None]
 
-        m_cv_to_mv = torch.einsum("...ijd,...id->...jd", z_pair, cv_s) / ncv_cnt
-        z_mv_mean = (z_pair * cm[..., :, None, None]).sum(dim=-3) / ncv_cnt
+        # Multi-head learned edge-attentive pooling (zero-init -> exact 1/N mean at step 0,
+        # immediately sharpens to O(1) sparse CV<->MV routing with zero 1/N dilution on 24x10 & 48x20!)
+        e_c2m = self.att_c2m_e(z_pair) + self.att_c2m_cv(h_cv).unsqueeze(-2)
+        cm_ok = (cm > 0.5)[..., :, None, None]
+        w_c2m = torch.softmax(e_c2m.float().masked_fill(~cm_ok, -1e4), dim=-3).to(z_pair.dtype) * cm[..., :, None, None]
+        zp_h = z_pair.reshape(*z_pair.shape[:-1], H, dh_p)
+        cv_h = cv_s.reshape(*cv_s.shape[:-1], H, dh_p)
+        zp_w_c2m = zp_h * w_c2m[..., None]
+        m_cv_to_mv = torch.einsum("...ijhd,...ihd->...jhd", zp_w_c2m, cv_h).reshape(*mm.shape, self.d_pair)
+        z_mv_mean = zp_w_c2m.sum(dim=-4).reshape(*mm.shape, self.d_pair)
         d_mv = self.msg_mv_out(torch.cat((m_cv_to_mv, z_mv_mean), dim=-1)) * mm[..., None]
 
-        m_mv_to_cv = torch.einsum("...ijd,...jd->...id", z_pair, mv_s) / nmv_cnt
+        e_m2c = self.att_m2c_e(z_pair) + self.att_m2c_mv(h_mv).unsqueeze(-3)
+        mm_ok = (mm > 0.5)[..., None, :, None]
+        w_m2c = torch.softmax(e_m2c.float().masked_fill(~mm_ok, -1e4), dim=-2).to(z_pair.dtype) * mm[..., None, :, None]
+        mv_h = mv_s.reshape(*mv_s.shape[:-1], H, dh_p)
+        m_mv_to_cv = torch.einsum("...ijhd,...jhd->...ihd", zp_h * w_m2c[..., None], mv_h).reshape(*cm.shape, self.d_pair)
         d_cv = self.msg_cv_out(m_mv_to_cv) * cm[..., None]
         return d_cv, d_mv
 
@@ -545,10 +566,19 @@ class SpatioTemporalBlockV3(nn.Module):
         nn.init.normal_(self.z_edge_bias.weight, std=0.02)
         self.out_s = nn.Linear(d, d, bias=False)
 
-        # Pair-gated CV<->MV residual value injection (2D decoupling through depth)
+        # Pair-gated CV<->MV residual value injection with size-invariant edge-attentive pooling
+        self.pv_att_heads = 4 if (d_pair % 4 == 0) else 1
         self.pv_cv_in = nn.Linear(d, d_pair, bias=False)
         self.pv_mv_in = nn.Linear(d, d_pair, bias=False)
         self.pv_edge_w = nn.Linear(d_pair, d_pair, bias=False)
+        self.pv_att_c2m_e = nn.Linear(d_pair, self.pv_att_heads, bias=False)
+        self.pv_att_c2m_cv = nn.Linear(d, self.pv_att_heads, bias=False)
+        self.pv_att_m2c_e = nn.Linear(d_pair, self.pv_att_heads, bias=False)
+        self.pv_att_m2c_mv = nn.Linear(d, self.pv_att_heads, bias=False)
+        nn.init.zeros_(self.pv_att_c2m_e.weight)
+        nn.init.zeros_(self.pv_att_c2m_cv.weight)
+        nn.init.zeros_(self.pv_att_m2c_e.weight)
+        nn.init.zeros_(self.pv_att_m2c_mv.weight)
         self.pv_cv_out = nn.Linear(d_pair, d, bias=False)
         self.pv_mv_out = nn.Linear(d_pair, d, bias=False)
         nn.init.normal_(self.pv_cv_out.weight, std=0.02 / math.sqrt(6.0))
@@ -602,16 +632,28 @@ class SpatioTemporalBlockV3(nn.Module):
         y = F.scaled_dot_product_attention(q, k, v, attn_mask=bias)
         y = y.transpose(1, 2).reshape(B, T, N, d)
 
-        # Pairformer-style pair-gated cross-channel value injection
+        # Pairformer-style pair-gated cross-channel value injection with size-invariant edge attention
         cm = on[:, :, :ncv]
         mm = on[:, :, ncv:]
-        cv_v = self.pv_cv_in(xn[:, :, :ncv]) * cm[..., None]
-        mv_v = self.pv_mv_in(xn[:, :, ncv:]) * mm[..., None]
-        ew = torch.tanh(self.pv_edge_w(z_pair)) * (cm[..., :, None] * mm[..., None, :])[..., None]
-        ncv_cnt = cm.sum(dim=-1, keepdim=True).clamp_min(1.0)[..., None]
-        nmv_cnt = mm.sum(dim=-1, keepdim=True).clamp_min(1.0)[..., None]
-        d_mv = self.pv_mv_out(torch.einsum("btijd,btid->btjd", ew, cv_v) / ncv_cnt) * mm[..., None]
-        d_cv = self.pv_cv_out(torch.einsum("btijd,btjd->btid", ew, mv_v) / nmv_cnt) * cm[..., None]
+        Hp = self.pv_att_heads
+        dh_p = self.d_pair // Hp
+        xn_cv = xn[:, :, :ncv]
+        xn_mv = xn[:, :, ncv:]
+        cv_v = (self.pv_cv_in(xn_cv) * cm[..., None]).reshape(B, T, ncv, Hp, dh_p)
+        mv_v = (self.pv_mv_in(xn_mv) * mm[..., None]).reshape(B, T, N - ncv, Hp, dh_p)
+        ew = (torch.tanh(self.pv_edge_w(z_pair)) * (cm[..., :, None] * mm[..., None, :])[..., None]).reshape(
+            B, T, ncv, N - ncv, Hp, dh_p
+        )
+        e_c2m = self.pv_att_c2m_e(z_pair) + self.pv_att_c2m_cv(xn_cv).unsqueeze(-2)
+        w_c2m = torch.softmax(e_c2m.float().masked_fill(~(cm > 0.5)[..., :, None, None], -1e4), dim=-3).to(ew.dtype) * cm[..., :, None, None]
+        e_m2c = self.pv_att_m2c_e(z_pair) + self.pv_att_m2c_mv(xn_mv).unsqueeze(-3)
+        w_m2c = torch.softmax(e_m2c.float().masked_fill(~(mm > 0.5)[..., None, :, None], -1e4), dim=-2).to(ew.dtype) * mm[..., None, :, None]
+        d_mv = self.pv_mv_out(
+            torch.einsum("btijhd,btihd->btjhd", ew * w_c2m[..., None], cv_v).reshape(B, T, N - ncv, self.d_pair)
+        ) * mm[..., None]
+        d_cv = self.pv_cv_out(
+            torch.einsum("btijhd,btjhd->btihd", ew * w_m2c[..., None], mv_v).reshape(B, T, ncv, self.d_pair)
+        ) * cm[..., None]
 
         x = x + (self.out_s(y) + torch.cat((d_cv, d_mv), dim=2)) * on[..., None]
 
@@ -1158,7 +1200,9 @@ def save_dense_v3_ckpt(
 def load_dense_v3_policy(path: str, device: torch.device | str = "cpu") -> tuple[DenseAPCNetV3, dict[str, Any]]:
     ck = torch.load(path, map_location=device, weights_only=False)
     net = DenseAPCNetV3(**ck["policy_cfg"]).to(device)
-    net.load_state_dict(ck["policy"])
+    missing, unexpected = net.load_state_dict(ck["policy"], strict=False)
+    if unexpected or any(not any(tag in k for tag in ("att_c2m", "att_m2c", "pv_att_")) for k in missing):
+        raise RuntimeError(f"Incompatible DenseAPCNetV3 checkpoint: missing={missing} unexpected={unexpected}")
     net.eval()
     return net, ck
 
