@@ -278,7 +278,8 @@ class NeuralPairMemoryV3(nn.Module):
         *,
         pair_state0: Optional[PairCache] = None,
         ema_block: int = 128,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, PairCache]:
+        need_output: bool = True,
+    ) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor], PairCache]:
         B, T, ncv, _ = h_cv.shape
         nmv = h_mv.shape[2]
         dev, dt = h_cv.device, h_cv.dtype
@@ -331,12 +332,15 @@ class NeuralPairMemoryV3(nn.Module):
                 P_car = gam[:, None] ** (ar.float() + 1.0)[None, :]
                 e_mat = torch.bmm(u_mat, M.transpose(1, 2)) + e_c.unsqueeze(-1) * P_car.unsqueeze(1)
                 e_c = e_mat[:, :, -1]
-                e_chunks.append(e_mat.reshape(C, B, ncv, nmv, Lc).permute(1, 4, 2, 3, 0))
+                if need_output:
+                    e_chunks.append(e_mat.reshape(C, B, ncv, nmv, Lc).permute(1, 4, 2, 3, 0))
 
-        e_seq = torch.cat(e_chunks, dim=1)
         e_final = e_c.transpose(0, 1).reshape(B, ncv, nmv, C)
         end_cache = self._pack_cache_from_seq(e_final, k_pad, prev_filled, T)
+        if not need_output:
+            return None, None, None, end_cache
 
+        e_seq = torch.cat(e_chunks, dim=1)
         z_in = torch.cat((e_seq.to(dt), pair_pub.to(dt).unsqueeze(-1)), dim=-1)
         z_pair = self.out_proj(z_in) * (cm[..., :, None] * mm[..., None, :])[..., None]
         d_cv, d_mv = self._node_messages(h_cv, h_mv, z_pair, cm, mm)
@@ -923,6 +927,57 @@ class DenseAPCNetV3(nn.Module):
         log_std = self.log_std_head(h_mv)[..., 0].clamp(LOG_STD_MIN, LOG_STD_MAX) * mv_mask + (-2.2) * (1.0 - mv_mask)
         return mu, log_std
 
+    @torch.no_grad()
+    def warmup_prefix_state(
+        self,
+        cv_feat: torch.Tensor,
+        mv_feat: torch.Tensor,
+        pairing: torch.Tensor,
+        cv_mask: torch.Tensor,
+        mv_mask: torch.Tensor,
+        *,
+        gru_h0: Optional[torch.Tensor] = None,
+        ms_ema0: Optional[torch.Tensor] = None,
+        pair_state0: Optional[PairCache] = None,
+        chunk_len: int = 128,
+    ) -> tuple[torch.Tensor, torch.Tensor, PairCache]:
+        """Compute ONLY exact recurrent prefix states `(gru_hn, ms_end, pair_end)` in chunks,
+        skipping all Transformer blocks & pair projections (~20x lower FLOPs/VRAM on 720-step prefixes).
+        """
+        B, T, ncv, _ = cv_feat.shape
+        nmv = mv_feat.shape[2]
+        N = ncv + nmv
+        assert T > 0, "warmup_prefix_state requires T > 0"
+        gh = gru_h0
+        ms = ms_ema0
+        ps = pair_state0
+        step_c = max(1, int(chunk_len))
+        for s0 in range(0, T, step_c):
+            s1 = min(s0 + step_c, T)
+            Lc = s1 - s0
+            x, on = self._embed(
+                cv_feat[:, s0:s1], mv_feat[:, s0:s1], cv_mask[:, s0:s1], mv_mask[:, s0:s1]
+            )
+            xg = self.gru_norm(x).transpose(1, 2).reshape(B * N, Lc, self.d)
+            with torch.amp.autocast(device_type=x.device.type, enabled=False):
+                g_out, gh = self.gru(xg.float(), gh.float() if gh is not None else None)
+            g_out = g_out.to(x.dtype).reshape(B, N, Lc, self.d).transpose(1, 2)
+            ms_delta, ms = self.ms_mem.forward_seq(x, on, state0=ms)
+            x = x + (self.gru_out(g_out) + ms_delta) * on[..., None]
+            _, _, _, ps = self.pair_mem.forward_seq(
+                x[:, :, :ncv],
+                x[:, :, ncv:],
+                pairing[:, s0:s1],
+                cv_mask[:, s0:s1],
+                mv_mask[:, s0:s1],
+                pair_state0=ps,
+                need_output=False,
+            )
+            if x.device.type == "cuda":
+                torch.cuda.synchronize(x.device)
+        assert gh is not None and ms is not None and ps is not None
+        return gh, ms, ps
+
     def forward_seq(
         self,
         cv_feat: torch.Tensor,
@@ -1105,7 +1160,7 @@ class DenseAPCControllerV3:
         if self.max_batch is not None:
             eff_max_b = max(1, int(self.max_batch))
         elif self.device.type == "cuda":
-            eff_max_b = 4 if ncv >= 40 else (16 if ncv >= 20 else 32)
+            eff_max_b = 4 if ncv >= 40 else (8 if ncv >= 20 else 16)
         else:
             eff_max_b = B
 

@@ -549,3 +549,57 @@ def test_v31_dual_clip_joint_forks_and_target_std_anchor():
     assert all(torch.isfinite(torch.tensor(v)) for v in st1.values())
     assert float(policy.log_std_head[-1].bias.item()) < -1.25
 
+
+def test_v31_warmup_prefix_state_exact_parity_and_branch_chunk():
+    torch.manual_seed(31)
+    lags = (1, 2, 4, 8, 12)
+    net = DenseAPCNetV3(d=64, n_layers=2, n_heads=4, d_pair=16, window=24, lags=lags, pair_lags=lags)
+    net.eval()
+    B, T_pref, T_tail, ncv, nmv = 2, 37, 20, 10, 4
+    T = T_pref + T_tail
+    cv_f = torch.randn(B, T, ncv, 20)
+    mv_f = torch.randn(B, T, nmv, 8)
+    pair = (torch.rand(B, T, ncv, nmv) > 0.65).float()
+    cm = torch.ones(B, T, ncv)
+    cm[:, :, -1] = 0.0
+    mm = torch.ones(B, T, nmv)
+
+    with torch.no_grad():
+        _, _, _, _, _, gh_ref, ms_ref, ps_ref = net.forward_seq(
+            cv_f[:, :T_pref], mv_f[:, :T_pref], pair[:, :T_pref], cm[:, :T_pref], mm[:, :T_pref]
+        )
+        gh_fast, ms_fast, ps_fast = net.warmup_prefix_state(
+            cv_f[:, :T_pref], mv_f[:, :T_pref], pair[:, :T_pref], cm[:, :T_pref], mm[:, :T_pref], chunk_len=13
+        )
+        assert float((gh_ref - gh_fast).abs().max().item()) < 1e-5
+        assert float((ms_ref - ms_fast).abs().max().item()) < 1e-5
+        assert float((ps_ref.ema - ps_fast.ema).abs().max().item()) < 1e-5
+        assert float((ps_ref.km_ring - ps_fast.km_ring).abs().max().item()) < 1e-5
+        assert ps_ref.ptr == ps_fast.ptr and ps_ref.filled == ps_fast.filled
+
+        mu_ref, lstd_ref, *_ = net.forward_seq(
+            cv_f[:, T_pref:],
+            mv_f[:, T_pref:],
+            pair[:, T_pref:],
+            cm[:, T_pref:],
+            mm[:, T_pref:],
+            gru_h0=gh_ref,
+            ms_ema0=ms_ref,
+            pair_state0=ps_ref,
+            t_offset=T_pref,
+        )
+        mu_fast, lstd_fast, *_ = net.forward_seq(
+            cv_f[:, T_pref:],
+            mv_f[:, T_pref:],
+            pair[:, T_pref:],
+            cm[:, T_pref:],
+            mm[:, T_pref:],
+            gru_h0=gh_fast,
+            ms_ema0=ms_fast,
+            pair_state0=ps_fast,
+            t_offset=T_pref,
+        )
+        assert float((mu_ref - mu_fast).abs().max().item()) < 1e-5
+        assert float((lstd_ref - lstd_fast).abs().max().item()) < 1e-5
+
+
