@@ -705,7 +705,8 @@ class SpatioTemporalBlockV3(nn.Module):
             ti = torch.arange(T, device=x.device)
             diff = ti[:, None] - ti[None, :]
             cmask = (diff >= 0) & (diff < self.window)
-            yt = F.scaled_dot_product_attention(q, k, v, attn_mask=cmask)
+            cbias = torch.zeros((T, T), device=x.device, dtype=q.dtype).masked_fill(~cmask, -1e4)
+            yt = F.scaled_dot_product_attention(q, k, v, attn_mask=cbias)
         yt = yt.transpose(1, 2).reshape(B, N, T, d).transpose(1, 2)
         x = x + self.out_t(yt) * on[..., None]
 
