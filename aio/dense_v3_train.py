@@ -491,11 +491,12 @@ def collect_base_and_tree(
     gamma: float = 0.99,
     cuda_sync_every: int = 16,
     wddm_yield_ms: float = 0.0,
+    sim_device: str = "auto",
     rng: Optional[torch.Generator] = None,
 ) -> dict[str, Any]:
-    """Run high-throughput base rollout (CPU ODE for mech, GPU for linear) + parallel cloned-tree RL."""
+    """Run high-throughput base rollout (CPU ODE for mech, GPU or CPU for linear) + parallel cloned-tree RL."""
     is_mech = bool(ready.is_mech)
-    sim_dev = torch.device("cpu") if is_mech else device
+    sim_dev = torch.device("cpu") if (is_mech or sim_device == "cpu") else device
     batch = ready.batch.to(sim_dev)
     B, ncv, nmv = batch.n, batch.ncv, batch.nmv
     N_tok = ncv + nmv
@@ -1120,6 +1121,7 @@ def train_base_step(
     amp: bool,
     device: torch.device,
     wddm_yield_ms: float = 0.0,
+    sync_layers: bool = False,
 ) -> dict[str, float]:
     """Micro-batched parallel `(B, T)` update: Oracle-Gap-Gated Causal Oracle + World-Model + EMA TR."""
     B, T = ep["B"], ep["T"]
@@ -1180,6 +1182,7 @@ def train_base_step(
                     ms_ema0=e_ms0,
                     pair_state0=e_ps0,
                     t_offset=s_start,
+                    sync_layers=sync_layers,
                 )
                 a_ema = torch.tanh(mu_e[:, ctx:].float()) * mm_full[:, t0:t1]
                 del mu_e, e_gh0, e_ms0, e_ps0
@@ -1206,6 +1209,7 @@ def train_base_step(
                 pair_state0=ps0,
                 t_offset=s_start,
                 grad_ckpt=True,
+                sync_layers=sync_layers,
             )
         _cuda_sync_yield(device, wddm_yield_ms)
 
@@ -1285,6 +1289,7 @@ def train_tree_rl_step(
     snap_old_lp: bool = False,
     max_branch_chunk: Optional[int] = None,
     wddm_yield_ms: float = 0.0,
+    sync_layers: bool = False,
     amp: bool,
     device: torch.device,
 ) -> dict[str, float]:
@@ -1410,7 +1415,7 @@ def train_tree_rl_step(
 
                 with torch.no_grad(), torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp and device.type == "cuda"):
                     mu_ema_all, lstd_ema_all, _, _, _, _, _, _ = policy_ema.forward_seq(
-                        cv_in, mv_in, pr_in, cm_in, mm_in, gru_h0=e_gh0, ms_ema0=e_ms0, pair_state0=e_ps0, t_offset=s_start
+                        cv_in, mv_in, pr_in, cm_in, mm_in, gru_h0=e_gh0, ms_ema0=e_ms0, pair_state0=e_ps0, t_offset=s_start, sync_layers=sync_layers
                     )
                     mu_ema = mu_ema_all[:, ctx:].float().reshape(Bu, Kg, H_f, ep["nmv"])
                     lstd_ema = lstd_ema_all[:, ctx:].float().reshape(Bu, Kg, H_f, ep["nmv"])
@@ -1419,7 +1424,7 @@ def train_tree_rl_step(
 
                 with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp and device.type == "cuda"):
                     mu_all, lstd_all, _, _, _, _, _, _ = policy.forward_seq(
-                        cv_in, mv_in, pr_in, cm_in, mm_in, gru_h0=gh0, ms_ema0=ms0, pair_state0=ps0, t_offset=s_start, grad_ckpt=True
+                        cv_in, mv_in, pr_in, cm_in, mm_in, gru_h0=gh0, ms_ema0=ms0, pair_state0=ps0, t_offset=s_start, grad_ckpt=True, sync_layers=sync_layers
                     )
                 _cuda_sync_yield(device, wddm_yield_ms)
 
@@ -1540,6 +1545,7 @@ def evaluate_aiogym_bench_v3(
     suites: tuple[tuple[str, int, str], ...] = FULL_8TRACK_SUITES_720,
     steps: int = 720,
     cached_batches: Optional[dict[str, Any]] = None,
+    sim_device: str = "auto",
 ) -> dict[str, dict[str, float]]:
     policy.eval()
     _maybe_trim_cuda_cache(device, force=True)
@@ -1566,7 +1572,7 @@ def evaluate_aiogym_bench_v3(
                 batches_cpu = build_suite_batches(name, n_units=n_units, n_windows=1, device="cpu")
             if cached_batches is not None:
                 cached_batches[name] = batches_cpu
-        run_batches = batches_cpu if name.startswith("mech-") else [b.to(device) for b in batches_cpu]
+        run_batches = batches_cpu if (name.startswith("mech-") or sim_device == "cpu") else [b.to(device) for b in batches_cpu]
         ctl = DenseAPCControllerV3(policy, device=device, amp=True)
         res = PublicRunner(unpaired=(name == "unpaired-12x5")).run(run_batches, ctl, steps=eff_steps)
         ul = res.unit_losses.detach().cpu().numpy()
@@ -1642,6 +1648,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--cuda-sync-every", type=int, default=16)
     ap.add_argument("--max-branch-chunk", type=int, default=0)
     ap.add_argument("--wddm-yield-ms", type=float, default=0.0)
+    ap.add_argument("--sim-device", type=str, default="auto", choices=["auto", "cpu", "cuda"])
+    ap.add_argument("--sync-layers", action="store_true", default=False)
     ap.add_argument("--save-every", type=int, default=15)
     ap.add_argument("--gamma", type=float, default=0.99)
     ap.add_argument("--oracle-coef", type=float, default=1.0)
@@ -1849,6 +1857,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 gamma=args.gamma,
                 cuda_sync_every=args.cuda_sync_every,
                 wddm_yield_ms=args.wddm_yield_ms,
+                sim_device=args.sim_device,
                 rng=rng,
             )
             iter_steps = ep["B"] * ep["T"] + int(ep["tree_env_steps"])
@@ -1879,6 +1888,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                         snap_old_lp=(ep_idx == 0),
                         max_branch_chunk=(args.max_branch_chunk if args.max_branch_chunk > 0 else None),
                         wddm_yield_ms=args.wddm_yield_ms,
+                        sync_layers=args.sync_layers,
                         amp=args.amp,
                         device=device,
                     )
@@ -1911,6 +1921,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     amp=args.amp,
                     device=device,
                     wddm_yield_ms=args.wddm_yield_ms,
+                    sync_layers=args.sync_layers,
                 )
                 base_stats.append(st_b)
 
@@ -2003,7 +2014,13 @@ def main(argv: Optional[list[str]] = None) -> int:
                 use_ema_eval = bool(args.eval_ema and it > args.warmup_iters)
                 eval_pol = policy_ema if use_ema_eval else policy
                 ev = evaluate_aiogym_bench_v3(
-                    eval_pol, Path(args.refs_dir), device, suites=eval_suites, steps=720, cached_batches=eval_cache
+                    eval_pol,
+                    Path(args.refs_dir),
+                    device,
+                    suites=eval_suites,
+                    steps=720,
+                    cached_batches=eval_cache,
+                    sim_device=args.sim_device,
                 )
                 dt_ev = time.time() - t_e0
                 main_scores = [v["score"] for k, v in ev.items() if k != "unpaired-12x5"]

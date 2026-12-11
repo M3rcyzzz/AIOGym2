@@ -991,6 +991,7 @@ class DenseAPCNetV3(nn.Module):
         pair_state0: Optional[PairCache] = None,
         t_offset: int = 0,
         grad_ckpt: bool = False,
+        sync_layers: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, PairCache]:
         """Full sequence forward -> `(mu, log_std, h_cv, h_mv, z_pair, gru_hn, ms_end, pair_end)`."""
         B, T, ncv, _ = cv_feat.shape
@@ -1028,6 +1029,10 @@ class DenseAPCNetV3(nn.Module):
                 )
             else:
                 x = blk.forward_seq(x, on, pair_sym, z_pair, ncv, t_offset=t_offset)
+            if sync_layers and x.device.type == "cuda" and (li % 2 == 1):
+                torch.cuda.synchronize(x.device)
+                if x.requires_grad:
+                    x.register_hook(lambda g: (torch.cuda.synchronize(g.device), g)[1])
 
         x = self.final_norm(x) * on[..., None]
         h_cv = x[:, :, :ncv]
