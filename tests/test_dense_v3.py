@@ -603,3 +603,78 @@ def test_v31_warmup_prefix_state_exact_parity_and_branch_chunk():
         assert float((lstd_ref - lstd_fast).abs().max().item()) < 1e-5
 
 
+def test_v31_sim_device_cpu_and_sync_layers():
+    torch.manual_seed(41)
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    factory = NoDiffEnvFactory(
+        mixture="stage13_h5",
+        size_weights=[(12, 5, 1.0)],
+        batch_by_size={(12, 5): 2},
+        mech_prob=0.0,
+        unpaired_prob=0.0,
+        faults_prob=0.2,
+        teacher_mode=None,
+        precompute_baselines=False,
+        base_seed=20_000_077,
+    )
+    ready = factory.build_one(force_mech=False)
+    policy = DenseAPCNetV3(d=64, n_layers=4, n_heads=4, d_pair=16, window=32, lags=(1, 2, 4, 8)).to(dev)
+    policy_ema = copy.deepcopy(policy).to(dev)
+    aux = AuxWorldHeadsV3(d=64, d_pair_in=16, d_pair=32).to(dev)
+    opt = build_muon_adamw(policy, aux, lr=3e-4)
+
+    ep = collect_base_and_tree(
+        ready,
+        policy,
+        steps=64,
+        device=dev,
+        amp=False,
+        mode="policy",
+        replan_every=4,
+        do_tree=True,
+        n_forks=1,
+        fork_batch=2,
+        fork_k=4,
+        fork_horizon=20,
+        sim_device="cpu",
+        rng=torch.Generator().manual_seed(9),
+    )
+    assert len(ep["tree_records"]) == 1
+    st_b = train_base_step(
+        policy,
+        policy_ema,
+        aux,
+        opt,
+        ep,
+        chunk_len=32,
+        micro_batch=2,
+        oracle_coef=1.0,
+        world_coef=0.35,
+        tr_coef=0.2,
+        blind_dag_start=24,
+        blind_dag_mult=0.5,
+        tail_weight_max=4.0,
+        amp=False,
+        device=dev,
+        sync_layers=True,
+    )
+    st_r = train_tree_rl_step(
+        policy,
+        policy_ema,
+        opt,
+        ep,
+        ep["tree_records"],
+        micro_units=1,
+        ppo_coef=0.35,
+        awr_coef=0.50,
+        kl_coef=0.25,
+        snap_old_lp=True,
+        max_branch_chunk=1,
+        sync_layers=True,
+        amp=False,
+        device=dev,
+    )
+    assert torch.isfinite(torch.tensor(st_b["l_orc"])) and torch.isfinite(torch.tensor(st_r["l_ppo"]))
+
+
+
