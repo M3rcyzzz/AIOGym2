@@ -112,8 +112,10 @@ def build_muon_adamw(
     muon_mom: float = 0.95,
     muon_lr_mult: float = 4.0,
     routing_lr_mult: float = 6.0,
-) -> MuonAdamW:
-    """Hybrid Muon (2D Transformer/pair/FFN hidden weights, Moonlight-matched 4x LR) + decoupled AdamW."""
+    opt_kind: str = "muon",
+) -> torch.optim.Optimizer:
+    """Hybrid Muon (2D Transformer/pair/FFN hidden weights, Moonlight-matched 4x LR) or pure decoupled AdamW."""
+    use_muon = str(opt_kind).lower() == "muon"
     muon_params: list[nn.Parameter] = []
     adam_decay: list[nn.Parameter] = []
     adam_nodecay: list[nn.Parameter] = []
@@ -138,7 +140,7 @@ def build_muon_adamw(
             continue
         if any(k in name for k in routing_keys):
             adam_routing.append(p)
-        elif p.ndim == 2 and not name.startswith(non_muon_prefixes) and min(p.shape) >= 16:
+        elif use_muon and p.ndim == 2 and not name.startswith(non_muon_prefixes) and min(p.shape) >= 16:
             muon_params.append(p)
         elif p.ndim >= 2:
             adam_decay.append(p)
@@ -179,6 +181,8 @@ def build_muon_adamw(
                 "weight_decay": 0.0,
             }
         )
+    if not use_muon:
+        return torch.optim.AdamW(groups, lr=lr, betas=(0.9, 0.95))
     return MuonAdamW(groups, lr=lr)
 
 
@@ -1676,6 +1680,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--replay-cap", type=int, default=12)
     ap.add_argument("--tau-ema", type=float, default=0.02)
     ap.add_argument("--lr", type=float, default=2e-4)
+    ap.add_argument("--opt", type=str, default="muon", choices=["muon", "adamw"])
     ap.add_argument("--muon-lr-mult", type=float, default=4.0)
     ap.add_argument("--routing-lr-mult", type=float, default=6.0)
     ap.add_argument("--lr-min-frac", type=float, default=0.12)
@@ -1715,6 +1720,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         lr=args.lr,
         muon_lr_mult=args.muon_lr_mult,
         routing_lr_mult=args.routing_lr_mult,
+        opt_kind=args.opt,
     )
 
     start_iter = 0
@@ -1752,7 +1758,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     print(
         f"[DenseAPC v3] device={device} | policy={n_pol/1e6:.2f}M (pure neural, 0 formulas) | aux={n_aux/1e6:.2f}M | "
         f"B={args.batch_12}/{args.batch_24}/{args.batch_48} mech={args.mech_batch}(CPU) | "
-        f"tree K={args.fork_k} H={args.fork_horizon} | MuonAdamW lr={args.lr} | quiet='{args.quiet_hours}' | out={out_dir}",
+        f"tree K={args.fork_k} H={args.fork_horizon} | {args.opt} lr={args.lr} | quiet='{args.quiet_hours}' | out={out_dir}",
         flush=True,
     )
 
