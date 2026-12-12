@@ -3,6 +3,8 @@ zero-formula Field Online Self-Adaptation (`FieldLoRALinear` + `OnlineFieldLearn
 and anti-forgetting Lab Sim-Flywheel (`flywheel_finetune`)."""
 from __future__ import annotations
 
+import copy
+
 import torch
 
 import hflash
@@ -76,8 +78,9 @@ def test_universal_balanced_factory_continuous_sizes_multimech_and_carryover():
         rng=torch.Generator().manual_seed(17),
     )
     assert ep["switch_k"] == 24
+    pol_ema = copy.deepcopy(pol).to(dev)
     st = train_base_step_m2(
-        pol, pol, aux, opt, ep, chunk_len=64, micro_batch=2, oracle_coef=1.0, world_coef=0.5, tr_coef=0.0, amp=False, device=dev
+        pol, pol_ema, aux, opt, ep, chunk_len=64, micro_batch=2, oracle_coef=1.0, world_coef=0.5, tr_coef=0.0, amp=False, device=dev
     )
     assert torch.isfinite(torch.tensor(st["l_world"])) and torch.isfinite(torch.tensor(st["l_orc"]))
 

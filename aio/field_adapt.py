@@ -161,12 +161,13 @@ def attach_field_lora(
     return attached
 
 
-def field_lora_parameters(net: nn.Module) -> list[nn.Parameter]:
+def field_lora_parameters(net: nn.Module, *, prefix: Optional[str] = None) -> list[nn.Parameter]:
     params: list[nn.Parameter] = []
-    for mod in net.modules():
+    for name, mod in net.named_modules():
         if isinstance(mod, FieldLoRALinear):
-            params.append(mod.lora_a)
-            params.append(mod.lora_b)
+            if prefix is None or name.startswith(prefix):
+                params.append(mod.lora_a)
+                params.append(mod.lora_b)
     return params
 
 
@@ -621,13 +622,17 @@ class OnlineFieldLearner:
         # Restore starting LoRA weights
         load_field_lora_state(self.net, cand_backup)
         lora_params = field_lora_parameters(self.net)
+        planner_lora_params = field_lora_parameters(self.net, prefix="planner.") or lora_params
 
-        def _eval_snapshot() -> tuple[float, float, float, float]:
+        def _eval_snapshot(
+            fixed_world: Optional[list[tuple[torch.Tensor, torch.Tensor]]] = None,
+        ) -> tuple[float, float, float, float, list[tuple[torch.Tensor, torch.Tensor]]]:
             self.net.eval()
             self.ttt_head.eval()
             tr_ttt, va_ttt, im_c, da_l = [], [], [], []
+            world_feats: list[tuple[torch.Tensor, torch.Tensor]] = []
             with torch.no_grad():
-                for (ep, t_s, t_v, T), a_base in zip(slices, base_anchors):
+                for idx_s, ((ep, t_s, t_v, T), a_base) in enumerate(zip(slices, base_anchors)):
                     with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=self.amp):
                         mu, _, h_cv, _, zp, _ = self.net.forward_seq(
                             ep.cv_obs[:, t_s:T].to(dev),
@@ -638,17 +643,20 @@ class OnlineFieldLearner:
                         )
                     mm_all = ep.mm[:, t_s:T].to(dev)
                     a_pol = torch.tanh(mu.float()) * mm_all
+                    hcv_f, zp_f = h_cv.float(), zp.float()
+                    world_feats.append((hcv_f.detach(), zp_f.detach()))
                     da_l.append(float(((a_pol - a_base).abs() * mm_all).sum().div(mm_all.sum().clamp_min(1.0)).item()))
                     L_tr = t_v - t_s
-                    tr_ttt.append(float(self._compute_ttt_loss(ep, h_cv[:, :L_tr].float(), zp[:, :L_tr].float(), ep.a_can[:, t_s:t_v].to(dev), t_s, t_v).item()))
+                    tr_ttt.append(float(self._compute_ttt_loss(ep, hcv_f[:, :L_tr], zp_f[:, :L_tr], ep.a_can[:, t_s:t_v].to(dev), t_s, t_v).item()))
                     if t_v < T:
-                        va_ttt.append(float(self._compute_ttt_loss(ep, h_cv[:, L_tr:].float(), zp[:, L_tr:].float(), ep.a_can[:, t_v:T].to(dev), t_v, T).item()))
+                        va_ttt.append(float(self._compute_ttt_loss(ep, hcv_f[:, L_tr:], zp_f[:, L_tr:], ep.a_can[:, t_v:T].to(dev), t_v, T).item()))
                     else:
                         va_ttt.append(tr_ttt[-1])
-                    im_c.append(float(self._compute_imagined_cost(ep, h_cv.float(), zp.float(), a_pol, t_s, T).item()))
-            return float(np.mean(tr_ttt)), float(np.mean(va_ttt)), float(np.mean(im_c)), float(np.mean(da_l))
+                    h_im, z_im = fixed_world[idx_s] if fixed_world is not None else (hcv_f, zp_f)
+                    im_c.append(float(self._compute_imagined_cost(ep, h_im, z_im, a_pol, t_s, T).item()))
+            return float(np.mean(tr_ttt)), float(np.mean(va_ttt)), float(np.mean(im_c)), float(np.mean(da_l)), world_feats
 
-        ttt_before, val_before, imag_before, _ = _eval_snapshot()
+        ttt_before, val_before, _, _, _ = _eval_snapshot()
 
         # Stage A: Self-supervised World-TTT (fit dynamics predictor + adapt LoRA memory/representations)
         if ttt_steps > 0:
@@ -683,22 +691,27 @@ class OnlineFieldLearner:
                 nn.utils.clip_grad_norm_(list(self.ttt_head.parameters()) + lora_params, 1.0)
                 opt_ttt.step()
 
-        # Re-baseline imagined cost using the freshly calibrated World-TTT head!
-        _, _, imag_cal_before, _ = _eval_snapshot()
+        # Re-baseline imagined cost & freeze Stage-A calibrated world features `(h_cv_cal, zp_cal)`!
+        _, _, imag_cal_before, _, cal_world_feats = _eval_snapshot()
 
-        # Stage B: Safe Trust-Region Policy Adaptation (freeze World-TTT head, optimize FieldLoRA only!)
+        # Stage B: Safe Trust-Region Policy Adaptation (freeze World-TTT head & backbone memory; optimize planner LoRA ONLY!)
         if policy_steps > 0:
             for p in self.ttt_head.parameters():
                 p.requires_grad_(False)
-            opt_pol = torch.optim.AdamW(lora_params, lr=self.lr_policy, weight_decay=1e-4)
+            planner_id_set = {id(p) for p in planner_lora_params}
+            for p in lora_params:
+                if id(p) not in planner_id_set:
+                    p.requires_grad_(False)
+
+            opt_pol = torch.optim.AdamW(planner_lora_params, lr=self.lr_policy, weight_decay=1e-4)
             self.net.train()
             self.ttt_head.eval()
             for _ in range(int(policy_steps)):
                 opt_pol.zero_grad(set_to_none=True)
                 loss_acc = torch.zeros((), device=dev)
-                for (ep, t_s, t_v, T), a_base in zip(slices, base_anchors):
+                for idx_s, ((ep, t_s, t_v, T), a_base) in enumerate(zip(slices, base_anchors)):
                     with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=self.amp):
-                        mu, _, h_cv, _, zp, _ = self.net.forward_seq(
+                        mu, _, _, _, _, _ = self.net.forward_seq(
                             ep.cv_obs[:, t_s:T].to(dev),
                             ep.mv_obs[:, t_s:T].to(dev),
                             ep.pair[:, t_s:T].to(dev),
@@ -708,18 +721,21 @@ class OnlineFieldLearner:
                         )
                     mm_all = ep.mm[:, t_s:T].to(dev)
                     a_pol = torch.tanh(mu.float()) * mm_all
-                    # Detach world features so policy optimizes action selection, not fooling the world head!
-                    l_imag = self._compute_imagined_cost(ep, h_cv.detach().float(), zp.detach().float(), a_pol, t_s, T)
+                    h_cal, z_cal = cal_world_feats[idx_s]
+                    l_imag = self._compute_imagined_cost(ep, h_cal, z_cal, a_pol, t_s, T)
                     l_awr = self._compute_public_awr(ep, a_pol, t_s, T)
                     l_kl = ((a_pol - a_base).square() * mm_all).sum() / mm_all.sum().clamp_min(1.0)
                     loss_acc = loss_acc + (self.imag_coef * l_imag + self.awr_coef * l_awr + self.kl_coef * l_kl) / float(len(slices))
                 loss_acc.backward()
-                nn.utils.clip_grad_norm_(lora_params, 1.0)
+                nn.utils.clip_grad_norm_(planner_lora_params, 1.0)
                 opt_pol.step()
+
             for p in self.ttt_head.parameters():
                 p.requires_grad_(True)
+            for p in lora_params:
+                p.requires_grad_(True)
 
-        ttt_after, val_after, imag_after, mean_da = _eval_snapshot()
+        ttt_after, val_after, imag_after, mean_da, _ = _eval_snapshot(fixed_world=cal_world_feats)
 
         # Stage C: Shadow-Mode Safety Gate & Atomic Rollback
         finite_ok = all(math.isfinite(v) for v in (ttt_after, val_after, imag_after, mean_da))
