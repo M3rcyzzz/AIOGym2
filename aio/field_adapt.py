@@ -476,7 +476,12 @@ class OnlineFieldLearner:
         self.device = device if device is not None else next(net.parameters()).device
         self.amp = bool(amp) and self.device.type == "cuda"
         self.attached_layers = attach_field_lora(self.net, rank=rank, alpha=alpha, scope=scope)
-        self.ttt_head = PublicWorldTTTHead(d=net.d, d_pair=net.d_pair).to(self.device)
+        if hasattr(net, "world_pred") and isinstance(getattr(net, "world_pred"), nn.Module):
+            self.ttt_head: nn.Module = copy.deepcopy(getattr(net, "world_pred")).to(self.device)
+            for p in self.ttt_head.parameters():
+                p.requires_grad_(True)
+        else:
+            self.ttt_head = PublicWorldTTTHead(d=net.d, d_pair=net.d_pair).to(self.device)
         self.lr_ttt = float(lr_ttt)
         self.lr_policy = float(lr_policy)
         self.kl_coef = float(kl_coef)
@@ -610,13 +615,14 @@ class OnlineFieldLearner:
                 t_val = t_start + max(16, int(round(L * (1.0 - float(val_frac))))) if L >= 48 else T
                 slices.append((ep, t_start, t_val, T))
                 with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=self.amp):
-                    mu_b, _, _, _, _, _ = self.net.forward_seq(
+                    out_b = self.net.forward_seq(
                         ep.cv_obs[:, t_start:T].to(dev),
                         ep.mv_obs[:, t_start:T].to(dev),
                         ep.pair[:, t_start:T].to(dev),
                         ep.cm[:, t_start:T].to(dev),
                         ep.mm[:, t_start:T].to(dev),
                     )
+                    mu_b = out_b[0]
                 base_anchors.append((torch.tanh(mu_b.float()) * ep.mm[:, t_start:T].to(dev)).detach())
 
         # Restore starting LoRA weights
@@ -634,13 +640,14 @@ class OnlineFieldLearner:
             with torch.no_grad():
                 for idx_s, ((ep, t_s, t_v, T), a_base) in enumerate(zip(slices, base_anchors)):
                     with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=self.amp):
-                        mu, _, h_cv, _, zp, _ = self.net.forward_seq(
+                        out_e = self.net.forward_seq(
                             ep.cv_obs[:, t_s:T].to(dev),
                             ep.mv_obs[:, t_s:T].to(dev),
                             ep.pair[:, t_s:T].to(dev),
                             ep.cm[:, t_s:T].to(dev),
                             ep.mm[:, t_s:T].to(dev),
                         )
+                        mu, h_cv, zp = out_e[0], out_e[2], out_e[4]
                     mm_all = ep.mm[:, t_s:T].to(dev)
                     a_pol = torch.tanh(mu.float()) * mm_all
                     hcv_f, zp_f = h_cv.float(), zp.float()
@@ -674,7 +681,7 @@ class OnlineFieldLearner:
                 for (ep, t_s, t_v, _), a_base in zip(slices, base_anchors):
                     L_tr = t_v - t_s
                     with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=self.amp):
-                        mu, _, h_cv, _, zp, _ = self.net.forward_seq(
+                        out_t = self.net.forward_seq(
                             ep.cv_obs[:, t_s:t_v].to(dev),
                             ep.mv_obs[:, t_s:t_v].to(dev),
                             ep.pair[:, t_s:t_v].to(dev),
@@ -682,6 +689,7 @@ class OnlineFieldLearner:
                             ep.mm[:, t_s:t_v].to(dev),
                             grad_ckpt=(dev.type == "cuda"),
                         )
+                        mu, h_cv, zp = out_t[0], out_t[2], out_t[4]
                     mm_tr = ep.mm[:, t_s:t_v].to(dev)
                     a_pol = torch.tanh(mu.float()) * mm_tr
                     l_ttt = self._compute_ttt_loss(ep, h_cv.float(), zp.float(), ep.a_can[:, t_s:t_v].to(dev), t_s, t_v)
@@ -711,7 +719,7 @@ class OnlineFieldLearner:
                 loss_acc = torch.zeros((), device=dev)
                 for idx_s, ((ep, t_s, t_v, T), a_base) in enumerate(zip(slices, base_anchors)):
                     with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=self.amp):
-                        mu, _, _, _, _, _ = self.net.forward_seq(
+                        out_p = self.net.forward_seq(
                             ep.cv_obs[:, t_s:T].to(dev),
                             ep.mv_obs[:, t_s:T].to(dev),
                             ep.pair[:, t_s:T].to(dev),
@@ -719,6 +727,7 @@ class OnlineFieldLearner:
                             ep.mm[:, t_s:T].to(dev),
                             grad_ckpt=(dev.type == "cuda"),
                         )
+                        mu = out_p[0]
                     mm_all = ep.mm[:, t_s:T].to(dev)
                     a_pol = torch.tanh(mu.float()) * mm_all
                     h_cal, z_cal = cal_world_feats[idx_s]
@@ -790,10 +799,14 @@ class OnlineFieldLearner:
             return False
         return True
 
-    def export_deploy_controller(self, *, merge: bool = True, amp: bool = True) -> AIOM2Controller:
-        """Export a 100% standalone zero-formula `AIOM2Controller` (with LoRA merged into `nn.Linear`)."""
+    def export_deploy_controller(self, *, merge: bool = True, amp: bool = True) -> Any:
+        """Export a 100% standalone zero-formula deploy controller (`AIOM2Controller` or `AIOM3Controller`)."""
         deploy_net = merge_field_lora(self.net, inplace=False) if merge else self.net
         deploy_net.eval()
+        if hasattr(deploy_net, "surprise_mod"):
+            from aio.m3_net import AIOM3Controller
+
+            return AIOM3Controller(deploy_net, device=self.device, amp=amp)
         return AIOM2Controller(deploy_net, device=self.device, amp=amp)
 
 
