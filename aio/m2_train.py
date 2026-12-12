@@ -77,6 +77,7 @@ from aio.m2_net import (
     clone_expand_policy_state_m2,
     encode_public_obs_m2,
     save_aio_m2_ckpt,
+    snapshot_policy_state_m2,
 )
 from aio.nodiff_env import AsyncBatchPrefetcher, ReadyBatch, assert_zero_leakage
 from aio.train import MuonAdamW
@@ -222,6 +223,8 @@ def collect_base_and_tree_m2(
     cuda_sync_every: int = 16,
     wddm_yield_ms: float = 0.0,
     sim_device: str = "auto",
+    turbo_oracle_skip_pol: bool = True,
+    skip_easy_tree_thresh: float = 88.0,
     rng: Optional[torch.Generator] = None,
 ) -> dict[str, Any]:
     is_mech = bool(ready.is_mech)
@@ -270,48 +273,55 @@ def collect_base_and_tree_m2(
     prev_act_pub = torch.zeros(B, nmv, device=device, dtype=torch.float32)
     pol_state: Optional[PolicyStateM2] = None
 
-    cv_obs_seq = torch.zeros(B, steps, ncv, CF_M2, dtype=torch.float16)
-    mv_obs_seq = torch.zeros(B, steps, nmv, MF_M2, dtype=torch.float16)
-    pair_seq = torch.zeros(B, steps, ncv, nmv, dtype=torch.float16)
-    cm_seq = torch.zeros(B, steps, ncv, dtype=torch.float16)
-    mm_seq = torch.zeros(B, steps, nmv, dtype=torch.float16)
-    oracle_can_seq = torch.zeros(B, steps, nmv, dtype=torch.float32)
-    oracle_plan_seq = torch.zeros(B, steps, nmv, 5, dtype=torch.float16)
+    # Keep rollout buffers on GPU during GPU rollouts to eliminate 12,000+ per-step PCIe D2H sync stalls!
+    # Peak GPU buffer size for B=64, T=360, 12x5 is ~140 MB; cap at ~450 MB for large 48x20 batches.
+    est_edge_elems = B * steps * ncv * nmv
+    buf_dev = device if (device.type == "cuda" and sim_dev.type == "cuda" and est_edge_elems <= 40_000_000) else torch.device("cpu")
 
-    keff_seq = torch.zeros(B, steps, ncv, nmv, dtype=torch.float16)
-    sprof_seq = torch.zeros(B, steps, ncv, nmv, 4, dtype=torch.float16)
-    is_rhp_seq = torch.zeros(B, steps, ncv, nmv, dtype=torch.float16)
-    is_frozen_seq = torch.zeros(B, steps, ncv, dtype=torch.float16)
-    is_stuck_seq = torch.zeros(B, steps, nmv, dtype=torch.float16)
-    integ_seq = torch.zeros(B, steps, ncv, dtype=torch.float16)
-    err_true_seq = torch.zeros(B, steps, ncv, dtype=torch.float16)
-    zon_viol_seq = torch.zeros(B, steps, ncv, dtype=torch.float16)
-    log_stiff_seq = torch.zeros(B, steps, ncv, dtype=torch.float16)
-    dy_true_seq = torch.zeros(B, steps, ncv, dtype=torch.float16)
-    yt_bandf_seq = torch.zeros(B, steps, ncv, dtype=torch.float32)
-    dd_norm_seq = torch.zeros(B, steps, ncv, nmv, dtype=torch.float16)
-    inflight_seq = torch.zeros(B, steps, ncv, dtype=torch.float16)
-    dist_eff_seq = torch.zeros(B, steps, ncv, dtype=torch.float16)
+    cv_obs_seq = torch.zeros(B, steps, ncv, CF_M2, dtype=torch.float16, device=buf_dev)
+    mv_obs_seq = torch.zeros(B, steps, nmv, MF_M2, dtype=torch.float16, device=buf_dev)
+    pair_seq = torch.zeros(B, steps, ncv, nmv, dtype=torch.float16, device=buf_dev)
+    cm_seq = torch.zeros(B, steps, ncv, dtype=torch.float16, device=buf_dev)
+    mm_seq = torch.zeros(B, steps, nmv, dtype=torch.float16, device=buf_dev)
+    oracle_can_seq = torch.zeros(B, steps, nmv, dtype=torch.float32, device=buf_dev)
+    oracle_plan_seq = torch.zeros(B, steps, nmv, 5, dtype=torch.float16, device=buf_dev)
+
+    keff_seq = torch.zeros(B, steps, ncv, nmv, dtype=torch.float16, device=buf_dev)
+    sprof_seq = torch.zeros(B, steps, ncv, nmv, 4, dtype=torch.float16, device=buf_dev)
+    is_rhp_seq = torch.zeros(B, steps, ncv, nmv, dtype=torch.float16, device=buf_dev)
+    is_frozen_seq = torch.zeros(B, steps, ncv, dtype=torch.float16, device=buf_dev)
+    is_stuck_seq = torch.zeros(B, steps, nmv, dtype=torch.float16, device=buf_dev)
+    integ_seq = torch.zeros(B, steps, ncv, dtype=torch.float16, device=buf_dev)
+    err_true_seq = torch.zeros(B, steps, ncv, dtype=torch.float16, device=buf_dev)
+    zon_viol_seq = torch.zeros(B, steps, ncv, dtype=torch.float16, device=buf_dev)
+    log_stiff_seq = torch.zeros(B, steps, ncv, dtype=torch.float16, device=buf_dev)
+    dy_true_seq = torch.zeros(B, steps, ncv, dtype=torch.float16, device=buf_dev)
+    yt_bandf_seq = torch.zeros(B, steps, ncv, dtype=torch.float32, device=buf_dev)
+    dd_norm_seq = torch.zeros(B, steps, ncv, nmv, dtype=torch.float16, device=buf_dev)
+    inflight_seq = torch.zeros(B, steps, ncv, dtype=torch.float16, device=buf_dev)
+    dist_eff_seq = torch.zeros(B, steps, ncv, dtype=torch.float16, device=buf_dev)
 
     raw_loss_sum = torch.zeros(B, dtype=torch.float32, device=sim_dev)
-    step_losses_cpu = torch.zeros(B, steps, dtype=torch.float32)
+    step_losses_buf = torch.zeros(B, steps, dtype=torch.float32, device=buf_dev)
     dead = torch.zeros(B, dtype=torch.bool, device=sim_dev)
 
     eff_k = min(max(6, fork_k), 8) if is_mech else max(6, fork_k)
     eff_h = min(fork_horizon, 128) if is_mech else (int(fork_horizon_48) if ncv >= 48 else int(fork_horizon))
     eff_fb = min(B, max(2, fork_batch // 2) if is_mech else fork_batch)
 
-    # Lightweight 64-step SimState crisis grid (0 base-rollout PolicyStateM2 PCIe DMA!)
-    grid_stride = 64
+    # Zero-replay PolicyStateM2 crisis grid (at most 4 grid snapshots, offloaded cleanly to CPU if large/WDDM!)
+    max_k0 = max(0, steps - eff_h)
+    grid_stride = max(64, int(math.ceil(max(1, max_k0) / 3.0 / 32.0)) * 32) if max_k0 > 0 else 64
     fork_steps: set[int] = set()
     if do_tree and mode == "policy" and steps >= 64 and n_forks > 0:
-        max_k0 = max(0, steps - eff_h)
         fork_steps = set(range(0, max_k0 + 1, grid_stride))
         fork_steps.add(0)
     snaps: list[dict[str, Any]] = []
+    snap_pol_dev = device if (device.type == "cuda" and ncv <= 24 and wddm_yield_ms <= 0.0 and B <= 48) else torch.device("cpu")
 
     nb = int((1, 4, 8, 16)[int(torch.randint(0, 4, (1,), generator=rng).item())])
     eps_blk = torch.zeros(B, nmv, device=device)
+    skip_pol_in_oracle = bool(turbo_oracle_skip_pol) and (mode == "oracle_noisy")
 
     policy.eval()
     t_base0 = time.time()
@@ -321,6 +331,7 @@ def collect_base_and_tree_m2(
                 {
                     "k0": int(k),
                     "st": st.clone(),
+                    "pol_st": snapshot_policy_state_m2(pol_state, dst_device=snap_pol_dev) if (k > 0 and pol_state is not None) else None,
                     "prev_act": prev_act_pub.cpu().clone(),
                     "dead_so_far": dead.clone(),
                 }
@@ -344,8 +355,8 @@ def collect_base_and_tree_m2(
         a_o_can: Optional[torch.Tensor] = None
         if use_oracle:
             a_o_can, a_o_plan = oracle.query(batch, st, k, s_sign, mm)
-            oracle_can_seq[:, k] = a_o_can.cpu()
-            oracle_plan_seq[:, k] = a_o_plan.half().cpu()
+            oracle_can_seq[:, k] = a_o_can.to(device=buf_dev)
+            oracle_plan_seq[:, k] = a_o_plan.half().to(device=buf_dev)
             a_o_can = a_o_can.to(device=device)
         else:
             oracle.ensure_linearized(batch, st, k)
@@ -356,6 +367,23 @@ def collect_base_and_tree_m2(
                     0.15 + 0.40 * torch.rand(B, 1, device=device)
                 )
             a_can = eps_blk.clamp(-1.0, 1.0) * mm
+        elif skip_pol_in_oracle and a_o_can is not None:
+            # Zero-policy Turbo Oracle rollout (~50x faster!): told units follow jittered Oracle;
+            # unpaired units run clean orthogonal active probing (k < 4*nmv) then damped jittered excitation!
+            a_jit = (a_o_can + 0.06 * eps_blk).clamp(-1.0, 1.0) * mm
+            if bool((~told_dev).any()):
+                probe_len = min(max(24, 4 * nmv), max(32, blind_probe_steps))
+                if k < probe_len:
+                    slot = (k // 4) % nmv
+                    sgn_pr = 1.0 if ((k // 2) % 2 == 0) else -1.0
+                    a_unp = torch.zeros_like(a_jit)
+                    a_unp[:, slot] = 0.28 * sgn_pr
+                    a_unp = (a_unp + 0.04 * eps_blk).clamp(-1.0, 1.0) * mm
+                else:
+                    a_unp = (0.75 * a_o_can + 0.14 * eps_blk).clamp(-1.0, 1.0) * mm
+                a_can = torch.where(told_dev[:, None], a_jit, a_unp)
+            else:
+                a_can = a_jit
         else:
             with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp and device.type == "cuda"):
                 mu, log_std, _, _, _, pol_state = policy.forward_step(cv_f, mv_f, pair, cm, mm, pol_state)
@@ -379,36 +407,64 @@ def collect_base_and_tree_m2(
         l_step = out.loss.float().nan_to_num(L_FAIL, L_FAIL, L_FAIL)
         l_eff = torch.where(dead, torch.full_like(l_step, L_FAIL), l_step)
         raw_loss_sum += l_eff
-        step_losses_cpu[:, k] = l_eff.cpu()
+        step_losses_buf[:, k] = l_eff.to(device=buf_dev)
 
-        cv_obs_seq[:, k] = cv_f.half().cpu()
-        mv_obs_seq[:, k] = mv_f.half().cpu()
-        pair_seq[:, k] = pair.half().cpu()
-        cm_seq[:, k] = cm.half().cpu()
-        mm_seq[:, k] = mm.half().cpu()
+        cv_obs_seq[:, k] = cv_f.half().to(device=buf_dev)
+        mv_obs_seq[:, k] = mv_f.half().to(device=buf_dev)
+        pair_seq[:, k] = pair.half().to(device=buf_dev)
+        cm_seq[:, k] = cm.half().to(device=buf_dev)
+        mm_seq[:, k] = mm.half().to(device=buf_dev)
 
         sr_t = oracle.extract_step_response_targets(batch, s_sign, mm, k)
         if sr_t is not None:
             g_loc, s_pr, rhp_m = sr_t
-            keff_seq[:, k] = g_loc.half().cpu()
-            sprof_seq[:, k] = s_pr.half().cpu()
-            is_rhp_seq[:, k] = rhp_m.half().cpu()
+            keff_seq[:, k] = g_loc.half().to(device=buf_dev)
+            sprof_seq[:, k] = s_pr.half().to(device=buf_dev)
+            is_rhp_seq[:, k] = rhp_m.half().to(device=buf_dev)
         else:
-            keff_seq[:, k] = priv["k_eff_raw"].half().cpu()
-        is_frozen_seq[:, k] = fr_cv.half().cpu()
-        is_stuck_seq[:, k] = st_mv.half().cpu()
-        integ_seq[:, k] = priv["integ"].half().cpu()
-        err_true_seq[:, k] = priv["err_true"].half().cpu()
-        zon_viol_seq[:, k] = (priv["p_cv"][..., 2] + priv["p_cv"][..., 3]).half().cpu()
-        log_stiff_seq[:, k] = priv["p_cv"][..., 13].half().cpu()
-        dy_true_seq[:, k] = priv["dy_true"].half().cpu()
-        yt_bandf_seq[:, k] = priv["yt_bandf"].cpu()
-        dd_norm_seq[:, k] = priv["dd_norm"].half().cpu()
-        inflight_seq[:, k] = priv["p_cv"][..., 10].half().cpu()
-        dist_eff_seq[:, k] = priv["p_cv"][..., 12].half().cpu()
+            keff_seq[:, k] = priv["k_eff_raw"].half().to(device=buf_dev)
+        is_frozen_seq[:, k] = fr_cv.half().to(device=buf_dev)
+        is_stuck_seq[:, k] = st_mv.half().to(device=buf_dev)
+        integ_seq[:, k] = priv["integ"].half().to(device=buf_dev)
+        err_true_seq[:, k] = priv["err_true"].half().to(device=buf_dev)
+        zon_viol_seq[:, k] = (priv["p_cv"][..., 2] + priv["p_cv"][..., 3]).half().to(device=buf_dev)
+        log_stiff_seq[:, k] = priv["p_cv"][..., 13].half().to(device=buf_dev)
+        dy_true_seq[:, k] = priv["dy_true"].half().to(device=buf_dev)
+        yt_bandf_seq[:, k] = priv["yt_bandf"].to(device=buf_dev)
+        dd_norm_seq[:, k] = priv["dd_norm"].half().to(device=buf_dev)
+        inflight_seq[:, k] = priv["p_cv"][..., 10].half().to(device=buf_dev)
+        dist_eff_seq[:, k] = priv["p_cv"][..., 12].half().to(device=buf_dev)
 
         if device.type == "cuda" and cuda_sync_every > 0 and ((k + 1) % cuda_sync_every == 0):
             _cuda_sync_yield(device, wddm_yield_ms)
+
+    # Single bulk GPU -> CPU transfer at episode end (zero per-step sync overhead!)
+    if buf_dev.type != "cpu":
+        cv_obs_seq = cv_obs_seq.cpu()
+        mv_obs_seq = mv_obs_seq.cpu()
+        pair_seq = pair_seq.cpu()
+        cm_seq = cm_seq.cpu()
+        mm_seq = mm_seq.cpu()
+        oracle_can_seq = oracle_can_seq.cpu()
+        oracle_plan_seq = oracle_plan_seq.cpu()
+        keff_seq = keff_seq.cpu()
+        sprof_seq = sprof_seq.cpu()
+        is_rhp_seq = is_rhp_seq.cpu()
+        is_frozen_seq = is_frozen_seq.cpu()
+        is_stuck_seq = is_stuck_seq.cpu()
+        integ_seq = integ_seq.cpu()
+        err_true_seq = err_true_seq.cpu()
+        zon_viol_seq = zon_viol_seq.cpu()
+        log_stiff_seq = log_stiff_seq.cpu()
+        dy_true_seq = dy_true_seq.cpu()
+        yt_bandf_seq = yt_bandf_seq.cpu()
+        dd_norm_seq = dd_norm_seq.cpu()
+        inflight_seq = inflight_seq.cpu()
+        dist_eff_seq = dist_eff_seq.cpu()
+        step_losses_cpu = step_losses_buf.cpu()
+        del step_losses_buf
+    else:
+        step_losses_cpu = step_losses_buf
 
     dt_base = time.time() - t_base0
     del pol_state
@@ -426,6 +482,12 @@ def collect_base_and_tree_m2(
         ok_b = ((~dead) & (mean_loss < 0.85 * hold_scale)).cpu()
         oracle_gate = torch.where(ok_b, oracle_gate, torch.zeros_like(oracle_gate))
         oracle_verified = ok_b
+
+    # Selective Crisis-Only Tree Gate: skip tree forks when ALL units are already >=88 & safe & told!
+    if snaps and skip_easy_tree_thresh > 0.0:
+        need_rl = ((score_est < float(skip_easy_tree_thresh)) | dead | unp_sim)
+        if not bool(need_rl.any()):
+            snaps = []
 
     # Adaptive pre-crisis fork selection
     if len(snaps) > 1:
@@ -508,23 +570,29 @@ def collect_base_and_tree_m2(
         pol_idx_bk = pol_mask_bk.nonzero().flatten()
         pol_idx_dev = pol_idx_bk.to(device=device)
 
-        # Reconstruct exact GPU PolicyStateM2 ONLY for chosen Bf units when k0 > 0
+        # Zero-replay exact PolicyStateM2 expansion from direct snapshot (eliminates 256..448 serial replay steps!)
         if k0 > 0:
-            st_rec: Optional[PolicyStateM2] = None
-            with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp and device.type == "cuda"):
-                for kr in range(k0):
-                    _, _, _, _, _, st_rec = policy.forward_step(
-                        cv_obs_seq[idx_b, kr].to(device=device, dtype=torch.float32),
-                        mv_obs_seq[idx_b, kr].to(device=device, dtype=torch.float32),
-                        pair_seq[idx_b, kr].to(device=device, dtype=torch.float32),
-                        cm_seq[idx_b, kr].to(device=device, dtype=torch.float32),
-                        mm_seq[idx_b, kr].to(device=device, dtype=torch.float32),
-                        st_rec,
-                    )
-            sub_pol_st = clone_expand_policy_state_m2(st_rec, torch.arange(Bf, dtype=torch.long), K_pol, B_orig=Bf, N=N_tok, dst_device=device)
-            del st_rec
+            if snap.get("pol_st") is not None:
+                sub_pol_st = clone_expand_policy_state_m2(
+                    snap["pol_st"], idx_b, K_pol, B_orig=B, N=N_tok, dst_device=device
+                )
+            else:
+                st_rec: Optional[PolicyStateM2] = None
+                with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp and device.type == "cuda"):
+                    for kr in range(k0):
+                        _, _, _, _, _, st_rec = policy.forward_step(
+                            cv_obs_seq[idx_b, kr].to(device=device, dtype=torch.float32),
+                            mv_obs_seq[idx_b, kr].to(device=device, dtype=torch.float32),
+                            pair_seq[idx_b, kr].to(device=device, dtype=torch.float32),
+                            cm_seq[idx_b, kr].to(device=device, dtype=torch.float32),
+                            mm_seq[idx_b, kr].to(device=device, dtype=torch.float32),
+                            st_rec,
+                        )
+                sub_pol_st = clone_expand_policy_state_m2(st_rec, torch.arange(Bf, dtype=torch.long), K_pol, B_orig=Bf, N=N_tok, dst_device=device)
+                del st_rec
         else:
             sub_pol_st = None
+        snap["pol_st"] = None
         prev_act_pol = snap["prev_act"][idx_b].to(device=device).repeat_interleave(K_pol, dim=0).clone()
 
         # Oracle runs ONLY on hybrid branch (K-2) and pure Oracle branch (K-1) -> 2*Bf units
@@ -564,14 +632,15 @@ def collect_base_and_tree_m2(
         use_mv_drop = (unit_ids_pol % 2 == 1) & (nmv >= 2)
         drop_mv_j = torch.randint(0, nmv, (Bf,), generator=rng).to(device).repeat_interleave(K_pol)
 
-        br_cv = torch.zeros(Bf * K_pol, H_f, ncv, CF_M2, dtype=torch.float16)
-        br_mv = torch.zeros(Bf * K_pol, H_f, nmv, MF_M2, dtype=torch.float16)
-        br_pair = torch.zeros(Bf * K_pol, H_f, ncv, nmv, dtype=torch.float16)
-        br_cm = torch.zeros(Bf * K_pol, H_f, ncv, dtype=torch.float16)
-        br_mm = torch.zeros(Bf * K_pol, H_f, nmv, dtype=torch.float16)
-        br_araw = torch.zeros(Bf * K_pol, H_f, nmv, dtype=torch.float32)
-        br_aexec = torch.zeros(Bf * K_pol, H_f, nmv, dtype=torch.float32)
-        br_oldlp = torch.zeros(Bf * K_pol, H_f, dtype=torch.float32)
+        br_buf_dev = device if (device.type == "cuda" and sim_dev.type == "cuda" and (Bf * K_pol * H_f * ncv * nmv) <= 25_000_000) else torch.device("cpu")
+        br_cv = torch.zeros(Bf * K_pol, H_f, ncv, CF_M2, dtype=torch.float16, device=br_buf_dev)
+        br_mv = torch.zeros(Bf * K_pol, H_f, nmv, MF_M2, dtype=torch.float16, device=br_buf_dev)
+        br_pair = torch.zeros(Bf * K_pol, H_f, ncv, nmv, dtype=torch.float16, device=br_buf_dev)
+        br_cm = torch.zeros(Bf * K_pol, H_f, ncv, dtype=torch.float16, device=br_buf_dev)
+        br_mm = torch.zeros(Bf * K_pol, H_f, nmv, dtype=torch.float16, device=br_buf_dev)
+        br_araw = torch.zeros(Bf * K_pol, H_f, nmv, dtype=torch.float32, device=br_buf_dev)
+        br_aexec = torch.zeros(Bf * K_pol, H_f, nmv, dtype=torch.float32, device=br_buf_dev)
+        br_oldlp = torch.zeros(Bf * K_pol, H_f, dtype=torch.float32, device=br_buf_dev)
         br_losses = torch.zeros(BK, H_f, dtype=torch.float32, device=sim_dev)
         br_dead = torch.zeros(BK, dtype=torch.bool, device=sim_dev)
 
@@ -674,17 +743,27 @@ def collect_base_and_tree_m2(
             ls = sub_out.loss.float().nan_to_num(L_FAIL, L_FAIL, L_FAIL)
             br_losses[:, t] = torch.where(br_dead, torch.full_like(ls, L_FAIL), ls)
 
-            br_cv[:, t] = cv_p.half().cpu()
-            br_mv[:, t] = mv_p.half().cpu()
-            br_pair[:, t] = pair_p.half().cpu()
-            br_cm[:, t] = cm_p.half().cpu()
-            br_mm[:, t] = mm_p.half().cpu()
-            br_araw[:, t] = a_raw_p.cpu()
-            br_aexec[:, t] = a_can_p.cpu()
-            br_oldlp[:, t] = old_lp_p.cpu()
+            br_cv[:, t] = cv_p.half().to(device=br_buf_dev)
+            br_mv[:, t] = mv_p.half().to(device=br_buf_dev)
+            br_pair[:, t] = pair_p.half().to(device=br_buf_dev)
+            br_cm[:, t] = cm_p.half().to(device=br_buf_dev)
+            br_mm[:, t] = mm_p.half().to(device=br_buf_dev)
+            br_araw[:, t] = a_raw_p.to(device=br_buf_dev)
+            br_aexec[:, t] = a_can_p.to(device=br_buf_dev)
+            br_oldlp[:, t] = old_lp_p.to(device=br_buf_dev)
 
             if device.type == "cuda" and cuda_sync_every > 0 and ((t + 1) % cuda_sync_every == 0):
                 _cuda_sync_yield(device, wddm_yield_ms)
+
+        if br_buf_dev.type != "cpu":
+            br_cv = br_cv.cpu()
+            br_mv = br_mv.cpu()
+            br_pair = br_pair.cpu()
+            br_cm = br_cm.cpu()
+            br_mm = br_mm.cpu()
+            br_araw = br_araw.cpu()
+            br_aexec = br_aexec.cpu()
+            br_oldlp = br_oldlp.cpu()
 
         tree_env_steps += BK * H_f
 
@@ -858,7 +937,7 @@ def _compute_world_and_plan_loss_m2(
     h_mv: torch.Tensor,
     z_pair: torch.Tensor,
     ep: dict[str, Any],
-    b_sl: slice,
+    b_sl: slice | torch.Tensor,
     t0: int,
     t1: int,
     device: torch.device,
@@ -999,7 +1078,7 @@ def _compute_world_and_plan_loss_m2(
     }
 
 
-def _tail_weights_m2(ep: dict[str, Any], b_sl: slice, max_w: float, device: torch.device) -> torch.Tensor:
+def _tail_weights_m2(ep: dict[str, Any], b_sl: slice | torch.Tensor, max_w: float, device: torch.device) -> torch.Tensor:
     u_sc = ep["unit_score"][b_sl].to(device=device, dtype=torch.float32)
     if max_w <= 1.0 or ep.get("mode") == "prbs":
         return torch.ones_like(u_sc)
@@ -1016,6 +1095,7 @@ def train_base_step_m2(
     *,
     chunk_len: int,
     micro_batch: int,
+    train_batch: Optional[int] = None,
     oracle_coef: float,
     world_coef: float,
     tr_coef: float,
@@ -1039,7 +1119,15 @@ def train_base_step_m2(
     policy_ema.eval()
     opt.zero_grad(set_to_none=True)
 
-    mb = max(1, min(int(micro_batch), B))
+    # Decouple large rollout batch B (for max env_steps/s) from lean optimizer step batch size!
+    if train_batch is not None and 0 < int(train_batch) < B:
+        B_eff = int(train_batch)
+        idx_pool = torch.randperm(B)[:B_eff].sort().values
+    else:
+        B_eff = B
+        idx_pool = None
+
+    mb = max(1, min(int(micro_batch), B_eff))
     acc_stats: dict[str, list[float]] = {
         "l_orc": [],
         "l_tr": [],
@@ -1055,10 +1143,10 @@ def train_base_step_m2(
         "std_mean": [],
     }
 
-    for b0 in range(0, B, mb):
-        b1 = min(b0 + mb, B)
-        b_sl = slice(b0, b1)
-        scale_mb = float(b1 - b0) / float(B)
+    for b0 in range(0, B_eff, mb):
+        b1 = min(b0 + mb, B_eff)
+        b_sl: slice | torch.Tensor = idx_pool[b0:b1] if idx_pool is not None else slice(b0, b1)
+        scale_mb = float(b1 - b0) / float(B_eff)
 
         cv_obs = ep["cv_obs"][b_sl, :t1].to(device=device, dtype=torch.float32)
         mv_obs = ep["mv_obs"][b_sl, :t1].to(device=device, dtype=torch.float32)
@@ -1177,6 +1265,8 @@ def train_tree_rl_step_m2(
     dual_clip_c: float = 3.0,
     snap_old_lp: bool = False,
     max_branch_chunk: Optional[int] = None,
+    active_branches_only: bool = True,
+    cache_ema: bool = True,
     wddm_yield_ms: float = 0.0,
     sync_layers: bool = False,
     amp: bool = True,
@@ -1205,8 +1295,6 @@ def train_tree_rl_step_m2(
         n_ppo_br = int(r["n_ppo_br"])
         idx_b = r["idx_b"]
 
-        # `forward_seq` handles arbitrary T with exact sliding window W; slicing to `eval_len = credit_len`
-        # avoids wasting backward FLOPs on tail-masked steps while giving 96 steps of pre-fork context!
         max_ctx = 64 if ep["ncv"] >= 48 else 96
         ctx = min(k0, max_ctx)
         s_start = k0 - ctx
@@ -1219,6 +1307,11 @@ def train_tree_rl_step_m2(
         )
         if snap_old_lp:
             r["old_lp_seq"] = r["old_lp"][:, :, :eval_len].clone()
+        ema_cache: Optional[dict[tuple[int, int, tuple[int, ...]], tuple[torch.Tensor, torch.Tensor]]] = None
+        if cache_ema:
+            if "_ema_cache" not in r or snap_old_lp:
+                r["_ema_cache"] = {}
+            ema_cache = r["_ema_cache"]
 
         for u0 in range(0, Bf, mu_step):
             u1 = min(u0 + mu_step, Bf)
@@ -1226,6 +1319,28 @@ def train_tree_rl_step_m2(
             scale_u = (float(Bu) / float(Bf)) * scale_rec
             orig_idx = idx_b[u0:u1]
             N_tok = ep["ncv"] + ep["nmv"]
+
+            gap_w = r["gap_w"][u0:u1].to(device=device, dtype=torch.float32)
+            best_g = r["best_g"][u0:u1].to(device=device, dtype=torch.long)
+            awr_w = r["awr_w"][u0:u1].to(device=device, dtype=torch.float32)
+            mm_u_all = r["mm"][u0:u1, :, :eval_len].to(device=device, dtype=torch.float32)
+
+            # Active-branch-only RL backward: only run branches with non-zero PPO or AWR gradient (<=4 vs 7 -> ~2x faster!)
+            if active_branches_only:
+                act_set = set(range(1, n_ppo_br))
+                for li in range(Bu):
+                    if float(awr_w[li].item()) > 0.0:
+                        act_set.add(int(best_g[li].item()))
+                if not act_set:
+                    act_set.add(0)
+                active_gs = sorted(g_i for g_i in act_set if 0 <= g_i < K_pol)
+            else:
+                active_gs = list(range(K_pol))
+
+            chunks_g: list[list[int]] = [active_gs[i : i + br_step] for i in range(0, len(active_gs), br_step)]
+            need_ema_warmup = (s_start > 0) and (
+                ema_cache is None or any((u0, u1, tuple(cg)) not in ema_cache for cg in chunks_g)
+            )
 
             if s_start > 0:
                 p_cv0 = ep["cv_obs"][orig_idx, :s_start].to(device=device, dtype=torch.float32)
@@ -1236,8 +1351,11 @@ def train_tree_rl_step_m2(
                 with torch.no_grad(), torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp and device.type == "cuda"):
                     gh_b, ms_b, p0_b, pp_b, gr_b = policy.warmup_prefix_state(p_cv0, p_mv0, p_pr0, p_cm0, p_mm0)
                     _cuda_sync_yield(device, wddm_yield_ms)
-                    e_gh_b, e_ms_b, e_p0_b, e_pp_b, e_gr_b = policy_ema.warmup_prefix_state(p_cv0, p_mv0, p_pr0, p_cm0, p_mm0)
-                    _cuda_sync_yield(device, wddm_yield_ms)
+                    if need_ema_warmup:
+                        e_gh_b, e_ms_b, e_p0_b, e_pp_b, e_gr_b = policy_ema.warmup_prefix_state(p_cv0, p_mv0, p_pr0, p_cm0, p_mm0)
+                        _cuda_sync_yield(device, wddm_yield_ms)
+                    else:
+                        e_gh_b = e_ms_b = e_p0_b = e_pp_b = e_gr_b = None
             else:
                 gh_b = ms_b = p0_b = pp_b = gr_b = e_gh_b = e_ms_b = e_p0_b = e_pp_b = e_gr_b = None
 
@@ -1250,24 +1368,19 @@ def train_tree_rl_step_m2(
             else:
                 c_cv_u = c_mv_u = c_pr_u = c_cm_u = c_mm_u = None
 
-            gap_w = r["gap_w"][u0:u1].to(device=device, dtype=torch.float32)
-            best_g = r["best_g"][u0:u1].to(device=device, dtype=torch.long)
-            awr_w = r["awr_w"][u0:u1].to(device=device, dtype=torch.float32)
-            mm_u_all = r["mm"][u0:u1, :, :eval_len].to(device=device, dtype=torch.float32)
-
             ppo_denom = float((gap_w.sum() * max(1, n_ppo_br - 1) * max(1, credit_len)).clamp_min(1.0).item())
             ar_u = torch.arange(Bu, device=device)
             awr_denom = float(((awr_w * gap_w)[:, None, None] * t_cw[None, :, None] * mm_u_all[ar_u, best_g]).sum().clamp_min(1.0).item())
-            kl_denom = float(mm_u_all.sum().clamp_min(1.0).item())
+            kl_denom = float(mm_u_all[:, active_gs].sum().clamp_min(1.0).item())
 
             u_ppo_sum = u_awr_sum = u_kl_sum = u_akl_sum = u_clip_den = 0.0
-            for g0 in range(0, K_pol, br_step):
-                g1 = min(g0 + br_step, K_pol)
-                Kg = g1 - g0
+            for g_list in chunks_g:
+                Kg = len(g_list)
+                g_key = (u0, u1, tuple(g_list))
+                has_cached_ema = (ema_cache is not None) and (g_key in ema_cache)
 
                 if s_start > 0:
                     assert gh_b is not None and ms_b is not None and p0_b is not None and pp_b is not None and gr_b is not None
-                    assert e_gh_b is not None and e_ms_b is not None and e_p0_b is not None and e_pp_b is not None and e_gr_b is not None
                     rep_k = torch.arange(Bu, device=device).repeat_interleave(Kg)
                     gh0 = gh_b.reshape(2, Bu, N_tok, policy.d)[:, rep_k].reshape(2, Bu * Kg * N_tok, policy.d).contiguous()
                     ms0 = CascadedEMACache(e1=ms_b.e1[rep_k].contiguous(), e2=ms_b.e2[rep_k].contiguous())
@@ -1275,19 +1388,23 @@ def train_tree_rl_step_m2(
                     pp0 = PipeRingCache(mv_ring=pp_b.mv_ring[rep_k].contiguous(), ptr=pp_b.ptr, filled=pp_b.filled)
                     gr0 = gr_b[rep_k].contiguous()
 
-                    e_gh0 = e_gh_b.reshape(2, Bu, N_tok, policy.d)[:, rep_k].reshape(2, Bu * Kg * N_tok, policy.d).contiguous()
-                    e_ms0 = CascadedEMACache(e1=e_ms_b.e1[rep_k].contiguous(), e2=e_ms_b.e2[rep_k].contiguous())
-                    e_p0_0 = dataclasses.replace(e_p0_b, ema=e_p0_b.ema[rep_k].contiguous(), km_ring=e_p0_b.km_ring[rep_k].contiguous(), prev_cv=e_p0_b.prev_cv[rep_k].contiguous(), prev_mv=e_p0_b.prev_mv[rep_k].contiguous())
-                    e_pp0 = PipeRingCache(mv_ring=e_pp_b.mv_ring[rep_k].contiguous(), ptr=e_pp_b.ptr, filled=e_pp_b.filled)
-                    e_gr0 = e_gr_b[rep_k].contiguous()
+                    if not has_cached_ema:
+                        assert e_gh_b is not None and e_ms_b is not None and e_p0_b is not None and e_pp_b is not None and e_gr_b is not None
+                        e_gh0 = e_gh_b.reshape(2, Bu, N_tok, policy.d)[:, rep_k].reshape(2, Bu * Kg * N_tok, policy.d).contiguous()
+                        e_ms0 = CascadedEMACache(e1=e_ms_b.e1[rep_k].contiguous(), e2=e_ms_b.e2[rep_k].contiguous())
+                        e_p0_0 = dataclasses.replace(e_p0_b, ema=e_p0_b.ema[rep_k].contiguous(), km_ring=e_p0_b.km_ring[rep_k].contiguous(), prev_cv=e_p0_b.prev_cv[rep_k].contiguous(), prev_mv=e_p0_b.prev_mv[rep_k].contiguous())
+                        e_pp0 = PipeRingCache(mv_ring=e_pp_b.mv_ring[rep_k].contiguous(), ptr=e_pp_b.ptr, filled=e_pp_b.filled)
+                        e_gr0 = e_gr_b[rep_k].contiguous()
+                    else:
+                        e_gh0 = e_ms0 = e_p0_0 = e_pp0 = e_gr0 = None
                 else:
                     gh0 = ms0 = p0_0 = pp0 = gr0 = e_gh0 = e_ms0 = e_p0_0 = e_pp0 = e_gr0 = None
 
-                b_cv = r["cv_obs"][u0:u1, g0:g1, :eval_len].to(device=device, dtype=torch.float32)
-                b_mv = r["mv_obs"][u0:u1, g0:g1, :eval_len].to(device=device, dtype=torch.float32)
-                b_pr = r["pair"][u0:u1, g0:g1, :eval_len].to(device=device, dtype=torch.float32)
-                b_cm = r["cm"][u0:u1, g0:g1, :eval_len].to(device=device, dtype=torch.float32)
-                b_mm = mm_u_all[:, g0:g1]
+                b_cv = r["cv_obs"][u0:u1, g_list, :eval_len].to(device=device, dtype=torch.float32)
+                b_mv = r["mv_obs"][u0:u1, g_list, :eval_len].to(device=device, dtype=torch.float32)
+                b_pr = r["pair"][u0:u1, g_list, :eval_len].to(device=device, dtype=torch.float32)
+                b_cm = r["cm"][u0:u1, g_list, :eval_len].to(device=device, dtype=torch.float32)
+                b_mm = mm_u_all[:, g_list]
 
                 if ctx > 0:
                     assert c_cv_u is not None and c_mv_u is not None and c_pr_u is not None and c_cm_u is not None and c_mm_u is not None
@@ -1303,16 +1420,23 @@ def train_tree_rl_step_m2(
                     cm_in = b_cm.reshape(Bu * Kg, eval_len, ep["ncv"])
                     mm_in = b_mm.reshape(Bu * Kg, eval_len, ep["nmv"])
 
-                with torch.no_grad(), torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp and device.type == "cuda"):
-                    mu_e_all, lstd_e_all, _, _, _, _ = policy_ema.forward_seq(
-                        cv_in, mv_in, pr_in, cm_in, mm_in,
-                        gru_h0=e_gh0, ms_ema0=e_ms0, pair0_state0=e_p0_0, pipe_state0=e_pp0, gram_ema0=e_gr0,
-                        t_offset=s_start, sync_layers=sync_layers,
-                    )
-                    mu_ema = mu_e_all[:, ctx:].float().reshape(Bu, Kg, eval_len, ep["nmv"])
-                    lstd_ema = lstd_e_all[:, ctx:].float().reshape(Bu, Kg, eval_len, ep["nmv"])
-                    del mu_e_all, lstd_e_all
-                _cuda_sync_yield(device, wddm_yield_ms)
+                if has_cached_ema and ema_cache is not None:
+                    mu_ema_c, lstd_ema_c = ema_cache[g_key]
+                    mu_ema = mu_ema_c.to(device=device, dtype=torch.float32)
+                    lstd_ema = lstd_ema_c.to(device=device, dtype=torch.float32)
+                else:
+                    with torch.no_grad(), torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp and device.type == "cuda"):
+                        mu_e_all, lstd_e_all, _, _, _, _ = policy_ema.forward_seq(
+                            cv_in, mv_in, pr_in, cm_in, mm_in,
+                            gru_h0=e_gh0, ms_ema0=e_ms0, pair0_state0=e_p0_0, pipe_state0=e_pp0, gram_ema0=e_gr0,
+                            t_offset=s_start, sync_layers=sync_layers,
+                        )
+                        mu_ema = mu_e_all[:, ctx:].float().reshape(Bu, Kg, eval_len, ep["nmv"])
+                        lstd_ema = lstd_e_all[:, ctx:].float().reshape(Bu, Kg, eval_len, ep["nmv"])
+                        del mu_e_all, lstd_e_all
+                    if ema_cache is not None:
+                        ema_cache[g_key] = (mu_ema.half().cpu(), lstd_ema.half().cpu())
+                    _cuda_sync_yield(device, wddm_yield_ms)
 
                 with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp and device.type == "cuda"):
                     mu_all, lstd_all, _, _, _, _ = policy.forward_seq(
@@ -1326,18 +1450,18 @@ def train_tree_rl_step_m2(
                 lstd = lstd_all[:, ctx:].float().reshape(Bu, Kg, eval_len, ep["nmv"])
 
                 l_ppo = torch.zeros((), device=device)
-                p_lo = max(1, g0)
-                p_hi = min(n_ppo_br, g1)
-                if ppo_coef > 0.0 and p_hi > p_lo:
-                    sl = slice(p_lo - g0, p_hi - g0)
-                    a_raw_s = r["a_raw"][u0:u1, p_lo:p_hi, :eval_len].to(device=device, dtype=torch.float32)
-                    adv_s = r["adv"][u0:u1, p_lo:p_hi, :eval_len].to(device=device, dtype=torch.float32)
-                    new_lp, _ = _mv_mean_log_prob(a_raw_s, mu[:, sl], lstd[:, sl], b_mm[:, sl])
+                ppo_pairs = [(loc_i, g_orig) for loc_i, g_orig in enumerate(g_list) if 1 <= g_orig < n_ppo_br]
+                if ppo_coef > 0.0 and ppo_pairs:
+                    loc_idx = [p[0] for p in ppo_pairs]
+                    orig_gs = [p[1] for p in ppo_pairs]
+                    a_raw_s = r["a_raw"][u0:u1, orig_gs, :eval_len].to(device=device, dtype=torch.float32)
+                    adv_s = r["adv"][u0:u1, orig_gs, :eval_len].to(device=device, dtype=torch.float32)
+                    new_lp, _ = _mv_mean_log_prob(a_raw_s, mu[:, loc_idx], lstd[:, loc_idx], b_mm[:, loc_idx])
                     if snap_old_lp:
                         old_lp_s = new_lp.detach()
-                        r["old_lp_seq"][u0:u1, p_lo:p_hi] = old_lp_s.cpu()
+                        r["old_lp_seq"][u0:u1, orig_gs] = old_lp_s.cpu()
                     else:
-                        old_lp_s = r.get("old_lp_seq", r["old_lp"][:, :, :eval_len])[u0:u1, p_lo:p_hi].to(device=device, dtype=torch.float32)
+                        old_lp_s = r.get("old_lp_seq", r["old_lp"][:, :, :eval_len])[u0:u1, orig_gs].to(device=device, dtype=torch.float32)
                     log_ratio = (new_lp - old_lp_s).clamp(-2.5, 2.5)
                     ratio = log_ratio.exp()
                     ppo_min = torch.minimum(ratio * adv_s, ratio.clamp(1.0 - clip_eps, 1.0 + clip_eps) * adv_s)
@@ -1348,12 +1472,21 @@ def train_tree_rl_step_m2(
 
                 l_awr = torch.zeros((), device=device)
                 if awr_coef > 0.0:
-                    in_win = (awr_w > 0.0) & (best_g >= g0) & (best_g < g1)
-                    if bool(in_win.any()):
-                        wi = in_win.nonzero().flatten()
-                        gi = best_g[wi] - g0
+                    g_to_loc = {g_orig: loc_i for loc_i, g_orig in enumerate(g_list)}
+                    win_u: list[int] = []
+                    win_loc: list[int] = []
+                    win_orig: list[int] = []
+                    for li in range(Bu):
+                        bg_i = int(best_g[li].item())
+                        if float(awr_w[li].item()) > 0.0 and bg_i in g_to_loc:
+                            win_u.append(li)
+                            win_loc.append(g_to_loc[bg_i])
+                            win_orig.append(bg_i)
+                    if win_u:
+                        wi = torch.tensor(win_u, device=device, dtype=torch.long)
+                        gi = torch.tensor(win_loc, device=device, dtype=torch.long)
                         a_det_win = torch.tanh(mu[wi, gi]) * b_mm[wi, gi]
-                        a_tgt_win = r["a_exec"][u0:u1][wi.cpu(), best_g[wi].cpu(), :eval_len].to(device=device, dtype=torch.float32)
+                        a_tgt_win = r["a_exec"][u0:u1][win_u, win_orig, :eval_len].to(device=device, dtype=torch.float32)
                         w_win = (awr_w[wi] * gap_w[wi])[:, None, None] * t_cw[None, :, None] * b_mm[wi, gi]
                         l_awr = (F.smooth_l1_loss(a_det_win, a_tgt_win, beta=0.08, reduction="none") * w_win).sum() / awr_denom
 
@@ -1400,11 +1533,22 @@ def evaluate_aiogym_bench_m2(
     steps: int = 720,
     cached_batches: Optional[dict[str, Any]] = None,
     sim_device: str = "auto",
+    skip_mech_below_gpu_mean: Optional[float] = None,
 ) -> tuple[dict[str, dict[str, float]], dict[str, float]]:
     policy.eval()
     _maybe_trim_cuda_cache(device, force=True)
     results: dict[str, dict[str, float]] = {}
-    for name, n_units, ref_file in suites:
+    ordered_suites = tuple(s for s in suites if not s[0].startswith("mech-")) + tuple(s for s in suites if s[0].startswith("mech-"))
+    gpu_scores_main: list[float] = []
+    for name, n_units, ref_file in ordered_suites:
+        if name.startswith("mech-") and skip_mech_below_gpu_mean is not None and gpu_scores_main:
+            g_mean = float(np.mean(gpu_scores_main))
+            if g_mean < float(skip_mech_below_gpu_mean):
+                print(
+                    f"    [eval] Skipping CPU {name:16s} while GPU mean {g_mean:+.1f} < {float(skip_mech_below_gpu_mean):+.1f}",
+                    flush=True,
+                )
+                continue
         rpath = refs_dir / ref_file
         if not rpath.exists():
             continue
@@ -1438,6 +1582,8 @@ def evaluate_aiogym_bench_m2(
             "loss": round(float(ul.mean()), 2),
             "safe": round(float(res.safe_pct), 1),
         }
+        if (not name.startswith("mech-")) and name != "unpaired-12x5":
+            gpu_scores_main.append(results[name]["score"])
         print(f"    [eval] {name:16s} score={results[name]['score']:+6.1f} med={results[name]['med']:+6.1f} safe={results[name]['safe']:5.1f}% ({time.time()-t_s0:.1f}s)", flush=True)
         del run_batches, ctl
         if device.type == "cuda":
@@ -1471,6 +1617,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--mb-12", type=int, default=12)
     ap.add_argument("--mb-24", type=int, default=4)
     ap.add_argument("--mb-48", type=int, default=2)
+    ap.add_argument("--tb-4", type=int, default=16)
+    ap.add_argument("--tb-12", type=int, default=16)
+    ap.add_argument("--tb-24", type=int, default=8)
+    ap.add_argument("--tb-48", type=int, default=4)
     ap.add_argument("--mech-prob", type=float, default=0.24)
     ap.add_argument("--mech-batch", type=int, default=12)
     ap.add_argument("--mech-drift-prob", type=float, default=0.85)
@@ -1549,11 +1699,25 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--seed", type=int, default=20261301)
     ap.add_argument("--amp", action="store_true", default=True)
     ap.add_argument("--prefetch-workers", type=int, default=3)
+    # Two-Phase Turbo Engine (100x effective efficiency: fast high-UTD P1 foundation -> surgical P2 Tree-RL!)
+    ap.add_argument("--phase1-base-steps", type=int, default=14)
+    ap.add_argument("--phase1-oracle-prob", type=float, default=0.45)
+    ap.add_argument("--phase1-prbs-prob", type=float, default=0.15)
+    ap.add_argument("--phase2-min-iter", type=int, default=40)
+    ap.add_argument("--phase2-max-iter", type=int, default=160)
+    ap.add_argument("--phase2-score-thresh", type=float, default=35.0)
+    ap.add_argument("--skip-easy-tree-thresh", type=float, default=88.0)
+    ap.add_argument("--no-turbo-oracle-skip-pol", dest="turbo_oracle_skip_pol", action="store_false", default=True)
+    ap.add_argument("--no-active-branches-only", dest="active_branches_only", action="store_false", default=True)
     args = ap.parse_args(argv)
 
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
     torch.set_num_threads(4)
+    if torch.cuda.is_available():
+        torch.set_float32_matmul_precision("high")
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
@@ -1609,6 +1773,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     size_weights = parse_size_weights_m2(args.sizes)
     batch_by_size = {(4, 2): args.batch_4, (12, 5): args.batch_12, (24, 10): args.batch_24, (48, 20): args.batch_48}
     mb_by_ncv = {4: args.mb_4, 12: args.mb_12, 24: args.mb_24, 48: args.mb_48}
+    tb_by_ncv = {4: args.tb_4, 12: args.tb_12, 24: args.tb_24, 48: args.tb_48}
     fb_by_ncv = {4: args.fork_batch_4, 12: args.fork_batch_12, 24: args.fork_batch_24, 48: args.fork_batch_48}
 
     factory = OmniPathologyEnvFactory(
@@ -1631,6 +1796,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     eval_f = (out_dir / "eval_history.jsonl").open("a", encoding="utf-8")
     t_start = time.time()
     eval_suites = FULL_8TRACK_SUITES_720 if args.eval_full else DEFAULT_CANARY_SUITES_720
+    in_phase2 = bool(
+        (start_iter >= max(args.phase2_max_iter, args.tree_start_iter))
+        or (best_main >= float(args.phase2_score_thresh) and start_iter >= args.phase2_min_iter)
+    )
+    pol_score_ema: Optional[float] = float(best_main) if best_main > -1e8 else None
+    total_grad_steps = 0
 
     try:
         for it in range(start_iter + 1, start_iter + args.max_iters + 1):
@@ -1645,29 +1816,44 @@ def main(argv: Optional[list[str]] = None) -> int:
                 lr_cur = _cosine_lr(args.lr, it, args.warmup_iters, args.lr_decay_iters, args.lr_min_frac)
             _set_opt_lr(opt, lr_cur)
 
+            # Automatic Phase 1 (Turbo High-UTD Foundation + DAgger) -> Phase 2 (Turbo Surgical Tree-RL) handoff!
+            eff_p2_min = max(int(args.phase2_min_iter), int(args.tree_start_iter), int(args.warmup_iters) + 1)
+            if not in_phase2:
+                score_ready = (pol_score_ema is not None) and (pol_score_ema >= float(args.phase2_score_thresh))
+                if (it >= eff_p2_min and score_ready) or (it >= max(eff_p2_min, int(args.phase2_max_iter))):
+                    in_phase2 = True
+                    policy_ema.load_state_dict(policy.state_dict())
+                    print(
+                        f"*** [{args.name} it={it}] AUTO-HANDOFF Phase 1 -> Phase 2 (Surgical Tree-RL) "
+                        f"| pol_score_ema={pol_score_ema if pol_score_ema is not None else float('nan'):+.1f} | synced policy_ema ***",
+                        flush=True,
+                    )
+
             ready = prefetch.get()
             in_warmup = it <= args.warmup_iters
             u = float(torch.rand(1, generator=rng).item())
-            if in_warmup:
-                mode = "oracle_noisy" if u < 0.50 else ("policy" if u < 0.85 else "prbs")
+            if not in_phase2:
+                # Phase 1 Turbo: fast zero-policy exact cuFFT Oracle + on-policy DAgger + PRBS (zero premature Tree-RL!)
+                p_orc = float(args.phase1_oracle_prob)
+                p_prbs = float(args.phase1_prbs_prob)
+                mode = "oracle_noisy" if u < p_orc else ("prbs" if u < (p_orc + p_prbs) else "policy")
                 orc_w = float(args.oracle_coef)
             else:
                 mode = "oracle_noisy" if u < 0.10 else ("prbs" if u < 0.16 else "policy")
-                prog = min(1.0, float(it - args.warmup_iters) / float(max(1, args.oracle_decay_iters)))
+                prog = min(1.0, float(max(0, it - eff_p2_min)) / float(max(1, args.oracle_decay_iters)))
                 orc_w = float(args.oracle_floor) + (float(args.oracle_coef) - float(args.oracle_floor)) * 0.5 * (
                     1.0 + math.cos(math.pi * prog)
                 )
 
             use_long = (
-                not in_warmup
+                in_phase2
                 and mode == "policy"
                 and args.long_rollout_prob > 0.0
                 and args.long_steps > args.steps
                 and float(torch.rand(1, generator=rng).item()) < args.long_rollout_prob
             )
             roll_steps = int(args.long_steps) if use_long else int(args.steps)
-            eff_tree_start = max(int(args.tree_start_iter), int(args.warmup_iters) + 1)
-            do_tree = mode == "policy" and it >= eff_tree_start and (it % max(1, args.tree_every) == 0) and args.n_forks > 0
+            do_tree = in_phase2 and mode == "policy" and (it % max(1, args.tree_every) == 0) and args.n_forks > 0
             f_batch = fb_by_ncv.get(ready.batch.ncv, args.fork_batch_12)
 
             ep = collect_base_and_tree_m2(
@@ -1697,8 +1883,13 @@ def main(argv: Optional[list[str]] = None) -> int:
                 cuda_sync_every=args.cuda_sync_every,
                 wddm_yield_ms=args.wddm_yield_ms,
                 sim_device=args.sim_device,
+                turbo_oracle_skip_pol=args.turbo_oracle_skip_pol,
+                skip_easy_tree_thresh=args.skip_easy_tree_thresh,
                 rng=rng,
             )
+            if mode == "policy":
+                sc_now = float(ep["ep_score_est"])
+                pol_score_ema = sc_now if pol_score_ema is None else (0.75 * pol_score_ema + 0.25 * sc_now)
             iter_steps = ep["B"] * ep["T"] + int(ep["tree_env_steps"])
             total_env_steps += iter_steps
             replay.append(ep)
@@ -1722,21 +1913,29 @@ def main(argv: Optional[list[str]] = None) -> int:
                         std_anchor_coef=args.std_anchor_coef,
                         snap_old_lp=(ep_idx == 0),
                         max_branch_chunk=(args.max_branch_chunk if args.max_branch_chunk > 0 else None),
+                        active_branches_only=args.active_branches_only,
+                        cache_ema=True,
                         wddm_yield_ms=args.wddm_yield_ms,
                         sync_layers=args.sync_layers,
                         amp=args.amp,
                         device=device,
                     )
                     rl_stats.append(st_r)
+                    total_grad_steps += 1
                     if ep_idx > 0 and st_r.get("approx_kl", 0.0) > float(args.kl_stop):
                         break
+                for rec_r in ep["tree_records"]:
+                    rec_r.pop("_ema_cache", None)
                 _set_opt_lr(opt, lr_cur)
                 ep["tree_records"] = []
 
+            eff_base_steps = int(args.phase1_base_steps) if (not in_phase2) else int(args.base_steps)
+            eff_tr_coef = float(args.tr_coef) if in_phase2 else 0.0
             base_stats: list[dict[str, float]] = []
-            for bi in range(args.base_steps):
+            for bi in range(eff_base_steps):
                 ep_b = replay[-1] if bi == 0 else _sample_replay_v3(replay, args.replay_priority, rng=rng)
                 mb = mb_by_ncv.get(ep_b["ncv"], args.mb_12)
+                tb = tb_by_ncv.get(ep_b["ncv"], args.tb_12)
                 st_b = train_base_step_m2(
                     policy,
                     policy_ema,
@@ -1745,9 +1944,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                     ep_b,
                     chunk_len=args.chunk_len,
                     micro_batch=mb,
+                    train_batch=(tb if tb > 0 else None),
                     oracle_coef=orc_w,
                     world_coef=args.world_coef,
-                    tr_coef=args.tr_coef if not in_warmup else 0.0,
+                    tr_coef=eff_tr_coef,
                     plan_coef=args.plan_coef,
                     blind_dag_start=args.blind_dag_start,
                     blind_dag_mult=args.blind_dag_mult,
@@ -1758,8 +1958,9 @@ def main(argv: Optional[list[str]] = None) -> int:
                     sync_layers=args.sync_layers,
                 )
                 base_stats.append(st_b)
+                total_grad_steps += 1
 
-            soft_update(policy, policy_ema, args.tau_ema)
+            soft_update(policy, policy_ema, args.tau_ema if in_phase2 else 0.10)
             if args.warmup_iters > 0 and it == args.warmup_iters:
                 policy_ema.load_state_dict(policy.state_dict())
             if args.wddm_yield_ms <= 0.0:
@@ -1771,11 +1972,15 @@ def main(argv: Optional[list[str]] = None) -> int:
                 return float(np.mean(vals)) if vals else float("nan")
 
             dt_tot = max(1e-3, ep["dt_base"] + ep["dt_tree"] + dt_upd)
+            gs_per_min = 60.0 * float(len(base_stats) + len(rl_stats)) / dt_tot
             row = {
                 "model": args.name,
+                "phase": "P2" if in_phase2 else "P1",
                 "iter": it,
                 "elapsed_min": round((time.time() - t_start) / 60.0, 2),
                 "env_steps": total_env_steps,
+                "grad_steps": total_grad_steps,
+                "gs_per_min": round(gs_per_min, 1),
                 "steps_per_s": round(iter_steps / dt_tot, 1),
                 "mode": mode,
                 "dims": f"{ep['ncv']}x{ep['nmv']}",
@@ -1813,10 +2018,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                 rl_str = (
                     f"RL: ppo={row['l_ppo']:+.3f} awr={row['l_awr']:.3f} win={row['win_rate']:.2f} gap={row['orc_gap']:.2f}"
                     if row["l_ppo"] is not None
-                    else "RL: warmup"
+                    else f"RL: {row['phase']}"
                 )
                 print(
-                    f"[{args.name} it {it:4d} | {row['elapsed_min']:5.1f}m | {total_env_steps/1e6:5.2f}M ({row['steps_per_s']:5.0f}/s) | "
+                    f"[{args.name} {row['phase']} it {it:4d} | {row['elapsed_min']:5.1f}m | {total_env_steps/1e6:5.2f}M ({row['steps_per_s']:5.0f}/s, {row['gs_per_min']:4.1f}gs/m) | "
                     f"{row['dims']:5s}{'*' if row['mech'] else ' '} {mode:12s}] "
                     f"sc~{row['ep_score_est']:+5.1f}(p10={row['ep_p10']:+5.1f}) tr={row['trip']:.2f} | "
                     f"orc={row['l_orc']:.3f} sp={row['l_sprof']:.3f} rhp={row['l_rhp']:.3f} {rl_str} | "
@@ -1842,16 +2047,24 @@ def main(argv: Optional[list[str]] = None) -> int:
                 is_warmup_only_eval = (args.warmup_iters > 0 and it == args.warmup_iters) and (it % args.eval_every != 0)
                 use_ema_eval = bool(args.eval_ema and it > args.warmup_iters)
                 eval_pol = policy_ema if use_ema_eval else policy
-                # Warmup-end sanity eval runs fast GPU suites + 10-case classical suite (~2m), skipping slow
-                # CPU stiff-ODE mech suites that can stall 30-45m under an untrained bang-bang policy!
+                # Warmup-end sanity eval runs fast GPU suites + 10-case classical suite (~2m); in Phase 1, also skip
+                # slow CPU stiff-ODE mech-* suites if GPU mean < 0.0 to avoid 40m untrained ODE stalls!
                 suites_now = tuple(s for s in eval_suites if not s[0].startswith("mech-")) if is_warmup_only_eval else eval_suites
                 ev, classical = evaluate_aiogym_bench_m2(
-                    eval_pol, Path(args.refs_dir), device, suites=suites_now, steps=720, cached_batches=eval_cache, sim_device=args.sim_device
+                    eval_pol,
+                    Path(args.refs_dir),
+                    device,
+                    suites=suites_now,
+                    steps=720,
+                    cached_batches=eval_cache,
+                    sim_device=args.sim_device,
+                    skip_mech_below_gpu_mean=(0.0 if (not in_phase2 and not is_warmup_only_eval) else None),
                 )
                 dt_ev = time.time() - t_e0
                 main_scores = [v["score"] for k, v in ev.items() if k != "unpaired-12x5"]
                 main_mean = float(np.mean(main_scores)) if main_scores else -1e9
-                is_new_best = (not is_warmup_only_eval) and (main_mean > best_main)
+                ran_full = (not is_warmup_only_eval) and (len(ev) >= len(eval_suites))
+                is_new_best = ran_full and (main_mean > best_main)
                 if is_new_best:
                     best_main = main_mean
                 ev_row = {
