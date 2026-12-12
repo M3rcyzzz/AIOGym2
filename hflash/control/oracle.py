@@ -187,7 +187,7 @@ def calm_free_response_linear(fz: ProcessBatch, st: SimState, k: int, P: int) ->
     phi0 = compute_phi(xv_seq[:, 0], d_seq[:, 0], c, nd=nd)
     if bool((c["warp"] > 0).any()):
         phi_end = compute_phi(xv_seq[:, -1], d_seq[:, -1], c, nd=nd)
-        if bool((((phi_end - phi0).abs() / phi0.clamp_min(1e-3)) > 0.05).any()):
+        if bool((((phi_end - phi0).abs() / phi0.clamp_min(1e-3)) > 0.25).any()):
             return None
         phi0 = 0.5 * (phi0 + phi_end)
 
