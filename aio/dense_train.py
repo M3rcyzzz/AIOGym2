@@ -51,10 +51,9 @@ from aio.nodiff_env import (
     parse_size_weights,
 )
 from aio.train import quiet_sleep_seconds
-from hflash.bench.pack import thaw_pack
+from aio.frozen_eval import bench_eval_id, load_eval_track, resume_best
 from hflash.bench.runner import PublicRunner
-from hflash.bench.scale import FrozenScale, per_unit_recovery
-from hflash.bench.suites import build_suite_batches
+from hflash.bench.scale import per_unit_recovery
 
 
 # ==============================================================================
@@ -1027,39 +1026,23 @@ def evaluate_aiogym_bench(
     suites: tuple[tuple[str, int, str], ...] = DEFAULT_CANARY_SUITES_720,
     steps: int = 720,
     cached_batches: Optional[dict[str, Any]] = None,
+    amp: bool = True,
 ) -> dict[str, dict[str, float]]:
     """Run exact frozen audited AIOGym Bench 0-100 evaluation on GPU (0 = Hold, 100 = causal oracle MPC)."""
     policy.eval()
     _maybe_trim_cuda_cache(device, force=True)
     results: dict[str, dict[str, float]] = {}
     for name, n_units, ref_file in suites:
-        rpath = refs_dir / ref_file
-        if not rpath.exists():
+        track = load_eval_track(refs_dir, name, n_units, ref_file, steps, cached_batches)
+        if track is None:
             continue
-        refs = json.loads(rpath.read_text())
-        scale = FrozenScale.from_refs_dict(refs)
-        eff_steps = int(refs.get("steps", steps))
-        if cached_batches is not None and name in cached_batches:
-            batches_cpu = cached_batches[name]
-        else:
-            pack_suite = "synth-12x5" if name == "unpaired-12x5" else name
-            pack_path = refs_dir.parent / "packs" / f"{pack_suite}_n{n_units}_w1.npz"
-            batches_cpu = None
-            if pack_path.exists():
-                try:
-                    batches_cpu, _ = thaw_pack(pack_path, device="cpu")
-                except Exception:
-                    batches_cpu = None
-            if batches_cpu is None:
-                batches_cpu = build_suite_batches(name, n_units=n_units, n_windows=1, device="cpu")
-            if cached_batches is not None:
-                cached_batches[name] = batches_cpu
+        batches_cpu, scale = track
         # Step ODE mechanistic plants on CPU (avoids tiny-kernel CUDA launch overhead), linear suites on GPU
         run_batches = batches_cpu if name.startswith("mech-") else [b.to(device) for b in batches_cpu]
-        ctl = DenseAPCController(policy, device=device, amp=True)
-        res = PublicRunner(unpaired=(name == "unpaired-12x5")).run(run_batches, ctl, steps=eff_steps)
+        ctl = DenseAPCController(policy, device=device, amp=amp)
+        res = PublicRunner(unpaired=(name == "unpaired-12x5")).run(run_batches, ctl, steps=steps)
         ul = res.unit_losses.detach().cpu().numpy()
-        _, unit_sc, _ = per_unit_recovery(ul, refs["hold_losses"], refs["oracle_losses"], tau_floor=scale.tau_floor)
+        _, unit_sc, _ = per_unit_recovery(ul, scale.hold_losses, scale.oracle_losses, tau_floor=scale.tau_floor)
         mean_sc = float(np.mean(unit_sc))
         results[name] = {
             "score": round(mean_sc, 2),
@@ -1151,7 +1134,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--lr-decay-iters", type=int, default=2000)
     ap.add_argument("--hours", type=float, default=2.5)
     ap.add_argument("--max-iters", type=int, default=10000)
-    ap.add_argument("--eval-every", type=int, default=25)
+    ap.add_argument("--eval-every", type=int, default=25, help="0 disables evaluation and saves last.pt every 25 iterations")
     ap.add_argument("--eval-full", action="store_true", default=False)
     ap.add_argument("--eval-ema", action="store_true", default=False)
     ap.add_argument("--quiet-hours", type=str, default="", help="Optional CST quiet window e.g. '00:00-10:30' for guomao")
@@ -1159,9 +1142,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--reset-iter", action="store_true", default=False, help="Reset iter counter & cosine schedule on warm-start resume")
     ap.add_argument("--reset-best", action="store_true", default=False, help="Reset best_main tracker on resume (e.g. when switching eval suites)")
     ap.add_argument("--seed", type=int, default=20261203)
-    ap.add_argument("--amp", action="store_true", default=True)
+    ap.add_argument("--amp", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--prefetch-workers", type=int, default=3)
     args = ap.parse_args(argv)
+    if args.eval_every < 0:
+        ap.error("--eval-every must be non-negative")
 
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1185,6 +1170,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     opt_pi = torch.optim.AdamW(list(policy.parameters()) + list(sysid.parameters()), lr=args.lr_pi, weight_decay=1e-2)
     opt_q = torch.optim.AdamW(critic.parameters(), lr=args.lr_q, weight_decay=1e-4)
 
+    eval_suites = FULL_8TRACK_SUITES_720 if args.eval_full else DEFAULT_CANARY_SUITES_720
+    best_main_id = None
     start_iter = 0
     best_main = -1e9
     total_env_steps = 0
@@ -1213,7 +1200,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             opt_q.load_state_dict(ck["opt_q"])
         meta_r = ck.get("meta") or {}
         start_iter = 0 if args.reset_iter else int(meta_r.get("iter", 0))
-        best_main = -1e9 if args.reset_best else float(meta_r.get("best_main", meta_r.get("main_mean", best_main)))
+        if not args.reset_best and args.eval_every > 0:
+            best_main_id = bench_eval_id(Path(args.refs_dir), eval_suites)
+            best_main = resume_best(meta_r, "best_main", best_main_id)
         total_env_steps = 0 if args.reset_iter else int(meta_r.get("env_steps", 0))
         q_ev_ema = float(meta_r.get("q_ev_ema", q_ev_ema))
         cf_sgn_ema = float(meta_r.get("cf_sgn_ema", cf_sgn_ema))
@@ -1268,7 +1257,6 @@ def main(argv: Optional[list[str]] = None) -> int:
     eval_f = (out_dir / "eval_history.jsonl").open("a", encoding="utf-8")
 
     t_start = time.time()
-    eval_suites = FULL_8TRACK_SUITES_720 if args.eval_full else DEFAULT_CANARY_SUITES_720
 
     try:
         for it in range(start_iter + 1, start_iter + args.max_iters + 1):
@@ -1491,7 +1479,14 @@ def main(argv: Optional[list[str]] = None) -> int:
                     flush=True,
                 )
 
-            if it % args.eval_every == 0 or it == args.warmup_iters:
+            if args.eval_every == 0:
+                if it % 25 == 0 or it == start_iter + args.max_iters:
+                    save_dense_ckpt(
+                        str(out_dir / "last.pt"), policy, sysid, critic,
+                        policy_ema=policy_ema, critic_targ=critic_targ, opt_pi=opt_pi, opt_q=opt_q,
+                        meta={"iter": it, "elapsed_min": row["elapsed_min"], "env_steps": total_env_steps},
+                    )
+            elif it % args.eval_every == 0 or it == args.warmup_iters:
                 _maybe_sleep_quiet_hours(
                     args.quiet_hours, device=device, margin_sec=max(0.0, float(args.quiet_eval_margin_min)) * 60.0
                 )
@@ -1499,20 +1494,25 @@ def main(argv: Optional[list[str]] = None) -> int:
                 use_ema_eval = bool(args.eval_ema and it > args.warmup_iters)
                 eval_pol = policy_ema if use_ema_eval else policy
                 ev = evaluate_aiogym_bench(
-                    eval_pol, Path(args.refs_dir), device, suites=eval_suites, steps=720, cached_batches=eval_cache
+                    eval_pol, Path(args.refs_dir), device, suites=eval_suites, steps=720, cached_batches=eval_cache, amp=args.amp
                 )
                 dt_ev = time.time() - t_e0
                 main_scores = [v["score"] for k, v in ev.items() if k != "unpaired-12x5"]
                 main_mean = float(np.mean(main_scores)) if main_scores else -1e9
-                is_new_best = main_mean > best_main
+                ran_full = len(ev) == len(eval_suites)
+                current_id = bench_eval_id(Path(args.refs_dir), eval_suites, cached_batches=eval_cache) if ran_full else None
+                is_new_best = ran_full and (current_id != best_main_id or main_mean > best_main)
                 if is_new_best:
+                    best_main_id = current_id
                     best_main = main_mean
                 ev_row = {
                     "iter": it,
                     "elapsed_min": row["elapsed_min"],
                     "env_steps": total_env_steps,
+                    "complete": ran_full,
                     "main_mean": round(main_mean, 2),
                     "best_main": round(best_main, 2),
+                    "best_main_id": best_main_id,
                     "eval_source": "policy_ema" if use_ema_eval else "policy",
                     "lr_pi": round(lr_pi_cur, 7),
                     "q_ev_ema": round(q_ev_ema, 4),

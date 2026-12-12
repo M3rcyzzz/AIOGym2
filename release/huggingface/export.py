@@ -88,7 +88,7 @@ def modules():
     for m in list(sys.modules.values()):
         f = getattr(m, '__file__', None)
         f = Path(f).resolve() if f and Path(f).is_absolute() else None   # (torch has modules with a bare file name)
-        if f and f.is_file() and f.is_relative_to(ROOT) and not f.is_relative_to(ROOT/'release'):
+        if f and f.suffix == '.py' and f.is_file() and f.is_relative_to(ROOT/'aio'):
             out.append(f.relative_to(ROOT))
     return sorted(set(out))
 
@@ -106,6 +106,14 @@ def main():
     ap.add_argument('--name', required=True, help='what the release is called in config.json and the cards (the run)')
     ap.add_argument('--eval', type=Path, nargs='*', default=(), help='more files of results, copied to eval/ with this folder\'s')
     a = ap.parse_args()
+    destination = a.out.resolve()
+    protected = (ROOT, HERE, Path.cwd(), a.ckpt, *a.eval)
+    if (any(p.resolve().is_relative_to(destination) for p in protected)
+            or destination.is_relative_to(ROOT/'aio') or a.out.is_symlink()):
+        ap.error("Choose a staging directory separate from source and input files")
+    for f in a.eval:
+        if not f.is_file():
+            ap.error(f"Missing evaluation file: {f}")
     net, ck = N.load(a.ckpt)
     plants = packets()
     ref = moves(net, plants)                                      # (and what running it imports is loaded now)
@@ -128,8 +136,13 @@ def main():
     for f, src in slim(ROOT, files, roots).items():               # what running it needs, without docstrings or comments
         (a.out/'code'/f).parent.mkdir(parents=True, exist_ok=True)
         (a.out/'code'/f).write_text(src, encoding='utf-8')
-    for f in ('modeling_aio.py', 'README.md', 'README_zh.md', 'LICENSE'):
+    for f in ('modeling_aio.py', 'LICENSE'):
         shutil.copyfile(HERE/f, a.out/f)
+    count = sum(config['params'].values())
+    for f in ('README.md', 'README_zh.md'):
+        card = (HERE/f).read_text(encoding='utf-8')
+        card = card.replace('~131M parameters', f'{count:,} parameters').replace('约 1.31 亿参数', f'{count:,} 个参数')
+        (a.out/f).write_text(card, encoding='utf-8')
     for f in list(a.eval):                                         # results only when given; none by default
         (a.out/'eval').mkdir(exist_ok=True)
         shutil.copyfile(f, a.out/'eval'/f.name)

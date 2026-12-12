@@ -3,7 +3,7 @@
 Strictly zero-leakage paired evaluation on any external black-box dynamic plant:
   - Hold       : zero MV move (0-point anchor)
   - StaticMPC  : hflash official DMC (frozen t=0 step-response model + offset-free observer + QP)
-  - AIO1       : latest Stage 10 round-510 pretrained network (`aio.interface.encode` + `aio.net`)
+  - AIO1       : supplied checkpoint (`aio.interface.encode` + `aio.net`)
   - AIO1-blind : same AIO1 weights with pairing and gain sign masked out
 
 Scoring matches AIOGym-Bench H5 (`hflash.bench.loss.step_huber_loss`, delta=3 bands, 10x zone,
@@ -33,6 +33,19 @@ from hflash.control.baselines import AdaptiveMPC, Hold, StaticMPC
 from hflash.control.dmc import DMCSolver, NominalModel
 from hflash.core.types import L_FAIL
 from hflash.protocol.obs import PublicSpec, make_spec
+
+
+REFERENCE_LABELS = ("hold", "static_mpc", "oracle")
+DEFAULT_ANCHORS = Path(__file__).resolve().with_name("anchors.json")
+
+
+def evaluation_labels(labels: list[str], *, include_blind: bool) -> list[str]:
+    """Reserve controller names before a worker can overwrite references or another model."""
+    if any(not label.strip() or label in REFERENCE_LABELS or label.endswith("_blind") for label in labels):
+        raise ValueError("Checkpoint labels must be nonempty and cannot use hold, static_mpc, oracle or the _blind suffix")
+    if len(labels) != len(set(labels)):
+        raise ValueError("Duplicate checkpoint labels")
+    return labels + ([f"{label}_blind" for label in labels] if include_blind else [])
 
 
 @dataclass
@@ -589,16 +602,15 @@ def compute_external_oracle_anchor(
     horizon: int = 60,
     save_traces: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Compute strictly-causal per-episode Oracle MPC (100-point AIOGym-Bench H5 anchor).
+    """Compute the per-episode Oracle MPC reference (100-point AIOGym-Bench H5 anchor).
 
     Matches `hflash.control.oracle.compute_frozen_oracle_anchor` methodology:
       1. Identifies exact disturbance feed-forward `Sd_pub` on the simulator.
       2. Runs a compact family of causal privileged MPC candidates (noise-free state + exact causal
          disturbance feed-forward across tight/balanced/smooth move suppressions + online RLS
          adaptive MPC).
-      3. Forms the strictly-causal per-episode minimum-loss envelope across those privileged
-         candidates plus `StaticMPC` and `Hold`, mathematically preventing any public baseline from
-         scoring > 100.0 while providing a strong causal 100-point anchor well ahead of `StaticMPC`.
+      3. After each episode, selects the lowest realized loss among those candidates,
+         `StaticMPC` and `Hold`. This retrospective selection uses the full episode.
     """
     nom_priv, n_dv = identify_privileged_oracle_model(make_env, nom, horizon=horizon)
     H = min(int(horizon), int(nom_priv.S_pub.shape[1]) - 1)
@@ -771,23 +783,29 @@ def compute_external_oracle_anchor(
             }
         )
 
-    hold_l = [float(r["mean_loss"]) for r in hold_eps]
-    oracle_l = [float(r["mean_loss"]) for r in oracle_eps]
-    mpc_l = [float(r["mean_loss"]) for r in static_mpc_eps]
-    gate = audit_suite_anchors(
-        hold_l,
-        oracle_l,
-        hold_failed=[bool(r.get("failed", False)) for r in hold_eps],
-        hold_tripped=[bool(r.get("tripped", False)) for r in hold_eps],
-        baseline_losses={"static_mpc": mpc_l},
-    )
     meta = {
         "anchor_sources": [cn for cn, _ in candidates] + ["static_mpc", "hold"],
         "disturbance_channels": n_dv,
         "winners": winners,
-        "anchor_audit": {"passed": bool(gate.passed), "detail": gate.detail},
+        "anchor_audit": audit_reference_episodes(hold_eps, static_mpc_eps, oracle_eps),
     }
     return oracle_eps, meta
+
+
+def audit_reference_episodes(
+    hold_eps: Sequence[dict[str, Any]],
+    static_mpc_eps: Sequence[dict[str, Any]],
+    oracle_eps: Sequence[dict[str, Any]],
+) -> dict[str, Any]:
+    """Apply the same numerical audit to fresh and frozen reference trajectories."""
+    gate = audit_suite_anchors(
+        [float(r["mean_loss"]) for r in hold_eps],
+        [float(r["mean_loss"]) for r in oracle_eps],
+        hold_failed=[r["failed"] for r in hold_eps],
+        hold_tripped=[r["tripped"] for r in hold_eps],
+        baseline_losses={"static_mpc": [float(r["mean_loss"]) for r in static_mpc_eps]},
+    )
+    return {"passed": bool(gate.passed), "detail": gate.detail}
 
 
 def run_episode(
@@ -1027,11 +1045,12 @@ def summarize_benchmark(results_by_ctl: dict[str, list[dict[str, Any]]]) -> dict
             aiogym_score=aiogym_score,
             worst10=worst10,
             iqm=iqm,
-            mean_loss=round(mean_loss, 3),
-            loss_reduction_vs_hold_pct=round(loss_red, 1),
+            # Gates use these values directly. Round only in human-readable reports.
+            mean_loss=mean_loss,
+            loss_reduction_vs_hold_pct=loss_red,
             in_spec_pct=round(in_spec_pct, 1),
             zone_viol_pct=round(float(np.mean([r["zone_viol_pct"] for r in eps])), 1),
-            safe_pct=round(safe_pct, 1),
+            safe_pct=safe_pct,
             mean_move=round(float(np.mean([r["mean_move"] for r in eps])), 4),
             reversal_pct=round(float(np.mean([r["reversal_pct"] for r in eps])), 1),
             total_wall_s=round(float(np.sum([r["wall_s"] for r in eps])), 1),
@@ -1057,7 +1076,7 @@ def summarize_benchmark(results_by_ctl: dict[str, list[dict[str, Any]]]) -> dict
 # ---------------------------------------------------------------------------
 
 def strict_json_dumps(obj: Any, *, indent: int = 2) -> str:
-    """Serialize JSON rejecting NaN / Infinity (AGENTS.md rule 12)."""
+    """Serialize JSON rejecting NaN and Infinity."""
     return json.dumps(obj, indent=indent, allow_nan=False, sort_keys=False)
 
 
@@ -1088,7 +1107,7 @@ def checkpoint_provenance(ckpt_path: str | Path, ck: Optional[dict[str, Any]] = 
 
 
 def plant_manifest(cfg: PlantConfig, episodes: Sequence[EpisodeSpec]) -> dict[str, Any]:
-    """Canonical JSON-serializable benchmark manifest (hashes config + every episode schedule)."""
+    """Hashable plant configuration, episode metadata and exact setpoint schedules."""
     ep_entries = []
     for ep in episodes:
         # Hash the exact setpoint trajectory SP[0..T] so any schedule tweak invalidates anchors

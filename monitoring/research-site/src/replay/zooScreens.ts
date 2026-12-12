@@ -2,7 +2,7 @@ import type { Tr } from "@/lib/i18n"
 import { esc, fx, number } from "@/lib/format"
 import { arrowDef, bar, clockBlock, indicator, pct, pipe, setBar, setIndicator, setText, type Layout, type NetFlow, type Q, type Screen, type Snap } from "./suiteScreens"
 
-/* Process screens of the plant-zoo families (docs/plant-zoo.md), in the vocabulary of suiteScreens.ts: neutral
+/* Process screens of the plant-zoo families, in the vocabulary of suiteScreens.ts: neutral
    equipment, pipes whose dashes move with the flow, MV bars, indicators with the band around the reference for
    tracked outputs, readouts that turn orange outside their limits. Topology and tags follow the environment code
    in experiments/scenario_ppo/zoo/*.py and proc_batch.py. MV pipes carry the MV colours of the trends (blue,
@@ -544,7 +544,7 @@ const net: Screen = {
   },
 }
 
-/* ---------- held-out families (docs/heldout.md): never trained, tested zero-shot; topology and tags from experiments/scenario_ppo/heldout/*.py ---------- */
+/* ---------- held-out families (5e4ec9eb:docs/heldout.md): never trained, tested zero-shot ---------- */
 
 /* ---------- drum boiler-turbine unit (drumboiler.py) ---------- */
 const BO: Ind = { E: [880, 112, 170], P: [880, 202, 170] }
@@ -681,10 +681,10 @@ const cryst: Screen = {
   flows: (s) => ({ feed: s.v.Q / 2, fines: 0.2 + s.v.u1, prod: s.v.Q / 2, jk: 0.5 }),
 }
 
-/* ---------- literature multiloop columns (lit_batch.py, docs/heldout.md section 3): the scenario's model, its 2 or 3 loops ----------
+/* ---------- literature multiloop columns (lit_batch.py, 5e4ec9eb:docs/heldout.md section 3): the scenario's model, its 2 or 3 loops ----------
    One column; each MV enters on the left at its loop's height and its paired CV leaves on the right at the same height (CVk with
    MVk, the literature pairing). The models' channels are anonymised in the packet (normalised units, rows shuffled), so the screen
-   names the model, not the streams; measured disturbances read out below. Facts from docs/heldout.md. */
+   names the model, not the streams; measured disturbances read out below. Facts from 5e4ec9eb:docs/heldout.md. */
 const LIT_INFO: Record<string, { name: string; kind: [string, string]; fact: [string, string] }> = {
   wb: { name: "Wood–Berry", kind: ["methanol–water", "甲醇–水塔"], fact: ["RGA 2.01 · θ 1–7 min", "RGA 2.01 · 滞后 1–7 分钟"] },
   ory: { name: "Ogunnaike–Ray", kind: ["ethanol–water", "乙醇–水塔"], fact: ["θ up to 9.4 min", "滞后最长 9.4 分钟"] },
@@ -744,7 +744,7 @@ const lit: Screen = {
   },
 }
 
-/* ---------- the unified simulation core (aio/sim, docs/sim.md): a new plant every episode, drawn from the file ----------
+/* ---------- the unified simulation core (aio/sim, 5e4ec9eb:docs/sim.md): a new plant every episode, drawn from the file ----------
    As the random-plant screen: the MVs on the left in the MV colours, the plant as one block that names its structure and
    hides its model, the tracked CVs (indicator, band around the reference, priority) and zone CVs (readout, current limits)
    on the right, the measured disturbances entering from the top. Values are in % of range; zone limits, priorities and

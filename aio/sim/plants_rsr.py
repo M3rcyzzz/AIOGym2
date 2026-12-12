@@ -1,4 +1,4 @@
-"""A reactor, a distillation column and the recycle between them, as data for the mechanism engine (docs/sim.md,
+"""A reactor, a distillation column and the recycle between them, as data for the mechanism engine (5e4ec9eb:docs/sim.md,
 'Reactor, separator, recycle').
 
 The plant of Larsson, Govatsmark, Skogestad and Yu, "Control structure selection for reactor, separator, and

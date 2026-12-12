@@ -1,5 +1,5 @@
 """The step-test DMC as a plant gets one: a test on the plant itself, a model identified from what the test showed,
-and the teacher's design on that model (docs/sim.md, 'the step test paid for').
+and the teacher's design on that model (5e4ec9eb:docs/sim.md, 'the step test paid for').
 
     python -m aio.sim.steptest --length 5760 [--design pi|level|open] [--amp .05] [--calm 8] [--unseen 1440 | --trial 1440]
                                [--windows 16] [--out x.json]

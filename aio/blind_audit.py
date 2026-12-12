@@ -7,23 +7,24 @@ STRICT METHODOLOGY RULE:
     `--audit-seed` disjoint from all training, dev-validation, and AIOGym Bench seeds.
 
 Audit Pillars:
-  1. `blind-external-scipy-ode`: Independent third-party stiff-ODE closed-loop process
-     simulator (`scipy.integrate.solve_ivp(..., method="BDF")`) running 3 clean-room
+  1. `blind-external-scipy-ode`: Locally defined closed-loop process
+     simulator (`scipy.integrate.solve_ivp(..., method="BDF")`) running 3
      nonlinear industrial topologies completely absent from both H-Flash's 26 train
      plants and 20 AIOGym Bench evaluation plants — with actuator backlash/stiction,
      valve lag, sensor quantization/drift/freeze, heat-transfer fouling, and RHP
      inverse response, benchmarked head-to-head against `Hold` and a nominal
      finite-difference `StaticLinearMPC`.
   2. `blind-extreme-mimo`: Out-of-distribution unseen rectangular plant dimensions
-     (`6x3`, `18x8`, `36x15`), 1.6x–2.2x harsher disturbances, heavy concurrent faults
-     (`0.65`), endurance horizon, and zero-model blind control (`unpaired=True`),
+     (`6x3`, `18x8`, `36x15`), a separate disturbance menu, heavy concurrent faults
+     (`0.65`), endurance horizon, and both paired and unpaired control,
      benchmarked head-to-head against `Hold` and `StaticMPC`.
-  3. `deployment_purity`: Zero-formula certification (`_contains_forbidden_ref is None`),
+  3. `deployment_purity`: Forbidden-reference check (`_contains_forbidden_ref is None`),
      safe survival rate, and online step latency audit.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import time
@@ -68,7 +69,7 @@ def assert_fresh_audit_seed(audit_seed: int) -> int:
 
 
 # ==============================================================================
-# 1. Independent Third-Party SciPy Stiff-ODE Process Plants (Outside H-Flash!)
+# 1. SciPy BDF simulations defined outside Hflash
 # ==============================================================================
 @dataclass
 class ExternalPlantSpec:
@@ -513,6 +514,10 @@ def _run_external_episode(
                     if isinstance(act_pub, torch.Tensor)
                     else np.asarray(act_pub, dtype=np.float64).reshape(-1)
                 )
+                if act_np.size != nmv or not np.all(np.isfinite(act_np)):
+                    tripped = True
+                    loss_sum += FAIL_LOSS
+                    continue
                 act_can = np.clip(act_np[inv_mv_perm], -1.0, 1.0)
                 du = act_can * spec.slew
             lat_ms.append((time.perf_counter() - t_a0) * 1000.0)
@@ -541,7 +546,7 @@ def _run_external_episode(
             else:
                 x = sol.y[:, -1]
                 y_true = spec.measure(x, u_eff, foul_k)
-                if np.any(y_true < spec.trip_lo) or np.any(y_true > spec.trip_hi):
+                if not np.isfinite(y_true).all() or np.any(y_true < spec.trip_lo) or np.any(y_true > spec.trip_hi):
                     tripped = True
 
         if tripped:
@@ -567,6 +572,9 @@ def run_external_scipy_audit(
     episodes_per_plant: int = 2,
 ) -> dict[str, Any]:
     """Run Track 1: Independent SciPy BDF stiff-ODE audit across 3 unseen nonlinear topologies."""
+    assert_fresh_audit_seed(audit_seed)
+    if steps <= 0 or episodes_per_plant <= 0:
+        raise ValueError("SciPy steps and episodes_per_plant must be positive")
     plants = (
         _make_ext_cascade_exothermic_cstr(),
         _make_ext_coupled_steam_header(),
@@ -581,9 +589,11 @@ def run_external_scipy_audit(
     for pi, spec in enumerate(plants):
         mpc_ref = _ExternalStaticLinearMPC(spec)
         h_losses, m_losses, c_losses = [], [], []
+        episode_seeds = []
         c_safes, c_tvs, c_lats = [], [], []
         for ei in range(episodes_per_plant):
-            ep_seed = int(audit_seed) * 101 + pi * 37 + ei * 13 + 7
+            ep_seed = TRAIN_SEED_MAX + 1 + int(audit_seed) * 101 + pi * 37 + ei * 13 + 7
+            episode_seeds.append(ep_seed)
             unp = bool(ei % 2 == 1 and episodes_per_plant >= 2)
             r_h = _run_external_episode(spec, "hold", ctl=None, mpc_ref=None, rng_seed=ep_seed, steps=steps, unpaired=unp)
             r_m = _run_external_episode(spec, "mpc", ctl=None, mpc_ref=mpc_ref, rng_seed=ep_seed, steps=steps, unpaired=unp)
@@ -604,6 +614,7 @@ def run_external_scipy_audit(
         imp_vs_hold = np.clip(imp_vs_hold, -100.0, 100.0)
 
         per_plant[spec.name] = {
+            "episode_seeds": episode_seeds,
             "recovery_vs_static_mpc": round(float(np.mean(rec_vs_mpc)), 2),
             "improvement_vs_hold_pct": round(float(np.mean(imp_vs_hold)), 2),
             "model_loss": round(float(np.mean(c_arr)), 3),
@@ -641,6 +652,9 @@ def run_extreme_mimo_audit(
 ) -> dict[str, Any]:
     """Evaluate unseen rectangular MIMO sizes (`6x3`, `18x8`, `36x15`) under harsher-than-exam
     disturbances, heavy concurrent faults (0.65), endurance horizon, and blind pairing."""
+    assert_fresh_audit_seed(audit_seed)
+    if steps <= 0 or n_units < 2:
+        raise ValueError("MIMO requires positive steps and at least two units")
     harsh_menu = Menu(
         rate=(1.45, 0.80, 1.45, 1.85, 0.70),
         pace=1.25,
@@ -663,7 +677,10 @@ def run_extreme_mimo_audit(
     all_safe: list[float] = []
 
     for name, dims, unp, idx in configs:
-        s_i = int(audit_seed) * 97 + idx * 53 + 17
+        # v1 checked only the parent seed. For example, 777001 * 97 + 17
+        # falls inside the training range, even though 777001 itself does not.
+        s_i = TRAIN_SEED_MAX + 1 + int(audit_seed) * len(configs) + idx
+        assert_fresh_audit_seed(s_i)
         n_eff = max(2, n_units // 2) if dims[0] >= 36 else max(2, n_units)
         batch = hflash.build(
             n_eff,
@@ -688,6 +705,10 @@ def run_extreme_mimo_audit(
         c_l = res_c.unit_losses.detach().cpu().numpy()
         _, rec_vs_mpc, _ = per_unit_recovery(c_l, h_l, np.minimum(m_l, h_l), tau_floor=1e-3)
         tracks[name] = {
+            "batch_seed": s_i,
+            "units": n_eff,
+            "model_unpaired": unp,
+            "static_mpc_unpaired": False,
             "score_vs_static_mpc": round(float(np.mean(rec_vs_mpc)), 2),
             "med_vs_static_mpc": round(float(np.median(rec_vs_mpc)), 2),
             "model_loss": round(float(c_l.mean()), 2),
@@ -747,13 +768,20 @@ def run_blind_release_audit(
         n_units=mimo_units,
     )
 
-    passed_purity = purity_bad is None
+    passed_purity = purity_bad is None if check_purity else None
     passed_safety = (ext_res["safe_pct"] >= 80.0) and (mimo_res["safe_pct"] >= 85.0)
     passed_control = (ext_res["mean_improvement_vs_hold_pct"] > 20.0) and (mimo_res["mean_score_vs_static_mpc"] > 0.0)
-    verdict = "PASS" if (passed_purity and passed_safety and passed_control) else ("FAIL_PURITY" if not passed_purity else "WARN_OR_FAIL")
+    if not check_purity:
+        verdict = "INCOMPLETE"
+    elif not passed_purity:
+        verdict = "FAIL_PURITY"
+    else:
+        verdict = "PASS" if passed_safety and passed_control else "WARN_OR_FAIL"
 
     return {
-        "audit_version": "blind-release-audit-v1",
+        "audit_version": "blind-release-audit-v2",
+        "configuration": {"scipy_steps": scipy_steps, "scipy_episodes": scipy_episodes,
+                          "mimo_steps": mimo_steps, "mimo_units": mimo_units},
         "model": model_name,
         "audit_seed": seed,
         "elapsed_s": round(time.time() - t0, 2),
@@ -772,28 +800,39 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--ckpt", type=str, required=True, help="Path to candidate pure-neural checkpoint (best.pt).")
     ap.add_argument("--arch", type=str, default="m2", choices=["m2", "m3"])
     ap.add_argument("--audit-seed", type=int, required=True, help="Fresh caller-chosen seed disjoint from train/dev/bench bands.")
-    ap.add_argument("--out", type=str, required=True, help="Output path for signed JSON release audit report.")
+    ap.add_argument("--out", type=str, required=True, help="Output path for the JSON audit report.")
     ap.add_argument("--scipy-steps", type=int, default=240)
     ap.add_argument("--scipy-episodes", type=int, default=2)
     ap.add_argument("--mimo-steps", type=int, default=900)
     ap.add_argument("--mimo-units", type=int, default=12)
-    ap.add_argument("--use-ema", action="store_true", default=True)
+    ap.add_argument("--use-ema", action=argparse.BooleanOptionalAction, default=True)
     args = ap.parse_args(argv)
 
     assert_fresh_audit_seed(args.audit_seed)
+    if min(args.scipy_steps, args.scipy_episodes, args.mimo_steps) <= 0 or args.mimo_units < 2:
+        ap.error("positive horizons and episode count, and at least two MIMO units are required")
+    if Path(args.out).resolve() == Path(args.ckpt).resolve():
+        ap.error("--out must differ from --ckpt")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    if args.arch == "m3":
-        pol, ck = load_aio_m3_policy(args.ckpt, device=device)
-        if args.use_ema and "policy_ema" in ck:
-            pol.load_state_dict(ck["policy_ema"], strict=False)
-            pol.eval()
-        make_ctl = lambda: AIOM3Controller(pol, device=device, amp=(device.type == "cuda"))  # noqa: E731
-    else:
-        pol, ck = load_aio_m2_policy(args.ckpt, device=device)
-        if args.use_ema and "policy_ema" in ck:
-            pol.load_state_dict(ck["policy_ema"], strict=False)
-            pol.eval()
-        make_ctl = lambda: AIOM2Controller(pol, device=device, amp=(device.type == "cuda"))  # noqa: E731
+    load, controller = ((load_aio_m3_policy, AIOM3Controller) if args.arch == "m3"
+                        else (load_aio_m2_policy, AIOM2Controller))
+    ckpt = Path(args.ckpt)
+    before = ckpt.stat()
+    pol, ck = load(args.ckpt, device=device)
+    using_ema = args.use_ema and ck.get("policy_ema") is not None
+    if using_ema:
+        pol.load_state_dict(ck["policy_ema"], strict=True)
+        pol.eval()
+    digest = hashlib.sha256()
+    with ckpt.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(chunk)
+    after = ckpt.stat()
+    if (before.st_ino, before.st_mtime_ns, before.st_size) != (after.st_ino, after.st_mtime_ns, after.st_size):
+        raise RuntimeError("Checkpoint changed during audit loading")
+
+    def make_ctl():
+        return controller(pol, device=device, amp=(device.type == "cuda"))
 
     meta = ck.get("meta") if isinstance(ck, dict) else {}
     model_name = str((meta or {}).get("model", Path(args.ckpt).stem))
@@ -807,10 +846,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         mimo_steps=args.mimo_steps,
         mimo_units=args.mimo_units,
     )
+    report["checkpoint"] = {"sha256": digest.hexdigest(), "arch": args.arch,
+                            "weights": "policy_ema" if using_ema else "policy"}
     out_p = Path(args.out)
     out_p.parent.mkdir(parents=True, exist_ok=True)
-    out_p.write_text(json.dumps(report, indent=2), encoding="utf-8")
-    print(json.dumps(report, indent=2), flush=True)
+    payload = json.dumps(report, indent=2, allow_nan=False)
+    out_p.write_text(payload, encoding="utf-8")
+    print(payload, flush=True)
     return 0 if report["verdict"] == "PASS" else 1
 
 

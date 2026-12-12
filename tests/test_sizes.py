@@ -78,7 +78,7 @@ def test_the_points_of_the_largest_size_pass_when_checked_again():
 def test_the_larger_sizes_run(size, n):
     """Draw, packet, privileged vector, labels, the formula PI and the teacher on a larger batch: the shapes
     are the size's, nothing is lost, and the teacher is ahead of holding; at 24x10 well ahead of the formula
-    PI too (at 48x20 not on every plant yet: docs/sim.md section 15)."""
+    PI too (at 48x20 not on every plant yet: 5e4ec9eb:docs/sim.md section 15)."""
     torch.manual_seed(0)
     prog = C.build(n, 7, dims=size)
     ncv, nmv, nd = PR.SIZES[size]

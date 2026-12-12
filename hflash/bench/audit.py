@@ -647,6 +647,7 @@ def audit_ref_identity(
     suite: str,
     *,
     steps: Optional[int] = None,
+    unpaired: bool = False,
 ) -> GateResult:
     """Match the reference table to the actual rollout, including reduced diagnostic runs."""
     from hflash.control.oracle import compute_batch_sha256
@@ -661,6 +662,10 @@ def audit_ref_identity(
     if steps is not None:
         expected["steps"] = steps
     bad = [k for k, v in expected.items() if refs.get(k) != v]
+    if refs.get("batch_digest", "hflash-batch-v2") != "hflash-batch-v2":
+        bad.append("batch_digest")
+    if not unpaired and suite != "unpaired-12x5" and any(b.meta.get("unpaired", False) for b in batches):
+        bad.append("unpaired")
     if refs.get("frozen") is not True:
         bad.append("frozen")
     for k in ("hold_losses", "oracle_losses", "hold_failed", "hold_tripped"):

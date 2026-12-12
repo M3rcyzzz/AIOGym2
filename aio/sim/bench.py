@@ -1,4 +1,4 @@
-"""The standard benchmark of the environment (docs/standard.md): fixed exam batches kept as files, their reference
+"""The standard benchmark of the environment (5e4ec9eb:docs/standard.md): fixed exam batches kept as files, their reference
 scores, one scorecard, and the checks an environment of this standard passes.
 
     python -m aio.sim.bench --ctl MODULE:FACTORY [--arg WEIGHTS] [--exam usual,stock] [--out card.json]

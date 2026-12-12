@@ -4,7 +4,7 @@ looking at what the plants and the controllers do).
   python -m aio.sim.replay --out replay.json                                              # hold, formula PI, accurate-model DMC (instruments alone), teacher
   python -m aio.sim.replay --out replay.json --ctl MODULE:FACTORY --arg WEIGHTS           # and an external controller (aio.sim.plugin)
 
-All controllers run the same episode: same plant, same events, same noise (AGENTS.md, site rule 2). The
+All controllers run the same episode: same plant, same events, same noise. The
 episode is the one of the batch (--n episodes of --seed, a seed below 2^32: never a training batch) whose
 step-test DMC score is the median among those that reach a constrained operating point (about a quarter;
 --pick median: among all of them); --index picks another. Every plant of the core is a new unit, so the file
@@ -13,7 +13,7 @@ limits, priorities, MV limits and, at a constrained operating point, the reachab
 bands a zone CV may be beyond its limit before it counts (0 unless the best steady point has it there); per
 decision and tracked CV: ok_lo..ok_hi, the stretch inside which it does not count as outside (the band
 around the reachable reference, wider at a constrained point). A tracked row with `rest` true is the
-resting value of a spare MV (its `mv`): the row reads that MV's flow (a fat plant, docs/sim.md).
+resting value of a spare MV (its `mv`): the row reads that MV's flow (a fat plant, 5e4ec9eb:docs/sim.md).
 """
 import argparse, json
 from pathlib import Path

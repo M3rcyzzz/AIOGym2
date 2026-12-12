@@ -1,12 +1,12 @@
-"""Long jobs on Colab, driven from the Mac with the `colab` CLI (docs/colab.md). Standard library only.
+"""Long jobs on Colab, driven from the Mac with the `colab` CLI. Standard library only.
 
   python3 -m monitoring.colab_job start NAME --ref BRANCH [--gpu G4,A100] [--put FILE]... -- \\
       python -m aio.train --out {run} --init {in}/FILE ... --resume
   python3 -m monitoring.colab_job status NAME
   python3 -m monitoring.colab_job stop NAME
 
-start: a VM (--gpu: tried in the order given), the tree of --ref (git archive from here: the repository is private, no
-credentials go to the VM), the --put files and, when the Mac has some of the run, its last.pt and small files; then the
+start: a VM (--gpu: tried in the order given), the tree of --ref (git archive from here: no Git credentials
+are needed on the VM), the --put files and, when the Mac has some of the run, its last.pt and small files; then the
 command in the background there (setsid: apart from the kernel and from the Mac). {run} in it is the run's folder on the
 VM, {in} the folder of the --put files. Then the watcher, in the background here (it keeps the Mac awake): every --every
 seconds the run's new and changed files come back to ~/colab-runs/NAME/run; a VM that is gone, or older than
@@ -29,7 +29,7 @@ DOWNLOADS = UPLOADS         # parts pulled at once in pull(): matches put()
 LAST_EVERY = 7200           # default seconds between heavy last.pt syncs (2 h for standalone jobs; disabled by default in --tunnel DiLoCo mode)
 POLL = 120                  # seconds between the watcher's looks at whether the command has ended
 AHEAD = 3                   # hours before a VM is too old (--max-hours) from which the next one is asked for, while it runs on
-PIP = ['numpy>=2', 'scipy']  # pyproject's dependencies (torch is the VM's own)
+PIP = ['numpy>=2', 'scipy']  # Colab runtime packages (torch is the VM’s own)
 ROW_CKPT = re.compile(r'^row\d+\.pt$')   # bulk historical snapshots from --save-every; skipped by sync unless --sync-rows
 TRANSIENT = (
     'SSLError', 'SSLEOFError', 'UNEXPECTED_EOF_WHILE_READING', 'EOF occurred in violation of protocol',
@@ -939,7 +939,7 @@ def main():
     sub = ap.add_subparsers(dest='do', required=True)
     p = sub.add_parser('start', help='make the job (with a command) or start it again (without), and its watcher')
     p.add_argument('name')
-    p.add_argument('--gpu', default='G4,A100', help='tried in this order: a GPU, CPU (none) or a TPU host V5E1 / V6E1; pick by the work (docs/colab.md)')
+    p.add_argument('--gpu', default='G4,A100', help='tried in this order: a GPU, CPU (none) or a TPU host V5E1 / V6E1; pick by the work')
     p.add_argument('--high-mem', action='store_true', help='with CPU: 8 cores, 51 GB (0.26 units an hour)')
     p.add_argument('--ref', default='main', help='branch or commit; the job keeps the commit it had at the start')
     p.add_argument('--put', action='append', default=[], help='a local file the command reads as {in}/NAME')
@@ -950,7 +950,7 @@ def main():
     p.add_argument('--max-hours', type=float, default=23., help='a VM this old is replaced (Colab ends them at 24 h)')
     p.add_argument('--no-watch', action='store_true')
     p.add_argument('--pack', type=Path, help='instead of a command: a JSON list of {"name", "ref", "cmd"} run at once on the VM, '
-                   'each in {run}=run/NAME on its own commit; one run alone leaves the G4 mostly idle (docs/colab.md)')
+                   'each in {run}=run/NAME on its own commit; one run alone leaves the G4 mostly idle')
     p.add_argument('--threads', type=int, help='OMP/MKL threads of each command')
     p.add_argument('--mps', action='store_true', help='NVIDIA MPS on the VM: the commands\' kernels share the GPU at once')
     p.add_argument('--sync-rows', action='store_true', help='also pull historical rowN.pt checkpoints (skipped by default to save Mac disk)')

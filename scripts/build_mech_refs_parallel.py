@@ -229,6 +229,7 @@ def build_suite_parallel(suite_name: str, n_units: int, steps: int, out_dir: Pat
         "frozen": True,
         "suite": suite_name,
         "batch_sha256": batch_sha256,
+        "batch_digest": "hflash-batch-v2",
         "n_units": n_units,
         "n_windows": 1,
         "steps": steps,

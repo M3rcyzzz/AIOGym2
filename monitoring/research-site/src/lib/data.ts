@@ -65,7 +65,7 @@ export type Progress = {
   zoo_rl?: Notice | null
   expand_rl?: Notice | null
   heldout_rl?: Notice | null
-  /* the literature columns (lit, docs/heldout.md section 3): held out, their own notice until a learner's zero-shot run joins the replay */
+  /* the literature columns (lit, 5e4ec9eb:docs/heldout.md section 3): held out, their own notice until a learner's zero-shot run joins the replay */
   lit_rl?: Notice | null
   /* APC-scale random plants (mimo), added for round 2: their own notice until a run trains them */
   mimo_rl?: Notice | null

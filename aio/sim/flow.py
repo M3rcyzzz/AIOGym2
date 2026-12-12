@@ -1,4 +1,4 @@
-"""Units and their connections (docs/sim.md, 'Flowsheets'): a plant written the way dynamic flowsheet
+"""Units and their connections (5e4ec9eb:docs/sim.md, 'Flowsheets'): a plant written the way dynamic flowsheet
 simulators build one, and compiled to one table of the mechanism engine.
 
   holdups      every vessel, tray and shell is a holdup with its own material and energy balance, and a
@@ -370,7 +370,7 @@ def _column(name, pkg, nstage, nfeed, F, z, TF, P, D, L, lk, hk, dt=60., substep
     Phd = fs.load('Psteam', Ph, .9*Ph, 1.08*Ph)
     uar, uac = fs.param('ua_reb', 1., .7, 1.05), fs.param('ua_cond', 1., .7, 1.05)
     ktr = fs.param('tray_dp', 1., .9, 1.4, event=False)           # fouled or damaged trays: more pressure drop for the same load
-    kv = fs.param('volatility', 1., .94, 1.06, event=False)       # the light key's volatility against the model's: property models differ by this much (docs/validation.md)
+    kv = fs.param('volatility', 1., .94, 1.06, event=False)       # the light key's volatility against the model's: property models differ by this much (5e4ec9eb:docs/validation.md)
     cvl = fs.param('cv_reflux', 1., .9, 1.1)
     kfac = [kv if i == ilk else 1. for i in range(nc)]
 

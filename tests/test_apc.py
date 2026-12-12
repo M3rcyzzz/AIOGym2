@@ -1,4 +1,4 @@
-"""The larger sizes are shaped as the controllers of industrial APC are (docs/sim.md, 'sizes'): more zone CVs than
+"""The larger sizes are shaped as the controllers of industrial APC are (5e4ec9eb:docs/sim.md, 'sizes'): more zone CVs than
 MVs, most MVs resting on economic targets, the unit at its constraints much of the time, and on some plants MVs
 that are not the controller's, so that there are more setpoints than MVs to hold them with. The default size
 is as it was."""

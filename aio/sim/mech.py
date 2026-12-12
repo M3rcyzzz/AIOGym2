@@ -1,4 +1,4 @@
-"""Mechanistic episodes of the simulation core (docs/sim.md).
+"""Mechanistic episodes of the simulation core (5e4ec9eb:docs/sim.md).
 
 A share of the episodes of a Program runs on plants of the mechanism engine (aio.sim.engine) in place of the
 linear pair bank. The shell around the plant is the same for both: MV limits and slew, positioner, friction

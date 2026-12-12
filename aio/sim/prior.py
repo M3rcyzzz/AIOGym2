@@ -1,4 +1,4 @@
-"""Plant and scenario prior of the simulation core (docs/sim.md).
+"""Plant and scenario prior of the simulation core (5e4ec9eb:docs/sim.md).
 
 One draw is one process unit as an APC engineer meets it, and one 720-decision episode on it. The draw is
 ancestral: a few physical roots first (size, the unit's time scale, how dead-time dominant it is, how its
@@ -6,7 +6,7 @@ loops interact), then everything that depends on them, so the plants are coheren
 independent entries. A plant that fails the operability check is redrawn with the same roots, so the check
 does not thin out the large and the strongly interacting units.
 
-Every operating point of the episode passes `operable` when it is generated (docs/task-rigor-checklist.md
+Every operating point of the episode passes `operable` when it is generated (5e4ec9eb:docs/task-rigor-checklist.md
 rules 1 and 2). Setpoint moves and disturbance steps are operable by construction: the steady valve
 positions are linear in the targets and the disturbance levels, so the largest feasible step along a drawn
 direction is known in closed form (`reach`) and the step is cut to it. The whole event schedule is fixed
@@ -123,7 +123,7 @@ DOWN_GAIN = (.15, .7)                       # how much of an upstream MV's move 
 BACK_P, BACK_GAIN = .15, (.05, .25)         # a downstream unit acts on an upstream one (recycle, heat integration): seldom and weakly
 UNIT_T = .3                                 # the units' time scales differ by up to 10**UNIT_T either way
 LOCAL_P = .7                                # share of the setpoint, process and limit events that strike one unit only (the others hold their targets and limits)
-# the larger sizes are shaped as the controllers of industrial APC are (docs/sim.md, 'sizes'): about twice as many CVs as MVs, most of them
+# the larger sizes are shaped as the controllers of industrial APC are (5e4ec9eb:docs/sim.md, 'sizes'): about twice as many CVs as MVs, most of them
 # held inside limits; few setpoints, most MVs resting on a target of their own that economics moves to a limit; the unit runs where limits stop them
 ZONE_PER = (1., 2.5)                        # zone CVs per MV
 ECON_P, ECON_SHARE = .85, (.35, .8)         # share of the plants with spare MVs, and how many of their MVs are spare
@@ -131,7 +131,7 @@ APC_EXC, APC_RIDE = .5, .9                  # where no menu says otherwise: shar
 PUSH_MORE = .5                              # a push takes each of the other spare MVs along with this probability (each to a limit of its own)
 THIN_P, THIN_SHARE = .35, (.15, .5)         # share of the plants with MVs that are not the controller's (a hand valve, an MV the operators keep), and how many of the MVs with a process CV:
                                             # they stay where they stand, the packet has no such MV, and the plant has more setpoints than MVs (the ones that rank lowest give)
-# a conserving train of vessels (shape={'stock': share of the plants}; docs/sim.md, 'stock'): levels that add up the flows between them
+# a conserving train of vessels (shape={'stock': share of the plants}; 5e4ec9eb:docs/sim.md, 'stock'): levels that add up the flows between them
 STOCK_MAX = 4                               # vessels at the most (one handle each: a valve that is not a spare one)
 STOCK_CAP = .4                              # a stream moves the vessel it leaves and the one it enters by amounts whose ratio (their holdups') is within 10**STOCK_CAP
 STOCK_AGAINST = .5                          # share of the trains whose levels are held by their inflows (the throughput is set at the far end) instead of their outflows
@@ -143,7 +143,7 @@ STOCK_WIDE = .6                             # share of the vessels that are buff
 STOCK_BAND = (.08, .25)                     # (that band, of the level's range)
 STOCK_FILL = (15., 100.)                    # decisions a vessel's handle takes, a quarter of its span open or shut, to move the level a quarter of its range (the vessel's size)
 STOCK = dict(stock=1.)                      # a shape: every plant has such a train
-STANDARD = dict(stock=.25)                  # the generator of the standard (docs/standard.md): a quarter of the plants have one; what training and the `standard` exam draw
+STANDARD = dict(stock=.25)                  # the generator of the standard (5e4ec9eb:docs/standard.md): a quarter of the plants have one; what training and the `standard` exam draw
 
 ROOTS = ('nm', 'nd', 'nq', 'nz', 'nr', 'T', 'cls', 'rth', 'arch', 'linear', 'rich', 'geo', 'dt', 'store')
 # ---- events
@@ -1860,7 +1860,7 @@ def draw_episode(r, n, exc_p=EXC_P, dims=DIMS, tail=None, keep=None, menu=None, 
 
 def draw_field(r, p, info):
     """What sits around the process for one episode: how the disturbances keep moving between events and
-    what the instruments do to the measurements (docs/sim.md, 'field layer'). Per-episode constants.
+    what the instruments do to the measurements (5e4ec9eb:docs/sim.md, 'field layer'). Per-episode constants.
     The wander of every disturbance is cut to what the valves can hold the targets against inside their
     margin (WANDER of span at 1 sigma, at the start point `info`), as the steps are by `reach`: an
     ill-conditioned unit gets small wander in its weak direction, not a floor no controller can remove."""

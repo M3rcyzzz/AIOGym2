@@ -1,4 +1,4 @@
-"""The standard benchmark (aio.sim.bench, docs/standard.md): packs, the scorecard, conformance, the Gymnasium shell."""
+"""The standard benchmark (aio.sim.bench, 5e4ec9eb:docs/standard.md): packs, the scorecard, conformance, the Gymnasium shell."""
 import numpy as np
 import pytest
 import torch

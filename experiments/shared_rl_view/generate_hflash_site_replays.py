@@ -2,9 +2,9 @@
 """Generate up-to-date AIOGym-Bench H5 v2 site replays directly from Hflash frozen packs & refs.
 
 Every replay runs ALL four controllers — AIO model (current weights), Static-model MPC,
-Causal Oracle MPC (100-pt anchor), and Hold (0-pt anchor) — on the EXACT same frozen H5 v2
+a causal reference candidate, and Hold — on the EXACT same frozen H5 v2
 episode, event schedule, and noise realization, exporting strict RFC-8259 JSON directly
-consumable by `monitoring/research-site/src/replay/SuiteReplay.tsx` with exact H5 0-100 scores.
+consumable by `monitoring/research-site/src/replay/SuiteReplay.tsx` with scores based on each replay's measured losses.
 """
 from __future__ import annotations
 
@@ -28,9 +28,8 @@ from hflash.bench.pack import thaw_pack
 from hflash.bench.plugin import build_controller
 from hflash.bench.replay import export_replay
 from hflash.bench.scale import FrozenScale, dumps_strict, per_unit_recovery
-from hflash.bench.suites import build_suite_batches
 from hflash.control.baselines import Hold, StaticMPC
-from hflash.control.oracle import ExactLinearNow, OracleNMPC
+from hflash.control.oracle import ExactLinearNow, OracleNMPC, compute_batch_sha256
 from hflash.core.types import BIG
 from hflash.plants.prior import EVENTS
 
@@ -40,8 +39,8 @@ DEFAULT_SPECS: tuple[dict[str, Any], ...] = (
         "suite": "synth-12x5",
         "n_units": 64,
         "pick_mode": "median",
-        "pick": "median static-model MPC score of the frozen AIOGym Bench synth-12x5 suite",
-        "pick_zh": "在冻结 AIOGym Bench 标准 12×5 评测集里取静态模型MPC 成绩居中的回合",
+        "pick": "median static-model MPC loss of the frozen AIOGym Bench synth-12x5 suite",
+        "pick_zh": "在冻结 AIOGym Bench 标准 12×5 评测集里取静态模型MPC 代价居中的回合",
         "plant": None,
         "dev": "cuda",
     },
@@ -50,8 +49,8 @@ DEFAULT_SPECS: tuple[dict[str, Any], ...] = (
         "suite": "synth-12x5",
         "n_units": 64,
         "pick_mode": "level",
-        "pick": "median static-model MPC score of the integrating-level episodes in frozen AIOGym Bench synth-12x5",
-        "pick_zh": "在冻结 AIOGym Bench 标准 12×5 带液位（积分量）回合里取静态模型MPC 成绩居中的那个",
+        "pick": "median static-model MPC loss of the integrating-level episodes in frozen AIOGym Bench synth-12x5",
+        "pick_zh": "在冻结 AIOGym Bench 标准 12×5 带液位（积分量）回合里取静态模型MPC 代价居中的那个",
         "plant": None,
         "dev": "cuda",
     },
@@ -60,8 +59,8 @@ DEFAULT_SPECS: tuple[dict[str, Any], ...] = (
         "suite": "shift-12x5",
         "n_units": 32,
         "pick_mode": "median",
-        "pick": "median static-model MPC score of the frozen AIOGym Bench shift-12x5 permanent-drift suite",
-        "pick_zh": "在冻结 AIOGym Bench 永久漂移/变工况 12×5 评测集里取静态模型MPC 成绩居中的回合",
+        "pick": "median static-model MPC loss of the frozen AIOGym Bench shift-12x5 permanent-drift suite",
+        "pick_zh": "在冻结 AIOGym Bench 永久漂移/变工况 12×5 评测集里取静态模型MPC 代价居中的回合",
         "plant": None,
         "dev": "cuda",
     },
@@ -81,7 +80,7 @@ DEFAULT_SPECS: tuple[dict[str, Any], ...] = (
         "n_units": 14,
         "pick_mode": "plant:bsm1",
         "pick": "frozen AIOGym Bench mech-heldout BSM1-v1 episode",
-        "pick_zh": "冻结 AIOGym Bench 未见机理赛道中的 BSM1 污水处理回合",
+        "pick_zh": "冻结 AIOGym Bench 机理赛道中的 BSM1 污水处理回合",
         "plant": "bsm1",
         "dev": "cpu",
     },
@@ -90,7 +89,7 @@ DEFAULT_SPECS: tuple[dict[str, Any], ...] = (
 
 def _pick_unit(batch, refs: dict[str, Any], pick_mode: str) -> int:
     n = batch.n
-    mpc_l = np.asarray(refs.get("static_mpc_losses") or refs["oracle_losses"], dtype=np.float64)
+    mpc_l = np.asarray(refs["static_mpc_losses"], dtype=np.float64)
     if pick_mode.startswith("plant:"):
         target = pick_mode.split(":", 1)[1].strip().lower()
         pnames = (batch.meta or {}).get("plant_names") or []
@@ -108,7 +107,7 @@ def _pick_unit(batch, refs: dict[str, Any], pick_mode: str) -> int:
 
 
 def _pick_oracle_controller(batch, refs: dict[str, Any], idx: int, is_mech: bool):
-    """Instantiate the exact winning causal oracle candidate for unit `idx` so its score is 100.0."""
+    """Recreate the lowest-loss available candidate. It can differ from the frozen anchor."""
     e_h, e_relin = (40, 20) if is_mech else (60, 15)
     o_h, o_ev = (8, 60) if is_mech else (24, 6)
     cands: list[tuple[str, float]] = []
@@ -239,7 +238,7 @@ def _build_raw_for_converter(
     h_u = float(refs["hold_losses"][idx])
     o_u = float(refs["oracle_losses"][idx])
 
-    # Compute exact unit H5 0-100 score using the suite's frozen tau_floor!
+    # The frozen anchors define the scale. Replayed controllers can have different losses.
     ctls_raw: dict[str, Any] = {}
     for cid in ("aio", "dmc", "teacher", "hold"):
         ce = rep["controllers"][cid]
@@ -249,24 +248,14 @@ def _build_raw_for_converter(
         tot_cv_steps = max(1, (steps - k_first) * n_active_rows)
         in_spec_pct = 100.0 * (1.0 - float(score_steps) / float(tot_cv_steps))
         u_loss = float(ce["mean_loss"])
-        if cid == "teacher":
-            # Teacher is the causal oracle winner for this unit (100.0 anchor)
-            u_loss_score = min(u_loss, o_u)
-        else:
-            u_loss_score = u_loss
-        _, shaped, _ = per_unit_recovery([u_loss_score], [h_u], [o_u], tau_floor=scale.tau_floor)
-        h5_sc = float(shaped[0])
-        if cid == "hold":
-            h5_sc = 0.0
-        elif cid == "teacher":
-            h5_sc = 100.0
+        _, shaped, _ = per_unit_recovery([u_loss], [h_u], [o_u], tau_floor=scale.tau_floor)
 
         ctls_raw[cid] = {
             "name_zh": "",
             "score": int(score_steps),
             "cost": round(u_loss, 5),
             "mean_loss": round(u_loss, 5),
-            "h5_score": round(h5_sc, 2),
+            "h5_score": float(shaped[0]),
             "in_spec_pct": round(in_spec_pct, 1),
             "failed": bool(ce["failed"] or ce["tripped"]),
             "y": ce["y_true"],
@@ -319,7 +308,7 @@ def _build_raw_for_converter(
         "controllers": ctls_raw,
         "source": {
             "trainer": "hflash.h5",
-            "file": str(ckpt_path),
+            "file": Path(ckpt_path).name,
             "which": Path(ckpt_path).stem,
             "label": label_en,
             "label_zh": label_zh,
@@ -364,22 +353,20 @@ def main(argv: list[str] | None = None) -> int:
             if not ref_p.is_file():
                 raise FileNotFoundError(f"Missing frozen H5 v2 refs: {ref_p}")
             refs = json.loads(ref_p.read_text(encoding="utf-8"))
-            if pack_p.is_file():
-                try:
-                    batches, _ = thaw_pack(pack_p, device=run_dev)
-                except Exception as exc:
-                    print(f"[replay] thaw_pack({pack_p.name}) skipped ({exc}); rebuilding deterministic suite batch", flush=True)
-                    batches = build_suite_batches(sname, n_units=n_u, n_windows=1, device=run_dev)
-            else:
-                batches = build_suite_batches(sname, n_units=n_u, n_windows=1, device=run_dev)
+            batches, _ = thaw_pack(pack_p, device=run_dev)
+            if (len(batches) != 1 or batches[0].n != n_u or refs.get("suite") != sname
+                    or refs.get("steps") != args.steps or refs.get("batch_sha256") != compute_batch_sha256(batches)):
+                raise ValueError(f"Frozen pack and scoring references do not match: {pack_p} / {ref_p}")
             batch_cache[sname] = (batches[0], refs)
 
         batch, refs = batch_cache[sname]
         is_mech = len(batch.mech_groups) > 0
         idx = _pick_unit(batch, refs, spec["pick_mode"])
         aio_ctl, _ = build_controller("aio.hflash_adapter:policy", args.ckpt, device=policy_dev, batch=batch)
-        dmc_ctl = StaticMPC.from_batch(batch, horizon=60, robust=is_mech)
-        ora_ctl, ora_name = _pick_oracle_controller(batch, refs, idx, is_mech=is_mech)
+        # export_replay runs the selected unit. Bind each MPC to that same unit.
+        unit = batch.select_units([idx])
+        dmc_ctl = StaticMPC.from_batch(unit, horizon=60, robust=is_mech)
+        ora_ctl, ora_name = _pick_oracle_controller(unit, refs, idx, is_mech=is_mech)
         hold_ctl = Hold()
 
         print(f"[replay] {spec['file']} ({sname} u={idx}, oracle={ora_name}, dev={run_dev})...", flush=True)
@@ -403,6 +390,11 @@ def main(argv: list[str] | None = None) -> int:
             ck_meta=ck_meta,
             steps=args.steps,
         )
+        raw["source"]["candidate"] = ora_name.removesuffix("_losses")
+        raw["source"]["anchors"] = {
+            "hold_loss": refs["hold_losses"][idx], "oracle_loss": refs["oracle_losses"][idx],
+            "tau_floor": FrozenScale.from_refs_dict(refs).tau_floor, "batch_sha256": refs["batch_sha256"],
+        }
         page_d = R.convert(raw)
         missing = site_i18n.missing_zh(page_d, spec["file"])
         if missing:

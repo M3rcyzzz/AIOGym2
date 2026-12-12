@@ -61,10 +61,9 @@ from aio.nodiff_env import (
     parse_size_weights,
 )
 from aio.train import MuonAdamW
-from hflash.bench.pack import thaw_pack
+from aio.frozen_eval import bench_eval_id, load_eval_track, resume_best
 from hflash.bench.runner import PublicRunner
-from hflash.bench.scale import FrozenScale, per_unit_recovery
-from hflash.bench.suites import build_suite_batches
+from hflash.bench.scale import per_unit_recovery
 from hflash.control.dmc import DMCSolver, StepResponseModel, effective_horizon, step_responses
 from hflash.control.oracle import ExactLinearNow, _active_actuator_faults
 from hflash.core.types import L_FAIL, ProcessBatch, SimState
@@ -1876,38 +1875,22 @@ def evaluate_aiogym_bench_v3(
     suites: tuple[tuple[str, int, str], ...] = FULL_8TRACK_SUITES_720,
     steps: int = 720,
     cached_batches: Optional[dict[str, Any]] = None,
+    amp: bool = True,
     sim_device: str = "auto",
 ) -> dict[str, dict[str, float]]:
     policy.eval()
     _maybe_trim_cuda_cache(device, force=True)
     results: dict[str, dict[str, float]] = {}
     for name, n_units, ref_file in suites:
-        rpath = refs_dir / ref_file
-        if not rpath.exists():
+        track = load_eval_track(refs_dir, name, n_units, ref_file, steps, cached_batches)
+        if track is None:
             continue
-        refs = json.loads(rpath.read_text())
-        scale = FrozenScale.from_refs_dict(refs)
-        eff_steps = int(refs.get("steps", steps))
-        if cached_batches is not None and name in cached_batches:
-            batches_cpu = cached_batches[name]
-        else:
-            pack_suite = "synth-12x5" if name == "unpaired-12x5" else name
-            pack_path = refs_dir.parent / "packs" / f"{pack_suite}_n{n_units}_w1.npz"
-            batches_cpu = None
-            if pack_path.exists():
-                try:
-                    batches_cpu, _ = thaw_pack(pack_path, device="cpu")
-                except Exception:
-                    batches_cpu = None
-            if batches_cpu is None:
-                batches_cpu = build_suite_batches(name, n_units=n_units, n_windows=1, device="cpu")
-            if cached_batches is not None:
-                cached_batches[name] = batches_cpu
+        batches_cpu, scale = track
         run_batches = batches_cpu if (name.startswith("mech-") or sim_device == "cpu") else [b.to(device) for b in batches_cpu]
-        ctl = DenseAPCControllerV3(policy, device=device, amp=True)
-        res = PublicRunner(unpaired=(name == "unpaired-12x5")).run(run_batches, ctl, steps=eff_steps)
+        ctl = DenseAPCControllerV3(policy, device=device, amp=amp)
+        res = PublicRunner(unpaired=(name == "unpaired-12x5")).run(run_batches, ctl, steps=steps)
         ul = res.unit_losses.detach().cpu().numpy()
-        _, unit_sc, _ = per_unit_recovery(ul, refs["hold_losses"], refs["oracle_losses"], tau_floor=scale.tau_floor)
+        _, unit_sc, _ = per_unit_recovery(ul, scale.hold_losses, scale.oracle_losses, tau_floor=scale.tau_floor)
         results[name] = {
             "score": round(float(np.mean(unit_sc)), 2),
             "med": round(float(np.median(unit_sc)), 2),
@@ -2022,17 +2005,19 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--hours", type=float, default=36.0)
     ap.add_argument("--max-iters", type=int, default=10000)
     ap.add_argument("--eval-every", type=int, default=50)
-    ap.add_argument("--eval-full", action="store_true", default=True)
-    ap.add_argument("--eval-ema", action="store_true", default=True)
+    ap.add_argument("--eval-full", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--eval-ema", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--quiet-hours", type=str, default="")
     ap.add_argument("--quiet-eval-margin-min", type=float, default=20.0)
     ap.add_argument("--resume-from-ema", action="store_true", default=False)
     ap.add_argument("--reset-iter", action="store_true", default=False)
     ap.add_argument("--reset-best", action="store_true", default=False)
     ap.add_argument("--seed", type=int, default=20261210)
-    ap.add_argument("--amp", action="store_true", default=True)
+    ap.add_argument("--amp", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--prefetch-workers", type=int, default=3)
     args = ap.parse_args(argv)
+    if args.eval_every < 0:
+        ap.error("--eval-every must be non-negative")
 
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -2056,6 +2041,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         opt_kind=args.opt,
     )
 
+    eval_suites = FULL_8TRACK_SUITES_720 if args.eval_full else DEFAULT_CANARY_SUITES_720
+    best_main_id = None
     start_iter = 0
     best_main = -1e9
     total_env_steps = 0
@@ -2096,7 +2083,9 @@ def main(argv: Optional[list[str]] = None) -> int:
                 print(f"[DenseAPC v3] Optimizer group layout changed ({exc}); starting fresh opt state.", flush=True)
         meta_r = ck.get("meta") or {}
         start_iter = 0 if args.reset_iter else int(meta_r.get("iter", 0))
-        best_main = -1e9 if args.reset_best else float(meta_r.get("best_main", meta_r.get("main_mean", best_main)))
+        if not args.reset_best and args.eval_every > 0:
+            best_main_id = bench_eval_id(Path(args.refs_dir), eval_suites)
+            best_main = resume_best(meta_r, "best_main", best_main_id)
         total_env_steps = 0 if args.reset_iter else int(meta_r.get("env_steps", 0))
         print(f"[DenseAPC v3] Resumed {args.resume} iter={start_iter} best_main={best_main:+.2f}", flush=True)
 
@@ -2140,7 +2129,6 @@ def main(argv: Optional[list[str]] = None) -> int:
     eval_f = (out_dir / "eval_history.jsonl").open("a", encoding="utf-8")
 
     t_start = time.time()
-    eval_suites = FULL_8TRACK_SUITES_720 if args.eval_full else DEFAULT_CANARY_SUITES_720
 
     try:
         for it in range(start_iter + 1, start_iter + args.max_iters + 1):
@@ -2352,7 +2340,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     flush=True,
                 )
 
-            is_eval_iter = (it % args.eval_every == 0) or (args.warmup_iters > 0 and it == args.warmup_iters)
+            is_eval_iter = args.eval_every > 0 and (it % args.eval_every == 0 or it == args.warmup_iters)
             if args.save_every > 0 and (it % args.save_every == 0) and not is_eval_iter:
                 save_dense_v3_ckpt(
                     str(out_dir / "last.pt"),
@@ -2365,6 +2353,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                         "elapsed_min": row["elapsed_min"],
                         "env_steps": total_env_steps,
                         "best_main": round(best_main, 2) if best_main > -1e8 else -1e9,
+                        "best_main_id": best_main_id,
                         "lr": round(lr_cur, 7),
                     },
                 )
@@ -2383,20 +2372,26 @@ def main(argv: Optional[list[str]] = None) -> int:
                     suites=eval_suites,
                     steps=720,
                     cached_batches=eval_cache,
+                    amp=args.amp,
                     sim_device=args.sim_device,
                 )
                 dt_ev = time.time() - t_e0
                 main_scores = [v["score"] for k, v in ev.items() if k != "unpaired-12x5"]
                 main_mean = float(np.mean(main_scores)) if main_scores else -1e9
-                is_new_best = main_mean > best_main
+                ran_full = len(ev) == len(eval_suites)
+                current_id = bench_eval_id(Path(args.refs_dir), eval_suites, cached_batches=eval_cache) if ran_full else None
+                is_new_best = ran_full and (current_id != best_main_id or main_mean > best_main)
                 if is_new_best:
+                    best_main_id = current_id
                     best_main = main_mean
                 ev_row = {
                     "iter": it,
                     "elapsed_min": row["elapsed_min"],
                     "env_steps": total_env_steps,
+                    "complete": ran_full,
                     "main_mean": round(main_mean, 2),
                     "best_main": round(best_main, 2),
+                    "best_main_id": best_main_id,
                     "eval_source": "policy_ema" if use_ema_eval else "policy",
                     "lr": round(lr_cur, 7),
                     "suites": ev,

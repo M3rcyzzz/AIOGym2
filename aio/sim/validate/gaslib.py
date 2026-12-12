@@ -1,4 +1,4 @@
-"""The GasLib-24 network of the engine against morgen (docs/sim.md, 'GasLib').
+"""The GasLib-24 network of the engine against morgen (5e4ec9eb:docs/sim.md, 'GasLib').
 
     python -m aio.sim.validate.gaslib record MORGEN_DIR OCTAVE_CLI TRR154_BCD [out.npz]   # runs morgen, writes the npz
     python -m aio.sim.validate.gaslib [data/gaslib_morgen.npz]                           # the comparison

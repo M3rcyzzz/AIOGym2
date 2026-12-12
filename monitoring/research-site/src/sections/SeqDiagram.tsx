@@ -2,7 +2,7 @@ import { useLang } from "@/lib/i18n"
 
 /* Architecture diagrams matching live code on main:
    - Public checkpoint (Stage 15B r50): aio/seqnet.py (SeqAIO, ~131M) + aio/nodiff_train.py (Online DAgger -> Counterfactual GRPO).
-   - Active training (DenseAPC v2): aio/dense_apc.py (NeuralPairMemory lags 1..128) + aio/dense_train.py (Online DAgger + per-CV Critic). */
+   - Earlier experiment (DenseAPC v2): aio/dense_apc.py (NeuralPairMemory lags 1..128) + aio/dense_train.py (Online DAgger + per-CV Critic). */
 
 type Item = [string, string]
 
@@ -277,16 +277,16 @@ function TrainingSvg() {
 
           <rect x="336" y="208" width="322" height="108" rx="6" fill="#ffffff" stroke="var(--fx-black-4)" strokeWidth="1.3" strokeDasharray="4 3" />
           <text x="348" y="227" fontSize="12" fontWeight="700" fill="var(--fx-black)">
-            {tr("Evaluation (strictly never in training)", "评测（硬隔离，永不进训练）")}
+            {tr("Evaluation cases", "评测案例")}
           </text>
           <text x="348" y="246" fontSize="12" fill="var(--fx-black-4)">
-            {tr("1. 20 unseen mechanistic scenes (FCCU, TEP, VAM…)", "1. 20 族未见机理场景（FCCU、TEP、VAM 等）")}
+            {tr("1. 20 mechanistic cases (FCCU, TEP, VAM…)", "1. 20 个机理案例（FCCU、TEP、VAM 等）")}
           </text>
           <text x="348" y="264" fontSize="12" fill="var(--fx-black-4)">
             {tr("2. Frozen MIMO, drift, fault & blind tracks", "2. 冻结多规模、漂移、故障与盲控赛道")}
           </text>
           <text x="348" y="282" fontSize="12" fill="var(--chart-1)" fontWeight="600">
-            {tr("3. External commercial simulators:", "3. 外部商业级动态仿真（独立于 Hflash）：")}
+            {tr("3. External simulators", "3. 外部仿真器")}
           </text>
           <text x="348" y="299" fontSize="12" fill="var(--fx-black-4)">
             {tr("   NeqSim (5×5 oil-gas) · DWSIM (5×3 CSTR)", "   NeqSim（5×5 分离）· DWSIM（5×3 反应釜）")}
@@ -312,7 +312,7 @@ function TrainingSvg() {
           <line x1="670" y1="118" x2="698" y2="118" stroke="var(--fx-black)" strokeWidth="1.7" markerEnd="url(#t-ink)" />
           <line x1="866" y1="178" x2="866" y2="196" stroke="var(--chart-3)" strokeWidth="2" markerEnd="url(#t-green)" />
           <rect x="876" y="180" width="144" height="16" rx="3" fill="#ffffff" />
-          <text x="879" y="191" fontSize="12" fontWeight="600" fill="var(--ok)">{tr("100%-safe warm start", "100% 零跳停权重热启动")}</text>
+          <text x="879" y="191" fontSize="12" fontWeight="600" fill="var(--ok)">{tr("Warm-start weights", "热启动权重")}</text>
 
           <rect x="702" y="200" width="328" height="128" rx="8" fill="var(--ok-bg)" stroke="var(--chart-3)" strokeWidth="1.7" />
           <text x="866" y="222" textAnchor="middle" fontSize="13" fontWeight="700" fill="var(--ok)">
@@ -331,7 +331,7 @@ function TrainingSvg() {
             {tr("Moving EMA KL trust region", "滑动参考策略 KL 信任域")}
           </text>
           <text x="866" y="316" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
-            {tr("Optimizes true 720-step control cost & trips", "直接优化真实控制代价与跳停惩罚")}
+            {tr("Optimizes control cost and trip penalties", "直接优化真实控制代价与跳停惩罚")}
           </text>
 
           <line x1="670" y1="256" x2="698" y2="256" stroke="var(--chart-1)" strokeWidth="1.7" markerEnd="url(#t-blue)" />
@@ -379,7 +379,7 @@ function TrainingSvg() {
 
 const NET_NOTES: { h: Item; t: Item }[] = [
   {
-    h: ["One checkpoint for any size", "一套权重通控任意规模"],
+    h: ["Shared weights across sizes", "不同规模共用权重"],
     t: [
       "Shared encoders make the weights independent of loop count, so one model handles 12×5, 24×10, and 48×20 plants directly.",
       "共享编码器不绑定回路数，同一套权重可直接控制 12×5、24×10 与 48×20 装置。",
@@ -393,10 +393,10 @@ const NET_NOTES: { h: Item; t: Item }[] = [
     ],
   },
   {
-    h: ["15B r50 vs. DenseAPC v2", "公开版 15B 与在研 DenseAPC v2"],
+    h: ["15B r50 vs. DenseAPC v2", "公开版 15B 与早期 DenseAPC v2"],
     t: [
       "Public Stage 15B r50 uses DeltaNet coupling memory; DenseAPC v2 upgrades it to pure-neural NeuralPairMemory (lags 1–128).",
-      "公开版 15B r50 采用 DeltaNet 在线耦合记忆；在研 DenseAPC v2 升级为纯神经多滞后 NeuralPairMemory（1–128 步）。",
+      "公开版 15B r50 采用 DeltaNet 在线耦合记忆；早期 DenseAPC v2 升级为纯神经多滞后 NeuralPairMemory（1–128 步）。",
     ],
   },
 ]
@@ -410,17 +410,17 @@ const TRAIN_NOTES: { h: Item; t: Item }[] = [
     ],
   },
   {
-    h: ["DAgger warm-up → RL breakthrough", "先 DAgger 打底，再强化学习破上限"],
+    h: ["DAgger warm-up and RL", "DAgger 预训练与强化学习"],
     t: [
-      "Online DAgger builds zero-trip habits from a public-instrument MPC teacher (never on blind runs); Stage B then pushes past MPC via black-box RL.",
-      "阶段 A 对照只看公开仪表的 MPC 老师立住零跳停底子（盲控不抄老师）；阶段 B 用黑盒强化学习突破老师上限。",
+      "Stage A uses MPC demonstrations on paired episodes. Stage B uses black-box reinforcement learning.",
+      "阶段 A 在已知配对的回合中使用 MPC 示范。阶段 B 采用黑盒强化学习。",
     ],
   },
   {
     h: ["Penetrating slow dynamics", "穿透大惯性与防漂移"],
     t: [
-      "1/4/8-step block exploration excites slow plants without trips, while an EMA KL trust region keeps multi-round training stable.",
-      "1/4/8 步分块探索穿透大惯性且零跳停，滑动 KL 信任域保证长跑稳步收敛。",
+      "Exploration lasts 1, 4 or 8 steps. A KL penalty limits policy changes relative to a moving average.",
+      "每次探索持续 1、4 或 8 步。KL 惩罚限制策略相对滑动平均值的变化。",
     ],
   },
 ]
@@ -467,8 +467,8 @@ export function TrainingDiagram() {
           <h4 className="text-base font-semibold">{tr("Training architecture: Hflash black-box simulation + RL", "训练结构图：Hflash 黑盒仿真 + 两阶段黑盒强化学习")}</h4>
           <p className="mt-0.5 text-sm text-muted-foreground">
             {tr(
-              "Hflash separates Training (9 generated + 18 mechanistic) from Evaluation (20 unseen mechanistic + frozen tracks). Stage A warms up via Online DAgger; Stage B optimizes true control cost via black-box RL.",
-              "Hflash 严格划分训练（9 生成 + 18 机理）与评测（20 未见机理 + 冻结赛道）。训练先用在线 DAgger 打底，再用黑盒强化学习直接优化真实控制代价。",
+              "Stage 15B used 9 generated families and 18 mechanistic units for training. Evaluation included 20 mechanistic cases and frozen tracks.",
+              "15B 的训练池含 9 类生成场景与 18 个机理装置。评测覆盖 20 个机理案例与冻结赛道。",
             )}
           </p>
         </div>

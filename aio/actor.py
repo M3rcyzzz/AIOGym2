@@ -95,7 +95,7 @@ class TokenMemory(nn.Module):
 
     Before, the GRU only saw the average over all channels, so the network could not tell which MV
     moved and which CV answered: the per-pair gain and time scale a cross-condition controller has to
-    identify online (docs/generalist-forgetting-diagnosis-20261104.md, 7). Now every CV and every MV
+    identify online. Now every CV and every MV
     keeps its own GRU state (weights shared across channels, so any number and order of channels),
     fed with its own token and its partner's (the paired MV's token for a CV, the paired CVs' for an
     MV). The memories are added to the tokens, and each MV then attends over all CVs, with the pairing

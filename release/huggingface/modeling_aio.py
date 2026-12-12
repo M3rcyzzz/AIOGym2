@@ -17,7 +17,8 @@ import json
 import sys
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parent
+# Keep the snapshot directory. On Hugging Face, individual files link to separate blobs.
+HERE = Path(__file__).absolute().parent
 sys.path.insert(0, str(HERE/'code'))
 from aio import net as _N  # noqa: E402
 

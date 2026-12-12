@@ -5,9 +5,9 @@ import { useLang } from "@/lib/i18n"
 import { NetworkDiagram, TrainingDiagram } from "@/sections/SeqDiagram"
 
 /* 02 · How the controller works, interface boundary, Hflash split, and black-box RL pipeline.
-   Synced with live code on main:
+   Architecture of the historical experiments:
    - Public release (Stage 15B r50): aio/seqnet.py (SeqAIO, ~131M) + aio/nodiff_train.py (Online DAgger -> Counterfactual GRPO).
-   - Active next-gen (DenseAPC v2): aio/dense_apc.py (NeuralPairMemory lags 1..128) + aio/dense_train.py (Online DAgger + per-CV Critic).
+   - Earlier experiment (DenseAPC v2): aio/dense_apc.py (NeuralPairMemory lags 1..128) + aio/dense_train.py (Online DAgger + per-CV Critic).
    - Simulator & benchmark: Hflash (https://github.com/M3rcyzzz/Hflash), strictly forward-only. */
 
 type Item = [string, string]
@@ -28,24 +28,24 @@ const SCENARIO: { step: string; h: Item; t: Item }[] = [
     step: "02",
     h: ["Read dimensionless history", "只看历史无量纲仪表"],
     t: [
-      "Each step, the model sees past sensor (CV), disturbance (DV), and valve (MV) readings—never equations or unit names.",
-      "每拍只读被控量（CV）、可测扰动（DV）与阀门（MV）历史，不接触方程或设备身份。",
+      "Each step, the model sees past sensor (CV), disturbance (DV), and manipulated variable (MV) readings—never equations or unit names.",
+      "每拍只读被控量（CV）、可测扰动（DV）与操纵量（MV）历史，不接触方程或设备身份。",
     ],
   },
   {
     step: "03",
-    h: ["Drive every valve directly", "直接输出阀门动作"],
+    h: ["Adjust manipulated variables", "调整操纵量"],
     t: [
-      "One ~131M network outputs rate-limited valve increments directly—no underlying PID and no online MPC solver.",
-      "单一约 1.31 亿参数网络直出限幅阀位增量，底层无 PID，也没有在线优化求解器。",
+      "The network outputs rate-limited increments for valves or setpoints. The network itself runs without an online MPC solver.",
+      "网络输出受速率限制的阀位或设定值增量，网络内部无需在线求解 MPC。",
     ],
   },
   {
     step: "04",
-    h: ["Grade zero-shot on unseen sims", "隔离考场零样本盲考"],
+    h: ["Compare simulated runs", "对比仿真结果"],
     t: [
-      "Verified on Hflash's 20 unseen mechanistic plants, frozen tracks, and external NeqSim / DWSIM simulators.",
-      "在硬隔离的 20 族未见机理、冻结赛道及外部商业仿真 NeqSim / DWSIM 上零样本评分。",
+      "The reported experiments include 20 Hflash mechanistic cases, synthetic tracks, NeqSim and DWSIM.",
+      "存档评测涵盖 Hflash 的 20 个机理案例、合成赛道和外部仿真器 NeqSim 与 DWSIM。",
     ],
   },
 ]
@@ -65,28 +65,28 @@ const SPEC_BLOCKS: Block[] = [
     ],
   },
   {
-    h: ["2 · Evaluation isolation & 0–100 scoring", "2 · 评测硬隔离与 0–100 统一打分"],
+    h: ["2 · Evaluation and scoring", "2 · 评测与计分"],
     items: [
       [
-        "Runtime isolation guards block all 20 unseen mechanistic scenes (14 MIT + 6 attributed) and external NeqSim 3.30 / DWSIM 10.3 from ever entering training.",
-        "运行时代码守卫确保 20 族未见机理（14 族 MIT + 6 族署名）与外部 NeqSim 3.30 / DWSIM 10.3 永不进入训练。",
+        "The 20 mechanistic cases were outside the training pool for this release. The team saw benchmark results during development.",
+        "这版模型的训练池不含这 20 个机理案例。研发期间可查看基准成绩。",
       ],
       [
-        "True noiseless cost penalizes out-of-band CV error, zone violations (10×), and trips; on AIOGym Bench, 0 = valves frozen, 100 = causal oracle MPC, and −100 = trip floor.",
-        "真值代价累计超带宽误差、区间越限（10 倍权重）与跳停重罚；0 分 = 阀门不动，100 分 = 因果 oracle MPC，−100 分 = 跳停封底。",
+        "Scores compare loss against frozen Hold and oracle references. Negative scores approach −100 smoothly. Failure and trip flags are recorded separately.",
+        "评分以冻结的不动与 oracle 代价为参照。负分平滑趋近 −100，失效和跳停由独立标记记录。",
       ],
     ],
   },
   {
-    h: ["3 · Deployed network (SeqAIO & DenseAPC v2)", "3 · 部署态网络（公开版 SeqAIO 与在研 DenseAPC v2）"],
+    h: ["3 · Network architecture (SeqAIO and DenseAPC v2)", "3 · 网络结构（公开版 SeqAIO 与早期实验 DenseAPC v2）"],
     items: [
       [
-        "Shared channel encoders map CVs/DVs (12 features) and MVs (6 features) into 768-dim tokens so one checkpoint controls any plant size.",
-        "共享编码器把每路被控量/扰动与阀门映射为 768 维向量，一套权重原生通控任意规模装置。",
+        "Shared channel encoders map CVs/DVs (12 features) and MVs (6 features) into 768-dim tokens for the different plant sizes tested.",
+        "共享编码器把每路被控量/扰动与阀门映射为 768 维向量，在多种规模的仿真装置上使用相同权重。",
       ],
       [
         "12 Transformer layers combine causal time attention, multi-lag cross-channel attention, simultaneous coordination, multi-timescale EMA (4–2,048 steps), and shock-resistant online coupling memory (DeltaNet in 15B r50; pure-neural NeuralPairMemory in DenseAPC v2).",
-        "12 层 Transformer 串联因果时间注意力、多滞后跨通道注意力、全变量协同、多尺度 EMA（4–2,048 步）与抗扰动在线耦合记忆（公开版 15B 为 DeltaNet；在研 DenseAPC v2 升级为纯神经 NeuralPairMemory）。",
+        "12 层 Transformer 串联因果时间注意力、多滞后跨通道注意力、全变量协同、多尺度 EMA（4–2,048 步）与抗扰动在线耦合记忆（公开版 15B 为 DeltaNet；早期 DenseAPC v2 升级为纯神经 NeuralPairMemory）。",
       ],
     ],
   },
@@ -98,8 +98,8 @@ const SPEC_BLOCKS: Block[] = [
         "公开版 15B r50：先用只看公开仪表的 MPC 老师做在线 DAgger 打底（盲控回合不抄老师），再转 384 步同批多试 GRPO 强化学习（1/4/8 步分块探索穿透滞后 + 滑动 KL 信任域）。",
       ],
       [
-        "Active DenseAPC v2: fault/drift Online DAgger across all 18 training mechanistic units + post-ID blind distillation, paired with a training-only calibrated per-CV TD3+BC Critic.",
-        "在研 DenseAPC v2：使用覆盖全 18 族漂移训练机理的在线 DAgger 与盲控辨识后蒸馏，配合仅在训练期使用的校准逐 CV TD3+BC Critic，验证大尺寸多变量、并发故障与跳停控制表现。",
+        "Earlier DenseAPC v2 experiment: fault/drift Online DAgger across all 18 training mechanistic units + post-ID blind distillation, paired with a training-only calibrated per-CV TD3+BC Critic.",
+        "早期 DenseAPC v2：使用覆盖全 18 族漂移训练机理的在线 DAgger 与盲控辨识后蒸馏，配合仅在训练期使用的校准逐 CV TD3+BC Critic，验证大尺寸多变量、并发故障与跳停控制表现。",
       ],
     ],
   },
@@ -115,10 +115,10 @@ const MECH_LIST: [Item, Item, string][] = [
     "18",
   ],
   [
-    ["Evaluation · Mechanistic scenes (strictly isolated)", "评测 · 机理场景（训练零接触）"],
+    ["Evaluation · Mechanistic cases", "评测 · 机理场景"],
     [
-      "20 unseen Hflash units (14 MIT: boilers, BSM1 wastewater, debutanizer, methanol & benzene–toluene columns, FCCU, fed-batch bioreactor, crystallizer, Williams–Otto, MMA, chiller, PEM, headbox; + 6 attributed: TEP 4-MV/9-MV, VAM, GasLib-24, refrigeration, Badgwell) + NeqSim 3.30 (5×5) & DWSIM 10.3 (5×3).",
-      "20 族 Hflash 未见机理（14 族 MIT：汽包锅炉、BSM1、脱丁烷塔、甲醇/苯-甲苯塔、FCCU、补料生物反应、结晶器、Williams–Otto、MMA、冷机、PEM、流浆箱；+ 6 族署名：TEP 两档、VAM、GasLib-24、制冷、Badgwell）+ 外部 NeqSim 3.30（5×5）与 DWSIM 10.3（5×3）。",
+      "20 Hflash cases (14 MIT: boilers, BSM1 wastewater, debutanizer, methanol & benzene–toluene columns, FCCU, fed-batch bioreactor, crystallizer, Williams–Otto, MMA, chiller, PEM, headbox; + 6 attributed: TEP 4-MV/9-MV, VAM, GasLib-24, refrigeration, Badgwell) + NeqSim 3.30 (5×5) & DWSIM 10.3 (5×3).",
+      "20 个 Hflash 机理案例（14 族 MIT：汽包锅炉、BSM1、脱丁烷塔、甲醇/苯-甲苯塔、FCCU、补料生物反应、结晶器、Williams–Otto、MMA、冷机、PEM、流浆箱；+ 6 族署名：TEP 两档、VAM、GasLib-24、制冷、Badgwell）+ 外部 NeqSim 3.30（5×5）与 DWSIM 10.3（5×3）。",
     ],
     "20 + 2",
   ],
@@ -132,8 +132,8 @@ export function Method() {
     <Section id="method" index="02" title={tr("How it works", "做法与结构")}>
       <p className="mb-4 max-w-[860px] text-sm leading-relaxed text-foreground/85">
         {tr(
-          "We replace traditional plant modeling and online MPC optimization with one pretrained neural network trained in black-box simulation. At runtime, it sees only normalized sensor and valve history and drives every valve directly.",
-          "我们用一个预训练神经网络直接承担多变量过程控制，不再做投运阶跃测试，也不套底层 PID 或在线优化求解器。训练在开源黑盒引擎 Hflash 中完成，评测全程严格隔离。",
+          "The public Stage 15B r50 model reads normalized instrument data and outputs changes to manipulated variables. TEP and VAM retain their regulatory loops. GasLib includes compressor pressure setpoints.",
+          "公开版 15B r50 读取归一化的仪表数据，输出操纵量增量。TEP 和 VAM 仿真保留了底层调节回路，GasLib 的操纵量包含压缩机出口压力设定值。",
         )}
       </p>
 
@@ -158,8 +158,8 @@ export function Method() {
                 <dt className="font-semibold text-foreground">{tr("Reads (public instruments only)", "输入（仅公开仪表数据）")}</dt>
                 <dd className="mt-1 text-[13px] leading-relaxed text-foreground/80">
                   {tr(
-                    "Controlled variables (CV) & disturbances (DV): deviation in allowed bands, step change, limits, mode/priority, sample age. Valves (MV): normalized opening, last move, rate limit, optional pairing & direction (hidden in 25% of training).",
-                    "被控量（CV）与可测扰动（DV）：按带宽归一化的偏差、变化量、约束限位、模式与权重、样本延迟；阀门（MV）：开度、上步动作、速率限制，以及可选配对和方向（25% 训练回合完全隐藏）。",
+                    "Controlled variables (CV) & disturbances (DV): deviation in allowed bands, step change, limits, mode/priority, sample age. MVs: normalized value, last move, rate limit, optional pairing & direction (hidden in 25% of training).",
+                    "被控量（CV）与可测扰动（DV）：按带宽归一化的偏差、变化量、约束限位、模式与权重、样本延迟；操纵量（MV）：归一化数值、上步动作、速率限制，以及可选配对和方向（25% 训练回合完全隐藏）。",
                   )}
                 </dd>
               </div>
@@ -167,8 +167,8 @@ export function Method() {
                 <dt className="font-semibold text-foreground">{tr("Outputs directly", "直接输出")}</dt>
                 <dd className="mt-1 text-[13px] leading-relaxed text-foreground/80">
                   {tr(
-                    "One rate-limited move increment Δu_t per valve—zero underlying PID loop or online optimizer.",
-                    "每个阀门直接输出单步限幅增量 Δu_t；部署态没有任何 PID、辨识或优化求解器。",
+                    "One rate-limited increment Δu_t per exposed manipulated variable.",
+                    "每个开放的操纵量对应一个单步限幅增量 Δu_t。",
                   )}
                 </dd>
               </div>
@@ -187,7 +187,7 @@ export function Method() {
           <div className="flex flex-col justify-between rounded-[10px] border border-[var(--chart-1)]/40 bg-card p-4">
             <div>
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <h3 className="text-base font-semibold">{tr("Hflash: open simulator & isolated benchmark", "Hflash：黑盒仿真引擎与隔离考场")}</h3>
+                <h3 className="text-base font-semibold">{tr("Hflash · Stage 15B simulation setup", "Hflash · 15B 仿真配置")}</h3>
                 <a
                   href={HFLASH_URL}
                   target="_blank"
@@ -207,8 +207,8 @@ export function Method() {
                   </p>
                 </div>
                 <div className="rounded-[8px] border bg-surface p-3">
-                  <span className="text-[13px] font-semibold text-[var(--chart-1)]">{tr("Evaluation pool · strictly never trained", "评测池 · 运行时硬隔离，永不进训练")}</span>
-                  <p className="mt-1 text-sm font-semibold">{tr("20 unseen mechanistic plants + frozen tracks + NeqSim & DWSIM", "20 族未见机理 + 冻结综合赛道 + 外部商业仿真")}</p>
+                  <span className="text-[13px] font-semibold text-[var(--chart-1)]">{tr("Evaluation pool", "评测池")}</span>
+                  <p className="mt-1 text-sm font-semibold">{tr("20 mechanistic cases + frozen tracks + NeqSim & DWSIM", "20 个机理案例、冻结赛道及外部仿真")}</p>
                   <p className="mt-0.5 text-[13px] leading-relaxed text-foreground/80">
                     {tr("Includes 14 MIT + 6 attributed ODE/DAE scenes (TEP, VAM, GasLib, Badgwell, Refrig) plus external NeqSim 3.30 & DWSIM 10.3.", "含 14 族 MIT 与 6 族署名机理（TEP、VAM、GasLib、Badgwell、制冷），以及外部 NeqSim 3.30 与 DWSIM 10.3 零样本评测。")}
                   </p>
@@ -239,12 +239,12 @@ export function Method() {
       {/* 4. Collapsible technical specification */}
       <details className="group mt-4 rounded-[10px] border px-4 py-3">
         <summary className="cursor-pointer text-sm font-semibold">
-          {tr("Technical specification & full 18 / 20+2 mechanistic plant list", "展开技术细则与完整 18 训练 / 20+2 评测机理清单")}
+          {tr("Technical details and examples of simulation cases", "展开技术细则与仿真案例示例")}
         </summary>
         <p className="mt-3 mb-3 max-w-[900px] text-[13px] leading-relaxed text-muted-foreground">
           {tr(
-            "Glossary: CV = controlled reading (temperature, level, pressure, composition); MV = valve / actuator; DV = measured upstream load; Dead time = transport delay before a valve move reaches a sensor; Online DAgger = teacher correction on the model's own closed-loop rollouts; GRPO = group comparison across 4 rollouts on the same seed without a value network.",
-            "术语速览：CV = 被控读数（温度、液位、压力、成分等）；MV = 阀门/执行器；DV = 可测上游扰动；纯滞后 = 阀门动作后读数尚未反应的传输延迟；在线 DAgger = 在模型自己跑出的闭环轨迹上按老师建议纠偏；同批多试 GRPO = 同一装置与噪声种子并行试跑 4 次做组内对比。",
+            "Glossary: CV = controlled reading (temperature, level, pressure, composition); MV = manipulated variable; DV = measured upstream load; Dead time = transport delay before a valve move reaches a sensor; Online DAgger = teacher correction on the model's own closed-loop rollouts; GRPO = group comparison across 4 rollouts on the same seed without a value network.",
+            "术语速览：CV = 被控读数（温度、液位、压力、成分等）；MV = 操纵量；DV = 可测上游扰动；纯滞后 = 阀门动作后读数尚未反应的传输延迟；在线 DAgger = 在模型自己跑出的闭环轨迹上按老师建议纠偏；同批多试 GRPO = 同一装置与噪声种子并行试跑 4 次做组内对比。",
           )}
         </p>
         <div className="grid gap-3 lg:grid-cols-2">

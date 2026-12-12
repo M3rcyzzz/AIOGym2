@@ -41,7 +41,7 @@ const limAt = (c: Ch, t: number): [number | null | undefined, number | null | un
 
 const MV_COLOURS = ["#4f7fae", "#7a6cbf", "#c0705f"]
 const DAY = 86400
-/* held-out families (docs/heldout.md): never trained, references PI and no action only; the literature columns (lit) also
+/* held-out families (5e4ec9eb:docs/heldout.md): never trained, references PI and no action only; the literature columns (lit) also
    show the formula PI and the step-test DMC, on the scenario with the median formula-PI score */
 const HELD_OUT = ["boiler", "wo", "mma", "cryst"]
 
@@ -80,7 +80,7 @@ function sample(r: Run, p: number, data: Data, evs: ReplayEvent[]): Snap & { i: 
   const v: Record<string, number> = {}, ref: Record<string, number> = {}
   for (const ch of data.cvs) { const a = c[ch.key]; if (a) v[ch.name || ch.key] = a[i] * (1 - w) + a[j] * w; if (ch.tracked) ref[ch.name || ch.key] = refOf(r, data, ch.key)[j] }
   for (const m of data.mvs) { const a = c[m.key]; if (a) v[m.key] = a[i] * (1 - w) + a[j] * w }
-  const t = p * data.dt, cond: Record<string, number> = { ...(data.start || {}) }
+  const t = p * data.dt, cond: Record<string, number> = { ...data.start }
   for (const e of evs) if (e.t <= t + 1e-6) { if (e.kind === "process" && e.params) Object.assign(cond, e.params); if (e.state) Object.assign(cond, e.state) }
   for (const ch of data.cvs) { const ok = r.ok?.[ch.key]; if (ok) { cond[`oklo_${ch.name || ch.key}`] = ok[0][j]; cond[`okhi_${ch.name || ch.key}`] = ok[1][j] } }
   return { i, t, v, ref, cond }
@@ -231,7 +231,7 @@ function SuiteView({ data }: { data: Data }) {
       </div>
       {(pick(run, "note") || legacy) && <p className="text-sm text-muted-foreground">{[pick(run, "note"), legacy].filter(Boolean).join(tr(". ", "。"))}</p>}
       <SummaryChips items={run.h5_score != null ? [
-        { text: tr(`AIOGym Bench ${run.h5_score.toFixed(1)} / 100`, `AIOGym Bench ${run.h5_score.toFixed(1)} / 100`), tone: run.h5_score >= 50 ? "ok" : "warn", strong: true },
+        { text: tr(`AIOGym Bench ${run.h5_score.toFixed(1)}`, `AIOGym Bench ${run.h5_score.toFixed(1)}`), tone: run.h5_score >= 50 ? "ok" : "warn", strong: true },
         ...(run.in_spec_pct != null ? [{ text: `${tr("In-spec", "达标率")} ${run.in_spec_pct.toFixed(1)}%`, tone: (run.in_spec_pct >= 80 ? "ok" : "warn") as "ok" | "warn" }] : []),
         ...(run.mean_loss != null ? [{ text: `${tr("Loss", "控制代价")} ${run.mean_loss.toFixed(3)}` }] : []),
         { text: `${tr("Outside", "带外")} ${dur(run.total_s, h, tr)}`, tone: run.total_s > 0 ? "warn" : "ok" },

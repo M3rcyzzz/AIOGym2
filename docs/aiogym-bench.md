@@ -96,6 +96,8 @@ Run `python -m hflash.bench check` or `hflash.conform()` to execute the seven ch
 
 The CLI sets `official=true` only for public controllers at the registered sizes and horizon, with matching H5 metadata, SHA-256 for the pack and references (`sha256`, `refs_sha256` in the suite manifest entry), batch identity and passing anchor checks. This verifies consistency with the supplied manifest. Its provenance must be checked separately. Reduced runs are diagnostic.
 
+The `hflash-batch-v2` digest covers scoring windows, holds, target ramps, signal routing and compiled plant equations. Use a fresh output directory to generate matching references. Earlier digests remain historical diagnostics and cannot certify the current inputs.
+
 ```bash
 # List all 10 official suites
 python -m hflash.bench list

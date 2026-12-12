@@ -1,26 +1,32 @@
 {
- "as_of": "2026-12-11T21:50:00+08:00",
+ "as_of": "2026-12-13T02:04:47+08:00",
  "status": {
-  "pill": "DenseAPC v3.1 running: 18.8M at 54.5 (7-track, vs. 131M 46.4 and Static-model MPC 58.6) · 27M started on RTX 5090 · public release remains 131M 15B r50",
-  "pill_zh": "DenseAPC v3.1 训练中：18.8M 7 赛道 54.5（131M 公开版 46.4，静态模型MPC 58.6）· RTX 5090 已启动 27M · 公开权重暂仍为 131M 15B r50"
+  "pill": "Public checkpoint · Stage 15B r50 (131M)",
+  "pill_zh": "公开权重 · 第十五阶段 B 第 50 轮（1.31 亿参数）"
  },
  "insights": {
-  "finding_title": "Performs close to Static-model MPC on 6 industrial plants and higher under severe drift.",
-  "finding": "On the 720-step AIOGym Bench with ±35%–65% drift, the published 131M checkpoint (Stage 15B r50) completes all 6 industrial plants without tripping (89.7 vs. Static-model MPC 90.3) and records higher scores when dynamics shift away from t=0: permanent drift 12×5 (66.3 vs. 39.2), NeqSim (83.0 vs. 32.3), and DWSIM (45.0 vs. −38.6). Across the 11 of 14 MIT mechanistic plants where it does not trip, its mean score is 76.0.",
-  "bottleneck_title": "Trails Static-model MPC by 12.2 points overall across large MIMO, faults, blind control, and 3 trips.",
-  "bottleneck": "Across the 7 main tracks, Stage 15B r50 averages 46.4 versus Static-model MPC's 58.6 (compared with 42.1 at r82). Lower scores concentrate on standard and large synthetic plants (12×5 / 24×10 / 48×20 at 54.0 / 27.4 / 26.9 vs. 69.8 / 62.4 / 39.4), concurrent faults (25.2 vs. 46.1), blind pairing (−11.6), and 3 safety trips among the 14 MIT mechanistic plants (boiler, btcol, fccu).",
-  "next_title": "DenseAPC v3.1 (18.8M) reaches 54.5 on 7 tracks, while 48×20, 24×10 tails, and 3 trips remain open.",
-  "next": "Keeping the same standalone pure-neural deployment interface, DenseAPC v3 replaces serial rollouts with high-throughput simulation, a training-only causal oracle, and 160-step cloned-tree black-box RL; v3.1 adds 4-head edge-attentive pooling, zone-violation weighting, and Dual-Clip PPO. At 18.8M parameters (one-seventh of 131M), v3.1 reaches 54.5 on the 7 main tracks at iter 50 and 54.0 at iter 100 (synth-12x5 79.7, shift-12x5 75.9, fault-12x5 48.0, 14 MIT plants 47.0, 24×10 33.6, blind 27.8), while remaining behind Static-model MPC (58.6) and behind 131M on 48×20 (13.7–19.1 vs. 26.9) and 6 industrial plants (83.1–84.8 vs. 89.7), with the same 3 trips on 14 MIT plants. A 27M v3.1 run has just started on RTX 5090."
+  "finding_title": "Industrial simulations averaged 89.7 for AIO and 90.3 for static MPC",
+  "finding": "Stage 15B r50 beat static MPC on GasLib and scored lower on the other five industrial cases. It also scored higher on permanent drift (66.3 vs. 39.2), NeqSim (83.0 vs. 32.3) and DWSIM (45.0 vs. −38.6). The two TEP cases share a plant model.",
+  "bottleneck_title": "AIO trailed static MPC by 12.2 points across the seven main tracks",
+  "bottleneck": "On the 14 MIT-licensed cases, AIO averaged 35.4 vs. 63.3 for static MPC. The archived scorecard reports 12/14 cases without failure or trip (85.7%). Three scores round to −100, including cases with large control losses. The 11 positive scores average 72.4.",
+  "next_title": "M.2 experiments use separate 30M and 50M models",
+  "next": "The December 13 snapshot lists M.2 OmniPlan experiments on two GPUs. The historical DenseAPC v3.1 run reached a seven-track mean of 54.5 at iteration 50 and 54.0 at iteration 100. The public tables and episode replays use the earlier 131M release or explicitly identify the checkpoint."
  },
  "insights_zh": {
-  "finding_title": "在 6 族工业机理接近静态模型MPC，在强漂移场景得分高于参照。",
-  "finding": "在开启 ±35%–65% 漂移的 720 步 AIOGym Bench 上，公开版 131M 权重（15B r50）在 6 族工业机理均未发生跳停，均分为 89.7（静态模型MPC 为 90.3）。当装置特性偏离初始工作点时，其得分高于静态模型MPC：永久漂移 12×5 为 66.3（对照 39.2），NeqSim 为 83.0（对照 32.3），DWSIM 为 45.0（对照 −38.6）。在 14 族 MIT 留出机理中未跳停的 11 台装置上，均分为 76.0。",
-  "bottleneck_title": "7 赛道总均分低于静态模型MPC 12.2 分，差距集中在大规模、故障、盲控与 3 台跳停。",
-  "bottleneck": "在 7 条主赛道上，公开版 15B r50 均分为 46.4，低于静态模型MPC 的 58.6（较上一公开版 r82 的 42.1 上升 4.3 分）。差距主要集中在标准及大规模合成多变量（12×5 / 24×10 / 48×20 为 54.0 / 27.4 / 26.9，对照 69.8 / 62.4 / 39.4）、并发故障（25.2，对照 46.1）、隐藏配对盲控（−11.6），以及 14 族留出机理中发生跳停的 3 台装置（boiler、btcol、fccu）。",
-  "next_title": "DenseAPC v3.1（18.8M）7 赛道升至 54.5，48×20、24×10 尾部与 3 台跳停仍待解决。",
-  "next": "在维持部署端单一纯神经网络的前提下，DenseAPC v3 改用高吞吐仿真、仅训练期使用的因果 oracle 与 160 步克隆树黑盒强化学习；v3.1 进一步加入 4 头边注意力池化、区间违限加权与 Dual-Clip PPO。仅 18.8M 参数（131M 的 1/7）在第 50 轮达到 7 主赛道 54.5、第 100 轮为 54.0（标准 12×5 达 79.7、漂移 75.9、并发故障 48.0、14 族留出机理 47.0、24×10 达 33.6、盲控 27.8），但总均分仍低于静态模型MPC（58.6），且在 48×20（13.7–19.1 vs 26.9）与 6 族工业机理（83.1–84.8 vs 89.7）仍低于 131M，14 族留出机理仍存在 3 台跳停。RTX 5090 上已启动 27M v3.1 缩放实验。"
+  "finding_title": "6 个工业仿真案例中，AIO 均分 89.7，静态模型 MPC 为 90.3",
+  "finding": "公开版 15B r50 在 GasLib 上得分更高，其余 5 个工业案例均低于静态模型 MPC。永久漂移赛道、NeqSim 和 DWSIM 上，AIO 与静态模型 MPC 分别得 66.3 对 39.2、83.0 对 32.3、45.0 对 −38.6。两个 TEP 案例共用同一装置模型。",
+  "bottleneck_title": "7 条主赛道上，AIO 均分低于静态模型 MPC 12.2 分",
+  "bottleneck": "在 14 个 MIT 许可的机理案例中，AIO 均分 35.4，静态模型 MPC 为 63.3。原评测记录显示 12/14 未发生失效或跳停（85.7%）。3 个案例的分数舍入后为 −100，大幅控制偏差也会产生这样的分数。11 个正分案例的平均分为 72.4。",
+  "next_title": "M.2 实验分别使用 3000 万和 5000 万参数的模型",
+  "next": "12 月 13 日记录的两组实验均为 M.2 OmniPlan。此前 DenseAPC v3.1 的 7 赛道均分在第 50 轮达到 54.5，第 100 轮为 54.0。主表和回放仍对应公开版 1.31 亿参数模型，其他实验在训练曲线中单独标注。"
  },
  "timeline": [
+  {
+   "date": "2026-12-13 02:04",
+   "tone": "bad",
+   "text": "The original Stage 15B r50 evaluation recorded 12 of 14 MIT cases without failure or trip. Three rounded scores of −100 previously led to an incorrect 11/14 count. Archived replays now use recorded losses for the reference controller and Hold, while preserving the trajectories and AIO scores.",
+   "text_zh": "公开版 15B r50 的原评测记录为 14 个 MIT 机理案例中 12 个未失效、未跳停。此前把 3 个舍入为 −100 的分数都当作跳停，误写为 11/14。回放中的参考控制器和不动基线已按记录代价重新计分，原轨迹与 AIO 得分未改动。"
+  },
   {
    "date": "2026-12-11 21:50",
    "tone": "good",
@@ -972,22 +978,21 @@
  ],
  "runs": [],
  "sim_rl": {
-  "state": "training",
-  "pill": "DenseAPC v3.1 running on 2 GPUs (18.8M iter 100 · 27.1M iter 20)",
-  "pill_zh": "DenseAPC v3.1 双卡训练中（18.8M 第 100 轮 · 27.1M 第 20 轮）",
-  "title": "Testing edge-attentive pooling and cloned-tree black-box RL across 18.8M and 27.1M models",
-  "title_zh": "在 18.8M 与 27.1M 纯神经网络上验证边注意力池化与克隆树黑盒强化学习",
-  "text": "DenseAPC v3 replaced serial rollouts and short counterfactuals with high-throughput simulation, a training-only causal oracle, and 160-step parallel cloned-tree RL. At 18.7M parameters (one-seventh of 131M), v3.0 reached 52.4 on the 7 main tracks from scratch in 15.5h, before per-CV diagnostics traced the remaining gap between medians (81.5) and means (52.4) to 1/N pooling dilution on unpublished zone CVs and late-stage exploration std drift. DenseAPC v3.1 adds zero-initialized 4-head edge-attentive pooling, zone-violation weighting, Dual-Clip PPO, and a target-std anchor (0.16). Warm-started on RTX 4090, 18.8M v3.1 reached 54.5 at iter 50 and 54.0 at iter 100 (synth-12x5 79.7, shift 74.7–75.9, fault 44.4–48.0, 14 MIT plants 47.0 [78.6% safe], 6 industrial 84.8, 24×10 33.6, blind 27.8), while 48×20 still fluctuates between 13.7 and 19.1. On RTX 5090, a 27.1M v3.1 scaling run (d=384, L=8, h=12, AdamW) is past iter 20 after replacing a 44.7M run that hit Windows WDDM driver resets.",
-  "text_zh": "DenseAPC v3 将原有串行采样与短视反事实替换为高吞吐仿真、仅训练期使用的因果 oracle 与 160 步并行克隆树黑盒强化学习。仅 18.7M 参数（131M 的 1/7）的 v3.0 从零训练 15.5 小时即在 7 主赛道达到 52.4；逐 CV 排查显示中位数（81.5）与均值（52.4）的差距主要来自 1/N 均值池化对未公开区间 CV 信号的稀释，以及后期探索标准差漂移。DenseAPC v3.1 据此引入零初始化 4 头边注意力池化、区间违限加权、Dual-Clip PPO 与目标标准差锚定（0.16）。RTX 4090 上续训的 18.8M v3.1 在第 50 轮升至 54.5、第 100 轮为 54.0（标准 12×5 达 79.7、漂移 74.7–75.9、并发故障 44.4–48.0、14 族留出机理 47.0 [安全率 78.6%]、6 族工业机理 84.8、24×10 达 33.6、盲控 27.8），但 48×20 仍在 13.7–19.1 之间波动。RTX 5090 在替换屡次触发 Windows WDDM 驱动重置的 44.7M 配置后，已启动 27.1M v3.1 稳态缩放训练（已过第 20 轮）。",
-  "expected_replay": "2026-12-13T12:00:00+08:00"
+  "state": "snapshot",
+  "pill": "Dec 13 · 02:04 (UTC+8)",
+  "pill_zh": "12 月 13 日 02:04（北京时间）",
+  "title": "M.2 OmniPlan experiments",
+  "title_zh": "M.2 OmniPlan 实验",
+  "text": "At this snapshot the 30M run had logged 185 iterations. The 50M run had logged 139 iterations and entered its scheduled quiet hours (00:00–10:30, UTC+8). Progress bars use the latest reported metrics.",
+  "text_zh": "记录时，3000 万参数组已跑到第 185 轮，5000 万参数组在第 139 轮进入计划静默时段（北京时间 00:00–10:30）。进度条只显示最近上报的实测进度。"
  },
  "tables": [
   {
    "chart": true,
-   "title": "Official AIOGym Bench tracks (0–100 scale, 720 steps)",
-   "title_zh": "AIOGym Bench 官方 7 主赛道基准分（720 步，0–100 分制）",
-   "note": "7-track mean: Model 46.4 vs. Static-model MPC 58.6. Model records 0 trips across all 5 synthetic and 6 industrial tracks and 78.6% safe (11/14) on the 14 MIT mechanistic plants; on blind unpaired-12x5 it scores −11.6 with 0 trips.",
-   "note_zh": "7 条主赛道均分：模型 46.4，静态模型MPC 58.6。模型在全部合成与 6 族工业机理赛道零跳停，在 14 族 MIT 留出机理上为 11/14 安全（78.6%）；在隐藏配对盲控 12×5 上得分为 −11.6（零跳停）。",
+   "title": "AIOGym Bench · seven main tracks (720 steps)",
+   "title_zh": "AIOGym Bench 七条主赛道（720 步）",
+   "note": "The seven-track mean is 46.4 for AIO and 58.6 for static MPC. The separate blind-pairing track scored −11.6 for AIO.",
+   "note_zh": "7 条主赛道均分为 AIO 46.4、静态模型 MPC 58.6。另计的隐藏配对赛道中，AIO 得 −11.6。",
    "cols": [
     [
      "Eval · Industrial mech (6)",
@@ -1052,10 +1057,10 @@
   {
    "chart": true,
    "dots": true,
-   "title": "All 20 unseen mechanistic scenes with realistic drift (720 steps)",
-   "title_zh": "评测 · 全部 20 族未见机理场景零样本成绩（真实漂移，720 步）",
-   "note": "All 20 evaluation ODE/DAE scenes excluded from training (14 MIT + 6 attributed; ±35%–65% drift; causal oracle MPC = 100.0). Green dot = Model (15B r50), blue tick = Static-model MPC, dashed = oracle MPC.",
-   "note_zh": "全部 20 族评测机理与训练硬隔离（14 族 MIT + 6 族署名；±35%–65% 漂移；因果 oracle MPC = 100.0）。绿点为模型（15B r50），蓝杠为静态模型MPC，虚线为 oracle MPC。",
+   "title": "20 mechanistic simulation cases (720 steps)",
+   "title_zh": "20 个机理仿真案例（720 步）",
+   "note": "The scorecard reports 12/14 MIT cases without failure or trip, even though three scores round to −100.",
+   "note_zh": "14 个 MIT 机理案例中，原记录显示 12 个未失效、未跳停。分数舍入为 −100 的案例有 3 个。",
    "cols": [
     [
      "Methanol column",
@@ -1197,8 +1202,8 @@
   },
   {
    "chart": true,
-   "title": "External independent commercial simulators (same 0–100 scale)",
-   "title_zh": "外部独立商业动态仿真零样本成绩（同口径 0–100 分制）",
+   "title": "External simulators · six episodes each",
+   "title_zh": "外部仿真器（各 6 个回合）",
    "note": "6 industrial-drift episodes per simulator: Model scores 83.0 on NeqSim 3.30 and 45.0 on DWSIM 10.3 with 0 trips; Static-model MPC scores 32.3 on NeqSim and −38.6 on DWSIM (1/6 trips).",
    "note_zh": "每个外部仿真器运行 6 个含漂移回合：模型在 NeqSim 3.30 得 83.0、在 DWSIM 10.3 得 45.0（均零跳停）；静态模型MPC 分别为 32.3 与 −38.6（DWSIM 跳停 1/6）。",
    "cols": [
@@ -1214,8 +1219,8 @@
    "rows": [
     {
      "key": "net",
-     "name": "Model (Stage 15B r50, 100% safe)",
-     "name_zh": "模型（15B 第 50 轮，100% 零跳停）",
+     "name": "Model (Stage 15B r50)",
+     "name_zh": "模型（第十五阶段 B 第 50 轮）",
      "v": [
       "83.0",
       "45.0"
@@ -1233,8 +1238,8 @@
    ]
   },
   {
-   "title": "Milestones across all 8 official 720-step tracks (131M public vs. DenseAPC v2.1 & v3.1)",
-   "title_zh": "全 8 条官方 720 步赛道里程碑（131M 公开版 vs DenseAPC v2.1 / v3.1）",
+   "title": "Eight historical 720-step tracks by checkpoint",
+   "title_zh": "不同权重在 8 条历史赛道上的得分（720 步）",
    "note": "Each column evaluates a single checkpoint on the same frozen 720-step AIOGym Bench (0 = valves frozen, 100 = causal oracle MPC). At 18.8M parameters (one-seventh of 131M), DenseAPC v3.1 surpasses 131M 15B r50 on 7-track mean (54.5 at iter 50, 54.0 at iter 100 vs. 46.4) and on 6 of 8 tracks, and exceeds Static-model MPC on synth-12x5, shift-12x5, and fault-12x5, while still trailing Static-model MPC overall (58.6) and trailing 131M on 48×20 (13.7–19.1 vs. 26.9) and 6 industrial plants (83.1–84.8 vs. 89.7).",
    "note_zh": "每一列均为单个权重在同一套冻结 720 步 AIOGym Bench（0 = 阀门不动，100 = 因果 oracle MPC）上的配对实测。仅 18.8M 参数（131M 的 1/7）的 DenseAPC v3.1 在 7 赛道均分（第 50 轮 54.5、第 100 轮 54.0 vs 46.4）与 6/8 赛道上超过 131M 公开版，并在标准 12×5、永久漂移 12×5 与并发故障 12×5 上超过静态模型MPC；但在 7 赛道总分上仍低于静态模型MPC（58.6），且在 48×20（13.7–19.1 vs 26.9）与 6 族工业机理（83.1–84.8 vs 89.7）上仍低于 131M。",
    "rowhead": "AIOGym Bench Track",
@@ -1406,315 +1411,21 @@
  ],
  "train_labels": [
   {
-   "prefix": "dense-apc-v31-18m",
-   "en": "RTX 4090 · DenseAPC v3.1 (18.8M, edge-attn + Dual-Clip RL)",
-   "zh": "RTX 4090 · DenseAPC v3.1（18.8M，边注意力 + 克隆树 RL）",
+   "prefix": "AIO-M.2.30M.OmniPlan",
+   "en": "M.2 OmniPlan · 30M",
+   "zh": "M.2 OmniPlan · 3000 万参数",
    "show": true
   },
   {
-   "prefix": "dense-apc-v31-27m",
-   "en": "RTX 5090 · DenseAPC v3.1 (27.1M, WDDM-stable scaling)",
-   "zh": "RTX 5090 · DenseAPC v3.1（27.1M，稳态参数缩放）",
+   "prefix": "AIO-M.2.50M.OmniPlan",
+   "en": "M.2 OmniPlan · 50M",
+   "zh": "M.2 OmniPlan · 5000 万参数",
    "show": true
-  },
-  {
-   "prefix": "dense-apc-v3-18m",
-   "en": "RTX 4090 · DenseAPC v3.0 (18.7M, done, peak 52.4)",
-   "zh": "RTX 4090 · DenseAPC v3.0（18.7M，已收官，峰值 52.4）",
-   "show": false
-  },
-  {
-   "prefix": "dense-apc-v3-48m",
-   "en": "RTX 5090 · DenseAPC v3.0 (44.7M, paused at it50)",
-   "zh": "RTX 5090 · DenseAPC v3.0（44.7M，停于第 50 轮）",
-   "show": false
-  },
-  {
-   "prefix": "dense-apc-v22-25m",
-   "en": "RTX 5090 · DenseAPC v2.2 (25M multi-size, done)",
-   "zh": "RTX 5090 · 5090 全规模 DenseAPC v2.2（25M，已收官）",
-   "show": false
-  },
-  {
-   "prefix": "dense-apc-v22-8m",
-   "en": "RTX 4090 · DenseAPC v2.2 (8.5M multi-size, done)",
-   "zh": "RTX 4090 · 4090 全规模 DenseAPC v2.2（8.5M，已收官）",
-   "show": false
-  },
-  {
-   "prefix": "dense-apc-v21-25m",
-   "en": "RTX 5090 · DenseAPC v2.1 (25M multi-size, done)",
-   "zh": "RTX 5090 · 5090 全规模 DenseAPC v2.1（25M，已收官）",
-   "show": false
-  },
-  {
-   "prefix": "dense-apc-v21d",
-   "en": "RTX 4090 · DenseAPC v2.1 (8.5M mech polish, done)",
-   "zh": "RTX 4090 · 4090 DenseAPC v2.1（8.5M 机理精调，已收官）",
-   "show": false
-  },
-  {
-   "prefix": "dense-apc-v21c-from-best",
-   "en": "RTX 4090 · DenseAPC v2.1 (8.5M light-Q, done)",
-   "zh": "RTX 4090 · 4090 DenseAPC v2.1（8.5M 轻 Q-RL，已收官）",
-   "show": false
-  },
-  {
-   "prefix": "dense-apc-v21b-lightq",
-   "en": "RTX 4090 · DenseAPC v2.1 (8.5M light-Q ablation, done)",
-   "zh": "RTX 4090 · DenseAPC v2.1 轻 Q 消融（已收官）",
-   "show": false
-  },
-  {
-   "prefix": "dense-apc-v21-gate",
-   "en": "RTX 4090 · DenseAPC v2.1 (8.5M gate, done)",
-   "zh": "RTX 4090 · DenseAPC v2.1 8.5M 门禁（已收官）",
-   "show": false
-  },
-  {
-   "prefix": "dense-apc-v2-gate",
-   "en": "RTX 4090 · DenseAPC v2 (24h done, EMA +43.8)",
-   "zh": "RTX 4090 · DenseAPC v2 24h 门禁（已完成，EMA +43.8）",
-   "show": false
-  },
-  {
-   "prefix": "dense-apc-v2-scale",
-   "en": "RTX 5090 · DenseAPC v2 (superseded)",
-   "zh": "RTX 5090 · DenseAPC v2（已升级至 v2.1）",
-   "show": false
-  },
-  {
-   "prefix": "sq-nodiff-16",
-   "en": "Cloud 96 GB · Stage 16 GRPO (stopped)",
-   "zh": "云端 96 GB · 第十六阶段 GRPO（已停）",
-   "show": false
-  },
-  {
-   "prefix": "muloco-nd16-g",
-   "en": "Local RTX 5090 · Stage 16 GRPO (stopped)",
-   "zh": "本地 RTX 5090 · 第十六阶段 GRPO（已停）",
-   "show": false
-  },
-  {
-   "prefix": "muloco-nd16-b",
-   "en": "Local RTX 4090 · Stage 16 GRPO (stopped)",
-   "zh": "本地 RTX 4090 · 第十六阶段 GRPO（已停）",
-   "show": false
-  },
-  {
-   "prefix": "sq-nodiff-15b",
-   "en": "Cloud 96 GB · Stage 15B Anti-Drift Block CRN-GRPO",
-   "zh": "云端 96 GB · 第十五阶段 B 防漂移分块探索强化学习",
-   "show": false
-  },
-  {
-   "prefix": "muloco-nd15b-g",
-   "en": "Local RTX 5090 · Stage 15B Anti-Drift Block CRN-GRPO",
-   "zh": "本地 RTX 5090 · 第十五阶段 B 防漂移分块探索强化学习",
-   "show": false
-  },
-  {
-   "prefix": "muloco-nd15b-b",
-   "en": "Local RTX 4090 · Stage 15B Anti-Drift Block CRN-GRPO",
-   "zh": "本地 RTX 4090 · 第十五阶段 B 防漂移分块探索强化学习",
-   "show": false
-  },
-  {
-   "prefix": "sq-nodiff-15",
-   "en": "Cloud 96 GB · Stage 15 Multi-Scale Block CRN-GRPO",
-   "zh": "云端 96 GB · 第十五阶段多尺度分块持续探索强化学习",
-   "show": false
-  },
-  {
-   "prefix": "muloco-nd15-g",
-   "en": "Local RTX 5090 · Stage 15 Multi-Scale Block CRN-GRPO",
-   "zh": "本地 RTX 5090 · 第十五阶段多尺度分块持续探索强化学习",
-   "show": false
-  },
-  {
-   "prefix": "muloco-nd15-b",
-   "en": "Local RTX 4090 · Stage 15 Multi-Scale Block CRN-GRPO",
-   "zh": "本地 RTX 4090 · 第十五阶段多尺度分块持续探索强化学习",
-   "show": false
-  },
-  {
-   "prefix": "sq-nodiff-14",
-   "en": "Cloud 96 GB · Stage 14 CRN-GRPO (Zero-BC Counterfactual RL)",
-   "zh": "云端 96 GB · 第十四阶段同批多试反事实强化学习（GRPO）",
-   "show": false
-  },
-  {
-   "prefix": "muloco-nd14-g",
-   "en": "Local RTX 5090 · Stage 14 CRN-GRPO (Zero-BC Counterfactual RL)",
-   "zh": "本地 RTX 5090 · 第十四阶段同批多试反事实强化学习（GRPO）",
-   "show": false
-  },
-  {
-   "prefix": "muloco-nd14-b",
-   "en": "Local RTX 4090 · Stage 14 CRN-GRPO (Zero-BC Counterfactual RL)",
-   "zh": "本地 RTX 4090 · 第十四阶段同批多试反事实强化学习（GRPO）",
-   "show": false
-  },
-  {
-   "prefix": "sq-nodiff-13f",
-   "en": "Cloud 96 GB · Stage 13F Clean On-Policy MPC Distillation",
-   "zh": "云端 96 GB · 第十三阶段 F 纯闭环 MPC 蒸馏",
-   "show": false
-  },
-  {
-   "prefix": "muloco-nd13f-g",
-   "en": "Local RTX 5090 · Stage 13F Clean On-Policy MPC Distillation",
-   "zh": "本地 RTX 5090 · 第十三阶段 F 纯闭环 MPC 蒸馏",
-   "show": false
-  },
-  {
-   "prefix": "muloco-nd13f-b",
-   "en": "Local RTX 4090 · Stage 13F Clean On-Policy MPC Distillation",
-   "zh": "本地 RTX 4090 · 第十三阶段 F 纯闭环 MPC 蒸馏",
-   "show": false
-  },
-  {
-   "prefix": "sq-nodiff-13e",
-   "en": "Cloud 96 GB · Stage 13E Full-Context + Bench-Log PPO",
-   "zh": "云端 96 GB · 第十三阶段 E 全窗口 + 基准对数 PPO",
-   "show": false
-  },
-  {
-   "prefix": "muloco-nd13e-g",
-   "en": "Local RTX 5090 · Stage 13E Full-Context + Bench-Log PPO",
-   "zh": "本地 RTX 5090 · 第十三阶段 E 全窗口 + 基准对数 PPO",
-   "show": false
-  },
-  {
-   "prefix": "muloco-nd13e-b",
-   "en": "Local RTX 4090 · Stage 13E Full-Context + Bench-Log PPO",
-   "zh": "本地 RTX 4090 · 第十三阶段 E 全窗口 + 基准对数 PPO",
-   "show": false
-  },
-  {
-   "prefix": "sq-nodiff-13d",
-   "en": "Cloud 96 GB · Stage 13D Exact Bench-Score PPO",
-   "zh": "云端 96 GB · 第十三阶段 D 原生基准分制 PPO",
-   "show": false
-  },
-  {
-   "prefix": "muloco-nd13d-g",
-   "en": "Local RTX 5090 · Stage 13D Exact Bench-Score PPO",
-   "zh": "本地 RTX 5090 · 第十三阶段 D 原生基准分制 PPO",
-   "show": false
-  },
-  {
-   "prefix": "muloco-nd13d-b",
-   "en": "Local RTX 4090 · Stage 13D Exact Bench-Score PPO",
-   "zh": "本地 RTX 4090 · 第十三阶段 D 原生基准分制 PPO",
-   "show": false
-  },
-  {
-   "prefix": "sq-nodiff-13c",
-   "en": "Cloud 96 GB · Stage 13C Dim-Scaled PPO + Closed-Loop Aux",
-   "zh": "云端 96 GB · 第十三阶段 C 缩放探索 PPO + 纯闭环辅助",
-   "show": false
-  },
-  {
-   "prefix": "muloco-nd13c-g",
-   "en": "Local RTX 5090 · Stage 13C Dim-Scaled PPO + Closed-Loop Aux",
-   "zh": "本地 RTX 5090 · 第十三阶段 C 缩放探索 PPO + 纯闭环辅助",
-   "show": false
-  },
-  {
-   "prefix": "muloco-nd13c-b",
-   "en": "Local RTX 4090 · Stage 13C Dim-Scaled PPO + Closed-Loop Aux",
-   "zh": "本地 RTX 4090 · 第十三阶段 C 缩放探索 PPO + 纯闭环辅助",
-   "show": false
-  },
-  {
-   "prefix": "sq-nodiff-13b",
-   "en": "Cloud 96 GB · Stage 13B Hold-Norm PPO",
-   "zh": "云端 96 GB · 第十三阶段 B 基准归一化 PPO",
-   "show": false
-  },
-  {
-   "prefix": "muloco-nd13b-g",
-   "en": "Local RTX 5090 · Stage 13B Hold-Norm PPO",
-   "zh": "本地 RTX 5090 · 第十三阶段 B 基准归一化 PPO",
-   "show": false
-  },
-  {
-   "prefix": "muloco-nd13b-b",
-   "en": "Local RTX 4090 · Stage 13B Hold-Norm PPO",
-   "zh": "本地 RTX 4090 · 第十三阶段 B 基准归一化 PPO",
-   "show": false
-  },
-  {
-   "prefix": "sq-nodiff-13a",
-   "en": "Cloud 96 GB · Stage 13A Self-Gated DAgger",
-   "zh": "云端 96 GB · 第十三阶段 A 自筛选纠偏",
-   "show": false
-  },
-  {
-   "prefix": "muloco-nd13a-g",
-   "en": "Local RTX 5090 · Stage 13A Self-Gated DAgger",
-   "zh": "本地 RTX 5090 · 第十三阶段 A 自筛选纠偏",
-   "show": false
-  },
-  {
-   "prefix": "muloco-nd13a-b",
-   "en": "Local RTX 4090 · Stage 13A Self-Gated DAgger",
-   "zh": "本地 RTX 4090 · 第十三阶段 A 自筛选纠偏",
-   "show": false
-  },
-  {
-   "prefix": "sq-nodiff-12b-v3",
-   "en": "Cloud 96 GB · Stage 12B v3 PPO",
-   "zh": "云端 96 GB · 第十二阶段 B v3 强化学习",
-   "show": false
-  },
-  {
-   "prefix": "muloco-nd12b-v3-g",
-   "en": "Local RTX 5090 · Stage 12B v3 PPO",
-   "zh": "本地 RTX 5090 · 第十二阶段 B v3 强化学习",
-   "show": false
-  },
-  {
-   "prefix": "muloco-nd12b-v3-b",
-   "en": "Local RTX 4090 · Stage 12B v3 PPO",
-   "zh": "本地 RTX 4090 · 第十二阶段 B v3 强化学习",
-   "show": false
-  },
-  {
-   "prefix": "sq-nodiff-12b",
-   "en": "Stage 12B · Black-box PPO (earlier)",
-   "zh": "第十二阶段 B · 黑盒 PPO（早期轮次）",
-   "show": false
-  },
-  {
-   "prefix": "sq-nodiff-12",
-   "en": "Stage 12A · Black-box Online DAgger",
-   "zh": "第十二阶段 A · 黑盒在线 DAgger 纠偏",
-   "show": false
-  },
-  {
-   "prefix": "sq-hflash-11",
-   "en": "Stage 11 · Legacy Hflash training (stopped)",
-   "zh": "第十一阶段 · 旧版 Hflash 训练（已停）",
-   "show": false
-  },
-  {
-   "prefix": "sq-pure-10",
-   "en": "Stage 10 · Legacy training",
-   "zh": "第十阶段 · 上一代训练",
-   "show": false
-  },
-  {
-   "prefix": "sq",
-   "en": "Earlier training run",
-   "zh": "早期训练",
-   "show": false
   }
  ],
  "exam_note": {
-  "en": "Charts, curves, and replays below report Stage 15B r50 (131M public release) on the 720-step AIOGym Bench (0 = valves frozen, 100 = causal oracle MPC, ±35%–65% industrial drift active; earlier uncalibrated scores are retired). The lineage tab also plots the ongoing smaller DenseAPC v2.1 runs on the same scale.",
-  "zh": "下方图表、曲线与 5 组回放展示公开版 131M 权重（15B r50）在 720 步 AIOGym Bench 上的实测结果（0 = 阀门不动，100 = 因果 oracle MPC，开启 ±35%–65% 工业漂移；此前未校准的旧版成绩已停用）。进化曲线页签同时收录了同一口径下较小参数规模 DenseAPC v2.1 的训练轨迹。"
+  "en": "The archived Stage 15B r50 results use 720 steps per episode. Frozen Hold and oracle losses define the scoring scale. Replay scores use the recorded episode loss, which can differ from these references. The original simulator packs do not all pass current integrity checks. These are historical results.",
+  "zh": "公开版 15B r50 的存档评测每回合 720 步，以冻结的不动和 oracle 代价作为计分基准。回放按当次实际代价计分，可能偏离基准。部分旧仿真包未通过现版完整性校验，以下保留历史结果。"
  },
  "curve": {
   "title": "Archived 131M public lineage (15B r50 [151], frozen)",

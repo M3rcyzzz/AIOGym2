@@ -37,7 +37,7 @@ from aio.sim import core as C, prior as PR
 
 FEATS = ('rga_max', 'rga_min', 'cond', 'theta', 'tau', 'ratio', 'late', 'speed', 'gain')
 Q = (.01, .05, .25, .5, .75, .95, .99)
-# The heating loops of BOPTEST as a step test of 240 decisions reads them (docs/validation.md, section 5): apparent dead time
+# The heating loops of BOPTEST as a step test of 240 decisions reads them (5e4ec9eb:docs/validation.md, section 5): apparent dead time
 # over time constant, and the time to 63 % over the time to 20 % of the last value (one lag: 4.5; a fast part and a slow one: more)
 LOOPS = dict(radiator=(1/70, 32.6), heat_pump=(3/51, 4.5), commercial=(1/25, 10.), apartment=(5/89, 8.8))
 

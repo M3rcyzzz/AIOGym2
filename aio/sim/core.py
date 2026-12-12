@@ -1,4 +1,4 @@
-"""The simulation core: one batch of episodes, stepped as a pure function (docs/sim.md).
+"""The simulation core: one batch of episodes, stepped as a pure function (5e4ec9eb:docs/sim.md).
 
 A `Program` is everything about n episodes that is fixed before the first step: the plants (aio.sim.prior),
 their parameters in every segment between events, the published targets, limits and priorities, the field
@@ -53,8 +53,8 @@ ZONE_BACK = .3                   # the teacher keeps a zone row this far inside 
 WEAK = 4.                        # the steady layer does not chase what takes the valves more than about a span for 2 bands (`_reachable`; bands^2 per span^2)
 ROUNDS_BIG = 16                  # a larger size: the steady layer's rounds over the zone rows beyond, each step as far as the cost falls (`_line`)
 LEV_STOP = (-.5, 1.5)            # a level's physical stops (its value: 0 and 1 are the ends of its instrument's span)
-METER = dict(levels=True, rest=True, q_rest=1., q_lev=1e-3, floor=.02, gate=3., lag=True, lev_model=False, q_min=1e-4)     # the teacher's prediction corrected from the instruments alone (`Program.set_teacher`, `_meter`); chosen on the tuning batch (docs/sim.md, section 26)
-METER_BIG = dict(lev_model=True)  # a larger size: a level's inflow walk by the plant's own model, q_min at the least (docs/sim.md, section 15)
+METER = dict(levels=True, rest=True, q_rest=1., q_lev=1e-3, floor=.02, gate=3., lag=True, lev_model=False, q_min=1e-4)     # the teacher's prediction corrected from the instruments alone (`Program.set_teacher`, `_meter`); chosen on the tuning batch (5e4ec9eb:docs/sim.md, section 26)
+METER_BIG = dict(lev_model=True)  # a larger size: a level's inflow walk by the plant's own model, q_min at the least (5e4ec9eb:docs/sim.md, section 15)
 METER_KEYS = ('eo', 'ev', 'es', 'eh', 'ep', 'eg')              # what it keeps in the state
 
 
@@ -1439,7 +1439,7 @@ def teacher_view(prog, st, k):
     A larger size, true values (`_rest_as_cost`): a resting row is aimed at the reachable resting value the
     cost charges it against (rhist) and weighed in the steady layer as the cost weighs it. Ranked after every
     zone limit, the spare valves held the zone rows exactly on their limits while the unmeasured loads wandered
-    and went bands from a resting value the score does not move with the loads (usual48 plant 2; docs/sim.md,
+    and went bands from a resting value the score does not move with the loads (usual48 plant 2; 5e4ec9eb:docs/sim.md,
     section 15). From the instruments alone the teacher cannot tell the loads' design level from their wander
     (that value is not in the packet either): it keeps the published values, ranked last."""
     NCV, NMV, ND, NQ, NDQ, NU = prog.dims

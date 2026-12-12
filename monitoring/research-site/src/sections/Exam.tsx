@@ -97,7 +97,7 @@ function CompareDots({ t }: { t: ExamTable }) {
         ))}
         <li className="flex items-center gap-1.5">
           <i className="inline-block h-3.5 border-l border-dashed border-[var(--fx-black-4)]" />
-          <span>{tr("100: oracle MPC", "100：oracle MPC")}</span>
+          <span>{tr("100: frozen oracle reference", "100 分冻结 oracle 基准")}</span>
         </li>
       </ul>
       <div className="mt-3 hidden items-center gap-x-3 pb-1 text-[13px] text-muted-foreground sm:grid sm:grid-cols-[15rem_1fr_3.5rem]">
@@ -191,7 +191,7 @@ function Bars({ t }: { t: ExamTable }) {
   const minV = allVals.length ? Math.min(0, ...allVals) : 0
   const hasNeg = minV < 0
   const lo = hasNeg ? Math.min(-50, Math.floor(minV / 10) * 10) : 0
-  const hi = 100
+  const hi = Math.max(100, ...allVals)
   const span = hi - lo
   const zeroPct = ((0 - lo) / span) * 100
 
@@ -252,14 +252,14 @@ function Bars({ t }: { t: ExamTable }) {
   )
 }
 
-const AX = 105
 function Dots({ t }: { t: ExamTable }) {
   const { tr, pick } = useLang()
   const row = (k: string) => t.rows.find((r) => r.key === k)
   const net = row("net"), dmc = row("dmc"), pi = row("pi")
   if (!net) return null
-  const cl = (v: number) => Math.max(0, Math.min(AX, v))
-  const x = (v: number | null) => `${(cl(v ?? 0) / AX) * 100}%`
+  const values = t.rows.flatMap((r) => r.v.map(num)).filter((v): v is number => v != null)
+  const lo = Math.min(-100, ...values), hi = Math.max(105, ...values)
+  const x = (v: number) => `${((v - lo) / (hi - lo)) * 100}%`
   const items = t.cols.map((c, j) => ({ c, n: num(net.v[j]), d: dmc ? num(dmc.v[j]) : null, p: pi ? num(pi.v[j]) : null }))
     .sort((a, b) => (b.n ?? -1e9) - (a.n ?? -1e9))
   const note = brief(pick(t, "note"))
@@ -276,12 +276,12 @@ function Dots({ t }: { t: ExamTable }) {
         <li className="flex items-center gap-1.5"><i className="inline-block size-3 rounded-full ring-2 ring-white" style={{ background: COLOUR.net }} />{pick(net, "name")}</li>
         {dmc && <li className="flex items-center gap-1.5"><i className="inline-block h-4 w-[3px] rounded-full" style={{ background: COLOUR.dmc }} />{pick(dmc, "name")}</li>}
         {pi && <li className="flex items-center gap-1.5"><i className="inline-block h-3 w-[3px] rounded-full" style={{ background: COLOUR.pi }} />{pick(pi, "name")}</li>}
-        <li className="flex items-center gap-1.5"><i className="inline-block size-3 rounded-full bg-[var(--alarm)] ring-2 ring-white" />{tr("−100: safety trip", "−100：安全跳停")}</li>
-        <li className="flex items-center gap-1.5"><i className="inline-block h-3.5 border-l border-dashed border-[var(--fx-black-4)]" />{tr("100: oracle MPC", "100：oracle MPC")}</li>
+        <li className="flex items-center gap-1.5"><i className="inline-block size-3 rounded-full bg-[var(--alarm)] ring-2 ring-white" />{tr("Negative score", "负分")}</li>
+        <li className="flex items-center gap-1.5"><i className="inline-block h-3.5 border-l border-dashed border-[var(--fx-black-4)]" />{tr("100: frozen oracle reference", "100 分冻结 oracle 基准")}</li>
       </ul>
       <div className="mt-3 flex flex-col">
         {items.map(({ c, n, d, p }, i) => {
-          const tripped = n != null && n < 0
+          const negative = n != null && n < 0
           return (
             <div
               key={i}
@@ -292,28 +292,28 @@ function Dots({ t }: { t: ExamTable }) {
               <span className="relative col-span-2 row-start-2 h-6 sm:col-span-1 sm:row-start-auto">
                 <span className="absolute inset-x-0 top-1/2 h-px bg-[var(--fx-black-1)]" />
                 <span className="absolute inset-y-0 border-l border-dashed border-[var(--fx-black-4)]" style={{ left: x(100) }} />
-                {n != null && d != null && n >= 0 && d >= 0 && (
-                  <span className="absolute top-1/2 h-[2px] -translate-y-1/2" style={{ left: x(Math.min(n, d)), width: `${(Math.abs(cl(n) - cl(d)) / AX) * 100}%`, background: COLOUR.net, opacity: .45 }} />
+                {n != null && d != null && (
+                  <span className="absolute top-1/2 h-[2px] -translate-y-1/2" style={{ left: x(Math.min(n, d)), width: `${(Math.abs(n - d) / (hi - lo)) * 100}%`, background: COLOUR.net, opacity: .45 }} />
                 )}
                 <Tick v={p} c={COLOUR.pi} h="h-3" />
                 {n != null && (
                   <span
                     className="absolute top-1/2 size-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full ring-2 ring-white"
-                    style={{ left: x(n), background: tripped ? "var(--alarm)" : COLOUR.net }}
+                    style={{ left: x(n), background: negative ? "var(--alarm)" : COLOUR.net }}
                   />
                 )}
                 <Tick v={d} c={COLOUR.dmc} h="h-5" />
               </span>
-              <span className={cn("num col-start-2 row-start-1 text-right text-sm sm:col-start-auto sm:row-start-auto", tripped && "text-alarm")}>
-                <b className="font-semibold">{tripped ? tr("−100 trip", "−100 跳停") : (n ?? "—")}</b>
+              <span className={cn("num col-start-2 row-start-1 text-right text-sm sm:col-start-auto sm:row-start-auto", negative && "text-alarm")}>
+                <b className="font-semibold">{n ?? "—"}</b>
               </span>
             </div>
           )
         })}
       </div>
       <div className="relative mt-1 h-4 text-[12px] text-muted-foreground sm:ml-[calc(12rem+0.75rem)] sm:mr-[calc(5rem+0.75rem)]" aria-hidden>
-        <span className="num absolute left-0 whitespace-nowrap">{tr("≤0 (Frozen / Trip)", "≤0（不动 / 跳停）")}</span>
-        <span className="num absolute -translate-x-1/2" style={{ left: x(50) }}>50</span>
+        <span className="num absolute left-0 whitespace-nowrap">{lo}</span>
+        <span className="num absolute -translate-x-1/2" style={{ left: x(0) }}>0</span>
         <span className="num absolute -translate-x-1/2 whitespace-nowrap" style={{ left: x(100) }}>100</span>
       </div>
     </figure>
@@ -453,7 +453,7 @@ export function Exam({ p }: { p: Progress | null }) {
       <p className="mb-4 max-w-[900px] text-sm leading-relaxed text-foreground/80">
         {p.exam_note
           ? tr(p.exam_note.en, p.exam_note.zh)
-          : tr("Every plant below is strictly excluded from training. Official AIOGym Bench scale: 0 = valves frozen, 100 = causal oracle MPC.", "下方所有装置均严格隔离于训练之外。统一采用 AIOGym Bench 基准刻度：阀门不动 0 分，因果 oracle MPC 100 分。")}
+          : tr("AIOGym Bench uses frozen Hold and oracle losses as scoring references.", "AIOGym Bench 以冻结的不动和 oracle 代价为计分基准。")}
       </p>
 
       <div className="flex flex-col gap-4">
@@ -465,7 +465,7 @@ export function Exam({ p }: { p: Progress | null }) {
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-base font-semibold">{tr("Per-plant breakdown & checkpoint lineage", "分装置成绩与训练演进")}</h3>
               <TabsList className="no-scrollbar max-w-full overflow-x-auto">
-                {dotCharts.length > 0 && <TabsTrigger value="mech">{tr("20 unseen plants", "20 族未见机理")}</TabsTrigger>}
+                {dotCharts.length > 0 && <TabsTrigger value="mech">{tr("20 simulation cases", "20 个仿真案例")}</TabsTrigger>}
                 {hasLineage && <TabsTrigger value="lineage">{tr("RL curve & 8-track table", "进化曲线与 8 赛道全表")}</TabsTrigger>}
               </TabsList>
             </div>

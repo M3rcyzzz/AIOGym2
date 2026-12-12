@@ -1867,6 +1867,7 @@ def freeze_mech(
                 s0=b.s0,
                 dmax=b.dmax,
                 blind=b.blind,
+                unpaired=bool(b.meta.get("unpaired", False)),
                 dtype=_DTYPE_TO_NAME[b.dtype],
                 lay={k_: [a, e, list(s)] for k_, (a, e, s) in b.lay.items()},
                 tlay={k_: [a, e, list(s)] for k_, (a, e, s) in b.tlay.items()},
@@ -2015,6 +2016,7 @@ def thaw_mech(
                 plant_names=tuple(bh["plant_names"]),
                 window=int(bh["window"]),
                 frozen_format="hflash-mech-v1",
+                unpaired=bool(bh.get("unpaired", False)),
             )
             if bh["has_phys_map"]:
                 meta["phys_map"] = {

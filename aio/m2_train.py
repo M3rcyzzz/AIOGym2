@@ -56,7 +56,7 @@ from aio.dense_v3_train import (
     slice_sim_state,
 )
 from aio.dense_apc import extract_privileged_snapshot, symlog
-from aio.dev_val import DevValCache, evaluate_dev_validation
+from aio.dev_val import DEV_VAL_SPECS, DevValCache, evaluate_dev_validation
 from aio.m2_env import (
     AdaptiveCausalOracleM2,
     AsyncPathologyPrefetcher,
@@ -90,10 +90,9 @@ from aio.m3_net import (
 )
 from aio.nodiff_env import AsyncBatchPrefetcher, ReadyBatch, assert_zero_leakage
 from aio.train import MuonAdamW
-from hflash.bench.pack import thaw_pack
+from aio.frozen_eval import bench_eval_id, eval_id, load_eval_track, resume_best
 from hflash.bench.runner import PublicRunner
-from hflash.bench.scale import FrozenScale, per_unit_recovery
-from hflash.bench.suites import build_suite_batches
+from hflash.bench.scale import per_unit_recovery
 from hflash.core.types import L_FAIL, ProcessBatch
 
 
@@ -1751,6 +1750,7 @@ def evaluate_aiogym_bench_m2(
     suites: tuple[tuple[str, int, str], ...] = FULL_8TRACK_SUITES_720,
     steps: int = 720,
     cached_batches: Optional[dict[str, Any]] = None,
+    amp: bool = True,
     sim_device: str = "auto",
     skip_mech_below_gpu_mean: Optional[float] = None,
 ) -> tuple[dict[str, dict[str, float]], dict[str, float]]:
@@ -1768,33 +1768,16 @@ def evaluate_aiogym_bench_m2(
                     flush=True,
                 )
                 continue
-        rpath = refs_dir / ref_file
-        if not rpath.exists():
+        track = load_eval_track(refs_dir, name, n_units, ref_file, steps, cached_batches)
+        if track is None:
             continue
-        refs = json.loads(rpath.read_text())
-        scale = FrozenScale.from_refs_dict(refs)
-        eff_steps = int(refs.get("steps", steps))
-        if cached_batches is not None and name in cached_batches:
-            batches_cpu = cached_batches[name]
-        else:
-            pack_suite = "synth-12x5" if name == "unpaired-12x5" else name
-            pack_path = refs_dir.parent / "packs" / f"{pack_suite}_n{n_units}_w1.npz"
-            batches_cpu = None
-            if pack_path.exists():
-                try:
-                    batches_cpu, _ = thaw_pack(pack_path, device="cpu")
-                except Exception:
-                    batches_cpu = None
-            if batches_cpu is None:
-                batches_cpu = build_suite_batches(name, n_units=n_units, n_windows=1, device="cpu")
-            if cached_batches is not None:
-                cached_batches[name] = batches_cpu
+        batches_cpu, scale = track
         t_s0 = time.time()
         run_batches = batches_cpu if (name.startswith("mech-") or sim_device == "cpu") else [b.to(device) for b in batches_cpu]
-        ctl = _make_controller(policy, device=device, amp=True)
-        res = PublicRunner(unpaired=(name == "unpaired-12x5")).run(run_batches, ctl, steps=eff_steps)
+        ctl = _make_controller(policy, device=device, amp=amp)
+        res = PublicRunner(unpaired=(name == "unpaired-12x5")).run(run_batches, ctl, steps=steps)
         ul = res.unit_losses.detach().cpu().numpy()
-        _, unit_sc, _ = per_unit_recovery(ul, refs["hold_losses"], refs["oracle_losses"], tau_floor=scale.tau_floor)
+        _, unit_sc, _ = per_unit_recovery(ul, scale.hold_losses, scale.oracle_losses, tau_floor=scale.tau_floor)
         results[name] = {
             "score": round(float(np.mean(unit_sc)), 2),
             "med": round(float(np.median(unit_sc)), 2),
@@ -1808,7 +1791,7 @@ def evaluate_aiogym_bench_m2(
         if device.type == "cuda":
             torch.cuda.empty_cache()
 
-    ctl_cls = _make_controller(policy, device=device, amp=True)
+    ctl_cls = _make_controller(policy, device=device, amp=amp)
     classical = evaluate_classical_pathologies_m2(ctl_cls, device)
     return results, classical
 
@@ -1915,15 +1898,15 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--dev-val-every", type=int, default=0, help="Run zero-leakage dev-split validation every N iters (0 disables).")
     ap.add_argument("--dev-val-steps", type=int, default=360, help="Horizon steps per dev-val track.")
     ap.add_argument("--select-by", type=str, default="bench", choices=["bench", "dev"], help="Which split selects best.pt ('dev' prevents adaptive overfitting to frozen AIOGym Bench).")
-    ap.add_argument("--eval-full", action="store_true", default=True)
-    ap.add_argument("--eval-ema", action="store_true", default=True)
+    ap.add_argument("--eval-full", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--eval-ema", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--quiet-hours", type=str, default="")
     ap.add_argument("--quiet-eval-margin-min", type=float, default=20.0)
     ap.add_argument("--resume-from-ema", action="store_true", default=False)
     ap.add_argument("--reset-iter", action="store_true", default=False)
     ap.add_argument("--reset-best", action="store_true", default=False)
     ap.add_argument("--seed", type=int, default=20261301)
-    ap.add_argument("--amp", action="store_true", default=True)
+    ap.add_argument("--amp", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--prefetch-workers", type=int, default=3)
     # Two-Phase Turbo Engine (100x effective efficiency: fast high-UTD P1 foundation -> surgical P2 Tree-RL!)
     ap.add_argument("--phase1-base-steps", type=int, default=14)
@@ -1936,6 +1919,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--no-turbo-oracle-skip-pol", dest="turbo_oracle_skip_pol", action="store_false", default=True)
     ap.add_argument("--no-active-branches-only", dest="active_branches_only", action="store_false", default=True)
     args = ap.parse_args(argv)
+    if args.eval_every < 0:
+        ap.error("--eval-every must be non-negative")
+    if args.select_by == "dev" and (args.dev_val_every <= 0 or args.dev_val_steps <= 0):
+        ap.error("--select-by dev requires positive --dev-val-every and --dev-val-steps")
 
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1963,6 +1950,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         policy, aux, lr=args.lr, muon_lr_mult=args.muon_lr_mult, routing_lr_mult=args.routing_lr_mult, opt_kind=args.opt
     )
 
+    eval_suites = FULL_8TRACK_SUITES_720 if args.eval_full else DEFAULT_CANARY_SUITES_720
+    best_main_id = None
+    dev_device = "cpu" if args.sim_device == "cpu" else device.type
+    best_dev_id = eval_id("dev-main-v2", args.dev_val_steps, DEV_VAL_SPECS, dev_device, device.type, args.amp)
     start_iter = 0
     best_main = -1e9
     best_dev = -1e9
@@ -1985,8 +1976,11 @@ def main(argv: Optional[list[str]] = None) -> int:
                 print(f"[{args.name}] Optimizer group layout changed ({exc}); starting fresh opt state.", flush=True)
         meta_r = ck.get("meta") or {}
         start_iter = 0 if args.reset_iter else int(meta_r.get("iter", 0))
-        best_main = -1e9 if args.reset_best else float(meta_r.get("best_main", meta_r.get("main_mean", best_main)))
-        best_dev = -1e9 if args.reset_best else float(meta_r.get("best_dev", best_dev))
+        if not args.reset_best and args.eval_every > 0:
+            best_main_id = bench_eval_id(Path(args.refs_dir), eval_suites)
+            best_main = resume_best(meta_r, "best_main", best_main_id)
+        if not args.reset_best:
+            best_dev = resume_best(meta_r, "best_dev", best_dev_id)
         total_env_steps = 0 if args.reset_iter else int(meta_r.get("env_steps", 0))
         print(
             f"[{args.name}] Resumed {args.resume} iter={start_iter} best_main={best_main:+.2f} "
@@ -2032,8 +2026,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     metrics_f = (out_dir / "metrics.jsonl").open("a", encoding="utf-8")
     eval_f = (out_dir / "eval_history.jsonl").open("a", encoding="utf-8")
     t_start = time.time()
-    eval_suites = FULL_8TRACK_SUITES_720 if args.eval_full else DEFAULT_CANARY_SUITES_720
-    best_anchor = max(best_main, best_dev)
+    best_anchor = best_dev if args.select_by == "dev" else best_main
     in_phase2 = bool(
         (start_iter >= max(args.phase2_max_iter, args.tree_start_iter))
         or (best_anchor >= float(args.phase2_score_thresh) and start_iter >= args.phase2_min_iter)
@@ -2308,7 +2301,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                         "elapsed_min": row["elapsed_min"],
                         "env_steps": total_env_steps,
                         "best_main": round(best_main, 2) if best_main > -1e8 else -1e9,
+                        "best_main_id": best_main_id,
                         "best_dev": round(best_dev, 2) if best_dev > -1e8 else -1e9,
+                        "best_dev_id": best_dev_id,
+                        "dev_val_steps": args.dev_val_steps,
                     },
                 )
 
@@ -2319,7 +2315,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 dv_pol = policy_ema if use_ema_dv else policy
                 dv_pol.eval()
                 dv_res, dev_main = evaluate_dev_validation(
-                    lambda: _make_controller(dv_pol, device=device, amp=True),
+                    lambda: _make_controller(dv_pol, device=device, amp=args.amp),
                     device,
                     steps=int(args.dev_val_steps),
                     cache=dev_val_cache,
@@ -2338,7 +2334,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                     "env_steps": total_env_steps,
                     "dev_main": round(dev_main, 2),
                     "best_dev": round(best_dev, 2),
+                    "best_dev_id": best_dev_id,
+                    "dev_val_steps": args.dev_val_steps,
                     "best_main": round(best_main, 2) if best_main > -1e8 else -1e9,
+                    "best_main_id": best_main_id,
                     "eval_source": "policy_ema" if use_ema_dv else "policy",
                     "lr": round(lr_cur, 7),
                     "suites": dv_res,
@@ -2376,6 +2375,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     suites=suites_now,
                     steps=720,
                     cached_batches=eval_cache,
+                    amp=args.amp,
                     sim_device=args.sim_device,
                     skip_mech_below_gpu_mean=(0.0 if (not in_phase2 and not is_warmup_only_eval) else None),
                 )
@@ -2383,8 +2383,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                 main_scores = [v["score"] for k, v in ev.items() if k != "unpaired-12x5"]
                 main_mean = float(np.mean(main_scores)) if main_scores else -1e9
                 ran_full = (not is_warmup_only_eval) and (len(ev) >= len(eval_suites))
-                is_new_best = ran_full and (main_mean > best_main)
+                current_id = bench_eval_id(Path(args.refs_dir), eval_suites, cached_batches=eval_cache) if ran_full else None
+                is_new_best = ran_full and (current_id != best_main_id or main_mean > best_main)
                 if is_new_best:
+                    best_main_id = current_id
                     best_main = main_mean
                 ev_row = {
                     "kind": "bench",
@@ -2392,9 +2394,13 @@ def main(argv: Optional[list[str]] = None) -> int:
                     "iter": it,
                     "elapsed_min": row["elapsed_min"],
                     "env_steps": total_env_steps,
+                    "complete": ran_full,
                     "main_mean": round(main_mean, 2),
                     "best_main": round(best_main, 2),
+                    "best_main_id": best_main_id,
                     "best_dev": round(best_dev, 2) if best_dev > -1e8 else -1e9,
+                    "best_dev_id": best_dev_id,
+                    "dev_val_steps": args.dev_val_steps,
                     "eval_source": "policy_ema" if use_ema_eval else "policy",
                     "lr": round(lr_cur, 7),
                     "suites": ev,

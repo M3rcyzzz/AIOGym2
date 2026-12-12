@@ -7,7 +7,7 @@
   python -m aio.sim.validate.run realdata DIR        # records of real plants in DIR (the folders fetch.py writes)
   python -m aio.sim.validate.run boptest URLS SRC [--ctl MODULE:FACTORY --arg WEIGHTS]   # BOPTEST servers (comma separated), its source tree, optional packet controller
   python -m aio.sim.validate.run prior               # the stored real loops (BOPTEST step tests, DaISy records) against the prior as it is now
-  python -m aio.sim.validate.run table               # docs/validation.md from reports/validation/*.json
+  python -m aio.sim.validate.run table               # print tables from reports/validation/*.json
 
 Results are JSON files in reports/validation/, one per part; `table` only reads them.
 """
@@ -190,7 +190,7 @@ def table():
 
 
 def stress_table():
-    """The table of the stress test of docs/validation.md from reports/validation/stress.json."""
+    """The table of the stress test of 5e4ec9eb:docs/validation.md from reports/validation/stress.json."""
     st = json.loads((OUT/'stress.json').read_text())
     cell = lambda r, k='guarded': '%d / %s' % (r[k+'_over_one_band'], _f(r[k+'_max']) if r[k+'_max'] < 100 else '%d' % round(r[k+'_max']))       # noqa: E731
     rows = ['| 装置 | 每个阀走满自己的速率限值：超过 1 带宽的决策 / 最大误差 | 一步动 20 % 量程 | 一步动到任意位置 | 任意位置、不带守卫 |', '|---|---|---|---|---|']
@@ -259,7 +259,7 @@ PZH = dict(peak_heat_day='最冷', typical_heat_day='典型', peak_cool_day='最
 
 
 def boptest_tables():
-    """The three tables of the BOPTEST section of docs/validation.md from reports/validation/boptest.json."""
+    """The three tables of the BOPTEST section of 5e4ec9eb:docs/validation.md from reports/validation/boptest.json."""
     b = json.loads((OUT/'boptest.json').read_text())
     out = []
     ref = b['reference']

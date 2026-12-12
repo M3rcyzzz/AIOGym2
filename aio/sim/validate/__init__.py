@@ -1,4 +1,4 @@
-"""Validation of the simulation core against sources outside this repository (docs/validation.md).
+"""Validation of the simulation core against sources outside this repository (5e4ec9eb:docs/validation.md).
 
   tools      a plant of the engine as numpy functions; a converged reference of the same equations by an
              independent integrator (LSODA); a tap on what the shell feeds a plant during a rollout
@@ -18,7 +18,7 @@
              cases' own zone loops under BOPTEST's scoring; boptest_serve (standalone) puts the interface
              in front of BOPTEST's own TestCase inside its worker image
   fetch      where the third-party code and data come from, and a downloader
-  run        all of it, as reports/validation/*.json and the table of docs/validation.md
+  run        all of it, as reports/validation/*.json and the table of 5e4ec9eb:docs/validation.md
 
 Nothing here is imported by the simulator or the trainer. Third-party code and data are not in the
 repository: `python -m aio.sim.validate.fetch` lists where each comes from and downloads it. `data/` holds

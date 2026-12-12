@@ -1,13 +1,13 @@
 """The training runs' progress for the research site's progress bars: rows done of the planned rows, time per row, when
-each run should end. Standard library only; runs on the Mac next to the Colab watchers (docs/colab.md).
+each run should end. Standard library only; runs on the Mac next to the Colab watchers.
 
   python3 -m monitoring.train_status                                   # print train-status.json
-  python3 -m monitoring.train_status --workers guomao,baolong          # include local WSL2 GPU workers (5 s timeout)
+  python3 -m monitoring.train_status --workers guomao,baolong          # include local WSL2 GPU workers (10 s timeout)
   python3 -m monitoring.train_status --push HOST --every 600           # keep the live site's copy current
 
 Reads every job in ~/colab-runs (AIO_COLAB_ROOT): job.json (the command, or the pack's commands, and the starts), each
 run's metrics.jsonl (one line per row: iter, t_row, hours), optional sidecar eval.jsonl / best_eval.json, and the job's
-end. When --workers is given, polls each remote WSL2 host with a 5 s timeout and gracefully falls back to cached stale
+end. When --workers is given, polls each remote WSL2 host with a 10 s timeout and gracefully falls back to cached stale
 entries if a host is temporarily unreachable. --push writes the file into the live release on the server (HOST:DEST,
 a temporary name, then a rename), so the page shows it without a new release; a deploy carries the live copy into the
 new release.
@@ -17,8 +17,13 @@ from pathlib import Path
 
 ROOT = Path(os.environ.get('AIO_COLAB_ROOT', Path.home()/'colab-runs'))
 DEST = '/home/ubuntu/decks/aio/train-status.json'
-TRAIN_HOURS = 2.     # aio.train's default --hours
-TRAIN_MODULES = ('aio.train', 'aio.nodiff_train', 'aio.dense_train', 'aio.dense_v3_train')
+# Match the default --hours of each trainer unless the launcher overrides it.
+TRAIN_HOURS = {'aio.train': 2., 'aio.nodiff_train': 24., 'aio.dense_train': 2.5,
+               'aio.dense_v3_train': 36., 'aio.m2_train': 48.}
+TRAIN_MODULES = tuple(TRAIN_HOURS)
+# Match aio.dense_train's frozen suites without importing the GPU training stack.
+CANARY_SUITES = {'synth-12x5', 'shift-12x5', 'fault-12x5', 'unpaired-12x5', 'mech-heldout'}
+FULL_SUITES = CANARY_SUITES | {'synth-24x10', 'synth-48x20', 'mech-industrial'}
 WORKER_TIMEOUT = 10.0
 WORKER_SSH_OPTS = (
     '-o', 'KexAlgorithms=curve25519-sha256',
@@ -40,6 +45,11 @@ def _finite(x):
 
 def _is_train_cmd(cmd):
     return any(m in cmd for m in TRAIN_MODULES)
+
+
+def _hours_limit(cmd):
+    cap = flag(cmd, '--hours')
+    return cap if cap is not None else next((h for m, h in TRAIN_HOURS.items() if m in cmd), None)
 
 
 def _row_t_row(r):
@@ -108,67 +118,90 @@ def tail(path, n=6):
     return rows[-n:]
 
 
-def _extract_eval_pts(rec):
-    if not isinstance(rec, dict):
+def _suite_score(v):
+    if isinstance(v, dict):
+        return v.get('pts') if _finite(v.get('pts')) else v.get('score')
+    return v
+
+
+def _eval_result(rec):
+    """Return a comparable scope and score, or None for incomplete evaluations."""
+    if not isinstance(rec, dict) or rec.get('complete', True) is not True:
         return None
-    for key in ('pts', 'main_mean'):
-        pts = rec.get(key)
-        if _finite(pts):
-            return float(pts)
+    if rec.get('partial') or rec.get('status') == 'partial' or rec.get('kind') in ('partial', 'dev_val'):
+        return None
+    bench = rec.get('kind') == 'bench' or 'classical_pathologies' in rec
+    if bench or 'main_mean' in rec:
+        suites = rec.get('suites')
+        if not _finite(rec.get('main_mean')) or not isinstance(suites, dict) or not suites:
+            return None
+        if not all(_finite(_suite_score(v)) for v in suites.values()):
+            return None
+        if suites.keys() == FULL_SUITES:
+            scope = 'full_8'
+        elif suites.keys() == CANARY_SUITES and rec.get('complete') is True:
+            scope = 'canary_5'
+        elif bench or 'complete' in rec:
+            # Before the completion flag, a partial eight-track M.2 evaluation
+            # could have exactly the same keys as a five-track canary.
+            return None
+        else:
+            scope = 'legacy'  # Older Dense logs used variable suite sets.
+        return scope, float(rec['main_mean'])
+    if _finite(rec.get('pts')):
+        return 'sidecar', float(rec['pts'])
     val = rec.get('val')
     if isinstance(val, dict) and _finite(val.get('pts')):
-        return float(val['pts'])
+        return 'sidecar', float(val['pts'])
     return None
 
 
 def summarize_eval_records(rows, best_doc=None):
-    """Summarize parsed eval.jsonl rows and optional best_eval.json into a compact finite dict."""
+    """Report the latest valid score and the best score from the same evaluation scope."""
     latest = None
-    best_pts = None
-    best_iter = None
+    best = {}
     for r in rows or ():
-        pts = _extract_eval_pts(r)
-        if pts is None:
+        result = _eval_result(r)
+        if result is None:
             continue
+        scope, pts = result
         latest = r
-        if best_pts is None or pts > best_pts:
-            best_pts = pts
-            best_iter = r.get('iter')
-    if isinstance(best_doc, dict):
-        bpts = _extract_eval_pts(best_doc)
-        if bpts is not None and (best_pts is None or bpts > best_pts):
-            best_pts = bpts
-            best_iter = best_doc.get('iter')
-            if latest is None:
-                latest = best_doc
-    if latest is None and best_pts is None:
-        return None
-    out = {}
-    if latest is not None:
-        lpts = _extract_eval_pts(latest)
-        if lpts is not None:
-            out['pts'] = round(lpts, 2)
-        if latest.get('iter') is not None:
-            out['iter'] = int(latest['iter'])
-        if _finite(latest.get('evaluated_at')):
-            out['at'] = round(float(latest['evaluated_at']))
-        vs = latest.get('val_sizes') or latest.get('suites')
-        if isinstance(vs, dict):
-            sz = {}
-            for k, v in vs.items():
-                p = (v.get('pts') if _finite(v.get('pts')) else v.get('score')) if isinstance(v, dict) else v
-                if _finite(p):
-                    sz[str(k)] = round(float(p), 2)
-            if sz:
-                out['sizes'] = sz
-        fam = latest.get('famexam')
-        if isinstance(fam, dict) and _finite(fam.get('mean')):
-            out['famexam_mean'] = round(float(fam['mean']), 2)
-    if best_pts is not None:
-        out['best_pts'] = round(best_pts, 2)
-        if best_iter is not None:
-            out['best_iter'] = int(best_iter)
-    return out or None
+        key = (scope, str(r.get('best_main_id') or ''))
+        if key not in best or pts > best[key][0]:
+            best[key] = pts, r.get('iter')
+    saved = _eval_result(best_doc)
+    if latest is None:
+        if saved is None:
+            return None
+        latest = best_doc
+        scope, pts = saved
+        key = (scope, str(latest.get('best_main_id') or ''))
+        best[key] = pts, latest.get('iter')
+    elif (saved is not None and (saved[0], str(best_doc.get('best_main_id') or '')) == key
+          and saved[1] > best[key][0]):
+        best[key] = saved[1], best_doc.get('iter')
+    best_pts, best_iter = best[key]
+    out = {'pts': round(pts, 2), 'best_pts': round(best_pts, 2)}
+    if scope != 'sidecar':
+        out['scope'] = scope
+    if scope in ('canary_5', 'full_8'):
+        # unpaired-12x5 is reported separately and excluded from main_mean.
+        out['main_tracks'] = len(latest['suites']) - 1
+    if latest.get('iter') is not None:
+        out['iter'] = int(latest['iter'])
+    if best_iter is not None:
+        out['best_iter'] = int(best_iter)
+    if _finite(latest.get('evaluated_at')):
+        out['at'] = round(float(latest['evaluated_at']))
+    vs = latest.get('val_sizes') or latest.get('suites')
+    if isinstance(vs, dict):
+        sz = {str(k): round(float(p), 2) for k, v in vs.items() if _finite(p := _suite_score(v))}
+        if sz:
+            out['sizes'] = sz
+    fam = latest.get('famexam')
+    if isinstance(fam, dict) and _finite(fam.get('mean')):
+        out['famexam_mean'] = round(float(fam['mean']), 2)
+    return out
 
 
 def eval_summary(run_dir):
@@ -212,33 +245,36 @@ def exits(job):
     return out
 
 
-def run_status(job, sub, now):
+def run_status(job, sub, now, keep_h=24.):
     name, cmd = sub.get('name') or job['name'], words(sub['cmd'])
     d = ROOT/job['name']/'run'/(sub.get('name') or '')
     rows = tail(d/'metrics.jsonl')
     last = rows[-1] if rows else {}
     total = _total_rows(cmd)
-    is_train = _is_train_cmd(cmd)
-    cap_h = flag(cmd, '--hours') if is_train else None
-    if cap_h is None and is_train:
-        cap_h = TRAIN_HOURS
+    cap_h = _hours_limit(cmd)
     t = [v for r in rows if (v := _row_t_row(r)) is not None]
     t_row = sum(t)/len(t) if t else None
     done_rows = int(last.get('iter', 0))
     hours = _row_hours(last)
     seen = (d/'metrics.jsonl').stat().st_mtime if (d/'metrics.jsonl').exists() else None
     end = job.get('done')
+    starts = job.get('starts') or []
+    latest_start = max((s['time'] for s in starts if _finite(s.get('time'))), default=0)
+    latest = max(seen or 0, latest_start)
     code = exits(job['name']).get(sub.get('name') or '', end.get('code') if end else None)
     if total and done_rows >= total:
         state = 'done'
     elif code is not None or end:
         state = 'done' if code == 0 else 'stopped'
-    elif seen and now-seen > max(4*(t_row or 0), 1800)+900:
+    elif now-latest > max(4*(t_row or 0), 1800)+900:
         state = 'quiet'                                           # no new row for long: the VM, the Mac or the sync
     else:
         state = 'running'
+    # A watcher interrupted before writing its exit record can leave an old job open.
+    if state != 'running' and now - max(latest, (end or {}).get('time') or 0) > keep_h * 3600:
+        return None
     eta = None
-    if state == 'running' and t_row and seen:
+    if state == 'running' and t_row and seen and seen >= latest_start:
         left = (total - done_rows) if total else None
         if cap_h is not None and _finite(hours):
             by_time = max(0., cap_h - hours)*3600/t_row
@@ -248,7 +284,7 @@ def run_status(job, sub, now):
     ev = eval_summary(d)
     out = dict(name=name, job=job['name'], state=state, rows=done_rows, total=total, cap_hours=cap_h,
                hours=hours, t_row=round(t_row, 1) if t_row else None, eta=eta, row_at=round(seen) if seen else None,
-               started=round(job['starts'][0]['time']) if job.get('starts') else None,
+               started=round(starts[0]['time']) if starts else None,
                ended=round(end['time']) if end and end.get('time') else None,
                eval=ev)
     return {k: v for k, v in out.items() if v is not None and not (isinstance(v, float) and not math.isfinite(v))}
@@ -325,7 +361,7 @@ def live_proc_cmds():
             raw = (p / 'cmdline').read_bytes().decode('utf-8', 'replace')
             toks = [x for x in raw.split('\\x00') if x]
             if any(m in toks for m in train_mods):
-                out.append((toks, p.stat().st_mtime))
+                out.append((toks, p.stat().st_mtime, (p / 'cwd').resolve()))
         except OSError:
             continue
     return out
@@ -336,7 +372,7 @@ def match_live_cmd(d, procs):
         targets.add(str(d.resolve()))
     except OSError:
         pass
-    for toks, p_start in procs:
+    for toks, p_start, cwd in procs:
         for i, tok in enumerate(toks):
             val = None
             if tok == '--out' and i + 1 < len(toks):
@@ -346,7 +382,7 @@ def match_live_cmd(d, procs):
             if val is not None:
                 cands = {{val.rstrip('/')}}
                 try:
-                    cands.add(str(Path(val).resolve()))
+                    cands.add(str((cwd / val).resolve()))
                 except OSError:
                     pass
                 if targets & cands:
@@ -385,22 +421,12 @@ for root in roots:
     for p in sorted(root.glob('*/job.json')):
         d = p.parent
         seen_dirs.add(d)
-        pid_s = (d/'pid').read_text().strip() if (d/'pid').exists() else ''
-        alive = False
-        proc_started = None
-        if pid_s.isdigit():
-            try:
-                st = Path(f'/proc/{{pid_s}}/stat').read_text()
-                cmd_b = Path(f'/proc/{{pid_s}}/cmdline').read_bytes().decode('utf-8', 'replace')
-                alive = (st.rsplit(')', 1)[1].split()[0] not in 'ZX') and ('runner.py' in cmd_b or 'aio.' in cmd_b or 'python' in cmd_b.lower())
-                if alive:
-                    proc_started = Path(f'/proc/{{pid_s}}').stat().st_mtime
-            except OSError:
-                pass
-        if not alive:
-            m_cmd, m_start = match_live_cmd(d, procs)
-            if m_cmd is not None:
-                alive, proc_started = True, m_start
+        # WSL recycles PIDs after restarts. Require a trainer whose --out
+        # belongs to the job, including local_job.py's nested run directory.
+        live_cmd, proc_started = match_live_cmd(d / 'run', procs)
+        if live_cmd is None:
+            live_cmd, proc_started = match_live_cmd(d, procs)
+        alive = live_cmd is not None
         mp = (d/'run'/'metrics.jsonl') if (d/'run'/'metrics.jsonl').exists() else (d/'metrics.jsonl')
         ev_rows = tjl(d/'run'/'eval.jsonl', 64, require_iter=False) + tjl(d/'run'/'eval_history.jsonl', 64, require_iter=False) + tjl(d/'eval_history.jsonl', 64, require_iter=False)
         rec = dict(
@@ -416,7 +442,7 @@ for root in roots:
             best_eval=rj(d/'run'/'best_eval.json') or rj(d/'best_eval.json'),
         )
         prev = by_name.get(d.name)
-        if prev is None or (rec['running'] and not prev['running']) or ((rec['metrics_mtime'] or 0) > (prev['metrics_mtime'] or 0)):
+        if prev is None or (rec['running'], rec['metrics_mtime'] or 0) > (prev['running'], prev['metrics_mtime'] or 0):
             by_name[d.name] = rec
     for mp in sorted(root.glob('*/metrics.jsonl')):
         d = mp.parent
@@ -435,7 +461,7 @@ for root in roots:
             if gpu_cache:
                 hb = dict(gpu=gpu_cache)
         try:
-            started = (d / 'run.sh').stat().st_mtime if (d / 'run.sh').exists() else mp.stat().st_mtime
+            started = proc_started or (d / 'run.sh').stat().st_mtime
         except OSError:
             started = None
         ev_rows = tjl(d/'eval.jsonl', 64, require_iter=False) + tjl(d/'eval_history.jsonl', 64, require_iter=False)
@@ -453,10 +479,10 @@ for root in roots:
             best_eval=rj(d/'best_eval.json'),
         )
         prev = by_name.get(d.name)
-        if prev is None or (rec['running'] and not prev['running']) or ((rec['metrics_mtime'] or 0) > (prev['metrics_mtime'] or 0)):
+        if prev is None or (rec['running'], rec['metrics_mtime'] or 0) > (prev['running'], prev['metrics_mtime'] or 0):
             by_name[d.name] = rec
 
-print(json.dumps(dict(now=time.time(), jobs=list(by_name.values()))))
+print(json.dumps(dict(now=time.time(), train_modules=train_mods, jobs=list(by_name.values()))))
 PY
 '''
 
@@ -468,12 +494,14 @@ def _worker_run_status(host, rec, keep_h, now):
     if cmd and not is_train:
         return None
     end = rec.get('exit')
-    if end and _finite(end.get('time')) and now - end['time'] > keep_h * 3600:
+    if rec.get('running'):
+        end = None  # a resumed process supersedes the previous exit
+    elif isinstance(end, dict) and _finite(end.get('time')) and now - end['time'] > keep_h * 3600:
         return None
     rows = rec.get('metrics') or []
     last = rows[-1] if rows else {}
     total = _total_rows(cmd) if cmd else None
-    cap_h = flag(cmd, '--hours') if is_train else None
+    cap_h = _hours_limit(cmd) if is_train else None
     t = [v for r in rows if (v := _row_t_row(r)) is not None]
     t_row = sum(t)/len(t) if t else None
     done_rows = int(last.get('iter', 0))
@@ -481,8 +509,10 @@ def _worker_run_status(host, rec, keep_h, now):
     seen = rec.get('metrics_mtime')
     proc_started = rec.get('proc_started')
     fresh_at = max([x for x in (seen, proc_started) if _finite(x)], default=None)
-    if rec.get('standalone') and not rec.get('running') and _finite(seen) and now - seen > keep_h * 3600:
-        return None
+    if not rec.get('running') and not (isinstance(end, dict) and _finite(end.get('time'))):
+        last_activity = seen if _finite(seen) else spec.get('started')
+        if not _finite(last_activity) or now - last_activity > keep_h * 3600:
+            return None
     code = end.get('code') if isinstance(end, dict) else None
     if total and done_rows >= total:
         state = 'done'
@@ -495,7 +525,7 @@ def _worker_run_status(host, rec, keep_h, now):
     else:
         state = 'running'
     eta = None
-    if state == 'running' and t_row and seen:
+    if state == 'running' and t_row and seen and seen >= (proc_started or 0):
         left = (total - done_rows) if total else None
         if cap_h is not None and _finite(hours):
             by_time = max(0., cap_h - hours)*3600/t_row
@@ -514,7 +544,7 @@ def _worker_run_status(host, rec, keep_h, now):
         started=round(spec['started']) if _finite(spec.get('started')) else None,
         ended=round(end['time']) if isinstance(end, dict) and _finite(end.get('time')) else None,
         eval=ev,
-        gpu=gpu,
+        gpu=gpu if rec.get('running') else None,
         thermal_warning=True if hb.get('thermal_warning') else None,
     )
     return {k: v for k, v in out.items() if v is not None and not (isinstance(v, float) and not math.isfinite(v))}
@@ -540,13 +570,20 @@ def poll_worker(host, keep_h=24., now=None, timeout=WORKER_TIMEOUT):
         capture_output=True, timeout=timeout,
     )
     lines = [ln for ln in (p.stdout or '').strip().splitlines() if ln.strip()]
-    if p.returncode != 0 or not lines or not lines[-1].lstrip().startswith('{'):
+    payload = None
+    if getattr(p, 'returncode', 0) == 0 and lines and lines[-1].lstrip().startswith('{'):
+        try:
+            payload = json.loads(lines[-1])
+        except ValueError:
+            pass
+    # An old worker can return valid JSON while silently missing newer trainers.
+    if not payload or not set(TRAIN_MODULES).issubset(payload.get('train_modules', [])):
         p = subprocess.run(
             _wrap('bash -s'), input=_worker_probe_script(), text=True, encoding='utf-8', errors='replace',
             capture_output=True, timeout=timeout, check=True,
         )
         lines = [ln for ln in (p.stdout or '').strip().splitlines() if ln.strip()]
-    payload = json.loads(lines[-1])
+        payload = json.loads(lines[-1])
     runs = []
     for rec in payload.get('jobs') or ():
         item = _worker_run_status(host, rec, keep_h, now)
@@ -595,7 +632,9 @@ def collect(keep_h=24., now=None, workers=None, worker_timeout=WORKER_TIMEOUT, c
             if not _is_train_cmd(wds):
                 continue                                          # rereads and benches are not training
             try:
-                runs.append(run_status(job, s, now))
+                item = run_status(job, s, now, keep_h)
+                if item is not None:
+                    runs.append(item)
             except Exception as e:                                # one odd job does not stop the rest
                 print(f'{p.parent.name}/{s.get("name")}: {type(e).__name__}: {e}', file=sys.stderr)
 
@@ -615,15 +654,15 @@ def collect(keep_h=24., now=None, workers=None, worker_timeout=WORKER_TIMEOUT, c
             except Exception as e:
                 cached = cache.get(host) or {}
                 stale_runs = []
-                for r in cached.get('runs') or ():
-                    copy = dict(r, stale=True)
+                if now - (cached.get('updated') or 0) <= keep_h * 3600:
+                    stale_runs = [dict(r, stale=True) for r in cached.get('runs') or ()]
+                for copy in stale_runs:
                     if copy.get('state') == 'running':
                         copy['state'] = 'quiet'
-                    stale_runs.append(copy)
                 runs.extend(stale_runs)
                 worker_meta[host] = dict(
                     ok=False, stale=True, updated=cached.get('updated'),
-                    runs=len(stale_runs), error=f'{type(e).__name__}: {str(e)[-200:]}',
+                    runs=len(stale_runs), error=type(e).__name__,
                 )
         _save_worker_cache(cpath, cache)
 
