@@ -2022,6 +2022,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     pol_score_ema: Optional[float] = float(best_main) if best_main > -1e8 else None
     bucket_ema: dict[str, float] = {}
     total_grad_steps = 0
+    prev_ncv: Optional[int] = None
+    trim_frac = 0.58 if args.wddm_yield_ms > 0.0 else 0.72
 
     try:
         for it in range(start_iter + 1, start_iter + args.max_iters + 1):
@@ -2124,6 +2126,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             iter_steps = ep["B"] * ep["T"] + int(ep["tree_env_steps"])
             total_env_steps += iter_steps
             replay.append(ep)
+            if args.wddm_yield_ms > 0.0 and ep["ncv"] >= 24:
+                _maybe_trim_cuda_cache(device, frac=trim_frac)
 
             t_u0 = time.time()
             rl_stats: list[dict[str, float]] = []
@@ -2190,12 +2194,19 @@ def main(argv: Optional[list[str]] = None) -> int:
                 )
                 base_stats.append(st_b)
                 total_grad_steps += 1
+                if args.wddm_yield_ms > 0.0:
+                    _maybe_trim_cuda_cache(device, frac=0.62)
 
             soft_update(policy, policy_ema, args.tau_ema if in_phase2 else 0.10)
             if args.warmup_iters > 0 and it == args.warmup_iters:
                 policy_ema.load_state_dict(policy.state_dict())
-            if args.wddm_yield_ms <= 0.0:
-                _maybe_trim_cuda_cache(device, frac=0.72)
+            dim_jump_large = (prev_ncv is not None) and (ep["ncv"] != prev_ncv) and (max(prev_ncv, ep["ncv"]) >= 24)
+            _maybe_trim_cuda_cache(
+                device,
+                frac=trim_frac,
+                force=bool(args.wddm_yield_ms > 0.0 and dim_jump_large),
+            )
+            prev_ncv = int(ep["ncv"])
             dt_upd = time.time() - t_u0
 
             def _avg(lst: list[dict[str, float]], key: str) -> float:
