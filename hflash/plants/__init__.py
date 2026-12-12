@@ -1,9 +1,10 @@
-"""Mechanistic scenes (18 training + 20 evaluation), generated training scenes (9 families), registry, and builders."""
+"""Mechanistic scenes (26 training + 20 evaluation), generated training scenes (13 families), registry, and builders."""
 
 from hflash.plants.contrib_suite import CONTRIB_META, CONTRIB_PLANTS, LICENSE_NOTICE
 from hflash.plants.core_suite import CORE_META, CORE_PLANTS, HELDOUT_CORE, LARGE_CORE, POOL_CORE
 from hflash.plants.mech_builder import build_mech, freeze_mech, next_mech_window, plant_fingerprint, thaw_mech
 from hflash.plants.modern_suite import MODERN_META, MODERN_PLANTS
+from hflash.plants.pretrain_suite import MECH_PRETRAIN_FAMILIES, PRETRAIN_META, PRETRAIN_PLANTS
 from hflash.plants.prior import (
     DMAX,
     FAMILIES,
@@ -27,7 +28,7 @@ from hflash.plants.prior import (
 )
 from hflash.plants.registry import REGISTRY, SCENE_KINDS, SPLITS, SUITES, PlantInfo, get_plant, list_plants, pool
 
-ALL_PLANTS = {**CORE_PLANTS, **MODERN_PLANTS, **CONTRIB_PLANTS}
+ALL_PLANTS = {**CORE_PLANTS, **MODERN_PLANTS, **PRETRAIN_PLANTS, **CONTRIB_PLANTS}
 
 __all__ = [
     "ALL_PLANTS",
@@ -42,11 +43,14 @@ __all__ = [
     "HORIZON",
     "LARGE_CORE",
     "LICENSE_NOTICE",
+    "MECH_PRETRAIN_FAMILIES",
     "MIXTURES",
     "MODERN_META",
     "MODERN_PLANTS",
     "NSEG",
     "POOL_CORE",
+    "PRETRAIN_META",
+    "PRETRAIN_PLANTS",
     "PlantInfo",
     "REGISTRY",
     "SCENE_KINDS",

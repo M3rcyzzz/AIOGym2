@@ -52,14 +52,18 @@ from hflash.control.dmc import DMCSolver, effective_horizon, step_responses
 from hflash.control.oracle import _active_actuator_faults
 from hflash.core.rng import _mix as _hf_mix, _s64 as _hf_s64
 from hflash.core.types import HORIZON, FaultSpec, MechGroupRuntime, ProcessBatch, SimState
+from hflash.plants.pretrain_suite import MECH_PRETRAIN_FAMILIES
 from hflash.plants.prior import FAMILY_IDS, MIXTURES, Menu
+from hflash.plants.registry import REGISTRY as HF_PLANT_REGISTRY
 from hflash.protocol.obs import Obs, PublicSpec, make_spec, permute_action
 
 # ==============================================================================
 # 1. Strict Zero-Leakage Isolation Guards
 # ==============================================================================
 ALLOWED_MECH_DEV: tuple[str, ...] = tuple(MECH_DEV_FAMILIES)
+ALLOWED_MECH_TRAIN: tuple[str, ...] = tuple(MECH_DEV_FAMILIES) + tuple(MECH_PRETRAIN_FAMILIES)
 ALLOWED_MECH_DEV_SET: frozenset[str] = frozenset(ALLOWED_MECH_DEV)
+ALLOWED_MECH_TRAIN_SET: frozenset[str] = frozenset(ALLOWED_MECH_TRAIN)
 FORBIDDEN_EVAL_FAMILIES: frozenset[str] = frozenset(MECH_HELDOUT_FAMILIES) | frozenset(MECH_INDUSTRIAL_FAMILIES)
 FORBIDDEN_MODULE_PREFIXES: tuple[str, ...] = (
     "experiments.external_dynamics",
@@ -142,15 +146,28 @@ def assert_zero_leakage(
         if meta_names is not None:
             names.extend(str(p) for p in meta_names)
         for mg in getattr(batch, "mech_groups", ()):
-            p_name = getattr(mg, "name", None) or getattr(getattr(mg, "plant", None), "name", None)
-            if p_name is not None:
-                names.append(str(p_name))
+            m_obj = getattr(mg, "m", None)
+            if m_obj is not None and getattr(m_obj, "plants", None) is not None:
+                for pl in m_obj.plants:
+                    p_name = getattr(pl, "name", None)
+                    if p_name is not None:
+                        names.append(str(p_name))
+            else:
+                p_name = getattr(mg, "name", None) or getattr(getattr(mg, "plant", None), "name", None)
+                if p_name is not None:
+                    names.append(str(p_name))
 
     for name in names:
         low = name.lower()
-        if low in FORBIDDEN_EVAL_FAMILIES or low not in ALLOWED_MECH_DEV_SET:
+        info = HF_PLANT_REGISTRY.get(low)
+        is_allowed = (
+            low not in FORBIDDEN_EVAL_FAMILIES
+            and low in ALLOWED_MECH_TRAIN_SET
+            and (info is None or (info.split == "train" and not info.heldout))
+        )
+        if not is_allowed:
             raise RuntimeError(
-                f"Zero-leakage violation: mechanistic plant {name!r} is NOT in ALLOWED_MECH_DEV (18 MIT families)"
+                f"Zero-leakage violation: mechanistic plant {name!r} is NOT in ALLOWED_MECH_TRAIN (26 MIT train families)"
             )
 
 

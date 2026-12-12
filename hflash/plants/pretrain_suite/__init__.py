@@ -1,0 +1,217 @@
+"""MIT-licensed pretraining mechanistic suite (8 multi-scale industrial ODE families, clean-room MIT).
+
+Eight first-principles ODE plants explicitly designed for large-scale GPU pretraining
+(`split='train'`, `heldout=False`, `nx <= 14`, `substeps=4`) covering high-MV plantwide
+topologies and cross-industry nonlinear regimes while remaining 100% disjoint from all 20
+evaluation plants (`mech-heldout` + `mech-industrial`):
+
+  1. plantwide_rxn_col — 8-MV reactor-separator-gas-recycle-stripper plantwide process
+  2. semicon_rtp       — 6-MV 300mm semiconductor RTP chamber (T^4 radiation, radial slip trip)
+  3. hrsg_steam_net    — 5-MV dual-pressure HRSG steam drums, attemperator spray & shrink-swell
+  4. cryo_heatpump     — 4-MV low-temperature cryogenic heat pump / chiller (superheat floodback trip)
+  5. petlyuk_dwcol     — 5-MV ternary Petlyuk Dividing-Wall Column (high-RGA & purity pinch)
+  6. polymer_extruder  — 4-MV twin-screw reactive extruder (shear-thinning viscosity & die pressure)
+  7. rotary_kiln       — 4-MV counter-current rotary calcining kiln (advection lag & flame radiation)
+  8. microgrid_bess_hx — 5-MV hybrid BESS + CHP + thermal bus (AC frequency + integrating SOC)
+
+All plants compile cleanly into `hflash.engine.solver.Plant` tables with zero external
+proprietary code and verified open-literature citations in root `CITATIONS.bib`.
+"""
+from hflash.plants.pretrain_suite.cryo_heatpump import cryo_heatpump
+from hflash.plants.pretrain_suite.hrsg_steam_net import hrsg_steam_net
+from hflash.plants.pretrain_suite.microgrid_bess_hx import microgrid_bess_hx
+from hflash.plants.pretrain_suite.petlyuk_dwcol import petlyuk_dwcol
+from hflash.plants.pretrain_suite.plantwide_rxn_col import plantwide_rxn_col
+from hflash.plants.pretrain_suite.polymer_extruder import polymer_extruder
+from hflash.plants.pretrain_suite.rotary_kiln import rotary_kiln
+from hflash.plants.pretrain_suite.semicon_rtp import semicon_rtp
+
+PRETRAIN_PLANTS = {
+    'plantwide_rxn_col': plantwide_rxn_col,
+    'semicon_rtp': semicon_rtp,
+    'hrsg_steam_net': hrsg_steam_net,
+    'cryo_heatpump': cryo_heatpump,
+    'petlyuk_dwcol': petlyuk_dwcol,
+    'polymer_extruder': polymer_extruder,
+    'rotary_kiln': rotary_kiln,
+    'microgrid_bess_hx': microgrid_bess_hx,
+}
+
+MECH_PRETRAIN_FAMILIES: tuple[str, ...] = tuple(PRETRAIN_PLANTS.keys())
+
+PRETRAIN_META = {
+    'plantwide_rxn_col': {
+        'domain': 'chemical_plant',
+        'regime_tags': [
+            'plantwide',
+            'many_mv',
+            'recycle_loop',
+            'exothermic',
+            'safety_interlock',
+        ],
+        'license': 'MIT',
+        'heldout_recommended': False,
+        'citations': [
+            'luyben1998plantwide',
+            'larsson2001plantwide',
+        ],
+        'description': (
+            '8-MV plantwide exothermic reactor, flash separator with gas recycle and '
+            'inert purge, and product distillation/stripper column.'
+        ),
+    },
+    'semicon_rtp': {
+        'domain': 'semiconductor',
+        'regime_tags': [
+            'many_mv',
+            'radiative_t4',
+            'mimo_coupling',
+            'fast_dynamics',
+            'safety_interlock',
+        ],
+        'license': 'MIT',
+        'heldout_recommended': False,
+        'citations': [
+            'norman1992rtp',
+            'ebert1995rtp',
+        ],
+        'description': (
+            '6-MV 300 mm semiconductor Rapid Thermal Processing wafer chamber with dense '
+            'optical view-factor coupling, T^4 radiation, and slip-gradient trips.'
+        ),
+    },
+    'hrsg_steam_net': {
+        'domain': 'power_steam',
+        'regime_tags': [
+            'rhp_zero',
+            'shrink_and_swell',
+            'multi_pressure_steam',
+            'mimo_coupling',
+            'safety_interlock',
+        ],
+        'license': 'MIT',
+        'heldout_recommended': False,
+        'citations': [
+            'ordys1994power',
+            'flynn2003thermal',
+        ],
+        'description': (
+            '5-MV dual-pressure Heat Recovery Steam Generator with HP drum shrink-and-swell, '
+            'inter-stage attemperator spray superheater, and HP-to-LP letdown header.'
+        ),
+    },
+    'cryo_heatpump': {
+        'domain': 'cryogenics',
+        'regime_tags': [
+            'nonlinear_cop',
+            'multi_timescale',
+            'mimo_coupling',
+            'two_phase',
+            'safety_interlock',
+        ],
+        'license': 'MIT',
+        'heldout_recommended': False,
+        'citations': [
+            'rasmussen2005vapor',
+            'larsen2007refrig',
+        ],
+        'description': (
+            '4-MV low-temperature industrial vapor-compression heat pump / brine chiller '
+            'with fast refrigerant pressures, nonlinear COP, and suction superheat trips.'
+        ),
+    },
+    'petlyuk_dwcol': {
+        'domain': 'petrochemical',
+        'regime_tags': [
+            'distillation',
+            'high_rga',
+            'high_purity_nonlinearity',
+            'mimo_coupling',
+            'safety_interlock',
+        ],
+        'license': 'MIT',
+        'heldout_recommended': False,
+        'citations': [
+            'halvorsen1999petlyuk',
+            'ling2009dwc',
+        ],
+        'description': (
+            '5-MV thermally coupled ternary Petlyuk Dividing-Wall Column with bidirectional '
+            'liquid/vapor split coupling, high-RGA conditioning, and purity pinch.'
+        ),
+    },
+    'polymer_extruder': {
+        'domain': 'polymerization',
+        'regime_tags': [
+            'shear_thinning',
+            'viscous_heating',
+            'nonlinear_kinetics',
+            'mimo_coupling',
+            'safety_interlock',
+        ],
+        'license': 'MIT',
+        'heldout_recommended': False,
+        'citations': [
+            'costin1982extruder',
+            'tadmor2006polymer',
+        ],
+        'description': (
+            '4-MV twin-screw reactive polymer extruder coupling shear-thinning rheology, '
+            'viscous dissipation, chain scission molecular weight, and die overpressure trips.'
+        ),
+    },
+    'rotary_kiln': {
+        'domain': 'materials_calcination',
+        'regime_tags': [
+            'transport_lag',
+            'radiative_t4',
+            'nonlinear_kinetics',
+            'mimo_coupling',
+            'safety_interlock',
+        ],
+        'license': 'MIT',
+        'heldout_recommended': False,
+        'citations': [
+            'spang1972kiln',
+            'stadler2011kiln',
+        ],
+        'description': (
+            '4-MV counter-current rotary calcining kiln with speed-modulated solid bed '
+            'transport lag, endothermic calcination, flame radiation, and O2 safety trips.'
+        ),
+    },
+    'microgrid_bess_hx': {
+        'domain': 'clean_energy',
+        'regime_tags': [
+            'multi_timescale',
+            'integrating_level',
+            'cogeneration',
+            'fast_dynamics',
+            'safety_interlock',
+        ],
+        'license': 'MIT',
+        'heldout_recommended': False,
+        'citations': [
+            'kundur1994power',
+            'lasseter2011microgrid',
+        ],
+        'description': (
+            '5-MV hybrid industrial microgrid coupling fast AC frequency inertia, '
+            'integrating Li-ion BESS state-of-charge, CHP turbine, and thermal storage.'
+        ),
+    },
+}
+
+__all__ = [
+    'MECH_PRETRAIN_FAMILIES',
+    'PRETRAIN_META',
+    'PRETRAIN_PLANTS',
+    'cryo_heatpump',
+    'hrsg_steam_net',
+    'microgrid_bess_hx',
+    'petlyuk_dwcol',
+    'plantwide_rxn_col',
+    'polymer_extruder',
+    'rotary_kiln',
+    'semicon_rtp',
+]

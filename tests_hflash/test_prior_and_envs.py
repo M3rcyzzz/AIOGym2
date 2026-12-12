@@ -94,28 +94,30 @@ def test_zero_aio_and_zero_forbidden_terms_across_hflash():
 # ==============================================================================
 def test_registry_38_plants_metadata_and_filtering():
     from hflash.bench.suites import MECH_DEV_FAMILIES, MECH_HELDOUT_FAMILIES, MECH_INDUSTRIAL_FAMILIES
+    from hflash.plants.pretrain_suite import MECH_PRETRAIN_FAMILIES
 
-    assert len(REGISTRY) == 38
-    assert len(ALL_PLANTS) == 38
+    assert len(REGISTRY) == 46
+    assert len(ALL_PLANTS) == 46
     assert len(list_plants(suite="core_suite")) == 24
     assert len(list_plants(suite="modern_suite")) == 8
+    assert len(list_plants(suite="pretrain_suite")) == 8
     assert len(list_plants(suite="contrib_suite")) == 6
-    assert len(list_plants(include_contrib=False)) == 32
+    assert len(list_plants(include_contrib=False)) == 40
 
     dev_mit = list_plants(heldout=False, include_contrib=False)
     heldout_mit = list_plants(heldout=True, include_contrib=False)
     contrib = list_plants(suite="contrib_suite")
     train_plants = list_plants(split="train")
     eval_plants = list_plants(split="eval")
-    assert len(train_plants) == 18
+    assert len(train_plants) == 26
     assert len(eval_plants) == 20
     assert len(list_plants(split="eval", include_contrib=False)) == 14
-    assert {p.name for p in train_plants} == set(MECH_DEV_FAMILIES)
+    assert {p.name for p in train_plants} == set(MECH_DEV_FAMILIES) | set(MECH_PRETRAIN_FAMILIES)
     assert {p.name for p in eval_plants} == set(MECH_HELDOUT_FAMILIES) | set(MECH_INDUSTRIAL_FAMILIES)
     assert all(p.scene_kind == "mech" for p in REGISTRY.values())
-    assert len(dev_mit) == 18       # 15 core_suite + 3 modern_suite training mechanistic scenes
+    assert len(dev_mit) == 26       # 15 core_suite + 3 modern_suite + 8 pretrain_suite training mechanistic scenes
     assert len(heldout_mit) == 14   # 9 core_suite + 5 modern_suite MIT evaluation mechanistic scenes
-    assert {p.name for p in dev_mit} == set(MECH_DEV_FAMILIES)
+    assert {p.name for p in dev_mit} == set(MECH_DEV_FAMILIES) | set(MECH_PRETRAIN_FAMILIES)
     assert {p.name for p in heldout_mit} == set(MECH_HELDOUT_FAMILIES)
     assert {p.name for p in contrib} == set(MECH_INDUSTRIAL_FAMILIES)
     assert {p.name for p in dev_mit}.isdisjoint({p.name for p in heldout_mit})
@@ -143,8 +145,9 @@ def test_registry_38_plants_metadata_and_filtering():
     p1 = pool(("qtank", "fccu"))
     p2 = pool(("qtank", "fccu"))
     assert p1[0] is p2[0] and p1[1] is p2[1]
-    assert len(pool("train")) == 18
+    assert len(pool("train")) == 26
     assert len(pool("modern_suite")) == 8
+    assert len(pool("pretrain_suite")) == 8
 
 
 # ==============================================================================
@@ -621,7 +624,7 @@ def test_single_env_aliases_and_physical_vs_normalized(env_id: str):
         assert float(obs_p["cv_value"].max()) > 2.0  # physical tank height in cm (> 2 cm)
         assert float(obs_p["mv_hi"].max()) > 2.0     # physical pump voltage (> 2 V)
 
-    assert len(ENV_ALIASES) == 38
+    assert len(ENV_ALIASES) == 46
 
 
 @pytest.mark.slow

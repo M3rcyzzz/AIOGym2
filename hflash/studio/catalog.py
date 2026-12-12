@@ -13,6 +13,7 @@ from hflash.core.types import FAULT_KINDS
 from hflash.envs.single_env import ENV_ALIASES
 from hflash.plants.contrib_suite import CONTRIB_META, LICENSE_NOTICE
 from hflash.plants.modern_suite import MODERN_META
+from hflash.plants.pretrain_suite import PRETRAIN_META
 from hflash.plants.prior import EVENTS, FAMILIES, MIXTURES
 from hflash.plants.registry import REGISTRY
 
@@ -231,6 +232,55 @@ PLANT_COPY: dict[str, dict[str, str]] = {
         "title_zh": "双相汽包锅炉（4 状态）",
         "summary": "Extended steam-quality & void-fraction drum boiler with severe shrink-and-swell dynamics.",
         "summary_zh": "扩展空泡率与干度动态的汽包锅炉，显著虚假水位与联锁保护。",
+    },
+    # pretrain_suite (8 MIT multi-scale ODE plants)
+    "plantwide_rxn_col": {
+        "title": "Plantwide Reactor-Recycle-Column (8-MV)",
+        "title_zh": "8 操纵变量反应-循环-精馏全厂流程",
+        "summary": "8-MV exothermic reactor, high-pressure flash gas recycle/purge & product stripper column.",
+        "summary_zh": "8-MV 放热反应釜、高压闪蒸气体循环/放空与产品精馏塔全厂强耦合装置。",
+    },
+    "semicon_rtp": {
+        "title": "Semiconductor RTP Wafer Chamber (6-MV)",
+        "title_zh": "半导体 300mm 晶圆快速热退火腔室 (RTP)",
+        "summary": "6-MV T^4 Stefan-Boltzmann radiative chamber with 5-zone lamp view-factor coupling & slip trip.",
+        "summary_zh": "6-MV 五区卤素灯 T^4 辐射加热晶圆腔室，含强光学耦合与径向温差滑移联锁。",
+    },
+    "hrsg_steam_net": {
+        "title": "Dual-Pressure HRSG Steam Network (5-MV)",
+        "title_zh": "双压余热锅炉与蒸汽管网 (HRSG)",
+        "summary": "5-MV HP/LP steam drums with shrink-and-swell RHP zero, attemperator spray & letdown bypass.",
+        "summary_zh": "5-MV 高低压汽包余热锅炉，含虚假水位反向响应、喷水减温过热器与减压旁路。",
+    },
+    "cryo_heatpump": {
+        "title": "Cryogenic Brine Heat Pump (4-MV)",
+        "title_zh": "工业低温载冷剂热泵/制冷机组",
+        "summary": "4-MV vapor-compression brine chiller with nonlinear COP & suction superheat floodback trip.",
+        "summary_zh": "4-MV 工业低温蒸气压缩机组，含非线性 COP 曲线与吸气过热度防液击联锁。",
+    },
+    "petlyuk_dwcol": {
+        "title": "Petlyuk Dividing-Wall Column (5-MV)",
+        "title_zh": "Petlyuk 三组分隔壁精馏塔 (DWC)",
+        "summary": "5-MV thermally coupled ternary distillation column with high-RGA conditioning & purity pinch.",
+        "summary_zh": "5-MV 热耦合三组分隔壁塔，含高 RGA 病态耦合、气液分配调节与高纯度非线性。",
+    },
+    "polymer_extruder": {
+        "title": "Twin-Screw Reactive Extruder (4-MV)",
+        "title_zh": "双螺杆反应式聚合物挤出机",
+        "summary": "4-MV shear-thinning polymer extruder with viscous heating, chain scission & die pressure trip.",
+        "summary_zh": "4-MV 剪切变稀聚合物反应挤出机，含粘性剪切生热、分子量调控与模头超压联锁。",
+    },
+    "rotary_kiln": {
+        "title": "Counter-Current Rotary Kiln (4-MV)",
+        "title_zh": "逆流回转煅烧窑炉",
+        "summary": "4-MV calcining kiln with speed-modulated solid advection lag, flame radiation & O2 trip.",
+        "summary_zh": "4-MV 逆流回转窑，含转速可调固体传质滞后、高温火焰辐射与尾气氧含量联锁。",
+    },
+    "microgrid_bess_hx": {
+        "title": "Hybrid Microgrid BESS + CHP (5-MV)",
+        "title_zh": "工业微电网储能与热电联产系统",
+        "summary": "5-MV AC frequency inertia, integrating Li-ion BESS SOC, CHP turbine & district thermal bus.",
+        "summary_zh": "5-MV 快交流频率惯量、积分锂电储能 SOC 与热电联产多能流耦合系统。",
     },
     # contrib_suite (6 attributed industrial benchmarks)
     "tep": {
@@ -575,7 +625,7 @@ def build_catalog_payload() -> dict[str, Any]:
     for name, info in REGISTRY.items():
         copy = PLANT_COPY.get(name, {})
         alias = _REVERSE_ALIASES.get(name, name)
-        modern = MODERN_META.get(name)
+        modern = MODERN_META.get(name) or PRETRAIN_META.get(name)
         contrib = CONTRIB_META.get(name)
         plants.append(
             {
