@@ -57,6 +57,15 @@ ENV_ALIASES: dict[str, str] = {
     "HeatRxn-v1": "heat_rxn",
     "Headbox-v1": "headbox",
     "InteractingTanks-v1": "interacting_tanks",
+    # pretrain_suite (8 MIT multi-scale industrial ODE plants)
+    "PlantwideRxnCol-v1": "plantwide_rxn_col",
+    "SemiconRTP-v1": "semicon_rtp",
+    "HRSGSteamNet-v1": "hrsg_steam_net",
+    "CryoHeatPump-v1": "cryo_heatpump",
+    "PetlyukDWC-v1": "petlyuk_dwcol",
+    "PolymerExtruder-v1": "polymer_extruder",
+    "RotaryKiln-v1": "rotary_kiln",
+    "MicrogridBESS-v1": "microgrid_bess_hx",
     # contrib_suite (6 attributed industrial benchmarks)
     "TEP-v1": "tep",
     "TEP9-v1": "tep9",

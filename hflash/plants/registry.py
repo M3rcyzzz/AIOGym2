@@ -1,13 +1,14 @@
-"""Unified registry of all 38 mechanistic process plants in hflash.
+"""Unified registry of all 46 mechanistic process plants in hflash.
 
 Taxonomy (unified across training, evaluation, Studio, and docs):
-  - `split="train"` (18 mechanistic training scenes, `scene_kind="mech"`):
-      15 from `core_suite` + 3 from `modern_suite` (paired with 9 generated training scenes in `hflash.plants.prior`).
+  - `split="train"` (26 mechanistic training scenes, `scene_kind="mech"`):
+      15 from `core_suite` + 3 from `modern_suite` + 8 from `pretrain_suite`
+      (paired with 13 generated training scenes in `hflash.plants.prior`).
   - `split="eval"`  (20 mechanistic evaluation scenes, `scene_kind="mech"`):
       14 MIT-licensed evaluation plants (9 `core_suite` + 5 `modern_suite`) + 6 third-party attributed
       industrial evaluation plants (`contrib_suite`, opt-out via `include_contrib=False`).
 
-Internal implementation modules (`core_suite`, `modern_suite`, `contrib_suite`) remain available for
+Internal implementation modules (`core_suite`, `modern_suite`, `pretrain_suite`, `contrib_suite`) remain available for
 backward compatibility and license isolation, while `split` (`"train"` | `"eval"`) is the canonical
 user-facing partition.
 
@@ -24,6 +25,7 @@ from hflash.engine.solver import Plant
 from hflash.plants.contrib_suite import CONTRIB_META, CONTRIB_PLANTS
 from hflash.plants.core_suite import CORE_PLANTS, HELDOUT_CORE
 from hflash.plants.modern_suite import MODERN_META, MODERN_PLANTS
+from hflash.plants.pretrain_suite import PRETRAIN_META, PRETRAIN_PLANTS
 
 
 @dataclass(frozen=True)
@@ -95,6 +97,18 @@ _MODERN_DIMS: dict[str, tuple[int, int, int, int, int, int, float, bool]] = {
     "interacting_tanks": (5, 4, 6, 1, 1, 7, 30.0, False),
 }
 
+_PRETRAIN_DIMS: dict[str, tuple[int, int, int, int, int, int, float, bool]] = {
+    # name: (nx, nmv, ncv, nd, nq, ny, dt, is_dae)
+    "plantwide_rxn_col": (14, 8, 12, 1, 1, 13, 30.0, False),
+    "semicon_rtp": (10, 6, 8, 1, 1, 9, 1.0, False),
+    "hrsg_steam_net": (10, 5, 8, 1, 1, 9, 10.0, False),
+    "cryo_heatpump": (8, 4, 7, 1, 1, 8, 5.0, False),
+    "petlyuk_dwcol": (12, 5, 8, 1, 1, 9, 60.0, False),
+    "polymer_extruder": (8, 4, 7, 1, 1, 8, 5.0, False),
+    "rotary_kiln": (10, 4, 7, 1, 1, 8, 30.0, False),
+    "microgrid_bess_hx": (9, 5, 8, 1, 1, 9, 5.0, False),
+}
+
 _CONTRIB_SPECS: dict[str, tuple[str, tuple[str, ...], bool, int, int, int, int, int, int, float, bool]] = {
     "tep": ("chemical_plant", ("plantwide", "recycle_loop", "large_scale", "safety_interlock"), True, 60, 4, 17, 0, 8, 17, 1200.0, False),
     "tep9": ("chemical_plant", ("plantwide", "recycle_loop", "large_scale", "many_mv", "safety_interlock"), True, 60, 9, 17, 0, 8, 17, 1200.0, False),
@@ -154,6 +168,29 @@ def _build_registry() -> dict[str, PlantInfo]:
             split=("eval" if is_eval else "train"),
             scene_kind="mech",
         )
+    for name, builder in PRETRAIN_PLANTS.items():
+        meta = PRETRAIN_META[name]
+        nx, nmv, ncv, nd, nq, ny, dt, is_dae = _PRETRAIN_DIMS[name]
+        reg[name] = PlantInfo(
+            name=name,
+            suite="pretrain_suite",
+            domain=str(meta["domain"]),
+            regime_tags=tuple(str(t) for t in meta["regime_tags"]),
+            license=str(meta["license"]),
+            heldout=False,
+            has_trip=True,
+            nx=nx,
+            nmv=nmv,
+            ncv=ncv,
+            builder=builder,
+            nd=nd,
+            nq=nq,
+            ny=ny,
+            dt=dt,
+            is_dae=is_dae,
+            split="train",
+            scene_kind="mech",
+        )
     for name, builder in CONTRIB_PLANTS.items():
         meta = CONTRIB_META[name]
         domain, tags, has_trip, nx, nmv, ncv, nd, nq, ny, dt, is_dae = _CONTRIB_SPECS[name]
@@ -181,7 +218,7 @@ def _build_registry() -> dict[str, PlantInfo]:
 
 
 REGISTRY: dict[str, PlantInfo] = _build_registry()
-SUITES: tuple[str, ...] = ("core_suite", "modern_suite", "contrib_suite")
+SUITES: tuple[str, ...] = ("core_suite", "modern_suite", "pretrain_suite", "contrib_suite")
 SPLITS: tuple[str, ...] = ("train", "eval")
 SCENE_KINDS: tuple[str, ...] = ("mech", "gen")
 _PLANT_CACHE: dict[str, Plant] = {}

@@ -202,9 +202,11 @@ def _default_plant_registry() -> dict[str, Callable[[], Plant]]:
     from hflash.plants.core_suite import CORE_PLANTS
     from hflash.plants.contrib_suite import CONTRIB_PLANTS
     from hflash.plants.modern_suite import MODERN_PLANTS
+    from hflash.plants.pretrain_suite import PRETRAIN_PLANTS
 
     reg.update(CORE_PLANTS)
     reg.update(MODERN_PLANTS)
+    reg.update(PRETRAIN_PLANTS)
     reg.update(CONTRIB_PLANTS)
     return reg
 
