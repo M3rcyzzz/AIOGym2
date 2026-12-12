@@ -15,9 +15,7 @@ Key properties:
 """
 from __future__ import annotations
 
-import concurrent.futures
 import math
-import os
 from typing import Literal, Optional
 
 import torch
@@ -36,16 +34,6 @@ from hflash.core.types import (
     SimState,
     StepOut,
 )
-
-_MECH_CPU_POOL: Optional[concurrent.futures.ThreadPoolExecutor] = None
-
-
-def _get_mech_cpu_pool() -> concurrent.futures.ThreadPoolExecutor:
-    global _MECH_CPU_POOL
-    if _MECH_CPU_POOL is None:
-        n_workers = max(2, min(8, (os.cpu_count() or 4)))
-        _MECH_CPU_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix="hflash_mech")
-    return _MECH_CPU_POOL
 
 HUBER: float = 3.0
 LEV_STOP: tuple[float, float] = (-0.5, 1.5)
@@ -416,24 +404,10 @@ def _advance_mech_groups(
     vm = torch.zeros(n, ncv + 1, dtype=buf.dtype, device=buf.device)
     trip = torch.zeros(n, dtype=torch.bool, device=buf.device)
     groups = batch.mech_groups
-    if buf.device.type == "cpu" and len(groups) > 1 and all(g.m.n == 1 or g.m.nx <= 96 for g in groups):
-        prev_thr = torch.get_num_threads()
-        if prev_thr > 1:
-            torch.set_num_threads(1)
-        try:
-            pool = _get_mech_cpu_pool()
-            futs = [
-                pool.submit(_step_one_mech_group, g, batch, mx, buf, seg, k, guard_mode, din_shift)
-                for g in groups
-            ]
-            results = [f.result() for f in futs]
-        finally:
-            if prev_thr > 1:
-                torch.set_num_threads(prev_thr)
-    else:
-        results = [_step_one_mech_group(g, batch, mx, buf, seg, k, guard_mode, din_shift) for g in groups]
-
-    for g, x, vb, tr in results:
+    # Run groups sequentially on CPU: PyTorch's small-op DAG interpreter holds the Python GIL
+    # heavily, so ThreadPoolExecutor causes ~15x GIL + set_num_threads thrashing across groups.
+    for g in groups:
+        g, x, vb, tr = _step_one_mech_group(g, batch, mx, buf, seg, k, guard_mode, din_shift)
         i, m = g.idx, g.m
         if tr is not None:
             trip = trip.index_put((i,), tr)

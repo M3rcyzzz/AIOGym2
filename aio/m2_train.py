@@ -56,6 +56,7 @@ from aio.dense_v3_train import (
     slice_sim_state,
 )
 from aio.dense_apc import extract_privileged_snapshot, symlog
+from aio.dev_val import DevValCache, evaluate_dev_validation
 from aio.m2_env import (
     AdaptiveCausalOracleM2,
     AsyncPathologyPrefetcher,
@@ -1911,6 +1912,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--hours", type=float, default=48.0)
     ap.add_argument("--max-iters", type=int, default=10000)
     ap.add_argument("--eval-every", type=int, default=40)
+    ap.add_argument("--dev-val-every", type=int, default=0, help="Run zero-leakage dev-split validation every N iters (0 disables).")
+    ap.add_argument("--dev-val-steps", type=int, default=360, help="Horizon steps per dev-val track.")
+    ap.add_argument("--select-by", type=str, default="bench", choices=["bench", "dev"], help="Which split selects best.pt ('dev' prevents adaptive overfitting to frozen AIOGym Bench).")
     ap.add_argument("--eval-full", action="store_true", default=True)
     ap.add_argument("--eval-ema", action="store_true", default=True)
     ap.add_argument("--quiet-hours", type=str, default="")
@@ -1961,6 +1965,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     start_iter = 0
     best_main = -1e9
+    best_dev = -1e9
     total_env_steps = 0
     if args.resume:
         ck = torch.load(args.resume, map_location=device, weights_only=False)
@@ -1981,8 +1986,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         meta_r = ck.get("meta") or {}
         start_iter = 0 if args.reset_iter else int(meta_r.get("iter", 0))
         best_main = -1e9 if args.reset_best else float(meta_r.get("best_main", meta_r.get("main_mean", best_main)))
+        best_dev = -1e9 if args.reset_best else float(meta_r.get("best_dev", best_dev))
         total_env_steps = 0 if args.reset_iter else int(meta_r.get("env_steps", 0))
-        print(f"[{args.name}] Resumed {args.resume} iter={start_iter} best_main={best_main:+.2f}", flush=True)
+        print(
+            f"[{args.name}] Resumed {args.resume} iter={start_iter} best_main={best_main:+.2f} "
+            f"best_dev={best_dev:+.2f} select_by={args.select_by}",
+            flush=True,
+        )
 
     n_pol = sum(p.numel() for p in policy.parameters())
     n_aux = sum(p.numel() for p in aux.parameters())
@@ -2018,15 +2028,17 @@ def main(argv: Optional[list[str]] = None) -> int:
     prefetch = AsyncPathologyPrefetcher(factory, workers=args.prefetch_workers, maxsize=6).start()
     replay: deque[dict[str, Any]] = deque(maxlen=args.replay_cap)
     eval_cache: dict[str, Any] = {}
+    dev_val_cache = DevValCache(steps=int(args.dev_val_steps))
     metrics_f = (out_dir / "metrics.jsonl").open("a", encoding="utf-8")
     eval_f = (out_dir / "eval_history.jsonl").open("a", encoding="utf-8")
     t_start = time.time()
     eval_suites = FULL_8TRACK_SUITES_720 if args.eval_full else DEFAULT_CANARY_SUITES_720
+    best_anchor = max(best_main, best_dev)
     in_phase2 = bool(
         (start_iter >= max(args.phase2_max_iter, args.tree_start_iter))
-        or (best_main >= float(args.phase2_score_thresh) and start_iter >= args.phase2_min_iter)
+        or (best_anchor >= float(args.phase2_score_thresh) and start_iter >= args.phase2_min_iter)
     )
-    pol_score_ema: Optional[float] = float(best_main) if best_main > -1e8 else None
+    pol_score_ema: Optional[float] = float(best_anchor) if best_anchor > -1e8 else None
     bucket_ema: dict[str, float] = {}
     total_grad_steps = 0
     prev_ncv: Optional[int] = None
@@ -2281,16 +2293,72 @@ def main(argv: Optional[list[str]] = None) -> int:
                     flush=True,
                 )
 
-            is_eval_iter = (it % args.eval_every == 0) or (args.warmup_iters > 0 and it == args.warmup_iters)
-            if args.save_every > 0 and (it % args.save_every == 0) and not is_eval_iter:
+            is_dev_val_iter = (args.dev_val_every > 0) and (it % args.dev_val_every == 0)
+            is_eval_iter = (args.eval_every > 0) and ((it % args.eval_every == 0) or (args.warmup_iters > 0 and it == args.warmup_iters))
+            if args.save_every > 0 and (it % args.save_every == 0) and not is_eval_iter and not is_dev_val_iter:
                 save_fn(
                     str(out_dir / "last.pt"),
                     policy,
                     aux,
                     policy_ema=policy_ema,
                     opt=opt,
-                    meta={"model": args.name, "iter": it, "elapsed_min": row["elapsed_min"], "env_steps": total_env_steps, "best_main": round(best_main, 2) if best_main > -1e8 else -1e9},
+                    meta={
+                        "model": args.name,
+                        "iter": it,
+                        "elapsed_min": row["elapsed_min"],
+                        "env_steps": total_env_steps,
+                        "best_main": round(best_main, 2) if best_main > -1e8 else -1e9,
+                        "best_dev": round(best_dev, 2) if best_dev > -1e8 else -1e9,
+                    },
                 )
+
+            if is_dev_val_iter:
+                _maybe_sleep_quiet_hours(args.quiet_hours, device=device, margin_sec=max(180.0, float(args.quiet_eval_margin_min) * 30.0))
+                t_dv0 = time.time()
+                use_ema_dv = bool(args.eval_ema and it > args.warmup_iters)
+                dv_pol = policy_ema if use_ema_dv else policy
+                dv_pol.eval()
+                dv_res, dev_main = evaluate_dev_validation(
+                    lambda: _make_controller(dv_pol, device=device, amp=True),
+                    device,
+                    steps=int(args.dev_val_steps),
+                    cache=dev_val_cache,
+                    sim_device=args.sim_device,
+                    verbose=True,
+                )
+                dt_dv = time.time() - t_dv0
+                is_new_best_dev = dev_main > best_dev
+                if is_new_best_dev:
+                    best_dev = dev_main
+                dv_row = {
+                    "kind": "dev_val",
+                    "model": args.name,
+                    "iter": it,
+                    "elapsed_min": row["elapsed_min"],
+                    "env_steps": total_env_steps,
+                    "dev_main": round(dev_main, 2),
+                    "best_dev": round(best_dev, 2),
+                    "best_main": round(best_main, 2) if best_main > -1e8 else -1e9,
+                    "eval_source": "policy_ema" if use_ema_dv else "policy",
+                    "lr": round(lr_cur, 7),
+                    "suites": dv_res,
+                }
+                eval_f.write(json.dumps(dv_row) + "\n")
+                eval_f.flush()
+                dv_sum = " | ".join(f"{k}={v['score']:+.1f}(m{v['med']:+.0f},s{v['safe']:.0f}%)" for k, v in dv_res.items())
+                print(
+                    f"*** [DEV-VAL {args.name} it={it}{' EMA' if use_ema_dv else ''} | {row['elapsed_min']:.1f}m | {dt_dv:.1f}s] "
+                    f"dev_main={dev_main:+.2f} | {dv_sum}",
+                    flush=True,
+                )
+                save_fn(str(out_dir / "last.pt"), policy, aux, policy_ema=policy_ema, opt=opt, meta=dv_row)
+                if is_new_best_dev:
+                    save_fn(str(out_dir / "best_dev.pt"), dv_pol, aux, policy_ema=policy_ema, opt=opt, meta=dv_row)
+                    if args.select_by == "dev":
+                        save_fn(str(out_dir / "best.pt"), dv_pol, aux, policy_ema=policy_ema, opt=opt, meta=dv_row)
+                        print(f"    -> NEW BEST (dev-selected) {args.name} saved (dev_main={best_dev:+.2f})", flush=True)
+                    else:
+                        print(f"    -> NEW BEST_DEV {args.name} saved (dev_main={best_dev:+.2f})", flush=True)
 
             if is_eval_iter:
                 _maybe_sleep_quiet_hours(args.quiet_hours, device=device, margin_sec=max(0.0, float(args.quiet_eval_margin_min)) * 60.0)
@@ -2319,12 +2387,14 @@ def main(argv: Optional[list[str]] = None) -> int:
                 if is_new_best:
                     best_main = main_mean
                 ev_row = {
+                    "kind": "bench",
                     "model": args.name,
                     "iter": it,
                     "elapsed_min": row["elapsed_min"],
                     "env_steps": total_env_steps,
                     "main_mean": round(main_mean, 2),
                     "best_main": round(best_main, 2),
+                    "best_dev": round(best_dev, 2) if best_dev > -1e8 else -1e9,
                     "eval_source": "policy_ema" if use_ema_eval else "policy",
                     "lr": round(lr_cur, 7),
                     "suites": ev,
@@ -2344,9 +2414,11 @@ def main(argv: Optional[list[str]] = None) -> int:
                     flush=True,
                 )
                 save_fn(str(out_dir / "last.pt"), policy, aux, policy_ema=policy_ema, opt=opt, meta=ev_row)
-                if is_new_best:
+                if is_new_best and args.select_by == "bench":
                     save_fn(str(out_dir / "best.pt"), eval_pol, aux, policy_ema=policy_ema, opt=opt, meta=ev_row)
                     print(f"    -> NEW BEST {args.name} saved (main={best_main:+.2f})", flush=True)
+                elif is_new_best and args.select_by == "dev":
+                    print(f"    -> [read-only milestone] new bench main={best_main:+.2f} (best.pt remains dev-selected)", flush=True)
     finally:
         prefetch.stop()
         metrics_f.close()

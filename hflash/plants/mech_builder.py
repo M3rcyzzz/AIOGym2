@@ -791,7 +791,24 @@ class MechGroup:
             disp_lo=z(NCV, v=0.0),
             disp_hi=z(NCV, v=1.0),
             gam=torch.where(r.bern(vc_cfg["curve"], k, NMV), U(k, NMV, lo=0.6, hi=1.7), z(NMV, v=1.0)),
-            aa=torch.where(r.bern(vc_cfg["lag"], k, NMV), torch.exp(-1.0 / r.logu(k, NMV, lo=0.3, hi=3.0)), z(NMV)) * mvm,
+            aa=torch.where(
+                r.bern(vc_cfg["lag"], k, NMV),
+                torch.exp(
+                    -1.0
+                    / (
+                        r.logu(k, NMV, lo=0.3, hi=3.0)
+                        if float(vc_cfg.get("lag_scale", 1.0)) == 1.0
+                        else r.logu(
+                            k,
+                            NMV,
+                            lo=0.3 * float(vc_cfg["lag_scale"]),
+                            hi=3.0 * float(vc_cfg["lag_scale"]),
+                        )
+                    )
+                ),
+                z(NMV),
+            )
+            * mvm,
             slew=slew,
             c_seat=z(NMV),
             warp=z(),
@@ -869,8 +886,13 @@ class MechGroup:
             q["psign"] = torch.sign((q["K"][:, :, :NMV] * link).sum(1)) * mvm_c
             both = (trk_c[:, :NMV, None] > 0) & (mvm_c > 0)[:, None, :]
             q["fcap"] = 0.5 * PR.STICK_MAX / (info["G"].abs() * both).amax(1).clamp_min(1e-9)
-            fs = torch.where(rc.bern(vc_cfg["stick"], kc, NMV), Uc(kc, NMV, lo=0.002, hi=0.02), zc(NMV)) * mvm_c
-            q["fs"] = torch.minimum(fs, q["fcap"])
+            _st_sc = float(vc_cfg.get("stick_scale", 1.0))
+            fs = (
+                torch.where(rc.bern(vc_cfg["stick"], kc, NMV), Uc(kc, NMV, lo=0.002, hi=0.02), zc(NMV)) * mvm_c
+                if _st_sc == 1.0
+                else torch.where(rc.bern(vc_cfg["stick"], kc, NMV), Uc(kc, NMV, lo=0.002 * _st_sc, hi=0.02 * _st_sc), zc(NMV)) * mvm_c
+            )
+            q["fs"] = torch.minimum(fs, q["fcap"] if _st_sc == 1.0 else q["fcap"] * max(1.0, _st_sc))
             q["fd"] = q["fs"] * Uc(kc, NMV, lo=0.3, hi=1.0)
             ok = ok & ((lam >= PR.RGA_MIN).all(-1) | rc.bern(0.03, kc) | torch.full((kc,), nominal, dtype=torch.bool))
             if not nominal and not g.fast_train:
@@ -951,6 +973,9 @@ class MechGroup:
             already_lo = p["mv_gain"] < 0.95
             go_hi = torch.where(already_hi, torch.ones_like(already_hi), torch.where(already_lo, torch.zeros_like(already_lo), r.bern(0.50, k, NMV)))
             target_gain = torch.where(go_hi, U(k, NMV, lo=1.35, hi=1.65), U(k, NMV, lo=0.55, hi=0.72))
+            _gd_sc = float(self.valve_cfg.get("gain_drift_scale", 1.0))
+            if _gd_sc != 1.0:
+                target_gain = (1.0 + _gd_sc * (target_gain - 1.0)).clamp(0.30, 2.40)
             q["mv_gain"] = torch.where(
                 is_pr[:, None] & (p["mvm"] > 0),
                 p["mv_gain"] + a1 * (target_gain - p["mv_gain"]),
@@ -967,7 +992,12 @@ class MechGroup:
                 * p["mvm"]
                 * sh[:, 1, None].to(F)
             )
-            fs = torch.minimum(a1 * U(k, NMV, lo=0.002, hi=0.012), 0.60 * p["fcap"])
+            _st_sc_ev = float(self.valve_cfg.get("stick_scale", 1.0))
+            fs = (
+                torch.minimum(a1 * U(k, NMV, lo=0.002, hi=0.012), 0.60 * p["fcap"])
+                if _st_sc_ev == 1.0
+                else torch.minimum(a1 * U(k, NMV, lo=0.002 * _st_sc_ev, hi=0.012 * _st_sc_ev), min(1.5, 0.60 * _st_sc_ev) * p["fcap"])
+            )
             q["fs"] = torch.where(wear_mv > 0, torch.maximum(p["fs"], fs), p["fs"])
             q["fd"] = torch.where(wear_mv > 0, torch.minimum(torch.maximum(p["fd"], fs * U(k, NMV, lo=0.35, hi=0.90)), q["fs"]), p["fd"])
         else:
