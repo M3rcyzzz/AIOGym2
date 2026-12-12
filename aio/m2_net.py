@@ -142,7 +142,7 @@ def _aggregate_bins_step(
     slots = (ptr - ar_lags) % W_p  # (max_lag,)
     valid = (ar_lags <= filled).to(dtype=torch.float32)  # (max_lag,)
     hist = ring.index_select(2, slots).float() * valid[None, None, :, None]  # (B, nmv, max_lag, D)
-    return torch.einsum("bmld,lb->bmbd", hist, bin_mat).contiguous()
+    return torch.einsum("bmld,lk->bmkd", hist, bin_mat).contiguous()
 
 
 # ==============================================================================

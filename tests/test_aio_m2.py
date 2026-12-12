@@ -243,3 +243,69 @@ def test_m2_end_to_end_pathology_oracle_tree_rl_and_classical_eval():
     ctl = AIOM2Controller(pol, device=dev, amp=False)
     cls_res = evaluate_classical_pathologies_m2(ctl, dev)
     assert "mean" in cls_res and "boiler_shrink_swell" in cls_res and "fopdt_d80_t10" in cls_res
+
+
+def test_m2_mech_dev_rollout_and_deep_6layer_parity():
+    """Verify deep 6-layer stage1+stage2 parity AND CPU mech-dev rollout + train step."""
+    torch.manual_seed(101)
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    lags = (1, 2, 4, 8, 12)
+    net = AIOM2Net(d=64, n_layers=6, n_heads=4, d_pair=16, n_plan_iters=3, window=32, lags=lags, max_lag=12).to(dev)
+    with torch.no_grad():
+        net.pair_mem_mid.out_proj[-1].weight.normal_(0.0, 0.08)
+        net.pipe_mem.out_proj[-1].weight.normal_(0.0, 0.08)
+        net.planner.mu_init[-1].weight.normal_(0.0, 0.08)
+        for dm in net.planner.delta_mu:
+            dm[-1].weight.normal_(0.0, 0.08)
+    net.eval()
+    assert net.pair_refiner1 is not None and net.pair_axial2 is not None
+
+    B, T, ncv, nmv = 2, 20, 5, 3
+    cv_f = torch.randn(B, T, ncv, CF_M2, device=dev)
+    mv_f = torch.randn(B, T, nmv, MF_M2, device=dev)
+    pair = (torch.rand(B, T, ncv, nmv, device=dev) > 0.5).float()
+    cm = torch.ones(B, T, ncv, device=dev)
+    mm = torch.ones(B, T, nmv, device=dev)
+    with torch.no_grad():
+        mu_seq, _, _, _, zp_seq, _ = net.forward_seq(cv_f, mv_f, pair, cm, mm)
+        st = None
+        mus = []
+        for t in range(T):
+            mu_t, _, _, _, _, st = net.forward_step(cv_f[:, t], mv_f[:, t], pair[:, t], cm[:, t], mm[:, t], st)
+            mus.append(mu_t)
+        assert float((mu_seq - torch.stack(mus, dim=1)).abs().max().item()) < 1e-4
+
+    # Mech-dev CPU rollout + base + tree RL step
+    fac = OmniPathologyEnvFactory(
+        size_weights=((12, 5, 1.0),),
+        batch_by_size={(12, 5): 2},
+        mech_prob=1.0,
+        mech_batch=2,
+        base_seed=20_263_333,
+    )
+    ready_m = fac.build_one(force_mech=True)
+    assert ready_m.is_mech
+    pol_ema = copy.deepcopy(net).to(dev)
+    aux = AuxWorldHeadsM2(d=64, d_pair_in=16, d_pair=32).to(dev)
+    opt = build_muon_adamw_m2(net, aux, lr=5e-4, opt_kind="adamw")
+    ep_m = collect_base_and_tree_m2(
+        ready_m,
+        net,
+        steps=48,
+        device=dev,
+        amp=False,
+        mode="policy",
+        replan_every=2,
+        relinearize_every=16,
+        calm_sync_every=16,
+        do_tree=True,
+        n_forks=1,
+        fork_batch=1,
+        fork_k=4,
+        fork_horizon=24,
+        tail_mask_steps=8,
+        rng=torch.Generator().manual_seed(7),
+    )
+    st_b = train_base_step_m2(net, pol_ema, aux, opt, ep_m, chunk_len=24, micro_batch=1, amp=False, device=dev)
+    st_r = train_tree_rl_step_m2(net, pol_ema, opt, ep_m, ep_m["tree_records"], micro_units=1, snap_old_lp=True, amp=False, device=dev)
+    assert torch.isfinite(torch.tensor(st_b["l_world"])) and torch.isfinite(torch.tensor(st_r["l_ppo"]))

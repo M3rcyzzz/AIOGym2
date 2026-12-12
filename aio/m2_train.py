@@ -1194,14 +1194,17 @@ def train_tree_rl_step_m2(
     for r in rec_list:
         k0 = int(r["k0"])
         H_f = int(r["H"])
-        credit_len = int(r["credit_len"])
-        t_cw = r["t_credit_w"].to(device=device, dtype=torch.float32)  # (H_f,)
+        credit_len = min(H_f, max(1, int(r["credit_len"])))
+        eval_len = credit_len
+        t_cw = r["t_credit_w"][:eval_len].to(device=device, dtype=torch.float32)  # (eval_len,)
         Bf = int(r["Bf"])
         K_pol = int(r["K_pol"])
         n_ppo_br = int(r["n_ppo_br"])
         idx_b = r["idx_b"]
 
-        max_ctx = min(128, max(0, int(policy.window) - H_f))
+        # `forward_seq` handles arbitrary T with exact sliding window W; slicing to `eval_len = credit_len`
+        # avoids wasting backward FLOPs on tail-masked steps while giving 96 steps of pre-fork context!
+        max_ctx = 64 if ep["ncv"] >= 48 else 96
         ctx = min(k0, max_ctx)
         s_start = k0 - ctx
 
@@ -1212,7 +1215,7 @@ def train_tree_rl_step_m2(
             else (1 if ep["ncv"] >= 48 else (2 if ep["ncv"] >= 24 else 4))
         )
         if snap_old_lp:
-            r["old_lp_seq"] = r["old_lp"].clone()
+            r["old_lp_seq"] = r["old_lp"][:, :, :eval_len].clone()
 
         for u0 in range(0, Bf, mu_step):
             u1 = min(u0 + mu_step, Bf)
@@ -1247,7 +1250,7 @@ def train_tree_rl_step_m2(
             gap_w = r["gap_w"][u0:u1].to(device=device, dtype=torch.float32)
             best_g = r["best_g"][u0:u1].to(device=device, dtype=torch.long)
             awr_w = r["awr_w"][u0:u1].to(device=device, dtype=torch.float32)
-            mm_u_all = r["mm"][u0:u1].to(device=device, dtype=torch.float32)
+            mm_u_all = r["mm"][u0:u1, :, :eval_len].to(device=device, dtype=torch.float32)
 
             ppo_denom = float((gap_w.sum() * max(1, n_ppo_br - 1) * max(1, credit_len)).clamp_min(1.0).item())
             ar_u = torch.arange(Bu, device=device)
@@ -1277,25 +1280,25 @@ def train_tree_rl_step_m2(
                 else:
                     gh0 = ms0 = p0_0 = pp0 = gr0 = e_gh0 = e_ms0 = e_p0_0 = e_pp0 = e_gr0 = None
 
-                b_cv = r["cv_obs"][u0:u1, g0:g1].to(device=device, dtype=torch.float32)
-                b_mv = r["mv_obs"][u0:u1, g0:g1].to(device=device, dtype=torch.float32)
-                b_pr = r["pair"][u0:u1, g0:g1].to(device=device, dtype=torch.float32)
-                b_cm = r["cm"][u0:u1, g0:g1].to(device=device, dtype=torch.float32)
+                b_cv = r["cv_obs"][u0:u1, g0:g1, :eval_len].to(device=device, dtype=torch.float32)
+                b_mv = r["mv_obs"][u0:u1, g0:g1, :eval_len].to(device=device, dtype=torch.float32)
+                b_pr = r["pair"][u0:u1, g0:g1, :eval_len].to(device=device, dtype=torch.float32)
+                b_cm = r["cm"][u0:u1, g0:g1, :eval_len].to(device=device, dtype=torch.float32)
                 b_mm = mm_u_all[:, g0:g1]
 
                 if ctx > 0:
                     assert c_cv_u is not None and c_mv_u is not None and c_pr_u is not None and c_cm_u is not None and c_mm_u is not None
-                    cv_in = torch.cat((c_cv_u[:, None].expand(-1, Kg, -1, -1, -1), b_cv), dim=2).reshape(Bu * Kg, ctx + H_f, ep["ncv"], CF_M2)
-                    mv_in = torch.cat((c_mv_u[:, None].expand(-1, Kg, -1, -1, -1), b_mv), dim=2).reshape(Bu * Kg, ctx + H_f, ep["nmv"], MF_M2)
-                    pr_in = torch.cat((c_pr_u[:, None].expand(-1, Kg, -1, -1, -1), b_pr), dim=2).reshape(Bu * Kg, ctx + H_f, ep["ncv"], ep["nmv"])
-                    cm_in = torch.cat((c_cm_u[:, None].expand(-1, Kg, -1, -1), b_cm), dim=2).reshape(Bu * Kg, ctx + H_f, ep["ncv"])
-                    mm_in = torch.cat((c_mm_u[:, None].expand(-1, Kg, -1, -1), b_mm), dim=2).reshape(Bu * Kg, ctx + H_f, ep["nmv"])
+                    cv_in = torch.cat((c_cv_u[:, None].expand(-1, Kg, -1, -1, -1), b_cv), dim=2).reshape(Bu * Kg, ctx + eval_len, ep["ncv"], CF_M2)
+                    mv_in = torch.cat((c_mv_u[:, None].expand(-1, Kg, -1, -1, -1), b_mv), dim=2).reshape(Bu * Kg, ctx + eval_len, ep["nmv"], MF_M2)
+                    pr_in = torch.cat((c_pr_u[:, None].expand(-1, Kg, -1, -1, -1), b_pr), dim=2).reshape(Bu * Kg, ctx + eval_len, ep["ncv"], ep["nmv"])
+                    cm_in = torch.cat((c_cm_u[:, None].expand(-1, Kg, -1, -1), b_cm), dim=2).reshape(Bu * Kg, ctx + eval_len, ep["ncv"])
+                    mm_in = torch.cat((c_mm_u[:, None].expand(-1, Kg, -1, -1), b_mm), dim=2).reshape(Bu * Kg, ctx + eval_len, ep["nmv"])
                 else:
-                    cv_in = b_cv.reshape(Bu * Kg, H_f, ep["ncv"], CF_M2)
-                    mv_in = b_mv.reshape(Bu * Kg, H_f, ep["nmv"], MF_M2)
-                    pr_in = b_pr.reshape(Bu * Kg, H_f, ep["ncv"], ep["nmv"])
-                    cm_in = b_cm.reshape(Bu * Kg, H_f, ep["ncv"])
-                    mm_in = b_mm.reshape(Bu * Kg, H_f, ep["nmv"])
+                    cv_in = b_cv.reshape(Bu * Kg, eval_len, ep["ncv"], CF_M2)
+                    mv_in = b_mv.reshape(Bu * Kg, eval_len, ep["nmv"], MF_M2)
+                    pr_in = b_pr.reshape(Bu * Kg, eval_len, ep["ncv"], ep["nmv"])
+                    cm_in = b_cm.reshape(Bu * Kg, eval_len, ep["ncv"])
+                    mm_in = b_mm.reshape(Bu * Kg, eval_len, ep["nmv"])
 
                 with torch.no_grad(), torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp and device.type == "cuda"):
                     mu_e_all, lstd_e_all, _, _, _, _ = policy_ema.forward_seq(
@@ -1303,8 +1306,8 @@ def train_tree_rl_step_m2(
                         gru_h0=e_gh0, ms_ema0=e_ms0, pair0_state0=e_p0_0, pipe_state0=e_pp0, gram_ema0=e_gr0,
                         t_offset=s_start, sync_layers=sync_layers,
                     )
-                    mu_ema = mu_e_all[:, ctx:].float().reshape(Bu, Kg, H_f, ep["nmv"])
-                    lstd_ema = lstd_e_all[:, ctx:].float().reshape(Bu, Kg, H_f, ep["nmv"])
+                    mu_ema = mu_e_all[:, ctx:].float().reshape(Bu, Kg, eval_len, ep["nmv"])
+                    lstd_ema = lstd_e_all[:, ctx:].float().reshape(Bu, Kg, eval_len, ep["nmv"])
                     del mu_e_all, lstd_e_all
                 _cuda_sync_yield(device, wddm_yield_ms)
 
@@ -1316,22 +1319,22 @@ def train_tree_rl_step_m2(
                     )
                 _cuda_sync_yield(device, wddm_yield_ms)
 
-                mu = mu_all[:, ctx:].float().reshape(Bu, Kg, H_f, ep["nmv"])
-                lstd = lstd_all[:, ctx:].float().reshape(Bu, Kg, H_f, ep["nmv"])
+                mu = mu_all[:, ctx:].float().reshape(Bu, Kg, eval_len, ep["nmv"])
+                lstd = lstd_all[:, ctx:].float().reshape(Bu, Kg, eval_len, ep["nmv"])
 
                 l_ppo = torch.zeros((), device=device)
                 p_lo = max(1, g0)
                 p_hi = min(n_ppo_br, g1)
                 if ppo_coef > 0.0 and p_hi > p_lo:
                     sl = slice(p_lo - g0, p_hi - g0)
-                    a_raw_s = r["a_raw"][u0:u1, p_lo:p_hi].to(device=device, dtype=torch.float32)
-                    adv_s = r["adv"][u0:u1, p_lo:p_hi].to(device=device, dtype=torch.float32)
+                    a_raw_s = r["a_raw"][u0:u1, p_lo:p_hi, :eval_len].to(device=device, dtype=torch.float32)
+                    adv_s = r["adv"][u0:u1, p_lo:p_hi, :eval_len].to(device=device, dtype=torch.float32)
                     new_lp, _ = _mv_mean_log_prob(a_raw_s, mu[:, sl], lstd[:, sl], b_mm[:, sl])
                     if snap_old_lp:
                         old_lp_s = new_lp.detach()
                         r["old_lp_seq"][u0:u1, p_lo:p_hi] = old_lp_s.cpu()
                     else:
-                        old_lp_s = r.get("old_lp_seq", r["old_lp"])[u0:u1, p_lo:p_hi].to(device=device, dtype=torch.float32)
+                        old_lp_s = r.get("old_lp_seq", r["old_lp"][:, :, :eval_len])[u0:u1, p_lo:p_hi].to(device=device, dtype=torch.float32)
                     log_ratio = (new_lp - old_lp_s).clamp(-2.5, 2.5)
                     ratio = log_ratio.exp()
                     ppo_min = torch.minimum(ratio * adv_s, ratio.clamp(1.0 - clip_eps, 1.0 + clip_eps) * adv_s)
@@ -1347,7 +1350,7 @@ def train_tree_rl_step_m2(
                         wi = in_win.nonzero().flatten()
                         gi = best_g[wi] - g0
                         a_det_win = torch.tanh(mu[wi, gi]) * b_mm[wi, gi]
-                        a_tgt_win = r["a_exec"][u0:u1][wi.cpu(), best_g[wi].cpu()].to(device=device, dtype=torch.float32)
+                        a_tgt_win = r["a_exec"][u0:u1][wi.cpu(), best_g[wi].cpu(), :eval_len].to(device=device, dtype=torch.float32)
                         w_win = (awr_w[wi] * gap_w[wi])[:, None, None] * t_cw[None, :, None] * b_mm[wi, gi]
                         l_awr = (F.smooth_l1_loss(a_det_win, a_tgt_win, beta=0.08, reduction="none") * w_win).sum() / awr_denom
 
