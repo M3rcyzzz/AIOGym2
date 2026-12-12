@@ -21,6 +21,7 @@ from aio.dense_apc import symlog
 from aio.dense_v3_train import _shift_step_response
 from aio.nodiff_env import (
     ALLOWED_MECH_DEV,
+    AsyncBatchPrefetcher,
     ReadyBatch,
     assert_zero_leakage,
     sanitize_train_seed,
@@ -954,8 +955,25 @@ def evaluate_classical_pathologies_m2(ctl: Any, device: torch.device) -> dict[st
     return recs
 
 
+def _prefetch_m2_build_task(cfg: dict[str, Any], ticket: int) -> ReadyBatch:
+    return OmniPathologyEnvFactory._build_from_cfg(cfg, ticket)
+
+
+class AsyncPathologyPrefetcher(AsyncBatchPrefetcher):
+    """Multi-process CPU prefetcher dispatching `OmniPathologyEnvFactory._build_from_cfg`."""
+
+    def _refill(self) -> None:
+        if self._pool is None:
+            return
+        cfg = self.factory._export_cfg()
+        while len(self._futs) < self.maxsize:
+            ticket = self.factory._next_ticket()
+            self._futs.append(self._pool.submit(_prefetch_m2_build_task, cfg, ticket))
+
+
 __all__ = [
     "AdaptiveCausalOracleM2",
+    "AsyncPathologyPrefetcher",
     "CLASSICAL_PATHOLOGY_CASES",
     "OMNI_M2_MIXTURE",
     "OmniPathologyEnvFactory",

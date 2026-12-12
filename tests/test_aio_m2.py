@@ -9,6 +9,7 @@ import torch
 import hflash
 from aio.m2_env import (
     AdaptiveCausalOracleM2,
+    AsyncPathologyPrefetcher,
     OmniPathologyEnvFactory,
     evaluate_classical_pathologies_m2,
     extract_fault_targets_m2,
@@ -188,6 +189,13 @@ def test_m2_end_to_end_pathology_oracle_tree_rl_and_classical_eval():
     )
     ready_small = fac.build_one(force_mech=False, force_dims=(4, 2), force_family="long_delay_rhp")
     assert ready_small.batch.ncv == 4 and ready_small.batch.nmv == 2
+
+    pf = AsyncPathologyPrefetcher(fac, workers=1, maxsize=2).start()
+    try:
+        ready_pf = pf.get(timeout=60.0)
+        assert ready_pf.batch.n == 4
+    finally:
+        pf.stop()
 
     ready = fac.build_one(force_mech=False, force_dims=(12, 5), force_family="long_delay_rhp")
     lags = (1, 2, 4, 8, 12)

@@ -58,6 +58,7 @@ from aio.dense_v3_train import (
 from aio.dense_apc import extract_privileged_snapshot, symlog
 from aio.m2_env import (
     AdaptiveCausalOracleM2,
+    AsyncPathologyPrefetcher,
     OmniPathologyEnvFactory,
     evaluate_classical_pathologies_m2,
     extract_fault_targets_m2,
@@ -1621,7 +1622,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         iz_p=args.iz_p,
         base_seed=args.seed + start_iter * 23,
     )
-    prefetch = AsyncBatchPrefetcher(factory, workers=args.prefetch_workers, maxsize=6).start()
+    prefetch = AsyncPathologyPrefetcher(factory, workers=args.prefetch_workers, maxsize=6).start()
     replay: deque[dict[str, Any]] = deque(maxlen=args.replay_cap)
     eval_cache: dict[str, Any] = {}
     metrics_f = (out_dir / "metrics.jsonl").open("a", encoding="utf-8")
