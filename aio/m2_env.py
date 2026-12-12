@@ -404,14 +404,37 @@ def fast_calm_free_response_linear(
         ua_seq = u_tgt[:, None, :] + (st.ua - u_tgt)[:, None, :] * aa[:, None, :].pow(j1[None, :, None])
     else:
         ua_seq = _rfft_1pole(u_seq.transpose(1, 2), aa, st.ua).transpose(1, 2).to(dt)
-    dl = ua_seq - st.xv[:, None, :]
-    fs_eff = (
-        fs_base[:, None, :] * (1.0 + c["c_seat"][:, None, :] * torch.exp(-st.xv.clamp_min(0.0)[:, None, :] / 0.12))
-        if has_cseat
-        else fs_base[:, None, :]
-    )
-    xv_raw = torch.where(dl.abs() > fs_eff, ua_seq - torch.sign(dl) * fd[:, None, :], st.xv[:, None, :]).clamp(0.0, 1.0)
-    xv_seq = torch.where(stick_mv[:, None, :], st.xv[:, None, :], xv_raw)
+    # Exact stiction deadband: fast closed-form when fs==0 or ua already settled; tiny <=32-step pass if stiction + moving stem!
+    has_moving_stiction = bool(((fs_base > 0.0) & (((st.ua - u_tgt).abs() > 1e-6) | (du_need.abs() > 1e-6))).any())
+    if not has_moving_stiction:
+        dl = ua_seq - st.xv[:, None, :]
+        fs_eff = (
+            fs_base[:, None, :] * (1.0 + c["c_seat"][:, None, :] * torch.exp(-st.xv.clamp_min(0.0)[:, None, :] / 0.12))
+            if has_cseat
+            else fs_base[:, None, :]
+        )
+        xv_raw = torch.where(dl.abs() > fs_eff, ua_seq - torch.sign(dl) * fd[:, None, :], st.xv[:, None, :]).clamp(0.0, 1.0)
+        xv_seq = torch.where(stick_mv[:, None, :], st.xv[:, None, :], xv_raw)
+    else:
+        xv_cur = st.xv
+        xv_list: list[torch.Tensor] = []
+        c_seat = c["c_seat"] if has_cseat else None
+        for j in range(P):
+            ua_j = ua_seq[:, j]
+            dl_j = ua_j - xv_cur
+            fs_j = fs_base * (1.0 + c_seat * torch.exp(-xv_cur.clamp_min(0.0) / 0.12)) if c_seat is not None else fs_base
+            xv_n = torch.where(dl_j.abs() > fs_j, ua_j - torch.sign(dl_j) * fd, xv_cur).clamp(0.0, 1.0)
+            xv_cur = torch.where(stick_mv, xv_cur, xv_n)
+            xv_list.append(xv_cur)
+            # Once ua has converged to within 1e-7 of final value, xv never changes again -> broadcast tail!
+            if j >= 8 and j < P - 1 and (j % 8 == 7):
+                if float((ua_seq[:, j + 1 :] - ua_j[:, None, :]).abs().amax().item()) < 1e-7:
+                    xv_list.append(xv_cur[:, None, :].expand(B, P - 1 - j, nmv))
+                    break
+        if len(xv_list) == P:
+            xv_seq = torch.stack(xv_list, dim=1)
+        else:
+            xv_seq = torch.cat((torch.stack(xv_list[:-1], dim=1), xv_list[-1]), dim=1)
     q_raw = valve_flow(xv_seq, P0["gam"][:, None, :], mvf[:, None, :])
     ue_seq = (
         valve_authority(q_raw, c["q_anchor"][:, None, :], P0["mv_gain"][:, None, :]) * mvf[:, None, :]
