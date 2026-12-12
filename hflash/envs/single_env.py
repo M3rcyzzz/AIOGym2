@@ -81,6 +81,12 @@ _PRIOR_ALIASES: dict[str, tuple[Optional[str], Optional[str], Optional[str]]] = 
     "Turndown-12x5-v1": ("turndown", None, "12x5"),
     "PeriodicDist-12x5-v1": ("periodic_disturbance", None, "12x5"),
     "MultiFaultStress-12x5-v1": ("multi_fault_stress", None, "12x5"),
+    "StepLoadShock-12x5-v1": ("step_load_shock", None, "12x5"),
+    "IllConditionedRGA-12x5-v1": ("ill_conditioned_rga", None, "12x5"),
+    "SplitRangeCascade-12x5-v1": ("split_range_cascade", None, "12x5"),
+    "AsyncLabFouling-12x5-v1": ("async_lab_fouling", None, "12x5"),
+    "SafetyTripUnstable-12x5-v1": ("safety_trip_unstable", None, "12x5"),
+    "Universal-12x5-v3": (None, "universal_v3", "12x5"),
 }
 
 _LOWER_ALIASES: dict[str, str] = {k.lower(): v for k, v in ENV_ALIASES.items()}
