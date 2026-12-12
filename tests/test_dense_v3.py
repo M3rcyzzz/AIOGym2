@@ -1210,6 +1210,144 @@ def test_v41_plant_gate_safe_hold_and_sign_reverse_rl(tmp_path):
     assert float(pol.plant_gate[-1].weight.abs().max().item()) > 0.0
 
 
+def test_v5_residual_pair_mem_innovation_diff_and_hybrid_safe_hold(tmp_path):
+    torch.manual_seed(127)
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    lags = (1, 2, 4, 8)
+    net = DenseAPCNetV3(d=64, n_layers=4, n_heads=4, d_pair=16, window=24, lags=lags, pair_lags=lags).to(dev)
+    with torch.no_grad():
+        net.mu_coarse[-1].weight.normal_(0.0, 0.08)
+        net.pair_mem_mid.out_proj[-1].weight.normal_(0.0, 0.12)
+        net.pair_mem_mid.out_proj[-1].bias.normal_(0.0, 0.05)
+        net.pair_mem_mid.q_dif.weight.normal_(0.0, 0.15)
+        net.pair_mem_mid.k_dif.weight.normal_(0.0, 0.15)
+    net.eval()
+    assert _contains_forbidden_ref(DenseAPCControllerV3(net, device=dev, amp=False)) is None
+
+    # 1. Exact forward_seq == forward_step parity with non-zero pair_mem_mid + clone_expand_policy_state parity
+    B, T, ncv, nmv = 2, 20, 8, 4
+    cv_f = torch.randn(B, T, ncv, 20, device=dev)
+    mv_f = torch.randn(B, T, nmv, 8, device=dev)
+    pair = (torch.rand(B, T, ncv, nmv, device=dev) > 0.65).float()
+    cm = torch.ones(B, T, ncv, device=dev)
+    mm = torch.ones(B, T, nmv, device=dev)
+    cm[:, :, -1] = 0.0
+    mm[:, :, -1] = 0.0
+    with torch.no_grad():
+        mu_seq, _, _, _, zp_seq, _, _, _ = net.forward_seq(cv_f, mv_f, pair, cm, mm)
+        st, mus, zps = None, [], []
+        for t in range(T):
+            mu_t, _, _, _, zp_t, st = net.forward_step(cv_f[:, t], mv_f[:, t], pair[:, t], cm[:, t], mm[:, t], st)
+            mus.append(mu_t)
+            zps.append(zp_t)
+            if t == 9:
+                st_cl = clone_expand_policy_state(
+                    st, torch.tensor([1, 0], dtype=torch.long), 2, B_orig=B, N=ncv + nmv, dst_device=dev
+                )
+                assert st_cl is not None and st_cl.pair_mid is not None
+                assert st_cl.pair_mid.prev_cv.shape == (4, ncv, 64)
+                assert float((st_cl.pair_mid.prev_cv[0] - st.pair_mid.prev_cv[1]).abs().max().item()) == 0.0
+                assert float((st_cl.pair_mid.ema[2] - st.pair_mid.ema[0]).abs().max().item()) == 0.0
+        assert float((mu_seq - torch.stack(mus, dim=1)).abs().max().item()) < 1e-4
+        assert float((zp_seq - torch.stack(zps, dim=1)).abs().max().item()) < 1e-4
+
+    # 2. Zero-init warm-start identity from v4.1 checkpoint (missing pair_mem_mid)
+    base = DenseAPCNetV3(d=64, n_layers=4, n_heads=4, d_pair=16, window=24, lags=lags, pair_lags=lags).to(dev)
+    with torch.no_grad():
+        base.mu_coarse[-1].weight.normal_(0.0, 0.08)
+    base.eval()
+    sd_v41 = {k: v.clone() for k, v in base.state_dict().items() if "pair_mem_mid" not in k}
+    ckpt_p = tmp_path / "v41_compat.pt"
+    torch.save({"arch": "dense_apc_v3", "policy_cfg": base.config(), "policy": sd_v41, "meta": {}}, ckpt_p)
+    loaded, _ = load_dense_v3_policy(str(ckpt_p), device=dev)
+    with torch.no_grad():
+        assert float((base.forward_seq(cv_f, mv_f, pair, cm, mm)[0] - loaded.forward_seq(cv_f, mv_f, pair, cm, mm)[0]).abs().max().item()) < 1e-5
+
+    # 3. Verify Hybrid K=8 tree with calm_sync_every=16, move_suppression=1.0, Safe-Hold (g=5), and pair_mem_mid grads
+    fac = NoDiffEnvFactory(
+        mixture="stage13_h5",
+        size_weights=[(12, 5, 1.0)],
+        batch_by_size={(12, 5): 4},
+        mech_prob=0.0,
+        unpaired_prob=0.25,
+        teacher_mode=None,
+        precompute_baselines=False,
+        base_seed=20_000_137,
+    )
+    ready = fac.build_one(force_mech=False)
+    pol = DenseAPCNetV3(d=64, n_layers=4, n_heads=4, d_pair=16, window=48, lags=lags, pair_lags=lags).to(dev)
+    with torch.no_grad():
+        pol.mu_coarse[-1].weight.normal_(0.0, 0.12)
+    pol_ema = copy.deepcopy(pol).to(dev)
+    aux = AuxWorldHeadsV3(d=64, d_pair_in=16, d_pair=32).to(dev)
+    opt = build_muon_adamw(pol, aux, lr=5e-4, routing_lr_mult=8.0)
+
+    ep = collect_base_and_tree(
+        ready,
+        pol,
+        steps=144,
+        device=dev,
+        amp=False,
+        mode="policy",
+        base_noise_scale=0.0,
+        no_oracle_tree=False,
+        crisis_fork=True,
+        replan_every=2,
+        relinearize_every=16,
+        calm_sync_every=16,
+        move_suppression=1.0,
+        do_tree=True,
+        n_forks=2,
+        fork_batch=2,
+        fork_k=8,
+        fork_horizon=24,
+        rng=torch.Generator().manual_seed(59),
+    )
+    rec0, rec1 = ep["tree_records"][0], ep["tree_records"][1]
+    assert rec0["k0"] == 0 and rec1["k0"] > 0
+    assert rec0["K_pol"] == 7 and rec0["n_ppo_br"] == 5
+    # In Hybrid mode (K=8, K_pol=7), Safe-Hold is branch g=5: 0.0 for t>=4 on k0=0, 0.0 for ALL t>=0 on k0>0!
+    assert float(rec0["a_exec"][:, 5, 4:].abs().max().item()) == 0.0
+    assert float(rec1["a_exec"][:, 5, :].abs().max().item()) == 0.0
+
+    st_b = train_base_step(
+        pol,
+        pol_ema,
+        aux,
+        opt,
+        ep,
+        chunk_len=32,
+        micro_batch=2,
+        oracle_coef=0.55,
+        world_coef=0.45,
+        tr_coef=0.16,
+        plan_coef=0.80,
+        blind_dag_start=24,
+        blind_dag_mult=0.5,
+        tail_weight_max=4.0,
+        amp=False,
+        device=dev,
+    )
+    st_r = train_tree_rl_step(
+        pol,
+        pol_ema,
+        opt,
+        ep,
+        ep["tree_records"],
+        micro_units=1,
+        ppo_coef=0.45,
+        awr_coef=0.65,
+        kl_coef=0.22,
+        snap_old_lp=True,
+        max_branch_chunk=2,
+        amp=False,
+        device=dev,
+    )
+    assert torch.isfinite(torch.tensor(st_b["l_world"])) and torch.isfinite(torch.tensor(st_r["l_ppo"]))
+    assert float(pol.pair_mem_mid.out_proj[-1].weight.abs().max().item()) > 0.0
+
+
+
 
 
 
