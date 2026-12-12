@@ -125,9 +125,8 @@ def build_muon_adamw_m2(
         "pair_mem_mid",
         "pipe_mem",
         "planner.att_",
+        "planner.mu_init",
         "planner.delta_mu",
-        "planner.mu_gate",
-        "planner.plant_gate",
     )
     non_muon_prefixes = (
         "cv_enc",
@@ -1552,6 +1551,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
+    torch.set_num_threads(4)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
@@ -1647,7 +1647,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             in_warmup = it <= args.warmup_iters
             u = float(torch.rand(1, generator=rng).item())
             if in_warmup:
-                mode = "oracle_noisy" if u < 0.65 else ("prbs" if u < 0.85 else "policy")
+                mode = "oracle_noisy" if u < 0.50 else ("policy" if u < 0.85 else "prbs")
                 orc_w = float(args.oracle_coef)
             else:
                 mode = "oracle_noisy" if u < 0.10 else ("prbs" if u < 0.16 else "policy")

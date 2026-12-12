@@ -919,7 +919,7 @@ class LatentMPCPlannerM2(nn.Module):
         self.att_heads = 4 if (self.d_pair % 4 == 0) else 1
 
         self.mu_init = nn.Sequential(nn.Linear(d, d // 2), nn.SiLU(), nn.Linear(d // 2, 1))
-        nn.init.zeros_(self.mu_init[-1].weight)
+        nn.init.normal_(self.mu_init[-1].weight, std=0.02)
         nn.init.zeros_(self.mu_init[-1].bias)
 
         self.mv_norm1 = nn.ModuleList([RMSNorm(d) for _ in range(self.n_iters)])
@@ -1017,7 +1017,8 @@ class LatentMPCPlannerM2(nn.Module):
             mus.append(mu)
 
         p_logit = self.plant_gate(self._plant_pool(h_cv, cv_mask))  # (..., 1)
-        damp = 2.0 * torch.sigmoid(self.mu_gate(h_mv)[..., 0] + p_logit)
+        # Floor safety brake at 0.25x (allows 4x braking on RHP/boiler while preventing zero-gradient collapse!)
+        damp = 0.25 + 1.75 * torch.sigmoid(self.mu_gate(h_mv)[..., 0] + p_logit)
         mu_final = damp * (mu + 0.15 * torch.tanh(self.mu_fine(h_mv)[..., 0])) * mv_mask
         log_std = self.log_std_head(h_mv)[..., 0].clamp(LOG_STD_MIN, LOG_STD_MAX) * mv_mask + (-2.1) * (1.0 - mv_mask)
         return mu_final, log_std, h_cv, h_mv, mus
