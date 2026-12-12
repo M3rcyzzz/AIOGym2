@@ -1981,6 +1981,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             best_main = resume_best(meta_r, "best_main", best_main_id)
         if not args.reset_best:
             best_dev = resume_best(meta_r, "best_dev", best_dev_id)
+            if best_dev > 150.0:
+                print(f"[{args.name}] Resetting unclipped legacy best_dev={best_dev:+.2f} -> -1e9", flush=True)
+                best_dev = -1e9
         total_env_steps = 0 if args.reset_iter else int(meta_r.get("env_steps", 0))
         print(
             f"[{args.name}] Resumed {args.resume} iter={start_iter} best_main={best_main:+.2f} "

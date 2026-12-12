@@ -43,7 +43,7 @@ from aio.m3_net import AIOM3Controller, load_aio_m3_policy
 from aio.nodiff_env import DEV_VAL_SEED_RANGE, EVAL_SEED_RANGES, TRAIN_SEED_MAX, TRAIN_SEED_MIN
 from hflash.bench.audit import _contains_forbidden_ref
 from hflash.bench.runner import PublicRunner
-from hflash.bench.scale import per_unit_recovery
+from hflash.bench.scale import compute_tau_floor, per_unit_recovery
 from hflash.control.baselines import Hold, StaticMPC
 from hflash.plants.prior import Menu
 from hflash.protocol.obs import Obs, PublicSpec, make_spec
@@ -703,7 +703,10 @@ def run_extreme_mimo_audit(
         h_l = res_h.unit_losses.detach().cpu().numpy()
         m_l = res_m.unit_losses.detach().cpu().numpy()
         c_l = res_c.unit_losses.detach().cpu().numpy()
-        _, rec_vs_mpc, _ = per_unit_recovery(c_l, h_l, np.minimum(m_l, h_l), tau_floor=1e-3)
+        m_anc = np.minimum(m_l, h_l)
+        tau_f = max(0.5, compute_tau_floor(h_l, m_anc))
+        _, rec_vs_mpc, _ = per_unit_recovery(c_l, h_l, m_anc, tau_floor=tau_f)
+        rec_vs_mpc = np.clip(rec_vs_mpc, -100.0, 150.0)
         tracks[name] = {
             "batch_seed": s_i,
             "units": n_eff,

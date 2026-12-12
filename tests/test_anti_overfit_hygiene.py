@@ -92,7 +92,9 @@ def test_dev_validation_isolation_and_smoke():
         verbose=False,
     )
     assert "dev-mimo-12x5" in res and "dev-mech-harsh" in res
-    assert abs(dev_main) < 1e3
+    assert -100.0 <= dev_main <= 120.0
+    for tr_stats in res.values():
+        assert -100.0 <= tr_stats["score"] <= 120.0
 
 
 def test_blind_release_audit_seed_guard_and_harness_smoke():
