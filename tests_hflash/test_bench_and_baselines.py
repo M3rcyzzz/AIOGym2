@@ -1291,3 +1291,82 @@ def test_build_mech_stratified_and_oracle_dominance_audit():
         baseline_losses={"static_mpc": refs["static_mpc_losses"]},
     )
     assert g_ok.passed, g_ok.detail
+
+
+def test_control_pr2_cufft_ss_and_bugfixes():
+    from hflash.control.oracle import calm_free_response_linear
+    from hflash.core.step import step_pure
+    from hflash.plants.mech_builder import build_mech
+
+    # 1. calm_free_response_linear parity against exact step_pure loop in float64 & float32
+    for dt_t, tol in ((torch.float64, 1e-11), (torch.float32, 1e-5)):
+        b_lin = make_mimo_linear_batch(n=4, nseg=2, sp_step1=0.14, seg1_k=5, seed=202621, dtype=dt_t)
+        st = reset(b_lin, calm=True)
+        for kk in range(10):
+            a = torch.full((4, 2), 0.25 if kk < 5 else -0.15, dtype=dt_t)
+            st, _ = step_pure(b_lin, st, a, kk, calm=True, unpermute=False)
+        fz = b_lin.freeze_at(10)
+        y_fft = calm_free_response_linear(fz, st, 10, 40)
+        assert y_fft is not None
+        st_ref = st.clone()
+        ys_ref = []
+        z0 = torch.zeros(4, 2, dtype=dt_t)
+        for j in range(40):
+            st_ref, _ = step_pure(fz, st_ref, z0, 10 + j, guard_mode="fixed", calm=True, unpermute=False)
+            ys_ref.append(st_ref.yt)
+        y_ref = torch.stack(ys_ref, dim=1)
+        assert (y_fft - y_ref).abs().max().item() < tol
+
+    # 2. Vector slew_scale & inter-knot slew feasibility in DMCSolver.solve(full_plan=True)
+    b_s = make_mimo_linear_batch(n=3, nseg=2, sp_step1=0.25, seg1_k=2, seed=202622, dtype=torch.float64)
+    sr = step_responses(b_s, seg=0, k=0, horizon=30, apply_public_perm=False)
+    solver = DMCSolver(sr.S_pub, horizon=30, integ=sr.integ, zone_weight_ratio=sr.zone_weight_ratio_pub)
+    slew_vec = torch.tensor([[1.0, 0.25], [0.5, 1.0], [0.2, 0.4]], dtype=torch.float64)
+    y_free = torch.full((3, 30, 4), -4.0, dtype=torch.float64)
+    X_plan = solver.solve(
+        y_free,
+        y_target=torch.zeros(3, 4, dtype=torch.float64),
+        cv_is_tracked=b_s.c["trk"],
+        cv_is_zone=b_s.c["zon"],
+        cv_priority=torch.ones(3, 4, dtype=torch.float64),
+        cv_mask=b_s.c["rowm"],
+        z_lo=torch.full((3, 4), -10.0, dtype=torch.float64),
+        z_hi=torch.full((3, 4), 10.0, dtype=torch.float64),
+        u_lo_rel=torch.full((3, 2), -20.0, dtype=torch.float64),
+        u_hi_rel=torch.full((3, 2), 20.0, dtype=torch.float64),
+        mv_mask=b_s.c["mvm"],
+        slew_scale=slew_vec,
+        full_plan=True,
+    )
+    assert (X_plan[:, 0].abs() <= slew_vec + 1e-6).all()
+    for mi in range(1, solver.M):
+        gap = float(solver.MT[mi] - solver.MT[mi - 1])
+        assert ((X_plan[:, mi] - X_plan[:, mi - 1]).abs() <= gap * slew_vec + 1e-6).all()
+
+    # 3. ExactLinearNow linearized state-space mech free response matches calm rollout closely
+    bm = build_mech(2, seed=202623, plants=("qtank",), dims=(12, 5, 2, 2), device="cpu", dtype=torch.float64)
+    ex = ExactLinearNow(horizon=24, fast_mech_free=True, auto_horizon=False)
+    ex.reset(bm)
+    stm = reset(bm, calm=True)
+    for kk in range(4):
+        stm, _ = step_pure(bm, stm, torch.full((2, 5), 0.15, dtype=torch.float64), kk, guard_mode="adaptive", calm=True, unpermute=False)
+    fzm = bm.freeze_at(4)
+    ex._ensure_model(bm, fzm, stm, 4)
+    y_ss = ex._mech_free_response_ss(fzm, stm, 4, 20)
+    y_exact = ex._calm_free_response(fzm, stm, 4, 20)
+    assert torch.isfinite(y_ss).all()
+    assert (y_ss - y_exact).abs().max().item() < 0.05
+
+    # 4. AdaptiveMPC.restart resets only failed episodes cleanly
+    b_a = make_mimo_linear_batch(n=2, nseg=2, sp_step1=0.15, seg1_k=5, seed=202624)
+    ampc = AdaptiveMPC.from_batch(b_a, horizon=20)
+    ampc.reset(b_a.public_spec())
+    sta = reset(b_a, calm=True)
+    for kk in range(5):
+        obs_k = observe(b_a, sta, kk)
+        act_k = ampc.act(obs_k)
+        sta, _ = step(b_a, sta, act_k, kk, calm=True)
+    ampc.restart(torch.tensor([True, False]))
+    assert torch.isnan(ampc._y_free[0]).all() and torch.isfinite(ampc._y_free[1]).all()
+    act_after = ampc.act(observe(b_a, sta, 5))
+    assert torch.isfinite(act_after).all()

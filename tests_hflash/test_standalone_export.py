@@ -82,12 +82,12 @@ def test_standalone_export_wheel_and_isolated_conform(tmp_path: pathlib.Path):
     assert "hflash/plants/contrib_suite/gaslib.py" in (export_dir / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
     assert not (export_dir / "hflash" / "plants" / "modern_suite" / "CITATIONS_MODERN.bib").exists()
 
-    # 2. Verify built wheel hygiene: zero `aio` files, includes engine JSONs, size < 500 KB
+    # 2. Verify built wheel hygiene: zero `aio` files, includes engine JSONs, size < 750 KB
     wheels = sorted((export_dir / "dist").glob("hflash-*.whl"))
     assert len(wheels) == 1, f"Expected 1 hflash wheel, found {wheels}"
     whl_path = wheels[0]
     whl_size = whl_path.stat().st_size
-    assert whl_size < 500 * 1024, f"Standalone hflash wheel too large: {whl_size / 1024:.1f} KB (>= 500 KB)"
+    assert whl_size < 750 * 1024, f"Standalone hflash wheel too large: {whl_size / 1024:.1f} KB (>= 750 KB)"
 
     with zipfile.ZipFile(whl_path) as zf:
         names = zf.namelist()

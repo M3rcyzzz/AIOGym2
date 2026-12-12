@@ -12,6 +12,7 @@ from typing import Literal, Optional
 import torch
 
 from hflash.control.dmc import DMCSolver, StepResponseModel, step_responses
+from hflash.control.oracle import _active_actuator_faults, calm_free_response_linear
 from hflash.core.rng import rand_stateless
 from hflash.core.step import step_pure
 from hflash.core.types import BIG, ProcessBatch, SimState
@@ -50,6 +51,7 @@ class TeacherSidecar:
             self.label_lags = (min(1, self.horizon),)
         self.relinearize_mech_every = max(1, int(relinearize_mech_every))
         self._seg_cache: dict[int, tuple[StepResponseModel, DMCSolver]] = {}
+        self._dyn_cache: Optional[tuple[int, torch.Tensor, StepResponseModel, DMCSolver]] = None
         self._eff_k = self._build_eff_k(batch, mode, late_range)
 
     @staticmethod
@@ -118,6 +120,9 @@ class TeacherSidecar:
         H = int(horizon or self.horizon)
         b = self.batch
         fz = b.freeze_at(k)
+        fast_y = calm_free_response_linear(fz, state, k, H)
+        if fast_y is not None:
+            return fast_y
         st = state.clone()
         zero_a = torch.zeros(b.n, b.nmv, dtype=b.dtype, device=b.device)
         ys = []
@@ -143,35 +148,37 @@ class TeacherSidecar:
 
         if self.mode == "fixed":
             sr, solver = self._get_segment_model(0)
-        elif self.mode == "now":
-            sr = step_responses(b, seg=seg_now, k=k, horizon=self.horizon, state=state, apply_public_perm=False)
-            solver = DMCSolver(
-                sr.S_pub,
-                horizon=self.horizon,
-                move_suppression=self.move_suppression,
-                integ=sr.integ,
-                zone_weight_ratio=sr.zone_weight_ratio_pub,
-            )
         else:
-            tseg = self.teacher_seg(k)
-            sr = step_responses(b, seg=tseg, k=k, horizon=self.horizon, state=state, apply_public_perm=False)
-            solver = DMCSolver(
-                sr.S_pub,
-                horizon=self.horizon,
-                move_suppression=self.move_suppression,
-                integ=sr.integ,
-                zone_weight_ratio=sr.zone_weight_ratio_pub,
-            )
+            use_seg = seg_now if self.mode == "now" else self.teacher_seg(k)
+            need_rebuild = True
+            if self._dyn_cache is not None:
+                last_k, last_seg, sr_c, solver_c = self._dyn_cache
+                same_seg = bool((use_seg == last_seg).all())
+                if same_seg and (k - last_k) >= 0 and (k - last_k) < self.relinearize_mech_every:
+                    sr, solver = sr_c, solver_c
+                    need_rebuild = False
+            if need_rebuild:
+                sr = step_responses(b, seg=use_seg, k=k, horizon=self.horizon, state=state, apply_public_perm=False)
+                solver = DMCSolver(
+                    sr.S_pub,
+                    horizon=self.horizon,
+                    move_suppression=self.move_suppression,
+                    integ=sr.integ,
+                    zone_weight_ratio=sr.zone_weight_ratio_pub,
+                )
+                self._dyn_cache = (int(k), use_seg.clone(), sr, solver)
 
         y_free_raw = self.free_response(state, k, horizon=self.horizon)  # (B, H, ncv)
         scale = t_task["scale"].clamp_min(1e-12)
-        tgt = state.target
+        tgt = torch.where(c["rst"] > 0, t_task["rtgt"], state.target)
         y_free_rel = (y_free_raw - tgt[:, None, :]) / scale[:, None, :]
         z_lo_rel = (t_task["lo"] - tgt) / scale
         z_hi_rel = (t_task["hi"] - tgt) / scale
         slew = c["slew"].clamp_min(1e-12)
         u_lo_rel = (t_task["ulo"] - state.u) / slew
         u_hi_rel = (t_task["uhi"] - state.u) / slew
+        stick_mv, slew_mult = _active_actuator_faults(b.freeze_at(k))
+        mvm_eff = c["mvm"] * (~stick_mv).to(b.dtype)
 
         mv_out = solver.solve(
             y_free_rel,
@@ -184,8 +191,8 @@ class TeacherSidecar:
             z_hi=z_hi_rel,
             u_lo_rel=u_lo_rel,
             u_hi_rel=u_hi_rel,
-            mv_mask=c["mvm"],
-            slew_scale=1.0,
+            mv_mask=mvm_eff,
+            slew_scale=slew_mult,
             full_plan=full_plan,
         )
         if public_order and b.mv_perm is not None:

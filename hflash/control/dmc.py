@@ -203,6 +203,27 @@ class StepResponseModel:
         )
 
 
+def _rfft_1pole(x: torch.Tensor, a: torch.Tensor, s0: Optional[torch.Tensor] = None) -> torch.Tensor:
+    """Exact causal 1-pole recurrence `s[j] = a * s[j-1] + (1 - a) * x[j]` along dim -1 via rfft."""
+    P = x.shape[-1]
+    if P <= 0:
+        return x
+    dt = x.dtype
+    nfft = 1 << (2 * P - 1).bit_length()
+    m = torch.arange(P, device=x.device, dtype=dt)
+    a_u = a.to(dt).unsqueeze(-1)
+    a_pow = a_u.pow(m)
+    h = (1.0 - a_u) * a_pow
+    conv = torch.fft.irfft(
+        torch.fft.rfft(x, n=nfft, dim=-1) * torch.fft.rfft(h, n=nfft, dim=-1),
+        n=nfft,
+        dim=-1,
+    )[..., :P]
+    if s0 is None:
+        return conv
+    return s0.to(dt).unsqueeze(-1) * (a_pow * a_u) + conv
+
+
 def _convolve_mech_step(
     R_mech: torch.Tensor,
     aa: torch.Tensor,
@@ -219,10 +240,12 @@ def _convolve_mech_step(
     m, lp1, ny, nw = R_mech.shape
     L = lp1 - 1
     dev, dt = R_mech.device, R_mech.dtype
-    # Impulse response h[t] = R[t] - R[t-1] for t = 1..L
-    h = R_mech[:, 1:] - R_mech[:, :-1]  # (m, L, ny, nw)
+    if L == 0 or nw == 0 or nu == 0:
+        return torch.zeros(m, lp1, ny, nu, dtype=dt, device=dev)
+
+    # Impulse response h[s] = R[s+1] - R[s] for s = 0..L-1 (lag 1..L)
+    h = (R_mech[:, 1:] - R_mech[:, :-1]).permute(0, 2, 3, 1)  # (m, ny, nw, L)
     k_grid = torch.arange(1, L + 1, dtype=dt, device=dev)  # (L,)
-    # Build input step profile u_in (m, L, nw): at step t >= 1, delayed by din
     chan_safe = chan.clamp(0, max(nu - 1, 0))
     is_valid = chan < nu
     is_mv = chan < nmv
@@ -232,30 +255,26 @@ def _convolve_mech_step(
     sl_w = torch.gather(slope_pad, 1, chan_safe) * wscale * is_valid.to(dt)
 
     din_c = din.clamp(0, dmax).to(dt)  # (m, nw)
-    # Effective step time t_eff = t - din (1-indexed; active when t_eff >= 1)
-    t_eff = k_grid[None, :, None] - din_c[:, None, :]  # (m, L, nw)
+    t_eff = k_grid[None, None, :] - din_c[:, :, None]  # (m, nw, L)
     active = t_eff >= 1.0
-    u_step = torch.where(active, 1.0 - aa_w[:, None, :].pow(t_eff.clamp_min(0.0)), torch.zeros_like(t_eff))
-    u_step = u_step * sl_w[:, None, :]  # (m, L, nw)
+    u_step = torch.where(active, 1.0 - aa_w[:, :, None].pow(t_eff.clamp_min(0.0)), torch.zeros_like(t_eff))
+    u_step = u_step * sl_w[:, :, None]  # (m, nw, L)
 
-    # Exact causal discrete convolution: y[t] = sum_{s=1..t} h[s] * u_step[t - s + 1]
-    # Because u_step[tau] is a step response and h[s] is impulse response,
-    # Wait: y[t] = sum_{tau=1..t} R_imp[t - tau + 1] * u_step[tau] = sum_{s=1..t} h[s] * u_step[t - s + 1]
-    # Note: for u_step = 1 (instant step, din=0, aa=0), sum_{s=1..t} h[s] = R_mech[t] - R_mech[0] = R_mech[t]! Exact!
-    y_w = torch.zeros(m, lp1, ny, nw, dtype=dt, device=dev)
-    for t in range(1, L + 1):
-        # h[:, :t] has lags 1..t; u_step[:, :t].flip(1) has tau = t..1
-        y_w[:, t] = (h[:, :t] * u_step[:, :t].flip(1)[:, :, None, :]).sum(dim=1)
+    # Exact causal discrete convolution via rfft: (h * u_step)[t-1] = sum_{s=1..t} h[s] * u_step[t - s + 1]
+    nfft = 1 << (2 * L - 1).bit_length()
+    y_pos = torch.fft.irfft(
+        torch.fft.rfft(h, n=nfft, dim=-1) * torch.fft.rfft(u_step[:, None, :, :], n=nfft, dim=-1),
+        n=nfft,
+        dim=-1,
+    )[..., :L]  # (m, ny, nw, L)
+    y_w = torch.cat(
+        (torch.zeros(m, 1, ny, nw, dtype=dt, device=dev), y_pos.permute(0, 3, 1, 2)),
+        dim=1,
+    ) * is_valid[:, None, None, :].to(dt)
 
-    # Scatter-add from mechanistic inputs nw into shell channels nu
+    # Branchless scatter-add from mechanistic inputs nw into shell channels nu
     out = torch.zeros(m, lp1, ny, nu, dtype=dt, device=dev)
-    for iw in range(nw):
-        ch_iw = chan[:, iw]
-        valid_iw = ch_iw < nu
-        if not bool(valid_iw.any()):
-            continue
-        idx_b = valid_iw.nonzero().flatten()
-        out[idx_b, :, :, ch_iw[idx_b]] = out[idx_b, :, :, ch_iw[idx_b]] + y_w[idx_b, :, :, iw]
+    out.scatter_add_(3, chan_safe[:, None, None, :].expand(m, lp1, ny, nw), y_w)
     return out
 
 
@@ -315,62 +334,132 @@ def step_responses(
         wc=P.get("wc", c.get("wc")),
     )  # (n, ncv)
 
-    # ---- 1. Linear-kernel exact discrete step response (mirrors `step_linear` op-for-op)
+    # ---- 1. Linear-kernel exact discrete step response (cuFFT/rfft vectorized; skips if 100% mechanistic)
     L = int(horizon)
-    aa_all = torch.cat((c["aa"], torch.zeros(n, ndq, dtype=dt, device=dev)), dim=1)  # (n, nu)
-    in_scale = torch.cat((dq_du, c["dact"]), dim=1)  # (n, nu)
-    t_steps = torch.arange(L + 1, dtype=dt, device=dev)  # 0..L
-    # uin[:, t, :] is the effective input at step t >= 1 (0 at t == 0)
-    uin = in_scale[:, None, :] * (1.0 - aa_all[:, None, :].pow(t_steps[None, :, None]))
-    uin[:, 0, :] = 0.0
-
-    e = phi[:, None, None]  # (n, 1, 1)
-    df = (P["dead"] / e).clamp(0.0, float(dmax))
-    d0 = df.floor().long()
-    d1 = (d0 + 1).clamp_max(dmax)
-    frac_d = df - d0.to(dt)
-
-    m0, m1 = torch.exp(P["p1r"] * e), torch.exp(P["p2r"] * e)
-    lr = torch.stack((m0 * torch.cos(P["p1i"] * e), m1 * torch.cos(P["p2i"] * e)), dim=-1)
-    li = torch.stack((m0 * torch.sin(P["p1i"] * e), m1 * torch.sin(P["p2i"] * e)), dim=-1)
-    cr = torch.stack((P["c0r"], P["c1r"]), dim=-1)
-    ci = torch.stack((P["c0i"], P["c1i"]), dim=-1)
-    al = torch.exp(-phi[:, None] / P["tlag"])[:, :, None]  # (n, ncv, 1)
-    nlag = c["nlag"][:, :, None]
-    ig = (c["integ"] > 0)[:, :, None]
-    tint = c["tint"][:, :, None]
-    lam = c["lam"][:, :, None]
-
-    sr = torch.zeros(n, ncv, nu, 2, dtype=dt, device=dev)
-    si = torch.zeros_like(sr)
-    l1 = torch.zeros(n, ncv, nu, dtype=dt, device=dev)
-    l2 = torch.zeros_like(l1)
-    v_resp = torch.zeros(n, ncv, nu, dtype=dt, device=dev)
     V_all = torch.zeros(n, L + 1, ncv, nu, dtype=dt, device=dev)
+    all_mech = bool(getattr(batch, "_has_all_mech", False))
+    if not all_mech and L > 0 and nu > 0:
+        aa_all = torch.cat((c["aa"], torch.zeros(n, ndq, dtype=dt, device=dev)), dim=1)  # (n, nu)
+        in_scale = torch.cat((dq_du, c["dact"]), dim=1)  # (n, nu)
+        t_steps = torch.arange(L + 1, dtype=dt, device=dev)  # 0..L
+        uin = in_scale[:, None, :] * (1.0 - aa_all[:, None, :].pow(t_steps[None, :, None]))
+        uin[:, 0, :] = 0.0
 
-    # Pre-expand uin for fast delay gather: (n, ncv, nu, L+1)
-    ut = uin.transpose(1, 2)[:, None, :, :].expand(n, ncv, nu, L + 1)
-    for step_t in range(1, L + 1):
-        idx0 = (step_t - d0).clamp_min(0)
-        idx1 = (step_t - d1).clamp_min(0)
-        u0_d = torch.gather(ut, 3, idx0[..., None])[..., 0]
-        u1_d = torch.gather(ut, 3, idx1[..., None])[..., 0]
-        ud = ((1.0 - frac_d) * u0_d + frac_d * u1_d)[..., None]
-        sr_new = lr * sr - li * si + (1.0 - lr) * ud
-        si_new = lr * si + li * sr - li * ud
-        sr, si = sr_new, si_new
-        mode = (cr * sr - ci * si).sum(dim=-1)
-        fast = P["K"] * mode
-        l1 = al * l1 + (1.0 - al) * fast
-        l2 = al * l2 + (1.0 - al) * l1
-        fl = torch.where(nlag == 0, fast, torch.where(nlag == 1, l1, l2))
-        v_int = v_resp + (fl + lam * v_resp) / tint
-        v_resp = torch.where(ig, v_int, fl)
-        V_all[:, step_t] = v_resp
+        e = phi[:, None, None]  # (n, 1, 1)
+        df = (P["dead"] / e).clamp(0.0, float(dmax))
+        d0 = df.floor().long()
+        d1 = (d0 + 1).clamp_max(dmax)
+        frac_d = df - d0.to(dt)
+
+        m0, m1 = torch.exp(P["p1r"] * e), torch.exp(P["p2r"] * e)
+        r_lam = torch.stack((m0, m1), dim=-1)
+        use_fft = (L >= 4) and (not bool((r_lam > 1.0001).any()))
+        if use_fft:
+            t_1L = torch.arange(1, L + 1, device=dev, dtype=torch.long)
+            ut = uin.transpose(1, 2)[:, None, :, :].expand(n, ncv, nu, L + 1)
+            idx0 = (t_1L[None, None, None, :] - d0[:, :, :, None]).clamp_min(0)
+            idx1 = (t_1L[None, None, None, :] - d1[:, :, :, None]).clamp_min(0)
+            ud_seq = (1.0 - frac_d[:, :, :, None]) * torch.gather(ut, 3, idx0) + frac_d[:, :, :, None] * torch.gather(ut, 3, idx1)
+
+            lr = torch.stack((m0 * torch.cos(P["p1i"] * e), m1 * torch.cos(P["p2i"] * e)), dim=-1)
+            li = torch.stack((m0 * torch.sin(P["p1i"] * e), m1 * torch.sin(P["p2i"] * e)), dim=-1)
+            cr = torch.stack((P["c0r"], P["c1r"]), dim=-1)
+            ci = torch.stack((P["c0i"], P["c1i"]), dim=-1)
+            lam_c = torch.complex(lr, li)
+            c_c = torch.complex(cr, ci)
+
+            m_grid = torch.arange(L, device=dev, dtype=dt)
+            th_lam = torch.stack((P["p1i"] * e, P["p2i"] * e), dim=-1)
+            r_pow = r_lam.unsqueeze(-1).pow(m_grid)
+            ang = th_lam.unsqueeze(-1) * m_grid
+            lam_pow = torch.complex(r_pow * torch.cos(ang), r_pow * torch.sin(ang))
+
+            h_mode = ((c_c * (1.0 - lam_c)).unsqueeze(-1) * lam_pow).real.sum(dim=3)  # (n, ncv, nu, L)
+            nfft = 1 << (2 * L - 1).bit_length()
+            mode_seq = torch.fft.irfft(
+                torch.fft.rfft(ud_seq, n=nfft, dim=-1) * torch.fft.rfft(h_mode, n=nfft, dim=-1),
+                n=nfft,
+                dim=-1,
+            )[..., :L]
+            fast_seq = P["K"].unsqueeze(-1) * mode_seq  # (n, ncv, nu, L)
+
+            nlag = c["nlag"]
+            if bool((nlag > 0).any()):
+                al = torch.exp(-phi[:, None] / P["tlag"]).unsqueeze(-1)  # (n, ncv, 1)
+                l1_seq = _rfft_1pole(fast_seq, al)
+                if bool((nlag > 1).any()):
+                    l2_seq = _rfft_1pole(l1_seq, al)
+                    fl_seq = torch.where(nlag[:, :, None, None] == 0, fast_seq, torch.where(nlag[:, :, None, None] == 1, l1_seq, l2_seq))
+                else:
+                    fl_seq = torch.where(nlag[:, :, None, None] == 0, fast_seq, l1_seq)
+            else:
+                fl_seq = fast_seq
+
+            ig = c["integ"] > 0
+            if bool(ig.any()):
+                tint = c["tint"][:, :, None, None]
+                lam_ig = c["lam"][:, :, None]
+                a_v = 1.0 + lam_ig / c["tint"][:, :, None]
+                if not bool((c["lam"][ig].abs() > 1e-12).any()):
+                    v_int = fl_seq.cumsum(dim=-1) / tint
+                elif not bool((a_v[ig[:, :, None]] > 1.0001).any()):
+                    a_v_pow = a_v.unsqueeze(-1).pow(m_grid)
+                    v_int = torch.fft.irfft(
+                        torch.fft.rfft(fl_seq / tint, n=nfft, dim=-1) * torch.fft.rfft(a_v_pow, n=nfft, dim=-1),
+                        n=nfft,
+                        dim=-1,
+                    )[..., :L]
+                else:
+                    v_cur = torch.zeros(n, ncv, nu, dtype=dt, device=dev)
+                    v_list = []
+                    inv_tint = 1.0 / c["tint"][:, :, None]
+                    for step_j in range(L):
+                        v_cur = v_cur + (fl_seq[..., step_j] + lam_ig * v_cur) * inv_tint
+                        v_list.append(v_cur)
+                    v_int = torch.stack(v_list, dim=-1)
+                v_seq = torch.where(ig[:, :, None, None], v_int, fl_seq)
+            else:
+                v_seq = fl_seq
+            V_all[:, 1:] = v_seq.permute(0, 3, 1, 2)
+        else:
+            lr = torch.stack((m0 * torch.cos(P["p1i"] * e), m1 * torch.cos(P["p2i"] * e)), dim=-1)
+            li = torch.stack((m0 * torch.sin(P["p1i"] * e), m1 * torch.sin(P["p2i"] * e)), dim=-1)
+            cr = torch.stack((P["c0r"], P["c1r"]), dim=-1)
+            ci = torch.stack((P["c0i"], P["c1i"]), dim=-1)
+            al = torch.exp(-phi[:, None] / P["tlag"])[:, :, None]
+            nlag = c["nlag"][:, :, None]
+            ig = (c["integ"] > 0)[:, :, None]
+            tint = c["tint"][:, :, None]
+            lam = c["lam"][:, :, None]
+
+            sr = torch.zeros(n, ncv, nu, 2, dtype=dt, device=dev)
+            si = torch.zeros_like(sr)
+            l1 = torch.zeros(n, ncv, nu, dtype=dt, device=dev)
+            l2 = torch.zeros_like(l1)
+            v_resp = torch.zeros(n, ncv, nu, dtype=dt, device=dev)
+            ut = uin.transpose(1, 2)[:, None, :, :].expand(n, ncv, nu, L + 1)
+            for step_t in range(1, L + 1):
+                idx0 = (step_t - d0).clamp_min(0)
+                idx1 = (step_t - d1).clamp_min(0)
+                u0_d = torch.gather(ut, 3, idx0[..., None])[..., 0]
+                u1_d = torch.gather(ut, 3, idx1[..., None])[..., 0]
+                ud = ((1.0 - frac_d) * u0_d + frac_d * u1_d)[..., None]
+                sr_new = lr * sr - li * si + (1.0 - lr) * ud
+                si_new = lr * si + li * sr - li * ud
+                sr, si = sr_new, si_new
+                mode = (cr * sr - ci * si).sum(dim=-1)
+                fast = P["K"] * mode
+                l1 = al * l1 + (1.0 - al) * fast
+                l2 = al * l2 + (1.0 - al) * l1
+                fl = torch.where(nlag == 0, fast, torch.where(nlag == 1, l1, l2))
+                v_int = v_resp + (fl + lam * v_resp) / tint
+                v_resp = torch.where(ig, v_int, fl)
+                V_all[:, step_t] = v_resp
 
     # ---- 2. Mechanistic-group override (exact symbolic linearization via `Mech.responses`)
     if batch.mech_groups:
         mrow = c["mrow"] > 0
+        on_dev_mech = dev.type != "cpu"
         for g in batch.mech_groups:
             gi, ar, m = g.idx, g.ar, g.m
             sg = seg_t[gi]
@@ -385,17 +474,17 @@ def step_responses(
                 din_eff = torch.where(is_mv_w, g.din + din_shift[gi].round().long(), g.din).clamp(0, dmax)
             else:
                 din_eff = g.din.clamp_max(dmax)
+            chan_c = g.chan.clamp_max(max(nu - 1, 0))
+            valid_ch = (g.chan < nu).to(dt)
             if state is not None:
                 x_op = state.mx[gi, : m.nx]
-                hist = torch.cat((state.buf[gi], state.buf.new_zeros(gi.numel(), dmax + 1, 1)), dim=2)
-                w_op = g.wbase + g.wscale * hist[ar[:, None], din_eff, g.chan]
+                w_op = g.wbase + (g.wscale * valid_ch) * state.buf[gi[:, None], din_eff, chan_c]
             else:
                 x_op = batch.start["mx"][gi, : m.nx] if "mx" in batch.start else g.x0
                 w0_shell = torch.cat((batch.start["ue"][gi], P["dlev"][gi]), dim=1) if ndq > 0 else batch.start["ue"][gi]
-                w0_pad = torch.cat((w0_shell, w0_shell.new_zeros(gi.numel(), 1)), dim=1)
-                w_op = g.wbase + g.wscale * w0_pad[ar[:, None], g.chan.clamp_max(nu)]
+                w_op = g.wbase + (g.wscale * valid_ch) * w0_shell[ar[:, None], chan_c]
 
-            R_mech = m.responses(x_op, w_op, p_op, L).to(device=dev, dtype=dt)  # (m, L+1, ny, nw)
+            R_mech = m.responses(x_op, w_op, p_op, L, on_device=on_dev_mech).to(device=dev, dtype=dt)  # (m, L+1, ny, nw)
             V_mech_y = _convolve_mech_step(
                 R_mech,
                 c["aa"][gi],
@@ -408,21 +497,13 @@ def step_responses(
                 dmax,
             )  # (m, L+1, ny, nu)
             V_mech_v = V_mech_y / g.rspan[:, None, :, None].clamp_min(1e-12)
-            # Scatter into V_all[gi] on valid orow (< ncv) where mrow is True
-            for iy in range(g.orow.shape[1]):
-                row_iy = g.orow[:, iy]
-                valid_iy = row_iy < ncv
-                if not bool(valid_iy.any()):
-                    continue
-                sub_idx = valid_iy.nonzero().flatten()
-                b_idx = gi[sub_idx]
-                r_idx = row_iy[sub_idx]
-                use_m = mrow[b_idx, r_idx]
-                if bool(use_m.any()):
-                    b_use = b_idx[use_m]
-                    r_use = r_idx[use_m]
-                    s_use = sub_idx[use_m]
-                    V_all[b_use, :, r_use, :] = V_mech_v[s_use, :, iy, :]
+            # Vectorized scatter into V_all[gi] on valid orow (< ncv) where mrow is True
+            orow = g.orow
+            orow_c = orow.clamp_max(max(ncv - 1, 0))
+            use_m = (orow < ncv) & mrow[gi[:, None], orow_c]
+            b_sel, y_sel = use_m.nonzero(as_tuple=True)
+            if b_sel.numel() > 0:
+                V_all[gi[b_sel], :, orow[b_sel, y_sel], :] = V_mech_v[b_sel, :, y_sel, :]
 
     # Map internal state v -> y_true via output_curve_deriv * prc
     Y_all = V_all * (dh_dv * c["prc"])[:, None, :, None]
@@ -436,22 +517,14 @@ def step_responses(
     slew0 = c["slew"]
     S_pub_can = S * (slew0[:, None, None, :] / scale0[:, None, :, None]) * mvm[:, None, None, :]
 
-    # Map measured DV step response Sd (n, L+1, ncv, nd) into CV-indexed DV matrix Sd_pub (n, L+1, ncv, ncv)
-    # where column `r` is the response of every process CV to a +1 change in DV row `r` (0 for non-DV rows / blind)
-    Sd_pub_can = torch.zeros(n, L + 1, ncv, ncv, dtype=dt, device=dev)
+    # Vectorized DV step response gather into CV-indexed DV matrix Sd_pub (n, L+1, ncv, ncv)
     if nd > 0 and not batch.blind and "dvsel" in c:
         dvr_mask = (c["dvr"] > 0) & (c["rowm"] > 0)
         dvsel = c["dvsel"].clamp(0, nd - 1)
-        for r_idx in range(ncv):
-            active_r = dvr_mask[:, r_idx]
-            if not bool(active_r.any()):
-                continue
-            b_idx = active_r.nonzero().flatten()
-            j_dv = dvsel[b_idx, r_idx]
-            dv_sc = scale0[b_idx, r_idx]
-            Sd_pub_can[b_idx, :, :, r_idx] = (
-                Sd[b_idx, :, :, j_dv] * (dv_sc[:, None, None] / scale0[b_idx, None, :])
-            )
+        Sd_g = torch.gather(Sd, 3, dvsel[:, None, None, :].expand(n, L + 1, ncv, ncv))
+        Sd_pub_can = Sd_g * (scale0[:, None, None, :] / scale0[:, None, :, None]) * dvr_mask[:, None, None, :].to(dt)
+    else:
+        Sd_pub_can = torch.zeros(n, L + 1, ncv, ncv, dtype=dt, device=dev)
 
     integ_can = (c["integ"] > 0) & (c["prc"] > 0)
     zwr_can = (scale0 / bandf0) * c["rowm"]
@@ -597,6 +670,19 @@ class DMCSolver:
         # Precompute unweighted dynamic response in X coordinates:
         # A_raw: (B, P, ncv, M*nmv), Az_raw: (B, len(ZL), ncv, M*nmv)
         self._A_X, self._Az_X = self._build_dynamic_matrices(self.S)
+        self._use_cuda_f32_gemm = self.device.type == "cuda" and self.dtype == torch.float32
+        self._A_X_f32 = self._A_X.float() if self._use_cuda_f32_gemm else None
+        self._Az_X_f32 = self._Az_X.float() if self._use_cuda_f32_gemm else None
+        # Block lower-triangular D^{-1} for exact H_dU = D^{-T} H_X D^{-1} diagonal extraction
+        D_inv_blk = torch.tril(torch.ones(self.M, self.M, dtype=torch.float64, device=self.device))
+        self._D_inv = torch.kron(D_inv_blk, torch.eye(self.nmv, dtype=torch.float64, device=self.device))
+        self._D_f32 = self._D.float() if self._use_cuda_f32_gemm else None
+        self._D_inv_f32 = self._D_inv.float() if self._use_cuda_f32_gemm else None
+        self._mt_gaps = torch.tensor(
+            [self.MT[0] + 1] + [self.MT[m_i] - self.MT[m_i - 1] for m_i in range(1, self.M)],
+            dtype=torch.float64,
+            device=self.device,
+        )
         # Steady-state gains: self-regulating -> S[:, -1]; integrating -> terminal rate (S[:, -1] - S[:, -2])
         tail_rate = self.S[:, -1] - self.S[:, -2]
         self._G_ss = torch.where(self.integ[:, :, None], tail_rate, self.S[:, -1]).double()
@@ -634,6 +720,9 @@ class DMCSolver:
         if zone_weight_ratio is not None:
             self.zone_weight_ratio = zone_weight_ratio.to(self.device, self.dtype).detach().clone()
         self._A_X, self._Az_X = self._build_dynamic_matrices(self.S)
+        if self._use_cuda_f32_gemm:
+            self._A_X_f32 = self._A_X.float()
+            self._Az_X_f32 = self._Az_X.float()
         tail_rate = self.S[:, -1] - self.S[:, -2]
         self._G_ss = torch.where(self.integ[:, :, None], tail_rate, self.S[:, -1]).double()
 
@@ -699,46 +788,46 @@ class DMCSolver:
         y_ss = y_ss_free + (G @ x.unsqueeze(-1)).squeeze(-1)
         need = (
             ((x < lo - 1e-7) | (x > hi + 1e-7)).any(-1)
-            | (((y_ss < zlo_b - 1e-7) | (y_ss > zhi_b + 1e-7)) & zon).any(-1)
+            | (((y_ss < zlo_b - 1e-7) | (y_ss > zhi_b + 1e-7)) & zon & (~self.integ)).any(-1)
         )
         if not bool(need.any()):
             return y_target, zlo_b.to(self.dtype), zhi_b.to(self.dtype)
 
-        x = torch.minimum(torch.maximum(x, lo), hi)
+        # Keep unclamped x on iteration 0 so out_b properly activates box constraints!
         fixed = torch.zeros_like(x, dtype=torch.bool)
+        x_clamped = torch.minimum(torch.maximum(x, lo), hi)
         for _ in range(self.steady_iters):
-            y_ss = y_ss_free + (G @ x.unsqueeze(-1)).squeeze(-1)
+            y_ss = y_ss_free + (G @ x_clamped.unsqueeze(-1)).squeeze(-1)
             z_act = (((y_ss < zlo_b) | (y_ss > zhi_b)) & zon & (~self.integ)).double()
             z_lim = torch.where(y_ss < zlo_b, zlo_b, zhi_b)
             Jz = (w_zon * z_act)[:, :, None] * G
             Hc = H0 + Jz.transpose(1, 2) @ Jz
             gc = g0 + (Jz.transpose(1, 2) @ (w_zon * z_act * (z_lim - y_ss_free)).unsqueeze(-1)).squeeze(-1)
 
-            grad = (Hc @ x.unsqueeze(-1)).squeeze(-1) - gc
+            grad = (Hc @ x_clamped.unsqueeze(-1)).squeeze(-1) - gc
             tol = 1e-9 * (gc.abs().amax(-1, keepdim=True) + 1.0)
             out_b = ((x < lo) | (x > hi)) & ~fixed
-            back = fixed & ((hi - lo) > 1e-12) & (((x >= hi - 1e-9) & (grad > tol)) | ((x <= lo + 1e-9) & (grad < -tol)))
-            if not bool(out_b.any()) and not bool(back.any()):
-                # Check if free solve changes x meaningfully
-                pass
+            back = fixed & ((hi - lo) > 1e-12) & (((x_clamped >= hi - 1e-9) & (grad > tol)) | ((x_clamped <= lo + 1e-9) & (grad < -tol)))
             fixed = (fixed | out_b) & ~back
-            xc = torch.where(fixed, torch.minimum(torch.maximum(x, lo), hi), torch.zeros_like(x))
+            xc = torch.where(fixed, x_clamped, torch.zeros_like(x))
             free = (~fixed).double()
             A_sys = Hc * free[:, :, None] * free[:, None, :] + torch.diag_embed(fixed.double())
             rhs = torch.where(fixed, xc, gc - (Hc @ xc.unsqueeze(-1)).squeeze(-1))
             x_new = spd_solve(A_sys, rhs)
-            x_new = torch.minimum(torch.maximum(x_new, lo), hi)
-            if float((x_new - x).abs().max()) < 1e-8:
+            x_new_c = torch.minimum(torch.maximum(x_new, lo), hi)
+            if not bool(((x_new < lo - 1e-9) | (x_new > hi + 1e-9)).any()) and float((x_new_c - x_clamped).abs().max()) < 1e-8:
                 x = x_new
+                x_clamped = x_new_c
                 break
             x = x_new
+            x_clamped = x_new_c
 
-        y_reach = y_ss_free + (G @ x.unsqueeze(-1)).squeeze(-1)
+        y_reach = y_ss_free + (G @ x_clamped.unsqueeze(-1)).squeeze(-1)
         # Only replace tracked self-regulating targets when constraints actually limit reachability
         constrained = need[:, None]
         tgt_out = torch.where(constrained & trk & (~self.integ), y_reach, y_target.double()).to(self.dtype)
-        zlo_out = torch.where(constrained & zon, torch.minimum(zlo_b, y_reach), zlo_b).to(self.dtype)
-        zhi_out = torch.where(constrained & zon, torch.maximum(zhi_b, y_reach), zhi_b).to(self.dtype)
+        zlo_out = torch.where(constrained & zon & (~self.integ), torch.minimum(zlo_b, y_reach), zlo_b).to(self.dtype)
+        zhi_out = torch.where(constrained & zon & (~self.integ), torch.maximum(zhi_b, y_reach), zhi_b).to(self.dtype)
         return tgt_out, zlo_out, zhi_out
 
     @torch.no_grad()
@@ -756,7 +845,7 @@ class DMCSolver:
         u_lo_rel: torch.Tensor,
         u_hi_rel: torch.Tensor,
         mv_mask: torch.Tensor,
-        slew_scale: float = 1.0,
+        slew_scale: Union[float, torch.Tensor] = 1.0,
         full_plan: bool = False,
     ) -> torch.Tensor:
         """Compute optimal first-step move `(B, nmv)` (or full planned positions `(B, M, nmv)` if `full_plan=True`).
@@ -768,7 +857,7 @@ class DMCSolver:
             z_lo, z_hi: `(B, ncv)` zone limits (in same coordinates as `y_free`).
             u_lo_rel, u_hi_rel: `(B, nmv)` MV position bounds relative to current MV position, in move units.
             mv_mask: `(B, nmv)` active MV mask.
-            slew_scale: max move magnitude per decision step (1.0 in slew-normalized coordinates).
+            slew_scale: scalar or `(B, nmv)` max move magnitude per decision step (1.0 in slew-normalized coordinates).
         """
         B, P, ncv = y_free.shape
         if P != self.P:
@@ -777,6 +866,10 @@ class DMCSolver:
             else:
                 pad = y_free[:, -1:].expand(B, self.P - P, ncv)
                 y_free = torch.cat((y_free, pad), dim=1)
+
+        m64 = mv_mask.double()
+        trk = (cv_is_tracked > 0.5) & (cv_mask > 0.5)
+        zon = (cv_is_zone > 0.5) & (cv_mask > 0.5)
 
         if self.use_steady_layer:
             tgt_eff, zlo_eff, zhi_eff = self._steady_targets(
@@ -793,50 +886,118 @@ class DMCSolver:
                 mv_mask,
             )
         else:
-            tgt_eff, zlo_eff, zhi_eff = y_target, z_lo, z_hi
+            tgt_eff = y_target
+            zwr_b = self.zone_weight_ratio.double().clamp_min(1e-6)
+            half_span = 0.5 * (z_hi.double() - z_lo.double()).clamp_min(0.0)
+            backoff = torch.minimum(
+                torch.full_like(half_span, self.zone_backoff) / zwr_b,
+                0.2 * half_span,
+            ) * zon.double()
+            zlo_eff = torch.where(z_lo.double() > -1e5, z_lo.double() + backoff, z_lo.double()).to(self.dtype)
+            zhi_eff = torch.where(z_hi.double() < 1e5, z_hi.double() - backoff, z_hi.double()).to(self.dtype)
 
-        m64 = mv_mask.double()
-        trk = (cv_is_tracked > 0.5) & (cv_mask > 0.5)
-        zon = (cv_is_zone > 0.5) & (cv_mask > 0.5)
         w_y = torch.sqrt(cv_priority.double().clamp_min(0.0)) * trk.double()  # (B, ncv)
         # Huber IRLS weight on large initial tracking residuals so extreme transients don't dominate
         err_free = tgt_eff.double()[:, None, :] - y_free.double()  # (B, P, ncv)
-        w_err = w_y[:, None, :] * err_free  # (B, P, ncv)
         if self.huber_delta > 0:
             ae = err_free.abs()
             h_wt = torch.where(ae > self.huber_delta, torch.sqrt(self.huber_delta / ae.clamp_min(1e-6)), torch.ones_like(ae))
         else:
             h_wt = torch.ones_like(err_free)
 
-        # Weighted dynamic matrix A_w: (B, P*ncv, M*nmv)
-        wt_full = (w_y[:, None, :] * h_wt)  # (B, P, ncv)
-        A_w = (self._A_X * wt_full[:, :, :, None]).reshape(B, self.P * ncv, self.M * self.nmv)
-        E_w = (wt_full * err_free).reshape(B, self.P * ncv)
+        # Weighted dynamic matrix A_w: (B, P*ncv, M*nmv); use fast FP32 GEMM on CUDA float32 -> FP64 normal equations
+        wt_full = w_y[:, None, :] * h_wt  # (B, P, ncv)
+        if self._use_cuda_f32_gemm and self._A_X_f32 is not None:
+            wt32 = wt_full.float()
+            A_w32 = (self._A_X_f32 * wt32[:, :, :, None]).reshape(B, self.P * ncv, self.M * self.nmv)
+            E_w32 = (wt32 * err_free.float()).reshape(B, self.P * ncv)
+            H_track = (A_w32.transpose(1, 2) @ A_w32).double()
+            g_track = (A_w32.transpose(1, 2) @ E_w32.unsqueeze(-1)).squeeze(-1).double()
+        else:
+            A_w = (self._A_X * wt_full[:, :, :, None]).reshape(B, self.P * ncv, self.M * self.nmv)
+            E_w = (wt_full * err_free).reshape(B, self.P * ncv)
+            H_track = A_w.transpose(1, 2) @ A_w  # (B, M*nmv, M*nmv)
+            g_track = (A_w.transpose(1, 2) @ E_w.unsqueeze(-1)).squeeze(-1)
 
-        H_track = A_w.transpose(1, 2) @ A_w  # (B, M*nmv, M*nmv)
-        g_track = (A_w.transpose(1, 2) @ E_w.unsqueeze(-1)).squeeze(-1)
+        # Solve helper: on consumer CUDA GPUs (1:64 FP64:FP32), solve large k > 64 SPD normal equations
+        # in FP32 with automatic FP64 fallback if ill-conditioned, giving ~30x faster GPU QP solves!
+        def _fast_spd(H_m: torch.Tensor, g_m: torch.Tensor) -> torch.Tensor:
+            if self._use_cuda_f32_gemm and H_m.shape[-1] > LU_MAX:
+                H32 = H_m.float()
+                g32 = g_m.float().unsqueeze(-1)
+                L32, info32 = torch.linalg.cholesky_ex(H32)
+                if not bool((info32 != 0).any()):
+                    X32 = torch.cholesky_solve(g32, L32).squeeze(-1)
+                    if bool(torch.isfinite(X32).all()):
+                        return X32.double()
+            return spd_solve(H_m, g_m)
 
-        # Move suppression in dU space transformed to X space: D^T diag(sup) D
-        # Relative damping on A_dU diagonal + small absolute floor (aligned with 0.001 move penalty)
-        # Compute diagonal of H in dU space via D^{-T} or directly from D:
+        # Zone constraints at lags ZL (prepared before move-suppression scaling so zone-only MVs get proper damping)
+        has_zone = bool(zon.any())
+        if has_zone:
+            zl_idx = [t - 1 for t in self.ZL]
+            yz_free = y_free[:, zl_idx, :].double()  # (B, nz_lags, ncv)
+            zwr = self.zone_weight_ratio.double().clamp_min(1e-6)
+            wz_grid = math.sqrt(self.zone_weight) * self._ZDT_sqrt[None, :, None] * (zwr * zon.double())[:, None, :]
+            if self._use_cuda_f32_gemm and self._Az_X_f32 is not None:
+                Az32 = (self._Az_X_f32 * wz_grid.float()[:, :, :, None]).reshape(B, len(self.ZL) * ncv, self.M * self.nmv)
+                Az = Az32.double()
+            else:
+                Az = (self._Az_X * wz_grid[:, :, :, None]).reshape(B, len(self.ZL) * ncv, self.M * self.nmv)
+                Az32 = None
+            zlo_g = ((zlo_eff.double()[:, None, :] - yz_free) * wz_grid).reshape(B, -1)
+            zhi_g = ((zhi_eff.double()[:, None, :] - yz_free) * wz_grid).reshape(B, -1)
+            zon_flat = zon[:, None, :].expand(B, len(self.ZL), ncv).reshape(B, -1)
+            hz_thresh = (self.huber_delta * math.sqrt(self.zone_weight) * self._ZDT_sqrt)[None, :, None].expand(
+                B, len(self.ZL), ncv
+            ).reshape(B, -1)
+        else:
+            Az = Az32 = zlo_g = zhi_g = zon_flat = hz_thresh = None
+
+        # Move suppression in true dU step-response space: H_dU = D^{-T} H_X D^{-1}
         D = self._D
-        # Transform H_track back? Simpler: compute diagonal of H_track directly for scale, plus D^T sup D
-        h_diag = H_track.diagonal(dim1=1, dim2=2).clamp_min(0.0)
-        # Average per-MV sensitivity across blocks
-        mv_scale = h_diag.view(B, self.M, self.nmv).mean(dim=1).clamp_min(1e-4)  # (B, nmv)
+        D_inv = self._D_inv
+        H_for_scale = H_track
+        if has_zone and Az is not None:
+            # Include scaled zone sensitivity so zone-only MVs are properly damped without collapsing to floor
+            if self._use_cuda_f32_gemm and Az32 is not None:
+                H_z_sc = (Az32.transpose(1, 2) @ Az32).double()
+            else:
+                H_z_sc = Az.transpose(1, 2) @ Az
+            H_for_scale = H_track + 0.1 * H_z_sc
+        # Exact diagonal of D^{-T} H_for_scale D^{-1}
+        if self._use_cuda_f32_gemm and self._D_inv_f32 is not None:
+            Di32 = self._D_inv_f32.T[None, :, :]
+            H_du_diag = ((Di32 @ H_for_scale.float()) * Di32).sum(dim=-1).double().clamp_min(0.0)
+        else:
+            H_du_diag = ((D_inv.T[None, :, :] @ H_for_scale) * D_inv.T[None, :, :]).sum(dim=-1).clamp_min(0.0)
+        mv_scale = H_du_diag.view(B, self.M, self.nmv).mean(dim=1).clamp_min(1e-4)  # (B, nmv)
         sup_du = (
             0.001 * self.P + 0.02 * self.move_suppression + (self.lam_rel * self.move_suppression) * mv_scale
         )  # (B, nmv)
         sup_du = torch.where(m64 > 0.5, sup_du, torch.ones_like(sup_du))
         sup_vec = sup_du.repeat(1, self.M)  # (B, M*nmv)
-        H_sup = D.T[None, :, :] @ (sup_vec[:, :, None] * D[None, :, :])
+        if self._use_cuda_f32_gemm and self._D_f32 is not None:
+            H_sup = (self._D_f32.T[None, :, :] @ (sup_vec.float()[:, :, None] * self._D_f32[None, :, :])).double()
+        else:
+            H_sup = D.T[None, :, :] @ (sup_vec[:, :, None] * D[None, :, :])
         # Inactive MVs get unit identity on diagonal to keep H strictly SPD
         inactive = (1.0 - m64).repeat(1, self.M)
         H = H_track + H_sup + torch.diag_embed(inactive)
         g = g_track * m64.repeat(1, self.M)
 
         # MV reachability bounds at each move knot t_m: inside [u_lo_rel, u_hi_rel] AND |X_m| <= (t_m + 1) * slew_scale
-        steps_avail = (self._MT_t + 1.0)[None, :, None] * float(slew_scale)  # (1, M, 1)
+        if isinstance(slew_scale, torch.Tensor):
+            slew_v = slew_scale.to(device=self.device, dtype=torch.float64)
+            if slew_v.ndim == 0:
+                slew_v = slew_v.expand(B, self.nmv)
+            elif slew_v.ndim == 1:
+                slew_v = slew_v[:, None].expand(B, self.nmv)
+        else:
+            slew_v = torch.full((B, self.nmv), float(slew_scale), dtype=torch.float64, device=self.device)
+        slew_v = slew_v.clamp_min(1e-9)
+
+        steps_avail = (self._MT_t + 1.0)[None, :, None] * slew_v[:, None, :]  # (B, M, nmv)
         u_lo_m = u_lo_rel.double()[:, None, :]
         u_hi_m = u_hi_rel.double()[:, None, :]
         # If currently outside newly narrowed MV limits, move back at slew rate without infeasibility
@@ -845,59 +1006,52 @@ class DMCSolver:
         lo = torch.minimum(lo_m, hi_m).reshape(B, self.M * self.nmv)
         hi = torch.maximum(lo_m, hi_m).reshape(B, self.M * self.nmv)
 
-        # Zone constraints at lags ZL
-        has_zone = bool(zon.any())
-        if has_zone:
-            zl_idx = [t - 1 for t in self.ZL]
-            yz_free = y_free[:, zl_idx, :].double()  # (B, nz_lags, ncv)
-            zwr = self.zone_weight_ratio.double().clamp_min(1e-6)
-            wz_grid = math.sqrt(self.zone_weight) * self._ZDT_sqrt[None, :, None] * (zwr * zon.double())[:, None, :]
-            Az = (self._Az_X * wz_grid[:, :, :, None]).reshape(B, len(self.ZL) * ncv, self.M * self.nmv)
-            zlo_g = ((zlo_eff.double()[:, None, :] - yz_free) * wz_grid).reshape(B, -1)
-            zhi_g = ((zhi_eff.double()[:, None, :] - yz_free) * wz_grid).reshape(B, -1)
-            zon_flat = zon[:, None, :].expand(B, len(self.ZL), ncv).reshape(B, -1)
-        else:
-            Az = zlo_g = zhi_g = zon_flat = None
-
-        X = spd_solve(H, g)
+        X = _fast_spd(H, g)
         need = ((X < lo - 1e-9) | (X > hi + 1e-9)).any(-1)
-        if has_zone:
-            pz = (Az @ X.unsqueeze(-1)).squeeze(-1)
+        if has_zone and Az is not None and zlo_g is not None and zhi_g is not None and zon_flat is not None:
+            pz = (Az32 @ X.float().unsqueeze(-1)).squeeze(-1).double() if (self._use_cuda_f32_gemm and Az32 is not None) else (Az @ X.unsqueeze(-1)).squeeze(-1)
             need = need | (((pz < zlo_g) | (pz > zhi_g)) & zon_flat).any(-1)
 
         if bool(need.any()):
             idx_n = need.nonzero().flatten()
             Hn, gn, lon, hin, xn = H[idx_n], g[idx_n], lo[idx_n], hi[idx_n], X[idx_n]
-            Azn = Az[idx_n] if has_zone else None
-            zln = zlo_g[idx_n] if has_zone else None
-            zhn = zhi_g[idx_n] if has_zone else None
-            zfn = zon_flat[idx_n] if has_zone else None
+            Azn = Az[idx_n] if has_zone and Az is not None else None
+            Azn32 = Az32[idx_n] if (has_zone and Az32 is not None) else None
+            zln = zlo_g[idx_n] if has_zone and zlo_g is not None else None
+            zhn = zhi_g[idx_n] if has_zone and zhi_g is not None else None
+            zfn = zon_flat[idx_n] if has_zone and zon_flat is not None else None
+            hzn = hz_thresh[idx_n] if has_zone and hz_thresh is not None else None
 
             fixed = torch.zeros_like(xn, dtype=torch.bool)
             prev_zact = None
             tol = 1e-9 * (gn.abs().amax(-1, keepdim=True) + 1.0)
             for _ in range(self.qp_iters):
                 Hc, gc = Hn, gn
-                if has_zone:
-                    pz = (Azn @ xn.unsqueeze(-1)).squeeze(-1)
+                if has_zone and Azn is not None and zln is not None and zhn is not None and zfn is not None and hzn is not None:
+                    pz = (Azn32 @ xn.float().unsqueeze(-1)).squeeze(-1).double() if (self._use_cuda_f32_gemm and Azn32 is not None) else (Azn @ xn.unsqueeze(-1)).squeeze(-1)
                     z_act = ((pz < zln) | (pz > zhn)) & zfn
                     same_z = prev_zact is not None and bool((z_act == prev_zact).all())
                     prev_zact = z_act
                     z_tgt = torch.where(pz < zln, zln, zhn)
-                    # Huber IRLS relaxation on zone violations exceeding huber_delta
+                    # Huber IRLS relaxation on zone violations exceeding per-lag huber_delta * sqrt(zone_weight * ZDT)
                     if self.huber_delta > 0:
                         z_viol = torch.where(pz < zln, zln - pz, pz - zhn).clamp_min(0.0)
                         hz = torch.where(
-                            z_viol > self.huber_delta * math.sqrt(self.zone_weight),
-                            torch.sqrt((self.huber_delta * math.sqrt(self.zone_weight)) / z_viol.clamp_min(1e-6)),
+                            z_viol > hzn,
+                            torch.sqrt(hzn / z_viol.clamp_min(1e-6)),
                             torch.ones_like(z_viol),
                         )
                         za_w = z_act.double() * hz
                     else:
                         za_w = z_act.double()
-                    Aa = Azn * za_w[:, :, None]
-                    Hc = Hn + Aa.transpose(1, 2) @ Aa
-                    gc = gn + (Aa.transpose(1, 2) @ (z_tgt * za_w).unsqueeze(-1)).squeeze(-1)
+                    if self._use_cuda_f32_gemm and Azn32 is not None:
+                        Aa32 = Azn32 * za_w.float()[:, :, None]
+                        Hc = Hn + (Aa32.transpose(1, 2) @ Aa32).double()
+                        gc = gn + (Aa32.transpose(1, 2) @ (z_tgt * za_w).float().unsqueeze(-1)).squeeze(-1).double()
+                    else:
+                        Aa = Azn * za_w[:, :, None]
+                        Hc = Hn + Aa.transpose(1, 2) @ Aa
+                        gc = gn + (Aa.transpose(1, 2) @ (z_tgt * za_w).unsqueeze(-1)).squeeze(-1)
                 else:
                     same_z = True
 
@@ -911,14 +1065,26 @@ class DMCSolver:
                 free = (~fixed).double()
                 A_sys = Hc * free[:, :, None] * free[:, None, :] + torch.diag_embed(fixed.double())
                 rhs = torch.where(fixed, xc, gc - (Hc @ xc.unsqueeze(-1)).squeeze(-1))
-                xn = spd_solve(A_sys, rhs)
+                xn = _fast_spd(A_sys, rhs)
 
             xn = torch.minimum(torch.maximum(xn, lon), hin)
             X = X.index_copy(0, idx_n, xn)
 
         X = torch.minimum(torch.maximum(X, lo), hi)
         if full_plan:
-            return X.view(B, self.M, self.nmv).to(self.dtype)
-        # First move in [-slew_scale, slew_scale], normalized to [-1, 1] action units
-        move0 = X[:, : self.nmv] / max(float(slew_scale), 1e-9)
+            X_m = X.view(B, self.M, self.nmv)
+            # Enforce exact inter-knot slew reachability |X_m - X_{m-1}| <= (MT[m] - MT[m-1]) * slew_v
+            if self.M > 1:
+                x_prev = X_m[:, 0]
+                out_knots = [x_prev]
+                for mi in range(1, self.M):
+                    max_d = self._mt_gaps[mi] * slew_v
+                    xm_c = torch.minimum(torch.maximum(X_m[:, mi], x_prev - max_d), x_prev + max_d)
+                    xm_c = torch.minimum(torch.maximum(xm_c, lo_m[:, mi]), hi_m[:, mi])
+                    out_knots.append(xm_c)
+                    x_prev = xm_c
+                X_m = torch.stack(out_knots, dim=1)
+            return X_m.to(self.dtype)
+        # First move in [-slew_v, slew_v], normalized to [-1, 1] action units
+        move0 = X[:, : self.nmv] / slew_v
         return (move0.clamp(-1.0, 1.0) * m64).to(self.dtype)

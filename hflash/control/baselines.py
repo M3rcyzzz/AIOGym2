@@ -132,9 +132,9 @@ def _fresh_mask(
     known = cv_known > 0.5
     if prev_age is None:
         return known
-    # Non-analyzer rows have age == 0; analyzer rows increment age each hold tick and drop back on fresh tick
-    is_an = (cv_age > 0.5) | (prev_age > 0.5)
-    an_fresh = cv_age <= prev_age + 1e-6
+    # Non-analyzer rows have age == 0; analyzer rows increment age (even by physical dt < 0.5) and drop back on fresh tick
+    is_an = (cv_age > 1e-9) | (prev_age > 1e-9)
+    an_fresh = cv_age <= prev_age + 1e-9
     return known & (~is_an | an_fresh)
 
 
@@ -215,7 +215,25 @@ class StaticMPC:
             integ=self._integ,
             zone_weight_ratio=self._zwr,
         )
+        self._rebuild_shift_caches()
         self._reset_internal()
+
+    def _rebuild_shift_caches(self) -> None:
+        H = self.horizon
+        dev, dt = self._S_pub.device, self._S_pub.dtype
+        S_last = torch.where(
+            self._integ[:, None, :, None],
+            2.0 * self._S_pub[:, H : H + 1] - self._S_pub[:, H - 1 : H],
+            self._S_pub[:, H : H + 1],
+        )
+        self._S_shift = torch.cat((self._S_pub[:, 1 : H + 1], S_last), dim=1)
+        Sd_last = torch.where(
+            self._integ[:, None, :, None],
+            2.0 * self._Sd_pub[:, H : H + 1] - self._Sd_pub[:, H - 1 : H],
+            self._Sd_pub[:, H : H + 1],
+        )
+        self._Sd_shift = torch.cat((self._Sd_pub[:, 1 : H + 1], Sd_last), dim=1)
+        self._t_grid = torch.arange(H + 1, dtype=dt, device=dev)[None, :, None]
 
     @classmethod
     def from_batch(
@@ -261,6 +279,10 @@ class StaticMPC:
         if self._y_free is not None:
             m = failed_mask.to(self._y_free.device, torch.bool)
             self._y_free = torch.where(m[:, None, None], torch.full_like(self._y_free, float("nan")), self._y_free)
+            if self._prev_age is not None:
+                self._prev_age = torch.where(m[:, None], torch.zeros_like(self._prev_age), self._prev_age)
+            if self._spike_armed is not None:
+                self._spike_armed = torch.where(m[:, None], torch.zeros_like(self._spike_armed), self._spike_armed)
 
     def _shift_and_update_free_response(self, sig: dict[str, torch.Tensor]) -> None:
         y_rel = sig["y_rel"]
@@ -290,6 +312,7 @@ class StaticMPC:
                 integ=self._integ,
                 zone_weight_ratio=self._zwr,
             )
+            self._rebuild_shift_caches()
 
         fresh = _fresh_mask(cv_known, cv_age, self._prev_age)
         self._prev_age = cv_age.clone()
@@ -317,30 +340,19 @@ class StaticMPC:
         # 2. Shift reference frame by setpoint increment d_tgt
         y_free = y_free - d_tgt[:, None, :]
 
-        # 3. Superpose realized MV move from previous decision (lags 1..H+1)
-        # S_shift has length H+1: S[:, 1..H] plus extrapolated lag H+1
-        S_tail_sr = self._S_pub[:, H : H + 1]
-        S_tail_ig = 2.0 * self._S_pub[:, H : H + 1] - self._S_pub[:, H - 1 : H]
-        S_last = torch.where(self._integ[:, None, :, None], S_tail_ig, S_tail_sr)
-        S_shift = torch.cat((self._S_pub[:, 1 : H + 1], S_last), dim=1)  # (B, H+1, ncv, nmv)
-        y_free = y_free + torch.einsum("blij,bj->bli", S_shift, du)
+        # 3. Superpose realized MV move from previous decision (lags 1..H+1) using cached S_shift
+        y_free = y_free + torch.einsum("blij,bj->bli", self._S_shift, du)
 
-        # 4. Superpose public measured DV changes (zero when blind or DV unknown)
+        # 4. Superpose public measured DV changes (zero when blind or DV unknown) using cached Sd_shift
         dv_ok = (cv_is_dv > 0.5) & (cv_known > 0.5) & (cv_mask > 0.5)
         if self.use_dv_ff and bool(dv_ok.any()):
             ddv = torch.where(dv_ok, dv_val - self._prev_dv, torch.zeros_like(dv_val))
-            Sd_last = torch.where(
-                self._integ[:, None, :, None],
-                2.0 * self._Sd_pub[:, H : H + 1] - self._Sd_pub[:, H - 1 : H],
-                self._Sd_pub[:, H : H + 1],
-            )
-            Sd_shift = torch.cat((self._Sd_pub[:, 1 : H + 1], Sd_last), dim=1)
-            y_free = y_free + torch.einsum("blir,br->bli", Sd_shift, ddv)
+            y_free = y_free + torch.einsum("blir,br->bli", self._Sd_shift, ddv)
         self._prev_dv = torch.where(dv_ok, dv_val, self._prev_dv)
 
         # 5. Offset-free disturbance observer with bad-value, analyzer-hold & 1-tick spike gating
         innov = (y_rel - y_free[:, 0]) * cv_mask
-        is_an = cv_age > 0.5
+        is_an = cv_age > 1e-9
         # Single-tick spike rejection on non-analyzer rows: confirm on second tick before trusting huge jump
         if self.spike_gate > 0:
             big_jump = fresh & (~is_an) & (innov.abs() > self.spike_gate)
@@ -351,10 +363,9 @@ class StaticMPC:
             upd = fresh
 
         u_f = upd.to(dt)
-        t_grid = torch.arange(H + 1, dtype=dt, device=dev)[None, :, None]
         # Self-regulating: constant output bias update; Integrating: height (L1) + rate (L2) double-integrator update
         sr_corr = (self.bias_gain * innov * u_f)[:, None, :]
-        ig_corr = (self.integ_l1 * innov * u_f)[:, None, :] + (self.integ_l2 * innov * u_f)[:, None, :] * t_grid
+        ig_corr = (self.integ_l1 * innov * u_f)[:, None, :] + (self.integ_l2 * innov * u_f)[:, None, :] * self._t_grid
         corr = torch.where(self._integ[:, None, :], ig_corr, sr_corr)
         self._y_free = y_free + corr
 
@@ -486,9 +497,10 @@ class StepTestMPC:
             w_i = ok_all[:, :, i].double()  # (B, T)
             # Drop step 0 (before first test move)
             w_i[:, 0] = 0.0
-            # Spike rejection on dy_all[:, :, i]
+            # Spike rejection on dy_all[:, :, i] (masked strictly over valid fresh samples!)
             dy_i = dy_all[:, :, i]
-            med = dy_i.abs().median(dim=1, keepdim=True).values.clamp_min(0.2)
+            valid_dy = torch.where(w_i > 0.5, dy_i.abs(), torch.full_like(dy_i, float("nan")))
+            med = torch.nanmedian(valid_dy, dim=1, keepdim=True).values.nan_to_num(0.2).clamp_min(0.2)
             w_i = w_i * (dy_i.abs() <= 8.0 * med).double()
             Xw = X * w_i[:, :, None]
             G = Xw.transpose(1, 2) @ X + torch.diag_embed(pen_diag[None, :].expand(B, -1))
@@ -640,6 +652,7 @@ class AdaptiveMPC:
         bias_gain: float = 0.65,
         integ_l1: float = 0.55,
         integ_l2: float = 0.08,
+        spike_gate: float = 4.0,
         zone_backoff: float = 0.2,
     ) -> None:
         self._S0 = model.S_pub.detach().clone()
@@ -660,6 +673,7 @@ class AdaptiveMPC:
         self.bias_gain = float(bias_gain)
         self.integ_l1 = float(integ_l1)
         self.integ_l2 = float(integ_l2)
+        self.spike_gate = float(spike_gate)
         self.zone_backoff = float(zone_backoff)
 
         # Build nominal impulse basis h0 (B, H, ncv, nmv): h0[l] = S0[l+1] - S0[l]
@@ -702,9 +716,13 @@ class AdaptiveMPC:
         )
         self._S_cur = self._S0[:, : H + 1].clone()
         self._du_buf = torch.zeros(B, H, nmv, dtype=dt, device=dev)
+        self._ddv_buf = torch.zeros(B, H, ncv, dtype=dt, device=dev)
+        self._hd0 = self._Sd0[:, 1 : H + 1] - self._Sd0[:, :H]
         self._y_free: Optional[torch.Tensor] = None
         self._prev_age: Optional[torch.Tensor] = None
         self._prev_dv: Optional[torch.Tensor] = None
+        self._prev_known: Optional[torch.Tensor] = None
+        self._spike_armed: Optional[torch.Tensor] = None
         self._step_k: int = 0
         self._solver = DMCSolver(
             self._S_cur,
@@ -714,6 +732,37 @@ class AdaptiveMPC:
             integ=self._integ,
             zone_weight_ratio=self._zwr,
         )
+        self._rebuild_shift_caches()
+
+    def _rebuild_shift_caches(self) -> None:
+        H = self.horizon
+        dev, dt = self._S_cur.device, self._S_cur.dtype
+        S_last = torch.where(
+            self._integ[:, None, :, None],
+            2.0 * self._S_cur[:, H : H + 1] - self._S_cur[:, H - 1 : H],
+            self._S_cur[:, H : H + 1],
+        )
+        self._S_shift = torch.cat((self._S_cur[:, 1 : H + 1], S_last), dim=1)
+        Sd_last = torch.where(
+            self._integ[:, None, :, None],
+            2.0 * self._Sd0[:, H : H + 1] - self._Sd0[:, H - 1 : H],
+            self._Sd0[:, H : H + 1],
+        )
+        self._Sd_shift = torch.cat((self._Sd0[:, 1 : H + 1], Sd_last), dim=1)
+        self._t_grid = torch.arange(H + 1, dtype=dt, device=dev)[None, :, None]
+
+    def restart(self, failed_mask: torch.Tensor) -> None:
+        if self._y_free is not None:
+            m = failed_mask.to(self._y_free.device, torch.bool)
+            self._y_free = torch.where(m[:, None, None], torch.full_like(self._y_free, float("nan")), self._y_free)
+            self._du_buf = torch.where(m[:, None, None], torch.zeros_like(self._du_buf), self._du_buf)
+            self._ddv_buf = torch.where(m[:, None, None], torch.zeros_like(self._ddv_buf), self._ddv_buf)
+            if self._prev_age is not None:
+                self._prev_age = torch.where(m[:, None], torch.zeros_like(self._prev_age), self._prev_age)
+            if self._prev_known is not None:
+                self._prev_known = torch.where(m[:, None], torch.zeros_like(self._prev_known), self._prev_known)
+            if self._spike_armed is not None:
+                self._spike_armed = torch.where(m[:, None], torch.zeros_like(self._spike_armed), self._spike_armed)
 
     @property
     def estimated_gains(self) -> torch.Tensor:
@@ -817,24 +866,40 @@ class AdaptiveMPC:
             init_y = torch.where(cv_known > 0.5, y_rel, torch.zeros_like(y_rel))
             self._y_free = init_y[:, None, :].expand(B, H + 1, ncv).clone()
             self._prev_dv = dv_val.clone()
+            self._prev_known = (cv_known > 0.5).clone()
+            self._spike_armed = torch.zeros(B, ncv, dtype=torch.bool, device=dev)
             self._step_k = 0
         else:
-            # Push realized du into shift buffer (index 0 = most recent lag 1)
+            restarted = torch.isnan(self._y_free[:, 0, 0])
+            if bool(restarted.any()):
+                init_y = torch.where(cv_known > 0.5, y_rel, torch.zeros_like(y_rel))
+                self._y_free = torch.where(restarted[:, None, None], init_y[:, None, :].expand(B, H + 1, ncv), self._y_free)
+                self._prev_dv = torch.where(restarted[:, None], dv_val, self._prev_dv)
+
+            # Push realized du and ddv into shift buffers (index 0 = most recent lag 1)
             self._du_buf = torch.cat((du[:, None, :], self._du_buf[:, :-1, :]), dim=1)
 
-            # Remove known DV increment from dy_obs before RLS update
             dv_ok = (cv_is_dv > 0.5) & (cv_known > 0.5) & (cv_mask > 0.5)
             ddv = torch.where(dv_ok, dv_val - self._prev_dv, torch.zeros_like(dv_val))
             self._prev_dv = torch.where(dv_ok, dv_val, self._prev_dv)
-            dy_dv = torch.einsum("bir,br->bi", self._Sd0[:, 1], ddv)
+            self._ddv_buf = torch.cat((ddv[:, None, :], self._ddv_buf[:, :-1, :]), dim=1)
+
+            # Remove full multi-lag known DV response from dy_obs before RLS update
+            dy_dv = torch.einsum("blir,blr->bi", self._hd0, self._ddv_buf)
             dy_obs = (y_rel - y_prev_rel) - dy_dv
 
-            # Online RLS parameter update
-            updated = self._rls_update(dy_obs, fresh, mv_mask, cv_mask)
+            # Online RLS parameter update (skip post-outage multi-step jumps & extreme glitches, allow analyzer ticks!)
+            known_now = cv_known > 0.5
+            rls_valid = fresh & (self._prev_known if self._prev_known is not None else known_now) & (~restarted[:, None])
+            if self.spike_gate > 0:
+                rls_valid = rls_valid & (dy_obs.abs() <= max(self.innov_clip, self.spike_gate * 3.0))
+            updated = self._rls_update(dy_obs, rls_valid, mv_mask, cv_mask)
+            self._prev_known = known_now.clone()
             self._step_k += 1
             if updated and (self._step_k % self.rebuild_every == 0):
-                self._S_cur = (self._S_base * self._theta[:, None, :, :].to(dt))
+                self._S_cur = self._S_base * self._theta[:, None, :, :].to(dt)
                 self._solver.update_model(self._S_cur)
+                self._rebuild_shift_caches()
 
             # Free-response propagation using current adapted step response `self._S_cur`
             tail = torch.where(
@@ -843,29 +908,23 @@ class AdaptiveMPC:
                 self._y_free[:, -1:],
             )
             y_free = torch.cat((self._y_free[:, 1:], tail), dim=1) - d_tgt[:, None, :]
-
-            S_last = torch.where(
-                self._integ[:, None, :, None],
-                2.0 * self._S_cur[:, H : H + 1] - self._S_cur[:, H - 1 : H],
-                self._S_cur[:, H : H + 1],
-            )
-            S_shift = torch.cat((self._S_cur[:, 1 : H + 1], S_last), dim=1)
-            y_free = y_free + torch.einsum("blij,bj->bli", S_shift, du)
+            y_free = y_free + torch.einsum("blij,bj->bli", self._S_shift, du)
 
             if bool(dv_ok.any()):
-                Sd_last = torch.where(
-                    self._integ[:, None, :, None],
-                    2.0 * self._Sd0[:, H : H + 1] - self._Sd0[:, H - 1 : H],
-                    self._Sd0[:, H : H + 1],
-                )
-                Sd_shift = torch.cat((self._Sd0[:, 1 : H + 1], Sd_last), dim=1)
-                y_free = y_free + torch.einsum("blir,br->bli", Sd_shift, ddv)
+                y_free = y_free + torch.einsum("blir,br->bli", self._Sd_shift, ddv)
 
             innov = (y_rel - y_free[:, 0]) * cv_mask
-            u_f = fresh.to(dt)
-            t_grid = torch.arange(H + 1, dtype=dt, device=dev)[None, :, None]
+            is_an = cv_age > 1e-9
+            if self.spike_gate > 0 and self._spike_armed is not None:
+                big_jump = fresh & (~is_an) & (innov.abs() > self.spike_gate)
+                skip_spike = big_jump & (~self._spike_armed)
+                self._spike_armed = torch.where(fresh, big_jump & (~self._spike_armed), self._spike_armed)
+                upd = fresh & (~skip_spike)
+            else:
+                upd = fresh
+            u_f = upd.to(dt)
             sr_corr = (self.bias_gain * innov * u_f)[:, None, :]
-            ig_corr = (self.integ_l1 * innov * u_f)[:, None, :] + (self.integ_l2 * innov * u_f)[:, None, :] * t_grid
+            ig_corr = (self.integ_l1 * innov * u_f)[:, None, :] + (self.integ_l2 * innov * u_f)[:, None, :] * self._t_grid
             self._y_free = y_free + torch.where(self._integ[:, None, :], ig_corr, sr_corr)
 
         out = self._solver.solve(
