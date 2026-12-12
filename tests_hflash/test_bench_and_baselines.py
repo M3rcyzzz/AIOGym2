@@ -1404,6 +1404,7 @@ def test_pr5_bench_integrity_metrics_and_replay_fixes(tmp_path):
     bm.mech_groups[0].P[1, 1:, :] = bm.mech_groups[0].P[1, 0:1, :]
     bm.P[:, 1:, :] = bm.P[:, 0:1, :]
     bm.seg_k[:, 1] = 6
+    bm.k_first.zero_()
     kc_m = changed_k(bm)
     assert int(kc_m[0].item()) == 6 and int(kc_m[1].item()) > 1000
 
