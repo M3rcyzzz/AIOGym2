@@ -1426,6 +1426,7 @@ def evaluate_aiogym_bench_m2(
                 batches_cpu = build_suite_batches(name, n_units=n_units, n_windows=1, device="cpu")
             if cached_batches is not None:
                 cached_batches[name] = batches_cpu
+        t_s0 = time.time()
         run_batches = batches_cpu if (name.startswith("mech-") or sim_device == "cpu") else [b.to(device) for b in batches_cpu]
         ctl = AIOM2Controller(policy, device=device, amp=True)
         res = PublicRunner(unpaired=(name == "unpaired-12x5")).run(run_batches, ctl, steps=eff_steps)
@@ -1437,6 +1438,7 @@ def evaluate_aiogym_bench_m2(
             "loss": round(float(ul.mean()), 2),
             "safe": round(float(res.safe_pct), 1),
         }
+        print(f"    [eval] {name:16s} score={results[name]['score']:+6.1f} med={results[name]['med']:+6.1f} safe={results[name]['safe']:5.1f}% ({time.time()-t_s0:.1f}s)", flush=True)
         del run_batches, ctl
         if device.type == "cuda":
             torch.cuda.empty_cache()
@@ -1837,15 +1839,19 @@ def main(argv: Optional[list[str]] = None) -> int:
             if is_eval_iter:
                 _maybe_sleep_quiet_hours(args.quiet_hours, device=device, margin_sec=max(0.0, float(args.quiet_eval_margin_min)) * 60.0)
                 t_e0 = time.time()
+                is_warmup_only_eval = (args.warmup_iters > 0 and it == args.warmup_iters) and (it % args.eval_every != 0)
                 use_ema_eval = bool(args.eval_ema and it > args.warmup_iters)
                 eval_pol = policy_ema if use_ema_eval else policy
+                # Warmup-end sanity eval runs fast GPU suites + 10-case classical suite (~2m), skipping slow
+                # CPU stiff-ODE mech suites that can stall 30-45m under an untrained bang-bang policy!
+                suites_now = tuple(s for s in eval_suites if not s[0].startswith("mech-")) if is_warmup_only_eval else eval_suites
                 ev, classical = evaluate_aiogym_bench_m2(
-                    eval_pol, Path(args.refs_dir), device, suites=eval_suites, steps=720, cached_batches=eval_cache, sim_device=args.sim_device
+                    eval_pol, Path(args.refs_dir), device, suites=suites_now, steps=720, cached_batches=eval_cache, sim_device=args.sim_device
                 )
                 dt_ev = time.time() - t_e0
                 main_scores = [v["score"] for k, v in ev.items() if k != "unpaired-12x5"]
                 main_mean = float(np.mean(main_scores)) if main_scores else -1e9
-                is_new_best = main_mean > best_main
+                is_new_best = (not is_warmup_only_eval) and (main_mean > best_main)
                 if is_new_best:
                     best_main = main_mean
                 ev_row = {
