@@ -960,6 +960,155 @@ def test_v33_pairformer_axial_2hop_mech_jacobian_and_pair_drop(tmp_path):
     assert float(pol.blocks[0].z_cv_k.weight.abs().max().item()) > 0.0
 
 
+def test_v4_mv_gram_pure_rl_crisis_fork_and_sign_corrupt(tmp_path):
+    torch.manual_seed(89)
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    lags = (1, 2, 4, 8)
+    net = DenseAPCNetV3(d=64, n_layers=2, n_heads=4, d_pair=16, window=24, lags=lags, pair_lags=lags).to(dev)
+    with torch.no_grad():
+        for name, p in net.named_parameters():
+            if any(t in name for t in ("mv_gram", "gram_", "z_gram_bias")):
+                p.normal_(0.0, 0.12)
+    net.eval()
+    assert _contains_forbidden_ref(DenseAPCControllerV3(net, device=dev, amp=False)) is None
+
+    # 1. Exact forward_seq == forward_step & warmup_prefix_state(return_gram=True) parity with active MV-Gram
+    B, T, ncv, nmv = 2, 28, 8, 5
+    cv_f = torch.randn(B, T, ncv, 20, device=dev)
+    mv_f = torch.randn(B, T, nmv, 8, device=dev)
+    pair = (torch.rand(B, T, ncv, nmv, device=dev) > 0.65).float()
+    cm = torch.ones(B, T, ncv, device=dev)
+    mm = torch.ones(B, T, nmv, device=dev)
+    cm[:, :, -1] = 0.0
+    mm[:, :, -1] = 0.0
+    with torch.no_grad():
+        mu_seq, _, _, _, zp_seq, _, _, _ = net.forward_seq(cv_f, mv_f, pair, cm, mm)
+        st = None
+        mus, zps = [], []
+        for t in range(T):
+            mu_t, _, _, _, zp_t, st = net.forward_step(cv_f[:, t], mv_f[:, t], pair[:, t], cm[:, t], mm[:, t], st)
+            mus.append(mu_t)
+            zps.append(zp_t)
+        assert float((mu_seq - torch.stack(mus, dim=1)).abs().max().item()) < 1e-4
+        assert float((zp_seq - torch.stack(zps, dim=1)).abs().max().item()) < 1e-4
+
+        # Verify warmup_prefix_state(return_gram=True) matches exact forward_step gram_ema at T_pref=15
+        T_p = 15
+        gh, ms, ps, gr = net.warmup_prefix_state(
+            cv_f[:, :T_p], mv_f[:, :T_p], pair[:, :T_p], cm[:, :T_p], mm[:, :T_p], chunk_len=7, return_gram=True
+        )
+        st_p = None
+        for t in range(T_p):
+            _, _, _, _, _, st_p = net.forward_step(cv_f[:, t], mv_f[:, t], pair[:, t], cm[:, t], mm[:, t], st_p)
+        assert st_p is not None and st_p.gram_ema is not None
+        assert float((gr - st_p.gram_ema).abs().max().item()) < 1e-5
+        assert float((gh - st_p.gru_h).abs().max().item()) < 1e-5
+
+    # 2. Exact zero-init warm-start compatibility from a v3.3 checkpoint (missing mv_gram / gram_ / z_gram_bias)
+    base_net = DenseAPCNetV3(d=64, n_layers=2, n_heads=4, d_pair=16, window=24, lags=lags, pair_lags=lags).to(dev)
+    with torch.no_grad():
+        base_net.mu_coarse[-1].weight.normal_(0.0, 0.05)
+    base_net.eval()
+    sd_v33 = {
+        k: v.clone()
+        for k, v in base_net.state_dict().items()
+        if not any(t in k for t in ("mv_gram", "gram_", "z_gram_bias"))
+    }
+    ckpt_p = tmp_path / "v33_compat.pt"
+    torch.save({"arch": "dense_apc_v3", "policy_cfg": base_net.config(), "policy": sd_v33, "meta": {}}, ckpt_p)
+    loaded_net, _ = load_dense_v3_policy(str(ckpt_p), device=dev)
+    with torch.no_grad():
+        mu0 = base_net.forward_seq(cv_f, mv_f, pair, cm, mm)[0]
+        mu1 = loaded_net.forward_seq(cv_f, mv_f, pair, cm, mm)[0]
+        assert float((mu0 - mu1).abs().max().item()) < 1e-5
+
+    # 3. End-to-end Stage-2 Pure RL (zero Oracle in base + tree, adaptive crisis_fork, sign_corrupt, mech Jacobian ID)
+    mech_fac = NoDiffEnvFactory(
+        mixture="stage13_h5",
+        size_weights=[(12, 5, 1.0)],
+        batch_by_size={(12, 5): 2},
+        mech_prob=1.0,
+        mech_batch=2,
+        mech_fams_per_batch=1,
+        unpaired_prob=0.0,
+        teacher_mode=None,
+        precompute_baselines=False,
+        base_seed=20_000_105,
+    )
+    m_ready = mech_fac.build_one(force_mech=True)
+    pol = DenseAPCNetV3(d=64, n_layers=2, n_heads=4, d_pair=16, window=48, lags=lags, pair_lags=lags).to(dev)
+    with torch.no_grad():
+        pol.mu_coarse[-1].weight.normal_(std=0.05)
+    pol_ema = copy.deepcopy(pol).to(dev)
+    aux = AuxWorldHeadsV3(d=64, d_pair_in=16, d_pair=32).to(dev)
+    opt = build_muon_adamw(pol, aux, lr=5e-4)
+
+    ep = collect_base_and_tree(
+        m_ready,
+        pol,
+        steps=144,
+        device=dev,
+        amp=False,
+        mode="policy",
+        base_noise_scale=0.0,
+        pair_drop_prob=0.5,
+        sign_corrupt_prob=1.0,
+        no_oracle_tree=True,
+        crisis_fork=True,
+        relinearize_every=24,
+        do_tree=True,
+        n_forks=2,
+        fork_batch=2,
+        fork_k=6,
+        fork_horizon=24,
+        rng=torch.Generator().manual_seed(37),
+    )
+    assert not bool(ep["has_oracle"].any())
+    assert bool(ep["has_keff"].all()) and float(ep["keff"].abs().max().item()) > 0.1
+    assert len(ep["tree_records"]) == 2
+    assert ep["tree_records"][0]["k0"] == 0 and ep["tree_records"][1]["k0"] > 0
+    assert ep["tree_records"][0]["K_pol"] == 6 and ep["tree_records"][0]["n_ppo_br"] == 4
+
+    st_r = train_tree_rl_step(
+        pol,
+        pol_ema,
+        opt,
+        ep,
+        ep["tree_records"],
+        micro_units=1,
+        ppo_coef=0.50,
+        awr_coef=0.60,
+        kl_coef=0.08,
+        snap_old_lp=True,
+        max_branch_chunk=2,
+        amp=False,
+        device=dev,
+    )
+    st_b = train_base_step(
+        pol,
+        pol_ema,
+        aux,
+        opt,
+        ep,
+        chunk_len=32,
+        micro_batch=2,
+        oracle_coef=0.0,
+        world_coef=0.15,
+        tr_coef=0.05,
+        plan_coef=0.0,
+        blind_dag_start=24,
+        blind_dag_mult=0.5,
+        tail_weight_max=4.0,
+        amp=False,
+        device=dev,
+    )
+    assert torch.isfinite(torch.tensor(st_r["l_ppo"])) and st_b["l_orc"] == 0.0 and st_b["l_plan"] == 0.0
+    assert float(pol.pair_axial0.gram_out.weight.abs().max().item()) > 0.0
+    assert float(pol.pair_axial1.gram_out.weight.abs().max().item()) > 0.0
+    assert float(pol.blocks[0].z_gram_bias.weight.abs().max().item()) > 0.0
+
+
+
 
 
 
