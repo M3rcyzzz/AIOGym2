@@ -177,6 +177,7 @@ def test_pretrain_suite_build_mech_and_controllers():
         seed=404,
         plants=MECH_PRETRAIN_FAMILIES,
         dims="24x10",
+        nseg=4,
         stratified=True,
         fast_train=True,
         dtype=torch.float32,
@@ -185,7 +186,7 @@ def test_pretrain_suite_build_mech_and_controllers():
     for ctl_kind in ("static", "exact"):
         st = reset(b)
         if ctl_kind == "static":
-            ctl = StaticMPC(horizon=24)
+            ctl = StaticMPC.from_batch(b, horizon=24)
             ctl.reset(b.public_spec())
         else:
             ctl = ExactLinearNow(horizon=24)
