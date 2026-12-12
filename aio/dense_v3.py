@@ -437,18 +437,129 @@ class PairRefinerV3(nn.Module):
         return (z_pair + upd) * pm
 
 
-class AxialPairMixV3(nn.Module):
-    """Size-invariant pure-neural Pairformer axial row/column edge mixer.
+class NeuralMVGramV3(nn.Module):
+    """Pure-neural multi-timescale causal `MV x MV` co-movement memory (`z_gram`).
 
-    Lets edge `(i, j)` exchange context with all other MVs driving CV `i` (row competition)
-    and all other CVs affected by MV `j` (column cross-coupling) via multi-head attention
-    pooling and a zero-init residual MLP, preserving exact warm-start identity at step 0
-    while decoupling strong off-diagonal MIMO interactions.
+    Tracks which MVs move together in closed loop (`20x20` on 48x20 -> tiny O(nmv^2) cost)
+    so downstream pure-neural `AxialPairMixV3` and `SpatioTemporalBlockV3` can de-correlate
+    simultaneous multi-MV excitation on large MIMO plants without any hardcoded RLS/Gram formulas.
+    `forward_seq` (exact chunked bmm) and `forward_step` (O(1) EMA) match to <1e-4.
     """
 
-    def __init__(self, d_pair: int) -> None:
+    def __init__(self, d: int = 320, d_gram: int = 16, k_gram: int = 8) -> None:
+        super().__init__()
+        self.d = int(d)
+        self.d_gram = int(d_gram)
+        self.k_gram = int(k_gram)
+        self.c_ema = 2 * self.k_gram
+
+        self.norm = RMSNorm(self.d)
+        self.u_proj = nn.Linear(self.d, self.k_gram, bias=False)
+        init_logits = torch.empty(self.c_ema, dtype=torch.float32)
+        init_logits[: self.k_gram] = math.log(0.90 / 0.10)
+        init_logits[self.k_gram :] = math.log(0.990 / 0.010)
+        self.decay_logits = nn.Parameter(init_logits)
+
+        self.out_proj = nn.Sequential(
+            nn.Linear(self.c_ema, self.d_gram),
+            RMSNorm(self.d_gram),
+            nn.SiLU(),
+            nn.Linear(self.d_gram, self.d_gram),
+        )
+        nn.init.normal_(self.out_proj[-1].weight, std=0.02)
+        nn.init.zeros_(self.out_proj[-1].bias)
+
+    def _gammas(self) -> torch.Tensor:
+        return torch.sigmoid(self.decay_logits.float()).clamp(0.50, 0.998)
+
+    def forward_seq(
+        self,
+        h_mv: torch.Tensor,
+        mm: torch.Tensor,
+        *,
+        state0: Optional[torch.Tensor] = None,
+        ema_block: int = 128,
+        need_output: bool = True,
+    ) -> tuple[Optional[torch.Tensor], torch.Tensor]:
+        B, T, nmv, _ = h_mv.shape
+        dev, dt = h_mv.device, h_mv.dtype
+        C = self.c_ema
+
+        u = torch.tanh(self.u_proj(self.norm(h_mv))) * mm[..., None]  # (B, T, nmv, k_gram)
+        mm_pair = (mm[..., :, None] * mm[..., None, :]).float()
+        phi = (u.unsqueeze(-2) * u.unsqueeze(-3)).float() * mm_pair[..., None]
+
+        if state0 is None:
+            e_carry = torch.zeros(B, nmv, nmv, C, device=dev, dtype=torch.float32)
+        else:
+            e_carry = state0.to(device=dev, dtype=torch.float32)
+
+        gam = self._gammas()
+        one_m_g = 1.0 - gam
+        N_g = B * nmv * nmv
+        e_chunks: list[torch.Tensor] = []
+        e_c = e_carry.reshape(N_g, C).transpose(0, 1).contiguous()
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
+            for s0 in range(0, T, ema_block):
+                s1 = min(s0 + ema_block, T)
+                Lc = s1 - s0
+                u_s = phi[:, s0:s1]
+                u_2 = torch.cat((u_s, u_s), dim=-1)
+                u_mat = u_2.permute(4, 0, 2, 3, 1).reshape(C, N_g, Lc)
+                ar = torch.arange(Lc, device=dev, dtype=torch.long)
+                diff = ar[:, None] - ar[None, :]
+                causal = diff >= 0
+                d_cl = diff.clamp_min(0).float()
+                M = (gam[:, None, None] ** d_cl[None, :, :]) * one_m_g[:, None, None]
+                M = M.masked_fill(~causal[None, :, :], 0.0)
+                P_car = gam[:, None] ** (ar.float() + 1.0)[None, :]
+                e_mat = torch.bmm(u_mat, M.transpose(1, 2)) + e_c.unsqueeze(-1) * P_car.unsqueeze(1)
+                e_c = e_mat[:, :, -1]
+                if need_output:
+                    e_chunks.append(e_mat.reshape(C, B, nmv, nmv, Lc).permute(1, 4, 2, 3, 0))
+
+        e_final = e_c.transpose(0, 1).reshape(B, nmv, nmv, C).detach()
+        if not need_output:
+            return None, e_final
+        e_seq = torch.cat(e_chunks, dim=1)
+        z_gram = self.out_proj(e_seq.to(dt)) * mm_pair.to(dt)[..., None]
+        return z_gram, e_final
+
+    def forward_step(
+        self,
+        h_mv: torch.Tensor,
+        mm: torch.Tensor,
+        state: Optional[torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        B, _, nmv, _ = h_mv.shape
+        dev, dt = h_mv.device, h_mv.dtype
+        if state is None:
+            ema = torch.zeros(B, nmv, nmv, self.c_ema, device=dev, dtype=torch.float32)
+        else:
+            ema = state.to(device=dev, dtype=torch.float32)
+        u = torch.tanh(self.u_proj(self.norm(h_mv[:, 0]))) * mm[:, 0, :, None]
+        mm_pair = (mm[:, 0, :, None] * mm[:, 0, None, :]).float()
+        phi = (u.unsqueeze(-2) * u.unsqueeze(-3)).float() * mm_pair[..., None]
+        gam = self._gammas()
+        u_step = torch.cat((phi, phi), dim=-1)
+        ema_next = gam * ema + (1.0 - gam) * u_step
+        z_gram = (self.out_proj(ema_next.to(dt)) * mm_pair.to(dt)[..., None]).unsqueeze(1)
+        return z_gram, ema_next
+
+
+class AxialPairMixV3(nn.Module):
+    """Size-invariant pure-neural Pairformer axial row/column + MV-Gram edge mixer.
+
+    Lets edge `(i, j)` exchange context with all other MVs driving CV `i` (row competition),
+    all other CVs affected by MV `j` (column cross-coupling), and co-moving MV partners `l`
+    weighted by `z_gram[j, l]` via multi-head attention pooling and zero-init residual MLPs,
+    preserving exact warm-start identity at step 0 while decoupling strong MIMO interactions.
+    """
+
+    def __init__(self, d_pair: int, d_gram: int = 16) -> None:
         super().__init__()
         self.d_pair = int(d_pair)
+        self.d_gram = int(d_gram)
         self.att_heads = 4 if (self.d_pair % 4 == 0) else 1
         self.norm = RMSNorm(self.d_pair)
         self.row_val = nn.Linear(self.d_pair, self.d_pair, bias=False)
@@ -462,13 +573,23 @@ class AxialPairMixV3(nn.Module):
         nn.init.zeros_(self.mlp_out.weight)
         nn.init.zeros_(self.mlp_out.bias)
 
+        # Pure-neural MV-Gram de-correlation branch (zero-init output -> exact identity at warm-start!)
+        self.gram_att = nn.Linear(self.d_gram, self.att_heads, bias=False)
+        self.gram_val = nn.Linear(self.d_pair, self.d_pair, bias=False)
+        nn.init.normal_(self.gram_att.weight, std=0.05)
+        self.gram_in = nn.Linear(3 * self.d_pair, 2 * self.d_pair)
+        self.gram_out = nn.Linear(2 * self.d_pair, self.d_pair)
+        nn.init.zeros_(self.gram_out.weight)
+        nn.init.zeros_(self.gram_out.bias)
+
     def forward(
         self,
         z_pair: torch.Tensor,
         cm: torch.Tensor,
         mm: torch.Tensor,
+        z_gram: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        # z_pair: (..., ncv, nmv, dp); cm: (..., ncv); mm: (..., nmv)
+        # z_pair: (..., ncv, nmv, dp); cm: (..., ncv); mm: (..., nmv); z_gram: (..., nmv, nmv, dg)
         ncv, nmv, dp = z_pair.shape[-3], z_pair.shape[-2], z_pair.shape[-1]
         H = self.att_heads
         dh_p = dp // H
@@ -493,6 +614,13 @@ class AxialPairMixV3(nn.Module):
 
         feat = torch.cat((zn, ctx_row_e, ctx_col_e, zn * ctx_row_e, zn * ctx_col_e), dim=-1)
         upd = self.mlp_out(F.silu(self.mlp_in(feat)))
+
+        if z_gram is not None:
+            e_g = self.gram_att(z_gram)  # (..., nmv_j, nmv_l, H)
+            w_g = torch.softmax(e_g.float().masked_fill(~mm_ok, -1e4), dim=-2).to(zn.dtype) * mm[..., None, :, None]
+            v_g = self.gram_val(zn).reshape(*zn.shape[:-1], H, dh_p)  # (..., ncv, nmv_l, H, dh_p)
+            ctx_g = torch.einsum("...ilhd,...jlh->...ijhd", v_g, w_g).reshape(*zn.shape[:-1], dp)
+            upd = upd + self.gram_out(F.silu(self.gram_in(torch.cat((zn, ctx_g, zn * ctx_g), dim=-1))))
         return (z_pair + upd) * pm
 
 
@@ -517,6 +645,7 @@ class PolicyStateV3:
     pair: Optional[PairCache]
     layers: list[LayerCacheV3]
     step: int
+    gram_ema: Optional[torch.Tensor] = None  # (B, nmv, nmv, c_gram)
 
 
 def clone_expand_policy_state(
@@ -590,7 +719,11 @@ def clone_expand_policy_state(
             )
         )
 
-    return PolicyStateV3(gru_h=gh, ms_ema=ms, pair=pair_new, layers=layers_new, step=state.step)
+    gram_new: Optional[torch.Tensor] = None
+    if state.gram_ema is not None:
+        gram_new = _move_and_expand(state.gram_ema[idx], batch_dim=0)
+
+    return PolicyStateV3(gru_h=gh, ms_ema=ms, pair=pair_new, layers=layers_new, step=state.step, gram_ema=gram_new)
 
 
 class SpatioTemporalBlockV3(nn.Module):
@@ -606,6 +739,7 @@ class SpatioTemporalBlockV3(nn.Module):
         d: int,
         n_heads: int,
         d_pair: int = 32,
+        d_gram: int = 16,
         window: int = 256,
         lags: tuple[int, ...] = DEFAULT_LAGS_V3,
     ) -> None:
@@ -615,6 +749,7 @@ class SpatioTemporalBlockV3(nn.Module):
         self.h = n_heads
         self.dh = d // n_heads
         self.d_pair = d_pair
+        self.d_gram = int(d_gram)
         self.window = window
         self.lags = tuple(lags)
 
@@ -657,6 +792,8 @@ class SpatioTemporalBlockV3(nn.Module):
         nn.init.zeros_(self.z_mv_k.weight)
         nn.init.normal_(self.z_cv_q.weight, std=0.05)
         nn.init.zeros_(self.z_cv_k.weight)
+        self.z_gram_bias = nn.Linear(self.d_gram, n_heads, bias=False)
+        nn.init.zeros_(self.z_gram_bias.weight)
         self.out_s = nn.Linear(d, d, bias=False)
 
         # Pair-gated CV<->MV residual value injection with size-invariant edge-attentive pooling
@@ -704,6 +841,7 @@ class SpatioTemporalBlockV3(nn.Module):
         pair_sym: torch.Tensor,
         z_pair: torch.Tensor,
         ncv: int,
+        z_gram: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         B, T, N, d = x.shape
         h, dh = self.h, self.dh
@@ -739,6 +877,10 @@ class SpatioTemporalBlockV3(nn.Module):
         b_cc = 4.0 * torch.tanh(0.125 * (b_cc_r + b_cc_r.transpose(-1, -2)))
         bias[:, :, :ncv, :ncv] = bias[:, :, :ncv, :ncv] + b_cc
         bias[:, :, ncv:, ncv:] = bias[:, :, ncv:, ncv:] + b_mm
+        if z_gram is not None:
+            mm_p = (mm[..., :, None] * mm[..., None, :]).reshape(bt, 1, nmv, nmv).to(q.dtype)
+            zg_b = self.z_gram_bias(z_gram.reshape(bt, nmv, nmv, self.d_gram)).to(q.dtype).permute(0, 3, 1, 2) * mm_p
+            bias[:, :, ncv:, ncv:] = bias[:, :, ncv:, ncv:] + zg_b
         bias = bias.masked_fill(~on_k, -1e4)
 
         y = F.scaled_dot_product_attention(q, k, v, attn_mask=bias)
@@ -774,6 +916,7 @@ class SpatioTemporalBlockV3(nn.Module):
         z_pair: torch.Tensor,
         ncv: int,
         *,
+        z_gram: Optional[torch.Tensor] = None,
         t_offset: int = 0,
     ) -> torch.Tensor:
         B, T, N, d = x.shape
@@ -832,7 +975,7 @@ class SpatioTemporalBlockV3(nn.Module):
         yl = yl * has_any.reshape(B, T, 1, 1).to(yl.dtype)
         x = x + self.out_l(yl) * on[..., None]
 
-        return self._spatial_and_ffn(x, on, pair_sym, z_pair, ncv)
+        return self._spatial_and_ffn(x, on, pair_sym, z_pair, ncv, z_gram=z_gram)
 
     def forward_step(
         self,
@@ -843,6 +986,7 @@ class SpatioTemporalBlockV3(nn.Module):
         ncv: int,
         cache: Optional[LayerCacheV3],
         step: int,
+        z_gram: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, LayerCacheV3]:
         B, _, N, d = x.shape
         h, dh, W = self.h, self.dh, self.window
@@ -921,7 +1065,7 @@ class SpatioTemporalBlockV3(nn.Module):
         cache.lag_ptr = (lptr + 1) % W_lag
         cache.filled = filled
 
-        x = self._spatial_and_ffn(x, on, pair_sym, z_pair, ncv)
+        x = self._spatial_and_ffn(x, on, pair_sym, z_pair, ncv, z_gram=z_gram)
         return x, cache
 
 
@@ -973,15 +1117,16 @@ class DenseAPCNetV3(nn.Module):
         nn.init.normal_(self.gru_out.weight, std=0.02)
         self.ms_mem = LearnedMultiScaleMemory(d)
 
-        # 12-lag pure neural pair memory + 2-stage Pairformer axial edge decoupling
+        # 12-lag pure neural pair memory + MV-MV co-movement Gram memory + 2-stage Pairformer axial edge decoupling
         self.pair_mem = NeuralPairMemoryV3(d=d, d_pair=d_pair, pair_lags=self.pair_lags)
-        self.pair_axial0 = AxialPairMixV3(d_pair=d_pair)
+        self.mv_gram = NeuralMVGramV3(d=d, d_gram=16, k_gram=8)
+        self.pair_axial0 = AxialPairMixV3(d_pair=d_pair, d_gram=16)
         self.pair_refiner = PairRefinerV3(d=d, d_pair=d_pair)
-        self.pair_axial1 = AxialPairMixV3(d_pair=d_pair)
+        self.pair_axial1 = AxialPairMixV3(d_pair=d_pair, d_gram=16)
 
         self.blocks = nn.ModuleList(
             [
-                SpatioTemporalBlockV3(d, n_heads, d_pair=d_pair, window=window, lags=self.lags)
+                SpatioTemporalBlockV3(d, n_heads, d_pair=d_pair, d_gram=16, window=window, lags=self.lags)
                 for _ in range(n_layers)
             ]
         )
@@ -1042,9 +1187,11 @@ class DenseAPCNetV3(nn.Module):
         gru_h0: Optional[torch.Tensor] = None,
         ms_ema0: Optional[torch.Tensor] = None,
         pair_state0: Optional[PairCache] = None,
+        gram_ema0: Optional[torch.Tensor] = None,
         chunk_len: int = 128,
-    ) -> tuple[torch.Tensor, torch.Tensor, PairCache]:
-        """Compute ONLY exact recurrent prefix states `(gru_hn, ms_end, pair_end)` in chunks,
+        return_gram: bool = False,
+    ) -> tuple[Any, ...]:
+        """Compute ONLY exact recurrent prefix states `(gru_hn, ms_end, pair_end[, gram_end])` in chunks,
         skipping all Transformer blocks & pair projections (~20x lower FLOPs/VRAM on 720-step prefixes).
         """
         B, T, ncv, _ = cv_feat.shape
@@ -1054,6 +1201,7 @@ class DenseAPCNetV3(nn.Module):
         gh = gru_h0
         ms = ms_ema0
         ps = pair_state0
+        gr = gram_ema0
         step_c = max(1, int(chunk_len))
         for s0 in range(0, T, step_c):
             s1 = min(s0 + step_c, T)
@@ -1076,9 +1224,17 @@ class DenseAPCNetV3(nn.Module):
                 pair_state0=ps,
                 need_output=False,
             )
+            _, gr = self.mv_gram.forward_seq(
+                x[:, :, ncv:],
+                mv_mask[:, s0:s1],
+                state0=gr,
+                need_output=False,
+            )
             if x.device.type == "cuda":
                 torch.cuda.synchronize(x.device)
-        assert gh is not None and ms is not None and ps is not None
+        assert gh is not None and ms is not None and ps is not None and gr is not None
+        if return_gram:
+            return gh, ms, ps, gr
         return gh, ms, ps
 
     def forward_seq(
@@ -1092,6 +1248,7 @@ class DenseAPCNetV3(nn.Module):
         gru_h0: Optional[torch.Tensor] = None,
         ms_ema0: Optional[torch.Tensor] = None,
         pair_state0: Optional[PairCache] = None,
+        gram_ema0: Optional[torch.Tensor] = None,
         t_offset: int = 0,
         grad_ckpt: bool = False,
         sync_layers: bool = False,
@@ -1110,11 +1267,12 @@ class DenseAPCNetV3(nn.Module):
         ms_delta, ms_end = self.ms_mem.forward_seq(x, on, state0=ms_ema0)
         x = x + (self.gru_out(g_out) + ms_delta) * on[..., None]
 
-        # 12-lag pure neural pair memory + early axial edge decoupling
+        # 12-lag pure neural pair memory + MV-MV co-movement Gram memory + early axial edge decoupling
         z_pair, d_cv, d_mv, pair_end = self.pair_mem.forward_seq(
             x[:, :, :ncv], x[:, :, ncv:], pairing, cv_mask, mv_mask, pair_state0=pair_state0
         )
-        z_pair = self.pair_axial0(z_pair, cv_mask, mv_mask)
+        z_gram, _ = self.mv_gram.forward_seq(x[:, :, ncv:], mv_mask, state0=gram_ema0)
+        z_pair = self.pair_axial0(z_pair, cv_mask, mv_mask, z_gram=z_gram)
         x = x + torch.cat((d_cv, d_mv), dim=2)
 
         pair_sym = self._build_pair_sym(pairing)
@@ -1122,18 +1280,21 @@ class DenseAPCNetV3(nn.Module):
         for li, blk in enumerate(self.blocks):
             if li == self.refine_at:
                 z_pair = self.pair_refiner(x[:, :, :ncv], x[:, :, ncv:], z_pair, cv_mask, mv_mask)
-                z_pair = self.pair_axial1(z_pair, cv_mask, mv_mask)
+                z_pair = self.pair_axial1(z_pair, cv_mask, mv_mask, z_gram=z_gram)
             if use_ckpt:
                 x = torch.utils.checkpoint.checkpoint(
-                    lambda x_, on_, ps_, zp_, b_=blk: b_.forward_seq(x_, on_, ps_, zp_, ncv, t_offset=t_offset),
+                    lambda x_, on_, ps_, zp_, zg_, b_=blk: b_.forward_seq(
+                        x_, on_, ps_, zp_, ncv, z_gram=zg_, t_offset=t_offset
+                    ),
                     x,
                     on,
                     pair_sym,
                     z_pair,
+                    z_gram,
                     use_reentrant=False,
                 )
             else:
-                x = blk.forward_seq(x, on, pair_sym, z_pair, ncv, t_offset=t_offset)
+                x = blk.forward_seq(x, on, pair_sym, z_pair, ncv, z_gram=z_gram, t_offset=t_offset)
             if sync_layers and x.device.type == "cuda" and (li % 2 == 1):
                 torch.cuda.synchronize(x.device)
                 if x.requires_grad:
@@ -1164,12 +1325,14 @@ class DenseAPCNetV3(nn.Module):
             gru_h0 = x.new_zeros(2, B * N, self.d, dtype=torch.float32)
             ms_ema0: Optional[torch.Tensor] = None
             pair_cache: Optional[PairCache] = None
+            gram_ema0: Optional[torch.Tensor] = None
             layer_caches: list[Optional[LayerCacheV3]] = [None] * self.n_layers
             step = 0
         else:
             gru_h0 = state.gru_h
             ms_ema0 = state.ms_ema
             pair_cache = state.pair
+            gram_ema0 = state.gram_ema
             layer_caches = list(state.layers)
             step = state.step
 
@@ -1183,7 +1346,8 @@ class DenseAPCNetV3(nn.Module):
         z_pair, d_cv, d_mv, pair_next = self.pair_mem.forward_step(
             x[:, :, :ncv], x[:, :, ncv:], pairing[:, None], cv_mask[:, None], mv_mask[:, None], pair_cache
         )
-        z_pair = self.pair_axial0(z_pair, cv_mask[:, None], mv_mask[:, None])
+        z_gram, gram_next = self.mv_gram.forward_step(x[:, :, ncv:], mv_mask[:, None], gram_ema0)
+        z_pair = self.pair_axial0(z_pair, cv_mask[:, None], mv_mask[:, None], z_gram=z_gram)
         x = x + torch.cat((d_cv, d_mv), dim=2)
 
         pair_sym = self._build_pair_sym(pairing[:, None])
@@ -1191,8 +1355,8 @@ class DenseAPCNetV3(nn.Module):
         for li, (blk, lc) in enumerate(zip(self.blocks, layer_caches)):
             if li == self.refine_at:
                 z_pair = self.pair_refiner(x[:, :, :ncv], x[:, :, ncv:], z_pair, cv_mask[:, None], mv_mask[:, None])
-                z_pair = self.pair_axial1(z_pair, cv_mask[:, None], mv_mask[:, None])
-            x, nlc = blk.forward_step(x, on, pair_sym, z_pair, ncv, lc, step)
+                z_pair = self.pair_axial1(z_pair, cv_mask[:, None], mv_mask[:, None], z_gram=z_gram)
+            x, nlc = blk.forward_step(x, on, pair_sym, z_pair, ncv, lc, step, z_gram=z_gram)
             new_caches.append(nlc)
 
         x = self.final_norm(x) * on[..., None]
@@ -1205,7 +1369,7 @@ class DenseAPCNetV3(nn.Module):
             h_cv,
             h_mv,
             z_pair[:, 0],
-            PolicyStateV3(gru_h=gru_hn, ms_ema=ms_next, pair=pair_next, layers=new_caches, step=step + 1),
+            PolicyStateV3(gru_h=gru_hn, ms_ema=ms_next, pair=pair_next, layers=new_caches, step=step + 1, gram_ema=gram_next),
         )
 
     def config(self) -> dict[str, Any]:
@@ -1381,7 +1545,19 @@ def load_dense_v3_policy(path: str, device: torch.device | str = "cpu") -> tuple
     ck = torch.load(path, map_location=device, weights_only=False)
     net = DenseAPCNetV3(**ck["policy_cfg"]).to(device)
     missing, unexpected = net.load_state_dict(ck["policy"], strict=False)
-    allowed_new = ("att_c2m", "att_m2c", "pv_att_", "z_lag_bias", "mu_gate", "pair_axial", "z_mv_", "z_cv_")
+    allowed_new = (
+        "att_c2m",
+        "att_m2c",
+        "pv_att_",
+        "z_lag_bias",
+        "mu_gate",
+        "pair_axial",
+        "z_mv_",
+        "z_cv_",
+        "mv_gram",
+        "gram_",
+        "z_gram_bias",
+    )
     if unexpected or any(not any(tag in k for tag in allowed_new) for k in missing):
         raise RuntimeError(f"Incompatible DenseAPCNetV3 checkpoint: missing={missing} unexpected={unexpected}")
     net.eval()
@@ -1399,6 +1575,7 @@ __all__ = [
     "LearnedMultiScaleMemory",
     "LOG_STD_MAX",
     "LOG_STD_MIN",
+    "NeuralMVGramV3",
     "NeuralPairMemoryV3",
     "PairRefinerV3",
     "PolicyStateV3",
