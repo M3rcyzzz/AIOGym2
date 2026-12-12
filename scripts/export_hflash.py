@@ -39,7 +39,8 @@ It compiles mechanistic differential-algebraic plants alongside procedural multi
 ## Install
 
 ```bash
-pip install -e ".[test]"
+python -m pip install torch
+python -m pip install -e ".[test]"
 ```
 
 ## Usage
@@ -78,7 +79,8 @@ Hflash 是面向多变量工业过程控制的批量仿真与评测套件。
 ## 安装
 
 ```bash
-pip install -e ".[test]"
+python -m pip install torch
+python -m pip install -e ".[test]"
 ```
 
 ## 使用
@@ -117,7 +119,8 @@ Hflash は、多変数産業プロセス制御向けのバッチ並列シミュ�
 ## インストール
 
 ```bash
-pip install -e ".[test]"
+python -m pip install torch
+python -m pip install -e ".[test]"
 ```
 
 ## 使用例
@@ -173,6 +176,9 @@ on:
         default: false
         type: boolean
 
+permissions:
+  contents: read
+
 concurrency:
   group: hflash-ci-${{ github.ref }}
   cancel-in-progress: true
@@ -185,8 +191,10 @@ jobs:
         python-version: ["3.10", "3.12"]
 
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install PyTorch CPU and hflash
@@ -346,9 +354,13 @@ def export_hflash(
 ) -> Path:
     """Export a clean, self-contained `M3rcyzzz/Hflash` repository tree to `out_dir`."""
     dest = Path(out_dir).resolve()
+    if dest == repo_root.resolve() or dest in repo_root.resolve().parents:
+        raise ValueError(f"Destination must not contain the source repository: {dest}")
     if dest.exists():
         if not overwrite:
             raise FileExistsError(f"Destination {dest} already exists (pass overwrite=True / --overwrite)")
+        if (dest / ".git").exists() or Path(out_dir).is_symlink():
+            raise ValueError(f"Refusing to replace a Git checkout or symlink: {out_dir}")
         shutil.rmtree(dest)
     dest.mkdir(parents=True, exist_ok=True)
 

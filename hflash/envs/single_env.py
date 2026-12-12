@@ -1,4 +1,4 @@
-"""Single-scene community environment (`SinglePlantEnv` & `make`) covering all training (18 mechanistic + 9 generated) and evaluation (20 mechanistic) scenes.
+"""Single-scene community environment (`SinglePlantEnv` & `make`) covering training and evaluation scenes.
 
 Works cleanly both with and without `gymnasium` installed. Defaults to `units='physical'` so control
 researchers and RL baselines immediately see true engineering units (Kelvin, bar, cm, mol/s) for single
@@ -21,7 +21,7 @@ from hflash.plants import prior as PR
 from hflash.plants.registry import REGISTRY, SPLITS, SUITES
 from hflash.protocol.obs import Obs, PublicSpec
 
-# Friendly versioned Gymnasium-style IDs covering all 38 registered mechanistic plants
+# Friendly versioned Gymnasium-style IDs covering all registered mechanistic plants
 ENV_ALIASES: dict[str, str] = {
     # core_suite (24 MIT)
     "QTank-v1": "qtank",

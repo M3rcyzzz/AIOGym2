@@ -1,6 +1,6 @@
 """Next-generation GPU-batched process control prior, curriculum mixtures, and 7D validation slices.
 
-Implements the complete 8-family prior architecture for hflash:
+Procedural scene families:
   0. standard_v2          — conserving STOCK chains + DOF-closed integrable zone CVs + band/span decoupling + slot permutation
   1. boundary_park        — true 0%/100% boundary parking + one-sided zone constraints + economic push + >=2 park<->active switches
   2. strong_nonlinear     — asymmetric_exp (3.3-24.5x), non-monotonic gain_reversal (gain_sign=0, near-fold & branch-flip), ph_sigmoid (10-40x)
@@ -9,6 +9,11 @@ Implements the complete 8-family prior architecture for hflash:
   5. turndown             — low-load valve operation (0.06-0.25) + 2-2.8x delay/lag stretch + c_seat stiction amplification
   6. periodic_disturbance — 3-harmonic diurnal/oscillation + smooth periodic pulse + slow OU drift with peak stroke & slew clipping
   7. multi_fault_stress   — declarative concurrent FaultSpec (F_MAX=3) across 3 compound patterns + 6 single heavy fault kinds
+  8. step_load_shock     — unmeasured step disturbances
+  9. ill_conditioned_rga — highly coupled actuator pairs
+ 10. split_range_cascade — split-range valves and inner-loop lags
+ 11. async_lab_fouling   — asynchronous analyzers with drift and dropout
+ 12. safety_trip_unstable — weakly unstable dynamics and tight zones
 
 Every generated operating point is verified by construction via rejection resampling (`check_operating_point`
 and `check_ramp_path`), never post-hoc pruned, with zero `aio` imports and zero host sync during rollout.

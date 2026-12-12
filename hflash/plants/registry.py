@@ -273,9 +273,9 @@ def pool(
 ) -> list[Plant]:
     """Instantiate (with per-process caching) and return `Plant` objects for `names`.
 
-    If `names` is None, returns all 18 mechanistic training plants (`split='train'`).
+    If `names` is None, returns all mechanistic training plants (`split='train'`).
     If `names` is a split (`'train'`, `'eval'`) or module suite name (`'core_suite'`,
-    `'modern_suite'`, `'contrib_suite'`), expands that group.
+    `'modern_suite'`, `'pretrain_suite'`, `'contrib_suite'`), expands that group.
     """
     if names is None:
         selected = [info.name for info in list_plants(split="train", include_contrib=False)]

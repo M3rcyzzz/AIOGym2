@@ -7,15 +7,13 @@ import sys
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
-import torch
-
-from hflash.bench.audit import audit_suite_anchors, conform
+from hflash.bench.audit import GateResult, audit_ref_identity, audit_suite_anchors, conform
 from hflash.bench.pack import read_manifest, sha256_file, thaw_pack, verify_pack_against_manifest
 from hflash.bench.plugin import BUILTIN_CONTROLLERS, build_controller
 from hflash.bench.runner import PrivilegedRunner, PublicRunner
 from hflash.bench.scale import BENCH_VERSION, FrozenScale, dumps_strict
 from hflash.bench.suites import build_suite_batches, get_suite, leaderboard_suites, list_suites
-from hflash.control.oracle import compute_batch_sha256, compute_frozen_oracle_anchor
+from hflash.control.oracle import compute_frozen_oracle_anchor
 
 
 def _cmd_list(args: argparse.Namespace) -> int:
@@ -69,19 +67,32 @@ def _cmd_check(args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+def _anchor_gate(refs: dict[str, Any]) -> GateResult:
+    return audit_suite_anchors(
+        refs["hold_losses"],
+        refs["oracle_losses"],
+        hold_failed=refs.get("hold_failed"),
+        hold_tripped=refs.get("hold_tripped"),
+        baseline_losses={"static_mpc": refs["static_mpc_losses"]} if "static_mpc_losses" in refs else None,
+    )
+
+
 def _cmd_eval(args: argparse.Namespace) -> int:
     spec = get_suite(args.suite)
     official = False
     mf: Optional[dict[str, Any]] = None
 
+    if args.manifest and not args.pack:
+        raise SystemExit("--manifest requires --pack")
     if args.pack:
         if args.manifest:
             mf = read_manifest(args.manifest)
             ok_sha, why_sha = verify_pack_against_manifest(args.pack, mf, spec.name)
             if not ok_sha:
                 raise SystemExit(f"Pack verification failed: {why_sha}")
-            official = True
-        batches, _ = thaw_pack(args.pack, device=args.device)
+        batches, header = thaw_pack(args.pack, device=args.device)
+        if header.get("suite") and header["suite"] not in (spec.name, spec.ablation_of):
+            raise SystemExit(f"Pack belongs to {header['suite']!r}, expected {spec.name!r}")
     else:
         batches = build_suite_batches(
             spec.name,
@@ -94,6 +105,32 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     steps = int(args.steps if args.steps is not None else spec.steps_per_window)
     ctl, meta = build_controller(args.ctl, args.arg, device=args.device, batch=batches[0])
     is_priv = bool(getattr(ctl, "PRIVILEGED", False))
+    if args.refs:
+        refs_path = Path(args.refs)
+        refs = json.loads(refs_path.read_text(encoding="utf-8"))
+        entry = mf["suites"][spec.name] if mf is not None else {}
+        refs_sha = str(entry.get("refs_sha256") or "").strip().lower()
+        if refs_sha and sha256_file(refs_path) != refs_sha:
+            raise SystemExit(f"Refs SHA-256 mismatch for {spec.name!r}")
+        # The unpaired ablation uses the same disturbances and anchors as its parent.
+        ref_suite = spec.ablation_of if spec.ablation_of and refs.get("suite") == spec.ablation_of else spec.name
+        identity = audit_ref_identity(refs, batches, ref_suite, steps=steps)
+        if not identity.passed:
+            meta["reference_warning"] = identity.detail
+        official = (
+            bool(refs_sha)
+            and mf is not None
+            and mf.get("version") == BENCH_VERSION
+            and identity.passed
+            and not is_priv
+            and steps == spec.steps_per_window
+            and len(batches) == spec.n_windows
+            and all(b.n == spec.n_units and b.dims[:4] == spec.dims for b in batches)
+            and _anchor_gate(refs).passed
+        )
+    else:
+        refs = compute_frozen_oracle_anchor(batches, steps=steps, suite_name=spec.name, include_hold=True)
+
     runner = (
         PrivilegedRunner(units=args.units, unpaired=spec.unpaired)
         if is_priv
@@ -101,31 +138,7 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     )
     res = runner.run(batches, ctl, steps=steps)
 
-    if args.refs:
-        refs_path = Path(args.refs)
-        refs = json.loads(refs_path.read_text(encoding="utf-8"))
-        # Strict official verification: verify refs SHA-256 against manifest (if recorded) & batch_sha256 match
-        if official:
-            if mf is not None:
-                suite_entry = (mf.get("suites") or {}).get(spec.name, {})
-                exp_refs_sha = suite_entry.get("refs_sha256")
-                if exp_refs_sha:
-                    act_refs_sha = sha256_file(refs_path)
-                    if act_refs_sha.lower() != str(exp_refs_sha).strip().lower():
-                        raise SystemExit(
-                            f"Refs verification failed for {spec.name!r}: expected {str(exp_refs_sha)[:16]}..., "
-                            f"got {act_refs_sha[:16]}..."
-                        )
-            ref_bsha = str(refs.get("batch_sha256") or "")
-            if ref_bsha and ref_bsha != compute_batch_sha256(batches):
-                official = False
-            if steps != int(spec.steps_per_window) or len(batches) != int(spec.n_windows) or is_priv:
-                official = False
-    else:
-        official = False
-        refs = compute_frozen_oracle_anchor(batches, steps=steps, suite_name=spec.name, include_hold=True)
-
-    scale = FrozenScale.from_refs_dict(refs)
+    scale = FrozenScale.from_refs_dict({**refs, "suite": spec.name})
     card = scale.scorecard(
         res.unit_losses,
         safe_pct=res.safe_pct,
@@ -156,19 +169,23 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     )
     if args.refs:
         refs = json.loads(Path(args.refs).read_text(encoding="utf-8"))
-        bl_map = {}
-        for k_ref, b_lbl in (("static_mpc_losses", "static_mpc"),):
-            if isinstance(refs.get(k_ref), list):
-                bl_map[b_lbl] = refs[k_ref]
-        gates.append(
-            audit_suite_anchors(
-                refs["hold_losses"],
-                refs["oracle_losses"],
-                hold_failed=refs.get("hold_failed"),
-                hold_tripped=refs.get("hold_tripped"),
-                baseline_losses=bl_map or None,
-            )
-        )
+        if args.pack and args.manifest and gates[0].passed:
+            suite = args.suite or "audit-pack"
+            entry = read_manifest(args.manifest)["suites"][suite]
+            checksum = str(entry.get("refs_sha256") or "").strip().lower()
+            if checksum:
+                matched = sha256_file(args.refs) == checksum
+                gates.append(GateResult("refs_sha256", matched, "SHA-256 verified" if matched else "SHA-256 mismatch"))
+            batches, header = thaw_pack(args.pack)
+            try:
+                parent = get_suite(suite).ablation_of
+            except KeyError:
+                parent = None  # Custom frozen suites are allowed for diagnostics.
+            if header.get("suite") and header["suite"] not in (suite, parent):
+                gates.append(GateResult("pack_suite", False, f"Pack belongs to {header['suite']!r}"))
+            ref_suite = parent if parent and refs.get("suite") == parent else suite
+            gates.append(audit_ref_identity(refs, batches, ref_suite))
+        gates.append(_anchor_gate(refs))
     ok = all(g.passed for g in gates)
     if args.json:
         print(
@@ -242,6 +259,10 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = build_parser()
     args = ap.parse_args(argv)
+    for field in ("steps", "windows", "n"):
+        value = getattr(args, field, None)
+        if value is not None and value <= 0:
+            ap.error(f"--{field} must be positive")
     if args.command == "list":
         return _cmd_list(args)
     if args.command == "check":

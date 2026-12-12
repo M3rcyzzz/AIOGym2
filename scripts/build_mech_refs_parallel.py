@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
-import hashlib
 import multiprocessing as mp
 import os
 import time
@@ -25,7 +24,7 @@ from hflash.bench.runner import PrivilegedRunner, PublicRunner
 from hflash.bench.scale import FrozenScale, dumps_strict
 from hflash.bench.suites import build_suite_batches
 from hflash.control.baselines import Hold, StaticMPC
-from hflash.control.oracle import ExactLinearNow, OracleNMPC
+from hflash.control.oracle import ExactLinearNow, OracleNMPC, compute_batch_sha256
 
 _SHARED_BATCHES: dict[str, list[Any]] = {}
 
@@ -149,11 +148,7 @@ def build_suite_parallel(suite_name: str, n_units: int, steps: int, out_dir: Pat
     pack_path = out_dir / "packs" / f"{suite_name}_n{n_units}_w1.npz"
     freeze_pack(batches, pack_path, suite_name=suite_name)
 
-    h = hashlib.sha256()
-    for b in batches:
-        for t in (b.P, b.T, b.seg_k, b.kinds, b.ramp):
-            h.update(t.detach().cpu().numpy().tobytes())
-    batch_sha256 = h.hexdigest()
+    batch_sha256 = compute_batch_sha256(batches)
 
     cands = (
         "oracle_nmpc",

@@ -1,4 +1,4 @@
-"""Static metadata catalog for Hflash Studio (Training: 18 mechanistic + 9 generated scenes; Evaluation: 20 mechanistic scenes).
+"""Static metadata catalog for Hflash Studio.
 
 Provides rich bilingual (EN/ZH) labels, physical engineering unit hints, schematic routing,
 controller profiles, declarative FaultSpec templates, and event taxonomy without compiling
@@ -37,7 +37,7 @@ SCHEMATIC_MAP: dict[str, str] = {
     "multidelay_col": "column",
 }
 
-# Bilingual display names & concise one-sentence engineering summaries for all 38 mechanistic plants
+# Bilingual display names & concise one-sentence engineering summaries for all mechanistic plants
 PLANT_COPY: dict[str, dict[str, str]] = {
     # modern_suite (8 MIT)
     "fccu": {
