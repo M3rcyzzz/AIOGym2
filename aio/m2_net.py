@@ -1073,7 +1073,8 @@ def snapshot_policy_state_m2(
     cross_dev = state.gru_h.device != tgt_dev
 
     def _cp(t: torch.Tensor) -> torch.Tensor:
-        return t.detach().to(device=tgt_dev).clone()
+        out = t.detach().to(device=tgt_dev)
+        return out if cross_dev else out.clone()
 
     def _cp_gp(gp: Optional[GaplessPairCache]) -> Optional[GaplessPairCache]:
         if gp is None:

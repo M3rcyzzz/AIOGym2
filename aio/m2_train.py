@@ -448,7 +448,10 @@ def collect_base_and_tree_m2(
         fork_steps = set(range(0, max_k0 + 1, grid_stride))
         fork_steps.add(0)
     snaps: list[dict[str, Any]] = []
-    snap_pol_dev = device if (device.type == "cuda" and ncv <= 24 and wddm_yield_ms <= 0.0 and B <= 48) else torch.device("cpu")
+    # Always offload full-batch PolicyStateM2 crisis snapshots to CPU: holding 3-4 copies of
+    # B-sized multi-layer KV ring caches on GPU costs 5-12 GB VRAM on 24x10/48x20 rollouts while
+    # only `fork_batch` (2-8) units are ever restored back to GPU during Tree-RL branching.
+    snap_pol_dev = torch.device("cpu")
 
     nb = int((1, 4, 8, 16)[int(torch.randint(0, 4, (1,), generator=rng).item())])
     nb_orc = min(nb, 4)
@@ -2027,7 +2030,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     bucket_ema: dict[str, float] = {}
     total_grad_steps = 0
     prev_ncv: Optional[int] = None
-    trim_frac = 0.58 if args.wddm_yield_ms > 0.0 else 0.72
+    trim_frac = 0.58 if args.wddm_yield_ms > 0.0 else 0.75
 
     try:
         for it in range(start_iter + 1, start_iter + args.max_iters + 1):
@@ -2130,7 +2133,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             iter_steps = ep["B"] * ep["T"] + int(ep["tree_env_steps"])
             total_env_steps += iter_steps
             replay.append(ep)
-            if args.wddm_yield_ms > 0.0 and ep["ncv"] >= 24:
+            if device.type == "cuda" and ep["ncv"] >= 24:
                 _maybe_trim_cuda_cache(device, frac=trim_frac)
 
             t_u0 = time.time()
