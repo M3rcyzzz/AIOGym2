@@ -30,8 +30,6 @@ from aio.nodiff_env import (
 )
 from hflash.bench.runner import PublicRunner
 from hflash.bench.scale import per_unit_recovery
-from hflash.control.baselines import Hold
-from hflash.control.oracle import ExactLinearNow
 from hflash.core.types import ProcessBatch
 from hflash.plants.prior import Menu
 from hflash.plants.registry import REGISTRY as HF_PLANT_REGISTRY
@@ -230,38 +228,32 @@ def _compute_dev_refs(
         sum_h += torch.where(dead_h, torch.full_like(l_k, 2000.0), l_k)
     hold_losses = (sum_h / float(steps)).detach().cpu().numpy()
 
-    # Paired causal Oracle reference
-    if is_mech:
-        oracle = AdaptiveCausalOracleM2(
-            horizon=60,
-            replan_every=4,
-            relinearize_every=48,
-            calm_sync_every=32,
-            move_suppression=0.90,
-            damped_move_suppression=2.80,
-        )
-        oracle.reset(b_run)
-        st_o = hflash.reset(b_run)
-        dead_o = torch.zeros(b_run.n, dtype=torch.bool, device=run_dev)
-        sum_o = torch.zeros(b_run.n, dtype=torch.float32, device=run_dev)
-        mm = torch.ones(b_run.n, b_run.nmv, dtype=torch.float32, device=run_dev)
-        s_sign = torch.ones(b_run.n, b_run.nmv, dtype=torch.float32, device=run_dev)
-        for k in range(steps):
-            obs = hflash.observe(b_run, st_o, k, units="normalized", unpaired=False)
-            mm_k = obs["mv_mask"].to(device=run_dev, dtype=torch.float32)
-            sg_k = obs["gain_sign"].to(device=run_dev, dtype=torch.float32)
-            s_sign_k = torch.where(sg_k.abs() > 0.5, sg_k.sign(), s_sign)
-            a_can, _ = oracle.query(b_run, st_o, k, s_sign_k, mm_k)
-            a_pub = (a_can.to(device=run_dev) * s_sign_k).to(dtype=b_run.dtype)
-            st_o, out_o = hflash.step(b_run, st_o, a_pub, k, guard_mode=gm)
-            dead_o = dead_o | out_o.fail | out_o.trip
-            l_k = out_o.loss.float().nan_to_num(2000.0, 2000.0, 2000.0)
-            sum_o += torch.where(dead_o, torch.full_like(l_k, 2000.0), l_k)
-        oracle_losses = (sum_o / float(steps)).detach().cpu().numpy()
-    else:
-        ctl_o = ExactLinearNow(horizon=60, replan_every=4)
-        res_o = PublicRunner(unpaired=False).run([b_run], ctl_o, steps=steps)
-        oracle_losses = res_o.unit_losses.detach().cpu().numpy()
+    # Paired causal Oracle reference (unified fast AdaptiveCausalOracleM2 for both synth & mech!)
+    oracle = AdaptiveCausalOracleM2(
+        horizon=60,
+        replan_every=4,
+        relinearize_every=48,
+        calm_sync_every=32,
+        move_suppression=0.90,
+        damped_move_suppression=2.80,
+    )
+    oracle.reset(b_run)
+    st_o = hflash.reset(b_run)
+    dead_o = torch.zeros(b_run.n, dtype=torch.bool, device=run_dev)
+    sum_o = torch.zeros(b_run.n, dtype=torch.float32, device=run_dev)
+    s_sign = torch.ones(b_run.n, b_run.nmv, dtype=torch.float32, device=run_dev)
+    for k in range(steps):
+        obs = hflash.observe(b_run, st_o, k, units="normalized", unpaired=False)
+        mm_k = obs["mv_mask"].to(device=run_dev, dtype=torch.float32)
+        sg_k = obs["gain_sign"].to(device=run_dev, dtype=torch.float32)
+        s_sign_k = torch.where(sg_k.abs() > 0.5, sg_k.sign(), s_sign)
+        a_can, _ = oracle.query(b_run, st_o, k, s_sign_k, mm_k)
+        a_pub = (a_can.to(device=run_dev) * s_sign_k).to(dtype=b_run.dtype)
+        st_o, out_o = hflash.step(b_run, st_o, a_pub, k, guard_mode=gm)
+        dead_o = dead_o | out_o.fail | out_o.trip
+        l_k = out_o.loss.float().nan_to_num(2000.0, 2000.0, 2000.0)
+        sum_o += torch.where(dead_o, torch.full_like(l_k, 2000.0), l_k)
+    oracle_losses = (sum_o / float(steps)).detach().cpu().numpy()
 
     # Ensure oracle_losses <= hold_losses for clean positive denominator
     oracle_losses = np.minimum(oracle_losses, hold_losses)
