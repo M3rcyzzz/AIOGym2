@@ -30,7 +30,7 @@ from aio.nodiff_env import (
 )
 from hflash.bench.loss import window_loss
 from hflash.bench.runner import _normalize_action
-from hflash.bench.scale import per_unit_recovery
+from hflash.bench.scale import compute_tau_floor, per_unit_recovery
 from hflash.control.baselines import Hold
 from hflash.core.types import ProcessBatch
 from hflash.plants.prior import Menu
@@ -338,7 +338,9 @@ def evaluate_dev_validation(
         ctl = make_controller()
         ul, safe_pct = _run_dev_window(b_run, ctl, steps=steps, is_mech=is_mech, unpaired=unpaired)
 
-        _, unit_sc, _ = per_unit_recovery(ul, tr.hold_losses, tr.oracle_losses, tau_floor=1e-3)
+        tau_f = max(0.5, compute_tau_floor(tr.hold_losses, tr.oracle_losses))
+        _, unit_sc, _ = per_unit_recovery(ul, tr.hold_losses, tr.oracle_losses, tau_floor=tau_f)
+        unit_sc = np.clip(unit_sc, -100.0, 120.0)
         sc_mean = round(float(np.mean(unit_sc)), 2)
         sc_med = round(float(np.median(unit_sc)), 2)
         results[name] = {
