@@ -799,7 +799,9 @@ class Mech:
             bk = (kind, str(dev), dt)
             if bk not in self._base:
                 tabs = [q.table(kind) for q in self.plants]
-                gkey = (tuple(id(t) for t in tabs), self.nx, self.nw, self.np, kind, str(dev), dt)
+                # Retain the actual tables in the bounded cache. An integer id can be
+                # reused after a plant is released, even for a different set of equations.
+                gkey = (tuple(tabs), self.nx, self.nw, self.np, self.ny, kind, str(dev), dt)
                 pk_base = _PACKED_CACHE.get(gkey)
                 if pk_base is None:
                     pk_base = Packed(tabs, self.nx, self.nw, self.np, dims, dev, dt)
