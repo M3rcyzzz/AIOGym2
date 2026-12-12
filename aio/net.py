@@ -1,4 +1,4 @@
-"""The AIO network of the rebuilt pipeline (docs/sim.md, 'Network').
+"""The AIO network of the rebuilt pipeline (5e4ec9eb:docs/sim.md, 'Network').
 
 The actor of aio.actor, unchanged, so every earlier checkpoint loads into it, with a pair
 pathway beside it:
@@ -1386,15 +1386,17 @@ class Controller:
     @torch.no_grad()
     def step(self, packet):
         from aio.frame import canonical
-        o, s = canonical(torch.as_tensor(packet, dtype=torch.float32)[None], torch.ones(1, dtype=torch.bool) if self.unpaired else None)
+        device = next(self.net.parameters()).device
+        obs = torch.as_tensor(packet, dtype=torch.float32, device=device)[None]
+        o, s = canonical(obs, torch.ones(1, dtype=torch.bool, device=device) if self.unpaired else None)
         if self.prev is None:
-            self.prev = torch.zeros(1, shape_of(o.shape[-1])[1])
+            self.prev = o.new_zeros(1, shape_of(o.shape[-1])[1])
         mean, second, mask, _, self.h = self.net.steps(o[:, None], self.prev[:, None], self.h)
         z = mean[:, 0]
         if self.probe and (self.unpaired or not getattr(self.net, 'unpaired', 0.)):      # its own plant test, as in Policy
-            z = z+self.probe*(probing(second[:, 0]) > 0)*torch.randn(z.shape, generator=self.g)
+            z = z+self.probe*(probing(second[:, 0]) > 0)*torch.randn(z.shape, generator=self.g, device="cpu").to(device)
         self.prev = torch.tanh(z)*mask[:, 0]
-        return (self.prev*s)[0].numpy()
+        return (self.prev*s)[0].cpu().numpy()
 
 
 def blind_main(net):
