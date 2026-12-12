@@ -28,12 +28,13 @@ from aio.nodiff_env import (
     assert_zero_leakage,
     sample_train_mech_drift_config,
 )
-from hflash.bench.runner import PublicRunner
+from hflash.bench.loss import window_loss
+from hflash.bench.runner import _normalize_action
 from hflash.bench.scale import per_unit_recovery
+from hflash.control.baselines import Hold
 from hflash.core.types import ProcessBatch
 from hflash.plants.prior import Menu
 from hflash.plants.registry import REGISTRY as HF_PLANT_REGISTRY
-from hflash.protocol.obs import make_spec
 
 # Strictly disjoint dev-validation seeds inside DEV_VAL_SEED_RANGE = [900_000, 909_999]
 DEV_VAL_SPECS: tuple[dict[str, Any], ...] = (
@@ -119,6 +120,7 @@ def _assert_dev_val_seed(seed: int) -> None:
 class _CachedDevTrack:
     spec: dict[str, Any]
     batch_cpu: ProcessBatch
+    reference_device: torch.device
     hold_losses: np.ndarray
     oracle_losses: np.ndarray
 
@@ -200,8 +202,54 @@ def _build_dev_track_batch(spec: dict[str, Any], *, n_units: int) -> ProcessBatc
             iz_p=float(spec.get("iz_p", 0.45)),
             menu=menu,
         )
-    assert_zero_leakage(batch, seed=seed)
+    # The dev range was checked above. Keep the plant and import guards active.
+    assert_zero_leakage(batch)
     return batch
+
+
+@torch.no_grad()
+def _run_dev_window(
+    batch: ProcessBatch,
+    controller: Any,
+    *,
+    steps: int,
+    is_mech: bool,
+    unpaired: bool = False,
+    oracle: bool = False,
+) -> tuple[np.ndarray, float]:
+    """Score a single window with the benchmark's action and loss rules, retaining fast mech steps."""
+    if not oracle and getattr(controller, "PRIVILEGED", False):
+        raise PermissionError("A privileged controller cannot be a dev-validation candidate")
+    unpaired = not oracle and (unpaired or bool(batch.meta.get("unpaired", False)))
+    state = hflash.reset(batch)
+    if oracle:
+        controller.reset(batch)
+    else:
+        controller.reset(batch.public_spec(units="normalized", unpaired=unpaired))
+
+    guard_mode = "adaptive_fast" if is_mech else "adaptive"
+    losses = torch.empty((steps, batch.n), device=batch.device, dtype=torch.float64)
+    failed = torch.empty_like(losses, dtype=torch.bool)
+    tripped = torch.empty_like(failed)
+    for k in range(steps):
+        obs = hflash.observe(batch, state, k, units="normalized", unpaired=unpaired)
+        if oracle:
+            gain = obs["gain_sign"].float()
+            sign = torch.where(gain.abs() > 0.5, gain.sign(), torch.ones_like(gain))
+            canonical, _ = controller.query(batch, state, k, sign, obs["mv_mask"].float())
+            raw_action = canonical * sign
+        else:
+            raw_action = controller.act(obs)
+        action = _normalize_action(raw_action, batch.n, batch.nmv, batch.device, batch.dtype)
+        bad_action = ~torch.isfinite(action).all(dim=-1)
+        state, out = hflash.step(batch, state, action, k, guard_mode=guard_mode)
+        losses[k] = out.loss
+        failed[k] = out.fail | bad_action | ~torch.isfinite(out.loss)
+        tripped[k] = out.trip
+
+    per_unit = window_loss(losses, failed, tripped, batch.k_first)
+    safe_pct = 100.0 * float((~(failed | tripped).any(dim=0)).double().mean().item())
+    return per_unit.cpu().numpy(), safe_pct
 
 
 @torch.no_grad()
@@ -214,21 +262,7 @@ def _compute_dev_refs(
 ) -> tuple[np.ndarray, np.ndarray]:
     run_dev = device if device.type == "cuda" else torch.device("cpu")
     b_run = batch_cpu.to(run_dev)
-    gm = "adaptive_fast" if is_mech else "adaptive"
-
-    # Paired Hold reference
-    st_h = hflash.reset(b_run)
-    dead_h = torch.zeros(b_run.n, dtype=torch.bool, device=run_dev)
-    sum_h = torch.zeros(b_run.n, dtype=torch.float32, device=run_dev)
-    u_zero = torch.zeros(b_run.n, b_run.nmv, dtype=b_run.dtype, device=run_dev)
-    for k in range(steps):
-        st_h, out_h = hflash.step(b_run, st_h, u_zero, k, guard_mode=gm)
-        dead_h = dead_h | out_h.fail | out_h.trip
-        l_k = out_h.loss.float().nan_to_num(2000.0, 2000.0, 2000.0)
-        sum_h += torch.where(dead_h, torch.full_like(l_k, 2000.0), l_k)
-    hold_losses = (sum_h / float(steps)).detach().cpu().numpy()
-
-    # Paired causal Oracle reference (unified fast AdaptiveCausalOracleM2 for both synth & mech!)
+    hold_losses, _ = _run_dev_window(b_run, Hold(), steps=steps, is_mech=is_mech)
     oracle = AdaptiveCausalOracleM2(
         horizon=60,
         replan_every=4,
@@ -237,26 +271,8 @@ def _compute_dev_refs(
         move_suppression=0.90,
         damped_move_suppression=2.80,
     )
-    oracle.reset(b_run)
-    st_o = hflash.reset(b_run)
-    dead_o = torch.zeros(b_run.n, dtype=torch.bool, device=run_dev)
-    sum_o = torch.zeros(b_run.n, dtype=torch.float32, device=run_dev)
-    s_sign = torch.ones(b_run.n, b_run.nmv, dtype=torch.float32, device=run_dev)
-    for k in range(steps):
-        obs = hflash.observe(b_run, st_o, k, units="normalized", unpaired=False)
-        mm_k = obs["mv_mask"].to(device=run_dev, dtype=torch.float32)
-        sg_k = obs["gain_sign"].to(device=run_dev, dtype=torch.float32)
-        s_sign_k = torch.where(sg_k.abs() > 0.5, sg_k.sign(), s_sign)
-        a_can, _ = oracle.query(b_run, st_o, k, s_sign_k, mm_k)
-        a_pub = (a_can.to(device=run_dev) * s_sign_k).to(dtype=b_run.dtype)
-        st_o, out_o = hflash.step(b_run, st_o, a_pub, k, guard_mode=gm)
-        dead_o = dead_o | out_o.fail | out_o.trip
-        l_k = out_o.loss.float().nan_to_num(2000.0, 2000.0, 2000.0)
-        sum_o += torch.where(dead_o, torch.full_like(l_k, 2000.0), l_k)
-    oracle_losses = (sum_o / float(steps)).detach().cpu().numpy()
-
-    # Ensure oracle_losses <= hold_losses for clean positive denominator
-    oracle_losses = np.minimum(oracle_losses, hold_losses)
+    # per_unit_recovery floors the denominator even when Oracle loses to Hold.
+    oracle_losses, _ = _run_dev_window(b_run, oracle, steps=steps, is_mech=is_mech, oracle=True)
     del b_run
     if run_dev.type == "cuda":
         torch.cuda.empty_cache()
@@ -282,6 +298,8 @@ def evaluate_dev_validation(
         cache.tracks.clear()
         cache.steps = steps
 
+    if steps <= 0 or not specs or not np.isfinite(unit_scale) or unit_scale <= 0:
+        raise ValueError("Dev validation needs positive steps, unit_scale and at least one track")
     results: dict[str, dict[str, float]] = {}
     all_scores: list[float] = []
     use_cuda_sim = (device.type == "cuda") and (sim_device != "cpu")
@@ -292,16 +310,23 @@ def evaluate_dev_validation(
         unpaired = bool(spec.get("unpaired", False))
         n_units = max(2, int(round(int(spec["n_units"]) * float(unit_scale))))
 
-        if name not in cache.tracks:
+        _assert_dev_val_seed(int(spec["seed"]))
+        if name in results:
+            raise ValueError(f"Duplicate dev track: {name}")
+        run_dev = device if use_cuda_sim else torch.device("cpu")
+        cached = cache.tracks.get(name)
+        if (cached is None or cached.spec != spec or cached.batch_cpu.n != n_units
+                or cached.reference_device != run_dev):
             batch_cpu = _build_dev_track_batch(spec, n_units=n_units)
             h_loss, o_loss = _compute_dev_refs(
                 batch_cpu,
                 steps=steps,
-                device=device if use_cuda_sim else torch.device("cpu"),
+                device=run_dev,
                 is_mech=is_mech,
             )
             cache.tracks[name] = _CachedDevTrack(
                 spec=dict(spec),
+                reference_device=run_dev,
                 batch_cpu=batch_cpu,
                 hold_losses=h_loss,
                 oracle_losses=o_loss,
@@ -309,31 +334,9 @@ def evaluate_dev_validation(
 
         tr = cache.tracks[name]
         t0 = time.time()
-        run_dev = device if use_cuda_sim else torch.device("cpu")
         b_run = tr.batch_cpu.to(run_dev)
         ctl = make_controller()
-        if is_mech:
-            # Fast GPU-native Triton DAG VM step loop (`adaptive_fast`) matching PublicRunner contract
-            st = hflash.reset(b_run)
-            spec_pub = make_spec(b_run.ncv, b_run.nmv, paired=not unpaired)
-            ctl.reset(spec_pub)
-            dead = torch.zeros(b_run.n, dtype=torch.bool, device=run_dev)
-            sum_l = torch.zeros(b_run.n, dtype=torch.float32, device=run_dev)
-            for k in range(steps):
-                obs = hflash.observe(b_run, st, k, units="normalized", unpaired=unpaired)
-                act = ctl.act(obs)
-                st, out = hflash.step(
-                    b_run, st, act.to(device=run_dev, dtype=b_run.dtype), k, guard_mode="adaptive_fast"
-                )
-                dead = dead | out.fail | out.trip
-                l_k = out.loss.float().nan_to_num(2000.0, 2000.0, 2000.0)
-                sum_l += torch.where(dead, torch.full_like(l_k, 2000.0), l_k)
-            ul = (sum_l / float(steps)).detach().cpu().numpy()
-            safe_pct = float((~dead).float().mean().item()) * 100.0
-        else:
-            res = PublicRunner(unpaired=unpaired).run([b_run], ctl, steps=steps)
-            ul = res.unit_losses.detach().cpu().numpy()
-            safe_pct = float(res.safe_pct)
+        ul, safe_pct = _run_dev_window(b_run, ctl, steps=steps, is_mech=is_mech, unpaired=unpaired)
 
         _, unit_sc, _ = per_unit_recovery(ul, tr.hold_losses, tr.oracle_losses, tau_floor=1e-3)
         sc_mean = round(float(np.mean(unit_sc)), 2)

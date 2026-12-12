@@ -9,6 +9,8 @@ import json
 import torch
 
 import hflash
+from hflash.bench.scale import BENCH_VERSION
+from hflash.control.oracle import compute_batch_sha256
 from aio.dense_apc import (
     DenseAPCController,
     DenseAPCNet,
@@ -241,7 +243,11 @@ def test_evaluate_aiogym_bench_and_prbs_fast_path(tmp_path):
     b = hflash.build(4, seed=10_000_201, dims="12x5", family="standard_v2", device="cpu")
     refs = {
         "schema": "aiogym-bench-refs/1.0",
-        "version": "AIOGym-Bench",
+        "version": BENCH_VERSION,
+        "frozen": True,
+        "batch_sha256": compute_batch_sha256([b]),
+        "hold_failed": [False] * b.n,
+        "hold_tripped": [False] * b.n,
         "suite": "synth-12x5",
         "n_units": 4,
         "n_windows": 1,

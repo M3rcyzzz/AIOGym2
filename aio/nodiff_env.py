@@ -209,7 +209,7 @@ BELIEF_G: int = 5
 
 
 def sanitize_train_seed(raw_seed: int) -> int:
-    """Map any integer seed deterministically into the disjoint training seed band [10M, 999M]."""
+    """Map any integer seed deterministically into the disjoint training seed band [10M, 150M]."""
     mixed = ((int(raw_seed) * 2654435761) ^ (int(raw_seed) >> 13) ^ 0x5A17C93) & 0x7FFFFFFF
     span = TRAIN_SEED_MAX - TRAIN_SEED_MIN + 1
     seed = TRAIN_SEED_MIN + (mixed % span)
@@ -219,7 +219,7 @@ def sanitize_train_seed(raw_seed: int) -> int:
 
 def assert_train_seed_disjoint(seed: int) -> None:
     s = int(seed)
-    for lo, hi in EVAL_SEED_RANGES:
+    for lo, hi in (*EVAL_SEED_RANGES, DEV_VAL_SEED_RANGE):
         if lo <= s <= hi:
             raise ValueError(f"Training seed {s} collides with reserved eval range [{lo}, {hi}]")
 
