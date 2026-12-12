@@ -162,7 +162,8 @@ def test_m2_bit_exact_seq_vs_step_prefix_warmup_and_clone_expand(tmp_path):
         assert float((ms_w.e1 - st_ref.ms_ema.e1).abs().max().item()) < 1e-4
         assert float((ms_w.e2 - st_ref.ms_ema.e2).abs().max().item()) < 1e-4
         assert float((p0_w.ema - st_ref.pair0.ema).abs().max().item()) < 1e-4
-        assert float((pp_w.mv_ring - st_ref.pipe.mv_ring).abs().max().item()) < 1e-4
+        assert float((net.pair_mem0._extract_km_prefix(p0_w) - net.pair_mem0._extract_km_prefix(st_ref.pair0)).abs().max().item()) < 1e-4
+        assert float((net.pipe_mem._extract_prefix(pp_w) - net.pipe_mem._extract_prefix(st_ref.pipe)).abs().max().item()) < 1e-4
         assert float((gr_w - st_ref.gram_ema).abs().max().item()) < 1e-4
 
     # Checkpoint save/load exact parity
@@ -205,8 +206,8 @@ def test_m2_end_to_end_pathology_oracle_tree_rl_and_classical_eval():
         amp=False,
         mode="policy",
         replan_every=2,
-        relinearize_every=16,
-        calm_sync_every=16,
+        relinearize_every=48,
+        calm_sync_every=32,
         do_tree=True,
         n_forks=2,
         fork_batch=2,
@@ -296,8 +297,8 @@ def test_m2_mech_dev_rollout_and_deep_6layer_parity():
         amp=False,
         mode="policy",
         replan_every=2,
-        relinearize_every=16,
-        calm_sync_every=16,
+        relinearize_every=48,
+        calm_sync_every=32,
         do_tree=True,
         n_forks=1,
         fork_batch=1,

@@ -339,6 +339,7 @@ class AdaptiveCausalOracleM2:
 
         self._ex: Optional[ExactLinearNow] = None
         self._is_mech: bool = False
+        self._is_nonlinear: bool = False
         self._eff_ms: float = self.move_suppression
         self._sr: Optional[StepResponseModel] = None
         self._solver: Optional[DMCSolver] = None
@@ -356,13 +357,16 @@ class AdaptiveCausalOracleM2:
 
     def reset(self, batch: ProcessBatch) -> None:
         self._is_mech = len(batch.mech_groups) > 0
+        self._is_nonlinear = self._is_mech
         if self._is_mech:
             self._eff_ms = self.mech_move_suppression
         else:
             fids = getattr(batch, "family_id", None)
             use_damped = False
             if fids is not None and fids.numel() > 0:
-                use_damped = any(int(f) in _DAMPED_FIDS for f in fids[:4].tolist())
+                fid_list = [int(f) for f in fids[:8].tolist()]
+                use_damped = any(f in _DAMPED_FIDS for f in fid_list)
+                self._is_nonlinear = any(f == FAMILY_IDS.get("strong_nonlinear", -1) for f in fid_list)
             self._eff_ms = self.damped_move_suppression if use_damped else self.move_suppression
 
         self._ex = ExactLinearNow(
@@ -451,10 +455,11 @@ class AdaptiveCausalOracleM2:
     def _ensure_linearized_internal(self, batch: ProcessBatch, fz: ProcessBatch, state: SimState, k: int, build_solver: bool) -> bool:
         seg = batch.seg_at(k)
         seg_changed = self._last_seg is None or not bool((seg == self._last_seg).all())
-        need_relin = self._sr is None or (build_solver and self._solver is None) or seg_changed or (k - self._last_relin_k) >= self.relinearize_every
+        eff_relin = self.relinearize_every if self._is_nonlinear else max(self.relinearize_every, 128)
+        need_relin = self._sr is None or (build_solver and self._solver is None) or seg_changed or (k - self._last_relin_k) >= eff_relin
         if not need_relin:
             return False
-        eff_h = effective_horizon(fz, self.horizon, seg=0, margin=48, max_horizon=200)
+        eff_h = effective_horizon(fz, self.horizon, seg=0, margin=40, max_horizon=160)
         sr = step_responses(fz, seg=0, k=0, horizon=eff_h, state=state, apply_public_perm=False)
         self._sr = sr
         self._last_seg = seg.clone()
@@ -480,9 +485,10 @@ class AdaptiveCausalOracleM2:
                 self._Sdq_sh = _shift_step_response(Sdq, P, integ)
             else:
                 self._Sdq_sh = None
-            # Force immediate replan on segment jump so Oracle never rides stale plan!
+            # Force immediate replan + fresh calm sync on segment jump so Oracle never rides stale plan!
             if seg_changed:
                 self._plan_u = None
+                self._yf = None
         return True
 
     @torch.no_grad()
@@ -805,13 +811,143 @@ def _run_classical_case(ctl: Any, kind: str, *, steps: int = 400, slew: float = 
 
 
 @torch.no_grad()
+def _run_classical_batched(ctl: Any, *, steps: int = 400, slew: float = 0.05, band: float = 0.05, dev: torch.device) -> dict[str, dict[str, float]]:
+    """Run all 10 classical integrating/dead-time/RHP cases in ONE batched (B=10, 1x1) rollout (10x faster!)."""
+    cases = CLASSICAL_PATHOLOGY_CASES
+    B = len(cases)
+    ctl.reset(PublicSpec(ncv=1, nmv=1, dt=1.0))
+
+    u = [0.5] * B
+    pu = [0.5] * B
+    bufs = [[0.5] * 140 for _ in range(B)]
+    x1 = [0.5] * B
+    x2 = [0.5] * B
+    v_int = [0.5] * B
+    y = [0.5] * B
+    py = [0.5] * B
+    tgt = 0.5
+    ptgt = 0.5
+    errs = np.zeros((B, steps), dtype=np.float64)
+
+    z_b = torch.zeros(B, 1, device=dev, dtype=torch.float32)
+    o_b = torch.ones(B, 1, device=dev, dtype=torch.float32)
+    lo_b = torch.full((B, 1), -10.0, device=dev, dtype=torch.float32)
+    hi_b = torch.full((B, 1), 10.0, device=dev, dtype=torch.float32)
+    ulo_b = torch.full((B, 1), -1.0, device=dev, dtype=torch.float32)
+    uhi_b = torch.full((B, 1), 1.0, device=dev, dtype=torch.float32)
+    slew_b = torch.full((B, 1), 2.0 * slew, device=dev, dtype=torch.float32)
+    pair_b = torch.ones(B, 1, 1, device=dev, dtype=torch.float32)
+    dt_b = torch.ones(B, device=dev, dtype=torch.float32)
+
+    al10 = math.exp(-1.0 / 10.0)
+    al5 = math.exp(-1.0 / 5.0)
+    al4 = math.exp(-1.0 / 4.0)
+    al16 = math.exp(-1.0 / 16.0)
+
+    for k in range(steps):
+        ptgt = tgt
+        tgt = 0.5 if k < 20 else 0.70
+        d_load = 0.0 if k < 180 else -0.10
+        obs = {
+            "cv_value": torch.tensor([[(y[i] - tgt) / band] for i in range(B)], device=dev, dtype=torch.float32),
+            "cv_prev": torch.tensor([[(py[i] - tgt) / band] for i in range(B)], device=dev, dtype=torch.float32),
+            "cv_target": z_b,
+            "cv_prev_target": torch.full((B, 1), (ptgt - tgt) / band, device=dev, dtype=torch.float32),
+            "cv_lo": lo_b,
+            "cv_hi": hi_b,
+            "cv_band": o_b,
+            "cv_tol": o_b,
+            "cv_mask": o_b,
+            "cv_is_tracked": o_b,
+            "cv_is_zone": z_b,
+            "cv_is_dv": z_b,
+            "cv_known": o_b,
+            "cv_age": z_b,
+            "cv_priority": o_b,
+            "mv_pos": torch.tensor([[2.0 * u[i] - 1.0] for i in range(B)], device=dev, dtype=torch.float32),
+            "mv_prev_pos": torch.tensor([[2.0 * pu[i] - 1.0] for i in range(B)], device=dev, dtype=torch.float32),
+            "mv_lo": ulo_b,
+            "mv_hi": uhi_b,
+            "mv_slew": slew_b,
+            "mv_mask": o_b,
+            "pairing": pair_b,
+            "gain_sign": o_b,
+            "dt": dt_b,
+        }
+        acts = ctl.act(obs).reshape(B).detach().cpu().tolist()
+        for i, kind in enumerate(cases):
+            ai = max(-1.0, min(1.0, float(acts[i])))
+            pu[i] = u[i]
+            u[i] = max(0.0, min(1.0, u[i] + ai * slew))
+            b_i = bufs[i]
+            b_i.insert(0, u[i])
+            b_i.pop()
+            py[i] = y[i]
+
+            if kind == "integ_pure":
+                v_int[i] = v_int[i] + 0.20 * (u[i] - 0.5 + d_load)
+                y[i] = v_int[i]
+            elif kind == "integ_lag10":
+                x1[i] = al10 * x1[i] + (1.0 - al10) * (u[i] - 0.5 + d_load)
+                v_int[i] = v_int[i] + 0.20 * x1[i]
+                y[i] = v_int[i]
+            elif kind == "integ_dead20":
+                v_int[i] = v_int[i] + 0.15 * (b_i[20] - 0.5 + d_load)
+                y[i] = v_int[i]
+            elif kind == "fopdt_d20_t10":
+                x1[i] = al10 * x1[i] + (1.0 - al10) * (0.5 + (b_i[20] - 0.5 + d_load))
+                y[i] = x1[i]
+            elif kind == "fopdt_d40_t10":
+                x1[i] = al10 * x1[i] + (1.0 - al10) * (0.5 + (b_i[40] - 0.5 + d_load))
+                y[i] = x1[i]
+            elif kind == "fopdt_d80_t10":
+                x1[i] = al10 * x1[i] + (1.0 - al10) * (0.5 + (b_i[80] - 0.5 + d_load))
+                y[i] = x1[i]
+            elif kind == "rhp_z10_t10":
+                inp = b_i[0] - 0.5 + d_load
+                x1[i] = al10 * x1[i] + (1.0 - al10) * inp
+                x2[i] = al5 * x2[i] + (1.0 - al5) * inp
+                y[i] = 0.5 + 4.0 * x1[i] - 3.0 * x2[i]
+            elif kind == "rhp_z25_t10":
+                inp = b_i[0] - 0.5 + d_load
+                x1[i] = al10 * x1[i] + (1.0 - al10) * inp
+                x2[i] = al5 * x2[i] + (1.0 - al5) * inp
+                y[i] = 0.5 + 7.0 * x1[i] - 6.0 * x2[i]
+            elif kind == "rhp_z25_d16":
+                inp = b_i[16] - 0.5 + d_load
+                x1[i] = al10 * x1[i] + (1.0 - al10) * inp
+                x2[i] = al5 * x2[i] + (1.0 - al5) * inp
+                y[i] = 0.5 + 7.0 * x1[i] - 6.0 * x2[i]
+            elif kind == "boiler_shrink_swell":
+                inp = b_i[8] - 0.5 + d_load
+                x1[i] = al4 * x1[i] + (1.0 - al4) * inp
+                x2[i] = al16 * x2[i] + (1.0 - al16) * inp
+                v_int[i] = v_int[i] + 0.12 * inp
+                y[i] = v_int[i] - 1.5 * (x1[i] - x2[i])
+            else:
+                raise ValueError(kind)
+            errs[i, k] = abs(y[i] - tgt) / band
+
+    return {
+        kind: {
+            "mae": float(errs[i].mean()),
+            "tail": float(errs[i, -80:].mean()),
+            "max_err": float(errs[i].max()),
+        }
+        for i, kind in enumerate(cases)
+    }
+
+
+@torch.no_grad()
 def evaluate_classical_pathologies_m2(ctl: Any, device: torch.device) -> dict[str, float]:
     """Evaluate controller on all 10 classical integrating / dead-time / RHP benchmarks (% recovery vs Hold)."""
     hold = Hold()
+    rh_all = _run_classical_batched(hold, dev=device)
+    rp_all = _run_classical_batched(ctl, dev=device)
     recs: dict[str, float] = {}
     for c in CLASSICAL_PATHOLOGY_CASES:
-        rh = _run_classical_case(hold, c, dev=device)
-        rp = _run_classical_case(ctl, c, dev=device)
+        rh = rh_all[c]
+        rp = rp_all[c]
         rec = max(-100.0, min(100.0, 100.0 * (rh["mae"] - rp["mae"]) / max(rh["mae"], 0.1)))
         recs[c] = round(float(rec), 1)
     recs["mean"] = round(float(np.mean([recs[c] for c in CLASSICAL_PATHOLOGY_CASES])), 1)
