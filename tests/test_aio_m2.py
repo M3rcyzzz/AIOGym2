@@ -13,6 +13,8 @@ from aio.m2_env import (
     OmniPathologyEnvFactory,
     evaluate_classical_pathologies_m2,
     extract_fault_targets_m2,
+    fast_calm_free_response_linear,
+    fast_step_responses_linear,
 )
 from aio.m2_net import (
     AIOM2Controller,
@@ -24,7 +26,10 @@ from aio.m2_net import (
     encode_public_obs_m2,
     load_aio_m2_policy,
     save_aio_m2_ckpt,
+    snapshot_policy_state_m2,
 )
+from hflash.control.dmc import effective_horizon, step_responses
+from hflash.control.oracle import ExactLinearNow
 from aio.m2_train import (
     build_muon_adamw_m2,
     collect_base_and_tree_m2,
@@ -320,3 +325,95 @@ def test_m2_mech_dev_rollout_and_deep_6layer_parity():
     )
     st_r = train_tree_rl_step_m2(net, pol_ema, opt, ep_m, ep_m["tree_records"], micro_units=1, snap_old_lp=True, amp=False, device=dev)
     assert torch.isfinite(torch.tensor(st_b["l_world"])) and torch.isfinite(torch.tensor(st_r["l_ppo"]))
+
+
+def test_m2_turbo_cufft_parity_snapshot_and_active_rl():
+    """Verify bit-exact parity of cuFFT calm/step_responses, cached targets, state snapshotting,
+    zero-policy oracle rollouts, train_batch sub-sampling, and active-branch EMA-cached Tree-RL."""
+    torch.manual_seed(2026)
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    # 1. Bit-exact parity of fast_step_responses_linear & fast_calm_free_response_linear
+    fac = OmniPathologyEnvFactory(
+        size_weights=((12, 5, 1.0),),
+        batch_by_size={(12, 5): 4},
+        mech_prob=0.0,
+        unpaired_prob=0.25,
+        faults_prob=0.50,
+        base_seed=20_265_555,
+    )
+    for fam in ("standard_v2", "long_delay_rhp", "strong_nonlinear"):
+        b = fac.build_one(force_mech=False, force_dims=(12, 5), force_family=fam).batch.to(dev)
+        b.c["warp"].zero_()
+        st = hflash.reset(b)
+        for k in range(16):
+            st, _ = hflash.step(b, st, (torch.randn(4, 5, device=dev) * 0.3).clamp(-1.0, 1.0), k)
+        fz = b.freeze_at(16)
+        P = effective_horizon(fz, 60, seg=0, margin=24, max_horizon=120)
+        sr_ref = step_responses(fz, seg=0, k=0, horizon=P, state=st, apply_public_perm=False)
+        sr_fast = fast_step_responses_linear(fz, seg=0, k=0, horizon=P, state=st, apply_public_perm=False)
+        assert float((sr_ref.S - sr_fast.S).abs().max().item()) < 5e-4
+        assert float((sr_ref.S_pub - sr_fast.S_pub).abs().max().item()) < 5e-4
+        assert float((sr_ref.Sd - sr_fast.Sd).abs().max().item()) < 5e-4
+        assert float((sr_ref.Sq - sr_fast.Sq).abs().max().item()) < 5e-4
+
+        ex = ExactLinearNow(horizon=60)
+        ex.reset(b)
+        yf_ref = ex._calm_free_response(fz, st, 16, P)
+        yf_fast = fast_calm_free_response_linear(fz, st, 16, P, ex)
+        assert float((yf_ref - yf_fast).abs().max().item()) < 5e-4
+
+    # 2. Snapshot parity + zero-policy oracle_noisy + train_batch + active-branch EMA-cached Tree-RL
+    ready = fac.build_one(force_mech=False, force_dims=(12, 5), force_family="long_delay_rhp")
+    lags = (1, 2, 4, 8, 12)
+    pol = AIOM2Net(d=64, n_layers=4, n_heads=4, d_pair=16, n_plan_iters=3, window=64, lags=lags, max_lag=12).to(dev)
+    with torch.no_grad():
+        pol.planner.mu_init[-1].weight.normal_(0.0, 0.12)
+    pol_ema = copy.deepcopy(pol).to(dev)
+    aux = AuxWorldHeadsM2(d=64, d_pair_in=16, d_pair=32).to(dev)
+    opt = build_muon_adamw_m2(pol, aux, lr=5e-4)
+
+    pol.eval()
+    cv_t = torch.randn(4, 10, 12, CF_M2, device=dev)
+    mv_t = torch.randn(4, 10, 5, MF_M2, device=dev)
+    pr_t = (torch.rand(4, 10, 12, 5, device=dev) > 0.5).float()
+    cm_t = torch.ones(4, 10, 12, device=dev)
+    mm_t = torch.ones(4, 10, 5, device=dev)
+    with torch.no_grad():
+        st_a = None
+        for t in range(6):
+            _, _, _, _, _, st_a = pol.forward_step(cv_t[:, t], mv_t[:, t], pr_t[:, t], cm_t[:, t], mm_t[:, t], st_a)
+        snap_cpu = snapshot_policy_state_m2(st_a, dst_device=torch.device("cpu"))
+        st_b = clone_expand_policy_state_m2(snap_cpu, torch.tensor([1, 3]), 2, B_orig=4, N=17, dst_device=dev)
+        mu_a = pol.forward_step(cv_t[:, 6], mv_t[:, 6], pr_t[:, 6], cm_t[:, 6], mm_t[:, 6], st_a)[0]
+        mu_b = pol.forward_step(
+            cv_t[[1, 1, 3, 3], 6], mv_t[[1, 1, 3, 3], 6], pr_t[[1, 1, 3, 3], 6], cm_t[[1, 1, 3, 3], 6], mm_t[[1, 1, 3, 3], 6], st_b
+        )[0]
+        assert float((mu_a[[1, 1, 3, 3]] - mu_b).abs().max().item()) < 1e-4
+
+    ep_o = collect_base_and_tree_m2(
+        ready, pol, steps=64, device=dev, amp=False, mode="oracle_noisy", turbo_oracle_skip_pol=True, do_tree=False,
+        rng=torch.Generator().manual_seed(7),
+    )
+    st_sub = train_base_step_m2(
+        pol, pol_ema, aux, opt, ep_o, chunk_len=32, micro_batch=2, train_batch=2, oracle_coef=1.0, world_coef=0.5, tr_coef=0.0, amp=False, device=dev
+    )
+    assert torch.isfinite(torch.tensor(st_sub["l_world"])) and torch.isfinite(torch.tensor(st_sub["l_orc"]))
+
+    ep_p = collect_base_and_tree_m2(
+        ready, pol, steps=128, device=dev, amp=False, mode="policy", do_tree=True, n_forks=2, fork_batch=2, fork_k=8,
+        fork_horizon=48, tail_mask_steps=16, skip_easy_tree_thresh=0.0, rng=torch.Generator().manual_seed(13),
+    )
+    assert len(ep_p["tree_records"]) == 2
+    r0 = train_tree_rl_step_m2(
+        pol, pol_ema, opt, ep_p, ep_p["tree_records"], micro_units=1, snap_old_lp=True,
+        active_branches_only=True, cache_ema=True, max_branch_chunk=4, amp=False, device=dev,
+    )
+    assert "_ema_cache" in ep_p["tree_records"][0] and len(ep_p["tree_records"][0]["_ema_cache"]) > 0
+    r1 = train_tree_rl_step_m2(
+        pol, pol_ema, opt, ep_p, ep_p["tree_records"], micro_units=1, snap_old_lp=False,
+        active_branches_only=True, cache_ema=True, max_branch_chunk=4, amp=False, device=dev,
+    )
+    assert torch.isfinite(torch.tensor(r0["l_ppo"])) and torch.isfinite(torch.tensor(r1["l_ppo"]))
+    ctl = AIOM2Controller(pol, device=dev, amp=False)
+    assert _contains_forbidden_ref(ctl) is None

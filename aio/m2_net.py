@@ -396,19 +396,26 @@ class CascadedMultiScaleMemoryM2(nn.Module):
             else torch.zeros(C, BN, device=dev, dtype=torch.float32)
         )
         chunks: list[torch.Tensor] = []
+        cached_Lc = -1
+        cached_Mt: Optional[torch.Tensor] = None
+        cached_P: Optional[torch.Tensor] = None
         with torch.amp.autocast(device_type=dev.type, enabled=False):
             for s0 in range(0, T, ema_block):
                 s1 = min(s0 + ema_block, T)
                 Lc = s1 - s0
                 u_mat = u[:, s0:s1].permute(3, 0, 2, 1).reshape(C, BN, Lc)
-                ar = torch.arange(Lc, device=dev, dtype=torch.long)
-                diff = ar[:, None] - ar[None, :]
-                causal = diff >= 0
-                d_cl = diff.clamp_min(0).float()
-                M = (gam[:, None, None] ** d_cl[None, :, :]) * one_m_g[:, None, None]
-                M = M.masked_fill(~causal[None, :, :], 0.0)
-                P_car = gam[:, None] ** (ar.float() + 1.0)[None, :]
-                e_mat = torch.bmm(u_mat, M.transpose(1, 2)) + e_c.unsqueeze(-1) * P_car.unsqueeze(1)
+                if Lc != cached_Lc:
+                    ar = torch.arange(Lc, device=dev, dtype=torch.long)
+                    diff = ar[:, None] - ar[None, :]
+                    causal = diff >= 0
+                    d_cl = diff.clamp_min(0).float()
+                    M = (gam[:, None, None] ** d_cl[None, :, :]) * one_m_g[:, None, None]
+                    M = M.masked_fill(~causal[None, :, :], 0.0)
+                    cached_Mt = M.transpose(1, 2).contiguous()
+                    cached_P = (gam[:, None] ** (ar.float() + 1.0)[None, :]).unsqueeze(1)
+                    cached_Lc = Lc
+                assert cached_Mt is not None and cached_P is not None
+                e_mat = torch.bmm(u_mat, cached_Mt) + e_c.unsqueeze(-1) * cached_P
                 e_c = e_mat[:, :, -1]
                 chunks.append(e_mat.reshape(C, B, N, Lc).permute(1, 3, 2, 0))
         return torch.cat(chunks, dim=1), e_c.transpose(0, 1).reshape(B, N, C).detach()
@@ -647,30 +654,45 @@ class GaplessLagPairMemoryM2(nn.Module):
 
         gam = self._gammas()
         one_m_g = 1.0 - gam
+        D_raw = self.d_raw
         C = self.c_ema
         N_p = B * ncv * nmv
 
         e_chunks: list[torch.Tensor] = []
-        e_c = e_carry.reshape(N_p, C).transpose(0, 1).contiguous()
+        e_c_all = e_carry.reshape(N_p, C).transpose(0, 1).contiguous()
+        e_cf = e_c_all[:D_raw]
+        e_cs = e_c_all[D_raw:]
+        gam_f, gam_s = gam[:D_raw], gam[D_raw:]
+        omg_f, omg_s = one_m_g[:D_raw], one_m_g[D_raw:]
+        cached_Lc = -1
+        Mt_f = Mt_s = Pf = Ps = None
         with torch.amp.autocast(device_type=dev.type, enabled=False):
             for s0 in range(0, T, ema_block):
                 s1 = min(s0 + ema_block, T)
                 Lc = s1 - s0
-                u_s = psi[:, s0:s1]
-                u_2 = torch.cat((u_s, u_s), dim=-1)
-                u_mat = u_2.permute(4, 0, 2, 3, 1).reshape(C, N_p, Lc)
-                ar = torch.arange(Lc, device=dev, dtype=torch.long)
-                diff = ar[:, None] - ar[None, :]
-                causal = diff >= 0
-                d_cl = diff.clamp_min(0).float()
-                M = (gam[:, None, None] ** d_cl[None, :, :]) * one_m_g[:, None, None]
-                M = M.masked_fill(~causal[None, :, :], 0.0)
-                P_car = gam[:, None] ** (ar.float() + 1.0)[None, :]
-                e_mat = torch.bmm(u_mat, M.transpose(1, 2)) + e_c.unsqueeze(-1) * P_car.unsqueeze(1)
-                e_c = e_mat[:, :, -1]
+                u_mat = psi[:, s0:s1].permute(4, 0, 2, 3, 1).reshape(D_raw, N_p, Lc)
+                if Lc != cached_Lc:
+                    ar = torch.arange(Lc, device=dev, dtype=torch.long)
+                    diff = ar[:, None] - ar[None, :]
+                    causal = diff >= 0
+                    d_cl = diff.clamp_min(0).float()
+                    Mf = ((gam_f[:, None, None] ** d_cl[None, :, :]) * omg_f[:, None, None]).masked_fill(~causal[None, :, :], 0.0)
+                    Ms = ((gam_s[:, None, None] ** d_cl[None, :, :]) * omg_s[:, None, None]).masked_fill(~causal[None, :, :], 0.0)
+                    Mt_f = Mf.transpose(1, 2).contiguous()
+                    Mt_s = Ms.transpose(1, 2).contiguous()
+                    Pf = (gam_f[:, None] ** (ar.float() + 1.0)[None, :]).unsqueeze(1)
+                    Ps = (gam_s[:, None] ** (ar.float() + 1.0)[None, :]).unsqueeze(1)
+                    cached_Lc = Lc
+                assert Mt_f is not None and Mt_s is not None and Pf is not None and Ps is not None
+                ef_mat = torch.bmm(u_mat, Mt_f) + e_cf.unsqueeze(-1) * Pf
+                es_mat = torch.bmm(u_mat, Mt_s) + e_cs.unsqueeze(-1) * Ps
+                e_cf = ef_mat[:, :, -1]
+                e_cs = es_mat[:, :, -1]
                 if need_output:
-                    e_chunks.append(e_mat.reshape(C, B, ncv, nmv, Lc).permute(1, 4, 2, 3, 0))
+                    e_cat = torch.cat((ef_mat, es_mat), dim=0)
+                    e_chunks.append(e_cat.reshape(C, B, ncv, nmv, Lc).permute(1, 4, 2, 3, 0))
 
+        e_c = torch.cat((e_cf, e_cs), dim=0)
         e_final = e_c.transpose(0, 1).reshape(B, ncv, nmv, C)
         W_p = self.max_lag + 1
         tail = k_pad[:, -self.max_lag :].permute(0, 2, 1, 3).contiguous()
@@ -893,10 +915,10 @@ class NeuralPipelineMemoryM2(nn.Module):
     ) -> torch.Tensor:
         """Edge-conditioned temporal convolution `(z_pair, m_bins_flat)` -> `delta_h_cv (B, T, ncv, d)`."""
         dt = z_pair.dtype
-        pm = (cm[..., :, None] * mm[..., None, :]).float()[..., None]
-        w_kern = self.edge_kern(self.z_norm(z_pair)).float() * pm  # (B, T, ncv, nmv, d_pipe)
-        pipe_raw = torch.einsum("btijd,btjd->btid", w_kern, m_bins_flat.float())
-        return self.out_proj(symlog(pipe_raw).to(dt)) * cm[..., None]
+        pm = (cm[..., :, None] * mm[..., None, :]).to(dt)[..., None]
+        w_kern = self.edge_kern(self.z_norm(z_pair)).to(dt) * pm  # (B, T, ncv, nmv, d_pipe)
+        pipe_raw = torch.einsum("btijd,btjd->btid", w_kern, m_bins_flat.to(dt))
+        return self.out_proj(symlog(pipe_raw.float()).to(dt)) * cm[..., None]
 
 
 # ==============================================================================
@@ -1037,6 +1059,63 @@ class PolicyStateM2:
     gram_ema: Optional[torch.Tensor]     # (B, nmv, nmv, c_gram)
     layers: list[LayerCacheV3]
     step: int
+
+
+def snapshot_policy_state_m2(
+    state: Optional[PolicyStateM2],
+    *,
+    dst_device: Optional[torch.device] = None,
+) -> Optional[PolicyStateM2]:
+    """Deep-clone `PolicyStateM2` (optionally offloaded to CPU) for zero-replay exact fork branching."""
+    if state is None:
+        return None
+    tgt_dev = state.gru_h.device if dst_device is None else dst_device
+    cross_dev = state.gru_h.device != tgt_dev
+
+    def _cp(t: torch.Tensor) -> torch.Tensor:
+        return t.detach().to(device=tgt_dev).clone()
+
+    def _cp_gp(gp: Optional[GaplessPairCache]) -> Optional[GaplessPairCache]:
+        if gp is None:
+            return None
+        return GaplessPairCache(
+            ema=_cp(gp.ema),
+            km_ring=_cp(gp.km_ring),
+            prev_cv=_cp(gp.prev_cv),
+            prev_mv=_cp(gp.prev_mv),
+            ptr=gp.ptr,
+            filled=gp.filled,
+        )
+
+    layers_cp: list[LayerCacheV3] = []
+    for lc in state.layers:
+        layers_cp.append(
+            LayerCacheV3(
+                k_ring=_cp(lc.k_ring),
+                v_ring=_cp(lc.v_ring),
+                k_lag_ring=_cp(lc.k_lag_ring),
+                v_lag_ring=_cp(lc.v_lag_ring),
+                ptr=lc.ptr,
+                filled=lc.filled,
+                lag_ptr=lc.lag_ptr,
+            )
+        )
+        if cross_dev and state.gru_h.device.type == "cuda":
+            torch.cuda.synchronize(state.gru_h.device)
+    return PolicyStateM2(
+        gru_h=_cp(state.gru_h),
+        ms_ema=CascadedEMACache(e1=_cp(state.ms_ema.e1), e2=_cp(state.ms_ema.e2)),
+        pair0=_cp_gp(state.pair0),
+        pair_mid=_cp_gp(state.pair_mid),
+        pipe=(
+            PipeRingCache(mv_ring=_cp(state.pipe.mv_ring), ptr=state.pipe.ptr, filled=state.pipe.filled)
+            if state.pipe is not None
+            else None
+        ),
+        gram_ema=_cp(state.gram_ema) if state.gram_ema is not None else None,
+        layers=layers_cp,
+        step=state.step,
+    )
 
 
 def clone_expand_policy_state_m2(
@@ -1510,7 +1589,7 @@ class AIOM2Controller:
         if self.max_batch is not None:
             eff_max_b = max(1, int(self.max_batch))
         elif self.device.type == "cuda":
-            eff_max_b = 4 if ncv >= 40 else (8 if ncv >= 20 else 16)
+            eff_max_b = 16 if ncv >= 40 else (32 if ncv >= 20 else 64)
         else:
             eff_max_b = B
 
@@ -1581,6 +1660,10 @@ class AuxWorldHeadsM2(nn.Module):
         return pair_out, cv_out, mv_out
 
 
+def _clean_state_dict_m2(sd: Mapping[str, Any]) -> dict[str, Any]:
+    return {k.replace("._orig_mod.", ".").removeprefix("_orig_mod."): v for k, v in sd.items()}
+
+
 def save_aio_m2_ckpt(
     path: str,
     policy: AIOM2Net,
@@ -1593,13 +1676,13 @@ def save_aio_m2_ckpt(
     payload: dict[str, Any] = {
         "arch": "aio_m2_omniplan",
         "policy_cfg": policy.config(),
-        "policy": policy.state_dict(),
+        "policy": _clean_state_dict_m2(policy.state_dict()),
         "meta": meta or {},
     }
     if policy_ema is not None:
-        payload["policy_ema"] = policy_ema.state_dict()
+        payload["policy_ema"] = _clean_state_dict_m2(policy_ema.state_dict())
     if aux is not None:
-        payload["aux"] = aux.state_dict()
+        payload["aux"] = _clean_state_dict_m2(aux.state_dict())
     if opt is not None:
         payload["opt"] = opt.state_dict()
     tmp = f"{path}.tmp"
@@ -1615,7 +1698,7 @@ def load_aio_m2_policy(path: str, device: torch.device | str = "cpu") -> tuple[A
     if "lags" in cfg and cfg["lags"] is not None:
         cfg["lags"] = tuple(int(x) for x in cfg["lags"])
     net = AIOM2Net(**cfg).to(device)
-    net.load_state_dict(ck["policy"], strict=True)
+    net.load_state_dict(_clean_state_dict_m2(ck["policy"]), strict=True)
     net.eval()
     return net, ck
 
@@ -1640,4 +1723,5 @@ __all__ = [
     "load_aio_m2_policy",
     "resolve_lag_bins",
     "save_aio_m2_ckpt",
+    "snapshot_policy_state_m2",
 ]
