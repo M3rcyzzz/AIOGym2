@@ -141,6 +141,7 @@ def build_muon_adamw(
         "gram_",
         "z_gram_bias",
         "plant_gate",
+        "pair_mem_mid",
     )
     non_muon_prefixes = (
         "cv_enc",
@@ -548,6 +549,7 @@ def collect_base_and_tree(
     replan_every: int = 4,
     relinearize_every: int = 32,
     calm_sync_every: int = 0,
+    move_suppression: float = 1.6,
     do_tree: bool = True,
     n_forks: int = 2,
     fork_batch: int = 16,
@@ -609,6 +611,7 @@ def collect_base_and_tree(
         replan_every=replan_every,
         relinearize_every=relinearize_every,
         calm_sync_every=calm_sync_every,
+        move_suppression=move_suppression,
     )
     use_oracle = (mode != "prbs") and (not no_oracle_tree)
     if use_oracle or bool(is_mech_b.any()):
@@ -946,6 +949,7 @@ def collect_base_and_tree(
                 replan_every=replan_every,
                 relinearize_every=relinearize_every,
                 calm_sync_every=calm_sync_every,
+                move_suppression=move_suppression,
             )
             orc_ctl.reset(orc_batch)
 
@@ -1029,9 +1033,16 @@ def collect_base_and_tree(
                     a_can_p = torch.where(is_damp[:, None], a_hold_can, a_can_p)
                     a_raw_p = torch.where(is_damp[:, None], torch.atanh(a_hold_can.clamp(-0.995, 0.995)), a_raw_p)
             elif has_damp_br and bool(is_damp.any()):
-                a_damp_can = (0.35 * torch.tanh(mu_pf)).clamp(-0.995, 0.995) * mm_p
-                a_can_p = torch.where(is_damp[:, None], a_damp_can, a_can_p)
-                a_raw_p = torch.where(is_damp[:, None], torch.atanh(a_damp_can.clamp(-0.995, 0.995)), a_raw_p)
+                # 100% realizable Safe-Hold rescue branch in Hybrid mode:
+                # brief 0.20x causal probe for t<4 when k0==0 so plant reveals blowup in dy/z_pair/plant_gate,
+                # then clean 0.0 hold for t>=4 (and all t>=0 when k0>0).
+                early_probe = (k0 == 0) and (t < 4)
+                if early_probe:
+                    a_hold_can = (0.20 * torch.tanh(mu_pf)).clamp(-0.995, 0.995) * mm_p
+                else:
+                    a_hold_can = torch.zeros_like(a_can_p)
+                a_can_p = torch.where(is_damp[:, None], a_hold_can, a_can_p)
+                a_raw_p = torch.where(is_damp[:, None], torch.atanh(a_hold_can.clamp(-0.995, 0.995)), a_raw_p)
 
             if not no_oracle_tree:
                 assert orc_idx_sim is not None and orc_batch is not None and orc_ctl is not None
@@ -1155,8 +1166,11 @@ def collect_base_and_tree(
                 hold_helps = fragile_det & (J_pol[:, damp_g] < 0.85 * J_det)
                 J_pol[:, damp_g] = torch.where(hold_helps, J_pol[:, damp_g], torch.full_like(J_pol[:, damp_g], 1e9))
         elif has_damp_br:
-            fragile_det = (trip_det > 0.5) | (J_det > 0.70 * hs_f)
-            J_pol[:, damp_g] = torch.where(fragile_det, J_pol[:, damp_g], torch.full_like(J_pol[:, damp_g], 1e9))
+            # Gate Safe-Hold strictly to true trips / severe blowups where Hold clearly rescues the unit
+            # (zero over-damping on healthy units; healthy or Oracle-solvable units still learn active control!).
+            severe_det = (trip_det > 0.5) | (J_det > 1.30 * hs_f)
+            hold_helps = severe_det & (J_pol[:, damp_g] < 0.75 * J_det)
+            J_pol[:, damp_g] = torch.where(hold_helps, J_pol[:, damp_g], torch.full_like(J_pol[:, damp_g], 1e9))
         best_g = J_pol.argmin(dim=1)  # (Bf,)
         ar_bf = torch.arange(Bf)
         J_best = J_pol[ar_bf, best_g]
@@ -1178,8 +1192,11 @@ def collect_base_and_tree(
             awr_raw = ((S_best - S_det) / 25.0).clamp(0.25, 3.5) * won.float()
             awr_w = torch.where(saved_trip | rescued_blowup, awr_raw.clamp_min(2.5), awr_raw)
         else:
+            rescued_hold = won & has_damp_br & (best_g == damp_g) & (saved_trip | (J_det > 1.30 * hs_f))
+            if bool(rescued_hold.any()):
+                adv_full[rescued_hold] = 0.0
             awr_raw = ((J_det - J_best) / (J_det - J_ref).abs().clamp_min(0.5)).clamp(0.20, 2.0) * won.float()
-            awr_w = torch.where(saved_trip, torch.full_like(awr_raw, 2.0), awr_raw)
+            awr_w = torch.where(saved_trip | rescued_hold, torch.full_like(awr_raw, 2.0), awr_raw)
         win_rate_vals.append(float(won.float().mean().item()))
 
         # Save compact tree record for parallel sequence PPO + AWR update
@@ -1785,9 +1802,9 @@ def train_tree_rl_step(
                         l_awr = (F.smooth_l1_loss(a_det_win, a_tgt_win, beta=0.08, reduction="none") * w_win).sum() / awr_denom
 
                 # 3. Bounded action-space trust region to EMA + Target-Std anchor
-                #    Relax EMA trust-region to 0.10x on rescued blowup/trip units (`awr_w > 1.5`) so
-                #    a blowing-up EMA never chains the policy back into a runaway loop!
-                kl_u_w = torch.where(awr_w > 1.5, torch.full_like(awr_w, 0.10), torch.ones_like(awr_w))[:, None, None, None]
+                #    Gently relax EMA trust-region to 0.50x on rescued blowup/trip units (`awr_w > 1.5`)
+                #    while keeping strong anti-drift anchoring everywhere else!
+                kl_u_w = torch.where(awr_w > 1.5, torch.full_like(awr_w, 0.50), torch.ones_like(awr_w))[:, None, None, None]
                 kl_j = (torch.tanh(mu) - torch.tanh(mu_ema)).square() + 0.15 * (lstd - lstd_ema).square()
                 l_kl = (kl_j * kl_u_w * b_mm).sum() / kl_denom
                 l_std = ((lstd - target_lstd).square() * b_mm).sum() / kl_denom
@@ -1954,6 +1971,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--replan-every", type=int, default=4)
     ap.add_argument("--relinearize-every", type=int, default=32)
     ap.add_argument("--calm-sync-every", type=int, default=0)
+    ap.add_argument("--move-suppression", type=float, default=1.6)
     ap.add_argument("--n-forks", type=int, default=2)
     ap.add_argument("--fork-batch-12", type=int, default=8)
     ap.add_argument("--fork-batch-24", type=int, default=4)
@@ -2060,6 +2078,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             "gram_",
             "z_gram_bias",
             "plant_gate",
+            "pair_mem_mid",
         )
         if unexp_p or unexp_e or any(not any(t in k for t in allowed_new) for k in miss_p + miss_e):
             raise RuntimeError(f"Incompatible resume ckpt: missing={miss_p} unexpected={unexp_p}")
@@ -2189,6 +2208,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 replan_every=args.replan_every,
                 relinearize_every=args.relinearize_every,
                 calm_sync_every=args.calm_sync_every,
+                move_suppression=args.move_suppression,
                 do_tree=do_tree,
                 n_forks=args.n_forks,
                 fork_batch=f_batch,

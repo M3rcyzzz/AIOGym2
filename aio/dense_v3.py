@@ -397,6 +397,250 @@ class NeuralPairMemoryV3(nn.Module):
         return z_pair, d_cv, d_mv, cache
 
 
+@dataclass
+class MidPairCache:
+    """Recurrent state for mid-network innovation-differenced `ResidualPairMemoryV3`."""
+
+    ema: torch.Tensor      # (B, ncv, nmv, c_ema)
+    km_ring: torch.Tensor  # (B, nmv, max_lag + 1, n_lags, k_p)
+    prev_cv: torch.Tensor  # (B, ncv, d)
+    prev_mv: torch.Tensor  # (B, nmv, d)
+    ptr: int
+    filled: int
+
+
+class ResidualPairMemoryV3(nn.Module):
+    """Mid-network pure-neural innovation-differenced 12-lag causal pair memory.
+
+    Operates AFTER early SpatioTemporal blocks (`li == refine_at`) where published MVs and
+    low-frequency trends have already been contextualized, and explicitly pairs current tokens
+    with their causal 1-step innovations (`h[t] - h[t-1]`, zero-init residual into `z_pair`).
+    100% pure neural (zero physics/RLS/Gram-inv formulas), exact `forward_seq == forward_step < 1e-4`.
+    """
+
+    def __init__(
+        self,
+        d: int = 320,
+        d_pair: int = 32,
+        pair_lags: tuple[int, ...] = DEFAULT_PAIR_LAGS_V3,
+        k_per_lag: int = 4,
+    ) -> None:
+        super().__init__()
+        self.d = int(d)
+        self.d_pair = int(d_pair)
+        self.pair_lags = tuple(sorted(set(int(x) for x in pair_lags if int(x) >= 1)))
+        self.n_lags = len(self.pair_lags)
+        self.max_lag = max(self.pair_lags)
+        self.k_p = int(k_per_lag)
+        self.d_raw = self.n_lags * self.k_p
+        self.c_ema = 2 * self.d_raw
+
+        self.qn = RMSNorm(self.d)
+        self.qdn = RMSNorm(self.d)
+        self.kn = RMSNorm(self.d)
+        self.kdn = RMSNorm(self.d)
+        self.q_cur = nn.Linear(self.d, self.d_raw, bias=False)
+        self.q_dif = nn.Linear(self.d, self.d_raw, bias=False)
+        self.k_cur = nn.Linear(self.d, self.d_raw, bias=False)
+        self.k_dif = nn.Linear(self.d, self.d_raw, bias=False)
+        self.cv_gate = nn.Linear(self.d, 1)
+        nn.init.zeros_(self.cv_gate.weight)
+        nn.init.constant_(self.cv_gate.bias, 0.5)
+
+        # Faster dual timescales (0.88 / 0.975 -> tau ~ 8 / 40 steps) so mid-network residual ID
+        # converges cleanly inside 96..128-step truncated contexts AND tracks mid-episode gain drift!
+        init_logits = torch.empty(self.c_ema, dtype=torch.float32)
+        init_logits[: self.d_raw] = math.log(0.88 / 0.12)
+        init_logits[self.d_raw :] = math.log(0.975 / 0.025)
+        self.decay_logits = nn.Parameter(init_logits)
+
+        self.out_proj = nn.Sequential(
+            nn.Linear(self.c_ema + self.d_pair, self.d_pair),
+            RMSNorm(self.d_pair),
+            nn.SiLU(),
+            nn.Linear(self.d_pair, self.d_pair),
+        )
+        # Zero-init output -> bit-exact warm-start identity at step 0 with full step-1 gradient into out_proj[-1]!
+        nn.init.zeros_(self.out_proj[-1].weight)
+        nn.init.zeros_(self.out_proj[-1].bias)
+
+        self.register_buffer("_lag_t", torch.tensor(self.pair_lags, dtype=torch.long), persistent=False)
+        self.register_buffer("_lag_ar", torch.arange(self.n_lags, dtype=torch.long), persistent=False)
+
+    def _gammas(self) -> torch.Tensor:
+        return torch.sigmoid(self.decay_logits.float()).clamp(0.50, 0.995)
+
+    def _extract_km_prefix(self, cache: MidPairCache) -> torch.Tensor:
+        W_p = self.max_lag + 1
+        offsets = torch.arange(self.max_lag, 0, -1, device=cache.km_ring.device, dtype=torch.long)
+        slots = (cache.ptr - offsets) % W_p
+        pref = cache.km_ring.index_select(2, slots).permute(0, 2, 1, 3, 4)
+        valid = (offsets <= cache.filled).to(pref.dtype)[None, :, None, None, None]
+        return pref * valid
+
+    def forward_seq(
+        self,
+        h_cv: torch.Tensor,
+        h_mv: torch.Tensor,
+        z_pair: torch.Tensor,
+        cm: torch.Tensor,
+        mm: torch.Tensor,
+        *,
+        pair_state0: Optional[MidPairCache] = None,
+        ema_block: int = 128,
+    ) -> tuple[torch.Tensor, MidPairCache]:
+        B, T, ncv, _ = h_cv.shape
+        nmv = h_mv.shape[2]
+        dev, dt = h_cv.device, h_cv.dtype
+
+        if pair_state0 is not None and pair_state0.filled > 0:
+            cv_prev = torch.cat((pair_state0.prev_cv[:, None].to(device=dev, dtype=dt), h_cv[:, :-1]), dim=1)
+            mv_prev = torch.cat((pair_state0.prev_mv[:, None].to(device=dev, dtype=dt), h_mv[:, :-1]), dim=1)
+        else:
+            cv_prev = torch.cat((h_cv[:, :1], h_cv[:, :-1]), dim=1)
+            mv_prev = torch.cat((h_mv[:, :1], h_mv[:, :-1]), dim=1)
+
+        dh_cv = (h_cv - cv_prev) * cm[..., None]
+        dh_mv = (h_mv - mv_prev) * mm[..., None]
+
+        qn_c = self.qn(h_cv)
+        dn_c = self.qdn(dh_cv)
+        q = torch.tanh(self.q_cur(qn_c) + self.q_dif(dn_c)).reshape(B, T, ncv, self.n_lags, self.k_p)
+        g_cv = torch.sigmoid(self.cv_gate(dn_c)).reshape(B, T, ncv, 1, 1)
+        q_g = (q * g_cv) * cm[..., None, None]
+
+        kn_m = self.kn(h_mv)
+        dm_m = self.kdn(dh_mv)
+        k = torch.tanh(self.k_cur(kn_m) + self.k_dif(dm_m)).reshape(B, T, nmv, self.n_lags, self.k_p) * mm[..., None, None]
+
+        if pair_state0 is not None:
+            km_pref = self._extract_km_prefix(pair_state0).to(device=dev, dtype=k.dtype)
+            e_carry = pair_state0.ema.to(device=dev, dtype=torch.float32)
+            prev_filled = pair_state0.filled
+        else:
+            km_pref = k.new_zeros(B, self.max_lag, nmv, self.n_lags, self.k_p)
+            e_carry = torch.zeros(B, ncv, nmv, self.c_ema, device=dev, dtype=torch.float32)
+            prev_filled = 0
+
+        k_pad = torch.cat((km_pref, k), dim=1)
+        t_idx = torch.arange(T, device=dev, dtype=torch.long)[:, None] + self.max_lag - self._lag_t[None, :]
+        k_pad_t = k_pad.permute(0, 3, 1, 2, 4)
+        idx_exp = t_idx.transpose(0, 1)[None, :, :, None, None].expand(B, self.n_lags, T, nmv, self.k_p)
+        k_lag = torch.gather(k_pad_t, 2, idx_exp).permute(0, 2, 3, 1, 4)
+
+        psi = (q_g.unsqueeze(3) * k_lag.unsqueeze(2)).reshape(B, T, ncv, nmv, self.d_raw).float()
+        pair_m = (cm[..., :, None] * mm[..., None, :]).float()
+        psi = psi * pair_m[..., None]
+
+        gam = self._gammas()
+        one_m_g = 1.0 - gam
+        C = self.c_ema
+        N_p = B * ncv * nmv
+
+        e_chunks: list[torch.Tensor] = []
+        e_c = e_carry.reshape(N_p, C).transpose(0, 1).contiguous()
+        with torch.amp.autocast(device_type=dev.type, enabled=False):
+            for s0 in range(0, T, ema_block):
+                s1 = min(s0 + ema_block, T)
+                Lc = s1 - s0
+                u_s = psi[:, s0:s1]
+                u_2 = torch.cat((u_s, u_s), dim=-1)
+                u_mat = u_2.permute(4, 0, 2, 3, 1).reshape(C, N_p, Lc)
+                ar = torch.arange(Lc, device=dev, dtype=torch.long)
+                diff = ar[:, None] - ar[None, :]
+                causal = diff >= 0
+                d_cl = diff.clamp_min(0).float()
+                M = (gam[:, None, None] ** d_cl[None, :, :]) * one_m_g[:, None, None]
+                M = M.masked_fill(~causal[None, :, :], 0.0)
+                P_car = gam[:, None] ** (ar.float() + 1.0)[None, :]
+                e_mat = torch.bmm(u_mat, M.transpose(1, 2)) + e_c.unsqueeze(-1) * P_car.unsqueeze(1)
+                e_c = e_mat[:, :, -1]
+                e_chunks.append(e_mat.reshape(C, B, ncv, nmv, Lc).permute(1, 4, 2, 3, 0))
+
+        e_final = e_c.transpose(0, 1).reshape(B, ncv, nmv, C)
+        W_p = self.max_lag + 1
+        tail = k_pad[:, -self.max_lag :].permute(0, 2, 1, 3, 4).contiguous()
+        ring = tail.new_zeros(B, nmv, W_p, self.n_lags, self.k_p)
+        ring[:, :, : self.max_lag] = tail
+        end_cache = MidPairCache(
+            ema=e_final.detach(),
+            km_ring=ring.detach(),
+            prev_cv=h_cv[:, -1].detach(),
+            prev_mv=h_mv[:, -1].detach(),
+            ptr=self.max_lag % W_p,
+            filled=min(prev_filled + T, self.max_lag),
+        )
+
+        e_seq = torch.cat(e_chunks, dim=1)
+        pm = (cm[..., :, None] * mm[..., None, :])[..., None].to(dt)
+        upd = self.out_proj(torch.cat((e_seq.to(dt), z_pair), dim=-1))
+        return (z_pair + upd) * pm, end_cache
+
+    def forward_step(
+        self,
+        h_cv: torch.Tensor,
+        h_mv: torch.Tensor,
+        z_pair: torch.Tensor,
+        cm: torch.Tensor,
+        mm: torch.Tensor,
+        cache: Optional[MidPairCache],
+    ) -> tuple[torch.Tensor, MidPairCache]:
+        B, _, ncv, _ = h_cv.shape
+        nmv = h_mv.shape[2]
+        dev, dt = h_cv.device, h_cv.dtype
+        W_p = self.max_lag + 1
+
+        if cache is None:
+            cache = MidPairCache(
+                ema=torch.zeros(B, ncv, nmv, self.c_ema, device=dev, dtype=torch.float32),
+                km_ring=h_mv.new_zeros(B, nmv, W_p, self.n_lags, self.k_p),
+                prev_cv=h_cv.new_zeros(B, ncv, self.d),
+                prev_mv=h_mv.new_zeros(B, nmv, self.d),
+                ptr=0,
+                filled=0,
+            )
+
+        if cache.filled > 0:
+            dh_cv = (h_cv[:, 0] - cache.prev_cv.to(device=dev, dtype=dt)) * cm[:, 0, :, None]
+            dh_mv = (h_mv[:, 0] - cache.prev_mv.to(device=dev, dtype=dt)) * mm[:, 0, :, None]
+        else:
+            dh_cv = torch.zeros_like(h_cv[:, 0])
+            dh_mv = torch.zeros_like(h_mv[:, 0])
+
+        qn_c = self.qn(h_cv[:, 0])
+        dn_c = self.qdn(dh_cv)
+        q = torch.tanh(self.q_cur(qn_c) + self.q_dif(dn_c)).reshape(B, ncv, self.n_lags, self.k_p)
+        g_cv = torch.sigmoid(self.cv_gate(dn_c)).reshape(B, ncv, 1, 1)
+        q_g = (q * g_cv) * cm[:, 0, :, None, None]
+
+        kn_m = self.kn(h_mv[:, 0])
+        dm_m = self.kdn(dh_mv)
+        k_cur = torch.tanh(self.k_cur(kn_m) + self.k_dif(dm_m)).reshape(B, nmv, self.n_lags, self.k_p) * mm[:, 0, :, None, None]
+
+        ptr = cache.ptr
+        slots = (ptr - self._lag_t) % W_p
+        valid = (self._lag_t <= cache.filled).to(k_cur.dtype)
+        k_lag = cache.km_ring[:, :, slots, self._lag_ar, :] * valid[None, None, :, None]
+
+        cache.km_ring[:, :, ptr] = k_cur
+        cache.prev_cv = h_cv[:, 0].detach()
+        cache.prev_mv = h_mv[:, 0].detach()
+        cache.ptr = (ptr + 1) % W_p
+        cache.filled = min(cache.filled + 1, self.max_lag)
+
+        psi = (q_g.unsqueeze(2) * k_lag.unsqueeze(1)).reshape(B, ncv, nmv, self.d_raw).float()
+        pair_m = (cm[:, 0, :, None] * mm[:, 0, None, :]).float()
+        psi = psi * pair_m[..., None]
+
+        gam = self._gammas()
+        u_step = torch.cat((psi, psi), dim=-1)
+        cache.ema = gam * cache.ema + (1.0 - gam) * u_step
+
+        pm = (cm[:, 0, :, None] * mm[:, 0, None, :])[..., None].to(dt)
+        upd = self.out_proj(torch.cat((cache.ema.to(dt), z_pair[:, 0]), dim=-1))
+        return ((z_pair[:, 0] + upd) * pm).unsqueeze(1), cache
+
+
 class PairRefinerV3(nn.Module):
     """Mid-network pure neural outer-product update refining 2D `z_pair` from deep temporal tokens."""
 
@@ -646,6 +890,7 @@ class PolicyStateV3:
     layers: list[LayerCacheV3]
     step: int
     gram_ema: Optional[torch.Tensor] = None  # (B, nmv, nmv, c_gram)
+    pair_mid: Optional[MidPairCache] = None
 
 
 def clone_expand_policy_state(
@@ -723,7 +968,26 @@ def clone_expand_policy_state(
     if state.gram_ema is not None:
         gram_new = _move_and_expand(state.gram_ema[idx], batch_dim=0)
 
-    return PolicyStateV3(gru_h=gh, ms_ema=ms, pair=pair_new, layers=layers_new, step=state.step, gram_ema=gram_new)
+    pair_mid_new: Optional[MidPairCache] = None
+    if state.pair_mid is not None:
+        pair_mid_new = MidPairCache(
+            ema=_move_and_expand(state.pair_mid.ema[idx], batch_dim=0),
+            km_ring=_move_and_expand(state.pair_mid.km_ring[idx], batch_dim=0),
+            prev_cv=_move_and_expand(state.pair_mid.prev_cv[idx], batch_dim=0),
+            prev_mv=_move_and_expand(state.pair_mid.prev_mv[idx], batch_dim=0),
+            ptr=state.pair_mid.ptr,
+            filled=state.pair_mid.filled,
+        )
+
+    return PolicyStateV3(
+        gru_h=gh,
+        ms_ema=ms,
+        pair=pair_new,
+        layers=layers_new,
+        step=state.step,
+        gram_ema=gram_new,
+        pair_mid=pair_mid_new,
+    )
 
 
 class SpatioTemporalBlockV3(nn.Module):
@@ -1118,10 +1382,12 @@ class DenseAPCNetV3(nn.Module):
         self.ms_mem = LearnedMultiScaleMemory(d)
 
         # 12-lag pure neural pair memory + MV-MV co-movement Gram memory + 2-stage Pairformer axial edge decoupling
+        # + mid-network innovation-differenced residual pair memory (`pair_mem_mid`)
         self.pair_mem = NeuralPairMemoryV3(d=d, d_pair=d_pair, pair_lags=self.pair_lags)
         self.mv_gram = NeuralMVGramV3(d=d, d_gram=16, k_gram=8)
         self.pair_axial0 = AxialPairMixV3(d_pair=d_pair, d_gram=16)
         self.pair_refiner = PairRefinerV3(d=d, d_pair=d_pair)
+        self.pair_mem_mid = ResidualPairMemoryV3(d=d, d_pair=d_pair, pair_lags=self.pair_lags)
         self.pair_axial1 = AxialPairMixV3(d_pair=d_pair, d_gram=16)
 
         self.blocks = nn.ModuleList(
@@ -1295,6 +1561,22 @@ class DenseAPCNetV3(nn.Module):
         for li, blk in enumerate(self.blocks):
             if li == self.refine_at:
                 z_pair = self.pair_refiner(x[:, :, :ncv], x[:, :, ncv:], z_pair, cv_mask, mv_mask)
+                if use_ckpt:
+                    z_pair = torch.utils.checkpoint.checkpoint(
+                        lambda hc_, hm_, zp_, cm_, mm_: self.pair_mem_mid.forward_seq(
+                            hc_, hm_, zp_, cm_, mm_
+                        )[0],
+                        x[:, :, :ncv],
+                        x[:, :, ncv:],
+                        z_pair,
+                        cv_mask,
+                        mv_mask,
+                        use_reentrant=False,
+                    )
+                else:
+                    z_pair, _ = self.pair_mem_mid.forward_seq(
+                        x[:, :, :ncv], x[:, :, ncv:], z_pair, cv_mask, mv_mask
+                    )
                 z_pair = self.pair_axial1(z_pair, cv_mask, mv_mask, z_gram=z_gram)
             if use_ckpt:
                 x = torch.utils.checkpoint.checkpoint(
@@ -1341,6 +1623,7 @@ class DenseAPCNetV3(nn.Module):
             ms_ema0: Optional[torch.Tensor] = None
             pair_cache: Optional[PairCache] = None
             gram_ema0: Optional[torch.Tensor] = None
+            pair_mid_cache: Optional[MidPairCache] = None
             layer_caches: list[Optional[LayerCacheV3]] = [None] * self.n_layers
             step = 0
         else:
@@ -1348,6 +1631,7 @@ class DenseAPCNetV3(nn.Module):
             ms_ema0 = state.ms_ema
             pair_cache = state.pair
             gram_ema0 = state.gram_ema
+            pair_mid_cache = state.pair_mid
             layer_caches = list(state.layers)
             step = state.step
 
@@ -1367,9 +1651,13 @@ class DenseAPCNetV3(nn.Module):
 
         pair_sym = self._build_pair_sym(pairing[:, None])
         new_caches: list[LayerCacheV3] = []
+        pair_mid_next: Optional[MidPairCache] = pair_mid_cache
         for li, (blk, lc) in enumerate(zip(self.blocks, layer_caches)):
             if li == self.refine_at:
                 z_pair = self.pair_refiner(x[:, :, :ncv], x[:, :, ncv:], z_pair, cv_mask[:, None], mv_mask[:, None])
+                z_pair, pair_mid_next = self.pair_mem_mid.forward_step(
+                    x[:, :, :ncv], x[:, :, ncv:], z_pair, cv_mask[:, None], mv_mask[:, None], pair_mid_cache
+                )
                 z_pair = self.pair_axial1(z_pair, cv_mask[:, None], mv_mask[:, None], z_gram=z_gram)
             x, nlc = blk.forward_step(x, on, pair_sym, z_pair, ncv, lc, step, z_gram=z_gram)
             new_caches.append(nlc)
@@ -1384,7 +1672,15 @@ class DenseAPCNetV3(nn.Module):
             h_cv,
             h_mv,
             z_pair[:, 0],
-            PolicyStateV3(gru_h=gru_hn, ms_ema=ms_next, pair=pair_next, layers=new_caches, step=step + 1, gram_ema=gram_next),
+            PolicyStateV3(
+                gru_h=gru_hn,
+                ms_ema=ms_next,
+                pair=pair_next,
+                layers=new_caches,
+                step=step + 1,
+                gram_ema=gram_next,
+                pair_mid=pair_mid_next,
+            ),
         )
 
     def config(self) -> dict[str, Any]:
@@ -1573,6 +1869,7 @@ def load_dense_v3_policy(path: str, device: torch.device | str = "cpu") -> tuple
         "gram_",
         "z_gram_bias",
         "plant_gate",
+        "pair_mem_mid",
     )
     if unexpected or any(not any(tag in k for tag in allowed_new) for k in missing):
         raise RuntimeError(f"Incompatible DenseAPCNetV3 checkpoint: missing={missing} unexpected={unexpected}")
@@ -1591,10 +1888,12 @@ __all__ = [
     "LearnedMultiScaleMemory",
     "LOG_STD_MAX",
     "LOG_STD_MIN",
+    "MidPairCache",
     "NeuralMVGramV3",
     "NeuralPairMemoryV3",
     "PairRefinerV3",
     "PolicyStateV3",
+    "ResidualPairMemoryV3",
     "SpatioTemporalBlockV3",
     "clone_expand_policy_state",
     "encode_public_obs",
