@@ -768,6 +768,7 @@ def test_all_five_wrappers():
 def test_pr3_realism_families_and_builder_speedups():
     from hflash.bench.suites import MECH_INDUSTRIAL_DRIFT_VALVES
     from hflash.plants.mech_builder import next_mech_window
+    from hflash.plants.prior import Menu
 
     # 1. All 4 new industrial physics families + universal_v3 mixture build cleanly and roll out finite
     for fam in ("ill_conditioned_rga", "split_range_cascade", "async_lab_fouling", "safety_trip_unstable"):
