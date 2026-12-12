@@ -79,6 +79,14 @@ from aio.m2_net import (
     save_aio_m2_ckpt,
     snapshot_policy_state_m2,
 )
+from aio.m3_net import (
+    AIOM3Controller,
+    AIOM3Net,
+    SurpriseCacheM3,
+    clone_expand_policy_state_m3,
+    save_aio_m3_ckpt,
+    snapshot_policy_state_m3,
+)
 from aio.nodiff_env import AsyncBatchPrefetcher, ReadyBatch, assert_zero_leakage
 from aio.train import MuonAdamW
 from hflash.bench.pack import thaw_pack
@@ -125,18 +133,22 @@ def build_muon_adamw_m2(
         "z_gram_bias",
         "pair_mem_mid",
         "pipe_mem",
+        "surprise_mod",
         "planner.att_",
         "planner.mu_init",
         "planner.delta_mu",
+        "planner.scale_gate",
     )
     non_muon_prefixes = (
         "cv_enc",
         "mv_enc",
         "type_emb",
         "gru",
+        "world_pred",
         "planner.mu_",
         "planner.delta_mu",
         "planner.plant_gate",
+        "planner.scale_gate",
         "planner.log_std_head",
     )
 
@@ -189,6 +201,87 @@ def build_muon_adamw_m2(
     if not use_muon:
         return torch.optim.AdamW(groups, lr=lr, betas=(0.9, 0.95))
     return MuonAdamW(groups, lr=lr)
+
+
+def _is_m3(policy: nn.Module) -> bool:
+    return isinstance(policy, AIOM3Net) or hasattr(policy, "surprise_mod")
+
+
+def _snapshot_policy_state(policy: nn.Module, state: Any, *, dst_device: Optional[torch.device] = None) -> Any:
+    if _is_m3(policy):
+        return snapshot_policy_state_m3(state, dst_device=dst_device)
+    return snapshot_policy_state_m2(state, dst_device=dst_device)
+
+
+def _clone_expand_policy_state(
+    policy: nn.Module,
+    state: Any,
+    idx_b: torch.Tensor,
+    K: int,
+    *,
+    B_orig: int,
+    N: int,
+    dst_device: Optional[torch.device] = None,
+) -> Any:
+    if _is_m3(policy):
+        return clone_expand_policy_state_m3(state, idx_b, K, B_orig=B_orig, N=N, dst_device=dst_device)
+    return clone_expand_policy_state_m2(state, idx_b, K, B_orig=B_orig, N=N, dst_device=dst_device)
+
+
+def _warmup_prefix_any(
+    policy: nn.Module,
+    cv_obs: torch.Tensor,
+    mv_obs: torch.Tensor,
+    pair: torch.Tensor,
+    cm: torch.Tensor,
+    mm: torch.Tensor,
+) -> tuple[torch.Tensor, CascadedEMACache, GaplessPairCache, PipeRingCache, torch.Tensor, Optional[SurpriseCacheM3]]:
+    res = policy.warmup_prefix_state(cv_obs, mv_obs, pair, cm, mm)
+    if len(res) == 6:
+        return res[0], res[1], res[2], res[3], res[4], res[5]
+    return res[0], res[1], res[2], res[3], res[4], None
+
+
+def _forward_seq_any(
+    policy: nn.Module,
+    cv_obs: torch.Tensor,
+    mv_obs: torch.Tensor,
+    pair: torch.Tensor,
+    cm: torch.Tensor,
+    mm: torch.Tensor,
+    *,
+    gru_h0: Optional[torch.Tensor] = None,
+    ms_ema0: Optional[CascadedEMACache] = None,
+    pair0_state0: Optional[GaplessPairCache] = None,
+    pipe_state0: Optional[PipeRingCache] = None,
+    gram_ema0: Optional[torch.Tensor] = None,
+    surprise_state0: Optional[SurpriseCacheM3] = None,
+    t_offset: int = 0,
+    grad_ckpt: bool = False,
+    sync_layers: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, list[torch.Tensor], Optional[torch.Tensor]]:
+    kw: dict[str, Any] = dict(
+        gru_h0=gru_h0,
+        ms_ema0=ms_ema0,
+        pair0_state0=pair0_state0,
+        pipe_state0=pipe_state0,
+        gram_ema0=gram_ema0,
+        t_offset=t_offset,
+        grad_ckpt=grad_ckpt,
+        sync_layers=sync_layers,
+    )
+    if _is_m3(policy):
+        kw["surprise_state0"] = surprise_state0
+        out = policy.forward_seq(cv_obs, mv_obs, pair, cm, mm, **kw)
+        return out[0], out[1], out[2], out[3], out[4], out[5], out[6]
+    out = policy.forward_seq(cv_obs, mv_obs, pair, cm, mm, **kw)
+    return out[0], out[1], out[2], out[3], out[4], out[5], None
+
+
+def _make_controller(policy: nn.Module, *, device: torch.device, amp: bool = True) -> Any:
+    if _is_m3(policy):
+        return AIOM3Controller(policy, device=device, amp=amp)
+    return AIOM2Controller(policy, device=device, amp=amp)
 
 
 def _tier_lookup(ncv: int, tbl: dict[int, int], default: int) -> int:
@@ -320,6 +413,7 @@ def collect_base_and_tree_m2(
     mm_seq = torch.zeros(B, steps, nmv, dtype=torch.float16, device=buf_dev)
     oracle_can_seq = torch.zeros(B, steps, nmv, dtype=torch.float32, device=buf_dev)
     oracle_plan_seq = torch.zeros(B, steps, nmv, 5, dtype=torch.float16, device=buf_dev)
+    a_exec_seq = torch.zeros(B, steps, nmv, dtype=torch.float16, device=buf_dev)
 
     keff_seq = torch.zeros(B, steps, ncv, nmv, dtype=torch.float16, device=buf_dev)
     sprof_seq = torch.zeros(B, steps, ncv, nmv, 4, dtype=torch.float16, device=buf_dev)
@@ -380,7 +474,7 @@ def collect_base_and_tree_m2(
                 {
                     "k0": int(k),
                     "st": st.clone(),
-                    "pol_st": snapshot_policy_state_m2(pol_state, dst_device=snap_pol_dev) if (k > 0 and pol_state is not None) else None,
+                    "pol_st": _snapshot_policy_state(policy, pol_state, dst_device=snap_pol_dev) if (k > 0 and pol_state is not None) else None,
                     "prev_act": prev_act_pub.cpu().clone(),
                     "dead_so_far": dead.clone(),
                 }
@@ -465,6 +559,7 @@ def collect_base_and_tree_m2(
         pair_seq[:, k] = pair.half().to(device=buf_dev)
         cm_seq[:, k] = cm.half().to(device=buf_dev)
         mm_seq[:, k] = mm.half().to(device=buf_dev)
+        a_exec_seq[:, k] = a_can.half().to(device=buf_dev)
 
         sr_t = oracle.extract_step_response_targets(cur_batch, s_sign, mm, k_env)
         if sr_t is not None:
@@ -498,6 +593,7 @@ def collect_base_and_tree_m2(
         mm_seq = mm_seq.cpu()
         oracle_can_seq = oracle_can_seq.cpu()
         oracle_plan_seq = oracle_plan_seq.cpu()
+        a_exec_seq = a_exec_seq.cpu()
         keff_seq = keff_seq.cpu()
         sprof_seq = sprof_seq.cpu()
         is_rhp_seq = is_rhp_seq.cpu()
@@ -633,11 +729,11 @@ def collect_base_and_tree_m2(
         # Zero-replay exact PolicyStateM2 expansion from direct snapshot (eliminates 256..448 serial replay steps!)
         if k0 > 0:
             if snap.get("pol_st") is not None:
-                sub_pol_st = clone_expand_policy_state_m2(
-                    snap["pol_st"], idx_b, K_pol, B_orig=B, N=N_tok, dst_device=device
+                sub_pol_st = _clone_expand_policy_state(
+                    policy, snap["pol_st"], idx_b, K_pol, B_orig=B, N=N_tok, dst_device=device
                 )
             else:
-                st_rec: Optional[PolicyStateM2] = None
+                st_rec: Any = None
                 with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp and device.type == "cuda"):
                     for kr in range(k0):
                         _, _, _, _, _, st_rec = policy.forward_step(
@@ -648,7 +744,7 @@ def collect_base_and_tree_m2(
                             mm_seq[idx_b, kr].to(device=device, dtype=torch.float32),
                             st_rec,
                         )
-                sub_pol_st = clone_expand_policy_state_m2(st_rec, torch.arange(Bf, dtype=torch.long), K_pol, B_orig=Bf, N=N_tok, dst_device=device)
+                sub_pol_st = _clone_expand_policy_state(policy, st_rec, torch.arange(Bf, dtype=torch.long), K_pol, B_orig=Bf, N=N_tok, dst_device=device)
                 del st_rec
         else:
             sub_pol_st = None
@@ -961,6 +1057,7 @@ def collect_base_and_tree_m2(
         "mm": mm_seq,
         "oracle_can": oracle_can_seq,
         "oracle_plan": oracle_plan_seq,
+        "a_exec": a_exec_seq,
         "keff": keff_seq,
         "sprof": sprof_seq,
         "is_rhp": is_rhp_seq,
@@ -1225,34 +1322,36 @@ def train_base_step_m2(
         if tr_coef > 0.0:
             with torch.no_grad(), torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp and device.type == "cuda"):
                 if s_start > 0:
-                    e_gh0, e_ms0, e_p0, e_pp0, e_gr0 = policy_ema.warmup_prefix_state(
-                        cv_obs[:, :s_start], mv_obs[:, :s_start], pair[:, :s_start], cm_full[:, :s_start], mm_full[:, :s_start]
+                    e_gh0, e_ms0, e_p0, e_pp0, e_gr0, e_su0 = _warmup_prefix_any(
+                        policy_ema, cv_obs[:, :s_start], mv_obs[:, :s_start], pair[:, :s_start], cm_full[:, :s_start], mm_full[:, :s_start]
                     )
                     _cuda_sync_yield(device, wddm_yield_ms)
                 else:
-                    e_gh0 = e_ms0 = e_p0 = e_pp0 = e_gr0 = None
-                mu_e, _, _, _, _, _ = policy_ema.forward_seq(
+                    e_gh0 = e_ms0 = e_p0 = e_pp0 = e_gr0 = e_su0 = None
+                mu_e, _, _, _, _, _, _ = _forward_seq_any(
+                    policy_ema,
                     cv_obs[:, s_start:t1], mv_obs[:, s_start:t1], pair[:, s_start:t1], cm_full[:, s_start:t1], mm_full[:, s_start:t1],
-                    gru_h0=e_gh0, ms_ema0=e_ms0, pair0_state0=e_p0, pipe_state0=e_pp0, gram_ema0=e_gr0,
+                    gru_h0=e_gh0, ms_ema0=e_ms0, pair0_state0=e_p0, pipe_state0=e_pp0, gram_ema0=e_gr0, surprise_state0=e_su0,
                     t_offset=s_start, sync_layers=sync_layers,
                 )
                 a_ema = torch.tanh(mu_e[:, ctx:].float()) * mm_full[:, t0:t1]
-                del mu_e, e_gh0, e_ms0, e_p0, e_pp0, e_gr0
+                del mu_e, e_gh0, e_ms0, e_p0, e_pp0, e_gr0, e_su0
             _cuda_sync_yield(device, wddm_yield_ms)
 
         if s_start > 0:
             with torch.no_grad(), torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp and device.type == "cuda"):
-                gh0, ms0, p0, pp0, gr0 = policy.warmup_prefix_state(
-                    cv_obs[:, :s_start], mv_obs[:, :s_start], pair[:, :s_start], cm_full[:, :s_start], mm_full[:, :s_start]
+                gh0, ms0, p0, pp0, gr0, su0 = _warmup_prefix_any(
+                    policy, cv_obs[:, :s_start], mv_obs[:, :s_start], pair[:, :s_start], cm_full[:, :s_start], mm_full[:, :s_start]
                 )
             _cuda_sync_yield(device, wddm_yield_ms)
         else:
-            gh0 = ms0 = p0 = pp0 = gr0 = None
+            gh0 = ms0 = p0 = pp0 = gr0 = su0 = None
 
         with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp and device.type == "cuda"):
-            mu_w, lstd_w, hcv_w, hmv_w, zp_w, mus_w = policy.forward_seq(
+            mu_w, lstd_w, hcv_w, hmv_w, zp_w, mus_w, dy0_w = _forward_seq_any(
+                policy,
                 cv_obs[:, s_start:t1], mv_obs[:, s_start:t1], pair[:, s_start:t1], cm_full[:, s_start:t1], mm_full[:, s_start:t1],
-                gru_h0=gh0, ms_ema0=ms0, pair0_state0=p0, pipe_state0=pp0, gram_ema0=gr0,
+                gru_h0=gh0, ms_ema0=ms0, pair0_state0=p0, pipe_state0=pp0, gram_ema0=gr0, surprise_state0=su0,
                 t_offset=s_start, grad_ckpt=True, sync_layers=sync_layers,
             )
         _cuda_sync_yield(device, wddm_yield_ms)
@@ -1266,6 +1365,37 @@ def train_base_step_m2(
         a_det = torch.tanh(mu) * mm
 
         l_world, w_stats = _compute_world_and_plan_loss_m2(aux, h_cv, h_mv, z_pair, ep, b_sl, t0, t1, device, plan_coef=plan_coef)
+
+        # M.3 self-supervised public predictive-surprise & pre-calibrated deployable world head losses (100% free public targets!)
+        if _is_m3(policy):
+            cm_sl = cm_full[:, t0:t1]
+            t_idx_m3 = torch.arange(t0, t1, device=device)
+            sw_k = int(ep.get("switch_k", 0))
+            if dy0_w is not None:
+                dy0_sl = dy0_w[:, ctx:].float()
+                dy_pub_sl = cv_obs[:, t0:t1, :, 1].float()
+                m_s = (t_idx_m3 >= 1) & ((t_idx_m3 != sw_k) if sw_k > 0 else torch.ones_like(t_idx_m3, dtype=torch.bool))
+                m_surp = m_s.float()[None, :, None] * cm_sl
+                l_surp = (F.smooth_l1_loss(dy0_sl, dy_pub_sl, beta=0.20, reduction="none") * m_surp).sum() / m_surp.sum().clamp_min(1.0)
+                l_world = l_world + 0.40 * l_surp
+            if "a_exec" in ep and hasattr(policy, "predict_public_world"):
+                a_ex_sl = ep["a_exec"][b_sl, t0:t1].to(device=device, dtype=torch.float32)
+                w_pred = policy.predict_public_world(h_cv, z_pair, a_ex_sl, cm_sl, mm)
+                yt_f = ep["yt_bandf"][b_sl].to(device=device, dtype=torch.float32)
+                T_e = ep["T"]
+                wp_losses = []
+                for hi_w, h_off_w in enumerate((1, 4, 16)):
+                    tf_w = (t_idx_m3 + h_off_w).clamp_max(T_e - 1)
+                    vh_w = (t_idx_m3 + h_off_w) < T_e
+                    if sw_k > 0:
+                        vh_w = vh_w & ~((t_idx_m3 < sw_k) & ((t_idx_m3 + h_off_w) >= sw_k))
+                    mw_w = vh_w.float()[None, :, None] * cm_sl
+                    dy_t_w = (yt_f[:, tf_w] - yt_f[:, t0:t1]).clamp(-20.0, 20.0)
+                    wp_losses.append(
+                        (F.smooth_l1_loss(w_pred[..., hi_w], dy_t_w, beta=0.20, reduction="none") * mw_w).sum() / mw_w.sum().clamp_min(1.0)
+                    )
+                l_world = l_world + 0.35 * (sum(wp_losses) / float(len(wp_losses)))
+
         tail_w = _tail_weights_m2(ep, b_sl, tail_weight_max, device)
 
         l_orc = torch.zeros((), device=device)
@@ -1418,15 +1548,15 @@ def train_tree_rl_step_m2(
                 p_cm0 = ep["cm"][orig_idx, :s_start].to(device=device, dtype=torch.float32)
                 p_mm0 = ep["mm"][orig_idx, :s_start].to(device=device, dtype=torch.float32)
                 with torch.no_grad(), torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp and device.type == "cuda"):
-                    gh_b, ms_b, p0_b, pp_b, gr_b = policy.warmup_prefix_state(p_cv0, p_mv0, p_pr0, p_cm0, p_mm0)
+                    gh_b, ms_b, p0_b, pp_b, gr_b, su_b = _warmup_prefix_any(policy, p_cv0, p_mv0, p_pr0, p_cm0, p_mm0)
                     _cuda_sync_yield(device, wddm_yield_ms)
                     if need_ema_warmup:
-                        e_gh_b, e_ms_b, e_p0_b, e_pp_b, e_gr_b = policy_ema.warmup_prefix_state(p_cv0, p_mv0, p_pr0, p_cm0, p_mm0)
+                        e_gh_b, e_ms_b, e_p0_b, e_pp_b, e_gr_b, e_su_b = _warmup_prefix_any(policy_ema, p_cv0, p_mv0, p_pr0, p_cm0, p_mm0)
                         _cuda_sync_yield(device, wddm_yield_ms)
                     else:
-                        e_gh_b = e_ms_b = e_p0_b = e_pp_b = e_gr_b = None
+                        e_gh_b = e_ms_b = e_p0_b = e_pp_b = e_gr_b = e_su_b = None
             else:
-                gh_b = ms_b = p0_b = pp_b = gr_b = e_gh_b = e_ms_b = e_p0_b = e_pp_b = e_gr_b = None
+                gh_b = ms_b = p0_b = pp_b = gr_b = su_b = e_gh_b = e_ms_b = e_p0_b = e_pp_b = e_gr_b = e_su_b = None
 
             if ctx > 0:
                 c_cv_u = ep["cv_obs"][orig_idx, s_start:k0].to(device=device, dtype=torch.float32)
@@ -1456,6 +1586,11 @@ def train_tree_rl_step_m2(
                     p0_0 = dataclasses.replace(p0_b, ema=p0_b.ema[rep_k].contiguous(), km_ring=p0_b.km_ring[rep_k].contiguous(), prev_cv=p0_b.prev_cv[rep_k].contiguous(), prev_mv=p0_b.prev_mv[rep_k].contiguous())
                     pp0 = PipeRingCache(mv_ring=pp_b.mv_ring[rep_k].contiguous(), ptr=pp_b.ptr, filled=pp_b.filled)
                     gr0 = gr_b[rep_k].contiguous()
+                    su0 = (
+                        SurpriseCacheM3(prev_hcv=su_b.prev_hcv[rep_k].contiguous(), prev_zp=su_b.prev_zp[rep_k].contiguous(), has_prev=su_b.has_prev)
+                        if su_b is not None
+                        else None
+                    )
 
                     if not has_cached_ema:
                         assert e_gh_b is not None and e_ms_b is not None and e_p0_b is not None and e_pp_b is not None and e_gr_b is not None
@@ -1464,10 +1599,15 @@ def train_tree_rl_step_m2(
                         e_p0_0 = dataclasses.replace(e_p0_b, ema=e_p0_b.ema[rep_k].contiguous(), km_ring=e_p0_b.km_ring[rep_k].contiguous(), prev_cv=e_p0_b.prev_cv[rep_k].contiguous(), prev_mv=e_p0_b.prev_mv[rep_k].contiguous())
                         e_pp0 = PipeRingCache(mv_ring=e_pp_b.mv_ring[rep_k].contiguous(), ptr=e_pp_b.ptr, filled=e_pp_b.filled)
                         e_gr0 = e_gr_b[rep_k].contiguous()
+                        e_su0 = (
+                            SurpriseCacheM3(prev_hcv=e_su_b.prev_hcv[rep_k].contiguous(), prev_zp=e_su_b.prev_zp[rep_k].contiguous(), has_prev=e_su_b.has_prev)
+                            if e_su_b is not None
+                            else None
+                        )
                     else:
-                        e_gh0 = e_ms0 = e_p0_0 = e_pp0 = e_gr0 = None
+                        e_gh0 = e_ms0 = e_p0_0 = e_pp0 = e_gr0 = e_su0 = None
                 else:
-                    gh0 = ms0 = p0_0 = pp0 = gr0 = e_gh0 = e_ms0 = e_p0_0 = e_pp0 = e_gr0 = None
+                    gh0 = ms0 = p0_0 = pp0 = gr0 = su0 = e_gh0 = e_ms0 = e_p0_0 = e_pp0 = e_gr0 = e_su0 = None
 
                 b_cv = r["cv_obs"][u0:u1, g_list, :eval_len].to(device=device, dtype=torch.float32)
                 b_mv = r["mv_obs"][u0:u1, g_list, :eval_len].to(device=device, dtype=torch.float32)
@@ -1495,9 +1635,10 @@ def train_tree_rl_step_m2(
                     lstd_ema = lstd_ema_c.to(device=device, dtype=torch.float32)
                 else:
                     with torch.no_grad(), torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp and device.type == "cuda"):
-                        mu_e_all, lstd_e_all, _, _, _, _ = policy_ema.forward_seq(
+                        mu_e_all, lstd_e_all, _, _, _, _, _ = _forward_seq_any(
+                            policy_ema,
                             cv_in, mv_in, pr_in, cm_in, mm_in,
-                            gru_h0=e_gh0, ms_ema0=e_ms0, pair0_state0=e_p0_0, pipe_state0=e_pp0, gram_ema0=e_gr0,
+                            gru_h0=e_gh0, ms_ema0=e_ms0, pair0_state0=e_p0_0, pipe_state0=e_pp0, gram_ema0=e_gr0, surprise_state0=e_su0,
                             t_offset=s_start, sync_layers=sync_layers,
                         )
                         mu_ema = mu_e_all[:, ctx:].float().reshape(Bu, Kg, eval_len, ep["nmv"])
@@ -1508,9 +1649,10 @@ def train_tree_rl_step_m2(
                     _cuda_sync_yield(device, wddm_yield_ms)
 
                 with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp and device.type == "cuda"):
-                    mu_all, lstd_all, _, _, _, _ = policy.forward_seq(
+                    mu_all, lstd_all, _, _, _, _, _ = _forward_seq_any(
+                        policy,
                         cv_in, mv_in, pr_in, cm_in, mm_in,
-                        gru_h0=gh0, ms_ema0=ms0, pair0_state0=p0_0, pipe_state0=pp0, gram_ema0=gr0,
+                        gru_h0=gh0, ms_ema0=ms0, pair0_state0=p0_0, pipe_state0=pp0, gram_ema0=gr0, surprise_state0=su0,
                         t_offset=s_start, grad_ckpt=True, sync_layers=sync_layers,
                     )
                 _cuda_sync_yield(device, wddm_yield_ms)
@@ -1641,7 +1783,7 @@ def evaluate_aiogym_bench_m2(
                 cached_batches[name] = batches_cpu
         t_s0 = time.time()
         run_batches = batches_cpu if (name.startswith("mech-") or sim_device == "cpu") else [b.to(device) for b in batches_cpu]
-        ctl = AIOM2Controller(policy, device=device, amp=True)
+        ctl = _make_controller(policy, device=device, amp=True)
         res = PublicRunner(unpaired=(name == "unpaired-12x5")).run(run_batches, ctl, steps=eff_steps)
         ul = res.unit_losses.detach().cpu().numpy()
         _, unit_sc, _ = per_unit_recovery(ul, refs["hold_losses"], refs["oracle_losses"], tau_floor=scale.tau_floor)
@@ -1658,7 +1800,7 @@ def evaluate_aiogym_bench_m2(
         if device.type == "cuda":
             torch.cuda.empty_cache()
 
-    ctl_cls = AIOM2Controller(policy, device=device, amp=True)
+    ctl_cls = _make_controller(policy, device=device, amp=True)
     classical = evaluate_classical_pathologies_m2(ctl_cls, device)
     return results, classical
 
@@ -1669,6 +1811,7 @@ def evaluate_aiogym_bench_m2(
 def main(argv: Optional[list[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="AIO M.2 OmniPlan Universal APC Trainer")
     ap.add_argument("--name", type=str, default="AIO M.2.36M.OmniPlan")
+    ap.add_argument("--arch", type=str, default="m2", choices=["m2", "m3"])
     ap.add_argument("--out", type=str, required=True)
     ap.add_argument("--refs-dir", type=str, default="/mnt/d/aiogym2-runs/h5_bench_v2/refs")
     ap.add_argument("--resume", type=str, default="")
@@ -1796,7 +1939,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     rng = torch.Generator().manual_seed(args.seed + 19)
     assert_zero_leakage(seed=None)
 
-    policy = AIOM2Net(
+    net_cls = AIOM3Net if str(args.arch).lower() == "m3" else AIOM2Net
+    save_fn = save_aio_m3_ckpt if str(args.arch).lower() == "m3" else save_aio_m2_ckpt
+    policy = net_cls(
         d=args.d, n_layers=args.layers, n_heads=args.heads, d_pair=args.d_pair, n_plan_iters=args.plan_iters
     ).to(device)
     policy_ema = copy.deepcopy(policy).to(device)
@@ -2120,7 +2265,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
             is_eval_iter = (it % args.eval_every == 0) or (args.warmup_iters > 0 and it == args.warmup_iters)
             if args.save_every > 0 and (it % args.save_every == 0) and not is_eval_iter:
-                save_aio_m2_ckpt(
+                save_fn(
                     str(out_dir / "last.pt"),
                     policy,
                     aux,
@@ -2180,9 +2325,9 @@ def main(argv: Optional[list[str]] = None) -> int:
                     f"main={main_mean:+.2f} | {summary}\n    {cls_s}",
                     flush=True,
                 )
-                save_aio_m2_ckpt(str(out_dir / "last.pt"), policy, aux, policy_ema=policy_ema, opt=opt, meta=ev_row)
+                save_fn(str(out_dir / "last.pt"), policy, aux, policy_ema=policy_ema, opt=opt, meta=ev_row)
                 if is_new_best:
-                    save_aio_m2_ckpt(str(out_dir / "best.pt"), eval_pol, aux, policy_ema=policy_ema, opt=opt, meta=ev_row)
+                    save_fn(str(out_dir / "best.pt"), eval_pol, aux, policy_ema=policy_ema, opt=opt, meta=ev_row)
                     print(f"    -> NEW BEST {args.name} saved (main={best_main:+.2f})", flush=True)
     finally:
         prefetch.stop()
