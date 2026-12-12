@@ -1,8 +1,11 @@
 """AIO M.2 (`OmniPlan`) Long-Horizon Tail-Masked Counterfactual RL + Deep-Supervised World-Model Trainer.
 
 Run naming follows the project standard `AIO M.<ver>.<params>.<feature>`:
-  - `AIO M.2.28M.OmniPlan` (`d=384, layers=10, heads=8, d_pair=48, plan_iters=3` — RTX 4090 16GB)
-  - `AIO M.2.52M.OmniPlan` (`d=448, layers=12, heads=8, d_pair=64, plan_iters=3` — RTX 5090 24GB)
+  - `AIO M.2.21M.OmniPlan` (`d=320, layers=8, heads=8, d_pair=32, plan_iters=3`)
+  - `AIO M.2.30M.OmniPlan` (`d=384, layers=8, heads=8, d_pair=48, plan_iters=3`)
+  - `AIO M.2.36M.OmniPlan` (`d=384, layers=10, heads=8, d_pair=48, plan_iters=3`)
+  - `AIO M.2.50M.OmniPlan` (`d=448, layers=10, heads=8, d_pair=64, plan_iters=3`)
+  - `AIO M.2.58M.OmniPlan` (`d=448, layers=12, heads=8, d_pair=64, plan_iters=3`)
 
 Key algorithmic upgrades over `dense_v3_train.py`:
   1. Uses `OmniPathologyEnvFactory` (4x2/12x5/24x10/48x20 + 18 MIT `mech-dev` + 2x boosted
@@ -1448,7 +1451,7 @@ def evaluate_aiogym_bench_m2(
 # ==============================================================================
 def main(argv: Optional[list[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="AIO M.2 OmniPlan Universal APC Trainer")
-    ap.add_argument("--name", type=str, default="AIO M.2.28M.OmniPlan")
+    ap.add_argument("--name", type=str, default="AIO M.2.36M.OmniPlan")
     ap.add_argument("--out", type=str, required=True)
     ap.add_argument("--refs-dir", type=str, default="/mnt/d/aiogym2-runs/h5_bench_v2/refs")
     ap.add_argument("--resume", type=str, default="")
