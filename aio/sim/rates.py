@@ -1,4 +1,4 @@
-"""One plant at two rates: the exam of a controller that runs in tiers (docs/sim.md, section 十八; the scheme and
+"""One plant at two rates: the exam of a controller that runs in tiers (5e4ec9eb:docs/sim.md, section 十八; the scheme and
 its criterion: section 十七, aio/tiers.py).
 
 A mechanistic plant whose MVs are flows is met with the valves themselves in the loop. The plant is advanced

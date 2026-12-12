@@ -1,4 +1,4 @@
-"""Task-rigor checks of the simulation core (docs/task-rigor-checklist.md; docs/sim.md lists what holds by
+"""Task-rigor checks of the simulation core (5e4ec9eb:docs/task-rigor-checklist.md; 5e4ec9eb:docs/sim.md lists what holds by
 construction).
 
   python -m aio.sim.audit [--n 128] [--size 12x5]
@@ -53,7 +53,7 @@ def prediction(n, seed, size='12x5', kind=None, moving=True, mech=0., L=150, dty
     return dict(err=err, rows=c['prc'][:, :nr] > 0, has=has, slow=c['warp'] > 0, gradual=prog.ramp[:, 1] > 0, mech=c['mech'] > 0)
 
 
-RAMPED = ('time', 'dead', 'lag', 'curve')    # a gradual change of these is not followed along its ramp by the prediction (docs/sim.md section 6)
+RAMPED = ('time', 'dead', 'lag', 'curve')    # a gradual change of these is not followed along its ramp by the prediction (5e4ec9eb:docs/sim.md section 6)
 
 
 def run(check, n=128, seed=424242, size='12x5'):
@@ -95,7 +95,7 @@ def run(check, n=128, seed=424242, size='12x5'):
           f'{float(ev.mean()):.1f} events per episode, {100*float((ev >= 2).double().mean()):.0f}% of the episodes have two or more')
     # the clock: a plant is met at any decision interval an engineer may have chosen for it. The start plants answer in a few
     # decisions or in a hundred, and the heating loops of BOPTEST (slow against their decision interval, no dead time to speak
-    # of, a fast part and a slow one: docs/validation.md section 5) have their like among the paired responses
+    # of, a fast part and a slow one: 5e4ec9eb:docs/validation.md section 5) have their like among the paired responses
     p0 = segs[0]
     S = MD.local(MD.response(p0), p0, infos[0])[2]
     pair = p0['link'].argmax(1)

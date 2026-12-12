@@ -1,5 +1,5 @@
 """The scale a controller is read on: where it stands between the MVs left where they are and the best causal
-controller, on the same episodes (docs/sim.md, 'Scale').
+controller, on the same episodes (5e4ec9eb:docs/sim.md, 'Scale').
 
     points = 100 * (hold - controller) / (hold - best),   decisions outside, summed over the batch
 

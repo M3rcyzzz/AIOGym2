@@ -1,4 +1,4 @@
-"""Training of the AIO network on the simulation core (docs/sim.md, 'Training'): the second trainer (11-10).
+"""Training of the AIO network on the simulation core (5e4ec9eb:docs/sim.md, 'Training'): the second trainer (11-10).
 
 What is learned from is the simulator's own gradient. The first trainer cloned a teacher and added that gradient
 as a small part; it stopped at 0.91 of the formula PI, a tenth of the way to a controller that knows the plant.
@@ -3664,7 +3664,7 @@ def main():
     ap.add_argument('--lr-jump', action='store_true', help='with --resume: the next row may step at more than twice the rate the run ended on (refused without it; '
                     'run.json: lr_from)')
     ap.add_argument('--accum', type=int, default=1, help='windows whose gradients (each clipped) are averaged into one step of the actor: with --envs an Nth, '
-                    'the batch of a step is as it was on a card N times the size (16 GB: docs/sim.md). The critic is fitted on every window as before')
+                    'the batch of a step is as it was on a card N times the size (16 GB: 5e4ec9eb:docs/sim.md). The critic is fitted on every window as before')
     ap.add_argument('--clip', type=float, default=1., help='norm clip of the gradient of a step (actor and critic each)')
     ap.add_argument('--row', type=int, default=0, help='windows per row of metrics.jsonl (0: one episode\'s worth)')
     ap.add_argument('--rows', type=int, default=10**9)

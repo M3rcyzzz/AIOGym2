@@ -1,4 +1,4 @@
-"""One set of weights, one copy per time scale (docs/sim.md, section 十七).
+"""One set of weights, one copy per time scale (5e4ec9eb:docs/sim.md, section 十七).
 
 One decision period covers time constants of 2.5 to 90 decisions. A plant whose loops are further apart than
 that (flows and pressures answer in seconds, temperatures and compositions in minutes to hours) is run as
@@ -19,7 +19,7 @@ on the exam of aio.sim.rates, which holds the loop itself: two copies of one con
     python -m aio.tiers WEIGHTS --n 128 --seed 7 --out reports/sim/tiers-qtank.json
 runs a checkpoint on that exam: in tiers (with the limit rule and without), one slow period writing the valves,
 and with the flows delivered as asked; points of the slow rows and of the flows, and the share of the way from
-"writes the valves" to "flows as asked" that the tiers make up (the criterion of docs/sim.md, section 十七).
+"writes the valves" to "flows as asked" that the tiers make up (the criterion of 5e4ec9eb:docs/sim.md, section 十七).
 """
 import torch
 

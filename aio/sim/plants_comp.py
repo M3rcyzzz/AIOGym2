@@ -1,4 +1,4 @@
-"""A turbine-driven centrifugal compressor as data for the mechanism engine (docs/sim.md, 'Compressor').
+"""A turbine-driven centrifugal compressor as data for the mechanism engine (5e4ec9eb:docs/sim.md, 'Compressor').
 
 The rig of Gravdahl, Willems, de Jager and Egeland, "Modeling of surge in free-spool centrifugal compressors:
 experimental validation", J. Propulsion and Power 20(5), 2004 (and their CDC 2000 paper on the same rig): a
@@ -16,7 +16,7 @@ loading, as printed; isentropic to the pressure ratio; in reversed flow cn m^2 +
 does not print everything it computes with. Read from it here: Ca3 as the radial velocity at the impeller
 exit, m/(rho01 pi D2 b2). Fitted to what it does print (CHI, KF below): the share of the swirl sigma U2 that
 meets the diffuser vanes, and the friction number. The facts of the fit and the ones left to check it are in
-tests/test_comp.py and docs/sim.md; the paper's map (its Fig. 6) could not be read and is not among them.
+tests/test_comp.py and 5e4ec9eb:docs/sim.md; the paper's map (its Fig. 6) could not be read and is not among them.
 Inlet air at 293 K and 1.013 bar (not printed); the rotor inertia from the speed swing in surge.
 
 At the plant's own steps (a decision of 1 s) the pressure-flow mode (24 Hz) is collapsed by the integrator: to

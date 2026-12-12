@@ -1,4 +1,4 @@
-"""The Oracle: a predictive controller that knows the plant (docs/sim.md, 'Oracle').
+"""The Oracle: a predictive controller that knows the plant (5e4ec9eb:docs/sim.md, 'Oracle').
 
   python -m aio.sim.oracle --n 32 --seed 7 --out reports/sim/oracle.json
 

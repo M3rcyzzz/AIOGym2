@@ -1,4 +1,4 @@
-"""Multi-rate cascade scheduling and limit-narrowing protocol (docs/sim.md, section 十七).
+"""Multi-rate cascade scheduling and limit-narrowing protocol (5e4ec9eb:docs/sim.md, section 十七).
 
 One controller interface per time scale, joined through the public packet (aio.interface.encode) alone:
 

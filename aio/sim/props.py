@@ -1,4 +1,4 @@
-"""Physical properties of the flowsheet units (docs/sim.md, 'Properties').
+"""Physical properties of the flowsheet units (5e4ec9eb:docs/sim.md, 'Properties').
 
 A `Package` is a set of species over a window of pressure, with local models fitted to a rigorous property
 package (aio/sim/props_fit.py; coefficients and their errors in props.json). Every function takes numbers,

@@ -1,5 +1,5 @@
 """A long stay on the same plants: windows of HORIZON decisions one after another (Program.next), and the
-reference controllers along them, window by window (docs/sim.md, 'long stay').
+reference controllers along them, window by window (5e4ec9eb:docs/sim.md, 'long stay').
 
     python -m aio.sim.stay --n 64 --seed 7 --windows 8 [--mech 1 --plants qtank,hex] [--rate 4,1,1,1,1 --pace 2 --nseg 40]
                            [--quiet 2] [--ride .8 --exc .3] [--heavy 1] [--shift .15] [--ctl hold,pi,dmc,teacher] [--out stay.json]
@@ -23,7 +23,7 @@ from aio import scale as SC
 from aio.sim import control as CT, core as C, engine as EN, mech as ME, plants as PL, prior as PR
 
 REFS = dict(hold=CT.Hold, pi=CT.PI, dmc=lambda: CT.Teacher('fixed'), teacher=lambda: CT.Teacher('late'), now=lambda: CT.Teacher('now'),
-            dmc_meter=lambda: CT.Teacher('fixed', meter=True), teacher_meter=lambda: CT.Teacher('late', loads=False, meter=True))    # the same from the instruments alone (docs/sim.md, section 26)
+            dmc_meter=lambda: CT.Teacher('fixed', meter=True), teacher_meter=lambda: CT.Teacher('late', loads=False, meter=True))    # the same from the instruments alone (5e4ec9eb:docs/sim.md, section 26)
 NAMES = dict(hold='MVs left where they are', pi='formula PI', dmc='step-test DMC (the model of commissioning, never renewed)',
              teacher='teacher (model renewed 10-40 decisions after a process event)', now='exact-model DMC (renewed at the event)',
              dmc_meter='step-test DMC, its prediction corrected from the instruments alone',
@@ -45,14 +45,14 @@ EXAMS = dict(
     mech_new=dict(mech=1., plants=PL.NEW),                        # and the five in the pool since (building heating, compressor, reactor with column and recycle, fixed bed, fired heater)
     usual=dict(),                                                 # the generator as in training: what the others are read against
     blind=dict(blind=True),                                       # `usual` with the measured disturbances left out of the packet
-    usual24=dict(dims='24x10'),                                   # `usual` on the larger sizes, shaped as the controllers of industrial APC are (docs/sim.md, 'sizes'): more zone CVs than MVs, most MVs
+    usual24=dict(dims='24x10'),                                   # `usual` on the larger sizes, shaped as the controllers of industrial APC are (5e4ec9eb:docs/sim.md, 'sizes'): more zone CVs than MVs, most MVs
     usual48=dict(dims='48x20'),                                   # resting on economic targets, the unit at its constraints much of the time, some MVs not the controller's
     ride=dict(menu=PR.Menu(ride=.8, exc=.3)),                     # the units stay at constrained points while ordinary events go on (a third of the time there)
     heavy=dict(menu=PR.Menu(heavy=1.)),                           # every process change is a heavy one: the gains turn about the operating point, the time constants are others (no dead time moves)
     shift=dict(menu=lambda w: None if w < 2 else STILL._replace(shift=1.) if w == 2 else STILL, read=2),    # two usual windows; at its first event of window 2 every unit becomes another one (a heavy change
                                                                   # that stays), and the process does not change again: how the windows after it go; read from window 2 on
-    stock=dict(shape=PR.STOCK),                                   # every plant has a conserving train of vessels: levels that add up the flows between them, most of them buffers (docs/sim.md, 'stock')
-    standard=dict(shape=PR.STANDARD),                             # the generator of the standard: `usual` with a conserving train in a quarter of the plants (docs/standard.md)
+    stock=dict(shape=PR.STOCK),                                   # every plant has a conserving train of vessels: levels that add up the flows between them, most of them buffers (5e4ec9eb:docs/sim.md, 'stock')
+    standard=dict(shape=PR.STANDARD),                             # the generator of the standard: `usual` with a conserving train in a quarter of the plants (5e4ec9eb:docs/standard.md)
     sparse=dict(menu=PR.Menu(pace=.5)),                           # events half as often
     dense=dict(menu=PR.Menu(pace=2.), nseg=24),                   # and twice as often
 )
@@ -69,8 +69,8 @@ def exam(name, n=EXAM_N, seed=EXAM_SEED, count=EXAM_WINDOWS, nseg=None, **kw):
     return windows(n, seed, count, e.pop('menu', None), max(e.pop('nseg', PR.NSEG), nseg or PR.NSEG), **e, **kw)
 
 
-REFS_VERSION = 3                 # what the references are: 3 since 11-13, the teacher's prediction worked out again when its model is renewed (docs/sim.md, section 6)
-REFS_BIG = 4                     # and at a larger size: 4 since 11-13, the steady layer on true values trades the resting values as the cost does (docs/sim.md, section 15)
+REFS_VERSION = 3                 # what the references are: 3 since 11-13, the teacher's prediction worked out again when its model is renewed (5e4ec9eb:docs/sim.md, section 6)
+REFS_BIG = 4                     # and at a larger size: 4 since 11-13, the steady layer on true values trades the resting values as the cost does (5e4ec9eb:docs/sim.md, section 15)
 
 
 def key(progs):

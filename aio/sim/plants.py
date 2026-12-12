@@ -1,4 +1,4 @@
-"""Named plants as data for the mechanism engine (docs/sim.md, 'Plants').
+"""Named plants as data for the mechanism engine (5e4ec9eb:docs/sim.md, 'Plants').
 
 Each function writes a plant's published equations once and returns the `Plant` (a table). Sources are in
 the docstrings; the older per-family environments these replace are compared equation by equation in
@@ -342,7 +342,7 @@ PLANTS.update(bldg=_late('aio.sim.plants_bldg', 'bldg'), comp=_late('aio.sim.pla
 NEW = tuple(q for q in PLANTS if q not in FIRST)
 # Large plants: asked for by name (mech.pool(['tep'])), never in the default pool.
 LARGE = dict(tep=_late('aio.sim.plants_tep', 'tep'), tep9=_late('aio.sim.plants_tep', 'tep9'), bsm1=_late('aio.sim.plants_bsm', 'bsm1'), btcol=btcol, meoh=meoh, debut=debut)   # tep9: nine MVs, for a batch of a larger size (prior.SIZES)
-# Held-out plants (docs/heldout.md): never trained on; mech.pool gives them only with heldout=True.
+# Held-out plants (5e4ec9eb:docs/heldout.md): never trained on; mech.pool gives them only with heldout=True.
 HELDOUT = {q: _late('aio.sim.plants_heldout', q) for q in ('boiler', 'wo', 'mma', 'cryst', 'boiler2')}
 HELDOUT['vam'] = _late('aio.sim.plants_vam', 'vam')         # vinyl acetate plant: large MIMO exam (eight setpoints of Luyben's layer)
 HELDOUT['gaslib'] = _late('aio.sim.plants_gaslib', 'gaslib')   # GasLib-24 gas network: three compressor stations and a valve

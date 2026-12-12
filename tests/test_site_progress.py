@@ -570,7 +570,7 @@ def test_the_build_check_rejects_a_release_with_non_finite_json(tmp_path):
 
 
 def fake_sim_run(root, now, final=False):
-    """An aio.train round on the unified simulation core (sim-*, docs/sim.md): run.json with the references measured on its
+    """An aio.train round on the unified simulation core (sim-*, 5e4ec9eb:docs/sim.md): run.json with the references measured on its
     validation batch, a metrics row per iteration with val and lit every 5, final.json at the end (no done.json)."""
     d = root / 'sim-r1' / 'seed1'
     d.mkdir(parents=True)
@@ -595,7 +595,7 @@ def fake_sim_run(root, now, final=False):
 
 def test_a_simulation_core_round_is_read_as_multiples_of_the_formula_pi(tmp_path, monkeypatch):
     """aio.train writes val.x_pi (the formula PI on the same batch = 1), lit per literature model and final.json; best.pt is
-    every strictly lower x_pi (docs/sim.md 8). The page draws the multiples with the batch's references from run.json."""
+    every strictly lower x_pi (5e4ec9eb:docs/sim.md 8). The page draws the multiples with the batch's references from run.json."""
     now = time.time()
     notes_fixture(tmp_path, monkeypatch)
     n = json.loads(sp.NOTES.read_text(encoding='utf-8'))

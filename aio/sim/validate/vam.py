@@ -1,4 +1,4 @@
-"""The vinyl acetate plant of the engine against the native code (docs/sim.md, 'VAM').
+"""The vinyl acetate plant of the engine against the native code (5e4ec9eb:docs/sim.md, 'VAM').
 
     python -m aio.sim.validate.vam [data/vam_native.npz]
 

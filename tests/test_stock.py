@@ -1,4 +1,4 @@
-"""A conserving train of vessels in the pair bank (prior.STOCK; docs/sim.md, 'stock')."""
+"""A conserving train of vessels in the pair bank (prior.STOCK; 5e4ec9eb:docs/sim.md, 'stock')."""
 import torch
 
 from aio.sim import core as C, prior as PR

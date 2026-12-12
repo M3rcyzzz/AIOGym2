@@ -1,4 +1,4 @@
-"""The mechanism engine: one batched, differentiable simulator for every plant (docs/sim.md, 'Engine').
+"""The mechanism engine: one batched, differentiable simulator for every plant (5e4ec9eb:docs/sim.md, 'Engine').
 
 A plant is a `Plant`: states, inputs (MVs and loads), parameters, right-hand sides and outputs written as
 expressions (aio.sim.expr). `Mech` packs the tables of the plants of a batch (one per episode, of any

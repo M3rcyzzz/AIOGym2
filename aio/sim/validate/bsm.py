@@ -1,4 +1,4 @@
-"""BSM1 of the engine against the published benchmark and an independent implementation (docs/sim.md, 'TEP and BSM1').
+"""BSM1 of the engine against the published benchmark and an independent implementation (5e4ec9eb:docs/sim.md, 'TEP and BSM1').
 
     python -m aio.sim.validate.bsm            # the table
     python -m aio.sim.validate.bsm record     # write data/bsm1_dry.npz again (needs `pip install bsm2-python`)

@@ -21,7 +21,7 @@ of AdaptivePI, 60 of RelayPI) and are the defaults here. On the validation batch
 0, the Oracle envelope 100): ZeroPI 22.5, AdaptivePI 27.8, RelayPI 27.7; the formula PI 47.4, the step-test DMC
 87.7. Each is worse than leaving the MVs alone in 55-70 of the 256 episodes (the formula PI in 30). The other
 hand-written route, identifying the responses on line and solving the teacher's design on them, reads 26-29 of
-the teacher's 100 (docs/heldout.md at commit 6ce4fff, 11-11 20:40).
+the teacher's 100 (5e4ec9eb:docs/heldout.md, 11-11 20:40).
 
     python -m aio.sim.hand --n 256 --seed 1000000 [--mech 0] [--refs FILE of aio.sim.oracle]
 """

@@ -5,7 +5,7 @@ import pytest
 from aio.sim.validate import checks as CK, papers as PP
 from aio.sim.validate.tools import Unit
 
-KNOWN = {}                                                       # differences from the papers that are reported (docs/validation.md), not yet changed in the plant
+KNOWN = {}                                                       # differences from the papers that are reported (5e4ec9eb:docs/validation.md), not yet changed in the plant
 
 
 @pytest.mark.parametrize('name', list(PP.PAPERS))

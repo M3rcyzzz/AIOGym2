@@ -377,7 +377,7 @@ def run_eval(argv: Optional[list[str]] = None) -> dict[str, Any]:
 
     report["elapsed_s"] = round(time.time() - t0, 2)
     a.out.parent.mkdir(parents=True, exist_ok=True)
-    # Strict JSON (rejects NaN/Infinity per AGENTS.md rule 12)
+    # Strict JSON (rejects NaN/Infinity)
     payload = json.dumps(report, indent=2, allow_nan=False) + "\n"
     a.out.write_text(payload, encoding="utf-8")
     print(payload, flush=True)

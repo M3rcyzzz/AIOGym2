@@ -1,4 +1,4 @@
-"""Local property models fitted to a rigorous one (docs/sim.md, 'Properties').
+"""Local property models fitted to a rigorous one (5e4ec9eb:docs/sim.md, 'Properties').
 
 Offline. The rigorous model of a package (`source`):
 

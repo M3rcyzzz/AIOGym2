@@ -1,4 +1,4 @@
-"""Plant equations as data (docs/sim.md, 'Engine').
+"""Plant equations as data (5e4ec9eb:docs/sim.md, 'Engine').
 
 A plant is written once as symbolic expressions (`Graph`, `E`): states x, inputs w (MVs and loads),
 parameters p, the right-hand sides dx/dt = f(x, w, p) and the outputs y = g(x, w, p). From them come, by

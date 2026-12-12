@@ -1,4 +1,4 @@
-"""Tennessee Eastman of the engine against the native code (docs/sim.md, 'TEP and BSM1').
+"""Tennessee Eastman of the engine against the native code (5e4ec9eb:docs/sim.md, 'TEP and BSM1').
 
     python -m aio.sim.validate.tep [data/tep_native.npz]
 

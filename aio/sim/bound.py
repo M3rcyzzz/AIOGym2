@@ -1,4 +1,4 @@
-"""A floor under the score, by trajectory optimisation through the core (diagnostic, docs/sim.md).
+"""A floor under the score, by trajectory optimisation through the core (diagnostic, 5e4ec9eb:docs/sim.md).
 
   python -m aio.sim.bound --n 32 --seed 7 --iters 300 --out reports/sim/bound.json
   python -m aio.sim.bound --n 32 --seed 7 --iters 300 --causal --out reports/sim/bound-causal.json
