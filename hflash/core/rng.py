@@ -52,7 +52,7 @@ def compute_row_key(seed: Union[int, torch.Tensor], b: int, device: Union[str, t
     dev = torch.device(device)
     if isinstance(seed, torch.Tensor):
         s_vec = seed.to(dev, torch.int64).reshape(-1)
-        if s_vec.numel() == 1:
+        if s_vec.numel() == 1 and b > 1:
             rows = torch.arange(b, dtype=torch.int64, device=dev)
             return _mix(s_vec.expand(b) + _mix(rows))
         return _mix(s_vec)

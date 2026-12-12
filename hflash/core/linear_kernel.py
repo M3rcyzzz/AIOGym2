@@ -335,7 +335,7 @@ def _reference(
     dead_mv = P["dead"][:, :, :nmv]
     din_shift = P.get("din_shift")
     if din_shift is not None:
-        dead_mv = dead_mv + din_shift[:, None, None].round()
+        dead_mv = dead_mv + din_shift.reshape(phi.shape[0], 1, 1).round()
     d = (dead_mv / phi[:, None, None]).round().clamp(0, dmax)
     d = torch.where(can, d, torch.full_like(d, float(dmax))).amin(-1)
     d = torch.where(c["prc"] > 0, d, torch.zeros_like(d)).long()[:, None, :]
@@ -417,12 +417,19 @@ def _advance_mech_groups(
     trip = torch.zeros(n, dtype=torch.bool, device=buf.device)
     groups = batch.mech_groups
     if buf.device.type == "cpu" and len(groups) > 1 and all(g.m.n == 1 or g.m.nx <= 96 for g in groups):
-        pool = _get_mech_cpu_pool()
-        futs = [
-            pool.submit(_step_one_mech_group, g, batch, mx, buf, seg, k, guard_mode, din_shift)
-            for g in groups
-        ]
-        results = [f.result() for f in futs]
+        prev_thr = torch.get_num_threads()
+        if prev_thr > 1:
+            torch.set_num_threads(1)
+        try:
+            pool = _get_mech_cpu_pool()
+            futs = [
+                pool.submit(_step_one_mech_group, g, batch, mx, buf, seg, k, guard_mode, din_shift)
+                for g in groups
+            ]
+            results = [f.result() for f in futs]
+        finally:
+            if prev_thr > 1:
+                torch.set_num_threads(prev_thr)
     else:
         results = [_step_one_mech_group(g, batch, mx, buf, seg, k, guard_mode, din_shift) for g in groups]
 
