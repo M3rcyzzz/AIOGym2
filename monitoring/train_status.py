@@ -21,6 +21,9 @@ DEST = '/home/ubuntu/decks/aio/train-status.json'
 TRAIN_HOURS = {'aio.train': 2., 'aio.nodiff_train': 24., 'aio.dense_train': 2.5,
                'aio.dense_v3_train': 36., 'aio.m2_train': 48.}
 TRAIN_MODULES = tuple(TRAIN_HOURS)
+# Match aio.dense_train's frozen suites without importing the GPU training stack.
+CANARY_SUITES = {'synth-12x5', 'shift-12x5', 'fault-12x5', 'unpaired-12x5', 'mech-heldout'}
+FULL_SUITES = CANARY_SUITES | {'synth-24x10', 'synth-48x20', 'mech-industrial'}
 WORKER_TIMEOUT = 10.0
 WORKER_SSH_OPTS = (
     '-o', 'KexAlgorithms=curve25519-sha256',
@@ -115,73 +118,90 @@ def tail(path, n=6):
     return rows[-n:]
 
 
-def _extract_eval_pts(rec):
-    if not isinstance(rec, dict) or rec.get('complete') is False:
+def _suite_score(v):
+    if isinstance(v, dict):
+        return v.get('pts') if _finite(v.get('pts')) else v.get('score')
+    return v
+
+
+def _eval_result(rec):
+    """Return a comparable scope and score, or None for incomplete evaluations."""
+    if not isinstance(rec, dict) or rec.get('complete', True) is not True:
         return None
-    for key in ('pts', 'main_mean'):
-        pts = rec.get(key)
-        if _finite(pts):
-            return float(pts)
+    if rec.get('partial') or rec.get('status') == 'partial' or rec.get('kind') in ('partial', 'dev_val'):
+        return None
+    bench = rec.get('kind') == 'bench' or 'classical_pathologies' in rec
+    if bench or 'main_mean' in rec:
+        suites = rec.get('suites')
+        if not _finite(rec.get('main_mean')) or not isinstance(suites, dict) or not suites:
+            return None
+        if not all(_finite(_suite_score(v)) for v in suites.values()):
+            return None
+        if suites.keys() == FULL_SUITES:
+            scope = 'full_8'
+        elif suites.keys() == CANARY_SUITES and rec.get('complete') is True:
+            scope = 'canary_5'
+        elif bench or 'complete' in rec:
+            # Before the completion flag, a partial eight-track M.2 evaluation
+            # could have exactly the same keys as a five-track canary.
+            return None
+        else:
+            scope = 'legacy'  # Older Dense logs used variable suite sets.
+        return scope, float(rec['main_mean'])
+    if _finite(rec.get('pts')):
+        return 'sidecar', float(rec['pts'])
     val = rec.get('val')
     if isinstance(val, dict) and _finite(val.get('pts')):
-        return float(val['pts'])
+        return 'sidecar', float(val['pts'])
     return None
 
 
 def summarize_eval_records(rows, best_doc=None):
-    """Summarize parsed eval.jsonl rows and optional best_eval.json into a compact finite dict."""
+    """Report the latest valid score and the best score from the same evaluation scope."""
     latest = None
-    best_pts = None
-    best_iter = None
+    best = {}
     for r in rows or ():
-        pts = _extract_eval_pts(r)
-        if pts is None:
+        result = _eval_result(r)
+        if result is None:
             continue
-        # M.2 skips the mechanistic suites during warm-up. Those partial means
-        # cannot be compared with a full seven-track result.
-        if 'main_mean' in r and 'classical_pathologies' in r:
-            suites = r.get('suites') or {}
-            if not {'mech-heldout', 'mech-industrial'}.issubset(suites):
-                continue
+        scope, pts = result
         latest = r
-        if best_pts is None or pts > best_pts:
-            best_pts = pts
-            best_iter = r.get('iter')
-    if isinstance(best_doc, dict):
-        bpts = _extract_eval_pts(best_doc)
-        if bpts is not None and (best_pts is None or bpts > best_pts):
-            best_pts = bpts
-            best_iter = best_doc.get('iter')
-            if latest is None:
-                latest = best_doc
-    if latest is None and best_pts is None:
-        return None
-    out = {}
-    if latest is not None:
-        lpts = _extract_eval_pts(latest)
-        if lpts is not None:
-            out['pts'] = round(lpts, 2)
-        if latest.get('iter') is not None:
-            out['iter'] = int(latest['iter'])
-        if _finite(latest.get('evaluated_at')):
-            out['at'] = round(float(latest['evaluated_at']))
-        vs = latest.get('val_sizes') or latest.get('suites')
-        if isinstance(vs, dict):
-            sz = {}
-            for k, v in vs.items():
-                p = (v.get('pts') if _finite(v.get('pts')) else v.get('score')) if isinstance(v, dict) else v
-                if _finite(p):
-                    sz[str(k)] = round(float(p), 2)
-            if sz:
-                out['sizes'] = sz
-        fam = latest.get('famexam')
-        if isinstance(fam, dict) and _finite(fam.get('mean')):
-            out['famexam_mean'] = round(float(fam['mean']), 2)
-    if best_pts is not None:
-        out['best_pts'] = round(best_pts, 2)
-        if best_iter is not None:
-            out['best_iter'] = int(best_iter)
-    return out or None
+        key = (scope, str(r.get('best_main_id') or ''))
+        if key not in best or pts > best[key][0]:
+            best[key] = pts, r.get('iter')
+    saved = _eval_result(best_doc)
+    if latest is None:
+        if saved is None:
+            return None
+        latest = best_doc
+        scope, pts = saved
+        key = (scope, str(latest.get('best_main_id') or ''))
+        best[key] = pts, latest.get('iter')
+    elif (saved is not None and (saved[0], str(best_doc.get('best_main_id') or '')) == key
+          and saved[1] > best[key][0]):
+        best[key] = saved[1], best_doc.get('iter')
+    best_pts, best_iter = best[key]
+    out = {'pts': round(pts, 2), 'best_pts': round(best_pts, 2)}
+    if scope != 'sidecar':
+        out['scope'] = scope
+    if scope in ('canary_5', 'full_8'):
+        # unpaired-12x5 is reported separately and excluded from main_mean.
+        out['main_tracks'] = len(latest['suites']) - 1
+    if latest.get('iter') is not None:
+        out['iter'] = int(latest['iter'])
+    if best_iter is not None:
+        out['best_iter'] = int(best_iter)
+    if _finite(latest.get('evaluated_at')):
+        out['at'] = round(float(latest['evaluated_at']))
+    vs = latest.get('val_sizes') or latest.get('suites')
+    if isinstance(vs, dict):
+        sz = {str(k): round(float(p), 2) for k, v in vs.items() if _finite(p := _suite_score(v))}
+        if sz:
+            out['sizes'] = sz
+    fam = latest.get('famexam')
+    if isinstance(fam, dict) and _finite(fam.get('mean')):
+        out['famexam_mean'] = round(float(fam['mean']), 2)
+    return out
 
 
 def eval_summary(run_dir):
