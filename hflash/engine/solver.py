@@ -33,6 +33,248 @@ _PACKED_CACHE: dict = {}         # bounded cache of Packed tables keyed by table
 _PACKED_CACHE_MAX = 512
 TINY_F32 = 1e-12                 # float32 safe floor so TINY_F32**2 = 1e-24 never underflows in Jacobians
 
+try:
+    import triton as _triton
+    import triton.language as _tl
+
+    _HAS_TRITON = True
+except Exception:  # pragma: no cover
+    _triton = None
+    _tl = None
+    _HAS_TRITON = False
+
+_TRITON_OP_MAP: dict[str, int] = {
+    "mul": 4,
+    "div": 5,
+    "exp": 6,
+    "log": 7,
+    "sqrt": 8,
+    "abs": 9,
+    "sign": 10,
+    "relu": 11,
+    "step": 12,
+    "tanh": 13,
+    "softplus": 14,
+}
+
+if _HAS_TRITON:
+    @_triton.jit
+    def _triton_dag_kernel(
+        RT_ptr,
+        stride_reg,
+        b_idx_ptr,
+        op_ptr,
+        out_ptr,
+        a0_ptr,
+        a1_ptr,
+        a2_ptr,
+        a3_ptr,
+        c0_ptr,
+        c1_ptr,
+        c2_ptr,
+        c3_ptr,
+        bias_ptr,
+        N_BATCH,
+        N_OPS,
+        TINY_V: _tl.constexpr,
+        EXP_LIM: _tl.constexpr,
+        USE_IDX: _tl.constexpr,
+        BLOCK_B: _tl.constexpr,
+    ):
+        pid = _tl.program_id(0)
+        offs = pid * BLOCK_B + _tl.arange(0, BLOCK_B)
+        mask = offs < N_BATCH
+        b = _tl.load(b_idx_ptr + offs, mask=mask, other=0) if USE_IDX else offs
+        for i in range(N_OPS):
+            code = _tl.load(op_ptr + i)
+            oreg = _tl.load(out_ptr + i)
+            i0 = _tl.load(a0_ptr + i)
+            v0 = _tl.load(RT_ptr + i0 * stride_reg + b, mask=mask, other=0.0)
+            if code == 0:
+                res = v0 * _tl.load(c0_ptr + i) + _tl.load(bias_ptr + i)
+            elif code == 1:
+                i1 = _tl.load(a1_ptr + i)
+                v1 = _tl.load(RT_ptr + i1 * stride_reg + b, mask=mask, other=0.0)
+                res = v0 * _tl.load(c0_ptr + i) + v1 * _tl.load(c1_ptr + i) + _tl.load(bias_ptr + i)
+            elif code == 2:
+                i1 = _tl.load(a1_ptr + i)
+                i2 = _tl.load(a2_ptr + i)
+                i3 = _tl.load(a3_ptr + i)
+                v1 = _tl.load(RT_ptr + i1 * stride_reg + b, mask=mask, other=0.0)
+                v2 = _tl.load(RT_ptr + i2 * stride_reg + b, mask=mask, other=0.0)
+                v3 = _tl.load(RT_ptr + i3 * stride_reg + b, mask=mask, other=0.0)
+                res = (
+                    v0 * _tl.load(c0_ptr + i)
+                    + v1 * _tl.load(c1_ptr + i)
+                    + v2 * _tl.load(c2_ptr + i)
+                    + v3 * _tl.load(c3_ptr + i)
+                    + _tl.load(bias_ptr + i)
+                )
+            elif code == 3:
+                i1 = _tl.load(a1_ptr + i)
+                i2 = _tl.load(a2_ptr + i)
+                i3 = _tl.load(a3_ptr + i)
+                v1 = _tl.load(RT_ptr + i1 * stride_reg + b, mask=mask, other=0.0)
+                v2 = _tl.load(RT_ptr + i2 * stride_reg + b, mask=mask, other=0.0)
+                v3 = _tl.load(RT_ptr + i3 * stride_reg + b, mask=mask, other=0.0)
+                prev = _tl.load(RT_ptr + oreg * stride_reg + b, mask=mask, other=0.0)
+                res = (
+                    prev
+                    + v0 * _tl.load(c0_ptr + i)
+                    + v1 * _tl.load(c1_ptr + i)
+                    + v2 * _tl.load(c2_ptr + i)
+                    + v3 * _tl.load(c3_ptr + i)
+                )
+            elif code == 4:
+                i1 = _tl.load(a1_ptr + i)
+                v1 = _tl.load(RT_ptr + i1 * stride_reg + b, mask=mask, other=0.0)
+                res = v0 * v1
+            elif code == 5:
+                i1 = _tl.load(a1_ptr + i)
+                v1 = _tl.load(RT_ptr + i1 * stride_reg + b, mask=mask, other=1.0)
+                safe_b = _tl.where(_tl.abs(v1) < TINY_V, _tl.where(v1 >= 0.0, TINY_V, -TINY_V), v1)
+                res = v0 / safe_b
+            elif code == 6:
+                res = _tl.exp(_tl.clamp(v0, -EXP_LIM, EXP_LIM))
+            elif code == 7:
+                res = _tl.log(_tl.maximum(v0, TINY_V))
+            elif code == 8:
+                res = _tl.sqrt(_tl.maximum(v0, 0.0))
+            elif code == 9:
+                res = _tl.abs(v0)
+            elif code == 10:
+                res = _tl.where(v0 > 0.0, 1.0, _tl.where(v0 < 0.0, -1.0, 0.0))
+            elif code == 11:
+                res = _tl.maximum(v0, 0.0)
+            elif code == 12:
+                res = _tl.where(v0 > 0.0, 1.0, 0.0)
+            elif code == 13:
+                ax = _tl.abs(v0)
+                e2 = _tl.exp(_tl.clamp(-2.0 * ax, -EXP_LIM, 0.0))
+                t = (1.0 - e2) / (1.0 + e2)
+                res = _tl.where(v0 >= 0.0, t, -t)
+            else:
+                res = _tl.maximum(v0, 0.0) + _tl.log(1.0 + _tl.exp(_tl.clamp(-_tl.abs(v0), -EXP_LIM, 0.0)))
+            _tl.store(RT_ptr + oreg * stride_reg + b, res, mask=mask)
+
+
+def _compile_triton_flat_plant(pk, plant_i: int) -> dict:
+    """Compile one plant's DAG levels into contiguous GPU bytecode arrays for single-launch Triton execution."""
+    op_codes: list[int] = []
+    out_r: list[int] = []
+    a0_l: list[int] = []
+    a1_l: list[int] = []
+    a2_l: list[int] = []
+    a3_l: list[int] = []
+    c0_l: list[float] = []
+    c1_l: list[float] = []
+    c2_l: list[float] = []
+    c3_l: list[float] = []
+    bias_l: list[float] = []
+
+    def emit(code, oreg, a0=1, a1=1, a2=1, a3=1, c0=0.0, c1=0.0, c2=0.0, c3=0.0, b=0.0):
+        op_codes.append(code)
+        out_r.append(oreg)
+        a0_l.append(a0)
+        a1_l.append(a1)
+        a2_l.append(a2)
+        a3_l.append(a3)
+        c0_l.append(c0)
+        c1_l.append(c1)
+        c2_l.append(c2)
+        c3_l.append(c3)
+        bias_l.append(b)
+
+    for lv in pk.levels:
+        for o0, o1, name, a in lv:
+            K = o1 - o0
+            if name == "lin":
+                idx, coef, c0 = a
+                M = coef.shape[-1]
+                idx_row = idx.view(K, M) if pk.shared else idx[plant_i].view(K, M)
+                cf_row = coef[0 if pk.shared else plant_i]
+                b_row = c0[0 if pk.shared else plant_i]
+                idx2 = idx_row.cpu().tolist()
+                cf2 = cf_row.cpu().tolist()
+                b2 = b_row.cpu().tolist()
+                for k in range(K):
+                    terms = [(idx2[k][m], cf2[k][m]) for m in range(M) if cf2[k][m] != 0.0]
+                    bias = b2[k]
+                    oreg = o0 + k
+                    nt = len(terms)
+                    if nt == 0:
+                        emit(0, oreg, 1, c0=0.0, b=bias)
+                    elif nt == 1:
+                        emit(0, oreg, terms[0][0], c0=terms[0][1], b=bias)
+                    elif nt == 2:
+                        emit(1, oreg, terms[0][0], terms[1][0], c0=terms[0][1], c1=terms[1][1], b=bias)
+                    else:
+                        t0 = terms[:4]
+                        while len(t0) < 4:
+                            t0.append((1, 0.0))
+                        emit(
+                            2,
+                            oreg,
+                            t0[0][0],
+                            t0[1][0],
+                            t0[2][0],
+                            t0[3][0],
+                            t0[0][1],
+                            t0[1][1],
+                            t0[2][1],
+                            t0[3][1],
+                            bias,
+                        )
+                        pos = 4
+                        while pos < nt:
+                            tc = terms[pos : pos + 4]
+                            while len(tc) < 4:
+                                tc.append((1, 0.0))
+                            emit(
+                                3,
+                                oreg,
+                                tc[0][0],
+                                tc[1][0],
+                                tc[2][0],
+                                tc[3][0],
+                                tc[0][1],
+                                tc[1][1],
+                                tc[2][1],
+                                tc[3][1],
+                                0.0,
+                            )
+                            pos += 4
+            elif name in ("mul", "div"):
+                code = _TRITON_OP_MAP[name]
+                i0 = (a[0] if pk.shared else a[0][plant_i]).cpu().tolist()
+                i1 = (a[1] if pk.shared else a[1][plant_i]).cpu().tolist()
+                for k in range(K):
+                    emit(code, o0 + k, i0[k], i1[k])
+            else:
+                code = _TRITON_OP_MAP[name]
+                i0 = (a[0] if pk.shared else a[0][plant_i]).cpu().tolist()
+                for k in range(K):
+                    emit(code, o0 + k, i0[k])
+
+    dev = pk._tiny_pos.device
+    dt = pk._tiny_pos.dtype
+    ti = lambda v: torch.tensor(v, device=dev, dtype=torch.int32)  # noqa: E731
+    tf = lambda v: torch.tensor(v, device=dev, dtype=dt)  # noqa: E731
+    return dict(
+        n_ops=len(op_codes),
+        op=ti(op_codes),
+        out=ti(out_r),
+        a0=ti(a0_l),
+        a1=ti(a1_l),
+        a2=ti(a2_l),
+        a3=ti(a3_l),
+        c0=tf(c0_l),
+        c1=tf(c1_l),
+        c2=tf(c2_l),
+        c3=tf(c3_l),
+        bias=tf(bias_l),
+    )
+
 
 class one:
     """Single-thread guard for large CPU batched LU factorisations on builds with threaded MKL issues."""
@@ -228,6 +470,11 @@ class Packed:
 
         P, M = len(tabs), tabs[0].M
         self.shared = P == 1
+        self._num_plants = P
+        self._base_pk = self
+        self._pid = None
+        self._triton_flat = None
+        self._triton_groups = None
         self.tiny_val = TINY_F32 if dtype == torch.float32 else TINY
         self._tiny_pos = torch.tensor(self.tiny_val, device=device, dtype=dtype)
         self._tiny_neg = torch.tensor(-self.tiny_val, device=device, dtype=dtype)
@@ -295,6 +542,11 @@ class Packed:
         s.nreg = self.nreg
         s.nx, s.nw, s.npar = self.nx, self.nw, self.npar
         s.shared = False
+        s._num_plants = self._num_plants
+        s._base_pk = self._base_pk
+        s._pid = pid
+        s._triton_flat = None
+        s._triton_groups = None
         s.tiny_val = self.tiny_val
         s._tiny_pos = self._tiny_pos
         s._tiny_neg = self._tiny_neg
@@ -303,8 +555,91 @@ class Packed:
         return s
 
 
+def _run_triton(pk, x, w, p):
+    """Execute Packed DAG on CUDA float32 in a single coalesced Triton kernel per unique plant."""
+    n = x.shape[0]
+    RT = x.new_empty(pk.nreg, n)
+    RT[0].fill_(1.0)
+    RT[1].fill_(0.0)
+    nx, nw, npar = x.shape[1], w.shape[1], p.shape[1]
+    RT[2 : 2 + nx].copy_(x.T)
+    RT[2 + nx : 2 + nx + nw].copy_(w.T)
+    RT[2 + nx + nw : 2 + nx + nw + npar].copy_(p.T)
+    stride_reg = RT.stride(0)
+    base_pk = pk._base_pk
+    if base_pk._triton_flat is None:
+        base_pk._triton_flat = [_compile_triton_flat_plant(base_pk, q) for q in range(base_pk._num_plants)]
+    if pk.shared:
+        flat = base_pk._triton_flat[0]
+        if flat["n_ops"] > 0:
+            block_b = 32 if n <= 32 else (64 if n <= 64 else 128)
+            grid = ((n + block_b - 1) // block_b,)
+            _triton_dag_kernel[grid](
+                RT,
+                stride_reg,
+                flat["op"],  # unused when USE_IDX=False (same int32 ptr type)
+                flat["op"],
+                flat["out"],
+                flat["a0"],
+                flat["a1"],
+                flat["a2"],
+                flat["a3"],
+                flat["c0"],
+                flat["c1"],
+                flat["c2"],
+                flat["c3"],
+                flat["bias"],
+                n,
+                flat["n_ops"],
+                pk.tiny_val,
+                60.0,
+                False,
+                BLOCK_B=block_b,
+            )
+    else:
+        if pk._triton_groups is None:
+            pid_cpu = pk._pid.detach().cpu()
+            groups = []
+            for q in range(base_pk._num_plants):
+                idx_q = (pid_cpu == q).nonzero().flatten()
+                if idx_q.numel() > 0:
+                    groups.append((base_pk._triton_flat[q], idx_q.to(device=x.device, dtype=torch.int32)))
+            pk._triton_groups = groups
+        for flat, idx_q in pk._triton_groups:
+            nq = int(idx_q.numel())
+            if flat["n_ops"] == 0 or nq == 0:
+                continue
+            block_b = 32 if nq <= 32 else (64 if nq <= 64 else 128)
+            grid = ((nq + block_b - 1) // block_b,)
+            _triton_dag_kernel[grid](
+                RT,
+                stride_reg,
+                idx_q,
+                flat["op"],
+                flat["out"],
+                flat["a0"],
+                flat["a1"],
+                flat["a2"],
+                flat["a3"],
+                flat["c0"],
+                flat["c1"],
+                flat["c2"],
+                flat["c3"],
+                flat["bias"],
+                nq,
+                flat["n_ops"],
+                pk.tiny_val,
+                60.0,
+                True,
+                BLOCK_B=block_b,
+            )
+    return RT.T
+
+
 def run(pk, x, w, p):
     """Evaluate all registers (n, nreg) of packed tables at states x, inputs w, and parameters p."""
+    if _HAS_TRITON and x.is_cuda and x.dtype == torch.float32 and (pk.shared or pk._pid is not None):
+        return _run_triton(pk, x, w, p)
     n = x.shape[0]
     R = x.new_empty(n, pk.nreg)
     R[:, 0] = 1.0
@@ -350,6 +685,8 @@ def run(pk, x, w, p):
 def _out(pk, R, q):
     idx = pk.out[q]
     if idx.shape[0] == 1:
+        if R.stride(0) == 1 and R.stride(1) >= R.shape[0]:
+            return R.T.index_select(0, idx[0]).T.contiguous()
         return R.index_select(1, idx[0])
     return torch.gather(R, 1, idx.expand(R.shape[0], -1))
 
@@ -643,8 +980,8 @@ class Mech:
             return (x1, y1) if return_y else x1
 
         if mode == "adaptive_fast":
-            # Branchless coarse step (zero per-substep syncs) + 1 single check to skip 4x fine pass on smooth steps!
-            x1, err, y1 = self._run(x, w, p, S, ref, static=True)
+            # Branchless coarse step (zero per-substep syncs on ODEs) + 1 single check to skip 4x fine pass on smooth steps!
+            x1, err, y1 = self._run(x, w, p, S, ref, static=True, alg_static=False)
             if STATS is not None:
                 STATS.append(err.cpu())
             need = (err > ERR_TOL) & torch.isfinite(x).all(-1)
@@ -654,7 +991,7 @@ class Mech:
                 while bad.numel():
                     sub = self if bad.numel() == self.n else self.sub(bad)
                     xb, wb, pb = x[bad], w[bad], p[bad]
-                    xr, e, yr = sub._run(xb, wb, pb, S * k, True, static=True)
+                    xr, e, yr = sub._run(xb, wb, pb, S * k, True, static=True, alg_static=False)
                     if bad.numel() == self.n:
                         x1, y1 = xr, yr
                     else:
@@ -720,11 +1057,12 @@ class Mech:
                 dx = torch.minimum(torch.maximum(dx, -r["zstep"]), r["zstep"])
             x = torch.minimum(torch.maximum(x + dx, r["xlo"]), r["xhi"])
             if self.alg:
-                x = self._algebraic(x, w, p, static=True)
+                alg_st = bool(x.is_cuda and torch.cuda.is_current_stream_capturing())
+                x = self._algebraic(x, w, p, static=alg_st)
         return x
 
     @torch.no_grad()
-    def _run(self, x, w, p, S, refresh, static=False):
+    def _run(self, x, w, p, S, refresh, static=False, alg_static=None):
         """S substeps of ROS2. Returns (states, per-episode error estimate in output bands, y_end)."""
         r = self.r
         atol, band = self.atol()
@@ -733,6 +1071,7 @@ class Mech:
         err = torch.zeros(x.shape[0], dtype=x.dtype, device=x.device)
         esum, last = torch.zeros_like(x), None
         mass_gh = r["mass"] / (GAMMA * h)
+        use_alg_static = static if alg_static is None else bool(alg_static)
 
         def judge(f1):
             nonlocal err, esum
@@ -774,7 +1113,7 @@ class Mech:
                 dx = torch.minimum(torch.maximum(dx, -r["zstep"]), r["zstep"])
             x1 = torch.minimum(torch.maximum(x + dx, r["xlo"]), r["xhi"])
             if self.alg:
-                x1 = self._algebraic(x1, w, p, static=static)
+                x1 = self._algebraic(x1, w, p, static=use_alg_static)
             last = (solve, J, x, x1, f, fm, k1, k2, dx)
             x = x1
 
@@ -793,7 +1132,7 @@ class Mech:
         if tol is None:
             tol = 1e-11 if is_f64 else 1e-6
         if iters is None:
-            iters = 16 if is_f64 else 8
+            iters = 16 if is_f64 else (4 if static else 8)
         clip = lambda v: torch.minimum(torch.maximum(v, r["xlo"]), r["xhi"])  # noqa: E731
         res = lambda v: (v * am / r["ascale"]).abs().amax(-1, keepdim=True).nan_to_num(INF, INF, INF)  # noqa: E731
         scalar_alg = self.n_alg_max == 1
@@ -1064,6 +1403,11 @@ def _rows(pk, rows):
     s.nreg = pk.nreg
     s.nx, s.nw, s.npar = pk.nx, pk.nw, pk.npar
     s.shared = False
+    s._num_plants = pk._num_plants
+    s._base_pk = pk._base_pk
+    s._pid = None if pk._pid is None else pk._pid[rows]
+    s._triton_flat = None
+    s._triton_groups = None
     s.tiny_val = pk.tiny_val
     s._tiny_pos = pk._tiny_pos
     s._tiny_neg = pk._tiny_neg
