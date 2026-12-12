@@ -15,11 +15,15 @@ from typing import Any, Callable
 
 from experiments.external_dynamics.harness import (
     AIO1Wrapper,
+    DEFAULT_ANCHORS,
     ExternalEnv,
     HflashBaselineWrapper,
+    REFERENCE_LABELS,
     audit_external_env,
+    audit_reference_episodes,
     checkpoint_provenance,
     compute_external_oracle_anchor,
+    evaluation_labels,
     identify_nominal_model_from_step_tests,
     manifest_sha256,
     plant_manifest,
@@ -74,6 +78,13 @@ def run_plant_worker(
     save_anchors: bool = False,
     save_traces: bool = False,
 ) -> dict[str, Any]:
+    if len(ckpt_paths) != len(labels):
+        raise ValueError("--label count must match --ckpt count")
+    evaluation_labels(labels, include_blind=include_blind)
+    if anchors_path is None:
+        anchors_path = DEFAULT_ANCHORS
+    if not save_anchors and not anchors_path.is_file():
+        raise ValueError(f"Missing frozen references: {anchors_path}. Run regress --refresh-anchors to create them.")
     t0 = time.time()
     make_env, eps, sim_prov = _load_plant(plant_key)
     env0 = make_env()
@@ -81,33 +92,39 @@ def run_plant_worker(
     manifest = plant_manifest(cfg, eps)
     m_sha = manifest_sha256(manifest)
 
-    # Check frozen anchor cache validity (requires EXACT manifest SHA-256 match + causal oracle anchor!)
-    anchor_blob: dict[str, Any] | None = None
-    used_cached_anchors = False
-    if anchors_path is not None and anchors_path.is_file() and not save_anchors:
-        loaded = json.loads(anchors_path.read_text(encoding="utf-8"))
-        cached_plant = loaded.get("plants", {}).get(plant_key) if "plants" in loaded else loaded
-        ref_eps_cached = cached_plant.get("reference_episodes", {}) if isinstance(cached_plant, dict) else {}
-        if (
-            isinstance(cached_plant, dict)
-            and cached_plant.get("manifest_sha256") == m_sha
-            and all(k in ref_eps_cached for k in ("hold", "static_mpc", "oracle"))
-        ):
-            anchor_blob = cached_plant
-            used_cached_anchors = True
-            print(f"[{plant_key}] Loaded verified frozen H5 anchors (manifest {m_sha[:12]})", flush=True)
-        else:
-            print(f"[{plant_key}] Anchor manifest mismatch or missing causal oracle — recomputing fresh H5 anchors...", flush=True)
-
+    # The manifest covers the plant and setpoints. Validate the cached results separately.
     results_by_ctl: dict[str, list[dict[str, Any]]] = {}
-    oracle_meta: dict[str, Any] = {}
-    if used_cached_anchors and anchor_blob is not None:
+    if not save_anchors:
+        loaded = json.loads(anchors_path.read_text(encoding="utf-8"))
+        anchor_blob = loaded["plants"].get(plant_key) if "plants" in loaded else loaded
+        if not isinstance(anchor_blob, dict) or anchor_blob.get("plant_key") != plant_key:
+            raise ValueError(f"[{plant_key}] Missing frozen plant in {anchors_path}. Use --refresh-anchors to rebuild.")
+        if anchor_blob.get("manifest_sha256") != m_sha:
+            raise ValueError(
+                f"[{plant_key}] Frozen manifest mismatch (cached={anchor_blob.get('manifest_sha256')}, current={m_sha}). "
+                "Check the simulator and initial state, or explicitly run regress --refresh-anchors with a new path."
+            )
+        if (
+            anchor_blob.get("simulator_provenance") != sim_prov
+            or manifest_sha256(anchor_blob.get("manifest", {})) != m_sha
+            or anchor_blob.get("audit", {}).get("passed") is not True
+            or anchor_blob.get("oracle_meta", {}).get("anchor_audit", {}).get("passed") is not True
+        ):
+            raise ValueError(f"[{plant_key}] Invalid frozen anchor provenance or audit. Use --refresh-anchors to rebuild.")
+        refs = anchor_blob.get("reference_episodes", {})
+        expected = [ep.name for ep in eps]
+        for name in REFERENCE_LABELS:
+            # The H5 score pairs by position, so order matters as well as membership.
+            if [row.get("episode") for row in refs.get(name, [])] != expected:
+                raise ValueError(f"[{plant_key}] Frozen {name} episodes do not match the manifest order")
+            results_by_ctl[name] = refs[name]
+        verified = audit_reference_episodes(refs["hold"], refs["static_mpc"], refs["oracle"])
+        if not verified["passed"]:
+            raise ValueError(f"[{plant_key}] Frozen anchor audit FAILED: {verified['detail']}")
+        print(f"[{plant_key}] Loaded verified frozen H5 anchors (manifest {m_sha[:12]})", flush=True)
         diag = anchor_blob["step_test_diag"]
         audit = audit_external_env(make_env, diag)
-        oracle_meta = anchor_blob.get("oracle_meta", {})
-        for cname in ("hold", "static_mpc", "oracle"):
-            if cname in anchor_blob.get("reference_episodes", {}):
-                results_by_ctl[cname] = anchor_blob["reference_episodes"][cname]
+        oracle_meta = anchor_blob["oracle_meta"]
     else:
         print(f"[{plant_key}] Running black-box t=0 commissioning step tests...", flush=True)
         nom, diag = identify_nominal_model_from_step_tests(make_env, horizon=60, step_slew_mult=1.0)
@@ -132,7 +149,7 @@ def run_plant_worker(
                 ep_res.append(r)
             results_by_ctl[cname] = ep_res
 
-        print(f"[{plant_key}] Computing causal privileged Oracle MPC (100-point H5 anchor)...", flush=True)
+        print(f"[{plant_key}] Computing the per-episode Oracle reference (100-point H5 anchor)...", flush=True)
         oracle_eps, oracle_meta = compute_external_oracle_anchor(
             make_env,
             nom,
@@ -145,13 +162,15 @@ def run_plant_worker(
         results_by_ctl["oracle"] = oracle_eps
         oa = oracle_meta.get("anchor_audit", {})
         print(
-            f"[{plant_key}] Causal Oracle MPC anchor_audit={'PASS' if oa.get('passed') else 'FAIL'} | {oa.get('detail', '')}",
+            f"[{plant_key}] Oracle anchor_audit={'PASS' if oa.get('passed') else 'FAIL'} | {oa.get('detail', '')}",
             flush=True,
         )
 
     if not audit["passed"]:
         failed_checks = [c for c in audit["checks"] if not c["passed"]]
         raise RuntimeError(f"[{plant_key}] Referee physics/determinism audit FAILED: {failed_checks}")
+    if oracle_meta.get("anchor_audit", {}).get("passed") is not True:
+        raise RuntimeError(f"[{plant_key}] Oracle anchor audit FAILED: {oracle_meta.get('anchor_audit')}")
 
     ckpt_meta: dict[str, Any] = {}
     for ckpt_str, label in zip(ckpt_paths, labels):
@@ -200,14 +219,14 @@ def run_plant_worker(
         "simulator_provenance": sim_prov,
         "manifest_sha256": m_sha,
         "manifest": manifest,
-        "used_cached_anchors": used_cached_anchors,
+        "used_cached_anchors": not save_anchors,
         "step_test_diag": diag,
         "audit": audit,
         "oracle_meta": oracle_meta,
         "checkpoints": ckpt_meta,
         "summary": summary,
         "reference_episodes": {
-            k: results_by_ctl[k] for k in ("hold", "static_mpc", "oracle") if k in results_by_ctl
+            k: results_by_ctl[k] for k in REFERENCE_LABELS
         },
         "wall_s": round(time.time() - t0, 2),
     }
@@ -226,17 +245,23 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--label", action="append", default=[], help="Label(s) matching --ckpt")
     ap.add_argument("--device", default="cpu", choices=("cuda", "mps", "cpu"))
     ap.add_argument("--include-blind", action="store_true")
-    ap.add_argument("--anchors", type=Path, default=None)
-    ap.add_argument("--save-anchors", action="store_true")
+    ap.add_argument("--anchors", type=Path, default=DEFAULT_ANCHORS)
+    ap.add_argument("--save-anchors", action="store_true", help="Compute fresh references for the parent CLI to validate")
     ap.add_argument("--save-traces", action="store_true")
     ap.add_argument("--out", type=Path, required=True)
     args = ap.parse_args(argv)
+    if args.out.resolve() == args.anchors.resolve():
+        ap.error("--out cannot overwrite --anchors")
 
     labels = list(args.label)
     if not labels and args.ckpt:
         labels = ["aio1"] if len(args.ckpt) == 1 else [f"aio1_{i}" for i in range(len(args.ckpt))]
     if len(labels) != len(args.ckpt):
-        raise SystemExit("--label count must match --ckpt count")
+        ap.error("--label count must match --ckpt count")
+    try:
+        evaluation_labels(labels, include_blind=args.include_blind)
+    except ValueError as exc:
+        ap.error(str(exc))
 
     payload = run_plant_worker(
         args.plant,

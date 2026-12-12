@@ -1,10 +1,10 @@
 """Authoritative held-out external dynamic regression CLI (NeqSim 3.30.0 + DWSIM 10.3.0).
 
 Guarantees:
-  1. Strict zero-training-leakage isolation (verified by `tests/test_external_dynamics_isolation.py`).
+  1. Import isolation from training code (checked by `tests/test_external_dynamics_isolation.py`).
   2. Subprocess runtime isolation: NeqSim (JVM) and DWSIM (CoreCLR) NEVER share a process.
   3. Built-in 5-gate referee physics & determinism audit on every run.
-  4. Tamper-evident SHA-256 manifest fingerprinting for frozen AIOGym-Bench H5 anchors (`Hold=0`, `StaticMPC`, `Causal Oracle MPC=100`).
+  4. SHA-256 fingerprints for the plant configuration and setpoints, plus an audit of the frozen references.
   5. Hard regression gates: 100% safety (zero trips/crashes), strictly better than Hold, and optional
      non-regression check against a saved baseline report (`--compare`).
 
@@ -19,17 +19,24 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import math
 import subprocess
 import sys
 import tempfile
 import time
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from experiments.external_dynamics.harness import strict_json_dumps
+from experiments.external_dynamics.harness import (
+    DEFAULT_ANCHORS,
+    REFERENCE_LABELS,
+    evaluation_labels,
+    manifest_sha256,
+    strict_json_dumps,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_ANCHORS = Path(__file__).resolve().parent / "anchors.json"
 
 
 def _git_provenance() -> dict[str, Any]:
@@ -87,6 +94,23 @@ def _run_plant_subprocess(
     return json.loads(out_path.read_text(encoding="utf-8"))
 
 
+def _baseline_label(summary: dict[str, Any], label: str, requested: str | None) -> str | None:
+    """Honor explicit names and match blind runs to the corresponding blind baseline."""
+    if requested is None:
+        candidates = [name for name in summary if name not in REFERENCE_LABELS and not name.endswith("_blind")]
+        for name in (label.removesuffix("_blind"), "aio1"):
+            if name in candidates:
+                requested = name
+                break
+        else:
+            if len(candidates) != 1:
+                return None
+            requested = candidates[0]
+    if label.endswith("_blind") and not requested.endswith("_blind"):
+        return requested + "_blind"
+    return requested
+
+
 def evaluate_gates(
     plants_payload: dict[str, dict[str, Any]],
     eval_labels: list[str],
@@ -99,9 +123,15 @@ def evaluate_gates(
     """Evaluate authoritative PASS/FAIL regression gates across all plants & evaluated checkpoints."""
     gates: list[dict[str, Any]] = []
     diffs: dict[str, Any] = {}
+    if not plants_payload or (compare_blob is not None and not eval_labels):
+        gates.append({"gate": "evaluation_scope", "passed": False, "detail": "empty plant or comparison scope"})
+    if compare_label is not None and compare_blob is None:
+        raise ValueError("--compare-label requires --compare")
+    if not math.isfinite(max_regress_pct):
+        raise ValueError("--max-regress-pct must be finite")
 
     for pkey, pdata in plants_payload.items():
-        audit_ok = bool(pdata.get("audit", {}).get("passed", False))
+        audit_ok = pdata.get("audit", {}).get("passed") is True
         gates.append(
             {
                 "gate": f"{pkey}:referee_audit",
@@ -115,11 +145,14 @@ def evaluate_gates(
                 gates.append({"gate": f"{pkey}:{label}:present", "passed": False, "detail": "missing from summary"})
                 continue
             s = summary[label]
-            safe_ok = allow_unsafe or float(s["safe_pct"]) >= 100.0
+            safe_ok = float(s["safe_pct"]) == 100.0 and all(
+                ep.get("safe") is True for ep in s.get("per_episode", [])
+            )
             gates.append(
                 {
                     "gate": f"{pkey}:{label}:safety_100pct",
                     "passed": safe_ok,
+                    "waived_for_exit": allow_unsafe and not safe_ok,
                     "detail": f"safe={s['safe_pct']:.1f}%",
                 }
             )
@@ -135,28 +168,29 @@ def evaluate_gates(
             if compare_blob is not None:
                 prev_plant = compare_blob.get("plants", {}).get(pkey, {})
                 prev_sum = prev_plant.get("summary", {})
-                # Compare against explicit compare_label, same label, 'aio1', or first non-anchor model label
-                non_ref = [k for k in prev_sum if k not in ("hold", "static_mpc", "oracle") and not k.endswith("_blind")]
-                if compare_label and compare_label in prev_sum:
-                    prev_label = compare_label
-                elif label in prev_sum:
-                    prev_label = label
-                elif "aio1" in prev_sum:
-                    prev_label = "aio1"
-                elif non_ref:
-                    prev_label = non_ref[0]
+                prev_label = _baseline_label(prev_sum, label, compare_label)
+                if prev_label is None or prev_label not in prev_sum:
+                    gates.append({
+                        "gate": f"{pkey}:{label}:non_regression",
+                        "passed": False,
+                        "detail": f"missing or ambiguous baseline for {pkey!r}, label={prev_label!r}",
+                    })
                 else:
-                    prev_label = None
-                if prev_label is not None:
                     ps = prev_sum[prev_label]
                     prev_m_sha = prev_plant.get("manifest_sha256")
                     curr_m_sha = pdata.get("manifest_sha256")
-                    manifest_match = (prev_m_sha == curr_m_sha)
-                    d_loss = round(float(s["mean_loss"]) - float(ps["mean_loss"]), 3)
+                    manifest_match = (
+                        isinstance(curr_m_sha, str) and bool(curr_m_sha.strip()) and prev_m_sha == curr_m_sha
+                        and all("manifest" not in p or manifest_sha256(p["manifest"]) == curr_m_sha
+                                for p in (prev_plant, pdata))
+                    )
+                    # Compare the reported decimals before rounding, including at the exact limit.
+                    prev_loss = Decimal(str(ps["mean_loss"]))
+                    d_loss = Decimal(str(s["mean_loss"])) - prev_loss
                     d_spec = round(float(s["in_spec_pct"]) - float(ps["in_spec_pct"]), 1)
                     d_viol = round(float(s["zone_viol_pct"]) - float(ps["zone_viol_pct"]), 1)
-                    d_safe = round(float(s["safe_pct"]) - float(ps["safe_pct"]), 1)
-                    rel_pct = 100.0 * d_loss / max(float(ps["mean_loss"]), 1e-6)
+                    d_safe = float(s["safe_pct"]) - float(ps["safe_pct"])
+                    rel_pct = 100 * d_loss / max(prev_loss, Decimal("1e-6"))
                     ep_prev = {e["episode"]: e for e in ps.get("per_episode", [])}
                     ep_diffs = []
                     for e in s.get("per_episode", []):
@@ -177,26 +211,32 @@ def evaluate_gates(
                         "manifest_match": manifest_match,
                         "prev_loss": ps["mean_loss"],
                         "curr_loss": s["mean_loss"],
-                        "delta_loss": d_loss,
-                        "delta_loss_pct": round(rel_pct, 1),
+                        "delta_loss": float(d_loss),
+                        "delta_loss_pct": float(rel_pct),
                         "delta_in_spec_pct": d_spec,
                         "delta_zone_viol_pct": d_viol,
                         "delta_safe_pct": d_safe,
                         "per_episode": ep_diffs,
                     }
-                    non_reg_ok = manifest_match and (d_safe >= 0.0) and (rel_pct <= max_regress_pct)
+                    non_reg_ok = manifest_match and d_safe >= 0.0 and rel_pct <= Decimal(str(max_regress_pct))
                     gates.append(
                         {
                             "gate": f"{pkey}:{label}:non_regression",
                             "passed": bool(non_reg_ok),
                             "detail": (
-                                f"manifest_match={manifest_match}, d_loss={d_loss:+.3f} ({rel_pct:+.1f}%, limit <= +{max_regress_pct:.1f}%), "
+                                f"manifest_match={manifest_match}, d_loss={d_loss:+.6g} ({rel_pct:+.8g}%, limit <= {max_regress_pct:g}%), "
                                 f"d_safe={d_safe:+.1f}%"
                             ),
                         }
                     )
 
-    return {"passed": all(g["passed"] for g in gates), "gates": gates, "diffs": diffs}
+    return {
+        "passed": all(g["passed"] for g in gates),
+        "exit_ok": all(g["passed"] or g.get("waived_for_exit", False) for g in gates),
+        "evaluated_labels": eval_labels,
+        "gates": gates,
+        "diffs": diffs,
+    }
 
 
 def format_report_markdown(report: dict[str, Any]) -> str:
@@ -207,16 +247,24 @@ def format_report_markdown(report: dict[str, Any]) -> str:
         f"{report.get('timestamp_utc', '')})"
     )
     lines.append(f"Overall Gate: **{'PASS' if report['verdict']['passed'] else 'FAIL'}**")
+    if "evaluated_labels" in report["verdict"]:
+        labels = report["verdict"]["evaluated_labels"]
+        lines.append("Gated models: " + (", ".join(labels) if labels else "none (reference audit only)"))
+    if any(g.get("waived_for_exit") for g in report["verdict"]["gates"]):
+        lines.append("Diagnostic mode: safety failures remain in the verdict and are waived only for the exit code.")
     lines.append("")
 
     display_names = {
         "hold": "不动 (0 分锚点)",
         "static_mpc": "静态模型MPC",
-        "oracle": "oracle MPC (100 分锚点)",
+        "oracle": "每回合事后最优参考 (100 分锚点)",
     }
 
     for pkey, pdata in report["plants"].items():
         lines.append(f"## {pdata['plant_name']} (`{pkey}`, manifest `{pdata['manifest_sha256'][:12]}`)")
+        source = {True: "verified frozen cache", False: "recomputed for this run"}
+        lines.append(f"Reference source: {source.get(pdata.get('used_cached_anchors'), 'unrecorded')}")
+        lines.append("")
         lines.append("| 控制器 | AIOGym Bench 0–100 分 | 平均 Loss | 较不动降幅 | 达标率 | 越限率 | 安全率 | 反向率 |")
         lines.append("|---|---:|---:|---:|---:|---:|---:|---:|")
         for cname, s in pdata["summary"].items():
@@ -245,24 +293,78 @@ def format_report_markdown(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _write_json_atomic(path: Path, data: dict[str, Any]) -> None:
+    serialized = strict_json_dumps(data)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=path.parent, prefix=".external-") as tmp:
+        staged = Path(tmp) / path.name
+        staged.write_text(serialized, encoding="utf-8")
+        staged.replace(path)
+
+
+def _publish_anchors(path: Path, plants_payload: dict[str, Any], verdict: dict[str, Any]) -> None:
+    # A diagnostic exit-code waiver never authorizes replacing a frozen reference.
+    if not verdict["passed"]:
+        print("Regression failed. Frozen references unchanged.", flush=True)
+        return
+    existing = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {"plants": {}}
+    existing["schema_version"] = 2
+    existing["updated_utc"] = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    existing["git"] = _git_provenance()
+    for pkey, pdata in plants_payload.items():
+        # Strip traces from anchors to keep anchors.json crisp and fast to load
+        ref_eps = {
+            name: [{k: v for k, v in ep.items() if k != "trace"} for ep in pdata["reference_episodes"][name]]
+            for name in REFERENCE_LABELS
+        }
+        existing["plants"][pkey] = {
+            "plant_key": pkey,
+            "plant_name": pdata["plant_name"],
+            "simulator_provenance": pdata["simulator_provenance"],
+            "manifest_sha256": pdata["manifest_sha256"],
+            "manifest": pdata["manifest"],
+            "step_test_diag": pdata["step_test_diag"],
+            "audit": pdata["audit"],
+            "oracle_meta": pdata["oracle_meta"],
+            "reference_episodes": ref_eps,
+            "reference_summary": {
+                k: pdata["summary"][k] for k in REFERENCE_LABELS
+            },
+        }
+    _write_json_atomic(path, existing)
+    print(f"Saved frozen reference anchors to {path}", flush=True)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Authoritative zero-leakage external dynamic regression suite.")
     ap.add_argument("--plants", default="neqsim,dwsim", help="Comma-separated plants: neqsim,dwsim")
     ap.add_argument("--ckpt", action="append", default=[], help="Model checkpoint (.pt) to evaluate (repeatable)")
     ap.add_argument("--label", action="append", default=[], help="Display label(s) matching --ckpt")
     ap.add_argument("--device", default="cpu", choices=("cuda", "mps", "cpu"))
-    ap.add_argument("--include-blind", action="store_true", help="Also evaluate unpaired/blind mode per checkpoint")
+    ap.add_argument("--include-blind", action="store_true", help="Also evaluate and gate each checkpoint in unpaired mode")
     ap.add_argument("--anchors", type=Path, default=DEFAULT_ANCHORS, help="Frozen reference anchor cache JSON")
-    ap.add_argument("--refresh-anchors", action="store_true", help="Recompute and overwrite frozen anchors JSON")
+    ap.add_argument("--refresh-anchors", action="store_true", help="Recompute references and publish only after a strict PASS")
     ap.add_argument("--compare", type=Path, default=None, help="Previous regression JSON to diff & gate against")
-    ap.add_argument("--compare-label", default=None, help="Specific controller label inside --compare JSON")
+    ap.add_argument("--compare-label", default=None, help="Baseline label (blind mode also requires its _blind counterpart)")
     ap.add_argument("--max-regress-pct", type=float, default=10.0, help="Max allowed relative loss regression (%)")
     ap.add_argument("--allow-unsafe", action="store_true", help="Diagnostic mode: do not fail exit code on <100% safety")
     ap.add_argument("--save-traces", action="store_true", help="Include full step-by-step traces in output JSON")
     ap.add_argument("--out", type=Path, default=None, help="Write structured JSON regression report here")
     args = ap.parse_args(argv)
+    args.anchors = args.anchors.expanduser().resolve()
+    inputs = {Path(c).expanduser().resolve() for c in args.ckpt}
+    if args.compare is not None:
+        inputs.add(args.compare.resolve())
+    if args.refresh_anchors and args.anchors in inputs:
+        ap.error("--refresh-anchors cannot overwrite a checkpoint or baseline")
+    if args.out is not None and args.out.resolve() in inputs | {args.anchors}:
+        ap.error("--out must differ from --anchors, --compare and all checkpoints")
+    if not args.refresh_anchors and not args.anchors.is_file():
+        ap.error(f"missing frozen references: {args.anchors}. Use --refresh-anchors to create them")
 
     plant_keys = [p.strip() for p in args.plants.split(",") if p.strip()]
+    if not plant_keys or len(set(plant_keys)) != len(plant_keys):
+        ap.error("--plants must contain one or more distinct plant names")
     for p in plant_keys:
         if p not in ("neqsim", "dwsim"):
             raise SystemExit(f"Unknown plant {p!r}; expected neqsim and/or dwsim")
@@ -271,7 +373,22 @@ def main(argv: list[str] | None = None) -> int:
     if not labels and args.ckpt:
         labels = ["aio1"] if len(args.ckpt) == 1 else [f"aio1_{i}" for i in range(len(args.ckpt))]
     if len(labels) != len(args.ckpt):
-        raise SystemExit("--label count must match --ckpt count")
+        ap.error("--label count must match --ckpt count")
+    try:
+        eval_labels = evaluation_labels(labels, include_blind=args.include_blind)
+    except ValueError as exc:
+        ap.error(str(exc))
+    if args.compare_label is not None and args.compare is None:
+        ap.error("--compare-label requires --compare")
+    if (args.compare is not None or args.include_blind) and not labels:
+        ap.error("--compare and --include-blind require a checkpoint")
+    if not math.isfinite(args.max_regress_pct):
+        ap.error("--max-regress-pct must be finite")
+    compare_blob = None
+    if args.compare is not None:
+        compare_blob = json.loads(args.compare.read_text(encoding="utf-8"))
+        if not isinstance(compare_blob, dict) or not isinstance(compare_blob.get("plants"), dict):
+            ap.error("--compare must contain a regression report with a plants object")
 
     t0 = time.time()
     plants_payload: dict[str, dict[str, Any]] = {}
@@ -291,40 +408,9 @@ def main(argv: list[str] | None = None) -> int:
                 out_path=out_p,
             )
 
-    # Save/update frozen anchors JSON if requested or if anchors file doesn't exist yet
-    if args.anchors is not None and (args.refresh_anchors or not args.anchors.is_file()):
-        existing = json.loads(args.anchors.read_text(encoding="utf-8")) if args.anchors.is_file() else {"plants": {}}
-        existing["schema_version"] = 2
-        existing["updated_utc"] = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        existing["git"] = _git_provenance()
-        for pkey, pdata in plants_payload.items():
-            # Strip traces from anchors to keep anchors.json crisp and fast to load
-            ref_eps = {
-                cname: [{k: v for k, v in ep.items() if k != "trace"} for ep in eps_r]
-                for cname, eps_r in pdata.get("reference_episodes", {}).items()
-            }
-            existing["plants"][pkey] = {
-                "plant_key": pkey,
-                "plant_name": pdata["plant_name"],
-                "simulator_provenance": pdata["simulator_provenance"],
-                "manifest_sha256": pdata["manifest_sha256"],
-                "manifest": pdata["manifest"],
-                "step_test_diag": pdata["step_test_diag"],
-                "audit": pdata["audit"],
-                "oracle_meta": pdata.get("oracle_meta", {}),
-                "reference_episodes": ref_eps,
-                "reference_summary": {
-                    k: pdata["summary"][k] for k in ("hold", "static_mpc", "oracle") if k in pdata["summary"]
-                },
-            }
-        args.anchors.parent.mkdir(parents=True, exist_ok=True)
-        args.anchors.write_text(strict_json_dumps(existing), encoding="utf-8")
-        print(f"\nSaved frozen reference anchors to {args.anchors}", flush=True)
-
-    compare_blob = json.loads(args.compare.read_text(encoding="utf-8")) if args.compare is not None else None
     verdict = evaluate_gates(
         plants_payload,
-        labels,
+        eval_labels,
         compare_blob=compare_blob,
         compare_label=args.compare_label,
         max_regress_pct=args.max_regress_pct,
@@ -345,12 +431,13 @@ def main(argv: list[str] | None = None) -> int:
         "verdict": verdict,
     }
     if args.out is not None:
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(strict_json_dumps(report), encoding="utf-8")
+        _write_json_atomic(args.out, report)
         print(f"Saved regression report to {args.out}", flush=True)
 
     print("\n" + format_report_markdown(report), flush=True)
-    return 0 if verdict["passed"] else 1
+    if args.refresh_anchors:
+        _publish_anchors(args.anchors, plants_payload, verdict)
+    return 0 if verdict["exit_ok"] else 1
 
 
 if __name__ == "__main__":
