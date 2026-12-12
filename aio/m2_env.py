@@ -62,19 +62,41 @@ from hflash.core.types import (
 from hflash.plants.prior import FAMILY_IDS, Menu
 from hflash.protocol.obs import PublicSpec, permute_action
 
-# Pathology-targeted universal training mixture (boosts long_delay_rhp 2x, strong_nonlinear 2x,
-# multi_fault_stress 1.3x, boundary_park 1.25x, and high-stock/integrating standard_v2!)
-OMNI_M2_MIXTURE: dict[str, float] = {
-    "long_delay_rhp": 0.24,
-    "standard_v2": 0.20,
-    "multi_fault_stress": 0.18,
-    "strong_nonlinear": 0.12,
+# Globally balanced Universal Pretrained APC mixture: covers everyday industrial MIMO/SISO
+# operation (74%: standard, grade transitions, load shocks, boundary optimization, turndown,
+# periodic disturbances) alongside hard stress/pathologies (26%: faults, nonlinear, long-delay/RHP)
+# so no single niche dominates or degrades universal plug-and-play control.
+UNIVERSAL_M2_MIXTURE: dict[str, float] = {
+    "standard_v2": 0.30,
+    "grade_transition": 0.14,
+    "step_load_shock": 0.12,
     "boundary_park": 0.10,
-    "grade_transition": 0.06,
-    "step_load_shock": 0.05,
-    "turndown": 0.03,
-    "periodic_disturbance": 0.02,
+    "multi_fault_stress": 0.10,
+    "strong_nonlinear": 0.08,
+    "long_delay_rhp": 0.08,
+    "turndown": 0.05,
+    "periodic_disturbance": 0.03,
 }
+# Backward-compatible alias
+OMNI_M2_MIXTURE: dict[str, float] = UNIVERSAL_M2_MIXTURE
+
+
+def lookup_batch_by_size(
+    dims: tuple[int, int],
+    batch_by_size: Mapping[tuple[int, int], int],
+    default: int = 16,
+) -> int:
+    """Exact or conservative nearest-upper-tier batch lookup for arbitrary continuous `(ncv, nmv)` sizes."""
+    if dims in batch_by_size:
+        return max(1, int(batch_by_size[dims]))
+    if not batch_by_size:
+        return max(1, int(default))
+    ncv = int(dims[0])
+    ordered = sorted(((int(k[0]), int(v)) for k, v in batch_by_size.items()), key=lambda x: x[0])
+    for tier_ncv, tier_b in ordered:
+        if ncv <= tier_ncv:
+            return max(1, tier_b)
+    return max(1, ordered[-1][1])
 
 
 def parse_size_weights_m2(spec: str) -> tuple[tuple[int, int, float], ...]:
@@ -102,10 +124,11 @@ def parse_size_weights_m2(spec: str) -> tuple[tuple[int, int, float], ...]:
 
 
 class OmniPathologyEnvFactory:
-    """Zero-leakage black-box training factory mixing:
-      - Multi-scale synthetic `OMNI_M2_MIXTURE` across `4x2` (SISO/small-MIMO classical),
-        `12x5`, `24x10`, and `48x20` (with stratified dead-time/RHP & conserving integrating chains);
-      - All 18 MIT `mech-dev` mechanistic ODE/DAE families with industrial drift & valve wear.
+    """Zero-leakage black-box Universal Pretrained APC training factory mixing:
+      - Globally balanced `UNIVERSAL_M2_MIXTURE` across continuous multi-scale topologies
+        (`4x2`, `8x4`, `12x5`, `16x7`, `24x10`, `48x20`);
+      - All 18 MIT `mech-dev` mechanistic ODE/DAE families across `12x5`, `24x10`, and `48x20`
+        (mixing clean ODE physics and industrial drift/valve-wear regimes).
     Compatible with `aio.nodiff_env.AsyncBatchPrefetcher`.
     """
 
@@ -113,30 +136,38 @@ class OmniPathologyEnvFactory:
         self,
         *,
         size_weights: Sequence[tuple[int, int, float]] = (
-            (4, 2, 0.10),
-            (12, 5, 0.26),
-            (24, 10, 0.30),
-            (48, 20, 0.34),
+            (4, 2, 0.08),
+            (8, 4, 0.10),
+            (12, 5, 0.24),
+            (16, 7, 0.12),
+            (24, 10, 0.22),
+            (48, 20, 0.24),
         ),
         batch_by_size: Optional[Mapping[tuple[int, int], int]] = None,
         mixture: Optional[Mapping[str, float]] = None,
         mech_prob: float = 0.24,
         mech_batch: int = 12,
+        mech_size_weights: Sequence[tuple[int, int, float]] = (
+            (12, 5, 0.65),
+            (24, 10, 0.20),
+            (48, 20, 0.15),
+        ),
         mech_fams_per_batch: int = 3,
-        mech_drift_prob: float = 0.85,
+        mech_drift_prob: float = 0.55,
         unpaired_prob: float = 0.22,
-        faults_prob: float = 0.42,
-        stock_p: float = 0.60,
-        iz_p: float = 0.65,
+        faults_prob: float = 0.30,
+        stock_p: float = 0.35,
+        iz_p: float = 0.45,
         base_seed: int = 20_261_300,
     ) -> None:
         self.size_weights = tuple(size_weights)
         self.batch_by_size = dict(
             batch_by_size or {(4, 2): 48, (12, 5): 48, (24, 10): 24, (48, 20): 12}
         )
-        self.mixture = dict(OMNI_M2_MIXTURE if mixture is None else mixture)
+        self.mixture = dict(UNIVERSAL_M2_MIXTURE if mixture is None else mixture)
         self.mech_prob = float(max(0.0, min(1.0, mech_prob)))
         self.mech_batch = max(1, int(mech_batch))
+        self.mech_size_weights = tuple(mech_size_weights)
         self.mech_fams_per_batch = max(1, min(len(ALLOWED_MECH_DEV), int(mech_fams_per_batch)))
         self.mech_drift_prob = float(max(0.0, min(1.0, mech_drift_prob)))
         self.unpaired_prob = float(max(0.0, min(1.0, unpaired_prob)))
@@ -161,6 +192,7 @@ class OmniPathologyEnvFactory:
             mixture=self.mixture,
             mech_prob=self.mech_prob,
             mech_batch=self.mech_batch,
+            mech_size_weights=self.mech_size_weights,
             mech_fams_per_batch=self.mech_fams_per_batch,
             mech_drift_prob=self.mech_drift_prob,
             unpaired_prob=self.unpaired_prob,
@@ -188,8 +220,26 @@ class OmniPathologyEnvFactory:
         )
 
         if is_mech:
-            dims = (12, 5)
-            n = int(cfg["mech_batch"])
+            mech_sw = cfg.get("mech_size_weights") or ((12, 5, 1.0),)
+            if force_dims is not None and force_dims in ((12, 5), (24, 10), (48, 20)):
+                dims = force_dims
+            else:
+                um = float(torch.rand(1, generator=g).item())
+                mtot = sum(float(p) for _, _, p in mech_sw)
+                mcum = 0.0
+                dims = (mech_sw[0][0], mech_sw[0][1])
+                for c_s, m_s, prob in mech_sw:
+                    mcum += float(prob) / max(1e-9, mtot)
+                    if um <= mcum:
+                        dims = (int(c_s), int(m_s))
+                        break
+            base_mb = int(cfg["mech_batch"])
+            if dims[0] >= 48:
+                n = max(1, base_mb // 4)
+            elif dims[0] >= 24:
+                n = max(1, base_mb // 2)
+            else:
+                n = max(1, base_mb)
             k_fams = min(int(cfg["mech_fams_per_batch"]), len(ALLOWED_MECH_DEV))
             perm = torch.randperm(len(ALLOWED_MECH_DEV), generator=g)[:k_fams].tolist()
             picked_plants = tuple(ALLOWED_MECH_DEV[i] for i in perm)
@@ -212,7 +262,7 @@ class OmniPathologyEnvFactory:
                 n,
                 seed=seed,
                 plants=picked_plants,
-                dims="12x5",
+                dims=f"{dims[0]}x{dims[1]}",
                 device="cpu",
                 dtype=torch.float32,
                 permute_slots=True,
@@ -233,7 +283,7 @@ class OmniPathologyEnvFactory:
                     if u <= cum:
                         dims = (c_s, m_s)
                         break
-            n = int(cfg["batch_by_size"].get(dims, 16))
+            n = lookup_batch_by_size(dims, cfg["batch_by_size"], default=16)
             if force_family is not None:
                 picked_fam = str(force_family)
             else:
@@ -250,13 +300,10 @@ class OmniPathologyEnvFactory:
                         picked_fam = fn
                         break
 
-            # Small-scale (4x2) focuses strongly on classical integrating / dead-time / RHP / gain-reversal!
-            if dims[0] <= 4 and picked_fam not in ("long_delay_rhp", "standard_v2", "strong_nonlinear", "boundary_park", "multi_fault_stress"):
-                picked_fam = "long_delay_rhp"
-
+            dims_arg: Any = f"{dims[0]}x{dims[1]}" if dims in ((12, 5), (24, 10), (48, 20)) else dims
             build_kw: dict[str, Any] = dict(
                 seed=seed,
-                dims=dims if dims[0] <= 8 else f"{dims[0]}x{dims[1]}",
+                dims=dims_arg,
                 family=picked_fam,
                 device="cpu",
                 dtype=torch.float32,
@@ -267,10 +314,10 @@ class OmniPathologyEnvFactory:
             )
             if picked_fam == "long_delay_rhp":
                 build_kw["family_opts"] = {"dd_strata": torch.arange(n, dtype=torch.long) % 3}
-            elif picked_fam == "standard_v2" and float(torch.rand(1, generator=g).item()) < 0.40:
-                # 40% of standard_v2 batches locked to pure conserving integrating chains + high integrable zones!
+            elif picked_fam == "standard_v2" and float(torch.rand(1, generator=g).item()) < 0.15:
+                # 15% of standard_v2 batches focus on pure conserving integrating chains (globally balanced!)
                 build_kw["stock_p"] = 1.0
-                build_kw["iz_p"] = 0.75
+                build_kw["iz_p"] = 0.65
 
             batch = hflash.build(n, **build_kw)
             assert_zero_leakage(batch, seed=seed)
@@ -772,9 +819,10 @@ class AdaptiveCausalOracleM2:
         replan_every: int = 2,
         relinearize_every: int = 16,
         calm_sync_every: int = 16,
-        move_suppression: float = 1.2,
-        damped_move_suppression: float = 2.8,
-        mech_move_suppression: float = 2.2,
+        move_suppression: float = 0.90,
+        nonlinear_move_suppression: float = 1.80,
+        damped_move_suppression: float = 2.80,
+        mech_move_suppression: float = 1.60,
         zone_backoff: float = 0.20,
         obs_gain: float = 0.50,
         integ_l1: float = 0.35,
@@ -786,6 +834,7 @@ class AdaptiveCausalOracleM2:
         self.relinearize_every = max(1, int(relinearize_every))
         self.calm_sync_every = max(0, int(calm_sync_every))
         self.move_suppression = float(move_suppression)
+        self.nonlinear_move_suppression = float(nonlinear_move_suppression)
         self.damped_move_suppression = float(damped_move_suppression)
         self.mech_move_suppression = float(mech_move_suppression)
         self.zone_backoff = float(zone_backoff)
@@ -821,18 +870,20 @@ class AdaptiveCausalOracleM2:
             self._eff_ms = self.mech_move_suppression
         else:
             fids = getattr(batch, "family_id", None)
-            use_damped = False
+            use_nl = False
             is_rhp_fam = False
             if fids is not None and fids.numel() > 0:
                 fid_list = [int(f) for f in fids[:8].tolist()]
-                use_damped = any(f in _DAMPED_FIDS for f in fid_list)
                 is_rhp_fam = any(f == FAMILY_IDS.get("long_delay_rhp", -1) for f in fid_list)
                 self._is_nonlinear = any(f == FAMILY_IDS.get("strong_nonlinear", -1) for f in fid_list)
-            # Large MIMO (24x10/48x20) long_delay_rhp needs stronger move damping to avoid multi-loop ringing!
-            if is_rhp_fam and batch.ncv >= 24:
-                self._eff_ms = max(self.damped_move_suppression, 4.5)
+                use_nl = self._is_nonlinear or any(f == FAMILY_IDS.get("multi_fault_stress", -1) for f in fid_list)
+            # Crisp family-specific damping: 0.90 everyday industrial, 1.80 nonlinear/fault, 2.80/4.80 long-delay/RHP!
+            if is_rhp_fam:
+                self._eff_ms = max(self.damped_move_suppression, 4.80) if batch.ncv >= 24 else self.damped_move_suppression
+            elif use_nl:
+                self._eff_ms = self.nonlinear_move_suppression
             else:
-                self._eff_ms = self.damped_move_suppression if use_damped else self.move_suppression
+                self._eff_ms = self.move_suppression
 
         self._ex = ExactLinearNow(
             horizon=self.horizon,
@@ -1462,9 +1513,11 @@ __all__ = [
     "CLASSICAL_PATHOLOGY_CASES",
     "OMNI_M2_MIXTURE",
     "OmniPathologyEnvFactory",
+    "UNIVERSAL_M2_MIXTURE",
     "evaluate_classical_pathologies_m2",
     "extract_fault_targets_m2",
     "fast_calm_free_response_linear",
     "fast_step_responses_linear",
+    "lookup_batch_by_size",
     "parse_size_weights_m2",
 ]
