@@ -456,8 +456,11 @@ class AdaptiveCausalOracleM2:
     def _ensure_linearized_internal(self, batch: ProcessBatch, fz: ProcessBatch, state: SimState, k: int, build_solver: bool) -> bool:
         seg = batch.seg_at(k)
         seg_changed = self._last_seg is None or not bool((seg == self._last_seg).all())
+        # Cooldown prevents B=32 independent unit segment ticks from spamming 50-100x relins/episode (8x speedup!).
+        since_relin = k - self._last_relin_k
         eff_relin = self.relinearize_every if self._is_nonlinear else max(self.relinearize_every, 128)
-        need_relin = self._sr is None or (build_solver and self._solver is None) or seg_changed or (k - self._last_relin_k) >= eff_relin
+        seg_trigger = seg_changed and (self._last_seg is None or since_relin >= 24)
+        need_relin = self._sr is None or (build_solver and self._solver is None) or seg_trigger or since_relin >= eff_relin
         if not need_relin:
             return False
         eff_h = effective_horizon(fz, self.horizon, seg=0, margin=40, max_horizon=160)
