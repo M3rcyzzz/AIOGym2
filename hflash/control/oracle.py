@@ -1121,6 +1121,40 @@ class OracleNMPC:
         return a_can
 
 
+def compute_batch_sha256(batches: Sequence[ProcessBatch]) -> str:
+    """Deterministic full-content SHA-256 fingerprint covering schedules, constants, faults, perms, and mech groups."""
+    h = hashlib.sha256()
+    for b in batches:
+        for t in (b.P, b.T, b.seg_k, b.kinds, b.ramp):
+            h.update(t.detach().cpu().numpy().tobytes())
+        for ck in sorted(b.c.keys()):
+            v = b.c[ck]
+            h.update(ck.encode("utf-8"))
+            if isinstance(v, torch.Tensor):
+                h.update(v.detach().cpu().numpy().tobytes())
+        for sk in sorted(b.start.keys()):
+            v = b.start[sk]
+            h.update(sk.encode("utf-8"))
+            if isinstance(v, torch.Tensor):
+                h.update(v.detach().cpu().numpy().tobytes())
+        if isinstance(b.seed, torch.Tensor):
+            h.update(b.seed.detach().cpu().numpy().tobytes())
+        else:
+            h.update(str(int(b.seed)).encode("utf-8"))
+        for opt_t in (b.row_perm, b.mv_perm):
+            if opt_t is not None:
+                h.update(opt_t.detach().cpu().numpy().tobytes())
+        if b.faults is not None and b.faults.n_slots > 0:
+            for fk in ("active", "kind", "row_mask", "mv_mask", "k0", "dur", "param", "flagged"):
+                h.update(getattr(b.faults, fk).detach().cpu().numpy().tobytes())
+        for g in b.mech_groups:
+            for pl in g.m.plants:
+                h.update(str(pl.name).encode("utf-8"))
+            for gt in (g.m.pid, g.m.pace, g.P, g.x0):
+                h.update(gt.detach().cpu().numpy().tobytes())
+    return h.hexdigest()
+
+
 @torch.no_grad()
 def compute_frozen_oracle_anchor(
     batches: Sequence[ProcessBatch],
@@ -1289,12 +1323,8 @@ def compute_frozen_oracle_anchor(
     else:
         oracle_in_spec_pct = float(max(r.in_spec_pct for _, r in candidates))
 
-    # Deterministic fingerprint of the anchor batch schedules
-    h = hashlib.sha256()
-    for b in batches:
-        for t in (b.P, b.T, b.seg_k, b.kinds, b.ramp):
-            h.update(t.detach().cpu().numpy().tobytes())
-    batch_sha256 = h.hexdigest()
+    # Deterministic full-content fingerprint of the anchor batch schedules, constants, faults, perms & mech groups
+    batch_sha256 = compute_batch_sha256(batches)
 
     refs: dict[str, Any] = {
         "schema": "aiogym-bench-refs/1.0",

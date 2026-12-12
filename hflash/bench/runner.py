@@ -57,23 +57,32 @@ class RolloutResult:
     post_event_losses: Optional[torch.Tensor] = None  # (B,) float64
     unit_outside: Optional[torch.Tensor] = None       # (B,) float64 total outside active CV-steps
     unit_active_cv_steps: Optional[torch.Tensor] = None  # (B,) float64 total active CV-steps
+    unit_tv: Optional[torch.Tensor] = None            # (B,) float64 mean valve-travel TV (|du|/slew per active MV-step)
+    mean_tv: float = 0.0                              # scalar mean valve-travel TV across units
     final_state: Optional[SimState] = None
     trace: Optional[list[dict[str, Any]]] = None
     window_end_states: list[tuple[torch.Tensor, torch.Tensor]] = field(default_factory=list)
 
 
 def changed_k(batch: ProcessBatch) -> torch.Tensor:
-    """Return `(B,)` first decision index where plant parameters `P` change from segment 0 (`BIG` if none)."""
+    """Return `(B,)` first decision index where plant parameters (`P` or mech `g.P`) or faults activate (`BIG` if none)."""
     n, nseg = batch.n, batch.nseg
     dev = batch.device
-    if nseg <= 1:
-        return torch.full((n,), BIG, dtype=torch.long, device=dev)
-    p0 = batch.P[:, 0:1, :]
-    diff = (batch.P[:, 1:, :] - p0).abs().amax(dim=-1) > 1e-9  # (n, nseg-1)
-    valid = batch.seg_k[:, 1:] < BIG
-    proc = diff & valid
-    cand = torch.where(proc, batch.seg_k[:, 1:], torch.full_like(batch.seg_k[:, 1:], BIG))
-    return cand.amin(dim=1)
+    best = torch.full((n,), BIG, dtype=torch.long, device=dev)
+    if nseg > 1:
+        valid = batch.seg_k[:, 1:] < BIG
+        diff = (batch.P[:, 1:, :] - batch.P[:, 0:1, :]).abs().amax(dim=-1) > 1e-9  # (n, nseg-1)
+        for g in batch.mech_groups:
+            if g.P.ndim == 3 and g.P.shape[1] == nseg:
+                g_diff = (g.P[:, 1:, :] - g.P[:, 0:1, :]).abs().amax(dim=-1) > 1e-9
+                diff[g.idx] = diff[g.idx] | g_diff
+        proc = diff & valid
+        cand = torch.where(proc, batch.seg_k[:, 1:], torch.full_like(batch.seg_k[:, 1:], BIG))
+        best = torch.minimum(best, cand.amin(dim=1))
+    if batch.faults is not None and batch.faults.n_slots > 0:
+        f_k0 = torch.where(batch.faults.active, batch.faults.k0, torch.full_like(batch.faults.k0, BIG))
+        best = torch.minimum(best, f_k0.amin(dim=1))
+    return best
 
 
 def _normalize_action(a: Any, n: int, nmv: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
@@ -122,6 +131,8 @@ def _run_stay(
     dev = batch_list[0].device
     unit_outside = torch.zeros(n, dtype=torch.float64, device=dev)
     unit_active_cv_steps = torch.zeros(n, dtype=torch.float64, device=dev)
+    unit_tv_sum = torch.zeros(n, dtype=torch.float64, device=dev)
+    unit_tv_cnt = torch.zeros(n, dtype=torch.float64, device=dev)
     pre_sum = torch.zeros(n, dtype=torch.float64, device=dev)
     pre_cnt = torch.zeros(n, dtype=torch.float64, device=dev)
     post_sum = torch.zeros(n, dtype=torch.float64, device=dev)
@@ -133,13 +144,14 @@ def _run_stay(
 
     with torch.no_grad():
         for w_idx, batch in enumerate(batch_list):
+            eff_unpaired = bool(unpaired or batch.meta.get("unpaired", False))
             if st is None:
                 restarted = torch.zeros(batch.n, dtype=torch.bool, device=batch.device)
                 st = reset(batch, calm=calm)
                 if privileged:
                     ctl.reset(batch)
                 else:
-                    spec = batch.public_spec(units=units, unpaired=unpaired)
+                    spec = batch.public_spec(units=units, unpaired=eff_unpaired)
                     ctl.reset(spec)
             else:
                 restarted = (st.fail | st.tripped).clone()
@@ -150,7 +162,7 @@ def _run_stay(
                     else:
                         ctl.reset(batch)
                 else:
-                    spec = batch.public_spec(units=units, unpaired=unpaired)
+                    spec = batch.public_spec(units=units, unpaired=eff_unpaired)
                     if hasattr(ctl, "resume"):
                         ctl.resume(spec)
                     if hasattr(ctl, "restart") and bool(restarted.any()):
@@ -162,10 +174,13 @@ def _run_stay(
 
             kc = changed_k(batch)
             active_rows_per_unit = (batch.c["trk"] + batch.c["zon"]).sum(dim=-1).to(torch.float64)
+            active_mvs_per_unit = batch.c["mvm"].sum(dim=-1).to(torch.float64).clamp_min(1.0)
+            slew_b = batch.c["slew"].to(torch.float64).clamp_min(1e-12)
+            mvm_b = batch.c["mvm"].to(torch.float64)
             stopped_run = torch.zeros(batch.n, dtype=torch.bool, device=batch.device)
 
             for k in range(n_steps):
-                obs = observe(batch, st, k, units=units, unpaired=unpaired)
+                obs = observe(batch, st, k, units=units, unpaired=eff_unpaired)
                 if privileged:
                     raw_a = ctl.act(batch, st, k, obs)
                 else:
@@ -174,6 +189,7 @@ def _run_stay(
 
                 a = _normalize_action(raw_a, batch.n, batch.nmv, batch.device, batch.dtype)
                 bad_action = ~torch.isfinite(a).all(dim=-1)
+                u_before = st.u.to(torch.float64)
 
                 st, out = step(batch, st, a, k, guard_mode="adaptive", calm=calm, unpermute=True)
 
@@ -187,6 +203,10 @@ def _run_stay(
 
                 on = k >= batch.k_first
                 on_f = on.to(torch.float64)
+                du_norm = ((st.u.to(torch.float64) - u_before).abs() / slew_b) * mvm_b
+                tv_k = torch.where(stopped_run, torch.zeros_like(on_f), du_norm.sum(dim=-1) / active_mvs_per_unit)
+                unit_tv_sum = unit_tv_sum + tv_k * on_f
+                unit_tv_cnt = unit_tv_cnt + on_f
                 # Stopped units count as outside on every active row for the remainder of the window
                 eff_out = torch.where(
                     stopped_run,
@@ -250,8 +270,11 @@ def _run_stay(
     in_spec_pct = 100.0 * (1.0 - total_outside / max(total_active_cv_steps, 1.0)) if total_active_cv_steps > 0 else 100.0
     is_integ = ((batch_list[0].c["integ"] > 0) & (batch_list[0].c["prc"] > 0)).any(dim=-1)
 
-    pre_losses = (pre_sum / pre_cnt.clamp_min(1.0)) if bool((pre_cnt > 0).any()) else None
-    post_losses = (post_sum / post_cnt.clamp_min(1.0)) if bool((post_cnt > 0).any()) else None
+    nan_v = torch.full((n,), float("nan"), dtype=torch.float64, device=dev)
+    pre_losses = torch.where(pre_cnt > 0, pre_sum / pre_cnt.clamp_min(1.0), nan_v) if bool((pre_cnt > 0).any()) else None
+    post_losses = torch.where(post_cnt > 0, post_sum / post_cnt.clamp_min(1.0), nan_v) if bool((post_cnt > 0).any()) else None
+    unit_tv = unit_tv_sum / unit_tv_cnt.clamp_min(1.0)
+    mean_tv = float(unit_tv.mean().item()) if bool((unit_tv_cnt > 0).any()) else 0.0
 
     return RolloutResult(
         privileged=privileged,
@@ -267,6 +290,8 @@ def _run_stay(
         post_event_losses=post_losses,
         unit_outside=unit_outside,
         unit_active_cv_steps=unit_active_cv_steps,
+        unit_tv=unit_tv,
+        mean_tv=mean_tv,
         final_state=st,
         trace=trace_out,
         window_end_states=win_end_states,

@@ -345,8 +345,10 @@ def collect_base_and_tree_m2(
     rng: Optional[torch.Generator] = None,
 ) -> dict[str, Any]:
     is_mech = bool(ready.is_mech)
-    sim_dev = torch.device("cpu") if (is_mech or sim_device == "cpu") else device
+    # GPU-native Triton single-launch DAG VM makes mechanistic ODE/DAE rollouts 100x+ faster directly on CUDA!
+    sim_dev = torch.device("cpu") if (sim_device == "cpu") else device
     batch = ready.batch.to(sim_dev)
+    step_gm = "adaptive_fast" if is_mech else "fixed"
     B, ncv, nmv = batch.n, batch.ncv, batch.nmv
     N_tok = ncv + nmv
 
@@ -435,8 +437,8 @@ def collect_base_and_tree_m2(
     dead = torch.zeros(B, dtype=torch.bool, device=sim_dev)
 
     eff_k = min(max(6, fork_k), 8) if is_mech else max(6, fork_k)
-    eff_h = min(fork_horizon, 128) if is_mech else (int(fork_horizon_48) if ncv >= 48 else int(fork_horizon))
-    eff_fb = min(B, max(2, fork_batch // 2) if is_mech else fork_batch)
+    eff_h = min(fork_horizon, 160) if is_mech else (int(fork_horizon_48) if ncv >= 48 else int(fork_horizon))
+    eff_fb = min(B, fork_batch if sim_dev.type == "cuda" else max(2, fork_batch // 2)) if is_mech else min(B, fork_batch)
 
     # Zero-replay PolicyStateM2 crisis grid (at most 4 grid snapshots, offloaded cleanly to CPU if large/WDDM!)
     max_k0 = max(0, steps - eff_h)
@@ -544,7 +546,7 @@ def collect_base_and_tree_m2(
 
         a_pub_dev = a_can * s_sign
         prev_yt = st.yt.clone()
-        st, out = hflash.step(cur_batch, st, a_pub_dev.to(device=sim_dev, dtype=cur_batch.dtype), k_env)
+        st, out = hflash.step(cur_batch, st, a_pub_dev.to(device=sim_dev, dtype=cur_batch.dtype), k_env, guard_mode=step_gm)
         prev_act_pub = a_pub_dev
 
         dead = dead | out.fail | out.trip
@@ -892,7 +894,9 @@ def collect_base_and_tree_m2(
             a_pub_full[pol_idx_dev] = a_pub_pol
             a_pub_full[orc_idx_sim.to(device)[1::2]] = a_orc_pub[1::2]
 
-            sub_st, sub_out = hflash.step(sub_batch, sub_st, a_pub_full.to(device=sim_dev, dtype=sub_batch.dtype), kt)
+            sub_st, sub_out = hflash.step(
+                sub_batch, sub_st, a_pub_full.to(device=sim_dev, dtype=sub_batch.dtype), kt, guard_mode=step_gm
+            )
             prev_act_pol = a_pub_pol
 
             br_dead = br_dead | sub_out.fail | sub_out.trip
@@ -1981,7 +1985,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     n_aux = sum(p.numel() for p in aux.parameters())
     print(
         f"[{args.name}] device={device} | policy={n_pol/1e6:.2f}M (pure neural, 0 formulas, R={args.plan_iters}) | "
-        f"aux={n_aux/1e6:.2f}M | B={args.batch_4}/{args.batch_12}/{args.batch_24}/{args.batch_48} mech={args.mech_batch}(CPU) | "
+        f"aux={n_aux/1e6:.2f}M | B={args.batch_4}/{args.batch_12}/{args.batch_24}/{args.batch_48} mech={args.mech_batch}({'CPU' if args.sim_device == 'cpu' else str(device).upper()}) | "
         f"tree K={args.fork_k} H={args.fork_horizon}/{args.fork_horizon_48} tail_mask={args.tail_mask_steps} | "
         f"{args.opt} lr={args.lr} | quiet='{args.quiet_hours}' | out={out_dir}",
         flush=True,

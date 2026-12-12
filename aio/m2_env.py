@@ -21,6 +21,7 @@ from aio.dense_apc import symlog
 from aio.dense_v3_train import _shift_step_response
 from aio.nodiff_env import (
     ALLOWED_MECH_DEV,
+    ALLOWED_MECH_TRAIN,
     AsyncBatchPrefetcher,
     ReadyBatch,
     assert_zero_leakage,
@@ -39,7 +40,8 @@ from hflash.control.dmc import (
     effective_horizon,
     step_responses,
 )
-from hflash.control.oracle import ExactLinearNow, _active_actuator_faults
+from hflash.control.oracle import ExactLinearNow, _active_actuator_faults, calm_free_response_linear
+from hflash.plants.registry import REGISTRY as HF_PLANT_REGISTRY
 from hflash.core.linear_kernel import (
     LEV_STOP,
     apply_output_curve,
@@ -62,20 +64,23 @@ from hflash.core.types import (
 from hflash.plants.prior import FAMILY_IDS, Menu
 from hflash.protocol.obs import PublicSpec, permute_action
 
-# Globally balanced Universal Pretrained APC mixture: covers everyday industrial MIMO/SISO
-# operation (74%: standard, grade transitions, load shocks, boundary optimization, turndown,
-# periodic disturbances) alongside hard stress/pathologies (26%: faults, nonlinear, long-delay/RHP)
+# Globally balanced Universal Pretrained APC mixture covering all 13 H-Flash physics families:
+# everyday industrial MIMO/SISO operation (~61%) + high-realism industrial pathologies (~39%)
 # so no single niche dominates or degrades universal plug-and-play control.
 UNIVERSAL_M2_MIXTURE: dict[str, float] = {
-    "standard_v2": 0.30,
-    "grade_transition": 0.14,
-    "step_load_shock": 0.12,
-    "boundary_park": 0.10,
-    "multi_fault_stress": 0.10,
-    "strong_nonlinear": 0.08,
-    "long_delay_rhp": 0.08,
-    "turndown": 0.05,
-    "periodic_disturbance": 0.03,
+    "standard_v2": 0.26,
+    "grade_transition": 0.11,
+    "step_load_shock": 0.10,
+    "boundary_park": 0.08,
+    "multi_fault_stress": 0.08,
+    "strong_nonlinear": 0.06,
+    "long_delay_rhp": 0.06,
+    "turndown": 0.04,
+    "periodic_disturbance": 0.02,
+    "ill_conditioned_rga": 0.05,
+    "split_range_cascade": 0.05,
+    "async_lab_fouling": 0.05,
+    "safety_trip_unstable": 0.04,
 }
 # Backward-compatible alias
 OMNI_M2_MIXTURE: dict[str, float] = UNIVERSAL_M2_MIXTURE
@@ -168,7 +173,7 @@ class OmniPathologyEnvFactory:
         self.mech_prob = float(max(0.0, min(1.0, mech_prob)))
         self.mech_batch = max(1, int(mech_batch))
         self.mech_size_weights = tuple(mech_size_weights)
-        self.mech_fams_per_batch = max(1, min(len(ALLOWED_MECH_DEV), int(mech_fams_per_batch)))
+        self.mech_fams_per_batch = max(1, min(len(ALLOWED_MECH_TRAIN), int(mech_fams_per_batch)))
         self.mech_drift_prob = float(max(0.0, min(1.0, mech_drift_prob)))
         self.unpaired_prob = float(max(0.0, min(1.0, unpaired_prob)))
         self.faults_prob = float(max(0.0, min(1.0, faults_prob)))
@@ -240,10 +245,14 @@ class OmniPathologyEnvFactory:
                 n = max(1, base_mb // 2)
             else:
                 n = max(1, base_mb)
-            k_fams = min(int(cfg["mech_fams_per_batch"]), len(ALLOWED_MECH_DEV))
-            perm = torch.randperm(len(ALLOWED_MECH_DEV), generator=g)[:k_fams].tolist()
-            picked_plants = tuple(ALLOWED_MECH_DEV[i] for i in perm)
-            mech_kw: dict[str, Any] = {}
+            # Sample across ALL 26 MIT train plants (18 mech-dev + 8 multi-scale pretrain_suite) whose nmv fits `dims`!
+            eligible_mech = tuple(
+                nm for nm in ALLOWED_MECH_TRAIN if (nm not in HF_PLANT_REGISTRY or HF_PLANT_REGISTRY[nm].nmv <= dims[1])
+            ) or ALLOWED_MECH_DEV
+            k_fams = min(int(cfg["mech_fams_per_batch"]), len(eligible_mech))
+            perm = torch.randperm(len(eligible_mech), generator=g)[:k_fams].tolist()
+            picked_plants = tuple(eligible_mech[i] for i in perm)
+            mech_kw: dict[str, Any] = {"fast_train": True}
             if float(cfg["mech_drift_prob"]) > 0.0 and float(torch.rand(1, generator=g).item()) < float(cfg["mech_drift_prob"]):
                 mech_kw["menu"] = Menu(
                     rate=(1.05, 0.60, 1.00, 1.45, 0.50),
@@ -258,6 +267,8 @@ class OmniPathologyEnvFactory:
                 )
                 mech_kw["valve_cfg"] = dict(MECH_INDUSTRIAL_DRIFT_VALVES)
                 mech_kw["actuator_fault_prob"] = MECH_INDUSTRIAL_DRIFT_FAULT_PROB
+                mech_kw["faults_prob"] = 0.35
+                mech_kw["periodic_disturbance"] = bool(float(torch.rand(1, generator=g).item()) < 0.40)
             batch = hflash.build_mech(
                 n,
                 seed=seed,
@@ -384,25 +395,6 @@ def _active_actuator_faults_at(batch: ProcessBatch, k: int) -> tuple[torch.Tenso
 
 
 @torch.no_grad()
-def _rfft_1pole(x: torch.Tensor, a: torch.Tensor, s0: Optional[torch.Tensor] = None) -> torch.Tensor:
-    """Exact causal 1-pole recurrence `s[j] = a * s[j-1] + (1 - a) * x[j]` for `j = 0..P-1` via rfft."""
-    P = x.shape[-1]
-    nfft = 1 << (2 * P - 1).bit_length()
-    m = torch.arange(P, device=x.device, dtype=torch.float32)
-    a_f = a.float().unsqueeze(-1)
-    a_pow = a_f.pow(m)
-    h = (1.0 - a_f) * a_pow
-    conv = torch.fft.irfft(
-        torch.fft.rfft(x.float(), n=nfft, dim=-1) * torch.fft.rfft(h, n=nfft, dim=-1),
-        n=nfft,
-        dim=-1,
-    )[..., :P]
-    if s0 is None:
-        return conv
-    return s0.float().unsqueeze(-1) * (a_pow * a_f) + conv
-
-
-@torch.no_grad()
 def fast_calm_free_response_linear(
     fz: ProcessBatch,
     st: SimState,
@@ -410,202 +402,13 @@ def fast_calm_free_response_linear(
     P: int,
     ex_fallback: Optional[ExactLinearNow] = None,
 ) -> torch.Tensor:
-    """Zero-loop vectorized cuFFT calm free response for frozen linear `ProcessBatch` (~300x faster than loop!).
-
-    Matches `ExactLinearNow._calm_free_response` to <3e-5 on linear/Wiener/RHP/long-delay/multi-fault plants
-    while reducing latency on RTX 4090/5090 from ~1500ms to ~4.5ms (`hflash/` stays 100% untouched!).
-    """
-    if len(fz.mech_groups) > 0 or P < 1:
-        assert ex_fallback is not None
-        return ex_fallback._calm_free_response(fz, st, k, P)
-
-    B, ncv, nmv = fz.n, fz.ncv, fz.nmv
-    nd, _, ndq, nu = fz.nd, fz.nq, fz.ndq, fz.nu
-    c, dmax = fz.c, fz.dmax
-    dt = st.u.dtype
-    dev_b = fz.device
-
-    seg0 = torch.zeros(B, dtype=torch.long, device=dev_b)
-    P0 = fz.params(seg0, k)
-    t0 = fz.task(seg0, k)
-    stick_mv, slew_mult = _active_actuator_faults(fz)
-
-    mvm = c["mvm"]
-    mvf = c.get("mvf", mvm)
-    sl_eff = c["slew"] * slew_mult
-    aa = c["aa"]
-    fs_base = P0["fs"]
-    fd = P0["fd"]
-    has_cseat = "c_seat" in c
-    has_auth = ("mv_gain" in P0) and ("q_anchor" in c)
-
-    j1 = torch.arange(1, P + 1, device=dev_b, dtype=dt)
-    u_tgt = torch.minimum(torch.maximum(st.u, t0["ulo"]), t0["uhi"])
-    du_need = (u_tgt - st.u) * mvm
-    u_seq = st.u[:, None, :] + torch.clamp(
-        du_need[:, None, :],
-        -sl_eff[:, None, :] * j1[None, :, None],
-        sl_eff[:, None, :] * j1[None, :, None],
-    )
-    if float(du_need.abs().amax().item()) < 1e-7:
-        ua_seq = u_tgt[:, None, :] + (st.ua - u_tgt)[:, None, :] * aa[:, None, :].pow(j1[None, :, None])
-    else:
-        ua_seq = _rfft_1pole(u_seq.transpose(1, 2), aa, st.ua).transpose(1, 2).to(dt)
-    # Exact stiction deadband: fast closed-form when fs==0 or ua already settled; tiny <=32-step pass if stiction + moving stem!
-    has_moving_stiction = bool(((fs_base > 0.0) & (((st.ua - u_tgt).abs() > 1e-6) | (du_need.abs() > 1e-6))).any())
-    if not has_moving_stiction:
-        dl = ua_seq - st.xv[:, None, :]
-        fs_eff = (
-            fs_base[:, None, :] * (1.0 + c["c_seat"][:, None, :] * torch.exp(-st.xv.clamp_min(0.0)[:, None, :] / 0.12))
-            if has_cseat
-            else fs_base[:, None, :]
-        )
-        xv_raw = torch.where(dl.abs() > fs_eff, ua_seq - torch.sign(dl) * fd[:, None, :], st.xv[:, None, :]).clamp(0.0, 1.0)
-        xv_seq = torch.where(stick_mv[:, None, :], st.xv[:, None, :], xv_raw)
-    else:
-        xv_cur = st.xv
-        xv_list: list[torch.Tensor] = []
-        c_seat = c["c_seat"] if has_cseat else None
-        for j in range(P):
-            ua_j = ua_seq[:, j]
-            dl_j = ua_j - xv_cur
-            fs_j = fs_base * (1.0 + c_seat * torch.exp(-xv_cur.clamp_min(0.0) / 0.12)) if c_seat is not None else fs_base
-            xv_n = torch.where(dl_j.abs() > fs_j, ua_j - torch.sign(dl_j) * fd, xv_cur).clamp(0.0, 1.0)
-            xv_cur = torch.where(stick_mv, xv_cur, xv_n)
-            xv_list.append(xv_cur)
-            # Once ua has converged to within 1e-7 of final value, xv never changes again -> broadcast tail!
-            if j >= 8 and j < P - 1 and (j % 8 == 7):
-                if float((ua_seq[:, j + 1 :] - ua_j[:, None, :]).abs().amax().item()) < 1e-7:
-                    xv_list.append(xv_cur[:, None, :].expand(B, P - 1 - j, nmv))
-                    break
-        if len(xv_list) == P:
-            xv_seq = torch.stack(xv_list, dim=1)
-        else:
-            xv_seq = torch.cat((torch.stack(xv_list[:-1], dim=1), xv_list[-1]), dim=1)
-    q_raw = valve_flow(xv_seq, P0["gam"][:, None, :], mvf[:, None, :])
-    ue_seq = (
-        valve_authority(q_raw, c["q_anchor"][:, None, :], P0["mv_gain"][:, None, :]) * mvf[:, None, :]
-        if has_auth
-        else q_raw
-    )
-
-    if ndq > 0:
-        ou_seq = st.ou[:, None, :] * c["ou_a"][:, None, :].pow(j1[None, :, None])
-        t_next = (float(k) + j1)[None, :, None]
-        d_per = torch.zeros_like(ou_seq)
-        if "sin_amp" in c:
-            d_per = d_per + c["sin_amp"][:, None, :] * torch.sin(c["sin_w"][:, None, :] * t_next + c["sin_ph"][:, None, :])
-        if "per_amp" in c:
-            per_w = c["per_w"] if "per_w" in c else c["per_freq"]
-            per_ph = c["per_ph"] if "per_ph" in c else c["per_phase"]
-            if c["per_amp"].ndim == 3:
-                term = c["per_amp"][:, None, :, :] * torch.sin(per_w[:, None, :, :] * t_next[..., None] + per_ph[:, None, :, :])
-                d_per = d_per + term.sum(dim=-1)
-            else:
-                d_per = d_per + c["per_amp"][:, None, :] * torch.sin(per_w[:, None, :] * t_next + per_ph[:, None, :])
-        if "pulse_amp" in c:
-            arg = torch.cos(c["pulse_w"][:, None, :] * t_next + c["pulse_ph"][:, None, :]) - torch.cos(math.pi * c["pulse_duty"][:, None, :])
-            d_per = d_per + c["pulse_amp"][:, None, :] * 0.5 * (1.0 + torch.tanh(c["pulse_sharp"][:, None, :] * arg))
-        d_seq = (P0["dlev"][:, None, :] + ou_seq + d_per).clamp(-1.8, 1.8) * c["dact"][:, None, :]
-        w_seq = torch.cat((ue_seq, d_seq), dim=-1)
-    else:
-        d_seq = st.d[:, None, :].expand(B, P, 0)
-        w_seq = ue_seq
-
-    phi0 = compute_phi(xv_seq[:, 0], d_seq[:, 0], c)
-    e = phi0[:, None, None]
-
-    # Single vectorized gather across delay buffer + future calm inputs
-    W_hist = torch.cat((st.buf.flip(1), w_seq), dim=1)  # (B, dmax + 1 + P, nu)
-    df = (P0["dead"] / e).clamp(0.0, float(dmax))
-    d0 = df.floor().long()
-    d1 = (d0 + 1).clamp_max(dmax)
-    frac_d = df - d0.to(dt)
-    j_ar = torch.arange(P, device=dev_b, dtype=torch.long)
-    Wh_t = W_hist.transpose(1, 2)[:, None, :, :].expand(B, ncv, nu, dmax + 1 + P)
-    idx0 = dmax + 1 + j_ar[None, None, None, :] - d0[:, :, :, None]
-    idx1 = dmax + 1 + j_ar[None, None, None, :] - d1[:, :, :, None]
-    ud_seq = (1.0 - frac_d[:, :, :, None]) * torch.gather(Wh_t, 3, idx0) + frac_d[:, :, :, None] * torch.gather(Wh_t, 3, idx1)
-
-    # Exact complex 2-pole linear scan in frequency domain, summed over `nu` BEFORE irfft
-    m0, m1 = torch.exp(P0["p1r"] * e), torch.exp(P0["p2r"] * e)
-    lr = torch.stack((m0 * torch.cos(P0["p1i"] * e), m1 * torch.cos(P0["p2i"] * e)), dim=-1).float()
-    li = torch.stack((m0 * torch.sin(P0["p1i"] * e), m1 * torch.sin(P0["p2i"] * e)), dim=-1).float()
-    cr = torch.stack((P0["c0r"], P0["c1r"]), dim=-1).float()
-    ci = torch.stack((P0["c0i"], P0["c1i"]), dim=-1).float()
-    K_f = P0["K"].float()
-
-    lam_c = torch.complex(lr, li)
-    Kc = K_f.unsqueeze(-1) * torch.complex(cr, ci)
-    s0_c = torch.complex(st.sr.float(), st.si.float())
-
-    m_grid = torch.arange(P, device=dev_b, dtype=torch.float32)
-    r_lam = torch.stack((m0, m1), dim=-1).float()
-    th_lam = torch.stack((P0["p1i"] * e, P0["p2i"] * e), dim=-1).float()
-    r_pow = r_lam.unsqueeze(-1).pow(m_grid)
-    ang = th_lam.unsqueeze(-1) * m_grid
-    lam_pow = torch.complex(r_pow * torch.cos(ang), r_pow * torch.sin(ang))
-
-    init_cv = ((Kc * s0_c * lam_c).unsqueeze(-1) * lam_pow).real.sum(dim=(2, 3))
-    h_eff = ((Kc * (1.0 - lam_c)).unsqueeze(-1) * lam_pow).real.sum(dim=3)
-    nfft = 1 << (2 * P - 1).bit_length()
-    km_sum = torch.fft.irfft(
-        (torch.fft.rfft(ud_seq.float(), n=nfft, dim=-1) * torch.fft.rfft(h_eff, n=nfft, dim=-1)).sum(dim=2),
-        n=nfft,
-        dim=-1,
-    )[..., :P]
-
-    odr_seq = st.odr.float().unsqueeze(-1) * c["od_a"].float().unsqueeze(-1).pow(j1.float())
-    od_seq = _rfft_1pole(odr_seq, c["od_l"], st.od)
-    bias = (P0["bias"] if "bias" in P0 else c["bias"]).float().unsqueeze(-1)
-    fast_seq = init_cv + km_sum + bias + od_seq
-
-    al = torch.exp(-phi0[:, None] / P0["tlag"]).float()
-    l1_seq = _rfft_1pole(fast_seq, al, st.l1)
-    l2_seq = _rfft_1pole(l1_seq, al, st.l2)
-    nlag = c["nlag"].unsqueeze(-1)
-    fl_seq = torch.where(nlag == 0, fast_seq, torch.where(nlag == 1, l1_seq, l2_seq))
-
-    ig = c["integ"] > 0
-    if bool(ig.any()):
-        lam_ig = c["lam"].float()
-        tint = c["tint"].float()
-        vc = c["vc"].float()
-        a_v = 1.0 + lam_ig / tint
-        if bool((a_v[ig] > 1.0001).any()):
-            v_cur = st.v.float()
-            vh = []
-            for j in range(P):
-                v_cur = (v_cur + (fl_seq[:, :, j] + lam_ig * (v_cur - vc)) / tint).clamp(*LEV_STOP)
-                vh.append(v_cur)
-            v_un = torch.stack(vh, dim=-1)
-        else:
-            inp_v = (fl_seq - (lam_ig * vc).unsqueeze(-1)) / tint.unsqueeze(-1)
-            a_v_pow = a_v.unsqueeze(-1).pow(m_grid)
-            v_un = st.v.float().unsqueeze(-1) * (a_v_pow * a_v.unsqueeze(-1)) + torch.fft.irfft(
-                torch.fft.rfft(inp_v, n=nfft, dim=-1) * torch.fft.rfft(a_v_pow, n=nfft, dim=-1),
-                n=nfft,
-                dim=-1,
-            )[..., :P]
-        v_seq = torch.where(ig.unsqueeze(-1), v_un.clamp(*LEV_STOP), fl_seq)
-    else:
-        v_seq = fl_seq
-
-    v_bp = v_seq.transpose(1, 2).clamp(-60.0, 60.0).to(dt)
-    ck = c.get("curve_kind")
-    wb = P0.get("wb", c.get("wb"))
-    wc = P0.get("wc", c.get("wc"))
-    y_bp = apply_output_curve(
-        v_bp,
-        P0["wa"][:, None, :],
-        curve_kind=(ck[:, None, :] if ck is not None else None),
-        wb=(wb[:, None, :] if wb is not None else None),
-        wc=(wc[:, None, :] if wc is not None else None),
-    )
-    if nd > 0 and "dvsel" in c:
-        dv_vals = torch.gather(d_seq[:, :, :nd], 2, c["dvsel"][:, None, :].expand(B, P, ncv))
-        y_bp = torch.where(c["dvr"][:, None, :] > 0, dv_vals, y_bp)
-    return y_bp * c["rowm"][:, None, :]
+    """Thin delegate to native vectorized cuFFT `hflash.control.oracle.calm_free_response_linear`."""
+    if len(fz.mech_groups) == 0 and P >= 1:
+        y_fft = calm_free_response_linear(fz, st, k, P)
+        if y_fft is not None:
+            return y_fft
+    assert ex_fallback is not None
+    return ex_fallback._calm_free_response(fz, st, k, P)
 
 
 @torch.no_grad()
@@ -618,184 +421,8 @@ def fast_step_responses_linear(
     *,
     apply_public_perm: bool = True,
 ) -> StepResponseModel:
-    """Zero-loop vectorized cuFFT `step_responses` for linear `ProcessBatch` (~50x faster, <1e-5 error!)."""
-    if len(batch.mech_groups) > 0:
-        return step_responses(batch, seg=seg, k=k, horizon=horizon, state=state, apply_public_perm=apply_public_perm)
-
-    ncv, nmv, nd, nq, ndq, nu = batch.dims
-    n, dev, dt, dmax = batch.n, batch.device, batch.dtype, batch.dmax
-    c = batch.c
-    seg_t = seg.to(dev, torch.long) if isinstance(seg, torch.Tensor) else torch.full((n,), int(seg), dtype=torch.long, device=dev)
-    P = batch.params(seg_t, k)
-    t_task = batch.task(seg_t, k)
-
-    if state is not None:
-        u_op, v_op, d_op = state.xv, state.v, state.d
-    else:
-        u_op = batch.start["un"]
-        v_op = batch.start["v"]
-        d_op = P["dlev"] if ndq > 0 else torch.zeros(n, 0, dtype=dt, device=dev)
-
-    phi = compute_phi(u_op, d_op, c)
-    mvm = c["mvm"]
-    mvf = c.get("mvf", mvm)
-    dq_du = valve_flow_deriv(u_op, P["gam"]) * mvf
-    if "mv_gain" in P and "q_anchor" in c:
-        q_op = valve_flow(u_op, P["gam"], mvf)
-        dq_du = dq_du * valve_authority_deriv(q_op, c["q_anchor"], P["mv_gain"])
-    dh_dv = output_curve_deriv(
-        v_op,
-        P["wa"],
-        curve_kind=c.get("curve_kind"),
-        wb=P.get("wb", c.get("wb")),
-        wc=P.get("wc", c.get("wc")),
-    )
-
-    L = int(horizon)
-    aa_all = torch.cat((c["aa"], torch.zeros(n, ndq, dtype=dt, device=dev)), dim=1)
-    in_scale = torch.cat((dq_du, c["dact"]), dim=1)
-    t_steps = torch.arange(L + 1, dtype=dt, device=dev)
-    uin = in_scale[:, None, :] * (1.0 - aa_all[:, None, :].pow(t_steps[None, :, None]))
-    uin[:, 0, :] = 0.0
-
-    e = phi[:, None, None]
-    df = (P["dead"] / e).clamp(0.0, float(dmax))
-    d0 = df.floor().long()
-    d1 = (d0 + 1).clamp_max(dmax)
-    frac_d = df - d0.to(dt)
-
-    t_1L = torch.arange(1, L + 1, device=dev, dtype=torch.long)
-    ut = uin.transpose(1, 2)[:, None, :, :].expand(n, ncv, nu, L + 1)
-    idx0 = (t_1L[None, None, None, :] - d0[:, :, :, None]).clamp_min(0)
-    idx1 = (t_1L[None, None, None, :] - d1[:, :, :, None]).clamp_min(0)
-    ud_seq = (1.0 - frac_d[:, :, :, None]) * torch.gather(ut, 3, idx0) + frac_d[:, :, :, None] * torch.gather(ut, 3, idx1)
-
-    m0, m1 = torch.exp(P["p1r"] * e), torch.exp(P["p2r"] * e)
-    lr = torch.stack((m0 * torch.cos(P["p1i"] * e), m1 * torch.cos(P["p2i"] * e)), dim=-1).float()
-    li = torch.stack((m0 * torch.sin(P["p1i"] * e), m1 * torch.sin(P["p2i"] * e)), dim=-1).float()
-    cr = torch.stack((P["c0r"], P["c1r"]), dim=-1).float()
-    ci = torch.stack((P["c0i"], P["c1i"]), dim=-1).float()
-    lam_c = torch.complex(lr, li)
-    c_c = torch.complex(cr, ci)
-
-    m_grid = torch.arange(L, device=dev, dtype=torch.float32)
-    r_lam = torch.stack((m0, m1), dim=-1).float()
-    th_lam = torch.stack((P["p1i"] * e, P["p2i"] * e), dim=-1).float()
-    r_pow = r_lam.unsqueeze(-1).pow(m_grid)
-    ang = th_lam.unsqueeze(-1) * m_grid
-    lam_pow = torch.complex(r_pow * torch.cos(ang), r_pow * torch.sin(ang))
-
-    h_mode = ((c_c * (1.0 - lam_c)).unsqueeze(-1) * lam_pow).real.sum(dim=3)  # (n, ncv, nu, L)
-    nfft = 1 << (2 * L - 1).bit_length()
-    mode_seq = torch.fft.irfft(
-        torch.fft.rfft(ud_seq.float(), n=nfft, dim=-1) * torch.fft.rfft(h_mode, n=nfft, dim=-1),
-        n=nfft,
-        dim=-1,
-    )[..., :L]
-    fast_seq = P["K"].float().unsqueeze(-1) * mode_seq  # (n, ncv, nu, L)
-
-    al = torch.exp(-phi[:, None] / P["tlag"]).float().unsqueeze(-1)  # (n, ncv, 1)
-    l1_seq = _rfft_1pole(fast_seq, al)
-    l2_seq = _rfft_1pole(l1_seq, al)
-    nlag = c["nlag"][:, :, None, None]
-    fl_seq = torch.where(nlag == 0, fast_seq, torch.where(nlag == 1, l1_seq, l2_seq))
-
-    ig = (c["integ"] > 0)[:, :, None, None]
-    if bool(ig.any()):
-        tint = c["tint"].float()[:, :, None]
-        lam_ig = c["lam"].float()[:, :, None]
-        a_v = 1.0 + lam_ig / tint  # (n, ncv, 1)
-        if bool((a_v > 1.0001).any()):
-            v_cur = torch.zeros(n, ncv, nu, dtype=torch.float32, device=dev)
-            vh = []
-            for j in range(L):
-                v_cur = v_cur + (fl_seq[..., j] + lam_ig * v_cur) / tint
-                vh.append(v_cur)
-            v_int = torch.stack(vh, dim=-1)
-        else:
-            a_v_pow = a_v.unsqueeze(-1).pow(m_grid)  # (n, ncv, 1, L)
-            v_int = torch.fft.irfft(
-                torch.fft.rfft(fl_seq / tint.unsqueeze(-1), n=nfft, dim=-1) * torch.fft.rfft(a_v_pow, n=nfft, dim=-1),
-                n=nfft,
-                dim=-1,
-            )[..., :L]
-        v_seq = torch.where(ig, v_int, fl_seq)
-    else:
-        v_seq = fl_seq
-
-    V_all = torch.cat(
-        (torch.zeros(n, 1, ncv, nu, dtype=dt, device=dev), v_seq.permute(0, 3, 1, 2).to(dt)),
-        dim=1,
-    )
-    Y_all = V_all * (dh_dv * c["prc"])[:, None, :, None]
-    S = Y_all[:, :, :, :nmv]
-    Sd = Y_all[:, :, :, nmv : nmv + nd] if nd > 0 else torch.zeros(n, L + 1, ncv, 0, dtype=dt, device=dev)
-    Sq = Y_all[:, :, :, nmv + nd : nu] if nq > 0 else torch.zeros(n, L + 1, ncv, 0, dtype=dt, device=dev)
-
-    scale0 = t_task["scale"].clamp_min(1e-12)
-    bandf0 = c["bandf"].clamp_min(1e-12)
-    slew0 = c["slew"]
-    S_pub_can = S * (slew0[:, None, None, :] / scale0[:, None, :, None]) * mvm[:, None, None, :]
-
-    Sd_pub_can = torch.zeros(n, L + 1, ncv, ncv, dtype=dt, device=dev)
-    if nd > 0 and not batch.blind and "dvsel" in c:
-        dvr_mask = (c["dvr"] > 0) & (c["rowm"] > 0)
-        dvsel = c["dvsel"].clamp(0, nd - 1)
-        for r_idx in range(ncv):
-            active_r = dvr_mask[:, r_idx]
-            if not bool(active_r.any()):
-                continue
-            b_idx = active_r.nonzero().flatten()
-            j_dv = dvsel[b_idx, r_idx]
-            dv_sc = scale0[b_idx, r_idx]
-            Sd_pub_can[b_idx, :, :, r_idx] = Sd[b_idx, :, :, j_dv] * (dv_sc[:, None, None] / scale0[b_idx, None, :])
-
-    integ_can = (c["integ"] > 0) & (c["prc"] > 0)
-    zwr_can = (scale0 / bandf0) * c["rowm"]
-    rowm_can = c["rowm"] * (1.0 - c["dvr"]) if batch.blind else c["rowm"]
-    link_can = c["link"] * rowm_can[:, :, None] * mvm[:, None, :]
-    gain_u = S[:, -1]
-    gain_pub_can = S_pub_can[:, -1]
-
-    if apply_public_perm and (batch.row_perm is not None or batch.mv_perm is not None):
-        rp, mp = batch.row_perm, batch.mv_perm
-        S_pub = _permute_mv(_permute_cv(S_pub_can, rp, dim=2), mp, dim=3)
-        Sd_pub = _permute_cv(_permute_cv(Sd_pub_can, rp, dim=2), rp, dim=3)
-        gain_pub = _permute_mv(_permute_cv(gain_pub_can, rp, dim=1), mp, dim=2)
-        integ_pub = _permute_cv(integ_can, rp, dim=1)
-        zwr_pub = _permute_cv(zwr_can, rp, dim=1)
-        pairing_pub = _permute_mv(_permute_cv(link_can, rp, dim=1), mp, dim=2)
-        mv_mask_pub = _permute_mv(mvm, mp, dim=1)
-        cv_mask_pub = _permute_cv(rowm_can, rp, dim=1)
-    else:
-        S_pub = S_pub_can
-        Sd_pub = Sd_pub_can
-        gain_pub = gain_pub_can
-        integ_pub = integ_can
-        zwr_pub = zwr_can
-        pairing_pub = link_can
-        mv_mask_pub = mvm
-        cv_mask_pub = rowm_can
-
-    return StepResponseModel(
-        S=S,
-        Sd=Sd,
-        Sq=Sq,
-        S_pub=S_pub,
-        Sd_pub=Sd_pub,
-        gain_u=gain_u,
-        gain_pub=gain_pub,
-        integ=integ_can,
-        integ_pub=integ_pub,
-        slew0=slew0,
-        scale0=scale0,
-        bandf0=bandf0,
-        zone_weight_ratio_pub=zwr_pub,
-        pairing_pub=pairing_pub,
-        mv_mask_pub=mv_mask_pub,
-        cv_mask_pub=cv_mask_pub,
-        phi=phi,
-    )
+    """Thin delegate to native vectorized cuFFT `hflash.control.dmc.step_responses`."""
+    return step_responses(batch, seg=seg, k=k, horizon=horizon, state=state, apply_public_perm=apply_public_perm)
 
 
 class AdaptiveCausalOracleM2:
@@ -920,13 +547,17 @@ class AdaptiveCausalOracleM2:
         integ = self._sr.integ.to(dev)
 
         need_calm = (
-            not self._is_mech
-            and self.calm_sync_every > 0
+            self.calm_sync_every > 0
             and (self._yf is None or (k % self.calm_sync_every == 0))
         )
         if need_calm:
             fz_use = fz if fz is not None else batch.freeze_at(k)
-            if self.fast_linear_kernels:
+            if self._is_mech:
+                if self._ex._mech_ss is None:
+                    P0_m = fz_use.params(torch.zeros(fz_use.n, dtype=torch.long, device=fz_use.device))
+                    self._ex._mech_ss = self._ex._build_mech_ss(fz_use, state, P0_m)
+                yf_c = self._ex._mech_free_response_ss(fz_use, state, k, P)
+            elif self.fast_linear_kernels:
                 yf_c = fast_calm_free_response_linear(fz_use, state, k, P, self._ex)
             else:
                 yf_c = self._ex._calm_free_response(fz_use, state, k, P)
@@ -1017,6 +648,9 @@ class AdaptiveCausalOracleM2:
                 self._Sdq_sh = _shift_step_response(Sdq, P, integ)
             else:
                 self._Sdq_sh = None
+            if self._is_mech and self._ex is not None:
+                P0_m = fz_use.params(torch.zeros(fz_use.n, dtype=torch.long, device=fz_use.device))
+                self._ex._mech_ss = self._ex._build_mech_ss(fz_use, state, P0_m)
             if seg_changed:
                 self._plan_u = None
                 self._yf = None
@@ -1057,9 +691,8 @@ class AdaptiveCausalOracleM2:
             z_hi_rel = (t_task["hi"] - tgt) / scale
             slew = c["slew"].clamp_min(1e-12)
             stick_mv, slew_mult = _active_actuator_faults(fz)
-            slew_eff_s = (slew * slew_mult).clamp_min(1e-12)
-            u_lo_rel = (t_task["ulo"] - state.u) / slew_eff_s
-            u_hi_rel = (t_task["uhi"] - state.u) / slew_eff_s
+            u_lo_rel = (t_task["ulo"] - state.u) / slew
+            u_hi_rel = (t_task["uhi"] - state.u) / slew
             mvm_eff = c["mvm"] * (~stick_mv).to(fz.dtype)
 
             X_slew = self._solver.solve(
@@ -1074,11 +707,11 @@ class AdaptiveCausalOracleM2:
                 u_lo_rel=u_lo_rel,
                 u_hi_rel=u_hi_rel,
                 mv_mask=mvm_eff,
-                slew_scale=1.0,
+                slew_scale=slew_mult,
                 full_plan=True,
             )
             u_knots = torch.minimum(
-                torch.maximum(state.u[:, None, :] + X_slew * slew_eff_s[:, None, :], t_task["ulo"][:, None, :]),
+                torch.maximum(state.u[:, None, :] + X_slew * slew[:, None, :], t_task["ulo"][:, None, :]),
                 t_task["uhi"][:, None, :],
             )
             mt_key = tuple(self._solver.MT)

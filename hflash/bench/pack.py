@@ -15,6 +15,7 @@ import importlib
 import io
 import json
 import os
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
@@ -103,7 +104,7 @@ def fetch_pack(
     """Lazily download a frozen pack into `~/.cache/hflash/` using stdlib `urllib` and verify SHA-256."""
     cdir = Path(cache_dir).expanduser() if cache_dir is not None else default_cache_dir()
     cdir.mkdir(parents=True, exist_ok=True)
-    fname = filename or Path(urllib.request.urlparse(url).path).name or f"{expected_sha256[:16]}.npz"
+    fname = filename or Path(urllib.parse.urlparse(url).path).name or f"{expected_sha256[:16]}.npz"
     dest = cdir / fname
     if dest.exists() and verify_sha256(dest, expected_sha256):
         return dest

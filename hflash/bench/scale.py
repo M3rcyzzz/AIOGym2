@@ -277,18 +277,28 @@ class FrozenScale:
                 slices["integrating_unstable"] = self._slice_summary(j[ig], self.hold_losses[ig], self.oracle_losses[ig])
         if pre_event_losses is not None:
             jp = _to_f64_array(pre_event_losses)
+            fin_p = np.isfinite(jp)
             if hold_pre is not None and oracle_pre is not None:
                 hp, op = _to_f64_array(hold_pre), _to_f64_array(oracle_pre)
-                slices["pre_event"] = self._slice_summary(jp, hp, op, tau_floor=compute_tau_floor(hp, op))
-            else:
-                slices["pre_event"] = {"n_units": int(jp.size), "mean_loss": round(float(np.mean(jp)), 6)}
+                fin_p = fin_p & np.isfinite(hp) & np.isfinite(op)
+                if np.any(fin_p):
+                    slices["pre_event"] = self._slice_summary(
+                        jp[fin_p], hp[fin_p], op[fin_p], tau_floor=compute_tau_floor(hp[fin_p], op[fin_p])
+                    )
+            elif np.any(fin_p):
+                slices["pre_event"] = {"n_units": int(np.sum(fin_p)), "mean_loss": round(float(np.mean(jp[fin_p])), 6)}
         if post_event_losses is not None:
             ja = _to_f64_array(post_event_losses)
+            fin_a = np.isfinite(ja)
             if hold_post is not None and oracle_post is not None:
                 ha, oa = _to_f64_array(hold_post), _to_f64_array(oracle_post)
-                slices["post_event"] = self._slice_summary(ja, ha, oa, tau_floor=compute_tau_floor(ha, oa))
-            else:
-                slices["post_event"] = {"n_units": int(ja.size), "mean_loss": round(float(np.mean(ja)), 6)}
+                fin_a = fin_a & np.isfinite(ha) & np.isfinite(oa)
+                if np.any(fin_a):
+                    slices["post_event"] = self._slice_summary(
+                        ja[fin_a], ha[fin_a], oa[fin_a], tau_floor=compute_tau_floor(ha[fin_a], oa[fin_a])
+                    )
+            elif np.any(fin_a):
+                slices["post_event"] = {"n_units": int(np.sum(fin_a)), "mean_loss": round(float(np.mean(ja[fin_a])), 6)}
 
         card: dict[str, Any] = {
             "schema": SCORECARD_SCHEMA,
@@ -307,6 +317,8 @@ class FrozenScale:
             "mean_loss": round(mean_loss_val, 6),
             # Diagnostic detail fields
             "iqm": round(iqm_val, 4),
+            "median_score": round(float(np.median(shaped_s)), 4),
+            "max_unit_score": round(float(np.max(shaped_s)), 4),
             "worse_pct": round(worse_val, 4),
             "ci95": [round(ci95[0], 4), round(ci95[1], 4)],
             "tau_floor": round(tf, 6),
