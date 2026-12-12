@@ -19,6 +19,9 @@ on:
       - ".github/workflows/sync-hflash.yml"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: sync-hflash
   cancel-in-progress: false
@@ -29,10 +32,12 @@ jobs:
     if: github.repository == 'M3rcyzzz/AIOGym2' && github.ref == 'refs/heads/main'
     steps:
       - name: Checkout AIOGym2
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.12"
 
@@ -57,14 +62,17 @@ jobs:
           if [ -n "$HFLASH_DEPLOY_KEY" ]; then
             mkdir -p ~/.ssh
             chmod 700 ~/.ssh
+            trap 'rm -f ~/.ssh/hflash_deploy_key' EXIT
             printf '%s\n' "$HFLASH_DEPLOY_KEY" > ~/.ssh/hflash_deploy_key
             chmod 600 ~/.ssh/hflash_deploy_key
             ssh-keyscan -H github.com >> ~/.ssh/known_hosts 2>/dev/null
             export GIT_SSH_COMMAND="ssh -i ~/.ssh/hflash_deploy_key -o IdentitiesOnly=yes"
             python scripts/sync_hflash.py --push --remote "git@github.com:M3rcyzzz/Hflash.git"
-            rm -f ~/.ssh/hflash_deploy_key
           elif [ -n "$HFLASH_SYNC_TOKEN" ]; then
-            python scripts/sync_hflash.py --push --remote "https://x-access-token:${HFLASH_SYNC_TOKEN}@github.com/M3rcyzzz/Hflash.git"
+            # Keep credentials out of the remote URL, logs and clone configuration.
+            export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=credential.https://github.com.helper
+            export GIT_CONFIG_VALUE_0='!f() { if [ "$1" = get ]; then printf "username=x-access-token\npassword=%s\n" "$HFLASH_SYNC_TOKEN"; fi; }; f'
+            python scripts/sync_hflash.py --push
           else
             echo "::error::Neither HFLASH_DEPLOY_KEY nor HFLASH_SYNC_TOKEN secret is configured."
             exit 1

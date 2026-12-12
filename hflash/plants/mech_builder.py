@@ -1,6 +1,6 @@
 """Mechanistic ProcessBatch builder and lightweight SHA-1-verified freeze/thaw serializer for hflash.
 
-Wraps any 1..38 registered mechanistic plant families (`core_suite` + `modern_suite` + `contrib_suite`)
+Wraps registered mechanistic plants from `core_suite`, `modern_suite`, `pretrain_suite` and `contrib_suite`
 into a standard teacher-free `ProcessBatch` compatible with `hflash.core.step`, `PhysicsState`,
 `observe(units='normalized'|'physical')`, and multi-window `next_window` continuation.
 
@@ -1732,8 +1732,10 @@ def _pack_sparse_segments(arr: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.n
     counts: list[int] = []
     idxs: list[np.ndarray] = []
     vals: list[np.ndarray] = []
+    # Hashes distinguish +0.0 and -0.0 even when floating-point comparisons do not.
+    bits = arr.view(f"u{arr.itemsize}")
     for s in range(1, nseg):
-        chg = arr[:, s] != arr[:, s - 1]
+        chg = bits[:, s] != bits[:, s - 1]
         flat_i = np.flatnonzero(chg).astype(np.uint32)
         counts.append(int(flat_i.size))
         idxs.append(flat_i)

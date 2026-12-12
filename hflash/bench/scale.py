@@ -240,7 +240,7 @@ class FrozenScale:
         in_spec_pct: float,
         controller: str = "",
         privileged: bool = False,
-        official: bool = True,
+        official: bool = False,
         is_integrating: Optional[Sequence[bool] | np.ndarray] = None,
         pre_event_losses: Optional[Sequence[float] | np.ndarray] = None,
         post_event_losses: Optional[Sequence[float] | np.ndarray] = None,

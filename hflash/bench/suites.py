@@ -1,7 +1,7 @@
 """AIOGym Bench suite registry and read-only legacy H4 archive reader.
 
-All scenes follow the unified two-way taxonomy — Training (18 mechanistic scenes + 9 generated scenes)
-vs Evaluation (20 unseen mechanistic scenes + frozen evaluation tracks):
+All scenes follow the unified two-way taxonomy — Training (26 mechanistic scenes + 13 generated scenes)
+vs Evaluation (20 mechanistic scenes + frozen evaluation tracks):
   - Training mechanistic check: `mech-dev` (18 mechanistic training scenes)
   - Evaluation mechanistic:     `mech-heldout` (14 MIT evaluation scenes), `mech-industrial` (6 attributed evaluation scenes; 20 total)
   - Evaluation generated MIMO:  `synth-12x5`, `synth-24x10`, `synth-48x20`
@@ -44,7 +44,7 @@ MECH_HELDOUT_MODERN_FAMILIES: tuple[str, ...] = (
 )
 MECH_HELDOUT_FAMILIES: tuple[str, ...] = MECH_HELDOUT_CORE_FAMILIES + MECH_HELDOUT_MODERN_FAMILIES
 
-# 18 mechanistic training families (`split='train'`, `scene_kind='mech'`)
+# 18 mechanistic training families in mech-dev, excluding the 8 pretraining additions (`split='train'`, `scene_kind='mech'`)
 MECH_DEV_FAMILIES: tuple[str, ...] = (
     "qtank",
     "ph",
@@ -155,7 +155,7 @@ SUITES: dict[str, SuiteSpec] = {
     "mech-heldout": SuiteSpec(
         name="mech-heldout",
         track="mech-core",
-        description="14 MIT-licensed mechanistic evaluation scenes with persistent industrial drift, valve wear & actuator degradation (never used in training).",
+        description="14 MIT-licensed mechanistic evaluation scenes with persistent industrial drift, valve wear & actuator degradation.",
         dims=(12, 5, 2, 2),
         n_units=56,
         n_windows=8,
@@ -166,7 +166,7 @@ SUITES: dict[str, SuiteSpec] = {
     "mech-industrial": SuiteSpec(
         name="mech-industrial",
         track="mech-industrial",
-        description="6 attributed mechanistic evaluation scenes (TEP, VAM, GasLib, Refrig, Badgwell) with persistent industrial drift, valve wear & actuator degradation (never used in training).",
+        description="6 attributed mechanistic evaluation scenes (TEP, TEP9, VAM, GasLib, Refrig, Badgwell) with persistent industrial drift, valve wear & actuator degradation.",
         dims=(48, 20, 8, 8),
         n_units=48,
         n_windows=8,
@@ -211,7 +211,7 @@ SUITES: dict[str, SuiteSpec] = {
     "cascade-2rate": SuiteSpec(
         name="cascade-2rate",
         track="cascade",
-        description="Two-rate cascade control suite exercising slow/fast tiers and limit narrowing (`hflash.protocol.cascade`).",
+        description="Synthetic MIMO with two-rate metadata (1:4). The standard runner does not schedule cascade tiers.",
         dims=(12, 5, 2, 2),
         n_units=32,
         n_windows=6,

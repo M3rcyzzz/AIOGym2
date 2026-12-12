@@ -1,4 +1,4 @@
-"""hflash: standalone GPU-batched process control simulator, 38-plant mechanistic suite, and AIOGym Bench.
+"""hflash: standalone GPU-batched process control simulator, mechanistic plant registry, and AIOGym Bench.
 
 Top-level symbols are exposed lazily (PEP 562) so importing `hflash` or
 `hflash.protocol` works without a hard `torch` dependency (NumPy only).

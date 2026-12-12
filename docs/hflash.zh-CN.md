@@ -67,16 +67,16 @@ for k in range(32):
 
 `hflash` 中所有场景统一只分为两大类：
 
-1. **训练**（共 27 类）：
-   - **机理场景（18 族）**：真实一阶原理微分/代数方程装置（`hflash.list_plants(split="train")`）。
-   - **生成场景（9 类）**：面向真实工业难点的程序化多变量场景生成器（`hflash.plants.prior`）。
+1. **训练**（共 39 类）：
+   - **机理场景（26 族）**：基于第一性原理的微分/代数方程装置（`hflash.list_plants(split="train")`）。
+   - **生成场景（13 类）**：面向真实工业难点的程序化多变量场景生成器（`hflash.plants.prior`）。
 2. **评测**（20 族机理场景 + 冻结综合赛道）：
-   - **未见机理场景（20 族）**：训练全程严格隔离（`hflash.list_plants(split="eval")`；含 14 族 MIT 许可装置与 6 族第三方署名装置，传 `include_contrib=False` 可仅保留 MIT 许可范围）。
+   - **评测机理场景（20 族）**由 `hflash.list_plants(split="eval")` 列出，含 14 族 MIT 许可装置和 6 族第三方署名装置。具体实验是否使用过这些场景进行训练或选模，需核对实验记录。
    - **冻结评测赛道**：多规模多变量、永久工况漂移、并发多故障、隐藏配对盲控与双速率串级（`AIOGym Bench`）。
 
-### 1. 训练 · 生成场景（9 类）与配比预设
+### 1. 训练 · 生成场景（13 类）与配比预设
 
-`hflash.plants.prior` 提供 **9 类针对真实工业痛点设计的程序化生成训练场景**（全部内置生成期物理可行性检查 `check_operating_point` / `check_ramp_path`，绝不事后剔除坏样本）：
+`hflash.plants.prior` 提供 **13 类生成场景**，通过 `check_operating_point` 和 `check_ramp_path` 检查工作点和斜坡路径。
 
 | 场景名 | 解决的真实工业痛点 |
 |---|---|
@@ -89,6 +89,10 @@ for k in range(32):
 | `periodic_disturbance` | 三次谐波昼夜/工艺振荡 + 光滑周期脉冲 + 慢随机游走复合扰动，跨窗口无缝延续相位 |
 | `multi_fault_stress` | 声明式多发并发故障（同时最多 3 路）：坏值、仪表冻结、缓慢漂移、阀门卡死、速率退化、间歇丢包 |
 | `step_load_shock` | 纯大幅不可测阶跃负荷冲击（4–12 倍带宽突变、零设定值变化、45% 概率在 5–15 步后叠加同向二次冲击，并保持 70–240 步长驻稳态），专治稳态欠积分与扰动因果混淆 |
+| `ill_conditioned_rga` | 高纯度精馏式方向性强耦合（RGA 4–14、条件数 14–55），考验多变量解耦控制。 |
+| `split_range_cascade` | 非对称分程阀特性、强串级内环滞后、显著静摩擦与异构速率限制。 |
+| `async_lab_fouling` | 多速率异步化验分析仪（6–22 步采样保持）叠加传感器漂移与丢包故障。 |
+| `safety_trip_unstable` | 含正反馈弱不稳定积分模态与紧凑安全区间约束及边界切换。 |
 
 ### 训练场景配比预设（`hflash.MIXTURES`）与 7 维诊断切片
 
@@ -96,19 +100,21 @@ for k in range(32):
 - `full_curriculum`：均衡覆盖前 8 类生成训练场景的默认配比；
 - `hard_frontier`：提高强非线性、硬边界和大纯滞后占比，专门打磨高难工况；
 - `stress_ftc`：强化低负荷、周期扰动与多发并发故障，专门训练容错控制能力；
-- `nodiff_curriculum`：覆盖全部 9 类生成训练场景并强化 `step_load_shock` 与高难工况，面向黑盒跟师纠偏（Online DAgger）与强化学习训练。
+- `nodiff_curriculum`：覆盖 9 类生成训练场景并强化 `step_load_shock` 与高难工况，面向黑盒跟师纠偏（Online DAgger）与强化学习训练。
+- `stage13_h5` 使用同样的 9 类场景，提高标准多变量、故障和负荷冲击的合计占比。
+- `universal_v3` 覆盖全部 13 类生成场景。
 
 调用 `hflash.build_val_slices_v2(seed=2_000_000)` 可一键构建 7 维专项诊断切片（大纯滞后、硬边界驻停、增益反转、守恒液位链、周期扰动、牌号切换与降量、无配对盲控），用于训练中精准定位短板。
 
 ---
 
-## 三、机理场景清单（训练 18 族 · 评测 20 族）
+## 三、机理场景清单（训练 26 族 · 评测 20 族）
 
-所有 38 族机理装置都通过统一的符号方程引擎编译并支持 GPU 批量推进与隐式求解；用 `hflash.list_plants(split="train")` 或 `hflash.list_plants(split="eval")` 可直接按训练/评测筛选，传 `include_contrib=False` 可仅保留 MIT 许可装置。
+所有 46 族机理装置都通过统一的符号方程引擎编译并支持 GPU 批量推进与隐式求解；用 `hflash.list_plants(split="train")` 或 `hflash.list_plants(split="eval")` 可直接按训练/评测筛选，传 `include_contrib=False` 可仅保留 MIT 许可装置。
 
-### 1. 训练 · 机理场景（18 族，MIT 许可）
+### 1. 训练 · 机理场景（26 族，MIT 许可）
 
-| 装置键 | 别名 | 领域 | 状态数 / 阀门 / 被控量 | 主要难点与特征 |
+| 装置键 | 别名 | 领域 | 状态数 / 操纵量 / 被控量 | 主要难点与特征 |
 |---|---|---|---:|---|
 | `qtank` | `QTank-v1` | 液位水力 | 4 / 2 / 4 | 四容水箱，多变量耦合、反向响应 |
 | `ph` | `PH-v1` | 酸碱中和 | 4 / 2 / 2 | 微分代数方程（DAE）、陡峭 S 型滴定非线性 |
@@ -128,10 +134,18 @@ for k in range(32):
 | `multidelay_col` | `MultiDelayCol-v1` | 石油化工 | 67 / 3 / 4 | 3×3 精馏塔，5–47 步不等长变滞后、高纯度非对称 |
 | `heat_rxn` | `HeatRxn-v1` | 化学反应器 | 10 / 3 / 5 | 进出料换热热集成反应器，正热反馈、多稳态与增益反转 |
 | `interacting_tanks` | `InteractingTanks-v1` | 液位水力 | 5 / 4 / 6 | 串并联四槽网络，水泵特性曲线、供水压降、严格质量守恒 |
+| `plantwide_rxn_col` | `PlantwideRxnCol-v1` | 化工全流程 | 14 / 8 / 12 | 8-MV 放热反应釜、高压闪蒸气体循环/放空与产品精馏塔全厂强耦合装置。 |
+| `semicon_rtp` | `SemiconRTP-v1` | 半导体 | 10 / 6 / 8 | 6-MV 五区卤素灯 T^4 辐射加热晶圆腔室，含强光学耦合与径向温差滑移联锁。 |
+| `hrsg_steam_net` | `HRSGSteamNet-v1` | 蒸汽系统 | 10 / 5 / 8 | 5-MV 高低压汽包余热锅炉，含虚假水位反向响应、喷水减温过热器与减压旁路。 |
+| `cryo_heatpump` | `CryoHeatPump-v1` | 制冷 | 8 / 4 / 7 | 4-MV 工业低温蒸气压缩机组，含非线性 COP 曲线与吸气过热度防液击联锁。 |
+| `petlyuk_dwcol` | `PetlyukDWC-v1` | 分离 | 12 / 5 / 8 | 5-MV 热耦合三组分隔壁塔，含高 RGA 病态耦合、气液分配调节与高纯度非线性。 |
+| `polymer_extruder` | `PolymerExtruder-v1` | 聚合物加工 | 8 / 4 / 7 | 4-MV 剪切变稀聚合物反应挤出机，含粘性剪切生热、分子量调控与模头超压联锁。 |
+| `rotary_kiln` | `RotaryKiln-v1` | 热加工 | 10 / 4 / 7 | 4-MV 逆流回转窑，含转速可调固体传质滞后、高温火焰辐射与尾气氧含量联锁。 |
+| `microgrid_bess_hx` | `MicrogridBESS-v1` | 能源系统 | 9 / 5 / 8 | 5-MV 快交流频率惯量、积分锂电储能 SOC 与热电联产多能流耦合系统。 |
 
-### 2. 评测 · 机理场景（20 族，训练全程零接触）
+### 2. 评测 · 机理场景（20 族）
 
-| 装置键 | 别名 | 领域 | 状态数 / 阀门 / 被控量 | 许可 | 主要难点与特征 |
+| 装置键 | 别名 | 领域 | 状态数 / 操纵量 / 被控量 | 许可 | 主要难点与特征 |
 |---|---|---|---:|---|---|
 | `bsm1` | `BSM1-v1` | 污水处理 | 145 / 4 / 7 | MIT | IWA 污水处理基准，大状态空间、多时间尺度循环 |
 | `btcol` | `BTColumn-v1` | 石油化工 | 67 / 3 / 16 | MIT | 苯–甲苯 20 块板精馏塔，高纯度、安全联锁 |
@@ -147,8 +161,8 @@ for k in range(32):
 | `dc_chiller` | `DCChiller-v1` | 数据中心液冷 | 6 / 3 / 6 | MIT | 芯片直冷与冷水机组，非线性制冷效率、自然冷源驻停 |
 | `pem_elec` | `PEMElectrolyzer-v1` | 绿氢电解槽 | 5 / 4 / 7 | MIT | 质子交换膜电解槽，快气压/慢热惯性、膜压差联锁 |
 | `headbox` | `Headbox-v1` | 造纸工业 | 10 / 3 / 5 | MIT | 气垫流浆箱，极快气压与慢液位耦合、21 步网部延迟 |
-| `tep` | `TEP-v1` | 化工全流程 | 60 / 4 / 17 | 第三方署名 | 田纳西–伊斯曼全厂流程（4 阀），反应/分离循环与联锁 |
-| `tep9` | `TEP9-v1` | 化工全流程 | 60 / 9 / 17 | 第三方署名 | 田纳西–伊斯曼全厂流程（9 阀扩展版） |
+| `tep` | `TEP-v1` | 化工全流程 | 60 / 4 / 17 | 第三方署名 | 田纳西–伊斯曼全厂流程（4 个操纵量），反应/分离循环与联锁 |
+| `tep9` | `TEP9-v1` | 化工全流程 | 60 / 9 / 17 | 第三方署名 | 田纳西–伊斯曼全厂流程（9 个操纵量的上层控制版本） |
 | `vam` | `VAM-v1` | 石油化工 | 312 / 6 / 22 | 第三方署名 | 醋酸乙烯单体全厂气体循环流程 |
 | `gaslib` | `GasLib-v1` | 天然气管网 | 186 / 4 / 9 | 第三方署名 | GasLib-24 分布式可压缩输气干线管网 |
 | `refrig` | `Refrigeration-v1` | 制冷循环 | 4 / 2 / 5 | 第三方署名 | IFAC 2018 两相蒸气压缩制冷 DAE 基准 |
@@ -182,9 +196,9 @@ python -m hflash.studio --host 0.0.0.0 --port 7860 --no-browser
 ```
 
 三大工作区（支持中英切换、物理/`±σ` 单位切换与 `⌘K` 快速跳转）：
-1. **Control Room（控制室）**：左中右闭环布局——左侧按**训练（18 机理场景 / 9 生成场景）· 评测（20 机理场景）**筛选；中部实时 ISA-101 流程画面（含 `FCCU`/`QTank`/`PH`/`DCChiller`/`PEMElectrolyzer`/`ExCSTR`/精馏塔专属动态 P&ID 与全装置通用信号拓扑流）、耦合增益矩阵 `K`、`PhysicsState` 特权 X-Ray 透视（24 拍纯滞后传输管道热力图与真值残差）及联动趋势图；右侧实时切换控制器、拖动阀门滑块手操、在线注入 6 类 `FaultSpec` 故障或微调设定值；底部统一播放、单步、`Next Win` 跨窗延续与时间轴事件定位（支持 `Space`/`→`/`←`/`R` 快捷键）。
+1. **Control Room（控制室）**：左中右闭环布局——左侧按**训练（26 机理场景 / 13 生成场景）· 评测（20 机理场景）**筛选；中部实时 ISA-101 流程画面（含 `FCCU`/`QTank`/`PH`/`DCChiller`/`PEMElectrolyzer`/`ExCSTR`/精馏塔专属动态 P&ID 与全装置通用信号拓扑流）、耦合增益矩阵 `K`、`PhysicsState` 特权 X-Ray 透视（24 拍纯滞后传输管道热力图与真值残差）及联动趋势图；右侧实时切换控制器、拖动阀门滑块手操、在线注入 6 类 `FaultSpec` 故障或微调设定值；底部统一播放、单步、`Next Win` 跨窗延续与时间轴事件定位（支持 `Space`/`→`/`←`/`R` 快捷键）。
 2. **Arena（同工况对比竞技场）**：在同一场景、同一随机种子、同一噪声与事件序列下并行对比多控制器，展示 AIOGym Bench 配对成绩单、实时联动流程回放、主/灰对比及多曲线叠加，支持导出严格 RFC-8259 JSON。
-3. **Scenes & Audit（场景与 7 项门禁）**：一键实时运行 `hflash.conform()` 7 项防作弊零泄漏自检，按训练/评测、MIT 许可与跳车联锁检索全部机理场景、9 类生成训练场景与 6 套配比。
+3. **Scenes & Audit（场景与 7 项门禁）**：一键实时运行 `hflash.conform()` 7 项一致性检查，按训练/评测、MIT 许可与跳车联锁检索全部机理场景、13 类生成训练场景与 7 套配比。
 
 二次开发前端源码位于仓库根目录 `studio/`（Vite + React + TypeScript + Tailwind v4），修改后运行 `cd studio && npm ci && npm run build` 即可重新生成 `hflash/studio/static/`。
 
@@ -200,5 +214,5 @@ python -m hflash.studio --host 0.0.0.0 --port 7860 --no-browser
 python scripts/sync_hflash.py --check
 
 # 本地导出独立仓库目录并构建 wheel
-python scripts/export_hflash.py --out /tmp/Hflash --overwrite --build-wheel
+python scripts/export_hflash.py --out "$(mktemp -d)/Hflash" --build-wheel
 ```

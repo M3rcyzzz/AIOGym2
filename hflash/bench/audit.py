@@ -36,7 +36,7 @@ from hflash.bench.pack import (
     write_manifest,
 )
 from hflash.bench.runner import PublicRunner
-from hflash.bench.scale import FrozenScale, compute_tau_floor
+from hflash.bench.scale import BENCH_VERSION, FrozenScale, compute_tau_floor
 from hflash.control.baselines import StaticMPC
 from hflash.control.dmc import step_responses
 from hflash.core.linear_kernel import valve_flow
@@ -389,10 +389,12 @@ def conform(
 
         # ---- Gate 1: SHA-256 pack verification + unfrozen official=False contract
         t0 = time.perf_counter()
-        if pack_path is not None and manifest_path is not None:
+        tamper_ok = None  # Only the synthetic fixture is deliberately corrupted.
+        if (pack_path is None) != (manifest_path is None):
+            ok_sha, why_sha = False, "Provide both --pack and --manifest for verification"
+        elif pack_path is not None and manifest_path is not None:
             mf = read_manifest(manifest_path)
             ok_sha, why_sha = verify_pack_against_manifest(pack_path, mf, suite_name)
-            tamper_ok = True
         else:
             p_lin = tmp / "lin.npz"
             entry = freeze_pack([lin_b], p_lin, suite_name=suite_name)
@@ -409,14 +411,15 @@ def conform(
 
         # Unfrozen evaluation must stamp official=False
         sc_unfrozen = FrozenScale.from_anchors([10.0, 12.0], [2.0, 3.0], suite=suite_name).scorecard(
-            [5.0, 6.0], safe_pct=100.0, in_spec_pct=95.0, official=False
+            [5.0, 6.0], safe_pct=100.0, in_spec_pct=95.0
         )
-        ok1 = bool(ok_sha and tamper_ok and (sc_unfrozen["official"] is False))
+        ok1 = bool(ok_sha and tamper_ok is not False and (sc_unfrozen["official"] is False))
         results.append(
             GateResult(
                 name="pack_sha256_integrity",
                 passed=ok1,
-                detail=f"{why_sha}; tamper rejected={tamper_ok}; unfrozen official={sc_unfrozen['official']}",
+                detail=f"{why_sha}; unfrozen official={sc_unfrozen['official']}"
+                + (f"; tamper rejected={tamper_ok}" if tamper_ok is not None else ""),
                 elapsed_s=time.perf_counter() - t0,
             )
         )
@@ -636,6 +639,35 @@ def conform(
         )
 
     return results
+
+
+def audit_ref_identity(
+    refs: dict[str, Any],
+    batches: Sequence[ProcessBatch],
+    suite: str,
+    *,
+    steps: Optional[int] = None,
+) -> GateResult:
+    """Match the reference table to the actual rollout, including reduced diagnostic runs."""
+    from hflash.control.oracle import compute_batch_sha256
+
+    expected = {
+        "version": BENCH_VERSION,
+        "suite": suite,
+        "n_units": batches[0].n,
+        "n_windows": len(batches),
+        "batch_sha256": compute_batch_sha256(batches),
+    }
+    if steps is not None:
+        expected["steps"] = steps
+    bad = [k for k, v in expected.items() if refs.get(k) != v]
+    if refs.get("frozen") is not True:
+        bad.append("frozen")
+    for k in ("hold_losses", "oracle_losses", "hold_failed", "hold_tripped"):
+        if not isinstance(refs.get(k), list) or len(refs[k]) != batches[0].n:
+            bad.append(k)
+    detail = "Missing or mismatched: " + ", ".join(bad) if bad else "Matched frozen batch"
+    return GateResult("refs_identity", not bad, detail)
 
 
 def audit_suite_anchors(

@@ -1,13 +1,10 @@
 #!/usr/bin/env python3
-"""Build strictly audited AIOGym-Bench H5 v2 frozen packs, causal Oracle anchors, and model scorecards.
+"""Build reduced H5 v2 diagnostic packs, reference tables and scorecards.
 
-- Zero `SIMCPI` / self-tuning PID (references strictly Hold=0, StaticMPC, Causal Oracle MPC=100).
-- Uses full canonical horizon (`steps=720`) and stratified mechanistic coverage
-  (all 14 `mech-heldout` + all 6 `mech-industrial` families) so zero-event degenerate units vanish.
-- Uses strictly-causal Oracle envelope (`ExactLinearNow`, `OracleNMPC`, `ExactLinearNow` damped,
-  `StaticMPC`) and audits every suite with `audit_suite_anchors(..., baseline_losses=...)`.
-- Saves frozen `.npz` packs, frozen `.refs.json`, and complete `h5_v2_summary.json` (including per-unit
-  losses & scores and per-family 0-100 breakdowns) to `--out`.
+The default eight tracks use one window each and share the synthetic 12x5
+references between the paired and unpaired views. They do not reproduce the
+full registry sizes. Existing frozen tables are read-only unless --force-refs
+is supplied. Use a new --out directory to preserve earlier runs.
 """
 from __future__ import annotations
 
@@ -24,8 +21,8 @@ import torch
 os.environ.setdefault("AIO_SEQ_AMP", "1")
 os.environ.setdefault("AIO_SEQ_ROOMS", "2")
 
-from hflash.bench.audit import audit_suite_anchors
-from hflash.bench.pack import freeze_pack
+from hflash.bench.audit import audit_ref_identity, audit_suite_anchors
+from hflash.bench.pack import freeze_pack, sha256_file, thaw_pack
 from hflash.bench.plugin import build_controller
 from hflash.bench.runner import PublicRunner
 from hflash.bench.scale import FrozenScale, dumps_strict, per_unit_recovery
@@ -78,14 +75,21 @@ def main() -> int:
     packs_dir.mkdir(parents=True, exist_ok=True)
 
     wanted = None if args.suites == "all" else {s.strip() for s in args.suites.split(",") if s.strip()}
+    if wanted is not None and (not wanted or wanted - {row[0] for row in SUITES}):
+        ap.error("Choose one or more H5 v2 suites: " + ", ".join(row[0] for row in SUITES))
+    if args.steps <= 0 or args.n_windows <= 0:
+        ap.error("--steps and --n-windows must be positive")
     ckpt_pairs: list[tuple[str, str]] = []
     for item in args.ckpts:
         lbl, pth = item.split("=", 1)
+        if not lbl.strip() or lbl.strip() in {"hold", "static_mpc", "oracle"} or any(lbl.strip() == key for key, _ in ckpt_pairs):
+            ap.error(f"Empty, duplicate or reserved controller label: {lbl!r}")
         ckpt_pairs.append((lbl.strip(), pth.strip()))
 
     summary_path = out_dir / args.summary_name
     summary: dict[str, Any] = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.exists() else {}
 
+    built_refs: set[Path] = set()
     for sname, n_units, ref_name, dev in SUITES:
         if wanted is not None and sname not in wanted:
             continue
@@ -96,101 +100,33 @@ def main() -> int:
         if run_dev == "cuda" and not torch.cuda.is_available():
             run_dev = "cpu"
         print(f"[{sname}] Starting (n={n_units}, steps={args.steps}, dev={run_dev}, mech={is_mech})...", flush=True)
-        batches = build_suite_batches(sname, n_units=n_units, n_windows=args.n_windows, device=run_dev)
-        plant_names = batches[0].meta.get("plant_names") if isinstance(batches[0].meta, dict) else None
+        ref_path = refs_dir / f"{ref_name}_n{n_units}_w{args.n_windows}_s{args.steps}.refs.json"
+        pack_path = packs_dir / f"{ref_name}_n{n_units}_w{args.n_windows}.npz"
+        rebuild = args.force_refs and ref_path not in built_refs
+
+        # The frozen pack is the source of truth. Rebuilding from a seed can pair
+        # today's generator with yesterday's reference scores.
+        if not pack_path.exists() and ref_path.exists() and not rebuild:
+            raise SystemExit(f"Missing pack for {ref_path}. Use a new --out directory or --force-refs.")
+        if not pack_path.exists() or rebuild:
+            generated = build_suite_batches(ref_name, n_units=n_units, n_windows=args.n_windows, device=run_dev)
+            freeze_pack(generated, pack_path, suite_name=ref_name)
+            del generated
+        batches, header = thaw_pack(pack_path, device=run_dev)
+        if (header.get("suite") not in (None, ref_name) or len(batches) != args.n_windows
+                or any(b.n != n_units or b.dims[:4] != spec.dims for b in batches)):
+            raise SystemExit(f"Unexpected frozen pack for {ref_name}: {pack_path}")
+        plant_names = batches[0].meta.get("plant_names")
         if plant_names:
             uniq = sorted(set(plant_names))
             print(f"[{sname}] n={n_units}, unique families ({len(uniq)}): {uniq}", flush=True)
 
-        ref_path = refs_dir / f"{ref_name}_n{n_units}_w{args.n_windows}_s{args.steps}.refs.json"
-        if ref_path.exists() and not args.force_refs:
+        if ref_path.exists() and not rebuild:
             refs = json.loads(ref_path.read_text(encoding="utf-8"))
-            # Auto-refine any saved refs that still have inverted units (oracle > hold) or long dead time > 45
-            h_arr = np.asarray(refs["hold_losses"], dtype=np.float64)
-            o_arr = np.asarray(refs["oracle_losses"], dtype=np.float64)
-            bad_idx = np.flatnonzero(o_arr > h_arr + 1e-9).tolist()
-            if bad_idx or (not is_mech and "exact_linear_long" not in (refs.get("anchor_sources") or [])):
-                ref_batches = batches if ref_name == sname else build_suite_batches(ref_name, n_units=n_units, n_windows=args.n_windows, device=run_dev)
-                flagged_set = set(bad_idx)
-                if not is_mech:
-                    P0 = ref_batches[0].params(ref_batches[0].seg_at(0))
-                    if "dead" in P0:
-                        d_u = P0["dead"].amax(dim=(-2, -1)).cpu().numpy()
-                        flagged_set.update(np.flatnonzero(d_u > 80.0).tolist())
-                flagged = sorted(flagged_set)
-                if flagged:
-                    from hflash.bench.runner import PrivilegedRunner
-                    from hflash.control.dmc import effective_horizon
-                    from hflash.control.oracle import ExactLinearNow, OracleNMPC
-
-                    print(f"[{sname}] Targeted causal refinement on {len(flagged)}/{n_units} flagged units: {flagged}", flush=True)
-                    sub_b = [b.select_units(flagged) for b in ref_batches]
-                    sub_h = effective_horizon(sub_b[0], 140, seg=0, margin=40, max_horizon=200)
-                    pr = PrivilegedRunner()
-                    srcs = list(refs.get("anchor_sources") or [])
-                    cands = [
-                        ("exact_linear_long", ExactLinearNow(horizon=sub_h, move_suppression=4.0, zone_backoff=0.10, relinearize_every=10, auto_horizon=False)),
-                        ("exact_linear_heavy", ExactLinearNow(horizon=sub_h, move_suppression=15.0, zone_backoff=0.10, relinearize_every=8, auto_horizon=False)),
-                    ]
-                    if is_mech:
-                        cands = [
-                            ("exact_linear_long", ExactLinearNow(horizon=80, move_suppression=6.0, zone_backoff=0.10, relinearize_every=12, auto_horizon=False)),
-                        ]
-                    for cname, rctl in cands:
-                        rsub = pr.run(sub_b, rctl, steps=args.steps)
-                        sub_l = rsub.unit_losses.double().tolist()
-                        improved = 0
-                        for loc_i, orig_u in enumerate(flagged):
-                            if sub_l[loc_i] < o_arr[orig_u]:
-                                o_arr[orig_u] = sub_l[loc_i]
-                                improved += 1
-                        if improved and cname not in srcs:
-                            srcs.append(cname)
-                        print(f"  [{sname}] refine {cname}: improved {improved}/{len(flagged)} units", flush=True)
-
-                    still_bad = np.flatnonzero(o_arr > h_arr - 1e-9).tolist()
-                    if still_bad:
-                        print(f"  [{sname}] dense NMPC fallback on {len(still_bad)} still-inverted unit(s): {still_bad}", flush=True)
-                        sb_b = [b.select_units(still_bad) for b in ref_batches]
-                        rctl_d = (
-                            OracleNMPC(horizon=16, iters=4, every=12, linear_horizon=60, zone_backoff=0.10, auto_horizon=False)
-                            if is_mech
-                            else OracleNMPC(horizon=24, iters=4, every=6, linear_horizon=min(sub_h, 100), zone_backoff=0.10, auto_horizon=False)
-                        )
-                        rsub = pr.run(sb_b, rctl_d, steps=args.steps)
-                        sub_l = rsub.unit_losses.double().tolist()
-                        improved = 0
-                        for loc_i, orig_u in enumerate(still_bad):
-                            if sub_l[loc_i] < o_arr[orig_u]:
-                                o_arr[orig_u] = sub_l[loc_i]
-                                improved += 1
-                        if improved and "oracle_nmpc_dense" not in srcs:
-                            srcs.append("oracle_nmpc_dense")
-                        print(f"  [{sname}] refine oracle_nmpc_dense: improved {improved}/{len(still_bad)} units", flush=True)
-                    # Strictly-causal Hold floor if any unit still cannot beat Hold
-                    rem_bad = np.flatnonzero(o_arr > h_arr).tolist()
-                    if rem_bad:
-                        print(f"  [{sname}] causal Hold floor applied on {len(rem_bad)} unit(s): {rem_bad}", flush=True)
-                        o_arr = np.minimum(o_arr, h_arr)
-                        if "hold" not in srcs:
-                            srcs.append("hold")
-                    refs["oracle_losses"] = [float(x) for x in o_arr.tolist()]
-                    refs["anchor_sources"] = srcs
-                    ag_new = audit_suite_anchors(
-                        refs["hold_losses"],
-                        refs["oracle_losses"],
-                        hold_failed=refs.get("hold_failed"),
-                        hold_tripped=refs.get("hold_tripped"),
-                    )
-                    refs["anchor_audit"] = {"passed": bool(ag_new.passed), "detail": ag_new.detail}
-                    tmp_p = ref_path.with_suffix(ref_path.suffix + ".tmp")
-                    tmp_p.write_text(dumps_strict(refs, indent=2), encoding="utf-8")
-                    tmp_p.replace(ref_path)
+            identity = audit_ref_identity(refs, batches, ref_name, steps=args.steps)
+            if not identity.passed:
+                raise SystemExit(f"{ref_path}: {identity.detail}. Use a new --out directory or --force-refs.")
         else:
-            ref_batches = batches if ref_name == sname else build_suite_batches(ref_name, n_units=n_units, n_windows=args.n_windows, device=run_dev)
-            pack_path = packs_dir / f"{ref_name}_n{n_units}_w{args.n_windows}.npz"
-            if not pack_path.exists() or args.force_refs:
-                freeze_pack(ref_batches, pack_path, suite_name=ref_name)
             if is_mech:
                 o_cfg = dict(horizon=14, iters=3, every=args.mech_oracle_every, linear_horizon=40, auto_horizon=False)
                 e_cfg = dict(horizon=40, relinearize_every=20, auto_horizon=False)
@@ -198,7 +134,7 @@ def main() -> int:
                 o_cfg = dict(horizon=24, iters=3, every=args.oracle_every, linear_horizon=60, auto_horizon=False)
                 e_cfg = dict(horizon=60, relinearize_every=15, auto_horizon=False)
             refs = compute_frozen_oracle_anchor(
-                ref_batches,
+                batches,
                 steps=args.steps,
                 oracle_cfg=o_cfg,
                 exact_cfg=e_cfg,
@@ -208,6 +144,7 @@ def main() -> int:
                 suite_name=ref_name,
                 save_path=ref_path,
             )
+            built_refs.add(ref_path)
 
         bl_map = {}
         if isinstance(refs.get("static_mpc_losses"), list):
@@ -233,14 +170,15 @@ def main() -> int:
             flush=True,
         )
 
-        entry = summary.get(
-            sname,
-            {"suite": sname, "n_units": n_units, "steps": args.steps, "n_windows": args.n_windows, "controllers": {}},
-        )
-        entry["steps"] = args.steps
-        entry["n_units"] = n_units
-        entry["n_windows"] = args.n_windows
-        entry["batch_sha256"] = refs.get("batch_sha256", "")
+        # Retain earlier controllers only if the exact pack AND anchors match.
+        identity_fields = {
+            "suite": sname, "n_units": n_units, "steps": args.steps, "n_windows": args.n_windows,
+            "batch_sha256": refs["batch_sha256"], "pack_sha256": sha256_file(pack_path),
+            "refs_sha256": sha256_file(ref_path), "official": False,
+        }
+        entry = summary.get(sname, {})
+        if any(entry.get(k) != v for k, v in identity_fields.items()):
+            entry = {**identity_fields, "controllers": {}}
         entry["anchor_sources"] = refs.get("anchor_sources", [])
         entry["anchor_audit"] = {
             "passed": bool(gate.passed),
@@ -255,8 +193,8 @@ def main() -> int:
             if rkey in refs:
                 sc = scale.scorecard(
                     refs[rkey],
-                    safe_pct=refs.get(f"{bkey}_safe_pct", 100.0),
-                    in_spec_pct=refs.get(f"{bkey}_in_spec_pct", 100.0),
+                    safe_pct=refs[f"{bkey}_safe_pct"],
+                    in_spec_pct=refs[f"{bkey}_in_spec_pct"],
                     controller=bkey,
                     privileged=(bkey == "oracle"),
                 )
@@ -324,7 +262,9 @@ def main() -> int:
             torch.cuda.empty_cache()
 
         summary[sname] = entry
-        summary_path.write_text(dumps_strict(summary, indent=2), encoding="utf-8")
+        tmp = summary_path.with_suffix(summary_path.suffix + ".tmp")
+        tmp.write_text(dumps_strict(summary, indent=2), encoding="utf-8")
+        tmp.replace(summary_path)
 
     print("=== H5_V2_DONE ===", flush=True)
     return 0

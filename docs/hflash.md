@@ -67,16 +67,16 @@ for k in range(32):
 
 Every scene in `hflash` belongs to one of **two top-level splits**:
 
-1. **Training** (`27` scene families):
-   - **Mechanistic scenes (`18`)**: First-principles ODE/DAE industrial units (`hflash.list_plants(split="train")`).
-   - **Generated scenes (`9`)**: Procedural MIMO generators targeting hard industrial regimes (`hflash.plants.prior`).
+1. **Training** (`39` scene families):
+   - **Mechanistic scenes (`26`)**: First-principles ODE/DAE industrial units (`hflash.list_plants(split="train")`).
+   - **Generated scenes (`13`)**: Procedural MIMO generators targeting hard industrial regimes (`hflash.plants.prior`).
 2. **Evaluation** (`20` mechanistic scenes + frozen evaluation suites):
-   - **Unseen mechanistic scenes (`20`)**: Strictly isolated from training (`hflash.list_plants(split="eval")`; includes 14 MIT-licensed units and 6 attributed industrial benchmarks with opt-out `include_contrib=False`).
+   - **Mechanistic evaluation scenes (`20`)** are assigned to `hflash.list_plants(split="eval")`. The split includes 14 MIT plants and 6 attributed plants. Each experiment must document its own training and model-selection data.
    - **Frozen evaluation tracks**: Multi-scale generated MIMO, permanent drift, concurrent faults, blind pairing, and cascade tracks (`AIOGym Bench`).
 
-### 2.1 Training · Generated Scenes (9 Families) & Mixtures
+### 2.1 Training · Generated Scenes (13 Families) & Mixtures
 
-`hflash.plants.prior` provides **9 procedural training scene families** covering hard industrial operating regimes. Every operating point and ramp is verified at construction time via feasibility rejection resampling (`check_operating_point` and `check_ramp_path`, zero post-hoc pruning):
+`hflash.plants.prior` defines **13 generated families**. The builders check operating points and ramps using `check_operating_point` and `check_ramp_path`.
 
 | Scene Family | Industrial Control Challenge Addressed |
 |---|---|
@@ -89,6 +89,10 @@ Every scene in `hflash` belongs to one of **two top-level splits**:
 | `periodic_disturbance` | 3-harmonic diurnal/process oscillations + smooth periodic pulses + slow OU drift with seamless cross-window phase continuity |
 | `multi_fault_stress` | Declarative concurrent `FaultSpec` (up to 3 simultaneous slots): bad quality, silent freeze, silent drift, valve sticking, slew degradation, and intermittent packet dropout |
 | `step_load_shock` | Pure large unmeasured step load shocks (4–12 bands, zero setpoint warnings, 45% double-hit same-sign shock, 70–240 step sustained dwell) targeting integral windup/under-integration |
+| `ill_conditioned_rga` | High-purity separation directionality with strong off-diagonal RGA (4-14) and condition numbers 14-55. |
+| `split_range_cascade` | Asymmetric split-range valve curves, strong inner-loop cascade lags, stiction & heterogeneous slew. |
+| `async_lab_fouling` | Multi-rate asynchronous lab analyzers (6-22 steps) combined with sensor drift/dropout faults. |
+| `safety_trip_unstable` | Positive-feedback exothermic integrating modes paired with tight zone constraints and limit shifts. |
 
 ### Training Scene Mixtures (`hflash.MIXTURES`) & 7-Axis Diagnostic Slices
 
@@ -96,17 +100,19 @@ Every scene in `hflash` belongs to one of **two top-level splits**:
 - `full_curriculum`: Balanced mixture covering the first 8 generated training scenes.
 - `hard_frontier`: Elevated share of strong nonlinearity, boundary parking, and long-delay RHP dynamics.
 - `stress_ftc`: Emphasizes low-load turndown, periodic disturbances, and concurrent fault tolerance.
-- `nodiff_curriculum`: Covers all 9 generated training scenes with reinforced `step_load_shock` and hard regimes for black-box Online DAgger and RL training.
+- `nodiff_curriculum`: Covers 9 generated training scenes with reinforced `step_load_shock` and hard regimes for black-box Online DAgger and RL training.
+- `stage13_h5` weights the same nine families toward standard MIMO, faults and load shocks.
+- `universal_v3` samples all 13 families.
 
 Call `hflash.build_val_slices_v2(seed=2_000_000)` to generate 7 diagnostic slices (long delay, boundary park, gain reversal, conserving level chain, periodic disturbance, grade transition, and blind unpaired control).
 
 ---
 
-## 3. Mechanistic Scenes (18 Training · 20 Evaluation)
+## 3. Mechanistic Scenes (26 Training · 20 Evaluation)
 
-All 38 mechanistic ODE/DAE plants compile through one symbolic expression engine with analytical Jacobians and GPU-batched implicit stepping. Filter cleanly via `hflash.list_plants(split="train")` or `hflash.list_plants(split="eval")`, or pass `include_contrib=False` whenever strict MIT-only licensing is required.
+All 46 mechanistic ODE/DAE plants compile through one symbolic expression engine with analytical Jacobians and GPU-batched implicit stepping. Filter cleanly via `hflash.list_plants(split="train")` or `hflash.list_plants(split="eval")`, or pass `include_contrib=False` whenever strict MIT-only licensing is required.
 
-### 3.1 Training · Mechanistic Scenes (18 Plants, MIT License)
+### 3.1 Training · Mechanistic Scenes (26 Plants, MIT License)
 
 | Key | Alias | Domain | `nx / nmv / ncv` | Key Dynamic Regimes |
 |---|---|---|---:|---|
@@ -128,8 +134,16 @@ All 38 mechanistic ODE/DAE plants compile through one symbolic expression engine
 | `multidelay_col` | `MultiDelayCol-v1` | Petrochemical | 67 / 3 / 4 | 3×3 Ogunnaike–Ray column, unequal 5–47 step variable delays |
 | `heat_rxn` | `HeatRxn-v1` | Chemical Reactor | 10 / 3 / 5 | Heat-integrated FEHE + CSTR, positive thermal feedback, gain reversal |
 | `interacting_tanks` | `InteractingTanks-v1` | Hydraulics | 5 / 4 / 6 | Series-parallel 4-tank pump network, header droop, mass conservation |
+| `plantwide_rxn_col` | `PlantwideRxnCol-v1` | Chemical plant | 14 / 8 / 12 | 8-MV exothermic reactor, high-pressure flash gas recycle/purge & product stripper column. |
+| `semicon_rtp` | `SemiconRTP-v1` | Semiconductor | 10 / 6 / 8 | 6-MV T^4 Stefan-Boltzmann radiative chamber with 5-zone lamp view-factor coupling & slip trip. |
+| `hrsg_steam_net` | `HRSGSteamNet-v1` | Steam power | 10 / 5 / 8 | 5-MV HP/LP steam drums with shrink-and-swell RHP zero, attemperator spray & letdown bypass. |
+| `cryo_heatpump` | `CryoHeatPump-v1` | Refrigeration | 8 / 4 / 7 | 4-MV vapor-compression brine chiller with nonlinear COP & suction superheat floodback trip. |
+| `petlyuk_dwcol` | `PetlyukDWC-v1` | Separation | 12 / 5 / 8 | 5-MV thermally coupled ternary distillation column with high-RGA conditioning & purity pinch. |
+| `polymer_extruder` | `PolymerExtruder-v1` | Polymerization | 8 / 4 / 7 | 4-MV shear-thinning polymer extruder with viscous heating, chain scission & die pressure trip. |
+| `rotary_kiln` | `RotaryKiln-v1` | Thermal processing | 10 / 4 / 7 | 4-MV calcining kiln with speed-modulated solid advection lag, flame radiation & O2 trip. |
+| `microgrid_bess_hx` | `MicrogridBESS-v1` | Energy systems | 9 / 5 / 8 | 5-MV AC frequency inertia, integrating Li-ion BESS SOC, CHP turbine & district thermal bus. |
 
-### 3.2 Evaluation · Mechanistic Scenes (20 Plants, Strictly Excluded from Training)
+### 3.2 Evaluation · Mechanistic Scenes (20 Plants)
 
 | Key | Alias | Domain | `nx / nmv / ncv` | License | Key Dynamic Regimes |
 |---|---|---|---:|---|---|
@@ -183,9 +197,9 @@ python -m hflash.studio --host 0.0.0.0 --port 7860 --no-browser
 
 Three integrated workspaces (EN / 中文 switchable, Physical ↔ `±σ` Normalized unit switchable, `⌘K` quick jump):
 
-1. **Control Room**: Left-to-right closed-loop layout—unified **Training (18 mechanistic + 9 generated) / Evaluation (20 mechanistic)** navigator (left); animated ISA-101 P&ID schematics (`FCCU`, `QTank`, `PH`, `DCChiller`, `PEMElectrolyzer`, `ExCSTR`, distillation columns), universal gain/dead-time signal-flow topology, live Coupling Matrix `K`, privileged `PhysicsState` X-Ray delay buffer, and synchronized multi-channel trend deck (center); live controller switcher, direct MV valve sliders, 6-kind declarative `FaultSpec` injector, and setpoint nudge (right); pinned bottom playback, stepping, `Next Win` continuation, and event timeline (`Space` / `→` / `←` / `R`).
+1. **Control Room**: Left-to-right closed-loop layout—unified **Training (26 mechanistic + 13 generated) / Evaluation (20 mechanistic)** navigator (left); animated ISA-101 P&ID schematics (`FCCU`, `QTank`, `PH`, `DCChiller`, `PEMElectrolyzer`, `ExCSTR`, distillation columns), universal gain/dead-time signal-flow topology, live Coupling Matrix `K`, privileged `PhysicsState` X-Ray delay buffer, and synchronized multi-channel trend deck (center); live controller switcher, direct MV valve sliders, 6-kind declarative `FaultSpec` injector, and setpoint nudge (right); pinned bottom playback, stepping, `Next Win` continuation, and event timeline (`Space` / `→` / `←` / `R`).
 2. **Arena**: Identical-seed, identical-noise paired comparison across multiple controllers with the AIOGym Bench Scorecard, side-by-side ISA-101 replay + multi-controller trend overlays, and RFC-8259 Strict JSON export.
-3. **Scenes & Audit**: One-click live 7-gate conformance audit (`hflash.conform()`) plus filterable mechanistic scene registry (`Training 18` / `Evaluation 20` / `MIT License Only` / `Safety Trip`), 9 generated training scenes, and 6 scene mixture visualizers.
+3. **Scenes & Audit**: One-click live 7-gate conformance audit (`hflash.conform()`) plus filterable mechanistic scene registry (`Training 26` / `Evaluation 20` / `MIT License Only` / `Safety Trip`), 13 generated training scenes, and 7 scene mixture visualizers.
 
 Frontend source lives in `studio/` (Vite + React + TypeScript + Tailwind v4); rebuild static assets via `cd studio && npm ci && npm run build`.
 
@@ -201,5 +215,5 @@ Frontend source lives in `studio/` (Vite + React + TypeScript + Tailwind v4); re
 python scripts/sync_hflash.py --check
 
 # Export standalone repo and build wheel locally
-python scripts/export_hflash.py --out /tmp/Hflash --overwrite --build-wheel
+python scripts/export_hflash.py --out "$(mktemp -d)/Hflash" --build-wheel
 ```

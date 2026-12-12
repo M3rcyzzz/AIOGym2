@@ -136,7 +136,9 @@ def _pack_sparse_delta(arr: dict[str, np.ndarray], prefix: str, tensor: torch.Te
     if nseg <= 1:
         return {"mode": "base_only", "shape": [b, nseg, fdim], "dtype": str(np_t.dtype)}
 
-    diff_mask = np_t[:, 1:, :] != np_t[:, :-1, :]
+    # Preserve signed zero transitions in the byte-for-byte batch digest.
+    bits = np_t.view(f"u{np_t.itemsize}")
+    diff_mask = bits[:, 1:, :] != bits[:, :-1, :]
     nnz = int(diff_mask.sum())
     total_tail = b * (nseg - 1) * fdim
     # Use sparse COO triplets when < 35% of tail entries change; else store dense tail directly

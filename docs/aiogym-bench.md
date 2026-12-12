@@ -1,4 +1,4 @@
-# AIOGym Bench: Objective, Frozen, Zero-Leakage Process Control Benchmark
+# AIOGym Bench H5 process control benchmark
 
 **English** | [简体中文](aiogym-bench.zh-CN.md) | [日本語](aiogym-bench.ja.md)
 
@@ -11,7 +11,7 @@
 Each unit `i` runs continuously across all evaluation windows on the exact same frozen problem, event sequence, and noise realization (**universal own-stay**: units are never reset to steady state between windows unless they failed or tripped).
 
 The per-step control loss uses a Huber objective robust to large outliers, **averaged over the number of active controlled/zone rows $N_{\text{row}} = \sum_r (\text{trk}_r + \text{zon}_r)$** so 12×5, 24×10, and 48×20 plants share a consistent loss scale:
-- Tracked CV error is quadratic within 3 bands and linear beyond 3 bands;
+- The Huber threshold for tracking is 3 bands on resting rows and `3 + max(-alo, ahi)` elsewhere.
 - Zone constraint violations carry a 10× weight;
 - MV move penalties carry a 0.001 weight (suppressing gratuitous chatter);
 - The sum is divided by $N_{\text{row}}$;
@@ -25,7 +25,7 @@ Per-unit raw recovery score:
 
 $$s_i(\pi) = 100 \times \frac{J_i^{(0)} - J_i(\pi)}{\max\big(J_i^{(0)} - J_i^{(100)},\; \tau_{\text{floor}}\big)}$$
 
-where $\tau_{\text{floor}} = 0.1 \times \operatorname{median}_j\big(J_j^{(0)} - J_j^{(100)}\big)$ guards against near-zero denominators on calm units.
+where $\tau_{\text{floor}} = \max(10^{-9}, 0.1 \times \operatorname{median}_j(J_j^{(0)} - J_j^{(100)}))$ guards against near-zero denominators on calm units.
 
 To prevent a single catastrophic unit from distorting the overall mean to negative thousands while never hiding tail failures:
 - Overall score applies a $C^1$ smooth negative floor: $\tilde{s}_i = -100 \tanh(-s_i / 100)$ for $s_i < 0$, while positive scores remain exact and **uncapped above 100**;
@@ -33,15 +33,15 @@ To prevent a single catastrophic unit from distorting the overall mean to negati
 
 ---
 
-## 2. Four Reference Controller Tiers
+## 2. Reference controllers
 
-All public baselines run strictly inside the hard-isolated `PublicRunner` (`reset(spec)` + `act(obs)` only; zero access to `ProcessBatch`, `SimState`, or post-commissioning parameters):
+During a rollout, `PublicRunner` passes only `PublicSpec` and `Obs` to public controllers. Commissioning can use the initial process model.
 
 | Tier | Controller | Role | Information Boundary |
 |---|---|---|---|
 | **0-Point Floor** | `Hold` | Zero MV moves | Zero info; strict public interface |
-| **Standard Industrial** | `StaticMPC` | Commissioning-model DMC with public offset-free disturbance observer and soft zone-constrained QP | 100% zero leakage. Paired with two pure public-obs baselines: `StepTestMPC` (GBN step test → FIR ID → DMC) and `AdaptiveMPC` (forgetting-factor RLS-DMC for drift) |
-| **100-Point Anchor** | `Oracle-Anchor` | Computed once per suite and permanently frozen: per-unit best across strictly causal `OracleNMPC`, tight/damped `ExactLinearNow`, and `StaticMPC` (audited by `audit_suite_anchors` so no public baseline beats 100) | Knows current exact equations & true state only—**never future events, future faults, or noise**. Non-causal `ClairvoyantBound` is strictly offline diagnostic and forbidden from the 0–100 scale |
+| Industrial references | `StaticMPC`, `AdaptiveMPC`, `StepTestMPC` | Fixed DMC, online adaptation and step-test identification | The first two start from a commissioning model. `StepTestMPC` identifies one from observations. |
+| Privileged reference | `Oracle-Anchor` | Per-unit minimum loss across the candidates in `anchor_sources`, including current-state MPC variants and optionally `StaticMPC` and `Hold` | Individual controllers act causally. The best candidate per unit is selected after the rollout. |
 
 ---
 
@@ -49,11 +49,11 @@ All public baselines run strictly inside the hard-isolated `PublicRunner` (`rese
 
 Every evaluation emits strict RFC-8259 JSON (rejecting `NaN` / `Infinity`) anchored on 5 numbers:
 
-1. **`aiogym_score`**: Mean of shaped unit scores $\tilde{s}_i$ (0 = `Hold`, 100 = frozen causal `Oracle-Anchor`, uncapped > 100).
+1. **`aiogym_score`** averages the shaped scores. Hold scores 0. Oracle scores 100 on a unit only when the Hold–Oracle gap reaches the denominator floor. A higher score is possible.
 2. **`worst10`**: Mean of the worst 10% of units using **untruncated raw $s_i$**.
 3. **`safe_pct`**: Percentage of unit-windows with zero numerical failure and zero safety trips (`compliant` is `true` iff `safe_pct == 100.0`).
 4. **`in_spec_pct`**: Percentage of active CV-steps whose true value stays inside allowed band/zone limits.
-5. **`mean_loss`**: Raw mean Huber control loss alongside the normalized 0–100 recovery score.
+5. **`mean_loss`** averages per-unit losses. Only plants with a defined interlock can register a trip, so `safe_pct` measures simulation outcomes under each model’s checks.
 
 Diagnostics also include interquartile mean (`iqm`), paired bootstrap 95% CI (`ci95`), `% worse than Hold` (`worse_pct`), and slices (`self_regulating`, `integrating_unstable`, `pre_event`, `post_event`).
 
@@ -61,7 +61,7 @@ Diagnostics also include interquartile mean (`iqm`), paired bootstrap 95% CI (`c
 
 ## 4. Seven Automated Conformance Gates (`hflash.conform()`)
 
-Run `python -m hflash.bench check` (or `hflash.conform()` in Python) to execute all 7 hard gates in < 1 second:
+Run `python -m hflash.bench check` or `hflash.conform()` to execute the seven checks.
 
 1. **`pack_sha256_integrity`**: Verifies frozen pack SHA-256 digests, rejects 1-byte tampering, and stamps unfrozen runs `official = false`.
 2. **`frozen_rollout_determinism`**: Freezing and thawing both linear and mechanistic packs twice yields bit-for-bit identical rollouts.
@@ -73,7 +73,7 @@ Run `python -m hflash.bench check` (or `hflash.conform()` in Python) to execute 
 
 ---
 
-## 5. Ten Official Evaluation Suites
+## 5. Registered suites
 
 | Suite | Track | Dims | Units × Windows | Description |
 |---|---|---|---:|---|
@@ -81,22 +81,26 @@ Run `python -m hflash.bench check` (or `hflash.conform()` in Python) to execute 
 | `synth-24x10` | Synthetic MIMO | 24×10 | 64 × 8 | Industrial-scale coupled MIMO with zone CVs & spare MVs |
 | `synth-48x20` | Synthetic MIMO | 48×20 | 32 × 8 | Plantwide 48×20 dense-constraint MIMO suite |
 | `mech-dev` | Training · Mech | 12×5 | 72 × 8 | 18 mechanistic training scenes (first-principles ODE/DAE plants) |
-| `mech-heldout` | Evaluation · Mech | 12×5 | 56 × 8 | 14 MIT-licensed mechanistic evaluation scenes (never used in training) |
-| `mech-industrial` | Evaluation · Mech | 48×20 | 48 × 8 | 6 attributed mechanistic evaluation scenes (TEP/TEP9, VAM, GasLib, Refrig, Badgwell; never used in training) |
+| `mech-heldout` | Evaluation · Mech | 12×5 | 56 × 8 | 14 MIT-licensed mechanistic evaluation scenes |
+| `mech-industrial` | Evaluation · Mech | 48×20 | 48 × 8 | 6 attributed mechanistic evaluation scenes (TEP/TEP9, VAM, GasLib, Refrig, Badgwell) |
 | `shift-12x5` | Stress | 12×5 | 64 × 8 | Permanent process drift & grade transitions (tests online adaptation) |
 | `fault-12x5` | Stress | 12×5 | 64 × 8 | Concurrent multi-fault stress (`FaultSpec`) |
 | `unpaired-12x5` | Ablation | 12×5 | 64 × 8 | Blind-pairing view of `synth-12x5` (**excluded from overall mean** to avoid double counting) |
-| `cascade-2rate` | Multi-Rate | 12×5 | 32 × 6 | Two-rate slow/fast cascade & dynamic limit narrowing |
+| `cascade-2rate` | Multi-rate metadata | 12×5 | 32 × 6 | Rate metadata (1:4) only. The standard runner does not schedule the tiers. |
+
+`mech-dev` covers 18 of the 26 training families. The eight additional pretraining plants are excluded from this suite. Evaluation labels describe registry assignments only. Check each run for data used in training and model selection. TEP and TEP9 share the same process model.
 
 ---
 
 ## 6. CLI Quickstart & Custom Controller Plugin
 
+The CLI sets `official=true` only for public controllers at the registered sizes and horizon, with matching H5 metadata, SHA-256 for the pack and references (`sha256`, `refs_sha256` in the suite manifest entry), batch identity and passing anchor checks. This verifies consistency with the supplied manifest. Its provenance must be checked separately. Reduced runs are diagnostic.
+
 ```bash
 # List all 10 official suites
 python -m hflash.bench list
 
-# Run all 7 conformance gates (< 1 s)
+# Run the seven checks
 python -m hflash.bench check
 
 # Evaluate a built-in baseline
