@@ -1220,7 +1220,8 @@ def test_suites_pack_cache_plugin_replay_and_cli(tmp_path: pathlib.Path):
         if "eval" in cmd:
             assert parsed["schema"] == SCORECARD_SCHEMA
             assert parsed["version"] == BENCH_VERSION
-            assert parsed["official"] is True
+            # Truncated 16-step / 1-window pack must NOT pass the strict official gate (720 steps x 3 windows)
+            assert parsed["official"] is False
             assert parsed["privileged"] is False
             assert parsed["aiogym_score"] > 0.0
         if "audit" in cmd or "check" in cmd:
