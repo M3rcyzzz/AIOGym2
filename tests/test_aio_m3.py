@@ -136,3 +136,59 @@ def test_m3_bit_exact_seq_step_prefix_snapshot_surprise_and_zero_formula(tmp_pat
     assert rep.promoted and rep.ttt_loss_after < rep.ttt_loss_before
     dep_ctl = learner.export_deploy_controller(merge=True, amp=False)
     assert isinstance(dep_ctl, AIOM3Controller) and _contains_forbidden_ref(dep_ctl) is None
+
+
+def test_m3_end_to_end_turbo_train_and_tree_rl():
+    """Verify full M.3 rollout + base (with self-supervised surprise & world_pred losses) + Tree-RL step."""
+    import copy
+    from aio.m2_env import OmniPathologyEnvFactory
+    from aio.m2_net import AuxWorldHeadsM2
+    from aio.m2_train import (
+        build_muon_adamw_m2,
+        collect_base_and_tree_m2,
+        train_base_step_m2,
+        train_tree_rl_step_m2,
+    )
+
+    torch.manual_seed(707)
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    fac = OmniPathologyEnvFactory(
+        size_weights=((12, 5, 1.0),),
+        batch_by_size={(12, 5): 4},
+        mech_prob=0.0,
+        base_seed=20_269_707,
+    )
+    ready = fac.build_one(force_mech=False, force_dims=(12, 5), force_family="standard_v2")
+    lags = (1, 2, 4, 8, 12)
+    pol = AIOM3Net(d=64, n_layers=4, n_heads=4, d_pair=16, n_plan_iters=2, window=64, lags=lags, max_lag=12).to(dev)
+    with torch.no_grad():
+        pol.planner.mu_init[-1].weight.normal_(0.0, 0.10)
+    pol_ema = copy.deepcopy(pol).to(dev)
+    aux = AuxWorldHeadsM2(d=64, d_pair_in=16, d_pair=32).to(dev)
+    opt = build_muon_adamw_m2(pol, aux, lr=5e-4)
+
+    ep = collect_base_and_tree_m2(
+        ready,
+        pol,
+        steps=128,
+        device=dev,
+        amp=False,
+        mode="policy",
+        do_tree=True,
+        n_forks=2,
+        fork_batch=2,
+        fork_k=6,
+        fork_horizon=48,
+        tail_mask_steps=16,
+        rng=torch.Generator().manual_seed(13),
+    )
+    assert "a_exec" in ep and len(ep["tree_records"]) == 2
+    st_b = train_base_step_m2(
+        pol, pol_ema, aux, opt, ep, chunk_len=32, micro_batch=2, oracle_coef=1.0, world_coef=0.5, tr_coef=0.1, amp=False, device=dev
+    )
+    st_r = train_tree_rl_step_m2(
+        pol, pol_ema, opt, ep, ep["tree_records"], micro_units=1, snap_old_lp=True, max_branch_chunk=2, amp=False, device=dev
+    )
+    assert torch.isfinite(torch.tensor(st_b["l_world"])) and torch.isfinite(torch.tensor(st_r["l_ppo"]))
+    assert float(pol.surprise_mod.surp_out[-1].weight.abs().max().item()) > 0.0
+    assert float(pol.world_pred.edge_sens[-1].weight.abs().max().item()) > 0.0
