@@ -392,6 +392,30 @@ PRIOR_COPY: dict[str, dict[str, str]] = {
         "summary": "Declarative concurrent FaultSpec across up to 3 overlapping sensor & actuator faults.",
         "summary_zh": "最多 3 槽并发传感器与执行器复合故障（坏值/冻结/漂移/卡涩/降速/丢包）。",
     },
+    "ill_conditioned_rga": {
+        "title": "Ill-Conditioned High-RGA MIMO",
+        "title_zh": "病态强耦合高 RGA 多变量",
+        "summary": "High-purity separation directionality with strong off-diagonal RGA (4-14) and condition numbers 14-55.",
+        "summary_zh": "高纯度精馏式方向性强耦合（RGA 4–14、条件数 14–55），考验多变量解耦控制。",
+    },
+    "split_range_cascade": {
+        "title": "Split-Range & Cascade Final Elements",
+        "title_zh": "分程阀与串级内环执行机构",
+        "summary": "Asymmetric split-range valve curves, strong inner-loop cascade lags, stiction & heterogeneous slew.",
+        "summary_zh": "非对称分程阀特性、强串级内环滞后、显著静摩擦与异构速率限制。",
+    },
+    "async_lab_fouling": {
+        "title": "Async Lab Analyzers & Fouling",
+        "title_zh": "异步化验分析仪与结垢漂移",
+        "summary": "Multi-rate asynchronous lab analyzers (6-22 steps) combined with sensor drift/dropout faults.",
+        "summary_zh": "多速率异步化验分析仪（6–22 步采样保持）叠加传感器漂移与丢包故障。",
+    },
+    "safety_trip_unstable": {
+        "title": "Mildly Unstable & Safety Constraints",
+        "title_zh": "弱不稳定放热模态与安全约束",
+        "summary": "Positive-feedback exothermic integrating modes paired with tight zone constraints and limit shifts.",
+        "summary_zh": "含正反馈弱不稳定积分模态与紧凑安全区间约束及边界切换。",
+    },
 }
 
 CONTROLLER_CATALOG: list[dict[str, Any]] = [

@@ -61,6 +61,20 @@ FOLLOW = 1e-6
 
 _PACE_CACHE: dict[str, tuple[float, bool]] = {}
 _FP_CACHE: dict[int, str] = {}
+_NOMINAL_STEADY_CACHE: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+
+
+def _nominal_steady(q: Plant) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Cached nominal steady state `(xn (1, nx), yn (1, ny), ok (1,))` per symbolic Plant (float64 CPU)."""
+    key = id(q)
+    hit = _NOMINAL_STEADY_CACHE.get(key)
+    if hit is None:
+        M1 = Mech([q], n=1, dtype=F)
+        xn, _, ok = M1.steady(M1.wnom, M1.pnom)
+        yn = M1.y(xn, M1.wnom, M1.pnom)
+        hit = (xn.detach().clone(), yn.detach().clone(), ok.detach().clone())
+        _NOMINAL_STEADY_CACHE[key] = hit
+    return hit
 
 _DTYPE_TO_NAME: dict[torch.dtype, str] = {
     torch.float32: "float32",
@@ -156,7 +170,7 @@ def _auto_dims(plants: Sequence[Plant], dims: Optional[Union[str, Sequence[int]]
             sum(
                 (not o.get("dv"))
                 and (not o.get("track"))
-                and (math.isfinite(o.get("lo", -math.inf)) or math.isfinite(o.get("hi", math.inf)))
+                and (math.isfinite(o.get("lo", -math.inf)) or math.isfinite(o.get("hi", math.inf)) or (o.get("trip") is not None))
                 for o in q.ys
             )
             for q in plants
@@ -168,7 +182,7 @@ def _auto_dims(plants: Sequence[Plant], dims: Optional[Union[str, Sequence[int]]
             sum(
                 (not o.get("dv"))
                 and (not o.get("track"))
-                and (math.isfinite(o.get("lo", -math.inf)) or math.isfinite(o.get("hi", math.inf)))
+                and (math.isfinite(o.get("lo", -math.inf)) or math.isfinite(o.get("hi", math.inf)) or (o.get("trip") is not None))
                 for o in q.ys
             )
             for q in plants
@@ -218,7 +232,15 @@ def _meta(plants: Sequence[Plant], nw: int, ny: int) -> dict[str, torch.Tensor]:
             t["rlo"][i, j], t["rhi"][i, j] = o["range"]
             t["oband"][i, j] = o["band"]
             t["tlo"][i, j], t["thi"][i, j] = o.get("target", o["range"])
-            t["olo"][i, j], t["ohi"][i, j] = o.get("lo", -math.inf), o.get("hi", math.inf)
+            lo_v = float(o.get("lo", -math.inf))
+            hi_v = float(o.get("hi", math.inf))
+            if o.get("trip") is not None:
+                tr_lo, tr_hi = float(o["trip"][0]), float(o["trip"][1])
+                if not math.isfinite(lo_v) and math.isfinite(tr_lo):
+                    lo_v = tr_lo + 2.0 * float(o["band"])
+                if not math.isfinite(hi_v) and math.isfinite(tr_hi):
+                    hi_v = tr_hi - 2.0 * float(o["band"])
+            t["olo"][i, j], t["ohi"][i, j] = lo_v, hi_v
             if o.get("by"):
                 t["oby"][i, j] = [w["name"] for w in q.ws].index(o["by"])
         for j, s in enumerate(q.ps):
@@ -288,6 +310,7 @@ class MechGroup:
         *,
         valve_cfg: Optional[dict[str, float]] = None,
         canonical_order: bool = False,
+        fast_train: bool = False,
     ):
         self.M = M
         self.t = t
@@ -296,6 +319,7 @@ class MechGroup:
         self.dims = PR.sizes_of(dims)
         self.valve_cfg = dict(VALVE_DEFAULT if valve_cfg is None else valve_cfg)
         self.canonical_order = canonical_order
+        self.fast_train = bool(fast_train)
 
     @classmethod
     def draw(
@@ -309,6 +333,7 @@ class MechGroup:
         valve_cfg: Optional[dict[str, float]] = None,
         canonical_order: bool = False,
         add_delay: bool = True,
+        fast_train: bool = False,
     ) -> "MechGroup":
         NCV, NMV, ND, NQ, NDQ, NU = PR.sizes_of(dims)
         p_lo, p_hi = pace_range
@@ -387,7 +412,7 @@ class MechGroup:
             t["din"] = torch.where(ismv, (r.u(k, nw) * (dmax_e[:, None] + 1.0)).floor().clamp(0, DMAX), torch.zeros(k, nw, dtype=F)).long()
         else:
             t["din"] = torch.zeros(k, nw, dtype=torch.long)
-        return cls(M, t, dims, valve_cfg=valve_cfg, canonical_order=canonical_order)
+        return cls(M, t, dims, valve_cfg=valve_cfg, canonical_order=canonical_order, fast_train=fast_train)
 
     def view(self, idx: torch.Tensor) -> "MechGroup":
         return MechGroup(
@@ -396,6 +421,7 @@ class MechGroup:
             self.size,
             valve_cfg=self.valve_cfg,
             canonical_order=self.canonical_order,
+            fast_train=self.fast_train,
         )
 
     def rows(self, val: torch.Tensor, fill: float = 0.0) -> torch.Tensor:
@@ -478,12 +504,11 @@ class MechGroup:
     def model(self, q: Mapping[str, torch.Tensor], x: torch.Tensor, w: torch.Tensor, mp: torch.Tensor):
         NCV, NMV, _, _, _, NU = self.dims
         t, k = self.t, self.k
-        _, _, Phi, _, Gv, Gr = self.M.gains(x, w, mp, levels=t["oint"] & t["olev"][:, None])
+        _, _, Phi, _, Gv, Gr, y = self.M.gains(x, w, mp, levels=t["oint"] & t["olev"][:, None], return_y=True)
         G = torch.where(t["oint"][:, :, None], t["tint"][:, None, None] * Gr, Gv) * t["wscale"][:, None, :] / t["rspan"][:, :, None]
         K = torch.zeros(k, NCV + 1, NU + 1, dtype=F)
         K[torch.arange(k)[:, None, None], t["orow"][:, :, None], t["chan"][:, None, :]] = G
         K = K[:, :NCV, :NU]
-        y = self.M.linearise(x, w, mp)[1]
         v = self.rows((y - t["rlo"]) / t["rspan"])
         base = (K * torch.cat((self.flows(w), q["dlev"]), 1)[:, None, :]).sum(-1)
         q2 = dict(q)
@@ -589,7 +614,9 @@ class MechGroup:
         trk = q2["trk"] > 0
         ok = ok & conv & stable & (((tgt >= q2["tlo"] - 1e-9) & (tgt <= q2["thi"] + 1e-9)) | ~trk).all(-1)
         if "psign" in q2:
-            ok = self.margin(q2, x, w, mp, v, ok & self.signs(q2))
+            ok = ok & self.signs(q2)
+            if not self.fast_train:
+                ok = self.margin(q2, x, w, mp, v, ok)
         return q2, info, x, w, ok
 
     def reach(self, p, mp, x0, w0, x1, w1, ok):
@@ -605,13 +632,15 @@ class MechGroup:
         ua, ub = g.flows(wa), g.flows(wb)
         wait = PR.up(REACH_WAIT * T)
         travel = PR.up(((ub - ua).abs() / slew * mvm).amax(-1))
-        H = PR.up(wait + travel + REACH_SETTLE * T).clamp_max(REACH_MAX)
+        rmax = 64 if self.fast_train else REACH_MAX
+        H = PR.up(wait + travel + REACH_SETTLE * T).clamp_max(rmax)
         y1 = g.M.y(xb, wb, mq)
         use = ((t["orow"] < NCV) & ~t["oint"]).to(F)
         x = xa.clone()
         peak = torch.zeros(i.numel(), dtype=F)
         end = torch.full((i.numel(),), math.inf, dtype=F)
         act = torch.arange(i.numel())
+        adv_gm = "fixed" if self.fast_train else "adaptive"
         for s in range(1, int(H.max()) + 1):
             on = H >= s
             if int(on.sum()) <= REACH_PACK * act.numel():
@@ -620,10 +649,10 @@ class MechGroup:
                 slew, dl, mq, ua, ub, wait, H, y1, use = (a[keep] for a in (slew, dl, mq, ua, ub, wait, H, y1, use))
             tau = (s - wait).clamp_min(0.0)[:, None] * slew
             w = g.win(ua + torch.minimum(torch.maximum(ub - ua, -tau), tau), dl)
-            x = g.M.advance(x, w, mq)
+            x, y_cur = g.M.advance(x, w, mq, guard_mode=adv_gm, return_y=True)
             last = s >= H
             if s % REACH_EVERY == 0 or bool((last & ~torch.isfinite(end[act])).any()):
-                dist = (((g.M.y(x, w, mq) - y1).abs() / t["oband"]) * use).amax(-1).nan_to_num(1e30, 1e30, 1e30)
+                dist = (((y_cur - y1).abs() / t["oband"]) * use).amax(-1).nan_to_num(1e30, 1e30, 1e30)
                 peak[act] = torch.where(last, peak[act], torch.maximum(peak[act], dist))
                 end[act] = torch.where(last & ~torch.isfinite(end[act]), dist, end[act])
         out = ok.clone()
@@ -653,7 +682,9 @@ class MechGroup:
             if bool((done | ~ok).all()):
                 break
             ue, cur = info["ue"], (x, w, mp)
-        ok = self.margin(q, x, w, mp, v, ok & okc & stable & done & self.signs(q))
+        ok = ok & okc & stable & done & self.signs(q)
+        if not self.fast_train:
+            ok = self.margin(q, x, w, mp, v, ok)
         q["rtgt"], q["zal"] = rt, zal
         return q, info, x, w, ok
 
@@ -795,9 +826,18 @@ class MechGroup:
         for j in range(NMV):
             p["link"][ar, j, j] = mvm[:, j]
 
-        pnom = self.M.pnom
-        xn, _, okn = self.M.steady(self.M.wnom, pnom)
-        vn = self.rows((self.M.linearise(xn, self.M.wnom, pnom)[1] - t["rlo"]) / t["rspan"])
+        # Reuse cached nominal steady state per unique Plant (eliminates redundant Newton solves!)
+        ny_m = self.M.ny
+        yn_list, ok_list = [], []
+        for q_pl in self.M.plants:
+            _, yn1, ok1 = _nominal_steady(q_pl)
+            if yn1.shape[1] < ny_m:
+                yn1 = torch.nn.functional.pad(yn1, (0, ny_m - yn1.shape[1]))
+            yn_list.append(yn1)
+            ok_list.append(ok1)
+        yn_all = torch.cat(yn_list, dim=0)[t["pid"]]
+        okn = torch.cat(ok_list, dim=0)[t["pid"]]
+        vn = self.rows((yn_all - t["rlo"]) / t["rspan"])
         tnom = torch.where(okn[:, None], torch.minimum(torch.maximum(vn, p["tlo"]), p["thi"]), 0.5 * (p["tlo"] + p["thi"])) * trk
 
         def cand(g: MechGroup, rc: Rng, pc: dict[str, torch.Tensor], tn_c: torch.Tensor, nominal: bool = False):
@@ -833,7 +873,7 @@ class MechGroup:
             q["fs"] = torch.minimum(fs, q["fcap"])
             q["fd"] = q["fs"] * Uc(kc, NMV, lo=0.3, hi=1.0)
             ok = ok & ((lam >= PR.RGA_MIN).all(-1) | rc.bern(0.03, kc) | torch.full((kc,), nominal, dtype=torch.bool))
-            if not nominal:
+            if not nominal and not g.fast_train:
                 ok = g.margin(q, x, w, mp, g.rows((g.M.y(x, w, mp) - tc["rlo"]) / tc["rspan"]), ok)
             return q, tg, info, mp, x, w, ok
 
@@ -855,7 +895,15 @@ class MechGroup:
             if bad.numel() == 0:
                 break
             rs = r.sub(bad)
-            g = MechGroup.draw(rs, self.M.plants, t["pid"][bad], self.size, valve_cfg=self.valve_cfg, canonical_order=self.canonical_order)
+            g = MechGroup.draw(
+                rs,
+                self.M.plants,
+                t["pid"][bad],
+                self.size,
+                valve_cfg=self.valve_cfg,
+                canonical_order=self.canonical_order,
+                fast_train=self.fast_train,
+            )
             new = g._start(rs)
             self.t = t = {key: v.index_copy(0, bad, g.t[key]) for key, v in t.items()}
             self.M = Mech(self.M.plants, t["pid"], dtype=F, _base=self.M._base, pace=t["pace"], more=self.M.more)
@@ -1181,6 +1229,10 @@ def _assemble_mech_batch(
     mv_perm_override: Optional[torch.Tensor] = None,
     window_idx: int = 0,
     actuator_fault_prob: float = 0.0,
+    faults_prob: float = 0.0,
+    u_anchor_override: Optional[torch.Tensor] = None,
+    q_anchor_override: Optional[torch.Tensor] = None,
+    fast_train: bool = False,
 ) -> ProcessBatch:
     NCV, NMV, ND, NQ, NDQ, NU = PR.sizes_of(dims)
     cat = lambda xs: {q: torch.cat([x[q] for x in xs]) for q in xs[0]} if isinstance(xs[0], dict) else torch.cat(xs)  # noqa: E731
@@ -1211,7 +1263,7 @@ def _assemble_mech_batch(
     tlay, _ = pack_layout(tasks[0], PR.TASK_FIELDS)
     T_flat = to(torch.stack([flatten_fields(t, PR.TASK_FIELDS) for t in tasks], 1))
     seg_k_d, kinds_d, ramp_d = seg_k.to(dev), kinds.to(dev), to(ramp)
-    k_first = seg_k_d[:, 1].clamp(0, HORIZON) if nseg > 1 else torch.zeros(n, dtype=torch.long, device=dev)
+    k_first = seg_k_d[:, s0 + 1].clamp(0, HORIZON) if nseg > s0 + 1 else torch.zeros(n, dtype=torch.long, device=dev)
     line = [PR.lineout(p0, infos[max(e - 1, 0)], infos[e], ramp[:, e].to(F)) for e in range(nseg)]
     settled_k = (seg_k + PR.up(torch.stack(line, 1)).long()).to(dev)
 
@@ -1274,7 +1326,7 @@ def _assemble_mech_batch(
             MechGroupRuntime(
                 idx=idx_g,
                 ar=torch.arange(g.k, dtype=torch.long, device=dev),
-                m=Mech(g.M.plants, t["pid"], device=dev, dtype=dtype, pace=t["pace"], more=g.M.more),
+                m=Mech(g.M.plants, t["pid"], device=dev, dtype=dtype, _base=g.M._base, pace=t["pace"], more=g.M.more),
                 din=t["din"].to(dev),
                 chan=t["chan"].to(dev),
                 wbase=to(t["wbase"]),
@@ -1308,8 +1360,12 @@ def _assemble_mech_batch(
     else:
         u0 = un * p0["mvm"]
     if heavy_drift:
-        c["u_anchor"] = to(u0)
-        c["q_anchor"] = to(valve_flow(u0, p0["gam"], p0["mvm"]))
+        u_anc = u_anchor_override if u_anchor_override is not None else u0
+        q_anc = q_anchor_override if q_anchor_override is not None else valve_flow(u0, p0["gam"], p0["mvm"])
+        c["u_anchor"] = to(u_anc)
+        c["q_anchor"] = to(q_anc)
+    else:
+        u_anc = q_anc = None
     start = dict(un=to(un), u=to(u0), v=to(v), ue=to(infos[s0]["ue"]), tgt=to(tgts[s0]), mx=mx)
 
     if row_perm_override is not None:
@@ -1347,9 +1403,27 @@ def _assemble_mech_batch(
         seed=int(seed),
         window=window_idx,
         actuator_fault_prob=float(actuator_fault_prob),
+        faults_prob=float(faults_prob),
+        u_anchor=u_anc.cpu() if u_anc is not None else None,
+        q_anchor=q_anc.cpu() if q_anc is not None else None,
+        fast_train=bool(fast_train),
     )
 
-    fault_spec = _draw_mech_actuator_faults(r_init.fork(), p0, k_first, float(actuator_fault_prob), dev, dtype)
+    fault_parts: list[FaultSpec] = []
+    if float(actuator_fault_prob) > 0.0:
+        fs_act = _draw_mech_actuator_faults(r_init.fork(), p0, k_first, float(actuator_fault_prob), dev, dtype)
+        if fs_act is not None:
+            fault_parts.append(fs_act)
+    if float(faults_prob) > 0.0:
+        fs_gen = PR.draw_faults(r_init.fork(), p0, k_first.cpu(), prob=float(faults_prob))
+        if bool(fs_gen.active.any()):
+            fault_parts.append(fs_gen.to(dev, dtype))
+    if len(fault_parts) == 0:
+        fault_spec = None
+    elif len(fault_parts) == 1:
+        fault_spec = fault_parts[0]
+    else:
+        fault_spec = FaultSpec.combine(fault_parts)
 
     batch = ProcessBatch(
         n=n,
@@ -1386,26 +1460,36 @@ def _assemble_mech_batch(
     )
 
     # Guard off-equilibrium k=0 MV perturbations against unavoidable Hold startup trips
-    # (e.g. stiff FCCU pressure differential blowout on k=0 before any public controller can react).
-    if window_idx == 0 and bool((start["u"] - start["un"]).abs().amax().item() > 1e-9):
-        from hflash.core.step import reset as _sim_reset, step_pure as _sim_step_pure
+    # Slice ONLY episodes with nonzero initial offset and shrink ONLY tripping episodes!
+    if window_idx == 0:
+        off_mask = (start["u"] - start["un"]).abs().amax(-1) > 1e-9
+        if bool(off_mask.any()):
+            from hflash.core.step import reset as _sim_reset, step_pure as _sim_step_pure
 
-        u_nom = start["un"].clone()
-        u_cur = start["u"].clone()
-        du_orig = u_cur - u_nom
-        zero_a = torch.zeros(n, NMV, dtype=batch.dtype, device=dev)
-        guard_steps = 16
-        for shrink in (0.5, 0.25, 0.0):
+            u_nom = start["un"].clone()
+            u_cur = start["u"].clone()
+            du_orig = u_cur - u_nom
+            cand_idx = off_mask.nonzero().flatten()
+            guard_steps = 16
+            for shrink in (0.5, 0.25, 0.0):
+                if cand_idx.numel() == 0:
+                    break
+                batch.start["u"] = u_cur
+                sub_b = batch if cand_idx.numel() == n else batch.select_units(cand_idx.tolist())
+                st_chk = _sim_reset(sub_b, calm=True)
+                zero_a = torch.zeros(sub_b.n, NMV, dtype=batch.dtype, device=dev)
+                bad_sub = torch.zeros(sub_b.n, dtype=torch.bool, device=dev)
+                for kk in range(guard_steps):
+                    st_chk, out_chk = _sim_step_pure(
+                        sub_b, st_chk, zero_a, kk, guard_mode="adaptive_fast", calm=True, unpermute=False
+                    )
+                    bad_sub = bad_sub | out_chk.fail | out_chk.trip
+                if not bool(bad_sub.any()):
+                    break
+                bad_global = cand_idx[bad_sub]
+                u_cur[bad_global] = u_nom[bad_global] + shrink * du_orig[bad_global]
+                cand_idx = bad_global
             batch.start["u"] = u_cur
-            st_chk = _sim_reset(batch, calm=True)
-            bad_ep = torch.zeros(n, dtype=torch.bool, device=dev)
-            for kk in range(guard_steps):
-                st_chk, out_chk = _sim_step_pure(batch, st_chk, zero_a, kk, guard_mode="adaptive", calm=True, unpermute=False)
-                bad_ep = bad_ep | out_chk.fail | out_chk.trip
-            if not bool(bad_ep.any()):
-                break
-            u_cur = torch.where(bad_ep[:, None], u_nom + shrink * du_orig, u_cur)
-        batch.start["u"] = u_cur
 
     return batch
 
@@ -1433,8 +1517,11 @@ def build_mech(
     add_delay: bool = True,
     stratified: bool = False,
     actuator_fault_prob: float = 0.0,
+    faults_prob: float = 0.0,
+    periodic_disturbance: bool = False,
+    fast_train: bool = False,
 ) -> ProcessBatch:
-    """Wrap any 1..38 registered mechanistic plant families into a standard `ProcessBatch`."""
+    """Wrap any 1..38+ registered mechanistic plant families into a standard `ProcessBatch`."""
     if n < 1:
         raise ValueError(f"n must be >= 1, got {n}")
     plant_objs = pool(plants, include_contrib=include_contrib)
@@ -1457,7 +1544,15 @@ def build_mech(
     else:
         pid = torch.sort(rc.cat(n, weights or (1.0,) * len(plant_objs))).values
     tab_sizes = [int(q.table("fj").count.sum()) for q in plant_objs]
-    bucket = torch.tensor([0 if s <= BUCKET else i + 1 for i, s in enumerate(tab_sizes)], dtype=torch.long)[pid]
+    # Split small-plant buckets by (substeps, refresh) so fast plants never pay 16x stiff-plant substeps!
+    bucket_keys: dict[tuple[int, int, int], int] = {}
+    plant_buckets: list[int] = []
+    for i, (q, s) in enumerate(zip(plant_objs, tab_sizes)):
+        bkey = (0, int(q.substeps), int(q.refresh)) if s <= BUCKET else (i + 1, int(q.substeps), int(q.refresh))
+        if bkey not in bucket_keys:
+            bucket_keys[bkey] = len(bucket_keys)
+        plant_buckets.append(bucket_keys[bkey])
+    bucket = torch.tensor(plant_buckets, dtype=torch.long)[pid]
 
     groups: list[MechGroup] = []
     parts: list[tuple[int, torch.Tensor, torch.Tensor, torch.Tensor]] = []
@@ -1480,6 +1575,7 @@ def build_mech(
             valve_cfg=valve_cfg,
             canonical_order=canonical_order,
             add_delay=add_delay,
+            fast_train=fast_train,
         )
         tl: dict[str, Any] = {}
         ep_out, (gP, gxs, gws) = g.episode(rg, exc_p, tail=None, keep=tl, menu=menu, nseg=nseg)
@@ -1491,7 +1587,7 @@ def build_mech(
 
     segs0 = {q: torch.cat([o[0][0][q] for o in res]) for q in res[0][0][0]}
     infos0 = {q: torch.cat([o[2][0][q] for o in res]) for q in res[0][2][0]}
-    field, _ = PR.draw_field(rf, segs0, infos0, family="standard_v2")
+    field, _ = PR.draw_field(rf, segs0, infos0, family=("periodic_disturbance" if periodic_disturbance else "standard_v2"))
 
     return _assemble_mech_batch(
         n=n,
@@ -1516,6 +1612,8 @@ def build_mech(
         r_perm=rp,
         window_idx=0,
         actuator_fault_prob=actuator_fault_prob,
+        faults_prob=faults_prob,
+        fast_train=fast_train,
     )
 
 
@@ -1585,6 +1683,10 @@ def next_mech_window(
         mv_perm_override=mt["mv_perm"],
         window_idx=int(mt["window"]) + 1,
         actuator_fault_prob=float(mt.get("actuator_fault_prob", 0.0)),
+        faults_prob=float(mt.get("faults_prob", 0.0)),
+        u_anchor_override=mt.get("u_anchor"),
+        q_anchor_override=mt.get("q_anchor"),
+        fast_train=bool(mt.get("fast_train", False)),
     )
 
 

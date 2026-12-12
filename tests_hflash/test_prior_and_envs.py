@@ -763,3 +763,51 @@ def test_all_five_wrappers():
     a_sm = torch.ones(2, venv2.nmv)
     _, r_sm, _, _, _ = w_sm.step(a_sm)
     assert torch.isfinite(r_sm).all()
+
+
+def test_pr3_realism_families_and_builder_speedups():
+    from hflash.bench.suites import MECH_INDUSTRIAL_DRIFT_VALVES
+    from hflash.plants.mech_builder import next_mech_window
+    from hflash.plants.prior import Menu
+
+    # 1. All 4 new industrial physics families + universal_v3 mixture build cleanly and roll out finite
+    for fam in ("ill_conditioned_rga", "split_range_cascade", "async_lab_fouling", "safety_trip_unstable"):
+        b = build(6, seed=901, dims="12x5", family=fam, device="cpu", dtype=torch.float32)
+        st = reset(b)
+        a = torch.zeros(6, 5)
+        for kk in range(5):
+            st, out = step(b, st, a, kk)
+            assert torch.isfinite(out.loss).all() and torch.isfinite(st.y).all()
+        if fam == "async_lab_fouling":
+            assert bool((b.c["an_T"] > 0).any(-1).all()), "async_lab_fouling must have >=1 analyzer row per episode"
+            assert b.faults is not None and bool(b.faults.active.any())
+        if fam == "safety_trip_unstable":
+            assert bool((b.c["lam"] > 0).any(-1).all()), "safety_trip_unstable must include positive-feedback unstable modes"
+
+    b_u3 = build(13, seed=902, dims="12x5", mixture="universal_v3", device="cpu", dtype=torch.float32)
+    assert b_u3.n == 13
+    # Continuation window k_first must NOT collapse to 0 when seg_k[:, s0+1] > 0
+    b_w2 = next_window(b_u3)
+    assert bool((b_w2.k_first >= 0).all()) and bool((b_w2.k_first > 0).any())
+
+    # 2. excstr exposes its trip-protected temperature output `T` as a visible zone CV
+    b_ex = build_mech(2, seed=903, plants=("excstr",), dims="compact", canonical_order=True, permute_slots=False)
+    assert "T" in b_ex.row_names, f"excstr trip output T must be exposed in row_names, got {b_ex.row_names}"
+
+    # 3. heavy_drift q_anchor preserved continuously across next_mech_window + fast_train builds cleanly
+    menu_drift = Menu(rate=(1.0, 0.6, 1.0, 1.4, 0.5), heavy=1.0, shift=1.0)
+    bm0 = build_mech(
+        2,
+        seed=904,
+        plants=("qtank",),
+        dims="12x5",
+        menu=menu_drift,
+        valve_cfg=dict(MECH_INDUSTRIAL_DRIFT_VALVES),
+        faults_prob=0.5,
+        periodic_disturbance=True,
+        fast_train=True,
+    )
+    bm1 = next_mech_window(bm0)
+    assert torch.allclose(bm0.c["q_anchor"], bm1.c["q_anchor"]), "q_anchor must stay continuous across windows!"
+    assert torch.allclose(bm0.c["u_anchor"], bm1.c["u_anchor"]), "u_anchor must stay continuous across windows!"
+    assert bool((bm1.k_first > 0).any()), "next_mech_window k_first must use seg_k[:, s0+1]!"

@@ -63,13 +63,13 @@ def test_studio_static_bundle_and_health(studio_url: str):
 def test_studio_catalog_counts():
     cat = build_catalog_payload()
     assert cat["counts"] == {
-        "train": 27,
+        "train": 31,
         "train_mech": 18,
-        "train_gen": 9,
+        "train_gen": 13,
         "eval": 20,
         "plants": 38,
-        "priors": 9,
-        "mixtures": 6,
+        "priors": 13,
+        "mixtures": 7,
         "suites": 10,
     }
     train_mech = [p for p in cat["plants"] if p["split"] == "train"]

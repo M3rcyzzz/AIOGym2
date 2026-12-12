@@ -74,6 +74,10 @@ FAMILIES: tuple[str, ...] = (
     "periodic_disturbance",
     "multi_fault_stress",
     "step_load_shock",
+    "ill_conditioned_rga",
+    "split_range_cascade",
+    "async_lab_fouling",
+    "safety_trip_unstable",
 )
 FAMILY_IDS: dict[str, int] = {name: i for i, name in enumerate(FAMILIES)}
 
@@ -139,6 +143,21 @@ MIXTURES: dict[str, dict[str, float]] = {
         "grade_transition": 0.05,
         "periodic_disturbance": 0.04,
         "turndown": 0.03,
+    },
+    "universal_v3": {
+        "standard_v2": 0.24,
+        "grade_transition": 0.10,
+        "step_load_shock": 0.10,
+        "boundary_park": 0.08,
+        "multi_fault_stress": 0.08,
+        "strong_nonlinear": 0.06,
+        "long_delay_rhp": 0.07,
+        "turndown": 0.04,
+        "periodic_disturbance": 0.03,
+        "ill_conditioned_rga": 0.06,
+        "split_range_cascade": 0.05,
+        "async_lab_fouling": 0.05,
+        "safety_trip_unstable": 0.04,
     },
 }
 
@@ -875,7 +894,11 @@ def optimum(
         r, J = parts(x)
         H = J.transpose(1, 2) @ J + ridge
         gq = (J.transpose(1, 2) @ (r - (J @ x[..., None])[..., 0])[..., None])[..., 0]
-        x, found, mu = _box_qp(H, gq, lo, hi, x, E, e, mu)
+        x_new, found, mu = _box_qp(H, gq, lo, hi, x, E, e, mu)
+        if bool(((x_new - x).abs().amax(-1) < 1e-9).all()):
+            x = x_new
+            break
+        x = x_new
 
     r, J = parts(x)
     grad = (J.transpose(1, 2) @ r[..., None])[..., 0] + (E.transpose(1, 2) @ mu[..., None])[..., 0]
@@ -1581,22 +1604,18 @@ def draw_plant(
         phi_lo_est = torch.where(warp > 0, ((0.05 + 0.25) / (uref + 0.25)) ** kap, torch.ones_like(uref)).clamp_min(0.50)
         dd_max_off = (DMAX * phi_lo_est).floor()[:, None, None]
 
-        # Map paired dead time to every row's paired MV, and [0.8, 1.8]*dd_pair elsewhere
+        # Map paired dead time to every row's paired MV, and [0.8, 1.8]*dd_pair elsewhere (capped against DMAX * phi_lo_est)
         pair_row_dd = (link * dd_pair[:, None, :]).sum(-1)  # (m, NCV)
         mean_dd = (dd_pair * mvm).sum(-1, keepdim=True) / mvm.sum(-1, keepdim=True).clamp_min(1.0)
         base_row_dd = torch.where(trk > 0, pair_row_dd, mean_dd.expand(m, NCV))
         is_pair = torch.cat((link > 0, torch.zeros(m, NCV, NDQ, dtype=torch.bool, device=dev)), 2)
         dd_off = (base_row_dd[:, :, None] * U(m, NCV, NU, lo=0.80, hi=1.80)).floor()
-        dead = torch.where(is_pair, base_row_dd[:, :, None], torch.minimum(dd_off, dd_max_off))
-        # Ensure dead + 2.5*tau <= 210 so settling fits inside horizon
+        dead = torch.minimum(torch.where(is_pair, base_row_dd[:, :, None], dd_off), dd_max_off)
+        # Ensure dead + 2.5*tau <= 210 so settling fits inside horizon; preserve oscillatory dynamics on non-RHP channels
         tau_cap = ((210.0 - dead) / 2.5).clamp(2.0, 32.0)
         tau_ld = torch.minimum(tau_p, tau_cap)
-        p1r = -1.0 / tau_ld
-        p1i = torch.zeros_like(tau_ld)
-        p2r = -1.0 / (tau_ld * U(m, NCV, NU, lo=0.15, hi=0.50))
-        p2i = torch.zeros_like(tau_ld)
-        first = torch.ones_like(first)
-        beta = torch.zeros_like(beta)
+        p1r = torch.maximum(p1r, -1.0 / tau_ld.clamp_min(1.0))
+        p2r = torch.maximum(p2r, -1.0 / (tau_ld * U(m, NCV, NU, lo=0.15, hi=0.50)).clamp_min(0.5))
 
         # High-gain silent integrating subset (35%): ensure 1-2 integrating rows with dd in [28, 60] & |G| in [20, 250]
         hi_ig = r.bern(0.35, m)
@@ -1608,7 +1627,7 @@ def draw_plant(
             tint = torch.where(need_ig[:, None] & pick_ig, LU(m, NCV, lo=15.0, hi=50.0), tint)
             wa = torch.where(need_ig[:, None] & pick_ig, torch.zeros_like(wa), wa)
         dead = torch.where((integ > 0)[:, :, None] & is_pair, dead.clamp(28.0, 60.0), dead)
-        dead = dead * prc[:, :, None] * uact[:, None, :]
+        dead = torch.minimum(dead, dd_max_off) * prc[:, :, None] * uact[:, None, :]
 
         # Explicit strong RHP zero inverse response (60% of units; >=50% paired + 40% cross; 25% on integrating rows)
         has_rhp = r.bern(0.60, m)[:, None, None]
@@ -1616,8 +1635,55 @@ def draw_plant(
         rhp_cross = (~is_pair) & r.bern(0.40, m, NCV, NU)
         rhp_int = (integ > 0)[:, :, None] & r.bern(0.25, m)[:, None, None] & is_pair
         rhp_on = ((has_rhp & (rhp_pair | rhp_cross) & (integ == 0)[:, :, None]) | rhp_int) & (prc > 0)[:, :, None] & (uact > 0)[:, None, :] & (~rst[:, :, None])
+        p1r = torch.where(rhp_on, -1.0 / tau_ld, p1r)
+        p1i = torch.where(rhp_on, torch.zeros_like(p1i), p1i)
+        p2r = torch.where(rhp_on, -1.0 / (tau_ld * U(m, NCV, NU, lo=0.15, hi=0.50)), p2r)
+        p2i = torch.where(rhp_on, torch.zeros_like(p2i), p2i)
         beta = torch.where(rhp_on, tau_ld * U(m, NCV, NU, lo=0.70, hi=2.40), beta)
         first = torch.where(rhp_on, torch.zeros_like(first), first)
+
+    # ---- Family 9: ill_conditioned_rga (high-purity distillation directionality, RGA 4..14, cond 14..55)
+    if family == "ill_conditioned_rga" and NMV >= 2:
+        # Pair consecutive active tracked MVs (2k, 2k+1) into strong directional 2x2 blocks [[g, a*g], [b*g, g]]
+        for j0 in range(0, NMV - 1, 2):
+            j1 = j0 + 1
+            pair_on = (mvm[:, j0] > 0) & (mvm[:, j1] > 0) & (trk[:, j0] > 0) & (trk[:, j1] > 0) & (integ[:, j0] == 0) & (integ[:, j1] == 0)
+            if not bool(pair_on.any()):
+                continue
+            rho_sq = U(m, lo=0.75, hi=0.92)  # RGA_ii = 1/(1 - rho_sq) in [4.0, 12.5], cond in [14, 48]
+            ratio_ab = U(m, lo=0.75, hi=1.30)
+            a_c = torch.sqrt(rho_sq * ratio_ab)
+            b_c = rho_sq / a_c.clamp_min(1e-6)
+            s_off = r.sign(m)
+            g0 = K[:, j0, j0].abs().clamp(0.4, 2.0) * torch.where(K[:, j0, j0] >= 0, torch.ones_like(rho_sq), -torch.ones_like(rho_sq))
+            g1 = K[:, j1, j1].abs().clamp(0.4, 2.0) * torch.where(K[:, j1, j1] >= 0, torch.ones_like(rho_sq), -torch.ones_like(rho_sq))
+            K[:, j0, j0] = torch.where(pair_on, g0, K[:, j0, j0])
+            K[:, j1, j1] = torch.where(pair_on, g1, K[:, j1, j1])
+            K[:, j0, j1] = torch.where(pair_on, s_off * a_c * g0, K[:, j0, j1])
+            K[:, j1, j0] = torch.where(pair_on, s_off * b_c * g1, K[:, j1, j0])
+
+    # ---- Family 10: split_range_cascade (inner-loop cascade lag + split-range kink + stiction + heterogeneous slew)
+    if family == "split_range_cascade":
+        has_lag = r.bern(0.75, m, NMV) & (mvm > 0)
+        aa = torch.where(has_lag, torch.exp(-1.0 / LU(m, NMV, lo=1.2, hi=5.5)), aa) * mvm
+        is_hi_gam = r.bern(0.50, m, NMV)
+        gam = torch.where(is_hi_gam, U(m, NMV, lo=1.70, hi=2.70), U(m, NMV, lo=0.35, hi=0.58))
+        c_seat = U(m, NMV, lo=0.45, hi=1.40) * mvm
+        slew = (slew * LU(m, NMV, lo=0.40, hi=2.20)).clamp(0.004, 0.35) * mvm
+
+    # ---- Family 12: safety_trip_unstable (mildly unstable exothermic/positive-feedback modes + tight safety zones)
+    if family == "safety_trip_unstable":
+        cand_u = (trk > 0) & (rstf == 0)
+        need_u = (integ * cand_u.to(F)).sum(-1) == 0
+        if bool(need_u.any()):
+            pick_u = r.one_of(cand_u)
+            integ = torch.where(need_u[:, None] & pick_u, torch.ones_like(integ), integ)
+            tint = torch.where(need_u[:, None] & pick_u, LU(m, NCV, lo=25.0, hi=70.0), tint)
+            wa = torch.where(need_u[:, None] & pick_u, torch.zeros_like(wa), wa)
+            curve_kind = torch.where(need_u[:, None] & pick_u, torch.zeros_like(curve_kind), curve_kind)
+        # Positive feedback pole lam > 0 on integrating tracked rows (open-loop slowly diverging, easily stabilized!)
+        unstab_row = (integ > 0) & cand_u
+        lam = torch.where(unstab_row, U(m, NCV, lo=0.004, hi=0.015), lam)
 
     # ---- Family 5: turndown shaping
     if family == "turndown":
@@ -1763,7 +1829,7 @@ def draw_plant(
     yc = _h(v0, tmp_curve)
 
     # Zone limits
-    gap_z = bandf * LU(m, NCV, lo=3.0, hi=40.0)
+    gap_z = bandf * (LU(m, NCV, lo=2.5, hi=12.0) if family == "safety_trip_unstable" else LU(m, NCV, lo=3.0, hi=40.0))
     side_z = U(m, NCV)
     inf = torch.full((m, NCV), math.inf, dtype=F, device=dev)
     if family == "boundary_park":
@@ -1856,6 +1922,10 @@ def draw_plant(
         fs_raw = U(m, NMV, lo=0.012, hi=0.040) * mvm
         p["fs"] = torch.minimum(fs_raw, p["fcap"] * 1.6)  # still <= 0.8 * STICK_MAX
         p["fd"] = p["fs"] * U(m, NMV, lo=0.25, hi=0.80)
+    elif family == "split_range_cascade":
+        fs_raw = torch.where(r.bern(0.75, m, NMV), U(m, NMV, lo=0.008, hi=0.032), torch.zeros(m, NMV, dtype=F, device=dev)) * mvm
+        p["fs"] = torch.minimum(fs_raw, p["fcap"] * 1.4)
+        p["fd"] = p["fs"] * U(m, NMV, lo=0.35, hi=0.90)
     else:
         fs_raw = torch.where(r.bern(0.40, m, NMV) & ~lin1, U(m, NMV, lo=0.002, hi=0.020), torch.zeros(m, NMV, dtype=F, device=dev)) * mvm
         p["fs"] = torch.minimum(fs_raw, p["fcap"])
@@ -1966,9 +2036,26 @@ def with_cause(p: Mapping[str, torch.Tensor], tgt: torch.Tensor, c: Mapping[str,
 
 def point(p: Mapping[str, torch.Tensor], tgt: torch.Tensor):
     ok1, inf1 = operable_interior(p, tgt)
-    ok2, inf2, rt, zal = check_constrained_or_parked(p, tgt)
-    w = lambda x, y: torch.where(ok1.view(-1, *([1] * (x.dim() - 1))), x, y)  # noqa: E731
-    return ok1 | ok2, {key: w(inf1[key], inf2[key]) for key in inf1}, w(torch.where(p["trk"] > 0, tgt, p["rtgt"]), rt), w(torch.zeros_like(zal), zal)
+    rt1 = torch.where(p["trk"] > 0, tgt, p["rtgt"])
+    zal1 = torch.zeros_like(tgt)
+    if bool(ok1.all()):
+        return ok1, inf1, rt1, zal1
+    # Short-circuit: run expensive constrained box-QP ONLY on episodes failing interior operability (~ok1)!
+    idx = (~ok1).nonzero().flatten()
+    p_sub = {key: v[idx] for key, v in p.items()}
+    ok2_s, inf2_s, rt2_s, zal2_s = check_constrained_or_parked(p_sub, tgt[idx])
+    ok_out = ok1.clone()
+    ok_out[idx] = ok2_s
+    inf_out = {}
+    for key, v1 in inf1.items():
+        v_o = v1.clone()
+        v_o[idx] = inf2_s[key]
+        inf_out[key] = v_o
+    rt_out = rt1.clone()
+    rt_out[idx] = rt2_s
+    zal_out = zal1.clone()
+    zal_out[idx] = zal2_s
+    return ok_out, inf_out, rt_out, zal_out
 
 
 def draw_move(
@@ -2700,7 +2787,15 @@ def draw_field(
     c["cn_a"], c["cn_s"] = a_cn, torch.where(on_cn, U(m, NCV, lo=0.05, hi=0.30) * p["sband"] * torch.sqrt((1.0 - a_cn * a_cn).clamp_min(1e-12)), z(NCV))
     c["as"] = torch.where(real & r.bern(0.30, m, NCV), torch.exp(-1.0 / LU(m, NCV, lo=0.5, hi=4.0)), z(NCV))
     c["quant"] = torch.where(real & r.bern(0.15, m, NCV), U(m, NCV, lo=0.05, hi=0.25) * p["sband"], z(NCV))
-    c["an_T"] = torch.where(real & r.bern(0.15, m, NCV) & (p["rst"] == 0) & (p["stock"] == 0), r.randint(3, 20, m, NCV).to(F), z(NCV))
+    an_p = 0.65 if family == "async_lab_fouling" else 0.15
+    an_lo, an_hi = (6, 22) if family == "async_lab_fouling" else (3, 20)
+    an_base = (p["prc"] > 0) if family == "async_lab_fouling" else real
+    c["an_T"] = torch.where(an_base & r.bern(an_p, m, NCV) & (p["rst"] == 0) & (p["stock"] == 0), r.randint(an_lo, an_hi, m, NCV).to(F), z(NCV))
+    if family == "async_lab_fouling":
+        # Guarantee at least 1 active analyzer row per episode in async_lab_fouling
+        has_an = (c["an_T"] > 0).any(-1)
+        one_an = r.one_of((p["prc"] > 0) & (p["rst"] == 0) & (p["stock"] == 0))
+        c["an_T"] = torch.where((~has_an)[:, None] & one_an, r.randint(6, 22, m, NCV).to(F), c["an_T"])
     c["an_ph"] = r.randint(0, 10**6, m, NCV).to(F)
     c["spike"] = real.to(F) * 1e-3
     c["bad"] = real.to(F) * 5e-4
@@ -2884,6 +2979,8 @@ def draw_episode(
         exc_p = menu.exc
     elif family == "boundary_park":
         exc_p = 0.55
+    elif family == "safety_trip_unstable":
+        exc_p = 0.45
     elif family == "step_load_shock":
         exc_p = 0.0
     elif big_dim and exc_p == EXC_P:
@@ -2974,6 +3071,12 @@ def draw_episode(
             field["an_ph"] = torch.remainder(field["an_ph"] + HORIZON, field["an_T"].clamp_min(1.0))
 
     mix = event_kinds(r, p, menu=menu)
+    if family == "async_lab_fouling":
+        # Emphasize progressive process fouling/gain drift (PROC & BOTH) alongside setpoint/load changes
+        mix = mix.clone()
+        mix[:, PROC] = mix[:, PROC] + 0.30
+        mix[:, BOTH] = mix[:, BOTH] + 0.25
+        mix = mix / mix.sum(1, keepdim=True).clamp_min(1e-9)
     if family == "step_load_shock" and NDQ > ND:
         # Pure unmeasured step-load shocks: 100% LOAD, zero setpoint changes
         mix = torch.nn.functional.one_hot(torch.full((n,), LOAD, dtype=torch.long, device=dev), len(EVENT_P)).to(F)
@@ -3489,7 +3592,7 @@ def _build_single_family(
     T_flat = to(torch.stack([flatten_fields(t, TASK_FIELDS) for t in tasks], 1))
     seg_k_d, kinds_d, ramp_d = seg_k.to(dev), kinds.to(dev), to(ramp)
     tgt_ramp_d = tgt_ramp.to(dev)
-    k_first = seg_k_d[:, 1].clamp(0, HORIZON) if nseg > 1 else torch.zeros(n, dtype=torch.long, device=dev)
+    k_first = seg_k_d[:, s0 + 1].clamp(0, HORIZON) if nseg > s0 + 1 else torch.zeros(n, dtype=torch.long, device=dev)
     line = [lineout(p0, infos[max(e - 1, 0)], infos[e], ramp[:, e].to(F), family=family) for e in range(nseg)]
     settled_k = (seg_k + up(torch.stack(line, 1)).long()).to(dev)
 
@@ -3577,8 +3680,13 @@ def _build_single_family(
         row_perm = None
         mv_perm = None
 
-    # Declarative FaultSpec (multi_fault_stress -> 100%, or global faults_prob)
-    eff_fprob = 1.0 if family == "multi_fault_stress" else float(faults_prob)
+    # Declarative FaultSpec (multi_fault_stress -> 100%, async_lab_fouling -> >=85%, or global faults_prob)
+    if family == "multi_fault_stress":
+        eff_fprob = 1.0
+    elif family == "async_lab_fouling":
+        eff_fprob = max(0.85, float(faults_prob))
+    else:
+        eff_fprob = float(faults_prob)
     fault_spec: Optional[FaultSpec] = None
     if eff_fprob > 0.0:
         fs_raw = draw_faults(r.fork(), p0, k_first.cpu(), prob=eff_fprob)
