@@ -170,7 +170,7 @@ def _auto_dims(plants: Sequence[Plant], dims: Optional[Union[str, Sequence[int]]
             sum(
                 (not o.get("dv"))
                 and (not o.get("track"))
-                and (math.isfinite(o.get("lo", -math.inf)) or math.isfinite(o.get("hi", math.inf)) or ("trip" in o))
+                and (math.isfinite(o.get("lo", -math.inf)) or math.isfinite(o.get("hi", math.inf)) or (o.get("trip") is not None))
                 for o in q.ys
             )
             for q in plants
@@ -182,7 +182,7 @@ def _auto_dims(plants: Sequence[Plant], dims: Optional[Union[str, Sequence[int]]
             sum(
                 (not o.get("dv"))
                 and (not o.get("track"))
-                and (math.isfinite(o.get("lo", -math.inf)) or math.isfinite(o.get("hi", math.inf)) or ("trip" in o))
+                and (math.isfinite(o.get("lo", -math.inf)) or math.isfinite(o.get("hi", math.inf)) or (o.get("trip") is not None))
                 for o in q.ys
             )
             for q in plants
@@ -234,7 +234,7 @@ def _meta(plants: Sequence[Plant], nw: int, ny: int) -> dict[str, torch.Tensor]:
             t["tlo"][i, j], t["thi"][i, j] = o.get("target", o["range"])
             lo_v = float(o.get("lo", -math.inf))
             hi_v = float(o.get("hi", math.inf))
-            if "trip" in o:
+            if o.get("trip") is not None:
                 tr_lo, tr_hi = float(o["trip"][0]), float(o["trip"][1])
                 if not math.isfinite(lo_v) and math.isfinite(tr_lo):
                     lo_v = tr_lo + 2.0 * float(o["band"])
@@ -1586,7 +1586,7 @@ def build_mech(
         offset += k_g
 
     segs0 = {q: torch.cat([o[0][0][q] for o in res]) for q in res[0][0][0]}
-    infos0 = {q: torch.cat([o[2][0][q] for o in res]) for q in res[0][0][0]}
+    infos0 = {q: torch.cat([o[2][0][q] for o in res]) for q in res[0][2][0]}
     field, _ = PR.draw_field(rf, segs0, infos0, family=("periodic_disturbance" if periodic_disturbance else "standard_v2"))
 
     return _assemble_mech_batch(
