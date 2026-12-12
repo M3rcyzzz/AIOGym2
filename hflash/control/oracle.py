@@ -13,6 +13,7 @@ Provides:
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 from pathlib import Path
 from typing import Any, Literal, Optional, Sequence
@@ -1122,36 +1123,51 @@ class OracleNMPC:
 
 
 def compute_batch_sha256(batches: Sequence[ProcessBatch]) -> str:
-    """Deterministic full-content SHA-256 fingerprint covering schedules, constants, faults, perms, and mech groups."""
-    h = hashlib.sha256()
-    for b in batches:
-        for t in (b.P, b.T, b.seg_k, b.kinds, b.ramp):
-            h.update(t.detach().cpu().numpy().tobytes())
-        for ck in sorted(b.c.keys()):
-            v = b.c[ck]
-            h.update(ck.encode("utf-8"))
-            if isinstance(v, torch.Tensor):
-                h.update(v.detach().cpu().numpy().tobytes())
-        for sk in sorted(b.start.keys()):
-            v = b.start[sk]
-            h.update(sk.encode("utf-8"))
-            if isinstance(v, torch.Tensor):
-                h.update(v.detach().cpu().numpy().tobytes())
-        if isinstance(b.seed, torch.Tensor):
-            h.update(b.seed.detach().cpu().numpy().tobytes())
+    """Digest the scored inputs, independent of storage format and tensor device.
+
+    The paired and unpaired conditions deliberately share the same plant and
+    disturbance references. The caller checks the requested observation mode.
+    """
+    h = hashlib.sha256(b"hflash-batch-v2")
+
+    def add(name: str, value: Any) -> None:
+        if isinstance(value, torch.Tensor):
+            a = value.detach().cpu().numpy()
+            header = (name, "tensor", str(a.dtype), a.shape)
+            data = a.tobytes()
         else:
-            h.update(str(int(b.seed)).encode("utf-8"))
-        for opt_t in (b.row_perm, b.mv_perm):
-            if opt_t is not None:
-                h.update(opt_t.detach().cpu().numpy().tobytes())
+            header = (name, "value", value)
+            data = b""
+        encoded = json.dumps(header, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+        h.update(len(encoded).to_bytes(8, "big"))
+        h.update(encoded)
+        h.update(len(data).to_bytes(8, "big"))
+        h.update(data)
+
+    for i, b in enumerate(batches):
+        add("window", i)
+        for name in ("n", "dims", "lay", "tlay", "s0", "dmax", "blind", "row_names", "mv_names",
+                     "P", "T", "seg_k", "kinds", "ramp", "hold_k", "k_first", "settled_k", "tgt_ramp",
+                     "seed", "row_perm", "mv_perm", "family_id"):
+            add(name, getattr(b, name))
+        for group, fields in (("c", b.c), ("start", b.start)):
+            for name in sorted(fields):
+                add(f"{group}.{name}", fields[name])
+        phys = b.meta.get("phys_map") or {}
+        for name in ("cv_offset", "cv_scale", "mv_offset", "mv_scale"):
+            add(f"physical.{name}", phys.get(name))
         if b.faults is not None and b.faults.n_slots > 0:
-            for fk in ("active", "kind", "row_mask", "mv_mask", "k0", "dur", "param", "flagged"):
-                h.update(getattr(b.faults, fk).detach().cpu().numpy().tobytes())
-        for g in b.mech_groups:
-            for pl in g.m.plants:
-                h.update(str(pl.name).encode("utf-8"))
-            for gt in (g.m.pid, g.m.pace, g.P, g.x0):
-                h.update(gt.detach().cpu().numpy().tobytes())
+            for name in ("active", "kind", "row_mask", "mv_mask", "k0", "dur", "param", "flagged"):
+                add(f"fault.{name}", getattr(b.faults, name))
+        for j, g in enumerate(b.mech_groups):
+            from hflash.plants.mech_builder import plant_fingerprint
+
+            add("mech_group", j)
+            add("plants", [plant_fingerprint(pl) for pl in g.m.plants])
+            for name in ("pid", "pace", "more", "guard_mode"):
+                add(name, getattr(g.m, name))
+            for name in ("idx", "ar", "din", "chan", "wbase", "wscale", "rlo", "rspan", "orow", "P", "x0"):
+                add(name, getattr(g, name))
     return h.hexdigest()
 
 
@@ -1332,6 +1348,7 @@ def compute_frozen_oracle_anchor(
         "frozen": True,
         "suite": suite_name,
         "batch_sha256": batch_sha256,
+        "batch_digest": "hflash-batch-v2",
         "n_units": int(batches[0].n),
         "n_windows": len(batches),
         "steps": n_steps,

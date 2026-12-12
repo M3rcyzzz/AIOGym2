@@ -47,6 +47,8 @@ print(u_next)
 
 M.2/M.3 训练可用 `--select-by dev --dev-val-every 40 --eval-every 0` 在开发集上选取 `best.pt`，同时关闭基准评测。默认配置使用基准分选模型，参与选模的成绩不能当作独立测试结果。题包说明见[评测指南](docs/aiogym-bench.zh-CN.md)。代码中的历史文档引用可用 `git show 5e4ec9eb:docs/sim.md` 这类命令查看。
 
+训练只在选定赛道全部通过输入校验后更新基准最佳分。旧参考表缺少当前摘要时，请保留旧目录，在新目录运行 `python scripts/build_h5_v2_refs.py --out PATH`，训练时指定 `--refs-dir PATH/refs`。续训仍可加载旧权重，评测条件不一致时会重新记录最佳分。
+
 ## 结构
 
 `aio/` 包含控制策略网络与强化学习训练入口，`hflash/` 包含批量过程仿真与 `AIOGym Bench`，`release/` 用于导出独立推理包。

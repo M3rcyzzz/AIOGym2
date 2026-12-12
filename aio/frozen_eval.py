@@ -77,7 +77,7 @@ def load_eval_track(
             batches = build_suite_batches(suite, n_units=n_units, n_windows=1, device="cpu")
         if len(batches) != 1 or batches[0].n != n_units:
             raise ValueError(f"expected one window with {n_units} units")
-        identity = audit_ref_identity(refs, batches, suite, steps=steps)
+        identity = audit_ref_identity(refs, batches, suite, steps=steps, unpaired=name == "unpaired-12x5")
         if not identity.passed:
             raise ValueError(identity.detail)
         # Diagnostic H5 tracks can have small gaps (handled by tau_floor), but a
@@ -88,6 +88,8 @@ def load_eval_track(
         if any(x is not False for field in ("hold_failed", "hold_tripped") for x in refs[field]):
             raise ValueError("invalid or unsafe Hold baseline")
         scale = FrozenScale.from_refs_dict(refs)
+        if not (scale.hold_losses > scale.oracle_losses).any():
+            raise ValueError("no unit has a positive reference gap for checkpoint selection")
     except (OSError, BadZipFile, EOFError, ValueError, KeyError, TypeError, OverflowError) as exc:
         print(f"[eval] Skipping {name} ({ref_file}): {exc}. Check the frozen pack and refs.", flush=True)
         return None

@@ -47,6 +47,8 @@ Install [PyTorch](https://pytorch.org/get-started/locally/) for your device, the
 
 For M.2/M.3, `--select-by dev --dev-val-every 40 --eval-every 0` selects `best.pt` using development data and disables benchmark runs. The default selector uses benchmark scores. Do not report a selection score as an independent test. The [benchmark guide](docs/aiogym-bench.md) explains reference packs. Historical documentation pointers such as `5e4ec9eb:docs/sim.md` can be read with `git show 5e4ec9eb:docs/sim.md`.
 
+Benchmark selection requires all configured tracks to pass input validation. Keep historical references in place and run `python scripts/build_h5_v2_refs.py --out PATH` in a fresh directory for the new digest. Train with `--refs-dir PATH/refs`. Older checkpoints can still supply weights. Their best scores carry over only when evaluation settings and inputs match.
+
 ## Layout
 
 `aio/` implements the control policy and reinforcement learning training loop, `hflash/` provides the batched process simulator and `AIOGym Bench`, and `release/` exports standalone weights.

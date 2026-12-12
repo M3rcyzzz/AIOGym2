@@ -1117,6 +1117,8 @@ class _PrivCriticBranch(nn.Module):
 
     def __init__(self, d_pol: int = 256, d_q: int = 192, n_heads: int = 6, n_layers: int = 3) -> None:
         super().__init__()
+        if d_q <= 0 or n_heads <= 0 or d_q % n_heads:
+            raise ValueError(f"Critic width d_q={d_q} must be positive and divisible by n_heads={n_heads}")
         self.d_q = d_q
         self.h = n_heads
         self.dh = d_q // n_heads

@@ -114,7 +114,7 @@ def _cmd_eval(args: argparse.Namespace) -> int:
             raise SystemExit(f"Refs SHA-256 mismatch for {spec.name!r}")
         # The unpaired ablation uses the same disturbances and anchors as its parent.
         ref_suite = spec.ablation_of if spec.ablation_of and refs.get("suite") == spec.ablation_of else spec.name
-        identity = audit_ref_identity(refs, batches, ref_suite, steps=steps)
+        identity = audit_ref_identity(refs, batches, ref_suite, steps=steps, unpaired=spec.unpaired)
         if not identity.passed:
             meta["reference_warning"] = identity.detail
         official = (
@@ -184,7 +184,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
             if header.get("suite") and header["suite"] not in (suite, parent):
                 gates.append(GateResult("pack_suite", False, f"Pack belongs to {header['suite']!r}"))
             ref_suite = parent if parent and refs.get("suite") == parent else suite
-            gates.append(audit_ref_identity(refs, batches, ref_suite))
+            gates.append(audit_ref_identity(refs, batches, ref_suite, unpaired=suite == "unpaired-12x5"))
         gates.append(_anchor_gate(refs))
     ok = all(g.passed for g in gates)
     if args.json:
