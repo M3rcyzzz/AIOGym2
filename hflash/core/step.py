@@ -6,7 +6,7 @@ from typing import Literal
 import torch
 
 from hflash.core.linear_kernel import compute_phi, compute_y_true, step_linear
-from hflash.core.rng import step_noise_stateless
+from hflash.core.rng import _SALT_UNI, rand_stateless, step_noise_stateless
 from hflash.core.types import ProcessBatch, SimState, StepOut
 from hflash.protocol.obs import Obs, build_obs, unpermute_action
 
@@ -25,19 +25,22 @@ def reset(batch: ProcessBatch, *, calm: bool = False) -> SimState:
     ig = c["integ"] > 0
     rest = torch.where(ig, -c["lam"] * (s["v"] - c["vc"]), fast)
     d0 = P["dlev"] if ndq > 0 else torch.zeros(n, 0, dtype=f, device=dev)
-    yt = compute_y_true(s["v"], P, d0, c)
+    yt = compute_y_true(s["v"], P, d0, c, nd=nd, use_non_monotone=batch._has_non_monotone)
 
     if calm:
         y = yt.clone()
     else:
-        z, _ = step_noise_stateless(batch.seed, -1, n, batch.nnorm, batch.nuni, device=dev, dtype=f)
+        z, _ = step_noise_stateless(
+            batch.seed, -1, n, batch.nnorm, batch.nuni, device=dev, dtype=f, row_key=batch._rng_row_key
+        )
         y = yt + c["nw"] * z[:, ndq : ndq + ncv]
 
     tgt = t0["tgt"]
     zc = torch.zeros(n, ncv, dtype=f, device=dev)
-    phi0 = compute_phi(s["un"], d0, c)
+    phi0 = compute_phi(s["un"], d0, c, nd=nd)
     dead0 = (P["dead"] / phi0[:, None, None]).round().clamp(0, dmax).long()
     mx0 = s["mx"] if "mx" in s else torch.zeros(n, 1, dtype=f, device=dev)
+    alo0, ahi0 = batch.allowance_from_task(s0, t0, 0)
 
     return SimState(
         u=s["u"].clone(),
@@ -60,7 +63,7 @@ def reset(batch: ProcessBatch, *, calm: bool = False) -> SimState:
         cn=zc.clone(),
         held=yt.clone(),
         pend=yt.clone(),
-        age=c["an_T"].clone(),
+        age=zc.clone(),
         bad=zc.clone(),
         dropped=torch.zeros(n, ncv, dtype=torch.bool, device=dev),
         last=y.clone(),
@@ -71,8 +74,8 @@ def reset(batch: ProcessBatch, *, calm: bool = False) -> SimState:
         last_target=tgt.clone(),
         thist=tgt[:, None, :].expand(n, dmax + 1, ncv).contiguous(),
         rhist=t0["rtgt"][:, None, :].expand(n, dmax + 1, ncv).contiguous(),
-        alo=torch.zeros(n, dmax + 1, ncv, dtype=f, device=dev),
-        ahi=torch.zeros(n, dmax + 1, ncv, dtype=f, device=dev),
+        alo=alo0[:, None, :].expand(n, dmax + 1, ncv).contiguous(),
+        ahi=ahi0[:, None, :].expand(n, dmax + 1, ncv).contiguous(),
         lo=t0["lo"][:, None, :].expand(n, dmax + 1, ncv).contiguous(),
         hi=t0["hi"][:, None, :].expand(n, dmax + 1, ncv).contiguous(),
         fail=torch.zeros(n, dtype=torch.bool, device=dev),
@@ -213,7 +216,7 @@ def step(
     state: SimState,
     action: torch.Tensor,
     k: int,
-    guard_mode: Literal["adaptive", "static_guarded", "fixed"] = "adaptive",
+    guard_mode: Literal["adaptive", "adaptive_fast", "static_guarded", "fixed"] = "adaptive",
     calm: bool = False,
     *,
     unpermute: bool = True,
@@ -226,21 +229,45 @@ def step(
         action: (B, nmv) move commands in [-1, 1] of slew limit (in public permuted order if
                 `batch.mv_perm` is set and `unpermute=True`).
         k: current decision index.
-        guard_mode: mechanistic ROS2 accuracy guard mode ('adaptive' | 'static_guarded' | 'fixed').
+        guard_mode: mechanistic ROS2 accuracy guard mode ('adaptive' | 'adaptive_fast' | 'static_guarded' | 'fixed').
         calm: if True, zeroes stochastic step noise (deterministic scheduled events & FaultSpec remain active).
         unpermute: if True (default) and `batch.mv_perm` is set, maps `action` back to canonical plant order.
     """
-    a_in = unpermute_action(action, batch.mv_perm) if (unpermute and batch.mv_perm is not None) else action
+    if unpermute and batch.mv_perm is not None:
+        inv = batch._mv_perm_inv
+        if inv is not None and isinstance(action, torch.Tensor) and action.device == inv.device:
+            a_in = action.index_select(-1, inv) if inv.ndim == 1 else torch.gather(action, -1, inv)
+        else:
+            a_in = unpermute_action(action, batch.mv_perm)
+    else:
+        a_in = action
     if calm:
         z = torch.zeros(batch.n, batch.nnorm, dtype=batch.dtype, device=batch.device)
         # Uniform = 1.0 disables stochastic spikes & random bad-quality triggers;
         # keep stateless u5 active when declarative FaultSpec is attached so dropout faults still fire.
         u = torch.ones(batch.n, batch.nuni, dtype=batch.dtype, device=batch.device)
-        if batch.faults is not None:
-            _, u_st = step_noise_stateless(batch.seed, k, batch.n, 1, batch.nuni, device=batch.device, dtype=batch.dtype)
+        if batch.faults is not None and batch.faults.n_slots > 0:
+            u_st = rand_stateless(
+                batch.seed,
+                k,
+                (batch.n, batch.nuni),
+                device=batch.device,
+                dtype=batch.dtype,
+                salt=_SALT_UNI,
+                row_key=batch._rng_row_key,
+            )
             u[:, 4 * batch.ncv : 5 * batch.ncv] = u_st[:, 4 * batch.ncv : 5 * batch.ncv]
     else:
-        z, u = step_noise_stateless(batch.seed, k, batch.n, batch.nnorm, batch.nuni, device=batch.device, dtype=batch.dtype)
+        z, u = step_noise_stateless(
+            batch.seed,
+            k,
+            batch.n,
+            batch.nnorm,
+            batch.nuni,
+            device=batch.device,
+            dtype=batch.dtype,
+            row_key=batch._rng_row_key,
+        )
     return step_linear(batch, state, a_in, k, z_norm=z, u_uni=u, guard_mode=guard_mode)
 
 
@@ -250,7 +277,7 @@ def step_pure(
     state: SimState,
     action: torch.Tensor,
     k: int,
-    guard_mode: Literal["adaptive", "static_guarded", "fixed"] = "adaptive",
+    guard_mode: Literal["adaptive", "adaptive_fast", "static_guarded", "fixed"] = "adaptive",
     calm: bool = False,
     *,
     unpermute: bool = True,

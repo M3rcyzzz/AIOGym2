@@ -1142,3 +1142,96 @@ def test_plant_fingerprint_order_independent():
     p_after_lin = build_bsm1()
     p_after_lin.table("lin")
     assert plant_fingerprint(p_fresh) == plant_fingerprint(p_after_lin)
+
+
+def test_core_engine_bugfixes_and_fast_modes(monkeypatch):
+    """Regression suite for PR 1 core & engine fixes (nd!=nq, fault compounding/freeze, phys_map slice, DAE safety, fast modes)."""
+    from hflash.envs import VecEnv
+    from hflash.plants.mech_builder import build_mech
+
+    # 1. nd != nq (nd=2, nq=0 and nd=1, nq=3) must not crash or disable DV rows
+    b_asym = make_test_batch(n=2, ncv=4, nmv=2, nd=2, nq=0, dead_val=0.0, slew_val=0.1, u0_val=0.5)
+    st_a = reset(b_asym, calm=True)
+    st_a1, out_a1 = step(b_asym, st_a, torch.zeros(2, 2), k=0, calm=True)
+    assert torch.isfinite(out_a1.loss).all() and torch.isfinite(st_a1.yt).all()
+
+    # 2. Concurrent FAULT_DRIFT + FAULT_DROPOUT must NOT compound drift quadratically; FAULT_BAD dur=1 must fire!
+    base = make_test_batch(n=1, ncv=4, nmv=2, nd=1, nq=1, dead_val=0.0, slew_val=0.1, u0_val=0.5)
+    f_combo = FaultSpec.combine(
+        [
+            FaultSpec.from_single(batch_size=1, ncv=4, nmv=2, kind="drift", k0=0, dur=4, row_idx=0, param=0.4),
+            FaultSpec.from_single(batch_size=1, ncv=4, nmv=2, kind="dropout", k0=0, dur=4, row_idx=0, param=1.0, flagged=True),
+        ]
+    )
+    b_combo = base.with_faults(f_combo)
+    st_c = reset(b_combo, calm=True)
+    y0_val = float(st_c.y[0, 0].item())
+    for kk in range(4):
+        st_c, _ = step(b_combo, st_c, torch.zeros(1, 2), k=kk, calm=True)
+    # At k=3 (4th step), drift = 0.4 linearly (NOT 0.1 + 0.2 + 0.3 + 0.4 = 1.0!)
+    assert abs(float(st_c.y[0, 0].item()) - (y0_val + 0.4)) < 1e-4
+
+    # FAULT_BAD with dur=1 must fire for exactly 1 tick and heal on next tick
+    f_b1 = FaultSpec.from_single(batch_size=1, ncv=4, nmv=2, kind="bad", k0=1, dur=1, row_idx=0)
+    b_b1 = base.with_faults(f_b1)
+    st_b = reset(b_b1, calm=True)
+    st_b, _ = step(b_b1, st_b, torch.zeros(1, 2), k=0, calm=True)
+    assert observe(b_b1, st_b, k=1)["cv_known"][0, 0] == 1.0
+    st_b, _ = step(b_b1, st_b, torch.zeros(1, 2), k=1, calm=True)
+    assert observe(b_b1, st_b, k=2)["cv_known"][0, 0] == 0.0
+    st_b, _ = step(b_b1, st_b, torch.zeros(1, 2), k=2, calm=True)
+    assert observe(b_b1, st_b, k=3)["cv_known"][0, 0] == 1.0
+
+    # FaultSpec.freeze_at preserves active FAULT_DRIFT causal bias (not reset to 0!)
+    f_drf = FaultSpec.from_single(batch_size=1, ncv=4, nmv=2, kind="drift", k0=0, dur=4, row_idx=0, param=0.4)
+    b_drf_fz = base.with_faults(f_drf).freeze_at(1)  # causal frac at k=1 is (1+1)/4 = 0.5 -> bias +0.2
+    st_f0, st_fz = reset(base, calm=True), reset(b_drf_fz, calm=True)
+    st_f0, _ = step(base, st_f0, torch.zeros(1, 2), k=5, calm=True)
+    st_fz, _ = step(b_drf_fz, st_fz, torch.zeros(1, 2), k=5, calm=True)
+    assert abs(float((st_fz.y[0, 0] - st_f0.y[0, 0]).item()) - 0.2) < 1e-4
+
+    # 3. select_units slices meta['phys_map'] cleanly so physical observe() works on subsets
+    b_m = build_mech(4, seed=9991, plants=("qtank", "ph"), dims=(12, 5, 2, 2), device="cpu")
+    b_ms = b_m.select_units([1, 3])
+    st_ms = reset(b_ms, calm=True)
+    obs_phys = observe(b_ms, st_ms, k=0, units="physical")
+    assert obs_phys["cv_value"].shape == (2, 12) and torch.isfinite(obs_phys["cv_value"]).all()
+
+    # 4. Mech guard_mode='fixed' zero-sync fast path & 'adaptive_fast' parity & discrete O(log S)
+    P_bsm = CORE_PLANTS["bsm1"]()
+    M_bsm = Mech([P_bsm], n=1, dtype=torch.float64)
+    x0, w0, p0 = P_bsm.nominal()
+    _, _, A, B, _, _ = M_bsm.linearise(x0, w0, p0)
+    Phi_fast, Gam_fast = M_bsm.discrete(A, B)
+    assert torch.isfinite(Phi_fast).all() and torch.isfinite(Gam_fast).all()
+    # Compare against naive 1-substep composition S=48
+    Ph1, Gh1 = M_bsm.discrete(A, B, substeps=1)
+    h_s = (M_bsm.h / M_bsm.substeps)[:, None, None]
+    eye = torch.eye(M_bsm.nx, dtype=torch.float64)[None]
+    W_ref = torch.linalg.inv(torch.diag_embed(M_bsm.mass) - (1.0 + 1.0 / math.sqrt(2.0)) * h_s * A)
+    Pr, Qr = W_ref @ (h_s * A), W_ref @ (h_s * B)
+    Tr = 2.0 * eye + 0.5 * Pr - W_ref @ torch.diag_embed(M_bsm.mass)
+    Ph_s, Gh_s = eye + Tr @ Pr, Tr @ Qr
+    Phi_ref, Gam_ref = Ph_s, Gh_s
+    for _ in range(M_bsm.substeps - 1):
+        Phi_ref, Gam_ref = Ph_s @ Phi_ref, Ph_s @ Gam_ref + Gh_s
+    assert torch.allclose(Phi_fast, Phi_ref, atol=1e-10, rtol=1e-10)
+    assert torch.allclose(Gam_fast, Gam_ref, atol=1e-10, rtol=1e-10)
+
+    # DAE singular-Jacobian safety on ph: must not raise LinAlgError
+    P_ph = CORE_PLANTS["ph"]()
+    M_ph = Mech([P_ph], n=2, dtype=torch.float64, guard_mode="fixed")
+    xp, wp, pp = P_ph.nominal()
+    xp2 = xp.expand(2, -1).clone()
+    xp2[0] = float("nan")
+    x_safe = M_ph.advance(xp2, wp.expand(2, -1), pp.expand(2, -1), guard_mode="fixed")
+    assert torch.isfinite(x_safe[1]).all()
+
+    # 5. VecEnv info masks match permuted obs masks
+    env = VecEnv("standard_v2", num_envs=4, seed=77, permute_slots=True, tensors=True)
+    obs_v, info_v = env.reset()
+    assert torch.equal(info_v["mv_mask"], obs_v["mv_mask"] > 0)
+    assert torch.equal(info_v["cv_mask"], obs_v["cv_mask"] > 0)
+    obs_v1, _, _, _, info_v1 = env.step(torch.zeros(4, env.nmv))
+    assert torch.equal(info_v1["mv_mask"], obs_v1["mv_mask"] > 0)
+    assert torch.equal(info_v1["cv_mask"], obs_v1["cv_mask"] > 0)

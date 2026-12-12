@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import math
-from typing import Sequence, Union
+from typing import Optional, Sequence, Union
 
 import torch
 
@@ -47,12 +47,27 @@ def _mix(x: torch.Tensor) -> torch.Tensor:
     return x ^ _shr(x, 31)
 
 
+def compute_row_key(seed: Union[int, torch.Tensor], b: int, device: Union[str, torch.device]) -> torch.Tensor:
+    """Precompute per-episode SplitMix64 row keys `(b,)` int64 on `device` (cached on `ProcessBatch`)."""
+    dev = torch.device(device)
+    if isinstance(seed, torch.Tensor):
+        s_vec = seed.to(dev, torch.int64).reshape(-1)
+        if s_vec.numel() == 1 and b > 1:
+            rows = torch.arange(b, dtype=torch.int64, device=dev)
+            return _mix(s_vec.expand(b) + _mix(rows))
+        return _mix(s_vec)
+    s_scalar = _s64(int(seed))
+    rows = torch.arange(b, dtype=torch.int64, device=dev)
+    return _mix(torch.full((b,), s_scalar, dtype=torch.int64, device=dev) + _mix(rows))
+
+
 def _hash_coords(
     seed: Union[int, torch.Tensor],
     step_k: Union[int, torch.Tensor],
     shape: Sequence[int],
     device: Union[str, torch.device],
     salt: int = 0,
+    row_key: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Generate SplitMix64 int64 hashes of `shape` on `device`.
 
@@ -69,24 +84,17 @@ def _hash_coords(
 
     b = shape[0]
     tail = math.prod(shape[1:]) if len(shape) > 1 else 1
-    if isinstance(seed, torch.Tensor):
-        s_vec = seed.to(dev, torch.int64).reshape(-1)
-        if s_vec.numel() == 1:
-            s_vec = s_vec.expand(b)
-        row_key = _mix(s_vec)
-    else:
-        s_scalar = _s64(int(seed))
-        rows = torch.arange(b, dtype=torch.int64, device=dev)
-        row_key = _mix(torch.full((b,), s_scalar, dtype=torch.int64, device=dev) + _mix(rows))
+    rk = compute_row_key(seed, b, dev) if row_key is None else row_key
 
     if isinstance(step_k, torch.Tensor):
         k_vec = step_k.to(dev, torch.int64).reshape(-1)
         if k_vec.numel() == 1:
             k_vec = k_vec.expand(b)
+        k_mix = _mix(k_vec + _SALT_STEP)
     else:
-        k_vec = torch.full((b,), _s64(int(step_k)), dtype=torch.int64, device=dev)
+        k_mix = _mix(torch.tensor(_s64(int(step_k)) + _SALT_STEP, dtype=torch.int64, device=dev))
 
-    base = _mix(row_key + _mix(k_vec + _SALT_STEP) + _s64(salt))
+    base = _mix(rk + k_mix + _s64(salt))
     j = torch.arange(tail, dtype=torch.int64, device=dev)
     z = _mix(base[:, None] + _mix(j[None, :]))
     return z.view(*shape)
@@ -103,8 +111,12 @@ def _bits_to_uniform(z: torch.Tensor, dtype: torch.dtype, open_interval: bool = 
     u_int = _shr(z, 40).to(torch.float32)
     if open_interval:
         out = (u_int + 0.5) * (1.0 / (1 << 24))
-    else:
-        out = u_int * (1.0 / (1 << 24))
+        if dtype != torch.float32:
+            eps = float(torch.finfo(dtype).tiny) * 16.0
+            out = out.to(dtype).clamp(min=max(eps, 1e-4 if dtype == torch.float16 else eps), max=1.0 - float(torch.finfo(dtype).eps))
+            return out
+        return out
+    out = u_int * (1.0 / (1 << 24))
     return out.to(dtype)
 
 
@@ -115,9 +127,10 @@ def rand_stateless(
     device: Union[str, torch.device] = "cpu",
     dtype: torch.dtype = torch.float32,
     salt: int = 0,
+    row_key: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Stateless uniform draws in [0, 1), pure tensor ops on `device` (zero H2D sync)."""
-    z = _hash_coords(seed, step_k, shape, device=device, salt=salt)
+    z = _hash_coords(seed, step_k, shape, device=device, salt=salt, row_key=row_key)
     return _bits_to_uniform(z, dtype=dtype, open_interval=False)
 
 
@@ -128,10 +141,11 @@ def randn_stateless(
     device: Union[str, torch.device] = "cpu",
     dtype: torch.dtype = torch.float32,
     salt: int = 0,
+    row_key: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Stateless standard normal draws via Box-Muller on two SplitMix64 streams (zero H2D sync)."""
-    z0 = _hash_coords(seed, step_k, shape, device=device, salt=_s64(salt) ^ _SALT_NORM0)
-    z1 = _hash_coords(seed, step_k, shape, device=device, salt=_s64(salt) ^ _SALT_NORM1)
+    z0 = _hash_coords(seed, step_k, shape, device=device, salt=_s64(salt) ^ _SALT_NORM0, row_key=row_key)
+    z1 = _hash_coords(seed, step_k, shape, device=device, salt=_s64(salt) ^ _SALT_NORM1, row_key=row_key)
     u0 = _bits_to_uniform(z0, dtype=dtype, open_interval=True)
     u1 = _bits_to_uniform(z1, dtype=dtype, open_interval=False)
     return torch.sqrt(-2.0 * torch.log(u0)) * torch.cos((2.0 * math.pi) * u1)
@@ -145,10 +159,38 @@ def step_noise_stateless(
     n_uni: int,
     device: Union[str, torch.device] = "cpu",
     dtype: torch.dtype = torch.float32,
+    *,
+    row_key: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Generate `(z_norm, u_uni)` for one simulation step `(B, n_norm)` and `(B, n_uni)` statelessly."""
-    z = randn_stateless(seed, step_k, (batch_size, n_norm), device=device, dtype=dtype, salt=101)
-    u = rand_stateless(seed, step_k, (batch_size, n_uni), device=device, dtype=dtype, salt=_SALT_UNI)
+    """Generate `(z_norm, u_uni)` for one simulation step `(B, n_norm)` and `(B, n_uni)` statelessly.
+
+    Bit-exact with calling `randn_stateless(..., salt=101)` and `rand_stateless(..., salt=_SALT_UNI)`
+    separately, while sharing `row_key`, `k_mix`, and `j_mix` across all 3 hash streams.
+    """
+    dev = torch.device(device)
+    rk = compute_row_key(seed, batch_size, dev) if row_key is None else row_key
+    if isinstance(step_k, torch.Tensor):
+        k_vec = step_k.to(dev, torch.int64).reshape(-1)
+        if k_vec.numel() == 1:
+            k_vec = k_vec.expand(batch_size)
+        k_mix = _mix(k_vec + _SALT_STEP)
+    else:
+        k_mix = _mix(torch.tensor(_s64(int(step_k)) + _SALT_STEP, dtype=torch.int64, device=dev))
+    rk_k = rk + k_mix
+
+    j_max = max(int(n_norm), int(n_uni), 1)
+    j_mix = _mix(torch.arange(j_max, dtype=torch.int64, device=dev))[None, :]
+    jn = j_mix[:, :n_norm]
+    ju = j_mix[:, :n_uni]
+
+    b0 = _mix(rk_k + (_s64(101) ^ _SALT_NORM0))
+    b1 = _mix(rk_k + (_s64(101) ^ _SALT_NORM1))
+    bu = _mix(rk_k + _SALT_UNI)
+
+    u0 = _bits_to_uniform(_mix(b0[:, None] + jn), dtype=dtype, open_interval=True)
+    u1 = _bits_to_uniform(_mix(b1[:, None] + jn), dtype=dtype, open_interval=False)
+    z = torch.sqrt(-2.0 * torch.log(u0)) * torch.cos((2.0 * math.pi) * u1)
+    u = _bits_to_uniform(_mix(bu[:, None] + ju), dtype=dtype, open_interval=False)
     return z, u
 
 
@@ -164,6 +206,7 @@ class Rng:
         self.ctr: torch.Tensor | None = None
         self.live: torch.Tensor | None = None
         self.forks = 0
+        self._has_dup_rows = False
 
     def bind(self, n: int) -> "Rng":
         if self.rows is None:
@@ -177,6 +220,7 @@ class Rng:
         assert self.rows is not None and self.lane is not None and self.ctr is not None
         v = Rng.__new__(Rng)
         v.dev, v.dtype, v.seed, v.ctr, v.forks, v.live = self.dev, self.dtype, self.seed, self.ctr, 0, None
+        v._has_dup_rows = self._has_dup_rows or (repeat > 1)
         idx_d = idx.to(self.dev, torch.int64)
         v.rows = self.rows[idx_d].repeat_interleave(repeat)
         lane = self.lane[idx_d].repeat_interleave(repeat)
@@ -210,7 +254,10 @@ class Rng:
         j = self.ctr[self.rows][:, None] + torch.arange(k, dtype=torch.int64, device=self.dev)[None]
         z = _mix(key[:, None] + _mix(j))
         step_inc = torch.full_like(self.rows, k) if self.live is None else k * self.live.long()
-        self.ctr[self.rows] = self.ctr[self.rows] + step_inc
+        if self._has_dup_rows:
+            self.ctr.scatter_reduce_(0, self.rows, self.ctr[self.rows] + step_inc, reduce="amax", include_self=True)
+        else:
+            self.ctr[self.rows] = self.ctr[self.rows] + step_inc
         return _bits_to_uniform(z, dtype=self.dtype, open_interval=False).view(*shape)
 
     def u(self, *shape: int, lo: float = 0.0, hi: float = 1.0) -> torch.Tensor:

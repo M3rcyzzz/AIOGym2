@@ -200,18 +200,22 @@ class FaultSpec:
         """Freeze declarative faults causally at decision `k`.
 
         Drops all future (`k0 > k`) and expired (`k >= k0 + dur`) faults, and locks currently active
-        fault slots indefinitely (`k0 = 0, dur = BIG`) so counterfactual lookahead never peeks at
-        future fault start or end times.
+        fault slots indefinitely (`dur = BIG`) so counterfactual lookahead never peeks at future fault
+        start or end times. Active `FAULT_DRIFT` slots freeze at their exact causal bias at step `k`.
         """
         on = self.active & (k >= self.k0) & (k < self.k0 + self.dur)
+        is_drift = on & (self.kind == FAULT_DRIFT)
+        frac_k = ((k + 1 - self.k0).to(self.param.dtype) / self.dur.clamp_min(1).to(self.param.dtype)).clamp(0.0, 1.0)
+        param_f = torch.where(is_drift, self.param * frac_k, self.param).clone()
+        k0_f = torch.where(is_drift, torch.full_like(self.k0, -1), torch.zeros_like(self.k0))
         return FaultSpec(
             active=on,
             kind=self.kind.clone(),
             row_mask=self.row_mask.clone(),
             mv_mask=self.mv_mask.clone(),
-            k0=torch.zeros_like(self.k0),
+            k0=k0_f,
             dur=torch.full_like(self.dur, BIG),
-            param=self.param.clone(),
+            param=param_f,
             flagged=self.flagged.clone(),
         )
 
@@ -439,12 +443,48 @@ class ProcessBatch:
         self.mv_names = tuple(mv_names) if mv_names is not None else tuple(f"mv_{j}" for j in range(self.nmv))
         self.family_id = family_id.to(self.device, torch.long) if family_id is not None else None
         self.meta: dict[str, Any] = dict(meta) if meta is not None else {}
+        # Precomputed lightweight runtime caches (zero host sync on subsequent steps)
+        from hflash.core.rng import compute_row_key
+
+        self._rng_row_key: torch.Tensor = compute_row_key(self.seed, self.n, self.device)
+        if self.mv_perm is not None:
+            if self.mv_perm.ndim == 1:
+                inv = torch.empty_like(self.mv_perm)
+                inv[self.mv_perm] = torch.arange(self.mv_perm.numel(), device=self.device, dtype=torch.long)
+                self._mv_perm_inv: Optional[torch.Tensor] = inv
+            else:
+                inv = torch.empty_like(self.mv_perm)
+                inv.scatter_(1, self.mv_perm, torch.arange(self.nmv, device=self.device, dtype=torch.long)[None, :].expand_as(self.mv_perm))
+                self._mv_perm_inv = inv
+        else:
+            self._mv_perm_inv = None
+        if "curve_kind" in self.c and self.device.type == "cpu":
+            self._has_non_monotone: Optional[bool] = bool((self.c["curve_kind"] > 0).any().item())
+        elif "curve_kind" not in self.c:
+            self._has_non_monotone = False
+        else:
+            self._has_non_monotone = None
+        if self.device.type == "cpu":
+            self._has_all_mech: Optional[bool] = bool(
+                len(self.mech_groups) > 0
+                and "mrow" in self.c
+                and "prc" in self.c
+                and bool(((self.c["prc"] <= 0) | (self.c["mrow"] > 0)).all().item())
+            )
+        else:
+            self._has_all_mech = False if len(self.mech_groups) == 0 else None
 
     def to(self, device: Union[str, torch.device, None] = None, dtype: Optional[torch.dtype] = None) -> "ProcessBatch":
         """Move all batch tensors and mechanistic runtimes to `device` and optional float `dtype`."""
         dev = torch.device(device) if device is not None else self.device
         dt = dtype if dtype is not None else self.dtype
-        return ProcessBatch(
+        meta_out = dict(self.meta)
+        pm = meta_out.get("phys_map")
+        if isinstance(pm, dict):
+            meta_out["phys_map"] = {
+                k: (_move_tensor(v, dev, dt) if isinstance(v, torch.Tensor) else v) for k, v in pm.items()
+            }
+        out = ProcessBatch(
             n=self.n,
             dims=(self.ncv, self.nmv, self.nd, self.nq),
             P=_move_tensor(self.P, dev, dt),
@@ -471,12 +511,23 @@ class ProcessBatch:
             row_names=self.row_names,
             mv_names=self.mv_names,
             family_id=_move_tensor(self.family_id, dev, None) if self.family_id is not None else None,
-            meta=self.meta,
+            meta=meta_out,
         )
+        if self._has_non_monotone is not None:
+            out._has_non_monotone = self._has_non_monotone
+        if self._has_all_mech is not None:
+            out._has_all_mech = self._has_all_mech
+        return out
 
     def pin_memory(self) -> "ProcessBatch":
         """Pin all CPU tensors in this batch for asynchronous host-to-device transfers."""
-        return ProcessBatch(
+        meta_out = dict(self.meta)
+        pm = meta_out.get("phys_map")
+        if isinstance(pm, dict):
+            meta_out["phys_map"] = {
+                k: (_pin_tensor(v) if isinstance(v, torch.Tensor) else v) for k, v in pm.items()
+            }
+        out = ProcessBatch(
             n=self.n,
             dims=(self.ncv, self.nmv, self.nd, self.nq),
             P=_pin_tensor(self.P),
@@ -503,8 +554,11 @@ class ProcessBatch:
             row_names=self.row_names,
             mv_names=self.mv_names,
             family_id=_pin_tensor(self.family_id) if self.family_id is not None else None,
-            meta=self.meta,
+            meta=meta_out,
         )
+        out._has_non_monotone = self._has_non_monotone
+        out._has_all_mech = self._has_all_mech
+        return out
 
     def with_faults(self, faults: Optional[FaultSpec]) -> "ProcessBatch":
         """Return a shallow copy of this batch with declarative `faults` attached (zero monkey-patch)."""
@@ -524,7 +578,10 @@ class ProcessBatch:
 
         if isinstance(self.seed, torch.Tensor):
             s_flat = self.seed.to(self.device, torch.int64).reshape(-1)
-            sub_seed: Union[int, torch.Tensor] = (s_flat.expand(self.n)[idx] if s_flat.numel() == 1 else s_flat[idx]).clone()
+            if s_flat.numel() == 1:
+                sub_seed: Union[int, torch.Tensor] = (s_flat.expand(m) + _mix(idx.to(torch.int64))).clone()
+            else:
+                sub_seed = s_flat[idx].clone()
         else:
             sub_seed = (
                 torch.full((m,), _s64(int(self.seed)), dtype=torch.int64, device=self.device)
@@ -534,46 +591,63 @@ class ProcessBatch:
         def _slice_dict(d: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
             return {k: (v[idx].clone() if v.ndim > 0 and v.shape[0] == self.n else v.clone()) for k, v in d.items()}
 
-        old_to_new: dict[int, list[int]] = {}
-        for new_i, old_i in enumerate(idx_list):
-            old_to_new.setdefault(old_i, []).append(new_i)
-
         mg_sub: list[MechGroupRuntime] = []
-        for g in self.mech_groups:
-            g_old = g.idx.tolist()
-            sel_local: list[int] = []
-            sel_new: list[int] = []
-            for loc_i, orig_u in enumerate(g_old):
-                for ni in old_to_new.get(orig_u, ()):
-                    sel_local.append(loc_i)
-                    sel_new.append(ni)
-            if not sel_local:
-                continue
-            loc_t = torch.tensor(sel_local, dtype=torch.long, device=self.device)
-            new_t = torch.tensor(sel_new, dtype=torch.long, device=self.device)
-            mg_sub.append(
-                MechGroupRuntime(
-                    idx=new_t,
-                    ar=torch.arange(len(sel_local), dtype=torch.long, device=self.device),
-                    m=g.m.sub(loc_t),
-                    din=g.din[loc_t].clone(),
-                    chan=g.chan[loc_t].clone(),
-                    wbase=g.wbase[loc_t].clone(),
-                    wscale=g.wscale[loc_t].clone(),
-                    rlo=g.rlo[loc_t].clone(),
-                    rspan=g.rspan[loc_t].clone(),
-                    orow=g.orow[loc_t].clone(),
-                    P=g.P[loc_t].clone(),
-                    x0=g.x0[loc_t].clone(),
+        if self.mech_groups:
+            old_to_new: dict[int, list[int]] = {}
+            for new_i, old_i in enumerate(idx_list):
+                old_to_new.setdefault(old_i, []).append(new_i)
+            for g in self.mech_groups:
+                g_old = g.idx.tolist()
+                sel_local: list[int] = []
+                sel_new: list[int] = []
+                for loc_i, orig_u in enumerate(g_old):
+                    for ni in old_to_new.get(orig_u, ()):
+                        sel_local.append(loc_i)
+                        sel_new.append(ni)
+                if not sel_local:
+                    continue
+                loc_t = torch.tensor(sel_local, dtype=torch.long, device=self.device)
+                new_t = torch.tensor(sel_new, dtype=torch.long, device=self.device)
+                mg_sub.append(
+                    MechGroupRuntime(
+                        idx=new_t,
+                        ar=torch.arange(len(sel_local), dtype=torch.long, device=self.device),
+                        m=g.m.sub(loc_t),
+                        din=g.din[loc_t].clone(),
+                        chan=g.chan[loc_t].clone(),
+                        wbase=g.wbase[loc_t].clone(),
+                        wscale=g.wscale[loc_t].clone(),
+                        rlo=g.rlo[loc_t].clone(),
+                        rspan=g.rspan[loc_t].clone(),
+                        orow=g.orow[loc_t].clone(),
+                        P=g.P[loc_t].clone(),
+                        x0=g.x0[loc_t].clone(),
+                    )
                 )
-            )
 
         meta_sub = dict(self.meta)
         pnames = meta_sub.get("plant_names")
         if isinstance(pnames, (list, tuple)) and len(pnames) == self.n:
             meta_sub["plant_names"] = [pnames[i] for i in idx_list]
+        pm = meta_sub.get("phys_map")
+        if isinstance(pm, dict):
+            meta_sub["phys_map"] = {
+                k: (v[idx.to(v.device)].clone() if isinstance(v, torch.Tensor) and v.ndim > 0 and v.shape[0] == self.n else v)
+                for k, v in pm.items()
+            }
 
-        return ProcessBatch(
+        rp_sub = (
+            self.row_perm.clone()
+            if (self.row_perm is not None and self.row_perm.ndim == 1)
+            else (self.row_perm[idx].clone() if self.row_perm is not None else None)
+        )
+        mp_sub = (
+            self.mv_perm.clone()
+            if (self.mv_perm is not None and self.mv_perm.ndim == 1)
+            else (self.mv_perm[idx].clone() if self.mv_perm is not None else None)
+        )
+
+        out = ProcessBatch(
             n=m,
             dims=(self.ncv, self.nmv, self.nd, self.nq),
             P=self.P[idx].clone(),
@@ -594,14 +668,17 @@ class ProcessBatch:
             seed=sub_seed,
             mech_groups=mg_sub,
             faults=self.faults.select_units(idx) if self.faults is not None else None,
-            row_perm=self.row_perm[idx].clone() if self.row_perm is not None else None,
-            mv_perm=self.mv_perm[idx].clone() if self.mv_perm is not None else None,
+            row_perm=rp_sub,
+            mv_perm=mp_sub,
             blind=self.blind,
             row_names=self.row_names,
             mv_names=self.mv_names,
             family_id=self.family_id[idx].clone() if self.family_id is not None else None,
             meta=meta_sub,
         )
+        out._has_non_monotone = self._has_non_monotone
+        out._has_all_mech = self._has_all_mech if len(mg_sub) > 0 else False
+        return out
 
     def freeze_at(self, k: int) -> "ProcessBatch":
         """Return a new ProcessBatch frozen at decision `k` (all future events removed, current ramps locked).
@@ -629,7 +706,7 @@ class ProcessBatch:
             pb = (p0 + w * (p1 - p0))[:, None, :].contiguous()
             mg_frozen.append(replace(g, P=pb))
 
-        return ProcessBatch(
+        out = ProcessBatch(
             n=self.n,
             dims=(self.ncv, self.nmv, self.nd, self.nq),
             P=P_frozen,
@@ -658,6 +735,9 @@ class ProcessBatch:
             family_id=self.family_id,
             meta={**self.meta, "frozen_at": int(k)},
         )
+        out._has_non_monotone = self._has_non_monotone
+        out._has_all_mech = self._has_all_mech
+        return out
 
     def public_spec(
         self,
@@ -668,8 +748,18 @@ class ProcessBatch:
     ) -> PublicSpec:
         """Build a strongly-typed `PublicSpec` for episode `episode`."""
         dt_val = float(self.c["dt"][episode].item()) if "dt" in self.c else 1.0
-        rperm = tuple(int(x) for x in self.row_perm[episode].tolist()) if self.row_perm is not None else None
-        mperm = tuple(int(x) for x in self.mv_perm[episode].tolist()) if self.mv_perm is not None else None
+        if self.row_perm is None:
+            rperm = None
+        elif self.row_perm.ndim == 1:
+            rperm = tuple(int(x) for x in self.row_perm.tolist())
+        else:
+            rperm = tuple(int(x) for x in self.row_perm[episode].tolist())
+        if self.mv_perm is None:
+            mperm = None
+        elif self.mv_perm.ndim == 1:
+            mperm = tuple(int(x) for x in self.mv_perm.tolist())
+        else:
+            mperm = tuple(int(x) for x in self.mv_perm[episode].tolist())
         return make_spec(
             self.ncv,
             self.nmv,
@@ -684,11 +774,11 @@ class ProcessBatch:
 
     # ---- segment schedule queries
     def seg_at(self, k: int) -> torch.Tensor:
-        return (self.seg_k <= k).sum(1) - 1
+        return ((self.seg_k <= k).sum(1) - 1).clamp_min(0)
 
     def _params_flat(self, seg: torch.Tensor, k: Optional[int] = None) -> torch.Tensor:
         P1 = self.P[self.ar, seg]
-        if k is not None:
+        if k is not None and self.nseg > 1:
             w = ((k + 1 - self.seg_k[self.ar, seg]).to(self.dtype) / self.ramp[self.ar, seg].clamp_min(1.0)).clamp(0.0, 1.0)[:, None]
             P0 = self.P[self.ar, (seg - 1).clamp_min(0)]
             P1 = P0 + w * (P1 - P0)
@@ -699,7 +789,7 @@ class ProcessBatch:
 
     def _task_flat(self, seg: torch.Tensor, k: Optional[int] = None) -> torch.Tensor:
         T1 = self.T[self.ar, seg]
-        if k is None or self.tgt_ramp is None:
+        if k is None or self.tgt_ramp is None or self.nseg <= 1:
             return T1
         tr = self.tgt_ramp[self.ar, seg]
         w = ((k + 1 - self.seg_k[self.ar, seg]).to(self.dtype) / tr.clamp_min(1).to(self.dtype)).clamp(0.0, 1.0)
@@ -716,11 +806,13 @@ class ProcessBatch:
     def task(self, seg: torch.Tensor, k: Optional[int] = None) -> dict[str, torch.Tensor]:
         return view_fields(self._task_flat(seg, k), self.tlay)
 
-    def allowance(self, k: int) -> tuple[torch.Tensor, torch.Tensor]:
-        seg = self.seg_at(k)
-        t = self.task(seg)
+    def allowance_from_task(self, seg: torch.Tensor, t: dict[str, torch.Tensor], k: int) -> tuple[torch.Tensor, torch.Tensor]:
         held = (k < self.hold_k[self.ar, seg])[:, None]
         return torch.where(held, t["blo"], t["alo"]), torch.where(held, t["bhi"], t["ahi"])
+
+    def allowance(self, k: int) -> tuple[torch.Tensor, torch.Tensor]:
+        seg = self.seg_at(k)
+        return self.allowance_from_task(seg, self.task(seg), k)
 
 
 @dataclass

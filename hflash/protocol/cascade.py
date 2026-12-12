@@ -123,7 +123,7 @@ class Tiers:
                 if m["name"] in self.writer:
                     self.cmd.setdefault(m["name"], float(y[m["name"]]))
             v = np.array([y[q] for q in names], dtype=np.float64)
-            tg = np.array([self.cmd[q] if q in self.writer else sp[q] for q in names], dtype=np.float64)
+            tg = np.array([self.cmd[q] if q in self.writer else sp.get(q, y[q]) for q in names], dtype=np.float64)
             u = np.array([self.cmd[m["name"]] for m in mvs], dtype=np.float64)
             lo = np.array([m["lo"] for m in mvs], dtype=np.float64)
             hi = np.array([m["hi"] for m in mvs], dtype=np.float64)
@@ -150,7 +150,9 @@ class Tiers:
             scale = np.where(trk > 0, rband, np.maximum((rhi - rlo) / 2.0, 1e-12))
             pairing = np.zeros((ncv, nmv), dtype=np.float64)
             for j, m in enumerate(mvs):
-                pairing[names.index(m["pair"]), j] = 1.0
+                p_name = m.get("pair")
+                if p_name is not None and p_name in names:
+                    pairing[names.index(p_name), j] = 1.0
 
             obs = O.build_obs(
                 y=v,

@@ -29,12 +29,16 @@ def flatten_obs(obs: Mapping[str, Any], *, batched: bool = False) -> tuple[Any, 
     slices: dict[str, slice] = {}
     offset = 0
     use_torch = any(_is_torch(obs[k]) for k in OBS_KEYS)
+    batch_n = int(obs["cv_value"].shape[0]) if batched else 1
     for k in OBS_KEYS:
         v = obs[k]
         if use_torch:
             t = v if isinstance(v, torch.Tensor) else torch.as_tensor(v, dtype=torch.float32)
             if batched:
-                flat = t.reshape(t.shape[0], -1)
+                if t.ndim == 0:
+                    flat = t.reshape(1, 1).expand(batch_n, 1)
+                else:
+                    flat = t.reshape(t.shape[0], -1)
                 width = int(flat.shape[1])
             else:
                 flat = t.reshape(-1)
@@ -43,7 +47,10 @@ def flatten_obs(obs: Mapping[str, Any], *, batched: bool = False) -> tuple[Any, 
         else:
             a = np.asarray(v, dtype=np.float32)
             if batched:
-                flat = a.reshape(a.shape[0], -1)
+                if a.ndim == 0:
+                    flat = np.broadcast_to(a.reshape(1, 1), (batch_n, 1))
+                else:
+                    flat = a.reshape(a.shape[0], -1)
                 width = int(flat.shape[1])
             else:
                 flat = a.reshape(-1)
@@ -126,6 +133,7 @@ class DirectActingWrapper(_BaseWrapper):
     def __init__(self, env: Any) -> None:
         super().__init__(env)
         self._sign: Any = None
+        self._sign_np: Optional[np.ndarray] = None
 
     def _map_obs(self, obs: Any) -> Any:
         if not isinstance(obs, Mapping):
@@ -134,6 +142,7 @@ class DirectActingWrapper(_BaseWrapper):
         if _is_torch(gs):
             s = torch.where(gs < 0, torch.full_like(gs, -1.0), torch.ones_like(gs))
             self._sign = s
+            self._sign_np = None
             neg = gs < 0
             out = dict(obs)
             out["mv_pos"] = obs["mv_pos"] * s
@@ -145,6 +154,7 @@ class DirectActingWrapper(_BaseWrapper):
         gs_a = np.asarray(gs)
         s_a = np.where(gs_a < 0, -1.0, 1.0).astype(gs_a.dtype)
         self._sign = s_a
+        self._sign_np = s_a
         neg_a = gs_a < 0
         out = dict(obs)
         out["mv_pos"] = np.asarray(obs["mv_pos"]) * s_a
@@ -160,8 +170,9 @@ class DirectActingWrapper(_BaseWrapper):
         if _is_torch(action):
             s = self._sign.to(device=action.device, dtype=action.dtype) if _is_torch(self._sign) else torch.as_tensor(self._sign, device=action.device, dtype=action.dtype)
             return action * s
-        s_a = self._sign.detach().cpu().numpy() if _is_torch(self._sign) else np.asarray(self._sign)
-        return np.asarray(action, dtype=np.float32) * s_a
+        if self._sign_np is None:
+            self._sign_np = self._sign.detach().cpu().numpy() if _is_torch(self._sign) else np.asarray(self._sign)
+        return np.asarray(action, dtype=np.float32) * self._sign_np
 
     def reset(self, *, seed: Optional[int] = None, options: Optional[dict[str, Any]] = None):
         obs, info = self.env.reset(seed=seed, options=options)

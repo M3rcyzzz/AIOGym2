@@ -285,12 +285,23 @@ class SinglePlantEnv(EnvBase):
         self.batch = self._build_batch(ep_seed)
         self.state = core_reset(self.batch, calm=self.calm)
         self.k = 0
+        from hflash.protocol.obs import _gather_last
+
+        mvm = self.batch.c["mvm"] > 0
+        rowm = (self.batch.c["rowm"] * (1.0 - self.batch.c["dvr"]) if self.batch.blind else self.batch.c["rowm"]) > 0
+        if self.batch.mv_perm is not None:
+            mvm = _gather_last(mvm, self.batch.mv_perm)
+        if self.batch.row_perm is not None:
+            rowm = _gather_last(rowm, self.batch.row_perm)
+        self._k_first_val = int(self.batch.k_first[0].item())
+        self._mv_mask_np = mvm[0].detach().cpu().numpy().astype(bool)
+        self._cv_mask_np = rowm[0].detach().cpu().numpy().astype(bool)
         info = dict(
             k=0,
             spec=self.public_spec,
-            k_first=int(self.batch.k_first[0].item()),
-            mv_mask=self.batch.c["mvm"][0].detach().cpu().numpy().astype(bool),
-            cv_mask=self.batch.c["rowm"][0].detach().cpu().numpy().astype(bool),
+            k_first=self._k_first_val,
+            mv_mask=self._mv_mask_np,
+            cv_mask=self._cv_mask_np,
             units=self.units,
         )
         return self._format_obs(0), info
@@ -305,29 +316,49 @@ class SinglePlantEnv(EnvBase):
 
         st_next, out = core_step(self.batch, self.state, a_t, self.k, guard_mode=self.guard_mode, calm=self.calm)
 
-        if self.reward_mode == "huber":
-            reward = float(-out.loss[0].item())
-        elif self.reward_mode == "cost":
-            reward = float(-out.cost[0].item())
-        else:
-            reward = float(-out.outside[0].sum().item())
+        outside_pub = out.outside
+        if self.batch.row_perm is not None:
+            from hflash.protocol.obs import _gather_last
 
-        terminated = bool(out.fail[0].item() or out.trip[0].item())
-        scored = bool(self.k >= int(self.batch.k_first[0].item()))
+            outside_pub = _gather_last(outside_pub, self.batch.row_perm)
+
+        # Single batched GPU->CPU scalar pull instead of 8 separate .item() syncs
+        scalars = torch.stack(
+            (
+                out.loss[0].to(torch.float32),
+                out.cost[0].to(torch.float32),
+                outside_pub[0].sum().to(torch.float32),
+                st_next.fail[0].to(torch.float32),
+                st_next.tripped[0].to(torch.float32),
+            )
+        ).detach().cpu().tolist()
+        loss_f, cost_f, out_sum_f = float(scalars[0]), float(scalars[1]), float(scalars[2])
+        fail_b, trip_b = bool(scalars[3] > 0.5), bool(scalars[4] > 0.5)
+
+        if self.reward_mode == "huber":
+            reward = -loss_f
+        elif self.reward_mode == "cost":
+            reward = -cost_f
+        else:
+            reward = -out_sum_f
+
+        terminated = fail_b or trip_b
+        scored = bool(self.k >= self._k_first_val)
         self.state = st_next
         self.k += 1
         truncated = bool(self.k >= self.horizon)
-        obs = self._format_obs(min(self.k, self.horizon - 1))
+        k_obs = self.k if self.k < HORIZON else (HORIZON - 1)
+        obs = self._format_obs(k_obs)
         info = dict(
             k=self.k,
             scored=scored,
-            loss=float(out.loss[0].item()),
-            cost=float(out.cost[0].item()),
-            fail=bool(out.fail[0].item()),
-            trip=bool(out.trip[0].item()),
-            outside=out.outside[0].detach().cpu().numpy(),
-            mv_mask=self.batch.c["mvm"][0].detach().cpu().numpy().astype(bool),
-            cv_mask=self.batch.c["rowm"][0].detach().cpu().numpy().astype(bool),
+            loss=loss_f,
+            cost=cost_f,
+            fail=fail_b,
+            trip=trip_b,
+            outside=outside_pub[0].detach().cpu().numpy(),
+            mv_mask=self._mv_mask_np,
+            cv_mask=self._cv_mask_np,
         )
         return obs, reward, terminated, truncated, info
 

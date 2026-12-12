@@ -42,11 +42,12 @@ def extract_physics_state(batch: ProcessBatch, state: SimState, k: int) -> Physi
     c = batch.c
     is_mech = (c["mech"] > 0) if "mech" in c else torch.zeros(batch.n, dtype=torch.bool, device=batch.device)
     has_mech = bool(len(batch.mech_groups) > 0)
-    # Current active delayed reference / allowance from state history (lag 0 = current published,
-    # or exact delayed reference matching step() scoring).
-    active_refs = state.thist[:, 0]
-    alo = state.alo[:, 0]
-    ahi = state.ahi[:, 0]
+    from hflash.core.linear_kernel import _reference
+
+    seg = batch.seg_at(k)
+    P = batch.params(seg, k)
+    t = batch.task(seg, k)
+    active_refs, alo, ahi, _, _, _ = _reference(state, P, state.phi, c, t, batch.dmax)
 
     return PhysicsState(
         y_true=state.yt,
