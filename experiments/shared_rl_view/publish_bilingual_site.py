@@ -4,8 +4,7 @@ The page is the React app in monitoring/research-site, built to its dist/ folder
 (`npm ci && npm run build` there; dist/ is committed so publishing needs no Node). `build`
 copies dist/, the exam replays the notes list (--replay, else the live ones) and writes a fresh progress.json
 (site_progress.py: curated notes and the training runs read from baolong over ssh).
-`deploy` switches the site link atomically and removes the superseded release
-(docs/site-release-retention.md). If the new page does not load, the link goes back to
+`deploy` switches the site link atomically and removes the superseded release. If the new page does not load, the link goes back to
 the previous release. Re-run both steps at every milestone (user request, 2026-11-02:
 keep the site current).
 
@@ -14,6 +13,9 @@ keep the site current).
 `build` writes W/R for a local look; `deploy` uploads it. Python >= 3.10, no extra packages.
 """
 import argparse
+import hashlib
+import re
+import uuid
 import json
 import shutil
 import sys
@@ -32,12 +34,17 @@ LINK = '/home/ubuntu/decks/aio'
 URL = 'https://m3rcyzzz.club/aio/'
 
 
-def ssh(host, *cmd, **kw):
-    return subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', host, *cmd], check=True, **kw)
+def ssh(host, *cmd, timeout=180, **kw):
+    return subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', host, *cmd], check=True, timeout=timeout, **kw)
 
 
 def remote_python(host, code):
-    r = ssh(host, 'python3', '-', input=code, text=True, capture_output=True)
+    try:
+        r = ssh(host, 'python3', '-', input=code, text=True, capture_output=True)
+    except subprocess.CalledProcessError as e:
+        if e.stderr:
+            print(e.stderr.rstrip(), file=sys.stderr)
+        raise
     return json.loads(r.stdout)
 
 
@@ -77,7 +84,8 @@ def build(a):
     with tarfile.open(work / 'live.tgz') as tar:
         tar.extractall(work / 'live', **({'filter': 'data'} if hasattr(tarfile, 'data_filter') else {}))
     old = work / 'live' / name
-    previous = json.loads((old / 'progress.json').read_text(encoding='utf-8')) if (old / 'progress.json').exists() else None
+    previous_data = (old / 'progress.json').read_bytes()
+    previous = json.loads(previous_data)
     progress = site_progress.build(a.baolong, previous)
     problems = progress['freshness']['problems']
     for pr in problems:
@@ -106,9 +114,14 @@ def build(a):
     site_i18n.missing_tr(SOURCE / 'src')
     strict_json(out)
     files = sorted(str(p.relative_to(out)) for p in out.rglob('*') if p.is_file())
-    manifest = dict(release=a.release, base=name, scope='Research site: React page (dist), exam replays, progress.json',
+    manifest = dict(release=a.release, base=name, base_progress_sha256=hashlib.sha256(previous_data).hexdigest(),
+                    scope='Research site: React page (dist), exam replays, progress.json',
                     training_through=progress['training_through'], files=files)
     (out / 'publication-manifest.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
+    # A checkout with umask 077 must not make the public release unreadable by the web server.
+    out.chmod(0o755)
+    for item in out.rglob('*'):
+        item.chmod(0o755 if item.is_dir() else 0o644)
     print(json.dumps(dict(built=str(out), base=name, training_through=progress['training_through'], freshness=progress['freshness']['blocks'],
                           runs={r['id']: [(s['seed'], s['state'], s['samples']) for s in r['seeds']] for r in progress['runs']},
                           files=files)))
@@ -134,41 +147,72 @@ def live_check(release, tries=3, wait=5, run=subprocess.run, sleep=time.sleep):
 
 def deploy(a):
     work = Path(a.work); out = work / a.release
+    manifest = json.loads((out / 'publication-manifest.json').read_text(encoding='utf-8'))
+    if manifest['release'] != a.release or manifest['base'] == a.release:
+        raise ValueError('Build a new release before deploying')
+    base_digest = manifest['base_progress_sha256']
+    digest = hashlib.sha256((out / 'progress.json').read_bytes()).hexdigest()
     archive = work / (a.release + '.tar.gz')
     with tarfile.open(archive, 'w:gz') as tar:
         tar.add(out, arcname=a.release)
-    upload = f'/home/ubuntu/{archive.name}'
-    subprocess.run(['scp', '-o', 'BatchMode=yes', str(archive), f'{a.host}:{upload}'], check=True)
-    switched = remote_python(a.host, f'''
-import json,os,pathlib,shutil,tarfile
-root=pathlib.Path({RELEASES!r});link=pathlib.Path({LINK!r});new=root/{a.release!r};up=pathlib.Path({upload!r})
-old=link.resolve();assert not new.exists()
-with tarfile.open(up) as t:t.extractall(root,**({{'filter':'data'}} if hasattr(tarfile,'data_filter') else {{}}))
-up.unlink()
+    upload = f'/home/ubuntu/{uuid.uuid4().hex}-{archive.name}'
+    subprocess.run(['scp', '-o', 'BatchMode=yes', str(archive), f'{a.host}:{upload}'], check=True, timeout=180)
+    # Serialize each mutation on the release directory. A newer deploy or an
+    # in-place progress update invalidates this build, including during live checks.
+    guard = f'''
+import fcntl,hashlib,json,os,pathlib,shutil,tarfile
+root=pathlib.Path({RELEASES!r})
+link=pathlib.Path({LINK!r})
+old=root/{manifest['base']!r}
+new=root/{a.release!r}
+fd=os.open(root,os.O_RDONLY)
+fcntl.flock(fd,fcntl.LOCK_EX)
+def require_live(path,digest):
+    if (path.parent!=root or not link.is_symlink() or link.resolve()!=path
+            or hashlib.sha256((path/'progress.json').read_bytes()).hexdigest()!=digest):
+        raise SystemExit('Live release changed since build or switch. Refusing to modify it.')
+def activate(target):
+    tmp=link.with_name('aio.next')
+    if tmp.is_symlink():tmp.unlink()
+    tmp.symlink_to(target)
+    os.replace(tmp,link)
+'''
+    switched = remote_python(a.host, guard + f'''
+up=pathlib.Path({upload!r})
+try:
+    require_live(old,{base_digest!r})
+    if new.parent!=root or new.exists() or new.is_symlink():
+        raise SystemExit('Release destination is not a new directory')
+    with tarfile.open(up) as t:
+        t.extractall(root,**({{'filter':'data'}} if hasattr(tarfile,'data_filter') else {{}}))
+finally:
+    up.unlink(missing_ok=True)
 live_status=old/'train-status.json'
-if live_status.is_file() and not (new/'train-status.json').exists():shutil.copy2(live_status,new/'train-status.json')
-tmp=link.with_name('aio.next')
-if tmp.is_symlink():tmp.unlink()
-tmp.symlink_to(new);os.replace(tmp,link)
-print(json.dumps(dict(previous=str(old),live=str(link.resolve()))))
+if live_status.is_file():shutil.copy2(live_status,new/'train-status.json')
+require_live(old,{base_digest!r})
+activate(new)
+print(json.dumps(dict(previous=str(old),live=str(new))))
 ''')
     try:
         live_check(a.release)
     except Exception:
-        remote_python(a.host, f'''
-import json,os,pathlib,shutil
-link=pathlib.Path({LINK!r});tmp=link.with_name('aio.back')
-if tmp.is_symlink():tmp.unlink()
-tmp.symlink_to({switched['previous']!r});os.replace(tmp,link);shutil.rmtree({switched['live']!r})
+        remote_python(a.host, guard + f'''
+require_live(new,{digest!r})
+if not old.is_dir() or old.is_symlink():
+    raise SystemExit('Previous release no longer available for rollback')
+activate(old)
+shutil.rmtree(new)
 print(json.dumps(dict(rolled_back_to=str(link.resolve()))))
 ''')
         raise
-    previous = switched['previous']
-    retired = remote_python(a.host, f'''
-import json,pathlib,shutil
-root=pathlib.Path({RELEASES!r});old=pathlib.Path({previous!r});live=pathlib.Path({LINK!r}).resolve()
-if old.parent==root and old!=live and old.is_dir() and not old.is_symlink():shutil.rmtree(old)
-print(json.dumps(dict(live=str(live),removed=str(old),remaining=sorted(p.name for p in root.iterdir()))))
+    retired = remote_python(a.host, guard + f'''
+require_live(new,{digest!r})
+removed=None
+if old.parent==root and old!=new and old.is_dir() and not old.is_symlink():
+    if hashlib.sha256((old/'progress.json').read_bytes()).hexdigest()=={base_digest!r}:
+        shutil.rmtree(old)
+        removed=str(old)
+print(json.dumps(dict(live=str(new),removed=removed,remaining=sorted(p.name for p in root.iterdir()))))
 ''')
     print(json.dumps(dict(switched, **retired)))
 
@@ -182,4 +226,6 @@ if __name__ == '__main__':
     p.add_argument('--allow-stale', action='store_true', help='build even when the notes are behind the data (build only)')
     p.add_argument('--replay', action='append', help='an exam replay from research_site_sim_replay, named as in the notes replays (repeatable; build only; default: keep the live one)')
     a = p.parse_args()
+    if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.-]*', a.release):
+        p.error('Choose a release name containing only letters, digits, dots, underscores and dashes')
     {'build': build, 'deploy': deploy}[a.command](a)

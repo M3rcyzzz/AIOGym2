@@ -1,9 +1,9 @@
-"""sim-replay.json for the research site: one episode of the unified simulation core (aio/sim, docs/sim.md) under
+"""sim-replay.json for the research site: one episode of the unified simulation core (aio/sim) under
 every reference controller and the network, in the page's suite replay format (version 1, process 'sim').
 
 aio.sim.replay runs the episode (torch, on the training machine); this file only reshapes its JSON (plain Python):
 
-  python -m aio.sim.replay --out raw.json --ckpt D:/aiogym2-runs/sim-r1/seed1/best.pt          # baolong
+  python -m aio.sim.replay --out raw.json --ctl aio.plugin:policy --arg D:/aiogym2-runs/sim-r1/seed1/best.pt          # baolong
   python3 -m experiments.shared_rl_view.research_site_sim_replay raw.json --out sim-replay.json  # anywhere
   python3 -m experiments.shared_rl_view.research_site_sim_replay raw.json --start-of sim-r1/seed1 --out sim-replay.json
       # the checkpoint replayed is the round's starting weights (aio.train --init), not one it trained
@@ -54,6 +54,26 @@ CONTROLLERS = {
 ORDER = ('aio', 'dmc', 'teacher', 'hold')
 
 
+def describe_hflash_run(run, source):
+    """The replayed candidate is a controller, not the numerical anchor in the scorecard."""
+    cid = run['controller']
+    if cid == 'teacher':
+        candidate = source.get('candidate') or 'MPC'
+        run.update(label=f'Reference candidate ({candidate})', label_zh=f'参考控制器（{candidate}）',
+                   short='Reference', short_zh='参考控制器', candidate=candidate,
+                   note='A replay of one available reference controller. Its measured loss can differ from the frozen 100-point anchor.',
+                   note_zh='这里回放一种可用的参考控制器。其实际代价可能与冻结的 100 分基准不同。')
+    elif cid == 'dmc':
+        run.update(note='The MPC model stays fixed at its initial operating point. The controller uses subsequent instrument readings.',
+                   note_zh='MPC 使用初始工作点的固定模型，根据后续仪表读数调整操作。')
+    elif cid == 'rl':
+        run.update(note=f"Recorded closed-loop episode from {source['suite']}. The policy outputs increments for the exposed manipulated variables.",
+                   note_zh=f"回放 {source['suite']} 的一次闭环仿真，模型输出仿真接口所开放的操纵量增量。")
+    elif cid == 'hold':
+        run.update(note='All manipulated variables are held. The score uses the recorded replay loss and the original frozen anchors.',
+                   note_zh='保持操纵量不变。分数按本次回放代价和原冻结基准计算。')
+
+
 def decimals(res):
     return max(0, min(6, math.ceil(-math.log10(res))))
 
@@ -98,7 +118,7 @@ def convert(raw, start_of=None, now=None):
         role = row['role']; n[role] += 1
         band = 100*row['band']
         rest = role == 'tracked' and bool(row.get('rest'))
-        if rest:               # a spare MV's resting value: the row reads that MV's flow (a fat plant, docs/sim.md)
+        if rest:               # a spare MV's resting value: the row reads that MV's flow (a fat plant, 5e4ec9eb:docs/sim.md)
             j = row['mv']; n['rest'] += 1
             label, label_zh, tag = f"Resting value of MV{j+1} (its flow)", f"MV{j+1} 的静置值（它的流量）", f'R{j+1}'
         elif role == 'tracked':
@@ -208,7 +228,7 @@ def convert(raw, start_of=None, now=None):
             parts = [f"{c['tag']} {s['weight'][c['row']]:.2g}" for c in cvs if c['tracked']]
             events.append(dict(t=t, kind='other', state=state(s), label='Priorities ' + ', '.join(parts), label_zh='优先级 ' + '，'.join(parts),
                                short='Priorities change', short_zh='优先级变化'))
-        # ---- constrained operating points (docs/sim.md): the targets cannot all be held until the unit comes back
+        # ---- constrained operating points (5e4ec9eb:docs/sim.md): the targets cannot all be held until the unit comes back
         elif kind == 'over_setpoint':
             a, b = tgt(k-1), tgt(k)
             moved = [c for c in cvs if c['tracked'] and abs(b[c['row']]-a[c['row']]) > 1e-9] or [c for c in cvs if c['tracked']]
@@ -279,6 +299,8 @@ def convert(raw, start_of=None, now=None):
             raise ValueError(f'event kind {kind!r} is not known to the page format')
     # ---- runs: the true values, the reachable reference, the core's outside flags
     ref, runs = None, []
+    source = raw.get('source') or {}
+    is_hflash = source.get('trainer') == 'hflash.h5'
     for rid in [q for q in ORDER if q in raw['controllers']]:
         c = raw['controllers'][rid]
         cid, kind, label, label_zh, short, short_zh, note, note_zh = CONTROLLERS[rid]
@@ -328,6 +350,8 @@ def convert(raw, start_of=None, now=None):
                     ok[ch['key']] = [[lo[0]] + lo, [hi[0]] + hi]
             if ok:
                 run['ok'] = ok
+        if is_hflash:
+            describe_hflash_run(run, source)
         if rid == 'aio':
             src = raw.get('source') or {}
             parts = (src.get('file') or '').split('/')
@@ -343,8 +367,6 @@ def convert(raw, start_of=None, now=None):
                 suite_tag = src.get('suite') or 'AIOGym Bench'
                 run['label'] = f'AIO model ({lbl_en})'
                 run['label_zh'] = f'AIO 模型（{lbl_zh}）'
-                run['note'] = f"Current published weights evaluated zero-shot on frozen AIOGym Bench ({suite_tag}); reads the plant directly from closed-loop history with no step test."
-                run['note_zh'] = f"当前公开发布权重在冻结 AIOGym Bench（{suite_tag}）上的零样本实测；不做阶跃测试，直接从闭环历史读懂装置并输出阀位。"
                 meta = dict(
                     run=src.get('run') or 'aiogym-bench',
                     seed=src.get('seed') or 'frozen',
@@ -352,6 +374,7 @@ def convert(raw, start_of=None, now=None):
                     file=src.get('file'),
                     suite=suite_tag,
                     bench_version='AIOGym Bench',
+                    anchors=src.get('anchors'),
                     iter=src.get('iter'),
                     samples=src.get('samples'),
                 )
@@ -395,21 +418,22 @@ def convert(raw, start_of=None, now=None):
     con_en = (f" {len(con)} segment{'s' if len(con) > 1 else ''} at a constrained operating point, where the targets cannot all be held: there the reference is the "
               "reachable optimum, and a tracked CV anywhere from its target to the best reachable value, plus a band, is not outside (the wider shading).") if con else ''
     con_zh = (f"其中 {len(con)} 段是约束工况，目标不能全部保住：这时参考是可达最优点，跟踪 CV 落在目标到可达最优值之间、再外扩一个带宽以内都不算带外（较宽的阴影）。") if con else ''
-    is_hflash = bool((raw.get('source') or {}).get('trainer') == 'hflash.h5')
     suite_tag = (raw.get('source') or {}).get('suite') or 'AIOGym Bench'
-    footnote = (f"Episode {raw['index']} of frozen AIOGym Bench suite {suite_tag} ({raw['n']} episodes, seed {raw['seed']:,}, strictly excluded from training), {pick_en}: "
+    if is_hflash and pk:
+        pick_en, pick_zh = pk, raw.get('pick_zh') or pk
+    footnote = (f"Episode {raw['index']} of frozen AIOGym Bench suite {suite_tag} ({raw['n']} episodes, seed {raw['seed']:,}), {pick_en}: "
                 if is_hflash else
                 f"Episode {raw['index']} of a fixed replay batch ({raw['n']} episodes, seed {raw['seed']:,}, apart from training and validation), {pick_en}: ") + (
                 f"one new plant with {shape}; coupling {arch_en}, time scale {st['time_scale']:g} decisions, dead time {st['dead_ratio']:g} of the time constant, {nl}; "
                 f"one decision every {dt:g} s. Over {dur_en}, {ev_n} events.{con_en}{rest_en} Values are in % of each channel's range. References on the same episode: "
-                "the static-model MPC, the causal oracle MPC (100-point anchor) and no action (0-point anchor). "
+                "static-model MPC, a reference controller and no action. "
                 "Outside time counts tracked CVs outside their band around the reachable reference and zone CVs outside their limits, per CV, from the first event.")
-    footnote_zh = (f"冻结 AIOGym Bench 赛道 {suite_tag}（共 {raw['n']} 个回合，种子 {raw['seed']:,}，训练全程零接触）的第 {raw['index']} 个回合，{pick_zh}："
+    footnote_zh = (f"冻结 AIOGym Bench 赛道 {suite_tag}（共 {raw['n']} 个回合，种子 {raw['seed']:,}）的第 {raw['index']} 个回合，{pick_zh}："
                    if is_hflash else
                    f"固定回放批（{raw['n']} 个回合，种子 {raw['seed']:,}，与训练、验证都不相交）的第 {raw['index']} 个回合，{pick_zh}：") + (
                    f"一个新装置，{shape_zh}；耦合结构{arch_zh}，时间尺度 {st['time_scale']:g} 个决策，纯滞后为时间常数的 {st['dead_ratio']:g} 倍，{nl_zh}；"
                    f"每 {dt:g} 秒决策一次。{dur_zh}内 {ev_n} 个事件。{con_zh}{rest_zh}数值是各通道量程的 %。同一回合上的参照：静态模型MPC、"
-                   "因果 oracle MPC（100 分锚点）和不动（0 分锚点）。带外时间从第一个事件起算：按通道累计跟踪 CV 超出允许带宽及区间 CV 越限的时长。")
+                   "参考控制器和不动。带外时间从第一个事件起算：按通道累计跟踪 CV 超出允许带宽及区间 CV 越限的时长。")
     start = dict(dt=dt, nm=nm, nt=nt, nr=nr, nz=nz, nd=nd, nq=nq, nchg=0, T=st['time_scale'], dead=st['dead_ratio'], linear=int(st['linear']),
                  load=int(st['load_dependent']), **state(segs[0]))
     q = raw.get('plant')

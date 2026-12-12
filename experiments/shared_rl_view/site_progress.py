@@ -8,7 +8,7 @@ Two sources, merged at publish time:
     them: <runs>/<run>/seedN/{run.json,metrics.jsonl,done.json,train.log} and the p0_eval
     reports, <run>/p0_report*.json or <run>/seed*/p0_report*.json. A variant trained inside a
     run's folder, <run>/<variant>-seedN (apc-v3/anchor-seed1, mixed-*/seq-seed1), is its own run
-    with id <run>-<variant>. A run on the unified simulation core (aio.train, sim-*, docs/sim.md) writes
+    with id <run>-<variant>. A run on the unified simulation core (aio.train, sim-*, 5e4ec9eb:docs/sim.md) writes
     final.json instead of done.json, and its validations as val {x_pi, ...} and lit {wb, ory, ty, al}.
 If baolong cannot be reached, the runs from the previous progress.json are kept and marked
 stale. `freshness` records each block's source run and time; publish_bilingual_site refuses
@@ -191,7 +191,7 @@ def finite(r):
     return {k: v for k, v in r.items() if not (isinstance(v, float) and not math.isfinite(v))}
 
 
-LIT_MODELS = ('wb', 'ory', 'ty', 'al')   # the literature columns aio.train --lit evaluates (docs/heldout.md section 2)
+LIT_MODELS = ('wb', 'ory', 'ty', 'al')   # the literature columns aio.train --lit evaluates (5e4ec9eb:docs/heldout.md section 2)
 
 
 def sim_summary(rows, done):

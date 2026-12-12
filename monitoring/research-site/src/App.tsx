@@ -18,7 +18,7 @@ import { Exam } from "@/sections/Exam"
 const modelLinks = (m: NonNullable<Progress["model"]>) => m.links?.length ? m.links : [{ name: "Hugging Face", url: m.url }]
 
 const parseScore = (s: string | undefined) => {
-  if (!s) return null
+  if (!s?.trim()) return null
   const v = Number(s.trim())
   return Number.isFinite(v) ? v : null
 }
@@ -83,8 +83,8 @@ function HeroScoreboard({ p, tr }: { p: Progress | null; tr: Tr }) {
           value={indNet.toFixed(1)}
           unit="/ 100"
           label={tr(
-            `6 unseen industrial plants (0 trips · Static-model MPC ${indMpc?.toFixed(1) ?? "—"})`,
-            `6 族未见工业机理（零跳停 · 静态模型MPC ${indMpc?.toFixed(1) ?? "—"}）`,
+            `6 industrial simulation cases (Static-model MPC ${indMpc?.toFixed(1) ?? "—"})`,
+            `6 个工业仿真案例（静态模型 MPC ${indMpc?.toFixed(1) ?? "—"}）`,
           )}
         />
       )}
@@ -102,7 +102,7 @@ function HeroScoreboard({ p, tr }: { p: Progress | null; tr: Tr }) {
         <Stat
           value={`${neqNet.toFixed(1)} / ${dwNet.toFixed(1)}`}
           label={tr(
-            `NeqSim / DWSIM zero-shot (Static-model MPC ${neqMpc?.toFixed(1) ?? "—"} / ${dwMpc?.toFixed(1) ?? "—"})`,
+            `NeqSim / DWSIM (Static-model MPC ${neqMpc?.toFixed(1) ?? "—"} / ${dwMpc?.toFixed(1) ?? "—"})`,
             `NeqSim / DWSIM 外部仿真（静态模型MPC ${neqMpc?.toFixed(1) ?? "—"} / ${dwMpc?.toFixed(1) ?? "—"}）`,
           )}
         />
@@ -122,7 +122,7 @@ export function App() {
       <main className="mx-auto max-w-[1200px] px-4 sm:px-6">
         <section aria-label={tr("Overview", "项目概览")} className="mt-6 flex flex-col gap-4 rounded-[10px] border bg-surface p-4 sm:p-6">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            {p ? <StatusBadge running>{pick(p.status, "pill")}</StatusBadge> : error ? <span className="text-sm text-alarm">{tr("Progress data unavailable. Reload the page.", "进展数据不可用，请刷新页面。")}</span> : <Skeleton className="h-6 w-64" />}
+            {p ? <StatusBadge>{pick(p.status, "pill")}</StatusBadge> : error ? <span className="text-sm text-alarm">{tr("Progress data unavailable. Reload the page.", "进展数据不可用，请刷新页面。")}</span> : <Skeleton className="h-6 w-64" />}
             {p?.model && <span className="num text-[13px] text-muted-foreground">{tr("Public weights", "公开权重")}: <span className="text-foreground">{p.model.repo}</span></span>}
           </div>
 
@@ -132,8 +132,8 @@ export function App() {
             </h1>
             <p className="mt-1.5 text-sm leading-relaxed text-foreground/80">
               {tr(
-                "Reads public sensor & valve history and moves valves directly—no step tests, no underlying PID, and no online MPC solver. Graded zero-shot on AIOGym Bench (0 = valves frozen, 100 = oracle MPC, −100 = trip) against Static-model MPC (frozen t=0 model).",
-                "仅凭公开历史仪表与阀位直接输出阀门增量——免阶跃测试、无底层 PID、无在线优化求解器。在 AIOGym Bench（0 = 阀门不动，100 = oracle MPC，−100 = 跳停）与静态模型MPC（t=0 冻结模型）同场盲考。",
+                "The network uses instrument history to adjust manipulated variables. These can be valve commands or setpoints for existing control loops. AIOGym Bench compares the network with MPC using a fixed initial model.",
+                "模型根据仪表历史输出操纵量增量。操纵量可以是阀门指令，也可以是已有调节回路的设定值。AIOGym Bench 将它与采用固定初始模型的 MPC 比较。",
               )}
             </p>
           </div>
@@ -141,15 +141,15 @@ export function App() {
           <dl className="grid gap-2 text-[13px] text-foreground/85 sm:grid-cols-3">
             <div className="rounded-[8px] border bg-card px-3 py-2">
               <dt className="font-semibold text-foreground">{tr("Model (Stage 15B r50)", "模型（公开版 15B r50）")}</dt>
-              <dd className="mt-0.5 text-muted-foreground">{tr("~131M standalone network; one set of weights fits any plant size.", "约 1.31 亿参数独立网络；一套权重直控任意规模装置。")}</dd>
+              <dd className="mt-0.5 text-muted-foreground">{tr("The same 131M weights were evaluated at 12×5, 24×10 and 48×20.", "同一套约 1.31 亿参数的权重在 12×5、24×10 和 48×20 三种规模上评测。")}</dd>
             </div>
             <div className="rounded-[8px] border bg-card px-3 py-2">
-              <dt className="font-semibold text-foreground">{tr("Static-model MPC & oracle MPC", "静态模型MPC 与 oracle MPC")}</dt>
-              <dd className="mt-0.5 text-muted-foreground">{tr("Static-model MPC = frozen t=0 model baseline; oracle MPC = 100-pt truth bound.", "静态模型MPC 为冻结初始模型工程对照；oracle MPC 为 100 分理论上限。")}</dd>
+              <dt className="font-semibold text-foreground">{tr("Score anchors", "计分基准")}</dt>
+              <dd className="mt-0.5 text-muted-foreground">{tr("Hold defines zero. The oracle reference sets the nominal 100-point mark. Scores can be negative or exceed 100.", "不动基准为 0 分，oracle 为名义 100 分基准。得分可以为负，也可以超过 100。")}</dd>
             </div>
             <div className="rounded-[8px] border bg-card px-3 py-2">
-              <dt className="font-semibold text-foreground">{tr("Hflash strict isolation", "Hflash 训练与评测隔离")}</dt>
-              <dd className="mt-0.5 text-muted-foreground">{tr("20 unseen mechanistic plants + NeqSim / DWSIM never enter training.", "20 族未见机理与 NeqSim / DWSIM 外部商业仿真全程硬隔离。")}</dd>
+              <dt className="font-semibold text-foreground">{tr("Simulation coverage", "仿真评测范围")}</dt>
+              <dd className="mt-0.5 text-muted-foreground">{tr("20 Hflash cases and two external simulators. These scores were visible during development.", "20 个 Hflash 机理案例与两个外部仿真器。研发期间可见这些评测结果。")}</dd>
             </div>
           </dl>
 
@@ -188,7 +188,7 @@ export function App() {
 
 function Header({ p }: { p: Progress | null }) {
   const { tr, pick, lang, setLang } = useLang()
-  const nav: [string, string][] = [["#tasks", tr("Now", "现在")], ["#method", tr("Method", "方法")], ["#exam", tr("Scores", "成绩")], ["#insights", tr("Findings", "结论")]]
+  const nav: [string, string][] = [["#tasks", tr("Training", "训练")], ["#method", tr("Method", "方法")], ["#exam", tr("Scores", "成绩")], ["#insights", tr("Findings", "结论")]]
   return (
     <header className="sticky top-0 z-40 border-b bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/80">
       <div className="mx-auto flex h-14 max-w-[1200px] items-center gap-4 px-4 sm:px-6">

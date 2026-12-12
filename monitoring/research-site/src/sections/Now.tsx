@@ -10,12 +10,12 @@ export function Now({ p }: { p: Progress | null }) {
   const { tr, pick } = useLang()
   const s = p?.sim_rl
   return (
-    <Section id="tasks" index="01" title={tr("What it trains on now", "现在在练什么")}>
+    <Section id="tasks" index="01" title={tr("Training updates", "训练进展")}>
       <div className="flex flex-col gap-3">
         {s && (
           <div className="rounded-[10px] border bg-card px-4 py-3">
             <div className="flex flex-wrap items-center gap-2.5">
-              <StatusBadge running={s.state === "training"}>{pick(s, "pill")}</StatusBadge>
+              <StatusBadge>{pick(s, "pill")}</StatusBadge>
               {pick(s, "title") && <span className="text-sm font-semibold text-foreground">{pick(s, "title")}</span>}
             </div>
             <p className="mt-2 max-w-[860px] text-sm leading-relaxed text-foreground/80">{pick(s, "text")}</p>

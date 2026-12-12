@@ -15,7 +15,7 @@ export function Insights({ p }: { p: Progress | null }) {
   if (!p) return null
   const ins = lang === "zh" ? p.insights_zh : p.insights
   const stale = p.freshness?.blocks?.notes?.stale
-  const cards = [["finding", tr("Observed strengths", "当前有效范围")], ["bottleneck", tr("Observed limits", "当前局限")], ["next", tr("Ongoing experiments", "当前实验")]] as const
+  const cards = [["finding", tr("Observed strengths", "当前有效范围")], ["bottleneck", tr("Observed limits", "当前局限")], ["next", tr("Experiment notes", "实验记录")]] as const
   const tl = p.timeline || []
   const item = (e: (typeof tl)[number], i: number) => (
     <li key={i} className="grid gap-0.5 border-t py-2.5 text-sm first:border-t-0 sm:grid-cols-[120px_1fr] sm:gap-3">
