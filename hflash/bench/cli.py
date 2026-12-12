@@ -10,12 +10,12 @@ from typing import Any, Optional, Sequence
 import torch
 
 from hflash.bench.audit import audit_suite_anchors, conform
-from hflash.bench.pack import read_manifest, thaw_pack, verify_pack_against_manifest
+from hflash.bench.pack import read_manifest, sha256_file, thaw_pack, verify_pack_against_manifest
 from hflash.bench.plugin import BUILTIN_CONTROLLERS, build_controller
 from hflash.bench.runner import PrivilegedRunner, PublicRunner
 from hflash.bench.scale import BENCH_VERSION, FrozenScale, dumps_strict
 from hflash.bench.suites import build_suite_batches, get_suite, leaderboard_suites, list_suites
-from hflash.control.oracle import compute_frozen_oracle_anchor
+from hflash.control.oracle import compute_batch_sha256, compute_frozen_oracle_anchor
 
 
 def _cmd_list(args: argparse.Namespace) -> int:
@@ -72,6 +72,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
 def _cmd_eval(args: argparse.Namespace) -> int:
     spec = get_suite(args.suite)
     official = False
+    mf: Optional[dict[str, Any]] = None
 
     if args.pack:
         if args.manifest:
@@ -101,7 +102,25 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     res = runner.run(batches, ctl, steps=steps)
 
     if args.refs:
-        refs = json.loads(Path(args.refs).read_text(encoding="utf-8"))
+        refs_path = Path(args.refs)
+        refs = json.loads(refs_path.read_text(encoding="utf-8"))
+        # Strict official verification: verify refs SHA-256 against manifest (if recorded) & batch_sha256 match
+        if official:
+            if mf is not None:
+                suite_entry = (mf.get("suites") or {}).get(spec.name, {})
+                exp_refs_sha = suite_entry.get("refs_sha256")
+                if exp_refs_sha:
+                    act_refs_sha = sha256_file(refs_path)
+                    if act_refs_sha.lower() != str(exp_refs_sha).strip().lower():
+                        raise SystemExit(
+                            f"Refs verification failed for {spec.name!r}: expected {str(exp_refs_sha)[:16]}..., "
+                            f"got {act_refs_sha[:16]}..."
+                        )
+            ref_bsha = str(refs.get("batch_sha256") or "")
+            if ref_bsha and ref_bsha != compute_batch_sha256(batches):
+                official = False
+            if steps != int(spec.steps_per_window) or len(batches) != int(spec.n_windows) or is_priv:
+                official = False
     else:
         official = False
         refs = compute_frozen_oracle_anchor(batches, steps=steps, suite_name=spec.name, include_hold=True)

@@ -342,6 +342,11 @@ def build_suite_batches(
     if spec.unpaired:
         for b in batches:
             b.meta["unpaired"] = True
+    if spec.track == "cascade":
+        for b in batches:
+            b.meta["cascade_2rate"] = True
+            b.meta["cascade_fast_every"] = 1
+            b.meta["cascade_slow_every"] = 4
     return batches
 
 

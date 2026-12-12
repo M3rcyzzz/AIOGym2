@@ -53,10 +53,15 @@ def export_replay(
     n_steps = int(steps if steps is not None else HORIZON)
     c = batch.c
 
-    n_rows = int((c["rowm"][i] > 0.5).sum().item())
-    n_mvs = int((c["mvm"][i] > 0.5).sum().item())
-    row_slice = slice(0, n_rows if n_rows > 0 else batch.ncv)
-    mv_slice = slice(0, n_mvs if n_mvs > 0 else batch.nmv)
+    active_rows = (c["rowm"][i] > 0.5).nonzero().flatten().tolist()
+    if not active_rows:
+        active_rows = list(range(batch.ncv))
+    active_mvs = (c["mvm"][i] > 0.5).nonzero().flatten().tolist()
+    if not active_mvs:
+        active_mvs = list(range(batch.nmv))
+
+    def _pick(seq: list[Any], idxs: list[int]) -> list[Any]:
+        return [seq[idx] for idx in idxs]
 
     def _role(r: int) -> str:
         if float(c["trk"][i, r]) > 0.5:
@@ -104,17 +109,19 @@ def export_replay(
         if sk >= BIG:
             continue
         t_seg = batch.task(torch.full((batch.n,), e, dtype=torch.long, device=batch.device))
-        lo_s = [None if abs(float(v)) > 1e5 else round(float(v), 5) for v in t_seg["lo"][i, row_slice].tolist()]
-        hi_s = [None if abs(float(v)) > 1e5 else round(float(v), 5) for v in t_seg["hi"][i, row_slice].tolist()]
+        lo_all = t_seg["lo"][i].tolist()
+        hi_all = t_seg["hi"][i].tolist()
+        lo_s = [None if abs(float(lo_all[r])) > 1e5 else round(float(lo_all[r]), 5) for r in active_rows]
+        hi_s = [None if abs(float(hi_all[r])) > 1e5 else round(float(hi_all[r]), 5) for r in active_rows]
         segments.append(
             {
                 "k": sk,
                 "lo": lo_s,
                 "hi": hi_s,
-                "weight": _round_list(t_seg["cvw"][i, row_slice].tolist(), 3),
-                "u_lo": _round_list(t_seg["ulo"][i, mv_slice].tolist(), 4),
-                "u_hi": _round_list(t_seg["uhi"][i, mv_slice].tolist(), 4),
-                "reachable": _round_list(t_seg["rtgt"][i, row_slice].tolist(), 5),
+                "weight": _round_list(_pick(t_seg["cvw"][i].tolist(), active_rows), 3),
+                "u_lo": _round_list(_pick(t_seg["ulo"][i].tolist(), active_mvs), 4),
+                "u_hi": _round_list(_pick(t_seg["uhi"][i].tolist(), active_mvs), 4),
+                "reachable": _round_list(_pick(t_seg["rtgt"][i].tolist(), active_rows), 5),
             }
         )
         if e >= 1 and int(batch.kinds[i, e].item()) >= 0:
@@ -128,40 +135,43 @@ def export_replay(
 
     pub_runner = PublicRunner(units=units, unpaired=unpaired)
     priv_runner = PrivilegedRunner(units=units, unpaired=unpaired)
+    # Run ONLY the selected episode `i` (up to 64x faster than simulating the entire batch!)
+    sub_batch = batch if batch.n == 1 else batch.select_units([i])
 
     ctl_out: dict[str, Any] = {}
     for name, ctl in controllers.items():
         is_priv = bool(getattr(ctl, "PRIVILEGED", False))
         runner = priv_runner if is_priv else pub_runner
-        res = runner.run([batch], ctl, steps=n_steps, trace_indices=[i])
+        # If controller holds a pre-bound batch-wide model (e.g. StaticMPC/AdaptiveMPC with batch.n > 1),
+        # fall back to full batch unless batch.n == 1 so stateful batch-size-N controllers stay compatible.
+        use_full = (batch.n > 1) and hasattr(ctl, "model") and getattr(getattr(ctl, "model", None), "S_pub", None) is not None and int(ctl.model.S_pub.shape[0]) == batch.n
+        run_b = batch if use_full else sub_batch
+        t_idx = i if use_full else 0
+        res = runner.run([run_b], ctl, steps=n_steps, trace_indices=[t_idx])
         assert res.trace is not None
-        unit_l = float(res.unit_losses[i].item())
+        unit_l = float(res.unit_losses[t_idx].item())
         entry: dict[str, Any] = {
             "privileged": is_priv,
             "mean_loss": round(unit_l, 6),
-            "failed": bool(res.failed[0, i].item()),
-            "tripped": bool(res.tripped[0, i].item()),
-            "y_true": [_round_list(step["y_true"][0][row_slice], 5) for step in res.trace],
-            "y_meas": [_round_list(step["y_meas"][0][row_slice], 5) for step in res.trace],
-            "target": [_round_list(step["target"][0][row_slice], 5) for step in res.trace],
-            "ref": [_round_list(step["ref"][0][row_slice], 5) for step in res.trace],
-            "ok_lo": [_round_list(step["ok_lo"][0][row_slice], 5) for step in res.trace],
-            "ok_hi": [_round_list(step["ok_hi"][0][row_slice], 5) for step in res.trace],
-            "u": [_round_list(step["u"][0][mv_slice], 4) for step in res.trace],
-            "outside": [step["outside"][0][row_slice] for step in res.trace],
+            "failed": bool(res.failed[0, t_idx].item()),
+            "tripped": bool(res.tripped[0, t_idx].item()),
+            "y_true": [_round_list(_pick(step["y_true"][0], active_rows), 5) for step in res.trace],
+            "y_meas": [_round_list(_pick(step["y_meas"][0], active_rows), 5) for step in res.trace],
+            "target": [_round_list(_pick(step["target"][0], active_rows), 5) for step in res.trace],
+            "ref": [_round_list(_pick(step["ref"][0], active_rows), 5) for step in res.trace],
+            "ok_lo": [_round_list(_pick(step["ok_lo"][0], active_rows), 5) for step in res.trace],
+            "ok_hi": [_round_list(_pick(step["ok_hi"][0], active_rows), 5) for step in res.trace],
+            "u": [_round_list(_pick(step["u"][0], active_mvs), 4) for step in res.trace],
+            "outside": [_pick(step["outside"][0], active_rows) for step in res.trace],
             "loss": [round(float(step["loss"][0]), 5) for step in res.trace],
         }
         if scale is not None and scale.hold_losses.size == batch.n:
-            card = scale.scorecard(
-                res.unit_losses,
-                safe_pct=res.safe_pct,
-                in_spec_pct=res.in_spec_pct,
-                controller=name,
-                privileged=is_priv,
-                official=False,
-                n_bootstrap=200,
+            from hflash.bench.scale import per_unit_recovery
+
+            _, shaped_i, _ = per_unit_recovery(
+                [unit_l], [float(scale.hold_losses[i])], [float(scale.oracle_losses[i])], tau_floor=scale.tau_floor
             )
-            entry["aiogym_score"] = card["per_unit_score"][i]
+            entry["aiogym_score"] = round(float(shaped_i[0]), 4)
         ctl_out[name] = entry
 
     payload: dict[str, Any] = {

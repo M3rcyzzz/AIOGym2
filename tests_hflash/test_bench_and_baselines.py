@@ -1370,3 +1370,109 @@ def test_control_pr2_cufft_ss_and_bugfixes():
     assert torch.isnan(ampc._y_free[0]).all() and torch.isfinite(ampc._y_free[1]).all()
     act_after = ampc.act(observe(b_a, sta, 5))
     assert torch.isfinite(act_after).all()
+
+
+def test_pr5_bench_integrity_metrics_and_replay_fixes(tmp_path):
+    import json
+    from hflash.bench.cli import main as bench_cli_main
+    from hflash.bench.pack import freeze_pack, write_manifest
+    from hflash.bench.replay import export_replay
+    from hflash.bench.runner import PublicRunner, changed_k
+    from hflash.bench.scale import FrozenScale, dumps_strict
+    from hflash.bench.suites import build_suite_batches
+    from hflash.control.oracle import compute_batch_sha256
+    from hflash.core.types import FaultSpec
+    from hflash.plants.mech_builder import build_mech
+
+    # 1. compute_batch_sha256 detects mutations in c, start, perms, faults, and mech_groups
+    b0 = make_mimo_linear_batch(n=2, nseg=2, sp_step1=0.14, seg1_k=5, seed=202631)
+    h0 = compute_batch_sha256([b0])
+    b_c = make_mimo_linear_batch(n=2, nseg=2, sp_step1=0.14, seg1_k=5, seed=202631)
+    b_c.c["slew"] = b_c.c["slew"] * 1.1
+    assert compute_batch_sha256([b_c]) != h0
+    f1 = FaultSpec.from_single(batch_size=2, ncv=4, nmv=2, kind="stick", k0=4, dur=6, mv_idx=0)
+    assert compute_batch_sha256([b0.with_faults(f1)]) != h0
+
+    # 2. changed_k detects active faults AND mechanistic g.P shifts; pre/post NaN masking + TV metric + median_score
+    b_flt = b0.with_faults(f1)
+    kc_flt = changed_k(b_flt)
+    assert bool((kc_flt == 4).all()), f"changed_k must catch fault onset k0=4, got {kc_flt}"
+
+    bm = build_mech(2, seed=202632, plants=("qtank",), dims=(12, 5, 2, 2), nseg=3, fast_train=True)
+    # Force a deterministic g.P shift on unit 0 at seg 1 only
+    bm.mech_groups[0].P[0, 1:, :] = bm.mech_groups[0].P[0, 0:1, :] * 1.05 + 0.01
+    bm.mech_groups[0].P[1, 1:, :] = bm.mech_groups[0].P[1, 0:1, :]
+    bm.P[:, 1:, :] = bm.P[:, 0:1, :]
+    bm.seg_k[:, 1] = 6
+    bm.k_first.zero_()
+    kc_m = changed_k(bm)
+    assert int(kc_m[0].item()) == 6 and int(kc_m[1].item()) > 1000
+
+    res_m = PublicRunner().run([bm], Hold(), steps=12)
+    assert res_m.unit_tv is not None and abs(res_m.mean_tv) < 1e-9
+    # Unit 1 has NO post-event steps -> post_event_losses[1] must be NaN (not 0.0!), and scorecard stays strict JSON!
+    assert res_m.post_event_losses is not None and bool(torch.isnan(res_m.post_event_losses[1]))
+    sc_m = FrozenScale.from_anchors([10.0, 20.0], [2.0, 4.0], suite="pr5-test")
+    card_m = sc_m.scorecard(
+        [5.0, 12.0],
+        safe_pct=res_m.safe_pct,
+        in_spec_pct=res_m.in_spec_pct,
+        pre_event_losses=res_m.pre_event_losses,
+        post_event_losses=res_m.post_event_losses,
+    )
+    assert "median_score" in card_m and "max_unit_score" in card_m
+    assert card_m["slices"]["post_event"]["n_units"] == 1
+    assert json.loads(dumps_strict(card_m))["suite"] == "pr5-test"
+
+    # 3. export_replay handles non-contiguous active slots cleanly and runs single-unit fast path
+    b_perm = make_mimo_linear_batch(n=4, nseg=2, sp_step1=0.12, seg1_k=4, seed=202633)
+    b_perm.c["rowm"][2, 1] = 0.0  # make active rows non-contiguous: [0, 2, 3]
+    rep = export_replay(b_perm, {"hold": Hold()}, index=2, steps=8)
+    assert len(rep["struct"]["rows"]) == 3
+    assert len(rep["controllers"]["hold"]["y_true"][0]) == 3
+    assert len(rep["segments"][0]["lo"]) == 3
+
+    # 4. CLI strict official verification: rejects truncated steps, mismatched batch_sha256, or privileged controllers
+    pack_p = tmp_path / "synth12.npz"
+    entry = freeze_pack([b0], pack_p, suite_name="synth-12x5")
+    mf_p = tmp_path / "manifest.json"
+    write_manifest(mf_p, {"suites": {"synth-12x5": entry}})
+    refs_p = tmp_path / "refs.json"
+    refs_p.write_text(
+        dumps_strict(
+            {
+                "suite": "synth-12x5",
+                "batch_sha256": "deadbeef",
+                "hold_losses": [10.0, 10.0],
+                "oracle_losses": [2.0, 2.0],
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_p = tmp_path / "card.json"
+    rc = bench_cli_main(
+        [
+            "eval",
+            "--suite",
+            "synth-12x5",
+            "--ctl",
+            "hold",
+            "--pack",
+            str(pack_p),
+            "--manifest",
+            str(mf_p),
+            "--refs",
+            str(refs_p),
+            "--steps",
+            "8",
+            "--out",
+            str(out_p),
+        ]
+    )
+    assert rc == 0
+    card_cli = json.loads(out_p.read_text(encoding="utf-8"))
+    assert card_cli["official"] is False, "Mismatched batch_sha256 + truncated steps must NOT be stamped official=True!"
+
+    # 5. cascade-2rate carries explicit two-rate metadata
+    cb = build_suite_batches("cascade-2rate", n_units=2, n_windows=1, seed=509_001)
+    assert cb[0].meta.get("cascade_2rate") is True and cb[0].meta.get("cascade_slow_every") == 4
