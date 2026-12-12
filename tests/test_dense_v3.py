@@ -1108,6 +1108,109 @@ def test_v4_mv_gram_pure_rl_crisis_fork_and_sign_corrupt(tmp_path):
     assert float(pol.blocks[0].z_gram_bias.weight.abs().max().item()) > 0.0
 
 
+def test_v41_plant_gate_safe_hold_and_sign_reverse_rl(tmp_path):
+    torch.manual_seed(103)
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    lags = (1, 2, 4, 8)
+    net = DenseAPCNetV3(d=64, n_layers=2, n_heads=4, d_pair=16, window=24, lags=lags, pair_lags=lags).to(dev)
+    with torch.no_grad():
+        net.mu_coarse[-1].weight.normal_(0.0, 0.08)
+        net.plant_gate[-1].weight.normal_(0.0, 0.10)
+        net.plant_gate[-1].bias.fill_(-0.4)
+    net.eval()
+    assert _contains_forbidden_ref(DenseAPCControllerV3(net, device=dev, amp=False)) is None
+
+    # 1. Exact forward_seq == forward_step parity with non-zero plant_gate & masked CVs
+    B, T, ncv, nmv = 2, 20, 8, 4
+    cv_f = torch.randn(B, T, ncv, 20, device=dev)
+    mv_f = torch.randn(B, T, nmv, 8, device=dev)
+    pair = (torch.rand(B, T, ncv, nmv, device=dev) > 0.65).float()
+    cm = torch.ones(B, T, ncv, device=dev)
+    mm = torch.ones(B, T, nmv, device=dev)
+    cm[:, :, -2:] = 0.0
+    mm[:, :, -1] = 0.0
+    with torch.no_grad():
+        mu_seq = net.forward_seq(cv_f, mv_f, pair, cm, mm)[0]
+        st, mus = None, []
+        for t in range(T):
+            mu_t, _, _, _, _, st = net.forward_step(cv_f[:, t], mv_f[:, t], pair[:, t], cm[:, t], mm[:, t], st)
+            mus.append(mu_t)
+        assert float((mu_seq - torch.stack(mus, dim=1)).abs().max().item()) < 1e-4
+
+    # 2. Zero-init warm-start identity from v4 checkpoint (missing plant_gate)
+    base = DenseAPCNetV3(d=64, n_layers=2, n_heads=4, d_pair=16, window=24, lags=lags, pair_lags=lags).to(dev)
+    with torch.no_grad():
+        base.mu_coarse[-1].weight.normal_(0.0, 0.08)
+    base.eval()
+    sd_v4 = {k: v.clone() for k, v in base.state_dict().items() if "plant_gate" not in k}
+    ckpt_p = tmp_path / "v4_compat.pt"
+    torch.save({"arch": "dense_apc_v3", "policy_cfg": base.config(), "policy": sd_v4, "meta": {}}, ckpt_p)
+    loaded, _ = load_dense_v3_policy(str(ckpt_p), device=dev)
+    with torch.no_grad():
+        assert float((base.forward_seq(cv_f, mv_f, pair, cm, mm)[0] - loaded.forward_seq(cv_f, mv_f, pair, cm, mm)[0]).abs().max().item()) < 1e-5
+
+    # 3. Verify Safe-Hold (g=K-1 -> 0.0 after t>=4 on k0=0 and t>=0 on k0>0) & Sign-Reverse (g=K-2) + plant_gate grads
+    fac = NoDiffEnvFactory(
+        mixture="stage13_h5",
+        size_weights=[(12, 5, 1.0)],
+        batch_by_size={(12, 5): 4},
+        mech_prob=0.0,
+        unpaired_prob=0.0,
+        teacher_mode=None,
+        precompute_baselines=False,
+        base_seed=20_000_119,
+    )
+    ready = fac.build_one(force_mech=False)
+    pol = DenseAPCNetV3(d=64, n_layers=2, n_heads=4, d_pair=16, window=48, lags=lags, pair_lags=lags).to(dev)
+    with torch.no_grad():
+        pol.mu_coarse[-1].weight.normal_(0.0, 0.15)
+    pol_ema = copy.deepcopy(pol).to(dev)
+    aux = AuxWorldHeadsV3(d=64, d_pair_in=16, d_pair=32).to(dev)
+    opt = build_muon_adamw(pol, aux, lr=5e-4)
+
+    ep = collect_base_and_tree(
+        ready,
+        pol,
+        steps=144,
+        device=dev,
+        amp=False,
+        mode="policy",
+        base_noise_scale=0.0,
+        no_oracle_tree=True,
+        crisis_fork=True,
+        do_tree=True,
+        n_forks=2,
+        fork_batch=2,
+        fork_k=8,
+        fork_horizon=24,
+        rng=torch.Generator().manual_seed(41),
+    )
+    rec0, rec1 = ep["tree_records"][0], ep["tree_records"][1]
+    assert rec0["k0"] == 0 and rec1["k0"] > 0
+    # On k0=0, Safe-Hold branch (g=7) is exactly 0.0 for t >= 4; on k0>0, exactly 0.0 for ALL t >= 0!
+    assert float(rec0["a_exec"][:, 7, 4:].abs().max().item()) == 0.0
+    assert float(rec1["a_exec"][:, 7, :].abs().max().item()) == 0.0
+
+    st_r = train_tree_rl_step(
+        pol,
+        pol_ema,
+        opt,
+        ep,
+        ep["tree_records"],
+        micro_units=1,
+        ppo_coef=0.55,
+        awr_coef=0.65,
+        kl_coef=0.10,
+        snap_old_lp=True,
+        max_branch_chunk=2,
+        amp=False,
+        device=dev,
+    )
+    assert torch.isfinite(torch.tensor(st_r["l_ppo"]))
+    assert float(pol.plant_gate[-1].weight.abs().max().item()) > 0.0
+
+
+
 
 
 

@@ -1132,10 +1132,11 @@ class DenseAPCNetV3(nn.Module):
         )
         self.final_norm = RMSNorm(d)
 
-        # Dual-scale precision policy mean + pure-neural multiplicative amplitude gate + learned exploration std
+        # Dual-scale precision policy mean + pure-neural local/plant-wide amplitude gates + learned exploration std
         self.mu_coarse = nn.Sequential(nn.Linear(d, d // 2), nn.SiLU(), nn.Linear(d // 2, 1))
         self.mu_fine = nn.Sequential(nn.Linear(d, d // 2), nn.SiLU(), nn.Linear(d // 2, 1))
         self.mu_gate = nn.Sequential(nn.Linear(d, d // 2), nn.SiLU(), nn.Linear(d // 2, 1))
+        self.plant_gate = nn.Sequential(nn.Linear(2 * d, d // 2), nn.SiLU(), nn.Linear(d // 2, 1))
         self.log_std_head = nn.Sequential(nn.Linear(d, d // 2), nn.SiLU(), nn.Linear(d // 2, 1))
         nn.init.zeros_(self.mu_coarse[-1].weight)
         nn.init.zeros_(self.mu_coarse[-1].bias)
@@ -1143,6 +1144,8 @@ class DenseAPCNetV3(nn.Module):
         nn.init.zeros_(self.mu_fine[-1].bias)
         nn.init.zeros_(self.mu_gate[-1].weight)
         nn.init.zeros_(self.mu_gate[-1].bias)
+        nn.init.zeros_(self.plant_gate[-1].weight)
+        nn.init.zeros_(self.plant_gate[-1].bias)
         nn.init.zeros_(self.log_std_head[-1].weight)
         nn.init.constant_(self.log_std_head[-1].bias, -2.2)
 
@@ -1169,8 +1172,20 @@ class DenseAPCNetV3(nn.Module):
         on = torch.cat((cv_mask, mv_mask), dim=-1)
         return x * on[..., None], on
 
-    def _readout(self, h_mv: torch.Tensor, mv_mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        damp = 2.0 * torch.sigmoid(self.mu_gate(h_mv)[..., 0])
+    def _readout(
+        self,
+        h_cv: torch.Tensor,
+        h_mv: torch.Tensor,
+        cv_mask: torch.Tensor,
+        mv_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # Size-invariant plant-wide CV alarm pool (max + mean over active CVs, zero 1/N dilution!)
+        cm_ok = (cv_mask > 0.5)[..., None]
+        has_cv = (cv_mask.sum(dim=-1, keepdim=True) > 0.5).to(h_cv.dtype)
+        cv_max = h_cv.masked_fill(~cm_ok, -1e4).amax(dim=-2) * has_cv
+        cv_mean = (h_cv * cv_mask[..., None]).sum(dim=-2) / cv_mask.sum(dim=-1, keepdim=True).clamp_min(1.0)
+        p_logit = self.plant_gate(torch.cat((cv_max, cv_mean), dim=-1))  # (..., 1)
+        damp = 2.0 * torch.sigmoid(self.mu_gate(h_mv)[..., 0] + p_logit)
         mu = damp * (self.mu_coarse(h_mv)[..., 0] + 0.15 * torch.tanh(self.mu_fine(h_mv)[..., 0])) * mv_mask
         log_std = self.log_std_head(h_mv)[..., 0].clamp(LOG_STD_MIN, LOG_STD_MAX) * mv_mask + (-2.2) * (1.0 - mv_mask)
         return mu, log_std
@@ -1303,7 +1318,7 @@ class DenseAPCNetV3(nn.Module):
         x = self.final_norm(x) * on[..., None]
         h_cv = x[:, :, :ncv]
         h_mv = x[:, :, ncv:]
-        mu, log_std = self._readout(h_mv, mv_mask)
+        mu, log_std = self._readout(h_cv, h_mv, cv_mask, mv_mask)
         return mu, log_std, h_cv, h_mv, z_pair, gru_hn, ms_end, pair_end
 
     def forward_step(
@@ -1362,7 +1377,7 @@ class DenseAPCNetV3(nn.Module):
         x = self.final_norm(x) * on[..., None]
         h_cv = x[:, 0, :ncv]
         h_mv = x[:, 0, ncv:]
-        mu, log_std = self._readout(h_mv, mv_mask)
+        mu, log_std = self._readout(h_cv, h_mv, cv_mask, mv_mask)
         return (
             mu,
             log_std,
@@ -1557,6 +1572,7 @@ def load_dense_v3_policy(path: str, device: torch.device | str = "cpu") -> tuple
         "mv_gram",
         "gram_",
         "z_gram_bias",
+        "plant_gate",
     )
     if unexpected or any(not any(tag in k for tag in allowed_new) for k in missing):
         raise RuntimeError(f"Incompatible DenseAPCNetV3 checkpoint: missing={missing} unexpected={unexpected}")

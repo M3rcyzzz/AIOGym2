@@ -140,8 +140,19 @@ def build_muon_adamw(
         "mv_gram",
         "gram_",
         "z_gram_bias",
+        "plant_gate",
     )
-    non_muon_prefixes = ("cv_enc", "mv_enc", "type_emb", "gru", "mu_coarse", "mu_fine", "mu_gate", "log_std_head")
+    non_muon_prefixes = (
+        "cv_enc",
+        "mv_enc",
+        "type_emb",
+        "gru",
+        "mu_coarse",
+        "mu_fine",
+        "mu_gate",
+        "plant_gate",
+        "log_std_head",
+    )
 
     for name, p in policy.named_parameters():
         if not p.requires_grad:
@@ -960,10 +971,10 @@ def collect_base_and_tree(
         br_losses = torch.zeros(BK, H_f, dtype=torch.float32, device=sim_dev)
         br_dead = torch.zeros(BK, dtype=torch.bool, device=sim_dev)
 
-        has_wide_br = bool(no_oracle_tree and K_pol >= 6)
+        has_rev_br = bool(no_oracle_tree and K_pol >= 6)
         has_damp_br = K_pol >= 5
         damp_g = (K_pol - 1) if no_oracle_tree else (K_pol - 2)
-        wide_g = (K_pol - 2) if has_wide_br else -1
+        rev_g = (K_pol - 2) if has_rev_br else -1
 
         for t in range(H_f):
             kt = k0 + t
@@ -993,16 +1004,31 @@ def collect_base_and_tree(
 
             is_det = br_ids_pol == 0
             is_damp = (br_ids_pol == damp_g) if has_damp_br else torch.zeros_like(is_det)
-            is_wide = (br_ids_pol == wide_g) if has_wide_br else torch.zeros_like(is_det)
+            is_rev = (br_ids_pol == rev_g) if has_rev_br else torch.zeros_like(is_det)
             is_hyb = (br_ids_pol == (K_pol - 1)) if (not no_oracle_tree) else torch.zeros_like(is_det)
             blind_probe_m = (~sub_told_dev[pol_idx_dev]) & (kt < blind_probe_steps)
             std_base = torch.where(blind_probe_m[:, None], (std_pf * 1.8).clamp(0.14, 0.45), std_pf)
-            if has_wide_br:
-                std_base = torch.where(is_wide[:, None], (std_pf * 2.5).clamp(0.32, 0.70), std_base)
-            std_eff = torch.where((is_det | is_damp)[:, None], torch.zeros_like(std_pf), std_base)
+            std_eff = torch.where((is_det | is_damp | is_rev)[:, None], torch.zeros_like(std_pf), std_base)
             a_raw_p = (mu_pf + std_eff * eps_br).clamp(-4.0, 4.0)
             a_can_p = torch.tanh(a_raw_p) * mm_p
-            if has_damp_br and bool(is_damp.any()):
+            if no_oracle_tree:
+                # 100% realizable survival & sign-reversal branches:
+                #   - When k0 == 0 and t < 4, gently probe (0.20*a_det) first so the plant causally reveals
+                #     its response in dy/z_pair/plant_gate before switching to Safe-Hold (0.0) or Sign-Reverse (-0.35*a_det)!
+                early_probe = (k0 == 0) and (t < 4)
+                if has_rev_br and bool(is_rev.any()):
+                    rev_mult = 0.20 if early_probe else -0.35
+                    a_rev_can = (rev_mult * torch.tanh(mu_pf)).clamp(-0.995, 0.995) * mm_p
+                    a_can_p = torch.where(is_rev[:, None], a_rev_can, a_can_p)
+                    a_raw_p = torch.where(is_rev[:, None], torch.atanh(a_rev_can.clamp(-0.995, 0.995)), a_raw_p)
+                if has_damp_br and bool(is_damp.any()):
+                    if early_probe:
+                        a_hold_can = (0.20 * torch.tanh(mu_pf)).clamp(-0.995, 0.995) * mm_p
+                    else:
+                        a_hold_can = torch.zeros_like(a_can_p)
+                    a_can_p = torch.where(is_damp[:, None], a_hold_can, a_can_p)
+                    a_raw_p = torch.where(is_damp[:, None], torch.atanh(a_hold_can.clamp(-0.995, 0.995)), a_raw_p)
+            elif has_damp_br and bool(is_damp.any()):
                 a_damp_can = (0.35 * torch.tanh(mu_pf)).clamp(-0.995, 0.995) * mm_p
                 a_can_p = torch.where(is_damp[:, None], a_damp_can, a_can_p)
                 a_raw_p = torch.where(is_damp[:, None], torch.atanh(a_damp_can.clamp(-0.995, 0.995)), a_raw_p)
@@ -1080,7 +1106,7 @@ def collect_base_and_tree(
             )
             gap_w = (1.0 + 3.0 * F.relu(70.0 - S_det) / 70.0 + 2.5 * trip_det).clamp(1.0, 6.0)
             oracle_gap_vals.append(float((J_det / hs_f).mean().item()))
-            n_ppo_br = (K_pol - 2) if has_wide_br else ((K_pol - 1) if has_damp_br else K_pol)
+            n_ppo_br = (K_pol - 2) if has_rev_br else ((K_pol - 1) if has_damp_br else K_pol)
         else:
             J_orc = J_mean[:, K - 1]
             trip_orc = dead_bk[:, K - 1]
@@ -1119,8 +1145,16 @@ def collect_base_and_tree(
         if not no_oracle_tree:
             # Never allow hybrid oracle branch into AWR when FastCausalOracle failed/tripped on this unit!
             J_pol[:, K_pol - 1] = torch.where(orc_ok, J_pol[:, K_pol - 1], torch.full_like(J_pol[:, K_pol - 1], 1e9))
-        # Gate damped self-policy branch strictly to tripping or failing units (J_det > 0.70 * hold)
-        if has_damp_br:
+        # Gate survival (Safe-Hold / damped) & Sign-Reverse branches strictly to fragile/losing units
+        # so healthy high-scoring units are 100% untouched (zero over-damping)!
+        if no_oracle_tree:
+            fragile_det = (trip_det > 0.5) | (J_det > 0.85 * hs_f)
+            if has_rev_br:
+                J_pol[:, rev_g] = torch.where(fragile_det, J_pol[:, rev_g], torch.full_like(J_pol[:, rev_g], 1e9))
+            if has_damp_br:
+                hold_helps = fragile_det & (J_pol[:, damp_g] < 0.85 * J_det)
+                J_pol[:, damp_g] = torch.where(hold_helps, J_pol[:, damp_g], torch.full_like(J_pol[:, damp_g], 1e9))
+        elif has_damp_br:
             fragile_det = (trip_det > 0.5) | (J_det > 0.70 * hs_f)
             J_pol[:, damp_g] = torch.where(fragile_det, J_pol[:, damp_g], torch.full_like(J_pol[:, damp_g], 1e9))
         best_g = J_pol.argmin(dim=1)  # (Bf,)
@@ -1135,8 +1169,14 @@ def collect_base_and_tree(
                 torch.full_like(J_best, -100.0),
                 (100.0 * (hs_f - J_best) / hs_f).clamp(-100.0, 110.0),
             )
-            awr_raw = ((S_best - S_det) / 25.0).clamp(0.25, 2.5) * won.float()
-            awr_w = torch.where(saved_trip, torch.full_like(awr_raw, 2.5), awr_raw)
+            rescued_blowup = won & (
+                saved_trip | ((S_det < -15.0) & (S_best > S_det + 20.0) & ((best_g == damp_g) | (best_g == rev_g)))
+            )
+            # Zero out conflicting blowing-up PPO advantages on rescued units so 100% of signal goes to Safe-Hold/Reverse!
+            if bool(rescued_blowup.any()):
+                adv_full[rescued_blowup] = 0.0
+            awr_raw = ((S_best - S_det) / 25.0).clamp(0.25, 3.5) * won.float()
+            awr_w = torch.where(saved_trip | rescued_blowup, awr_raw.clamp_min(2.5), awr_raw)
         else:
             awr_raw = ((J_det - J_best) / (J_det - J_ref).abs().clamp_min(0.5)).clamp(0.20, 2.0) * won.float()
             awr_w = torch.where(saved_trip, torch.full_like(awr_raw, 2.0), awr_raw)
@@ -1744,9 +1784,12 @@ def train_tree_rl_step(
                         w_win = (awr_w[wi] * gap_w[wi])[:, None, None] * b_mm[wi, gi]
                         l_awr = (F.smooth_l1_loss(a_det_win, a_tgt_win, beta=0.08, reduction="none") * w_win).sum() / awr_denom
 
-                # 3. Bounded action-space trust region to EMA + Target-Std anchor (eliminates std drift to ceiling!)
+                # 3. Bounded action-space trust region to EMA + Target-Std anchor
+                #    Relax EMA trust-region to 0.10x on rescued blowup/trip units (`awr_w > 1.5`) so
+                #    a blowing-up EMA never chains the policy back into a runaway loop!
+                kl_u_w = torch.where(awr_w > 1.5, torch.full_like(awr_w, 0.10), torch.ones_like(awr_w))[:, None, None, None]
                 kl_j = (torch.tanh(mu) - torch.tanh(mu_ema)).square() + 0.15 * (lstd - lstd_ema).square()
-                l_kl = (kl_j * b_mm).sum() / kl_denom
+                l_kl = (kl_j * kl_u_w * b_mm).sum() / kl_denom
                 l_std = ((lstd - target_lstd).square() * b_mm).sum() / kl_denom
 
                 loss = (
@@ -2016,6 +2059,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             "mv_gram",
             "gram_",
             "z_gram_bias",
+            "plant_gate",
         )
         if unexp_p or unexp_e or any(not any(t in k for t in allowed_new) for k in miss_p + miss_e):
             raise RuntimeError(f"Incompatible resume ckpt: missing={miss_p} unexpected={unexp_p}")
