@@ -307,6 +307,8 @@ def test_m2_mech_dev_rollout_and_deep_6layer_parity():
         tail_mask_steps=8,
         rng=torch.Generator().manual_seed(7),
     )
-    st_b = train_base_step_m2(net, pol_ema, aux, opt, ep_m, chunk_len=24, micro_batch=1, amp=False, device=dev)
+    st_b = train_base_step_m2(
+        net, pol_ema, aux, opt, ep_m, chunk_len=24, micro_batch=1, oracle_coef=0.8, world_coef=0.5, tr_coef=0.1, amp=False, device=dev
+    )
     st_r = train_tree_rl_step_m2(net, pol_ema, opt, ep_m, ep_m["tree_records"], micro_units=1, snap_old_lp=True, amp=False, device=dev)
     assert torch.isfinite(torch.tensor(st_b["l_world"])) and torch.isfinite(torch.tensor(st_r["l_ppo"]))
