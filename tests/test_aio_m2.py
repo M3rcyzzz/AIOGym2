@@ -1,0 +1,314 @@
+"""Comprehensive tests for AIO M.2 (`OmniPlan`) architecture, pathology curriculum,
+adaptive causal oracle, and long-horizon tail-masked counterfactual RL trainer."""
+from __future__ import annotations
+
+import copy
+
+import torch
+
+import hflash
+from aio.m2_env import (
+    AdaptiveCausalOracleM2,
+    OmniPathologyEnvFactory,
+    evaluate_classical_pathologies_m2,
+    extract_fault_targets_m2,
+)
+from aio.m2_net import (
+    AIOM2Controller,
+    AIOM2Net,
+    AuxWorldHeadsM2,
+    CF_M2,
+    MF_M2,
+    clone_expand_policy_state_m2,
+    encode_public_obs_m2,
+    load_aio_m2_policy,
+    save_aio_m2_ckpt,
+)
+from aio.m2_train import (
+    build_muon_adamw_m2,
+    collect_base_and_tree_m2,
+    train_base_step_m2,
+    train_tree_rl_step_m2,
+)
+from tests.test_dense_v3 import _contains_forbidden_ref
+
+
+def test_m2_obs_invariance_sign_mirror_and_fault_cues():
+    torch.manual_seed(11)
+    B, ncv, nmv = 2, 6, 3
+    y = torch.tensor([[1.0, 2.0, 0.5, 0.0, 3.0, 0.0], [1.0, 1.0, 1.0, 0.0, 0.0, 0.0]])
+    py = torch.tensor([[1.0, 1.8, 0.5, 0.0, 2.5, 0.0], [0.9, 1.0, 1.0, 0.0, 0.0, 0.0]])
+    obs = {
+        "cv_value": y,
+        "cv_prev": py,
+        "cv_target": torch.zeros(B, ncv),
+        "cv_prev_target": torch.zeros(B, ncv),
+        "cv_lo": torch.full((B, ncv), -1.0),
+        "cv_hi": torch.full((B, ncv), 1.0),
+        "cv_band": torch.ones(B, ncv),
+        "cv_tol": torch.tensor([[1.0, 0.05, 1.0, 1.0, 0.1, 1.0]] * B),
+        "cv_mask": torch.tensor([[1.0, 1.0, 1.0, 0.0, 1.0, 0.0]] * B),
+        "cv_is_tracked": torch.tensor([[1.0, 0.0, 1.0, 0.0, 0.0, 0.0]] * B),
+        "cv_is_zone": torch.tensor([[0.0, 1.0, 0.0, 0.0, 1.0, 0.0]] * B),
+        "cv_is_dv": torch.zeros(B, ncv),
+        "cv_known": torch.ones(B, ncv),
+        "cv_age": torch.zeros(B, ncv),
+        "cv_priority": torch.ones(B, ncv),
+        "mv_pos": torch.tensor([[0.2, -0.5, 0.0], [0.5, 0.0, 0.0]]),
+        "mv_prev_pos": torch.tensor([[0.1, -0.5, 0.0], [0.5, 0.0, 0.0]]),
+        "mv_lo": torch.full((B, nmv), -1.0),
+        "mv_hi": torch.full((B, nmv), 1.0),
+        "mv_slew": torch.full((B, nmv), 0.2),
+        "mv_mask": torch.tensor([[1.0, 1.0, 0.0], [1.0, 1.0, 0.0]]),
+        "pairing": torch.zeros(B, ncv, nmv),
+        "gain_sign": torch.tensor([[1.0, -1.0, 0.0], [1.0, 1.0, 0.0]]),
+        "dt": torch.tensor([1.0, 1.0]),
+    }
+    obs["pairing"][:, 0, 0] = 1.0
+    prev_act = torch.tensor([[1.0, -0.8, 0.0], [0.5, 0.0, 0.0]])
+    cv_f, mv_f, pair, cm, mm, s_sgn = encode_public_obs_m2(obs, prev_act)
+    assert cv_f.shape == (B, ncv, CF_M2) and mv_f.shape == (B, nmv, MF_M2)
+    # CV 0 in unit 0 is flat (y == py == 1.0, age == 0, known == 1) -> is_flat (idx 20) == 1.0!
+    assert float(cv_f[0, 0, 20].item()) == 1.0
+    assert float(cv_f[0, 1, 20].item()) == 0.0
+    # CV 0 has pub pair -> has_pub_pair (idx 21) == 1.0; CV 1 has none -> 0.0
+    assert float(cv_f[0, 0, 21].item()) == 1.0 and float(cv_f[0, 1, 21].item()) == 0.0
+    # MV 0 commanded +1.0 but moved (0.2-0.1)/0.2 = +0.5 -> du_slew_can=0.5, act_slip=0.5!
+    assert abs(float(mv_f[0, 0, 8].item()) - 0.5) < 1e-5
+    assert abs(float(mv_f[0, 0, 9].item()) - 0.5) < 1e-5
+    # MV 1 had gain_sign=-1, prev_act=-0.8 -> pa_can=+0.8, du_slew_can=0 -> act_slip=+0.8!
+    assert abs(float(mv_f[0, 1, 9].item()) - 0.8) < 1e-5
+
+    # Exact engineering-unit & offset invariance
+    obs_phys = dict(obs)
+    obs_phys["cv_value"] = 250.0 + 37.5 * obs["cv_value"]
+    obs_phys["cv_prev"] = 250.0 + 37.5 * obs["cv_prev"]
+    obs_phys["cv_target"] = 250.0 + 37.5 * obs["cv_target"]
+    obs_phys["cv_prev_target"] = 250.0 + 37.5 * obs["cv_prev_target"]
+    obs_phys["cv_lo"] = 250.0 + 37.5 * obs["cv_lo"]
+    obs_phys["cv_hi"] = 250.0 + 37.5 * obs["cv_hi"]
+    obs_phys["cv_band"] = 37.5 * obs["cv_band"]
+    obs_phys["cv_tol"] = 37.5 * obs["cv_tol"]
+    obs_phys["mv_pos"] = 10.0 + 50.0 * obs["mv_pos"]
+    obs_phys["mv_prev_pos"] = 10.0 + 50.0 * obs["mv_prev_pos"]
+    obs_phys["mv_lo"] = 10.0 + 50.0 * obs["mv_lo"]
+    obs_phys["mv_hi"] = 10.0 + 50.0 * obs["mv_hi"]
+    obs_phys["mv_slew"] = 50.0 * obs["mv_slew"]
+    cv_p, mv_p, _, _, _, _ = encode_public_obs_m2(obs_phys, prev_act)
+    assert float((cv_f - cv_p).abs().max().item()) < 1e-4
+    assert float((mv_f - mv_p).abs().max().item()) < 1e-4
+
+
+def test_m2_bit_exact_seq_vs_step_prefix_warmup_and_clone_expand(tmp_path):
+    torch.manual_seed(29)
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    lags = (1, 2, 4, 8, 12)
+    net = AIOM2Net(d=64, n_layers=4, n_heads=4, d_pair=16, n_plan_iters=3, window=32, lags=lags, max_lag=12).to(dev)
+    # Give non-zero weights to every zero-init residual head to verify exact parity across ALL modules!
+    with torch.no_grad():
+        net.pair_mem_mid.out_proj[-1].weight.normal_(0.0, 0.08)
+        net.pipe_mem.out_proj[-1].weight.normal_(0.0, 0.08)
+        net.planner.mu_init[-1].weight.normal_(0.0, 0.08)
+        net.planner.mu_fine[-1].weight.normal_(0.0, 0.08)
+        net.planner.mu_gate[-1].weight.normal_(0.0, 0.05)
+        net.planner.plant_gate[-1].weight.normal_(0.0, 0.05)
+        for dm in net.planner.delta_mu:
+            dm[-1].weight.normal_(0.0, 0.08)
+    net.eval()
+
+    # Constitutional zero-formula / zero-privileged check!
+    ctl = AIOM2Controller(net, device=dev, amp=False)
+    assert _contains_forbidden_ref(ctl) is None
+
+    B, T, ncv, nmv = 2, 24, 6, 3
+    cv_f = torch.randn(B, T, ncv, CF_M2, device=dev)
+    mv_f = torch.randn(B, T, nmv, MF_M2, device=dev)
+    pair = (torch.rand(B, T, ncv, nmv, device=dev) > 0.6).float()
+    cm = torch.ones(B, T, ncv, device=dev)
+    mm = torch.ones(B, T, nmv, device=dev)
+    cm[:, :, -1] = 0.0
+    mm[:, :, -1] = 0.0
+
+    with torch.no_grad():
+        mu_seq, ls_seq, hcv_seq, hmv_seq, zp_seq, mus_seq = net.forward_seq(cv_f, mv_f, pair, cm, mm)
+        assert len(mus_seq) == 4  # init + 3 refinement iterations
+        st = None
+        mus, zps = [], []
+        for t in range(T):
+            mu_t, _, _, _, zp_t, st = net.forward_step(cv_f[:, t], mv_f[:, t], pair[:, t], cm[:, t], mm[:, t], st)
+            mus.append(mu_t)
+            zps.append(zp_t)
+            if t == 11:
+                st_cl = clone_expand_policy_state_m2(
+                    st, torch.tensor([1, 0], dtype=torch.long), 2, B_orig=B, N=ncv + nmv, dst_device=dev
+                )
+                assert st_cl is not None and st_cl.pair0 is not None and st_cl.pair_mid is not None and st_cl.pipe is not None
+                assert st_cl.pipe.mv_ring.shape[0] == 4
+                assert float((st_cl.pipe.mv_ring[0] - st.pipe.mv_ring[1]).abs().max().item()) == 0.0
+                assert float((st_cl.ms_ema.e2[2] - st.ms_ema.e2[0]).abs().max().item()) == 0.0
+        assert float((mu_seq - torch.stack(mus, dim=1)).abs().max().item()) < 1e-4
+        assert float((zp_seq - torch.stack(zps, dim=1)).abs().max().item()) < 1e-4
+
+        # Verify warmup_prefix_state bit-exact parity with full step state at t=14!
+        T_pref = 14
+        gh_w, ms_w, p0_w, pp_w, gr_w = net.warmup_prefix_state(
+            cv_f[:, :T_pref], mv_f[:, :T_pref], pair[:, :T_pref], cm[:, :T_pref], mm[:, :T_pref], chunk_len=5
+        )
+        st_ref = None
+        for t in range(T_pref):
+            _, _, _, _, _, st_ref = net.forward_step(cv_f[:, t], mv_f[:, t], pair[:, t], cm[:, t], mm[:, t], st_ref)
+        assert st_ref is not None and st_ref.pair0 is not None and st_ref.pipe is not None and st_ref.gram_ema is not None
+        assert float((gh_w - st_ref.gru_h).abs().max().item()) < 1e-4
+        assert float((ms_w.e1 - st_ref.ms_ema.e1).abs().max().item()) < 1e-4
+        assert float((ms_w.e2 - st_ref.ms_ema.e2).abs().max().item()) < 1e-4
+        assert float((p0_w.ema - st_ref.pair0.ema).abs().max().item()) < 1e-4
+        assert float((net.pair_mem0._extract_km_prefix(p0_w) - net.pair_mem0._extract_km_prefix(st_ref.pair0)).abs().max().item()) < 1e-4
+        assert float((net.pipe_mem._extract_prefix(pp_w) - net.pipe_mem._extract_prefix(st_ref.pipe)).abs().max().item()) < 1e-4
+        assert float((gr_w - st_ref.gram_ema).abs().max().item()) < 1e-4
+
+    # Checkpoint save/load exact parity
+    ck_p = tmp_path / "aio_m2_test.pt"
+    save_aio_m2_ckpt(str(ck_p), net)
+    loaded, _ = load_aio_m2_policy(str(ck_p), device=dev)
+    with torch.no_grad():
+        mu_l = loaded.forward_seq(cv_f, mv_f, pair, cm, mm)[0]
+        assert float((mu_seq - mu_l).abs().max().item()) < 1e-5
+
+
+def test_m2_end_to_end_pathology_oracle_tree_rl_and_classical_eval():
+    torch.manual_seed(73)
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    fac = OmniPathologyEnvFactory(
+        size_weights=((4, 2, 0.5), (12, 5, 0.5)),
+        batch_by_size={(4, 2): 4, (12, 5): 4},
+        mech_prob=0.0,
+        unpaired_prob=0.25,
+        faults_prob=0.50,
+        base_seed=20_261_999,
+    )
+    ready_small = fac.build_one(force_mech=False, force_dims=(4, 2), force_family="long_delay_rhp")
+    assert ready_small.batch.ncv == 4 and ready_small.batch.nmv == 2
+
+    ready = fac.build_one(force_mech=False, force_dims=(12, 5), force_family="long_delay_rhp")
+    lags = (1, 2, 4, 8, 12)
+    pol = AIOM2Net(d=64, n_layers=4, n_heads=4, d_pair=16, n_plan_iters=3, window=64, lags=lags, max_lag=12).to(dev)
+    with torch.no_grad():
+        pol.planner.mu_init[-1].weight.normal_(0.0, 0.12)
+    pol_ema = copy.deepcopy(pol).to(dev)
+    aux = AuxWorldHeadsM2(d=64, d_pair_in=16, d_pair=32).to(dev)
+    opt = build_muon_adamw_m2(pol, aux, lr=5e-4, routing_lr_mult=8.0)
+
+    ep = collect_base_and_tree_m2(
+        ready,
+        pol,
+        steps=144,
+        device=dev,
+        amp=False,
+        mode="policy",
+        replan_every=2,
+        relinearize_every=48,
+        calm_sync_every=32,
+        do_tree=True,
+        n_forks=2,
+        fork_batch=2,
+        fork_k=8,
+        fork_horizon=48,
+        tail_mask_steps=16,
+        rng=torch.Generator().manual_seed(91),
+    )
+    assert ep["sprof"].shape == (4, 144, 12, 5, 4)
+    assert ep["is_rhp"].shape == (4, 144, 12, 5)
+    assert ep["is_frozen"].shape == (4, 144, 12)
+    assert ep["is_stuck"].shape == (4, 144, 5)
+    assert len(ep["tree_records"]) == 2
+    rec0, rec1 = ep["tree_records"][0], ep["tree_records"][1]
+    assert rec0["k0"] == 0 and rec1["k0"] > 0
+    assert rec0["K_pol"] == 7 and rec0["n_ppo_br"] == 4
+    # Safe-Hold branch g=5 is 0.0 for t>=4 on k0=0 and ALL t>=0 on k0>0
+    assert float(rec0["a_exec"][:, 5, 4:].abs().max().item()) == 0.0
+    assert float(rec1["a_exec"][:, 5, :].abs().max().item()) == 0.0
+
+    # Take 2 base steps + 1 tree RL step so BOTH zero-init output layers AND upstream weights get grads!
+    st_b1 = train_base_step_m2(
+        pol, pol_ema, aux, opt, ep, chunk_len=32, micro_batch=2, oracle_coef=0.8, world_coef=0.5, tr_coef=0.1, amp=False, device=dev
+    )
+    st_r = train_tree_rl_step_m2(
+        pol, pol_ema, opt, ep, ep["tree_records"], micro_units=1, ppo_coef=0.45, awr_coef=0.65, kl_coef=0.22, snap_old_lp=True, max_branch_chunk=2, amp=False, device=dev
+    )
+    assert torch.isfinite(torch.tensor(st_b1["l_world"])) and torch.isfinite(torch.tensor(st_r["l_ppo"]))
+    assert float(pol.pair_mem_mid.out_proj[-1].weight.abs().max().item()) > 0.0
+    assert float(pol.pipe_mem.out_proj[-1].weight.abs().max().item()) > 0.0
+    assert float(pol.planner.delta_mu[0][-1].weight.abs().max().item()) > 0.0
+
+    # Verify classical 10-case integrating/deadtime/RHP evaluator runs cleanly in seconds!
+    ctl = AIOM2Controller(pol, device=dev, amp=False)
+    cls_res = evaluate_classical_pathologies_m2(ctl, dev)
+    assert "mean" in cls_res and "boiler_shrink_swell" in cls_res and "fopdt_d80_t10" in cls_res
+
+
+def test_m2_mech_dev_rollout_and_deep_6layer_parity():
+    """Verify deep 6-layer stage1+stage2 parity AND CPU mech-dev rollout + train step."""
+    torch.manual_seed(101)
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    lags = (1, 2, 4, 8, 12)
+    net = AIOM2Net(d=64, n_layers=6, n_heads=4, d_pair=16, n_plan_iters=3, window=32, lags=lags, max_lag=12).to(dev)
+    with torch.no_grad():
+        net.pair_mem_mid.out_proj[-1].weight.normal_(0.0, 0.08)
+        net.pipe_mem.out_proj[-1].weight.normal_(0.0, 0.08)
+        net.planner.mu_init[-1].weight.normal_(0.0, 0.08)
+        for dm in net.planner.delta_mu:
+            dm[-1].weight.normal_(0.0, 0.08)
+    net.eval()
+    assert net.pair_refiner1 is not None and net.pair_axial2 is not None
+
+    B, T, ncv, nmv = 2, 20, 5, 3
+    cv_f = torch.randn(B, T, ncv, CF_M2, device=dev)
+    mv_f = torch.randn(B, T, nmv, MF_M2, device=dev)
+    pair = (torch.rand(B, T, ncv, nmv, device=dev) > 0.5).float()
+    cm = torch.ones(B, T, ncv, device=dev)
+    mm = torch.ones(B, T, nmv, device=dev)
+    with torch.no_grad():
+        mu_seq, _, _, _, zp_seq, _ = net.forward_seq(cv_f, mv_f, pair, cm, mm)
+        st = None
+        mus = []
+        for t in range(T):
+            mu_t, _, _, _, _, st = net.forward_step(cv_f[:, t], mv_f[:, t], pair[:, t], cm[:, t], mm[:, t], st)
+            mus.append(mu_t)
+        assert float((mu_seq - torch.stack(mus, dim=1)).abs().max().item()) < 1e-4
+
+    # Mech-dev CPU rollout + base + tree RL step
+    fac = OmniPathologyEnvFactory(
+        size_weights=((12, 5, 1.0),),
+        batch_by_size={(12, 5): 2},
+        mech_prob=1.0,
+        mech_batch=2,
+        base_seed=20_263_333,
+    )
+    ready_m = fac.build_one(force_mech=True)
+    assert ready_m.is_mech
+    pol_ema = copy.deepcopy(net).to(dev)
+    aux = AuxWorldHeadsM2(d=64, d_pair_in=16, d_pair=32).to(dev)
+    opt = build_muon_adamw_m2(net, aux, lr=5e-4, opt_kind="adamw")
+    ep_m = collect_base_and_tree_m2(
+        ready_m,
+        net,
+        steps=48,
+        device=dev,
+        amp=False,
+        mode="policy",
+        replan_every=2,
+        relinearize_every=48,
+        calm_sync_every=32,
+        do_tree=True,
+        n_forks=1,
+        fork_batch=1,
+        fork_k=4,
+        fork_horizon=24,
+        tail_mask_steps=8,
+        rng=torch.Generator().manual_seed(7),
+    )
+    st_b = train_base_step_m2(
+        net, pol_ema, aux, opt, ep_m, chunk_len=24, micro_batch=1, oracle_coef=0.8, world_coef=0.5, tr_coef=0.1, amp=False, device=dev
+    )
+    st_r = train_tree_rl_step_m2(net, pol_ema, opt, ep_m, ep_m["tree_records"], micro_units=1, snap_old_lp=True, amp=False, device=dev)
+    assert torch.isfinite(torch.tensor(st_b["l_world"])) and torch.isfinite(torch.tensor(st_r["l_ppo"]))
