@@ -185,6 +185,10 @@ class ClairvoyantBound:
         mvm_k = mvm[:, None, :].expand(B, M, nmv).reshape(B, n_var).to(torch.float64)
         inv_slew2_k = ((1.0 / (slew64 * slew64)) * mvm.to(torch.float64))[:, None, :].expand(B, M, nmv).reshape(B, n_var)
 
+        # Dynamic MV bounds [ulo(k), uhi(k)] across the trajectory
+        ulo_seq = torch.stack([batch.task(batch.seg_at(k), k)["ulo"] for k in range(n_steps)], dim=0)
+        uhi_seq = torch.stack([batch.task(batch.seg_at(k), k)["uhi"] for k in range(n_steps)], dim=0)
+
         best_l = init_l.clone()
         best_U = U0.clone()
         eta = torch.full((B,), 0.8, dtype=torch.float64, device=U0.device)
@@ -207,7 +211,7 @@ class ClairvoyantBound:
             dU = torch.zeros_like(best_U)
             for mi, tm in enumerate(knots):
                 dU[tm:] = dU[tm:] + dtheta[:, mi, :].to(best_U.dtype)[None, :, :]
-            U_cand = (best_U + dU).clamp(0.0, 1.0)
+            U_cand = torch.minimum(torch.maximum(best_U + dU, ulo_seq), uhi_seq)
             win_l, failed, gy_c, hy_c = self._eval_trajectory(batch, U_cand)
             eff_l = torch.where(failed, torch.full_like(win_l, L_FAIL), win_l)
             better = (eff_l < best_l - 1e-10) & torch.isfinite(eff_l)
