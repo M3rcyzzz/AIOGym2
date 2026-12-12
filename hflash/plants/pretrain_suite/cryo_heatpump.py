@@ -130,6 +130,7 @@ def cryo_heatpump():
     P.der(T_snk_o, (m_cd * CP_WATER * (T_sink - T_snk_o) + Q_cond + 0.15 * P_comp) / C_SINK)
 
     cop = Q_evap / maximum(P_comp, 2.0)
+    dT_brine = T_br_r - T_br_s
 
     # ---- Outputs & safety interlocks (7 non-dv CVs + 1 DV = 8 outputs)
     P.out('T_brine_s', T_br_s, range=(244.0, 282.0), band=0.5, track=True, target=(252.0, 270.0),
@@ -138,10 +139,10 @@ def cryo_heatpump():
           lo=3.0, hi=18.0, trip=(1.5, 28.0))
     P.out('P_cd', P_cd, range=(9.0, 26.5), band=0.35, track=True, target=(12.0, 20.5),
           lo=10.5, hi=23.5, trip=(7.5, 27.0))
-    P.out('T_sc', T_sc, range=(1.0, 18.0), band=0.4, track=True, target=(3.5, 11.0),
-          lo=2.0, hi=15.0)
+    P.out('dT_brine', dT_brine, range=(1.0, 12.0), band=0.20, track=True, target=(2.2, 6.5),
+          lo=1.4, hi=9.5)
     P.out('P_ev', P_ev, range=(1.5, 7.5), band=0.15, lo=1.8, hi=6.5, trip=(1.2, 8.5))
+    P.out('T_sc', T_sc, range=(1.0, 18.0), band=0.4, lo=2.0, hi=15.0)
     P.out('COP', cop, range=(1.0, 8.0), band=0.12)
-    P.out('P_comp', P_comp, range=(5.0, 120.0), band=2.0, hi=95.0)
     P.out('Q_load', Q_load, range=(45.0, 195.0), band=3.0, dv=True)
     return P
