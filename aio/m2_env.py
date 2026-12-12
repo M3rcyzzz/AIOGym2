@@ -25,11 +25,8 @@ from aio.nodiff_env import (
     AsyncBatchPrefetcher,
     ReadyBatch,
     assert_zero_leakage,
+    sample_train_mech_drift_config,
     sanitize_train_seed,
-)
-from hflash.bench.suites import (
-    MECH_INDUSTRIAL_DRIFT_FAULT_PROB,
-    MECH_INDUSTRIAL_DRIFT_VALVES,
 )
 from hflash.control.baselines import Hold
 from hflash.control.dmc import (
@@ -61,7 +58,7 @@ from hflash.core.types import (
     ProcessBatch,
     SimState,
 )
-from hflash.plants.prior import FAMILY_IDS, Menu
+from hflash.plants.prior import FAMILY_IDS
 from hflash.protocol.obs import PublicSpec, permute_action
 
 # Globally balanced Universal Pretrained APC mixture covering all 13 H-Flash physics families:
@@ -254,21 +251,7 @@ class OmniPathologyEnvFactory:
             picked_plants = tuple(eligible_mech[i] for i in perm)
             mech_kw: dict[str, Any] = {"fast_train": True}
             if float(cfg["mech_drift_prob"]) > 0.0 and float(torch.rand(1, generator=g).item()) < float(cfg["mech_drift_prob"]):
-                mech_kw["menu"] = Menu(
-                    rate=(1.05, 0.60, 1.00, 1.45, 0.50),
-                    pace=1.00,
-                    move=1.15,
-                    step=1.15,
-                    proc=1.10,
-                    wander=1.20,
-                    exc=0.15,
-                    heavy=1.0,
-                    shift=1.0,
-                )
-                mech_kw["valve_cfg"] = dict(MECH_INDUSTRIAL_DRIFT_VALVES)
-                mech_kw["actuator_fault_prob"] = MECH_INDUSTRIAL_DRIFT_FAULT_PROB
-                mech_kw["faults_prob"] = 0.35
-                mech_kw["periodic_disturbance"] = bool(float(torch.rand(1, generator=g).item()) < 0.40)
+                mech_kw.update(sample_train_mech_drift_config(g, include_sensor_faults=True))
             batch = hflash.build_mech(
                 n,
                 seed=seed,

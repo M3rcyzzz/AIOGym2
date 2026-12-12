@@ -142,9 +142,20 @@ def export_replay(
     for name, ctl in controllers.items():
         is_priv = bool(getattr(ctl, "PRIVILEGED", False))
         runner = priv_runner if is_priv else pub_runner
-        # If controller holds a pre-bound batch-wide model (e.g. StaticMPC/AdaptiveMPC with batch.n > 1),
+        # If controller holds a pre-bound batch-wide model/solver (e.g. StaticMPC/AdaptiveMPC with batch.n > 1),
         # fall back to full batch unless batch.n == 1 so stateful batch-size-N controllers stay compatible.
-        use_full = (batch.n > 1) and hasattr(ctl, "model") and getattr(getattr(ctl, "model", None), "S_pub", None) is not None and int(ctl.model.S_pub.shape[0]) == batch.n
+        _m_obj = getattr(ctl, "model", None) or getattr(ctl, "_model", None)
+        _s_obj = getattr(ctl, "_solver", None)
+        _bound_b = None
+        if _m_obj is not None:
+            for _attr in ("S", "S_pub"):
+                _arr = getattr(_m_obj, _attr, None)
+                if _arr is not None and getattr(_arr, "ndim", 0) >= 1:
+                    _bound_b = int(_arr.shape[0])
+                    break
+        if _bound_b is None and _s_obj is not None and getattr(_s_obj, "_A_X", None) is not None:
+            _bound_b = int(_s_obj._A_X.shape[0])
+        use_full = (batch.n > 1) and (_bound_b == batch.n)
         run_b = batch if use_full else sub_batch
         t_idx = i if use_full else 0
         res = runner.run([run_b], ctl, steps=n_steps, trace_indices=[t_idx])

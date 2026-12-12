@@ -43,8 +43,6 @@ from aio.hflash_adapter import (
 from hflash.bench.suites import (
     MECH_DEV_FAMILIES,
     MECH_HELDOUT_FAMILIES,
-    MECH_INDUSTRIAL_DRIFT_FAULT_PROB,
-    MECH_INDUSTRIAL_DRIFT_VALVES,
     MECH_INDUSTRIAL_FAMILIES,
 )
 from hflash.control.baselines import AdaptiveMPC, StaticMPC
@@ -75,10 +73,115 @@ FORBIDDEN_MODULE_PREFIXES: tuple[str, ...] = (
 # Training seeds are mapped strictly into [TRAIN_SEED_MIN, TRAIN_SEED_MAX].
 TRAIN_SEED_MIN: int = 10_000_000
 TRAIN_SEED_MAX: int = 150_000_000
+DEV_VAL_SEED_RANGE: tuple[int, int] = (900_000, 909_999)
 EVAL_SEED_RANGES: tuple[tuple[int, int], ...] = (
     (500_000, 600_000),
     (2_000_000, 2_020_000),
 )
+
+
+def sample_train_mech_drift_config(
+    rng: torch.Generator,
+    *,
+    include_sensor_faults: bool = True,
+) -> dict[str, Any]:
+    """Sample a wide, randomized training wear/stiction/lag/fault/disturbance regime.
+
+    Deliberately decoupled from `hflash.bench.suites` exam hyperparameters: spans three
+    continuous severity tiers — mild commissioning wear (25%), moderate industrial drift
+    (45%), and severe harsher-than-exam degradation (30%) — so policies never overfit to a
+    single disturbance intensity.
+    """
+
+    def _u(lo: float, hi: float) -> float:
+        return float(lo + (hi - lo) * float(torch.rand(1, generator=rng).item()))
+
+    tier_u = float(torch.rand(1, generator=rng).item())
+    if tier_u < 0.25:
+        # Tier A: mild commissioning / light wear (milder than exam)
+        valve_cfg = {
+            "curve": _u(0.10, 0.40),
+            "lag": _u(0.10, 0.40),
+            "stick": _u(0.05, 0.25),
+            "wear": _u(0.15, 0.50),
+            "stick_scale": _u(0.50, 0.95),
+            "lag_scale": _u(0.50, 0.95),
+            "gain_drift_scale": _u(0.40, 0.85),
+        }
+        act_fault_p = _u(0.05, 0.25)
+        sens_fault_p = _u(0.05, 0.22)
+        periodic_p = 0.25
+        menu = Menu(
+            rate=(_u(0.75, 1.05), _u(0.45, 0.70), _u(0.75, 1.05), _u(1.10, 1.40), _u(0.35, 0.55)),
+            pace=_u(0.85, 1.15),
+            move=_u(0.85, 1.10),
+            step=_u(0.85, 1.10),
+            proc=_u(0.80, 1.05),
+            wander=_u(0.85, 1.15),
+            exc=_u(0.05, 0.14),
+            heavy=_u(0.45, 0.85),
+            shift=_u(0.50, 0.90),
+        )
+    elif tier_u < 0.70:
+        # Tier B: broad moderate-to-heavy industrial degradation
+        valve_cfg = {
+            "curve": _u(0.30, 0.75),
+            "lag": _u(0.30, 0.75),
+            "stick": _u(0.20, 0.55),
+            "wear": _u(0.45, 0.90),
+            "stick_scale": _u(0.80, 1.50),
+            "lag_scale": _u(0.80, 1.50),
+            "gain_drift_scale": _u(0.75, 1.35),
+        }
+        act_fault_p = _u(0.20, 0.55)
+        sens_fault_p = _u(0.18, 0.48)
+        periodic_p = 0.45
+        menu = Menu(
+            rate=(_u(0.90, 1.25), _u(0.50, 0.75), _u(0.85, 1.20), _u(1.25, 1.65), _u(0.40, 0.65)),
+            pace=_u(0.80, 1.30),
+            move=_u(0.95, 1.35),
+            step=_u(0.95, 1.35),
+            proc=_u(0.95, 1.30),
+            wander=_u(1.00, 1.45),
+            exc=_u(0.10, 0.24),
+            heavy=_u(0.80, 1.30),
+            shift=_u(0.80, 1.30),
+        )
+    else:
+        # Tier C: severe / harsher-than-exam industrial stress
+        valve_cfg = {
+            "curve": _u(0.60, 0.95),
+            "lag": _u(0.60, 0.95),
+            "stick": _u(0.45, 0.85),
+            "wear": _u(0.75, 1.00),
+            "stick_scale": _u(1.25, 2.40),
+            "lag_scale": _u(1.25, 2.40),
+            "gain_drift_scale": _u(1.15, 1.95),
+        }
+        act_fault_p = _u(0.50, 0.80)
+        sens_fault_p = _u(0.40, 0.72)
+        periodic_p = 0.65
+        menu = Menu(
+            rate=(_u(1.10, 1.50), _u(0.60, 0.85), _u(1.05, 1.45), _u(1.45, 1.90), _u(0.50, 0.75)),
+            pace=_u(0.75, 1.50),
+            move=_u(1.20, 1.75),
+            step=_u(1.20, 1.75),
+            proc=_u(1.15, 1.65),
+            wander=_u(1.25, 1.85),
+            exc=_u(0.18, 0.36),
+            heavy=_u(1.15, 1.75),
+            shift=_u(1.15, 1.75),
+        )
+
+    out: dict[str, Any] = {
+        "menu": menu,
+        "valve_cfg": valve_cfg,
+        "actuator_fault_prob": act_fault_p,
+        "periodic_disturbance": bool(float(torch.rand(1, generator=rng).item()) < periodic_p),
+    }
+    if include_sensor_faults:
+        out["faults_prob"] = sens_fault_p
+    return out
 
 _DRIFT_NONLINEAR_FIDS: frozenset[int] = frozenset(
     FAMILY_IDS[name]
@@ -778,19 +881,7 @@ class NoDiffEnvFactory:
             picked_plants = tuple(ALLOWED_MECH_DEV[i] for i in perm)
             mech_kw: dict[str, Any] = {}
             if float(cfg.get("mech_drift_prob", 0.0)) > 0.0 and float(torch.rand(1, generator=g).item()) < float(cfg["mech_drift_prob"]):
-                mech_kw["menu"] = Menu(
-                    rate=(1.05, 0.60, 1.00, 1.45, 0.50),
-                    pace=1.00,
-                    move=1.15,
-                    step=1.15,
-                    proc=1.10,
-                    wander=1.20,
-                    exc=0.15,
-                    heavy=1.0,
-                    shift=1.0,
-                )
-                mech_kw["valve_cfg"] = dict(MECH_INDUSTRIAL_DRIFT_VALVES)
-                mech_kw["actuator_fault_prob"] = MECH_INDUSTRIAL_DRIFT_FAULT_PROB
+                mech_kw.update(sample_train_mech_drift_config(g, include_sensor_faults=False))
             batch = hflash.build_mech(
                 n,
                 seed=seed,
