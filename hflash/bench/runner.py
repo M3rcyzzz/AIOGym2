@@ -186,31 +186,28 @@ def _run_stay(
                 tripped_mask[k] = trip_k
 
                 on = k >= batch.k_first
-                if bool(on.any()):
-                    on_f = on.to(torch.float64)
-                    # Stopped units count as outside on every active row for the remainder of the window
-                    eff_out = torch.where(
-                        stopped_run,
-                        active_rows_per_unit,
-                        out.outside.sum(dim=-1).to(torch.float64),
-                    )
-                    unit_outside = unit_outside + eff_out * on_f
-                    unit_active_cv_steps = unit_active_cv_steps + active_rows_per_unit * on_f
-                    total_outside += float((eff_out * on_f).sum().item())
-                    total_active_cv_steps += float((active_rows_per_unit * on_f).sum().item())
+                on_f = on.to(torch.float64)
+                # Stopped units count as outside on every active row for the remainder of the window
+                eff_out = torch.where(
+                    stopped_run,
+                    active_rows_per_unit,
+                    out.outside.sum(dim=-1).to(torch.float64),
+                )
+                unit_outside = unit_outside + eff_out * on_f
+                unit_active_cv_steps = unit_active_cv_steps + active_rows_per_unit * on_f
 
-                    eff_loss_k = torch.where(
-                        stopped_run,
-                        torch.full_like(step_losses[k], L_FAIL),
-                        step_losses[k].clamp(0.0, L_FAIL),
-                    )
-                    is_post = had_proc_yet | (k >= kc)
-                    m_pre = on & (~is_post)
-                    m_post = on & is_post
-                    pre_sum = pre_sum + torch.where(m_pre, eff_loss_k, torch.zeros_like(eff_loss_k))
-                    pre_cnt = pre_cnt + m_pre.to(torch.float64)
-                    post_sum = post_sum + torch.where(m_post, eff_loss_k, torch.zeros_like(eff_loss_k))
-                    post_cnt = post_cnt + m_post.to(torch.float64)
+                eff_loss_k = torch.where(
+                    stopped_run,
+                    torch.full_like(step_losses[k], L_FAIL),
+                    step_losses[k].clamp(0.0, L_FAIL),
+                )
+                is_post = had_proc_yet | (k >= kc)
+                m_pre = on & (~is_post)
+                m_post = on & is_post
+                pre_sum = pre_sum + torch.where(m_pre, eff_loss_k, torch.zeros_like(eff_loss_k))
+                pre_cnt = pre_cnt + m_pre.to(torch.float64)
+                post_sum = post_sum + torch.where(m_post, eff_loss_k, torch.zeros_like(eff_loss_k))
+                post_cnt = post_cnt + m_post.to(torch.float64)
 
                 if trace_out is not None and t_idx_t is not None:
                     band = batch.c["bandf"][t_idx_t]
@@ -248,6 +245,8 @@ def _run_stay(
 
     safe_units = (~win_failed_t) & (~win_tripped_t)
     safe_pct = 100.0 * float(safe_units.to(torch.float64).mean().item())
+    total_outside = float(unit_outside.sum().item())
+    total_active_cv_steps = float(unit_active_cv_steps.sum().item())
     in_spec_pct = 100.0 * (1.0 - total_outside / max(total_active_cv_steps, 1.0)) if total_active_cv_steps > 0 else 100.0
     is_integ = ((batch_list[0].c["integ"] > 0) & (batch_list[0].c["prc"] > 0)).any(dim=-1)
 

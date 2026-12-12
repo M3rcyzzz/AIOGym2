@@ -86,6 +86,8 @@ class Package:
         for _ in range(60):
             f = np.log(self.bubble(x, T, k)[0] / P)
             df = (np.log(self.bubble(x, T + 0.01, k)[0] / P) - f) / 0.01
+            if abs(df) < 1e-12 or not np.isfinite(df):
+                break
             dT = float(np.clip(-f / df, -30.0, 30.0))
             T += dT
             if abs(dT) < 1e-10:

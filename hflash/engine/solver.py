@@ -27,8 +27,11 @@ INF = float("inf")
 BIG = 96                         # batched CPU LU above this order runs single-threaded (`one`)
 ERR_TOL, REFINE, AHEAD, RICH_OWN = 1.0, 4, 8, 2.0
 GUARD = 2
-GUARD_MODES = ("adaptive", "static_guarded", "fixed")
+GUARD_MODES = ("adaptive", "adaptive_fast", "static_guarded", "fixed")
 STATS = None                     # optional list to collect plain-step error estimates (n,)
+_PACKED_CACHE: dict = {}         # bounded cache of Packed tables keyed by table identities & device/dtype
+_PACKED_CACHE_MAX = 512
+TINY_F32 = 1e-12                 # float32 safe floor so TINY_F32**2 = 1e-24 never underflows in Jacobians
 
 
 class one:
@@ -183,9 +186,19 @@ class Plant:
         return t([s["x0"] for s in self.xs]), t([w["nom"] for w in self.ws]), t([p["nom"] for p in self.ps])
 
 
+def _exp_safe(v: torch.Tensor) -> torch.Tensor:
+    lim = 60.0 if v.dtype == torch.float32 else 80.0
+    return torch.exp(v.clamp(-lim, lim))
+
+
+def _log_safe(v: torch.Tensor) -> torch.Tensor:
+    floor = TINY_F32 if v.dtype == torch.float32 else TINY
+    return torch.log(v.clamp_min(floor))
+
+
 _FN = dict(
-    exp=lambda v: torch.exp(v.clamp(-80.0, 80.0)),
-    log=lambda v: torch.log(v.clamp_min(TINY)),
+    exp=_exp_safe,
+    log=_log_safe,
     sqrt=lambda v: torch.sqrt(v.clamp_min(0.0)),
     abs=torch.abs,
     sign=torch.sign,
@@ -206,6 +219,7 @@ class Packed:
             count[: t.count.shape[0]] = np.maximum(count[: t.count.shape[0]], t.count)
         base = 2 + nx + nw + npar + np.concatenate(([0], np.cumsum(count.reshape(-1))[:-1]))
         self.nreg = int(2 + nx + nw + npar + count.sum())
+        self.nx, self.nw, self.npar = int(nx), int(nw), int(npar)
         lead = np.array([0, 2, 2 + nx, 2 + nx + nw])  # spaces -1 (fixed), -2 x, -3 w, -4 p
 
         def reg(a):
@@ -213,14 +227,21 @@ class Packed:
             return np.where(sp < 0, lead[np.clip(-sp - 1, 0, 3)], base[np.clip(sp, 0, None)]) + ix
 
         P, M = len(tabs), tabs[0].M
+        self.shared = P == 1
+        self.tiny_val = TINY_F32 if dtype == torch.float32 else TINY
+        self._tiny_pos = torch.tensor(self.tiny_val, device=device, dtype=dtype)
+        self._tiny_neg = torch.tensor(-self.tiny_val, device=device, dtype=dtype)
         to = lambda a, flt=False: torch.as_tensor(a, device=device, dtype=dtype if flt else torch.long)  # noqa: E731
         self.levels = []
+        n_cls = len(CLS)
         for l in range(1, L):
             lv = []
             for c, name in enumerate(CLS):
                 K = int(count[l, c])
                 if not K:
                     continue
+                o0 = int(base[l * n_cls + c])
+                o1 = o0 + K
                 if name == "lin":
                     idx = np.ones((P, K, M), dtype=np.int64)
                     coef = np.zeros((P, K, M))
@@ -229,7 +250,13 @@ class Packed:
                         if (l, c) in t.ops:
                             r, cf, z = t.ops[(l, c)]
                             idx[i, : len(r)], coef[i, : len(r)], c0[i, : len(r)] = reg(r), cf, z
-                    lv.append((name, (to(idx.reshape(P, K * M)), to(coef, True), to(c0, True))))
+                    idx_t = to(idx.reshape(P, K * M))
+                    coef_t = to(coef, True)
+                    c0_t = to(c0, True)
+                    if self.shared:
+                        lv.append((o0, o1, name, (idx_t[0], coef_t, c0_t)))
+                    else:
+                        lv.append((o0, o1, name, (idx_t, coef_t, c0_t)))
                 else:
                     na = 1 if name in _FN else 2
                     idx = np.zeros((P, K, na), dtype=np.int64)  # padding: f(1), 0*0 and 0/1
@@ -241,8 +268,12 @@ class Packed:
                         if (l, c) in t.ops:
                             r = t.ops[(l, c)][0]
                             idx[i, : len(r)] = reg(r)
-                    lv.append((name, tuple(to(idx[:, :, j]) for j in range(na))))
-            self.levels.append(lv)
+                    if self.shared:
+                        lv.append((o0, o1, name, tuple(to(idx[0, :, j]) for j in range(na))))
+                    else:
+                        lv.append((o0, o1, name, tuple(to(idx[:, :, j]) for j in range(na))))
+            if lv:
+                self.levels.append(lv)
         self.out, self.pos = {}, {}
         for q in tabs[0].outs:
             n = max(len(t.outs[q]) for t in tabs) if q not in dims or isinstance(dims[q], tuple) else dims[q]
@@ -258,11 +289,16 @@ class Packed:
 
     def take(self, pid):
         """The tables per episode (pid: the plant of every episode); with one plant, shared by all."""
-        if self.out[next(iter(self.out))].shape[0] == 1:
+        if self.shared:
             return self
         s = object.__new__(Packed)
         s.nreg = self.nreg
-        s.levels = [[(name, tuple(a[pid] for a in arr)) for name, arr in lv] for lv in self.levels]
+        s.nx, s.nw, s.npar = self.nx, self.nw, self.npar
+        s.shared = False
+        s.tiny_val = self.tiny_val
+        s._tiny_pos = self._tiny_pos
+        s._tiny_neg = self._tiny_neg
+        s.levels = [[(o0, o1, name, tuple(a[pid] for a in arr)) for o0, o1, name, arr in lv] for lv in self.levels]
         s.out, s.pos = {q: v[pid] for q, v in self.out.items()}, {q: v[pid] for q, v in self.pos.items()}
         return s
 
@@ -270,31 +306,52 @@ class Packed:
 def run(pk, x, w, p):
     """Evaluate all registers (n, nreg) of packed tables at states x, inputs w, and parameters p."""
     n = x.shape[0]
-    one_reg = x.new_ones(n, 1)
-    R = torch.cat((one_reg, torch.zeros_like(one_reg), x, w, p), 1)
-    G = lambda i: torch.gather(R, 1, i.expand(n, -1))  # noqa: E731
-    for lv in pk.levels:
-        parts = []
-        for name, a in lv:
-            if name == "lin":
-                idx, coef, c0 = a
-                parts.append((G(idx).view(n, *coef.shape[1:]) * coef).sum(-1) + c0)
-            elif name == "mul":
-                parts.append(G(a[0]) * G(a[1]))
-            elif name == "div":
-                # Preserve sign of b across zero so negative tiny denominators do not flip sign!
-                b = G(a[1])
-                tiny_signed = torch.where(b >= 0, torch.full_like(b, TINY), torch.full_like(b, -TINY))
-                safe_b = torch.where(b.abs() < TINY, tiny_signed, b)
-                parts.append(G(a[0]) / safe_b)
-            else:
-                parts.append(_FN[name](G(a[0])))
-        R = torch.cat([R] + parts, 1)
+    R = x.new_empty(n, pk.nreg)
+    R[:, 0] = 1.0
+    R[:, 1] = 0.0
+    nx, nw, npar = x.shape[1], w.shape[1], p.shape[1]
+    R[:, 2 : 2 + nx] = x
+    R[:, 2 + nx : 2 + nx + nw] = w
+    R[:, 2 + nx + nw : 2 + nx + nw + npar] = p
+    tiny_v = pk.tiny_val
+    tiny_pos = pk._tiny_pos
+    tiny_neg = pk._tiny_neg
+    if pk.shared:
+        for lv in pk.levels:
+            for o0, o1, name, a in lv:
+                if name == "lin":
+                    idx, coef, c0 = a
+                    R[:, o0:o1] = (R.index_select(1, idx).view(n, *coef.shape[1:]) * coef).sum(-1) + c0
+                elif name == "mul":
+                    R[:, o0:o1] = R.index_select(1, a[0]) * R.index_select(1, a[1])
+                elif name == "div":
+                    b = R.index_select(1, a[1])
+                    safe_b = torch.where(b.abs() < tiny_v, torch.where(b >= 0, tiny_pos, tiny_neg), b)
+                    R[:, o0:o1] = R.index_select(1, a[0]) / safe_b
+                else:
+                    R[:, o0:o1] = _FN[name](R.index_select(1, a[0]))
+    else:
+        for lv in pk.levels:
+            for o0, o1, name, a in lv:
+                if name == "lin":
+                    idx, coef, c0 = a
+                    R[:, o0:o1] = (torch.gather(R, 1, idx.expand(n, -1)).view(n, *coef.shape[1:]) * coef).sum(-1) + c0
+                elif name == "mul":
+                    R[:, o0:o1] = torch.gather(R, 1, a[0].expand(n, -1)) * torch.gather(R, 1, a[1].expand(n, -1))
+                elif name == "div":
+                    b = torch.gather(R, 1, a[1].expand(n, -1))
+                    safe_b = torch.where(b.abs() < tiny_v, torch.where(b >= 0, tiny_pos, tiny_neg), b)
+                    R[:, o0:o1] = torch.gather(R, 1, a[0].expand(n, -1)) / safe_b
+                else:
+                    R[:, o0:o1] = _FN[name](torch.gather(R, 1, a[0].expand(n, -1)))
     return R
 
 
 def _out(pk, R, q):
-    return torch.gather(R, 1, pk.out[q].expand(R.shape[0], -1))
+    idx = pk.out[q]
+    if idx.shape[0] == 1:
+        return R.index_select(1, idx[0])
+    return torch.gather(R, 1, idx.expand(R.shape[0], -1))
 
 
 def _mat(pk, R, q, rows, cols):
@@ -363,9 +420,10 @@ class Mech:
             zstep=to(self.zstep),
             am=to(1.0 - self.mass),
             ascale=to(self.xscale),
-            trlo=trip(0, -INF).to(self.device),
-            trhi=trip(1, INF).to(self.device),
+            trlo=to(trip(0, -INF)),
+            trhi=to(trip(1, INF)),
         )
+        self.n_alg_max = int((self.mass == 0).sum(-1).max().item()) if self.alg else 0
         self.trips = any("trip" in o for q in plants for o in q.ys)
 
     def to(self, device=None, dtype=None):
@@ -385,8 +443,13 @@ class Mech:
             guard_mode=self.guard_mode,
         )
 
-    def pack(self, kind, build=False):
-        key = (kind, build)
+    def pack(self, kind, build=False, *, device=None, dtype=None):
+        if device is None and dtype is None:
+            dev, dt = (torch.device("cpu"), torch.float64) if build else (self.device, self.dtype)
+        else:
+            dev = torch.device(device) if device is not None else self.device
+            dt = dtype if dtype is not None else self.dtype
+        key = (kind, str(dev), dt)
         if key not in self._pk:
             dims = dict(
                 f=self.nx,
@@ -396,10 +459,17 @@ class Mech:
                 yx=(self.ny, self.nx),
                 yw=(self.ny, self.nw),
             )
-            dev, dt = (torch.device("cpu"), torch.float64) if build else (self.device, self.dtype)
             bk = (kind, str(dev), dt)
             if bk not in self._base:
-                self._base[bk] = Packed([q.table(kind) for q in self.plants], self.nx, self.nw, self.np, dims, dev, dt)
+                tabs = [q.table(kind) for q in self.plants]
+                gkey = (tuple(id(t) for t in tabs), self.nx, self.nw, self.np, kind, str(dev), dt)
+                pk_base = _PACKED_CACHE.get(gkey)
+                if pk_base is None:
+                    pk_base = Packed(tabs, self.nx, self.nw, self.np, dims, dev, dt)
+                    if len(_PACKED_CACHE) >= _PACKED_CACHE_MAX:
+                        _PACKED_CACHE.clear()
+                    _PACKED_CACHE[gkey] = pk_base
+                self._base[bk] = pk_base
             self._pk[key] = self._base[bk].take(self.pid.to(dev))
         return self._pk[key]
 
@@ -434,12 +504,24 @@ class Mech:
         return _out(pk, run(pk, x, w, p), "y")
 
     @torch.no_grad()
-    def linearise(self, x, w, p, rows=None):
-        """f, y, A = df/dx, B = df/dw, C = dy/dx, D = dy/dw (float64, CPU); rows: subset of episodes."""
-        pk = self.pack("lin", True)
-        if rows is not None:
-            pk = _rows(pk, rows)
-        R = run(pk, x.double().cpu(), w.double().cpu(), p.double().cpu())
+    def linearise(self, x, w, p, rows=None, *, on_device=False):
+        """f, y, A = df/dx, B = df/dw, C = dy/dx, D = dy/dw.
+
+        Defaults to CPU float64 for build-time accuracy; pass `on_device=True` to evaluate
+        directly on `x.device` (in `float64` if `x` is float64 or `x.dtype` on GPU) with zero host sync.
+        """
+        if on_device:
+            dev = x.device
+            dt = torch.float64 if x.dtype == torch.float64 else x.dtype
+            pk = self.pack("lin", device=dev, dtype=dt)
+            if rows is not None:
+                pk = _rows(pk, rows.to(dev) if isinstance(rows, torch.Tensor) else rows)
+            R = run(pk, x.to(dev, dt), w.to(dev, dt), p.to(dev, dt))
+        else:
+            pk = self.pack("lin", True)
+            if rows is not None:
+                pk = _rows(pk, rows)
+            R = run(pk, x.double().cpu(), w.double().cpu(), p.double().cpu())
         m = lambda q, a, b: _mat(pk, R, q, a, b)  # noqa: E731
         return (
             _out(pk, R, "f"),
@@ -454,7 +536,12 @@ class Mech:
 
     def tripped(self, y):
         """(n,) bool: whether any output y (n, ny, physical units) violates a declared `trip=(lo, hi)` interlock."""
-        return ((y.double() < self.r["trlo"]) | (y.double() > self.r["trhi"])).any(-1)
+        trlo = self.r["trlo"]
+        trhi = self.r["trhi"]
+        if y.dtype != trlo.dtype:
+            trlo = trlo.to(y.dtype)
+            trhi = trhi.to(y.dtype)
+        return ((y < trlo) | (y > trhi)).any(-1)
 
     # ---- one decision
     def atol(self):
@@ -495,6 +582,7 @@ class Mech:
         guard=None,
         guard_mode=None,
         static_depth=1,
+        return_y=False,
     ):
         """Advance states by one decision with inputs held constant under `torch.no_grad()`.
 
@@ -502,9 +590,10 @@ class Mech:
             substeps: explicit substep count (defaults to plant's own `self.substeps`).
             refresh: recompute Jacobian at every substep (defaults to `self.refresh`).
             guard: legacy bool override (True -> 'adaptive', False -> 'fixed') when `guard_mode` is None.
-            guard_mode: 'adaptive' | 'static_guarded' | 'fixed'. Defaults to `self.guard_mode`
+            guard_mode: 'adaptive' | 'adaptive_fast' | 'static_guarded' | 'fixed'. Defaults to `self.guard_mode`
                         (or 'fixed' when explicit `substeps` is given without `guard`/`guard_mode`).
             static_depth: number of 4x refinement levels in 'static_guarded' mode (default 1: S vs 4*S).
+            return_y: if True, returns `(x1, y1)` reusing the terminal `self.y(x1, w, p)` computed during guard checks.
         """
         S = substeps or self.substeps
         if guard_mode is None:
@@ -522,14 +611,17 @@ class Mech:
         ref = self.refresh if refresh is None else bool(refresh)
 
         if mode == "fixed":
-            x1, err = self._run(x, w, p, S, ref, static=False)
             if STATS is not None:
+                x1, err, y1 = self._run(x, w, p, S, ref, static=True)
                 STATS.append(err.cpu())
-            return x1
+            else:
+                x1 = self._run_fixed(x, w, p, S, ref)
+                y1 = self.y(x1, w, p) if return_y else None
+            return (x1, y1) if return_y else x1
 
         if mode == "static_guarded":
             # Zero .nonzero(), zero CPU-GPU sync: branchless torch.where refinement.
-            x1, err = self._run(x, w, p, S, ref, static=True)
+            x1, err, y1 = self._run(x, w, p, S, ref, static=True)
             if STATS is not None:
                 STATS.append(err.cpu())
             finite_x = torch.isfinite(x).all(-1)
@@ -537,55 +629,117 @@ class Mech:
             k = REFINE
             atol, band = self.atol()
             for lvl in range(max(1, int(static_depth))):
-                xr, e_fine = self._run(x, w, p, S * k, True, static=True)
-                x_prev = x1
+                xr, e_fine, yr = self._run(x, w, p, S * k, True, static=True)
+                x_prev, y_prev = x1, y1
                 x1 = torch.where(need[:, None], xr, x1)
+                y1 = torch.where(need[:, None], yr, y1)
                 if lvl + 1 >= static_depth:
                     break
                 d = ((xr - x_prev).abs() / atol).nan_to_num(INF, INF, INF).amax(-1)
-                dy = ((self.y(xr, w, p) - self.y(x_prev, w, p)).abs() / band).nan_to_num(INF, INF, INF).amax(-1)
+                dy = ((yr - y_prev).abs() / band).nan_to_num(INF, INF, INF).amax(-1)
                 still = (torch.maximum(d, dy) / (REFINE**2 - 1) > ERR_TOL) | (e_fine > RICH_OWN * ERR_TOL)
                 need = need & still
                 k *= REFINE
-            return x1
+            return (x1, y1) if return_y else x1
+
+        if mode == "adaptive_fast":
+            # Branchless coarse step (zero per-substep syncs) + 1 single check to skip 4x fine pass on smooth steps!
+            x1, err, y1 = self._run(x, w, p, S, ref, static=True)
+            if STATS is not None:
+                STATS.append(err.cpu())
+            need = (err > ERR_TOL) & torch.isfinite(x).all(-1)
+            if bool(need.any()):
+                bad = need.nonzero().flatten()
+                k, xc, yc = REFINE, x1, y1
+                while bad.numel():
+                    sub = self if bad.numel() == self.n else self.sub(bad)
+                    xb, wb, pb = x[bad], w[bad], p[bad]
+                    xr, e, yr = sub._run(xb, wb, pb, S * k, True, static=True)
+                    if bad.numel() == self.n:
+                        x1, y1 = xr, yr
+                    else:
+                        x1 = x1.index_copy(0, bad, xr)
+                        y1 = y1.index_copy(0, bad, yr)
+                    if k >= REFINE**3:
+                        break
+                    atol, band = self.atol()
+                    d = ((xr - xc[bad]).abs() / atol[bad]).nan_to_num(INF, INF, INF).amax(-1)
+                    dy = ((yr - yc[bad]).abs() / band[bad]).nan_to_num(INF, INF, INF).amax(-1)
+                    keep = (torch.maximum(d, dy) / (REFINE**2 - 1) > ERR_TOL) | (e > RICH_OWN * ERR_TOL)
+                    bad, xc, yc, k = bad[keep], x1, y1, k * REFINE
+            return (x1, y1) if return_y else x1
 
         # 'adaptive': Shampine + Richardson multi-level episode-selective refinement
-        x1, err = self._run(x, w, p, S, ref, static=False)
+        x1, err, y1 = self._run(x, w, p, S, ref, static=False)
         if STATS is not None:
             STATS.append(err.cpu())
         bad = ((err > ERR_TOL) & torch.isfinite(x).all(-1)).nonzero().flatten()
-        k, xc = REFINE, x1
+        k, xc, yc = REFINE, x1, y1
         while bad.numel():
             sub = self if bad.numel() == self.n else self.sub(bad)
             xb, wb, pb = x[bad], w[bad], p[bad]
-            xr, e = sub._run(xb, wb, pb, S * k, True, static=False)
-            x1 = xr if bad.numel() == self.n else x1.index_copy(0, bad, xr)
+            xr, e, yr = sub._run(xb, wb, pb, S * k, True, static=False)
+            if bad.numel() == self.n:
+                x1, y1 = xr, yr
+            else:
+                x1 = x1.index_copy(0, bad, xr)
+                y1 = y1.index_copy(0, bad, yr)
             if k >= REFINE**3:
                 break
             atol, band = self.atol()
-            xo = xc[bad]
-            d = ((xr - xo).abs() / atol[bad]).nan_to_num(INF, INF, INF).amax(-1)
-            dy = ((sub.y(xr, wb, pb) - sub.y(xo, wb, pb)).abs() / band[bad]).nan_to_num(INF, INF, INF).amax(-1)
+            d = ((xr - xc[bad]).abs() / atol[bad]).nan_to_num(INF, INF, INF).amax(-1)
+            dy = ((yr - yc[bad]).abs() / band[bad]).nan_to_num(INF, INF, INF).amax(-1)
             keep = (torch.maximum(d, dy) / (REFINE**2 - 1) > ERR_TOL) | (e > RICH_OWN * ERR_TOL)
-            bad, xc, k = bad[keep], x1, k * REFINE
-        return x1
+            bad, xc, yc, k = bad[keep], x1, y1, k * REFINE
+        return (x1, y1) if return_y else x1
+
+    @torch.no_grad()
+    def _run_fixed(self, x, w, p, S, refresh):
+        """Zero-sync pure S-substep ROS2 fast path without Shampine error estimation or extra y() calls."""
+        r = self.r
+        h = r["h"] / S
+        mass_gh = r["mass"] / (GAMMA * h)
+        inv_g = 1.0 / GAMMA
+        two_m_h = 2.0 * r["mass"] / h
+        LU = piv = None
+        for s in range(S):
+            if s == 0 or refresh:
+                f, J = self.fj(x, w, p)
+                W = torch.diag_embed(mass_gh) - J
+                with one(W):
+                    LU, piv, _ = torch.linalg.lu_factor_ex(W)
+            else:
+                f = self.f(x, w, p)
+            with one(LU):
+                k1 = torch.linalg.lu_solve(LU, piv, (f * inv_g)[..., None])[..., 0]
+            fm = self.f(x + k1, w, p)
+            with one(LU):
+                k2 = torch.linalg.lu_solve(LU, piv, ((fm - two_m_h * k1) * inv_g)[..., None])[..., 0]
+            dx = 1.5 * k1 + 0.5 * k2
+            if self.alg:
+                dx = torch.minimum(torch.maximum(dx, -r["zstep"]), r["zstep"])
+            x = torch.minimum(torch.maximum(x + dx, r["xlo"]), r["xhi"])
+            if self.alg:
+                x = self._algebraic(x, w, p, static=True)
+        return x
 
     @torch.no_grad()
     def _run(self, x, w, p, S, refresh, static=False):
-        """S substeps of ROS2. Returns (states, per-episode error estimate in output bands)."""
+        """S substeps of ROS2. Returns (states, per-episode error estimate in output bands, y_end)."""
         r = self.r
         atol, band = self.atol()
         h = r["h"] / S
         dif = r["mass"] > 0
         err = torch.zeros(x.shape[0], dtype=x.dtype, device=x.device)
         esum, last = torch.zeros_like(x), None
+        mass_gh = r["mass"] / (GAMMA * h)
 
         def judge(f1):
             nonlocal err, esum
             solve_lu, J_cur, x0, x1, f0, fm, k1, k2, dx = last
             jdx = r["mass"] * dx / (GAMMA * h) - (1.5 * f0 + 0.5 * fm - r["mass"] * k1 / h) / GAMMA
             cut_mask = (x1 != x0 + dx).any(-1)
-            if static:
+            if static or x.device.type != "cpu":
                 jdx = torch.where(cut_mask[:, None], (J_cur @ (x1 - x0)[..., None])[..., 0], jdx)
             else:
                 cut = cut_mask.nonzero().flatten()
@@ -601,7 +755,7 @@ class Mech:
                 f, J = self.fj(x, w, p)
                 if last is not None:
                     judge(f)
-                W = torch.diag_embed(r["mass"] / (GAMMA * h)) - J
+                W = torch.diag_embed(mass_gh) - J
                 with one(W):
                     LU, piv, _ = torch.linalg.lu_factor_ex(W)
 
@@ -625,13 +779,14 @@ class Mech:
             x = x1
 
         judge(self.f(x, w, p))
-        ey = (self.y(x - esum, w, p) - self.y(x, w, p)).abs()
+        y_end = self.y(x, w, p)
+        ey = (self.y(x - esum, w, p) - y_end).abs()
         err = torch.maximum(err, (ey / band).nan_to_num(INF, INF, INF).amax(-1))
-        return x, err
+        return x, err, y_end
 
     @torch.no_grad()
     def _algebraic(self, x, w, p, iters=None, tol=None, static=False):
-        """Damped Newton projection onto algebraic equations (mass == 0)."""
+        """Damped Newton projection onto algebraic equations (mass == 0) with singular-Jacobian safety."""
         r = self.r
         am = r["am"]
         is_f64 = x.dtype == torch.float64
@@ -640,25 +795,51 @@ class Mech:
         if iters is None:
             iters = 16 if is_f64 else 8
         clip = lambda v: torch.minimum(torch.maximum(v, r["xlo"]), r["xhi"])  # noqa: E731
-        res = lambda v: (v * am / r["ascale"]).abs().amax(-1, keepdim=True)  # noqa: E731
+        res = lambda v: (v * am / r["ascale"]).abs().amax(-1, keepdim=True).nan_to_num(INF, INF, INF)  # noqa: E731
+        scalar_alg = self.n_alg_max == 1
+        diag_pad = torch.diag_embed(1.0 - am) if not scalar_alg else None
+        tiny_v = TINY_F32 if not is_f64 else TINY
 
         xk = x
         r0 = None
+        if not static:
+            r0 = res(self.f(xk, w, p))
+            if bool((r0 <= tol).all()):
+                return torch.where(am > 0, xk, x)
+
         for _ in range(iters):
             f, J = self.fj(xk, w, p)
-            r0 = res(f) if r0 is None else r0
-            A = J * am[:, :, None] * am[:, None, :] + torch.diag_embed(1.0 - am)
-            with one(A):
-                dz = torch.linalg.solve(A, (-f * am)[..., None])[..., 0]
+            if r0 is None:
+                r0 = res(f)
+            if scalar_alg:
+                jdiag = J.diagonal(dim1=-2, dim2=-1)
+                safe_j = torch.where(jdiag.abs() < tiny_v, torch.where(jdiag >= 0, jdiag.new_full((), tiny_v), jdiag.new_full((), -tiny_v)), jdiag)
+                dz = torch.where(am > 0, -f / safe_j, torch.zeros_like(f)).nan_to_num(0.0, 0.0, 0.0)
+            else:
+                A = J * am[:, :, None] * am[:, None, :] + diag_pad
+                A_fin = torch.isfinite(A).flatten(1).all(-1)
+                eye_pad = torch.eye(self.nx, dtype=x.dtype, device=x.device)[None]
+                A_safe = torch.where(A_fin[:, None, None], A, eye_pad.expand_as(A))
+                with one(A_safe):
+                    lu, piv, info = torch.linalg.lu_factor_ex(A_safe)
+                    dz = torch.linalg.lu_solve(lu, piv, (-f * am).nan_to_num(0.0, 0.0, 0.0)[..., None])[..., 0]
+                sing = (info != 0) | (~A_fin)
+                dz = torch.where(sing[:, None], torch.zeros_like(dz), dz).nan_to_num(0.0, 0.0, 0.0)
             dz = torch.minimum(torch.maximum(dz, -r["zstep"]), r["zstep"])
             x1, x2 = clip(xk + dz), clip(xk + dz * 0.25)
             r1 = res(self.f(x1, w, p))
-            better = r1 < r0
-            if static or not bool(better.all()):
-                r1 = torch.where(better, r1, res(self.f(x2, w, p)))
+            better1 = r1 < r0
+            if static or not bool(better1.all()):
+                r2 = res(self.f(x2, w, p))
+                better2 = (~better1) & (r2 < r0)
+                x_cand = torch.where(better1, x1, torch.where(better2, x2, xk))
+                r_cand = torch.where(better1, r1, torch.where(better2, r2, r0))
+            else:
+                x_cand = x1
+                r_cand = r1
             move = r0 > tol
-            xk = torch.where(move, torch.where(better, x1, x2), xk)
-            r0 = torch.where(move, r1, r0)
+            xk = torch.where(move, x_cand, xk)
+            r0 = torch.where(move, r_cand, r0)
             if not static and bool((r0 <= tol).all()):
                 break
 
@@ -782,24 +963,53 @@ class Mech:
         return z[:, :nx], inputs(w0 + lam * (w1 - w0) if walk else w1.clone(), z), ok
 
     def discrete(self, A, B, substeps=None):
-        """Decision map of `advance` on the linearised plant: x+ = Phi x + Gam w (deviations)."""
-        S = substeps or self.substeps
-        h = (self.h / S)[:, None, None]
-        eye = torch.eye(self.nx, dtype=torch.float64)[None]
-        M = torch.diag_embed(self.mass)
-        with one(A):
-            W = torch.linalg.inv(M - GAMMA * h * A)
-        P, Q = W @ (h * A), W @ (h * B)
-        T = 2.0 * eye + 0.5 * P - W @ M
+        """Decision map of `advance` on the linearised plant: x+ = Phi x + Gam w (deviations).
+
+        Runs on `A.device` / `A.dtype` using safe `lu_factor_ex` and O(log S) binary exponentiation!
+        """
+        S = int(substeps or self.substeps)
+        dev, dt = A.device, A.dtype
+        h = (self.h.to(dev, dt) / S)[:, None, None]
+        eye = torch.eye(self.nx, dtype=dt, device=dev)[None]
+        M = torch.diag_embed(self.mass.to(dev, dt))
+        Kmat = M - GAMMA * h * A
+        with one(Kmat):
+            lu, piv, info = torch.linalg.lu_factor_ex(Kmat)
+            bad = info != 0
+            if dev.type == "cpu" and bool(bad.any()):
+                K_reg = Kmat + 1e-12 * eye
+                lu_r, piv_r, _ = torch.linalg.lu_factor_ex(K_reg)
+                lu = torch.where(bad[:, None, None], lu_r, lu)
+                piv = torch.where(bad[:, None], piv_r, piv)
+            # Solve W @ [h*A, h*B, M] in one batched LU solve instead of explicit inverse!
+            rhs = torch.cat((h * A, h * B, M), dim=2)
+            sol = torch.linalg.lu_solve(lu, piv, rhs)
+        nx, nw = self.nx, self.nw
+        P = sol[:, :, :nx]
+        Q = sol[:, :, nx : nx + nw]
+        WM = sol[:, :, nx + nw :]
+        T = 2.0 * eye + 0.5 * P - WM
         Ph, Gh = eye + T @ P, T @ Q
-        Phi, Gam = Ph, Gh
-        for _ in range(S - 1):
-            Phi, Gam = Ph @ Phi, Ph @ Gam + Gh
+        if S == 1:
+            return Ph, Gh
+        # O(log S) binary exponentiation for (Ph, Gh)^S (exact linear map composition!)
+        Phi = eye.expand(A.shape[0], nx, nx).clone()
+        Gam = torch.zeros_like(Gh)
+        cur_p, cur_g = Ph, Gh
+        rem = S
+        while rem > 0:
+            if rem & 1:
+                Gam = cur_p @ Gam + cur_g
+                Phi = cur_p @ Phi
+            rem >>= 1
+            if rem > 0:
+                cur_g = cur_p @ cur_g + cur_g
+                cur_p = cur_p @ cur_p
         return Phi, Gam
 
-    def gains(self, x, w, p, doublings=14, levels=None):
-        """At a steady point: C, D, Phi, Gam, steady gains Gv and integrating rates Gr."""
-        _, _, A, B, C, D = self.linearise(x, w, p)
+    def gains(self, x, w, p, doublings=14, levels=None, return_y=False):
+        """At a steady point: C, D, Phi, Gam, steady gains Gv and integrating rates Gr (optional y)."""
+        _, y, A, B, C, D = self.linearise(x, w, p)
         Phi, Gam = self.discrete(A, B)
         Pk, X = Phi, Gam
         for _ in range(doublings):
@@ -809,6 +1019,8 @@ class Mech:
             lev = levels[:, :, None]
             off = Gv - (2**doublings) * Gr
             Gv = torch.where(levels.any(-1)[:, None, None] & ~lev, off - self.follow(Pk, C, levels) @ (off * lev), Gv)
+        if return_y:
+            return C, D, Phi, Gam, Gv, Gr, y
         return C, D, Phi, Gam, Gv, Gr
 
     @staticmethod
@@ -821,22 +1033,42 @@ class Mech:
     def follow(Pk, C, levels):
         return (C @ Pk) @ torch.linalg.pinv((C * levels[:, :, None]) @ Pk, rtol=1e-9)
 
-    def responses(self, x, w, p, L, substeps=None):
+    def responses(self, x, w, p, L, substeps=None, *, on_device=None):
         """(n, L+1, ny, nw) unit step responses of the linearised decision map."""
-        _, _, A, B, C, D = self.linearise(x, w, p)
+        use_dev = (x.device.type != "cpu") if on_device is None else bool(on_device)
+        _, _, A, B, C, D = self.linearise(x, w, p, on_device=use_dev)
         Phi, Gam = self.discrete(A, B, substeps)
-        out, X = [torch.zeros_like(D)], torch.zeros_like(Gam)
-        for _ in range(L):
+        n, nx, nw = Gam.shape
+        ny = C.shape[1]
+        X_all = torch.empty(n, L, nx, nw, dtype=Gam.dtype, device=Gam.device)
+        X = torch.zeros_like(Gam)
+        for t in range(L):
             X = Phi @ X + Gam
-            out.append(C @ X + D)
-        return torch.stack(out, 1)
+            X_all[:, t] = X
+        # Single batched matmul C @ X_all + D across all L lags!
+        Y_pos = torch.matmul(C[:, None, :, :], X_all) + D[:, None, :, :]
+        return torch.cat((torch.zeros(n, 1, ny, nw, dtype=D.dtype, device=D.device), Y_pos), dim=1)
+
+    def linear_decision_map(self, x, w, p, substeps=None, *, on_device=None):
+        """Return `(f, y, Phi, Gam, C, D)` of the linearised decision map on `x.device` (for fast state-space rollouts)."""
+        use_dev = (x.device.type != "cpu") if on_device is None else bool(on_device)
+        f, y, A, B, C, D = self.linearise(x, w, p, on_device=use_dev)
+        Phi, Gam = self.discrete(A, B, substeps)
+        return f, y, Phi, Gam, C, D
 
 
 def _rows(pk, rows):
+    if pk.shared:
+        return pk
     s = object.__new__(Packed)
     s.nreg = pk.nreg
+    s.nx, s.nw, s.npar = pk.nx, pk.nw, pk.npar
+    s.shared = False
+    s.tiny_val = pk.tiny_val
+    s._tiny_pos = pk._tiny_pos
+    s._tiny_neg = pk._tiny_neg
     pick = lambda a: a if a.shape[0] == 1 else a[rows]  # noqa: E731
-    s.levels = [[(name, tuple(pick(a) for a in arr)) for name, arr in lv] for lv in pk.levels]
+    s.levels = [[(o0, o1, name, tuple(pick(a) for a in arr)) for o0, o1, name, arr in lv] for lv in pk.levels]
     s.out, s.pos = {q: pick(v) for q, v in pk.out.items()}, {q: pick(v) for q, v in pk.pos.items()}
     return s
 

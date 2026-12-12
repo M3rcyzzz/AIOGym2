@@ -215,6 +215,18 @@ def make_spec(
 
 
 # ---------------------------------------------------------------- backend helpers (numpy / torch)
+_TORCH_MOD: Any = None
+
+
+def _torch() -> Any:
+    global _TORCH_MOD
+    if _TORCH_MOD is None:
+        import torch
+
+        _TORCH_MOD = torch
+    return _TORCH_MOD
+
+
 def _is_torch(x: Any) -> bool:
     return type(x).__module__.startswith("torch")
 
@@ -233,17 +245,13 @@ def _ones_like(x: ArrayLike) -> ArrayLike:
 
 def _where(cond: ArrayLike, a: ArrayLike, b: ArrayLike) -> ArrayLike:
     if _is_torch(cond) or _is_torch(a) or _is_torch(b):
-        import torch
-
-        return torch.where(cond, a, b)
+        return _torch().where(cond, a, b)
     return np.where(cond, a, b)
 
 
 def _minimum(a: ArrayLike, b: ArrayLike) -> ArrayLike:
     if _is_torch(a) or _is_torch(b):
-        import torch
-
-        return torch.minimum(a, b)
+        return _torch().minimum(a, b)
     return np.minimum(a, b)
 
 
@@ -261,9 +269,7 @@ def _sign(a: ArrayLike) -> ArrayLike:
 
 def _as_index(perm: Any, ref: ArrayLike) -> ArrayLike:
     if _is_torch(ref):
-        import torch
-
-        return torch.as_tensor(perm, dtype=torch.long, device=ref.device)
+        return _torch().as_tensor(perm, dtype=_torch().long, device=ref.device)
     return np.asarray(perm, dtype=np.int64)
 
 
@@ -271,14 +277,13 @@ def _gather_last(x: ArrayLike, perm: ArrayLike) -> ArrayLike:
     """Gather along the last axis using a 1D (K,) or batched (..., K) permutation."""
     idx = _as_index(perm, x)
     if _is_torch(x):
-        import torch
-
+        t = _torch()
         if idx.ndim == 1:
             return x.index_select(-1, idx)
         while idx.ndim < x.ndim:
             idx = idx.unsqueeze(0)
         idx = idx.expand(*x.shape[:-1], idx.shape[-1])
-        return torch.gather(x, -1, idx)
+        return t.gather(x, -1, idx)
     if idx.ndim == 1:
         return np.take(x, idx, axis=-1)
     idx = np.broadcast_to(idx, (*x.shape[:-1], idx.shape[-1]))
@@ -291,15 +296,14 @@ def _gather_2d(mat: ArrayLike, row_perm: Optional[ArrayLike], mv_perm: Optional[
     if row_perm is not None:
         ridx = _as_index(row_perm, out)
         if _is_torch(out):
-            import torch
-
+            t = _torch()
             if ridx.ndim == 1:
                 out = out.index_select(-2, ridx)
             else:
                 while ridx.ndim < out.ndim - 1:
                     ridx = ridx.unsqueeze(0)
                 ridx = ridx.unsqueeze(-1).expand(*out.shape[:-2], ridx.shape[-1], out.shape[-1])
-                out = torch.gather(out, -2, ridx)
+                out = t.gather(out, -2, ridx)
         else:
             if ridx.ndim == 1:
                 out = np.take(out, ridx, axis=-2)
@@ -309,15 +313,14 @@ def _gather_2d(mat: ArrayLike, row_perm: Optional[ArrayLike], mv_perm: Optional[
     if mv_perm is not None:
         midx = _as_index(mv_perm, out)
         if _is_torch(out):
-            import torch
-
+            t = _torch()
             if midx.ndim == 1:
                 out = out.index_select(-1, midx)
             else:
                 while midx.ndim < out.ndim - 1:
                     midx = midx.unsqueeze(0)
                 midx = midx.unsqueeze(-2).expand(*out.shape[:-1], midx.shape[-1])
-                out = torch.gather(out, -1, midx)
+                out = t.gather(out, -1, midx)
         else:
             if midx.ndim == 1:
                 out = np.take(out, midx, axis=-1)
@@ -343,16 +346,15 @@ def unpermute_action(action: ArrayLike, mv_perm: Optional[ArrayLike]) -> ArrayLi
         return action
     idx = _as_index(mv_perm, action)
     if _is_torch(action):
-        import torch
-
+        t = _torch()
         if idx.ndim == 1:
-            inv = torch.empty_like(idx)
-            inv[idx] = torch.arange(idx.numel(), device=idx.device, dtype=idx.dtype)
+            inv = t.empty_like(idx)
+            inv[idx] = t.arange(idx.numel(), device=idx.device, dtype=idx.dtype)
             return action.index_select(-1, inv)
         while idx.ndim < action.ndim:
             idx = idx.unsqueeze(0)
         idx = idx.expand_as(action)
-        out = torch.zeros_like(action)
+        out = t.zeros_like(action)
         return out.scatter(-1, idx, action)
     if idx.ndim == 1:
         inv = np.empty_like(idx)
@@ -372,11 +374,41 @@ def apply_permutation(
     """Return a new Obs with CV and MV slots permuted by `row_perm` and `mv_perm`."""
     out: dict[str, Any] = dict(obs)
     if row_perm is not None:
-        for k in _CV_1D_KEYS:
-            out[k] = _gather_last(out[k], row_perm)
+        ref = out[_CV_1D_KEYS[0]]
+        if _is_torch(ref):
+            t = _torch()
+            ridx = _as_index(row_perm, ref)
+            stacked = t.stack([out[k] for k in _CV_1D_KEYS], dim=-2)
+            if ridx.ndim == 1:
+                gathered = stacked.index_select(-1, ridx)
+            else:
+                while ridx.ndim < ref.ndim:
+                    ridx = ridx.unsqueeze(0)
+                ridx_e = ridx.unsqueeze(-2).expand(*stacked.shape[:-1], ridx.shape[-1])
+                gathered = t.gather(stacked, -1, ridx_e)
+            for i, k in enumerate(_CV_1D_KEYS):
+                out[k] = gathered[..., i, :]
+        else:
+            for k in _CV_1D_KEYS:
+                out[k] = _gather_last(out[k], row_perm)
     if mv_perm is not None:
-        for k in _MV_1D_KEYS:
-            out[k] = _gather_last(out[k], mv_perm)
+        ref = out[_MV_1D_KEYS[0]]
+        if _is_torch(ref):
+            t = _torch()
+            midx = _as_index(mv_perm, ref)
+            stacked = t.stack([out[k] for k in _MV_1D_KEYS], dim=-2)
+            if midx.ndim == 1:
+                gathered = stacked.index_select(-1, midx)
+            else:
+                while midx.ndim < ref.ndim:
+                    midx = midx.unsqueeze(0)
+                midx_e = midx.unsqueeze(-2).expand(*stacked.shape[:-1], midx.shape[-1])
+                gathered = t.gather(stacked, -1, midx_e)
+            for i, k in enumerate(_MV_1D_KEYS):
+                out[k] = gathered[..., i, :]
+        else:
+            for k in _MV_1D_KEYS:
+                out[k] = _gather_last(out[k], mv_perm)
     if row_perm is not None or mv_perm is not None:
         out["pairing"] = _gather_2d(out["pairing"], row_perm, mv_perm)
     return out  # type: ignore[return-value]
@@ -429,8 +461,9 @@ def build_obs(
         raise ValueError(f"units must be 'normalized' or 'physical', got {units!r}")
 
     if not _is_torch(y):
-        f = np.float32
-        y = np.asarray(y, dtype=f)
+        y_arr = np.asarray(y)
+        f = np.float64 if y_arr.dtype == np.float64 else np.float32
+        y = np.asarray(y_arr, dtype=f)
         prev_y = np.asarray(prev_y, dtype=f)
         target = np.asarray(target, dtype=f)
         prev_target = np.asarray(prev_target, dtype=f)
@@ -488,7 +521,11 @@ def build_obs(
         cv_hi = hi * cv_mask
         cv_band = scale * cv_mask
         cv_tol = safe_tol * cv_mask
-        dt_b = dt[..., None] if getattr(dt, "ndim", 0) < y.ndim else dt
+        dt_ndim = getattr(dt, "ndim", 0)
+        if dt_ndim < y.ndim:
+            dt_b = dt.reshape(*dt.shape, *((1,) * (y.ndim - dt_ndim))) if dt_ndim > 0 else dt
+        else:
+            dt_b = dt
         age_out = (cv_age * dt_b) * cv_mask
         mv_pos = u * mv_mask
         mv_prev_pos = prev_u * mv_mask
@@ -520,7 +557,7 @@ def build_obs(
         "mv_mask": mv_mask,
         "pairing": pairing * cv_mask[..., :, None] * mv_mask[..., None, :],
         "gain_sign": _sign(gain_sign) * mv_mask,
-        "dt": dt,
+        "dt": dt.clone() if _is_torch(dt) else np.array(dt, copy=True),
     }
 
     if unpaired:

@@ -107,6 +107,9 @@ class VecEnv(VectorEnvBase):
         self.state: Optional[SimState] = None
         self.k: int = 0
         self._batch_count: int = 0
+        self._cached_k_first: Any = None
+        self._cached_mv_mask: Any = None
+        self._cached_cv_mask: Any = None
 
     def _build_batch(self, b_seed: int) -> ProcessBatch:
         if self._fixed_batch is not None:
@@ -163,6 +166,25 @@ class VecEnv(VectorEnvBase):
             raise RuntimeError("Call reset() before public_spec()")
         return self.batch.public_spec(units=self.units, unpaired=self.unpaired, episode=episode)
 
+    def _public_masks(self) -> tuple[torch.Tensor, torch.Tensor]:
+        assert self.batch is not None
+        from hflash.protocol.obs import _gather_last
+
+        mvm = self.batch.c["mvm"] > 0
+        rowm = (self.batch.c["rowm"] * (1.0 - self.batch.c["dvr"]) if self.batch.blind else self.batch.c["rowm"]) > 0
+        if self.batch.mv_perm is not None:
+            mvm = _gather_last(mvm, self.batch.mv_perm)
+        if self.batch.row_perm is not None:
+            rowm = _gather_last(rowm, self.batch.row_perm)
+        return mvm, rowm
+
+    def _refresh_mask_cache(self) -> None:
+        assert self.batch is not None
+        mvm, rowm = self._public_masks()
+        self._cached_k_first = self._out(self.batch.k_first)
+        self._cached_mv_mask = self._out(mvm)
+        self._cached_cv_mask = self._out(rowm)
+
     def reset(self, *, seed: Optional[int] = None, options: Optional[dict[str, Any]] = None):
         if seed is not None:
             self.seed = int(seed)
@@ -172,11 +194,12 @@ class VecEnv(VectorEnvBase):
         self.batch = self._build_batch(b_seed)
         self.state = core_reset(self.batch, calm=self.calm)
         self.k = 0
+        self._refresh_mask_cache()
         info = dict(
             k=0,
-            k_first=self._out(self.batch.k_first),
-            mv_mask=self._out(self.batch.c["mvm"] > 0),
-            cv_mask=self._out(self.batch.c["rowm"] > 0),
+            k_first=self._cached_k_first,
+            mv_mask=self._cached_mv_mask,
+            cv_mask=self._cached_cv_mask,
         )
         return self._format_obs(0), info
 
@@ -187,11 +210,12 @@ class VecEnv(VectorEnvBase):
         self.batch = PR.next_window(self.batch, seed=seed)
         self.state = core_resume(self.batch, self.state, calm=self.calm)
         self.k = 0
+        self._refresh_mask_cache()
         info = dict(
             k=0,
             window=self.batch.meta.get("window", 0),
-            mv_mask=self._out(self.batch.c["mvm"] > 0),
-            cv_mask=self._out(self.batch.c["rowm"] > 0),
+            mv_mask=self._cached_mv_mask,
+            cv_mask=self._cached_cv_mask,
         )
         return self._format_obs(0), info
 
@@ -199,10 +223,7 @@ class VecEnv(VectorEnvBase):
         if self.batch is None or self.state is None:
             raise RuntimeError("Call reset() before step()")
         if self.k >= self.horizon and self.autoreset:
-            obs, info = self.reset()
-            z = torch.zeros(self.num_envs, device=self.batch.device, dtype=self.batch.dtype)
-            zf = torch.zeros(self.num_envs, device=self.batch.device, dtype=torch.bool)
-            return obs, self._out(z), self._out(zf), self._out(zf), info
+            self.reset()
 
         a = actions if isinstance(actions, torch.Tensor) else torch.as_tensor(np.asarray(actions))
         a = a.to(device=self.batch.device, dtype=self.batch.dtype).detach()
@@ -219,20 +240,29 @@ class VecEnv(VectorEnvBase):
         scored = self.k >= self.batch.k_first
         self.state = st_next
         self.k += 1
-        terminated = out.fail | out.trip
+        terminated = st_next.fail | st_next.tripped
         truncated = torch.full((self.num_envs,), self.k >= self.horizon, dtype=torch.bool, device=self.batch.device)
-        obs = self._format_obs(min(self.k, self.horizon - 1))
+        k_obs = self.k if self.k < HORIZON else (HORIZON - 1)
+        obs = self._format_obs(k_obs)
+        outside_pub = out.outside
+        if self.batch.row_perm is not None:
+            from hflash.protocol.obs import _gather_last
+
+            outside_pub = _gather_last(outside_pub, self.batch.row_perm)
         info = dict(
             k=self.k,
             scored=self._out(scored),
             loss=self._out(out.loss),
             cost=self._out(out.cost),
-            fail=self._out(out.fail),
-            trip=self._out(out.trip),
-            outside=self._out(out.outside),
-            mv_mask=self._out(self.batch.c["mvm"] > 0),
-            cv_mask=self._out(self.batch.c["rowm"] > 0),
+            fail=self._out(st_next.fail),
+            trip=self._out(st_next.tripped),
+            outside=self._out(outside_pub),
+            mv_mask=self._cached_mv_mask,
+            cv_mask=self._cached_cv_mask,
         )
+        if self.autoreset and self.k >= self.horizon:
+            info["final_observation"] = obs
+            obs, _ = self.reset()
         return obs, self._out(rew), self._out(terminated), self._out(truncated), info
 
 
