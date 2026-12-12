@@ -15,6 +15,7 @@ import hashlib
 import json
 import math
 import pathlib
+import weakref
 from typing import Any, Literal, Mapping, Optional, Sequence, Union
 
 import numpy as np
@@ -60,20 +61,19 @@ REACH_PACK = 0.8
 FOLLOW = 1e-6
 
 _PACE_CACHE: dict[str, tuple[float, bool]] = {}
-_FP_CACHE: dict[int, str] = {}
-_NOMINAL_STEADY_CACHE: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+_FP_CACHE: weakref.WeakKeyDictionary[Plant, str] = weakref.WeakKeyDictionary()
+_NOMINAL_STEADY_CACHE: weakref.WeakKeyDictionary[Plant, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = weakref.WeakKeyDictionary()
 
 
 def _nominal_steady(q: Plant) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Cached nominal steady state `(xn (1, nx), yn (1, ny), ok (1,))` per symbolic Plant (float64 CPU)."""
-    key = id(q)
-    hit = _NOMINAL_STEADY_CACHE.get(key)
+    hit = _NOMINAL_STEADY_CACHE.get(q)
     if hit is None:
         M1 = Mech([q], n=1, dtype=F)
         xn, _, ok = M1.steady(M1.wnom, M1.pnom)
         yn = M1.y(xn, M1.wnom, M1.pnom)
         hit = (xn.detach().clone(), yn.detach().clone(), ok.detach().clone())
-        _NOMINAL_STEADY_CACHE[key] = hit
+        _NOMINAL_STEADY_CACHE[q] = hit
     return hit
 
 _DTYPE_TO_NAME: dict[torch.dtype, str] = {
@@ -89,9 +89,8 @@ _NAME_TO_DTYPE: dict[str, torch.dtype] = {v: k for k, v in _DTYPE_TO_NAME.items(
 # ---------------------------------------------------------------- table SHA-1 fingerprinting
 def plant_fingerprint(plant: Plant) -> str:
     """Compute a deterministic SHA-1 fingerprint of a symbolic `Plant` and its compiled tables."""
-    key = id(plant)
-    if key in _FP_CACHE:
-        return _FP_CACHE[key]
+    if plant in _FP_CACHE:
+        return _FP_CACHE[plant]
     h = hashlib.sha1()
     meta_hdr = json.dumps(
         dict(
@@ -128,7 +127,7 @@ def plant_fingerprint(plant: Plant) -> str:
             h.update(idx_k.encode("ascii"))
             h.update(np.ascontiguousarray(tab.idx[idx_k], dtype=np.int64).tobytes())
     digest = h.hexdigest()
-    _FP_CACHE[key] = digest
+    _FP_CACHE[plant] = digest
     return digest
 
 
