@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import io
 import math
 import struct
 import threading
@@ -959,6 +960,21 @@ def _report_from_dict(d: Mapping[str, Any]) -> FieldAdaptReport:
     )
 
 
+def _freeze_resumable_state_input(obj: Any) -> Any:
+    """Snapshot caller-owned resumable state into a private copy (detached cloned CPU tensors + copied containers, #207)."""
+    if obj is None or isinstance(obj, (bool, int, float, str)):
+        return obj
+    if torch.is_tensor(obj):
+        return obj.detach().cpu().clone()
+    if isinstance(obj, tuple):
+        return tuple(_freeze_resumable_state_input(x) for x in obj)
+    if isinstance(obj, list):
+        return [_freeze_resumable_state_input(x) for x in obj]
+    if isinstance(obj, Mapping):
+        return {k: _freeze_resumable_state_input(v) for k, v in obj.items()}
+    return copy.deepcopy(obj)
+
+
 def _resumable_bundle_digest(payload: Mapping[str, Any]) -> str:
     h = hashlib.sha256()
     h.update(b"aio.field_adapt.resumable_bundle.v1")
@@ -1417,6 +1433,12 @@ class OnlineFieldLearner:
             out[k] = v.detach().cpu().clone()
         return out
 
+    def export_resumable_bytes(self) -> bytes:
+        """Atomically capture and serialize resumable learner state into immutable `bytes` (`weights_only=True`-safe, #207)."""
+        buf = io.BytesIO()
+        torch.save(self.export_resumable_state(), buf)
+        return buf.getvalue()
+
     def load_resumable_state(
         self,
         state: Mapping[str, Any],
@@ -1426,15 +1448,20 @@ class OnlineFieldLearner:
         expected_version: Optional[int] = None,
         allow_non_fresh_target: bool = False,
     ) -> None:
-        """Strictly validate and atomically restore a resumable state bundle onto isolated candidate clones (#201).
+        """Strictly validate and atomically restore a resumable state bundle onto isolated candidate clones (#201/#205/#207).
 
-        Checks fresh-template guard, schema version, canonical `bundle_digest`, optional caller-held
-        `(expected_digest, expected_publish_id, expected_version)` pins, frozen base-model & LoRA
-        topology digest, learner hyperparameters, and exact tensor keys/shapes/dtypes BEFORE swapping
-        `self._current`. Any failure leaves this learner completely untouched.
+        Snapshots caller-owned nested structures and tensors ONCE at entry into a private copy (callers
+        should hand off a quiescent buffer or use `load_resumable_bytes`), so digest verification, pin
+        checks, tensor validation, and candidate loading all read the exact same immutable copy. Checks
+        fresh-template guard, schema version, explicit `base_model_spec`, canonical `bundle_digest`,
+        caller-held pins, frozen weights + non-persistent buffers, learner hyperparameters, and exact
+        tensor keys/shapes/dtypes BEFORE swapping `self._current`. Any failure leaves this learner untouched.
         """
         if not isinstance(state, Mapping):
             raise ValueError(f"Resumable state must be a mapping, got {type(state).__name__}")
+        # Freeze caller-owned tensors & containers ONCE at boundary so concurrent reuse after digest
+        # verification cannot substitute weights without changing the verified digest (#207).
+        state = _freeze_resumable_state_input(state)
         sv = state.get("schema_version")
         if sv != 2:
             raise ValueError(
@@ -1588,6 +1615,26 @@ class OnlineFieldLearner:
                 None if state.get("last_verify_reason") is None else str(state["last_verify_reason"])
             )
 
+    def load_resumable_bytes(
+        self,
+        payload: bytes,
+        *,
+        expected_digest: Optional[str] = None,
+        expected_publish_id: Optional[str] = None,
+        expected_version: Optional[int] = None,
+        allow_non_fresh_target: bool = False,
+    ) -> None:
+        """Restore a resumable state checkpoint directly from immutable serialized `bytes` (`weights_only=True`, #207)."""
+        raw = bytes(payload)
+        state = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=True)
+        self.load_resumable_state(
+            state,
+            expected_digest=expected_digest,
+            expected_publish_id=expected_publish_id,
+            expected_version=expected_version,
+            allow_non_fresh_target=allow_non_fresh_target,
+        )
+
     @classmethod
     def from_resumable_state(
         cls,
@@ -1603,10 +1650,13 @@ class OnlineFieldLearner:
         expected_publish_id: Optional[str] = None,
         expected_version: Optional[int] = None,
     ) -> "OnlineFieldLearner":
-        """Construct a fresh `OnlineFieldLearner` on `net` and strictly restore a verified resumable bundle (#201)."""
-        if not isinstance(state, Mapping) or not isinstance(state.get("learner_config"), Mapping):
+        """Construct a fresh `OnlineFieldLearner` on `net` and strictly restore a verified resumable bundle (#201/#207)."""
+        if not isinstance(state, Mapping):
+            raise ValueError("Invalid resumable state bundle: expected mapping")
+        frozen_state = _freeze_resumable_state_input(state)
+        if not isinstance(frozen_state.get("learner_config"), Mapping):
             raise ValueError("Invalid resumable state bundle: missing learner_config")
-        cfg = state["learner_config"]
+        cfg = frozen_state["learner_config"]
         learner = cls(
             net,
             rank=rank,
@@ -1622,12 +1672,43 @@ class OnlineFieldLearner:
             amp=amp,
         )
         learner.load_resumable_state(
-            state,
+            frozen_state,
             expected_digest=expected_digest,
             expected_publish_id=expected_publish_id,
             expected_version=expected_version,
         )
         return learner
+
+    @classmethod
+    def from_resumable_bytes(
+        cls,
+        net: AIOM2Net,
+        payload: bytes,
+        *,
+        rank: int = 8,
+        alpha: float = 16.0,
+        scope: str = "planner_and_memory",
+        device: Optional[torch.device] = None,
+        amp: bool = False,
+        expected_digest: Optional[str] = None,
+        expected_publish_id: Optional[str] = None,
+        expected_version: Optional[int] = None,
+    ) -> "OnlineFieldLearner":
+        """Construct a fresh `OnlineFieldLearner` on `net` directly from immutable serialized `bytes` (`weights_only=True`, #207)."""
+        raw = bytes(payload)
+        state = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=True)
+        return cls.from_resumable_state(
+            net,
+            state,
+            rank=rank,
+            alpha=alpha,
+            scope=scope,
+            device=device,
+            amp=amp,
+            expected_digest=expected_digest,
+            expected_publish_id=expected_publish_id,
+            expected_version=expected_version,
+        )
 
     @staticmethod
     def _validate_episode_shapes(ep: FieldEpisode, ep_idx: int = 0) -> None:
