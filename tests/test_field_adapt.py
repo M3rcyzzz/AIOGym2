@@ -2052,3 +2052,262 @@ def test_field_adapt_ownership_isolation_frozen_input_report_and_unmerged_export
         assert float((_replay24(lrn_u.export_deploy_controller(merge=False, amp=False)) - v1_unmerged_ref).abs().max().item()) == 0.0
     finally:
         torch.set_num_threads(prev_threads)
+
+
+def test_field_adapt_atomic_resumable_state_export_restore_and_torn_provenance_rejection(tmp_path):
+    """Issue #201: (1) legacy extract_provenance_state/load_provenance_state must reject torn
+    cross-generation (v0 provenance + v1 LoRA) pairs; (2) export_resumable_state/load_resumable_state
+    must capture one atomic published snapshot (weights, TTT head, rollback parent, provenance,
+    idempotency ledger, history, base-model & bundle digests) compatible with torch.load(weights_only=True),
+    reject all 6 tampering/mismatch classes without mutating target state, and preserve bit-exact continuation."""
+    import hashlib
+    import threading
+    import aio.field_adapt as fa_mod
+
+    prev_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        dev = torch.device("cpu")
+        b = hflash.build(64, seed=2030182, dims=(1, 1), family="async_lab_fouling", device="cpu").select_units([11])
+        rec = FieldTelemetryRecorder(units="normalized")
+        st = hflash.reset(b)
+        obs_24: list[dict[str, torch.Tensor]] = []
+        for k in range(140):
+            obs = hflash.observe(b, st, k, units="normalized")
+            if k < 24:
+                obs_24.append({kk: vv.detach().clone() if torch.is_tensor(vv) else vv for kk, vv in obs.items()})
+            a = torch.full((1, 1), 0.12 if (k % 26 < 13) else -0.12, dtype=torch.float32)
+            rec.record(obs, a)
+            st, _ = hflash.step(b, st, a.to(dtype=b.dtype), k, calm=True)
+        z_full = rec.build_episode()
+        z107 = z_full.slice_time(0, 107)
+        z68 = z_full.slice_time(0, 68)
+
+        def _replay24(ctl_in) -> torch.Tensor:
+            ctl_in.reset(PublicSpec(ncv=1, nmv=1, dt=1.0, units="normalized"))
+            return torch.stack([ctl_in.act(o).detach().cpu() for o in obs_24], dim=0)
+
+        def _sd_digest(sd: dict[str, torch.Tensor]) -> str:
+            h = hashlib.sha256()
+            for k in sorted(sd.keys()):
+                h.update(k.encode("utf-8"))
+                h.update(sd[k].detach().cpu().contiguous().view(torch.uint8).numpy().tobytes())
+            return h.hexdigest()
+
+        def _make_net(seed: int = 929) -> AIOM2Net:
+            torch.manual_seed(seed)
+            return AIOM2Net(d=32, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2, window=160, lags=(1, 2, 4, 8, 12), max_lag=12).to(dev)
+
+        def _make_learner(seed: int = 929, lr_ttt: float = 1.5e-3) -> OnlineFieldLearner:
+            return OnlineFieldLearner(_make_net(seed), rank=4, lr_ttt=lr_ttt, device=dev, amp=False)
+
+        # 1. Exact #201 legacy torn-pair repro: v0 provenance + v1 LoRA weights MUST be rejected!
+        lrn = _make_learner()
+        v0_acts = _replay24(lrn.export_deploy_controller(merge=True, amp=False))
+        earlier = lrn.extract_provenance_state()
+        torch.manual_seed(855)
+        rep1 = lrn.adapt_from_episodes([z107], ttt_steps=2, policy_steps=1, idempotency_key="shift")
+        assert rep1.promoted is True and lrn.current_version == 1
+        v1_acts = _replay24(lrn.export_deploy_controller(merge=True, amp=False))
+        weights = extract_field_lora_state(lrn.net)
+        later = lrn.extract_provenance_state()
+
+        p_w = tmp_path / "w.pt"
+        p_later = tmp_path / "later.pt"
+        p_earlier = tmp_path / "earlier.pt"
+        torch.save(weights, p_w)
+        torch.save(later, p_later)
+        torch.save(earlier, p_earlier)
+        weights_ld = torch.load(p_w, map_location="cpu", weights_only=True)
+        later_ld = torch.load(p_later, map_location="cpu", weights_only=True)
+        earlier_ld = torch.load(p_earlier, map_location="cpu", weights_only=True)
+
+        # Same-generation pair (v1 weights + v1 provenance) loads and blocks retrospective z68!
+        rest_same = _make_learner()
+        load_field_lora_state(rest_same.net, weights_ld)
+        rest_same.load_provenance_state(later_ld)
+        torch.manual_seed(855)
+        q_same = rest_same.adapt_from_episodes([z68], ttt_steps=2, policy_steps=1, idempotency_key="retry-late")
+        assert q_same.promoted is False and q_same.val_ancestor_trained_samples == 16 and q_same.val_unique_samples == 0
+
+        # Torn cross-generation pair (v1 weights + v0 provenance) MUST raise ValueError!
+        rest_torn = _make_learner()
+        load_field_lora_state(rest_torn.net, weights_ld)
+        try:
+            rest_torn.load_provenance_state(earlier_ld)
+            raise AssertionError("Expected ValueError on torn v0-provenance + v1-LoRA pair")
+        except ValueError as exc:
+            assert "mismatch" in str(exc).lower()
+
+        # 2. Concurrent export_resumable_state() interleavings (promotion AND rollback right after snapshot borrow)
+        orig_base_dig = fa_mod._base_model_identity_digest
+
+        def _capture_with_concurrent_mutation(target_lrn: OnlineFieldLearner, mutate_fn):
+            borrowed = threading.Event()
+            resume = threading.Event()
+            holder: list[dict] = []
+            errs: list[BaseException] = []
+
+            def _paused_base_dig(net_in, layers_in):
+                borrowed.set()
+                assert resume.wait(timeout=10.0)
+                return orig_base_dig(net_in, layers_in)
+
+            def _exporter():
+                try:
+                    holder.append(target_lrn.export_resumable_state())
+                except BaseException as exc:  # pragma: no cover
+                    errs.append(exc)
+
+            fa_mod._base_model_identity_digest = _paused_base_dig
+            try:
+                et = threading.Thread(target=_exporter)
+                et.start()
+                assert borrowed.wait(timeout=10.0)
+                mutate_fn()
+                resume.set()
+                et.join(timeout=15.0)
+            finally:
+                fa_mod._base_model_identity_digest = orig_base_dig
+            assert not errs and len(holder) == 1
+            return holder[0]
+
+        # 2a. Borrow v0, concurrently promote v0 -> v1 -> exported bundle restores pure v0!
+        lrn_conc = _make_learner()
+        v0_bundle = _capture_with_concurrent_mutation(
+            lrn_conc,
+            lambda: (
+                torch.manual_seed(855),
+                lrn_conc.adapt_from_episodes([z107], ttt_steps=2, policy_steps=1, idempotency_key="shift"),
+            ),
+        )
+        assert lrn_conc.current_version == 1
+        rest_v0 = OnlineFieldLearner.from_resumable_state(_make_net(), v0_bundle, rank=4, device=dev, amp=False)
+        assert rest_v0.current_version == 0 and len(rest_v0._safe_trained_keys) == 0 and len(rest_v0.history) == 0
+        assert float((_replay24(rest_v0.export_deploy_controller(merge=True, amp=False)) - v0_acts).abs().max().item()) == 0.0
+
+        # 2b. Borrow v1, concurrently roll back v1 -> v2 -> exported bundle restores pure v1!
+        v1_pub_conc = lrn_conc.current_publish_id
+        v1_bundle = _capture_with_concurrent_mutation(
+            lrn_conc,
+            lambda: lrn_conc.verify_or_rollback(1.0, 2.0, expected_version=1, expected_publish_id=v1_pub_conc),
+        )
+        assert lrn_conc.current_version == 2
+        p_v1 = tmp_path / "resumable_v1.pt"
+        torch.save(v1_bundle, p_v1)
+        v1_bundle_ld = torch.load(p_v1, map_location="cpu", weights_only=True)
+        rest_v1 = OnlineFieldLearner.from_resumable_state(
+            _make_net(),
+            v1_bundle_ld,
+            rank=4,
+            device=dev,
+            amp=False,
+            expected_digest=v1_bundle["bundle_digest"],
+            expected_publish_id=v1_pub_conc,
+            expected_version=1,
+        )
+        assert rest_v1.current_version == 1 and rest_v1.current_publish_id == v1_pub_conc
+        assert len(rest_v1._safe_trained_keys) == 80
+        assert float((_replay24(rest_v1.export_deploy_controller(merge=True, amp=False)) - v1_acts).abs().max().item()) == 0.0
+
+        # Restored v1 detects all 16 ancestor-trained samples on z68 & caches rejection idempotently!
+        torch.manual_seed(855)
+        rej_r1 = rest_v1.adapt_from_episodes([z68], ttt_steps=2, policy_steps=1, idempotency_key="rej-68")
+        assert rej_r1.promoted is False and rej_r1.val_ancestor_trained_samples == 16 and rej_r1.val_unique_samples == 0
+        assert len(rest_v1.history) == 2
+        rej_r2 = rest_v1.adapt_from_episodes([z68], ttt_steps=2, policy_steps=1, idempotency_key="rej-68")
+        assert rej_r2 == rej_r1 and len(rest_v1.history) == 2
+
+        # 3. Rolled-back v2 restored from disk (weights_only=True): old key replays without re-activating & v1 receipt rejected!
+        v2_bundle = lrn_conc.export_resumable_state()
+        p_v2 = tmp_path / "resumable_v2.pt"
+        torch.save(v2_bundle, p_v2)
+        v2_bundle_ld = torch.load(p_v2, map_location="cpu", weights_only=True)
+        rest_v2 = OnlineFieldLearner.from_resumable_state(_make_net(), v2_bundle_ld, rank=4, device=dev, amp=False)
+        assert rest_v2.current_version == 2 and rest_v2.current_publish_id.startswith("rollback:1->0:")
+        assert float((_replay24(rest_v2.export_deploy_controller(merge=True, amp=False)) - v0_acts).abs().max().item()) == 0.0
+        # Retrying "shift" returns original v1 decision without re-activating v1!
+        shift_replay = rest_v2.adapt_from_episodes([z107], ttt_steps=2, policy_steps=1, idempotency_key="shift")
+        assert shift_replay.promoted is True and shift_replay.adapter_version == 1
+        assert rest_v2.current_version == 2
+        assert float((_replay24(rest_v2.export_deploy_controller(merge=True, amp=False)) - v0_acts).abs().max().item()) == 0.0
+        # Stale v1 receipt rejected cleanly!
+        assert rest_v2.verify_or_rollback(1.0, 2.0, expected_publish_id=v1_pub_conc) is False
+        assert (rest_v2.last_verify_reason or "").startswith("stale_publish_id:")
+
+        # 4. All 6 integrity / mismatch rejections leave target learner untouched!
+        # (4a) Tampered provenance -> bundle_digest mismatch
+        b_swapped = copy.deepcopy(v1_bundle_ld)
+        b_swapped["trained_keys"] = []
+        # (4b) Old bundle impersonating new bundle via caller pin
+        # (4c) Missing tensor (even with recomputed bundle_digest!)
+        b_missing = copy.deepcopy(v1_bundle_ld)
+        first_k = next(iter(b_missing["lora_state"].keys()))
+        del b_missing["lora_state"][first_k]
+        b_missing["bundle_digest"] = fa_mod._resumable_bundle_digest(b_missing)
+
+        for label, fn in (
+            ("swapped_provenance", lambda: _make_learner().load_resumable_state(b_swapped)),
+            (
+                "stale_bundle_pin",
+                lambda: _make_learner().load_resumable_state(v0_bundle, expected_publish_id=v1_pub_conc),
+            ),
+            ("missing_tensor", lambda: _make_learner().load_resumable_state(b_missing)),
+            ("lr_mismatch", lambda: _make_learner(lr_ttt=9e-3).load_resumable_state(v1_bundle_ld)),
+            ("base_weight_mismatch", lambda: _make_learner(seed=777).load_resumable_state(v1_bundle_ld)),
+        ):
+            try:
+                fn()
+                raise AssertionError(f"Expected ValueError for {label}")
+            except ValueError:
+                pass
+
+        # (4f) Already-used learner rejected and left completely intact!
+        used_lrn = _make_learner()
+        torch.manual_seed(855)
+        assert used_lrn.adapt_from_episodes([z107], ttt_steps=2, policy_steps=1, idempotency_key="u1").promoted is True
+        used_pub_before = used_lrn.current_publish_id
+        used_lora_before = _sd_digest(extract_field_lora_state(used_lrn.net))
+        try:
+            used_lrn.load_resumable_state(v0_bundle)
+            raise AssertionError("Expected ValueError restoring into already-used learner")
+        except ValueError:
+            pass
+        assert used_lrn.current_version == 1 and used_lrn.current_publish_id == used_pub_before
+        assert _sd_digest(extract_field_lora_state(used_lrn.net)) == used_lora_before
+
+        # 5. Bit-exact continuation parity: live v1 vs disk-reloaded v1 produce identical v2 weights, TTT head & 24-frame actions!
+        live_v1 = _make_learner()
+        torch.manual_seed(855)
+        assert live_v1.adapt_from_episodes([z107], ttt_steps=2, policy_steps=1, idempotency_key="cont-1").promoted is True
+        p_cont = tmp_path / "cont_v1.pt"
+        torch.save(live_v1.export_resumable_state(), p_cont)
+        reloaded_v1 = OnlineFieldLearner.from_resumable_state(
+            _make_net(),
+            torch.load(p_cont, map_location="cpu", weights_only=True),
+            rank=4,
+            device=dev,
+            amp=False,
+        )
+
+        torch.manual_seed(855)
+        r_live_2 = live_v1.adapt_from_episodes([z_full], ttt_steps=2, policy_steps=1, idempotency_key="cont-2")
+        torch.manual_seed(855)
+        r_reld_2 = reloaded_v1.adapt_from_episodes([z_full], ttt_steps=2, policy_steps=1, idempotency_key="cont-2")
+        assert r_live_2.promoted is True and r_reld_2.promoted is True
+        assert _sd_digest(extract_field_lora_state(live_v1.net)) == _sd_digest(extract_field_lora_state(reloaded_v1.net))
+        assert _sd_digest(live_v1.ttt_head.state_dict()) == _sd_digest(reloaded_v1.ttt_head.state_dict())
+        assert (
+            float(
+                (
+                    _replay24(live_v1.export_deploy_controller(merge=True, amp=False))
+                    - _replay24(reloaded_v1.export_deploy_controller(merge=True, amp=False))
+                )
+                .abs()
+                .max()
+                .item()
+            )
+            == 0.0
+        )
+    finally:
+        torch.set_num_threads(prev_threads)
