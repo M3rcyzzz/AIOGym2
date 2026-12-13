@@ -686,6 +686,10 @@ class DMCSolver:
         # Steady-state gains: self-regulating -> S[:, -1]; integrating -> terminal rate (S[:, -1] - S[:, -2])
         tail_rate = self.S[:, -1] - self.S[:, -2]
         self._G_ss = torch.where(self.integ[:, :, None], tail_rate, self.S[:, -1]).double()
+        self.last_steady_converged: Optional[torch.Tensor] = None
+        self.last_steady_kkt_residual: Optional[torch.Tensor] = None
+        self.last_qp_converged: Optional[torch.Tensor] = None
+        self.last_qp_kkt_residual: Optional[torch.Tensor] = None
 
     def _build_dynamic_matrices(self, S: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         B, _, ncv, nmv = S.shape
@@ -791,37 +795,230 @@ class DMCSolver:
             | (((y_ss < zlo_b - 1e-7) | (y_ss > zhi_b + 1e-7)) & zon & (~self.integ)).any(-1)
         )
         if not bool(need.any()):
+            self.last_steady_converged = torch.ones(B, dtype=torch.bool, device=self.device)
+            self.last_steady_kkt_residual = torch.zeros(B, dtype=torch.float64, device=self.device)
             return y_target, zlo_b.to(self.dtype), zhi_b.to(self.dtype)
 
-        # Keep unclamped x on iteration 0 so out_b properly activates box constraints!
-        fixed = torch.zeros_like(x, dtype=torch.bool)
-        x_clamped = torch.minimum(torch.maximum(x, lo), hi)
-        for _ in range(self.steady_iters):
-            y_ss = y_ss_free + (G @ x_clamped.unsqueeze(-1)).squeeze(-1)
-            z_act = (((y_ss < zlo_b) | (y_ss > zhi_b)) & zon & (~self.integ)).double()
-            z_lim = torch.where(y_ss < zlo_b, zlo_b, zhi_b)
-            Jz = (w_zon * z_act)[:, :, None] * G
-            Hc = H0 + Jz.transpose(1, 2) @ Jz
-            gc = g0 + (Jz.transpose(1, 2) @ (w_zon * z_act * (z_lim - y_ss_free)).unsqueeze(-1)).squeeze(-1)
+        # Solve only units requiring constrained steady-state targets, freezing each unit
+        # independently once it satisfies per-unit box-constrained KKT optimality, with
+        # monotone 1D safeguarded Newton-bisection globalization to prevent active-set cycling.
+        idx_n = need.nonzero().flatten()
+        n_need = int(idx_n.numel())
+        H0n, g0n, Gn = H0[idx_n], g0[idx_n], G[idx_n]
+        yfn = y_ss_free[idx_n]
+        zon_n = (zon & (~self.integ))[idx_n]
+        wzn = w_zon[idx_n]
+        zlon, zhin = zlo_b[idx_n], zhi_b[idx_n]
+        lon, hin, mn64 = lo[idx_n], hi[idx_n], m64[idx_n]
+        xn = x[idx_n]
 
-            grad = (Hc @ x_clamped.unsqueeze(-1)).squeeze(-1) - gc
-            tol = 1e-9 * (gc.abs().amax(-1, keepdim=True) + 1.0)
-            out_b = ((x < lo) | (x > hi)) & ~fixed
-            back = fixed & ((hi - lo) > 1e-12) & (((x_clamped >= hi - 1e-9) & (grad > tol)) | ((x_clamped <= lo + 1e-9) & (grad < -tol)))
-            fixed = (fixed | out_b) & ~back
-            xc = torch.where(fixed, x_clamped, torch.zeros_like(x))
-            free = (~fixed).double()
-            A_sys = Hc * free[:, :, None] * free[:, None, :] + torch.diag_embed(fixed.double())
-            rhs = torch.where(fixed, xc, gc - (Hc @ xc.unsqueeze(-1)).squeeze(-1))
-            x_new = spd_solve(A_sys, rhs)
-            x_new_c = torch.minimum(torch.maximum(x_new, lo), hi)
-            if not bool(((x_new < lo - 1e-9) | (x_new > hi + 1e-9)).any()) and float((x_new_c - x_clamped).abs().max()) < 1e-8:
-                x = x_new
-                x_clamped = x_new_c
+        fixed = torch.zeros_like(xn, dtype=torch.bool)
+        xc_cur = torch.minimum(torch.maximum(xn, lon), hin)
+        movable = (mn64 > 0.5) & ((hin - lon) > 1e-12)
+        done = torch.zeros(n_need, dtype=torch.bool, device=self.device)
+        kkt_res_n = torch.zeros(n_need, dtype=torch.float64, device=self.device)
+        damped_prev = torch.zeros(n_need, dtype=torch.bool, device=self.device)
+        active = torch.arange(n_need, device=self.device)
+
+        def _steady_obj_grad(
+            idx_a: torch.Tensor, xc_a: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            y_a = yfn[idx_a] + (Gn[idx_a] @ xc_a.unsqueeze(-1)).squeeze(-1)
+            v_lo = (zlon[idx_a] - y_a).clamp_min(0.0)
+            v_hi = (y_a - zhin[idx_a]).clamp_min(0.0)
+            z_viol = torch.where(zon_n[idx_a], v_lo + v_hi, torch.zeros_like(y_a))
+            za = (((y_a < zlon[idx_a]) | (y_a > zhin[idx_a])) & zon_n[idx_a]).double()
+            zl = torch.where(y_a < zlon[idx_a], zlon[idx_a], zhin[idx_a])
+            Jz_a = (wzn[idx_a] * za)[:, :, None] * Gn[idx_a]
+            H0_a, g0_a = H0n[idx_a], g0n[idx_a]
+            Hc_a = H0_a + Jz_a.transpose(1, 2) @ Jz_a
+            gc_a = g0_a + (Jz_a.transpose(1, 2) @ (wzn[idx_a] * za * (zl - yfn[idx_a])).unsqueeze(-1)).squeeze(-1)
+            H0x = (H0_a @ xc_a.unsqueeze(-1)).squeeze(-1)
+            obj_a = 0.5 * (xc_a * H0x).sum(-1) - (g0_a * xc_a).sum(-1) + 0.5 * ((wzn[idx_a] * z_viol) ** 2).sum(-1)
+            grad_a = (Hc_a @ xc_a.unsqueeze(-1)).squeeze(-1) - gc_a
+            h_diag_a = Hc_a.diagonal(dim1=-2, dim2=-1).abs()
+            tol_a = 1e-9 * (
+                gc_a.abs().amax(-1, keepdim=True) + (h_diag_a * xc_a.abs()).amax(-1, keepdim=True) + 1.0
+            )
+            mov_a = movable[idx_a]
+            can_inc = mov_a & (xc_a < hin[idx_a] - 1e-9)
+            can_dec = mov_a & (xc_a > lon[idx_a] + 1e-9)
+            pg_viol = torch.maximum(
+                torch.where(can_inc, (-grad_a).clamp_min(0.0), torch.zeros_like(grad_a)),
+                torch.where(can_dec, grad_a.clamp_min(0.0), torch.zeros_like(grad_a)),
+            )
+            kkt_res_a = pg_viol.amax(-1)
+            return obj_a, Hc_a, gc_a, grad_a, tol_a, kkt_res_a, kkt_res_a <= tol_a.squeeze(-1)
+
+        def _steady_linesearch(
+            idx_ls: torch.Tensor,
+            x0_ls: torch.Tensor,
+            obj0_ls: torch.Tensor,
+            g0_ls: torch.Tensor,
+            H0_ls: torch.Tensor,
+            d_clamped: torch.Tensor,
+            d_raw: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            # Safeguarded 1D Newton-bisection on strictly convex C^1 phi(a) = J(x0 + a*d), a in [0, 1].
+            # Prefer exact feasible Newton ray (scaled to first blocking bound) when clamping distorted direction.
+            lo_ls, hi_ls = lon[idx_ls], hin[idx_ls]
+            step_hi = torch.where(d_raw > 1e-15, (hi_ls - x0_ls).clamp_min(0.0) / d_raw.clamp_min(1e-15), torch.ones_like(d_raw))
+            step_lo = torch.where(d_raw < -1e-15, (lo_ls - x0_ls).clamp_max(0.0) / d_raw.clamp_max(-1e-15), torch.ones_like(d_raw))
+            alpha_box = torch.minimum(step_hi, step_lo).amin(-1).clamp(0.0, 1.0)
+            d_box = alpha_box[:, None] * d_raw
+            slope_box = (g0_ls * d_box).sum(-1)
+            slope_c = (g0_ls * d_clamped).sum(-1)
+            use_box = (alpha_box > 1e-9) & (slope_box < -1e-12 * (g0_ls.norm(dim=-1) * d_box.norm(dim=-1) + 1e-15))
+            d_ls = torch.where(use_box[:, None], d_box, d_clamped)
+            slope0 = torch.where(use_box, slope_box, slope_c)
+            d_norm = d_ls.norm(dim=-1)
+            g_norm = g0_ls.norm(dim=-1)
+            bad_dir = slope0 >= -1e-12 * (g_norm * d_norm + 1e-15)
+            if bool(bad_dir.any()):
+                hd = H0_ls.diagonal(dim1=-2, dim2=-1).clamp_min(1e-12)
+                d_pg = torch.minimum(torch.maximum(x0_ls - g0_ls / hd, lo_ls), hi_ls) - x0_ls
+                d_ls = torch.where(bad_dir[:, None], d_pg, d_ls)
+                slope0 = (g0_ls * d_ls).sum(-1)
+
+            best_x = x0_ls.clone()
+            best_obj = obj0_ls.clone()
+
+            x1 = torch.minimum(torch.maximum(x0_ls + d_ls, lo_ls), hi_ls)
+            obj1, H1, _, g1, _, _, _ = _steady_obj_grad(idx_ls, x1)
+            slope1 = (g1 * d_ls).sum(-1)
+            better1 = obj1 < best_obj
+            best_x = torch.where(better1[:, None], x1, best_x)
+            best_obj = torch.where(better1, obj1, best_obj)
+
+            # Units with slope1 <= 0 and obj1 < obj0 already minimized on [0, 1] at alpha=1.
+            ls_done = (slope0 >= 0.0) | ((slope1 <= 0.0) & better1)
+            a_br = torch.zeros_like(obj0_ls)
+            b_br = torch.ones_like(obj0_ls)
+            alpha = torch.full_like(obj0_ls, 0.5)
+            tol_ls = 1e-10 * (slope0.abs() + 1.0)
+
+            for _ in range(12):
+                if bool(ls_done.all()):
+                    break
+                xa = torch.minimum(torch.maximum(x0_ls + alpha[:, None] * d_ls, lo_ls), hi_ls)
+                obja, Ha, _, ga, _, _, _ = _steady_obj_grad(idx_ls, xa)
+                slopea = (ga * d_ls).sum(-1)
+                curv = (d_ls * (Ha @ d_ls.unsqueeze(-1)).squeeze(-1)).sum(-1).clamp_min(1e-15)
+                imp = (~ls_done) & (obja < best_obj)
+                best_x = torch.where(imp[:, None], xa, best_x)
+                best_obj = torch.where(imp, obja, best_obj)
+
+                a_br = torch.where((~ls_done) & (slopea < 0.0), alpha, a_br)
+                b_br = torch.where((~ls_done) & (slopea >= 0.0), alpha, b_br)
+                ls_done = ls_done | (slopea.abs() <= tol_ls) | ((b_br - a_br) <= 1e-12)
+
+                a_newt = alpha - slopea / curv
+                margin = 0.05 * (b_br - a_br)
+                in_br = (a_newt > a_br + margin) & (a_newt < b_br - margin)
+                alpha_next = torch.where(in_br, a_newt, 0.5 * (a_br + b_br))
+                alpha = torch.where(ls_done, alpha, alpha_next)
+
+            _, _, _, g_best, tol_best, _, _ = _steady_obj_grad(idx_ls, best_x)
+            mov_ls = movable[idx_ls]
+            fix_best = mov_ls & (
+                ((best_x >= hi_ls - 1e-9) & (g_best < -tol_best))
+                | ((best_x <= lo_ls + 1e-9) & (g_best > tol_best))
+            )
+            return best_x, fix_best
+
+        for it in range(self.steady_iters):
+            if active.numel() == 0:
                 break
-            x = x_new
-            x_clamped = x_new_c
+            obj_a, Hc_a, gc_a, grad_a, tol_a, kkt_res_a, kkt_ok_a = _steady_obj_grad(active, xc_cur[active])
+            kkt_res_n[active] = kkt_res_a
+            if bool(kkt_ok_a.any()):
+                done[active[kkt_ok_a]] = True
+                keep = ~kkt_ok_a
+                if not bool(keep.any()):
+                    active = active[:0]
+                    break
+                active = active[keep]
+                obj_a, Hc_a, gc_a, grad_a, tol_a = (
+                    obj_a[keep],
+                    Hc_a[keep],
+                    gc_a[keep],
+                    grad_a[keep],
+                    tol_a[keep],
+                )
 
+            xn_a = xn[active]
+            xc_a = xc_cur[active]
+            lo_a, hi_a = lon[active], hin[active]
+            mov_a = movable[active]
+            if it == 0:
+                # Start from KKT-consistent bound active set at clamped point xc_a.
+                fix_next = mov_a & (
+                    ((xc_a >= hi_a - 1e-9) & (grad_a < -tol_a))
+                    | ((xc_a <= lo_a + 1e-9) & (grad_a > tol_a))
+                )
+            else:
+                fix_a = fixed[active]
+                out_b = ((xn_a < lo_a) | (xn_a > hi_a)) & ~fix_a
+                back = fix_a & mov_a & (
+                    ((xc_a >= hi_a - 1e-9) & (grad_a > tol_a))
+                    | ((xc_a <= lo_a + 1e-9) & (grad_a < -tol_a))
+                )
+                # After a damped line search, release at most the single bound with largest wrong multiplier.
+                dp_a = damped_prev[active]
+                if bool((dp_a & (back.sum(-1) > 1)).any()):
+                    wrong_mag = torch.where(back, grad_a.abs(), torch.full_like(grad_a, -1.0))
+                    top_idx = wrong_mag.argmax(-1, keepdim=True)
+                    one_back = torch.zeros_like(back).scatter_(1, top_idx, True) & back
+                    back = torch.where(dp_a[:, None], one_back, back)
+                fix_next = (fix_a | out_b) & ~back
+
+            xc_fix = torch.where(fix_next, xc_a, torch.zeros_like(xn_a))
+            free = (~fix_next).double()
+            A_sys = Hc_a * free[:, :, None] * free[:, None, :] + torch.diag_embed(fix_next.double())
+            rhs = torch.where(fix_next, xc_fix, gc_a - (Hc_a @ xc_fix.unsqueeze(-1)).squeeze(-1))
+            x_new = spd_solve(A_sys, rhs)
+            x_new_c = torch.minimum(torch.maximum(x_new, lo_a), hi_a)
+
+            obj_new, _, _, _, _, _, kkt_ok_new = _steady_obj_grad(active, x_new_c)
+            accept = kkt_ok_new | (obj_new < obj_a - 1e-13 * (obj_a.abs() + 1.0))
+            if bool((~accept).any()):
+                need_ls = ~accept
+                idx_ls = active[need_ls]
+                x_ls, fix_ls = _steady_linesearch(
+                    idx_ls,
+                    xc_a[need_ls],
+                    obj_a[need_ls],
+                    grad_a[need_ls],
+                    Hc_a[need_ls],
+                    x_new_c[need_ls] - xc_a[need_ls],
+                    x_new[need_ls] - xc_a[need_ls],
+                )
+                x_new = x_new.clone()
+                x_new_c = x_new_c.clone()
+                fix_next = fix_next.clone()
+                x_new[need_ls] = x_ls
+                x_new_c[need_ls] = x_ls
+                fix_next[need_ls] = fix_ls
+
+            fixed[active] = fix_next
+            xn[active] = x_new
+            xc_cur[active] = x_new_c
+            damped_prev[active] = ~accept
+
+        if active.numel() > 0:
+            _, _, _, _, _, kkt_res_a, kkt_ok_a = _steady_obj_grad(active, xc_cur[active])
+            kkt_res_n[active] = kkt_res_a
+            if bool(kkt_ok_a.any()):
+                done[active[kkt_ok_a]] = True
+
+        conv_all = torch.ones(B, dtype=torch.bool, device=self.device)
+        conv_all[idx_n] = done
+        res_all = torch.zeros(B, dtype=torch.float64, device=self.device)
+        res_all[idx_n] = kkt_res_n
+        self.last_steady_converged = conv_all
+        self.last_steady_kkt_residual = res_all
+
+        x_clamped = torch.minimum(torch.maximum(x, lo), hi).index_copy(0, idx_n, xc_cur)
         y_reach = y_ss_free + (G @ x_clamped.unsqueeze(-1)).squeeze(-1)
         # Only replace tracked self-regulating targets when constraints actually limit reachability
         constrained = need[:, None]
@@ -920,16 +1117,26 @@ class DMCSolver:
             g_track = (A_w.transpose(1, 2) @ E_w.unsqueeze(-1)).squeeze(-1)
 
         # Solve helper: on consumer CUDA GPUs (1:64 FP64:FP32), solve large k > 64 SPD normal equations
-        # in FP32 with automatic FP64 fallback if ill-conditioned, giving ~30x faster GPU QP solves!
+        # in FP32 with strictly per-unit FP64 fallback if ill-conditioned, giving ~30x faster GPU QP solves.
         def _fast_spd(H_m: torch.Tensor, g_m: torch.Tensor) -> torch.Tensor:
             if self._use_cuda_f32_gemm and H_m.shape[-1] > LU_MAX:
                 H32 = H_m.float()
                 g32 = g_m.float().unsqueeze(-1)
                 L32, info32 = torch.linalg.cholesky_ex(H32)
-                if not bool((info32 != 0).any()):
-                    X32 = torch.cholesky_solve(g32, L32).squeeze(-1)
-                    if bool(torch.isfinite(X32).all()):
-                        return X32.double()
+                ok = info32 == 0
+                X_out = torch.empty_like(g_m)
+                bad = ~ok
+                if bool(ok.any()):
+                    X32 = torch.cholesky_solve(g32[ok], L32[ok]).squeeze(-1)
+                    fin = torch.isfinite(X32).all(-1)
+                    ok_idx = ok.nonzero().flatten()
+                    if bool(fin.any()):
+                        X_out[ok_idx[fin]] = X32[fin].double()
+                    if not bool(fin.all()):
+                        bad[ok_idx[~fin]] = True
+                if bool(bad.any()):
+                    X_out[bad] = spd_solve(H_m[bad], g_m[bad])
+                return X_out
             return spd_solve(H_m, g_m)
 
         # Zone constraints at lags ZL (prepared before move-suppression scaling so zone-only MVs get proper damping)
@@ -1012,8 +1219,11 @@ class DMCSolver:
             pz = (Az32 @ X.float().unsqueeze(-1)).squeeze(-1).double() if (self._use_cuda_f32_gemm and Az32 is not None) else (Az @ X.unsqueeze(-1)).squeeze(-1)
             need = need | (((pz < zlo_g) | (pz > zhi_g)) & zon_flat).any(-1)
 
+        conv_all = torch.ones(B, dtype=torch.bool, device=self.device)
+        res_all = torch.zeros(B, dtype=torch.float64, device=self.device)
         if bool(need.any()):
             idx_n = need.nonzero().flatten()
+            n_need = int(idx_n.numel())
             Hn, gn, lon, hin, xn = H[idx_n], g[idx_n], lo[idx_n], hi[idx_n], X[idx_n]
             Azn = Az[idx_n] if has_zone and Az is not None else None
             Azn32 = Az32[idx_n] if (has_zone and Az32 is not None) else None
@@ -1022,53 +1232,236 @@ class DMCSolver:
             zfn = zon_flat[idx_n] if has_zone and zon_flat is not None else None
             hzn = hz_thresh[idx_n] if has_zone and hz_thresh is not None else None
 
+            m_full_n = (m64[idx_n] > 0.5).repeat(1, self.M)
+            movable = m_full_n & ((hin - lon) > 1e-12)
             fixed = torch.zeros_like(xn, dtype=torch.bool)
-            prev_zact = None
-            tol = 1e-9 * (gn.abs().amax(-1, keepdim=True) + 1.0)
-            for _ in range(self.qp_iters):
-                Hc, gc = Hn, gn
+            xc_cur = torch.minimum(torch.maximum(xn, lon), hin)
+            done = torch.zeros(n_need, dtype=torch.bool, device=self.device)
+            kkt_res_n = torch.zeros(n_need, dtype=torch.float64, device=self.device)
+            damped_prev = torch.zeros(n_need, dtype=torch.bool, device=self.device)
+            active = torch.arange(n_need, device=self.device)
+            tol_rel = 1e-5 if (self._use_cuda_f32_gemm and (self.M * self.nmv) > LU_MAX) else 1e-9
+
+            def _qp_obj_grad(
+                idx_a: torch.Tensor, xc_a: torch.Tensor
+            ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+                H_base, g_base = Hn[idx_a], gn[idx_a]
+                Hx = (H_base @ xc_a.unsqueeze(-1)).squeeze(-1)
+                obj_a = 0.5 * (xc_a * Hx).sum(-1) - (g_base * xc_a).sum(-1)
+                Hc_a, gc_a = H_base, g_base
                 if has_zone and Azn is not None and zln is not None and zhn is not None and zfn is not None and hzn is not None:
-                    pz = (Azn32 @ xn.float().unsqueeze(-1)).squeeze(-1).double() if (self._use_cuda_f32_gemm and Azn32 is not None) else (Azn @ xn.unsqueeze(-1)).squeeze(-1)
-                    z_act = ((pz < zln) | (pz > zhn)) & zfn
-                    same_z = prev_zact is not None and bool((z_act == prev_zact).all())
-                    prev_zact = z_act
-                    z_tgt = torch.where(pz < zln, zln, zhn)
+                    zln_a, zhn_a, zfn_a, hzn_a = zln[idx_a], zhn[idx_a], zfn[idx_a], hzn[idx_a]
+                    if self._use_cuda_f32_gemm and Azn32 is not None:
+                        Azn32_a = Azn32[idx_a]
+                        pz_a = (Azn32_a @ xc_a.float().unsqueeze(-1)).squeeze(-1).double()
+                    else:
+                        Azn_a = Azn[idx_a]
+                        pz_a = (Azn_a @ xc_a.unsqueeze(-1)).squeeze(-1)
+                    z_act = ((pz_a < zln_a) | (pz_a > zhn_a)) & zfn_a
+                    z_tgt = torch.where(pz_a < zln_a, zln_a, zhn_a)
+                    z_viol = torch.where(z_act, torch.where(pz_a < zln_a, zln_a - pz_a, pz_a - zhn_a).clamp_min(0.0), torch.zeros_like(pz_a))
                     # Huber IRLS relaxation on zone violations exceeding per-lag huber_delta * sqrt(zone_weight * ZDT)
                     if self.huber_delta > 0:
-                        z_viol = torch.where(pz < zln, zln - pz, pz - zhn).clamp_min(0.0)
                         hz = torch.where(
-                            z_viol > hzn,
-                            torch.sqrt(hzn / z_viol.clamp_min(1e-6)),
+                            z_viol > hzn_a,
+                            torch.sqrt(hzn_a / z_viol.clamp_min(1e-6)),
                             torch.ones_like(z_viol),
                         )
                         za_w = z_act.double() * hz
+                        z_pen = torch.where(
+                            z_viol <= hzn_a,
+                            0.5 * (z_viol ** 2),
+                            hzn_a * (z_viol - 0.5 * hzn_a),
+                        )
                     else:
                         za_w = z_act.double()
+                        z_pen = 0.5 * (z_viol ** 2)
+                    obj_a = obj_a + z_pen.sum(-1)
                     if self._use_cuda_f32_gemm and Azn32 is not None:
-                        Aa32 = Azn32 * za_w.float()[:, :, None]
-                        Hc = Hn + (Aa32.transpose(1, 2) @ Aa32).double()
-                        gc = gn + (Aa32.transpose(1, 2) @ (z_tgt * za_w).float().unsqueeze(-1)).squeeze(-1).double()
+                        Aa32 = Azn32_a * za_w.float()[:, :, None]
+                        Hc_a = Hc_a + (Aa32.transpose(1, 2) @ Aa32).double()
+                        gc_a = gc_a + (Aa32.transpose(1, 2) @ (z_tgt * za_w).float().unsqueeze(-1)).squeeze(-1).double()
                     else:
-                        Aa = Azn * za_w[:, :, None]
-                        Hc = Hn + Aa.transpose(1, 2) @ Aa
-                        gc = gn + (Aa.transpose(1, 2) @ (z_tgt * za_w).unsqueeze(-1)).squeeze(-1)
-                else:
-                    same_z = True
+                        Aa = Azn_a * za_w[:, :, None]
+                        Hc_a = Hc_a + Aa.transpose(1, 2) @ Aa
+                        gc_a = gc_a + (Aa.transpose(1, 2) @ (z_tgt * za_w).unsqueeze(-1)).squeeze(-1)
 
-                out_b = ((xn < lon) | (xn > hin)) & ~fixed
-                grad = (Hc @ xn.unsqueeze(-1)).squeeze(-1) - gc
-                back = fixed & ((hin - lon) > 1e-12) & (((xn >= hin) & (grad > tol)) | ((xn <= lon) & (grad < -tol)))
-                if same_z and not bool(out_b.any()) and not bool(back.any()):
+                grad_a = (Hc_a @ xc_a.unsqueeze(-1)).squeeze(-1) - gc_a
+                h_diag_a = Hc_a.diagonal(dim1=-2, dim2=-1).abs()
+                tol_a = tol_rel * (
+                    gc_a.abs().amax(-1, keepdim=True) + (h_diag_a * xc_a.abs()).amax(-1, keepdim=True) + 1.0
+                )
+                mov_a = movable[idx_a]
+                can_inc = mov_a & (xc_a < hin[idx_a] - 1e-9)
+                can_dec = mov_a & (xc_a > lon[idx_a] + 1e-9)
+                pg_viol = torch.maximum(
+                    torch.where(can_inc, (-grad_a).clamp_min(0.0), torch.zeros_like(grad_a)),
+                    torch.where(can_dec, grad_a.clamp_min(0.0), torch.zeros_like(grad_a)),
+                )
+                kkt_res_a = pg_viol.amax(-1)
+                return obj_a, Hc_a, gc_a, grad_a, tol_a, kkt_res_a, kkt_res_a <= tol_a.squeeze(-1)
+
+            def _qp_linesearch(
+                idx_ls: torch.Tensor,
+                x0_ls: torch.Tensor,
+                obj0_ls: torch.Tensor,
+                g0_ls: torch.Tensor,
+                H0_ls: torch.Tensor,
+                d_clamped: torch.Tensor,
+                d_raw: torch.Tensor,
+            ) -> tuple[torch.Tensor, torch.Tensor]:
+                lo_ls, hi_ls = lon[idx_ls], hin[idx_ls]
+                step_hi = torch.where(d_raw > 1e-15, (hi_ls - x0_ls).clamp_min(0.0) / d_raw.clamp_min(1e-15), torch.ones_like(d_raw))
+                step_lo = torch.where(d_raw < -1e-15, (lo_ls - x0_ls).clamp_max(0.0) / d_raw.clamp_max(-1e-15), torch.ones_like(d_raw))
+                alpha_box = torch.minimum(step_hi, step_lo).amin(-1).clamp(0.0, 1.0)
+                d_box = alpha_box[:, None] * d_raw
+                slope_box = (g0_ls * d_box).sum(-1)
+                slope_c = (g0_ls * d_clamped).sum(-1)
+                use_box = (alpha_box > 1e-9) & (slope_box < -1e-12 * (g0_ls.norm(dim=-1) * d_box.norm(dim=-1) + 1e-15))
+                d_ls = torch.where(use_box[:, None], d_box, d_clamped)
+                slope0 = torch.where(use_box, slope_box, slope_c)
+                d_norm = d_ls.norm(dim=-1)
+                g_norm = g0_ls.norm(dim=-1)
+                bad_dir = slope0 >= -1e-12 * (g_norm * d_norm + 1e-15)
+                if bool(bad_dir.any()):
+                    hd = H0_ls.diagonal(dim1=-2, dim2=-1).clamp_min(1e-12)
+                    d_pg = torch.minimum(torch.maximum(x0_ls - g0_ls / hd, lo_ls), hi_ls) - x0_ls
+                    d_ls = torch.where(bad_dir[:, None], d_pg, d_ls)
+                    slope0 = (g0_ls * d_ls).sum(-1)
+
+                best_x = x0_ls.clone()
+                best_obj = obj0_ls.clone()
+
+                x1 = torch.minimum(torch.maximum(x0_ls + d_ls, lo_ls), hi_ls)
+                obj1, _, _, g1, _, _, _ = _qp_obj_grad(idx_ls, x1)
+                slope1 = (g1 * d_ls).sum(-1)
+                better1 = obj1 < best_obj
+                best_x = torch.where(better1[:, None], x1, best_x)
+                best_obj = torch.where(better1, obj1, best_obj)
+
+                ls_done = (slope0 >= 0.0) | ((slope1 <= 0.0) & better1)
+                a_br = torch.zeros_like(obj0_ls)
+                b_br = torch.ones_like(obj0_ls)
+                alpha = torch.full_like(obj0_ls, 0.5)
+                tol_ls = (1e-6 if tol_rel > 1e-8 else 1e-10) * (slope0.abs() + 1.0)
+
+                for _ in range(12):
+                    if bool(ls_done.all()):
+                        break
+                    xa = torch.minimum(torch.maximum(x0_ls + alpha[:, None] * d_ls, lo_ls), hi_ls)
+                    obja, Ha, _, ga, _, _, _ = _qp_obj_grad(idx_ls, xa)
+                    slopea = (ga * d_ls).sum(-1)
+                    curv = (d_ls * (Ha @ d_ls.unsqueeze(-1)).squeeze(-1)).sum(-1).clamp_min(1e-15)
+                    imp = (~ls_done) & (obja < best_obj)
+                    best_x = torch.where(imp[:, None], xa, best_x)
+                    best_obj = torch.where(imp, obja, best_obj)
+
+                    a_br = torch.where((~ls_done) & (slopea < 0.0), alpha, a_br)
+                    b_br = torch.where((~ls_done) & (slopea >= 0.0), alpha, b_br)
+                    ls_done = ls_done | (slopea.abs() <= tol_ls) | ((b_br - a_br) <= 1e-12)
+
+                    a_newt = alpha - slopea / curv
+                    margin = 0.05 * (b_br - a_br)
+                    in_br = (a_newt > a_br + margin) & (a_newt < b_br - margin)
+                    alpha_next = torch.where(in_br, a_newt, 0.5 * (a_br + b_br))
+                    alpha = torch.where(ls_done, alpha, alpha_next)
+
+                _, _, _, g_best, tol_best, _, _ = _qp_obj_grad(idx_ls, best_x)
+                mov_ls = movable[idx_ls]
+                fix_best = mov_ls & (
+                    ((best_x >= hi_ls - 1e-9) & (g_best < -tol_best))
+                    | ((best_x <= lo_ls + 1e-9) & (g_best > tol_best))
+                )
+                return best_x, fix_best
+
+            for it in range(self.qp_iters):
+                if active.numel() == 0:
                     break
-                fixed = (fixed | out_b) & ~back
-                xc = torch.where(fixed, torch.minimum(torch.maximum(xn, lon), hin), torch.zeros_like(xn))
-                free = (~fixed).double()
-                A_sys = Hc * free[:, :, None] * free[:, None, :] + torch.diag_embed(fixed.double())
-                rhs = torch.where(fixed, xc, gc - (Hc @ xc.unsqueeze(-1)).squeeze(-1))
-                xn = _fast_spd(A_sys, rhs)
+                obj_a, Hc_a, gc_a, grad_a, tol_a, kkt_res_a, kkt_ok_a = _qp_obj_grad(active, xc_cur[active])
+                kkt_res_n[active] = kkt_res_a
+                if bool(kkt_ok_a.any()):
+                    done[active[kkt_ok_a]] = True
+                    keep = ~kkt_ok_a
+                    if not bool(keep.any()):
+                        active = active[:0]
+                        break
+                    active = active[keep]
+                    obj_a, Hc_a, gc_a, grad_a, tol_a = (
+                        obj_a[keep],
+                        Hc_a[keep],
+                        gc_a[keep],
+                        grad_a[keep],
+                        tol_a[keep],
+                    )
 
-            xn = torch.minimum(torch.maximum(xn, lon), hin)
-            X = X.index_copy(0, idx_n, xn)
+                xn_a = xn[active]
+                xc_a = xc_cur[active]
+                lo_a, hi_a = lon[active], hin[active]
+                mov_a = movable[active]
+                if it == 0:
+                    fix_next = mov_a & (
+                        ((xc_a >= hi_a - 1e-9) & (grad_a < -tol_a))
+                        | ((xc_a <= lo_a + 1e-9) & (grad_a > tol_a))
+                    )
+                else:
+                    fix_a = fixed[active]
+                    out_b = ((xn_a < lo_a) | (xn_a > hi_a)) & ~fix_a
+                    back = fix_a & mov_a & (
+                        ((xc_a >= hi_a - 1e-9) & (grad_a > tol_a))
+                        | ((xc_a <= lo_a + 1e-9) & (grad_a < -tol_a))
+                    )
+                    dp_a = damped_prev[active]
+                    if bool((dp_a & (back.sum(-1) > 1)).any()):
+                        wrong_mag = torch.where(back, grad_a.abs(), torch.full_like(grad_a, -1.0))
+                        top_idx = wrong_mag.argmax(-1, keepdim=True)
+                        one_back = torch.zeros_like(back).scatter_(1, top_idx, True) & back
+                        back = torch.where(dp_a[:, None], one_back, back)
+                    fix_next = (fix_a | out_b) & ~back
+
+                xc_fix = torch.where(fix_next, xc_a, torch.zeros_like(xn_a))
+                free = (~fix_next).double()
+                A_sys = Hc_a * free[:, :, None] * free[:, None, :] + torch.diag_embed(fix_next.double())
+                rhs = torch.where(fix_next, xc_fix, gc_a - (Hc_a @ xc_fix.unsqueeze(-1)).squeeze(-1))
+                x_new = _fast_spd(A_sys, rhs)
+                x_new_c = torch.minimum(torch.maximum(x_new, lo_a), hi_a)
+
+                obj_new, _, _, _, _, _, kkt_ok_new = _qp_obj_grad(active, x_new_c)
+                accept = kkt_ok_new | (obj_new < obj_a - 1e-13 * (obj_a.abs() + 1.0))
+                if bool((~accept).any()):
+                    need_ls = ~accept
+                    idx_ls = active[need_ls]
+                    x_ls, fix_ls = _qp_linesearch(
+                        idx_ls,
+                        xc_a[need_ls],
+                        obj_a[need_ls],
+                        grad_a[need_ls],
+                        Hc_a[need_ls],
+                        x_new_c[need_ls] - xc_a[need_ls],
+                        x_new[need_ls] - xc_a[need_ls],
+                    )
+                    x_new = x_new.clone()
+                    x_new_c = x_new_c.clone()
+                    fix_next = fix_next.clone()
+                    x_new[need_ls] = x_ls
+                    x_new_c[need_ls] = x_ls
+                    fix_next[need_ls] = fix_ls
+
+                fixed[active] = fix_next
+                xn[active] = x_new
+                xc_cur[active] = x_new_c
+                damped_prev[active] = ~accept
+
+            if active.numel() > 0:
+                _, _, _, _, _, kkt_res_a, kkt_ok_a = _qp_obj_grad(active, xc_cur[active])
+                kkt_res_n[active] = kkt_res_a
+                if bool(kkt_ok_a.any()):
+                    done[active[kkt_ok_a]] = True
+
+            conv_all[idx_n] = done
+            res_all[idx_n] = kkt_res_n
+            X = X.index_copy(0, idx_n, xc_cur)
+        self.last_qp_converged = conv_all
+        self.last_qp_kkt_residual = res_all
 
         X = torch.minimum(torch.maximum(X, lo), hi)
         if full_plan:

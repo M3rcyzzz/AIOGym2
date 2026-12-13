@@ -60,7 +60,7 @@ REACH_TOL, REACH_SHARE, REACH_EVERY = 2.0, 0.25, 4
 REACH_PACK = 0.8
 FOLLOW = 1e-6
 
-_PACE_CACHE: dict[str, tuple[float, bool]] = {}
+_PACE_CACHE: weakref.WeakKeyDictionary[Plant, tuple[float, bool]] = weakref.WeakKeyDictionary()
 _FP_CACHE: weakref.WeakKeyDictionary[Plant, str] = weakref.WeakKeyDictionary()
 _NOMINAL_STEADY_CACHE: weakref.WeakKeyDictionary[Plant, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = weakref.WeakKeyDictionary()
 
@@ -133,7 +133,9 @@ def plant_fingerprint(plant: Plant) -> str:
 
 # ---------------------------------------------------------------- plant introspection helpers
 def _levels(q: Plant) -> tuple[float, bool]:
-    if q.name not in _PACE_CACHE:
+    """Cached `(pace_cap, has_fast_following_cv)` per symbolic `Plant` (treated as immutable once built)."""
+    hit = _PACE_CACHE.get(q)
+    if hit is None:
         M = Mech([q], n=1, dtype=F)
         Gr = M.gains(M.x0, M.wnom, M.pnom)[5][0]
 
@@ -148,8 +150,9 @@ def _levels(q: Plant) -> tuple[float, bool]:
             return max(vals, default=0.0)
 
         g = rate(True, 100.0)
-        _PACE_CACHE[q.name] = (PACE_LEVEL * PR.GAIN_MAX / g if g > 0 else math.inf, g > 0 and rate(False, 1.0) > FOLLOW)
-    return _PACE_CACHE[q.name]
+        hit = (PACE_LEVEL * PR.GAIN_MAX / g if g > 0 else math.inf, g > 0 and rate(False, 1.0) > FOLLOW)
+        _PACE_CACHE[q] = hit
+    return hit
 
 
 def _pace_max(plants: Sequence[Plant], pace_hi: float) -> torch.Tensor:
@@ -1838,7 +1841,12 @@ def freeze_mech(
             gpfx = f"{pfx}g{gi}_"
             pnames = [q.name for q in g.m.plants]
             for q in g.m.plants:
-                plant_fps[q.name] = plant_fingerprint(q)
+                fp = plant_fingerprint(q)
+                if q.name in plant_fps and plant_fps[q.name] != fp:
+                    raise ValueError(
+                        f"freeze_mech encountered multiple distinct Plant instances sharing name {q.name!r}"
+                    )
+                plant_fps[q.name] = fp
             grp_headers.append(
                 dict(
                     plant_names=pnames,
