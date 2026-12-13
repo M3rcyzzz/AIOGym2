@@ -21,10 +21,11 @@ import math
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Optional, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 import numpy as np
 import torch
+import torch.nn as nn
 
 import hflash
 from aio.frozen_eval import eval_id
@@ -561,7 +562,7 @@ def rescore_dev_candidates(
     }
 
 
-def _state_dict_sha256(state_dict: dict[str, Any]) -> str:
+def _state_dict_sha256(state_dict: Mapping[str, Any]) -> str:
     """Deterministic SHA-256 over a cleaned PyTorch state_dict's keys, shapes, dtypes, and bytes."""
     h = hashlib.sha256()
     for k in sorted(state_dict.keys()):
@@ -574,36 +575,91 @@ def _state_dict_sha256(state_dict: dict[str, Any]) -> str:
     return h.hexdigest()
 
 
-def _load_ckpt_controller_factory(
-    ckpt_path: Path | str,
+def canonicalize_policy_cfg(cfg: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize checkpoint `policy_cfg` fields (e.g. `lags`, `lag_bins`) into constructor kwargs."""
+    out = dict(cfg)
+    if "lag_bins" in out and out["lag_bins"] is not None:
+        out["lag_bins"] = tuple((int(a), int(b)) for a, b in out["lag_bins"])
+    if "lags" in out and out["lags"] is not None:
+        out["lags"] = tuple(int(x) for x in out["lags"])
+    return out
+
+
+def _json_canonical_value(v: Any) -> Any:
+    if isinstance(v, Mapping):
+        return {str(k): _json_canonical_value(val) for k, val in sorted(v.items(), key=lambda kv: str(kv[0]))}
+    if isinstance(v, (list, tuple)):
+        return [_json_canonical_value(x) for x in v]
+    if isinstance(v, (bool, int, float, str)) or v is None:
+        return v
+    return str(v)
+
+
+def _policy_cfg_sha256(arch_family: str, policy_cfg: Mapping[str, Any]) -> str:
+    """Deterministic SHA-256 over canonical architecture family and all forward-affecting config fields."""
+    payload = {
+        "arch_family": str(arch_family),
+        "policy_cfg": _json_canonical_value(policy_cfg),
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def policy_identity_from_module(policy: nn.Module) -> tuple[str, str, dict[str, Any], str]:
+    """Return `(arch_family, arch_name, canonical_cfg_json, policy_cfg_sha256)` for a live policy module."""
+    raw = getattr(policy, "_orig_mod", policy)
+    is_m3 = hasattr(raw, "surprise_mod") or type(raw).__name__ == "AIOM3Net"
+    arch_family = "m3" if is_m3 else "m2"
+    arch_name = "aio_m3_omnifound" if is_m3 else "aio_m2_omniplan"
+    if not hasattr(raw, "config"):
+        raise TypeError(f"Policy module {type(raw).__name__} does not expose .config()")
+    eff_cfg = _json_canonical_value(raw.config())
+    return arch_family, arch_name, eff_cfg, _policy_cfg_sha256(arch_family, eff_cfg)
+
+
+def build_ckpt_controller_factory(
+    ck: Mapping[str, Any],
     *,
     device: torch.device,
     amp: bool = False,
     use_ema: bool = True,
     strict_ema: bool = False,
+    eval_source_hint: Optional[str] = None,
+    ckpt_label: str = "<checkpoint>",
 ) -> tuple[Callable[[], Any], dict[str, Any], dict[str, Any]]:
-    """Load an M.2 or M.3 checkpoint with explicit `policy_ema` vs `policy` selection and receipt metadata."""
+    """Construct an M.2 or M.3 controller strictly from `ck['policy_cfg']` and return `(factory, meta, receipt)`.
+
+    Shared by both `rescore_checkpoint_paths` and trainer dev-selection migration (`_resume_dev_selection_state`)
+    so architecture, canonical forward-affecting config (including non-persistent `lags` buffers), and weight
+    selection (`policy_ema` vs `policy`) always resolve identically.
+    """
     from aio.m2_net import AIOM2Controller, AIOM2Net, _clean_state_dict_m2
     from aio.m3_net import AIOM3Controller, AIOM3Net
 
-    ck = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
+    if "policy_cfg" not in ck or not isinstance(ck["policy_cfg"], Mapping):
+        raise KeyError(f"Checkpoint {ckpt_label} lacks a valid 'policy_cfg' mapping")
     meta = dict(ck.get("meta") or {})
-    arch = str(ck.get("arch", "")).lower()
-    is_m3 = "m3" in arch
+    raw_arch = str(ck.get("arch", "")).strip()
+    is_m3 = "m3" in raw_arch.lower()
 
-    if use_ema:
+    hint = str(eval_source_hint).strip().lower() if eval_source_hint else ""
+    if hint == "policy":
+        raw_sd = ck["policy"]
+        weight_source = "policy"
+        fallback_from_missing_ema = False
+    elif hint == "policy_ema" or (hint == "" and use_ema):
         if "policy_ema" in ck and ck["policy_ema"] is not None:
             raw_sd = ck["policy_ema"]
             weight_source = "policy_ema"
             fallback_from_missing_ema = False
         elif strict_ema:
-            raise KeyError(f"Checkpoint {ckpt_path} lacks 'policy_ema' and strict_ema=True")
+            raise KeyError(f"Checkpoint {ckpt_label} lacks 'policy_ema' and strict_ema=True")
         else:
             raw_sd = ck["policy"]
             weight_source = "policy"
             fallback_from_missing_ema = True
             print(
-                f"[dev-rescore] Warning: {Path(ckpt_path).name} has no 'policy_ema'; "
+                f"[dev-rescore] Warning: {Path(ckpt_label).name} has no 'policy_ema'; "
                 "falling back explicitly to 'policy' weights.",
                 flush=True,
             )
@@ -613,26 +669,49 @@ def _load_ckpt_controller_factory(
         fallback_from_missing_ema = False
 
     clean_sd = _clean_state_dict_m2(raw_sd)
-    cfg = dict(ck["policy_cfg"])
-    if "lag_bins" in cfg and cfg["lag_bins"] is not None:
-        cfg["lag_bins"] = tuple((int(a), int(b)) for a, b in cfg["lag_bins"])
-    if "lags" in cfg and cfg["lags"] is not None:
-        cfg["lags"] = tuple(int(x) for x in cfg["lags"])
+    cfg_kwargs = canonicalize_policy_cfg(ck["policy_cfg"])
 
     net_cls = AIOM3Net if is_m3 else AIOM2Net
     ctl_cls = AIOM3Controller if is_m3 else AIOM2Controller
-    pol = net_cls(**cfg).to(device)
+    pol = net_cls(**cfg_kwargs).to(device)
     pol.load_state_dict(clean_sd, strict=True)
     pol.eval()
 
+    arch_family, eff_arch_name, eff_cfg, cfg_sha256 = policy_identity_from_module(pol)
+    w_sha256 = _state_dict_sha256(clean_sd)
     receipt = {
-        "arch": str(ck.get("arch", "aio_m3" if is_m3 else "aio_m2_omniplan")),
+        "arch": raw_arch or eff_arch_name,
+        "arch_family": arch_family,
+        "policy_cfg": eff_cfg,
+        "policy_cfg_sha256": cfg_sha256,
         "requested_use_ema": bool(use_ema),
+        "eval_source_hint": eval_source_hint,
         "weight_source": weight_source,
         "fallback_from_missing_ema": bool(fallback_from_missing_ema),
-        "weight_sha256": _state_dict_sha256(clean_sd),
+        "weight_sha256": w_sha256,
+        "candidate_key": f"{arch_family}:{cfg_sha256}:{w_sha256}",
     }
     return (lambda p=pol, c=ctl_cls: c(p, device=device, amp=amp)), meta, receipt
+
+
+def _load_ckpt_controller_factory(
+    ckpt_path: Path | str,
+    *,
+    device: torch.device,
+    amp: bool = False,
+    use_ema: bool = True,
+    strict_ema: bool = False,
+) -> tuple[Callable[[], Any], dict[str, Any], dict[str, Any]]:
+    """Load an M.2 or M.3 checkpoint with explicit `policy_ema` vs `policy` selection and receipt metadata."""
+    ck = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
+    return build_ckpt_controller_factory(
+        ck,
+        device=device,
+        amp=amp,
+        use_ema=use_ema,
+        strict_ema=strict_ema,
+        ckpt_label=str(ckpt_path),
+    )
 
 
 @torch.no_grad()

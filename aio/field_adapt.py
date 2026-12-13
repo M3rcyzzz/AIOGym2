@@ -353,7 +353,7 @@ class FieldEpisode:
     step_cost: torch.Tensor    # (B, T)
     units: str = "normalized"  # explicit observation unit convention ('normalized' or 'physical')
     coord_offset: Optional[torch.Tensor] = None  # (B, T, ncv) same-coordinate setpoint offset in band units
-    seg_id: Optional[torch.Tensor] = None        # (B, T) int64 continuous-scale segment ID
+    seg_id: Optional[torch.Tensor] = None        # (B, T, ncv) int64 per-channel continuous-scale segment ID (2D (B, T) also supported)
     a_prop_can: Optional[torch.Tensor] = None    # (B, T, nmv) controller-proposed canonical action (if distinct)
 
     def slice_time(self, t0: int, t1: int) -> "FieldEpisode":
@@ -393,16 +393,22 @@ class FieldTelemetryRecorder:
         `pa_can`/`act_slip`) and actually executed `act_pub` (#173).
     """
 
-    def __init__(self, *, units: str = "normalized") -> None:
+    def __init__(self, *, units: str = "normalized", band_rtol: float = 1e-5) -> None:
         u_mode = str(units).strip().lower()
         if u_mode not in ("normalized", "physical"):
             raise ValueError(f"Unsupported units={units!r}; expected 'normalized' or 'physical'")
+        rtol = float(band_rtol)
+        if not math.isfinite(rtol) or rtol < 0.0:
+            raise ValueError(f"band_rtol must be finite and >= 0.0, got {band_rtol!r}")
         self.units: str = u_mode
+        self.band_rtol: float = rtol
         self._steps: list[dict[str, torch.Tensor]] = []
         self._prev_act: Optional[torch.Tensor] = None
         self._coord_offset: Optional[torch.Tensor] = None
-        self._prev_band: Optional[torch.Tensor] = None
-        self._seg_id: int = 0
+        self._seg_band0: Optional[torch.Tensor] = None
+        self._seg_band_valid: Optional[torch.Tensor] = None
+        self._chan_seg_id: Optional[torch.Tensor] = None
+        self._global_seg_id: int = 0
 
     def reset(self, *, units: Optional[str] = None) -> None:
         if units is not None:
@@ -413,14 +419,21 @@ class FieldTelemetryRecorder:
         self._steps.clear()
         self._prev_act = None
         self._coord_offset = None
-        self._prev_band = None
-        self._seg_id = 0
+        self._seg_band0 = None
+        self._seg_band_valid = None
+        self._chan_seg_id = None
+        self._global_seg_id = 0
 
     def new_segment(self, *, reset_prev_act: bool = False) -> None:
-        """Start a new continuous-scale telemetry segment (e.g. after a gap, scale change, or remap)."""
-        self._seg_id += 1
+        """Start a new global continuous-scale telemetry segment across all plants & channels."""
+        if self._chan_seg_id is not None:
+            self._global_seg_id = int(self._chan_seg_id.max().item()) + 1
+            self._chan_seg_id = None
+        else:
+            self._global_seg_id += 1
         self._coord_offset = None
-        self._prev_band = None
+        self._seg_band0 = None
+        self._seg_band_valid = None
         if reset_prev_act:
             self._prev_act = None
 
@@ -455,29 +468,53 @@ class FieldTelemetryRecorder:
         prev_tgt = g("cv_prev_target")
         lo = g("cv_lo")
         hi = g("cv_hi")
-        band = g("cv_band").clamp_min(1e-12)
+        band_raw = g("cv_band")
+        band = band_raw.clamp_min(1e-12)
         tol = (_to_tensor(obs["cv_tol"], cpu, torch.float32) if "cv_tol" in obs else band).clamp_min(1e-12)
         is_trk = g("cv_is_tracked")
         is_zon = g("cv_is_zone")
         known = (g("cv_known") > 0.5).float()
         prio = g("cv_priority").clamp_min(0.0)
         if unbatched:
-            y, tgt, prev_tgt, lo, hi, band, tol = (
-                y[None], tgt[None], prev_tgt[None], lo[None], hi[None], band[None], tol[None]
+            y, tgt, prev_tgt, lo, hi, band_raw, band, tol = (
+                y[None], tgt[None], prev_tgt[None], lo[None], hi[None], band_raw[None], band[None], tol[None]
             )
             is_trk, is_zon, known, prio = is_trk[None], is_zon[None], known[None], prio[None]
 
-        # Detect physical engineering-band change automatically so deltas never cross rescaled frames
+        # Maintain strictly per-(plant, channel) segment IDs (#180) so an engineering-unit
+        # change or large scale on one channel/plant never hides or corrupts another.
+        if self._chan_seg_id is None or self._chan_seg_id.shape != band.shape:
+            if self._chan_seg_id is not None:
+                self._global_seg_id = int(self._chan_seg_id.max().item()) + 1
+            self._chan_seg_id = torch.full(band.shape, int(self._global_seg_id), dtype=torch.long, device=cpu)
+            self._seg_band0 = None
+            self._seg_band_valid = None
+
+        # In physical units, compare each active channel strictly against its own segment-start band
+        # (`_seg_band0`) so both abrupt changes and slow cumulative scale drift trigger a clean break.
         if self.units == "physical":
-            if (
-                self._prev_band is not None
-                and self._prev_band.shape == band.shape
-                and float(((band - self._prev_band).abs() * cm).max().item())
-                > 1e-5 * float(self._prev_band.clamp_min(1e-6).max().item())
-            ):
-                self._seg_id += 1
-                self._coord_offset = None
-            self._prev_band = band.clone()
+            active = cm > 0.5
+            if self._seg_band0 is None or self._seg_band_valid is None or self._seg_band0.shape != band.shape:
+                self._seg_band0 = band.clone()
+                self._seg_band_valid = active.clone()
+            else:
+                tol_chan = float(self.band_rtol) * self._seg_band0.clamp_min(1e-12)
+                changed = (
+                    active
+                    & self._seg_band_valid
+                    & (
+                        ((band - self._seg_band0).abs() > tol_chan)
+                        | (~torch.isfinite(band_raw))
+                        | (~torch.isfinite(self._seg_band0))
+                    )
+                )
+                if bool(changed.any()):
+                    self._chan_seg_id = torch.where(changed, self._chan_seg_id + 1, self._chan_seg_id)
+                    self._seg_band0 = torch.where(changed, band, self._seg_band0)
+                newly_active = active & (~self._seg_band_valid)
+                if bool(newly_active.any()):
+                    self._seg_band0 = torch.where(newly_active, band, self._seg_band0)
+                    self._seg_band_valid = self._seg_band_valid | newly_active
             coord_off = (tgt / band) * cm
         else:
             if self._coord_offset is None or self._coord_offset.shape != y.shape:
@@ -486,8 +523,7 @@ class FieldTelemetryRecorder:
                 self._coord_offset = self._coord_offset + ((tgt - prev_tgt) / band) * cm
             coord_off = self._coord_offset.clone()
 
-        B_cur = int(y.shape[0])
-        seg_t = torch.full((B_cur,), int(self._seg_id), dtype=torch.long, device=cpu)
+        seg_t = self._chan_seg_id.clone()
         cost = public_step_cost(obs, act_t[0] if unbatched else act_t)
         cost_b = cost.reshape(1) if unbatched else cost.reshape(-1)
         self._steps.append(
@@ -599,6 +635,7 @@ class OnlineFieldLearner:
         }
         self._prev_safe_ttt_head: dict[str, torch.Tensor] = copy.deepcopy(self._safe_ttt_head)
         self.last_candidate_lora: dict[str, torch.Tensor] = copy.deepcopy(self._safe_lora)
+        self.last_verify_reason: Optional[str] = None
         self.history: list[FieldAdaptReport] = []
 
     def _compute_ttt_loss_with_count(
@@ -632,7 +669,9 @@ class OnlineFieldLearner:
             in_bounds = ((t_idx + h_off) < t_end).float()[None, :, None]
             valid = in_bounds * cm * known * kn_seg[:, tf]
             if seg_seg is not None:
-                same_seg = (seg_seg[:, tf] == seg_seg[:, t0:t_end]).float()[..., None]
+                same_seg = (seg_seg[:, tf] == seg_seg[:, t0:t_end]).float()
+                if same_seg.ndim == 2:
+                    same_seg = same_seg[..., None]
                 valid = valid * same_seg
             v_cnt = float(valid.sum().item())
             valid_pairs += int(round(v_cnt))
@@ -993,18 +1032,67 @@ class OnlineFieldLearner:
         self.history.append(report)
         return report
 
+    def _rollback_to_prev_safe(self) -> None:
+        self._safe_lora = copy.deepcopy(self._prev_safe_lora)
+        load_field_lora_state(self.net, self._safe_lora)
+        self._safe_ttt_head = copy.deepcopy(self._prev_safe_ttt_head)
+        self.ttt_head.load_state_dict({k: v.to(self.device) for k, v in self._safe_ttt_head.items()})
+
     def verify_or_rollback(self, cost_before: float, cost_after: float, *, max_ratio: float = 1.05) -> bool:
-        """Live safety verifier: atomically restores previous safe adapter if site cost regressed."""
-        if (not math.isfinite(cost_after)) or (cost_after > max(cost_before * float(max_ratio), cost_before + 1e-4)):
-            self._safe_lora = copy.deepcopy(self._prev_safe_lora)
-            load_field_lora_state(self.net, self._safe_lora)
-            self._safe_ttt_head = copy.deepcopy(self._prev_safe_ttt_head)
-            self.ttt_head.load_state_dict({k: v.to(self.device) for k, v in self._safe_ttt_head.items()})
+        """Live safety verifier: atomically restores previous safe adapter on invalid evidence or cost regression.
+
+        Checks finiteness of `cost_before`, `cost_after`, `max_ratio` (with `max_ratio > 0`), and the
+        derived threshold `max(cost_before * max_ratio, cost_before + 1e-4)`. Records the outcome in
+        `self.last_verify_reason` (`"verified_ok"`, `"invalid_evidence:..."`, or `"regressed:..."`).
+
+        Object scope: rollback restores `self.net` (LoRA weights) and `self.ttt_head` inside this
+        `OnlineFieldLearner` instance (affecting subsequent `export_deploy_controller(...)` calls and
+        any live `merge=False` reference sharing `self.net`). Previously exported standalone
+        `merge=True` controllers are independent deep copies and are NOT mutated retroactively — the
+        serving layer must re-export and explicitly swap/verify its active serving controller.
+        """
+        invalid: list[str] = []
+        try:
+            cb = float(cost_before)
+        except (TypeError, ValueError):
+            cb = float("nan")
+        try:
+            ca = float(cost_after)
+        except (TypeError, ValueError):
+            ca = float("nan")
+        try:
+            mr = float(max_ratio)
+        except (TypeError, ValueError):
+            mr = float("nan")
+
+        if not math.isfinite(cb):
+            invalid.append("cost_before_non_finite")
+        if not math.isfinite(ca):
+            invalid.append("cost_after_non_finite")
+        if (not math.isfinite(mr)) or (mr <= 0.0):
+            invalid.append("max_ratio_invalid")
+        thresh = max(cb * mr, cb + 1e-4) if not invalid else float("nan")
+        if (not invalid) and (not math.isfinite(thresh)):
+            invalid.append("threshold_non_finite")
+
+        if invalid:
+            self.last_verify_reason = "invalid_evidence:" + ",".join(invalid)
+            self._rollback_to_prev_safe()
             return False
+        if ca > thresh:
+            self.last_verify_reason = f"regressed:cost_after={ca:.6g}>threshold={thresh:.6g}"
+            self._rollback_to_prev_safe()
+            return False
+        self.last_verify_reason = "verified_ok"
         return True
 
     def export_deploy_controller(self, *, merge: bool = True, amp: bool = True) -> Any:
-        """Export a 100% standalone zero-formula deploy controller (`AIOM2Controller` or `AIOM3Controller`)."""
+        """Export a 100% standalone zero-formula deploy controller (`AIOM2Controller` or `AIOM3Controller`).
+
+        Note: with default `merge=True`, this returns an independent deep-copied merged model whose
+        weights are decoupled from `self.net`; a later `verify_or_rollback()` updates this learner
+        but does NOT retroactively mutate previously exported `merge=True` copies.
+        """
         deploy_net = merge_field_lora(self.net, inplace=False) if merge else self.net
         deploy_net.eval()
         if hasattr(deploy_net, "surprise_mod"):

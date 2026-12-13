@@ -412,7 +412,9 @@ def test_field_telemetry_normalized_vs_physical_setpoint_step_parity_and_segment
     assert ep_p.seg_id is not None
     for h_off in (1, 4, 16):
         valid = (ep_n.cm[:, :-h_off] > 0.5) & (ep_n.known[:, :-h_off] > 0.5) & (ep_n.known[:, h_off:] > 0.5)
-        same_seg = (ep_p.seg_id[:, :-h_off] == ep_p.seg_id[:, h_off:])[..., None]
+        same_seg = ep_p.seg_id[:, :-h_off] == ep_p.seg_id[:, h_off:]
+        if same_seg.ndim == 2:
+            same_seg = same_seg[..., None]
         mask = valid & same_seg
         assert bool(mask.any())
         dy_n = lvl_n[:, h_off:] - lvl_n[:, :-h_off]
@@ -420,13 +422,13 @@ def test_field_telemetry_normalized_vs_physical_setpoint_step_parity_and_segment
         max_diff = float((dy_n - dy_p).abs()[mask].max().item())
         assert max_diff < 1e-4, f"h={h_off} normalized vs physical dy mismatch: {max_diff}"
 
-    # 3. Discontinuity / new_segment increments seg_id so cross-segment pairs are masked
+    # 3. Discontinuity / new_segment increments seg_id across all channels so cross-segment pairs are masked
     rec_seg = FieldTelemetryRecorder(units="normalized")
     rec_seg.record(obs0_n, z)
     rec_seg.record(obs1_n, z, discontinuity=True)
     ep_seg = rec_seg.build_episode()
     assert ep_seg.seg_id is not None
-    assert int(ep_seg.seg_id[0, 0].item()) == 0 and int(ep_seg.seg_id[0, 1].item()) == 1
+    assert bool(torch.all(ep_seg.seg_id[0, 0] == 0)) and bool(torch.all(ep_seg.seg_id[0, 1] == 1))
 
 
 def test_field_telemetry_proposed_vs_executed_matches_online_controller_features():
@@ -465,3 +467,181 @@ def test_field_telemetry_proposed_vs_executed_matches_online_controller_features
     # Every recorded step (including step 6 right after override!) matches live controller mv_obs bit-for-bit!
     live_mv = torch.stack(online_mv_feats, dim=1)
     assert float((ep.mv_obs - live_mv).abs().max().item()) < 1e-6
+
+
+def test_field_telemetry_physical_per_channel_band_segmentation_unit_invariance():
+    """Issue #180: per-(plant, channel) physical band segmentation against segment-start band must be
+    invariant to another channel's or plant's engineering units (20 kPa vs 20000 Pa), preserve all
+    unchanged channels/plants, detect slow cumulative drift, and honor global `discontinuity=True`."""
+    from hflash.protocol.obs import build_obs
+
+    torch.manual_seed(180)
+    dev = torch.device("cpu")
+    net = AIOM2Net(d=32, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=1, window=64, lags=(1, 2, 4, 8), max_lag=8).to(dev)
+    learner = OnlineFieldLearner(net, rank=4, alpha=8.0, device=dev, amp=False)
+
+    def _run_case(scale_fn, *, disc_step: int | None = None):
+        rec = FieldTelemetryRecorder(units="physical")
+        one = torch.ones(2, 2)
+        z = torch.zeros(2, 2)
+        y = torch.tensor([[1.0, 0.0], [1.0, 0.0]])
+        pair = torch.eye(2)[None].expand(2, 2, 2).clone()
+        for k in range(64):
+            sc = scale_fn(k)
+            obs = build_obs(
+                y=y, prev_y=y, target=y, prev_target=y,
+                lo=y - 2.0 * sc, hi=y + 2.0 * sc, scale=sc,
+                cv_mask=one, cv_is_tracked=one, cv_is_zone=z, cv_is_dv=z,
+                cv_known=one, cv_age=z, cv_priority=one,
+                u=z, prev_u=z, u_lo=-one, u_hi=one, slew=0.1 * one, mv_mask=one,
+                pairing=pair, gain_sign=one, dt=torch.ones(2), units="physical",
+            )
+            rec.record(obs, z, discontinuity=(disc_step is not None and k == disc_step))
+        ep = rec.build_episode()
+        with torch.no_grad():
+            out = learner.net.forward_seq(ep.cv_obs, ep.mv_obs, ep.pair, ep.cm, ep.mm)
+            _, valid_pairs = learner._compute_ttt_loss_with_count(ep, out[2].float(), out[4].float(), ep.a_can, 0, 64)
+        # Count per-plant valid pairs and any bogus cross-scale delta (|dy_true| > 1e-6 on constant y)
+        y_lvl = ep.y_band + ep.coord_offset
+        bogus = 0
+        plant1_pairs = 0
+        for h_off in learner.ttt_head.HORIZONS:
+            same_seg = ep.seg_id[:, h_off:] == ep.seg_id[:, :-h_off]
+            dy = (y_lvl[:, h_off:] - y_lvl[:, :-h_off]).abs()
+            bogus += int((same_seg & (dy > 1e-6)).sum().item())
+            plant1_pairs += int(same_seg[1].sum().item())
+        return valid_pairs, bogus, plant1_pairs, ep
+
+    # Case A: 20 kPa on Plant 0 Chan 1; Plant 0 Chan 0 changes 0.125 -> 0.25 at step 32
+    vp_kpa, bog_kpa, p1_kpa, _ = _run_case(
+        lambda k: torch.tensor([[0.125 if k < 32 else 0.25, 20.0], [1.0, 2.0]])
+    )
+    # Case B: exact same scenario with 20000 Pa on Plant 0 Chan 1 -> identical 663 pairs, 0 bogus!
+    vp_pa, bog_pa, p1_pa, _ = _run_case(
+        lambda k: torch.tensor([[0.125 if k < 32 else 0.25, 20000.0], [1.0, 2.0]])
+    )
+    # Case C: large 20000 Pa placed on Plant 1 -> zero interference with Plant 0!
+    vp_p1_pa, bog_p1_pa, p1_big, _ = _run_case(
+        lambda k: torch.tensor([[0.125 if k < 32 else 0.25, 20.0], [20000.0, 2.0]])
+    )
+    assert (vp_kpa, bog_kpa, p1_kpa) == (663, 0, 342)
+    assert (vp_pa, bog_pa, p1_pa) == (663, 0, 342)
+    assert (vp_p1_pa, bog_p1_pa, p1_big) == (663, 0, 342)
+
+    # Case D: constant band control -> all 684 pairs preserved, 0 bogus
+    vp_const, bog_const, p1_const, _ = _run_case(
+        lambda k: torch.tensor([[0.125, 20000.0], [1.0, 2.0]])
+    )
+    assert (vp_const, bog_const, p1_const) == (684, 0, 342)
+
+    # Case E: explicit global discontinuity=True at step 32 -> cuts all 4 channels (600 pairs)
+    vp_disc, bog_disc, p1_disc, _ = _run_case(
+        lambda k: torch.tensor([[0.125 if k < 32 else 0.25, 20000.0], [1.0, 2.0]]),
+        disc_step=32,
+    )
+    assert (vp_disc, bog_disc, p1_disc) == (600, 0, 300)
+
+    # Case F: slow cumulative band drift (each step 5e-6 < 1e-5, cumulative > 1e-5 vs segment start)
+    _, _, _, ep_drift = _run_case(
+        lambda k: torch.tensor([[0.125 * ((1.0 + 5e-6) ** k), 20000.0], [1.0, 2.0]])
+    )
+    assert int(ep_drift.seg_id[0, -1, 0].item()) > 0
+    assert int(ep_drift.seg_id[0, -1, 1].item()) == 0
+    assert int(ep_drift.seg_id[1, -1, 0].item()) == 0
+
+
+def test_verify_or_rollback_finite_evidence_boundary_table_and_export_scope():
+    """Issue #181: `verify_or_rollback` must reject NaN/Inf/non-positive inputs & non-finite thresholds,
+    atomically roll back BOTH LoRA and TTT head, record distinct invalid_evidence vs regressed reasons,
+    and leave previously exported standalone `merge=True` copies decoupled from the learner."""
+    import hashlib
+
+    torch.manual_seed(181)
+    dev = torch.device("cpu")
+    net = AIOM2Net(d=32, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=1, window=96, lags=(1, 2, 4, 8, 12), max_lag=12).to(dev)
+    with torch.no_grad():
+        net.planner.mu_init[-1].weight.normal_(0.0, 0.08)
+
+    batch = build_suite_batches("mech-heldout", n_units=2, n_windows=1, device="cpu")[0]
+    learner = OnlineFieldLearner(
+        net, rank=4, alpha=8.0, lr_ttt=3e-3, lr_policy=1e-3, kl_coef=0.15, max_delta_a=0.45, device=dev, amp=False
+    )
+    base_ctl = learner.export_deploy_controller(merge=True, amp=False)
+
+    ctl_rec = AIOM2Controller(net, device=dev, amp=False)
+    ctl_rec.reset(PublicSpec(ncv=batch.ncv, nmv=batch.nmv, dt=1.0, units="normalized"))
+    rec = FieldTelemetryRecorder(units="normalized")
+    st = hflash.reset(batch)
+    replay_obs = []
+    for k in range(96):
+        obs = hflash.observe(batch, st, k, units="normalized", unpaired=False)
+        if k < 16:
+            replay_obs.append(obs)
+        a_pub = ctl_rec.act(obs)
+        rec.record(obs, a_pub)
+        st, _ = hflash.step(batch, st, a_pub.to(dtype=batch.dtype, device=batch.device), k)
+    ep = rec.build_episode()
+
+    def _sd_digest(sd: dict[str, torch.Tensor]) -> str:
+        h = hashlib.sha256()
+        for k in sorted(sd.keys()):
+            h.update(k.encode("utf-8"))
+            h.update(sd[k].detach().cpu().contiguous().view(torch.uint8).numpy().tobytes())
+        return h.hexdigest()
+
+    def _replay_actions(ctl_in) -> torch.Tensor:
+        ctl_in.reset(PublicSpec(ncv=batch.ncv, nmv=batch.nmv, dt=1.0, units="normalized"))
+        return torch.stack([ctl_in.act(o).detach().cpu() for o in replay_obs], dim=0)
+
+    base_lora_dig = _sd_digest(extract_field_lora_state(learner.net))
+    base_ttt_dig = _sd_digest(learner.ttt_head.state_dict())
+    base_acts = _replay_actions(base_ctl)
+
+    rep = learner.adapt_from_episodes([ep], ttt_steps=2, policy_steps=1, max_seq_len=96, val_frac=0.25)
+    assert rep.promoted is True
+    cand_lora_dig = _sd_digest(extract_field_lora_state(learner.net))
+    cand_ttt_dig = _sd_digest(learner.ttt_head.state_dict())
+    assert cand_lora_dig != base_lora_dig and cand_ttt_dig != base_ttt_dig
+
+    # Export a standalone merged controller BEFORE rollback to verify object-scope decoupling
+    pre_rollback_merged_ctl = learner.export_deploy_controller(merge=True, amp=False)
+    cand_acts = _replay_actions(pre_rollback_merged_ctl)
+    assert float((cand_acts - base_acts).abs().max().item()) > 1e-6
+
+    cases = [
+        (1.0, 0.99, 1.05, True, "verified_ok"),
+        (1.0, 1.50, 1.05, False, "regressed:"),
+        (float("nan"), 1.50, 1.05, False, "invalid_evidence:"),
+        (float("inf"), 1.50, 1.05, False, "invalid_evidence:"),
+        (float("-inf"), 1.50, 1.05, False, "invalid_evidence:"),
+        (1.0, float("nan"), 1.05, False, "invalid_evidence:"),
+        (1.0, float("inf"), 1.05, False, "invalid_evidence:"),
+        (1.0, 1.50, float("nan"), False, "invalid_evidence:"),
+        (1.0, 1.50, float("inf"), False, "invalid_evidence:"),
+        (1.0, 1.50, 0.0, False, "invalid_evidence:"),
+        (1.0, 1.50, -1.0, False, "invalid_evidence:"),
+        (1.75e308, 1.50, 1.05, False, "invalid_evidence:"),
+    ]
+    for cb, ca, mr, exp_ok, exp_prefix in cases:
+        lrn = copy.deepcopy(learner)
+        ok = lrn.verify_or_rollback(cb, ca, max_ratio=mr)
+        assert ok is exp_ok, f"Case {(cb, ca, mr)}: got {ok}, expected {exp_ok}"
+        assert lrn.last_verify_reason is not None and lrn.last_verify_reason.startswith(exp_prefix)
+        lora_now = _sd_digest(extract_field_lora_state(lrn.net))
+        ttt_now = _sd_digest(lrn.ttt_head.state_dict())
+        re_exp_acts = _replay_actions(lrn.export_deploy_controller(merge=True, amp=False))
+        diff_vs_base = float((re_exp_acts - base_acts).abs().max().item())
+        if exp_ok:
+            assert lora_now == cand_lora_dig and ttt_now == cand_ttt_dig
+            assert diff_vs_base > 1e-6
+        else:
+            assert lora_now == base_lora_dig and ttt_now == base_ttt_dig
+            assert diff_vs_base == 0.0
+
+    # Object-scope verification: rolling back `learner` reverts newly exported controllers to base,
+    # while the previously exported standalone `merge=True` copy remains unchanged (old candidate)!
+    assert learner.verify_or_rollback(1.0, 1.50, max_ratio=1.05) is False
+    fresh_merged_ctl = learner.export_deploy_controller(merge=True, amp=False)
+    assert float((_replay_actions(fresh_merged_ctl) - base_acts).abs().max().item()) == 0.0
+    assert float((_replay_actions(pre_rollback_merged_ctl) - cand_acts).abs().max().item()) == 0.0
+    assert float((_replay_actions(pre_rollback_merged_ctl) - base_acts).abs().max().item()) > 1e-6

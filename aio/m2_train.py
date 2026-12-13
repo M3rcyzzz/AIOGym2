@@ -62,9 +62,12 @@ from aio.dev_val import (
     DEV_VAL_SCORE_MAX,
     DEV_VAL_SPECS,
     DevValCache,
+    build_ckpt_controller_factory,
     dev_eval_id,
     dev_val_scoring_spec,
     evaluate_dev_validation,
+    policy_identity_from_module,
+    rescore_checkpoint_paths,
 )
 from aio.m2_env import (
     AdaptiveCausalOracleM2,
@@ -1944,13 +1947,17 @@ def _resume_dev_selection_state(
     rescore_legacy_candidates: bool = True,
     specs: tuple[dict[str, Any], ...] = DEV_VAL_SPECS,
     unit_scale: float = 1.0,
+    allow_cross_config: bool = True,
     verbose: bool = True,
 ) -> tuple[float, list[dict[str, Any]], list[dict[str, Any]]]:
     """Restore a same-version `best_dev` threshold or cleanly migrate across scoring versions.
 
     Cross-version scores are archived in `legacy_best_dev_history` and NEVER reused as selection
     thresholds. When legacy candidate checkpoints exist in `out_dir` and `rescore_legacy_candidates`
-    is enabled, each unique candidate is re-scored on the new protocol to rebuild a comparable threshold.
+    is enabled, each unique `(arch, policy_cfg, weights)` candidate is constructed strictly from its
+    own checkpoint `policy_cfg` (never copied from `policy_template`, which could silently alter
+    non-persistent buffers like `lags`), re-scored on the new protocol, and disk-reload-verified
+    from a temporary file before replacing `best_dev.pt` / `best.pt`.
     """
     legacy_history, had_legacy_mismatch = _archive_legacy_best_dev(
         meta,
@@ -1972,42 +1979,73 @@ def _resume_dev_selection_state(
     if best_dev > -1e8 or not had_legacy_mismatch or not rescore_legacy_candidates or dev_val_every <= 0:
         return best_dev, legacy_history, rescore_rows
 
+    tmpl_arch_family, tmpl_arch, _, tmpl_cfg_sha = policy_identity_from_module(policy_template)
+
     cand_paths: list[Path] = [out_dir / "best_dev.pt"]
     if select_by == "dev":
         cand_paths.append(out_dir / "best.pt")
-    loaded_cands: list[tuple[Path, dict[str, Any], dict[str, Any], dict[str, torch.Tensor], str]] = []
-    seen_weight_hashes: set[str] = set()
+    loaded_cands: list[tuple[Path, dict[str, Any], dict[str, Any], Any, dict[str, Any]]] = []
+    seen_candidate_keys: set[str] = set()
     for p in cand_paths:
         if not p.exists():
             continue
         try:
             cand_ck = torch.load(str(p), map_location="cpu", weights_only=False)
             cand_meta = dict(cand_ck.get("meta") or {})
-            if cand_meta.get("eval_source") == "policy":
-                cand_src = cand_ck["policy"]
-                cand_eval_src = "policy"
-            elif eval_ema and "policy_ema" in cand_ck:
-                cand_src = cand_ck["policy_ema"]
-                cand_eval_src = "policy_ema"
-            else:
-                cand_src = cand_ck["policy"]
-                cand_eval_src = "policy"
-            h = hashlib.sha256()
-            for k in sorted(cand_src.keys()):
-                t = cand_src[k]
-                h.update(str(k).encode("utf-8"))
-                if isinstance(t, torch.Tensor):
-                    h.update(str(t.dtype).encode("utf-8"))
-                    h.update(str(tuple(t.shape)).encode("utf-8"))
-                    h.update(t.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes())
-            w_digest = h.hexdigest()
+            cand_factory, _, cand_receipt = build_ckpt_controller_factory(
+                cand_ck,
+                device=device,
+                amp=amp,
+                use_ema=bool(eval_ema),
+                strict_ema=False,
+                eval_source_hint=cand_meta.get("eval_source"),
+                ckpt_label=str(p),
+            )
         except Exception as exc:
             print(f"[{run_name}] Skipping legacy candidate {p.name} during dev rescore ({exc})", flush=True)
             continue
-        if w_digest in seen_weight_hashes:
+
+        if (not allow_cross_config) and (
+            cand_receipt["arch_family"] != tmpl_arch_family
+            or cand_receipt["policy_cfg_sha256"] != tmpl_cfg_sha
+        ):
+            print(
+                f"[{run_name}] Rejecting incompatible legacy candidate {p.name} during dev rescore "
+                f"(candidate={cand_receipt['arch_family']}:{cand_receipt['policy_cfg_sha256'][:12]} != "
+                f"template={tmpl_arch_family}:{tmpl_cfg_sha[:12]}); preserving original file.",
+                flush=True,
+            )
+            rescore_rows.append(
+                {
+                    "kind": "dev_val_rescore_rejected",
+                    "reason": "incompatible_policy_cfg",
+                    "model": run_name,
+                    "source_ckpt": p.name,
+                    "source_iter": int(cand_meta.get("iter", 0)),
+                    "iter": int(start_iter),
+                    "candidate_arch": cand_receipt["arch"],
+                    "candidate_arch_family": cand_receipt["arch_family"],
+                    "candidate_policy_cfg_sha256": cand_receipt["policy_cfg_sha256"],
+                    "candidate_weight_source": cand_receipt["weight_source"],
+                    "candidate_weight_sha256": cand_receipt["weight_sha256"],
+                    "template_arch": tmpl_arch,
+                    "template_arch_family": tmpl_arch_family,
+                    "template_policy_cfg_sha256": tmpl_cfg_sha,
+                }
+            )
+            del cand_factory
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
             continue
-        seen_weight_hashes.add(w_digest)
-        loaded_cands.append((p, cand_ck, cand_meta, cand_src, cand_eval_src))
+
+        cand_key = str(cand_receipt["candidate_key"])
+        if cand_key in seen_candidate_keys:
+            del cand_factory
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+            continue
+        seen_candidate_keys.add(cand_key)
+        loaded_cands.append((p, cand_ck, cand_meta, cand_factory, cand_receipt))
     if not loaded_cands:
         return -1e9, legacy_history, rescore_rows
 
@@ -2018,18 +2056,11 @@ def _resume_dev_selection_state(
     )
     best_cand_ck: Optional[dict[str, Any]] = None
     best_cand_row: Optional[dict[str, Any]] = None
-    for p, cand_ck, cand_meta, cand_src, cand_eval_src in loaded_cands:
-        try:
-            cand_pol = copy.deepcopy(policy_template).to(device)
-            cand_pol.load_state_dict(cand_src, strict=True)
-            cand_pol.eval()
-        except Exception as exc:
-            print(f"[{run_name}] Skipping legacy candidate {p.name} during dev rescore ({exc})", flush=True)
-            continue
-
+    best_cand_receipt: Optional[dict[str, Any]] = None
+    for p, cand_ck, cand_meta, cand_factory, cand_receipt in loaded_cands:
         t0 = time.time()
         dv_res, dev_main = evaluate_dev_validation(
-            lambda pol=cand_pol: _make_controller(pol, device=device, amp=amp),
+            cand_factory,
             device,
             steps=int(dev_val_steps),
             cache=dev_val_cache,
@@ -2038,7 +2069,7 @@ def _resume_dev_selection_state(
             sim_device=sim_device,
             verbose=verbose,
         )
-        del cand_pol
+        del cand_factory
         if device.type == "cuda":
             torch.cuda.empty_cache()
 
@@ -2068,7 +2099,13 @@ def _resume_dev_selection_state(
             "dev_protocol": DEV_VAL_PROTOCOL,
             "dev_scoring": dev_val_scoring_spec(steps=int(dev_val_steps), specs=specs, unit_scale=unit_scale),
             "dev_val_steps": int(dev_val_steps),
-            "eval_source": cand_eval_src,
+            "arch": cand_receipt["arch"],
+            "arch_family": cand_receipt["arch_family"],
+            "policy_cfg_sha256": cand_receipt["policy_cfg_sha256"],
+            "eval_source": cand_receipt["weight_source"],
+            "weight_source": cand_receipt["weight_source"],
+            "weight_sha256": cand_receipt["weight_sha256"],
+            "fallback_from_missing_ema": cand_receipt["fallback_from_missing_ema"],
             "suites": dv_res,
             "dev_audit": copy.deepcopy(dev_val_cache.last_audit),
             "legacy_best_dev_history": legacy_history,
@@ -2076,15 +2113,17 @@ def _resume_dev_selection_state(
         rescore_rows.append(row)
         print(
             f"*** [DEV-RESCORE {run_name} {p.name} (iter={row['source_iter']}) | {time.time()-t0:.1f}s] "
-            f"dev_main={dev_main:+.2f} (legacy={cand_meta.get('best_dev')})",
+            f"dev_main={dev_main:+.2f} (legacy={cand_meta.get('best_dev')}, "
+            f"src={cand_receipt['weight_source']}, cfg={cand_receipt['policy_cfg_sha256'][:10]})",
             flush=True,
         )
         if dev_main > best_dev:
             best_dev = dev_main
             best_cand_ck = cand_ck
             best_cand_row = row
+            best_cand_receipt = cand_receipt
 
-    if best_cand_ck is not None and best_cand_row is not None:
+    if best_cand_ck is not None and best_cand_row is not None and best_cand_receipt is not None:
         updated_meta = dict(best_cand_ck.get("meta") or {})
         updated_meta.update(
             {
@@ -2094,6 +2133,12 @@ def _resume_dev_selection_state(
                 "dev_protocol": DEV_VAL_PROTOCOL,
                 "dev_scoring": best_cand_row["dev_scoring"],
                 "dev_val_steps": int(dev_val_steps),
+                "arch": best_cand_receipt["arch"],
+                "arch_family": best_cand_receipt["arch_family"],
+                "policy_cfg_sha256": best_cand_receipt["policy_cfg_sha256"],
+                "eval_source": best_cand_receipt["weight_source"],
+                "weight_source": best_cand_receipt["weight_source"],
+                "weight_sha256": best_cand_receipt["weight_sha256"],
                 "suites": best_cand_row["suites"],
                 "dev_audit": best_cand_row["dev_audit"],
                 "legacy_best_dev_history": legacy_history,
@@ -2101,7 +2146,60 @@ def _resume_dev_selection_state(
         )
         best_cand_ck["meta"] = updated_meta
         targets = [out_dir / "best_dev.pt"] + ([out_dir / "best.pt"] if select_by == "dev" else [])
-        for dst in targets:
+
+        # Write to a temporary path and verify by reloading through the public file rescore path
+        # BEFORE replacing the live checkpoint file(s), guaranteeing persisted config + weights + per-unit losses match.
+        verify_tmp = targets[0].with_suffix(".pt.rescore.tmp")
+        torch.save(best_cand_ck, str(verify_tmp))
+        try:
+            verify_use_ema = best_cand_receipt["weight_source"] == "policy_ema"
+            verify_rep = rescore_checkpoint_paths(
+                [verify_tmp],
+                device,
+                steps=int(dev_val_steps),
+                cache=dev_val_cache,
+                specs=specs,
+                unit_scale=unit_scale,
+                sim_device=sim_device,
+                amp=amp,
+                use_ema=verify_use_ema,
+                strict_ema=verify_use_ema,
+                verbose=False,
+            )
+            vc = verify_rep["candidates"][0]
+            if (
+                vc.get("arch_family") != best_cand_receipt["arch_family"]
+                or vc.get("policy_cfg_sha256") != best_cand_receipt["policy_cfg_sha256"]
+                or vc.get("weight_source") != best_cand_receipt["weight_source"]
+                or vc.get("weight_sha256") != best_cand_receipt["weight_sha256"]
+            ):
+                raise RuntimeError(
+                    "Reload verification receipt mismatch on migrated checkpoint: "
+                    f"got {(vc.get('arch_family'), vc.get('policy_cfg_sha256'), vc.get('weight_source'), vc.get('weight_sha256'))} "
+                    f"!= expected {(best_cand_receipt['arch_family'], best_cand_receipt['policy_cfg_sha256'], best_cand_receipt['weight_source'], best_cand_receipt['weight_sha256'])}"
+                )
+            exp_tracks = best_cand_row["dev_audit"]["tracks"]
+            got_tracks = vc["audit"]["tracks"]
+            for tr_name, tr_exp in exp_tracks.items():
+                tr_got = got_tracks[tr_name]
+                if tr_got["batch_sha256"] != tr_exp["batch_sha256"]:
+                    raise RuntimeError(f"Reload verification batch_sha256 mismatch on track {tr_name}")
+                got_losses = tr_got["candidate_losses"]
+                exp_losses = tr_exp["candidate_losses"]
+                if len(got_losses) != len(exp_losses) or not all(
+                    math.isclose(float(g), float(e), rel_tol=1e-5, abs_tol=1e-5)
+                    for g, e in zip(got_losses, exp_losses)
+                ):
+                    raise RuntimeError(
+                        f"Reload verification per-unit loss mismatch on track {tr_name}: "
+                        f"reloaded={got_losses} vs scored={exp_losses}"
+                    )
+        except Exception:
+            verify_tmp.unlink(missing_ok=True)
+            raise
+
+        verify_tmp.replace(targets[0])
+        for dst in targets[1:]:
             tmp = dst.with_suffix(".pt.rescore.tmp")
             torch.save(best_cand_ck, str(tmp))
             tmp.replace(dst)
