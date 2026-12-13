@@ -337,7 +337,7 @@ def test_static_mpc_shift_12x5_zero_unconverged_and_audit_propagation():
     assert res_h.solver_audit["infeasible_actions"] == 0
 
 
-def test_compute_frozen_oracle_anchor_solver_audit_and_strict_mode():
+def test_compute_frozen_oracle_anchor_solver_audit_and_strict_mode(tmp_path):
     """Offline frozen anchor records per-candidate solver audits and fails loud under strict_solver=True when unconverged."""
     bs = build_suite_batches("synth-12x5", n_units=4, n_windows=1, seed=2026215)
     refs = compute_frozen_oracle_anchor(bs, steps=20, suite_name="audit-215", strict_solver=True)
@@ -348,13 +348,91 @@ def test_compute_frozen_oracle_anchor_solver_audit_and_strict_mode():
     assert dumps_strict(refs)
 
     # Deliberately impossible 0-iter budget with strict_solver=True must fail loud instead of silently freezing approx refs
+    sentinel = '{"sentinel": true}\n'
+    refs_path = tmp_path / "refs.json"
+    refs_path.write_text(sentinel, encoding="utf-8")
     with pytest.raises(RuntimeError, match="failed to reach KKT optimality"):
         compute_frozen_oracle_anchor(
             bs,
             steps=20,
             suite_name="audit-215-fail",
+            save_path=refs_path,
             strict_solver=True,
             steady_retry_iters=0,
             qp_retry_iters=0,
             exact_cfg={"steady_iters": 0, "qp_iters": 0},
         )
+    assert refs_path.read_text(encoding="utf-8") == sentinel
+
+    # Conflicting sub-config on_unconverged under strict_solver=True must be rejected upfront without touching disk
+    with pytest.raises(ValueError, match="exact_cfg\\['on_unconverged'\\]"):
+        compute_frozen_oracle_anchor(
+            bs,
+            steps=20,
+            suite_name="audit-218-exact-conflict",
+            save_path=refs_path,
+            strict_solver=True,
+            steady_retry_iters=0,
+            qp_retry_iters=0,
+            exact_cfg={"steady_iters": 1, "qp_iters": 1, "on_unconverged": "approx"},
+        )
+    assert refs_path.read_text(encoding="utf-8") == sentinel
+
+    with pytest.raises(ValueError, match="oracle_cfg\\['on_unconverged'\\]"):
+        compute_frozen_oracle_anchor(
+            bs,
+            steps=20,
+            suite_name="audit-218-oracle-conflict",
+            save_path=refs_path,
+            strict_solver=True,
+            oracle_cfg={"on_unconverged": "hold"},
+        )
+    assert refs_path.read_text(encoding="utf-8") == sentinel
+
+    # Pre-write strict gate must still refuse writing if a candidate omits solver_audit or reports approx
+    from unittest.mock import patch
+    from hflash.control.oracle import ExactLinearNow
+
+    with patch.object(ExactLinearNow, "solver_audit", return_value=None):
+        with pytest.raises(RuntimeError, match="missing solver_audit"):
+            compute_frozen_oracle_anchor(
+                bs,
+                steps=8,
+                suite_name="audit-218-missing-audit",
+                save_path=refs_path,
+                strict_solver=True,
+            )
+    assert refs_path.read_text(encoding="utf-8") == sentinel
+
+    fake_bad = {
+        "exact_converged": False,
+        "any_unconverged": 1,
+        "approx_actions": 1,
+        "fallback_actions": 0,
+        "infeasible_actions": 0,
+    }
+    with patch.object(ExactLinearNow, "solver_audit", return_value=fake_bad):
+        with pytest.raises(RuntimeError, match="non-exact candidates"):
+            compute_frozen_oracle_anchor(
+                bs,
+                steps=8,
+                suite_name="audit-218-approx-audit",
+                save_path=refs_path,
+                strict_solver=True,
+            )
+    assert refs_path.read_text(encoding="utf-8") == sentinel
+
+    # Non-strict mode still allows approximate refs and stamps solver_exact=False / solver_approx=True
+    refs_approx_p = tmp_path / "refs_approx.json"
+    refs_approx = compute_frozen_oracle_anchor(
+        bs,
+        steps=20,
+        suite_name="audit-218-non-strict",
+        save_path=refs_approx_p,
+        strict_solver=False,
+        steady_retry_iters=0,
+        qp_retry_iters=0,
+        exact_cfg={"steady_iters": 1, "qp_iters": 1, "on_unconverged": "approx"},
+    )
+    assert refs_approx["solver_exact"] is False and refs_approx["solver_approx"] is True
+    assert refs_approx_p.exists()

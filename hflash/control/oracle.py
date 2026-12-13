@@ -1251,6 +1251,13 @@ def compute_frozen_oracle_anchor(
 
     priv_runner = PrivilegedRunner()
     pub_runner = PublicRunner()
+    if strict_solver:
+        for cfg_name, cfg in (("exact_cfg", exact_cfg), ("oracle_cfg", oracle_cfg)):
+            if cfg is not None and "on_unconverged" in cfg and cfg["on_unconverged"] != "raise":
+                raise ValueError(
+                    f"compute_frozen_oracle_anchor(strict_solver=True) conflicts with "
+                    f"{cfg_name}['on_unconverged']={cfg['on_unconverged']!r}; strict_solver requires 'raise'."
+                )
     solver_policy: Literal["approx", "raise"] = "raise" if strict_solver else "approx"
     solver_kw: dict[str, Any] = {
         "steady_retry_iters": int(steady_retry_iters),
@@ -1260,6 +1267,9 @@ def compute_frozen_oracle_anchor(
 
     ex_kw = {**solver_kw, **dict(exact_cfg or {})}
     nmpc_kw = {**solver_kw, **dict(oracle_cfg or {})}
+    if strict_solver:
+        ex_kw["on_unconverged"] = "raise"
+        nmpc_kw["on_unconverged"] = "raise"
     exact_ctl = ExactLinearNow(**ex_kw)
     nmpc_ctl = OracleNMPC(**nmpc_kw)
 
@@ -1415,10 +1425,41 @@ def compute_frozen_oracle_anchor(
 
     # Deterministic full-content fingerprint of the anchor batch schedules, constants, faults, perms & mech groups
     batch_sha256 = compute_batch_sha256(batches)
+    missing_audits = [cname for cname, res_c in candidates if getattr(res_c, "solver_audit", None) is None]
     solver_audits: dict[str, Any] = {
         cname: res_c.solver_audit for cname, res_c in candidates if getattr(res_c, "solver_audit", None) is not None
     }
-    solver_exact = all(bool(a.get("exact_converged", False)) for a in solver_audits.values()) if solver_audits else True
+
+    def _is_audit_exact(a: dict[str, Any]) -> bool:
+        return (
+            bool(a.get("exact_converged", False))
+            and int(a.get("any_unconverged", 0)) == 0
+            and int(a.get("approx_actions", 0)) == 0
+            and int(a.get("fallback_actions", 0)) == 0
+            and int(a.get("infeasible_actions", 0)) == 0
+        )
+
+    failing_audits = {cname: a for cname, a in solver_audits.items() if not _is_audit_exact(a)}
+    solver_exact = bool(solver_audits) and (not missing_audits) and (not failing_audits)
+    if strict_solver and not solver_exact:
+        details = []
+        if missing_audits:
+            details.append(f"missing solver_audit={missing_audits}")
+        if failing_audits:
+            summary = {
+                k: {
+                    "any_unconverged": int(v.get("any_unconverged", 0)),
+                    "approx_actions": int(v.get("approx_actions", 0)),
+                    "fallback_actions": int(v.get("fallback_actions", 0)),
+                    "infeasible_actions": int(v.get("infeasible_actions", 0)),
+                }
+                for k, v in failing_audits.items()
+            }
+            details.append(f"non-exact candidates={summary}")
+        raise RuntimeError(
+            "compute_frozen_oracle_anchor(strict_solver=True) refused to emit non-exact reference anchors: "
+            + "; ".join(details)
+        )
 
     refs: dict[str, Any] = {
         "schema": "aiogym-bench-refs/1.0",
