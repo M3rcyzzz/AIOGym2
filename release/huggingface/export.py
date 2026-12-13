@@ -17,6 +17,7 @@ checkpoint before converting it if a run may still write it. ModelScope's copy: 
 Upload either with the hub's own deletion of what is no longer in the folder (hf upload --delete "*").
 """
 import argparse
+import ast
 import hashlib
 import json
 import shutil
@@ -41,14 +42,21 @@ OF = ('law', 'knots', 'tied', 'given', 'slow', 'arx', 'dv', 'diff', 'unseen', 't
 CHECK = '''
 import sys
 import numpy as np
+import torch
 sys.path.insert(0, sys.argv[1])
 import modeling_aio as M
 assert M._N.__file__.startswith(sys.argv[1]), M._N.__file__     # the copy in code/, not a repository on the path
-net, d = M.load(), np.load(sys.argv[2])
+net, d = M.load(device='cpu'), np.load(sys.argv[2])
 out = {}
 for k in d.files:
     ctl = M.Controller(net)
-    out[k] = np.stack([ctl.step(p) for p in d[k]])
+    base = np.stack([ctl.step(p) for p in d[k]])
+    for ctx in (torch.no_grad, torch.inference_mode):
+        ctl_m = M.Controller(net)
+        with ctx():
+            got_m = np.stack([ctl_m.step(p) for p in d[k]])
+        assert np.array_equal(base, got_m), f'{k}: {ctx.__name__} diverged from default mode'
+    out[k] = base
 np.savez(sys.argv[3], **out)
 '''
 
@@ -138,6 +146,8 @@ def main():
         (a.out/'code'/f).write_text(src, encoding='utf-8')
     for f in ('modeling_aio.py', 'LICENSE'):
         shutil.copyfile(HERE/f, a.out/f)
+    for pyf in sorted(a.out.rglob('*.py')):
+        ast.parse(pyf.read_text(encoding='utf-8'), filename=str(pyf), feature_version=(3, 10))
     count = sum(config['params'].values())
     for f in ('README.md', 'README_zh.md'):
         card = (HERE/f).read_text(encoding='utf-8')
