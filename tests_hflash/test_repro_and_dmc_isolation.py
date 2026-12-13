@@ -2,14 +2,16 @@
 from __future__ import annotations
 
 import inspect
+import pytest
 
 import torch
 
 from hflash.bench.runner import PublicRunner
+from hflash.bench.scale import dumps_strict
 from hflash.bench.suites import build_suite_batches
 from hflash.control.baselines import Hold, StaticMPC
 from hflash.control.dmc import DMCSolver
-from hflash.control.oracle import compute_batch_sha256
+from hflash.control.oracle import compute_batch_sha256, compute_frozen_oracle_anchor
 from hflash.plants import mech_builder as mb
 from hflash.plants.mech_builder import _levels, build_mech
 from hflash.plants.registry import REGISTRY, pool
@@ -242,3 +244,117 @@ def test_dmc_random_hard_multizone_batch_invariance_and_convergence():
         bi = batch.select_units([i])
         res_i = PublicRunner().run(bi, StaticMPC.from_batch(bi, horizon=60, auto_horizon=False), steps=40)
         assert abs(float(res_b.unit_losses[i].item()) - float(res_i.unit_losses[0].item())) < 1e-4
+
+
+def test_dmc_retry_escalation_and_unconverged_policies():
+    """Verify per-row retry escalation, action_source tagging, feasibility separation, and fallback/raise policies."""
+    # Row 0: hard 3x2 cycling steady problem (needs >= 2 steady iters); Row 1: unconstrained (converges in 0 iters).
+    S = torch.zeros(2, 2, 3, 2, dtype=torch.float64)
+    S[:, 1] = S.new_tensor([[1.0, 0.0], [1.0, -1.0], [-1.0, -2.0]])
+    yf = S.new_tensor([[[-3.0, 0.0, 0.0]], [[-0.2, 0.0, 0.0]]])
+    o = torch.ones(2, 3, dtype=torch.float64)
+    u = torch.ones(2, 2, dtype=torch.float64)
+    t = S.new_tensor([[1.0, 1.0, 0.0], [1.0, 1.0, 0.0]])
+    common = dict(
+        y_target=0.0 * o,
+        cv_is_tracked=t,
+        cv_is_zone=1.0 - t,
+        cv_priority=o,
+        cv_mask=o,
+        z_lo=-o,
+        z_hi=o,
+        u_lo_rel=-u,
+        u_hi_rel=u,
+        mv_mask=u,
+    )
+
+    # 1. Exact reference with retry enabled (primary=1, retry=10 -> row 0 retries and converges; row 1 never retries)
+    sol_retry = DMCSolver(S, zone_backoff=0.0, steady_iters=1, qp_iters=8, steady_retry_iters=10, qp_retry_iters=8)
+    u_retry = sol_retry.solve(yf, **common)
+    assert not bool(sol_retry.last_steady_primary_converged[0]) and bool(sol_retry.last_steady_primary_converged[1])
+    assert bool(sol_retry.last_steady_retried[0]) and not bool(sol_retry.last_steady_retried[1])
+    assert bool(sol_retry.last_steady_converged.all()) and bool(sol_retry.last_qp_converged.all())
+    assert sol_retry.last_action_source.tolist() == [0, 0]
+    assert bool(sol_retry.last_feasible.all())
+    audit_r = sol_retry.last_step_audit()
+    assert audit_r["exact_converged"] is True and audit_r["steady_retried"] == 1
+
+    # 2. Fixed timed budget (primary=1, retry=0) with on_unconverged="approx": row 0 flagged approx, still feasible
+    sol_approx = DMCSolver(
+        S, zone_backoff=0.0, steady_iters=1, qp_iters=8, steady_retry_iters=0, qp_retry_iters=0, on_unconverged="approx"
+    )
+    u_approx = sol_approx.solve(yf, **common)
+    assert not bool(sol_approx.last_steady_converged[0]) and bool(sol_approx.last_steady_converged[1])
+    assert sol_approx.last_action_source.tolist() == [1, 0]
+    assert bool(sol_approx.last_feasible.all())
+    assert float((u_approx[1] - u_retry[1]).abs().max()) < 1e-12
+
+    # 3. Fixed timed budget with on_unconverged="hold": ONLY row 0 falls back to zero move; row 1 untouched!
+    sol_hold = DMCSolver(
+        S, zone_backoff=0.0, steady_iters=1, qp_iters=8, steady_retry_iters=0, qp_retry_iters=0, on_unconverged="hold"
+    )
+    u_hold = sol_hold.solve(yf, **common)
+    assert sol_hold.last_action_source.tolist() == [2, 0]
+    assert bool(sol_hold.last_feasible.all())
+    assert float(u_hold[0].abs().max()) == 0.0
+    assert float((u_hold[1] - u_retry[1]).abs().max()) < 1e-12
+
+    # 4. Fixed timed budget with on_unconverged="raise": fails loud!
+    sol_raise = DMCSolver(
+        S, zone_backoff=0.0, steady_iters=1, qp_iters=8, steady_retry_iters=0, qp_retry_iters=0, on_unconverged="raise"
+    )
+    with pytest.raises(RuntimeError, match="failed to reach KKT optimality"):
+        sol_raise.solve(yf, **common)
+
+
+def test_static_mpc_shift_12x5_zero_unconverged_and_audit_propagation():
+    """Default StaticMPC retry escalation eliminates all unconverged steps on shift-12x5 and reports full audit."""
+    bs = build_suite_batches("shift-12x5", n_units=32, n_windows=1, device="cpu")
+    ctl = StaticMPC.from_batch(bs[0])
+    res = PublicRunner().run(bs, ctl, steps=720)
+    assert res.solver_audit is not None
+    au = res.solver_audit
+    assert au["unit_steps"] == 32 * 720
+    assert au["exact_converged"] is True
+    assert au["steady_unconverged"] == 0 and au["qp_unconverged"] == 0 and au["any_unconverged"] == 0
+    assert au["approx_actions"] == 0 and au["fallback_actions"] == 0 and au["infeasible_actions"] == 0
+    assert au["steady_primary_unconverged"] > 0 and au["steady_retried"] > 0
+    assert au["max_steady_kkt_residual"] < 1e-9
+
+    # Timed fixed-budget StaticMPC (retry=0) exposes unconverged approx/fallback counts transparently
+    ctl_approx = StaticMPC.from_batch(bs[0], steady_retry_iters=0, qp_retry_iters=0, on_unconverged="approx")
+    res_a = PublicRunner().run(bs, ctl_approx, steps=450)
+    assert res_a.solver_audit is not None
+    assert res_a.solver_audit["exact_converged"] is False
+    assert res_a.solver_audit["approx_actions"] > 0
+    assert res_a.solver_audit["infeasible_actions"] == 0
+
+    ctl_hold = StaticMPC.from_batch(bs[0], steady_retry_iters=0, qp_retry_iters=0, on_unconverged="hold")
+    res_h = PublicRunner().run(bs, ctl_hold, steps=450)
+    assert res_h.solver_audit is not None
+    assert res_h.solver_audit["exact_converged"] is False
+    assert res_h.solver_audit["fallback_actions"] > 0
+    assert res_h.solver_audit["infeasible_actions"] == 0
+
+
+def test_compute_frozen_oracle_anchor_solver_audit_and_strict_mode():
+    """Offline frozen anchor records per-candidate solver audits and fails loud under strict_solver=True when unconverged."""
+    bs = build_suite_batches("synth-12x5", n_units=4, n_windows=1, seed=2026215)
+    refs = compute_frozen_oracle_anchor(bs, steps=20, suite_name="audit-215", strict_solver=True)
+    assert refs["solver_version"] == "dmc-kkt-v2"
+    assert refs["solver_exact"] is True and refs["solver_approx"] is False
+    assert "exact_linear_now" in refs["solver_audit"] and "static_mpc" in refs["solver_audit"]
+    assert all(a["exact_converged"] for a in refs["solver_audit"].values())
+    assert dumps_strict(refs)
+
+    # Deliberately impossible 0-iter budget with strict_solver=True must fail loud instead of silently freezing approx refs
+    with pytest.raises(RuntimeError, match="failed to reach KKT optimality"):
+        compute_frozen_oracle_anchor(
+            bs,
+            steps=20,
+            suite_name="audit-215-fail",
+            strict_solver=True,
+            steady_retry_iters=0,
+            qp_retry_iters=0,
+            exact_cfg={"steady_iters": 0, "qp_iters": 0},
+        )

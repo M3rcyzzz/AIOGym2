@@ -20,7 +20,14 @@ from typing import Any, Literal, Optional, Sequence
 
 import torch
 
-from hflash.control.dmc import DMCSolver, StepResponseModel, _rfft_1pole, effective_horizon, step_responses
+from hflash.control.dmc import (
+    DMCSolver,
+    SolverAuditTracker,
+    StepResponseModel,
+    _rfft_1pole,
+    effective_horizon,
+    step_responses,
+)
 from hflash.core.linear_kernel import (
     HUBER,
     LEV_STOP,
@@ -354,6 +361,11 @@ class ExactLinearNow:
         obs_gain: Optional[float] = None,
         integ_l1: Optional[float] = None,
         integ_l2: Optional[float] = None,
+        steady_iters: int = 6,
+        qp_iters: int = 8,
+        steady_retry_iters: int = 18,
+        qp_retry_iters: int = 16,
+        on_unconverged: Literal["approx", "hold", "raise"] = "approx",
     ) -> None:
         self.horizon = int(horizon)
         self.move_suppression = float(move_suppression)
@@ -362,6 +374,12 @@ class ExactLinearNow:
         self.use_steady_layer = bool(use_steady_layer)
         self.auto_horizon = bool(auto_horizon)
         self.fast_mech_free = bool(fast_mech_free)
+        self.steady_iters = int(steady_iters)
+        self.qp_iters = int(qp_iters)
+        self.steady_retry_iters = int(steady_retry_iters)
+        self.qp_retry_iters = int(qp_retry_iters)
+        self.on_unconverged: Literal["approx", "hold", "raise"] = on_unconverged
+        self._audit = SolverAuditTracker()
         # Smith-stable dead-time/stiction observer gains (automatically softer for heavy/damped modes)
         if obs_gain is not None:
             self.obs_gain = float(obs_gain)
@@ -405,6 +423,11 @@ class ExactLinearNow:
         self._prev_u = None
         self._last_step_k = -10**9
         self._mech_ss = None
+        self._audit.reset()
+
+    def solver_audit(self) -> dict[str, Any]:
+        """Return cumulative per-episode solver convergence, retry, and feasibility diagnostics."""
+        return self._audit.summary()
 
     def resume(self, batch: ProcessBatch) -> None:
         # New window carries fresh segment schedule; force clean relinearization at step 0 of new window
@@ -443,6 +466,11 @@ class ExactLinearNow:
                 move_suppression=self.move_suppression,
                 zone_backoff=self.zone_backoff,
                 use_steady_layer=self.use_steady_layer,
+                steady_iters=self.steady_iters,
+                qp_iters=self.qp_iters,
+                steady_retry_iters=self.steady_retry_iters,
+                qp_retry_iters=self.qp_retry_iters,
+                on_unconverged=self.on_unconverged,
                 integ=sr.integ,
                 zone_weight_ratio=sr.zone_weight_ratio_pub,
             )
@@ -671,6 +699,7 @@ class ExactLinearNow:
             slew_scale=slew_mult,
             full_plan=True,
         )  # (B, M, nmv) cumulative moves in slew units at knots solver.MT
+        self._audit.record(solver)
         u_knots = torch.minimum(
             torch.maximum(state.u[:, None, :] + X_slew * slew[:, None, :], t_task["ulo"][:, None, :]),
             t_task["uhi"][:, None, :],
@@ -754,6 +783,11 @@ class OracleNMPC:
         lbfgs_history: int = 3,
         linear_horizon: int = 60,
         auto_horizon: bool = False,
+        steady_iters: int = 6,
+        qp_iters: int = 8,
+        steady_retry_iters: int = 18,
+        qp_retry_iters: int = 16,
+        on_unconverged: Literal["approx", "hold", "raise"] = "approx",
     ) -> None:
         if iters < 3:
             raise ValueError(f"OracleNMPC requires K >= 3 optimization steps per replan, got iters={iters}")
@@ -773,6 +807,11 @@ class OracleNMPC:
             zone_backoff=zone_backoff,
             relinearize_every=max(5, self.every),
             auto_horizon=self.auto_horizon,
+            steady_iters=steady_iters,
+            qp_iters=qp_iters,
+            steady_retry_iters=steady_retry_iters,
+            qp_retry_iters=qp_retry_iters,
+            on_unconverged=on_unconverged,
         )
         self._plan: Optional[torch.Tensor] = None  # (H, B, nmv) canonical MV positions
         self._eta: Optional[torch.Tensor] = None   # (B,) per-episode trust-region radius
@@ -795,6 +834,10 @@ class OracleNMPC:
             w[-ts:] = w[-ts:] + (self.tail_weight / float(ts))
         self._w = w / w.sum()
         self._backoff = _disturbance_zone_backoff(batch, base_backoff=self.zone_backoff)
+
+    def solver_audit(self) -> dict[str, Any]:
+        """Return cumulative solver audit from the underlying linearized warm-start solver."""
+        return self._linear.solver_audit()
 
     def resume(self, batch: ProcessBatch) -> None:
         self._linear.resume(batch)
@@ -1183,6 +1226,9 @@ def compute_frozen_oracle_anchor(
     include_public_envelope: bool = True,
     suite_name: str = "",
     save_path: Optional[Path] = None,
+    strict_solver: bool = False,
+    steady_retry_iters: int = 42,
+    qp_retry_iters: int = 40,
 ) -> dict[str, Any]:
     """Compute and permanently freeze the strictly-causal 100-point Oracle envelope per unit.
 
@@ -1205,10 +1251,17 @@ def compute_frozen_oracle_anchor(
 
     priv_runner = PrivilegedRunner()
     pub_runner = PublicRunner()
+    solver_policy: Literal["approx", "raise"] = "raise" if strict_solver else "approx"
+    solver_kw: dict[str, Any] = {
+        "steady_retry_iters": int(steady_retry_iters),
+        "qp_retry_iters": int(qp_retry_iters),
+        "on_unconverged": solver_policy,
+    }
 
-    ex_kw = dict(exact_cfg or {})
+    ex_kw = {**solver_kw, **dict(exact_cfg or {})}
+    nmpc_kw = {**solver_kw, **dict(oracle_cfg or {})}
     exact_ctl = ExactLinearNow(**ex_kw)
-    nmpc_ctl = OracleNMPC(**(oracle_cfg or {}))
+    nmpc_ctl = OracleNMPC(**nmpc_kw)
 
     res_exact = priv_runner.run(batches, exact_ctl, steps=n_steps)
     res_nmpc = priv_runner.run(batches, nmpc_ctl, steps=n_steps)
@@ -1232,7 +1285,11 @@ def compute_frozen_oracle_anchor(
     if include_public_envelope:
         is_mech = bool(getattr(batches[0], "mech_groups", ()))
         h_pub = max(int(ex_kw.get("horizon", 60)), 60 if is_mech else 40)
-        res_static = pub_runner.run(batches, StaticMPC.from_batch(batches[0], horizon=h_pub, robust=is_mech), steps=n_steps)
+        res_static = pub_runner.run(
+            batches,
+            StaticMPC.from_batch(batches[0], horizon=h_pub, robust=is_mech, **solver_kw),
+            steps=n_steps,
+        )
         candidates.append(("static_mpc", res_static))
         anchor_sources.append("static_mpc")
 
@@ -1274,15 +1331,30 @@ def compute_frozen_oracle_anchor(
             fast_ref_ctls: list[tuple[str, Any]] = [
                 (
                     "exact_linear_long",
-                    ExactLinearNow(horizon=sub_h, move_suppression=4.0, zone_backoff=0.10, relinearize_every=10, auto_horizon=False),
+                    ExactLinearNow(
+                        horizon=sub_h,
+                        move_suppression=4.0,
+                        zone_backoff=0.10,
+                        relinearize_every=10,
+                        auto_horizon=False,
+                        **solver_kw,
+                    ),
                 ),
                 (
                     "exact_linear_heavy",
-                    ExactLinearNow(horizon=sub_h, move_suppression=15.0, zone_backoff=0.10, relinearize_every=8, auto_horizon=False),
+                    ExactLinearNow(
+                        horizon=sub_h,
+                        move_suppression=15.0,
+                        zone_backoff=0.10,
+                        relinearize_every=8,
+                        auto_horizon=False,
+                        **solver_kw,
+                    ),
                 ),
             ]
             for cname, rctl in fast_ref_ctls:
                 res_sub = priv_runner.run(sub_batches, rctl, steps=n_steps)
+                candidates.append((cname, res_sub))
                 jc_sub = res_sub.unit_losses.double().to(j_oracle.device)
                 better_sub = jc_sub < j_oracle[f_idx]
                 if bool(better_sub.any()):
@@ -1306,8 +1378,10 @@ def compute_frozen_oracle_anchor(
                     linear_horizon=min(sub_h, 100),
                     zone_backoff=0.10,
                     auto_horizon=False,
+                    **solver_kw,
                 )
                 res_sub = priv_runner.run(sb_batches, rctl_dense, steps=n_steps)
+                candidates.append(("oracle_nmpc_dense", res_sub))
                 jc_sub = res_sub.unit_losses.double().to(j_oracle.device)
                 better_sub = jc_sub < j_oracle[sb_idx]
                 if bool(better_sub.any()):
@@ -1341,10 +1415,18 @@ def compute_frozen_oracle_anchor(
 
     # Deterministic full-content fingerprint of the anchor batch schedules, constants, faults, perms & mech groups
     batch_sha256 = compute_batch_sha256(batches)
+    solver_audits: dict[str, Any] = {
+        cname: res_c.solver_audit for cname, res_c in candidates if getattr(res_c, "solver_audit", None) is not None
+    }
+    solver_exact = all(bool(a.get("exact_converged", False)) for a in solver_audits.values()) if solver_audits else True
 
     refs: dict[str, Any] = {
         "schema": "aiogym-bench-refs/1.0",
         "version": "H5",
+        "solver_version": "dmc-kkt-v2",
+        "solver_exact": bool(solver_exact),
+        "solver_approx": bool(not solver_exact),
+        "solver_audit": solver_audits,
         "frozen": True,
         "suite": suite_name,
         "batch_sha256": batch_sha256,

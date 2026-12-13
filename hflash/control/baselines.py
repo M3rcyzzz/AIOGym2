@@ -16,7 +16,7 @@ parameters during execution:
 from __future__ import annotations
 
 import math
-from typing import Optional
+from typing import Any, Literal, Optional
 
 import torch
 
@@ -24,6 +24,7 @@ from hflash.control.dmc import (
     DEFAULT_HORIZON,
     DMCSolver,
     NominalModel,
+    SolverAuditTracker,
     effective_horizon,
     spd_solve,
     step_responses,
@@ -191,6 +192,11 @@ class StaticMPC:
         zone_backoff: float = 0.2,
         use_steady_layer: bool = True,
         use_dv_ff: bool = True,
+        steady_iters: int = 6,
+        qp_iters: int = 8,
+        steady_retry_iters: int = 18,
+        qp_retry_iters: int = 16,
+        on_unconverged: Literal["approx", "hold", "raise"] = "approx",
     ) -> None:
         self._S_pub = model.S_pub.detach().clone()
         self._Sd_pub = model.Sd_pub.detach().clone()
@@ -205,6 +211,12 @@ class StaticMPC:
         self.move_suppression = float(move_suppression)
         self.zone_backoff = float(zone_backoff)
         self.use_steady_layer = bool(use_steady_layer)
+        self.steady_iters = int(steady_iters)
+        self.qp_iters = int(qp_iters)
+        self.steady_retry_iters = int(steady_retry_iters)
+        self.qp_retry_iters = int(qp_retry_iters)
+        self.on_unconverged: Literal["approx", "hold", "raise"] = on_unconverged
+        self._audit = SolverAuditTracker()
 
         self._solver = DMCSolver(
             self._S_pub,
@@ -212,6 +224,11 @@ class StaticMPC:
             move_suppression=self.move_suppression,
             zone_backoff=self.zone_backoff,
             use_steady_layer=self.use_steady_layer,
+            steady_iters=self.steady_iters,
+            qp_iters=self.qp_iters,
+            steady_retry_iters=self.steady_retry_iters,
+            qp_retry_iters=self.qp_retry_iters,
+            on_unconverged=self.on_unconverged,
             integ=self._integ,
             zone_weight_ratio=self._zwr,
         )
@@ -266,6 +283,11 @@ class StaticMPC:
         self._prev_age: Optional[torch.Tensor] = None
         self._prev_dv: Optional[torch.Tensor] = None
         self._spike_armed: Optional[torch.Tensor] = None
+        self._audit.reset()
+
+    def solver_audit(self) -> dict[str, Any]:
+        """Return cumulative per-episode solver convergence, retry, and feasibility diagnostics."""
+        return self._audit.summary()
 
     def reset(self, spec: PublicSpec) -> None:
         self._spec = spec
@@ -309,6 +331,11 @@ class StaticMPC:
                 move_suppression=self.move_suppression,
                 zone_backoff=self.zone_backoff,
                 use_steady_layer=self.use_steady_layer,
+                steady_iters=self.steady_iters,
+                qp_iters=self.qp_iters,
+                steady_retry_iters=self.steady_retry_iters,
+                qp_retry_iters=self.qp_retry_iters,
+                on_unconverged=self.on_unconverged,
                 integ=self._integ,
                 zone_weight_ratio=self._zwr,
             )
@@ -389,6 +416,7 @@ class StaticMPC:
             slew_scale=1.0,
             full_plan=False,
         )
+        self._audit.record(self._solver)
         return out[0] if sig["unbatched"] else out
 
 
@@ -444,6 +472,11 @@ class StepTestMPC:
     @property
     def identified_model(self) -> Optional[NominalModel]:
         return self._identified_model
+
+    def solver_audit(self) -> dict[str, Any]:
+        if self._mpc is not None:
+            return self._mpc.solver_audit()
+        return SolverAuditTracker().summary()
 
     def reset(self, spec: PublicSpec) -> None:
         self._spec = spec
@@ -654,6 +687,11 @@ class AdaptiveMPC:
         integ_l2: float = 0.08,
         spike_gate: float = 4.0,
         zone_backoff: float = 0.2,
+        steady_iters: int = 6,
+        qp_iters: int = 8,
+        steady_retry_iters: int = 18,
+        qp_retry_iters: int = 16,
+        on_unconverged: Literal["approx", "hold", "raise"] = "approx",
     ) -> None:
         self._S0 = model.S_pub.detach().clone()
         self._Sd0 = model.Sd_pub.detach().clone()
@@ -675,6 +713,12 @@ class AdaptiveMPC:
         self.integ_l2 = float(integ_l2)
         self.spike_gate = float(spike_gate)
         self.zone_backoff = float(zone_backoff)
+        self.steady_iters = int(steady_iters)
+        self.qp_iters = int(qp_iters)
+        self.steady_retry_iters = int(steady_retry_iters)
+        self.qp_retry_iters = int(qp_retry_iters)
+        self.on_unconverged: Literal["approx", "hold", "raise"] = on_unconverged
+        self._audit = SolverAuditTracker()
 
         # Build nominal impulse basis h0 (B, H, ncv, nmv): h0[l] = S0[l+1] - S0[l]
         # For pairs with zero nominal response, provide a gentle first-order fallback shape so
@@ -724,15 +768,25 @@ class AdaptiveMPC:
         self._prev_known: Optional[torch.Tensor] = None
         self._spike_armed: Optional[torch.Tensor] = None
         self._step_k: int = 0
+        self._audit.reset()
         self._solver = DMCSolver(
             self._S_cur,
             horizon=H,
             move_suppression=self.move_suppression,
             zone_backoff=self.zone_backoff,
+            steady_iters=self.steady_iters,
+            qp_iters=self.qp_iters,
+            steady_retry_iters=self.steady_retry_iters,
+            qp_retry_iters=self.qp_retry_iters,
+            on_unconverged=self.on_unconverged,
             integ=self._integ,
             zone_weight_ratio=self._zwr,
         )
         self._rebuild_shift_caches()
+
+    def solver_audit(self) -> dict[str, Any]:
+        """Return cumulative per-episode solver convergence, retry, and feasibility diagnostics."""
+        return self._audit.summary()
 
     def _rebuild_shift_caches(self) -> None:
         H = self.horizon
@@ -942,4 +996,5 @@ class AdaptiveMPC:
             slew_scale=1.0,
             full_plan=False,
         )
+        self._audit.record(self._solver)
         return out[0] if sig["unbatched"] else out

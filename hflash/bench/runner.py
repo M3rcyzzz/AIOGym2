@@ -63,6 +63,7 @@ class RolloutResult:
     final_state: Optional[SimState] = None
     trace: Optional[list[dict[str, Any]]] = None
     window_end_states: list[tuple[torch.Tensor, torch.Tensor]] = field(default_factory=list)
+    solver_audit: Optional[dict[str, Any]] = None
 
 
 def changed_k(batch: ProcessBatch) -> torch.Tensor:
@@ -284,6 +285,8 @@ def _run_stay(
     unit_tv = unit_tv_sum / unit_tv_cnt.clamp_min(1.0)
     mean_tv = float(unit_tv.mean().item()) if bool((unit_tv_cnt > 0).any()) else 0.0
 
+    solver_audit = ctl.solver_audit() if callable(getattr(ctl, "solver_audit", None)) else None
+
     return RolloutResult(
         privileged=privileged,
         window_losses=win_losses_t,
@@ -304,6 +307,7 @@ def _run_stay(
         final_state=st,
         trace=trace_out,
         window_end_states=win_end_states,
+        solver_audit=solver_audit,
     )
 
 

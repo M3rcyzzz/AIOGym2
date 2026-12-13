@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Optional, Sequence, Union
+from typing import Any, Literal, Optional, Sequence, Union
 
 import torch
 
@@ -609,6 +609,11 @@ class DMCSolver:
 
     Operates in arbitrary linear signal coordinates (either public `(scale, slew)` coordinates or
     canonical `(y_true, u)` coordinates) determined purely by the step-response matrix `S`.
+
+    Supports deterministic primary iteration budgets (`steady_iters`, `qp_iters`), strictly per-row
+    retry escalation (`steady_retry_iters`, `qp_retry_iters`), and explicit unconverged action
+    handling (`on_unconverged`: `'approx'`, `'hold'`, or `'raise'`) with full per-layer KKT and
+    primal-feasibility diagnostics.
     """
 
     def __init__(
@@ -625,6 +630,9 @@ class DMCSolver:
         use_steady_layer: bool = True,
         qp_iters: int = 8,
         steady_iters: int = 6,
+        qp_retry_iters: int = 16,
+        steady_retry_iters: int = 18,
+        on_unconverged: Literal["approx", "hold", "raise"] = "approx",
         integ: Optional[torch.Tensor] = None,
         zone_weight_ratio: Optional[torch.Tensor] = None,
     ) -> None:
@@ -635,6 +643,14 @@ class DMCSolver:
         self.P = min(int(horizon) if horizon is not None else lp1 - 1, lp1 - 1)
         if self.P < 1:
             raise ValueError(f"DMCSolver requires horizon >= 1, got {self.P}")
+        if int(steady_iters) < 0 or int(qp_iters) < 0:
+            raise ValueError(f"DMCSolver primary budgets must be >= 0, got steady_iters={steady_iters}, qp_iters={qp_iters}")
+        if int(steady_retry_iters) < 0 or int(qp_retry_iters) < 0:
+            raise ValueError(
+                f"DMCSolver retry budgets must be >= 0, got steady_retry_iters={steady_retry_iters}, qp_retry_iters={qp_retry_iters}"
+            )
+        if on_unconverged not in ("approx", "hold", "raise"):
+            raise ValueError(f"Invalid on_unconverged policy {on_unconverged!r}; expected 'approx', 'hold', or 'raise'")
         self.MT = _select_move_times(self.P, move_times)
         self.M = len(self.MT)
         self.ZL, self.ZDT = _select_zone_lags(self.P)
@@ -646,6 +662,9 @@ class DMCSolver:
         self.use_steady_layer = bool(use_steady_layer)
         self.qp_iters = int(qp_iters)
         self.steady_iters = int(steady_iters)
+        self.qp_retry_iters = int(qp_retry_iters)
+        self.steady_retry_iters = int(steady_retry_iters)
+        self.on_unconverged: Literal["approx", "hold", "raise"] = on_unconverged
 
         self.S = S[:, : self.P + 1].detach().clone()
         self.integ = (
@@ -687,9 +706,17 @@ class DMCSolver:
         tail_rate = self.S[:, -1] - self.S[:, -2]
         self._G_ss = torch.where(self.integ[:, :, None], tail_rate, self.S[:, -1]).double()
         self.last_steady_converged: Optional[torch.Tensor] = None
+        self.last_steady_primary_converged: Optional[torch.Tensor] = None
+        self.last_steady_retried: Optional[torch.Tensor] = None
+        self.last_steady_iters: Optional[torch.Tensor] = None
         self.last_steady_kkt_residual: Optional[torch.Tensor] = None
         self.last_qp_converged: Optional[torch.Tensor] = None
+        self.last_qp_primary_converged: Optional[torch.Tensor] = None
+        self.last_qp_retried: Optional[torch.Tensor] = None
+        self.last_qp_iters: Optional[torch.Tensor] = None
         self.last_qp_kkt_residual: Optional[torch.Tensor] = None
+        self.last_feasible: Optional[torch.Tensor] = None
+        self.last_action_source: Optional[torch.Tensor] = None  # 0=exact_kkt, 1=approx_budget, 2=hold_fallback
 
     def _build_dynamic_matrices(self, S: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         B, _, ncv, nmv = S.shape
@@ -796,6 +823,9 @@ class DMCSolver:
         )
         if not bool(need.any()):
             self.last_steady_converged = torch.ones(B, dtype=torch.bool, device=self.device)
+            self.last_steady_primary_converged = torch.ones(B, dtype=torch.bool, device=self.device)
+            self.last_steady_retried = torch.zeros(B, dtype=torch.bool, device=self.device)
+            self.last_steady_iters = torch.zeros(B, dtype=torch.long, device=self.device)
             self.last_steady_kkt_residual = torch.zeros(B, dtype=torch.float64, device=self.device)
             return y_target, zlo_b.to(self.dtype), zhi_b.to(self.dtype)
 
@@ -816,6 +846,9 @@ class DMCSolver:
         xc_cur = torch.minimum(torch.maximum(xn, lon), hin)
         movable = (mn64 > 0.5) & ((hin - lon) > 1e-12)
         done = torch.zeros(n_need, dtype=torch.bool, device=self.device)
+        primary_done = torch.zeros(n_need, dtype=torch.bool, device=self.device)
+        retried_n = torch.zeros(n_need, dtype=torch.bool, device=self.device)
+        iters_used_n = torch.zeros(n_need, dtype=torch.long, device=self.device)
         kkt_res_n = torch.zeros(n_need, dtype=torch.float64, device=self.device)
         damped_prev = torch.zeros(n_need, dtype=torch.bool, device=self.device)
         active = torch.arange(n_need, device=self.device)
@@ -859,18 +892,28 @@ class DMCSolver:
             d_clamped: torch.Tensor,
             d_raw: torch.Tensor,
         ) -> tuple[torch.Tensor, torch.Tensor]:
-            # Safeguarded 1D Newton-bisection on strictly convex C^1 phi(a) = J(x0 + a*d), a in [0, 1].
-            # Prefer exact feasible Newton ray (scaled to first blocking bound) when clamping distorted direction.
+            # Monotone 1D globalization: combine projected-arc backtracking along the unclamped
+            # Newton ray (prevents near-bound coordinates from collapsing the step) with
+            # safeguarded 1D Newton-bisection on the strictly convex feasible chord (breaks
+            # piecewise-quadratic active-set 2-cycles in 2 evals), with preconditioned projected
+            # gradient fallback whenever neither direction descends.
             lo_ls, hi_ls = lon[idx_ls], hin[idx_ls]
-            step_hi = torch.where(d_raw > 1e-15, (hi_ls - x0_ls).clamp_min(0.0) / d_raw.clamp_min(1e-15), torch.ones_like(d_raw))
-            step_lo = torch.where(d_raw < -1e-15, (lo_ls - x0_ls).clamp_max(0.0) / d_raw.clamp_max(-1e-15), torch.ones_like(d_raw))
-            alpha_box = torch.minimum(step_hi, step_lo).amin(-1).clamp(0.0, 1.0)
-            d_box = alpha_box[:, None] * d_raw
-            slope_box = (g0_ls * d_box).sum(-1)
-            slope_c = (g0_ls * d_clamped).sum(-1)
-            use_box = (alpha_box > 1e-9) & (slope_box < -1e-12 * (g0_ls.norm(dim=-1) * d_box.norm(dim=-1) + 1e-15))
-            d_ls = torch.where(use_box[:, None], d_box, d_clamped)
-            slope0 = torch.where(use_box, slope_box, slope_c)
+            best_x = x0_ls.clone()
+            best_obj = obj0_ls.clone()
+
+            # 1. Projected-arc geometric backtracking along unclamped Newton ray d_raw
+            a_arc = 0.5
+            for _ in range(10):
+                xa = torch.minimum(torch.maximum(x0_ls + a_arc * d_raw, lo_ls), hi_ls)
+                obja = _steady_obj_grad(idx_ls, xa)[0]
+                imp = obja < best_obj
+                best_x = torch.where(imp[:, None], xa, best_x)
+                best_obj = torch.where(imp, obja, best_obj)
+                a_arc *= 0.5
+
+            # 2. Exact 1D safeguarded Newton-bisection along feasible straight chord d_ls
+            d_ls = d_clamped
+            slope0 = (g0_ls * d_ls).sum(-1)
             d_norm = d_ls.norm(dim=-1)
             g_norm = g0_ls.norm(dim=-1)
             bad_dir = slope0 >= -1e-12 * (g_norm * d_norm + 1e-15)
@@ -880,18 +923,14 @@ class DMCSolver:
                 d_ls = torch.where(bad_dir[:, None], d_pg, d_ls)
                 slope0 = (g0_ls * d_ls).sum(-1)
 
-            best_x = x0_ls.clone()
-            best_obj = obj0_ls.clone()
-
             x1 = torch.minimum(torch.maximum(x0_ls + d_ls, lo_ls), hi_ls)
-            obj1, H1, _, g1, _, _, _ = _steady_obj_grad(idx_ls, x1)
+            obj1, _, _, g1, _, _, _ = _steady_obj_grad(idx_ls, x1)
             slope1 = (g1 * d_ls).sum(-1)
             better1 = obj1 < best_obj
             best_x = torch.where(better1[:, None], x1, best_x)
             best_obj = torch.where(better1, obj1, best_obj)
 
-            # Units with slope1 <= 0 and obj1 < obj0 already minimized on [0, 1] at alpha=1.
-            ls_done = (slope0 >= 0.0) | ((slope1 <= 0.0) & better1)
+            ls_done = (slope0 >= 0.0) | ((slope1 <= 0.0) & (obj1 < obj0_ls))
             a_br = torch.zeros_like(obj0_ls)
             b_br = torch.ones_like(obj0_ls)
             alpha = torch.full_like(obj0_ls, 0.5)
@@ -926,7 +965,9 @@ class DMCSolver:
             )
             return best_x, fix_best
 
-        for it in range(self.steady_iters):
+        total_steady_iters = self.steady_iters + self.steady_retry_iters
+        primary_snap_taken = False
+        for it in range(total_steady_iters):
             if active.numel() == 0:
                 break
             obj_a, Hc_a, gc_a, grad_a, tol_a, kkt_res_a, kkt_ok_a = _steady_obj_grad(active, xc_cur[active])
@@ -945,6 +986,10 @@ class DMCSolver:
                     grad_a[keep],
                     tol_a[keep],
                 )
+            if it == self.steady_iters:
+                primary_done = done.clone()
+                primary_snap_taken = True
+                retried_n[active] = True
 
             xn_a = xn[active]
             xc_a = xc_cur[active]
@@ -982,6 +1027,37 @@ class DMCSolver:
             obj_new, _, _, _, _, _, kkt_ok_new = _steady_obj_grad(active, x_new_c)
             accept = kkt_ok_new | (obj_new < obj_a - 1e-13 * (obj_a.abs() + 1.0))
             if bool((~accept).any()):
+                # Before damping, absorb any newly violated box bounds and re-solve reduced SPD once
+                # so multi-bound active sets (e.g. two simultaneous box walls) don't zig-zag.
+                out_new = ((x_new < lo_a) | (x_new > hi_a)) & ~fix_next
+                try_absorb = (~accept) & out_new.any(-1)
+                if bool(try_absorb.any()):
+                    fix_ab = fix_next[try_absorb] | out_new[try_absorb]
+                    xc_ab = torch.where(
+                        fix_next[try_absorb],
+                        xc_a[try_absorb],
+                        torch.where(out_new[try_absorb], x_new_c[try_absorb], torch.zeros_like(xc_a[try_absorb])),
+                    )
+                    free_ab = (~fix_ab).double()
+                    Hc_ab, gc_ab = Hc_a[try_absorb], gc_a[try_absorb]
+                    A_ab = Hc_ab * free_ab[:, :, None] * free_ab[:, None, :] + torch.diag_embed(fix_ab.double())
+                    rhs_ab = torch.where(fix_ab, xc_ab, gc_ab - (Hc_ab @ xc_ab.unsqueeze(-1)).squeeze(-1))
+                    x_ab = spd_solve(A_ab, rhs_ab)
+                    x_ab_c = torch.minimum(torch.maximum(x_ab, lo_a[try_absorb]), hi_a[try_absorb])
+                    obj_ab, _, _, _, _, _, kkt_ab = _steady_obj_grad(active[try_absorb], x_ab_c)
+                    ok_ab = kkt_ab | (obj_ab < obj_a[try_absorb] - 1e-13 * (obj_a[try_absorb].abs() + 1.0))
+                    if bool(ok_ab.any()):
+                        ta_idx = try_absorb.nonzero().flatten()[ok_ab]
+                        x_new = x_new.clone()
+                        x_new_c = x_new_c.clone()
+                        fix_next = fix_next.clone()
+                        accept = accept.clone()
+                        x_new[ta_idx] = x_ab[ok_ab]
+                        x_new_c[ta_idx] = x_ab_c[ok_ab]
+                        fix_next[ta_idx] = fix_ab[ok_ab]
+                        accept[ta_idx] = True
+
+            if bool((~accept).any()):
                 need_ls = ~accept
                 idx_ls = active[need_ls]
                 x_ls, fix_ls = _steady_linesearch(
@@ -1004,18 +1080,30 @@ class DMCSolver:
             xn[active] = x_new
             xc_cur[active] = x_new_c
             damped_prev[active] = ~accept
+            iters_used_n[active] = it + 1
 
         if active.numel() > 0:
             _, _, _, _, _, kkt_res_a, kkt_ok_a = _steady_obj_grad(active, xc_cur[active])
             kkt_res_n[active] = kkt_res_a
             if bool(kkt_ok_a.any()):
                 done[active[kkt_ok_a]] = True
+        if not primary_snap_taken:
+            primary_done = done.clone()
 
         conv_all = torch.ones(B, dtype=torch.bool, device=self.device)
         conv_all[idx_n] = done
+        pconv_all = torch.ones(B, dtype=torch.bool, device=self.device)
+        pconv_all[idx_n] = primary_done
+        ret_all = torch.zeros(B, dtype=torch.bool, device=self.device)
+        ret_all[idx_n] = retried_n
+        iters_all = torch.zeros(B, dtype=torch.long, device=self.device)
+        iters_all[idx_n] = iters_used_n
         res_all = torch.zeros(B, dtype=torch.float64, device=self.device)
         res_all[idx_n] = kkt_res_n
         self.last_steady_converged = conv_all
+        self.last_steady_primary_converged = pconv_all
+        self.last_steady_retried = ret_all
+        self.last_steady_iters = iters_all
         self.last_steady_kkt_residual = res_all
 
         x_clamped = torch.minimum(torch.maximum(x, lo), hi).index_copy(0, idx_n, xc_cur)
@@ -1083,6 +1171,11 @@ class DMCSolver:
                 mv_mask,
             )
         else:
+            self.last_steady_converged = torch.ones(B, dtype=torch.bool, device=self.device)
+            self.last_steady_primary_converged = torch.ones(B, dtype=torch.bool, device=self.device)
+            self.last_steady_retried = torch.zeros(B, dtype=torch.bool, device=self.device)
+            self.last_steady_iters = torch.zeros(B, dtype=torch.long, device=self.device)
+            self.last_steady_kkt_residual = torch.zeros(B, dtype=torch.float64, device=self.device)
             tgt_eff = y_target
             zwr_b = self.zone_weight_ratio.double().clamp_min(1e-6)
             half_span = 0.5 * (z_hi.double() - z_lo.double()).clamp_min(0.0)
@@ -1220,6 +1313,9 @@ class DMCSolver:
             need = need | (((pz < zlo_g) | (pz > zhi_g)) & zon_flat).any(-1)
 
         conv_all = torch.ones(B, dtype=torch.bool, device=self.device)
+        pconv_all = torch.ones(B, dtype=torch.bool, device=self.device)
+        ret_all = torch.zeros(B, dtype=torch.bool, device=self.device)
+        iters_all = torch.zeros(B, dtype=torch.long, device=self.device)
         res_all = torch.zeros(B, dtype=torch.float64, device=self.device)
         if bool(need.any()):
             idx_n = need.nonzero().flatten()
@@ -1237,6 +1333,9 @@ class DMCSolver:
             fixed = torch.zeros_like(xn, dtype=torch.bool)
             xc_cur = torch.minimum(torch.maximum(xn, lon), hin)
             done = torch.zeros(n_need, dtype=torch.bool, device=self.device)
+            primary_done = torch.zeros(n_need, dtype=torch.bool, device=self.device)
+            retried_n = torch.zeros(n_need, dtype=torch.bool, device=self.device)
+            iters_used_n = torch.zeros(n_need, dtype=torch.long, device=self.device)
             kkt_res_n = torch.zeros(n_need, dtype=torch.float64, device=self.device)
             damped_prev = torch.zeros(n_need, dtype=torch.bool, device=self.device)
             active = torch.arange(n_need, device=self.device)
@@ -1311,15 +1410,22 @@ class DMCSolver:
                 d_raw: torch.Tensor,
             ) -> tuple[torch.Tensor, torch.Tensor]:
                 lo_ls, hi_ls = lon[idx_ls], hin[idx_ls]
-                step_hi = torch.where(d_raw > 1e-15, (hi_ls - x0_ls).clamp_min(0.0) / d_raw.clamp_min(1e-15), torch.ones_like(d_raw))
-                step_lo = torch.where(d_raw < -1e-15, (lo_ls - x0_ls).clamp_max(0.0) / d_raw.clamp_max(-1e-15), torch.ones_like(d_raw))
-                alpha_box = torch.minimum(step_hi, step_lo).amin(-1).clamp(0.0, 1.0)
-                d_box = alpha_box[:, None] * d_raw
-                slope_box = (g0_ls * d_box).sum(-1)
-                slope_c = (g0_ls * d_clamped).sum(-1)
-                use_box = (alpha_box > 1e-9) & (slope_box < -1e-12 * (g0_ls.norm(dim=-1) * d_box.norm(dim=-1) + 1e-15))
-                d_ls = torch.where(use_box[:, None], d_box, d_clamped)
-                slope0 = torch.where(use_box, slope_box, slope_c)
+                best_x = x0_ls.clone()
+                best_obj = obj0_ls.clone()
+
+                # 1. Projected-arc geometric backtracking along unclamped Newton ray d_raw
+                a_arc = 0.5
+                for _ in range(10):
+                    xa = torch.minimum(torch.maximum(x0_ls + a_arc * d_raw, lo_ls), hi_ls)
+                    obja = _qp_obj_grad(idx_ls, xa)[0]
+                    imp = obja < best_obj
+                    best_x = torch.where(imp[:, None], xa, best_x)
+                    best_obj = torch.where(imp, obja, best_obj)
+                    a_arc *= 0.5
+
+                # 2. Exact 1D safeguarded Newton-bisection along feasible straight chord d_ls
+                d_ls = d_clamped
+                slope0 = (g0_ls * d_ls).sum(-1)
                 d_norm = d_ls.norm(dim=-1)
                 g_norm = g0_ls.norm(dim=-1)
                 bad_dir = slope0 >= -1e-12 * (g_norm * d_norm + 1e-15)
@@ -1329,9 +1435,6 @@ class DMCSolver:
                     d_ls = torch.where(bad_dir[:, None], d_pg, d_ls)
                     slope0 = (g0_ls * d_ls).sum(-1)
 
-                best_x = x0_ls.clone()
-                best_obj = obj0_ls.clone()
-
                 x1 = torch.minimum(torch.maximum(x0_ls + d_ls, lo_ls), hi_ls)
                 obj1, _, _, g1, _, _, _ = _qp_obj_grad(idx_ls, x1)
                 slope1 = (g1 * d_ls).sum(-1)
@@ -1339,7 +1442,7 @@ class DMCSolver:
                 best_x = torch.where(better1[:, None], x1, best_x)
                 best_obj = torch.where(better1, obj1, best_obj)
 
-                ls_done = (slope0 >= 0.0) | ((slope1 <= 0.0) & better1)
+                ls_done = (slope0 >= 0.0) | ((slope1 <= 0.0) & (obj1 < obj0_ls))
                 a_br = torch.zeros_like(obj0_ls)
                 b_br = torch.ones_like(obj0_ls)
                 alpha = torch.full_like(obj0_ls, 0.5)
@@ -1374,7 +1477,9 @@ class DMCSolver:
                 )
                 return best_x, fix_best
 
-            for it in range(self.qp_iters):
+            total_qp_iters = self.qp_iters + self.qp_retry_iters
+            primary_snap_taken = False
+            for it in range(total_qp_iters):
                 if active.numel() == 0:
                     break
                 obj_a, Hc_a, gc_a, grad_a, tol_a, kkt_res_a, kkt_ok_a = _qp_obj_grad(active, xc_cur[active])
@@ -1393,6 +1498,10 @@ class DMCSolver:
                         grad_a[keep],
                         tol_a[keep],
                     )
+                if it == self.qp_iters:
+                    primary_done = done.clone()
+                    primary_snap_taken = True
+                    retried_n[active] = True
 
                 xn_a = xn[active]
                 xc_a = xc_cur[active]
@@ -1428,6 +1537,35 @@ class DMCSolver:
                 obj_new, _, _, _, _, _, kkt_ok_new = _qp_obj_grad(active, x_new_c)
                 accept = kkt_ok_new | (obj_new < obj_a - 1e-13 * (obj_a.abs() + 1.0))
                 if bool((~accept).any()):
+                    out_new = ((x_new < lo_a) | (x_new > hi_a)) & ~fix_next
+                    try_absorb = (~accept) & out_new.any(-1)
+                    if bool(try_absorb.any()):
+                        fix_ab = fix_next[try_absorb] | out_new[try_absorb]
+                        xc_ab = torch.where(
+                            fix_next[try_absorb],
+                            xc_a[try_absorb],
+                            torch.where(out_new[try_absorb], x_new_c[try_absorb], torch.zeros_like(xc_a[try_absorb])),
+                        )
+                        free_ab = (~fix_ab).double()
+                        Hc_ab, gc_ab = Hc_a[try_absorb], gc_a[try_absorb]
+                        A_ab = Hc_ab * free_ab[:, :, None] * free_ab[:, None, :] + torch.diag_embed(fix_ab.double())
+                        rhs_ab = torch.where(fix_ab, xc_ab, gc_ab - (Hc_ab @ xc_ab.unsqueeze(-1)).squeeze(-1))
+                        x_ab = _fast_spd(A_ab, rhs_ab)
+                        x_ab_c = torch.minimum(torch.maximum(x_ab, lo_a[try_absorb]), hi_a[try_absorb])
+                        obj_ab, _, _, _, _, _, kkt_ab = _qp_obj_grad(active[try_absorb], x_ab_c)
+                        ok_ab = kkt_ab | (obj_ab < obj_a[try_absorb] - 1e-13 * (obj_a[try_absorb].abs() + 1.0))
+                        if bool(ok_ab.any()):
+                            ta_idx = try_absorb.nonzero().flatten()[ok_ab]
+                            x_new = x_new.clone()
+                            x_new_c = x_new_c.clone()
+                            fix_next = fix_next.clone()
+                            accept = accept.clone()
+                            x_new[ta_idx] = x_ab[ok_ab]
+                            x_new_c[ta_idx] = x_ab_c[ok_ab]
+                            fix_next[ta_idx] = fix_ab[ok_ab]
+                            accept[ta_idx] = True
+
+                if bool((~accept).any()):
                     need_ls = ~accept
                     idx_ls = active[need_ls]
                     x_ls, fix_ls = _qp_linesearch(
@@ -1450,20 +1588,52 @@ class DMCSolver:
                 xn[active] = x_new
                 xc_cur[active] = x_new_c
                 damped_prev[active] = ~accept
+                iters_used_n[active] = it + 1
 
             if active.numel() > 0:
                 _, _, _, _, _, kkt_res_a, kkt_ok_a = _qp_obj_grad(active, xc_cur[active])
                 kkt_res_n[active] = kkt_res_a
                 if bool(kkt_ok_a.any()):
                     done[active[kkt_ok_a]] = True
+            if not primary_snap_taken:
+                primary_done = done.clone()
 
             conv_all[idx_n] = done
+            pconv_all[idx_n] = primary_done
+            ret_all[idx_n] = retried_n
+            iters_all[idx_n] = iters_used_n
             res_all[idx_n] = kkt_res_n
             X = X.index_copy(0, idx_n, xc_cur)
         self.last_qp_converged = conv_all
+        self.last_qp_primary_converged = pconv_all
+        self.last_qp_retried = ret_all
+        self.last_qp_iters = iters_all
         self.last_qp_kkt_residual = res_all
 
         X = torch.minimum(torch.maximum(X, lo), hi)
+        assert self.last_steady_converged is not None
+        overall_conv = self.last_steady_converged & self.last_qp_converged
+        unconv = ~overall_conv
+        action_source = torch.zeros(B, dtype=torch.long, device=self.device)
+
+        if bool(unconv.any()):
+            if self.on_unconverged == "raise":
+                bad_rows = unconv.nonzero().flatten().tolist()
+                s_res = self.last_steady_kkt_residual[unconv].max().item() if self.last_steady_kkt_residual is not None else 0.0
+                q_res = self.last_qp_kkt_residual[unconv].max().item() if self.last_qp_kkt_residual is not None else 0.0
+                raise RuntimeError(
+                    f"DMCSolver failed to reach KKT optimality on {len(bad_rows)}/{B} rows {bad_rows[:8]} "
+                    f"(steady budget={self.steady_iters}+{self.steady_retry_iters}, max_kkt={s_res:.3e}; "
+                    f"qp budget={self.qp_iters}+{self.qp_retry_iters}, max_kkt={q_res:.3e})"
+                )
+            elif self.on_unconverged == "hold":
+                X = torch.where(unconv[:, None], torch.zeros_like(X), X)
+                action_source = torch.where(unconv, torch.full_like(action_source, 2), action_source)
+            else:
+                action_source = torch.where(unconv, torch.ones_like(action_source), action_source)
+
+        self.last_action_source = action_source
+
         if full_plan:
             X_m = X.view(B, self.M, self.nmv)
             # Enforce exact inter-knot slew reachability |X_m - X_{m-1}| <= (MT[m] - MT[m-1]) * slew_v
@@ -1477,7 +1647,167 @@ class DMCSolver:
                     out_knots.append(xm_c)
                     x_prev = xm_c
                 X_m = torch.stack(out_knots, dim=1)
+            feas_m = (
+                torch.isfinite(X_m).all(dim=(-2, -1))
+                & ((X_m >= lo_m - 1e-7) & (X_m <= hi_m + 1e-7)).all(dim=(-2, -1))
+            )
+            self.last_feasible = feas_m
             return X_m.to(self.dtype)
         # First move in [-slew_v, slew_v], normalized to [-1, 1] action units
-        move0 = X[:, : self.nmv] / slew_v
-        return (move0.clamp(-1.0, 1.0) * m64).to(self.dtype)
+        x0 = X[:, : self.nmv]
+        move0 = (x0 / slew_v).clamp(-1.0, 1.0) * m64
+        x0_applied = move0 * slew_v
+        self.last_feasible = (
+            torch.isfinite(move0).all(-1)
+            & ((x0_applied >= lo_m[:, 0] - 1e-7) & (x0_applied <= hi_m[:, 0] + 1e-7)).all(-1)
+        )
+        return move0.to(self.dtype)
+
+    def last_step_audit(self) -> dict[str, Any]:
+        """Return a JSON-safe per-layer convergence, retry, and feasibility summary for the last `solve()`."""
+        if self.last_qp_converged is None or self.last_steady_converged is None:
+            return {
+                "called": False,
+                "policy": self.on_unconverged,
+                "steady_budget": [self.steady_iters, self.steady_retry_iters],
+                "qp_budget": [self.qp_iters, self.qp_retry_iters],
+            }
+        s_conv = self.last_steady_converged
+        q_conv = self.last_qp_converged
+        src = self.last_action_source
+        feas = self.last_feasible
+        return {
+            "called": True,
+            "n_units": int(self.B),
+            "policy": self.on_unconverged,
+            "steady_budget": [self.steady_iters, self.steady_retry_iters],
+            "qp_budget": [self.qp_iters, self.qp_retry_iters],
+            "steady_unconverged": int((~s_conv).sum().item()),
+            "steady_primary_unconverged": int((~self.last_steady_primary_converged).sum().item())
+            if self.last_steady_primary_converged is not None
+            else 0,
+            "steady_retried": int(self.last_steady_retried.sum().item()) if self.last_steady_retried is not None else 0,
+            "max_steady_iters": int(self.last_steady_iters.max().item()) if self.last_steady_iters is not None else 0,
+            "max_steady_kkt_residual": float(self.last_steady_kkt_residual.max().item())
+            if self.last_steady_kkt_residual is not None
+            else 0.0,
+            "qp_unconverged": int((~q_conv).sum().item()),
+            "qp_primary_unconverged": int((~self.last_qp_primary_converged).sum().item())
+            if self.last_qp_primary_converged is not None
+            else 0,
+            "qp_retried": int(self.last_qp_retried.sum().item()) if self.last_qp_retried is not None else 0,
+            "max_qp_iters": int(self.last_qp_iters.max().item()) if self.last_qp_iters is not None else 0,
+            "max_qp_kkt_residual": float(self.last_qp_kkt_residual.max().item())
+            if self.last_qp_kkt_residual is not None
+            else 0.0,
+            "any_unconverged": int((~(s_conv & q_conv)).sum().item()),
+            "exact_actions": int((src == 0).sum().item()) if src is not None else int(self.B),
+            "approx_actions": int((src == 1).sum().item()) if src is not None else 0,
+            "fallback_actions": int((src == 2).sum().item()) if src is not None else 0,
+            "infeasible_actions": int((~feas).sum().item()) if feas is not None else 0,
+            "exact_converged": bool((s_conv & q_conv).all().item()),
+        }
+
+
+class SolverAuditTracker:
+    """Cumulative per-episode solver audit accumulator for `DMCSolver`-backed controllers."""
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self.unit_steps: int = 0
+        self.steady_primary_unconverged: int = 0
+        self.steady_retried: int = 0
+        self.steady_unconverged: int = 0
+        self.qp_primary_unconverged: int = 0
+        self.qp_retried: int = 0
+        self.qp_unconverged: int = 0
+        self.any_unconverged: int = 0
+        self.exact_actions: int = 0
+        self.approx_actions: int = 0
+        self.fallback_actions: int = 0
+        self.infeasible_actions: int = 0
+        self.max_steady_iters_used: int = 0
+        self.max_qp_iters_used: int = 0
+        self.max_steady_kkt_residual: float = 0.0
+        self.max_qp_kkt_residual: float = 0.0
+        self.policy: str = "approx"
+        self.steady_budget: list[int] = [6, 18]
+        self.qp_budget: list[int] = [8, 16]
+        self._per_unit_unconv: Optional[list[int]] = None
+
+    def record(self, solver: DMCSolver) -> None:
+        if solver.last_qp_converged is None or solver.last_steady_converged is None:
+            return
+        B = int(solver.B)
+        s_conv = solver.last_steady_converged
+        q_conv = solver.last_qp_converged
+        both_bad = ~(s_conv & q_conv)
+        self.unit_steps += B
+        self.steady_unconverged += int((~s_conv).sum().item())
+        self.qp_unconverged += int((~q_conv).sum().item())
+        self.any_unconverged += int(both_bad.sum().item())
+        if solver.last_steady_primary_converged is not None:
+            self.steady_primary_unconverged += int((~solver.last_steady_primary_converged).sum().item())
+        if solver.last_steady_retried is not None:
+            self.steady_retried += int(solver.last_steady_retried.sum().item())
+        if solver.last_qp_primary_converged is not None:
+            self.qp_primary_unconverged += int((~solver.last_qp_primary_converged).sum().item())
+        if solver.last_qp_retried is not None:
+            self.qp_retried += int(solver.last_qp_retried.sum().item())
+        if solver.last_steady_iters is not None and solver.last_steady_iters.numel() > 0:
+            self.max_steady_iters_used = max(self.max_steady_iters_used, int(solver.last_steady_iters.max().item()))
+        if solver.last_qp_iters is not None and solver.last_qp_iters.numel() > 0:
+            self.max_qp_iters_used = max(self.max_qp_iters_used, int(solver.last_qp_iters.max().item()))
+        if solver.last_steady_kkt_residual is not None and solver.last_steady_kkt_residual.numel() > 0:
+            v = float(solver.last_steady_kkt_residual.max().item())
+            if math.isfinite(v):
+                self.max_steady_kkt_residual = max(self.max_steady_kkt_residual, v)
+        if solver.last_qp_kkt_residual is not None and solver.last_qp_kkt_residual.numel() > 0:
+            v = float(solver.last_qp_kkt_residual.max().item())
+            if math.isfinite(v):
+                self.max_qp_kkt_residual = max(self.max_qp_kkt_residual, v)
+        if solver.last_action_source is not None:
+            src = solver.last_action_source
+            self.exact_actions += int((src == 0).sum().item())
+            self.approx_actions += int((src == 1).sum().item())
+            self.fallback_actions += int((src == 2).sum().item())
+        else:
+            self.exact_actions += B
+        if solver.last_feasible is not None:
+            self.infeasible_actions += int((~solver.last_feasible).sum().item())
+        self.policy = str(solver.on_unconverged)
+        self.steady_budget = [int(solver.steady_iters), int(solver.steady_retry_iters)]
+        self.qp_budget = [int(solver.qp_iters), int(solver.qp_retry_iters)]
+        if self._per_unit_unconv is None or len(self._per_unit_unconv) != B:
+            self._per_unit_unconv = [0] * B
+        if bool(both_bad.any()):
+            for idx in both_bad.nonzero().flatten().tolist():
+                self._per_unit_unconv[idx] += 1
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "solver_version": "dmc-kkt-v2",
+            "policy": self.policy,
+            "steady_budget": list(self.steady_budget),
+            "qp_budget": list(self.qp_budget),
+            "unit_steps": int(self.unit_steps),
+            "steady_primary_unconverged": int(self.steady_primary_unconverged),
+            "steady_retried": int(self.steady_retried),
+            "steady_unconverged": int(self.steady_unconverged),
+            "qp_primary_unconverged": int(self.qp_primary_unconverged),
+            "qp_retried": int(self.qp_retried),
+            "qp_unconverged": int(self.qp_unconverged),
+            "any_unconverged": int(self.any_unconverged),
+            "exact_actions": int(self.exact_actions),
+            "approx_actions": int(self.approx_actions),
+            "fallback_actions": int(self.fallback_actions),
+            "infeasible_actions": int(self.infeasible_actions),
+            "max_steady_iters_used": int(self.max_steady_iters_used),
+            "max_qp_iters_used": int(self.max_qp_iters_used),
+            "max_steady_kkt_residual": float(self.max_steady_kkt_residual),
+            "max_qp_kkt_residual": float(self.max_qp_kkt_residual),
+            "exact_converged": bool(self.any_unconverged == 0),
+            "per_unit_unconverged": list(self._per_unit_unconv) if self._per_unit_unconv is not None else [],
+        }
