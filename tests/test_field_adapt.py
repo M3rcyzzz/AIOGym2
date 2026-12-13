@@ -10,7 +10,10 @@ import torch
 import hflash
 from aio.field_adapt import (
     ExportedDeployController,
+    FIELD_EPISODES_ARCHIVE_SCHEMA,
+    FIELD_EPISODE_ARCHIVE_SCHEMA,
     FieldAdaptReport,
+    FieldEpisode,
     FieldLoRALinear,
     FieldTelemetryRecorder,
     IdempotencyConflictError,
@@ -19,9 +22,13 @@ from aio.field_adapt import (
     extract_field_lora_state,
     field_lora_parameters,
     flywheel_finetune,
+    load_field_episode,
+    load_field_episodes,
     load_field_lora_state,
     merge_field_lora,
     public_step_cost,
+    save_field_episode,
+    save_field_episodes,
 )
 from aio.m2_env import (
     UNIVERSAL_M2_MIXTURE,
@@ -2573,5 +2580,396 @@ def test_field_adapt_load_resumable_state_freezes_input_buffer_against_concurren
         )
         assert b_v1.current_version == 1 and len(b_v1._safe_trained_keys) == 80
         assert float((_replay24(b_v1.export_deploy_bundle(merge=True, amp=False).controller) - v1_acts).abs().max().item()) == 0.0
+    finally:
+        torch.set_num_threads(prev_threads)
+
+
+def test_field_adapt_cross_call_provenance_table_and_stream_identity(tmp_path):
+    """Issue #217: separate acquisition stream ID from per-export batch ID and verify cross-call provenance
+    across default re-ingestion, fixed unit_ids only, stable caller source_id, genuinely distinct streams
+    with identical readings, same-session slices, and resumable restart."""
+    import hashlib
+
+    prev_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        dev = torch.device("cpu")
+        b = hflash.build(64, seed=2030182, dims=(1, 1), family="async_lab_fouling", device="cpu").select_units([11])
+
+        def _ingest(n_steps: int, *, source_id=None, unit_ids=None, time_offset: int = 0):
+            rec = FieldTelemetryRecorder(
+                units="normalized",
+                source_id=source_id,
+                unit_ids=unit_ids,
+                time_offset=time_offset,
+            )
+            st = hflash.reset(b)
+            obs_seq = []
+            for k in range(n_steps):
+                obs = hflash.observe(b, st, k, units="normalized")
+                if k < 68:
+                    obs_seq.append({kk: vv.detach().clone() if torch.is_tensor(vv) else vv for kk, vv in obs.items()})
+                a = torch.full((1, 1), 0.12 if (k % 26 < 13) else -0.12, dtype=torch.float32)
+                rec.record(obs, a)
+                st, _ = hflash.step(b, st, a.to(dtype=b.dtype), k, calm=True)
+            return rec, rec.build_episode(), obs_seq
+
+        def _replay68(ctl_in, obs_68) -> torch.Tensor:
+            ctl_in.reset(PublicSpec(ncv=1, nmv=1, dt=1.0, units="normalized"))
+            return torch.stack([ctl_in.act(o).detach().cpu() for o in obs_68], dim=0)
+
+        def _sd_digest(sd: dict[str, torch.Tensor]) -> str:
+            h = hashlib.sha256()
+            for k in sorted(sd.keys()):
+                h.update(k.encode("utf-8"))
+                h.update(sd[k].detach().cpu().contiguous().view(torch.uint8).numpy().tobytes())
+            return h.hexdigest()
+
+        def _make_net() -> AIOM2Net:
+            torch.manual_seed(929)
+            return AIOM2Net(
+                d=32, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2, window=64, lags=(1, 2, 4, 8, 12), max_lag=12
+            ).to(dev)
+
+        def _make_learner() -> OnlineFieldLearner:
+            return OnlineFieldLearner(_make_net(), rank=4, device=dev, amp=False)
+
+        # Verify reset() provenance transitions: default/reset(source_id=None) -> ephemeral, explicit -> caller
+        rec_chk = FieldTelemetryRecorder(units="normalized", source_id="shift-init")
+        assert rec_chk.source_id == "shift-init" and rec_chk.source_id_origin == "caller"
+        rec_chk.reset()
+        assert rec_chk.source_id != "shift-init" and rec_chk.source_id_origin == "ephemeral"
+        ephem_id_1 = rec_chk.source_id
+        rec_chk.reset()
+        assert rec_chk.source_id != ephem_id_1 and rec_chk.source_id_origin == "ephemeral"
+        rec_chk.reset(source_id="shift-rebound")
+        assert rec_chk.source_id == "shift-rebound" and rec_chk.source_id_origin == "caller"
+
+        # 1. Exact Issue #217 table (2/1 steps) + default budget (12/8 steps) for unit_ids-only vs stable source_id
+        _, ep1_def, obs68 = _ingest(107)
+        _, ep2_def, _ = _ingest(68)
+        assert ep1_def.source_id_origin == "ephemeral" and ep2_def.source_id_origin == "ephemeral"
+        assert ep1_def.source_id != ep2_def.source_id
+        assert ep1_def.export_batch_id != ep2_def.export_batch_id
+
+        _, ep1_uid, _ = _ingest(107, unit_ids=["line11"])
+        _, ep2_uid, _ = _ingest(68, unit_ids=["line11"])
+        assert ep1_uid.source_id_origin == "ephemeral" and ep2_uid.source_id_origin == "ephemeral"
+
+        _, ep1_src, _ = _ingest(107, source_id="shift-A", unit_ids=["line11"])
+        _, ep2_src_same, _ = _ingest(68, source_id="shift-A", unit_ids=["line11"])
+        _, ep2_src_diff, _ = _ingest(68, source_id="shift-B", unit_ids=["line11"])
+        assert ep1_src.source_id_origin == "caller" and ep2_src_same.source_id_origin == "caller"
+        assert ep1_src.source_id == ep2_src_same.source_id == "shift-A"
+        assert ep1_src.export_batch_id != ep2_src_same.export_batch_id
+
+        # Row A: default recorder x2 -> Call 2 blocked as cross_call_provenance_unverified (candidate still trained, 0 policy diff)
+        lrn_def = _make_learner()
+        torch.manual_seed(855)
+        r1_def = lrn_def.adapt_from_episodes([ep1_def], ttt_steps=2, policy_steps=1, require_provenance_for_multi_episode=True)
+        assert r1_def.promoted is True and r1_def.cross_call_provenance_verified is True
+        assert r1_def.source_id_origins == ["ephemeral"]
+        v1_def_acts = _replay68(lrn_def.export_deploy_bundle(merge=True, amp=False).controller, obs68)
+        v1_def_lora = _sd_digest(extract_field_lora_state(lrn_def.net))
+
+        torch.manual_seed(856)
+        r2_def = lrn_def.adapt_from_episodes([ep2_def], ttt_steps=2, policy_steps=1, require_provenance_for_multi_episode=True)
+        assert r2_def.promoted is False and r2_def.holdout_verified is False
+        assert r2_def.cross_call_provenance_verified is False
+        assert r2_def.reason == "unverifiable:cross_call_provenance_unverified"
+        assert r2_def.source_id_origins == ["ephemeral"]
+        assert _sd_digest(lrn_def.last_candidate_lora) != v1_def_lora  # candidate still trained!
+        assert _sd_digest(extract_field_lora_state(lrn_def.net)) == v1_def_lora
+        assert float((_replay68(lrn_def.export_deploy_bundle(merge=True, amp=False).controller, obs68) - v1_def_acts).abs().max().item()) == 0.0
+
+        # Row B & Row C at BOTH (2, 1) and default (12, 8) steps:
+        #   - unit_ids=["line11"] alone (ephemeral) -> blocked with cross_call_provenance_unverified, 0.0 diff
+        #   - explicit source_id="shift-A" -> caught by #193 with 16 ancestor samples, 0 pairs, 0.0 diff
+        for ttt_s, pol_s in ((2, 1), (12, 8)):
+            lrn_uid = _make_learner()
+            torch.manual_seed(855)
+            ru1 = lrn_uid.adapt_from_episodes([ep1_uid], ttt_steps=ttt_s, policy_steps=pol_s, require_provenance_for_multi_episode=True)
+            assert ru1.promoted is True
+            acts_u1 = _replay68(lrn_uid.export_deploy_bundle(merge=True, amp=False).controller, obs68)
+            torch.manual_seed(856)
+            ru2 = lrn_uid.adapt_from_episodes([ep2_uid], ttt_steps=ttt_s, policy_steps=pol_s, require_provenance_for_multi_episode=True)
+            assert ru2.promoted is False and ru2.holdout_verified is False and ru2.cross_call_provenance_verified is False
+            assert ru2.reason == "unverifiable:cross_call_provenance_unverified"
+            assert float((_replay68(lrn_uid.export_deploy_bundle(merge=True, amp=False).controller, obs68) - acts_u1).abs().max().item()) == 0.0
+
+            lrn_src = _make_learner()
+            torch.manual_seed(855)
+            rs1 = lrn_src.adapt_from_episodes([ep1_src], ttt_steps=ttt_s, policy_steps=pol_s, require_provenance_for_multi_episode=True)
+            assert rs1.promoted is True and rs1.source_id_origins == ["caller"]
+            acts_s1 = _replay68(lrn_src.export_deploy_bundle(merge=True, amp=False).controller, obs68)
+            torch.manual_seed(856)
+            rs2 = lrn_src.adapt_from_episodes([ep2_src_same], ttt_steps=ttt_s, policy_steps=pol_s, require_provenance_for_multi_episode=True)
+            assert rs2.promoted is False and rs2.holdout_verified is False and rs2.cross_call_provenance_verified is True
+            assert rs2.val_ancestor_trained_samples == 16 and rs2.val_response_pairs == 0 and rs2.val_unique_samples == 0
+            assert rs2.reason == "unverifiable:holdout_seen_in_prior_training"
+            assert float((_replay68(lrn_src.export_deploy_bundle(merge=True, amp=False).controller, obs68) - acts_s1).abs().max().item()) == 0.0
+
+        # Row D: genuinely distinct streams ("shift-A" -> "shift-B") even with IDENTICAL numeric readings -> ALLOWED!
+        # (Explicitly proves zero content-based stream/unit guessing.)
+        lrn_dist = _make_learner()
+        torch.manual_seed(855)
+        rd1 = lrn_dist.adapt_from_episodes([ep1_src], ttt_steps=2, policy_steps=1, require_provenance_for_multi_episode=True)
+        assert rd1.promoted is True
+        acts_d1 = _replay68(lrn_dist.export_deploy_bundle(merge=True, amp=False).controller, obs68)
+        torch.manual_seed(856)
+        rd2 = lrn_dist.adapt_from_episodes([ep2_src_diff], ttt_steps=2, policy_steps=1, require_provenance_for_multi_episode=True)
+        assert rd2.cross_call_provenance_verified is True
+        assert rd2.val_ancestor_trained_samples == 0 and rd2.val_response_pairs == 30 and rd2.val_unique_samples == 16
+        assert rd2.holdout_verified is True and rd2.promoted is True and rd2.reason == "passed_shadow_gate"
+        acts_d2 = _replay68(lrn_dist.export_deploy_bundle(merge=True, amp=False).controller, obs68)
+        assert float((acts_d2 - acts_d1).abs().max().item()) > 1e-4
+
+        # Row E: same session split into two slices from one recorder (and archive round-trip!)
+        _, ep_sess_148, _ = _ingest(148, source_id="sess-live", unit_ids=["line11"])
+        sl_a = ep_sess_148.slice_time(0, 107)
+        sl_overlap = ep_sess_148.slice_time(0, 68)
+        sl_forward = ep_sess_148.slice_time(80, 148)
+        assert sl_a.source_id == sl_overlap.source_id == sl_forward.source_id == "sess-live"
+        assert len({sl_a.export_batch_id, sl_overlap.export_batch_id, sl_forward.export_batch_id}) == 3
+        assert int(sl_forward.time_index[0].item()) == 80 and int(sl_forward.time_index[-1].item()) == 147
+
+        p_a = tmp_path / "sl_a.npz"
+        p_ov = tmp_path / "sl_ov.npz"
+        p_fw = tmp_path / "sl_fw.npz"
+        save_field_episode(p_a, sl_a)
+        save_field_episode(p_ov, sl_overlap)
+        save_field_episode(p_fw, sl_forward)
+        ld_a = load_field_episode(p_a)
+        ld_ov = load_field_episode(p_ov)
+        ld_fw = load_field_episode(p_fw)
+        assert ld_a.source_id_origin == ld_ov.source_id_origin == ld_fw.source_id_origin == "archive"
+
+        lrn_sess = _make_learner()
+        torch.manual_seed(855)
+        r_sa = lrn_sess.adapt_from_episodes([ld_a], ttt_steps=2, policy_steps=1)
+        assert r_sa.promoted is True and r_sa.source_id_origins == ["archive"]
+        # Save/restore via resumable bytes preserves trained_source_origins across restart!
+        res_bytes = lrn_sess.export_resumable_bytes()
+        lrn_re = OnlineFieldLearner.from_resumable_bytes(_make_net(), res_bytes, rank=4, device=dev, amp=False)
+
+        # Restored learner rejects fresh ephemeral recorder, catches 16 ancestor samples on overlapping archive slice,
+        # and promotes cleanly on non-overlapping forward archive slice [80, 148)!
+        torch.manual_seed(856)
+        r_re_ephem = lrn_re.adapt_from_episodes([ep2_def], ttt_steps=2, policy_steps=1)
+        assert r_re_ephem.promoted is False and r_re_ephem.cross_call_provenance_verified is False
+        assert r_re_ephem.reason == "unverifiable:cross_call_provenance_unverified"
+
+        torch.manual_seed(856)
+        r_re_ov = lrn_re.adapt_from_episodes([ld_ov], ttt_steps=2, policy_steps=1)
+        assert r_re_ov.promoted is False and r_re_ov.cross_call_provenance_verified is True
+        assert r_re_ov.val_ancestor_trained_samples == 16 and r_re_ov.reason == "unverifiable:holdout_seen_in_prior_training"
+
+        torch.manual_seed(856)
+        r_re_fw = lrn_re.adapt_from_episodes([ld_fw], ttt_steps=2, policy_steps=1)
+        assert r_re_fw.cross_call_provenance_verified is True and r_re_fw.val_ancestor_trained_samples == 0
+        assert r_re_fw.holdout_verified is True and r_re_fw.promoted is True
+
+        # Row F: within-call multi-episode with two distinct ephemeral UUIDs flags unverified cross-episode independence
+        lrn_me = _make_learner()
+        torch.manual_seed(855)
+        r_me = lrn_me.adapt_from_episodes([ep1_def, ep2_def], ttt_steps=2, policy_steps=1, require_provenance_for_multi_episode=True)
+        assert r_me.promoted is False and r_me.cross_episode_independence_verified is False
+        assert r_me.reason == "unverifiable:cross_episode_independence_unverified"
+    finally:
+        torch.set_num_threads(prev_threads)
+
+
+def test_field_episode_versioned_npz_archive_io_integrity_and_action_sources(tmp_path):
+    """Issue #217: versioned, checksummed, pickle-free `.npz` archive I/O must preserve all 24+ fields,
+    fractional measurement age (0.3 steps for 600ms / 2s), original step indices >= 512 across multi-segment
+    slices, distinct export batch IDs, explicit action_source gating (executed_only requires opt-in),
+    non-launderable provenance trust tiers, and reject raw/legacy/tampered/missing-time archives."""
+    import dataclasses
+    import json
+    import numpy as np
+
+    prev_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        dev = torch.device("cpu")
+        b = hflash.build(64, seed=2030182, dims=(1, 1), family="async_lab_fouling", device="cpu").select_units([11])
+
+        # 1. Physical-units multi-segment recording with fractional age (600 ms at dt=2.0 s -> 0.3 steps),
+        #    original step indices >= 512, gap-induced segment breaks, and explicit proposed vs executed actions.
+        rec_prop = FieldTelemetryRecorder(
+            units="physical",
+            source_id="plant-unit11-campaign-7",
+            unit_ids=["line11"],
+            action_source="proposed_and_executed",
+        )
+        st = hflash.reset(b)
+        step_numbers = list(range(500, 535)) + list(range(545, 585))  # 75 steps with gap [535..544] and steps >= 512
+        for idx, orig_k in enumerate(step_numbers):
+            obs = dict(hflash.observe(b, st, idx, units="physical"))
+            obs["dt"] = torch.tensor([2.0], dtype=torch.float32)
+            obs["cv_age"] = torch.full_like(obs["cv_age"], 0.6)  # 600 ms / 2.0 s = 0.3 steps
+            a_prop = torch.full((1, 1), 0.14 if (idx % 20 < 10) else -0.14, dtype=torch.float32)
+            a_exec = a_prop * 0.85
+            rec_prop.record(obs, a_exec, proposed_act=a_prop, step_index=orig_k)
+            st, _ = hflash.step(b, st, a_exec.to(dtype=b.dtype), idx, calm=True)
+
+        ep_full = rec_prop.build_episode()
+        assert ep_full.units == "physical"
+        assert ep_full.source_id == "plant-unit11-campaign-7"
+        assert ep_full.source_id_origin == "caller"
+        assert ep_full.action_source == "proposed_and_executed"
+        assert ep_full.a_prop_can is not None and not torch.equal(ep_full.a_prop_can, ep_full.a_can)
+        assert ep_full.cv_age_steps is not None
+        assert torch.allclose(ep_full.cv_age_steps, torch.full_like(ep_full.cv_age_steps, 0.3), atol=1e-6)
+        assert ep_full.time_index is not None and ep_full.time_index.tolist() == step_numbers
+        # Gap between 534 and 545 automatically incremented seg_id!
+        assert ep_full.seg_id is not None
+        assert int(ep_full.seg_id[0, 34, 0].item()) < int(ep_full.seg_id[0, 35, 0].item())
+
+        # Single-episode save/load round-trip preserves EVERY tensor & metadata field bit-for-bit
+        p_single = tmp_path / "ep_single.npz"
+        meta_s = ep_full.save(p_single)
+        assert meta_s["schema"] == FIELD_EPISODE_ARCHIVE_SCHEMA
+        assert len(meta_s["payload_sha256"]) == 64
+        ep_ld = FieldEpisode.load(p_single)
+        assert ep_ld.source_id == ep_full.source_id
+        assert ep_ld.source_id_origin == "archive"
+        assert ep_ld.export_batch_id == meta_s["export_batch_id"] != ep_full.source_id
+        assert ep_ld.unit_ids == ("line11",)
+        assert ep_ld.units == "physical"
+        assert ep_ld.action_source == "proposed_and_executed"
+        assert ep_ld.time_index is not None and ep_ld.time_index.tolist() == step_numbers
+        assert ep_ld.cv_age_steps is not None and torch.allclose(ep_ld.cv_age_steps, torch.full_like(ep_ld.cv_age_steps, 0.3), atol=1e-6)
+        for f in dataclasses.fields(ep_full):
+            v0, v1 = getattr(ep_full, f.name), getattr(ep_ld, f.name)
+            if torch.is_tensor(v0):
+                assert torch.is_tensor(v1) and torch.equal(v0, v1), f"Tensor field {f.name} drifted across NPZ round-trip"
+
+        # 2. Multi-slice archive preserves source_id, unit_ids, and original step numbers >= 512 with independent export batch IDs
+        segs = [ep_full.slice_time(0, 25), ep_full.slice_time(25, 50), ep_full.slice_time(50, 75)]
+        p_multi = tmp_path / "ep_multi.npz"
+        meta_m = save_field_episodes(p_multi, segs)
+        assert meta_m["schema"] == FIELD_EPISODES_ARCHIVE_SCHEMA
+        ld_segs = load_field_episodes(p_multi)
+        assert len(ld_segs) == 3
+        assert len({s.export_batch_id for s in ld_segs}) == 3
+        for orig_s, ld_s in zip(segs, ld_segs):
+            assert ld_s.source_id == "plant-unit11-campaign-7"
+            assert ld_s.source_id_origin == "archive"
+            assert ld_s.unit_ids == ("line11",)
+            assert ld_s.time_index is not None and orig_s.time_index is not None
+            assert torch.equal(ld_s.time_index, orig_s.time_index)
+        assert int(ld_segs[2].time_index[0].item()) >= 512
+
+        # 3. action_source='executed_only': forbids proposed_act, sets a_prop_can=None, requires explicit opt-in on load AND adapt
+        rec_exec = FieldTelemetryRecorder(
+            units="normalized",
+            source_id="hist-measured-only",
+            unit_ids=["line11"],
+            action_source="executed_only",
+        )
+        st2 = hflash.reset(b)
+        for k in range(68):
+            obs = hflash.observe(b, st2, k, units="normalized")
+            a = torch.full((1, 1), 0.12 if (k % 26 < 13) else -0.12, dtype=torch.float32)
+            if k == 0:
+                try:
+                    rec_exec.record(obs, a, proposed_act=a)
+                    raise AssertionError("Expected ValueError passing proposed_act to executed_only recorder")
+                except ValueError:
+                    pass
+            rec_exec.record(obs, a)
+            st2, _ = hflash.step(b, st2, a.to(dtype=b.dtype), k, calm=True)
+        ep_exec = rec_exec.build_episode()
+        assert ep_exec.action_source == "executed_only" and ep_exec.a_prop_can is None
+
+        p_exec = tmp_path / "ep_exec.npz"
+        save_field_episode(p_exec, ep_exec)
+        try:
+            load_field_episode(p_exec)
+            raise AssertionError("Expected ValueError loading executed_only archive without opt-in")
+        except ValueError as exc:
+            assert "executed_only" in str(exc)
+        ep_exec_ld = load_field_episode(p_exec, allow_executed_only=True)
+        assert ep_exec_ld.action_source == "executed_only" and ep_exec_ld.a_prop_can is None
+
+        torch.manual_seed(929)
+        net_e = AIOM2Net(d=32, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2, window=64, lags=(1, 2, 4, 8, 12), max_lag=12).to(dev)
+        lrn_e = OnlineFieldLearner(net_e, rank=4, device=dev, amp=False)
+        try:
+            lrn_e.adapt_from_episodes([ep_exec_ld], ttt_steps=1, policy_steps=1)
+            raise AssertionError("Expected ValueError adapting on executed_only without allow_executed_only=True")
+        except ValueError as exc:
+            assert "executed_only" in str(exc)
+        rep_exec_opt = lrn_e.adapt_from_episodes([ep_exec_ld], ttt_steps=1, policy_steps=1, allow_executed_only=True)
+        assert rep_exec_opt.n_steps == 68
+
+        # 4. Non-laundering of ephemeral provenance: saving an ephemeral episode without certification stays 'ephemeral';
+        #    certify_archive_source=True promotes original archive capture to 'archive'
+        rec_ephem = FieldTelemetryRecorder(units="normalized")
+        st3 = hflash.reset(b)
+        for k in range(10):
+            obs = hflash.observe(b, st3, k, units="normalized")
+            a = torch.zeros(1, 1, dtype=torch.float32)
+            rec_ephem.record(obs, a)
+            st3, _ = hflash.step(b, st3, a.to(dtype=b.dtype), k, calm=True)
+        ep_ephem = rec_ephem.build_episode()
+        assert ep_ephem.source_id_origin == "ephemeral"
+
+        p_ephem = tmp_path / "ep_ephem.npz"
+        save_field_episode(p_ephem, ep_ephem)
+        assert load_field_episode(p_ephem).source_id_origin == "ephemeral"
+
+        p_cert = tmp_path / "ep_cert.npz"
+        save_field_episode(p_cert, ep_ephem, certify_archive_source=True)
+        assert load_field_episode(p_cert).source_id_origin == "archive"
+
+        # 5. Legacy raw tensor NPZ (missing __meta_utf8__), tampered tensor/metadata, and missing time_index/age
+        p_raw = tmp_path / "legacy_raw.npz"
+        np.savez(p_raw, cv_obs=ep_full.cv_obs.numpy(), y_band=ep_full.y_band.numpy())
+        try:
+            load_field_episode(p_raw)
+            raise AssertionError("Expected ValueError on legacy raw tensor NPZ missing __meta_utf8__")
+        except ValueError as exc:
+            assert "__meta_utf8__" in str(exc)
+
+        # Tampered tensor byte fails payload_sha256 check
+        p_tamp = tmp_path / "tampered.npz"
+        with np.load(p_single, allow_pickle=False) as orig_npz:
+            tamp_arrays = {k: orig_npz[k].copy() for k in orig_npz.files}
+        tamp_arrays["t_y_band"][0, 0, 0] += 1.0
+        np.savez(p_tamp, **tamp_arrays)
+        try:
+            load_field_episode(p_tamp)
+            raise AssertionError("Expected ValueError on tampered NPZ tensor payload")
+        except ValueError as exc:
+            assert "payload_sha256" in str(exc)
+
+        # Tampered metadata fails payload_sha256 check
+        p_tamp_meta = tmp_path / "tampered_meta.npz"
+        with np.load(p_single, allow_pickle=False) as orig_npz:
+            tamp_m = {k: orig_npz[k].copy() for k in orig_npz.files}
+        m_obj = json.loads(tamp_m["__meta_utf8__"].tobytes().decode("utf-8"))
+        m_obj["episode"]["source_id"] = "forged-source"
+        tamp_m["__meta_utf8__"] = np.frombuffer(json.dumps(m_obj).encode("utf-8"), dtype=np.uint8).copy()
+        np.savez(p_tamp_meta, **tamp_m)
+        try:
+            load_field_episode(p_tamp_meta)
+            raise AssertionError("Expected ValueError on tampered NPZ metadata")
+        except ValueError as exc:
+            assert "payload_sha256" in str(exc)
+
+        # Missing time_index refused on save (never zero-filled!), missing cv_age_steps preserved as None (never zero-filled!)
+        ep_no_time = dataclasses.replace(ep_full, time_index=None)
+        try:
+            save_field_episode(tmp_path / "no_time.npz", ep_no_time)
+            raise AssertionError("Expected ValueError saving episode without time_index")
+        except ValueError as exc:
+            assert "time_index" in str(exc)
+
+        ep_no_age = dataclasses.replace(ep_full, cv_age_steps=None)
+        p_no_age = tmp_path / "no_age.npz"
+        save_field_episode(p_no_age, ep_no_age)
+        assert load_field_episode(p_no_age).cv_age_steps is None
     finally:
         torch.set_num_threads(prev_threads)

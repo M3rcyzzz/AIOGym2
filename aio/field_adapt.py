@@ -19,11 +19,14 @@ from __future__ import annotations
 import copy
 import hashlib
 import io
+import json
 import math
+import os
 import struct
 import threading
 import uuid
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 
 import numpy as np
@@ -336,6 +339,47 @@ class PublicWorldTTTHead(nn.Module):
 # ==============================================================================
 # 4. Public Field Telemetry Buffer + Safe Online Self-Adaptation Engine
 # ==============================================================================
+VALID_PROVENANCE_ORIGINS: tuple[str, ...] = ("caller", "archive", "ephemeral", "unspecified")
+VERIFIED_PROVENANCE_ORIGINS: frozenset[str] = frozenset(("caller", "archive"))
+VALID_ACTION_SOURCES: tuple[str, ...] = ("proposed_and_executed", "confirmed_command", "executed_only")
+FIELD_EPISODE_ARCHIVE_SCHEMA: str = "aio.field_episode.v1"
+FIELD_EPISODES_ARCHIVE_SCHEMA: str = "aio.field_episodes.v1"
+FIELD_EPISODE_ARCHIVE_VERSION: int = 1
+_FIELD_EPISODE_TENSOR_FIELDS: tuple[str, ...] = (
+    "cv_obs",
+    "mv_obs",
+    "pair",
+    "cm",
+    "mm",
+    "a_can",
+    "y_band",
+    "tgt_band",
+    "lo_rel_b",
+    "hi_rel_b",
+    "band_over_tol",
+    "is_trk",
+    "is_zon",
+    "known",
+    "prio",
+    "step_cost",
+    "coord_offset",
+    "seg_id",
+    "a_prop_can",
+    "cv_age_steps",
+    "time_index",
+)
+
+
+def _new_export_batch_id() -> str:
+    return f"exp:{uuid.uuid4().hex}"
+
+
+def _validate_non_empty_id(value: Any, *, field_name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field_name} must be a non-empty string, got {value!r}")
+    return value
+
+
 @dataclass
 class FieldEpisode:
     """Single closed-loop site trajectory recorded strictly from public `Obs` + `act_pub`."""
@@ -361,12 +405,35 @@ class FieldEpisode:
     seg_id: Optional[torch.Tensor] = None        # (B, T, ncv) int64 per-channel continuous-scale segment ID (2D (B, T) also supported)
     a_prop_can: Optional[torch.Tensor] = None    # (B, T, nmv) controller-proposed canonical action (if distinct)
     cv_age_steps: Optional[torch.Tensor] = None  # (B, T, ncv) measurement age in decision steps (t_obs - t_sample)
-    source_id: Optional[str] = None              # stable stream/run provenance identifier (#190)
+    source_id: Optional[str] = None              # stable acquisition stream provenance identifier (#190/#217)
     unit_ids: Optional[tuple[str, ...]] = None   # stable per-unit identifiers (len == B)
-    time_index: Optional[torch.Tensor] = None    # (T,) int64 source step indices along stream timeline
+    time_index: Optional[torch.Tensor] = None    # (T,) int64 original stream step indices along acquisition timeline
+    source_id_origin: str = "unspecified"        # 'caller' | 'archive' | 'ephemeral' | 'unspecified' (#217)
+    export_batch_id: Optional[str] = None        # unique per-export/slice batch ID distinct from `source_id` (#217)
+    action_source: str = "confirmed_command"     # 'proposed_and_executed' | 'confirmed_command' | 'executed_only' (#217)
+
+    def __post_init__(self) -> None:
+        u_mode = str(self.units).strip().lower()
+        if u_mode not in ("normalized", "physical"):
+            raise ValueError(f"Unsupported units={self.units!r}; expected 'normalized' or 'physical'")
+        self.units = u_mode
+        orig = str(self.source_id_origin).strip().lower()
+        if orig not in VALID_PROVENANCE_ORIGINS:
+            raise ValueError(
+                f"Unsupported source_id_origin={self.source_id_origin!r}; expected one of {VALID_PROVENANCE_ORIGINS}"
+            )
+        self.source_id_origin = orig
+        act_src = str(self.action_source).strip().lower()
+        if act_src not in VALID_ACTION_SOURCES:
+            raise ValueError(
+                f"Unsupported action_source={self.action_source!r}; expected one of {VALID_ACTION_SOURCES}"
+            )
+        self.action_source = act_src
+        if self.unit_ids is not None and not isinstance(self.unit_ids, tuple):
+            self.unit_ids = tuple(str(u) for u in self.unit_ids)
 
     def clone(self) -> "FieldEpisode":
-        """Create an isolated private copy with detached cloned tensors and copied provenance metadata (#199)."""
+        """Create an isolated private copy with detached cloned tensors and copied provenance metadata (#199/#217)."""
         return FieldEpisode(
             cv_obs=self.cv_obs.detach().clone(),
             mv_obs=self.mv_obs.detach().clone(),
@@ -392,10 +459,18 @@ class FieldEpisode:
             source_id=str(self.source_id) if self.source_id is not None else None,
             unit_ids=tuple(str(u) for u in self.unit_ids) if self.unit_ids is not None else None,
             time_index=self.time_index.detach().clone() if self.time_index is not None else None,
+            source_id_origin=str(self.source_id_origin),
+            export_batch_id=str(self.export_batch_id) if self.export_batch_id is not None else None,
+            action_source=str(self.action_source),
         )
 
-    def slice_time(self, t0: int, t1: int) -> "FieldEpisode":
-        """Physically slice `[t0, t1)` along the time axis while preserving source provenance & timeline indices."""
+    def slice_time(self, t0: int, t1: int, *, export_batch_id: Optional[str] = None) -> "FieldEpisode":
+        """Physically slice `[t0, t1)` along time, preserving acquisition `source_id`/`time_index` and minting a fresh `export_batch_id` (#217)."""
+        batch_id = (
+            _validate_non_empty_id(export_batch_id, field_name="export_batch_id")
+            if export_batch_id is not None
+            else _new_export_batch_id()
+        )
         return FieldEpisode(
             cv_obs=self.cv_obs[:, t0:t1].clone(),
             mv_obs=self.mv_obs[:, t0:t1].clone(),
@@ -421,11 +496,16 @@ class FieldEpisode:
             source_id=self.source_id,
             unit_ids=tuple(self.unit_ids) if self.unit_ids is not None else None,
             time_index=self.time_index[t0:t1].clone() if self.time_index is not None else None,
+            source_id_origin=self.source_id_origin,
+            export_batch_id=batch_id,
+            action_source=self.action_source,
         )
 
     def with_synchronous_zero_age(self) -> "FieldEpisode":
         """Explicitly attach verified zero-delay (`cv_age_steps = 0`) metadata to a legacy synchronous episode."""
-        return copy.copy(self) if self.cv_age_steps is not None else FieldEpisode(
+        if self.cv_age_steps is not None:
+            return self.clone()
+        return FieldEpisode(
             cv_obs=self.cv_obs.clone(),
             mv_obs=self.mv_obs.clone(),
             pair=self.pair.clone(),
@@ -450,7 +530,435 @@ class FieldEpisode:
             source_id=self.source_id,
             unit_ids=tuple(self.unit_ids) if self.unit_ids is not None else None,
             time_index=self.time_index.clone() if self.time_index is not None else None,
+            source_id_origin=self.source_id_origin,
+            export_batch_id=self.export_batch_id,
+            action_source=self.action_source,
         )
+
+    def save(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        export_batch_id: Optional[str] = None,
+        certify_archive_source: bool = False,
+    ) -> dict[str, Any]:
+        """Write this episode into a versioned, checksummed, pickle-free `.npz` archive (#217)."""
+        return save_field_episode(
+            path,
+            self,
+            export_batch_id=export_batch_id,
+            certify_archive_source=certify_archive_source,
+        )
+
+    @classmethod
+    def load(
+        cls,
+        path: str | os.PathLike[str],
+        *,
+        allow_executed_only: bool = False,
+    ) -> "FieldEpisode":
+        """Load and verify a single `FieldEpisode` from a versioned pickle-free `.npz` archive (#217)."""
+        return load_field_episode(path, allow_executed_only=allow_executed_only)
+
+
+def _archive_payload_sha256(meta_without_sha: Mapping[str, Any], arrays: Mapping[str, np.ndarray]) -> str:
+    """Compute canonical SHA-256 over versioned archive UTF-8 metadata and all numeric tensor payloads (#217)."""
+    h = hashlib.sha256()
+    h.update(b"aio.field_episode_archive.v1")
+    meta_bytes = json.dumps(meta_without_sha, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    h.update(struct.pack("<Q", len(meta_bytes)) + meta_bytes)
+    tensor_keys = sorted(k for k in arrays.keys() if k != "__meta_utf8__")
+    h.update(struct.pack("<Q", len(tensor_keys)))
+    for k in tensor_keys:
+        arr = np.ascontiguousarray(arrays[k])
+        kb = k.encode("utf-8")
+        dtb = str(arr.dtype).encode("utf-8")
+        h.update(struct.pack("<Q", len(kb)) + kb)
+        h.update(struct.pack("<Q", len(dtb)) + dtb)
+        h.update(struct.pack("<Q", arr.ndim))
+        for dim_sz in arr.shape:
+            h.update(struct.pack("<Q", int(dim_sz)))
+        raw = arr.tobytes(order="C")
+        h.update(struct.pack("<Q", len(raw)) + raw)
+    return h.hexdigest()
+
+
+def _serialize_episode_entry(
+    ep: FieldEpisode,
+    *,
+    ep_idx: int,
+    prefix: str,
+    export_batch_id: str,
+    certify_archive_source: bool,
+    arrays_out: dict[str, np.ndarray],
+) -> dict[str, Any]:
+    OnlineFieldLearner._validate_episode_shapes(ep, ep_idx=ep_idx)
+    src_id = _validate_non_empty_id(ep.source_id, field_name=f"episodes[{ep_idx}].source_id")
+    if ep.time_index is None:
+        raise ValueError(
+            f"Episode {ep_idx}: time_index is required for archiving (refusing to fabricate zero-based timestamps)"
+        )
+    ti_cpu = ep.time_index.detach().cpu().contiguous()
+    if ti_cpu.ndim != 1 or ti_cpu.dtype not in (torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8):
+        raise ValueError(f"Episode {ep_idx}: time_index must be a 1D integer tensor, got dtype={ti_cpu.dtype}, shape={tuple(ti_cpu.shape)}")
+    ti_i64 = ti_cpu.to(torch.int64)
+    if int(ti_i64.shape[0]) != int(ep.cv_obs.shape[1]):
+        raise ValueError(f"Episode {ep_idx}: time_index length mismatch {int(ti_i64.shape[0])} != {int(ep.cv_obs.shape[1])}")
+    if int(ti_i64.shape[0]) >= 2 and not bool((ti_i64[1:] > ti_i64[:-1]).all().item()):
+        raise ValueError(f"Episode {ep_idx}: time_index must be strictly increasing along the acquisition timeline")
+
+    B_ep, T_ep = int(ep.cv_obs.shape[0]), int(ep.cv_obs.shape[1])
+    u_ids_out: Optional[list[str]] = None
+    if ep.unit_ids is not None:
+        if len(ep.unit_ids) != B_ep:
+            raise ValueError(f"Episode {ep_idx}: unit_ids length {len(ep.unit_ids)} != batch size {B_ep}")
+        u_ids_out = [_validate_non_empty_id(u, field_name=f"episodes[{ep_idx}].unit_ids") for u in ep.unit_ids]
+
+    if ep.action_source == "executed_only" and ep.a_prop_can is not None:
+        raise ValueError(f"Episode {ep_idx}: action_source='executed_only' cannot store a_prop_can")
+
+    tensors_meta: dict[str, Optional[dict[str, Any]]] = {}
+    for fname in _FIELD_EPISODE_TENSOR_FIELDS:
+        ten = ti_i64 if fname == "time_index" else getattr(ep, fname)
+        if ten is None:
+            tensors_meta[fname] = None
+            continue
+        arr = np.ascontiguousarray(ten.detach().cpu().numpy())
+        if arr.dtype == object:
+            raise ValueError(f"Episode {ep_idx}: tensor {fname!r} has object dtype (pickle-free archive required)")
+        akey = f"{prefix}{fname}"
+        arrays_out[akey] = arr
+        tensors_meta[fname] = {
+            "key": akey,
+            "dtype": str(arr.dtype),
+            "shape": [int(d) for d in arr.shape],
+        }
+
+    certified = bool(certify_archive_source) or (ep.source_id_origin in VERIFIED_PROVENANCE_ORIGINS)
+    return {
+        "units": str(ep.units),
+        "source_id": src_id,
+        "archive_source_origin": str(ep.source_id_origin),
+        "certified_archive_source": certified,
+        "export_batch_id": str(export_batch_id),
+        "unit_ids": u_ids_out,
+        "action_source": str(ep.action_source),
+        "num_units": B_ep,
+        "num_steps": T_ep,
+        "tensors": tensors_meta,
+    }
+
+
+def _atomic_write_npz(path: str | os.PathLike[str], arrays: Mapping[str, np.ndarray]) -> None:
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_name(f".{out_path.name}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        with open(tmp_path, "wb") as fh:
+            np.savez(fh, **arrays)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, out_path)
+    except BaseException:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def save_field_episode(
+    path: str | os.PathLike[str],
+    episode: FieldEpisode,
+    *,
+    export_batch_id: Optional[str] = None,
+    certify_archive_source: bool = False,
+) -> dict[str, Any]:
+    """Atomically write one `FieldEpisode` to a single checksummed, pickle-free `.npz` archive (#217).
+
+    Preserves all numeric tensors (including fractional `cv_age_steps` and exact original `time_index`),
+    observation units, unit IDs, acquisition `source_id`, provenance trust metadata, `action_source`,
+    and assigns an independent per-export `export_batch_id`. Refuses missing `source_id` or missing
+    `time_index` (never fills unknown timestamps with zero).
+    """
+    batch_id = (
+        _validate_non_empty_id(export_batch_id, field_name="export_batch_id")
+        if export_batch_id is not None
+        else _new_export_batch_id()
+    )
+    arrays: dict[str, np.ndarray] = {}
+    ep_meta = _serialize_episode_entry(
+        episode,
+        ep_idx=0,
+        prefix="t_",
+        export_batch_id=batch_id,
+        certify_archive_source=certify_archive_source,
+        arrays_out=arrays,
+    )
+    meta_body: dict[str, Any] = {
+        "schema": FIELD_EPISODE_ARCHIVE_SCHEMA,
+        "schema_version": FIELD_EPISODE_ARCHIVE_VERSION,
+        "export_batch_id": batch_id,
+        "episode": ep_meta,
+    }
+    sha = _archive_payload_sha256(meta_body, arrays)
+    meta_full = {**meta_body, "payload_sha256": sha}
+    meta_bytes = json.dumps(meta_full, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    arrays["__meta_utf8__"] = np.frombuffer(meta_bytes, dtype=np.uint8).copy()
+    _atomic_write_npz(path, arrays)
+    return copy.deepcopy(meta_full)
+
+
+def save_field_episodes(
+    path: str | os.PathLike[str],
+    episodes: Sequence[FieldEpisode],
+    *,
+    export_batch_id: Optional[str] = None,
+    certify_archive_source: bool = False,
+) -> dict[str, Any]:
+    """Atomically write a sequence of `FieldEpisode` segments into one checksummed pickle-free `.npz` archive (#217)."""
+    eps = tuple(episodes)
+    if not eps:
+        raise ValueError("save_field_episodes requires at least 1 FieldEpisode")
+    batch_id = (
+        _validate_non_empty_id(export_batch_id, field_name="export_batch_id")
+        if export_batch_id is not None
+        else _new_export_batch_id()
+    )
+    arrays: dict[str, np.ndarray] = {}
+    ep_metas: list[dict[str, Any]] = []
+    for idx, ep in enumerate(eps):
+        ep_metas.append(
+            _serialize_episode_entry(
+                ep,
+                ep_idx=idx,
+                prefix=f"ep{idx}_t_",
+                export_batch_id=f"{batch_id}:ep{idx}",
+                certify_archive_source=certify_archive_source,
+                arrays_out=arrays,
+            )
+        )
+    meta_body: dict[str, Any] = {
+        "schema": FIELD_EPISODES_ARCHIVE_SCHEMA,
+        "schema_version": FIELD_EPISODE_ARCHIVE_VERSION,
+        "export_batch_id": batch_id,
+        "episodes": ep_metas,
+    }
+    sha = _archive_payload_sha256(meta_body, arrays)
+    meta_full = {**meta_body, "payload_sha256": sha}
+    meta_bytes = json.dumps(meta_full, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    arrays["__meta_utf8__"] = np.frombuffer(meta_bytes, dtype=np.uint8).copy()
+    _atomic_write_npz(path, arrays)
+    return copy.deepcopy(meta_full)
+
+
+def _deserialize_episode_entry(
+    ep_meta: Mapping[str, Any],
+    arrays: Mapping[str, np.ndarray],
+    *,
+    ep_idx: int,
+    allow_executed_only: bool,
+) -> FieldEpisode:
+    if not isinstance(ep_meta, Mapping):
+        raise ValueError(f"Episode {ep_idx}: invalid archive metadata entry")
+    units = str(ep_meta.get("units", "")).strip().lower()
+    if units not in ("normalized", "physical"):
+        raise ValueError(f"Episode {ep_idx}: unsupported archived units={ep_meta.get('units')!r}")
+    src_id = _validate_non_empty_id(ep_meta.get("source_id"), field_name=f"episodes[{ep_idx}].source_id")
+    exp_batch_id = _validate_non_empty_id(
+        ep_meta.get("export_batch_id"), field_name=f"episodes[{ep_idx}].export_batch_id"
+    )
+    act_src = str(ep_meta.get("action_source", "")).strip().lower()
+    if act_src not in VALID_ACTION_SOURCES:
+        raise ValueError(f"Episode {ep_idx}: unsupported archived action_source={ep_meta.get('action_source')!r}")
+    if act_src == "executed_only" and not allow_executed_only:
+        raise ValueError(
+            f"Episode {ep_idx}: archived trajectory has action_source='executed_only' (no proposed or confirmed "
+            f"command source); pass allow_executed_only=True to explicitly opt in"
+        )
+    arch_origin = str(ep_meta.get("archive_source_origin", "unspecified")).strip().lower()
+    if arch_origin not in VALID_PROVENANCE_ORIGINS:
+        raise ValueError(f"Episode {ep_idx}: unsupported archive_source_origin={arch_origin!r}")
+    certified = bool(ep_meta.get("certified_archive_source", False))
+    restored_origin = "archive" if (certified or arch_origin in VERIFIED_PROVENANCE_ORIGINS) else arch_origin
+
+    raw_u_ids = ep_meta.get("unit_ids")
+    unit_ids: Optional[tuple[str, ...]] = None
+    if raw_u_ids is not None:
+        if not isinstance(raw_u_ids, list):
+            raise ValueError(f"Episode {ep_idx}: unit_ids must be a list or null")
+        unit_ids = tuple(_validate_non_empty_id(u, field_name=f"episodes[{ep_idx}].unit_ids") for u in raw_u_ids)
+
+    tensors_meta = ep_meta.get("tensors")
+    if not isinstance(tensors_meta, Mapping):
+        raise ValueError(f"Episode {ep_idx}: missing tensors manifest")
+    kwargs: dict[str, Any] = {}
+    for fname in _FIELD_EPISODE_TENSOR_FIELDS:
+        if fname not in tensors_meta:
+            raise ValueError(f"Episode {ep_idx}: missing tensor manifest entry {fname!r}")
+        spec = tensors_meta[fname]
+        if spec is None:
+            kwargs[fname] = None
+            continue
+        if not isinstance(spec, Mapping):
+            raise ValueError(f"Episode {ep_idx}: invalid tensor manifest entry for {fname!r}")
+        akey = str(spec.get("key", ""))
+        if akey not in arrays:
+            raise ValueError(f"Episode {ep_idx}: archive missing tensor array {akey!r} for field {fname!r}")
+        arr = arrays[akey]
+        if str(arr.dtype) != str(spec.get("dtype")):
+            raise ValueError(
+                f"Episode {ep_idx}: dtype mismatch for {fname!r}: archive={arr.dtype} != manifest={spec.get('dtype')}"
+            )
+        if [int(d) for d in arr.shape] != [int(d) for d in spec.get("shape", [])]:
+            raise ValueError(
+                f"Episode {ep_idx}: shape mismatch for {fname!r}: archive={list(arr.shape)} != manifest={spec.get('shape')}"
+            )
+        kwargs[fname] = torch.from_numpy(np.ascontiguousarray(arr).copy())
+
+    if kwargs["time_index"] is None:
+        raise ValueError(
+            f"Episode {ep_idx}: archive missing time_index (refusing to zero-fill unknown acquisition timestamps)"
+        )
+    ti = kwargs["time_index"]
+    if ti.ndim != 1 or ti.dtype != torch.int64:
+        raise ValueError(f"Episode {ep_idx}: archived time_index must be 1D int64, got {ti.dtype} {tuple(ti.shape)}")
+    if int(ti.shape[0]) >= 2 and not bool((ti[1:] > ti[:-1]).all().item()):
+        raise ValueError(f"Episode {ep_idx}: archived time_index is not strictly increasing")
+
+    required_non_none = _FIELD_EPISODE_TENSOR_FIELDS[:16]
+    for req_f in required_non_none:
+        if kwargs[req_f] is None:
+            raise ValueError(f"Episode {ep_idx}: required tensor field {req_f!r} is null in archive")
+    if act_src == "executed_only" and kwargs["a_prop_can"] is not None:
+        raise ValueError(f"Episode {ep_idx}: action_source='executed_only' archive unexpectedly contains a_prop_can")
+
+    ep = FieldEpisode(
+        **kwargs,
+        units=units,
+        source_id=src_id,
+        unit_ids=unit_ids,
+        source_id_origin=restored_origin,
+        export_batch_id=exp_batch_id,
+        action_source=act_src,
+    )
+    OnlineFieldLearner._validate_episode_shapes(ep, ep_idx=ep_idx)
+    if ep.unit_ids is not None and len(ep.unit_ids) != int(ep.cv_obs.shape[0]):
+        raise ValueError(f"Episode {ep_idx}: unit_ids length {len(ep.unit_ids)} != batch size {int(ep.cv_obs.shape[0])}")
+    return ep
+
+
+def _load_verified_archive(path: str | os.PathLike[str]) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
+    with np.load(path, allow_pickle=False) as npz:
+        file_names = list(npz.files)
+        if "__meta_utf8__" not in file_names:
+            raise ValueError(
+                "Legacy or raw tensor archive missing versioned '__meta_utf8__' metadata; "
+                "reconstruct FieldEpisode from the original acquisition record instead of re-indexing raw tensors"
+            )
+        meta_arr = npz["__meta_utf8__"]
+        if meta_arr.dtype != np.uint8 or meta_arr.ndim != 1:
+            raise ValueError("Archive '__meta_utf8__' must be a 1D uint8 UTF-8 JSON byte array")
+        try:
+            meta = json.loads(meta_arr.tobytes().decode("utf-8"))
+        except Exception as exc:
+            raise ValueError(f"Archive '__meta_utf8__' is not valid UTF-8 JSON: {exc}") from exc
+        if not isinstance(meta, dict):
+            raise ValueError("Archive '__meta_utf8__' JSON root must be an object")
+        sv = meta.get("schema_version")
+        if sv != FIELD_EPISODE_ARCHIVE_VERSION:
+            raise ValueError(
+                f"Unsupported FieldEpisode archive schema_version={sv!r} (expected {FIELD_EPISODE_ARCHIVE_VERSION})"
+            )
+        stored_sha = meta.get("payload_sha256")
+        if not isinstance(stored_sha, str) or not stored_sha:
+            raise ValueError("Archive metadata missing 'payload_sha256'")
+        arrays: dict[str, np.ndarray] = {}
+        for name in file_names:
+            if name == "__meta_utf8__":
+                continue
+            arrays[name] = np.ascontiguousarray(npz[name])
+
+    meta_body = {k: v for k, v in meta.items() if k != "payload_sha256"}
+    calc_sha = _archive_payload_sha256(meta_body, arrays)
+    if stored_sha != calc_sha:
+        raise ValueError("FieldEpisode archive integrity check failed (payload_sha256 mismatch)")
+
+    schema = meta.get("schema")
+    if schema == FIELD_EPISODE_ARCHIVE_SCHEMA:
+        entries = [meta.get("episode")]
+    elif schema == FIELD_EPISODES_ARCHIVE_SCHEMA:
+        raw_eps = meta.get("episodes")
+        if not isinstance(raw_eps, list) or not raw_eps:
+            raise ValueError("Multi-episode archive missing non-empty 'episodes' list")
+        entries = raw_eps
+    else:
+        raise ValueError(f"Unsupported FieldEpisode archive schema={schema!r}")
+
+    declared_keys: set[str] = set()
+    for ent in entries:
+        if not isinstance(ent, Mapping) or not isinstance(ent.get("tensors"), Mapping):
+            raise ValueError("Archive episode manifest missing 'tensors' mapping")
+        for spec in ent["tensors"].values():
+            if spec is not None:
+                if not isinstance(spec, Mapping) or not isinstance(spec.get("key"), str):
+                    raise ValueError("Archive tensor manifest entry missing string 'key'")
+                declared_keys.add(spec["key"])
+    actual_keys = set(arrays.keys())
+    if actual_keys != declared_keys:
+        missing = sorted(declared_keys - actual_keys)
+        extra = sorted(actual_keys - declared_keys)
+        raise ValueError(f"FieldEpisode archive array keys mismatch (missing={missing[:5]}, extra={extra[:5]})")
+    return meta, arrays
+
+
+def load_field_episode(
+    path: str | os.PathLike[str],
+    *,
+    allow_executed_only: bool = False,
+) -> FieldEpisode:
+    """Load and verify a single `FieldEpisode` from a versioned, checksummed, pickle-free `.npz` archive (#217)."""
+    meta, arrays = _load_verified_archive(path)
+    schema = meta.get("schema")
+    if schema == FIELD_EPISODE_ARCHIVE_SCHEMA:
+        return _deserialize_episode_entry(
+            meta["episode"], arrays, ep_idx=0, allow_executed_only=allow_executed_only
+        )
+    if schema == FIELD_EPISODES_ARCHIVE_SCHEMA:
+        ep_list = meta["episodes"]
+        if len(ep_list) != 1:
+            raise ValueError(
+                f"Archive contains {len(ep_list)} episodes (schema={schema!r}); use load_field_episodes() instead"
+            )
+        return _deserialize_episode_entry(
+            ep_list[0], arrays, ep_idx=0, allow_executed_only=allow_executed_only
+        )
+    raise ValueError(f"Unsupported FieldEpisode archive schema={schema!r}")
+
+
+def load_field_episodes(
+    path: str | os.PathLike[str],
+    *,
+    allow_executed_only: bool = False,
+) -> list[FieldEpisode]:
+    """Load and verify one or more `FieldEpisode` objects from a versioned, checksummed, pickle-free `.npz` archive (#217)."""
+    meta, arrays = _load_verified_archive(path)
+    schema = meta.get("schema")
+    if schema == FIELD_EPISODE_ARCHIVE_SCHEMA:
+        return [
+            _deserialize_episode_entry(
+                meta["episode"], arrays, ep_idx=0, allow_executed_only=allow_executed_only
+            )
+        ]
+    if schema == FIELD_EPISODES_ARCHIVE_SCHEMA:
+        return [
+            _deserialize_episode_entry(
+                ent, arrays, ep_idx=idx, allow_executed_only=allow_executed_only
+            )
+            for idx, ent in enumerate(meta["episodes"])
+        ]
+    raise ValueError(f"Unsupported FieldEpisode archive schema={schema!r}")
 
 
 class FieldTelemetryRecorder:
@@ -461,7 +969,10 @@ class FieldTelemetryRecorder:
       - Setpoint-invariant same-coordinate process offsets (`coord_offset`) and segment IDs (`seg_id`)
         so multi-step process-response labels never mix `-Δr/s` across setpoint changes or scale breaks (#163).
       - Optional separation between controller-proposed action (`proposed_act`, updating `_prev_act` for
-        `pa_can`/`act_slip`) and actually executed `act_pub` (#173).
+        `pa_can`/`act_slip`) and actually executed `act_pub` (#173), plus explicit `action_source` tagging (#217).
+      - Explicit distinction between stable upstream acquisition `source_id` (`source_id_origin='caller'`) vs
+        per-buffer ephemeral UUID (`source_id_origin='ephemeral'`), independent per-export `export_batch_id`,
+        and preserved original step indices via `time_offset` / per-step `step_index` (#217).
     """
 
     def __init__(
@@ -471,6 +982,8 @@ class FieldTelemetryRecorder:
         band_rtol: float = 1e-5,
         source_id: Optional[str] = None,
         unit_ids: Optional[Sequence[str]] = None,
+        time_offset: int = 0,
+        action_source: Optional[str] = None,
     ) -> None:
         u_mode = str(units).strip().lower()
         if u_mode not in ("normalized", "physical"):
@@ -478,11 +991,31 @@ class FieldTelemetryRecorder:
         rtol = float(band_rtol)
         if not math.isfinite(rtol) or rtol < 0.0:
             raise ValueError(f"band_rtol must be finite and >= 0.0, got {band_rtol!r}")
+        if isinstance(time_offset, bool) or not isinstance(time_offset, int):
+            raise ValueError(f"time_offset must be an integer, got {time_offset!r}")
+        explicit_act_src: Optional[str] = None
+        if action_source is not None:
+            explicit_act_src = str(action_source).strip().lower()
+            if explicit_act_src not in VALID_ACTION_SOURCES:
+                raise ValueError(
+                    f"Unsupported action_source={action_source!r}; expected one of {VALID_ACTION_SOURCES}"
+                )
         self.units: str = u_mode
         self.band_rtol: float = rtol
-        self._explicit_source_id: Optional[str] = str(source_id) if source_id is not None else None
-        self.source_id: str = self._explicit_source_id if self._explicit_source_id is not None else uuid.uuid4().hex
+        if source_id is not None:
+            self._explicit_source_id: Optional[str] = _validate_non_empty_id(source_id, field_name="source_id")
+            self.source_id: str = self._explicit_source_id
+            self.source_id_origin: str = "caller"
+        else:
+            self._explicit_source_id = None
+            self.source_id = uuid.uuid4().hex
+            self.source_id_origin = "ephemeral"
         self.unit_ids: Optional[tuple[str, ...]] = tuple(str(u) for u in unit_ids) if unit_ids is not None else None
+        self._time_offset: int = int(time_offset)
+        self._time_indices: list[int] = []
+        self._explicit_action_source: Optional[str] = explicit_act_src
+        self._any_proposed_supplied: bool = False
+        self._all_proposed_supplied: bool = True
         self._steps: list[dict[str, torch.Tensor]] = []
         self._prev_act: Optional[torch.Tensor] = None
         self._coord_offset: Optional[torch.Tensor] = None
@@ -497,19 +1030,37 @@ class FieldTelemetryRecorder:
         units: Optional[str] = None,
         source_id: Optional[str] = None,
         unit_ids: Optional[Sequence[str]] = None,
+        time_offset: int = 0,
+        action_source: Optional[str] = None,
     ) -> None:
         if units is not None:
             u_mode = str(units).strip().lower()
             if u_mode not in ("normalized", "physical"):
                 raise ValueError(f"Unsupported units={units!r}; expected 'normalized' or 'physical'")
             self.units = u_mode
+        if isinstance(time_offset, bool) or not isinstance(time_offset, int):
+            raise ValueError(f"time_offset must be an integer, got {time_offset!r}")
+        if action_source is not None:
+            act_src = str(action_source).strip().lower()
+            if act_src not in VALID_ACTION_SOURCES:
+                raise ValueError(
+                    f"Unsupported action_source={action_source!r}; expected one of {VALID_ACTION_SOURCES}"
+                )
+            self._explicit_action_source = act_src
         if source_id is not None:
-            self._explicit_source_id = str(source_id)
+            self._explicit_source_id = _validate_non_empty_id(source_id, field_name="source_id")
             self.source_id = self._explicit_source_id
+            self.source_id_origin = "caller"
         else:
+            self._explicit_source_id = None
             self.source_id = uuid.uuid4().hex
+            self.source_id_origin = "ephemeral"
         if unit_ids is not None:
             self.unit_ids = tuple(str(u) for u in unit_ids)
+        self._time_offset = int(time_offset)
+        self._time_indices.clear()
+        self._any_proposed_supplied = False
+        self._all_proposed_supplied = True
         self._steps.clear()
         self._prev_act = None
         self._coord_offset = None
@@ -539,9 +1090,30 @@ class FieldTelemetryRecorder:
         *,
         proposed_act: Optional[torch.Tensor] = None,
         discontinuity: bool = False,
+        step_index: Optional[int] = None,
     ) -> float:
+        if self._explicit_action_source == "executed_only" and proposed_act is not None:
+            raise ValueError("FieldTelemetryRecorder(action_source='executed_only') cannot accept proposed_act")
+        if self._explicit_action_source == "confirmed_command" and proposed_act is not None:
+            raise ValueError("FieldTelemetryRecorder(action_source='confirmed_command') cannot accept proposed_act")
+        if self._explicit_action_source == "proposed_and_executed" and proposed_act is None:
+            raise ValueError("FieldTelemetryRecorder(action_source='proposed_and_executed') requires proposed_act")
+
+        if step_index is None:
+            cur_step = self._time_offset if not self._time_indices else (self._time_indices[-1] + 1)
+            time_gap = False
+        else:
+            if isinstance(step_index, bool) or not isinstance(step_index, int):
+                raise ValueError(f"step_index must be an integer, got {step_index!r}")
+            cur_step = int(step_index)
+            if self._time_indices and cur_step <= self._time_indices[-1]:
+                raise ValueError(
+                    f"step_index must be strictly increasing ({cur_step} <= previous {self._time_indices[-1]})"
+                )
+            time_gap = bool(self._time_indices and cur_step > self._time_indices[-1] + 1)
+
         cpu = torch.device("cpu")
-        if discontinuity:
+        if discontinuity or time_gap:
             self.new_segment(reset_prev_act=False)
         cv_f, mv_f, pair, cm, mm, s_sign = encode_public_obs_m2(
             obs, self._prev_act, device=cpu, dtype=torch.float32, units=self.units
@@ -657,26 +1229,47 @@ class FieldTelemetryRecorder:
             "step_cost": cost_b.to(cpu),
         }
         self._steps.append({k: v.detach().clone() for k, v in row.items()})
+        self._time_indices.append(cur_step)
+        if proposed_act is not None:
+            self._any_proposed_supplied = True
+        else:
+            self._all_proposed_supplied = False
         self._prev_act = (prop_t[0] if unbatched else prop_t).detach().clone()
         return float(cost_b.mean().item())
 
-    def build_episode(self) -> FieldEpisode:
+    def build_episode(self, *, export_batch_id: Optional[str] = None) -> FieldEpisode:
         if not self._steps:
             raise ValueError("FieldTelemetryRecorder has no recorded steps")
         keys = self._steps[0].keys()
-        stacked = {k: torch.stack([s[k] for s in self._steps], dim=1) for k in keys}
-        B_ep, T_ep = int(stacked["cv_obs"].shape[0]), int(stacked["cv_obs"].shape[1])
+        stacked: dict[str, Any] = {k: torch.stack([s[k] for s in self._steps], dim=1) for k in keys}
+        B_ep = int(stacked["cv_obs"].shape[0])
         u_ids = (
             self.unit_ids
             if (self.unit_ids is not None and len(self.unit_ids) == B_ep)
             else tuple(f"{self.source_id}:u{i}" for i in range(B_ep))
+        )
+        if self._explicit_action_source is not None:
+            act_src = self._explicit_action_source
+        elif self._any_proposed_supplied and self._all_proposed_supplied:
+            act_src = "proposed_and_executed"
+        else:
+            act_src = "confirmed_command"
+        if act_src == "executed_only":
+            stacked["a_prop_can"] = None
+        batch_id = (
+            _validate_non_empty_id(export_batch_id, field_name="export_batch_id")
+            if export_batch_id is not None
+            else _new_export_batch_id()
         )
         return FieldEpisode(
             **stacked,
             units=self.units,
             source_id=self.source_id,
             unit_ids=u_ids,
-            time_index=torch.arange(T_ep, dtype=torch.long),
+            time_index=torch.tensor(self._time_indices, dtype=torch.long),
+            source_id_origin=self.source_id_origin,
+            export_batch_id=batch_id,
+            action_source=act_src,
         )
 
 
@@ -703,6 +1296,8 @@ class FieldAdaptReport:
     val_active_units: int = 0
     val_unit_coverage: list[dict[str, Any]] = field(default_factory=list)
     cross_episode_independence_verified: bool = True
+    cross_call_provenance_verified: bool = True
+    source_id_origins: list[str] = field(default_factory=list)
     val_reused_samples: int = 0
     val_ancestor_trained_samples: int = 0
     adapter_version: int = 0
@@ -750,6 +1345,7 @@ class _PublishedAdapterSnapshot:
     trained_keys: frozenset[tuple[str, str, int]]
     seen_val_sample_keys: frozenset[tuple[str, str, int, int]]
     history: tuple[FieldAdaptReport, ...]
+    trained_source_origins: tuple[tuple[str, str], ...] = ()
     idempotency_records: tuple[_IdempotencyRecord, ...] = ()
     parent: Optional["_PublishedAdapterSnapshot"] = None
     report: Optional[FieldAdaptReport] = None
@@ -919,6 +1515,8 @@ def _report_to_dict(rep: FieldAdaptReport) -> dict[str, Any]:
         "val_active_units": int(rep.val_active_units),
         "val_unit_coverage": copy.deepcopy(list(rep.val_unit_coverage)),
         "cross_episode_independence_verified": bool(rep.cross_episode_independence_verified),
+        "cross_call_provenance_verified": bool(rep.cross_call_provenance_verified),
+        "source_id_origins": [str(x) for x in rep.source_id_origins],
         "val_reused_samples": int(rep.val_reused_samples),
         "val_ancestor_trained_samples": int(rep.val_ancestor_trained_samples),
         "adapter_version": int(rep.adapter_version),
@@ -951,6 +1549,8 @@ def _report_from_dict(d: Mapping[str, Any]) -> FieldAdaptReport:
         val_active_units=int(d["val_active_units"]),
         val_unit_coverage=copy.deepcopy(list(d["val_unit_coverage"])),
         cross_episode_independence_verified=bool(d["cross_episode_independence_verified"]),
+        cross_call_provenance_verified=bool(d.get("cross_call_provenance_verified", True)),
+        source_id_origins=[str(x) for x in d.get("source_id_origins", ())],
         val_reused_samples=int(d["val_reused_samples"]),
         val_ancestor_trained_samples=int(d["val_ancestor_trained_samples"]),
         adapter_version=int(d["adapter_version"]),
@@ -1056,6 +1656,7 @@ class OnlineFieldLearner:
             trained_keys=frozenset(),
             seen_val_sample_keys=frozenset(),
             history=(),
+            trained_source_origins=(),
             idempotency_records=(),
             parent=None,
             report=None,
@@ -1188,8 +1789,10 @@ class OnlineFieldLearner:
         val_frac: float,
         allow_partial_batch_coverage: bool,
         require_provenance_for_multi_episode: bool,
+        require_provenance_for_cross_call: bool = True,
+        allow_executed_only: bool = False,
     ) -> str:
-        """Canonical SHA-256 over episode order, provenance, all tensor metadata/bytes, and adaptation config (#197)."""
+        """Canonical SHA-256 over episode order, provenance, all tensor metadata/bytes, and adaptation config (#197/#217)."""
         h = hashlib.sha256()
 
         def _u_str(tag: str, val: Optional[str]) -> None:
@@ -1217,11 +1820,13 @@ class OnlineFieldLearner:
             else:
                 h.update(struct.pack("<Q", 0))
 
-        h.update(b"aio.field_adapt.request.v1")
+        h.update(b"aio.field_adapt.request.v2")
         h.update(struct.pack("<qqq", int(ttt_steps), int(policy_steps), int(max_seq_len)))
         h.update(struct.pack("<d", float(val_frac)))
         h.update(b"\x01" if bool(allow_partial_batch_coverage) else b"\x00")
         h.update(b"\x01" if bool(require_provenance_for_multi_episode) else b"\x00")
+        h.update(b"\x01" if bool(require_provenance_for_cross_call) else b"\x00")
+        h.update(b"\x01" if bool(allow_executed_only) else b"\x00")
         h.update(
             struct.pack(
                 "<dddddd",
@@ -1235,40 +1840,19 @@ class OnlineFieldLearner:
         )
         h.update(struct.pack("<Q", len(episodes)))
 
-        tensor_fields = (
-            "cv_obs",
-            "mv_obs",
-            "pair",
-            "cm",
-            "mm",
-            "a_can",
-            "y_band",
-            "tgt_band",
-            "lo_rel_b",
-            "hi_rel_b",
-            "band_over_tol",
-            "is_trk",
-            "is_zon",
-            "known",
-            "prio",
-            "step_cost",
-            "coord_offset",
-            "seg_id",
-            "a_prop_can",
-            "cv_age_steps",
-            "time_index",
-        )
         for ep_idx, ep in enumerate(episodes):
             h.update(struct.pack("<Q", ep_idx))
             _u_str("units", ep.units)
             _u_str("source_id", ep.source_id)
+            _u_str("source_id_origin", ep.source_id_origin)
+            _u_str("action_source", ep.action_source)
             if ep.unit_ids is None:
                 h.update(b"unit_ids\x00")
             else:
                 h.update(b"unit_ids\x01" + struct.pack("<Q", len(ep.unit_ids)))
                 for uid in ep.unit_ids:
                     _u_str("u", str(uid))
-            for fname in tensor_fields:
+            for fname in _FIELD_EPISODE_TENSOR_FIELDS:
                 _u_ten(fname, getattr(ep, fname))
         return h.hexdigest()
 
@@ -1296,9 +1880,12 @@ class OnlineFieldLearner:
         with self._commit_lock:
             snap = self._current
         prev_tk = snap.parent.trained_keys if snap.parent is not None else snap.trained_keys
+        prev_origins = snap.parent.trained_source_origins if snap.parent is not None else snap.trained_source_origins
         return {
             "safe_trained_keys": sorted(snap.trained_keys),
             "prev_safe_trained_keys": sorted(prev_tk),
+            "safe_trained_source_origins": [[str(s), str(o)] for s, o in sorted(snap.trained_source_origins)],
+            "prev_safe_trained_source_origins": [[str(s), str(o)] for s, o in sorted(prev_origins)],
             "seen_val_sample_keys": sorted(snap.seen_val_sample_keys),
             "lora_state_digest": _tensor_state_digest(snap.lora_state),
             "publish_id": snap.publish_id,
@@ -1306,9 +1893,11 @@ class OnlineFieldLearner:
         }
 
     def load_provenance_state(self, state: Mapping[str, Any]) -> None:
-        """Restore serialized training & holdout provenance sets, verifying same-generation LoRA digest (#193/#201)."""
+        """Restore serialized training & holdout provenance sets, verifying same-generation LoRA digest (#193/#201/#217)."""
         safe_tk = frozenset((str(a), str(b), int(c)) for a, b, c in state.get("safe_trained_keys", ()))
         prev_tk = frozenset((str(a), str(b), int(c)) for a, b, c in state.get("prev_safe_trained_keys", ()))
+        safe_origins = tuple(sorted((str(s), str(o)) for s, o in state.get("safe_trained_source_origins", ())))
+        prev_origins = tuple(sorted((str(s), str(o)) for s, o in state.get("prev_safe_trained_source_origins", ())))
         seen_val = frozenset((str(a), str(b), int(c), int(d)) for a, b, c, d in state.get("seen_val_sample_keys", ()))
         exp_lora_dig = state.get("lora_state_digest")
         with self._write_lock:
@@ -1325,13 +1914,18 @@ class OnlineFieldLearner:
                         )
                 ttt_now = {k: v.detach().cpu().clone() for k, v in cur.ttt_head.state_dict().items()}
                 new_parent = cur.parent
-                if prev_tk and new_parent is not None:
-                    new_parent = replace(new_parent, trained_keys=prev_tk)
+                if (prev_tk or prev_origins) and new_parent is not None:
+                    new_parent = replace(
+                        new_parent,
+                        trained_keys=prev_tk if prev_tk else new_parent.trained_keys,
+                        trained_source_origins=prev_origins if prev_origins else new_parent.trained_source_origins,
+                    )
                 self._current = replace(
                     cur,
                     lora_state=lora_now,
                     ttt_state=ttt_now,
                     trained_keys=safe_tk,
+                    trained_source_origins=safe_origins,
                     seen_val_sample_keys=seen_val,
                     parent=new_parent,
                 )
@@ -1373,6 +1967,7 @@ class OnlineFieldLearner:
                 "lora_state": {k: v.detach().cpu().clone() for k, v in p.lora_state.items()},
                 "ttt_state": {k: v.detach().cpu().clone() for k, v in p.ttt_state.items()},
                 "trained_keys": [tuple(k) for k in sorted(p.trained_keys)],
+                "trained_source_origins": [[str(s), str(o)] for s, o in sorted(p.trained_source_origins)],
                 "report": None if p.report is None else _report_to_dict(p.report),
             }
 
@@ -1390,6 +1985,7 @@ class OnlineFieldLearner:
             "ttt_state": {k: v.detach().cpu().clone() for k, v in snap.ttt_state.items()},
             "last_candidate_lora": {k: v.detach().cpu().clone() for k, v in snap.last_candidate_lora.items()},
             "trained_keys": [tuple(k) for k in sorted(snap.trained_keys)],
+            "trained_source_origins": [[str(s), str(o)] for s, o in sorted(snap.trained_source_origins)],
             "seen_val_sample_keys": [tuple(k) for k in sorted(snap.seen_val_sample_keys)],
             "history": [_report_to_dict(r) for r in snap.history],
             "idempotency_records": [
@@ -1547,6 +2143,9 @@ class OnlineFieldLearner:
             cand_ttt.eval()
 
             trained_keys = frozenset((str(a), str(b), int(c)) for a, b, c in state["trained_keys"])
+            trained_source_origins = tuple(
+                sorted((str(s), str(o)) for s, o in state.get("trained_source_origins", ()))
+            )
             seen_val_keys = frozenset((str(a), str(b), int(c), int(d)) for a, b, c, d in state["seen_val_sample_keys"])
             history = tuple(_report_from_dict(r) for r in state["history"])
             idem_records = tuple(
@@ -1586,6 +2185,9 @@ class OnlineFieldLearner:
                     ttt_state=p_ttt_sd,
                     last_candidate_lora=p_lora_sd,
                     trained_keys=frozenset((str(a), str(b), int(c)) for a, b, c in p_raw["trained_keys"]),
+                    trained_source_origins=tuple(
+                        sorted((str(s), str(o)) for s, o in p_raw.get("trained_source_origins", ()))
+                    ),
                     seen_val_sample_keys=seen_val_keys,
                     history=history,
                     idempotency_records=idem_records,
@@ -1604,6 +2206,7 @@ class OnlineFieldLearner:
                 ttt_state=ttt_sd,
                 last_candidate_lora=last_cand_sd,
                 trained_keys=trained_keys,
+                trained_source_origins=trained_source_origins,
                 seen_val_sample_keys=seen_val_keys,
                 history=history,
                 idempotency_records=idem_records,
@@ -2124,10 +2727,12 @@ class OnlineFieldLearner:
         val_frac: float = 0.25,
         allow_partial_batch_coverage: bool = False,
         require_provenance_for_multi_episode: bool = False,
+        require_provenance_for_cross_call: bool = True,
+        allow_executed_only: bool = False,
         commit_id: Optional[str] = None,
         idempotency_key: Optional[str] = None,
     ) -> FieldAdaptReport:
-        """Run transactional, idempotent zero-Oracle World-TTT + Imagination/AWR adaptation (#162/#189/#190/#192/#193/#195/#197/#199).
+        """Run transactional, idempotent zero-Oracle World-TTT + Imagination/AWR adaptation (#162/#189/#190/#192/#193/#195/#197/#199/#217).
 
         Ownership & concurrency guarantees:
           - Inputs are snapshotted into a private `tuple[FieldEpisode, ...]` with detached cloned tensors
@@ -2138,6 +2743,13 @@ class OnlineFieldLearner:
             server-generated non-reusable `publish_id` tokens: retrying the same key with identical inputs
             returns a deep copy of the previously committed `FieldAdaptReport`; reusing a key with different
             inputs or config raises `IdempotencyConflictError` before training starts.
+          - Cross-call provenance verification (#217): once an adapter has promoted training history, later
+            calls from a distinct ephemeral recorder UUID (or missing provenance) are flagged
+            `cross_call_provenance_verified=False` and blocked from promotion under default
+            `require_provenance_for_cross_call=True` (candidate weights are still fitted and snapshotted).
+            Independent verification across calls requires either a stable upstream/archive `source_id`
+            (`source_id_origin in ('caller', 'archive')`) on both prior and current streams, or continuing
+            on the exact same in-memory recorder stream.
           - Returned `FieldAdaptReport` objects (including nested `val_unit_coverage` lists) are deep-copied
             at every boundary so mutating caller-held reports cannot corrupt `history` or idempotency state.
           - All writers (`adapt_from_episodes`, `verify_or_rollback`) serialize on `_write_lock` while
@@ -2149,6 +2761,11 @@ class OnlineFieldLearner:
         frozen_episodes = tuple(ep.clone() for ep in raw_episodes)
         for idx_v, ep_v in enumerate(frozen_episodes):
             self._validate_episode_shapes(ep_v, ep_idx=idx_v)
+            if ep_v.action_source == "executed_only" and not allow_executed_only:
+                raise ValueError(
+                    f"Episode {idx_v}: action_source='executed_only' (no proposed or confirmed command origin); "
+                    f"pass allow_executed_only=True to explicitly opt in"
+                )
         if commit_id is not None and idempotency_key is not None and str(commit_id) != str(idempotency_key):
             raise ValueError("Conflicting commit_id and idempotency_key arguments")
         raw_key = idempotency_key if idempotency_key is not None else commit_id
@@ -2166,6 +2783,8 @@ class OnlineFieldLearner:
                 val_frac=val_frac,
                 allow_partial_batch_coverage=allow_partial_batch_coverage,
                 require_provenance_for_multi_episode=require_provenance_for_multi_episode,
+                require_provenance_for_cross_call=require_provenance_for_cross_call,
+                allow_executed_only=allow_executed_only,
             )
             if user_key is not None
             else None
@@ -2179,6 +2798,7 @@ class OnlineFieldLearner:
                 val_frac=val_frac,
                 allow_partial_batch_coverage=allow_partial_batch_coverage,
                 require_provenance_for_multi_episode=require_provenance_for_multi_episode,
+                require_provenance_for_cross_call=require_provenance_for_cross_call,
                 user_key=user_key,
                 req_digest=req_digest,
             )
@@ -2193,6 +2813,7 @@ class OnlineFieldLearner:
         val_frac: float,
         allow_partial_batch_coverage: bool,
         require_provenance_for_multi_episode: bool,
+        require_provenance_for_cross_call: bool,
         user_key: Optional[str],
         req_digest: Optional[str],
     ) -> FieldAdaptReport:
@@ -2210,7 +2831,32 @@ class OnlineFieldLearner:
         min_val_len = max(base_snap.ttt_head.HORIZONS) + 1
         total_steps = sum(int(ep.cv_obs.shape[1]) for ep in episodes)
         all_have_prov = all(self._has_valid_provenance(ep) for ep in episodes)
-        cross_ep_indep_verified = (len(episodes) <= 1) or all_have_prov
+        ep_origins_list = [str(ep.source_id_origin) for ep in episodes]
+        unique_source_ids = {str(ep.source_id) for ep in episodes if ep.source_id is not None}
+        all_verified_origins = all(ep.source_id_origin in VERIFIED_PROVENANCE_ORIGINS for ep in episodes)
+        if len(episodes) <= 1:
+            cross_ep_indep_verified = True
+        elif not all_have_prov:
+            cross_ep_indep_verified = False
+        elif len(unique_source_ids) == 1:
+            cross_ep_indep_verified = True
+        else:
+            cross_ep_indep_verified = all_verified_origins
+
+        prior_sources = {k[0] for k in base_snap.trained_keys}
+        prior_origins = dict(base_snap.trained_source_origins)
+        if not prior_sources:
+            cross_call_prov_verified = True
+        elif not all_have_prov:
+            cross_call_prov_verified = False
+        elif all_verified_origins and all(
+            prior_origins.get(ps) in VERIFIED_PROVENANCE_ORIGINS for ps in prior_sources
+        ):
+            cross_call_prov_verified = True
+        elif len(prior_sources) == 1 and all(str(ep.source_id) in prior_sources for ep in episodes):
+            cross_call_prov_verified = True
+        else:
+            cross_call_prov_verified = False
 
         # Group episodes sharing a known `(source_id, time_index)` stream so train/val is cut ONCE on the
         # unified source timeline before windowing (preventing rolling-window holdout leakage, #190), while
@@ -2608,10 +3254,12 @@ class OnlineFieldLearner:
             cov_units == act_units if not allow_partial_batch_coverage else cov_units > 0
         )
         prov_ok = cross_ep_indep_verified or (not require_provenance_for_multi_episode)
+        cross_call_ok = cross_call_prov_verified or (not require_provenance_for_cross_call)
         holdout_verified = (
             total_val_steps > 0
             and not missing_age
             and prov_ok
+            and cross_call_ok
             and act_ch > 0
             and int(vh_before["pairs"]) > 0
             and int(vh_after["pairs"]) > 0
@@ -2627,11 +3275,13 @@ class OnlineFieldLearner:
         delta_ok = mean_da <= self.max_delta_a
         val_ok = holdout_verified and (val_after <= max(val_before * 1.15 + 0.05, 0.25))
         if holdout_verified and finite_ok and delta_ok and val_ok:
-            # Record ancestor training provenance keys for this newly approved adapter (#193)
+            # Record ancestor training provenance keys & source origins for this newly approved adapter (#193/#217)
             trained_keys_now: set[tuple[str, str, int]] = set()
+            trained_origins_map: dict[str, str] = dict(base_snap.trained_source_origins)
             for ep_tr in train_eps:
                 if ep_tr.source_id is not None and ep_tr.time_index is not None:
                     s_id = str(ep_tr.source_id)
+                    trained_origins_map[s_id] = str(ep_tr.source_id_origin)
                     B_tr = int(ep_tr.cv_obs.shape[0])
                     ti_tr = ep_tr.time_index.detach().cpu().tolist()
                     age_tr_cpu = ep_tr.cv_age_steps.detach().cpu() if ep_tr.cv_age_steps is not None else None
@@ -2658,11 +3308,12 @@ class OnlineFieldLearner:
             cand_ttt.eval()
             next_version = base_snap.version + 1
             pub_id = f"pub:v{next_version}:{uuid.uuid4().hex[:12]}"
-            pass_reason = (
-                "passed_shadow_gate"
-                if cross_ep_indep_verified
-                else "passed_shadow_gate:cross_episode_independence_unverified"
-            )
+            warn_tags: list[str] = []
+            if not cross_ep_indep_verified:
+                warn_tags.append("cross_episode_independence_unverified")
+            if not cross_call_prov_verified:
+                warn_tags.append("cross_call_provenance_unverified")
+            pass_reason = "passed_shadow_gate" if not warn_tags else ("passed_shadow_gate:" + ",".join(warn_tags))
             report = FieldAdaptReport(
                 promoted=True,
                 reason=pass_reason,
@@ -2685,6 +3336,8 @@ class OnlineFieldLearner:
                 val_active_units=act_units,
                 val_unit_coverage=list(vh_after["per_unit"]),
                 cross_episode_independence_verified=cross_ep_indep_verified,
+                cross_call_provenance_verified=cross_call_prov_verified,
+                source_id_origins=list(ep_origins_list),
                 val_reused_samples=val_reused_samples,
                 val_ancestor_trained_samples=anc_trained_cnt,
                 adapter_version=next_version,
@@ -2710,6 +3363,7 @@ class OnlineFieldLearner:
                 ttt_state=cand_ttt_state,
                 last_candidate_lora=cand_lora_state,
                 trained_keys=base_snap.trained_keys | frozenset(trained_keys_now),
+                trained_source_origins=tuple(sorted(trained_origins_map.items())),
                 seen_val_sample_keys=next_seen_val_keys,
                 history=base_snap.history + (report,),
                 idempotency_records=next_idem,
@@ -2721,6 +3375,8 @@ class OnlineFieldLearner:
             if not holdout_verified:
                 if total_val_steps <= 0:
                     reasons.append("unverifiable_insufficient_holdout")
+                elif not cross_call_ok:
+                    reasons.append("cross_call_provenance_unverified")
                 elif not prov_ok:
                     reasons.append("cross_episode_independence_unverified")
                 elif missing_age:
@@ -2766,6 +3422,8 @@ class OnlineFieldLearner:
                 val_active_units=act_units,
                 val_unit_coverage=list(vh_after["per_unit"]),
                 cross_episode_independence_verified=cross_ep_indep_verified,
+                cross_call_provenance_verified=cross_call_prov_verified,
+                source_id_origins=list(ep_origins_list),
                 val_reused_samples=val_reused_samples,
                 val_ancestor_trained_samples=anc_trained_cnt,
                 adapter_version=base_snap.version,
@@ -2809,6 +3467,7 @@ class OnlineFieldLearner:
                 ttt_state=prev.ttt_state,
                 last_candidate_lora=cur.last_candidate_lora,
                 trained_keys=prev.trained_keys,
+                trained_source_origins=prev.trained_source_origins,
                 seen_val_sample_keys=cur.seen_val_sample_keys,
                 history=cur.history,
                 idempotency_records=cur.idempotency_records,
@@ -3030,6 +3689,9 @@ def flywheel_finetune(
 
 __all__ = [
     "ExportedDeployController",
+    "FIELD_EPISODES_ARCHIVE_SCHEMA",
+    "FIELD_EPISODE_ARCHIVE_SCHEMA",
+    "FIELD_EPISODE_ARCHIVE_VERSION",
     "FieldAdaptReport",
     "FieldEpisode",
     "FieldLoRALinear",
@@ -3037,12 +3699,19 @@ __all__ = [
     "IdempotencyConflictError",
     "OnlineFieldLearner",
     "PublicWorldTTTHead",
+    "VALID_ACTION_SOURCES",
+    "VALID_PROVENANCE_ORIGINS",
+    "VERIFIED_PROVENANCE_ORIGINS",
     "attach_field_lora",
     "extract_field_lora_state",
     "field_lora_parameters",
     "flywheel_finetune",
+    "load_field_episode",
+    "load_field_episodes",
     "load_field_lora_state",
     "merge_field_lora",
     "public_step_cost",
     "reset_field_lora",
+    "save_field_episode",
+    "save_field_episodes",
 ]
