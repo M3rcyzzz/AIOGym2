@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import json
 import math
 import time
@@ -560,27 +561,78 @@ def rescore_dev_candidates(
     }
 
 
+def _state_dict_sha256(state_dict: dict[str, Any]) -> str:
+    """Deterministic SHA-256 over a cleaned PyTorch state_dict's keys, shapes, dtypes, and bytes."""
+    h = hashlib.sha256()
+    for k in sorted(state_dict.keys()):
+        t = state_dict[k]
+        h.update(str(k).encode("utf-8"))
+        if isinstance(t, torch.Tensor):
+            h.update(str(t.dtype).encode("utf-8"))
+            h.update(str(tuple(t.shape)).encode("utf-8"))
+            h.update(t.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes())
+    return h.hexdigest()
+
+
 def _load_ckpt_controller_factory(
     ckpt_path: Path | str,
     *,
     device: torch.device,
     amp: bool = False,
     use_ema: bool = True,
-) -> tuple[Callable[[], Any], dict[str, Any]]:
-    """Load an M.2 or M.3 checkpoint into a controller factory plus prior metadata."""
-    from aio.m2_net import AIOM2Controller, load_aio_m2_policy
-    from aio.m3_net import AIOM3Controller, load_aio_m3_policy
+    strict_ema: bool = False,
+) -> tuple[Callable[[], Any], dict[str, Any], dict[str, Any]]:
+    """Load an M.2 or M.3 checkpoint with explicit `policy_ema` vs `policy` selection and receipt metadata."""
+    from aio.m2_net import AIOM2Controller, AIOM2Net, _clean_state_dict_m2
+    from aio.m3_net import AIOM3Controller, AIOM3Net
 
     ck = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
     meta = dict(ck.get("meta") or {})
     arch = str(ck.get("arch", "")).lower()
-    if "m3" in arch:
-        pol, _ = load_aio_m3_policy(str(ckpt_path), device=device, use_ema=use_ema)
-        pol.eval()
-        return (lambda: AIOM3Controller(pol, device=device, amp=amp)), meta
-    pol, _ = load_aio_m2_policy(str(ckpt_path), device=device, use_ema=use_ema)
+    is_m3 = "m3" in arch
+
+    if use_ema:
+        if "policy_ema" in ck and ck["policy_ema"] is not None:
+            raw_sd = ck["policy_ema"]
+            weight_source = "policy_ema"
+            fallback_from_missing_ema = False
+        elif strict_ema:
+            raise KeyError(f"Checkpoint {ckpt_path} lacks 'policy_ema' and strict_ema=True")
+        else:
+            raw_sd = ck["policy"]
+            weight_source = "policy"
+            fallback_from_missing_ema = True
+            print(
+                f"[dev-rescore] Warning: {Path(ckpt_path).name} has no 'policy_ema'; "
+                "falling back explicitly to 'policy' weights.",
+                flush=True,
+            )
+    else:
+        raw_sd = ck["policy"]
+        weight_source = "policy"
+        fallback_from_missing_ema = False
+
+    clean_sd = _clean_state_dict_m2(raw_sd)
+    cfg = dict(ck["policy_cfg"])
+    if "lag_bins" in cfg and cfg["lag_bins"] is not None:
+        cfg["lag_bins"] = tuple((int(a), int(b)) for a, b in cfg["lag_bins"])
+    if "lags" in cfg and cfg["lags"] is not None:
+        cfg["lags"] = tuple(int(x) for x in cfg["lags"])
+
+    net_cls = AIOM3Net if is_m3 else AIOM2Net
+    ctl_cls = AIOM3Controller if is_m3 else AIOM2Controller
+    pol = net_cls(**cfg).to(device)
+    pol.load_state_dict(clean_sd, strict=True)
     pol.eval()
-    return (lambda: AIOM2Controller(pol, device=device, amp=amp)), meta
+
+    receipt = {
+        "arch": str(ck.get("arch", "aio_m3" if is_m3 else "aio_m2_omniplan")),
+        "requested_use_ema": bool(use_ema),
+        "weight_source": weight_source,
+        "fallback_from_missing_ema": bool(fallback_from_missing_ema),
+        "weight_sha256": _state_dict_sha256(clean_sd),
+    }
+    return (lambda p=pol, c=ctl_cls: c(p, device=device, amp=amp)), meta, receipt
 
 
 @torch.no_grad()
@@ -596,16 +648,25 @@ def rescore_checkpoint_paths(
     sim_device: str = "auto",
     amp: bool = False,
     use_ema: bool = True,
+    strict_ema: bool = False,
     verbose: bool = True,
 ) -> dict[str, Any]:
     """Re-evaluate historical checkpoint files on the current dev-val scale with full per-unit audits."""
     candidates: list[tuple[str, Callable[[], Any]]] = []
     prior_meta: dict[str, dict[str, Any]] = {}
+    receipts: dict[str, dict[str, Any]] = {}
     for p in ckpt_paths:
         path = Path(p)
         label = str(path)
-        factory, meta = _load_ckpt_controller_factory(path, device=device, amp=amp, use_ema=use_ema)
+        factory, meta, receipt = _load_ckpt_controller_factory(
+            path,
+            device=device,
+            amp=amp,
+            use_ema=use_ema,
+            strict_ema=strict_ema,
+        )
         candidates.append((label, factory))
+        receipts[label] = receipt
         prior_meta[label] = {
             "iter": meta.get("iter"),
             "legacy_best_dev": meta.get("best_dev"),
@@ -625,7 +686,9 @@ def rescore_checkpoint_paths(
         verbose=verbose,
     )
     for item in report["candidates"]:
-        item["prior_meta"] = prior_meta.get(item["label"], {})
+        lbl = item["label"]
+        item["prior_meta"] = prior_meta.get(lbl, {})
+        item.update(receipts.get(lbl, {}))
     return report
 
 
@@ -638,6 +701,12 @@ def _cli_main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--device", default="auto")
     ap.add_argument("--amp", action="store_true", default=False)
     ap.add_argument("--no-ema", dest="use_ema", action="store_false", default=True)
+    ap.add_argument(
+        "--strict-ema",
+        action="store_true",
+        default=False,
+        help="Fail instead of falling back to 'policy' when a checkpoint has no 'policy_ema'.",
+    )
     ap.add_argument("--out", default="", help="Optional JSON output path for the full per-unit audit report")
     args = ap.parse_args(argv)
 
@@ -654,6 +723,7 @@ def _cli_main(argv: Optional[Sequence[str]] = None) -> int:
         sim_device=str(args.sim_device),
         amp=bool(args.amp),
         use_ema=bool(args.use_ema),
+        strict_ema=bool(args.strict_ema),
         verbose=True,
     )
     print(
