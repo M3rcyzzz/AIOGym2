@@ -258,3 +258,210 @@ def test_lab_sim_flywheel_finetune_anti_forgetting():
     assert res["iters"] == 2
     assert torch.isfinite(torch.tensor(res["l_world"]))
     assert torch.isfinite(torch.tensor(res["l_anchor_kl"]))
+
+
+def test_field_adapt_strict_train_val_isolation_and_unverifiable_short_episode():
+    """Issue #162: validation tail perturbations must have ZERO effect on training losses or fitted candidate
+    weights; a validation ramp must change val_ttt; insufficient holdout must report unverifiable & not promote."""
+    import hashlib
+    import math
+
+    prev_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        torch.manual_seed(855)
+        dev = torch.device("cpu")
+        lags = (1, 2, 4, 8, 12)
+        net = AIOM2Net(d=64, n_layers=4, n_heads=4, d_pair=16, n_plan_iters=2, window=96, lags=lags, max_lag=12).to(dev)
+        with torch.no_grad():
+            net.planner.mu_init[-1].weight.normal_(0.0, 0.08)
+
+        batches = build_suite_batches("synth-12x5", n_units=2, n_windows=1, device="cpu")
+        batch = batches[0]
+        ctl = AIOM2Controller(net, device=dev, amp=False)
+        ctl.reset(PublicSpec(ncv=batch.ncv, nmv=batch.nmv, dt=1.0, units="normalized"))
+        rec = FieldTelemetryRecorder(units="normalized")
+        st = hflash.reset(batch)
+        for k in range(96):
+            obs = hflash.observe(batch, st, k, units="normalized", unpaired=False)
+            a_pub = ctl.act(obs)
+            rec.record(obs, a_pub)
+            st, _ = hflash.step(batch, st, a_pub.to(dtype=batch.dtype, device=batch.device), k)
+        ep_base = rec.build_episode()
+
+        base_learner = OnlineFieldLearner(
+            copy.deepcopy(net), rank=4, alpha=8.0, lr_ttt=2e-3, lr_policy=1e-3, kl_coef=0.25, max_delta_a=0.50, device=dev, amp=False
+        )
+
+        def _lora_digest(sd: dict[str, torch.Tensor]) -> str:
+            h = hashlib.sha256()
+            for k in sorted(sd.keys()):
+                h.update(k.encode("utf-8"))
+                h.update(sd[k].detach().cpu().contiguous().view(torch.uint8).numpy().tobytes())
+            return h.hexdigest()
+
+        def _run(ep_in):
+            lrn = copy.deepcopy(base_learner)
+            torch.manual_seed(855)
+            rep = lrn.adapt_from_episodes([ep_in], ttt_steps=3, policy_steps=2, max_seq_len=96, val_frac=0.25)
+            return rep, _lora_digest(lrn.last_candidate_lora)
+
+        rep0, dig0 = _run(copy.deepcopy(ep_base))
+        assert rep0.holdout_verified is True and rep0.val_steps == 24
+
+        # 5 independent perturbations strictly inside the validation tail [72, 96): ZERO effect on train loss or candidate weights!
+        perturbs = []
+        e1 = copy.deepcopy(ep_base)
+        e1.y_band[:, 72:] += 3.0 * e1.is_trk[:, 72:]
+        perturbs.append(("val_y_band_const", e1))
+        e2 = copy.deepcopy(ep_base)
+        e2.step_cost[:, 72:] += 50.0
+        perturbs.append(("val_step_cost", e2))
+        e3 = copy.deepcopy(ep_base)
+        e3.a_can[:, 72:] = -e3.a_can[:, 72:]
+        perturbs.append(("val_a_can", e3))
+        e4 = copy.deepcopy(ep_base)
+        e4.cv_obs[:, 72:] += 2.5
+        perturbs.append(("val_cv_obs", e4))
+        e5 = copy.deepcopy(ep_base)
+        e5.mv_obs[:, 72:] -= 1.5
+        perturbs.append(("val_mv_obs", e5))
+
+        for tag, ep_p in perturbs:
+            rep_p, dig_p = _run(ep_p)
+            assert rep_p.ttt_loss_before == rep0.ttt_loss_before, f"{tag} leaked into ttt_loss_before"
+            assert rep_p.ttt_loss_after == rep0.ttt_loss_after, f"{tag} leaked into ttt_loss_after"
+            assert rep_p.imag_cost_before == rep0.imag_cost_before, f"{tag} leaked into imag_cost_before"
+            assert rep_p.imag_cost_after == rep0.imag_cost_after, f"{tag} leaked into imag_cost_after"
+            assert dig_p == dig0, f"{tag} leaked into fitted candidate parameters"
+
+        # Adding a time ramp to validation y_band leaves candidate weights unchanged AND changes val_ttt!
+        e_ramp = copy.deepcopy(ep_base)
+        ramp = torch.linspace(0.0, 6.0, 24).view(1, 24, 1)
+        e_ramp.y_band[:, 72:] += ramp * e_ramp.cm[:, 72:]
+        rep_ramp, dig_ramp = _run(e_ramp)
+        assert dig_ramp == dig0
+        assert rep_ramp.ttt_loss_before == rep0.ttt_loss_before
+        assert rep_ramp.val_ttt_before != rep0.val_ttt_before or rep_ramp.val_ttt_after != rep0.val_ttt_after
+
+        # Short episode (< 48 steps -> no valid holdout) MUST be flagged unverifiable and NEVER promoted!
+        ep_short = ep_base.slice_time(0, 36)
+        lrn_short = copy.deepcopy(base_learner)
+        rep_short = lrn_short.adapt_from_episodes([ep_short], ttt_steps=2, policy_steps=1, max_seq_len=36, val_frac=0.25)
+        assert rep_short.promoted is False
+        assert rep_short.holdout_verified is False
+        assert rep_short.val_steps == 0
+        assert rep_short.reason.startswith("unverifiable:")
+        assert math.isnan(rep_short.val_ttt_before) and math.isnan(rep_short.val_ttt_after)
+    finally:
+        torch.set_num_threads(prev_threads)
+
+
+def test_field_telemetry_normalized_vs_physical_setpoint_step_parity_and_segments():
+    """Issue #163: normalized telemetry must cancel setpoint steps (-Δr/s) to match physical process increments."""
+    from hflash.protocol.obs import build_obs
+
+    # 1. Exact 2-step counterexample: y=10 constant, band=2, setpoint jumps 10 -> 14 -> process dy == 0.0!
+    one = torch.ones(1, 2)
+    z = torch.zeros(1, 2)
+    obs0_n = build_obs(
+        y=torch.tensor([[10.0, 10.0]]), prev_y=torch.tensor([[10.0, 10.0]]),
+        target=torch.tensor([[10.0, 10.0]]), prev_target=torch.tensor([[10.0, 10.0]]),
+        lo=torch.tensor([[6.0, 6.0]]), hi=torch.tensor([[14.0, 14.0]]),
+        scale=torch.tensor([[2.0, 2.0]]), cv_mask=one, cv_is_tracked=one, cv_is_zone=z, cv_is_dv=z,
+        cv_known=one, cv_age=z, cv_priority=one,
+        u=z, prev_u=z, u_lo=-one, u_hi=one, slew=0.1 * one, mv_mask=one,
+        pairing=torch.eye(2)[None], gain_sign=one, dt=torch.ones(1), units="normalized",
+    )
+    obs1_n = build_obs(
+        y=torch.tensor([[10.0, 10.0]]), prev_y=torch.tensor([[10.0, 10.0]]),
+        target=torch.tensor([[14.0, 10.0]]), prev_target=torch.tensor([[10.0, 10.0]]),
+        lo=torch.tensor([[6.0, 6.0]]), hi=torch.tensor([[14.0, 14.0]]),
+        scale=torch.tensor([[2.0, 2.0]]), cv_mask=one, cv_is_tracked=one, cv_is_zone=z, cv_is_dv=z,
+        cv_known=one, cv_age=z, cv_priority=one,
+        u=z, prev_u=z, u_lo=-one, u_hi=one, slew=0.1 * one, mv_mask=one,
+        pairing=torch.eye(2)[None], gain_sign=one, dt=torch.ones(1), units="normalized",
+    )
+    rec2 = FieldTelemetryRecorder(units="normalized")
+    rec2.record(obs0_n, z)
+    rec2.record(obs1_n, z)
+    ep2 = rec2.build_episode()
+    assert ep2.coord_offset is not None
+    y_lvl = ep2.y_band + ep2.coord_offset
+    assert float((y_lvl[:, 1] - y_lvl[:, 0]).abs().max().item()) < 1e-6
+
+    # 2. Dual normalized vs physical replay of a real synth-12x5 trajectory with setpoint steps across h=(1, 4, 16)
+    batch = build_suite_batches("synth-12x5", n_units=4, n_windows=1, device="cpu")[0]
+    rec_n = FieldTelemetryRecorder(units="normalized")
+    rec_p = FieldTelemetryRecorder(units="physical")
+    st = hflash.reset(batch)
+    gen = torch.Generator().manual_seed(404)
+    for k in range(120):
+        obs_n = hflash.observe(batch, st, k, units="normalized", unpaired=False)
+        obs_p = hflash.observe(batch, st, k, units="physical", unpaired=False)
+        act = (0.15 * torch.randn(batch.n, batch.nmv, generator=gen)).clamp(-1.0, 1.0)
+        rec_n.record(obs_n, act)
+        rec_p.record(obs_p, act)
+        st, _ = hflash.step(batch, st, act.to(dtype=batch.dtype), k)
+    ep_n = rec_n.build_episode()
+    ep_p = rec_p.build_episode()
+    assert ep_n.coord_offset is not None and ep_p.coord_offset is not None
+    lvl_n = ep_n.y_band + ep_n.coord_offset
+    lvl_p = ep_p.y_band + ep_p.coord_offset
+    # Only compare channels whose physical cv_band remained constant (same-scale segments in physical episode)
+    assert ep_p.seg_id is not None
+    for h_off in (1, 4, 16):
+        valid = (ep_n.cm[:, :-h_off] > 0.5) & (ep_n.known[:, :-h_off] > 0.5) & (ep_n.known[:, h_off:] > 0.5)
+        same_seg = (ep_p.seg_id[:, :-h_off] == ep_p.seg_id[:, h_off:])[..., None]
+        mask = valid & same_seg
+        assert bool(mask.any())
+        dy_n = lvl_n[:, h_off:] - lvl_n[:, :-h_off]
+        dy_p = lvl_p[:, h_off:] - lvl_p[:, :-h_off]
+        max_diff = float((dy_n - dy_p).abs()[mask].max().item())
+        assert max_diff < 1e-4, f"h={h_off} normalized vs physical dy mismatch: {max_diff}"
+
+    # 3. Discontinuity / new_segment increments seg_id so cross-segment pairs are masked
+    rec_seg = FieldTelemetryRecorder(units="normalized")
+    rec_seg.record(obs0_n, z)
+    rec_seg.record(obs1_n, z, discontinuity=True)
+    ep_seg = rec_seg.build_episode()
+    assert ep_seg.seg_id is not None
+    assert int(ep_seg.seg_id[0, 0].item()) == 0 and int(ep_seg.seg_id[0, 1].item()) == 1
+
+
+def test_field_telemetry_proposed_vs_executed_matches_online_controller_features():
+    """Issue #173 (recorder side): passing `proposed_act` separately from overridden executed `act_pub` keeps
+    recorded `mv_obs` (`pa_can`, `act_slip`) bit-exact with the live controller while logging executed `a_can`."""
+    from aio.m2_net import encode_public_obs_m2
+
+    torch.manual_seed(917264)
+    dev = torch.device("cpu")
+    b = hflash.build(2, seed=20_269_333, dims=(6, 3), family="standard_v2", device="cpu")
+    net = AIOM2Net(d=32, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2, window=32, lags=(1, 2, 4, 8), max_lag=8).eval()
+    with torch.no_grad():
+        net.planner.mu_init[-1].weight.normal_(0.0, 0.25)
+
+    ctl = AIOM2Controller(net, device=dev, amp=False)
+    ctl.reset(PublicSpec(ncv=b.ncv, nmv=b.nmv, dt=1.0, units="normalized"))
+    rec = FieldTelemetryRecorder(units="normalized")
+    st = hflash.reset(b)
+    online_mv_feats = []
+    for k in range(12):
+        obs = hflash.observe(b, st, k, units="normalized", unpaired=False)
+        # Capture exact mv features seen by the live controller before act()
+        _, mv_live, _, _, _, _ = encode_public_obs_m2(obs, ctl._prev_act, device=dev, dtype=torch.float32, units="normalized")
+        online_mv_feats.append(mv_live)
+        a_prop = ctl.act(obs)
+        # Simulate external safety override to zero on step 5!
+        a_exec = torch.zeros_like(a_prop) if k == 5 else a_prop.clone()
+        rec.record(obs, a_exec, proposed_act=a_prop)
+        st, _ = hflash.step(b, st, a_exec.to(dtype=b.dtype), k)
+
+    ep = rec.build_episode()
+    assert ep.a_prop_can is not None
+    # Step 5 records zero executed action in a_can, non-zero proposal in a_prop_can
+    assert float(ep.a_can[:, 5].abs().max().item()) == 0.0
+    assert float(ep.a_prop_can[:, 5].abs().max().item()) > 1e-4
+    # Every recorded step (including step 6 right after override!) matches live controller mv_obs bit-for-bit!
+    live_mv = torch.stack(online_mv_feats, dim=1)
+    assert float((ep.mv_obs - live_mv).abs().max().item()) < 1e-6

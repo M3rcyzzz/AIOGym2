@@ -342,7 +342,7 @@ class FieldEpisode:
     mm: torch.Tensor           # (B, T, nmv)
     a_can: torch.Tensor        # (B, T, nmv) executed action in canonical direct-acting frame
     y_band: torch.Tensor       # (B, T, ncv) observed (y - tgt) / band
-    tgt_band: torch.Tensor     # (B, T, ncv) observed tgt / band (for exact offset-invariant delta y!)
+    tgt_band: torch.Tensor     # (B, T, ncv) observed tgt / band
     lo_rel_b: torch.Tensor     # (B, T, ncv) (lo - tgt) / band
     hi_rel_b: torch.Tensor     # (B, T, ncv) (hi - tgt) / band
     band_over_tol: torch.Tensor  # (B, T, ncv) band / tol
@@ -352,10 +352,46 @@ class FieldEpisode:
     prio: torch.Tensor         # (B, T, ncv)
     step_cost: torch.Tensor    # (B, T)
     units: str = "normalized"  # explicit observation unit convention ('normalized' or 'physical')
+    coord_offset: Optional[torch.Tensor] = None  # (B, T, ncv) same-coordinate setpoint offset in band units
+    seg_id: Optional[torch.Tensor] = None        # (B, T) int64 continuous-scale segment ID
+    a_prop_can: Optional[torch.Tensor] = None    # (B, T, nmv) controller-proposed canonical action (if distinct)
+
+    def slice_time(self, t0: int, t1: int) -> "FieldEpisode":
+        """Physically slice `[t0, t1)` along the time axis so downstream stages cannot read outside `[t0, t1)`."""
+        return FieldEpisode(
+            cv_obs=self.cv_obs[:, t0:t1].clone(),
+            mv_obs=self.mv_obs[:, t0:t1].clone(),
+            pair=self.pair[:, t0:t1].clone(),
+            cm=self.cm[:, t0:t1].clone(),
+            mm=self.mm[:, t0:t1].clone(),
+            a_can=self.a_can[:, t0:t1].clone(),
+            y_band=self.y_band[:, t0:t1].clone(),
+            tgt_band=self.tgt_band[:, t0:t1].clone(),
+            lo_rel_b=self.lo_rel_b[:, t0:t1].clone(),
+            hi_rel_b=self.hi_rel_b[:, t0:t1].clone(),
+            band_over_tol=self.band_over_tol[:, t0:t1].clone(),
+            is_trk=self.is_trk[:, t0:t1].clone(),
+            is_zon=self.is_zon[:, t0:t1].clone(),
+            known=self.known[:, t0:t1].clone(),
+            prio=self.prio[:, t0:t1].clone(),
+            step_cost=self.step_cost[:, t0:t1].clone(),
+            units=self.units,
+            coord_offset=self.coord_offset[:, t0:t1].clone() if self.coord_offset is not None else None,
+            seg_id=self.seg_id[:, t0:t1].clone() if self.seg_id is not None else None,
+            a_prop_can=self.a_prop_can[:, t0:t1].clone() if self.a_prop_can is not None else None,
+        )
 
 
 class FieldTelemetryRecorder:
-    """Records live closed-loop trajectories strictly from public `Obs` + executed `act_pub`."""
+    """Records live closed-loop trajectories strictly from public `Obs` + executed `act_pub`.
+
+    Maintains:
+      - Explicit `units` (`'normalized'` or `'physical'`) for observation encoding (#175).
+      - Setpoint-invariant same-coordinate process offsets (`coord_offset`) and segment IDs (`seg_id`)
+        so multi-step process-response labels never mix `-Δr/s` across setpoint changes or scale breaks (#163).
+      - Optional separation between controller-proposed action (`proposed_act`, updating `_prev_act` for
+        `pa_can`/`act_slip`) and actually executed `act_pub` (#173).
+    """
 
     def __init__(self, *, units: str = "normalized") -> None:
         u_mode = str(units).strip().lower()
@@ -364,6 +400,9 @@ class FieldTelemetryRecorder:
         self.units: str = u_mode
         self._steps: list[dict[str, torch.Tensor]] = []
         self._prev_act: Optional[torch.Tensor] = None
+        self._coord_offset: Optional[torch.Tensor] = None
+        self._prev_band: Optional[torch.Tensor] = None
+        self._seg_id: int = 0
 
     def reset(self, *, units: Optional[str] = None) -> None:
         if units is not None:
@@ -373,23 +412,47 @@ class FieldTelemetryRecorder:
             self.units = u_mode
         self._steps.clear()
         self._prev_act = None
+        self._coord_offset = None
+        self._prev_band = None
+        self._seg_id = 0
+
+    def new_segment(self, *, reset_prev_act: bool = False) -> None:
+        """Start a new continuous-scale telemetry segment (e.g. after a gap, scale change, or remap)."""
+        self._seg_id += 1
+        self._coord_offset = None
+        self._prev_band = None
+        if reset_prev_act:
+            self._prev_act = None
 
     @torch.no_grad()
-    def record(self, obs: Obs, act_pub: torch.Tensor) -> float:
+    def record(
+        self,
+        obs: Obs,
+        act_pub: torch.Tensor,
+        *,
+        proposed_act: Optional[torch.Tensor] = None,
+        discontinuity: bool = False,
+    ) -> float:
         cpu = torch.device("cpu")
+        if discontinuity:
+            self.new_segment(reset_prev_act=False)
         cv_f, mv_f, pair, cm, mm, s_sign = encode_public_obs_m2(
             obs, self._prev_act, device=cpu, dtype=torch.float32, units=self.units
         )
         act_t = act_pub.detach().to(device=cpu, dtype=torch.float32)
+        prop_t = proposed_act.detach().to(device=cpu, dtype=torch.float32) if proposed_act is not None else act_t
         unbatched = cv_f.ndim == 2
         if unbatched:
             cv_f, mv_f, pair, cm, mm, s_sign = cv_f[None], mv_f[None], pair[None], cm[None], mm[None], s_sign[None]
             act_t = act_t[None] if act_t.ndim == 1 else act_t
+            prop_t = prop_t[None] if prop_t.ndim == 1 else prop_t
 
         a_can = (act_t * s_sign * mm).clamp(-1.0, 1.0)
+        a_prop_can = (prop_t * s_sign * mm).clamp(-1.0, 1.0)
         g = lambda k: _to_tensor(obs[k], cpu, torch.float32)  # noqa: E731
         y = g("cv_value")
         tgt = g("cv_target")
+        prev_tgt = g("cv_prev_target")
         lo = g("cv_lo")
         hi = g("cv_hi")
         band = g("cv_band").clamp_min(1e-12)
@@ -399,9 +462,32 @@ class FieldTelemetryRecorder:
         known = (g("cv_known") > 0.5).float()
         prio = g("cv_priority").clamp_min(0.0)
         if unbatched:
-            y, tgt, lo, hi, band, tol = y[None], tgt[None], lo[None], hi[None], band[None], tol[None]
+            y, tgt, prev_tgt, lo, hi, band, tol = (
+                y[None], tgt[None], prev_tgt[None], lo[None], hi[None], band[None], tol[None]
+            )
             is_trk, is_zon, known, prio = is_trk[None], is_zon[None], known[None], prio[None]
 
+        # Detect physical engineering-band change automatically so deltas never cross rescaled frames
+        if self.units == "physical":
+            if (
+                self._prev_band is not None
+                and self._prev_band.shape == band.shape
+                and float(((band - self._prev_band).abs() * cm).max().item())
+                > 1e-5 * float(self._prev_band.clamp_min(1e-6).max().item())
+            ):
+                self._seg_id += 1
+                self._coord_offset = None
+            self._prev_band = band.clone()
+            coord_off = (tgt / band) * cm
+        else:
+            if self._coord_offset is None or self._coord_offset.shape != y.shape:
+                self._coord_offset = torch.zeros_like(y)
+            else:
+                self._coord_offset = self._coord_offset + ((tgt - prev_tgt) / band) * cm
+            coord_off = self._coord_offset.clone()
+
+        B_cur = int(y.shape[0])
+        seg_t = torch.full((B_cur,), int(self._seg_id), dtype=torch.long, device=cpu)
         cost = public_step_cost(obs, act_t[0] if unbatched else act_t)
         cost_b = cost.reshape(1) if unbatched else cost.reshape(-1)
         self._steps.append(
@@ -412,8 +498,11 @@ class FieldTelemetryRecorder:
                 "cm": cm,
                 "mm": mm,
                 "a_can": a_can,
+                "a_prop_can": a_prop_can,
                 "y_band": (y - tgt) / band,
                 "tgt_band": tgt / band,
+                "coord_offset": coord_off,
+                "seg_id": seg_t,
                 "lo_rel_b": (lo - tgt) / band,
                 "hi_rel_b": (hi - tgt) / band,
                 "band_over_tol": (band / tol).clamp(1.0, 200.0),
@@ -424,7 +513,7 @@ class FieldTelemetryRecorder:
                 "step_cost": cost_b.to(cpu),
             }
         )
-        self._prev_act = act_t[0] if unbatched else act_t
+        self._prev_act = (prop_t[0] if unbatched else prop_t).detach().clone()
         return float(cost_b.mean().item())
 
     def build_episode(self) -> FieldEpisode:
@@ -448,6 +537,8 @@ class FieldAdaptReport:
     mean_delta_a: float
     n_episodes: int
     n_steps: int
+    holdout_verified: bool = True
+    val_steps: int = 0
 
 
 class OnlineFieldLearner:
@@ -503,7 +594,52 @@ class OnlineFieldLearner:
 
         self._safe_lora: dict[str, torch.Tensor] = extract_field_lora_state(self.net)
         self._prev_safe_lora: dict[str, torch.Tensor] = copy.deepcopy(self._safe_lora)
+        self._safe_ttt_head: dict[str, torch.Tensor] = {
+            k: v.detach().cpu().clone() for k, v in self.ttt_head.state_dict().items()
+        }
+        self._prev_safe_ttt_head: dict[str, torch.Tensor] = copy.deepcopy(self._safe_ttt_head)
+        self.last_candidate_lora: dict[str, torch.Tensor] = copy.deepcopy(self._safe_lora)
         self.history: list[FieldAdaptReport] = []
+
+    def _compute_ttt_loss_with_count(
+        self,
+        ep: FieldEpisode,
+        h_cv: torch.Tensor,
+        z_pair: torch.Tensor,
+        a_exec: torch.Tensor,
+        t0: int,
+        t1: int,
+    ) -> tuple[torch.Tensor, int]:
+        """Compute World-TTT loss strictly inside `[t0, t1)` (both origin & target endpoints inside segment)."""
+        t_end = min(int(t1), int(ep.cv_obs.shape[1]))
+        dev = h_cv.device
+        cm = ep.cm[:, t0:t_end].to(dev)
+        mm = ep.mm[:, t0:t_end].to(dev)
+        known = ep.known[:, t0:t_end].to(dev)
+        # Same-coordinate process level: `y_band + coord_offset` cancels setpoint shifts under normalized
+        # telemetry (#163) while staying exact (`y / band`) under physical units.
+        off = ep.coord_offset if ep.coord_offset is not None else ep.tgt_band
+        y_level_seg = (ep.y_band[:, :t_end] + off[:, :t_end]).to(dev)
+        kn_seg = ep.known[:, :t_end].to(dev)
+        seg_seg = ep.seg_id[:, :t_end].to(dev) if ep.seg_id is not None else None
+
+        dy_pred = self.ttt_head(h_cv, z_pair, a_exec, cm, mm)  # (B, L, ncv, 3)
+        t_idx = torch.arange(t0, t_end, device=dev)
+        losses = []
+        valid_pairs = 0
+        for hi, h_off in enumerate(self.ttt_head.HORIZONS):
+            tf = (t_idx + h_off).clamp_max(max(0, t_end - 1))
+            in_bounds = ((t_idx + h_off) < t_end).float()[None, :, None]
+            valid = in_bounds * cm * known * kn_seg[:, tf]
+            if seg_seg is not None:
+                same_seg = (seg_seg[:, tf] == seg_seg[:, t0:t_end]).float()[..., None]
+                valid = valid * same_seg
+            v_cnt = float(valid.sum().item())
+            valid_pairs += int(round(v_cnt))
+            dy_true = (y_level_seg[:, tf] - y_level_seg[:, t0:t_end]).clamp(-20.0, 20.0)
+            l_h = (F.smooth_l1_loss(dy_pred[..., hi], dy_true, beta=0.20, reduction="none") * valid).sum() / valid.sum().clamp_min(1.0)
+            losses.append(l_h)
+        return sum(losses) / float(len(losses)), valid_pairs
 
     def _compute_ttt_loss(
         self,
@@ -514,25 +650,8 @@ class OnlineFieldLearner:
         t0: int,
         t1: int,
     ) -> torch.Tensor:
-        T_tot = ep.cv_obs.shape[1]
-        dev = h_cv.device
-        cm = ep.cm[:, t0:t1].to(dev)
-        mm = ep.mm[:, t0:t1].to(dev)
-        known = ep.known[:, t0:t1].to(dev)
-        # Reconstruct offset-invariant y_abs_b = y_band + tgt_band = y / band
-        y_abs_full = (ep.y_band + ep.tgt_band).to(dev)
-        kn_full = ep.known.to(dev)
-
-        dy_pred = self.ttt_head(h_cv, z_pair, a_exec, cm, mm)  # (B, L, ncv, 3)
-        t_idx = torch.arange(t0, t1, device=dev)
-        losses = []
-        for hi, h_off in enumerate(self.ttt_head.HORIZONS):
-            tf = (t_idx + h_off).clamp_max(T_tot - 1)
-            valid = ((t_idx + h_off) < T_tot).float()[None, :, None] * cm * known * kn_full[:, tf]
-            dy_true = (y_abs_full[:, tf] - y_abs_full[:, t0:t1]).clamp(-20.0, 20.0)
-            l_h = (F.smooth_l1_loss(dy_pred[..., hi], dy_true, beta=0.20, reduction="none") * valid).sum() / valid.sum().clamp_min(1.0)
-            losses.append(l_h)
-        return sum(losses) / float(len(losses))
+        loss, _ = self._compute_ttt_loss_with_count(ep, h_cv, z_pair, a_exec, t0, t1)
+        return loss
 
     def _compute_imagined_cost(
         self,
@@ -577,15 +696,15 @@ class OnlineFieldLearner:
         t1: int,
         gamma: float = 0.96,
     ) -> torch.Tensor:
+        """Compute discounted public AWR strictly inside `[t0, t1)` (returns truncated at `t1 - 1`, never reading past `t1`)."""
         dev = a_pol.device
-        costs = ep.step_cost.to(dev)  # (B, T)
-        B, T = costs.shape
-        G = torch.zeros_like(costs)
+        costs = ep.step_cost[:, t0:t1].to(dev)  # (B, L_seg)
+        B, L_seg = costs.shape
+        G_sl = torch.zeros_like(costs)
         acc = torch.zeros(B, device=dev)
-        for t in range(T - 1, -1, -1):
+        for t in range(L_seg - 1, -1, -1):
             acc = costs[:, t] + float(gamma) * acc
-            G[:, t] = acc
-        G_sl = G[:, t0:t1]
+            G_sl[:, t] = acc
         g_mu = G_sl.mean(dim=1, keepdim=True)
         g_sd = G_sl.std(dim=1, keepdim=True).clamp_min(0.25)
         adv = ((g_mu - G_sl) / g_sd).clamp(0.0, 3.0)
@@ -606,78 +725,128 @@ class OnlineFieldLearner:
         max_seq_len: int = 160,
         val_frac: float = 0.25,
     ) -> FieldAdaptReport:
-        """Run safe zero-Oracle World-TTT + Imagination/AWR adaptation with shadow gating."""
+        """Run safe zero-Oracle World-TTT + Imagination/AWR adaptation with strict physical train/val isolation (#162)."""
         if not episodes:
             raise ValueError("adapt_from_episodes requires at least 1 FieldEpisode")
         dev = self.device
         cand_backup = extract_field_lora_state(self.net)
+        ttt_backup = {k: v.detach().cpu().clone() for k, v in self.ttt_head.state_dict().items()}
 
-        # Compute base foundation anchor outputs (with lora_b=0) once for strict trust-region KL!
+        min_val_len = max(self.ttt_head.HORIZONS) + 1
+        train_eps: list[FieldEpisode] = []
+        val_records: list[tuple[FieldEpisode, int, int]] = []  # (full_window_ep, L_tr, L_val)
+        total_steps = 0
+        total_val_steps = 0
+        for ep in episodes:
+            T = int(ep.cv_obs.shape[1])
+            total_steps += T
+            t_start = max(0, T - int(max_seq_len))
+            L = T - t_start
+            if float(val_frac) > 0.0 and L >= 48:
+                cand_tr = max(16, int(round(L * (1.0 - float(val_frac)))))
+                if L - cand_tr >= min_val_len:
+                    t_val = t_start + cand_tr
+                else:
+                    t_val = T
+            else:
+                t_val = T
+            L_tr = t_val - t_start
+            L_val = T - t_val
+            # Physically slice the training prefix BEFORE any anchor, loss, return, or gradient step!
+            train_eps.append(ep.slice_time(t_start, t_val))
+            if L_val >= min_val_len:
+                val_records.append((ep.slice_time(t_start, T), L_tr, L_val))
+                total_val_steps += L_val
+
+        # Compute base foundation anchor outputs (lora_b=0) strictly on the training prefixes!
         reset_field_lora(self.net)
         self.net.eval()
-        base_anchors: list[torch.Tensor] = []
-        slices: list[tuple[FieldEpisode, int, int, int]] = []
-        total_steps = 0
+        base_anchors_tr: list[torch.Tensor] = []
         with torch.no_grad():
-            for ep in episodes:
-                T = int(ep.cv_obs.shape[1])
-                total_steps += T
-                t_start = max(0, T - int(max_seq_len))
-                L = T - t_start
-                t_val = t_start + max(16, int(round(L * (1.0 - float(val_frac))))) if L >= 48 else T
-                slices.append((ep, t_start, t_val, T))
+            for ep_tr in train_eps:
                 with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=self.amp):
                     out_b = self.net.forward_seq(
-                        ep.cv_obs[:, t_start:T].to(dev),
-                        ep.mv_obs[:, t_start:T].to(dev),
-                        ep.pair[:, t_start:T].to(dev),
-                        ep.cm[:, t_start:T].to(dev),
-                        ep.mm[:, t_start:T].to(dev),
+                        ep_tr.cv_obs.to(dev),
+                        ep_tr.mv_obs.to(dev),
+                        ep_tr.pair.to(dev),
+                        ep_tr.cm.to(dev),
+                        ep_tr.mm.to(dev),
                     )
                     mu_b = out_b[0]
-                base_anchors.append((torch.tanh(mu_b.float()) * ep.mm[:, t_start:T].to(dev)).detach())
+                base_anchors_tr.append((torch.tanh(mu_b.float()) * ep_tr.mm.to(dev)).detach())
 
-        # Restore starting LoRA weights
+        # Restore starting candidate LoRA & TTT weights
         load_field_lora_state(self.net, cand_backup)
+        self.ttt_head.load_state_dict({k: v.to(dev) for k, v in ttt_backup.items()})
         lora_params = field_lora_parameters(self.net)
         planner_lora_params = field_lora_parameters(self.net, prefix="planner.") or lora_params
 
-        def _eval_snapshot(
+        def _eval_train_snapshot(
             fixed_world: Optional[list[tuple[torch.Tensor, torch.Tensor]]] = None,
-        ) -> tuple[float, float, float, float, list[tuple[torch.Tensor, torch.Tensor]]]:
+        ) -> tuple[float, float, float, list[tuple[torch.Tensor, torch.Tensor]]]:
+            """Evaluate training-prefix TTT, imagined cost, and action shift using ONLY `train_eps`."""
             self.net.eval()
             self.ttt_head.eval()
-            tr_ttt, va_ttt, im_c, da_l = [], [], [], []
+            tr_ttt, im_c, da_l = [], [], []
             world_feats: list[tuple[torch.Tensor, torch.Tensor]] = []
             with torch.no_grad():
-                for idx_s, ((ep, t_s, t_v, T), a_base) in enumerate(zip(slices, base_anchors)):
+                for idx_s, (ep_tr, a_base) in enumerate(zip(train_eps, base_anchors_tr)):
+                    L_tr = int(ep_tr.cv_obs.shape[1])
                     with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=self.amp):
                         out_e = self.net.forward_seq(
-                            ep.cv_obs[:, t_s:T].to(dev),
-                            ep.mv_obs[:, t_s:T].to(dev),
-                            ep.pair[:, t_s:T].to(dev),
-                            ep.cm[:, t_s:T].to(dev),
-                            ep.mm[:, t_s:T].to(dev),
+                            ep_tr.cv_obs.to(dev),
+                            ep_tr.mv_obs.to(dev),
+                            ep_tr.pair.to(dev),
+                            ep_tr.cm.to(dev),
+                            ep_tr.mm.to(dev),
                         )
                         mu, h_cv, zp = out_e[0], out_e[2], out_e[4]
-                    mm_all = ep.mm[:, t_s:T].to(dev)
-                    a_pol = torch.tanh(mu.float()) * mm_all
+                    mm_tr = ep_tr.mm.to(dev)
+                    a_pol = torch.tanh(mu.float()) * mm_tr
                     hcv_f, zp_f = h_cv.float(), zp.float()
                     world_feats.append((hcv_f.detach(), zp_f.detach()))
-                    da_l.append(float(((a_pol - a_base).abs() * mm_all).sum().div(mm_all.sum().clamp_min(1.0)).item()))
-                    L_tr = t_v - t_s
-                    tr_ttt.append(float(self._compute_ttt_loss(ep, hcv_f[:, :L_tr], zp_f[:, :L_tr], ep.a_can[:, t_s:t_v].to(dev), t_s, t_v).item()))
-                    if t_v < T:
-                        va_ttt.append(float(self._compute_ttt_loss(ep, hcv_f[:, L_tr:], zp_f[:, L_tr:], ep.a_can[:, t_v:T].to(dev), t_v, T).item()))
-                    else:
-                        va_ttt.append(tr_ttt[-1])
+                    da_l.append(float(((a_pol - a_base).abs() * mm_tr).sum().div(mm_tr.sum().clamp_min(1.0)).item()))
+                    l_t, _ = self._compute_ttt_loss_with_count(ep_tr, hcv_f, zp_f, ep_tr.a_can.to(dev), 0, L_tr)
+                    tr_ttt.append(float(l_t.item()))
                     h_im, z_im = fixed_world[idx_s] if fixed_world is not None else (hcv_f, zp_f)
-                    im_c.append(float(self._compute_imagined_cost(ep, h_im, z_im, a_pol, t_s, T).item()))
-            return float(np.mean(tr_ttt)), float(np.mean(va_ttt)), float(np.mean(im_c)), float(np.mean(da_l)), world_feats
+                    im_c.append(float(self._compute_imagined_cost(ep_tr, h_im, z_im, a_pol, 0, L_tr).item()))
+            return float(np.mean(tr_ttt)), float(np.mean(im_c)), float(np.mean(da_l)), world_feats
 
-        ttt_before, val_before, _, _, _ = _eval_snapshot()
+        def _eval_holdout_val() -> tuple[float, int]:
+            """Read-only causal holdout evaluation strictly on `[L_tr, L_tr + L_val)` (never seen in training)."""
+            if not val_records:
+                return float("nan"), 0
+            self.net.eval()
+            self.ttt_head.eval()
+            va_ttt: list[float] = []
+            total_pairs = 0
+            with torch.no_grad():
+                for ep_full, L_tr, L_val in val_records:
+                    with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=self.amp):
+                        # Causal read-only prefix warms recurrent memory; targets strictly inside tail `[L_tr, T)`
+                        out_v = self.net.forward_seq(
+                            ep_full.cv_obs.to(dev),
+                            ep_full.mv_obs.to(dev),
+                            ep_full.pair.to(dev),
+                            ep_full.cm.to(dev),
+                            ep_full.mm.to(dev),
+                        )
+                        h_cv_v, zp_v = out_v[2].float()[:, L_tr:], out_v[4].float()[:, L_tr:]
+                    ep_val_tail = ep_full.slice_time(L_tr, L_tr + L_val)
+                    l_v, n_pairs = self._compute_ttt_loss_with_count(
+                        ep_val_tail, h_cv_v, zp_v, ep_val_tail.a_can.to(dev), 0, L_val
+                    )
+                    if n_pairs > 0:
+                        va_ttt.append(float(l_v.item()))
+                        total_pairs += n_pairs
+            if not va_ttt or total_pairs <= 0:
+                return float("nan"), 0
+            return float(np.mean(va_ttt)), total_pairs
 
-        # Stage A: Self-supervised World-TTT (fit dynamics predictor + adapt LoRA memory/representations)
+        ttt_before, _, _, _ = _eval_train_snapshot()
+        val_before, val_pairs_before = _eval_holdout_val()
+
+        # Stage A: Self-supervised World-TTT strictly on physically sliced `train_eps`!
         if ttt_steps > 0:
             opt_ttt = torch.optim.AdamW(
                 [
@@ -690,31 +859,31 @@ class OnlineFieldLearner:
             for _ in range(int(ttt_steps)):
                 opt_ttt.zero_grad(set_to_none=True)
                 loss_acc = torch.zeros((), device=dev)
-                for (ep, t_s, t_v, _), a_base in zip(slices, base_anchors):
-                    L_tr = t_v - t_s
+                for ep_tr, a_base in zip(train_eps, base_anchors_tr):
+                    L_tr = int(ep_tr.cv_obs.shape[1])
                     with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=self.amp):
                         out_t = self.net.forward_seq(
-                            ep.cv_obs[:, t_s:t_v].to(dev),
-                            ep.mv_obs[:, t_s:t_v].to(dev),
-                            ep.pair[:, t_s:t_v].to(dev),
-                            ep.cm[:, t_s:t_v].to(dev),
-                            ep.mm[:, t_s:t_v].to(dev),
+                            ep_tr.cv_obs.to(dev),
+                            ep_tr.mv_obs.to(dev),
+                            ep_tr.pair.to(dev),
+                            ep_tr.cm.to(dev),
+                            ep_tr.mm.to(dev),
                             grad_ckpt=(dev.type == "cuda"),
                         )
                         mu, h_cv, zp = out_t[0], out_t[2], out_t[4]
-                    mm_tr = ep.mm[:, t_s:t_v].to(dev)
+                    mm_tr = ep_tr.mm.to(dev)
                     a_pol = torch.tanh(mu.float()) * mm_tr
-                    l_ttt = self._compute_ttt_loss(ep, h_cv.float(), zp.float(), ep.a_can[:, t_s:t_v].to(dev), t_s, t_v)
-                    l_kl = ((a_pol - a_base[:, :L_tr]).square() * mm_tr).sum() / mm_tr.sum().clamp_min(1.0)
-                    loss_acc = loss_acc + (l_ttt + 0.25 * self.kl_coef * l_kl) / float(len(slices))
+                    l_ttt = self._compute_ttt_loss(ep_tr, h_cv.float(), zp.float(), ep_tr.a_can.to(dev), 0, L_tr)
+                    l_kl = ((a_pol - a_base).square() * mm_tr).sum() / mm_tr.sum().clamp_min(1.0)
+                    loss_acc = loss_acc + (l_ttt + 0.25 * self.kl_coef * l_kl) / float(len(train_eps))
                 loss_acc.backward()
                 nn.utils.clip_grad_norm_(list(self.ttt_head.parameters()) + lora_params, 1.0)
                 opt_ttt.step()
 
-        # Re-baseline imagined cost & freeze Stage-A calibrated world features `(h_cv_cal, zp_cal)`!
-        _, _, imag_cal_before, _, cal_world_feats = _eval_snapshot()
+        # Re-baseline imagined cost & freeze Stage-A calibrated world features strictly on `train_eps`!
+        _, imag_cal_before, _, cal_world_feats = _eval_train_snapshot()
 
-        # Stage B: Safe Trust-Region Policy Adaptation (freeze World-TTT head & backbone memory; optimize planner LoRA ONLY!)
+        # Stage B: Safe Trust-Region Policy Adaptation strictly on physically sliced `train_eps`!
         if policy_steps > 0:
             for p in self.ttt_head.parameters():
                 p.requires_grad_(False)
@@ -729,24 +898,25 @@ class OnlineFieldLearner:
             for _ in range(int(policy_steps)):
                 opt_pol.zero_grad(set_to_none=True)
                 loss_acc = torch.zeros((), device=dev)
-                for idx_s, ((ep, t_s, t_v, T), a_base) in enumerate(zip(slices, base_anchors)):
+                for idx_s, (ep_tr, a_base) in enumerate(zip(train_eps, base_anchors_tr)):
+                    L_tr = int(ep_tr.cv_obs.shape[1])
                     with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=self.amp):
                         out_p = self.net.forward_seq(
-                            ep.cv_obs[:, t_s:T].to(dev),
-                            ep.mv_obs[:, t_s:T].to(dev),
-                            ep.pair[:, t_s:T].to(dev),
-                            ep.cm[:, t_s:T].to(dev),
-                            ep.mm[:, t_s:T].to(dev),
+                            ep_tr.cv_obs.to(dev),
+                            ep_tr.mv_obs.to(dev),
+                            ep_tr.pair.to(dev),
+                            ep_tr.cm.to(dev),
+                            ep_tr.mm.to(dev),
                             grad_ckpt=(dev.type == "cuda"),
                         )
                         mu = out_p[0]
-                    mm_all = ep.mm[:, t_s:T].to(dev)
-                    a_pol = torch.tanh(mu.float()) * mm_all
+                    mm_tr = ep_tr.mm.to(dev)
+                    a_pol = torch.tanh(mu.float()) * mm_tr
                     h_cal, z_cal = cal_world_feats[idx_s]
-                    l_imag = self._compute_imagined_cost(ep, h_cal, z_cal, a_pol, t_s, T)
-                    l_awr = self._compute_public_awr(ep, a_pol, t_s, T)
-                    l_kl = ((a_pol - a_base).square() * mm_all).sum() / mm_all.sum().clamp_min(1.0)
-                    loss_acc = loss_acc + (self.imag_coef * l_imag + self.awr_coef * l_awr + self.kl_coef * l_kl) / float(len(slices))
+                    l_imag = self._compute_imagined_cost(ep_tr, h_cal, z_cal, a_pol, 0, L_tr)
+                    l_awr = self._compute_public_awr(ep_tr, a_pol, 0, L_tr)
+                    l_kl = ((a_pol - a_base).square() * mm_tr).sum() / mm_tr.sum().clamp_min(1.0)
+                    loss_acc = loss_acc + (self.imag_coef * l_imag + self.awr_coef * l_awr + self.kl_coef * l_kl) / float(len(train_eps))
                 loss_acc.backward()
                 nn.utils.clip_grad_norm_(planner_lora_params, 1.0)
                 opt_pol.step()
@@ -756,15 +926,27 @@ class OnlineFieldLearner:
             for p in lora_params:
                 p.requires_grad_(True)
 
-        ttt_after, val_after, imag_after, mean_da, _ = _eval_snapshot(fixed_world=cal_world_feats)
+        # Snapshot fitted candidate LoRA BEFORE Stage-C holdout gate so tests/audits can inspect candidate weights
+        self.last_candidate_lora = extract_field_lora_state(self.net)
+        ttt_after, imag_after, mean_da, _ = _eval_train_snapshot(fixed_world=cal_world_feats)
+        val_after, val_pairs_after = _eval_holdout_val()
 
-        # Stage C: Shadow-Mode Safety Gate & Atomic Rollback
-        finite_ok = all(math.isfinite(v) for v in (ttt_after, val_after, imag_after, mean_da))
+        # Stage C: Independent Holdout Shadow-Mode Safety Gate & Atomic Rollback
+        holdout_verified = (
+            total_val_steps > 0
+            and val_pairs_before > 0
+            and val_pairs_after > 0
+            and math.isfinite(val_before)
+            and math.isfinite(val_after)
+        )
+        finite_ok = all(math.isfinite(v) for v in (ttt_after, imag_after, mean_da))
         delta_ok = mean_da <= self.max_delta_a
-        val_ok = val_after <= max(val_before * 1.15 + 0.05, 0.25)
-        if finite_ok and delta_ok and val_ok:
+        val_ok = holdout_verified and (val_after <= max(val_before * 1.15 + 0.05, 0.25))
+        if holdout_verified and finite_ok and delta_ok and val_ok:
             self._prev_safe_lora = copy.deepcopy(self._safe_lora)
             self._safe_lora = extract_field_lora_state(self.net)
+            self._prev_safe_ttt_head = copy.deepcopy(self._safe_ttt_head)
+            self._safe_ttt_head = {k: v.detach().cpu().clone() for k, v in self.ttt_head.state_dict().items()}
             report = FieldAdaptReport(
                 promoted=True,
                 reason="passed_shadow_gate",
@@ -777,28 +959,36 @@ class OnlineFieldLearner:
                 mean_delta_a=round(mean_da, 4),
                 n_episodes=len(episodes),
                 n_steps=total_steps,
+                holdout_verified=True,
+                val_steps=total_val_steps,
             )
         else:
             load_field_lora_state(self.net, self._safe_lora)
+            self.ttt_head.load_state_dict({k: v.to(dev) for k, v in self._safe_ttt_head.items()})
             reasons = []
+            if not holdout_verified:
+                reasons.append("unverifiable_insufficient_holdout")
             if not finite_ok:
                 reasons.append("non_finite")
             if not delta_ok:
                 reasons.append(f"delta_a={mean_da:.3f}>{self.max_delta_a:.3f}")
-            if not val_ok:
+            if holdout_verified and not val_ok:
                 reasons.append(f"val_ttt={val_after:.3f}>{val_before:.3f}")
+            prefix = "unverifiable:" if (not holdout_verified and finite_ok and delta_ok) else "rolled_back:"
             report = FieldAdaptReport(
                 promoted=False,
-                reason="rolled_back:" + ",".join(reasons),
+                reason=prefix + ",".join(reasons),
                 ttt_loss_before=round(ttt_before, 4),
                 ttt_loss_after=round(ttt_after, 4),
-                val_ttt_before=round(val_before, 4),
-                val_ttt_after=round(val_after, 4),
+                val_ttt_before=round(val_before, 4) if math.isfinite(val_before) else float("nan"),
+                val_ttt_after=round(val_after, 4) if math.isfinite(val_after) else float("nan"),
                 imag_cost_before=round(imag_cal_before, 4),
                 imag_cost_after=round(imag_after, 4),
                 mean_delta_a=round(mean_da, 4),
                 n_episodes=len(episodes),
                 n_steps=total_steps,
+                holdout_verified=holdout_verified,
+                val_steps=total_val_steps,
             )
         self.history.append(report)
         return report
@@ -808,6 +998,8 @@ class OnlineFieldLearner:
         if (not math.isfinite(cost_after)) or (cost_after > max(cost_before * float(max_ratio), cost_before + 1e-4)):
             self._safe_lora = copy.deepcopy(self._prev_safe_lora)
             load_field_lora_state(self.net, self._safe_lora)
+            self._safe_ttt_head = copy.deepcopy(self._prev_safe_ttt_head)
+            self.ttt_head.load_state_dict({k: v.to(self.device) for k, v in self._safe_ttt_head.items()})
             return False
         return True
 
