@@ -192,3 +192,64 @@ def test_m3_end_to_end_turbo_train_and_tree_rl():
     assert torch.isfinite(torch.tensor(st_b["l_world"])) and torch.isfinite(torch.tensor(st_r["l_ppo"]))
     assert float(pol.surprise_mod.surp_out[-1].weight.abs().max().item()) > 0.0
     assert float(pol.world_pred.edge_sens[-1].weight.abs().max().item()) > 0.0
+
+
+def test_m3_and_m2_short_window_le_max_lag_seq_vs_step_parity():
+    """Issue #165: window <= max_lag must keep forward_step bit-exact with forward_seq beyond frame `window`."""
+    from aio.m2_net import AIOM2Net
+
+    dev = torch.device("cpu")
+    lags = (1, 2, 4, 8, 16, 24, 32, 48)
+    B, T, ncv, nmv = 3, 161, 6, 3
+
+    for window in (32, 48, 49, 64):
+        torch.manual_seed(9847)
+        net = AIOM3Net(
+            d=32, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2, window=window, lags=lags, max_lag=48
+        ).to(dev)
+        net.eval()
+        cv_f = torch.randn(B, T, ncv, CF_M2, device=dev)
+        mv_f = torch.randn(B, T, nmv, MF_M2, device=dev)
+        pair = torch.zeros(B, T, ncv, nmv, device=dev)
+        cm = torch.ones(B, T, ncv, device=dev)
+        mm = torch.ones(B, T, nmv, device=dev)
+        with torch.inference_mode():
+            mu_seq, ls_seq, hcv_seq, hmv_seq, zp_seq, _, _ = net.forward_seq(cv_f, mv_f, pair, cm, mm)
+            st = None
+            mus, lss, hcvs, hmvs, zps = [], [], [], [], []
+            for t in range(T):
+                mu_t, ls_t, hcv_t, hmv_t, zp_t, st = net.forward_step(
+                    cv_f[:, t], mv_f[:, t], pair[:, t], cm[:, t], mm[:, t], st
+                )
+                mus.append(mu_t)
+                lss.append(ls_t)
+                hcvs.append(hcv_t)
+                hmvs.append(hmv_t)
+                zps.append(zp_t)
+            assert float((mu_seq - torch.stack(mus, dim=1)).abs().max().item()) < 1e-5
+            assert float((ls_seq - torch.stack(lss, dim=1)).abs().max().item()) < 1e-5
+            assert float((hcv_seq - torch.stack(hcvs, dim=1)).abs().max().item()) < 1e-4
+            assert float((hmv_seq - torch.stack(hmvs, dim=1)).abs().max().item()) < 1e-4
+            assert float((zp_seq - torch.stack(zps, dim=1)).abs().max().item()) < 1e-4
+
+    # Also verify AIOM2Net (which shares LayerCacheV3 / SpatialLagTemporalBlockV3) with window=32 < max_lag=48
+    torch.manual_seed(9847)
+    m2 = AIOM2Net(d=32, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2, window=32, lags=lags, max_lag=48).to(dev)
+    m2.eval()
+    cv_f = torch.randn(2, 80, ncv, CF_M2, device=dev)
+    mv_f = torch.randn(2, 80, nmv, MF_M2, device=dev)
+    pair = torch.zeros(2, 80, ncv, nmv, device=dev)
+    cm = torch.ones(2, 80, ncv, device=dev)
+    mm = torch.ones(2, 80, nmv, device=dev)
+    with torch.inference_mode():
+        mu_seq, _, hcv_seq, _, zp_seq, _ = m2.forward_seq(cv_f, mv_f, pair, cm, mm)
+        st = None
+        mus, hcvs, zps = [], [], []
+        for t in range(80):
+            mu_t, _, hcv_t, _, zp_t, st = m2.forward_step(cv_f[:, t], mv_f[:, t], pair[:, t], cm[:, t], mm[:, t], st)
+            mus.append(mu_t)
+            hcvs.append(hcv_t)
+            zps.append(zp_t)
+        assert float((mu_seq - torch.stack(mus, dim=1)).abs().max().item()) < 1e-5
+        assert float((hcv_seq - torch.stack(hcvs, dim=1)).abs().max().item()) < 1e-4
+        assert float((zp_seq - torch.stack(zps, dim=1)).abs().max().item()) < 1e-4
