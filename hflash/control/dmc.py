@@ -633,6 +633,8 @@ class DMCSolver:
         qp_retry_iters: int = 16,
         steady_retry_iters: int = 18,
         on_unconverged: Literal["approx", "hold", "raise"] = "approx",
+        rate_constraint_mode: Literal["box_approx", "slew_exact"] = "box_approx",
+        block_execution: Literal["zoh", "ramp"] = "zoh",
         integ: Optional[torch.Tensor] = None,
         zone_weight_ratio: Optional[torch.Tensor] = None,
     ) -> None:
@@ -651,6 +653,12 @@ class DMCSolver:
             )
         if on_unconverged not in ("approx", "hold", "raise"):
             raise ValueError(f"Invalid on_unconverged policy {on_unconverged!r}; expected 'approx', 'hold', or 'raise'")
+        if rate_constraint_mode not in ("box_approx", "slew_exact"):
+            raise ValueError(
+                f"Invalid rate_constraint_mode {rate_constraint_mode!r}; expected 'box_approx' or 'slew_exact'"
+            )
+        if block_execution not in ("zoh", "ramp"):
+            raise ValueError(f"Invalid block_execution {block_execution!r}; expected 'zoh' or 'ramp'")
         self.MT = _select_move_times(self.P, move_times)
         self.M = len(self.MT)
         self.ZL, self.ZDT = _select_zone_lags(self.P)
@@ -665,6 +673,8 @@ class DMCSolver:
         self.qp_retry_iters = int(qp_retry_iters)
         self.steady_retry_iters = int(steady_retry_iters)
         self.on_unconverged: Literal["approx", "hold", "raise"] = on_unconverged
+        self.rate_constraint_mode: Literal["box_approx", "slew_exact"] = rate_constraint_mode
+        self.block_execution: Literal["zoh", "ramp"] = block_execution
 
         self.S = S[:, : self.P + 1].detach().clone()
         self.integ = (
@@ -717,25 +727,77 @@ class DMCSolver:
         self.last_qp_kkt_residual: Optional[torch.Tensor] = None
         self.last_feasible: Optional[torch.Tensor] = None
         self.last_action_source: Optional[torch.Tensor] = None  # 0=exact_kkt, 1=approx_budget, 2=hold_fallback
+        self.last_inter_knot_slew_violated: Optional[torch.Tensor] = None
+        self.last_post_clamped_knots: Optional[torch.Tensor] = None
+        self.last_plan_timing_executable: Optional[torch.Tensor] = None
 
     def _build_dynamic_matrices(self, S: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         B, _, ncv, nmv = S.shape
         P, M = self.P, self.M
         s64 = S[:, 1 : P + 1].double()  # (B, P, ncv, nmv), lag 1..P
-        # A_dU: (B, P, ncv, M, nmv)
+        # A_dU: (B, P, ncv, M, nmv) matching declared `block_execution` timing ('zoh' vs 'ramp')
         A_dU = torch.zeros(B, P, ncv, M, nmv, dtype=torch.float64, device=self.device)
-        for j, tj in enumerate(self.MT):
-            A_dU[:, tj:, :, j, :] = s64[:, : P - tj]
-        A_dU_flat = A_dU.reshape(B, P * ncv, M * nmv)
-        A_X = (A_dU_flat @ self._D).reshape(B, P, ncv, M * nmv)
-
         Az_dU = torch.zeros(B, len(self.ZL), ncv, M, nmv, dtype=torch.float64, device=self.device)
-        for i, tz in enumerate(self.ZL):
+        if self.block_execution == "zoh":
             for j, tj in enumerate(self.MT):
-                if tj < tz:
-                    Az_dU[:, i, :, j, :] = s64[:, tz - tj - 1]
+                A_dU[:, tj:, :, j, :] = s64[:, : P - tj]
+            for i, tz in enumerate(self.ZL):
+                for j, tj in enumerate(self.MT):
+                    if tj < tz:
+                        Az_dU[:, i, :, j, :] = s64[:, tz - tj - 1]
+        else:
+            # Piecewise-linear constant-rate blocking: dU_j distributed uniformly across steps (t_{j-1}, t_j]
+            for j, tj in enumerate(self.MT):
+                s_start = 0 if j == 0 else (self.MT[j - 1] + 1)
+                gap = float(tj - s_start + 1)
+                for s_step in range(s_start, tj + 1):
+                    A_dU[:, s_step:, :, j, :] += s64[:, : P - s_step] / gap
+            for i, tz in enumerate(self.ZL):
+                for j, tj in enumerate(self.MT):
+                    s_start = 0 if j == 0 else (self.MT[j - 1] + 1)
+                    gap = float(tj - s_start + 1)
+                    for s_step in range(s_start, min(tj + 1, tz)):
+                        Az_dU[:, i, :, j, :] += s64[:, tz - s_step - 1] / gap
+        A_X = (A_dU.reshape(B, P * ncv, M * nmv) @ self._D).reshape(B, P, ncv, M * nmv)
         Az_X = (Az_dU.reshape(B, len(self.ZL) * ncv, M * nmv) @ self._D).reshape(B, len(self.ZL), ncv, M * nmv)
         return A_X, Az_X
+
+    @torch.no_grad()
+    def expand_plan(self, X_knots: torch.Tensor, horizon: int) -> torch.Tensor:
+        """Expand knot cumulative positions `X_knots (B, M, nmv)` to step-by-step `(B, horizon, nmv)`
+        matching `self.block_execution` ('zoh' piecewise-constant hold vs 'ramp' constant-rate blocking)."""
+        H_out = int(horizon)
+        B, M, nmv = X_knots.shape
+        if M != self.M:
+            raise ValueError(f"Expected {self.M} move knots, got {M}")
+        dev, dt = X_knots.device, X_knots.dtype
+        if self.block_execution == "zoh":
+            mt = torch.tensor(self.MT, device=dev, dtype=torch.long)
+            t_arr = torch.arange(H_out, device=dev, dtype=torch.long)
+            j_idx = (torch.searchsorted(mt, t_arr, right=True) - 1).clamp_min(0)
+            out = X_knots[:, j_idx, :]
+            if self.MT[0] > 0:
+                out = torch.where((t_arr < self.MT[0])[None, :, None], torch.zeros_like(out), out)
+            return out.contiguous()
+        out = torch.empty((B, H_out, nmv), device=dev, dtype=dt)
+        x_prev = torch.zeros((B, nmv), device=dev, dtype=dt)
+        t_filled = 0
+        for j, tj in enumerate(self.MT):
+            s_start = 0 if j == 0 else (self.MT[j - 1] + 1)
+            gap = float(tj - s_start + 1)
+            xj = X_knots[:, j, :]
+            dx = xj - x_prev
+            hi_t = min(tj + 1, H_out)
+            for t_step in range(s_start, hi_t):
+                alpha = float(t_step - s_start + 1) / gap
+                out[:, t_step, :] = x_prev + alpha * dx
+            t_filled = max(t_filled, hi_t)
+            x_prev = xj
+            if t_filled >= H_out:
+                break
+        if t_filled < H_out:
+            out[:, t_filled:, :] = x_prev[:, None, :]
+        return out.contiguous()
 
     def update_model(
         self,
@@ -1297,7 +1359,16 @@ class DMCSolver:
             slew_v = torch.full((B, self.nmv), float(slew_scale), dtype=torch.float64, device=self.device)
         slew_v = slew_v.clamp_min(1e-9)
 
-        steps_avail = (self._MT_t + 1.0)[None, :, None] * slew_v[:, None, :]  # (B, M, nmv)
+        d_max_exec_m = (
+            torch.ones_like(self._mt_gaps)[None, :, None]
+            if self.block_execution == "zoh"
+            else self._mt_gaps[None, :, None]
+        ) * slew_v[:, None, :] * m64[:, None, :]  # (B, M, nmv)
+        d_max_exec = d_max_exec_m.reshape(B, self.M * self.nmv)
+        if self.rate_constraint_mode == "slew_exact":
+            steps_avail = d_max_exec_m.cumsum(dim=1)  # (B, M, nmv)
+        else:
+            steps_avail = (self._MT_t + 1.0)[None, :, None] * slew_v[:, None, :]  # (B, M, nmv)
         u_lo_m = u_lo_rel.double()[:, None, :]
         u_hi_m = u_hi_rel.double()[:, None, :]
         # If currently outside newly narrowed MV limits, move back at slew rate without infeasibility
@@ -1317,6 +1388,7 @@ class DMCSolver:
         ret_all = torch.zeros(B, dtype=torch.bool, device=self.device)
         iters_all = torch.zeros(B, dtype=torch.long, device=self.device)
         res_all = torch.zeros(B, dtype=torch.float64, device=self.device)
+        tol_rel_qp = 1e-5 if (self._use_cuda_f32_gemm and (self.M * self.nmv) > LU_MAX) else 1e-9
         if bool(need.any()):
             idx_n = need.nonzero().flatten()
             n_need = int(idx_n.numel())
@@ -1339,7 +1411,7 @@ class DMCSolver:
             kkt_res_n = torch.zeros(n_need, dtype=torch.float64, device=self.device)
             damped_prev = torch.zeros(n_need, dtype=torch.bool, device=self.device)
             active = torch.arange(n_need, device=self.device)
-            tol_rel = 1e-5 if (self._use_cuda_f32_gemm and (self.M * self.nmv) > LU_MAX) else 1e-9
+            tol_rel = tol_rel_qp
 
             def _qp_obj_grad(
                 idx_a: torch.Tensor, xc_a: torch.Tensor
@@ -1604,6 +1676,259 @@ class DMCSolver:
             iters_all[idx_n] = iters_used_n
             res_all[idx_n] = kkt_res_n
             X = X.index_copy(0, idx_n, xc_cur)
+
+        # In `slew_exact` mode, any row whose box-QP optimum already satisfies |D @ X| <= d_max_exec
+        # is mathematically the exact global KKT optimum of the full rate-constrained QP (lam_d = 0).
+        # Only rows violating inter-knot slew (or unconverged in box-QP) enter diagonal-scaled QPALM!
+        if self.rate_constraint_mode == "slew_exact":
+            D_t = D.T
+            dX_box = X @ D_t
+            need_al = (~conv_all) | (dX_box.abs() > d_max_exec + 1e-9).any(-1)
+            if bool(need_al.any()):
+                idx_al = need_al.nonzero().flatten()
+                n_al = int(idx_al.numel())
+                Hal, gal, loal, hial, dmal = H[idx_al], g[idx_al], lo[idx_al], hi[idx_al], d_max_exec[idx_al]
+                Azal = Az[idx_al] if has_zone and Az is not None else None
+                Azal32 = Az32[idx_al] if (has_zone and Az32 is not None) else None
+                zlal = zlo_g[idx_al] if has_zone and zlo_g is not None else None
+                zhal = zhi_g[idx_al] if has_zone and zhi_g is not None else None
+                zfal = zon_flat[idx_al] if has_zone and zon_flat is not None else None
+                hzal = hz_thresh[idx_al] if has_zone and hz_thresh is not None else None
+
+                # Per-variable diagonal penalty scaling matching H and D^{-T} H D^{-1}
+                h_diag_x = Hal.diagonal(dim1=-2, dim2=-1).abs().clamp_min(1.0)
+                h_diag_d = H_du_diag[idx_al].abs().clamp_min(1.0)
+                rho_x_n = 10.0 * h_diag_x
+                rho_d_n = 10.0 * h_diag_d
+                rho_x_cap = 1e6 * h_diag_x
+                rho_d_cap = 1e6 * h_diag_d
+                lx_n = torch.zeros((n_al, self.M * self.nmv), dtype=torch.float64, device=self.device)
+                ld_n = torch.zeros_like(lx_n)
+                xc_al = torch.minimum(torch.maximum(X[idx_al], loal), hial)
+                done_al = torch.zeros(n_al, dtype=torch.bool, device=self.device)
+                p_done_al = torch.zeros(n_al, dtype=torch.bool, device=self.device)
+                ret_al = torch.zeros(n_al, dtype=torch.bool, device=self.device)
+                it_al = torch.zeros(n_al, dtype=torch.long, device=self.device)
+                kkt_al = torch.zeros(n_al, dtype=torch.float64, device=self.device)
+                act_al = torch.arange(n_al, device=self.device)
+
+                def _al_eval_diag(
+                    ia: torch.Tensor,
+                    xa: torch.Tensor,
+                    rx_w: torch.Tensor,
+                    rd_w: torch.Tensor,
+                    lxa: torch.Tensor,
+                    lda: torch.Tensor,
+                    *,
+                    need_hess: bool = False,
+                ) -> tuple[
+                    torch.Tensor,
+                    torch.Tensor,
+                    Optional[torch.Tensor],
+                    torch.Tensor,
+                    torch.Tensor,
+                    torch.Tensor,
+                    torch.Tensor,
+                    torch.Tensor,
+                    torch.Tensor,
+                ]:
+                    Hb, gb = Hal[ia], gal[ia]
+                    Hx = (Hb @ xa.unsqueeze(-1)).squeeze(-1)
+                    obj_f = 0.5 * (xa * Hx).sum(-1) - (gb * xa).sum(-1)
+                    gf = Hx - gb
+                    Hf: Optional[torch.Tensor] = Hb if need_hess else None
+                    if has_zone and Azal is not None and zlal is not None and zhal is not None and zfal is not None and hzal is not None:
+                        zla, zha, zfa, hza = zlal[ia], zhal[ia], zfal[ia], hzal[ia]
+                        if self._use_cuda_f32_gemm and Azal32 is not None:
+                            Aza32 = Azal32[ia]
+                            pza = (Aza32 @ xa.float().unsqueeze(-1)).squeeze(-1).double()
+                        else:
+                            Aza = Azal[ia]
+                            pza = (Aza @ xa.unsqueeze(-1)).squeeze(-1)
+                        zlo_a = (pza < zla) & zfa
+                        zhi_a = (pza > zha) & zfa
+                        z_act = zlo_a | zhi_a
+                        z_s = torch.where(zlo_a, pza - zla, torch.where(zhi_a, pza - zha, torch.zeros_like(pza)))
+                        z_v = z_s.abs()
+                        if self.huber_delta > 0:
+                            z_pen = torch.where(z_v <= hza, 0.5 * z_v * z_v, hza * (z_v - 0.5 * hza))
+                            z_d = torch.clamp(z_s, min=-hza, max=hza) * z_act.double()
+                            z_dd = (z_act & (z_v <= hza)).double()
+                        else:
+                            z_pen = 0.5 * z_v * z_v
+                            z_d = z_s
+                            z_dd = z_act.double()
+                        obj_f = obj_f + z_pen.sum(-1)
+                        if self._use_cuda_f32_gemm and Azal32 is not None:
+                            gf = gf + (Aza32.transpose(1, 2) @ z_d.float().unsqueeze(-1)).squeeze(-1).double()
+                            if need_hess and Hf is not None:
+                                Aq32 = Aza32 * z_dd.float()[:, :, None]
+                                Hf = Hf + (Aq32.transpose(1, 2) @ Aq32).double()
+                        else:
+                            gf = gf + (Aza.transpose(1, 2) @ z_d.unsqueeze(-1)).squeeze(-1)
+                            if need_hess and Hf is not None:
+                                Aq = Aza * z_dd[:, :, None]
+                                Hf = Hf + Aq.transpose(1, 2) @ Aq
+                    loa, hia, dma = loal[ia], hial[ia], dmal[ia]
+                    vx = xa + lxa / rx_w
+                    rx = vx - torch.minimum(torch.maximum(vx, loa), hia)
+                    ax = (vx < loa) | (vx > hia)
+                    dxa = xa @ D_t
+                    vd = dxa + lda / rd_w
+                    rd = vd - torch.minimum(torch.maximum(vd, -dma), dma)
+                    ad = (vd < -dma) | (vd > dma)
+                    Lv = obj_f + 0.5 * ((rx_w * rx * rx).sum(-1) + (rd_w * rd * rd).sum(-1))
+                    gL = gf + rx_w * rx + (rd_w * rd) @ D
+                    return Lv, gL, Hf, gf, dxa, rx, rd, ax, ad
+
+                total_al_iters = self.qp_iters + self.qp_retry_iters
+                prim_snap_al = False
+                for out_it in range(total_al_iters):
+                    if act_al.numel() == 0:
+                        break
+                    if out_it == self.qp_iters:
+                        p_done_al = done_al.clone()
+                        prim_snap_al = True
+                        ret_al[act_al] = True
+
+                    # Inner exact Semismooth Newton solve of min_X L_rho(X)
+                    sub = act_al
+                    for _inn in range(20):
+                        if sub.numel() == 0:
+                            break
+                        xs, rxs, rds, lxs, lds = xc_al[sub], rho_x_n[sub], rho_d_n[sub], lx_n[sub], ld_n[sub]
+                        L0, gL0, Hf0, gf0, _, _, _, ax0, ad0 = _al_eval_diag(
+                            sub, xs, rxs, rds, lxs, lds, need_hess=True
+                        )
+                        assert Hf0 is not None
+                        in_tol = 1e-11 * (gf0.abs().amax(-1) + lxs.abs().amax(-1) + lds.abs().amax(-1) + 1.0)
+                        in_ok = gL0.abs().amax(-1) <= in_tol
+                        if bool(in_ok.any()):
+                            keep_in = ~in_ok
+                            if not bool(keep_in.any()):
+                                break
+                            sub = sub[keep_in]
+                            xs, rxs, rds, lxs, lds = xs[keep_in], rxs[keep_in], rds[keep_in], lxs[keep_in], lds[keep_in]
+                            L0, gL0, Hf0, in_tol, ax0, ad0 = (
+                                L0[keep_in],
+                                gL0[keep_in],
+                                Hf0[keep_in],
+                                in_tol[keep_in],
+                                ax0[keep_in],
+                                ad0[keep_in],
+                            )
+                        HL = (
+                            Hf0
+                            + torch.diag_embed(rxs * ax0.double())
+                            + (D_t[None, :, :] * (rds * ad0.double())[:, None, :]) @ D[None, :, :]
+                        )
+                        step = -_fast_spd(HL, gL0)
+                        s0 = (gL0 * step).sum(-1)
+                        x1 = xs + step
+                        L1, gL1 = _al_eval_diag(sub, x1, rxs, rds, lxs, lds, need_hess=False)[:2]
+                        s1 = (gL1 * step).sum(-1)
+                        acc1 = (gL1.abs().amax(-1) <= in_tol) | ((s1 <= 0.0) & (L1 <= L0 + 1e-13 * (L0.abs() + 1.0)))
+                        x_next = x1
+                        if bool((~acc1).any()):
+                            ls_m = ~acc1
+                            sub_ls = sub[ls_m]
+                            x0_ls, d_ls = xs[ls_m], step[ls_m]
+                            rxs_ls, rds_ls, lxs_ls, lds_ls = rxs[ls_m], rds[ls_m], lxs[ls_m], lds[ls_m]
+                            a_br = torch.zeros(sub_ls.numel(), dtype=torch.float64, device=self.device)
+                            b_br = torch.ones_like(a_br)
+                            sa_br = s0[ls_m]
+                            sb_br = s1[ls_m]
+                            ls_done = sa_br >= 0.0
+                            alpha_best = torch.where(L1[ls_m] < L0[ls_m], b_br, a_br)
+                            best_L = torch.minimum(L0[ls_m], L1[ls_m])
+                            tol_ls = 1e-11 * (sa_br.abs() + 1.0)
+                            for ls_k in range(18):
+                                if bool(ls_done.all()):
+                                    break
+                                denom = sb_br - sa_br
+                                span = b_br - a_br
+                                a_sec = torch.where(
+                                    denom > 1e-15,
+                                    a_br - sa_br * span / denom.clamp_min(1e-15),
+                                    0.5 * (a_br + b_br),
+                                )
+                                al = torch.clamp(a_sec, min=a_br + 1e-12 * span, max=b_br - 1e-12 * span)
+                                if ls_k % 5 == 4:
+                                    al = 0.5 * (a_br + b_br)
+                                La, gLa = _al_eval_diag(
+                                    sub_ls, x0_ls + al[:, None] * d_ls, rxs_ls, rds_ls, lxs_ls, lds_ls, need_hess=False
+                                )[:2]
+                                sla = (gLa * d_ls).sum(-1)
+                                imp = (~ls_done) & (La < best_L)
+                                alpha_best = torch.where(imp, al, alpha_best)
+                                best_L = torch.where(imp, La, best_L)
+                                go_r = (~ls_done) & (sla < 0.0)
+                                go_l = (~ls_done) & (sla >= 0.0)
+                                a_br = torch.where(go_r, al, a_br)
+                                sa_br = torch.where(go_r, sla, sa_br)
+                                b_br = torch.where(go_l, al, b_br)
+                                sb_br = torch.where(go_l, sla, sb_br)
+                                ls_done = ls_done | (sla.abs() <= tol_ls) | ((b_br - a_br) <= 1e-13)
+                            x_next = x_next.clone()
+                            x_next[ls_m] = x0_ls + alpha_best[:, None] * d_ls
+                        xc_al[sub] = x_next
+
+                    # Outer dual update & exact primal-dual KKT check
+                    rxa, rda = rho_x_n[act_al], rho_d_n[act_al]
+                    _, _, _, gfa, dxa, rxa_r, rda_r, _, _ = _al_eval_diag(
+                        act_al, xc_al[act_al], rxa, rda, lx_n[act_al], ld_n[act_al], need_hess=False
+                    )
+                    lx_new = rxa * rxa_r
+                    ld_new = rda * rda_r
+                    lx_n[act_al] = lx_new
+                    ld_n[act_al] = ld_new
+                    it_al[act_al] = out_it + 1
+
+                    loa, hia, dma = loal[act_al], hial[act_al], dmal[act_al]
+                    px = (xc_al[act_al] - torch.minimum(torch.maximum(xc_al[act_al], loa), hia)).abs().amax(-1)
+                    pd = (dxa - torch.minimum(torch.maximum(dxa, -dma), dma)).abs().amax(-1)
+                    p_res = torch.maximum(px, pd)
+                    g_sc = gfa.abs().amax(-1) + lx_new.abs().amax(-1) + ld_new.abs().amax(-1) + 1.0
+                    d_res = (gfa + lx_new + ld_new @ D).abs().amax(-1) / g_sc
+                    kkt_r = torch.maximum(p_res, d_res)
+                    kkt_al[act_al] = kkt_r
+                    ok_a = kkt_r <= tol_rel_qp
+                    if bool(ok_a.any()):
+                        done_al[act_al[ok_a]] = True
+                        keep_a = ~ok_a
+                        if not bool(keep_a.any()):
+                            act_al = act_al[:0]
+                            break
+                        act_al = act_al[keep_a]
+                    rho_x_n[act_al] = torch.minimum(rho_x_n[act_al] * 10.0, rho_x_cap[act_al])
+                    rho_d_n[act_al] = torch.minimum(rho_d_n[act_al] * 10.0, rho_d_cap[act_al])
+
+                if act_al.numel() > 0:
+                    rxa, rda = rho_x_n[act_al], rho_d_n[act_al]
+                    _, _, _, gfa, dxa, _, _, _, _ = _al_eval_diag(
+                        act_al, xc_al[act_al], rxa, rda, lx_n[act_al], ld_n[act_al], need_hess=False
+                    )
+                    loa, hia, dma = loal[act_al], hial[act_al], dmal[act_al]
+                    px = (xc_al[act_al] - torch.minimum(torch.maximum(xc_al[act_al], loa), hia)).abs().amax(-1)
+                    pd = (dxa - torch.minimum(torch.maximum(dxa, -dma), dma)).abs().amax(-1)
+                    p_res = torch.maximum(px, pd)
+                    g_sc = gfa.abs().amax(-1) + lx_n[act_al].abs().amax(-1) + ld_n[act_al].abs().amax(-1) + 1.0
+                    d_res = (gfa + lx_n[act_al] + ld_n[act_al] @ D).abs().amax(-1) / g_sc
+                    kkt_r = torch.maximum(p_res, d_res)
+                    kkt_al[act_al] = kkt_r
+                    ok_a = kkt_r <= tol_rel_qp
+                    if bool(ok_a.any()):
+                        done_al[act_al[ok_a]] = True
+                if not prim_snap_al:
+                    p_done_al = done_al.clone()
+
+                conv_all[idx_al] = done_al
+                pconv_all[idx_al] = p_done_al
+                ret_all[idx_al] = ret_al
+                iters_all[idx_al] = it_al
+                res_all[idx_al] = kkt_al
+                X = X.index_copy(0, idx_al, xc_al)
+
         self.last_qp_converged = conv_all
         self.last_qp_primary_converged = pconv_all
         self.last_qp_retried = ret_all
@@ -1634,25 +1959,60 @@ class DMCSolver:
 
         self.last_action_source = action_source
 
-        if full_plan:
-            X_m = X.view(B, self.M, self.nmv)
-            # Enforce exact inter-knot slew reachability |X_m - X_{m-1}| <= (MT[m] - MT[m-1]) * slew_v
-            if self.M > 1:
-                x_prev = X_m[:, 0]
+        # Audit inter-knot slew violations, post-clamped knots, and returned-plan timing executability
+        # separately from QP KKT convergence (#220).
+        X_qp_m = X.view(B, self.M, self.nmv)
+        dX_qp_m = X_qp_m.clone()
+        if self.M > 1:
+            dX_qp_m[:, 1:] = X_qp_m[:, 1:] - X_qp_m[:, :-1]
+        viol_pre_clamp = (dX_qp_m.abs() > d_max_exec_m + 1e-7).any(dim=(-2, -1))
+
+        X_plan_m = X_qp_m
+        if self.M > 1:
+            if self.rate_constraint_mode == "box_approx":
+                x_prev = X_qp_m[:, 0]
                 out_knots = [x_prev]
                 for mi in range(1, self.M):
                     max_d = self._mt_gaps[mi] * slew_v
-                    xm_c = torch.minimum(torch.maximum(X_m[:, mi], x_prev - max_d), x_prev + max_d)
+                    xm_c = torch.minimum(torch.maximum(X_qp_m[:, mi], x_prev - max_d), x_prev + max_d)
                     xm_c = torch.minimum(torch.maximum(xm_c, lo_m[:, mi]), hi_m[:, mi])
                     out_knots.append(xm_c)
                     x_prev = xm_c
-                X_m = torch.stack(out_knots, dim=1)
+                X_plan_m = torch.stack(out_knots, dim=1)
+            elif bool((~conv_all).any()) and self.on_unconverged == "approx":
+                # Unconverged approx rows in slew_exact: project forward onto timing-executable limits
+                x_prev = X_qp_m[:, 0]
+                out_knots = [x_prev]
+                for mi in range(1, self.M):
+                    max_d = d_max_exec_m[:, mi]
+                    xm_c = torch.minimum(torch.maximum(X_qp_m[:, mi], x_prev - max_d), x_prev + max_d)
+                    xm_c = torch.minimum(torch.maximum(xm_c, lo_m[:, mi]), hi_m[:, mi])
+                    out_knots.append(xm_c)
+                    x_prev = xm_c
+                X_clamped_m = torch.stack(out_knots, dim=1)
+                X_plan_m = torch.where(conv_all[:, None, None], X_qp_m, X_clamped_m)
+
+        post_clamped = (X_plan_m - X_qp_m).abs().amax(dim=-1) > 1e-9  # (B, M)
+        self.last_post_clamped_knots = post_clamped
+        self.last_inter_knot_slew_violated = viol_pre_clamp | post_clamped.any(dim=-1)
+
+        X_step_chk = self.expand_plan(X_plan_m, int(self.MT[-1]) + 1)
+        du_step_chk = X_step_chk.clone()
+        if X_step_chk.shape[1] > 1:
+            du_step_chk[:, 1:] = X_step_chk[:, 1:] - X_step_chk[:, :-1]
+        self.last_plan_timing_executable = (
+            torch.isfinite(X_step_chk).all(dim=(-2, -1))
+            & (du_step_chk.abs() <= slew_v[:, None, :] + 1e-7).all(dim=(-2, -1))
+            & ((X_plan_m >= lo_m - 1e-7) & (X_plan_m <= hi_m + 1e-7)).all(dim=(-2, -1))
+        )
+
+        if full_plan:
             feas_m = (
-                torch.isfinite(X_m).all(dim=(-2, -1))
-                & ((X_m >= lo_m - 1e-7) & (X_m <= hi_m + 1e-7)).all(dim=(-2, -1))
+                torch.isfinite(X_plan_m).all(dim=(-2, -1))
+                & ((X_plan_m >= lo_m - 1e-7) & (X_plan_m <= hi_m + 1e-7)).all(dim=(-2, -1))
             )
             self.last_feasible = feas_m
-            return X_m.to(self.dtype)
+            return X_plan_m.to(self.dtype)
         # First move in [-slew_v, slew_v], normalized to [-1, 1] action units
         x0 = X[:, : self.nmv]
         move0 = (x0 / slew_v).clamp(-1.0, 1.0) * m64
@@ -1664,11 +2024,13 @@ class DMCSolver:
         return move0.to(self.dtype)
 
     def last_step_audit(self) -> dict[str, Any]:
-        """Return a JSON-safe per-layer convergence, retry, and feasibility summary for the last `solve()`."""
+        """Return a JSON-safe per-layer convergence, retry, rate-constraint, and feasibility summary for the last `solve()`."""
         if self.last_qp_converged is None or self.last_steady_converged is None:
             return {
                 "called": False,
                 "policy": self.on_unconverged,
+                "rate_constraint_mode": self.rate_constraint_mode,
+                "block_execution": self.block_execution,
                 "steady_budget": [self.steady_iters, self.steady_retry_iters],
                 "qp_budget": [self.qp_iters, self.qp_retry_iters],
             }
@@ -1676,10 +2038,19 @@ class DMCSolver:
         q_conv = self.last_qp_converged
         src = self.last_action_source
         feas = self.last_feasible
+        slew_viol = self.last_inter_knot_slew_violated
+        clamped = self.last_post_clamped_knots
+        timing_ok = self.last_plan_timing_executable
+        slew_viol_cnt = int(slew_viol.sum().item()) if slew_viol is not None else 0
+        clamped_cnt = int(clamped.sum().item()) if clamped is not None else 0
+        timing_bad_cnt = int((~timing_ok).sum().item()) if timing_ok is not None else 0
+        exact_conv = bool((s_conv & q_conv).all().item())
         return {
             "called": True,
             "n_units": int(self.B),
             "policy": self.on_unconverged,
+            "rate_constraint_mode": self.rate_constraint_mode,
+            "block_execution": self.block_execution,
             "steady_budget": [self.steady_iters, self.steady_retry_iters],
             "qp_budget": [self.qp_iters, self.qp_retry_iters],
             "steady_unconverged": int((~s_conv).sum().item()),
@@ -1705,7 +2076,17 @@ class DMCSolver:
             "approx_actions": int((src == 1).sum().item()) if src is not None else 0,
             "fallback_actions": int((src == 2).sum().item()) if src is not None else 0,
             "infeasible_actions": int((~feas).sum().item()) if feas is not None else 0,
-            "exact_converged": bool((s_conv & q_conv).all().item()),
+            "inter_knot_slew_violated": slew_viol_cnt,
+            "post_clamped_knots": clamped_cnt,
+            "plan_timing_inexecutable": timing_bad_cnt,
+            "exact_converged": exact_conv,
+            "rate_constrained_exact": bool(
+                exact_conv
+                and self.rate_constraint_mode == "slew_exact"
+                and slew_viol_cnt == 0
+                and clamped_cnt == 0
+                and timing_bad_cnt == 0
+            ),
         }
 
 
@@ -1728,11 +2109,16 @@ class SolverAuditTracker:
         self.approx_actions: int = 0
         self.fallback_actions: int = 0
         self.infeasible_actions: int = 0
+        self.inter_knot_slew_violated: int = 0
+        self.post_clamped_knots: int = 0
+        self.plan_timing_inexecutable: int = 0
         self.max_steady_iters_used: int = 0
         self.max_qp_iters_used: int = 0
         self.max_steady_kkt_residual: float = 0.0
         self.max_qp_kkt_residual: float = 0.0
         self.policy: str = "approx"
+        self.rate_constraint_mode: str = "box_approx"
+        self.block_execution: str = "zoh"
         self.steady_budget: list[int] = [6, 18]
         self.qp_budget: list[int] = [8, 16]
         self._per_unit_unconv: Optional[list[int]] = None
@@ -1777,7 +2163,15 @@ class SolverAuditTracker:
             self.exact_actions += B
         if solver.last_feasible is not None:
             self.infeasible_actions += int((~solver.last_feasible).sum().item())
+        if solver.last_inter_knot_slew_violated is not None:
+            self.inter_knot_slew_violated += int(solver.last_inter_knot_slew_violated.sum().item())
+        if solver.last_post_clamped_knots is not None:
+            self.post_clamped_knots += int(solver.last_post_clamped_knots.sum().item())
+        if solver.last_plan_timing_executable is not None:
+            self.plan_timing_inexecutable += int((~solver.last_plan_timing_executable).sum().item())
         self.policy = str(solver.on_unconverged)
+        self.rate_constraint_mode = str(solver.rate_constraint_mode)
+        self.block_execution = str(solver.block_execution)
         self.steady_budget = [int(solver.steady_iters), int(solver.steady_retry_iters)]
         self.qp_budget = [int(solver.qp_iters), int(solver.qp_retry_iters)]
         if self._per_unit_unconv is None or len(self._per_unit_unconv) != B:
@@ -1790,6 +2184,8 @@ class SolverAuditTracker:
         return {
             "solver_version": "dmc-kkt-v2",
             "policy": self.policy,
+            "rate_constraint_mode": self.rate_constraint_mode,
+            "block_execution": self.block_execution,
             "steady_budget": list(self.steady_budget),
             "qp_budget": list(self.qp_budget),
             "unit_steps": int(self.unit_steps),
@@ -1804,10 +2200,20 @@ class SolverAuditTracker:
             "approx_actions": int(self.approx_actions),
             "fallback_actions": int(self.fallback_actions),
             "infeasible_actions": int(self.infeasible_actions),
+            "inter_knot_slew_violated": int(self.inter_knot_slew_violated),
+            "post_clamped_knots": int(self.post_clamped_knots),
+            "plan_timing_inexecutable": int(self.plan_timing_inexecutable),
             "max_steady_iters_used": int(self.max_steady_iters_used),
             "max_qp_iters_used": int(self.max_qp_iters_used),
             "max_steady_kkt_residual": float(self.max_steady_kkt_residual),
             "max_qp_kkt_residual": float(self.max_qp_kkt_residual),
             "exact_converged": bool(self.any_unconverged == 0),
+            "rate_constrained_exact": bool(
+                self.any_unconverged == 0
+                and self.rate_constraint_mode == "slew_exact"
+                and self.inter_knot_slew_violated == 0
+                and self.post_clamped_knots == 0
+                and self.plan_timing_inexecutable == 0
+            ),
             "per_unit_unconverged": list(self._per_unit_unconv) if self._per_unit_unconv is not None else [],
         }
