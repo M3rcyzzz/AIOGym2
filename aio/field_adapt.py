@@ -364,6 +364,35 @@ class FieldEpisode:
     unit_ids: Optional[tuple[str, ...]] = None   # stable per-unit identifiers (len == B)
     time_index: Optional[torch.Tensor] = None    # (T,) int64 source step indices along stream timeline
 
+    def clone(self) -> "FieldEpisode":
+        """Create an isolated private copy with detached cloned tensors and copied provenance metadata (#199)."""
+        return FieldEpisode(
+            cv_obs=self.cv_obs.detach().clone(),
+            mv_obs=self.mv_obs.detach().clone(),
+            pair=self.pair.detach().clone(),
+            cm=self.cm.detach().clone(),
+            mm=self.mm.detach().clone(),
+            a_can=self.a_can.detach().clone(),
+            y_band=self.y_band.detach().clone(),
+            tgt_band=self.tgt_band.detach().clone(),
+            lo_rel_b=self.lo_rel_b.detach().clone(),
+            hi_rel_b=self.hi_rel_b.detach().clone(),
+            band_over_tol=self.band_over_tol.detach().clone(),
+            is_trk=self.is_trk.detach().clone(),
+            is_zon=self.is_zon.detach().clone(),
+            known=self.known.detach().clone(),
+            prio=self.prio.detach().clone(),
+            step_cost=self.step_cost.detach().clone(),
+            units=str(self.units),
+            coord_offset=self.coord_offset.detach().clone() if self.coord_offset is not None else None,
+            seg_id=self.seg_id.detach().clone() if self.seg_id is not None else None,
+            a_prop_can=self.a_prop_can.detach().clone() if self.a_prop_can is not None else None,
+            cv_age_steps=self.cv_age_steps.detach().clone() if self.cv_age_steps is not None else None,
+            source_id=str(self.source_id) if self.source_id is not None else None,
+            unit_ids=tuple(str(u) for u in self.unit_ids) if self.unit_ids is not None else None,
+            time_index=self.time_index.detach().clone() if self.time_index is not None else None,
+        )
+
     def slice_time(self, t0: int, t1: int) -> "FieldEpisode":
         """Physically slice `[t0, t1)` along the time axis while preserving source provenance & timeline indices."""
         return FieldEpisode(
@@ -869,13 +898,17 @@ class OnlineFieldLearner:
 
     @property
     def history(self) -> list[FieldAdaptReport]:
-        """Audit log of committed adaptation decisions (promotions & rejections)."""
-        return list(self._current.history)
+        """Deep-copied audit log of committed adaptation decisions (promotions & rejections, #199)."""
+        with self._commit_lock:
+            snap = self._current
+        return [copy.deepcopy(r) for r in snap.history]
 
     @property
     def last_candidate_lora(self) -> dict[str, torch.Tensor]:
-        """LoRA state from the most recent completed adaptation attempt."""
-        return self._current.last_candidate_lora
+        """Cloned LoRA state from the most recent completed adaptation attempt."""
+        with self._commit_lock:
+            snap = self._current
+        return {k: v.detach().clone() for k, v in snap.last_candidate_lora.items()}
 
     @property
     def _safe_lora(self) -> dict[str, torch.Tensor]:
@@ -909,23 +942,23 @@ class OnlineFieldLearner:
         return set(self._current.seen_val_sample_keys)
 
     def lookup_request(self, request_key: str) -> Optional[FieldAdaptReport]:
-        """Look up the committed decision for a caller retry/idempotency key (#197)."""
+        """Look up a deep-copied committed decision for a caller retry/idempotency key (#197/#199)."""
         ukey = str(request_key)
         with self._commit_lock:
             snap = self._current
         rec = snap.find_idempotency_record(ukey)
-        return rec.report if rec is not None else None
+        return copy.deepcopy(rec.report) if rec is not None else None
 
     def lookup_commit(self, identifier: str) -> Optional[FieldAdaptReport]:
-        """Look up a committed decision by server `publish_id` or caller `request_key` (#195/#197)."""
+        """Look up a deep-copied committed decision by server `publish_id` or caller `request_key` (#195/#197/#199)."""
         ident = str(identifier)
         with self._commit_lock:
             snap = self._current
         for rep in reversed(snap.history):
             if rep.publish_id == ident or rep.commit_id == ident:
-                return rep
+                return copy.deepcopy(rep)
         rec = snap.find_idempotency_record(ident)
-        return rec.report if rec is not None else None
+        return copy.deepcopy(rec.report) if rec is not None else None
 
     def _compute_adapt_request_digest(
         self,
@@ -1485,20 +1518,27 @@ class OnlineFieldLearner:
         commit_id: Optional[str] = None,
         idempotency_key: Optional[str] = None,
     ) -> FieldAdaptReport:
-        """Run transactional, idempotent zero-Oracle World-TTT + Imagination/AWR adaptation (#162/#189/#190/#192/#193/#195/#197).
+        """Run transactional, idempotent zero-Oracle World-TTT + Imagination/AWR adaptation (#162/#189/#190/#192/#193/#195/#197/#199).
 
-        Caller retry keys (`idempotency_key`, or legacy alias `commit_id`) are strictly separated from
-        server-generated non-reusable `publish_id` tokens:
-          - Retrying the same key with the exact same episodes & effective config returns the previously
-            committed `FieldAdaptReport` (promoted or rejected) without re-running training or re-promoting.
-          - Reusing an already-committed key with different episodes or config raises
-            `IdempotencyConflictError` (a `ValueError` subclass) before training starts.
+        Ownership & concurrency guarantees:
+          - Inputs are snapshotted into a private `tuple[FieldEpisode, ...]` with detached cloned tensors
+            at call entry (callers should hand off finished/quiescent episodes) so shape checks, canonical
+            idempotency fingerprinting, splitting, training, and Stage-C holdout verification all read the
+            exact same immutable private copy.
+          - Caller retry keys (`idempotency_key`, or legacy alias `commit_id`) are strictly separated from
+            server-generated non-reusable `publish_id` tokens: retrying the same key with identical inputs
+            returns a deep copy of the previously committed `FieldAdaptReport`; reusing a key with different
+            inputs or config raises `IdempotencyConflictError` before training starts.
+          - Returned `FieldAdaptReport` objects (including nested `val_unit_coverage` lists) are deep-copied
+            at every boundary so mutating caller-held reports cannot corrupt `history` or idempotency state.
           - All writers (`adapt_from_episodes`, `verify_or_rollback`) serialize on `_write_lock` while
             readers (`export_deploy_bundle`, `export_deploy_controller`) only acquire `_commit_lock` briefly.
         """
-        if not episodes:
+        raw_episodes = tuple(episodes)
+        if not raw_episodes:
             raise ValueError("adapt_from_episodes requires at least 1 FieldEpisode")
-        for idx_v, ep_v in enumerate(episodes):
+        frozen_episodes = tuple(ep.clone() for ep in raw_episodes)
+        for idx_v, ep_v in enumerate(frozen_episodes):
             self._validate_episode_shapes(ep_v, ep_idx=idx_v)
         if commit_id is not None and idempotency_key is not None and str(commit_id) != str(idempotency_key):
             raise ValueError("Conflicting commit_id and idempotency_key arguments")
@@ -1510,7 +1550,7 @@ class OnlineFieldLearner:
                 raise ValueError("idempotency_key/commit_id must be a non-empty string when provided")
         req_digest = (
             self._compute_adapt_request_digest(
-                episodes,
+                frozen_episodes,
                 ttt_steps=ttt_steps,
                 policy_steps=policy_steps,
                 max_seq_len=max_seq_len,
@@ -1523,7 +1563,7 @@ class OnlineFieldLearner:
         )
         with self._write_lock:
             return self._adapt_from_episodes_locked(
-                episodes,
+                frozen_episodes,
                 ttt_steps=ttt_steps,
                 policy_steps=policy_steps,
                 max_seq_len=max_seq_len,
@@ -1554,7 +1594,7 @@ class OnlineFieldLearner:
             existing = base_snap.find_idempotency_record(user_key)
             if existing is not None:
                 if existing.request_digest == req_digest:
-                    return existing.report
+                    return copy.deepcopy(existing.report)
                 raise IdempotencyConflictError(
                     f"Idempotency key {user_key!r} already committed with different episodes or adaptation parameters"
                 )
@@ -2141,7 +2181,7 @@ class OnlineFieldLearner:
 
         # Single atomic reference swap: commits weights, provenance, history, and idempotency ledger together (#195/#197)!
         self._publish_snapshot(base_snap, new_snap)
-        return report
+        return copy.deepcopy(report)
 
     def _rollback_to_prev_safe(self) -> None:
         """Atomically swap published reference back to the prior safe snapshot (monotonic version & fresh server publish_id, #195/#197)."""
@@ -2243,15 +2283,21 @@ class OnlineFieldLearner:
 
     def export_deploy_bundle(self, *, merge: bool = True, amp: bool = True) -> ExportedDeployController:
         """Atomically borrow the current immutable snapshot once under `_commit_lock` and return BOTH
-        the standalone deploy controller AND the exact `(adapter_version, publish_id, request_key)` from
-        that same snapshot (#197). Heavy `merge_field_lora` work still executes outside the lock."""
+        an ownership-isolated deploy controller AND the exact `(adapter_version, publish_id, request_key)`
+        from that same snapshot (#197/#199).
+
+        Heavy cloning / `merge_field_lora` work executes outside the lock. Both `merge=True` (merged
+        `nn.Linear` copy) and `merge=False` (deep-copied unmerged `FieldLoRALinear` copy) are fully
+        isolated from the learner's published snapshot, so caller-side `.half()`, `.to(...)`, or `.train()`
+        mutations on an exported controller can never alter the learner's fixed version weights.
+        """
         with self._commit_lock:
             snap = self._current
         if merge:
             deploy_net = merge_field_lora(snap.net, inplace=False)
-            deploy_net.eval()
         else:
-            deploy_net = snap.net
+            deploy_net = copy.deepcopy(snap.net)
+        deploy_net.eval()
         if hasattr(deploy_net, "surprise_mod"):
             from aio.m3_net import AIOM3Controller
 
