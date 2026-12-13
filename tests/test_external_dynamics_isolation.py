@@ -318,3 +318,156 @@ def test_external_oracle_anchor_and_h5_0_100_scale(external, toy_env):
     assert summ["oracle"]["aiogym_score"] == pytest.approx(100.0, abs=1e-6)
     assert 0.0 < summ["static_mpc"]["aiogym_score"] < 100.0 + 1e-6
     assert summ["oracle"]["mean_loss"] < summ["static_mpc"]["mean_loss"]
+
+
+def test_manifest_v4_binds_disturbance_schedule_order_args_dtypes_and_rejects_legacy_v3(external, toy_env):
+    """Issue #176: manifest v4 must materialize & hash ordered `(k, setter, args, kwargs)` disturbance/drift
+    events (preserving exact dtypes/values/order), execute the materialized schedule in `run_episode`,
+    reject non-deterministic closures in `time_schedule` mode, and forbid silent reuse of legacy v3 anchors."""
+    from dataclasses import fields, replace
+    from experiments.external_dynamics.neqsim_plant import neqsim_episodes
+
+    h, regress = external
+
+    # 1. Exact #176 NeqSim repro (no JVM needed): zeroing ep 3's 23 disturbance calls MUST change SHA-256!
+    anchors_p = REPO_ROOT / "experiments" / "external_dynamics" / "anchors.json"
+    ref_neq = json.loads(anchors_p.read_text(encoding="utf-8"))["plants"]["neqsim"]
+    m_v3 = ref_neq["manifest"]
+    cfg_neq = h.PlantConfig(**{
+        f.name: np.asarray(m_v3[f.name]) if isinstance(m_v3[f.name], list) else m_v3[f.name]
+        for f in fields(h.PlantConfig)
+    })
+    eps_a = list(neqsim_episodes(steps=180))
+    eps_b = list(eps_a)
+    eps_b[3] = replace(eps_b[3], disturbance_fn=lambda k, env: None)
+
+    man_a = h.plant_manifest(cfg_neq, eps_a)
+    man_b = h.plant_manifest(cfg_neq, eps_b)
+    sha_a = h.manifest_sha256(man_a)
+    sha_b = h.manifest_sha256(man_b)
+    assert man_a["schema_version"] == h.MANIFEST_SCHEMA_VERSION == 4
+    assert man_a["episodes"][3]["disturbance_event_count"] == 23
+    assert man_b["episodes"][3]["disturbance_event_count"] == 0
+    assert sha_a != sha_b
+    assert sha_a != ref_neq["manifest_sha256"]
+    assert sha_b != ref_neq["manifest_sha256"]
+
+    # 2. Single-event mutation suite (identical PlantConfig, target_fn, seed, description!):
+    env = toy_env()
+    sp_fn = lambda k, y0: y0.copy()
+
+    def _mk_ep(dist_fn, **kw):
+        return h.EpisodeSpec("ep_mut", 30, 5, 42, sp_fn, dist_fn, "same desc", **kw)
+
+    def _d_base(k, e):
+        if k == 10:
+            e.set_wellhead(choke_pct=68.0)
+            e.set_equipment_drift(
+                mv_eff=np.array([2.0, 0.5], dtype=np.float64),
+                mv_delay=np.array([3, 1], dtype=np.int64),
+            )
+
+    def _d_time(k, e):
+        if k == 11:
+            e.set_wellhead(choke_pct=68.0)
+            e.set_equipment_drift(
+                mv_eff=np.array([2.0, 0.5], dtype=np.float64),
+                mv_delay=np.array([3, 1], dtype=np.int64),
+            )
+
+    def _d_arg(k, e):
+        if k == 10:
+            e.set_wellhead(choke_pct=68.0001)
+            e.set_equipment_drift(
+                mv_eff=np.array([2.0, 0.5], dtype=np.float64),
+                mv_delay=np.array([3, 1], dtype=np.int64),
+            )
+
+    def _d_dtype(k, e):
+        if k == 10:
+            e.set_wellhead(choke_pct=68.0)
+            e.set_equipment_drift(
+                mv_eff=np.array([2.0, 0.5], dtype=np.float64),
+                mv_delay=np.array([3.0, 1.0], dtype=np.float64),  # float64 instead of int64!
+            )
+
+    def _d_order(k, e):
+        if k == 10:
+            e.set_equipment_drift(
+                mv_eff=np.array([2.0, 0.5], dtype=np.float64),
+                mv_delay=np.array([3, 1], dtype=np.int64),
+            )
+            e.set_wellhead(choke_pct=68.0)
+
+    shas = {
+        name: h.manifest_sha256(h.plant_manifest(env.config, [_mk_ep(fn)]))
+        for name, fn in (
+            ("base", _d_base),
+            ("time", _d_time),
+            ("arg", _d_arg),
+            ("dtype", _d_dtype),
+            ("order", _d_order),
+        )
+    }
+    assert len(set(shas.values())) == 5, f"Expected 5 distinct manifest hashes, got {shas}"
+
+    # 3. Direct materialized schedule execution & disturbance_audit in run_episode
+    class _AuditToyEnv(toy_env):
+        def set_feed(self, delta: float) -> None:
+            self.dist = np.array([float(delta), 0.0], dtype=np.float64)
+
+    ep_exec = _mk_ep(lambda k, e: e.set_feed(0.75) if k == 8 else None)
+    man_exec = h.plant_manifest(env.config, [ep_exec])
+    res_exec = h.run_episode(lambda: _AuditToyEnv(), h.HflashBaselineWrapper(Hold()), ep_exec)
+    assert res_exec["disturbance_audit"]["mode"] == "time_schedule"
+    assert res_exec["disturbance_audit"]["event_count"] == 1
+    assert res_exec["disturbance_audit"]["executed_event_count"] == 1
+    assert res_exec["disturbance_audit"]["schedule_sha256"] == man_exec["episodes"][0]["disturbance_schedule_sha256"]
+
+    # 4. Non-deterministic closure rejected in time_schedule; state_dependent requires rule version & audits live calls
+    counter = [0]
+
+    def _nondet(k, e):
+        if k == 5:
+            counter[0] += 1
+            e.set_feed(float(counter[0]))
+
+    with pytest.raises(ValueError, match="non-deterministic"):
+        h.materialize_disturbance_schedule(_mk_ep(_nondet))
+
+    with pytest.raises(ValueError, match="disturbance_rule_version"):
+        _mk_ep(lambda k, e: None, disturbance_mode="state_dependent")
+
+    ep_state = _mk_ep(
+        lambda k, e: e.set_feed(0.25) if (k == 6 and float(e.y[0]) > 0.0) else None,
+        disturbance_mode="state_dependent",
+        disturbance_rule_version="threshold_v1",
+        disturbance_exogenous_sha256="0" * 64,
+    )
+    man_state = h.plant_manifest(env.config, [ep_state])
+    assert man_state["episodes"][0]["disturbance_mode"] == "state_dependent"
+    assert man_state["episodes"][0]["disturbance_rule_version"] == "threshold_v1"
+    assert man_state["episodes"][0]["disturbance_schedule_sha256"] is None
+    res_state = h.run_episode(lambda: _AuditToyEnv(), h.HflashBaselineWrapper(Hold()), ep_state)
+    assert res_state["disturbance_audit"]["mode"] == "state_dependent"
+    assert res_state["disturbance_audit"]["executed_event_count"] == 1
+    assert len(res_state["disturbance_audit"]["runtime_schedule_sha256"]) == 64
+
+    # 5. Legacy v3 manifest blob is rejected by evaluate_gates even if manifest_sha256 string matches
+    v3_sha = h.manifest_sha256(m_v3)
+    v3_blob = {
+        "plants": {
+            "neqsim": {
+                "manifest": m_v3,
+                "manifest_sha256": v3_sha,
+                "audit": {"passed": True, "checks": []},
+                "summary": {
+                    "hold": {"mean_loss": 20.0, "loss_reduction_vs_hold_pct": 0.0, "in_spec_pct": 40.0, "zone_viol_pct": 5.0, "safe_pct": 100.0, "per_episode": []},
+                    "aio1": {"mean_loss": 4.0, "loss_reduction_vs_hold_pct": 80.0, "in_spec_pct": 66.0, "zone_viol_pct": 0.0, "safe_pct": 100.0, "per_episode": []},
+                },
+            }
+        }
+    }
+    verdict_v3 = regress.evaluate_gates(v3_blob["plants"], ["aio1"], compare_blob=v3_blob)
+    assert verdict_v3["diffs"]["neqsim:aio1"]["manifest_match"] is False
+    assert verdict_v3["passed"] is False

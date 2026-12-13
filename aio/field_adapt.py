@@ -355,6 +355,7 @@ class FieldEpisode:
     coord_offset: Optional[torch.Tensor] = None  # (B, T, ncv) same-coordinate setpoint offset in band units
     seg_id: Optional[torch.Tensor] = None        # (B, T, ncv) int64 per-channel continuous-scale segment ID (2D (B, T) also supported)
     a_prop_can: Optional[torch.Tensor] = None    # (B, T, nmv) controller-proposed canonical action (if distinct)
+    cv_age_steps: Optional[torch.Tensor] = None  # (B, T, ncv) measurement age in decision steps (t_obs - t_sample)
 
     def slice_time(self, t0: int, t1: int) -> "FieldEpisode":
         """Physically slice `[t0, t1)` along the time axis so downstream stages cannot read outside `[t0, t1)`."""
@@ -379,6 +380,7 @@ class FieldEpisode:
             coord_offset=self.coord_offset[:, t0:t1].clone() if self.coord_offset is not None else None,
             seg_id=self.seg_id[:, t0:t1].clone() if self.seg_id is not None else None,
             a_prop_can=self.a_prop_can[:, t0:t1].clone() if self.a_prop_can is not None else None,
+            cv_age_steps=self.cv_age_steps[:, t0:t1].clone() if self.cv_age_steps is not None else None,
         )
 
 
@@ -475,11 +477,23 @@ class FieldTelemetryRecorder:
         is_zon = g("cv_is_zone")
         known = (g("cv_known") > 0.5).float()
         prio = g("cv_priority").clamp_min(0.0)
+        age_raw = _to_tensor(obs["cv_age"], cpu, torch.float32) if "cv_age" in obs else torch.zeros_like(y)
+        dt_raw = _to_tensor(obs["dt"], cpu, torch.float32) if "dt" in obs else None
         if unbatched:
             y, tgt, prev_tgt, lo, hi, band_raw, band, tol = (
                 y[None], tgt[None], prev_tgt[None], lo[None], hi[None], band_raw[None], band[None], tol[None]
             )
-            is_trk, is_zon, known, prio = is_trk[None], is_zon[None], known[None], prio[None]
+            is_trk, is_zon, known, prio, age_raw = is_trk[None], is_zon[None], known[None], prio[None], age_raw[None]
+        if self.units == "physical" and dt_raw is not None:
+            if dt_raw.ndim == 0:
+                dt_b = dt_raw.reshape(1, 1)
+            elif dt_raw.ndim == 1:
+                dt_b = dt_raw.reshape(-1, 1)
+            else:
+                dt_b = dt_raw
+            age_steps = age_raw / dt_b.clamp_min(1e-12)
+        else:
+            age_steps = age_raw
 
         # Maintain strictly per-(plant, channel) segment IDs (#180) so an engineering-unit
         # change or large scale on one channel/plant never hides or corrupts another.
@@ -546,6 +560,7 @@ class FieldTelemetryRecorder:
                 "is_zon": is_zon,
                 "known": known,
                 "prio": prio,
+                "cv_age_steps": age_steps,
                 "step_cost": cost_b.to(cpu),
             }
         )
@@ -575,6 +590,10 @@ class FieldAdaptReport:
     n_steps: int
     holdout_verified: bool = True
     val_steps: int = 0
+    val_response_pairs: int = 0
+    val_unique_samples: int = 0
+    val_covered_channels: int = 0
+    val_active_channels: int = 0
 
 
 class OnlineFieldLearner:
@@ -638,7 +657,7 @@ class OnlineFieldLearner:
         self.last_verify_reason: Optional[str] = None
         self.history: list[FieldAdaptReport] = []
 
-    def _compute_ttt_loss_with_count(
+    def _compute_ttt_loss_stats(
         self,
         ep: FieldEpisode,
         h_cv: torch.Tensor,
@@ -646,8 +665,18 @@ class OnlineFieldLearner:
         a_exec: torch.Tensor,
         t0: int,
         t1: int,
-    ) -> tuple[torch.Tensor, int]:
-        """Compute World-TTT loss strictly inside `[t0, t1)` (both origin & target endpoints inside segment)."""
+        *,
+        require_fresh_response: bool = False,
+    ) -> tuple[torch.Tensor, int, int, int, int]:
+        """Compute World-TTT loss strictly inside `[t0, t1)` with causal sample-acquisition freshness checks.
+
+        When `require_fresh_response=True` (used by holdout validation, #183), each `(t, t + h)` pair must
+        also satisfy:
+          - both origin sample `t - age(t)` and target sample `(t + h) - age(t + h)` were acquired inside
+            the holdout window `[t0, t1)` (never re-broadcasting a training-period analyzer reading), and
+          - target sample `(t + h) - age(t + h) > t` (acquired strictly after the action at step `t`).
+        Returns `(loss, valid_pairs, unique_target_samples, covered_active_channels, total_active_channels)`.
+        """
         t_end = min(int(t1), int(ep.cv_obs.shape[1]))
         dev = h_cv.device
         cm = ep.cm[:, t0:t_end].to(dev)
@@ -659,11 +688,24 @@ class OnlineFieldLearner:
         y_level_seg = (ep.y_band[:, :t_end] + off[:, :t_end]).to(dev)
         kn_seg = ep.known[:, :t_end].to(dev)
         seg_seg = ep.seg_id[:, :t_end].to(dev) if ep.seg_id is not None else None
+        age_seg = ep.cv_age_steps[:, :t_end].to(dev) if ep.cv_age_steps is not None else None
 
         dy_pred = self.ttt_head(h_cv, z_pair, a_exec, cm, mm)  # (B, L, ncv, 3)
         t_idx = torch.arange(t0, t_end, device=dev)
-        losses = []
+        t_f = t_idx.to(torch.float32)[None, :, None]
+
+        # Key active channels in `[t0, t_end)` for coverage reporting
+        key_mask = (cm > 0.5) & ((ep.is_trk[:, t0:t_end].to(dev) > 0.5) | (ep.is_zon[:, t0:t_end].to(dev) > 0.5))
+        if not bool(key_mask.any()):
+            key_mask = cm > 0.5
+        active_ch_mask = key_mask.any(dim=1)  # (B, ncv)
+        total_active_channels = int(active_ch_mask.sum().item())
+
+        losses: list[torch.Tensor] = []
         valid_pairs = 0
+        unique_samples: set[tuple[int, int, int]] = set()
+        covered_channels: set[tuple[int, int]] = set()
+
         for hi, h_off in enumerate(self.ttt_head.HORIZONS):
             tf = (t_idx + h_off).clamp_max(max(0, t_end - 1))
             in_bounds = ((t_idx + h_off) < t_end).float()[None, :, None]
@@ -673,12 +715,63 @@ class OnlineFieldLearner:
                 if same_seg.ndim == 2:
                     same_seg = same_seg[..., None]
                 valid = valid * same_seg
-            v_cnt = float(valid.sum().item())
-            valid_pairs += int(round(v_cnt))
+            src_tf_f: Optional[torch.Tensor] = None
+            if require_fresh_response and age_seg is not None:
+                tf_f = tf.to(torch.float32)[None, :, None]
+                age_t = age_seg[:, t0:t_end]
+                age_tf = age_seg[:, tf]
+                src_t = t_f - age_t
+                src_tf_f = tf_f - age_tf
+                fresh = (
+                    torch.isfinite(age_t)
+                    & torch.isfinite(age_tf)
+                    & (age_t >= -1e-4)
+                    & (age_tf >= -1e-4)
+                    & (src_t >= float(t0) - 1e-4)
+                    & (src_tf_f >= float(t0) - 1e-4)
+                    & (src_tf_f > t_f + 1e-4)
+                ).float()
+                valid = valid * fresh
+            v_cnt = int(round(float(valid.sum().item())))
+            valid_pairs += v_cnt
+            if require_fresh_response and v_cnt > 0:
+                nz = (valid > 0.5).nonzero(as_tuple=False).detach().cpu()
+                if src_tf_f is not None:
+                    src_tf_cpu = src_tf_f.detach().cpu()
+                    for b_i, t_i, c_i in nz.tolist():
+                        unique_samples.add((b_i, c_i, int(round(float(src_tf_cpu[b_i, t_i, c_i].item())))))
+                        if bool(active_ch_mask[b_i, c_i].item()):
+                            covered_channels.add((b_i, c_i))
+                else:
+                    tf_cpu = tf.detach().cpu().tolist()
+                    for b_i, t_i, c_i in nz.tolist():
+                        unique_samples.add((b_i, c_i, int(tf_cpu[t_i])))
+                        if bool(active_ch_mask[b_i, c_i].item()):
+                            covered_channels.add((b_i, c_i))
             dy_true = (y_level_seg[:, tf] - y_level_seg[:, t0:t_end]).clamp(-20.0, 20.0)
-            l_h = (F.smooth_l1_loss(dy_pred[..., hi], dy_true, beta=0.20, reduction="none") * valid).sum() / valid.sum().clamp_min(1.0)
-            losses.append(l_h)
-        return sum(losses) / float(len(losses)), valid_pairs
+            if (not require_fresh_response) or v_cnt > 0:
+                l_h = (F.smooth_l1_loss(dy_pred[..., hi], dy_true, beta=0.20, reduction="none") * valid).sum() / valid.sum().clamp_min(1.0)
+                losses.append(l_h)
+        if not losses:
+            return torch.zeros((), device=dev), 0, 0, 0, total_active_channels
+        return sum(losses) / float(len(losses)), valid_pairs, len(unique_samples), len(covered_channels), total_active_channels
+
+    def _compute_ttt_loss_with_count(
+        self,
+        ep: FieldEpisode,
+        h_cv: torch.Tensor,
+        z_pair: torch.Tensor,
+        a_exec: torch.Tensor,
+        t0: int,
+        t1: int,
+        *,
+        require_fresh_response: bool = False,
+    ) -> tuple[torch.Tensor, int]:
+        """Compute World-TTT loss strictly inside `[t0, t1)` (both origin & target endpoints inside segment)."""
+        loss, valid_pairs, _, _, _ = self._compute_ttt_loss_stats(
+            ep, h_cv, z_pair, a_exec, t0, t1, require_fresh_response=require_fresh_response
+        )
+        return loss, valid_pairs
 
     def _compute_ttt_loss(
         self,
@@ -851,14 +944,17 @@ class OnlineFieldLearner:
                     im_c.append(float(self._compute_imagined_cost(ep_tr, h_im, z_im, a_pol, 0, L_tr).item()))
             return float(np.mean(tr_ttt)), float(np.mean(im_c)), float(np.mean(da_l)), world_feats
 
-        def _eval_holdout_val() -> tuple[float, int]:
-            """Read-only causal holdout evaluation strictly on `[L_tr, L_tr + L_val)` (never seen in training)."""
+        def _eval_holdout_val() -> tuple[float, int, int, int, int]:
+            """Read-only causal holdout evaluation strictly on `[L_tr, L_tr + L_val)` requiring fresh post-action samples (#183)."""
             if not val_records:
-                return float("nan"), 0
+                return float("nan"), 0, 0, 0, 0
             self.net.eval()
             self.ttt_head.eval()
             va_ttt: list[float] = []
             total_pairs = 0
+            total_unique = 0
+            total_cov = 0
+            total_act = 0
             with torch.no_grad():
                 for ep_full, L_tr, L_val in val_records:
                     with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=self.amp):
@@ -872,18 +968,27 @@ class OnlineFieldLearner:
                         )
                         h_cv_v, zp_v = out_v[2].float()[:, L_tr:], out_v[4].float()[:, L_tr:]
                     ep_val_tail = ep_full.slice_time(L_tr, L_tr + L_val)
-                    l_v, n_pairs = self._compute_ttt_loss_with_count(
-                        ep_val_tail, h_cv_v, zp_v, ep_val_tail.a_can.to(dev), 0, L_val
+                    l_v, n_pairs, n_uniq, n_cov, n_act = self._compute_ttt_loss_stats(
+                        ep_val_tail,
+                        h_cv_v,
+                        zp_v,
+                        ep_val_tail.a_can.to(dev),
+                        0,
+                        L_val,
+                        require_fresh_response=True,
                     )
-                    if n_pairs > 0:
+                    total_act += n_act
+                    if n_pairs > 0 and n_uniq > 0:
                         va_ttt.append(float(l_v.item()))
                         total_pairs += n_pairs
-            if not va_ttt or total_pairs <= 0:
-                return float("nan"), 0
-            return float(np.mean(va_ttt)), total_pairs
+                        total_unique += n_uniq
+                        total_cov += n_cov
+            if not va_ttt or total_pairs <= 0 or total_unique <= 0:
+                return float("nan"), 0, 0, 0, total_act
+            return float(np.mean(va_ttt)), total_pairs, total_unique, total_cov, total_act
 
         ttt_before, _, _, _ = _eval_train_snapshot()
-        val_before, val_pairs_before = _eval_holdout_val()
+        val_before, val_pairs_before, val_uniq_before, val_cov_before, val_act_ch = _eval_holdout_val()
 
         # Stage A: Self-supervised World-TTT strictly on physically sliced `train_eps`!
         if ttt_steps > 0:
@@ -968,13 +1073,15 @@ class OnlineFieldLearner:
         # Snapshot fitted candidate LoRA BEFORE Stage-C holdout gate so tests/audits can inspect candidate weights
         self.last_candidate_lora = extract_field_lora_state(self.net)
         ttt_after, imag_after, mean_da, _ = _eval_train_snapshot(fixed_world=cal_world_feats)
-        val_after, val_pairs_after = _eval_holdout_val()
+        val_after, val_pairs_after, val_uniq_after, val_cov_after, val_act_after = _eval_holdout_val()
 
         # Stage C: Independent Holdout Shadow-Mode Safety Gate & Atomic Rollback
         holdout_verified = (
             total_val_steps > 0
             and val_pairs_before > 0
             and val_pairs_after > 0
+            and val_uniq_before > 0
+            and val_uniq_after > 0
             and math.isfinite(val_before)
             and math.isfinite(val_after)
         )
@@ -1000,13 +1107,20 @@ class OnlineFieldLearner:
                 n_steps=total_steps,
                 holdout_verified=True,
                 val_steps=total_val_steps,
+                val_response_pairs=val_pairs_after,
+                val_unique_samples=val_uniq_after,
+                val_covered_channels=val_cov_after,
+                val_active_channels=max(val_act_ch, val_act_after),
             )
         else:
             load_field_lora_state(self.net, self._safe_lora)
             self.ttt_head.load_state_dict({k: v.to(dev) for k, v in self._safe_ttt_head.items()})
             reasons = []
             if not holdout_verified:
-                reasons.append("unverifiable_insufficient_holdout")
+                if total_val_steps > 0 and (val_pairs_after <= 0 or val_uniq_after <= 0):
+                    reasons.append("no_fresh_holdout_response")
+                else:
+                    reasons.append("unverifiable_insufficient_holdout")
             if not finite_ok:
                 reasons.append("non_finite")
             if not delta_ok:
@@ -1028,6 +1142,10 @@ class OnlineFieldLearner:
                 n_steps=total_steps,
                 holdout_verified=holdout_verified,
                 val_steps=total_val_steps,
+                val_response_pairs=val_pairs_after,
+                val_unique_samples=val_uniq_after,
+                val_covered_channels=val_cov_after,
+                val_active_channels=max(val_act_ch, val_act_after),
             )
         self.history.append(report)
         return report
