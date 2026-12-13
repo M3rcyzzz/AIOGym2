@@ -17,7 +17,9 @@ Implements the complete post-deployment lifecycle of a pure-neural Universal Pre
 from __future__ import annotations
 
 import copy
+import hashlib
 import math
+import struct
 import threading
 import uuid
 from dataclasses import dataclass, field, replace
@@ -675,14 +677,41 @@ class FieldAdaptReport:
     val_ancestor_trained_samples: int = 0
     adapter_version: int = 0
     commit_id: str = ""
+    publish_id: str = ""
+    request_key: Optional[str] = None
+
+
+class IdempotencyConflictError(ValueError):
+    """Raised when an existing caller `commit_id`/`idempotency_key` is reused with different inputs or settings (#197)."""
+
+
+@dataclass(frozen=True)
+class ExportedDeployController:
+    """Deploy controller atomically bound to the exact snapshot version & server publish token it was built from (#197)."""
+
+    controller: Any
+    adapter_version: int
+    publish_id: str
+    commit_id: str
+    request_key: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class _IdempotencyRecord:
+    """Committed caller retry key -> canonical request digest & immutable decision report (#197)."""
+
+    user_key: str
+    request_digest: str
+    report: FieldAdaptReport
 
 
 @dataclass(frozen=True)
 class _PublishedAdapterSnapshot:
-    """Immutable published adapter generation for single-reference atomic publish & rollback (#195)."""
+    """Immutable published adapter generation for single-reference atomic publish & rollback (#195/#197)."""
 
     version: int
-    commit_id: str
+    publish_id: str
+    request_key: Optional[str]
     net: AIOM2Net
     ttt_head: nn.Module
     lora_state: dict[str, torch.Tensor]
@@ -691,8 +720,20 @@ class _PublishedAdapterSnapshot:
     trained_keys: frozenset[tuple[str, str, int]]
     seen_val_sample_keys: frozenset[tuple[str, str, int, int]]
     history: tuple[FieldAdaptReport, ...]
+    idempotency_records: tuple[_IdempotencyRecord, ...] = ()
     parent: Optional["_PublishedAdapterSnapshot"] = None
     report: Optional[FieldAdaptReport] = None
+
+    @property
+    def commit_id(self) -> str:
+        """Server-generated non-reusable publish identifier (alias of `publish_id`)."""
+        return self.publish_id
+
+    def find_idempotency_record(self, user_key: str) -> Optional[_IdempotencyRecord]:
+        for rec in reversed(self.idempotency_records):
+            if rec.user_key == user_key:
+                return rec
+        return None
 
 
 class OnlineFieldLearner:
@@ -700,7 +741,7 @@ class OnlineFieldLearner:
 
     Workflow on a real plant:
       1. Record normal closed-loop operation via `FieldTelemetryRecorder` (100% public `Obs` + `a`).
-      2. Call `adapt_from_episodes(episodes)`:
+      2. Call `adapt_from_episodes(episodes, idempotency_key=...)`:
          - Stage A (World-TTT): jointly fits `PublicWorldTTTHead` + `FieldLoRA` on an isolated
            candidate clone to predict true site multi-horizon CV increments `[dy_{+1}, dy_{+4}, dy_{+16}]`.
          - Stage B (Safe Imagination + Public-AWR Policy Update): freezes `PublicWorldTTTHead`,
@@ -708,12 +749,14 @@ class OnlineFieldLearner:
            lambda_kl * KL(pi_adapted || pi_base)` under a strict trust-region KL anchor.
          - Stage C (Shadow Safety Gate): verifies finite weights, bounded action shift
            (`mean_delta_a <= max_delta_a`), and non-degrading held-out TTT dynamics before atomically
-           publishing the candidate snapshot via a single reference swap (zero in-place layer copies
-           into any previously published network).
-      3. Optionally call `verify_or_rollback(cost_before, cost_after, expected_version=...)` after
-         live shadow rollout; if live site cost regresses or evidence is non-finite, atomically swaps
-         the published reference back to the prior safe snapshot (monotonic version bump) without
-         mutating any already-exported controller.
+           publishing the candidate snapshot (including its server-assigned non-reusable `publish_id`
+           and caller idempotency record) via a single reference swap.
+      3. Export a deploy controller atomically bound to its snapshot tags via `export_deploy_bundle(...)`
+         (or `export_deploy_controller(...)`).
+      4. Optionally call `verify_or_rollback(cost_before, cost_after, expected_version=..., expected_publish_id=...)`
+         after live shadow rollout; stale receipts are rejected without rolling back, and valid regressions
+         atomically switch the published reference back to the prior safe snapshot (monotonic version bump)
+         without mutating any already-exported controller.
     """
 
     def __init__(
@@ -732,6 +775,7 @@ class OnlineFieldLearner:
         device: Optional[torch.device] = None,
         amp: bool = False,
     ) -> None:
+        self._write_lock = threading.RLock()
         self._commit_lock = threading.RLock()
         self.device = device if device is not None else next(net.parameters()).device
         self.amp = bool(amp) and self.device.type == "cuda"
@@ -755,7 +799,8 @@ class OnlineFieldLearner:
         init_ttt = {k: v.detach().cpu().clone() for k, v in ttt_init.state_dict().items()}
         self._current: _PublishedAdapterSnapshot = _PublishedAdapterSnapshot(
             version=0,
-            commit_id="init:v0",
+            publish_id=f"init:v0:{uuid.uuid4().hex[:12]}",
+            request_key=None,
             net=net,
             ttt_head=ttt_init,
             lora_state=init_lora,
@@ -764,6 +809,7 @@ class OnlineFieldLearner:
             trained_keys=frozenset(),
             seen_val_sample_keys=frozenset(),
             history=(),
+            idempotency_records=(),
             parent=None,
             report=None,
         )
@@ -776,6 +822,7 @@ class OnlineFieldLearner:
         with self._commit_lock:
             snap = self._current
             last_verify = self.last_verify_reason
+        dup._write_lock = threading.RLock()
         dup._commit_lock = threading.RLock()
         dup.device = self.device
         dup.amp = self.amp
@@ -806,9 +853,19 @@ class OnlineFieldLearner:
         return self._current.version
 
     @property
+    def current_publish_id(self) -> str:
+        """Server-generated non-reusable publish identifier of the currently active snapshot."""
+        return self._current.publish_id
+
+    @property
     def current_commit_id(self) -> str:
-        """Commit identifier of the currently published adapter snapshot."""
-        return self._current.commit_id
+        """Server-generated non-reusable publish identifier (alias of `current_publish_id`)."""
+        return self._current.publish_id
+
+    @property
+    def current_request_key(self) -> Optional[str]:
+        """Caller-supplied idempotency key associated with the currently active snapshot, if any."""
+        return self._current.request_key
 
     @property
     def history(self) -> list[FieldAdaptReport]:
@@ -851,21 +908,125 @@ class OnlineFieldLearner:
     def _seen_val_sample_keys(self) -> set[tuple[str, str, int, int]]:
         return set(self._current.seen_val_sample_keys)
 
-    def lookup_commit(self, commit_id: str) -> Optional[FieldAdaptReport]:
-        """Look up whether `commit_id` reached atomic publication (useful after interrupted calls, #195)."""
-        cid = str(commit_id)
-        snap = self._current
+    def lookup_request(self, request_key: str) -> Optional[FieldAdaptReport]:
+        """Look up the committed decision for a caller retry/idempotency key (#197)."""
+        ukey = str(request_key)
+        with self._commit_lock:
+            snap = self._current
+        rec = snap.find_idempotency_record(ukey)
+        return rec.report if rec is not None else None
+
+    def lookup_commit(self, identifier: str) -> Optional[FieldAdaptReport]:
+        """Look up a committed decision by server `publish_id` or caller `request_key` (#195/#197)."""
+        ident = str(identifier)
+        with self._commit_lock:
+            snap = self._current
         for rep in reversed(snap.history):
-            if rep.commit_id == cid:
+            if rep.publish_id == ident or rep.commit_id == ident:
                 return rep
-        return None
+        rec = snap.find_idempotency_record(ident)
+        return rec.report if rec is not None else None
+
+    def _compute_adapt_request_digest(
+        self,
+        episodes: Sequence[FieldEpisode],
+        *,
+        ttt_steps: int,
+        policy_steps: int,
+        max_seq_len: int,
+        val_frac: float,
+        allow_partial_batch_coverage: bool,
+        require_provenance_for_multi_episode: bool,
+    ) -> str:
+        """Canonical SHA-256 over episode order, provenance, all tensor metadata/bytes, and adaptation config (#197)."""
+        h = hashlib.sha256()
+
+        def _u_str(tag: str, val: Optional[str]) -> None:
+            h.update(tag.encode("utf-8"))
+            if val is None:
+                h.update(b"\x00")
+            else:
+                b_val = str(val).encode("utf-8")
+                h.update(b"\x01" + struct.pack("<Q", len(b_val)) + b_val)
+
+        def _u_ten(name: str, ten: Optional[torch.Tensor]) -> None:
+            h.update(name.encode("utf-8"))
+            if ten is None:
+                h.update(b"\x00")
+                return
+            t_cpu = ten.detach().cpu().contiguous()
+            dt_b = str(t_cpu.dtype).encode("utf-8")
+            h.update(b"\x01" + struct.pack("<Q", len(dt_b)) + dt_b)
+            h.update(struct.pack("<Q", t_cpu.ndim))
+            for dim_sz in t_cpu.shape:
+                h.update(struct.pack("<Q", int(dim_sz)))
+            if t_cpu.numel() > 0:
+                raw = t_cpu.reshape(-1).view(torch.uint8).numpy().tobytes()
+                h.update(struct.pack("<Q", len(raw)) + raw)
+            else:
+                h.update(struct.pack("<Q", 0))
+
+        h.update(b"aio.field_adapt.request.v1")
+        h.update(struct.pack("<qqq", int(ttt_steps), int(policy_steps), int(max_seq_len)))
+        h.update(struct.pack("<d", float(val_frac)))
+        h.update(b"\x01" if bool(allow_partial_batch_coverage) else b"\x00")
+        h.update(b"\x01" if bool(require_provenance_for_multi_episode) else b"\x00")
+        h.update(
+            struct.pack(
+                "<dddddd",
+                float(self.lr_ttt),
+                float(self.lr_policy),
+                float(self.kl_coef),
+                float(self.awr_coef),
+                float(self.imag_coef),
+                float(self.max_delta_a),
+            )
+        )
+        h.update(struct.pack("<Q", len(episodes)))
+
+        tensor_fields = (
+            "cv_obs",
+            "mv_obs",
+            "pair",
+            "cm",
+            "mm",
+            "a_can",
+            "y_band",
+            "tgt_band",
+            "lo_rel_b",
+            "hi_rel_b",
+            "band_over_tol",
+            "is_trk",
+            "is_zon",
+            "known",
+            "prio",
+            "step_cost",
+            "coord_offset",
+            "seg_id",
+            "a_prop_can",
+            "cv_age_steps",
+            "time_index",
+        )
+        for ep_idx, ep in enumerate(episodes):
+            h.update(struct.pack("<Q", ep_idx))
+            _u_str("units", ep.units)
+            _u_str("source_id", ep.source_id)
+            if ep.unit_ids is None:
+                h.update(b"unit_ids\x00")
+            else:
+                h.update(b"unit_ids\x01" + struct.pack("<Q", len(ep.unit_ids)))
+                for uid in ep.unit_ids:
+                    _u_str("u", str(uid))
+            for fname in tensor_fields:
+                _u_ten(fname, getattr(ep, fname))
+        return h.hexdigest()
 
     def _publish_snapshot(
         self,
         expected_base: _PublishedAdapterSnapshot,
         new_snap: _PublishedAdapterSnapshot,
     ) -> None:
-        """Atomically swap the active published snapshot reference under `_commit_lock` (#195)."""
+        """Atomically swap the active published snapshot reference under `_commit_lock` (#195/#197)."""
         with self._commit_lock:
             if self._current is not expected_base:
                 raise RuntimeError(
@@ -890,21 +1051,22 @@ class OnlineFieldLearner:
         safe_tk = frozenset((str(a), str(b), int(c)) for a, b, c in state.get("safe_trained_keys", ()))
         prev_tk = frozenset((str(a), str(b), int(c)) for a, b, c in state.get("prev_safe_trained_keys", ()))
         seen_val = frozenset((str(a), str(b), int(c), int(d)) for a, b, c, d in state.get("seen_val_sample_keys", ()))
-        with self._commit_lock:
-            cur = self._current
-            lora_now = extract_field_lora_state(cur.net)
-            ttt_now = {k: v.detach().cpu().clone() for k, v in cur.ttt_head.state_dict().items()}
-            new_parent = cur.parent
-            if prev_tk and new_parent is not None:
-                new_parent = replace(new_parent, trained_keys=prev_tk)
-            self._current = replace(
-                cur,
-                lora_state=lora_now,
-                ttt_state=ttt_now,
-                trained_keys=safe_tk,
-                seen_val_sample_keys=seen_val,
-                parent=new_parent,
-            )
+        with self._write_lock:
+            with self._commit_lock:
+                cur = self._current
+                lora_now = extract_field_lora_state(cur.net)
+                ttt_now = {k: v.detach().cpu().clone() for k, v in cur.ttt_head.state_dict().items()}
+                new_parent = cur.parent
+                if prev_tk and new_parent is not None:
+                    new_parent = replace(new_parent, trained_keys=prev_tk)
+                self._current = replace(
+                    cur,
+                    lora_state=lora_now,
+                    ttt_state=ttt_now,
+                    trained_keys=safe_tk,
+                    seen_val_sample_keys=seen_val,
+                    parent=new_parent,
+                )
 
     @staticmethod
     def _validate_episode_shapes(ep: FieldEpisode, ep_idx: int = 0) -> None:
@@ -1321,16 +1483,81 @@ class OnlineFieldLearner:
         allow_partial_batch_coverage: bool = False,
         require_provenance_for_multi_episode: bool = False,
         commit_id: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
     ) -> FieldAdaptReport:
-        """Run transactional zero-Oracle World-TTT + Imagination/AWR adaptation on an isolated candidate copy (#162/#189/#190/#192/#193/#195)."""
+        """Run transactional, idempotent zero-Oracle World-TTT + Imagination/AWR adaptation (#162/#189/#190/#192/#193/#195/#197).
+
+        Caller retry keys (`idempotency_key`, or legacy alias `commit_id`) are strictly separated from
+        server-generated non-reusable `publish_id` tokens:
+          - Retrying the same key with the exact same episodes & effective config returns the previously
+            committed `FieldAdaptReport` (promoted or rejected) without re-running training or re-promoting.
+          - Reusing an already-committed key with different episodes or config raises
+            `IdempotencyConflictError` (a `ValueError` subclass) before training starts.
+          - All writers (`adapt_from_episodes`, `verify_or_rollback`) serialize on `_write_lock` while
+            readers (`export_deploy_bundle`, `export_deploy_controller`) only acquire `_commit_lock` briefly.
+        """
         if not episodes:
             raise ValueError("adapt_from_episodes requires at least 1 FieldEpisode")
         for idx_v, ep_v in enumerate(episodes):
             self._validate_episode_shapes(ep_v, ep_idx=idx_v)
+        if commit_id is not None and idempotency_key is not None and str(commit_id) != str(idempotency_key):
+            raise ValueError("Conflicting commit_id and idempotency_key arguments")
+        raw_key = idempotency_key if idempotency_key is not None else commit_id
+        user_key: Optional[str] = None
+        if raw_key is not None:
+            user_key = str(raw_key)
+            if not user_key.strip():
+                raise ValueError("idempotency_key/commit_id must be a non-empty string when provided")
+        req_digest = (
+            self._compute_adapt_request_digest(
+                episodes,
+                ttt_steps=ttt_steps,
+                policy_steps=policy_steps,
+                max_seq_len=max_seq_len,
+                val_frac=val_frac,
+                allow_partial_batch_coverage=allow_partial_batch_coverage,
+                require_provenance_for_multi_episode=require_provenance_for_multi_episode,
+            )
+            if user_key is not None
+            else None
+        )
+        with self._write_lock:
+            return self._adapt_from_episodes_locked(
+                episodes,
+                ttt_steps=ttt_steps,
+                policy_steps=policy_steps,
+                max_seq_len=max_seq_len,
+                val_frac=val_frac,
+                allow_partial_batch_coverage=allow_partial_batch_coverage,
+                require_provenance_for_multi_episode=require_provenance_for_multi_episode,
+                user_key=user_key,
+                req_digest=req_digest,
+            )
+
+    def _adapt_from_episodes_locked(
+        self,
+        episodes: Sequence[FieldEpisode],
+        *,
+        ttt_steps: int,
+        policy_steps: int,
+        max_seq_len: int,
+        val_frac: float,
+        allow_partial_batch_coverage: bool,
+        require_provenance_for_multi_episode: bool,
+        user_key: Optional[str],
+        req_digest: Optional[str],
+    ) -> FieldAdaptReport:
         dev = self.device
         with self._commit_lock:
             base_snap = self._current
-        cid = str(commit_id) if (commit_id is not None and str(commit_id).strip()) else uuid.uuid4().hex[:16]
+        if user_key is not None:
+            existing = base_snap.find_idempotency_record(user_key)
+            if existing is not None:
+                if existing.request_digest == req_digest:
+                    return existing.report
+                raise IdempotencyConflictError(
+                    f"Idempotency key {user_key!r} already committed with different episodes or adaptation parameters"
+                )
         min_val_len = max(base_snap.ttt_head.HORIZONS) + 1
         total_steps = sum(int(ep.cv_obs.shape[1]) for ep in episodes)
         all_have_prov = all(self._has_valid_provenance(ep) for ep in episodes)
@@ -1781,6 +2008,7 @@ class OnlineFieldLearner:
             cand_net.eval()
             cand_ttt.eval()
             next_version = base_snap.version + 1
+            pub_id = f"pub:v{next_version}:{uuid.uuid4().hex[:12]}"
             pass_reason = (
                 "passed_shadow_gate"
                 if cross_ep_indep_verified
@@ -1811,13 +2039,22 @@ class OnlineFieldLearner:
                 val_reused_samples=val_reused_samples,
                 val_ancestor_trained_samples=anc_trained_cnt,
                 adapter_version=next_version,
-                commit_id=cid,
+                commit_id=pub_id,
+                publish_id=pub_id,
+                request_key=user_key,
+            )
+            next_idem = (
+                base_snap.idempotency_records
+                + (_IdempotencyRecord(user_key=user_key, request_digest=req_digest, report=report),)
+                if (user_key is not None and req_digest is not None)
+                else base_snap.idempotency_records
             )
             # Keep bounded O(1) snapshot history (current + immediate parent) for single-step atomic rollback
             parent_trimmed = replace(base_snap, parent=None)
             new_snap = _PublishedAdapterSnapshot(
                 version=next_version,
-                commit_id=cid,
+                publish_id=pub_id,
+                request_key=user_key,
                 net=cand_net,
                 ttt_head=cand_ttt,
                 lora_state=cand_lora_state,
@@ -1826,6 +2063,7 @@ class OnlineFieldLearner:
                 trained_keys=base_snap.trained_keys | frozenset(trained_keys_now),
                 seen_val_sample_keys=next_seen_val_keys,
                 history=base_snap.history + (report,),
+                idempotency_records=next_idem,
                 parent=parent_trimmed,
                 report=report,
             )
@@ -1856,6 +2094,7 @@ class OnlineFieldLearner:
             if holdout_verified and not val_ok:
                 reasons.append(f"val_ttt={val_after:.3f}>{val_before:.3f}")
             prefix = "unverifiable:" if (not holdout_verified and finite_ok and delta_ok) else "rolled_back:"
+            rej_id = f"rej:v{base_snap.version}:{uuid.uuid4().hex[:12]}"
             report = FieldAdaptReport(
                 promoted=False,
                 reason=prefix + ",".join(reasons),
@@ -1881,22 +2120,31 @@ class OnlineFieldLearner:
                 val_reused_samples=val_reused_samples,
                 val_ancestor_trained_samples=anc_trained_cnt,
                 adapter_version=base_snap.version,
-                commit_id=cid,
+                commit_id=rej_id,
+                publish_id=rej_id,
+                request_key=user_key,
             )
-            # Live weights, provenance, and adapter version remain untouched; atomically record audit decision
+            next_idem = (
+                base_snap.idempotency_records
+                + (_IdempotencyRecord(user_key=user_key, request_digest=req_digest, report=report),)
+                if (user_key is not None and req_digest is not None)
+                else base_snap.idempotency_records
+            )
+            # Live weights, provenance, publish_id, and adapter version remain untouched; atomically record audit & idempotency decision
             new_snap = replace(
                 base_snap,
                 last_candidate_lora=cand_lora_state,
                 seen_val_sample_keys=next_seen_val_keys,
                 history=base_snap.history + (report,),
+                idempotency_records=next_idem,
             )
 
-        # Single atomic reference swap: zero layer-by-layer writes into any published network (#195)!
+        # Single atomic reference swap: commits weights, provenance, history, and idempotency ledger together (#195/#197)!
         self._publish_snapshot(base_snap, new_snap)
         return report
 
     def _rollback_to_prev_safe(self) -> None:
-        """Atomically swap published reference back to the prior safe snapshot (monotonic version bump, #195)."""
+        """Atomically swap published reference back to the prior safe snapshot (monotonic version & fresh server publish_id, #195/#197)."""
         with self._commit_lock:
             cur = self._current
             if cur.parent is None:
@@ -1904,7 +2152,8 @@ class OnlineFieldLearner:
             prev = cur.parent
             rb_snap = _PublishedAdapterSnapshot(
                 version=cur.version + 1,
-                commit_id=f"rollback:{cur.version}->{prev.version}",
+                publish_id=f"rollback:{cur.version}->{prev.version}:{uuid.uuid4().hex[:12]}",
+                request_key=prev.request_key,
                 net=prev.net,
                 ttt_head=prev.ttt_head,
                 lora_state=prev.lora_state,
@@ -1913,6 +2162,7 @@ class OnlineFieldLearner:
                 trained_keys=prev.trained_keys,
                 seen_val_sample_keys=cur.seen_val_sample_keys,
                 history=cur.history,
+                idempotency_records=cur.idempotency_records,
                 parent=prev.parent,
                 report=prev.report,
             )
@@ -1925,23 +2175,23 @@ class OnlineFieldLearner:
         *,
         max_ratio: float = 1.05,
         expected_version: Optional[int] = None,
+        expected_publish_id: Optional[str] = None,
         expected_commit_id: Optional[str] = None,
     ) -> bool:
         """Live safety verifier: atomically switches published snapshot back to previous safe adapter on
-        invalid evidence or cost regression (#181/#195).
+        invalid evidence or cost regression (#181/#195/#197).
 
-        Checks optional version/commit receipt (`expected_version`, `expected_commit_id`) first under
-        `_commit_lock` so stale receipts from superseded versions are rejected without rolling back a
-        newer active adapter. Then checks finiteness of `cost_before`, `cost_after`, `max_ratio` (with
-        `max_ratio > 0`), and `max(cost_before * max_ratio, cost_before + 1e-4)`. Records the outcome in
-        `self.last_verify_reason` (`"verified_ok"`, `"stale_version:..."`, `"stale_commit_id:..."`,
-        `"invalid_evidence:..."`, or `"regressed:..."`).
+        Checks optional version / server-publish-id preconditions (`expected_version`, `expected_publish_id`,
+        and alias `expected_commit_id`) first under `_write_lock` + `_commit_lock`. Only monotonic
+        `version` and server-assigned non-reusable `publish_id` tokens match preconditions (caller
+        idempotency keys are never accepted as preconditions). Stale receipts are rejected without rolling
+        back the active adapter.
 
-        Object scope: rollback atomically advances `self.current_version` and points `self.net` /
-        `self.ttt_head` to the immutable prior safe snapshot without mutating any previously published
-        network in place. Previously exported `merge=True` and `merge=False` controllers remain bound to
-        their exported immutable generation — the serving layer swaps controllers by re-exporting from
-        this learner.
+        Object scope: rollback atomically advances `self.current_version` with a fresh `rollback:*`
+        `publish_id` and points `self.net` / `self.ttt_head` to the immutable prior safe snapshot without
+        mutating any previously published network in place. Previously exported `merge=True` and
+        `merge=False` controllers remain bound to their exported immutable generation — use
+        `export_deploy_bundle(...)` so each exported controller carries its exact `(adapter_version, publish_id)`.
         """
         invalid: list[str] = []
         try:
@@ -1967,35 +2217,34 @@ class OnlineFieldLearner:
         if (not invalid) and (not math.isfinite(thresh)):
             invalid.append("threshold_non_finite")
 
-        with self._commit_lock:
-            cur = self._current
-            if expected_version is not None:
-                if isinstance(expected_version, bool) or cur.version != int(expected_version):
-                    self.last_verify_reason = f"stale_version:expected={expected_version},current={cur.version}"
+        with self._write_lock:
+            with self._commit_lock:
+                cur = self._current
+                if expected_version is not None:
+                    if isinstance(expected_version, bool) or cur.version != int(expected_version):
+                        self.last_verify_reason = f"stale_version:expected={expected_version},current={cur.version}"
+                        return False
+                if expected_publish_id is not None and cur.publish_id != str(expected_publish_id):
+                    self.last_verify_reason = f"stale_publish_id:expected={expected_publish_id},current={cur.publish_id}"
                     return False
-            if expected_commit_id is not None and cur.commit_id != str(expected_commit_id):
-                self.last_verify_reason = f"stale_commit_id:expected={expected_commit_id},current={cur.commit_id}"
-                return False
-            if invalid:
-                self.last_verify_reason = "invalid_evidence:" + ",".join(invalid)
-                self._rollback_to_prev_safe()
-                return False
-            if ca > thresh:
-                self.last_verify_reason = f"regressed:cost_after={ca:.6g}>threshold={thresh:.6g}"
-                self._rollback_to_prev_safe()
-                return False
-            self.last_verify_reason = "verified_ok"
-            return True
+                if expected_commit_id is not None and cur.publish_id != str(expected_commit_id):
+                    self.last_verify_reason = f"stale_commit_id:expected={expected_commit_id},current={cur.publish_id}"
+                    return False
+                if invalid:
+                    self.last_verify_reason = "invalid_evidence:" + ",".join(invalid)
+                    self._rollback_to_prev_safe()
+                    return False
+                if ca > thresh:
+                    self.last_verify_reason = f"regressed:cost_after={ca:.6g}>threshold={thresh:.6g}"
+                    self._rollback_to_prev_safe()
+                    return False
+                self.last_verify_reason = "verified_ok"
+                return True
 
-    def export_deploy_controller(self, *, merge: bool = True, amp: bool = True) -> Any:
-        """Export a 100% standalone zero-formula deploy controller (`AIOM2Controller` or `AIOM3Controller`).
-
-        Atomically borrows the currently published immutable snapshot reference under `_commit_lock`,
-        then executes any LoRA merge and controller construction outside the lock (#195). Published
-        snapshots are never mutated in place by subsequent promotions or rollbacks, so neither
-        `merge=True` nor `merge=False` exported controllers can ever observe a half-written hybrid model
-        or change retroactively; the serving layer swaps controllers by re-exporting from this learner.
-        """
+    def export_deploy_bundle(self, *, merge: bool = True, amp: bool = True) -> ExportedDeployController:
+        """Atomically borrow the current immutable snapshot once under `_commit_lock` and return BOTH
+        the standalone deploy controller AND the exact `(adapter_version, publish_id, request_key)` from
+        that same snapshot (#197). Heavy `merge_field_lora` work still executes outside the lock."""
         with self._commit_lock:
             snap = self._current
         if merge:
@@ -2006,8 +2255,25 @@ class OnlineFieldLearner:
         if hasattr(deploy_net, "surprise_mod"):
             from aio.m3_net import AIOM3Controller
 
-            return AIOM3Controller(deploy_net, device=self.device, amp=amp)
-        return AIOM2Controller(deploy_net, device=self.device, amp=amp)
+            ctl: Any = AIOM3Controller(deploy_net, device=self.device, amp=amp)
+        else:
+            ctl = AIOM2Controller(deploy_net, device=self.device, amp=amp)
+        return ExportedDeployController(
+            controller=ctl,
+            adapter_version=snap.version,
+            publish_id=snap.publish_id,
+            commit_id=snap.publish_id,
+            request_key=snap.request_key,
+        )
+
+    def export_deploy_controller(self, *, merge: bool = True, amp: bool = True) -> Any:
+        """Export a 100% standalone zero-formula deploy controller (`AIOM2Controller` or `AIOM3Controller`).
+
+        Convenience wrapper over `export_deploy_bundle(merge=merge, amp=amp)`. Callers attributing live
+        rollout costs back to `verify_or_rollback` should use `export_deploy_bundle(...)` so the
+        controller and its `(adapter_version, publish_id)` come from the exact same atomic snapshot read.
+        """
+        return self.export_deploy_bundle(merge=merge, amp=amp).controller
 
 
 # ==============================================================================
@@ -2108,10 +2374,12 @@ def flywheel_finetune(
 
 
 __all__ = [
+    "ExportedDeployController",
     "FieldAdaptReport",
     "FieldEpisode",
     "FieldLoRALinear",
     "FieldTelemetryRecorder",
+    "IdempotencyConflictError",
     "OnlineFieldLearner",
     "PublicWorldTTTHead",
     "attach_field_lora",
