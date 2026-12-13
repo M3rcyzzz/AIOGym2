@@ -3163,6 +3163,8 @@ def test_field_adapt_unified_unit_id_resolution_across_recorder_direct_npz_and_l
                 source_id=ep.source_id,
                 source_id_origin="caller",
                 unit_ids=unit_ids,
+                scale_mode=ep.scale_mode,
+                scale_verifiable=ep.scale_verifiable,
             )
 
         ep_dir_a = _direct_copy(ep_rec_a)
@@ -3769,5 +3771,203 @@ def test_field_adapt_normalized_scale_jump_segmentation_conversion_and_unverifia
         assert r_unv.promoted is False and r_unv.holdout_verified is False
         assert r_unv.reason == "unverifiable:unverifiable_coordinate_scale"
         assert r_unv.val_unique_samples == 0
+    finally:
+        torch.set_num_threads(prev_threads)
+
+
+def test_field_adapt_legacy_normalized_archive_scale_modes_v2_gating_and_reconstruction(tmp_path):
+    """Issue #236: legacy v1 normalized `.npz` archives (missing `scale_mode`/`scale_verifiable`) must remain
+    readable for inspection but NEVER default to `scale_verifiable=True`; unverifiable scale must be filtered
+    from BOTH Stage-A World-TTT training and Stage-C holdout verification; non-bool / missing-ratio metadata
+    must fail safe; conversion archives (`coord_scale`) must bump `schema_version=2` + `required_capabilities`
+    so v1 readers explicitly reject them; direct `FieldEpisode(units='normalized')` defaults to `unknown/False`;
+    and historical episodes can be independently reconstructed with explicit per-step `cv_scale`."""
+    import json
+    import numpy as np
+    import aio.field_adapt as fa_mod
+    from hflash.bench.suites import build_suite_batches
+
+    prev_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        dev = torch.device("cpu")
+        (b,) = build_suite_batches("synth-12x5", n_units=32, n_windows=1, device="cpu")
+        q = b.select_units([22])
+        u = torch.zeros(1, q.nmv, dtype=torch.float32)
+        st = hflash.reset(q)
+        rec_n = FieldTelemetryRecorder(units="normalized", source_id="s-leg", unit_ids=["a"])
+        rec_p = FieldTelemetryRecorder(units="physical", source_id="s-leg", unit_ids=["a"])
+        rec_conv = FieldTelemetryRecorder(
+            units="normalized", source_id="s-leg", unit_ids=["a"], constant_physical_tol=True
+        )
+        raw_band = []
+        for k in range(65):
+            o_n = hflash.observe(q, st, k, units="normalized")
+            o_p = hflash.observe(q, st, k, units="physical")
+            raw_band.append(o_p["cv_band"].clone())
+            rec_n.record(o_n, u, step_index=k)
+            rec_p.record(o_p, u, step_index=k)
+            rec_conv.record(o_n, u, step_index=k)
+            st, out = hflash.step(q, st, u.to(dtype=q.dtype), k)
+            assert not (out.trip | out.fail).any()
+
+        ep_n = rec_n.build_episode()
+        ep_p = rec_p.build_episode()
+        ep_conv = rec_conv.build_episode()
+        band = torch.stack(raw_band, dim=1)
+        c = int((band[0, 46] / band[0, 45].clamp_min(1e-9)).argmax().item())
+
+        assert ep_n.scale_mode == "normalized_segmented" and ep_n.scale_verifiable is True
+        assert ep_p.scale_mode == "physical" and ep_p.scale_verifiable is True
+        assert ep_conv.scale_mode == "normalized_converted" and ep_conv.scale_verifiable is True
+
+        def _rewrite_archive_meta(src_path, dst_path, mutate_fn):
+            with np.load(src_path, allow_pickle=False) as orig:
+                arrs = {k: orig[k].copy() for k in orig.files}
+            meta = json.loads(arrs["__meta_utf8__"].tobytes().decode("utf-8"))
+            meta.pop("payload_sha256", None)
+            mutate_fn(meta, arrs)
+            sha = fa_mod._archive_payload_sha256(meta, {k: v for k, v in arrs.items() if k != "__meta_utf8__"})
+            meta_full = {**meta, "payload_sha256": sha}
+            arrs["__meta_utf8__"] = np.frombuffer(
+                json.dumps(meta_full, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8"),
+                dtype=np.uint8,
+            ).copy()
+            np.savez(dst_path, **arrs)
+
+        # 1. Exact #236 legacy v1 archive simulation (missing scale_mode & scale_verifiable, unsegmented normalized seg_id=0)
+        p_n_new = tmp_path / "new_norm.npz"
+        p_p_new = tmp_path / "new_phys.npz"
+        meta_n_new = save_field_episode(p_n_new, ep_n)
+        meta_p_new = save_field_episode(p_p_new, ep_p)
+        assert meta_n_new["schema_version"] == 1 and meta_p_new["schema_version"] == 1
+
+        p_n_leg = tmp_path / "legacy_3d0d9bd6_norm.npz"
+        p_p_leg = tmp_path / "legacy_3d0d9bd6_phys.npz"
+
+        def _make_legacy_norm(m, arrs):
+            m["episode"].pop("scale_mode", None)
+            m["episode"].pop("scale_verifiable", None)
+            # Pre-#232 normalized writer produced seg_id == 0 across the CV 3 scale jump at step 45->46
+            arrs["t_seg_id"][...] = 0
+
+        def _make_legacy_phys(m, arrs):
+            m["episode"].pop("scale_mode", None)
+            m["episode"].pop("scale_verifiable", None)
+
+        _rewrite_archive_meta(p_n_new, p_n_leg, _make_legacy_norm)
+        _rewrite_archive_meta(p_p_new, p_p_leg, _make_legacy_phys)
+
+        ld_n_leg = load_field_episode(p_n_leg)
+        ld_p_leg = load_field_episode(p_p_leg)
+        ld_n_new = load_field_episode(p_n_new)
+        assert ld_n_leg.scale_mode == "unknown" and ld_n_leg.scale_verifiable is False
+        assert ld_p_leg.scale_mode == "physical" and ld_p_leg.scale_verifiable is True
+        assert ld_n_new.scale_mode == "normalized_segmented" and ld_n_new.scale_verifiable is True
+
+        class _Probe:
+            HORIZONS = (1, 4, 16)
+
+            def __init__(self, shape):
+                self.x = torch.zeros((*shape, 3), requires_grad=True)
+
+            def __call__(self, *args):
+                return self.x
+
+        # Legacy normalized archive is filtered from BOTH holdout (require_fresh_response=True) AND training (False)!
+        for req_fresh in (True, False):
+            h_leg = _Probe(ld_n_leg.cm.shape)
+            v_leg = OnlineFieldLearner._compute_ttt_loss_audit(
+                None, ld_n_leg, h_leg.x, None, None, 0, 65,
+                require_fresh_response=req_fresh, controlled_only=True, ttt_head=h_leg,
+            )
+            g_leg = float(torch.autograd.grad(v_leg["loss"], h_leg.x)[0][0, 45, c, 0].item())
+            assert v_leg["unverifiable_scale"] is True
+            assert v_leg["horizon_valid_cnt"] == [0, 0, 0] and v_leg["valid_pairs"] == 0 and g_leg == 0.0
+
+        # End-to-end adapt_from_episodes blocks legacy normalized archive cleanly
+        torch.manual_seed(929)
+        net = AIOM2Net(d=32, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2, window=64, lags=(1, 2, 4, 8, 12), max_lag=12).to(dev)
+        lrn = OnlineFieldLearner(net, rank=4, device=dev, amp=False)
+        torch.manual_seed(855)
+        rep_leg = lrn.adapt_from_episodes([ld_n_leg], ttt_steps=2, policy_steps=1, val_frac=20 / 65)
+        assert rep_leg.promoted is False and rep_leg.holdout_verified is False
+        assert rep_leg.val_response_pairs == 0 and rep_leg.reason == "unverifiable:unverifiable_coordinate_scale"
+
+        # 2. v2 archive gating for `normalized_converted` (old v1-only readers reject schema_version=2!)
+        p_conv = tmp_path / "conv_v2.npz"
+        meta_conv = save_field_episode(p_conv, ep_conv)
+        assert meta_conv["schema_version"] == 2
+        assert meta_conv.get("required_capabilities") == ["coord_scale"]
+        ld_conv = load_field_episode(p_conv)
+        assert ld_conv.scale_mode == "normalized_converted" and ld_conv.scale_verifiable is True
+        assert ld_conv.coord_scale is not None and torch.equal(ld_conv.coord_scale, ep_conv.coord_scale)
+
+        # 3. Malformed / fail-safe archive metadata cases:
+        #    (a) non-bool scale_verifiable ("true", 1) -> unknown/False
+        #    (b) normalized_converted missing coord_scale -> unknown/False
+        #    (c) v1 schema illegally carrying coord_scale -> unknown/False
+        #    (d) unknown required_capabilities or schema_version=99 -> ValueError
+        for tag, mut_fn in (
+            ("nonbool_str", lambda m, a: m["episode"].__setitem__("scale_verifiable", "true")),
+            ("nonbool_int", lambda m, a: m["episode"].__setitem__("scale_verifiable", 1)),
+            ("conv_missing_cs", lambda m, a: (
+                m.__setitem__("schema_version", 2),
+                m["episode"].__setitem__("scale_mode", "normalized_converted"),
+                m["episode"].__setitem__("scale_verifiable", True),
+            )),
+        ):
+            p_bad = tmp_path / f"bad_{tag}.npz"
+            _rewrite_archive_meta(p_n_new, p_bad, mut_fn)
+            ld_bad = load_field_episode(p_bad)
+            assert ld_bad.scale_mode == "unknown" and ld_bad.scale_verifiable is False, f"{tag} should fail safe"
+
+        p_v1_cs = tmp_path / "bad_v1_with_cs.npz"
+        _rewrite_archive_meta(p_conv, p_v1_cs, lambda m, a: (m.__setitem__("schema_version", 1), m.pop("required_capabilities", None)))
+        ld_v1_cs = load_field_episode(p_v1_cs)
+        assert ld_v1_cs.scale_mode == "unknown" and ld_v1_cs.scale_verifiable is False
+
+        p_unk_cap = tmp_path / "bad_cap.npz"
+        _rewrite_archive_meta(p_conv, p_unk_cap, lambda m, a: m.__setitem__("required_capabilities", ["coord_scale", "future_cap_v9"]))
+        try:
+            load_field_episode(p_unk_cap)
+            raise AssertionError("Expected ValueError for unsupported required_capabilities")
+        except ValueError as exc:
+            assert "capabilities" in str(exc)
+
+        # 4. Direct FieldEpisode construction defaults by units (#236)
+        t_kw = {f: (getattr(ep_n, f).clone() if torch.is_tensor(getattr(ep_n, f)) else None) for f in fa_mod._FIELD_EPISODE_TENSOR_FIELDS}
+        direct_norm = FieldEpisode(**t_kw, units="normalized")
+        assert direct_norm.scale_mode == "unknown" and direct_norm.scale_verifiable is False
+        direct_phys = FieldEpisode(**t_kw, units="physical")
+        assert direct_phys.scale_mode == "physical" and direct_phys.scale_verifiable is True
+        for bad_kw in (
+            dict(units="normalized", scale_mode="unknown", scale_verifiable=True),
+            dict(units="normalized", scale_mode="normalized_converted", scale_verifiable=True),
+            dict(units="normalized", scale_mode="physical"),
+        ):
+            try:
+                FieldEpisode(**t_kw, **bad_kw)
+                raise AssertionError(f"Expected ValueError for {bad_kw}")
+            except ValueError:
+                pass
+
+        # 5. Historical reconstruction with explicit per-step `cv_scale` restores exact per-channel segmentation!
+        ep_rebuilt = fa_mod.reconstruct_normalized_episode_scale(ld_n_leg, cv_scale=band)
+        assert ep_rebuilt.scale_mode == "normalized_segmented" and ep_rebuilt.scale_verifiable is True
+        assert ep_rebuilt.seg_id is not None and ep_p.seg_id is not None
+        assert torch.equal(ep_rebuilt.seg_id, ep_p.seg_id)
+        h_reb = _Probe(ep_rebuilt.cm.shape)
+        v_reb = OnlineFieldLearner._compute_ttt_loss_audit(
+            None, ep_rebuilt, h_reb.x, None, None, 0, 65,
+            require_fresh_response=True, controlled_only=True, ttt_head=h_reb,
+        )
+        h_new = _Probe(ld_n_new.cm.shape)
+        v_new = OnlineFieldLearner._compute_ttt_loss_audit(
+            None, ld_n_new, h_new.x, None, None, 0, 65,
+            require_fresh_response=True, controlled_only=True, ttt_head=h_new,
+        )
+        assert v_reb["horizon_valid_cnt"] == v_new["horizon_valid_cnt"]
+        assert float(torch.autograd.grad(v_reb["loss"], h_reb.x)[0][0, 45, c, 0].item()) == 0.0
     finally:
         torch.set_num_threads(prev_threads)
