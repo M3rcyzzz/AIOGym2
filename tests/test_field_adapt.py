@@ -3320,3 +3320,258 @@ def test_field_adapt_unified_unit_id_resolution_across_recorder_direct_npz_and_l
         assert lora_after_leg == lora_before_leg
     finally:
         torch.set_num_threads(prev_threads)
+
+
+def test_field_adapt_gap_sample_key_identity_fractional_age_and_legacy_reuse_flag(tmp_path):
+    """Issue #224: recording gaps must never fabricate phantom `seen_val_sample_keys` via `t0 + rel_idx`;
+    sample identity must derive directly from `time_index[tf] - age` (preserving fractional ages across
+    restarts without pre-shift rounding), and legacy v1 `seen_val_sample_keys` without exact timestamp
+    versioning must explicitly flag `val_reused_samples_verified=False`."""
+    import aio.field_adapt as fa_mod
+
+    prev_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        dev = torch.device("cpu")
+        b = hflash.build(64, seed=2030182, dims=(1, 1), family="async_lab_fouling", device="cpu").select_units([11])
+
+        def _make_net() -> AIOM2Net:
+            torch.manual_seed(929)
+            return AIOM2Net(
+                d=32, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2, window=64, lags=(1, 2, 4, 8, 12), max_lag=12
+            ).to(dev)
+
+        def _make_learner() -> OnlineFieldLearner:
+            return OnlineFieldLearner(_make_net(), rank=4, device=dev, amp=False)
+
+        # 1. Exact #224 gap matrix: gap=100, gap=10, gap=0
+        for gap in (100, 10, 0):
+            rec_a = FieldTelemetryRecorder(units="normalized", source_id="source-7", unit_ids=["unit-11"])
+            rec_z = FieldTelemetryRecorder(units="normalized", source_id="source-7", unit_ids=["unit-11"])
+            st = hflash.reset(b)
+            for t in range(107 + gap):
+                obs = hflash.observe(b, st, t, units="normalized")
+                u = torch.full((1, 1), 0.12 if (t % 26 < 13) else -0.12, dtype=torch.float32)
+                if t < 84 or t >= 84 + gap:
+                    rec_a.record(obs, u, step_index=t)
+                if t >= gap + 39:
+                    rec_z.record(obs, u, step_index=t)
+                st, _ = hflash.step(b, st, u.to(dtype=b.dtype), t, calm=True)
+
+            p_a = tmp_path / f"gap{gap}_a.npz"
+            p_z = tmp_path / f"gap{gap}_z.npz"
+            save_field_episode(p_a, rec_a.build_episode())
+            save_field_episode(p_z, rec_z.build_episode())
+            ep_a = load_field_episode(p_a)
+            ep_z = load_field_episode(p_z)
+
+            lrn = _make_learner()
+            torch.manual_seed(855)
+            r1 = lrn.adapt_from_episodes([ep_a], ttt_steps=2, policy_steps=1)
+            keys1 = lrn.extract_provenance_state()["seen_val_sample_keys"]
+            ts1 = sorted(k[-1] for k in keys1)
+            assert r1.promoted is True and r1.val_reused_samples == 0 and r1.val_reused_samples_verified is True
+            if gap > 0:
+                expected_ts1 = [81, 82, 83] + list(range(85 + gap, 107 + gap))
+                assert r1.val_unique_samples == 25 and ts1 == expected_ts1
+                # No phantom gap timestamps were ever registered!
+                assert all(not (84 <= ts < 84 + gap) for ts in ts1)
+            else:
+                assert r1.val_unique_samples == 26 and ts1 == list(range(81, 107))
+
+            torch.manual_seed(856)
+            r2 = lrn.adapt_from_episodes([ep_z], ttt_steps=2, policy_steps=1)
+            keys2 = lrn.extract_provenance_state()["seen_val_sample_keys"]
+            assert r2.val_unique_samples == 16
+            assert r2.val_reused_samples == 16, f"gap={gap}: expected 16 reused samples, got {r2.val_reused_samples}"
+            assert r2.val_reused_samples_verified is True
+            assert len(keys2) == len(keys1), f"gap={gap}: union grew from {len(keys1)} to {len(keys2)}"
+
+        # 2. Fractional sample age (0.3 steps = 600ms / 2.0s) across a gapped physical recording:
+        #    preserves exact fractional timestamps (e.g. 583.7) across NPZ & resumable restarts without
+        #    colliding with zero-age samples (584)!
+        rec_f1 = FieldTelemetryRecorder(units="physical", source_id="frac-src", unit_ids=["unit-11"])
+        rec_f0 = FieldTelemetryRecorder(units="physical", source_id="frac-src", unit_ids=["unit-11"])
+        st_f = hflash.reset(b)
+        step_nums = list(range(500, 560)) + list(range(600, 650))  # 110 steps with 40-step gap [560..599]
+        for idx, orig_k in enumerate(step_nums):
+            obs = dict(hflash.observe(b, st_f, idx, units="physical"))
+            obs["dt"] = torch.tensor([2.0], dtype=torch.float32)
+            obs_frac = dict(obs)
+            obs_frac["cv_age"] = torch.full_like(obs["cv_age"], 0.6)  # 0.3 steps
+            obs_zero = dict(obs)
+            obs_zero["cv_age"] = torch.zeros_like(obs["cv_age"])
+            u = torch.full((1, 1), 0.12 if (idx % 26 < 13) else -0.12, dtype=torch.float32)
+            rec_f1.record(obs_frac, u, step_index=orig_k)
+            rec_f0.record(obs_zero, u, step_index=orig_k)
+            st_f, _ = hflash.step(b, st_f, u.to(dtype=b.dtype), idx, calm=True)
+
+        p_f1 = tmp_path / "frac_03.npz"
+        p_f0 = tmp_path / "frac_00.npz"
+        save_field_episode(p_f1, rec_f1.build_episode())
+        save_field_episode(p_f0, rec_f0.build_episode())
+        ep_f1 = load_field_episode(p_f1)
+        ep_f0 = load_field_episode(p_f0)
+
+        lrn_f = _make_learner()
+        torch.manual_seed(855)
+        rf1 = lrn_f.adapt_from_episodes([ep_f1], ttt_steps=2, policy_steps=1)
+        assert rf1.promoted is True and rf1.val_unique_samples > 0
+        f_keys = lrn_f.extract_provenance_state()["seen_val_sample_keys"]
+        assert all(isinstance(k[-1], float) and abs((k[-1] % 1.0) - 0.7) < 1e-4 for k in f_keys)
+
+        # Round-trip fractional keys through resumable bytes AND verify zero collision with integer 0-age timestamps
+        lrn_f_re = OnlineFieldLearner.from_resumable_bytes(
+            _make_net(), lrn_f.export_resumable_bytes(), rank=4, device=dev, amp=False
+        )
+        assert lrn_f_re.extract_provenance_state()["seen_val_sample_keys"] == f_keys
+        # Re-evaluating tail [600..649] with same 0.3 age detects all reused fractional keys;
+        # zero-age timestamps (integers) remain distinct from fractional .7 timestamps!
+        tail_f1 = ep_f1.slice_time(42, 110)
+        tail_f0 = ep_f0.slice_time(42, 110)
+        torch.manual_seed(856)
+        rf_same = lrn_f_re.adapt_from_episodes([tail_f1], ttt_steps=2, policy_steps=1)
+        assert rf_same.val_reused_samples == rf_same.val_unique_samples and rf_same.val_reused_samples > 0
+        torch.manual_seed(856)
+        rf_zero = lrn_f_re.adapt_from_episodes([tail_f0], ttt_steps=2, policy_steps=1)
+        assert rf_zero.val_reused_samples == 0
+
+        # 3. Legacy v1 seen_val_sample_keys (missing `seen_val_sample_keys_version: 2`) explicitly marks
+        #    `val_reused_samples_verified=False` across both load_provenance_state & load_resumable_state!
+        leg_prov = dict(lrn_f.extract_provenance_state())
+        leg_prov.pop("seen_val_sample_keys_version", None)
+        lrn_lp = _make_learner()
+        load_field_lora_state(lrn_lp.net, extract_field_lora_state(lrn_f.net))
+        lrn_lp.load_provenance_state(leg_prov)
+        r_lp = lrn_lp.adapt_from_episodes([tail_f1], ttt_steps=1, policy_steps=1)
+        assert r_lp.val_reused_samples_verified is False
+
+        leg_res = dict(lrn_f.export_resumable_state())
+        leg_res.pop("seen_val_sample_keys_version", None)
+        leg_res["bundle_digest"] = fa_mod._resumable_bundle_digest(leg_res)
+        lrn_lr = _make_learner()
+        lrn_lr.load_resumable_state(leg_res)
+        r_lr = lrn_lr.adapt_from_episodes([tail_f1], ttt_steps=1, policy_steps=1)
+        assert r_lr.val_reused_samples_verified is False
+    finally:
+        torch.set_num_threads(prev_threads)
+
+
+def test_field_adapt_per_unit_holdout_dedup_order_invariance_and_conflict_rejection(tmp_path):
+    """Issue #225: holdout validation selection must deduplicate per `(source_id, canonical_unit_key)`
+    regardless of batch ordering, reversal, or splitting across files; unit counts, response pairs,
+    unique samples, and holdout TTT loss must stay invariant across all 7 grouping permutations,
+    standalone batched vs split inputs must agree, and conflicting duplicate holdout records must be
+    flagged and rejected."""
+    import dataclasses
+
+    prev_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        dev = torch.device("cpu")
+        b = hflash.build(64, seed=2030182, dims=(1, 1), family="async_lab_fouling", device="cpu").select_units([11, 14])
+        st = hflash.reset(b)
+        rec = FieldTelemetryRecorder(units="normalized", source_id="source-7", unit_ids=["unit11", "unit14"])
+        for t in range(107):
+            obs = hflash.observe(b, st, t, units="normalized")
+            u = torch.full((2, 1), 0.12 if (t % 26 < 13) else -0.12, dtype=torch.float32)
+            rec.record(obs, u)
+            st, _ = hflash.step(b, st, u.to(dtype=b.dtype), t, calm=True)
+
+        def _export(name: str, ep: FieldEpisode) -> FieldEpisode:
+            p = tmp_path / f"{name}.npz"
+            save_field_episode(p, ep)
+            return load_field_episode(p)
+
+        base = _export("base", rec.build_episode())
+
+        def _tail(name: str, ids: list[int]) -> FieldEpisode:
+            return _export(name, base.slice_time(80, 107).select_units(ids))
+
+        ab = _tail("ab", [0, 1])
+        ba = _tail("ba", [1, 0])
+        a = _tail("a", [0])
+        z = _tail("z", [1])
+
+        def _make_learner() -> OnlineFieldLearner:
+            torch.manual_seed(929)
+            net = AIOM2Net(
+                d=32, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2, window=64, lags=(1, 2, 4, 8, 12), max_lag=12
+            ).to(dev)
+            return OnlineFieldLearner(net, rank=4, device=dev, amp=False)
+
+        # 1. Exact #225 7-case table + reversed input order [ba, base]: ALL 8 MUST be 100% invariant!
+        ref_tuple = None
+        cases = [
+            ("base_only", [base]),
+            ("base_ab", [base, ab]),
+            ("base_ba", [base, ba]),
+            ("base_a", [base, a]),
+            ("base_z", [base, z]),
+            ("base_a_z", [base, a, z]),
+            ("base_all", [base, ab, ba, a, z]),
+            ("ba_before_base", [ba, base]),
+        ]
+        for tag, eps_in in cases:
+            m = _make_learner()
+            torch.manual_seed(855)
+            r = m.adapt_from_episodes(eps_in, ttt_steps=2, policy_steps=1)
+            n_seen = len(m.extract_provenance_state()["seen_val_sample_keys"])
+            cur = (
+                r.promoted,
+                r.val_active_units,
+                r.val_covered_units,
+                r.val_response_pairs,
+                r.val_unique_samples,
+                r.val_ttt_before,
+                r.val_ttt_after,
+                n_seen,
+            )
+            assert r.promoted is True, f"{tag}: expected promotion"
+            assert r.val_active_units == 2 and r.val_covered_units == 2, f"{tag}: {cur}"
+            assert r.val_response_pairs == 120 and r.val_unique_samples == 52 and n_seen == 52, f"{tag}: {cur}"
+            assert len(r.val_conflicting_records) == 0
+            if ref_tuple is None:
+                ref_tuple = cur
+            else:
+                assert cur == ref_tuple, f"{tag}: drifted from baseline {ref_tuple} -> {cur}"
+
+        # 2. Standalone full episodes: batched [full_ab] vs reversed [full_ba] vs split [full_a, full_z]
+        full_ba = _export("full_ba", base.select_units([1, 0]))
+        full_a = _export("full_a", base.select_units([0]))
+        full_z = _export("full_z", base.select_units([1]))
+        standalone_metrics = []
+        for tag, eps_in in (("full_ab", [base]), ("full_ba", [full_ba]), ("full_a_z", [full_a, full_z])):
+            m_s = _make_learner()
+            torch.manual_seed(855)
+            r_s = m_s.adapt_from_episodes(eps_in, ttt_steps=0, policy_steps=0)
+            n_seen_s = len(m_s.extract_provenance_state()["seen_val_sample_keys"])
+            assert r_s.val_active_units == 2 and r_s.val_covered_units == 2
+            assert r_s.val_response_pairs == 120 and r_s.val_unique_samples == 52 and n_seen_s == 52
+            standalone_metrics.append((tag, r_s.val_ttt_before, r_s.val_ttt_after))
+        # Zero-step before/after loss matches across batched, reversed, and split single-unit inputs!
+        assert abs(standalone_metrics[0][1] - standalone_metrics[1][1]) <= 1e-4
+        assert abs(standalone_metrics[0][1] - standalone_metrics[2][1]) <= 1e-4
+
+        # 3. Conflicting duplicate holdout record for same (source_id, unit_id, timestamp) MUST be rejected!
+        a_conflict = a.clone()
+        a_conflict.y_band[0, 5, 0] += 0.75
+        m_conf = _make_learner()
+        torch.manual_seed(855)
+        r_conf = m_conf.adapt_from_episodes([base, a_conflict], ttt_steps=2, policy_steps=1)
+        assert r_conf.promoted is False and r_conf.holdout_verified is False
+        assert r_conf.reason == "unverifiable:conflicting_holdout_records"
+        assert len(r_conf.val_conflicting_records) == 1
+        assert r_conf.val_conflicting_records[0]["unit_key"] == "__id__:unit11"
+        assert r_conf.val_conflicting_records[0]["timestamp"] == 85
+
+        # 4. Duplicate explicit unit_ids inside a single episode with conflicting values MUST also be rejected!
+        dup_single = dataclasses.replace(base.clone(), unit_ids=("unit11", "unit11"))
+        m_dup = _make_learner()
+        torch.manual_seed(855)
+        r_dup = m_dup.adapt_from_episodes([dup_single], ttt_steps=2, policy_steps=1)
+        assert r_dup.promoted is False and r_dup.holdout_verified is False
+        assert r_dup.reason == "unverifiable:conflicting_holdout_records"
+        assert len(r_dup.val_conflicting_records) >= 1
+    finally:
+        torch.set_num_threads(prev_threads)

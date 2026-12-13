@@ -345,6 +345,7 @@ VALID_UNIT_ID_ORIGINS: tuple[str, ...] = ("caller", "auto", "unspecified")
 VALID_ACTION_SOURCES: tuple[str, ...] = ("proposed_and_executed", "confirmed_command", "executed_only")
 _UNIT_KEY_SLOT_PREFIX: str = "__slot__:"
 _UNIT_KEY_ID_PREFIX: str = "__id__:"
+SEEN_VAL_SAMPLE_KEYS_VERSION: int = 2
 FIELD_EPISODE_ARCHIVE_SCHEMA: str = "aio.field_episode.v1"
 FIELD_EPISODES_ARCHIVE_SCHEMA: str = "aio.field_episodes.v1"
 FIELD_EPISODE_ARCHIVE_VERSION: int = 1
@@ -405,6 +406,34 @@ def _resolve_canonical_unit_keys(ep: "FieldEpisode") -> tuple[str, ...]:
             raise ValueError(f"Episode unit_ids length {len(ep.unit_ids)} != batch size {B_ep}")
         return tuple(f"{_UNIT_KEY_ID_PREFIX}{u}" for u in ep.unit_ids)
     return tuple(f"{_UNIT_KEY_SLOT_PREFIX}{i}" for i in range(B_ep))
+
+
+def _canonical_sample_time(abs_t: int, age_val: float) -> int | float:
+    """Compute canonical sample timestamp directly from acquisition step `abs_t` and `age_val` (#224).
+
+    Returns exact Python `int` when `age_val` is integer-valued (within `1e-4`), and a 4-decimal
+    rounded `float` when fractional so sub-step ages never collapse via pre-shift local rounding.
+    """
+    if abs(age_val - round(age_val)) <= 1e-4:
+        return int(abs_t) - int(round(age_val))
+    raw = float(abs_t) - float(age_val)
+    r_int = round(raw)
+    if abs(raw - r_int) <= 1e-4:
+        return int(r_int)
+    return round(raw, 4)
+
+
+def _parse_sample_time_key(val: Any) -> int | float:
+    """Parse serialized sample timestamp preserving exact `int` or fractional `float` identity (#224)."""
+    if isinstance(val, bool):
+        raise ValueError(f"Invalid boolean sample timestamp key: {val!r}")
+    if isinstance(val, int):
+        return int(val)
+    f = float(val)
+    if not math.isfinite(f):
+        raise ValueError(f"Non-finite sample timestamp key: {val!r}")
+    r_int = round(f)
+    return int(r_int) if abs(f - r_int) <= 1e-6 else round(f, 4)
 
 
 @dataclass
@@ -538,6 +567,53 @@ class FieldEpisode:
             time_index=self.time_index[t0:t1].clone() if self.time_index is not None else None,
             source_id_origin=self.source_id_origin,
             export_batch_id=batch_id,
+            action_source=self.action_source,
+            unit_ids_origin=self.unit_ids_origin,
+        )
+
+    def select_units(self, indices: Sequence[int]) -> "FieldEpisode":
+        """Slice specific unit indices along batch dim 0 while preserving timeline & provenance (#225)."""
+        B_ep = int(self.cv_obs.shape[0])
+        idx_list = [int(i) for i in indices]
+        if not idx_list:
+            raise ValueError("select_units requires at least one unit index")
+        for i in idx_list:
+            if i < 0 or i >= B_ep:
+                raise IndexError(f"Unit index {i} out of range for batch size {B_ep}")
+        idx_t = torch.tensor(idx_list, dtype=torch.long)
+
+        def _sel(t: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
+            if t is None:
+                return None
+            return t.index_select(0, idx_t.to(device=t.device)).clone()
+
+        return FieldEpisode(
+            cv_obs=self.cv_obs.index_select(0, idx_t.to(device=self.cv_obs.device)).clone(),
+            mv_obs=self.mv_obs.index_select(0, idx_t.to(device=self.mv_obs.device)).clone(),
+            pair=self.pair.index_select(0, idx_t.to(device=self.pair.device)).clone(),
+            cm=self.cm.index_select(0, idx_t.to(device=self.cm.device)).clone(),
+            mm=self.mm.index_select(0, idx_t.to(device=self.mm.device)).clone(),
+            a_can=self.a_can.index_select(0, idx_t.to(device=self.a_can.device)).clone(),
+            y_band=self.y_band.index_select(0, idx_t.to(device=self.y_band.device)).clone(),
+            tgt_band=self.tgt_band.index_select(0, idx_t.to(device=self.tgt_band.device)).clone(),
+            lo_rel_b=self.lo_rel_b.index_select(0, idx_t.to(device=self.lo_rel_b.device)).clone(),
+            hi_rel_b=self.hi_rel_b.index_select(0, idx_t.to(device=self.hi_rel_b.device)).clone(),
+            band_over_tol=self.band_over_tol.index_select(0, idx_t.to(device=self.band_over_tol.device)).clone(),
+            is_trk=self.is_trk.index_select(0, idx_t.to(device=self.is_trk.device)).clone(),
+            is_zon=self.is_zon.index_select(0, idx_t.to(device=self.is_zon.device)).clone(),
+            known=self.known.index_select(0, idx_t.to(device=self.known.device)).clone(),
+            prio=self.prio.index_select(0, idx_t.to(device=self.prio.device)).clone(),
+            step_cost=self.step_cost.index_select(0, idx_t.to(device=self.step_cost.device)).clone(),
+            units=self.units,
+            coord_offset=_sel(self.coord_offset),
+            seg_id=_sel(self.seg_id),
+            a_prop_can=_sel(self.a_prop_can),
+            cv_age_steps=_sel(self.cv_age_steps),
+            source_id=self.source_id,
+            unit_ids=tuple(self.unit_ids[i] for i in idx_list) if self.unit_ids is not None else None,
+            time_index=self.time_index.clone() if self.time_index is not None else None,
+            source_id_origin=self.source_id_origin,
+            export_batch_id=self.export_batch_id,
             action_source=self.action_source,
             unit_ids_origin=self.unit_ids_origin,
         )
@@ -1357,7 +1433,9 @@ class FieldAdaptReport:
     cross_call_provenance_verified: bool = True
     source_id_origins: list[str] = field(default_factory=list)
     val_reused_samples: int = 0
+    val_reused_samples_verified: bool = True
     val_ancestor_trained_samples: int = 0
+    val_conflicting_records: list[dict[str, Any]] = field(default_factory=list)
     adapter_version: int = 0
     commit_id: str = ""
     publish_id: str = ""
@@ -1400,11 +1478,12 @@ class _PublishedAdapterSnapshot:
     lora_state: dict[str, torch.Tensor]
     ttt_state: dict[str, torch.Tensor]
     last_candidate_lora: dict[str, torch.Tensor]
-    trained_keys: frozenset[tuple[str, str, int]]
-    seen_val_sample_keys: frozenset[tuple[str, str, int, int]]
+    trained_keys: frozenset[tuple[str, str, int | float]]
+    seen_val_sample_keys: frozenset[tuple[str, str, int, int | float]]
     history: tuple[FieldAdaptReport, ...]
     trained_source_origins: tuple[tuple[str, str], ...] = ()
     has_untraceable_training: bool = False
+    seen_val_keys_legacy: bool = False
     idempotency_records: tuple[_IdempotencyRecord, ...] = ()
     parent: Optional["_PublishedAdapterSnapshot"] = None
     report: Optional[FieldAdaptReport] = None
@@ -1577,7 +1656,9 @@ def _report_to_dict(rep: FieldAdaptReport) -> dict[str, Any]:
         "cross_call_provenance_verified": bool(rep.cross_call_provenance_verified),
         "source_id_origins": [str(x) for x in rep.source_id_origins],
         "val_reused_samples": int(rep.val_reused_samples),
+        "val_reused_samples_verified": bool(rep.val_reused_samples_verified),
         "val_ancestor_trained_samples": int(rep.val_ancestor_trained_samples),
+        "val_conflicting_records": copy.deepcopy(list(rep.val_conflicting_records)),
         "adapter_version": int(rep.adapter_version),
         "commit_id": str(rep.commit_id),
         "publish_id": str(rep.publish_id),
@@ -1611,7 +1692,9 @@ def _report_from_dict(d: Mapping[str, Any]) -> FieldAdaptReport:
         cross_call_provenance_verified=bool(d.get("cross_call_provenance_verified", True)),
         source_id_origins=[str(x) for x in d.get("source_id_origins", ())],
         val_reused_samples=int(d["val_reused_samples"]),
+        val_reused_samples_verified=bool(d.get("val_reused_samples_verified", True)),
         val_ancestor_trained_samples=int(d["val_ancestor_trained_samples"]),
+        val_conflicting_records=copy.deepcopy(list(d.get("val_conflicting_records", ()))),
         adapter_version=int(d["adapter_version"]),
         commit_id=str(d["commit_id"]),
         publish_id=str(d["publish_id"]),
@@ -1953,20 +2036,26 @@ class OnlineFieldLearner:
             "has_untraceable_training": bool(snap.has_untraceable_training),
             "prev_has_untraceable_training": bool(prev_untraceable),
             "seen_val_sample_keys": sorted(snap.seen_val_sample_keys),
+            "seen_val_sample_keys_version": 1 if snap.seen_val_keys_legacy else SEEN_VAL_SAMPLE_KEYS_VERSION,
             "lora_state_digest": _tensor_state_digest(snap.lora_state),
             "publish_id": snap.publish_id,
             "adapter_version": int(snap.version),
         }
 
     def load_provenance_state(self, state: Mapping[str, Any]) -> None:
-        """Restore serialized training & holdout provenance sets, verifying same-generation LoRA digest (#193/#201/#217/#222)."""
-        safe_tk = frozenset((str(a), str(b), int(c)) for a, b, c in state.get("safe_trained_keys", ()))
-        prev_tk = frozenset((str(a), str(b), int(c)) for a, b, c in state.get("prev_safe_trained_keys", ()))
+        """Restore serialized training & holdout provenance sets, verifying same-generation LoRA digest (#193/#201/#217/#222/#224)."""
+        safe_tk = frozenset((str(a), str(b), _parse_sample_time_key(c)) for a, b, c in state.get("safe_trained_keys", ()))
+        prev_tk = frozenset((str(a), str(b), _parse_sample_time_key(c)) for a, b, c in state.get("prev_safe_trained_keys", ()))
         safe_origins = tuple(sorted((str(s), str(o)) for s, o in state.get("safe_trained_source_origins", ())))
         prev_origins = tuple(sorted((str(s), str(o)) for s, o in state.get("prev_safe_trained_source_origins", ())))
         has_untr_raw = state.get("has_untraceable_training")
         prev_untr_raw = state.get("prev_has_untraceable_training")
-        seen_val = frozenset((str(a), str(b), int(c), int(d)) for a, b, c, d in state.get("seen_val_sample_keys", ()))
+        seen_val = frozenset(
+            (str(a), str(b), int(c), _parse_sample_time_key(d))
+            for a, b, c, d in state.get("seen_val_sample_keys", ())
+        )
+        seen_val_ver = int(state.get("seen_val_sample_keys_version", 1))
+        seen_val_legacy = (len(seen_val) > 0) and (seen_val_ver < SEEN_VAL_SAMPLE_KEYS_VERSION)
         exp_lora_dig = state.get("lora_state_digest")
         with self._write_lock:
             with self._commit_lock:
@@ -2005,6 +2094,7 @@ class OnlineFieldLearner:
                     trained_source_origins=safe_origins,
                     has_untraceable_training=safe_untraceable,
                     seen_val_sample_keys=seen_val,
+                    seen_val_keys_legacy=seen_val_legacy,
                     parent=new_parent,
                 )
 
@@ -2067,6 +2157,7 @@ class OnlineFieldLearner:
             "trained_source_origins": [[str(s), str(o)] for s, o in sorted(snap.trained_source_origins)],
             "has_untraceable_training": bool(snap.has_untraceable_training),
             "seen_val_sample_keys": [tuple(k) for k in sorted(snap.seen_val_sample_keys)],
+            "seen_val_sample_keys_version": 1 if snap.seen_val_keys_legacy else SEEN_VAL_SAMPLE_KEYS_VERSION,
             "history": [_report_to_dict(r) for r in snap.history],
             "idempotency_records": [
                 {
@@ -2222,7 +2313,7 @@ class OnlineFieldLearner:
             cand_net.eval()
             cand_ttt.eval()
 
-            trained_keys = frozenset((str(a), str(b), int(c)) for a, b, c in state["trained_keys"])
+            trained_keys = frozenset((str(a), str(b), _parse_sample_time_key(c)) for a, b, c in state["trained_keys"])
             trained_source_origins = tuple(
                 sorted((str(s), str(o)) for s, o in state.get("trained_source_origins", ()))
             )
@@ -2230,7 +2321,12 @@ class OnlineFieldLearner:
                 has_untraceable = bool(state["has_untraceable_training"])
             else:
                 has_untraceable = (len(trained_keys) == 0) and _lora_state_is_nonzero(lora_sd)
-            seen_val_keys = frozenset((str(a), str(b), int(c), int(d)) for a, b, c, d in state["seen_val_sample_keys"])
+            seen_val_keys = frozenset(
+                (str(a), str(b), int(c), _parse_sample_time_key(d))
+                for a, b, c, d in state["seen_val_sample_keys"]
+            )
+            seen_val_ver = int(state.get("seen_val_sample_keys_version", 1))
+            seen_val_legacy = (len(seen_val_keys) > 0) and (seen_val_ver < SEEN_VAL_SAMPLE_KEYS_VERSION)
             history = tuple(_report_from_dict(r) for r in state["history"])
             idem_records = tuple(
                 _IdempotencyRecord(
@@ -2259,7 +2355,7 @@ class OnlineFieldLearner:
                 p_net.eval()
                 p_ttt.eval()
                 p_rep = None if p_raw.get("report") is None else _report_from_dict(p_raw["report"])
-                p_trained_keys = frozenset((str(a), str(b), int(c)) for a, b, c in p_raw["trained_keys"])
+                p_trained_keys = frozenset((str(a), str(b), _parse_sample_time_key(c)) for a, b, c in p_raw["trained_keys"])
                 if "has_untraceable_training" in p_raw and p_raw["has_untraceable_training"] is not None:
                     p_has_untraceable = bool(p_raw["has_untraceable_training"])
                 else:
@@ -2279,6 +2375,7 @@ class OnlineFieldLearner:
                     ),
                     has_untraceable_training=p_has_untraceable,
                     seen_val_sample_keys=seen_val_keys,
+                    seen_val_keys_legacy=seen_val_legacy,
                     history=history,
                     idempotency_records=idem_records,
                     parent=None,
@@ -2299,6 +2396,7 @@ class OnlineFieldLearner:
                 trained_source_origins=trained_source_origins,
                 has_untraceable_training=has_untraceable,
                 seen_val_sample_keys=seen_val_keys,
+                seen_val_keys_legacy=seen_val_legacy,
                 history=history,
                 idempotency_records=idem_records,
                 parent=parent_snap,
@@ -2500,6 +2598,8 @@ class OnlineFieldLearner:
             ]
             return {
                 "loss": torch.zeros((), device=dev),
+                "horizon_loss_sum": [0.0] * len(head.HORIZONS),
+                "horizon_valid_cnt": [0] * len(head.HORIZONS),
                 "valid_pairs": 0,
                 "unique_samples": 0,
                 "covered_channels": 0,
@@ -2522,27 +2622,32 @@ class OnlineFieldLearner:
 
         dy_pred = head(h_cv, z_pair, a_exec, cm, mm)  # (B, L, ncv, 3)
         t_idx = torch.arange(t0, t_end, device=dev)
-        t_f = t_idx.to(torch.float32)[None, :, None]
+        has_time_index = ep.time_index is not None
+        abs_ti_seg = ep.time_index[:t_end].to(dev, dtype=torch.float32) if has_time_index and ep.time_index is not None else None
+        t_f = abs_ti_seg[t0:t_end][None, :, None] if abs_ti_seg is not None else t_idx.to(torch.float32)[None, :, None]
+        t0_ref = float(abs_ti_seg[t0].item()) if abs_ti_seg is not None else float(t0)
 
+        ti_list = ep.time_index[:t_end].detach().cpu().tolist() if has_time_index and ep.time_index is not None else None
         check_anc = (
             require_fresh_response
             and bool(exclude_trained_keys)
             and ep.source_id is not None
-            and ep.time_index is not None
+            and ti_list is not None
         )
-        ti_list = ep.time_index[:t_end].detach().cpu().tolist() if check_anc and ep.time_index is not None else None
         src_id_str = str(ep.source_id) if check_anc else ""
         u_ids_list = list(_resolve_canonical_unit_keys(ep)) if check_anc else []
 
         losses: list[torch.Tensor] = []
+        horizon_loss_sum: list[float] = [0.0] * len(head.HORIZONS)
+        horizon_valid_cnt: list[int] = [0] * len(head.HORIZONS)
         valid_pairs = 0
-        unique_samples: set[tuple[int, int, int]] = set()
+        unique_samples: set[tuple[int, int, int | float]] = set()
         covered_channels: set[tuple[int, int]] = set()
-        ancestor_trained: set[tuple[int, int, int]] = set()
+        ancestor_trained: set[tuple[int, int, int | float]] = set()
         unit_pairs = [0] * B_cur
-        unit_unique: list[set[tuple[int, int]]] = [set() for _ in range(B_cur)]
+        unit_unique: list[set[tuple[int, int | float]]] = [set() for _ in range(B_cur)]
         unit_cov_ch: list[set[int]] = [set() for _ in range(B_cur)]
-        unit_anc_trained: list[set[tuple[int, int]]] = [set() for _ in range(B_cur)]
+        unit_anc_trained: list[set[tuple[int, int | float]]] = [set() for _ in range(B_cur)]
 
         for hi, h_off in enumerate(head.HORIZONS):
             tf = (t_idx + h_off).clamp_max(max(0, t_end - 1))
@@ -2555,11 +2660,15 @@ class OnlineFieldLearner:
                 if same_seg.ndim == 2:
                     same_seg = same_seg[..., None]
                 valid = valid * same_seg
+            if abs_ti_seg is not None:
+                # Guard against unsegmented recording gaps crossing the horizon delta (#224)
+                tf_f_chk = abs_ti_seg[tf][None, :, None]
+                valid = valid * ((tf_f_chk - t_f - float(h_off)).abs() <= 1e-4).float()
             src_t_f: Optional[torch.Tensor] = None
             src_tf_f: Optional[torch.Tensor] = None
             if require_fresh_response:
                 assert age_seg is not None
-                tf_f = tf.to(torch.float32)[None, :, None]
+                tf_f = abs_ti_seg[tf][None, :, None] if abs_ti_seg is not None else tf.to(torch.float32)[None, :, None]
                 age_t = age_seg[:, t0:t_end]
                 age_tf = age_seg[:, tf]
                 src_t_f = t_f - age_t
@@ -2569,13 +2678,13 @@ class OnlineFieldLearner:
                     & torch.isfinite(age_tf)
                     & (age_t >= -1e-4)
                     & (age_tf >= -1e-4)
-                    & (src_t_f >= float(t0) - 1e-4)
-                    & (src_tf_f >= float(t0) - 1e-4)
+                    & (src_t_f >= t0_ref - 1e-4)
+                    & (src_tf_f >= t0_ref - 1e-4)
                     & (src_tf_f > t_f + 1e-4)
                 ).float()
                 valid = valid * fresh
-            # Issue #193: exclude holdout pairs whose action or sample timestamps were already seen during
-            # prior promoted training of the current ancestor adapter!
+            # Issue #193/#224: exclude holdout pairs whose action or sample timestamps were already seen during
+            # prior promoted training of the current ancestor adapter (using exact acquisition `time_index[tf]`).
             if check_anc and exclude_trained_keys is not None and ti_list is not None and int(round(float(valid.sum().item()))) > 0:
                 assert src_t_f is not None and src_tf_f is not None
                 nz_pre = (valid > 0.5).nonzero(as_tuple=False).detach().cpu()
@@ -2586,10 +2695,10 @@ class OnlineFieldLearner:
                 for b_i, t_i, c_i in nz_pre.tolist():
                     abs_t = int(ti_list[t0 + t_i])
                     abs_tf = int(ti_list[tf_cpu[t_i]])
-                    a_t = int(round(float(age_t_cpu[b_i, t_i, c_i].item()))) if age_t_cpu is not None else 0
-                    a_tf = int(round(float(age_tf_cpu[b_i, t_i, c_i].item()))) if age_tf_cpu is not None else 0
-                    abs_src_t = abs_t - a_t
-                    abs_src_tf = abs_tf - a_tf
+                    a_t_f = float(age_t_cpu[b_i, t_i, c_i].item()) if age_t_cpu is not None else 0.0
+                    a_tf_f = float(age_tf_cpu[b_i, t_i, c_i].item()) if age_tf_cpu is not None else 0.0
+                    abs_src_t = _canonical_sample_time(abs_t, a_t_f)
+                    abs_src_tf = _canonical_sample_time(abs_tf, a_tf_f)
                     u_str = u_ids_list[b_i]
                     if (
                         (src_id_str, u_str, abs_t) in exclude_trained_keys
@@ -2606,20 +2715,26 @@ class OnlineFieldLearner:
             v_cnt = int(round(float(valid.sum().item())))
             valid_pairs += v_cnt
             if require_fresh_response and v_cnt > 0:
-                assert src_tf_f is not None
+                assert age_seg is not None
                 nz = (valid > 0.5).nonzero(as_tuple=False).detach().cpu()
-                src_tf_cpu = src_tf_f.detach().cpu()
+                age_tf_cpu_u = age_seg[:, tf].detach().cpu()
+                tf_cpu_u = tf.detach().cpu().tolist()
                 for b_i, t_i, c_i in nz.tolist():
-                    s_step = int(round(float(src_tf_cpu[b_i, t_i, c_i].item())))
-                    unique_samples.add((b_i, c_i, s_step))
+                    a_tf_val = float(age_tf_cpu_u[b_i, t_i, c_i].item())
+                    t_row_base = int(ti_list[tf_cpu_u[t_i]]) if ti_list is not None else int(tf_cpu_u[t_i])
+                    s_key = _canonical_sample_time(t_row_base, a_tf_val)
+                    unique_samples.add((b_i, c_i, s_key))
                     unit_pairs[b_i] += 1
-                    unit_unique[b_i].add((c_i, s_step))
+                    unit_unique[b_i].add((c_i, s_key))
                     if bool(active_ch_mask[b_i, c_i].item()):
                         covered_channels.add((b_i, c_i))
                         unit_cov_ch[b_i].add(c_i)
             dy_true = (y_level_seg[:, tf] - y_level_seg[:, t0:t_end]).clamp(-20.0, 20.0)
             if (not require_fresh_response) or v_cnt > 0:
-                l_h = (F.smooth_l1_loss(dy_pred[..., hi], dy_true, beta=0.20, reduction="none") * valid).sum() / valid.sum().clamp_min(1.0)
+                l_sum_t = (F.smooth_l1_loss(dy_pred[..., hi], dy_true, beta=0.20, reduction="none") * valid).sum()
+                horizon_loss_sum[hi] = float(l_sum_t.detach().item())
+                horizon_valid_cnt[hi] = v_cnt
+                l_h = l_sum_t / valid.sum().clamp_min(1.0)
                 losses.append(l_h)
 
         per_unit = []
@@ -2645,6 +2760,8 @@ class OnlineFieldLearner:
         loss_val = sum(losses) / float(len(losses)) if losses else torch.zeros((), device=dev)
         return {
             "loss": loss_val,
+            "horizon_loss_sum": horizon_loss_sum,
+            "horizon_valid_cnt": horizon_valid_cnt,
             "valid_pairs": valid_pairs,
             "unique_samples": len(unique_samples),
             "covered_channels": len(covered_channels),
@@ -3013,15 +3130,89 @@ class OnlineFieldLearner:
             source_groups[g_key].append((ep_idx, ep))
 
         train_eps: list[FieldEpisode] = []
-        # Each val entry: (orig_ep_idx, full_participating_window_ep, L_tr, L_val)
-        val_entries: list[tuple[int, FieldEpisode, int, int]] = []
+        # Each val entry: (orig_ep_idx, orig_unit_indices, full_participating_window_ep, L_tr, L_val)
+        val_entries: list[tuple[int, tuple[int, ...], FieldEpisode, int, int]] = []
+        val_conflicts: list[dict[str, Any]] = []
         total_val_steps = 0
+
+        def _detect_unit_holdout_conflicts(
+            src_id_lbl: str,
+            u_key_lbl: str,
+            ref_cand: tuple[int, int, FieldEpisode, int, int, int, int],
+            other_cand: tuple[int, int, FieldEpisode, int, int, int, int],
+            t_cut_val: int,
+        ) -> None:
+            ref_ep_idx, ref_bi, ref_ep, _, _, _, _ = ref_cand
+            oth_ep_idx, oth_bi, oth_ep, _, _, _, _ = other_cand
+            if ref_ep.time_index is None or oth_ep.time_index is None:
+                return
+            ref_ti = ref_ep.time_index.detach().cpu().tolist()
+            oth_ti = oth_ep.time_index.detach().cpu().tolist()
+            ref_pos_by_t = {int(t): pos for pos, t in enumerate(ref_ti) if int(t) >= t_cut_val}
+            if not ref_pos_by_t:
+                return
+            check_fields = ("cv_obs", "mv_obs", "a_can", "y_band", "known", "cm", "mm")
+            for pos_o, t_o_raw in enumerate(oth_ti):
+                t_o = int(t_o_raw)
+                pos_r = ref_pos_by_t.get(t_o)
+                if pos_r is None:
+                    continue
+                for fname in check_fields:
+                    vr = getattr(ref_ep, fname)[ref_bi, pos_r].detach().cpu()
+                    vo = getattr(oth_ep, fname)[oth_bi, pos_o].detach().cpu()
+                    if tuple(vr.shape) != tuple(vo.shape) or not torch.allclose(vr, vo, atol=1e-5, rtol=1e-5, equal_nan=True):
+                        val_conflicts.append(
+                            {
+                                "source_id": src_id_lbl,
+                                "unit_key": u_key_lbl,
+                                "timestamp": t_o,
+                                "episodes": [ref_ep_idx, oth_ep_idx],
+                                "units": [ref_bi, oth_bi],
+                                "field": fname,
+                            }
+                        )
+                        return
+                ar = ref_ep.cv_age_steps
+                ao = oth_ep.cv_age_steps
+                if (ar is None) != (ao is None):
+                    val_conflicts.append(
+                        {
+                            "source_id": src_id_lbl,
+                            "unit_key": u_key_lbl,
+                            "timestamp": t_o,
+                            "episodes": [ref_ep_idx, oth_ep_idx],
+                            "units": [ref_bi, oth_bi],
+                            "field": "cv_age_steps",
+                        }
+                    )
+                    return
+                if ar is not None and ao is not None:
+                    vr = ar[ref_bi, pos_r].detach().cpu()
+                    vo = ao[oth_bi, pos_o].detach().cpu()
+                    if tuple(vr.shape) != tuple(vo.shape) or not torch.allclose(vr, vo, atol=1e-5, rtol=1e-5, equal_nan=True):
+                        val_conflicts.append(
+                            {
+                                "source_id": src_id_lbl,
+                                "unit_key": u_key_lbl,
+                                "timestamp": t_o,
+                                "episodes": [ref_ep_idx, oth_ep_idx],
+                                "units": [ref_bi, oth_bi],
+                                "field": "cv_age_steps",
+                            }
+                        )
+                        return
 
         for g_key in group_order:
             g_items = source_groups[g_key]
-            if len(g_items) == 1:
+            single_has_dup_units = (
+                len(g_items) == 1
+                and g_key[0] == "source"
+                and len(set(_resolve_canonical_unit_keys(g_items[0][1]))) < int(g_items[0][1].cv_obs.shape[0])
+            )
+            if len(g_items) == 1 and not single_has_dup_units:
                 ep_idx, ep = g_items[0]
                 T = int(ep.cv_obs.shape[1])
+                B_ep = int(ep.cv_obs.shape[0])
                 t_start = max(0, T - int(max_seq_len))
                 L = T - t_start
                 if float(val_frac) > 0.0 and L >= 48:
@@ -3034,11 +3225,16 @@ class OnlineFieldLearner:
                 if L_tr > 0:
                     train_eps.append(ep.slice_time(t_start, t_val))
                 # Always register the participating window (even when L_val == 0) preserving original ep_idx (#189)
-                val_entries.append((ep_idx, ep.slice_time(t_start, T), L_tr, L_val if L_val >= min_val_len else 0))
+                val_entries.append(
+                    (ep_idx, tuple(range(B_ep)), ep.slice_time(t_start, T), L_tr, L_val if L_val >= min_val_len else 0)
+                )
                 if L_val >= min_val_len:
                     total_val_steps += L_val
             else:
-                # Shared-source rolling/overlapping windows: compute ONE global source cutoff `t_cut_src`
+                # Shared-source rolling/overlapping/re-grouped windows (#190/#225):
+                # compute ONE global source cutoff `t_cut_src`, then select ONE authoritative holdout
+                # history per `(source_id, canonical_unit_key)` regardless of batch ordering or splitting.
+                src_id_lbl = str(g_key[1])
                 t_min_src = min(int(ep.time_index[0].item()) for _, ep in g_items if ep.time_index is not None)
                 t_max_src = max(int(ep.time_index[-1].item()) + 1 for _, ep in g_items if ep.time_index is not None)
                 L_span = t_max_src - t_min_src
@@ -3050,47 +3246,63 @@ class OnlineFieldLearner:
                 else:
                     t_cut_src = t_max_src
 
-                # Group windows by logical unit set inside this source so overlapping windows of the same
-                # unit(s) never double-count holdout samples or coverage while preserving distinct units.
-                by_unit_set: dict[tuple[str, ...], list[tuple[int, FieldEpisode, int, int, int, int]]] = {}
-                unit_set_order: list[tuple[str, ...]] = []
+                by_unit: dict[str, list[tuple[int, int, FieldEpisode, int, int, int, int]]] = {}
+                unit_order: list[str] = []
                 for ep_idx, ep in g_items:
                     assert ep.time_index is not None
                     T = int(ep.cv_obs.shape[1])
-                    u_key = _resolve_canonical_unit_keys(ep)
+                    u_keys = _resolve_canonical_unit_keys(ep)
                     k_cut = int((ep.time_index < t_cut_src).sum().item())
                     # Training slice STRICTLY before global `t_cut_src` (zero overlap with holdout!)
                     tr0 = max(0, k_cut - int(max_seq_len))
                     tr1 = k_cut
                     if tr1 > tr0:
                         train_eps.append(ep.slice_time(tr0, tr1))
-                    # Candidate holdout window ending at T with read-only prefix inside `[v0, k_cut)`
+                    # Per-unit candidate holdout window ending at T with read-only prefix inside `[v0, k_cut)`
                     L_val_cand = T - k_cut
                     v0 = max(0, min(k_cut, T - int(max_seq_len)))
                     L_tr_v = k_cut - v0
                     t_end_src = int(ep.time_index[-1].item()) + 1
-                    if u_key not in by_unit_set:
-                        by_unit_set[u_key] = []
-                        unit_set_order.append(u_key)
-                    by_unit_set[u_key].append((ep_idx, ep, v0, L_tr_v, L_val_cand, t_end_src))
+                    for b_i, u_k in enumerate(u_keys):
+                        if u_k not in by_unit:
+                            by_unit[u_k] = []
+                            unit_order.append(u_k)
+                        by_unit[u_k].append((ep_idx, b_i, ep, v0, L_tr_v, L_val_cand, t_end_src))
 
-                for u_key in unit_set_order:
-                    cands = by_unit_set[u_key]
-                    # Pick the single authoritative window for this logical unit set: largest valid holdout,
-                    # breaking ties by latest timeline end, longest read-only warmup prefix, then earliest ep_idx.
-                    valid_cands = [c for c in cands if c[4] >= min_val_len]
+                # Select single authoritative representative per logical unit, verify overlapping holdout
+                # consistency across duplicates, then re-batch winning units sharing `(ep_idx, v0, L_tr, L_val)`.
+                grouped_selected: dict[tuple[int, int, int, int], tuple[FieldEpisode, list[int]]] = {}
+                grouped_order: list[tuple[int, int, int, int]] = []
+                for u_k in unit_order:
+                    cands = by_unit[u_k]
+                    valid_cands = [c for c in cands if c[5] >= min_val_len]
                     if valid_cands:
-                        best_c = max(valid_cands, key=lambda c: (c[4], c[5], c[3], -c[0]))
-                        ep_idx, ep, v0, L_tr_v, L_val_v, _ = best_c
-                        val_entries.append((ep_idx, ep.slice_time(v0, int(ep.cv_obs.shape[1])), L_tr_v, L_val_v))
-                        total_val_steps += L_val_v
+                        best_c = max(valid_cands, key=lambda c: (c[5], c[6], c[4], -c[0], -c[1]))
+                        L_val_eff = best_c[5]
                     else:
-                        rep_c = max(cands, key=lambda c: (c[5], c[3], -c[0]))
-                        ep_idx, ep, v0, L_tr_v, _, _ = rep_c
-                        val_entries.append((ep_idx, ep.slice_time(v0, int(ep.cv_obs.shape[1])), L_tr_v, 0))
+                        best_c = max(cands, key=lambda c: (c[6], c[4], -c[0], -c[1]))
+                        L_val_eff = 0
+                    for oth_c in cands:
+                        if oth_c is not best_c:
+                            _detect_unit_holdout_conflicts(src_id_lbl, u_k, best_c, oth_c, t_cut_src)
+                    ep_idx, b_i, ep, v0, L_tr_v, _, _ = best_c
+                    b_key = (ep_idx, v0, L_tr_v, L_val_eff)
+                    if b_key not in grouped_selected:
+                        grouped_selected[b_key] = (ep, [])
+                        grouped_order.append(b_key)
+                    grouped_selected[b_key][1].append(b_i)
+
+                for b_key in grouped_order:
+                    ep_idx, v0, L_tr_v, L_val_eff = b_key
+                    ep_src, b_idxs = grouped_selected[b_key]
+                    b_idxs_sorted = sorted(b_idxs)
+                    ep_win = ep_src.select_units(b_idxs_sorted).slice_time(v0, int(ep_src.cv_obs.shape[1]))
+                    val_entries.append((ep_idx, tuple(b_idxs_sorted), ep_win, L_tr_v, L_val_eff))
+                    if L_val_eff >= min_val_len:
+                        total_val_steps += L_val_eff
 
         # Preserve original input order for reporting
-        val_entries.sort(key=lambda item: item[0])
+        val_entries.sort(key=lambda item: (item[0], item[1]))
 
         # Issue #192/#195: run Stage A, Stage B, and Stage C evaluation strictly on isolated candidate clones
         # (`cand_net`, `cand_ttt`) cloned from immutable `base_snap`. `base_snap.net` and `base_snap.ttt_head`
@@ -3167,10 +3379,12 @@ class OnlineFieldLearner:
             )
 
         def _eval_holdout_val() -> dict[str, Any]:
-            """Read-only causal holdout evaluation on `cand_net` across ALL registered episodes (#183/#185/#186/#189/#190/#193)."""
+            """Read-only causal holdout evaluation on `cand_net` across ALL deduplicated units (#183-#193/#224/#225)."""
             cand_net.eval()
             cand_ttt.eval()
-            va_ttt: list[float] = []
+            n_horizons = len(cand_ttt.HORIZONS)
+            tot_h_loss_sum: list[float] = [0.0] * n_horizons
+            tot_h_valid_cnt: list[int] = [0] * n_horizons
             total_pairs = 0
             total_unique = 0
             total_cov = 0
@@ -3180,9 +3394,9 @@ class OnlineFieldLearner:
             total_anc_trained = 0
             any_missing_age = False
             per_unit_all: list[dict[str, Any]] = []
-            call_sample_keys: set[tuple[str, str, int, int]] = set()
+            call_sample_keys: set[tuple[str, str, int, int | float]] = set()
             with torch.no_grad():
-                for orig_ep_idx, ep_full, L_tr, L_val in val_entries:
+                for orig_ep_idx, orig_u_idxs, ep_full, L_tr, L_val in val_entries:
                     # Active controlled channels across the FULL participating window (even when L_val == 0, #189!)
                     full_ctrl = (ep_full.cm > 0.5) & ((ep_full.is_trk > 0.5) | (ep_full.is_zon > 0.5))
                     full_act_ch_mask = full_ctrl.any(dim=1)  # (B, ncv)
@@ -3196,7 +3410,7 @@ class OnlineFieldLearner:
                             per_unit_all.append(
                                 {
                                     "episode_idx": orig_ep_idx,
-                                    "unit_idx": b_i,
+                                    "unit_idx": int(orig_u_idxs[b_i]),
                                     "response_pairs": 0,
                                     "unique_samples": 0,
                                     "covered_channels": 0,
@@ -3242,7 +3456,12 @@ class OnlineFieldLearner:
                             total_act_u += 1
                         if urow["verified"]:
                             total_cov_u += 1
-                        u_out = {"episode_idx": orig_ep_idx, **urow, "active_channels": act_c}
+                        u_out = {
+                            "episode_idx": orig_ep_idx,
+                            **urow,
+                            "unit_idx": int(orig_u_idxs[b_i]),
+                            "active_channels": act_c,
+                        }
                         if not urow["verified"]:
                             if urow["missing_sample_age"]:
                                 u_out["reason"] = "missing_sample_age"
@@ -3254,18 +3473,24 @@ class OnlineFieldLearner:
                                 u_out["reason"] = "no_fresh_holdout_response"
                         per_unit_all.append(u_out)
                     if st["valid_pairs"] > 0 and st["unique_samples"] > 0 and st["covered_channels"] > 0:
-                        va_ttt.append(float(st["loss"].item()))
+                        for hi in range(n_horizons):
+                            tot_h_loss_sum[hi] += float(st["horizon_loss_sum"][hi])
+                            tot_h_valid_cnt[hi] += int(st["horizon_valid_cnt"][hi])
                         total_pairs += int(st["valid_pairs"])
                         total_unique += int(st["unique_samples"])
                         total_cov += int(st["covered_channels"])
                         if ep_val_tail.source_id is not None and ep_val_tail.time_index is not None:
-                            t0_src = int(ep_val_tail.time_index[0].item())
                             val_u_keys = _resolve_canonical_unit_keys(ep_val_tail)
-                            for b_i, c_i, s_rel in st["sample_keys"]:
+                            for b_i, c_i, s_abs in st["sample_keys"]:
                                 call_sample_keys.add(
-                                    (str(ep_val_tail.source_id), val_u_keys[b_i], int(c_i), t0_src + int(s_rel))
+                                    (str(ep_val_tail.source_id), val_u_keys[b_i], int(c_i), s_abs)
                                 )
-            val_loss = float(np.mean(va_ttt)) if (va_ttt and total_pairs > 0 and total_unique > 0 and total_cov > 0) else float("nan")
+            h_means = [
+                tot_h_loss_sum[hi] / float(tot_h_valid_cnt[hi])
+                for hi in range(n_horizons)
+                if tot_h_valid_cnt[hi] > 0
+            ]
+            val_loss = float(np.mean(h_means)) if (h_means and total_pairs > 0 and total_unique > 0 and total_cov > 0) else float("nan")
             return {
                 "loss": val_loss,
                 "pairs": total_pairs,
@@ -3376,8 +3601,9 @@ class OnlineFieldLearner:
         val_after = vh_after["loss"]
 
         # Stage C: Independent Holdout Shadow-Mode Safety Gate & Single-Reference Atomic Publish (#195)
-        val_sample_keys_now: frozenset[tuple[str, str, int, int]] = frozenset(vh_after["sample_keys"])
+        val_sample_keys_now: frozenset[tuple[str, str, int, int | float]] = frozenset(vh_after["sample_keys"])
         val_reused_samples = len(val_sample_keys_now & base_snap.seen_val_sample_keys)
+        val_reused_verified = not bool(base_snap.seen_val_keys_legacy)
         next_seen_val_keys = base_snap.seen_val_sample_keys | val_sample_keys_now
 
         missing_age = bool(vh_before["missing_age"] or vh_after["missing_age"])
@@ -3392,6 +3618,7 @@ class OnlineFieldLearner:
         cross_call_ok = cross_call_prov_verified or (not require_provenance_for_cross_call)
         holdout_verified = (
             total_val_steps > 0
+            and not val_conflicts
             and not missing_age
             and prov_ok
             and cross_call_ok
@@ -3410,8 +3637,8 @@ class OnlineFieldLearner:
         delta_ok = mean_da <= self.max_delta_a
         val_ok = holdout_verified and (val_after <= max(val_before * 1.15 + 0.05, 0.25))
         if holdout_verified and finite_ok and delta_ok and val_ok:
-            # Record ancestor training provenance keys, source origins, and untraceable-training flag (#193/#217/#222/#223)
-            trained_keys_now: set[tuple[str, str, int]] = set()
+            # Record ancestor training provenance keys, source origins, and untraceable-training flag (#193/#217/#222/#223/#224)
+            trained_keys_now: set[tuple[str, str, int | float]] = set()
             trained_origins_map: dict[str, str] = dict(base_snap.trained_source_origins)
             call_has_untraceable = False
             for ep_tr in train_eps:
@@ -3435,7 +3662,7 @@ class OnlineFieldLearner:
                                     if float(cm_tr_cpu[b_i, t_pos, c_i].item()) > 0.5 and float(kn_tr_cpu[b_i, t_pos, c_i].item()) > 0.5:
                                         a_val = float(age_tr_cpu[b_i, t_pos, c_i].item())
                                         if math.isfinite(a_val) and a_val >= 0.0:
-                                            trained_keys_now.add((s_id, u_key_str, abs_ti - int(round(a_val))))
+                                            trained_keys_now.add((s_id, u_key_str, _canonical_sample_time(abs_ti, a_val)))
                 else:
                     call_has_untraceable = True
 
@@ -3474,7 +3701,9 @@ class OnlineFieldLearner:
                 cross_call_provenance_verified=cross_call_prov_verified,
                 source_id_origins=list(ep_origins_list),
                 val_reused_samples=val_reused_samples,
+                val_reused_samples_verified=val_reused_verified,
                 val_ancestor_trained_samples=anc_trained_cnt,
+                val_conflicting_records=[],
                 adapter_version=next_version,
                 commit_id=pub_id,
                 publish_id=pub_id,
@@ -3501,6 +3730,7 @@ class OnlineFieldLearner:
                 trained_source_origins=tuple(sorted(trained_origins_map.items())),
                 has_untraceable_training=bool(base_snap.has_untraceable_training or call_has_untraceable),
                 seen_val_sample_keys=next_seen_val_keys,
+                seen_val_keys_legacy=base_snap.seen_val_keys_legacy,
                 history=base_snap.history + (report,),
                 idempotency_records=next_idem,
                 parent=parent_trimmed,
@@ -3511,6 +3741,8 @@ class OnlineFieldLearner:
             if not holdout_verified:
                 if total_val_steps <= 0:
                     reasons.append("unverifiable_insufficient_holdout")
+                elif val_conflicts:
+                    reasons.append("conflicting_holdout_records")
                 elif not cross_call_ok:
                     reasons.append("cross_call_provenance_unverified")
                 elif not prov_ok:
@@ -3561,7 +3793,9 @@ class OnlineFieldLearner:
                 cross_call_provenance_verified=cross_call_prov_verified,
                 source_id_origins=list(ep_origins_list),
                 val_reused_samples=val_reused_samples,
+                val_reused_samples_verified=val_reused_verified,
                 val_ancestor_trained_samples=anc_trained_cnt,
+                val_conflicting_records=copy.deepcopy(val_conflicts),
                 adapter_version=base_snap.version,
                 commit_id=rej_id,
                 publish_id=rej_id,
@@ -3606,6 +3840,7 @@ class OnlineFieldLearner:
                 trained_source_origins=prev.trained_source_origins,
                 has_untraceable_training=prev.has_untraceable_training,
                 seen_val_sample_keys=cur.seen_val_sample_keys,
+                seen_val_keys_legacy=cur.seen_val_keys_legacy,
                 history=cur.history,
                 idempotency_records=cur.idempotency_records,
                 parent=prev.parent,
