@@ -343,12 +343,15 @@ VALID_PROVENANCE_ORIGINS: tuple[str, ...] = ("caller", "archive", "ephemeral", "
 VERIFIED_PROVENANCE_ORIGINS: frozenset[str] = frozenset(("caller", "archive"))
 VALID_UNIT_ID_ORIGINS: tuple[str, ...] = ("caller", "auto", "unspecified")
 VALID_ACTION_SOURCES: tuple[str, ...] = ("proposed_and_executed", "confirmed_command", "executed_only")
+VALID_SCALE_MODES: tuple[str, ...] = ("physical", "normalized_segmented", "normalized_converted", "unknown")
 _UNIT_KEY_SLOT_PREFIX: str = "__slot__:"
 _UNIT_KEY_ID_PREFIX: str = "__id__:"
 SEEN_VAL_SAMPLE_KEYS_VERSION: int = 2
 FIELD_EPISODE_ARCHIVE_SCHEMA: str = "aio.field_episode.v1"
 FIELD_EPISODES_ARCHIVE_SCHEMA: str = "aio.field_episodes.v1"
 FIELD_EPISODE_ARCHIVE_VERSION: int = 1
+FIELD_EPISODE_ARCHIVE_VERSION_SCALED: int = 2
+SUPPORTED_ARCHIVE_CAPABILITIES: frozenset[str] = frozenset(("coord_scale",))
 _FIELD_EPISODE_TENSOR_FIELDS: tuple[str, ...] = (
     "cv_obs",
     "mv_obs",
@@ -470,7 +473,8 @@ class FieldEpisode:
     action_source: str = "confirmed_command"     # 'proposed_and_executed' | 'confirmed_command' | 'executed_only' (#217)
     unit_ids_origin: str = "unspecified"         # 'caller' | 'auto' | 'unspecified' (#223)
     coord_scale: Optional[torch.Tensor] = None   # (B, T, ncv) relative scale s_t / s_0 for opt-in conversion (#232)
-    scale_verifiable: bool = True                # False when normalized obs lacks observable scale/tol/version (#232)
+    scale_mode: Optional[str] = None             # 'physical' | 'normalized_segmented' | 'normalized_converted' | 'unknown' (#236)
+    scale_verifiable: Optional[bool] = None      # strict bool resolved by unit & scale_mode provenance (#232/#236)
 
     def __post_init__(self) -> None:
         u_mode = str(self.units).strip().lower()
@@ -502,8 +506,53 @@ class FieldEpisode:
         elif u_orig == "caller":
             raise ValueError("unit_ids_origin='caller' requires non-None unit_ids")
         self.unit_ids_origin = u_orig
-        if not isinstance(self.scale_verifiable, bool):
-            raise ValueError(f"scale_verifiable must be bool, got {self.scale_verifiable!r}")
+
+        # Resolve scale_mode & strict boolean scale_verifiable by units (#236):
+        # direct normalized FieldEpisode without explicit scale_mode/coord_scale defaults to unknown/False!
+        if self.scale_mode is None:
+            if u_mode == "physical":
+                s_mode = "physical"
+            elif self.coord_scale is not None:
+                s_mode = "normalized_converted"
+            else:
+                s_mode = "unknown"
+        else:
+            s_mode = str(self.scale_mode).strip().lower()
+            if s_mode not in VALID_SCALE_MODES:
+                raise ValueError(f"Unsupported scale_mode={self.scale_mode!r}; expected one of {VALID_SCALE_MODES}")
+        if s_mode == "physical" and u_mode != "physical":
+            raise ValueError("scale_mode='physical' requires units='physical'")
+        if s_mode in ("normalized_segmented", "normalized_converted") and u_mode != "normalized":
+            raise ValueError(f"scale_mode={s_mode!r} requires units='normalized'")
+
+        def _coord_scale_is_valid(cs: Optional[torch.Tensor]) -> bool:
+            if cs is None or not torch.is_tensor(cs):
+                return False
+            if tuple(cs.shape) != tuple(self.y_band.shape):
+                return False
+            act = self.cm.to(device=cs.device) > 0.5
+            if bool(act.any()):
+                vals = cs[act]
+                return bool(torch.isfinite(vals).all().item() and (vals > 0.0).all().item())
+            return bool(torch.isfinite(cs).all().item() and (cs > 0.0).all().item())
+
+        if self.scale_verifiable is None:
+            if s_mode in ("physical", "normalized_segmented"):
+                s_ver = True
+            elif s_mode == "normalized_converted":
+                s_ver = _coord_scale_is_valid(self.coord_scale)
+            else:
+                s_ver = False
+        else:
+            if not isinstance(self.scale_verifiable, bool):
+                raise ValueError(f"scale_verifiable must be bool, got {self.scale_verifiable!r}")
+            s_ver = bool(self.scale_verifiable)
+            if s_ver and s_mode == "unknown":
+                raise ValueError("scale_mode='unknown' cannot set scale_verifiable=True")
+            if s_ver and s_mode == "normalized_converted" and not _coord_scale_is_valid(self.coord_scale):
+                raise ValueError("scale_mode='normalized_converted' with scale_verifiable=True requires valid positive coord_scale")
+        self.scale_mode = s_mode
+        self.scale_verifiable = s_ver
 
     def clone(self) -> "FieldEpisode":
         """Create an isolated private copy with detached cloned tensors and copied provenance metadata (#199/#217)."""
@@ -537,6 +586,7 @@ class FieldEpisode:
             action_source=str(self.action_source),
             unit_ids_origin=str(self.unit_ids_origin),
             coord_scale=self.coord_scale.detach().clone() if self.coord_scale is not None else None,
+            scale_mode=str(self.scale_mode),
             scale_verifiable=bool(self.scale_verifiable),
         )
 
@@ -577,6 +627,7 @@ class FieldEpisode:
             action_source=self.action_source,
             unit_ids_origin=self.unit_ids_origin,
             coord_scale=self.coord_scale[:, t0:t1].clone() if self.coord_scale is not None else None,
+            scale_mode=str(self.scale_mode),
             scale_verifiable=bool(self.scale_verifiable),
         )
 
@@ -626,6 +677,7 @@ class FieldEpisode:
             action_source=self.action_source,
             unit_ids_origin=self.unit_ids_origin,
             coord_scale=_sel(self.coord_scale),
+            scale_mode=str(self.scale_mode),
             scale_verifiable=bool(self.scale_verifiable),
         )
 
@@ -663,6 +715,7 @@ class FieldEpisode:
             action_source=self.action_source,
             unit_ids_origin=self.unit_ids_origin,
             coord_scale=self.coord_scale.clone() if self.coord_scale is not None else None,
+            scale_mode=str(self.scale_mode),
             scale_verifiable=bool(self.scale_verifiable),
         )
 
@@ -776,6 +829,7 @@ def _serialize_episode_entry(
         "unit_ids": u_ids_out,
         "unit_ids_origin": str(ep.unit_ids_origin),
         "action_source": str(ep.action_source),
+        "scale_mode": str(ep.scale_mode),
         "scale_verifiable": bool(ep.scale_verifiable),
         "num_units": B_ep,
         "num_steps": T_ep,
@@ -830,12 +884,15 @@ def save_field_episode(
         certify_archive_source=certify_archive_source,
         arrays_out=arrays,
     )
+    needs_scaled_v2 = (episode.scale_mode == "normalized_converted") or (episode.coord_scale is not None)
     meta_body: dict[str, Any] = {
         "schema": FIELD_EPISODE_ARCHIVE_SCHEMA,
-        "schema_version": FIELD_EPISODE_ARCHIVE_VERSION,
+        "schema_version": FIELD_EPISODE_ARCHIVE_VERSION_SCALED if needs_scaled_v2 else FIELD_EPISODE_ARCHIVE_VERSION,
         "export_batch_id": batch_id,
         "episode": ep_meta,
     }
+    if needs_scaled_v2:
+        meta_body["required_capabilities"] = ["coord_scale"]
     sha = _archive_payload_sha256(meta_body, arrays)
     meta_full = {**meta_body, "payload_sha256": sha}
     meta_bytes = json.dumps(meta_full, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
@@ -873,12 +930,15 @@ def save_field_episodes(
                 arrays_out=arrays,
             )
         )
+    needs_scaled_v2 = any((ep.scale_mode == "normalized_converted") or (ep.coord_scale is not None) for ep in eps)
     meta_body: dict[str, Any] = {
         "schema": FIELD_EPISODES_ARCHIVE_SCHEMA,
-        "schema_version": FIELD_EPISODE_ARCHIVE_VERSION,
+        "schema_version": FIELD_EPISODE_ARCHIVE_VERSION_SCALED if needs_scaled_v2 else FIELD_EPISODE_ARCHIVE_VERSION,
         "export_batch_id": batch_id,
         "episodes": ep_metas,
     }
+    if needs_scaled_v2:
+        meta_body["required_capabilities"] = ["coord_scale"]
     sha = _archive_payload_sha256(meta_body, arrays)
     meta_full = {**meta_body, "payload_sha256": sha}
     meta_bytes = json.dumps(meta_full, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
@@ -893,6 +953,7 @@ def _deserialize_episode_entry(
     *,
     ep_idx: int,
     allow_executed_only: bool,
+    schema_version: int = FIELD_EPISODE_ARCHIVE_VERSION,
 ) -> FieldEpisode:
     if not isinstance(ep_meta, Mapping):
         raise ValueError(f"Episode {ep_idx}: invalid archive metadata entry")
@@ -979,6 +1040,49 @@ def _deserialize_episode_entry(
     else:
         unit_ids_origin = "caller" if unit_ids is not None else "auto"
 
+    # Strict scale-provenance resolution on load (#236):
+    # - Legacy v1 `normalized` archives missing `scale_mode`/`scale_verifiable` remain readable for
+    #   inspection but NEVER default to `scale_verifiable=True` (marked `scale_mode='unknown', False`).
+    # - Non-bool `scale_verifiable`, missing/invalid `coord_scale` when conversion is declared, or
+    #   `coord_scale` in a v1 archive lacking v2 schema semantics all fail safe to `unknown` / `False`.
+    raw_sm = ep_meta.get("scale_mode")
+    raw_sv = ep_meta.get("scale_verifiable")
+    cs_ten = kwargs.get("coord_scale")
+    cm_ten = kwargs["cm"]
+    yb_ten = kwargs["y_band"]
+
+    def _cs_valid(ten: Any) -> bool:
+        if ten is None or not torch.is_tensor(ten) or tuple(ten.shape) != tuple(yb_ten.shape):
+            return False
+        act = cm_ten > 0.5
+        vals = ten[act] if bool(act.any()) else ten
+        return bool(torch.isfinite(vals).all().item() and (vals > 0.0).all().item())
+
+    if units == "physical":
+        if raw_sm is not None and str(raw_sm).strip().lower() != "physical":
+            resolved_sm, resolved_sv = "unknown", False
+        elif raw_sv is None:
+            resolved_sm, resolved_sv = "physical", True
+        elif isinstance(raw_sv, bool):
+            resolved_sm, resolved_sv = "physical", bool(raw_sv)
+        else:
+            resolved_sm, resolved_sv = "unknown", False
+    else:
+        sm_str = str(raw_sm).strip().lower() if isinstance(raw_sm, str) else None
+        sv_is_true = isinstance(raw_sv, bool) and (raw_sv is True)
+        if sm_str == "normalized_segmented" and sv_is_true and cs_ten is None:
+            resolved_sm, resolved_sv = "normalized_segmented", True
+        elif (
+            sm_str == "normalized_converted"
+            and sv_is_true
+            and int(schema_version) >= FIELD_EPISODE_ARCHIVE_VERSION_SCALED
+            and _cs_valid(cs_ten)
+        ):
+            resolved_sm, resolved_sv = "normalized_converted", True
+        else:
+            resolved_sm, resolved_sv = "unknown", False
+            kwargs["coord_scale"] = None
+
     ep = FieldEpisode(
         **kwargs,
         units=units,
@@ -988,7 +1092,8 @@ def _deserialize_episode_entry(
         export_batch_id=exp_batch_id,
         action_source=act_src,
         unit_ids_origin=unit_ids_origin,
-        scale_verifiable=bool(ep_meta.get("scale_verifiable", True)),
+        scale_mode=resolved_sm,
+        scale_verifiable=resolved_sv,
     )
     OnlineFieldLearner._validate_episode_shapes(ep, ep_idx=ep_idx)
     if ep.unit_ids is not None and len(ep.unit_ids) != int(ep.cv_obs.shape[0]):
@@ -1014,10 +1119,17 @@ def _load_verified_archive(path: str | os.PathLike[str]) -> tuple[dict[str, Any]
         if not isinstance(meta, dict):
             raise ValueError("Archive '__meta_utf8__' JSON root must be an object")
         sv = meta.get("schema_version")
-        if sv != FIELD_EPISODE_ARCHIVE_VERSION:
+        if isinstance(sv, bool) or sv not in (FIELD_EPISODE_ARCHIVE_VERSION, FIELD_EPISODE_ARCHIVE_VERSION_SCALED):
             raise ValueError(
-                f"Unsupported FieldEpisode archive schema_version={sv!r} (expected {FIELD_EPISODE_ARCHIVE_VERSION})"
+                f"Unsupported FieldEpisode archive schema_version={sv!r} "
+                f"(supported: {FIELD_EPISODE_ARCHIVE_VERSION}, {FIELD_EPISODE_ARCHIVE_VERSION_SCALED})"
             )
+        req_caps = meta.get("required_capabilities", [])
+        if not isinstance(req_caps, list) or any(not isinstance(c, str) for c in req_caps):
+            raise ValueError("Archive 'required_capabilities' must be a list of strings")
+        unsupported_caps = [c for c in req_caps if c not in SUPPORTED_ARCHIVE_CAPABILITIES]
+        if unsupported_caps:
+            raise ValueError(f"Unsupported FieldEpisode archive capabilities: {unsupported_caps}")
         stored_sha = meta.get("payload_sha256")
         if not isinstance(stored_sha, str) or not stored_sha:
             raise ValueError("Archive metadata missing 'payload_sha256'")
@@ -1065,12 +1177,13 @@ def load_field_episode(
     *,
     allow_executed_only: bool = False,
 ) -> FieldEpisode:
-    """Load and verify a single `FieldEpisode` from a versioned, checksummed, pickle-free `.npz` archive (#217)."""
+    """Load and verify a single `FieldEpisode` from a versioned, checksummed, pickle-free `.npz` archive (#217/#236)."""
     meta, arrays = _load_verified_archive(path)
     schema = meta.get("schema")
+    sv = int(meta["schema_version"])
     if schema == FIELD_EPISODE_ARCHIVE_SCHEMA:
         return _deserialize_episode_entry(
-            meta["episode"], arrays, ep_idx=0, allow_executed_only=allow_executed_only
+            meta["episode"], arrays, ep_idx=0, allow_executed_only=allow_executed_only, schema_version=sv
         )
     if schema == FIELD_EPISODES_ARCHIVE_SCHEMA:
         ep_list = meta["episodes"]
@@ -1079,7 +1192,7 @@ def load_field_episode(
                 f"Archive contains {len(ep_list)} episodes (schema={schema!r}); use load_field_episodes() instead"
             )
         return _deserialize_episode_entry(
-            ep_list[0], arrays, ep_idx=0, allow_executed_only=allow_executed_only
+            ep_list[0], arrays, ep_idx=0, allow_executed_only=allow_executed_only, schema_version=sv
         )
     raise ValueError(f"Unsupported FieldEpisode archive schema={schema!r}")
 
@@ -1089,23 +1202,129 @@ def load_field_episodes(
     *,
     allow_executed_only: bool = False,
 ) -> list[FieldEpisode]:
-    """Load and verify one or more `FieldEpisode` objects from a versioned, checksummed, pickle-free `.npz` archive (#217)."""
+    """Load and verify one or more `FieldEpisode` objects from a versioned, checksummed, pickle-free `.npz` archive (#217/#236)."""
     meta, arrays = _load_verified_archive(path)
     schema = meta.get("schema")
+    sv = int(meta["schema_version"])
     if schema == FIELD_EPISODE_ARCHIVE_SCHEMA:
         return [
             _deserialize_episode_entry(
-                meta["episode"], arrays, ep_idx=0, allow_executed_only=allow_executed_only
+                meta["episode"], arrays, ep_idx=0, allow_executed_only=allow_executed_only, schema_version=sv
             )
         ]
     if schema == FIELD_EPISODES_ARCHIVE_SCHEMA:
         return [
             _deserialize_episode_entry(
-                ent, arrays, ep_idx=idx, allow_executed_only=allow_executed_only
+                ent, arrays, ep_idx=idx, allow_executed_only=allow_executed_only, schema_version=sv
             )
             for idx, ent in enumerate(meta["episodes"])
         ]
     raise ValueError(f"Unsupported FieldEpisode archive schema={schema!r}")
+
+
+def reconstruct_normalized_episode_scale(
+    episode: FieldEpisode,
+    *,
+    cv_scale: Optional[torch.Tensor] = None,
+    coord_version: Optional[torch.Tensor] = None,
+    band_rtol: float = 1e-5,
+) -> FieldEpisode:
+    """Independently rebuild per-channel scale segmentation for a historical normalized `FieldEpisode` (#236).
+
+    Requires explicit per-step `cv_scale` (`(B, T, ncv)`, finite and strictly positive on active channels)
+    and/or `coord_version` (`(B, T, ncv)` integer). Preserves all existing segment breaks in `episode.seg_id`,
+    inserts per-channel segment breaks whenever `cv_scale` deviates from its segment-start value by more than
+    `band_rtol` or `coord_version` changes, and returns a cloned verified `FieldEpisode` with
+    `scale_mode='normalized_segmented'` and `scale_verifiable=True`.
+    """
+    if episode.units != "normalized":
+        raise ValueError(f"reconstruct_normalized_episode_scale expects units='normalized', got {episode.units!r}")
+    if cv_scale is None and coord_version is None:
+        raise ValueError("reconstruct_normalized_episode_scale requires explicit cv_scale and/or coord_version")
+    rtol = float(band_rtol)
+    if not math.isfinite(rtol) or rtol < 0.0:
+        raise ValueError(f"band_rtol must be finite and >= 0.0, got {band_rtol!r}")
+
+    ep = episode.clone()
+    B_ep, T_ep, ncv = int(ep.y_band.shape[0]), int(ep.y_band.shape[1]), int(ep.y_band.shape[2])
+    cpu = torch.device("cpu")
+    cm_cpu = ep.cm.detach().to(cpu) > 0.5
+
+    sc_cpu: Optional[torch.Tensor] = None
+    if cv_scale is not None:
+        sc_cpu = cv_scale.detach().to(device=cpu, dtype=torch.float32)
+        if tuple(sc_cpu.shape) != (B_ep, T_ep, ncv):
+            raise ValueError(f"cv_scale shape {tuple(sc_cpu.shape)} != expected {(B_ep, T_ep, ncv)}")
+        if bool(cm_cpu.any()):
+            act_vals = sc_cpu[cm_cpu]
+            if not bool(torch.isfinite(act_vals).all().item() and (act_vals > 0.0).all().item()):
+                raise ValueError("cv_scale must be finite and strictly positive on all active channels")
+
+    ver_cpu: Optional[torch.Tensor] = None
+    if coord_version is not None:
+        ver_cpu = coord_version.detach().to(device=cpu, dtype=torch.int64)
+        if tuple(ver_cpu.shape) != (B_ep, T_ep, ncv):
+            raise ValueError(f"coord_version shape {tuple(ver_cpu.shape)} != expected {(B_ep, T_ep, ncv)}")
+
+    if ep.seg_id is None:
+        base_seg = torch.zeros((B_ep, T_ep, ncv), dtype=torch.long, device=cpu)
+    elif ep.seg_id.ndim == 2:
+        base_seg = ep.seg_id.detach().to(device=cpu, dtype=torch.long).unsqueeze(-1).expand(B_ep, T_ep, ncv).clone()
+    else:
+        base_seg = ep.seg_id.detach().to(device=cpu, dtype=torch.long).clone()
+
+    new_seg = torch.zeros((B_ep, T_ep, ncv), dtype=torch.long, device=cpu)
+    cur_seg = torch.zeros((B_ep, ncv), dtype=torch.long, device=cpu)
+    seg_sc0: Optional[torch.Tensor] = None
+    seg_sc_valid = torch.zeros((B_ep, ncv), dtype=torch.bool, device=cpu)
+    seg_v0: Optional[torch.Tensor] = None
+    seg_v_valid = torch.zeros((B_ep, ncv), dtype=torch.bool, device=cpu)
+
+    for t in range(T_ep):
+        act_t = cm_cpu[:, t]
+        ext_break = (base_seg[:, t] != base_seg[:, t - 1]) if t > 0 else torch.zeros_like(act_t)
+        sc_break = torch.zeros_like(act_t)
+        if sc_cpu is not None:
+            sc_t = sc_cpu[:, t]
+            if seg_sc0 is None:
+                seg_sc0 = sc_t.clone()
+                seg_sc_valid = act_t.clone()
+            else:
+                tol_c = rtol * seg_sc0.clamp_min(1e-12)
+                sc_break = act_t & seg_sc_valid & ((sc_t - seg_sc0).abs() > tol_c)
+        v_break = torch.zeros_like(act_t)
+        if ver_cpu is not None:
+            v_t = ver_cpu[:, t]
+            if seg_v0 is None:
+                seg_v0 = v_t.clone()
+                seg_v_valid = act_t.clone()
+            else:
+                v_break = act_t & seg_v_valid & (v_t != seg_v0)
+
+        brk = ext_break | sc_break | v_break
+        if t > 0 and bool(brk.any()):
+            cur_seg = torch.where(brk, cur_seg + 1, cur_seg)
+        if sc_cpu is not None and seg_sc0 is not None:
+            sc_t = sc_cpu[:, t]
+            reset_sc = brk | (act_t & (~seg_sc_valid))
+            if bool(reset_sc.any()):
+                seg_sc0 = torch.where(reset_sc, sc_t, seg_sc0)
+                seg_sc_valid = torch.where(brk, act_t, seg_sc_valid | act_t)
+        if ver_cpu is not None and seg_v0 is not None:
+            v_t = ver_cpu[:, t]
+            reset_v = brk | (act_t & (~seg_v_valid))
+            if bool(reset_v.any()):
+                seg_v0 = torch.where(reset_v, v_t, seg_v0)
+                seg_v_valid = torch.where(brk, act_t, seg_v_valid | act_t)
+        new_seg[:, t] = cur_seg
+
+    return replace(
+        ep,
+        seg_id=new_seg,
+        coord_scale=None,
+        scale_mode="normalized_segmented",
+        scale_verifiable=True,
+    )
 
 
 class FieldTelemetryRecorder:
@@ -1589,6 +1808,19 @@ class FieldTelemetryRecorder:
             if export_batch_id is not None
             else _new_export_batch_id()
         )
+        if self.units == "physical":
+            ep_scale_mode = "physical"
+            ep_scale_verifiable = bool(self._scale_verifiable)
+        elif not self._scale_verifiable:
+            ep_scale_mode = "unknown"
+            ep_scale_verifiable = False
+            stacked["coord_scale"] = None
+        elif stacked["coord_scale"] is not None:
+            ep_scale_mode = "normalized_converted"
+            ep_scale_verifiable = True
+        else:
+            ep_scale_mode = "normalized_segmented"
+            ep_scale_verifiable = True
         return FieldEpisode(
             **stacked,
             units=self.units,
@@ -1599,7 +1831,8 @@ class FieldTelemetryRecorder:
             export_batch_id=batch_id,
             action_source=act_src,
             unit_ids_origin=u_ids_origin,
-            scale_verifiable=bool(self._scale_verifiable),
+            scale_mode=ep_scale_mode,
+            scale_verifiable=ep_scale_verifiable,
         )
 
 
@@ -2186,6 +2419,7 @@ class OnlineFieldLearner:
             _u_str("source_id_origin", ep.source_id_origin)
             _u_str("action_source", ep.action_source)
             _u_str("unit_ids_origin", ep.unit_ids_origin)
+            _u_str("scale_mode", ep.scale_mode)
             h.update(b"scale_verifiable\x01" if bool(ep.scale_verifiable) else b"scale_verifiable\x00")
             if ep.unit_ids is None:
                 h.update(b"unit_ids\x00")
@@ -2780,11 +3014,19 @@ class OnlineFieldLearner:
         active_unit_mask = active_ch_mask.any(dim=1)  # (B,)
         total_active_units = int(active_unit_mask.sum().item())
 
-        # Issue #185/#232: refuse missing `cv_age_steps` or unverifiable normalized coordinate scale
-        # whenever fresh post-action holdout proof is required!
-        if require_fresh_response and (ep.cv_age_steps is None or not bool(ep.scale_verifiable)):
-            miss_age = ep.cv_age_steps is None
-            bad_scale = not bool(ep.scale_verifiable)
+        # Issue #185/#232/#236:
+        # - Unverifiable normalized coordinate scale (`scale_verifiable=False`, `scale_mode='unknown'`, or
+        #   missing `coord_scale` under `normalized_converted`) is ALWAYS filtered from BOTH Stage-A World-TTT
+        #   training labels (`require_fresh_response=False`) AND Stage-C holdout verification!
+        # - Missing `cv_age_steps` blocks Stage-C holdout verification (`require_fresh_response=True`).
+        bad_scale = (
+            (not bool(ep.scale_verifiable))
+            or (ep.scale_mode == "unknown")
+            or (ep.scale_mode == "normalized_converted" and ep.coord_scale is None)
+        )
+        miss_age = bool(require_fresh_response and ep.cv_age_steps is None)
+        if bad_scale or miss_age:
+            zero_loss = (h_cv.sum() * 0.0) if h_cv.requires_grad else torch.zeros((), device=dev)
             per_unit = [
                 {
                     "unit_idx": b_i,
@@ -2792,7 +3034,7 @@ class OnlineFieldLearner:
                     "unique_samples": 0,
                     "covered_channels": 0,
                     "active_channels": int(active_ch_mask[b_i].sum().item()),
-                    "missing_sample_age": miss_age,
+                    "missing_sample_age": ep.cv_age_steps is None,
                     "unverifiable_scale": bad_scale,
                     "ancestor_trained_samples": 0,
                     "verified": False,
@@ -2800,7 +3042,7 @@ class OnlineFieldLearner:
                 for b_i in range(B_cur)
             ]
             return {
-                "loss": torch.zeros((), device=dev),
+                "loss": zero_loss,
                 "horizon_loss_sum": [0.0] * len(head.HORIZONS),
                 "horizon_valid_cnt": [0] * len(head.HORIZONS),
                 "valid_pairs": 0,
@@ -2809,7 +3051,7 @@ class OnlineFieldLearner:
                 "active_channels": total_active_channels,
                 "covered_units": 0,
                 "active_units": total_active_units,
-                "missing_sample_age": miss_age,
+                "missing_sample_age": ep.cv_age_steps is None,
                 "unverifiable_scale": bad_scale,
                 "ancestor_trained_samples": 0,
                 "sample_keys": set(),
@@ -4288,6 +4530,7 @@ __all__ = [
     "FIELD_EPISODES_ARCHIVE_SCHEMA",
     "FIELD_EPISODE_ARCHIVE_SCHEMA",
     "FIELD_EPISODE_ARCHIVE_VERSION",
+    "FIELD_EPISODE_ARCHIVE_VERSION_SCALED",
     "FieldAdaptReport",
     "FieldEpisode",
     "FieldLoRALinear",
@@ -4295,8 +4538,10 @@ __all__ = [
     "IdempotencyConflictError",
     "OnlineFieldLearner",
     "PublicWorldTTTHead",
+    "SUPPORTED_ARCHIVE_CAPABILITIES",
     "VALID_ACTION_SOURCES",
     "VALID_PROVENANCE_ORIGINS",
+    "VALID_SCALE_MODES",
     "VALID_UNIT_ID_ORIGINS",
     "VERIFIED_PROVENANCE_ORIGINS",
     "attach_field_lora",
@@ -4308,6 +4553,7 @@ __all__ = [
     "load_field_lora_state",
     "merge_field_lora",
     "public_step_cost",
+    "reconstruct_normalized_episode_scale",
     "reset_field_lora",
     "save_field_episode",
     "save_field_episodes",
