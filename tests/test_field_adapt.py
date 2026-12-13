@@ -793,27 +793,30 @@ def test_field_adapt_rejects_stale_analyzer_holdout_and_preserves_fresh_samples(
         assert rep_const.val_response_pairs == 30
         assert rep_const.val_unique_samples == 16
 
-        # 6. Cross-check 64-unit 12x5 mask counts on async_lab_fouling & standard_v2 (matches #183 audit numbers)
+        # 6. Cross-check 64-unit 12x5 mask counts on async_lab_fouling & standard_v2 (#183 + #232 exact norm==phys parity)
         for fam, exp_pairs, exp_uniq in (
-            ("async_lab_fouling", 20471, 7951),
-            ("standard_v2", 35187, 13845),
+            ("async_lab_fouling", 20440, 7948),
+            ("standard_v2", 35145, 13843),
         ):
             b64 = hflash.build(64, seed=2030182, dims=(12, 5), family=fam, device="cpu")
-            rec64 = FieldTelemetryRecorder(units="normalized")
-            st64 = hflash.reset(b64)
-            z64 = torch.zeros(64, 5, dtype=torch.float32)
-            for k in range(241):
-                obs64 = hflash.observe(b64, st64, k, units="normalized")
-                rec64.record(obs64, z64)
-                st64, _ = hflash.step(b64, st64, z64.to(dtype=b64.dtype), k, calm=True)
-            ep64_val = rec64.build_episode().slice_time(241 - 40, 241)
-            lrn64 = _fresh_learner()
-            with torch.no_grad():
-                out64 = lrn64.net.forward_seq(ep64_val.cv_obs, ep64_val.mv_obs, ep64_val.pair, ep64_val.cm, ep64_val.mm)
-                _, n_p, n_u, _, _ = lrn64._compute_ttt_loss_stats(
-                    ep64_val, out64[2].float(), out64[4].float(), ep64_val.a_can, 0, 40, require_fresh_response=True
+            for u_mode_64 in ("normalized", "physical"):
+                rec64 = FieldTelemetryRecorder(units=u_mode_64)
+                st64 = hflash.reset(b64)
+                z64 = torch.zeros(64, 5, dtype=torch.float32)
+                for k in range(241):
+                    obs64 = hflash.observe(b64, st64, k, units=u_mode_64)
+                    rec64.record(obs64, z64)
+                    st64, _ = hflash.step(b64, st64, z64.to(dtype=b64.dtype), k, calm=True)
+                ep64_val = rec64.build_episode().slice_time(241 - 40, 241)
+                lrn64 = _fresh_learner()
+                with torch.no_grad():
+                    out64 = lrn64.net.forward_seq(ep64_val.cv_obs, ep64_val.mv_obs, ep64_val.pair, ep64_val.cm, ep64_val.mm)
+                    _, n_p, n_u, _, _ = lrn64._compute_ttt_loss_stats(
+                        ep64_val, out64[2].float(), out64[4].float(), ep64_val.a_can, 0, 40, require_fresh_response=True
+                    )
+                assert (n_p, n_u) == (exp_pairs, exp_uniq), (
+                    f"{fam} ({u_mode_64}): got {(n_p, n_u)}, expected {(exp_pairs, exp_uniq)}"
                 )
-            assert (n_p, n_u) == (exp_pairs, exp_uniq), f"{fam}: got {(n_p, n_u)}, expected {(exp_pairs, exp_uniq)}"
     finally:
         torch.set_num_threads(prev_threads)
 
@@ -3151,9 +3154,8 @@ def test_field_adapt_unified_unit_id_resolution_across_recorder_direct_npz_and_l
 
         def _direct_copy(ep: FieldEpisode, *, unit_ids=None) -> FieldEpisode:
             tensor_kwargs = {
-                f.name: (getattr(ep, f.name).clone() if torch.is_tensor(getattr(ep, f.name)) else None)
-                for f in dataclasses.fields(ep)
-                if f.name not in ("units", "source_id", "unit_ids", "source_id_origin", "export_batch_id", "action_source", "unit_ids_origin")
+                f_name: (getattr(ep, f_name).clone() if torch.is_tensor(getattr(ep, f_name)) else None)
+                for f_name in fa_mod._FIELD_EPISODE_TENSOR_FIELDS
             }
             return FieldEpisode(
                 **tensor_kwargs,
@@ -3573,5 +3575,199 @@ def test_field_adapt_per_unit_holdout_dedup_order_invariance_and_conflict_reject
         assert r_dup.promoted is False and r_dup.holdout_verified is False
         assert r_dup.reason == "unverifiable:conflicting_holdout_records"
         assert len(r_dup.val_conflicting_records) >= 1
+    finally:
+        torch.set_num_threads(prev_threads)
+
+
+def test_field_adapt_normalized_scale_jump_segmentation_conversion_and_unverifiable_scale(tmp_path):
+    """Issue #232: normalized telemetry must detect per-channel scale changes from unclamped raw `cv_tol`
+    (never relying on clamped `band_over_tol`), matching physical per-channel segmentation without breaking
+    unchanged channels; opt-in `constant_physical_tol=True` must recover exact anchor-scaled deltas across
+    scale jumps; pure target shifts must remain unbroken; slow cumulative scale drift & saturated `cv_tol`
+    must break per-channel; and normalized streams with no observable scale/tol/version cue must be flagged
+    `unverifiable:unverifiable_coordinate_scale`."""
+    from hflash.bench.suites import build_suite_batches
+
+    prev_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        dev = torch.device("cpu")
+        (b,) = build_suite_batches("synth-12x5", n_units=32, n_windows=1, device="cpu")
+        q = b.select_units([22])
+        u = torch.zeros(1, q.nmv, dtype=torch.float32)
+        st = hflash.reset(q)
+        rec_n = FieldTelemetryRecorder(units="normalized", source_id="s-dual", unit_ids=["a"])
+        rec_p = FieldTelemetryRecorder(units="physical", source_id="s-dual", unit_ids=["a"])
+        rec_n_conv = FieldTelemetryRecorder(
+            units="normalized", source_id="s-dual", unit_ids=["a"], constant_physical_tol=True
+        )
+        raw_y, raw_band = [], []
+        for k in range(65):
+            o_n = hflash.observe(q, st, k, units="normalized")
+            o_p = hflash.observe(q, st, k, units="physical")
+            raw_y.append(o_p["cv_value"].clone())
+            raw_band.append(o_p["cv_band"].clone())
+            rec_n.record(o_n, u, step_index=k)
+            rec_p.record(o_p, u, step_index=k)
+            rec_n_conv.record(o_n, u, step_index=k)
+            st, out = hflash.step(q, st, u.to(dtype=q.dtype), k)
+            assert not (out.trip | out.fail).any()
+
+        ep_n = rec_n.build_episode()
+        ep_p = rec_p.build_episode()
+        ep_n_conv = rec_n_conv.build_episode()
+        band = torch.stack(raw_band, dim=1)
+        y_phys = torch.stack(raw_y, dim=1)
+        c = int((band[0, 46] / band[0, 45].clamp_min(1e-9)).argmax().item())
+
+        # 1. Exact #232 dual replay: normalized & physical segment identically per channel (no whole-plant cut!)
+        assert ep_n.seg_id is not None and ep_p.seg_id is not None
+        assert torch.equal(ep_n.seg_id, ep_p.seg_id)
+        assert int(ep_n.seg_id[0, 45, c].item()) == 0 and int(ep_n.seg_id[0, 46, c].item()) == 1
+        # Unchanged channels stay in segment 0 across the entire 65-step horizon
+        unchanged_ch = [ci for ci in range(band.shape[2]) if ci != c and float((band[0, :, ci] - band[0, 0, ci]).abs().max().item()) < 1e-6]
+        assert len(unchanged_ch) > 0
+        for ci in unchanged_ch:
+            assert int(ep_n.seg_id[0, -1, ci].item()) == 0
+
+        class _Probe:
+            HORIZONS = (1, 4, 16)
+
+            def __init__(self, shape):
+                self.x = torch.zeros((*shape, 3), requires_grad=True)
+
+            def __call__(self, *args):
+                return self.x
+
+        h_n = _Probe(ep_n.cm.shape)
+        h_p = _Probe(ep_p.cm.shape)
+        v_n = OnlineFieldLearner._compute_ttt_loss_audit(
+            None, ep_n, h_n.x, None, None, 0, 65, require_fresh_response=True, controlled_only=True, ttt_head=h_n
+        )
+        v_p = OnlineFieldLearner._compute_ttt_loss_audit(
+            None, ep_p, h_p.x, None, None, 0, 65, require_fresh_response=True, controlled_only=True, ttt_head=h_p
+        )
+        g_n_45 = float(torch.autograd.grad(v_n["loss"], h_n.x)[0][0, 45, c, 0].item())
+        g_p_45 = float(torch.autograd.grad(v_p["loss"], h_p.x)[0][0, 45, c, 0].item())
+        assert g_n_45 == 0.0 and g_p_45 == 0.0
+        assert v_n["horizon_valid_cnt"] == v_p["horizon_valid_cnt"]
+        assert v_n["unique_samples"] == v_p["unique_samples"]
+        assert abs(float(v_n["loss"].item()) - float(v_p["loss"].item())) < 1e-5
+
+        # 2. Opt-in `constant_physical_tol=True` recovers exact step-45 & step-46 anchor-scaled deltas + NPZ round-trip!
+        assert ep_n_conv.coord_scale is not None and ep_n_conv.coord_offset is not None and ep_n_conv.seg_id is not None
+        assert int(ep_n_conv.seg_id[0, 46, c].item()) == 0
+        y_lvl_conv = ep_n_conv.y_band * ep_n_conv.coord_scale + ep_n_conv.coord_offset
+        dy_45_conv = float(((y_lvl_conv[0, 46, c] - y_lvl_conv[0, 45, c]) / ep_n_conv.coord_scale[0, 45, c]).item())
+        dy_45_true = float(((y_phys[0, 46, c] - y_phys[0, 45, c]) / band[0, 45, c]).item())
+        assert dy_45_true > 0.0 and abs(dy_45_conv - dy_45_true) < 1e-5
+        dy_46_conv = float(((y_lvl_conv[0, 47, c] - y_lvl_conv[0, 46, c]) / ep_n_conv.coord_scale[0, 46, c]).item())
+        dy_46_true = float(((y_phys[0, 47, c] - y_phys[0, 46, c]) / band[0, 46, c]).item())
+        assert abs(dy_46_conv - dy_46_true) < 1e-5
+
+        p_conv = tmp_path / "conv.npz"
+        save_field_episode(p_conv, ep_n_conv)
+        ep_n_conv_ld = load_field_episode(p_conv)
+        assert ep_n_conv_ld.coord_scale is not None and torch.equal(ep_n_conv_ld.coord_scale, ep_n_conv.coord_scale)
+        assert ep_n_conv_ld.scale_verifiable is True
+
+        # 3. Synthetic checks: pure target shift (unbroken), slow cumulative scale drift + saturated band_over_tol > 200
+        #    (per-channel break only), and missing cv_tol / scale / version (unverifiable_coordinate_scale)!
+        st0 = hflash.reset(q)
+        o_n0 = hflash.observe(q, st0, 0, units="normalized")
+        o_p0 = hflash.observe(q, st0, 0, units="physical")
+        ncv = int(o_p0["cv_value"].shape[-1])
+        active_chs = [i for i in range(ncv) if float(o_n0["cv_mask"][0, i].item()) > 0.5]
+        assert len(active_chs) >= 2
+        ch_drift, ch_keep = active_chs[0], active_chs[1]
+
+        rec_tgt_n = FieldTelemetryRecorder(units="normalized", source_id="s-tgt", unit_ids=["a"])
+        rec_tgt_p = FieldTelemetryRecorder(units="physical", source_id="s-tgt", unit_ids=["a"])
+        rec_drift_n = FieldTelemetryRecorder(units="normalized", band_rtol=1e-5, source_id="s-drf", unit_ids=["a"])
+        rec_drift_p = FieldTelemetryRecorder(units="physical", band_rtol=1e-5, source_id="s-drf", unit_ids=["a"])
+        rec_sat_n = FieldTelemetryRecorder(units="normalized", band_rtol=1e-5, source_id="s-sat", unit_ids=["a"])
+        rec_ver_n = FieldTelemetryRecorder(units="normalized", source_id="s-ver", unit_ids=["a"])
+        rec_unv_n = FieldTelemetryRecorder(units="normalized", source_id="s-unv", unit_ids=["a"])
+
+        prev_tgt_val = 0.0
+        for k in range(70):
+            y_k = 0.5 + 0.01 * float(k)
+            tgt_k = 0.4 if k < 35 else 1.2
+            s_fixed = 0.5
+            # Pure target shift (scale fixed)
+            on_t = {kk: (vv.clone() if torch.is_tensor(vv) else vv) for kk, vv in o_n0.items()}
+            op_t = {kk: (vv.clone() if torch.is_tensor(vv) else vv) for kk, vv in o_p0.items()}
+            on_t["cv_value"][0, ch_drift] = (y_k - tgt_k) / s_fixed
+            on_t["cv_prev_target"][0, ch_drift] = (prev_tgt_val - tgt_k) / s_fixed if k > 0 else 0.0
+            on_t["cv_tol"][0, ch_drift] = 0.1 / s_fixed
+            op_t["cv_value"][0, ch_drift] = y_k
+            op_t["cv_target"][0, ch_drift] = tgt_k
+            op_t["cv_prev_target"][0, ch_drift] = prev_tgt_val if k > 0 else tgt_k
+            op_t["cv_band"][0, ch_drift] = s_fixed
+            op_t["cv_tol"][0, ch_drift] = 0.1
+            rec_tgt_n.record(on_t, u, step_index=k)
+            rec_tgt_p.record(op_t, u, step_index=k)
+            prev_tgt_val = tgt_k
+
+            # Slow cumulative scale drift on ch_drift only (4e-6 per step < 1e-5 rtol, crosses 1e-5 at step 3)
+            s_drf = 1.0 + 4e-6 * float(k)
+            on_d = {kk: (vv.clone() if torch.is_tensor(vv) else vv) for kk, vv in o_n0.items()}
+            op_d = {kk: (vv.clone() if torch.is_tensor(vv) else vv) for kk, vv in o_p0.items()}
+            on_d["cv_tol"][0, ch_drift] = 0.5 / s_drf
+            op_d["cv_band"][0, ch_drift] = s_drf
+            rec_drift_n.record(on_d, u, step_index=k)
+            rec_drift_p.record(op_d, u, step_index=k)
+
+            # Saturated band_over_tol > 200 (cv_tol: 0.002 -> 0.001 at k=35, both saturate band_over_tol=200!)
+            on_s = {kk: (vv.clone() if torch.is_tensor(vv) else vv) for kk, vv in o_n0.items()}
+            on_s["cv_tol"][0, ch_drift] = 0.002 if k < 35 else 0.001
+            rec_sat_n.record(on_s, u, step_index=k)
+
+            # Explicit coord_version bump on ch_drift at k=35 without cv_tol
+            on_v = {kk: (vv.clone() if torch.is_tensor(vv) else vv) for kk, vv in o_n0.items() if kk != "cv_tol"}
+            cver = torch.zeros(1, ncv, dtype=torch.long)
+            if k >= 35:
+                cver[0, ch_drift] = 1
+            rec_ver_n.record(on_v, u, step_index=k, coord_version=cver)
+
+            # Normalized obs missing cv_tol AND no cv_scale / coord_version -> unverifiable!
+            on_u = {kk: (vv.clone() if torch.is_tensor(vv) else vv) for kk, vv in o_n0.items() if kk != "cv_tol"}
+            rec_unv_n.record(on_u, u, step_index=k)
+
+        ep_tn, ep_tp = rec_tgt_n.build_episode(), rec_tgt_p.build_episode()
+        assert ep_tn.seg_id is not None and int(ep_tn.seg_id.max().item()) == 0
+        z_tn = ep_tn.y_band + ep_tn.coord_offset
+        z_tp = ep_tp.y_band + ep_tp.coord_offset
+        assert abs(float((z_tn[0, 36, ch_drift] - z_tn[0, 34, ch_drift]).item()) - float((z_tp[0, 36, ch_drift] - z_tp[0, 34, ch_drift]).item())) < 1e-5
+
+        ep_dn, ep_dp = rec_drift_n.build_episode(), rec_drift_p.build_episode()
+        assert ep_dn.seg_id is not None and ep_dp.seg_id is not None
+        assert int(ep_dn.seg_id[0, -1, ch_drift].item()) > 0 and int(ep_dp.seg_id[0, -1, ch_drift].item()) > 0
+        assert int(ep_dn.seg_id[0, -1, ch_keep].item()) == 0 and int(ep_dp.seg_id[0, -1, ch_keep].item()) == 0
+
+        ep_sat = rec_sat_n.build_episode()
+        assert ep_sat.seg_id is not None
+        assert int(ep_sat.seg_id[0, 34, ch_drift].item()) == 0 and int(ep_sat.seg_id[0, 35, ch_drift].item()) == 1
+        assert int(ep_sat.seg_id[0, -1, ch_keep].item()) == 0
+
+        ep_ver = rec_ver_n.build_episode()
+        assert ep_ver.scale_verifiable is True and ep_ver.seg_id is not None
+        assert int(ep_ver.seg_id[0, 34, ch_drift].item()) == 0 and int(ep_ver.seg_id[0, 35, ch_drift].item()) == 1
+        assert int(ep_ver.seg_id[0, -1, ch_keep].item()) == 0
+
+        ep_unv = rec_unv_n.build_episode()
+        assert ep_unv.scale_verifiable is False
+        p_unv = tmp_path / "unv.npz"
+        save_field_episode(p_unv, ep_unv)
+        ep_unv_ld = load_field_episode(p_unv)
+        assert ep_unv_ld.scale_verifiable is False
+
+        torch.manual_seed(929)
+        net = AIOM2Net(d=32, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2, window=64, lags=(1, 2, 4, 8, 12), max_lag=12).to(dev)
+        lrn = OnlineFieldLearner(net, rank=4, device=dev, amp=False)
+        r_unv = lrn.adapt_from_episodes([ep_unv_ld], ttt_steps=1, policy_steps=1)
+        assert r_unv.promoted is False and r_unv.holdout_verified is False
+        assert r_unv.reason == "unverifiable:unverifiable_coordinate_scale"
+        assert r_unv.val_unique_samples == 0
     finally:
         torch.set_num_threads(prev_threads)
