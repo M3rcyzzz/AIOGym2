@@ -671,6 +671,7 @@ class FieldAdaptReport:
     val_unit_coverage: list[dict[str, Any]] = field(default_factory=list)
     cross_episode_independence_verified: bool = True
     val_reused_samples: int = 0
+    val_ancestor_trained_samples: int = 0
 
 
 class OnlineFieldLearner:
@@ -733,7 +734,74 @@ class OnlineFieldLearner:
         self.last_candidate_lora: dict[str, torch.Tensor] = copy.deepcopy(self._safe_lora)
         self.last_verify_reason: Optional[str] = None
         self._seen_val_sample_keys: set[tuple[str, str, int, int]] = set()
+        self._safe_trained_keys: set[tuple[str, str, int]] = set()
+        self._prev_safe_trained_keys: set[tuple[str, str, int]] = set()
+        self.net.eval()
+        self.ttt_head.eval()
         self.history: list[FieldAdaptReport] = []
+
+    def extract_provenance_state(self) -> dict[str, Any]:
+        """Serialize approved training & holdout provenance sets alongside portable LoRA weights (#193)."""
+        return {
+            "safe_trained_keys": sorted(self._safe_trained_keys),
+            "prev_safe_trained_keys": sorted(self._prev_safe_trained_keys),
+            "seen_val_sample_keys": sorted(self._seen_val_sample_keys),
+        }
+
+    def load_provenance_state(self, state: Mapping[str, Any]) -> None:
+        """Restore serialized training & holdout provenance sets."""
+        self._safe_trained_keys = {(str(a), str(b), int(c)) for a, b, c in state.get("safe_trained_keys", ())}
+        self._prev_safe_trained_keys = {(str(a), str(b), int(c)) for a, b, c in state.get("prev_safe_trained_keys", ())}
+        self._seen_val_sample_keys = {
+            (str(a), str(b), int(c), int(d)) for a, b, c, d in state.get("seen_val_sample_keys", ())
+        }
+
+    @staticmethod
+    def _validate_episode_shapes(ep: FieldEpisode, ep_idx: int = 0) -> None:
+        """Upfront full tensor shape check so malformed episodes fail cleanly before touching candidate state (#192)."""
+        if ep.cv_obs.ndim != 4 or ep.mv_obs.ndim != 4 or ep.pair.ndim != 4:
+            raise ValueError(
+                f"Episode {ep_idx}: expected 4D cv_obs/mv_obs/pair, got "
+                f"{tuple(ep.cv_obs.shape)}, {tuple(ep.mv_obs.shape)}, {tuple(ep.pair.shape)}"
+            )
+        B, T, ncv, _ = ep.cv_obs.shape
+        nmv = int(ep.mv_obs.shape[2])
+        if B <= 0 or T <= 0:
+            raise ValueError(f"Episode {ep_idx}: empty batch/time shape ({B}, {T})")
+        checks: list[tuple[str, torch.Tensor, tuple[int, ...]]] = [
+            ("mv_obs", ep.mv_obs, (B, T, nmv, int(ep.mv_obs.shape[3]))),
+            ("pair", ep.pair, (B, T, ncv, nmv)),
+            ("cm", ep.cm, (B, T, ncv)),
+            ("mm", ep.mm, (B, T, nmv)),
+            ("a_can", ep.a_can, (B, T, nmv)),
+            ("y_band", ep.y_band, (B, T, ncv)),
+            ("tgt_band", ep.tgt_band, (B, T, ncv)),
+            ("lo_rel_b", ep.lo_rel_b, (B, T, ncv)),
+            ("hi_rel_b", ep.hi_rel_b, (B, T, ncv)),
+            ("band_over_tol", ep.band_over_tol, (B, T, ncv)),
+            ("is_trk", ep.is_trk, (B, T, ncv)),
+            ("is_zon", ep.is_zon, (B, T, ncv)),
+            ("known", ep.known, (B, T, ncv)),
+            ("prio", ep.prio, (B, T, ncv)),
+            ("step_cost", ep.step_cost, (B, T)),
+        ]
+        if ep.coord_offset is not None:
+            checks.append(("coord_offset", ep.coord_offset, (B, T, ncv)))
+        if ep.a_prop_can is not None:
+            checks.append(("a_prop_can", ep.a_prop_can, (B, T, nmv)))
+        if ep.cv_age_steps is not None:
+            checks.append(("cv_age_steps", ep.cv_age_steps, (B, T, ncv)))
+        if ep.time_index is not None:
+            checks.append(("time_index", ep.time_index, (T,)))
+        for name, ten, exp_shape in checks:
+            if tuple(ten.shape) != exp_shape:
+                raise ValueError(
+                    f"Episode {ep_idx}: field {name!r} has shape {tuple(ten.shape)}, expected {exp_shape}"
+                )
+        if ep.seg_id is not None and tuple(ep.seg_id.shape) not in ((B, T), (B, T, ncv)):
+            raise ValueError(
+                f"Episode {ep_idx}: field 'seg_id' has shape {tuple(ep.seg_id.shape)}, expected {(B, T)} or {(B, T, ncv)}"
+            )
 
     def _compute_ttt_loss_audit(
         self,
@@ -746,18 +814,11 @@ class OnlineFieldLearner:
         *,
         require_fresh_response: bool = False,
         controlled_only: bool = False,
+        ttt_head: Optional[nn.Module] = None,
+        exclude_trained_keys: Optional[set[tuple[str, str, int]]] = None,
     ) -> dict[str, Any]:
-        """Compute World-TTT loss strictly inside `[t0, t1)` with causal sample-age & controlled-CV auditing.
-
-        When `require_fresh_response=True` (used by holdout validation, #183/#185/#186):
-          - Explicit `ep.cv_age_steps` is REQUIRED (legacy `cv_age_steps=None` is never assumed zero-delay;
-            it returns 0 valid pairs with `missing_sample_age=True`).
-          - Both origin sample `t - age(t)` and target sample `(t + h) - age(t + h)` must be acquired inside
-            `[t0, t1)` with `(t + h) - age(t + h) > t` (strictly after action `t`).
-          - When `controlled_only=True`, disturbance/uncontrolled rows (`is_trk == 0 & is_zon == 0`) are
-            excluded from holdout loss, response pairs, unique samples, and unit coverage so DVs never
-            dilute controlled-CV error or pass the shadow gate when controlled outputs have zero coverage.
-        """
+        """Compute World-TTT loss strictly inside `[t0, t1)` with causal sample-age, controlled-CV, and ancestor-training auditing."""
+        head = self.ttt_head if ttt_head is None else ttt_head
         t_end = min(int(t1), int(ep.cv_obs.shape[1]))
         dev = h_cv.device
         cm = ep.cm[:, t0:t_end].to(dev)
@@ -784,6 +845,7 @@ class OnlineFieldLearner:
                     "covered_channels": 0,
                     "active_channels": int(active_ch_mask[b_i].sum().item()),
                     "missing_sample_age": True,
+                    "ancestor_trained_samples": 0,
                     "verified": False,
                 }
                 for b_i in range(B_cur)
@@ -797,6 +859,7 @@ class OnlineFieldLearner:
                 "covered_units": 0,
                 "active_units": total_active_units,
                 "missing_sample_age": True,
+                "ancestor_trained_samples": 0,
                 "sample_keys": set(),
                 "per_unit": per_unit,
             }
@@ -809,19 +872,38 @@ class OnlineFieldLearner:
         seg_seg = ep.seg_id[:, :t_end].to(dev) if ep.seg_id is not None else None
         age_seg = ep.cv_age_steps[:, :t_end].to(dev) if ep.cv_age_steps is not None else None
 
-        dy_pred = self.ttt_head(h_cv, z_pair, a_exec, cm, mm)  # (B, L, ncv, 3)
+        dy_pred = head(h_cv, z_pair, a_exec, cm, mm)  # (B, L, ncv, 3)
         t_idx = torch.arange(t0, t_end, device=dev)
         t_f = t_idx.to(torch.float32)[None, :, None]
+
+        check_anc = (
+            require_fresh_response
+            and bool(exclude_trained_keys)
+            and ep.source_id is not None
+            and ep.time_index is not None
+        )
+        ti_list = ep.time_index[:t_end].detach().cpu().tolist() if check_anc and ep.time_index is not None else None
+        src_id_str = str(ep.source_id) if check_anc else ""
+        u_ids_list = (
+            [
+                ep.unit_ids[b_i] if (ep.unit_ids is not None and b_i < len(ep.unit_ids)) else f"u{b_i}"
+                for b_i in range(B_cur)
+            ]
+            if check_anc
+            else []
+        )
 
         losses: list[torch.Tensor] = []
         valid_pairs = 0
         unique_samples: set[tuple[int, int, int]] = set()
         covered_channels: set[tuple[int, int]] = set()
+        ancestor_trained: set[tuple[int, int, int]] = set()
         unit_pairs = [0] * B_cur
         unit_unique: list[set[tuple[int, int]]] = [set() for _ in range(B_cur)]
         unit_cov_ch: list[set[int]] = [set() for _ in range(B_cur)]
+        unit_anc_trained: list[set[tuple[int, int]]] = [set() for _ in range(B_cur)]
 
-        for hi, h_off in enumerate(self.ttt_head.HORIZONS):
+        for hi, h_off in enumerate(head.HORIZONS):
             tf = (t_idx + h_off).clamp_max(max(0, t_end - 1))
             in_bounds = ((t_idx + h_off) < t_end).float()[None, :, None]
             valid = in_bounds * cm * known * kn_seg[:, tf]
@@ -832,24 +914,54 @@ class OnlineFieldLearner:
                 if same_seg.ndim == 2:
                     same_seg = same_seg[..., None]
                 valid = valid * same_seg
+            src_t_f: Optional[torch.Tensor] = None
             src_tf_f: Optional[torch.Tensor] = None
             if require_fresh_response:
                 assert age_seg is not None
                 tf_f = tf.to(torch.float32)[None, :, None]
                 age_t = age_seg[:, t0:t_end]
                 age_tf = age_seg[:, tf]
-                src_t = t_f - age_t
+                src_t_f = t_f - age_t
                 src_tf_f = tf_f - age_tf
                 fresh = (
                     torch.isfinite(age_t)
                     & torch.isfinite(age_tf)
                     & (age_t >= -1e-4)
                     & (age_tf >= -1e-4)
-                    & (src_t >= float(t0) - 1e-4)
+                    & (src_t_f >= float(t0) - 1e-4)
                     & (src_tf_f >= float(t0) - 1e-4)
                     & (src_tf_f > t_f + 1e-4)
                 ).float()
                 valid = valid * fresh
+            # Issue #193: exclude holdout pairs whose action or sample timestamps were already seen during
+            # prior promoted training of the current ancestor adapter!
+            if check_anc and exclude_trained_keys is not None and ti_list is not None and int(round(float(valid.sum().item()))) > 0:
+                assert src_t_f is not None and src_tf_f is not None
+                nz_pre = (valid > 0.5).nonzero(as_tuple=False).detach().cpu()
+                age_t_cpu = age_seg[:, t0:t_end].detach().cpu() if age_seg is not None else None
+                age_tf_cpu = age_seg[:, tf].detach().cpu() if age_seg is not None else None
+                tf_cpu = tf.detach().cpu().tolist()
+                blocked_coords: list[tuple[int, int, int]] = []
+                for b_i, t_i, c_i in nz_pre.tolist():
+                    abs_t = int(ti_list[t0 + t_i])
+                    abs_tf = int(ti_list[tf_cpu[t_i]])
+                    a_t = int(round(float(age_t_cpu[b_i, t_i, c_i].item()))) if age_t_cpu is not None else 0
+                    a_tf = int(round(float(age_tf_cpu[b_i, t_i, c_i].item()))) if age_tf_cpu is not None else 0
+                    abs_src_t = abs_t - a_t
+                    abs_src_tf = abs_tf - a_tf
+                    u_str = u_ids_list[b_i]
+                    if (
+                        (src_id_str, u_str, abs_t) in exclude_trained_keys
+                        or (src_id_str, u_str, abs_src_t) in exclude_trained_keys
+                        or (src_id_str, u_str, abs_src_tf) in exclude_trained_keys
+                    ):
+                        blocked_coords.append((b_i, t_i, c_i))
+                        ancestor_trained.add((b_i, c_i, abs_src_tf))
+                        unit_anc_trained[b_i].add((c_i, abs_src_tf))
+                if blocked_coords:
+                    valid = valid.clone()
+                    for b_i, t_i, c_i in blocked_coords:
+                        valid[b_i, t_i, c_i] = 0.0
             v_cnt = int(round(float(valid.sum().item())))
             valid_pairs += v_cnt
             if require_fresh_response and v_cnt > 0:
@@ -885,6 +997,7 @@ class OnlineFieldLearner:
                     "covered_channels": cov_c,
                     "active_channels": act_c,
                     "missing_sample_age": False,
+                    "ancestor_trained_samples": len(unit_anc_trained[b_i]),
                     "verified": u_ok,
                 }
             )
@@ -898,6 +1011,7 @@ class OnlineFieldLearner:
             "covered_units": covered_units,
             "active_units": total_active_units,
             "missing_sample_age": False,
+            "ancestor_trained_samples": len(ancestor_trained),
             "sample_keys": unique_samples,
             "per_unit": per_unit,
         }
@@ -913,6 +1027,7 @@ class OnlineFieldLearner:
         *,
         require_fresh_response: bool = False,
         controlled_only: bool = False,
+        ttt_head: Optional[nn.Module] = None,
     ) -> tuple[torch.Tensor, int, int, int, int]:
         """Return `(loss, valid_pairs, unique_target_samples, covered_controlled_channels, active_controlled_channels)`."""
         st = self._compute_ttt_loss_audit(
@@ -924,6 +1039,7 @@ class OnlineFieldLearner:
             t1,
             require_fresh_response=require_fresh_response,
             controlled_only=controlled_only,
+            ttt_head=ttt_head,
         )
         return (
             st["loss"],
@@ -943,10 +1059,11 @@ class OnlineFieldLearner:
         t1: int,
         *,
         require_fresh_response: bool = False,
+        ttt_head: Optional[nn.Module] = None,
     ) -> tuple[torch.Tensor, int]:
         """Compute World-TTT loss strictly inside `[t0, t1)` (both origin & target endpoints inside segment)."""
         loss, valid_pairs, _, _, _ = self._compute_ttt_loss_stats(
-            ep, h_cv, z_pair, a_exec, t0, t1, require_fresh_response=require_fresh_response
+            ep, h_cv, z_pair, a_exec, t0, t1, require_fresh_response=require_fresh_response, ttt_head=ttt_head
         )
         return loss, valid_pairs
 
@@ -958,8 +1075,10 @@ class OnlineFieldLearner:
         a_exec: torch.Tensor,
         t0: int,
         t1: int,
+        *,
+        ttt_head: Optional[nn.Module] = None,
     ) -> torch.Tensor:
-        loss, _ = self._compute_ttt_loss_with_count(ep, h_cv, z_pair, a_exec, t0, t1)
+        loss, _ = self._compute_ttt_loss_with_count(ep, h_cv, z_pair, a_exec, t0, t1, ttt_head=ttt_head)
         return loss
 
     def _compute_imagined_cost(
@@ -970,7 +1089,10 @@ class OnlineFieldLearner:
         a_pol: torch.Tensor,
         t0: int,
         t1: int,
+        *,
+        ttt_head: Optional[nn.Module] = None,
     ) -> torch.Tensor:
+        head = self.ttt_head if ttt_head is None else ttt_head
         dev = h_cv.device
         cm = ep.cm[:, t0:t1].to(dev)
         mm = ep.mm[:, t0:t1].to(dev)
@@ -981,7 +1103,7 @@ class OnlineFieldLearner:
         w_trk = cm * ep.is_trk[:, t0:t1].to(dev) * ep.known[:, t0:t1].to(dev) * ep.prio[:, t0:t1].to(dev)
         w_zon = cm * ep.is_zon[:, t0:t1].to(dev) * ep.known[:, t0:t1].to(dev) * ep.prio[:, t0:t1].to(dev)
 
-        dy_hat = self.ttt_head(h_cv, z_pair, a_pol, cm, mm)  # (B, L, ncv, 3)
+        dy_hat = head(h_cv, z_pair, a_pol, cm, mm)  # (B, L, ncv, 3)
         h_weights = (0.20, 0.35, 0.45)
         tot_cost = torch.zeros((), device=dev)
         cv_den = (w_trk + w_zon).sum().clamp_min(1.0)
@@ -1049,13 +1171,12 @@ class OnlineFieldLearner:
         allow_partial_batch_coverage: bool = False,
         require_provenance_for_multi_episode: bool = False,
     ) -> FieldAdaptReport:
-        """Run safe zero-Oracle World-TTT + Imagination/AWR adaptation with strict physical train/val isolation (#162/#189/#190)."""
+        """Run transactional zero-Oracle World-TTT + Imagination/AWR adaptation on an isolated candidate copy (#162/#189/#190/#192/#193)."""
         if not episodes:
             raise ValueError("adapt_from_episodes requires at least 1 FieldEpisode")
+        for idx_v, ep_v in enumerate(episodes):
+            self._validate_episode_shapes(ep_v, ep_idx=idx_v)
         dev = self.device
-        cand_backup = extract_field_lora_state(self.net)
-        ttt_backup = {k: v.detach().cpu().clone() for k, v in self.ttt_head.state_dict().items()}
-
         min_val_len = max(self.ttt_head.HORIZONS) + 1
         total_steps = sum(int(ep.cv_obs.shape[1]) for ep in episodes)
         all_have_prov = all(self._has_valid_provenance(ep) for ep in episodes)
@@ -1158,14 +1279,23 @@ class OnlineFieldLearner:
         # Preserve original input order for reporting
         val_entries.sort(key=lambda item: item[0])
 
-        # Compute base foundation anchor outputs (lora_b=0) strictly on the training prefixes!
-        reset_field_lora(self.net)
-        self.net.eval()
+        # Issue #192: run Stage A, Stage B, and Stage C evaluation strictly on isolated candidate clones
+        # (`cand_net`, `cand_ttt`) so `self.net` / `self.ttt_head` (and any `export_deploy_controller` or
+        # `merge=False` reader) NEVER observe unverified weights during optimization or after any
+        # Exception / BaseException cancellation.
+        cand_net = copy.deepcopy(self.net).to(dev)
+        cand_ttt = copy.deepcopy(self.ttt_head).to(dev)
+        for p in cand_ttt.parameters():
+            p.requires_grad_(True)
+
+        # Compute base foundation anchor outputs (lora_b=0) strictly on `cand_net` & `train_eps`!
+        reset_field_lora(cand_net)
+        cand_net.eval()
         base_anchors_tr: list[torch.Tensor] = []
         with torch.no_grad():
             for ep_tr in train_eps:
                 with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=self.amp):
-                    out_b = self.net.forward_seq(
+                    out_b = cand_net.forward_seq(
                         ep_tr.cv_obs.to(dev),
                         ep_tr.mv_obs.to(dev),
                         ep_tr.pair.to(dev),
@@ -1175,25 +1305,27 @@ class OnlineFieldLearner:
                     mu_b = out_b[0]
                 base_anchors_tr.append((torch.tanh(mu_b.float()) * ep_tr.mm.to(dev)).detach())
 
-        # Restore starting candidate LoRA & TTT weights
-        load_field_lora_state(self.net, cand_backup)
-        self.ttt_head.load_state_dict({k: v.to(dev) for k, v in ttt_backup.items()})
-        lora_params = field_lora_parameters(self.net)
-        planner_lora_params = field_lora_parameters(self.net, prefix="planner.") or lora_params
+        # Restore starting approved LoRA & TTT weights into the isolated candidate copy
+        load_field_lora_state(cand_net, self._safe_lora)
+        cand_ttt.load_state_dict({k: v.to(dev) for k, v in self._safe_ttt_head.items()})
+        lora_params = field_lora_parameters(cand_net)
+        for p in lora_params:
+            p.requires_grad_(True)
+        planner_lora_params = field_lora_parameters(cand_net, prefix="planner.") or lora_params
 
         def _eval_train_snapshot(
             fixed_world: Optional[list[tuple[torch.Tensor, torch.Tensor]]] = None,
         ) -> tuple[float, float, float, list[tuple[torch.Tensor, torch.Tensor]]]:
-            """Evaluate training-prefix TTT, imagined cost, and action shift using ONLY `train_eps`."""
-            self.net.eval()
-            self.ttt_head.eval()
+            """Evaluate training-prefix TTT, imagined cost, and action shift using ONLY `cand_net` & `train_eps`."""
+            cand_net.eval()
+            cand_ttt.eval()
             tr_ttt, im_c, da_l = [], [], []
             world_feats: list[tuple[torch.Tensor, torch.Tensor]] = []
             with torch.no_grad():
                 for idx_s, (ep_tr, a_base) in enumerate(zip(train_eps, base_anchors_tr)):
                     L_tr = int(ep_tr.cv_obs.shape[1])
                     with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=self.amp):
-                        out_e = self.net.forward_seq(
+                        out_e = cand_net.forward_seq(
                             ep_tr.cv_obs.to(dev),
                             ep_tr.mv_obs.to(dev),
                             ep_tr.pair.to(dev),
@@ -1206,10 +1338,14 @@ class OnlineFieldLearner:
                     hcv_f, zp_f = h_cv.float(), zp.float()
                     world_feats.append((hcv_f.detach(), zp_f.detach()))
                     da_l.append(float(((a_pol - a_base).abs() * mm_tr).sum().div(mm_tr.sum().clamp_min(1.0)).item()))
-                    l_t, _ = self._compute_ttt_loss_with_count(ep_tr, hcv_f, zp_f, ep_tr.a_can.to(dev), 0, L_tr)
+                    l_t, _ = self._compute_ttt_loss_with_count(
+                        ep_tr, hcv_f, zp_f, ep_tr.a_can.to(dev), 0, L_tr, ttt_head=cand_ttt
+                    )
                     tr_ttt.append(float(l_t.item()))
                     h_im, z_im = fixed_world[idx_s] if fixed_world is not None else (hcv_f, zp_f)
-                    im_c.append(float(self._compute_imagined_cost(ep_tr, h_im, z_im, a_pol, 0, L_tr).item()))
+                    im_c.append(
+                        float(self._compute_imagined_cost(ep_tr, h_im, z_im, a_pol, 0, L_tr, ttt_head=cand_ttt).item())
+                    )
             return (
                 float(np.mean(tr_ttt)) if tr_ttt else float("nan"),
                 float(np.mean(im_c)) if im_c else float("nan"),
@@ -1218,9 +1354,9 @@ class OnlineFieldLearner:
             )
 
         def _eval_holdout_val() -> dict[str, Any]:
-            """Read-only causal holdout evaluation across ALL registered participating episodes (#183/#185/#186/#189/#190)."""
-            self.net.eval()
-            self.ttt_head.eval()
+            """Read-only causal holdout evaluation on `cand_net` across ALL registered episodes (#183/#185/#186/#189/#190/#193)."""
+            cand_net.eval()
+            cand_ttt.eval()
             va_ttt: list[float] = []
             total_pairs = 0
             total_unique = 0
@@ -1228,6 +1364,7 @@ class OnlineFieldLearner:
             total_act = 0
             total_cov_u = 0
             total_act_u = 0
+            total_anc_trained = 0
             any_missing_age = False
             per_unit_all: list[dict[str, Any]] = []
             call_sample_keys: set[tuple[str, str, int, int]] = set()
@@ -1252,6 +1389,7 @@ class OnlineFieldLearner:
                                     "covered_channels": 0,
                                     "active_channels": act_c,
                                     "missing_sample_age": ep_full.cv_age_steps is None,
+                                    "ancestor_trained_samples": 0,
                                     "reason": "insufficient_holdout",
                                     "verified": False,
                                 }
@@ -1260,7 +1398,7 @@ class OnlineFieldLearner:
 
                     with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=self.amp):
                         # Causal read-only prefix warms recurrent memory; targets strictly inside tail `[L_tr, T)`
-                        out_v = self.net.forward_seq(
+                        out_v = cand_net.forward_seq(
                             ep_full.cv_obs.to(dev),
                             ep_full.mv_obs.to(dev),
                             ep_full.pair.to(dev),
@@ -1278,9 +1416,12 @@ class OnlineFieldLearner:
                         L_val,
                         require_fresh_response=True,
                         controlled_only=True,
+                        ttt_head=cand_ttt,
+                        exclude_trained_keys=self._safe_trained_keys,
                     )
                     if st["missing_sample_age"]:
                         any_missing_age = True
+                    total_anc_trained += int(st["ancestor_trained_samples"])
                     for b_i, urow in enumerate(st["per_unit"]):
                         act_c = max(int(urow["active_channels"]), int(full_act_ch_mask[b_i].sum().item()))
                         total_act += act_c
@@ -1294,6 +1435,8 @@ class OnlineFieldLearner:
                                 u_out["reason"] = "missing_sample_age"
                             elif act_c <= 0:
                                 u_out["reason"] = "no_controlled_channels"
+                            elif int(urow.get("ancestor_trained_samples", 0)) > 0:
+                                u_out["reason"] = "holdout_seen_in_prior_training"
                             else:
                                 u_out["reason"] = "no_fresh_holdout_response"
                         per_unit_all.append(u_out)
@@ -1321,6 +1464,7 @@ class OnlineFieldLearner:
                 "cov_units": total_cov_u,
                 "act_units": total_act_u,
                 "missing_age": any_missing_age,
+                "ancestor_trained": total_anc_trained,
                 "per_unit": per_unit_all,
                 "sample_keys": call_sample_keys,
             }
@@ -1329,23 +1473,23 @@ class OnlineFieldLearner:
         vh_before = _eval_holdout_val()
         val_before = vh_before["loss"]
 
-        # Stage A: Self-supervised World-TTT strictly on physically sliced `train_eps`!
+        # Stage A: Self-supervised World-TTT strictly on isolated `(cand_net, cand_ttt)` & `train_eps`!
         if ttt_steps > 0:
             opt_ttt = torch.optim.AdamW(
                 [
-                    {"params": list(self.ttt_head.parameters()), "lr": self.lr_ttt * 2.0, "weight_decay": 1e-4},
+                    {"params": list(cand_ttt.parameters()), "lr": self.lr_ttt * 2.0, "weight_decay": 1e-4},
                     {"params": lora_params, "lr": self.lr_ttt * 0.5, "weight_decay": 1e-4},
                 ]
             )
-            self.net.train()
-            self.ttt_head.train()
+            cand_net.train()
+            cand_ttt.train()
             for _ in range(int(ttt_steps)):
                 opt_ttt.zero_grad(set_to_none=True)
                 loss_acc = torch.zeros((), device=dev)
                 for ep_tr, a_base in zip(train_eps, base_anchors_tr):
                     L_tr = int(ep_tr.cv_obs.shape[1])
                     with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=self.amp):
-                        out_t = self.net.forward_seq(
+                        out_t = cand_net.forward_seq(
                             ep_tr.cv_obs.to(dev),
                             ep_tr.mv_obs.to(dev),
                             ep_tr.pair.to(dev),
@@ -1356,19 +1500,21 @@ class OnlineFieldLearner:
                         mu, h_cv, zp = out_t[0], out_t[2], out_t[4]
                     mm_tr = ep_tr.mm.to(dev)
                     a_pol = torch.tanh(mu.float()) * mm_tr
-                    l_ttt = self._compute_ttt_loss(ep_tr, h_cv.float(), zp.float(), ep_tr.a_can.to(dev), 0, L_tr)
+                    l_ttt = self._compute_ttt_loss(
+                        ep_tr, h_cv.float(), zp.float(), ep_tr.a_can.to(dev), 0, L_tr, ttt_head=cand_ttt
+                    )
                     l_kl = ((a_pol - a_base).square() * mm_tr).sum() / mm_tr.sum().clamp_min(1.0)
                     loss_acc = loss_acc + (l_ttt + 0.25 * self.kl_coef * l_kl) / float(len(train_eps))
                 loss_acc.backward()
-                nn.utils.clip_grad_norm_(list(self.ttt_head.parameters()) + lora_params, 1.0)
+                nn.utils.clip_grad_norm_(list(cand_ttt.parameters()) + lora_params, 1.0)
                 opt_ttt.step()
 
         # Re-baseline imagined cost & freeze Stage-A calibrated world features strictly on `train_eps`!
         _, imag_cal_before, _, cal_world_feats = _eval_train_snapshot()
 
-        # Stage B: Safe Trust-Region Policy Adaptation strictly on physically sliced `train_eps`!
+        # Stage B: Safe Trust-Region Policy Adaptation strictly on isolated `cand_net` & `train_eps`!
         if policy_steps > 0:
-            for p in self.ttt_head.parameters():
+            for p in cand_ttt.parameters():
                 p.requires_grad_(False)
             planner_id_set = {id(p) for p in planner_lora_params}
             for p in lora_params:
@@ -1376,15 +1522,15 @@ class OnlineFieldLearner:
                     p.requires_grad_(False)
 
             opt_pol = torch.optim.AdamW(planner_lora_params, lr=self.lr_policy, weight_decay=1e-4)
-            self.net.train()
-            self.ttt_head.eval()
+            cand_net.train()
+            cand_ttt.eval()
             for _ in range(int(policy_steps)):
                 opt_pol.zero_grad(set_to_none=True)
                 loss_acc = torch.zeros((), device=dev)
                 for idx_s, (ep_tr, a_base) in enumerate(zip(train_eps, base_anchors_tr)):
                     L_tr = int(ep_tr.cv_obs.shape[1])
                     with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=self.amp):
-                        out_p = self.net.forward_seq(
+                        out_p = cand_net.forward_seq(
                             ep_tr.cv_obs.to(dev),
                             ep_tr.mv_obs.to(dev),
                             ep_tr.pair.to(dev),
@@ -1396,7 +1542,7 @@ class OnlineFieldLearner:
                     mm_tr = ep_tr.mm.to(dev)
                     a_pol = torch.tanh(mu.float()) * mm_tr
                     h_cal, z_cal = cal_world_feats[idx_s]
-                    l_imag = self._compute_imagined_cost(ep_tr, h_cal, z_cal, a_pol, 0, L_tr)
+                    l_imag = self._compute_imagined_cost(ep_tr, h_cal, z_cal, a_pol, 0, L_tr, ttt_head=cand_ttt)
                     l_awr = self._compute_public_awr(ep_tr, a_pol, 0, L_tr)
                     l_kl = ((a_pol - a_base).square() * mm_tr).sum() / mm_tr.sum().clamp_min(1.0)
                     loss_acc = loss_acc + (self.imag_coef * l_imag + self.awr_coef * l_awr + self.kl_coef * l_kl) / float(len(train_eps))
@@ -1404,23 +1550,26 @@ class OnlineFieldLearner:
                 nn.utils.clip_grad_norm_(planner_lora_params, 1.0)
                 opt_pol.step()
 
-            for p in self.ttt_head.parameters():
+            for p in cand_ttt.parameters():
                 p.requires_grad_(True)
             for p in lora_params:
                 p.requires_grad_(True)
 
         # Snapshot fitted candidate LoRA BEFORE Stage-C holdout gate so tests/audits can inspect candidate weights
-        self.last_candidate_lora = extract_field_lora_state(self.net)
+        cand_lora_state = extract_field_lora_state(cand_net)
+        cand_ttt_state = {k: v.detach().cpu().clone() for k, v in cand_ttt.state_dict().items()}
         ttt_after, imag_after, mean_da, _ = _eval_train_snapshot(fixed_world=cal_world_feats)
         vh_after = _eval_holdout_val()
         val_after = vh_after["loss"]
+        self.last_candidate_lora = cand_lora_state
 
-        # Stage C: Independent Holdout Shadow-Mode Safety Gate & Atomic Rollback
+        # Stage C: Independent Holdout Shadow-Mode Safety Gate & Atomic Commit
         val_sample_keys_now: set[tuple[str, str, int, int]] = set(vh_after["sample_keys"])
         val_reused_samples = len(val_sample_keys_now & self._seen_val_sample_keys)
         self._seen_val_sample_keys.update(val_sample_keys_now)
 
         missing_age = bool(vh_before["missing_age"] or vh_after["missing_age"])
+        anc_trained_cnt = max(int(vh_before["ancestor_trained"]), int(vh_after["ancestor_trained"]))
         act_ch = max(int(vh_before["act_ch"]), int(vh_after["act_ch"]))
         act_units = max(int(vh_before["act_units"]), int(vh_after["act_units"]))
         cov_units = int(vh_after["cov_units"])
@@ -1447,10 +1596,45 @@ class OnlineFieldLearner:
         delta_ok = mean_da <= self.max_delta_a
         val_ok = holdout_verified and (val_after <= max(val_before * 1.15 + 0.05, 0.25))
         if holdout_verified and finite_ok and delta_ok and val_ok:
+            # Record ancestor training provenance keys for this newly approved adapter (#193)
+            trained_keys_now: set[tuple[str, str, int]] = set()
+            for ep_tr in train_eps:
+                if ep_tr.source_id is not None and ep_tr.time_index is not None:
+                    s_id = str(ep_tr.source_id)
+                    B_tr = int(ep_tr.cv_obs.shape[0])
+                    ti_tr = ep_tr.time_index.detach().cpu().tolist()
+                    age_tr_cpu = ep_tr.cv_age_steps.detach().cpu() if ep_tr.cv_age_steps is not None else None
+                    cm_tr_cpu = ep_tr.cm.detach().cpu()
+                    kn_tr_cpu = ep_tr.known.detach().cpu()
+                    for b_i in range(B_tr):
+                        u_id = (
+                            ep_tr.unit_ids[b_i]
+                            if (ep_tr.unit_ids is not None and b_i < len(ep_tr.unit_ids))
+                            else f"u{b_i}"
+                        )
+                        for t_pos, abs_t in enumerate(ti_tr):
+                            abs_ti = int(abs_t)
+                            trained_keys_now.add((s_id, str(u_id), abs_ti))
+                            if age_tr_cpu is not None:
+                                ncv_tr = int(age_tr_cpu.shape[2])
+                                for c_i in range(ncv_tr):
+                                    if float(cm_tr_cpu[b_i, t_pos, c_i].item()) > 0.5 and float(kn_tr_cpu[b_i, t_pos, c_i].item()) > 0.5:
+                                        a_val = float(age_tr_cpu[b_i, t_pos, c_i].item())
+                                        if math.isfinite(a_val) and a_val >= 0.0:
+                                            trained_keys_now.add((s_id, str(u_id), abs_ti - int(round(a_val))))
+
+            # Atomic commit into live approved state
             self._prev_safe_lora = copy.deepcopy(self._safe_lora)
-            self._safe_lora = extract_field_lora_state(self.net)
+            self._safe_lora = copy.deepcopy(cand_lora_state)
             self._prev_safe_ttt_head = copy.deepcopy(self._safe_ttt_head)
-            self._safe_ttt_head = {k: v.detach().cpu().clone() for k, v in self.ttt_head.state_dict().items()}
+            self._safe_ttt_head = copy.deepcopy(cand_ttt_state)
+            self._prev_safe_trained_keys = copy.deepcopy(self._safe_trained_keys)
+            self._safe_trained_keys = self._safe_trained_keys | trained_keys_now
+            load_field_lora_state(self.net, self._safe_lora)
+            self.ttt_head.load_state_dict({k: v.to(dev) for k, v in self._safe_ttt_head.items()})
+            self.net.eval()
+            self.ttt_head.eval()
+
             pass_reason = (
                 "passed_shadow_gate"
                 if cross_ep_indep_verified
@@ -1479,10 +1663,12 @@ class OnlineFieldLearner:
                 val_unit_coverage=list(vh_after["per_unit"]),
                 cross_episode_independence_verified=cross_ep_indep_verified,
                 val_reused_samples=val_reused_samples,
+                val_ancestor_trained_samples=anc_trained_cnt,
             )
         else:
-            load_field_lora_state(self.net, self._safe_lora)
-            self.ttt_head.load_state_dict({k: v.to(dev) for k, v in self._safe_ttt_head.items()})
+            # Live `self.net` and `self.ttt_head` were never mutated; keep them in clean eval approved state!
+            self.net.eval()
+            self.ttt_head.eval()
             reasons = []
             if not holdout_verified:
                 if total_val_steps <= 0:
@@ -1494,7 +1680,10 @@ class OnlineFieldLearner:
                 elif act_ch <= 0 or act_units <= 0:
                     reasons.append("no_controlled_channels")
                 elif int(vh_after["pairs"]) <= 0 or int(vh_after["unique"]) <= 0 or int(vh_after["cov_ch"]) <= 0:
-                    reasons.append("no_fresh_holdout_response")
+                    if anc_trained_cnt > 0:
+                        reasons.append("holdout_seen_in_prior_training")
+                    else:
+                        reasons.append("no_fresh_holdout_response")
                 elif not units_ok:
                     reasons.append(f"partial_unit_holdout_coverage({cov_units}/{act_units})")
                 else:
@@ -1529,6 +1718,7 @@ class OnlineFieldLearner:
                 val_unit_coverage=list(vh_after["per_unit"]),
                 cross_episode_independence_verified=cross_ep_indep_verified,
                 val_reused_samples=val_reused_samples,
+                val_ancestor_trained_samples=anc_trained_cnt,
             )
         self.history.append(report)
         return report
@@ -1538,6 +1728,9 @@ class OnlineFieldLearner:
         load_field_lora_state(self.net, self._safe_lora)
         self._safe_ttt_head = copy.deepcopy(self._prev_safe_ttt_head)
         self.ttt_head.load_state_dict({k: v.to(self.device) for k, v in self._safe_ttt_head.items()})
+        self._safe_trained_keys = copy.deepcopy(self._prev_safe_trained_keys)
+        self.net.eval()
+        self.ttt_head.eval()
 
     def verify_or_rollback(self, cost_before: float, cost_after: float, *, max_ratio: float = 1.05) -> bool:
         """Live safety verifier: atomically restores previous safe adapter on invalid evidence or cost regression.

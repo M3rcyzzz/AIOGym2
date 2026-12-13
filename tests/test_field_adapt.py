@@ -1226,3 +1226,221 @@ def test_field_adapt_rolling_windows_unified_source_timeline_zero_leakage_and_re
         assert rep_anon_strict.reason == "unverifiable:cross_episode_independence_unverified"
     finally:
         torch.set_num_threads(prev_threads)
+
+
+def test_field_adapt_transactional_isolation_on_shape_error_and_mid_step_cancellation():
+    """Issue #192: `adapt_from_episodes` must validate shapes upfront and work strictly on isolated
+    candidate clones so neither mid-optimization readers nor callers after Exception / BaseException
+    cancellation ever observe unverified weights or corrupted training/requires_grad state."""
+    import dataclasses
+    import hashlib
+
+    prev_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        dev = torch.device("cpu")
+        b_pool = hflash.build(64, seed=2030182, dims=(1, 1), family="async_lab_fouling", device="cpu")
+
+        def _rec(uid: int):
+            b = b_pool.select_units([uid])
+            rec = FieldTelemetryRecorder(units="normalized")
+            st = hflash.reset(b)
+            obs_list = []
+            for k in range(107):
+                obs = hflash.observe(b, st, k, units="normalized")
+                if k < 24:
+                    obs_list.append(obs)
+                a = torch.full((1, 1), 0.12 if (k % 26 < 13) else -0.12, dtype=torch.float32)
+                rec.record(obs, a)
+                st, _ = hflash.step(b, st, a.to(dtype=b.dtype), k, calm=True)
+            return rec.build_episode(), obs_list
+
+        ep_a, obs_a24 = _rec(11)
+        ep_b, _ = _rec(2)
+        a68 = ep_a.slice_time(39, 107)
+        b68 = ep_b.slice_time(39, 107)
+
+        def _sd_digest(sd: dict[str, torch.Tensor]) -> str:
+            h = hashlib.sha256()
+            for k in sorted(sd.keys()):
+                h.update(k.encode("utf-8"))
+                h.update(sd[k].detach().cpu().contiguous().view(torch.uint8).numpy().tobytes())
+            return h.hexdigest()
+
+        def _replay24(ctl_in) -> torch.Tensor:
+            ctl_in.reset(PublicSpec(ncv=1, nmv=1, dt=1.0, units="normalized"))
+            return torch.stack([ctl_in.act(o).detach().cpu() for o in obs_a24], dim=0)
+
+        def _fresh_promoted_learner():
+            torch.manual_seed(929)
+            net = AIOM2Net(d=32, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2, window=64, lags=(1, 2, 4, 8, 12), max_lag=12).to(dev)
+            lrn = OnlineFieldLearner(net, rank=4, device=dev, amp=False)
+            torch.manual_seed(855)
+            rep1 = lrn.adapt_from_episodes([a68], ttt_steps=2, policy_steps=1, require_provenance_for_multi_episode=True)
+            assert rep1.promoted is True
+            return lrn
+
+        # Case A: malformed truncated `step_cost` raises ValueError upfront with ZERO mutation to approved state
+        lrn_a = _fresh_promoted_learner()
+        locked_a = lrn_a.export_deploy_controller(merge=True, amp=False)
+        live_a = lrn_a.export_deploy_controller(merge=False, amp=False)
+        acts_ref = _replay24(locked_a)
+        live_acts_ref = _replay24(live_a)
+        lora_ref = _sd_digest(extract_field_lora_state(lrn_a.net))
+        ttt_ref = _sd_digest(lrn_a.ttt_head.state_dict())
+        req_lora_ref = sum(1 for p in field_lora_parameters(lrn_a.net) if p.requires_grad)
+        req_ttt_ref = sum(1 for p in lrn_a.ttt_head.parameters() if p.requires_grad)
+        assert lrn_a.net.training is False
+
+        bad_b68 = dataclasses.replace(b68, step_cost=b68.step_cost[:, :50].clone())
+        try:
+            lrn_a.adapt_from_episodes([bad_b68], ttt_steps=2, policy_steps=1)
+            raise AssertionError("Expected ValueError on truncated step_cost")
+        except ValueError as exc:
+            assert "step_cost" in str(exc)
+
+        assert lrn_a.net.training is False
+        assert len(lrn_a.history) == 1
+        assert _sd_digest(extract_field_lora_state(lrn_a.net)) == lora_ref
+        assert _sd_digest(lrn_a.ttt_head.state_dict()) == ttt_ref
+        assert sum(1 for p in field_lora_parameters(lrn_a.net) if p.requires_grad) == req_lora_ref
+        assert sum(1 for p in lrn_a.ttt_head.parameters() if p.requires_grad) == req_ttt_ref
+        assert float((_replay24(lrn_a.export_deploy_controller(merge=True, amp=False)) - acts_ref).abs().max().item()) == 0.0
+        assert float((_replay24(live_a) - live_acts_ref).abs().max().item()) == 0.0
+
+        # Case B: all fields valid + mid-Stage-B BaseException cancellation via global optimizer step post hook
+        class _Cancelled(BaseException):
+            pass
+
+        lrn_c = _fresh_promoted_learner()
+        live_c = lrn_c.export_deploy_controller(merge=False, amp=False)
+        step_calls = [0]
+        mid_export_diff = [None]
+        mid_live_diff = [None]
+
+        def _hook(_opt, _args, _kwargs):
+            step_calls[0] += 1
+            if step_calls[0] == 3:
+                # Mid-optimization export & live reader MUST still see ONLY Call 1's approved weights!
+                mid_export_diff[0] = float(
+                    (_replay24(lrn_c.export_deploy_controller(merge=True, amp=False)) - acts_ref).abs().max().item()
+                )
+                mid_live_diff[0] = float((_replay24(live_c) - live_acts_ref).abs().max().item())
+                raise _Cancelled("simulated caller cancellation after 3rd AdamW step")
+
+        from torch.optim.optimizer import register_optimizer_step_post_hook
+
+        handle = register_optimizer_step_post_hook(_hook)
+        try:
+            try:
+                torch.manual_seed(855)
+                lrn_c.adapt_from_episodes([b68], ttt_steps=2, policy_steps=1, require_provenance_for_multi_episode=True)
+                raise AssertionError("Expected _Cancelled BaseException")
+            except _Cancelled:
+                pass
+        finally:
+            handle.remove()
+
+        assert step_calls[0] == 3
+        assert mid_export_diff[0] == 0.0 and mid_live_diff[0] == 0.0
+        assert lrn_c.net.training is False
+        assert len(lrn_c.history) == 1
+        assert _sd_digest(extract_field_lora_state(lrn_c.net)) == lora_ref
+        assert _sd_digest(lrn_c.ttt_head.state_dict()) == ttt_ref
+        assert sum(1 for p in field_lora_parameters(lrn_c.net) if p.requires_grad) == req_lora_ref
+        assert sum(1 for p in lrn_c.ttt_head.parameters() if p.requires_grad) == req_ttt_ref
+        assert float((_replay24(lrn_c.export_deploy_controller(merge=True, amp=False)) - acts_ref).abs().max().item()) == 0.0
+        assert float((_replay24(live_c) - live_acts_ref).abs().max().item()) == 0.0
+
+        # Subsequent normal adaptation on `lrn_c` matches a fresh never-cancelled learner bit-for-bit!
+        lrn_clean = _fresh_promoted_learner()
+        torch.manual_seed(855)
+        rep_after_cancel = lrn_c.adapt_from_episodes([b68], ttt_steps=2, policy_steps=1)
+        torch.manual_seed(855)
+        rep_clean = lrn_clean.adapt_from_episodes([b68], ttt_steps=2, policy_steps=1)
+        assert rep_after_cancel.promoted == rep_clean.promoted is False
+        assert rep_after_cancel.reason == rep_clean.reason
+        assert _sd_digest(lrn_c.last_candidate_lora) == _sd_digest(lrn_clean.last_candidate_lora)
+    finally:
+        torch.set_num_threads(prev_threads)
+
+
+def test_field_adapt_ancestor_training_provenance_blocks_retrospective_holdout_and_rolls_back():
+    """Issue #193: holdout timestamps already trained on by the current approved ancestor adapter must be
+    excluded from holdout verification (preventing retrospective backfill from passing as independent
+    evidence), while monotonic forward streams proceed and rollback/serialization preserve provenance."""
+    import hashlib
+
+    prev_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        dev = torch.device("cpu")
+        b = hflash.build(64, seed=2030182, dims=(1, 1), family="async_lab_fouling", device="cpu").select_units([11])
+        rec = FieldTelemetryRecorder(units="normalized")
+        st = hflash.reset(b)
+        for k in range(140):
+            obs = hflash.observe(b, st, k, units="normalized")
+            a = torch.full((1, 1), 0.12 if (k % 26 < 13) else -0.12, dtype=torch.float32)
+            rec.record(obs, a)
+            st, _ = hflash.step(b, st, a.to(dtype=b.dtype), k, calm=True)
+        z_full = rec.build_episode()
+        z107 = z_full.slice_time(0, 107)
+        z68 = z_full.slice_time(0, 68)
+
+        def _sd_digest(sd: dict[str, torch.Tensor]) -> str:
+            h = hashlib.sha256()
+            for k in sorted(sd.keys()):
+                h.update(k.encode("utf-8"))
+                h.update(sd[k].detach().cpu().contiguous().view(torch.uint8).numpy().tobytes())
+            return h.hexdigest()
+
+        def _make_learner():
+            torch.manual_seed(929)
+            net = AIOM2Net(d=32, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2, window=160, lags=(1, 2, 4, 8, 12), max_lag=12).to(dev)
+            return OnlineFieldLearner(net, rank=4, device=dev, amp=False)
+
+        # 1. Exact #193 repro: Call 1 trains on [0, 80) and validates on [80, 107) -> promotes!
+        lrn = _make_learner()
+        torch.manual_seed(855)
+        r1 = lrn.adapt_from_episodes([z107], ttt_steps=2, policy_steps=1, require_provenance_for_multi_episode=True)
+        assert r1.promoted is True and r1.val_reused_samples == 0 and r1.val_ancestor_trained_samples == 0
+        lora_after_r1 = _sd_digest(extract_field_lora_state(lrn.net))
+        ttt_after_r1 = _sd_digest(lrn.ttt_head.state_dict())
+
+        # 2. Call 2 submits earlier window [0, 68) whose ENTIRE holdout [51, 68) was already in Call 1's training [0, 80)!
+        torch.manual_seed(855)
+        r2 = lrn.adapt_from_episodes([z68], ttt_steps=2, policy_steps=1, require_provenance_for_multi_episode=True)
+        assert r2.promoted is False and r2.holdout_verified is False
+        assert r2.val_response_pairs == 0 and r2.val_unique_samples == 0
+        assert r2.val_ancestor_trained_samples == 16 and r2.val_reused_samples == 0
+        assert r2.reason == "unverifiable:holdout_seen_in_prior_training"
+        assert _sd_digest(extract_field_lora_state(lrn.net)) == lora_after_r1
+        assert _sd_digest(lrn.ttt_head.state_dict()) == ttt_after_r1
+
+        # 3. Serialization roundtrip preserves ancestor-training provenance on a reloaded learner!
+        prov_blob = lrn.extract_provenance_state()
+        lrn_reloaded = _make_learner()
+        load_field_lora_state(lrn_reloaded.net, extract_field_lora_state(lrn.net))
+        lrn_reloaded.load_provenance_state(prov_blob)
+        torch.manual_seed(855)
+        r2_rel = lrn_reloaded.adapt_from_episodes([z68], ttt_steps=2, policy_steps=1)
+        assert r2_rel.promoted is False and r2_rel.reason == "unverifiable:holdout_seen_in_prior_training"
+        assert r2_rel.val_ancestor_trained_samples == 16
+
+        # 4. Monotonic forward stream [0, 140) has genuinely unseen holdout [105, 140) -> verifies & promotes cleanly!
+        torch.manual_seed(855)
+        r3 = lrn.adapt_from_episodes([z_full], ttt_steps=2, policy_steps=1)
+        assert r3.holdout_verified is True and r3.promoted is True
+        assert r3.val_ancestor_trained_samples == 0 and r3.val_unique_samples > 0
+
+        # 5. Atomic rollback via verify_or_rollback also rolls back `_safe_trained_keys`!
+        lrn_rb = _make_learner()
+        torch.manual_seed(855)
+        assert lrn_rb.adapt_from_episodes([z107], ttt_steps=2, policy_steps=1).promoted is True
+        assert lrn_rb.verify_or_rollback(1.0, 2.0, max_ratio=1.05) is False
+        # Now the approved adapter is back at pre-Call-1 base weights, so z68's [51, 68) was NOT trained into it
+        torch.manual_seed(855)
+        r_post_rb = lrn_rb.adapt_from_episodes([z68], ttt_steps=2, policy_steps=1)
+        assert r_post_rb.val_ancestor_trained_samples == 0 and r_post_rb.holdout_verified is True
+    finally:
+        torch.set_num_threads(prev_threads)
