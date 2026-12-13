@@ -18,8 +18,9 @@ from __future__ import annotations
 
 import copy
 import math
+import threading
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Mapping, Optional, Sequence
 
 import numpy as np
@@ -672,6 +673,26 @@ class FieldAdaptReport:
     cross_episode_independence_verified: bool = True
     val_reused_samples: int = 0
     val_ancestor_trained_samples: int = 0
+    adapter_version: int = 0
+    commit_id: str = ""
+
+
+@dataclass(frozen=True)
+class _PublishedAdapterSnapshot:
+    """Immutable published adapter generation for single-reference atomic publish & rollback (#195)."""
+
+    version: int
+    commit_id: str
+    net: AIOM2Net
+    ttt_head: nn.Module
+    lora_state: dict[str, torch.Tensor]
+    ttt_state: dict[str, torch.Tensor]
+    last_candidate_lora: dict[str, torch.Tensor]
+    trained_keys: frozenset[tuple[str, str, int]]
+    seen_val_sample_keys: frozenset[tuple[str, str, int, int]]
+    history: tuple[FieldAdaptReport, ...]
+    parent: Optional["_PublishedAdapterSnapshot"] = None
+    report: Optional[FieldAdaptReport] = None
 
 
 class OnlineFieldLearner:
@@ -680,16 +701,19 @@ class OnlineFieldLearner:
     Workflow on a real plant:
       1. Record normal closed-loop operation via `FieldTelemetryRecorder` (100% public `Obs` + `a`).
       2. Call `adapt_from_episodes(episodes)`:
-         - Stage A (World-TTT): jointly fits `PublicWorldTTTHead` + `FieldLoRA` to predict true
-           site multi-horizon CV increments `[dy_{+1}, dy_{+4}, dy_{+16}]` from `(obs, a)`.
+         - Stage A (World-TTT): jointly fits `PublicWorldTTTHead` + `FieldLoRA` on an isolated
+           candidate clone to predict true site multi-horizon CV increments `[dy_{+1}, dy_{+4}, dy_{+16}]`.
          - Stage B (Safe Imagination + Public-AWR Policy Update): freezes `PublicWorldTTTHead`,
            optimizes `FieldLoRA` with `lambda_imag * L_imag_ctrl + lambda_awr * L_public_awr +
            lambda_kl * KL(pi_adapted || pi_base)` under a strict trust-region KL anchor.
          - Stage C (Shadow Safety Gate): verifies finite weights, bounded action shift
-           (`mean_delta_a <= max_delta_a`), and non-degrading held-out TTT dynamics before promoting;
-           otherwise atomically restores the last verified safe adapter snapshot.
-      3. Optionally call `verify_or_rollback(cost_before, cost_after)` after live shadow rollout;
-         if live site cost regresses, rolls back atomically to the last safe adapter!
+           (`mean_delta_a <= max_delta_a`), and non-degrading held-out TTT dynamics before atomically
+           publishing the candidate snapshot via a single reference swap (zero in-place layer copies
+           into any previously published network).
+      3. Optionally call `verify_or_rollback(cost_before, cost_after, expected_version=...)` after
+         live shadow rollout; if live site cost regresses or evidence is non-finite, atomically swaps
+         the published reference back to the prior safe snapshot (monotonic version bump) without
+         mutating any already-exported controller.
     """
 
     def __init__(
@@ -708,16 +732,18 @@ class OnlineFieldLearner:
         device: Optional[torch.device] = None,
         amp: bool = False,
     ) -> None:
-        self.net = net
+        self._commit_lock = threading.RLock()
         self.device = device if device is not None else next(net.parameters()).device
         self.amp = bool(amp) and self.device.type == "cuda"
-        self.attached_layers = attach_field_lora(self.net, rank=rank, alpha=alpha, scope=scope)
+        self.attached_layers = attach_field_lora(net, rank=rank, alpha=alpha, scope=scope)
         if hasattr(net, "world_pred") and isinstance(getattr(net, "world_pred"), nn.Module):
-            self.ttt_head: nn.Module = copy.deepcopy(getattr(net, "world_pred")).to(self.device)
-            for p in self.ttt_head.parameters():
+            ttt_init: nn.Module = copy.deepcopy(getattr(net, "world_pred")).to(self.device)
+            for p in ttt_init.parameters():
                 p.requires_grad_(True)
         else:
-            self.ttt_head = PublicWorldTTTHead(d=net.d, d_pair=net.d_pair).to(self.device)
+            ttt_init = PublicWorldTTTHead(d=net.d, d_pair=net.d_pair).to(self.device)
+        net.eval()
+        ttt_init.eval()
         self.lr_ttt = float(lr_ttt)
         self.lr_policy = float(lr_policy)
         self.kl_coef = float(kl_coef)
@@ -725,36 +751,160 @@ class OnlineFieldLearner:
         self.imag_coef = float(imag_coef)
         self.max_delta_a = float(max_delta_a)
 
-        self._safe_lora: dict[str, torch.Tensor] = extract_field_lora_state(self.net)
-        self._prev_safe_lora: dict[str, torch.Tensor] = copy.deepcopy(self._safe_lora)
-        self._safe_ttt_head: dict[str, torch.Tensor] = {
-            k: v.detach().cpu().clone() for k, v in self.ttt_head.state_dict().items()
-        }
-        self._prev_safe_ttt_head: dict[str, torch.Tensor] = copy.deepcopy(self._safe_ttt_head)
-        self.last_candidate_lora: dict[str, torch.Tensor] = copy.deepcopy(self._safe_lora)
+        init_lora = extract_field_lora_state(net)
+        init_ttt = {k: v.detach().cpu().clone() for k, v in ttt_init.state_dict().items()}
+        self._current: _PublishedAdapterSnapshot = _PublishedAdapterSnapshot(
+            version=0,
+            commit_id="init:v0",
+            net=net,
+            ttt_head=ttt_init,
+            lora_state=init_lora,
+            ttt_state=init_ttt,
+            last_candidate_lora=copy.deepcopy(init_lora),
+            trained_keys=frozenset(),
+            seen_val_sample_keys=frozenset(),
+            history=(),
+            parent=None,
+            report=None,
+        )
         self.last_verify_reason: Optional[str] = None
-        self._seen_val_sample_keys: set[tuple[str, str, int, int]] = set()
-        self._safe_trained_keys: set[tuple[str, str, int]] = set()
-        self._prev_safe_trained_keys: set[tuple[str, str, int]] = set()
-        self.net.eval()
-        self.ttt_head.eval()
-        self.history: list[FieldAdaptReport] = []
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> "OnlineFieldLearner":
+        cls = self.__class__
+        dup = cls.__new__(cls)
+        memo[id(self)] = dup
+        with self._commit_lock:
+            snap = self._current
+            last_verify = self.last_verify_reason
+        dup._commit_lock = threading.RLock()
+        dup.device = self.device
+        dup.amp = self.amp
+        dup.attached_layers = copy.deepcopy(self.attached_layers, memo)
+        dup.lr_ttt = self.lr_ttt
+        dup.lr_policy = self.lr_policy
+        dup.kl_coef = self.kl_coef
+        dup.awr_coef = self.awr_coef
+        dup.imag_coef = self.imag_coef
+        dup.max_delta_a = self.max_delta_a
+        dup.last_verify_reason = last_verify
+        dup._current = copy.deepcopy(snap, memo)
+        return dup
+
+    @property
+    def net(self) -> AIOM2Net:
+        """Currently published immutable approved network snapshot."""
+        return self._current.net
+
+    @property
+    def ttt_head(self) -> nn.Module:
+        """Currently published immutable approved World-TTT head snapshot."""
+        return self._current.ttt_head
+
+    @property
+    def current_version(self) -> int:
+        """Monotonic version number of the currently published adapter snapshot."""
+        return self._current.version
+
+    @property
+    def current_commit_id(self) -> str:
+        """Commit identifier of the currently published adapter snapshot."""
+        return self._current.commit_id
+
+    @property
+    def history(self) -> list[FieldAdaptReport]:
+        """Audit log of committed adaptation decisions (promotions & rejections)."""
+        return list(self._current.history)
+
+    @property
+    def last_candidate_lora(self) -> dict[str, torch.Tensor]:
+        """LoRA state from the most recent completed adaptation attempt."""
+        return self._current.last_candidate_lora
+
+    @property
+    def _safe_lora(self) -> dict[str, torch.Tensor]:
+        return self._current.lora_state
+
+    @property
+    def _prev_safe_lora(self) -> dict[str, torch.Tensor]:
+        cur = self._current
+        return cur.parent.lora_state if cur.parent is not None else cur.lora_state
+
+    @property
+    def _safe_ttt_head(self) -> dict[str, torch.Tensor]:
+        return self._current.ttt_state
+
+    @property
+    def _prev_safe_ttt_head(self) -> dict[str, torch.Tensor]:
+        cur = self._current
+        return cur.parent.ttt_state if cur.parent is not None else cur.ttt_state
+
+    @property
+    def _safe_trained_keys(self) -> set[tuple[str, str, int]]:
+        return set(self._current.trained_keys)
+
+    @property
+    def _prev_safe_trained_keys(self) -> set[tuple[str, str, int]]:
+        cur = self._current
+        return set(cur.parent.trained_keys) if cur.parent is not None else set(cur.trained_keys)
+
+    @property
+    def _seen_val_sample_keys(self) -> set[tuple[str, str, int, int]]:
+        return set(self._current.seen_val_sample_keys)
+
+    def lookup_commit(self, commit_id: str) -> Optional[FieldAdaptReport]:
+        """Look up whether `commit_id` reached atomic publication (useful after interrupted calls, #195)."""
+        cid = str(commit_id)
+        snap = self._current
+        for rep in reversed(snap.history):
+            if rep.commit_id == cid:
+                return rep
+        return None
+
+    def _publish_snapshot(
+        self,
+        expected_base: _PublishedAdapterSnapshot,
+        new_snap: _PublishedAdapterSnapshot,
+    ) -> None:
+        """Atomically swap the active published snapshot reference under `_commit_lock` (#195)."""
+        with self._commit_lock:
+            if self._current is not expected_base:
+                raise RuntimeError(
+                    f"Concurrent snapshot change during publish (expected version={expected_base.version}, "
+                    f"current version={self._current.version})"
+                )
+            self._current = new_snap
 
     def extract_provenance_state(self) -> dict[str, Any]:
         """Serialize approved training & holdout provenance sets alongside portable LoRA weights (#193)."""
+        with self._commit_lock:
+            snap = self._current
+        prev_tk = snap.parent.trained_keys if snap.parent is not None else snap.trained_keys
         return {
-            "safe_trained_keys": sorted(self._safe_trained_keys),
-            "prev_safe_trained_keys": sorted(self._prev_safe_trained_keys),
-            "seen_val_sample_keys": sorted(self._seen_val_sample_keys),
+            "safe_trained_keys": sorted(snap.trained_keys),
+            "prev_safe_trained_keys": sorted(prev_tk),
+            "seen_val_sample_keys": sorted(snap.seen_val_sample_keys),
         }
 
     def load_provenance_state(self, state: Mapping[str, Any]) -> None:
-        """Restore serialized training & holdout provenance sets."""
-        self._safe_trained_keys = {(str(a), str(b), int(c)) for a, b, c in state.get("safe_trained_keys", ())}
-        self._prev_safe_trained_keys = {(str(a), str(b), int(c)) for a, b, c in state.get("prev_safe_trained_keys", ())}
-        self._seen_val_sample_keys = {
-            (str(a), str(b), int(c), int(d)) for a, b, c, d in state.get("seen_val_sample_keys", ())
-        }
+        """Restore serialized training & holdout provenance sets atomically."""
+        safe_tk = frozenset((str(a), str(b), int(c)) for a, b, c in state.get("safe_trained_keys", ()))
+        prev_tk = frozenset((str(a), str(b), int(c)) for a, b, c in state.get("prev_safe_trained_keys", ()))
+        seen_val = frozenset((str(a), str(b), int(c), int(d)) for a, b, c, d in state.get("seen_val_sample_keys", ()))
+        with self._commit_lock:
+            cur = self._current
+            lora_now = extract_field_lora_state(cur.net)
+            ttt_now = {k: v.detach().cpu().clone() for k, v in cur.ttt_head.state_dict().items()}
+            new_parent = cur.parent
+            if prev_tk and new_parent is not None:
+                new_parent = replace(new_parent, trained_keys=prev_tk)
+            self._current = replace(
+                cur,
+                lora_state=lora_now,
+                ttt_state=ttt_now,
+                trained_keys=safe_tk,
+                seen_val_sample_keys=seen_val,
+                parent=new_parent,
+            )
 
     @staticmethod
     def _validate_episode_shapes(ep: FieldEpisode, ep_idx: int = 0) -> None:
@@ -1170,14 +1320,18 @@ class OnlineFieldLearner:
         val_frac: float = 0.25,
         allow_partial_batch_coverage: bool = False,
         require_provenance_for_multi_episode: bool = False,
+        commit_id: Optional[str] = None,
     ) -> FieldAdaptReport:
-        """Run transactional zero-Oracle World-TTT + Imagination/AWR adaptation on an isolated candidate copy (#162/#189/#190/#192/#193)."""
+        """Run transactional zero-Oracle World-TTT + Imagination/AWR adaptation on an isolated candidate copy (#162/#189/#190/#192/#193/#195)."""
         if not episodes:
             raise ValueError("adapt_from_episodes requires at least 1 FieldEpisode")
         for idx_v, ep_v in enumerate(episodes):
             self._validate_episode_shapes(ep_v, ep_idx=idx_v)
         dev = self.device
-        min_val_len = max(self.ttt_head.HORIZONS) + 1
+        with self._commit_lock:
+            base_snap = self._current
+        cid = str(commit_id) if (commit_id is not None and str(commit_id).strip()) else uuid.uuid4().hex[:16]
+        min_val_len = max(base_snap.ttt_head.HORIZONS) + 1
         total_steps = sum(int(ep.cv_obs.shape[1]) for ep in episodes)
         all_have_prov = all(self._has_valid_provenance(ep) for ep in episodes)
         cross_ep_indep_verified = (len(episodes) <= 1) or all_have_prov
@@ -1279,12 +1433,12 @@ class OnlineFieldLearner:
         # Preserve original input order for reporting
         val_entries.sort(key=lambda item: item[0])
 
-        # Issue #192: run Stage A, Stage B, and Stage C evaluation strictly on isolated candidate clones
-        # (`cand_net`, `cand_ttt`) so `self.net` / `self.ttt_head` (and any `export_deploy_controller` or
-        # `merge=False` reader) NEVER observe unverified weights during optimization or after any
-        # Exception / BaseException cancellation.
-        cand_net = copy.deepcopy(self.net).to(dev)
-        cand_ttt = copy.deepcopy(self.ttt_head).to(dev)
+        # Issue #192/#195: run Stage A, Stage B, and Stage C evaluation strictly on isolated candidate clones
+        # (`cand_net`, `cand_ttt`) cloned from immutable `base_snap`. `base_snap.net` and `base_snap.ttt_head`
+        # are NEVER mutated in place; on Stage C pass, `(cand_net, cand_ttt)` are published via ONE atomic
+        # snapshot reference swap.
+        cand_net = copy.deepcopy(base_snap.net).to(dev)
+        cand_ttt = copy.deepcopy(base_snap.ttt_head).to(dev)
         for p in cand_ttt.parameters():
             p.requires_grad_(True)
 
@@ -1306,8 +1460,8 @@ class OnlineFieldLearner:
                 base_anchors_tr.append((torch.tanh(mu_b.float()) * ep_tr.mm.to(dev)).detach())
 
         # Restore starting approved LoRA & TTT weights into the isolated candidate copy
-        load_field_lora_state(cand_net, self._safe_lora)
-        cand_ttt.load_state_dict({k: v.to(dev) for k, v in self._safe_ttt_head.items()})
+        load_field_lora_state(cand_net, base_snap.lora_state)
+        cand_ttt.load_state_dict({k: v.to(dev) for k, v in base_snap.ttt_state.items()})
         lora_params = field_lora_parameters(cand_net)
         for p in lora_params:
             p.requires_grad_(True)
@@ -1417,7 +1571,7 @@ class OnlineFieldLearner:
                         require_fresh_response=True,
                         controlled_only=True,
                         ttt_head=cand_ttt,
-                        exclude_trained_keys=self._safe_trained_keys,
+                        exclude_trained_keys=set(base_snap.trained_keys),
                     )
                     if st["missing_sample_age"]:
                         any_missing_age = True
@@ -1556,17 +1710,18 @@ class OnlineFieldLearner:
                 p.requires_grad_(True)
 
         # Snapshot fitted candidate LoRA BEFORE Stage-C holdout gate so tests/audits can inspect candidate weights
+        cand_net.eval()
+        cand_ttt.eval()
         cand_lora_state = extract_field_lora_state(cand_net)
         cand_ttt_state = {k: v.detach().cpu().clone() for k, v in cand_ttt.state_dict().items()}
         ttt_after, imag_after, mean_da, _ = _eval_train_snapshot(fixed_world=cal_world_feats)
         vh_after = _eval_holdout_val()
         val_after = vh_after["loss"]
-        self.last_candidate_lora = cand_lora_state
 
-        # Stage C: Independent Holdout Shadow-Mode Safety Gate & Atomic Commit
-        val_sample_keys_now: set[tuple[str, str, int, int]] = set(vh_after["sample_keys"])
-        val_reused_samples = len(val_sample_keys_now & self._seen_val_sample_keys)
-        self._seen_val_sample_keys.update(val_sample_keys_now)
+        # Stage C: Independent Holdout Shadow-Mode Safety Gate & Single-Reference Atomic Publish (#195)
+        val_sample_keys_now: frozenset[tuple[str, str, int, int]] = frozenset(vh_after["sample_keys"])
+        val_reused_samples = len(val_sample_keys_now & base_snap.seen_val_sample_keys)
+        next_seen_val_keys = base_snap.seen_val_sample_keys | val_sample_keys_now
 
         missing_age = bool(vh_before["missing_age"] or vh_after["missing_age"])
         anc_trained_cnt = max(int(vh_before["ancestor_trained"]), int(vh_after["ancestor_trained"]))
@@ -1623,18 +1778,9 @@ class OnlineFieldLearner:
                                         if math.isfinite(a_val) and a_val >= 0.0:
                                             trained_keys_now.add((s_id, str(u_id), abs_ti - int(round(a_val))))
 
-            # Atomic commit into live approved state
-            self._prev_safe_lora = copy.deepcopy(self._safe_lora)
-            self._safe_lora = copy.deepcopy(cand_lora_state)
-            self._prev_safe_ttt_head = copy.deepcopy(self._safe_ttt_head)
-            self._safe_ttt_head = copy.deepcopy(cand_ttt_state)
-            self._prev_safe_trained_keys = copy.deepcopy(self._safe_trained_keys)
-            self._safe_trained_keys = self._safe_trained_keys | trained_keys_now
-            load_field_lora_state(self.net, self._safe_lora)
-            self.ttt_head.load_state_dict({k: v.to(dev) for k, v in self._safe_ttt_head.items()})
-            self.net.eval()
-            self.ttt_head.eval()
-
+            cand_net.eval()
+            cand_ttt.eval()
+            next_version = base_snap.version + 1
             pass_reason = (
                 "passed_shadow_gate"
                 if cross_ep_indep_verified
@@ -1664,11 +1810,26 @@ class OnlineFieldLearner:
                 cross_episode_independence_verified=cross_ep_indep_verified,
                 val_reused_samples=val_reused_samples,
                 val_ancestor_trained_samples=anc_trained_cnt,
+                adapter_version=next_version,
+                commit_id=cid,
+            )
+            # Keep bounded O(1) snapshot history (current + immediate parent) for single-step atomic rollback
+            parent_trimmed = replace(base_snap, parent=None)
+            new_snap = _PublishedAdapterSnapshot(
+                version=next_version,
+                commit_id=cid,
+                net=cand_net,
+                ttt_head=cand_ttt,
+                lora_state=cand_lora_state,
+                ttt_state=cand_ttt_state,
+                last_candidate_lora=cand_lora_state,
+                trained_keys=base_snap.trained_keys | frozenset(trained_keys_now),
+                seen_val_sample_keys=next_seen_val_keys,
+                history=base_snap.history + (report,),
+                parent=parent_trimmed,
+                report=report,
             )
         else:
-            # Live `self.net` and `self.ttt_head` were never mutated; keep them in clean eval approved state!
-            self.net.eval()
-            self.ttt_head.eval()
             reasons = []
             if not holdout_verified:
                 if total_val_steps <= 0:
@@ -1719,31 +1880,68 @@ class OnlineFieldLearner:
                 cross_episode_independence_verified=cross_ep_indep_verified,
                 val_reused_samples=val_reused_samples,
                 val_ancestor_trained_samples=anc_trained_cnt,
+                adapter_version=base_snap.version,
+                commit_id=cid,
             )
-        self.history.append(report)
+            # Live weights, provenance, and adapter version remain untouched; atomically record audit decision
+            new_snap = replace(
+                base_snap,
+                last_candidate_lora=cand_lora_state,
+                seen_val_sample_keys=next_seen_val_keys,
+                history=base_snap.history + (report,),
+            )
+
+        # Single atomic reference swap: zero layer-by-layer writes into any published network (#195)!
+        self._publish_snapshot(base_snap, new_snap)
         return report
 
     def _rollback_to_prev_safe(self) -> None:
-        self._safe_lora = copy.deepcopy(self._prev_safe_lora)
-        load_field_lora_state(self.net, self._safe_lora)
-        self._safe_ttt_head = copy.deepcopy(self._prev_safe_ttt_head)
-        self.ttt_head.load_state_dict({k: v.to(self.device) for k, v in self._safe_ttt_head.items()})
-        self._safe_trained_keys = copy.deepcopy(self._prev_safe_trained_keys)
-        self.net.eval()
-        self.ttt_head.eval()
+        """Atomically swap published reference back to the prior safe snapshot (monotonic version bump, #195)."""
+        with self._commit_lock:
+            cur = self._current
+            if cur.parent is None:
+                return
+            prev = cur.parent
+            rb_snap = _PublishedAdapterSnapshot(
+                version=cur.version + 1,
+                commit_id=f"rollback:{cur.version}->{prev.version}",
+                net=prev.net,
+                ttt_head=prev.ttt_head,
+                lora_state=prev.lora_state,
+                ttt_state=prev.ttt_state,
+                last_candidate_lora=cur.last_candidate_lora,
+                trained_keys=prev.trained_keys,
+                seen_val_sample_keys=cur.seen_val_sample_keys,
+                history=cur.history,
+                parent=prev.parent,
+                report=prev.report,
+            )
+            self._current = rb_snap
 
-    def verify_or_rollback(self, cost_before: float, cost_after: float, *, max_ratio: float = 1.05) -> bool:
-        """Live safety verifier: atomically restores previous safe adapter on invalid evidence or cost regression.
+    def verify_or_rollback(
+        self,
+        cost_before: float,
+        cost_after: float,
+        *,
+        max_ratio: float = 1.05,
+        expected_version: Optional[int] = None,
+        expected_commit_id: Optional[str] = None,
+    ) -> bool:
+        """Live safety verifier: atomically switches published snapshot back to previous safe adapter on
+        invalid evidence or cost regression (#181/#195).
 
-        Checks finiteness of `cost_before`, `cost_after`, `max_ratio` (with `max_ratio > 0`), and the
-        derived threshold `max(cost_before * max_ratio, cost_before + 1e-4)`. Records the outcome in
-        `self.last_verify_reason` (`"verified_ok"`, `"invalid_evidence:..."`, or `"regressed:..."`).
+        Checks optional version/commit receipt (`expected_version`, `expected_commit_id`) first under
+        `_commit_lock` so stale receipts from superseded versions are rejected without rolling back a
+        newer active adapter. Then checks finiteness of `cost_before`, `cost_after`, `max_ratio` (with
+        `max_ratio > 0`), and `max(cost_before * max_ratio, cost_before + 1e-4)`. Records the outcome in
+        `self.last_verify_reason` (`"verified_ok"`, `"stale_version:..."`, `"stale_commit_id:..."`,
+        `"invalid_evidence:..."`, or `"regressed:..."`).
 
-        Object scope: rollback restores `self.net` (LoRA weights) and `self.ttt_head` inside this
-        `OnlineFieldLearner` instance (affecting subsequent `export_deploy_controller(...)` calls and
-        any live `merge=False` reference sharing `self.net`). Previously exported standalone
-        `merge=True` controllers are independent deep copies and are NOT mutated retroactively — the
-        serving layer must re-export and explicitly swap/verify its active serving controller.
+        Object scope: rollback atomically advances `self.current_version` and points `self.net` /
+        `self.ttt_head` to the immutable prior safe snapshot without mutating any previously published
+        network in place. Previously exported `merge=True` and `merge=False` controllers remain bound to
+        their exported immutable generation — the serving layer swaps controllers by re-exporting from
+        this learner.
         """
         invalid: list[str] = []
         try:
@@ -1769,26 +1967,42 @@ class OnlineFieldLearner:
         if (not invalid) and (not math.isfinite(thresh)):
             invalid.append("threshold_non_finite")
 
-        if invalid:
-            self.last_verify_reason = "invalid_evidence:" + ",".join(invalid)
-            self._rollback_to_prev_safe()
-            return False
-        if ca > thresh:
-            self.last_verify_reason = f"regressed:cost_after={ca:.6g}>threshold={thresh:.6g}"
-            self._rollback_to_prev_safe()
-            return False
-        self.last_verify_reason = "verified_ok"
-        return True
+        with self._commit_lock:
+            cur = self._current
+            if expected_version is not None:
+                if isinstance(expected_version, bool) or cur.version != int(expected_version):
+                    self.last_verify_reason = f"stale_version:expected={expected_version},current={cur.version}"
+                    return False
+            if expected_commit_id is not None and cur.commit_id != str(expected_commit_id):
+                self.last_verify_reason = f"stale_commit_id:expected={expected_commit_id},current={cur.commit_id}"
+                return False
+            if invalid:
+                self.last_verify_reason = "invalid_evidence:" + ",".join(invalid)
+                self._rollback_to_prev_safe()
+                return False
+            if ca > thresh:
+                self.last_verify_reason = f"regressed:cost_after={ca:.6g}>threshold={thresh:.6g}"
+                self._rollback_to_prev_safe()
+                return False
+            self.last_verify_reason = "verified_ok"
+            return True
 
     def export_deploy_controller(self, *, merge: bool = True, amp: bool = True) -> Any:
         """Export a 100% standalone zero-formula deploy controller (`AIOM2Controller` or `AIOM3Controller`).
 
-        Note: with default `merge=True`, this returns an independent deep-copied merged model whose
-        weights are decoupled from `self.net`; a later `verify_or_rollback()` updates this learner
-        but does NOT retroactively mutate previously exported `merge=True` copies.
+        Atomically borrows the currently published immutable snapshot reference under `_commit_lock`,
+        then executes any LoRA merge and controller construction outside the lock (#195). Published
+        snapshots are never mutated in place by subsequent promotions or rollbacks, so neither
+        `merge=True` nor `merge=False` exported controllers can ever observe a half-written hybrid model
+        or change retroactively; the serving layer swaps controllers by re-exporting from this learner.
         """
-        deploy_net = merge_field_lora(self.net, inplace=False) if merge else self.net
-        deploy_net.eval()
+        with self._commit_lock:
+            snap = self._current
+        if merge:
+            deploy_net = merge_field_lora(snap.net, inplace=False)
+            deploy_net.eval()
+        else:
+            deploy_net = snap.net
         if hasattr(deploy_net, "surprise_mod"):
             from aio.m3_net import AIOM3Controller
 

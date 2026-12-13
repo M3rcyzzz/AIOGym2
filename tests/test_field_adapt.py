@@ -206,11 +206,11 @@ def test_zero_oracle_online_field_adaptation_on_unseen_mech_heldout_and_rollback
     assert rep.mean_delta_a <= 0.45
 
     # Verify live rollback restores previous safe weights if post-adapt cost regresses
-    adapted_state = extract_field_lora_state(net)
+    adapted_state = extract_field_lora_state(learner.net)
     assert any(float(v.abs().max().item()) > 0.0 for k, v in adapted_state.items() if k.endswith(".lora_b"))
     ok_bad = learner.verify_or_rollback(cost_before=1.0, cost_after=1.50, max_ratio=1.05)
     assert not ok_bad
-    rolled_state = extract_field_lora_state(net)
+    rolled_state = extract_field_lora_state(learner.net)
     assert all(float(v.abs().max().item()) == 0.0 for k, v in rolled_state.items() if k.endswith(".lora_b"))
 
     # Export clean merged standalone deploy controller
@@ -1442,5 +1442,225 @@ def test_field_adapt_ancestor_training_provenance_blocks_retrospective_holdout_a
         torch.manual_seed(855)
         r_post_rb = lrn_rb.adapt_from_episodes([z68], ttt_steps=2, policy_steps=1)
         assert r_post_rb.val_ancestor_trained_samples == 0 and r_post_rb.holdout_verified is True
+    finally:
+        torch.set_num_threads(prev_threads)
+
+
+def test_field_adapt_atomic_snapshot_publish_no_hybrid_on_cancel_and_stale_rollback_rejection():
+    """Issue #195: Stage-C publication and rollback must happen via ONE atomic snapshot reference swap
+    (never mutating any published network layer-by-layer), so mid-commit exports and multi-point
+    KeyboardInterrupt cancellations NEVER observe a hybrid model, commit_id lookup unambiguously reports
+    whether publication happened, and stale rollback receipts are rejected without rolling back."""
+    import inspect
+    import sys
+
+    prev_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        dev = torch.device("cpu")
+        b = hflash.build(64, seed=2030182, dims=(1, 1), family="async_lab_fouling", device="cpu").select_units([11])
+        rec = FieldTelemetryRecorder(units="normalized")
+        st = hflash.reset(b)
+        obs_24: list[dict[str, torch.Tensor]] = []
+        for k in range(107):
+            obs = hflash.observe(b, st, k, units="normalized")
+            if k < 24:
+                obs_24.append({kk: vv.detach().clone() if torch.is_tensor(vv) else vv for kk, vv in obs.items()})
+            a = torch.full((1, 1), 0.12 if (k % 26 < 13) else -0.12, dtype=torch.float32)
+            rec.record(obs, a)
+            st, _ = hflash.step(b, st, a.to(dtype=b.dtype), k, calm=True)
+        ep68 = rec.build_episode().slice_time(39, 107)
+
+        def _replay24(ctl_in) -> torch.Tensor:
+            ctl_in.reset(PublicSpec(ncv=1, nmv=1, dt=1.0, units="normalized"))
+            return torch.stack([ctl_in.act(o).detach().cpu() for o in obs_24], dim=0)
+
+        def _make_learner():
+            torch.manual_seed(929)
+            net = AIOM2Net(d=32, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2, window=64, lags=(1, 2, 4, 8, 12), max_lag=12).to(dev)
+            return OnlineFieldLearner(net, rank=4, device=dev, amp=False)
+
+        # Reference Version 0 and normal-commit Version 1 replays
+        lrn_ref = _make_learner()
+        v0_net_ref = lrn_ref.net
+        v0_merged_acts = _replay24(lrn_ref.export_deploy_controller(merge=True, amp=False))
+        v0_unmerged_acts = _replay24(lrn_ref.export_deploy_controller(merge=False, amp=False))
+        assert lrn_ref.current_version == 0 and lrn_ref.current_commit_id == "init:v0"
+
+        # Verify normal commit NEVER calls load_field_lora_state on learner.net (zero in-place writes!)
+        load_code = inspect.unwrap(load_field_lora_state).__code__
+        pub_code = inspect.unwrap(OnlineFieldLearner._publish_snapshot).__code__
+        live_writes = [0]
+
+        def _audit_no_live_write(frame, event, arg):
+            if event == "call" and frame.f_code is load_code:
+                if frame.f_locals.get("net") is lrn_ref.net:
+                    live_writes[0] += 1
+            return _audit_no_live_write
+
+        cid_ok = "commit-normal-v1"
+        sys.settrace(_audit_no_live_write)
+        try:
+            torch.manual_seed(855)
+            rep_ok = lrn_ref.adapt_from_episodes([ep68], ttt_steps=2, policy_steps=1, commit_id=cid_ok)
+        finally:
+            sys.settrace(None)
+
+        assert live_writes[0] == 0
+        assert rep_ok.promoted is True and rep_ok.adapter_version == 1 and rep_ok.commit_id == cid_ok
+        assert lrn_ref.current_version == 1 and lrn_ref.current_commit_id == cid_ok
+        assert lrn_ref.lookup_commit(cid_ok) == rep_ok
+        assert len(lrn_ref.history) == 1
+        n_trained_v1 = len(lrn_ref._safe_trained_keys)
+        assert n_trained_v1 >= 51
+        assert lrn_ref.net is not v0_net_ref
+        v1_merged_acts = _replay24(lrn_ref.export_deploy_controller(merge=True, amp=False))
+        v1_unmerged_acts = _replay24(lrn_ref.export_deploy_controller(merge=False, amp=False))
+        assert float((v1_merged_acts - v0_merged_acts).abs().max().item()) > 1e-3
+        # Original v0_net_ref remains immutable v0!
+        assert float((_replay24(AIOM2Controller(v0_net_ref, device=dev, amp=False)) - v0_unmerged_acts).abs().max().item()) == 0.0
+
+        # Identify exact line numbers inside load_field_lora_state & _publish_snapshot for 5 cancel points
+        load_src, load_l0 = inspect.getsourcelines(inspect.unwrap(load_field_lora_state))
+        load_copy_line = next(load_l0 + i for i, ln in enumerate(load_src) if "mod.lora_b.copy_" in ln)
+        pub_src, pub_l0 = inspect.getsourcelines(inspect.unwrap(OnlineFieldLearner._publish_snapshot))
+        pub_swap_line = next(pub_l0 + i for i, ln in enumerate(pub_src) if "self._current = new_snap" in ln)
+
+        # Five multi-point KeyboardInterrupt cancellations:
+        #   layer_1, layer_36, layer_72 (candidate copy), before_swap, after_swap
+        cancel_cases = [
+            ("layer_1", "load", 1, 0),
+            ("layer_36", "load", 36, 0),
+            ("layer_72", "load", 72, 0),
+            ("before_swap", "before_swap", 1, 0),
+            ("after_swap", "after_swap", 1, 1),
+        ]
+        post_swap_cancelled_lrn = None
+        post_swap_cid = ""
+
+        for tag, mode, target_hit, expected_ver in cancel_cases:
+            lrn_c = _make_learner()
+            cid_c = f"commit-{tag}"
+            pre_v0_live = lrn_c.export_deploy_controller(merge=False, amp=False)
+            hits = [0]
+            mid_obs: list[tuple[torch.Tensor, torch.Tensor]] = []
+            triggered = [False]
+
+            def _tracer(frame, event, arg):
+                if triggered[0]:
+                    return None
+                if mode == "load" and frame.f_code is load_code and event == "line" and frame.f_lineno == load_copy_line:
+                    hits[0] += 1
+                    if hits[0] == target_hit:
+                        triggered[0] = True
+                        sys.settrace(None)
+                        mid_obs.append(
+                            (
+                                _replay24(lrn_c.export_deploy_controller(merge=True, amp=False)),
+                                _replay24(lrn_c.export_deploy_controller(merge=False, amp=False)),
+                            )
+                        )
+                        raise KeyboardInterrupt(f"cancel at {tag}")
+                elif mode == "before_swap" and frame.f_code is pub_code and event == "line" and frame.f_lineno == pub_swap_line:
+                    triggered[0] = True
+                    sys.settrace(None)
+                    mid_obs.append(
+                        (
+                            _replay24(lrn_c.export_deploy_controller(merge=True, amp=False)),
+                            _replay24(lrn_c.export_deploy_controller(merge=False, amp=False)),
+                        )
+                    )
+                    raise KeyboardInterrupt(f"cancel at {tag}")
+                elif mode == "after_swap" and frame.f_code is pub_code and event == "return":
+                    triggered[0] = True
+                    sys.settrace(None)
+                    mid_obs.append(
+                        (
+                            _replay24(lrn_c.export_deploy_controller(merge=True, amp=False)),
+                            _replay24(lrn_c.export_deploy_controller(merge=False, amp=False)),
+                        )
+                    )
+                    raise KeyboardInterrupt(f"cancel at {tag}")
+                return _tracer
+
+            sys.settrace(_tracer)
+            try:
+                try:
+                    torch.manual_seed(855)
+                    lrn_c.adapt_from_episodes([ep68], ttt_steps=2, policy_steps=1, commit_id=cid_c)
+                    raise AssertionError(f"Expected KeyboardInterrupt for {tag}")
+                except KeyboardInterrupt:
+                    pass
+            finally:
+                sys.settrace(None)
+
+            assert triggered[0] is True and len(mid_obs) == 1, f"Tracer did not fire for {tag}"
+            exp_m = v0_merged_acts if expected_ver == 0 else v1_merged_acts
+            exp_u = v0_unmerged_acts if expected_ver == 0 else v1_unmerged_acts
+            # Mid-trace export AND post-cancel export MUST match exact v0 or exact v1 (ZERO hybrid states!)
+            assert float((mid_obs[0][0] - exp_m).abs().max().item()) == 0.0, f"{tag}: mid merged hybrid!"
+            assert float((mid_obs[0][1] - exp_u).abs().max().item()) == 0.0, f"{tag}: mid unmerged hybrid!"
+            assert float((_replay24(lrn_c.export_deploy_controller(merge=True, amp=False)) - exp_m).abs().max().item()) == 0.0
+            assert float((_replay24(lrn_c.export_deploy_controller(merge=False, amp=False)) - exp_u).abs().max().item()) == 0.0
+            # Already-borrowed v0 controller ALWAYS stays v0
+            assert float((_replay24(pre_v0_live) - v0_unmerged_acts).abs().max().item()) == 0.0
+            assert lrn_c.current_version == expected_ver
+            if expected_ver == 0:
+                assert len(lrn_c.history) == 0
+                assert len(lrn_c._safe_trained_keys) == 0
+                assert lrn_c.lookup_commit(cid_c) is None
+            else:
+                assert len(lrn_c.history) == 1
+                assert len(lrn_c._safe_trained_keys) == n_trained_v1
+                looked = lrn_c.lookup_commit(cid_c)
+                assert looked is not None and looked.promoted is True and looked.adapter_version == 1
+                post_swap_cancelled_lrn = lrn_c
+                post_swap_cid = cid_c
+
+        # Verify versioned rollback & stale receipt rejection on BOTH normal v1 and post-swap-cancelled v1
+        assert post_swap_cancelled_lrn is not None
+        for lrn_v1, cid_v1 in ((lrn_ref, cid_ok), (post_swap_cancelled_lrn, post_swap_cid)):
+            borrowed_v1_m = lrn_v1.export_deploy_controller(merge=True, amp=False)
+            borrowed_v1_u = lrn_v1.export_deploy_controller(merge=False, amp=False)
+
+            # Stale version 0 receipt MUST be rejected without rolling back version 1!
+            assert lrn_v1.verify_or_rollback(1.0, 2.0, expected_version=0) is False
+            assert (lrn_v1.last_verify_reason or "").startswith("stale_version:")
+            assert lrn_v1.current_version == 1
+            assert float((_replay24(lrn_v1.export_deploy_controller(merge=True, amp=False)) - v1_merged_acts).abs().max().item()) == 0.0
+
+            # Stale commit_id receipt MUST also be rejected without rolling back version 1!
+            assert lrn_v1.verify_or_rollback(1.0, 2.0, expected_commit_id="init:v0") is False
+            assert (lrn_v1.last_verify_reason or "").startswith("stale_commit_id:")
+            assert lrn_v1.current_version == 1
+
+            # Matching version 1 receipt atomically rolls back to v0 weights with monotonic version=2!
+            assert lrn_v1.verify_or_rollback(1.0, 2.0, expected_version=1, expected_commit_id=cid_v1) is False
+            assert (lrn_v1.last_verify_reason or "").startswith("regressed:")
+            assert lrn_v1.current_version == 2
+            assert len(lrn_v1._safe_trained_keys) == 0
+            assert float((_replay24(lrn_v1.export_deploy_controller(merge=True, amp=False)) - v0_merged_acts).abs().max().item()) == 0.0
+            assert float((_replay24(lrn_v1.export_deploy_controller(merge=False, amp=False)) - v0_unmerged_acts).abs().max().item()) == 0.0
+            # Already-borrowed v1 controllers (BOTH merge=True and merge=False) keep outputting exact v1!
+            assert float((_replay24(borrowed_v1_m) - v1_merged_acts).abs().max().item()) == 0.0
+            assert float((_replay24(borrowed_v1_u) - v1_unmerged_acts).abs().max().item()) == 0.0
+
+            # Delayed duplicate rollback for superseded version 1 is rejected cleanly
+            assert lrn_v1.verify_or_rollback(1.0, 2.0, expected_version=1) is False
+            assert (lrn_v1.last_verify_reason or "").startswith("stale_version:")
+            assert lrn_v1.current_version == 2
+
+        # Verify concurrent-publish guard refuses stale base_snap without overwriting newer version
+        lrn_race = _make_learner()
+        snap_v0 = lrn_race._current
+        torch.manual_seed(855)
+        assert lrn_race.adapt_from_episodes([ep68], ttt_steps=2, policy_steps=1).promoted is True
+        assert lrn_race.current_version == 1
+        try:
+            lrn_race._publish_snapshot(snap_v0, snap_v0)
+            raise AssertionError("Expected RuntimeError on stale base_snap publish")
+        except RuntimeError as exc:
+            assert "Concurrent snapshot change" in str(exc)
+        assert lrn_race.current_version == 1
     finally:
         torch.set_num_threads(prev_threads)
