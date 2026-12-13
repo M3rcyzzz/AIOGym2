@@ -118,3 +118,48 @@ def test_export_seqaio_v4_r2_round_trips_bit_for_bit(tmp_path):
     out = tmp_path/'hf_v4'
     run(ROOT/'release/huggingface/export.py', '--ckpt', tmp_path/'seq_v4.pt', '--out', out, '--name', 'aio1-seq-v4', cwd=tmp_path)
     assert (out/'code/aio/seqnet.py').is_file()
+
+
+def test_export_py310_syntax_and_inference_mode_parity(tmp_path):
+    """Issue #202: every exported .py file must parse under Python 3.10/3.11 grammar and match bit-for-bit
+    across default, torch.no_grad(), and torch.inference_mode() in an isolated out-of-repo interpreter."""
+    import ast
+    pytest.importorskip('safetensors')
+    from aio import seqnet as SQ
+    torch.manual_seed(7)
+    net = SQ.SeqAIO('d32,l2,h4,m8,g2,q1,u1,f1,r2', w=32).eval()
+    with torch.no_grad():
+        net.actor.act[-1].weight.normal_(0, .1)
+    torch.save(dict(model=dict(actor=net.actor.state_dict(), pairs=net.pairs.state_dict()), config=dict(unpaired=0.25), iter=1, hours=0.1),
+               tmp_path/'seq_im.pt')
+    out = tmp_path/'hf_im'
+    run(ROOT/'release/huggingface/export.py', '--ckpt', tmp_path/'seq_im.pt', '--out', out, '--name', 'aio1-seq-im', cwd=tmp_path)
+    py_files = sorted(out.rglob('*.py'))
+    assert any(p.name == 'seqnet.py' for p in py_files)
+    for pyf in py_files:
+        src = pyf.read_text(encoding='utf-8')
+        ast.parse(src, filename=str(pyf), feature_version=(3, 10))
+        ast.parse(src, filename=str(pyf), feature_version=(3, 11))
+    probe = '''
+import sys, numpy as np, torch
+sys.path.insert(0, sys.argv[1])
+import modeling_aio as M
+net = M.load(device='cpu')
+pkt = M.encode(
+    values=np.array([0.4, 0.6], np.float32), previous=np.array([0.39, 0.61], np.float32),
+    target=np.array([0.5, 0.5], np.float32), last_target=np.array([0.5, 0.5], np.float32),
+    scale=np.ones(2, np.float32), lower=np.zeros(2, np.float32), upper=np.ones(2, np.float32),
+    tracking=np.ones(2, np.float32), command=np.array([0.5], np.float32), last_command=np.array([0.5], np.float32),
+    u_low=np.zeros(1, np.float32), u_high=np.ones(1, np.float32), slew=np.array([0.05], np.float32),
+    pairing=[0], dt=60.0, sign=[1],
+)
+c0, c1, c2 = M.Controller(net), M.Controller(net), M.Controller(net)
+m0 = c0.step(pkt)
+with torch.no_grad():
+    m1 = c1.step(pkt)
+with torch.inference_mode():
+    m2 = c2.step(pkt)
+assert np.array_equal(m0, m1) and np.array_equal(m0, m2)
+'''
+    r = subprocess.run((sys.executable, '-I', '-c', probe, str(out.resolve())), capture_output=True, text=True, cwd=tmp_path)
+    assert r.returncode == 0, r.stderr[-2000:]
