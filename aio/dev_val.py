@@ -13,14 +13,20 @@ adaptive test-set overfitting:
 """
 from __future__ import annotations
 
+import argparse
+import copy
+import json
+import math
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Optional
+from pathlib import Path
+from typing import Any, Callable, Optional, Sequence
 
 import numpy as np
 import torch
 
 import hflash
+from aio.frozen_eval import eval_id
 from aio.m2_env import AdaptiveCausalOracleM2, UNIVERSAL_M2_MIXTURE
 from aio.nodiff_env import (
     ALLOWED_MECH_TRAIN,
@@ -32,9 +38,19 @@ from hflash.bench.loss import window_loss
 from hflash.bench.runner import _normalize_action
 from hflash.bench.scale import compute_tau_floor, per_unit_recovery
 from hflash.control.baselines import Hold
+from hflash.control.oracle import compute_batch_sha256
 from hflash.core.types import ProcessBatch
 from hflash.plants.prior import Menu
 from hflash.plants.registry import REGISTRY as HF_PLANT_REGISTRY
+
+# Versioned dev-validation scoring contract. Bump `DEV_VAL_PROTOCOL` (or update the
+# scoring constants below, which are also hashed into `dev_eval_id`) whenever the
+# formula, floor, clipping bounds, window semantics, or track weights change.
+DEV_VAL_PROTOCOL: str = "dev-main-v3"
+DEV_VAL_FORMULA: str = "per_unit_recovery_v1_clipped"
+DEV_VAL_TAU_FLOOR_MIN: float = 0.5
+DEV_VAL_SCORE_MIN: float = -100.0
+DEV_VAL_SCORE_MAX: float = 120.0
 
 # Strictly disjoint dev-validation seeds inside DEV_VAL_SEED_RANGE = [900_000, 909_999]
 DEV_VAL_SPECS: tuple[dict[str, Any], ...] = (
@@ -116,10 +132,84 @@ def _assert_dev_val_seed(seed: int) -> None:
         raise ValueError(f"Dev-val seed {seed} must lie strictly inside DEV_VAL_SEED_RANGE [{lo}, {hi}]")
 
 
+def _normalized_track_weights(
+    specs: tuple[dict[str, Any], ...],
+    track_weights: Optional[dict[str, float]] = None,
+) -> dict[str, float]:
+    """Return normalized positive per-track weights summing to 1.0."""
+    names = [str(s["name"]) for s in specs]
+    if not names:
+        raise ValueError("Dev validation requires at least one track spec")
+    if len(set(names)) != len(names):
+        raise ValueError("Duplicate track name in dev validation specs")
+    if track_weights is None:
+        raw = {name: 1.0 for name in names}
+    else:
+        if set(track_weights.keys()) != set(names):
+            raise ValueError(f"track_weights keys {sorted(track_weights)} must match spec names {sorted(names)}")
+        raw = {}
+        for name in names:
+            w = float(track_weights[name])
+            if not math.isfinite(w) or w <= 0.0:
+                raise ValueError(f"Invalid weight {w!r} for dev track {name!r}; expected finite > 0")
+            raw[name] = w
+    total = sum(raw.values())
+    return {name: round(raw[name] / total, 12) for name in names}
+
+
+def dev_val_scoring_spec(
+    *,
+    steps: int = 360,
+    specs: tuple[dict[str, Any], ...] = DEV_VAL_SPECS,
+    track_weights: Optional[dict[str, float]] = None,
+    unit_scale: float = 1.0,
+) -> dict[str, Any]:
+    """Canonical JSON-serializable summary of the dev-val scoring formula, bounds, window, and weights."""
+    weights = _normalized_track_weights(specs, track_weights)
+    return {
+        "protocol": DEV_VAL_PROTOCOL,
+        "formula": DEV_VAL_FORMULA,
+        "tau_floor_mode": "max(tau_floor_min,compute_tau_floor)",
+        "tau_floor_min": float(DEV_VAL_TAU_FLOOR_MIN),
+        "score_clip": [float(DEV_VAL_SCORE_MIN), float(DEV_VAL_SCORE_MAX)],
+        "window_steps": int(steps),
+        "unit_scale": float(unit_scale),
+        "track_weights": weights,
+        "tracks": [dict(s) for s in specs],
+    }
+
+
+def dev_eval_id(
+    *,
+    steps: int = 360,
+    specs: tuple[dict[str, Any], ...] = DEV_VAL_SPECS,
+    track_weights: Optional[dict[str, float]] = None,
+    unit_scale: float = 1.0,
+    sim_device: str = "cpu",
+    eval_device: str = "cpu",
+    amp: bool = False,
+    protocol: str = DEV_VAL_PROTOCOL,
+    batch_digests: Optional[dict[str, str]] = None,
+) -> str:
+    """Stable identity hash binding protocol, scoring formula/bounds, window, track weights, specs, and runtime."""
+    scoring = dev_val_scoring_spec(
+        steps=steps,
+        specs=specs,
+        track_weights=track_weights,
+        unit_scale=unit_scale,
+    )
+    scoring["protocol"] = str(protocol)
+    extra: list[Any] = [scoring, str(sim_device), str(eval_device), bool(amp)]
+    if batch_digests is not None:
+        extra.append({str(k): str(v) for k, v in sorted(batch_digests.items())})
+    return eval_id(str(protocol), int(steps), *extra)
+
+
 @dataclass
 class _CachedDevTrack:
     spec: dict[str, Any]
     batch_cpu: ProcessBatch
+    batch_sha256: str
     reference_device: torch.device
     hold_losses: np.ndarray
     oracle_losses: np.ndarray
@@ -127,10 +217,11 @@ class _CachedDevTrack:
 
 @dataclass
 class DevValCache:
-    """In-memory cache of dev-val batches and paired Hold / Oracle reference losses."""
+    """In-memory cache of dev-val batches, paired Hold / Oracle reference losses, and latest audit record."""
 
     steps: int = 360
     tracks: dict[str, _CachedDevTrack] = field(default_factory=dict)
+    last_audit: dict[str, Any] = field(default_factory=dict)
 
 
 def _build_dev_track_batch(spec: dict[str, Any], *, n_units: int) -> ProcessBatch:
@@ -287,21 +378,34 @@ def evaluate_dev_validation(
     steps: int = 360,
     cache: Optional[DevValCache] = None,
     specs: tuple[dict[str, Any], ...] = DEV_VAL_SPECS,
+    track_weights: Optional[dict[str, float]] = None,
     unit_scale: float = 1.0,
     sim_device: str = "auto",
     verbose: bool = True,
 ) -> tuple[dict[str, dict[str, float]], float]:
-    """Run the zero-leakage dev-validation panel and return `(per_track, dev_main)`."""
+    """Run the zero-leakage dev-validation panel and return `(per_track, dev_main)`.
+
+    Detailed per-unit audit records (Hold losses, Oracle losses, candidate losses, clipped
+    unit scores, `tau_floor`, and `batch_sha256` per track) are stored on `cache.last_audit`.
+    """
     if cache is None:
         cache = DevValCache(steps=steps)
     elif cache.steps != steps:
         cache.tracks.clear()
+        cache.last_audit = {}
         cache.steps = steps
 
     if steps <= 0 or not specs or not np.isfinite(unit_scale) or unit_scale <= 0:
         raise ValueError("Dev validation needs positive steps, unit_scale and at least one track")
+    scoring = dev_val_scoring_spec(
+        steps=steps,
+        specs=specs,
+        track_weights=track_weights,
+        unit_scale=unit_scale,
+    )
+    weights = scoring["track_weights"]
     results: dict[str, dict[str, float]] = {}
-    all_scores: list[float] = []
+    audit_tracks: dict[str, dict[str, Any]] = {}
     use_cuda_sim = (device.type == "cuda") and (sim_device != "cpu")
 
     for spec in specs:
@@ -318,6 +422,7 @@ def evaluate_dev_validation(
         if (cached is None or cached.spec != spec or cached.batch_cpu.n != n_units
                 or cached.reference_device != run_dev):
             batch_cpu = _build_dev_track_batch(spec, n_units=n_units)
+            batch_digest = compute_batch_sha256([batch_cpu])
             h_loss, o_loss = _compute_dev_refs(
                 batch_cpu,
                 steps=steps,
@@ -326,8 +431,9 @@ def evaluate_dev_validation(
             )
             cache.tracks[name] = _CachedDevTrack(
                 spec=dict(spec),
-                reference_device=run_dev,
                 batch_cpu=batch_cpu,
+                batch_sha256=batch_digest,
+                reference_device=run_dev,
                 hold_losses=h_loss,
                 oracle_losses=o_loss,
             )
@@ -338,9 +444,9 @@ def evaluate_dev_validation(
         ctl = make_controller()
         ul, safe_pct = _run_dev_window(b_run, ctl, steps=steps, is_mech=is_mech, unpaired=unpaired)
 
-        tau_f = max(0.5, compute_tau_floor(tr.hold_losses, tr.oracle_losses))
+        tau_f = max(DEV_VAL_TAU_FLOOR_MIN, compute_tau_floor(tr.hold_losses, tr.oracle_losses))
         _, unit_sc, _ = per_unit_recovery(ul, tr.hold_losses, tr.oracle_losses, tau_floor=tau_f)
-        unit_sc = np.clip(unit_sc, -100.0, 120.0)
+        unit_sc = np.clip(unit_sc, DEV_VAL_SCORE_MIN, DEV_VAL_SCORE_MAX)
         sc_mean = round(float(np.mean(unit_sc)), 2)
         sc_med = round(float(np.median(unit_sc)), 2)
         results[name] = {
@@ -349,7 +455,19 @@ def evaluate_dev_validation(
             "loss": round(float(ul.mean()), 2),
             "safe": round(safe_pct, 1),
         }
-        all_scores.append(sc_mean)
+        audit_tracks[name] = {
+            "batch_sha256": tr.batch_sha256,
+            "n_units": int(tr.batch_cpu.n),
+            "weight": float(weights[name]),
+            "tau_floor": round(float(tau_f), 6),
+            "score": sc_mean,
+            "med": sc_med,
+            "safe": round(safe_pct, 1),
+            "hold_losses": [round(float(x), 6) for x in tr.hold_losses.tolist()],
+            "oracle_losses": [round(float(x), 6) for x in tr.oracle_losses.tolist()],
+            "candidate_losses": [round(float(x), 6) for x in ul.tolist()],
+            "unit_scores": [round(float(x), 4) for x in unit_sc.tolist()],
+        }
         if verbose:
             print(
                 f"    [dev-val] {name:18s} score={sc_mean:+6.1f} med={sc_med:+6.1f} safe={safe_pct:5.1f}% ({time.time()-t0:.1f}s)",
@@ -359,5 +477,197 @@ def evaluate_dev_validation(
         if device.type == "cuda":
             torch.cuda.empty_cache()
 
-    dev_main = float(np.mean(all_scores)) if all_scores else -1e9
+    dev_main = float(sum(float(weights[nm]) * float(results[nm]["score"]) for nm in results)) if results else -1e9
+    cache.last_audit = {
+        "protocol": DEV_VAL_PROTOCOL,
+        "scoring": scoring,
+        "dev_main": round(dev_main, 4),
+        "batch_digests": {nm: tr_a["batch_sha256"] for nm, tr_a in audit_tracks.items()},
+        "tracks": audit_tracks,
+    }
     return results, dev_main
+
+
+@torch.no_grad()
+def rescore_dev_candidates(
+    candidates: Sequence[tuple[str, Callable[[], Any]]],
+    device: torch.device,
+    *,
+    steps: int = 360,
+    cache: Optional[DevValCache] = None,
+    specs: tuple[dict[str, Any], ...] = DEV_VAL_SPECS,
+    track_weights: Optional[dict[str, float]] = None,
+    unit_scale: float = 1.0,
+    sim_device: str = "auto",
+    amp: bool = False,
+    verbose: bool = True,
+) -> dict[str, Any]:
+    """Re-score one or more candidate controllers on one shared dev-val ruler and reference cache."""
+    if cache is None:
+        cache = DevValCache(steps=steps)
+    dev_sim = "cpu" if sim_device == "cpu" else device.type
+    current_id = dev_eval_id(
+        steps=steps,
+        specs=specs,
+        track_weights=track_weights,
+        unit_scale=unit_scale,
+        sim_device=dev_sim,
+        eval_device=device.type,
+        amp=amp,
+    )
+    scoring = dev_val_scoring_spec(
+        steps=steps,
+        specs=specs,
+        track_weights=track_weights,
+        unit_scale=unit_scale,
+    )
+    entries: list[dict[str, Any]] = []
+    best_dev = -1e9
+    best_label: Optional[str] = None
+    for label, make_ctl in candidates:
+        if verbose:
+            print(f"[dev-rescore] Evaluating candidate: {label}", flush=True)
+        res, dev_main = evaluate_dev_validation(
+            make_ctl,
+            device,
+            steps=steps,
+            cache=cache,
+            specs=specs,
+            track_weights=track_weights,
+            unit_scale=unit_scale,
+            sim_device=sim_device,
+            verbose=verbose,
+        )
+        audit_copy = copy.deepcopy(cache.last_audit)
+        entries.append(
+            {
+                "label": str(label),
+                "dev_main": round(dev_main, 2),
+                "suites": res,
+                "audit": audit_copy,
+            }
+        )
+        if dev_main > best_dev:
+            best_dev = dev_main
+            best_label = str(label)
+    return {
+        "protocol": DEV_VAL_PROTOCOL,
+        "best_dev_id": current_id,
+        "scoring": scoring,
+        "best_label": best_label,
+        "best_dev": round(best_dev, 2) if best_label is not None else -1e9,
+        "candidates": entries,
+    }
+
+
+def _load_ckpt_controller_factory(
+    ckpt_path: Path | str,
+    *,
+    device: torch.device,
+    amp: bool = False,
+    use_ema: bool = True,
+) -> tuple[Callable[[], Any], dict[str, Any]]:
+    """Load an M.2 or M.3 checkpoint into a controller factory plus prior metadata."""
+    from aio.m2_net import AIOM2Controller, load_aio_m2_policy
+    from aio.m3_net import AIOM3Controller, load_aio_m3_policy
+
+    ck = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
+    meta = dict(ck.get("meta") or {})
+    arch = str(ck.get("arch", "")).lower()
+    if "m3" in arch:
+        pol, _ = load_aio_m3_policy(str(ckpt_path), device=device, use_ema=use_ema)
+        pol.eval()
+        return (lambda: AIOM3Controller(pol, device=device, amp=amp)), meta
+    pol, _ = load_aio_m2_policy(str(ckpt_path), device=device, use_ema=use_ema)
+    pol.eval()
+    return (lambda: AIOM2Controller(pol, device=device, amp=amp)), meta
+
+
+@torch.no_grad()
+def rescore_checkpoint_paths(
+    ckpt_paths: Sequence[Path | str],
+    device: torch.device,
+    *,
+    steps: int = 360,
+    cache: Optional[DevValCache] = None,
+    specs: tuple[dict[str, Any], ...] = DEV_VAL_SPECS,
+    track_weights: Optional[dict[str, float]] = None,
+    unit_scale: float = 1.0,
+    sim_device: str = "auto",
+    amp: bool = False,
+    use_ema: bool = True,
+    verbose: bool = True,
+) -> dict[str, Any]:
+    """Re-evaluate historical checkpoint files on the current dev-val scale with full per-unit audits."""
+    candidates: list[tuple[str, Callable[[], Any]]] = []
+    prior_meta: dict[str, dict[str, Any]] = {}
+    for p in ckpt_paths:
+        path = Path(p)
+        label = str(path)
+        factory, meta = _load_ckpt_controller_factory(path, device=device, amp=amp, use_ema=use_ema)
+        candidates.append((label, factory))
+        prior_meta[label] = {
+            "iter": meta.get("iter"),
+            "legacy_best_dev": meta.get("best_dev"),
+            "legacy_best_dev_id": meta.get("best_dev_id"),
+            "legacy_dev_protocol": meta.get("dev_protocol"),
+        }
+    report = rescore_dev_candidates(
+        candidates,
+        device,
+        steps=steps,
+        cache=cache,
+        specs=specs,
+        track_weights=track_weights,
+        unit_scale=unit_scale,
+        sim_device=sim_device,
+        amp=amp,
+        verbose=verbose,
+    )
+    for item in report["candidates"]:
+        item["prior_meta"] = prior_meta.get(item["label"], {})
+    return report
+
+
+def _cli_main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description="Re-score one or more AIO checkpoints under the versioned dev-val protocol.")
+    ap.add_argument("--ckpt", nargs="+", required=True, help="Checkpoint paths to re-score on the same dev-val ruler")
+    ap.add_argument("--steps", type=int, default=360)
+    ap.add_argument("--unit-scale", type=float, default=1.0)
+    ap.add_argument("--sim-device", choices=["auto", "cpu"], default="auto")
+    ap.add_argument("--device", default="auto")
+    ap.add_argument("--amp", action="store_true", default=False)
+    ap.add_argument("--no-ema", dest="use_ema", action="store_false", default=True)
+    ap.add_argument("--out", default="", help="Optional JSON output path for the full per-unit audit report")
+    args = ap.parse_args(argv)
+
+    dev = (
+        torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if args.device == "auto"
+        else torch.device(args.device)
+    )
+    report = rescore_checkpoint_paths(
+        args.ckpt,
+        dev,
+        steps=int(args.steps),
+        unit_scale=float(args.unit_scale),
+        sim_device=str(args.sim_device),
+        amp=bool(args.amp),
+        use_ema=bool(args.use_ema),
+        verbose=True,
+    )
+    print(
+        f"[dev-rescore] protocol={report['protocol']} best_dev_id={report['best_dev_id'][:16]}... "
+        f"best={report['best_label']} ({report['best_dev']:+.2f})",
+        flush=True,
+    )
+    if args.out:
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        print(f"[dev-rescore] Wrote full audit report to {out_p}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_cli_main())
