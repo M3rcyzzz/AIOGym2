@@ -372,6 +372,7 @@ _FIELD_EPISODE_TENSOR_FIELDS: tuple[str, ...] = (
     "cv_age_steps",
     "time_index",
 )
+_FIELD_EPISODE_OPTIONAL_EXT_TENSOR_FIELDS: tuple[str, ...] = ("coord_scale",)
 
 
 def _new_export_batch_id() -> str:
@@ -468,6 +469,8 @@ class FieldEpisode:
     export_batch_id: Optional[str] = None        # unique per-export/slice batch ID distinct from `source_id` (#217)
     action_source: str = "confirmed_command"     # 'proposed_and_executed' | 'confirmed_command' | 'executed_only' (#217)
     unit_ids_origin: str = "unspecified"         # 'caller' | 'auto' | 'unspecified' (#223)
+    coord_scale: Optional[torch.Tensor] = None   # (B, T, ncv) relative scale s_t / s_0 for opt-in conversion (#232)
+    scale_verifiable: bool = True                # False when normalized obs lacks observable scale/tol/version (#232)
 
     def __post_init__(self) -> None:
         u_mode = str(self.units).strip().lower()
@@ -499,6 +502,8 @@ class FieldEpisode:
         elif u_orig == "caller":
             raise ValueError("unit_ids_origin='caller' requires non-None unit_ids")
         self.unit_ids_origin = u_orig
+        if not isinstance(self.scale_verifiable, bool):
+            raise ValueError(f"scale_verifiable must be bool, got {self.scale_verifiable!r}")
 
     def clone(self) -> "FieldEpisode":
         """Create an isolated private copy with detached cloned tensors and copied provenance metadata (#199/#217)."""
@@ -531,6 +536,8 @@ class FieldEpisode:
             export_batch_id=str(self.export_batch_id) if self.export_batch_id is not None else None,
             action_source=str(self.action_source),
             unit_ids_origin=str(self.unit_ids_origin),
+            coord_scale=self.coord_scale.detach().clone() if self.coord_scale is not None else None,
+            scale_verifiable=bool(self.scale_verifiable),
         )
 
     def slice_time(self, t0: int, t1: int, *, export_batch_id: Optional[str] = None) -> "FieldEpisode":
@@ -569,6 +576,8 @@ class FieldEpisode:
             export_batch_id=batch_id,
             action_source=self.action_source,
             unit_ids_origin=self.unit_ids_origin,
+            coord_scale=self.coord_scale[:, t0:t1].clone() if self.coord_scale is not None else None,
+            scale_verifiable=bool(self.scale_verifiable),
         )
 
     def select_units(self, indices: Sequence[int]) -> "FieldEpisode":
@@ -616,6 +625,8 @@ class FieldEpisode:
             export_batch_id=self.export_batch_id,
             action_source=self.action_source,
             unit_ids_origin=self.unit_ids_origin,
+            coord_scale=_sel(self.coord_scale),
+            scale_verifiable=bool(self.scale_verifiable),
         )
 
     def with_synchronous_zero_age(self) -> "FieldEpisode":
@@ -651,6 +662,8 @@ class FieldEpisode:
             export_batch_id=self.export_batch_id,
             action_source=self.action_source,
             unit_ids_origin=self.unit_ids_origin,
+            coord_scale=self.coord_scale.clone() if self.coord_scale is not None else None,
+            scale_verifiable=bool(self.scale_verifiable),
         )
 
     def save(
@@ -736,10 +749,11 @@ def _serialize_episode_entry(
         raise ValueError(f"Episode {ep_idx}: action_source='executed_only' cannot store a_prop_can")
 
     tensors_meta: dict[str, Optional[dict[str, Any]]] = {}
-    for fname in _FIELD_EPISODE_TENSOR_FIELDS:
+    for fname in (*_FIELD_EPISODE_TENSOR_FIELDS, *_FIELD_EPISODE_OPTIONAL_EXT_TENSOR_FIELDS):
         ten = ti_i64 if fname == "time_index" else getattr(ep, fname)
         if ten is None:
-            tensors_meta[fname] = None
+            if fname in _FIELD_EPISODE_TENSOR_FIELDS:
+                tensors_meta[fname] = None
             continue
         arr = np.ascontiguousarray(ten.detach().cpu().numpy())
         if arr.dtype == object:
@@ -762,6 +776,7 @@ def _serialize_episode_entry(
         "unit_ids": u_ids_out,
         "unit_ids_origin": str(ep.unit_ids_origin),
         "action_source": str(ep.action_source),
+        "scale_verifiable": bool(ep.scale_verifiable),
         "num_units": B_ep,
         "num_steps": T_ep,
         "tensors": tensors_meta,
@@ -913,8 +928,11 @@ def _deserialize_episode_entry(
     if not isinstance(tensors_meta, Mapping):
         raise ValueError(f"Episode {ep_idx}: missing tensors manifest")
     kwargs: dict[str, Any] = {}
-    for fname in _FIELD_EPISODE_TENSOR_FIELDS:
+    for fname in (*_FIELD_EPISODE_TENSOR_FIELDS, *_FIELD_EPISODE_OPTIONAL_EXT_TENSOR_FIELDS):
         if fname not in tensors_meta:
+            if fname in _FIELD_EPISODE_OPTIONAL_EXT_TENSOR_FIELDS:
+                kwargs[fname] = None
+                continue
             raise ValueError(f"Episode {ep_idx}: missing tensor manifest entry {fname!r}")
         spec = tensors_meta[fname]
         if spec is None:
@@ -970,6 +988,7 @@ def _deserialize_episode_entry(
         export_batch_id=exp_batch_id,
         action_source=act_src,
         unit_ids_origin=unit_ids_origin,
+        scale_verifiable=bool(ep_meta.get("scale_verifiable", True)),
     )
     OnlineFieldLearner._validate_episode_shapes(ep, ep_idx=ep_idx)
     if ep.unit_ids is not None and len(ep.unit_ids) != int(ep.cv_obs.shape[0]):
@@ -1112,6 +1131,7 @@ class FieldTelemetryRecorder:
         unit_ids: Optional[Sequence[str]] = None,
         time_offset: int = 0,
         action_source: Optional[str] = None,
+        constant_physical_tol: bool = False,
     ) -> None:
         u_mode = str(units).strip().lower()
         if u_mode not in ("normalized", "physical"):
@@ -1130,6 +1150,7 @@ class FieldTelemetryRecorder:
                 )
         self.units: str = u_mode
         self.band_rtol: float = rtol
+        self.constant_physical_tol: bool = bool(constant_physical_tol)
         if source_id is not None:
             self._explicit_source_id: Optional[str] = _validate_non_empty_id(source_id, field_name="source_id")
             self.source_id: str = self._explicit_source_id
@@ -1149,6 +1170,14 @@ class FieldTelemetryRecorder:
         self._coord_offset: Optional[torch.Tensor] = None
         self._seg_band0: Optional[torch.Tensor] = None
         self._seg_band_valid: Optional[torch.Tensor] = None
+        self._seg_tol0: Optional[torch.Tensor] = None
+        self._seg_tol_valid: Optional[torch.Tensor] = None
+        self._seg_scale0: Optional[torch.Tensor] = None
+        self._seg_scale_valid: Optional[torch.Tensor] = None
+        self._seg_coord_ver0: Optional[torch.Tensor] = None
+        self._seg_coord_ver_valid: Optional[torch.Tensor] = None
+        self._scale_verifiable: bool = True
+        self._has_coord_scale: bool = False
         self._chan_seg_id: Optional[torch.Tensor] = None
         self._global_seg_id: int = 0
 
@@ -1160,12 +1189,15 @@ class FieldTelemetryRecorder:
         unit_ids: Optional[Sequence[str]] = None,
         time_offset: int = 0,
         action_source: Optional[str] = None,
+        constant_physical_tol: Optional[bool] = None,
     ) -> None:
         if units is not None:
             u_mode = str(units).strip().lower()
             if u_mode not in ("normalized", "physical"):
                 raise ValueError(f"Unsupported units={units!r}; expected 'normalized' or 'physical'")
             self.units = u_mode
+        if constant_physical_tol is not None:
+            self.constant_physical_tol = bool(constant_physical_tol)
         if isinstance(time_offset, bool) or not isinstance(time_offset, int):
             raise ValueError(f"time_offset must be an integer, got {time_offset!r}")
         if action_source is not None:
@@ -1194,6 +1226,14 @@ class FieldTelemetryRecorder:
         self._coord_offset = None
         self._seg_band0 = None
         self._seg_band_valid = None
+        self._seg_tol0 = None
+        self._seg_tol_valid = None
+        self._seg_scale0 = None
+        self._seg_scale_valid = None
+        self._seg_coord_ver0 = None
+        self._seg_coord_ver_valid = None
+        self._scale_verifiable = True
+        self._has_coord_scale = False
         self._chan_seg_id = None
         self._global_seg_id = 0
 
@@ -1207,6 +1247,12 @@ class FieldTelemetryRecorder:
         self._coord_offset = None
         self._seg_band0 = None
         self._seg_band_valid = None
+        self._seg_tol0 = None
+        self._seg_tol_valid = None
+        self._seg_scale0 = None
+        self._seg_scale_valid = None
+        self._seg_coord_ver0 = None
+        self._seg_coord_ver_valid = None
         if reset_prev_act:
             self._prev_act = None
 
@@ -1219,6 +1265,8 @@ class FieldTelemetryRecorder:
         proposed_act: Optional[torch.Tensor] = None,
         discontinuity: bool = False,
         step_index: Optional[int] = None,
+        cv_scale: Optional[torch.Tensor] = None,
+        coord_version: Optional[torch.Tensor] = None,
     ) -> float:
         if self._explicit_action_source == "executed_only" and proposed_act is not None:
             raise ValueError("FieldTelemetryRecorder(action_source='executed_only') cannot accept proposed_act")
@@ -1264,7 +1312,13 @@ class FieldTelemetryRecorder:
         hi = g("cv_hi")
         band_raw = g("cv_band")
         band = band_raw.clamp_min(1e-12)
-        tol = (_to_tensor(obs["cv_tol"], cpu, torch.float32) if "cv_tol" in obs else band).clamp_min(1e-12)
+        has_tol = "cv_tol" in obs
+        tol_raw = _to_tensor(obs["cv_tol"], cpu, torch.float32) if has_tol else band_raw
+        tol = tol_raw.clamp_min(1e-12)
+        exp_scale_src = cv_scale if cv_scale is not None else obs.get("cv_scale")
+        exp_scale_raw = _to_tensor(exp_scale_src, cpu, torch.float32) if exp_scale_src is not None else None
+        coord_ver_src = coord_version if coord_version is not None else obs.get("cv_coord_version")
+        coord_ver_raw = _to_tensor(coord_ver_src, cpu, torch.int64) if coord_ver_src is not None else None
         is_trk = g("cv_is_tracked")
         is_zon = g("cv_is_zone")
         known = (g("cv_known") > 0.5).float()
@@ -1272,10 +1326,14 @@ class FieldTelemetryRecorder:
         age_raw = _to_tensor(obs["cv_age"], cpu, torch.float32) if "cv_age" in obs else torch.zeros_like(y)
         dt_raw = _to_tensor(obs["dt"], cpu, torch.float32) if "dt" in obs else None
         if unbatched:
-            y, tgt, prev_tgt, lo, hi, band_raw, band, tol = (
-                y[None], tgt[None], prev_tgt[None], lo[None], hi[None], band_raw[None], band[None], tol[None]
+            y, tgt, prev_tgt, lo, hi, band_raw, band, tol_raw, tol = (
+                y[None], tgt[None], prev_tgt[None], lo[None], hi[None], band_raw[None], band[None], tol_raw[None], tol[None]
             )
             is_trk, is_zon, known, prio, age_raw = is_trk[None], is_zon[None], known[None], prio[None], age_raw[None]
+            if exp_scale_raw is not None and exp_scale_raw.ndim == 1:
+                exp_scale_raw = exp_scale_raw[None]
+            if coord_ver_raw is not None and coord_ver_raw.ndim == 1:
+                coord_ver_raw = coord_ver_raw[None]
         if self.units == "physical" and dt_raw is not None:
             if dt_raw.ndim == 0:
                 dt_b = dt_raw.reshape(1, 1)
@@ -1287,47 +1345,174 @@ class FieldTelemetryRecorder:
         else:
             age_steps = age_raw
 
-        # Maintain strictly per-(plant, channel) segment IDs (#180) so an engineering-unit
-        # change or large scale on one channel/plant never hides or corrupts another.
+        # Maintain strictly per-(plant, channel) segment IDs (#180/#232) so an engineering-unit
+        # change, scale jump, slow cumulative scale drift, or coordinate-version change on one
+        # channel/plant never corrupts labels or forces a whole-plant break on unchanged channels.
         if self._chan_seg_id is None or self._chan_seg_id.shape != band.shape:
             if self._chan_seg_id is not None:
                 self._global_seg_id = int(self._chan_seg_id.max().item()) + 1
             self._chan_seg_id = torch.full(band.shape, int(self._global_seg_id), dtype=torch.long, device=cpu)
             self._seg_band0 = None
             self._seg_band_valid = None
+            self._seg_tol0 = None
+            self._seg_tol_valid = None
+            self._seg_scale0 = None
+            self._seg_scale_valid = None
+            self._seg_coord_ver0 = None
+            self._seg_coord_ver_valid = None
 
-        # In physical units, compare each active channel strictly against its own segment-start band
-        # (`_seg_band0`) so both abrupt changes and slow cumulative scale drift trigger a clean break.
-        if self.units == "physical":
-            active = cm > 0.5
-            if self._seg_band0 is None or self._seg_band_valid is None or self._seg_band0.shape != band.shape:
-                self._seg_band0 = band.clone()
-                self._seg_band_valid = active.clone()
+        active = cm > 0.5
+        coord_scale_t: Optional[torch.Tensor] = None
+
+        # Optional per-channel coordinate version check (both units modes, #232)
+        ver_changed = torch.zeros_like(active)
+        if coord_ver_raw is not None:
+            if (
+                self._seg_coord_ver0 is None
+                or self._seg_coord_ver_valid is None
+                or self._seg_coord_ver0.shape != coord_ver_raw.shape
+            ):
+                self._seg_coord_ver0 = coord_ver_raw.clone()
+                self._seg_coord_ver_valid = active.clone()
             else:
-                tol_chan = float(self.band_rtol) * self._seg_band0.clamp_min(1e-12)
-                changed = (
-                    active
-                    & self._seg_band_valid
-                    & (
-                        ((band - self._seg_band0).abs() > tol_chan)
-                        | (~torch.isfinite(band_raw))
-                        | (~torch.isfinite(self._seg_band0))
-                    )
+                ver_changed = active & self._seg_coord_ver_valid & (coord_ver_raw != self._seg_coord_ver0)
+                newly_v = active & (~self._seg_coord_ver_valid)
+                if bool(newly_v.any()):
+                    self._seg_coord_ver0 = torch.where(newly_v, coord_ver_raw, self._seg_coord_ver0)
+                    self._seg_coord_ver_valid = self._seg_coord_ver_valid | newly_v
+
+        # Per-channel band baseline check (physical `cv_band` or custom normalized `cv_band`)
+        band_changed = torch.zeros_like(active)
+        if self._seg_band0 is None or self._seg_band_valid is None or self._seg_band0.shape != band.shape:
+            self._seg_band0 = band.clone()
+            self._seg_band_valid = active.clone()
+        else:
+            tol_chan = float(self.band_rtol) * self._seg_band0.clamp_min(1e-12)
+            band_changed = (
+                active
+                & self._seg_band_valid
+                & (
+                    ((band - self._seg_band0).abs() > tol_chan)
+                    | (~torch.isfinite(band_raw))
+                    | (band_raw <= 0.0)
+                    | (~torch.isfinite(self._seg_band0))
                 )
+            )
+            newly_active = active & (~self._seg_band_valid)
+            if bool(newly_active.any()):
+                self._seg_band0 = torch.where(newly_active, band, self._seg_band0)
+                self._seg_band_valid = self._seg_band_valid | newly_active
+
+        if self.units == "physical":
+            changed = band_changed | ver_changed
+            if bool(changed.any()):
+                self._chan_seg_id = torch.where(changed, self._chan_seg_id + 1, self._chan_seg_id)
+                self._seg_band0 = torch.where(changed, band, self._seg_band0)
+                if coord_ver_raw is not None and self._seg_coord_ver0 is not None:
+                    self._seg_coord_ver0 = torch.where(changed, coord_ver_raw, self._seg_coord_ver0)
+            coord_off = (tgt / band) * cm
+        else:
+            # Normalized mode (#163/#232): observe unclamped `cv_tol` (and optional `cv_scale`/`coord_version`)
+            # per channel against segment-start baselines so abrupt jumps & slow cumulative scale drift never
+            # mix coordinates across scales. Refuse unverifiable normalized streams lacking any scale cue.
+            if (not has_tol) and (exp_scale_raw is None) and (coord_ver_raw is None):
+                if bool(active.any()):
+                    self._scale_verifiable = False
+            if self.constant_physical_tol and (not has_tol):
+                if bool(active.any()):
+                    self._scale_verifiable = False
+
+            exp_scale_changed = torch.zeros_like(active)
+            if exp_scale_raw is not None:
+                exp_scale_clamped = exp_scale_raw.clamp_min(1e-12)
+                if (
+                    self._seg_scale0 is None
+                    or self._seg_scale_valid is None
+                    or self._seg_scale0.shape != exp_scale_clamped.shape
+                ):
+                    self._seg_scale0 = exp_scale_clamped.clone()
+                    self._seg_scale_valid = active.clone()
+                else:
+                    sc_tol = float(self.band_rtol) * self._seg_scale0.clamp_min(1e-12)
+                    exp_scale_changed = (
+                        active
+                        & self._seg_scale_valid
+                        & (
+                            ((exp_scale_clamped - self._seg_scale0).abs() > sc_tol)
+                            | (~torch.isfinite(exp_scale_raw))
+                            | (exp_scale_raw <= 0.0)
+                            | (~torch.isfinite(self._seg_scale0))
+                        )
+                    )
+                    newly_sc = active & (~self._seg_scale_valid)
+                    if bool(newly_sc.any()):
+                        self._seg_scale0 = torch.where(newly_sc, exp_scale_clamped, self._seg_scale0)
+                        self._seg_scale_valid = self._seg_scale_valid | newly_sc
+
+            tol_bad = active & ((~torch.isfinite(tol_raw)) | (tol_raw <= 0.0)) if has_tol else torch.zeros_like(active)
+            tol_changed = torch.zeros_like(active)
+            if has_tol:
+                if self._seg_tol0 is None or self._seg_tol_valid is None or self._seg_tol0.shape != tol.shape:
+                    self._seg_tol0 = tol.clone()
+                    self._seg_tol_valid = active.clone()
+                else:
+                    t_rtol = float(self.band_rtol) * self._seg_tol0.clamp_min(1e-12)
+                    tol_changed = (
+                        active
+                        & self._seg_tol_valid
+                        & (
+                            ((tol - self._seg_tol0).abs() > t_rtol)
+                            | tol_bad
+                            | (~torch.isfinite(self._seg_tol0))
+                        )
+                    )
+                    newly_t = active & (~self._seg_tol_valid)
+                    if bool(newly_t.any()):
+                        self._seg_tol0 = torch.where(newly_t, tol, self._seg_tol0)
+                        self._seg_tol_valid = self._seg_tol_valid | newly_t
+
+            if self.constant_physical_tol and has_tol and self._seg_tol0 is not None:
+                # Opt-in constant physical engineering tolerance: recover exact relative scale ratio
+                # `r_t = s_t / s_0 = tol_0 / tol_t` from unclamped raw `cv_tol` without segmenting on
+                # smooth/abrupt scale changes (still breaking on band/version/non-finite anomalies).
+                hard_changed = band_changed | ver_changed | tol_bad
+                if bool(hard_changed.any()):
+                    self._chan_seg_id = torch.where(hard_changed, self._chan_seg_id + 1, self._chan_seg_id)
+                    self._seg_band0 = torch.where(hard_changed, band, self._seg_band0)
+                    self._seg_tol0 = torch.where(hard_changed, tol, self._seg_tol0)
+                    if coord_ver_raw is not None and self._seg_coord_ver0 is not None:
+                        self._seg_coord_ver0 = torch.where(hard_changed, coord_ver_raw, self._seg_coord_ver0)
+                    if exp_scale_raw is not None and self._seg_scale0 is not None:
+                        self._seg_scale0 = torch.where(hard_changed, exp_scale_raw.clamp_min(1e-12), self._seg_scale0)
+                r_t = torch.where(active, self._seg_tol0 / tol.clamp_min(1e-12), torch.ones_like(tol))
+                if self._coord_offset is None or self._coord_offset.shape != y.shape:
+                    self._coord_offset = torch.zeros_like(y)
+                else:
+                    step_off = self._coord_offset + (((tgt - prev_tgt) / band) * r_t) * cm
+                    self._coord_offset = torch.where(hard_changed, torch.zeros_like(y), step_off)
+                coord_off = self._coord_offset.clone()
+                coord_scale_t = r_t.clone()
+                self._has_coord_scale = True
+            else:
+                # Conservative default: any per-channel change in `cv_tol`, `cv_band`, `cv_scale`, or
+                # `coord_version` breaks ONLY that channel's segment so cross-scale pairs are excluded
+                # identically to physical-unit recordings.
+                changed = band_changed | tol_changed | exp_scale_changed | ver_changed
                 if bool(changed.any()):
                     self._chan_seg_id = torch.where(changed, self._chan_seg_id + 1, self._chan_seg_id)
                     self._seg_band0 = torch.where(changed, band, self._seg_band0)
-                newly_active = active & (~self._seg_band_valid)
-                if bool(newly_active.any()):
-                    self._seg_band0 = torch.where(newly_active, band, self._seg_band0)
-                    self._seg_band_valid = self._seg_band_valid | newly_active
-            coord_off = (tgt / band) * cm
-        else:
-            if self._coord_offset is None or self._coord_offset.shape != y.shape:
-                self._coord_offset = torch.zeros_like(y)
-            else:
-                self._coord_offset = self._coord_offset + ((tgt - prev_tgt) / band) * cm
-            coord_off = self._coord_offset.clone()
+                    if has_tol and self._seg_tol0 is not None:
+                        self._seg_tol0 = torch.where(changed, tol, self._seg_tol0)
+                    if exp_scale_raw is not None and self._seg_scale0 is not None:
+                        self._seg_scale0 = torch.where(changed, exp_scale_raw.clamp_min(1e-12), self._seg_scale0)
+                    if coord_ver_raw is not None and self._seg_coord_ver0 is not None:
+                        self._seg_coord_ver0 = torch.where(changed, coord_ver_raw, self._seg_coord_ver0)
+                if self._coord_offset is None or self._coord_offset.shape != y.shape:
+                    self._coord_offset = torch.zeros_like(y)
+                else:
+                    step_off = self._coord_offset + ((tgt - prev_tgt) / band) * cm
+                    self._coord_offset = torch.where(changed, torch.zeros_like(y), step_off)
+                coord_off = self._coord_offset.clone()
 
         seg_t = self._chan_seg_id.clone()
         cost = public_step_cost(obs, act_t[0] if unbatched else act_t)
@@ -1356,6 +1541,8 @@ class FieldTelemetryRecorder:
             "cv_age_steps": age_steps,
             "step_cost": cost_b.to(cpu),
         }
+        if coord_scale_t is not None:
+            row["coord_scale"] = coord_scale_t
         self._steps.append({k: v.detach().clone() for k, v in row.items()})
         self._time_indices.append(cur_step)
         if proposed_act is not None:
@@ -1369,7 +1556,15 @@ class FieldTelemetryRecorder:
         if not self._steps:
             raise ValueError("FieldTelemetryRecorder has no recorded steps")
         keys = self._steps[0].keys()
-        stacked: dict[str, Any] = {k: torch.stack([s[k] for s in self._steps], dim=1) for k in keys}
+        stacked: dict[str, Any] = {
+            k: torch.stack([s[k] for s in self._steps], dim=1)
+            for k in keys
+            if k != "coord_scale"
+        }
+        if self._has_coord_scale and all("coord_scale" in s for s in self._steps):
+            stacked["coord_scale"] = torch.stack([s["coord_scale"] for s in self._steps], dim=1)
+        else:
+            stacked["coord_scale"] = None
         B_ep = int(stacked["cv_obs"].shape[0])
         if self.unit_ids is not None:
             if len(self.unit_ids) != B_ep:
@@ -1404,6 +1599,7 @@ class FieldTelemetryRecorder:
             export_batch_id=batch_id,
             action_source=act_src,
             unit_ids_origin=u_ids_origin,
+            scale_verifiable=bool(self._scale_verifiable),
         )
 
 
@@ -1990,13 +2186,14 @@ class OnlineFieldLearner:
             _u_str("source_id_origin", ep.source_id_origin)
             _u_str("action_source", ep.action_source)
             _u_str("unit_ids_origin", ep.unit_ids_origin)
+            h.update(b"scale_verifiable\x01" if bool(ep.scale_verifiable) else b"scale_verifiable\x00")
             if ep.unit_ids is None:
                 h.update(b"unit_ids\x00")
             else:
                 h.update(b"unit_ids\x01" + struct.pack("<Q", len(ep.unit_ids)))
                 for uid in ep.unit_ids:
                     _u_str("u", str(uid))
-            for fname in _FIELD_EPISODE_TENSOR_FIELDS:
+            for fname in (*_FIELD_EPISODE_TENSOR_FIELDS, *_FIELD_EPISODE_OPTIONAL_EXT_TENSOR_FIELDS):
                 _u_ten(fname, getattr(ep, fname))
         return h.hexdigest()
 
@@ -2533,6 +2730,8 @@ class OnlineFieldLearner:
         ]
         if ep.coord_offset is not None:
             checks.append(("coord_offset", ep.coord_offset, (B, T, ncv)))
+        if ep.coord_scale is not None:
+            checks.append(("coord_scale", ep.coord_scale, (B, T, ncv)))
         if ep.a_prop_can is not None:
             checks.append(("a_prop_can", ep.a_prop_can, (B, T, nmv)))
         if ep.cv_age_steps is not None:
@@ -2581,8 +2780,11 @@ class OnlineFieldLearner:
         active_unit_mask = active_ch_mask.any(dim=1)  # (B,)
         total_active_units = int(active_unit_mask.sum().item())
 
-        # Issue #185: never assume missing `cv_age_steps` means zero delay when fresh post-action proof is required!
-        if require_fresh_response and ep.cv_age_steps is None:
+        # Issue #185/#232: refuse missing `cv_age_steps` or unverifiable normalized coordinate scale
+        # whenever fresh post-action holdout proof is required!
+        if require_fresh_response and (ep.cv_age_steps is None or not bool(ep.scale_verifiable)):
+            miss_age = ep.cv_age_steps is None
+            bad_scale = not bool(ep.scale_verifiable)
             per_unit = [
                 {
                     "unit_idx": b_i,
@@ -2590,7 +2792,8 @@ class OnlineFieldLearner:
                     "unique_samples": 0,
                     "covered_channels": 0,
                     "active_channels": int(active_ch_mask[b_i].sum().item()),
-                    "missing_sample_age": True,
+                    "missing_sample_age": miss_age,
+                    "unverifiable_scale": bad_scale,
                     "ancestor_trained_samples": 0,
                     "verified": False,
                 }
@@ -2606,16 +2809,22 @@ class OnlineFieldLearner:
                 "active_channels": total_active_channels,
                 "covered_units": 0,
                 "active_units": total_active_units,
-                "missing_sample_age": True,
+                "missing_sample_age": miss_age,
+                "unverifiable_scale": bad_scale,
                 "ancestor_trained_samples": 0,
                 "sample_keys": set(),
                 "per_unit": per_unit,
             }
 
-        # Same-coordinate process level: `y_band + coord_offset` cancels setpoint shifts under normalized
-        # telemetry (#163) while staying exact (`y / band`) under physical units.
+        # Same-coordinate process level: `y_band * coord_scale + coord_offset` cancels setpoint shifts
+        # under normalized telemetry (#163), converts across explicit constant-tol scale changes (#232),
+        # and stays exact (`y / band`) under physical units.
         off = ep.coord_offset if ep.coord_offset is not None else ep.tgt_band
-        y_level_seg = (ep.y_band[:, :t_end] + off[:, :t_end]).to(dev)
+        sc_seg = ep.coord_scale[:, :t_end].to(dev) if ep.coord_scale is not None else None
+        if sc_seg is not None:
+            y_level_seg = ep.y_band[:, :t_end].to(dev) * sc_seg + off[:, :t_end].to(dev)
+        else:
+            y_level_seg = (ep.y_band[:, :t_end] + off[:, :t_end]).to(dev)
         kn_seg = ep.known[:, :t_end].to(dev)
         seg_seg = ep.seg_id[:, :t_end].to(dev) if ep.seg_id is not None else None
         age_seg = ep.cv_age_steps[:, :t_end].to(dev) if ep.cv_age_steps is not None else None
@@ -2729,7 +2938,10 @@ class OnlineFieldLearner:
                     if bool(active_ch_mask[b_i, c_i].item()):
                         covered_channels.add((b_i, c_i))
                         unit_cov_ch[b_i].add(c_i)
-            dy_true = (y_level_seg[:, tf] - y_level_seg[:, t0:t_end]).clamp(-20.0, 20.0)
+            raw_dy = y_level_seg[:, tf] - y_level_seg[:, t0:t_end]
+            if sc_seg is not None:
+                raw_dy = raw_dy / sc_seg[:, t0:t_end].clamp_min(1e-12)
+            dy_true = raw_dy.clamp(-20.0, 20.0)
             if (not require_fresh_response) or v_cnt > 0:
                 l_sum_t = (F.smooth_l1_loss(dy_pred[..., hi], dy_true, beta=0.20, reduction="none") * valid).sum()
                 horizon_loss_sum[hi] = float(l_sum_t.detach().item())
@@ -2753,6 +2965,7 @@ class OnlineFieldLearner:
                     "covered_channels": cov_c,
                     "active_channels": act_c,
                     "missing_sample_age": False,
+                    "unverifiable_scale": False,
                     "ancestor_trained_samples": len(unit_anc_trained[b_i]),
                     "verified": u_ok,
                 }
@@ -2769,6 +2982,7 @@ class OnlineFieldLearner:
             "covered_units": covered_units,
             "active_units": total_active_units,
             "missing_sample_age": False,
+            "unverifiable_scale": False,
             "ancestor_trained_samples": len(ancestor_trained),
             "sample_keys": unique_samples,
             "per_unit": per_unit,
@@ -3393,6 +3607,7 @@ class OnlineFieldLearner:
             total_act_u = 0
             total_anc_trained = 0
             any_missing_age = False
+            any_unverifiable_scale = False
             per_unit_all: list[dict[str, Any]] = []
             call_sample_keys: set[tuple[str, str, int, int | float]] = set()
             with torch.no_grad():
@@ -3448,6 +3663,8 @@ class OnlineFieldLearner:
                     )
                     if st["missing_sample_age"]:
                         any_missing_age = True
+                    if st.get("unverifiable_scale", False):
+                        any_unverifiable_scale = True
                     total_anc_trained += int(st["ancestor_trained_samples"])
                     for b_i, urow in enumerate(st["per_unit"]):
                         act_c = max(int(urow["active_channels"]), int(full_act_ch_mask[b_i].sum().item()))
@@ -3463,7 +3680,9 @@ class OnlineFieldLearner:
                             "active_channels": act_c,
                         }
                         if not urow["verified"]:
-                            if urow["missing_sample_age"]:
+                            if urow.get("unverifiable_scale", False):
+                                u_out["reason"] = "unverifiable_coordinate_scale"
+                            elif urow["missing_sample_age"]:
                                 u_out["reason"] = "missing_sample_age"
                             elif act_c <= 0:
                                 u_out["reason"] = "no_controlled_channels"
@@ -3500,6 +3719,7 @@ class OnlineFieldLearner:
                 "cov_units": total_cov_u,
                 "act_units": total_act_u,
                 "missing_age": any_missing_age,
+                "unverifiable_scale": any_unverifiable_scale,
                 "ancestor_trained": total_anc_trained,
                 "per_unit": per_unit_all,
                 "sample_keys": call_sample_keys,
@@ -3607,6 +3827,7 @@ class OnlineFieldLearner:
         next_seen_val_keys = base_snap.seen_val_sample_keys | val_sample_keys_now
 
         missing_age = bool(vh_before["missing_age"] or vh_after["missing_age"])
+        unverifiable_scale = bool(vh_before.get("unverifiable_scale", False) or vh_after.get("unverifiable_scale", False))
         anc_trained_cnt = max(int(vh_before["ancestor_trained"]), int(vh_after["ancestor_trained"]))
         act_ch = max(int(vh_before["act_ch"]), int(vh_after["act_ch"]))
         act_units = max(int(vh_before["act_units"]), int(vh_after["act_units"]))
@@ -3619,6 +3840,7 @@ class OnlineFieldLearner:
         holdout_verified = (
             total_val_steps > 0
             and not val_conflicts
+            and not unverifiable_scale
             and not missing_age
             and prov_ok
             and cross_call_ok
@@ -3743,6 +3965,8 @@ class OnlineFieldLearner:
                     reasons.append("unverifiable_insufficient_holdout")
                 elif val_conflicts:
                     reasons.append("conflicting_holdout_records")
+                elif unverifiable_scale:
+                    reasons.append("unverifiable_coordinate_scale")
                 elif not cross_call_ok:
                     reasons.append("cross_call_provenance_unverified")
                 elif not prov_ok:
