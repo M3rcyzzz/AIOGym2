@@ -517,3 +517,136 @@ def test_rescore_checkpoint_paths_and_cli_m2_m3_ema_and_legacy_fallback(tmp_path
         rescore_checkpoint_paths(
             [legacy_only], dev, steps=12, specs=mini_specs, unit_scale=0.10, sim_device="cpu", use_ema=True, strict_ema=True, verbose=False
         )
+
+
+def test_frozen_eval_three_layer_preflight_raw_only_and_missing_main_mean(tmp_path):
+    """Issue #161: separate identity, raw runnability, and normalization; fail fast for bench selection; keep all units."""
+    from aio.frozen_eval import (
+        format_bench_summary_line,
+        load_eval_track,
+        load_eval_track_detailed,
+        preflight_bench_suites,
+        require_selectable_bench_preflight,
+        summarize_bench_eval,
+        summarize_raw_track_result,
+    )
+    from hflash.bench.pack import freeze_pack
+    from hflash.bench.runner import PublicRunner
+    from hflash.bench.scale import BENCH_VERSION, dumps_strict
+    from hflash.control.oracle import compute_batch_sha256
+
+    packs_dir = tmp_path / "packs"
+    refs_dir = tmp_path / "refs"
+    packs_dir.mkdir()
+    refs_dir.mkdir()
+
+    # Build two small verified frozen packs: one normalizable ("synth-12x5"), one with Hold tripped on 2 units ("mech-heldout")
+    b_ok = hflash.build(4, seed=500_001, dims="12x5", device="cpu", dtype=torch.float32)
+    b_ht = hflash.build(4, seed=500_002, dims="12x5", device="cpu", dtype=torch.float32)
+    freeze_pack([b_ok], packs_dir / "synth-12x5_n4_w1.npz", suite_name="synth-12x5")
+    freeze_pack([b_ht], packs_dir / "mech-heldout_n4_w1.npz", suite_name="mech-heldout")
+
+    steps = 16
+    refs_ok = {
+        "version": BENCH_VERSION,
+        "frozen": True,
+        "suite": "synth-12x5",
+        "steps": steps,
+        "n_units": 4,
+        "n_windows": 1,
+        "unpaired": False,
+        "batch_sha256": compute_batch_sha256([b_ok]),
+        "hold_losses": [10.0, 12.0, 8.0, 9.0],
+        "oracle_losses": [1.0, 2.0, 1.5, 1.0],
+        "hold_failed": [False, False, False, False],
+        "hold_tripped": [False, False, False, False],
+    }
+    refs_ht = {
+        "version": BENCH_VERSION,
+        "frozen": True,
+        "suite": "mech-heldout",
+        "steps": steps,
+        "n_units": 4,
+        "n_windows": 1,
+        "unpaired": False,
+        "batch_sha256": compute_batch_sha256([b_ht]),
+        "hold_losses": [500.0, 10.0, 500.0, 12.0],
+        "oracle_losses": [2.0, 1.0, 3.0, 1.5],
+        "hold_failed": [False, False, False, False],
+        "hold_tripped": [True, False, True, False],
+    }
+    (refs_dir / "synth-12x5_n4_w1_s16.refs.json").write_text(dumps_strict(refs_ok), encoding="utf-8")
+    (refs_dir / "mech-heldout_n4_w1_s16.refs.json").write_text(dumps_strict(refs_ht), encoding="utf-8")
+
+    suites = (
+        ("synth-12x5", 4, "synth-12x5_n4_w1_s16.refs.json"),
+        ("mech-heldout", 4, "mech-heldout_n4_w1_s16.refs.json"),
+    )
+    cache: dict = {}
+    # Backward-compatible strict loader still rejects the Hold-tripped track
+    assert load_eval_track(refs_dir, "mech-heldout", 4, "mech-heldout_n4_w1_s16.refs.json", steps, cache) is None
+
+    # Detailed 3-layer loader separates identity+runnability from normalization
+    tr_ht = load_eval_track_detailed(refs_dir, "mech-heldout", 4, "mech-heldout_n4_w1_s16.refs.json", steps, cache)
+    assert tr_ht.identity_ok is True
+    assert tr_ht.runnable is True
+    assert tr_ht.normalizable is False
+    assert tr_ht.hold_tripped_indices == [0, 2]
+    assert tr_ht.batches is not None and tr_ht.batches[0].n == 4
+
+    # Startup preflight reports 2/2 identity, 2/2 runnable, 1/2 normalizable, selection_ready=False
+    pf = preflight_bench_suites(refs_dir, suites, steps=steps, cached_batches=cache, verbose=False)
+    assert pf["selection_ready"] is False
+    assert pf["n_identity_ok"] == 2 and pf["n_runnable"] == 2 and pf["n_normalizable"] == 1
+    assert pf["raw_only_tracks"] == ["mech-heldout"]
+    assert pf["blocking_tracks"] == ["mech-heldout"]
+
+    # Default --select-by bench MUST fail fast before training; --select-by dev continues cleanly
+    with pytest.raises(SystemExit, match="mech-heldout"):
+        require_selectable_bench_preflight(pf, select_by="bench", run_name="test-run")
+    require_selectable_bench_preflight(pf, select_by="dev", run_name="test-run")
+    require_selectable_bench_preflight(pf, select_by="bench", run_name="test-run", allow_unselectable=True)
+
+    # Raw-only rollout preserves ALL 4 units, reports first_event_steps/in_spec_pct/action_tv, and gives score=None
+    raw_res = PublicRunner().run(tr_ht.batches, Hold(), steps=steps)
+    assert raw_res.first_event_step is not None and raw_res.first_event_step.shape == (4,)
+    raw_dict = summarize_raw_track_result(raw_res, tr_ht)
+    assert raw_dict["status"] == "raw_only"
+    assert raw_dict["score"] is None and raw_dict["med"] is None
+    assert raw_dict["n_units"] == 4 and len(raw_dict["unit_losses"]) == 4
+    assert raw_dict["hold_tripped_units"] == [0, 2]
+    assert "in_spec_pct" in raw_dict and "action_tv" in raw_dict and len(raw_dict["first_event_steps"]) == 4
+
+    # Incomplete bench writes main_mean=None (never -1e9 or a partial average pretending to be complete!)
+    ev = {
+        "synth-12x5": {"status": "scored", "score": 61.5, "med": 70.0, "loss": 3.0, "safe": 100.0},
+        "mech-heldout": raw_dict,
+    }
+    meta_inc = summarize_bench_eval(ev, suites)
+    assert meta_inc["complete"] is False
+    assert meta_inc["main_mean"] is None
+    assert meta_inc["partial_main_mean"] == pytest.approx(61.5)
+    assert meta_inc["raw_only_tracks"] == ["mech-heldout"]
+    assert "mech-heldout=RAW(" in format_bench_summary_line(ev)
+
+    # Complete bench writes exact float main_mean
+    meta_ok = summarize_bench_eval(ev, suites[:1])
+    assert meta_ok["complete"] is True
+    assert meta_ok["main_mean"] == pytest.approx(61.5)
+
+    # End-to-end trainer CLI startup fails fast on default --select-by bench when frozen refs are incomplete
+    from aio.m2_train import main as m2_train_main
+
+    with pytest.raises(SystemExit, match="Aborting before training"):
+        m2_train_main([
+            "--out", str(tmp_path / "run_abort"),
+            "--refs-dir", str(refs_dir),
+            "--select-by", "bench",
+            "--eval-every", "10",
+            "--no-eval-full",
+            "--d", "32",
+            "--layers", "2",
+            "--heads", "2",
+            "--d-pair", "8",
+            "--plan-iters", "1",
+        ])

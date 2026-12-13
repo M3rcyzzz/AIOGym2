@@ -61,7 +61,16 @@ from aio.nodiff_env import (
     parse_size_weights,
 )
 from aio.train import MuonAdamW
-from aio.frozen_eval import bench_eval_id, load_eval_track, resume_best
+from aio.frozen_eval import (
+    bench_eval_id,
+    format_bench_summary_line,
+    load_eval_track_detailed,
+    preflight_bench_suites,
+    require_selectable_bench_preflight,
+    resume_best,
+    summarize_bench_eval,
+    summarize_raw_track_result,
+)
 from hflash.bench.runner import PublicRunner
 from hflash.bench.scale import per_unit_recovery
 from hflash.control.dmc import DMCSolver, StepResponseModel, effective_horizon, step_responses
@@ -1882,35 +1891,42 @@ def evaluate_aiogym_bench_v3(
     _maybe_trim_cuda_cache(device, force=True)
     results: dict[str, dict[str, float]] = {}
     for name, n_units, ref_file in suites:
-        track = load_eval_track(refs_dir, name, n_units, ref_file, steps, cached_batches)
-        if track is None:
+        track = load_eval_track_detailed(refs_dir, name, n_units, ref_file, steps, cached_batches)
+        if not track.runnable or track.batches is None:
+            print(f"[eval] Skipping {name} ({ref_file}): {track.reason}. Check the frozen pack and refs.", flush=True)
             continue
-        batches_cpu, scale = track
+        batches_cpu = track.batches
         run_batches = batches_cpu if (name.startswith("mech-") or sim_device == "cpu") else [b.to(device) for b in batches_cpu]
         ctl = DenseAPCControllerV3(policy, device=device, amp=amp)
         res = PublicRunner(unpaired=(name == "unpaired-12x5")).run(run_batches, ctl, steps=steps)
         ul = res.unit_losses.detach().cpu().numpy()
-        _, unit_sc, _ = per_unit_recovery(ul, scale.hold_losses, scale.oracle_losses, tau_floor=scale.tau_floor)
-        results[name] = {
-            "score": round(float(np.mean(unit_sc)), 2),
-            "med": round(float(np.median(unit_sc)), 2),
-            "loss": round(float(ul.mean()), 2),
-            "safe": round(float(res.safe_pct), 1),
-        }
-        if name == "synth-12x5":
-            b0 = run_batches[0]
-            P0 = b0.params(torch.zeros(b0.n, dtype=torch.long, device=b0.device), 0)
-            t0 = b0.task(torch.zeros(b0.n, dtype=torch.long, device=b0.device), 0)
-            K_abs = (
-                P0["K"][:, :, : b0.nmv].abs().float()
-                * b0.c["slew"][:, None, :].float()
-                / t0["scale"][:, :, None].float().clamp_min(1e-6)
-            )
-            K_eff = (K_abs * b0.c["rowm"][:, :, None].float() * b0.c["mvm"][:, None, :].float()).amax(dim=(1, 2)).cpu().numpy()
-            qs = np.quantile(K_eff, [0.0, 0.25, 0.5, 0.75, 1.0])
-            for qi in range(4):
-                m = (K_eff >= qs[qi]) & (K_eff <= qs[qi + 1] + (1e-5 if qi == 3 else -1e-9))
-                results[name][f"q{qi}"] = round(float(unit_sc[m].mean()), 1)
+        if track.normalizable and track.scale is not None:
+            _, unit_sc, _ = per_unit_recovery(ul, track.scale.hold_losses, track.scale.oracle_losses, tau_floor=track.scale.tau_floor)
+            results[name] = {
+                "status": "scored",
+                "score": round(float(np.mean(unit_sc)), 2),
+                "med": round(float(np.median(unit_sc)), 2),
+                "loss": round(float(ul.mean()), 2),
+                "safe": round(float(res.safe_pct), 1),
+                "in_spec_pct": round(float(res.in_spec_pct), 1),
+                "action_tv": round(float(res.mean_tv), 4),
+            }
+            if name == "synth-12x5":
+                b0 = run_batches[0]
+                P0 = b0.params(torch.zeros(b0.n, dtype=torch.long, device=b0.device), 0)
+                t0 = b0.task(torch.zeros(b0.n, dtype=torch.long, device=b0.device), 0)
+                K_abs = (
+                    P0["K"][:, :, : b0.nmv].abs().float()
+                    * b0.c["slew"][:, None, :].float()
+                    / t0["scale"][:, :, None].float().clamp_min(1e-6)
+                )
+                K_eff = (K_abs * b0.c["rowm"][:, :, None].float() * b0.c["mvm"][:, None, :].float()).amax(dim=(1, 2)).cpu().numpy()
+                qs = np.quantile(K_eff, [0.0, 0.25, 0.5, 0.75, 1.0])
+                for qi in range(4):
+                    m = (K_eff >= qs[qi]) & (K_eff <= qs[qi + 1] + (1e-5 if qi == 3 else -1e-9))
+                    results[name][f"q{qi}"] = round(float(unit_sc[m].mean()), 1)
+        else:
+            results[name] = summarize_raw_track_result(res, track)
         del run_batches, ctl
         if device.type == "cuda":
             torch.cuda.empty_cache()
@@ -2015,6 +2031,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--seed", type=int, default=20261210)
     ap.add_argument("--amp", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--prefetch-workers", type=int, default=3)
+    ap.add_argument(
+        "--allow-unselectable-bench",
+        action="store_true",
+        default=False,
+        help="Continue training for monitoring even if frozen bench inputs cannot produce a complete selectable best.pt.",
+    )
     args = ap.parse_args(argv)
     if args.eval_every < 0:
         ap.error("--eval-every must be non-negative")
@@ -2042,6 +2064,22 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
 
     eval_suites = FULL_8TRACK_SUITES_720 if args.eval_full else DEFAULT_CANARY_SUITES_720
+    eval_cache: dict[str, Any] = {}
+    if args.eval_every > 0:
+        bench_preflight = preflight_bench_suites(
+            Path(args.refs_dir),
+            eval_suites,
+            steps=720,
+            cached_batches=eval_cache,
+            verbose=True,
+        )
+        require_selectable_bench_preflight(
+            bench_preflight,
+            select_by="bench",
+            run_name="DenseAPC v3",
+            allow_unselectable=bool(args.allow_unselectable_bench),
+            dev_hint="--eval-every 0",
+        )
     best_main_id = None
     start_iter = 0
     best_main = -1e9
@@ -2124,7 +2162,6 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     prefetch = AsyncBatchPrefetcher(factory, workers=args.prefetch_workers, maxsize=6).start()
     replay: deque[dict[str, Any]] = deque(maxlen=args.replay_cap)
-    eval_cache: dict[str, Any] = {}
     metrics_f = (out_dir / "metrics.jsonl").open("a", encoding="utf-8")
     eval_f = (out_dir / "eval_history.jsonl").open("a", encoding="utf-8")
 
@@ -2376,21 +2413,29 @@ def main(argv: Optional[list[str]] = None) -> int:
                     sim_device=args.sim_device,
                 )
                 dt_ev = time.time() - t_e0
-                main_scores = [v["score"] for k, v in ev.items() if k != "unpaired-12x5"]
-                main_mean = float(np.mean(main_scores)) if main_scores else -1e9
-                ran_full = len(ev) == len(eval_suites)
+                ev_meta = summarize_bench_eval(ev, eval_suites)
+                ran_full = bool(ev_meta["complete"])
+                main_mean_opt = ev_meta["main_mean"]
                 current_id = bench_eval_id(Path(args.refs_dir), eval_suites, cached_batches=eval_cache) if ran_full else None
-                is_new_best = ran_full and (current_id != best_main_id or main_mean > best_main)
-                if is_new_best:
+                is_new_best = (
+                    ran_full
+                    and main_mean_opt is not None
+                    and (current_id != best_main_id or float(main_mean_opt) > best_main)
+                )
+                if is_new_best and main_mean_opt is not None:
                     best_main_id = current_id
-                    best_main = main_mean
+                    best_main = float(main_mean_opt)
                 ev_row = {
                     "iter": it,
                     "elapsed_min": row["elapsed_min"],
                     "env_steps": total_env_steps,
                     "complete": ran_full,
-                    "main_mean": round(main_mean, 2),
-                    "best_main": round(best_main, 2),
+                    "main_mean": main_mean_opt,
+                    "partial_main_mean": ev_meta["partial_main_mean"],
+                    "scored_tracks": ev_meta["scored_tracks"],
+                    "raw_only_tracks": ev_meta["raw_only_tracks"],
+                    "missing_tracks": ev_meta["missing_tracks"],
+                    "best_main": round(best_main, 2) if best_main > -1e8 else None,
                     "best_main_id": best_main_id,
                     "eval_source": "policy_ema" if use_ema_eval else "policy",
                     "lr": round(lr_cur, 7),
@@ -2398,15 +2443,24 @@ def main(argv: Optional[list[str]] = None) -> int:
                 }
                 eval_f.write(json.dumps(ev_row) + "\n")
                 eval_f.flush()
-                summary = " | ".join(f"{k}={v['score']:+.1f}(m{v['med']:+.0f},s{v['safe']:.0f}%)" for k, v in ev.items())
+                summary = format_bench_summary_line(ev)
                 keff_str = ""
                 if "synth-12x5" in ev and "q0" in ev["synth-12x5"]:
                     s0 = ev["synth-12x5"]
                     keff_str = f" | Keff=[{s0['q0']},{s0['q1']},{s0['q2']},{s0['q3']}]"
                 src_tag = " EMA" if use_ema_eval else ""
+                main_str = (
+                    f"{main_mean_opt:+.2f}"
+                    if main_mean_opt is not None
+                    else (
+                        f"MISSING(partial={ev_meta['partial_main_mean']:+.2f})"
+                        if ev_meta["partial_main_mean"] is not None
+                        else "MISSING"
+                    )
+                )
                 print(
                     f"*** [AIOGym Bench v3 it={it}{src_tag} | {row['elapsed_min']:.1f}m | {dt_ev:.1f}s] "
-                    f"main={main_mean:+.2f} | {summary}{keff_str}",
+                    f"main={main_str} | {summary}{keff_str}",
                     flush=True,
                 )
                 save_dense_v3_ckpt(

@@ -99,7 +99,16 @@ from aio.m3_net import (
 )
 from aio.nodiff_env import AsyncBatchPrefetcher, ReadyBatch, assert_zero_leakage
 from aio.train import MuonAdamW
-from aio.frozen_eval import bench_eval_id, load_eval_track, resume_best
+from aio.frozen_eval import (
+    bench_eval_id,
+    format_bench_summary_line,
+    load_eval_track_detailed,
+    preflight_bench_suites,
+    require_selectable_bench_preflight,
+    resume_best,
+    summarize_bench_eval,
+    summarize_raw_track_result,
+)
 from hflash.bench.runner import PublicRunner
 from hflash.bench.scale import per_unit_recovery
 from hflash.core.types import L_FAIL, ProcessBatch
@@ -1777,25 +1786,39 @@ def evaluate_aiogym_bench_m2(
                     flush=True,
                 )
                 continue
-        track = load_eval_track(refs_dir, name, n_units, ref_file, steps, cached_batches)
-        if track is None:
+        track = load_eval_track_detailed(refs_dir, name, n_units, ref_file, steps, cached_batches)
+        if not track.runnable or track.batches is None:
+            print(f"[eval] Skipping {name} ({ref_file}): {track.reason}. Check the frozen pack and refs.", flush=True)
             continue
-        batches_cpu, scale = track
+        batches_cpu = track.batches
         t_s0 = time.time()
         run_batches = batches_cpu if (name.startswith("mech-") or sim_device == "cpu") else [b.to(device) for b in batches_cpu]
         ctl = _make_controller(policy, device=device, amp=amp)
         res = PublicRunner(unpaired=(name == "unpaired-12x5")).run(run_batches, ctl, steps=steps)
         ul = res.unit_losses.detach().cpu().numpy()
-        _, unit_sc, _ = per_unit_recovery(ul, scale.hold_losses, scale.oracle_losses, tau_floor=scale.tau_floor)
-        results[name] = {
-            "score": round(float(np.mean(unit_sc)), 2),
-            "med": round(float(np.median(unit_sc)), 2),
-            "loss": round(float(ul.mean()), 2),
-            "safe": round(float(res.safe_pct), 1),
-        }
-        if (not name.startswith("mech-")) and name != "unpaired-12x5":
-            gpu_scores_main.append(results[name]["score"])
-        print(f"    [eval] {name:16s} score={results[name]['score']:+6.1f} med={results[name]['med']:+6.1f} safe={results[name]['safe']:5.1f}% ({time.time()-t_s0:.1f}s)", flush=True)
+        if track.normalizable and track.scale is not None:
+            _, unit_sc, _ = per_unit_recovery(ul, track.scale.hold_losses, track.scale.oracle_losses, tau_floor=track.scale.tau_floor)
+            results[name] = {
+                "status": "scored",
+                "score": round(float(np.mean(unit_sc)), 2),
+                "med": round(float(np.median(unit_sc)), 2),
+                "loss": round(float(ul.mean()), 2),
+                "safe": round(float(res.safe_pct), 1),
+                "in_spec_pct": round(float(res.in_spec_pct), 1),
+                "action_tv": round(float(res.mean_tv), 4),
+            }
+            if (not name.startswith("mech-")) and name != "unpaired-12x5":
+                gpu_scores_main.append(results[name]["score"])
+            print(f"    [eval] {name:16s} score={results[name]['score']:+6.1f} med={results[name]['med']:+6.1f} safe={results[name]['safe']:5.1f}% ({time.time()-t_s0:.1f}s)", flush=True)
+        else:
+            raw_sum = summarize_raw_track_result(res, track)
+            results[name] = raw_sum
+            print(
+                f"    [eval] {name:16s} RAW_ONLY loss={raw_sum['loss']:.2f} safe={raw_sum['safe']:5.1f}% "
+                f"in_spec={raw_sum['in_spec_pct']:5.1f}% tv={raw_sum['action_tv']:.3f} "
+                f"({track.reason}) ({time.time()-t_s0:.1f}s)",
+                flush=True,
+            )
         del run_batches, ctl
         if device.type == "cuda":
             torch.cuda.empty_cache()
@@ -2214,6 +2237,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         default=True,
         help="Disable automatic re-scoring of local best_dev.pt/best.pt when migrating across dev-val scoring versions.",
     )
+    ap.add_argument(
+        "--allow-unselectable-bench",
+        action="store_true",
+        default=False,
+        help="Continue training for monitoring even if frozen bench inputs cannot produce a complete selectable best.pt.",
+    )
     args = ap.parse_args(argv)
     if args.eval_every < 0:
         ap.error("--eval-every must be non-negative")
@@ -2247,6 +2276,22 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
 
     eval_suites = FULL_8TRACK_SUITES_720 if args.eval_full else DEFAULT_CANARY_SUITES_720
+    eval_cache: dict[str, Any] = {}
+    bench_preflight: Optional[dict[str, Any]] = None
+    if args.eval_every > 0:
+        bench_preflight = preflight_bench_suites(
+            Path(args.refs_dir),
+            eval_suites,
+            steps=720,
+            cached_batches=eval_cache,
+            verbose=True,
+        )
+        require_selectable_bench_preflight(
+            bench_preflight,
+            select_by=str(args.select_by),
+            run_name=str(args.name),
+            allow_unselectable=bool(args.allow_unselectable_bench),
+        )
     best_main_id = None
     dev_device = "cpu" if args.sim_device == "cpu" else device.type
     dev_scoring_cfg = dev_val_scoring_spec(steps=int(args.dev_val_steps), specs=DEV_VAL_SPECS)
@@ -2345,7 +2390,6 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     prefetch = AsyncPathologyPrefetcher(factory, workers=args.prefetch_workers, maxsize=6).start()
     replay: deque[dict[str, Any]] = deque(maxlen=args.replay_cap)
-    eval_cache: dict[str, Any] = {}
     metrics_f = (out_dir / "metrics.jsonl").open("a", encoding="utf-8")
     eval_f = (out_dir / "eval_history.jsonl").open("a", encoding="utf-8")
     for rs_row in rescore_rows:
@@ -2727,14 +2771,18 @@ def main(argv: Optional[list[str]] = None) -> int:
                     skip_mech_below_gpu_mean=(0.0 if (not in_phase2 and not is_warmup_only_eval) else None),
                 )
                 dt_ev = time.time() - t_e0
-                main_scores = [v["score"] for k, v in ev.items() if k != "unpaired-12x5"]
-                main_mean = float(np.mean(main_scores)) if main_scores else -1e9
-                ran_full = (not is_warmup_only_eval) and (len(ev) >= len(eval_suites))
+                ev_meta = summarize_bench_eval(ev, eval_suites, is_partial_suite_subset=is_warmup_only_eval)
+                ran_full = bool(ev_meta["complete"])
+                main_mean_opt = ev_meta["main_mean"]
                 current_id = bench_eval_id(Path(args.refs_dir), eval_suites, cached_batches=eval_cache) if ran_full else None
-                is_new_best = ran_full and (current_id != best_main_id or main_mean > best_main)
-                if is_new_best:
+                is_new_best = (
+                    ran_full
+                    and main_mean_opt is not None
+                    and (current_id != best_main_id or float(main_mean_opt) > best_main)
+                )
+                if is_new_best and main_mean_opt is not None:
                     best_main_id = current_id
-                    best_main = main_mean
+                    best_main = float(main_mean_opt)
                 ev_row = {
                     "kind": "bench",
                     "model": args.name,
@@ -2745,8 +2793,12 @@ def main(argv: Optional[list[str]] = None) -> int:
                     "elapsed_min": row["elapsed_min"],
                     "env_steps": total_env_steps,
                     "complete": ran_full,
-                    "main_mean": round(main_mean, 2),
-                    "best_main": round(best_main, 2),
+                    "main_mean": main_mean_opt,
+                    "partial_main_mean": ev_meta["partial_main_mean"],
+                    "scored_tracks": ev_meta["scored_tracks"],
+                    "raw_only_tracks": ev_meta["raw_only_tracks"],
+                    "missing_tracks": ev_meta["missing_tracks"],
+                    "best_main": round(best_main, 2) if best_main > -1e8 else None,
                     "best_main_id": best_main_id,
                     "best_dev": round(best_dev, 2) if best_dev > -1e8 else -1e9,
                     "best_dev_id": best_dev_id,
@@ -2761,15 +2813,24 @@ def main(argv: Optional[list[str]] = None) -> int:
                 }
                 eval_f.write(json.dumps(ev_row) + "\n")
                 eval_f.flush()
-                summary = " | ".join(f"{k}={v['score']:+.1f}(m{v['med']:+.0f},s{v['safe']:.0f}%)" for k, v in ev.items())
+                summary = format_bench_summary_line(ev)
                 cls_s = (
                     f"Classical={classical['mean']:+.1f}% "
                     f"(intD20={classical['integ_dead20']:+.0f}, d40={classical['fopdt_d40_t10']:+.0f}, d80={classical['fopdt_d80_t10']:+.0f}, "
                     f"rhp25={classical['rhp_z25_t10']:+.0f}, rhpD16={classical['rhp_z25_d16']:+.0f}, bss={classical['boiler_shrink_swell']:+.0f})"
                 )
+                main_str = (
+                    f"{main_mean_opt:+.2f}"
+                    if main_mean_opt is not None
+                    else (
+                        f"MISSING(partial={ev_meta['partial_main_mean']:+.2f})"
+                        if ev_meta["partial_main_mean"] is not None
+                        else "MISSING"
+                    )
+                )
                 print(
                     f"*** [{args.name} it={it}{' EMA' if use_ema_eval else ''} | {row['elapsed_min']:.1f}m | {dt_ev:.1f}s] "
-                    f"main={main_mean:+.2f} | {summary}\n    {cls_s}",
+                    f"main={main_str} | {summary}\n    {cls_s}",
                     flush=True,
                 )
                 save_fn(str(out_dir / "last.pt"), policy, aux, policy_ema=policy_ema, opt=opt, meta=ev_row)
