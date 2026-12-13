@@ -650,3 +650,157 @@ def test_frozen_eval_three_layer_preflight_raw_only_and_missing_main_mean(tmp_pa
             "--d-pair", "8",
             "--plan-iters", "1",
         ])
+
+
+def test_resume_dev_migration_honors_ckpt_policy_cfg_lags_and_reload_parity(tmp_path):
+    """Issue #179: trainer dev-selection migration must build each candidate from its own checkpoint
+    `policy_cfg` (not `policy_template`), deduplicate on `(arch, policy_cfg, weights)`, verify reload
+    parity before replacing files, and explicitly reject heterogeneous candidates when disallowed."""
+    from aio.dev_val import rescore_checkpoint_paths
+    from aio.m3_net import AIOM3Net, save_aio_m3_ckpt
+
+    prev_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        dev = torch.device("cpu")
+        mini_specs = (DEV_VAL_SPECS[0],)
+        tr_name = mini_specs[0]["name"]
+        custom_lags = (1, 3, 7, 11, 15, 23, 31, 47, 63, 79, 103, 128)
+        new_id = dev_eval_id(steps=72, specs=mini_specs, unit_scale=0.125, sim_device="cpu", eval_device="cpu", amp=False)
+
+        # 1. Exact M.2 & M.3 mismatched-lags repro: before == migrated == disk-reloaded on every unit!
+        for tag, net_cls, save_fn in (
+            ("m2", AIOM2Net, save_aio_m2_ckpt),
+            ("m3", AIOM3Net, save_aio_m3_ckpt),
+        ):
+            torch.manual_seed(900202)
+            run_dir = tmp_path / f"repro_{tag}"
+            run_dir.mkdir()
+            pol_ckpt = net_cls(d=32, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2, lags=custom_lags)
+            pol_tmpl = net_cls(d=32, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2)
+            assert pol_ckpt.lags != pol_tmpl.lags
+
+            leg_meta = {"best_dev": 91.0, "best_dev_id": "legacy", "iter": 66, "eval_source": "policy"}
+            ckpt_p = run_dir / "best_dev.pt"
+            save_fn(str(ckpt_p), pol_ckpt, policy_ema=None, meta=leg_meta)
+
+            shared_cache = DevValCache(steps=72)
+            rep_before = rescore_checkpoint_paths(
+                [ckpt_p], dev, steps=72, cache=shared_cache, specs=mini_specs, unit_scale=0.125,
+                sim_device="cpu", amp=False, use_ema=False, verbose=False,
+            )
+            c_before = rep_before["candidates"][0]
+
+            best_dev, _, rows = _resume_dev_selection_state(
+                dict(leg_meta),
+                best_dev_id=new_id,
+                reset_best=False,
+                start_iter=66,
+                out_dir=run_dir,
+                select_by="bench",
+                dev_val_every=60,
+                dev_val_steps=72,
+                policy_template=pol_tmpl,
+                device=dev,
+                amp=False,
+                eval_ema=False,
+                sim_device="cpu",
+                dev_val_cache=shared_cache,
+                run_name=f"repro-{tag}",
+                rescore_legacy_candidates=True,
+                specs=mini_specs,
+                unit_scale=0.125,
+                allow_cross_config=True,
+                verbose=False,
+            )
+            rep_after = rescore_checkpoint_paths(
+                [ckpt_p], dev, steps=72, cache=shared_cache, specs=mini_specs, unit_scale=0.125,
+                sim_device="cpu", amp=False, use_ema=False, verbose=False,
+            )
+            c_after = rep_after["candidates"][0]
+
+            assert len(rows) == 1
+            assert round(best_dev, 2) == c_before["dev_main"] == c_after["dev_main"]
+            assert rows[0]["policy_cfg_sha256"] == c_before["policy_cfg_sha256"] == c_after["policy_cfg_sha256"]
+            assert rows[0]["weight_sha256"] == c_before["weight_sha256"] == c_after["weight_sha256"]
+            assert rows[0]["weight_source"] == "policy" == c_after["weight_source"]
+            loss_before = c_before["audit"]["tracks"][tr_name]["candidate_losses"]
+            loss_migrated = rows[0]["dev_audit"]["tracks"][tr_name]["candidate_losses"]
+            loss_after = c_after["audit"]["tracks"][tr_name]["candidate_losses"]
+            assert loss_before == pytest.approx(loss_migrated, rel=1e-6, abs=1e-6)
+            assert loss_after == pytest.approx(loss_migrated, rel=1e-6, abs=1e-6)
+
+        # 2. Same weights + DIFFERENT lags across best_dev.pt & best.pt MUST NOT be falsely deduplicated!
+        torch.manual_seed(900202)
+        dual_dir = tmp_path / "dual_lags"
+        dual_dir.mkdir()
+        pol_a = AIOM2Net(d=32, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2, lags=custom_lags)
+        pol_b = AIOM2Net(d=32, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2)
+        pol_b.load_state_dict(pol_a.state_dict(), strict=True)  # identical parameter bytes, different non-persistent lags!
+        leg_meta = {"best_dev": 91.0, "best_dev_id": "legacy", "iter": 66, "eval_source": "policy"}
+        save_aio_m2_ckpt(str(dual_dir / "best_dev.pt"), pol_a, policy_ema=None, meta=leg_meta)
+        save_aio_m2_ckpt(str(dual_dir / "best.pt"), pol_b, policy_ema=None, meta=leg_meta)
+
+        dual_cache = DevValCache(steps=48)
+        dual_id = dev_eval_id(steps=48, specs=mini_specs, unit_scale=0.125, sim_device="cpu", eval_device="cpu", amp=False)
+        best_dual, _, dual_rows = _resume_dev_selection_state(
+            dict(leg_meta),
+            best_dev_id=dual_id,
+            reset_best=False,
+            start_iter=66,
+            out_dir=dual_dir,
+            select_by="dev",
+            dev_val_every=60,
+            dev_val_steps=48,
+            policy_template=pol_b,
+            device=dev,
+            amp=False,
+            eval_ema=False,
+            sim_device="cpu",
+            dev_val_cache=dual_cache,
+            run_name="dual-lags",
+            rescore_legacy_candidates=True,
+            specs=mini_specs,
+            unit_scale=0.125,
+            allow_cross_config=True,
+            verbose=False,
+        )
+        assert len(dual_rows) == 2
+        assert dual_rows[0]["weight_sha256"] == dual_rows[1]["weight_sha256"]
+        assert dual_rows[0]["policy_cfg_sha256"] != dual_rows[1]["policy_cfg_sha256"]
+        assert round(best_dual, 2) == max(r["dev_main"] for r in dual_rows)
+
+        # 3. When allow_cross_config=False, heterogeneous candidate is explicitly rejected & original file preserved!
+        strict_dir = tmp_path / "strict_cfg"
+        strict_dir.mkdir()
+        strict_ckpt = strict_dir / "best_dev.pt"
+        save_aio_m2_ckpt(str(strict_ckpt), pol_a, policy_ema=None, meta=leg_meta)
+        orig_bytes = strict_ckpt.read_bytes()
+        best_strict, _, strict_rows = _resume_dev_selection_state(
+            dict(leg_meta),
+            best_dev_id=dual_id,
+            reset_best=False,
+            start_iter=66,
+            out_dir=strict_dir,
+            select_by="bench",
+            dev_val_every=60,
+            dev_val_steps=48,
+            policy_template=pol_b,
+            device=dev,
+            amp=False,
+            eval_ema=False,
+            sim_device="cpu",
+            dev_val_cache=dual_cache,
+            run_name="strict-cfg",
+            rescore_legacy_candidates=True,
+            specs=mini_specs,
+            unit_scale=0.125,
+            allow_cross_config=False,
+            verbose=False,
+        )
+        assert best_strict < -1e8
+        assert len(strict_rows) == 1 and strict_rows[0]["kind"] == "dev_val_rescore_rejected"
+        assert strict_rows[0]["reason"] == "incompatible_policy_cfg"
+        assert strict_ckpt.read_bytes() == orig_bytes
+    finally:
+        torch.set_num_threads(prev_threads)
