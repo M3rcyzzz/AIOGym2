@@ -2311,3 +2311,143 @@ def test_field_adapt_atomic_resumable_state_export_restore_and_torn_provenance_r
         )
     finally:
         torch.set_num_threads(prev_threads)
+
+
+def test_field_adapt_resumable_state_rejects_window_lags_and_non_persistent_buffer_drift(tmp_path):
+    """Issue #205: restoring a verified resumable bundle onto a target network with identical state_dict
+    tensors but altered effective runtime config (window, lags, non-persistent buffers like _lag_t) or
+    legacy schema without explicit base_model_spec must be rejected before publication, naming the
+    differing field(s); only an exact config+weight match receives the approved identity."""
+    import aio.field_adapt as fa_mod
+
+    prev_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        dev = torch.device("cpu")
+        b = hflash.build(64, seed=2030182, dims=(1, 1), family="async_lab_fouling", device="cpu").select_units([11])
+        rec = FieldTelemetryRecorder(units="normalized")
+        st = hflash.reset(b)
+        obs_24: list[dict[str, torch.Tensor]] = []
+        for k in range(107):
+            obs = hflash.observe(b, st, k, units="normalized")
+            if k < 24:
+                obs_24.append({kk: vv.detach().clone() if torch.is_tensor(vv) else vv for kk, vv in obs.items()})
+            a = torch.full((1, 1), 0.12 if (k % 26 < 13) else -0.12, dtype=torch.float32)
+            rec.record(obs, a)
+            st, _ = hflash.step(b, st, a.to(dtype=b.dtype), k, calm=True)
+        z107 = rec.build_episode()
+
+        def _replay24(ctl_in) -> torch.Tensor:
+            ctl_in.reset(PublicSpec(ncv=1, nmv=1, dt=1.0, units="normalized"))
+            return torch.stack([ctl_in.act(o).detach().cpu() for o in obs_24], dim=0)
+
+        torch.manual_seed(929)
+        base_orig = AIOM2Net(
+            d=32, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2, window=160, lags=(1, 2, 4, 8, 12), max_lag=12
+        ).to(dev)
+        init_base_sd = {k: v.detach().cpu().clone() for k, v in base_orig.state_dict().items()}
+
+        lrn = OnlineFieldLearner(base_orig, rank=4, device=dev, amp=False)
+        torch.manual_seed(855)
+        rep = lrn.adapt_from_episodes([z107], ttt_steps=2, policy_steps=1, commit_id="day")
+        assert rep.promoted is True and lrn.current_version == 1
+        ref_acts = _replay24(lrn.export_deploy_bundle(merge=True, amp=False).controller)
+
+        p_state = tmp_path / "resumable_day.pt"
+        torch.save(lrn.export_resumable_state(), p_state)
+        state = torch.load(p_state, map_location="cpu", weights_only=True)
+        assert state["schema_version"] == 2
+        assert state["base_model_spec"]["policy_config"]["window"] == 160
+        assert state["base_model_spec"]["policy_config"]["lags"] == [1, 2, 4, 8, 12]
+
+        def _build_same_weight_net(*, window: int = 160, lags: tuple[int, ...] = (1, 2, 4, 8, 12)) -> AIOM2Net:
+            n = AIOM2Net(
+                d=32, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2, window=window, lags=lags, max_lag=12
+            ).to(dev)
+            n.load_state_dict(init_base_sd, strict=True)
+            return n
+
+        # 1. Exact matching config + weights restores cleanly and reproduces exact 0.0 action diff over 24 steps
+        rest_ok = OnlineFieldLearner.from_resumable_state(
+            _build_same_weight_net(window=160, lags=(1, 2, 4, 8, 12)),
+            state,
+            rank=4,
+            device=dev,
+            amp=False,
+            expected_digest=state["bundle_digest"],
+            expected_publish_id=state["publish_id"],
+            expected_version=state["version"],
+        )
+        assert rest_ok.current_version == 1 and rest_ok.current_publish_id == state["publish_id"]
+        assert float((_replay24(rest_ok.export_deploy_bundle(merge=True, amp=False).controller) - ref_acts).abs().max().item()) == 0.0
+
+        # 2. Same state_dict weights with window=160 -> 16 MUST be rejected naming policy_config.window!
+        net_win = _build_same_weight_net(window=16, lags=(1, 2, 4, 8, 12))
+        try:
+            OnlineFieldLearner.from_resumable_state(
+                net_win,
+                state,
+                rank=4,
+                device=dev,
+                amp=False,
+                expected_digest=state["bundle_digest"],
+                expected_publish_id=state["publish_id"],
+                expected_version=state["version"],
+            )
+            raise AssertionError("Expected ValueError on window=160 -> 16 mismatch")
+        except ValueError as exc:
+            assert "policy_config.window" in str(exc) and "160" in str(exc) and "16" in str(exc)
+
+        # 3. Same state_dict weights with lags=(1,2,4,8,12) -> (1,3,6,9,12) MUST be rejected naming policy_config.lags!
+        net_lags = _build_same_weight_net(window=160, lags=(1, 3, 6, 9, 12))
+        try:
+            OnlineFieldLearner.from_resumable_state(
+                net_lags,
+                state,
+                rank=4,
+                device=dev,
+                amp=False,
+                expected_digest=state["bundle_digest"],
+                expected_publish_id=state["publish_id"],
+                expected_version=state["version"],
+            )
+            raise AssertionError("Expected ValueError on lags mismatch")
+        except ValueError as exc:
+            assert "policy_config.lags" in str(exc)
+
+        # 4. Non-persistent buffer drift (blocks.1._lag_t altered in memory with unchanged .config()) rejected by digest!
+        net_buf = _build_same_weight_net(window=160, lags=(1, 2, 4, 8, 12))
+        with torch.no_grad():
+            net_buf.blocks[1]._lag_t.copy_(torch.tensor([1, 3, 6, 9, 12], dtype=net_buf.blocks[1]._lag_t.dtype))
+        try:
+            OnlineFieldLearner.from_resumable_state(
+                net_buf,
+                state,
+                rank=4,
+                device=dev,
+                amp=False,
+                expected_digest=state["bundle_digest"],
+                expected_publish_id=state["publish_id"],
+                expected_version=state["version"],
+            )
+            raise AssertionError("Expected ValueError on non-persistent buffer drift")
+        except ValueError as exc:
+            assert "base_model_digest" in str(exc)
+
+        # 5. Legacy v1 bundle missing explicit base_model_spec MUST be rejected (never silently default to target args!)
+        legacy_state = {k: v for k, v in state.items() if k != "base_model_spec"}
+        legacy_state["schema_version"] = 1
+        legacy_state["bundle_digest"] = fa_mod._resumable_bundle_digest(legacy_state)
+        try:
+            OnlineFieldLearner.from_resumable_state(
+                _build_same_weight_net(window=160, lags=(1, 2, 4, 8, 12)),
+                legacy_state,
+                rank=4,
+                device=dev,
+                amp=False,
+            )
+            raise AssertionError("Expected ValueError on legacy schema_version=1 bundle")
+        except ValueError as exc:
+            assert "schema_version" in str(exc)
+    finally:
+        torch.set_num_threads(prev_threads)

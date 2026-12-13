@@ -811,23 +811,87 @@ def _tensor_state_digest(sd: Mapping[str, torch.Tensor]) -> str:
     return h.hexdigest()
 
 
-def _base_model_identity_digest(net: nn.Module, attached_layers: Sequence[str]) -> str:
-    """Canonical SHA-256 of frozen base weights/buffers and LoRA adapter attachment topology (#201)."""
-    h = hashlib.sha256()
-    h.update(b"aio.field_adapt.base_model.v1")
-    _hash_canonical_value(h, type(net).__name__)
-    lora_spec: list[tuple[str, int, int, int, float]] = []
-    for name, mod in net.named_modules():
+def _canonicalize_plain_config(obj: Any) -> Any:
+    """Convert nested config dicts/tuples/lists into plain `weights_only=True`-safe Python primitives (#205)."""
+    if obj is None or isinstance(obj, (bool, int, float, str)):
+        return obj
+    if isinstance(obj, (list, tuple)):
+        return [_canonicalize_plain_config(x) for x in obj]
+    if isinstance(obj, Mapping):
+        return {str(k): _canonicalize_plain_config(obj[k]) for k in sorted(obj.keys(), key=lambda x: str(x))}
+    raise TypeError(f"Unsupported value type in policy config: {type(obj).__name__}")
+
+
+def _extract_base_model_spec(net: nn.Module, attached_layers: Sequence[str]) -> dict[str, Any]:
+    """Extract canonical effective base-model identity (impl, obs protocol, policy config, LoRA topology, #205)."""
+    raw = getattr(net, "_orig_mod", net)
+    if not hasattr(raw, "config") or not callable(getattr(raw, "config")):
+        raise TypeError(f"Base policy module {type(raw).__name__} must expose .config() for resumable identity")
+    is_m3 = hasattr(raw, "surprise_mod") or type(raw).__name__ == "AIOM3Net"
+    lora_topo: list[list[Any]] = []
+    for name, mod in raw.named_modules():
         if isinstance(mod, FieldLoRALinear):
-            lora_spec.append((name, int(mod.in_features), int(mod.out_features), int(mod.rank), float(mod.alpha)))
-    _hash_canonical_value(h, list(attached_layers))
-    _hash_canonical_value(h, lora_spec)
+            lora_topo.append([str(name), int(mod.in_features), int(mod.out_features), int(mod.rank), float(mod.alpha)])
+    return {
+        "model_impl": f"{type(raw).__module__}.{type(raw).__qualname__}",
+        "arch_family": "m3" if is_m3 else "m2",
+        "obs_protocol": {
+            "cf": int(CF_M2),
+            "mf": int(MF_M2),
+            "encoder": "encode_public_obs_m2.v1",
+        },
+        "policy_config": _canonicalize_plain_config(raw.config()),
+        "attached_layers": [str(x) for x in attached_layers],
+        "lora_topology": lora_topo,
+    }
+
+
+def _diff_base_model_specs(bundle_spec: Mapping[str, Any], target_spec: Mapping[str, Any]) -> list[str]:
+    """Return human-readable field-level differences between two canonical base-model specs (#205)."""
+    diffs: list[str] = []
+    top_keys = sorted(set(bundle_spec.keys()) | set(target_spec.keys()))
+    for k in top_keys:
+        if k not in bundle_spec:
+            diffs.append(f"{k} (missing in bundle)")
+            continue
+        if k not in target_spec:
+            diffs.append(f"{k} (unexpected in bundle)")
+            continue
+        bv, tv = bundle_spec[k], target_spec[k]
+        if isinstance(bv, Mapping) and isinstance(tv, Mapping):
+            sub_keys = sorted(set(bv.keys()) | set(tv.keys()))
+            for sk in sub_keys:
+                if sk not in bv:
+                    diffs.append(f"{k}.{sk} (missing in bundle)")
+                elif sk not in tv:
+                    diffs.append(f"{k}.{sk} (unexpected in bundle)")
+                elif bv[sk] != tv[sk]:
+                    diffs.append(f"{k}.{sk} (bundle={bv[sk]!r} != target={tv[sk]!r})")
+        elif bv != tv:
+            diffs.append(f"{k} (bundle={bv!r} != target={tv!r})")
+    return diffs
+
+
+def _base_model_identity_digest(net: nn.Module, attached_layers: Sequence[str]) -> str:
+    """Canonical SHA-256 of effective base config, model impl, obs protocol, LoRA topology, frozen weights,
+    and ALL persistent + non-persistent buffers (e.g., `_lag_t`, `_bin_mat`, `_rope_cos`, #201/#205)."""
+    raw = getattr(net, "_orig_mod", net)
+    h = hashlib.sha256()
+    h.update(b"aio.field_adapt.base_model.v2")
+    _hash_canonical_value(h, _extract_base_model_spec(raw, attached_layers))
+    sd = raw.state_dict()
     base_sd = {
         k: v
-        for k, v in net.state_dict().items()
+        for k, v in sd.items()
         if not (k.endswith(".lora_a") or k.endswith(".lora_b"))
     }
     _hash_canonical_value(h, base_sd)
+    non_persistent_bufs = {
+        k: v
+        for k, v in raw.named_buffers()
+        if k not in sd
+    }
+    _hash_canonical_value(h, non_persistent_bufs)
     return h.hexdigest()
 
 
@@ -1296,8 +1360,10 @@ class OnlineFieldLearner:
                 "report": None if p.report is None else _report_to_dict(p.report),
             }
 
+        base_spec = _extract_base_model_spec(snap.net, self.attached_layers)
         payload: dict[str, Any] = {
-            "schema_version": 1,
+            "schema_version": 2,
+            "base_model_spec": base_spec,
             "base_model_digest": _base_model_identity_digest(snap.net, self.attached_layers),
             "learner_config": self._learner_config_dict(),
             "version": int(snap.version),
@@ -1369,8 +1435,16 @@ class OnlineFieldLearner:
         """
         if not isinstance(state, Mapping):
             raise ValueError(f"Resumable state must be a mapping, got {type(state).__name__}")
-        if state.get("schema_version") != 1:
-            raise ValueError(f"Unsupported resumable state schema_version: {state.get('schema_version')!r}")
+        sv = state.get("schema_version")
+        if sv != 2:
+            raise ValueError(
+                f"Unsupported resumable state schema_version: {sv!r} "
+                f"(expected 2 with explicit base_model_spec; legacy checkpoints without effective policy "
+                f"config cannot inherit target constructor arguments silently)"
+            )
+        bundle_spec = state.get("base_model_spec")
+        if not isinstance(bundle_spec, Mapping) or not isinstance(bundle_spec.get("policy_config"), Mapping):
+            raise ValueError("Resumable state missing explicit base_model_spec / policy_config")
         stored_digest = state.get("bundle_digest")
         if not isinstance(stored_digest, str) or not stored_digest:
             raise ValueError("Resumable state missing bundle_digest")
@@ -1403,9 +1477,18 @@ class OnlineFieldLearner:
                         "instantiate a fresh template learner or pass allow_non_fresh_target=True"
                     )
 
+            cur_base_spec = _extract_base_model_spec(cur.net, self.attached_layers)
+            spec_diffs = _diff_base_model_specs(bundle_spec, cur_base_spec)
+            if spec_diffs:
+                raise ValueError(
+                    "Resumable state base_model_spec mismatch: " + "; ".join(spec_diffs)
+                )
+
             cur_base_dig = _base_model_identity_digest(cur.net, self.attached_layers)
             if str(state.get("base_model_digest", "")) != cur_base_dig:
-                raise ValueError("Resumable state base_model_digest does not match target base network / LoRA config")
+                raise ValueError(
+                    "Resumable state base_model_digest does not match target base weights / non-persistent buffers"
+                )
 
             cfg_in = state.get("learner_config")
             cfg_cur = self._learner_config_dict()
