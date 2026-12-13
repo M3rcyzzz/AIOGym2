@@ -511,7 +511,7 @@ def collect_base_and_tree_m2(
         else:
             obs = obs_raw
 
-        cv_f, mv_f, pair, cm, mm, s_sign = encode_public_obs_m2(obs, prev_act_pub, device=device, dtype=torch.float32)
+        cv_f, mv_f, pair, cm, mm, s_sign = encode_public_obs_m2(obs, prev_act_pub, device=device, dtype=torch.float32, units="normalized")
         priv = extract_privileged_snapshot(cur_batch, st, prev_yt, k_env, told_mask=told_dev, s_sign=s_sign, device=device)
         fr_cv, st_mv = extract_fault_targets_m2(cur_batch, st, k_env, device=device)
 
@@ -837,7 +837,7 @@ def collect_base_and_tree_m2(
                 kk: (vv[pol_idx_bk.to(vv.device)] if isinstance(vv, torch.Tensor) and vv.ndim > 0 and vv.shape[0] == BK else vv)
                 for kk, vv in obs_all.items()
             }
-            cv_p, mv_p, pair_p, cm_p, mm_p, s_sgn_p = encode_public_obs_m2(obs_pol, prev_act_pol, device=device, dtype=torch.float32)
+            cv_p, mv_p, pair_p, cm_p, mm_p, s_sgn_p = encode_public_obs_m2(obs_pol, prev_act_pol, device=device, dtype=torch.float32, units="normalized")
 
             with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp and device.type == "cuda"):
                 mu_p, lstd_p, _, _, _, sub_pol_st = policy.forward_step(cv_p, mv_p, pair_p, cm_p, mm_p, sub_pol_st)

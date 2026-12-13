@@ -253,3 +253,125 @@ def test_m3_and_m2_short_window_le_max_lag_seq_vs_step_parity():
         assert float((mu_seq - torch.stack(mus, dim=1)).abs().max().item()) < 1e-5
         assert float((hcv_seq - torch.stack(hcvs, dim=1)).abs().max().item()) < 1e-4
         assert float((zp_seq - torch.stack(zps, dim=1)).abs().max().item()) < 1e-4
+
+
+def test_explicit_obs_units_isolation_and_controller_inplace_safety():
+    """Issues #175 & #173 (controller side): explicit PublicSpec.units removes cross-plant age/is_flat leakage,
+    and in-place caller mutation of returned actions must never corrupt controller `_prev_act` memory."""
+    import hflash
+    from aio.dense_apc import DenseAPCController, DenseAPCNet, encode_public_obs
+    from aio.dense_v3 import DenseAPCControllerV3, DenseAPCNetV3
+    from aio.m2_net import AIOM2Controller, AIOM2Net, encode_public_obs_m2
+    from hflash.protocol.obs import PublicSpec, build_obs
+
+    def _packet(span: float, dt_val: float, units: str):
+        one = torch.ones(2, 2)
+        y = torch.tensor([[0.875, -0.625], [0.25, 0.75]])
+        k = one.clone()
+        k[1] = float(span)
+        return build_obs(
+            y=y,
+            prev_y=y,
+            target=0.0 * one,
+            prev_target=0.0 * one,
+            lo=-2.0 * one,
+            hi=2.0 * one,
+            scale=one,
+            cv_mask=one,
+            cv_is_tracked=one,
+            cv_is_zone=0.0 * one,
+            cv_is_dv=0.0 * one,
+            cv_known=one,
+            cv_age=torch.tensor([[2.0, 0.0], [2.0, 0.0]]),
+            cv_priority=one,
+            u=0.0 * one,
+            prev_u=0.0 * one,
+            u_lo=-k,
+            u_hi=k,
+            slew=0.125 * k,
+            mv_mask=one,
+            pairing=torch.eye(2)[None].repeat(2, 1, 1),
+            gain_sign=one,
+            dt=torch.full((2,), float(dt_val)),
+            units=units,
+        )
+
+    # 1. Neighbor MV span must NEVER alter plant 0 age_steps or is_flat under physical units (dt=0.125, 1.0, 10.0)
+    for dt_val in (0.125, 1.0, 10.0):
+        obs_a = _packet(1.0, dt_val, "physical")
+        obs_b = _packet(2.0, dt_val, "physical")
+        obs_single = {k: v[:1] for k, v in obs_a.items()}
+        for enc_fn, is_m2 in ((encode_public_obs_m2, True), (encode_public_obs, False)):
+            fa = enc_fn(obs_a, units="physical")[0][0, 0]
+            fb = enc_fn(obs_b, units="physical")[0][0, 0]
+            fs = enc_fn(obs_single, units="physical")[0][0, 0]
+            assert torch.allclose(fa, fb, atol=0.0, rtol=0.0)
+            assert torch.allclose(fa, fs, atol=0.0, rtol=0.0)
+            assert abs(float(fa[17].expm1().item()) - 2.0) < 1e-5
+            if is_m2:
+                assert float(fa[20].item()) == 0.0  # age_steps=2.0 >= 0.5 -> NOT flat!
+
+    # 2. Same physical process wrapped in normalized vs physical produces identical encoded features
+    obs_phys = _packet(2.0, 0.125, "physical")
+    obs_norm = _packet(1.0, 0.125, "normalized")
+    # For plant 0 (span=1, scale=1, target=0), normalized and physical tensors are identical EXCEPT cv_age (2 steps vs 0.25s)
+    f_phys = encode_public_obs_m2(obs_phys, units="physical")[0][0, 0]
+    f_norm = encode_public_obs_m2(obs_norm, units="normalized")[0][0, 0]
+    assert torch.allclose(f_phys, f_norm, atol=1e-6)
+
+    # 3. Byte-identical tensors with different PublicSpec.units MUST be distinguished (0.25 steps vs 2.0 steps)
+    obs_ident = _packet(1.0, 0.125, "physical")  # cv_age[0,0]=0.25, u_lo=-1, u_hi=1, band=1
+    f_as_phys = encode_public_obs_m2(obs_ident, units="physical")[0][0, 0]
+    f_as_norm = encode_public_obs_m2(obs_ident, units="normalized")[0][0, 0]
+    assert abs(float(f_as_phys[17].expm1().item()) - 2.0) < 1e-5 and float(f_as_phys[20].item()) == 0.0
+    assert abs(float(f_as_norm[17].expm1().item()) - 0.25) < 1e-5 and float(f_as_norm[20].item()) == 1.0
+
+    # 4. Controller-level check: all 4 controllers isolate neighbor span under reset(PublicSpec(..., units="physical"))
+    #    AND isolate caller in-place action mutation (`z.zero_()`) across 16 closed-loop steps (#173)
+    dev = torch.device("cpu")
+    torch.manual_seed(917264)
+    lags = (1, 2, 4, 8, 16)
+    m2 = AIOM2Net(d=32, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2, window=32, lags=lags, max_lag=16).eval()
+    m3 = AIOM3Net(d=32, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2, window=32, lags=lags, max_lag=16).eval()
+    v3 = DenseAPCNetV3(d=32, n_layers=2, n_heads=4, d_pair=16, window=32, lags=lags, pair_lags=lags).eval()
+    v1 = DenseAPCNet(d=32, n_layers=2, n_heads=4, d_pair=16, window=32, lags=lags, pair_lags=lags).eval()
+    with torch.no_grad():
+        m2.planner.mu_init[-1].weight.normal_(0.0, 0.25)
+        m3.planner.mu_init[-1].weight.normal_(0.0, 0.25)
+        v3.mu_coarse[-1].weight.normal_(0.0, 0.25)
+        v1.mu_head[-1].weight.normal_(0.0, 0.25)
+
+    for net, ctl_cls in (
+        (m2, AIOM2Controller),
+        (m3, AIOM3Controller),
+        (v3, DenseAPCControllerV3),
+        (v1, DenseAPCController),
+    ):
+        # 4a. Neighbor MV span invariance under physical units
+        for dt_val in (0.125, 1.0, 10.0):
+            c_a = ctl_cls(net, device=dev, amp=False)
+            c_b = ctl_cls(net, device=dev, amp=False)
+            spec_p = PublicSpec(ncv=2, nmv=2, dt=dt_val, units="physical")
+            c_a.reset(spec_p)
+            c_b.reset(spec_p)
+            act_a = c_a.act(_packet(1.0, dt_val, "physical"))
+            act_b = c_b.act(_packet(2.0, dt_val, "physical"))
+            assert float((act_a[0] - act_b[0]).abs().max().item()) == 0.0
+
+        # 4b. In-place mutation of returned action must NOT alter controller memory (#173)
+        b = hflash.build(2, seed=20_269_333, dims=(6, 3), family="standard_v2", device="cpu")
+        c_ref = ctl_cls(net, device=dev, amp=False)
+        c_mut = ctl_cls(net, device=dev, amp=False)
+        c_ref.reset(PublicSpec(ncv=b.ncv, nmv=b.nmv, dt=1.0, units="normalized"))
+        c_mut.reset(PublicSpec(ncv=b.ncv, nmv=b.nmv, dt=1.0, units="normalized"))
+        st = hflash.reset(b)
+        for k in range(16):
+            obs = hflash.observe(b, st, k, units="normalized", unpaired=False)
+            a_ref = c_ref.act(obs)
+            a_mut = c_mut.act(obs)
+            assert float((a_ref - a_mut).abs().max().item()) == 0.0
+            sent = a_ref.clone()
+            if k == 5:
+                sent.zero_()
+                a_mut.zero_()  # mutate returned tensor in-place!
+            st, _ = hflash.step(b, st, sent.to(b.dtype), k)

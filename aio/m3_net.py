@@ -899,19 +899,21 @@ class AIOM3Controller:
         self._states: list[Optional[PolicyStateM3]] = []
         self._prev_act: Optional[torch.Tensor] = None
         self._step_cnt: int = 0
+        self._units: Optional[str] = None
 
-    def reset(self, spec: PublicSpec) -> None:  # noqa: ARG002
+    def reset(self, spec: PublicSpec) -> None:
         self._state = None
         self._states = []
         self._prev_act = None
         self._step_cnt = 0
+        self._units = getattr(spec, "units", None)
 
     @torch.no_grad()
     def act(self, obs: Obs) -> torch.Tensor:
         ref = obs["cv_value"]
         out_dev = ref.device if isinstance(ref, torch.Tensor) else self.device
         cv_f, mv_f, pair, cm, mm, s_sign = encode_public_obs_m2(
-            obs, self._prev_act, device=self.device, dtype=torch.float32
+            obs, self._prev_act, device=self.device, dtype=torch.float32, units=self._units
         )
         unbatched = cv_f.ndim == 2
         if unbatched:
@@ -947,9 +949,9 @@ class AIOM3Controller:
             torch.cuda.synchronize(self.device)
         a_can = torch.tanh(mu.float()) * mm
         a_pub = a_can * s_sign
-        self._prev_act = a_pub[0] if unbatched else a_pub
         res = a_pub[0] if unbatched else a_pub
-        return res.to(out_dev) if res.device != out_dev else res
+        self._prev_act = res.detach().clone()
+        return res.to(out_dev) if res.device != out_dev else res.clone()
 
 
 def save_aio_m3_ckpt(
