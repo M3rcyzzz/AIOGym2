@@ -9,8 +9,11 @@ import torch
 
 import hflash
 from aio.field_adapt import (
+    ExportedDeployController,
+    FieldAdaptReport,
     FieldLoRALinear,
     FieldTelemetryRecorder,
+    IdempotencyConflictError,
     OnlineFieldLearner,
     attach_field_lora,
     extract_field_lora_state,
@@ -1485,7 +1488,9 @@ def test_field_adapt_atomic_snapshot_publish_no_hybrid_on_cancel_and_stale_rollb
         v0_net_ref = lrn_ref.net
         v0_merged_acts = _replay24(lrn_ref.export_deploy_controller(merge=True, amp=False))
         v0_unmerged_acts = _replay24(lrn_ref.export_deploy_controller(merge=False, amp=False))
-        assert lrn_ref.current_version == 0 and lrn_ref.current_commit_id == "init:v0"
+        assert lrn_ref.current_version == 0 and lrn_ref.current_publish_id.startswith("init:v0:")
+        assert lrn_ref.current_commit_id == lrn_ref.current_publish_id
+        v0_pub_ref = lrn_ref.current_publish_id
 
         # Verify normal commit NEVER calls load_field_lora_state on learner.net (zero in-place writes!)
         load_code = inspect.unwrap(load_field_lora_state).__code__
@@ -1507,9 +1512,14 @@ def test_field_adapt_atomic_snapshot_publish_no_hybrid_on_cancel_and_stale_rollb
             sys.settrace(None)
 
         assert live_writes[0] == 0
-        assert rep_ok.promoted is True and rep_ok.adapter_version == 1 and rep_ok.commit_id == cid_ok
-        assert lrn_ref.current_version == 1 and lrn_ref.current_commit_id == cid_ok
+        assert rep_ok.promoted is True and rep_ok.adapter_version == 1 and rep_ok.request_key == cid_ok
+        assert rep_ok.publish_id.startswith("pub:v1:") and rep_ok.publish_id == rep_ok.commit_id
+        assert rep_ok.publish_id != cid_ok
+        assert lrn_ref.current_version == 1 and lrn_ref.current_publish_id == rep_ok.publish_id
+        assert lrn_ref.current_commit_id == rep_ok.publish_id
         assert lrn_ref.lookup_commit(cid_ok) == rep_ok
+        assert lrn_ref.lookup_commit(rep_ok.publish_id) == rep_ok
+        assert lrn_ref.lookup_request(cid_ok) == rep_ok
         assert len(lrn_ref.history) == 1
         n_trained_v1 = len(lrn_ref._safe_trained_keys)
         assert n_trained_v1 >= 51
@@ -1614,12 +1624,13 @@ def test_field_adapt_atomic_snapshot_publish_no_hybrid_on_cancel_and_stale_rollb
                 assert len(lrn_c._safe_trained_keys) == n_trained_v1
                 looked = lrn_c.lookup_commit(cid_c)
                 assert looked is not None and looked.promoted is True and looked.adapter_version == 1
+                assert looked.request_key == cid_c and looked.publish_id == lrn_c.current_publish_id
                 post_swap_cancelled_lrn = lrn_c
-                post_swap_cid = cid_c
+                post_swap_cid = looked.publish_id
 
         # Verify versioned rollback & stale receipt rejection on BOTH normal v1 and post-swap-cancelled v1
         assert post_swap_cancelled_lrn is not None
-        for lrn_v1, cid_v1 in ((lrn_ref, cid_ok), (post_swap_cancelled_lrn, post_swap_cid)):
+        for lrn_v1, pub_v1 in ((lrn_ref, rep_ok.publish_id), (post_swap_cancelled_lrn, post_swap_cid)):
             borrowed_v1_m = lrn_v1.export_deploy_controller(merge=True, amp=False)
             borrowed_v1_u = lrn_v1.export_deploy_controller(merge=False, amp=False)
 
@@ -1629,15 +1640,16 @@ def test_field_adapt_atomic_snapshot_publish_no_hybrid_on_cancel_and_stale_rollb
             assert lrn_v1.current_version == 1
             assert float((_replay24(lrn_v1.export_deploy_controller(merge=True, amp=False)) - v1_merged_acts).abs().max().item()) == 0.0
 
-            # Stale commit_id receipt MUST also be rejected without rolling back version 1!
-            assert lrn_v1.verify_or_rollback(1.0, 2.0, expected_commit_id="init:v0") is False
+            # Stale publish_id / commit_id receipt MUST also be rejected without rolling back version 1!
+            assert lrn_v1.verify_or_rollback(1.0, 2.0, expected_commit_id=v0_pub_ref) is False
             assert (lrn_v1.last_verify_reason or "").startswith("stale_commit_id:")
             assert lrn_v1.current_version == 1
 
-            # Matching version 1 receipt atomically rolls back to v0 weights with monotonic version=2!
-            assert lrn_v1.verify_or_rollback(1.0, 2.0, expected_version=1, expected_commit_id=cid_v1) is False
+            # Matching version 1 + server publish_id receipt atomically rolls back to v0 weights with monotonic version=2!
+            assert lrn_v1.verify_or_rollback(1.0, 2.0, expected_version=1, expected_publish_id=pub_v1) is False
             assert (lrn_v1.last_verify_reason or "").startswith("regressed:")
             assert lrn_v1.current_version == 2
+            assert lrn_v1.current_publish_id.startswith("rollback:1->0:")
             assert len(lrn_v1._safe_trained_keys) == 0
             assert float((_replay24(lrn_v1.export_deploy_controller(merge=True, amp=False)) - v0_merged_acts).abs().max().item()) == 0.0
             assert float((_replay24(lrn_v1.export_deploy_controller(merge=False, amp=False)) - v0_unmerged_acts).abs().max().item()) == 0.0
@@ -1662,5 +1674,233 @@ def test_field_adapt_atomic_snapshot_publish_no_hybrid_on_cancel_and_stale_rollb
         except RuntimeError as exc:
             assert "Concurrent snapshot change" in str(exc)
         assert lrn_race.current_version == 1
+    finally:
+        torch.set_num_threads(prev_threads)
+
+
+def test_field_adapt_idempotent_retry_conflict_concurrent_submit_and_atomic_export_bundle():
+    """Issue #197: separate caller retry keys from server non-reusable publish tokens, commit the
+    idempotency ledger atomically with the snapshot, serialize concurrent writers with conflict
+    detection, and return controller + exact snapshot tags in one atomic borrow (`export_deploy_bundle`)."""
+    import inspect
+    import sys
+    import threading
+    import aio.field_adapt as fa_mod
+
+    prev_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        dev = torch.device("cpu")
+        b = hflash.build(64, seed=2030182, dims=(1, 1), family="async_lab_fouling", device="cpu").select_units([11])
+        rec = FieldTelemetryRecorder(units="normalized")
+        st = hflash.reset(b)
+        obs_24: list[dict[str, torch.Tensor]] = []
+        for k in range(140):
+            obs = hflash.observe(b, st, k, units="normalized")
+            if k < 24:
+                obs_24.append({kk: vv.detach().clone() if torch.is_tensor(vv) else vv for kk, vv in obs.items()})
+            a = torch.full((1, 1), 0.12 if (k % 26 < 13) else -0.12, dtype=torch.float32)
+            rec.record(obs, a)
+            st, _ = hflash.step(b, st, a.to(dtype=b.dtype), k, calm=True)
+        z_full = rec.build_episode()
+        z107 = z_full.slice_time(0, 107)
+        z68 = z_full.slice_time(0, 68)
+
+        def _replay24(ctl_in) -> torch.Tensor:
+            ctl_in.reset(PublicSpec(ncv=1, nmv=1, dt=1.0, units="normalized"))
+            return torch.stack([ctl_in.act(o).detach().cpu() for o in obs_24], dim=0)
+
+        def _make_learner():
+            torch.manual_seed(929)
+            net = AIOM2Net(d=32, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2, window=160, lags=(1, 2, 4, 8, 12), max_lag=12).to(dev)
+            return OnlineFieldLearner(net, rank=4, device=dev, amp=False)
+
+        # Case 1: Exact #197 repro — same commit_id retry is idempotent, conflicts rejected before training,
+        # and user key is never accepted as a server publish_id precondition!
+        lrn = _make_learner()
+        v0_acts = _replay24(lrn.export_deploy_controller(merge=True, amp=False))
+        torch.manual_seed(855)
+        rep1 = lrn.adapt_from_episodes([z107], ttt_steps=2, policy_steps=1, commit_id="campaign-01")
+        assert rep1.promoted is True and rep1.adapter_version == 1 and rep1.val_reused_samples == 0
+        assert rep1.request_key == "campaign-01"
+        assert rep1.publish_id.startswith("pub:v1:") and rep1.publish_id == rep1.commit_id != "campaign-01"
+        v1_acts = _replay24(lrn.export_deploy_controller(merge=True, amp=False))
+        assert float((v1_acts - v0_acts).abs().max().item()) > 1e-3
+
+        # Retrying identical request with same key returns stored decision (NO second promotion, NO val reuse!)
+        torch.manual_seed(855)
+        rep1_retry = lrn.adapt_from_episodes([z107], ttt_steps=2, policy_steps=1, commit_id="campaign-01")
+        assert rep1_retry == rep1
+        assert lrn.current_version == 1 and len(lrn.history) == 1
+        assert lrn.lookup_request("campaign-01") == rep1
+        assert lrn.lookup_commit(rep1.publish_id) == rep1
+
+        # Same key with different data OR different config MUST raise IdempotencyConflictError before training!
+        for bad_kwargs in (
+            dict(episodes=[z_full], ttt_steps=2, policy_steps=1, commit_id="campaign-01"),
+            dict(episodes=[z107], ttt_steps=3, policy_steps=1, commit_id="campaign-01"),
+        ):
+            try:
+                lrn.adapt_from_episodes(**bad_kwargs)
+                raise AssertionError(f"Expected IdempotencyConflictError for {bad_kwargs}")
+            except IdempotencyConflictError:
+                pass
+        assert lrn.current_version == 1 and len(lrn.history) == 1
+
+        # User retry key alone MUST NOT satisfy server publish_id / commit_id rollback precondition!
+        assert lrn.verify_or_rollback(1.0, 2.0, expected_commit_id="campaign-01") is False
+        assert (lrn.last_verify_reason or "").startswith("stale_commit_id:")
+        assert lrn.current_version == 1
+
+        # Case 2: Post-swap KeyboardInterrupt followed by identical retry & conflicting retries
+        pub_code = inspect.unwrap(OnlineFieldLearner._publish_snapshot).__code__
+        lrn_post = _make_learner()
+        fired = [False]
+
+        def _after_swap_cancel(frame, event, arg):
+            if not fired[0] and frame.f_code is pub_code and event == "return":
+                fired[0] = True
+                sys.settrace(None)
+                raise KeyboardInterrupt("post-swap cancel")
+            return _after_swap_cancel
+
+        sys.settrace(_after_swap_cancel)
+        try:
+            try:
+                torch.manual_seed(855)
+                lrn_post.adapt_from_episodes([z107], ttt_steps=2, policy_steps=1, idempotency_key="post-k1")
+                raise AssertionError("Expected KeyboardInterrupt")
+            except KeyboardInterrupt:
+                pass
+        finally:
+            sys.settrace(None)
+
+        assert fired[0] is True and lrn_post.current_version == 1 and len(lrn_post.history) == 1
+        r_retry = lrn_post.adapt_from_episodes([z107], ttt_steps=2, policy_steps=1, idempotency_key="post-k1")
+        assert r_retry.promoted is True and r_retry.adapter_version == 1 and r_retry.request_key == "post-k1"
+        assert lrn_post.current_version == 1 and len(lrn_post.history) == 1
+        for conflict_call in (
+            lambda: lrn_post.adapt_from_episodes([z_full], ttt_steps=2, policy_steps=1, idempotency_key="post-k1"),
+            lambda: lrn_post.adapt_from_episodes([z107], ttt_steps=3, policy_steps=1, idempotency_key="post-k1"),
+        ):
+            try:
+                conflict_call()
+                raise AssertionError("Expected IdempotencyConflictError after post-swap cancel")
+            except IdempotencyConflictError:
+                pass
+
+        # Case 3: Two concurrent threads submitting same new key "campaign-02" on z_full -> 1 promotion + 1 replay;
+        # stale v1 publish_id (even without expected_version!) rejected; valid v2 rollback succeeds;
+        # retrying "campaign-02" after rollback does NOT reactivate v2; rejected candidate key replays once!
+        barrier = threading.Barrier(2)
+        results: list[Optional[FieldAdaptReport]] = [None, None]
+        errors: list[BaseException] = []
+
+        def _submit(slot: int) -> None:
+            try:
+                barrier.wait(timeout=5.0)
+                torch.manual_seed(855)
+                results[slot] = lrn.adapt_from_episodes([z_full], ttt_steps=2, policy_steps=1, idempotency_key="campaign-02")
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+
+        t0 = threading.Thread(target=_submit, args=(0,))
+        t1 = threading.Thread(target=_submit, args=(1,))
+        t0.start()
+        t1.start()
+        t0.join(timeout=30.0)
+        t1.join(timeout=30.0)
+        assert not errors, f"Concurrent submit error: {errors}"
+        assert results[0] is not None and results[0] == results[1]
+        rep2 = results[0]
+        assert rep2.promoted is True and rep2.adapter_version == 2 and rep2.request_key == "campaign-02"
+        assert rep2.publish_id != rep1.publish_id
+        assert lrn.current_version == 2 and len(lrn.history) == 2
+        v2_acts = _replay24(lrn.export_deploy_controller(merge=True, amp=False))
+        assert float((v2_acts - v1_acts).abs().max().item()) > 1e-4
+
+        # Delayed v1 receipt (EVEN WITH expected_commit_id ONLY!) MUST be rejected and preserve v2!
+        assert lrn.verify_or_rollback(1.0, 2.0, expected_commit_id=rep1.commit_id) is False
+        assert (lrn.last_verify_reason or "").startswith("stale_commit_id:")
+        assert lrn.current_version == 2
+        assert lrn.verify_or_rollback(1.0, 2.0, expected_publish_id=rep1.publish_id) is False
+        assert (lrn.last_verify_reason or "").startswith("stale_publish_id:")
+        assert lrn.current_version == 2
+
+        # Valid v2 rollback switches to v1 weights with monotonic version=3 & rollback:* publish_id
+        assert lrn.verify_or_rollback(1.0, 2.0, expected_version=2, expected_publish_id=rep2.publish_id) is False
+        assert (lrn.last_verify_reason or "").startswith("regressed:")
+        assert lrn.current_version == 3 and lrn.current_publish_id.startswith("rollback:2->1:")
+        assert float((_replay24(lrn.export_deploy_controller(merge=True, amp=False)) - v1_acts).abs().max().item()) == 0.0
+
+        # Retrying "campaign-02" after rollback MUST NOT re-activate v2 (returns original rep2, active stays v3/v1!)
+        rep2_after_rb = lrn.adapt_from_episodes([z_full], ttt_steps=2, policy_steps=1, idempotency_key="campaign-02")
+        assert rep2_after_rb == rep2
+        assert lrn.current_version == 3 and len(lrn.history) == 2
+        assert float((_replay24(lrn.export_deploy_controller(merge=True, amp=False)) - v1_acts).abs().max().item()) == 0.0
+
+        # Rejected candidate (z68, holdout seen in v1 training) with key "rej-k3" records ONCE and replays idempotently
+        torch.manual_seed(855)
+        rep_rej1 = lrn.adapt_from_episodes([z68], ttt_steps=2, policy_steps=1, idempotency_key="rej-k3")
+        assert rep_rej1.promoted is False and rep_rej1.reason == "unverifiable:holdout_seen_in_prior_training"
+        assert rep_rej1.publish_id.startswith("rej:v3:") and len(lrn.history) == 3 and lrn.current_version == 3
+        rep_rej2 = lrn.adapt_from_episodes([z68], ttt_steps=2, policy_steps=1, idempotency_key="rej-k3")
+        assert rep_rej2 == rep_rej1 and len(lrn.history) == 3 and lrn.current_version == 3
+        assert lrn.verify_or_rollback(1.0, 2.0, expected_publish_id=rep_rej1.publish_id) is False
+        assert (lrn.last_verify_reason or "").startswith("stale_publish_id:")
+
+        # Case 4: Exact #197 Comment #1 concurrent export interleaving via `export_deploy_bundle`!
+        lrn_exp = _make_learner()
+        v0_pub_exp = lrn_exp.current_publish_id
+        in_merge = threading.Event()
+        resume_merge = threading.Event()
+        orig_merge = fa_mod.merge_field_lora
+        exp_holder: list[Optional[ExportedDeployController]] = [None]
+        exp_errs: list[BaseException] = []
+
+        def _paused_merge(net_in, inplace=False):
+            in_merge.set()
+            assert resume_merge.wait(timeout=15.0), "Timed out waiting for concurrent promotion"
+            return orig_merge(net_in, inplace=inplace)
+
+        def _reader() -> None:
+            try:
+                exp_holder[0] = lrn_exp.export_deploy_bundle(merge=True, amp=False)
+            except BaseException as exc:  # pragma: no cover
+                exp_errs.append(exc)
+
+        fa_mod.merge_field_lora = _paused_merge
+        try:
+            rt = threading.Thread(target=_reader)
+            rt.start()
+            assert in_merge.wait(timeout=10.0), "Reader did not enter merge_field_lora"
+            # While reader is paused inside merge_field_lora (lock-free!), writer promotes v0 -> v1!
+            torch.manual_seed(855)
+            rep_v1_exp = lrn_exp.adapt_from_episodes([z107], ttt_steps=2, policy_steps=1, idempotency_key="exp-v1")
+            assert rep_v1_exp.promoted is True and lrn_exp.current_version == 1
+            v1_exp_acts = _replay24(lrn_exp.export_deploy_controller(merge=False, amp=False))
+            resume_merge.set()
+            rt.join(timeout=15.0)
+        finally:
+            fa_mod.merge_field_lora = orig_merge
+
+        assert not exp_errs and exp_holder[0] is not None
+        bundle = exp_holder[0]
+        # Bundle carries v0 controller AND v0 snapshot tags (NOT v1's!)
+        assert bundle.adapter_version == 0 and bundle.publish_id == v0_pub_exp and bundle.commit_id == v0_pub_exp
+        assert float((_replay24(bundle.controller) - v0_acts).abs().max().item()) == 0.0
+        # Late verification using bundle's exact bound tags MUST be rejected as stale, leaving v1 untouched!
+        assert (
+            lrn_exp.verify_or_rollback(
+                1.0,
+                2.0,
+                expected_version=bundle.adapter_version,
+                expected_publish_id=bundle.publish_id,
+            )
+            is False
+        )
+        assert (lrn_exp.last_verify_reason or "").startswith("stale_version:")
+        assert lrn_exp.current_version == 1
+        assert float((_replay24(lrn_exp.export_deploy_controller(merge=False, amp=False)) - v1_exp_acts).abs().max().item()) == 0.0
     finally:
         torch.set_num_threads(prev_threads)
