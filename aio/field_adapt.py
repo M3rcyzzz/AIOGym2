@@ -765,6 +765,144 @@ class _PublishedAdapterSnapshot:
         return None
 
 
+def _hash_canonical_value(h: "hashlib._Hash", obj: Any) -> None:
+    """Deterministically hash Python primitives, containers, and torch.Tensors (including NaN floats, #201)."""
+    if obj is None:
+        h.update(b"N")
+    elif isinstance(obj, bool):
+        h.update(b"B1" if obj else b"B0")
+    elif isinstance(obj, int):
+        b_int = str(obj).encode("ascii")
+        h.update(b"I" + struct.pack("<Q", len(b_int)) + b_int)
+    elif isinstance(obj, float):
+        h.update(b"F" + struct.pack("<d", obj))
+    elif isinstance(obj, str):
+        b_str = obj.encode("utf-8")
+        h.update(b"S" + struct.pack("<Q", len(b_str)) + b_str)
+    elif torch.is_tensor(obj):
+        t_cpu = obj.detach().cpu().contiguous()
+        dt_b = str(t_cpu.dtype).encode("utf-8")
+        h.update(b"T" + struct.pack("<Q", len(dt_b)) + dt_b + struct.pack("<Q", t_cpu.ndim))
+        for dim_sz in t_cpu.shape:
+            h.update(struct.pack("<Q", int(dim_sz)))
+        if t_cpu.numel() > 0:
+            raw = t_cpu.reshape(-1).view(torch.uint8).numpy().tobytes()
+            h.update(struct.pack("<Q", len(raw)) + raw)
+        else:
+            h.update(struct.pack("<Q", 0))
+    elif isinstance(obj, (list, tuple)):
+        h.update((b"L" if isinstance(obj, list) else b"P") + struct.pack("<Q", len(obj)))
+        for item in obj:
+            _hash_canonical_value(h, item)
+    elif isinstance(obj, Mapping):
+        keys = sorted(obj.keys(), key=lambda x: str(x))
+        h.update(b"D" + struct.pack("<Q", len(keys)))
+        for k in keys:
+            _hash_canonical_value(h, str(k))
+            _hash_canonical_value(h, obj[k])
+    else:
+        raise TypeError(f"Unsupported type in canonical resumable bundle digest: {type(obj).__name__}")
+
+
+def _tensor_state_digest(sd: Mapping[str, torch.Tensor]) -> str:
+    h = hashlib.sha256()
+    h.update(b"aio.field_adapt.tensor_state.v1")
+    _hash_canonical_value(h, dict(sd))
+    return h.hexdigest()
+
+
+def _base_model_identity_digest(net: nn.Module, attached_layers: Sequence[str]) -> str:
+    """Canonical SHA-256 of frozen base weights/buffers and LoRA adapter attachment topology (#201)."""
+    h = hashlib.sha256()
+    h.update(b"aio.field_adapt.base_model.v1")
+    _hash_canonical_value(h, type(net).__name__)
+    lora_spec: list[tuple[str, int, int, int, float]] = []
+    for name, mod in net.named_modules():
+        if isinstance(mod, FieldLoRALinear):
+            lora_spec.append((name, int(mod.in_features), int(mod.out_features), int(mod.rank), float(mod.alpha)))
+    _hash_canonical_value(h, list(attached_layers))
+    _hash_canonical_value(h, lora_spec)
+    base_sd = {
+        k: v
+        for k, v in net.state_dict().items()
+        if not (k.endswith(".lora_a") or k.endswith(".lora_b"))
+    }
+    _hash_canonical_value(h, base_sd)
+    return h.hexdigest()
+
+
+def _report_to_dict(rep: FieldAdaptReport) -> dict[str, Any]:
+    return {
+        "promoted": bool(rep.promoted),
+        "reason": str(rep.reason),
+        "ttt_loss_before": float(rep.ttt_loss_before),
+        "ttt_loss_after": float(rep.ttt_loss_after),
+        "val_ttt_before": float(rep.val_ttt_before),
+        "val_ttt_after": float(rep.val_ttt_after),
+        "imag_cost_before": float(rep.imag_cost_before),
+        "imag_cost_after": float(rep.imag_cost_after),
+        "mean_delta_a": float(rep.mean_delta_a),
+        "n_episodes": int(rep.n_episodes),
+        "n_steps": int(rep.n_steps),
+        "holdout_verified": bool(rep.holdout_verified),
+        "val_steps": int(rep.val_steps),
+        "val_response_pairs": int(rep.val_response_pairs),
+        "val_unique_samples": int(rep.val_unique_samples),
+        "val_covered_channels": int(rep.val_covered_channels),
+        "val_active_channels": int(rep.val_active_channels),
+        "val_covered_units": int(rep.val_covered_units),
+        "val_active_units": int(rep.val_active_units),
+        "val_unit_coverage": copy.deepcopy(list(rep.val_unit_coverage)),
+        "cross_episode_independence_verified": bool(rep.cross_episode_independence_verified),
+        "val_reused_samples": int(rep.val_reused_samples),
+        "val_ancestor_trained_samples": int(rep.val_ancestor_trained_samples),
+        "adapter_version": int(rep.adapter_version),
+        "commit_id": str(rep.commit_id),
+        "publish_id": str(rep.publish_id),
+        "request_key": None if rep.request_key is None else str(rep.request_key),
+    }
+
+
+def _report_from_dict(d: Mapping[str, Any]) -> FieldAdaptReport:
+    return FieldAdaptReport(
+        promoted=bool(d["promoted"]),
+        reason=str(d["reason"]),
+        ttt_loss_before=float(d["ttt_loss_before"]),
+        ttt_loss_after=float(d["ttt_loss_after"]),
+        val_ttt_before=float(d["val_ttt_before"]),
+        val_ttt_after=float(d["val_ttt_after"]),
+        imag_cost_before=float(d["imag_cost_before"]),
+        imag_cost_after=float(d["imag_cost_after"]),
+        mean_delta_a=float(d["mean_delta_a"]),
+        n_episodes=int(d["n_episodes"]),
+        n_steps=int(d["n_steps"]),
+        holdout_verified=bool(d["holdout_verified"]),
+        val_steps=int(d["val_steps"]),
+        val_response_pairs=int(d["val_response_pairs"]),
+        val_unique_samples=int(d["val_unique_samples"]),
+        val_covered_channels=int(d["val_covered_channels"]),
+        val_active_channels=int(d["val_active_channels"]),
+        val_covered_units=int(d["val_covered_units"]),
+        val_active_units=int(d["val_active_units"]),
+        val_unit_coverage=copy.deepcopy(list(d["val_unit_coverage"])),
+        cross_episode_independence_verified=bool(d["cross_episode_independence_verified"]),
+        val_reused_samples=int(d["val_reused_samples"]),
+        val_ancestor_trained_samples=int(d["val_ancestor_trained_samples"]),
+        adapter_version=int(d["adapter_version"]),
+        commit_id=str(d["commit_id"]),
+        publish_id=str(d["publish_id"]),
+        request_key=None if d.get("request_key") is None else str(d["request_key"]),
+    )
+
+
+def _resumable_bundle_digest(payload: Mapping[str, Any]) -> str:
+    h = hashlib.sha256()
+    h.update(b"aio.field_adapt.resumable_bundle.v1")
+    body = {k: v for k, v in payload.items() if k != "bundle_digest"}
+    _hash_canonical_value(h, body)
+    return h.hexdigest()
+
+
 class OnlineFieldLearner:
     """Safe zero-Oracle on-site online self-adaptation engine for `AIOM2Net`.
 
@@ -1069,7 +1207,12 @@ class OnlineFieldLearner:
             self._current = new_snap
 
     def extract_provenance_state(self) -> dict[str, Any]:
-        """Serialize approved training & holdout provenance sets alongside portable LoRA weights (#193)."""
+        """Serialize approved training & holdout provenance sets bound to the current LoRA digest (#193/#201).
+
+        Note: for full resumable checkpointing (weights + TTT head + rollback parent + provenance +
+        idempotency ledger + history from one single atomic snapshot), use `export_resumable_state()` /
+        `load_resumable_state()`.
+        """
         with self._commit_lock:
             snap = self._current
         prev_tk = snap.parent.trained_keys if snap.parent is not None else snap.trained_keys
@@ -1077,17 +1220,29 @@ class OnlineFieldLearner:
             "safe_trained_keys": sorted(snap.trained_keys),
             "prev_safe_trained_keys": sorted(prev_tk),
             "seen_val_sample_keys": sorted(snap.seen_val_sample_keys),
+            "lora_state_digest": _tensor_state_digest(snap.lora_state),
+            "publish_id": snap.publish_id,
+            "adapter_version": int(snap.version),
         }
 
     def load_provenance_state(self, state: Mapping[str, Any]) -> None:
-        """Restore serialized training & holdout provenance sets atomically."""
+        """Restore serialized training & holdout provenance sets, verifying same-generation LoRA digest (#193/#201)."""
         safe_tk = frozenset((str(a), str(b), int(c)) for a, b, c in state.get("safe_trained_keys", ()))
         prev_tk = frozenset((str(a), str(b), int(c)) for a, b, c in state.get("prev_safe_trained_keys", ()))
         seen_val = frozenset((str(a), str(b), int(c), int(d)) for a, b, c, d in state.get("seen_val_sample_keys", ()))
+        exp_lora_dig = state.get("lora_state_digest")
         with self._write_lock:
             with self._commit_lock:
                 cur = self._current
                 lora_now = extract_field_lora_state(cur.net)
+                if exp_lora_dig is not None:
+                    live_dig = _tensor_state_digest(lora_now)
+                    if str(exp_lora_dig) != live_dig:
+                        raise ValueError(
+                            "Provenance/LoRA generation mismatch: provenance state was captured from a "
+                            "different adapter generation than the loaded LoRA weights; use "
+                            "export_resumable_state()/load_resumable_state() for atomic checkpointing."
+                        )
                 ttt_now = {k: v.detach().cpu().clone() for k, v in cur.ttt_head.state_dict().items()}
                 new_parent = cur.parent
                 if prev_tk and new_parent is not None:
@@ -1100,6 +1255,296 @@ class OnlineFieldLearner:
                     seen_val_sample_keys=seen_val,
                     parent=new_parent,
                 )
+
+    def _learner_config_dict(self) -> dict[str, float]:
+        return {
+            "lr_ttt": float(self.lr_ttt),
+            "lr_policy": float(self.lr_policy),
+            "kl_coef": float(self.kl_coef),
+            "awr_coef": float(self.awr_coef),
+            "imag_coef": float(self.imag_coef),
+            "max_delta_a": float(self.max_delta_a),
+        }
+
+    def export_resumable_state(self) -> dict[str, Any]:
+        """Atomically capture a self-verifying resumable learner checkpoint from ONE published snapshot (#201).
+
+        Borrows `self._current` briefly under `_commit_lock`, then clones tensors and computes canonical
+        SHA-256 integrity digests outside the lock (so concurrent promotions/rollbacks never tear the
+        exported state). Includes frozen base-model & LoRA topology digest, learner hyperparameters,
+        LoRA weights, World-TTT head, rollback parent snapshot, training & holdout provenance sets,
+        idempotency ledger, and decision history — all stored as plain Python primitives + detached CPU
+        tensors compatible with `torch.save` / `torch.load(..., weights_only=True)`.
+
+        Scope: single-instance continuation assumes the prior publisher instance has stopped publishing;
+        cross-instance distributed fencing is outside single-process memory semantics.
+        """
+        with self._commit_lock:
+            snap = self._current
+            last_verify = self.last_verify_reason
+
+        parent_blob: Optional[dict[str, Any]] = None
+        if snap.parent is not None:
+            p = snap.parent
+            parent_blob = {
+                "version": int(p.version),
+                "publish_id": str(p.publish_id),
+                "request_key": p.request_key,
+                "lora_state": {k: v.detach().cpu().clone() for k, v in p.lora_state.items()},
+                "ttt_state": {k: v.detach().cpu().clone() for k, v in p.ttt_state.items()},
+                "trained_keys": [tuple(k) for k in sorted(p.trained_keys)],
+                "report": None if p.report is None else _report_to_dict(p.report),
+            }
+
+        payload: dict[str, Any] = {
+            "schema_version": 1,
+            "base_model_digest": _base_model_identity_digest(snap.net, self.attached_layers),
+            "learner_config": self._learner_config_dict(),
+            "version": int(snap.version),
+            "publish_id": str(snap.publish_id),
+            "request_key": snap.request_key,
+            "last_verify_reason": last_verify,
+            "lora_state": {k: v.detach().cpu().clone() for k, v in snap.lora_state.items()},
+            "ttt_state": {k: v.detach().cpu().clone() for k, v in snap.ttt_state.items()},
+            "last_candidate_lora": {k: v.detach().cpu().clone() for k, v in snap.last_candidate_lora.items()},
+            "trained_keys": [tuple(k) for k in sorted(snap.trained_keys)],
+            "seen_val_sample_keys": [tuple(k) for k in sorted(snap.seen_val_sample_keys)],
+            "history": [_report_to_dict(r) for r in snap.history],
+            "idempotency_records": [
+                {
+                    "user_key": str(rec.user_key),
+                    "request_digest": str(rec.request_digest),
+                    "report": _report_to_dict(rec.report),
+                }
+                for rec in snap.idempotency_records
+            ],
+            "parent": parent_blob,
+        }
+        payload["bundle_digest"] = _resumable_bundle_digest(payload)
+        return payload
+
+    @staticmethod
+    def _validate_tensor_dict_exact(
+        actual: Any,
+        template: Mapping[str, torch.Tensor],
+        *,
+        label: str,
+    ) -> dict[str, torch.Tensor]:
+        if not isinstance(actual, Mapping):
+            raise ValueError(f"{label}: expected tensor mapping, got {type(actual).__name__}")
+        actual_keys = set(actual.keys())
+        expected_keys = set(template.keys())
+        if actual_keys != expected_keys:
+            missing = sorted(expected_keys - actual_keys)
+            extra = sorted(actual_keys - expected_keys)
+            raise ValueError(f"{label}: key mismatch (missing={missing[:5]}, extra={extra[:5]})")
+        out: dict[str, torch.Tensor] = {}
+        for k in sorted(expected_keys):
+            v = actual[k]
+            ref = template[k]
+            if not torch.is_tensor(v):
+                raise ValueError(f"{label}[{k!r}]: expected Tensor, got {type(v).__name__}")
+            if tuple(v.shape) != tuple(ref.shape):
+                raise ValueError(f"{label}[{k!r}]: shape mismatch {tuple(v.shape)} != {tuple(ref.shape)}")
+            if v.dtype != ref.dtype:
+                raise ValueError(f"{label}[{k!r}]: dtype mismatch {v.dtype} != {ref.dtype}")
+            out[k] = v.detach().cpu().clone()
+        return out
+
+    def load_resumable_state(
+        self,
+        state: Mapping[str, Any],
+        *,
+        expected_digest: Optional[str] = None,
+        expected_publish_id: Optional[str] = None,
+        expected_version: Optional[int] = None,
+        allow_non_fresh_target: bool = False,
+    ) -> None:
+        """Strictly validate and atomically restore a resumable state bundle onto isolated candidate clones (#201).
+
+        Checks fresh-template guard, schema version, canonical `bundle_digest`, optional caller-held
+        `(expected_digest, expected_publish_id, expected_version)` pins, frozen base-model & LoRA
+        topology digest, learner hyperparameters, and exact tensor keys/shapes/dtypes BEFORE swapping
+        `self._current`. Any failure leaves this learner completely untouched.
+        """
+        if not isinstance(state, Mapping):
+            raise ValueError(f"Resumable state must be a mapping, got {type(state).__name__}")
+        if state.get("schema_version") != 1:
+            raise ValueError(f"Unsupported resumable state schema_version: {state.get('schema_version')!r}")
+        stored_digest = state.get("bundle_digest")
+        if not isinstance(stored_digest, str) or not stored_digest:
+            raise ValueError("Resumable state missing bundle_digest")
+        calc_digest = _resumable_bundle_digest(state)
+        if stored_digest != calc_digest:
+            raise ValueError("Resumable state integrity check failed (bundle_digest mismatch)")
+        if expected_digest is not None and stored_digest != str(expected_digest):
+            raise ValueError(f"Resumable state bundle_digest mismatch: expected={expected_digest}, got={stored_digest}")
+        pub_id = str(state["publish_id"])
+        ver = int(state["version"])
+        if expected_publish_id is not None and pub_id != str(expected_publish_id):
+            raise ValueError(f"Resumable state publish_id mismatch: expected={expected_publish_id}, got={pub_id}")
+        if expected_version is not None:
+            if isinstance(expected_version, bool) or ver != int(expected_version):
+                raise ValueError(f"Resumable state version mismatch: expected={expected_version}, got={ver}")
+
+        with self._write_lock:
+            with self._commit_lock:
+                cur = self._current
+            if not allow_non_fresh_target:
+                if (
+                    cur.version != 0
+                    or len(cur.history) > 0
+                    or len(cur.trained_keys) > 0
+                    or len(cur.idempotency_records) > 0
+                    or len(cur.seen_val_sample_keys) > 0
+                ):
+                    raise ValueError(
+                        "Cannot restore resumable state into an already-used OnlineFieldLearner; "
+                        "instantiate a fresh template learner or pass allow_non_fresh_target=True"
+                    )
+
+            cur_base_dig = _base_model_identity_digest(cur.net, self.attached_layers)
+            if str(state.get("base_model_digest", "")) != cur_base_dig:
+                raise ValueError("Resumable state base_model_digest does not match target base network / LoRA config")
+
+            cfg_in = state.get("learner_config")
+            cfg_cur = self._learner_config_dict()
+            if not isinstance(cfg_in, Mapping) or set(cfg_in.keys()) != set(cfg_cur.keys()):
+                raise ValueError("Resumable state learner_config keys mismatch")
+            for ck, cv in cfg_cur.items():
+                val_in = float(cfg_in[ck])
+                if not (math.isfinite(val_in) and math.isclose(val_in, cv, rel_tol=0.0, abs_tol=1e-12)):
+                    raise ValueError(f"Resumable state learner_config[{ck!r}] mismatch: {val_in} != {cv}")
+
+            # Stage and strictly validate EVERY tensor on isolated clones before publishing
+            lora_tmpl = extract_field_lora_state(cur.net)
+            ttt_tmpl = {k: v.detach().cpu() for k, v in cur.ttt_head.state_dict().items()}
+            lora_sd = self._validate_tensor_dict_exact(state.get("lora_state"), lora_tmpl, label="lora_state")
+            ttt_sd = self._validate_tensor_dict_exact(state.get("ttt_state"), ttt_tmpl, label="ttt_state")
+            last_cand_sd = self._validate_tensor_dict_exact(
+                state.get("last_candidate_lora"), lora_tmpl, label="last_candidate_lora"
+            )
+
+            cand_net = copy.deepcopy(cur.net).to(self.device)
+            cand_ttt = copy.deepcopy(cur.ttt_head).to(self.device)
+            load_field_lora_state(cand_net, lora_sd)
+            cand_ttt.load_state_dict({k: v.to(self.device) for k, v in ttt_sd.items()}, strict=True)
+            for p in field_lora_parameters(cand_net):
+                p.requires_grad_(True)
+            for p in cand_ttt.parameters():
+                p.requires_grad_(True)
+            cand_net.eval()
+            cand_ttt.eval()
+
+            trained_keys = frozenset((str(a), str(b), int(c)) for a, b, c in state["trained_keys"])
+            seen_val_keys = frozenset((str(a), str(b), int(c), int(d)) for a, b, c, d in state["seen_val_sample_keys"])
+            history = tuple(_report_from_dict(r) for r in state["history"])
+            idem_records = tuple(
+                _IdempotencyRecord(
+                    user_key=str(rec["user_key"]),
+                    request_digest=str(rec["request_digest"]),
+                    report=_report_from_dict(rec["report"]),
+                )
+                for rec in state["idempotency_records"]
+            )
+
+            parent_snap: Optional[_PublishedAdapterSnapshot] = None
+            p_raw = state.get("parent")
+            if p_raw is not None:
+                if not isinstance(p_raw, Mapping):
+                    raise ValueError("Resumable state parent must be a mapping or None")
+                p_lora_sd = self._validate_tensor_dict_exact(p_raw.get("lora_state"), lora_tmpl, label="parent.lora_state")
+                p_ttt_sd = self._validate_tensor_dict_exact(p_raw.get("ttt_state"), ttt_tmpl, label="parent.ttt_state")
+                p_net = copy.deepcopy(cur.net).to(self.device)
+                p_ttt = copy.deepcopy(cur.ttt_head).to(self.device)
+                load_field_lora_state(p_net, p_lora_sd)
+                p_ttt.load_state_dict({k: v.to(self.device) for k, v in p_ttt_sd.items()}, strict=True)
+                for p_par in field_lora_parameters(p_net):
+                    p_par.requires_grad_(True)
+                for p_par in p_ttt.parameters():
+                    p_par.requires_grad_(True)
+                p_net.eval()
+                p_ttt.eval()
+                p_rep = None if p_raw.get("report") is None else _report_from_dict(p_raw["report"])
+                parent_snap = _PublishedAdapterSnapshot(
+                    version=int(p_raw["version"]),
+                    publish_id=str(p_raw["publish_id"]),
+                    request_key=None if p_raw.get("request_key") is None else str(p_raw["request_key"]),
+                    net=p_net,
+                    ttt_head=p_ttt,
+                    lora_state=p_lora_sd,
+                    ttt_state=p_ttt_sd,
+                    last_candidate_lora=p_lora_sd,
+                    trained_keys=frozenset((str(a), str(b), int(c)) for a, b, c in p_raw["trained_keys"]),
+                    seen_val_sample_keys=seen_val_keys,
+                    history=history,
+                    idempotency_records=idem_records,
+                    parent=None,
+                    report=p_rep,
+                )
+
+            cur_report = next((r for r in reversed(history) if r.publish_id == pub_id), None)
+            restored_snap = _PublishedAdapterSnapshot(
+                version=ver,
+                publish_id=pub_id,
+                request_key=None if state.get("request_key") is None else str(state["request_key"]),
+                net=cand_net,
+                ttt_head=cand_ttt,
+                lora_state=lora_sd,
+                ttt_state=ttt_sd,
+                last_candidate_lora=last_cand_sd,
+                trained_keys=trained_keys,
+                seen_val_sample_keys=seen_val_keys,
+                history=history,
+                idempotency_records=idem_records,
+                parent=parent_snap,
+                report=cur_report,
+            )
+            self._publish_snapshot(cur, restored_snap)
+            self.last_verify_reason = (
+                None if state.get("last_verify_reason") is None else str(state["last_verify_reason"])
+            )
+
+    @classmethod
+    def from_resumable_state(
+        cls,
+        net: AIOM2Net,
+        state: Mapping[str, Any],
+        *,
+        rank: int = 8,
+        alpha: float = 16.0,
+        scope: str = "planner_and_memory",
+        device: Optional[torch.device] = None,
+        amp: bool = False,
+        expected_digest: Optional[str] = None,
+        expected_publish_id: Optional[str] = None,
+        expected_version: Optional[int] = None,
+    ) -> "OnlineFieldLearner":
+        """Construct a fresh `OnlineFieldLearner` on `net` and strictly restore a verified resumable bundle (#201)."""
+        if not isinstance(state, Mapping) or not isinstance(state.get("learner_config"), Mapping):
+            raise ValueError("Invalid resumable state bundle: missing learner_config")
+        cfg = state["learner_config"]
+        learner = cls(
+            net,
+            rank=rank,
+            alpha=alpha,
+            scope=scope,
+            lr_ttt=float(cfg["lr_ttt"]),
+            lr_policy=float(cfg["lr_policy"]),
+            kl_coef=float(cfg["kl_coef"]),
+            awr_coef=float(cfg["awr_coef"]),
+            imag_coef=float(cfg["imag_coef"]),
+            max_delta_a=float(cfg["max_delta_a"]),
+            device=device,
+            amp=amp,
+        )
+        learner.load_resumable_state(
+            state,
+            expected_digest=expected_digest,
+            expected_publish_id=expected_publish_id,
+            expected_version=expected_version,
+        )
+        return learner
 
     @staticmethod
     def _validate_episode_shapes(ep: FieldEpisode, ep_idx: int = 0) -> None:
