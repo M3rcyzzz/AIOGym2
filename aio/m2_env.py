@@ -849,6 +849,63 @@ CLASSICAL_PATHOLOGY_CASES: tuple[str, ...] = (
 )
 
 
+CLASSICAL_SUITE_VERSION_EQUILIBRIUM = "v2_equilibrium"
+CLASSICAL_SUITE_VERSION_LEGACY = "v1_legacy_offset"
+CLASSICAL_DEVIATION_STATE_KINDS: frozenset[str] = frozenset(
+    {
+        "integ_lag10",
+        "rhp_z10_t10",
+        "rhp_z25_t10",
+        "rhp_z25_d16",
+        "boiler_shrink_swell",
+    }
+)
+
+
+def _normalize_classical_init_mode(init_mode: str) -> str:
+    mode = str(init_mode).strip().lower()
+    if mode in ("equilibrium", "v2_equilibrium"):
+        return CLASSICAL_SUITE_VERSION_EQUILIBRIUM
+    if mode in ("legacy", "legacy_v1", "v1_legacy_offset"):
+        return CLASSICAL_SUITE_VERSION_LEGACY
+    raise ValueError(
+        f"Unknown classical init_mode {init_mode!r}; expected 'equilibrium'/'v2_equilibrium' or 'legacy_v1'/'v1_legacy_offset'"
+    )
+
+
+def _classical_initial_filter_state(kind: str, init_mode: str = CLASSICAL_SUITE_VERSION_EQUILIBRIUM) -> tuple[float, float]:
+    """Return canonical `(x1, x2)` initial filter states shared by single-case and batched rollouts (#209).
+
+    Under `v2_equilibrium`:
+      - FOPDT models filter absolute delayed input `u_del` (`0.5` at steady state) -> `(0.5, 0.5)`.
+      - Deviation-state models (`integ_lag10`, `rhp_*`, `boiler_shrink_swell`, plus pure integrators)
+        filter `u_del - 0.5 + d_load` (`0.0` at steady state) -> `(0.0, 0.0)` so `Hold()` stays at
+        exact `y == 0.5` until the first exogenous setpoint or load change.
+    Under opt-in `v1_legacy_offset`, reproduces historical `(0.5, 0.5)` initialization for side-by-side audit.
+    """
+    ver = _normalize_classical_init_mode(init_mode)
+    if ver == CLASSICAL_SUITE_VERSION_LEGACY:
+        return (0.5, 0.5)
+    if kind.startswith("fopdt_"):
+        return (0.5, 0.5)
+    return (0.0, 0.0)
+
+
+def _summarize_classical_errors(ea: np.ndarray) -> dict[str, float]:
+    n = int(ea.shape[0])
+    init_sl = ea[: min(20, n)]
+    trk_sl = ea[20 : min(180, n)]
+    load_sl = ea[180:n]
+    return {
+        "mae": float(ea.mean()) if n > 0 else float("nan"),
+        "tail": float(ea[-80:].mean()) if n > 0 else float("nan"),
+        "max_err": float(ea.max()) if n > 0 else float("nan"),
+        "init_recovery_mae": float(init_sl.mean()) if init_sl.size > 0 else float("nan"),
+        "tracking_mae": float(trk_sl.mean()) if trk_sl.size > 0 else float("nan"),
+        "load_mae": float(load_sl.mean()) if load_sl.size > 0 else float("nan"),
+    }
+
+
 def _classical_obs(y: float, py: float, tgt: float, ptgt: float, u: float, pu: float, slew: float, band: float, dev: torch.device) -> dict[str, torch.Tensor]:
     z1 = torch.zeros(1, device=dev, dtype=torch.float32)
     o1 = torch.ones(1, device=dev, dtype=torch.float32)
@@ -881,11 +938,20 @@ def _classical_obs(y: float, py: float, tgt: float, ptgt: float, u: float, pu: f
 
 
 @torch.no_grad()
-def _run_classical_case(ctl: Any, kind: str, *, steps: int = 400, slew: float = 0.05, band: float = 0.05, dev: torch.device) -> dict[str, float]:
+def _run_classical_case(
+    ctl: Any,
+    kind: str,
+    *,
+    steps: int = 400,
+    slew: float = 0.05,
+    band: float = 0.05,
+    dev: torch.device,
+    init_mode: str = CLASSICAL_SUITE_VERSION_EQUILIBRIUM,
+) -> dict[str, float]:
     ctl.reset(PublicSpec(ncv=1, nmv=1, dt=1.0))
     u = pu = 0.5
     buf = [0.5] * 140
-    x1 = x2 = 0.5
+    x1, x2 = _classical_initial_filter_state(kind, init_mode=init_mode)
     v_int = y = py = tgt = ptgt = 0.5
     errs: list[float] = []
     ys: list[float] = []
@@ -956,15 +1022,19 @@ def _run_classical_case(ctl: Any, kind: str, *, steps: int = 400, slew: float = 
         ys.append(y)
 
     ea = np.asarray(errs, dtype=np.float64)
-    return {
-        "mae": float(ea.mean()),
-        "tail": float(ea[-80:].mean()),
-        "max_err": float(ea.max()),
-    }
+    return _summarize_classical_errors(ea)
 
 
 @torch.no_grad()
-def _run_classical_batched(ctl: Any, *, steps: int = 400, slew: float = 0.05, band: float = 0.05, dev: torch.device) -> dict[str, dict[str, float]]:
+def _run_classical_batched(
+    ctl: Any,
+    *,
+    steps: int = 400,
+    slew: float = 0.05,
+    band: float = 0.05,
+    dev: torch.device,
+    init_mode: str = CLASSICAL_SUITE_VERSION_EQUILIBRIUM,
+) -> dict[str, dict[str, float]]:
     """Run all 10 classical integrating/dead-time/RHP cases in ONE batched (B=10, 1x1) rollout (10x faster!)."""
     cases = CLASSICAL_PATHOLOGY_CASES
     B = len(cases)
@@ -973,8 +1043,9 @@ def _run_classical_batched(ctl: Any, *, steps: int = 400, slew: float = 0.05, ba
     u = [0.5] * B
     pu = [0.5] * B
     bufs = [[0.5] * 140 for _ in range(B)]
-    x1 = [0.5] * B
-    x2 = [0.5] * B
+    init_states = [_classical_initial_filter_state(kind, init_mode=init_mode) for kind in cases]
+    x1 = [st[0] for st in init_states]
+    x2 = [st[1] for st in init_states]
     v_int = [0.5] * B
     y = [0.5] * B
     py = [0.5] * B
@@ -1081,29 +1152,55 @@ def _run_classical_batched(ctl: Any, *, steps: int = 400, slew: float = 0.05, ba
                 raise ValueError(kind)
             errs[i, k] = abs(y[i] - tgt) / band
 
-    return {
-        kind: {
-            "mae": float(errs[i].mean()),
-            "tail": float(errs[i, -80:].mean()),
-            "max_err": float(errs[i].max()),
-        }
-        for i, kind in enumerate(cases)
-    }
+    return {kind: _summarize_classical_errors(errs[i]) for i, kind in enumerate(cases)}
 
 
 @torch.no_grad()
-def evaluate_classical_pathologies_m2(ctl: Any, device: torch.device) -> dict[str, float]:
-    """Evaluate controller on all 10 classical integrating / dead-time / RHP benchmarks (% recovery vs Hold)."""
+def evaluate_classical_pathologies_m2(
+    ctl: Any,
+    device: torch.device,
+    *,
+    init_mode: str = CLASSICAL_SUITE_VERSION_EQUILIBRIUM,
+    return_details: bool = False,
+) -> dict[str, Any]:
+    """Evaluate controller on all 10 classical integrating / dead-time / RHP benchmarks (% recovery vs Hold).
+
+    Defaults to `init_mode='v2_equilibrium'` (true steady-state equilibrium across all 10 plants, #209).
+    Pass `init_mode='v1_legacy_offset'` to replay the historical non-equilibrium initial state for
+    side-by-side comparison, and `return_details=True` to include `suite_version` plus per-case phase
+    breakdowns (`init_recovery_mae`, `tracking_mae`, `load_mae`).
+    """
+    ver = _normalize_classical_init_mode(init_mode)
     hold = Hold()
-    rh_all = _run_classical_batched(hold, dev=device)
-    rp_all = _run_classical_batched(ctl, dev=device)
-    recs: dict[str, float] = {}
+    rh_all = _run_classical_batched(hold, dev=device, init_mode=ver)
+    rp_all = _run_classical_batched(ctl, dev=device, init_mode=ver)
+    recs: dict[str, Any] = {}
+    details: dict[str, dict[str, float]] = {}
     for c in CLASSICAL_PATHOLOGY_CASES:
         rh = rh_all[c]
         rp = rp_all[c]
         rec = max(-100.0, min(100.0, 100.0 * (rh["mae"] - rp["mae"]) / max(rh["mae"], 0.1)))
         recs[c] = round(float(rec), 1)
+        details[c] = {
+            "score": round(float(rec), 1),
+            "mae": rp["mae"],
+            "hold_mae": rh["mae"],
+            "init_recovery_mae": rp["init_recovery_mae"],
+            "hold_init_recovery_mae": rh["init_recovery_mae"],
+            "tracking_mae": rp["tracking_mae"],
+            "hold_tracking_mae": rh["tracking_mae"],
+            "load_mae": rp["load_mae"],
+            "hold_load_mae": rh["load_mae"],
+            "tail": rp["tail"],
+            "max_err": rp["max_err"],
+        }
     recs["mean"] = round(float(np.mean([recs[c] for c in CLASSICAL_PATHOLOGY_CASES])), 1)
+    if return_details:
+        return {
+            "suite_version": ver,
+            "scores": recs,
+            "per_case": details,
+        }
     return recs
 
 
@@ -1126,7 +1223,10 @@ class AsyncPathologyPrefetcher(AsyncBatchPrefetcher):
 __all__ = [
     "AdaptiveCausalOracleM2",
     "AsyncPathologyPrefetcher",
+    "CLASSICAL_DEVIATION_STATE_KINDS",
     "CLASSICAL_PATHOLOGY_CASES",
+    "CLASSICAL_SUITE_VERSION_EQUILIBRIUM",
+    "CLASSICAL_SUITE_VERSION_LEGACY",
     "OMNI_M2_MIXTURE",
     "OmniPathologyEnvFactory",
     "UNIVERSAL_M2_MIXTURE",

@@ -417,3 +417,81 @@ def test_m2_turbo_cufft_parity_snapshot_and_active_rl():
     assert torch.isfinite(torch.tensor(r0["l_ppo"])) and torch.isfinite(torch.tensor(r1["l_ppo"]))
     ctl = AIOM2Controller(pol, device=dev, amp=False)
     assert _contains_forbidden_ref(ctl) is None
+
+
+def test_classical_siso_equilibrium_initial_state_single_vs_batched_and_legacy_comparison():
+    """Issue #209: default `v2_equilibrium` must keep Hold() at exact y==0.5 (0.0 drift) before the
+    first exogenous change across all 10 cases, match single-case vs batched bit-for-bit, preserve
+    explicit opt-in `v1_legacy_offset` comparison, and report phase cost decompositions."""
+    from aio.m2_env import (
+        CLASSICAL_DEVIATION_STATE_KINDS,
+        CLASSICAL_PATHOLOGY_CASES,
+        CLASSICAL_SUITE_VERSION_EQUILIBRIUM,
+        CLASSICAL_SUITE_VERSION_LEGACY,
+        _run_classical_batched,
+        _run_classical_case,
+    )
+    from hflash.control.baselines import Hold
+
+    dev = torch.device("cpu")
+
+    class _SimpleProp:
+        def reset(self, spec):
+            return None
+
+        def act(self, obs):
+            return (-0.02 * obs["cv_value"]).clamp(-1.0, 1.0)
+
+    # 1. Under default v2_equilibrium, Hold() over first 20 steps (no setpoint/load change) has EXACT 0.0 error on ALL 10 cases!
+    hold_b20 = _run_classical_batched(Hold(), steps=20, dev=dev)
+    for kind in CLASSICAL_PATHOLOGY_CASES:
+        hold_s20 = _run_classical_case(Hold(), kind, steps=20, dev=dev)
+        assert hold_b20[kind]["max_err"] == 0.0, f"{kind}: batched Hold drifted {hold_b20[kind]}"
+        assert hold_s20["max_err"] == 0.0, f"{kind}: single Hold drifted {hold_s20}"
+        assert hold_b20[kind]["init_recovery_mae"] == 0.0
+
+    # 2. Under opt-in v1_legacy_offset, reproduce the 5 drifting cases and exact single vs batched parity
+    leg_b20 = _run_classical_batched(Hold(), steps=20, dev=dev, init_mode=CLASSICAL_SUITE_VERSION_LEGACY)
+    expected_leg_max = {
+        "integ_lag10": 16.443,
+        "rhp_z10_t10": 13.333,
+        "rhp_z25_t10": 20.384,
+        "rhp_z25_d16": 20.384,
+        "boiler_shrink_swell": 7.078,
+    }
+    for kind in CLASSICAL_PATHOLOGY_CASES:
+        leg_s20 = _run_classical_case(Hold(), kind, steps=20, dev=dev, init_mode=CLASSICAL_SUITE_VERSION_LEGACY)
+        assert abs(leg_b20[kind]["max_err"] - leg_s20["max_err"]) < 1e-12
+        if kind in CLASSICAL_DEVIATION_STATE_KINDS:
+            assert abs(leg_b20[kind]["max_err"] - expected_leg_max[kind]) < 0.01
+        else:
+            assert leg_b20[kind]["max_err"] == 0.0
+
+    # 3. Single vs batched exact parity & #209 simple-feedback score table under both suite versions
+    for mode in (CLASSICAL_SUITE_VERSION_EQUILIBRIUM, CLASSICAL_SUITE_VERSION_LEGACY):
+        rb = _run_classical_batched(_SimpleProp(), steps=400, dev=dev, init_mode=mode)
+        for kind in CLASSICAL_PATHOLOGY_CASES:
+            rs = _run_classical_case(_SimpleProp(), kind, steps=400, dev=dev, init_mode=mode)
+            for k_metric in ("mae", "tail", "max_err", "init_recovery_mae", "tracking_mae", "load_mae"):
+                assert abs(rb[kind][k_metric] - rs[k_metric]) < 1e-10, f"{mode} {kind} {k_metric}"
+
+    det_eq = evaluate_classical_pathologies_m2(_SimpleProp(), dev, return_details=True)
+    det_leg = evaluate_classical_pathologies_m2(
+        _SimpleProp(), dev, init_mode=CLASSICAL_SUITE_VERSION_LEGACY, return_details=True
+    )
+    assert det_eq["suite_version"] == CLASSICAL_SUITE_VERSION_EQUILIBRIUM
+    assert det_leg["suite_version"] == CLASSICAL_SUITE_VERSION_LEGACY
+
+    # Verify exact #209 table numbers for simple proportional feedback
+    for kind, exp_leg, exp_eq in (
+        ("integ_lag10", -2.5, 31.9),
+        ("rhp_z10_t10", 64.1, 82.9),
+        ("rhp_z25_t10", 25.5, 70.4),
+        ("rhp_z25_d16", -0.9, 46.1),
+        ("boiler_shrink_swell", -5.1, 11.6),
+    ):
+        assert abs(det_leg["scores"][kind] - exp_leg) <= 0.15, f"{kind} leg={det_leg['scores'][kind]}"
+        assert abs(det_eq["scores"][kind] - exp_eq) <= 0.15, f"{kind} eq={det_eq['scores'][kind]}"
+        assert det_eq["per_case"][kind]["hold_init_recovery_mae"] == 0.0
+        assert det_eq["per_case"][kind]["tracking_mae"] >= 0.0
+        assert det_eq["per_case"][kind]["load_mae"] >= 0.0
