@@ -2451,3 +2451,127 @@ def test_field_adapt_resumable_state_rejects_window_lags_and_non_persistent_buff
             assert "schema_version" in str(exc)
     finally:
         torch.set_num_threads(prev_threads)
+
+
+def test_field_adapt_load_resumable_state_freezes_input_buffer_against_concurrent_reuse(tmp_path):
+    """Issue #207: `load_resumable_state` / `from_resumable_state` must snapshot caller-owned state ONCE
+    at entry so mutating caller tensor buffers in place right after `_resumable_bundle_digest` returns
+    cannot install v1 weights under a v0 receipt/digest; re-exporting after success reproduces the exact
+    verified digest and actions, and immutable `export_resumable_bytes`/`from_resumable_bytes` roundtrips."""
+    import inspect
+    import sys
+    import threading
+    import aio.field_adapt as fa_mod
+
+    prev_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        dev = torch.device("cpu")
+        b = hflash.build(64, seed=2030182, dims=(1, 1), family="async_lab_fouling", device="cpu").select_units([11])
+        rec = FieldTelemetryRecorder(units="normalized")
+        st = hflash.reset(b)
+        obs_24: list[dict[str, torch.Tensor]] = []
+        for k in range(107):
+            obs = hflash.observe(b, st, k, units="normalized")
+            if k < 24:
+                obs_24.append({kk: vv.detach().clone() if torch.is_tensor(vv) else vv for kk, vv in obs.items()})
+            a = torch.full((1, 1), 0.12 if (k % 26 < 13) else -0.12, dtype=torch.float32)
+            rec.record(obs, a)
+            st, _ = hflash.step(b, st, a.to(dtype=b.dtype), k, calm=True)
+        z107 = rec.build_episode()
+
+        def _replay24(ctl_in) -> torch.Tensor:
+            ctl_in.reset(PublicSpec(ncv=1, nmv=1, dt=1.0, units="normalized"))
+            return torch.stack([ctl_in.act(o).detach().cpu() for o in obs_24], dim=0)
+
+        def _make_net() -> AIOM2Net:
+            torch.manual_seed(929)
+            return AIOM2Net(
+                d=32, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2, window=160, lags=(1, 2, 4, 8, 12), max_lag=12
+            ).to(dev)
+
+        lrn_src = OnlineFieldLearner(_make_net(), rank=4, device=dev, amp=False)
+        v0_acts = _replay24(lrn_src.export_deploy_bundle(merge=True, amp=False).controller)
+        p0 = tmp_path / "v0.pt"
+        torch.save(lrn_src.export_resumable_state(), p0)
+        v0_bytes = lrn_src.export_resumable_bytes()
+
+        torch.manual_seed(855)
+        rep1 = lrn_src.adapt_from_episodes([z107], ttt_steps=2, policy_steps=1, idempotency_key="v1-src")
+        assert rep1.promoted is True and lrn_src.current_version == 1
+        v1_acts = _replay24(lrn_src.export_deploy_bundle(merge=True, amp=False).controller)
+        assert float((v1_acts - v0_acts).abs().max().item()) > 1e-3
+        p1 = tmp_path / "v1.pt"
+        torch.save(lrn_src.export_resumable_state(), p1)
+        v1_bytes = lrn_src.export_resumable_bytes()
+
+        v0_work = torch.load(p0, map_location="cpu", weights_only=True)
+        v1_disk = torch.load(p1, map_location="cpu", weights_only=True)
+        v0_digest = str(v0_work["bundle_digest"])
+        v0_pub = str(v0_work["publish_id"])
+        v0_ver = int(v0_work["version"])
+
+        # Exact #207 interleaving: pause inside load_resumable_state right as _resumable_bundle_digest returns
+        # while a second thread overwrites v0_work["lora_state"] in place with v1 weights!
+        dig_code = inspect.unwrap(fa_mod._resumable_bundle_digest).__code__
+        digest_returned = threading.Event()
+        overwrite_done = threading.Event()
+        traced_once = [False]
+
+        def _mutator() -> None:
+            assert digest_returned.wait(timeout=10.0)
+            for k, v1_t in v1_disk["lora_state"].items():
+                v0_work["lora_state"][k].copy_(v1_t)
+            overwrite_done.set()
+
+        def _tracer(frame, event, arg):
+            if not traced_once[0] and frame.f_code is dig_code and event == "return":
+                traced_once[0] = True
+                sys.settrace(None)
+                digest_returned.set()
+                assert overwrite_done.wait(timeout=10.0)
+            return _tracer
+
+        target = OnlineFieldLearner(_make_net(), rank=4, device=dev, amp=False)
+        mt = threading.Thread(target=_mutator)
+        mt.start()
+        sys.settrace(_tracer)
+        try:
+            target.load_resumable_state(
+                v0_work,
+                expected_digest=v0_digest,
+                expected_publish_id=v0_pub,
+                expected_version=v0_ver,
+            )
+        finally:
+            sys.settrace(None)
+            mt.join(timeout=10.0)
+
+        assert traced_once[0] is True
+        # Target MUST hold pure v0 weights matching the verified v0 receipt & bundle_digest (ZERO v1 bleed!)
+        assert target.current_version == 0 and target.current_publish_id == v0_pub
+        assert target.export_resumable_state()["bundle_digest"] == v0_digest
+        assert float((_replay24(target.export_deploy_bundle(merge=True, amp=False).controller) - v0_acts).abs().max().item()) == 0.0
+
+        # If caller ALREADY overwrote v0_work before calling load_resumable_state, digest check rejects cleanly!
+        target_bad = OnlineFieldLearner(_make_net(), rank=4, device=dev, amp=False)
+        try:
+            target_bad.load_resumable_state(v0_work, expected_digest=v0_digest)
+            raise AssertionError("Expected ValueError on pre-overwritten v0_work buffer")
+        except ValueError as exc:
+            assert "bundle_digest" in str(exc)
+
+        # Immutable serialized bytes entrypoints roundtrip both v0 and v1 cleanly with 0.0 action diff
+        b_v0 = OnlineFieldLearner.from_resumable_bytes(
+            _make_net(), v0_bytes, rank=4, device=dev, amp=False, expected_digest=v0_digest, expected_publish_id=v0_pub, expected_version=0
+        )
+        assert b_v0.export_resumable_state()["bundle_digest"] == v0_digest
+        assert float((_replay24(b_v0.export_deploy_bundle(merge=True, amp=False).controller) - v0_acts).abs().max().item()) == 0.0
+
+        b_v1 = OnlineFieldLearner.from_resumable_bytes(
+            _make_net(), v1_bytes, rank=4, device=dev, amp=False, expected_digest=v1_disk["bundle_digest"], expected_publish_id=v1_disk["publish_id"], expected_version=1
+        )
+        assert b_v1.current_version == 1 and len(b_v1._safe_trained_keys) == 80
+        assert float((_replay24(b_v1.export_deploy_bundle(merge=True, amp=False).controller) - v1_acts).abs().max().item()) == 0.0
+    finally:
+        torch.set_num_threads(prev_threads)
