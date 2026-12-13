@@ -645,3 +645,151 @@ def test_verify_or_rollback_finite_evidence_boundary_table_and_export_scope():
     assert float((_replay_actions(fresh_merged_ctl) - base_acts).abs().max().item()) == 0.0
     assert float((_replay_actions(pre_rollback_merged_ctl) - cand_acts).abs().max().item()) == 0.0
     assert float((_replay_actions(pre_rollback_merged_ctl) - base_acts).abs().max().item()) > 1e-6
+
+
+def test_field_adapt_rejects_stale_analyzer_holdout_and_preserves_fresh_samples():
+    """Issue #183: holdout validation must require fresh post-action samples acquired inside the holdout
+    window (never promoting on re-broadcast training-period analyzer readings), match across normalized
+    and physical units, preserve zero-delay constant sensors, and handle extended/mixed batches."""
+    import hashlib
+    import math
+
+    prev_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        dev = torch.device("cpu")
+
+        def _sd_digest(sd: dict[str, torch.Tensor]) -> str:
+            h = hashlib.sha256()
+            for k in sorted(sd.keys()):
+                h.update(k.encode("utf-8"))
+                h.update(sd[k].detach().cpu().contiguous().view(torch.uint8).numpy().tobytes())
+            return h.hexdigest()
+
+        def _record_async(unit_indices: list[int], total_steps: int, units: str):
+            b = hflash.build(64, seed=2030182, dims=(1, 1), family="async_lab_fouling", device="cpu").select_units(unit_indices)
+            rec = FieldTelemetryRecorder(units=units)
+            st = hflash.reset(b)
+            for k in range(total_steps):
+                obs = hflash.observe(b, st, k, units=units)
+                val = 0.12 if (k % 26 < 13) else -0.12
+                a = torch.full((b.n, 1), val, dtype=torch.float32)
+                rec.record(obs, a)
+                st, _ = hflash.step(b, st, a.to(dtype=b.dtype), k, calm=True)
+            return rec.build_episode()
+
+        def _fresh_learner():
+            torch.manual_seed(929)
+            net = AIOM2Net(d=32, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2, window=64, lags=(1, 2, 4, 8, 12), max_lag=12).to(dev)
+            return OnlineFieldLearner(net, rank=4, device=dev, amp=False)
+
+        # 1. Exact #183 slow-analyzer repro (unit 2, k=39..106, L=68, holdout k=90..106 repeats sample k=71):
+        #    BOTH normalized and physical units MUST reject promotion as unverifiable and restore base weights!
+        for u_mode in ("normalized", "physical"):
+            ep_stale = _record_async([2], 107, u_mode).slice_time(39, 107)
+            lrn = _fresh_learner()
+            base_lora = _sd_digest(extract_field_lora_state(lrn.net))
+            base_ttt = _sd_digest(lrn.ttt_head.state_dict())
+            torch.manual_seed(855)
+            rep = lrn.adapt_from_episodes([ep_stale], ttt_steps=2, policy_steps=1, max_seq_len=68, val_frac=0.25)
+            assert rep.promoted is False, f"{u_mode}: stale holdout must NOT promote"
+            assert rep.holdout_verified is False
+            assert rep.val_steps == 17
+            assert rep.val_response_pairs == 0
+            assert rep.val_unique_samples == 0
+            assert rep.val_covered_channels == 0
+            assert rep.val_active_channels == 1
+            assert rep.reason == "unverifiable:no_fresh_holdout_response"
+            assert math.isnan(rep.val_ttt_before) and math.isnan(rep.val_ttt_after)
+            assert _sd_digest(extract_field_lora_state(lrn.net)) == base_lora
+            assert _sd_digest(lrn.ttt_head.state_dict()) == base_ttt
+
+        # 2. Instantaneous sensor control (unit 11 from same seed): all 30 fresh pairs preserved in both units!
+        for u_mode in ("normalized", "physical"):
+            ep_fast = _record_async([11], 107, u_mode).slice_time(39, 107)
+            lrn = _fresh_learner()
+            torch.manual_seed(855)
+            rep_fast = lrn.adapt_from_episodes([ep_fast], ttt_steps=2, policy_steps=1, max_seq_len=68, val_frac=0.25)
+            assert rep_fast.holdout_verified is True
+            assert rep_fast.val_response_pairs == 30
+            assert rep_fast.val_unique_samples == 16
+            assert rep_fast.val_covered_channels == 1
+            assert rep_fast.val_active_channels == 1
+
+        # 3a. Analyzer with lag >= max(HORIZONS)=16 (unit 2, an_T=18): even an extended 140-step window
+        #     honestly has 0 post-action samples within 16 steps -> remains unverifiable!
+        ep_long_18 = _record_async([2], 180, "normalized").slice_time(40, 180)
+        lrn_long_18 = _fresh_learner()
+        torch.manual_seed(855)
+        rep_long_18 = lrn_long_18.adapt_from_episodes([ep_long_18], ttt_steps=2, policy_steps=1, max_seq_len=140, val_frac=0.35)
+        assert rep_long_18.holdout_verified is False and rep_long_18.val_response_pairs == 0
+
+        # 3b. Slow analyzer with 0 < an_T < 16 (lag inside prediction horizon): extended holdout window
+        #     captures multiple fresh post-action deliveries -> verifiable (not dropping all age > 0 analyzers)!
+        b_pool = hflash.build(64, seed=2030182, dims=(1, 1), family="async_lab_fouling", device="cpu")
+        an_t_vals = b_pool.c["an_T"][:, 0].tolist()
+        med_lag_idx = next(i for i, v in enumerate(an_t_vals) if 4 <= int(v) <= 12)
+        ep_long_med = _record_async([med_lag_idx], 180, "normalized").slice_time(40, 180)
+        lrn_long_med = _fresh_learner()
+        torch.manual_seed(855)
+        rep_long_med = lrn_long_med.adapt_from_episodes([ep_long_med], ttt_steps=2, policy_steps=1, max_seq_len=140, val_frac=0.35)
+        assert rep_long_med.holdout_verified is True
+        assert rep_long_med.val_response_pairs > 0 and rep_long_med.val_unique_samples > 0
+        assert rep_long_med.val_covered_channels == 1
+
+        # 4. Mixed batch (unit 2 stale + unit 11 instantaneous): only unit 11's 30 fresh pairs are counted!
+        ep_mix = _record_async([2, 11], 107, "normalized").slice_time(39, 107)
+        lrn_mix = _fresh_learner()
+        torch.manual_seed(855)
+        rep_mix = lrn_mix.adapt_from_episodes([ep_mix], ttt_steps=2, policy_steps=1, max_seq_len=68, val_frac=0.25)
+        assert rep_mix.holdout_verified is True
+        assert rep_mix.val_response_pairs == 30
+        assert rep_mix.val_covered_channels == 1 and rep_mix.val_active_channels == 2
+
+        # 5. Zero-delay sensor repeating the exact same numeric value: MUST keep all 30 pairs (no value-diff heuristic!)
+        from hflash.protocol.obs import build_obs
+
+        rec_const = FieldTelemetryRecorder(units="physical")
+        one = torch.ones(1, 1)
+        z = torch.zeros(1, 1)
+        for _ in range(68):
+            obs = build_obs(
+                y=one, prev_y=one, target=one, prev_target=one,
+                lo=z, hi=2.0 * one, scale=one,
+                cv_mask=one, cv_is_tracked=one, cv_is_zone=z, cv_is_dv=z,
+                cv_known=one, cv_age=z, cv_priority=one,
+                u=z, prev_u=z, u_lo=-one, u_hi=one, slew=0.1 * one, mv_mask=one,
+                pairing=one.unsqueeze(-1), gain_sign=one, dt=torch.tensor([5.0]), units="physical",
+            )
+            rec_const.record(obs, z)
+        ep_const = rec_const.build_episode()
+        lrn_const = _fresh_learner()
+        torch.manual_seed(855)
+        rep_const = lrn_const.adapt_from_episodes([ep_const], ttt_steps=2, policy_steps=1, max_seq_len=68, val_frac=0.25)
+        assert rep_const.holdout_verified is True
+        assert rep_const.val_response_pairs == 30
+        assert rep_const.val_unique_samples == 16
+
+        # 6. Cross-check 64-unit 12x5 mask counts on async_lab_fouling & standard_v2 (matches #183 audit numbers)
+        for fam, exp_pairs, exp_uniq in (
+            ("async_lab_fouling", 20471, 7951),
+            ("standard_v2", 35187, 13845),
+        ):
+            b64 = hflash.build(64, seed=2030182, dims=(12, 5), family=fam, device="cpu")
+            rec64 = FieldTelemetryRecorder(units="normalized")
+            st64 = hflash.reset(b64)
+            z64 = torch.zeros(64, 5, dtype=torch.float32)
+            for k in range(241):
+                obs64 = hflash.observe(b64, st64, k, units="normalized")
+                rec64.record(obs64, z64)
+                st64, _ = hflash.step(b64, st64, z64.to(dtype=b64.dtype), k, calm=True)
+            ep64_val = rec64.build_episode().slice_time(241 - 40, 241)
+            lrn64 = _fresh_learner()
+            with torch.no_grad():
+                out64 = lrn64.net.forward_seq(ep64_val.cv_obs, ep64_val.mv_obs, ep64_val.pair, ep64_val.cm, ep64_val.mm)
+                _, n_p, n_u, _, _ = lrn64._compute_ttt_loss_stats(
+                    ep64_val, out64[2].float(), out64[4].float(), ep64_val.a_can, 0, 40, require_fresh_response=True
+                )
+            assert (n_p, n_u) == (exp_pairs, exp_uniq), f"{fam}: got {(n_p, n_u)}, expected {(exp_pairs, exp_uniq)}"
+    finally:
+        torch.set_num_threads(prev_threads)

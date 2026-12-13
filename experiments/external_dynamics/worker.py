@@ -18,6 +18,7 @@ from experiments.external_dynamics.harness import (
     DEFAULT_ANCHORS,
     ExternalEnv,
     HflashBaselineWrapper,
+    MANIFEST_SCHEMA_VERSION,
     REFERENCE_LABELS,
     audit_external_env,
     audit_reference_episodes,
@@ -99,6 +100,13 @@ def run_plant_worker(
         anchor_blob = loaded["plants"].get(plant_key) if "plants" in loaded else loaded
         if not isinstance(anchor_blob, dict) or anchor_blob.get("plant_key") != plant_key:
             raise ValueError(f"[{plant_key}] Missing frozen plant in {anchors_path}. Use --refresh-anchors to rebuild.")
+        cached_schema = (anchor_blob.get("manifest") or {}).get("schema_version")
+        if cached_schema != MANIFEST_SCHEMA_VERSION:
+            raise ValueError(
+                f"[{plant_key}] Frozen anchor manifest schema_version={cached_schema!r} != {MANIFEST_SCHEMA_VERSION} "
+                "(legacy anchors without disturbance-schedule binding cannot be auto-reused). "
+                "Keep legacy anchors as history and run regress --refresh-anchors to write a new v4 anchor file."
+            )
         if anchor_blob.get("manifest_sha256") != m_sha:
             raise ValueError(
                 f"[{plant_key}] Frozen manifest mismatch (cached={anchor_blob.get('manifest_sha256')}, current={m_sha}). "

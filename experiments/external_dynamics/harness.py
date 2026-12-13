@@ -37,6 +37,8 @@ from hflash.protocol.obs import PublicSpec, make_spec
 
 REFERENCE_LABELS = ("hold", "static_mpc", "oracle")
 DEFAULT_ANCHORS = Path(__file__).resolve().with_name("anchors.json")
+MANIFEST_SCHEMA_VERSION = 4
+DISTURBANCE_MODES = ("time_schedule", "state_dependent")
 
 
 def evaluation_labels(labels: list[str], *, include_blind: bool) -> list[str]:
@@ -89,6 +91,210 @@ class EpisodeSpec:
     target_fn: Callable[[int, np.ndarray], np.ndarray]        # (k, y0) -> (ncv,) setpoint
     disturbance_fn: Callable[[int, Any], None]                # (k, env) -> mutate external disturbance
     description: str = ""
+    disturbance_mode: str = "time_schedule"                   # 'time_schedule' or 'state_dependent'
+    disturbance_rule_version: Optional[str] = None            # required when disturbance_mode == 'state_dependent'
+    disturbance_exogenous_sha256: Optional[str] = None        # optional exogenous sample digest for state_dependent
+
+    def __post_init__(self) -> None:
+        if self.disturbance_mode not in DISTURBANCE_MODES:
+            raise ValueError(
+                f"Unsupported disturbance_mode={self.disturbance_mode!r}; expected one of {DISTURBANCE_MODES}"
+            )
+        if self.disturbance_mode == "state_dependent" and (
+            not isinstance(self.disturbance_rule_version, str) or not self.disturbance_rule_version.strip()
+        ):
+            raise ValueError("state_dependent EpisodeSpec must declare a non-empty disturbance_rule_version")
+
+
+@dataclass(frozen=True)
+class DisturbanceEvent:
+    """Single materialized `(k, setter, args, kwargs)` disturbance/drift event."""
+
+    k: int
+    setter: str
+    args: tuple[Any, ...]
+    kwargs: dict[str, Any]
+    canonical: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class MaterializedDisturbanceSchedule:
+    """Ordered time-indexed disturbance/drift schedule materialized from `EpisodeSpec.disturbance_fn`."""
+
+    events: tuple[DisturbanceEvent, ...]
+    sha256: str
+    setters: tuple[str, ...]
+
+
+def _clone_event_arg(val: Any) -> Any:
+    if isinstance(val, np.ndarray):
+        return np.array(val, copy=True)
+    if isinstance(val, tuple):
+        return tuple(_clone_event_arg(x) for x in val)
+    if isinstance(val, list):
+        return [_clone_event_arg(x) for x in val]
+    if isinstance(val, dict):
+        return {k: _clone_event_arg(v) for k, v in val.items()}
+    return val
+
+
+def _canonicalize_event_value(val: Any) -> Any:
+    """Serialize any disturbance setter argument while preserving exact type, dtype, shape, and numeric bits."""
+    if val is None:
+        return {"__type__": "null"}
+    if isinstance(val, bool):
+        return {"__type__": "bool", "value": bool(val)}
+    if isinstance(val, (np.bool_,)):
+        return {"__type__": "np_scalar", "dtype": str(val.dtype), "value": bool(val)}
+    if isinstance(val, int):
+        return {"__type__": "int", "value": int(val)}
+    if isinstance(val, float):
+        if not math.isfinite(val):
+            raise ValueError(f"Non-finite float {val!r} in disturbance event")
+        v = 0.0 if val == 0.0 else float(val)
+        return {"__type__": "float", "value": v, "hex": v.hex()}
+    if isinstance(val, str):
+        return {"__type__": "str", "value": val}
+    if isinstance(val, np.ndarray):
+        arr = np.ascontiguousarray(val)
+        if np.issubdtype(arr.dtype, np.floating) and not np.all(np.isfinite(arr)):
+            raise ValueError(f"Non-finite ndarray value in disturbance event (dtype={arr.dtype})")
+        le_dtype = arr.dtype.newbyteorder("<") if arr.dtype.byteorder not in ("|", "<") else arr.dtype
+        arr_le = arr.astype(le_dtype, copy=False)
+        return {
+            "__type__": "ndarray",
+            "dtype": str(arr.dtype),
+            "shape": [int(s) for s in arr.shape],
+            "hex": arr_le.tobytes().hex(),
+        }
+    if isinstance(val, np.generic):
+        arr = np.asarray(val)
+        if np.issubdtype(arr.dtype, np.floating) and not np.isfinite(arr):
+            raise ValueError(f"Non-finite numpy scalar {val!r} in disturbance event")
+        le_dtype = arr.dtype.newbyteorder("<") if arr.dtype.byteorder not in ("|", "<") else arr.dtype
+        return {
+            "__type__": "np_scalar",
+            "dtype": str(arr.dtype),
+            "hex": arr.astype(le_dtype, copy=False).tobytes().hex(),
+        }
+    if isinstance(val, tuple):
+        return {"__type__": "tuple", "items": [_canonicalize_event_value(x) for x in val]}
+    if isinstance(val, list):
+        return {"__type__": "list", "items": [_canonicalize_event_value(x) for x in val]}
+    if isinstance(val, dict):
+        return {
+            "__type__": "dict",
+            "items": [[str(k), _canonicalize_event_value(v)] for k, v in sorted(val.items(), key=lambda kv: str(kv[0]))],
+        }
+    raise TypeError(f"Unsupported argument type {type(val).__name__!r} in disturbance event")
+
+
+def _canonical_event_dict(k: int, setter: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "k": int(k),
+        "setter": str(setter),
+        "args": [_canonicalize_event_value(a) for a in args],
+        "kwargs": [[str(key), _canonicalize_event_value(val)] for key, val in sorted(kwargs.items(), key=lambda kv: str(kv[0]))],
+    }
+
+
+def _events_sha256(canon_events: Sequence[dict[str, Any]]) -> str:
+    payload = json.dumps(list(canon_events), sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+class _DisturbanceRecorderProxy:
+    """Records pure time-indexed `(k, setter, args, kwargs)` calls without needing a live simulator."""
+
+    def __init__(self) -> None:
+        object.__setattr__(self, "_k", 0)
+        object.__setattr__(self, "_events", [])
+
+    def _set_step(self, k: int) -> None:
+        object.__setattr__(self, "_k", int(k))
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise RuntimeError(
+            f"Direct attribute mutation env.{name} = ... inside disturbance_fn is not a pure time-schedule setter; "
+            "use explicit setter methods or declare disturbance_mode='state_dependent'."
+        )
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("_"):
+            raise AttributeError(name)
+
+        def _record(*args: Any, **kwargs: Any) -> None:
+            k_now = object.__getattribute__(self, "_k")
+            ev_list = object.__getattribute__(self, "_events")
+            c_args = tuple(_clone_event_arg(a) for a in args)
+            c_kwargs = {str(key): _clone_event_arg(val) for key, val in kwargs.items()}
+            canon = _canonical_event_dict(k_now, name, c_args, c_kwargs)
+            ev_list.append(DisturbanceEvent(k=k_now, setter=name, args=c_args, kwargs=c_kwargs, canonical=canon))
+
+        return _record
+
+
+class _LiveDisturbanceAuditProxy:
+    """Transparently proxies setter calls to `env` while recording exact runtime disturbance events."""
+
+    def __init__(self, env: "ExternalEnv", log: list[dict[str, Any]]) -> None:
+        object.__setattr__(self, "_env", env)
+        object.__setattr__(self, "_log", log)
+        object.__setattr__(self, "_k", 0)
+
+    def _set_step(self, k: int) -> None:
+        object.__setattr__(self, "_k", int(k))
+
+    def __getattr__(self, name: str) -> Any:
+        env = object.__getattribute__(self, "_env")
+        attr = getattr(env, name)
+        if not callable(attr) or name.startswith("_"):
+            return attr
+
+        def _wrapped(*args: Any, **kwargs: Any) -> Any:
+            k_now = object.__getattribute__(self, "_k")
+            log = object.__getattribute__(self, "_log")
+            c_args = tuple(_clone_event_arg(a) for a in args)
+            c_kwargs = {str(key): _clone_event_arg(val) for key, val in kwargs.items()}
+            log.append(_canonical_event_dict(k_now, name, c_args, c_kwargs))
+            return attr(*args, **kwargs)
+
+        return _wrapped
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        env = object.__getattribute__(self, "_env")
+        setattr(env, name, value)
+
+
+def materialize_disturbance_schedule(ep: EpisodeSpec) -> MaterializedDisturbanceSchedule:
+    """Materialize a pure time-indexed `EpisodeSpec.disturbance_fn` into ordered `(k, setter, args, kwargs)` events.
+
+    Executes two independent passes over `k = 0 .. ep.steps - 1` to reject hidden RNG / mutable-counter
+    closures masquerading as time-only schedules.
+    """
+    if ep.disturbance_mode != "time_schedule":
+        raise ValueError(
+            f"Episode {ep.name!r} uses disturbance_mode={ep.disturbance_mode!r}; "
+            "cannot materialize as a static time_schedule."
+        )
+
+    def _pass() -> tuple[tuple[DisturbanceEvent, ...], str]:
+        rec = _DisturbanceRecorderProxy()
+        for k in range(int(ep.steps)):
+            rec._set_step(k)
+            ep.disturbance_fn(k, rec)
+        evs = tuple(object.__getattribute__(rec, "_events"))
+        return evs, _events_sha256([e.canonical for e in evs])
+
+    evs1, sha1 = _pass()
+    _, sha2 = _pass()
+    if sha1 != sha2:
+        raise ValueError(
+            f"Episode {ep.name!r} disturbance_fn is non-deterministic across passes ({sha1[:12]} != {sha2[:12]}); "
+            "declare disturbance_mode='state_dependent' with an explicit disturbance_rule_version."
+        )
+    setters = tuple(sorted({e.setter for e in evs1}))
+    return MaterializedDisturbanceSchedule(events=evs1, sha256=sha1, setters=setters)
 
 
 class ExternalEnv:
@@ -857,10 +1063,33 @@ def run_episode(
     n_row = float(np.maximum(1.0, np.sum(np.maximum(cfg.cv_tracked, cfg.cv_zone))))
 
     t0 = time.time()
+    sched: Optional[MaterializedDisturbanceSchedule] = None
+    events_by_k: dict[int, list[DisturbanceEvent]] = {}
+    runtime_events_log: list[dict[str, Any]] = []
+    executed_event_count = 0
+    if ep.disturbance_mode == "time_schedule":
+        sched = materialize_disturbance_schedule(ep)
+        for ev in sched.events:
+            events_by_k.setdefault(ev.k, []).append(ev)
+        audit_proxy = None
+    else:
+        audit_proxy = _LiveDisturbanceAuditProxy(env, runtime_events_log)
+
     for k in range(T):
         sp = ep.target_fn(k, cfg.y0).astype(np.float64)
         SP[k] = sp
-        env.apply_disturbance(k, ep)
+        if sched is not None:
+            for ev in events_by_k.get(k, ()):
+                setter_fn = getattr(env, ev.setter)
+                c_args = tuple(_clone_event_arg(a) for a in ev.args)
+                c_kwargs = {key: _clone_event_arg(val) for key, val in ev.kwargs.items()}
+                setter_fn(*c_args, **c_kwargs)
+                executed_event_count += 1
+        else:
+            assert audit_proxy is not None
+            audit_proxy._set_step(k)
+            ep.disturbance_fn(k, audit_proxy)
+            executed_event_count = len(runtime_events_log)
 
         if failed or tripped:
             step_losses[k] = L_FAIL
@@ -981,6 +1210,24 @@ def run_episode(
     per_cv_rmse = {cfg.cv_names[i]: round(float(np.sqrt(np.mean(err_phys[:, i] ** 2))), 4) for i in range(ncv)}
     per_cv_in_spec = {cfg.cv_names[i]: round(100.0 * float(np.mean(in_spec_scored[:, i])), 1) for i in range(ncv)}
 
+    if sched is not None:
+        disturbance_audit: dict[str, Any] = {
+            "mode": "time_schedule",
+            "event_count": len(sched.events),
+            "executed_event_count": int(executed_event_count),
+            "schedule_sha256": sched.sha256,
+            "setters": list(sched.setters),
+        }
+    else:
+        disturbance_audit = {
+            "mode": "state_dependent",
+            "rule_version": ep.disturbance_rule_version,
+            "exogenous_sha256": ep.disturbance_exogenous_sha256,
+            "executed_event_count": int(len(runtime_events_log)),
+            "runtime_schedule_sha256": _events_sha256(runtime_events_log),
+            "setters": sorted({str(ev["setter"]) for ev in runtime_events_log}),
+        }
+
     return dict(
         episode=ep.name,
         mean_loss=float(np.mean(sl_scored)),
@@ -997,6 +1244,7 @@ def run_episode(
         per_cv_mae=per_cv_mae,
         per_cv_rmse=per_cv_rmse,
         per_cv_in_spec=per_cv_in_spec,
+        disturbance_audit=disturbance_audit,
         trace=dict(
             y=np.round(Y_true, 5).tolist(),
             sp=np.round(SP, 5).tolist(),
@@ -1107,24 +1355,39 @@ def checkpoint_provenance(ckpt_path: str | Path, ck: Optional[dict[str, Any]] = 
 
 
 def plant_manifest(cfg: PlantConfig, episodes: Sequence[EpisodeSpec]) -> dict[str, Any]:
-    """Hashable plant configuration, episode metadata and exact setpoint schedules."""
+    """Hashable plant configuration, episode metadata, setpoint schedules, and exact disturbance schedules (v4)."""
     ep_entries = []
     for ep in episodes:
         # Hash the exact setpoint trajectory SP[0..T] so any schedule tweak invalidates anchors
         sp_mat = np.stack([ep.target_fn(k, cfg.y0).astype(np.float64) for k in range(ep.steps + 1)], axis=0)
         sp_sha = hashlib.sha256(np.round(sp_mat, 8).tobytes()).hexdigest()
-        ep_entries.append(
-            {
-                "name": ep.name,
-                "steps": int(ep.steps),
-                "k_first": int(ep.k_first),
-                "seed": int(ep.seed),
-                "description": ep.description,
-                "sp_trajectory_sha256": sp_sha,
-            }
-        )
+        entry: dict[str, Any] = {
+            "name": ep.name,
+            "steps": int(ep.steps),
+            "k_first": int(ep.k_first),
+            "seed": int(ep.seed),
+            "description": ep.description,
+            "sp_trajectory_sha256": sp_sha,
+            "disturbance_mode": ep.disturbance_mode,
+        }
+        if ep.disturbance_mode == "time_schedule":
+            sched = materialize_disturbance_schedule(ep)
+            entry["disturbance_event_count"] = len(sched.events)
+            entry["disturbance_setters"] = list(sched.setters)
+            entry["disturbance_schedule_sha256"] = sched.sha256
+        else:
+            entry["disturbance_rule_version"] = ep.disturbance_rule_version
+            entry["disturbance_exogenous_sha256"] = ep.disturbance_exogenous_sha256
+            entry["disturbance_schedule_sha256"] = None
+        ep_entries.append(entry)
     return {
-        "schema_version": 3,
+        "schema_version": MANIFEST_SCHEMA_VERSION,
+        "protocol_versions": {
+            "manifest": "external_manifest_v4",
+            "mismatch": "industrial_drift_v3",
+            "step_and_obs": "hflash_obs_v1",
+            "scoring": "h5_huber_v1",
+        },
         "mismatch_protocol": "industrial_drift_v3",
         "name": cfg.name,
         "simulator": cfg.simulator,

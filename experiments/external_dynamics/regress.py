@@ -30,6 +30,7 @@ from typing import Any
 
 from experiments.external_dynamics.harness import (
     DEFAULT_ANCHORS,
+    MANIFEST_SCHEMA_VERSION,
     REFERENCE_LABELS,
     evaluation_labels,
     manifest_sha256,
@@ -181,8 +182,14 @@ def evaluate_gates(
                     curr_m_sha = pdata.get("manifest_sha256")
                     manifest_match = (
                         isinstance(curr_m_sha, str) and bool(curr_m_sha.strip()) and prev_m_sha == curr_m_sha
-                        and all("manifest" not in p or manifest_sha256(p["manifest"]) == curr_m_sha
-                                for p in (prev_plant, pdata))
+                        and all(
+                            "manifest" not in p
+                            or (
+                                p["manifest"].get("schema_version") == MANIFEST_SCHEMA_VERSION
+                                and manifest_sha256(p["manifest"]) == curr_m_sha
+                            )
+                            for p in (prev_plant, pdata)
+                        )
                     )
                     # Compare the reported decimals before rounding, including at the exact limit.
                     prev_loss = Decimal(str(ps["mean_loss"]))
