@@ -1279,7 +1279,10 @@ class SpatioTemporalBlockV3(nn.Module):
         ptr = cache.ptr
         cache.k_ring[:, :, ptr] = k[:, :, 0]
         cache.v_ring[:, :, ptr] = v[:, :, 0]
-        filled = min(cache.filled + 1, W)
+        # Temporal ring has capacity W while multi-lag ring has capacity W_lag = max(lags) + 1.
+        # Keep `filled` counting up to max(W, W_lag) so short-window configs (`W <= max(lags)`)
+        # still expose all valid lags (`lag < filled`) while temporal attention uses `filled < W`.
+        filled = min(cache.filled + 1, max(W, W_lag))
 
         if filled < W:
             k_att = cache.k_ring[:, :, :filled]
