@@ -1904,3 +1904,151 @@ def test_field_adapt_idempotent_retry_conflict_concurrent_submit_and_atomic_expo
         assert float((_replay24(lrn_exp.export_deploy_controller(merge=False, amp=False)) - v1_exp_acts).abs().max().item()) == 0.0
     finally:
         torch.set_num_threads(prev_threads)
+
+
+def test_field_adapt_ownership_isolation_frozen_input_report_and_unmerged_export():
+    """Issue #199: (1) freeze/clone input episodes at call entry so caller-side buffer mutation after
+    digest computation cannot make digest & Stage-C audit see different data; (2) deep-copy returned
+    FieldAdaptReport objects (and nested val_unit_coverage) on every boundary; (3) deep-copy unmerged
+    (`merge=False`) exported networks so caller `.half().float()` / `.train()` never mutates published weights."""
+    import hashlib
+    import threading
+
+    prev_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        dev = torch.device("cpu")
+        b = hflash.build(64, seed=2030182, dims=(1, 1), family="async_lab_fouling", device="cpu").select_units([11])
+        rec = FieldTelemetryRecorder(units="normalized")
+        st = hflash.reset(b)
+        obs_24: list[dict[str, torch.Tensor]] = []
+        for k in range(107):
+            obs = hflash.observe(b, st, k, units="normalized")
+            if k < 24:
+                obs_24.append({kk: vv.detach().clone() if torch.is_tensor(vv) else vv for kk, vv in obs.items()})
+            a = torch.full((1, 1), 0.12 if (k % 26 < 13) else -0.12, dtype=torch.float32)
+            rec.record(obs, a)
+            st, _ = hflash.step(b, st, a.to(dtype=b.dtype), k, calm=True)
+        ep_b = rec.build_episode()
+        ep_a = ep_b.clone()
+        assert ep_a.cv_age_steps is not None
+        ep_a.cv_age_steps.copy_(torch.arange(107, dtype=ep_a.cv_age_steps.dtype).view(1, 107, 1))
+
+        def _replay24(ctl_in) -> torch.Tensor:
+            ctl_in.reset(PublicSpec(ncv=1, nmv=1, dt=1.0, units="normalized"))
+            return torch.stack([ctl_in.act(o).detach().cpu() for o in obs_24], dim=0)
+
+        def _sd_digest(sd: dict[str, torch.Tensor]) -> str:
+            h = hashlib.sha256()
+            for k in sorted(sd.keys()):
+                h.update(k.encode("utf-8"))
+                h.update(sd[k].detach().cpu().contiguous().view(torch.uint8).numpy().tobytes())
+            return h.hexdigest()
+
+        def _make_learner():
+            torch.manual_seed(929)
+            net = AIOM2Net(d=32, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2, window=160, lags=(1, 2, 4, 8, 12), max_lag=12).to(dev)
+            return OnlineFieldLearner(net, rank=4, device=dev, amp=False)
+
+        # Baseline sanity: untouched A rejects (0 samples), untouched B promotes (26 samples)
+        lrn_chk_a = _make_learner()
+        torch.manual_seed(855)
+        rep_a0 = lrn_chk_a.adapt_from_episodes([ep_a], ttt_steps=2, policy_steps=1)
+        assert rep_a0.promoted is False and rep_a0.reason == "unverifiable:no_fresh_holdout_response"
+        assert rep_a0.val_unique_samples == 0
+
+        lrn_chk_b = _make_learner()
+        torch.manual_seed(855)
+        rep_b0 = lrn_chk_b.adapt_from_episodes([ep_b], ttt_steps=2, policy_steps=1)
+        assert rep_b0.promoted is True and rep_b0.reason == "passed_shadow_gate"
+        assert rep_b0.val_unique_samples == 26
+
+        # 1. Exact #199 interleaving: caller mutates `ep_a_mut.cv_age_steps` into B right after digest returns!
+        lrn = _make_learner()
+        v0_acts = _replay24(lrn.export_deploy_controller(merge=True, amp=False))
+        ep_a_mut = ep_a.clone()
+        orig_digest = lrn._compute_adapt_request_digest
+        digest_done = threading.Event()
+        mutated_done = threading.Event()
+
+        def _wrapped_digest(*args, **kwargs):
+            d_out = orig_digest(*args, **kwargs)
+            digest_done.set()
+            assert mutated_done.wait(timeout=10.0)
+            return d_out
+
+        def _caller_mutator():
+            assert digest_done.wait(timeout=10.0)
+            assert ep_a_mut.cv_age_steps is not None and ep_b.cv_age_steps is not None
+            ep_a_mut.cv_age_steps.copy_(ep_b.cv_age_steps)
+            mutated_done.set()
+
+        lrn._compute_adapt_request_digest = _wrapped_digest  # type: ignore[method-assign]
+        mt = threading.Thread(target=_caller_mutator)
+        mt.start()
+        try:
+            torch.manual_seed(855)
+            rep_m = lrn.adapt_from_episodes([ep_a_mut], ttt_steps=2, policy_steps=1, idempotency_key="morning")
+        finally:
+            lrn._compute_adapt_request_digest = orig_digest  # type: ignore[method-assign]
+            mt.join(timeout=10.0)
+
+        # Frozen private copy kept digest & Stage-C audit consistent on A -> rejected with 0 samples, 0 action diff!
+        assert rep_m.promoted is False and rep_m.reason == "unverifiable:no_fresh_holdout_response"
+        assert rep_m.val_unique_samples == 0 and lrn.current_version == 0 and len(lrn.history) == 1
+        assert float((_replay24(lrn.export_deploy_controller(merge=True, amp=False)) - v0_acts).abs().max().item()) == 0.0
+
+        # Retrying untouched A with key "morning" replays exact A rejection; submitting B with "morning" conflicts!
+        rep_m_retry = lrn.adapt_from_episodes([ep_a], ttt_steps=2, policy_steps=1, idempotency_key="morning")
+        assert rep_m_retry == rep_m and rep_m_retry.promoted is False and rep_m_retry.val_unique_samples == 0
+        try:
+            lrn.adapt_from_episodes([ep_b], ttt_steps=2, policy_steps=1, idempotency_key="morning")
+            raise AssertionError("Expected IdempotencyConflictError when reusing 'morning' with B")
+        except IdempotencyConflictError:
+            pass
+
+        # 2. Report & nested val_unit_coverage boundary isolation (mutating caller outputs cannot corrupt learner state)
+        orig_cov_len = len(rep_m.val_unit_coverage)
+        rep_m.reason = "caller-tampered-reason"
+        rep_m.val_unit_coverage[0]["note"] = "caller-tampered"
+        rep_m.val_unit_coverage.append({"bogus": True})
+
+        h0 = lrn.history[0]
+        h0.reason = "history-tampered"
+        h0.val_unit_coverage[0]["note"] = "history-tampered"
+        lk_req = lrn.lookup_request("morning")
+        assert lk_req is not None
+        lk_req.reason = "lookup-tampered"
+        lk_req.val_unit_coverage[0]["note"] = "lookup-tampered"
+
+        for fresh_rep in (
+            lrn.history[0],
+            lrn.lookup_request("morning"),
+            lrn.lookup_commit(rep_m_retry.publish_id),
+            lrn.adapt_from_episodes([ep_a], ttt_steps=2, policy_steps=1, idempotency_key="morning"),
+        ):
+            assert fresh_rep is not None
+            assert fresh_rep.reason == "unverifiable:no_fresh_holdout_response"
+            assert len(fresh_rep.val_unit_coverage) == orig_cov_len
+            assert "note" not in fresh_rep.val_unit_coverage[0]
+
+        # 3. Unmerged (`merge=False`) export isolation: caller `.half().float()` & `.train()` MUST NOT mutate learner.net!
+        lrn_u = _make_learner()
+        torch.manual_seed(855)
+        rep_u = lrn_u.adapt_from_episodes([ep_b], ttt_steps=2, policy_steps=1, idempotency_key="promo-b")
+        assert rep_u.promoted is True and lrn_u.current_version == 1
+        v1_merged_ref = _replay24(lrn_u.export_deploy_controller(merge=True, amp=False))
+        v1_unmerged_ref = _replay24(lrn_u.export_deploy_controller(merge=False, amp=False))
+        v1_lora_dig = _sd_digest(extract_field_lora_state(lrn_u.net))
+
+        bundle_u = lrn_u.export_deploy_bundle(merge=False, amp=False)
+        assert bundle_u.controller.net is not lrn_u.net
+        bundle_u.controller.net.half().float()
+        bundle_u.controller.net.train()
+
+        assert lrn_u.net.training is False
+        assert _sd_digest(extract_field_lora_state(lrn_u.net)) == v1_lora_dig
+        assert float((_replay24(lrn_u.export_deploy_controller(merge=True, amp=False)) - v1_merged_ref).abs().max().item()) == 0.0
+        assert float((_replay24(lrn_u.export_deploy_controller(merge=False, amp=False)) - v1_unmerged_ref).abs().max().item()) == 0.0
+    finally:
+        torch.set_num_threads(prev_threads)
