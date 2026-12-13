@@ -383,6 +383,32 @@ class FieldEpisode:
             cv_age_steps=self.cv_age_steps[:, t0:t1].clone() if self.cv_age_steps is not None else None,
         )
 
+    def with_synchronous_zero_age(self) -> "FieldEpisode":
+        """Explicitly attach verified zero-delay (`cv_age_steps = 0`) metadata to a legacy synchronous episode."""
+        return copy.copy(self) if self.cv_age_steps is not None else FieldEpisode(
+            cv_obs=self.cv_obs.clone(),
+            mv_obs=self.mv_obs.clone(),
+            pair=self.pair.clone(),
+            cm=self.cm.clone(),
+            mm=self.mm.clone(),
+            a_can=self.a_can.clone(),
+            y_band=self.y_band.clone(),
+            tgt_band=self.tgt_band.clone(),
+            lo_rel_b=self.lo_rel_b.clone(),
+            hi_rel_b=self.hi_rel_b.clone(),
+            band_over_tol=self.band_over_tol.clone(),
+            is_trk=self.is_trk.clone(),
+            is_zon=self.is_zon.clone(),
+            known=self.known.clone(),
+            prio=self.prio.clone(),
+            step_cost=self.step_cost.clone(),
+            units=self.units,
+            coord_offset=self.coord_offset.clone() if self.coord_offset is not None else None,
+            seg_id=self.seg_id.clone() if self.seg_id is not None else None,
+            a_prop_can=self.a_prop_can.clone() if self.a_prop_can is not None else None,
+            cv_age_steps=torch.zeros_like(self.y_band),
+        )
+
 
 class FieldTelemetryRecorder:
     """Records live closed-loop trajectories strictly from public `Obs` + executed `act_pub`.
@@ -594,6 +620,9 @@ class FieldAdaptReport:
     val_unique_samples: int = 0
     val_covered_channels: int = 0
     val_active_channels: int = 0
+    val_covered_units: int = 0
+    val_active_units: int = 0
+    val_unit_coverage: list[dict[str, Any]] = field(default_factory=list)
 
 
 class OnlineFieldLearner:
@@ -657,7 +686,7 @@ class OnlineFieldLearner:
         self.last_verify_reason: Optional[str] = None
         self.history: list[FieldAdaptReport] = []
 
-    def _compute_ttt_loss_stats(
+    def _compute_ttt_loss_audit(
         self,
         ep: FieldEpisode,
         h_cv: torch.Tensor,
@@ -667,21 +696,61 @@ class OnlineFieldLearner:
         t1: int,
         *,
         require_fresh_response: bool = False,
-    ) -> tuple[torch.Tensor, int, int, int, int]:
-        """Compute World-TTT loss strictly inside `[t0, t1)` with causal sample-acquisition freshness checks.
+        controlled_only: bool = False,
+    ) -> dict[str, Any]:
+        """Compute World-TTT loss strictly inside `[t0, t1)` with causal sample-age & controlled-CV auditing.
 
-        When `require_fresh_response=True` (used by holdout validation, #183), each `(t, t + h)` pair must
-        also satisfy:
-          - both origin sample `t - age(t)` and target sample `(t + h) - age(t + h)` were acquired inside
-            the holdout window `[t0, t1)` (never re-broadcasting a training-period analyzer reading), and
-          - target sample `(t + h) - age(t + h) > t` (acquired strictly after the action at step `t`).
-        Returns `(loss, valid_pairs, unique_target_samples, covered_active_channels, total_active_channels)`.
+        When `require_fresh_response=True` (used by holdout validation, #183/#185/#186):
+          - Explicit `ep.cv_age_steps` is REQUIRED (legacy `cv_age_steps=None` is never assumed zero-delay;
+            it returns 0 valid pairs with `missing_sample_age=True`).
+          - Both origin sample `t - age(t)` and target sample `(t + h) - age(t + h)` must be acquired inside
+            `[t0, t1)` with `(t + h) - age(t + h) > t` (strictly after action `t`).
+          - When `controlled_only=True`, disturbance/uncontrolled rows (`is_trk == 0 & is_zon == 0`) are
+            excluded from holdout loss, response pairs, unique samples, and unit coverage so DVs never
+            dilute controlled-CV error or pass the shadow gate when controlled outputs have zero coverage.
         """
         t_end = min(int(t1), int(ep.cv_obs.shape[1]))
         dev = h_cv.device
         cm = ep.cm[:, t0:t_end].to(dev)
         mm = ep.mm[:, t0:t_end].to(dev)
         known = ep.known[:, t0:t_end].to(dev)
+        B_cur = int(cm.shape[0])
+
+        # Controlled (tracked or zone) CV mask in `[t0, t_end)` — never includes DV rows!
+        ctrl_mask = (cm > 0.5) & (
+            (ep.is_trk[:, t0:t_end].to(dev) > 0.5) | (ep.is_zon[:, t0:t_end].to(dev) > 0.5)
+        )
+        active_ch_mask = ctrl_mask.any(dim=1)  # (B, ncv)
+        total_active_channels = int(active_ch_mask.sum().item())
+        active_unit_mask = active_ch_mask.any(dim=1)  # (B,)
+        total_active_units = int(active_unit_mask.sum().item())
+
+        # Issue #185: never assume missing `cv_age_steps` means zero delay when fresh post-action proof is required!
+        if require_fresh_response and ep.cv_age_steps is None:
+            per_unit = [
+                {
+                    "unit_idx": b_i,
+                    "response_pairs": 0,
+                    "unique_samples": 0,
+                    "covered_channels": 0,
+                    "active_channels": int(active_ch_mask[b_i].sum().item()),
+                    "missing_sample_age": True,
+                    "verified": False,
+                }
+                for b_i in range(B_cur)
+            ]
+            return {
+                "loss": torch.zeros((), device=dev),
+                "valid_pairs": 0,
+                "unique_samples": 0,
+                "covered_channels": 0,
+                "active_channels": total_active_channels,
+                "covered_units": 0,
+                "active_units": total_active_units,
+                "missing_sample_age": True,
+                "per_unit": per_unit,
+            }
+
         # Same-coordinate process level: `y_band + coord_offset` cancels setpoint shifts under normalized
         # telemetry (#163) while staying exact (`y / band`) under physical units.
         off = ep.coord_offset if ep.coord_offset is not None else ep.tgt_band
@@ -694,29 +763,28 @@ class OnlineFieldLearner:
         t_idx = torch.arange(t0, t_end, device=dev)
         t_f = t_idx.to(torch.float32)[None, :, None]
 
-        # Key active channels in `[t0, t_end)` for coverage reporting
-        key_mask = (cm > 0.5) & ((ep.is_trk[:, t0:t_end].to(dev) > 0.5) | (ep.is_zon[:, t0:t_end].to(dev) > 0.5))
-        if not bool(key_mask.any()):
-            key_mask = cm > 0.5
-        active_ch_mask = key_mask.any(dim=1)  # (B, ncv)
-        total_active_channels = int(active_ch_mask.sum().item())
-
         losses: list[torch.Tensor] = []
         valid_pairs = 0
         unique_samples: set[tuple[int, int, int]] = set()
         covered_channels: set[tuple[int, int]] = set()
+        unit_pairs = [0] * B_cur
+        unit_unique: list[set[tuple[int, int]]] = [set() for _ in range(B_cur)]
+        unit_cov_ch: list[set[int]] = [set() for _ in range(B_cur)]
 
         for hi, h_off in enumerate(self.ttt_head.HORIZONS):
             tf = (t_idx + h_off).clamp_max(max(0, t_end - 1))
             in_bounds = ((t_idx + h_off) < t_end).float()[None, :, None]
             valid = in_bounds * cm * known * kn_seg[:, tf]
+            if controlled_only:
+                valid = valid * ctrl_mask.float()
             if seg_seg is not None:
                 same_seg = (seg_seg[:, tf] == seg_seg[:, t0:t_end]).float()
                 if same_seg.ndim == 2:
                     same_seg = same_seg[..., None]
                 valid = valid * same_seg
             src_tf_f: Optional[torch.Tensor] = None
-            if require_fresh_response and age_seg is not None:
+            if require_fresh_response:
+                assert age_seg is not None
                 tf_f = tf.to(torch.float32)[None, :, None]
                 age_t = age_seg[:, t0:t_end]
                 age_tf = age_seg[:, tf]
@@ -735,26 +803,84 @@ class OnlineFieldLearner:
             v_cnt = int(round(float(valid.sum().item())))
             valid_pairs += v_cnt
             if require_fresh_response and v_cnt > 0:
+                assert src_tf_f is not None
                 nz = (valid > 0.5).nonzero(as_tuple=False).detach().cpu()
-                if src_tf_f is not None:
-                    src_tf_cpu = src_tf_f.detach().cpu()
-                    for b_i, t_i, c_i in nz.tolist():
-                        unique_samples.add((b_i, c_i, int(round(float(src_tf_cpu[b_i, t_i, c_i].item())))))
-                        if bool(active_ch_mask[b_i, c_i].item()):
-                            covered_channels.add((b_i, c_i))
-                else:
-                    tf_cpu = tf.detach().cpu().tolist()
-                    for b_i, t_i, c_i in nz.tolist():
-                        unique_samples.add((b_i, c_i, int(tf_cpu[t_i])))
-                        if bool(active_ch_mask[b_i, c_i].item()):
-                            covered_channels.add((b_i, c_i))
+                src_tf_cpu = src_tf_f.detach().cpu()
+                for b_i, t_i, c_i in nz.tolist():
+                    s_step = int(round(float(src_tf_cpu[b_i, t_i, c_i].item())))
+                    unique_samples.add((b_i, c_i, s_step))
+                    unit_pairs[b_i] += 1
+                    unit_unique[b_i].add((c_i, s_step))
+                    if bool(active_ch_mask[b_i, c_i].item()):
+                        covered_channels.add((b_i, c_i))
+                        unit_cov_ch[b_i].add(c_i)
             dy_true = (y_level_seg[:, tf] - y_level_seg[:, t0:t_end]).clamp(-20.0, 20.0)
             if (not require_fresh_response) or v_cnt > 0:
                 l_h = (F.smooth_l1_loss(dy_pred[..., hi], dy_true, beta=0.20, reduction="none") * valid).sum() / valid.sum().clamp_min(1.0)
                 losses.append(l_h)
-        if not losses:
-            return torch.zeros((), device=dev), 0, 0, 0, total_active_channels
-        return sum(losses) / float(len(losses)), valid_pairs, len(unique_samples), len(covered_channels), total_active_channels
+
+        per_unit = []
+        covered_units = 0
+        for b_i in range(B_cur):
+            act_c = int(active_ch_mask[b_i].sum().item())
+            cov_c = len(unit_cov_ch[b_i])
+            u_ok = act_c > 0 and cov_c > 0 and unit_pairs[b_i] > 0 and len(unit_unique[b_i]) > 0
+            if u_ok:
+                covered_units += 1
+            per_unit.append(
+                {
+                    "unit_idx": b_i,
+                    "response_pairs": unit_pairs[b_i],
+                    "unique_samples": len(unit_unique[b_i]),
+                    "covered_channels": cov_c,
+                    "active_channels": act_c,
+                    "missing_sample_age": False,
+                    "verified": u_ok,
+                }
+            )
+        loss_val = sum(losses) / float(len(losses)) if losses else torch.zeros((), device=dev)
+        return {
+            "loss": loss_val,
+            "valid_pairs": valid_pairs,
+            "unique_samples": len(unique_samples),
+            "covered_channels": len(covered_channels),
+            "active_channels": total_active_channels,
+            "covered_units": covered_units,
+            "active_units": total_active_units,
+            "missing_sample_age": False,
+            "per_unit": per_unit,
+        }
+
+    def _compute_ttt_loss_stats(
+        self,
+        ep: FieldEpisode,
+        h_cv: torch.Tensor,
+        z_pair: torch.Tensor,
+        a_exec: torch.Tensor,
+        t0: int,
+        t1: int,
+        *,
+        require_fresh_response: bool = False,
+        controlled_only: bool = False,
+    ) -> tuple[torch.Tensor, int, int, int, int]:
+        """Return `(loss, valid_pairs, unique_target_samples, covered_controlled_channels, active_controlled_channels)`."""
+        st = self._compute_ttt_loss_audit(
+            ep,
+            h_cv,
+            z_pair,
+            a_exec,
+            t0,
+            t1,
+            require_fresh_response=require_fresh_response,
+            controlled_only=controlled_only,
+        )
+        return (
+            st["loss"],
+            st["valid_pairs"],
+            st["unique_samples"],
+            st["covered_channels"],
+            st["active_channels"],
+        )
 
     def _compute_ttt_loss_with_count(
         self,
@@ -856,6 +982,7 @@ class OnlineFieldLearner:
         policy_steps: int = 8,
         max_seq_len: int = 160,
         val_frac: float = 0.25,
+        allow_partial_batch_coverage: bool = False,
     ) -> FieldAdaptReport:
         """Run safe zero-Oracle World-TTT + Imagination/AWR adaptation with strict physical train/val isolation (#162)."""
         if not episodes:
@@ -944,10 +1071,21 @@ class OnlineFieldLearner:
                     im_c.append(float(self._compute_imagined_cost(ep_tr, h_im, z_im, a_pol, 0, L_tr).item()))
             return float(np.mean(tr_ttt)), float(np.mean(im_c)), float(np.mean(da_l)), world_feats
 
-        def _eval_holdout_val() -> tuple[float, int, int, int, int]:
-            """Read-only causal holdout evaluation strictly on `[L_tr, L_tr + L_val)` requiring fresh post-action samples (#183)."""
+        def _eval_holdout_val() -> dict[str, Any]:
+            """Read-only causal holdout evaluation strictly on `[L_tr, L_tr + L_val)` over controlled CVs with fresh sample age (#183/#185/#186)."""
+            empty = {
+                "loss": float("nan"),
+                "pairs": 0,
+                "unique": 0,
+                "cov_ch": 0,
+                "act_ch": 0,
+                "cov_units": 0,
+                "act_units": 0,
+                "missing_age": False,
+                "per_unit": [],
+            }
             if not val_records:
-                return float("nan"), 0, 0, 0, 0
+                return empty
             self.net.eval()
             self.ttt_head.eval()
             va_ttt: list[float] = []
@@ -955,8 +1093,12 @@ class OnlineFieldLearner:
             total_unique = 0
             total_cov = 0
             total_act = 0
+            total_cov_u = 0
+            total_act_u = 0
+            any_missing_age = False
+            per_unit_all: list[dict[str, Any]] = []
             with torch.no_grad():
-                for ep_full, L_tr, L_val in val_records:
+                for ep_idx, (ep_full, L_tr, L_val) in enumerate(val_records):
                     with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=self.amp):
                         # Causal read-only prefix warms recurrent memory; targets strictly inside tail `[L_tr, T)`
                         out_v = self.net.forward_seq(
@@ -968,7 +1110,7 @@ class OnlineFieldLearner:
                         )
                         h_cv_v, zp_v = out_v[2].float()[:, L_tr:], out_v[4].float()[:, L_tr:]
                     ep_val_tail = ep_full.slice_time(L_tr, L_tr + L_val)
-                    l_v, n_pairs, n_uniq, n_cov, n_act = self._compute_ttt_loss_stats(
+                    st = self._compute_ttt_loss_audit(
                         ep_val_tail,
                         h_cv_v,
                         zp_v,
@@ -976,19 +1118,36 @@ class OnlineFieldLearner:
                         0,
                         L_val,
                         require_fresh_response=True,
+                        controlled_only=True,
                     )
-                    total_act += n_act
-                    if n_pairs > 0 and n_uniq > 0:
-                        va_ttt.append(float(l_v.item()))
-                        total_pairs += n_pairs
-                        total_unique += n_uniq
-                        total_cov += n_cov
-            if not va_ttt or total_pairs <= 0 or total_unique <= 0:
-                return float("nan"), 0, 0, 0, total_act
-            return float(np.mean(va_ttt)), total_pairs, total_unique, total_cov, total_act
+                    total_act += int(st["active_channels"])
+                    total_act_u += int(st["active_units"])
+                    total_cov_u += int(st["covered_units"])
+                    if st["missing_sample_age"]:
+                        any_missing_age = True
+                    for urow in st["per_unit"]:
+                        per_unit_all.append({"episode_idx": ep_idx, **urow})
+                    if st["valid_pairs"] > 0 and st["unique_samples"] > 0 and st["covered_channels"] > 0:
+                        va_ttt.append(float(st["loss"].item()))
+                        total_pairs += int(st["valid_pairs"])
+                        total_unique += int(st["unique_samples"])
+                        total_cov += int(st["covered_channels"])
+            val_loss = float(np.mean(va_ttt)) if (va_ttt and total_pairs > 0 and total_unique > 0 and total_cov > 0) else float("nan")
+            return {
+                "loss": val_loss,
+                "pairs": total_pairs,
+                "unique": total_unique,
+                "cov_ch": total_cov,
+                "act_ch": total_act,
+                "cov_units": total_cov_u,
+                "act_units": total_act_u,
+                "missing_age": any_missing_age,
+                "per_unit": per_unit_all,
+            }
 
         ttt_before, _, _, _ = _eval_train_snapshot()
-        val_before, val_pairs_before, val_uniq_before, val_cov_before, val_act_ch = _eval_holdout_val()
+        vh_before = _eval_holdout_val()
+        val_before = vh_before["loss"]
 
         # Stage A: Self-supervised World-TTT strictly on physically sliced `train_eps`!
         if ttt_steps > 0:
@@ -1073,15 +1232,28 @@ class OnlineFieldLearner:
         # Snapshot fitted candidate LoRA BEFORE Stage-C holdout gate so tests/audits can inspect candidate weights
         self.last_candidate_lora = extract_field_lora_state(self.net)
         ttt_after, imag_after, mean_da, _ = _eval_train_snapshot(fixed_world=cal_world_feats)
-        val_after, val_pairs_after, val_uniq_after, val_cov_after, val_act_after = _eval_holdout_val()
+        vh_after = _eval_holdout_val()
+        val_after = vh_after["loss"]
 
         # Stage C: Independent Holdout Shadow-Mode Safety Gate & Atomic Rollback
+        missing_age = bool(vh_before["missing_age"] or vh_after["missing_age"])
+        act_ch = max(int(vh_before["act_ch"]), int(vh_after["act_ch"]))
+        act_units = max(int(vh_before["act_units"]), int(vh_after["act_units"]))
+        cov_units = int(vh_after["cov_units"])
+        units_ok = (act_units > 0) and (
+            cov_units == act_units if not allow_partial_batch_coverage else cov_units > 0
+        )
         holdout_verified = (
             total_val_steps > 0
-            and val_pairs_before > 0
-            and val_pairs_after > 0
-            and val_uniq_before > 0
-            and val_uniq_after > 0
+            and not missing_age
+            and act_ch > 0
+            and int(vh_before["pairs"]) > 0
+            and int(vh_after["pairs"]) > 0
+            and int(vh_before["unique"]) > 0
+            and int(vh_after["unique"]) > 0
+            and int(vh_before["cov_ch"]) > 0
+            and int(vh_after["cov_ch"]) > 0
+            and units_ok
             and math.isfinite(val_before)
             and math.isfinite(val_after)
         )
@@ -1107,18 +1279,29 @@ class OnlineFieldLearner:
                 n_steps=total_steps,
                 holdout_verified=True,
                 val_steps=total_val_steps,
-                val_response_pairs=val_pairs_after,
-                val_unique_samples=val_uniq_after,
-                val_covered_channels=val_cov_after,
-                val_active_channels=max(val_act_ch, val_act_after),
+                val_response_pairs=int(vh_after["pairs"]),
+                val_unique_samples=int(vh_after["unique"]),
+                val_covered_channels=int(vh_after["cov_ch"]),
+                val_active_channels=act_ch,
+                val_covered_units=cov_units,
+                val_active_units=act_units,
+                val_unit_coverage=list(vh_after["per_unit"]),
             )
         else:
             load_field_lora_state(self.net, self._safe_lora)
             self.ttt_head.load_state_dict({k: v.to(dev) for k, v in self._safe_ttt_head.items()})
             reasons = []
             if not holdout_verified:
-                if total_val_steps > 0 and (val_pairs_after <= 0 or val_uniq_after <= 0):
+                if total_val_steps <= 0:
+                    reasons.append("unverifiable_insufficient_holdout")
+                elif missing_age:
+                    reasons.append("missing_sample_age")
+                elif act_ch <= 0 or act_units <= 0:
+                    reasons.append("no_controlled_channels")
+                elif int(vh_after["pairs"]) <= 0 or int(vh_after["unique"]) <= 0 or int(vh_after["cov_ch"]) <= 0:
                     reasons.append("no_fresh_holdout_response")
+                elif not units_ok:
+                    reasons.append(f"partial_unit_holdout_coverage({cov_units}/{act_units})")
                 else:
                     reasons.append("unverifiable_insufficient_holdout")
             if not finite_ok:
@@ -1142,10 +1325,13 @@ class OnlineFieldLearner:
                 n_steps=total_steps,
                 holdout_verified=holdout_verified,
                 val_steps=total_val_steps,
-                val_response_pairs=val_pairs_after,
-                val_unique_samples=val_uniq_after,
-                val_covered_channels=val_cov_after,
-                val_active_channels=max(val_act_ch, val_act_after),
+                val_response_pairs=int(vh_after["pairs"]),
+                val_unique_samples=int(vh_after["unique"]),
+                val_covered_channels=int(vh_after["cov_ch"]),
+                val_active_channels=act_ch,
+                val_covered_units=cov_units,
+                val_active_units=act_units,
+                val_unit_coverage=list(vh_after["per_unit"]),
             )
         self.history.append(report)
         return report

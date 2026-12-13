@@ -737,14 +737,27 @@ def test_field_adapt_rejects_stale_analyzer_holdout_and_preserves_fresh_samples(
         assert rep_long_med.val_response_pairs > 0 and rep_long_med.val_unique_samples > 0
         assert rep_long_med.val_covered_channels == 1
 
-        # 4. Mixed batch (unit 2 stale + unit 11 instantaneous): only unit 11's 30 fresh pairs are counted!
+        # 4. Mixed batch (unit 2 stale + unit 11 instantaneous): default strict scope rejects unverified unit 2,
+        #    while explicit opt-in `allow_partial_batch_coverage=True` counts only unit 11's 30 fresh pairs!
         ep_mix = _record_async([2, 11], 107, "normalized").slice_time(39, 107)
         lrn_mix = _fresh_learner()
         torch.manual_seed(855)
-        rep_mix = lrn_mix.adapt_from_episodes([ep_mix], ttt_steps=2, policy_steps=1, max_seq_len=68, val_frac=0.25)
-        assert rep_mix.holdout_verified is True
-        assert rep_mix.val_response_pairs == 30
-        assert rep_mix.val_covered_channels == 1 and rep_mix.val_active_channels == 2
+        rep_mix_strict = lrn_mix.adapt_from_episodes([ep_mix], ttt_steps=2, policy_steps=1, max_seq_len=68, val_frac=0.25)
+        assert rep_mix_strict.promoted is False and rep_mix_strict.holdout_verified is False
+        assert rep_mix_strict.reason == "unverifiable:partial_unit_holdout_coverage(1/2)"
+        assert rep_mix_strict.val_response_pairs == 30
+        assert rep_mix_strict.val_covered_channels == 1 and rep_mix_strict.val_active_channels == 2
+        assert rep_mix_strict.val_covered_units == 1 and rep_mix_strict.val_active_units == 2
+        assert [u["verified"] for u in rep_mix_strict.val_unit_coverage] == [False, True]
+
+        lrn_mix_opt = _fresh_learner()
+        torch.manual_seed(855)
+        rep_mix_opt = lrn_mix_opt.adapt_from_episodes(
+            [ep_mix], ttt_steps=2, policy_steps=1, max_seq_len=68, val_frac=0.25, allow_partial_batch_coverage=True
+        )
+        assert rep_mix_opt.holdout_verified is True
+        assert rep_mix_opt.val_response_pairs == 30
+        assert rep_mix_opt.val_covered_units == 1 and rep_mix_opt.val_active_units == 2
 
         # 5. Zero-delay sensor repeating the exact same numeric value: MUST keep all 30 pairs (no value-diff heuristic!)
         from hflash.protocol.obs import build_obs
@@ -791,5 +804,172 @@ def test_field_adapt_rejects_stale_analyzer_holdout_and_preserves_fresh_samples(
                     ep64_val, out64[2].float(), out64[4].float(), ep64_val.a_can, 0, 40, require_fresh_response=True
                 )
             assert (n_p, n_u) == (exp_pairs, exp_uniq), f"{fam}: got {(n_p, n_u)}, expected {(exp_pairs, exp_uniq)}"
+    finally:
+        torch.set_num_threads(prev_threads)
+
+
+def test_field_adapt_legacy_episode_without_sample_age_is_unverifiable():
+    """Issue #185: legacy `FieldEpisode` missing `cv_age_steps` (`None`) must NEVER be treated as zero-delay
+    during holdout verification; training candidate digest stays identical while Stage C returns
+    `unverifiable:missing_sample_age` and rolls back, whereas explicit zero-age migration succeeds."""
+    from dataclasses import fields
+    import hashlib
+    from aio.field_adapt import FieldEpisode
+
+    prev_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        dev = torch.device("cpu")
+
+        def _sd_digest(sd: dict[str, torch.Tensor]) -> str:
+            h = hashlib.sha256()
+            for k in sorted(sd.keys()):
+                h.update(k.encode("utf-8"))
+                h.update(sd[k].detach().cpu().contiguous().view(torch.uint8).numpy().tobytes())
+            return h.hexdigest()
+
+        def _record_unit(unit_idx: int) -> FieldEpisode:
+            b = hflash.build(64, seed=2030182, dims=(1, 1), family="async_lab_fouling", device="cpu").select_units([unit_idx])
+            rec = FieldTelemetryRecorder(units="normalized")
+            st = hflash.reset(b)
+            for k in range(107):
+                obs = hflash.observe(b, st, k, units="normalized")
+                a = torch.full((1, 1), 0.12 if (k % 26 < 13) else -0.12, dtype=torch.float32)
+                rec.record(obs, a)
+                st, _ = hflash.step(b, st, a.to(dtype=b.dtype), k, calm=True)
+            return rec.build_episode().slice_time(39, 107)
+
+        def _run(ep_in: FieldEpisode):
+            torch.manual_seed(929)
+            net = AIOM2Net(d=32, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2, window=64, lags=(1, 2, 4, 8, 12), max_lag=12).to(dev)
+            lrn = OnlineFieldLearner(net, rank=4, device=dev, amp=False)
+            base_lora = _sd_digest(extract_field_lora_state(lrn.net))
+            base_ttt = _sd_digest(lrn.ttt_head.state_dict())
+            torch.manual_seed(855)
+            rep = lrn.adapt_from_episodes([ep_in], ttt_steps=2, policy_steps=1, max_seq_len=68, val_frac=0.25)
+            return rep, lrn, base_lora, base_ttt
+
+        # 1. Exact #185 repro: stale unit 2 WITH cv_age_steps vs legacy reconstruction WITHOUT cv_age_steps
+        ep_new = _record_unit(2)
+        ep_legacy = FieldEpisode(**{
+            f.name: getattr(ep_new, f.name) for f in fields(ep_new) if f.name != "cv_age_steps"
+        })
+        assert ep_legacy.cv_age_steps is None
+
+        rep_new, lrn_new, base_l_new, base_t_new = _run(ep_new)
+        rep_leg, lrn_leg, base_l_leg, base_t_leg = _run(ep_legacy)
+
+        # Candidate training is identical; BOTH reject promotion and roll back to exact base weights!
+        assert _sd_digest(lrn_new.last_candidate_lora) == _sd_digest(lrn_leg.last_candidate_lora)
+        assert rep_new.promoted is False and rep_new.reason == "unverifiable:no_fresh_holdout_response"
+        assert rep_leg.promoted is False and rep_leg.holdout_verified is False
+        assert rep_leg.val_response_pairs == 0 and rep_leg.val_unique_samples == 0
+        assert rep_leg.reason == "unverifiable:missing_sample_age"
+        assert _sd_digest(extract_field_lora_state(lrn_leg.net)) == base_l_leg
+        assert _sd_digest(lrn_leg.ttt_head.state_dict()) == base_t_leg
+        assert _sd_digest(extract_field_lora_state(lrn_new.net)) == base_l_new
+        assert _sd_digest(lrn_new.ttt_head.state_dict()) == base_t_new
+
+        # 2. Explicit synchronous zero-age migration on instantaneous unit 11 restores verified 30 pairs / 16 samples
+        ep_fast = _record_unit(11)
+        ep_fast_legacy = FieldEpisode(**{
+            f.name: getattr(ep_fast, f.name) for f in fields(ep_fast) if f.name != "cv_age_steps"
+        })
+        rep_fast_leg, _, _, _ = _run(ep_fast_legacy)
+        assert rep_fast_leg.promoted is False and rep_fast_leg.reason == "unverifiable:missing_sample_age"
+
+        rep_fast_mig, _, _, _ = _run(ep_fast_legacy.with_synchronous_zero_age())
+        assert rep_fast_mig.holdout_verified is True
+        assert rep_fast_mig.val_response_pairs == 30 and rep_fast_mig.val_unique_samples == 16
+    finally:
+        torch.set_num_threads(prev_threads)
+
+
+def test_field_adapt_excludes_dv_rows_from_holdout_gate_and_tracks_per_unit_coverage():
+    """Issue #186: measured disturbance (DV) rows must NEVER pass Stage-C shadow gate or dilute holdout
+    loss when controlled CVs have zero fresh responses; mixed batches must verify per-unit coverage."""
+    import hashlib
+    import math
+
+    prev_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        dev = torch.device("cpu")
+        b_all = hflash.build(256, seed=2030182, dims=(2, 1), family="async_lab_fouling", device="cpu")
+
+        def _sd_digest(sd: dict[str, torch.Tensor]) -> str:
+            h = hashlib.sha256()
+            for k in sorted(sd.keys()):
+                h.update(k.encode("utf-8"))
+                h.update(sd[k].detach().cpu().contiguous().view(torch.uint8).numpy().tobytes())
+            return h.hexdigest()
+
+        def _record_units(indices: list[int]):
+            b = b_all.select_units(indices)
+            rec = FieldTelemetryRecorder(units="normalized")
+            st = hflash.reset(b)
+            for k in range(107):
+                obs = hflash.observe(b, st, k, units="normalized")
+                a = torch.full((b.n, 1), 0.12 if (k % 26 < 13) else -0.12, dtype=torch.float32)
+                rec.record(obs, a)
+                st, _ = hflash.step(b, st, a.to(dtype=b.dtype), k, calm=True)
+            return rec.build_episode().slice_time(39, 107)
+
+        def _run(ep_in, **kw):
+            torch.manual_seed(929)
+            net = AIOM2Net(d=32, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2, window=64, lags=(1, 2, 4, 8, 12), max_lag=12).to(dev)
+            lrn = OnlineFieldLearner(net, rank=4, device=dev, amp=False)
+            base_lora = _sd_digest(extract_field_lora_state(lrn.net))
+            base_ttt = _sd_digest(lrn.ttt_head.state_dict())
+            torch.manual_seed(855)
+            rep = lrn.adapt_from_episodes([ep_in], ttt_steps=2, policy_steps=1, max_seq_len=68, val_frac=0.25, **kw)
+            return rep, lrn, base_lora, base_ttt
+
+        # 1. Exact #186 repro: units 0 and 1 have 0 fresh pairs on controlled CV row 0 and 30 fresh pairs on DV row 1!
+        for uid in (0, 1):
+            ep_dv = _record_units([uid])
+            # Confirm setup: row 0 is controlled, row 1 is DV (not tracked and not zone)
+            assert float((ep_dv.is_trk[0, 0, 0] + ep_dv.is_zon[0, 0, 0]).item()) > 0.5
+            assert float((ep_dv.is_trk[0, 0, 1] + ep_dv.is_zon[0, 0, 1]).item()) == 0.0
+
+            rep, lrn, base_lora, base_ttt = _run(ep_dv)
+            assert rep.promoted is False, f"unit {uid}: DV-only fresh rows must NOT promote"
+            assert rep.holdout_verified is False
+            assert rep.val_response_pairs == 0
+            assert rep.val_unique_samples == 0
+            assert rep.val_covered_channels == 0 and rep.val_active_channels == 1
+            assert rep.val_covered_units == 0 and rep.val_active_units == 1
+            assert rep.reason == "unverifiable:no_fresh_holdout_response"
+            assert math.isnan(rep.val_ttt_before) and math.isnan(rep.val_ttt_after)
+            assert _sd_digest(extract_field_lora_state(lrn.net)) == base_lora
+            assert _sd_digest(lrn.ttt_head.state_dict()) == base_ttt
+
+        # 2. Find a unit with BOTH fresh controlled CV (row 0, an_T==0) AND DV (row 1):
+        #    perturbing DV y_band in the holdout tail MUST have ZERO effect on val_ttt_before / val_ttt_after!
+        fresh_dv_uid = next(
+            i for i in range(256)
+            if int(b_all.c["an_T"][i, 0].item()) == 0
+            and float((b_all.c["trk"][i, 0] + b_all.c["zon"][i, 0]).item()) > 0.5
+            and float((b_all.c["trk"][i, 1] + b_all.c["zon"][i, 1]).item()) == 0.0
+        )
+        ep_ok = _record_units([fresh_dv_uid])
+        ep_ok_dv_pert = copy.deepcopy(ep_ok)
+        ep_ok_dv_pert.y_band[:, 51:, 1] += 15.0  # massive perturbation strictly on DV row in holdout tail
+        rep_ok, _, _, _ = _run(ep_ok)
+        rep_ok_p, _, _, _ = _run(ep_ok_dv_pert)
+        assert rep_ok.holdout_verified is True and rep_ok.val_response_pairs == 30
+        assert rep_ok.val_ttt_before == rep_ok_p.val_ttt_before
+        assert rep_ok.val_ttt_after == rep_ok_p.val_ttt_after
+
+        # 3. Mixed batch [unit 0 (stale CV + fresh DV), fresh_dv_uid (fresh CV + fresh DV)]:
+        #    unit 0 MUST NOT be rubber-stamped by fresh_dv_uid under default strict scope!
+        ep_mix = _record_units([0, fresh_dv_uid])
+        rep_mix, lrn_mix, base_l_mix, base_t_mix = _run(ep_mix)
+        assert rep_mix.promoted is False and rep_mix.holdout_verified is False
+        assert rep_mix.reason == "unverifiable:partial_unit_holdout_coverage(1/2)"
+        assert rep_mix.val_covered_units == 1 and rep_mix.val_active_units == 2
+        assert [u["verified"] for u in rep_mix.val_unit_coverage] == [False, True]
+        assert _sd_digest(extract_field_lora_state(lrn_mix.net)) == base_l_mix
+        assert _sd_digest(lrn_mix.ttt_head.state_dict()) == base_t_mix
     finally:
         torch.set_num_threads(prev_threads)
