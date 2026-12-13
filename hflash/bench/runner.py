@@ -59,6 +59,7 @@ class RolloutResult:
     unit_active_cv_steps: Optional[torch.Tensor] = None  # (B,) float64 total active CV-steps
     unit_tv: Optional[torch.Tensor] = None            # (B,) float64 mean valve-travel TV (|du|/slew per active MV-step)
     mean_tv: float = 0.0                              # scalar mean valve-travel TV across units
+    first_event_step: Optional[torch.Tensor] = None   # (B,) int64 first fail/trip step across rollout (-1 if safe)
     final_state: Optional[SimState] = None
     trace: Optional[list[dict[str, Any]]] = None
     window_end_states: list[tuple[torch.Tensor, torch.Tensor]] = field(default_factory=list)
@@ -133,6 +134,7 @@ def _run_stay(
     unit_active_cv_steps = torch.zeros(n, dtype=torch.float64, device=dev)
     unit_tv_sum = torch.zeros(n, dtype=torch.float64, device=dev)
     unit_tv_cnt = torch.zeros(n, dtype=torch.float64, device=dev)
+    first_event_step = torch.full((n,), -1, dtype=torch.long, device=dev)
     pre_sum = torch.zeros(n, dtype=torch.float64, device=dev)
     pre_cnt = torch.zeros(n, dtype=torch.float64, device=dev)
     post_sum = torch.zeros(n, dtype=torch.float64, device=dev)
@@ -195,7 +197,13 @@ def _run_stay(
 
                 fail_k = bad_action | out.fail
                 trip_k = out.trip
-                stopped_run = stopped_run | fail_k | trip_k | (~torch.isfinite(out.loss))
+                ev_k = fail_k | trip_k | (~torch.isfinite(out.loss))
+                first_event_step = torch.where(
+                    (first_event_step < 0) & ev_k,
+                    torch.full_like(first_event_step, w_idx * n_steps + k),
+                    first_event_step,
+                )
+                stopped_run = stopped_run | ev_k
 
                 step_losses[k] = out.loss.to(torch.float64)
                 failed_mask[k] = fail_k
@@ -292,6 +300,7 @@ def _run_stay(
         unit_active_cv_steps=unit_active_cv_steps,
         unit_tv=unit_tv,
         mean_tv=mean_tv,
+        first_event_step=first_event_step,
         final_state=st,
         trace=trace_out,
         window_end_states=win_end_states,
