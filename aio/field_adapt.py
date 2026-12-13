@@ -341,7 +341,10 @@ class PublicWorldTTTHead(nn.Module):
 # ==============================================================================
 VALID_PROVENANCE_ORIGINS: tuple[str, ...] = ("caller", "archive", "ephemeral", "unspecified")
 VERIFIED_PROVENANCE_ORIGINS: frozenset[str] = frozenset(("caller", "archive"))
+VALID_UNIT_ID_ORIGINS: tuple[str, ...] = ("caller", "auto", "unspecified")
 VALID_ACTION_SOURCES: tuple[str, ...] = ("proposed_and_executed", "confirmed_command", "executed_only")
+_UNIT_KEY_SLOT_PREFIX: str = "__slot__:"
+_UNIT_KEY_ID_PREFIX: str = "__id__:"
 FIELD_EPISODE_ARCHIVE_SCHEMA: str = "aio.field_episode.v1"
 FIELD_EPISODES_ARCHIVE_SCHEMA: str = "aio.field_episodes.v1"
 FIELD_EPISODE_ARCHIVE_VERSION: int = 1
@@ -380,6 +383,30 @@ def _validate_non_empty_id(value: Any, *, field_name: str) -> str:
     return value
 
 
+def _lora_state_is_nonzero(lora_state: Mapping[str, torch.Tensor]) -> bool:
+    """Return True if any `lora_b` adapter parameter has departed from its zero-initialized baseline (#222)."""
+    for k, v in lora_state.items():
+        if k.endswith(".lora_b") and torch.is_tensor(v) and v.numel() > 0:
+            if float(v.detach().abs().max().item()) > 0.0:
+                return True
+    return False
+
+
+def _resolve_canonical_unit_keys(ep: "FieldEpisode") -> tuple[str, ...]:
+    """Unified unit-key resolver shared across recording, archive I/O, grouping, and provenance checks (#223).
+
+    Separates explicit caller-provided unit names (`__id__:<name>`) from auto-numbered positional slots
+    (`__slot__:<i>`) so `FieldTelemetryRecorder` and direct `FieldEpisode(unit_ids=None)` always map to
+    the exact same key without ever stripping prefixes from real caller unit names.
+    """
+    B_ep = int(ep.cv_obs.shape[0])
+    if ep.unit_ids is not None and ep.unit_ids_origin == "caller":
+        if len(ep.unit_ids) != B_ep:
+            raise ValueError(f"Episode unit_ids length {len(ep.unit_ids)} != batch size {B_ep}")
+        return tuple(f"{_UNIT_KEY_ID_PREFIX}{u}" for u in ep.unit_ids)
+    return tuple(f"{_UNIT_KEY_SLOT_PREFIX}{i}" for i in range(B_ep))
+
+
 @dataclass
 class FieldEpisode:
     """Single closed-loop site trajectory recorded strictly from public `Obs` + `act_pub`."""
@@ -411,6 +438,7 @@ class FieldEpisode:
     source_id_origin: str = "unspecified"        # 'caller' | 'archive' | 'ephemeral' | 'unspecified' (#217)
     export_batch_id: Optional[str] = None        # unique per-export/slice batch ID distinct from `source_id` (#217)
     action_source: str = "confirmed_command"     # 'proposed_and_executed' | 'confirmed_command' | 'executed_only' (#217)
+    unit_ids_origin: str = "unspecified"         # 'caller' | 'auto' | 'unspecified' (#223)
 
     def __post_init__(self) -> None:
         u_mode = str(self.units).strip().lower()
@@ -429,8 +457,19 @@ class FieldEpisode:
                 f"Unsupported action_source={self.action_source!r}; expected one of {VALID_ACTION_SOURCES}"
             )
         self.action_source = act_src
-        if self.unit_ids is not None and not isinstance(self.unit_ids, tuple):
-            self.unit_ids = tuple(str(u) for u in self.unit_ids)
+        u_orig = str(self.unit_ids_origin).strip().lower()
+        if u_orig not in VALID_UNIT_ID_ORIGINS:
+            raise ValueError(
+                f"Unsupported unit_ids_origin={self.unit_ids_origin!r}; expected one of {VALID_UNIT_ID_ORIGINS}"
+            )
+        if self.unit_ids is not None:
+            if not isinstance(self.unit_ids, tuple):
+                self.unit_ids = tuple(str(u) for u in self.unit_ids)
+            if u_orig == "unspecified":
+                u_orig = "caller"
+        elif u_orig == "caller":
+            raise ValueError("unit_ids_origin='caller' requires non-None unit_ids")
+        self.unit_ids_origin = u_orig
 
     def clone(self) -> "FieldEpisode":
         """Create an isolated private copy with detached cloned tensors and copied provenance metadata (#199/#217)."""
@@ -462,6 +501,7 @@ class FieldEpisode:
             source_id_origin=str(self.source_id_origin),
             export_batch_id=str(self.export_batch_id) if self.export_batch_id is not None else None,
             action_source=str(self.action_source),
+            unit_ids_origin=str(self.unit_ids_origin),
         )
 
     def slice_time(self, t0: int, t1: int, *, export_batch_id: Optional[str] = None) -> "FieldEpisode":
@@ -499,6 +539,7 @@ class FieldEpisode:
             source_id_origin=self.source_id_origin,
             export_batch_id=batch_id,
             action_source=self.action_source,
+            unit_ids_origin=self.unit_ids_origin,
         )
 
     def with_synchronous_zero_age(self) -> "FieldEpisode":
@@ -533,6 +574,7 @@ class FieldEpisode:
             source_id_origin=self.source_id_origin,
             export_batch_id=self.export_batch_id,
             action_source=self.action_source,
+            unit_ids_origin=self.unit_ids_origin,
         )
 
     def save(
@@ -642,6 +684,7 @@ def _serialize_episode_entry(
         "certified_archive_source": certified,
         "export_batch_id": str(export_batch_id),
         "unit_ids": u_ids_out,
+        "unit_ids_origin": str(ep.unit_ids_origin),
         "action_source": str(ep.action_source),
         "num_units": B_ep,
         "num_steps": T_ep,
@@ -834,6 +877,14 @@ def _deserialize_episode_entry(
     if act_src == "executed_only" and kwargs["a_prop_can"] is not None:
         raise ValueError(f"Episode {ep_idx}: action_source='executed_only' archive unexpectedly contains a_prop_can")
 
+    raw_u_orig = ep_meta.get("unit_ids_origin")
+    if raw_u_orig is not None:
+        unit_ids_origin = str(raw_u_orig).strip().lower()
+        if unit_ids_origin not in VALID_UNIT_ID_ORIGINS:
+            raise ValueError(f"Episode {ep_idx}: unsupported unit_ids_origin={raw_u_orig!r}")
+    else:
+        unit_ids_origin = "caller" if unit_ids is not None else "auto"
+
     ep = FieldEpisode(
         **kwargs,
         units=units,
@@ -842,6 +893,7 @@ def _deserialize_episode_entry(
         source_id_origin=restored_origin,
         export_batch_id=exp_batch_id,
         action_source=act_src,
+        unit_ids_origin=unit_ids_origin,
     )
     OnlineFieldLearner._validate_episode_shapes(ep, ep_idx=ep_idx)
     if ep.unit_ids is not None and len(ep.unit_ids) != int(ep.cv_obs.shape[0]):
@@ -1243,11 +1295,16 @@ class FieldTelemetryRecorder:
         keys = self._steps[0].keys()
         stacked: dict[str, Any] = {k: torch.stack([s[k] for s in self._steps], dim=1) for k in keys}
         B_ep = int(stacked["cv_obs"].shape[0])
-        u_ids = (
-            self.unit_ids
-            if (self.unit_ids is not None and len(self.unit_ids) == B_ep)
-            else tuple(f"{self.source_id}:u{i}" for i in range(B_ep))
-        )
+        if self.unit_ids is not None:
+            if len(self.unit_ids) != B_ep:
+                raise ValueError(
+                    f"FieldTelemetryRecorder unit_ids length {len(self.unit_ids)} != recorded batch size {B_ep}"
+                )
+            u_ids: Optional[tuple[str, ...]] = tuple(str(u) for u in self.unit_ids)
+            u_ids_origin = "caller"
+        else:
+            u_ids = None
+            u_ids_origin = "auto"
         if self._explicit_action_source is not None:
             act_src = self._explicit_action_source
         elif self._any_proposed_supplied and self._all_proposed_supplied:
@@ -1270,6 +1327,7 @@ class FieldTelemetryRecorder:
             source_id_origin=self.source_id_origin,
             export_batch_id=batch_id,
             action_source=act_src,
+            unit_ids_origin=u_ids_origin,
         )
 
 
@@ -1346,6 +1404,7 @@ class _PublishedAdapterSnapshot:
     seen_val_sample_keys: frozenset[tuple[str, str, int, int]]
     history: tuple[FieldAdaptReport, ...]
     trained_source_origins: tuple[tuple[str, str], ...] = ()
+    has_untraceable_training: bool = False
     idempotency_records: tuple[_IdempotencyRecord, ...] = ()
     parent: Optional["_PublishedAdapterSnapshot"] = None
     report: Optional[FieldAdaptReport] = None
@@ -1657,6 +1716,7 @@ class OnlineFieldLearner:
             seen_val_sample_keys=frozenset(),
             history=(),
             trained_source_origins=(),
+            has_untraceable_training=False,
             idempotency_records=(),
             parent=None,
             report=None,
@@ -1846,6 +1906,7 @@ class OnlineFieldLearner:
             _u_str("source_id", ep.source_id)
             _u_str("source_id_origin", ep.source_id_origin)
             _u_str("action_source", ep.action_source)
+            _u_str("unit_ids_origin", ep.unit_ids_origin)
             if ep.unit_ids is None:
                 h.update(b"unit_ids\x00")
             else:
@@ -1881,11 +1942,16 @@ class OnlineFieldLearner:
             snap = self._current
         prev_tk = snap.parent.trained_keys if snap.parent is not None else snap.trained_keys
         prev_origins = snap.parent.trained_source_origins if snap.parent is not None else snap.trained_source_origins
+        prev_untraceable = (
+            snap.parent.has_untraceable_training if snap.parent is not None else snap.has_untraceable_training
+        )
         return {
             "safe_trained_keys": sorted(snap.trained_keys),
             "prev_safe_trained_keys": sorted(prev_tk),
             "safe_trained_source_origins": [[str(s), str(o)] for s, o in sorted(snap.trained_source_origins)],
             "prev_safe_trained_source_origins": [[str(s), str(o)] for s, o in sorted(prev_origins)],
+            "has_untraceable_training": bool(snap.has_untraceable_training),
+            "prev_has_untraceable_training": bool(prev_untraceable),
             "seen_val_sample_keys": sorted(snap.seen_val_sample_keys),
             "lora_state_digest": _tensor_state_digest(snap.lora_state),
             "publish_id": snap.publish_id,
@@ -1893,11 +1959,13 @@ class OnlineFieldLearner:
         }
 
     def load_provenance_state(self, state: Mapping[str, Any]) -> None:
-        """Restore serialized training & holdout provenance sets, verifying same-generation LoRA digest (#193/#201/#217)."""
+        """Restore serialized training & holdout provenance sets, verifying same-generation LoRA digest (#193/#201/#217/#222)."""
         safe_tk = frozenset((str(a), str(b), int(c)) for a, b, c in state.get("safe_trained_keys", ()))
         prev_tk = frozenset((str(a), str(b), int(c)) for a, b, c in state.get("prev_safe_trained_keys", ()))
         safe_origins = tuple(sorted((str(s), str(o)) for s, o in state.get("safe_trained_source_origins", ())))
         prev_origins = tuple(sorted((str(s), str(o)) for s, o in state.get("prev_safe_trained_source_origins", ())))
+        has_untr_raw = state.get("has_untraceable_training")
+        prev_untr_raw = state.get("prev_has_untraceable_training")
         seen_val = frozenset((str(a), str(b), int(c), int(d)) for a, b, c, d in state.get("seen_val_sample_keys", ()))
         exp_lora_dig = state.get("lora_state_digest")
         with self._write_lock:
@@ -1912,13 +1980,22 @@ class OnlineFieldLearner:
                             "different adapter generation than the loaded LoRA weights; use "
                             "export_resumable_state()/load_resumable_state() for atomic checkpointing."
                         )
+                if has_untr_raw is not None:
+                    safe_untraceable = bool(has_untr_raw)
+                else:
+                    # Legacy provenance blob without explicit flag: non-zero LoRA with empty trained_keys
+                    # indicates prior untraceable training (#222).
+                    safe_untraceable = (len(safe_tk) == 0) and _lora_state_is_nonzero(lora_now)
                 ttt_now = {k: v.detach().cpu().clone() for k, v in cur.ttt_head.state_dict().items()}
                 new_parent = cur.parent
-                if (prev_tk or prev_origins) and new_parent is not None:
+                if (prev_tk or prev_origins or prev_untr_raw is not None) and new_parent is not None:
                     new_parent = replace(
                         new_parent,
                         trained_keys=prev_tk if prev_tk else new_parent.trained_keys,
                         trained_source_origins=prev_origins if prev_origins else new_parent.trained_source_origins,
+                        has_untraceable_training=(
+                            bool(prev_untr_raw) if prev_untr_raw is not None else new_parent.has_untraceable_training
+                        ),
                     )
                 self._current = replace(
                     cur,
@@ -1926,6 +2003,7 @@ class OnlineFieldLearner:
                     ttt_state=ttt_now,
                     trained_keys=safe_tk,
                     trained_source_origins=safe_origins,
+                    has_untraceable_training=safe_untraceable,
                     seen_val_sample_keys=seen_val,
                     parent=new_parent,
                 )
@@ -1968,6 +2046,7 @@ class OnlineFieldLearner:
                 "ttt_state": {k: v.detach().cpu().clone() for k, v in p.ttt_state.items()},
                 "trained_keys": [tuple(k) for k in sorted(p.trained_keys)],
                 "trained_source_origins": [[str(s), str(o)] for s, o in sorted(p.trained_source_origins)],
+                "has_untraceable_training": bool(p.has_untraceable_training),
                 "report": None if p.report is None else _report_to_dict(p.report),
             }
 
@@ -1986,6 +2065,7 @@ class OnlineFieldLearner:
             "last_candidate_lora": {k: v.detach().cpu().clone() for k, v in snap.last_candidate_lora.items()},
             "trained_keys": [tuple(k) for k in sorted(snap.trained_keys)],
             "trained_source_origins": [[str(s), str(o)] for s, o in sorted(snap.trained_source_origins)],
+            "has_untraceable_training": bool(snap.has_untraceable_training),
             "seen_val_sample_keys": [tuple(k) for k in sorted(snap.seen_val_sample_keys)],
             "history": [_report_to_dict(r) for r in snap.history],
             "idempotency_records": [
@@ -2146,6 +2226,10 @@ class OnlineFieldLearner:
             trained_source_origins = tuple(
                 sorted((str(s), str(o)) for s, o in state.get("trained_source_origins", ()))
             )
+            if "has_untraceable_training" in state and state["has_untraceable_training"] is not None:
+                has_untraceable = bool(state["has_untraceable_training"])
+            else:
+                has_untraceable = (len(trained_keys) == 0) and _lora_state_is_nonzero(lora_sd)
             seen_val_keys = frozenset((str(a), str(b), int(c), int(d)) for a, b, c, d in state["seen_val_sample_keys"])
             history = tuple(_report_from_dict(r) for r in state["history"])
             idem_records = tuple(
@@ -2175,6 +2259,11 @@ class OnlineFieldLearner:
                 p_net.eval()
                 p_ttt.eval()
                 p_rep = None if p_raw.get("report") is None else _report_from_dict(p_raw["report"])
+                p_trained_keys = frozenset((str(a), str(b), int(c)) for a, b, c in p_raw["trained_keys"])
+                if "has_untraceable_training" in p_raw and p_raw["has_untraceable_training"] is not None:
+                    p_has_untraceable = bool(p_raw["has_untraceable_training"])
+                else:
+                    p_has_untraceable = (len(p_trained_keys) == 0) and _lora_state_is_nonzero(p_lora_sd)
                 parent_snap = _PublishedAdapterSnapshot(
                     version=int(p_raw["version"]),
                     publish_id=str(p_raw["publish_id"]),
@@ -2184,10 +2273,11 @@ class OnlineFieldLearner:
                     lora_state=p_lora_sd,
                     ttt_state=p_ttt_sd,
                     last_candidate_lora=p_lora_sd,
-                    trained_keys=frozenset((str(a), str(b), int(c)) for a, b, c in p_raw["trained_keys"]),
+                    trained_keys=p_trained_keys,
                     trained_source_origins=tuple(
                         sorted((str(s), str(o)) for s, o in p_raw.get("trained_source_origins", ()))
                     ),
+                    has_untraceable_training=p_has_untraceable,
                     seen_val_sample_keys=seen_val_keys,
                     history=history,
                     idempotency_records=idem_records,
@@ -2207,6 +2297,7 @@ class OnlineFieldLearner:
                 last_candidate_lora=last_cand_sd,
                 trained_keys=trained_keys,
                 trained_source_origins=trained_source_origins,
+                has_untraceable_training=has_untraceable,
                 seen_val_sample_keys=seen_val_keys,
                 history=history,
                 idempotency_records=idem_records,
@@ -2441,14 +2532,7 @@ class OnlineFieldLearner:
         )
         ti_list = ep.time_index[:t_end].detach().cpu().tolist() if check_anc and ep.time_index is not None else None
         src_id_str = str(ep.source_id) if check_anc else ""
-        u_ids_list = (
-            [
-                ep.unit_ids[b_i] if (ep.unit_ids is not None and b_i < len(ep.unit_ids)) else f"u{b_i}"
-                for b_i in range(B_cur)
-            ]
-            if check_anc
-            else []
-        )
+        u_ids_list = list(_resolve_canonical_unit_keys(ep)) if check_anc else []
 
         losses: list[torch.Tensor] = []
         valid_pairs = 0
@@ -2845,7 +2929,12 @@ class OnlineFieldLearner:
 
         prior_sources = {k[0] for k in base_snap.trained_keys}
         prior_origins = dict(base_snap.trained_source_origins)
-        if not prior_sources:
+        if base_snap.has_untraceable_training:
+            # Issue #222: once the active approved adapter has trained on untraceable episodes (missing
+            # source_id or time_index), subsequent calls cannot claim cross-call holdout independence even
+            # when the new batch carries valid provenance.
+            cross_call_prov_verified = False
+        elif not prior_sources:
             cross_call_prov_verified = True
         elif not all_have_prov:
             cross_call_prov_verified = False
@@ -2857,6 +2946,59 @@ class OnlineFieldLearner:
             cross_call_prov_verified = True
         else:
             cross_call_prov_verified = False
+
+        # Issue #223: verify unit-identity consistency across calls on shared sources:
+        #   - reject legacy unprefixed/mixed unit-key snapshots as unverifiable across calls,
+        #   - reject mixing auto-slot (`__slot__:`) and explicit caller IDs (`__id__:`) on the same source,
+        #   - require explicit caller `unit_ids` for multi-unit (`B > 1`) cross-call matching on the same source.
+        if cross_call_prov_verified and prior_sources:
+            prior_units_by_src: dict[str, set[str]] = {}
+            for s_k, u_k, _ in base_snap.trained_keys:
+                prior_units_by_src.setdefault(s_k, set()).add(u_k)
+            for ep in episodes:
+                if ep.source_id is None:
+                    continue
+                s_id = str(ep.source_id)
+                if s_id not in prior_units_by_src:
+                    continue
+                p_u = prior_units_by_src[s_id]
+                cur_u = _resolve_canonical_unit_keys(ep)
+                has_legacy_unprefixed = any(
+                    not (uk.startswith(_UNIT_KEY_SLOT_PREFIX) or uk.startswith(_UNIT_KEY_ID_PREFIX))
+                    for uk in p_u
+                )
+                if has_legacy_unprefixed:
+                    cross_call_prov_verified = False
+                    break
+                p_slots = {uk for uk in p_u if uk.startswith(_UNIT_KEY_SLOT_PREFIX)}
+                p_ids = {uk for uk in p_u if uk.startswith(_UNIT_KEY_ID_PREFIX)}
+                c_slots = {uk for uk in cur_u if uk.startswith(_UNIT_KEY_SLOT_PREFIX)}
+                c_ids = {uk for uk in cur_u if uk.startswith(_UNIT_KEY_ID_PREFIX)}
+                if (p_slots and c_ids) or (p_ids and c_slots):
+                    cross_call_prov_verified = False
+                    break
+                if p_slots and c_slots and (len(p_slots) > 1 or len(c_slots) > 1):
+                    cross_call_prov_verified = False
+                    break
+
+        # Within-call shared-source unit-identity consistency (#223)
+        if cross_ep_indep_verified and len(episodes) > 1:
+            by_src_units: dict[str, list[tuple[str, ...]]] = {}
+            for ep in episodes:
+                if self._has_valid_provenance(ep):
+                    by_src_units.setdefault(str(ep.source_id), []).append(_resolve_canonical_unit_keys(ep))
+            for u_lists in by_src_units.values():
+                if len(u_lists) <= 1:
+                    continue
+                all_u = {uk for ul in u_lists for uk in ul}
+                has_slot = any(uk.startswith(_UNIT_KEY_SLOT_PREFIX) for uk in all_u)
+                has_id = any(uk.startswith(_UNIT_KEY_ID_PREFIX) for uk in all_u)
+                if has_slot and has_id:
+                    cross_ep_indep_verified = False
+                    break
+                if has_slot and any(len(ul) > 1 for ul in u_lists):
+                    cross_ep_indep_verified = False
+                    break
 
         # Group episodes sharing a known `(source_id, time_index)` stream so train/val is cut ONCE on the
         # unified source timeline before windowing (preventing rolling-window holdout leakage, #190), while
@@ -2915,12 +3057,7 @@ class OnlineFieldLearner:
                 for ep_idx, ep in g_items:
                     assert ep.time_index is not None
                     T = int(ep.cv_obs.shape[1])
-                    B_ep = int(ep.cv_obs.shape[0])
-                    u_key = (
-                        tuple(ep.unit_ids)
-                        if (ep.unit_ids is not None and len(ep.unit_ids) == B_ep)
-                        else tuple(f"{ep.source_id}:u{i}" for i in range(B_ep))
-                    )
+                    u_key = _resolve_canonical_unit_keys(ep)
                     k_cut = int((ep.time_index < t_cut_src).sum().item())
                     # Training slice STRICTLY before global `t_cut_src` (zero overlap with holdout!)
                     tr0 = max(0, k_cut - int(max_seq_len))
@@ -3123,13 +3260,11 @@ class OnlineFieldLearner:
                         total_cov += int(st["covered_channels"])
                         if ep_val_tail.source_id is not None and ep_val_tail.time_index is not None:
                             t0_src = int(ep_val_tail.time_index[0].item())
+                            val_u_keys = _resolve_canonical_unit_keys(ep_val_tail)
                             for b_i, c_i, s_rel in st["sample_keys"]:
-                                u_id = (
-                                    ep_val_tail.unit_ids[b_i]
-                                    if (ep_val_tail.unit_ids is not None and b_i < len(ep_val_tail.unit_ids))
-                                    else f"u{b_i}"
+                                call_sample_keys.add(
+                                    (str(ep_val_tail.source_id), val_u_keys[b_i], int(c_i), t0_src + int(s_rel))
                                 )
-                                call_sample_keys.add((str(ep_val_tail.source_id), str(u_id), int(c_i), t0_src + int(s_rel)))
             val_loss = float(np.mean(va_ttt)) if (va_ttt and total_pairs > 0 and total_unique > 0 and total_cov > 0) else float("nan")
             return {
                 "loss": val_loss,
@@ -3275,34 +3410,34 @@ class OnlineFieldLearner:
         delta_ok = mean_da <= self.max_delta_a
         val_ok = holdout_verified and (val_after <= max(val_before * 1.15 + 0.05, 0.25))
         if holdout_verified and finite_ok and delta_ok and val_ok:
-            # Record ancestor training provenance keys & source origins for this newly approved adapter (#193/#217)
+            # Record ancestor training provenance keys, source origins, and untraceable-training flag (#193/#217/#222/#223)
             trained_keys_now: set[tuple[str, str, int]] = set()
             trained_origins_map: dict[str, str] = dict(base_snap.trained_source_origins)
+            call_has_untraceable = False
             for ep_tr in train_eps:
-                if ep_tr.source_id is not None and ep_tr.time_index is not None:
+                if self._has_valid_provenance(ep_tr) and ep_tr.time_index is not None:
                     s_id = str(ep_tr.source_id)
                     trained_origins_map[s_id] = str(ep_tr.source_id_origin)
+                    u_keys_tr = _resolve_canonical_unit_keys(ep_tr)
                     B_tr = int(ep_tr.cv_obs.shape[0])
                     ti_tr = ep_tr.time_index.detach().cpu().tolist()
                     age_tr_cpu = ep_tr.cv_age_steps.detach().cpu() if ep_tr.cv_age_steps is not None else None
                     cm_tr_cpu = ep_tr.cm.detach().cpu()
                     kn_tr_cpu = ep_tr.known.detach().cpu()
                     for b_i in range(B_tr):
-                        u_id = (
-                            ep_tr.unit_ids[b_i]
-                            if (ep_tr.unit_ids is not None and b_i < len(ep_tr.unit_ids))
-                            else f"u{b_i}"
-                        )
+                        u_key_str = u_keys_tr[b_i]
                         for t_pos, abs_t in enumerate(ti_tr):
                             abs_ti = int(abs_t)
-                            trained_keys_now.add((s_id, str(u_id), abs_ti))
+                            trained_keys_now.add((s_id, u_key_str, abs_ti))
                             if age_tr_cpu is not None:
                                 ncv_tr = int(age_tr_cpu.shape[2])
                                 for c_i in range(ncv_tr):
                                     if float(cm_tr_cpu[b_i, t_pos, c_i].item()) > 0.5 and float(kn_tr_cpu[b_i, t_pos, c_i].item()) > 0.5:
                                         a_val = float(age_tr_cpu[b_i, t_pos, c_i].item())
                                         if math.isfinite(a_val) and a_val >= 0.0:
-                                            trained_keys_now.add((s_id, str(u_id), abs_ti - int(round(a_val))))
+                                            trained_keys_now.add((s_id, u_key_str, abs_ti - int(round(a_val))))
+                else:
+                    call_has_untraceable = True
 
             cand_net.eval()
             cand_ttt.eval()
@@ -3364,6 +3499,7 @@ class OnlineFieldLearner:
                 last_candidate_lora=cand_lora_state,
                 trained_keys=base_snap.trained_keys | frozenset(trained_keys_now),
                 trained_source_origins=tuple(sorted(trained_origins_map.items())),
+                has_untraceable_training=bool(base_snap.has_untraceable_training or call_has_untraceable),
                 seen_val_sample_keys=next_seen_val_keys,
                 history=base_snap.history + (report,),
                 idempotency_records=next_idem,
@@ -3468,6 +3604,7 @@ class OnlineFieldLearner:
                 last_candidate_lora=cur.last_candidate_lora,
                 trained_keys=prev.trained_keys,
                 trained_source_origins=prev.trained_source_origins,
+                has_untraceable_training=prev.has_untraceable_training,
                 seen_val_sample_keys=cur.seen_val_sample_keys,
                 history=cur.history,
                 idempotency_records=cur.idempotency_records,
@@ -3701,6 +3838,7 @@ __all__ = [
     "PublicWorldTTTHead",
     "VALID_ACTION_SOURCES",
     "VALID_PROVENANCE_ORIGINS",
+    "VALID_UNIT_ID_ORIGINS",
     "VERIFIED_PROVENANCE_ORIGINS",
     "attach_field_lora",
     "extract_field_lora_state",
