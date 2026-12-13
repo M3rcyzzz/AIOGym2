@@ -197,6 +197,8 @@ class StaticMPC:
         steady_retry_iters: int = 18,
         qp_retry_iters: int = 16,
         on_unconverged: Literal["approx", "hold", "raise"] = "approx",
+        rate_constraint_mode: Literal["box_approx", "slew_exact"] = "box_approx",
+        block_execution: Literal["zoh", "ramp"] = "zoh",
     ) -> None:
         self._S_pub = model.S_pub.detach().clone()
         self._Sd_pub = model.Sd_pub.detach().clone()
@@ -216,6 +218,8 @@ class StaticMPC:
         self.steady_retry_iters = int(steady_retry_iters)
         self.qp_retry_iters = int(qp_retry_iters)
         self.on_unconverged: Literal["approx", "hold", "raise"] = on_unconverged
+        self.rate_constraint_mode: Literal["box_approx", "slew_exact"] = rate_constraint_mode
+        self.block_execution: Literal["zoh", "ramp"] = block_execution
         self._audit = SolverAuditTracker()
 
         self._solver = DMCSolver(
@@ -229,6 +233,8 @@ class StaticMPC:
             steady_retry_iters=self.steady_retry_iters,
             qp_retry_iters=self.qp_retry_iters,
             on_unconverged=self.on_unconverged,
+            rate_constraint_mode=self.rate_constraint_mode,
+            block_execution=self.block_execution,
             integ=self._integ,
             zone_weight_ratio=self._zwr,
         )
@@ -336,6 +342,8 @@ class StaticMPC:
                 steady_retry_iters=self.steady_retry_iters,
                 qp_retry_iters=self.qp_retry_iters,
                 on_unconverged=self.on_unconverged,
+                rate_constraint_mode=self.rate_constraint_mode,
+                block_execution=self.block_execution,
                 integ=self._integ,
                 zone_weight_ratio=self._zwr,
             )
@@ -692,6 +700,8 @@ class AdaptiveMPC:
         steady_retry_iters: int = 18,
         qp_retry_iters: int = 16,
         on_unconverged: Literal["approx", "hold", "raise"] = "approx",
+        rate_constraint_mode: Literal["box_approx", "slew_exact"] = "box_approx",
+        block_execution: Literal["zoh", "ramp"] = "zoh",
     ) -> None:
         self._S0 = model.S_pub.detach().clone()
         self._Sd0 = model.Sd_pub.detach().clone()
@@ -718,6 +728,8 @@ class AdaptiveMPC:
         self.steady_retry_iters = int(steady_retry_iters)
         self.qp_retry_iters = int(qp_retry_iters)
         self.on_unconverged: Literal["approx", "hold", "raise"] = on_unconverged
+        self.rate_constraint_mode: Literal["box_approx", "slew_exact"] = rate_constraint_mode
+        self.block_execution: Literal["zoh", "ramp"] = block_execution
         self._audit = SolverAuditTracker()
 
         # Build nominal impulse basis h0 (B, H, ncv, nmv): h0[l] = S0[l+1] - S0[l]
@@ -779,6 +791,8 @@ class AdaptiveMPC:
             steady_retry_iters=self.steady_retry_iters,
             qp_retry_iters=self.qp_retry_iters,
             on_unconverged=self.on_unconverged,
+            rate_constraint_mode=self.rate_constraint_mode,
+            block_execution=self.block_execution,
             integ=self._integ,
             zone_weight_ratio=self._zwr,
         )

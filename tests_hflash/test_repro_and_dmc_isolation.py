@@ -436,3 +436,177 @@ def test_compute_frozen_oracle_anchor_solver_audit_and_strict_mode(tmp_path):
     )
     assert refs_approx["solver_exact"] is False and refs_approx["solver_approx"] is True
     assert refs_approx_p.exists()
+
+
+def test_dmc_rate_constraint_semantics_exact_slew_qp_and_sparse_timing():
+    """Issue #220: separate box-QP KKT, post-clamped knots, and plan timing executability;
+    verify exact inter-knot rate-constrained QP (`slew_exact`) matches analytic optimum on the
+    2-step sign-reversal counterexample and matches response matrices under ZOH and ramp blocking."""
+    from hflash.control.oracle import ExactLinearNow
+    from hflash.core.step import reset
+
+    def v(*x):
+        return torch.tensor(x, dtype=torch.float64).view(1, -1, 1)
+
+    o = torch.ones(1, 1, dtype=torch.float64)
+    z = 0.0 * o
+    S2 = v(0.0, 1.0, 1.0).unsqueeze(-1)
+    kw = dict(
+        y_free=v(0.4, -2.8),
+        y_target=z,
+        cv_is_tracked=o,
+        cv_is_zone=z,
+        cv_priority=o,
+        cv_mask=o,
+        z_lo=-8.0 * o,
+        z_hi=8.0 * o,
+        u_lo_rel=-8.0 * o,
+        u_hi_rel=8.0 * o,
+        mv_mask=o,
+    )
+
+    def obj_fn(x0: float, x1: float) -> float:
+        return 0.5 * ((x0 + 0.4) ** 2 + (x1 - 2.8) ** 2 + 0.052 * (x0 ** 2 + (x1 - x0) ** 2))
+
+    # 1. Default box_approx preserves fast baseline but explicitly reports inter-knot violation & post-clamping
+    s_box = DMCSolver(S2, on_unconverged="raise", rate_constraint_mode="box_approx", block_execution="zoh")
+    plan_box = s_box.solve(**kw, full_plan=True).flatten().tolist()
+    u0_box = s_box.solve(**kw).item()
+    assert abs(u0_box - (-0.26811594202898553)) < 1e-9
+    assert abs(plan_box[0] - u0_box) < 1e-12 and abs(plan_box[1] - (u0_box + 1.0)) < 1e-12
+    assert abs(obj_fn(*plan_box) - 2.1751175173) < 1e-6
+    assert bool(s_box.last_qp_converged.all())
+    assert bool(s_box.last_inter_knot_slew_violated.all())
+    assert s_box.last_post_clamped_knots.tolist() == [[False, True]]
+    assert bool(s_box.last_plan_timing_executable.all())
+    au_box = s_box.last_step_audit()
+    assert au_box["rate_constraint_mode"] == "box_approx"
+    assert au_box["exact_converged"] is True
+    assert au_box["inter_knot_slew_violated"] == 1
+    assert au_box["post_clamped_knots"] == 1
+    assert au_box["rate_constrained_exact"] is False
+
+    # 2. slew_exact solves the rate-constrained QP directly: reverses first move to +0.682261, lower objective 1.248417!
+    x0_exact = (2.8 - 1.0 - 0.4) / 2.052
+    x1_exact = x0_exact + 1.0
+    s_ex = DMCSolver(S2, on_unconverged="raise", rate_constraint_mode="slew_exact", block_execution="zoh")
+    plan_ex = s_ex.solve(**kw, full_plan=True).flatten().tolist()
+    u0_ex = s_ex.solve(**kw).item()
+    assert abs(u0_ex - x0_exact) < 1e-9
+    assert abs(plan_ex[0] - x0_exact) < 1e-9 and abs(plan_ex[1] - x1_exact) < 1e-9
+    assert abs(obj_fn(*plan_ex) - 1.2484171539) < 1e-7
+    assert obj_fn(*plan_ex) < obj_fn(*plan_box) - 0.9
+    assert bool(s_ex.last_qp_converged.all())
+    assert float(s_ex.last_qp_kkt_residual.max()) < 1e-9
+    assert not bool(s_ex.last_inter_knot_slew_violated.any())
+    assert s_ex.last_post_clamped_knots.tolist() == [[False, False]]
+    assert bool(s_ex.last_plan_timing_executable.all())
+    au_ex = s_ex.last_step_audit()
+    assert au_ex["rate_constraint_mode"] == "slew_exact"
+    assert au_ex["rate_constrained_exact"] is True
+
+    # 3. Batch isolation on slew_exact (solo vs paired with neutral neighbor vs reversed)
+    S2_b = S2.expand(2, -1, -1, -1).clone()
+    yf_b = torch.cat((v(0.4, -2.8), v(0.0, 0.0)), dim=0)
+    o2 = torch.ones(2, 1, dtype=torch.float64)
+    z2 = 0.0 * o2
+    kw_b = dict(
+        y_target=z2,
+        cv_is_tracked=o2,
+        cv_is_zone=z2,
+        cv_priority=o2,
+        cv_mask=o2,
+        z_lo=-8.0 * o2,
+        z_hi=8.0 * o2,
+        u_lo_rel=-8.0 * o2,
+        u_hi_rel=8.0 * o2,
+        mv_mask=o2,
+    )
+    sb_ex = DMCSolver(S2_b, on_unconverged="raise", rate_constraint_mode="slew_exact")
+    ub = sb_ex.solve(yf_b, **kw_b)
+    ub_rev = sb_ex.solve(yf_b[[1, 0]], **kw_b)[[1, 0]]
+    assert abs(ub[0, 0].item() - x0_exact) < 1e-9
+    assert abs(ub[1, 0].item()) < 1e-12
+    assert float((ub - ub_rev).abs().max()) < 1e-11
+
+    # 4. Sparse-knot ZOH vs ramp response-matrix == expanded step-by-step rollout parity + timing executability
+    S_sp = torch.zeros(2, 11, 2, 2, dtype=torch.float64)
+    G_sp = torch.tensor([[[1.2, -0.5], [0.4, 0.9]], [[-0.8, 0.7], [1.1, -0.3]]], dtype=torch.float64)
+    for t in range(1, 11):
+        S_sp[:, t] = G_sp * (1.0 - 0.7 ** t)
+    X_probe = torch.tensor(
+        [[[0.5, -0.4], [1.2, 0.3], [0.8, 1.1]], [[-0.6, 0.2], [0.4, -0.9], [1.4, -0.1]]],
+        dtype=torch.float64,
+    )
+    for mode in ("zoh", "ramp"):
+        sol_sp = DMCSolver(S_sp, horizon=10, move_times=(0, 2, 6), block_execution=mode, rate_constraint_mode="slew_exact")
+        y_mat = torch.einsum("bpik,bk->bpi", sol_sp._A_X, X_probe.reshape(2, -1))
+        X_step = sol_sp.expand_plan(X_probe, 10)
+        du_step = X_step.clone()
+        du_step[:, 1:] = X_step[:, 1:] - X_step[:, :-1]
+        y_sim = torch.zeros(2, 10, 2, dtype=torch.float64)
+        for k in range(10):
+            for s_idx in range(k + 1):
+                y_sim[:, k] += (S_sp[:, k - s_idx + 1] @ du_step[:, s_idx].unsqueeze(-1)).squeeze(-1)
+        assert float((y_mat - y_sim).abs().max()) < 1e-13
+
+    # Sparse-knot ZOH vs box_approx: box_approx allows jump > 1*slew at sparse knot t=2 -> flagged plan_timing_inexecutable!
+    S_sp1 = torch.zeros(1, 5, 1, 1, dtype=torch.float64)
+    S_sp1[:, 1:] = 1.0
+    kw_sp = dict(
+        y_free=torch.tensor([[[0.0], [0.0], [-4.0], [-4.0]]], dtype=torch.float64),
+        y_target=z,
+        cv_is_tracked=o,
+        cv_is_zone=z,
+        cv_priority=o,
+        cv_mask=o,
+        z_lo=-8.0 * o,
+        z_hi=8.0 * o,
+        u_lo_rel=-8.0 * o,
+        u_hi_rel=8.0 * o,
+        mv_mask=o,
+    )
+    sol_sp_box = DMCSolver(S_sp1, horizon=4, move_times=(0, 2), rate_constraint_mode="box_approx", block_execution="zoh")
+    p_sp_box = sol_sp_box.solve(**kw_sp, full_plan=True)
+    assert float((p_sp_box[0, 1] - p_sp_box[0, 0]).abs().item()) > 1.0 + 1e-3
+    assert not bool(sol_sp_box.last_plan_timing_executable.all())
+    assert sol_sp_box.last_step_audit()["plan_timing_inexecutable"] == 1
+
+    for mode in ("zoh", "ramp"):
+        sol_sp_ex = DMCSolver(
+            S_sp1, horizon=4, move_times=(0, 2), rate_constraint_mode="slew_exact", block_execution=mode, on_unconverged="raise"
+        )
+        p_sp_ex = sol_sp_ex.solve(**kw_sp, full_plan=True)
+        X_st = sol_sp_ex.expand_plan(p_sp_ex, 4)
+        du_st = X_st.clone()
+        du_st[:, 1:] = X_st[:, 1:] - X_st[:, :-1]
+        assert float(du_st.abs().max().item()) <= 1.0 + 1e-7
+        assert bool(sol_sp_ex.last_plan_timing_executable.all())
+        assert sol_sp_ex.last_step_audit()["rate_constrained_exact"] is True
+
+    # 5. ExactLinearNow.plan_positions respects per-step slew under both ZOH and ramp slew_exact modes
+    bs_ex = build_suite_batches("synth-12x5", n_units=4, n_windows=1, seed=2026220)
+    b0 = bs_ex[0]
+    st0 = reset(b0)
+    slew0 = b0.c["slew"].double()
+    mvm0 = (b0.c["mvm"] > 0.5)[None, :, :]
+    for mode in ("zoh", "ramp"):
+        ctl_ex = ExactLinearNow(horizon=30, auto_horizon=False, rate_constraint_mode="slew_exact", block_execution=mode)
+        ctl_ex.reset(b0)
+        U_plan = ctl_ex.plan_positions(b0, st0, 0, plan_horizon=20)  # (20, B, nmv)
+        U_full = torch.cat((st0.u.double()[None, :, :], U_plan.double()), dim=0)
+        dU_excess = torch.where(mvm0, (U_full[1:] - U_full[:-1]).abs() - slew0[None, :, :], torch.zeros_like(U_plan.double()))
+        dU_max = dU_excess.max().item()
+        assert dU_max <= 1e-4, f"{mode}: ExactLinearNow plan exceeded per-step slew by {dU_max}"
+        assert ctl_ex.solver_audit()["rate_constrained_exact"] is True
+
+    # 6. Closed-loop StaticMPC slew_exact (ZOH & ramp) reaches 100% safe with 0 violations and rate_constrained_exact=True
+    for mode in ("zoh", "ramp"):
+        ctl_sm = StaticMPC.from_batch(b0, rate_constraint_mode="slew_exact", block_execution=mode)
+        res_sm = PublicRunner().run(bs_ex, ctl_sm, steps=40)
+        assert res_sm.safe_pct == 100.0
+        au_sm = res_sm.solver_audit
+        assert au_sm is not None
+        assert au_sm["rate_constraint_mode"] == "slew_exact" and au_sm["block_execution"] == mode
+        assert au_sm["inter_knot_slew_violated"] == 0 and au_sm["post_clamped_knots"] == 0
+        assert au_sm["plan_timing_inexecutable"] == 0 and au_sm["rate_constrained_exact"] is True

@@ -366,6 +366,8 @@ class ExactLinearNow:
         steady_retry_iters: int = 18,
         qp_retry_iters: int = 16,
         on_unconverged: Literal["approx", "hold", "raise"] = "approx",
+        rate_constraint_mode: Literal["box_approx", "slew_exact"] = "box_approx",
+        block_execution: Literal["zoh", "ramp"] = "zoh",
     ) -> None:
         self.horizon = int(horizon)
         self.move_suppression = float(move_suppression)
@@ -379,6 +381,8 @@ class ExactLinearNow:
         self.steady_retry_iters = int(steady_retry_iters)
         self.qp_retry_iters = int(qp_retry_iters)
         self.on_unconverged: Literal["approx", "hold", "raise"] = on_unconverged
+        self.rate_constraint_mode: Literal["box_approx", "slew_exact"] = rate_constraint_mode
+        self.block_execution: Literal["zoh", "ramp"] = block_execution
         self._audit = SolverAuditTracker()
         # Smith-stable dead-time/stiction observer gains (automatically softer for heavy/damped modes)
         if obs_gain is not None:
@@ -471,6 +475,8 @@ class ExactLinearNow:
                 steady_retry_iters=self.steady_retry_iters,
                 qp_retry_iters=self.qp_retry_iters,
                 on_unconverged=self.on_unconverged,
+                rate_constraint_mode=self.rate_constraint_mode,
+                block_execution=self.block_execution,
                 integ=sr.integ,
                 zone_weight_ratio=sr.zone_weight_ratio_pub,
             )
@@ -700,13 +706,12 @@ class ExactLinearNow:
             full_plan=True,
         )  # (B, M, nmv) cumulative moves in slew units at knots solver.MT
         self._audit.record(solver)
-        u_knots = torch.minimum(
-            torch.maximum(state.u[:, None, :] + X_slew * slew[:, None, :], t_task["ulo"][:, None, :]),
+        X_step = solver.expand_plan(X_slew, H_out)  # (B, H_out, nmv) matching solver.block_execution
+        u_step = torch.minimum(
+            torch.maximum(state.u[:, None, :] + X_step * slew[:, None, :], t_task["ulo"][:, None, :]),
             t_task["uhi"][:, None, :],
-        )  # (B, M, nmv)
-        mt = torch.tensor(solver.MT, device=fz.device, dtype=torch.long)
-        j_idx = (torch.searchsorted(mt, torch.arange(H_out, device=fz.device), right=True) - 1).clamp_min(0)
-        return u_knots[:, j_idx, :].transpose(0, 1).contiguous()  # (H_out, B, nmv)
+        )  # (B, H_out, nmv)
+        return u_step.transpose(0, 1).contiguous()  # (H_out, B, nmv)
 
     @torch.no_grad()
     def act(self, batch: ProcessBatch, state: SimState, k: int, obs: Obs) -> torch.Tensor:
