@@ -16,6 +16,7 @@ Implements the complete post-deployment lifecycle of a pure-neural Universal Pre
 """
 from __future__ import annotations
 
+import bisect
 import copy
 import hashlib
 import io
@@ -412,19 +413,45 @@ def _resolve_canonical_unit_keys(ep: "FieldEpisode") -> tuple[str, ...]:
     return tuple(f"{_UNIT_KEY_SLOT_PREFIX}{i}" for i in range(B_ep))
 
 
-def _canonical_sample_time(abs_t: int, age_val: float) -> int | float:
-    """Compute canonical sample timestamp directly from acquisition step `abs_t` and `age_val` (#224).
+_INT_TIME_INDEX_DTYPES = (torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8)
 
-    Returns exact Python `int` when `age_val` is integer-valued (within `1e-4`), and a 4-decimal
-    rounded `float` when fractional so sub-step ages never collapse via pre-shift local rounding.
+
+def _validate_time_index(ti: torch.Tensor, expected_len: int, *, ctx: str = "") -> list[int]:
+    """Validate that `time_index` is a 1D strictly-increasing integer tensor of length `expected_len` (#242)."""
+    pfx = f"{ctx}: " if ctx else ""
+    if not torch.is_tensor(ti) or ti.ndim != 1 or ti.dtype not in _INT_TIME_INDEX_DTYPES:
+        dt = getattr(ti, "dtype", type(ti).__name__)
+        sh = tuple(ti.shape) if torch.is_tensor(ti) else None
+        raise ValueError(f"{pfx}time_index must be a 1D integer tensor, got dtype={dt}, shape={sh}")
+    if int(ti.shape[0]) != int(expected_len):
+        raise ValueError(f"{pfx}time_index length mismatch {int(ti.shape[0])} != {int(expected_len)}")
+    ti_list = [int(v) for v in ti.detach().cpu().tolist()]
+    for i in range(len(ti_list) - 1):
+        if ti_list[i + 1] <= ti_list[i]:
+            raise ValueError(
+                f"{pfx}time_index must be strictly increasing along the acquisition timeline "
+                f"(index {i + 1}: {ti_list[i + 1]} <= {ti_list[i]})"
+            )
+    return ti_list
+
+
+def _canonical_sample_time(abs_t: int, age_val: float) -> int | float:
+    """Compute canonical sample timestamp directly from acquisition step `abs_t` and `age_val` (#224/#242).
+
+    Quantizes fractional `age_val` before combining with `abs_t` so shifting `abs_t` by a large origin
+    cannot alter rounding of the fractional component. Returns exact Python `int` when `age_val` is
+    integer-valued (within `1e-4`), and a 4-decimal rounded `float` when fractional so sub-step ages
+    never collapse via pre-shift local rounding.
     """
-    if abs(age_val - round(age_val)) <= 1e-4:
-        return int(abs_t) - int(round(age_val))
-    raw = float(abs_t) - float(age_val)
-    r_int = round(raw)
-    if abs(raw - r_int) <= 1e-4:
-        return int(r_int)
-    return round(raw, 4)
+    age_f = float(age_val)
+    if abs(age_f - round(age_f)) <= 1e-4:
+        return int(abs_t) - int(round(age_f))
+    age_ticks = round(age_f * 10000.0)
+    q_int, q_frac = divmod(-age_ticks, 10000)
+    whole = int(abs_t) + q_int
+    if q_frac == 0:
+        return int(whole)
+    return round(whole + q_frac / 10000.0, 4)
 
 
 def _parse_sample_time_key(val: Any) -> int | float:
@@ -553,6 +580,8 @@ class FieldEpisode:
                 raise ValueError("scale_mode='normalized_converted' with scale_verifiable=True requires valid positive coord_scale")
         self.scale_mode = s_mode
         self.scale_verifiable = s_ver
+        if self.time_index is not None and torch.is_tensor(self.cv_obs) and self.cv_obs.ndim >= 2:
+            _validate_time_index(self.time_index, int(self.cv_obs.shape[1]), ctx="FieldEpisode")
 
     def clone(self) -> "FieldEpisode":
         """Create an isolated private copy with detached cloned tensors and copied provenance metadata (#199/#217)."""
@@ -2981,6 +3010,8 @@ class OnlineFieldLearner:
             raise ValueError(
                 f"Episode {ep_idx}: field 'seg_id' has shape {tuple(ep.seg_id.shape)}, expected {(B, T)} or {(B, T, ncv)}"
             )
+        if ep.time_index is not None:
+            _validate_time_index(ep.time_index, T, ctx=f"Episode {ep_idx}")
 
     def _compute_ttt_loss_audit(
         self,
@@ -3073,12 +3104,19 @@ class OnlineFieldLearner:
 
         dy_pred = head(h_cv, z_pair, a_exec, cm, mm)  # (B, L, ncv, 3)
         t_idx = torch.arange(t0, t_end, device=dev)
+        L_cur = max(0, int(t_end - t0))
         has_time_index = ep.time_index is not None
-        abs_ti_seg = ep.time_index[:t_end].to(dev, dtype=torch.float32) if has_time_index and ep.time_index is not None else None
-        t_f = abs_ti_seg[t0:t_end][None, :, None] if abs_ti_seg is not None else t_idx.to(torch.float32)[None, :, None]
-        t0_ref = float(abs_ti_seg[t0].item()) if abs_ti_seg is not None else float(t0)
+        ti_list: Optional[list[int]] = None
+        if has_time_index and ep.time_index is not None:
+            ti_all = _validate_time_index(ep.time_index, int(ep.cv_obs.shape[1]), ctx="_compute_ttt_loss_audit")
+            ti_list = ti_all[:t_end]
+        if ti_list is not None and L_cur > 0:
+            t0_abs = ti_list[t0]
+            d_from_t0_f = [float(ti_list[t0 + j] - t0_abs) for j in range(L_cur)]
+        else:
+            d_from_t0_f = [float(j) for j in range(L_cur)]
+        d_from_t0_64 = torch.tensor(d_from_t0_f, device=dev, dtype=torch.float64)[None, :, None]
 
-        ti_list = ep.time_index[:t_end].detach().cpu().tolist() if has_time_index and ep.time_index is not None else None
         check_anc = (
             require_fresh_response
             and bool(exclude_trained_keys)
@@ -3101,8 +3139,9 @@ class OnlineFieldLearner:
         unit_anc_trained: list[set[tuple[int, int | float]]] = [set() for _ in range(B_cur)]
 
         for hi, h_off in enumerate(head.HORIZONS):
-            tf = (t_idx + h_off).clamp_max(max(0, t_end - 1))
-            in_bounds = ((t_idx + h_off) < t_end).float()[None, :, None]
+            h_int = int(h_off)
+            tf = (t_idx + h_int).clamp_max(max(0, t_end - 1))
+            in_bounds = ((t_idx + h_int) < t_end).float()[None, :, None]
             valid = in_bounds * cm * known * kn_seg[:, tf]
             if controlled_only:
                 valid = valid * ctrl_mask.float()
@@ -3111,33 +3150,38 @@ class OnlineFieldLearner:
                 if same_seg.ndim == 2:
                     same_seg = same_seg[..., None]
                 valid = valid * same_seg
-            if abs_ti_seg is not None:
-                # Guard against unsegmented recording gaps crossing the horizon delta (#224)
-                tf_f_chk = abs_ti_seg[tf][None, :, None]
-                valid = valid * ((tf_f_chk - t_f - float(h_off)).abs() <= 1e-4).float()
-            src_t_f: Optional[torch.Tensor] = None
-            src_tf_f: Optional[torch.Tensor] = None
+            if ti_list is not None:
+                # Exact Python-int horizon difference check (guards against recording gaps without float32 ULP
+                # precision loss or int64 subtraction overflow on large timestamps, #224/#242). Applies to both
+                # training (`require_fresh_response=False`) and holdout verification (`require_fresh_response=True`).
+                gap_ok_list = [
+                    ((t0 + j + h_int) < t_end) and ((ti_list[t0 + j + h_int] - ti_list[t0 + j]) == h_int)
+                    for j in range(L_cur)
+                ]
+                gap_ok = torch.tensor(gap_ok_list, device=dev, dtype=valid.dtype)[None, :, None]
+                valid = valid * gap_ok
             if require_fresh_response:
                 assert age_seg is not None
-                tf_f = abs_ti_seg[tf][None, :, None] if abs_ti_seg is not None else tf.to(torch.float32)[None, :, None]
-                age_t = age_seg[:, t0:t_end]
-                age_tf = age_seg[:, tf]
-                src_t_f = t_f - age_t
-                src_tf_f = tf_f - age_tf
+                age_t_64 = age_seg[:, t0:t_end].to(torch.float64)
+                age_tf_64 = age_seg[:, tf].to(torch.float64)
+                # Given exact `time[tf] - time[t] == h_int` (enforced above) and strictly increasing timestamps
+                # (`d = time[t] - time[t0] >= 0`):
+                #   - `t - age_t >= t0 - 1e-4`  <=>  `age_t <= d + 1e-4`
+                #   - `tf - age_tf > t + 1e-4`  <=>  `age_tf < h_int - 1e-4`
+                #   - `tf - age_tf >= t0 - 1e-4` is strictly implied since `h_int - 1e-4 < d + h_int + 1e-4`.
+                # Relative differences in float64 avoid adding tiny tolerances onto large absolute timestamps (#242).
                 fresh = (
-                    torch.isfinite(age_t)
-                    & torch.isfinite(age_tf)
-                    & (age_t >= -1e-4)
-                    & (age_tf >= -1e-4)
-                    & (src_t_f >= t0_ref - 1e-4)
-                    & (src_tf_f >= t0_ref - 1e-4)
-                    & (src_tf_f > t_f + 1e-4)
-                ).float()
+                    torch.isfinite(age_t_64)
+                    & torch.isfinite(age_tf_64)
+                    & (age_t_64 >= -1e-4)
+                    & (age_tf_64 >= -1e-4)
+                    & (age_t_64 <= d_from_t0_64 + 1e-4)
+                    & (age_tf_64 < float(h_int) - 1e-4)
+                ).to(valid.dtype)
                 valid = valid * fresh
             # Issue #193/#224: exclude holdout pairs whose action or sample timestamps were already seen during
             # prior promoted training of the current ancestor adapter (using exact acquisition `time_index[tf]`).
             if check_anc and exclude_trained_keys is not None and ti_list is not None and int(round(float(valid.sum().item()))) > 0:
-                assert src_t_f is not None and src_tf_f is not None
                 nz_pre = (valid > 0.5).nonzero(as_tuple=False).detach().cpu()
                 age_t_cpu = age_seg[:, t0:t_end].detach().cpu() if age_seg is not None else None
                 age_tf_cpu = age_seg[:, tf].detach().cpu() if age_seg is not None else None
@@ -3365,12 +3409,13 @@ class OnlineFieldLearner:
     def _has_valid_provenance(ep: FieldEpisode) -> bool:
         if not isinstance(ep.source_id, str) or not ep.source_id.strip():
             return False
-        if ep.time_index is None or ep.time_index.ndim != 1:
+        if ep.time_index is None or ep.time_index.ndim != 1 or ep.time_index.dtype not in _INT_TIME_INDEX_DTYPES:
             return False
         T = int(ep.cv_obs.shape[1])
         if int(ep.time_index.shape[0]) != T:
             return False
-        if T >= 2 and not bool((ep.time_index[1:] > ep.time_index[:-1]).all().item()):
+        ti_vals = [int(v) for v in ep.time_index.detach().cpu().tolist()]
+        if any(ti_vals[i + 1] <= ti_vals[i] for i in range(len(ti_vals) - 1)):
             return False
         return True
 
@@ -3708,7 +3753,8 @@ class OnlineFieldLearner:
                     assert ep.time_index is not None
                     T = int(ep.cv_obs.shape[1])
                     u_keys = _resolve_canonical_unit_keys(ep)
-                    k_cut = int((ep.time_index < t_cut_src).sum().item())
+                    ti_ep_list = [int(v) for v in ep.time_index.detach().cpu().tolist()]
+                    k_cut = bisect.bisect_left(ti_ep_list, t_cut_src)
                     # Training slice STRICTLY before global `t_cut_src` (zero overlap with holdout!)
                     tr0 = max(0, k_cut - int(max_seq_len))
                     tr1 = k_cut
