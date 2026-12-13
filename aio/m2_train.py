@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import copy
 import dataclasses
+import hashlib
 import json
 import math
 import time
@@ -56,7 +57,15 @@ from aio.dense_v3_train import (
     slice_sim_state,
 )
 from aio.dense_apc import extract_privileged_snapshot, symlog
-from aio.dev_val import DEV_VAL_SPECS, DevValCache, evaluate_dev_validation
+from aio.dev_val import (
+    DEV_VAL_PROTOCOL,
+    DEV_VAL_SCORE_MAX,
+    DEV_VAL_SPECS,
+    DevValCache,
+    dev_eval_id,
+    dev_val_scoring_spec,
+    evaluate_dev_validation,
+)
 from aio.m2_env import (
     AdaptiveCausalOracleM2,
     AsyncPathologyPrefetcher,
@@ -90,7 +99,7 @@ from aio.m3_net import (
 )
 from aio.nodiff_env import AsyncBatchPrefetcher, ReadyBatch, assert_zero_leakage
 from aio.train import MuonAdamW
-from aio.frozen_eval import bench_eval_id, eval_id, load_eval_track, resume_best
+from aio.frozen_eval import bench_eval_id, load_eval_track, resume_best
 from hflash.bench.runner import PublicRunner
 from hflash.bench.scale import per_unit_recovery
 from hflash.core.types import L_FAIL, ProcessBatch
@@ -1796,6 +1805,286 @@ def evaluate_aiogym_bench_m2(
     return results, classical
 
 
+def _archive_legacy_best_dev(
+    meta: dict[str, Any],
+    *,
+    current_best_dev_id: str,
+    migrated_at_iter: int,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Preserve historical `best_dev` records for audit whenever the dev scoring protocol changes."""
+    history: list[dict[str, Any]] = [
+        dict(item) for item in (meta.get("legacy_best_dev_history") or []) if isinstance(item, dict)
+    ]
+    raw_score = meta.get("best_dev")
+    old_id = meta.get("best_dev_id")
+    has_finite_score = isinstance(raw_score, (int, float)) and math.isfinite(raw_score) and float(raw_score) > -1e8
+    if not has_finite_score:
+        return history, False
+    mismatched = (old_id != current_best_dev_id) or (float(raw_score) > DEV_VAL_SCORE_MAX + 1e-6)
+    if not mismatched:
+        return history, False
+    entry = {
+        "best_dev": round(float(raw_score), 4),
+        "best_dev_id": old_id,
+        "dev_protocol": meta.get("dev_protocol", "legacy"),
+        "dev_val_steps": meta.get("dev_val_steps"),
+        "iter": int(meta.get("iter", 0)),
+        "migrated_at_iter": int(migrated_at_iter),
+    }
+    key = (entry["best_dev_id"], entry["best_dev"], entry["iter"])
+    seen = {(h.get("best_dev_id"), h.get("best_dev"), h.get("iter")) for h in history}
+    if key not in seen:
+        history.append(entry)
+    return history, True
+
+
+def _read_last_metrics_phase(out_dir: Path, *, expected_iter: int) -> Optional[str]:
+    """Fallback for pre-versioning checkpoints lacking `meta['in_phase2']`: inspect tail of `metrics.jsonl`."""
+    mpath = out_dir / "metrics.jsonl"
+    if expected_iter <= 0 or not mpath.exists():
+        return None
+    try:
+        with mpath.open("rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - 65536))
+            lines = f.read().decode("utf-8", errors="ignore").splitlines()
+        for raw in reversed(lines):
+            raw = raw.strip()
+            if not raw:
+                continue
+            row = json.loads(raw)
+            if isinstance(row, dict) and int(row.get("iter", -1)) == int(expected_iter):
+                phase = row.get("phase")
+                return str(phase).upper() if phase is not None else None
+    except (OSError, ValueError, TypeError):
+        return None
+    return None
+
+
+def _resolve_initial_phase2(
+    *,
+    start_iter: int,
+    reset_iter: bool,
+    meta: dict[str, Any],
+    best_anchor: float,
+    phase2_min_iter: int,
+    phase2_max_iter: int,
+    tree_start_iter: int,
+    phase2_score_thresh: float,
+    metrics_last_phase: Optional[str] = None,
+) -> tuple[bool, Optional[float]]:
+    """Determine startup/resume Phase-2 state without letting a dev-scoring migration demote Phase 2."""
+    if reset_iter:
+        prev_p2 = False
+        saved_ema = None
+    else:
+        prev_p2 = (
+            bool(meta.get("in_phase2", False))
+            or (str(meta.get("phase", "")).upper() == "P2")
+            or (str(metrics_last_phase or "").upper() == "P2")
+        )
+        raw_ema = meta.get("pol_score_ema")
+        saved_ema = float(raw_ema) if isinstance(raw_ema, (int, float)) and math.isfinite(raw_ema) else None
+
+    in_p2 = bool(
+        prev_p2
+        or (int(start_iter) >= max(int(phase2_max_iter), int(tree_start_iter)))
+        or (float(best_anchor) >= float(phase2_score_thresh) and int(start_iter) >= int(phase2_min_iter))
+    )
+    if saved_ema is not None:
+        pol_ema: Optional[float] = saved_ema
+    elif float(best_anchor) > -1e8:
+        pol_ema = float(best_anchor)
+    else:
+        pol_ema = None
+    return in_p2, pol_ema
+
+
+def _resume_dev_selection_state(
+    meta: dict[str, Any],
+    *,
+    best_dev_id: str,
+    reset_best: bool,
+    start_iter: int,
+    out_dir: Path,
+    select_by: str,
+    dev_val_every: int,
+    dev_val_steps: int,
+    policy_template: nn.Module,
+    device: torch.device,
+    amp: bool,
+    eval_ema: bool,
+    sim_device: str,
+    dev_val_cache: DevValCache,
+    run_name: str,
+    rescore_legacy_candidates: bool = True,
+    specs: tuple[dict[str, Any], ...] = DEV_VAL_SPECS,
+    unit_scale: float = 1.0,
+    verbose: bool = True,
+) -> tuple[float, list[dict[str, Any]], list[dict[str, Any]]]:
+    """Restore a same-version `best_dev` threshold or cleanly migrate across scoring versions.
+
+    Cross-version scores are archived in `legacy_best_dev_history` and NEVER reused as selection
+    thresholds. When legacy candidate checkpoints exist in `out_dir` and `rescore_legacy_candidates`
+    is enabled, each unique candidate is re-scored on the new protocol to rebuild a comparable threshold.
+    """
+    legacy_history, had_legacy_mismatch = _archive_legacy_best_dev(
+        meta,
+        current_best_dev_id=best_dev_id,
+        migrated_at_iter=start_iter,
+    )
+    if reset_best:
+        return -1e9, legacy_history, []
+
+    best_dev = resume_best(meta, "best_dev", best_dev_id)
+    if best_dev > DEV_VAL_SCORE_MAX + 1e-6:
+        print(
+            f"[{run_name}] Ignoring out-of-range best_dev={best_dev:+.2f} (> {DEV_VAL_SCORE_MAX:.1f}) -> -1e9",
+            flush=True,
+        )
+        best_dev = -1e9
+
+    rescore_rows: list[dict[str, Any]] = []
+    if best_dev > -1e8 or not had_legacy_mismatch or not rescore_legacy_candidates or dev_val_every <= 0:
+        return best_dev, legacy_history, rescore_rows
+
+    cand_paths: list[Path] = [out_dir / "best_dev.pt"]
+    if select_by == "dev":
+        cand_paths.append(out_dir / "best.pt")
+    loaded_cands: list[tuple[Path, dict[str, Any], dict[str, Any], dict[str, torch.Tensor], str]] = []
+    seen_weight_hashes: set[str] = set()
+    for p in cand_paths:
+        if not p.exists():
+            continue
+        try:
+            cand_ck = torch.load(str(p), map_location="cpu", weights_only=False)
+            cand_meta = dict(cand_ck.get("meta") or {})
+            if cand_meta.get("eval_source") == "policy":
+                cand_src = cand_ck["policy"]
+                cand_eval_src = "policy"
+            elif eval_ema and "policy_ema" in cand_ck:
+                cand_src = cand_ck["policy_ema"]
+                cand_eval_src = "policy_ema"
+            else:
+                cand_src = cand_ck["policy"]
+                cand_eval_src = "policy"
+            h = hashlib.sha256()
+            for k in sorted(cand_src.keys()):
+                t = cand_src[k]
+                h.update(str(k).encode("utf-8"))
+                if isinstance(t, torch.Tensor):
+                    h.update(str(t.dtype).encode("utf-8"))
+                    h.update(str(tuple(t.shape)).encode("utf-8"))
+                    h.update(t.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes())
+            w_digest = h.hexdigest()
+        except Exception as exc:
+            print(f"[{run_name}] Skipping legacy candidate {p.name} during dev rescore ({exc})", flush=True)
+            continue
+        if w_digest in seen_weight_hashes:
+            continue
+        seen_weight_hashes.add(w_digest)
+        loaded_cands.append((p, cand_ck, cand_meta, cand_src, cand_eval_src))
+    if not loaded_cands:
+        return -1e9, legacy_history, rescore_rows
+
+    print(
+        f"[{run_name}] Dev scoring protocol changed ({DEV_VAL_PROTOCOL}); re-scoring "
+        f"{len(loaded_cands)} unique legacy candidate(s) on the new scale to reconstruct best_dev.",
+        flush=True,
+    )
+    best_cand_ck: Optional[dict[str, Any]] = None
+    best_cand_row: Optional[dict[str, Any]] = None
+    for p, cand_ck, cand_meta, cand_src, cand_eval_src in loaded_cands:
+        try:
+            cand_pol = copy.deepcopy(policy_template).to(device)
+            cand_pol.load_state_dict(cand_src, strict=True)
+            cand_pol.eval()
+        except Exception as exc:
+            print(f"[{run_name}] Skipping legacy candidate {p.name} during dev rescore ({exc})", flush=True)
+            continue
+
+        t0 = time.time()
+        dv_res, dev_main = evaluate_dev_validation(
+            lambda pol=cand_pol: _make_controller(pol, device=device, amp=amp),
+            device,
+            steps=int(dev_val_steps),
+            cache=dev_val_cache,
+            specs=specs,
+            unit_scale=unit_scale,
+            sim_device=sim_device,
+            verbose=verbose,
+        )
+        del cand_pol
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
+        cand_hist, _ = _archive_legacy_best_dev(
+            cand_meta,
+            current_best_dev_id=best_dev_id,
+            migrated_at_iter=start_iter,
+        )
+        merged_hist = list(legacy_history)
+        seen_hist = {(h.get("best_dev_id"), h.get("best_dev"), h.get("iter")) for h in merged_hist}
+        for h in cand_hist:
+            hk = (h.get("best_dev_id"), h.get("best_dev"), h.get("iter"))
+            if hk not in seen_hist:
+                seen_hist.add(hk)
+                merged_hist.append(h)
+        legacy_history = merged_hist
+
+        row = {
+            "kind": "dev_val_rescore",
+            "model": run_name,
+            "source_ckpt": p.name,
+            "source_iter": int(cand_meta.get("iter", 0)),
+            "iter": int(start_iter),
+            "dev_main": round(dev_main, 2),
+            "best_dev": round(max(best_dev, dev_main), 2),
+            "best_dev_id": best_dev_id,
+            "dev_protocol": DEV_VAL_PROTOCOL,
+            "dev_scoring": dev_val_scoring_spec(steps=int(dev_val_steps), specs=specs, unit_scale=unit_scale),
+            "dev_val_steps": int(dev_val_steps),
+            "eval_source": cand_eval_src,
+            "suites": dv_res,
+            "dev_audit": copy.deepcopy(dev_val_cache.last_audit),
+            "legacy_best_dev_history": legacy_history,
+        }
+        rescore_rows.append(row)
+        print(
+            f"*** [DEV-RESCORE {run_name} {p.name} (iter={row['source_iter']}) | {time.time()-t0:.1f}s] "
+            f"dev_main={dev_main:+.2f} (legacy={cand_meta.get('best_dev')})",
+            flush=True,
+        )
+        if dev_main > best_dev:
+            best_dev = dev_main
+            best_cand_ck = cand_ck
+            best_cand_row = row
+
+    if best_cand_ck is not None and best_cand_row is not None:
+        updated_meta = dict(best_cand_ck.get("meta") or {})
+        updated_meta.update(
+            {
+                "dev_main": best_cand_row["dev_main"],
+                "best_dev": round(best_dev, 2),
+                "best_dev_id": best_dev_id,
+                "dev_protocol": DEV_VAL_PROTOCOL,
+                "dev_scoring": best_cand_row["dev_scoring"],
+                "dev_val_steps": int(dev_val_steps),
+                "suites": best_cand_row["suites"],
+                "dev_audit": best_cand_row["dev_audit"],
+                "legacy_best_dev_history": legacy_history,
+            }
+        )
+        best_cand_ck["meta"] = updated_meta
+        targets = [out_dir / "best_dev.pt"] + ([out_dir / "best.pt"] if select_by == "dev" else [])
+        for dst in targets:
+            tmp = dst.with_suffix(".pt.rescore.tmp")
+            torch.save(best_cand_ck, str(tmp))
+            tmp.replace(dst)
+    return best_dev, legacy_history, rescore_rows
+
+
 # ==============================================================================
 # 4. Main Training Loop (`AIO M.2`)
 # ==============================================================================
@@ -1918,6 +2207,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--skip-easy-tree-thresh", type=float, default=88.0)
     ap.add_argument("--no-turbo-oracle-skip-pol", dest="turbo_oracle_skip_pol", action="store_false", default=True)
     ap.add_argument("--no-active-branches-only", dest="active_branches_only", action="store_false", default=True)
+    ap.add_argument(
+        "--no-rescore-legacy-dev",
+        dest="rescore_legacy_dev",
+        action="store_false",
+        default=True,
+        help="Disable automatic re-scoring of local best_dev.pt/best.pt when migrating across dev-val scoring versions.",
+    )
     args = ap.parse_args(argv)
     if args.eval_every < 0:
         ap.error("--eval-every must be non-negative")
@@ -1953,11 +2249,22 @@ def main(argv: Optional[list[str]] = None) -> int:
     eval_suites = FULL_8TRACK_SUITES_720 if args.eval_full else DEFAULT_CANARY_SUITES_720
     best_main_id = None
     dev_device = "cpu" if args.sim_device == "cpu" else device.type
-    best_dev_id = eval_id("dev-main-v2", args.dev_val_steps, DEV_VAL_SPECS, dev_device, device.type, args.amp)
+    dev_scoring_cfg = dev_val_scoring_spec(steps=int(args.dev_val_steps), specs=DEV_VAL_SPECS)
+    best_dev_id = dev_eval_id(
+        steps=int(args.dev_val_steps),
+        specs=DEV_VAL_SPECS,
+        sim_device=dev_device,
+        eval_device=device.type,
+        amp=bool(args.amp),
+    )
     start_iter = 0
     best_main = -1e9
     best_dev = -1e9
     total_env_steps = 0
+    meta_r: dict[str, Any] = {}
+    legacy_best_dev_history: list[dict[str, Any]] = []
+    dev_val_cache = DevValCache(steps=int(args.dev_val_steps))
+    rescore_rows: list[dict[str, Any]] = []
     if args.resume:
         ck = torch.load(args.resume, map_location=device, weights_only=False)
         pol_src = ck.get("policy_ema", ck["policy"]) if args.resume_from_ema else ck["policy"]
@@ -1974,20 +2281,34 @@ def main(argv: Optional[list[str]] = None) -> int:
                     pg["lr_mult"] = mult
             except ValueError as exc:
                 print(f"[{args.name}] Optimizer group layout changed ({exc}); starting fresh opt state.", flush=True)
-        meta_r = ck.get("meta") or {}
+        meta_r = dict(ck.get("meta") or {})
         start_iter = 0 if args.reset_iter else int(meta_r.get("iter", 0))
         if not args.reset_best and args.eval_every > 0:
             best_main_id = bench_eval_id(Path(args.refs_dir), eval_suites)
             best_main = resume_best(meta_r, "best_main", best_main_id)
-        if not args.reset_best:
-            best_dev = resume_best(meta_r, "best_dev", best_dev_id)
-            if best_dev > 150.0:
-                print(f"[{args.name}] Resetting unclipped legacy best_dev={best_dev:+.2f} -> -1e9", flush=True)
-                best_dev = -1e9
+        best_dev, legacy_best_dev_history, rescore_rows = _resume_dev_selection_state(
+            meta_r,
+            best_dev_id=best_dev_id,
+            reset_best=bool(args.reset_best),
+            start_iter=start_iter,
+            out_dir=out_dir,
+            select_by=str(args.select_by),
+            dev_val_every=int(args.dev_val_every),
+            dev_val_steps=int(args.dev_val_steps),
+            policy_template=policy,
+            device=device,
+            amp=bool(args.amp),
+            eval_ema=bool(args.eval_ema),
+            sim_device=str(args.sim_device),
+            dev_val_cache=dev_val_cache,
+            run_name=str(args.name),
+            rescore_legacy_candidates=bool(args.rescore_legacy_dev),
+            verbose=True,
+        )
         total_env_steps = 0 if args.reset_iter else int(meta_r.get("env_steps", 0))
         print(
             f"[{args.name}] Resumed {args.resume} iter={start_iter} best_main={best_main:+.2f} "
-            f"best_dev={best_dev:+.2f} select_by={args.select_by}",
+            f"best_dev={best_dev:+.2f} ({DEV_VAL_PROTOCOL}) select_by={args.select_by}",
             flush=True,
         )
 
@@ -2025,16 +2346,26 @@ def main(argv: Optional[list[str]] = None) -> int:
     prefetch = AsyncPathologyPrefetcher(factory, workers=args.prefetch_workers, maxsize=6).start()
     replay: deque[dict[str, Any]] = deque(maxlen=args.replay_cap)
     eval_cache: dict[str, Any] = {}
-    dev_val_cache = DevValCache(steps=int(args.dev_val_steps))
     metrics_f = (out_dir / "metrics.jsonl").open("a", encoding="utf-8")
     eval_f = (out_dir / "eval_history.jsonl").open("a", encoding="utf-8")
+    for rs_row in rescore_rows:
+        eval_f.write(json.dumps(rs_row) + "\n")
+    if rescore_rows:
+        eval_f.flush()
     t_start = time.time()
     best_anchor = best_dev if args.select_by == "dev" else best_main
-    in_phase2 = bool(
-        (start_iter >= max(args.phase2_max_iter, args.tree_start_iter))
-        or (best_anchor >= float(args.phase2_score_thresh) and start_iter >= args.phase2_min_iter)
+    metrics_last_phase = None if args.reset_iter else _read_last_metrics_phase(out_dir, expected_iter=start_iter)
+    in_phase2, pol_score_ema = _resolve_initial_phase2(
+        start_iter=start_iter,
+        reset_iter=bool(args.reset_iter),
+        meta=meta_r,
+        best_anchor=best_anchor,
+        phase2_min_iter=int(args.phase2_min_iter),
+        phase2_max_iter=int(args.phase2_max_iter),
+        tree_start_iter=int(args.tree_start_iter),
+        phase2_score_thresh=float(args.phase2_score_thresh),
+        metrics_last_phase=metrics_last_phase,
     )
-    pol_score_ema: Optional[float] = float(best_anchor) if best_anchor > -1e8 else None
     bucket_ema: dict[str, float] = {}
     total_grad_steps = 0
     prev_ncv: Optional[int] = None
@@ -2300,6 +2631,9 @@ def main(argv: Optional[list[str]] = None) -> int:
                     opt=opt,
                     meta={
                         "model": args.name,
+                        "phase": "P2" if in_phase2 else "P1",
+                        "in_phase2": bool(in_phase2),
+                        "pol_score_ema": round(pol_score_ema, 2) if pol_score_ema is not None else None,
                         "iter": it,
                         "elapsed_min": row["elapsed_min"],
                         "env_steps": total_env_steps,
@@ -2307,7 +2641,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                         "best_main_id": best_main_id,
                         "best_dev": round(best_dev, 2) if best_dev > -1e8 else -1e9,
                         "best_dev_id": best_dev_id,
+                        "dev_protocol": DEV_VAL_PROTOCOL,
+                        "dev_scoring": dev_scoring_cfg,
                         "dev_val_steps": args.dev_val_steps,
+                        "legacy_best_dev_history": legacy_best_dev_history,
                     },
                 )
 
@@ -2332,18 +2669,25 @@ def main(argv: Optional[list[str]] = None) -> int:
                 dv_row = {
                     "kind": "dev_val",
                     "model": args.name,
+                    "phase": "P2" if in_phase2 else "P1",
+                    "in_phase2": bool(in_phase2),
+                    "pol_score_ema": round(pol_score_ema, 2) if pol_score_ema is not None else None,
                     "iter": it,
                     "elapsed_min": row["elapsed_min"],
                     "env_steps": total_env_steps,
                     "dev_main": round(dev_main, 2),
                     "best_dev": round(best_dev, 2),
                     "best_dev_id": best_dev_id,
+                    "dev_protocol": DEV_VAL_PROTOCOL,
+                    "dev_scoring": dev_scoring_cfg,
                     "dev_val_steps": args.dev_val_steps,
                     "best_main": round(best_main, 2) if best_main > -1e8 else -1e9,
                     "best_main_id": best_main_id,
                     "eval_source": "policy_ema" if use_ema_dv else "policy",
                     "lr": round(lr_cur, 7),
                     "suites": dv_res,
+                    "dev_audit": copy.deepcopy(dev_val_cache.last_audit),
+                    "legacy_best_dev_history": legacy_best_dev_history,
                 }
                 eval_f.write(json.dumps(dv_row) + "\n")
                 eval_f.flush()
@@ -2394,6 +2738,9 @@ def main(argv: Optional[list[str]] = None) -> int:
                 ev_row = {
                     "kind": "bench",
                     "model": args.name,
+                    "phase": "P2" if in_phase2 else "P1",
+                    "in_phase2": bool(in_phase2),
+                    "pol_score_ema": round(pol_score_ema, 2) if pol_score_ema is not None else None,
                     "iter": it,
                     "elapsed_min": row["elapsed_min"],
                     "env_steps": total_env_steps,
@@ -2403,11 +2750,14 @@ def main(argv: Optional[list[str]] = None) -> int:
                     "best_main_id": best_main_id,
                     "best_dev": round(best_dev, 2) if best_dev > -1e8 else -1e9,
                     "best_dev_id": best_dev_id,
+                    "dev_protocol": DEV_VAL_PROTOCOL,
+                    "dev_scoring": dev_scoring_cfg,
                     "dev_val_steps": args.dev_val_steps,
                     "eval_source": "policy_ema" if use_ema_eval else "policy",
                     "lr": round(lr_cur, 7),
                     "suites": ev,
                     "classical_pathologies": classical,
+                    "legacy_best_dev_history": legacy_best_dev_history,
                 }
                 eval_f.write(json.dumps(ev_row) + "\n")
                 eval_f.flush()
