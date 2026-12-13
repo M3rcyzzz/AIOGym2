@@ -973,3 +973,256 @@ def test_field_adapt_excludes_dv_rows_from_holdout_gate_and_tracks_per_unit_cove
         assert _sd_digest(lrn_mix.ttt_head.state_dict()) == base_t_mix
     finally:
         torch.set_num_threads(prev_threads)
+
+
+def test_field_telemetry_recorder_clones_shared_input_buffers_across_tensor_numpy_and_units():
+    """Issue #188: reusing a caller-owned Tensor or NumPy input buffer across devices/steps after
+    `record()` returns must NEVER mutate already-recorded telemetry history or flip holdout decisions."""
+    from dataclasses import fields
+    import numpy as np
+
+    prev_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        dev = torch.device("cpu")
+        batch = hflash.build(64, seed=2030182, dims=(1, 1), family="async_lab_fouling", device="cpu").select_units([2, 11])
+
+        for u_mode, use_numpy in (("normalized", False), ("normalized", True), ("physical", False)):
+            indep_a = FieldTelemetryRecorder(units=u_mode)
+            shared_a = FieldTelemetryRecorder(units=u_mode)
+            shared_b = FieldTelemetryRecorder(units=u_mode)
+
+            buf_age = np.empty((1, 1), dtype=np.float32) if use_numpy else torch.empty(1, 1, dtype=torch.float32)
+            buf_cm = np.empty((1, 1), dtype=np.float32) if use_numpy else torch.empty(1, 1, dtype=torch.float32)
+            buf_trk = np.empty((1, 1), dtype=np.float32) if use_numpy else torch.empty(1, 1, dtype=torch.float32)
+            buf_zon = np.empty((1, 1), dtype=np.float32) if use_numpy else torch.empty(1, 1, dtype=torch.float32)
+            buf_mm = np.empty((1, 1), dtype=np.float32) if use_numpy else torch.empty(1, 1, dtype=torch.float32)
+
+            st = hflash.reset(batch)
+            for t in range(107):
+                obs = hflash.observe(batch, st, t, units=u_mode)
+                req = torch.full((2, 1), 0.12 if (t % 26 < 13) else -0.12, dtype=torch.float32)
+                for i, rec in enumerate((shared_a, shared_b)):
+                    row = {
+                        k: (v[i : i + 1].clone() if (isinstance(v, torch.Tensor) and v.ndim >= 1 and v.shape[0] == 2) else v.clone())
+                        for k, v in obs.items()
+                    }
+                    if use_numpy:
+                        row_in = {k: v.detach().cpu().numpy().copy() for k, v in row.items()}
+                        np.copyto(buf_age, row_in["cv_age"])
+                        np.copyto(buf_cm, row_in["cv_mask"])
+                        np.copyto(buf_trk, row_in["cv_is_tracked"])
+                        np.copyto(buf_zon, row_in["cv_is_zone"])
+                        np.copyto(buf_mm, row_in["mv_mask"])
+                    else:
+                        row_in = dict(row)
+                        buf_age.copy_(row["cv_age"])
+                        buf_cm.copy_(row["cv_mask"])
+                        buf_trk.copy_(row["cv_is_tracked"])
+                        buf_zon.copy_(row["cv_is_zone"])
+                        buf_mm.copy_(row["mv_mask"])
+                    if i == 0:
+                        indep_a.record(row, req[:1])
+                    rec.record(
+                        {
+                            **row_in,
+                            "cv_age": buf_age,
+                            "cv_mask": buf_cm,
+                            "cv_is_tracked": buf_trk,
+                            "cv_is_zone": buf_zon,
+                            "mv_mask": buf_mm,
+                        },
+                        req[i : i + 1],
+                    )
+                st, _ = hflash.step(batch, st, req.to(dtype=batch.dtype), t, calm=True)
+
+            ep_indep = indep_a.build_episode().slice_time(39, 107)
+            ep_shared = shared_a.build_episode().slice_time(39, 107)
+
+            for f in fields(ep_indep):
+                v0 = getattr(ep_indep, f.name)
+                v1 = getattr(ep_shared, f.name)
+                if isinstance(v0, torch.Tensor):
+                    assert torch.equal(v0, v1), f"{u_mode}/np={use_numpy}: field {f.name} mutated via shared buffer"
+
+            def _adapt(ep_in):
+                torch.manual_seed(929)
+                net = AIOM2Net(d=32, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2, window=64, lags=(1, 2, 4, 8, 12), max_lag=12).to(dev)
+                lrn = OnlineFieldLearner(net, rank=4, device=dev, amp=False)
+                torch.manual_seed(855)
+                return lrn.adapt_from_episodes([ep_in], ttt_steps=2, policy_steps=1, max_seq_len=68, val_frac=0.25)
+
+            r_indep = _adapt(ep_indep)
+            r_shared = _adapt(ep_shared)
+            assert r_indep.promoted is False and r_shared.promoted is False
+            assert r_indep.reason == "unverifiable:no_fresh_holdout_response" == r_shared.reason
+            assert r_shared.val_response_pairs == 0 and r_shared.val_unique_samples == 0
+    finally:
+        torch.set_num_threads(prev_threads)
+
+
+def test_field_adapt_registers_short_episodes_in_unit_coverage_and_preserves_order():
+    """Issue #189: short episodes lacking a full holdout tail (`L_val == 0`) must still be registered in
+    active unit coverage with their original `episode_idx` so strict mode rejects `1/2` (both orders)."""
+    prev_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        dev = torch.device("cpu")
+        b_pool = hflash.build(64, seed=2030182, dims=(1, 1), family="async_lab_fouling", device="cpu")
+
+        def _rec_unit(uid: int):
+            b = b_pool.select_units([uid])
+            rec = FieldTelemetryRecorder(units="normalized")
+            st = hflash.reset(b)
+            for k in range(107):
+                obs = hflash.observe(b, st, k, units="normalized")
+                a = torch.full((1, 1), 0.12 if (k % 26 < 13) else -0.12, dtype=torch.float32)
+                rec.record(obs, a)
+                st, _ = hflash.step(b, st, a.to(dtype=b.dtype), k, calm=True)
+            return rec.build_episode()
+
+        ep_a_full = _rec_unit(11)
+        ep_b_full = _rec_unit(2)
+        a = ep_a_full.slice_time(39, 107)         # 68 steps, instantaneous (verifiable)
+        long_b = ep_b_full.slice_time(39, 107)    # 68 steps, stale (0 fresh pairs)
+        short_b = ep_b_full.slice_time(43, 107)   # 64 steps, L_val=0 (insufficient holdout)
+
+        def _run(eps, **kw):
+            torch.manual_seed(929)
+            net = AIOM2Net(d=32, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2, window=64, lags=(1, 2, 4, 8, 12), max_lag=12).to(dev)
+            lrn = OnlineFieldLearner(net, rank=4, device=dev, amp=False)
+            torch.manual_seed(855)
+            return lrn.adapt_from_episodes(eps, ttt_steps=2, policy_steps=1, **kw)
+
+        r_a = _run([a])
+        assert r_a.promoted is True and r_a.val_covered_units == 1 and r_a.val_active_units == 1
+
+        r_sb = _run([short_b])
+        assert r_sb.promoted is False and r_sb.val_steps == 0
+        assert r_sb.val_covered_units == 0 and r_sb.val_active_units == 1
+        assert r_sb.val_unit_coverage[0]["episode_idx"] == 0
+        assert r_sb.val_unit_coverage[0]["reason"] == "insufficient_holdout"
+
+        r_ab_long = _run([a, long_b])
+        assert r_ab_long.promoted is False and r_ab_long.val_covered_units == 1 and r_ab_long.val_active_units == 2
+        assert r_ab_long.reason == "unverifiable:partial_unit_holdout_coverage(1/2)"
+
+        # Exact #189 repro: shortening B from 68 -> 64 MUST stay 1/2 rejected (NOT flip to 1/1 passed!)
+        r_ab_short = _run([a, short_b])
+        assert r_ab_short.promoted is False and r_ab_short.holdout_verified is False
+        assert r_ab_short.val_covered_units == 1 and r_ab_short.val_active_units == 2
+        assert r_ab_short.reason == "unverifiable:partial_unit_holdout_coverage(1/2)"
+        assert [(u["episode_idx"], u["verified"]) for u in r_ab_short.val_unit_coverage] == [(0, True), (1, False)]
+        assert r_ab_short.val_unit_coverage[1]["reason"] == "insufficient_holdout"
+
+        # Reversed order [short_b, a]: identical 1/2 rejection and accurate original episode indices!
+        r_ba_short = _run([short_b, a])
+        assert r_ba_short.promoted is False and r_ba_short.holdout_verified is False
+        assert r_ba_short.val_covered_units == 1 and r_ba_short.val_active_units == 2
+        assert r_ba_short.reason == "unverifiable:partial_unit_holdout_coverage(1/2)"
+        assert [(u["episode_idx"], u["verified"]) for u in r_ba_short.val_unit_coverage] == [(0, False), (1, True)]
+        assert r_ba_short.val_unit_coverage[0]["reason"] == "insufficient_holdout"
+
+        # Explicit allow_partial_batch_coverage=True still reports honest 1/2 active coverage
+        r_ab_opt = _run([a, short_b], allow_partial_batch_coverage=True)
+        assert r_ab_opt.val_covered_units == 1 and r_ab_opt.val_active_units == 2
+        assert r_ab_opt.holdout_verified is True
+    finally:
+        torch.set_num_threads(prev_threads)
+
+
+def test_field_adapt_rolling_windows_unified_source_timeline_zero_leakage_and_reuse_tracking():
+    """Issue #190: overlapping rolling windows from the same recorded stream must share ONE unified source
+    train/val cutoff (zero holdout steps leaking into any window's gradients or AWR, zero double-counted
+    coverage), flag unverified independence when provenance is absent, and track cross-call holdout reuse."""
+    import hashlib
+    from dataclasses import replace
+
+    prev_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        dev = torch.device("cpu")
+        b = hflash.build(64, seed=2030182, dims=(1, 1), family="async_lab_fouling", device="cpu").select_units([11])
+        rec = FieldTelemetryRecorder(units="normalized")
+        st = hflash.reset(b)
+        for k in range(107):
+            obs = hflash.observe(b, st, k, units="normalized")
+            a = torch.full((1, 1), 0.12 if (k % 26 < 13) else -0.12, dtype=torch.float32)
+            rec.record(obs, a)
+            st, _ = hflash.step(b, st, a.to(dtype=b.dtype), k, calm=True)
+        z = rec.build_episode()
+        x = z.slice_time(0, 68)
+        y = z.slice_time(39, 107)
+        assert x.source_id == y.source_id == z.source_id
+        assert x.time_index is not None and y.time_index is not None
+        assert int(x.time_index[0].item()) == 0 and int(x.time_index[-1].item()) == 67
+        assert int(y.time_index[0].item()) == 39 and int(y.time_index[-1].item()) == 106
+
+        def _lora_digest(sd: dict[str, torch.Tensor]) -> str:
+            h = hashlib.sha256()
+            for k in sorted(sd.keys()):
+                h.update(k.encode("utf-8"))
+                h.update(sd[k].detach().cpu().contiguous().view(torch.uint8).numpy().tobytes())
+            return h.hexdigest()
+
+        def _make_learner():
+            torch.manual_seed(929)
+            net = AIOM2Net(d=32, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2, window=128, lags=(1, 2, 4, 8, 12), max_lag=12).to(dev)
+            return OnlineFieldLearner(net, rank=4, device=dev, amp=False)
+
+        # 1. Exact #190 rolling-window call: unified timeline [0, 107) cuts ONCE at t=80 (val=[80, 107), 27 steps),
+        #    logical unit coverage is 1/1 (NOT double-counted 2/2!), matching single full [z] holdout length!
+        lrn_xy = _make_learner()
+        torch.manual_seed(855)
+        rep_xy = lrn_xy.adapt_from_episodes([x, y], ttt_steps=2, policy_steps=1)
+        dig_xy = _lora_digest(lrn_xy.last_candidate_lora)
+
+        lrn_z = _make_learner()
+        torch.manual_seed(855)
+        rep_z = lrn_z.adapt_from_episodes([z], ttt_steps=2, policy_steps=1)
+
+        assert rep_xy.cross_episode_independence_verified is True
+        assert rep_xy.val_steps == rep_z.val_steps == 27
+        assert rep_xy.val_covered_units == 1 and rep_xy.val_active_units == 1
+        assert rep_xy.val_reused_samples == 0
+
+        # 2. Zero-leakage perturbation proof: perturbing EVERY holdout step [80, 107) inside `y` (local [41, 68))
+        #    MUST produce ZERO change in training losses or fitted candidate LoRA weights!
+        y_pert = copy.deepcopy(y)
+        y_pert.y_band[:, 41:] += 5.0
+        y_pert.step_cost[:, 41:] += 80.0
+        y_pert.a_can[:, 41:] = -y_pert.a_can[:, 41:]
+        y_pert.cv_obs[:, 41:] += 3.0
+        lrn_xy_p = _make_learner()
+        torch.manual_seed(855)
+        rep_xy_p = lrn_xy_p.adapt_from_episodes([x, y_pert], ttt_steps=2, policy_steps=1)
+        assert _lora_digest(lrn_xy_p.last_candidate_lora) == dig_xy
+        assert rep_xy_p.ttt_loss_before == rep_xy.ttt_loss_before
+        assert rep_xy_p.ttt_loss_after == rep_xy.ttt_loss_after
+        assert rep_xy_p.imag_cost_before == rep_xy.imag_cost_before
+        assert rep_xy_p.imag_cost_after == rep_xy.imag_cost_after
+
+        # 3. Cross-call holdout reuse tracking on the SAME learner distinguishes repeated validation use
+        torch.manual_seed(855)
+        rep_xy_2 = lrn_xy.adapt_from_episodes([x, y], ttt_steps=1, policy_steps=1)
+        assert rep_xy_2.val_reused_samples > 0
+
+        # 4. Unknown cross-episode provenance (source_id=None): allowed by default with explicit unverified flag,
+        #    or rejected when require_provenance_for_multi_episode=True!
+        x_anon = replace(x, source_id=None, time_index=None)
+        y_anon = replace(y, source_id=None, time_index=None)
+        lrn_anon = _make_learner()
+        torch.manual_seed(855)
+        rep_anon = lrn_anon.adapt_from_episodes([x_anon, y_anon], ttt_steps=2, policy_steps=1)
+        assert rep_anon.cross_episode_independence_verified is False
+        assert "cross_episode_independence_unverified" in rep_anon.reason
+
+        lrn_anon_strict = _make_learner()
+        torch.manual_seed(855)
+        rep_anon_strict = lrn_anon_strict.adapt_from_episodes(
+            [x_anon, y_anon], ttt_steps=2, policy_steps=1, require_provenance_for_multi_episode=True
+        )
+        assert rep_anon_strict.promoted is False and rep_anon_strict.holdout_verified is False
+        assert rep_anon_strict.reason == "unverifiable:cross_episode_independence_unverified"
+    finally:
+        torch.set_num_threads(prev_threads)

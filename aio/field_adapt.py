@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import copy
 import math
+import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Optional, Sequence
 
@@ -356,9 +357,12 @@ class FieldEpisode:
     seg_id: Optional[torch.Tensor] = None        # (B, T, ncv) int64 per-channel continuous-scale segment ID (2D (B, T) also supported)
     a_prop_can: Optional[torch.Tensor] = None    # (B, T, nmv) controller-proposed canonical action (if distinct)
     cv_age_steps: Optional[torch.Tensor] = None  # (B, T, ncv) measurement age in decision steps (t_obs - t_sample)
+    source_id: Optional[str] = None              # stable stream/run provenance identifier (#190)
+    unit_ids: Optional[tuple[str, ...]] = None   # stable per-unit identifiers (len == B)
+    time_index: Optional[torch.Tensor] = None    # (T,) int64 source step indices along stream timeline
 
     def slice_time(self, t0: int, t1: int) -> "FieldEpisode":
-        """Physically slice `[t0, t1)` along the time axis so downstream stages cannot read outside `[t0, t1)`."""
+        """Physically slice `[t0, t1)` along the time axis while preserving source provenance & timeline indices."""
         return FieldEpisode(
             cv_obs=self.cv_obs[:, t0:t1].clone(),
             mv_obs=self.mv_obs[:, t0:t1].clone(),
@@ -381,6 +385,9 @@ class FieldEpisode:
             seg_id=self.seg_id[:, t0:t1].clone() if self.seg_id is not None else None,
             a_prop_can=self.a_prop_can[:, t0:t1].clone() if self.a_prop_can is not None else None,
             cv_age_steps=self.cv_age_steps[:, t0:t1].clone() if self.cv_age_steps is not None else None,
+            source_id=self.source_id,
+            unit_ids=tuple(self.unit_ids) if self.unit_ids is not None else None,
+            time_index=self.time_index[t0:t1].clone() if self.time_index is not None else None,
         )
 
     def with_synchronous_zero_age(self) -> "FieldEpisode":
@@ -407,6 +414,9 @@ class FieldEpisode:
             seg_id=self.seg_id.clone() if self.seg_id is not None else None,
             a_prop_can=self.a_prop_can.clone() if self.a_prop_can is not None else None,
             cv_age_steps=torch.zeros_like(self.y_band),
+            source_id=self.source_id,
+            unit_ids=tuple(self.unit_ids) if self.unit_ids is not None else None,
+            time_index=self.time_index.clone() if self.time_index is not None else None,
         )
 
 
@@ -421,7 +431,14 @@ class FieldTelemetryRecorder:
         `pa_can`/`act_slip`) and actually executed `act_pub` (#173).
     """
 
-    def __init__(self, *, units: str = "normalized", band_rtol: float = 1e-5) -> None:
+    def __init__(
+        self,
+        *,
+        units: str = "normalized",
+        band_rtol: float = 1e-5,
+        source_id: Optional[str] = None,
+        unit_ids: Optional[Sequence[str]] = None,
+    ) -> None:
         u_mode = str(units).strip().lower()
         if u_mode not in ("normalized", "physical"):
             raise ValueError(f"Unsupported units={units!r}; expected 'normalized' or 'physical'")
@@ -430,6 +447,9 @@ class FieldTelemetryRecorder:
             raise ValueError(f"band_rtol must be finite and >= 0.0, got {band_rtol!r}")
         self.units: str = u_mode
         self.band_rtol: float = rtol
+        self._explicit_source_id: Optional[str] = str(source_id) if source_id is not None else None
+        self.source_id: str = self._explicit_source_id if self._explicit_source_id is not None else uuid.uuid4().hex
+        self.unit_ids: Optional[tuple[str, ...]] = tuple(str(u) for u in unit_ids) if unit_ids is not None else None
         self._steps: list[dict[str, torch.Tensor]] = []
         self._prev_act: Optional[torch.Tensor] = None
         self._coord_offset: Optional[torch.Tensor] = None
@@ -438,12 +458,25 @@ class FieldTelemetryRecorder:
         self._chan_seg_id: Optional[torch.Tensor] = None
         self._global_seg_id: int = 0
 
-    def reset(self, *, units: Optional[str] = None) -> None:
+    def reset(
+        self,
+        *,
+        units: Optional[str] = None,
+        source_id: Optional[str] = None,
+        unit_ids: Optional[Sequence[str]] = None,
+    ) -> None:
         if units is not None:
             u_mode = str(units).strip().lower()
             if u_mode not in ("normalized", "physical"):
                 raise ValueError(f"Unsupported units={units!r}; expected 'normalized' or 'physical'")
             self.units = u_mode
+        if source_id is not None:
+            self._explicit_source_id = str(source_id)
+            self.source_id = self._explicit_source_id
+        else:
+            self.source_id = uuid.uuid4().hex
+        if unit_ids is not None:
+            self.unit_ids = tuple(str(u) for u in unit_ids)
         self._steps.clear()
         self._prev_act = None
         self._coord_offset = None
@@ -566,30 +599,31 @@ class FieldTelemetryRecorder:
         seg_t = self._chan_seg_id.clone()
         cost = public_step_cost(obs, act_t[0] if unbatched else act_t)
         cost_b = cost.reshape(1) if unbatched else cost.reshape(-1)
-        self._steps.append(
-            {
-                "cv_obs": cv_f,
-                "mv_obs": mv_f,
-                "pair": pair,
-                "cm": cm,
-                "mm": mm,
-                "a_can": a_can,
-                "a_prop_can": a_prop_can,
-                "y_band": (y - tgt) / band,
-                "tgt_band": tgt / band,
-                "coord_offset": coord_off,
-                "seg_id": seg_t,
-                "lo_rel_b": (lo - tgt) / band,
-                "hi_rel_b": (hi - tgt) / band,
-                "band_over_tol": (band / tol).clamp(1.0, 200.0),
-                "is_trk": is_trk,
-                "is_zon": is_zon,
-                "known": known,
-                "prio": prio,
-                "cv_age_steps": age_steps,
-                "step_cost": cost_b.to(cpu),
-            }
-        )
+        # Clone every recorded tensor before returning so caller-reused input buffers can NEVER mutate
+        # already-recorded telemetry history (#188).
+        row = {
+            "cv_obs": cv_f,
+            "mv_obs": mv_f,
+            "pair": pair,
+            "cm": cm,
+            "mm": mm,
+            "a_can": a_can,
+            "a_prop_can": a_prop_can,
+            "y_band": (y - tgt) / band,
+            "tgt_band": tgt / band,
+            "coord_offset": coord_off,
+            "seg_id": seg_t,
+            "lo_rel_b": (lo - tgt) / band,
+            "hi_rel_b": (hi - tgt) / band,
+            "band_over_tol": (band / tol).clamp(1.0, 200.0),
+            "is_trk": is_trk,
+            "is_zon": is_zon,
+            "known": known,
+            "prio": prio,
+            "cv_age_steps": age_steps,
+            "step_cost": cost_b.to(cpu),
+        }
+        self._steps.append({k: v.detach().clone() for k, v in row.items()})
         self._prev_act = (prop_t[0] if unbatched else prop_t).detach().clone()
         return float(cost_b.mean().item())
 
@@ -598,7 +632,19 @@ class FieldTelemetryRecorder:
             raise ValueError("FieldTelemetryRecorder has no recorded steps")
         keys = self._steps[0].keys()
         stacked = {k: torch.stack([s[k] for s in self._steps], dim=1) for k in keys}
-        return FieldEpisode(**stacked, units=self.units)
+        B_ep, T_ep = int(stacked["cv_obs"].shape[0]), int(stacked["cv_obs"].shape[1])
+        u_ids = (
+            self.unit_ids
+            if (self.unit_ids is not None and len(self.unit_ids) == B_ep)
+            else tuple(f"{self.source_id}:u{i}" for i in range(B_ep))
+        )
+        return FieldEpisode(
+            **stacked,
+            units=self.units,
+            source_id=self.source_id,
+            unit_ids=u_ids,
+            time_index=torch.arange(T_ep, dtype=torch.long),
+        )
 
 
 @dataclass
@@ -623,6 +669,8 @@ class FieldAdaptReport:
     val_covered_units: int = 0
     val_active_units: int = 0
     val_unit_coverage: list[dict[str, Any]] = field(default_factory=list)
+    cross_episode_independence_verified: bool = True
+    val_reused_samples: int = 0
 
 
 class OnlineFieldLearner:
@@ -684,6 +732,7 @@ class OnlineFieldLearner:
         self._prev_safe_ttt_head: dict[str, torch.Tensor] = copy.deepcopy(self._safe_ttt_head)
         self.last_candidate_lora: dict[str, torch.Tensor] = copy.deepcopy(self._safe_lora)
         self.last_verify_reason: Optional[str] = None
+        self._seen_val_sample_keys: set[tuple[str, str, int, int]] = set()
         self.history: list[FieldAdaptReport] = []
 
     def _compute_ttt_loss_audit(
@@ -748,6 +797,7 @@ class OnlineFieldLearner:
                 "covered_units": 0,
                 "active_units": total_active_units,
                 "missing_sample_age": True,
+                "sample_keys": set(),
                 "per_unit": per_unit,
             }
 
@@ -848,6 +898,7 @@ class OnlineFieldLearner:
             "covered_units": covered_units,
             "active_units": total_active_units,
             "missing_sample_age": False,
+            "sample_keys": unique_samples,
             "per_unit": per_unit,
         }
 
@@ -974,6 +1025,19 @@ class OnlineFieldLearner:
             return torch.zeros((), device=dev)
         return (F.smooth_l1_loss(a_pol, a_exec, beta=0.10, reduction="none") * w_m).sum() / w_m.sum().clamp_min(1.0)
 
+    @staticmethod
+    def _has_valid_provenance(ep: FieldEpisode) -> bool:
+        if not isinstance(ep.source_id, str) or not ep.source_id.strip():
+            return False
+        if ep.time_index is None or ep.time_index.ndim != 1:
+            return False
+        T = int(ep.cv_obs.shape[1])
+        if int(ep.time_index.shape[0]) != T:
+            return False
+        if T >= 2 and not bool((ep.time_index[1:] > ep.time_index[:-1]).all().item()):
+            return False
+        return True
+
     def adapt_from_episodes(
         self,
         episodes: Sequence[FieldEpisode],
@@ -983,8 +1047,9 @@ class OnlineFieldLearner:
         max_seq_len: int = 160,
         val_frac: float = 0.25,
         allow_partial_batch_coverage: bool = False,
+        require_provenance_for_multi_episode: bool = False,
     ) -> FieldAdaptReport:
-        """Run safe zero-Oracle World-TTT + Imagination/AWR adaptation with strict physical train/val isolation (#162)."""
+        """Run safe zero-Oracle World-TTT + Imagination/AWR adaptation with strict physical train/val isolation (#162/#189/#190)."""
         if not episodes:
             raise ValueError("adapt_from_episodes requires at least 1 FieldEpisode")
         dev = self.device
@@ -992,30 +1057,106 @@ class OnlineFieldLearner:
         ttt_backup = {k: v.detach().cpu().clone() for k, v in self.ttt_head.state_dict().items()}
 
         min_val_len = max(self.ttt_head.HORIZONS) + 1
+        total_steps = sum(int(ep.cv_obs.shape[1]) for ep in episodes)
+        all_have_prov = all(self._has_valid_provenance(ep) for ep in episodes)
+        cross_ep_indep_verified = (len(episodes) <= 1) or all_have_prov
+
+        # Group episodes sharing a known `(source_id, time_index)` stream so train/val is cut ONCE on the
+        # unified source timeline before windowing (preventing rolling-window holdout leakage, #190), while
+        # registering EVERY participating episode including short episodes with `L_val = 0` (#189).
+        source_groups: dict[tuple[str, Any], list[tuple[int, FieldEpisode]]] = {}
+        group_order: list[tuple[str, Any]] = []
+        for ep_idx, ep in enumerate(episodes):
+            g_key: tuple[str, Any] = ("source", str(ep.source_id)) if self._has_valid_provenance(ep) else ("anon", ep_idx)
+            if g_key not in source_groups:
+                source_groups[g_key] = []
+                group_order.append(g_key)
+            source_groups[g_key].append((ep_idx, ep))
+
         train_eps: list[FieldEpisode] = []
-        val_records: list[tuple[FieldEpisode, int, int]] = []  # (full_window_ep, L_tr, L_val)
-        total_steps = 0
+        # Each val entry: (orig_ep_idx, full_participating_window_ep, L_tr, L_val)
+        val_entries: list[tuple[int, FieldEpisode, int, int]] = []
         total_val_steps = 0
-        for ep in episodes:
-            T = int(ep.cv_obs.shape[1])
-            total_steps += T
-            t_start = max(0, T - int(max_seq_len))
-            L = T - t_start
-            if float(val_frac) > 0.0 and L >= 48:
-                cand_tr = max(16, int(round(L * (1.0 - float(val_frac)))))
-                if L - cand_tr >= min_val_len:
-                    t_val = t_start + cand_tr
+
+        for g_key in group_order:
+            g_items = source_groups[g_key]
+            if len(g_items) == 1:
+                ep_idx, ep = g_items[0]
+                T = int(ep.cv_obs.shape[1])
+                t_start = max(0, T - int(max_seq_len))
+                L = T - t_start
+                if float(val_frac) > 0.0 and L >= 48:
+                    cand_tr = max(16, int(round(L * (1.0 - float(val_frac)))))
+                    t_val = (t_start + cand_tr) if (L - cand_tr >= min_val_len) else T
                 else:
                     t_val = T
+                L_tr = t_val - t_start
+                L_val = T - t_val
+                if L_tr > 0:
+                    train_eps.append(ep.slice_time(t_start, t_val))
+                # Always register the participating window (even when L_val == 0) preserving original ep_idx (#189)
+                val_entries.append((ep_idx, ep.slice_time(t_start, T), L_tr, L_val if L_val >= min_val_len else 0))
+                if L_val >= min_val_len:
+                    total_val_steps += L_val
             else:
-                t_val = T
-            L_tr = t_val - t_start
-            L_val = T - t_val
-            # Physically slice the training prefix BEFORE any anchor, loss, return, or gradient step!
-            train_eps.append(ep.slice_time(t_start, t_val))
-            if L_val >= min_val_len:
-                val_records.append((ep.slice_time(t_start, T), L_tr, L_val))
-                total_val_steps += L_val
+                # Shared-source rolling/overlapping windows: compute ONE global source cutoff `t_cut_src`
+                t_min_src = min(int(ep.time_index[0].item()) for _, ep in g_items if ep.time_index is not None)
+                t_max_src = max(int(ep.time_index[-1].item()) + 1 for _, ep in g_items if ep.time_index is not None)
+                L_span = t_max_src - t_min_src
+                L_eff = min(L_span, int(max_seq_len))
+                t_win_start_src = t_max_src - L_eff
+                if float(val_frac) > 0.0 and L_eff >= 48:
+                    cand_tr = max(16, int(round(L_eff * (1.0 - float(val_frac)))))
+                    t_cut_src = (t_win_start_src + cand_tr) if (L_eff - cand_tr >= min_val_len) else t_max_src
+                else:
+                    t_cut_src = t_max_src
+
+                # Group windows by logical unit set inside this source so overlapping windows of the same
+                # unit(s) never double-count holdout samples or coverage while preserving distinct units.
+                by_unit_set: dict[tuple[str, ...], list[tuple[int, FieldEpisode, int, int, int, int]]] = {}
+                unit_set_order: list[tuple[str, ...]] = []
+                for ep_idx, ep in g_items:
+                    assert ep.time_index is not None
+                    T = int(ep.cv_obs.shape[1])
+                    B_ep = int(ep.cv_obs.shape[0])
+                    u_key = (
+                        tuple(ep.unit_ids)
+                        if (ep.unit_ids is not None and len(ep.unit_ids) == B_ep)
+                        else tuple(f"{ep.source_id}:u{i}" for i in range(B_ep))
+                    )
+                    k_cut = int((ep.time_index < t_cut_src).sum().item())
+                    # Training slice STRICTLY before global `t_cut_src` (zero overlap with holdout!)
+                    tr0 = max(0, k_cut - int(max_seq_len))
+                    tr1 = k_cut
+                    if tr1 > tr0:
+                        train_eps.append(ep.slice_time(tr0, tr1))
+                    # Candidate holdout window ending at T with read-only prefix inside `[v0, k_cut)`
+                    L_val_cand = T - k_cut
+                    v0 = max(0, min(k_cut, T - int(max_seq_len)))
+                    L_tr_v = k_cut - v0
+                    t_end_src = int(ep.time_index[-1].item()) + 1
+                    if u_key not in by_unit_set:
+                        by_unit_set[u_key] = []
+                        unit_set_order.append(u_key)
+                    by_unit_set[u_key].append((ep_idx, ep, v0, L_tr_v, L_val_cand, t_end_src))
+
+                for u_key in unit_set_order:
+                    cands = by_unit_set[u_key]
+                    # Pick the single authoritative window for this logical unit set: largest valid holdout,
+                    # breaking ties by latest timeline end, longest read-only warmup prefix, then earliest ep_idx.
+                    valid_cands = [c for c in cands if c[4] >= min_val_len]
+                    if valid_cands:
+                        best_c = max(valid_cands, key=lambda c: (c[4], c[5], c[3], -c[0]))
+                        ep_idx, ep, v0, L_tr_v, L_val_v, _ = best_c
+                        val_entries.append((ep_idx, ep.slice_time(v0, int(ep.cv_obs.shape[1])), L_tr_v, L_val_v))
+                        total_val_steps += L_val_v
+                    else:
+                        rep_c = max(cands, key=lambda c: (c[5], c[3], -c[0]))
+                        ep_idx, ep, v0, L_tr_v, _, _ = rep_c
+                        val_entries.append((ep_idx, ep.slice_time(v0, int(ep.cv_obs.shape[1])), L_tr_v, 0))
+
+        # Preserve original input order for reporting
+        val_entries.sort(key=lambda item: item[0])
 
         # Compute base foundation anchor outputs (lora_b=0) strictly on the training prefixes!
         reset_field_lora(self.net)
@@ -1069,23 +1210,15 @@ class OnlineFieldLearner:
                     tr_ttt.append(float(l_t.item()))
                     h_im, z_im = fixed_world[idx_s] if fixed_world is not None else (hcv_f, zp_f)
                     im_c.append(float(self._compute_imagined_cost(ep_tr, h_im, z_im, a_pol, 0, L_tr).item()))
-            return float(np.mean(tr_ttt)), float(np.mean(im_c)), float(np.mean(da_l)), world_feats
+            return (
+                float(np.mean(tr_ttt)) if tr_ttt else float("nan"),
+                float(np.mean(im_c)) if im_c else float("nan"),
+                float(np.mean(da_l)) if da_l else 0.0,
+                world_feats,
+            )
 
         def _eval_holdout_val() -> dict[str, Any]:
-            """Read-only causal holdout evaluation strictly on `[L_tr, L_tr + L_val)` over controlled CVs with fresh sample age (#183/#185/#186)."""
-            empty = {
-                "loss": float("nan"),
-                "pairs": 0,
-                "unique": 0,
-                "cov_ch": 0,
-                "act_ch": 0,
-                "cov_units": 0,
-                "act_units": 0,
-                "missing_age": False,
-                "per_unit": [],
-            }
-            if not val_records:
-                return empty
+            """Read-only causal holdout evaluation across ALL registered participating episodes (#183/#185/#186/#189/#190)."""
             self.net.eval()
             self.ttt_head.eval()
             va_ttt: list[float] = []
@@ -1097,8 +1230,34 @@ class OnlineFieldLearner:
             total_act_u = 0
             any_missing_age = False
             per_unit_all: list[dict[str, Any]] = []
+            call_sample_keys: set[tuple[str, str, int, int]] = set()
             with torch.no_grad():
-                for ep_idx, (ep_full, L_tr, L_val) in enumerate(val_records):
+                for orig_ep_idx, ep_full, L_tr, L_val in val_entries:
+                    # Active controlled channels across the FULL participating window (even when L_val == 0, #189!)
+                    full_ctrl = (ep_full.cm > 0.5) & ((ep_full.is_trk > 0.5) | (ep_full.is_zon > 0.5))
+                    full_act_ch_mask = full_ctrl.any(dim=1)  # (B, ncv)
+                    B_cur = int(ep_full.cv_obs.shape[0])
+                    if L_val < min_val_len:
+                        for b_i in range(B_cur):
+                            act_c = int(full_act_ch_mask[b_i].sum().item())
+                            total_act += act_c
+                            if act_c > 0:
+                                total_act_u += 1
+                            per_unit_all.append(
+                                {
+                                    "episode_idx": orig_ep_idx,
+                                    "unit_idx": b_i,
+                                    "response_pairs": 0,
+                                    "unique_samples": 0,
+                                    "covered_channels": 0,
+                                    "active_channels": act_c,
+                                    "missing_sample_age": ep_full.cv_age_steps is None,
+                                    "reason": "insufficient_holdout",
+                                    "verified": False,
+                                }
+                            )
+                        continue
+
                     with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=self.amp):
                         # Causal read-only prefix warms recurrent memory; targets strictly inside tail `[L_tr, T)`
                         out_v = self.net.forward_seq(
@@ -1120,18 +1279,38 @@ class OnlineFieldLearner:
                         require_fresh_response=True,
                         controlled_only=True,
                     )
-                    total_act += int(st["active_channels"])
-                    total_act_u += int(st["active_units"])
-                    total_cov_u += int(st["covered_units"])
                     if st["missing_sample_age"]:
                         any_missing_age = True
-                    for urow in st["per_unit"]:
-                        per_unit_all.append({"episode_idx": ep_idx, **urow})
+                    for b_i, urow in enumerate(st["per_unit"]):
+                        act_c = max(int(urow["active_channels"]), int(full_act_ch_mask[b_i].sum().item()))
+                        total_act += act_c
+                        if act_c > 0:
+                            total_act_u += 1
+                        if urow["verified"]:
+                            total_cov_u += 1
+                        u_out = {"episode_idx": orig_ep_idx, **urow, "active_channels": act_c}
+                        if not urow["verified"]:
+                            if urow["missing_sample_age"]:
+                                u_out["reason"] = "missing_sample_age"
+                            elif act_c <= 0:
+                                u_out["reason"] = "no_controlled_channels"
+                            else:
+                                u_out["reason"] = "no_fresh_holdout_response"
+                        per_unit_all.append(u_out)
                     if st["valid_pairs"] > 0 and st["unique_samples"] > 0 and st["covered_channels"] > 0:
                         va_ttt.append(float(st["loss"].item()))
                         total_pairs += int(st["valid_pairs"])
                         total_unique += int(st["unique_samples"])
                         total_cov += int(st["covered_channels"])
+                        if ep_val_tail.source_id is not None and ep_val_tail.time_index is not None:
+                            t0_src = int(ep_val_tail.time_index[0].item())
+                            for b_i, c_i, s_rel in st["sample_keys"]:
+                                u_id = (
+                                    ep_val_tail.unit_ids[b_i]
+                                    if (ep_val_tail.unit_ids is not None and b_i < len(ep_val_tail.unit_ids))
+                                    else f"u{b_i}"
+                                )
+                                call_sample_keys.add((str(ep_val_tail.source_id), str(u_id), int(c_i), t0_src + int(s_rel)))
             val_loss = float(np.mean(va_ttt)) if (va_ttt and total_pairs > 0 and total_unique > 0 and total_cov > 0) else float("nan")
             return {
                 "loss": val_loss,
@@ -1143,6 +1322,7 @@ class OnlineFieldLearner:
                 "act_units": total_act_u,
                 "missing_age": any_missing_age,
                 "per_unit": per_unit_all,
+                "sample_keys": call_sample_keys,
             }
 
         ttt_before, _, _, _ = _eval_train_snapshot()
@@ -1236,6 +1416,10 @@ class OnlineFieldLearner:
         val_after = vh_after["loss"]
 
         # Stage C: Independent Holdout Shadow-Mode Safety Gate & Atomic Rollback
+        val_sample_keys_now: set[tuple[str, str, int, int]] = set(vh_after["sample_keys"])
+        val_reused_samples = len(val_sample_keys_now & self._seen_val_sample_keys)
+        self._seen_val_sample_keys.update(val_sample_keys_now)
+
         missing_age = bool(vh_before["missing_age"] or vh_after["missing_age"])
         act_ch = max(int(vh_before["act_ch"]), int(vh_after["act_ch"]))
         act_units = max(int(vh_before["act_units"]), int(vh_after["act_units"]))
@@ -1243,9 +1427,11 @@ class OnlineFieldLearner:
         units_ok = (act_units > 0) and (
             cov_units == act_units if not allow_partial_batch_coverage else cov_units > 0
         )
+        prov_ok = cross_ep_indep_verified or (not require_provenance_for_multi_episode)
         holdout_verified = (
             total_val_steps > 0
             and not missing_age
+            and prov_ok
             and act_ch > 0
             and int(vh_before["pairs"]) > 0
             and int(vh_after["pairs"]) > 0
@@ -1265,9 +1451,14 @@ class OnlineFieldLearner:
             self._safe_lora = extract_field_lora_state(self.net)
             self._prev_safe_ttt_head = copy.deepcopy(self._safe_ttt_head)
             self._safe_ttt_head = {k: v.detach().cpu().clone() for k, v in self.ttt_head.state_dict().items()}
+            pass_reason = (
+                "passed_shadow_gate"
+                if cross_ep_indep_verified
+                else "passed_shadow_gate:cross_episode_independence_unverified"
+            )
             report = FieldAdaptReport(
                 promoted=True,
-                reason="passed_shadow_gate",
+                reason=pass_reason,
                 ttt_loss_before=round(ttt_before, 4),
                 ttt_loss_after=round(ttt_after, 4),
                 val_ttt_before=round(val_before, 4),
@@ -1286,6 +1477,8 @@ class OnlineFieldLearner:
                 val_covered_units=cov_units,
                 val_active_units=act_units,
                 val_unit_coverage=list(vh_after["per_unit"]),
+                cross_episode_independence_verified=cross_ep_indep_verified,
+                val_reused_samples=val_reused_samples,
             )
         else:
             load_field_lora_state(self.net, self._safe_lora)
@@ -1294,6 +1487,8 @@ class OnlineFieldLearner:
             if not holdout_verified:
                 if total_val_steps <= 0:
                     reasons.append("unverifiable_insufficient_holdout")
+                elif not prov_ok:
+                    reasons.append("cross_episode_independence_unverified")
                 elif missing_age:
                     reasons.append("missing_sample_age")
                 elif act_ch <= 0 or act_units <= 0:
@@ -1332,6 +1527,8 @@ class OnlineFieldLearner:
                 val_covered_units=cov_units,
                 val_active_units=act_units,
                 val_unit_coverage=list(vh_after["per_unit"]),
+                cross_episode_independence_verified=cross_ep_indep_verified,
+                val_reused_samples=val_reused_samples,
             )
         self.history.append(report)
         return report
