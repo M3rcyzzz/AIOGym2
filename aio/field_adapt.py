@@ -351,23 +351,35 @@ class FieldEpisode:
     known: torch.Tensor        # (B, T, ncv)
     prio: torch.Tensor         # (B, T, ncv)
     step_cost: torch.Tensor    # (B, T)
+    units: str = "normalized"  # explicit observation unit convention ('normalized' or 'physical')
 
 
 class FieldTelemetryRecorder:
     """Records live closed-loop trajectories strictly from public `Obs` + executed `act_pub`."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, units: str = "normalized") -> None:
+        u_mode = str(units).strip().lower()
+        if u_mode not in ("normalized", "physical"):
+            raise ValueError(f"Unsupported units={units!r}; expected 'normalized' or 'physical'")
+        self.units: str = u_mode
         self._steps: list[dict[str, torch.Tensor]] = []
         self._prev_act: Optional[torch.Tensor] = None
 
-    def reset(self) -> None:
+    def reset(self, *, units: Optional[str] = None) -> None:
+        if units is not None:
+            u_mode = str(units).strip().lower()
+            if u_mode not in ("normalized", "physical"):
+                raise ValueError(f"Unsupported units={units!r}; expected 'normalized' or 'physical'")
+            self.units = u_mode
         self._steps.clear()
         self._prev_act = None
 
     @torch.no_grad()
     def record(self, obs: Obs, act_pub: torch.Tensor) -> float:
         cpu = torch.device("cpu")
-        cv_f, mv_f, pair, cm, mm, s_sign = encode_public_obs_m2(obs, self._prev_act, device=cpu, dtype=torch.float32)
+        cv_f, mv_f, pair, cm, mm, s_sign = encode_public_obs_m2(
+            obs, self._prev_act, device=cpu, dtype=torch.float32, units=self.units
+        )
         act_t = act_pub.detach().to(device=cpu, dtype=torch.float32)
         unbatched = cv_f.ndim == 2
         if unbatched:
@@ -420,7 +432,7 @@ class FieldTelemetryRecorder:
             raise ValueError("FieldTelemetryRecorder has no recorded steps")
         keys = self._steps[0].keys()
         stacked = {k: torch.stack([s[k] for s in self._steps], dim=1) for k in keys}
-        return FieldEpisode(**stacked)
+        return FieldEpisode(**stacked, units=self.units)
 
 
 @dataclass

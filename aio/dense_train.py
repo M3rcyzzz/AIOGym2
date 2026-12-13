@@ -278,7 +278,7 @@ def collect_blackbox_rollout(
         else:
             obs = obs_raw
 
-        cv_f, mv_f, pair, cm, mm, s_sign = encode_public_obs(obs, prev_act_pub, device=device, dtype=torch.float32)
+        cv_f, mv_f, pair, cm, mm, s_sign = encode_public_obs(obs, prev_act_pub, device=device, dtype=torch.float32, units="normalized")
         priv = extract_privileged_snapshot(
             batch, st, prev_yt, k, told_mask=told_mask, s_sign=s_sign, device=device
         )

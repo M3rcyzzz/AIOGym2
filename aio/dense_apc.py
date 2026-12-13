@@ -60,6 +60,7 @@ def encode_public_obs(
     *,
     device: Optional[torch.device] = None,
     dtype: torch.dtype = torch.float32,
+    units: Optional[str] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Encode public `Obs` into canonical direct-acting `(cv_feat, mv_feat, pairing, cv_mask, mv_mask, s_sign)`.
 
@@ -117,20 +118,23 @@ def encode_public_obs(
         dt_b = dt_b.unsqueeze(-1)
     dt_cv = dt_b.expand_as(y).clamp_min(1e-6)
 
-    # Detect normalized vs physical for age scaling (check ONLY active slots!)
-    mv_act = mv_mask > 0.5
-    cv_act = cv_mask > 0.5
-    is_norm_dt = (
-        (
-            not bool(mv_act.any())
-            or bool(
-                ((u_lo[mv_act] + 1.0).abs().amax() <= 1e-3)
-                and ((u_hi[mv_act] - 1.0).abs().amax() <= 1e-3)
-            )
-        )
-        and (not bool(cv_act.any()) or bool((band[cv_act] - 1.0).abs().amax() <= 1e-3))
-    )
-    age_steps = age if is_norm_dt else (age / dt_cv)
+    # Convert cv_age to decision steps using explicit `units` from PublicSpec whenever supplied
+    # (Issue #175: never infer units globally across a batch of independent plants).
+    if units is not None:
+        u_mode = str(units).strip().lower()
+        if u_mode == "normalized":
+            age_steps = age
+        elif u_mode == "physical":
+            age_steps = age / dt_cv
+        else:
+            raise ValueError(f"Unsupported units={units!r}; expected 'normalized' or 'physical'")
+    else:
+        mv_act = mv_mask > 0.5
+        cv_act = cv_mask > 0.5
+        mv_bad = (((u_lo + 1.0).abs() > 1e-3) | ((u_hi - 1.0).abs() > 1e-3)) & mv_act
+        cv_bad = ((band - 1.0).abs() > 1e-3) & cv_act
+        is_norm_row = (~mv_bad.any(dim=-1)) & (~cv_bad.any(dim=-1))
+        age_steps = torch.where(is_norm_row.unsqueeze(-1), age, age / dt_cv)
 
     known_b = known > 0.5
     zero_cv = torch.zeros_like(y)
@@ -1005,19 +1009,21 @@ class DenseAPCController:
         self._states: list[Optional[PolicyState]] = []
         self._prev_act: Optional[torch.Tensor] = None
         self._step_cnt: int = 0
+        self._units: Optional[str] = None
 
-    def reset(self, spec: PublicSpec) -> None:  # noqa: ARG002
+    def reset(self, spec: PublicSpec) -> None:
         self._state = None
         self._states = []
         self._prev_act = None
         self._step_cnt = 0
+        self._units = getattr(spec, "units", None)
 
     @torch.no_grad()
     def act(self, obs: Obs) -> torch.Tensor:
         ref = obs["cv_value"]
         out_dev = ref.device if isinstance(ref, torch.Tensor) else self.device
         cv_f, mv_f, pair, cm, mm, s_sign = encode_public_obs(
-            obs, self._prev_act, device=self.device, dtype=torch.float32
+            obs, self._prev_act, device=self.device, dtype=torch.float32, units=self._units
         )
         unbatched = cv_f.ndim == 2
         if unbatched:
@@ -1059,9 +1065,9 @@ class DenseAPCController:
             torch.cuda.synchronize(self.device)
         a_can = torch.tanh(mu.float()) * mm
         a_pub = a_can * s_sign
-        self._prev_act = a_pub[0] if unbatched else a_pub
         res = a_pub[0] if unbatched else a_pub
-        return res.to(out_dev) if res.device != out_dev else res
+        self._prev_act = res.detach().clone()
+        return res.to(out_dev) if res.device != out_dev else res.clone()
 
 
 # ==============================================================================
