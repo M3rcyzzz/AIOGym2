@@ -3971,3 +3971,233 @@ def test_field_adapt_legacy_normalized_archive_scale_modes_v2_gating_and_reconst
         assert float(torch.autograd.grad(v_reb["loss"], h_reb.x)[0][0, 45, c, 0].item()) == 0.0
     finally:
         torch.set_num_threads(prev_threads)
+
+
+def test_field_adapt_large_time_index_shift_invariance_and_exact_gap_age_checks(tmp_path):
+    """Issue #242: translating acquisition `time_index` by large integer origins (`2**23`, `2**24`, `1.8e9`)
+    must preserve exact horizon-gap matching (both training and holdout), relative sample-age freshness
+    (including fractional ages and 1e-4 boundaries), trained LoRA weights, post-restart provenance keys
+    (shifted by exact `+origin`, never zero-based), and reject non-integer / non-increasing timestamps."""
+    import dataclasses
+    import hashlib
+    import aio.field_adapt as fa_mod
+
+    prev_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        dev = torch.device("cpu")
+        b = hflash.build(
+            64, seed=2030182, dims=(1, 1), family="async_lab_fouling", device="cpu"
+        ).select_units([11])
+
+        def _lora_sha8(net):
+            st = fa_mod.extract_field_lora_state(net)
+            h = hashlib.sha256()
+            for k in sorted(st.keys()):
+                h.update(st[k].detach().cpu().contiguous().numpy().tobytes())
+            return h.hexdigest()[:8]
+
+        def _record_saved(origin: int, *, n_steps: int = 107, tag: str = "cont") -> FieldEpisode:
+            rec = FieldTelemetryRecorder(units="normalized", source_id="source-7", unit_ids=["unit-11"])
+            st = hflash.reset(b)
+            for t in range(n_steps):
+                obs = hflash.observe(b, st, t, units="normalized")
+                u = torch.full((1, 1), 0.12 if t % 26 < 13 else -0.12, dtype=torch.float32)
+                rec.record(obs, u, step_index=origin + t)
+                st, _ = hflash.step(b, st, u.to(dtype=b.dtype), t, calm=True)
+            p = tmp_path / f"{tag}_{origin}.npz"
+            save_field_episode(p, rec.build_episode())
+            ep = load_field_episode(p)
+            assert ep.time_index is not None and ep.time_index.tolist() == list(range(origin, origin + n_steps))
+            return ep
+
+        # 1. Exact shift invariance on continuous 107-step stream across origins (0, 2^23, 2^24, 1.8e9)
+        origins = (0, 2**23, 2**24, 1_800_000_000)
+        eps_cont = {org: _record_saved(org) for org in origins}
+        ref_sha = None
+        ref_tk = None
+        ref_vk = None
+        lrn_18e9 = None
+        for org in origins:
+            torch.manual_seed(929)
+            m = AIOM2Net(
+                d=32, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2, window=64, lags=(1, 2, 4, 8, 12), max_lag=12
+            ).to(dev)
+            lrn = OnlineFieldLearner(m, rank=4, device=dev, amp=False)
+            torch.manual_seed(855)
+            rep = lrn.adapt_from_episodes([eps_cont[org]], ttt_steps=2, policy_steps=1)
+            sha = _lora_sha8(lrn._current.net)
+            assert rep.val_response_pairs == 60
+            assert rep.val_unique_samples == 26
+            assert rep.promoted is True and rep.reason == "passed_shadow_gate"
+            if ref_sha is None:
+                ref_sha = sha
+                ref_tk = set(lrn._current.trained_keys)
+                ref_vk = set(lrn._current.seen_val_sample_keys)
+            else:
+                assert sha == ref_sha, f"LoRA weights drifted at origin={org}: {sha} != {ref_sha}"
+                assert set(lrn._current.trained_keys) == {(s, u, t + org) for (s, u, t) in ref_tk}
+                assert set(lrn._current.seen_val_sample_keys) == {(s, u, c, t + org) for (s, u, c, t) in ref_vk}
+            if org == 1_800_000_000:
+                lrn_18e9 = lrn
+
+        class _Probe:
+            HORIZONS = (1, 4, 16)
+
+            def __init__(self, shape):
+                # Use non-zero constant prediction far from typical dy so every valid pair has nonzero grad
+                self.x = torch.full((*shape, 3), 1.37, requires_grad=True)
+
+            def __call__(self, *args):
+                return self.x
+
+        # 2. Unsegmented 1-step missing gap (5-step jump at `origin + 80 -> origin + 85` crossing h=4!)
+        #    Must be rejected identically in BOTH training (`require_fresh_response=False`) and holdout (`True`),
+        #    and end-to-end LoRA weights must remain bit-identical across origins.
+        drop_idx = 84
+        keep_idx = [i for i in range(107) if i != drop_idx]
+        gap_shas = {}
+        for org in (0, 2**24, 1_800_000_000):
+            base_ep = eps_cont[org]
+            # Construct episode with step `org + 84` omitted and flat seg_id=0 (no segment break to mask gap!)
+            t_kw = {}
+            for fname in fa_mod._FIELD_EPISODE_TENSOR_FIELDS:
+                val = getattr(base_ep, fname)
+                if val is None:
+                    t_kw[fname] = None
+                elif fname == "time_index":
+                    t_kw[fname] = val[keep_idx].clone()
+                elif fname == "seg_id":
+                    t_kw[fname] = torch.zeros_like(val[:, keep_idx])
+                else:
+                    t_kw[fname] = val[:, keep_idx].clone()
+            ep_gap = FieldEpisode(
+                **t_kw,
+                units=base_ep.units,
+                source_id=base_ep.source_id,
+                unit_ids=base_ep.unit_ids,
+                source_id_origin=base_ep.source_id_origin,
+                action_source=base_ep.action_source,
+                unit_ids_origin=base_ep.unit_ids_origin,
+                scale_mode=base_ep.scale_mode,
+                scale_verifiable=base_ep.scale_verifiable,
+            )
+            assert int(ep_gap.time_index[84].item() - ep_gap.time_index[80].item()) == 5
+            for req_fresh in (False, True):
+                pr = _Probe(ep_gap.cm.shape)
+                au = OnlineFieldLearner._compute_ttt_loss_audit(
+                    None, ep_gap, pr.x, None, None, 0, len(keep_idx),
+                    require_fresh_response=req_fresh, controlled_only=True, ttt_head=pr,
+                )
+                g_h4 = float(torch.autograd.grad(au["loss"], pr.x)[0][0, 80, 0, 1].item())
+                assert g_h4 == 0.0, f"Gap crossing h=4 at pos 80 leaked into grad (origin={org}, fresh={req_fresh})"
+                if org == 0:
+                    gap_shas[("cnt", req_fresh)] = au["horizon_valid_cnt"]
+                else:
+                    assert au["horizon_valid_cnt"] == gap_shas[("cnt", req_fresh)]
+            torch.manual_seed(929)
+            m_g = AIOM2Net(
+                d=32, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2, window=64, lags=(1, 2, 4, 8, 12), max_lag=12
+            ).to(dev)
+            lrn_g = OnlineFieldLearner(m_g, rank=4, device=dev, amp=False)
+            torch.manual_seed(855)
+            rep_g = lrn_g.adapt_from_episodes([ep_gap], ttt_steps=2, policy_steps=1)
+            gap_shas[org] = (_lora_sha8(lrn_g._current.net), rep_g.val_response_pairs, rep_g.val_unique_samples)
+        assert gap_shas[0] == gap_shas[2**24] == gap_shas[1_800_000_000]
+
+        # 3. Fractional ages (`0.25` at t0 = 2^23 + 80; `0.375` / `3.75` inside holdout) & 1e-4 near-boundary checks
+        t_slice_ep = eps_cont[0].slice_time(80, 100)
+        frac_ref = None
+        for org in (0, 2**23, 2**24, 1_800_000_000):
+            ep_f = dataclasses.replace(
+                t_slice_ep,
+                time_index=torch.arange(org + 80, org + 100, dtype=torch.int64),
+                known=torch.ones_like(t_slice_ep.known),
+                seg_id=torch.zeros_like(t_slice_ep.seg_id),
+            )
+            ages = torch.zeros_like(ep_f.cv_age_steps)
+            # At t0 (pos 0, d=0): age_t = 0.25 -> sample predates t0, MUST be excluded (even at 2^23 + 80!)
+            ages[0, 0, 0] = 0.25
+            # Near-boundary age_t at pos 2 (d=2): 2 + 5e-5 passes, at pos 3 (d=3): 3 + 2e-4 fails
+            ages[0, 2, 0] = 2.0 + 5e-5
+            ages[0, 3, 0] = 3.0 + 2e-4
+            # Near-boundary negative age at pos 5: -5e-5 passes, at pos 6: -2e-4 fails
+            ages[0, 5, 0] = -5e-5
+            ages[0, 6, 0] = -2e-4
+            # Fractional fresh targets & near-boundary age_tf for h=4 at pos 10->14 and 11->15
+            ages[0, 14, 0] = 4.0 - 2e-4  # passes h=4 (3.9998 < 3.9999)
+            ages[0, 15, 0] = 4.0 - 5e-5  # fails h=4 (3.99995 >= 3.9999)
+            ages[0, 16, 0] = 0.375       # fractional sample key -> (org + 96) - 0.375
+            ep_f = dataclasses.replace(ep_f, cv_age_steps=ages)
+            pr = _Probe(ep_f.cm.shape)
+            au = OnlineFieldLearner._compute_ttt_loss_audit(
+                None, ep_f, pr.x, None, None, 0, 20,
+                require_fresh_response=True, controlled_only=True, ttt_head=pr,
+            )
+            g = torch.autograd.grad(au["loss"], pr.x)[0][0, :, 0, :]
+            # pos 0 (age_t=0.25 > d=0): zero grad across all horizons!
+            assert float(g[0].abs().sum().item()) == 0.0, f"Stale t0 reading (age=0.25) leaked at origin={org}"
+            # pos 2 (d+5e-5) passes h=1 (pos 3 has bad age_t, wait check h=4 to pos 6? pos 6 has age=-2e-4, check h=16 to pos 18!)
+            assert float(g[2, 2].abs().item()) > 0.0   # 2->18 (h=16, age_t=2+5e-5, age_tf=0) passes
+            assert float(g[3].abs().sum().item()) == 0.0  # pos 3 (age_t=3+2e-4) rejected across all horizons
+            assert float(g[5, 1].abs().item()) > 0.0   # 5->9 (h=4, age_t=-5e-5, age_tf=0) passes
+            assert float(g[6].abs().sum().item()) == 0.0  # pos 6 (age_t=-2e-4) rejected
+            assert float(g[10, 1].abs().item()) > 0.0  # 10->14 (h=4, age_tf=4-2e-4) passes
+            assert float(g[11, 1].abs().item()) == 0.0  # 11->15 (h=4, age_tf=4-5e-5) rejected
+            # Check exact shifted fractional sample key `(0, 0, org + 95.625)` is recorded
+            assert (0, 0, round(org + 96 - 0.375, 4)) in au["sample_keys"]
+            if frac_ref is None:
+                frac_ref = (au["horizon_valid_cnt"], au["valid_pairs"], au["unique_samples"])
+            else:
+                assert (au["horizon_valid_cnt"], au["valid_pairs"], au["unique_samples"]) == frac_ref
+
+        # 4. Post-recording restart via resumable_bytes at origin=1.8e9: shifted keys persist & never collapse to 0-based
+        assert lrn_18e9 is not None
+        res_bytes = lrn_18e9.export_resumable_bytes()
+        torch.manual_seed(929)
+        m_res = AIOM2Net(
+            d=32, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2, window=64, lags=(1, 2, 4, 8, 12), max_lag=12
+        ).to(dev)
+        lrn_res = OnlineFieldLearner.from_resumable_bytes(m_res, res_bytes, rank=4, device=dev, amp=False)
+        # Replaying the exact same 1.8e9 trace is flagged as reused/ancestor-trained
+        rep_replay = lrn_res.adapt_from_episodes([eps_cont[1_800_000_000]], ttt_steps=1, policy_steps=1)
+        assert rep_replay.val_reused_samples == 26
+        # Non-overlapping episode at origin=0 on the same source_id does NOT collide with 1.8e9 keys
+        rep_zero = lrn_res.adapt_from_episodes([eps_cont[0]], ttt_steps=1, policy_steps=1)
+        assert rep_zero.val_reused_samples == 0 and rep_zero.val_ancestor_trained_samples == 0
+        # Fresh continuation at 1.8e9 + 107 verifies cleanly with zero reused / ancestor-trained samples
+        ep_next = _record_saved(1_800_000_000 + 107, tag="cont_next")
+        rep_next = lrn_res.adapt_from_episodes([ep_next], ttt_steps=1, policy_steps=1)
+        assert rep_next.val_reused_samples == 0 and rep_next.val_ancestor_trained_samples == 0
+        assert rep_next.val_response_pairs == 60 and rep_next.val_unique_samples == 26
+
+        # 5. Strict validation of non-integer / non-increasing time_index & overflow-safe extreme int64 span
+        for bad_ti in (
+            torch.arange(20, dtype=torch.float32),
+            torch.zeros(20, dtype=torch.bool),
+            torch.tensor([0, 1, 1, 3] + list(range(4, 20)), dtype=torch.int64),
+            torch.tensor([10, 9] + list(range(11, 29)), dtype=torch.int64),
+        ):
+            try:
+                dataclasses.replace(t_slice_ep, time_index=bad_ti)
+                raise AssertionError(f"Expected ValueError for bad time_index {bad_ti.dtype}")
+            except ValueError:
+                pass
+        # Extreme int64 span [-2^62, +2^62] must not overflow signed int64 subtraction
+        extreme_ti = torch.tensor([-(2**62) + i for i in range(10)] + [(2**62) + i for i in range(10)], dtype=torch.int64)
+        ep_ext = dataclasses.replace(
+            t_slice_ep,
+            time_index=extreme_ti,
+            known=torch.ones_like(t_slice_ep.known),
+            seg_id=torch.zeros_like(t_slice_ep.seg_id),
+            cv_age_steps=torch.zeros_like(t_slice_ep.cv_age_steps),
+        )
+        pr_ext = _Probe(ep_ext.cm.shape)
+        au_ext = OnlineFieldLearner._compute_ttt_loss_audit(
+            None, ep_ext, pr_ext.x, None, None, 0, 20,
+            require_fresh_response=True, controlled_only=True, ttt_head=pr_ext,
+        )
+        # h=1 valid inside [0..8] (9 pairs) and [10..18] (9 pairs) = 18; crossing 9->10 rejected cleanly without overflow!
+        assert au_ext["horizon_valid_cnt"][0] == 18
+    finally:
+        torch.set_num_threads(prev_threads)
