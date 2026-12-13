@@ -137,6 +137,9 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         else PublicRunner(units=args.units, unpaired=spec.unpaired)
     )
     res = runner.run(batches, ctl, steps=steps)
+    card_meta = dict(meta)
+    if res.solver_audit is not None:
+        card_meta["solver_audit"] = res.solver_audit
 
     scale = FrozenScale.from_refs_dict({**refs, "suite": spec.name})
     card = scale.scorecard(
@@ -149,7 +152,7 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         is_integrating=res.is_integrating,
         pre_event_losses=res.pre_event_losses,
         post_event_losses=res.post_event_losses,
-        meta=meta,
+        meta=card_meta,
     )
     out_str = dumps_strict(card, indent=2)
     if args.out:
