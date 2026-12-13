@@ -430,3 +430,90 @@ def test_resume_dev_migration_rescores_legacy_checkpoint_and_persists_new_versio
     )
     assert best_dev_2 == pytest.approx(round(best_dev, 2))
     assert rows_2 == []
+
+
+def test_rescore_checkpoint_paths_and_cli_m2_m3_ema_and_legacy_fallback(tmp_path):
+    """Issue #170: file rescore & CLI must work for M.2/M.3, EMA vs --no-ema, policy-only fallback, and match direct eval."""
+    import copy
+    from aio.dev_val import _cli_main, rescore_checkpoint_paths
+    from aio.m2_net import AIOM2Controller
+    from aio.m3_net import AIOM3Controller, AIOM3Net, save_aio_m3_ckpt
+
+    dev = torch.device("cpu")
+    mini_specs = (DEV_VAL_SPECS[0],)
+    torch.manual_seed(900202)
+
+    for key, net_cls, ctl_cls, save_fn in (
+        ("m2", AIOM2Net, AIOM2Controller, save_aio_m2_ckpt),
+        ("m3", AIOM3Net, AIOM3Controller, save_aio_m3_ckpt),
+    ):
+        pol = net_cls(
+            d=32, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2, window=64, lags=(1, 2, 4, 8, 16, 24, 32, 48), max_lag=48
+        ).to(dev)
+        with torch.no_grad():
+            pol.planner.mu_init[-1].weight.normal_(0.0, 0.25)
+        ema = copy.deepcopy(pol)
+        with torch.no_grad():
+            for w in ema.parameters():
+                w.add_(0.08 * torch.randn_like(w))
+        pol.eval()
+        ema.eval()
+
+        ckpt_path = tmp_path / f"{key}.pt"
+        save_fn(str(ckpt_path), pol, policy_ema=ema, meta={"iter": 42})
+
+        shared_cache = DevValCache(steps=16)
+        rep_ema = rescore_checkpoint_paths(
+            [ckpt_path], dev, steps=16, cache=shared_cache, specs=mini_specs, unit_scale=0.10, sim_device="cpu", use_ema=True, verbose=False
+        )
+        rep_pol = rescore_checkpoint_paths(
+            [ckpt_path], dev, steps=16, cache=shared_cache, specs=mini_specs, unit_scale=0.10, sim_device="cpu", use_ema=False, verbose=False
+        )
+        c_ema = rep_ema["candidates"][0]
+        c_pol = rep_pol["candidates"][0]
+        assert c_ema["weight_source"] == "policy_ema" and c_ema["fallback_from_missing_ema"] is False
+        assert c_pol["weight_source"] == "policy" and c_pol["fallback_from_missing_ema"] is False
+        assert len(c_ema["weight_sha256"]) == 64 and len(c_pol["weight_sha256"]) == 64
+        assert c_ema["weight_sha256"] != c_pol["weight_sha256"]
+
+        # Verify each branch reproduces direct controller evaluation on the shared cache
+        for expected_mod, cand_entry in ((ema, c_ema), (pol, c_pol)):
+            evaluate_dev_validation(
+                lambda m=expected_mod, c=ctl_cls: c(m, device=dev, amp=False),
+                dev,
+                steps=16,
+                cache=shared_cache,
+                specs=mini_specs,
+                unit_scale=0.10,
+                sim_device="cpu",
+                verbose=False,
+            )
+            tr_name = mini_specs[0]["name"]
+            assert cand_entry["audit"]["tracks"][tr_name]["candidate_losses"] == pytest.approx(
+                shared_cache.last_audit["tracks"][tr_name]["candidate_losses"], rel=1e-5, abs=1e-5
+            )
+
+    # Verify CLI entrypoint writes JSON report cleanly for both default (EMA) and --no-ema
+    out_ema = tmp_path / "cli_m3_ema.json"
+    out_pol = tmp_path / "cli_m3_pol.json"
+    assert _cli_main(["--ckpt", str(tmp_path / "m3.pt"), "--device", "cpu", "--sim-device", "cpu", "--steps", "12", "--unit-scale", "0.08", "--out", str(out_ema)]) == 0
+    assert _cli_main(["--ckpt", str(tmp_path / "m3.pt"), "--device", "cpu", "--sim-device", "cpu", "--steps", "12", "--unit-scale", "0.08", "--no-ema", "--out", str(out_pol)]) == 0
+    j_ema = json.loads(out_ema.read_text(encoding="utf-8"))
+    j_pol = json.loads(out_pol.read_text(encoding="utf-8"))
+    assert j_ema["candidates"][0]["weight_source"] == "policy_ema"
+    assert j_pol["candidates"][0]["weight_source"] == "policy"
+    assert j_ema["candidates"][0]["weight_sha256"] != j_pol["candidates"][0]["weight_sha256"]
+
+    # Legacy policy-only checkpoint (no policy_ema): explicit fallback vs --strict-ema rejection
+    legacy_only = tmp_path / "m2_policy_only.pt"
+    pol_only = AIOM2Net(d=32, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2, window=64, lags=(1, 2, 4, 8), max_lag=8)
+    save_aio_m2_ckpt(str(legacy_only), pol_only, policy_ema=None, meta={"iter": 10})
+    rep_fb = rescore_checkpoint_paths(
+        [legacy_only], dev, steps=12, specs=mini_specs, unit_scale=0.10, sim_device="cpu", use_ema=True, strict_ema=False, verbose=False
+    )
+    assert rep_fb["candidates"][0]["weight_source"] == "policy"
+    assert rep_fb["candidates"][0]["fallback_from_missing_ema"] is True
+    with pytest.raises(KeyError, match="policy_ema"):
+        rescore_checkpoint_paths(
+            [legacy_only], dev, steps=12, specs=mini_specs, unit_scale=0.10, sim_device="cpu", use_ema=True, strict_ema=True, verbose=False
+        )
