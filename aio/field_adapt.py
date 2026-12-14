@@ -1894,6 +1894,11 @@ class FieldAdaptReport:
     val_reused_samples_verified: bool = True
     val_ancestor_trained_samples: int = 0
     val_conflicting_records: list[dict[str, Any]] = field(default_factory=list)
+    action_evidence_verified: bool = True
+    action_excitation_max: float = 0.0
+    val_mean_delta_a: float = 0.0
+    val_max_delta_a: float = 0.0
+    policy_value_verified: bool = False
     adapter_version: int = 0
     commit_id: str = ""
     publish_id: str = ""
@@ -2117,6 +2122,11 @@ def _report_to_dict(rep: FieldAdaptReport) -> dict[str, Any]:
         "val_reused_samples_verified": bool(rep.val_reused_samples_verified),
         "val_ancestor_trained_samples": int(rep.val_ancestor_trained_samples),
         "val_conflicting_records": copy.deepcopy(list(rep.val_conflicting_records)),
+        "action_evidence_verified": bool(rep.action_evidence_verified),
+        "action_excitation_max": float(rep.action_excitation_max),
+        "val_mean_delta_a": float(rep.val_mean_delta_a),
+        "val_max_delta_a": float(rep.val_max_delta_a),
+        "policy_value_verified": bool(rep.policy_value_verified),
         "adapter_version": int(rep.adapter_version),
         "commit_id": str(rep.commit_id),
         "publish_id": str(rep.publish_id),
@@ -2153,6 +2163,11 @@ def _report_from_dict(d: Mapping[str, Any]) -> FieldAdaptReport:
         val_reused_samples_verified=bool(d.get("val_reused_samples_verified", True)),
         val_ancestor_trained_samples=int(d["val_ancestor_trained_samples"]),
         val_conflicting_records=copy.deepcopy(list(d.get("val_conflicting_records", ()))),
+        action_evidence_verified=bool(d.get("action_evidence_verified", True)),
+        action_excitation_max=float(d.get("action_excitation_max", 0.0)),
+        val_mean_delta_a=float(d.get("val_mean_delta_a", 0.0)),
+        val_max_delta_a=float(d.get("val_max_delta_a", 0.0)),
+        policy_value_verified=bool(d.get("policy_value_verified", False)),
         adapter_version=int(d["adapter_version"]),
         commit_id=str(d["commit_id"]),
         publish_id=str(d["publish_id"]),
@@ -2392,6 +2407,7 @@ class OnlineFieldLearner:
         require_provenance_for_multi_episode: bool,
         require_provenance_for_cross_call: bool = True,
         allow_executed_only: bool = False,
+        require_action_evidence: bool = True,
     ) -> str:
         """Canonical SHA-256 over episode order, provenance, all tensor metadata/bytes, and adaptation config (#197/#217)."""
         h = hashlib.sha256()
@@ -2428,6 +2444,7 @@ class OnlineFieldLearner:
         h.update(b"\x01" if bool(require_provenance_for_multi_episode) else b"\x00")
         h.update(b"\x01" if bool(require_provenance_for_cross_call) else b"\x00")
         h.update(b"\x01" if bool(allow_executed_only) else b"\x00")
+        h.update(b"\x01" if bool(require_action_evidence) else b"\x00")
         h.update(
             struct.pack(
                 "<dddddd",
@@ -3431,6 +3448,7 @@ class OnlineFieldLearner:
         require_provenance_for_multi_episode: bool = False,
         require_provenance_for_cross_call: bool = True,
         allow_executed_only: bool = False,
+        require_action_evidence: bool = True,
         commit_id: Optional[str] = None,
         idempotency_key: Optional[str] = None,
     ) -> FieldAdaptReport:
@@ -3487,6 +3505,7 @@ class OnlineFieldLearner:
                 require_provenance_for_multi_episode=require_provenance_for_multi_episode,
                 require_provenance_for_cross_call=require_provenance_for_cross_call,
                 allow_executed_only=allow_executed_only,
+                require_action_evidence=require_action_evidence,
             )
             if user_key is not None
             else None
@@ -3501,6 +3520,7 @@ class OnlineFieldLearner:
                 allow_partial_batch_coverage=allow_partial_batch_coverage,
                 require_provenance_for_multi_episode=require_provenance_for_multi_episode,
                 require_provenance_for_cross_call=require_provenance_for_cross_call,
+                require_action_evidence=require_action_evidence,
                 user_key=user_key,
                 req_digest=req_digest,
             )
@@ -3516,6 +3536,7 @@ class OnlineFieldLearner:
         allow_partial_batch_coverage: bool,
         require_provenance_for_multi_episode: bool,
         require_provenance_for_cross_call: bool,
+        require_action_evidence: bool,
         user_key: Optional[str],
         req_digest: Optional[str],
     ) -> FieldAdaptReport:
@@ -3815,10 +3836,47 @@ class OnlineFieldLearner:
         for p in cand_ttt.parameters():
             p.requires_grad_(True)
 
-        # Compute base foundation anchor outputs (lora_b=0) strictly on `cand_net` & `train_eps`!
+        # Audit realized MV action excitation independently from predictive holdout (#244):
+        # zero-variation / resting traces contain no interventional action evidence to support
+        # altering deployed control actions.
+        min_act_var = 1e-4
+        tr_total_act_units = 0
+        tr_excited_units = 0
+        action_exc_max = 0.0
+        for ep_tr in train_eps:
+            B_tr = int(ep_tr.cv_obs.shape[0])
+            nmv_tr = int(ep_tr.mm.shape[2])
+            for b_i in range(B_tr):
+                mm_u = ep_tr.mm[b_i] > 0.5  # (T, nmv)
+                if not bool(mm_u.any().item()):
+                    continue
+                tr_total_act_units += 1
+                u_exc = 0.0
+                du_slew_vals = ep_tr.mv_obs[b_i, :, :, 8][mm_u]
+                if du_slew_vals.numel() > 0:
+                    u_exc = max(u_exc, float(du_slew_vals.abs().max().item()))
+                for m_i in range(nmv_tr):
+                    col_m = mm_u[:, m_i]
+                    if not bool(col_m.any().item()):
+                        continue
+                    a_col = ep_tr.a_can[b_i, :, m_i][col_m]
+                    u_col = ep_tr.mv_obs[b_i, :, m_i, 0][col_m]
+                    if a_col.numel() > 1:
+                        u_exc = max(u_exc, float((a_col.max() - a_col.min()).item()))
+                    if u_col.numel() > 1:
+                        u_exc = max(u_exc, float((u_col.max() - u_col.min()).item()))
+                action_exc_max = max(action_exc_max, u_exc)
+                if u_exc > min_act_var:
+                    tr_excited_units += 1
+        action_evidence_verified = (tr_total_act_units > 0) and (
+            tr_excited_units == tr_total_act_units if not allow_partial_batch_coverage else tr_excited_units > 0
+        )
+
+        # Compute base foundation anchor outputs (lora_b=0) strictly on `cand_net` & `train_eps` + holdout tails!
         reset_field_lora(cand_net)
         cand_net.eval()
         base_anchors_tr: list[torch.Tensor] = []
+        base_anchors_val: dict[tuple[int, tuple[int, ...]], torch.Tensor] = {}
         with torch.no_grad():
             for ep_tr in train_eps:
                 with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=self.amp):
@@ -3831,6 +3889,20 @@ class OnlineFieldLearner:
                     )
                     mu_b = out_b[0]
                 base_anchors_tr.append((torch.tanh(mu_b.float()) * ep_tr.mm.to(dev)).detach())
+            for orig_ep_idx, orig_u_idxs, ep_full, L_tr, L_val in val_entries:
+                if L_val < min_val_len:
+                    continue
+                with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=self.amp):
+                    out_vb = cand_net.forward_seq(
+                        ep_full.cv_obs.to(dev),
+                        ep_full.mv_obs.to(dev),
+                        ep_full.pair.to(dev),
+                        ep_full.cm.to(dev),
+                        ep_full.mm.to(dev),
+                    )
+                    mu_vb = out_vb[0][:, L_tr:]
+                mm_vt = ep_full.mm[:, L_tr:].to(dev)
+                base_anchors_val[(orig_ep_idx, orig_u_idxs)] = (torch.tanh(mu_vb.float()) * mm_vt).detach()
 
         # Restore starting approved LoRA & TTT weights into the isolated candidate copy
         load_field_lora_state(cand_net, base_snap.lora_state)
@@ -3898,6 +3970,9 @@ class OnlineFieldLearner:
             any_unverifiable_scale = False
             per_unit_all: list[dict[str, Any]] = []
             call_sample_keys: set[tuple[str, str, int, int | float]] = set()
+            val_da_num = 0.0
+            val_da_den = 0.0
+            val_da_max = 0.0
             with torch.no_grad():
                 for orig_ep_idx, orig_u_idxs, ep_full, L_tr, L_val in val_entries:
                     # Active controlled channels across the FULL participating window (even when L_val == 0, #189!)
@@ -3935,8 +4010,19 @@ class OnlineFieldLearner:
                             ep_full.cm.to(dev),
                             ep_full.mm.to(dev),
                         )
+                        mu_v = out_v[0].float()[:, L_tr:]
                         h_cv_v, zp_v = out_v[2].float()[:, L_tr:], out_v[4].float()[:, L_tr:]
                     ep_val_tail = ep_full.slice_time(L_tr, L_tr + L_val)
+                    a_base_v = base_anchors_val.get((orig_ep_idx, orig_u_idxs))
+                    if a_base_v is not None:
+                        mm_vt = ep_val_tail.mm.to(dev)
+                        a_pol_v = torch.tanh(mu_v) * mm_vt
+                        diff_v = (a_pol_v - a_base_v).abs() * mm_vt
+                        mm_sum_v = float(mm_vt.sum().item())
+                        if mm_sum_v > 0.0:
+                            val_da_num += float(diff_v.sum().item())
+                            val_da_den += mm_sum_v
+                            val_da_max = max(val_da_max, float(diff_v.max().item()))
                     st = self._compute_ttt_loss_audit(
                         ep_val_tail,
                         h_cv_v,
@@ -4011,6 +4097,8 @@ class OnlineFieldLearner:
                 "ancestor_trained": total_anc_trained,
                 "per_unit": per_unit_all,
                 "sample_keys": call_sample_keys,
+                "val_mean_delta_a": (val_da_num / val_da_den) if val_da_den > 0.0 else 0.0,
+                "val_max_delta_a": val_da_max,
             }
 
         ttt_before, _, _, _ = _eval_train_snapshot()
@@ -4146,7 +4234,10 @@ class OnlineFieldLearner:
         finite_ok = all(math.isfinite(v) for v in (ttt_after, imag_after, mean_da))
         delta_ok = mean_da <= self.max_delta_a
         val_ok = holdout_verified and (val_after <= max(val_before * 1.15 + 0.05, 0.25))
-        if holdout_verified and finite_ok and delta_ok and val_ok:
+        action_ok = action_evidence_verified or (not require_action_evidence)
+        val_mean_da = float(vh_after.get("val_mean_delta_a", 0.0))
+        val_max_da = float(vh_after.get("val_max_delta_a", 0.0))
+        if holdout_verified and action_ok and finite_ok and delta_ok and val_ok:
             # Record ancestor training provenance keys, source origins, and untraceable-training flag (#193/#217/#222/#223/#224)
             trained_keys_now: set[tuple[str, str, int | float]] = set()
             trained_origins_map: dict[str, str] = dict(base_snap.trained_source_origins)
@@ -4185,6 +4276,8 @@ class OnlineFieldLearner:
                 warn_tags.append("cross_episode_independence_unverified")
             if not cross_call_prov_verified:
                 warn_tags.append("cross_call_provenance_unverified")
+            if not action_evidence_verified:
+                warn_tags.append("action_evidence_unverified")
             pass_reason = "passed_shadow_gate" if not warn_tags else ("passed_shadow_gate:" + ",".join(warn_tags))
             report = FieldAdaptReport(
                 promoted=True,
@@ -4214,6 +4307,11 @@ class OnlineFieldLearner:
                 val_reused_samples_verified=val_reused_verified,
                 val_ancestor_trained_samples=anc_trained_cnt,
                 val_conflicting_records=[],
+                action_evidence_verified=action_evidence_verified,
+                action_excitation_max=round(action_exc_max, 6),
+                val_mean_delta_a=round(val_mean_da, 6),
+                val_max_delta_a=round(val_max_da, 6),
+                policy_value_verified=False,
                 adapter_version=next_version,
                 commit_id=pub_id,
                 publish_id=pub_id,
@@ -4272,13 +4370,15 @@ class OnlineFieldLearner:
                     reasons.append(f"partial_unit_holdout_coverage({cov_units}/{act_units})")
                 else:
                     reasons.append("unverifiable_insufficient_holdout")
+            if holdout_verified and not action_ok:
+                reasons.append("zero_action_evidence")
             if not finite_ok:
                 reasons.append("non_finite")
             if not delta_ok:
                 reasons.append(f"delta_a={mean_da:.3f}>{self.max_delta_a:.3f}")
             if holdout_verified and not val_ok:
                 reasons.append(f"val_ttt={val_after:.3f}>{val_before:.3f}")
-            prefix = "unverifiable:" if (not holdout_verified and finite_ok and delta_ok) else "rolled_back:"
+            prefix = "unverifiable:" if ((not holdout_verified or not action_ok) and finite_ok and delta_ok) else "rolled_back:"
             rej_id = f"rej:v{base_snap.version}:{uuid.uuid4().hex[:12]}"
             report = FieldAdaptReport(
                 promoted=False,
@@ -4308,6 +4408,11 @@ class OnlineFieldLearner:
                 val_reused_samples_verified=val_reused_verified,
                 val_ancestor_trained_samples=anc_trained_cnt,
                 val_conflicting_records=copy.deepcopy(val_conflicts),
+                action_evidence_verified=action_evidence_verified,
+                action_excitation_max=round(action_exc_max, 6),
+                val_mean_delta_a=round(val_mean_da, 6),
+                val_max_delta_a=round(val_max_da, 6),
+                policy_value_verified=False,
                 adapter_version=base_snap.version,
                 commit_id=rej_id,
                 publish_id=rej_id,
