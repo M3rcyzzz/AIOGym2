@@ -934,6 +934,7 @@ def collect_base_and_tree_m2(
     mm_seq = torch.zeros(B, steps, nmv, dtype=torch.float16, device=buf_dev)
     dual_mv_seq = torch.zeros(B, steps, nmv, dtype=torch.bool, device=buf_dev)
     s_sign_seq = torch.ones(B, steps, nmv, dtype=torch.int8, device=buf_dev)
+    cap_unobs_seq = torch.zeros(B, steps, nmv, dtype=torch.bool, device=buf_dev)
     ep_pair_is_signed = bool(has_pair_sign)
     oracle_can_seq = torch.zeros(B, steps, nmv, dtype=torch.float32, device=buf_dev)
     oracle_plan_seq = torch.zeros(B, steps, nmv, 5, dtype=torch.float16, device=buf_dev)
@@ -1057,6 +1058,12 @@ def collect_base_and_tree_m2(
         if k % nb_orc == 0:
             eps_orc = torch.randn(B, nmv, device=device)
 
+        cap_unobs_k: Optional[torch.Tensor] = None
+        if cur_batch.cap is not None:
+            cap_on_cur = cur_batch.cap.active_at(k_env)
+            cap_vis_cur = oracle._observable_cap_mask(cur_batch, st, k_env)
+            cap_unobs_k = (cap_on_cur & (~cap_vis_cur)).to(device=buf_dev)
+
         a_o_can: Optional[torch.Tensor] = None
         if use_oracle:
             a_o_can, a_o_plan = oracle.query(cur_batch, st, k_env, s_sign, mm)
@@ -1134,6 +1141,8 @@ def collect_base_and_tree_m2(
         mm_seq[:, k] = mm.half().to(device=buf_dev)
         dual_mv_seq[:, k] = dual_mv_k.to(device=buf_dev)
         s_sign_seq[:, k] = torch.where(s_sign < 0, -1, 1).to(device=buf_dev, dtype=torch.int8)
+        if cap_unobs_k is not None:
+            cap_unobs_seq[:, k] = cap_unobs_k
         a_exec_seq[:, k] = a_can.half().to(device=buf_dev)
 
         sr_t = oracle.extract_step_response_targets(cur_batch, s_sign, mm, k_env)
@@ -1171,6 +1180,7 @@ def collect_base_and_tree_m2(
         mm_seq = mm_seq.cpu()
         dual_mv_seq = dual_mv_seq.cpu()
         s_sign_seq = s_sign_seq.cpu()
+        cap_unobs_seq = cap_unobs_seq.cpu()
         oracle_can_seq = oracle_can_seq.cpu()
         oracle_plan_seq = oracle_plan_seq.cpu()
         a_exec_seq = a_exec_seq.cpu()
@@ -1720,6 +1730,7 @@ def collect_base_and_tree_m2(
         "mm": mm_seq,
         "dual_mv": dual_mv_seq,
         "s_sign": s_sign_seq,
+        "cap_unobs": cap_unobs_seq,
         "pair_is_signed": ep_pair_is_signed,
         "oracle_can": oracle_can_seq,
         "oracle_plan": oracle_plan_seq,
@@ -1863,6 +1874,9 @@ def _world_masks_and_targets_m2(
         ho = ep["has_oracle"][b_sl].to(device=device, dtype=torch.float32)[:, None, None, None]
         og = ep["oracle_gate"][b_sl].to(device=device, dtype=torch.float32)[:, None, None, None]
         elig_pl = torch.where(told[:, None, None], torch.ones_like(mm), (t_rel >= 40).float()[None, :, None] * 0.5)[..., None]
+        if "cap_unobs" in ep:
+            cap_ok_pl = (~ep["cap_unobs"][b_sl, t0:t1].to(device=device, dtype=torch.bool)).float()[..., None]
+            elig_pl = elig_pl * cap_ok_pl
         w_pl = (ho * og * elig_pl * mm[..., None]).expand(mm.shape[0], mm.shape[1], mm.shape[2], 5)
         p_tgt = _safe_zero(ep["oracle_plan"][b_sl, t0:t1].to(device=device, dtype=torch.float32), w_pl > 0.0)
     else:
@@ -1942,6 +1956,9 @@ def _oracle_weights_and_target_m2(
     ov_b = ep["oracle_verified"][b_sl].to(device=device, dtype=torch.bool)
     tail_orc = torch.where(ov_b, tail_w, tail_w.clamp_max(1.0))
     w_o = ho * og * elig * shock_w * tail_orc[:, None, None] * mm_alive
+    if "cap_unobs" in ep:
+        cap_ok_o = (~ep["cap_unobs"][b_sl, t0:t1].to(device=device, dtype=torch.bool)).float()
+        w_o = w_o * cap_ok_o
     o_can = _safe_zero(ep["oracle_can"][b_sl, t0:t1].to(device=device, dtype=torch.float32), w_o > 0.0)
     return w_o, o_can
 
