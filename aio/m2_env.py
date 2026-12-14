@@ -10,6 +10,7 @@ Strict constitutional guarantees:
 """
 from __future__ import annotations
 
+import dataclasses
 import math
 from typing import Any, Mapping, Optional, Sequence
 
@@ -408,15 +409,41 @@ def fast_step_responses_linear(
     return step_responses(batch, seg=seg, k=k, horizon=horizon, state=state, apply_public_perm=apply_public_perm)
 
 
+@torch.no_grad()
+def _slice_sim_state_m2(st: SimState, idx: torch.Tensor) -> SimState:
+    """Slice `SimState` along batch axis 0 without mutating the original."""
+    idx_d = idx.to(device=st.u.device, dtype=torch.long)
+    return SimState(**{f.name: getattr(st, f.name)[idx_d].clone() for f in dataclasses.fields(st)})
+
+
+@torch.no_grad()
+def _scatter_step_response_model(
+    base: StepResponseModel,
+    sub: StepResponseModel,
+    idx: torch.Tensor,
+) -> StepResponseModel:
+    """Return a copy of `base` with batch rows `idx` replaced by `sub`."""
+    merged: dict[str, Any] = {}
+    for f in dataclasses.fields(base):
+        vb = getattr(base, f.name)
+        vs = getattr(sub, f.name)
+        idx_d = idx.to(device=vb.device, dtype=torch.long)
+        out = vb.clone()
+        out.index_copy_(0, idx_d, vs.to(device=vb.device, dtype=vb.dtype))
+        merged[f.name] = out
+    return StepResponseModel(**merged)
+
+
 class AdaptiveCausalOracleM2:
     """Strictly causal adaptive Oracle teacher for M.2 (zero future foresight, training-side ONLY).
 
     Upgrades over `FastCausalOracle`:
-      1. Immediate segment-change relinearization (`seg != _last_seg`) alongside periodic `relinearize_every`.
+      1. Per-unit segment-change & nonlinearity relinearization (zero cross-unit cadence leakage).
       2. Automatic pathology-aware damping (`move_suppression=2.8` on `long_delay_rhp` / `strong_nonlinear` /
          `multi_fault_stress` batches, eliminating teacher ringing on extreme RHP/dead-time units).
-      3. Extracts 5-horizon target plan `(1, 3, 8, 16, 32)`, exact 4-horizon canonical step-response profile
-         `[S_4, S_16, S_48, S_128]`, exact `is_rhp` inverse-response labels, and exact local Jacobian `* (~stick_mv)`.
+      3. Decoupled fixed-horizon (`aux_horizon=128`) step-response supervision `[S_4, S_16, S_48, S_128]`,
+         `keff_local`, and `is_rhp` invariant to batch-neighbor planning horizon expansion (#226).
+      4. Scale-consistent DMC query bound to linearization `sr.scale0` metadata (#246).
     """
 
     PLAN_OFFSETS: tuple[int, ...] = (1, 3, 8, 16, 32)
@@ -426,6 +453,7 @@ class AdaptiveCausalOracleM2:
         self,
         *,
         horizon: int = 80,
+        aux_horizon: int = 128,
         replan_every: int = 2,
         relinearize_every: int = 16,
         calm_sync_every: int = 16,
@@ -440,6 +468,7 @@ class AdaptiveCausalOracleM2:
         fast_linear_kernels: bool = True,
     ) -> None:
         self.horizon = int(horizon)
+        self.aux_horizon = max(max(self.PROF_LAGS), int(aux_horizon))
         self.replan_every = max(1, int(replan_every))
         self.relinearize_every = max(1, int(relinearize_every))
         self.calm_sync_every = max(0, int(calm_sync_every))
@@ -457,6 +486,10 @@ class AdaptiveCausalOracleM2:
         self._is_mech: bool = False
         self._is_nonlinear: bool = False
         self._eff_ms: float = self.move_suppression
+        self._eff_h: int = self.horizon
+        self._eff_relin_vec: Optional[torch.Tensor] = None
+        self._last_relin_k_vec: Optional[torch.Tensor] = None
+        self._last_plan_k_vec: Optional[torch.Tensor] = None
         self._sr: Optional[StepResponseModel] = None
         self._solver: Optional[DMCSolver] = None
         self._S_sh: Optional[torch.Tensor] = None
@@ -474,8 +507,16 @@ class AdaptiveCausalOracleM2:
         self._j_idx_cache: Optional[tuple[tuple[int, ...], torch.Tensor]] = None
 
     def reset(self, batch: ProcessBatch) -> None:
+        dev = batch.device
+        B = batch.n
         self._is_mech = len(batch.mech_groups) > 0
         self._is_nonlinear = self._is_mech
+        mech_u = (
+            (batch.c["mech"] > 0).to(device=dev, dtype=torch.bool)
+            if "mech" in batch.c
+            else torch.full((B,), self._is_mech, dtype=torch.bool, device=dev)
+        )
+        nl_u = mech_u.clone()
         if self._is_mech:
             self._eff_ms = self.mech_move_suppression
         else:
@@ -483,10 +524,14 @@ class AdaptiveCausalOracleM2:
             use_nl = False
             is_rhp_fam = False
             if fids is not None and fids.numel() > 0:
-                fid_list = [int(f) for f in fids[:8].tolist()]
-                is_rhp_fam = any(f == FAMILY_IDS.get("long_delay_rhp", -1) for f in fid_list)
-                self._is_nonlinear = any(f == FAMILY_IDS.get("strong_nonlinear", -1) for f in fid_list)
-                use_nl = self._is_nonlinear or any(f == FAMILY_IDS.get("multi_fault_stress", -1) for f in fid_list)
+                fids_d = fids.to(device=dev, dtype=torch.long)
+                nl_fid = FAMILY_IDS.get("strong_nonlinear", -1)
+                rhp_fid = FAMILY_IDS.get("long_delay_rhp", -1)
+                mf_fid = FAMILY_IDS.get("multi_fault_stress", -1)
+                nl_u = nl_u | (fids_d == nl_fid)
+                is_rhp_fam = bool((fids_d == rhp_fid).any().item())
+                self._is_nonlinear = bool(nl_u.any().item())
+                use_nl = self._is_nonlinear or bool((fids_d == mf_fid).any().item())
             # Crisp family-specific damping: 0.90 everyday industrial, 1.80 nonlinear/fault, 2.80/4.80 long-delay/RHP!
             if is_rhp_fam:
                 self._eff_ms = max(self.damped_move_suppression, 4.80) if batch.ncv >= 24 else self.damped_move_suppression
@@ -494,6 +539,15 @@ class AdaptiveCausalOracleM2:
                 self._eff_ms = self.nonlinear_move_suppression
             else:
                 self._eff_ms = self.move_suppression
+
+        self._eff_relin_vec = torch.where(
+            nl_u,
+            torch.full((B,), self.relinearize_every, dtype=torch.long, device=dev),
+            torch.full((B,), max(self.relinearize_every, 128), dtype=torch.long, device=dev),
+        )
+        self._last_relin_k_vec = torch.full((B,), -10**9, dtype=torch.long, device=dev)
+        self._last_plan_k_vec = torch.full((B,), -10**9, dtype=torch.long, device=dev)
+        self._eff_h = self.horizon
 
         self._ex = ExactLinearNow(
             horizon=self.horizon,
@@ -522,28 +576,49 @@ class AdaptiveCausalOracleM2:
         self._sr_base_cache = None
         self._j_idx_cache = None
 
-    def _update_free_response(self, batch: ProcessBatch, fz: Optional[ProcessBatch], state: SimState, k: int) -> torch.Tensor:
+    def _compute_calm_free(
+        self, fz_use: ProcessBatch, state: SimState, k: int, P: int
+    ) -> torch.Tensor:
+        assert self._ex is not None
+        if len(fz_use.mech_groups) > 0:
+            is_full = (self._last_relin_k_vec is None) or (fz_use.n == int(self._last_relin_k_vec.shape[0]))
+            if is_full:
+                if self._ex._mech_ss is None:
+                    P0_m = fz_use.params(torch.zeros(fz_use.n, dtype=torch.long, device=fz_use.device))
+                    self._ex._mech_ss = self._ex._build_mech_ss(fz_use, state, P0_m)
+                return self._ex._mech_free_response_ss(fz_use, state, k, P)
+            P0_m = fz_use.params(torch.zeros(fz_use.n, dtype=torch.long, device=fz_use.device))
+            old_ss = self._ex._mech_ss
+            self._ex._mech_ss = self._ex._build_mech_ss(fz_use, state, P0_m)
+            try:
+                return self._ex._mech_free_response_ss(fz_use, state, k, P)
+            finally:
+                self._ex._mech_ss = old_ss
+        if self.fast_linear_kernels:
+            return fast_calm_free_response_linear(fz_use, state, k, P, self._ex)
+        return self._ex._calm_free_response(fz_use, state, k, P)
+
+    def _update_free_response(
+        self,
+        batch: ProcessBatch,
+        fz: Optional[ProcessBatch],
+        state: SimState,
+        k: int,
+        force_calm_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         assert self._sr is not None and self._solver is not None and self._ex is not None
         P = self._solver.P
         dev, dt = state.yt.device, state.yt.dtype
         B, ncv = state.yt.shape
         integ = self._sr.integ.to(dev)
 
-        need_calm = (
+        need_calm_all = (
             self.calm_sync_every > 0
-            and (self._yf is None or (k % self.calm_sync_every == 0))
+            and (self._yf is None or self._yf.shape != (B, P + 1, ncv) or (k % self.calm_sync_every == 0))
         )
-        if need_calm:
+        if need_calm_all:
             fz_use = fz if fz is not None else batch.freeze_at(k)
-            if self._is_mech:
-                if self._ex._mech_ss is None:
-                    P0_m = fz_use.params(torch.zeros(fz_use.n, dtype=torch.long, device=fz_use.device))
-                    self._ex._mech_ss = self._ex._build_mech_ss(fz_use, state, P0_m)
-                yf_c = self._ex._mech_free_response_ss(fz_use, state, k, P)
-            elif self.fast_linear_kernels:
-                yf_c = fast_calm_free_response_linear(fz_use, state, k, P, self._ex)
-            else:
-                yf_c = self._ex._calm_free_response(fz_use, state, k, P)
+            yf_c = self._compute_calm_free(fz_use, state, k, P)
             self._yf = torch.cat((state.yt[:, None, :], yf_c), dim=1)
             self._prev_u = state.xv.clone()
             self._prev_d = state.d.clone() if state.d is not None else None
@@ -582,62 +657,134 @@ class AdaptiveCausalOracleM2:
         ig_corr = (self.integ_l1 * innov)[:, None, :] + (self.integ_l2 * innov)[:, None, :] * t_grid
         yf = yf + torch.where(integ[:, None, :], ig_corr, sr_corr)
 
+        # Selectively calm-sync only units that changed segment (zero cross-unit disturbance!)
+        if force_calm_mask is not None and bool(force_calm_mask.any()):
+            idx_c = force_calm_mask.to(dev).nonzero().flatten()
+            fz_use = fz if fz is not None else batch.freeze_at(k)
+            if idx_c.numel() == B:
+                yf_c = self._compute_calm_free(fz_use, state, k, P)
+                yf = torch.cat((state.yt[:, None, :], yf_c), dim=1)
+            else:
+                fz_sub = fz_use.select_units(idx_c)
+                st_sub = _slice_sim_state_m2(state, idx_c)
+                yf_sub = self._compute_calm_free(fz_sub, st_sub, k, P)
+                yf = yf.clone()
+                yf.index_copy_(0, idx_c, torch.cat((st_sub.yt[:, None, :], yf_sub), dim=1))
+
         self._yf = yf
         self._prev_u = state.xv.clone()
         self._prev_d = state.d.clone() if state.d is not None else None
         self._last_step_k = int(k)
         return yf[:, 1:]
 
+    def _rebuild_solver_from_sr(
+        self, batch: ProcessBatch, fz_use: Optional[ProcessBatch], state: SimState, k: int
+    ) -> None:
+        assert self._sr is not None
+        sr = self._sr
+        dev = batch.device
+        eff_h = min(self._eff_h, sr.S_pub.shape[1] - 1)
+        solver = DMCSolver(
+            sr.S_pub[:, : eff_h + 1],
+            horizon=eff_h,
+            move_suppression=self._eff_ms,
+            zone_backoff=self.zone_backoff,
+            use_steady_layer=True,
+            integ=sr.integ,
+            zone_weight_ratio=sr.zone_weight_ratio_pub,
+        )
+        P = solver.P
+        integ = sr.integ.to(dev)
+        dt_y = state.yt.dtype
+        self._solver = solver
+        self._S_sh = _shift_step_response(sr.S[:, : P + 1].to(dev, dt_y), P, integ)
+        if sr.Sd.shape[-1] + sr.Sq.shape[-1] > 0:
+            Sdq = torch.cat((sr.Sd[:, : P + 1], sr.Sq[:, : P + 1]), dim=-1).to(dev, dt_y)
+            self._Sdq_sh = _shift_step_response(Sdq, P, integ)
+        else:
+            self._Sdq_sh = None
+        if self._is_mech and self._ex is not None:
+            fz_m = fz_use if fz_use is not None else batch.freeze_at(k)
+            P0_m = fz_m.params(torch.zeros(fz_m.n, dtype=torch.long, device=fz_m.device))
+            self._ex._mech_ss = self._ex._build_mech_ss(fz_m, state, P0_m)
+
     def _ensure_linearized_internal(
         self, batch: ProcessBatch, fz: Optional[ProcessBatch], state: SimState, k: int, build_solver: bool
-    ) -> Optional[ProcessBatch]:
+    ) -> tuple[Optional[ProcessBatch], Optional[torch.Tensor]]:
+        dev = batch.device
+        B = batch.n
+        assert self._eff_relin_vec is not None and self._last_relin_k_vec is not None
         seg = batch.seg_at(k)
-        seg_changed = self._last_seg is None or not bool((seg == self._last_seg).all())
-        # Cooldown prevents B=32..128 independent unit segment ticks from spamming 50-100x relins/episode!
-        since_relin = k - self._last_relin_k
-        eff_relin = self.relinearize_every if self._is_nonlinear else max(self.relinearize_every, 128)
-        seg_trigger = seg_changed and (self._last_seg is None or since_relin >= 24)
-        need_relin = self._sr is None or (build_solver and self._solver is None) or seg_trigger or since_relin >= eff_relin
-        if not need_relin:
-            return fz
-        fz_use = fz if fz is not None else batch.freeze_at(k)
-        eff_h = effective_horizon(fz_use, self.horizon, seg=0, margin=40, max_horizon=160)
-        if self.fast_linear_kernels and not self._is_mech:
-            sr = fast_step_responses_linear(fz_use, seg=0, k=0, horizon=eff_h, state=state, apply_public_perm=False)
+        first_lin = self._sr is None or self._last_seg is None
+        if first_lin:
+            unit_seg_trig = torch.ones(B, dtype=torch.bool, device=dev)
+            unit_need = torch.ones(B, dtype=torch.bool, device=dev)
         else:
-            sr = step_responses(fz_use, seg=0, k=0, horizon=eff_h, state=state, apply_public_perm=False)
-        self._sr = sr
-        self._sr_base_cache = None
-        self._last_seg = seg.clone()
-        self._last_relin_k = int(k)
-        if build_solver:
-            dev = batch.device
-            solver = DMCSolver(
-                sr.S_pub,
-                horizon=eff_h,
-                move_suppression=self._eff_ms,
-                zone_backoff=self.zone_backoff,
-                use_steady_layer=True,
-                integ=sr.integ,
-                zone_weight_ratio=sr.zone_weight_ratio_pub,
-            )
-            P = solver.P
-            integ = sr.integ.to(dev)
-            dt_y = state.yt.dtype
-            self._solver = solver
-            self._S_sh = _shift_step_response(sr.S.to(dev, dt_y), P, integ)
-            if sr.Sd.shape[-1] + sr.Sq.shape[-1] > 0:
-                Sdq = torch.cat((sr.Sd, sr.Sq), dim=-1).to(dev, dt_y)
-                self._Sdq_sh = _shift_step_response(Sdq, P, integ)
+            assert self._last_seg is not None
+            unit_seg_changed = seg != self._last_seg
+            unit_since = int(k) - self._last_relin_k_vec
+            unit_seg_trig = unit_seg_changed & (unit_since >= 24)
+            unit_need = unit_seg_trig | (unit_since >= self._eff_relin_vec)
+
+        need_any_relin = bool(unit_need.any().item())
+        need_solver_init = build_solver and (self._solver is None)
+        if not need_any_relin and not need_solver_init:
+            return fz, None
+
+        fz_use = fz
+        if need_any_relin:
+            fz_use = fz if fz is not None else batch.freeze_at(k)
+            eff_h_now = effective_horizon(fz_use, self.horizon, seg=0, margin=40, max_horizon=160)
+            sr_h_want = max(eff_h_now, self.aux_horizon)
+            cur_sr_h = (self._sr.S_pub.shape[1] - 1) if self._sr is not None else -1
+            full_relin = first_lin or bool(unit_need.all().item()) or (sr_h_want > cur_sr_h)
+            if full_relin:
+                if self.fast_linear_kernels and not self._is_mech:
+                    sr = fast_step_responses_linear(
+                        fz_use, seg=0, k=0, horizon=sr_h_want, state=state, apply_public_perm=False
+                    )
+                else:
+                    sr = step_responses(
+                        fz_use, seg=0, k=0, horizon=sr_h_want, state=state, apply_public_perm=False
+                    )
+                self._sr = sr
+                self._eff_h = eff_h_now
+                self._last_seg = seg.clone()
+                self._last_relin_k_vec.fill_(int(k))
             else:
-                self._Sdq_sh = None
-            if self._is_mech and self._ex is not None:
-                P0_m = fz_use.params(torch.zeros(fz_use.n, dtype=torch.long, device=fz_use.device))
-                self._ex._mech_ss = self._ex._build_mech_ss(fz_use, state, P0_m)
-            if seg_changed:
+                assert self._sr is not None and self._last_seg is not None
+                idx_rel = unit_need.nonzero().flatten()
+                fz_sub = fz_use.select_units(idx_rel)
+                st_sub = _slice_sim_state_m2(state, idx_rel)
+                if self.fast_linear_kernels and not self._is_mech:
+                    sr_sub = fast_step_responses_linear(
+                        fz_sub, seg=0, k=0, horizon=cur_sr_h, state=st_sub, apply_public_perm=False
+                    )
+                else:
+                    sr_sub = step_responses(
+                        fz_sub, seg=0, k=0, horizon=cur_sr_h, state=st_sub, apply_public_perm=False
+                    )
+                self._sr = _scatter_step_response_model(self._sr, sr_sub, idx_rel)
+                self._eff_h = max(self._eff_h, eff_h_now)
+                self._last_seg.index_copy_(0, idx_rel, seg[idx_rel])
+                self._last_relin_k_vec.index_fill_(0, idx_rel, int(k))
+            self._sr_base_cache = None
+            self._last_relin_k = int(k)
+
+        if build_solver and (need_any_relin or need_solver_init):
+            self._rebuild_solver_from_sr(batch, fz_use, state, k)
+            if first_lin:
                 self._plan_u = None
                 self._yf = None
-        return fz_use
+            elif bool(unit_seg_trig.any().item()) and self._last_plan_k_vec is not None:
+                # Only invalidate replan schedule for units whose segment changed!
+                self._last_plan_k_vec = torch.where(
+                    unit_seg_trig,
+                    torch.full_like(self._last_plan_k_vec, -10**9),
+                    self._last_plan_k_vec,
+                )
+        seg_calm = None if first_lin else (unit_seg_trig if bool(unit_seg_trig.any().item()) else None)
+        return fz_use, seg_calm
 
     @torch.no_grad()
     def ensure_linearized(self, batch: ProcessBatch, state: SimState, k: int) -> None:
@@ -658,20 +805,21 @@ class AdaptiveCausalOracleM2:
         if self._ex is None:
             self.reset(batch)
         dev = batch.device
-        fz = self._ensure_linearized_internal(batch, None, state, k, build_solver=True)
-        assert self._solver is not None
+        fz, seg_calm = self._ensure_linearized_internal(batch, None, state, k, build_solver=True)
+        assert self._solver is not None and self._sr is not None and self._last_plan_k_vec is not None
 
-        y_free_raw = self._update_free_response(batch, fz, state, k)
-        need_solve = self._plan_u is None or (k - self._last_plan_k) >= self.replan_every
-        if need_solve:
+        y_free_raw = self._update_free_response(batch, fz, state, k, force_calm_mask=seg_calm)
+        unit_need_solve = (self._plan_u is None) | ((int(k) - self._last_plan_k_vec) >= self.replan_every)
+        if bool(unit_need_solve.any().item()):
             fz = fz if fz is not None else batch.freeze_at(k)
             c = fz.c
             t_task = fz.task(torch.zeros(fz.n, dtype=torch.long, device=dev))
-            scale = t_task["scale"].clamp_min(1e-12)
+            # Bind free-response & zone coordinates strictly to the cached model's linearization scale0 (#246)!
+            scale_ref = self._sr.scale0.to(device=dev, dtype=y_free_raw.dtype).clamp_min(1e-12)
             tgt = state.target
-            y_free_rel = (y_free_raw - tgt[:, None, :]) / scale[:, None, :]
-            z_lo_rel = (t_task["lo"] - tgt) / scale
-            z_hi_rel = (t_task["hi"] - tgt) / scale
+            y_free_rel = (y_free_raw - tgt[:, None, :]) / scale_ref[:, None, :]
+            z_lo_rel = (t_task["lo"] - tgt) / scale_ref
+            z_hi_rel = (t_task["hi"] - tgt) / scale_ref
             slew = c["slew"].clamp_min(1e-12)
             stick_mv, slew_mult = _active_actuator_faults(fz)
             u_lo_rel = (t_task["ulo"] - state.u) / slew
@@ -704,18 +852,30 @@ class AdaptiveCausalOracleM2:
                 mt = torch.tensor(mt_key, device=dev, dtype=torch.long)
                 j_idx = (torch.searchsorted(mt, torch.arange(self._h_plan, device=dev), right=True) - 1).clamp_min(0)
                 self._j_idx_cache = (mt_key, j_idx)
-            self._plan_u = u_knots[:, j_idx, :].transpose(0, 1).contiguous()
+            plan_new = u_knots[:, j_idx, :].transpose(0, 1).contiguous()  # (h_plan, B, nmv)
+            if self._plan_u is None or bool(unit_need_solve.all().item()):
+                self._plan_u = plan_new
+                self._last_plan_k_vec.fill_(int(k))
+            else:
+                idx_s = unit_need_solve.nonzero().flatten()
+                self._plan_u = self._plan_u.clone()
+                self._plan_u[:, idx_s, :] = plan_new[:, idx_s, :]
+                self._last_plan_k_vec.index_fill_(0, idx_s, int(k))
             self._last_plan_k = int(k)
         else:
             stick_mv, slew_mult = _active_actuator_faults_at(batch, k)
 
         assert self._plan_u is not None
-        off = min(max(0, k - self._last_plan_k), self._plan_u.shape[0] - 1)
+        B = batch.n
+        ar_b = torch.arange(B, device=dev, dtype=torch.long)
+        max_off = self._plan_u.shape[0] - 1
+        off_vec = (int(k) - self._last_plan_k_vec).clamp(0, max_off)
         c = batch.c
         slew_eff = (c["slew"] * slew_mult).clamp_min(1e-12)
         mvm_eff = c["mvm"] * (~stick_mv).to(batch.dtype)
 
-        a_plant_0 = ((self._plan_u[off] - state.u) / slew_eff).clamp(-1.0, 1.0) * mvm_eff
+        u_now = self._plan_u[off_vec, ar_b]
+        a_plant_0 = ((u_now - state.u) / slew_eff).clamp(-1.0, 1.0) * mvm_eff
         a_pub_0 = permute_action(a_plant_0, batch.mv_perm) if batch.mv_perm is not None else a_plant_0
         s_dev = s_sign_pub.to(device=dev, dtype=torch.float32)
         mm_dev = mv_mask_pub.to(device=dev, dtype=torch.float32)
@@ -723,8 +883,9 @@ class AdaptiveCausalOracleM2:
 
         plan_list = []
         for df in self.PLAN_OFFSETS:
-            idx_f = min(off + df, self._plan_u.shape[0] - 1)
-            a_df = ((self._plan_u[idx_f] - state.u) / (float(df) * slew_eff)).clamp(-1.0, 1.0) * mvm_eff
+            idx_f = (off_vec + df).clamp_max(max_off)
+            u_f = self._plan_u[idx_f, ar_b]
+            a_df = ((u_f - state.u) / (float(df) * slew_eff)).clamp(-1.0, 1.0) * mvm_eff
             a_df_pub = permute_action(a_df, batch.mv_perm) if batch.mv_perm is not None else a_df
             plan_list.append((a_df_pub.float() * s_dev * mm_dev).nan_to_num(0.0, 0.0, 0.0).clamp(-1.0, 1.0))
         a_plan_can = torch.stack(plan_list, dim=-1)  # (B, nmv, 5)
@@ -740,7 +901,9 @@ class AdaptiveCausalOracleM2:
     ) -> Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
         """Extract exact canonical `(keff_local (B,ncv,nmv), s_prof (B,ncv,nmv,4), is_rhp (B,ncv,nmv))`.
 
-        Caches static permuted `(g_pub_base, s_prof_base, is_rhp_base)` once per relinearization (~50x faster!)
+        Uses a fixed canonical supervision horizon `L_ref = min(self.aux_horizon, L_avail)` (default 128)
+        completely decoupled from batch-dependent planning horizon expansion (#226). Caches static
+        permuted `(g_pub_base, s_prof_base, is_rhp_base)` once per relinearization (~50x faster!)
         and applies live causal `~stick_mv`, `s_sign_pub`, and `mv_mask_pub` per step.
         """
         if self._sr is None:
@@ -750,15 +913,16 @@ class AdaptiveCausalOracleM2:
         sr_id = id(sr)
 
         if self._sr_base_cache is None or self._sr_base_cache[0] != sr_id:
-            L = sr.S_pub.shape[1] - 1
+            L_avail = sr.S_pub.shape[1] - 1
+            L_ref = min(self.aux_horizon, L_avail)
             zwr = sr.zone_weight_ratio_pub.float()
-            S_bf = (sr.S_pub.float() * zwr[:, None, :, None]).clamp(-150.0, 150.0)
-            g_local = (sr.gain_pub.float() * zwr[:, :, None]).clamp(-150.0, 150.0)
-            S_end = S_bf[:, -1]
-            early_hi = min(max(2, L), 64)
+            S_bf = (sr.S_pub[:, : L_ref + 1].float() * zwr[:, None, :, None]).clamp(-150.0, 150.0)
+            g_local = S_bf[:, L_ref].clamp(-150.0, 150.0)
+            S_end = S_bf[:, L_ref]
+            early_hi = min(max(2, L_ref), 64)
             s_early_min = (S_bf[:, 1:early_hi] * torch.sign(S_end)[:, None, :, :]).amin(dim=1)
             is_rhp = ((S_end.abs() > 0.15) & (s_early_min < -0.10 * S_end.abs())).float()
-            lag_idxs = [min(lag, L) for lag in self.PROF_LAGS]
+            lag_idxs = [min(lag, L_ref) for lag in self.PROF_LAGS]
             s_prof = torch.stack([S_bf[:, li] for li in lag_idxs], dim=-1)  # (B, ncv, nmv, 4)
 
             if batch.row_perm is not None:
