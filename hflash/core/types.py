@@ -568,25 +568,21 @@ class ProcessBatch:
 
     def select_units(self, indices: Union[Sequence[int], torch.Tensor]) -> "ProcessBatch":
         """Slice a subset of units with bit-exact preservation of stateless PRNG seeds and mechanistic groups."""
-        from hflash.core.rng import _mix, _s64
+        from hflash.core.rng import expand_unit_seeds
 
-        idx_list = [int(i) for i in (indices.tolist() if isinstance(indices, torch.Tensor) else indices)]
-        if not idx_list:
+        raw_list = [int(i) for i in (indices.tolist() if isinstance(indices, torch.Tensor) else indices)]
+        if not raw_list:
             raise ValueError("select_units requires at least one unit index")
+        idx_list: list[int] = []
+        for i in raw_list:
+            i_norm = i + self.n if i < 0 else i
+            if i_norm < 0 or i_norm >= self.n:
+                raise IndexError(f"select_units index {i} out of range for batch size {self.n}")
+            idx_list.append(i_norm)
         idx = torch.tensor(idx_list, dtype=torch.long, device=self.device)
         m = len(idx_list)
 
-        if isinstance(self.seed, torch.Tensor):
-            s_flat = self.seed.to(self.device, torch.int64).reshape(-1)
-            if s_flat.numel() == 1:
-                sub_seed: Union[int, torch.Tensor] = (s_flat.expand(m) + _mix(idx.to(torch.int64))).clone()
-            else:
-                sub_seed = s_flat[idx].clone()
-        else:
-            sub_seed = (
-                torch.full((m,), _s64(int(self.seed)), dtype=torch.int64, device=self.device)
-                + _mix(idx.to(torch.int64))
-            )
+        sub_seed: Union[int, torch.Tensor] = expand_unit_seeds(self.seed, self.n, self.device)[idx].clone()
 
         def _slice_dict(d: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
             return {k: (v[idx].clone() if v.ndim > 0 and v.shape[0] == self.n else v.clone()) for k, v in d.items()}

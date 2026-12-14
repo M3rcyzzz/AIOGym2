@@ -610,3 +610,103 @@ def test_dmc_rate_constraint_semantics_exact_slew_qp_and_sparse_timing():
         assert au_sm["rate_constraint_mode"] == "slew_exact" and au_sm["block_execution"] == mode
         assert au_sm["inter_knot_slew_violated"] == 0 and au_sm["post_clamped_knots"] == 0
         assert au_sm["plan_timing_inexecutable"] == 0 and au_sm["rate_constrained_exact"] is True
+
+
+def test_select_units_chained_single_unit_replication_rng_invariance(tmp_path):
+    """Chained `select_units` (including through a 1-unit intermediate batch) preserves exact RNG streams (#248)."""
+    import copy
+    import hflash
+    from hflash.bench.pack import freeze_pack, thaw_pack
+    from hflash.control.oracle import _repeat_sim_state
+    from hflash.core.rng import compute_row_key, expand_unit_seeds
+    from hflash.core.step import reset, step
+
+    prev_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        # 1. Exact #248 reproducer: direct [4, 4] vs chained [4] -> [0, 0] (noisy & calm)
+        (b,) = build_suite_batches("synth-12x5", n_units=8, n_windows=1, seed=501001, device="cpu")
+        u = b.select_units([4])
+        z_direct = b.select_units([4, 4])
+        z_chained = u.select_units([0, 0])
+        assert torch.equal(z_direct._rng_row_key, z_chained._rng_row_key)
+        assert torch.equal(z_direct._rng_row_key, u._rng_row_key.expand(2))
+
+        s0 = _repeat_sim_state(reset(u), 2)
+        act0 = -0.65 * torch.eye(5)[2:4]
+        for calm in (False, True):
+            traces = []
+            for z in (z_direct, z_chained):
+                st = s0.clone()
+                losses = []
+                obs_vals = []
+                for k in range(64):
+                    obs_vals.append(hflash.observe(z, st, k)["cv_value"].clone())
+                    st, out = step(z, st, act0 if k == 0 else torch.zeros_like(act0), k, calm=calm)
+                    assert not bool((out.fail | out.trip).any())
+                    losses.append(out.loss.double().clone())
+                traces.append((torch.stack(losses), torch.stack(obs_vals)))
+            assert torch.equal(traces[0][0], traces[1][0])
+            assert torch.equal(traces[0][1], traces[1][1])
+            if not calm:
+                mean_j = traces[0][0].mean(dim=0)
+                assert float(mean_j[0]) < float(mean_j[1])
+
+        # 2. Seed forms: int (n=8 and n=1), 1-elem tensor (n=1 and n=8), vector tensor (n=8), negative index
+        b_int1 = build_suite_batches("synth-12x5", n_units=1, n_windows=1, seed=501002, device="cpu")[0]
+        assert torch.equal(b_int1.select_units([0, 0])._rng_row_key, b_int1._rng_row_key.expand(2))
+        assert torch.equal(
+            b_int1.select_units([0]).select_units([0, 0])._rng_row_key,
+            b_int1.select_units([0, 0])._rng_row_key,
+        )
+
+        # Single-unit 1-elem tensor seed must preserve row key verbatim on self-slice and replication
+        b_t1 = copy.copy(b_int1)
+        b_t1.seed = torch.tensor([123456789], dtype=torch.int64)
+        b_t1._rng_row_key = compute_row_key(b_t1.seed, b_t1.n, b_t1.device)
+        assert torch.equal(b_t1.select_units([0])._rng_row_key, b_t1._rng_row_key)
+        assert torch.equal(b_t1.select_units([0, 0])._rng_row_key, b_t1._rng_row_key.expand(2))
+        assert torch.equal(
+            b_t1.select_units([0]).select_units([0, 0])._rng_row_key,
+            b_t1.select_units([0, 0])._rng_row_key,
+        )
+
+        # Multi-unit 1-elem tensor seed & multi-unit vector tensor seed: b[I][J] == b[I[J]]
+        b_t8_one = copy.copy(b)
+        b_t8_one.seed = torch.tensor([987654321], dtype=torch.int64)
+        b_t8_one._rng_row_key = compute_row_key(b_t8_one.seed, b_t8_one.n, b_t8_one.device)
+        b_t8_vec = copy.copy(b)
+        b_t8_vec.seed = torch.tensor([11, 22, 33, 44, 55, 66, 77, 88], dtype=torch.int64)
+        b_t8_vec._rng_row_key = compute_row_key(b_t8_vec.seed, b_t8_vec.n, b_t8_vec.device)
+
+        for src in (b, b_t8_one, b_t8_vec):
+            for I, J in (([4], [0, 0]), ([4], [0]), ([5, 2], [1, 0, 1]), ([-1], [0, 0])):
+                ij = [I[j] for j in J]
+                lhs = src.select_units(I).select_units(J)
+                rhs = src.select_units(ij)
+                assert torch.equal(lhs._rng_row_key, rhs._rng_row_key)
+                assert torch.equal(
+                    expand_unit_seeds(lhs.seed, lhs.n, lhs.device),
+                    expand_unit_seeds(rhs.seed, rhs.n, rhs.device),
+                )
+
+        # 3. Frozen pack round-trip preserves exact chained select_units RNG streams (linear & mechanistic)
+        p_lin = tmp_path / "lin_single.npz"
+        freeze_pack([u], p_lin, suite_name="unit-248")
+        (u_thawed,), _ = thaw_pack(p_lin, device="cpu")
+        z_thaw_rep = u_thawed.select_units([0, 0])
+        assert torch.equal(z_thaw_rep._rng_row_key, z_direct._rng_row_key)
+        st_a, st_b = s0.clone(), s0.clone()
+        for k in range(16):
+            st_a, oa = step(z_direct, st_a, act0 if k == 0 else torch.zeros_like(act0), k, calm=False)
+            st_b, ob = step(z_thaw_rep, st_b, act0 if k == 0 else torch.zeros_like(act0), k, calm=False)
+            assert torch.equal(oa.loss, ob.loss)
+
+        (bm,) = build_suite_batches("mech-heldout", n_units=4, n_windows=1, seed=501003, device="cpu")
+        um = bm.select_units([2])
+        p_mech = tmp_path / "mech_single.npz"
+        freeze_pack([um], p_mech, suite_name="mech-248")
+        (um_thawed,), _ = thaw_pack(p_mech, device="cpu")
+        assert torch.equal(um_thawed.select_units([0, 0])._rng_row_key, bm.select_units([2, 2])._rng_row_key)
+    finally:
+        torch.set_num_threads(prev_threads)
