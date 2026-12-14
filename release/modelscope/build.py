@@ -62,10 +62,16 @@ def main():
     )
     note = (f'> 本仓库与 Hugging Face [M3rcyzzz/AIO1](https://huggingface.co/M3rcyzzz/AIO1) 同步，模型权重、配置和推理代码相同。'
             f'下文示例使用 ModelScope 下载。\n\n')
-    zh = zh.replace('\n\nAIO1 是', '\n\n'+note+'AIO1 是', 1)
-    en = en.replace('\n\n**AIO1** is', f'\n\n> Mirror of Hugging Face [M3rcyzzz/AIO1](https://huggingface.co/M3rcyzzz/AIO1) on ModelScope ({a.ms_repo}). The model weights, configuration and inference code match.\n\n**AIO1** is', 1)
-    if 'Mirror of Hugging Face' not in en:
-        en = en.replace('\n\nAIO1 is', f'\n\n> Mirror of Hugging Face [M3rcyzzz/AIO1](https://huggingface.co/M3rcyzzz/AIO1) on ModelScope ({a.ms_repo}). The model weights, configuration and inference code match.\n\nAIO1 is', 1)
+    en_note = (f'> Mirror of Hugging Face [M3rcyzzz/AIO1](https://huggingface.co/M3rcyzzz/AIO1) on ModelScope ({a.ms_repo}). '
+               f'The model weights, configuration and inference code match.\n\n')
+    for lead in ('\n\nAIO M.', '\n\nAIO1 是'):
+        if lead in zh:
+            zh = zh.replace(lead, '\n\n' + note + lead[2:], 1)
+            break
+    for lead in ('\n\n**AIO1** is', '\n\nAIO M.', '\n\nAIO1 is'):
+        if lead in en:
+            en = en.replace(lead, '\n\n' + en_note + lead[2:], 1)
+            break
     (a.out/'README.md').write_text(FRONT+zh, encoding='utf-8')
     (a.out/'README_en.md').write_text(en, encoding='utf-8')
     (a.out/'README_zh.md').unlink()
