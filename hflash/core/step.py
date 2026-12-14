@@ -83,6 +83,7 @@ def reset(batch: ProcessBatch, *, calm: bool = False) -> SimState:
         phi=phi0,
         dead_steps=dead0,
         phi_hist=phi0[:, None].expand(n, dmax + 1).contiguous(),
+        mv_sat=torch.zeros(n, nmv, dtype=f, device=dev),
     )
 
 
@@ -154,6 +155,8 @@ def _apply_phys_map_to_obs(obs: Obs, batch: ProcessBatch) -> Obs:
     out["mv_lo"] = (mv_off + obs["mv_lo"] * mv_sc) * mm
     out["mv_hi"] = (mv_off + obs["mv_hi"] * mv_sc) * mm
     out["mv_slew"] = (obs["mv_slew"] * mv_sc) * mm
+    if "mv_achieved" in obs and obs["mv_achieved"] is not None:
+        out["mv_achieved"] = (mv_off + obs["mv_achieved"] * mv_sc) * mm
     return out  # type: ignore[return-value]
 
 
@@ -179,6 +182,23 @@ def observe(
     rowm = c["rowm"] * (1.0 - c["dvr"]) if batch.blind else c["rowm"]
     known = ((state.bad <= 0) & (~state.dropped)).to(state.y.dtype)
     age = torch.where(c["an_T"] > 0, state.age, torch.zeros_like(state.age))
+    u_lo_pub = t["ulo"]
+    u_hi_pub = t["uhi"]
+    mv_ach_pub: Optional[torch.Tensor] = None
+    mv_sat_pub: Optional[torch.Tensor] = None
+    cap = batch.cap
+    if cap is not None:
+        cap_on = cap.active_at(k)
+        nar = cap_on & cap.narrow_lim[:, None]
+        if bool(nar.any()):
+            u_lo_pub = torch.where(nar, torch.maximum(u_lo_pub, cap.cap_lo.to(u_lo_pub.dtype)), u_lo_pub)
+            u_hi_pub = torch.where(nar, torch.minimum(u_hi_pub, cap.cap_hi.to(u_hi_pub.dtype)), u_hi_pub)
+            u_lo_pub = torch.minimum(u_lo_pub, u_hi_pub)
+        if bool(cap.expose_obs.any()):
+            exp_m = cap.expose_obs[:, None]
+            mv_ach_pub = torch.where(exp_m, state.xv, state.u)
+            raw_sat = state.mv_sat if state.mv_sat is not None else torch.zeros_like(state.u)
+            mv_sat_pub = torch.where(exp_m, raw_sat, torch.zeros_like(state.u))
     obs = build_obs(
         y=state.y,
         prev_y=state.prev_y,
@@ -197,8 +217,8 @@ def observe(
         cv_priority=t["cvw"],
         u=state.u,
         prev_u=state.prev_u,
-        u_lo=t["ulo"],
-        u_hi=t["uhi"],
+        u_lo=u_lo_pub,
+        u_hi=u_hi_pub,
         slew=c["slew"],
         mv_mask=c["mvm"],
         pairing=c["link"],
@@ -208,6 +228,8 @@ def observe(
         unpaired=unpaired,
         row_perm=batch.row_perm,
         mv_perm=batch.mv_perm,
+        mv_achieved=mv_ach_pub,
+        mv_sat=mv_sat_pub,
     )
     if units == "physical" and apply_phys_map:
         return _apply_phys_map_to_obs(obs, batch)

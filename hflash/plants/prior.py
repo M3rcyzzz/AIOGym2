@@ -12,8 +12,9 @@ Procedural scene families:
   8. step_load_shock     — unmeasured step disturbances
   9. ill_conditioned_rga — highly coupled actuator pairs
  10. split_range_cascade — split-range valves and inner-loop lags
- 11. async_lab_fouling   — asynchronous analyzers with drift and dropout
- 12. safety_trip_unstable — weakly unstable dynamics and tight zones
+ 11. async_lab_fouling           — asynchronous analyzers with drift and dropout
+ 12. safety_trip_unstable        — open-loop unstable exothermic modes (tracked & zone) + hard trip interlocks
+ 13. constraint_conflict_cascade — hard-constraint vs tracking conflict under inner-loop saturation & supply recovery
 
 Every generated operating point is verified by construction via rejection resampling (`check_operating_point`
 and `check_ramp_path`), never post-hoc pruned, with zero `aio` imports and zero host sync during rollout.
@@ -53,6 +54,7 @@ from hflash.core.types import (
     FAULT_STICK,
     HORIZON,
     NSEG,
+    CapSpec,
     FaultSpec,
     ProcessBatch,
     flatten_fields,
@@ -83,6 +85,7 @@ FAMILIES: tuple[str, ...] = (
     "split_range_cascade",
     "async_lab_fouling",
     "safety_trip_unstable",
+    "constraint_conflict_cascade",
 )
 FAMILY_IDS: dict[str, int] = {name: i for i, name in enumerate(FAMILIES)}
 
@@ -1676,20 +1679,6 @@ def draw_plant(
         c_seat = U(m, NMV, lo=0.45, hi=1.40) * mvm
         slew = (slew * LU(m, NMV, lo=0.40, hi=2.20)).clamp(0.004, 0.35) * mvm
 
-    # ---- Family 12: safety_trip_unstable (mildly unstable exothermic/positive-feedback modes + tight safety zones)
-    if family == "safety_trip_unstable":
-        cand_u = (trk > 0) & (rstf == 0)
-        need_u = (integ * cand_u.to(F)).sum(-1) == 0
-        if bool(need_u.any()):
-            pick_u = r.one_of(cand_u)
-            integ = torch.where(need_u[:, None] & pick_u, torch.ones_like(integ), integ)
-            tint = torch.where(need_u[:, None] & pick_u, LU(m, NCV, lo=25.0, hi=70.0), tint)
-            wa = torch.where(need_u[:, None] & pick_u, torch.zeros_like(wa), wa)
-            curve_kind = torch.where(need_u[:, None] & pick_u, torch.zeros_like(curve_kind), curve_kind)
-        # Positive feedback pole lam > 0 on integrating tracked rows (open-loop slowly diverging, easily stabilized!)
-        unstab_row = (integ > 0) & cand_u
-        lam = torch.where(unstab_row, U(m, NCV, lo=0.004, hi=0.015), lam)
-
     # ---- Family 5: turndown shaping
     if family == "turndown":
         warp = torch.ones(m, dtype=F, device=dev)
@@ -1775,6 +1764,73 @@ def draw_plant(
         wa = torch.where(iz_mask, torch.zeros_like(wa), wa)
         curve_kind = torch.where(iz_mask, torch.zeros_like(curve_kind), curve_kind)
 
+    # ---- Family 12: safety_trip_unstable (genuine open-loop unstable modes on tracked OR zone CVs + trip interlocks)
+    if family == "safety_trip_unstable":
+        cand_u = (ar[None] < nm[:, None]) & (rstf == 0)
+        pick_u = r.one_of(cand_u)
+        if bool(pick_u.any()):
+            make_zone = r.bern(0.50, m)[:, None] & pick_u & (nm[:, None] >= 2)
+            integ = torch.where(pick_u, torch.ones_like(integ), integ)
+            trk = torch.where(make_zone, torch.zeros_like(trk), torch.where(pick_u, torch.ones_like(trk), trk))
+            zon = torch.where(make_zone, torch.ones_like(zon), torch.where(pick_u, torch.zeros_like(zon), zon))
+            bandf = torch.where(make_zone, sband, bandf)
+            wa = torch.where(pick_u, torch.zeros_like(wa), wa)
+            curve_kind = torch.where(pick_u, torch.zeros_like(curve_kind), curve_kind)
+            nlag = torch.where(pick_u, torch.zeros_like(nlag), nlag)
+            tint_u = LU(m, NCV, lo=8.0, hi=26.0)
+            tint = torch.where(pick_u, tint_u, tint)
+            # Guarantee primary diagonal controllability (low dead-time, crisp authority, sufficient slew)
+            ar_m = torch.arange(NMV, device=dev)
+            u_mv = pick_u[:, :NMV]
+            slew = torch.where(u_mv, slew.clamp_min(0.05), slew) * mvm
+            k_diag = K[:, ar_m, ar_m]
+            k_sgn = torch.where(k_diag >= 0, torch.ones_like(k_diag), -torch.ones_like(k_diag))
+            k_boost = k_sgn * k_diag.abs().clamp_min(0.95)
+            K[:, ar_m, ar_m] = torch.where(u_mv, k_boost, k_diag)
+            dead[:, ar_m, ar_m] = torch.where(u_mv, dead[:, ar_m, ar_m].clamp_max(2.0), dead[:, ar_m, ar_m])
+            # True open-loop discrete exponential growth rate r_u = lam / tint in [0.022, 0.060] (doubling 12..32 steps),
+            # capped by provable actuator stabilizing headroom so every episode is solvable.
+            r_u = LU(m, NCV, lo=0.022, hi=0.060)
+            k_auth = torch.zeros(m, NCV, dtype=F, device=dev)
+            k_auth[:, :NMV] = K[:, ar_m, ar_m].abs() * (0.25 + 1.5 * slew)
+            r_cap = (0.35 * k_auth / (tint * 0.40).clamp_min(1e-3)).clamp(0.018, 0.060)
+            r_eff = torch.minimum(r_u, r_cap)
+            lam = torch.where(pick_u, r_eff * tint, lam)
+
+    # ---- Family 13: constraint_conflict_cascade (coupled integrating inventory zone + tracked throughput + inner-loop cap)
+    if family == "constraint_conflict_cascade" and NMV >= 2:
+        has2 = (nm >= 2) & (mvm[:, 0] > 0) & (mvm[:, 1] > 0)
+        if bool(has2.any()):
+            h2 = has2[:, None]
+            # Row 0: integrating inventory zone CV; Row 1: tracked throughput CV
+            row0 = (ar[None] == 0) & h2
+            row1 = (ar[None] == 1) & h2
+            integ = torch.where(row0, torch.ones_like(integ), torch.where(row1, torch.zeros_like(integ), integ))
+            trk = torch.where(row0, torch.zeros_like(trk), torch.where(row1, torch.ones_like(trk), trk))
+            zon = torch.where(row0, torch.ones_like(zon), torch.where(row1, torch.zeros_like(zon), zon))
+            lam = torch.where(row0 | row1, torch.zeros_like(lam), lam)
+            wa = torch.where(row0 | row1, torch.zeros_like(wa), wa)
+            curve_kind = torch.where(row0 | row1, torch.zeros_like(curve_kind), curve_kind)
+            nlag = torch.where(row0, torch.zeros_like(nlag), nlag)
+            tint = torch.where(row0, LU(m, NCV, lo=10.0, hi=22.0), tint)
+            bandf = torch.where(row0, sband, bandf)
+            iz_mask = iz_mask | row0
+            # Conserving mass-balance coupling: MV0 (supply +) vs MV1 (demand - on level, + on throughput)
+            k_in = U(m, lo=0.90, hi=1.55)
+            k_out = U(m, lo=0.90, hi=1.55)
+            k_trk = U(m, lo=0.90, hi=1.55)
+            k_x = U(m, lo=-0.12, hi=0.12)
+            K[:, 0, 0] = torch.where(has2, k_in, K[:, 0, 0])
+            K[:, 0, 1] = torch.where(has2, -k_out, K[:, 0, 1])
+            K[:, 1, 1] = torch.where(has2, k_trk, K[:, 1, 1])
+            K[:, 1, 0] = torch.where(has2, k_x, K[:, 1, 0])
+            dead[:, 0, :2] = torch.where(h2, dead[:, 0, :2].clamp_max(2.0), dead[:, 0, :2])
+            dead[:, 1, :2] = torch.where(h2, dead[:, 1, :2].clamp_max(2.0), dead[:, 1, :2])
+            # Realistic inner-loop cascade lag & valve nonlinearity
+            aa = torch.where(h2 & (mvm > 0), torch.exp(-1.0 / LU(m, NMV, lo=0.5, hi=2.5)), aa) * mvm
+            gam = torch.where(h2 & (mvm > 0), U(m, NMV, lo=0.75, hi=2.30), gam)
+            slew = torch.where(h2 & (mvm > 0), slew.clamp_min(0.045), slew) * mvm
+
     # ---- MV limits (ulo, uhi) & commissioning operating point (un0, v0)
     ulo = torch.full((m, NMV), ULO, dtype=F, device=dev)
     uhi = torch.full((m, NMV), UHI, dtype=F, device=dev)
@@ -1792,6 +1848,8 @@ def draw_plant(
         u_margin_vec = torch.full((m,), U_MARGIN_TURNDOWN, dtype=F, device=dev)
         start_td = r.bern(0.50, m)[:, None]
         un0 = torch.where(start_td, U(m, NMV, lo=0.06, hi=0.24), U(m, NMV, lo=0.50, hi=0.78))
+    elif family == "constraint_conflict_cascade":
+        un0 = U(m, NMV, lo=0.40, hi=0.65)
     else:
         un0 = U(m, NMV, lo=0.30, hi=0.70)
 
@@ -1826,8 +1884,8 @@ def draw_plant(
         v_ph0 = (wb + r.sign(m, NCV) * U(m, NCV, lo=0.05, hi=0.22)).clamp(0.08, 0.92)
         v0 = torch.where(is_ph, v_ph0, v0)
 
-    # For integrable zone rows, store commissioning level height in `vc`
-    vc = torch.where(iz_mask, v0, vc)
+    # For integrable zone & open-loop unstable rows, anchor commissioning equilibrium in `vc`
+    vc = torch.where(iz_mask | (lam > 0), v0, vc)
     bias = torch.where(integ > 0, -base - lam * (v0 - vc), v0 - base) * prc
 
     tmp_curve = dict(wa=wa, wb=wb, wc=wc, curve_kind=curve_kind, curve_br=curve_br)
@@ -3652,9 +3710,13 @@ def _build_single_family(
     r_init = r.fork()
     un, v = infos[s0]["un"], infos[s0]["v"]
     if after_tail is None:
-        off = r_init.bern(0.0 if quiet else 0.50, n)[:, None]
+        off = r_init.bern(0.0 if quiet else (0.90 if family == "safety_trip_unstable" else 0.50), n)[:, None]
         u0 = torch.where(off, torch.minimum(torch.maximum(un + r_init.u(n, NMV, lo=-0.15, hi=0.15), p0["ulo"]), p0["uhi"]), un) * p0["mvm"]
         v0 = torch.where(off & (p0["integ"] > 0), v + p0["bandf"] * r_init.u(n, NCV, lo=-5.0, hi=5.0), v)
+        if family == "safety_trip_unstable" and not quiet:
+            is_u_row = p0["lam"] > 0
+            u_kick = r_init.sign(n, NCV) * r_init.u(n, NCV, lo=1.5, hi=3.5) * p0["bandf"]
+            v0 = torch.where(is_u_row, v + u_kick, v0)
         if family == "boundary_park" and bool(start_parked.any()):
             at_lo = (un <= p0["ulo"] + 1e-5) & (p0["mvm"] > 0)
             at_hi = (un >= p0["uhi"] - 1e-5) & (p0["mvm"] > 0)
@@ -3698,6 +3760,65 @@ def _build_single_family(
         if bool(fs_raw.active.any()):
             fault_spec = fs_raw.to(dev, dtype)
 
+    # Real synthetic safety interlocks (`trip_lo`/`trip_hi`) & inner-loop curtailment (`CapSpec`)
+    cap_spec: Optional[CapSpec] = None
+    if family in ("safety_trip_unstable", "constraint_conflict_cascade"):
+        r_safe = r.fork()
+        lo_all = torch.stack([tk["lo"] for tk in tasks], dim=0).amin(dim=0)
+        hi_all = torch.stack([tk["hi"] for tk in tasks], dim=0).amax(dim=0)
+        tgt_lo_all = torch.stack(tgts, dim=0).amin(dim=0)
+        tgt_hi_all = torch.stack(tgts, dim=0).amax(dim=0)
+        v_lo_ref = torch.minimum(p0["vc"], v0)
+        v_hi_ref = torch.maximum(p0["vc"], v0)
+        fin_lo = lo_all > -1e4
+        fin_hi = hi_all < 1e4
+        lo_ref = torch.where(fin_lo, torch.minimum(lo_all, v_lo_ref), v_lo_ref - 0.12)
+        hi_ref = torch.where(fin_hi, torch.maximum(hi_all, v_hi_ref), v_hi_ref + 0.12)
+        half_z = (0.5 * (hi_ref - lo_ref)).clamp(0.10, 0.30)
+        is_unstab = p0["lam"] > 0
+        is_iz_row = (p0["zon"] > 0) & (p0["integ"] > 0)
+        z_margin = r_safe.u(n, NCV, lo=1.8, hi=3.2) * half_z
+        t_margin = (r_safe.u(n, NCV, lo=14.0, hi=24.0) * p0["bandf"].clamp_min(1e-3)).clamp(0.28, 0.70)
+        trip_lo = torch.full((n, NCV), float("-inf"), dtype=F, device=lo_all.device)
+        trip_hi = torch.full((n, NCV), float("inf"), dtype=F, device=lo_all.device)
+        trip_lo = torch.where(is_iz_row | (is_unstab & (p0["zon"] > 0)), lo_ref - z_margin, trip_lo)
+        trip_hi = torch.where(is_iz_row | (is_unstab & (p0["zon"] > 0)), hi_ref + z_margin, trip_hi)
+        trip_lo = torch.where(is_unstab & (p0["trk"] > 0), torch.minimum(tgt_lo_all, v_lo_ref) - t_margin, trip_lo)
+        trip_hi = torch.where(is_unstab & (p0["trk"] > 0), torch.maximum(tgt_hi_all, v_hi_ref) + t_margin, trip_hi)
+        c["trip_lo"] = to(trip_lo)
+        c["trip_hi"] = to(trip_hi)
+
+        if family == "constraint_conflict_cascade" and NMV >= 2:
+            cap_act = torch.zeros(n, NMV, dtype=torch.bool)
+            cap_k0 = torch.zeros(n, NMV, dtype=torch.long)
+            cap_dur = torch.ones(n, NMV, dtype=torch.long)
+            cap_lo = torch.zeros(n, NMV, dtype=F)
+            cap_hi = torch.ones(n, NMV, dtype=F)
+            has2 = (p0["mvm"][:, 0] > 0) & (p0["mvm"][:, 1] > 0)
+            k0_c = r_safe.randint(40, 140, n)
+            dur_c = r_safe.randint(60, 140, n)
+            d_cut = r_safe.u(n, lo=0.18, hi=0.34)
+            is_shortage = r_safe.bern(0.50, n)
+            u_in_nom = un[:, 0]
+            hi_cut = (u_in_nom - d_cut).clamp(0.08, 0.80)
+            lo_cut = (u_in_nom + d_cut).clamp(0.20, 0.92)
+            cap_act[:, 0] = has2
+            cap_k0[:, 0] = k0_c
+            cap_dur[:, 0] = dur_c
+            cap_lo[:, 0] = torch.where(is_shortage, torch.zeros_like(lo_cut), lo_cut)
+            cap_hi[:, 0] = torch.where(is_shortage, hi_cut, torch.ones_like(hi_cut))
+            expose_obs = r_safe.bern(0.85, n)
+            narrow_lim = expose_obs & r_safe.bern(0.45, n)
+            cap_spec = CapSpec(
+                active=cap_act,
+                k0=cap_k0,
+                dur=cap_dur,
+                cap_lo=cap_lo,
+                cap_hi=cap_hi,
+                expose_obs=expose_obs,
+                narrow_lim=narrow_lim,
+            ).to(dev, dtype)
+
     fid = torch.full((n,), FAMILY_IDS[family], dtype=torch.long, device=dev)
     window_idx = 0 if after_tail is None else int(after_tail.get("window", 0)) + 1
     keep.update(
@@ -3736,6 +3857,7 @@ def _build_single_family(
         dmax=dmax,
         seed=int(seed) + 90_001,
         faults=fault_spec,
+        cap=cap_spec,
         row_perm=row_perm,
         mv_perm=mv_perm,
         blind=blind,
@@ -3786,6 +3908,12 @@ def concat_batches(batches: Sequence[ProcessBatch], *, order: Optional[torch.Ten
     for k_ in all_c_keys:
         if k_ == "mvf":
             c_merged[k_] = _cat([b.c.get("mvf", b.c["mvm"]) for b in batches])
+        elif k_ == "trip_lo":
+            ref = next(b.c[k_] for b in batches if k_ in b.c)
+            c_merged[k_] = _cat([b.c[k_] if k_ in b.c else torch.full((b.n, *ref.shape[1:]), float("-inf"), dtype=ref.dtype, device=dev) for b in batches])
+        elif k_ == "trip_hi":
+            ref = next(b.c[k_] for b in batches if k_ in b.c)
+            c_merged[k_] = _cat([b.c[k_] if k_ in b.c else torch.full((b.n, *ref.shape[1:]), float("inf"), dtype=ref.dtype, device=dev) for b in batches])
         else:
             ref = next(b.c[k_] for b in batches if k_ in b.c)
             c_merged[k_] = _cat([b.c[k_] if k_ in b.c else torch.zeros((b.n, *ref.shape[1:]), dtype=ref.dtype, device=dev) for b in batches])
@@ -3836,6 +3964,36 @@ def concat_batches(batches: Sequence[ProcessBatch], *, order: Optional[torch.Ten
     else:
         faults_m = None
 
+    has_cap = any(b.cap is not None for b in batches)
+    if has_cap:
+        clist = []
+        for b in batches:
+            if b.cap is not None:
+                clist.append(b.cap)
+            else:
+                clist.append(
+                    CapSpec(
+                        active=torch.zeros(b.n, b.nmv, dtype=torch.bool, device=dev),
+                        k0=torch.zeros(b.n, b.nmv, dtype=torch.long, device=dev),
+                        dur=torch.ones(b.n, b.nmv, dtype=torch.long, device=dev),
+                        cap_lo=torch.zeros(b.n, b.nmv, dtype=dt, device=dev),
+                        cap_hi=torch.ones(b.n, b.nmv, dtype=dt, device=dev),
+                        expose_obs=torch.zeros(b.n, dtype=torch.bool, device=dev),
+                        narrow_lim=torch.zeros(b.n, dtype=torch.bool, device=dev),
+                    )
+                )
+        cap_m: Optional[CapSpec] = CapSpec(
+            active=_cat([c_.active for c_ in clist]),
+            k0=_cat([c_.k0 for c_ in clist]),
+            dur=_cat([c_.dur for c_ in clist]),
+            cap_lo=_cat([c_.cap_lo for c_ in clist]),
+            cap_hi=_cat([c_.cap_hi for c_ in clist]),
+            expose_obs=_cat([c_.expose_obs for c_ in clist]),
+            narrow_lim=_cat([c_.narrow_lim for c_ in clist]),
+        )
+    else:
+        cap_m = None
+
     fid_m = _cat([b.family_id if b.family_id is not None else torch.zeros(b.n, dtype=torch.long, device=dev) for b in batches])
 
     # Per-episode seeds preserve exact independence under concatenation
@@ -3872,6 +4030,7 @@ def concat_batches(batches: Sequence[ProcessBatch], *, order: Optional[torch.Ten
         dmax=b0.dmax,
         seed=seed_m,
         faults=faults_m,
+        cap=cap_m,
         row_perm=row_perm,
         mv_perm=mv_perm,
         blind=b0.blind,

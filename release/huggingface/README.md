@@ -20,7 +20,7 @@ The model maps instrument histories to manipulated-variable increments across ar
 
 ## Usage
 
-`M.encode` accepts arbitrary numbers of controlled and manipulated variables in engineering units (`units="physical"` by default; pass `age_seconds` or `age_steps` for delayed analyzers). For subsequent steps, reuse the controller and supply the previous measurements, targets and applied commands.
+`M.encode` accepts arbitrary numbers of controlled and manipulated variables in engineering units (`units="physical"` by default; pass `age_seconds` or `age_steps` for delayed analyzers). For open-loop unstable loops or dynamics faster than the supervisory period, write the regulatory DCS inner-loop setpoint rather than the final valve directly, and supply `achieved` / `mv_sat` (or narrow `u_low` / `u_high`) when a downstream inner loop saturates. For subsequent steps, reuse the controller and supply the previous measurements, targets and applied commands.
 
 ```bash
 python -m pip install torch numpy safetensors huggingface_hub

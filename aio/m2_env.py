@@ -63,23 +63,25 @@ from hflash.core.types import (
 from hflash.plants.prior import FAMILY_IDS
 from hflash.protocol.obs import PublicSpec, permute_action
 
-# Globally balanced Universal Pretrained APC mixture covering all 13 H-Flash physics families:
-# everyday industrial MIMO/SISO operation (~61%) + high-realism industrial pathologies (~39%)
+# Globally balanced Universal Pretrained APC mixture covering all 14 H-Flash physics families:
+# everyday industrial MIMO/SISO operation (~52%) + high-realism industrial pathologies (~48%,
+# including genuine open-loop unstable modes and hard-constraint vs tracking cascade conflicts #275)
 # so no single niche dominates or degrades universal plug-and-play control.
 UNIVERSAL_M2_MIXTURE: dict[str, float] = {
-    "standard_v2": 0.26,
-    "grade_transition": 0.11,
-    "step_load_shock": 0.10,
-    "boundary_park": 0.08,
-    "multi_fault_stress": 0.08,
+    "standard_v2": 0.22,
+    "grade_transition": 0.10,
+    "step_load_shock": 0.09,
+    "boundary_park": 0.07,
+    "multi_fault_stress": 0.07,
     "strong_nonlinear": 0.06,
     "long_delay_rhp": 0.06,
     "turndown": 0.04,
     "periodic_disturbance": 0.02,
-    "ill_conditioned_rga": 0.05,
-    "split_range_cascade": 0.05,
-    "async_lab_fouling": 0.05,
-    "safety_trip_unstable": 0.04,
+    "ill_conditioned_rga": 0.04,
+    "split_range_cascade": 0.04,
+    "async_lab_fouling": 0.03,
+    "safety_trip_unstable": 0.08,
+    "constraint_conflict_cascade": 0.08,
 }
 # Backward-compatible alias
 OMNI_M2_MIXTURE: dict[str, float] = UNIVERSAL_M2_MIXTURE
@@ -424,7 +426,12 @@ def fast_step_responses_linear(
 def _slice_sim_state_m2(st: SimState, idx: torch.Tensor) -> SimState:
     """Slice `SimState` along batch axis 0 without mutating the original."""
     idx_d = idx.to(device=st.u.device, dtype=torch.long)
-    return SimState(**{f.name: getattr(st, f.name)[idx_d].clone() for f in dataclasses.fields(st)})
+    return SimState(
+        **{
+            f.name: (getattr(st, f.name)[idx_d].clone() if getattr(st, f.name) is not None else None)
+            for f in dataclasses.fields(st)
+        }
+    )
 
 
 @torch.no_grad()
@@ -524,10 +531,11 @@ class AdaptiveCausalOracleM2:
         replan_every: int = 2,
         relinearize_every: int = 16,
         calm_sync_every: int = 16,
-        move_suppression: float = 0.90,
+        move_suppression: float = 0.45,
         nonlinear_move_suppression: float = 1.80,
         damped_move_suppression: float = 2.80,
-        mech_move_suppression: float = 1.60,
+        mech_move_suppression: float = 0.85,
+        unstable_move_suppression: float = 0.20,
         zone_backoff: float = 0.20,
         obs_gain: float = 0.50,
         integ_l1: float = 0.35,
@@ -543,6 +551,7 @@ class AdaptiveCausalOracleM2:
         self.nonlinear_move_suppression = float(nonlinear_move_suppression)
         self.damped_move_suppression = float(damped_move_suppression)
         self.mech_move_suppression = float(mech_move_suppression)
+        self.unstable_move_suppression = float(unstable_move_suppression)
         self.zone_backoff = float(zone_backoff)
         self.obs_gain = float(obs_gain)
         self.integ_l1 = float(integ_l1)
@@ -564,6 +573,8 @@ class AdaptiveCausalOracleM2:
         self._bucket_free: list[dict[str, Any]] = []
         self._eff_h_vec: Optional[torch.Tensor] = None
         self._eff_ms_vec: Optional[torch.Tensor] = None
+        self._unstab_u: Optional[torch.Tensor] = None
+        self._prev_cap_on: Optional[torch.Tensor] = None
         self._S_sh: Optional[torch.Tensor] = None
         self._Sdq_sh: Optional[torch.Tensor] = None
         self._yf: Optional[torch.Tensor] = None
@@ -604,6 +615,14 @@ class AdaptiveCausalOracleM2:
             rhp_ms = max(self.damped_move_suppression, 4.80) if batch.ncv >= 24 else self.damped_move_suppression
             ms_vec = torch.where(is_nl_u | is_mf_u, torch.full_like(ms_vec, float(self.nonlinear_move_suppression)), ms_vec)
             ms_vec = torch.where(is_rhp_u, torch.full_like(ms_vec, float(rhp_ms)), ms_vec)
+        if "lam" in batch.c and "tint" in batch.c:
+            r_u = (batch.c["lam"].float() / batch.c["tint"].float().clamp_min(1.0)) * (batch.c["integ"].float() > 0.5).float()
+            unstab_u = (r_u > 0.005).any(dim=-1).to(dev)
+        else:
+            unstab_u = torch.zeros(B, dtype=torch.bool, device=dev)
+        self._unstab_u = unstab_u
+        self._prev_cap_on = None
+        ms_vec = torch.where(unstab_u, torch.full_like(ms_vec, float(self.unstable_move_suppression)), ms_vec)
         self._is_nonlinear = bool(nl_u.any().item())
         self._eff_ms_vec = ms_vec
         self._eff_ms = float(ms_vec.max().item()) if B > 0 else float(self.move_suppression)
@@ -1042,6 +1061,11 @@ class AdaptiveCausalOracleM2:
             assert self._eff_h_vec is not None
             fz_use = fz if fz is not None else batch.freeze_at(k)
             eff_h_vec_now = _per_unit_effective_horizon(fz_use, self.horizon, seg=0, margin=40, max_horizon=160)
+            if self._unstab_u is not None and bool(self._unstab_u.any().item()):
+                # Keep horizon well-conditioned (a_v^P <= O(30)) for genuine open-loop unstable modes (#275)
+                eff_h_vec_now = torch.where(
+                    self._unstab_u, eff_h_vec_now.clamp_max(min(40, self.horizon)), eff_h_vec_now
+                )
             cur_sr_h = (self._sr.S_pub.shape[1] - 1) if self._sr is not None else -1
             full_relin = first_lin or bool(unit_need.all().item())
             if full_relin:
@@ -1120,8 +1144,23 @@ class AdaptiveCausalOracleM2:
         fz, seg_calm = self._ensure_linearized_internal(batch, None, state, k, build_solver=True)
         assert self._solver is not None and self._sr is not None and self._last_plan_k_vec is not None
 
-        y_free_buckets = self._update_free_response(batch, fz, state, k, force_calm_mask=seg_calm)
+        calm_mask = seg_calm
+        if self._unstab_u is not None and bool(self._unstab_u.any().item()):
+            calm_mask = self._unstab_u if calm_mask is None else (calm_mask | self._unstab_u)
+        y_free_buckets = self._update_free_response(batch, fz, state, k, force_calm_mask=calm_mask)
         unit_need_solve = (self._plan_u is None) | ((int(k) - self._last_plan_k_vec) >= self.replan_every)
+        if self._unstab_u is not None and bool(self._unstab_u.any().item()):
+            unit_need_solve = unit_need_solve | self._unstab_u
+        if batch.cap is not None:
+            cap_on_now = batch.cap.active_at(k)
+            cap_changed = (
+                cap_on_now.any(dim=-1)
+                if self._prev_cap_on is None
+                else (cap_on_now != self._prev_cap_on).any(dim=-1)
+            )
+            self._prev_cap_on = cap_on_now
+            if bool(cap_changed.any().item()):
+                unit_need_solve = unit_need_solve | cap_changed
         if bool(unit_need_solve.any().item()):
             fz = fz if fz is not None else batch.freeze_at(k)
             c = fz.c
@@ -1133,8 +1172,16 @@ class AdaptiveCausalOracleM2:
             z_hi_rel = (t_task["hi"] - tgt) / scale_ref
             slew = c["slew"].clamp_min(1e-12)
             stick_mv, slew_mult = _active_actuator_faults(fz)
-            u_lo_rel = (t_task["ulo"] - state.u) / slew
-            u_hi_rel = (t_task["uhi"] - state.u) / slew
+            ulo_eff = t_task["ulo"]
+            uhi_eff = t_task["uhi"]
+            if batch.cap is not None:
+                cap_on_k = batch.cap.active_at(k)
+                if bool(cap_on_k.any().item()):
+                    ulo_eff = torch.where(cap_on_k, torch.maximum(ulo_eff, batch.cap.cap_lo.to(ulo_eff.dtype)), ulo_eff)
+                    uhi_eff = torch.where(cap_on_k, torch.minimum(uhi_eff, batch.cap.cap_hi.to(uhi_eff.dtype)), uhi_eff)
+                    ulo_eff = torch.minimum(ulo_eff, uhi_eff)
+            u_lo_rel = (ulo_eff - state.u) / slew
+            u_hi_rel = (uhi_eff - state.u) / slew
             mvm_eff = c["mvm"] * (~stick_mv).to(fz.dtype)
 
             plan_new = torch.zeros((self._h_plan, batch.n, batch.nmv), dtype=state.u.dtype, device=dev)
@@ -1159,8 +1206,8 @@ class AdaptiveCausalOracleM2:
                     full_plan=True,
                 )
                 u_knots_g = torch.minimum(
-                    torch.maximum(state.u[idx_g, None, :] + X_g * slew[idx_g, None, :], t_task["ulo"][idx_g, None, :]),
-                    t_task["uhi"][idx_g, None, :],
+                    torch.maximum(state.u[idx_g, None, :] + X_g * slew[idx_g, None, :], ulo_eff[idx_g, None, :]),
+                    uhi_eff[idx_g, None, :],
                 )
                 j_idx_g = self._solver_meta[s_i]["j_idx"]
                 plan_new[:, idx_g, :] = u_knots_g[:, j_idx_g, :].transpose(0, 1).contiguous()

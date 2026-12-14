@@ -312,12 +312,13 @@ class one:
 class Plant:
     """One plant as symbolic data. Time in `time_unit` seconds; a decision lasts `dt` seconds."""
 
-    def __init__(self, name, dt, time_unit=1.0, substeps=1, refresh=False):
+    def __init__(self, name, dt, time_unit=1.0, substeps=1, refresh=False, allow_unstable=False):
         self.name = name
         self.dt = float(dt)
         self.time_unit = float(time_unit)
         self.substeps = int(substeps)
         self.refresh = bool(refresh)
+        self.allow_unstable = bool(allow_unstable)
         self.g = Graph()
         self.xs, self.ws, self.ps, self.ys = [], [], [], []
         self.rhs = {}
@@ -1676,6 +1677,18 @@ class Mech:
         for _ in range(doublings):
             X, Pk = X + Pk @ X, Pk @ Pk
         Gv, Gr = C @ X + D, C @ (Pk @ Gam)
+        bad_g = ~torch.isfinite(Gv).flatten(1).all(-1) | ~torch.isfinite(Gr).flatten(1).all(-1)
+        if bool(bad_g.any()):
+            # Open-loop unstable saddle equilibria (rho > 1) overflow Phi^(2^14) yet have an exact
+            # finite algebraic steady-state sensitivity Gv = C (I - Phi)^{-1} Gam + D.
+            eye_x = torch.eye(Phi.shape[-1], dtype=Phi.dtype, device=Phi.device)[None]
+            X_ss, info_ss = torch.linalg.solve_ex(eye_x - Phi[bad_g], Gam[bad_g])
+            if bool((info_ss != 0).any()):
+                X_ss = torch.linalg.pinv(eye_x - Phi[bad_g], rtol=1e-9) @ Gam[bad_g]
+            Gv = Gv.clone()
+            Gr = Gr.clone()
+            Gv[bad_g] = C[bad_g] @ X_ss + D[bad_g]
+            Gr[bad_g] = C[bad_g] @ Gam[bad_g]
         if levels is not None and bool(levels.any()):
             lev = levels[:, :, None]
             off = Gv - (2**doublings) * Gr

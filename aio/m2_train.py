@@ -708,7 +708,8 @@ def collect_base_and_tree_m2(
     buf_dev = device if (device.type == "cuda" and sim_dev.type == "cuda" and est_edge_elems <= 40_000_000) else torch.device("cpu")
 
     cv_obs_seq = torch.zeros(B, steps, ncv, CF_M2, dtype=torch.float16, device=buf_dev)
-    mv_obs_seq = torch.zeros(B, steps, nmv, MF_M2, dtype=torch.float16, device=buf_dev)
+    mv_dim_pol = int(getattr(getattr(policy, "_orig_mod", policy), "d_mv_in", MF_M2))
+    mv_obs_seq = torch.zeros(B, steps, nmv, mv_dim_pol, dtype=torch.float16, device=buf_dev)
     pair_seq = torch.zeros(B, steps, ncv, nmv, dtype=torch.float16, device=buf_dev)
     cm_seq = torch.zeros(B, steps, ncv, dtype=torch.float16, device=buf_dev)
     mm_seq = torch.zeros(B, steps, nmv, dtype=torch.float16, device=buf_dev)
@@ -825,7 +826,7 @@ def collect_base_and_tree_m2(
             obs = obs_raw
 
         cv_f, mv_f, pair, cm, mm, s_sign, dual_mv_k, pair_is_signed_k = encode_public_obs_m2_dual(
-            obs, prev_act_pub, device=device, dtype=torch.float32, units="normalized"
+            obs, prev_act_pub, device=device, dtype=torch.float32, units="normalized", mv_dim=mv_dim_pol
         )
         ep_pair_is_signed = bool(pair_is_signed_k)
         priv = extract_privileged_snapshot(cur_batch, st, prev_yt, k_env, told_mask=told_dev, s_sign=s_sign, device=device)
@@ -1178,7 +1179,7 @@ def collect_base_and_tree_m2(
 
         br_buf_dev = device if (device.type == "cuda" and sim_dev.type == "cuda" and (Bf * K_pol * H_f * ncv * nmv) <= 25_000_000) else torch.device("cpu")
         br_cv = torch.zeros(Bf * K_pol, H_f, ncv, CF_M2, dtype=torch.float16, device=br_buf_dev)
-        br_mv = torch.zeros(Bf * K_pol, H_f, nmv, MF_M2, dtype=torch.float16, device=br_buf_dev)
+        br_mv = torch.zeros(Bf * K_pol, H_f, nmv, mv_dim_pol, dtype=torch.float16, device=br_buf_dev)
         br_pair = torch.zeros(Bf * K_pol, H_f, ncv, nmv, dtype=torch.float16, device=br_buf_dev)
         br_cm = torch.zeros(Bf * K_pol, H_f, ncv, dtype=torch.float16, device=br_buf_dev)
         br_mm = torch.zeros(Bf * K_pol, H_f, nmv, dtype=torch.float16, device=br_buf_dev)
@@ -1221,7 +1222,7 @@ def collect_base_and_tree_m2(
                 for kk, vv in obs_all.items()
             }
             cv_p, mv_p, pair_p, cm_p, mm_p, s_sgn_p, dual_p, pis_p = encode_public_obs_m2_dual(
-                obs_pol, prev_act_pol, device=device, dtype=torch.float32, units="normalized"
+                obs_pol, prev_act_pol, device=device, dtype=torch.float32, units="normalized", mv_dim=mv_dim_pol
             )
 
             with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp and device.type == "cuda"):
@@ -1433,7 +1434,7 @@ def collect_base_and_tree_m2(
                 "n_ppo_br": n_ppo_br,
                 "idx_b": idx_b,
                 "cv_obs": br_cv.reshape(Bf, K_pol, H_f, ncv, CF_M2),
-                "mv_obs": br_mv.reshape(Bf, K_pol, H_f, nmv, MF_M2),
+                "mv_obs": br_mv.reshape(Bf, K_pol, H_f, nmv, mv_dim_pol),
                 "pair": br_pair.reshape(Bf, K_pol, H_f, ncv, nmv),
                 "cm": br_cm.reshape(Bf, K_pol, H_f, ncv),
                 "mm": br_mm.reshape(Bf, K_pol, H_f, nmv),
@@ -2575,7 +2576,7 @@ def train_tree_rl_step_m2(
                 if ctx > 0:
                     assert c_cv_u is not None and c_mv_u is not None and c_pr_u is not None and c_cm_u is not None and c_mm_u is not None
                     cv_in = torch.cat((c_cv_u[:, None].expand(-1, Kg, -1, -1, -1), b_cv), dim=2).reshape(Bu * Kg, ctx + eval_len, ep["ncv"], CF_M2)
-                    mv_in = torch.cat((c_mv_u[:, None].expand(-1, Kg, -1, -1, -1), b_mv), dim=2).reshape(Bu * Kg, ctx + eval_len, ep["nmv"], MF_M2)
+                    mv_in = torch.cat((c_mv_u[:, None].expand(-1, Kg, -1, -1, -1), b_mv), dim=2).reshape(Bu * Kg, ctx + eval_len, ep["nmv"], int(b_mv.shape[-1]))
                     pr_in = torch.cat((c_pr_u[:, None].expand(-1, Kg, -1, -1, -1), b_pr), dim=2).reshape(Bu * Kg, ctx + eval_len, ep["ncv"], ep["nmv"])
                     cm_in = torch.cat((c_cm_u[:, None].expand(-1, Kg, -1, -1), b_cm), dim=2).reshape(Bu * Kg, ctx + eval_len, ep["ncv"])
                     mm_in = torch.cat((c_mm_u[:, None].expand(-1, Kg, -1, -1), b_mm), dim=2).reshape(Bu * Kg, ctx + eval_len, ep["nmv"])
@@ -2586,7 +2587,7 @@ def train_tree_rl_step_m2(
                     )
                 else:
                     cv_in = b_cv.reshape(Bu * Kg, eval_len, ep["ncv"], CF_M2)
-                    mv_in = b_mv.reshape(Bu * Kg, eval_len, ep["nmv"], MF_M2)
+                    mv_in = b_mv.reshape(Bu * Kg, eval_len, ep["nmv"], int(b_mv.shape[-1]))
                     pr_in = b_pr.reshape(Bu * Kg, eval_len, ep["ncv"], ep["nmv"])
                     cm_in = b_cm.reshape(Bu * Kg, eval_len, ep["ncv"])
                     mm_in = b_mm.reshape(Bu * Kg, eval_len, ep["nmv"])

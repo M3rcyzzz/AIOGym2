@@ -85,7 +85,12 @@ from hflash.protocol.obs import permute_action
 def slice_sim_state(st: SimState, idx: torch.Tensor) -> SimState:
     """Slice or repeat-expand a `SimState` along batch axis 0 without mutating the original."""
     idx_d = idx.to(device=st.u.device, dtype=torch.long)
-    return SimState(**{f.name: getattr(st, f.name)[idx_d].clone() for f in dataclasses.fields(st)})
+    return SimState(
+        **{
+            f.name: (getattr(st, f.name)[idx_d].clone() if getattr(st, f.name) is not None else None)
+            for f in dataclasses.fields(st)
+        }
+    )
 
 
 def _cuda_sync_yield(device: torch.device, yield_ms: float = 0.0) -> None:

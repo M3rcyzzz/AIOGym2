@@ -952,11 +952,13 @@ class DMCSolver:
 
         trk = (cv_is_tracked > 0.5) & (cv_mask > 0.5)
         zon = (cv_is_zone > 0.5) & (cv_mask > 0.5)
-        w_trk = torch.sqrt(cv_priority.double().clamp_min(0.0)) * trk.double()
-        # High priority on balancing integrating CV rates
-        w_trk = torch.where(self.integ & trk, w_trk * 50.0, w_trk)
-
         zwr = self.zone_weight_ratio.double().clamp_min(1e-6)
+        w_trk = torch.sqrt(cv_priority.double().clamp_min(0.0)) * trk.double()
+        # High priority on balancing integrating CV rates (both tracked and zone inventories so
+        # supply/MV saturation automatically sheds tracked targets instead of tripping levels).
+        w_trk = torch.where(self.integ & trk, w_trk * 50.0, w_trk)
+        w_trk = torch.where(self.integ & zon, math.sqrt(self.zone_weight) * zwr * 50.0, w_trk)
+
         w_zon = math.sqrt(self.zone_weight) * zwr * zon.double()
         # Zone back-off inside limits (capped at 20% of zone width)
         half_span = 0.5 * (z_hi.double() - z_lo.double()).clamp_min(0.0)

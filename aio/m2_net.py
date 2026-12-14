@@ -54,6 +54,7 @@ from hflash.protocol.obs import Obs, PublicSpec
 
 CF_M2: int = 24
 MF_M2: int = 12
+MF_M3: int = 16
 
 # 15 contiguous gapless causal lag bins spanning EVERY integer lag from 1 to 128 (zero blind gaps!)
 DEFAULT_LAG_BINS_M2: tuple[tuple[int, int], ...] = (
@@ -155,6 +156,7 @@ def encode_public_obs_m2(
     device: Optional[torch.device] = None,
     dtype: torch.dtype = torch.float32,
     units: Optional[str] = None,
+    mv_dim: int = MF_M2,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Encode public `Obs` into canonical direct-acting `(cv_feat (24), mv_feat (12), pairing, cm, mm, s_sign)`.
 
@@ -334,26 +336,54 @@ def encode_public_obs_m2(
     log_head_lo_slew = torch.log1p(hl_can)
     log_head_hi_slew = torch.log1p(hh_can)
 
-    mv_feat = (
-        torch.stack(
-            (
-                u_can,
-                symlog(du_can * 4.0),
-                pa_can,
-                slew_norm,
-                head_lo,
-                head_hi,
-                sign_can,
-                mv_mask,
-                du_slew_can,
-                act_slip,
-                log_head_lo_slew,
-                log_head_hi_slew,
-            ),
-            dim=-1,
-        )
-        * mv_mask[..., None]
-    )
+    mv_cols: list[torch.Tensor] = [
+        u_can,
+        symlog(du_can * 4.0),
+        pa_can,
+        slew_norm,
+        head_lo,
+        head_hi,
+        sign_can,
+        mv_mask,
+        du_slew_can,
+        act_slip,
+        log_head_lo_slew,
+        log_head_hi_slew,
+    ]
+    if int(mv_dim) == MF_M3:
+        # Optional inner-loop / actuator realized readback, saturation & confirmation (#275 / #277):
+        # exact unit-/offset-invariant and odd-symmetric under MV coordinate flip!
+        has_ach = ("mv_achieved" in obs) and (obs["mv_achieved"] is not None)
+        if has_ach:
+            u_ach = g("mv_achieved")
+            if unbatched and u_ach.ndim == 1:
+                u_ach = u_ach[None]
+            u_ach_gap = ((2.0 * (u - u_ach) / span) * s_sign).clamp(-4.0, 4.0)
+            u_ach_gap_slew = symlog(((u - u_ach) / slew_safe) * s_sign)
+        else:
+            u_ach_gap = torch.zeros_like(u_can)
+            u_ach_gap_slew = torch.zeros_like(u_can)
+        has_sat = ("mv_sat" in obs) and (obs["mv_sat"] is not None)
+        if has_sat:
+            ms_raw = g("mv_sat")
+            if unbatched and ms_raw.ndim == 1:
+                ms_raw = ms_raw[None]
+            mv_sat_can = ms_raw.clamp(-1.0, 1.0) * s_sign
+        else:
+            mv_sat_can = torch.zeros_like(u_can)
+        has_conf = ("mv_confirmed" in obs) and (obs["mv_confirmed"] is not None)
+        if has_conf:
+            mc_raw = g("mv_confirmed")
+            if unbatched and mc_raw.ndim == 1:
+                mc_raw = mc_raw[None]
+            mv_conf_can = (mc_raw > 0.5).to(dtype)
+        else:
+            mv_conf_can = mv_mask.to(dtype)
+        mv_cols.extend((u_ach_gap, u_ach_gap_slew, mv_sat_can, mv_conf_can))
+    elif int(mv_dim) != MF_M2:
+        raise ValueError(f"Unsupported mv_dim={mv_dim!r}; expected {MF_M2} or {MF_M3}")
+
+    mv_feat = torch.stack(mv_cols, dim=-1) * mv_mask[..., None]
 
     if unbatched:
         return cv_feat[0], mv_feat[0], pair_clean[0], cv_mask[0], mv_mask[0], s_sign[0]
@@ -361,31 +391,32 @@ def encode_public_obs_m2(
 
 
 def flip_mv_feat_m2(mv_feat: torch.Tensor) -> torch.Tensor:
-    """Exact sign-reversal involution on canonical 12-D M.2/M.3 MV features (#270).
+    """Exact sign-reversal involution on canonical 12-D M.2 or 16-D M.3 MV features (#270/#275).
 
     Transforms an MV token from canonical `+1` orientation to `-1` orientation:
-      - Negates signed coordinates `[u_can, symlog(du_can*4), pa_can, du_slew_can, act_slip]` (indices 0,1,2,8,9).
-      - Swaps lower/upper rail headrooms `(head_lo <-> head_hi)` (indices 4<->5) and
-        `(log_head_lo_slew <-> log_head_hi_slew)` (indices 10<->11).
-      - Preserves invariant magnitudes `[slew_norm, sign_can, mv_mask]` (indices 3,6,7).
+      - Negates signed coordinates `[u_can, symlog(du_can*4), pa_can, du_slew_can, act_slip]` (0,1,2,8,9)
+        and (for 16-D M.3) `[u_ach_gap, u_ach_gap_slew, mv_sat_can]` (12,13,14).
+      - Swaps lower/upper rail headrooms `(head_lo <-> head_hi)` (4<->5) and
+        `(log_head_lo_slew <-> log_head_hi_slew)` (10<->11).
+      - Preserves invariant magnitudes `[slew_norm, sign_can, mv_mask]` (3,6,7) and `mv_confirmed` (15).
     """
-    return torch.stack(
-        (
-            -mv_feat[..., 0],
-            -mv_feat[..., 1],
-            -mv_feat[..., 2],
-            mv_feat[..., 3],
-            mv_feat[..., 5],
-            mv_feat[..., 4],
-            mv_feat[..., 6],
-            mv_feat[..., 7],
-            -mv_feat[..., 8],
-            -mv_feat[..., 9],
-            mv_feat[..., 11],
-            mv_feat[..., 10],
-        ),
-        dim=-1,
-    )
+    cols = [
+        -mv_feat[..., 0],
+        -mv_feat[..., 1],
+        -mv_feat[..., 2],
+        mv_feat[..., 3],
+        mv_feat[..., 5],
+        mv_feat[..., 4],
+        mv_feat[..., 6],
+        mv_feat[..., 7],
+        -mv_feat[..., 8],
+        -mv_feat[..., 9],
+        mv_feat[..., 11],
+        mv_feat[..., 10],
+    ]
+    if int(mv_feat.shape[-1]) == MF_M3:
+        cols.extend((-mv_feat[..., 12], -mv_feat[..., 13], -mv_feat[..., 14], mv_feat[..., 15]))
+    return torch.stack(cols, dim=-1)
 
 
 def encode_public_obs_m2_dual(
@@ -395,6 +426,7 @@ def encode_public_obs_m2_dual(
     device: Optional[torch.device] = None,
     dtype: torch.dtype = torch.float32,
     units: Optional[str] = None,
+    mv_dim: int = MF_M2,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, bool]:
     """Encode public `Obs` plus per-MV dual-orientation mask `dual_mv` and `pair_is_signed` (#270).
 
@@ -403,7 +435,7 @@ def encode_public_obs_m2_dual(
     relying on any CV-row-order heuristic.
     """
     cv_f, mv_f, pair, cm, mm, s_sign = encode_public_obs_m2(
-        obs, prev_act, device=device, dtype=dtype, units=units
+        obs, prev_act, device=device, dtype=dtype, units=units, mv_dim=mv_dim
     )
     dev = mv_f.device
     gs = _to_tensor(obs["gain_sign"], dev, dtype)
@@ -2089,6 +2121,7 @@ __all__ = [
     "GaplessPairCache",
     "LatentMPCPlannerM2",
     "MF_M2",
+    "MF_M3",
     "NeuralPipelineMemoryM2",
     "PipeRingCache",
     "PolicyStateM2",
