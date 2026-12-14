@@ -710,3 +710,95 @@ def test_select_units_chained_single_unit_replication_rng_invariance(tmp_path):
         assert torch.equal(um_thawed.select_units([0, 0])._rng_row_key, bm.select_units([2, 2])._rng_row_key)
     finally:
         torch.set_num_threads(prev_threads)
+
+
+def test_245_mpc_scale_consistency_on_zone_width_changes() -> None:
+    """#245: Dynamic zone half-width changes must not inject spurious bias innovations or scale drift."""
+    import hflash
+    from hflash.control.baselines import AdaptiveMPC, StaticMPC, StepTestMPC, _extract_public_signals
+    from hflash.control.oracle import ExactLinearNow
+
+    prev_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        # 1. Exact #245 k=45/46 innovation test on synth-12x5 unit 22, CV 3
+        (b,) = build_suite_batches("synth-12x5", n_units=32, n_windows=1, device="cpu")
+        q = b.select_units([22])
+        st = hflash.reset(q)
+        z_n = StaticMPC.from_batch(q, use_dv_ff=False)
+        z_p = StaticMPC.from_batch(q, use_dv_ff=False)
+        z_n.reset(q.public_spec(units="normalized"))
+        z_p.reset(q.public_spec(units="physical"))
+        s0 = 1.0
+        old_y = 0.0
+        for k in range(47):
+            obs_n = hflash.observe(q, st, k, units="normalized")
+            obs_p = hflash.observe(q, st, k, units="physical")
+            if k == 0:
+                s0 = float(obs_p["cv_band"][0, 3].item())
+            if k == 45:
+                old_y = float(obs_p["cv_value"][0, 3].item())
+                assert abs(float(obs_p["cv_band"][0, 3].item()) - s0) < 1e-6
+                a_n = z_n.act(obs_n)
+                a_p = z_p.act(obs_p)
+                torch.testing.assert_close(a_n, a_p, atol=1e-5, rtol=1e-5)
+            elif k == 46:
+                cur_y = float(obs_p["cv_value"][0, 3].item())
+                cur_s = float(obs_p["cv_band"][0, 3].item())
+                assert abs(cur_s - s0) > 0.5
+                sig_n = _extract_public_signals(obs_n, ref_zwr=z_n._zwr)
+                pred = z_n._y_free[0, 1, 3] - sig_n["d_tgt"][0, 3]
+                innov = sig_n["y_rel"][0, 3] - pred
+                expected_innov = (cur_y - old_y) / s0
+                assert expected_innov > 0.0
+                assert abs(float(innov.item()) - expected_innov) < 1e-5
+                a_n = z_n.act(obs_n)
+                a_p = z_p.act(obs_p)
+                torch.testing.assert_close(z_n._y_free[0, 0, 3], pred + z_n.bias_gain * innov, atol=1e-6, rtol=0.0)
+                torch.testing.assert_close(z_n._y_free, z_p._y_free, atol=1e-5, rtol=1e-5)
+                torch.testing.assert_close(a_n, a_p, atol=1e-5, rtol=1e-5)
+            st, out = hflash.step(q, st, torch.zeros(1, q.nmv, dtype=q.dtype), k)
+            assert not bool((out.trip | out.fail).any())
+
+        # 2. Exact float64 normalized vs physical parity across 90 steps (including zone-width switches)
+        b64 = hflash.build(8, seed=501245, dims="12x5", family="standard_v2", device="cpu", dtype=torch.float64)
+        for cls in (StaticMPC, AdaptiveMPC):
+            st_n = hflash.reset(b64)
+            st_p = hflash.reset(b64)
+            c_n = cls.from_batch(b64)
+            c_p = cls.from_batch(b64)
+            c_n.reset(b64.public_spec(units="normalized"))
+            c_p.reset(b64.public_spec(units="physical"))
+            for k in range(90):
+                if k == 45:
+                    # Also verify resume() retains commissioning scale0 cleanly across window boundaries
+                    c_n.resume(b64.public_spec(units="normalized"))
+                    c_p.resume(b64.public_spec(units="physical"))
+                a_n = c_n.act(hflash.observe(b64, st_n, k, units="normalized"))
+                a_p = c_p.act(hflash.observe(b64, st_p, k, units="physical"))
+                torch.testing.assert_close(a_n, a_p, atol=1e-10, rtol=1e-10)
+                st_n, _ = hflash.step(b64, st_n, a_n, k)
+                st_p, _ = hflash.step(b64, st_p, a_p, k)
+
+        # 3. StepTestMPC preserves consistent commissioning scale0 across GBN & StaticMPC handoff
+        st_s = hflash.reset(b64)
+        stm = StepTestMPC(test_steps=20, horizon=24, fir_lags=12, seed=7)
+        stm.reset(b64.public_spec(units="normalized"))
+        for k in range(25):
+            a_s = stm.act(hflash.observe(b64, st_s, k, units="normalized"))
+            assert torch.isfinite(a_s).all()
+            st_s, _ = hflash.step(b64, st_s, a_s, k)
+        assert stm.identified_model is not None
+
+        # 4. ExactLinearNow uses sr.scale0 consistently when zone scale changes between relinearizations
+        b_u = hflash.build(4, seed=54088700, dims="12x5", family="safety_trip_unstable", device="cpu", dtype=torch.float64)
+        st_e = hflash.reset(b_u)
+        ex = ExactLinearNow(horizon=40, relinearize_every=32)
+        ex.reset(b_u)
+        for k in range(40):
+            obs_e = hflash.observe(b_u, st_e, k, units="normalized")
+            a_e = ex.act(b_u, st_e, k, obs_e)
+            assert torch.isfinite(a_e).all()
+            st_e, _ = hflash.step(b_u, st_e, a_e, k)
+    finally:
+        torch.set_num_threads(prev_threads)

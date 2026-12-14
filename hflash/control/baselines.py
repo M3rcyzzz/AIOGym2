@@ -41,9 +41,18 @@ def _as_batched_tensor(x, ref: Optional[torch.Tensor] = None) -> tuple[torch.Ten
     return t, False
 
 
-def _extract_public_signals(obs: Obs) -> dict[str, torch.Tensor]:
+def _extract_public_signals(
+    obs: Obs,
+    *,
+    ref_zwr: Optional[torch.Tensor] = None,
+) -> dict[str, torch.Tensor]:
     """Convert any semantic `Obs` (normalized or physical, batched or unbatched) into unified
-    dimensionless `(scale, slew)` coordinates using strictly public fields."""
+    dimensionless `(scale0, slew)` coordinates using strictly public fields.
+
+    When `ref_zwr` (`scale0 / bandf0` from `NominalModel.zone_weight_ratio`) is supplied,
+    rescales CV signals by `scale_t / scale0 = 1 / (ref_zwr * (cv_tol / cv_band))` so dynamic
+    zone-width changes never inject spurious bias innovations or distort step-response gains.
+    """
     cv_val = obs["cv_value"]
     is_torch = isinstance(cv_val, torch.Tensor)
     t_val = cv_val if is_torch else torch.as_tensor(cv_val, dtype=torch.float32)
@@ -64,6 +73,7 @@ def _extract_public_signals(obs: Obs) -> dict[str, torch.Tensor]:
     cv_lo = g("cv_lo")
     cv_hi = g("cv_hi")
     cv_band = g("cv_band").clamp_min(1e-12)
+    cv_tol = g("cv_tol")
     cv_mask = g("cv_mask")
     cv_is_tracked = g("cv_is_tracked")
     cv_is_zone = g("cv_is_zone")
@@ -80,15 +90,26 @@ def _extract_public_signals(obs: Obs) -> dict[str, torch.Tensor]:
     pairing = g("pairing")
     gain_sign = g("gain_sign")
 
+    tol_over_band = (cv_tol / cv_band) * cv_mask
+    if ref_zwr is not None:
+        zwr_d = ref_zwr.to(device=cv_value.device, dtype=cv_value.dtype)
+        if zwr_d.ndim == 1:
+            zwr_d = zwr_d.unsqueeze(0)
+        denom = zwr_d * tol_over_band
+        valid_ratio = (cv_mask > 0.5) & (zwr_d > 1e-12) & (tol_over_band > 1e-12)
+        scale_ratio = torch.where(valid_ratio, 1.0 / denom.clamp_min(1e-12), torch.ones_like(cv_band))
+    else:
+        scale_ratio = torch.ones_like(cv_band)
+
     slew_safe = mv_slew.clamp_min(1e-9)
-    # Dimensionless CV error & bounds in `cv_band` (= scale) units (identical in normalized & physical!)
-    y_rel = ((cv_value - cv_target) / cv_band) * cv_mask
-    y_prev_rel = ((cv_prev - cv_target) / cv_band) * cv_mask
-    d_tgt = ((cv_target - cv_prev_target) / cv_band) * cv_mask
-    lo_rel = ((cv_lo - cv_target) / cv_band) * cv_mask
-    hi_rel = ((cv_hi - cv_target) / cv_band) * cv_mask
-    # Raw DV value in scale units (cv_target is 0 for DV rows in both coordinate systems)
-    dv_val = ((cv_value - cv_target) / cv_band) * cv_is_dv * cv_mask
+    # Dimensionless CV error & bounds in commissioning `scale0` units (identical in normalized & physical!)
+    y_rel = ((cv_value - cv_target) / cv_band) * scale_ratio * cv_mask
+    y_prev_rel = ((cv_prev - cv_target) / cv_band) * scale_ratio * cv_mask
+    d_tgt = ((cv_target - cv_prev_target) / cv_band) * scale_ratio * cv_mask
+    lo_rel = ((cv_lo - cv_target) / cv_band) * scale_ratio * cv_mask
+    hi_rel = ((cv_hi - cv_target) / cv_band) * scale_ratio * cv_mask
+    # Raw DV value in commissioning scale0 units (cv_target is 0 for DV rows in both coordinate systems)
+    dv_val = ((cv_value - cv_target) / cv_band) * scale_ratio * cv_is_dv * cv_mask
 
     # Dimensionless MV moves & bounds in `mv_slew` units (invariant to dynamic [u_lo, u_hi] changes!)
     du_slew = ((mv_pos - mv_prev_pos) / slew_safe) * mv_mask
@@ -103,6 +124,8 @@ def _extract_public_signals(obs: Obs) -> dict[str, torch.Tensor]:
         lo_rel=lo_rel,
         hi_rel=hi_rel,
         dv_val=dv_val,
+        tol_over_band=tol_over_band,
+        scale_ratio=scale_ratio,
         cv_mask=cv_mask,
         cv_is_tracked=cv_is_tracked,
         cv_is_zone=cv_is_zone,
@@ -406,7 +429,7 @@ class StaticMPC:
 
     @torch.no_grad()
     def act(self, obs: Obs) -> torch.Tensor:
-        sig = _extract_public_signals(obs)
+        sig = _extract_public_signals(obs, ref_zwr=self._zwr)
         self._shift_and_update_free_response(sig)
         assert self._y_free is not None
         out = self._solver.solve(
@@ -475,6 +498,7 @@ class StepTestMPC:
         self._ok_hist: list[torch.Tensor] = []
         self._prev_dv: Optional[torch.Tensor] = None
         self._prev_age: Optional[torch.Tensor] = None
+        self._ref_zwr: Optional[torch.Tensor] = None
         self._identified_model: Optional[NominalModel] = None
 
     @property
@@ -592,12 +616,17 @@ class StepTestMPC:
                             Sd_id[:, L_dv + 1 :, i, r_col] = Sd_id[:, L_dv : L_dv + 1, i, r_col]
 
         integ_est = torch.zeros(B, ncv, dtype=torch.bool, device=dev)
+        zwr_id = (
+            self._ref_zwr.to(device=dev, dtype=dt) * sig["cv_mask"]
+            if self._ref_zwr is not None
+            else torch.ones(B, ncv, dtype=dt, device=dev) * sig["cv_mask"]
+        )
         nom = NominalModel(
             S_pub=S_id.to(dt),
             Sd_pub=Sd_id.to(dt),
             gain_pub=S_id[:, -1].to(dt),
             integ=integ_est,
-            zone_weight_ratio=torch.ones(B, ncv, dtype=dt, device=dev),
+            zone_weight_ratio=zwr_id,
             pairing=sig["pairing"].clone(),
             mv_mask=sig["mv_mask"].clone(),
             cv_mask=sig["cv_mask"].clone(),
@@ -614,13 +643,21 @@ class StepTestMPC:
 
     @torch.no_grad()
     def act(self, obs: Obs) -> torch.Tensor:
-        sig = _extract_public_signals(obs)
+        if self._mpc is not None:
+            return self._mpc.act(obs)
+
+        if self._ref_zwr is None:
+            sig0 = _extract_public_signals(obs)
+            r0 = sig0["tol_over_band"]
+            self._ref_zwr = torch.where(
+                (sig0["cv_mask"] > 0.5) & (r0 > 1e-12),
+                1.0 / r0.clamp_min(1e-12),
+                torch.ones_like(r0),
+            ).detach().clone()
+        sig = _extract_public_signals(obs, ref_zwr=self._ref_zwr)
         mv_mask = sig["mv_mask"]
         B, nmv = mv_mask.shape
         dev, dt = mv_mask.device, mv_mask.dtype
-
-        if self._mpc is not None:
-            return self._mpc.act(obs)
 
         if self._gbn is None:
             self._init_gbn(B, nmv, dev, dt)
@@ -901,7 +938,7 @@ class AdaptiveMPC:
 
     @torch.no_grad()
     def act(self, obs: Obs) -> torch.Tensor:
-        sig = _extract_public_signals(obs)
+        sig = _extract_public_signals(obs, ref_zwr=self._zwr)
         y_rel = sig["y_rel"]
         y_prev_rel = sig["y_prev_rel"]
         d_tgt = sig["d_tgt"]
