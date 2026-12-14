@@ -940,6 +940,7 @@ class OnlineBeliefModuleM3(nn.Module):
         cv_band: Optional[torch.Tensor] = None,
         cv_sample_id: Optional[torch.Tensor] = None,
         cv_frame_id: Optional[torch.Tensor] = None,
+        cv_age_steps: Optional[torch.Tensor] = None,
         mv_ach_known: Optional[torch.Tensor] = None,
         mv_du_real: Optional[torch.Tensor] = None,
         mv_du_real_valid: Optional[torch.Tensor] = None,
@@ -959,8 +960,26 @@ class OnlineBeliefModuleM3(nn.Module):
         dy_obs = cv_feat[..., 1].float()
         cv_known = cv_feat[..., 16].float() > 0.5
         cv_valid = (cm_f > 0.5) & cv_known
-        cv_age = torch.expm1(cv_feat[..., 17].float().clamp(0.0, 6.0)).clamp(0.0, 256.0)
+        if cv_age_steps is not None:
+            age_in = cv_age_steps.to(device=dev, dtype=torch.float32)
+            if age_in.ndim == 2:
+                age_in = age_in[:, None]
+            age_fin = torch.isfinite(age_in)
+            age_raw = torch.where(age_fin, age_in, torch.zeros_like(age_in))
+            cv_age = age_raw.clamp(0.0, 256.0)
+            age_in_range = age_fin & (age_raw >= -1e-6) & (age_raw <= 256.0)
+        else:
+            age_feat = cv_feat[..., 17].float()
+            age_fin = torch.isfinite(age_feat)
+            age_feat_safe = torch.where(age_fin, age_feat, torch.zeros_like(age_feat))
+            age_raw = torch.expm1(age_feat_safe.clamp(0.0, 6.0))
+            cv_age = age_raw.clamp(0.0, 256.0)
+            age_in_range = age_fin & (age_feat_safe >= -1e-6) & (age_raw <= 256.0)
         age_int = cv_age.round().long()
+        # Keep every fresh/late arrival event, but only pair integer-step forecasts with
+        # readings collected on the decision-step grid (#320). Tolerate FP32 roundoff.
+        grid_tol = (8.0 * torch.finfo(torch.float32).eps) * cv_age.abs().clamp_min(1.0)
+        aligned = age_in_range & ((cv_age - age_int.float()).abs() <= grid_tol)
 
         step_idx = torch.arange(int(st0.steps_seen), int(st0.steps_seen) + T, device=dev, dtype=torch.long)[None, :, None]
         t_samp_cand = step_idx - age_int  # collection timestamp in decision steps
@@ -975,7 +994,7 @@ class OnlineBeliefModuleM3(nn.Module):
             prev_last_id = cum_id[:, :-1]
             cur_last_id_end = cum_id[:, -1]
             is_arrival = cv_valid & (id_cand > prev_last_id)
-            t_arr_cand = torch.where(is_arrival, t_samp_cand, torch.full_like(t_samp_cand, _UNSET_SAMP_T))
+            t_arr_cand = torch.where(is_arrival & aligned, t_samp_cand, torch.full_like(t_samp_cand, _UNSET_SAMP_T))
             all_t = torch.cat((st0.last_samp_t.to(device=dev, dtype=torch.long)[:, None], t_arr_cand), dim=1)
             cum_t = torch.cummax(all_t, dim=1).values
             prev_last_samp_t = cum_t[:, :-1]
@@ -1122,7 +1141,7 @@ class OnlineBeliefModuleM3(nn.Module):
         p1_lin_cur = _inv_symlog(pred_dy[..., 0].clamp(-6.0, 6.0)) * band_cur * cm_f
         p1lin_all = torch.cat((st0.pred_step1_lin_ring.to(device=dev, dtype=torch.float32), p1_lin_cur), dim=1)
 
-        arr_store_ok = is_arrival & val_ok
+        arr_store_ok = is_arrival & val_ok & aligned
         arr_t_cur = torch.where(arr_store_ok, t_samp_cand, torch.full_like(t_samp_cand, _UNSET_SAMP_T))
         arr_y_cur = torch.where(arr_store_ok, y_cur, torch.zeros_like(y_cur))
         arr_frame_cur = torch.where(arr_store_ok, frame_cur, torch.full_like(frame_cur, -1))
@@ -1141,7 +1160,7 @@ class OnlineBeliefModuleM3(nn.Module):
         for h_idx, h_val in enumerate((1, 4, 16)):
             t_orig = t_samp_cand - h_val
             pred_off = d_lag + h_val
-            in_ring = in_win_arr_b & val_ok & (pred_off >= 1) & (pred_off <= H)
+            in_ring = in_win_arr_b & val_ok & aligned & (pred_off >= 1) & (pred_off <= H)
             g_idx = (H + t_pos - pred_off.clamp(1, H)).clamp(0, H + T - 1)
             p_h = torch.gather(pred_all[..., h_idx], 1, g_idx)
             v_h = torch.gather(pvalid_all, 1, g_idx)
@@ -1149,9 +1168,10 @@ class OnlineBeliefModuleM3(nn.Module):
             pf_h = torch.gather(pframe_all, 1, g_idx)
 
             m_orig = arr_t_win == t_orig[..., None]
-            has_orig = m_orig.any(dim=-1)
-            y_orig = (arr_y_win * m_orig.float()).sum(dim=-1)
-            orig_frame = (arr_frame_win * m_orig.long()).sum(dim=-1)
+            has_orig = m_orig.sum(dim=-1, dtype=torch.int32) == 1
+            m_orig = m_orig & has_orig.unsqueeze(-1)
+            y_orig = torch.where(m_orig, arr_y_win, torch.zeros_like(arr_y_win)).sum(dim=-1)
+            orig_frame = torch.where(m_orig, arr_frame_win, torch.zeros_like(arr_frame_win)).sum(dim=-1)
 
             same_frame_h = (orig_frame == frame_cur) & (pf_h == frame_cur)
             ok_h = in_ring & has_orig & (v_h > 0.5) & same_frame_h
@@ -1173,13 +1193,15 @@ class OnlineBeliefModuleM3(nn.Module):
         gap_prev = t_samp_cand - prev_last_samp_t
         prev_off = step_idx - prev_last_samp_t
         m_prev = arr_t_win == prev_last_samp_t[..., None]
-        has_prev = m_prev.any(dim=-1)
-        y_prev = (arr_y_win * m_prev.float()).sum(dim=-1)
-        prev_frame = (arr_frame_win * m_prev.long()).sum(dim=-1)
+        has_prev = m_prev.sum(dim=-1, dtype=torch.int32) == 1
+        m_prev = m_prev & has_prev.unsqueeze(-1)
+        y_prev = torch.where(m_prev, arr_y_win, torch.zeros_like(arr_y_win)).sum(dim=-1)
+        prev_frame = torch.where(m_prev, arr_frame_win, torch.zeros_like(arr_frame_win)).sum(dim=-1)
 
         sparse_elig = (
             in_win_arr_b
             & val_ok
+            & aligned
             & (~any_exact_ok)
             & has_prev
             & (prev_frame == frame_cur)
@@ -1390,6 +1412,7 @@ class OnlineBeliefModuleM3(nn.Module):
         cv_band: Optional[torch.Tensor] = None,
         cv_sample_id: Optional[torch.Tensor] = None,
         cv_frame_id: Optional[torch.Tensor] = None,
+        cv_age_steps: Optional[torch.Tensor] = None,
         mv_ach_known: Optional[torch.Tensor] = None,
         mv_du_real: Optional[torch.Tensor] = None,
         mv_du_real_valid: Optional[torch.Tensor] = None,
@@ -1398,6 +1421,7 @@ class OnlineBeliefModuleM3(nn.Module):
             h_cv, h_mv, z_pair, cv_feat, mv_feat, cv_mask, mv_mask,
             state0=state0, mv_weight=mv_weight, freeze_belief=freeze_belief,
             cv_value=cv_value, cv_band=cv_band, cv_sample_id=cv_sample_id, cv_frame_id=cv_frame_id,
+            cv_age_steps=cv_age_steps,
             mv_ach_known=mv_ach_known, mv_du_real=mv_du_real, mv_du_real_valid=mv_du_real_valid,
         )
 
@@ -1418,6 +1442,7 @@ class OnlineBeliefModuleM3(nn.Module):
         cv_band: Optional[torch.Tensor] = None,
         cv_sample_id: Optional[torch.Tensor] = None,
         cv_frame_id: Optional[torch.Tensor] = None,
+        cv_age_steps: Optional[torch.Tensor] = None,
         mv_ach_known: Optional[torch.Tensor] = None,
         mv_du_real: Optional[torch.Tensor] = None,
         mv_du_real_valid: Optional[torch.Tensor] = None,
@@ -1426,6 +1451,7 @@ class OnlineBeliefModuleM3(nn.Module):
             h_cv, h_mv, z_pair, cv_feat, mv_feat, cv_mask, mv_mask,
             state0=state0, mv_weight=mv_weight, freeze_belief=freeze_belief,
             cv_value=cv_value, cv_band=cv_band, cv_sample_id=cv_sample_id, cv_frame_id=cv_frame_id,
+            cv_age_steps=cv_age_steps,
             mv_ach_known=mv_ach_known, mv_du_real=mv_du_real, mv_du_real_valid=mv_du_real_valid,
         )
 
@@ -1961,6 +1987,7 @@ class AIOM3Net(nn.Module):
         cv_band: Optional[torch.Tensor] = None,
         cv_sample_id: Optional[torch.Tensor] = None,
         cv_frame_id: Optional[torch.Tensor] = None,
+        cv_age_steps: Optional[torch.Tensor] = None,
         mv_ach_known: Optional[torch.Tensor] = None,
         mv_du_real: Optional[torch.Tensor] = None,
         mv_du_real_valid: Optional[torch.Tensor] = None,
@@ -2110,6 +2137,7 @@ class AIOM3Net(nn.Module):
                 x[:, :, :ncv], x[:, :, ncv:], z_pair, cv_feat, mv_feat_al, cv_mask, mv_mask,
                 state0=belief_state0, mv_weight=mv_weight, freeze_belief=freeze_belief,
                 cv_value=cv_value, cv_band=cv_band, cv_sample_id=cv_sample_id, cv_frame_id=cv_frame_id,
+                cv_age_steps=cv_age_steps,
                 mv_ach_known=ak_in, mv_du_real=dur_in, mv_du_real_valid=duv_in,
             )
             x = torch.cat((h_cv_b, h_mv_b), dim=2)
@@ -2152,6 +2180,7 @@ class AIOM3Net(nn.Module):
         cv_band: Optional[torch.Tensor] = None,
         cv_sample_id: Optional[torch.Tensor] = None,
         cv_frame_id: Optional[torch.Tensor] = None,
+        cv_age_steps: Optional[torch.Tensor] = None,
         mv_ach_known: Optional[torch.Tensor] = None,
         mv_du_real: Optional[torch.Tensor] = None,
         mv_du_real_valid: Optional[torch.Tensor] = None,
@@ -2313,6 +2342,7 @@ class AIOM3Net(nn.Module):
                 cv_band=(cv_band[:, None] if (cv_band is not None and cv_band.ndim == 2) else cv_band),
                 cv_sample_id=(cv_sample_id[:, None] if (cv_sample_id is not None and cv_sample_id.ndim == 2) else cv_sample_id),
                 cv_frame_id=(cv_frame_id[:, None] if (cv_frame_id is not None and cv_frame_id.ndim == 2) else cv_frame_id),
+                cv_age_steps=(cv_age_steps[:, None] if (cv_age_steps is not None and cv_age_steps.ndim == 2) else cv_age_steps),
                 mv_ach_known=ak_st, mv_du_real=dur_st, mv_du_real_valid=duv_st,
             )
             x = torch.cat((h_cv_b, h_mv_b), dim=2)
@@ -2522,6 +2552,45 @@ class AIOM3Controller:
             if cv_sid_raw is not None
             else None
         )
+        cv_age_raw = obs.get("cv_age")
+        if cv_age_raw is not None:
+            age_t = torch.as_tensor(cv_age_raw, device=self.device, dtype=torch.float32)
+            dt_raw = obs.get("dt")
+            dt_t = (
+                torch.as_tensor(dt_raw, device=self.device, dtype=torch.float32)
+                if dt_raw is not None
+                else torch.ones((), device=self.device, dtype=torch.float32)
+            )
+            if age_t.ndim == 1:
+                age_t = age_t[None]
+                dt_t = dt_t.reshape(1)
+            dt_b = dt_t
+            while dt_b.ndim < age_t.ndim - 1:
+                dt_b = dt_b.unsqueeze(-1)
+            if dt_b.ndim == age_t.ndim - 1:
+                dt_b = dt_b.unsqueeze(-1)
+            dt_cv = dt_b.expand_as(age_t).clamp_min(1e-6)
+            if self._units is not None:
+                u_mode = str(self._units).strip().lower()
+                cv_age_t: Optional[torch.Tensor] = age_t if u_mode == "normalized" else (age_t / dt_cv)
+            else:
+                u_lo_t = torch.as_tensor(obs["mv_lo"], device=self.device, dtype=torch.float32)
+                u_hi_t = torch.as_tensor(obs["mv_hi"], device=self.device, dtype=torch.float32)
+                b_raw_t = torch.as_tensor(obs["cv_band"], device=self.device, dtype=torch.float32)
+                cm_chk = cm[None] if cv_f.ndim == 2 else cm
+                mm_chk = mm[None] if cv_f.ndim == 2 else mm
+                if u_lo_t.ndim == 1:
+                    u_lo_t = u_lo_t[None]
+                if u_hi_t.ndim == 1:
+                    u_hi_t = u_hi_t[None]
+                if b_raw_t.ndim == 1:
+                    b_raw_t = b_raw_t[None]
+                mv_bad = (((u_lo_t + 1.0).abs() > 1e-3) | ((u_hi_t - 1.0).abs() > 1e-3)) & (mm_chk > 0.5)
+                cv_bad = ((b_raw_t - 1.0).abs() > 1e-3) & (cm_chk > 0.5)
+                is_norm_row = (~mv_bad.any(dim=-1)) & (~cv_bad.any(dim=-1))
+                cv_age_t = torch.where(is_norm_row.unsqueeze(-1), age_t, age_t / dt_cv)
+        else:
+            cv_age_t = None
         mv_ak_raw = obs.get("mv_ach_known")
         if mv_ak_raw is not None:
             mv_ak_t = (torch.as_tensor(mv_ak_raw, device=self.device, dtype=torch.float32) > 0.5).to(torch.float32)
@@ -2562,6 +2631,8 @@ class AIOM3Controller:
                 cv_frame_t = cv_frame_t[None]
             if cv_sid_t is not None:
                 cv_sid_t = cv_sid_t[None]
+            if cv_age_t is not None and cv_age_t.ndim == 1:
+                cv_age_t = cv_age_t[None]
             if mv_ak_t.ndim == 1:
                 mv_ak_t = mv_ak_t[None]
             if mv_dur_t is not None and mv_dur_t.ndim == 1:
@@ -2655,6 +2726,7 @@ class AIOM3Controller:
                     canonical_sign=s_sign, force_dual=self.physical_slots,
                     freeze_belief=self._freeze_belief,
                     cv_value=cv_val_t, cv_band=cv_band_t, cv_sample_id=cv_sid_t, cv_frame_id=cv_frame_t,
+                    cv_age_steps=cv_age_t,
                     mv_ach_known=mv_ak_t, mv_du_real=mv_dur_t, mv_du_real_valid=mv_duv_t,
                 )
             else:
@@ -2673,6 +2745,7 @@ class AIOM3Controller:
                         cv_value=cv_val_t[b0:b1], cv_band=cv_band_t[b0:b1],
                         cv_sample_id=(cv_sid_t[b0:b1] if cv_sid_t is not None else None),
                         cv_frame_id=(cv_frame_t[b0:b1] if cv_frame_t is not None else None),
+                        cv_age_steps=(cv_age_t[b0:b1] if cv_age_t is not None else None),
                         mv_ach_known=mv_ak_t[b0:b1],
                         mv_du_real=(mv_dur_t[b0:b1] if mv_dur_t is not None else None),
                         mv_du_real_valid=(mv_duv_t[b0:b1] if mv_duv_t is not None else None),
