@@ -564,6 +564,7 @@ def collect_base_and_tree_m2(
     blind_probe_std: float = 0.22,
     base_noise_scale: float = 0.25,
     pair_drop_prob: float = 0.25,
+    pair_sign_prob: float = 0.0,
     replan_every: int = 2,
     relinearize_every: int = 16,
     calm_sync_every: int = 16,
@@ -620,6 +621,42 @@ def collect_base_and_tree_m2(
             ep_pair_keep = torch.where(drop_u[:, None, None], edge_keep, ep_pair_keep)
             has_pair_drop = True
 
+    # Signed multi-CV qualitative prior matrix augmentation (`pair_sign` in {-1, 0, +1}^{ncv x nmv}):
+    # teaches zero-step opposing-sign coupling (same MV pushing one CV +1 and another -1) across
+    # tracked & zone CVs under both pure 2-D sign (gain_sign=0) and combined 1-D+2-D modes.
+    use_ps = torch.zeros(B, device=sim_dev, dtype=torch.bool)
+    zero_gs_ps = torch.zeros(B, device=sim_dev, dtype=torch.bool)
+    has_pair_sign = False
+    if pair_sign_prob > 0.0 and bool(told_sim.any()):
+        use_ps = told_sim & (torch.rand(B, generator=rng).to(sim_dev) < float(pair_sign_prob))
+        if bool(use_ps.any()):
+            zero_gs_ps = use_ps & (torch.rand(B, generator=rng).to(sim_dev) < 0.5)
+            has_pair_sign = True
+
+    def _build_commissioning_pair_sign(b_cur: ProcessBatch, st_cur: Any, orc_cur: AdaptiveCausalOracleM2) -> torch.Tensor:
+        orc_cur.ensure_linearized(b_cur, st_cur, 0)
+        o0 = hflash.observe(b_cur, st_cur, 0, units="normalized", unpaired=False)
+        sr0 = orc_cur.extract_step_response_targets(
+            b_cur,
+            torch.ones((B, nmv), device=sim_dev, dtype=torch.float32),
+            o0["mv_mask"].to(device=sim_dev, dtype=torch.float32),
+            0,
+        )
+        if sr0 is None:
+            return torch.zeros(B, ncv, nmv, device=sim_dev, dtype=b_cur.dtype)
+        g_phys = sr0[0].to(device=sim_dev, dtype=torch.float32)
+        row_max = g_phys.abs().amax(dim=-1, keepdim=True).clamp_min(1.0)
+        valid_e = (
+            (o0["cv_mask"].to(sim_dev)[..., :, None] > 0.5)
+            & (o0["mv_mask"].to(sim_dev)[..., None, :] > 0.5)
+            & (o0["cv_is_dv"].to(sim_dev)[..., :, None] < 0.5)
+        )
+        sig_e = valid_e & (g_phys.abs() > (0.12 * row_max))
+        raw_ps = torch.where(sig_e, g_phys.sign(), torch.zeros_like(g_phys))
+        keep_r = 0.25 + 0.75 * torch.rand((B, 1, 1), generator=rng).to(sim_dev)
+        e_keep = torch.rand((B, ncv, nmv), generator=rng).to(sim_dev) < keep_r
+        return torch.where(use_ps[:, None, None] & e_keep, raw_ps, torch.zeros_like(raw_ps)).to(dtype=b_cur.dtype)
+
     eval_steps_main = max(1, steps - switch_k)
     hold_steps_main, _ = _hold_rollout_losses(batch, steps=eval_steps_main, guard_mode=step_gm)
     hold_full_raw = hold_steps_main.mean(dim=1)
@@ -642,6 +679,7 @@ def collect_base_and_tree_m2(
     oracle.reset(cur_batch)
 
     st = hflash.reset(cur_batch)
+    ep_pair_sign = _build_commissioning_pair_sign(cur_batch, st, oracle) if has_pair_sign else None
     prev_yt = st.yt.clone()
     prev_act_pub = torch.zeros(B, nmv, device=device, dtype=torch.float32)
     pol_state: Optional[PolicyStateM2] = None
@@ -724,6 +762,8 @@ def collect_base_and_tree_m2(
             st = hflash.reset(cur_batch)
             prev_yt = st.yt.clone()
             oracle.reset(cur_batch)
+            if has_pair_sign:
+                ep_pair_sign = _build_commissioning_pair_sign(cur_batch, st, oracle)
             dead.zero_()
             raw_loss_sum.zero_()
             first_term_k.fill_(steps)
@@ -749,7 +789,15 @@ def collect_base_and_tree_m2(
             )
 
         obs_raw = hflash.observe(cur_batch, st, k_env, units="normalized", unpaired=False)
-        if bool(unp_sim.any()) or has_pair_drop:
+        if has_pair_sign and ep_pair_sign is not None:
+            obs = dict(obs_raw)
+            leg_pair = obs_raw["pairing"] * keep_pair[:, None, None] * ep_pair_keep
+            leg_gs = obs_raw["gain_sign"] * keep_pair[:, None]
+            leg_ps = leg_pair * leg_gs[:, None, :]
+            obs["pair_sign"] = torch.where(use_ps[:, None, None], ep_pair_sign, leg_ps)
+            obs["pairing"] = torch.where(use_ps[:, None, None], ep_pair_sign.abs(), leg_pair)
+            obs["gain_sign"] = torch.where(zero_gs_ps[:, None], torch.zeros_like(leg_gs), leg_gs)
+        elif bool(unp_sim.any()) or has_pair_drop:
             obs = dict(obs_raw)
             obs["pairing"] = obs_raw["pairing"] * keep_pair[:, None, None] * ep_pair_keep
             obs["gain_sign"] = obs_raw["gain_sign"] * keep_pair[:, None]
@@ -1027,6 +1075,9 @@ def collect_base_and_tree_m2(
         sub_told_sim = ~sub_unp_sim
         sub_keep_pair = sub_told_sim.to(dtype=sub_batch.dtype)
         sub_ep_pair_keep = ep_pair_keep[rep_idx.to(sim_dev)]
+        sub_use_ps = use_ps[rep_idx.to(sim_dev)] if has_pair_sign else None
+        sub_zero_gs_ps = zero_gs_ps[rep_idx.to(sim_dev)] if has_pair_sign else None
+        sub_ep_pair_sign = ep_pair_sign[rep_idx.to(sim_dev)] if (has_pair_sign and ep_pair_sign is not None) else None
         sub_told_dev = sub_told_sim.to(device=device)
 
         pol_mask_bk = (torch.arange(BK) % K) < K_pol
@@ -1119,7 +1170,15 @@ def collect_base_and_tree_m2(
         for t in range(H_f):
             kt = k0 + t
             obs_all_raw = hflash.observe(sub_batch, sub_st, kt, units="normalized", unpaired=False)
-            if bool(sub_unp_sim.any()) or has_pair_drop:
+            if has_pair_sign and sub_ep_pair_sign is not None and sub_use_ps is not None and sub_zero_gs_ps is not None:
+                obs_all = dict(obs_all_raw)
+                sub_leg_pair = obs_all_raw["pairing"] * sub_keep_pair[:, None, None] * sub_ep_pair_keep
+                sub_leg_gs = obs_all_raw["gain_sign"] * sub_keep_pair[:, None]
+                sub_leg_ps = sub_leg_pair * sub_leg_gs[:, None, :]
+                obs_all["pair_sign"] = torch.where(sub_use_ps[:, None, None], sub_ep_pair_sign, sub_leg_ps)
+                obs_all["pairing"] = torch.where(sub_use_ps[:, None, None], sub_ep_pair_sign.abs(), sub_leg_pair)
+                obs_all["gain_sign"] = torch.where(sub_zero_gs_ps[:, None], torch.zeros_like(sub_leg_gs), sub_leg_gs)
+            elif bool(sub_unp_sim.any()) or has_pair_drop:
                 obs_all = dict(obs_all_raw)
                 obs_all["pairing"] = obs_all_raw["pairing"] * sub_keep_pair[:, None, None] * sub_ep_pair_keep
                 obs_all["gain_sign"] = obs_all_raw["gain_sign"] * sub_keep_pair[:, None]
@@ -3059,6 +3118,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--mech-drift-prob", type=float, default=0.55)
     ap.add_argument("--unpaired", type=float, default=0.22)
     ap.add_argument("--pair-drop-prob", type=float, default=0.25)
+    ap.add_argument("--pair-sign-prob", type=float, default=0.35)
     ap.add_argument("--faults", type=float, default=0.30)
     ap.add_argument("--stock-p", type=float, default=0.35)
     ap.add_argument("--iz-p", type=float, default=0.45)
@@ -3404,6 +3464,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 blind_probe_std=args.blind_probe_std,
                 base_noise_scale=args.base_noise_scale,
                 pair_drop_prob=args.pair_drop_prob,
+                pair_sign_prob=args.pair_sign_prob,
                 replan_every=args.replan_every,
                 relinearize_every=args.relinearize_every,
                 calm_sync_every=args.calm_sync_every,

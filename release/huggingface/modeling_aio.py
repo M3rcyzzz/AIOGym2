@@ -103,15 +103,43 @@ if CONFIG.get('arch') == 'aio_m2_omniplan':
         else:
             p = np.asarray(pairing)
             if p.ndim == 2:
+                if p.shape != (ncv, nmv):
+                    raise ValueError(f"2-D pairing shape {p.shape} != expected {(ncv, nmv)}")
                 pair = p.astype(np.float32)
             else:
                 pair = np.zeros((ncv, nmv), dtype=np.float32)
                 for j, ci in enumerate(p.tolist()):
                     if 0 <= int(ci) < ncv and j < nmv:
                         pair[int(ci), j] = 1.0
-        gs = _arr(sign, (nmv,), 0.0)
+
+        pair_sign = None
+        if sign is not None:
+            s_arr = np.asarray(sign, dtype=np.float32)
+            if s_arr.ndim == 2:
+                if s_arr.shape != (ncv, nmv):
+                    raise ValueError(f"2-D sign shape {s_arr.shape} != expected {(ncv, nmv)}")
+                pair_sign = np.clip(s_arr, -1.0, 1.0).astype(np.float32)
+                pair = np.abs(pair).astype(np.float32)
+                gs = np.zeros((nmv,), dtype=np.float32)
+                for j in range(nmv):
+                    nz = np.flatnonzero(pair[:, j] > 0.5)
+                    if nz.size == 1:
+                        gs[j] = pair_sign[int(nz[0]), j]
+            else:
+                if np.any(pair < 0.0):
+                    raise ValueError(
+                        "Pass signed 2-D coupling matrix via `sign` (shape (ncv, nmv)) "
+                        "rather than combining negative `pairing` with 1-D `sign`."
+                    )
+                gs = _arr(sign, (nmv,), 0.0)
+        else:
+            if np.any(pair < 0.0):
+                pair_sign = np.clip(pair, -1.0, 1.0).astype(np.float32)
+                pair = np.abs(pair).astype(np.float32)
+            gs = np.zeros((nmv,), dtype=np.float32)
+
         sc = _arr(scale, (ncv,), 1.0)
-        return {
+        pkt = {
             'cv_value': y,
             'cv_prev': _arr(previous, (ncv,)),
             'cv_target': _arr(target, (ncv,)),
@@ -138,6 +166,9 @@ if CONFIG.get('arch') == 'aio_m2_omniplan':
             'dt': dt_arr,
             'units': u_mode,
         }
+        if pair_sign is not None:
+            pkt['pair_sign'] = pair_sign
+        return pkt
 
     class Controller:
         """Stateful deployment controller wrapping AIOM2Controller for arbitrary (ncv, nmv)."""

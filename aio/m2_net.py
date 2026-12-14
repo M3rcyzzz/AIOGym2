@@ -193,6 +193,8 @@ def encode_public_obs_m2(
     mv_mask = g("mv_mask")
     pairing = g("pairing")
     gain_sign = g("gain_sign")
+    has_pair_sign = ("pair_sign" in obs) and (obs["pair_sign"] is not None)
+    pair_sign = g("pair_sign") if has_pair_sign else None
 
     unbatched = y.ndim == 1
     if unbatched:
@@ -202,6 +204,8 @@ def encode_public_obs_m2(
         known, age, prio = known[None], age[None], prio[None]
         u, prev_u, u_lo, u_hi, slew = u[None], prev_u[None], u_lo[None], u_hi[None], slew[None]
         mv_mask, pairing, gain_sign = mv_mask[None], pairing[None], gain_sign[None]
+        if pair_sign is not None and pair_sign.ndim == 2:
+            pair_sign = pair_sign[None]
         dt_obs = dt_obs.reshape(1)
 
     dt_b = dt_obs
@@ -229,7 +233,16 @@ def encode_public_obs_m2(
         is_norm_row = (~mv_bad.any(dim=-1)) & (~cv_bad.any(dim=-1))
         age_steps = torch.where(is_norm_row.unsqueeze(-1), age, age / dt_cv)
 
-    pair_clean = pairing * cv_mask[..., :, None] * mv_mask[..., None, :]
+    s_sign = torch.where(gain_sign < -0.5, -torch.ones_like(gain_sign), torch.ones_like(gain_sign))
+    if pair_sign is not None:
+        # Optional signed qualitative prior matrix in physical coordinates ({-1, 0, +1}^{ncv x nmv}):
+        # multiply by `s_sign` so canonical coordinates preserve exact MV sign-mirror equivariance
+        # even when a single MV pushes one CV positively (+1) and another CV negatively (-1).
+        ps_clean = pair_sign.clamp(-1.0, 1.0) * cv_mask[..., :, None] * mv_mask[..., None, :]
+        pair_clean = ps_clean * s_sign[..., None, :]
+    else:
+        ps_clean = None
+        pair_clean = pairing * cv_mask[..., :, None] * mv_mask[..., None, :]
     known_b = known > 0.5
     zero_cv = torch.zeros_like(y)
     stiff = (band / tol).clamp(1.0, 200.0)
@@ -288,7 +301,6 @@ def encode_public_obs_m2(
         * cv_mask[..., None]
     )
 
-    s_sign = torch.where(gain_sign < -0.5, -torch.ones_like(gain_sign), torch.ones_like(gain_sign))
     span = (u_hi - u_lo).clamp_min(1e-9)
     slew_safe = slew.clamp_min(1e-9)
     u_norm = 2.0 * (u - u_lo) / span - 1.0
@@ -307,7 +319,10 @@ def encode_public_obs_m2(
 
     head_lo = (1.0 + u_can).clamp(0.0, 2.0)
     head_hi = (1.0 - u_can).clamp(0.0, 2.0)
-    sign_can = (gain_sign.abs() > 0.5).to(dtype)
+    if ps_clean is not None:
+        sign_can = ((gain_sign.abs() > 0.5) | (ps_clean.abs().amax(dim=-2) > 0.5)).to(dtype)
+    else:
+        sign_can = (gain_sign.abs() > 0.5).to(dtype)
 
     # New M.2 public MV features in slew-step coordinates (exact sign-mirror equivariant!)
     du_slew_can = (((u - prev_u) / slew_safe) * s_sign).clamp(-2.0, 2.0)
@@ -1277,9 +1292,13 @@ class AIOM2Net(nn.Module):
         lead = pairing.shape[:-2]
         ncv, nmv = pairing.shape[-2], pairing.shape[-1]
         N = ncv + nmv
+        # Structural connectivity magnitude: both +1 and -1 coupled edges attend equally in
+        # SpatioTemporalBlockV3's scalar pair_bias / lag_pair_bias, while exact signed values
+        # flow into z_pair through GaplessLagPairMemoryM2.
+        p_mag = pairing.abs()
         ps = pairing.new_zeros(*lead, N, N)
-        ps[..., :ncv, ncv:] = pairing
-        ps[..., ncv:, :ncv] = pairing.transpose(-1, -2)
+        ps[..., :ncv, ncv:] = p_mag
+        ps[..., ncv:, :ncv] = p_mag.transpose(-1, -2)
         return ps
 
     def _embed(
