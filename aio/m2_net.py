@@ -351,15 +351,23 @@ def encode_public_obs_m2(
         log_head_hi_slew,
     ]
     if int(mv_dim) == MF_M3:
-        # Optional inner-loop / actuator realized readback, saturation & confirmation (#275 / #277):
+        # Optional inner-loop / actuator realized readback, saturation & confirmation (#275 / #277 / #306):
         # exact unit-/offset-invariant and odd-symmetric under MV coordinate flip!
         has_ach = ("mv_achieved" in obs) and (obs["mv_achieved"] is not None)
+        has_ak = ("mv_ach_known" in obs) and (obs["mv_ach_known"] is not None)
+        if has_ak:
+            ak_raw = g("mv_ach_known")
+            if unbatched and ak_raw.ndim == 1:
+                ak_raw = ak_raw[None]
+            ak_mask = (ak_raw > 0.5).to(dtype) * mv_mask
+        else:
+            ak_mask = mv_mask if has_ach else torch.zeros_like(mv_mask)
         if has_ach:
             u_ach = g("mv_achieved")
             if unbatched and u_ach.ndim == 1:
                 u_ach = u_ach[None]
-            u_ach_gap = ((2.0 * (u - u_ach) / span) * s_sign).clamp(-4.0, 4.0)
-            u_ach_gap_slew = symlog(((u - u_ach) / slew_safe) * s_sign)
+            u_ach_gap = ((2.0 * (u - u_ach) / span) * s_sign).clamp(-4.0, 4.0) * ak_mask
+            u_ach_gap_slew = symlog(((u - u_ach) / slew_safe) * s_sign) * ak_mask
         else:
             u_ach_gap = torch.zeros_like(u_can)
             u_ach_gap_slew = torch.zeros_like(u_can)
@@ -368,7 +376,7 @@ def encode_public_obs_m2(
             ms_raw = g("mv_sat")
             if unbatched and ms_raw.ndim == 1:
                 ms_raw = ms_raw[None]
-            mv_sat_can = ms_raw.clamp(-1.0, 1.0) * s_sign
+            mv_sat_can = ms_raw.clamp(-1.0, 1.0) * s_sign * (ak_mask if has_ak else mv_mask)
         else:
             mv_sat_can = torch.zeros_like(u_can)
         has_conf = ("mv_confirmed" in obs) and (obs["mv_confirmed"] is not None)

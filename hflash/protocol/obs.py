@@ -410,7 +410,7 @@ def apply_permutation(
         else:
             for k in _MV_1D_KEYS:
                 out[k] = _gather_last(out[k], mv_perm)
-        for opt_k in ("mv_achieved", "mv_sat", "mv_confirmed"):
+        for opt_k in ("mv_achieved", "mv_sat", "mv_confirmed", "mv_ach_known"):
             if opt_k in out and out[opt_k] is not None:
                 out[opt_k] = _gather_last(out[opt_k], mv_perm)
     if row_perm is not None or mv_perm is not None:
@@ -463,6 +463,7 @@ def build_obs(
     mv_achieved: Optional[ArrayLike] = None,
     mv_sat: Optional[ArrayLike] = None,
     mv_confirmed: Optional[ArrayLike] = None,
+    mv_ach_known: Optional[ArrayLike] = None,
 ) -> Obs:
     """Build a semantic `Obs` dict in either dimensionless ('normalized') or engineering ('physical') units.
 
@@ -504,6 +505,8 @@ def build_obs(
             mv_sat = np.asarray(mv_sat, dtype=f)
         if mv_confirmed is not None:
             mv_confirmed = np.asarray(mv_confirmed, dtype=f)
+        if mv_ach_known is not None:
+            mv_ach_known = np.asarray(mv_ach_known, dtype=f)
 
     zero_cv = _zeros_like(y)
     one_cv = _ones_like(y)
@@ -587,6 +590,8 @@ def build_obs(
         obs["mv_sat"] = _sign(mv_sat) * mv_mask
     if mv_confirmed is not None:
         obs["mv_confirmed"] = _where(mv_confirmed > 0.5, one_mv, zero_mv) * mv_mask
+    if mv_ach_known is not None:
+        obs["mv_ach_known"] = _where(mv_ach_known > 0.5, one_mv, zero_mv) * mv_mask
 
     if unpaired:
         obs = apply_unpaired(obs)

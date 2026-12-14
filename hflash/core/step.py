@@ -186,6 +186,7 @@ def observe(
     u_hi_pub = t["uhi"]
     mv_ach_pub: Optional[torch.Tensor] = None
     mv_sat_pub: Optional[torch.Tensor] = None
+    mv_ach_known_pub: Optional[torch.Tensor] = None
     cap = batch.cap
     if cap is not None:
         cap_on = cap.active_at(k)
@@ -199,6 +200,7 @@ def observe(
             mv_ach_pub = torch.where(exp_m, state.xv, state.u)
             raw_sat = state.mv_sat if state.mv_sat is not None else torch.zeros_like(state.u)
             mv_sat_pub = torch.where(exp_m, raw_sat, torch.zeros_like(state.u))
+            mv_ach_known_pub = exp_m.expand_as(state.u).to(state.u.dtype) * c["mvm"]
     obs = build_obs(
         y=state.y,
         prev_y=state.prev_y,
@@ -230,6 +232,7 @@ def observe(
         mv_perm=batch.mv_perm,
         mv_achieved=mv_ach_pub,
         mv_sat=mv_sat_pub,
+        mv_ach_known=mv_ach_known_pub,
     )
     if units == "physical" and apply_phys_map:
         return _apply_phys_map_to_obs(obs, batch)
