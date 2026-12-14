@@ -478,6 +478,58 @@ def expand_dual_mv_inputs(
     return mv_slot, pair_slot, mm_slot, w_slot
 
 
+def _swap_mv_slots(x: torch.Tensor, canonical_sign: torch.Tensor, axis: int) -> torch.Tensor:
+    """Move between current canonical slots `[+can, -can]` and time-invariant physical slots `[+phys, -phys]` (#282).
+
+    Known negative (`canonical_sign < 0`) swaps slot `j <-> nmv + j`, known positive keeps `(j, nmv + j)`,
+    and unknown (`canonical_sign == +1`) keeps both dual slots in physical orientation. Self-inverse.
+    """
+    ax = axis % x.ndim
+    m = int(canonical_sign.shape[-1])
+    if int(x.shape[ax]) != 2 * m:
+        raise ValueError(f"expected two slots per actuator ({2 * m}), got {x.shape[ax]} on axis {ax}")
+    a, b = x.split(m, dim=ax)
+    lead = canonical_sign.shape[:-1]
+    extra_mid = ax - len(lead)
+    if extra_mid < 0:
+        raise ValueError(f"canonical_sign shape {tuple(canonical_sign.shape)} incompatible with axis {ax}")
+    shape = (*lead, *(1,) * extra_mid, m, *(1,) * (x.ndim - 1 - ax))
+    inv = (canonical_sign < 0).to(device=x.device).reshape(shape)
+    return torch.cat((torch.where(inv, b, a), torch.where(inv, a, b)), dim=ax)
+
+
+def _physical_slots(
+    sign: torch.Tensor,
+    mv: torch.Tensor,
+    pairs: torch.Tensor,
+    mask: torch.Tensor,
+    weights: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    return (
+        _swap_mv_slots(mv, sign, -2),
+        _swap_mv_slots(pairs, sign, -1),
+        _swap_mv_slots(mask, sign, -1),
+        _swap_mv_slots(weights, sign, -1),
+    )
+
+
+def _planner_slots(
+    sign: torch.Tensor,
+    x: torch.Tensor,
+    ncv: int,
+    pairs: torch.Tensor,
+    mask: torch.Tensor,
+    weights: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    s = sign[:, None] if (sign.ndim == 2 and x.ndim == 4) else sign
+    return (
+        torch.cat((x[..., :ncv, :], _swap_mv_slots(x[..., ncv:, :], s, -2)), dim=-2),
+        _swap_mv_slots(pairs, s, -2),
+        _swap_mv_slots(mask, sign, -1),
+        _swap_mv_slots(weights, sign, -1),
+    )
+
+
 def collapse_dual_mv_tensor(
     x_slot: torch.Tensor,
     dual_mv: torch.Tensor,
@@ -1290,6 +1342,8 @@ class PolicyStateM2:
     gram_ema: Optional[torch.Tensor]     # (B, nmv, nmv, c_gram)
     layers: list[LayerCacheV3]
     step: int
+    slot_sign: Optional[torch.Tensor] = None  # (B, nmv_phys) canonical sign used while in 1x fast path (#282)
+    last_on: Optional[torch.Tensor] = None    # (B, ncv + nmv_phys) active node mask from 1x fast path (#282)
 
 
 def snapshot_policy_state_m2(
@@ -1348,6 +1402,8 @@ def snapshot_policy_state_m2(
         gram_ema=_cp(state.gram_ema) if state.gram_ema is not None else None,
         layers=layers_cp,
         step=state.step,
+        slot_sign=_cp(state.slot_sign) if state.slot_sign is not None else None,
+        last_on=_cp(state.last_on) if state.last_on is not None else None,
     )
 
 
@@ -1435,23 +1491,52 @@ def clone_expand_policy_state_m2(
         gram_ema=gram,
         layers=layers_new,
         step=state.step,
+        slot_sign=_mv(state.slot_sign[idx]) if state.slot_sign is not None else None,
+        last_on=_mv(state.last_on[idx]) if state.last_on is not None else None,
     )
 
 
-def _expand_gapless_pair_to_dual(gp: Optional[GaplessPairCache], nmv: int) -> Optional[GaplessPairCache]:
+def _pad_and_place_mv_slots(
+    t: torch.Tensor,
+    nmv: int,
+    axis: int,
+    slot_sign: Optional[torch.Tensor],
+) -> torch.Tensor:
+    ax = axis % t.ndim
+    pad_spec = [0] * (2 * (t.ndim - 1 - ax)) + [0, nmv]
+    t2 = F.pad(t, tuple(pad_spec))
+    if slot_sign is not None:
+        t2 = _swap_mv_slots(t2, slot_sign, ax)
+    return t2
+
+
+def _expand_gapless_pair_to_dual(
+    gp: Optional[GaplessPairCache],
+    nmv: int,
+    *,
+    slot_sign: Optional[torch.Tensor] = None,
+) -> Optional[GaplessPairCache]:
     if gp is None or gp.ema.shape[2] == 2 * nmv:
         return gp
     return GaplessPairCache(
-        ema=F.pad(gp.ema, (0, 0, 0, nmv)),
-        km_ring=F.pad(gp.km_ring, (0, 0, 0, 0, 0, nmv)),
+        ema=_pad_and_place_mv_slots(gp.ema, nmv, 2, slot_sign),
+        km_ring=_pad_and_place_mv_slots(gp.km_ring, nmv, 1, slot_sign),
         prev_cv=gp.prev_cv,
-        prev_mv=F.pad(gp.prev_mv, (0, 0, 0, nmv)),
+        prev_mv=_pad_and_place_mv_slots(gp.prev_mv, nmv, 1, slot_sign),
         ptr=gp.ptr,
         filled=gp.filled,
     )
 
 
-def _expand_layer_cache_to_dual(lc: Optional[LayerCacheV3], B: int, ncv: int, nmv: int) -> Optional[LayerCacheV3]:
+def _expand_layer_cache_to_dual(
+    lc: Optional[LayerCacheV3],
+    B: int,
+    ncv: int,
+    nmv: int,
+    *,
+    slot_sign: Optional[torch.Tensor] = None,
+    on_mask: Optional[torch.Tensor] = None,
+) -> Optional[LayerCacheV3]:
     if lc is None:
         return None
     N_old = ncv + nmv
@@ -1459,16 +1544,20 @@ def _expand_layer_cache_to_dual(lc: Optional[LayerCacheV3], B: int, ncv: int, nm
     if lc.k_lag_ring.shape[3] == N_new:
         return lc
     _, H, W, dh = lc.k_ring.shape
-    kr = F.pad(lc.k_ring.reshape(B, N_old, H, W, dh), (0, 0, 0, 0, 0, 0, 0, nmv)).reshape(B * N_new, H, W, dh).contiguous()
-    vr = F.pad(lc.v_ring.reshape(B, N_old, H, W, dh), (0, 0, 0, 0, 0, 0, 0, nmv)).reshape(B * N_new, H, W, dh).contiguous()
-    klr = F.pad(lc.k_lag_ring, (0, 0, 0, nmv))
-    vlr = F.pad(lc.v_lag_ring, (0, 0, 0, nmv))
+    kr_4 = lc.k_ring.reshape(B, N_old, H, W, dh)
+    vr_4 = lc.v_ring.reshape(B, N_old, H, W, dh)
+    kr = torch.cat((kr_4[:, :ncv], _pad_and_place_mv_slots(kr_4[:, ncv:], nmv, 1, slot_sign)), dim=1).reshape(B * N_new, H, W, dh).contiguous()
+    vr = torch.cat((vr_4[:, :ncv], _pad_and_place_mv_slots(vr_4[:, ncv:], nmv, 1, slot_sign)), dim=1).reshape(B * N_new, H, W, dh).contiguous()
+    klr = torch.cat((lc.k_lag_ring[:, :, :, :ncv], _pad_and_place_mv_slots(lc.k_lag_ring[:, :, :, ncv:], nmv, 3, slot_sign)), dim=3)
+    vlr = torch.cat((lc.v_lag_ring[:, :, :, :ncv], _pad_and_place_mv_slots(lc.v_lag_ring[:, :, :, ncv:], nmv, 3, slot_sign)), dim=3)
     W_lag = int(lc.k_lag_ring.shape[2])
     if lc.w_lag_ring is not None:
-        wlr = F.pad(lc.w_lag_ring, (0, nmv))
+        w_src = lc.w_lag_ring
+    elif on_mask is not None:
+        w_src = on_mask.to(device=lc.k_lag_ring.device, dtype=torch.float32)[:, None, :].expand(B, W_lag, N_old).contiguous()
     else:
-        wlr = torch.zeros(B, W_lag, N_new, device=lc.k_lag_ring.device, dtype=torch.float32)
-        wlr[:, :, :N_old] = 1.0
+        w_src = torch.ones(B, W_lag, N_old, device=lc.k_lag_ring.device, dtype=torch.float32)
+    wlr = torch.cat((w_src[:, :, :ncv], _pad_and_place_mv_slots(w_src[:, :, ncv:], nmv, 2, slot_sign)), dim=2)
     return LayerCacheV3(
         k_ring=kr,
         v_ring=vr,
@@ -1481,30 +1570,80 @@ def _expand_layer_cache_to_dual(lc: Optional[LayerCacheV3], B: int, ncv: int, nm
     )
 
 
-def _expand_policy_state_m2_to_dual(state: PolicyStateM2, B: int, ncv: int, nmv: int) -> PolicyStateM2:
+def _expand_gru_h_to_dual(
+    gru_h: torch.Tensor,
+    B: int,
+    ncv: int,
+    nmv: int,
+    *,
+    slot_sign: Optional[torch.Tensor] = None,
+    gru: Optional[nn.GRU] = None,
+    step: int = 0,
+) -> torch.Tensor:
+    nl, _, d = gru_h.shape
     N_old = ncv + nmv
+    N_new = ncv + 2 * nmv
+    gh = gru_h.reshape(nl, B, N_old, d)
+    gh_cv = gh[:, :, :ncv, :]
+    gh_mv = gh[:, :, ncv:, :]
+    if gru is not None and step > 0:
+        with torch.no_grad(), torch.amp.autocast(device_type=gru_h.device.type, enabled=False):
+            _, hz = gru(gru_h.new_zeros(1, int(step), d, dtype=torch.float32), None)
+        h_inactive = hz.to(device=gru_h.device, dtype=gru_h.dtype)[:, :, None, :].expand(nl, B, nmv, d).contiguous()
+    else:
+        h_inactive = torch.zeros_like(gh_mv)
+    if slot_sign is not None:
+        inv = (slot_sign < 0).to(device=gru_h.device)[None, :, :, None]
+        s_pos = torch.where(inv, h_inactive, gh_mv)
+        s_neg = torch.where(inv, gh_mv, h_inactive)
+        gh_mv_2 = torch.cat((s_pos, s_neg), dim=2)
+    else:
+        gh_mv_2 = torch.cat((gh_mv, h_inactive), dim=2)
+    return torch.cat((gh_cv, gh_mv_2), dim=2).reshape(nl, B * N_new, d).contiguous()
+
+
+def _expand_policy_state_m2_to_dual(
+    state: PolicyStateM2,
+    B: int,
+    ncv: int,
+    nmv: int,
+    *,
+    slot_sign: Optional[torch.Tensor] = None,
+    gru: Optional[nn.GRU] = None,
+) -> PolicyStateM2:
     N_new = ncv + 2 * nmv
     if state.ms_ema.e1.shape[1] == N_new:
         return state
-    nl, _, d = state.gru_h.shape
-    gh = F.pad(state.gru_h.reshape(nl, B, N_old, d), (0, 0, 0, nmv)).reshape(nl, B * N_new, d).contiguous()
-    ms = CascadedEMACache(e1=F.pad(state.ms_ema.e1, (0, 0, 0, nmv)), e2=F.pad(state.ms_ema.e2, (0, 0, 0, nmv)))
+    ss = state.slot_sign if slot_sign is None else slot_sign
+    gh = _expand_gru_h_to_dual(state.gru_h, B, ncv, nmv, slot_sign=ss, gru=gru, step=state.step)
+    ms = CascadedEMACache(
+        e1=torch.cat((state.ms_ema.e1[:, :ncv], _pad_and_place_mv_slots(state.ms_ema.e1[:, ncv:], nmv, 1, ss)), dim=1),
+        e2=torch.cat((state.ms_ema.e2[:, :ncv], _pad_and_place_mv_slots(state.ms_ema.e2[:, ncv:], nmv, 1, ss)), dim=1),
+    )
     pipe = (
-        PipeRingCache(mv_ring=F.pad(state.pipe.mv_ring, (0, 0, 0, 0, 0, nmv)), ptr=state.pipe.ptr, filled=state.pipe.filled)
+        PipeRingCache(mv_ring=_pad_and_place_mv_slots(state.pipe.mv_ring, nmv, 1, ss), ptr=state.pipe.ptr, filled=state.pipe.filled)
         if state.pipe is not None
         else None
     )
-    gram = F.pad(state.gram_ema, (0, 0, 0, nmv, 0, nmv)) if state.gram_ema is not None else None
-    layers_new = [_expand_layer_cache_to_dual(lc, B, ncv, nmv) for lc in state.layers]
+    if state.gram_ema is not None:
+        gram = _pad_and_place_mv_slots(_pad_and_place_mv_slots(state.gram_ema, nmv, 1, ss), nmv, 2, ss)
+    else:
+        gram = None
+    layers_new = [
+        _expand_layer_cache_to_dual(lc, B, ncv, nmv, slot_sign=ss, on_mask=state.last_on)
+        for lc in state.layers
+    ]
     return PolicyStateM2(
         gru_h=gh,
         ms_ema=ms,
-        pair0=_expand_gapless_pair_to_dual(state.pair0, nmv),
-        pair_mid=_expand_gapless_pair_to_dual(state.pair_mid, nmv),
+        pair0=_expand_gapless_pair_to_dual(state.pair0, nmv, slot_sign=ss),
+        pair_mid=_expand_gapless_pair_to_dual(state.pair_mid, nmv, slot_sign=ss),
         pipe=pipe,
         gram_ema=gram,
         layers=[lc for lc in layers_new if lc is not None],
         step=state.step,
+        slot_sign=None,
+        last_on=None,
     )
 
 
@@ -1624,18 +1763,35 @@ class AIOM2Net(nn.Module):
         chunk_len: int = 128,
         dual_mv: Optional[torch.Tensor] = None,
         pair_is_signed: bool = True,
+        canonical_sign: Optional[torch.Tensor] = None,
         force_dual: bool = False,
     ) -> tuple[torch.Tensor, CascadedEMACache, GaplessPairCache, PipeRingCache, torch.Tensor]:
         """Compute exact Layer-0 recurrent prefix states `(gru_hn, ms_end, pair0_end, pipe_end, gram_end)`
         in chunks, skipping all Transformer blocks (~20x lower FLOPs/VRAM on 720-step prefixes)."""
         B, T, ncv, _ = cv_feat.shape
         nmv_phys = mv_feat.shape[2]
-        use_dual = (dual_mv is not None) and (bool(force_dual) or bool(dual_mv.any().item()))
+        if canonical_sign is not None and dual_mv is None:
+            raise ValueError("pass dual_mv alongside canonical_sign")
+        sign_changed = (
+            canonical_sign is not None
+            and T > 1
+            and bool((canonical_sign[:, 1:] * canonical_sign[:, :-1] < 0).any().item())
+        )
+        use_dual = (dual_mv is not None) and (
+            bool(force_dual)
+            or bool(dual_mv.any().item())
+            or sign_changed
+            or (pipe_state0 is not None and int(pipe_state0.mv_ring.shape[1]) == 2 * nmv_phys)
+        )
         if use_dual:
             assert dual_mv is not None
             mv_feat, pairing, mv_mask, mv_weight = expand_dual_mv_inputs(
                 mv_feat, pairing, mv_mask, dual_mv, pair_is_signed=pair_is_signed
             )
+            if canonical_sign is not None:
+                mv_feat, pairing, mv_mask, mv_weight = _physical_slots(
+                    canonical_sign, mv_feat, pairing, mv_mask, mv_weight
+                )
         else:
             mv_weight = None
         nmv = mv_feat.shape[2]
@@ -1691,13 +1847,24 @@ class AIOM2Net(nn.Module):
         sync_layers: bool = False,
         dual_mv: Optional[torch.Tensor] = None,
         pair_is_signed: bool = True,
+        canonical_sign: Optional[torch.Tensor] = None,
+        force_dual: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, list[torch.Tensor]]:
         """Full sequence forward -> `(mu, log_std, h_cv, h_mv, z_pair, mus_iter)`."""
         B, T, ncv, _ = cv_feat.shape
         nmv_phys = mv_feat.shape[2]
         mm_phys = mv_mask
+        if canonical_sign is not None and dual_mv is None:
+            raise ValueError("pass dual_mv alongside canonical_sign")
+        sign_changed = (
+            canonical_sign is not None
+            and T > 1
+            and bool((canonical_sign[:, 1:] * canonical_sign[:, :-1] < 0).any().item())
+        )
         use_dual = (dual_mv is not None) and (
-            bool(dual_mv.any().item())
+            bool(force_dual)
+            or bool(dual_mv.any().item())
+            or sign_changed
             or (pipe_state0 is not None and pipe_state0.mv_ring.shape[1] == 2 * nmv_phys)
         )
         if use_dual:
@@ -1706,6 +1873,10 @@ class AIOM2Net(nn.Module):
             mv_feat, pairing, mv_mask, mv_weight = expand_dual_mv_inputs(
                 mv_feat, pairing, mv_mask, dual_b, pair_is_signed=pair_is_signed
             )
+            if canonical_sign is not None:
+                mv_feat, pairing, mv_mask, mv_weight = _physical_slots(
+                    canonical_sign, mv_feat, pairing, mv_mask, mv_weight
+                )
             on_weight: Optional[torch.Tensor] = torch.cat((cv_mask, mv_weight), dim=-1)
         else:
             dual_b = None
@@ -1789,6 +1960,11 @@ class AIOM2Net(nn.Module):
                     x.register_hook(lambda g: (torch.cuda.synchronize(g.device), g)[1])
 
         x = self.final_norm(x) * on[..., None]
+        if use_dual and canonical_sign is not None:
+            assert mv_weight is not None
+            x, z_pair, mv_mask, mv_weight = _planner_slots(
+                canonical_sign, x, ncv, z_pair, mv_mask, mv_weight
+            )
         mu, log_std, h_cv, h_mv, mus = self.planner(
             x[:, :, :ncv], x[:, :, ncv:], z_pair, cv_mask, mv_mask,
             mv_weight=mv_weight, dual_mv=dual_b,
@@ -1811,6 +1987,8 @@ class AIOM2Net(nn.Module):
         *,
         dual_mv: Optional[torch.Tensor] = None,
         pair_is_signed: bool = True,
+        canonical_sign: Optional[torch.Tensor] = None,
+        force_dual: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, PolicyStateM2]:
         """Exact O(W) single-step forward -> `(mu, log_std, h_cv, h_mv, z_pair, new_state)`."""
         B, ncv, _ = cv_feat.shape
@@ -1821,17 +1999,37 @@ class AIOM2Net(nn.Module):
             and state.pipe is not None
             and int(state.pipe.mv_ring.shape[1]) == 2 * nmv_phys
         )
-        want_dual = (dual_mv is not None and bool(dual_mv.any().item())) or state_is_dual
+        if canonical_sign is not None and dual_mv is None:
+            raise ValueError("pass dual_mv alongside canonical_sign")
+        sign_flipped_1x = (
+            not state_is_dual
+            and state is not None
+            and state.slot_sign is not None
+            and canonical_sign is not None
+            and bool((canonical_sign * state.slot_sign.to(device=canonical_sign.device) < 0).any().item())
+        )
+        want_dual = (
+            bool(force_dual)
+            or state_is_dual
+            or sign_flipped_1x
+            or (dual_mv is not None and bool(dual_mv.any().item()))
+        )
         if want_dual:
             if dual_mv is None:
                 dual_b = torch.zeros(B, nmv_phys, device=mv_mask.device, dtype=torch.bool)
             else:
                 dual_b = dual_mv.to(device=mv_mask.device, dtype=torch.bool) & (mv_mask > 0.5)
             if state is not None and not state_is_dual:
-                state = _expand_policy_state_m2_to_dual(state, B, ncv, nmv_phys)
+                state = _expand_policy_state_m2_to_dual(
+                    state, B, ncv, nmv_phys, slot_sign=state.slot_sign, gru=self.gru
+                )
             mv_feat, pairing, mv_mask, mv_weight = expand_dual_mv_inputs(
                 mv_feat, pairing, mv_mask, dual_b, pair_is_signed=pair_is_signed
             )
+            if canonical_sign is not None:
+                mv_feat, pairing, mv_mask, mv_weight = _physical_slots(
+                    canonical_sign, mv_feat, pairing, mv_mask, mv_weight
+                )
             on_weight: Optional[torch.Tensor] = torch.cat((cv_mask[:, None], mv_weight[:, None]), dim=-1)
             mw_step: Optional[torch.Tensor] = mv_weight[:, None]
         else:
@@ -1901,6 +2099,11 @@ class AIOM2Net(nn.Module):
             new_caches.append(nlc)
 
         x = self.final_norm(x) * on[..., None]
+        if want_dual and canonical_sign is not None:
+            assert mv_weight is not None
+            x, z_pair, mv_mask, mv_weight = _planner_slots(
+                canonical_sign, x, ncv, z_pair, mv_mask, mv_weight
+            )
         mu, log_std, h_cv, h_mv, _ = self.planner(
             x[:, 0, :ncv], x[:, 0, ncv:], z_pair[:, 0], cv_mask, mv_mask,
             mv_weight=mv_weight, dual_mv=dual_b,
@@ -1925,6 +2128,8 @@ class AIOM2Net(nn.Module):
                 gram_ema=gram_next,
                 layers=new_caches,
                 step=step + 1,
+                slot_sign=(canonical_sign.detach().clone() if (not want_dual and canonical_sign is not None) else None),
+                last_on=(on[:, 0].detach().clone() if not want_dual else None),
             ),
         )
 
@@ -1956,12 +2161,14 @@ class AIOM2Controller:
         *,
         max_batch: Optional[int] = None,
         sync_every: int = 16,
+        physical_slots: bool = False,
     ) -> None:
         self.net = net
         self.device = device if device is not None else next(net.parameters()).device
         self.amp = bool(amp) and self.device.type == "cuda"
         self.max_batch = max_batch
         self.sync_every = max(0, int(sync_every))
+        self.physical_slots = bool(physical_slots)
         self._state: Optional[PolicyStateM2] = None
         self._states: list[Optional[PolicyStateM2]] = []
         self._prev_act: Optional[torch.Tensor] = None
@@ -2000,6 +2207,7 @@ class AIOM2Controller:
                 mu, _, _, _, _, self._state = self.net.forward_step(
                     cv_f, mv_f, pair, cm, mm, self._state,
                     dual_mv=dual_mv, pair_is_signed=pair_is_signed,
+                    canonical_sign=s_sign, force_dual=self.physical_slots,
                 )
             else:
                 n_chunks = (B + eff_max_b - 1) // eff_max_b
@@ -2012,6 +2220,7 @@ class AIOM2Controller:
                     mu_c, _, _, _, _, st_c = self.net.forward_step(
                         cv_f[b0:b1], mv_f[b0:b1], pair[b0:b1], cm[b0:b1], mm[b0:b1], self._states[ci],
                         dual_mv=dual_mv[b0:b1], pair_is_signed=pair_is_signed,
+                        canonical_sign=s_sign[b0:b1], force_dual=self.physical_slots,
                     )
                     self._states[ci] = st_c
                     mus.append(mu_c)
