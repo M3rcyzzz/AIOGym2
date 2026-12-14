@@ -111,6 +111,10 @@ _PRETRAIN_DIMS: dict[str, tuple[int, int, int, int, int, int, float, bool]] = {
     "microgrid_bess_hx": (9, 5, 8, 1, 1, 9, 5.0, False),
     "exothermic_cstr_direct": (5, 4, 5, 1, 1, 6, 20.0, False),
     "mixing_tank_cascade": (6, 4, 5, 1, 1, 6, 20.0, False),
+    "district_cooling_2z": (7, 7, 10, 1, 1, 11, 20.0, False),
+    "district_cooling_4z": (11, 13, 16, 1, 1, 17, 20.0, False),
+    "district_cooling_6z": (15, 19, 22, 1, 1, 23, 20.0, False),
+    "transport_inventory_net": (12, 8, 11, 1, 1, 12, 15.0, False),
 }
 
 _CONTRIB_SPECS: dict[str, tuple[str, tuple[str, ...], bool, int, int, int, int, int, int, float, bool]] = {
