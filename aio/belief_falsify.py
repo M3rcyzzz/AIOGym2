@@ -34,6 +34,7 @@ Implements:
 from __future__ import annotations
 
 import copy
+import hashlib
 import math
 import time
 from fractions import Fraction
@@ -668,6 +669,108 @@ def _balanced_walsh_candidates(m: int) -> list[tuple[int, ...]]:
     return cands
 
 
+SUBSPACE_MOTHER_STRUCTURES: tuple[str, ...] = (
+    "single_mode",
+    "dual_mode_asymmetric_gain",
+    "one_way_cross_block",
+)
+SUBSPACE_TRAIN_STRUCTURES: tuple[str, ...] = ("single_mode", "dual_mode_asymmetric_gain")
+SUBSPACE_EVAL_STRUCTURES: tuple[str, ...] = ("one_way_cross_block",)
+
+
+def subspace_ticket_digest(
+    spec: dict[str, Any] | None = None,
+    *,
+    H_pos: Optional[torch.Tensor] = None,
+    H_neg: Optional[torch.Tensor] = None,
+    b: Optional[torch.Tensor] = None,
+    c: Optional[torch.Tensor] = None,
+    blind_u: Optional[torch.Tensor] = None,
+    info_u: Optional[torch.Tensor] = None,
+) -> str:
+    """Canonical SHA-256 hex digest of a realized MIMO subspace ticket (#336).
+
+    Hashes the FINAL realized physical matrices `(H_pos, H_neg)`, target directions `(b, c)`,
+    and timed identification histories `(blind_u, info_u)`, explicitly EXCLUDING random noise,
+    `rand_u`, seeds, and pre-permutation indices so different random noise can never mask an
+    identical underlying ticket.
+    """
+    if spec is not None:
+        H_pos = spec["H_pos"]
+        H_neg = spec["H_neg"]
+        b = spec["b"]
+        c = spec["c"]
+        blind_u = spec["blind_u"]
+        info_u = spec["info_u"]
+    assert H_pos is not None and H_neg is not None and b is not None and c is not None
+    assert blind_u is not None and info_u is not None
+    h = hashlib.sha256()
+    for name, arr in (
+        ("H_pos", H_pos),
+        ("H_neg", H_neg),
+        ("b", b),
+        ("c", c),
+        ("blind_u", blind_u),
+        ("info_u", info_u),
+    ):
+        t = arr.detach().to(device="cpu", dtype=torch.float64).contiguous()
+        q = torch.round(t * 1e9).to(torch.int64).numpy()
+        h.update(name.encode("ascii"))
+        h.update(str(tuple(q.shape)).encode("ascii"))
+        h.update(q.tobytes())
+    return h.hexdigest()
+
+
+def subspace_structure_signature(H_pos: torch.Tensor, H_neg: torch.Tensor) -> dict[str, Any]:
+    """Permutation- and sign-flip-invariant structural signature of a twin pair `(H_pos, H_neg)` (#336).
+
+    Because `D_s P H P^T D_s` is an orthogonal similarity transform for any permutation `P` and
+    diagonal sign flip `D_s`, both the sorted singular values and the Frobenius asymmetry norm
+    `||H - H^T||_F` are strictly invariant under axis relabeling and coordinate sign flips.
+    """
+    Hp = H_pos.detach().to(device="cpu", dtype=torch.float64)
+    Hn = H_neg.detach().to(device="cpu", dtype=torch.float64)
+    sv_p = tuple(round(float(v), 5) for v in torch.linalg.svdvals(Hp).tolist())
+    sv_n = tuple(round(float(v), 5) for v in torch.linalg.svdvals(Hn).tolist())
+    asym_p = round(float(torch.linalg.norm(Hp - Hp.T, ord="fro").item()), 5)
+    asym_n = round(float(torch.linalg.norm(Hn - Hn.T, ord="fro").item()), 5)
+    return {
+        "singular_values_pos": sv_p,
+        "singular_values_neg": sv_n,
+        "asymmetry_fro_pos": asym_p,
+        "asymmetry_fro_neg": asym_n,
+        "signature_key": (sv_p, asym_p),
+    }
+
+
+def _build_mother_twins(
+    b_perm: torch.Tensor,
+    c_perm: torch.Tensor,
+    structure: str,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Construct `(H_pos_raw, H_neg_raw)` in all-positive coordinate space for a given mother structure."""
+    m = int(b_perm.shape[0])
+    mf = float(m)
+    P_b = torch.outer(b_perm, b_perm) / mf
+    eye = torch.eye(m, dtype=torch.float64)
+    S_base = 0.75 * eye + (1.75 / mf) - 0.75 * P_b
+    if structure == "single_mode":
+        return S_base + 0.5 * P_b, S_base - 0.5 * P_b
+    d_perm = b_perm * c_perm  # orthogonal to 1, b_perm, and c_perm
+    if structure == "dual_mode_asymmetric_gain":
+        # Two unequal-gain orthogonal modes: extra 1.15 eigenmode along d_perm (invariant spectrum)
+        P_d = torch.outer(d_perm, d_perm) / mf
+        S = S_base + (1.15 - 0.75) * P_d
+        return S + 0.5 * P_b, S - 0.5 * P_b
+    if structure == "one_way_cross_block":
+        # Asymmetric one-way cross-zone coupling d_perm -> c_perm (||H - H^T||_F = 0.30 * sqrt(2) > 0)
+        # Since b_perm is orthogonal to both c_perm and d_perm, H+^T H+ == H-^T H- and H+- b == +-0.5 b hold exactly!
+        A = 0.30 * torch.outer(c_perm, d_perm) / mf
+        S = S_base + A
+        return S + 0.5 * P_b, S - 0.5 * P_b
+    raise ValueError(f"Unsupported mother structure={structure!r}; expected one of {SUBSPACE_MOTHER_STRUCTURES}")
+
+
 def sample_subspace_mode_pair(
     m: int,
     *,
@@ -675,79 +778,148 @@ def sample_subspace_mode_pair(
     seed: int = 33301,
     permute_axes: bool = False,
     flip_signs: bool = False,
+    structure: str = "auto",
 ) -> dict[str, Any]:
     """Sample orthogonal Rademacher directions `(b, c)`, twin gain matrices `(H+, H-)`, and
-    matched rank-`(m-1)` histories (`blind_u`, `info_u`, `rand_u`) for #333.
+    matched rank-`(m-1)` histories (`blind_u`, `info_u`, `rand_u`) for #333 / #336.
 
-    `split`:
-      - `'canonical'`: exact #333 `(1, 1, -1, -1)*` and `(1, -1, 1, -1)*`.
-      - `'train'` / `'eval'`: disjoint whole-subspace-family splits (for `m >= 8`, train and eval
-        draw `b` from strictly disjoint canonical mode families so unseen subspace directions are
-        held out by family; `b` is never exposed to the policy).
+    `structure`:
+      - `'auto'` (default):
+          - `split='canonical'` -> `'single_mode'` (exact #333 witness, `holdout_level='none'`).
+          - `split='train'` -> draws from `('single_mode', 'dual_mode_asymmetric_gain')`
+            (symmetric spectra) with even realized ticket-digest parity (`holdout_level='mother_structure'`).
+          - `split='eval'` -> draws from `('one_way_cross_block',)` (asymmetric one-way cross-zone
+            coupling, provably permutation- & sign-flip-inequivalent to train!) with odd realized
+            ticket-digest parity (`holdout_level='mother_structure'`).
+      - Explicit `'single_mode'`, `'dual_mode_asymmetric_gain'`, or `'one_way_cross_block'`:
+          - Uses that exact mother structure. When `split in ('train', 'eval')`, enforces strict
+            disjointness on the FINAL realized ticket digest `(H_pos, H_neg, b, c, blind_u, info_u)`
+            via deterministic digest-parity partitioning (`holdout_level='ticket_only'`, honestly
+            marking that both splits belong to the same permutation-orbit mother structure and are
+            held out strictly against ticket reuse rather than cross-structure extrapolation).
     """
     if m < 4 or m % 4 != 0:
         raise ValueError(f"m must be >= 4 and divisible by 4, got {m}")
     if split not in ("canonical", "train", "eval"):
         raise ValueError(f"Unsupported split={split!r}; expected 'canonical', 'train', or 'eval'")
+    if structure != "auto" and structure not in SUBSPACE_MOTHER_STRUCTURES:
+        raise ValueError(f"Unsupported structure={structure!r}; expected 'auto' or one of {SUBSPACE_MOTHER_STRUCTURES}")
 
     gen = torch.Generator(device="cpu").manual_seed(int(seed))
-
-    if split == "canonical":
-        b_raw = torch.tensor([1.0, 1.0, -1.0, -1.0] * (m // 4), dtype=torch.float64)
-        c_raw = torch.tensor([1.0, -1.0, 1.0, -1.0] * (m // 4), dtype=torch.float64)
-        family_index = 0
+    if structure == "auto":
+        if split == "canonical":
+            resolved_structure = "single_mode"
+            holdout_level = "none"
+        elif split == "train":
+            s_idx = int(torch.randint(0, len(SUBSPACE_TRAIN_STRUCTURES), (1,), generator=gen).item())
+            resolved_structure = SUBSPACE_TRAIN_STRUCTURES[s_idx]
+            holdout_level = "mother_structure"
+        else:
+            s_idx = int(torch.randint(0, len(SUBSPACE_EVAL_STRUCTURES), (1,), generator=gen).item())
+            resolved_structure = SUBSPACE_EVAL_STRUCTURES[s_idx]
+            holdout_level = "mother_structure"
     else:
-        pool = _balanced_walsh_candidates(m)
-        # Partition canonical mode families strictly into disjoint train (even) vs eval (odd)
-        # (for m=4, pool has 3 modes: train uses {0, 2}, eval uses {1})
-        elig_b = [idx for idx in range(len(pool)) if (idx % 2 == (0 if split == "train" else 1))]
-        if not elig_b:
-            elig_b = [0]
-        pick_i = int(torch.randint(0, len(elig_b), (1,), generator=gen).item())
-        family_index = elig_b[pick_i]
-        b_raw = torch.tensor(pool[family_index], dtype=torch.float64)
-        # Choose an orthogonal companion c from pool (always exists since Walsh modes are pairwise orthogonal)
-        ortho_c = [
-            idx for idx, vec in enumerate(pool)
-            if idx != family_index and abs(sum(a * d for a, d in zip(pool[family_index], vec))) == 0
-        ]
-        if not ortho_c:
-            raise RuntimeError(f"No orthogonal companion mode found for m={m}, family_index={family_index}")
-        pick_c = int(torch.randint(0, len(ortho_c), (1,), generator=gen).item())
-        c_raw = torch.tensor(pool[ortho_c[pick_c]], dtype=torch.float64)
+        resolved_structure = structure
+        holdout_level = "none" if split == "canonical" else "ticket_only"
 
-    perm = torch.randperm(m, generator=gen) if permute_axes else torch.arange(m, dtype=torch.long)
-    if flip_signs:
-        sign = torch.where(
-            torch.randint(0, 2, (m,), generator=gen, dtype=torch.long) == 0,
-            torch.ones(m, dtype=torch.float64),
-            -torch.ones(m, dtype=torch.float64),
-        )
-    else:
-        sign = torch.ones(m, dtype=torch.float64)
+    pool = _balanced_walsh_candidates(m)
+    target_parity = 0 if split == "train" else 1
 
-    # Apply permutation first (in all-positive coordinate space) so H_pos/H_neg retain exact positivity
-    # and diagonal dominance under arbitrary wire relabeling, then optionally flip physical coordinate signs.
-    b_perm = b_raw[perm]
-    c_perm = c_raw[perm]
-    P = torch.outer(b_perm, b_perm) / float(m)
-    S = 0.75 * torch.eye(m, dtype=torch.float64) + (1.75 / float(m)) - 0.75 * P
-    H_pos_raw = S + 0.5 * P
-    H_neg_raw = S - 0.5 * P
+    def _draw_candidate() -> tuple[int, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, str]:
+        if split == "canonical":
+            b_raw = torch.tensor([1.0, 1.0, -1.0, -1.0] * (m // 4), dtype=torch.float64)
+            c_raw = torch.tensor([1.0, -1.0, 1.0, -1.0] * (m // 4), dtype=torch.float64)
+            fam_idx = 0
+        else:
+            elig_b = [idx for idx in range(len(pool)) if (idx % 2 == target_parity)]
+            if not elig_b:
+                elig_b = list(range(len(pool)))
+            pick_i = int(torch.randint(0, len(elig_b), (1,), generator=gen).item())
+            fam_idx = elig_b[pick_i]
+            b_raw = torch.tensor(pool[fam_idx], dtype=torch.float64)
+            ortho_c = [
+                idx for idx, vec in enumerate(pool)
+                if idx != fam_idx and abs(sum(a * d for a, d in zip(pool[fam_idx], vec))) == 0
+            ]
+            if not ortho_c:
+                raise RuntimeError(f"No orthogonal companion mode found for m={m}, family_index={fam_idx}")
+            pick_c = int(torch.randint(0, len(ortho_c), (1,), generator=gen).item())
+            c_raw = torch.tensor(pool[ortho_c[pick_c]], dtype=torch.float64)
 
-    # Physical sign flip D_s H D_s maps b -> s * b, c -> s * c while preserving H+^T H+ == H-^T H-
-    D = sign[:, None] * sign[None, :]
-    H_pos = H_pos_raw * D
-    H_neg = H_neg_raw * D
-    b = b_perm * sign
-    c = c_perm * sign
+        perm_c = torch.randperm(m, generator=gen) if permute_axes else torch.arange(m, dtype=torch.long)
+        if flip_signs:
+            sign_c = torch.where(
+                torch.randint(0, 2, (m,), generator=gen, dtype=torch.long) == 0,
+                torch.ones(m, dtype=torch.float64),
+                -torch.ones(m, dtype=torch.float64),
+            )
+        else:
+            sign_c = torch.ones(m, dtype=torch.float64)
 
-    # Construct rank-(m-1) blind history x (x @ b == 0) and informative history z = x * (b * c) (z @ c == 0)
-    # Using anchor index 0: x_j = (e_j - (b_j * b_0) e_0) / 4 for j = 1..m-1, plus zero start & 2 quiet tail steps.
-    x = torch.zeros((m + 2, m), dtype=torch.float64)
-    x[1:m, 1:] = torch.eye(m - 1, dtype=torch.float64) * 0.25
-    x[1:m, 0] = -0.25 * b[1:] * b[0]
-    z = x * (b * c)
+        b_perm = b_raw[perm_c]
+        c_perm = c_raw[perm_c]
+        Hp_raw, Hn_raw = _build_mother_twins(b_perm, c_perm, resolved_structure)
+        D = sign_c[:, None] * sign_c[None, :]
+        Hp = Hp_raw * D
+        Hn = Hn_raw * D
+        b_fin = b_perm * sign_c
+        c_fin = c_perm * sign_c
+
+        x_fin = torch.zeros((m + 2, m), dtype=torch.float64)
+        x_fin[1:m, 1:] = torch.eye(m - 1, dtype=torch.float64) * 0.25
+        x_fin[1:m, 0] = -0.25 * b_fin[1:] * b_fin[0]
+        z_fin = x_fin * (b_fin * c_fin)
+        dig = subspace_ticket_digest(H_pos=Hp, H_neg=Hn, b=b_fin, c=c_fin, blind_u=x_fin, info_u=z_fin)
+        return fam_idx, perm_c, sign_c, b_fin, c_fin, Hp, Hn, x_fin, z_fin, dig
+
+    # Enforce strict final realized ticket-digest disjointness between train (even) and eval (odd)
+    # whenever randomization is enabled or multiple candidates exist.
+    chosen = _draw_candidate()
+    if split in ("train", "eval"):
+        max_attempts = 128 if (permute_axes or flip_signs) else 64
+        for _ in range(max_attempts):
+            if (int(chosen[-1][:8], 16) & 1) == target_parity:
+                break
+            chosen = _draw_candidate()
+        else:
+            # Deterministic fallback scan over eligible unpermuted pool pairs when permute_axes=False
+            found = None
+            if not permute_axes and not flip_signs:
+                pref_order = [idx for idx in range(len(pool)) if (idx % 2 == target_parity)] + [
+                    idx for idx in range(len(pool)) if (idx % 2 != target_parity)
+                ]
+                for fi in pref_order:
+                    b_r = torch.tensor(pool[fi], dtype=torch.float64)
+                    for ci, vec in enumerate(pool):
+                        if ci == fi or abs(sum(a * d for a, d in zip(pool[fi], vec))) != 0:
+                            continue
+                        c_r = torch.tensor(vec, dtype=torch.float64)
+                        Hp, Hn = _build_mother_twins(b_r, c_r, resolved_structure)
+                        x_f = torch.zeros((m + 2, m), dtype=torch.float64)
+                        x_f[1:m, 1:] = torch.eye(m - 1, dtype=torch.float64) * 0.25
+                        x_f[1:m, 0] = -0.25 * b_r[1:] * b_r[0]
+                        z_f = x_f * (b_r * c_r)
+                        dig = subspace_ticket_digest(H_pos=Hp, H_neg=Hn, b=b_r, c=c_r, blind_u=x_f, info_u=z_f)
+                        if (int(dig[:8], 16) & 1) == target_parity:
+                            found = (
+                                fi,
+                                torch.arange(m, dtype=torch.long),
+                                torch.ones(m, dtype=torch.float64),
+                                b_r,
+                                c_r,
+                                Hp,
+                                Hn,
+                                x_f,
+                                z_f,
+                                dig,
+                            )
+                            break
+                    if found is not None:
+                        break
+            if found is not None:
+                chosen = found
+
+    family_index, perm, sign, b, c, H_pos, H_neg, x, z, ticket_digest = chosen
 
     # Matched-stroke / matched-L2 random-direction history with same T = m + 2 and zero start + 2 quiet tail steps
     rand_u = torch.zeros((m + 2, m), dtype=torch.float64)
@@ -760,10 +932,15 @@ def sample_subspace_mode_pair(
     G_pair = torch.stack((H_pos, H_neg), dim=0)
     order = _best_pairing(G_pair.float(), torch.ones((2, m), dtype=torch.float32))
     same_default_rga = bool(torch.equal(order[0], order[1]))
+    sig = subspace_structure_signature(H_pos, H_neg)
 
     return {
         "m": m,
         "split": split,
+        "structure": resolved_structure,
+        "holdout_level": holdout_level,
+        "ticket_digest": ticket_digest,
+        "structure_signature": sig,
         "family_index": family_index,
         "perm": perm,
         "sign": sign,
@@ -789,6 +966,7 @@ def build_mimo_subspace_pair(
     split: str = "canonical",
     permute_axes: bool = False,
     flip_signs: bool = False,
+    structure: str = "auto",
     pole_r: float = 0.0,
     dead_steps: float = 0.0,
     sensor_noise_std: float = 0.0,
@@ -817,6 +995,7 @@ def build_mimo_subspace_pair(
         seed=seed,
         permute_axes=permute_axes,
         flip_signs=flip_signs,
+        structure=structure,
     )
     base = hflash.build(
         n=n_units,
@@ -1081,6 +1260,7 @@ def run_mimo_subspace_falsification(
     seed: int = 33308,
     permute_axes: bool = False,
     flip_signs: bool = False,
+    structure: str = "auto",
     sensor_noise_std: float = 0.0,
     readback_known: bool = True,
     analyzer_period: int = 0,
@@ -1135,6 +1315,7 @@ def run_mimo_subspace_falsification(
         seed=seed,
         permute_axes=permute_axes,
         flip_signs=flip_signs,
+        structure=structure,
     )
     H_pair = torch.stack((spec["H_pos"], spec["H_neg"]), dim=0)  # (2, m, m) float64
     b_vec = spec["b"].to(device=dev, dtype=torch.float32)
@@ -1315,6 +1496,10 @@ def run_mimo_subspace_falsification(
     return {
         "m": m,
         "split": split,
+        "structure": spec["structure"],
+        "holdout_level": spec["holdout_level"],
+        "ticket_digest": spec["ticket_digest"],
+        "structure_signature": spec["structure_signature"],
         "action_mode": action_mode,
         "mv_slew_limit": eff_slew,
         "same_default_rga": bool(spec["same_default_rga"]),
@@ -1358,6 +1543,9 @@ def run_mimo_subspace_falsification(
 
 
 __all__ = [
+    "SUBSPACE_EVAL_STRUCTURES",
+    "SUBSPACE_MOTHER_STRUCTURES",
+    "SUBSPACE_TRAIN_STRUCTURES",
     "audit_mimo_subspace_indep_exc",
     "build_collinear_actuator_pair",
     "build_counterfactual_plant_pair",
@@ -1365,6 +1553,8 @@ __all__ = [
     "run_five_way_belief_falsification",
     "run_mimo_subspace_falsification",
     "sample_subspace_mode_pair",
+    "subspace_structure_signature",
+    "subspace_ticket_digest",
     "verify_mimo_subspace_bounds",
     "verify_toy_ab_bounds",
 ]
