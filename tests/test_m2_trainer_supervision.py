@@ -494,14 +494,15 @@ def test_246_scale_consistent_oracle_query_on_zone_width_change() -> None:
                 stuck, rate = m2_env._active_actuator_faults(f)
                 active = c["mvm"] * (~stuck)
                 r = ref.clamp_min(1e-12)
-                bkt_idx, slv_u, yf_u = next(
-                    (idx_g, slv_g, bkt["yf"])
-                    for (idx_g, slv_g), bkt in zip(self._solvers, self._bucket_free)
+                s_i, bkt_idx, slv_u = next(
+                    (si, idx_g, slv_g)
+                    for si, (idx_g, slv_g) in enumerate(self._solvers)
                     if i_u in idx_g.tolist()
                 )
+                yf_u = self._gather_solver_y_free(s_i, [bkt["yf"][:, 1:] for bkt in self._bucket_free])
                 loc_u = bkt_idx.tolist().index(i_u)
                 z = deepcopy(slv_u).solve(
-                    (yf_u[:, 1:] - goal[bkt_idx, None]) / r[bkt_idx, None],
+                    (yf_u - goal[bkt_idx, None]) / r[bkt_idx, None],
                     y_target=torch.zeros_like(goal[bkt_idx]),
                     cv_is_tracked=c["trk"][bkt_idx],
                     cv_is_zone=c["zon"][bkt_idx],
@@ -785,6 +786,80 @@ def test_262_oracle_mid_rollout_bucket_regroup_and_sr_expand_isolation() -> None
     r_ns_short = _roll(_make_pair([(0, True), (24, True)]), end=26, calm_sync_every=0, move=0.10)
     r_ns_split = _roll(_make_pair([(0, True), (24, False)]), end=26, calm_sync_every=0, move=0.10)
     _assert_same(r_ns_short, r_ns_split)
+
+
+def test_266_oracle_mt_merged_solver_dispatch_reduction_and_parity() -> None:
+    """#266: AdaptiveCausalOracleM2 merges DMCSolvers by MT grid (max 2 groups on 12x5/16x7, bounded
+    workspace on 48x20) while matching solo per-unit actions & plans and keeping non-replan rows untouched."""
+    from aio.m2_env import OmniPathologyEnvFactory
+    from aio.m2_net import encode_public_obs_m2
+
+    torch.set_num_threads(1)
+    cfg = OmniPathologyEnvFactory(
+        batch_by_size={(4, 2): 96, (12, 5): 96, (24, 10): 48, (48, 20): 16},
+        mech_batch=8,
+        mech_size_weights=((12, 5, 0.45), (24, 10, 0.35), (48, 20, 0.2)),
+    )._export_cfg()
+
+    for key in (20261313, 20261351):
+        b = OmniPathologyEnvFactory._build_from_cfg(cfg, key).batch
+        orc = AdaptiveCausalOracleM2(
+            horizon=80, replan_every=4, relinearize_every=48, calm_sync_every=32,
+            move_suppression=0.9, damped_move_suppression=2.8,
+        )
+        orc.reset(b)
+        st = hflash.reset(b)
+        z0 = torch.zeros_like(st.u)
+        acts, plans = [], []
+        for k in range(5):
+            o = hflash.observe(b, st, k, units="normalized")
+            *_, mm, sg = encode_public_obs_m2(o, z0, device=z0.device, units="normalized")
+            a, p = orc.query(b, st, k, sg, mm)
+            acts.append(a.clone())
+            plans.append(p.clone())
+            st, _ = hflash.step(b, st, z0, k, guard_mode="fixed")
+        assert len(orc._solvers) <= 2 and len(orc._bucket_free) >= 10
+        # Spot-check solo parity across distinct (eff_h, eff_ms) units spanning both MT groups
+        seen: set[tuple[int, float]] = set()
+        picked: list[int] = []
+        for ui, (hu, msu) in enumerate(zip(orc._eff_h_vec.tolist(), orc._eff_ms_vec.tolist())):
+            tk = (int(hu), round(float(msu), 4))
+            if tk not in seen:
+                seen.add(tk)
+                picked.append(ui)
+                if len(picked) >= 6:
+                    break
+        for ui in picked:
+            q1 = b.select_units([ui])
+            c1 = AdaptiveCausalOracleM2(
+                horizon=80, replan_every=4, relinearize_every=48, calm_sync_every=32,
+                move_suppression=0.9, damped_move_suppression=2.8,
+            )
+            c1.reset(q1)
+            s1 = hflash.reset(q1)
+            z1 = torch.zeros_like(s1.u)
+            for k in range(5):
+                o1 = hflash.observe(q1, s1, k, units="normalized")
+                *_, m1, sg1 = encode_public_obs_m2(o1, z1, device=z1.device, units="normalized")
+                a1, p1 = c1.query(q1, s1, k, sg1, m1)
+                assert float((a1[0] - acts[k][ui]).abs().max().item()) < 1e-5
+                assert float((p1[0] - plans[k][ui]).abs().max().item()) < 1e-5
+                s1, _ = hflash.step(q1, s1, z1, k, guard_mode="fixed")
+
+    # Wide 48x20 workspace cap check: per-solver A_X float64 buffer never exceeds 64 MiB
+    b48, = build_suite_batches("synth-48x20", n_units=16, n_windows=1, seed=503001, device="cpu")
+    orc48 = AdaptiveCausalOracleM2(horizon=80, replan_every=4)
+    orc48.reset(b48)
+    s48 = hflash.reset(b48)
+    z48 = torch.zeros_like(s48.u)
+    o48 = hflash.observe(b48, s48, 0, units="normalized")
+    *_, mm48, sg48 = encode_public_obs_m2(o48, z48, device=z48.device, units="normalized")
+    a48, p48 = orc48.query(b48, s48, 0, sg48, mm48)
+    assert torch.isfinite(a48).all() and torch.isfinite(p48).all()
+    for idx_g, slv_g in orc48._solvers:
+        ax_bytes = int(slv_g._A_X.numel() * slv_g._A_X.element_size())
+        assert ax_bytes <= 64 * 1024 * 1024 or int(idx_g.numel()) == 1
+
 
 
 

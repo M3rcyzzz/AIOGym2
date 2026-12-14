@@ -35,6 +35,7 @@ from hflash.control.dmc import (
     StepResponseModel,
     _permute_cv,
     _permute_mv,
+    _select_move_times,
     effective_horizon,
     step_responses,
 )
@@ -559,6 +560,7 @@ class AdaptiveCausalOracleM2:
         self._sr: Optional[StepResponseModel] = None
         self._solver: Optional[DMCSolver] = None
         self._solvers: list[tuple[torch.Tensor, DMCSolver]] = []
+        self._solver_meta: list[dict[str, Any]] = []
         self._bucket_free: list[dict[str, Any]] = []
         self._eff_h_vec: Optional[torch.Tensor] = None
         self._eff_ms_vec: Optional[torch.Tensor] = None
@@ -631,6 +633,7 @@ class AdaptiveCausalOracleM2:
         self._sr = None
         self._solver = None
         self._solvers = []
+        self._solver_meta = []
         self._bucket_free = []
         self._S_sh = None
         self._Sdq_sh = None
@@ -812,6 +815,18 @@ class AdaptiveCausalOracleM2:
         self._last_step_k = int(k)
         return out_yfs
 
+    def _gather_solver_y_free(self, solver_i: int, y_free_buckets: Sequence[torch.Tensor]) -> torch.Tensor:
+        """Assemble `(Bg, P_max, ncv)` free-response tensor for merged MT-grid solver `solver_i` (#266)."""
+        meta = self._solver_meta[solver_i]
+        direct_bkt = meta["direct_bkt"]
+        if direct_bkt is not None:
+            return y_free_buckets[direct_bkt]
+        ref = y_free_buckets[meta["gather"][0][0]]
+        yf_g = ref.new_zeros((meta["Bg"], meta["P_max"], ref.shape[-1]))
+        for bkt_i, src_loc, dst_loc, P_bkt in meta["gather"]:
+            yf_g[dst_loc, :P_bkt] = y_free_buckets[bkt_i][src_loc]
+        return yf_g
+
     def _rebuild_solver_from_sr(
         self, batch: ProcessBatch, fz_use: Optional[ProcessBatch], state: SimState, k: int
     ) -> None:
@@ -821,9 +836,12 @@ class AdaptiveCausalOracleM2:
         max_sr_h = sr.S_pub.shape[1] - 1
         h_list = [min(int(v), max_sr_h) for v in self._eff_h_vec.detach().cpu().tolist()]
         ms_list = [round(float(v), 6) for v in self._eff_ms_vec.detach().cpu().tolist()]
-        buckets: dict[tuple[int, float], list[int]] = {}
-        for u_i, key in enumerate(zip(h_list, ms_list)):
-            buckets.setdefault(key, []).append(u_i)
+
+        # 1. Free-response buckets stay strictly grouped by exact integer `P` (#256/#262) so every
+        # unit keeps its exact free-response recursion and per-row history across mid-rollout regroups.
+        free_buckets_map: dict[int, list[int]] = {}
+        for u_i, h_u in enumerate(h_list):
+            free_buckets_map.setdefault(h_u, []).append(u_i)
 
         old_bkt_by_unit: dict[int, tuple[int, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]] = {}
         for ob in self._bucket_free:
@@ -840,24 +858,15 @@ class AdaptiveCausalOracleM2:
                         ob["prev_d"][loc_i] if ob.get("prev_d") is not None else None,
                     )
 
-        solvers: list[tuple[torch.Tensor, DMCSolver]] = []
         bucket_free: list[dict[str, Any]] = []
+        unit_to_free_loc: dict[int, tuple[int, int, int]] = {}  # u_i -> (bkt_i, loc_i, Pg)
         dt_y = state.yt.dtype
         integ_all = sr.integ.to(dev)
         has_dq = (sr.Sd.shape[-1] + sr.Sq.shape[-1]) > 0
-        for (h_g, ms_g), u_idxs in buckets.items():
+        for bkt_i, (Pg, u_idxs) in enumerate(free_buckets_map.items()):
             idx_g = torch.tensor(u_idxs, dtype=torch.long, device=dev)
-            slv_g = DMCSolver(
-                sr.S_pub[idx_g, : h_g + 1],
-                horizon=h_g,
-                move_suppression=ms_g,
-                zone_backoff=self.zone_backoff,
-                use_steady_layer=True,
-                integ=sr.integ[idx_g],
-                zone_weight_ratio=sr.zone_weight_ratio_pub[idx_g],
-            )
-            solvers.append((idx_g, slv_g))
-            Pg = slv_g.P
+            for loc_i, u_i in enumerate(u_idxs):
+                unit_to_free_loc[int(u_i)] = (bkt_i, loc_i, Pg)
             S_sh_g = _shift_step_response(sr.S[idx_g, : Pg + 1].to(dev, dt_y), Pg, integ_all[idx_g])
             if has_dq:
                 Sdq_g = torch.cat((sr.Sd[idx_g, : Pg + 1], sr.Sq[idx_g, : Pg + 1]), dim=-1).to(dev, dt_y)
@@ -908,7 +917,94 @@ class AdaptiveCausalOracleM2:
                 }
             )
 
+        # 2. Merge DMCSolvers across units sharing the EXACT same MT decision grid (#266), keeping
+        # exact per-unit horizon `horizon_vec` and `move_suppression` with a bounded 64 MiB A_X workspace!
+        mt_groups: dict[tuple[int, ...], list[int]] = {}
+        for u_i, h_u in enumerate(h_list):
+            mt_groups.setdefault(_select_move_times(h_u), []).append(u_i)
+
+        solvers: list[tuple[torch.Tensor, DMCSolver]] = []
+        solver_meta: list[dict[str, Any]] = []
+        t_plan_ar = torch.arange(self._h_plan, device=dev, dtype=torch.long)
+        max_ws_bytes = 64 * 1024 * 1024
+        ncv_s, nmv_s = int(sr.S_pub.shape[2]), int(sr.S_pub.shape[3])
+
+        for mt_key, mt_units in mt_groups.items():
+            # Sort units by horizon inside each MT group so workspace chunks minimize P_max padding!
+            mt_sorted = sorted(mt_units, key=lambda u: (h_list[u], u))
+            m_len = len(mt_key)
+            pos = 0
+            while pos < len(mt_sorted):
+                # Greedily grow chunk while keeping `chunk_len * P_max * ncv * M * nmv * 8 <= 64 MiB`
+                end = pos + 1
+                while end < len(mt_sorted):
+                    cand_pmax = h_list[mt_sorted[end]]
+                    cand_bytes = (end - pos + 1) * cand_pmax * ncv_s * m_len * nmv_s * 8
+                    if cand_bytes > max_ws_bytes:
+                        break
+                    end += 1
+                u_idxs = mt_sorted[pos:end]
+                pos = end
+
+                idx_g = torch.tensor(u_idxs, dtype=torch.long, device=dev)
+                h_chunk = [h_list[u] for u in u_idxs]
+                ms_chunk = [ms_list[u] for u in u_idxs]
+                P_max_g = max(h_chunk)
+                hv_g = torch.tensor(h_chunk, dtype=torch.long, device=dev)
+                msv_g = (
+                    ms_chunk[0]
+                    if len(set(ms_chunk)) == 1
+                    else torch.tensor(ms_chunk, dtype=torch.float64, device=dev)
+                )
+                slv_g = DMCSolver(
+                    sr.S_pub[idx_g, : P_max_g + 1],
+                    horizon=P_max_g,
+                    horizon_vec=hv_g,
+                    move_suppression=msv_g,
+                    zone_backoff=self.zone_backoff,
+                    use_steady_layer=True,
+                    integ=sr.integ[idx_g],
+                    zone_weight_ratio=sr.zone_weight_ratio_pub[idx_g],
+                )
+                solvers.append((idx_g, slv_g))
+
+                # Build fast gather plan from `bucket_free` into this solver chunk
+                by_bkt: dict[int, tuple[list[int], list[int], int]] = {}
+                for dst_i, u_i in enumerate(u_idxs):
+                    bkt_i, src_i, P_bkt = unit_to_free_loc[int(u_i)]
+                    if bkt_i not in by_bkt:
+                        by_bkt[bkt_i] = ([], [], P_bkt)
+                    by_bkt[bkt_i][0].append(src_i)
+                    by_bkt[bkt_i][1].append(dst_i)
+
+                direct_bkt: Optional[int] = None
+                if len(by_bkt) == 1:
+                    only_bkt, (srcs, dsts, P_bkt) = next(iter(by_bkt.items()))
+                    if P_bkt == P_max_g and len(srcs) == int(bucket_free[only_bkt]["idx"].numel()) and srcs == dsts:
+                        direct_bkt = only_bkt
+                gather_specs = [
+                    (
+                        bkt_i,
+                        torch.tensor(srcs, dtype=torch.long, device=dev),
+                        torch.tensor(dsts, dtype=torch.long, device=dev),
+                        P_bkt,
+                    )
+                    for bkt_i, (srcs, dsts, P_bkt) in by_bkt.items()
+                ]
+                mt_t = torch.tensor(tuple(slv_g.MT), device=dev, dtype=torch.long)
+                j_idx_g = (torch.searchsorted(mt_t, t_plan_ar, right=True) - 1).clamp_min(0)
+                solver_meta.append(
+                    {
+                        "Bg": len(u_idxs),
+                        "P_max": P_max_g,
+                        "direct_bkt": direct_bkt,
+                        "gather": gather_specs,
+                        "j_idx": j_idx_g,
+                    }
+                )
+
         self._solvers = solvers
+        self._solver_meta = solver_meta
         self._bucket_free = bucket_free
         self._solver = solvers[0][1]
         self._S_sh = bucket_free[0]["S_sh"]
@@ -1042,9 +1138,10 @@ class AdaptiveCausalOracleM2:
             mvm_eff = c["mvm"] * (~stick_mv).to(fz.dtype)
 
             plan_new = torch.zeros((self._h_plan, batch.n, batch.nmv), dtype=state.u.dtype, device=dev)
-            for (idx_g, slv_g), yf_g in zip(self._solvers, y_free_buckets):
+            for s_i, (idx_g, slv_g) in enumerate(self._solvers):
                 if not bool(unit_need_solve[idx_g].any().item()):
                     continue
+                yf_g = self._gather_solver_y_free(s_i, y_free_buckets)
                 y_free_rel_g = (yf_g - tgt[idx_g, None, :]) / scale_ref[idx_g, None, :]
                 X_g = slv_g.solve(
                     y_free_rel_g,
@@ -1065,8 +1162,7 @@ class AdaptiveCausalOracleM2:
                     torch.maximum(state.u[idx_g, None, :] + X_g * slew[idx_g, None, :], t_task["ulo"][idx_g, None, :]),
                     t_task["uhi"][idx_g, None, :],
                 )
-                mt_g = torch.tensor(tuple(slv_g.MT), device=dev, dtype=torch.long)
-                j_idx_g = (torch.searchsorted(mt_g, torch.arange(self._h_plan, device=dev), right=True) - 1).clamp_min(0)
+                j_idx_g = self._solver_meta[s_i]["j_idx"]
                 plan_new[:, idx_g, :] = u_knots_g[:, j_idx_g, :].transpose(0, 1).contiguous()
             if self._plan_u is None or bool(unit_need_solve.all().item()):
                 self._plan_u = plan_new
