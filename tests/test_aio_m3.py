@@ -375,3 +375,206 @@ def test_explicit_obs_units_isolation_and_controller_inplace_safety():
                 sent.zero_()
                 a_mut.zero_()  # mutate returned tensor in-place!
             st, _ = hflash.step(b, st, sent.to(b.dtype), k)
+
+
+def test_265_m3_world_pred_band_alignment_legacy_conversion_and_no_double_scale(tmp_path):
+    """#265: Align M.3 DeployableWorldHeadM3 to observation-bandwidth `dy/band` units, convert legacy
+    `dy/tol` checkpoints via unclipped `raw_band_over_tol`, keep M.2 PublicWorldTTTHead untouched,
+    and avoid double-scaling legacy already-adapted resumable bundles."""
+    import copy
+    import sys
+    import torch.nn.functional as F
+    import hflash
+    from hflash.bench.suites import build_suite_batches
+    from hflash.protocol.obs import build_obs
+    from aio import m2_train as tr
+    from aio.field_adapt import FieldTelemetryRecorder, OnlineFieldLearner, _resumable_bundle_digest
+    from aio.m2_net import AIOM2Net, AuxWorldHeadsM2
+    from aio.nodiff_env import ReadyBatch
+
+    torch.set_num_threads(1)
+    cpu = torch.device("cpu")
+
+    def _run_handover(units: str, band: float, *, mode: str, head_units: str):
+        net = AIOM3Net(
+            d=48, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2,
+            window=96, lags=(1, 2, 4, 8, 16), max_lag=16, world_pred_units=head_units,
+        ).eval()
+        delta_phys = 2.0 if mode == "tracked" else 4.0
+        delta_head = delta_phys if head_units == "tol" else (delta_phys / band)
+        with torch.no_grad():
+            for p in net.world_pred.parameters():
+                p.zero_()
+            net.world_pred.edge_sens[-1].bias.fill_(8.0 * torch.atanh(torch.tensor(delta_head / 8.0)))
+        learner = OnlineFieldLearner(net, device=cpu)
+        e = torch.ones(1, 1)
+        z = e * 0.0
+
+        def _rec(request: float):
+            rec = FieldTelemetryRecorder(units=units, action_source="confirmed_command")
+            for k in range(17):
+                a = request if k == 0 else 0.0
+                if mode == "tracked":
+                    val = lambda j: -2.0 * e + 2.0 * request * (j > 0) * e
+                    lo, hi, is_t, is_z = -20.0 * e, 20.0 * e, e, z
+                else:
+                    val = lambda j: -5.0 * e + 4.0 * request * (j > 0) * e
+                    lo, hi, is_t, is_z = -band * e, band * e, z, e
+                pos = lambda j: 0.5 * e + 0.1 * request * (j > 0) * e
+                obs = build_obs(
+                    y=val(k), prev_y=val(k - 1), target=z, prev_target=z, lo=lo, hi=hi,
+                    scale=band * e, tol=e, cv_mask=e, cv_is_tracked=is_t, cv_is_zone=is_z,
+                    cv_is_dv=z, cv_known=e, cv_age=z, cv_priority=e,
+                    u=pos(k), prev_u=pos(k - 1), u_lo=z, u_hi=e, slew=0.1 * e,
+                    mv_mask=e, pairing=e[:, None], gain_sign=e, dt=e[0], units=units,
+                )
+                rec.record(obs, a * e, step_index=k)
+            return rec.build_episode()
+
+        h = torch.zeros(1, 17, 1, 48)
+        p = torch.zeros(1, 17, 1, 1, 16)
+        with torch.no_grad():
+            ep0, ep1 = _rec(0.0), _rec(1.0)
+            c0 = float(learner._compute_imagined_cost(ep0, h[:, :1], p[:, :1], ep0.a_can[:, :1], 0, 1))
+            c1 = float(learner._compute_imagined_cost(ep1, h[:, :1], p[:, :1], ep1.a_can[:, :1], 0, 1))
+            aud = learner._compute_ttt_loss_audit(ep1, h, p, ep1.a_can, 0, 17, require_fresh_response=True)
+        assert c1 < c0 and abs(c1 - 0.040) < 1e-4
+        assert max(aud["horizon_loss_sum"]) < 1e-5
+
+    # 1. Tracked + zone handover across normalized/physical, new 'band' & legacy 'tol', and unclipped ratios (0.25, 500)
+    for u in ("normalized", "physical"):
+        for b in (1.0, 4.0):
+            _run_handover(u, b, mode="tracked", head_units="band")
+            _run_handover(u, b, mode="tracked", head_units="tol")
+            _run_handover(u, b, mode="zone", head_units="band")
+            _run_handover(u, b, mode="zone", head_units="tol")
+        _run_handover(u, 0.25, mode="tracked", head_units="tol")
+        _run_handover(u, 500.0, mode="tracked", head_units="tol")
+
+    # 2. Legacy checkpoint (missing `world_pred_units` in policy_cfg) loads as 'tol'; new checkpoint loads as 'band'
+    net_new = AIOM3Net(d=48, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2, window=32, lags=(1, 2, 4, 8), max_lag=8).eval()
+    ck_new = tmp_path / "m3_new.pt"
+    save_aio_m3_ckpt(str(ck_new), net_new)
+    ld_new, _ = load_aio_m3_policy(str(ck_new), device=cpu)
+    assert ld_new.world_pred_units == "band" and ld_new.world_pred.output_units == "band"
+
+    ck_old = tmp_path / "m3_legacy.pt"
+    raw_ck = torch.load(str(ck_new), map_location="cpu", weights_only=False)
+    raw_ck["policy_cfg"].pop("world_pred_units", None)
+    torch.save(raw_ck, str(ck_old))
+    ld_old, _ = load_aio_m3_policy(str(ck_old), device=cpu)
+    assert ld_old.world_pred_units == "tol" and ld_old.world_pred.output_units == "tol"
+
+    # 3. M.2 from-scratch PublicWorldTTTHead stays 'band' and is NEVER rescaled
+    m2 = AIOM2Net(d=48, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2, window=32, lags=(1, 2, 4, 8), max_lag=8).eval()
+    l_m2 = OnlineFieldLearner(m2, device=cpu)
+    assert getattr(l_m2.ttt_head, "output_units", None) == "band"
+    with torch.no_grad():
+        for p in l_m2.ttt_head.parameters():
+            p.zero_()
+        l_m2.ttt_head.edge_sens[-1].bias.fill_(8.0 * torch.atanh(torch.tensor(0.5 / 8.0)))  # dy/band = +0.5 for band=4
+    e, z = torch.ones(1, 1), torch.zeros(1, 1)
+    rec_m2 = FieldTelemetryRecorder(units="physical", action_source="confirmed_command")
+    for k in range(17):
+        a = 1.0 if k == 0 else 0.0
+        y_k = -2.0 * e + 2.0 * (k > 0) * e
+        y_p = -2.0 * e + 2.0 * (k - 1 > 0) * e
+        u_k = 0.5 * e + 0.1 * (k > 0) * e
+        u_p = 0.5 * e + 0.1 * (k - 1 > 0) * e
+        obs = build_obs(
+            y=y_k, prev_y=y_p, target=z, prev_target=z, lo=-20.0 * e, hi=20.0 * e,
+            scale=4.0 * e, tol=e, cv_mask=e, cv_is_tracked=e, cv_is_zone=z,
+            cv_is_dv=z, cv_known=e, cv_age=z, cv_priority=e,
+            u=u_k, prev_u=u_p, u_lo=z, u_hi=e, slew=0.1 * e,
+            mv_mask=e, pairing=e[:, None], gain_sign=e, dt=e[0], units="physical",
+        )
+        rec_m2.record(obs, a * e, step_index=k)
+    ep_m2 = rec_m2.build_episode()
+    with torch.no_grad():
+        c_m2 = float(l_m2._compute_imagined_cost(ep_m2, torch.zeros(1, 1, 1, 48), torch.zeros(1, 1, 1, 1, 16), ep_m2.a_can[:, :1], 0, 1))
+    assert abs(c_m2 - 0.040) < 1e-4
+
+    # 4. Legacy pre-#265 resumable bundle (missing `ttt_head_units`) already fine-tuned on-site avoids double-scaling!
+    l_tol_src = OnlineFieldLearner(copy.deepcopy(ld_old), device=cpu)
+    st_bundle = l_tol_src.export_resumable_state()
+    assert st_bundle["ttt_head_units"] == "tol"
+    # Simulate a legacy bundle saved after on-site band-coordinate fine-tuning (no `ttt_head_units` key)
+    st_legacy = copy.deepcopy(st_bundle)
+    st_legacy.pop("ttt_head_units", None)
+    st_legacy["version"] = 1
+    st_legacy["bundle_digest"] = _resumable_bundle_digest(st_legacy)
+    l_tol_dst = OnlineFieldLearner(copy.deepcopy(ld_old), device=cpu)
+    l_tol_dst.load_resumable_state(st_legacy)
+    assert l_tol_dst.ttt_head.output_units == "band"
+
+    # 5. Real collect_base_and_tree_m2 -> train_base_step_m2 vs FieldTelemetryRecorder target parity on synth-12x5!
+    seed, T, B = 509419, 48, 8
+    torch.manual_seed(seed + 8001)
+    net_a = AIOM3Net(d=48, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2, window=96, lags=(1, 2, 4, 8, 16), max_lag=16).eval()
+    aux = AuxWorldHeadsM2(d=48, d_pair_in=16)
+    q, = build_suite_batches("synth-12x5", n_units=B, n_windows=1, seed=seed, device="cpu")
+    batch = ReadyBatch(batch=q, teacher=None, dims=(q.ncv, q.nmv), is_mech=False, seed=seed, stay_windows=1, unpaired=torch.zeros(B, dtype=torch.bool))
+    ref = tr.extract_privileged_snapshot
+    clean = []
+
+    def _obs_hook(b, s, prev, k, **kw):
+        out = ref(b, s, prev, k, **kw)
+        d = s.clone()
+        d.y.copy_(d.yt)
+        d.prev_y.copy_(prev)
+        d.bad.zero_()
+        d.dropped.zero_()
+        d.age.zero_()
+        clean.append(hflash.observe(b, d, k, units="physical", apply_phys_map=False))
+        return out
+
+    tr.extract_privileged_snapshot = _obs_hook
+    try:
+        ep = tr.collect_base_and_tree_m2(
+            batch, net_a, steps=T, device=cpu, amp=False, mode="prbs", pair_drop_prob=0.0,
+            do_tree=False, rng=torch.Generator().manual_seed(seed + 83), sim_device="cpu",
+        )
+    finally:
+        tr.extract_privileged_snapshot = ref
+
+    pre, fields = {}, {}
+    orig_sl1 = F.smooth_l1_loss
+
+    def _sl1_hook(x, y, *args, **kw):
+        caller = sys._getframe(1)
+        fn = caller.f_code.co_name
+        loc = caller.f_locals
+        if fn == "train_base_step_m2" and "dy_t_w" in loc and loc["dy_t_w"] is y:
+            pre[int(loc["h_off_w"])] = (y.detach().clone(), loc["valid_w"].detach().clone())
+        if fn == "_compute_ttt_loss_audit" and loc.get("dy_true") is y:
+            fields[int(loc["h_off"])] = (y.detach().clone(), loc["valid"].detach().clone() > 0.0)
+        return orig_sl1(x, y, *args, **kw)
+
+    F.smooth_l1_loss = _sl1_hook
+    try:
+        opt = torch.optim.SGD([*net_a.parameters(), *aux.parameters()], lr=0.0)
+        tr.train_base_step_m2(
+            net_a, copy.deepcopy(net_a), aux, opt, ep, chunk_len=T, micro_batch=B,
+            oracle_coef=1.0, world_coef=0.55, plan_coef=0.85, tr_coef=0.0, amp=False, device=cpu,
+        )
+        learner_a = OnlineFieldLearner(net_a, device=cpu)
+        rec_a = FieldTelemetryRecorder(units="physical")
+        for k, o in enumerate(clean):
+            sg = torch.where(o["gain_sign"] < -0.5, -1.0, 1.0)
+            rec_a.record(o, sg * ep["a_exec"][:, k].float(), step_index=k)
+        tape = rec_a.build_episode()
+        with torch.no_grad():
+            learner_a._compute_ttt_loss_audit(
+                tape, torch.zeros(B, T, q.ncv, 48), torch.zeros(B, T, q.ncv, q.nmv, 16),
+                tape.a_can, 0, T, require_fresh_response=True, controlled_only=True,
+            )
+    finally:
+        F.smooth_l1_loss = orig_sl1
+
+    for h_off in (1, 4, 16):
+        a, on = pre[h_off]
+        b_t, valid = fields[h_off]
+        active = on & valid & (a.abs() < 19.99) & (b_t.abs() < 19.99)
+        assert int(active.sum().item()) > 0
+        assert float((a - b_t).abs()[active].max().item()) < 1e-4
+

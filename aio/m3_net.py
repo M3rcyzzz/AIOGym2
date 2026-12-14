@@ -211,21 +211,43 @@ class CausalSurpriseModuleM3(nn.Module):
 # ==============================================================================
 # 2. Pre-Calibrated Deployable Multi-Horizon Public World Predictor (`DeployableWorldHeadM3`)
 # ==============================================================================
+WORLD_PRED_UNITS_BAND: str = "band"
+WORLD_PRED_UNITS_TOL: str = "tol"
+VALID_WORLD_PRED_UNITS: tuple[str, ...] = (WORLD_PRED_UNITS_BAND, WORLD_PRED_UNITS_TOL)
+
+
 class DeployableWorldHeadM3(nn.Module):
     """Built-in pure-neural multi-horizon public dynamics predictor `[dy_{+1}, dy_{+4}, dy_{+16}]`.
 
     Pretrained across ALL synthetic & mechanistic plants on 100% public CV increments so on-site
     zero-Oracle Test-Time Training (`OnlineFieldLearner`) starts pre-calibrated at step 0!
+
+    `output_units` declares the coordinate convention of the head's output (#265):
+      - `'band'` (default): observation-bandwidth normalized `(y_{t+h} - y_t) / band_t`, aligned
+        directly with `OnlineFieldLearner` (`_compute_ttt_loss_audit` and `_compute_imagined_cost`).
+      - `'tol'`: legacy pre-#265 tolerance-normalized `(y_{t+h} - y_t) / tol`, automatically
+        converted per channel at origin step `t` via unclipped `tol / band` on handover.
     """
 
     HORIZONS: tuple[int, ...] = (1, 4, 16)
 
-    def __init__(self, d: int, d_pair: int, max_delta: float = 8.0) -> None:
+    def __init__(
+        self,
+        d: int,
+        d_pair: int,
+        max_delta: float = 8.0,
+        *,
+        output_units: str = WORLD_PRED_UNITS_BAND,
+    ) -> None:
         super().__init__()
+        units_str = str(output_units).strip().lower()
+        if units_str not in VALID_WORLD_PRED_UNITS:
+            raise ValueError(f"Unsupported output_units={output_units!r}; expected one of {VALID_WORLD_PRED_UNITS}")
         self.d = int(d)
         self.d_pair = int(d_pair)
         self.n_h = len(self.HORIZONS)
         self.max_delta = float(max_delta)
+        self.output_units: str = units_str
 
         self.drift_mlp = nn.Sequential(nn.Linear(self.d, self.d // 2), nn.SiLU(), nn.Linear(self.d // 2, self.n_h))
         self.edge_sens = nn.Sequential(nn.Linear(self.d_pair, self.d_pair), nn.SiLU(), nn.Linear(self.d_pair, self.n_h))
@@ -498,8 +520,14 @@ class AIOM3Net(nn.Module):
         lags: tuple[int, ...] = DEFAULT_LAGS_V3,
         lag_bins: Optional[tuple[tuple[int, int], ...]] = None,
         max_lag: Optional[int] = None,
+        world_pred_units: str = WORLD_PRED_UNITS_BAND,
     ) -> None:
         super().__init__()
+        wp_units = str(world_pred_units).strip().lower()
+        if wp_units not in VALID_WORLD_PRED_UNITS:
+            raise ValueError(
+                f"Unsupported world_pred_units={world_pred_units!r}; expected one of {VALID_WORLD_PRED_UNITS}"
+            )
         self.d = int(d)
         self.n_layers = int(n_layers)
         self.n_heads = int(n_heads)
@@ -510,6 +538,7 @@ class AIOM3Net(nn.Module):
         eff_max_lag = int(max_lag) if max_lag is not None else max(self.lags)
         self.lag_bins = resolve_lag_bins(lag_bins, max_lag=eff_max_lag)
         self.max_lag = max(hi for _, hi in self.lag_bins)
+        self.world_pred_units: str = wp_units
 
         self.stage1 = max(1, self.n_layers // 3)
         self.stage2 = max(self.stage1 + 1, (2 * self.n_layers) // 3) if self.n_layers >= 4 else -1
@@ -552,7 +581,7 @@ class AIOM3Net(nn.Module):
         self.planner = ScaleAwareLatentMPCPlannerM3(d=d, d_pair=d_pair, n_iters=self.n_plan_iters)
 
         # Breakthrough #2: Pre-Calibrated Deployable Multi-Horizon Public World Predictor (for step-0 field TTT!)
-        self.world_pred = DeployableWorldHeadM3(d=d, d_pair=d_pair)
+        self.world_pred = DeployableWorldHeadM3(d=d, d_pair=d_pair, output_units=self.world_pred_units)
 
     @staticmethod
     def _build_pair_sym(pairing: torch.Tensor) -> torch.Tensor:
@@ -872,6 +901,7 @@ class AIOM3Net(nn.Module):
             "lags": list(self.lags),
             "lag_bins": [list(b) for b in self.lag_bins],
             "max_lag": self.max_lag,
+            "world_pred_units": self.world_pred_units,
         }
 
 
@@ -987,6 +1017,9 @@ def load_aio_m3_policy(path: str, device: torch.device | str = "cpu") -> tuple[A
         cfg["lag_bins"] = tuple((int(a), int(b)) for a, b in cfg["lag_bins"])
     if "lags" in cfg and cfg["lags"] is not None:
         cfg["lags"] = tuple(int(x) for x in cfg["lags"])
+    # Legacy pre-#265 M.3 checkpoints lacked `world_pred_units` and trained `world_pred` in `dy/tol` units.
+    if "world_pred_units" not in cfg:
+        cfg["world_pred_units"] = WORLD_PRED_UNITS_TOL
     net = AIOM3Net(**cfg).to(device)
     net.load_state_dict(_clean_state_dict_m2(ck["policy"]), strict=True)
     net.eval()
