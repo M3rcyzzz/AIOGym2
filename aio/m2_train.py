@@ -65,10 +65,13 @@ from aio.dev_val import (
     build_ckpt_controller_factory,
     canonicalize_policy_cfg,
     dev_eval_id,
+    dev_selection_eligibility_spec,
     dev_val_scoring_spec,
+    evaluate_dev_candidate_eligibility,
     evaluate_dev_validation,
     policy_identity_from_module,
     rescore_checkpoint_paths,
+    should_promote_dev_candidate,
 )
 from aio.m2_env import (
     AdaptiveCausalOracleM2,
@@ -3000,8 +3003,29 @@ def _resume_dev_selection_state(
         )
         best_dev = -1e9
 
+    eligibility_rules = dev_selection_eligibility_spec()
+    missing_elig_telemetry = False
+    if best_dev > -1e8:
+        prior_elig = evaluate_dev_candidate_eligibility(
+            meta.get("dev_audit"),
+            dev_main=best_dev,
+            rules=eligibility_rules,
+        )
+        if prior_elig["status"] == "ineligible":
+            print(
+                f"[{run_name}] Incumbent best_dev={best_dev:+.2f} is ineligible ({prior_elig['reasons']}); "
+                "clearing incumbent best_dev -> -1e9.",
+                flush=True,
+            )
+            best_dev = -1e9
+        elif prior_elig["status"] == "unknown":
+            missing_elig_telemetry = True
+
     rescore_rows: list[dict[str, Any]] = []
-    if best_dev > -1e8 or not had_legacy_mismatch or not rescore_legacy_candidates or dev_val_every <= 0:
+    need_rescore = (best_dev <= -1e8 and had_legacy_mismatch) or (
+        missing_elig_telemetry and rescore_legacy_candidates
+    )
+    if not need_rescore or not rescore_legacy_candidates or dev_val_every <= 0:
         return best_dev, legacy_history, rescore_rows
 
     tmpl_arch_family, tmpl_arch, _, tmpl_cfg_sha = policy_identity_from_module(policy_template)
@@ -3072,7 +3096,10 @@ def _resume_dev_selection_state(
         seen_candidate_keys.add(cand_key)
         loaded_cands.append((p, cand_ck, cand_meta, cand_factory, cand_receipt))
     if not loaded_cands:
-        return -1e9, legacy_history, rescore_rows
+        return (best_dev if missing_elig_telemetry else -1e9), legacy_history, rescore_rows
+    if missing_elig_telemetry:
+        # Force fresh eligibility verification from actual candidate checkpoints before trusting legacy best_dev.
+        best_dev = -1e9
 
     print(
         f"[{run_name}] Dev scoring protocol changed ({DEV_VAL_PROTOCOL}); re-scoring "
@@ -3112,6 +3139,10 @@ def _resume_dev_selection_state(
                 merged_hist.append(h)
         legacy_history = merged_hist
 
+        audit_copy = copy.deepcopy(dev_val_cache.last_audit)
+        cand_elig = evaluate_dev_candidate_eligibility(audit_copy, dev_main=dev_main, rules=eligibility_rules)
+        promotes = should_promote_dev_candidate(dev_main, best_dev, cand_elig)
+        next_best_dev = dev_main if promotes else best_dev
         row = {
             "kind": "dev_val_rescore",
             "model": run_name,
@@ -3119,10 +3150,13 @@ def _resume_dev_selection_state(
             "source_iter": int(cand_meta.get("iter", 0)),
             "iter": int(start_iter),
             "dev_main": round(dev_main, 2),
-            "best_dev": round(max(best_dev, dev_main), 2),
+            "best_dev": round(next_best_dev, 2) if next_best_dev > -1e8 else -1e9,
             "best_dev_id": best_dev_id,
             "dev_protocol": DEV_VAL_PROTOCOL,
             "dev_scoring": dev_val_scoring_spec(steps=int(dev_val_steps), specs=specs, unit_scale=unit_scale),
+            "dev_selection_eligibility": eligibility_rules,
+            "dev_eligibility": cand_elig,
+            "eligible": bool(cand_elig["eligible"]),
             "dev_val_steps": int(dev_val_steps),
             "arch": cand_receipt["arch"],
             "arch_family": cand_receipt["arch_family"],
@@ -3132,17 +3166,18 @@ def _resume_dev_selection_state(
             "weight_sha256": cand_receipt["weight_sha256"],
             "fallback_from_missing_ema": cand_receipt["fallback_from_missing_ema"],
             "suites": dv_res,
-            "dev_audit": copy.deepcopy(dev_val_cache.last_audit),
+            "dev_audit": audit_copy,
             "legacy_best_dev_history": legacy_history,
         }
         rescore_rows.append(row)
+        elig_tag = "ELIGIBLE" if cand_elig["eligible"] else f"INELIGIBLE({','.join(cand_elig['reasons'])})"
         print(
             f"*** [DEV-RESCORE {run_name} {p.name} (iter={row['source_iter']}) | {time.time()-t0:.1f}s] "
-            f"dev_main={dev_main:+.2f} (legacy={cand_meta.get('best_dev')}, "
+            f"dev_main={dev_main:+.2f} [{elig_tag}] (legacy={cand_meta.get('best_dev')}, "
             f"src={cand_receipt['weight_source']}, cfg={cand_receipt['policy_cfg_sha256'][:10]})",
             flush=True,
         )
-        if dev_main > best_dev:
+        if promotes:
             best_dev = dev_main
             best_cand_ck = cand_ck
             best_cand_row = row
@@ -3157,6 +3192,9 @@ def _resume_dev_selection_state(
                 "best_dev_id": best_dev_id,
                 "dev_protocol": DEV_VAL_PROTOCOL,
                 "dev_scoring": best_cand_row["dev_scoring"],
+                "dev_selection_eligibility": eligibility_rules,
+                "dev_eligibility": best_cand_row["dev_eligibility"],
+                "eligible": True,
                 "dev_val_steps": int(dev_val_steps),
                 "arch": best_cand_receipt["arch"],
                 "arch_family": best_cand_receipt["arch_family"],
@@ -3192,6 +3230,8 @@ def _resume_dev_selection_state(
                 verbose=False,
             )
             vc = verify_rep["candidates"][0]
+            if not bool(vc.get("eligible", False)) or verify_rep.get("best_label") is None:
+                raise RuntimeError(f"Reload verification failed eligibility gate: {vc.get('eligibility')}")
             if (
                 vc.get("arch_family") != best_cand_receipt["arch_family"]
                 or vc.get("policy_cfg_sha256") != best_cand_receipt["policy_cfg_sha256"]
@@ -3888,7 +3928,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                     verbose=True,
                 )
                 dt_dv = time.time() - t_dv0
-                is_new_best_dev = dev_main > best_dev
+                dv_audit = copy.deepcopy(dev_val_cache.last_audit)
+                dv_elig_rules = dev_selection_eligibility_spec()
+                dv_elig = evaluate_dev_candidate_eligibility(dv_audit, dev_main=dev_main, rules=dv_elig_rules)
+                is_new_best_dev = should_promote_dev_candidate(dev_main, best_dev, dv_elig)
                 if is_new_best_dev:
                     best_dev = dev_main
                 dv_row = {
@@ -3901,26 +3944,31 @@ def main(argv: Optional[list[str]] = None) -> int:
                     "elapsed_min": row["elapsed_min"],
                     "env_steps": total_env_steps,
                     "dev_main": round(dev_main, 2),
-                    "best_dev": round(best_dev, 2),
+                    "best_dev": round(best_dev, 2) if best_dev > -1e8 else -1e9,
                     "best_dev_id": best_dev_id,
                     "dev_protocol": DEV_VAL_PROTOCOL,
                     "dev_scoring": dev_scoring_cfg,
+                    "dev_selection_eligibility": dv_elig_rules,
+                    "dev_eligibility": dv_elig,
+                    "eligible": bool(dv_elig["eligible"]),
+                    "promoted_best_dev": bool(is_new_best_dev),
                     "dev_val_steps": args.dev_val_steps,
                     "best_main": round(best_main, 2) if best_main > -1e8 else -1e9,
                     "best_main_id": best_main_id,
                     "eval_source": "policy_ema" if use_ema_dv else "policy",
                     "lr": round(lr_cur, 7),
                     "suites": dv_res,
-                    "dev_audit": copy.deepcopy(dev_val_cache.last_audit),
+                    "dev_audit": dv_audit,
                     "legacy_best_dev_history": legacy_best_dev_history,
                     **({"world_pred_migration": world_pred_migration} if world_pred_migration is not None else {}),
                 }
                 eval_f.write(json.dumps(dv_row) + "\n")
                 eval_f.flush()
                 dv_sum = " | ".join(f"{k}={v['score']:+.1f}(m{v['med']:+.0f},s{v['safe']:.0f}%)" for k, v in dv_res.items())
+                elig_tag = "ELIGIBLE" if dv_elig["eligible"] else f"INELIGIBLE({','.join(dv_elig['reasons'])})"
                 print(
                     f"*** [DEV-VAL {args.name} it={it}{' EMA' if use_ema_dv else ''} | {row['elapsed_min']:.1f}m | {dt_dv:.1f}s] "
-                    f"dev_main={dev_main:+.2f} | {dv_sum}",
+                    f"dev_main={dev_main:+.2f} [{elig_tag}] | {dv_sum}",
                     flush=True,
                 )
                 save_fn(str(out_dir / "last.pt"), policy, aux, policy_ema=policy_ema, opt=opt, meta=dv_row)
@@ -3931,6 +3979,12 @@ def main(argv: Optional[list[str]] = None) -> int:
                         print(f"    -> NEW BEST (dev-selected) {args.name} saved (dev_main={best_dev:+.2f})", flush=True)
                     else:
                         print(f"    -> NEW BEST_DEV {args.name} saved (dev_main={best_dev:+.2f})", flush=True)
+                elif not dv_elig["eligible"]:
+                    print(
+                        f"    -> REJECTED for best_dev/best promotion ({dv_elig['reasons']}); "
+                        f"preserving prior eligible best_dev={best_dev:+.2f}",
+                        flush=True,
+                    )
 
             if is_eval_iter:
                 _maybe_sleep_quiet_hours(args.quiet_hours, device=device, margin_sec=max(0.0, float(args.quiet_eval_margin_min)) * 60.0)
