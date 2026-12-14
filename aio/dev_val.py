@@ -404,6 +404,27 @@ def dev_val_scoring_spec(
     }
 
 
+def _dev_distribution_fingerprint() -> dict[str, Any]:
+    """Canonical fingerprint of active dev-val sampling mixture and train mechanistic plant pool (#289)."""
+    return {
+        "universal_m2_mixture": {str(k): round(float(v), 12) for k, v in sorted(UNIVERSAL_M2_MIXTURE.items())},
+        "allowed_mech_train": [str(x) for x in ALLOWED_MECH_TRAIN],
+    }
+
+
+def _compute_ref_digest(hold_losses: np.ndarray, oracle_losses: np.ndarray, tau_floor: float) -> str:
+    """Deterministic SHA-256 over per-unit Hold/Oracle reference losses and tau_floor (#289)."""
+    h = hashlib.sha256()
+    hl = np.ascontiguousarray(np.asarray(hold_losses, dtype=np.float64))
+    ol = np.ascontiguousarray(np.asarray(oracle_losses, dtype=np.float64))
+    tf = np.asarray([float(tau_floor)], dtype=np.float64)
+    for tag, arr in ((b"hold", hl), (b"oracle", ol), (b"tau", tf)):
+        h.update(tag)
+        h.update(str(arr.shape).encode("utf-8"))
+        h.update(arr.tobytes())
+    return h.hexdigest()
+
+
 def dev_eval_id(
     *,
     steps: int = 360,
@@ -415,8 +436,10 @@ def dev_eval_id(
     amp: bool = False,
     protocol: str = DEV_VAL_PROTOCOL,
     batch_digests: Optional[dict[str, str]] = None,
+    ref_digests: Optional[dict[str, str]] = None,
 ) -> str:
-    """Stable identity hash binding protocol, scoring formula/bounds, window, track weights, specs, and runtime."""
+    """Stable identity hash binding protocol, scoring formula/bounds, distribution, window, runtime,
+    and (when materialized) exact per-track `batch_digests` + Hold/Oracle `ref_digests` (#289)."""
     scoring = dev_val_scoring_spec(
         steps=steps,
         specs=specs,
@@ -424,9 +447,11 @@ def dev_eval_id(
         unit_scale=unit_scale,
     )
     scoring["protocol"] = str(protocol)
-    extra: list[Any] = [scoring, str(sim_device), str(eval_device), bool(amp)]
+    extra: list[Any] = [scoring, _dev_distribution_fingerprint(), str(sim_device), str(eval_device), bool(amp)]
     if batch_digests is not None:
-        extra.append({str(k): str(v) for k, v in sorted(batch_digests.items())})
+        extra.append({"batch_digests": {str(k): str(v) for k, v in sorted(batch_digests.items())}})
+    if ref_digests is not None:
+        extra.append({"ref_digests": {str(k): str(v) for k, v in sorted(ref_digests.items())}})
     return eval_id(str(protocol), int(steps), *extra)
 
 
@@ -438,15 +463,164 @@ class _CachedDevTrack:
     reference_device: torch.device
     hold_losses: np.ndarray
     oracle_losses: np.ndarray
+    tau_floor: float = 0.5
+    ref_sha256: str = ""
 
 
 @dataclass
 class DevValCache:
-    """In-memory cache of dev-val batches, paired Hold / Oracle reference losses, and latest audit record."""
+    """In-memory cache of dev-val batches, paired Hold / Oracle reference losses, bound IDs, and latest audit record."""
 
     steps: int = 360
     tracks: dict[str, _CachedDevTrack] = field(default_factory=dict)
     last_audit: dict[str, Any] = field(default_factory=dict)
+    config_id: str = ""
+    bound_dev_id: str = ""
+    batch_digests: dict[str, str] = field(default_factory=dict)
+    ref_digests: dict[str, str] = field(default_factory=dict)
+
+
+@torch.no_grad()
+def bind_dev_val_cache(
+    cache: DevValCache,
+    device: torch.device,
+    *,
+    steps: int = 360,
+    specs: tuple[dict[str, Any], ...] = DEV_VAL_SPECS,
+    track_weights: Optional[dict[str, float]] = None,
+    unit_scale: float = 1.0,
+    sim_device: str = "auto",
+    amp: bool = False,
+) -> tuple[str, dict[str, str], dict[str, str]]:
+    """Materialize (or reuse) dev tracks & Hold/Oracle refs and return exact bound `best_dev_id` (#289)."""
+    if cache.steps != steps:
+        cache.tracks.clear()
+        cache.last_audit = {}
+        cache.steps = steps
+    use_cuda_sim = (device.type == "cuda") and (sim_device != "cpu")
+    run_dev = device if use_cuda_sim else torch.device("cpu")
+    batch_digests: dict[str, str] = {}
+    ref_digests: dict[str, str] = {}
+    for spec in specs:
+        name = str(spec["name"])
+        is_mech = spec["kind"] == "mech"
+        n_units = max(2, int(round(int(spec["n_units"]) * float(unit_scale))))
+        _assert_dev_val_seed(int(spec["seed"]))
+        cached = cache.tracks.get(name)
+        if (
+            cached is None
+            or cached.spec != spec
+            or cached.batch_cpu.n != n_units
+            or cached.reference_device != run_dev
+        ):
+            batch_cpu = _build_dev_track_batch(spec, n_units=n_units)
+            batch_digest = compute_batch_sha256([batch_cpu])
+            h_loss, o_loss = _compute_dev_refs(
+                batch_cpu,
+                steps=steps,
+                device=run_dev,
+                is_mech=is_mech,
+            )
+            tau_f = max(DEV_VAL_TAU_FLOOR_MIN, compute_tau_floor(h_loss, o_loss))
+            r_dig = _compute_ref_digest(h_loss, o_loss, tau_f)
+            cache.tracks[name] = _CachedDevTrack(
+                spec=dict(spec),
+                batch_cpu=batch_cpu,
+                batch_sha256=batch_digest,
+                reference_device=run_dev,
+                hold_losses=h_loss,
+                oracle_losses=o_loss,
+                tau_floor=float(tau_f),
+                ref_sha256=r_dig,
+            )
+        tr = cache.tracks[name]
+        if not tr.ref_sha256:
+            tr.tau_floor = float(max(DEV_VAL_TAU_FLOOR_MIN, compute_tau_floor(tr.hold_losses, tr.oracle_losses)))
+            tr.ref_sha256 = _compute_ref_digest(tr.hold_losses, tr.oracle_losses, tr.tau_floor)
+        batch_digests[name] = tr.batch_sha256
+        ref_digests[name] = tr.ref_sha256
+    dev_sim = "cpu" if sim_device == "cpu" else device.type
+    config_id = dev_eval_id(
+        steps=steps,
+        specs=specs,
+        track_weights=track_weights,
+        unit_scale=unit_scale,
+        sim_device=dev_sim,
+        eval_device=device.type,
+        amp=amp,
+    )
+    bound_id = dev_eval_id(
+        steps=steps,
+        specs=specs,
+        track_weights=track_weights,
+        unit_scale=unit_scale,
+        sim_device=dev_sim,
+        eval_device=device.type,
+        amp=amp,
+        batch_digests=batch_digests,
+        ref_digests=ref_digests,
+    )
+    cache.config_id = config_id
+    cache.bound_dev_id = bound_id
+    cache.batch_digests = dict(batch_digests)
+    cache.ref_digests = dict(ref_digests)
+    return bound_id, batch_digests, ref_digests
+
+
+def load_dev_tracks_into_cache(
+    cache: DevValCache,
+    batches_by_name: Mapping[str, ProcessBatch],
+    device: torch.device,
+    *,
+    steps: int = 360,
+    specs: tuple[dict[str, Any], ...] = DEV_VAL_SPECS,
+    track_weights: Optional[dict[str, float]] = None,
+    unit_scale: float = 1.0,
+    sim_device: str = "auto",
+    amp: bool = False,
+) -> tuple[str, dict[str, str], dict[str, str]]:
+    """Populate a `DevValCache` from pre-built or thawed fixed cross-gen dev packs and bind its exact ID (#289)."""
+    if cache.steps != steps:
+        cache.tracks.clear()
+        cache.last_audit = {}
+        cache.steps = steps
+    use_cuda_sim = (device.type == "cuda") and (sim_device != "cpu")
+    run_dev = device if use_cuda_sim else torch.device("cpu")
+    for spec in specs:
+        name = str(spec["name"])
+        if name not in batches_by_name:
+            raise KeyError(f"Missing preloaded dev track batch for {name!r}")
+        is_mech = spec["kind"] == "mech"
+        batch_cpu = batches_by_name[name].to(torch.device("cpu"))
+        batch_digest = compute_batch_sha256([batch_cpu])
+        h_loss, o_loss = _compute_dev_refs(
+            batch_cpu,
+            steps=steps,
+            device=run_dev,
+            is_mech=is_mech,
+        )
+        tau_f = max(DEV_VAL_TAU_FLOOR_MIN, compute_tau_floor(h_loss, o_loss))
+        r_dig = _compute_ref_digest(h_loss, o_loss, tau_f)
+        cache.tracks[name] = _CachedDevTrack(
+            spec=dict(spec),
+            batch_cpu=batch_cpu,
+            batch_sha256=batch_digest,
+            reference_device=run_dev,
+            hold_losses=h_loss,
+            oracle_losses=o_loss,
+            tau_floor=float(tau_f),
+            ref_sha256=r_dig,
+        )
+    return bind_dev_val_cache(
+        cache,
+        device,
+        steps=steps,
+        specs=specs,
+        track_weights=track_weights,
+        unit_scale=unit_scale,
+        sim_device=sim_device,
+        amp=amp,
+    )
 
 
 def _build_dev_track_batch(spec: dict[str, Any], *, n_units: int) -> ProcessBatch:
@@ -655,6 +829,7 @@ def evaluate_dev_validation(
     track_weights: Optional[dict[str, float]] = None,
     unit_scale: float = 1.0,
     sim_device: str = "auto",
+    amp: bool = False,
     verbose: bool = True,
 ) -> tuple[dict[str, dict[str, float]], float]:
     """Run the zero-leakage dev-validation panel and return `(per_track, dev_main)`.
@@ -721,6 +896,9 @@ def evaluate_dev_validation(
         )
 
         tau_f = max(DEV_VAL_TAU_FLOOR_MIN, compute_tau_floor(tr.hold_losses, tr.oracle_losses))
+        if not tr.ref_sha256:
+            tr.tau_floor = float(tau_f)
+            tr.ref_sha256 = _compute_ref_digest(tr.hold_losses, tr.oracle_losses, tau_f)
         _, unit_sc, _ = per_unit_recovery(ul, tr.hold_losses, tr.oracle_losses, tau_floor=tau_f)
         unit_sc = np.clip(unit_sc, DEV_VAL_SCORE_MIN, DEV_VAL_SCORE_MAX)
         sc_mean = round(float(np.mean(unit_sc)), 2)
@@ -736,6 +914,7 @@ def evaluate_dev_validation(
         }
         audit_tracks[name] = {
             "batch_sha256": tr.batch_sha256,
+            "ref_sha256": tr.ref_sha256,
             "n_units": int(tr.batch_cpu.n),
             "weight": float(weights[name]),
             "tau_floor": round(float(tau_f), 6),
@@ -761,11 +940,30 @@ def evaluate_dev_validation(
             torch.cuda.empty_cache()
 
     dev_main = float(sum(float(weights[nm]) * float(results[nm]["score"]) for nm in results)) if results else -1e9
+    batch_digests_map = {nm: tr_a["batch_sha256"] for nm, tr_a in audit_tracks.items()}
+    ref_digests_map = {nm: tr_a["ref_sha256"] for nm, tr_a in audit_tracks.items()}
+    dev_sim_tag = "cpu" if sim_device == "cpu" else device.type
+    bound_id = dev_eval_id(
+        steps=steps,
+        specs=specs,
+        track_weights=track_weights,
+        unit_scale=unit_scale,
+        sim_device=dev_sim_tag,
+        eval_device=device.type,
+        amp=bool(amp),
+        batch_digests=batch_digests_map,
+        ref_digests=ref_digests_map,
+    )
+    cache.bound_dev_id = bound_id
+    cache.batch_digests = dict(batch_digests_map)
+    cache.ref_digests = dict(ref_digests_map)
     audit_payload: dict[str, Any] = {
         "protocol": DEV_VAL_PROTOCOL,
         "scoring": scoring,
         "dev_main": round(dev_main, 4),
-        "batch_digests": {nm: tr_a["batch_sha256"] for nm, tr_a in audit_tracks.items()},
+        "best_dev_id": bound_id,
+        "batch_digests": batch_digests_map,
+        "ref_digests": ref_digests_map,
         "tracks": audit_tracks,
     }
     audit_payload["eligibility"] = evaluate_dev_candidate_eligibility(audit_payload, dev_main=dev_main)
@@ -791,13 +989,23 @@ def rescore_dev_candidates(
     if cache is None:
         cache = DevValCache(steps=steps)
     dev_sim = "cpu" if sim_device == "cpu" else device.type
-    current_id = dev_eval_id(
+    config_id = dev_eval_id(
         steps=steps,
         specs=specs,
         track_weights=track_weights,
         unit_scale=unit_scale,
         sim_device=dev_sim,
         eval_device=device.type,
+        amp=amp,
+    )
+    current_id, batch_digests, ref_digests = bind_dev_val_cache(
+        cache,
+        device,
+        steps=steps,
+        specs=specs,
+        track_weights=track_weights,
+        unit_scale=unit_scale,
+        sim_device=sim_device,
         amp=amp,
     )
     scoring = dev_val_scoring_spec(
@@ -820,9 +1028,11 @@ def rescore_dev_candidates(
             track_weights=track_weights,
             unit_scale=unit_scale,
             sim_device=sim_device,
+            amp=amp,
             verbose=verbose,
         )
         audit_copy = copy.deepcopy(cache.last_audit)
+        audit_copy["best_dev_id"] = current_id
         elig = evaluate_dev_candidate_eligibility(audit_copy, dev_main=dev_main, rules=eligibility_rules)
         entries.append(
             {
@@ -839,6 +1049,9 @@ def rescore_dev_candidates(
     return {
         "protocol": DEV_VAL_PROTOCOL,
         "best_dev_id": current_id,
+        "dev_config_id": config_id,
+        "batch_digests": batch_digests,
+        "ref_digests": ref_digests,
         "scoring": scoring,
         "dev_selection_eligibility": eligibility_rules,
         "has_eligible_candidate": best_label is not None,

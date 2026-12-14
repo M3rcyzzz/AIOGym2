@@ -29,6 +29,7 @@ from hflash.core.types import (
     FAULT_SLEW_DEGRADE,
     HORIZON,
     NSEG,
+    CapSpec,
     FaultSpec,
     MechGroupRuntime,
     ProcessBatch,
@@ -1840,6 +1841,9 @@ def freeze_mech(
         if b.faults is not None:
             for fk in ("active", "kind", "row_mask", "mv_mask", "k0", "dur", "param", "flagged"):
                 arrays[f"{pfx}f_{fk}"] = getattr(b.faults, fk).detach().cpu().numpy()
+        if b.cap is not None:
+            for ck in ("active", "k0", "dur", "cap_lo", "cap_hi", "expose_obs", "narrow_lim"):
+                arrays[f"{pfx}cap_{ck}"] = getattr(b.cap, ck).detach().cpu().numpy()
 
         phys_map = b.meta.get("phys_map")
         if phys_map is not None:
@@ -1901,6 +1905,7 @@ def freeze_mech(
                 has_mv_perm=b.mv_perm is not None,
                 has_family_id=b.family_id is not None,
                 has_faults=b.faults is not None,
+                has_cap=b.cap is not None,
                 has_phys_map=phys_map is not None,
                 plant_names=list(b.meta.get("plant_names", ())),
                 window=int(b.meta.get("window", 0)),
@@ -2042,6 +2047,42 @@ def thaw_mech(
                     pk_m: _t(z[f"{pfx}pm_{pk_m}"], dt) for pk_m in ("cv_offset", "cv_scale", "mv_offset", "mv_scale")
                 }
 
+            cap: Optional[CapSpec] = None
+            cap_fields = ("active", "k0", "dur", "cap_lo", "cap_hi", "expose_obs", "narrow_lim")
+            cap_keys_in_z = [f"{pfx}cap_{ck}" for ck in cap_fields if f"{pfx}cap_{ck}" in z.files]
+            if bool(bh.get("has_cap", False)) or cap_keys_in_z:
+                missing_c = [ck for ck in cap_fields if f"{pfx}cap_{ck}" not in z.files]
+                if missing_c:
+                    raise ValueError(f"Incomplete CapSpec in mech pack batch {bi}: missing {missing_c}")
+                raw_cap = {ck: torch.from_numpy(z[f"{pfx}cap_{ck}"]) for ck in cap_fields}
+                for ck in ("active", "expose_obs", "narrow_lim"):
+                    if raw_cap[ck].dtype != torch.bool:
+                        raise ValueError(f"Mech pack CapSpec.{ck} dtype mismatch: {raw_cap[ck].dtype} != torch.bool")
+                for ck in ("k0", "dur"):
+                    if raw_cap[ck].dtype not in (torch.int32, torch.int64):
+                        raise ValueError(f"Mech pack CapSpec.{ck} dtype mismatch: {raw_cap[ck].dtype} != int32/int64")
+                for ck in ("cap_lo", "cap_hi"):
+                    if not raw_cap[ck].is_floating_point():
+                        raise ValueError(f"Mech pack CapSpec.{ck} dtype mismatch: {raw_cap[ck].dtype} not float")
+                cap_d = {
+                    "active": raw_cap["active"].to(device=dev, dtype=torch.bool),
+                    "k0": raw_cap["k0"].to(device=dev, dtype=torch.long),
+                    "dur": raw_cap["dur"].to(device=dev, dtype=torch.long),
+                    "cap_lo": raw_cap["cap_lo"].to(device=dev, dtype=dt),
+                    "cap_hi": raw_cap["cap_hi"].to(device=dev, dtype=dt),
+                    "expose_obs": raw_cap["expose_obs"].to(device=dev, dtype=torch.bool),
+                    "narrow_lim": raw_cap["narrow_lim"].to(device=dev, dtype=torch.bool),
+                }
+                n_b = int(bh["n"])
+                nmv_b = int(bh["dims"][1])
+                for ck in ("active", "k0", "dur", "cap_lo", "cap_hi"):
+                    if tuple(cap_d[ck].shape) != (n_b, nmv_b):
+                        raise ValueError(f"Mech pack CapSpec.{ck} shape mismatch: {tuple(cap_d[ck].shape)} != {(n_b, nmv_b)}")
+                for ck in ("expose_obs", "narrow_lim"):
+                    if tuple(cap_d[ck].shape) != (n_b,):
+                        raise ValueError(f"Mech pack CapSpec.{ck} shape mismatch: {tuple(cap_d[ck].shape)} != {(n_b,)}")
+                cap = CapSpec(**cap_d)
+
             rebuilt.append(
                 ProcessBatch(
                     n=int(bh["n"]),
@@ -2064,6 +2105,7 @@ def thaw_mech(
                     seed=seed,
                     mech_groups=mgs,
                     faults=faults,
+                    cap=cap,
                     row_perm=row_perm,
                     mv_perm=mv_perm,
                     blind=bool(bh["blind"]),

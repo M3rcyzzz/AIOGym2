@@ -1208,6 +1208,10 @@ def compute_batch_sha256(batches: Sequence[ProcessBatch]) -> str:
         if b.faults is not None and b.faults.n_slots > 0:
             for name in ("active", "kind", "row_mask", "mv_mask", "k0", "dur", "param", "flagged"):
                 add(f"fault.{name}", getattr(b.faults, name))
+        if b.cap is not None:
+            add("cap.present", True)
+            for name in ("active", "k0", "dur", "cap_lo", "cap_hi", "expose_obs", "narrow_lim"):
+                add(f"cap.{name}", getattr(b.cap, name))
         for j, g in enumerate(b.mech_groups):
             from hflash.plants.mech_builder import plant_fingerprint
 

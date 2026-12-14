@@ -24,11 +24,12 @@ import numpy as np
 import torch
 
 from hflash.bench.scale import BENCH_VERSION, dumps_strict
-from hflash.core.types import FaultSpec, MechGroupRuntime, ProcessBatch
+from hflash.core.types import CapSpec, FaultSpec, MechGroupRuntime, ProcessBatch
 from hflash.engine.solver import Mech, Plant
 
 PACK_SCHEMA: str = "aiogym-bench-pack/1.0"
 MANIFEST_SCHEMA: str = "aiogym-bench-manifest/1.0"
+_CAP_SPEC_FIELDS: tuple[str, ...] = ("active", "k0", "dur", "cap_lo", "cap_hi", "expose_obs", "narrow_lim")
 
 
 def default_cache_dir() -> Path:
@@ -347,6 +348,11 @@ def freeze_pack(
             for fk in ("active", "kind", "row_mask", "mv_mask", "k0", "dur", "param", "flagged"):
                 arr[f"{pre}/faults/{fk}"] = getattr(b.faults, fk).detach().cpu().numpy()
 
+        has_cap = b.cap is not None
+        if b.cap is not None:
+            for ck in _CAP_SPEC_FIELDS:
+                arr[f"{pre}/cap/{ck}"] = getattr(b.cap, ck).detach().cpu().numpy()
+
         phys_map = b.meta.get("phys_map")
         has_phys_map = isinstance(phys_map, dict) and all(
             pk in phys_map and isinstance(phys_map[pk], torch.Tensor)
@@ -395,6 +401,8 @@ def freeze_pack(
                 "has_mv_perm": b.mv_perm is not None,
                 "has_family_id": b.family_id is not None,
                 "has_faults": has_faults,
+                "has_cap": has_cap,
+                "cap_fields": (list(_CAP_SPEC_FIELDS) if has_cap else []),
                 "has_phys_map": has_phys_map,
                 "mech_groups": mech_descs,
                 "meta": _sanitize_json_meta(b.meta) or {},
@@ -485,6 +493,48 @@ def thaw_pack(
                     }
                 )
 
+            cap: Optional[CapSpec] = None
+            has_cap_w = bool(wh.get("has_cap", False))
+            cap_keys_in_z = [f"{pre}/cap/{ck}" for ck in _CAP_SPEC_FIELDS if f"{pre}/cap/{ck}" in z.files]
+            if has_cap_w or cap_keys_in_z:
+                missing_cap = [ck for ck in _CAP_SPEC_FIELDS if f"{pre}/cap/{ck}" not in z.files]
+                if missing_cap:
+                    raise ValueError(f"Corrupt/incomplete CapSpec in pack window {w_idx}: missing {missing_cap}")
+                n_w = int(wh["n"])
+                nmv_w = int(wh["dims"][1])
+                cap_tensors = {ck: torch.from_numpy(z[f"{pre}/cap/{ck}"]).to(dev) for ck in _CAP_SPEC_FIELDS}
+                for ck in ("active", "expose_obs", "narrow_lim"):
+                    if cap_tensors[ck].dtype != torch.bool:
+                        raise ValueError(
+                            f"CapSpec.{ck} dtype mismatch in pack window {w_idx}: "
+                            f"got {cap_tensors[ck].dtype}, expected torch.bool"
+                        )
+                for ck in ("k0", "dur"):
+                    if cap_tensors[ck].dtype not in (torch.int32, torch.int64):
+                        raise ValueError(
+                            f"CapSpec.{ck} dtype mismatch in pack window {w_idx}: "
+                            f"got {cap_tensors[ck].dtype}, expected int32/int64"
+                        )
+                for ck in ("cap_lo", "cap_hi"):
+                    if not cap_tensors[ck].is_floating_point():
+                        raise ValueError(
+                            f"CapSpec.{ck} dtype mismatch in pack window {w_idx}: "
+                            f"got {cap_tensors[ck].dtype}, expected floating point"
+                        )
+                for ck in ("active", "k0", "dur", "cap_lo", "cap_hi"):
+                    if tuple(cap_tensors[ck].shape) != (n_w, nmv_w):
+                        raise ValueError(
+                            f"CapSpec.{ck} shape mismatch in pack window {w_idx}: "
+                            f"got {tuple(cap_tensors[ck].shape)}, expected {(n_w, nmv_w)}"
+                        )
+                for ck in ("expose_obs", "narrow_lim"):
+                    if tuple(cap_tensors[ck].shape) != (n_w,):
+                        raise ValueError(
+                            f"CapSpec.{ck} shape mismatch in pack window {w_idx}: "
+                            f"got {tuple(cap_tensors[ck].shape)}, expected {(n_w,)}"
+                        )
+                cap = CapSpec(**cap_tensors)
+
             mech_groups: list[MechGroupRuntime] = []
             for g_idx, md in enumerate(wh["mech_groups"]):
                 if reg is None:
@@ -561,6 +611,7 @@ def thaw_pack(
                     seed=seed,
                     mech_groups=mech_groups,
                     faults=faults,
+                    cap=cap,
                     row_perm=row_perm,
                     mv_perm=mv_perm,
                     blind=bool(wh["blind"]),
