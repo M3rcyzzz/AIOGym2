@@ -1606,7 +1606,8 @@ def _world_masks_and_targets_m2(
     zon_v = _safe_zero(ep["zon_viol"][b_sl, t0:t1].to(device=device, dtype=torch.float32), cm_m).clamp(0.0, 3.0)
     log_stiff = _safe_zero(ep["log_stiff"][b_sl, t0:t1].to(device=device, dtype=torch.float32), cm_m).clamp(0.0, 5.5)
     stiff_boost = 1.0 + 0.5 * log_stiff[..., None]
-    is_unpub = (pair_pub < 0.5) | (~told[:, None, None, None])
+    disclosed = told[:, None, None, None] & (pair_pub.abs() >= 0.5)
+    is_unpub = ~disclosed
     unpub_w = torch.where(
         is_unpub,
         (5.0 + 2.5 * zon_v[..., None]) * stiff_boost,
@@ -1646,6 +1647,8 @@ def _world_masks_and_targets_m2(
         "alive_c": alive_c,
         "told": told,
         "pair_pub": pair_pub,
+        "disclosed": disclosed,
+        "is_unpub": is_unpub,
         "keff": keff,
         "sprof": sprof,
         "is_rhp": is_rhp,
@@ -1832,10 +1835,9 @@ def _compute_world_and_plan_loss_m2(
     with torch.no_grad():
         keff = wt["keff"]
         pm_id = wt["pm_id"]
-        pair_pub = wt["pair_pub"]
         told = wt["told"]
         strong = (keff.abs() > 0.25) & (pm_id > 0.5)
-        unpub_m = strong & ((pair_pub < 0.5) | (~told[:, None, None, None]))
+        unpub_m = strong & wt["is_unpub"]
         blind_m = strong & (~told[:, None, None, None])
         hit = (sgn_pred * wt["sgn_tgt"]) > 0
         unpub_cnt = float(unpub_m.sum().item())

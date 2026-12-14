@@ -1350,7 +1350,8 @@ def _compute_world_and_plan_loss(
         else torch.zeros_like(cm)
     )
     stiff_boost = 1.0 + 0.5 * log_stiff[..., None]
-    is_unpub = (pair_pub < 0.5) | (~told[:, None, None, None])
+    disclosed = told[:, None, None, None] & (pair_pub.abs() >= 0.5)
+    is_unpub = ~disclosed
     unpub_w = torch.where(
         is_unpub,
         (5.0 + 2.5 * zon_v[..., None]) * stiff_boost,
@@ -1399,7 +1400,7 @@ def _compute_world_and_plan_loss(
 
     with torch.no_grad():
         strong = (keff.abs() > 0.25) & (pm_id > 0.5)
-        unpub_m = strong & ((pair_pub < 0.5) | (~told[:, None, None, None]))
+        unpub_m = strong & is_unpub
         blind_m = strong & (~told[:, None, None, None])
         hit = (sgn_pred * sgn_tgt) > 0
         unpub_acc = float(hit[unpub_m].float().mean().item()) if bool(unpub_m.any()) else float("nan")
