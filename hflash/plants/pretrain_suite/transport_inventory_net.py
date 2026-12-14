@@ -13,12 +13,16 @@ delivery network (`split='train'`, `heldout=False`):
   - Physical safety trips on tank drain/overflow (`L_1`, `L_2`, `L_3`), delivery header pressure
     (`P_del`), and outlet product quality specification (`C_out`).
 
-Units: m3, m3/h, bar, mass fraction, model time in minutes (`time_unit=60.0`), `dt=15.0` s.
+Units: m3, m3/min, bar, mass fraction, model time in minutes (`time_unit=60.0`), `dt=15.0` s.
+All internal links satisfy exact volume and solute mass conservation at every steady state and transient:
+  - Total volume balance: `d(V1*L1 + V2*L2 + V3*L3)/dt = (q_in1 + q_in2 + q_trim) - (q_del1 + q_del2)`.
+  - Total solute balance: `d(V1*L1*C1 + V2*L2*C2 + V_seg*(C_p1+C_p2+C_p3) + V3*L3*C_out + V_rec*C_rec)/dt
+    = (q_in1*c_f1 + q_in2*c_f2 + q_trim*0.95) - (q_del1 + q_del2)*C_out`.
 100% clean-room MIT implementation from open process-systems conservation balances (Seborg et al.; Larsson & Skogestad).
 """
 from __future__ import annotations
 
-from hflash.engine.expr import clamp, maximum, sqrt
+from hflash.engine.expr import maximum, sqrt
 from hflash.engine.solver import Plant
 
 INF = float("inf")
@@ -67,22 +71,40 @@ def transport_inventory_net() -> Plant:
     q_in1 = 0.68 * F_in1 * sqrt_pin
     q_in2 = 0.68 * F_in2 * sqrt_pin
 
-    # Inter-tank transfer & hydrostatic outflows (Torricelli gravity head keeps levels physically grounded)
-    q_xfr = 0.25 * u_xfr + 0.14 * (L_1 - L_2)
-    q_rec = 0.35 * u_rec * sqrt(maximum(L_3, 0.08))
-    q_out1 = 1.00 * u_bst * sqrt(maximum(L_1, 0.06))
-    q_out2 = 0.90 * u_bst * sqrt(maximum(L_2, 0.06))
-    q_blend = maximum(q_out1 + q_out2, 0.15)
-    c_blend = (q_out1 * C_1 + q_out2 * C_2) / q_blend
+    # Tank volume capacities (m3), pipe segment holdup (m3), and recycle return holdup (m3)
+    V_1 = 2.4
+    V_2 = 2.4
+    V_3 = 2.6
+    V_SEG = 0.40
+    V_REC = 0.25
 
-    # Pipeline flow inertia & 3-stage plug-flow advection transport delay
-    f_pipe_tgt = k_pipe * q_blend * (1.0 + 0.08 * (u_bst - 0.60))
+    # Inter-tank bidirectional transfer (q_12 - q_21 == q_xfr identically) & recycle flow (m3/min)
+    q_xfr = 0.25 * u_xfr + 0.14 * (L_1 - L_2)
+    q_12 = maximum(q_xfr, 0.0)
+    q_21 = maximum(-q_xfr, 0.0)
+    q_ex = 0.10  # symmetric inter-tank diffusive mixing exchange (conserves volume & solute)
+    q_rec = 0.35 * u_rec * sqrt(maximum(L_3, 0.08))
+
+    # Shared incompressible booster + pipeline hydraulics: k_pipe scales actual suction/transport flow,
+    # and the exact same instantaneous flow `F_pipe` is drawn from Tanks 1 & 2 (split by suction weights
+    # w1 + w2 == 1) and delivered into Tank 3 (exact volume & solute conservation for any k_pipe & u_bst!).
+    g_1 = 1.00 * sqrt(maximum(L_1, 0.06))
+    g_2 = 0.90 * sqrt(maximum(L_2, 0.06))
+    g_tot = maximum(g_1 + g_2, 1e-6)
+    w_1 = g_1 / g_tot
+    w_2 = g_2 / g_tot
+
+    f_pipe_tgt = k_pipe * u_bst * g_tot * (1.0 + 0.08 * (u_bst - 0.60))
     P.der(F_pipe, (f_pipe_tgt - F_pipe) / 0.85)
-    f_adv = clamp(F_pipe, 0.20, 3.0)
-    tau_seg = 1.20 / f_adv
-    P.der(C_p1, (c_blend - C_p1) / tau_seg)
-    P.der(C_p2, (C_p1 - C_p2) / tau_seg)
-    P.der(C_p3, (C_p2 - C_p3) / tau_seg)
+    q_pipe = maximum(F_pipe, 0.05)
+    q_out1 = w_1 * q_pipe
+    q_out2 = w_2 * q_pipe
+    c_blend = w_1 * C_1 + w_2 * C_2
+
+    # 3-stage plug-flow advection delay pipeline (constant segment holdup V_SEG m3 each -> exact solute conservation!)
+    P.der(C_p1, q_pipe * (c_blend - C_p1) / V_SEG)
+    P.der(C_p2, q_pipe * (C_p1 - C_p2) / V_SEG)
+    P.der(C_p3, q_pipe * (C_p2 - C_p3) / V_SEG)
 
     # Delivery branches driven by delivery header pressure P_del (coupled to booster & L_3)
     sqrt_pdel = sqrt(maximum(P_del / 2.20, 0.08))
@@ -90,19 +112,31 @@ def transport_inventory_net() -> Plant:
     q_del2 = 0.74 * F_del2 * sqrt_pdel
     q_trim = 0.18 * u_trim
 
-    # ---- Buffer tank mass & solute component balances
-    # Tank 1 receives feed 1 + recycle, discharges via transfer & booster suction 1
-    P.der(L_1, (q_in1 + q_rec - q_xfr - q_out1) / 2.4)
-    P.der(C_1, (q_in1 * (c_f1 - C_1) + q_rec * (C_rec - C_1) + 0.10 * (C_2 - C_1)) / (2.0 * maximum(L_1, 0.15)))
+    # ---- Exact volume & solute conservation balances (denominators strictly match V_i * L_i!)
+    # Tank 1 receives feed 1 + recycle + reverse transfer q_21, discharges forward transfer q_12 + q_out1
+    P.der(L_1, (q_in1 + q_rec - q_xfr - q_out1) / V_1)
+    P.der(
+        C_1,
+        (q_in1 * (c_f1 - C_1) + q_rec * (C_rec - C_1) + (q_21 + q_ex) * (C_2 - C_1))
+        / (V_1 * maximum(L_1, 0.05)),
+    )
 
-    # Tank 2 receives feed 2 + transfer, discharges via booster suction 2
-    P.der(L_2, (q_in2 + q_xfr - q_out2) / 2.4)
-    P.der(C_2, (q_in2 * (c_f2 - C_2) + maximum(q_xfr, 0.0) * (C_1 - C_2) + 0.10 * (C_1 - C_2)) / (2.0 * maximum(L_2, 0.15)))
+    # Tank 2 receives feed 2 + forward transfer q_12, discharges reverse transfer q_21 + q_out2
+    P.der(L_2, (q_in2 + q_xfr - q_out2) / V_2)
+    P.der(
+        C_2,
+        (q_in2 * (c_f2 - C_2) + (q_12 + q_ex) * (C_1 - C_2))
+        / (V_2 * maximum(L_2, 0.05)),
+    )
 
-    # Downstream header tank 3 receives pipeline flow + quality trim, feeds recycle & both delivery branches
-    P.der(L_3, (F_pipe + q_trim - q_rec - q_del1 - q_del2) / 2.6)
-    P.der(C_out, (F_pipe * (C_p3 - C_out) + q_trim * (0.95 - C_out)) / (1.6 * maximum(L_3, 0.15)))
-    P.der(C_rec, (C_out - C_rec) / 1.4)
+    # Downstream header tank 3 receives pipeline flow q_pipe + quality trim, feeds recycle & both delivery branches
+    P.der(L_3, (q_pipe + q_trim - q_rec - q_del1 - q_del2) / V_3)
+    P.der(
+        C_out,
+        (q_pipe * (C_p3 - C_out) + q_trim * (0.95 - C_out))
+        / (V_3 * maximum(L_3, 0.05)),
+    )
+    P.der(C_rec, q_rec * (C_out - C_rec) / V_REC)
 
     # Delivery header pressure dynamics (booster head + tank 3 hydrostatic head vs branch draw)
     p_del_eq = 6.2 * u_bst * u_bst * k_pipe * (0.35 + 1.25 * L_3) / (0.55 + 0.45 * (F_del1 + F_del2))
