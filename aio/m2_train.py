@@ -139,6 +139,13 @@ RESUME_STATE_SCHEMA: str = "aio_resume_v1"
 REPLAY_STATE_SCHEMA: str = "aio_replay_v1"
 TRAIN_RECIPE_SCHEMA: str = "aio_train_recipe_v1"
 
+# Single-source termination bitmask shared between trainer & throughput meter (#303):
+# bit 0 (1) = safety trip, bit 1 (2) = solver/numeric fail, 3 = both on same step.
+TERM_CAUSE_NONE: int = 0
+TERM_CAUSE_TRIP: int = 1
+TERM_CAUSE_FAIL: int = 2
+TERM_CAUSE_BOTH: int = TERM_CAUSE_TRIP | TERM_CAUSE_FAIL
+
 
 def _norm_recipe_val(v: Any) -> Any:
     if isinstance(v, bool):
@@ -1121,8 +1128,12 @@ def collect_base_and_tree_m2(
     step_losses_buf = torch.zeros(B, steps, dtype=torch.float32, device=buf_dev)
     alive_before_seq = torch.zeros(B, steps, dtype=torch.bool, device=buf_dev)
     alive_after_seq = torch.zeros(B, steps, dtype=torch.bool, device=buf_dev)
+    u_cmd_moved_seq = torch.zeros(B, steps, dtype=torch.bool, device=buf_dev)
+    u_cmd_moved_bit_seq = torch.zeros(B, steps, dtype=torch.bool, device=buf_dev)
+    xv_real_moved_seq = torch.zeros(B, steps, dtype=torch.bool, device=buf_dev)
+    xv_real_moved_bit_seq = torch.zeros(B, steps, dtype=torch.bool, device=buf_dev)
     first_term_k = torch.full((B,), steps, dtype=torch.long, device=sim_dev)
-    term_cause = torch.zeros(B, dtype=torch.int8, device=sim_dev)  # 0=none/truncated, 1=trip, 2=fail
+    term_cause = torch.zeros(B, dtype=torch.int8, device=sim_dev)  # bitmask: TERM_CAUSE_TRIP=1, TERM_CAUSE_FAIL=2, BOTH=3
     dead = torch.zeros(B, dtype=torch.bool, device=sim_dev)
 
     eff_k = min(max(6, fork_k), 8) if is_mech else max(6, fork_k)
@@ -1288,14 +1299,22 @@ def collect_base_and_tree_m2(
 
         a_pub_dev = a_can * s_sign
         prev_yt = st.yt.clone()
+        u_before_step = st.u.clone()
+        xv_before_step = st.xv.clone()
         alive_before_seq[:, k] = (~dead).to(device=buf_dev)
         st, out = hflash.step(cur_batch, st, a_pub_dev.to(device=sim_dev, dtype=cur_batch.dtype), k_env, guard_mode=step_gm)
         prev_act_pub = a_pub_dev
+        u_cmd_moved_seq[:, k] = ((st.u - u_before_step).abs() > 1e-6).any(dim=-1).to(device=buf_dev)
+        u_cmd_moved_bit_seq[:, k] = (st.u != u_before_step).any(dim=-1).to(device=buf_dev)
+        xv_real_moved_seq[:, k] = ((st.xv - xv_before_step).abs() > 1e-6).any(dim=-1).to(device=buf_dev)
+        xv_real_moved_bit_seq[:, k] = (st.xv != xv_before_step).any(dim=-1).to(device=buf_dev)
 
         newly_dead = (~dead) & (out.fail | out.trip)
         if k >= switch_k and bool(newly_dead.any()):
             first_term_k = torch.where(newly_dead, torch.full_like(first_term_k, k), first_term_k)
-            cause_now = torch.where(out.fail, torch.full_like(term_cause, 2), torch.ones_like(term_cause))
+            cause_now = (
+                out.trip.to(torch.int8) * TERM_CAUSE_TRIP + out.fail.to(torch.int8) * TERM_CAUSE_FAIL
+            )
             term_cause = torch.where(newly_dead, cause_now, term_cause)
         dead = dead | out.fail | out.trip
         alive_after_seq[:, k] = (~dead).to(device=buf_dev)
@@ -1376,6 +1395,10 @@ def collect_base_and_tree_m2(
         dist_eff_seq = dist_eff_seq.cpu()
         alive_before_seq = alive_before_seq.cpu()
         alive_after_seq = alive_after_seq.cpu()
+        u_cmd_moved_seq = u_cmd_moved_seq.cpu()
+        u_cmd_moved_bit_seq = u_cmd_moved_bit_seq.cpu()
+        xv_real_moved_seq = xv_real_moved_seq.cpu()
+        xv_real_moved_bit_seq = xv_real_moved_bit_seq.cpu()
         step_losses_cpu = step_losses_buf.cpu()
         del step_losses_buf
     else:
@@ -1604,6 +1627,8 @@ def collect_base_and_tree_m2(
         br_s_sign = torch.ones(Bf * K_pol, H_f, nmv, dtype=torch.int8, device=br_buf_dev)
         br_araw = torch.zeros(Bf * K_pol, H_f, nmv, dtype=torch.float32, device=br_buf_dev)
         br_aexec = torch.zeros(Bf * K_pol, H_f, nmv, dtype=torch.float32, device=br_buf_dev)
+        br_u_cmd = torch.zeros(Bf * K_pol, H_f, nmv, dtype=torch.float32, device=br_buf_dev)
+        br_xv_real = torch.zeros(Bf * K_pol, H_f, nmv, dtype=torch.float32, device=br_buf_dev)
         br_oldlp = torch.zeros(Bf * K_pol, H_f, dtype=torch.float32, device=br_buf_dev)
         br_losses = torch.zeros(BK, H_f, dtype=torch.float32, device=sim_dev)
         br_alive_before = torch.zeros(BK, H_f, dtype=torch.bool, device=sim_dev)
@@ -1743,12 +1768,15 @@ def collect_base_and_tree_m2(
             br_newly_dead = (~br_dead) & (sub_out.fail | sub_out.trip)
             if bool(br_newly_dead.any()):
                 br_first_term_t = torch.where(br_newly_dead, torch.full_like(br_first_term_t, t), br_first_term_t)
-                br_cause_now = torch.where(sub_out.fail, torch.full_like(br_term_cause, 2), torch.ones_like(br_term_cause))
+                br_cause_now = (
+                    sub_out.trip.to(torch.int8) * TERM_CAUSE_TRIP + sub_out.fail.to(torch.int8) * TERM_CAUSE_FAIL
+                )
                 br_term_cause = torch.where(br_newly_dead, br_cause_now, br_term_cause)
             br_dead = br_dead | sub_out.fail | sub_out.trip
             ls = sub_out.loss.float().nan_to_num(L_FAIL, L_FAIL, L_FAIL)
             br_losses[:, t] = torch.where(br_dead, torch.full_like(ls, L_FAIL), ls)
 
+            pol_idx_sim = pol_idx_bk.to(device=sim_dev)
             br_cv[:, t] = cv_p.half().to(device=br_buf_dev)
             br_cv_val[:, t] = obs_pol["cv_value"].to(device=br_buf_dev, dtype=torch.float32)
             br_cv_band[:, t] = obs_pol["cv_band"].to(device=br_buf_dev, dtype=torch.float32).clamp_min(1e-12)
@@ -1760,6 +1788,8 @@ def collect_base_and_tree_m2(
             br_s_sign[:, t] = torch.where(s_sgn_p < 0, -1, 1).to(device=br_buf_dev, dtype=torch.int8)
             br_araw[:, t] = a_raw_p.to(device=br_buf_dev)
             br_aexec[:, t] = a_can_p.to(device=br_buf_dev)
+            br_u_cmd[:, t] = sub_st.u[pol_idx_sim].float().to(device=br_buf_dev)
+            br_xv_real[:, t] = sub_st.xv[pol_idx_sim].float().to(device=br_buf_dev)
             br_oldlp[:, t] = old_lp_p.to(device=br_buf_dev)
 
             if device.type == "cuda" and cuda_sync_every > 0 and ((t + 1) % cuda_sync_every == 0):
@@ -1777,6 +1807,8 @@ def collect_base_and_tree_m2(
             br_s_sign = br_s_sign.cpu()
             br_araw = br_araw.cpu()
             br_aexec = br_aexec.cpu()
+            br_u_cmd = br_u_cmd.cpu()
+            br_xv_real = br_xv_real.cpu()
             br_oldlp = br_oldlp.cpu()
 
         tree_env_steps += BK * H_f
@@ -1874,6 +1906,8 @@ def collect_base_and_tree_m2(
                 "s_sign": br_s_sign.reshape(Bf, K_pol, H_f, nmv),
                 "a_raw": br_araw.reshape(Bf, K_pol, H_f, nmv),
                 "a_exec": br_aexec.reshape(Bf, K_pol, H_f, nmv),
+                "u_cmd": br_u_cmd.reshape(Bf, K_pol, H_f, nmv),
+                "xv_real": br_xv_real.reshape(Bf, K_pol, H_f, nmv),
                 "old_lp": br_oldlp.reshape(Bf, K_pol, H_f),
                 "alive_before": alive_pol,
                 "first_term_t": first_term_pol,
@@ -1915,6 +1949,10 @@ def collect_base_and_tree_m2(
         "hold_post_cont_raw": hold_post_cont_raw_cpu,
         "alive_before": alive_before_seq,
         "alive_after": alive_after_seq,
+        "u_cmd_moved": u_cmd_moved_seq,
+        "u_cmd_moved_bit": u_cmd_moved_bit_seq,
+        "xv_real_moved": xv_real_moved_seq,
+        "xv_real_moved_bit": xv_real_moved_bit_seq,
         "first_term_k": first_term_k.cpu(),
         "term_cause": term_cause.cpu(),
         "cv_obs": cv_obs_seq,

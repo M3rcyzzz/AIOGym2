@@ -880,69 +880,61 @@ class AdaptiveCausalOracleM2:
         fz_use = fz
         out_yfs: list[torch.Tensor] = []
 
-        blind_cap_u: Optional[torch.Tensor] = None
+        # Per-row actuator readback permission strictly from public sensing interface `expose_obs` (#304):
+        # NEVER peek at `batch.cap.active` (future event schedule), and NEVER let one unit's interface
+        # cancel calm-sync or alter free-response updates on an independent neighbor unit!
+        no_readback_u: Optional[torch.Tensor] = None
         if self.causal_cap_observability and batch.cap is not None:
-            bc_mask = (
-                (~batch.cap.expose_obs.to(device=dev, dtype=torch.bool))
-                & (~batch.cap.narrow_lim.to(device=dev, dtype=torch.bool))
-                & batch.cap.active.to(device=dev).any(dim=-1)
-            )
-            if bool(bc_mask.any().item()):
-                blind_cap_u = bc_mask
+            nr_mask = ~batch.cap.expose_obs.to(device=dev, dtype=torch.bool)
+            if bool(nr_mask.any().item()):
+                no_readback_u = nr_mask
 
         for bkt in self._bucket_free:
             idx_g: torch.Tensor = bkt["idx"]
             P: int = int(bkt["P"])
             Bg = int(idx_g.numel())
             yt_g = state.yt[idx_g]
-            if blind_cap_u is not None:
-                bc_g = blind_cap_u[idx_g]
-                xv_g = torch.where(bc_g[:, None], state.u[idx_g], state.xv[idx_g])
+            if no_readback_u is not None:
+                nr_g = no_readback_u[idx_g]
+                can_calm_g = ~nr_g
+                xv_g = torch.where(nr_g[:, None], state.u[idx_g], state.xv[idx_g])
             else:
-                bc_g = None
+                nr_g = None
+                can_calm_g = torch.ones(Bg, dtype=torch.bool, device=dev)
                 xv_g = state.xv[idx_g]
             d_g = state.d[idx_g] if state.d is not None else None
             integ = integ_all[idx_g]
             yf_cur: Optional[torch.Tensor] = bkt["yf"]
             inv_rows: Optional[torch.Tensor] = bkt.get("invalid_rows")
 
-            need_calm_all = (
-                self.calm_sync_every > 0
-                and (
-                    yf_cur is None
-                    or yf_cur.shape != (Bg, P + 1, yt_g.shape[1])
-                    or ((k % self.calm_sync_every == 0) and (bc_g is None or not bool(bc_g.any().item())))
-                    or (inv_rows is not None and bool(inv_rows.all().item()))
-                )
-            )
-            if need_calm_all:
-                if fz_use is None:
-                    fz_use = batch.freeze_at(k)
-                if Bg == batch.n:
-                    yf_c = self._compute_calm_free(fz_use, state, k, P)
-                else:
-                    yf_c = self._compute_calm_free(fz_use.select_units(idx_g), _slice_sim_state_m2(state, idx_g), k, P)
-                yf = torch.cat((yt_g[:, None, :], yf_c), dim=1)
-                bkt["yf"] = yf
-                bkt["prev_u"] = xv_g.clone()
-                bkt["prev_d"] = d_g.clone() if d_g is not None else None
-                bkt["invalid_rows"] = None
-                out_yfs.append(yf_c)
-                continue
-
-            if (
+            need_init_all = (
                 yf_cur is None
                 or bkt["prev_u"] is None
                 or yf_cur.shape != (Bg, P + 1, yt_g.shape[1])
                 or k != self._last_step_k + 1
-            ):
-                yf = yt_g[:, None, :].expand(Bg, P + 1, yt_g.shape[1]).clone()
-                if force_calm_mask is not None:
-                    fcm_g = force_calm_mask.to(dev)[idx_g]
-                    if bool(fcm_g.any().item()):
+            )
+            if need_init_all:
+                if self.calm_sync_every > 0:
+                    init_calm = can_calm_g
+                elif force_calm_mask is not None:
+                    init_calm = force_calm_mask.to(dev)[idx_g] & can_calm_g
+                else:
+                    init_calm = torch.zeros(Bg, dtype=torch.bool, device=dev)
+
+                if bool(init_calm.all().item()):
+                    if fz_use is None:
+                        fz_use = batch.freeze_at(k)
+                    if Bg == batch.n:
+                        yf_c = self._compute_calm_free(fz_use, state, k, P)
+                    else:
+                        yf_c = self._compute_calm_free(fz_use.select_units(idx_g), _slice_sim_state_m2(state, idx_g), k, P)
+                    yf = torch.cat((yt_g[:, None, :], yf_c), dim=1)
+                else:
+                    yf = yt_g[:, None, :].expand(Bg, P + 1, yt_g.shape[1]).clone()
+                    if bool(init_calm.any().item()):
                         if fz_use is None:
                             fz_use = batch.freeze_at(k)
-                        loc_c = fcm_g.nonzero().flatten()
+                        loc_c = init_calm.nonzero().flatten()
                         glob_c = idx_g[loc_c]
                         if glob_c.numel() == batch.n:
                             yf_c = self._compute_calm_free(fz_use, state, k, P)
@@ -956,6 +948,33 @@ class AdaptiveCausalOracleM2:
                 bkt["prev_d"] = d_g.clone() if d_g is not None else None
                 bkt["invalid_rows"] = None
                 out_yfs.append(yf[:, 1:])
+                continue
+
+            # Build per-row calm-sync & flat-reset masks BEFORE choosing fast full-bucket vs subset path (#304)
+            fcm_g = force_calm_mask.to(dev)[idx_g] if force_calm_mask is not None else None
+            row_calm = torch.zeros(Bg, dtype=torch.bool, device=dev)
+            if self.calm_sync_every > 0:
+                if k % self.calm_sync_every == 0:
+                    row_calm.fill_(True)
+                if inv_rows is not None:
+                    row_calm = row_calm | inv_rows
+            if fcm_g is not None:
+                row_calm = row_calm | fcm_g
+            row_calm = row_calm & can_calm_g
+
+            if bool(row_calm.all().item()):
+                if fz_use is None:
+                    fz_use = batch.freeze_at(k)
+                if Bg == batch.n:
+                    yf_c = self._compute_calm_free(fz_use, state, k, P)
+                else:
+                    yf_c = self._compute_calm_free(fz_use.select_units(idx_g), _slice_sim_state_m2(state, idx_g), k, P)
+                yf = torch.cat((yt_g[:, None, :], yf_c), dim=1)
+                bkt["yf"] = yf
+                bkt["prev_u"] = xv_g.clone()
+                bkt["prev_d"] = d_g.clone() if d_g is not None else None
+                bkt["invalid_rows"] = None
+                out_yfs.append(yf_c)
                 continue
 
             tail_sr = yf_cur[:, -1:]
@@ -979,31 +998,16 @@ class AdaptiveCausalOracleM2:
             ig_corr = (self.integ_l1 * innov)[:, None, :] + (self.integ_l2 * innov)[:, None, :] * t_grid
             yf = yf + torch.where(integ[:, None, :], ig_corr, sr_corr)
 
-            fcm_g = force_calm_mask.to(dev)[idx_g] if force_calm_mask is not None else None
-            if self.calm_sync_every > 0:
-                if fcm_g is not None and inv_rows is not None:
-                    calm_g: Optional[torch.Tensor] = fcm_g | inv_rows
-                else:
-                    calm_g = fcm_g if fcm_g is not None else inv_rows
-                flat_g: Optional[torch.Tensor] = None
-            else:
-                calm_g = fcm_g
-                if inv_rows is not None:
-                    flat_g = inv_rows & (~fcm_g) if fcm_g is not None else inv_rows
-                else:
-                    flat_g = None
-
+            flat_g = (inv_rows & (~row_calm)) if inv_rows is not None else None
             if flat_g is not None and bool(flat_g.any().item()):
                 loc_f = flat_g.nonzero().flatten()
                 yf = yf.clone()
                 yf.index_copy_(0, loc_f, yt_g[loc_f, None, :].expand(-1, P + 1, -1))
 
-            if calm_g is not None and bc_g is not None:
-                calm_g = calm_g & (~bc_g)
-            if calm_g is not None and bool(calm_g.any().item()):
+            if bool(row_calm.any().item()):
                 if fz_use is None:
                     fz_use = batch.freeze_at(k)
-                loc_c = calm_g.nonzero().flatten()
+                loc_c = row_calm.nonzero().flatten()
                 glob_c = idx_g[loc_c]
                 if glob_c.numel() == batch.n:
                     yf_c = self._compute_calm_free(fz_use, state, k, P)
@@ -1022,7 +1026,11 @@ class AdaptiveCausalOracleM2:
 
         if len(self._bucket_free) == 1:
             self._yf = self._bucket_free[0]["yf"]
-        self._prev_u = state.xv.clone()
+        self._prev_u = (
+            torch.where(no_readback_u[:, None], state.u, state.xv).clone()
+            if no_readback_u is not None
+            else state.xv.clone()
+        )
         self._prev_d = state.d.clone() if state.d is not None else None
         self._last_step_k = int(k)
         return out_yfs
