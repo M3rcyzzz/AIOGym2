@@ -3100,18 +3100,25 @@ def zeropower_newtonschulz5(G, steps=5):
     Projects 2D momentum update G to the nearest semi-orthogonal matrix (equalized singular values)."""
     assert G.ndim == 2
     a, b, c = 3.4445, -4.7750, 2.0315
-    X = G.bfloat16() if G.is_cuda else G.float()
+    G_f = G.float()
+    nrm = G_f.norm()
+    if not bool(torch.isfinite(nrm).item()) or float(nrm.item()) == 0.0:
+        return torch.zeros_like(G)
+    X_f = G_f / nrm.clamp_min(1e-7)
+    X = X_f.bfloat16() if G.is_cuda else X_f
     trans = X.size(0) > X.size(1)
     if trans:
         X = X.T
-    X = X/(X.norm()+1e-7)
     for _ in range(steps):
         A = X@X.T
         B = b*A+c*(A@A)
         X = a*X+B@X
     if trans:
         X = X.T
-    return X.to(G.dtype)
+    out = X.to(G.dtype)
+    if not bool(torch.isfinite(out).all().item()):
+        return torch.zeros_like(G)
+    return out
 
 
 class MuonAdamW(torch.optim.Optimizer):
@@ -3135,12 +3142,16 @@ class MuonAdamW(torch.optim.Optimizer):
                     if p.grad is None:
                         continue
                     grad = p.grad
+                    if not bool(torch.isfinite(grad).all().item()):
+                        continue
                     st = self.state[p]
                     if 'buf' not in st:
                         st['buf'] = torch.zeros_like(grad)
                     buf = st['buf']
                     buf.lerp_(grad, 1.-mom)
                     u = zeropower_newtonschulz5(grad.lerp(buf, mom))
+                    if not bool(torch.isfinite(u).all().item()):
+                        continue
                     if wd:
                         p.mul_(1.-lr*wd)
                     p.add_(u, alpha=-lr*(.2*math.sqrt(max(p.shape[0], p.shape[1]))))
@@ -3151,6 +3162,8 @@ class MuonAdamW(torch.optim.Optimizer):
                     if p.grad is None:
                         continue
                     grad = p.grad
+                    if not bool(torch.isfinite(grad).all().item()):
+                        continue
                     st = self.state[p]
                     if 'step' not in st:
                         st['step'] = 0

@@ -672,9 +672,14 @@ def _extract_public_fixed_origin_cv(
     c = batch.c
     t = batch.task(batch.seg_at(k), k)
     rowm = c["rowm"] * (1.0 - c["dvr"]) if batch.blind else c["rowm"]
-    known = (state.bad <= 0) & (~state.dropped)
-    y_pub = torch.where(known, state.y, torch.zeros_like(state.y)) * rowm
-    band_pub = t["scale"].clamp_min(1e-12) * rowm + (1.0 - rowm)
+    y_f32 = state.y.to(dtype=torch.float32)
+    rowm_f32 = rowm.to(dtype=torch.float32)
+    known = (state.bad <= 0) & (~state.dropped) & torch.isfinite(y_f32)
+    y_pub = torch.where(known, y_f32, torch.zeros_like(y_f32)) * rowm_f32
+    band_f32 = t["scale"].to(dtype=torch.float32)
+    band_ok = torch.isfinite(band_f32) & (band_f32 > 1e-12)
+    band_safe = torch.where(band_ok, band_f32, torch.ones_like(band_f32)).clamp_min(1e-12)
+    band_pub = band_safe * rowm_f32 + (1.0 - rowm_f32)
     if batch.row_perm is not None:
         rp = batch.row_perm.to(device=y_pub.device, dtype=torch.long)
         y_pub = torch.gather(y_pub, -1, rp)
@@ -2753,6 +2758,7 @@ def train_base_step_m2(
     infl_sum_tot = infl_cnt_tot = 0.0
     act_sq_tot = std_sum_tot = mm_cnt_tot = 0.0
     has_any_backward = False
+    nonfinite_hit = False
 
     for b0 in range(0, B_eff, mb):
         b1 = min(b0 + mb, B_eff)
@@ -3036,6 +3042,10 @@ def train_base_step_m2(
             loss_terms.append(float(tr_coef) * l_tr)
         if loss_terms:
             loss = sum(loss_terms)
+            if not bool(torch.isfinite(loss).all().item()):
+                nonfinite_hit = True
+                opt.zero_grad(set_to_none=True)
+                break
             loss.backward()
             has_any_backward = True
         _cuda_sync_yield(device, wddm_yield_ms)
@@ -3059,12 +3069,20 @@ def train_base_step_m2(
             std_sum_tot += float((lstd.exp() * mm).sum().item())
             mm_cnt_tot += float(mm.sum().item())
 
-    if has_any_backward:
+    step_applied = False
+    if has_any_backward and not nonfinite_hit:
         gn = float(nn.utils.clip_grad_norm_(list(policy.parameters()) + list(aux.parameters()), 1.5).item())
-        opt.step()
+        if math.isfinite(gn):
+            opt.step()
+            step_applied = True
+        else:
+            nonfinite_hit = True
+            opt.zero_grad(set_to_none=True)
         _cuda_sync_yield(device, wddm_yield_ms)
     else:
-        gn = 0.0
+        gn = float("nan") if nonfinite_hit else 0.0
+        if nonfinite_hit:
+            opt.zero_grad(set_to_none=True)
 
     return {
         "l_orc": l_orc_tot,
@@ -3080,7 +3098,8 @@ def train_base_step_m2(
         "act_rms": math.sqrt(act_sq_tot / max(1.0, mm_cnt_tot)) if mm_cnt_tot > 0.0 else float("nan"),
         "std_mean": (std_sum_tot / max(1.0, mm_cnt_tot)) if mm_cnt_tot > 0.0 else float("nan"),
         "gn": gn,
-        "skipped_step": 0.0 if has_any_backward else 1.0,
+        "skipped_step": 0.0 if step_applied else 1.0,
+        "nonfinite_grad": 1.0 if nonfinite_hit else 0.0,
     }
 
 
@@ -3120,6 +3139,7 @@ def train_tree_rl_step_m2(
     target_lstd = math.log(max(0.04, float(target_std)))
     ppo_vals, awr_vals, kl_vals, akl_vals = [], [], [], []
     has_any_backward = False
+    nonfinite_hit = False
 
     for r in rec_list:
         k0 = int(r["k0"])
@@ -3611,6 +3631,11 @@ def train_tree_rl_step_m2(
                     loss_terms.append(float(std_anchor_coef) * l_std)
                 if loss_terms:
                     loss = sum(loss_terms) * scale_rec
+                    if not bool(torch.isfinite(loss).all().item()):
+                        nonfinite_hit = True
+                        opt.zero_grad(set_to_none=True)
+                        del loss
+                        break
                     loss.backward()
                     has_any_backward = True
                     del loss
@@ -3619,25 +3644,38 @@ def train_tree_rl_step_m2(
                 r_awr_sum += float(l_awr.item())
                 r_kl_sum += float(l_kl.item())
                 del mu_all, lstd_all, mu, lstd, mu_ema, lstd_ema
+            if nonfinite_hit:
+                break
 
+        if nonfinite_hit:
+            break
         ppo_vals.append(r_ppo_sum)
         awr_vals.append(r_awr_sum)
         kl_vals.append(r_kl_sum)
         akl_vals.append(r_akl_sum / max(1.0, r_clip_den))
 
-    if has_any_backward:
+    step_applied = False
+    if has_any_backward and not nonfinite_hit:
         gn = float(nn.utils.clip_grad_norm_(policy.parameters(), 1.0).item())
-        opt.step()
+        if math.isfinite(gn):
+            opt.step()
+            step_applied = True
+        else:
+            nonfinite_hit = True
+            opt.zero_grad(set_to_none=True)
         _cuda_sync_yield(device, wddm_yield_ms)
     else:
-        gn = 0.0
+        gn = float("nan") if nonfinite_hit else 0.0
+        if nonfinite_hit:
+            opt.zero_grad(set_to_none=True)
     return {
         "l_ppo": float(np.mean(ppo_vals)) if ppo_vals else 0.0,
         "l_awr": float(np.mean(awr_vals)) if awr_vals else 0.0,
         "l_kl": float(np.mean(kl_vals)) if kl_vals else 0.0,
         "approx_kl": float(np.mean(akl_vals)) if akl_vals else 0.0,
         "rl_gn": gn,
-        "skipped_step": 0.0 if has_any_backward else 1.0,
+        "skipped_step": 0.0 if step_applied else 1.0,
+        "nonfinite_grad": 1.0 if nonfinite_hit else 0.0,
     }
 
 
@@ -4986,12 +5024,23 @@ def main(argv: Optional[list[str]] = None) -> int:
                     sync_layers=args.sync_layers,
                 )
                 base_stats.append(st_b)
-                total_grad_steps += 1
-                session_grad_steps += 1
+                if st_b.get("skipped_step", 0.0) < 0.5:
+                    total_grad_steps += 1
+                    session_grad_steps += 1
                 if args.wddm_yield_ms > 0.0:
                     _maybe_trim_cuda_cache(device, frac=0.62)
 
-            soft_update(policy, policy_ema, args.tau_ema if in_phase2 else 0.10)
+            any_step_applied = any(s.get("skipped_step", 0.0) < 0.5 for s in base_stats) or any(
+                s.get("skipped_step", 0.0) < 0.5 for s in rl_stats
+            )
+            n_nonfinite_iter = int(sum(1 for s in base_stats + rl_stats if s.get("nonfinite_grad", 0.0) >= 0.5))
+            if n_nonfinite_iter > 0:
+                print(
+                    f"  [warn] [{args.name}] it={it} skipped {n_nonfinite_iter} non-finite grad step(s); weights preserved",
+                    flush=True,
+                )
+            if any_step_applied:
+                soft_update(policy, policy_ema, args.tau_ema if in_phase2 else 0.10)
             if args.warmup_iters > 0 and it == args.warmup_iters:
                 policy_ema.load_state_dict(policy.state_dict())
             dim_jump_large = (prev_ncv is not None) and (ep["ncv"] != prev_ncv) and (max(prev_ncv, ep["ncv"]) >= 24)
