@@ -531,7 +531,7 @@ def test_272_disclosed_negative_edges_excluded_from_unpub_and_mirror_invariant()
     )
     pol = AIOM3Net(
         d=48, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2, window=64,
-        lags=(1, 2, 4, 8, 12), max_lag=12, d_mv_in=12,
+        lags=(1, 2, 4, 8, 12), max_lag=12, d_mv_in=12, use_belief=False,
     )
 
     ep = collect_base_and_tree_m2(

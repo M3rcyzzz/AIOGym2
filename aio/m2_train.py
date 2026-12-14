@@ -2390,6 +2390,9 @@ def train_base_step_m2(
                     canonical_sign=(ss_full[:, s_start:t1] if (use_dual_mb and ss_full is not None) else None),
                     force_dual=use_dual_mb,
                 )
+                raw_ema_b = getattr(policy_ema, "_orig_mod", policy_ema)
+                if hasattr(raw_ema_b, "pop_belief_aux"):
+                    raw_ema_b.pop_belief_aux()
                 a_ema = torch.tanh(mu_e[:, ctx:].float()) * mm_full[:, t0:t1]
                 del mu_e, e_gh0, e_ms0, e_p0, e_pp0, e_gr0, e_su0
             _cuda_sync_yield(device, wddm_yield_ms)
@@ -2418,6 +2421,8 @@ def train_base_step_m2(
                 canonical_sign=(ss_full[:, s_start:t1] if (use_dual_mb and ss_full is not None) else None),
                 force_dual=use_dual_mb,
             )
+            raw_pol_b = getattr(policy, "_orig_mod", policy)
+            belief_pred_dy, _ = raw_pol_b.pop_belief_aux() if hasattr(raw_pol_b, "pop_belief_aux") else (None, None)
         _cuda_sync_yield(device, wddm_yield_ms)
 
         mu = mu_w[:, ctx:].float()
@@ -2466,6 +2471,7 @@ def train_base_step_m2(
                     tob_raw_sl = None
                 T_e = int(ep["T"])
                 wp_losses = []
+                bp_losses = []
                 for hi_w, h_off_w in enumerate((1, 4, 16)):
                     dw = denoms[f"wp_{h_off_w}"]
                     if dw <= 0.0:
@@ -2488,7 +2494,15 @@ def train_base_step_m2(
                     wp_losses.append(
                         (F.smooth_l1_loss(w_pred[..., hi_w], dy_t_w, beta=0.20, reduction="none") * mw_w).sum() / dw
                     )
+                    if belief_pred_dy is not None:
+                        bp_sl = belief_pred_dy[:, ctx:, :, hi_w].float()
+                        dy_t_belief = symlog(dy_t_w)
+                        bp_losses.append(
+                            (F.smooth_l1_loss(bp_sl, dy_t_belief, beta=0.20, reduction="none") * mw_w).sum() / dw
+                        )
                 l_world = l_world + 0.35 * (sum(wp_losses) / float(len(wp_losses)))
+                if bp_losses:
+                    l_world = l_world + 0.25 * (sum(bp_losses) / float(len(bp_losses)))
 
         l_orc = torch.zeros((), device=device)
         if oracle_coef > 0.0 and denoms["orc"] > 0.0 and bool(ep["has_oracle"][b_sl].any()):
@@ -2888,6 +2902,9 @@ def train_tree_rl_step_m2(
                                 t_offset=s_start, sync_layers=sync_layers,
                                 dual_mv=dm_in, pair_is_signed=ep_pis_r, canonical_sign=ss_in, force_dual=use_dual_u,
                             )
+                            raw_ema_t = getattr(policy_ema, "_orig_mod", policy_ema)
+                            if hasattr(raw_ema_t, "pop_belief_aux"):
+                                raw_ema_t.pop_belief_aux()
                             mu_ema = mu_e_all[:, ctx:].float().reshape(Bu, Kg, eval_len, ep["nmv"])
                             lstd_ema = lstd_e_all[:, ctx:].float().reshape(Bu, Kg, eval_len, ep["nmv"])
                             del mu_e_all, lstd_e_all
@@ -2903,6 +2920,9 @@ def train_tree_rl_step_m2(
                         t_offset=s_start, grad_ckpt=True, sync_layers=sync_layers,
                         dual_mv=dm_in, pair_is_signed=ep_pis_r, canonical_sign=ss_in, force_dual=use_dual_u,
                     )
+                    raw_pol_t = getattr(policy, "_orig_mod", policy)
+                    if hasattr(raw_pol_t, "pop_belief_aux"):
+                        raw_pol_t.pop_belief_aux()
                 _cuda_sync_yield(device, wddm_yield_ms)
 
                 mu = mu_all[:, ctx:].float().reshape(Bu, Kg, eval_len, ep["nmv"])
@@ -3515,6 +3535,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--heads", type=int, default=8)
     ap.add_argument("--d-pair", type=int, default=48)
     ap.add_argument("--plan-iters", type=int, default=3)
+    ap.add_argument(
+        "--use-belief",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable #277 clearable fast/slow OnlineBeliefModuleM3 between encoder & planner on fresh M.3 runs.",
+    )
     ap.add_argument("--sizes", type=str, default="4x2:0.08,8x4:0.10,12x5:0.24,16x7:0.12,24x10:0.22,48x20:0.24")
     ap.add_argument("--batch-4", type=int, default=48)
     ap.add_argument("--batch-12", type=int, default=48)
@@ -3743,9 +3769,16 @@ def main(argv: Optional[list[str]] = None) -> int:
                 pol_cfg["world_pred_units"] = WORLD_PRED_UNITS_TOL
         policy = net_cls(**pol_cfg).to(device)
     else:
-        policy = net_cls(
-            d=args.d, n_layers=args.layers, n_heads=args.heads, d_pair=args.d_pair, n_plan_iters=args.plan_iters
-        ).to(device)
+        fresh_kw: dict[str, Any] = {
+            "d": args.d,
+            "n_layers": args.layers,
+            "n_heads": args.heads,
+            "d_pair": args.d_pair,
+            "n_plan_iters": args.plan_iters,
+        }
+        if is_m3_cli:
+            fresh_kw["use_belief"] = bool(args.use_belief)
+        policy = net_cls(**fresh_kw).to(device)
     policy_ema = copy.deepcopy(policy).to(device)
     for p in policy_ema.parameters():
         p.requires_grad_(False)
