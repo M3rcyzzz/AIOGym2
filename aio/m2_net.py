@@ -149,6 +149,41 @@ def _aggregate_bins_step(
     return torch.einsum("bmld,lk->bmkd", hist, bin_mat).contiguous()
 
 
+def resolve_mv_unit_slew(
+    obs: Mapping[str, Any],
+    *,
+    use_nominal_slew: bool = True,
+    device: Optional[torch.device] = None,
+    dtype: torch.dtype = torch.float32,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Single canonical MV unit-slew denominator shared across encoding, training collection, and deploy (#331).
+
+    Returns `(slew_unit, has_trusted_denom)`:
+      - `nominal_v2` (`use_nominal_slew=True`) with `mv_slew_nom`: uses `mv_slew_nom`.
+      - `capped_v1` (`use_nominal_slew=False`): uses `mv_slew` on open intervals, and falls back to
+        `mv_slew_nom` (when present) on pinned single-point intervals (`mv_hi - mv_lo <= 0`).
+      - When no finite denominator `> 1e-9` exists, sets `has_trusted_denom=False` and returns a safe
+        unit `1.0` denominator so callers mark realized displacements invalid instead of dividing by `1e-9`.
+    """
+    ref = obs["mv_slew"]
+    dev = device if device is not None else (ref.device if isinstance(ref, torch.Tensor) else torch.device("cpu"))
+    slew = _to_tensor(ref, dev, dtype)
+    nom_raw = obs.get("mv_slew_nom")
+    if nom_raw is not None:
+        nom = _to_tensor(nom_raw, dev, dtype)
+        if use_nominal_slew:
+            raw_den = nom
+        else:
+            u_lo = _to_tensor(obs["mv_lo"], dev, dtype)
+            u_hi = _to_tensor(obs["mv_hi"], dev, dtype)
+            raw_den = torch.where((u_hi - u_lo) <= 0.0, nom, slew)
+    else:
+        raw_den = slew
+    trusted = torch.isfinite(raw_den) & (raw_den > 1e-9)
+    slew_unit = torch.where(trusted, raw_den, torch.ones_like(raw_den)).clamp_min(1e-9)
+    return slew_unit, trusted
+
+
 # ==============================================================================
 # 1. Exact Unit- & Offset-Invariant Public Observation Encoder M.2 (24 CV, 12 MV)
 # ==============================================================================
@@ -322,17 +357,14 @@ def encode_public_obs_m2(
     span = torch.maximum(width, (scale_hint / 64.0).clamp_min(1e-9))
     radius = width / span
     # `mv_slew` is max reachable single-step travel within `[u_lo, u_hi]`; `mv_slew_nom` is the
-    # nominal action `1.0` step increment (#312). Preserve exact legacy `capped_v1` encoding when
-    # `use_nominal_slew=False` or when reading older packets without `mv_slew_nom`.
-    has_slew_nom = bool(use_nominal_slew) and ("mv_slew_nom" in obs) and (obs["mv_slew_nom"] is not None)
-    if has_slew_nom:
-        slew_nom_raw = g("mv_slew_nom")
-        if unbatched and slew_nom_raw.ndim == 1:
-            slew_nom_raw = slew_nom_raw[None]
-        slew_act = slew_nom_raw.clamp_min(1e-9)
-    else:
-        # Zero reachable travel cannot serve as a unit of measurement (#325).
-        slew_act = torch.where(width == 0.0, scale_hint, slew).clamp_min(1e-9)
+    # nominal action `1.0` step increment (#312, #325, #331). Single canonical denominator rule.
+    slew_act_raw, slew_act_ok = resolve_mv_unit_slew(
+        obs, use_nominal_slew=bool(use_nominal_slew), device=dev, dtype=dtype
+    )
+    if unbatched and slew_act_raw.ndim == 1:
+        slew_act_raw = slew_act_raw[None]
+        slew_act_ok = slew_act_ok[None]
+    slew_act = slew_act_raw
     has_prev_slew_nom = (
         bool(use_nominal_slew) and ("mv_prev_slew_nom" in obs) and (obs["mv_prev_slew_nom"] is not None)
     )
@@ -420,7 +452,7 @@ def encode_public_obs_m2(
             if unbatched and u_ach.ndim == 1:
                 u_ach = u_ach[None]
             u_ach_gap = ((2.0 * (u - u_ach) / span) * s_sign).clamp(-4.0, 4.0) * ak_mask
-            u_ach_gap_slew = symlog(((u - u_ach) / slew_act) * s_sign) * ak_mask
+            u_ach_gap_slew = symlog(((u - u_ach) / slew_act) * s_sign) * ak_mask * slew_act_ok.to(dtype)
         else:
             u_ach_gap = torch.zeros_like(u_can)
             u_ach_gap_slew = torch.zeros_like(u_can)

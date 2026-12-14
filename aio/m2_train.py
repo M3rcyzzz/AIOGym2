@@ -105,6 +105,7 @@ from aio.m2_net import (
     clone_expand_policy_state_m2,
     encode_public_obs_m2,
     encode_public_obs_m2_dual,
+    resolve_mv_unit_slew,
     save_aio_m2_ckpt,
     snapshot_policy_state_m2,
 )
@@ -1363,14 +1364,17 @@ def collect_base_and_tree_m2(
                         if obs_raw.get("mv_prev_ach_known") is not None
                         else ak_k
                     )
-                    slew_den_k = (
-                        obs_raw["mv_slew_nom"]
-                        if (use_nom_slew_pol and obs_raw.get("mv_slew_nom") is not None)
-                        else obs_raw["mv_slew"]
+                    slew_den_k, den_ok_k = resolve_mv_unit_slew(
+                        obs_raw, use_nominal_slew=use_nom_slew_pol, device=device, dtype=torch.float32
                     )
+                    pak_k = pak_k * den_ok_k.to(dtype=torch.float32)
                     dur_k = (
-                        (obs_raw["mv_achieved"].to(device=device, dtype=torch.float32) - obs_raw["mv_prev_achieved"].to(device=device, dtype=torch.float32))
-                        / slew_den_k.to(device=device, dtype=torch.float32).clamp_min(1e-9)
+                        torch.where(
+                            den_ok_k,
+                            (obs_raw["mv_achieved"].to(device=device, dtype=torch.float32) - obs_raw["mv_prev_achieved"].to(device=device, dtype=torch.float32))
+                            / slew_den_k,
+                            torch.zeros_like(slew_den_k),
+                        )
                     ) * s_sign * pak_k
                     step_kw["mv_du_real"] = dur_k
                     step_kw["mv_du_real_valid"] = pak_k
@@ -1460,15 +1464,18 @@ def collect_base_and_tree_m2(
                 if obs_raw.get("mv_prev_ach_known") is not None
                 else ak_b_k
             )
-            mv_du_real_valid_seq[:, k] = pak_b_k
-            slew_den_bk = (
-                obs_raw["mv_slew_nom"]
-                if (use_nom_slew_pol and obs_raw.get("mv_slew_nom") is not None)
-                else obs_raw["mv_slew"]
+            slew_den_bk, den_ok_bk = resolve_mv_unit_slew(
+                obs_raw, use_nominal_slew=use_nom_slew_pol, device=buf_dev, dtype=torch.float32
             )
+            pak_b_k = pak_b_k & den_ok_bk
+            mv_du_real_valid_seq[:, k] = pak_b_k
             mv_du_real_seq[:, k] = (
-                (obs_raw["mv_achieved"].to(device=buf_dev, dtype=torch.float32) - obs_raw["mv_prev_achieved"].to(device=buf_dev, dtype=torch.float32))
-                / slew_den_bk.to(device=buf_dev, dtype=torch.float32).clamp_min(1e-9)
+                torch.where(
+                    den_ok_bk,
+                    (obs_raw["mv_achieved"].to(device=buf_dev, dtype=torch.float32) - obs_raw["mv_prev_achieved"].to(device=buf_dev, dtype=torch.float32))
+                    / slew_den_bk,
+                    torch.zeros_like(slew_den_bk),
+                )
             ) * s_sign.to(device=buf_dev, dtype=torch.float32) * pak_b_k.to(torch.float32)
         else:
             mv_du_real_valid_seq[:, k] = False
@@ -1832,14 +1839,17 @@ def collect_base_and_tree_m2(
                         if obs_pol.get("mv_prev_ach_known") is not None
                         else ak_p
                     )
-                    slew_den_p = (
-                        obs_pol["mv_slew_nom"]
-                        if (use_nom_slew_pol and obs_pol.get("mv_slew_nom") is not None)
-                        else obs_pol["mv_slew"]
+                    slew_den_p, den_ok_p = resolve_mv_unit_slew(
+                        obs_pol, use_nominal_slew=use_nom_slew_pol, device=device, dtype=torch.float32
                     )
+                    pak_p = pak_p * den_ok_p.to(dtype=torch.float32)
                     br_step_kw["mv_du_real"] = (
-                        (obs_pol["mv_achieved"].to(device=device, dtype=torch.float32) - obs_pol["mv_prev_achieved"].to(device=device, dtype=torch.float32))
-                        / slew_den_p.to(device=device, dtype=torch.float32).clamp_min(1e-9)
+                        torch.where(
+                            den_ok_p,
+                            (obs_pol["mv_achieved"].to(device=device, dtype=torch.float32) - obs_pol["mv_prev_achieved"].to(device=device, dtype=torch.float32))
+                            / slew_den_p,
+                            torch.zeros_like(slew_den_p),
+                        )
                     ) * s_sgn_p * pak_p
                     br_step_kw["mv_du_real_valid"] = pak_p
             with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp and device.type == "cuda"):
@@ -1962,15 +1972,18 @@ def collect_base_and_tree_m2(
                     if obs_pol.get("mv_prev_ach_known") is not None
                     else ak_pb
                 )
-                br_mv_duv[:, t] = pak_pb
-                slew_den_pb = (
-                    obs_pol["mv_slew_nom"]
-                    if (use_nom_slew_pol and obs_pol.get("mv_slew_nom") is not None)
-                    else obs_pol["mv_slew"]
+                slew_den_pb, den_ok_pb = resolve_mv_unit_slew(
+                    obs_pol, use_nominal_slew=use_nom_slew_pol, device=br_buf_dev, dtype=torch.float32
                 )
+                pak_pb = pak_pb & den_ok_pb
+                br_mv_duv[:, t] = pak_pb
                 br_mv_dur[:, t] = (
-                    (obs_pol["mv_achieved"].to(device=br_buf_dev, dtype=torch.float32) - obs_pol["mv_prev_achieved"].to(device=br_buf_dev, dtype=torch.float32))
-                    / slew_den_pb.to(device=br_buf_dev, dtype=torch.float32).clamp_min(1e-9)
+                    torch.where(
+                        den_ok_pb,
+                        (obs_pol["mv_achieved"].to(device=br_buf_dev, dtype=torch.float32) - obs_pol["mv_prev_achieved"].to(device=br_buf_dev, dtype=torch.float32))
+                        / slew_den_pb,
+                        torch.zeros_like(slew_den_pb),
+                    )
                 ) * s_sgn_p.to(device=br_buf_dev, dtype=torch.float32) * pak_pb.to(torch.float32)
             else:
                 br_mv_duv[:, t] = False

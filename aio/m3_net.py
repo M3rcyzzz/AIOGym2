@@ -74,6 +74,7 @@ from aio.m2_net import (
     encode_public_obs_m2_dual,
     expand_dual_mv_inputs,
     resolve_lag_bins,
+    resolve_mv_unit_slew,
 )
 from hflash.protocol.obs import Obs, PublicSpec
 
@@ -2622,21 +2623,16 @@ class AIOM3Controller:
         elif obs.get("mv_achieved") is not None and obs.get("mv_prev_achieved") is not None:
             ach_t = torch.as_tensor(obs["mv_achieved"], device=self.device, dtype=torch.float32)
             pach_t = torch.as_tensor(obs["mv_prev_achieved"], device=self.device, dtype=torch.float32)
-            slew_t = torch.as_tensor(obs["mv_slew"], device=self.device, dtype=torch.float32)
-            if obs.get("mv_slew_nom") is not None:
-                slew_nom_t = torch.as_tensor(obs["mv_slew_nom"], device=self.device, dtype=torch.float32)
-                if use_nom:
-                    slew_t = slew_nom_t
-                else:
-                    u_lo_d = torch.as_tensor(obs["mv_lo"], device=self.device, dtype=torch.float32)
-                    u_hi_d = torch.as_tensor(obs["mv_hi"], device=self.device, dtype=torch.float32)
-                    slew_t = torch.where((u_hi_d - u_lo_d) <= 0.0, slew_nom_t, slew_t)
+            slew_t, denom_ok_t = resolve_mv_unit_slew(
+                obs, use_nominal_slew=use_nom, device=self.device, dtype=torch.float32
+            )
             pak_raw = obs.get("mv_prev_ach_known")
             if pak_raw is not None:
                 pak_t = (torch.as_tensor(pak_raw, device=self.device, dtype=torch.float32) > 0.5).to(torch.float32)
             else:
                 pak_t = mv_ak_t
-            mv_dur_t = (ach_t - pach_t) / slew_t.clamp_min(1e-9)
+            pak_t = pak_t * denom_ok_t.to(dtype=torch.float32)
+            mv_dur_t = torch.where(denom_ok_t, (ach_t - pach_t) / slew_t, torch.zeros_like(ach_t))
             mv_duv_t = pak_t
         unbatched = cv_f.ndim == 2
         if unbatched:
