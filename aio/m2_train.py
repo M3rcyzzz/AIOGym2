@@ -137,6 +137,155 @@ from hflash.core.types import L_FAIL, ProcessBatch, SimState
 
 RESUME_STATE_SCHEMA: str = "aio_resume_v1"
 REPLAY_STATE_SCHEMA: str = "aio_replay_v1"
+TRAIN_RECIPE_SCHEMA: str = "aio_train_recipe_v1"
+
+
+def _norm_recipe_val(v: Any) -> Any:
+    if isinstance(v, bool):
+        return bool(v)
+    if isinstance(v, int):
+        return int(v)
+    if isinstance(v, float):
+        return 0.0 if v == 0.0 else float(v)
+    if isinstance(v, Mapping):
+        return {str(k): _norm_recipe_val(val) for k, val in sorted(v.items(), key=lambda kv: str(kv[0]))}
+    if isinstance(v, (list, tuple)):
+        return [_norm_recipe_val(x) for x in v]
+    return v
+
+
+def build_train_recipe(
+    args: argparse.Namespace,
+    *,
+    arch: str,
+    policy_cfg: Mapping[str, Any],
+    factory_cfg_sha256: str,
+    device: torch.device,
+) -> dict[str, Any]:
+    """Canonical versioned training-dynamics recipe for `--resume-mode exact` (#297).
+
+    Captures all resolved runtime semantics that affect rollouts, replay sampling,
+    phase transitions, optimization, losses, precision, or policy behavior while
+    intentionally excluding non-substantive operational flags (CLI arg order,
+    `--out`, `--name`, `--max-iters`, `--hours`, `--save-every`, `--eval-*`,
+    `--quiet-hours`, `--prefetch-workers`, `--cpu-threads`, etc.).
+    """
+    amp_effective = bool(args.amp and device.type == "cuda")
+    sim_device_effective = "cpu" if str(args.sim_device) == "cpu" else str(device.type)
+    recipe: dict[str, Any] = {
+        "schema": TRAIN_RECIPE_SCHEMA,
+        "arch": str(arch).lower(),
+        "policy_cfg": _norm_recipe_val(dict(policy_cfg)),
+        "factory_cfg_sha256": str(factory_cfg_sha256),
+        # Optimizer & LR schedule
+        "opt": str(args.opt),
+        "lr": float(args.lr),
+        "muon_lr_mult": float(args.muon_lr_mult),
+        "routing_lr_mult": float(args.routing_lr_mult),
+        "lr_min_frac": float(args.lr_min_frac),
+        "lr_decay_iters": int(args.lr_decay_iters),
+        "warmup_iters": int(args.warmup_iters),
+        "rl_lr_mult": float(args.rl_lr_mult),
+        "tau_ema": float(args.tau_ema),
+        # Phase & curriculum schedule
+        "phase1_base_steps": int(args.phase1_base_steps),
+        "phase1_oracle_prob": float(args.phase1_oracle_prob),
+        "phase1_prbs_prob": float(args.phase1_prbs_prob),
+        "phase2_min_iter": int(args.phase2_min_iter),
+        "phase2_max_iter": int(args.phase2_max_iter),
+        "phase2_score_thresh": float(args.phase2_score_thresh),
+        "tree_start_iter": int(args.tree_start_iter),
+        "tree_every": int(args.tree_every),
+        "skip_easy_tree_thresh": float(args.skip_easy_tree_thresh),
+        # Replay & update cadence / micro-batching
+        "replay_cap": int(args.replay_cap),
+        "replay_priority": float(args.replay_priority),
+        "base_steps": int(args.base_steps),
+        "rl_epochs": int(args.rl_epochs),
+        "chunk_len": int(args.chunk_len),
+        "mb_by_ncv": {"4": int(args.mb_4), "12": int(args.mb_12), "24": int(args.mb_24), "48": int(args.mb_48)},
+        "tb_by_ncv": {"4": int(args.tb_4), "12": int(args.tb_12), "24": int(args.tb_24), "48": int(args.tb_48)},
+        "max_branch_chunk": int(args.max_branch_chunk),
+        # Losses & objectives
+        "gamma": float(args.gamma),
+        "oracle_coef": float(args.oracle_coef),
+        "oracle_floor": float(args.oracle_floor),
+        "oracle_decay_iters": int(args.oracle_decay_iters),
+        "world_coef": float(args.world_coef),
+        "plan_coef": float(args.plan_coef),
+        "tr_coef": float(args.tr_coef),
+        "ppo_coef": float(args.ppo_coef),
+        "awr_coef": float(args.awr_coef),
+        "kl_coef": float(args.kl_coef),
+        "kl_stop": float(args.kl_stop),
+        "target_std": float(args.target_std),
+        "std_anchor_coef": float(args.std_anchor_coef),
+        "tail_weight_max": float(args.tail_weight_max),
+        "blind_dag_start": int(args.blind_dag_start),
+        "blind_dag_mult": float(args.blind_dag_mult),
+        # Rollout, oracle, prior masking, & tree branching
+        "steps": int(args.steps),
+        "long_steps": int(args.long_steps),
+        "long_rollout_prob": float(args.long_rollout_prob),
+        "carry_prob": float(args.carry_prob),
+        "carry_steps": int(args.carry_steps),
+        "pair_drop_prob": float(args.pair_drop_prob),
+        "pair_sign_prob": float(args.pair_sign_prob),
+        "base_noise_scale": float(args.base_noise_scale),
+        "blind_probe_std": float(args.blind_probe_std),
+        "replan_every": int(args.replan_every),
+        "relinearize_every": int(args.relinearize_every),
+        "calm_sync_every": int(args.calm_sync_every),
+        "move_suppression": float(args.move_suppression),
+        "damped_move_suppression": float(args.damped_move_suppression),
+        "n_forks": int(args.n_forks),
+        "fork_batch_by_ncv": {
+            "4": int(args.fork_batch_4),
+            "12": int(args.fork_batch_12),
+            "24": int(args.fork_batch_24),
+            "48": int(args.fork_batch_48),
+        },
+        "fork_k": int(args.fork_k),
+        "fork_horizon": int(args.fork_horizon),
+        "fork_horizon_48": int(args.fork_horizon_48),
+        "tail_mask_steps": int(args.tail_mask_steps),
+        "turbo_oracle_skip_pol": bool(args.turbo_oracle_skip_pol),
+        "active_branches_only": bool(args.active_branches_only),
+        # Resolved runtime precision & device semantics
+        "amp_effective": amp_effective,
+        "sim_device_effective": sim_device_effective,
+        "device_type": str(device.type),
+    }
+    return _norm_recipe_val(recipe)
+
+
+def train_recipe_sha256(recipe: Mapping[str, Any]) -> str:
+    payload = json.dumps(_norm_recipe_val(recipe), sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def diff_train_recipe(
+    saved: Mapping[str, Any],
+    current: Mapping[str, Any],
+    *,
+    prefix: str = "",
+) -> list[str]:
+    """Return sorted human-readable field-level diffs between two normalized training recipes (#297)."""
+    diffs: list[str] = []
+    keys = sorted(set(saved.keys()) | set(current.keys()), key=str)
+    for k in keys:
+        path = f"{prefix}.{k}" if prefix else str(k)
+        if k not in saved:
+            diffs.append(f"{path}: saved=<missing> != current={current[k]!r}")
+        elif k not in current:
+            diffs.append(f"{path}: saved={saved[k]!r} != current=<missing>")
+        else:
+            sv, cv = saved[k], current[k]
+            if isinstance(sv, Mapping) and isinstance(cv, Mapping):
+                diffs.extend(diff_train_recipe(sv, cv, prefix=path))
+            elif _norm_recipe_val(sv) != _norm_recipe_val(cv):
+                diffs.append(f"{path}: saved={sv!r} != current={cv!r}")
+    return diffs
 
 
 def _file_sha256(path: Path) -> str:
@@ -517,6 +666,8 @@ def _forward_seq_any(
     pair_is_signed: bool = True,
     canonical_sign: Optional[torch.Tensor] = None,
     force_dual: bool = False,
+    cv_value: Optional[torch.Tensor] = None,
+    cv_band: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, list[torch.Tensor], Optional[torch.Tensor]]:
     kw: dict[str, Any] = dict(
         gru_h0=gru_h0,
@@ -534,6 +685,10 @@ def _forward_seq_any(
     )
     if _is_m3(policy):
         kw["surprise_state0"] = surprise_state0
+        if cv_value is not None:
+            kw["cv_value"] = cv_value
+        if cv_band is not None:
+            kw["cv_band"] = cv_band
         out = policy.forward_seq(cv_obs, mv_obs, pair, cm, mm, **kw)
         return out[0], out[1], out[2], out[3], out[4], out[5], out[6]
     out = policy.forward_seq(cv_obs, mv_obs, pair, cm, mm, **kw)
@@ -955,6 +1110,8 @@ def collect_base_and_tree_m2(
     log_stiff_seq = torch.zeros(B, steps, ncv, dtype=torch.float16, device=buf_dev)
     dy_true_seq = torch.zeros(B, steps, ncv, dtype=torch.float16, device=buf_dev)
     yt_bandf_seq = torch.zeros(B, steps, ncv, dtype=torch.float32, device=buf_dev)
+    cv_val_seq = torch.zeros(B, steps, ncv, dtype=torch.float32, device=buf_dev)
+    cv_band_seq = torch.ones(B, steps, ncv, dtype=torch.float32, device=buf_dev)
     tol_over_band_seq = torch.ones(B, steps, ncv, dtype=torch.float32, device=buf_dev)
     dd_norm_seq = torch.zeros(B, steps, ncv, nmv, dtype=torch.float16, device=buf_dev)
     inflight_seq = torch.zeros(B, steps, ncv, dtype=torch.float16, device=buf_dev)
@@ -1107,11 +1264,16 @@ def collect_base_and_tree_m2(
             else:
                 a_can = a_jit
         else:
+            step_kw: dict[str, Any] = dict(
+                dual_mv=dual_mv_k, pair_is_signed=pair_is_signed_k,
+                canonical_sign=s_sign,
+            )
+            if _is_m3(policy):
+                step_kw["cv_value"] = obs_raw["cv_value"].to(device=device, dtype=torch.float32)
+                step_kw["cv_band"] = obs_raw["cv_band"].to(device=device, dtype=torch.float32).clamp_min(1e-12)
             with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp and device.type == "cuda"):
                 mu, log_std, _, _, _, pol_state = policy.forward_step(
-                    cv_f, mv_f, pair, cm, mm, pol_state,
-                    dual_mv=dual_mv_k, pair_is_signed=pair_is_signed_k,
-                    canonical_sign=s_sign,
+                    cv_f, mv_f, pair, cm, mm, pol_state, **step_kw
                 )
             mu_f = mu.float()
             std_f = log_std.float().exp()
@@ -1170,6 +1332,8 @@ def collect_base_and_tree_m2(
         log_stiff_seq[:, k] = priv["p_cv"][..., 13].half().to(device=buf_dev)
         dy_true_seq[:, k] = priv["dy_true"].half().to(device=buf_dev)
         yt_bandf_seq[:, k] = priv["yt_bandf"].to(device=buf_dev)
+        cv_val_seq[:, k] = obs_raw["cv_value"].to(device=buf_dev, dtype=torch.float32)
+        cv_band_seq[:, k] = obs_raw["cv_band"].to(device=buf_dev, dtype=torch.float32).clamp_min(1e-12)
         tol_over_band_seq[:, k] = (
             obs_raw["cv_tol"].to(dtype=torch.float32) / obs_raw["cv_band"].to(dtype=torch.float32).clamp_min(1e-12)
         ).to(device=buf_dev)
@@ -1204,6 +1368,8 @@ def collect_base_and_tree_m2(
         log_stiff_seq = log_stiff_seq.cpu()
         dy_true_seq = dy_true_seq.cpu()
         yt_bandf_seq = yt_bandf_seq.cpu()
+        cv_val_seq = cv_val_seq.cpu()
+        cv_band_seq = cv_band_seq.cpu()
         tol_over_band_seq = tol_over_band_seq.cpu()
         dd_norm_seq = dd_norm_seq.cpu()
         inflight_seq = inflight_seq.cpu()
@@ -1365,6 +1531,14 @@ def collect_base_and_tree_m2(
                 st_rec: Any = None
                 with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp and device.type == "cuda"):
                     for kr in range(k0):
+                        rec_kw: dict[str, Any] = dict(
+                            dual_mv=dual_mv_seq[idx_b, kr].to(device=device, dtype=torch.bool),
+                            pair_is_signed=ep_pair_is_signed,
+                            canonical_sign=s_sign_seq[idx_b, kr].to(device=device, dtype=torch.float32),
+                        )
+                        if _is_m3(policy):
+                            rec_kw["cv_value"] = cv_val_seq[idx_b, kr].to(device=device, dtype=torch.float32)
+                            rec_kw["cv_band"] = cv_band_seq[idx_b, kr].to(device=device, dtype=torch.float32)
                         _, _, _, _, _, st_rec = policy.forward_step(
                             cv_obs_seq[idx_b, kr].to(device=device, dtype=torch.float32),
                             mv_obs_seq[idx_b, kr].to(device=device, dtype=torch.float32),
@@ -1372,9 +1546,7 @@ def collect_base_and_tree_m2(
                             cm_seq[idx_b, kr].to(device=device, dtype=torch.float32),
                             mm_seq[idx_b, kr].to(device=device, dtype=torch.float32),
                             st_rec,
-                            dual_mv=dual_mv_seq[idx_b, kr].to(device=device, dtype=torch.bool),
-                            pair_is_signed=ep_pair_is_signed,
-                            canonical_sign=s_sign_seq[idx_b, kr].to(device=device, dtype=torch.float32),
+                            **rec_kw,
                         )
                 sub_pol_st = _clone_expand_policy_state(policy, st_rec, torch.arange(Bf, dtype=torch.long), K_pol, B_orig=Bf, N=N_tok, dst_device=device)
                 del st_rec
@@ -1422,6 +1594,8 @@ def collect_base_and_tree_m2(
 
         br_buf_dev = device if (device.type == "cuda" and sim_dev.type == "cuda" and (Bf * K_pol * H_f * ncv * nmv) <= 25_000_000) else torch.device("cpu")
         br_cv = torch.zeros(Bf * K_pol, H_f, ncv, CF_M2, dtype=torch.float16, device=br_buf_dev)
+        br_cv_val = torch.zeros(Bf * K_pol, H_f, ncv, dtype=torch.float32, device=br_buf_dev)
+        br_cv_band = torch.ones(Bf * K_pol, H_f, ncv, dtype=torch.float32, device=br_buf_dev)
         br_mv = torch.zeros(Bf * K_pol, H_f, nmv, mv_dim_pol, dtype=torch.float16, device=br_buf_dev)
         br_pair = torch.zeros(Bf * K_pol, H_f, ncv, nmv, dtype=torch.float16, device=br_buf_dev)
         br_cm = torch.zeros(Bf * K_pol, H_f, ncv, dtype=torch.float16, device=br_buf_dev)
@@ -1469,11 +1643,16 @@ def collect_base_and_tree_m2(
                 obs_pol, prev_act_pol, device=device, dtype=torch.float32, units="normalized", mv_dim=mv_dim_pol
             )
 
+            br_step_kw: dict[str, Any] = dict(
+                dual_mv=dual_p, pair_is_signed=pis_p,
+                canonical_sign=s_sgn_p,
+            )
+            if _is_m3(policy):
+                br_step_kw["cv_value"] = obs_pol["cv_value"].to(device=device, dtype=torch.float32)
+                br_step_kw["cv_band"] = obs_pol["cv_band"].to(device=device, dtype=torch.float32).clamp_min(1e-12)
             with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp and device.type == "cuda"):
                 mu_p, lstd_p, _, _, _, sub_pol_st = policy.forward_step(
-                    cv_p, mv_p, pair_p, cm_p, mm_p, sub_pol_st,
-                    dual_mv=dual_p, pair_is_signed=pis_p,
-                    canonical_sign=s_sgn_p,
+                    cv_p, mv_p, pair_p, cm_p, mm_p, sub_pol_st, **br_step_kw
                 )
             mu_pf = mu_p.float()
             lstd_pf = lstd_p.float()
@@ -1571,6 +1750,8 @@ def collect_base_and_tree_m2(
             br_losses[:, t] = torch.where(br_dead, torch.full_like(ls, L_FAIL), ls)
 
             br_cv[:, t] = cv_p.half().to(device=br_buf_dev)
+            br_cv_val[:, t] = obs_pol["cv_value"].to(device=br_buf_dev, dtype=torch.float32)
+            br_cv_band[:, t] = obs_pol["cv_band"].to(device=br_buf_dev, dtype=torch.float32).clamp_min(1e-12)
             br_mv[:, t] = mv_p.half().to(device=br_buf_dev)
             br_pair[:, t] = pair_p.half().to(device=br_buf_dev)
             br_cm[:, t] = cm_p.half().to(device=br_buf_dev)
@@ -1586,6 +1767,8 @@ def collect_base_and_tree_m2(
 
         if br_buf_dev.type != "cpu":
             br_cv = br_cv.cpu()
+            br_cv_val = br_cv_val.cpu()
+            br_cv_band = br_cv_band.cpu()
             br_mv = br_mv.cpu()
             br_pair = br_pair.cpu()
             br_cm = br_cm.cpu()
@@ -1681,6 +1864,8 @@ def collect_base_and_tree_m2(
                 "n_ppo_br": n_ppo_br,
                 "idx_b": idx_b,
                 "cv_obs": br_cv.reshape(Bf, K_pol, H_f, ncv, CF_M2),
+                "cv_value": br_cv_val.reshape(Bf, K_pol, H_f, ncv),
+                "cv_band": br_cv_band.reshape(Bf, K_pol, H_f, ncv),
                 "mv_obs": br_mv.reshape(Bf, K_pol, H_f, nmv, mv_dim_pol),
                 "pair": br_pair.reshape(Bf, K_pol, H_f, ncv, nmv),
                 "cm": br_cm.reshape(Bf, K_pol, H_f, ncv),
@@ -1755,6 +1940,8 @@ def collect_base_and_tree_m2(
         "log_stiff": log_stiff_seq,
         "dy_true": dy_true_seq,
         "yt_bandf": yt_bandf_seq,
+        "cv_value": cv_val_seq,
+        "cv_band": cv_band_seq,
         "tol_over_band": tol_over_band_seq,
         "dd_norm": dd_norm_seq,
         "in_flight": inflight_seq,
@@ -2352,6 +2539,20 @@ def train_base_step_m2(
 
         # Sanitize dead post-termination timesteps before forward so NaN/Inf in suffixes never leaks (#233)
         cv_obs = _safe_zero(ep["cv_obs"][b_sl, :t1].to(device=device, dtype=torch.float32), alive_pre[:, :, None, None])
+        cv_val_full = (
+            _safe_zero(ep["cv_value"][b_sl, :t1].to(device=device, dtype=torch.float32), alive_pre[:, :, None])
+            if "cv_value" in ep
+            else None
+        )
+        cv_band_full = (
+            torch.where(
+                alive_pre[:, :, None],
+                ep["cv_band"][b_sl, :t1].to(device=device, dtype=torch.float32).clamp_min(1e-12),
+                torch.ones((cv_obs.shape[0], t1, ep["ncv"]), device=device, dtype=torch.float32),
+            )
+            if "cv_band" in ep
+            else None
+        )
         mv_obs = _safe_zero(ep["mv_obs"][b_sl, :t1].to(device=device, dtype=torch.float32), alive_pre[:, :, None, None])
         pair = _safe_zero(ep["pair"][b_sl, :t1].to(device=device, dtype=torch.float32), alive_pre[:, :, None, None])
         cm_full = _safe_zero(ep["cm"][b_sl, :t1].to(device=device, dtype=torch.float32), alive_pre[:, :, None])
@@ -2397,6 +2598,8 @@ def train_base_step_m2(
                     pair_is_signed=ep_pis,
                     canonical_sign=(ss_full[:, s_start:t1] if (use_dual_mb and ss_full is not None) else None),
                     force_dual=use_dual_mb,
+                    cv_value=(cv_val_full[:, s_start:t1] if cv_val_full is not None else None),
+                    cv_band=(cv_band_full[:, s_start:t1] if cv_band_full is not None else None),
                 )
                 raw_ema_b = getattr(policy_ema, "_orig_mod", policy_ema)
                 if hasattr(raw_ema_b, "pop_belief_aux"):
@@ -2428,6 +2631,8 @@ def train_base_step_m2(
                 pair_is_signed=ep_pis,
                 canonical_sign=(ss_full[:, s_start:t1] if (use_dual_mb and ss_full is not None) else None),
                 force_dual=use_dual_mb,
+                cv_value=(cv_val_full[:, s_start:t1] if cv_val_full is not None else None),
+                cv_band=(cv_band_full[:, s_start:t1] if cv_band_full is not None else None),
             )
             raw_pol_b = getattr(policy, "_orig_mod", policy)
             belief_pred_dy, _ = raw_pol_b.pop_belief_aux() if hasattr(raw_pol_b, "pop_belief_aux") else (None, None)
@@ -2504,9 +2709,30 @@ def train_base_step_m2(
                     )
                     if belief_pred_dy is not None:
                         bp_sl = belief_pred_dy[:, ctx:, :, hi_w].float()
+                        # Align belief readback predictor with publicly observable readback `(y_{t+h}-y_t)/band_t`
+                        # whenever both endpoints are known zero-delay samples (#298); fall back to band-scaled
+                        # process delta on held slow-analyzer channels (where raw `y` is held).
                         dy_t_belief = symlog(dy_t_w)
+                        bp_mw = mw_w
+                        if "cv_value" in ep and "cv_band" in ep:
+                            cv_v_ep = ep["cv_value"][b_sl].to(device=device, dtype=torch.float32)
+                            cv_b_ep = ep["cv_band"][b_sl].to(device=device, dtype=torch.float32).clamp_min(1e-12)
+                            cv_o_ep = ep["cv_obs"][b_sl].to(device=device, dtype=torch.float32)
+                            kn_cur = cv_o_ep[:, t0:t1, :, 16] > 0.5
+                            kn_end = cv_o_ep[:, tf_w, :, 16] > 0.5
+                            ag_cur = cv_o_ep[:, t0:t1, :, 17] < 0.40  # log1p(0.5) ~= 0.405
+                            ag_end = cv_o_ep[:, tf_w, :, 17] < 0.40
+                            pub_pair_ok = valid_w & kn_cur & kn_end & ag_cur & ag_end
+                            y_pub_cur = _safe_zero(cv_v_ep[:, t0:t1], pub_pair_ok)
+                            y_pub_end = _safe_zero(cv_v_ep[:, tf_w], pub_pair_ok)
+                            b_pub_cur = torch.where(pub_pair_ok, cv_b_ep[:, t0:t1], torch.ones_like(y_pub_cur))
+                            dy_pub_w = symlog(((y_pub_end - y_pub_cur) / b_pub_cur).clamp(-20.0, 20.0))
+                            dy_t_belief = torch.where(pub_pair_ok, dy_pub_w, dy_t_belief)
+                            # Skip bad/dropped zero-delay endpoints that cannot be verified publicly
+                            bp_ok = valid_w & ((kn_cur & kn_end) | (~ag_cur) | (~ag_end))
+                            bp_mw = bp_ok.float() * cm_sl
                         bp_losses.append(
-                            (F.smooth_l1_loss(bp_sl, dy_t_belief, beta=0.20, reduction="none") * mw_w).sum() / dw
+                            (F.smooth_l1_loss(bp_sl, dy_t_belief, beta=0.20, reduction="none") * bp_mw).sum() / dw
                         )
                 l_world = l_world + 0.35 * (sum(wp_losses) / float(len(wp_losses)))
                 if bp_losses:
@@ -2793,6 +3019,16 @@ def train_tree_rl_step_m2(
 
             if ctx > 0:
                 c_cv_u = ep["cv_obs"][orig_idx, s_start:k0].to(device=device, dtype=torch.float32)
+                c_cvv_u = (
+                    ep["cv_value"][orig_idx, s_start:k0].to(device=device, dtype=torch.float32)
+                    if "cv_value" in ep
+                    else None
+                )
+                c_cvb_u = (
+                    ep["cv_band"][orig_idx, s_start:k0].to(device=device, dtype=torch.float32).clamp_min(1e-12)
+                    if "cv_band" in ep
+                    else None
+                )
                 c_mv_u = ep["mv_obs"][orig_idx, s_start:k0].to(device=device, dtype=torch.float32)
                 c_pr_u = ep["pair"][orig_idx, s_start:k0].to(device=device, dtype=torch.float32)
                 c_cm_u = ep["cm"][orig_idx, s_start:k0].to(device=device, dtype=torch.float32)
@@ -2802,6 +3038,10 @@ def train_tree_rl_step_m2(
                 if "alive_before" in ep:
                     al_c0 = ep["alive_before"][orig_idx, s_start:k0].to(device=device, dtype=torch.bool)
                     c_cv_u = _safe_zero(c_cv_u, al_c0[:, :, None, None])
+                    if c_cvv_u is not None:
+                        c_cvv_u = _safe_zero(c_cvv_u, al_c0[:, :, None])
+                    if c_cvb_u is not None:
+                        c_cvb_u = torch.where(al_c0[:, :, None], c_cvb_u, torch.ones_like(c_cvb_u))
                     c_mv_u = _safe_zero(c_mv_u, al_c0[:, :, None, None])
                     c_pr_u = _safe_zero(c_pr_u, al_c0[:, :, None, None])
                     c_cm_u = _safe_zero(c_cm_u, al_c0[:, :, None])
@@ -2809,7 +3049,7 @@ def train_tree_rl_step_m2(
                     if c_dm_u is not None:
                         c_dm_u = c_dm_u & al_c0[:, :, None]
             else:
-                c_cv_u = c_mv_u = c_pr_u = c_cm_u = c_mm_u = c_dm_u = c_ss_u = None
+                c_cv_u = c_cvv_u = c_cvb_u = c_mv_u = c_pr_u = c_cm_u = c_mm_u = c_dm_u = c_ss_u = None
 
             for g_list in chunks_g:
                 Kg = len(g_list)
@@ -2854,6 +3094,20 @@ def train_tree_rl_step_m2(
 
                 # Sanitize dead post-termination timesteps before forward so NaN/Inf in suffixes never leaks (#228)
                 b_cv = _safe_zero(r["cv_obs"][u0:u1, g_list, :eval_len].to(device=device, dtype=torch.float32), alive_cg[:, :, :, None, None])
+                b_cvv = (
+                    _safe_zero(r["cv_value"][u0:u1, g_list, :eval_len].to(device=device, dtype=torch.float32), alive_cg[:, :, :, None])
+                    if "cv_value" in r
+                    else None
+                )
+                b_cvb = (
+                    torch.where(
+                        alive_cg[:, :, :, None],
+                        r["cv_band"][u0:u1, g_list, :eval_len].to(device=device, dtype=torch.float32).clamp_min(1e-12),
+                        torch.ones((Bu, Kg, eval_len, ep["ncv"]), device=device, dtype=torch.float32),
+                    )
+                    if "cv_band" in r
+                    else None
+                )
                 b_mv = _safe_zero(r["mv_obs"][u0:u1, g_list, :eval_len].to(device=device, dtype=torch.float32), alive_cg[:, :, :, None, None])
                 b_pr = _safe_zero(r["pair"][u0:u1, g_list, :eval_len].to(device=device, dtype=torch.float32), alive_cg[:, :, :, None, None])
                 b_cm = _safe_zero(r["cm"][u0:u1, g_list, :eval_len].to(device=device, dtype=torch.float32), alive_cg[:, :, :, None])
@@ -2872,6 +3126,16 @@ def train_tree_rl_step_m2(
                 if ctx > 0:
                     assert c_cv_u is not None and c_mv_u is not None and c_pr_u is not None and c_cm_u is not None and c_mm_u is not None
                     cv_in = torch.cat((c_cv_u[:, None].expand(-1, Kg, -1, -1, -1), b_cv), dim=2).reshape(Bu * Kg, ctx + eval_len, ep["ncv"], CF_M2)
+                    cvv_in = (
+                        torch.cat((c_cvv_u[:, None].expand(-1, Kg, -1, -1), b_cvv), dim=2).reshape(Bu * Kg, ctx + eval_len, ep["ncv"])
+                        if (c_cvv_u is not None and b_cvv is not None)
+                        else None
+                    )
+                    cvb_in = (
+                        torch.cat((c_cvb_u[:, None].expand(-1, Kg, -1, -1), b_cvb), dim=2).reshape(Bu * Kg, ctx + eval_len, ep["ncv"])
+                        if (c_cvb_u is not None and b_cvb is not None)
+                        else None
+                    )
                     mv_in = torch.cat((c_mv_u[:, None].expand(-1, Kg, -1, -1, -1), b_mv), dim=2).reshape(Bu * Kg, ctx + eval_len, ep["nmv"], int(b_mv.shape[-1]))
                     pr_in = torch.cat((c_pr_u[:, None].expand(-1, Kg, -1, -1, -1), b_pr), dim=2).reshape(Bu * Kg, ctx + eval_len, ep["ncv"], ep["nmv"])
                     cm_in = torch.cat((c_cm_u[:, None].expand(-1, Kg, -1, -1), b_cm), dim=2).reshape(Bu * Kg, ctx + eval_len, ep["ncv"])
@@ -2888,6 +3152,8 @@ def train_tree_rl_step_m2(
                     )
                 else:
                     cv_in = b_cv.reshape(Bu * Kg, eval_len, ep["ncv"], CF_M2)
+                    cvv_in = b_cvv.reshape(Bu * Kg, eval_len, ep["ncv"]) if b_cvv is not None else None
+                    cvb_in = b_cvb.reshape(Bu * Kg, eval_len, ep["ncv"]) if b_cvb is not None else None
                     mv_in = b_mv.reshape(Bu * Kg, eval_len, ep["nmv"], int(b_mv.shape[-1]))
                     pr_in = b_pr.reshape(Bu * Kg, eval_len, ep["ncv"], ep["nmv"])
                     cm_in = b_cm.reshape(Bu * Kg, eval_len, ep["ncv"])
@@ -2909,6 +3175,7 @@ def train_tree_rl_step_m2(
                                 gru_h0=e_gh0, ms_ema0=e_ms0, pair0_state0=e_p0_0, pipe_state0=e_pp0, gram_ema0=e_gr0, surprise_state0=e_su0,
                                 t_offset=s_start, sync_layers=sync_layers,
                                 dual_mv=dm_in, pair_is_signed=ep_pis_r, canonical_sign=ss_in, force_dual=use_dual_u,
+                                cv_value=cvv_in, cv_band=cvb_in,
                             )
                             raw_ema_t = getattr(policy_ema, "_orig_mod", policy_ema)
                             if hasattr(raw_ema_t, "pop_belief_aux"):
@@ -2927,6 +3194,7 @@ def train_tree_rl_step_m2(
                         gru_h0=gh0, ms_ema0=ms0, pair0_state0=p0_0, pipe_state0=pp0, gram_ema0=gr0, surprise_state0=su0,
                         t_offset=s_start, grad_ckpt=True, sync_layers=sync_layers,
                         dual_mv=dm_in, pair_is_signed=ep_pis_r, canonical_sign=ss_in, force_dual=use_dual_u,
+                        cv_value=cvv_in, cv_band=cvb_in,
                     )
                     raw_pol_t = getattr(policy, "_orig_mod", policy)
                     if hasattr(raw_pol_t, "pop_belief_aux"):
@@ -3655,7 +3923,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         type=str,
         default="auto",
         choices=["auto", "exact", "fork"],
-        help="Resume contract (#280): 'exact' requires intact resume_state + replay + matching factory config (never silently forks); 'fork' starts a new lineage branch; 'auto' picks exact if compatible else fork.",
+        help="Resume contract (#280, #297): 'exact' requires intact resume_state + verified replay + matching factory AND versioned training recipe (refuses silent fork before touching logs/queues); 'fork' starts a new lineage branch; 'auto' picks exact if compatible else forks with field diffs.",
     )
     ap.add_argument(
         "--fork-reset-opt",
@@ -3714,7 +3982,6 @@ def main(argv: Optional[list[str]] = None) -> int:
         ap.error("--resume-mode exact requires --resume <checkpoint_path>")
 
     out_dir = Path(args.out)
-    out_dir.mkdir(parents=True, exist_ok=True)
     torch.set_num_threads(max(1, int(args.cpu_threads)))
     if torch.cuda.is_available():
         torch.set_float32_matmul_precision("high")
@@ -3817,6 +4084,82 @@ def main(argv: Optional[list[str]] = None) -> int:
         if is_m3_cli:
             fresh_kw["use_belief"] = bool(args.use_belief)
         policy = net_cls(**fresh_kw).to(device)
+
+    expected_train_recipe = build_train_recipe(
+        args,
+        arch=str(args.arch).lower(),
+        policy_cfg=policy.config(),
+        factory_cfg_sha256=expected_factory_sha,
+        device=device,
+    )
+    expected_train_recipe_sha = train_recipe_sha256(expected_train_recipe)
+
+    # Pre-validate resume contract BEFORE any filesystem mutation, log trim, queue start, or eval preflight (#297)!
+    pre_exact_blockers: list[str] = []
+    pre_recipe_diffs: list[str] = []
+    pre_compat_level = "fresh_recipe_v1"
+    pre_cand_replay_eps: Optional[list[dict[str, Any]]] = None
+    if resumed_ck is not None:
+        assert resumed_loaded_path is not None
+        rs_pre = resumed_ck.get("resume_state") if isinstance(resumed_ck.get("resume_state"), Mapping) else None
+        if args.resume_from_ema:
+            pre_exact_blockers.append("--resume-from-ema")
+        if args.fork_reset_opt:
+            pre_exact_blockers.append("--fork-reset-opt")
+        if args.reset_iter:
+            pre_exact_blockers.append("--reset-iter")
+        if args.reset_best:
+            pre_exact_blockers.append("--reset-best")
+        if args.migrate_world_pred_to_band:
+            pre_exact_blockers.append("--migrate-world-pred-to-band")
+        if rs_pre is None or rs_pre.get("schema") != RESUME_STATE_SCHEMA:
+            pre_exact_blockers.append("missing_or_legacy_resume_state")
+            pre_compat_level = "legacy_no_resume_state"
+        else:
+            if rs_pre.get("consumed_ticket") is None:
+                pre_exact_blockers.append("missing_consumed_ticket")
+            if rs_pre.get("factory_cfg_sha256") != expected_factory_sha:
+                pre_exact_blockers.append(
+                    f"factory_cfg_sha256_mismatch({str(rs_pre.get('factory_cfg_sha256'))[:10]}!={expected_factory_sha[:10]})"
+                )
+            if "opt" not in resumed_ck:
+                pre_exact_blockers.append("missing_optimizer_state")
+            if "rng_states" not in rs_pre:
+                pre_exact_blockers.append("missing_rng_states")
+            saved_recipe = rs_pre.get("train_recipe")
+            saved_recipe_sha = rs_pre.get("train_recipe_sha256")
+            if not isinstance(saved_recipe, Mapping) or not saved_recipe_sha:
+                pre_exact_blockers.append("missing_train_recipe_legacy_v1")
+                pre_compat_level = "legacy_resume_v1_no_recipe"
+            else:
+                pre_recipe_diffs = diff_train_recipe(saved_recipe, expected_train_recipe)
+                if pre_recipe_diffs or str(saved_recipe_sha) != expected_train_recipe_sha:
+                    diff_summary = ", ".join(pre_recipe_diffs) if pre_recipe_diffs else (
+                        f"sha256 {str(saved_recipe_sha)[:10]} != {expected_train_recipe_sha[:10]}"
+                    )
+                    pre_exact_blockers.append(f"train_recipe_mismatch({diff_summary})")
+                    pre_compat_level = "recipe_mismatch_fork"
+                else:
+                    pre_compat_level = "exact_recipe_v1"
+
+        if not pre_exact_blockers and rs_pre is not None:
+            try:
+                pre_cand_replay_eps = _load_verified_replay_sidecar(
+                    resumed_loaded_path, rs_pre, used_prev_ckpt=resumed_used_prev
+                )
+            except Exception as exc:
+                pre_exact_blockers.append(str(exc))
+                pre_compat_level = "replay_mismatch_fork"
+
+        if args.resume_mode == "exact" and pre_exact_blockers:
+            raise ValueError(
+                f"--resume-mode exact refused to silently fork from {resumed_loaded_path} "
+                f"[compat={pre_compat_level}]: " + "; ".join(pre_exact_blockers)
+            )
+        if args.resume_mode == "fork" and not pre_exact_blockers:
+            pre_compat_level = "explicit_fork"
+
+    out_dir.mkdir(parents=True, exist_ok=True)
     policy_ema = copy.deepcopy(policy).to(device)
     for p in policy_ema.parameters():
         p.requires_grad_(False)
@@ -3879,7 +4222,13 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     active_resume_mode = "fresh"
     branch_id = f"root-{args.seed}"
-    lineage: dict[str, Any] = {"mode": "fresh", "branch_id": branch_id, "parent_ckpt_sha256": None}
+    lineage: dict[str, Any] = {
+        "mode": "fresh",
+        "branch_id": branch_id,
+        "parent_ckpt_sha256": None,
+        "resume_compat_level": "fresh_recipe_v1",
+        "train_recipe_sha256": expected_train_recipe_sha,
+    }
     factory_base_seed = int(args.seed)
     factory_start_ticket: Optional[int] = None
     consumed_ticket = int(args.seed)
@@ -3898,46 +4247,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         rs_raw = ck.get("resume_state") if isinstance(ck.get("resume_state"), Mapping) else None
         parent_sha = _file_sha256(resumed_loaded_path)
 
-        exact_blockers: list[str] = []
-        if args.resume_from_ema:
-            exact_blockers.append("--resume-from-ema")
-        if args.fork_reset_opt:
-            exact_blockers.append("--fork-reset-opt")
-        if args.reset_iter:
-            exact_blockers.append("--reset-iter")
-        if args.reset_best:
-            exact_blockers.append("--reset-best")
-        if args.migrate_world_pred_to_band:
-            exact_blockers.append("--migrate-world-pred-to-band")
-        if rs_raw is None or rs_raw.get("schema") != RESUME_STATE_SCHEMA:
-            exact_blockers.append("missing_or_legacy_resume_state")
-        else:
-            if rs_raw.get("consumed_ticket") is None:
-                exact_blockers.append("missing_consumed_ticket")
-            if rs_raw.get("factory_cfg_sha256") != expected_factory_sha:
-                exact_blockers.append(
-                    f"factory_cfg_sha256_mismatch({str(rs_raw.get('factory_cfg_sha256'))[:10]}!={expected_factory_sha[:10]})"
-                )
-            if "opt" not in ck:
-                exact_blockers.append("missing_optimizer_state")
-            if "rng_states" not in rs_raw:
-                exact_blockers.append("missing_rng_states")
-
-        cand_replay_eps: Optional[list[dict[str, Any]]] = None
-        if not exact_blockers and rs_raw is not None:
-            try:
-                cand_replay_eps = _load_verified_replay_sidecar(
-                    resumed_loaded_path, rs_raw, used_prev_ckpt=resumed_used_prev
-                )
-            except Exception as exc:
-                exact_blockers.append(str(exc))
+        exact_blockers = list(pre_exact_blockers)
+        cand_replay_eps = pre_cand_replay_eps
 
         if args.resume_mode == "exact":
-            if exact_blockers:
-                raise ValueError(
-                    f"--resume-mode exact refused to silently fork from {resumed_loaded_path}: "
-                    + "; ".join(exact_blockers)
-                )
             active_resume_mode = "exact"
         elif args.resume_mode == "fork":
             active_resume_mode = "fork"
@@ -3945,7 +4258,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             active_resume_mode = "exact" if not exact_blockers else "fork"
             if exact_blockers:
                 print(
-                    f"[{args.name}] --resume-mode auto -> FORK ({'; '.join(exact_blockers)})",
+                    f"[{args.name}] --resume-mode auto -> FORK [compat={pre_compat_level}] ({'; '.join(exact_blockers)})",
                     flush=True,
                 )
 
@@ -3985,6 +4298,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             lineage["last_exact_resume_from"] = str(resumed_loaded_path)
             lineage["last_exact_resume_sha256"] = parent_sha
             lineage["used_prev_fallback"] = bool(resumed_used_prev)
+            lineage["resume_compat_level"] = pre_compat_level
+            lineage["train_recipe_sha256"] = expected_train_recipe_sha
         else:
             pol_src = _clean_state_dict_m2(ck.get("policy_ema", ck["policy"]) if args.resume_from_ema else ck["policy"])
             ema_src = _clean_state_dict_m2(ck.get("policy_ema", ck["policy"]))
@@ -4014,7 +4329,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 if (rs_raw is not None and rs_raw.get("consumed_ticket") is not None)
                 else int(args.seed + start_iter * 23)
             )
-            fork_salt = int(hashlib.sha256(f"{parent_sha}:{start_iter}:{args.seed}".encode()).hexdigest()[:6], 16)
+            fork_salt = int(hashlib.sha256(f"{parent_sha}:{start_iter}:{args.seed}:{expected_train_recipe_sha}".encode()).hexdigest()[:6], 16)
             factory_base_seed = max(int(args.seed), parent_consumed) + 100_000 + (fork_salt % 900_000)
             consumed_ticket = factory_base_seed
             branch_id = f"fork-{parent_sha[:8]}-it{start_iter}-{fork_salt % 10000:04d}"
@@ -4032,6 +4347,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                 "inherited_env_steps": int(inherited_env_steps),
                 "inherited_grad_steps": int(inherited_grad_steps),
                 "fork_factory_base_seed": int(factory_base_seed),
+                "resume_compat_level": pre_compat_level,
+                "train_recipe_sha256": expected_train_recipe_sha,
+                "parent_train_recipe_sha256": (rs_raw or {}).get("train_recipe_sha256"),
+                "recipe_diffs": list(pre_recipe_diffs),
                 "fork_reasons": exact_blockers if exact_blockers else ["explicit_fork"],
             }
 
@@ -4308,8 +4627,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             eff_base_steps = int(args.phase1_base_steps) if (not in_phase2) else int(args.base_steps)
             eff_tr_coef = float(args.tr_coef) if in_phase2 else 0.0
             base_stats: list[dict[str, float]] = []
+            replay_tickets_iter: list[int] = []
             for bi in range(eff_base_steps):
                 ep_b = replay[-1] if bi == 0 else _sample_replay_v3(replay, args.replay_priority, rng=rng)
+                replay_tickets_iter.append(int(ep_b.get("ticket", -1)))
                 mb = _tier_lookup(ep_b["ncv"], mb_by_ncv, args.mb_12)
                 tb = _tier_lookup(ep_b["ncv"], tb_by_ncv, args.tb_12)
                 st_b = train_base_step_m2(
@@ -4357,6 +4678,12 @@ def main(argv: Optional[list[str]] = None) -> int:
 
             dt_tot = max(1e-3, ep["dt_base"] + ep["dt_tree"] + dt_upd)
             gs_per_min = 60.0 * float(len(base_stats) + len(rl_stats)) / dt_tot
+            grad_norms_iter = [round(float(s.get("rl_gn", 0.0)), 6) for s in rl_stats] + [
+                round(float(s.get("gn", 0.0)), 6) for s in base_stats
+            ]
+            grad_digest = hashlib.sha256(
+                json.dumps({"replay_tickets": replay_tickets_iter, "grad_norms": grad_norms_iter}, separators=(",", ":")).encode("utf-8")
+            ).hexdigest()[:16]
             row = {
                 "model": args.name,
                 "phase": "P2" if in_phase2 else "P1",
@@ -4365,6 +4692,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                 "batch_sha256": batch_sha,
                 "branch_id": branch_id,
                 "resume_mode": active_resume_mode,
+                "train_recipe_sha256": expected_train_recipe_sha[:16],
+                "replay_tickets": replay_tickets_iter,
+                "grad_norms": grad_norms_iter,
+                "grad_digest": grad_digest,
                 "elapsed_min": round((time.time() - t_start) / 60.0, 2),
                 "env_steps": total_env_steps,
                 "grad_steps": total_grad_steps,
@@ -4437,6 +4768,9 @@ def main(argv: Optional[list[str]] = None) -> int:
                 "consumed_ticket": int(consumed_ticket),
                 "factory_base_seed": int(factory_base_seed),
                 "factory_cfg_sha256": expected_factory_sha,
+                "train_recipe_schema": TRAIN_RECIPE_SCHEMA,
+                "train_recipe": expected_train_recipe,
+                "train_recipe_sha256": expected_train_recipe_sha,
                 "branch_id": branch_id,
                 "in_phase2": bool(in_phase2),
                 "phase2_enter_iter": phase2_enter_iter,
