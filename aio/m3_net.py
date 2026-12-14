@@ -214,6 +214,142 @@ class CausalSurpriseModuleM3(nn.Module):
 WORLD_PRED_UNITS_BAND: str = "band"
 WORLD_PRED_UNITS_TOL: str = "tol"
 VALID_WORLD_PRED_UNITS: tuple[str, ...] = (WORLD_PRED_UNITS_BAND, WORLD_PRED_UNITS_TOL)
+M3_POLICY_CFG_VERSION: int = 2
+
+
+def resolve_aio_m3_policy_cfg(
+    raw_cfg: Mapping[str, Any],
+    *,
+    from_checkpoint: bool = True,
+    ckpt_arch: Optional[str] = None,
+) -> dict[str, Any]:
+    """Single shared versioned config reader for `AIOM3Net` across load, resume, dev_val, export, and field adapt (#269).
+
+    Rules:
+      - Normalizes `lags` and `lag_bins` into canonical integer tuples.
+      - Explicit `world_pred_units` (`'band'` or `'tol'`) is ALWAYS validated and preserved verbatim.
+      - Missing/`None` `world_pred_units` infers legacy `'tol'` ONLY when loading an existing M.3
+        checkpoint (`from_checkpoint=True`); fresh instantiation defaults to `'band'`.
+    """
+    if not isinstance(raw_cfg, Mapping):
+        raise TypeError(f"Expected policy_cfg mapping, got {type(raw_cfg).__name__}")
+    if ckpt_arch is not None:
+        arch_s = str(ckpt_arch).strip().lower()
+        if arch_s and ("m3" not in arch_s):
+            raise ValueError(f"Expected M.3 checkpoint arch, got {ckpt_arch!r}")
+    cfg = dict(raw_cfg)
+    if "lag_bins" in cfg and cfg["lag_bins"] is not None:
+        cfg["lag_bins"] = tuple((int(a), int(b)) for a, b in cfg["lag_bins"])
+    if "lags" in cfg and cfg["lags"] is not None:
+        cfg["lags"] = tuple(int(x) for x in cfg["lags"])
+    raw_units = cfg.get("world_pred_units")
+    if raw_units is None:
+        cfg["world_pred_units"] = WORLD_PRED_UNITS_TOL if from_checkpoint else WORLD_PRED_UNITS_BAND
+    else:
+        wp_units = str(raw_units).strip().lower()
+        if wp_units not in VALID_WORLD_PRED_UNITS:
+            raise ValueError(
+                f"Unsupported world_pred_units={raw_units!r}; expected one of {VALID_WORLD_PRED_UNITS}"
+            )
+        cfg["world_pred_units"] = wp_units
+    return cfg
+
+
+def validate_aio_m3_world_pred_units(net: nn.Module, *, label: str = "AIOM3Net") -> str:
+    """Verify `net.world_pred_units` and `net.world_pred.output_units` are valid and strictly aligned (#269)."""
+    raw = getattr(net, "_orig_mod", net)
+    net_units = str(getattr(raw, "world_pred_units", "")).strip().lower()
+    head = getattr(raw, "world_pred", None)
+    head_units = str(getattr(head, "output_units", "")).strip().lower() if head is not None else ""
+    if net_units not in VALID_WORLD_PRED_UNITS:
+        raise ValueError(
+            f"{label}: invalid world_pred_units={getattr(raw, 'world_pred_units', None)!r}; "
+            f"expected one of {VALID_WORLD_PRED_UNITS}"
+        )
+    if head_units not in VALID_WORLD_PRED_UNITS:
+        raise ValueError(
+            f"{label}: invalid world_pred.output_units={getattr(head, 'output_units', None)!r}; "
+            f"expected one of {VALID_WORLD_PRED_UNITS}"
+        )
+    if net_units != head_units:
+        raise ValueError(
+            f"{label}: world_pred_units ({net_units!r}) != world_pred.output_units ({head_units!r})"
+        )
+    return net_units
+
+
+def migrate_aio_m3_world_pred_to_band(
+    policy: "AIOM3Net",
+    *,
+    policy_ema: Optional["AIOM3Net"] = None,
+    opt: Optional[torch.optim.Optimizer] = None,
+    at_iter: Optional[int] = None,
+) -> dict[str, Any]:
+    """Explicit, auditable migration of a legacy `'tol'` M.3 world head to `'band'` units (#269).
+
+    Never silently renames trained `dy/tol` weights as `dy/band` (conversion depends on per-channel,
+    per-step `tol / band`). Instead:
+      1. Resets `policy.world_pred` in-place to a fresh `DeployableWorldHeadM3(..., output_units='band')`
+         and updates `policy.world_pred_units = 'band'`.
+      2. Mirrors the freshly reset `world_pred` head & `'band'` unit onto `policy_ema` so EMA never
+         blends legacy `tol` weights into `band` coordinates.
+      3. Clears optimizer state entries for `policy.world_pred.parameters()` so stale `tol` moments
+         never corrupt recalibration.
+    """
+    cur_u = validate_aio_m3_world_pred_units(policy, label="policy")
+    if policy_ema is not None:
+        ema_u = validate_aio_m3_world_pred_units(policy_ema, label="policy_ema")
+        if ema_u != cur_u:
+            raise ValueError(f"M.3 migration unit mismatch: policy={cur_u!r} != policy_ema={ema_u!r}")
+    if cur_u == WORLD_PRED_UNITS_BAND:
+        return {
+            "migrated": False,
+            "from_units": cur_u,
+            "to_units": WORLD_PRED_UNITS_BAND,
+            "method": "noop",
+            "reset_param_count": 0,
+            "cleared_opt_state_tensors": 0,
+            "at_iter": at_iter,
+            "requires_recalibration": False,
+        }
+    ref_p = next(policy.world_pred.parameters())
+    fresh_head = DeployableWorldHeadM3(
+        d=policy.d,
+        d_pair=policy.d_pair,
+        max_delta=policy.world_pred.max_delta,
+        output_units=WORLD_PRED_UNITS_BAND,
+    ).to(device=ref_p.device, dtype=ref_p.dtype)
+    fresh_sd = {k: v.detach().clone() for k, v in fresh_head.state_dict().items()}
+    policy.world_pred.load_state_dict(fresh_sd, strict=True)
+    policy.world_pred.output_units = WORLD_PRED_UNITS_BAND
+    policy.world_pred_units = WORLD_PRED_UNITS_BAND
+    if policy_ema is not None:
+        ema_ref_p = next(policy_ema.world_pred.parameters())
+        policy_ema.world_pred.load_state_dict(
+            {k: v.to(device=ema_ref_p.device, dtype=ema_ref_p.dtype) for k, v in fresh_sd.items()},
+            strict=True,
+        )
+        policy_ema.world_pred.output_units = WORLD_PRED_UNITS_BAND
+        policy_ema.world_pred_units = WORLD_PRED_UNITS_BAND
+    cleared_opt = 0
+    if opt is not None:
+        for p in policy.world_pred.parameters():
+            if p in opt.state:
+                opt.state.pop(p, None)
+                cleared_opt += 1
+    validate_aio_m3_world_pred_units(policy, label="migrated policy")
+    if policy_ema is not None:
+        validate_aio_m3_world_pred_units(policy_ema, label="migrated policy_ema")
+    return {
+        "migrated": True,
+        "from_units": cur_u,
+        "to_units": WORLD_PRED_UNITS_BAND,
+        "method": "world_pred_head_reset",
+        "reset_param_count": sum(int(p.numel()) for p in policy.world_pred.parameters()),
+        "cleared_opt_state_tensors": cleared_opt,
+        "at_iter": at_iter,
+        "requires_recalibration": True,
+    }
 
 
 class DeployableWorldHeadM3(nn.Module):
@@ -892,6 +1028,7 @@ class AIOM3Net(nn.Module):
         )
 
     def config(self) -> dict[str, Any]:
+        wp_units = validate_aio_m3_world_pred_units(self, label="AIOM3Net.config")
         return {
             "d": self.d,
             "n_layers": self.n_layers,
@@ -902,7 +1039,7 @@ class AIOM3Net(nn.Module):
             "lags": list(self.lags),
             "lag_bins": [list(b) for b in self.lag_bins],
             "max_lag": self.max_lag,
-            "world_pred_units": self.world_pred_units,
+            "world_pred_units": wp_units,
         }
 
 
@@ -994,6 +1131,14 @@ def save_aio_m3_ckpt(
     opt: Optional[torch.optim.Optimizer] = None,
     meta: Optional[dict[str, Any]] = None,
 ) -> None:
+    pol_units = validate_aio_m3_world_pred_units(policy, label="save_aio_m3_ckpt(policy)")
+    if policy_ema is not None:
+        ema_units = validate_aio_m3_world_pred_units(policy_ema, label="save_aio_m3_ckpt(policy_ema)")
+        if ema_units != pol_units:
+            raise ValueError(
+                f"save_aio_m3_ckpt: policy world_pred_units ({pol_units!r}) != "
+                f"policy_ema world_pred_units ({ema_units!r})"
+            )
     payload: dict[str, Any] = {
         "arch": "aio_m3_omnifound",
         "policy_cfg": policy.config(),
@@ -1011,18 +1156,18 @@ def save_aio_m3_ckpt(
     os.replace(tmp, path)
 
 
-def load_aio_m3_policy(path: str, device: torch.device | str = "cpu") -> tuple[AIOM3Net, dict[str, Any]]:
+def load_aio_m3_policy(
+    path: str,
+    device: torch.device | str = "cpu",
+    *,
+    use_ema: bool = False,
+) -> tuple[AIOM3Net, dict[str, Any]]:
     ck = torch.load(path, map_location=device, weights_only=False)
-    cfg = dict(ck["policy_cfg"])
-    if "lag_bins" in cfg and cfg["lag_bins"] is not None:
-        cfg["lag_bins"] = tuple((int(a), int(b)) for a, b in cfg["lag_bins"])
-    if "lags" in cfg and cfg["lags"] is not None:
-        cfg["lags"] = tuple(int(x) for x in cfg["lags"])
-    # Legacy pre-#265 M.3 checkpoints lacked `world_pred_units` and trained `world_pred` in `dy/tol` units.
-    if "world_pred_units" not in cfg:
-        cfg["world_pred_units"] = WORLD_PRED_UNITS_TOL
+    cfg = resolve_aio_m3_policy_cfg(ck["policy_cfg"], from_checkpoint=True, ckpt_arch=ck.get("arch"))
     net = AIOM3Net(**cfg).to(device)
-    net.load_state_dict(_clean_state_dict_m2(ck["policy"]), strict=True)
+    sd_raw = ck["policy_ema"] if (use_ema and ck.get("policy_ema") is not None) else ck["policy"]
+    net.load_state_dict(_clean_state_dict_m2(sd_raw), strict=True)
+    validate_aio_m3_world_pred_units(net, label="load_aio_m3_policy")
     net.eval()
     return net, ck
 
@@ -1032,11 +1177,18 @@ __all__ = [
     "AIOM3Net",
     "CausalSurpriseModuleM3",
     "DeployableWorldHeadM3",
+    "M3_POLICY_CFG_VERSION",
     "PolicyStateM3",
     "ScaleAwareLatentMPCPlannerM3",
     "SurpriseCacheM3",
+    "VALID_WORLD_PRED_UNITS",
+    "WORLD_PRED_UNITS_BAND",
+    "WORLD_PRED_UNITS_TOL",
     "clone_expand_policy_state_m3",
     "load_aio_m3_policy",
+    "migrate_aio_m3_world_pred_to_band",
+    "resolve_aio_m3_policy_cfg",
     "save_aio_m3_ckpt",
     "snapshot_policy_state_m3",
+    "validate_aio_m3_world_pred_units",
 ]

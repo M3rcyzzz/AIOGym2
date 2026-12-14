@@ -25,11 +25,16 @@ sys.path.insert(0, str(HERE/'code'))
 
 CONFIG = json.loads((HERE/'config.json').read_text(encoding='utf-8'))
 
-if CONFIG.get('arch') == 'aio_m2_omniplan':
+if CONFIG.get('arch') in ('aio_m2_omniplan', 'aio_m3_omnifound'):
     import torch
     from safetensors.torch import load_file as _load_safetensors
-    from aio import m2_net as _M2  # noqa: E402
-    _N = _M2
+    _IS_M3 = CONFIG.get('arch') == 'aio_m3_omnifound'
+    if _IS_M3:
+        from aio import m3_net as _M3  # noqa: E402
+        _N = _M3
+    else:
+        from aio import m2_net as _M2  # noqa: E402
+        _N = _M2
 
     def _arr(x, shape, fill=0.0):
         if x is None:
@@ -181,7 +186,8 @@ if CONFIG.get('arch') == 'aio_m2_omniplan':
             dev = torch.device(device) if device is not None else None
             self._units = u_mode
             self._explicit_spec = False
-            self._ctl = _M2.AIOM2Controller(net, device=dev, amp=amp)
+            ctl_cls = _M3.AIOM3Controller if _IS_M3 else _M2.AIOM2Controller
+            self._ctl = ctl_cls(net, device=dev, amp=amp)
             self._ctl.reset(SimpleNamespace(units=u_mode))
 
         def reset(self, spec=None):
@@ -214,17 +220,26 @@ if CONFIG.get('arch') == 'aio_m2_omniplan':
             return out.detach().cpu().numpy().astype(np.float32)
 
     def load(path=None, device='cpu'):
-        """Load AIOM2Net in eval mode from a folder holding model.safetensors and config.json."""
+        """Load AIOM2Net / AIOM3Net in eval mode from a folder holding model.safetensors and config.json."""
         root = Path(path) if path is not None else HERE
         cfg_file = json.loads((root/'config.json').read_text(encoding='utf-8'))
-        pcfg = dict(cfg_file['policy_cfg'])
-        if pcfg.get('lag_bins') is not None:
-            pcfg['lag_bins'] = tuple((int(a), int(b)) for a, b in pcfg['lag_bins'])
-        if pcfg.get('lags') is not None:
-            pcfg['lags'] = tuple(int(x) for x in pcfg['lags'])
-        net = _M2.AIOM2Net(**pcfg).to(device)
+        is_m3 = cfg_file.get('arch') == 'aio_m3_omnifound'
+        if is_m3:
+            pcfg = _M3.resolve_aio_m3_policy_cfg(
+                cfg_file['policy_cfg'], from_checkpoint=True, ckpt_arch=cfg_file.get('arch')
+            )
+            net = _M3.AIOM3Net(**pcfg).to(device)
+        else:
+            pcfg = dict(cfg_file['policy_cfg'])
+            if pcfg.get('lag_bins') is not None:
+                pcfg['lag_bins'] = tuple((int(a), int(b)) for a, b in pcfg['lag_bins'])
+            if pcfg.get('lags') is not None:
+                pcfg['lags'] = tuple(int(x) for x in pcfg['lags'])
+            net = _M2.AIOM2Net(**pcfg).to(device)
         sd = _load_safetensors(str(root/'model.safetensors'), device=str(device))
         net.load_state_dict(sd, strict=True)
+        if is_m3:
+            _M3.validate_aio_m3_world_pred_units(net, label='modeling_aio.load')
         net.eval()
         return net
 else:

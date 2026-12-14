@@ -287,6 +287,114 @@ def public_step_cost(
 # ==============================================================================
 # 3. Adaptation-Side Pure-Neural Public World-TTT Dynamics Predictor
 # ==============================================================================
+_LEGACY_BOT_CLAMP_MIN: float = 1.0
+_LEGACY_BOT_CLAMP_MAX: float = 200.0
+_LEGACY_BOT_BOUNDARY_EPS: float = 1e-6
+
+
+class UnverifiableWorldPredScaleError(ValueError):
+    """Raised when a legacy `'tol'`-unit world head lacks unclipped `band / tol` evidence for conversion (#269)."""
+
+
+def audit_world_pred_scale_evidence(
+    head: nn.Module,
+    ep: "FieldEpisode",
+    t0: int = 0,
+    t1: Optional[int] = None,
+    *,
+    active_mask: Optional[torch.Tensor] = None,
+    controlled_only: bool = False,
+) -> dict[str, Any]:
+    """Shared unit-evidence audit for world-head predictions across snapshots and archived episodes (#269).
+
+    Distinguishes:
+      - `output_units == 'band'` (new M.3 `DeployableWorldHeadM3` & M.2 `PublicWorldTTTHead`):
+        requires NO conversion (`needs_conversion=False`, `priceable=True`, `adaptable=True`).
+      - `output_units == 'tol'` (legacy pre-#265 M.3 heads): requires unclipped `band / tol`.
+        Uses `ep.raw_band_over_tol` when present; on legacy pre-#267 archives missing `raw_band_over_tol`,
+        strictly interior `1 < band_over_tol < 200` is provably unclipped, whereas channels pinned at/beyond
+        the `[1.0, 200.0]` clamp boundary cannot be disambiguated and MUST NOT treat clipped cost weights as
+        conversion scales (`priceable=False` if controlled cost channels are ambiguous; `adaptable=False` if
+        any required active channel is ambiguous).
+    """
+    head_units = str(getattr(head, "output_units", "band")).strip().lower()
+    if head_units not in ("band", "tol"):
+        raise ValueError(f"Unsupported world head output_units={head_units!r}; expected 'band' or 'tol'")
+    T_ep = int(ep.cv_obs.shape[1])
+    t0_i = max(0, int(t0))
+    t1_i = T_ep if t1 is None else min(T_ep, int(t1))
+    if head_units == "band":
+        return {
+            "head_units": head_units,
+            "needs_conversion": False,
+            "scale_source": "identity",
+            "verifiable": True,
+            "priceable": True,
+            "adaptable": True,
+            "ambiguous_entries": 0,
+            "ambiguous_cost_entries": 0,
+            "reason": "ok",
+            "scale": None,
+        }
+
+    cm_sl = ep.cm[:, t0_i:t1_i]
+    ctrl_sl = (cm_sl > 0.5) & ((ep.is_trk[:, t0_i:t1_i] > 0.5) | (ep.is_zon[:, t0_i:t1_i] > 0.5))
+    cost_mask = ctrl_sl & (ep.known[:, t0_i:t1_i] > 0.5) & (ep.prio[:, t0_i:t1_i] > 0.0)
+    if active_mask is not None:
+        req_mask = active_mask.to(device=cm_sl.device, dtype=torch.bool)
+    elif controlled_only:
+        req_mask = ctrl_sl
+    else:
+        req_mask = cm_sl > 0.5
+
+    if ep.raw_band_over_tol is not None:
+        cand = ep.raw_band_over_tol[:, t0_i:t1_i].to(device=cm_sl.device)
+        bad = (~torch.isfinite(cand)) | (cand <= 0.0)
+        src_ok = "raw_band_over_tol"
+        bad_reason = "invalid_raw_band_over_tol"
+    else:
+        cand = ep.band_over_tol[:, t0_i:t1_i].to(device=cm_sl.device)
+        bad = (
+            (~torch.isfinite(cand))
+            | (cand <= (_LEGACY_BOT_CLAMP_MIN + _LEGACY_BOT_BOUNDARY_EPS))
+            | (cand >= (_LEGACY_BOT_CLAMP_MAX - _LEGACY_BOT_BOUNDARY_EPS))
+        )
+        src_ok = "interior_band_over_tol"
+        bad_reason = "missing_raw_band_over_tol_boundary_clamped"
+
+    bad_cost = int((bad & cost_mask).sum().item())
+    bad_req = int((bad & req_mask).sum().item())
+    priceable = bad_cost == 0
+    verifiable = bad_req == 0
+    adaptable = priceable and verifiable
+    if verifiable:
+        safe_scale = torch.where(req_mask, cand, torch.ones_like(cand))
+        return {
+            "head_units": head_units,
+            "needs_conversion": True,
+            "scale_source": src_ok,
+            "verifiable": True,
+            "priceable": priceable,
+            "adaptable": adaptable,
+            "ambiguous_entries": 0,
+            "ambiguous_cost_entries": bad_cost,
+            "reason": "ok",
+            "scale": safe_scale,
+        }
+    return {
+        "head_units": head_units,
+        "needs_conversion": True,
+        "scale_source": "unverifiable",
+        "verifiable": False,
+        "priceable": priceable,
+        "adaptable": False,
+        "ambiguous_entries": bad_req,
+        "ambiguous_cost_entries": bad_cost,
+        "reason": bad_reason,
+        "scale": None,
+    }
+
+
 class PublicWorldTTTHead(nn.Module):
     """Adaptation-side self-supervised public multi-horizon dynamics predictor (discarded at deploy).
 
@@ -2034,6 +2142,10 @@ def _extract_base_model_spec(net: nn.Module, attached_layers: Sequence[str]) -> 
     if not hasattr(raw, "config") or not callable(getattr(raw, "config")):
         raise TypeError(f"Base policy module {type(raw).__name__} must expose .config() for resumable identity")
     is_m3 = hasattr(raw, "surprise_mod") or type(raw).__name__ == "AIOM3Net"
+    if is_m3 and hasattr(raw, "world_pred") and hasattr(raw, "world_pred_units"):
+        from aio.m3_net import validate_aio_m3_world_pred_units
+
+        validate_aio_m3_world_pred_units(raw, label="_extract_base_model_spec")
     lora_topo: list[list[Any]] = []
     for name, mod in raw.named_modules():
         if isinstance(mod, FieldLoRALinear):
@@ -2251,6 +2363,10 @@ class OnlineFieldLearner:
         self.amp = bool(amp) and self.device.type == "cuda"
         self.attached_layers = attach_field_lora(net, rank=rank, alpha=alpha, scope=scope)
         if hasattr(net, "world_pred") and isinstance(getattr(net, "world_pred"), nn.Module):
+            if hasattr(net, "world_pred_units"):
+                from aio.m3_net import validate_aio_m3_world_pred_units
+
+                validate_aio_m3_world_pred_units(net, label="OnlineFieldLearner(net)")
             ttt_init: nn.Module = copy.deepcopy(getattr(net, "world_pred")).to(self.device)
             for p in ttt_init.parameters():
                 p.requires_grad_(True)
@@ -3105,10 +3221,19 @@ class OnlineFieldLearner:
         #   missing `coord_scale` under `normalized_converted`) is ALWAYS filtered from BOTH Stage-A World-TTT
         #   training labels (`require_fresh_response=False`) AND Stage-C holdout verification!
         # - Missing `cv_age_steps` blocks Stage-C holdout verification (`require_fresh_response=True`).
+        wp_ev = audit_world_pred_scale_evidence(
+            head,
+            ep,
+            t0=t0,
+            t1=t_end,
+            controlled_only=controlled_only,
+        )
+        bad_wp_scale = not bool(wp_ev["verifiable"])
         bad_scale = (
             (not bool(ep.scale_verifiable))
             or (ep.scale_mode == "unknown")
             or (ep.scale_mode == "normalized_converted" and ep.coord_scale is None)
+            or bad_wp_scale
         )
         miss_age = bool(require_fresh_response and ep.cv_age_steps is None)
         if bad_scale or miss_age:
@@ -3122,6 +3247,7 @@ class OnlineFieldLearner:
                     "active_channels": int(active_ch_mask[b_i].sum().item()),
                     "missing_sample_age": ep.cv_age_steps is None,
                     "unverifiable_scale": bad_scale,
+                    "unverifiable_world_pred_scale": bad_wp_scale,
                     "ancestor_trained_samples": 0,
                     "verified": False,
                 }
@@ -3139,6 +3265,7 @@ class OnlineFieldLearner:
                 "active_units": total_active_units,
                 "missing_sample_age": ep.cv_age_steps is None,
                 "unverifiable_scale": bad_scale,
+                "unverifiable_world_pred_scale": bad_wp_scale,
                 "ancestor_trained_samples": 0,
                 "sample_keys": set(),
                 "per_unit": per_unit,
@@ -3157,7 +3284,10 @@ class OnlineFieldLearner:
         seg_seg = ep.seg_id[:, :t_end].to(dev) if ep.seg_id is not None else None
         age_seg = ep.cv_age_steps[:, :t_end].to(dev) if ep.cv_age_steps is not None else None
 
-        dy_pred = OnlineFieldLearner._predict_ttt_in_band(head, ep, h_cv, z_pair, a_exec, cm, mm, t0, t_end)  # (B, L, ncv, 3)
+        ttt_scale_mask = ctrl_mask if controlled_only else (cm > 0.5)
+        dy_pred = OnlineFieldLearner._predict_ttt_in_band(
+            head, ep, h_cv, z_pair, a_exec, cm, mm, t0, t_end, scale_check_mask=ttt_scale_mask
+        )  # (B, L, ncv, 3)
         t_idx = torch.arange(t0, t_end, device=dev)
         L_cur = max(0, int(t_end - t0))
         has_time_index = ep.time_index is not None
@@ -3324,6 +3454,7 @@ class OnlineFieldLearner:
             "active_units": total_active_units,
             "missing_sample_age": False,
             "unverifiable_scale": False,
+            "unverifiable_world_pred_scale": False,
             "ancestor_trained_samples": len(ancestor_trained),
             "sample_keys": unique_samples,
             "per_unit": per_unit,
@@ -3405,23 +3536,33 @@ class OnlineFieldLearner:
         mm: torch.Tensor,
         t0: int,
         t1: int,
+        *,
+        scale_check_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """Invoke `head` and express predictions in observation-bandwidth `(y_{t+h} - y_t) / band_t` units (#265).
+        """Invoke `head` and express predictions in observation-bandwidth `(y_{t+h} - y_t) / band_t` units (#265/#269).
 
         Heads with `output_units == 'band'` (new M.3 `DeployableWorldHeadM3` and M.2 `PublicWorldTTTHead`)
         pass through untouched. Legacy pre-#265 M.3 heads with `output_units == 'tol'` are converted per
-        channel at each origin step `t` using the unclipped `raw_band_over_tol` ratio (`tol_t / band_t`).
+        channel at each origin step `t` via `audit_world_pred_scale_evidence`, refusing to substitute
+        boundary-clamped `[1, 200]` cost weights (`band_over_tol`) as exact conversion scales on legacy
+        archives missing `raw_band_over_tol`.
         """
-        dy_hat = head(h_cv, z_pair, a_in, cm, mm)
-        head_units = str(getattr(head, "output_units", "band")).strip().lower()
-        if head_units == "tol":
-            dev = dy_hat.device
-            bot = (
-                ep.raw_band_over_tol[:, t0:t1].to(device=dev, dtype=dy_hat.dtype)
-                if ep.raw_band_over_tol is not None
-                else ep.band_over_tol[:, t0:t1].to(device=dev, dtype=dy_hat.dtype)
+        check_m = scale_check_mask if scale_check_mask is not None else (cm > 0.5)
+        ev = audit_world_pred_scale_evidence(head, ep, t0=t0, t1=t1, active_mask=check_m)
+        if not ev["needs_conversion"]:
+            return head(h_cv, z_pair, a_in, cm, mm)
+        if not ev["verifiable"] or ev["scale"] is None:
+            raise UnverifiableWorldPredScaleError(
+                f"Cannot convert legacy world head (output_units='tol') to band units ({ev['reason']}; "
+                f"ambiguous_entries={ev['ambiguous_entries']}): legacy archive lacks unclipped "
+                f"`raw_band_over_tol` on active channels at/beyond the [1.0, 200.0] `band_over_tol` clamp "
+                f"boundary. Re-import telemetry with current FieldTelemetryRecorder or use a 'band'-unit head."
             )
-            dy_hat = dy_hat / bot.clamp_min(1e-12)[..., None]
+        dy_hat = head(h_cv, z_pair, a_in, cm, mm)
+        bot = ev["scale"].to(device=dy_hat.device, dtype=dy_hat.dtype)
+        dy_hat = dy_hat / bot.clamp_min(1e-12)[..., None]
+        if scale_check_mask is not None:
+            dy_hat = dy_hat * scale_check_mask.to(device=dy_hat.device, dtype=dy_hat.dtype)[..., None]
         return dy_hat
 
     def _compute_imagined_cost(
@@ -3446,7 +3587,10 @@ class OnlineFieldLearner:
         w_trk = cm * ep.is_trk[:, t0:t1].to(dev) * ep.known[:, t0:t1].to(dev) * ep.prio[:, t0:t1].to(dev)
         w_zon = cm * ep.is_zon[:, t0:t1].to(dev) * ep.known[:, t0:t1].to(dev) * ep.prio[:, t0:t1].to(dev)
 
-        dy_hat = OnlineFieldLearner._predict_ttt_in_band(head, ep, h_cv, z_pair, a_pol, cm, mm, t0, t1)  # (B, L, ncv, 3)
+        cost_scale_mask = (w_trk + w_zon) > 0.0
+        dy_hat = OnlineFieldLearner._predict_ttt_in_band(
+            head, ep, h_cv, z_pair, a_pol, cm, mm, t0, t1, scale_check_mask=cost_scale_mask
+        )  # (B, L, ncv, 3)
         h_weights = (0.20, 0.35, 0.45)
         tot_cost = torch.zeros((), device=dev)
         cv_den = (w_trk + w_zon).sum().clamp_min(1.0)
@@ -4033,6 +4177,7 @@ class OnlineFieldLearner:
             total_anc_trained = 0
             any_missing_age = False
             any_unverifiable_scale = False
+            any_unverifiable_wp_scale = False
             per_unit_all: list[dict[str, Any]] = []
             call_sample_keys: set[tuple[str, str, int, int | float]] = set()
             val_da_num = 0.0
@@ -4104,6 +4249,8 @@ class OnlineFieldLearner:
                         any_missing_age = True
                     if st.get("unverifiable_scale", False):
                         any_unverifiable_scale = True
+                    if st.get("unverifiable_world_pred_scale", False):
+                        any_unverifiable_wp_scale = True
                     total_anc_trained += int(st["ancestor_trained_samples"])
                     for b_i, urow in enumerate(st["per_unit"]):
                         act_c = max(int(urow["active_channels"]), int(full_act_ch_mask[b_i].sum().item()))
@@ -4119,7 +4266,9 @@ class OnlineFieldLearner:
                             "active_channels": act_c,
                         }
                         if not urow["verified"]:
-                            if urow.get("unverifiable_scale", False):
+                            if urow.get("unverifiable_world_pred_scale", False):
+                                u_out["reason"] = "unverifiable_world_pred_scale"
+                            elif urow.get("unverifiable_scale", False):
                                 u_out["reason"] = "unverifiable_coordinate_scale"
                             elif urow["missing_sample_age"]:
                                 u_out["reason"] = "missing_sample_age"
@@ -4159,6 +4308,7 @@ class OnlineFieldLearner:
                 "act_units": total_act_u,
                 "missing_age": any_missing_age,
                 "unverifiable_scale": any_unverifiable_scale,
+                "unverifiable_world_pred_scale": any_unverifiable_wp_scale,
                 "ancestor_trained": total_anc_trained,
                 "per_unit": per_unit_all,
                 "sample_keys": call_sample_keys,
@@ -4166,100 +4316,128 @@ class OnlineFieldLearner:
                 "val_max_delta_a": val_da_max,
             }
 
-        ttt_before, _, _, _ = _eval_train_snapshot()
-        vh_before = _eval_holdout_val()
-        val_before = vh_before["loss"]
-
-        # Stage A: Self-supervised World-TTT strictly on isolated `(cand_net, cand_ttt)` & `train_eps`!
-        if ttt_steps > 0:
-            opt_ttt = torch.optim.AdamW(
-                [
-                    {"params": list(cand_ttt.parameters()), "lr": self.lr_ttt * 2.0, "weight_decay": 1e-4},
-                    {"params": lora_params, "lr": self.lr_ttt * 0.5, "weight_decay": 1e-4},
-                ]
+        # Shared world-head unit-evidence preflight (#269): refuse entering Stage-A/B adaptation on
+        # legacy `'tol'` heads when any participating train/holdout episode lacks unclipped `raw_band_over_tol`
+        # on boundary-clamped active channels (new `'band'` heads bypass conversion and run normally).
+        wp_scale_adaptable = all(
+            bool(audit_world_pred_scale_evidence(cand_ttt, ep_tr)["adaptable"]) for ep_tr in train_eps
+        ) and all(
+            bool(
+                audit_world_pred_scale_evidence(
+                    cand_ttt, ep_full, t0=L_tr, t1=L_tr + L_val, controlled_only=True
+                )["verifiable"]
             )
-            cand_net.train()
-            cand_ttt.train()
-            for _ in range(int(ttt_steps)):
-                opt_ttt.zero_grad(set_to_none=True)
-                loss_acc = torch.zeros((), device=dev)
-                for ep_tr, a_base in zip(train_eps, base_anchors_tr):
-                    L_tr = int(ep_tr.cv_obs.shape[1])
-                    with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=self.amp):
-                        out_t = cand_net.forward_seq(
-                            ep_tr.cv_obs.to(dev),
-                            ep_tr.mv_obs.to(dev),
-                            ep_tr.pair.to(dev),
-                            ep_tr.cm.to(dev),
-                            ep_tr.mm.to(dev),
-                            grad_ckpt=(dev.type == "cuda"),
+            for _, _, ep_full, L_tr, L_val in val_entries
+            if L_val >= min_val_len
+        )
+
+        if not wp_scale_adaptable:
+            ttt_before = float("nan")
+            ttt_after = float("nan")
+            imag_cal_before = float("nan")
+            imag_after = float("nan")
+            mean_da = 0.0
+            vh_before = _eval_holdout_val()
+            vh_after = vh_before
+            val_before = vh_before["loss"]
+            val_after = vh_after["loss"]
+            cand_lora_state = copy.deepcopy(base_snap.lora_state)
+            cand_ttt_state = copy.deepcopy(base_snap.ttt_state)
+        else:
+            ttt_before, _, _, _ = _eval_train_snapshot()
+            vh_before = _eval_holdout_val()
+            val_before = vh_before["loss"]
+
+            # Stage A: Self-supervised World-TTT strictly on isolated `(cand_net, cand_ttt)` & `train_eps`!
+            if ttt_steps > 0:
+                opt_ttt = torch.optim.AdamW(
+                    [
+                        {"params": list(cand_ttt.parameters()), "lr": self.lr_ttt * 2.0, "weight_decay": 1e-4},
+                        {"params": lora_params, "lr": self.lr_ttt * 0.5, "weight_decay": 1e-4},
+                    ]
+                )
+                cand_net.train()
+                cand_ttt.train()
+                for _ in range(int(ttt_steps)):
+                    opt_ttt.zero_grad(set_to_none=True)
+                    loss_acc = torch.zeros((), device=dev)
+                    for ep_tr, a_base in zip(train_eps, base_anchors_tr):
+                        L_tr = int(ep_tr.cv_obs.shape[1])
+                        with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=self.amp):
+                            out_t = cand_net.forward_seq(
+                                ep_tr.cv_obs.to(dev),
+                                ep_tr.mv_obs.to(dev),
+                                ep_tr.pair.to(dev),
+                                ep_tr.cm.to(dev),
+                                ep_tr.mm.to(dev),
+                                grad_ckpt=(dev.type == "cuda"),
+                            )
+                            mu, h_cv, zp = out_t[0], out_t[2], out_t[4]
+                        mm_tr = ep_tr.mm.to(dev)
+                        a_pol = torch.tanh(mu.float()) * mm_tr
+                        l_ttt = self._compute_ttt_loss(
+                            ep_tr, h_cv.float(), zp.float(), ep_tr.a_can.to(dev), 0, L_tr, ttt_head=cand_ttt
                         )
-                        mu, h_cv, zp = out_t[0], out_t[2], out_t[4]
-                    mm_tr = ep_tr.mm.to(dev)
-                    a_pol = torch.tanh(mu.float()) * mm_tr
-                    l_ttt = self._compute_ttt_loss(
-                        ep_tr, h_cv.float(), zp.float(), ep_tr.a_can.to(dev), 0, L_tr, ttt_head=cand_ttt
-                    )
-                    l_kl = ((a_pol - a_base).square() * mm_tr).sum() / mm_tr.sum().clamp_min(1.0)
-                    loss_acc = loss_acc + (l_ttt + 0.25 * self.kl_coef * l_kl) / float(len(train_eps))
-                loss_acc.backward()
-                nn.utils.clip_grad_norm_(list(cand_ttt.parameters()) + lora_params, 1.0)
-                opt_ttt.step()
+                        l_kl = ((a_pol - a_base).square() * mm_tr).sum() / mm_tr.sum().clamp_min(1.0)
+                        loss_acc = loss_acc + (l_ttt + 0.25 * self.kl_coef * l_kl) / float(len(train_eps))
+                    loss_acc.backward()
+                    nn.utils.clip_grad_norm_(list(cand_ttt.parameters()) + lora_params, 1.0)
+                    opt_ttt.step()
 
-        # Re-baseline imagined cost & freeze Stage-A calibrated world features strictly on `train_eps`!
-        _, imag_cal_before, _, cal_world_feats = _eval_train_snapshot()
+            # Re-baseline imagined cost & freeze Stage-A calibrated world features strictly on `train_eps`!
+            _, imag_cal_before, _, cal_world_feats = _eval_train_snapshot()
 
-        # Stage B: Safe Trust-Region Policy Adaptation strictly on isolated `cand_net` & `train_eps`!
-        if policy_steps > 0:
-            for p in cand_ttt.parameters():
-                p.requires_grad_(False)
-            planner_id_set = {id(p) for p in planner_lora_params}
-            for p in lora_params:
-                if id(p) not in planner_id_set:
+            # Stage B: Safe Trust-Region Policy Adaptation strictly on isolated `cand_net` & `train_eps`!
+            if policy_steps > 0:
+                for p in cand_ttt.parameters():
                     p.requires_grad_(False)
+                planner_id_set = {id(p) for p in planner_lora_params}
+                for p in lora_params:
+                    if id(p) not in planner_id_set:
+                        p.requires_grad_(False)
 
-            opt_pol = torch.optim.AdamW(planner_lora_params, lr=self.lr_policy, weight_decay=1e-4)
-            cand_net.train()
+                opt_pol = torch.optim.AdamW(planner_lora_params, lr=self.lr_policy, weight_decay=1e-4)
+                cand_net.train()
+                cand_ttt.eval()
+                for _ in range(int(policy_steps)):
+                    opt_pol.zero_grad(set_to_none=True)
+                    loss_acc = torch.zeros((), device=dev)
+                    for idx_s, (ep_tr, a_base) in enumerate(zip(train_eps, base_anchors_tr)):
+                        L_tr = int(ep_tr.cv_obs.shape[1])
+                        with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=self.amp):
+                            out_p = cand_net.forward_seq(
+                                ep_tr.cv_obs.to(dev),
+                                ep_tr.mv_obs.to(dev),
+                                ep_tr.pair.to(dev),
+                                ep_tr.cm.to(dev),
+                                ep_tr.mm.to(dev),
+                                grad_ckpt=(dev.type == "cuda"),
+                            )
+                            mu = out_p[0]
+                        mm_tr = ep_tr.mm.to(dev)
+                        a_pol = torch.tanh(mu.float()) * mm_tr
+                        h_cal, z_cal = cal_world_feats[idx_s]
+                        l_imag = self._compute_imagined_cost(ep_tr, h_cal, z_cal, a_pol, 0, L_tr, ttt_head=cand_ttt)
+                        l_awr = self._compute_public_awr(ep_tr, a_pol, 0, L_tr)
+                        l_kl = ((a_pol - a_base).square() * mm_tr).sum() / mm_tr.sum().clamp_min(1.0)
+                        loss_acc = loss_acc + (self.imag_coef * l_imag + self.awr_coef * l_awr + self.kl_coef * l_kl) / float(len(train_eps))
+                    loss_acc.backward()
+                    nn.utils.clip_grad_norm_(planner_lora_params, 1.0)
+                    opt_pol.step()
+
+                for p in cand_ttt.parameters():
+                    p.requires_grad_(True)
+                for p in lora_params:
+                    p.requires_grad_(True)
+
+            # Snapshot fitted candidate LoRA BEFORE Stage-C holdout gate so tests/audits can inspect candidate weights
+            cand_net.eval()
             cand_ttt.eval()
-            for _ in range(int(policy_steps)):
-                opt_pol.zero_grad(set_to_none=True)
-                loss_acc = torch.zeros((), device=dev)
-                for idx_s, (ep_tr, a_base) in enumerate(zip(train_eps, base_anchors_tr)):
-                    L_tr = int(ep_tr.cv_obs.shape[1])
-                    with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=self.amp):
-                        out_p = cand_net.forward_seq(
-                            ep_tr.cv_obs.to(dev),
-                            ep_tr.mv_obs.to(dev),
-                            ep_tr.pair.to(dev),
-                            ep_tr.cm.to(dev),
-                            ep_tr.mm.to(dev),
-                            grad_ckpt=(dev.type == "cuda"),
-                        )
-                        mu = out_p[0]
-                    mm_tr = ep_tr.mm.to(dev)
-                    a_pol = torch.tanh(mu.float()) * mm_tr
-                    h_cal, z_cal = cal_world_feats[idx_s]
-                    l_imag = self._compute_imagined_cost(ep_tr, h_cal, z_cal, a_pol, 0, L_tr, ttt_head=cand_ttt)
-                    l_awr = self._compute_public_awr(ep_tr, a_pol, 0, L_tr)
-                    l_kl = ((a_pol - a_base).square() * mm_tr).sum() / mm_tr.sum().clamp_min(1.0)
-                    loss_acc = loss_acc + (self.imag_coef * l_imag + self.awr_coef * l_awr + self.kl_coef * l_kl) / float(len(train_eps))
-                loss_acc.backward()
-                nn.utils.clip_grad_norm_(planner_lora_params, 1.0)
-                opt_pol.step()
-
-            for p in cand_ttt.parameters():
-                p.requires_grad_(True)
-            for p in lora_params:
-                p.requires_grad_(True)
-
-        # Snapshot fitted candidate LoRA BEFORE Stage-C holdout gate so tests/audits can inspect candidate weights
-        cand_net.eval()
-        cand_ttt.eval()
-        cand_lora_state = extract_field_lora_state(cand_net)
-        cand_ttt_state = {k: v.detach().cpu().clone() for k, v in cand_ttt.state_dict().items()}
-        ttt_after, imag_after, mean_da, _ = _eval_train_snapshot(fixed_world=cal_world_feats)
-        vh_after = _eval_holdout_val()
-        val_after = vh_after["loss"]
+            cand_lora_state = extract_field_lora_state(cand_net)
+            cand_ttt_state = {k: v.detach().cpu().clone() for k, v in cand_ttt.state_dict().items()}
+            ttt_after, imag_after, mean_da, _ = _eval_train_snapshot(fixed_world=cal_world_feats)
+            vh_after = _eval_holdout_val()
+            val_after = vh_after["loss"]
 
         # Stage C: Independent Holdout Shadow-Mode Safety Gate & Single-Reference Atomic Publish (#195)
         val_sample_keys_now: frozenset[tuple[str, str, int, int | float]] = frozenset(vh_after["sample_keys"])
@@ -4268,7 +4446,16 @@ class OnlineFieldLearner:
         next_seen_val_keys = base_snap.seen_val_sample_keys | val_sample_keys_now
 
         missing_age = bool(vh_before["missing_age"] or vh_after["missing_age"])
-        unverifiable_scale = bool(vh_before.get("unverifiable_scale", False) or vh_after.get("unverifiable_scale", False))
+        unverifiable_wp_scale = bool(
+            (not wp_scale_adaptable)
+            or vh_before.get("unverifiable_world_pred_scale", False)
+            or vh_after.get("unverifiable_world_pred_scale", False)
+        )
+        unverifiable_scale = bool(
+            vh_before.get("unverifiable_scale", False)
+            or vh_after.get("unverifiable_scale", False)
+            or unverifiable_wp_scale
+        )
         anc_trained_cnt = max(int(vh_before["ancestor_trained"]), int(vh_after["ancestor_trained"]))
         act_ch = max(int(vh_before["act_ch"]), int(vh_after["act_ch"]))
         act_units = max(int(vh_before["act_units"]), int(vh_after["act_units"]))
@@ -4281,6 +4468,7 @@ class OnlineFieldLearner:
         holdout_verified = (
             total_val_steps > 0
             and not val_conflicts
+            and not unverifiable_wp_scale
             and not unverifiable_scale
             and not missing_age
             and prov_ok
@@ -4411,50 +4599,54 @@ class OnlineFieldLearner:
             )
         else:
             reasons = []
-            if not holdout_verified:
-                if total_val_steps <= 0:
-                    reasons.append("unverifiable_insufficient_holdout")
-                elif val_conflicts:
-                    reasons.append("conflicting_holdout_records")
-                elif unverifiable_scale:
-                    reasons.append("unverifiable_coordinate_scale")
-                elif not cross_call_ok:
-                    reasons.append("cross_call_provenance_unverified")
-                elif not prov_ok:
-                    reasons.append("cross_episode_independence_unverified")
-                elif missing_age:
-                    reasons.append("missing_sample_age")
-                elif act_ch <= 0 or act_units <= 0:
-                    reasons.append("no_controlled_channels")
-                elif int(vh_after["pairs"]) <= 0 or int(vh_after["unique"]) <= 0 or int(vh_after["cov_ch"]) <= 0:
-                    if anc_trained_cnt > 0:
-                        reasons.append("holdout_seen_in_prior_training")
+            if unverifiable_wp_scale:
+                reasons.append("unverifiable_world_pred_scale")
+                prefix = "unverifiable:"
+            else:
+                if not holdout_verified:
+                    if total_val_steps <= 0:
+                        reasons.append("unverifiable_insufficient_holdout")
+                    elif val_conflicts:
+                        reasons.append("conflicting_holdout_records")
+                    elif unverifiable_scale:
+                        reasons.append("unverifiable_coordinate_scale")
+                    elif not cross_call_ok:
+                        reasons.append("cross_call_provenance_unverified")
+                    elif not prov_ok:
+                        reasons.append("cross_episode_independence_unverified")
+                    elif missing_age:
+                        reasons.append("missing_sample_age")
+                    elif act_ch <= 0 or act_units <= 0:
+                        reasons.append("no_controlled_channels")
+                    elif int(vh_after["pairs"]) <= 0 or int(vh_after["unique"]) <= 0 or int(vh_after["cov_ch"]) <= 0:
+                        if anc_trained_cnt > 0:
+                            reasons.append("holdout_seen_in_prior_training")
+                        else:
+                            reasons.append("no_fresh_holdout_response")
+                    elif not units_ok:
+                        reasons.append(f"partial_unit_holdout_coverage({cov_units}/{act_units})")
                     else:
-                        reasons.append("no_fresh_holdout_response")
-                elif not units_ok:
-                    reasons.append(f"partial_unit_holdout_coverage({cov_units}/{act_units})")
-                else:
-                    reasons.append("unverifiable_insufficient_holdout")
-            if holdout_verified and not action_ok:
-                reasons.append("zero_action_evidence")
-            if not finite_ok:
-                reasons.append("non_finite")
-            if not delta_ok:
-                reasons.append(f"delta_a={mean_da:.3f}>{self.max_delta_a:.3f}")
-            if holdout_verified and not val_ok:
-                reasons.append(f"val_ttt={val_after:.3f}>{val_before:.3f}")
-            prefix = "unverifiable:" if ((not holdout_verified or not action_ok) and finite_ok and delta_ok) else "rolled_back:"
+                        reasons.append("unverifiable_insufficient_holdout")
+                if holdout_verified and not action_ok:
+                    reasons.append("zero_action_evidence")
+                if not finite_ok:
+                    reasons.append("non_finite")
+                if not delta_ok:
+                    reasons.append(f"delta_a={mean_da:.3f}>{self.max_delta_a:.3f}")
+                if holdout_verified and not val_ok:
+                    reasons.append(f"val_ttt={val_after:.3f}>{val_before:.3f}")
+                prefix = "unverifiable:" if ((not holdout_verified or not action_ok) and finite_ok and delta_ok) else "rolled_back:"
             rej_id = f"rej:v{base_snap.version}:{uuid.uuid4().hex[:12]}"
             report = FieldAdaptReport(
                 promoted=False,
                 reason=prefix + ",".join(reasons),
-                ttt_loss_before=round(ttt_before, 4),
-                ttt_loss_after=round(ttt_after, 4),
+                ttt_loss_before=round(ttt_before, 4) if math.isfinite(ttt_before) else float("nan"),
+                ttt_loss_after=round(ttt_after, 4) if math.isfinite(ttt_after) else float("nan"),
                 val_ttt_before=round(val_before, 4) if math.isfinite(val_before) else float("nan"),
                 val_ttt_after=round(val_after, 4) if math.isfinite(val_after) else float("nan"),
-                imag_cost_before=round(imag_cal_before, 4),
-                imag_cost_after=round(imag_after, 4),
-                mean_delta_a=round(mean_da, 4),
+                imag_cost_before=round(imag_cal_before, 4) if math.isfinite(imag_cal_before) else float("nan"),
+                imag_cost_after=round(imag_after, 4) if math.isfinite(imag_after) else float("nan"),
+                mean_delta_a=round(mean_da, 4) if math.isfinite(mean_da) else float("nan"),
                 n_episodes=len(episodes),
                 n_steps=total_steps,
                 holdout_verified=holdout_verified,
@@ -4755,12 +4947,14 @@ __all__ = [
     "OnlineFieldLearner",
     "PublicWorldTTTHead",
     "SUPPORTED_ARCHIVE_CAPABILITIES",
+    "UnverifiableWorldPredScaleError",
     "VALID_ACTION_SOURCES",
     "VALID_PROVENANCE_ORIGINS",
     "VALID_SCALE_MODES",
     "VALID_UNIT_ID_ORIGINS",
     "VERIFIED_PROVENANCE_ORIGINS",
     "attach_field_lora",
+    "audit_world_pred_scale_evidence",
     "extract_field_lora_state",
     "field_lora_parameters",
     "flywheel_finetune",

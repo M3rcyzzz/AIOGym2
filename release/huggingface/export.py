@@ -197,29 +197,51 @@ def m2_plants(seed=0):
     return out
 
 
-def _export_m2(a, ck):
+def _export_m2_or_m3(a, ck):
     import pickle
     from aio import m2_net as M2
 
+    raw_arch = str(ck.get('arch', '')).strip().lower()
+    is_m3 = 'm3' in raw_arch
     weights_key = a.weights
     if weights_key == 'auto':
         weights_key = 'policy_ema' if 'policy_ema' in ck else 'policy'
     if weights_key not in ck:
-        raise KeyError(f'Missing {weights_key!r} in M.2 checkpoint')
-    cfg = dict(ck['policy_cfg'])
-    if cfg.get('lag_bins') is not None:
-        cfg['lag_bins'] = tuple((int(x), int(y)) for x, y in cfg['lag_bins'])
-    if cfg.get('lags') is not None:
-        cfg['lags'] = tuple(int(x) for x in cfg['lags'])
-    net = M2.AIOM2Net(**cfg).eval()
-    sd_raw = M2._clean_state_dict_m2(ck[weights_key])
-    net.load_state_dict(sd_raw, strict=True)
+        raise KeyError(f'Missing {weights_key!r} in checkpoint')
+
+    if is_m3:
+        from aio import m3_net as M3
+        cfg = M3.resolve_aio_m3_policy_cfg(ck['policy_cfg'], from_checkpoint=True, ckpt_arch=ck.get('arch'))
+        net = M3.AIOM3Net(**cfg).eval()
+        sd_raw = M2._clean_state_dict_m2(ck[weights_key])
+        net.load_state_dict(sd_raw, strict=True)
+        M3.validate_aio_m3_world_pred_units(net, label='export_m3')
+        ctl_cls = M3.AIOM3Controller
+        arch_name = 'aio_m3_omnifound'
+        files = [Path('aio/dense_apc.py'), Path('aio/dense_v3.py'), Path('aio/m2_net.py'), Path('aio/m3_net.py')]
+        roots = {
+            'aio.m2_net': {'encode_public_obs_m2'},
+            'aio.m3_net': {'AIOM3Net', 'AIOM3Controller', 'resolve_aio_m3_policy_cfg', 'validate_aio_m3_world_pred_units'},
+        }
+    else:
+        cfg = dict(ck['policy_cfg'])
+        if cfg.get('lag_bins') is not None:
+            cfg['lag_bins'] = tuple((int(x), int(y)) for x, y in cfg['lag_bins'])
+        if cfg.get('lags') is not None:
+            cfg['lags'] = tuple(int(x) for x in cfg['lags'])
+        net = M2.AIOM2Net(**cfg).eval()
+        sd_raw = M2._clean_state_dict_m2(ck[weights_key])
+        net.load_state_dict(sd_raw, strict=True)
+        ctl_cls = M2.AIOM2Controller
+        arch_name = 'aio_m2_omniplan'
+        files = [Path('aio/dense_apc.py'), Path('aio/dense_v3.py'), Path('aio/m2_net.py')]
+        roots = {'aio.m2_net': {'AIOM2Net', 'AIOM2Controller', 'encode_public_obs_m2'}}
 
     from types import SimpleNamespace
     plants = m2_plants()
     ref = {}
     for k, seq in plants.items():
-        ctl = M2.AIOM2Controller(net, device=torch.device('cpu'), amp=False)
+        ctl = ctl_cls(net, device=torch.device('cpu'), amp=False)
         ctl.reset(SimpleNamespace(units='physical'))
         ref[k] = np.stack([ctl.act(p).detach().cpu().numpy().astype(np.float32) for p in seq])
 
@@ -234,7 +256,7 @@ def _export_m2(a, ck):
     n_params = sum(v.numel() for v in state.values())
     config = dict(
         name=a.name,
-        arch='aio_m2_omniplan',
+        arch=arch_name,
         row=row,
         weights=weights_key,
         params=dict(policy=n_params),
@@ -243,12 +265,10 @@ def _export_m2(a, ck):
     save_file(
         state,
         a.out/'model.safetensors',
-        metadata=dict(release=json.dumps(dict(name=a.name, arch='aio_m2_omniplan', row=row, weights=weights_key))),
+        metadata=dict(release=json.dumps(dict(name=a.name, arch=arch_name, row=row, weights=weights_key))),
     )
     (a.out/'config.json').write_text(json.dumps(config, indent=1, default=str, ensure_ascii=False), encoding='utf-8')
 
-    files = [Path('aio/dense_apc.py'), Path('aio/dense_v3.py'), Path('aio/m2_net.py')]
-    roots = {'aio.m2_net': {'AIOM2Net', 'AIOM2Controller', 'encode_public_obs_m2'}}
     (a.out/'code'/'aio').mkdir(parents=True, exist_ok=True)
     (a.out/'code'/'aio'/'__init__.py').write_text('', encoding='utf-8')
     for f, src in slim(ROOT, files, roots, drop_modules=('hflash',)).items():
@@ -280,13 +300,13 @@ def _export_m2(a, ck):
         subprocess.run((sys.executable, '-I', '-c', CHECK_M2, str(a.out.resolve()), str(p_in), str(p_out)), check=True, cwd=tmp)
         got = np.load(p_out)
         for k, x in ref.items():
-            assert np.array_equal(x, got[k]) and np.abs(x).max() > 0, f'{k}: released M.2 network does not match checkpoint bit for bit'
+            assert np.array_equal(x, got[k]) and np.abs(x).max() > 0, f'{k}: released network does not match checkpoint bit for bit'
 
     for p in list(a.out.rglob('__pycache__')):
         shutil.rmtree(p, ignore_errors=True)
     print(json.dumps(dict(
         name=a.name,
-        arch='aio_m2_omniplan',
+        arch=arch_name,
         row=row,
         weights=weights_key,
         commit=commit(),
@@ -314,8 +334,8 @@ def main():
         if not f.is_file():
             ap.error(f"Missing evaluation file: {f}")
     raw_ck = torch.load(a.ckpt, map_location='cpu', weights_only=False)
-    if isinstance(raw_ck, dict) and (raw_ck.get('arch') == 'aio_m2_omniplan' or 'policy_cfg' in raw_ck):
-        _export_m2(a, raw_ck)
+    if isinstance(raw_ck, dict) and (raw_ck.get('arch') in ('aio_m2_omniplan', 'aio_m3_omnifound') or 'policy_cfg' in raw_ck):
+        _export_m2_or_m3(a, raw_ck)
         return
     del raw_ck
     net, ck = N.load(a.ckpt)

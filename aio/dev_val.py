@@ -575,8 +575,18 @@ def _state_dict_sha256(state_dict: Mapping[str, Any]) -> str:
     return h.hexdigest()
 
 
-def canonicalize_policy_cfg(cfg: Mapping[str, Any]) -> dict[str, Any]:
-    """Normalize checkpoint `policy_cfg` fields (e.g. `lags`, `lag_bins`) into constructor kwargs."""
+def canonicalize_policy_cfg(
+    cfg: Mapping[str, Any],
+    *,
+    is_m3: bool = False,
+    from_checkpoint: bool = True,
+    ckpt_arch: Optional[str] = None,
+) -> dict[str, Any]:
+    """Normalize checkpoint `policy_cfg` fields (e.g. `lags`, `lag_bins`, and M.3 `world_pred_units`) into constructor kwargs."""
+    if is_m3:
+        from aio.m3_net import resolve_aio_m3_policy_cfg
+
+        return resolve_aio_m3_policy_cfg(cfg, from_checkpoint=from_checkpoint, ckpt_arch=ckpt_arch)
     out = dict(cfg)
     if "lag_bins" in out and out["lag_bins"] is not None:
         out["lag_bins"] = tuple((int(a), int(b)) for a, b in out["lag_bins"])
@@ -609,6 +619,10 @@ def policy_identity_from_module(policy: nn.Module) -> tuple[str, str, dict[str, 
     """Return `(arch_family, arch_name, canonical_cfg_json, policy_cfg_sha256)` for a live policy module."""
     raw = getattr(policy, "_orig_mod", policy)
     is_m3 = hasattr(raw, "surprise_mod") or type(raw).__name__ == "AIOM3Net"
+    if is_m3:
+        from aio.m3_net import validate_aio_m3_world_pred_units
+
+        validate_aio_m3_world_pred_units(raw, label="policy_identity_from_module")
     arch_family = "m3" if is_m3 else "m2"
     arch_name = "aio_m3_omnifound" if is_m3 else "aio_m2_omniplan"
     if not hasattr(raw, "config"):
@@ -634,7 +648,7 @@ def build_ckpt_controller_factory(
     selection (`policy_ema` vs `policy`) always resolve identically.
     """
     from aio.m2_net import AIOM2Controller, AIOM2Net, _clean_state_dict_m2
-    from aio.m3_net import AIOM3Controller, AIOM3Net
+    from aio.m3_net import AIOM3Controller, AIOM3Net, validate_aio_m3_world_pred_units
 
     if "policy_cfg" not in ck or not isinstance(ck["policy_cfg"], Mapping):
         raise KeyError(f"Checkpoint {ckpt_label} lacks a valid 'policy_cfg' mapping")
@@ -669,12 +683,19 @@ def build_ckpt_controller_factory(
         fallback_from_missing_ema = False
 
     clean_sd = _clean_state_dict_m2(raw_sd)
-    cfg_kwargs = canonicalize_policy_cfg(ck["policy_cfg"])
+    cfg_kwargs = canonicalize_policy_cfg(
+        ck["policy_cfg"],
+        is_m3=is_m3,
+        from_checkpoint=True,
+        ckpt_arch=raw_arch or None,
+    )
 
     net_cls = AIOM3Net if is_m3 else AIOM2Net
     ctl_cls = AIOM3Controller if is_m3 else AIOM2Controller
     pol = net_cls(**cfg_kwargs).to(device)
     pol.load_state_dict(clean_sd, strict=True)
+    if is_m3:
+        validate_aio_m3_world_pred_units(pol, label=f"build_ckpt_controller_factory({ckpt_label})")
     pol.eval()
 
     arch_family, eff_arch_name, eff_cfg, cfg_sha256 = policy_identity_from_module(pol)
