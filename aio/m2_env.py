@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
+from types import SimpleNamespace
 from typing import Any, Mapping, Optional, Sequence
 
 import numpy as np
@@ -840,6 +841,12 @@ class AdaptiveCausalOracleM2:
         self, fz_use: ProcessBatch, state: SimState, k: int, P: int
     ) -> torch.Tensor:
         assert self._ex is not None
+        if self.causal_cap_observability and fz_use.cap is not None:
+            ann_act = fz_use.cap.active & fz_use.cap.narrow_lim.to(device=fz_use.cap.active.device, dtype=torch.bool)[:, None]
+            if not bool(torch.equal(ann_act, fz_use.cap.active)):
+                cap_pub = fz_use.cap.clone()
+                cap_pub.active = ann_act
+                fz_use = fz_use.with_cap(cap_pub)
         if len(fz_use.mech_groups) > 0:
             is_full = (self._last_relin_k_vec is None) or (fz_use.n == int(self._last_relin_k_vec.shape[0]))
             if is_full:
@@ -1322,27 +1329,30 @@ class AdaptiveCausalOracleM2:
             self.reset(batch)
         self._ensure_linearized_internal(batch, None, state, k, build_solver=False)
 
-    def _observable_cap_bounds_mask(
+    def _observable_cap_bounds(
         self, batch: ProcessBatch, state: SimState, k: int
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Strictly causal `(vis_lo, vis_hi)` masks of inner-loop caps observable in public `obs[k]` (#286, #292).
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Strictly causal `(vis_lo, vis_hi, pub_cap_lo, pub_cap_hi)` observable in public `obs[k]` (#286, #292, #329).
 
-        Rules when `causal_cap_observability=True`:
-          - Announced (`narrow_lim=True`): public `obs[k]['mv_lo/hi']` reflects `cap.active_at(k)`
-            at both onset and release (`vis_lo = vis_hi = cap_on & narrow`).
-          - Unannounced with readback (`narrow_lim=False, expose_obs=True`): public `obs[k]['mv_sat']`
-            reports ONLY the prior step's realized saturation (`k > 0`) — never peeks at `cap.active_at(k)`
-            at onset OR release, and only activates the observed saturated side (`mv_sat < -0.5` -> lo,
-            `mv_sat > +0.5` -> hi).
+        Separates direction visibility (`side_seen` from `mv_sat`) from exact numeric bound visibility
+        (`bound_value_known` from `narrow_lim`) so unannounced hidden `cap_lo/cap_hi` NEVER leak into
+        causal Oracle actions or 5-step plans when friction/positioner lag separates `ua`, `xv`, and `cap`:
+          - Announced (`narrow_lim=True`): public `obs[k]['mv_lo/hi']` reveals exact `(cap_lo, cap_hi)`
+            at onset and release (`vis_lo = vis_hi = cap_on & narrow`).
+          - Unannounced with readback (`narrow_lim=False, expose_obs=True`): `mv_sat` (from `k > 0`)
+            reveals ONLY the saturated side, while the only publicly observed position magnitude is
+            realized readback `state.xv` (`obs[k]['mv_achieved']`); hidden `cap_lo/cap_hi` are NEVER read.
           - Unannounced without readback (`narrow_lim=False, expose_obs=False`): zero direct cap
-            readback; never peeks at hidden caps (`vis_lo = vis_hi = False`).
+            visibility (`vis_lo = vis_hi = False`).
         """
         assert batch.cap is not None
         cap = batch.cap
         dev = batch.device
         cap_on = cap.active_at(k)
+        c_lo_priv = cap.cap_lo.to(device=dev)
+        c_hi_priv = cap.cap_hi.to(device=dev)
         if not self.causal_cap_observability:
-            return cap_on, cap_on
+            return cap_on, cap_on, c_lo_priv, c_hi_priv
         narrow = cap.narrow_lim.to(device=dev, dtype=torch.bool)[:, None]
         expose = cap.expose_obs.to(device=dev, dtype=torch.bool)[:, None]
         vis_ann = cap_on & narrow
@@ -1354,7 +1364,17 @@ class AdaptiveCausalOracleM2:
         else:
             vis_rb_lo = torch.zeros_like(cap_on)
             vis_rb_hi = torch.zeros_like(cap_on)
-        return (vis_ann | vis_rb_lo), (vis_ann | vis_rb_hi)
+        xv_pub = state.xv.to(device=dev, dtype=c_lo_priv.dtype)
+        pub_lo = torch.where(vis_ann, c_lo_priv, xv_pub)
+        pub_hi = torch.where(vis_ann, c_hi_priv, xv_pub)
+        return (vis_ann | vis_rb_lo), (vis_ann | vis_rb_hi), pub_lo, pub_hi
+
+    def _observable_cap_bounds_mask(
+        self, batch: ProcessBatch, state: SimState, k: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Strictly causal `(vis_lo, vis_hi)` masks of inner-loop caps observable in public `obs[k]` (#286, #292)."""
+        vis_lo, vis_hi, _, _ = self._observable_cap_bounds(batch, state, k)
+        return vis_lo, vis_hi
 
     def _observable_cap_mask(self, batch: ProcessBatch, state: SimState, k: int) -> torch.Tensor:
         """Combined causal visibility mask `vis_lo | vis_hi` of inner-loop caps observable at step `k`."""
@@ -1386,8 +1406,10 @@ class AdaptiveCausalOracleM2:
             unit_need_solve = unit_need_solve | self._unstab_u
         cap_vis_lo: Optional[torch.Tensor] = None
         cap_vis_hi: Optional[torch.Tensor] = None
+        cap_pub_lo: Optional[torch.Tensor] = None
+        cap_pub_hi: Optional[torch.Tensor] = None
         if batch.cap is not None:
-            cap_vis_lo, cap_vis_hi = self._observable_cap_bounds_mask(batch, state, k)
+            cap_vis_lo, cap_vis_hi, cap_pub_lo, cap_pub_hi = self._observable_cap_bounds(batch, state, k)
             cap_sig = torch.stack((cap_vis_lo, cap_vis_hi), dim=-1)
             cap_changed = (
                 cap_sig.flatten(1).any(dim=-1)
@@ -1410,10 +1432,17 @@ class AdaptiveCausalOracleM2:
             stick_mv, slew_mult = _active_actuator_faults(fz)
             ulo_eff = t_task["ulo"]
             uhi_eff = t_task["uhi"]
-            if batch.cap is not None and cap_vis_lo is not None and cap_vis_hi is not None:
+            if (
+                batch.cap is not None
+                and cap_vis_lo is not None
+                and cap_vis_hi is not None
+                and cap_pub_lo is not None
+                and cap_pub_hi is not None
+            ):
                 if bool(cap_vis_lo.any().item()) or bool(cap_vis_hi.any().item()):
+                    pub_cap = SimpleNamespace(cap_lo=cap_pub_lo, cap_hi=cap_pub_hi)
                     ulo_eff, uhi_eff, _conflict = command_bounds(
-                        ulo_eff, uhi_eff, batch.cap, cap_vis_lo, cap_vis_hi
+                        ulo_eff, uhi_eff, pub_cap, cap_vis_lo, cap_vis_hi
                     )
             u_lo_rel = (ulo_eff - state.u) / slew
             u_hi_rel = (uhi_eff - state.u) / slew
