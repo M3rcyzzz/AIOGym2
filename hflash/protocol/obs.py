@@ -396,6 +396,9 @@ def apply_permutation(
         else:
             for k in _CV_1D_KEYS:
                 out[k] = _gather_last(out[k], row_perm)
+        for opt_ck in ("cv_meas", "cv_meas_band", "cv_frame_id", "cv_sample_id"):
+            if opt_ck in out and out[opt_ck] is not None:
+                out[opt_ck] = _gather_last(out[opt_ck], row_perm)
     if mv_perm is not None:
         ref = out[_MV_1D_KEYS[0]]
         if _is_torch(ref):
