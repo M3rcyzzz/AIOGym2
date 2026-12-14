@@ -942,3 +942,137 @@ def test_238_plug_flow_monotone_delay_and_241_intra_step_trip() -> None:
         assert out_ep.trip_unresolved is None
     finally:
         torch.set_num_threads(prev_threads)
+
+
+def test_266_dmc_solver_per_unit_horizon_and_move_suppression_parity():
+    """#266: Batched DMCSolver with per-unit `horizon_vec` and `move_suppression` sharing the same MT grid
+    must match solo single-unit DMCSolvers across actions, plans, convergence, feasibility, and retry flags."""
+    from hflash.bench.suites import build_suite_batches
+    from hflash.control.dmc import DMCSolver, step_responses
+    from hflash.core.step import reset
+
+    prev_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        b, = build_suite_batches("synth-12x5", n_units=8, n_windows=1, seed=509266, device="cpu")
+        st = reset(b)
+        sr = step_responses(b, seg=0, k=0, horizon=160, state=st, apply_public_perm=False)
+        B = 4
+        q = b.select_units([0, 1, 2, 3])
+        c = q.c
+        t_task = q.task(torch.zeros(B, dtype=torch.long))
+        S_sub = sr.S_pub[:B]
+        integ_sub = sr.integ[:B].clone()
+        integ_sub[1, 0] = True  # exercise mixed integrating + self-regulating + zone constraints
+        zwr_sub = sr.zone_weight_ratio_pub[:B]
+
+        rng = torch.Generator().manual_seed(266)
+        yf_full = torch.randn(B, 160, q.ncv, generator=rng, dtype=torch.float32) * 0.4
+        z_lo = (t_task["lo"] - st.target[:B]) / sr.scale0[:B].clamp_min(1e-12)
+        z_hi = (t_task["hi"] - st.target[:B]) / sr.scale0[:B].clamp_min(1e-12)
+        u_lo = (t_task["ulo"] - st.u[:B]) / c["slew"].clamp_min(1e-12)
+        u_hi = (t_task["uhi"] - st.u[:B]) / c["slew"].clamp_min(1e-12)
+        mvm = c["mvm"].clone()
+        mvm[2, 0] = 0.0  # exercise stuck/disabled MV alongside active MVs
+
+        for block_exec in ("zoh", "ramp"):
+            for horizons, ms_vals in (
+                ([80, 86, 93, 99], [0.9, 1.8, 2.8, 0.9]),
+                ([100, 118, 137, 160], [2.8, 0.9, 1.8, 2.8]),
+            ):
+                P_max = max(horizons)
+                slv_merged = DMCSolver(
+                    S_sub[:, : P_max + 1],
+                    horizon=P_max,
+                    horizon_vec=torch.tensor(horizons, dtype=torch.long),
+                    move_suppression=torch.tensor(ms_vals, dtype=torch.float64),
+                    zone_backoff=0.2,
+                    use_steady_layer=True,
+                    block_execution=block_exec,
+                    integ=integ_sub,
+                    zone_weight_ratio=zwr_sub,
+                )
+                X_m = slv_merged.solve(
+                    yf_full[:, :P_max],
+                    y_target=torch.zeros(B, q.ncv),
+                    cv_is_tracked=c["trk"],
+                    cv_is_zone=c["zon"],
+                    cv_priority=t_task["cvw"],
+                    cv_mask=c["rowm"],
+                    z_lo=z_lo,
+                    z_hi=z_hi,
+                    u_lo_rel=u_lo,
+                    u_hi_rel=u_hi,
+                    mv_mask=mvm,
+                    full_plan=True,
+                )
+                for ui, (h_u, ms_u) in enumerate(zip(horizons, ms_vals)):
+                    slv_1 = DMCSolver(
+                        S_sub[ui : ui + 1, : h_u + 1],
+                        horizon=h_u,
+                        move_suppression=ms_u,
+                        zone_backoff=0.2,
+                        use_steady_layer=True,
+                        block_execution=block_exec,
+                        integ=integ_sub[ui : ui + 1],
+                        zone_weight_ratio=zwr_sub[ui : ui + 1],
+                    )
+                    X_1 = slv_1.solve(
+                        yf_full[ui : ui + 1, :h_u],
+                        y_target=torch.zeros(1, q.ncv),
+                        cv_is_tracked=c["trk"][ui : ui + 1],
+                        cv_is_zone=c["zon"][ui : ui + 1],
+                        cv_priority=t_task["cvw"][ui : ui + 1],
+                        cv_mask=c["rowm"][ui : ui + 1],
+                        z_lo=z_lo[ui : ui + 1],
+                        z_hi=z_hi[ui : ui + 1],
+                        u_lo_rel=u_lo[ui : ui + 1],
+                        u_hi_rel=u_hi[ui : ui + 1],
+                        mv_mask=mvm[ui : ui + 1],
+                        full_plan=True,
+                    )
+                    assert float((X_m[ui] - X_1[0]).abs().max().item()) < 1e-5
+                    assert bool(slv_merged.last_steady_converged[ui]) == bool(slv_1.last_steady_converged[0])
+                    assert bool(slv_merged.last_qp_converged[ui]) == bool(slv_1.last_qp_converged[0])
+                    assert bool(slv_merged.last_feasible[ui]) == bool(slv_1.last_feasible[0])
+                    assert int(slv_merged.last_action_source[ui]) == int(slv_1.last_action_source[0])
+
+                # Batch permutation invariance inside merged solver
+                perm = [2, 0, 3, 1]
+                slv_p = DMCSolver(
+                    S_sub[perm, : P_max + 1],
+                    horizon=P_max,
+                    horizon_vec=torch.tensor([horizons[i] for i in perm], dtype=torch.long),
+                    move_suppression=torch.tensor([ms_vals[i] for i in perm], dtype=torch.float64),
+                    zone_backoff=0.2,
+                    use_steady_layer=True,
+                    block_execution=block_exec,
+                    integ=integ_sub[perm],
+                    zone_weight_ratio=zwr_sub[perm],
+                )
+                X_p = slv_p.solve(
+                    yf_full[perm, :P_max],
+                    y_target=torch.zeros(B, q.ncv),
+                    cv_is_tracked=c["trk"][perm],
+                    cv_is_zone=c["zon"][perm],
+                    cv_priority=t_task["cvw"][perm],
+                    cv_mask=c["rowm"][perm],
+                    z_lo=z_lo[perm],
+                    z_hi=z_hi[perm],
+                    u_lo_rel=u_lo[perm],
+                    u_hi_rel=u_hi[perm],
+                    mv_mask=mvm[perm],
+                    full_plan=True,
+                )
+                assert float((X_m[perm] - X_p).abs().max().item()) < 1e-5
+
+        # Guard: mixing distinct MT grids (e.g., 80 < 100 and 120 >= 100) MUST raise ValueError!
+        with pytest.raises(ValueError, match="move grid"):
+            DMCSolver(
+                S_sub[:2, :121],
+                horizon=120,
+                horizon_vec=torch.tensor([80, 120], dtype=torch.long),
+            )
+    finally:
+        torch.set_num_threads(prev_threads)
+

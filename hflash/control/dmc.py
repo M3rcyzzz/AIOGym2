@@ -621,8 +621,9 @@ class DMCSolver:
         S: torch.Tensor,
         *,
         horizon: Optional[int] = None,
+        horizon_vec: Optional[torch.Tensor] = None,
         move_times: Optional[Sequence[int]] = None,
-        move_suppression: float = 1.0,
+        move_suppression: Union[float, torch.Tensor] = 1.0,
         lam_rel: float = 0.02,
         zone_weight: float = ZONE_WEIGHT_FACTOR,
         zone_backoff: float = 0.2,
@@ -662,7 +663,67 @@ class DMCSolver:
         self.MT = _select_move_times(self.P, move_times)
         self.M = len(self.MT)
         self.ZL, self.ZDT = _select_zone_lags(self.P)
-        self.move_suppression = float(move_suppression)
+        if isinstance(move_suppression, torch.Tensor):
+            ms_t = move_suppression.to(device=self.device, dtype=torch.float64).reshape(-1)
+            if int(ms_t.numel()) != self.B:
+                raise ValueError(f"move_suppression tensor length {int(ms_t.numel())} != batch size {self.B}")
+            self._ms_vec: Optional[torch.Tensor] = ms_t[:, None]
+            self.move_suppression = float(ms_t.max().item()) if self.B > 0 else 1.0
+        else:
+            self._ms_vec = None
+            self.move_suppression = float(move_suppression)
+
+        self._horizon_vec: Optional[torch.Tensor] = None
+        self._has_var_horizon: bool = False
+        self._P_vec: Optional[torch.Tensor] = None
+        self._p_mask: Optional[torch.Tensor] = None
+        self._zl_idx_b: Optional[torch.Tensor] = None
+        self._zdt_sqrt_b: Optional[torch.Tensor] = None
+        self._zl_valid_b: Optional[torch.Tensor] = None
+        self._zl_p_groups: Optional[list[tuple[tuple[int, ...], torch.Tensor]]] = None
+        self._nz: int = len(self.ZL)
+        if horizon_vec is not None:
+            hv = horizon_vec.to(device=self.device, dtype=torch.long).reshape(-1)
+            if int(hv.numel()) != self.B:
+                raise ValueError(f"horizon_vec length {int(hv.numel())} != batch size {self.B}")
+            hv_list = hv.detach().cpu().tolist()
+            if hv_list:
+                if min(hv_list) < 1 or max(hv_list) > self.P:
+                    raise ValueError(f"horizon_vec entries must lie in [1, {self.P}], got [{min(hv_list)}, {max(hv_list)}]")
+                for p_u in set(hv_list):
+                    if _select_move_times(p_u, move_times) != self.MT:
+                        raise ValueError(
+                            f"horizon_vec entry {p_u} produces move grid {_select_move_times(p_u, move_times)} != {self.MT}"
+                        )
+            self._horizon_vec = hv
+            self._has_var_horizon = any(p_u != self.P for p_u in hv_list)
+            if self._has_var_horizon:
+                self._P_vec = hv.to(dtype=torch.float64)[:, None]
+                self._p_mask = (
+                    torch.arange(self.P, device=self.device, dtype=torch.long)[None, :] < hv[:, None]
+                ).to(dtype=torch.float64)
+                p_to_rows: dict[int, list[int]] = {}
+                for b_i, p_u in enumerate(hv_list):
+                    p_to_rows.setdefault(int(p_u), []).append(b_i)
+                zl_info = {p_u: _select_zone_lags(p_u) for p_u in p_to_rows}
+                nz_max = max(len(v[0]) for v in zl_info.values())
+                self._nz = nz_max
+                zl_idx_b = torch.zeros((self.B, nz_max), dtype=torch.long, device=self.device)
+                zdt_sqrt_b = torch.zeros((self.B, nz_max), dtype=torch.float64, device=self.device)
+                zl_valid_b = torch.zeros((self.B, nz_max), dtype=torch.bool, device=self.device)
+                zl_groups: list[tuple[tuple[int, ...], torch.Tensor]] = []
+                for p_u, rows_u in p_to_rows.items():
+                    zl_u, zdt_u = zl_info[p_u]
+                    rows_t = torch.tensor(rows_u, dtype=torch.long, device=self.device)
+                    nz_u = len(zl_u)
+                    zl_idx_b[rows_t, :nz_u] = torch.tensor([t - 1 for t in zl_u], dtype=torch.long, device=self.device)
+                    zdt_sqrt_b[rows_t, :nz_u] = torch.tensor(zdt_u, dtype=torch.float64, device=self.device).sqrt()
+                    zl_valid_b[rows_t, :nz_u] = True
+                    zl_groups.append((zl_u, rows_t))
+                self._zl_idx_b = zl_idx_b
+                self._zdt_sqrt_b = zdt_sqrt_b
+                self._zl_valid_b = zl_valid_b
+                self._zl_p_groups = zl_groups
         self.lam_rel = float(lam_rel)
         self.zone_weight = float(zone_weight)
         self.zone_backoff = float(zone_backoff)
@@ -712,9 +773,8 @@ class DMCSolver:
             dtype=torch.float64,
             device=self.device,
         )
-        # Steady-state gains: self-regulating -> S[:, -1]; integrating -> terminal rate (S[:, -1] - S[:, -2])
-        tail_rate = self.S[:, -1] - self.S[:, -2]
-        self._G_ss = torch.where(self.integ[:, :, None], tail_rate, self.S[:, -1]).double()
+        # Steady-state gains: self-regulating -> S[:, p_i]; integrating -> terminal rate (S[:, p_i] - S[:, p_i - 1])
+        self._G_ss = self._compute_g_ss(self.S, self.integ)
         self.last_steady_converged: Optional[torch.Tensor] = None
         self.last_steady_primary_converged: Optional[torch.Tensor] = None
         self.last_steady_retried: Optional[torch.Tensor] = None
@@ -731,20 +791,41 @@ class DMCSolver:
         self.last_post_clamped_knots: Optional[torch.Tensor] = None
         self.last_plan_timing_executable: Optional[torch.Tensor] = None
 
+    def _compute_g_ss(self, S: torch.Tensor, integ: torch.Tensor) -> torch.Tensor:
+        if self._has_var_horizon and self._horizon_vec is not None:
+            ar_b = torch.arange(self.B, device=self.device, dtype=torch.long)
+            p_end = self._horizon_vec
+            p_prev = (p_end - 1).clamp_min(0)
+            s_end = S[ar_b, p_end]
+            s_prev = S[ar_b, p_prev]
+            tail_rate = s_end - s_prev
+            return torch.where(integ[:, :, None], tail_rate, s_end).double()
+        tail_rate = S[:, -1] - S[:, -2]
+        return torch.where(integ[:, :, None], tail_rate, S[:, -1]).double()
+
     def _build_dynamic_matrices(self, S: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         B, _, ncv, nmv = S.shape
         P, M = self.P, self.M
+        nz = self._nz
         s64 = S[:, 1 : P + 1].double()  # (B, P, ncv, nmv), lag 1..P
         # A_dU: (B, P, ncv, M, nmv) matching declared `block_execution` timing ('zoh' vs 'ramp')
         A_dU = torch.zeros(B, P, ncv, M, nmv, dtype=torch.float64, device=self.device)
-        Az_dU = torch.zeros(B, len(self.ZL), ncv, M, nmv, dtype=torch.float64, device=self.device)
+        Az_dU = torch.zeros(B, nz, ncv, M, nmv, dtype=torch.float64, device=self.device)
         if self.block_execution == "zoh":
             for j, tj in enumerate(self.MT):
                 A_dU[:, tj:, :, j, :] = s64[:, : P - tj]
-            for i, tz in enumerate(self.ZL):
-                for j, tj in enumerate(self.MT):
-                    if tj < tz:
-                        Az_dU[:, i, :, j, :] = s64[:, tz - tj - 1]
+            if self._has_var_horizon and self._zl_p_groups is not None:
+                for zl_u, rows_t in self._zl_p_groups:
+                    s_sub = s64.index_select(0, rows_t)
+                    for i, tz in enumerate(zl_u):
+                        for j, tj in enumerate(self.MT):
+                            if tj < tz:
+                                Az_dU[rows_t, i, :, j, :] = s_sub[:, tz - tj - 1]
+            else:
+                for i, tz in enumerate(self.ZL):
+                    for j, tj in enumerate(self.MT):
+                        if tj < tz:
+                            Az_dU[:, i, :, j, :] = s64[:, tz - tj - 1]
         else:
             # Piecewise-linear constant-rate blocking: dU_j distributed uniformly across steps (t_{j-1}, t_j]
             for j, tj in enumerate(self.MT):
@@ -752,14 +833,26 @@ class DMCSolver:
                 gap = float(tj - s_start + 1)
                 for s_step in range(s_start, tj + 1):
                     A_dU[:, s_step:, :, j, :] += s64[:, : P - s_step] / gap
-            for i, tz in enumerate(self.ZL):
-                for j, tj in enumerate(self.MT):
-                    s_start = 0 if j == 0 else (self.MT[j - 1] + 1)
-                    gap = float(tj - s_start + 1)
-                    for s_step in range(s_start, min(tj + 1, tz)):
-                        Az_dU[:, i, :, j, :] += s64[:, tz - s_step - 1] / gap
+            if self._has_var_horizon and self._zl_p_groups is not None:
+                for zl_u, rows_t in self._zl_p_groups:
+                    s_sub = s64.index_select(0, rows_t)
+                    for i, tz in enumerate(zl_u):
+                        for j, tj in enumerate(self.MT):
+                            s_start = 0 if j == 0 else (self.MT[j - 1] + 1)
+                            gap = float(tj - s_start + 1)
+                            for s_step in range(s_start, min(tj + 1, tz)):
+                                Az_dU[rows_t, i, :, j, :] += s_sub[:, tz - s_step - 1] / gap
+            else:
+                for i, tz in enumerate(self.ZL):
+                    for j, tj in enumerate(self.MT):
+                        s_start = 0 if j == 0 else (self.MT[j - 1] + 1)
+                        gap = float(tj - s_start + 1)
+                        for s_step in range(s_start, min(tj + 1, tz)):
+                            Az_dU[:, i, :, j, :] += s64[:, tz - s_step - 1] / gap
         A_X = (A_dU.reshape(B, P * ncv, M * nmv) @ self._D).reshape(B, P, ncv, M * nmv)
-        Az_X = (Az_dU.reshape(B, len(self.ZL) * ncv, M * nmv) @ self._D).reshape(B, len(self.ZL), ncv, M * nmv)
+        if self._p_mask is not None:
+            A_X = A_X * self._p_mask[:, :, None, None]
+        Az_X = (Az_dU.reshape(B, nz * ncv, M * nmv) @ self._D).reshape(B, nz, ncv, M * nmv)
         return A_X, Az_X
 
     @torch.no_grad()
@@ -816,8 +909,7 @@ class DMCSolver:
         if self._use_cuda_f32_gemm:
             self._A_X_f32 = self._A_X.float()
             self._Az_X_f32 = self._Az_X.float()
-        tail_rate = self.S[:, -1] - self.S[:, -2]
-        self._G_ss = torch.where(self.integ[:, :, None], tail_rate, self.S[:, -1]).double()
+        self._G_ss = self._compute_g_ss(self.S, self.integ)
 
     @torch.no_grad()
     def _steady_targets(
@@ -840,11 +932,21 @@ class DMCSolver:
         G = self._G_ss * m64[:, None, :]  # (B, ncv, nmv)
 
         # Steady-state free prediction (rate for integrating CVs, terminal value for self-regulating)
-        y_ss_free = torch.where(
-            self.integ,
-            (y_free[:, -1] - y_free[:, -2]).double() if y_free.shape[1] >= 2 else torch.zeros(B, ncv, dtype=torch.float64, device=self.device),
-            y_free[:, -1].double(),
-        )
+        if self._has_var_horizon and self._horizon_vec is not None:
+            ar_b = torch.arange(B, device=self.device, dtype=torch.long)
+            idx_end = (self._horizon_vec - 1).clamp(0, max(0, y_free.shape[1] - 1))
+            idx_prev = (self._horizon_vec - 2).clamp(0, max(0, y_free.shape[1] - 1))
+            yf_end = y_free[ar_b, idx_end].double()
+            yf_prev = y_free[ar_b, idx_prev].double()
+            has_prev = (self._horizon_vec >= 2)[:, None] & (y_free.shape[1] >= 2)
+            yf_rate = torch.where(has_prev, yf_end - yf_prev, torch.zeros_like(yf_end))
+            y_ss_free = torch.where(self.integ, yf_rate, yf_end)
+        else:
+            y_ss_free = torch.where(
+                self.integ,
+                (y_free[:, -1] - y_free[:, -2]).double() if y_free.shape[1] >= 2 else torch.zeros(B, ncv, dtype=torch.float64, device=self.device),
+                y_free[:, -1].double(),
+            )
         # Desired steady-state value: 0 rate for integrating CVs, y_target for self-regulating
         y_ss_want = torch.where(self.integ, torch.zeros_like(y_ss_free), y_target.double())
 
@@ -1259,6 +1361,8 @@ class DMCSolver:
 
         # Weighted dynamic matrix A_w: (B, P*ncv, M*nmv); use fast FP32 GEMM on CUDA float32 -> FP64 normal equations
         wt_full = w_y[:, None, :] * h_wt  # (B, P, ncv)
+        if self._p_mask is not None:
+            wt_full = wt_full * self._p_mask[:, :, None]
         if self._use_cuda_f32_gemm and self._A_X_f32 is not None:
             wt32 = wt_full.float()
             A_w32 = (self._A_X_f32 * wt32[:, :, :, None]).reshape(B, self.P * ncv, self.M * self.nmv)
@@ -1297,22 +1401,40 @@ class DMCSolver:
         # Zone constraints at lags ZL (prepared before move-suppression scaling so zone-only MVs get proper damping)
         has_zone = bool(zon.any())
         if has_zone:
-            zl_idx = [t - 1 for t in self.ZL]
-            yz_free = y_free[:, zl_idx, :].double()  # (B, nz_lags, ncv)
             zwr = self.zone_weight_ratio.double().clamp_min(1e-6)
-            wz_grid = math.sqrt(self.zone_weight) * self._ZDT_sqrt[None, :, None] * (zwr * zon.double())[:, None, :]
+            if (
+                self._has_var_horizon
+                and self._zl_idx_b is not None
+                and self._zdt_sqrt_b is not None
+                and self._zl_valid_b is not None
+            ):
+                ar_b = torch.arange(B, device=self.device, dtype=torch.long)[:, None]
+                yz_free = y_free[ar_b, self._zl_idx_b, :].double()  # (B, nz, ncv)
+                wz_grid = math.sqrt(self.zone_weight) * self._zdt_sqrt_b[:, :, None] * (zwr * zon.double())[:, None, :]
+                nz_use = self._nz
+                zon_flat = (zon[:, None, :] & self._zl_valid_b[:, :, None]).reshape(B, -1)
+                hz_thresh = (
+                    (self.huber_delta * math.sqrt(self.zone_weight) * self._zdt_sqrt_b)[:, :, None]
+                    .expand(B, nz_use, ncv)
+                    .reshape(B, -1)
+                )
+            else:
+                zl_idx = [t - 1 for t in self.ZL]
+                yz_free = y_free[:, zl_idx, :].double()  # (B, nz_lags, ncv)
+                wz_grid = math.sqrt(self.zone_weight) * self._ZDT_sqrt[None, :, None] * (zwr * zon.double())[:, None, :]
+                nz_use = len(self.ZL)
+                zon_flat = zon[:, None, :].expand(B, nz_use, ncv).reshape(B, -1)
+                hz_thresh = (self.huber_delta * math.sqrt(self.zone_weight) * self._ZDT_sqrt)[None, :, None].expand(
+                    B, nz_use, ncv
+                ).reshape(B, -1)
             if self._use_cuda_f32_gemm and self._Az_X_f32 is not None:
-                Az32 = (self._Az_X_f32 * wz_grid.float()[:, :, :, None]).reshape(B, len(self.ZL) * ncv, self.M * self.nmv)
+                Az32 = (self._Az_X_f32 * wz_grid.float()[:, :, :, None]).reshape(B, nz_use * ncv, self.M * self.nmv)
                 Az = Az32.double()
             else:
-                Az = (self._Az_X * wz_grid[:, :, :, None]).reshape(B, len(self.ZL) * ncv, self.M * self.nmv)
+                Az = (self._Az_X * wz_grid[:, :, :, None]).reshape(B, nz_use * ncv, self.M * self.nmv)
                 Az32 = None
             zlo_g = ((zlo_eff.double()[:, None, :] - yz_free) * wz_grid).reshape(B, -1)
             zhi_g = ((zhi_eff.double()[:, None, :] - yz_free) * wz_grid).reshape(B, -1)
-            zon_flat = zon[:, None, :].expand(B, len(self.ZL), ncv).reshape(B, -1)
-            hz_thresh = (self.huber_delta * math.sqrt(self.zone_weight) * self._ZDT_sqrt)[None, :, None].expand(
-                B, len(self.ZL), ncv
-            ).reshape(B, -1)
         else:
             Az = Az32 = zlo_g = zhi_g = zon_flat = hz_thresh = None
 
@@ -1334,9 +1456,9 @@ class DMCSolver:
         else:
             H_du_diag = ((D_inv.T[None, :, :] @ H_for_scale) * D_inv.T[None, :, :]).sum(dim=-1).clamp_min(0.0)
         mv_scale = H_du_diag.view(B, self.M, self.nmv).mean(dim=1).clamp_min(1e-4)  # (B, nmv)
-        sup_du = (
-            0.001 * self.P + 0.02 * self.move_suppression + (self.lam_rel * self.move_suppression) * mv_scale
-        )  # (B, nmv)
+        p_term = (0.001 * self._P_vec) if self._P_vec is not None else (0.001 * self.P)
+        ms_term = self._ms_vec if self._ms_vec is not None else self.move_suppression
+        sup_du = p_term + 0.02 * ms_term + (self.lam_rel * ms_term) * mv_scale  # (B, nmv)
         sup_du = torch.where(m64 > 0.5, sup_du, torch.ones_like(sup_du))
         sup_vec = sup_du.repeat(1, self.M)  # (B, M*nmv)
         if self._use_cuda_f32_gemm and self._D_f32 is not None:
