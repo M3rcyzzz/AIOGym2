@@ -136,3 +136,72 @@ def test_335_reachable_bounds_separated_between_one_tick_and_full_box() -> None:
     assert abs(rep_full["modes"]["info_swapped"]["J_mean"] - 1.25) < 1e-6
     assert abs(rep_full["modes"]["info_real"]["order_stroke_per_mv"] - 1.0) < 1e-6
     assert rep_full["gates"]["falsification_passed"] is True
+
+
+def test_335_prefix_realizability_and_exact_stroke_matched_random_baseline() -> None:
+    """Verify #335 comment-2 follow-up:
+      1. rand_stroke_matched preserves per-step per-channel |du| and L2 energy bit-for-bit across m in {4..20}.
+      2. Every prefix step strictly satisfies |mv_pos - mv_prev_pos| <= mv_slew under scale/takeover_derate
+         for mv_slew_limit in (0.25, 0.5, 1.0), and reject raises ValueError when mv_slew_limit < 0.5.
+    """
+    import pytest
+    from aio.belief_falsify import sample_subspace_mode_pair
+
+    torch.set_num_threads(1)
+
+    # 1. Exact per-step per-channel L1-stroke & L2-energy parity of rand_sign_u across all m
+    for m in (4, 8, 12, 16, 20):
+        for s in range(33300, 33316):
+            t = sample_subspace_mode_pair(m, seed=s)
+            dx_blind = t["blind_u"].diff(dim=0).abs()
+            dx_info = t["info_u"].diff(dim=0).abs()
+            dx_rand_sign = t["rand_sign_u"].diff(dim=0).abs()
+            assert torch.equal(dx_blind, dx_info)
+            assert torch.equal(dx_blind, dx_rand_sign)
+            assert torch.allclose(t["rand_sign_u"].norm(dim=-1), t["blind_u"].norm(dim=-1), atol=1e-12)
+
+    # 2. FrameCost audit from #335 follow-up: zero slew violation across all modes for rate in (0.25, 0.5, 1.0)
+    class _FrameCost:
+        def __init__(self, log: list[list[float]]) -> None:
+            self.gaps: list[float] = []
+            log.append(self.gaps)
+
+        def reset(self, info: object) -> None: ...
+
+        def act(self, o: dict[str, torch.Tensor]) -> torch.Tensor:
+            d = (o["mv_pos"] - o["mv_prev_pos"]).abs()
+            self.gaps.append(float((d - o["mv_slew"]).max().item()))
+            return torch.zeros_like(d)
+
+    for rate in (0.25, 0.5, 1.0):
+        for policy in ("scale", "takeover_derate"):
+            ledger: list[list[float]] = []
+            rep = run_mimo_subspace_falsification(
+                lambda lg=ledger: _FrameCost(lg),
+                m=8,
+                seed=33302,  # seed where unscaled rand_u previously exceeded 0.51878 > 0.5!
+                mv_slew_limit=rate,
+                prefix_slew_policy=policy,
+                sensor_noise_std=0.01,
+            )
+            assert rep["gates"]["prefix_realizable"] is True
+            assert rep["max_prefix_slew_violation"] <= 1e-6
+            for gaps in ledger:
+                assert max(0.0, max(gaps)) <= 1e-6
+            # Exact stroke parity between blind, info_real, and rand_stroke_matched
+            st_info = rep["modes"]["info_real"]["history_stroke_per_mv"]
+            st_blind = rep["modes"]["blind"]["history_stroke_per_mv"]
+            st_rand_exact = rep["modes"]["rand_stroke_matched"]["history_stroke_per_mv"]
+            assert abs(st_info - st_blind) < 1e-9
+            assert abs(st_info - st_rand_exact) < 1e-9
+            assert rep["modes"]["rand_budget"]["budget_match_kind"] == "position_l2_energy"
+            assert rep["modes"]["rand_stroke_matched"]["budget_match_kind"] == "exact_per_step_per_channel_l1_and_l2"
+            if policy == "scale" and rate == 0.25:
+                assert abs(rep["prefix_scale"] - 0.5) < 1e-12
+                assert abs(rep["separation_scale"] - (0.5 / 8.0) * 0.5) < 1e-12
+                assert abs(rep["noise_to_sep_ratio"] - 0.01 / ((0.5 / 8.0) * 0.5)) < 1e-9
+
+    # 3. prefix_slew_policy='reject' explicitly rejects unrealizable fixed slew < 0.5
+    with pytest.raises(ValueError, match="Prefix requires single-step slew"):
+        run_mimo_subspace_falsification(_OptimalSignProbe, m=8, mv_slew_limit=0.25, prefix_slew_policy="reject")
+
