@@ -921,13 +921,22 @@ def sample_subspace_mode_pair(
 
     family_index, perm, sign, b, c, H_pos, H_neg, x, z, ticket_digest = chosen
 
-    # Matched-stroke / matched-L2 random-direction history with same T = m + 2 and zero start + 2 quiet tail steps
+    # Position-L2-energy-matched random-direction baseline (kept alongside exact-stroke rand_sign_u; #335)
     rand_u = torch.zeros((m + 2, m), dtype=torch.float64)
     raw_r = torch.randn((m - 1, m), generator=gen, dtype=torch.float64)
-    # Match exact per-step L2 norm of z[1:m] (0.25 * sqrt(2)) and clamp safely within [-0.5, 0.5]
     step_norm = z[1:m].norm(dim=-1, keepdim=True).clamp_min(1e-9)
     raw_r = raw_r / raw_r.norm(dim=-1, keepdim=True).clamp_min(1e-9) * step_norm
     rand_u[1:m] = raw_r.clamp(-0.5, 0.5)
+
+    # Exact per-step per-channel L1-stroke & L2-position-energy matched random-direction baseline (#335):
+    # multiplying blind_u columns by a fixed random sign vector in {-1, +1}^m changes the joint subspace
+    # direction while preserving |du_k| and ||u_k||_2 bit-for-bit at every step and channel.
+    rand_sign = torch.where(
+        torch.randint(0, 2, (m,), generator=gen, dtype=torch.long) == 0,
+        torch.ones(m, dtype=torch.float64),
+        -torch.ones(m, dtype=torch.float64),
+    )
+    rand_sign_u = x * rand_sign
 
     G_pair = torch.stack((H_pos, H_neg), dim=0)
     order = _best_pairing(G_pair.float(), torch.ones((2, m), dtype=torch.float32))
@@ -951,6 +960,8 @@ def sample_subspace_mode_pair(
         "blind_u": x,
         "info_u": z,
         "rand_u": rand_u,
+        "rand_sign": rand_sign,
+        "rand_sign_u": rand_sign_u,
         "rga_order": order,
         "same_default_rga": same_default_rga,
         "separation_scale": 0.5 / float(m),
@@ -1268,43 +1279,34 @@ def run_mimo_subspace_falsification(
     swap_scope: str = "belief",
     action_mode: str = "one_tick_slew",
     mv_slew_limit: float = 0.5,
+    prefix_slew_policy: str = "scale",
 ) -> dict[str, Any]:
-    """Evaluate one controller (same weights) across all #333 MIMO subspace-identifiability modes:
+    """Evaluate one controller (same weights) across all #333/#335 MIMO subspace-identifiability modes:
       - `info_real`: informative rank-`(m-1)` history `z`, true responses, target `b`
       - `info_swapped`: informative history `z`, swapped responses / belief (`H+ <-> H-`), target `b`
       - `info_cleared`: informative history `z`, cleared belief / state at takeover, target `b`
       - `blind`: unidentifiable rank-`(m-1)` history `x` (`x @ b == 0`), target `b`
         (guarantees zero leakage: `blind_world_action_diff == 0.0` when `sensor_noise_std == 0`)
       - `diag_only`: diagonal-only / per-loop feedback history (`y_i = H_ii * z_i`, no cross-MV coupling)
-      - `rand_budget`: matched-stroke random-direction history, target `b`
+      - `rand_budget`: position-L2-energy-matched random-direction history (scaled to obey `mv_slew`)
+      - `rand_stroke_matched`: exact per-step per-channel L1-stroke & L2-energy matched random-direction
+        history (`blind_u * rand_sign`, identical `|du|` and `||u||_2` at every step & channel!)
       - `irrelevant_target_info` & `irrelevant_target_blind`: target `c` in `b^perp` (zero value of `b`-info)
 
-    Action-to-position billing (#335):
-      - `action_mode='one_tick_slew'` (default, `mv_slew_limit=0.5` matching `build_mimo_subspace_pair`):
-        interprets `ctl.act(obs)` as H-Flash's normalized single-step slew proposal `a in [-1, 1]^m`
-        and bills realized next-tick position `x_exec = clamp(mv_pos + a * mv_slew, mv_lo, mv_hi)`.
-        Reports raw normalized proposals separately (`raw_proposal_*`). Reachable-set reference bounds
-        for `r = min(1.0, mv_slew_limit)` from `x=0` are `J_blind_opt = 0.5`,
-        `J_known_opt = 0.5 * (1 - r + 0.5 * r^2)` (`0.3125` at `r=0.5`), and
-        `J_wrong_sign = 0.5 * (1 + r + 0.5 * r^2)` (`0.8125` at `r=0.5`).
-      - `action_mode='full_box_endpoint'`: declares full-box single-step slew `mv_slew = 1.0` across
-        the episode (replaying the exact same history positions) so `x_exec = clamp(0 + a * 1.0, -1, 1)`
-        spans the entire analytical static box `[-1, 1]^m` (`J_known_opt = 0.25`, `J_wrong_sign = 1.25`).
-      Analytical unrestricted full-box bounds (`0.5 / 0.25 / 1.25 / 117/320`) are always reported
-      separately under `analytical_full_box_bounds`.
-
-    Reports signed realized-position projections along `b` & `c`, full-order cost `J_mean`, `J_worst10`,
-    actual history+order stroke, raw proposal summaries, and explicitly decomposed value metrics:
-      - `net_info_gain = J_blind - J_info_real`
-      - `net_clear_gain = J_info_cleared - J_info_real`
-      - `wrong_history_loss = J_info_swapped - J_info_real`
-      - `worthy_probe_ceiling = max(0.0, J_blind - J_info_real)`
-      - `irrelevant_target_delta = J_irrelevant_info - J_irrelevant_blind`
+    Prefix realizability (`prefix_slew_policy`, #335):
+      - `'scale'` (default): when `mv_slew_limit < 0.5`, uniformly scales all prefixes by
+        `alpha = mv_slew_limit / 0.5`, recomputes measurements `y = H @ (alpha * u)` from the
+        realized commands, and updates `separation_scale` & `noise_to_sep_ratio` accordingly.
+      - `'reject'`: raises `ValueError` if `mv_slew_limit < 0.5` cannot realize the canonical prefix.
+      - `'takeover_derate'`: keeps `mv_slew = max(0.5, mv_slew_limit)` during the prefix `k < T - 1`
+        and applies the reduced `mv_slew_limit` only at takeover `k = T - 1`.
     """
     if swap_scope not in ("belief", "full"):
         raise ValueError(f"Unsupported swap_scope={swap_scope!r}; expected 'belief' or 'full'")
     if action_mode not in ("one_tick_slew", "full_box_endpoint"):
         raise ValueError(f"Unsupported action_mode={action_mode!r}; expected 'one_tick_slew' or 'full_box_endpoint'")
+    if prefix_slew_policy not in ("scale", "reject", "takeover_derate"):
+        raise ValueError(f"Unsupported prefix_slew_policy={prefix_slew_policy!r}; expected 'scale', 'reject', or 'takeover_derate'")
     eff_slew = 1.0 if action_mode == "full_box_endpoint" else float(mv_slew_limit)
     if not (0.0 < eff_slew <= 2.0):
         raise ValueError(f"mv_slew_limit must lie in (0, 2], got {eff_slew}")
@@ -1317,6 +1319,29 @@ def run_mimo_subspace_falsification(
         flip_signs=flip_signs,
         structure=structure,
     )
+    canon_prefix_max_du = float(spec["info_u"].diff(dim=0).abs().max().item())
+    if prefix_slew_policy == "reject" and eff_slew + 1e-12 < canon_prefix_max_du:
+        raise ValueError(
+            f"Prefix requires single-step slew {canon_prefix_max_du:.4f} > mv_slew_limit={eff_slew:.4f} "
+            f"(use prefix_slew_policy='scale' or 'takeover_derate')"
+        )
+    if prefix_slew_policy == "takeover_derate":
+        prefix_slew = max(canon_prefix_max_du, eff_slew)
+        prefix_scale = 1.0
+    else:
+        prefix_slew = eff_slew
+        prefix_scale = min(1.0, eff_slew / max(canon_prefix_max_du, 1e-12))
+
+    info_u_real = spec["info_u"] * prefix_scale
+    blind_u_real = spec["blind_u"] * prefix_scale
+    rand_sign_u_real = spec["rand_sign_u"] * prefix_scale
+    rand_u_base = spec["rand_u"] * prefix_scale
+    rand_u_max_du = float(rand_u_base.diff(dim=0).abs().max().item())
+    if rand_u_max_du > prefix_slew + 1e-12:
+        rand_u_real = rand_u_base * (prefix_slew / rand_u_max_du)
+    else:
+        rand_u_real = rand_u_base
+
     H_pair = torch.stack((spec["H_pos"], spec["H_neg"]), dim=0)  # (2, m, m) float64
     b_vec = spec["b"].to(device=dev, dtype=torch.float32)
     c_vec = spec["c"].to(device=dev, dtype=torch.float32)
@@ -1374,6 +1399,7 @@ def run_mimo_subspace_falsification(
             p = max(0, k - 1)
             tgt = tgt_final if k == T - 1 else zero
             ptgt = zero
+            step_slew = eff_slew if k == T - 1 else prefix_slew
             obs_list.append(
                 {
                     "cv_value": y_meas[:, k] - tgt,
@@ -1396,8 +1422,8 @@ def run_mimo_subspace_falsification(
                     "mv_prev_pos": u_f[:, p],
                     "mv_lo": -one,
                     "mv_hi": one,
-                    "mv_slew": eff_slew * one,
-                    "mv_slew_nom": eff_slew * one,
+                    "mv_slew": step_slew * one,
+                    "mv_slew_nom": step_slew * one,
                     "mv_achieved": u_f[:, k] if readback_known else zero,
                     "mv_prev_achieved": u_f[:, p] if readback_known else zero,
                     "mv_ach_known": rb_known,
@@ -1417,12 +1443,17 @@ def run_mimo_subspace_falsification(
         diag_only: bool = False,
         swap_mode: bool = False,
         clear_mode: bool = False,
+        budget_match_kind: str = "canonical_prefix",
     ) -> dict[str, Any]:
         obs_seq = _build_obs_seq(u_traj, target_vec=target_vec, diag_only=diag_only, swap_y=(swap_mode and swap_scope == "full"))
         ctl = make_controller()
         ctl.reset(SimpleNamespace(units="normalized"))
+        max_prefix_slew_viol = 0.0
         for k in range(T - 1):
-            _ = ctl.act(obs_seq[k])
+            o_k = obs_seq[k]
+            viol_k = float(((o_k["mv_pos"] - o_k["mv_prev_pos"]).abs() - o_k["mv_slew"]).max().item())
+            max_prefix_slew_viol = max(max_prefix_slew_viol, viol_k)
+            _ = ctl.act(o_k)
         if clear_mode:
             if swap_scope == "belief" and hasattr(ctl, "clear_belief"):
                 ctl.clear_belief()
@@ -1440,6 +1471,10 @@ def run_mimo_subspace_falsification(
             elif b_state is not None and hasattr(b_state, "index_select"):
                 ctl.set_belief(b_state.index_select(idx_swap))
         obs_last = obs_seq[-1]
+        max_prefix_slew_viol = max(
+            max_prefix_slew_viol,
+            float(((obs_last["mv_pos"] - obs_last["mv_prev_pos"]).abs() - obs_last["mv_slew"]).max().item()),
+        )
         act_raw = ctl.act(obs_last)
         raw_act = _normalize_action(act_raw, 2, m, dev, torch.float32).clamp(-1.0, 1.0)
         # Convert normalized slew proposal into realized next-tick physical position matching hflash.step (#335)
@@ -1471,25 +1506,30 @@ def run_mimo_subspace_falsification(
             "history_stroke_per_mv": hist_stroke,
             "order_stroke_per_mv": order_stroke,
             "total_stroke_per_mv": hist_stroke + order_stroke,
+            "prefix_max_slew_violation": max_prefix_slew_viol,
+            "budget_match_kind": budget_match_kind,
             "obs_pos_neg_max_diff": max(float((o["cv_value"][0] - o["cv_value"][1]).abs().max().item()) for o in obs_seq),
         }
 
     modes = {
-        "info_real": _run_mode(spec["info_u"], target_vec=b_vec),
-        "info_swapped": _run_mode(spec["info_u"], target_vec=b_vec, swap_mode=True),
-        "info_cleared": _run_mode(spec["info_u"], target_vec=b_vec, clear_mode=True),
-        "blind": _run_mode(spec["blind_u"], target_vec=b_vec),
-        "diag_only": _run_mode(spec["info_u"], target_vec=b_vec, diag_only=True),
-        "rand_budget": _run_mode(spec["rand_u"], target_vec=b_vec),
-        "irrelevant_target_info": _run_mode(spec["info_u"], target_vec=c_vec),
-        "irrelevant_target_blind": _run_mode(spec["blind_u"], target_vec=c_vec),
+        "info_real": _run_mode(info_u_real, target_vec=b_vec),
+        "info_swapped": _run_mode(info_u_real, target_vec=b_vec, swap_mode=True),
+        "info_cleared": _run_mode(info_u_real, target_vec=b_vec, clear_mode=True),
+        "blind": _run_mode(blind_u_real, target_vec=b_vec),
+        "diag_only": _run_mode(info_u_real, target_vec=b_vec, diag_only=True),
+        "rand_budget": _run_mode(rand_u_real, target_vec=b_vec, budget_match_kind="position_l2_energy"),
+        "rand_stroke_matched": _run_mode(
+            rand_sign_u_real, target_vec=b_vec, budget_match_kind="exact_per_step_per_channel_l1_and_l2"
+        ),
+        "irrelevant_target_info": _run_mode(info_u_real, target_vec=c_vec),
+        "irrelevant_target_blind": _run_mode(blind_u_real, target_vec=c_vec),
     }
 
     j_real = modes["info_real"]["J_mean"]
     j_swap = modes["info_swapped"]["J_mean"]
     j_clear = modes["info_cleared"]["J_mean"]
     j_blind = modes["blind"]["J_mean"]
-    sep_scale = float(spec["separation_scale"])
+    sep_scale = float(spec["separation_scale"]) * prefix_scale
     reach_r = min(1.0, eff_slew)
     j_reach_known = 0.5 * (1.0 - reach_r + 0.5 * reach_r * reach_r)
     j_reach_wrong = 0.5 * (1.0 + reach_r + 0.5 * reach_r * reach_r)
@@ -1502,6 +1542,9 @@ def run_mimo_subspace_falsification(
         "structure_signature": spec["structure_signature"],
         "action_mode": action_mode,
         "mv_slew_limit": eff_slew,
+        "prefix_slew_policy": prefix_slew_policy,
+        "prefix_slew_limit": prefix_slew,
+        "prefix_scale": prefix_scale,
         "same_default_rga": bool(spec["same_default_rga"]),
         "separation_scale": sep_scale,
         "sensor_noise_std": float(sensor_noise_std),
@@ -1511,6 +1554,7 @@ def run_mimo_subspace_falsification(
         "swap_scope": swap_scope,
         "blind_obs_max_diff": modes["blind"]["obs_pos_neg_max_diff"],
         "blind_world_action_diff": modes["blind"]["action_pos_neg_diff"],
+        "max_prefix_slew_violation": max(v["prefix_max_slew_violation"] for v in modes.values()),
         "modes": modes,
         "value_decomposition": {
             "net_info_gain": j_blind - j_real,
@@ -1534,10 +1578,309 @@ def run_mimo_subspace_falsification(
         },
         "gates": {
             "zero_blind_leakage": bool(modes["blind"]["action_pos_neg_diff"] < 1e-6) if sensor_noise_std == 0.0 else True,
+            "prefix_realizable": bool(max(v["prefix_max_slew_violation"] for v in modes.values()) <= 1e-6),
             "history_beats_blind": bool(j_real < j_blind),
             "history_beats_swapped": bool(j_real < j_swap),
             "history_beats_cleared": bool(j_real < j_clear),
             "falsification_passed": bool(j_real < min(j_blind, j_swap, j_clear)),
+        },
+    }
+
+
+def build_cross_coupling_decision_holdout(
+    spec: dict[str, Any],
+    *,
+    cross_gain: float = 0.30,
+    common_margin: float = 0.50,
+    target_scale: float = 0.25,
+) -> dict[str, Any]:
+    """Build the #336 decision-changing cross-subspace coupling holdout (`b -> c` compensation).
+
+    Adds a shared positive-gain margin `A_± = H_± + common_margin * v v^T / m` (where `v = sign(H[0])`
+    is the sign-flipped all-ones vector, orthogonal to `b`) plus an independent cross-coupling term
+    `C(w_b, w_c) = A(w_b) + w_c * cross_gain * (c b^T) / m` with `w_b, w_c in {+1, -1}` and interior
+    target `r = target_scale * b`.
+
+    Guarantees:
+      - Elementwise sign preservation: `(H * C).min() > 0` for all 4 worlds.
+      - Exact blind-prefix preservation: `X @ C^T == X @ A^T` across all 4 worlds (`X @ b == 0`).
+      - Identical Gram `C^T C` across `w_b in {+1, -1}` for fixed `w_c`.
+      - Optimal interior action `x_opt` lies strictly inside `[-0.5, 0.5]^m`, requires an opposite-sign
+        `c`-projection (`|c · x_opt / m| ~ 0.0635–0.0656`), and strictly beats the best possible
+        `b`-only scalar decision `x_nominal` by ~8.7–8.8%!
+    """
+    m = int(spec["m"])
+    mf = float(m)
+    b = spec["b"].to(dtype=torch.float64)
+    c = spec["c"].to(dtype=torch.float64)
+    r = float(target_scale) * b
+    eye = torch.eye(m, dtype=torch.float64)
+    v = torch.sign(spec["H_pos"][0].to(dtype=torch.float64))
+    common_term = float(common_margin) * torch.outer(v, v) / mf
+    cross_term = float(cross_gain) * torch.outer(c, b) / mf
+
+    def _cost(M: torch.Tensor, q: torch.Tensor) -> float:
+        err = M @ q - r
+        return float(0.5 * (err.square().mean() + 0.25 * q.square().mean()).item())
+
+    worlds: list[dict[str, Any]] = []
+    # Exact best b-only scalar coefficient alpha* maximizing -J(C, alpha * b):
+    # ||C(alpha b) - r||^2 + 0.25 ||alpha b||^2 -> (0.25 + cross_gain^2 + 0.25) * alpha = 0.5 * target_scale * w_b
+    b_denom = 0.5 + float(cross_gain) ** 2
+    for world_b, H_raw in ((1, spec["H_pos"]), (-1, spec["H_neg"])):
+        H = H_raw.to(dtype=torch.float64)
+        A = H + common_term
+        for world_c in (1, -1):
+            C = A + float(world_c) * cross_term
+            x_opt = torch.linalg.solve(C.T @ C + 0.25 * eye, C.T @ r)
+            x_nom = float(world_b) * (0.5 * float(target_scale) / b_denom) * b
+            j_opt = _cost(C, x_opt)
+            j_nom = _cost(C, x_nom)
+            j_zero = _cost(C, torch.zeros_like(b))
+            worlds.append(
+                {
+                    "world_b": world_b,
+                    "world_c": world_c,
+                    "C": C,
+                    "A": A,
+                    "x_opt": x_opt,
+                    "x_nominal": x_nom,
+                    "opt_proj_b": float((b @ x_opt / mf).item()),
+                    "opt_proj_c": float((c @ x_opt / mf).item()),
+                    "J_opt": j_opt,
+                    "J_nominal": j_nom,
+                    "J_zero": j_zero,
+                    "restricted_excess": j_nom - j_opt,
+                    "relative_saving": (j_nom - j_opt) / max(j_nom, 1e-12),
+                }
+            )
+    return {
+        "m": m,
+        "spec": spec,
+        "b": b,
+        "c": c,
+        "v": v,
+        "r": r,
+        "cross_gain": float(cross_gain),
+        "common_margin": float(common_margin),
+        "target_scale": float(target_scale),
+        "worlds": worlds,
+    }
+
+
+@torch.no_grad()
+def run_cross_coupling_decision_falsification(
+    make_controller: Callable[[], Any],
+    *,
+    m: int = 8,
+    split: str = "eval",
+    seed: int = 33301,
+    permute_axes: bool = True,
+    flip_signs: bool = False,
+    structure: str = "auto",
+    cross_gain: float = 0.30,
+    common_margin: float = 0.50,
+    target_scale: float = 0.25,
+    mv_slew_limit: float = 0.5,
+    sensor_noise_std: float = 0.0,
+    readback_known: bool = True,
+    analyzer_period: int = 0,
+    device: torch.device | str = "cpu",
+    swap_scope: str = "full",
+) -> dict[str, Any]:
+    """Evaluate one controller across all 4 worlds of the #336 decision-changing cross-coupling holdout.
+
+    Uses the exact realized one-tick slew position `x_exec = clamp(mv_pos + a * mv_slew, mv_lo, mv_hi)`,
+    separately reporting `proj_b`, `proj_c`, `first_move_regret = J - J_opt`,
+    `excess_over_b_only = J - J_nominal`, actual stroke, and zero blind-world leakage across all 4 worlds.
+    """
+    if swap_scope not in ("belief", "full"):
+        raise ValueError(f"Unsupported swap_scope={swap_scope!r}; expected 'belief' or 'full'")
+    dev = torch.device(device)
+    spec = sample_subspace_mode_pair(
+        m,
+        split=split,
+        seed=seed,
+        permute_axes=permute_axes,
+        flip_signs=flip_signs,
+        structure=structure,
+    )
+    holdout = build_cross_coupling_decision_holdout(
+        spec,
+        cross_gain=cross_gain,
+        common_margin=common_margin,
+        target_scale=target_scale,
+    )
+    worlds = holdout["worlds"]
+    C_all = torch.stack([w["C"] for w in worlds], dim=0)  # (4, m, m) float64
+    b_vec = holdout["b"].to(device=dev, dtype=torch.float32)
+    c_vec = holdout["c"].to(device=dev, dtype=torch.float32)
+    r_vec = holdout["r"].to(device=dev, dtype=torch.float32)
+    T = m + 2
+
+    canon_max_du = float(spec["info_u"].diff(dim=0).abs().max().item())
+    prefix_scale = min(1.0, float(mv_slew_limit) / max(canon_max_du, 1e-12))
+    info_u = spec["info_u"] * prefix_scale
+    blind_u = spec["blind_u"] * prefix_scale
+
+    gen = torch.Generator(device="cpu").manual_seed(int(seed) + 1997)
+    noise_seq = (
+        torch.randn((4, T, m), generator=gen, dtype=torch.float64) * float(sensor_noise_std)
+        if sensor_noise_std > 0.0
+        else torch.zeros((4, T, m), dtype=torch.float64)
+    )
+    # Swap both world_b and world_c: indices [0:(+,+), 1:(+,-), 2:(-,+), 3:(-,-)] <-> [3, 2, 1, 0]
+    swap_idx = torch.tensor([3, 2, 1, 0], device=dev, dtype=torch.long)
+
+    def _build_obs(u_traj: torch.Tensor, *, swap_y: bool = False) -> list[dict[str, torch.Tensor]]:
+        u4 = u_traj.unsqueeze(0).expand(4, -1, -1)
+        y_true = torch.einsum("btj,bij->bti", u4, C_all)
+        if swap_y:
+            y_true = y_true[torch.tensor([3, 2, 1, 0])]
+        y_meas = (y_true + noise_seq).to(device=dev, dtype=torch.float32)
+        u_f = u4.to(device=dev, dtype=torch.float32)
+        ages = torch.zeros((4, T, m), device=dev, dtype=torch.float32)
+        if analyzer_period > 1:
+            y_held = y_meas[:, 0].clone()
+            cur_age = torch.zeros((4, m), device=dev, dtype=torch.float32)
+            y_clocked = []
+            for k in range(T):
+                if k == 0 or (k % analyzer_period == 0):
+                    y_held = y_meas[:, k].clone()
+                    cur_age.zero_()
+                else:
+                    cur_age = cur_age + 1.0
+                y_clocked.append(y_held.clone())
+                ages[:, k] = cur_age
+            y_meas = torch.stack(y_clocked, dim=1)
+        one = torch.ones((4, m), device=dev, dtype=torch.float32)
+        zero = torch.zeros_like(one)
+        eye = torch.eye(m, device=dev, dtype=torch.float32).expand(4, -1, -1)
+        rb_known = one if readback_known else zero
+        tgt_final = r_vec.view(1, m).expand(4, m)
+        out = []
+        for k in range(T):
+            p = max(0, k - 1)
+            tgt = tgt_final if k == T - 1 else zero
+            out.append(
+                {
+                    "cv_value": y_meas[:, k] - tgt,
+                    "cv_prev": y_meas[:, p] - tgt,
+                    "cv_target": zero,
+                    "cv_prev_target": zero - tgt,
+                    "cv_lo": -10.0 * one - tgt,
+                    "cv_hi": 10.0 * one - tgt,
+                    "cv_band": one,
+                    "cv_tol": one,
+                    "cv_mask": one,
+                    "cv_is_tracked": one,
+                    "cv_is_zone": zero,
+                    "cv_is_dv": zero,
+                    "cv_known": one,
+                    "cv_age": ages[:, k],
+                    "cv_priority": one,
+                    "dt": torch.ones((4,), device=dev, dtype=torch.float32),
+                    "mv_pos": u_f[:, k],
+                    "mv_prev_pos": u_f[:, p],
+                    "mv_lo": -one,
+                    "mv_hi": one,
+                    "mv_slew": float(mv_slew_limit) * one,
+                    "mv_slew_nom": float(mv_slew_limit) * one,
+                    "mv_achieved": u_f[:, k] if readback_known else zero,
+                    "mv_prev_achieved": u_f[:, p] if readback_known else zero,
+                    "mv_ach_known": rb_known,
+                    "mv_confirmed": one,
+                    "mv_sat": zero,
+                    "mv_mask": one,
+                    "pairing": eye,
+                    "gain_sign": one,
+                }
+            )
+        return out
+
+    j_opt_mean = float(sum(w["J_opt"] for w in worlds) / 4.0)
+    j_nom_mean = float(sum(w["J_nominal"] for w in worlds) / 4.0)
+
+    def _eval_mode(u_traj: torch.Tensor, *, swap_mode: bool = False, clear_mode: bool = False) -> dict[str, Any]:
+        obs_seq = _build_obs(u_traj, swap_y=(swap_mode and swap_scope == "full"))
+        ctl = make_controller()
+        ctl.reset(SimpleNamespace(units="normalized"))
+        for k in range(T - 1):
+            _ = ctl.act(obs_seq[k])
+        if clear_mode:
+            if swap_scope == "belief" and hasattr(ctl, "clear_belief"):
+                ctl.clear_belief()
+            else:
+                ctl.reset(SimpleNamespace(units="normalized"))
+        elif swap_mode and swap_scope == "belief" and hasattr(ctl, "get_belief") and hasattr(ctl, "set_belief"):
+            b_state = ctl.get_belief()
+            if isinstance(b_state, tuple) and len(b_state) == 2:
+                tag, data = b_state
+                if tag == "single" and data is not None:
+                    ctl.set_belief(("single", data.index_select(swap_idx)))
+                elif tag == "chunks" and isinstance(data, list):
+                    ctl.set_belief(("chunks", [bc.index_select(swap_idx) if bc is not None else None for bc in data]))
+            elif b_state is not None and hasattr(b_state, "index_select"):
+                ctl.set_belief(b_state.index_select(swap_idx))
+        obs_last = obs_seq[-1]
+        raw_act = _normalize_action(ctl.act(obs_last), 4, m, dev, torch.float32).clamp(-1.0, 1.0)
+        x_prev = obs_last["mv_pos"]
+        x_exec = torch.minimum(
+            torch.maximum(x_prev + raw_act * obs_last["mv_slew"], obs_last["mv_lo"]),
+            obs_last["mv_hi"],
+        )
+        costs = _mimo_subspace_static_cost(C_all.to(dev), x_exec, r_vec)
+        proj_b = ((x_exec @ b_vec) / float(m)).cpu().tolist()
+        proj_c = ((x_exec @ c_vec) / float(m)).cpu().tolist()
+        j_mean = float(costs.mean().item())
+        return {
+            "J_mean": j_mean,
+            "J_per_world": [float(v) for v in costs.cpu().tolist()],
+            "first_move_regret": j_mean - j_opt_mean,
+            "excess_over_b_only": j_mean - j_nom_mean,
+            "proj_b_per_world": [float(v) for v in proj_b],
+            "proj_c_per_world": [float(v) for v in proj_c],
+            # Optimal c-compensation flips with -world_b * world_c:
+            # indices [0:(+,+), 1:(+,-), 2:(-,+), 3:(-,-)] -> (1-0) and (2-3) share the same sign +2|proj_c*|.
+            "c_sign_flip_gap": 0.5 * ((proj_c[1] - proj_c[0]) + (proj_c[2] - proj_c[3])),
+            "action_world_max_diff": float((x_exec - x_exec[:1]).abs().max().item()),
+            "history_stroke_per_mv": float((u_traj[1:] - u_traj[:-1]).abs().sum().item()) / float(m),
+            "order_stroke_per_mv": float((x_exec - x_prev).abs().mean().item()),
+            "obs_world_max_diff": max(float((o["cv_value"] - o["cv_value"][:1]).abs().max().item()) for o in obs_seq),
+        }
+
+    modes = {
+        "info_real": _eval_mode(info_u),
+        "info_swapped": _eval_mode(info_u, swap_mode=True),
+        "info_cleared": _eval_mode(info_u, clear_mode=True),
+        "blind": _eval_mode(blind_u),
+    }
+    return {
+        "m": m,
+        "split": split,
+        "structure": spec["structure"],
+        "holdout_level": spec["holdout_level"],
+        "ticket_digest": spec["ticket_digest"],
+        "cross_gain": float(cross_gain),
+        "target_scale": float(target_scale),
+        "mv_slew_limit": float(mv_slew_limit),
+        "reference_bounds": {
+            "J_opt_mean": j_opt_mean,
+            "J_b_only_nominal_mean": j_nom_mean,
+            "J_blind_zero": float(worlds[0]["J_zero"]),
+            "restricted_excess": j_nom_mean - j_opt_mean,
+            "relative_saving_vs_b_only": (j_nom_mean - j_opt_mean) / max(j_nom_mean, 1e-12),
+            "opt_proj_c_per_world": [w["opt_proj_c"] for w in worlds],
+        },
+        "blind_obs_max_diff": modes["blind"]["obs_world_max_diff"],
+        "blind_world_action_diff": modes["blind"]["action_world_max_diff"],
+        "modes": modes,
+        "gates": {
+            "zero_blind_leakage": bool(modes["blind"]["action_world_max_diff"] < 1e-6) if sensor_noise_std == 0.0 else True,
+            "beats_b_only_nominal": bool(modes["info_real"]["J_mean"] < j_nom_mean - 1e-6),
+            "falsification_passed": bool(
+                modes["info_real"]["J_mean"] < min(modes["blind"]["J_mean"], modes["info_swapped"]["J_mean"], modes["info_cleared"]["J_mean"])
+            ),
         },
     }
 
@@ -1549,7 +1892,9 @@ __all__ = [
     "audit_mimo_subspace_indep_exc",
     "build_collinear_actuator_pair",
     "build_counterfactual_plant_pair",
+    "build_cross_coupling_decision_holdout",
     "build_mimo_subspace_pair",
+    "run_cross_coupling_decision_falsification",
     "run_five_way_belief_falsification",
     "run_mimo_subspace_falsification",
     "sample_subspace_mode_pair",

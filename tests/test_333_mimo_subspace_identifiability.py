@@ -182,6 +182,7 @@ def test_333_subspace_falsification_runner_and_difficulty_axes() -> None:
             "blind",
             "diag_only",
             "rand_budget",
+            "rand_stroke_matched",
             "irrelevant_target_info",
             "irrelevant_target_blind",
         }

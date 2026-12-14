@@ -11,7 +11,9 @@ from aio.belief_falsify import (
     SUBSPACE_EVAL_STRUCTURES,
     SUBSPACE_MOTHER_STRUCTURES,
     SUBSPACE_TRAIN_STRUCTURES,
+    build_cross_coupling_decision_holdout,
     build_mimo_subspace_pair,
+    run_cross_coupling_decision_falsification,
     run_mimo_subspace_falsification,
     sample_subspace_mode_pair,
     subspace_structure_signature,
@@ -182,3 +184,97 @@ def test_336_all_mother_structures_satisfy_identifiability_proof_and_hflash_pari
             assert max_diff < 1e-5, f"{structure}: blind H-Flash replay leaked diff={max_diff}"
         else:
             assert max_diff > 0.2 * (0.5 / 8.0), f"{structure}: info H-Flash replay diff collapsed={max_diff}"
+
+
+def test_336_cross_coupling_decision_changing_holdout_and_falsification() -> None:
+    """Verify #336 comment-2 follow-up: b -> c cross-coupling holdout preserves elementwise signs,
+    blind prefix invisibility, and H+- Gram match while forcing opposite-sign c-compensation
+    saving ~8.68-8.82% over the best possible b-only scalar policy."""
+    torch.set_num_threads(1)
+
+    # 1. Exact algebraic checks across m in {8, 12, 16, 20}, both train/eval auto structures, with perm & sign flips
+    for m in (8, 12, 16, 20):
+        for phase in ("train", "eval"):
+            for i in range(4):
+                spec = sample_subspace_mode_pair(
+                    m, split=phase, seed=33300 + i, permute_axes=True, flip_signs=bool(i % 2), structure="auto"
+                )
+                hd = build_cross_coupling_decision_holdout(spec, cross_gain=0.30, common_margin=0.50, target_scale=0.25)
+                X = spec["blind_u"]
+                b, c, v = hd["b"], hd["c"], hd["v"]
+                assert abs(float((v @ b).item())) < 1e-12
+                w = hd["worlds"]
+                assert len(w) == 4
+                # Same-wc pair (w[0] vs w[2] and w[1] vs w[3]) have identical C^T C
+                assert float((w[0]["C"].T @ w[0]["C"] - w[2]["C"].T @ w[2]["C"]).abs().max().item()) < 1e-12
+                assert float((w[1]["C"].T @ w[1]["C"] - w[3]["C"].T @ w[3]["C"]).abs().max().item()) < 1e-12
+                # All 4 worlds match identically on blind prefix X
+                y_ref = X @ w[0]["A"].T
+                for wi in w:
+                    H_base = spec["H_pos"] if wi["world_b"] == 1 else spec["H_neg"]
+                    assert float((H_base * wi["C"]).min().item()) > 0.0
+                    assert float((X @ wi["C"].T - y_ref).abs().max().item()) < 1e-12
+                    assert float(wi["x_opt"].abs().max().item()) <= 0.5
+                    assert float(wi["x_nominal"].abs().max().item()) <= 0.5
+                    assert abs(wi["J_nominal"] - 0.018008474576271186) < 1e-9
+                    assert 0.085 < wi["relative_saving"] < 0.090
+                    assert 0.060 < abs(wi["opt_proj_c"]) < 0.070
+                # Opposite c-compensation between world_c=+1 and world_c=-1 for same world_b
+                assert abs(w[0]["opt_proj_c"] + w[1]["opt_proj_c"]) < 1e-11
+                assert abs(w[2]["opt_proj_c"] + w[3]["opt_proj_c"]) < 1e-11
+
+    # 2. Public-obs online ridge-regression probe beats the best possible b-only scalar policy!
+    class _CrossCompProbe:
+        """Public-obs probe estimating the rank-2 response along r and its orthogonal spillover from (U, Y)."""
+
+        def reset(self, info: object) -> None:
+            self.U: list[torch.Tensor] = []
+            self.Y: list[torch.Tensor] = []
+
+        def act(self, o: dict[str, torch.Tensor]) -> torch.Tensor:
+            x, y, r = o["mv_pos"], o["cv_value"], o["cv_target"] - o["cv_prev_target"]
+            if not r.any():
+                self.U.append(x.double().clone())
+                self.Y.append(y.double().clone())
+                return torch.zeros_like(x)
+            if not self.U:
+                return torch.zeros_like(x)
+            U = torch.stack(self.U, dim=1)  # (B, T-1, m)
+            Y = torch.stack(self.Y, dim=1)  # (B, T-1, m)
+            B, _, m = U.shape
+            rd = r.double()
+            rn = rd / rd.norm(dim=-1, keepdim=True).clamp_min(1e-9)
+            proj_u = (U * rn[:, None, :]).sum(dim=-1)  # (B, T-1)
+            energy = proj_u.square().sum(dim=-1)  # (B,)
+            out = torch.zeros_like(x)
+            eye = torch.eye(m, dtype=torch.float64)
+            for bi in range(B):
+                if float(energy[bi].item()) < 1e-6:
+                    continue  # blind history: remain strictly at 0
+                # Solve regularized least-squares around diagonal nominal 0.75 I from public (U, Y) alone
+                Ui, Yi = U[bi], Y[bi]
+                dC = torch.linalg.solve(Ui.T @ Ui + 1e-6 * eye, Ui.T @ (Yi - 0.75 * Ui)).T
+                C_hat = 0.75 * eye + dC
+                x_star = torch.linalg.solve(C_hat.T @ C_hat + 0.25 * eye, C_hat.T @ rd[bi])
+                # Convert desired realized position x_star into normalized slew proposal a = x_star / mv_slew
+                out[bi] = (x_star / o["mv_slew"][bi].double()).clamp(-1.0, 1.0).to(x.dtype)
+            return out
+
+    rep = run_cross_coupling_decision_falsification(
+        _CrossCompProbe,
+        m=8,
+        split="eval",
+        seed=33301,
+        permute_axes=True,
+        flip_signs=False,
+        structure="auto",
+        swap_scope="full",
+    )
+    assert rep["blind_obs_max_diff"] < 1e-6
+    assert rep["blind_world_action_diff"] < 1e-6
+    assert rep["gates"]["zero_blind_leakage"] is True
+    assert rep["gates"]["beats_b_only_nominal"] is True
+    assert rep["gates"]["falsification_passed"] is True
+    assert rep["modes"]["info_real"]["excess_over_b_only"] < -0.001
+    assert abs(rep["modes"]["info_real"]["c_sign_flip_gap"]) > 0.10
+
