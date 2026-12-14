@@ -54,6 +54,229 @@ DEV_VAL_TAU_FLOOR_MIN: float = 0.5
 DEV_VAL_SCORE_MIN: float = -100.0
 DEV_VAL_SCORE_MAX: float = 120.0
 
+DEV_SELECTION_ELIGIBILITY_VERSION: str = "dev-elig-v1"
+_DEV_TERM_REASONS: tuple[str, ...] = ("ok", "invalid_action", "sim_fail", "trip")
+
+
+def dev_selection_eligibility_spec(
+    *,
+    max_invalid_action_units: int = 0,
+    max_sim_fail_units: int = 0,
+    max_trip_rate: Optional[float] = None,
+    require_finite_dev_main: bool = True,
+    require_unit_telemetry: bool = True,
+) -> dict[str, Any]:
+    """Explicit candidate selection eligibility rules persisted alongside dev-val metadata (#278).
+
+    Separates contract violations (non-finite actions while holding control or simulator/numerical
+    failures) from physical process trips so score computation stays intact while disqualifying
+    invalid policies from becoming `best_label` / `best.pt` / `best_dev.pt`.
+    """
+    return {
+        "version": DEV_SELECTION_ELIGIBILITY_VERSION,
+        "max_invalid_action_units": int(max_invalid_action_units),
+        "max_sim_fail_units": int(max_sim_fail_units),
+        "max_trip_rate": (float(max_trip_rate) if max_trip_rate is not None else None),
+        "require_finite_dev_main": bool(require_finite_dev_main),
+        "require_unit_telemetry": bool(require_unit_telemetry),
+    }
+
+
+def evaluate_dev_candidate_eligibility(
+    audit: Optional[Mapping[str, Any]],
+    *,
+    dev_main: Optional[float] = None,
+    rules: Optional[Mapping[str, Any]] = None,
+) -> dict[str, Any]:
+    """Single shared candidate eligibility evaluator used across CLI, rescore, and live training (#278)."""
+    spec = dev_selection_eligibility_spec()
+    if rules is not None:
+        spec.update(dict(rules))
+
+    reasons: list[str] = []
+    if dev_main is None and isinstance(audit, Mapping) and audit.get("dev_main") is not None:
+        try:
+            dev_main = float(audit["dev_main"])
+        except (TypeError, ValueError):
+            dev_main = float("nan")
+    if spec["require_finite_dev_main"]:
+        if dev_main is None or not math.isfinite(float(dev_main)):
+            reasons.append("non_finite_dev_main")
+
+    tracks = audit.get("tracks") if isinstance(audit, Mapping) else None
+    if not isinstance(tracks, Mapping) or not tracks:
+        status = "unknown" if spec["require_unit_telemetry"] else ("eligible" if not reasons else "ineligible")
+        if spec["require_unit_telemetry"]:
+            reasons.append("missing_audit_tracks")
+        return {
+            "eligible": bool(status == "eligible"),
+            "status": status,
+            "reasons": reasons,
+            "rules": spec,
+            "summary": {
+                "total_units": 0,
+                "n_invalid_action_units": None,
+                "n_sim_fail_units": None,
+                "n_trip_units": None,
+                "n_ok_units": None,
+                "invalid_action_rate": None,
+                "sim_fail_rate": None,
+                "trip_rate": None,
+                "worst_unit_loss": None,
+                "per_track": {},
+            },
+        }
+
+    total_units = 0
+    total_invalid = 0
+    total_sim_fail = 0
+    total_trip = 0
+    total_ok = 0
+    worst_loss = -math.inf
+    missing_telemetry_tracks: list[str] = []
+    per_track: dict[str, dict[str, Any]] = {}
+
+    for tname, tr in tracks.items():
+        if not isinstance(tr, Mapping):
+            missing_telemetry_tracks.append(str(tname))
+            continue
+        term_reasons = tr.get("termination_reasons")
+        inv_alive = tr.get("invalid_action_while_alive")
+        first_anom = tr.get("first_anomaly_steps")
+        if (
+            not isinstance(term_reasons, Sequence)
+            or isinstance(term_reasons, (str, bytes))
+            or not isinstance(inv_alive, Sequence)
+            or isinstance(inv_alive, (str, bytes))
+            or not isinstance(first_anom, Sequence)
+            or isinstance(first_anom, (str, bytes))
+            or len(term_reasons) == 0
+            or len(term_reasons) != len(inv_alive)
+            or len(term_reasons) != len(first_anom)
+        ):
+            missing_telemetry_tracks.append(str(tname))
+            continue
+
+        n_u = len(term_reasons)
+        n_inv = sum(1 for r, bad in zip(term_reasons, inv_alive) if str(r) == "invalid_action" or bool(bad))
+        n_sf = sum(1 for r in term_reasons if str(r) == "sim_fail")
+        n_tr = sum(1 for r in term_reasons if str(r) == "trip")
+        n_ok = sum(1 for r in term_reasons if str(r) == "ok")
+        cand_losses = [float(x) for x in (tr.get("candidate_losses") or [])]
+        if cand_losses:
+            tr_worst = max(cand_losses)
+            if math.isfinite(tr_worst):
+                worst_loss = max(worst_loss, tr_worst)
+        total_units += n_u
+        total_invalid += n_inv
+        total_sim_fail += n_sf
+        total_trip += n_tr
+        total_ok += n_ok
+
+        per_track[str(tname)] = {
+            "n_units": n_u,
+            "n_invalid_action_units": n_inv,
+            "n_sim_fail_units": n_sf,
+            "n_trip_units": n_tr,
+            "n_ok_units": n_ok,
+            "trip_rate": round(float(n_tr) / float(max(1, n_u)), 6),
+        }
+        if n_inv > 0:
+            reasons.append(f"{tname}:invalid_action_while_alive({n_inv}/{n_u})")
+        if n_sf > 0:
+            reasons.append(f"{tname}:sim_fail({n_sf}/{n_u})")
+
+    if missing_telemetry_tracks and spec["require_unit_telemetry"]:
+        reasons.append(f"missing_unit_telemetry({','.join(missing_telemetry_tracks)})")
+        return {
+            "eligible": False,
+            "status": "unknown",
+            "reasons": reasons,
+            "rules": spec,
+            "summary": {
+                "total_units": total_units,
+                "n_invalid_action_units": None,
+                "n_sim_fail_units": None,
+                "n_trip_units": None,
+                "n_ok_units": None,
+                "invalid_action_rate": None,
+                "sim_fail_rate": None,
+                "trip_rate": None,
+                "worst_unit_loss": (round(worst_loss, 6) if math.isfinite(worst_loss) else None),
+                "per_track": per_track,
+            },
+        }
+
+    inv_rate = float(total_invalid) / float(max(1, total_units))
+    sf_rate = float(total_sim_fail) / float(max(1, total_units))
+    trip_rate = float(total_trip) / float(max(1, total_units))
+
+    if total_invalid > int(spec["max_invalid_action_units"]):
+        if not any("invalid_action_while_alive" in r for r in reasons):
+            reasons.append(f"invalid_action_while_alive({total_invalid}/{total_units})")
+    if total_sim_fail > int(spec["max_sim_fail_units"]):
+        if not any("sim_fail" in r for r in reasons):
+            reasons.append(f"sim_fail({total_sim_fail}/{total_units})")
+    if spec["max_trip_rate"] is not None and trip_rate > float(spec["max_trip_rate"]) + 1e-12:
+        reasons.append(f"trip_rate_exceeded({trip_rate:.4f}>{float(spec['max_trip_rate']):.4f})")
+
+    eligible = (
+        len(reasons) == 0
+        and total_units > 0
+        and total_invalid <= int(spec["max_invalid_action_units"])
+        and total_sim_fail <= int(spec["max_sim_fail_units"])
+    )
+    return {
+        "eligible": bool(eligible),
+        "status": "eligible" if eligible else "ineligible",
+        "reasons": reasons,
+        "rules": spec,
+        "summary": {
+            "total_units": total_units,
+            "n_invalid_action_units": total_invalid,
+            "n_sim_fail_units": total_sim_fail,
+            "n_trip_units": total_trip,
+            "n_ok_units": total_ok,
+            "invalid_action_rate": round(inv_rate, 6),
+            "sim_fail_rate": round(sf_rate, 6),
+            "trip_rate": round(trip_rate, 6),
+            "worst_unit_loss": (round(worst_loss, 6) if math.isfinite(worst_loss) else None),
+            "per_track": per_track,
+        },
+    }
+
+
+def should_promote_dev_candidate(
+    dev_main: float,
+    incumbent_best_dev: float,
+    eligibility: Mapping[str, Any],
+) -> bool:
+    """Shared promotion gate for live dev-val and historical candidate rescore (#278)."""
+    return bool(eligibility.get("eligible", False)) and math.isfinite(float(dev_main)) and (float(dev_main) > float(incumbent_best_dev))
+
+
+def select_best_dev_candidate(
+    entries: Sequence[Mapping[str, Any]],
+) -> tuple[Optional[str], float, Optional[Mapping[str, Any]]]:
+    """Select the highest-scoring *eligible* candidate from evaluated dev entries (#278)."""
+    best_dev = -1e9
+    best_label: Optional[str] = None
+    best_entry: Optional[Mapping[str, Any]] = None
+    for item in entries:
+        elig = item.get("eligibility")
+        if not isinstance(elig, Mapping):
+            continue
+        score_raw = item.get("dev_main_raw", item.get("dev_main", -1e9))
+        try:
+            score_f = float(score_raw)
+        except (TypeError, ValueError):
+            continue
+        if should_promote_dev_candidate(score_f, best_dev, elig):
+            best_dev = score_f
+            best_label = str(item.get("label"))
+            best_entry = item
+    return best_label, best_dev, best_entry
+
 # Strictly disjoint dev-validation seeds inside DEV_VAL_SEED_RANGE = [900_000, 909_999]
 DEV_VAL_SPECS: tuple[dict[str, Any], ...] = (
     {
@@ -309,8 +532,9 @@ def _run_dev_window(
     is_mech: bool,
     unpaired: bool = False,
     oracle: bool = False,
-) -> tuple[np.ndarray, float]:
-    """Score a single window with the benchmark's action and loss rules, retaining fast mech steps."""
+    return_details: bool = False,
+) -> tuple[Any, ...]:
+    """Score a single window with the benchmark's action and loss rules, retaining per-unit telemetry (#278)."""
     if not oracle and getattr(controller, "PRIVILEGED", False):
         raise PermissionError("A privileged controller cannot be a dev-validation candidate")
     unpaired = not oracle and (unpaired or bool(batch.meta.get("unpaired", False)))
@@ -324,6 +548,14 @@ def _run_dev_window(
     losses = torch.empty((steps, batch.n), device=batch.device, dtype=torch.float64)
     failed = torch.empty_like(losses, dtype=torch.bool)
     tripped = torch.empty_like(failed)
+
+    alive = torch.ones(batch.n, device=batch.device, dtype=torch.bool)
+    first_anom = torch.full((batch.n,), -1, device=batch.device, dtype=torch.long)
+    # 0=ok, 1=invalid_action, 2=sim_fail, 3=trip
+    term_code = torch.zeros(batch.n, device=batch.device, dtype=torch.int64)
+    invalid_action_while_alive = torch.zeros(batch.n, device=batch.device, dtype=torch.bool)
+    post_term_nonfinite_action = torch.zeros(batch.n, device=batch.device, dtype=torch.bool)
+
     for k in range(steps):
         obs = hflash.observe(batch, state, k, units="normalized", unpaired=unpaired)
         if oracle:
@@ -334,15 +566,55 @@ def _run_dev_window(
         else:
             raw_action = controller.act(obs)
         action = _normalize_action(raw_action, batch.n, batch.nmv, batch.device, batch.dtype)
-        bad_action = ~torch.isfinite(action).all(dim=-1)
-        state, out = hflash.step(batch, state, action, k, guard_mode=guard_mode)
+        action_finite = torch.isfinite(action).all(dim=-1)
+        bad_action_alive = alive & (~action_finite)
+        post_term_nonfinite_action = post_term_nonfinite_action | ((~alive) & (~action_finite))
+        # Mask placeholder non-finite proposals emitted strictly AFTER a unit already terminated so
+        # dead-unit placeholders never overwrite an earlier physical trip or corrupt live units (#278).
+        step_action = torch.where((alive | action_finite)[:, None], action, torch.zeros_like(action))
+        state, out = hflash.step(batch, state, step_action, k, guard_mode=guard_mode)
+
+        sim_fail_alive = alive & (~bad_action_alive) & (out.fail | (~torch.isfinite(out.loss)))
+        trip_alive = alive & (~bad_action_alive) & (~sim_fail_alive) & out.trip
+        newly_term = bad_action_alive | sim_fail_alive | trip_alive
+        if bool(newly_term.any().item()):
+            first_anom = torch.where(newly_term, torch.full_like(first_anom, int(k)), first_anom)
+            code_now = torch.where(
+                bad_action_alive,
+                torch.ones_like(term_code),
+                torch.where(sim_fail_alive, torch.full_like(term_code, 2), torch.full_like(term_code, 3)),
+            )
+            term_code = torch.where(newly_term, code_now, term_code)
+            invalid_action_while_alive = invalid_action_while_alive | bad_action_alive
+            alive = alive & (~newly_term)
+
         losses[k] = out.loss
-        failed[k] = out.fail | bad_action | ~torch.isfinite(out.loss)
+        failed[k] = out.fail | bad_action_alive | ~torch.isfinite(out.loss)
         tripped[k] = out.trip
 
     per_unit = window_loss(losses, failed, tripped, batch.k_first)
     safe_pct = 100.0 * float((~(failed | tripped).any(dim=0)).double().mean().item())
-    return per_unit.cpu().numpy(), safe_pct
+    per_unit_np = per_unit.cpu().numpy()
+    if not return_details:
+        return per_unit_np, safe_pct
+
+    tc_list = term_code.cpu().tolist()
+    fa_list = [int(v) if int(v) >= 0 else None for v in first_anom.cpu().tolist()]
+    inv_list = [bool(v) for v in invalid_action_while_alive.cpu().tolist()]
+    post_nf_list = [bool(v) for v in post_term_nonfinite_action.cpu().tolist()]
+    reasons_list = [_DEV_TERM_REASONS[int(c)] for c in tc_list]
+    details = {
+        "termination_reasons": reasons_list,
+        "first_anomaly_steps": fa_list,
+        "action_finite_while_alive": [not b for b in inv_list],
+        "invalid_action_while_alive": inv_list,
+        "post_termination_nonfinite_action": post_nf_list,
+        "n_invalid_action_units": sum(1 for r in reasons_list if r == "invalid_action"),
+        "n_sim_fail_units": sum(1 for r in reasons_list if r == "sim_fail"),
+        "n_trip_units": sum(1 for r in reasons_list if r == "trip"),
+        "n_ok_units": sum(1 for r in reasons_list if r == "ok"),
+    }
+    return per_unit_np, safe_pct, details
 
 
 @torch.no_grad()
@@ -444,13 +716,18 @@ def evaluate_dev_validation(
         t0 = time.time()
         b_run = tr.batch_cpu.to(run_dev)
         ctl = make_controller()
-        ul, safe_pct = _run_dev_window(b_run, ctl, steps=steps, is_mech=is_mech, unpaired=unpaired)
+        ul, safe_pct, unit_det = _run_dev_window(
+            b_run, ctl, steps=steps, is_mech=is_mech, unpaired=unpaired, return_details=True
+        )
 
         tau_f = max(DEV_VAL_TAU_FLOOR_MIN, compute_tau_floor(tr.hold_losses, tr.oracle_losses))
         _, unit_sc, _ = per_unit_recovery(ul, tr.hold_losses, tr.oracle_losses, tau_floor=tau_f)
         unit_sc = np.clip(unit_sc, DEV_VAL_SCORE_MIN, DEV_VAL_SCORE_MAX)
         sc_mean = round(float(np.mean(unit_sc)), 2)
         sc_med = round(float(np.median(unit_sc)), 2)
+        ul_sorted = np.sort(ul)[::-1]
+        k_worst = max(1, min(5, int(math.ceil(0.1 * len(ul_sorted)))))
+        tail_p90 = float(np.percentile(ul, 90)) if len(ul) > 0 else float("nan")
         results[name] = {
             "score": sc_mean,
             "med": sc_med,
@@ -469,6 +746,10 @@ def evaluate_dev_validation(
             "oracle_losses": [round(float(x), 6) for x in tr.oracle_losses.tolist()],
             "candidate_losses": [round(float(x), 6) for x in ul.tolist()],
             "unit_scores": [round(float(x), 4) for x in unit_sc.tolist()],
+            "worst_k_losses": [round(float(x), 6) for x in ul_sorted[:k_worst].tolist()],
+            "tail_p90_loss": round(tail_p90, 6),
+            "failure_loss_gap": round(float(np.mean(ul - tr.hold_losses)), 6),
+            **unit_det,
         }
         if verbose:
             print(
@@ -480,13 +761,15 @@ def evaluate_dev_validation(
             torch.cuda.empty_cache()
 
     dev_main = float(sum(float(weights[nm]) * float(results[nm]["score"]) for nm in results)) if results else -1e9
-    cache.last_audit = {
+    audit_payload: dict[str, Any] = {
         "protocol": DEV_VAL_PROTOCOL,
         "scoring": scoring,
         "dev_main": round(dev_main, 4),
         "batch_digests": {nm: tr_a["batch_sha256"] for nm, tr_a in audit_tracks.items()},
         "tracks": audit_tracks,
     }
+    audit_payload["eligibility"] = evaluate_dev_candidate_eligibility(audit_payload, dev_main=dev_main)
+    cache.last_audit = audit_payload
     return results, dev_main
 
 
@@ -523,9 +806,8 @@ def rescore_dev_candidates(
         track_weights=track_weights,
         unit_scale=unit_scale,
     )
+    eligibility_rules = dev_selection_eligibility_spec()
     entries: list[dict[str, Any]] = []
-    best_dev = -1e9
-    best_label: Optional[str] = None
     for label, make_ctl in candidates:
         if verbose:
             print(f"[dev-rescore] Evaluating candidate: {label}", flush=True)
@@ -541,21 +823,25 @@ def rescore_dev_candidates(
             verbose=verbose,
         )
         audit_copy = copy.deepcopy(cache.last_audit)
+        elig = evaluate_dev_candidate_eligibility(audit_copy, dev_main=dev_main, rules=eligibility_rules)
         entries.append(
             {
                 "label": str(label),
                 "dev_main": round(dev_main, 2),
+                "dev_main_raw": float(dev_main),
+                "eligible": bool(elig["eligible"]),
+                "eligibility": elig,
                 "suites": res,
                 "audit": audit_copy,
             }
         )
-        if dev_main > best_dev:
-            best_dev = dev_main
-            best_label = str(label)
+    best_label, best_dev, _ = select_best_dev_candidate(entries)
     return {
         "protocol": DEV_VAL_PROTOCOL,
         "best_dev_id": current_id,
         "scoring": scoring,
+        "dev_selection_eligibility": eligibility_rules,
+        "has_eligible_candidate": best_label is not None,
         "best_label": best_label,
         "best_dev": round(best_dev, 2) if best_label is not None else -1e9,
         "candidates": entries,
