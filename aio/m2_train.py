@@ -75,6 +75,8 @@ from aio.dev_val import (
     evaluate_dev_validation,
     policy_identity_from_module,
     rescore_checkpoint_paths,
+    resolve_sim_device_tag,
+    resolve_track_sim_device,
     should_promote_dev_candidate,
 )
 from aio.m2_env import (
@@ -180,7 +182,7 @@ def build_train_recipe(
     `--quiet-hours`, `--prefetch-workers`, `--cpu-threads`, etc.).
     """
     amp_effective = bool(args.amp and device.type == "cuda")
-    sim_device_effective = "cpu" if str(args.sim_device) == "cpu" else str(device.type)
+    sim_device_effective = resolve_sim_device_tag(str(args.sim_device), device)
     recipe: dict[str, Any] = {
         "schema": TRAIN_RECIPE_SCHEMA,
         "arch": str(arch).lower(),
@@ -1033,8 +1035,9 @@ def collect_base_and_tree_m2(
     rng: Optional[torch.Generator] = None,
 ) -> dict[str, Any]:
     is_mech = bool(ready.is_mech)
-    # GPU-native Triton single-launch DAG VM makes mechanistic ODE/DAE rollouts 100x+ faster directly on CUDA!
-    sim_dev = torch.device("cpu") if (sim_device == "cpu") else device
+    # GPU-native Triton single-launch DAG VM makes mechanistic ODE/DAE rollouts 100x+ faster directly on CUDA,
+    # while `hybrid` routes synthetic rollouts/DMC onto CPU to avoid consumer-GPU FP64 & sync-loop overhead.
+    sim_dev = resolve_track_sim_device(sim_device, device, is_mech=is_mech)
     batch = ready.batch.to(sim_dev)
     step_gm = "adaptive_fast" if is_mech else "fixed"
     B, ncv, nmv = batch.n, batch.ncv, batch.nmv
@@ -3674,7 +3677,7 @@ def evaluate_aiogym_bench_m2(
             continue
         batches_cpu = track.batches
         t_s0 = time.time()
-        run_batches = batches_cpu if (name.startswith("mech-") or sim_device == "cpu") else [b.to(device) for b in batches_cpu]
+        run_batches = batches_cpu if (name.startswith("mech-") or sim_device in ("cpu", "hybrid")) else [b.to(device) for b in batches_cpu]
         ctl = _make_controller(policy, device=device, amp=amp)
         res = PublicRunner(unpaired=(name == "unpaired-12x5")).run(run_batches, ctl, steps=steps)
         ul = res.unit_losses.detach().cpu().numpy()
@@ -4201,7 +4204,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--cuda-sync-every", type=int, default=8)
     ap.add_argument("--max-branch-chunk", type=int, default=0)
     ap.add_argument("--wddm-yield-ms", type=float, default=0.0)
-    ap.add_argument("--sim-device", type=str, default="auto", choices=["auto", "cpu", "cuda"])
+    ap.add_argument("--sim-device", type=str, default="auto", choices=["auto", "cpu", "cuda", "hybrid"])
     ap.add_argument("--sync-layers", action="store_true", default=False)
     ap.add_argument("--save-every", type=int, default=15)
     ap.add_argument("--gamma", type=float, default=0.992)
@@ -4513,7 +4516,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             allow_unselectable=bool(args.allow_unselectable_bench),
         )
     best_main_id = None
-    dev_device = "cpu" if args.sim_device == "cpu" else device.type
+    dev_device = resolve_sim_device_tag(str(args.sim_device), device)
     dev_scoring_cfg = dev_val_scoring_spec(steps=int(args.dev_val_steps), specs=DEV_VAL_SPECS)
     dev_val_cache = DevValCache(steps=int(args.dev_val_steps))
     if args.dev_val_every > 0:
@@ -4729,9 +4732,10 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     n_pol = sum(p.numel() for p in policy.parameters())
     n_aux = sum(p.numel() for p in aux.parameters())
+    sim_tag = resolve_sim_device_tag(str(args.sim_device), device).upper()
     print(
         f"[{args.name}] device={device} | policy={n_pol/1e6:.2f}M (pure neural, 0 formulas, R={args.plan_iters}) | "
-        f"aux={n_aux/1e6:.2f}M | B={args.batch_4}/{args.batch_12}/{args.batch_24}/{args.batch_48} mech={args.mech_batch}({'CPU' if args.sim_device == 'cpu' else str(device).upper()}) | "
+        f"aux={n_aux/1e6:.2f}M | B={args.batch_4}/{args.batch_12}/{args.batch_24}/{args.batch_48} mech={args.mech_batch}(sim={sim_tag}) | "
         f"tree K={args.fork_k} H={args.fork_horizon}/{args.fork_horizon_48} tail_mask={args.tail_mask_steps} | "
         f"{args.opt} lr={args.lr} | mode={active_resume_mode} branch={branch_id} | quiet='{args.quiet_hours}' | out={out_dir}",
         flush=True,
