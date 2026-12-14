@@ -47,18 +47,33 @@ def _mix(x: torch.Tensor) -> torch.Tensor:
     return x ^ _shr(x, 31)
 
 
-def compute_row_key(seed: Union[int, torch.Tensor], b: int, device: Union[str, torch.device]) -> torch.Tensor:
-    """Precompute per-episode SplitMix64 row keys `(b,)` int64 on `device` (cached on `ProcessBatch`)."""
+def expand_unit_seeds(seed: Union[int, torch.Tensor], b: int, device: Union[str, torch.device]) -> torch.Tensor:
+    """Resolve a batch `seed` (scalar int, 1-element tensor, or per-unit vector) into per-unit `(b,)` int64 seeds.
+
+    Canonical expansion shared by `compute_row_key` and `ProcessBatch.select_units`:
+      - Scalar `int` seed expands to `seed + _mix(0..b-1)` for any `b >= 1`.
+      - 1-element `Tensor` seed expands to `seed[0] + _mix(0..b-1)` only when `b > 1`.
+      - 1-element `Tensor` seed on `b == 1` is already a per-unit seed and is preserved verbatim.
+      - Length-`b` `Tensor` seed is preserved verbatim.
+    """
     dev = torch.device(device)
+    b = int(b)
     if isinstance(seed, torch.Tensor):
         s_vec = seed.to(dev, torch.int64).reshape(-1)
         if s_vec.numel() == 1 and b > 1:
             rows = torch.arange(b, dtype=torch.int64, device=dev)
-            return _mix(s_vec.expand(b) + _mix(rows))
-        return _mix(s_vec)
+            return s_vec.expand(b) + _mix(rows)
+        if s_vec.numel() != b:
+            raise ValueError(f"seed tensor has {s_vec.numel()} elements, expected 1 or {b}")
+        return s_vec
     s_scalar = _s64(int(seed))
     rows = torch.arange(b, dtype=torch.int64, device=dev)
-    return _mix(torch.full((b,), s_scalar, dtype=torch.int64, device=dev) + _mix(rows))
+    return torch.full((b,), s_scalar, dtype=torch.int64, device=dev) + _mix(rows)
+
+
+def compute_row_key(seed: Union[int, torch.Tensor], b: int, device: Union[str, torch.device]) -> torch.Tensor:
+    """Precompute per-episode SplitMix64 row keys `(b,)` int64 on `device` (cached on `ProcessBatch`)."""
+    return _mix(expand_unit_seeds(seed, b, device))
 
 
 def _hash_coords(
