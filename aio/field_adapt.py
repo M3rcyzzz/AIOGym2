@@ -2163,7 +2163,7 @@ def _report_from_dict(d: Mapping[str, Any]) -> FieldAdaptReport:
         val_reused_samples_verified=bool(d.get("val_reused_samples_verified", True)),
         val_ancestor_trained_samples=int(d["val_ancestor_trained_samples"]),
         val_conflicting_records=copy.deepcopy(list(d.get("val_conflicting_records", ()))),
-        action_evidence_verified=bool(d.get("action_evidence_verified", True)),
+        action_evidence_verified=bool(d.get("action_evidence_verified", False)),
         action_excitation_max=float(d.get("action_excitation_max", 0.0)),
         val_mean_delta_a=float(d.get("val_mean_delta_a", 0.0)),
         val_max_delta_a=float(d.get("val_max_delta_a", 0.0)),
@@ -3860,11 +3860,8 @@ class OnlineFieldLearner:
                     if not bool(col_m.any().item()):
                         continue
                     a_col = ep_tr.a_can[b_i, :, m_i][col_m]
-                    u_col = ep_tr.mv_obs[b_i, :, m_i, 0][col_m]
                     if a_col.numel() > 1:
                         u_exc = max(u_exc, float((a_col.max() - a_col.min()).item()))
-                    if u_col.numel() > 1:
-                        u_exc = max(u_exc, float((u_col.max() - u_col.min()).item()))
                 action_exc_max = max(action_exc_max, u_exc)
                 if u_exc > min_act_var:
                     tr_excited_units += 1

@@ -127,6 +127,7 @@ def _calm_input_sequences(
     else:
         xv_cur = st.xv
         xv_list: list[torch.Tensor] = []
+        early_tail: Optional[torch.Tensor] = None
         c_seat = c["c_seat"] if has_cseat else None
         for j in range(P):
             ua_j = ua_seq[:, j]
@@ -137,12 +138,12 @@ def _calm_input_sequences(
             xv_list.append(xv_cur)
             if j >= 8 and j < P - 1 and (j % 8 == 7):
                 if not bool(((ua_seq[:, j + 1 :] - ua_j[:, None, :]).abs() > 1e-7).any()):
-                    xv_list.append(xv_cur[:, None, :].expand(B, P - 1 - j, nmv))
+                    early_tail = xv_cur[:, None, :].expand(B, P - 1 - j, nmv)
                     break
-        if len(xv_list) == P:
+        if early_tail is None:
             xv_seq = torch.stack(xv_list, dim=1)
         else:
-            xv_seq = torch.cat((torch.stack(xv_list[:-1], dim=1), xv_list[-1]), dim=1)
+            xv_seq = torch.cat((torch.stack(xv_list, dim=1), early_tail), dim=1)
 
     q_raw = valve_flow(xv_seq, P0["gam"][:, None, :], mvf[:, None, :])
     ue_seq = (
