@@ -495,3 +495,32 @@ def test_classical_siso_equilibrium_initial_state_single_vs_batched_and_legacy_c
         assert det_eq["per_case"][kind]["hold_init_recovery_mae"] == 0.0
         assert det_eq["per_case"][kind]["tracking_mae"] >= 0.0
         assert det_eq["per_case"][kind]["load_mae"] >= 0.0
+
+
+def test_240_scale_stratified_large_mv_mechanistic_sampling() -> None:
+    """#240: 48x20 mechanistic batches must draw 12-MV/16-MV coupled plantwide complexes heavily with zero eval leakage."""
+    from aio.m2_env import ALLOWED_MECH_TRAIN, HF_PLANT_REGISTRY, OmniPathologyEnvFactory
+    from hflash.bench.suites import MECH_HELDOUT_FAMILIES, MECH_INDUSTRIAL_FAMILIES
+
+    assert "plantwide_rxn_utility" in ALLOWED_MECH_TRAIN and HF_PLANT_REGISTRY["plantwide_rxn_utility"].nmv == 12
+    assert "plantwide_dual_train" in ALLOWED_MECH_TRAIN and HF_PLANT_REGISTRY["plantwide_dual_train"].nmv == 16
+    assert set(ALLOWED_MECH_TRAIN).isdisjoint(set(MECH_HELDOUT_FAMILIES) | set(MECH_INDUSTRIAL_FAMILIES))
+
+    fac = OmniPathologyEnvFactory(
+        batch_by_size={(12, 5): 8, (24, 10): 8, (48, 20): 4},
+        mech_batch=8,
+        mech_prob=1.0,
+        mech_drift_prob=0.0,
+        base_seed=20_265_001,
+    )
+    active_mvs: list[int] = []
+    for _ in range(12):
+        rb = fac.build_one(force_mech=True, force_dims=(48, 20))
+        assert rb.is_mech and rb.batch.ncv == 48 and rb.batch.nmv == 20
+        m_cnts = rb.batch.c["mvm"].sum(dim=-1).round().long().tolist()
+        active_mvs.extend(m_cnts)
+    frac_ge_6 = sum(1 for m in active_mvs if m >= 6) / len(active_mvs)
+    frac_ge_12 = sum(1 for m in active_mvs if m >= 12) / len(active_mvs)
+    assert frac_ge_6 >= 0.60, f"Expected >=60% units with >=6 active MVs on 48x20 mech, got {frac_ge_6:.2f}"
+    assert frac_ge_12 >= 0.35, f"Expected >=35% units with >=12 active MVs on 48x20 mech, got {frac_ge_12:.2f}"
+
