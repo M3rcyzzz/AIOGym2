@@ -418,6 +418,7 @@ def _step_one_mech_group(
             return_trip_info=True,
         )
         tr = t_audit.hit
+        unres = ~t_audit.resolved
     else:
         x, yb = m.advance(
             mx[i, : m.nx],
@@ -427,8 +428,9 @@ def _step_one_mech_group(
             return_y=True,
         )
         tr = m.tripped(yb) if m.trips else None
+        unres = None
     vb = (yb - g.rlo) / g.rspan.clamp_min(1e-12)
-    return g, x, vb, tr
+    return g, x, vb, tr, unres
 
 
 @torch.no_grad()
@@ -441,22 +443,25 @@ def _advance_mech_groups(
     guard_mode: Literal["adaptive", "adaptive_fast", "static_guarded", "fixed"] = "adaptive",
     din_shift: Optional[torch.Tensor] = None,
     trip_check: Literal["endpoint", "intra_step"] = "endpoint",
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     ncv = batch.ncv
     n, mx = batch.n, st.mx
     vm = torch.zeros(n, ncv + 1, dtype=buf.dtype, device=buf.device)
     trip = torch.zeros(n, dtype=torch.bool, device=buf.device)
+    trip_unres = torch.zeros(n, dtype=torch.bool, device=buf.device) if trip_check == "intra_step" else None
     groups = batch.mech_groups
     # Run groups sequentially on CPU: PyTorch's small-op DAG interpreter holds the Python GIL
     # heavily, so ThreadPoolExecutor causes ~15x GIL + set_num_threads thrashing across groups.
     for g in groups:
-        g, x, vb, tr = _step_one_mech_group(g, batch, mx, buf, seg, k, guard_mode, din_shift, trip_check=trip_check)
+        g, x, vb, tr, unres = _step_one_mech_group(g, batch, mx, buf, seg, k, guard_mode, din_shift, trip_check=trip_check)
         i, m = g.idx, g.m
         if tr is not None:
             trip = trip.index_put((i,), tr)
+        if trip_unres is not None and unres is not None:
+            trip_unres = trip_unres.index_put((i,), unres)
         vm = vm.index_put((i[:, None].expand_as(g.orow), g.orow), vb)
         mx = mx.index_copy(0, i, torch.nn.functional.pad(x, (0, mx.shape[1] - m.nx)))
-    return vm[:, :ncv], mx, trip
+    return vm[:, :ncv], mx, trip, trip_unres
 
 
 @torch.no_grad()
@@ -630,8 +635,11 @@ def step_linear(
 
         mx = st.mx
         trip = torch.zeros(n, dtype=torch.bool, device=batch.device)
+        trip_unres: Optional[torch.Tensor] = (
+            torch.zeros(n, dtype=torch.bool, device=batch.device) if trip_check == "intra_step" else None
+        )
         if batch.mech_groups:
-            vm, mx, trip = _advance_mech_groups(
+            vm, mx, trip, trip_unres = _advance_mech_groups(
                 batch, st, buf, seg, k, guard_mode=guard_mode, din_shift=P.get("din_shift"), trip_check=trip_check
             )
             mr = c["mrow"] > 0
@@ -781,5 +789,6 @@ def step_linear(
             viol=viol,
             zlo=zlo,
             zhi=zhi,
+            trip_unresolved=trip_unres,
         )
         return new_st, out

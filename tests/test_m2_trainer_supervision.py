@@ -494,27 +494,33 @@ def test_246_scale_consistent_oracle_query_on_zone_width_change() -> None:
                 stuck, rate = m2_env._active_actuator_faults(f)
                 active = c["mvm"] * (~stuck)
                 r = ref.clamp_min(1e-12)
-                z = deepcopy(self._solver).solve(
-                    (self._yf[:, 1:] - goal[:, None]) / r[:, None],
-                    y_target=torch.zeros_like(goal),
-                    cv_is_tracked=c["trk"],
-                    cv_is_zone=c["zon"],
-                    cv_priority=t["cvw"],
-                    cv_mask=c["rowm"],
-                    z_lo=(t["lo"] - goal) / r,
-                    z_hi=(t["hi"] - goal) / r,
-                    u_lo_rel=(t["ulo"] - x.u) / s,
-                    u_hi_rel=(t["uhi"] - x.u) / s,
-                    mv_mask=active,
-                    slew_scale=rate,
+                bkt_idx, slv_u, yf_u = next(
+                    (idx_g, slv_g, bkt["yf"])
+                    for (idx_g, slv_g), bkt in zip(self._solvers, self._bucket_free)
+                    if i_u in idx_g.tolist()
+                )
+                loc_u = bkt_idx.tolist().index(i_u)
+                z = deepcopy(slv_u).solve(
+                    (yf_u[:, 1:] - goal[bkt_idx, None]) / r[bkt_idx, None],
+                    y_target=torch.zeros_like(goal[bkt_idx]),
+                    cv_is_tracked=c["trk"][bkt_idx],
+                    cv_is_zone=c["zon"][bkt_idx],
+                    cv_priority=t["cvw"][bkt_idx],
+                    cv_mask=c["rowm"][bkt_idx],
+                    z_lo=(t["lo"][bkt_idx] - goal[bkt_idx]) / r[bkt_idx],
+                    z_hi=(t["hi"][bkt_idx] - goal[bkt_idx]) / r[bkt_idx],
+                    u_lo_rel=(t["ulo"][bkt_idx] - x.u[bkt_idx]) / s[bkt_idx],
+                    u_hi_rel=(t["uhi"][bkt_idx] - x.u[bkt_idx]) / s[bkt_idx],
+                    mv_mask=active[bkt_idx],
+                    slew_scale=rate[bkt_idx],
                     full_plan=True,
                 )
-                u = (x.u + z[:, 0] * s).clamp(t["ulo"], t["uhi"])
-                v = ((u - x.u) / (s * rate).clamp_min(1e-12)).clamp(-1, 1) * active
+                u = (x.u[bkt_idx] + z[:, 0] * s[bkt_idx]).clamp(t["ulo"][bkt_idx], t["uhi"][bkt_idx])
+                v = ((u - x.u[bkt_idx]) / (s[bkt_idx] * rate[bkt_idx]).clamp_min(1e-12)).clamp(-1, 1) * active[bkt_idx]
                 if batch.mv_perm is not None:
-                    v = m2_env.permute_action(v, batch.mv_perm)
-                consistent = (v.float() * sign * mm).nan_to_num().clamp(-1, 1)
-                diff = float((a[i_u] - consistent[i_u]).abs().max().item())
+                    v = m2_env.permute_action(v, batch.mv_perm[bkt_idx])
+                consistent = (v.float() * sign[bkt_idx] * mm[bkt_idx]).nan_to_num().clamp(-1, 1)
+                diff = float((a[i_u] - consistent[loc_u]).abs().max().item())
                 checked.append((k, diff))
                 assert diff < 1e-5
             return a, plan
@@ -640,4 +646,38 @@ def test_167_equivariant_unpaired_probe_and_tied_symmetry_awr_masking() -> None:
         amp=False, device=cpu,
     )
     assert st_p["l_awr"] > 0.0 and st_p["rl_gn"] > 0.0
+
+
+def test_256_per_unit_oracle_horizon_and_free_response_neighbor_invariance() -> None:
+    """#256: Oracle action & plan targets for unit i must be invariant to batch neighbors' horizons/warps."""
+    from aio.m2_net import encode_public_obs_m2
+
+    torch.set_num_threads(1)
+    cpu = torch.device("cpu")
+    b, = build_suite_batches("synth-48x20", n_units=16, n_windows=1, seed=503001, device="cpu")
+
+    def _roll_oracle(unit_ids: list[int]):
+        q = b.select_units(unit_ids)
+        st = hflash.reset(q)
+        orc = AdaptiveCausalOracleM2(horizon=80)
+        z0 = torch.zeros((q.n, q.nmv), dtype=q.dtype)
+        acts, plans = [], []
+        for k in range(13):
+            obs = hflash.observe(q, st, k, units="normalized", unpaired=False)
+            *_, mm, sign = encode_public_obs_m2(obs, z0, device=cpu, dtype=torch.float32, units="normalized")
+            a_c, p_c = orc.query(q, st, k, sign, mm)
+            acts.append(a_c[0].clone())
+            plans.append(p_c[0].clone())
+            st, _ = hflash.step(q, st, z0, k)
+        return torch.stack(acts), torch.stack(plans), orc._eff_h_vec.tolist()
+
+    a_solo, p_solo, h_solo = _roll_oracle([2])
+    a_n1, p_n1, h_n1 = _roll_oracle([2, 1])
+    a_n0, p_n0, h_n0 = _roll_oracle([2, 0])
+    assert h_solo == [80] and h_n1 == [80, 80] and h_n0 == [80, 160]
+    assert float((a_n1 - a_n0).abs().max().item()) < 1e-5
+    assert float((p_n1 - p_n0).abs().max().item()) < 1e-5
+    assert float((a_solo - a_n0).abs().max().item()) < 1e-5
+    assert float((p_solo - p_n0).abs().max().item()) < 1e-5
+
 

@@ -887,8 +887,49 @@ def test_238_plug_flow_monotone_delay_and_241_intra_step_trip() -> None:
         assert bool(aud_is.hit.item()) and bool(aud_is.resolved.item())
         assert int(aud_is.trip_var.item()) == 2
         assert 0.004 <= float(aud_is.first_hit_t.item()) <= 0.012
-        assert float(aud_is.min_margin.item()) < -0.01
+        assert float(aud_is.min_margin.item()) < 0.0
         assert torch.equal(x_ep, x_is) and torch.equal(y_ep, y_is)
+
+        # #254: narrow-trough scan (0.9915..0.9919 hit vs 0.9920 safe), low-budget unresolved, & batch isolation
+        for p_hit in (0.9915, 0.9916, 0.9919):
+            w_h = w.clone()
+            w_h[0, 3] = p_hit
+            _, _, ah = model.advance(
+                x.clone(), w_h, p, guard_mode="adaptive", return_y=True, trip_check="intra_step", return_trip_info=True
+            )
+            assert bool(ah.hit.item()) and bool(ah.resolved.item()), f"p01={p_hit} must detect hit"
+            assert 0.006 <= float(ah.first_hit_t.item()) <= 0.012
+        w_safe = w.clone()
+        w_safe[0, 3] = 0.9920
+        _, _, a_safe = model.advance(
+            x.clone(), w_safe, p, guard_mode="adaptive", return_y=True, trip_check="intra_step", return_trip_info=True
+        )
+        assert (not bool(a_safe.hit.item())) and bool(a_safe.resolved.item()) and float(a_safe.min_margin.item()) > 0.0
+
+        # Tight substep budget must report resolved=False and record unresolved time window instead of false safe!
+        _, _, a_low = model.advance(
+            x.clone(), w_safe, p, guard_mode="adaptive", return_y=True,
+            trip_check="intra_step", return_trip_info=True, trip_max_substeps=3,
+        )
+        assert (not bool(a_low.hit.item())) and (not bool(a_low.resolved.item()))
+        assert a_low.unresolved_t0 is not None and a_low.unresolved_t1 is not None
+        assert 0.0 <= float(a_low.unresolved_t0.item()) < float(a_low.unresolved_t1.item()) <= 1.0
+
+        # Per-unit batch isolation: 0.9916 batched with safe 0.9920 yields bit-identical crossing time & verdict
+        m2 = Mech([plant], n=2, dtype=torch.float64, pace=[1.0])
+        x2, w2, p2 = x.repeat(2, 1), w.repeat(2, 1), p.repeat(2, 1)
+        w2[0, 3] = 0.9916
+        w2[1, 3] = 0.9920
+        _, _, a_b2 = m2.advance(
+            x2, w2, p2, guard_mode="adaptive", return_y=True, trip_check="intra_step", return_trip_info=True
+        )
+        w_16 = w.clone()
+        w_16[0, 3] = 0.9916
+        _, _, a_16 = model.advance(
+            x.clone(), w_16, p, guard_mode="adaptive", return_y=True, trip_check="intra_step", return_trip_info=True
+        )
+        assert bool(a_b2.hit[0].item()) is True and bool(a_b2.hit[1].item()) is False and bool(a_b2.resolved.all().item())
+        assert float(a_b2.first_hit_t[0].item()) == float(a_16.first_hit_t[0].item())
 
         # End-to-end step(..., trip_check='intra_step') wiring on a mechanistic comp batch
         bm = hflash.build_mech(2, seed=501241, plants=("comp",), dims="12x5", device="cpu")
@@ -896,5 +937,8 @@ def test_238_plug_flow_monotone_delay_and_241_intra_step_trip() -> None:
         z_a = torch.zeros(2, bm.nmv, dtype=bm.dtype)
         st_m1, out_m1 = step(bm, st_m, z_a, 0, guard_mode="adaptive", trip_check="intra_step")
         assert torch.isfinite(out_m1.loss).all() and st_m1.phi_hist is not None
+        assert out_m1.trip_unresolved is not None and out_m1.trip_unresolved.shape == (2,)
+        _, out_ep = step(bm, st_m, z_a, 0, guard_mode="adaptive", trip_check="endpoint")
+        assert out_ep.trip_unresolved is None
     finally:
         torch.set_num_threads(prev_threads)

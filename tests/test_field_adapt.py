@@ -4215,7 +4215,7 @@ def test_field_adapt_separates_action_evidence_and_blocks_zero_action_promotion(
         x = torch.ones(1, 1)
         z = torch.zeros_like(x)
 
-        def _make_resting_ep(u_const: float = 0.0):
+        def _make_resting_ep(u_const: float = 0.0, hi_drop: float = 0.0):
             u_t = torch.full((1, 1), float(u_const))
             rec = FieldTelemetryRecorder(
                 units="physical",
@@ -4244,7 +4244,7 @@ def test_field_adapt_separates_action_evidence_and_blocks_zero_action_promotion(
                     mv_pos=u_t,
                     mv_prev_pos=u_t,
                     mv_lo=-x,
-                    mv_hi=x,
+                    mv_hi=x * (1.0 - hi_drop * (k >= 35)),
                     mv_slew=0.1 * x,
                     mv_mask=x,
                     pairing=x[..., None],
@@ -4253,8 +4253,10 @@ def test_field_adapt_separates_action_evidence_and_blocks_zero_action_promotion(
                 rec.record(fr, z, step_index=k)
             return rec.build_episode(), fr
 
-        for u_c in (0.0, 0.45):
-            ep, fr80 = _make_resting_ep(u_c)
+        # Fixed limits (u=0, u=0.45) AND MV upper-limit change (1.0 -> 0.9 / 0.5 / 0.99 at k=35, #257)
+        # must ALL report action_excitation_max == 0.0 and block promotion!
+        for u_c, hd in ((0.0, 0.0), (0.45, 0.0), (0.0, 0.1), (0.0, 0.5), (0.0, 0.01)):
+            ep, fr80 = _make_resting_ep(u_c, hi_drop=hd)
             torch.manual_seed(929)
             net = AIOM2Net(
                 d=32, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2, window=64, lags=(1, 2, 4, 8, 12), max_lag=12
@@ -4307,6 +4309,13 @@ def test_field_adapt_separates_action_evidence_and_blocks_zero_action_promotion(
             raise AssertionError("Expected IdempotencyConflictError when flipping require_action_evidence")
         except IdempotencyConflictError:
             pass
+
+        # Legacy report dict missing action_evidence_verified must deserialize as False (unverified, #257)
+        from aio.field_adapt import _report_from_dict, _report_to_dict
+
+        leg_d = _report_to_dict(rep_opt)
+        leg_d.pop("action_evidence_verified", None)
+        assert _report_from_dict(leg_d).action_evidence_verified is False
     finally:
         torch.set_num_threads(prev_threads)
 

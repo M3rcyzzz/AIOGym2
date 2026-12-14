@@ -41,8 +41,10 @@ class TripAudit:
     first_hit_t: torch.Tensor  # (n,) float: earliest crossing time in [0, pace] (NaN if no hit)
     trip_var: torch.Tensor     # (n,) long: output channel index of earliest crossing (-1 if no hit)
     min_margin: torch.Tensor   # (n,) float: minimum signed margin across interlocks (< 0 iff violated)
-    resolved: torch.Tensor     # (n,) bool: True when the full interval [0, pace] was resolved cleanly
+    resolved: torch.Tensor     # (n,) bool: True iff a hit was found OR [0, pace] was certified safe
     mode: str                  # "endpoint" | "intra_step"
+    unresolved_t0: Optional[torch.Tensor] = None  # (n,) float: start of unresolved subinterval (NaN if resolved)
+    unresolved_t1: Optional[torch.Tensor] = None  # (n,) float: end of unresolved subinterval (NaN if resolved)
 STATS = None                     # optional list to collect plain-step error estimates (n,)
 _PACKED_CACHE: dict = {}         # bounded cache of Packed tables keyed by table identities & device/dtype
 _PACKED_CACHE_MAX = 512
@@ -940,18 +942,35 @@ class Mech:
         return torch.where(active[:, None], x1, x)
 
     @torch.no_grad()
-    def _check_intra_step_trip(self, x0, w, p, S_acc, y_end, *, max_substeps: int = 80) -> TripAudit:
-        """Continuous intra-step interlock monitor over `[0, pace]` along an accepted trajectory (#241)."""
+    def _trip_margin_slope(self, x, w, p, m_cur, tau_u):
+        """Instantaneous directional time-derivative dm/dt along continuous ODE flow (per-unit, #254)."""
+        if self.alg:
+            return None
+        r = self.r
+        f_cur = self.f(x, w, p)
+        dif = (r["mass"] > 0).to(x.dtype)
+        dx_dt = (f_cur / r["mass"].clamp_min(1e-12)) * dif
+        eps = (1e-6 * tau_u).clamp(1e-9, 1e-5)
+        x_eps = torch.minimum(torch.maximum(x + eps[:, None] * dx_dt, r["xlo"]), r["xhi"])
+        m_eps, _ = self._trip_margins(self.y(x_eps, w, p))
+        return ((m_eps - m_cur) / eps).nan_to_num(0.0, 0.0, 0.0)
+
+    @torch.no_grad()
+    def _check_intra_step_trip(self, x0, w, p, S_acc, y_end, *, max_substeps: int = 256) -> TripAudit:
+        """Per-unit certified continuous intra-step interlock monitor over `[0, pace]` (#241, #254)."""
         n = x0.shape[0]
         dev, dt = x0.device, x0.dtype
+        nan_v = torch.full((n,), float("nan"), dtype=dt, device=dev)
         if not self.trips:
             return TripAudit(
                 hit=torch.zeros(n, dtype=torch.bool, device=dev),
-                first_hit_t=torch.full((n,), float("nan"), dtype=dt, device=dev),
+                first_hit_t=nan_v,
                 trip_var=torch.full((n,), -1, dtype=torch.long, device=dev),
                 min_margin=torch.full((n,), INF, dtype=dt, device=dev),
                 resolved=torch.ones(n, dtype=torch.bool, device=dev),
                 mode="intra_step",
+                unresolved_t0=nan_v.clone(),
+                unresolved_t1=nan_v.clone(),
             )
 
         r = self.r
@@ -959,69 +978,179 @@ class Mech:
         y0 = self.y(x0, w, p)
         m_prev, v_prev = self._trip_margins(y0)
         hit = m_prev < 0.0
-        first_hit_t = torch.where(hit, torch.zeros(n, dtype=dt, device=dev), torch.full((n,), float("nan"), dtype=dt, device=dev))
+        first_hit_t = torch.where(hit, torch.zeros(n, dtype=dt, device=dev), nan_v.clone())
         trip_var = torch.where(hit, v_prev, torch.full((n,), -1, dtype=torch.long, device=dev))
         min_margin = m_prev.clone()
 
-        # Estimate local fastest differential mode time-scale to resolve fast boundary-layer transients
+        # Per-unit initial fast timescale estimate (independent of batch neighbors)
         _, J0 = self.fj(x0, w, p)
         dif = (r["mass"] > 0).to(dt)
         rate_max = ((J0.abs().sum(dim=-1) / r["mass"].clamp_min(1e-12)) * dif).amax(dim=-1)
         tau_fast = 1.0 / rate_max.clamp_min(1e-6)
-        h_acc = pace / float(max(int(S_acc), 8))
-        dt_cur = torch.minimum(h_acc, (0.20 * tau_fast).clamp_min(pace / 2000.0))
+        h_max_u = pace / 8.0
+        h_min_u = (pace * 1e-6).clamp_min(1e-12)
+        dt_cur = torch.minimum(h_max_u, (0.15 * tau_fast).clamp(h_min_u, h_max_u))
 
         t_cur = torch.zeros(n, dtype=dt, device=dev)
         x_cur = x0.clone()
-        prev_dm = torch.zeros(n, dtype=dt, device=dev)
+        cum_err = torch.zeros(n, dtype=dt, device=dev)
+        has_unres = torch.zeros(n, dtype=torch.bool, device=dev)
+        unres_t0 = nan_v.clone()
+        unres_t1 = nan_v.clone()
 
-        for _ in range(max(16, int(max_substeps))):
+        n_iters = max(1, int(max_substeps))
+        for _ in range(n_iters):
             rem = (pace - t_cur).clamp_min(0.0)
-            active = rem > (1e-9 * pace.clamp_min(1e-12))
+            active = (~hit) & (rem > (1e-9 * pace.clamp_min(1e-12)))
             if not bool(active.any()):
                 break
             dt_step = torch.where(active, torch.minimum(dt_cur, rem), torch.zeros_like(dt_cur))
-            x_nxt = self._ros2_single_step(x_cur, w, p, dt_step[:, None], static=False)
-            y_nxt = self.y(x_nxt, w, p)
-            m_nxt, v_nxt = self._trip_margins(y_nxt)
+            half_step = 0.5 * dt_step
 
-            min_margin = torch.where(active, torch.minimum(min_margin, m_nxt), min_margin)
-            newly_hit = active & (~hit) & (m_nxt < 0.0)
-            if bool(newly_hit.any()):
-                denom = (m_prev.clamp_min(0.0) - m_nxt).clamp_min(1e-12)
-                frac = (m_prev.clamp_min(0.0) / denom).clamp(0.0, 1.0)
-                t_cross = t_cur + frac * dt_step
-                first_hit_t = torch.where(newly_hit, t_cross, first_hit_t)
-                trip_var = torch.where(newly_hit, v_nxt, trip_var)
-                hit = hit | newly_hit
+            # One full step vs two half-steps gives BOTH Richardson ODE accuracy AND midpoint extremum resolution
+            x_b1 = self._ros2_single_step(x_cur, w, p, dt_step[:, None], static=False)
+            x_m = self._ros2_single_step(x_cur, w, p, half_step[:, None], static=False)
+            x_b2 = self._ros2_single_step(x_m, w, p, half_step[:, None], static=False)
 
-            # Same-sign dip refinement: check midpoint whenever margin turns upward after dipping or runs thin
-            dm = m_nxt - m_prev
-            turned = (prev_dm < 0.0) & (dm > 0.0)
-            near_lim = torch.minimum(m_prev, m_nxt) < 0.25 * (m_prev.abs() + 0.1)
-            need_mid = active & (~hit) & (dt_step > 0.25 * tau_fast) & (turned | near_lim)
-            if bool(need_mid.any()):
-                dt_mid = torch.where(need_mid, 0.5 * dt_step, torch.zeros_like(dt_step))
-                x_mid = self._ros2_single_step(x_cur, w, p, dt_mid[:, None], static=False)
-                y_mid = self.y(x_mid, w, p)
-                m_mid, v_mid = self._trip_margins(y_mid)
-                min_margin = torch.where(need_mid, torch.minimum(min_margin, m_mid), min_margin)
-                mid_hit = need_mid & (~hit) & (m_mid < 0.0)
-                if bool(mid_hit.any()):
-                    denom_m = (m_prev.clamp_min(0.0) - m_mid).clamp_min(1e-12)
-                    frac_m = (m_prev.clamp_min(0.0) / denom_m).clamp(0.0, 1.0)
-                    first_hit_t = torch.where(mid_hit, t_cur + frac_m * dt_mid, first_hit_t)
-                    trip_var = torch.where(mid_hit, v_mid, trip_var)
-                    hit = hit | mid_hit
+            m_b1, _ = self._trip_margins(self.y(x_b1, w, p))
+            m_m, v_m = self._trip_margins(self.y(x_m, w, p))
+            m_b2, v_b2 = self._trip_margins(self.y(x_b2, w, p))
+            e_loc = (m_b2 - m_b1).abs() / 3.0
+            if not self.alg:
+                x_adv = torch.minimum(torch.maximum((4.0 * x_b2 - x_b1) / 3.0, r["xlo"]), r["xhi"])
+                m_adv, v_adv = self._trip_margins(self.y(x_adv, w, p))
+            else:
+                x_adv = x_b2
+                m_adv, v_adv = m_b2, v_b2
 
-            t_cur = t_cur + dt_step
-            x_cur = x_nxt
-            prev_dm = torch.where(active, dm, prev_dm)
-            m_prev = torch.where(active, m_nxt, m_prev)
-            # Stay fine inside fast boundary layer [0, 6*tau_fast], then expand smoothly to h_acc
-            in_bl = t_cur < (6.0 * tau_fast)
-            grow = torch.where(in_bl, torch.full_like(dt_cur, 1.12), torch.full_like(dt_cur, 1.50))
-            dt_cur = torch.minimum(h_acc, dt_cur * grow)
+            # Certify negative crossings above local ODE error (prevents coarse-step false positives while
+            # forcing step halving right into narrow negative dips like comp 0.9915..0.9919)
+            at_floor = dt_step <= 2.0 * h_min_u
+            hit_err_guard = e_loc
+            mid_neg = active & (~hit) & (m_m < 0.0)
+            mid_hit = mid_neg & (((-m_m) > hit_err_guard) | at_floor)
+            if bool(mid_hit.any()):
+                denom_m = (m_prev.clamp_min(0.0) - m_m).clamp_min(1e-12)
+                frac_m = (m_prev.clamp_min(0.0) / denom_m).clamp(0.0, 1.0)
+                first_hit_t = torch.where(mid_hit, t_cur + frac_m * half_step, first_hit_t)
+                trip_var = torch.where(mid_hit, v_m, trip_var)
+                min_margin = torch.where(mid_hit, torch.minimum(min_margin, m_m), min_margin)
+                hit = hit | mid_hit
+
+            end2_neg = active & (~hit) & (m_b2 < 0.0)
+            end2_hit = end2_neg & (((-m_b2) > hit_err_guard) | at_floor)
+            if bool(end2_hit.any()):
+                denom_e = (m_m.clamp_min(0.0) - m_b2).clamp_min(1e-12)
+                frac_e = (m_m.clamp_min(0.0) / denom_e).clamp(0.0, 1.0)
+                first_hit_t = torch.where(end2_hit, t_cur + half_step + frac_e * half_step, first_hit_t)
+                trip_var = torch.where(end2_hit, v_b2, trip_var)
+                min_margin = torch.where(end2_hit, torch.minimum(min_margin, m_b2), min_margin)
+                hit = hit | end2_hit
+
+            adv_neg = active & (~hit) & (m_adv < 0.0)
+            adv_hit = adv_neg & (((-m_adv) > hit_err_guard) | at_floor)
+            if bool(adv_hit.any()):
+                denom_a = (m_m.clamp_min(0.0) - m_adv).clamp_min(1e-12)
+                frac_a = (m_m.clamp_min(0.0) / denom_a).clamp(0.0, 1.0)
+                first_hit_t = torch.where(adv_hit, t_cur + half_step + frac_a * half_step, first_hit_t)
+                trip_var = torch.where(adv_hit, v_adv, trip_var)
+                min_margin = torch.where(adv_hit, torch.minimum(min_margin, m_adv), min_margin)
+                hit = hit | adv_hit
+
+            still = active & (~hit)
+            if not bool(still.any()):
+                break
+
+            unverified_neg = mid_neg | end2_neg | adv_neg
+            hh_safe = half_step.clamp_min(1e-12)
+            s_l = (m_m - m_prev) / hh_safe
+            s_r = (m_b2 - m_m) / hh_safe
+            curv = (s_r - s_l).abs()
+
+            gdot_a = self._trip_margin_slope(x_cur, w, p, m_prev, tau_fast)
+            gdot_m = self._trip_margin_slope(x_m, w, p, m_m, tau_fast)
+            gdot_b = self._trip_margin_slope(x_b2, w, p, m_b2, tau_fast)
+            if gdot_a is None or gdot_m is None or gdot_b is None:
+                mono_l = ((s_l <= 0.0) & (s_r <= 0.0)) | ((s_l >= 0.0) & (s_r >= 0.0))
+                mono_r = mono_l
+                curv_l = curv
+                curv_r = curv
+                dip_l = torch.where((s_l < 0.0) & (s_r > 0.0), 0.5 * half_step * torch.maximum(-s_l, s_r), torch.zeros_like(s_l))
+                dip_r = dip_l
+            else:
+                mono_l = ((gdot_a <= 0.0) & (gdot_m <= 0.0) & (s_l <= 0.0)) | ((gdot_a >= 0.0) & (gdot_m >= 0.0) & (s_l >= 0.0))
+                mono_r = ((gdot_m <= 0.0) & (gdot_b <= 0.0) & (s_r <= 0.0)) | ((gdot_m >= 0.0) & (gdot_b >= 0.0) & (s_r >= 0.0))
+                curv_l = torch.maximum((gdot_m - gdot_a).abs(), curv)
+                curv_r = torch.maximum((gdot_b - gdot_m).abs(), curv)
+                turn_l = (gdot_a < 0.0) & ((gdot_m > 0.0) | (s_l > 0.0))
+                turn_r = (gdot_m < 0.0) & ((gdot_b > 0.0) | (s_r > 0.0))
+                dip_l = torch.where(turn_l, 0.5 * half_step * torch.maximum(-gdot_a, torch.maximum(gdot_m, s_l).clamp_min(0.0)), torch.zeros_like(s_l))
+                dip_r = torch.where(turn_r, 0.5 * half_step * torch.maximum(-gdot_m, torch.maximum(gdot_b, s_r).clamp_min(0.0)), torch.zeros_like(s_r))
+
+            is_nonmono = (~mono_l) | (~mono_r)
+            lb_l = torch.where(mono_l, torch.minimum(m_prev, m_m), torch.minimum(m_prev, m_m) - dip_l - 0.125 * half_step * curv_l)
+            lb_r = torch.where(mono_r, torch.minimum(m_m, m_b2), torch.minimum(m_m, m_b2) - dip_r - 0.125 * half_step * curv_r)
+            m_min3 = torch.minimum(torch.minimum(m_prev, m_m), torch.minimum(m_b2, m_adv))
+            e_step = (0.15 * e_loc) if (not self.alg) else e_loc
+            err_next = cum_err + e_step
+            # Monotone approach uses a small floor so approaching margin->0+ steps cleanly across 0 without Zeno stall;
+            # non-monotone (trough/turning) intervals certify both local ODE accuracy and global margin lower bound!
+            approaching = (m_b2 < m_prev) | is_nonmono
+            ode_tol = torch.where(
+                is_nonmono,
+                (0.05 * m_min3.clamp_min(0.0)).clamp(1e-6, 2e-5),
+                torch.where(
+                    approaching,
+                    (0.02 * m_min3.clamp_min(0.0)).clamp(2e-6, 2e-5),
+                    torch.maximum(0.05 * m_min3.clamp_min(0.0), torch.full_like(m_min3, 5e-5)),
+                ),
+            )
+            ode_ok = (e_loc <= ode_tol) & ((~is_nonmono) | (err_next < 0.5 * m_min3.clamp_min(0.0)))
+            trough_ok = (~is_nonmono) | (((lb_l - err_next) > 0.0) & ((lb_r - err_next) > 0.0))
+
+            safe_cert = (
+                still
+                & (~unverified_neg)
+                & ode_ok
+                & trough_ok
+                & torch.isfinite(m_m)
+                & torch.isfinite(m_b2)
+                & torch.isfinite(m_adv)
+            )
+            can_halve = still & (~safe_cert) & (~at_floor)
+            hit_floor = still & (~safe_cert) & at_floor
+            advance_u = safe_cert | hit_floor
+
+            if bool(hit_floor.any()):
+                first_un = hit_floor & (~has_unres)
+                unres_t0 = torch.where(first_un, t_cur, unres_t0)
+                unres_t1 = torch.where(first_un, t_cur + dt_step, unres_t1)
+                has_unres = has_unres | hit_floor
+
+            min_margin = torch.where(advance_u, torch.minimum(min_margin, torch.minimum(m_m, torch.minimum(m_b2, m_adv))), min_margin)
+            x_next_state = torch.where(safe_cert[:, None], x_adv, x_b2)
+            m_next_val = torch.where(safe_cert, m_adv, m_b2)
+
+            t_cur = torch.where(advance_u, t_cur + dt_step, t_cur)
+            x_cur = torch.where(advance_u[:, None], x_next_state, x_cur)
+            m_prev = torch.where(advance_u, m_next_val, m_prev)
+            cum_err = torch.where(advance_u, err_next, cum_err)
+
+            grow = torch.where(m_b2 < 0.05, torch.full_like(dt_cur, 1.25), torch.full_like(dt_cur, 1.60))
+            dt_next = torch.where(
+                can_halve,
+                0.5 * dt_step,
+                torch.where(safe_cert, torch.minimum(h_max_u, dt_step * grow), dt_cur),
+            )
+            dt_cur = torch.where(still, dt_next.clamp(h_min_u, h_max_u), dt_cur)
+
+        # Unfinished units after substep budget exhaustion remain explicitly unresolved
+        not_done = (~hit) & (t_cur < pace * (1.0 - 1e-6))
+        if bool(not_done.any()):
+            first_nd = not_done & (~has_unres)
+            unres_t0 = torch.where(first_nd, t_cur, unres_t0)
+            unres_t1 = torch.where(first_nd, pace, unres_t1)
+            has_unres = has_unres | not_done
 
         # Ensure intra-step is always a strict superset of accepted endpoint check
         m_end, v_end = self._trip_margins(y_end)
@@ -1032,7 +1161,10 @@ class Mech:
             trip_var = torch.where(end_hit, v_end, trip_var)
             hit = hit | end_hit
 
-        resolved = (t_cur >= pace * (1.0 - 1e-6)) & torch.isfinite(min_margin)
+        covered_all = t_cur >= pace * (1.0 - 1e-6)
+        resolved = hit | (covered_all & (~has_unres) & torch.isfinite(min_margin))
+        unres_t0 = torch.where(resolved, nan_v, unres_t0)
+        unres_t1 = torch.where(resolved, nan_v, unres_t1)
         return TripAudit(
             hit=hit,
             first_hit_t=first_hit_t,
@@ -1040,6 +1172,8 @@ class Mech:
             min_margin=min_margin,
             resolved=resolved,
             mode="intra_step",
+            unresolved_t0=unres_t0,
+            unresolved_t1=unres_t1,
         )
 
     # ---- one decision
@@ -1084,6 +1218,7 @@ class Mech:
         return_y=False,
         trip_check: Literal["endpoint", "intra_step"] = "endpoint",
         return_trip_info: bool = False,
+        trip_max_substeps: int = 256,
     ):
         """Advance states by one decision with inputs held constant under `torch.no_grad()`.
 
@@ -1202,7 +1337,7 @@ class Mech:
 
         assert y1 is not None
         if trip_check == "intra_step":
-            audit = self._check_intra_step_trip(x, w, p, s_acc, y1)
+            audit = self._check_intra_step_trip(x, w, p, s_acc, y1, max_substeps=trip_max_substeps)
         else:
             m_end, v_end = self._trip_margins(y1)
             hit_e = m_end < 0.0

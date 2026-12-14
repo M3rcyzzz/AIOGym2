@@ -842,3 +842,4 @@ class StepOut:
     viol: torch.Tensor       # (B, ncv) zone violation in bands
     zlo: torch.Tensor        # (B, ncv) active delayed lower zone limit
     zhi: torch.Tensor        # (B, ncv) active delayed upper zone limit
+    trip_unresolved: Optional[torch.Tensor] = None  # (B,) bool when trip_check='intra_step' had uncertified units
