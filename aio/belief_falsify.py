@@ -1587,27 +1587,120 @@ def run_mimo_subspace_falsification(
     }
 
 
+def _solve_box_ridge_qp(
+    C: torch.Tensor,
+    r: torch.Tensor,
+    lo: torch.Tensor,
+    hi: torch.Tensor,
+    *,
+    lam: float = 0.25,
+    tol: float = 1e-13,
+    max_iters: int = 800,
+) -> tuple[torch.Tensor, float, float]:
+    """Solve `min_{lo <= x <= hi} (||C x - r||^2 + lam ||x||^2) / (2m)` in FP64 with exact KKT certificate.
+
+    Returns `(x_opt, duality_gap, pg_residual)` where `duality_gap = f(x) - lb_cutting_plane(x) >= 0`
+    is an exact upper bound on suboptimality `f(x) - f(x*)` over `[lo, hi]`.
+    """
+    m = int(C.shape[-1])
+    Cd = C.to(dtype=torch.float64)
+    rd = r.to(dtype=torch.float64)
+    lod = lo.to(dtype=torch.float64)
+    hid = hi.to(dtype=torch.float64)
+    eye = torch.eye(m, dtype=torch.float64, device=Cd.device)
+    H = Cd.T @ Cd + float(lam) * eye
+    q = Cd.T @ rd
+
+    x_unc = torch.linalg.solve(H, q)
+    if bool((x_unc >= lod - 1e-15).all().item() and (x_unc <= hid + 1e-15).all().item()):
+        x_opt = torch.minimum(torch.maximum(x_unc, lod), hid)
+        g = H @ x_opt - q
+        gap = float(torch.maximum(g * (x_opt - lod), g * (x_opt - hid)).sum().item()) / float(m)
+        return x_opt, max(0.0, gap), 0.0
+
+    # Strongly convex FISTA with adaptive gradient restart on [lo, hi]
+    L = float(torch.linalg.eigvalsh(H)[-1].item())
+    step = 1.0 / max(L, 1e-12)
+    x = torch.minimum(torch.maximum(x_unc, lod), hid)
+    y = x.clone()
+    t = 1.0
+    gap = float("inf")
+    pg_res = float("inf")
+    for _ in range(max_iters):
+        gy = H @ y - q
+        x_next = torch.minimum(torch.maximum(y - step * gy, lod), hid)
+        dx = x_next - x
+        # Adaptive restart when momentum opposes negative gradient
+        if float(((y - x_next) @ dx).item()) > 0.0:
+            t_next = 1.0
+            y = x_next.clone()
+        else:
+            t_next = 0.5 * (1.0 + math.sqrt(1.0 + 4.0 * t * t))
+            y = x_next + ((t - 1.0) / t_next) * dx
+        x = x_next
+        t = t_next
+
+        gx = H @ x - q
+        gap = float(torch.maximum(gx * (x - lod), gx * (x - hid)).sum().item()) / float(m)
+        pg_res = float((x - torch.minimum(torch.maximum(x - step * gx, lod), hid)).abs().max().item())
+        if gap <= tol and pg_res <= 1e-12:
+            break
+    assert gap < 1e-10, f"Box-constrained QP failed to certify KKT optimality: gap={gap:.3e}, pg_res={pg_res:.3e}"
+    return x, max(0.0, gap), pg_res
+
+
+def _solve_box_b_only_scalar(
+    C: torch.Tensor,
+    r: torch.Tensor,
+    b: torch.Tensor,
+    lo: torch.Tensor,
+    hi: torch.Tensor,
+    *,
+    lam: float = 0.25,
+) -> tuple[torch.Tensor, float, float, float]:
+    """Exact feasible scalar projection `min_{alpha: lo <= alpha*b <= hi} J(C, alpha * b; r)`.
+
+    Returns `(x_nom, alpha_feas, alpha_lo, alpha_hi)`.
+    """
+    Cd = C.to(dtype=torch.float64)
+    rd = r.to(dtype=torch.float64)
+    bd = b.to(dtype=torch.float64)
+    lod = lo.to(dtype=torch.float64)
+    hid = hi.to(dtype=torch.float64)
+    nz = bd.abs() > 1e-15
+    a1 = lod[nz] / bd[nz]
+    a2 = hid[nz] / bd[nz]
+    alpha_lo = float(torch.minimum(a1, a2).max().item())
+    alpha_hi = float(torch.maximum(a1, a2).min().item())
+    assert alpha_lo <= alpha_hi + 1e-12, f"Empty feasible scalar interval along b: [{alpha_lo}, {alpha_hi}]"
+    Cb = Cd @ bd
+    denom = float((Cb @ Cb + float(lam) * (bd @ bd)).item())
+    alpha_unc = float((Cb @ rd).item()) / max(denom, 1e-15)
+    alpha_feas = max(alpha_lo, min(alpha_hi, alpha_unc))
+    return alpha_feas * bd, alpha_feas, alpha_lo, alpha_hi
+
+
 def build_cross_coupling_decision_holdout(
     spec: dict[str, Any],
     *,
     cross_gain: float = 0.30,
     common_margin: float = 0.50,
     target_scale: float = 0.25,
+    box_lo: Optional[torch.Tensor] = None,
+    box_hi: Optional[torch.Tensor] = None,
 ) -> dict[str, Any]:
-    """Build the #336 decision-changing cross-subspace coupling holdout (`b -> c` compensation).
+    """Build the #336 / #340 decision-changing cross-subspace coupling holdout (`b -> c` compensation).
 
     Adds a shared positive-gain margin `A_± = H_± + common_margin * v v^T / m` (where `v = sign(H[0])`
     is the sign-flipped all-ones vector, orthogonal to `b`) plus an independent cross-coupling term
-    `C(w_b, w_c) = A(w_b) + w_c * cross_gain * (c b^T) / m` with `w_b, w_c in {+1, -1}` and interior
-    target `r = target_scale * b`.
+    `C(w_b, w_c) = A(w_b) + w_c * cross_gain * (c b^T) / m` with `w_b, w_c in {+1, -1}` and target
+    `r = target_scale * b`.
 
-    Guarantees:
-      - Elementwise sign preservation: `(H * C).min() > 0` for all 4 worlds.
-      - Exact blind-prefix preservation: `X @ C^T == X @ A^T` across all 4 worlds (`X @ b == 0`).
-      - Identical Gram `C^T C` across `w_b in {+1, -1}` for fixed `w_c`.
-      - Optimal interior action `x_opt` lies strictly inside `[-0.5, 0.5]^m`, requires an opposite-sign
-        `c`-projection (`|c · x_opt / m| ~ 0.0635–0.0656`), and strictly beats the best possible
-        `b`-only scalar decision `x_nominal` by ~8.7–8.8%!
+    When `box_lo` / `box_hi` are provided (e.g., from single-tick `[mv_pos - mv_slew, mv_pos + mv_slew]`
+    intersected with `[mv_lo, mv_hi]`), computes BOTH:
+      - Exact KKT-certified feasible box-constrained `x_opt` and feasible `b`-only `x_nominal` (#340)
+      - Unconstrained analytical reference (`x_opt_unconstrained`, `x_nominal_unconstrained`, `J_*_unconstrained`)
+    keeping feasible one-tick regret strictly separate from unconstrained lower bounds.
     """
     m = int(spec["m"])
     mf = float(m)
@@ -1618,25 +1711,35 @@ def build_cross_coupling_decision_holdout(
     v = torch.sign(spec["H_pos"][0].to(dtype=torch.float64))
     common_term = float(common_margin) * torch.outer(v, v) / mf
     cross_term = float(cross_gain) * torch.outer(c, b) / mf
+    has_box = (box_lo is not None) and (box_hi is not None)
+    lo_b = box_lo.to(dtype=torch.float64) if box_lo is not None else None
+    hi_b = box_hi.to(dtype=torch.float64) if box_hi is not None else None
 
     def _cost(M: torch.Tensor, q: torch.Tensor) -> float:
         err = M @ q - r
         return float(0.5 * (err.square().mean() + 0.25 * q.square().mean()).item())
 
     worlds: list[dict[str, Any]] = []
-    # Exact best b-only scalar coefficient alpha* maximizing -J(C, alpha * b):
-    # ||C(alpha b) - r||^2 + 0.25 ||alpha b||^2 -> (0.25 + cross_gain^2 + 0.25) * alpha = 0.5 * target_scale * w_b
     b_denom = 0.5 + float(cross_gain) ** 2
     for world_b, H_raw in ((1, spec["H_pos"]), (-1, spec["H_neg"])):
         H = H_raw.to(dtype=torch.float64)
         A = H + common_term
         for world_c in (1, -1):
             C = A + float(world_c) * cross_term
-            x_opt = torch.linalg.solve(C.T @ C + 0.25 * eye, C.T @ r)
-            x_nom = float(world_b) * (0.5 * float(target_scale) / b_denom) * b
+            x_opt_unc = torch.linalg.solve(C.T @ C + 0.25 * eye, C.T @ r)
+            x_nom_unc = float(world_b) * (0.5 * float(target_scale) / b_denom) * b
+            j_opt_unc = _cost(C, x_opt_unc)
+            j_nom_unc = _cost(C, x_nom_unc)
+            j_zero = _cost(C, torch.zeros_like(b))
+            if has_box:
+                assert lo_b is not None and hi_b is not None
+                x_opt, kkt_gap, pg_res = _solve_box_ridge_qp(C, r, lo_b, hi_b, lam=0.25)
+                x_nom, _, _, _ = _solve_box_b_only_scalar(C, r, b, lo_b, hi_b, lam=0.25)
+            else:
+                x_opt, kkt_gap, pg_res = x_opt_unc, 0.0, 0.0
+                x_nom = x_nom_unc
             j_opt = _cost(C, x_opt)
             j_nom = _cost(C, x_nom)
-            j_zero = _cost(C, torch.zeros_like(b))
             worlds.append(
                 {
                     "world_b": world_b,
@@ -1645,11 +1748,18 @@ def build_cross_coupling_decision_holdout(
                     "A": A,
                     "x_opt": x_opt,
                     "x_nominal": x_nom,
+                    "x_opt_unconstrained": x_opt_unc,
+                    "x_nominal_unconstrained": x_nom_unc,
                     "opt_proj_b": float((b @ x_opt / mf).item()),
                     "opt_proj_c": float((c @ x_opt / mf).item()),
+                    "opt_proj_c_unconstrained": float((c @ x_opt_unc / mf).item()),
                     "J_opt": j_opt,
                     "J_nominal": j_nom,
+                    "J_opt_unconstrained": j_opt_unc,
+                    "J_nominal_unconstrained": j_nom_unc,
                     "J_zero": j_zero,
+                    "kkt_duality_gap": kkt_gap,
+                    "kkt_pg_residual": pg_res,
                     "restricted_excess": j_nom - j_opt,
                     "relative_saving": (j_nom - j_opt) / max(j_nom, 1e-12),
                 }
@@ -1664,6 +1774,9 @@ def build_cross_coupling_decision_holdout(
         "cross_gain": float(cross_gain),
         "common_margin": float(common_margin),
         "target_scale": float(target_scale),
+        "has_box": has_box,
+        "box_lo": lo_b,
+        "box_hi": hi_b,
         "worlds": worlds,
     }
 
@@ -1688,14 +1801,22 @@ def run_cross_coupling_decision_falsification(
     device: torch.device | str = "cpu",
     swap_scope: str = "full",
 ) -> dict[str, Any]:
-    """Evaluate one controller across all 4 worlds of the #336 decision-changing cross-coupling holdout.
+    """Evaluate one controller across all 4 worlds of the #336 / #340 cross-coupling decision holdout.
 
-    Uses the exact realized one-tick slew position `x_exec = clamp(mv_pos + a * mv_slew, mv_lo, mv_hi)`,
-    separately reporting `proj_b`, `proj_c`, `first_move_regret = J - J_opt`,
-    `excess_over_b_only = J - J_nominal`, actual stroke, and zero blind-world leakage across all 4 worlds.
+    Uses the exact realized one-tick feasible box `[max(mv_lo, mv_pos - mv_slew), min(mv_hi, mv_pos + mv_slew)]`
+    for BOTH controller execution AND certified reference optima (`J_opt`, `J_b_only_nominal`, `first_move_regret`,
+    `excess_over_b_only`), keeping unconstrained analytical lower bounds cleanly separated under
+    `unconstrained_analytical_bounds` (#340).
+
+    Includes BOTH:
+      - `info_swapped` (`[3, 2, 1, 0]`): flips both `world_b` and `world_c` (preserving `-world_b * world_c`).
+      - `info_swapped_c_only` (`[1, 0, 3, 2]`): single-factor swap flipping ONLY `world_c` while holding
+        `world_b` fixed (#336 comment 4), isolating genuine `b -> c` compensation via `c_compensation_verified`.
     """
     if swap_scope not in ("belief", "full"):
         raise ValueError(f"Unsupported swap_scope={swap_scope!r}; expected 'belief' or 'full'")
+    if not (0.0 < float(mv_slew_limit) <= 2.0):
+        raise ValueError(f"mv_slew_limit must lie in (0, 2], got {mv_slew_limit}")
     dev = torch.device(device)
     spec = sample_subspace_mode_pair(
         m,
@@ -1705,23 +1826,31 @@ def run_cross_coupling_decision_falsification(
         flip_signs=flip_signs,
         structure=structure,
     )
+    canon_max_du = float(spec["info_u"].diff(dim=0).abs().max().item())
+    prefix_scale = min(1.0, float(mv_slew_limit) / max(canon_max_du, 1e-12))
+    info_u = spec["info_u"] * prefix_scale
+    blind_u = spec["blind_u"] * prefix_scale
+    T = m + 2
+
+    # Construct exact takeover one-tick feasible box from final prefix position, [-1, 1] box, and mv_slew_limit (#340)
+    x_takeover = info_u[-1].to(dtype=torch.float64)
+    ones_m = torch.ones((m,), dtype=torch.float64)
+    box_lo = torch.maximum(-ones_m, x_takeover - float(mv_slew_limit) * ones_m)
+    box_hi = torch.minimum(ones_m, x_takeover + float(mv_slew_limit) * ones_m)
+
     holdout = build_cross_coupling_decision_holdout(
         spec,
         cross_gain=cross_gain,
         common_margin=common_margin,
         target_scale=target_scale,
+        box_lo=box_lo,
+        box_hi=box_hi,
     )
     worlds = holdout["worlds"]
     C_all = torch.stack([w["C"] for w in worlds], dim=0)  # (4, m, m) float64
     b_vec = holdout["b"].to(device=dev, dtype=torch.float32)
     c_vec = holdout["c"].to(device=dev, dtype=torch.float32)
     r_vec = holdout["r"].to(device=dev, dtype=torch.float32)
-    T = m + 2
-
-    canon_max_du = float(spec["info_u"].diff(dim=0).abs().max().item())
-    prefix_scale = min(1.0, float(mv_slew_limit) / max(canon_max_du, 1e-12))
-    info_u = spec["info_u"] * prefix_scale
-    blind_u = spec["blind_u"] * prefix_scale
 
     gen = torch.Generator(device="cpu").manual_seed(int(seed) + 1997)
     noise_seq = (
@@ -1729,14 +1858,16 @@ def run_cross_coupling_decision_falsification(
         if sensor_noise_std > 0.0
         else torch.zeros((4, T, m), dtype=torch.float64)
     )
-    # Swap both world_b and world_c: indices [0:(+,+), 1:(+,-), 2:(-,+), 3:(-,-)] <-> [3, 2, 1, 0]
-    swap_idx = torch.tensor([3, 2, 1, 0], device=dev, dtype=torch.long)
+    # World order: [0:(+,+), 1:(+,-), 2:(-,+), 3:(-,-)]
+    swap_both_cpu = torch.tensor([3, 2, 1, 0], dtype=torch.long)
+    swap_c_cpu = torch.tensor([1, 0, 3, 2], dtype=torch.long)
 
-    def _build_obs(u_traj: torch.Tensor, *, swap_y: bool = False) -> list[dict[str, torch.Tensor]]:
+    def _build_obs(u_traj: torch.Tensor, *, swap_perm: Optional[torch.Tensor] = None) -> list[dict[str, torch.Tensor]]:
         u4 = u_traj.unsqueeze(0).expand(4, -1, -1)
         y_true = torch.einsum("btj,bij->bti", u4, C_all)
-        if swap_y:
-            y_true = y_true[torch.tensor([3, 2, 1, 0])]
+        # Swap true noiseless responses BEFORE adding exogenous measurement noise (#336 comment 4)
+        if swap_perm is not None:
+            y_true = y_true[swap_perm]
         y_meas = (y_true + noise_seq).to(device=dev, dtype=torch.float32)
         u_f = u4.to(device=dev, dtype=torch.float32)
         ages = torch.zeros((4, T, m), device=dev, dtype=torch.float32)
@@ -1800,9 +1931,22 @@ def run_cross_coupling_decision_falsification(
 
     j_opt_mean = float(sum(w["J_opt"] for w in worlds) / 4.0)
     j_nom_mean = float(sum(w["J_nominal"] for w in worlds) / 4.0)
+    j_opt_unc_mean = float(sum(w["J_opt_unconstrained"] for w in worlds) / 4.0)
+    j_nom_unc_mean = float(sum(w["J_nominal_unconstrained"] for w in worlds) / 4.0)
+    restricted_excess = j_nom_mean - j_opt_mean
+    requires_c_comp = bool(
+        restricted_excess > 1e-6
+        and (worlds[0]["opt_proj_c"] * worlds[1]["opt_proj_c"] < -1e-6)
+        and (worlds[2]["opt_proj_c"] * worlds[3]["opt_proj_c"] < -1e-6)
+    )
 
-    def _eval_mode(u_traj: torch.Tensor, *, swap_mode: bool = False, clear_mode: bool = False) -> dict[str, Any]:
-        obs_seq = _build_obs(u_traj, swap_y=(swap_mode and swap_scope == "full"))
+    def _eval_mode(
+        u_traj: torch.Tensor,
+        *,
+        swap_perm: Optional[torch.Tensor] = None,
+        clear_mode: bool = False,
+    ) -> dict[str, Any]:
+        obs_seq = _build_obs(u_traj, swap_perm=(swap_perm if swap_scope == "full" else None))
         ctl = make_controller()
         ctl.reset(SimpleNamespace(units="normalized"))
         for k in range(T - 1):
@@ -1812,16 +1956,17 @@ def run_cross_coupling_decision_falsification(
                 ctl.clear_belief()
             else:
                 ctl.reset(SimpleNamespace(units="normalized"))
-        elif swap_mode and swap_scope == "belief" and hasattr(ctl, "get_belief") and hasattr(ctl, "set_belief"):
+        elif swap_perm is not None and swap_scope == "belief" and hasattr(ctl, "get_belief") and hasattr(ctl, "set_belief"):
             b_state = ctl.get_belief()
+            idx_dev = swap_perm.to(device=dev)
             if isinstance(b_state, tuple) and len(b_state) == 2:
                 tag, data = b_state
                 if tag == "single" and data is not None:
-                    ctl.set_belief(("single", data.index_select(swap_idx)))
+                    ctl.set_belief(("single", data.index_select(idx_dev)))
                 elif tag == "chunks" and isinstance(data, list):
-                    ctl.set_belief(("chunks", [bc.index_select(swap_idx) if bc is not None else None for bc in data]))
+                    ctl.set_belief(("chunks", [bc.index_select(idx_dev) if bc is not None else None for bc in data]))
             elif b_state is not None and hasattr(b_state, "index_select"):
-                ctl.set_belief(b_state.index_select(swap_idx))
+                ctl.set_belief(b_state.index_select(idx_dev))
         obs_last = obs_seq[-1]
         raw_act = _normalize_action(ctl.act(obs_last), 4, m, dev, torch.float32).clamp(-1.0, 1.0)
         x_prev = obs_last["mv_pos"]
@@ -1843,6 +1988,7 @@ def run_cross_coupling_decision_falsification(
             # Optimal c-compensation flips with -world_b * world_c:
             # indices [0:(+,+), 1:(+,-), 2:(-,+), 3:(-,-)] -> (1-0) and (2-3) share the same sign +2|proj_c*|.
             "c_sign_flip_gap": 0.5 * ((proj_c[1] - proj_c[0]) + (proj_c[2] - proj_c[3])),
+            "c_pair_gaps": [float(proj_c[1] - proj_c[0]), float(proj_c[2] - proj_c[3])],
             "action_world_max_diff": float((x_exec - x_exec[:1]).abs().max().item()),
             "history_stroke_per_mv": float((u_traj[1:] - u_traj[:-1]).abs().sum().item()) / float(m),
             "order_stroke_per_mv": float((x_exec - x_prev).abs().mean().item()),
@@ -1851,10 +1997,22 @@ def run_cross_coupling_decision_falsification(
 
     modes = {
         "info_real": _eval_mode(info_u),
-        "info_swapped": _eval_mode(info_u, swap_mode=True),
+        "info_swapped": _eval_mode(info_u, swap_perm=swap_both_cpu),
+        "info_swapped_c_only": _eval_mode(info_u, swap_perm=swap_c_cpu),
         "info_cleared": _eval_mode(info_u, clear_mode=True),
         "blind": _eval_mode(blind_u),
     }
+    zero_blind_ok = bool(modes["blind"]["action_world_max_diff"] < 1e-6) if sensor_noise_std == 0.0 else True
+    beats_b_only = bool(requires_c_comp and (modes["info_real"]["J_mean"] < j_nom_mean - 1e-6))
+    c_swap_loss = modes["info_swapped_c_only"]["J_mean"] - modes["info_real"]["J_mean"]
+    c_comp_verified = bool(
+        requires_c_comp
+        and zero_blind_ok
+        and beats_b_only
+        and (c_swap_loss > 1e-6)
+        and (modes["info_real"]["c_sign_flip_gap"] > 1e-4)
+        and (modes["info_swapped_c_only"]["c_sign_flip_gap"] < -1e-4)
+    )
     return {
         "m": m,
         "split": split,
@@ -1864,20 +2022,34 @@ def run_cross_coupling_decision_falsification(
         "cross_gain": float(cross_gain),
         "target_scale": float(target_scale),
         "mv_slew_limit": float(mv_slew_limit),
+        "prefix_scale": prefix_scale,
         "reference_bounds": {
             "J_opt_mean": j_opt_mean,
             "J_b_only_nominal_mean": j_nom_mean,
             "J_blind_zero": float(worlds[0]["J_zero"]),
-            "restricted_excess": j_nom_mean - j_opt_mean,
-            "relative_saving_vs_b_only": (j_nom_mean - j_opt_mean) / max(j_nom_mean, 1e-12),
+            "restricted_excess": restricted_excess,
+            "relative_saving_vs_b_only": restricted_excess / max(j_nom_mean, 1e-12),
             "opt_proj_c_per_world": [w["opt_proj_c"] for w in worlds],
+            "kkt_duality_gap_max": max(w["kkt_duality_gap"] for w in worlds),
+            "requires_c_compensation": requires_c_comp,
+            "is_c_negative_control": not requires_c_comp,
         },
+        "unconstrained_analytical_bounds": {
+            "J_opt_mean": j_opt_unc_mean,
+            "J_b_only_nominal_mean": j_nom_unc_mean,
+            "restricted_excess": j_nom_unc_mean - j_opt_unc_mean,
+            "relative_saving_vs_b_only": (j_nom_unc_mean - j_opt_unc_mean) / max(j_nom_unc_mean, 1e-12),
+            "opt_proj_c_per_world": [w["opt_proj_c_unconstrained"] for w in worlds],
+        },
+        "c_swap_loss": c_swap_loss,
         "blind_obs_max_diff": modes["blind"]["obs_world_max_diff"],
         "blind_world_action_diff": modes["blind"]["action_world_max_diff"],
         "modes": modes,
         "gates": {
-            "zero_blind_leakage": bool(modes["blind"]["action_world_max_diff"] < 1e-6) if sensor_noise_std == 0.0 else True,
-            "beats_b_only_nominal": bool(modes["info_real"]["J_mean"] < j_nom_mean - 1e-6),
+            "zero_blind_leakage": zero_blind_ok,
+            "matches_constrained_optimum": bool(modes["info_real"]["first_move_regret"] <= 1e-5),
+            "beats_b_only_nominal": beats_b_only,
+            "c_compensation_verified": c_comp_verified,
             "falsification_passed": bool(
                 modes["info_real"]["J_mean"] < min(modes["blind"]["J_mean"], modes["info_swapped"]["J_mean"], modes["info_cleared"]["J_mean"])
             ),
