@@ -233,8 +233,10 @@ class CapSpec:
       - When `narrow_lim` is False, commanded `u` remains constrained only by `[ulo, uhi]`,
         allowing setpoint windup if the controller ignores saturation and causing a surge
         when supply recovers at `k0 + dur`.
-      - When `narrow_lim` is True, public and stepped MV limits `[ulo, uhi]` narrow to
-        `[cap_lo, cap_hi]` during the curtailment window.
+      - When `narrow_lim` is True, public and stepped MV command limits `[ulo, uhi]` intersect
+        with `[cap_lo, cap_hi]` via `command_bounds()`. When disjoint, upper-level task authority
+        takes precedence for commanded `u` (collapsing symmetrically to the nearest task-permitted
+        endpoint) while realized `xv` still independently obeys `[cap_lo, cap_hi]`.
       - When `expose_obs` is True, `observe()` emits optional `mv_achieved` and `mv_sat`.
     """
 
