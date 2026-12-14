@@ -1,15 +1,16 @@
-"""Open-loop unstable exothermic CSTR with direct coolant actuation (3 MVs, 5 ODE states).
+"""Open-loop unstable exothermic CSTR with direct coolant actuation (4 MVs, 5 ODE states).
 
 Clean-room MIT mechanistic exothermic first-order CSTR (A -> B, Arrhenius kinetics) operated
 at the middle open-loop unstable thermal equilibrium (dQ_gen/dT > dQ_rem/dT) WITHOUT an inner
-reactor-temperature cascade loop, coupled with integrating liquid holdup balance.
+reactor-temperature cascade loop, coupled with Torricelli gravity-outflow liquid holdup balance.
 
 Key dynamic features for multivariable supervisory control:
-  - Genuine open-loop positive thermal eigenvalue (exponential runaway or extinction unless
-    actively stabilized via direct jacket coolant actuation).
+  - Genuine open-loop positive thermal eigenvalue (+0.2117 /min at nominal; local doubling
+    time ~3.274 min / ~9.82 steps at dt=20s) causing exponential runaway or extinction unless
+    actively stabilized via direct jacket coolant actuation.
   - Reactor temperature is a zone CV with runaway/extinction safety interlocks (`trip=`),
     requiring proactive stabilizing action even while inside the nominal operating band.
-  - Coupled integrating liquid holdup with drain/overflow safety interlocks.
+  - Coupled liquid holdup (local gravity-outflow pole -0.06 /min) with drain/overflow interlocks.
 
 Units: m3, m3/h, kmol/m3, K, model time in minutes (`time_unit=60.0`), `dt=20.0` s.
 100% clean-room MIT implementation from published CSTR mass/energy balances (Uppal, Ray & Poore 1974).
@@ -36,19 +37,14 @@ T_CW_IN = 295.0              # cooling water inlet temperature, K
 
 
 def exothermic_cstr_direct():
-    """3-MV open-loop unstable exothermic CSTR with direct coolant flow and integrating level."""
+    """4-MV open-loop unstable exothermic CSTR with direct coolant flow, feed/effluent flows & reactant trim."""
     P = Plant('exothermic_cstr_direct', dt=20.0, time_unit=60.0, substeps=4, refresh=True, allow_unstable=True)
 
-    # ---- Nominal steady state at T_r = 355 K, F = 0.15 m3/min (9.0 m3/h), C_Af = 2.2 kmol/m3:
-    # C_A_nom = (F/V)*C_Af / (F/V + k_ref) = 0.12*2.2 / (0.12 + 0.14) = 1.015385 kmol/m3
-    # Q_gen = V * k_ref * C_A * DH_RXN = 1.25 * 0.14 * 1.015385 * 1.95e5 = 34650 kJ/min
-    # Q_sens = F * RHO_CP * (355 - 320) = 0.15 * 3800 * 35 = 19950 kJ/min
-    # Q_j = Q_gen - Q_sens = 14700 kJ/min -> T_j = 355 - 14700/460 = 323.0435 K
-    # F_cw = Q_j / (RHO_CP_W * (T_j - 295)) = 14700 / (4186 * 28.0435) = 0.125224 m3/min (7.5134 m3/h)
-    # Check slope at T=355 K:
-    # dQ_gen/dT = Q_gen * (E/R / T^2) * (F/V)/(F/V + k_ref) = 34650 * 0.076175 * 0.46154 = +1218.2 kJ/(min K)
-    # dQ_rem/dT = F*RHO_CP + UA = 570 + 460 = 1030 kJ/(min K) -> net +188.2 kJ/(min K) => UNSTABLE!
-    # Eigenvalue ~ +188.2 / (1.25 * 3800) = +0.0396 /min (+0.0132 / 20s step, doubling ~52s/step -> real runaway!)
+    # ---- Nominal steady state at T_r = 355 K, F_in = F_out = 0.15 m3/min (9.0 m3/h),
+    # C_Af = 2.2 kmol/m3, F_trim = 0.04 kmol/min:
+    # Exact 5-state Jacobian at nominal equilibrium has max continuous eigenvalue +0.211688 /min
+    # (local doubling ~3.274 min / ~9.82 20s steps -> genuine open-loop thermal runaway) and
+    # local holdup pole -0.06 /min from Torricelli gravity outflow sqrt(V / V_NOM).
 
     # ---- Manipulated variables (4: direct coolant flow, feed flow, effluent flow, reactant A trim injection)
     F_cw = P.mv('F_cw', 1.2, 22.0, 1.4, 7.5134)         # direct jacket cooling water flow, m3/h

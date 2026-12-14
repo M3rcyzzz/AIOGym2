@@ -128,6 +128,7 @@ from aio.frozen_eval import (
 )
 from hflash.bench.runner import PublicRunner
 from hflash.bench.scale import per_unit_recovery
+from hflash.protocol.obs import permute_action
 from hflash.control.oracle import compute_batch_sha256
 from hflash.core.types import L_FAIL, ProcessBatch, SimState
 
@@ -1063,7 +1064,12 @@ def collect_base_and_tree_m2(
         if cur_batch.cap is not None:
             cap_on_cur = cur_batch.cap.active_at(k_env)
             cap_vis_cur = oracle._observable_cap_mask(cur_batch, st, k_env)
-            cap_unobs_k = (cap_on_cur & (~cap_vis_cur)).to(device=buf_dev)
+            cap_unobs_phys = (cap_on_cur & (~cap_vis_cur)).to(dtype=torch.float32)
+            if cur_batch.mv_perm is not None:
+                cap_unobs_pub = permute_action(cap_unobs_phys, cur_batch.mv_perm) > 0.5
+            else:
+                cap_unobs_pub = cap_unobs_phys > 0.5
+            cap_unobs_k = cap_unobs_pub.to(device=buf_dev)
 
         a_o_can: Optional[torch.Tensor] = None
         if use_oracle:

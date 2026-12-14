@@ -1673,26 +1673,49 @@ class Mech:
         """At a steady point: C, D, Phi, Gam, steady gains Gv and integrating rates Gr (optional y)."""
         _, y, A, B, C, D = self.linearise(x, w, p)
         Phi, Gam = self.discrete(A, B)
-        Pk, X = Phi, Gam
-        for _ in range(doublings):
-            X, Pk = X + Pk @ X, Pk @ Pk
-        Gv, Gr = C @ X + D, C @ (Pk @ Gam)
-        bad_g = ~torch.isfinite(Gv).flatten(1).all(-1) | ~torch.isfinite(Gr).flatten(1).all(-1)
-        if bool(bad_g.any()):
-            # Open-loop unstable saddle equilibria (rho > 1) overflow Phi^(2^14) yet have an exact
-            # finite algebraic steady-state sensitivity Gv = C (I - Phi)^{-1} Gam + D.
-            eye_x = torch.eye(Phi.shape[-1], dtype=Phi.dtype, device=Phi.device)[None]
-            X_ss, info_ss = torch.linalg.solve_ex(eye_x - Phi[bad_g], Gam[bad_g])
+        # Classify non-decaying / open-loop unstable equilibria BEFORE doubling (#295):
+        # For unstable equilibria (rho > 1 + 1e-5), Phi^(2^doublings) diverges and would switch
+        # definitions depending on float64 overflow. Compute the exact algebraic equilibrium
+        # sensitivity D + C (I - Phi)^{-1} Gam (discrete equivalent of D - C A^{-1} B) directly,
+        # while keeping doubling intact for stable & designated integrating units (rho <= 1 + 1e-5).
+        fin_phi = torch.isfinite(Phi).flatten(1).all(-1)
+        eye_x = torch.eye(Phi.shape[-1], dtype=Phi.dtype, device=Phi.device)[None]
+        Phi_safe = torch.where(fin_phi[:, None, None], Phi, 2.0 * eye_x)
+        rho = torch.linalg.eigvals(Phi_safe).abs().amax(dim=-1)
+        unstable_u = (~fin_phi) | (rho > (1.0 + 1e-5))
+
+        Gv = torch.zeros((Phi.shape[0], C.shape[1], Gam.shape[2]), dtype=Phi.dtype, device=Phi.device)
+        Gr = torch.zeros_like(Gv)
+        Pk = Phi.clone()
+
+        stable_u = ~unstable_u
+        if bool(stable_u.any()):
+            Pk_s, X_s = Phi[stable_u], Gam[stable_u]
+            for _ in range(doublings):
+                X_s, Pk_s = X_s + Pk_s @ X_s, Pk_s @ Pk_s
+            Gv_s, Gr_s = C[stable_u] @ X_s + D[stable_u], C[stable_u] @ (Pk_s @ Gam[stable_u])
+            Gv[stable_u] = Gv_s
+            Gr[stable_u] = Gr_s
+            Pk[stable_u] = Pk_s
+            bad_s = ~torch.isfinite(Gv_s).flatten(1).all(-1) | ~torch.isfinite(Gr_s).flatten(1).all(-1)
+            if bool(bad_s.any()):
+                s_idx = stable_u.nonzero().flatten()[bad_s]
+                unstable_u = unstable_u.clone()
+                unstable_u[s_idx] = True
+
+        if bool(unstable_u.any()):
+            X_ss, info_ss = torch.linalg.solve_ex(eye_x - Phi[unstable_u], Gam[unstable_u])
             if bool((info_ss != 0).any()):
-                X_ss = torch.linalg.pinv(eye_x - Phi[bad_g], rtol=1e-9) @ Gam[bad_g]
-            Gv = Gv.clone()
-            Gr = Gr.clone()
-            Gv[bad_g] = C[bad_g] @ X_ss + D[bad_g]
-            Gr[bad_g] = C[bad_g] @ Gam[bad_g]
+                X_ss = torch.linalg.pinv(eye_x - Phi[unstable_u], rtol=1e-9) @ Gam[unstable_u]
+            Gv[unstable_u] = C[unstable_u] @ X_ss + D[unstable_u]
+            Gr[unstable_u] = C[unstable_u] @ Gam[unstable_u]
+
         if levels is not None and bool(levels.any()):
-            lev = levels[:, :, None]
-            off = Gv - (2**doublings) * Gr
-            Gv = torch.where(levels.any(-1)[:, None, None] & ~lev, off - self.follow(Pk, C, levels) @ (off * lev), Gv)
+            lev_u = levels & (~unstable_u)[:, None]
+            if bool(lev_u.any()):
+                lev = lev_u[:, :, None]
+                off = Gv - (2**doublings) * Gr
+                Gv = torch.where(lev_u.any(-1)[:, None, None] & ~lev, off - self.follow(Pk, C, lev_u) @ (off * lev), Gv)
         if return_y:
             return C, D, Phi, Gam, Gv, Gr, y
         return C, D, Phi, Gam, Gv, Gr

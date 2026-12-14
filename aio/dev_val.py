@@ -465,6 +465,7 @@ class _CachedDevTrack:
     oracle_losses: np.ndarray
     tau_floor: float = 0.5
     ref_sha256: str = ""
+    pinned: bool = False
 
 
 @dataclass
@@ -507,7 +508,38 @@ def bind_dev_val_cache(
         n_units = max(2, int(round(int(spec["n_units"]) * float(unit_scale))))
         _assert_dev_val_seed(int(spec["seed"]))
         cached = cache.tracks.get(name)
-        if (
+        if cached is not None and cached.pinned:
+            # Pinned cross-generation fixed tracks (#294) must NEVER be silently rebuilt into default batches!
+            if cached.batch_cpu.n != n_units:
+                raise ValueError(
+                    f"Pinned dev track {name!r} has n={cached.batch_cpu.n} units, expected {n_units} "
+                    f"for spec/unit_scale; refusing to silently rebuild."
+                )
+            if tuple(cached.batch_cpu.dims[:2]) != (int(spec["dims"][0]), int(spec["dims"][1])):
+                raise ValueError(
+                    f"Pinned dev track {name!r} dims {tuple(cached.batch_cpu.dims[:2])} != spec dims {tuple(spec['dims'])}"
+                )
+            if cached.reference_device != run_dev:
+                h_loss, o_loss = _compute_dev_refs(
+                    cached.batch_cpu,
+                    steps=steps,
+                    device=run_dev,
+                    is_mech=is_mech,
+                )
+                tau_f = max(DEV_VAL_TAU_FLOOR_MIN, compute_tau_floor(h_loss, o_loss))
+                r_dig = _compute_ref_digest(h_loss, o_loss, tau_f)
+                cache.tracks[name] = _CachedDevTrack(
+                    spec=dict(cached.spec),
+                    batch_cpu=cached.batch_cpu,
+                    batch_sha256=cached.batch_sha256,
+                    reference_device=run_dev,
+                    hold_losses=h_loss,
+                    oracle_losses=o_loss,
+                    tau_floor=float(tau_f),
+                    ref_sha256=r_dig,
+                    pinned=True,
+                )
+        elif (
             cached is None
             or cached.spec != spec
             or cached.batch_cpu.n != n_units
@@ -532,6 +564,7 @@ def bind_dev_val_cache(
                 oracle_losses=o_loss,
                 tau_floor=float(tau_f),
                 ref_sha256=r_dig,
+                pinned=False,
             )
         tr = cache.tracks[name]
         if not tr.ref_sha256:
@@ -578,21 +611,63 @@ def load_dev_tracks_into_cache(
     unit_scale: float = 1.0,
     sim_device: str = "auto",
     amp: bool = False,
+    allow_unit_count_override: bool = False,
 ) -> tuple[str, dict[str, str], dict[str, str]]:
-    """Populate a `DevValCache` from pre-built or thawed fixed cross-gen dev packs and bind its exact ID (#289)."""
-    if cache.steps != steps:
-        cache.tracks.clear()
-        cache.last_audit = {}
-        cache.steps = steps
-    use_cuda_sim = (device.type == "cuda") and (sim_device != "cpu")
-    run_dev = device if use_cuda_sim else torch.device("cpu")
+    """Atomically validate & load fixed cross-gen dev packs into `DevValCache` without silent rebuild (#289, #294)."""
+    if steps <= 0 or not specs or not np.isfinite(unit_scale) or unit_scale <= 0:
+        raise ValueError("load_dev_tracks_into_cache requires positive steps, unit_scale and at least one track")
+    spec_names = [str(s["name"]) for s in specs]
+    if len(set(spec_names)) != len(spec_names):
+        raise ValueError("Duplicate track name in specs")
+    extra_keys = sorted(set(str(k) for k in batches_by_name.keys()) - set(spec_names))
+    if extra_keys:
+        raise ValueError(f"Unexpected preloaded dev track name(s) not in specs: {extra_keys}")
+
+    # Phase 1: Validate ALL tracks BEFORE computing any refs or mutating cache (atomic all-or-nothing!)
+    eff_specs_list: list[dict[str, Any]] = []
+    validated_batches: list[tuple[str, dict[str, Any], ProcessBatch, str]] = []
     for spec in specs:
         name = str(spec["name"])
+        _assert_dev_val_seed(int(spec["seed"]))
         if name not in batches_by_name:
             raise KeyError(f"Missing preloaded dev track batch for {name!r}")
-        is_mech = spec["kind"] == "mech"
-        batch_cpu = batches_by_name[name].to(torch.device("cpu"))
+        raw_b = batches_by_name[name]
+        if not isinstance(raw_b, ProcessBatch):
+            raise TypeError(f"Preloaded dev track {name!r} must be ProcessBatch, got {type(raw_b).__name__}")
+        exp_dims = (int(spec["dims"][0]), int(spec["dims"][1]))
+        got_dims = (int(raw_b.ncv), int(raw_b.nmv))
+        if got_dims != exp_dims:
+            raise ValueError(f"Preloaded dev track {name!r} dims mismatch: got {got_dims}, expected {exp_dims}")
+        exp_n = max(2, int(round(int(spec["n_units"]) * float(unit_scale))))
+        if int(raw_b.n) != exp_n:
+            if not allow_unit_count_override:
+                raise ValueError(
+                    f"Preloaded dev track {name!r} unit count mismatch: got n={raw_b.n}, expected {exp_n} "
+                    f"(spec n_units={spec['n_units']}, unit_scale={unit_scale}); adjust specs/unit_scale "
+                    f"or pass allow_unit_count_override=True"
+                )
+            if int(raw_b.n) < 1:
+                raise ValueError(f"Preloaded dev track {name!r} must have at least 1 unit")
+            eff_spec = dict(spec)
+            eff_spec["n_units"] = int(raw_b.n)
+        else:
+            eff_spec = dict(spec)
+        batch_cpu = raw_b.to(torch.device("cpu"))
         batch_digest = compute_batch_sha256([batch_cpu])
+        eff_specs_list.append(eff_spec)
+        validated_batches.append((name, eff_spec, batch_cpu, batch_digest))
+
+    eff_specs = tuple(eff_specs_list)
+    eff_unit_scale = 1.0 if allow_unit_count_override else float(unit_scale)
+
+    # Phase 2: Stage Hold/Oracle refs into a temporary dict, then commit atomically to cache
+    use_cuda_sim = (device.type == "cuda") and (sim_device != "cpu")
+    run_dev = device if use_cuda_sim else torch.device("cpu")
+    staged: dict[str, _CachedDevTrack] = {}
+    batch_digests: dict[str, str] = {}
+    ref_digests: dict[str, str] = {}
+    for name, eff_spec, batch_cpu, batch_digest in validated_batches:
+        is_mech = eff_spec["kind"] == "mech"
         h_loss, o_loss = _compute_dev_refs(
             batch_cpu,
             steps=steps,
@@ -601,8 +676,8 @@ def load_dev_tracks_into_cache(
         )
         tau_f = max(DEV_VAL_TAU_FLOOR_MIN, compute_tau_floor(h_loss, o_loss))
         r_dig = _compute_ref_digest(h_loss, o_loss, tau_f)
-        cache.tracks[name] = _CachedDevTrack(
-            spec=dict(spec),
+        staged[name] = _CachedDevTrack(
+            spec=dict(eff_spec),
             batch_cpu=batch_cpu,
             batch_sha256=batch_digest,
             reference_device=run_dev,
@@ -610,17 +685,44 @@ def load_dev_tracks_into_cache(
             oracle_losses=o_loss,
             tau_floor=float(tau_f),
             ref_sha256=r_dig,
+            pinned=True,
         )
-    return bind_dev_val_cache(
-        cache,
-        device,
+        batch_digests[name] = batch_digest
+        ref_digests[name] = r_dig
+
+    dev_sim = "cpu" if sim_device == "cpu" else device.type
+    config_id = dev_eval_id(
         steps=steps,
-        specs=specs,
+        specs=eff_specs,
         track_weights=track_weights,
-        unit_scale=unit_scale,
-        sim_device=sim_device,
+        unit_scale=eff_unit_scale,
+        sim_device=dev_sim,
+        eval_device=device.type,
         amp=amp,
     )
+    bound_id = dev_eval_id(
+        steps=steps,
+        specs=eff_specs,
+        track_weights=track_weights,
+        unit_scale=eff_unit_scale,
+        sim_device=dev_sim,
+        eval_device=device.type,
+        amp=amp,
+        batch_digests=batch_digests,
+        ref_digests=ref_digests,
+    )
+
+    # Atomic commit after all validation & ref computation succeeded
+    if cache.steps != steps:
+        cache.tracks.clear()
+        cache.last_audit = {}
+        cache.steps = steps
+    cache.tracks.update(staged)
+    cache.config_id = config_id
+    cache.bound_dev_id = bound_id
+    cache.batch_digests = dict(batch_digests)
+    cache.ref_digests = dict(ref_digests)
+    return bound_id, batch_digests, ref_digests
 
 
 def _build_dev_track_batch(spec: dict[str, Any], *, n_units: int) -> ProcessBatch:
@@ -868,7 +970,37 @@ def evaluate_dev_validation(
             raise ValueError(f"Duplicate dev track: {name}")
         run_dev = device if use_cuda_sim else torch.device("cpu")
         cached = cache.tracks.get(name)
-        if (cached is None or cached.spec != spec or cached.batch_cpu.n != n_units
+        if cached is not None and cached.pinned:
+            if cached.batch_cpu.n != n_units:
+                raise ValueError(
+                    f"Pinned dev track {name!r} has n={cached.batch_cpu.n} units, expected {n_units} "
+                    f"for spec/unit_scale; refusing to silently rebuild."
+                )
+            if tuple(cached.batch_cpu.dims[:2]) != (int(spec["dims"][0]), int(spec["dims"][1])):
+                raise ValueError(
+                    f"Pinned dev track {name!r} dims {tuple(cached.batch_cpu.dims[:2])} != spec dims {tuple(spec['dims'])}"
+                )
+            if cached.reference_device != run_dev:
+                h_loss, o_loss = _compute_dev_refs(
+                    cached.batch_cpu,
+                    steps=steps,
+                    device=run_dev,
+                    is_mech=is_mech,
+                )
+                tau_f_r = max(DEV_VAL_TAU_FLOOR_MIN, compute_tau_floor(h_loss, o_loss))
+                r_dig_r = _compute_ref_digest(h_loss, o_loss, tau_f_r)
+                cache.tracks[name] = _CachedDevTrack(
+                    spec=dict(cached.spec),
+                    batch_cpu=cached.batch_cpu,
+                    batch_sha256=cached.batch_sha256,
+                    reference_device=run_dev,
+                    hold_losses=h_loss,
+                    oracle_losses=o_loss,
+                    tau_floor=float(tau_f_r),
+                    ref_sha256=r_dig_r,
+                    pinned=True,
+                )
+        elif (cached is None or cached.spec != spec or cached.batch_cpu.n != n_units
                 or cached.reference_device != run_dev):
             batch_cpu = _build_dev_track_batch(spec, n_units=n_units)
             batch_digest = compute_batch_sha256([batch_cpu])
@@ -885,6 +1017,7 @@ def evaluate_dev_validation(
                 reference_device=run_dev,
                 hold_losses=h_loss,
                 oracle_losses=o_loss,
+                pinned=False,
             )
 
         tr = cache.tracks[name]
