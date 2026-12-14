@@ -565,6 +565,7 @@ class AdaptiveCausalOracleM2:
         integ_l1: float = 0.35,
         integ_l2: float = 0.012,
         fast_linear_kernels: bool = True,
+        causal_cap_observability: bool = True,
     ) -> None:
         self.horizon = int(horizon)
         self.aux_horizon = max(max(self.PROF_LAGS), int(aux_horizon))
@@ -581,6 +582,7 @@ class AdaptiveCausalOracleM2:
         self.integ_l1 = float(integ_l1)
         self.integ_l2 = float(integ_l2)
         self.fast_linear_kernels = bool(fast_linear_kernels)
+        self.causal_cap_observability = bool(causal_cap_observability)
 
         self._ex: Optional[ExactLinearNow] = None
         self._is_mech: bool = False
@@ -599,6 +601,7 @@ class AdaptiveCausalOracleM2:
         self._eff_ms_vec: Optional[torch.Tensor] = None
         self._unstab_u: Optional[torch.Tensor] = None
         self._prev_cap_on: Optional[torch.Tensor] = None
+        self._cap_seen_mask: Optional[torch.Tensor] = None
         self._S_sh: Optional[torch.Tensor] = None
         self._Sdq_sh: Optional[torch.Tensor] = None
         self._yf: Optional[torch.Tensor] = None
@@ -646,6 +649,7 @@ class AdaptiveCausalOracleM2:
             unstab_u = torch.zeros(B, dtype=torch.bool, device=dev)
         self._unstab_u = unstab_u
         self._prev_cap_on = None
+        self._cap_seen_mask = None
         ms_vec = torch.where(unstab_u, torch.full_like(ms_vec, float(self.unstable_move_suppression)), ms_vec)
         self._is_nonlinear = bool(nl_u.any().item())
         self._eff_ms_vec = ms_vec
@@ -1152,6 +1156,31 @@ class AdaptiveCausalOracleM2:
             self.reset(batch)
         self._ensure_linearized_internal(batch, None, state, k, build_solver=False)
 
+    def _observable_cap_mask(self, batch: ProcessBatch, state: SimState, k: int) -> torch.Tensor:
+        """Causal mask of inner-loop caps observable to a public controller at step `k` (#286)."""
+        assert batch.cap is not None
+        cap = batch.cap
+        dev = batch.device
+        cap_on = cap.active_at(k)
+        if not self.causal_cap_observability:
+            return cap_on
+        narrow = cap.narrow_lim.to(device=dev, dtype=torch.bool)[:, None]
+        expose = cap.expose_obs.to(device=dev, dtype=torch.bool)[:, None]
+        k0 = cap.k0.to(device=dev)
+        k_after_onset = int(k) > k0
+        sat_now = (
+            (state.mv_sat.to(device=dev).abs() > 0.5)
+            if state.mv_sat is not None
+            else torch.zeros_like(cap_on)
+        )
+        if self._cap_seen_mask is None or self._cap_seen_mask.shape != cap_on.shape:
+            self._cap_seen_mask = torch.zeros_like(cap_on)
+        self._cap_seen_mask = cap_on & (self._cap_seen_mask | (expose & k_after_onset & sat_now))
+        vis_announced = cap_on & narrow
+        vis_readback = cap_on & (~narrow) & expose & k_after_onset & self._cap_seen_mask
+        vis_blind = cap_on & (~narrow) & (~expose) & (int(k) > (k0 + 1))
+        return vis_announced | vis_readback | vis_blind
+
     @torch.no_grad()
     def query(
         self,
@@ -1175,14 +1204,15 @@ class AdaptiveCausalOracleM2:
         unit_need_solve = (self._plan_u is None) | ((int(k) - self._last_plan_k_vec) >= self.replan_every)
         if self._unstab_u is not None and bool(self._unstab_u.any().item()):
             unit_need_solve = unit_need_solve | self._unstab_u
+        cap_vis_k: Optional[torch.Tensor] = None
         if batch.cap is not None:
-            cap_on_now = batch.cap.active_at(k)
+            cap_vis_k = self._observable_cap_mask(batch, state, k)
             cap_changed = (
-                cap_on_now.any(dim=-1)
+                cap_vis_k.any(dim=-1)
                 if self._prev_cap_on is None
-                else (cap_on_now != self._prev_cap_on).any(dim=-1)
+                else (cap_vis_k != self._prev_cap_on).any(dim=-1)
             )
-            self._prev_cap_on = cap_on_now
+            self._prev_cap_on = cap_vis_k
             if bool(cap_changed.any().item()):
                 unit_need_solve = unit_need_solve | cap_changed
         if bool(unit_need_solve.any().item()):
@@ -1198,11 +1228,10 @@ class AdaptiveCausalOracleM2:
             stick_mv, slew_mult = _active_actuator_faults(fz)
             ulo_eff = t_task["ulo"]
             uhi_eff = t_task["uhi"]
-            if batch.cap is not None:
-                cap_on_k = batch.cap.active_at(k)
-                if bool(cap_on_k.any().item()):
-                    ulo_eff = torch.where(cap_on_k, torch.maximum(ulo_eff, batch.cap.cap_lo.to(ulo_eff.dtype)), ulo_eff)
-                    uhi_eff = torch.where(cap_on_k, torch.minimum(uhi_eff, batch.cap.cap_hi.to(uhi_eff.dtype)), uhi_eff)
+            if batch.cap is not None and cap_vis_k is not None:
+                if bool(cap_vis_k.any().item()):
+                    ulo_eff = torch.where(cap_vis_k, torch.maximum(ulo_eff, batch.cap.cap_lo.to(ulo_eff.dtype)), ulo_eff)
+                    uhi_eff = torch.where(cap_vis_k, torch.minimum(uhi_eff, batch.cap.cap_hi.to(uhi_eff.dtype)), uhi_eff)
                     ulo_eff = torch.minimum(ulo_eff, uhi_eff)
             u_lo_rel = (ulo_eff - state.u) / slew
             u_hi_rel = (uhi_eff - state.u) / slew
