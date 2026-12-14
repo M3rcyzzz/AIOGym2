@@ -584,9 +584,11 @@ class BeliefCacheM3:
     pred_ring: torch.Tensor           # (B, H, ncv, 3) chronological symlog delta preds, index -1 is t-1
     pred_valid_ring: torch.Tensor     # (B, H, ncv)
     pred_band_ring: torch.Tensor      # (B, H, ncv) origin band at prediction step
+    pred_frame_ring: torch.Tensor     # (B, H, ncv) int64 coordinate frame id at prediction step (#313)
     pred_step1_lin_ring: torch.Tensor # (B, H, ncv) linear 1-step predicted delta (raw y units)
     arr_t_ring: torch.Tensor          # (B, H, ncv) int64 collection timestamp of accepted arrivals (or _UNSET_SAMP_T)
     arr_y_ring: torch.Tensor          # (B, H, ncv) float32 accepted sample value
+    arr_frame_ring: torch.Tensor      # (B, H, ncv) int64 coordinate frame id of accepted arrivals (#313)
     mv_act_ring: torch.Tensor         # (B, H, M_slots) accepted-command voluntary excitation
     mv_real_ring: torch.Tensor        # (B, H, M_slots) realized non-saturated voluntary excitation (#306)
     mv_real_tot_ring: torch.Tensor    # (B, H, M_slots) realized total displacement incl. forced cap moves (#306)
@@ -607,7 +609,8 @@ class BeliefCacheM3:
         tensors = (
             self.z_cv_fast, self.z_cv_slow, self.z_mv_fast, self.z_mv_slow,
             self.z_edge_fast, self.z_edge_slow, self.pred_ring, self.pred_valid_ring,
-            self.pred_band_ring, self.pred_step1_lin_ring, self.arr_t_ring, self.arr_y_ring,
+            self.pred_band_ring, self.pred_frame_ring, self.pred_step1_lin_ring,
+            self.arr_t_ring, self.arr_y_ring, self.arr_frame_ring,
             self.mv_act_ring, self.mv_real_ring, self.mv_real_tot_ring, self.mv_real_valid_ring,
             self.prev_gap_slew, self.prev_ach_known, self.prev_slew_norm,
             self.last_samp_t, self.last_samp_id, self.y_rec_last,
@@ -626,9 +629,11 @@ class BeliefCacheM3:
             pred_ring=torch.zeros_like(self.pred_ring),
             pred_valid_ring=torch.zeros_like(self.pred_valid_ring),
             pred_band_ring=torch.ones_like(self.pred_band_ring),
+            pred_frame_ring=torch.full_like(self.pred_frame_ring, -1),
             pred_step1_lin_ring=torch.zeros_like(self.pred_step1_lin_ring),
             arr_t_ring=torch.full_like(self.arr_t_ring, _UNSET_SAMP_T),
             arr_y_ring=torch.zeros_like(self.arr_y_ring),
+            arr_frame_ring=torch.full_like(self.arr_frame_ring, -1),
             mv_act_ring=torch.zeros_like(self.mv_act_ring),
             mv_real_ring=torch.zeros_like(self.mv_real_ring),
             mv_real_tot_ring=torch.zeros_like(self.mv_real_tot_ring),
@@ -658,9 +663,11 @@ class BeliefCacheM3:
             pred_ring=self.pred_ring[ix].clone(),
             pred_valid_ring=self.pred_valid_ring[ix].clone(),
             pred_band_ring=self.pred_band_ring[ix].clone(),
+            pred_frame_ring=self.pred_frame_ring[ix].clone(),
             pred_step1_lin_ring=self.pred_step1_lin_ring[ix].clone(),
             arr_t_ring=self.arr_t_ring[ix].clone(),
             arr_y_ring=self.arr_y_ring[ix].clone(),
+            arr_frame_ring=self.arr_frame_ring[ix].clone(),
             mv_act_ring=self.mv_act_ring[ix].clone(),
             mv_real_ring=self.mv_real_ring[ix].clone(),
             mv_real_tot_ring=self.mv_real_tot_ring[ix].clone(),
@@ -701,9 +708,11 @@ def _snapshot_belief_cache(
         pred_ring=_cp(bc.pred_ring),
         pred_valid_ring=_cp(bc.pred_valid_ring),
         pred_band_ring=_cp(bc.pred_band_ring),
+        pred_frame_ring=_cp(bc.pred_frame_ring),
         pred_step1_lin_ring=_cp(bc.pred_step1_lin_ring),
         arr_t_ring=_cp(bc.arr_t_ring),
         arr_y_ring=_cp(bc.arr_y_ring),
+        arr_frame_ring=_cp(bc.arr_frame_ring),
         mv_act_ring=_cp(bc.mv_act_ring),
         mv_real_ring=_cp(bc.mv_real_ring),
         mv_real_tot_ring=_cp(bc.mv_real_tot_ring),
@@ -745,9 +754,11 @@ def _clone_expand_belief_cache(
         pred_ring=_mv(bc.pred_ring),
         pred_valid_ring=_mv(bc.pred_valid_ring),
         pred_band_ring=_mv(bc.pred_band_ring),
+        pred_frame_ring=_mv(bc.pred_frame_ring),
         pred_step1_lin_ring=_mv(bc.pred_step1_lin_ring),
         arr_t_ring=_mv(bc.arr_t_ring),
         arr_y_ring=_mv(bc.arr_y_ring),
+        arr_frame_ring=_mv(bc.arr_frame_ring),
         mv_act_ring=_mv(bc.mv_act_ring),
         mv_real_ring=_mv(bc.mv_real_ring),
         mv_real_tot_ring=_mv(bc.mv_real_tot_ring),
@@ -783,9 +794,11 @@ def _expand_belief_cache_to_dual(
         pred_ring=bc.pred_ring,
         pred_valid_ring=bc.pred_valid_ring,
         pred_band_ring=bc.pred_band_ring,
+        pred_frame_ring=bc.pred_frame_ring,
         pred_step1_lin_ring=bc.pred_step1_lin_ring,
         arr_t_ring=bc.arr_t_ring,
         arr_y_ring=bc.arr_y_ring,
+        arr_frame_ring=bc.arr_frame_ring,
         mv_act_ring=_pad_and_place_mv_slots(bc.mv_act_ring, nmv, 2, slot_sign),
         mv_real_ring=_pad_and_place_mv_slots(bc.mv_real_ring, nmv, 2, slot_sign),
         mv_real_tot_ring=_pad_and_place_mv_slots(bc.mv_real_tot_ring, nmv, 2, slot_sign),
@@ -885,9 +898,11 @@ class OnlineBeliefModuleM3(nn.Module):
             pred_ring=z(B, BELIEF_RING_H, ncv, 3),
             pred_valid_ring=z(B, BELIEF_RING_H, ncv),
             pred_band_ring=torch.ones(B, BELIEF_RING_H, ncv, device=device, dtype=torch.float32),
+            pred_frame_ring=torch.full((B, BELIEF_RING_H, ncv), -1, device=device, dtype=torch.long),
             pred_step1_lin_ring=z(B, BELIEF_RING_H, ncv),
             arr_t_ring=torch.full((B, BELIEF_RING_H, ncv), _UNSET_SAMP_T, device=device, dtype=torch.long),
             arr_y_ring=z(B, BELIEF_RING_H, ncv),
+            arr_frame_ring=torch.full((B, BELIEF_RING_H, ncv), -1, device=device, dtype=torch.long),
             mv_act_ring=z(B, BELIEF_RING_H, nmv),
             mv_real_ring=z(B, BELIEF_RING_H, nmv),
             mv_real_tot_ring=z(B, BELIEF_RING_H, nmv),
@@ -921,6 +936,7 @@ class OnlineBeliefModuleM3(nn.Module):
         cv_value: Optional[torch.Tensor] = None,
         cv_band: Optional[torch.Tensor] = None,
         cv_sample_id: Optional[torch.Tensor] = None,
+        cv_frame_id: Optional[torch.Tensor] = None,
         mv_ach_known: Optional[torch.Tensor] = None,
         mv_du_real: Optional[torch.Tensor] = None,
         mv_du_real_valid: Optional[torch.Tensor] = None,
@@ -1083,21 +1099,34 @@ class OnlineBeliefModuleM3(nn.Module):
             val_ok = dy_inv_ok
 
         H = BELIEF_RING_H
+        if cv_frame_id is not None:
+            frame_cur = cv_frame_id.to(device=dev, dtype=torch.long)
+            if frame_cur.ndim == 2:
+                frame_cur = frame_cur[:, None]
+            if frame_cur.shape != (B, T, ncv):
+                frame_cur = frame_cur.expand(B, T, ncv)
+        else:
+            frame_cur = torch.zeros((B, T, ncv), device=dev, dtype=torch.long)
+
         pred_all = torch.cat((st0.pred_ring.to(device=dev, dtype=torch.float32), pred_dy), dim=1)
         pvalid_all = torch.cat((st0.pred_valid_ring.to(device=dev, dtype=torch.float32), cm_f), dim=1)
         pband_all = torch.cat((st0.pred_band_ring.to(device=dev, dtype=torch.float32), band_cur), dim=1)
+        pframe_all = torch.cat((st0.pred_frame_ring.to(device=dev, dtype=torch.long), frame_cur), dim=1)
         p1_lin_cur = _inv_symlog(pred_dy[..., 0]) * band_cur * cm_f
         p1lin_all = torch.cat((st0.pred_step1_lin_ring.to(device=dev, dtype=torch.float32), p1_lin_cur), dim=1)
 
         arr_store_ok = is_arrival & val_ok
         arr_t_cur = torch.where(arr_store_ok, t_samp_cand, torch.full_like(t_samp_cand, _UNSET_SAMP_T))
         arr_y_cur = torch.where(arr_store_ok, y_cur, torch.zeros_like(y_cur))
+        arr_frame_cur = torch.where(arr_store_ok, frame_cur, torch.full_like(frame_cur, -1))
         arr_t_all = torch.cat((st0.arr_t_ring.to(device=dev, dtype=torch.long), arr_t_cur), dim=1)
         arr_y_all = torch.cat((st0.arr_y_ring.to(device=dev, dtype=torch.float32), arr_y_cur), dim=1)
+        arr_frame_all = torch.cat((st0.arr_frame_ring.to(device=dev, dtype=torch.long), arr_frame_cur), dim=1)
 
         # Sliding window of strictly-prior H chronological steps: (B, T, ncv, H)
         arr_t_win = arr_t_all[:, :-1].unfold(1, H, 1)
         arr_y_win = arr_y_all[:, :-1].unfold(1, H, 1)
+        arr_frame_win = arr_frame_all[:, :-1].unfold(1, H, 1)
 
         t_pos = torch.arange(T, device=dev, dtype=torch.long)[None, :, None]
         errs_exact: list[torch.Tensor] = []
@@ -1110,12 +1139,15 @@ class OnlineBeliefModuleM3(nn.Module):
             p_h = torch.gather(pred_all[..., h_idx], 1, g_idx)
             v_h = torch.gather(pvalid_all, 1, g_idx)
             b_h = torch.gather(pband_all, 1, g_idx).clamp_min(1e-9)
+            pf_h = torch.gather(pframe_all, 1, g_idx)
 
             m_orig = arr_t_win == t_orig[..., None]
             has_orig = m_orig.any(dim=-1)
             y_orig = (arr_y_win * m_orig.float()).sum(dim=-1)
+            orig_frame = (arr_frame_win * m_orig.long()).sum(dim=-1)
 
-            ok_h = in_ring & has_orig & (v_h > 0.5)
+            same_frame_h = (orig_frame == frame_cur) & (pf_h == frame_cur)
+            ok_h = in_ring & has_orig & (v_h > 0.5) & same_frame_h
             actual_h = symlog(((y_cur - y_orig) / b_h).clamp(-20.0, 20.0))
             err_h = symlog((actual_h - p_h).clamp(-50.0, 50.0)) * ok_h.float()
             errs_exact.append(err_h)
@@ -1129,17 +1161,21 @@ class OnlineBeliefModuleM3(nn.Module):
         z_cv0 = torch.zeros((B, 1, ncv), device=dev, dtype=torch.float32)
         cs_p1 = torch.cat((z_cv0, p1lin_all.cumsum(dim=1)), dim=1)
         cs_pv = torch.cat((z_cv0, pvalid_all.cumsum(dim=1)), dim=1)
+        f_tr = (pframe_all[:, 1:] != pframe_all[:, :-1]).float()  # f_tr[:, j] checks transition j -> j+1
+        cs_ftr = torch.cat((z_cv0, f_tr.cumsum(dim=1)), dim=1)    # length H + T
         gap_prev = t_samp_cand - prev_last_samp_t
         prev_off = step_idx - prev_last_samp_t
         m_prev = arr_t_win == prev_last_samp_t[..., None]
         has_prev = m_prev.any(dim=-1)
         y_prev = (arr_y_win * m_prev.float()).sum(dim=-1)
+        prev_frame = (arr_frame_win * m_prev.long()).sum(dim=-1)
 
         sparse_elig = (
             in_win_arr_b
             & val_ok
             & (~any_exact_ok)
             & has_prev
+            & (prev_frame == frame_cur)
             & (gap_prev >= 1)
             & (gap_prev <= BELIEF_MAX_DELAY)
             & (prev_off >= 1)
@@ -1148,9 +1184,13 @@ class OnlineBeliefModuleM3(nn.Module):
         idx_start = (H + t_pos - prev_off.clamp(1, H)).clamp(0, H + T)
         idx_end = (H + t_pos - d_lag.clamp(0, H)).clamp(0, H + T)
         b_prev = torch.gather(pband_all, 1, idx_start.clamp(0, H + T - 1)).clamp_min(1e-9)
+        pf_start = torch.gather(pframe_all, 1, idx_start.clamp(0, H + T - 1))
         pred_sum_lin = torch.gather(cs_p1, 1, idx_end) - torch.gather(cs_p1, 1, idx_start)
         valid_cnt = torch.gather(cs_pv, 1, idx_end) - torch.gather(cs_pv, 1, idx_start)
-        ok_sparse = sparse_elig & (valid_cnt >= gap_prev.float() - 0.5)
+        idx_tr_lo = idx_start.clamp(0, H + T - 1)
+        idx_tr_hi = torch.maximum(idx_end - 1, idx_start).clamp(0, H + T - 1)
+        frame_chgs = torch.gather(cs_ftr, 1, idx_tr_hi) - torch.gather(cs_ftr, 1, idx_tr_lo)
+        ok_sparse = sparse_elig & (valid_cnt >= gap_prev.float() - 0.5) & (pf_start == frame_cur) & (frame_chgs < 0.5)
 
         actual_sp = symlog(((y_cur - y_prev) / b_prev).clamp(-20.0, 20.0))
         pred_sp = symlog((pred_sum_lin / b_prev).clamp(-20.0, 20.0))
@@ -1293,9 +1333,11 @@ class OnlineBeliefModuleM3(nn.Module):
                 pred_ring=pred_all[:, -H:].detach(),
                 pred_valid_ring=pvalid_all[:, -H:].detach(),
                 pred_band_ring=pband_all[:, -H:].detach(),
+                pred_frame_ring=pframe_all[:, -H:].detach(),
                 pred_step1_lin_ring=p1lin_all[:, -H:].detach(),
                 arr_t_ring=arr_t_all[:, -H:].detach(),
                 arr_y_ring=arr_y_all[:, -H:].detach(),
+                arr_frame_ring=arr_frame_all[:, -H:].detach(),
                 mv_act_ring=u_all[:, -H:].detach(),
                 mv_real_ring=ur_all[:, -H:].detach(),
                 mv_real_tot_ring=urt_all[:, -H:].detach(),
@@ -1340,6 +1382,7 @@ class OnlineBeliefModuleM3(nn.Module):
         cv_value: Optional[torch.Tensor] = None,
         cv_band: Optional[torch.Tensor] = None,
         cv_sample_id: Optional[torch.Tensor] = None,
+        cv_frame_id: Optional[torch.Tensor] = None,
         mv_ach_known: Optional[torch.Tensor] = None,
         mv_du_real: Optional[torch.Tensor] = None,
         mv_du_real_valid: Optional[torch.Tensor] = None,
@@ -1347,7 +1390,7 @@ class OnlineBeliefModuleM3(nn.Module):
         return self._run_window(
             h_cv, h_mv, z_pair, cv_feat, mv_feat, cv_mask, mv_mask,
             state0=state0, mv_weight=mv_weight, freeze_belief=freeze_belief,
-            cv_value=cv_value, cv_band=cv_band, cv_sample_id=cv_sample_id,
+            cv_value=cv_value, cv_band=cv_band, cv_sample_id=cv_sample_id, cv_frame_id=cv_frame_id,
             mv_ach_known=mv_ach_known, mv_du_real=mv_du_real, mv_du_real_valid=mv_du_real_valid,
         )
 
@@ -1367,6 +1410,7 @@ class OnlineBeliefModuleM3(nn.Module):
         cv_value: Optional[torch.Tensor] = None,
         cv_band: Optional[torch.Tensor] = None,
         cv_sample_id: Optional[torch.Tensor] = None,
+        cv_frame_id: Optional[torch.Tensor] = None,
         mv_ach_known: Optional[torch.Tensor] = None,
         mv_du_real: Optional[torch.Tensor] = None,
         mv_du_real_valid: Optional[torch.Tensor] = None,
@@ -1374,7 +1418,7 @@ class OnlineBeliefModuleM3(nn.Module):
         return self._run_window(
             h_cv, h_mv, z_pair, cv_feat, mv_feat, cv_mask, mv_mask,
             state0=state0, mv_weight=mv_weight, freeze_belief=freeze_belief,
-            cv_value=cv_value, cv_band=cv_band, cv_sample_id=cv_sample_id,
+            cv_value=cv_value, cv_band=cv_band, cv_sample_id=cv_sample_id, cv_frame_id=cv_frame_id,
             mv_ach_known=mv_ach_known, mv_du_real=mv_du_real, mv_du_real_valid=mv_du_real_valid,
         )
 
@@ -1909,6 +1953,7 @@ class AIOM3Net(nn.Module):
         cv_value: Optional[torch.Tensor] = None,
         cv_band: Optional[torch.Tensor] = None,
         cv_sample_id: Optional[torch.Tensor] = None,
+        cv_frame_id: Optional[torch.Tensor] = None,
         mv_ach_known: Optional[torch.Tensor] = None,
         mv_du_real: Optional[torch.Tensor] = None,
         mv_du_real_valid: Optional[torch.Tensor] = None,
@@ -2057,7 +2102,7 @@ class AIOM3Net(nn.Module):
             h_cv_b, h_mv_b, z_pair, b_pred_dy, b_indep, _ = self.belief_mod.forward_seq(
                 x[:, :, :ncv], x[:, :, ncv:], z_pair, cv_feat, mv_feat_al, cv_mask, mv_mask,
                 state0=belief_state0, mv_weight=mv_weight, freeze_belief=freeze_belief,
-                cv_value=cv_value, cv_band=cv_band, cv_sample_id=cv_sample_id,
+                cv_value=cv_value, cv_band=cv_band, cv_sample_id=cv_sample_id, cv_frame_id=cv_frame_id,
                 mv_ach_known=ak_in, mv_du_real=dur_in, mv_du_real_valid=duv_in,
             )
             x = torch.cat((h_cv_b, h_mv_b), dim=2)
@@ -2099,6 +2144,7 @@ class AIOM3Net(nn.Module):
         cv_value: Optional[torch.Tensor] = None,
         cv_band: Optional[torch.Tensor] = None,
         cv_sample_id: Optional[torch.Tensor] = None,
+        cv_frame_id: Optional[torch.Tensor] = None,
         mv_ach_known: Optional[torch.Tensor] = None,
         mv_du_real: Optional[torch.Tensor] = None,
         mv_du_real_valid: Optional[torch.Tensor] = None,
@@ -2259,6 +2305,7 @@ class AIOM3Net(nn.Module):
                 cv_value=(cv_value[:, None] if (cv_value is not None and cv_value.ndim == 2) else cv_value),
                 cv_band=(cv_band[:, None] if (cv_band is not None and cv_band.ndim == 2) else cv_band),
                 cv_sample_id=(cv_sample_id[:, None] if (cv_sample_id is not None and cv_sample_id.ndim == 2) else cv_sample_id),
+                cv_frame_id=(cv_frame_id[:, None] if (cv_frame_id is not None and cv_frame_id.ndim == 2) else cv_frame_id),
                 mv_ach_known=ak_st, mv_du_real=dur_st, mv_du_real_valid=duv_st,
             )
             x = torch.cat((h_cv_b, h_mv_b), dim=2)
@@ -2353,6 +2400,10 @@ class AIOM3Controller:
         self._step_cnt: int = 0
         self._units: Optional[str] = None
         self._freeze_belief: bool = False
+        self._norm_target_acc: Optional[torch.Tensor] = None
+        self._norm_frame_id: Optional[torch.Tensor] = None
+        self._norm_prev_span: Optional[torch.Tensor] = None
+        self._norm_prev_tol: Optional[torch.Tensor] = None
 
     def reset(self, spec: PublicSpec) -> None:
         self._state = None
@@ -2361,6 +2412,10 @@ class AIOM3Controller:
         self._step_cnt = 0
         self._units = getattr(spec, "units", None)
         self._freeze_belief = False
+        self._norm_target_acc = None
+        self._norm_frame_id = None
+        self._norm_prev_span = None
+        self._norm_prev_tol = None
 
     def clear_belief(self) -> None:
         """Clear ONLY the online belief state `z` while preserving encoder weights & control interface (#277)."""
@@ -2401,6 +2456,10 @@ class AIOM3Controller:
             "step_cnt": int(self._step_cnt),
             "units": self._units,
             "freeze_belief": bool(self._freeze_belief),
+            "norm_target_acc": self._norm_target_acc.detach().clone() if self._norm_target_acc is not None else None,
+            "norm_frame_id": self._norm_frame_id.detach().clone() if self._norm_frame_id is not None else None,
+            "norm_prev_span": self._norm_prev_span.detach().clone() if self._norm_prev_span is not None else None,
+            "norm_prev_tol": self._norm_prev_tol.detach().clone() if self._norm_prev_tol is not None else None,
         }
 
     def restore_state(self, snap: Mapping[str, Any]) -> None:
@@ -2412,6 +2471,14 @@ class AIOM3Controller:
         self._step_cnt = int(snap.get("step_cnt", 0))
         self._units = snap.get("units", self._units)
         self._freeze_belief = bool(snap.get("freeze_belief", False))
+        for attr, key in (
+            ("_norm_target_acc", "norm_target_acc"),
+            ("_norm_frame_id", "norm_frame_id"),
+            ("_norm_prev_span", "norm_prev_span"),
+            ("_norm_prev_tol", "norm_prev_tol"),
+        ):
+            v = snap.get(key)
+            setattr(self, attr, v.detach().to(device=self.device).clone() if isinstance(v, torch.Tensor) else None)
 
     def belief_memory_bytes(self) -> int:
         """Total live byte footprint of the clearable belief state across active units (#277)."""
@@ -2428,8 +2495,20 @@ class AIOM3Controller:
             obs, self._prev_act, device=self.device, dtype=torch.float32, units=self._units,
             mv_dim=self.net.d_mv_in, use_nominal_slew=use_nom,
         )
-        cv_val_t = torch.as_tensor(obs["cv_value"], device=self.device, dtype=torch.float32)
-        cv_band_t = torch.as_tensor(obs["cv_band"], device=self.device, dtype=torch.float32).clamp_min(1e-12)
+        has_explicit_meas = obs.get("cv_meas") is not None
+        if has_explicit_meas:
+            cv_val_t = torch.as_tensor(obs["cv_meas"], device=self.device, dtype=torch.float32)
+            cv_band_raw = obs.get("cv_meas_band", obs["cv_band"])
+            cv_band_t = torch.as_tensor(cv_band_raw, device=self.device, dtype=torch.float32).clamp_min(1e-12)
+        else:
+            cv_val_t = torch.as_tensor(obs["cv_value"], device=self.device, dtype=torch.float32)
+            cv_band_t = torch.as_tensor(obs["cv_band"], device=self.device, dtype=torch.float32).clamp_min(1e-12)
+        cv_fid_raw = obs.get("cv_frame_id")
+        cv_frame_t: Optional[torch.Tensor] = (
+            torch.as_tensor(cv_fid_raw, device=self.device, dtype=torch.long)
+            if cv_fid_raw is not None
+            else None
+        )
         cv_sid_raw = obs.get("cv_sample_id")
         cv_sid_t = (
             torch.as_tensor(cv_sid_raw, device=self.device, dtype=torch.long)
@@ -2472,6 +2551,8 @@ class AIOM3Controller:
             )
             cv_val_t = cv_val_t[None]
             cv_band_t = cv_band_t[None]
+            if cv_frame_t is not None and cv_frame_t.ndim == 1:
+                cv_frame_t = cv_frame_t[None]
             if cv_sid_t is not None:
                 cv_sid_t = cv_sid_t[None]
             if mv_ak_t.ndim == 1:
@@ -2480,6 +2561,73 @@ class AIOM3Controller:
                 mv_dur_t = mv_dur_t[None]
             if mv_duv_t is not None and mv_duv_t.ndim == 1:
                 mv_duv_t = mv_duv_t[None]
+        # Fixed-origin public measurement alignment for `units="normalized"` without explicit `cv_meas` (#313):
+        # accumulate target increments `d_target = -cv_prev_target` while bandwidth is constant, and
+        # bump `cv_frame_id` (masking unmapped cross-scale diffs) whenever span/tol scale shifts.
+        if not has_explicit_meas:
+            cv_tgt_t = torch.as_tensor(obs["cv_target"], device=self.device, dtype=torch.float32)
+            if unbatched and cv_tgt_t.ndim == 1:
+                cv_tgt_t = cv_tgt_t[None]
+            if self._units == "physical":
+                is_norm_stream = False
+            elif self._units == "normalized":
+                is_norm_stream = True
+            else:
+                is_norm_stream = bool(
+                    float((cv_tgt_t * cm).abs().max().item()) == 0.0
+                    and float(((cv_band_t - cm) * cm).abs().max().item()) < 1e-6
+                )
+            if is_norm_stream:
+                cv_hi_t = torch.as_tensor(obs["cv_hi"], device=self.device, dtype=torch.float32)
+                cv_lo_t = torch.as_tensor(obs["cv_lo"], device=self.device, dtype=torch.float32)
+                cv_ptgt_t = torch.as_tensor(obs["cv_prev_target"], device=self.device, dtype=torch.float32)
+                cv_kn_t = torch.as_tensor(obs["cv_known"], device=self.device, dtype=torch.float32)
+                cv_tol_raw = obs.get("cv_tol")
+                cv_tol_t = (
+                    torch.as_tensor(cv_tol_raw, device=self.device, dtype=torch.float32)
+                    if cv_tol_raw is not None
+                    else torch.ones_like(cv_val_t)
+                )
+                if unbatched:
+                    if cv_hi_t.ndim == 1:
+                        cv_hi_t = cv_hi_t[None]
+                    if cv_lo_t.ndim == 1:
+                        cv_lo_t = cv_lo_t[None]
+                    if cv_ptgt_t.ndim == 1:
+                        cv_ptgt_t = cv_ptgt_t[None]
+                    if cv_kn_t.ndim == 1:
+                        cv_kn_t = cv_kn_t[None]
+                    if cv_tol_t.ndim == 1:
+                        cv_tol_t = cv_tol_t[None]
+                cur_span = (cv_hi_t - cv_lo_t) * cm
+                cur_tol = cv_tol_t * cm
+                d_tgt = (-cv_ptgt_t) * cm
+                if self._norm_target_acc is None or self._norm_target_acc.shape != cv_val_t.shape:
+                    self._norm_target_acc = torch.zeros_like(cv_val_t)
+                    self._norm_frame_id = torch.zeros(cv_val_t.shape, device=self.device, dtype=torch.long)
+                    self._norm_prev_span = cur_span.clone()
+                    self._norm_prev_tol = cur_tol.clone()
+                else:
+                    assert self._norm_frame_id is not None and self._norm_prev_span is not None and self._norm_prev_tol is not None
+                    sp_max = torch.maximum(cur_span.abs(), self._norm_prev_span.abs()).clamp_min(1e-6)
+                    sp_chg = (cur_span - self._norm_prev_span).abs() > 1e-4 * sp_max
+                    tl_max = torch.maximum(cur_tol.abs(), self._norm_prev_tol.abs()).clamp_min(1e-6)
+                    tl_chg = (cur_tol - self._norm_prev_tol).abs() > 1e-4 * tl_max
+                    bad_dt = ~torch.isfinite(d_tgt)
+                    f_sw = (sp_chg | tl_chg | bad_dt) & (cm > 0.5)
+                    self._norm_frame_id = self._norm_frame_id + f_sw.long()
+                    self._norm_target_acc = torch.where(
+                        f_sw,
+                        torch.zeros_like(self._norm_target_acc),
+                        self._norm_target_acc + torch.where(torch.isfinite(d_tgt), d_tgt, torch.zeros_like(d_tgt)),
+                    )
+                    self._norm_prev_span = cur_span.clone()
+                    self._norm_prev_tol = cur_tol.clone()
+                cv_val_t = torch.where(cv_kn_t > 0.5, cv_val_t + self._norm_target_acc, torch.zeros_like(cv_val_t)) * cm
+                if cv_frame_t is None:
+                    cv_frame_t = self._norm_frame_id
+                else:
+                    cv_frame_t = cv_frame_t * 1_000_003 + self._norm_frame_id
         mv_ak_t = mv_ak_t.reshape_as(mm) * mm.float()
         if mv_dur_t is not None and mv_duv_t is not None:
             mv_duv_t = mv_duv_t.reshape_as(mm) * mv_ak_t
@@ -2499,7 +2647,7 @@ class AIOM3Controller:
                     dual_mv=dual_mv, pair_is_signed=pair_is_signed,
                     canonical_sign=s_sign, force_dual=self.physical_slots,
                     freeze_belief=self._freeze_belief,
-                    cv_value=cv_val_t, cv_band=cv_band_t, cv_sample_id=cv_sid_t,
+                    cv_value=cv_val_t, cv_band=cv_band_t, cv_sample_id=cv_sid_t, cv_frame_id=cv_frame_t,
                     mv_ach_known=mv_ak_t, mv_du_real=mv_dur_t, mv_du_real_valid=mv_duv_t,
                 )
             else:
@@ -2517,6 +2665,7 @@ class AIOM3Controller:
                         freeze_belief=self._freeze_belief,
                         cv_value=cv_val_t[b0:b1], cv_band=cv_band_t[b0:b1],
                         cv_sample_id=(cv_sid_t[b0:b1] if cv_sid_t is not None else None),
+                        cv_frame_id=(cv_frame_t[b0:b1] if cv_frame_t is not None else None),
                         mv_ach_known=mv_ak_t[b0:b1],
                         mv_du_real=(mv_dur_t[b0:b1] if mv_dur_t is not None else None),
                         mv_du_real_valid=(mv_duv_t[b0:b1] if mv_duv_t is not None else None),

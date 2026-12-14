@@ -654,6 +654,35 @@ def _warmup_prefix_any(
     return res[0], res[1], res[2], res[3], res[4], None
 
 
+def _extract_public_fixed_origin_cv(
+    batch: ProcessBatch,
+    state: SimState,
+    k: int,
+    *,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Strictly public fixed-origin measured CV & origin bandwidth (zero hidden `state.yt` leak, #313).
+
+    Identical in semantics to `hflash.observe(..., units='physical', apply_phys_map=False)` for
+    `(cv_value, cv_band)`: masks bad/dropped sensors to 0, applies `rowm` and `batch.row_perm`,
+    and keeps a fixed engineering origin independent of setpoint or band changes.
+    """
+    c = batch.c
+    t = batch.task(batch.seg_at(k), k)
+    rowm = c["rowm"] * (1.0 - c["dvr"]) if batch.blind else c["rowm"]
+    known = (state.bad <= 0) & (~state.dropped)
+    y_pub = torch.where(known, state.y, torch.zeros_like(state.y)) * rowm
+    band_pub = t["scale"].clamp_min(1e-12) * rowm + (1.0 - rowm)
+    if batch.row_perm is not None:
+        rp = batch.row_perm.to(device=y_pub.device, dtype=torch.long)
+        y_pub = torch.gather(y_pub, -1, rp)
+        band_pub = torch.gather(band_pub, -1, rp)
+    return (
+        y_pub.to(device=device, dtype=torch.float32),
+        band_pub.to(device=device, dtype=torch.float32).clamp_min(1e-12),
+    )
+
+
 def _forward_seq_any(
     policy: nn.Module,
     cv_obs: torch.Tensor,
@@ -677,6 +706,7 @@ def _forward_seq_any(
     force_dual: bool = False,
     cv_value: Optional[torch.Tensor] = None,
     cv_band: Optional[torch.Tensor] = None,
+    cv_frame_id: Optional[torch.Tensor] = None,
     mv_ach_known: Optional[torch.Tensor] = None,
     mv_du_real: Optional[torch.Tensor] = None,
     mv_du_real_valid: Optional[torch.Tensor] = None,
@@ -701,6 +731,8 @@ def _forward_seq_any(
             kw["cv_value"] = cv_value
         if cv_band is not None:
             kw["cv_band"] = cv_band
+        if cv_frame_id is not None:
+            kw["cv_frame_id"] = cv_frame_id
         if mv_ach_known is not None:
             kw["mv_ach_known"] = mv_ach_known
         if mv_du_real is not None:
@@ -1132,6 +1164,7 @@ def collect_base_and_tree_m2(
     yt_bandf_seq = torch.zeros(B, steps, ncv, dtype=torch.float32, device=buf_dev)
     cv_val_seq = torch.zeros(B, steps, ncv, dtype=torch.float32, device=buf_dev)
     cv_band_seq = torch.ones(B, steps, ncv, dtype=torch.float32, device=buf_dev)
+    cv_frame_seq = torch.zeros(B, steps, ncv, dtype=torch.int16, device=buf_dev)
     mv_ach_known_seq = torch.zeros(B, steps, nmv, dtype=torch.bool, device=buf_dev)
     mv_du_real_seq = torch.zeros(B, steps, nmv, dtype=torch.float32, device=buf_dev)
     mv_du_real_valid_seq = torch.zeros(B, steps, nmv, dtype=torch.bool, device=buf_dev)
@@ -1234,6 +1267,9 @@ def collect_base_and_tree_m2(
         else:
             obs = obs_raw
 
+        cv_meas_k, cv_band_meas_k = _extract_public_fixed_origin_cv(cur_batch, st, k_env, device=device)
+        cv_frame_val = 1 if (switch_k > 0 and k >= switch_k) else 0
+        cv_frame_k = torch.full((B, ncv), cv_frame_val, device=device, dtype=torch.long)
         cv_f, mv_f, pair, cm, mm, s_sign, dual_mv_k, pair_is_signed_k = encode_public_obs_m2_dual(
             obs, prev_act_pub, device=device, dtype=torch.float32, units="normalized",
             mv_dim=mv_dim_pol, use_nominal_slew=use_nom_slew_pol,
@@ -1297,8 +1333,9 @@ def collect_base_and_tree_m2(
                 canonical_sign=s_sign,
             )
             if _is_m3(policy):
-                step_kw["cv_value"] = obs_raw["cv_value"].to(device=device, dtype=torch.float32)
-                step_kw["cv_band"] = obs_raw["cv_band"].to(device=device, dtype=torch.float32).clamp_min(1e-12)
+                step_kw["cv_value"] = cv_meas_k
+                step_kw["cv_band"] = cv_band_meas_k
+                step_kw["cv_frame_id"] = cv_frame_k
                 if obs_raw.get("mv_ach_known") is not None:
                     ak_k = (obs_raw["mv_ach_known"].to(device=device, dtype=torch.float32) > 0.5).to(torch.float32) * mm
                 elif obs_raw.get("mv_achieved") is not None:
@@ -1392,8 +1429,9 @@ def collect_base_and_tree_m2(
         log_stiff_seq[:, k] = priv["p_cv"][..., 13].half().to(device=buf_dev)
         dy_true_seq[:, k] = priv["dy_true"].half().to(device=buf_dev)
         yt_bandf_seq[:, k] = priv["yt_bandf"].to(device=buf_dev)
-        cv_val_seq[:, k] = obs_raw["cv_value"].to(device=buf_dev, dtype=torch.float32)
-        cv_band_seq[:, k] = obs_raw["cv_band"].to(device=buf_dev, dtype=torch.float32).clamp_min(1e-12)
+        cv_val_seq[:, k] = cv_meas_k.to(device=buf_dev, dtype=torch.float32)
+        cv_band_seq[:, k] = cv_band_meas_k.to(device=buf_dev, dtype=torch.float32)
+        cv_frame_seq[:, k] = cv_frame_val
         if obs_raw.get("mv_ach_known") is not None:
             ak_b_k = (obs_raw["mv_ach_known"].to(device=buf_dev) > 0.5) & (mm.to(device=buf_dev) > 0.5)
         elif obs_raw.get("mv_achieved") is not None:
@@ -1456,6 +1494,7 @@ def collect_base_and_tree_m2(
         yt_bandf_seq = yt_bandf_seq.cpu()
         cv_val_seq = cv_val_seq.cpu()
         cv_band_seq = cv_band_seq.cpu()
+        cv_frame_seq = cv_frame_seq.cpu()
         mv_ach_known_seq = mv_ach_known_seq.cpu()
         mv_du_real_seq = mv_du_real_seq.cpu()
         mv_du_real_valid_seq = mv_du_real_valid_seq.cpu()
@@ -1632,6 +1671,7 @@ def collect_base_and_tree_m2(
                         if _is_m3(policy):
                             rec_kw["cv_value"] = cv_val_seq[idx_b, kr].to(device=device, dtype=torch.float32)
                             rec_kw["cv_band"] = cv_band_seq[idx_b, kr].to(device=device, dtype=torch.float32)
+                            rec_kw["cv_frame_id"] = cv_frame_seq[idx_b, kr].to(device=device, dtype=torch.long)
                             rec_kw["mv_ach_known"] = mv_ach_known_seq[idx_b, kr].to(device=device, dtype=torch.float32)
                             rec_kw["mv_du_real"] = mv_du_real_seq[idx_b, kr].to(device=device, dtype=torch.float32)
                             rec_kw["mv_du_real_valid"] = mv_du_real_valid_seq[idx_b, kr].to(device=device, dtype=torch.float32)
@@ -1692,6 +1732,8 @@ def collect_base_and_tree_m2(
         br_cv = torch.zeros(Bf * K_pol, H_f, ncv, CF_M2, dtype=torch.float16, device=br_buf_dev)
         br_cv_val = torch.zeros(Bf * K_pol, H_f, ncv, dtype=torch.float32, device=br_buf_dev)
         br_cv_band = torch.ones(Bf * K_pol, H_f, ncv, dtype=torch.float32, device=br_buf_dev)
+        br_cv_frame = torch.zeros(Bf * K_pol, H_f, ncv, dtype=torch.int16, device=br_buf_dev)
+        br_frame_val = 1 if (switch_k > 0 and k0 >= switch_k) else 0
         br_mv_ak = torch.zeros(Bf * K_pol, H_f, nmv, dtype=torch.bool, device=br_buf_dev)
         br_mv_dur = torch.zeros(Bf * K_pol, H_f, nmv, dtype=torch.float32, device=br_buf_dev)
         br_mv_duv = torch.zeros(Bf * K_pol, H_f, nmv, dtype=torch.bool, device=br_buf_dev)
@@ -1749,9 +1791,14 @@ def collect_base_and_tree_m2(
                 dual_mv=dual_p, pair_is_signed=pis_p,
                 canonical_sign=s_sgn_p,
             )
+            br_meas_all, br_band_all = _extract_public_fixed_origin_cv(sub_batch, sub_st, kt, device=device)
+            br_meas_p = br_meas_all[pol_idx_dev]
+            br_band_p = br_band_all[pol_idx_dev]
+            br_frame_p = torch.full((Bf * K_pol, ncv), br_frame_val, device=device, dtype=torch.long)
             if _is_m3(policy):
-                br_step_kw["cv_value"] = obs_pol["cv_value"].to(device=device, dtype=torch.float32)
-                br_step_kw["cv_band"] = obs_pol["cv_band"].to(device=device, dtype=torch.float32).clamp_min(1e-12)
+                br_step_kw["cv_value"] = br_meas_p
+                br_step_kw["cv_band"] = br_band_p
+                br_step_kw["cv_frame_id"] = br_frame_p
                 if obs_pol.get("mv_ach_known") is not None:
                     ak_p = (obs_pol["mv_ach_known"].to(device=device, dtype=torch.float32) > 0.5).to(torch.float32) * mm_p
                 elif obs_pol.get("mv_achieved") is not None:
@@ -1878,8 +1925,9 @@ def collect_base_and_tree_m2(
 
             pol_idx_sim = pol_idx_bk.to(device=sim_dev)
             br_cv[:, t] = cv_p.half().to(device=br_buf_dev)
-            br_cv_val[:, t] = obs_pol["cv_value"].to(device=br_buf_dev, dtype=torch.float32)
-            br_cv_band[:, t] = obs_pol["cv_band"].to(device=br_buf_dev, dtype=torch.float32).clamp_min(1e-12)
+            br_cv_val[:, t] = br_meas_p.to(device=br_buf_dev, dtype=torch.float32)
+            br_cv_band[:, t] = br_band_p.to(device=br_buf_dev, dtype=torch.float32)
+            br_cv_frame[:, t] = br_frame_val
             if obs_pol.get("mv_ach_known") is not None:
                 ak_pb = (obs_pol["mv_ach_known"].to(device=br_buf_dev) > 0.5) & (mm_p.to(device=br_buf_dev) > 0.5)
             elif obs_pol.get("mv_achieved") is not None:
@@ -1925,6 +1973,7 @@ def collect_base_and_tree_m2(
             br_cv = br_cv.cpu()
             br_cv_val = br_cv_val.cpu()
             br_cv_band = br_cv_band.cpu()
+            br_cv_frame = br_cv_frame.cpu()
             br_mv_ak = br_mv_ak.cpu()
             br_mv_dur = br_mv_dur.cpu()
             br_mv_duv = br_mv_duv.cpu()
@@ -2027,6 +2076,7 @@ def collect_base_and_tree_m2(
                 "cv_obs": br_cv.reshape(Bf, K_pol, H_f, ncv, CF_M2),
                 "cv_value": br_cv_val.reshape(Bf, K_pol, H_f, ncv),
                 "cv_band": br_cv_band.reshape(Bf, K_pol, H_f, ncv),
+                "cv_frame_id": br_cv_frame.reshape(Bf, K_pol, H_f, ncv),
                 "mv_ach_known": br_mv_ak.reshape(Bf, K_pol, H_f, nmv),
                 "mv_du_real": br_mv_dur.reshape(Bf, K_pol, H_f, nmv),
                 "mv_du_real_valid": br_mv_duv.reshape(Bf, K_pol, H_f, nmv),
@@ -2112,6 +2162,7 @@ def collect_base_and_tree_m2(
         "yt_bandf": yt_bandf_seq,
         "cv_value": cv_val_seq,
         "cv_band": cv_band_seq,
+        "cv_frame_id": cv_frame_seq,
         "mv_ach_known": mv_ach_known_seq,
         "mv_du_real": mv_du_real_seq,
         "mv_du_real_valid": mv_du_real_valid_seq,
@@ -2726,6 +2777,11 @@ def train_base_step_m2(
             if "cv_band" in ep
             else None
         )
+        cv_frame_full = (
+            ep["cv_frame_id"][b_sl, :t1].to(device=device, dtype=torch.long)
+            if "cv_frame_id" in ep
+            else None
+        )
         mv_ak_full = (
             (ep["mv_ach_known"][b_sl, :t1].to(device=device, dtype=torch.bool) & alive_pre[:, :, None]).to(torch.float32)
             if "mv_ach_known" in ep
@@ -2788,6 +2844,7 @@ def train_base_step_m2(
                     force_dual=use_dual_mb,
                     cv_value=(cv_val_full[:, s_start:t1] if cv_val_full is not None else None),
                     cv_band=(cv_band_full[:, s_start:t1] if cv_band_full is not None else None),
+                    cv_frame_id=(cv_frame_full[:, s_start:t1] if cv_frame_full is not None else None),
                     mv_ach_known=(mv_ak_full[:, s_start:t1] if mv_ak_full is not None else None),
                     mv_du_real=(mv_dur_full[:, s_start:t1] if mv_dur_full is not None else None),
                     mv_du_real_valid=(mv_duv_full[:, s_start:t1] if mv_duv_full is not None else None),
@@ -2824,6 +2881,7 @@ def train_base_step_m2(
                 force_dual=use_dual_mb,
                 cv_value=(cv_val_full[:, s_start:t1] if cv_val_full is not None else None),
                 cv_band=(cv_band_full[:, s_start:t1] if cv_band_full is not None else None),
+                cv_frame_id=(cv_frame_full[:, s_start:t1] if cv_frame_full is not None else None),
                 mv_ach_known=(mv_ak_full[:, s_start:t1] if mv_ak_full is not None else None),
                 mv_du_real=(mv_dur_full[:, s_start:t1] if mv_dur_full is not None else None),
                 mv_du_real_valid=(mv_duv_full[:, s_start:t1] if mv_duv_full is not None else None),
@@ -2917,6 +2975,9 @@ def train_base_step_m2(
                             ag_cur = cv_o_ep[:, t0:t1, :, 17] < 0.40  # log1p(0.5) ~= 0.405
                             ag_end = cv_o_ep[:, tf_w, :, 17] < 0.40
                             pub_pair_ok = valid_w & kn_cur & kn_end & ag_cur & ag_end
+                            if "cv_frame_id" in ep:
+                                cv_f_ep = ep["cv_frame_id"][b_sl].to(device=device, dtype=torch.long)
+                                pub_pair_ok = pub_pair_ok & (cv_f_ep[:, t0:t1] == cv_f_ep[:, tf_w])
                             y_pub_cur = _safe_zero(cv_v_ep[:, t0:t1], pub_pair_ok)
                             y_pub_end = _safe_zero(cv_v_ep[:, tf_w], pub_pair_ok)
                             b_pub_cur = torch.where(pub_pair_ok, cv_b_ep[:, t0:t1], torch.ones_like(y_pub_cur))
@@ -3223,6 +3284,11 @@ def train_tree_rl_step_m2(
                     if "cv_band" in ep
                     else None
                 )
+                c_cvf_u = (
+                    ep["cv_frame_id"][orig_idx, s_start:k0].to(device=device, dtype=torch.long)
+                    if "cv_frame_id" in ep
+                    else None
+                )
                 c_mvak_u = (
                     ep["mv_ach_known"][orig_idx, s_start:k0].to(device=device, dtype=torch.float32)
                     if "mv_ach_known" in ep
@@ -3264,7 +3330,7 @@ def train_tree_rl_step_m2(
                     if c_dm_u is not None:
                         c_dm_u = c_dm_u & al_c0[:, :, None]
             else:
-                c_cv_u = c_cvv_u = c_cvb_u = c_mvak_u = c_mvdur_u = c_mvduv_u = c_mv_u = c_pr_u = c_cm_u = c_mm_u = c_dm_u = c_ss_u = None
+                c_cv_u = c_cvv_u = c_cvb_u = c_cvf_u = c_mvak_u = c_mvdur_u = c_mvduv_u = c_mv_u = c_pr_u = c_cm_u = c_mm_u = c_dm_u = c_ss_u = None
 
             for g_list in chunks_g:
                 Kg = len(g_list)
@@ -3323,6 +3389,11 @@ def train_tree_rl_step_m2(
                     if "cv_band" in r
                     else None
                 )
+                b_cvf = (
+                    r["cv_frame_id"][u0:u1, g_list, :eval_len].to(device=device, dtype=torch.long)
+                    if "cv_frame_id" in r
+                    else None
+                )
                 b_mvak = (
                     _safe_zero(r["mv_ach_known"][u0:u1, g_list, :eval_len].to(device=device, dtype=torch.float32), alive_cg[:, :, :, None])
                     if "mv_ach_known" in r
@@ -3366,6 +3437,11 @@ def train_tree_rl_step_m2(
                         if (c_cvb_u is not None and b_cvb is not None)
                         else None
                     )
+                    cvf_in = (
+                        torch.cat((c_cvf_u[:, None].expand(-1, Kg, -1, -1), b_cvf), dim=2).reshape(Bu * Kg, ctx + eval_len, ep["ncv"])
+                        if (c_cvf_u is not None and b_cvf is not None)
+                        else None
+                    )
                     mvak_in = (
                         torch.cat((c_mvak_u[:, None].expand(-1, Kg, -1, -1), b_mvak), dim=2).reshape(Bu * Kg, ctx + eval_len, ep["nmv"])
                         if (c_mvak_u is not None and b_mvak is not None)
@@ -3399,6 +3475,7 @@ def train_tree_rl_step_m2(
                     cv_in = b_cv.reshape(Bu * Kg, eval_len, ep["ncv"], CF_M2)
                     cvv_in = b_cvv.reshape(Bu * Kg, eval_len, ep["ncv"]) if b_cvv is not None else None
                     cvb_in = b_cvb.reshape(Bu * Kg, eval_len, ep["ncv"]) if b_cvb is not None else None
+                    cvf_in = b_cvf.reshape(Bu * Kg, eval_len, ep["ncv"]) if b_cvf is not None else None
                     mvak_in = b_mvak.reshape(Bu * Kg, eval_len, ep["nmv"]) if b_mvak is not None else None
                     mvdur_in = b_mvdur.reshape(Bu * Kg, eval_len, ep["nmv"]) if b_mvdur is not None else None
                     mvduv_in = b_mvduv.reshape(Bu * Kg, eval_len, ep["nmv"]) if b_mvduv is not None else None
@@ -3423,7 +3500,7 @@ def train_tree_rl_step_m2(
                                 gru_h0=e_gh0, ms_ema0=e_ms0, pair0_state0=e_p0_0, pipe_state0=e_pp0, gram_ema0=e_gr0, surprise_state0=e_su0,
                                 t_offset=s_start, sync_layers=sync_layers,
                                 dual_mv=dm_in, pair_is_signed=ep_pis_r, canonical_sign=ss_in, force_dual=use_dual_u,
-                                cv_value=cvv_in, cv_band=cvb_in, mv_ach_known=mvak_in,
+                                cv_value=cvv_in, cv_band=cvb_in, cv_frame_id=cvf_in, mv_ach_known=mvak_in,
                                 mv_du_real=mvdur_in, mv_du_real_valid=mvduv_in,
                             )
                             raw_ema_t = getattr(policy_ema, "_orig_mod", policy_ema)
@@ -3443,7 +3520,7 @@ def train_tree_rl_step_m2(
                         gru_h0=gh0, ms_ema0=ms0, pair0_state0=p0_0, pipe_state0=pp0, gram_ema0=gr0, surprise_state0=su0,
                         t_offset=s_start, grad_ckpt=True, sync_layers=sync_layers,
                         dual_mv=dm_in, pair_is_signed=ep_pis_r, canonical_sign=ss_in, force_dual=use_dual_u,
-                        cv_value=cvv_in, cv_band=cvb_in, mv_ach_known=mvak_in,
+                        cv_value=cvv_in, cv_band=cvb_in, cv_frame_id=cvf_in, mv_ach_known=mvak_in,
                         mv_du_real=mvdur_in, mv_du_real_valid=mvduv_in,
                     )
                     raw_pol_t = getattr(policy, "_orig_mod", policy)
