@@ -802,3 +802,99 @@ def test_245_mpc_scale_consistency_on_zone_width_changes() -> None:
             st_e, _ = hflash.step(b_u, st_e, a_e, k)
     finally:
         torch.set_num_threads(prev_threads)
+
+
+def test_238_plug_flow_monotone_delay_and_241_intra_step_trip() -> None:
+    """#238 & #241: Opt-in plug-flow transport delay eliminates reference retreats; opt-in intra-step
+    mechanistic interlock detection catches fast intra-decision surge trips without changing v1 defaults."""
+    import hflash
+    from hflash.core.linear_kernel import plug_flow_lag
+    from hflash.core.step import observe, reset, step
+    from hflash.engine.solver import Mech
+    from hflash.plants.core_suite.comp import comp
+    from hflash.plants.prior import build
+
+    prev_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        # 1. #238: Constant-flow identity and strict non-retreating departure time on turndown reproducer
+        phi_const = torch.full((4, 129), 0.73, dtype=torch.float64)
+        dead_t = torch.tensor([[0.0, 5.5, 22.0, 80.0]] * 4, dtype=torch.float64)
+        torch.testing.assert_close(
+            plug_flow_lag(dead_t, phi_const, 128),
+            (dead_t / 0.73).clamp(0.0, 128.0),
+            atol=1e-12,
+            rtol=1e-12,
+        )
+
+        b = build(64, seed=53816000, dims="12x5", family="turndown")
+        s_pf = reset(b)
+        s_inst = reset(b)
+        i_u, j_cv = 26, 1
+        prev_src_pf = -10**9
+        prev_src_inst = -10**9
+        retreats_pf = 0
+        retreats_inst = 0
+        for k in range(411):
+            z = observe(b, s_pf, k)
+            e = (z["cv_target"] - z["cv_value"]) * z["cv_is_tracked"] * z["cv_known"] / z["cv_tol"].clamp_min(1e-8)
+            a = (0.015 * (z["pairing"] * e[:, :, None]).sum(1) * z["gain_sign"]).clamp(-1.0, 1.0)
+            u_pf, _ = step(b, s_pf, a, k, delay_mode="plug_flow")
+            p_k, t_k = b.params(b.seg_at(k), k), b.task(b.seg_at(k), k)
+            g = p_k["K"][i_u, j_cv, : b.nmv].abs()
+            use = (b.c["mvm"][i_u] > 0) & ((t_k["uhi"] - t_k["ulo"])[i_u] > 0.05) & (g > 0) & (g >= 0.05 * g.max())
+            D = p_k["dead"][i_u, j_cv, : b.nmv][use].min().reshape(1)
+            d_pf = int(plug_flow_lag(D, u_pf.phi_hist[i_u : i_u + 1], b.dmax).round().item())
+            if k >= 391:
+                if (k - d_pf) < prev_src_pf:
+                    retreats_pf += 1
+                prev_src_pf = k - d_pf
+            s_pf = u_pf
+
+            z2 = observe(b, s_inst, k)
+            e2 = (z2["cv_target"] - z2["cv_value"]) * z2["cv_is_tracked"] * z2["cv_known"] / z2["cv_tol"].clamp_min(1e-8)
+            a2 = (0.015 * (z2["pairing"] * e2[:, :, None]).sum(1) * z2["gain_sign"]).clamp(-1.0, 1.0)
+            u_i, _ = step(b, s_inst, a2, k)
+            d_i = int(round(D.item() / float(u_i.phi[i_u].item())))
+            if k >= 391:
+                if (k - d_i) < prev_src_inst:
+                    retreats_inst += 1
+                prev_src_inst = k - d_i
+            s_inst = u_i
+
+        assert retreats_inst > 0
+        assert retreats_pf == 0
+
+        # 2. #241: Fast intra-step surge trip on comp caught by trip_check='intra_step' with zero false positives
+        plant = comp()
+        model = Mech([plant], n=1, dtype=torch.float64)
+        x, w, p = plant.nominal()
+        for j_s in range(5):
+            w[0, 1] = 1.9 - 0.08 * j_s
+            x, _, aud = model.advance(x, w, p, guard_mode="adaptive", return_y=True, trip_check="intra_step", return_trip_info=True)
+            assert not bool(aud.hit.item()) and bool(aud.resolved.item())
+
+        # Unshocked control: zero false positives
+        _, _, aud_ctrl = model.advance(x.clone(), w.clone(), p, guard_mode="adaptive", return_y=True, trip_check="intra_step", return_trip_info=True)
+        assert not bool(aud_ctrl.hit.item()) and float(aud_ctrl.min_margin.item()) > 0.15 and bool(aud_ctrl.resolved.item())
+
+        # Shocked trajectory (p01=0.99): endpoint v1 misses; intra_step detects crossing near ~7 ms
+        w_shock = w.clone()
+        w_shock[0, 3] = 0.99
+        x_ep, y_ep, aud_ep = model.advance(x.clone(), w_shock, p, guard_mode="adaptive", return_y=True, trip_check="endpoint", return_trip_info=True)
+        x_is, y_is, aud_is = model.advance(x.clone(), w_shock, p, guard_mode="adaptive", return_y=True, trip_check="intra_step", return_trip_info=True)
+        assert not bool(aud_ep.hit.item())
+        assert bool(aud_is.hit.item()) and bool(aud_is.resolved.item())
+        assert int(aud_is.trip_var.item()) == 2
+        assert 0.004 <= float(aud_is.first_hit_t.item()) <= 0.012
+        assert float(aud_is.min_margin.item()) < -0.01
+        assert torch.equal(x_ep, x_is) and torch.equal(y_ep, y_is)
+
+        # End-to-end step(..., trip_check='intra_step') wiring on a mechanistic comp batch
+        bm = hflash.build_mech(2, seed=501241, plants=("comp",), dims="12x5", device="cpu")
+        st_m = reset(bm)
+        z_a = torch.zeros(2, bm.nmv, dtype=bm.dtype)
+        st_m1, out_m1 = step(bm, st_m, z_a, 0, guard_mode="adaptive", trip_check="intra_step")
+        assert torch.isfinite(out_m1.loss).all() and st_m1.phi_hist is not None
+    finally:
+        torch.set_num_threads(prev_threads)

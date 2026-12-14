@@ -82,6 +82,7 @@ def reset(batch: ProcessBatch, *, calm: bool = False) -> SimState:
         tripped=torch.zeros(n, dtype=torch.bool, device=dev),
         phi=phi0,
         dead_steps=dead0,
+        phi_hist=phi0[:, None].expand(n, dmax + 1).contiguous(),
     )
 
 
@@ -99,6 +100,9 @@ def resume(batch: ProcessBatch, state: SimState, *, calm: bool = False) -> SimSt
         for field_name in st.__dataclass_fields__:
             v_cur = getattr(st, field_name)
             v_rst = getattr(rest, field_name)
+            if v_cur is None or v_rst is None:
+                merged[field_name] = v_rst if v_cur is None else v_cur
+                continue
             mv = f.to(v_cur.device).view(-1, *([1] * (v_cur.ndim - 1)))
             merged[field_name] = torch.where(mv, v_rst, v_cur)
         st = SimState(**merged)
@@ -220,6 +224,8 @@ def step(
     calm: bool = False,
     *,
     unpermute: bool = True,
+    delay_mode: Literal["instantaneous", "plug_flow"] = "instantaneous",
+    trip_check: Literal["endpoint", "intra_step"] = "endpoint",
 ) -> tuple[SimState, StepOut]:
     """Advance one decision step `k -> k+1` under `torch.no_grad()`.
 
@@ -232,6 +238,8 @@ def step(
         guard_mode: mechanistic ROS2 accuracy guard mode ('adaptive' | 'adaptive_fast' | 'static_guarded' | 'fixed').
         calm: if True, zeroes stochastic step noise (deterministic scheduled events & FaultSpec remain active).
         unpermute: if True (default) and `batch.mv_perm` is set, maps `action` back to canonical plant order.
+        delay_mode: 'instantaneous' (v1 default, `dead / phi`) or 'plug_flow' (monotone cumulative-distance transport).
+        trip_check: 'endpoint' (v1 default, sampled at end of decision) or 'intra_step' (continuous intra-step interlock check).
     """
     if unpermute and batch.mv_perm is not None:
         inv = batch._mv_perm_inv
@@ -268,7 +276,17 @@ def step(
             dtype=batch.dtype,
             row_key=batch._rng_row_key,
         )
-    return step_linear(batch, state, a_in, k, z_norm=z, u_uni=u, guard_mode=guard_mode)
+    return step_linear(
+        batch,
+        state,
+        a_in,
+        k,
+        z_norm=z,
+        u_uni=u,
+        guard_mode=guard_mode,
+        delay_mode=delay_mode,
+        trip_check=trip_check,
+    )
 
 
 @torch.no_grad()
@@ -281,6 +299,8 @@ def step_pure(
     calm: bool = False,
     *,
     unpermute: bool = True,
+    delay_mode: Literal["instantaneous", "plug_flow"] = "instantaneous",
+    trip_check: Literal["endpoint", "intra_step"] = "endpoint",
 ) -> tuple[SimState, StepOut]:
     """Referentially transparent counterfactual step (zero side effects on `batch` or `state`).
 
@@ -288,4 +308,14 @@ def step_pure(
     calls at identical `(batch, state, k)` with different counterfactual actions share exact noise
     and leave `state` and `batch` untouched.
     """
-    return step(batch, state, action, k, guard_mode=guard_mode, calm=calm, unpermute=unpermute)
+    return step(
+        batch,
+        state,
+        action,
+        k,
+        guard_mode=guard_mode,
+        calm=calm,
+        unpermute=unpermute,
+        delay_mode=delay_mode,
+        trip_check=trip_check,
+    )

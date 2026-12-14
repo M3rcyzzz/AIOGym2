@@ -309,6 +309,29 @@ def _in_service(ulo: torch.Tensor, uhi: torch.Tensor) -> torch.Tensor:
     return (uhi - ulo) > (2.5 * PIN)
 
 
+def plug_flow_lag(dead: torch.Tensor, phi_hist: torch.Tensor, dmax: int) -> torch.Tensor:
+    """Monotone plug-flow transport lag `m_eff in [0, dmax]` solving `int_{k-m_eff}^k phi(s) ds = dead`.
+
+    Guarantees non-retreating departure times `k - m_eff(k)` whenever `phi > 0` and nominal
+    dead time `dead` is constant, and reduces identically to `dead / phi0` under constant flow.
+    """
+    B = phi_hist.shape[0]
+    dt, dev = phi_hist.dtype, phi_hist.device
+    cum = torch.zeros((B, dmax + 1), dtype=dt, device=dev)
+    cum[:, 1:] = phi_hist[:, :-1].clamp_min(1e-6).cumsum(dim=1)
+    orig_shape = dead.shape
+    q = dead.to(dtype=dt, device=dev).reshape(B, -1).clamp_min(0.0)
+    hi_idx = torch.searchsorted(cum, q, right=True).clamp(1, dmax)
+    lo_idx = hi_idx - 1
+    c_lo = torch.gather(cum, 1, lo_idx)
+    c_hi = torch.gather(cum, 1, hi_idx)
+    frac = ((q - c_lo) / (c_hi - c_lo).clamp_min(1e-12)).clamp(0.0, 1.0)
+    lag = (lo_idx.to(dt) + frac).clamp(0.0, float(dmax))
+    lag = torch.where(q <= 0.0, torch.zeros_like(lag), lag)
+    lag = torch.where(q >= cum[:, -1:], torch.full_like(lag, float(dmax)), lag)
+    return lag.reshape(orig_shape)
+
+
 def _reference(
     st: SimState,
     P: dict[str, torch.Tensor],
@@ -316,6 +339,9 @@ def _reference(
     c: dict[str, torch.Tensor],
     t: dict[str, torch.Tensor],
     dmax: int,
+    *,
+    delay_mode: Literal["instantaneous", "plug_flow"] = "instantaneous",
+    phi_hist: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, ...]:
     nmv = c["mvm"].shape[1]
     K = P["K"][:, :, :nmv].abs()
@@ -324,7 +350,10 @@ def _reference(
     din_shift = P.get("din_shift")
     if din_shift is not None:
         dead_mv = dead_mv + din_shift.reshape(phi.shape[0], 1, 1).round()
-    d = (dead_mv / phi[:, None, None]).round().clamp(0, dmax)
+    if delay_mode == "plug_flow" and phi_hist is not None:
+        d = plug_flow_lag(dead_mv, phi_hist, dmax).round().clamp(0, dmax)
+    else:
+        d = (dead_mv / phi[:, None, None]).round().clamp(0, dmax)
     d = torch.where(can, d, torch.full_like(d, float(dmax))).amin(-1)
     d = torch.where(c["prc"] > 0, d, torch.zeros_like(d)).long()[:, None, :]
     return tuple(torch.gather(getattr(st, q), 1, d)[:, 0] for q in ("thist", "alo", "ahi", "lo", "hi", "rhist"))
@@ -359,6 +388,7 @@ def _step_one_mech_group(
     k: int,
     guard_mode: Literal["adaptive", "adaptive_fast", "static_guarded", "fixed"],
     din_shift: Optional[torch.Tensor],
+    trip_check: Literal["endpoint", "intra_step"] = "endpoint",
 ):
     i, ar, m = g.idx, g.ar, g.m
     if din_shift is not None:
@@ -377,14 +407,26 @@ def _step_one_mech_group(
         pb = p0 + w_ramp * (p1 - p0)
     else:
         pb = g.P[ar, 0]
-    x, yb = m.advance(
-        mx[i, : m.nx],
-        win,
-        pb,
-        guard_mode=guard_mode,
-        return_y=True,
-    )
-    tr = m.tripped(yb) if m.trips else None
+    if trip_check == "intra_step" and m.trips:
+        x, yb, t_audit = m.advance(
+            mx[i, : m.nx],
+            win,
+            pb,
+            guard_mode=guard_mode,
+            return_y=True,
+            trip_check="intra_step",
+            return_trip_info=True,
+        )
+        tr = t_audit.hit
+    else:
+        x, yb = m.advance(
+            mx[i, : m.nx],
+            win,
+            pb,
+            guard_mode=guard_mode,
+            return_y=True,
+        )
+        tr = m.tripped(yb) if m.trips else None
     vb = (yb - g.rlo) / g.rspan.clamp_min(1e-12)
     return g, x, vb, tr
 
@@ -398,6 +440,7 @@ def _advance_mech_groups(
     k: int,
     guard_mode: Literal["adaptive", "adaptive_fast", "static_guarded", "fixed"] = "adaptive",
     din_shift: Optional[torch.Tensor] = None,
+    trip_check: Literal["endpoint", "intra_step"] = "endpoint",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     ncv = batch.ncv
     n, mx = batch.n, st.mx
@@ -407,7 +450,7 @@ def _advance_mech_groups(
     # Run groups sequentially on CPU: PyTorch's small-op DAG interpreter holds the Python GIL
     # heavily, so ThreadPoolExecutor causes ~15x GIL + set_num_threads thrashing across groups.
     for g in groups:
-        g, x, vb, tr = _step_one_mech_group(g, batch, mx, buf, seg, k, guard_mode, din_shift)
+        g, x, vb, tr = _step_one_mech_group(g, batch, mx, buf, seg, k, guard_mode, din_shift, trip_check=trip_check)
         i, m = g.idx, g.m
         if tr is not None:
             trip = trip.index_put((i,), tr)
@@ -426,8 +469,14 @@ def step_linear(
     z_norm: torch.Tensor,
     u_uni: torch.Tensor,
     guard_mode: Literal["adaptive", "adaptive_fast", "static_guarded", "fixed"] = "adaptive",
+    delay_mode: Literal["instantaneous", "plug_flow"] = "instantaneous",
+    trip_check: Literal["endpoint", "intra_step"] = "endpoint",
 ) -> tuple[SimState, StepOut]:
     """Advance one decision step in FP32/FP64 under `torch.no_grad()` with autocast disabled."""
+    if delay_mode not in ("instantaneous", "plug_flow"):
+        raise ValueError(f"delay_mode must be 'instantaneous' or 'plug_flow', got {delay_mode!r}")
+    if trip_check not in ("endpoint", "intra_step"):
+        raise ValueError(f"trip_check must be 'endpoint' or 'intra_step', got {trip_check!r}")
     dev_type = action.device.type if action.device.type in ("cuda", "cpu", "mps", "xpu") else "cpu"
     with torch.amp.autocast(device_type=dev_type, enabled=False):
         phys_dtype = st.u.dtype if st.u.dtype in (torch.float32, torch.float64) else torch.float32
@@ -532,8 +581,13 @@ def step_linear(
 
         # ---- pair dynamics at load-dependent time scale with smooth fractional dead-time interpolation
         phi = compute_phi(xv, d, c, nd=nd)
+        prev_phi_hist = st.phi_hist if st.phi_hist is not None else st.phi[:, None].expand(n, dmax + 1)
+        phi_hist = torch.cat((phi[:, None], prev_phi_hist[:, :-1]), dim=1)
         e = phi[:, None, None]
-        df = (P["dead"] / e).clamp(0.0, float(dmax))
+        if delay_mode == "plug_flow":
+            df = plug_flow_lag(P["dead"], phi_hist, dmax)
+        else:
+            df = (P["dead"] / e).clamp(0.0, float(dmax))
         v0 = st.v
 
         if batch._has_all_mech is True:
@@ -577,7 +631,9 @@ def step_linear(
         mx = st.mx
         trip = torch.zeros(n, dtype=torch.bool, device=batch.device)
         if batch.mech_groups:
-            vm, mx, trip = _advance_mech_groups(batch, st, buf, seg, k, guard_mode=guard_mode, din_shift=P.get("din_shift"))
+            vm, mx, trip = _advance_mech_groups(
+                batch, st, buf, seg, k, guard_mode=guard_mode, din_shift=P.get("din_shift"), trip_check=trip_check
+            )
             mr = c["mrow"] > 0
             v = torch.where(mr, vm, v)
             fl = torch.where(mr, torch.where(c["integ"] > 0, (vm - v0) * c["tint"], vm), fl)
@@ -634,7 +690,9 @@ def step_linear(
             y = torch.where(isbad, last, ym)
 
         # ---- cost on true values against delayed reachable reference
-        ref, alo, ahi, zlo, zhi, rref = _reference(st, P, phi, c, t, dmax)
+        ref, alo, ahi, zlo, zhi, rref = _reference(
+            st, P, phi, c, t, dmax, delay_mode=delay_mode, phi_hist=phi_hist
+        )
         band = c["bandf"].clamp_min(1e-12)
         err = (yt - ref) / band * c["trk"]
         rst = c["rst"] > 0
@@ -702,6 +760,7 @@ def step_linear(
             tripped=tripped,
             phi=phi,
             dead_steps=dead_steps,
+            phi_hist=phi_hist,
         )
 
         outside = (((err < alo - 1.0) | (err > ahi + 1.0)) & (c["trk"] > 0)) | ((viol > ahi) & (c["zon"] > 0))
