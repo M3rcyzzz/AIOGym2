@@ -235,6 +235,12 @@ def encode_public_obs_m2(
         mv_act = mv_mask > 0.5
         cv_act = cv_mask > 0.5
         mv_bad = (((u_lo + 1.0).abs() > 1e-3) | ((u_hi - 1.0).abs() > 1e-3)) & mv_act
+        if obs.get("mv_slew_nom") is not None:
+            nom_chk = g("mv_slew_nom")
+            if unbatched and nom_chk.ndim == 1:
+                nom_chk = nom_chk[None]
+            scaled = ((u_hi + u_lo).abs() <= 1e-5) & (u_hi >= -1e-6) & (u_hi <= 1.0 + 1e-5) & ((nom_chk - 128.0).abs() < 1e-3)
+            mv_bad = mv_bad & (~scaled)
         cv_bad = ((band - 1.0).abs() > 1e-3) & cv_act
         is_norm_row = (~mv_bad.any(dim=-1)) & (~cv_bad.any(dim=-1))
         age_steps = torch.where(is_norm_row.unsqueeze(-1), age, age / dt_cv)
@@ -307,7 +313,14 @@ def encode_public_obs_m2(
         * cv_mask[..., None]
     )
 
-    span = (u_hi - u_lo).clamp_min(1e-9)
+    width = (u_hi - u_lo).clamp_min(0.0)
+    scale_hint = slew
+    if obs.get("mv_slew_nom") is not None:
+        scale_hint = g("mv_slew_nom")
+        if unbatched and scale_hint.ndim == 1:
+            scale_hint = scale_hint[None]
+    span = torch.maximum(width, (scale_hint / 64.0).clamp_min(1e-9))
+    radius = width / span
     # `mv_slew` is max reachable single-step travel within `[u_lo, u_hi]`; `mv_slew_nom` is the
     # nominal action `1.0` step increment (#312). Preserve exact legacy `capped_v1` encoding when
     # `use_nominal_slew=False` or when reading older packets without `mv_slew_nom`.
@@ -318,7 +331,8 @@ def encode_public_obs_m2(
             slew_nom_raw = slew_nom_raw[None]
         slew_act = slew_nom_raw.clamp_min(1e-9)
     else:
-        slew_act = slew.clamp_min(1e-9)
+        # Zero reachable travel cannot serve as a unit of measurement (#325).
+        slew_act = torch.where(width == 0.0, scale_hint, slew).clamp_min(1e-9)
     has_prev_slew_nom = (
         bool(use_nominal_slew) and ("mv_prev_slew_nom" in obs) and (obs["mv_prev_slew_nom"] is not None)
     )
@@ -329,9 +343,9 @@ def encode_public_obs_m2(
         slew_req = psn_raw.clamp_min(1e-9)
     else:
         slew_req = slew_act
-    u_norm = 2.0 * (u - u_lo) / span - 1.0
+    u_norm = 2.0 * (u - u_lo) / span - radius
     du_norm = 2.0 * (u - prev_u) / span
-    slew_norm = 2.0 * torch.minimum(slew, span) / span
+    slew_norm = 2.0 * torch.minimum(slew, width) / span
 
     u_can = u_norm * s_sign
     du_can = du_norm * s_sign
@@ -343,8 +357,8 @@ def encode_public_obs_m2(
             pa = pa[None]
         pa_can = pa * s_sign
 
-    head_lo = (1.0 + u_can).clamp(0.0, 2.0)
-    head_hi = (1.0 - u_can).clamp(0.0, 2.0)
+    head_lo = (radius + u_can).clamp(0.0, 2.0)
+    head_hi = (radius - u_can).clamp(0.0, 2.0)
     if ps_clean is not None:
         sign_can = ((gain_sign.abs() > 0.5) | (ps_clean.abs().amax(dim=-2) > 0.5)).to(dtype)
     else:
