@@ -681,3 +681,110 @@ def test_256_per_unit_oracle_horizon_and_free_response_neighbor_invariance() -> 
     assert float((p_solo - p_n0).abs().max().item()) < 1e-5
 
 
+def test_262_oracle_mid_rollout_bucket_regroup_and_sr_expand_isolation() -> None:
+    """#262: Mid-rollout neighbor horizon regrouping (merge, split, round-trip, sr_h expansion,
+    and calm_sync_every=0/16) must preserve untouched unit's free response, relin clock, and targets."""
+    from hflash.core.types import view_fields
+    from aio.m2_net import encode_public_obs_m2
+
+    torch.set_num_threads(1)
+    cpu = torch.device("cpu")
+    b, = build_suite_batches("synth-48x20", n_units=16, n_windows=1, seed=503001, device="cpu")
+
+    def _make_pair(dead_seq: list[tuple[int, bool]]):
+        """Build 2-unit batch [unit 2 (P=80), unit 0] where unit 0 switches dead time per `dead_seq`.
+
+        `dead_seq` is a list of `(seg_k, is_short)` tuples for segments 0, 1, ...
+        Note: `q.P[:, 0]` starts from unit 0's original long dead time when `is_short=False`
+        or zeroed dead time when `is_short=True`.
+        """
+        q = b.select_units([2, 0])
+        assert q.nseg >= len(dead_seq)
+        long_p = q.P[1, 0].clone()
+        short_p = long_p.clone()
+        # Zero dead-time slice inside unit 1's cloned parameter vector
+        tmp_p = q.P[:, 0].clone()
+        tmp_p[1] = short_p
+        view_fields(tmp_p, q.lay)["dead"][1].zero_()
+        short_p = tmp_p[1].clone()
+        for s_i, (sk, is_short) in enumerate(dead_seq):
+            if s_i > 0:
+                q.seg_k[1, s_i] = int(sk)
+                q.ramp[1, s_i] = 0
+            q.P[1, s_i] = short_p if is_short else long_p
+        # Prevent later segments from triggering unintentionally
+        for s_i in range(len(dead_seq), q.nseg):
+            q.seg_k[1, s_i] = 10**6
+        return q
+
+    @torch.no_grad()
+    def _roll(q, *, end: int, calm_sync_every: int = 16, move: float = 0.0):
+        st = hflash.reset(q)
+        z0 = torch.zeros((q.n, q.nmv), dtype=q.dtype)
+        orc = AdaptiveCausalOracleM2(horizon=80, calm_sync_every=calm_sync_every)
+        acts, plans, targets, yfs, relin_ks = [], [], [], [], []
+        for t in range(end + 1):
+            obs = hflash.observe(q, st, t, units="normalized", unpaired=False)
+            *_, mm, sign = encode_public_obs_m2(obs, z0, device=cpu, dtype=torch.float32, units="normalized")
+            a, pl = orc.query(q, st, t, sign, mm)
+            g, _, _ = orc.extract_step_response_targets(q, sign, mm, t)
+            loc = next(c for c in orc._bucket_free if 0 in c["idx"].tolist())
+            yf0 = loc["yf"][loc["idx"].tolist().index(0)]
+            assert not bool((st.fail | st.tripped)[0])
+            acts.append(a[0].clone())
+            plans.append(pl[0].clone())
+            targets.append(g[0].clone())
+            yfs.append(yf0.clone())
+            relin_ks.append(orc._last_relin_k_vec.tolist())
+            if t != end:
+                u = move * mm * (1.0 if (t % 7 < 3) else -1.0)
+                st, _ = hflash.step(q, st, u, t, guard_mode="fixed")
+        return {
+            "act": torch.stack(acts),
+            "plan": torch.stack(plans),
+            "tgt": torch.stack(targets),
+            "yf": torch.stack(yfs),
+            "relin": relin_ks,
+            "eff_h": orc._eff_h_vec.tolist(),
+            "sr_h": orc._sr.S_pub.shape[1] - 1,
+        }
+
+    def _assert_same(ref: dict, alt: dict, *, tol: float = 1e-5) -> None:
+        for k in ("act", "plan", "tgt", "yf"):
+            gap = float((ref[k] - alt[k]).abs().max().item())
+            assert gap < tol, f"{k} drifted by {gap}"
+        # Unit 0's relinearization clock must never shift due to neighbor's segment/horizon changes
+        assert [r[0] for r in ref["relin"]] == [r[0] for r in alt["relin"]]
+
+    # 1. Exact #262 merge: [80, 160] -> [80, 80] at non-sync step t=24 (both move=0 and excited)
+    for mv in (0.0, 0.25):
+        r_stay = _roll(_make_pair([(0, False), (24, False)]), end=28, calm_sync_every=16, move=mv)
+        r_merge = _roll(_make_pair([(0, False), (24, True)]), end=28, calm_sync_every=16, move=mv)
+        assert r_stay["eff_h"] == [80, 160] and r_merge["eff_h"] == [80, 80]
+        _assert_same(r_stay, r_merge)
+
+    # 2. Split + sr_h expansion: [80, 80] -> [80, 160] at t=24 (cur_sr_h=128 -> sr_h=160)
+    r_short = _roll(_make_pair([(0, True), (24, True)]), end=28, calm_sync_every=16, move=0.20)
+    r_split = _roll(_make_pair([(0, True), (24, False)]), end=28, calm_sync_every=16, move=0.20)
+    assert r_short["sr_h"] == 128 and r_split["sr_h"] == 160
+    assert r_split["eff_h"] == [80, 160]
+    assert r_split["relin"][24] == [0, 24], f"sr_h expansion leaked relin clock to unit 0: {r_split['relin'][24]}"
+    _assert_same(r_short, r_split)
+
+    # 3. Round-trip return to original group: [80, 80] -> [80, 160] (t=24) -> [80, 80] (t=50, non-sync)
+    r_base_rt = _roll(_make_pair([(0, True), (24, True), (50, True)]), end=54, calm_sync_every=16, move=0.15)
+    r_trip = _roll(_make_pair([(0, True), (24, False), (50, True)]), end=54, calm_sync_every=16, move=0.15)
+    assert r_trip["eff_h"] == [80, 80]
+    assert r_trip["relin"][50] == [r_base_rt["relin"][50][0], 50] and r_trip["relin"][50][0] < 50
+    _assert_same(r_base_rt, r_trip)
+
+    # 4. Non-sync mode (calm_sync_every=0) across both merge and split
+    r_ns_stay = _roll(_make_pair([(0, False), (24, False)]), end=26, calm_sync_every=0, move=0.10)
+    r_ns_merge = _roll(_make_pair([(0, False), (24, True)]), end=26, calm_sync_every=0, move=0.10)
+    _assert_same(r_ns_stay, r_ns_merge)
+    r_ns_short = _roll(_make_pair([(0, True), (24, True)]), end=26, calm_sync_every=0, move=0.10)
+    r_ns_split = _roll(_make_pair([(0, True), (24, False)]), end=26, calm_sync_every=0, move=0.10)
+    _assert_same(r_ns_short, r_ns_split)
+
+
+

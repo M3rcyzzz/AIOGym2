@@ -432,14 +432,28 @@ def _scatter_step_response_model(
     sub: StepResponseModel,
     idx: torch.Tensor,
 ) -> StepResponseModel:
-    """Return a copy of `base` with batch rows `idx` replaced by `sub`."""
+    """Return a copy of `base` with batch rows `idx` replaced by `sub`.
+
+    When `sub` has a longer time axis than `base` (e.g. a single unit expands its
+    effective horizon on segment change), 4-D step-response tensors in `base` are
+    extended along dim=1 without relinearizing or disturbing untouched units (#262).
+    """
     merged: dict[str, Any] = {}
     for f in dataclasses.fields(base):
         vb = getattr(base, f.name)
         vs = getattr(sub, f.name)
         idx_d = idx.to(device=vb.device, dtype=torch.long)
-        out = vb.clone()
-        out.index_copy_(0, idx_d, vs.to(device=vb.device, dtype=vb.dtype))
+        vs_d = vs.to(device=vb.device, dtype=vb.dtype)
+        if vb.ndim == 4 and vs_d.shape[1] > vb.shape[1]:
+            extra = vs_d.shape[1] - vb.shape[1]
+            if vb.shape[1] > 0:
+                pad = vb[:, -1:].expand(-1, extra, -1, -1)
+            else:
+                pad = torch.zeros((vb.shape[0], extra, vb.shape[2], vb.shape[3]), dtype=vb.dtype, device=vb.device)
+            out = torch.cat((vb, pad), dim=1).contiguous()
+        else:
+            out = vb.clone()
+        out.index_copy_(0, idx_d, vs_d)
         merged[f.name] = out
     return StepResponseModel(**merged)
 
@@ -677,10 +691,16 @@ class AdaptiveCausalOracleM2:
             d_g = state.d[idx_g] if state.d is not None else None
             integ = integ_all[idx_g]
             yf_cur: Optional[torch.Tensor] = bkt["yf"]
+            inv_rows: Optional[torch.Tensor] = bkt.get("invalid_rows")
 
             need_calm_all = (
                 self.calm_sync_every > 0
-                and (yf_cur is None or yf_cur.shape != (Bg, P + 1, yt_g.shape[1]) or (k % self.calm_sync_every == 0))
+                and (
+                    yf_cur is None
+                    or yf_cur.shape != (Bg, P + 1, yt_g.shape[1])
+                    or (k % self.calm_sync_every == 0)
+                    or (inv_rows is not None and bool(inv_rows.all().item()))
+                )
             )
             if need_calm_all:
                 if fz_use is None:
@@ -693,6 +713,7 @@ class AdaptiveCausalOracleM2:
                 bkt["yf"] = yf
                 bkt["prev_u"] = xv_g.clone()
                 bkt["prev_d"] = d_g.clone() if d_g is not None else None
+                bkt["invalid_rows"] = None
                 out_yfs.append(yf_c)
                 continue
 
@@ -703,9 +724,24 @@ class AdaptiveCausalOracleM2:
                 or k != self._last_step_k + 1
             ):
                 yf = yt_g[:, None, :].expand(Bg, P + 1, yt_g.shape[1]).clone()
+                if force_calm_mask is not None:
+                    fcm_g = force_calm_mask.to(dev)[idx_g]
+                    if bool(fcm_g.any().item()):
+                        if fz_use is None:
+                            fz_use = batch.freeze_at(k)
+                        loc_c = fcm_g.nonzero().flatten()
+                        glob_c = idx_g[loc_c]
+                        if glob_c.numel() == batch.n:
+                            yf_c = self._compute_calm_free(fz_use, state, k, P)
+                            yf = torch.cat((yt_g[:, None, :], yf_c), dim=1)
+                        else:
+                            st_sub = _slice_sim_state_m2(state, glob_c)
+                            yf_sub = self._compute_calm_free(fz_use.select_units(glob_c), st_sub, k, P)
+                            yf.index_copy_(0, loc_c, torch.cat((st_sub.yt[:, None, :], yf_sub), dim=1))
                 bkt["yf"] = yf
                 bkt["prev_u"] = xv_g.clone()
                 bkt["prev_d"] = d_g.clone() if d_g is not None else None
+                bkt["invalid_rows"] = None
                 out_yfs.append(yf[:, 1:])
                 continue
 
@@ -730,25 +766,43 @@ class AdaptiveCausalOracleM2:
             ig_corr = (self.integ_l1 * innov)[:, None, :] + (self.integ_l2 * innov)[:, None, :] * t_grid
             yf = yf + torch.where(integ[:, None, :], ig_corr, sr_corr)
 
-            if force_calm_mask is not None:
-                fcm_g = force_calm_mask.to(dev)[idx_g]
-                if bool(fcm_g.any()):
-                    if fz_use is None:
-                        fz_use = batch.freeze_at(k)
-                    loc_c = fcm_g.nonzero().flatten()
-                    glob_c = idx_g[loc_c]
-                    if glob_c.numel() == batch.n:
-                        yf_c = self._compute_calm_free(fz_use, state, k, P)
-                        yf = torch.cat((yt_g[:, None, :], yf_c), dim=1)
-                    else:
-                        st_sub = _slice_sim_state_m2(state, glob_c)
-                        yf_sub = self._compute_calm_free(fz_use.select_units(glob_c), st_sub, k, P)
-                        yf = yf.clone()
-                        yf.index_copy_(0, loc_c, torch.cat((st_sub.yt[:, None, :], yf_sub), dim=1))
+            fcm_g = force_calm_mask.to(dev)[idx_g] if force_calm_mask is not None else None
+            if self.calm_sync_every > 0:
+                if fcm_g is not None and inv_rows is not None:
+                    calm_g: Optional[torch.Tensor] = fcm_g | inv_rows
+                else:
+                    calm_g = fcm_g if fcm_g is not None else inv_rows
+                flat_g: Optional[torch.Tensor] = None
+            else:
+                calm_g = fcm_g
+                if inv_rows is not None:
+                    flat_g = inv_rows & (~fcm_g) if fcm_g is not None else inv_rows
+                else:
+                    flat_g = None
+
+            if flat_g is not None and bool(flat_g.any().item()):
+                loc_f = flat_g.nonzero().flatten()
+                yf = yf.clone()
+                yf.index_copy_(0, loc_f, yt_g[loc_f, None, :].expand(-1, P + 1, -1))
+
+            if calm_g is not None and bool(calm_g.any().item()):
+                if fz_use is None:
+                    fz_use = batch.freeze_at(k)
+                loc_c = calm_g.nonzero().flatten()
+                glob_c = idx_g[loc_c]
+                if glob_c.numel() == batch.n:
+                    yf_c = self._compute_calm_free(fz_use, state, k, P)
+                    yf = torch.cat((yt_g[:, None, :], yf_c), dim=1)
+                else:
+                    st_sub = _slice_sim_state_m2(state, glob_c)
+                    yf_sub = self._compute_calm_free(fz_use.select_units(glob_c), st_sub, k, P)
+                    yf = yf.clone()
+                    yf.index_copy_(0, loc_c, torch.cat((st_sub.yt[:, None, :], yf_sub), dim=1))
 
             bkt["yf"] = yf
             bkt["prev_u"] = xv_g.clone()
             bkt["prev_d"] = d_g.clone() if d_g is not None else None
+            bkt["invalid_rows"] = None
             out_yfs.append(yf[:, 1:])
 
         if len(self._bucket_free) == 1:
@@ -773,8 +827,12 @@ class AdaptiveCausalOracleM2:
 
         old_bkt_by_unit: dict[int, tuple[int, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]] = {}
         for ob in self._bucket_free:
-            if ob.get("yf") is not None:
+            if ob.get("yf") is not None and ob.get("prev_u") is not None:
+                inv_ob: Optional[torch.Tensor] = ob.get("invalid_rows")
+                inv_list = inv_ob.detach().cpu().tolist() if inv_ob is not None else None
                 for loc_i, u_i in enumerate(ob["idx"].detach().cpu().tolist()):
+                    if inv_list is not None and inv_list[loc_i]:
+                        continue
                     old_bkt_by_unit[int(u_i)] = (
                         int(ob["P"]),
                         ob["yf"][loc_i],
@@ -806,14 +864,37 @@ class AdaptiveCausalOracleM2:
                 Sdq_sh_g = _shift_step_response(Sdq_g, Pg, integ_all[idx_g])
             else:
                 Sdq_sh_g = None
-            can_reuse = all((int(u_i) in old_bkt_by_unit and old_bkt_by_unit[int(u_i)][0] == Pg) for u_i in u_idxs)
-            if can_reuse:
-                yf_g = torch.stack([old_bkt_by_unit[int(u_i)][1] for u_i in u_idxs], dim=0)
-                pu_g = torch.stack([old_bkt_by_unit[int(u_i)][2] for u_i in u_idxs], dim=0)
+            valid_flags = [
+                (int(u_i) in old_bkt_by_unit and old_bkt_by_unit[int(u_i)][0] == Pg) for u_i in u_idxs
+            ]
+            if all(valid_flags):
+                yf_g: Optional[torch.Tensor] = torch.stack([old_bkt_by_unit[int(u_i)][1] for u_i in u_idxs], dim=0)
+                pu_g: Optional[torch.Tensor] = torch.stack([old_bkt_by_unit[int(u_i)][2] for u_i in u_idxs], dim=0)
                 pd_list = [old_bkt_by_unit[int(u_i)][3] for u_i in u_idxs]
-                pd_g = torch.stack(pd_list, dim=0) if all(v is not None for v in pd_list) else None
+                pd_g: Optional[torch.Tensor] = torch.stack(pd_list, dim=0) if all(v is not None for v in pd_list) else None
+                inv_g: Optional[torch.Tensor] = None
+            elif any(valid_flags):
+                first_ok = next(int(u_i) for u_i, ok in zip(u_idxs, valid_flags) if ok)
+                _, ref_yf, ref_pu, ref_pd = old_bkt_by_unit[first_ok]
+                Bg = len(u_idxs)
+                yf_g = torch.zeros((Bg, Pg + 1, ref_yf.shape[-1]), dtype=ref_yf.dtype, device=ref_yf.device)
+                pu_g = torch.zeros((Bg, ref_pu.shape[-1]), dtype=ref_pu.dtype, device=ref_pu.device)
+                pd_g = (
+                    torch.zeros((Bg, ref_pd.shape[-1]), dtype=ref_pd.dtype, device=ref_pd.device)
+                    if ref_pd is not None
+                    else None
+                )
+                for loc_i, (u_i, ok) in enumerate(zip(u_idxs, valid_flags)):
+                    if ok:
+                        _, yf_u, pu_u, pd_u = old_bkt_by_unit[int(u_i)]
+                        yf_g[loc_i] = yf_u
+                        pu_g[loc_i] = pu_u
+                        if pd_g is not None and pd_u is not None:
+                            pd_g[loc_i] = pd_u
+                inv_g = torch.tensor([not ok for ok in valid_flags], dtype=torch.bool, device=dev)
             else:
                 yf_g = pu_g = pd_g = None
+                inv_g = None
             bucket_free.append(
                 {
                     "idx": idx_g,
@@ -823,6 +904,7 @@ class AdaptiveCausalOracleM2:
                     "yf": yf_g,
                     "prev_u": pu_g,
                     "prev_d": pd_g,
+                    "invalid_rows": inv_g,
                 }
             )
 
@@ -864,11 +946,11 @@ class AdaptiveCausalOracleM2:
             assert self._eff_h_vec is not None
             fz_use = fz if fz is not None else batch.freeze_at(k)
             eff_h_vec_now = _per_unit_effective_horizon(fz_use, self.horizon, seg=0, margin=40, max_horizon=160)
-            eff_h_max_now = int(eff_h_vec_now.max().item()) if eff_h_vec_now.numel() > 0 else self.horizon
-            sr_h_want = max(eff_h_max_now, self.aux_horizon)
             cur_sr_h = (self._sr.S_pub.shape[1] - 1) if self._sr is not None else -1
-            full_relin = first_lin or bool(unit_need.all().item()) or (sr_h_want > cur_sr_h)
+            full_relin = first_lin or bool(unit_need.all().item())
             if full_relin:
+                eff_h_max_now = int(eff_h_vec_now.max().item()) if eff_h_vec_now.numel() > 0 else self.horizon
+                sr_h_want = max(eff_h_max_now, self.aux_horizon)
                 if self.fast_linear_kernels and not self._is_mech:
                     sr = fast_step_responses_linear(
                         fz_use, seg=0, k=0, horizon=sr_h_want, state=state, apply_public_perm=False
@@ -885,18 +967,20 @@ class AdaptiveCausalOracleM2:
             else:
                 assert self._sr is not None and self._last_seg is not None
                 idx_rel = unit_need.nonzero().flatten()
+                eff_h_rel = eff_h_vec_now[idx_rel]
+                sr_h_want = max(cur_sr_h, int(eff_h_rel.max().item()), self.aux_horizon)
                 fz_sub = fz_use.select_units(idx_rel)
                 st_sub = _slice_sim_state_m2(state, idx_rel)
                 if self.fast_linear_kernels and not self._is_mech:
                     sr_sub = fast_step_responses_linear(
-                        fz_sub, seg=0, k=0, horizon=cur_sr_h, state=st_sub, apply_public_perm=False
+                        fz_sub, seg=0, k=0, horizon=sr_h_want, state=st_sub, apply_public_perm=False
                     )
                 else:
                     sr_sub = step_responses(
-                        fz_sub, seg=0, k=0, horizon=cur_sr_h, state=st_sub, apply_public_perm=False
+                        fz_sub, seg=0, k=0, horizon=sr_h_want, state=st_sub, apply_public_perm=False
                     )
                 self._sr = _scatter_step_response_model(self._sr, sr_sub, idx_rel)
-                self._eff_h_vec.index_copy_(0, idx_rel, eff_h_vec_now[idx_rel])
+                self._eff_h_vec.index_copy_(0, idx_rel, eff_h_rel)
                 self._eff_h = int(self._eff_h_vec.max().item())
                 self._last_seg.index_copy_(0, idx_rel, seg[idx_rel])
                 self._last_relin_k_vec.index_fill_(0, idx_rel, int(k))
