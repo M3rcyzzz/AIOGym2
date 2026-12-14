@@ -14,7 +14,7 @@ seconds the run's new and changed files come back to ~/colab-runs/NAME/run; a VM
 last.pt it starts from nothing, so one command serves every VM); when the command has ended its files come back and the
 VM is stopped.
 """
-import argparse, contextlib, fcntl, hashlib, json, os, re, shlex, shutil, subprocess, sys, tarfile, tempfile, threading, time, zipfile, zlib
+import argparse, contextlib, fcntl, hashlib, inspect, json, os, re, shlex, shutil, subprocess, sys, tarfile, tempfile, threading, time, zipfile, zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -162,7 +162,10 @@ if not busy:
     for src in SRCS:                                    # src.tgz -> src/, and a pack's src-COMMIT.tgz -> src-COMMIT/
         if not os.path.exists(J+'/'+src+'/.unpacked'):
             with tarfile.open(J+'/'+src+'.tgz') as t:
-                t.extractall(J+'/'+src, filter='data')
+                try:
+                    t.extractall(J+'/'+src, filter='data')
+                except TypeError:
+                    t.extractall(J+'/'+src)
             open(J+'/'+src+'/.unpacked', 'w').close()
     if PIPS and not os.path.exists(J+'/.pipped'):
         subprocess.run(['python3', '-m', 'pip', 'install', '-q', *PIPS], check=True)
@@ -563,13 +566,38 @@ def pull(s, job, rels, tar):
             raise RuntimeError(f'{rels[0]}...: {whole.stat().st_size} bytes came back, {st["size"]} there')
         if tar:
             with tarfile.open(whole) as t:
-                t.extractall(d, filter='data')
+                _safe_extract_tar(t, d)
         else:
             (d/rels[0]).parent.mkdir(parents=True, exist_ok=True)
             os.replace(whole, d/rels[0])
     for r, (_, mt) in st['files'].items():
         os.utime(d/r, (mt, mt))
     return st['files']
+
+
+def _safe_extract_tar(t, dest):
+    """Extract tar members safely across Python 3.9+ (uses `filter='data'` when supported, else validates members)."""
+    dest_root = Path(dest).resolve()
+    try:
+        sig = inspect.signature(t.extractall)
+        has_filter = 'filter' in sig.parameters
+    except (TypeError, ValueError):
+        has_filter = False
+    if has_filter:
+        t.extractall(dest_root, filter='data')
+        return
+    safe_members = []
+    for m in t.getmembers():
+        if m.issym() or m.islnk() or m.isdev():
+            raise RuntimeError(f'refusing unsafe tar member {m.name!r}')
+        norm = Path(m.name)
+        if norm.is_absolute() or '..' in norm.parts:
+            raise RuntimeError(f'refusing unsafe tar path {m.name!r}')
+        target = (dest_root / norm).resolve()
+        if target != dest_root and dest_root not in target.parents:
+            raise RuntimeError(f'refusing tar path escape {m.name!r}')
+        safe_members.append(m)
+    t.extractall(dest_root, members=safe_members)
 
 
 def save_seen(d, seen):

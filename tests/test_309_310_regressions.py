@@ -215,6 +215,57 @@ def test_309_interrupt_every_boundary_and_launch_self_heals_from_committed_gen(t
     assert not any(".gens" in u or ".sync_stage" in u or "committed_gen.json" in u for u in uploaded)
 
 
+def test_309_safe_extract_tar_py39_fallback_and_traversal_guard(tmp_path: Path) -> None:
+    """`_safe_extract_tar` must extract safely both with and without Python 3.12's `filter` kwarg."""
+    import io, tarfile
+    from monitoring import colab_job as cj
+
+    good_tar = tmp_path / "good.tar"
+    with tarfile.open(good_tar, "w") as t:
+        data = b"hello-sync"
+        ti = tarfile.TarInfo(name="sub/metrics.jsonl")
+        ti.size = len(data)
+        t.addfile(ti, io.BytesIO(data))
+
+    class _Py39TarProxy:
+        def __init__(self, inner: tarfile.TarFile):
+            self._inner = inner
+
+        def getmembers(self):
+            return self._inner.getmembers()
+
+        def extractall(self, path=".", members=None):
+            return self._inner.extractall(path=path, members=members)
+
+    # Modern path (filter='data' when supported)
+    d1 = tmp_path / "out_modern"
+    d1.mkdir()
+    with tarfile.open(good_tar, "r") as t:
+        cj._safe_extract_tar(t, d1)
+    assert (d1 / "sub" / "metrics.jsonl").read_bytes() == b"hello-sync"
+
+    # Legacy Python 3.9 path (no `filter` parameter)
+    d2 = tmp_path / "out_py39"
+    d2.mkdir()
+    with tarfile.open(good_tar, "r") as t:
+        cj._safe_extract_tar(_Py39TarProxy(t), d2)
+    assert (d2 / "sub" / "metrics.jsonl").read_bytes() == b"hello-sync"
+
+    # Traversal attempt rejected on legacy Python 3.9 fallback
+    bad_tar = tmp_path / "bad.tar"
+    with tarfile.open(bad_tar, "w") as t:
+        data = b"escape"
+        ti = tarfile.TarInfo(name="../escape.txt")
+        ti.size = len(data)
+        t.addfile(ti, io.BytesIO(data))
+    d3 = tmp_path / "out_bad"
+    d3.mkdir()
+    with tarfile.open(bad_tar, "r") as t:
+        with pytest.raises(RuntimeError, match="unsafe tar path"):
+            cj._safe_extract_tar(_Py39TarProxy(t), d3)
+    assert not (tmp_path / "escape.txt").exists()
+
+
 def test_310_verbatim_narrow_lim_entry_and_release_exact_denominator() -> None:
     """Verbatim #310 reproducer across all 11 amplitudes + narrow_lim entry AND release:
     `mv_real_tot_ring` matches exact single-denominator `(v[t] - v[t-1]) / s[t]` to `< 1e-5`."""
