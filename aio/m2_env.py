@@ -165,6 +165,7 @@ class OmniPathologyEnvFactory:
         stock_p: float = 0.35,
         iz_p: float = 0.45,
         base_seed: int = 20_261_300,
+        start_ticket: Optional[int] = None,
     ) -> None:
         self.size_weights = tuple(size_weights)
         self.batch_by_size = dict(
@@ -180,7 +181,8 @@ class OmniPathologyEnvFactory:
         self.faults_prob = float(max(0.0, min(1.0, faults_prob)))
         self.stock_p = float(max(0.0, min(1.0, stock_p)))
         self.iz_p = float(max(0.0, min(1.0, iz_p)))
-        self._counter = int(base_seed)
+        self.base_seed = int(base_seed)
+        self._counter = int(base_seed) if start_ticket is None else int(start_ticket)
         import threading
 
         self._lock = threading.Lock()
@@ -206,6 +208,27 @@ class OmniPathologyEnvFactory:
             stock_p=self.stock_p,
             iz_p=self.iz_p,
         )
+
+    def cfg_sha256(self) -> str:
+        """Deterministic SHA-256 fingerprint of this factory's sampling configuration (#280)."""
+        import hashlib, json
+
+        cfg = self._export_cfg()
+        canon = {
+            "size_weights": [[int(c), int(m), round(float(p), 12)] for c, m, p in cfg["size_weights"]],
+            "batch_by_size": {f"{int(c)}x{int(m)}": int(b) for (c, m), b in sorted(cfg["batch_by_size"].items())},
+            "mixture": {str(k): round(float(v), 12) for k, v in sorted(cfg["mixture"].items())},
+            "mech_prob": round(float(cfg["mech_prob"]), 12),
+            "mech_batch": int(cfg["mech_batch"]),
+            "mech_size_weights": [[int(c), int(m), round(float(p), 12)] for c, m, p in cfg["mech_size_weights"]],
+            "mech_fams_per_batch": int(cfg["mech_fams_per_batch"]),
+            "mech_drift_prob": round(float(cfg["mech_drift_prob"]), 12),
+            "unpaired_prob": round(float(cfg["unpaired_prob"]), 12),
+            "faults_prob": round(float(cfg["faults_prob"]), 12),
+            "stock_p": round(float(cfg["stock_p"]), 12),
+            "iz_p": round(float(cfg["iz_p"]), 12),
+        }
+        return hashlib.sha256(json.dumps(canon, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
     @staticmethod
     @torch.no_grad()
@@ -343,6 +366,7 @@ class OmniPathologyEnvFactory:
             teacher_loss=None,
             teacher_ok=None,
             tau_floor=None,
+            ticket=int(ticket),
         )
 
     @torch.no_grad()

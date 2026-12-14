@@ -745,6 +745,7 @@ class ReadyBatch:
     teacher_loss: Optional[torch.Tensor] = None   # (B,) float32 on CPU
     teacher_ok: Optional[torch.Tensor] = None     # (B,) bool on CPU
     tau_floor: Optional[float] = None
+    ticket: int = 0                               # logical exogenous ticket counter (#280)
 
 
 def parse_size_weights(spec: str) -> tuple[tuple[int, int, float], ...]:
@@ -996,6 +997,7 @@ class NoDiffEnvFactory:
             teacher_loss=teacher_loss,
             teacher_ok=teacher_ok,
             tau_floor=tau_floor,
+            ticket=int(ticket),
         )
 
     @torch.no_grad()

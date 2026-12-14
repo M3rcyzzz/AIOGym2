@@ -2287,6 +2287,7 @@ def save_aio_m2_ckpt(
     policy_ema: Optional[AIOM2Net] = None,
     opt: Optional[torch.optim.Optimizer] = None,
     meta: Optional[dict[str, Any]] = None,
+    resume_state: Optional[dict[str, Any]] = None,
 ) -> None:
     payload: dict[str, Any] = {
         "arch": "aio_m2_omniplan",
@@ -2300,6 +2301,8 @@ def save_aio_m2_ckpt(
         payload["aux"] = _clean_state_dict_m2(aux.state_dict())
     if opt is not None:
         payload["opt"] = opt.state_dict()
+    if resume_state is not None:
+        payload["resume_state"] = resume_state
     tmp = f"{path}.tmp"
     torch.save(payload, tmp)
     os.replace(tmp, path)
