@@ -410,6 +410,9 @@ def apply_permutation(
         else:
             for k in _MV_1D_KEYS:
                 out[k] = _gather_last(out[k], mv_perm)
+        for opt_k in ("mv_achieved", "mv_sat", "mv_confirmed"):
+            if opt_k in out and out[opt_k] is not None:
+                out[opt_k] = _gather_last(out[opt_k], mv_perm)
     if row_perm is not None or mv_perm is not None:
         out["pairing"] = _gather_2d(out["pairing"], row_perm, mv_perm)
         if "pair_sign" in out and out["pair_sign"] is not None:
@@ -457,6 +460,9 @@ def build_obs(
     unpaired: bool = False,
     row_perm: Optional[ArrayLike] = None,
     mv_perm: Optional[ArrayLike] = None,
+    mv_achieved: Optional[ArrayLike] = None,
+    mv_sat: Optional[ArrayLike] = None,
+    mv_confirmed: Optional[ArrayLike] = None,
 ) -> Obs:
     """Build a semantic `Obs` dict in either dimensionless ('normalized') or engineering ('physical') units.
 
@@ -492,9 +498,16 @@ def build_obs(
         pairing = np.asarray(pairing, dtype=f)
         gain_sign = np.asarray(gain_sign, dtype=f)
         dt = np.asarray(dt, dtype=f)
+        if mv_achieved is not None:
+            mv_achieved = np.asarray(mv_achieved, dtype=f)
+        if mv_sat is not None:
+            mv_sat = np.asarray(mv_sat, dtype=f)
+        if mv_confirmed is not None:
+            mv_confirmed = np.asarray(mv_confirmed, dtype=f)
 
     zero_cv = _zeros_like(y)
     one_cv = _ones_like(y)
+    zero_mv = _zeros_like(u)
     one_mv = _ones_like(u)
     known_bool = cv_known > 0
     safe_scale = _clamp_min(scale, 1e-12)
@@ -564,6 +577,16 @@ def build_obs(
         "gain_sign": _sign(gain_sign) * mv_mask,
         "dt": dt.clone() if _is_torch(dt) else np.array(dt, copy=True),
     }
+    if mv_achieved is not None:
+        obs["mv_achieved"] = (
+            ((2.0 * (mv_achieved - u_lo) / span - 1.0) * mv_mask)
+            if units == "normalized"
+            else (mv_achieved * mv_mask)
+        )
+    if mv_sat is not None:
+        obs["mv_sat"] = _sign(mv_sat) * mv_mask
+    if mv_confirmed is not None:
+        obs["mv_confirmed"] = _where(mv_confirmed > 0.5, one_mv, zero_mv) * mv_mask
 
     if unpaired:
         obs = apply_unpaired(obs)

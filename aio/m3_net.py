@@ -49,6 +49,7 @@ from aio.dense_v3 import (
 from aio.m2_net import (
     CF_M2,
     MF_M2,
+    MF_M3,
     AuxWorldHeadsM2,
     CascadedEMACache,
     CascadedMultiScaleMemoryM2,
@@ -263,6 +264,14 @@ def resolve_aio_m3_policy_cfg(
                 f"Unsupported world_pred_units={raw_units!r}; expected one of {VALID_WORLD_PRED_UNITS}"
             )
         cfg["world_pred_units"] = wp_units
+    raw_mv_in = cfg.get("d_mv_in")
+    if raw_mv_in is None:
+        cfg["d_mv_in"] = MF_M2 if from_checkpoint else MF_M3
+    else:
+        mv_in_i = int(raw_mv_in)
+        if mv_in_i not in (MF_M2, MF_M3):
+            raise ValueError(f"Unsupported d_mv_in={raw_mv_in!r}; expected {MF_M2} or {MF_M3}")
+        cfg["d_mv_in"] = mv_in_i
     return cfg
 
 
@@ -727,6 +736,7 @@ class AIOM3Net(nn.Module):
         lag_bins: Optional[tuple[tuple[int, int], ...]] = None,
         max_lag: Optional[int] = None,
         world_pred_units: str = WORLD_PRED_UNITS_BAND,
+        d_mv_in: int = MF_M3,
     ) -> None:
         super().__init__()
         wp_units = str(world_pred_units).strip().lower()
@@ -734,6 +744,9 @@ class AIOM3Net(nn.Module):
             raise ValueError(
                 f"Unsupported world_pred_units={world_pred_units!r}; expected one of {VALID_WORLD_PRED_UNITS}"
             )
+        mv_in_i = int(d_mv_in)
+        if mv_in_i not in (MF_M2, MF_M3):
+            raise ValueError(f"Unsupported d_mv_in={d_mv_in!r}; expected {MF_M2} or {MF_M3}")
         self.d = int(d)
         self.n_layers = int(n_layers)
         self.n_heads = int(n_heads)
@@ -745,12 +758,13 @@ class AIOM3Net(nn.Module):
         self.lag_bins = resolve_lag_bins(lag_bins, max_lag=eff_max_lag)
         self.max_lag = max(hi for _, hi in self.lag_bins)
         self.world_pred_units: str = wp_units
+        self.d_mv_in: int = mv_in_i
 
         self.stage1 = max(1, self.n_layers // 3)
         self.stage2 = max(self.stage1 + 1, (2 * self.n_layers) // 3) if self.n_layers >= 4 else -1
 
         self.cv_enc = nn.Sequential(nn.Linear(CF_M2, d), nn.SiLU(), nn.Linear(d, d))
-        self.mv_enc = nn.Sequential(nn.Linear(MF_M2, d), nn.SiLU(), nn.Linear(d, d))
+        self.mv_enc = nn.Sequential(nn.Linear(self.d_mv_in, d), nn.SiLU(), nn.Linear(d, d))
         self.type_emb = nn.Parameter(torch.randn(2, d) * 0.02)
 
         self.gru_norm = RMSNorm(d)
@@ -800,6 +814,18 @@ class AIOM3Net(nn.Module):
         ps[..., ncv:, :ncv] = p_mag.transpose(-1, -2)
         return ps
 
+    def _align_mv_feat(self, mv_feat: torch.Tensor, mv_mask: torch.Tensor) -> torch.Tensor:
+        cur_d = int(mv_feat.shape[-1])
+        if cur_d == self.d_mv_in:
+            return mv_feat
+        if cur_d == MF_M2 and self.d_mv_in == MF_M3:
+            z = torch.zeros((*mv_feat.shape[:-1], 3), device=mv_feat.device, dtype=mv_feat.dtype)
+            conf = mv_mask.to(dtype=mv_feat.dtype).unsqueeze(-1)
+            return torch.cat((mv_feat, z, conf), dim=-1)
+        if cur_d == MF_M3 and self.d_mv_in == MF_M2:
+            return mv_feat[..., :MF_M2]
+        raise ValueError(f"AIOM3Net expected mv_feat dim {self.d_mv_in}, got {cur_d}")
+
     def _embed(
         self,
         cv_feat: torch.Tensor,
@@ -807,8 +833,9 @@ class AIOM3Net(nn.Module):
         cv_mask: torch.Tensor,
         mv_mask: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        mv_in = self._align_mv_feat(mv_feat, mv_mask)
         hc = (self.cv_enc(cv_feat) + self.type_emb[0]) * cv_mask[..., None]
-        hm = (self.mv_enc(mv_feat) + self.type_emb[1]) * mv_mask[..., None]
+        hm = (self.mv_enc(mv_in) + self.type_emb[1]) * mv_mask[..., None]
         x = torch.cat((hc, hm), dim=-2)
         on = torch.cat((cv_mask, mv_mask), dim=-1)
         return x, on, hm
@@ -1194,6 +1221,7 @@ class AIOM3Net(nn.Module):
             "lag_bins": [list(b) for b in self.lag_bins],
             "max_lag": self.max_lag,
             "world_pred_units": wp_units,
+            "d_mv_in": self.d_mv_in,
         }
 
 
@@ -1235,7 +1263,7 @@ class AIOM3Controller:
         ref = obs["cv_value"]
         out_dev = ref.device if isinstance(ref, torch.Tensor) else self.device
         cv_f, mv_f, pair, cm, mm, s_sign, dual_mv, pair_is_signed = encode_public_obs_m2_dual(
-            obs, self._prev_act, device=self.device, dtype=torch.float32, units=self._units
+            obs, self._prev_act, device=self.device, dtype=torch.float32, units=self._units, mv_dim=self.net.d_mv_in
         )
         unbatched = cv_f.ndim == 2
         if unbatched:

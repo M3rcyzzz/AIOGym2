@@ -529,7 +529,10 @@ def test_272_disclosed_negative_edges_excluded_from_unpub_and_mirror_invariant()
         batch=q, teacher=None, dims=(12, 5), is_mech=False, seed=507711,
         stay_windows=1, unpaired=torch.zeros(4, dtype=torch.bool),
     )
-    pol = AIOM3Net(d=48, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2, window=64, lags=(1, 2, 4, 8, 12), max_lag=12)
+    pol = AIOM3Net(
+        d=48, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2, window=64,
+        lags=(1, 2, 4, 8, 12), max_lag=12, d_mv_in=12,
+    )
 
     ep = collect_base_and_tree_m2(
         ready, pol, steps=64, device=cpu, amp=False, mode="prbs",

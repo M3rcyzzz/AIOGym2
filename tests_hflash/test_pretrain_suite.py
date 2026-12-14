@@ -35,12 +35,15 @@ EXTREME_RUNAWAY = {
     "polymer_extruder": {"N_screw": 160.0, "F_feed": 5.4, "Q_z1": -12.0, "Q_z2": -12.0, "visc_in": 1.32},
     "rotary_kiln": {"F_fuel": 15.0, "F_air": 55.0, "F_raw": 35.0},
     "microgrid_bess_hx": {"P_bess": 220.0, "u_cool": 0.15, "P_grid": 360.0, "P_load": 180.0},
+    "exothermic_cstr_direct": {"F_cw": 1.2, "F_trim": 0.12, "F_in": 9.0, "F_out": 9.0},
+    "mixing_tank_cascade": {"F_hot_sp": 1.5, "F_cold_sp": 1.5, "F_out_sp": 32.0, "P_hdr": 0.25},
 }
+OPEN_LOOP_UNSTABLE_PLANTS = {"exothermic_cstr_direct"}
 
 
 def test_pretrain_suite_clean_mit_hygiene_and_zero_eval_overlap():
     py_files = sorted(SUITE_DIR.glob("*.py"))
-    assert len(py_files) == 11, f"Expected __init__.py + 10 plant modules, found {len(py_files)}"
+    assert len(py_files) == 13, f"Expected __init__.py + 12 plant modules, found {len(py_files)}"
     bad_word = "a" + "p" + "c"
 
     for path in py_files:
@@ -58,7 +61,7 @@ def test_pretrain_suite_clean_mit_hygiene_and_zero_eval_overlap():
 
     # Strictly disjoint from ALL 20 eval plants and all 18 original mech-dev plants
     pre_set = set(MECH_PRETRAIN_FAMILIES)
-    assert len(pre_set) == 10
+    assert len(pre_set) == 12
     assert pre_set.isdisjoint(set(MECH_HELDOUT_FAMILIES))
     assert pre_set.isdisjoint(set(MECH_INDUSTRIAL_FAMILIES))
     assert pre_set.isdisjoint(set(MECH_DEV_FAMILIES))
@@ -89,7 +92,10 @@ def test_pretrain_plant_steady_stability_radau_parity_and_trip(name: str):
 
     _, _, Jx, Jw, Cx, Cw = M.linearise(xn, M.wnom, M.pnom)
     max_re = float(np.max(np.real(np.linalg.eigvals(Jx[0].numpy()))))
-    assert max_re < 0.0, f"{name}: nominal Jacobian unstable (maxRe={max_re})"
+    if name in OPEN_LOOP_UNSTABLE_PLANTS:
+        assert max_re > 0.0, f"{name}: expected genuine open-loop unstable pole, got maxRe={max_re}"
+    else:
+        assert max_re < 0.0, f"{name}: nominal Jacobian unstable (maxRe={max_re})"
 
     # Full-rank steady-state controllability on tracked outputs
     mv_idx = [i for i, w in enumerate(P.ws) if w["kind"] == "mv"]

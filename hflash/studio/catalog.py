@@ -461,10 +461,16 @@ PRIOR_COPY: dict[str, dict[str, str]] = {
         "summary_zh": "多速率异步化验分析仪（6–22 步采样保持）叠加传感器漂移与丢包故障。",
     },
     "safety_trip_unstable": {
-        "title": "Mildly Unstable & Safety Constraints",
-        "title_zh": "弱不稳定放热模态与安全约束",
-        "summary": "Positive-feedback exothermic integrating modes paired with tight zone constraints and limit shifts.",
-        "summary_zh": "含正反馈弱不稳定积分模态与紧凑安全区间约束及边界切换。",
+        "title": "Open-Loop Unstable & Safety Interlocks",
+        "title_zh": "开环不稳定放热模态与安全跳停联锁",
+        "summary": "Open-loop unstable positive-feedback modes (tracked and zone CVs) with hard safety trip interlocks.",
+        "summary_zh": "含真实开环不稳定正反馈模态（覆盖跟踪与区间 CV）及硬安全跳停联锁。",
+    },
+    "constraint_conflict_cascade": {
+        "title": "Hard-Constraint Conflict & Cascade Saturation",
+        "title_zh": "硬约束冲突与串级内环饱和",
+        "summary": "Coupled inventory/throughput conflicts under mid-episode supply curtailment, inner-loop saturation, and recovery.",
+        "summary_zh": "含供给受限、内环饱和与恢复阶段的多变量硬约束优先级冲突（需主动让步跟踪目标以防跳停与积分饱和）。",
     },
 }
 

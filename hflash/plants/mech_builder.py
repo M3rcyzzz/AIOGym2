@@ -519,7 +519,13 @@ class MechGroup:
         fin = torch.isfinite(Phi).flatten(1).all(-1)
         with one(Phi):
             rho = torch.linalg.eigvals(torch.where(fin[:, None, None], Phi, 2.0 * torch.eye(Phi.shape[-1], dtype=F)[None])).abs().amax(-1)
-        return q2, v, rho <= 1.0 + 1e-6
+        allow_u = torch.tensor(
+            [bool(getattr(self.M.plants[int(pid_i)], "allow_unstable", False)) for pid_i in t["pid"].tolist()],
+            dtype=torch.bool,
+            device=rho.device,
+        )
+        rho_cap = torch.where(allow_u, torch.full_like(rho, 1.15), torch.full_like(rho, 1.0 + 1e-6))
+        return q2, v, rho <= rho_cap
 
     @staticmethod
     def signs(q: Mapping[str, torch.Tensor]) -> torch.Tensor:
@@ -623,7 +629,12 @@ class MechGroup:
 
     def reach(self, p, mp, x0, w0, x1, w1, ok):
         NCV = self.dims[0]
-        i = ok.nonzero().flatten()
+        allow_u = torch.tensor(
+            [bool(getattr(self.M.plants[int(pid_i)], "allow_unstable", False)) for pid_i in self.t["pid"].tolist()],
+            dtype=torch.bool,
+            device=ok.device,
+        )
+        i = (ok & ~allow_u).nonzero().flatten()
         if i.numel() == 0:
             return ok
         g = self.view(i)

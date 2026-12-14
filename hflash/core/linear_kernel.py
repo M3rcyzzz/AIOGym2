@@ -547,13 +547,24 @@ def step_linear(
             drop_flag_prob = None
             drop_silent_prob = None
 
-        # ---- MVs: slew & limits, positioner lag, seat-dependent friction, zero-singularity valve flow
+        # ---- MVs: slew & limits, positioner lag, seat-dependent friction, inner-loop saturation, valve flow
         mvm = c["mvm"]
         u0 = st.u
         sl_nom = c["slew"]
         sl_eff = sl_nom * slew_mult if slew_mult is not None else sl_nom
+        ulo_eff = t["ulo"]
+        uhi_eff = t["uhi"]
+        cap = batch.cap
+        cap_on: Optional[torch.Tensor] = None
+        if cap is not None:
+            cap_on = cap.active_at(k)
+            nar = cap_on & cap.narrow_lim[:, None]
+            if bool(nar.any()):
+                ulo_eff = torch.where(nar, torch.maximum(ulo_eff, cap.cap_lo.to(phys_dtype)), ulo_eff)
+                uhi_eff = torch.where(nar, torch.minimum(uhi_eff, cap.cap_hi.to(phys_dtype)), uhi_eff)
+                ulo_eff = torch.minimum(ulo_eff, uhi_eff)
         uc = u0 + a_safe * sl_eff * mvm
-        ut = torch.minimum(torch.maximum(uc, t["ulo"]), t["uhi"])
+        ut = torch.minimum(torch.maximum(uc, ulo_eff), uhi_eff)
         u = u0 + torch.minimum(torch.maximum(ut - u0, -sl_eff), sl_eff) * mvm
 
         ua = c["aa"] * st.ua + (1.0 - c["aa"]) * u
@@ -564,6 +575,15 @@ def step_linear(
         xv = torch.where(dl.abs() > fs_eff, ua - torch.sign(dl) * P["fd"], st.xv).clamp(0.0, 1.0)
         if stick_mv is not None:
             xv = torch.where(stick_mv, st.xv, xv)
+        mv_sat_next: Optional[torch.Tensor] = None
+        if cap is not None and cap_on is not None:
+            c_lo = cap.cap_lo.to(phys_dtype)
+            c_hi = cap.cap_hi.to(phys_dtype)
+            xv_clamped = torch.minimum(torch.maximum(xv, c_lo), c_hi)
+            xv = torch.where(cap_on, xv_clamped, xv)
+            sat_hi = cap_on & (ua >= c_hi - 1e-4)
+            sat_lo = cap_on & (ua <= c_lo + 1e-4)
+            mv_sat_next = (sat_hi.to(phys_dtype) - sat_lo.to(phys_dtype)) * mvm
         mvf = c.get("mvf", mvm)
         q_raw = valve_flow(xv, P["gam"], mvf)
         if "mv_gain" in P and "q_anchor" in c:
@@ -659,6 +679,10 @@ def step_linear(
         sr, si, l1, l2, fl = (x.nan_to_num(0.0, 0.0, 0.0) for x in (sr, si, l1, l2, fl))
 
         yt = compute_y_true(v, P, d, c, nd=nd, use_non_monotone=batch._has_non_monotone)
+        if "trip_lo" in c and "trip_hi" in c:
+            syn_trip = ((c["rowm"] > 0) & ((yt < c["trip_lo"]) | (yt > c["trip_hi"]))).any(dim=-1)
+            trip = trip | syn_trip
+            tripped = tripped | syn_trip
 
         # ---- instruments: sensor lag, white/colored noise, quantization, analyzer hold, spikes, bad/dropout/freeze/drift
         ys = c["as"] * st.ys + (1.0 - c["as"]) * yt
@@ -769,6 +793,7 @@ def step_linear(
             phi=phi,
             dead_steps=dead_steps,
             phi_hist=phi_hist,
+            mv_sat=mv_sat_next if mv_sat_next is not None else torch.zeros_like(u),
         )
 
         outside = (((err < alo - 1.0) | (err > ahi + 1.0)) & (c["trk"] > 0)) | ((viol > ahi) & (c["zon"] > 0))

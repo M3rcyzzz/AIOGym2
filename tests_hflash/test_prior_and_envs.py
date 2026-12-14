@@ -96,26 +96,26 @@ def test_registry_38_plants_metadata_and_filtering():
     from hflash.bench.suites import MECH_DEV_FAMILIES, MECH_HELDOUT_FAMILIES, MECH_INDUSTRIAL_FAMILIES
     from hflash.plants.pretrain_suite import MECH_PRETRAIN_FAMILIES
 
-    assert len(REGISTRY) == 48
-    assert len(ALL_PLANTS) == 48
+    assert len(REGISTRY) == 50
+    assert len(ALL_PLANTS) == 50
     assert len(list_plants(suite="core_suite")) == 24
     assert len(list_plants(suite="modern_suite")) == 8
-    assert len(list_plants(suite="pretrain_suite")) == 10
+    assert len(list_plants(suite="pretrain_suite")) == 12
     assert len(list_plants(suite="contrib_suite")) == 6
-    assert len(list_plants(include_contrib=False)) == 42
+    assert len(list_plants(include_contrib=False)) == 44
 
     dev_mit = list_plants(heldout=False, include_contrib=False)
     heldout_mit = list_plants(heldout=True, include_contrib=False)
     contrib = list_plants(suite="contrib_suite")
     train_plants = list_plants(split="train")
     eval_plants = list_plants(split="eval")
-    assert len(train_plants) == 28
+    assert len(train_plants) == 30
     assert len(eval_plants) == 20
     assert len(list_plants(split="eval", include_contrib=False)) == 14
     assert {p.name for p in train_plants} == set(MECH_DEV_FAMILIES) | set(MECH_PRETRAIN_FAMILIES)
     assert {p.name for p in eval_plants} == set(MECH_HELDOUT_FAMILIES) | set(MECH_INDUSTRIAL_FAMILIES)
     assert all(p.scene_kind == "mech" for p in REGISTRY.values())
-    assert len(dev_mit) == 28       # 15 core_suite + 3 modern_suite + 10 pretrain_suite training mechanistic scenes
+    assert len(dev_mit) == 30       # 15 core_suite + 3 modern_suite + 12 pretrain_suite training mechanistic scenes
     assert len(heldout_mit) == 14   # 9 core_suite + 5 modern_suite MIT evaluation mechanistic scenes
     assert {p.name for p in dev_mit} == set(MECH_DEV_FAMILIES) | set(MECH_PRETRAIN_FAMILIES)
     assert {p.name for p in heldout_mit} == set(MECH_HELDOUT_FAMILIES)
@@ -145,9 +145,9 @@ def test_registry_38_plants_metadata_and_filtering():
     p1 = pool(("qtank", "fccu"))
     p2 = pool(("qtank", "fccu"))
     assert p1[0] is p2[0] and p1[1] is p2[1]
-    assert len(pool("train")) == 28
+    assert len(pool("train")) == 30
     assert len(pool("modern_suite")) == 8
-    assert len(pool("pretrain_suite")) == 10
+    assert len(pool("pretrain_suite")) == 12
 
 
 # ==============================================================================
@@ -177,7 +177,8 @@ def test_all_8_prior_families_operable_and_step_finite(family: str):
     st = reset(b)
     for k in range(40):
         obs = observe(b, st, k)
-        assert set(obs.keys()) == set(OBS_KEYS)
+        assert set(OBS_KEYS).issubset(set(obs.keys()))
+        assert set(obs.keys()).issubset(set(OBS_KEYS) | {"mv_achieved", "mv_sat", "mv_confirmed", "pair_sign"})
         a = torch.zeros(b.n, b.nmv, dtype=b.dtype)
         st, out = step(b, st, a, k)
         assert torch.isfinite(out.loss).all() and torch.isfinite(out.cost).all()

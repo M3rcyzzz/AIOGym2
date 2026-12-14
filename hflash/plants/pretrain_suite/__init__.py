@@ -20,8 +20,10 @@ All plants compile cleanly into `hflash.engine.solver.Plant` tables with zero ex
 proprietary code and verified open-literature citations in root `CITATIONS.bib`.
 """
 from hflash.plants.pretrain_suite.cryo_heatpump import cryo_heatpump
+from hflash.plants.pretrain_suite.exothermic_cstr_direct import exothermic_cstr_direct
 from hflash.plants.pretrain_suite.hrsg_steam_net import hrsg_steam_net
 from hflash.plants.pretrain_suite.microgrid_bess_hx import microgrid_bess_hx
+from hflash.plants.pretrain_suite.mixing_tank_cascade import mixing_tank_cascade
 from hflash.plants.pretrain_suite.petlyuk_dwcol import petlyuk_dwcol
 from hflash.plants.pretrain_suite.plantwide_dual_train import plantwide_dual_train
 from hflash.plants.pretrain_suite.plantwide_rxn_col import plantwide_rxn_col
@@ -41,6 +43,8 @@ PRETRAIN_PLANTS = {
     'polymer_extruder': polymer_extruder,
     'rotary_kiln': rotary_kiln,
     'microgrid_bess_hx': microgrid_bess_hx,
+    'exothermic_cstr_direct': exothermic_cstr_direct,
+    'mixing_tank_cascade': mixing_tank_cascade,
 }
 
 MECH_PRETRAIN_FAMILIES: tuple[str, ...] = tuple(PRETRAIN_PLANTS.keys())
@@ -252,6 +256,44 @@ PRETRAIN_META = {
             'integrating Li-ion BESS state-of-charge, CHP turbine, and thermal storage.'
         ),
     },
+    'exothermic_cstr_direct': {
+        'domain': 'chemical_reactor',
+        'regime_tags': [
+            'exothermic',
+            'open_loop_unstable',
+            'integrating_level',
+            'safety_interlock',
+        ],
+        'license': 'MIT',
+        'heldout_recommended': False,
+        'citations': [
+            'seborg_pdc',
+            'bequette1998process',
+        ],
+        'description': (
+            '4-MV open-loop unstable exothermic Arrhenius CSTR actuated directly by jacket coolant '
+            'flow without an inner temperature loop, with thermal runaway/extinction and level trips.'
+        ),
+    },
+    'mixing_tank_cascade': {
+        'domain': 'hydraulics',
+        'regime_tags': [
+            'integrating_level',
+            'cascade_saturation',
+            'constraint_conflict',
+            'safety_interlock',
+        ],
+        'license': 'MIT',
+        'heldout_recommended': False,
+        'citations': [
+            'seborg_pdc',
+            'bequette1998process',
+        ],
+        'description': (
+            '4-MV coupled thermal-concentration-inventory mixing vessel with header-pressure-limited '
+            'inner flow loops creating hard-constraint vs tracking trade-offs and level trips.'
+        ),
+    },
 }
 
 __all__ = [
@@ -259,8 +301,10 @@ __all__ = [
     'PRETRAIN_META',
     'PRETRAIN_PLANTS',
     'cryo_heatpump',
+    'exothermic_cstr_direct',
     'hrsg_steam_net',
     'microgrid_bess_hx',
+    'mixing_tank_cascade',
     'petlyuk_dwcol',
     'plantwide_dual_train',
     'plantwide_rxn_col',

@@ -71,6 +71,9 @@ if CONFIG.get('arch') in ('aio_m2_omniplan', 'aio_m3_omnifound'):
         units='physical',
         priority=None,
         tol=None,
+        achieved=None,
+        mv_sat=None,
+        confirmed=None,
     ):
         """Encode arbitrary-size (ncv, nmv) public plant readings into an observation dict.
 
@@ -173,6 +176,12 @@ if CONFIG.get('arch') in ('aio_m2_omniplan', 'aio_m3_omnifound'):
         }
         if pair_sign is not None:
             pkt['pair_sign'] = pair_sign
+        if achieved is not None:
+            pkt['mv_achieved'] = _arr(achieved, (nmv,))
+        if mv_sat is not None:
+            pkt['mv_sat'] = np.clip(_arr(mv_sat, (nmv,), 0.0), -1.0, 1.0)
+        if confirmed is not None:
+            pkt['mv_confirmed'] = (_arr(confirmed, (nmv,), 1.0) > 0.5).astype(np.float32)
         return pkt
 
     class Controller:

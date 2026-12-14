@@ -225,6 +225,66 @@ class FaultSpec:
 
 
 @dataclass
+class CapSpec:
+    """Declarative inner-loop saturation / upstream supply-curtailment schedule for MVs.
+
+    During `[k0, k0 + dur)` on active channels:
+      - Actual inner-loop achieved output `xv` is clamped to `[cap_lo, cap_hi]`.
+      - When `narrow_lim` is False, commanded `u` remains constrained only by `[ulo, uhi]`,
+        allowing setpoint windup if the controller ignores saturation and causing a surge
+        when supply recovers at `k0 + dur`.
+      - When `narrow_lim` is True, public and stepped MV limits `[ulo, uhi]` narrow to
+        `[cap_lo, cap_hi]` during the curtailment window.
+      - When `expose_obs` is True, `observe()` emits optional `mv_achieved` and `mv_sat`.
+    """
+
+    active: torch.Tensor       # (B, nmv) bool
+    k0: torch.Tensor           # (B, nmv) int64
+    dur: torch.Tensor          # (B, nmv) int64
+    cap_lo: torch.Tensor       # (B, nmv) float
+    cap_hi: torch.Tensor       # (B, nmv) float
+    expose_obs: torch.Tensor   # (B,) bool
+    narrow_lim: torch.Tensor   # (B,) bool
+
+    def to(self, device: Union[str, torch.device, None] = None, dtype: Optional[torch.dtype] = None) -> "CapSpec":
+        dev = torch.device(device) if device is not None else None
+        return CapSpec(
+            active=_move_tensor(self.active, dev, None),
+            k0=_move_tensor(self.k0, dev, None),
+            dur=_move_tensor(self.dur, dev, None),
+            cap_lo=_move_tensor(self.cap_lo, dev, dtype),
+            cap_hi=_move_tensor(self.cap_hi, dev, dtype),
+            expose_obs=_move_tensor(self.expose_obs, dev, None),
+            narrow_lim=_move_tensor(self.narrow_lim, dev, None),
+        )
+
+    def pin_memory(self) -> "CapSpec":
+        return CapSpec(**{f.name: _pin_tensor(getattr(self, f.name)) for f in fields(self)})
+
+    def clone(self) -> "CapSpec":
+        return CapSpec(**{f.name: getattr(self, f.name).clone() for f in fields(self)})
+
+    def active_at(self, k: int) -> torch.Tensor:
+        return self.active & (k >= self.k0) & (k < self.k0 + self.dur)
+
+    def freeze_at(self, k: int) -> "CapSpec":
+        """Freeze curtailment causally at decision `k` (drop future/expired, hold active indefinitely)."""
+        on = self.active_at(k)
+        return CapSpec(
+            active=on.clone(),
+            k0=torch.zeros_like(self.k0),
+            dur=torch.full_like(self.dur, BIG),
+            cap_lo=self.cap_lo.clone(),
+            cap_hi=self.cap_hi.clone(),
+            expose_obs=self.expose_obs.clone(),
+            narrow_lim=self.narrow_lim.clone(),
+        )
+
+    def select_units(self, idx: torch.Tensor) -> "CapSpec":
+        return CapSpec(**{f.name: getattr(self, f.name)[idx].clone() for f in fields(self)})
+
+
+@dataclass
 class SimState:
     """Complete simulation state for a batch of B episodes."""
 
@@ -268,6 +328,7 @@ class SimState:
     phi: torch.Tensor
     dead_steps: torch.Tensor
     phi_hist: Optional[torch.Tensor] = None
+    mv_sat: Optional[torch.Tensor] = None
 
     def clone(self) -> "SimState":
         return SimState(
@@ -405,6 +466,7 @@ class ProcessBatch:
         seed: Union[int, torch.Tensor] = 0,
         mech_groups: Optional[list[MechGroupRuntime]] = None,
         faults: Optional[FaultSpec] = None,
+        cap: Optional[CapSpec] = None,
         row_perm: Optional[torch.Tensor] = None,
         mv_perm: Optional[torch.Tensor] = None,
         blind: bool = False,
@@ -447,6 +509,7 @@ class ProcessBatch:
         self.seed = seed.to(self.device, torch.int64) if isinstance(seed, torch.Tensor) else int(seed)
         self.mech_groups: list[MechGroupRuntime] = list(mech_groups) if mech_groups is not None else []
         self.faults = faults
+        self.cap = cap
         self.row_perm = row_perm.to(self.device, torch.long) if row_perm is not None else None
         self.mv_perm = mv_perm.to(self.device, torch.long) if mv_perm is not None else None
         self.blind = bool(blind)
@@ -516,6 +579,7 @@ class ProcessBatch:
             seed=_move_tensor(self.seed, dev, None) if isinstance(self.seed, torch.Tensor) else self.seed,
             mech_groups=[g.to(dev, dt) for g in self.mech_groups],
             faults=self.faults.to(dev, dt) if self.faults is not None else None,
+            cap=self.cap.to(dev, dt) if self.cap is not None else None,
             row_perm=_move_tensor(self.row_perm, dev, None) if self.row_perm is not None else None,
             mv_perm=_move_tensor(self.mv_perm, dev, None) if self.mv_perm is not None else None,
             blind=self.blind,
@@ -559,6 +623,7 @@ class ProcessBatch:
             seed=_pin_tensor(self.seed) if isinstance(self.seed, torch.Tensor) else self.seed,
             mech_groups=[g.pin_memory() for g in self.mech_groups],
             faults=self.faults.pin_memory() if self.faults is not None else None,
+            cap=self.cap.pin_memory() if self.cap is not None else None,
             row_perm=_pin_tensor(self.row_perm) if self.row_perm is not None else None,
             mv_perm=_pin_tensor(self.mv_perm) if self.mv_perm is not None else None,
             blind=self.blind,
@@ -575,6 +640,12 @@ class ProcessBatch:
         """Return a shallow copy of this batch with declarative `faults` attached (zero monkey-patch)."""
         out = copy.copy(self)
         out.faults = faults.to(self.device, self.dtype) if faults is not None else None
+        return out
+
+    def with_cap(self, cap: Optional[CapSpec]) -> "ProcessBatch":
+        """Return a shallow copy of this batch with declarative inner-loop `cap` attached."""
+        out = copy.copy(self)
+        out.cap = cap.to(self.device, self.dtype) if cap is not None else None
         return out
 
     def select_units(self, indices: Union[Sequence[int], torch.Tensor]) -> "ProcessBatch":
@@ -675,6 +746,7 @@ class ProcessBatch:
             seed=sub_seed,
             mech_groups=mg_sub,
             faults=self.faults.select_units(idx) if self.faults is not None else None,
+            cap=self.cap.select_units(idx) if self.cap is not None else None,
             row_perm=rp_sub,
             mv_perm=mp_sub,
             blind=self.blind,
@@ -734,6 +806,7 @@ class ProcessBatch:
             seed=self.seed,
             mech_groups=mg_frozen,
             faults=self.faults.freeze_at(k) if self.faults is not None else None,
+            cap=self.cap.freeze_at(k) if self.cap is not None else None,
             row_perm=self.row_perm,
             mv_perm=self.mv_perm,
             blind=self.blind,
