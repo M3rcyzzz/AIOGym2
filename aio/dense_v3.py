@@ -832,6 +832,8 @@ class AxialPairMixV3(nn.Module):
         cm: torch.Tensor,
         mm: torch.Tensor,
         z_gram: Optional[torch.Tensor] = None,
+        *,
+        mv_weight: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         # z_pair: (..., ncv, nmv, dp); cm: (..., ncv); mm: (..., nmv); z_gram: (..., nmv, nmv, dg)
         ncv, nmv, dp = z_pair.shape[-3], z_pair.shape[-2], z_pair.shape[-1]
@@ -840,10 +842,17 @@ class AxialPairMixV3(nn.Module):
         pm = (cm[..., :, None] * mm[..., None, :])[..., None]
         zn = self.norm(z_pair) * pm
 
-        # Row context across MVs for each CV i
+        # Row context across MVs for each CV i (weighted by physical MV mass `mv_weight` when dual-expanded)
         mm_ok = (mm > 0.5)[..., None, :, None]
-        e_row = self.row_att(zn)
-        w_row = torch.softmax(e_row.float().masked_fill(~mm_ok, -1e4), dim=-2).to(zn.dtype) * mm[..., None, :, None]
+        log_w_mv = (
+            torch.log(mv_weight.float().clamp_min(1e-6))[..., None, :, None]
+            if mv_weight is not None
+            else None
+        )
+        e_row = self.row_att(zn).float()
+        if log_w_mv is not None:
+            e_row = e_row + log_w_mv
+        w_row = torch.softmax(e_row.masked_fill(~mm_ok, -1e4), dim=-2).to(zn.dtype) * mm[..., None, :, None]
         v_row = self.row_val(zn).reshape(*zn.shape[:-1], H, dh_p)
         ctx_row = (v_row * w_row.unsqueeze(-1)).sum(dim=-3).reshape(*zn.shape[:-2], dp)
         ctx_row_e = ctx_row.unsqueeze(-2).expand(*zn.shape[:-2], nmv, dp)
@@ -860,8 +869,10 @@ class AxialPairMixV3(nn.Module):
         upd = self.mlp_out(F.silu(self.mlp_in(feat)))
 
         if z_gram is not None:
-            e_g = self.gram_att(z_gram)  # (..., nmv_j, nmv_l, H)
-            w_g = torch.softmax(e_g.float().masked_fill(~mm_ok, -1e4), dim=-2).to(zn.dtype) * mm[..., None, :, None]
+            e_g = self.gram_att(z_gram).float()  # (..., nmv_j, nmv_l, H)
+            if log_w_mv is not None:
+                e_g = e_g + log_w_mv
+            w_g = torch.softmax(e_g.masked_fill(~mm_ok, -1e4), dim=-2).to(zn.dtype) * mm[..., None, :, None]
             v_g = self.gram_val(zn).reshape(*zn.shape[:-1], H, dh_p)  # (..., ncv, nmv_l, H, dh_p)
             ctx_g = torch.einsum("...ilhd,...jlh->...ijhd", v_g, w_g).reshape(*zn.shape[:-1], dp)
             upd = upd + self.gram_out(F.silu(self.gram_in(torch.cat((zn, ctx_g, zn * ctx_g), dim=-1))))
@@ -880,6 +891,7 @@ class LayerCacheV3:
     ptr: int
     filled: int
     lag_ptr: int = 0
+    w_lag_ring: Optional[torch.Tensor] = None  # (B, W_lag, N) optional physical node weights for dual-MV parity
 
 
 @dataclass
@@ -947,6 +959,7 @@ def clone_expand_policy_state(
         vr = _move_and_expand(lc.v_ring.reshape(B_orig, N, H, W, dh)[idx], batch_dim=0).reshape(B_new * N, H, W, dh).contiguous()
         klr = _move_and_expand(lc.k_lag_ring[idx], batch_dim=0)
         vlr = _move_and_expand(lc.v_lag_ring[idx], batch_dim=0)
+        wlr = _move_and_expand(lc.w_lag_ring[idx], batch_dim=0) if lc.w_lag_ring is not None else None
         if cross_dev:
             if tgt_dev.type == "cuda":
                 torch.cuda.synchronize(tgt_dev)
@@ -961,6 +974,7 @@ def clone_expand_policy_state(
                 ptr=lc.ptr,
                 filled=lc.filled,
                 lag_ptr=lc.lag_ptr,
+                w_lag_ring=wlr,
             )
         )
 
@@ -1106,20 +1120,23 @@ class SpatioTemporalBlockV3(nn.Module):
         z_pair: torch.Tensor,
         ncv: int,
         z_gram: Optional[torch.Tensor] = None,
+        on_weight: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         B, T, N, d = x.shape
         h, dh = self.h, self.dh
         bt = B * T
+        on_w = on if on_weight is None else on_weight
         xn = self.n_s(x)
         q, k, v = self.qkv_s(xn).reshape(bt, N, 3, h, dh).permute(2, 0, 3, 1, 4).unbind(0)
         q, k = self.qn_s(q), self.kn_s(k)
-        q = q * self._log_n_mult(on, self.log_n_scale_s, q.dtype)
+        q = q * self._log_n_mult(on_w, self.log_n_scale_s, q.dtype)
 
         on_k = (on.reshape(bt, N) > 0.5)[:, None, None, :]
         bias = pair_sym.reshape(bt, 1, N, N).to(q.dtype) * self.pair_bias.to(q.dtype)[None, :, None, None]
 
         cm = on[:, :, :ncv]
         mm = on[:, :, ncv:]
+        w_mv = on_w[:, :, ncv:]
         nmv = N - ncv
         z_bt = z_pair.reshape(bt, ncv, nmv, self.d_pair)
         pm_bt = (cm[..., :, None] * mm[..., None, :]).reshape(bt, ncv, nmv, 1).to(q.dtype)
@@ -1128,16 +1145,20 @@ class SpatioTemporalBlockV3(nn.Module):
         bias[:, :, :ncv, ncv:] = bias[:, :, :ncv, ncv:] + zb
         bias[:, :, ncv:, :ncv] = bias[:, :, ncv:, :ncv] + zb.transpose(-1, -2)
 
-        # 2-hop MV<->MV and CV<->CV shared-neighbor coupling bias (size-invariant via sqrt(active))
+        # 2-hop MV<->MV and CV<->CV shared-neighbor coupling bias (size-invariant via physical active counts)
         n_cv_s = cm.float().sum(dim=-1).clamp_min(1.0).sqrt().reshape(bt, 1, 1, 1).to(q.dtype)
-        n_mv_s = mm.float().sum(dim=-1).clamp_min(1.0).sqrt().reshape(bt, 1, 1, 1).to(q.dtype)
+        n_mv_s = w_mv.float().sum(dim=-1).clamp_min(1.0).sqrt().reshape(bt, 1, 1, 1).to(q.dtype)
         zmq = self.z_mv_q(z_bt).to(q.dtype) * pm_bt
         zmk = self.z_mv_k(z_bt).to(q.dtype) * pm_bt
         b_mm_r = torch.einsum("bikh,bilh->bhkl", zmq, zmk) / n_cv_s
         b_mm = 4.0 * torch.tanh(0.125 * (b_mm_r + b_mm_r.transpose(-1, -2)))
         zcq = self.z_cv_q(z_bt).to(q.dtype) * pm_bt
         zck = self.z_cv_k(z_bt).to(q.dtype) * pm_bt
-        b_cc_r = torch.einsum("bikh,bjkh->bhij", zcq, zck) / n_mv_s
+        if on_weight is not None:
+            zcq_w = zcq * w_mv.reshape(bt, 1, nmv, 1).to(q.dtype)
+        else:
+            zcq_w = zcq
+        b_cc_r = torch.einsum("bikh,bjkh->bhij", zcq_w, zck) / n_mv_s
         b_cc = 4.0 * torch.tanh(0.125 * (b_cc_r + b_cc_r.transpose(-1, -2)))
         bias[:, :, :ncv, :ncv] = bias[:, :, :ncv, :ncv] + b_cc
         bias[:, :, ncv:, ncv:] = bias[:, :, ncv:, ncv:] + b_mm
@@ -1145,6 +1166,9 @@ class SpatioTemporalBlockV3(nn.Module):
             mm_p = (mm[..., :, None] * mm[..., None, :]).reshape(bt, 1, nmv, nmv).to(q.dtype)
             zg_b = self.z_gram_bias(z_gram.reshape(bt, nmv, nmv, self.d_gram)).to(q.dtype).permute(0, 3, 1, 2) * mm_p
             bias[:, :, ncv:, ncv:] = bias[:, :, ncv:, ncv:] + zg_b
+        if on_weight is not None:
+            log_on_k = torch.log(on_w.float().clamp_min(1e-6)).reshape(bt, 1, 1, N).to(bias.dtype)
+            bias = bias + log_on_k
         bias = bias.masked_fill(~on_k, -1e4)
 
         y = F.scaled_dot_product_attention(q, k, v, attn_mask=bias)
@@ -1161,8 +1185,10 @@ class SpatioTemporalBlockV3(nn.Module):
         ew_h = ew.reshape(B, T, ncv, N - ncv, Hp, dh_p)
         e_c2m = self.pv_att_c2m_e(z_pair) + self.pv_att_c2m_cv(xn_cv).unsqueeze(-2)
         w_c2m = torch.softmax(e_c2m.float().masked_fill(~(cm > 0.5)[..., :, None, None], -1e4), dim=-3).to(ew.dtype) * cm[..., :, None, None]
-        e_m2c = self.pv_att_m2c_e(z_pair) + self.pv_att_m2c_mv(xn_mv).unsqueeze(-3)
-        w_m2c = torch.softmax(e_m2c.float().masked_fill(~(mm > 0.5)[..., None, :, None], -1e4), dim=-2).to(ew.dtype) * mm[..., None, :, None]
+        e_m2c = (self.pv_att_m2c_e(z_pair) + self.pv_att_m2c_mv(xn_mv).unsqueeze(-3)).float()
+        if on_weight is not None:
+            e_m2c = e_m2c + torch.log(w_mv.float().clamp_min(1e-6))[..., None, :, None]
+        w_m2c = torch.softmax(e_m2c.masked_fill(~(mm > 0.5)[..., None, :, None], -1e4), dim=-2).to(ew.dtype) * mm[..., None, :, None]
         d_mv = self.pv_mv_out(torch.einsum("btijd,btid->btjd", (ew_h * w_c2m.unsqueeze(-1)).reshape_as(ew), cv_v)) * mm[..., None]
         d_cv = self.pv_cv_out(torch.einsum("btijd,btjd->btid", (ew_h * w_m2c.unsqueeze(-1)).reshape_as(ew), mv_v)) * cm[..., None]
 
@@ -1182,9 +1208,11 @@ class SpatioTemporalBlockV3(nn.Module):
         *,
         z_gram: Optional[torch.Tensor] = None,
         t_offset: int = 0,
+        on_weight: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         B, T, N, d = x.shape
         h, dh = self.h, self.dh
+        on_w = on if on_weight is None else on_weight
 
         # 1. Temporal attention
         xt = self.n_t(x).transpose(1, 2).reshape(B * N, T, d)
@@ -1222,7 +1250,7 @@ class SpatioTemporalBlockV3(nn.Module):
         vl_g = vl_pad[:, t_idx].permute(0, 1, 3, 2, 4, 5).reshape(B * T, h, L * N, dh)
         on_g = (on_pad[:, t_idx] > 0.5).reshape(B * T, 1, 1, L * N)
 
-        ql_bt = ql.reshape(B * T, h, N, dh) * self._log_n_mult(on, self.log_n_scale_l, ql.dtype)
+        ql_bt = ql.reshape(B * T, h, N, dh) * self._log_n_mult(on_w, self.log_n_scale_l, ql.dtype)
         dt_q = ql_bt.dtype
         lb = self.lag_bias.to(dt_q)[None, :, None, :, None]
         pb = pair_sym.to(dt_q).reshape(B * T, 1, N, 1, N) * self.lag_pair_bias.to(dt_q)[None, :, None, :, None]
@@ -1231,6 +1259,10 @@ class SpatioTemporalBlockV3(nn.Module):
         abias_5d[:, :, :ncv, :, ncv:] = abias_5d[:, :, :ncv, :, ncv:] + zlb
         abias_5d[:, :, ncv:, :, :ncv] = abias_5d[:, :, ncv:, :, :ncv] + zlb.permute(0, 1, 4, 3, 2)
         abias = abias_5d.reshape(B * T, h, N, L * N)
+        if on_weight is not None:
+            on_w_pad = F.pad(on_weight, (0, 0, max_lag, 0))
+            log_w_g = torch.log(on_w_pad[:, t_idx].float().clamp_min(1e-6)).reshape(B * T, 1, 1, L * N).to(dt_q)
+            abias = abias + log_w_g
         has_any = on_g.any(dim=-1, keepdim=True)
         safe_mask = on_g | (~has_any)
         abias = abias.masked_fill(~safe_mask, -1e4)
@@ -1239,7 +1271,7 @@ class SpatioTemporalBlockV3(nn.Module):
         yl = yl * has_any.reshape(B, T, 1, 1).to(yl.dtype)
         x = x + self.out_l(yl) * on[..., None]
 
-        return self._spatial_and_ffn(x, on, pair_sym, z_pair, ncv, z_gram=z_gram)
+        return self._spatial_and_ffn(x, on, pair_sym, z_pair, ncv, z_gram=z_gram, on_weight=on_weight)
 
     def forward_step(
         self,
@@ -1251,10 +1283,12 @@ class SpatioTemporalBlockV3(nn.Module):
         cache: Optional[LayerCacheV3],
         step: int,
         z_gram: Optional[torch.Tensor] = None,
+        on_weight: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, LayerCacheV3]:
         B, _, N, d = x.shape
         h, dh, W = self.h, self.dh, self.window
         W_lag = self.lags[-1] + 1
+        on_w = on if on_weight is None else on_weight
 
         # 1. Temporal attention with ring KV cache
         xt = self.n_t(x).reshape(B * N, 1, d)
@@ -1270,7 +1304,14 @@ class SpatioTemporalBlockV3(nn.Module):
                 ptr=0,
                 filled=0,
                 lag_ptr=0,
+                w_lag_ring=(
+                    torch.zeros(B, W_lag, N, device=x.device, dtype=torch.float32)
+                    if on_weight is not None
+                    else None
+                ),
             )
+        elif on_weight is not None and cache.w_lag_ring is None:
+            cache.w_lag_ring = torch.ones(B, W_lag, N, device=x.device, dtype=torch.float32)
         s_clamped = step if step < MAX_ROPE_POS else (step % MAX_ROPE_POS)
         cos = self._rope_cos[s_clamped : s_clamped + 1].to(q.dtype)
         sin = self._rope_sin[s_clamped : s_clamped + 1].to(q.dtype)
@@ -1297,7 +1338,7 @@ class SpatioTemporalBlockV3(nn.Module):
         # 2. Multi-lag cross-channel attention with Log-N scaling
         xl = self.n_l(x)
         ql = self.qn_l(self.q_l(xl).reshape(B, 1, N, h, dh)).permute(0, 1, 3, 2, 4)[:, 0]
-        ql = ql * self._log_n_mult(on, self.log_n_scale_l, ql.dtype)
+        ql = ql * self._log_n_mult(on_w, self.log_n_scale_l, ql.dtype)
         kl, vl = self.kv_l(xl).reshape(B, 1, N, 2, h, dh).permute(3, 0, 1, 4, 2, 5).unbind(0)
         kl = self.kn_l(kl)[:, 0]
         vl = vl[:, 0]
@@ -1309,8 +1350,13 @@ class SpatioTemporalBlockV3(nn.Module):
             ok_t = self._lag_t < filled
             kl_g = cache.k_lag_ring.index_select(2, idx_t).reshape(B, h, L * N, dh)
             vl_g = cache.v_lag_ring.index_select(2, idx_t).reshape(B, h, L * N, dh)
-            on_l = on[:, 0] > 0.5  # (B, N)
-            valid_g = (ok_t[None, :, None] & on_l[:, None, :]).reshape(B, 1, 1, L * N)
+            if cache.w_lag_ring is not None:
+                w_hist = cache.w_lag_ring.index_select(1, idx_t)  # (B, L, N)
+                valid_g = (ok_t[None, :, None] & (w_hist > 0.0)).reshape(B, 1, 1, L * N)
+            else:
+                on_l = on[:, 0] > 0.5  # (B, N)
+                w_hist = None
+                valid_g = (ok_t[None, :, None] & on_l[:, None, :]).reshape(B, 1, 1, L * N)
             has_any = valid_g.any(dim=-1, keepdim=True)
             safe_g = valid_g | (~has_any)
             dt_q = ql.dtype
@@ -1320,7 +1366,11 @@ class SpatioTemporalBlockV3(nn.Module):
             zlb = self.z_lag_bias(z_pair[:, 0]).to(dt_q).reshape(B, ncv, N - ncv, h, L).permute(0, 3, 1, 4, 2)
             abias_5d[:, :, :ncv, :, ncv:] = abias_5d[:, :, :ncv, :, ncv:] + zlb
             abias_5d[:, :, ncv:, :, :ncv] = abias_5d[:, :, ncv:, :, :ncv] + zlb.permute(0, 1, 4, 3, 2)
-            abias = abias_5d.reshape(B, h, N, L * N).masked_fill(~safe_g, -1e4)
+            abias = abias_5d.reshape(B, h, N, L * N)
+            if w_hist is not None:
+                log_w_g = torch.log(w_hist.float().clamp_min(1e-6)).reshape(B, 1, 1, L * N).to(dt_q)
+                abias = abias + log_w_g
+            abias = abias.masked_fill(~safe_g, -1e4)
             yl = F.scaled_dot_product_attention(ql, kl_g, vl_g, attn_mask=abias)
             yl = yl.transpose(1, 2).reshape(B, 1, N, d)
             yl = yl * has_any.reshape(B, 1, 1, 1).to(yl.dtype)
@@ -1328,11 +1378,13 @@ class SpatioTemporalBlockV3(nn.Module):
 
         cache.k_lag_ring[:, :, lptr] = kl
         cache.v_lag_ring[:, :, lptr] = vl
+        if cache.w_lag_ring is not None:
+            cache.w_lag_ring[:, lptr] = on_w[:, 0].float()
         cache.ptr = (ptr + 1) % W
         cache.lag_ptr = (lptr + 1) % W_lag
         cache.filled = filled
 
-        x = self._spatial_and_ffn(x, on, pair_sym, z_pair, ncv, z_gram=z_gram)
+        x = self._spatial_and_ffn(x, on, pair_sym, z_pair, ncv, z_gram=z_gram, on_weight=on_weight)
         return x, cache
 
 
