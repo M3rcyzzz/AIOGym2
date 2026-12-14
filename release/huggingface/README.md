@@ -12,15 +12,15 @@ tags:
 
 English | [中文](README_zh.md)
 
-AIO1 is a pretrained neural network (~131M parameters) for multivariable advanced process control.
+AIO M.2.30M.OmniPlan is a pretrained neural network (~30.4M parameters) for multivariable advanced process control.
 
-The model maps normalized instrument histories to manipulated-variable increments. Evaluation uses process simulations.
+The model maps instrument histories to manipulated-variable increments across arbitrary controlled- and manipulated-variable counts. Evaluation uses process simulations.
 
 [AIOGym2](https://github.com/M3rcyzzz/AIOGym2) · [Hflash](https://github.com/M3rcyzzz/Hflash) · [Live Progress](https://m3rcyzzz.club/aio/) · [ModelScope](https://www.modelscope.cn/models/M3rcyzzz/AIO1)
 
 ## Usage
 
-The public `encode` helper supports 1–12 controlled variables and 1–5 manipulated variables. For subsequent steps, reuse the controller and supply the previous measurements, targets and applied commands.
+`M.encode` accepts arbitrary numbers of controlled and manipulated variables in engineering units (`units="physical"` by default; pass `age_seconds` or `age_steps` for delayed analyzers). For subsequent steps, reuse the controller and supply the previous measurements, targets and applied commands.
 
 ```bash
 python -m pip install torch numpy safetensors huggingface_hub

@@ -138,17 +138,49 @@ def test_export_aio_m2_round_trips_bit_for_bit(tmp_path):
     for f in (out/'code').rglob('*.py'):
         src = f.read_text(encoding='utf-8')
         assert '"""' not in src and '#' not in src and 'hflash' not in src and 'AuxWorldHeads' not in src, f
-    # Verify README usage snippet (M.encode + M.Controller + step) works in an isolated fresh interpreter
-    smoke = (
-        f"import sys, numpy as np; sys.path.insert(0, {str(out)!r}); "
-        "import modeling_aio as M; "
-        "net = M.load(device='cpu'); ctl = M.Controller(net); "
-        "y = np.array([0.48, 0.53]); sp = np.array([0.5, 0.5]); u = np.array([0.5]); du = np.array([0.05]); "
-        "pkt = M.encode(values=y, previous=y, target=sp, last_target=sp, scale=np.ones(2), "
-        "lower=sp-0.2, upper=sp+0.2, tracking=np.ones(2), command=u, last_command=u, "
-        "u_low=np.zeros(1), u_high=np.ones(1), slew=du, pairing=[0], dt=60.0, sign=[1]); "
-        "mv = ctl.step(pkt); assert mv.shape == (1,) and np.isfinite(mv).all()"
+    # Verify README usage snippet (M.encode + M.Controller + step) AND #259 unit/age contract in isolated -I interpreter
+    smoke = f"""
+import sys
+from types import SimpleNamespace
+import numpy as np
+sys.path.insert(0, {str(out)!r})
+import modeling_aio as M
+net = M.load(device='cpu')
+ctl = M.Controller(net)
+y = np.array([0.48, 0.53])
+sp = np.array([0.5, 0.5])
+u = np.array([0.5])
+du = np.array([0.05])
+pkt = M.encode(
+    values=y, previous=y, target=sp, last_target=sp, scale=np.ones(2),
+    lower=sp - 0.2, upper=sp + 0.2, tracking=np.ones(2), command=u, last_command=u,
+    u_low=np.zeros(1), u_high=np.ones(1), slew=du, pairing=[0], dt=60.0, sign=[1],
+)
+mv = ctl.step(pkt)
+assert mv.shape == (1,) and np.isfinite(mv).all()
+
+def _run_case(d, units_ctl=None, **age_kw):
+    v = M.encode(
+        values=[0.875, -0.625], previous=[0.875, -0.625], target=0.0, last_target=0.0,
+        scale=1.0, lower=-2.0, upper=2.0, tracking=1.0, command=[0.0, 0.0], last_command=[0.0, 0.0],
+        u_low=-d, u_high=d, slew=d / 8.0, pairing=[0, 1], dt=8.0, sign=[1, -1], **age_kw,
     )
+    c = M.Controller(net)
+    if units_ctl is not None:
+        c.reset(SimpleNamespace(units=units_ctl))
+    return c.step(v)
+
+r_def1, r_def2 = _run_case(1.0, age=[2.0, 0.0]), _run_case(2.0, age=[2.0, 0.0])
+r_phy1, r_phy2 = _run_case(1.0, 'physical', age=[2.0, 0.0]), _run_case(2.0, 'physical', age=[2.0, 0.0])
+r_sec = _run_case(1.0, age_seconds=[2.0, 0.0])
+assert np.array_equal(r_def1, r_def2)
+assert np.array_equal(r_def1, r_phy1) and np.array_equal(r_phy1, r_phy2)
+assert np.array_equal(r_def1, r_sec)
+r_nrm1, r_nrm2 = _run_case(1.0, 'normalized', age=[2.0, 0.0]), _run_case(2.0, 'normalized', age=[2.0, 0.0])
+r_stp = _run_case(1.0, age_steps=[2.0, 0.0])
+assert np.array_equal(r_nrm1, r_nrm2)
+assert np.array_equal(r_nrm1, r_stp)
+"""
     subprocess.run((sys.executable, '-I', '-c', smoke), check=True, cwd=tmp_path)
     run(ROOT/'release/modelscope/build.py', '--hf', out, '--out', ms, '--ms-repo', 'M3rcyzzz/AIO1', cwd=tmp_path)
     assert (ms/'model.safetensors').read_bytes() == (out/'model.safetensors').read_bytes()

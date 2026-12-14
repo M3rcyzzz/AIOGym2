@@ -8,7 +8,7 @@ AIOGym2 trains multivariable control policies on closed-loop process histories. 
 
 ## Inference with the AIO1 release
 
-This example uses Stage 15B r50 (131M parameters). M.2 and M.3 training checkpoints use separate loaders. The public `encode` helper supports 1–12 controlled variables and 1–5 manipulated variables. For subsequent steps, reuse the controller and supply the previous measurements, targets and applied commands.
+The current release is `AIO M.2.30M.OmniPlan` (~30.4M parameters). `M.encode` supports arbitrary numbers of controlled and manipulated variables in engineering units (`units="physical"` by default; use `age_seconds` or `age_steps` for delayed analyzers). For subsequent steps, reuse the controller and supply the previous measurements, targets and applied commands.
 
 ```bash
 python -m pip install torch numpy safetensors huggingface_hub
@@ -19,7 +19,7 @@ from huggingface_hub import snapshot_download
 import sys
 import numpy as np
 
-path = snapshot_download("M3rcyzzz/AIO1", revision="c1aed604bd46855d98885fc449ad282118441e16")
+path = snapshot_download("M3rcyzzz/AIO1")
 sys.path.insert(0, path)
 import modeling_aio as M
 

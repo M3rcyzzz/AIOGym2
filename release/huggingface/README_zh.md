@@ -2,15 +2,15 @@
 
 [English](README.md) | 中文
 
-AIO1 是面向多变量先进过程控制的预训练神经网络（约 1.31 亿参数）。
+AIO M.2.30M.OmniPlan 是面向多变量先进过程控制的预训练神经网络（约 3,040 万参数）。
 
-模型读取归一化仪表历史，输出操纵量增量。评估结果来自过程仿真。
+模型读取仪表历史，输出操纵量增量，支持任意数量的受控变量与操纵量。评估结果来自过程仿真。
 
 [AIOGym2](https://github.com/M3rcyzzz/AIOGym2) · [Hflash](https://github.com/M3rcyzzz/Hflash) · [研究进展](https://m3rcyzzz.club/aio/) · [ModelScope](https://www.modelscope.cn/models/M3rcyzzz/AIO1)
 
 ## 使用
 
-公开的 `encode` 接口支持 1–12 个受控变量和 1–5 个操纵量。以下示例计算第一步，后续各步沿用同一个控制器并传入上一步的实测值、设定值和实际指令。
+公开的 `encode` 接口支持任意数量的受控变量与操纵量，默认采用工程量单位（`units="physical"`，化验延时可显式传 `age_seconds` 或 `age_steps`）。以下示例计算第一步，后续各步沿用同一个控制器并传入上一步的实测值、设定值和实际指令。
 
 ```bash
 python -m pip install torch numpy safetensors huggingface_hub

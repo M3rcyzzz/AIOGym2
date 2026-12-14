@@ -61,13 +61,40 @@ if CONFIG.get('arch') == 'aio_m2_omniplan':
         dv=None,
         known=None,
         age=None,
+        age_seconds=None,
+        age_steps=None,
+        units='physical',
         priority=None,
         tol=None,
     ):
-        """Encode arbitrary-size (ncv, nmv) public plant readings into an observation dict."""
+        """Encode arbitrary-size (ncv, nmv) public plant readings into an observation dict.
+
+        `units` defaults to `'physical'` (engineering units: `age` and `dt` in seconds). Pass
+        `age_steps` or `age_seconds` for explicit time-unit conversion, or `units='normalized'`
+        when all inputs (including `age` in decision steps) are already normalized.
+        """
+        u_mode = str(units).strip().lower()
+        if u_mode not in ('physical', 'normalized'):
+            raise ValueError(f"Unsupported units={units!r}; expected 'physical' or 'normalized'")
+        age_args = sum(x is not None for x in (age, age_seconds, age_steps))
+        if age_args > 1:
+            raise ValueError('Specify at most one of age, age_seconds, or age_steps')
+
         y = np.asarray(values, dtype=np.float32)
         u = np.asarray(command, dtype=np.float32)
         ncv, nmv = int(y.shape[-1]), int(u.shape[-1])
+        dt_arr = np.asarray(dt, dtype=np.float32)
+        dt_safe = np.maximum(dt_arr, np.float32(1e-6))
+
+        if age_steps is not None:
+            age_st = _arr(age_steps, (ncv,), 0.0)
+            cv_age = (age_st * dt_safe).astype(np.float32) if u_mode == 'physical' else age_st
+        elif age_seconds is not None:
+            age_sec = _arr(age_seconds, (ncv,), 0.0)
+            cv_age = age_sec if u_mode == 'physical' else (age_sec / dt_safe).astype(np.float32)
+        else:
+            cv_age = _arr(age, (ncv,), 0.0)
+
         trk = _arr(tracking, (ncv,), 1.0)
         zon = _arr(zone, (ncv,), 0.0) if zone is not None else (1.0 - trk)
         dvr = _arr(dv, (ncv,), 0.0)
@@ -98,7 +125,7 @@ if CONFIG.get('arch') == 'aio_m2_omniplan':
             'cv_is_zone': zon,
             'cv_is_dv': dvr,
             'cv_known': _arr(known, (ncv,), 1.0),
-            'cv_age': _arr(age, (ncv,), 0.0),
+            'cv_age': cv_age,
             'cv_priority': _arr(priority, (ncv,), 1.0),
             'mv_pos': u,
             'mv_prev_pos': _arr(last_command, (nmv,)),
@@ -108,26 +135,50 @@ if CONFIG.get('arch') == 'aio_m2_omniplan':
             'mv_mask': np.ones((nmv,), dtype=np.float32),
             'pairing': pair,
             'gain_sign': gs,
-            'dt': np.asarray(dt, dtype=np.float32),
+            'dt': dt_arr,
+            'units': u_mode,
         }
 
     class Controller:
         """Stateful deployment controller wrapping AIOM2Controller for arbitrary (ncv, nmv)."""
 
-        def __init__(self, net, device=None, amp=False):
+        def __init__(self, net, device=None, amp=False, units='physical'):
+            from types import SimpleNamespace
+            u_mode = str(units).strip().lower()
+            if u_mode not in ('physical', 'normalized'):
+                raise ValueError(f"Unsupported units={units!r}; expected 'physical' or 'normalized'")
             dev = torch.device(device) if device is not None else None
+            self._units = u_mode
+            self._explicit_spec = False
             self._ctl = _M2.AIOM2Controller(net, device=dev, amp=amp)
+            self._ctl.reset(SimpleNamespace(units=u_mode))
 
         def reset(self, spec=None):
-            self._ctl.reset(spec)
+            from types import SimpleNamespace
+            if spec is not None and getattr(spec, 'units', None) is not None:
+                u_mode = str(spec.units).strip().lower()
+                if u_mode not in ('physical', 'normalized'):
+                    raise ValueError(f"Unsupported spec.units={spec.units!r}")
+                self._units = u_mode
+                self._explicit_spec = True
+                self._ctl.reset(spec)
+            else:
+                self._explicit_spec = False
+                self._ctl.reset(SimpleNamespace(units=self._units))
+
+        def _sync_units(self, obs):
+            if (not self._explicit_spec) and isinstance(obs, dict) and obs.get('units') in ('physical', 'normalized'):
+                self._ctl._units = obs['units']
 
         def act(self, obs):
+            self._sync_units(obs)
             out = self._ctl.act(obs)
             if isinstance(obs['cv_value'], torch.Tensor):
                 return out
             return out.detach().cpu().numpy().astype(np.float32)
 
         def step(self, obs):
+            self._sync_units(obs)
             out = self._ctl.act(obs)
             return out.detach().cpu().numpy().astype(np.float32)
 

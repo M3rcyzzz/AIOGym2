@@ -120,8 +120,20 @@ with open(sys.argv[2], 'rb') as f:
     plants = pickle.load(f)
 out = {}
 for k, seq in plants.items():
-    ctl = M.Controller(net, device='cpu', amp=False)
+    ctl = M.Controller(net, device='cpu', amp=False, units='physical')
     out[k] = np.stack([ctl.step(p) for p in seq])
+# Verify MV unit-scaling invariance with non-zero analyzer age under default M.Controller(net) (#259)
+a1 = M.Controller(net, device='cpu', amp=False).step(M.encode(
+    values=[0.875, -0.625], previous=[0.875, -0.625], target=0.0, last_target=0.0,
+    scale=1.0, lower=-2.0, upper=2.0, tracking=1.0, command=[0.0, 0.0], last_command=[0.0, 0.0],
+    u_low=-1.0, u_high=1.0, slew=0.125, pairing=[0, 1], dt=8.0, sign=[1, -1], age=[2.0, 0.0],
+))
+a2 = M.Controller(net, device='cpu', amp=False).step(M.encode(
+    values=[0.875, -0.625], previous=[0.875, -0.625], target=0.0, last_target=0.0,
+    scale=1.0, lower=-2.0, upper=2.0, tracking=1.0, command=[0.0, 0.0], last_command=[0.0, 0.0],
+    u_low=-2.0, u_high=2.0, slew=0.25, pairing=[0, 1], dt=8.0, sign=[1, -1], age=[2.0, 0.0],
+))
+assert np.array_equal(a1, a2), f'MV unit scaling changed default step output: {a1} vs {a2}'
 np.savez(sys.argv[3], **out)
 '''
 
@@ -164,7 +176,7 @@ def m2_plants(seed=0):
                 'cv_is_zone': (1.0 - trk).copy(),
                 'cv_is_dv': np.zeros(n, dtype=np.float32),
                 'cv_known': np.ones(n, dtype=np.float32),
-                'cv_age': np.zeros(n, dtype=np.float32),
+                'cv_age': np.asarray([120.0 if (t >= 2 and i == 0) else 0.0 for i in range(n)], dtype=np.float32),
                 'cv_priority': np.ones(n, dtype=np.float32),
                 'mv_pos': u.copy(),
                 'mv_prev_pos': pu.copy(),
@@ -203,10 +215,12 @@ def _export_m2(a, ck):
     sd_raw = M2._clean_state_dict_m2(ck[weights_key])
     net.load_state_dict(sd_raw, strict=True)
 
+    from types import SimpleNamespace
     plants = m2_plants()
     ref = {}
     for k, seq in plants.items():
         ctl = M2.AIOM2Controller(net, device=torch.device('cpu'), amp=False)
+        ctl.reset(SimpleNamespace(units='physical'))
         ref[k] = np.stack([ctl.act(p).detach().cpu().numpy().astype(np.float32) for p in seq])
 
     a.out.mkdir(parents=True, exist_ok=True)

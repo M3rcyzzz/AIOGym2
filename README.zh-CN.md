@@ -8,7 +8,7 @@ AIOGym2 用闭环仪表历史训练多变量过程控制策略。模型输出操
 
 ## 公开版 AIO1 推理
 
-以下示例使用 Stage 15B r50（约 1.31 亿参数）。M.2 和 M.3 的训练检查点使用各自的加载器。公开的 `encode` 接口支持 1–12 个受控变量和 1–5 个操纵量。以下示例计算第一步，后续各步沿用同一个控制器并传入上一步的实测值、设定值和实际指令。
+当前公开版本为 `AIO M.2.30M.OmniPlan`（约 3,040 万参数）。公开的 `encode` 接口支持任意数量的受控变量与操纵量，默认采用工程量单位（`units="physical"`，化验延时可显式传 `age_seconds` 或 `age_steps`）。以下示例计算第一步，后续各步沿用同一个控制器并传入上一步的实测值、设定值和实际指令。
 
 ```bash
 python -m pip install torch numpy safetensors huggingface_hub
@@ -19,7 +19,7 @@ from huggingface_hub import snapshot_download
 import sys
 import numpy as np
 
-path = snapshot_download("M3rcyzzz/AIO1", revision="c1aed604bd46855d98885fc449ad282118441e16")
+path = snapshot_download("M3rcyzzz/AIO1")
 sys.path.insert(0, path)
 import modeling_aio as M
 
