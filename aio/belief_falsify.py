@@ -617,6 +617,11 @@ def verify_mimo_subspace_bounds(dims: Sequence[int] = (4, 8, 12, 16, 20)) -> dic
             grid_min = min((_cost(G, x) + _cost(R, x)) / 2 for x in product((Q(-1), Q(0), Q(1)), repeat=4))
             assert grid_min == Q(1, 2)
 
+        # One-tick slew-limited reachable optimum on [-1/2, 1/2]^m from x = 0: x = +-b/2
+        half_opt = _mul(Q(1, 2), b)
+        assert _cost(G, half_opt) == Q(5, 16) and _cost(R, _mul(-1, half_opt)) == Q(5, 16)
+        assert _cost(G, _mul(-1, half_opt)) == Q(13, 16) and _cost(R, half_opt) == Q(13, 16)
+
         results[m] = {
             "blind_rank": m - 1,
             "smallest_primary_margin": float(R[0][0] - max(R[0][1:])),
@@ -624,6 +629,8 @@ def verify_mimo_subspace_bounds(dims: Sequence[int] = (4, 8, 12, 16, 20)) -> dic
             "J_blind": 0.5,
             "J_known": 0.25,
             "J_wrong": 1.25,
+            "J_one_tick_slew05_known": float(Q(5, 16)),
+            "J_one_tick_slew05_wrong": float(Q(13, 16)),
             "probe_price": float(probe_price),
             "J_paid": float(Q(117, 320)),
             "paid_margin": float(Q(1, 2) - Q(117, 320)),
@@ -1079,6 +1086,8 @@ def run_mimo_subspace_falsification(
     analyzer_period: int = 0,
     device: torch.device | str = "cpu",
     swap_scope: str = "belief",
+    action_mode: str = "one_tick_slew",
+    mv_slew_limit: float = 0.5,
 ) -> dict[str, Any]:
     """Evaluate one controller (same weights) across all #333 MIMO subspace-identifiability modes:
       - `info_real`: informative rank-`(m-1)` history `z`, true responses, target `b`
@@ -1090,8 +1099,22 @@ def run_mimo_subspace_falsification(
       - `rand_budget`: matched-stroke random-direction history, target `b`
       - `irrelevant_target_info` & `irrelevant_target_blind`: target `c` in `b^perp` (zero value of `b`-info)
 
-    Reports signed action projections along `b` & `c`, full-order cost `J_mean`, `J_worst10`,
-    actual history+order stroke, and explicitly decomposed value metrics:
+    Action-to-position billing (#335):
+      - `action_mode='one_tick_slew'` (default, `mv_slew_limit=0.5` matching `build_mimo_subspace_pair`):
+        interprets `ctl.act(obs)` as H-Flash's normalized single-step slew proposal `a in [-1, 1]^m`
+        and bills realized next-tick position `x_exec = clamp(mv_pos + a * mv_slew, mv_lo, mv_hi)`.
+        Reports raw normalized proposals separately (`raw_proposal_*`). Reachable-set reference bounds
+        for `r = min(1.0, mv_slew_limit)` from `x=0` are `J_blind_opt = 0.5`,
+        `J_known_opt = 0.5 * (1 - r + 0.5 * r^2)` (`0.3125` at `r=0.5`), and
+        `J_wrong_sign = 0.5 * (1 + r + 0.5 * r^2)` (`0.8125` at `r=0.5`).
+      - `action_mode='full_box_endpoint'`: declares full-box single-step slew `mv_slew = 1.0` across
+        the episode (replaying the exact same history positions) so `x_exec = clamp(0 + a * 1.0, -1, 1)`
+        spans the entire analytical static box `[-1, 1]^m` (`J_known_opt = 0.25`, `J_wrong_sign = 1.25`).
+      Analytical unrestricted full-box bounds (`0.5 / 0.25 / 1.25 / 117/320`) are always reported
+      separately under `analytical_full_box_bounds`.
+
+    Reports signed realized-position projections along `b` & `c`, full-order cost `J_mean`, `J_worst10`,
+    actual history+order stroke, raw proposal summaries, and explicitly decomposed value metrics:
       - `net_info_gain = J_blind - J_info_real`
       - `net_clear_gain = J_info_cleared - J_info_real`
       - `wrong_history_loss = J_info_swapped - J_info_real`
@@ -1100,6 +1123,11 @@ def run_mimo_subspace_falsification(
     """
     if swap_scope not in ("belief", "full"):
         raise ValueError(f"Unsupported swap_scope={swap_scope!r}; expected 'belief' or 'full'")
+    if action_mode not in ("one_tick_slew", "full_box_endpoint"):
+        raise ValueError(f"Unsupported action_mode={action_mode!r}; expected 'one_tick_slew' or 'full_box_endpoint'")
+    eff_slew = 1.0 if action_mode == "full_box_endpoint" else float(mv_slew_limit)
+    if not (0.0 < eff_slew <= 2.0):
+        raise ValueError(f"mv_slew_limit must lie in (0, 2], got {eff_slew}")
     dev = torch.device(device)
     spec = sample_subspace_mode_pair(
         m,
@@ -1187,8 +1215,8 @@ def run_mimo_subspace_falsification(
                     "mv_prev_pos": u_f[:, p],
                     "mv_lo": -one,
                     "mv_hi": one,
-                    "mv_slew": 0.5 * one,
-                    "mv_slew_nom": 0.5 * one,
+                    "mv_slew": eff_slew * one,
+                    "mv_slew_nom": eff_slew * one,
                     "mv_achieved": u_f[:, k] if readback_known else zero,
                     "mv_prev_achieved": u_f[:, p] if readback_known else zero,
                     "mv_ach_known": rb_known,
@@ -1230,13 +1258,21 @@ def run_mimo_subspace_falsification(
                     ctl.set_belief(("chunks", [bc.index_select(idx_swap) if bc is not None else None for bc in data]))
             elif b_state is not None and hasattr(b_state, "index_select"):
                 ctl.set_belief(b_state.index_select(idx_swap))
-        act_raw = ctl.act(obs_seq[-1])
-        act = _normalize_action(act_raw, 2, m, dev, torch.float32).clamp(-1.0, 1.0)
-        costs = _mimo_subspace_static_cost(H_pair.to(dev), act, target_vec)
+        obs_last = obs_seq[-1]
+        act_raw = ctl.act(obs_last)
+        raw_act = _normalize_action(act_raw, 2, m, dev, torch.float32).clamp(-1.0, 1.0)
+        # Convert normalized slew proposal into realized next-tick physical position matching hflash.step (#335)
+        x_prev = obs_last["mv_pos"]
+        x_exec = torch.minimum(
+            torch.maximum(x_prev + raw_act * obs_last["mv_slew"], obs_last["mv_lo"]),
+            obs_last["mv_hi"],
+        )
+        costs = _mimo_subspace_static_cost(H_pair.to(dev), x_exec, target_vec)
         hist_stroke = float((u_traj[1:] - u_traj[:-1]).abs().sum().item()) / float(m)
-        order_stroke = float(act.abs().mean().item())
-        proj_b = ((act @ b_vec) / float(m)).cpu().tolist()
-        proj_c = ((act @ c_vec) / float(m)).cpu().tolist()
+        order_stroke = float((x_exec - x_prev).abs().mean().item())
+        proj_b = ((x_exec @ b_vec) / float(m)).cpu().tolist()
+        proj_c = ((x_exec @ c_vec) / float(m)).cpu().tolist()
+        raw_proj_b = ((raw_act @ b_vec) / float(m)).cpu().tolist()
         return {
             "J_mean": float(costs.mean().item()),
             "J_pos": float(costs[0].item()),
@@ -1246,7 +1282,11 @@ def run_mimo_subspace_falsification(
             "proj_b_neg": float(proj_b[1]),
             "proj_c_pos": float(proj_c[0]),
             "proj_c_neg": float(proj_c[1]),
-            "action_pos_neg_diff": float((act[0] - act[1]).abs().max().item()),
+            "action_pos_neg_diff": float((x_exec[0] - x_exec[1]).abs().max().item()),
+            "raw_proposal_proj_b_pos": float(raw_proj_b[0]),
+            "raw_proposal_proj_b_neg": float(raw_proj_b[1]),
+            "raw_proposal_abs_mean": float(raw_act.abs().mean().item()),
+            "raw_proposal_pos_neg_diff": float((raw_act[0] - raw_act[1]).abs().max().item()),
             "history_stroke_per_mv": hist_stroke,
             "order_stroke_per_mv": order_stroke,
             "total_stroke_per_mv": hist_stroke + order_stroke,
@@ -1269,9 +1309,14 @@ def run_mimo_subspace_falsification(
     j_clear = modes["info_cleared"]["J_mean"]
     j_blind = modes["blind"]["J_mean"]
     sep_scale = float(spec["separation_scale"])
+    reach_r = min(1.0, eff_slew)
+    j_reach_known = 0.5 * (1.0 - reach_r + 0.5 * reach_r * reach_r)
+    j_reach_wrong = 0.5 * (1.0 + reach_r + 0.5 * reach_r * reach_r)
     return {
         "m": m,
         "split": split,
+        "action_mode": action_mode,
+        "mv_slew_limit": eff_slew,
         "same_default_rga": bool(spec["same_default_rga"]),
         "separation_scale": sep_scale,
         "sensor_noise_std": float(sensor_noise_std),
@@ -1290,6 +1335,13 @@ def run_mimo_subspace_falsification(
             "irrelevant_target_delta": modes["irrelevant_target_info"]["J_mean"] - modes["irrelevant_target_blind"]["J_mean"],
         },
         "reference_bounds": {
+            "reachable_radius": reach_r,
+            "J_blind_opt": 0.5,
+            "J_known_opt": j_reach_known,
+            "J_wrong_sign": j_reach_wrong,
+        },
+        "analytical_full_box_bounds": {
+            "reachable_radius": 1.0,
             "J_blind_opt": 0.5,
             "J_known_opt": 0.25,
             "J_wrong_sign": 1.25,
