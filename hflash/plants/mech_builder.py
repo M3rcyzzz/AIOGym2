@@ -525,13 +525,27 @@ class MechGroup:
             dtype=torch.bool,
             device=rho.device,
         )
+        # For open-loop unstable equilibria (rho > 1 + 1e-5), the equilibrium sensitivity D - C A^{-1} B
+        # can have the OPPOSITE sign to the actual causal finite-horizon step response (#295).
+        # Compute finite-horizon operational response `K_op` (16-step linear step response) for pairing
+        # and controller action-direction labels `psign` while preserving exact `K` for steady-state balance.
+        K_op = K
+        is_unstab = fin & (rho > (1.0 + 1e-5)) & allow_u
+        if bool(is_unstab.any()):
+            S_lin = self.M.responses(x, w, mp, 16)[:, 16]  # (k, ny, nw)
+            G_op = S_lin * t["wscale"][:, None, :] / t["rspan"][:, :, None]
+            K_op_full = torch.zeros(k, NCV + 1, NU + 1, dtype=F)
+            K_op_full[torch.arange(k)[:, None, None], t["orow"][:, :, None], t["chan"][:, None, :]] = G_op
+            K_op = torch.where(is_unstab[:, None, None], K_op_full[:, :NCV, :NU], K)
+        q2["K_op"] = K_op
         rho_cap = torch.where(allow_u, torch.full_like(rho, 1.15), torch.full_like(rho, 1.0 + 1e-6))
         return q2, v, rho <= rho_cap
 
     @staticmethod
     def signs(q: Mapping[str, torch.Tensor]) -> torch.Tensor:
         NMV = q["link"].shape[2]
-        s = torch.sign((q["K"][:, :, :NMV] * q["link"]).sum(1))
+        K_dir = q.get("K_op", q["K"])
+        s = torch.sign((K_dir[:, :, :NMV] * q["link"]).sum(1))
         return ((s == q["psign"]) | (q["mvm"] == 0) | (q["psign"] == 0)).all(-1)
 
     def margin(self, q, x, w, mp, v, ok):
@@ -892,12 +906,14 @@ class MechGroup:
                 q["uhi"] = torch.ones_like(q["uhi"])
                 q["u_margin"] = torch.full_like(q["u_margin"], 0.005)
             q, info, x, w, ok = g.settle(q, tg, mp, None)
-            order, lam = _mech_pairing(torch.where(torch.isfinite(info["G"]), info["G"], torch.zeros_like(info["G"])), q["integ"], mvm_c, tc["rby"])
+            K_dir = q.get("K_op", q["K"])
+            G_pair = K_dir[:, :NMV, :NMV]
+            order, lam = _mech_pairing(torch.where(torch.isfinite(G_pair), G_pair, torch.zeros_like(G_pair)), q["integ"], mvm_c, tc["rby"])
             link = zc(NCV, NMV)
             for j in range(NMV):
                 link[arc, order[:, j], j] = mvm_c[:, j]
             q["link"] = link
-            q["psign"] = torch.sign((q["K"][:, :, :NMV] * link).sum(1)) * mvm_c
+            q["psign"] = torch.sign((K_dir[:, :, :NMV] * link).sum(1)) * mvm_c
             both = (trk_c[:, :NMV, None] > 0) & (mvm_c > 0)[:, None, :]
             q["fcap"] = 0.5 * PR.STICK_MAX / (info["G"].abs() * both).amax(1).clamp_min(1e-9)
             _st_sc = float(vc_cfg.get("stick_scale", 1.0))

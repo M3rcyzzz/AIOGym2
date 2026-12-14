@@ -113,10 +113,10 @@ def test_286_three_visibility_contracts_and_oracle_still_beats_hold() -> None:
     # Unit 1 (readback): unobservable at t, observable at t+1
     assert bool(ep["cap_unobs"][1, t, 0].item())
     assert not bool(ep["cap_unobs"][1, t + 1, 0].item())
-    # Unit 2 (blind): unobservable at t and t+1, active again at t+2
+    # Unit 2 (blind: narrow_lim=False, expose_obs=False): zero direct readback at t, t+1, t+2 (#292)
     assert bool(ep["cap_unobs"][2, t, 0].item())
     assert bool(ep["cap_unobs"][2, t + 1, 0].item())
-    assert not bool(ep["cap_unobs"][2, t + 2, 0].item())
+    assert bool(ep["cap_unobs"][2, t + 2, 0].item())
 
     # Causal Oracle still vastly beats Hold on constraint_conflict_cascade
     b16 = hflash.build(16, family="constraint_conflict_cascade", seed=2026)
