@@ -679,11 +679,11 @@ class ExactLinearNow:
 
         c = fz.c
         t_task = fz.task(torch.zeros(fz.n, dtype=torch.long, device=fz.device))
-        scale = t_task["scale"].clamp_min(1e-12)
+        scale_ref = sr.scale0.to(device=fz.device, dtype=y_free_raw.dtype).clamp_min(1e-12)
         tgt = torch.where(c["rst"] > 0, t_task["rtgt"], state.target)
-        y_free_rel = (y_free_raw - tgt[:, None, :]) / scale[:, None, :]
-        z_lo_rel = (t_task["lo"] - tgt) / scale
-        z_hi_rel = (t_task["hi"] - tgt) / scale
+        y_free_rel = (y_free_raw - tgt[:, None, :]) / scale_ref[:, None, :]
+        z_lo_rel = (t_task["lo"] - tgt) / scale_ref
+        z_hi_rel = (t_task["hi"] - tgt) / scale_ref
         slew = c["slew"].clamp_min(1e-12)
         u_lo_rel = (t_task["ulo"] - state.u) / slew
         u_hi_rel = (t_task["uhi"] - state.u) / slew
