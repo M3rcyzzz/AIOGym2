@@ -429,6 +429,7 @@ def apply_permutation(
             "mv_confirmed",
             "mv_ach_known",
             "mv_prev_ach_known",
+            "mv_lim_conflict",
         ):
             if opt_k in out and out[opt_k] is not None:
                 out[opt_k] = _gather_last(out[opt_k], mv_perm)
@@ -485,6 +486,7 @@ def build_obs(
     mv_confirmed: Optional[ArrayLike] = None,
     mv_ach_known: Optional[ArrayLike] = None,
     mv_prev_ach_known: Optional[ArrayLike] = None,
+    mv_lim_conflict: Optional[ArrayLike] = None,
 ) -> Obs:
     """Build a semantic `Obs` dict in either dimensionless ('normalized') or engineering ('physical') units.
 
@@ -532,6 +534,8 @@ def build_obs(
             mv_ach_known = np.asarray(mv_ach_known, dtype=f)
         if mv_prev_ach_known is not None:
             mv_prev_ach_known = np.asarray(mv_prev_ach_known, dtype=f)
+        if mv_lim_conflict is not None:
+            mv_lim_conflict = np.asarray(mv_lim_conflict, dtype=f)
 
     zero_cv = _zeros_like(y)
     one_cv = _ones_like(y)
@@ -628,6 +632,8 @@ def build_obs(
         obs["mv_ach_known"] = _where(mv_ach_known > 0.5, one_mv, zero_mv) * mv_mask
     if mv_prev_ach_known is not None:
         obs["mv_prev_ach_known"] = _where(mv_prev_ach_known > 0.5, one_mv, zero_mv) * mv_mask
+    if mv_lim_conflict is not None:
+        obs["mv_lim_conflict"] = _where(mv_lim_conflict > 0.5, one_mv, zero_mv) * mv_mask
 
     if unpaired:
         obs = apply_unpaired(obs)

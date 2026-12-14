@@ -51,6 +51,7 @@ from hflash.core.linear_kernel import (
     valve_flow,
     valve_flow_deriv,
 )
+from hflash.core.limits import command_bounds
 from hflash.core.types import (
     FAULT_BAD,
     FAULT_DROPOUT,
@@ -1411,9 +1412,9 @@ class AdaptiveCausalOracleM2:
             uhi_eff = t_task["uhi"]
             if batch.cap is not None and cap_vis_lo is not None and cap_vis_hi is not None:
                 if bool(cap_vis_lo.any().item()) or bool(cap_vis_hi.any().item()):
-                    ulo_eff = torch.where(cap_vis_lo, torch.maximum(ulo_eff, batch.cap.cap_lo.to(ulo_eff.dtype)), ulo_eff)
-                    uhi_eff = torch.where(cap_vis_hi, torch.minimum(uhi_eff, batch.cap.cap_hi.to(uhi_eff.dtype)), uhi_eff)
-                    ulo_eff = torch.minimum(ulo_eff, uhi_eff)
+                    ulo_eff, uhi_eff, _conflict = command_bounds(
+                        ulo_eff, uhi_eff, batch.cap, cap_vis_lo, cap_vis_hi
+                    )
             u_lo_rel = (ulo_eff - state.u) / slew
             u_hi_rel = (uhi_eff - state.u) / slew
             mvm_eff = c["mvm"] * (~stick_mv).to(fz.dtype)

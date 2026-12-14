@@ -20,6 +20,7 @@ from typing import Literal, Optional
 
 import torch
 
+from hflash.core.limits import command_bounds
 from hflash.core.types import (
     BIG,
     FAULT_BAD,
@@ -560,9 +561,7 @@ def step_linear(
             cap_on = cap.active_at(k)
             nar = cap_on & cap.narrow_lim[:, None]
             if bool(nar.any()):
-                ulo_eff = torch.where(nar, torch.maximum(ulo_eff, cap.cap_lo.to(phys_dtype)), ulo_eff)
-                uhi_eff = torch.where(nar, torch.minimum(uhi_eff, cap.cap_hi.to(phys_dtype)), uhi_eff)
-                ulo_eff = torch.minimum(ulo_eff, uhi_eff)
+                ulo_eff, uhi_eff, _conflict = command_bounds(ulo_eff, uhi_eff, cap, nar, nar)
         uc = u0 + a_safe * sl_eff * mvm
         ut = torch.minimum(torch.maximum(uc, ulo_eff), uhi_eff)
         u = u0 + torch.minimum(torch.maximum(ut - u0, -sl_eff), sl_eff) * mvm

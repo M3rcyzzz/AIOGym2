@@ -5,6 +5,7 @@ from typing import Literal
 
 import torch
 
+from hflash.core.limits import command_bounds
 from hflash.core.linear_kernel import compute_phi, compute_y_true, step_linear
 from hflash.core.rng import _SALT_UNI, rand_stateless, step_noise_stateless
 from hflash.core.types import ProcessBatch, SimState, StepOut
@@ -196,14 +197,15 @@ def observe(
     mv_sat_pub: Optional[torch.Tensor] = None
     mv_ach_known_pub: Optional[torch.Tensor] = None
     mv_prev_ach_known_pub: Optional[torch.Tensor] = None
+    mv_lim_conflict_pub: Optional[torch.Tensor] = None
     cap = batch.cap
     if cap is not None:
         cap_on = cap.active_at(k)
         nar = cap_on & cap.narrow_lim[:, None]
         if bool(nar.any()):
-            u_lo_pub = torch.where(nar, torch.maximum(u_lo_pub, cap.cap_lo.to(u_lo_pub.dtype)), u_lo_pub)
-            u_hi_pub = torch.where(nar, torch.minimum(u_hi_pub, cap.cap_hi.to(u_hi_pub.dtype)), u_hi_pub)
-            u_lo_pub = torch.minimum(u_lo_pub, u_hi_pub)
+            u_lo_pub, u_hi_pub, lim_conflict = command_bounds(u_lo_pub, u_hi_pub, cap, nar, nar)
+            if bool(lim_conflict.any()):
+                mv_lim_conflict_pub = (lim_conflict & nar).to(state.u.dtype) * c["mvm"]
         if bool(cap.expose_obs.any()):
             exp_m = cap.expose_obs[:, None]
             mv_ach_pub = torch.where(exp_m, state.xv, state.u)
@@ -247,6 +249,7 @@ def observe(
         mv_sat=mv_sat_pub,
         mv_ach_known=mv_ach_known_pub,
         mv_prev_ach_known=mv_prev_ach_known_pub,
+        mv_lim_conflict=mv_lim_conflict_pub,
     )
     if units == "physical" and apply_phys_map:
         return _apply_phys_map_to_obs(obs, batch)
