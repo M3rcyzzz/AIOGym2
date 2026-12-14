@@ -58,7 +58,12 @@ from aio.m2_net import (
     NeuralPipelineMemoryM2,
     PipeRingCache,
     _clean_state_dict_m2,
+    _expand_gapless_pair_to_dual,
+    _expand_layer_cache_to_dual,
+    collapse_dual_mv_tensor,
     encode_public_obs_m2,
+    encode_public_obs_m2_dual,
+    expand_dual_mv_inputs,
     resolve_lag_bins,
 )
 from hflash.protocol.obs import Obs, PublicSpec
@@ -122,17 +127,20 @@ class CausalSurpriseModuleM3(nn.Module):
         cm: torch.Tensor,
         mm: torch.Tensor,
         has_prev_mask: torch.Tensor,
+        *,
+        mv_weight: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        # Shapes: (B, T, ncv, d), (B, T, ncv, nmv, d_pair), (B, T, nmv, d_pipe), ...
+        # Shapes: (B, T, ncv, d), (B, T, ncv, M_slots, d_pair), (B, T, M_slots, d_pipe), ...
         dt = h_cv_prev.dtype
+        w_m = mm if mv_weight is None else mv_weight
         pm = (cm[..., :, None] * mm[..., None, :]).float()
         drift = self.drift_mlp(self.h_norm(h_cv_prev))[..., 0].float()
         zn = self.z_norm(z_pair_prev)
         ew = self.edge_mlp(zn)[..., 0].float() * pm
         pw = self.pipe_w(zn).float() * pm[..., None]
 
-        act_eff = torch.einsum("btij,btj->bti", ew, (du_slew_can * mm).float())
-        pipe_eff = torch.einsum("btijd,btjd->bti", pw, m_bins_flat.float())
+        act_eff = torch.einsum("btij,btj->bti", ew, (du_slew_can * w_m).float())
+        pipe_eff = torch.einsum("btijd,btjd->bti", pw, (m_bins_flat * w_m[..., None]).float())
         raw = drift + act_eff + pipe_eff
         valid = cm.float() * has_prev_mask.float()
         dy_hat = self.max_dy * torch.tanh(raw / self.max_dy) * valid
@@ -152,6 +160,7 @@ class CausalSurpriseModuleM3(nn.Module):
         mm: torch.Tensor,
         *,
         state0: Optional[SurpriseCacheM3] = None,
+        mv_weight: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, SurpriseCacheM3]:
         B, T, ncv, _ = h_cv0.shape
         dev, dt = h_cv0.device, h_cv0.dtype
@@ -166,7 +175,7 @@ class CausalSurpriseModuleM3(nn.Module):
             has_prev[:, 0] = 0.0
 
         delta_h, dy_hat, e_surp = self._predict_and_encode(
-            h_prev, z_prev, m_bins_flat, du_slew_can, dy_obs_pub, cm, mm, has_prev
+            h_prev, z_prev, m_bins_flat, du_slew_can, dy_obs_pub, cm, mm, has_prev, mv_weight=mv_weight
         )
         end_cache = SurpriseCacheM3(
             prev_hcv=h_cv0[:, -1].detach(),
@@ -185,6 +194,8 @@ class CausalSurpriseModuleM3(nn.Module):
         cm: torch.Tensor,
         mm: torch.Tensor,
         state0: Optional[SurpriseCacheM3],
+        *,
+        mv_weight: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, SurpriseCacheM3]:
         B, _, ncv, _ = h_cv0.shape
         dev, dt = h_cv0.device, h_cv0.dtype
@@ -198,7 +209,7 @@ class CausalSurpriseModuleM3(nn.Module):
             has_prev = torch.zeros(B, 1, ncv, device=dev, dtype=torch.float32)
 
         delta_h, dy_hat, e_surp = self._predict_and_encode(
-            h_prev, z_prev, m_bins_flat, du_slew_can, dy_obs_pub, cm, mm, has_prev
+            h_prev, z_prev, m_bins_flat, du_slew_can, dy_obs_pub, cm, mm, has_prev, mv_weight=mv_weight
         )
         next_cache = SurpriseCacheM3(
             prev_hcv=h_cv0[:, 0].detach(),
@@ -428,9 +439,13 @@ class ScaleAwareLatentMPCPlannerM3(LatentMPCPlannerM2):
         z_pair: torch.Tensor,
         cv_mask: torch.Tensor,
         mv_mask: torch.Tensor,
+        *,
+        mv_weight: Optional[torch.Tensor] = None,
+        dual_mv: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, list[torch.Tensor]]:
         H = self.att_heads
         dh_p = self.d_pair // H
+        w_m = mv_mask if mv_weight is None else mv_weight
         pm = (cv_mask[..., :, None] * mv_mask[..., None, :])[..., None].to(z_pair.dtype)
         cm_ok = (cv_mask > 0.5)[..., :, None, None]
 
@@ -438,11 +453,13 @@ class ScaleAwareLatentMPCPlannerM3(LatentMPCPlannerM2):
         mus: list[torch.Tensor] = [mu]
 
         for r in range(self.n_iters):
-            a_r = torch.tanh(mu) * mv_mask
+            mu_eff = self._reconcile_dual_mu(mu, dual_mv, mv_mask)
+            a_r = torch.tanh(mu_eff) * mv_mask
             mv_n1 = self.mv_norm1[r](h_mv)
             mv_act = self.act_enc[r](torch.cat((mv_n1, a_r[..., None]), dim=-1)) * mv_mask[..., None]
             ew = torch.tanh(self.edge_fwd[r](z_pair)) * pm
-            imp_cv = symlog(torch.einsum("...ijd,...jd->...id", ew.float(), mv_act.float())).to(h_cv.dtype)
+            mv_act_w = mv_act.float() if mv_weight is None else (mv_act.float() * w_m.float()[..., None])
+            imp_cv = symlog(torch.einsum("...ijd,...jd->...id", ew.float(), mv_act_w)).to(h_cv.dtype)
             h_cv = h_cv + self.cv_fwd[r](torch.cat((self.cv_norm1[r](h_cv), imp_cv), dim=-1)) * cv_mask[..., None]
 
             cv_n2 = self.cv_norm2[r](h_cv)
@@ -459,7 +476,7 @@ class ScaleAwareLatentMPCPlannerM3(LatentMPCPlannerM2):
             mus.append(mu)
 
         n_cv_act = cv_mask.sum(dim=-1, keepdim=True).clamp_min(1.0)
-        n_mv_act = mv_mask.sum(dim=-1, keepdim=True).clamp_min(1.0)
+        n_mv_act = w_m.sum(dim=-1, keepdim=True).clamp_min(1.0)
         scale_feat = torch.cat(
             (
                 torch.log1p(n_cv_act) / 4.0,
@@ -472,6 +489,10 @@ class ScaleAwareLatentMPCPlannerM3(LatentMPCPlannerM2):
         damp = 0.25 + 1.75 * torch.sigmoid(self.mu_gate(h_mv)[..., 0] + p_logit)
         mu_final = damp * (mu + 0.15 * torch.tanh(self.mu_fine(h_mv)[..., 0])) * mv_mask
         log_std = self.log_std_head(h_mv)[..., 0].clamp(LOG_STD_MIN, LOG_STD_MAX) * mv_mask + (-2.1) * (1.0 - mv_mask)
+        if dual_mv is not None:
+            mu_final, log_std, h_mv, mus = self._collapse_dual_outputs(
+                mu_final, log_std, h_mv, mus, dual_mv, mv_mask
+            )
         return mu_final, log_std, h_cv, h_mv, mus
 
 
@@ -527,6 +548,7 @@ def snapshot_policy_state_m3(
                 ptr=lc.ptr,
                 filled=lc.filled,
                 lag_ptr=lc.lag_ptr,
+                w_lag_ring=_cp(lc.w_lag_ring) if lc.w_lag_ring is not None else None,
             )
         )
         if cross_dev and state.gru_h.device.type == "cuda":
@@ -588,8 +610,9 @@ def clone_expand_policy_state_m3(
             filled=gp.filled,
         )
 
+    N_st = int(state.ms_ema.e1.shape[1])
     nl, _, d = state.gru_h.shape
-    gh = _mv(state.gru_h.reshape(nl, B_orig, N, d)[:, idx], batch_dim=1).reshape(nl, B_new * N, d).contiguous()
+    gh = _mv(state.gru_h.reshape(nl, B_orig, N_st, d)[:, idx], batch_dim=1).reshape(nl, B_new * N_st, d).contiguous()
     ms = CascadedEMACache(e1=_mv(state.ms_ema.e1[idx]), e2=_mv(state.ms_ema.e2[idx]))
     p0 = _clone_gp(state.pair0)
     pmid = _clone_gp(state.pair_mid)
@@ -608,17 +631,27 @@ def clone_expand_policy_state_m3(
     layers_new: list[LayerCacheV3] = []
     for lc in state.layers:
         _, H, W, dh = lc.k_ring.shape
-        kr = _mv(lc.k_ring.reshape(B_orig, N, H, W, dh)[idx]).reshape(B_new * N, H, W, dh).contiguous()
-        vr = _mv(lc.v_ring.reshape(B_orig, N, H, W, dh)[idx]).reshape(B_new * N, H, W, dh).contiguous()
+        kr = _mv(lc.k_ring.reshape(B_orig, N_st, H, W, dh)[idx]).reshape(B_new * N_st, H, W, dh).contiguous()
+        vr = _mv(lc.v_ring.reshape(B_orig, N_st, H, W, dh)[idx]).reshape(B_new * N_st, H, W, dh).contiguous()
         klr = _mv(lc.k_lag_ring[idx])
         vlr = _mv(lc.v_lag_ring[idx])
+        wlr = _mv(lc.w_lag_ring[idx]) if lc.w_lag_ring is not None else None
         if cross_dev:
             if tgt_dev.type == "cuda":
                 torch.cuda.synchronize(tgt_dev)
             elif src_dev.type == "cuda":
                 torch.cuda.synchronize(src_dev)
         layers_new.append(
-            LayerCacheV3(k_ring=kr, v_ring=vr, k_lag_ring=klr, v_lag_ring=vlr, ptr=lc.ptr, filled=lc.filled, lag_ptr=lc.lag_ptr)
+            LayerCacheV3(
+                k_ring=kr,
+                v_ring=vr,
+                k_lag_ring=klr,
+                v_lag_ring=vlr,
+                ptr=lc.ptr,
+                filled=lc.filled,
+                lag_ptr=lc.lag_ptr,
+                w_lag_ring=wlr,
+            )
         )
 
     return PolicyStateM3(
@@ -630,6 +663,43 @@ def clone_expand_policy_state_m3(
         gram_ema=gram,
         surprise=surp,
         layers=layers_new,
+        step=state.step,
+    )
+
+
+def _expand_policy_state_m3_to_dual(state: PolicyStateM3, B: int, ncv: int, nmv: int) -> PolicyStateM3:
+    N_old = ncv + nmv
+    N_new = ncv + 2 * nmv
+    if state.ms_ema.e1.shape[1] == N_new:
+        return state
+    nl, _, d = state.gru_h.shape
+    gh = F.pad(state.gru_h.reshape(nl, B, N_old, d), (0, 0, 0, nmv)).reshape(nl, B * N_new, d).contiguous()
+    ms = CascadedEMACache(e1=F.pad(state.ms_ema.e1, (0, 0, 0, nmv)), e2=F.pad(state.ms_ema.e2, (0, 0, 0, nmv)))
+    pipe = (
+        PipeRingCache(mv_ring=F.pad(state.pipe.mv_ring, (0, 0, 0, 0, 0, nmv)), ptr=state.pipe.ptr, filled=state.pipe.filled)
+        if state.pipe is not None
+        else None
+    )
+    gram = F.pad(state.gram_ema, (0, 0, 0, nmv, 0, nmv)) if state.gram_ema is not None else None
+    surp = (
+        SurpriseCacheM3(
+            prev_hcv=state.surprise.prev_hcv,
+            prev_zp=F.pad(state.surprise.prev_zp, (0, 0, 0, nmv)),
+            has_prev=state.surprise.has_prev,
+        )
+        if state.surprise is not None
+        else None
+    )
+    layers_new = [_expand_layer_cache_to_dual(lc, B, ncv, nmv) for lc in state.layers]
+    return PolicyStateM3(
+        gru_h=gh,
+        ms_ema=ms,
+        pair0=_expand_gapless_pair_to_dual(state.pair0, nmv),
+        pair_mid=_expand_gapless_pair_to_dual(state.pair_mid, nmv),
+        pipe=pipe,
+        gram_ema=gram,
+        surprise=surp,
+        layers=[lc for lc in layers_new if lc is not None],
         step=state.step,
     )
 
@@ -769,9 +839,20 @@ class AIOM3Net(nn.Module):
         pipe_state0: Optional[PipeRingCache] = None,
         gram_ema0: Optional[torch.Tensor] = None,
         chunk_len: int = 128,
+        dual_mv: Optional[torch.Tensor] = None,
+        pair_is_signed: bool = True,
+        force_dual: bool = False,
     ) -> tuple[torch.Tensor, CascadedEMACache, GaplessPairCache, PipeRingCache, torch.Tensor, SurpriseCacheM3]:
         """Exact O(T) Layer-0 prefix state warmup including bit-exact `SurpriseCacheM3` (zero Transformer FLOPs)."""
         B, T, ncv, _ = cv_feat.shape
+        use_dual = (dual_mv is not None) and (bool(force_dual) or bool(dual_mv.any().item()))
+        if use_dual:
+            assert dual_mv is not None
+            mv_feat, pairing, mv_mask, mv_weight = expand_dual_mv_inputs(
+                mv_feat, pairing, mv_mask, dual_mv, pair_is_signed=pair_is_signed
+            )
+        else:
+            mv_weight = None
         nmv = mv_feat.shape[2]
         N = ncv + nmv
         assert T > 0
@@ -800,15 +881,19 @@ class AIOM3Net(nn.Module):
             assert ms_delta is not None
             x = x + (self.gru_out(g_out) + ms_delta) * on[..., None]
 
+            mw_c = mv_weight[:, s0:s1] if mv_weight is not None else None
             z_p, d_cv, d_mv, p0 = self.pair_mem0.forward_seq(
                 x[:, :, :ncv], x[:, :, ncv:], pairing[:, s0:s1], cv_mask[:, s0:s1], mv_mask[:, s0:s1],
-                pair_state0=p0, need_output=is_last,
+                pair_state0=p0, need_output=is_last, mv_weight=mw_c,
             )
             z_g, gr = self.mv_gram.forward_seq(x[:, :, ncv:], mv_mask[:, s0:s1], state0=gr, need_output=is_last)
             if is_last:
                 assert z_p is not None and d_cv is not None and d_mv is not None and z_g is not None
                 # Exact last-step Layer-0 post-axial representation for SurpriseCacheM3!
-                zp_last = self.pair_axial0(z_p[:, -1:], cv_mask[:, -1:], mv_mask[:, -1:], z_gram=z_g[:, -1:])
+                zp_last = self.pair_axial0(
+                    z_p[:, -1:], cv_mask[:, -1:], mv_mask[:, -1:], z_gram=z_g[:, -1:],
+                    mv_weight=(mv_weight[:, -1:] if mv_weight is not None else None),
+                )
                 x_last = x[:, -1:] + torch.cat((d_cv[:, -1:], d_mv[:, -1:]), dim=2)
                 last_x = x_last[:, 0, :ncv].detach()
                 last_zp = zp_last[:, 0].detach()
@@ -838,9 +923,28 @@ class AIOM3Net(nn.Module):
         t_offset: int = 0,
         grad_ckpt: bool = False,
         sync_layers: bool = False,
+        dual_mv: Optional[torch.Tensor] = None,
+        pair_is_signed: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, list[torch.Tensor], torch.Tensor]:
         """Full parallel sequence forward -> `(mu, log_std, h_cv, h_mv, z_pair, mus_iter, dy_hat_0)`."""
         B, T, ncv, _ = cv_feat.shape
+        nmv_phys = mv_feat.shape[2]
+        mm_phys = mv_mask
+        use_dual = (dual_mv is not None) and (
+            bool(dual_mv.any().item())
+            or (pipe_state0 is not None and pipe_state0.mv_ring.shape[1] == 2 * nmv_phys)
+        )
+        if use_dual:
+            assert dual_mv is not None
+            dual_b = dual_mv.to(device=mv_mask.device, dtype=torch.bool) & (mv_mask > 0.5)
+            mv_feat, pairing, mv_mask, mv_weight = expand_dual_mv_inputs(
+                mv_feat, pairing, mv_mask, dual_b, pair_is_signed=pair_is_signed
+            )
+            on_weight: Optional[torch.Tensor] = torch.cat((cv_mask, mv_weight), dim=-1)
+        else:
+            dual_b = None
+            mv_weight = None
+            on_weight = None
         nmv = mv_feat.shape[2]
         N = ncv + nmv
         x, on, hm_raw = self._embed(cv_feat, mv_feat, cv_mask, mv_mask)
@@ -857,18 +961,20 @@ class AIOM3Net(nn.Module):
         x = x + (self.gru_out(g_out) + ms_delta) * on[..., None]
 
         z_pair, d_cv, d_mv, _ = self.pair_mem0.forward_seq(
-            x[:, :, :ncv], x[:, :, ncv:], pairing, cv_mask, mv_mask, pair_state0=pair0_state0
+            x[:, :, :ncv], x[:, :, ncv:], pairing, cv_mask, mv_mask,
+            pair_state0=pair0_state0, mv_weight=mv_weight,
         )
         assert z_pair is not None and d_cv is not None and d_mv is not None
         z_gram, _ = self.mv_gram.forward_seq(x[:, :, ncv:], mv_mask, state0=gram_ema0)
-        z_pair = self.pair_axial0(z_pair, cv_mask, mv_mask, z_gram=z_gram)
+        z_pair = self.pair_axial0(z_pair, cv_mask, mv_mask, z_gram=z_gram, mv_weight=mv_weight)
         x = x + torch.cat((d_cv, d_mv), dim=2)
 
         # Breakthrough #1: Causal Layer-0 Predictive-Surprise injection (100% parallel over T!)
         du_slew_can = mv_feat[..., 8]
         dy_obs_pub = cv_feat[..., 1]
         d_surp, dy_hat_0, _, _ = self.surprise_mod.forward_seq(
-            x[:, :, :ncv], z_pair, m_bins_flat, du_slew_can, dy_obs_pub, cv_mask, mv_mask, state0=surprise_state0
+            x[:, :, :ncv], z_pair, m_bins_flat, du_slew_can, dy_obs_pub, cv_mask, mv_mask,
+            state0=surprise_state0, mv_weight=mv_weight,
         )
         x = torch.cat((x[:, :, :ncv] + d_surp, x[:, :, ncv:]), dim=2)
 
@@ -888,43 +994,53 @@ class AIOM3Net(nn.Module):
                     )
                     assert z_pair_m is not None
                     z_pair = z_pair_m
-                z_pair = self.pair_axial1(z_pair, cv_mask, mv_mask, z_gram=z_gram)
+                z_pair = self.pair_axial1(z_pair, cv_mask, mv_mask, z_gram=z_gram, mv_weight=mv_weight)
                 if use_ckpt:
                     d_pipe = torch.utils.checkpoint.checkpoint(
-                        lambda zp_, mb_, cm_, mm_: self.pipe_mem.inject_cv(zp_, mb_, cm_, mm_),
+                        lambda zp_, mb_, cm_, mm_, mw_=mv_weight: self.pipe_mem.inject_cv(zp_, mb_, cm_, mm_, mv_weight=mw_),
                         z_pair, m_bins_flat, cv_mask, mv_mask, use_reentrant=False,
                     )
                 else:
-                    d_pipe = self.pipe_mem.inject_cv(z_pair, m_bins_flat, cv_mask, mv_mask)
+                    d_pipe = self.pipe_mem.inject_cv(z_pair, m_bins_flat, cv_mask, mv_mask, mv_weight=mv_weight)
                 x = torch.cat((x[:, :, :ncv] + d_pipe, x[:, :, ncv:]), dim=2)
 
             if li == self.stage2 and self.pair_refiner1 is not None and self.pair_axial2 is not None:
                 z_pair = self.pair_refiner1(x[:, :, :ncv], x[:, :, ncv:], z_pair, cv_mask, mv_mask)
-                z_pair = self.pair_axial2(z_pair, cv_mask, mv_mask, z_gram=z_gram)
+                z_pair = self.pair_axial2(z_pair, cv_mask, mv_mask, z_gram=z_gram, mv_weight=mv_weight)
                 if use_ckpt:
                     d_pipe2 = torch.utils.checkpoint.checkpoint(
-                        lambda zp_, mb_, cm_, mm_: self.pipe_mem.inject_cv(zp_, mb_, cm_, mm_),
+                        lambda zp_, mb_, cm_, mm_, mw_=mv_weight: self.pipe_mem.inject_cv(zp_, mb_, cm_, mm_, mv_weight=mw_),
                         z_pair, m_bins_flat, cv_mask, mv_mask, use_reentrant=False,
                     )
                 else:
-                    d_pipe2 = self.pipe_mem.inject_cv(z_pair, m_bins_flat, cv_mask, mv_mask)
+                    d_pipe2 = self.pipe_mem.inject_cv(z_pair, m_bins_flat, cv_mask, mv_mask, mv_weight=mv_weight)
                 x = torch.cat((x[:, :, :ncv] + d_pipe2, x[:, :, ncv:]), dim=2)
 
             if use_ckpt:
                 x = torch.utils.checkpoint.checkpoint(
-                    lambda x_, on_, ps_, zp_, zg_, b_=blk: b_.forward_seq(x_, on_, ps_, zp_, ncv, z_gram=zg_, t_offset=t_offset),
+                    lambda x_, on_, ps_, zp_, zg_, b_=blk, ow_=on_weight: b_.forward_seq(
+                        x_, on_, ps_, zp_, ncv, z_gram=zg_, t_offset=t_offset, on_weight=ow_
+                    ),
                     x, on, pair_sym, z_pair, z_gram, use_reentrant=False,
                 )
             else:
-                x = blk.forward_seq(x, on, pair_sym, z_pair, ncv, z_gram=z_gram, t_offset=t_offset)
+                x = blk.forward_seq(x, on, pair_sym, z_pair, ncv, z_gram=z_gram, t_offset=t_offset, on_weight=on_weight)
             if sync_layers and x.device.type == "cuda" and (li % 2 == 1):
                 torch.cuda.synchronize(x.device)
                 if x.requires_grad:
                     x.register_hook(lambda g: (torch.cuda.synchronize(g.device), g)[1])
 
         x = self.final_norm(x) * on[..., None]
-        mu, log_std, h_cv, h_mv, mus = self.planner(x[:, :, :ncv], x[:, :, ncv:], z_pair, cv_mask, mv_mask)
-        return mu, log_std, h_cv, h_mv, z_pair, mus, dy_hat_0
+        mu, log_std, h_cv, h_mv, mus = self.planner(
+            x[:, :, :ncv], x[:, :, ncv:], z_pair, cv_mask, mv_mask,
+            mv_weight=mv_weight, dual_mv=dual_b,
+        )
+        z_pair_out = (
+            z_pair[..., :nmv_phys, :] * (cv_mask[..., :, None] * mm_phys[..., None, :])[..., None]
+            if dual_b is not None
+            else z_pair
+        )
+        return mu, log_std, h_cv, h_mv, z_pair_out, mus, dy_hat_0
 
     def forward_step(
         self,
@@ -934,9 +1050,37 @@ class AIOM3Net(nn.Module):
         cv_mask: torch.Tensor,
         mv_mask: torch.Tensor,
         state: Optional[PolicyStateM3] = None,
+        *,
+        dual_mv: Optional[torch.Tensor] = None,
+        pair_is_signed: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, PolicyStateM3]:
         """Exact O(W) single-step forward -> `(mu, log_std, h_cv, h_mv, z_pair, new_state)`."""
         B, ncv, _ = cv_feat.shape
+        nmv_phys = mv_feat.shape[1]
+        mm_phys = mv_mask
+        state_is_dual = (
+            state is not None
+            and state.pipe is not None
+            and int(state.pipe.mv_ring.shape[1]) == 2 * nmv_phys
+        )
+        want_dual = (dual_mv is not None and bool(dual_mv.any().item())) or state_is_dual
+        if want_dual:
+            if dual_mv is None:
+                dual_b = torch.zeros(B, nmv_phys, device=mv_mask.device, dtype=torch.bool)
+            else:
+                dual_b = dual_mv.to(device=mv_mask.device, dtype=torch.bool) & (mv_mask > 0.5)
+            if state is not None and not state_is_dual:
+                state = _expand_policy_state_m3_to_dual(state, B, ncv, nmv_phys)
+            mv_feat, pairing, mv_mask, mv_weight = expand_dual_mv_inputs(
+                mv_feat, pairing, mv_mask, dual_b, pair_is_signed=pair_is_signed
+            )
+            on_weight: Optional[torch.Tensor] = torch.cat((cv_mask[:, None], mv_weight[:, None]), dim=-1)
+            mw_step: Optional[torch.Tensor] = mv_weight[:, None]
+        else:
+            dual_b = None
+            mv_weight = None
+            on_weight = None
+            mw_step = None
         nmv = mv_feat.shape[1]
         N = ncv + nmv
         x, on, hm_raw = self._embed(cv_feat[:, None], mv_feat[:, None], cv_mask[:, None], mv_mask[:, None])
@@ -972,17 +1116,19 @@ class AIOM3Net(nn.Module):
         x = x + (self.gru_out(g_out) + ms_delta) * on[..., None]
 
         z_pair, d_cv, d_mv, p0_next = self.pair_mem0.forward_step(
-            x[:, :, :ncv], x[:, :, ncv:], pairing[:, None], cv_mask[:, None], mv_mask[:, None], p0_c
+            x[:, :, :ncv], x[:, :, ncv:], pairing[:, None], cv_mask[:, None], mv_mask[:, None], p0_c,
+            mv_weight=mw_step,
         )
         assert d_cv is not None and d_mv is not None
         z_gram, gram_next = self.mv_gram.forward_step(x[:, :, ncv:], mv_mask[:, None], gram0)
-        z_pair = self.pair_axial0(z_pair, cv_mask[:, None], mv_mask[:, None], z_gram=z_gram)
+        z_pair = self.pair_axial0(z_pair, cv_mask[:, None], mv_mask[:, None], z_gram=z_gram, mv_weight=mw_step)
         x = x + torch.cat((d_cv, d_mv), dim=2)
 
         du_slew_can = mv_feat[:, None, :, 8]
         dy_obs_pub = cv_feat[:, None, :, 1]
         d_surp, _, _, surp_next = self.surprise_mod.forward_step(
-            x[:, :, :ncv], z_pair, m_bins_flat, du_slew_can, dy_obs_pub, cv_mask[:, None], mv_mask[:, None], surp0
+            x[:, :, :ncv], z_pair, m_bins_flat, du_slew_can, dy_obs_pub, cv_mask[:, None], mv_mask[:, None], surp0,
+            mv_weight=mw_step,
         )
         x = torch.cat((x[:, :, :ncv] + d_surp, x[:, :, ncv:]), dim=2)
 
@@ -995,25 +1141,33 @@ class AIOM3Net(nn.Module):
                 z_pair, _, _, pmid_next = self.pair_mem_mid.forward_step(
                     x[:, :, :ncv], x[:, :, ncv:], z_pair, cv_mask[:, None], mv_mask[:, None], pmid_c
                 )
-                z_pair = self.pair_axial1(z_pair, cv_mask[:, None], mv_mask[:, None], z_gram=z_gram)
-                d_pipe = self.pipe_mem.inject_cv(z_pair, m_bins_flat, cv_mask[:, None], mv_mask[:, None])
+                z_pair = self.pair_axial1(z_pair, cv_mask[:, None], mv_mask[:, None], z_gram=z_gram, mv_weight=mw_step)
+                d_pipe = self.pipe_mem.inject_cv(z_pair, m_bins_flat, cv_mask[:, None], mv_mask[:, None], mv_weight=mw_step)
                 x = torch.cat((x[:, :, :ncv] + d_pipe, x[:, :, ncv:]), dim=2)
             if li == self.stage2 and self.pair_refiner1 is not None and self.pair_axial2 is not None:
                 z_pair = self.pair_refiner1(x[:, :, :ncv], x[:, :, ncv:], z_pair, cv_mask[:, None], mv_mask[:, None])
-                z_pair = self.pair_axial2(z_pair, cv_mask[:, None], mv_mask[:, None], z_gram=z_gram)
-                d_pipe2 = self.pipe_mem.inject_cv(z_pair, m_bins_flat, cv_mask[:, None], mv_mask[:, None])
+                z_pair = self.pair_axial2(z_pair, cv_mask[:, None], mv_mask[:, None], z_gram=z_gram, mv_weight=mw_step)
+                d_pipe2 = self.pipe_mem.inject_cv(z_pair, m_bins_flat, cv_mask[:, None], mv_mask[:, None], mv_weight=mw_step)
                 x = torch.cat((x[:, :, :ncv] + d_pipe2, x[:, :, ncv:]), dim=2)
-            x, nlc = blk.forward_step(x, on, pair_sym, z_pair, ncv, lc, step, z_gram=z_gram)
+            x, nlc = blk.forward_step(x, on, pair_sym, z_pair, ncv, lc, step, z_gram=z_gram, on_weight=on_weight)
             new_caches.append(nlc)
 
         x = self.final_norm(x) * on[..., None]
-        mu, log_std, h_cv, h_mv, _ = self.planner(x[:, 0, :ncv], x[:, 0, ncv:], z_pair[:, 0], cv_mask, mv_mask)
+        mu, log_std, h_cv, h_mv, _ = self.planner(
+            x[:, 0, :ncv], x[:, 0, ncv:], z_pair[:, 0], cv_mask, mv_mask,
+            mv_weight=mv_weight, dual_mv=dual_b,
+        )
+        z_pair_out = (
+            z_pair[:, 0, :, :nmv_phys, :] * (cv_mask[..., :, None] * mm_phys[..., None, :])[..., None]
+            if dual_b is not None
+            else z_pair[:, 0]
+        )
         return (
             mu,
             log_std,
             h_cv,
             h_mv,
-            z_pair[:, 0],
+            z_pair_out,
             PolicyStateM3(
                 gru_h=gru_hn,
                 ms_ema=ms_next,
@@ -1080,12 +1234,14 @@ class AIOM3Controller:
     def act(self, obs: Obs) -> torch.Tensor:
         ref = obs["cv_value"]
         out_dev = ref.device if isinstance(ref, torch.Tensor) else self.device
-        cv_f, mv_f, pair, cm, mm, s_sign = encode_public_obs_m2(
+        cv_f, mv_f, pair, cm, mm, s_sign, dual_mv, pair_is_signed = encode_public_obs_m2_dual(
             obs, self._prev_act, device=self.device, dtype=torch.float32, units=self._units
         )
         unbatched = cv_f.ndim == 2
         if unbatched:
-            cv_f, mv_f, pair, cm, mm, s_sign = cv_f[None], mv_f[None], pair[None], cm[None], mm[None], s_sign[None]
+            cv_f, mv_f, pair, cm, mm, s_sign, dual_mv = (
+                cv_f[None], mv_f[None], pair[None], cm[None], mm[None], s_sign[None], dual_mv[None]
+            )
         B, ncv = int(cv_f.shape[0]), int(cv_f.shape[1])
         if self.max_batch is not None:
             eff_max_b = max(1, int(self.max_batch))
@@ -1096,7 +1252,10 @@ class AIOM3Controller:
 
         with torch.amp.autocast(device_type=self.device.type, dtype=torch.bfloat16, enabled=self.amp):
             if B <= eff_max_b:
-                mu, _, _, _, _, self._state = self.net.forward_step(cv_f, mv_f, pair, cm, mm, self._state)
+                mu, _, _, _, _, self._state = self.net.forward_step(
+                    cv_f, mv_f, pair, cm, mm, self._state,
+                    dual_mv=dual_mv, pair_is_signed=pair_is_signed,
+                )
             else:
                 n_chunks = (B + eff_max_b - 1) // eff_max_b
                 if len(self._states) != n_chunks:
@@ -1106,7 +1265,8 @@ class AIOM3Controller:
                     b0 = ci * eff_max_b
                     b1 = min(b0 + eff_max_b, B)
                     mu_c, _, _, _, _, st_c = self.net.forward_step(
-                        cv_f[b0:b1], mv_f[b0:b1], pair[b0:b1], cm[b0:b1], mm[b0:b1], self._states[ci]
+                        cv_f[b0:b1], mv_f[b0:b1], pair[b0:b1], cm[b0:b1], mm[b0:b1], self._states[ci],
+                        dual_mv=dual_mv[b0:b1], pair_is_signed=pair_is_signed,
                     )
                     self._states[ci] = st_c
                     mus.append(mu_c)

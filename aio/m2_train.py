@@ -91,6 +91,7 @@ from aio.m2_net import (
     _clean_state_dict_m2,
     clone_expand_policy_state_m2,
     encode_public_obs_m2,
+    encode_public_obs_m2_dual,
     save_aio_m2_ckpt,
     snapshot_policy_state_m2,
 )
@@ -262,8 +263,15 @@ def _warmup_prefix_any(
     pair: torch.Tensor,
     cm: torch.Tensor,
     mm: torch.Tensor,
+    *,
+    dual_mv: Optional[torch.Tensor] = None,
+    pair_is_signed: bool = True,
+    force_dual: bool = False,
 ) -> tuple[torch.Tensor, CascadedEMACache, GaplessPairCache, PipeRingCache, torch.Tensor, Optional[SurpriseCacheM3]]:
-    res = policy.warmup_prefix_state(cv_obs, mv_obs, pair, cm, mm)
+    res = policy.warmup_prefix_state(
+        cv_obs, mv_obs, pair, cm, mm,
+        dual_mv=dual_mv, pair_is_signed=pair_is_signed, force_dual=force_dual,
+    )
     if len(res) == 6:
         return res[0], res[1], res[2], res[3], res[4], res[5]
     return res[0], res[1], res[2], res[3], res[4], None
@@ -286,6 +294,8 @@ def _forward_seq_any(
     t_offset: int = 0,
     grad_ckpt: bool = False,
     sync_layers: bool = False,
+    dual_mv: Optional[torch.Tensor] = None,
+    pair_is_signed: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, list[torch.Tensor], Optional[torch.Tensor]]:
     kw: dict[str, Any] = dict(
         gru_h0=gru_h0,
@@ -296,6 +306,8 @@ def _forward_seq_any(
         t_offset=t_offset,
         grad_ckpt=grad_ckpt,
         sync_layers=sync_layers,
+        dual_mv=dual_mv,
+        pair_is_signed=pair_is_signed,
     )
     if _is_m3(policy):
         kw["surprise_state0"] = surprise_state0
@@ -700,6 +712,8 @@ def collect_base_and_tree_m2(
     pair_seq = torch.zeros(B, steps, ncv, nmv, dtype=torch.float16, device=buf_dev)
     cm_seq = torch.zeros(B, steps, ncv, dtype=torch.float16, device=buf_dev)
     mm_seq = torch.zeros(B, steps, nmv, dtype=torch.float16, device=buf_dev)
+    dual_mv_seq = torch.zeros(B, steps, nmv, dtype=torch.bool, device=buf_dev)
+    ep_pair_is_signed = bool(has_pair_sign)
     oracle_can_seq = torch.zeros(B, steps, nmv, dtype=torch.float32, device=buf_dev)
     oracle_plan_seq = torch.zeros(B, steps, nmv, 5, dtype=torch.float16, device=buf_dev)
     a_exec_seq = torch.zeros(B, steps, nmv, dtype=torch.float16, device=buf_dev)
@@ -810,7 +824,10 @@ def collect_base_and_tree_m2(
         else:
             obs = obs_raw
 
-        cv_f, mv_f, pair, cm, mm, s_sign = encode_public_obs_m2(obs, prev_act_pub, device=device, dtype=torch.float32, units="normalized")
+        cv_f, mv_f, pair, cm, mm, s_sign, dual_mv_k, pair_is_signed_k = encode_public_obs_m2_dual(
+            obs, prev_act_pub, device=device, dtype=torch.float32, units="normalized"
+        )
+        ep_pair_is_signed = bool(pair_is_signed_k)
         priv = extract_privileged_snapshot(cur_batch, st, prev_yt, k_env, told_mask=told_dev, s_sign=s_sign, device=device)
         fr_cv, st_mv = extract_fault_targets_m2(cur_batch, st, k_env, device=device)
 
@@ -854,7 +871,10 @@ def collect_base_and_tree_m2(
                 a_can = a_jit
         else:
             with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp and device.type == "cuda"):
-                mu, log_std, _, _, _, pol_state = policy.forward_step(cv_f, mv_f, pair, cm, mm, pol_state)
+                mu, log_std, _, _, _, pol_state = policy.forward_step(
+                    cv_f, mv_f, pair, cm, mm, pol_state,
+                    dual_mv=dual_mv_k, pair_is_signed=pair_is_signed_k,
+                )
             mu_f = mu.float()
             std_f = log_std.float().exp()
             blind_early = (~told_dev) & (k_env < blind_probe_steps)
@@ -890,6 +910,7 @@ def collect_base_and_tree_m2(
         pair_seq[:, k] = pair.half().to(device=buf_dev)
         cm_seq[:, k] = cm.half().to(device=buf_dev)
         mm_seq[:, k] = mm.half().to(device=buf_dev)
+        dual_mv_seq[:, k] = dual_mv_k.to(device=buf_dev)
         a_exec_seq[:, k] = a_can.half().to(device=buf_dev)
 
         sr_t = oracle.extract_step_response_targets(cur_batch, s_sign, mm, k_env)
@@ -925,6 +946,7 @@ def collect_base_and_tree_m2(
         pair_seq = pair_seq.cpu()
         cm_seq = cm_seq.cpu()
         mm_seq = mm_seq.cpu()
+        dual_mv_seq = dual_mv_seq.cpu()
         oracle_can_seq = oracle_can_seq.cpu()
         oracle_plan_seq = oracle_plan_seq.cpu()
         a_exec_seq = a_exec_seq.cpu()
@@ -1107,6 +1129,8 @@ def collect_base_and_tree_m2(
                             cm_seq[idx_b, kr].to(device=device, dtype=torch.float32),
                             mm_seq[idx_b, kr].to(device=device, dtype=torch.float32),
                             st_rec,
+                            dual_mv=dual_mv_seq[idx_b, kr].to(device=device, dtype=torch.bool),
+                            pair_is_signed=ep_pair_is_signed,
                         )
                 sub_pol_st = _clone_expand_policy_state(policy, st_rec, torch.arange(Bf, dtype=torch.long), K_pol, B_orig=Bf, N=N_tok, dst_device=device)
                 del st_rec
@@ -1158,6 +1182,7 @@ def collect_base_and_tree_m2(
         br_pair = torch.zeros(Bf * K_pol, H_f, ncv, nmv, dtype=torch.float16, device=br_buf_dev)
         br_cm = torch.zeros(Bf * K_pol, H_f, ncv, dtype=torch.float16, device=br_buf_dev)
         br_mm = torch.zeros(Bf * K_pol, H_f, nmv, dtype=torch.float16, device=br_buf_dev)
+        br_dual = torch.zeros(Bf * K_pol, H_f, nmv, dtype=torch.bool, device=br_buf_dev)
         br_araw = torch.zeros(Bf * K_pol, H_f, nmv, dtype=torch.float32, device=br_buf_dev)
         br_aexec = torch.zeros(Bf * K_pol, H_f, nmv, dtype=torch.float32, device=br_buf_dev)
         br_oldlp = torch.zeros(Bf * K_pol, H_f, dtype=torch.float32, device=br_buf_dev)
@@ -1195,10 +1220,15 @@ def collect_base_and_tree_m2(
                 kk: (vv[pol_idx_bk.to(vv.device)] if isinstance(vv, torch.Tensor) and vv.ndim > 0 and vv.shape[0] == BK else vv)
                 for kk, vv in obs_all.items()
             }
-            cv_p, mv_p, pair_p, cm_p, mm_p, s_sgn_p = encode_public_obs_m2(obs_pol, prev_act_pol, device=device, dtype=torch.float32, units="normalized")
+            cv_p, mv_p, pair_p, cm_p, mm_p, s_sgn_p, dual_p, pis_p = encode_public_obs_m2_dual(
+                obs_pol, prev_act_pol, device=device, dtype=torch.float32, units="normalized"
+            )
 
             with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp and device.type == "cuda"):
-                mu_p, lstd_p, _, _, _, sub_pol_st = policy.forward_step(cv_p, mv_p, pair_p, cm_p, mm_p, sub_pol_st)
+                mu_p, lstd_p, _, _, _, sub_pol_st = policy.forward_step(
+                    cv_p, mv_p, pair_p, cm_p, mm_p, sub_pol_st,
+                    dual_mv=dual_p, pair_is_signed=pis_p,
+                )
             mu_pf = mu_p.float()
             lstd_pf = lstd_p.float()
             std_pf = lstd_pf.exp()
@@ -1299,6 +1329,7 @@ def collect_base_and_tree_m2(
             br_pair[:, t] = pair_p.half().to(device=br_buf_dev)
             br_cm[:, t] = cm_p.half().to(device=br_buf_dev)
             br_mm[:, t] = mm_p.half().to(device=br_buf_dev)
+            br_dual[:, t] = dual_p.to(device=br_buf_dev)
             br_araw[:, t] = a_raw_p.to(device=br_buf_dev)
             br_aexec[:, t] = a_can_p.to(device=br_buf_dev)
             br_oldlp[:, t] = old_lp_p.to(device=br_buf_dev)
@@ -1312,6 +1343,7 @@ def collect_base_and_tree_m2(
             br_pair = br_pair.cpu()
             br_cm = br_cm.cpu()
             br_mm = br_mm.cpu()
+            br_dual = br_dual.cpu()
             br_araw = br_araw.cpu()
             br_aexec = br_aexec.cpu()
             br_oldlp = br_oldlp.cpu()
@@ -1405,6 +1437,7 @@ def collect_base_and_tree_m2(
                 "pair": br_pair.reshape(Bf, K_pol, H_f, ncv, nmv),
                 "cm": br_cm.reshape(Bf, K_pol, H_f, ncv),
                 "mm": br_mm.reshape(Bf, K_pol, H_f, nmv),
+                "dual_mv": br_dual.reshape(Bf, K_pol, H_f, nmv),
                 "a_raw": br_araw.reshape(Bf, K_pol, H_f, nmv),
                 "a_exec": br_aexec.reshape(Bf, K_pol, H_f, nmv),
                 "old_lp": br_oldlp.reshape(Bf, K_pol, H_f),
@@ -1455,6 +1488,8 @@ def collect_base_and_tree_m2(
         "pair": pair_seq,
         "cm": cm_seq,
         "mm": mm_seq,
+        "dual_mv": dual_mv_seq,
+        "pair_is_signed": ep_pair_is_signed,
         "oracle_can": oracle_can_seq,
         "oracle_plan": oracle_plan_seq,
         "a_exec": a_exec_seq,
@@ -2062,13 +2097,22 @@ def train_base_step_m2(
         pair = _safe_zero(ep["pair"][b_sl, :t1].to(device=device, dtype=torch.float32), alive_pre[:, :, None, None])
         cm_full = _safe_zero(ep["cm"][b_sl, :t1].to(device=device, dtype=torch.float32), alive_pre[:, :, None])
         mm_full = _safe_zero(ep["mm"][b_sl, :t1].to(device=device, dtype=torch.float32), alive_pre[:, :, None])
+        dual_full = (
+            (ep["dual_mv"][b_sl, :t1].to(device=device, dtype=torch.bool) & alive_pre[:, :, None])
+            if "dual_mv" in ep
+            else None
+        )
+        ep_pis = bool(ep.get("pair_is_signed", True))
+        use_dual_mb = (dual_full is not None) and bool(dual_full.any().item())
 
         a_ema = None
         if tr_coef > 0.0 and denoms["_has_tr"] > 0.0:
             with torch.no_grad(), torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp and device.type == "cuda"):
                 if s_start > 0:
                     e_gh0, e_ms0, e_p0, e_pp0, e_gr0, e_su0 = _warmup_prefix_any(
-                        policy_ema, cv_obs[:, :s_start], mv_obs[:, :s_start], pair[:, :s_start], cm_full[:, :s_start], mm_full[:, :s_start]
+                        policy_ema, cv_obs[:, :s_start], mv_obs[:, :s_start], pair[:, :s_start], cm_full[:, :s_start], mm_full[:, :s_start],
+                        dual_mv=(dual_full[:, :s_start] if use_dual_mb else None),
+                        pair_is_signed=ep_pis, force_dual=use_dual_mb,
                     )
                     _cuda_sync_yield(device, wddm_yield_ms)
                 else:
@@ -2078,6 +2122,8 @@ def train_base_step_m2(
                     cv_obs[:, s_start:t1], mv_obs[:, s_start:t1], pair[:, s_start:t1], cm_full[:, s_start:t1], mm_full[:, s_start:t1],
                     gru_h0=e_gh0, ms_ema0=e_ms0, pair0_state0=e_p0, pipe_state0=e_pp0, gram_ema0=e_gr0, surprise_state0=e_su0,
                     t_offset=s_start, sync_layers=sync_layers,
+                    dual_mv=(dual_full[:, s_start:t1] if use_dual_mb else None),
+                    pair_is_signed=ep_pis,
                 )
                 a_ema = torch.tanh(mu_e[:, ctx:].float()) * mm_full[:, t0:t1]
                 del mu_e, e_gh0, e_ms0, e_p0, e_pp0, e_gr0, e_su0
@@ -2086,7 +2132,9 @@ def train_base_step_m2(
         if s_start > 0:
             with torch.no_grad(), torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp and device.type == "cuda"):
                 gh0, ms0, p0, pp0, gr0, su0 = _warmup_prefix_any(
-                    policy, cv_obs[:, :s_start], mv_obs[:, :s_start], pair[:, :s_start], cm_full[:, :s_start], mm_full[:, :s_start]
+                    policy, cv_obs[:, :s_start], mv_obs[:, :s_start], pair[:, :s_start], cm_full[:, :s_start], mm_full[:, :s_start],
+                    dual_mv=(dual_full[:, :s_start] if use_dual_mb else None),
+                    pair_is_signed=ep_pis, force_dual=use_dual_mb,
                 )
             _cuda_sync_yield(device, wddm_yield_ms)
         else:
@@ -2098,6 +2146,8 @@ def train_base_step_m2(
                 cv_obs[:, s_start:t1], mv_obs[:, s_start:t1], pair[:, s_start:t1], cm_full[:, s_start:t1], mm_full[:, s_start:t1],
                 gru_h0=gh0, ms_ema0=ms0, pair0_state0=p0, pipe_state0=pp0, gram_ema0=gr0, surprise_state0=su0,
                 t_offset=s_start, grad_ckpt=True, sync_layers=sync_layers,
+                dual_mv=(dual_full[:, s_start:t1] if use_dual_mb else None),
+                pair_is_signed=ep_pis,
             )
         _cuda_sync_yield(device, wddm_yield_ms)
 
@@ -2406,12 +2456,22 @@ def train_tree_rl_step_m2(
                 ema_cache is None or any((u0, u1, tuple(cg)) not in ema_cache for cg in chunks_g)
             )
 
+            ep_pis_r = bool(ep.get("pair_is_signed", True))
+            has_dual_r = ("dual_mv" in ep) and ("dual_mv" in r)
+            use_dual_u = bool(
+                has_dual_r
+                and (
+                    bool(ep["dual_mv"][orig_idx, :k0].any().item())
+                    or bool(r["dual_mv"][u0:u1, active_gs, :eval_len].any().item())
+                )
+            )
             if s_start > 0:
                 p_cv0 = ep["cv_obs"][orig_idx, :s_start].to(device=device, dtype=torch.float32)
                 p_mv0 = ep["mv_obs"][orig_idx, :s_start].to(device=device, dtype=torch.float32)
                 p_pr0 = ep["pair"][orig_idx, :s_start].to(device=device, dtype=torch.float32)
                 p_cm0 = ep["cm"][orig_idx, :s_start].to(device=device, dtype=torch.float32)
                 p_mm0 = ep["mm"][orig_idx, :s_start].to(device=device, dtype=torch.float32)
+                p_dm0 = ep["dual_mv"][orig_idx, :s_start].to(device=device, dtype=torch.bool) if use_dual_u else None
                 if "alive_before" in ep:
                     al_p0 = ep["alive_before"][orig_idx, :s_start].to(device=device, dtype=torch.bool)
                     p_cv0 = _safe_zero(p_cv0, al_p0[:, :, None, None])
@@ -2419,11 +2479,19 @@ def train_tree_rl_step_m2(
                     p_pr0 = _safe_zero(p_pr0, al_p0[:, :, None, None])
                     p_cm0 = _safe_zero(p_cm0, al_p0[:, :, None])
                     p_mm0 = _safe_zero(p_mm0, al_p0[:, :, None])
+                    if p_dm0 is not None:
+                        p_dm0 = p_dm0 & al_p0[:, :, None]
                 with torch.no_grad(), torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp and device.type == "cuda"):
-                    gh_b, ms_b, p0_b, pp_b, gr_b, su_b = _warmup_prefix_any(policy, p_cv0, p_mv0, p_pr0, p_cm0, p_mm0)
+                    gh_b, ms_b, p0_b, pp_b, gr_b, su_b = _warmup_prefix_any(
+                        policy, p_cv0, p_mv0, p_pr0, p_cm0, p_mm0,
+                        dual_mv=p_dm0, pair_is_signed=ep_pis_r, force_dual=use_dual_u,
+                    )
                     _cuda_sync_yield(device, wddm_yield_ms)
                     if need_ema_warmup:
-                        e_gh_b, e_ms_b, e_p0_b, e_pp_b, e_gr_b, e_su_b = _warmup_prefix_any(policy_ema, p_cv0, p_mv0, p_pr0, p_cm0, p_mm0)
+                        e_gh_b, e_ms_b, e_p0_b, e_pp_b, e_gr_b, e_su_b = _warmup_prefix_any(
+                            policy_ema, p_cv0, p_mv0, p_pr0, p_cm0, p_mm0,
+                            dual_mv=p_dm0, pair_is_signed=ep_pis_r, force_dual=use_dual_u,
+                        )
                         _cuda_sync_yield(device, wddm_yield_ms)
                     else:
                         e_gh_b = e_ms_b = e_p0_b = e_pp_b = e_gr_b = e_su_b = None
@@ -2436,6 +2504,7 @@ def train_tree_rl_step_m2(
                 c_pr_u = ep["pair"][orig_idx, s_start:k0].to(device=device, dtype=torch.float32)
                 c_cm_u = ep["cm"][orig_idx, s_start:k0].to(device=device, dtype=torch.float32)
                 c_mm_u = ep["mm"][orig_idx, s_start:k0].to(device=device, dtype=torch.float32)
+                c_dm_u = ep["dual_mv"][orig_idx, s_start:k0].to(device=device, dtype=torch.bool) if use_dual_u else None
                 if "alive_before" in ep:
                     al_c0 = ep["alive_before"][orig_idx, s_start:k0].to(device=device, dtype=torch.bool)
                     c_cv_u = _safe_zero(c_cv_u, al_c0[:, :, None, None])
@@ -2443,8 +2512,10 @@ def train_tree_rl_step_m2(
                     c_pr_u = _safe_zero(c_pr_u, al_c0[:, :, None, None])
                     c_cm_u = _safe_zero(c_cm_u, al_c0[:, :, None])
                     c_mm_u = _safe_zero(c_mm_u, al_c0[:, :, None])
+                    if c_dm_u is not None:
+                        c_dm_u = c_dm_u & al_c0[:, :, None]
             else:
-                c_cv_u = c_mv_u = c_pr_u = c_cm_u = c_mm_u = None
+                c_cv_u = c_mv_u = c_pr_u = c_cm_u = c_mm_u = c_dm_u = None
 
             for g_list in chunks_g:
                 Kg = len(g_list)
@@ -2457,8 +2528,9 @@ def train_tree_rl_step_m2(
 
                 if s_start > 0:
                     assert gh_b is not None and ms_b is not None and p0_b is not None and pp_b is not None and gr_b is not None
+                    N_st_b = int(ms_b.e1.shape[1])
                     rep_k = torch.arange(Bu, device=device).repeat_interleave(Kg)
-                    gh0 = gh_b.reshape(2, Bu, N_tok, policy.d)[:, rep_k].reshape(2, Bu * Kg * N_tok, policy.d).contiguous()
+                    gh0 = gh_b.reshape(2, Bu, N_st_b, policy.d)[:, rep_k].reshape(2, Bu * Kg * N_st_b, policy.d).contiguous()
                     ms0 = CascadedEMACache(e1=ms_b.e1[rep_k].contiguous(), e2=ms_b.e2[rep_k].contiguous())
                     p0_0 = dataclasses.replace(p0_b, ema=p0_b.ema[rep_k].contiguous(), km_ring=p0_b.km_ring[rep_k].contiguous(), prev_cv=p0_b.prev_cv[rep_k].contiguous(), prev_mv=p0_b.prev_mv[rep_k].contiguous())
                     pp0 = PipeRingCache(mv_ring=pp_b.mv_ring[rep_k].contiguous(), ptr=pp_b.ptr, filled=pp_b.filled)
@@ -2471,7 +2543,7 @@ def train_tree_rl_step_m2(
 
                     if kl_coef > 0.0 and not has_cached_ema:
                         assert e_gh_b is not None and e_ms_b is not None and e_p0_b is not None and e_pp_b is not None and e_gr_b is not None
-                        e_gh0 = e_gh_b.reshape(2, Bu, N_tok, policy.d)[:, rep_k].reshape(2, Bu * Kg * N_tok, policy.d).contiguous()
+                        e_gh0 = e_gh_b.reshape(2, Bu, N_st_b, policy.d)[:, rep_k].reshape(2, Bu * Kg * N_st_b, policy.d).contiguous()
                         e_ms0 = CascadedEMACache(e1=e_ms_b.e1[rep_k].contiguous(), e2=e_ms_b.e2[rep_k].contiguous())
                         e_p0_0 = dataclasses.replace(e_p0_b, ema=e_p0_b.ema[rep_k].contiguous(), km_ring=e_p0_b.km_ring[rep_k].contiguous(), prev_cv=e_p0_b.prev_cv[rep_k].contiguous(), prev_mv=e_p0_b.prev_mv[rep_k].contiguous())
                         e_pp0 = PipeRingCache(mv_ring=e_pp_b.mv_ring[rep_k].contiguous(), ptr=e_pp_b.ptr, filled=e_pp_b.filled)
@@ -2492,6 +2564,11 @@ def train_tree_rl_step_m2(
                 b_pr = _safe_zero(r["pair"][u0:u1, g_list, :eval_len].to(device=device, dtype=torch.float32), alive_cg[:, :, :, None, None])
                 b_cm = _safe_zero(r["cm"][u0:u1, g_list, :eval_len].to(device=device, dtype=torch.float32), alive_cg[:, :, :, None])
                 b_mm = _safe_zero(r["mm"][u0:u1, g_list, :eval_len].to(device=device, dtype=torch.float32), alive_cg[:, :, :, None])
+                b_dm = (
+                    (r["dual_mv"][u0:u1, g_list, :eval_len].to(device=device, dtype=torch.bool) & alive_cg[:, :, :, None])
+                    if use_dual_u
+                    else None
+                )
 
                 if ctx > 0:
                     assert c_cv_u is not None and c_mv_u is not None and c_pr_u is not None and c_cm_u is not None and c_mm_u is not None
@@ -2500,12 +2577,18 @@ def train_tree_rl_step_m2(
                     pr_in = torch.cat((c_pr_u[:, None].expand(-1, Kg, -1, -1, -1), b_pr), dim=2).reshape(Bu * Kg, ctx + eval_len, ep["ncv"], ep["nmv"])
                     cm_in = torch.cat((c_cm_u[:, None].expand(-1, Kg, -1, -1), b_cm), dim=2).reshape(Bu * Kg, ctx + eval_len, ep["ncv"])
                     mm_in = torch.cat((c_mm_u[:, None].expand(-1, Kg, -1, -1), b_mm), dim=2).reshape(Bu * Kg, ctx + eval_len, ep["nmv"])
+                    dm_in = (
+                        torch.cat((c_dm_u[:, None].expand(-1, Kg, -1, -1), b_dm), dim=2).reshape(Bu * Kg, ctx + eval_len, ep["nmv"])
+                        if (use_dual_u and c_dm_u is not None and b_dm is not None)
+                        else None
+                    )
                 else:
                     cv_in = b_cv.reshape(Bu * Kg, eval_len, ep["ncv"], CF_M2)
                     mv_in = b_mv.reshape(Bu * Kg, eval_len, ep["nmv"], MF_M2)
                     pr_in = b_pr.reshape(Bu * Kg, eval_len, ep["ncv"], ep["nmv"])
                     cm_in = b_cm.reshape(Bu * Kg, eval_len, ep["ncv"])
                     mm_in = b_mm.reshape(Bu * Kg, eval_len, ep["nmv"])
+                    dm_in = b_dm.reshape(Bu * Kg, eval_len, ep["nmv"]) if (use_dual_u and b_dm is not None) else None
 
                 mu_ema = lstd_ema = None
                 if kl_coef > 0.0 and kl_denom_global > 0.0:
@@ -2520,6 +2603,7 @@ def train_tree_rl_step_m2(
                                 cv_in, mv_in, pr_in, cm_in, mm_in,
                                 gru_h0=e_gh0, ms_ema0=e_ms0, pair0_state0=e_p0_0, pipe_state0=e_pp0, gram_ema0=e_gr0, surprise_state0=e_su0,
                                 t_offset=s_start, sync_layers=sync_layers,
+                                dual_mv=dm_in, pair_is_signed=ep_pis_r,
                             )
                             mu_ema = mu_e_all[:, ctx:].float().reshape(Bu, Kg, eval_len, ep["nmv"])
                             lstd_ema = lstd_e_all[:, ctx:].float().reshape(Bu, Kg, eval_len, ep["nmv"])
@@ -2534,6 +2618,7 @@ def train_tree_rl_step_m2(
                         cv_in, mv_in, pr_in, cm_in, mm_in,
                         gru_h0=gh0, ms_ema0=ms0, pair0_state0=p0_0, pipe_state0=pp0, gram_ema0=gr0, surprise_state0=su0,
                         t_offset=s_start, grad_ckpt=True, sync_layers=sync_layers,
+                        dual_mv=dm_in, pair_is_signed=ep_pis_r,
                     )
                 _cuda_sync_yield(device, wddm_yield_ms)
 
