@@ -578,3 +578,370 @@ def test_265_m3_world_pred_band_alignment_legacy_conversion_and_no_double_scale(
         assert int(active.sum().item()) > 0
         assert float((a - b_t).abs()[active].max().item()) < 1e-4
 
+
+def test_269_m3_resume_dev_val_export_unit_preservation_and_explicit_migration(tmp_path) -> None:
+    """#269 Part 1: shared versioned M.3 config reader across load, --resume (normal & EMA),
+    dev_val, export, unit consistency checks, real updates, and explicit --migrate-world-pred-to-band."""
+    import copy
+    import json
+    from pathlib import Path
+    import subprocess
+    import sys
+
+    import pytest
+    import aio.m2_train as trainer
+    from aio.dev_val import build_ckpt_controller_factory, policy_identity_from_module
+    from aio.field_adapt import FieldTelemetryRecorder, OnlineFieldLearner
+    from aio.m3_net import (
+        AIOM3Net,
+        load_aio_m3_policy,
+        migrate_aio_m3_world_pred_to_band,
+        save_aio_m3_ckpt,
+        validate_aio_m3_world_pred_units,
+    )
+    from hflash.protocol.obs import build_obs
+
+    torch.set_num_threads(1)
+    torch.manual_seed(810240)
+    cpu = torch.device("cpu")
+
+    class _SyncSingle:
+        def __init__(self, factory, **kw):
+            self.factory = factory
+
+        def start(self):
+            torch.set_num_threads(1)
+            return self
+
+        def get(self):
+            return self.factory.build_one()
+
+        def stop(self):
+            pass
+
+    def _price(net: AIOM3Net) -> list[float]:
+        learner = OnlineFieldLearner(net, device=cpu)
+        e = torch.ones(1, 1)
+        z = e * 0.0
+        rec = FieldTelemetryRecorder(units="physical", action_source="confirmed_command")
+        for k in range(17):
+            obs = build_obs(
+                y=-5.0 * e, prev_y=-5.0 * e, target=z, prev_target=z,
+                lo=-4.0 * e, hi=4.0 * e, scale=4.0 * e, tol=e,
+                cv_mask=e, cv_is_tracked=z, cv_is_zone=e, cv_is_dv=z,
+                cv_known=e, cv_age=z, cv_priority=e,
+                u=0.5 * e, prev_u=0.5 * e, u_lo=z, u_hi=e, slew=0.1 * e,
+                mv_mask=e, pairing=e[:, None], gain_sign=e, dt=e[0], units="physical",
+            )
+            rec.record(obs, z, step_index=k)
+        q = rec.build_episode()
+        h = torch.zeros(1, 1, 1, 48)
+        p = torch.zeros(1, 1, 1, 1, 16)
+        return [float(learner._compute_imagined_cost(q, h, p, x[:, None], 0, 1).detach()) for x in (z, e)]
+
+    src_path = tmp_path / "source.pt"
+    base_net = AIOM3Net(d=48, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2, world_pred_units="tol").eval()
+    with torch.no_grad():
+        for par in base_net.world_pred.parameters():
+            par.zero_()
+        base_net.world_pred.edge_sens[-1].bias.fill_(8.0 * torch.atanh(torch.tensor(0.50)))
+    from aio.m2_net import AuxWorldHeadsM2
+    aux_seed = AuxWorldHeadsM2(d=48, d_pair_in=16)
+    opt_seed = trainer.build_muon_adamw_m2(base_net, aux_seed, lr=1e-3, opt_kind="adamw")
+    # Seed optimizer state for world_pred so explicit migration clears it cleanly
+    for par in base_net.world_pred.parameters():
+        opt_seed.state[par] = {"step": torch.tensor(1.0), "exp_avg": torch.ones_like(par), "exp_avg_sq": torch.ones_like(par)}
+    save_aio_m3_ckpt(str(src_path), base_net, aux_seed, policy_ema=copy.deepcopy(base_net), opt=opt_seed, meta={"iter": 0})
+    ck = torch.load(src_path, map_location="cpu", weights_only=False)
+
+    orig_pref = trainer.AsyncPathologyPrefetcher
+    trainer.AsyncPathologyPrefetcher = _SyncSingle
+    try:
+        for flag in ("tol", "legacy", "band"):
+            ck_case = copy.deepcopy(ck)
+            if flag == "legacy":
+                ck_case["policy_cfg"].pop("world_pred_units", None)
+            else:
+                ck_case["policy_cfg"]["world_pred_units"] = flag
+            case_path = tmp_path / f"src_{flag}.pt"
+            torch.save(ck_case, case_path)
+            exp_u = "tol" if flag in ("tol", "legacy") else "band"
+            exp_c1 = 0.04 if exp_u == "tol" else 315.04
+
+            # 1. Standard loader & dev_val factory agree on resolved unit and field pricing
+            ref, _ = load_aio_m3_policy(str(case_path), device=cpu)
+            assert ref.config()["world_pred_units"] == exp_u
+            assert validate_aio_m3_world_pred_units(ref) == exp_u
+            c_ref = _price(ref)
+            assert abs(c_ref[0] - 15.0) < 1e-4 and abs(c_ref[1] - exp_c1) < 1e-3
+            _, _, dev_rec = build_ckpt_controller_factory(ck_case, device=cpu)
+            assert dev_rec["policy_cfg"]["world_pred_units"] == exp_u
+
+            # 2. Zero-update --resume round-trip (normal AND --resume-from-ema) preserves units & pricing
+            for use_ema in (False, True):
+                dest = tmp_path / f"res_{flag}_ema{int(use_ema)}"
+                argv = [
+                    "--out", str(dest), "--resume", str(case_path), "--name", "fixture-269", "--arch", "m3",
+                    "--d", "48", "--layers", "2", "--heads", "4", "--d-pair", "16", "--plan-iters", "2",
+                    "--max-iters", "1", "--phase1-prbs-prob", "1", "--phase1-oracle-prob", "0",
+                    "--save-every", "1", "--eval-every", "0", "--phase1-base-steps", "0", "--sizes", "4x2:1",
+                    "--batch-4", "2", "--mech-prob", "0", "--prefetch-workers", "1", "--steps", "32",
+                    "--chunk-len", "16", "--opt", "adamw", "--sim-device", "cpu", "--no-amp",
+                ]
+                if use_ema:
+                    argv.append("--resume-from-ema")
+                trainer.main(argv)
+                after, blob = load_aio_m3_policy(str(dest / "last.pt"), device=cpu)
+                after_ema, _ = load_aio_m3_policy(str(dest / "last.pt"), device=cpu, use_ema=True)
+                assert after.config()["world_pred_units"] == exp_u
+                assert after_ema.config()["world_pred_units"] == exp_u
+                assert all(torch.equal(x, blob["policy"][k]) for k, x in ck_case["policy"].items())
+                c_after = _price(after)
+                assert abs(c_after[0] - 15.0) < 1e-4 and abs(c_after[1] - exp_c1) < 1e-3
+
+        # 3. Real gradient update (--phase1-base-steps 1) preserves resumed 'tol' semantics end-to-end
+        dest_upd = tmp_path / "res_tol_upd"
+        trainer.main([
+            "--out", str(dest_upd), "--resume", str(tmp_path / "src_legacy.pt"), "--name", "fixture-upd", "--arch", "m3",
+            "--d", "48", "--layers", "2", "--heads", "4", "--d-pair", "16", "--plan-iters", "2",
+            "--max-iters", "1", "--phase1-prbs-prob", "1", "--phase1-oracle-prob", "0",
+            "--save-every", "1", "--eval-every", "0", "--phase1-base-steps", "1", "--sizes", "4x2:1",
+            "--batch-4", "2", "--mb-4", "2", "--mech-prob", "0", "--prefetch-workers", "1", "--steps", "32",
+            "--chunk-len", "16", "--opt", "adamw", "--sim-device", "cpu", "--no-amp",
+        ])
+        upd_net, _ = load_aio_m3_policy(str(dest_upd / "last.pt"), device=cpu)
+        assert upd_net.world_pred_units == "tol" and upd_net.world_pred.output_units == "tol"
+
+        # 4. Explicit --migrate-world-pred-to-band resets world_pred on policy & EMA, clears opt state, records receipt
+        dest_mig = tmp_path / "res_tol_migrated"
+        trainer.main([
+            "--out", str(dest_mig), "--resume", str(tmp_path / "src_legacy.pt"), "--name", "fixture-mig", "--arch", "m3",
+            "--migrate-world-pred-to-band",
+            "--d", "48", "--layers", "2", "--heads", "4", "--d-pair", "16", "--plan-iters", "2",
+            "--max-iters", "1", "--phase1-prbs-prob", "1", "--phase1-oracle-prob", "0",
+            "--save-every", "1", "--eval-every", "0", "--phase1-base-steps", "0", "--sizes", "4x2:1",
+            "--batch-4", "2", "--mech-prob", "0", "--prefetch-workers", "1", "--steps", "32",
+            "--chunk-len", "16", "--opt", "adamw", "--sim-device", "cpu", "--no-amp",
+        ])
+        mig_net, mig_blob = load_aio_m3_policy(str(dest_mig / "last.pt"), device=cpu)
+        mig_ema, _ = load_aio_m3_policy(str(dest_mig / "last.pt"), device=cpu, use_ema=True)
+        assert mig_net.world_pred_units == "band" and mig_net.world_pred.output_units == "band"
+        assert mig_ema.world_pred_units == "band" and mig_ema.world_pred.output_units == "band"
+        mig_rec = mig_blob["meta"].get("world_pred_migration")
+        assert isinstance(mig_rec, dict) and mig_rec["migrated"] is True and mig_rec["from_units"] == "tol" and mig_rec["to_units"] == "band"
+        assert mig_rec["cleared_opt_state_tensors"] == sum(1 for _ in mig_net.world_pred.parameters())
+        # Backbone unchanged; world_pred reset (bias zeroed instead of legacy atanh(0.5)*8)
+        assert float(mig_net.world_pred.edge_sens[-1].bias.abs().max().item()) == 0.0
+        torch.testing.assert_close(mig_net.world_pred.edge_sens[-1].weight, mig_ema.world_pred.edge_sens[-1].weight, atol=1e-7, rtol=1e-7)
+        assert torch.equal(mig_blob["policy"]["cv_enc.0.weight"], ck["policy"]["cv_enc.0.weight"])
+    finally:
+        trainer.AsyncPathologyPrefetcher = orig_pref
+
+    # 5. Consistency check rejects any divergent world_pred_units vs world_pred.output_units
+    bad_net = copy.deepcopy(base_net)
+    bad_net.world_pred.output_units = "band"
+    with pytest.raises(ValueError):
+        validate_aio_m3_world_pred_units(bad_net)
+    with pytest.raises(ValueError):
+        bad_net.config()
+    with pytest.raises(ValueError):
+        save_aio_m3_ckpt(str(tmp_path / "bad.pt"), bad_net)
+    with pytest.raises(ValueError):
+        policy_identity_from_module(bad_net)
+    with pytest.raises(ValueError):
+        OnlineFieldLearner(bad_net, device=cpu)
+
+    # Direct migration helper clears opt state for world_pred params only
+    mig_p = copy.deepcopy(base_net)
+    mig_e = copy.deepcopy(base_net)
+    mig_opt = torch.optim.AdamW(mig_p.parameters(), lr=1e-3)
+    for par in mig_p.parameters():
+        mig_opt.state[par] = {"step": torch.tensor(1.0)}
+    n_wp_params = sum(1 for _ in mig_p.world_pred.parameters())
+    rec_direct = migrate_aio_m3_world_pred_to_band(mig_p, policy_ema=mig_e, opt=mig_opt, at_iter=7)
+    assert rec_direct["migrated"] is True and rec_direct["cleared_opt_state_tensors"] == n_wp_params
+    assert all(p not in mig_opt.state for p in mig_p.world_pred.parameters())
+    assert all(p in mig_opt.state for p in mig_p.cv_enc.parameters())
+
+    # 6. Export pipeline preserves resolved M.3 world_pred_units (including legacy missing-field -> 'tol')
+    pytest.importorskip("safetensors")
+    root = Path(__file__).resolve().parents[1]
+    exp_out = tmp_path / "hf_m3_legacy"
+    r_exp = subprocess.run(
+        (
+            sys.executable, str(root / "release/huggingface/export.py"),
+            "--ckpt", str(tmp_path / "src_legacy.pt"),
+            "--out", str(exp_out),
+            "--name", "AIO M.3.0.2M.LegacyFixture",
+        ),
+        capture_output=True, text=True, cwd=tmp_path,
+    )
+    assert r_exp.returncode == 0, r_exp.stderr[-2000:]
+    exp_cfg = json.loads((exp_out / "config.json").read_text(encoding="utf-8"))
+    assert exp_cfg["arch"] == "aio_m3_omnifound"
+    assert exp_cfg["policy_cfg"]["world_pred_units"] == "tol"
+
+
+def test_269_legacy_npz_missing_raw_band_over_tol_scale_evidence_guard(tmp_path) -> None:
+    """#269 Part 2: legacy pre-#267 NPZ archives missing `raw_band_over_tol` must NEVER silently treat
+    boundary-clamped `band_over_tol` (<=1 or >=200) as exact conversion scale for legacy `'tol'` heads,
+    while preserving normal pricing & adaptation for `'band'` heads and interior/unclamped archives."""
+    import copy
+    import numpy as np
+    import pytest
+    from aio.field_adapt import (
+        FieldTelemetryRecorder,
+        OnlineFieldLearner,
+        UnverifiableWorldPredScaleError,
+        audit_world_pred_scale_evidence,
+        load_field_episode,
+        save_field_episode,
+    )
+    from aio.m3_net import AIOM3Net
+    from hflash.protocol.obs import build_obs
+
+    torch.set_num_threads(1)
+    torch.manual_seed(12455)
+    cpu = torch.device("cpu")
+
+    net_tol = AIOM3Net(d=48, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2, world_pred_units="tol").eval()
+    with torch.no_grad():
+        for par in net_tol.world_pred.parameters():
+            par.zero_()
+        net_tol.world_pred.edge_sens[-1].bias.fill_(8.0 * torch.atanh(torch.tensor(0.50)))
+    learner_tol = OnlineFieldLearner(net_tol, device=cpu)
+
+    net_band = AIOM3Net(d=48, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2, world_pred_units="band").eval()
+    learner_band = OnlineFieldLearner(net_band, device=cpu)
+
+    h = torch.zeros(1, 1, 1, 48)
+    p = torch.zeros(1, 1, 1, 1, 16)
+
+    # 1. Upper-clamp boundary (scale=500, tol=1 -> band_over_tol=200) across BOTH normalized and physical NPZs
+    for unit in ("normalized", "physical"):
+        e = torch.ones(1, 1)
+        z = e * 0.0
+        rec = FieldTelemetryRecorder(units=unit, action_source="confirmed_command", source_id=f"unit-{unit}")
+        for t in range(80):
+            u_cmd = torch.tensor([[0.25 if (t % 2 == 0) else -0.25]])
+            x = build_obs(
+                y=(-503.5 + 0.02 * t) * e, prev_y=(-503.5 + 0.02 * max(0, t - 1)) * e,
+                target=z, prev_target=z, lo=-500.0 * e, hi=500.0 * e, scale=500.0 * e, tol=e,
+                cv_mask=e, cv_is_tracked=z, cv_is_zone=e, cv_is_dv=z, cv_known=e, cv_age=z, cv_priority=e,
+                u=0.5 * e, prev_u=0.5 * e, u_lo=z, u_hi=e, slew=0.1 * e, mv_mask=e,
+                pairing=e[:, None], gain_sign=e, dt=e[0], units=unit,
+            )
+            rec.record(x, u_cmd, step_index=t)
+        ep_new_path = tmp_path / f"new_{unit}.npz"
+        ep_old_path = tmp_path / f"old_{unit}.npz"
+        ep_built = rec.build_episode()
+        save_field_episode(ep_new_path, ep_built)
+        ep_legacy = copy.deepcopy(ep_built)
+        ep_legacy.raw_band_over_tol = None
+        save_field_episode(ep_old_path, ep_legacy)
+
+        q_new = load_field_episode(ep_new_path)
+        q_old = load_field_episode(ep_old_path)
+        assert q_new.raw_band_over_tol is not None and q_old.raw_band_over_tol is None
+        for k in ("cv_obs", "mv_obs", "a_can", "y_band", "mm", "cm", "band_over_tol", "lo_rel_b", "hi_rel_b", "known"):
+            assert torch.equal(getattr(q_new, k), getattr(q_old, k)), k
+
+        # New NPZ + tol head: priceable & adaptable, action +1.0 beats +0.5 and 0.0!
+        ev_new = audit_world_pred_scale_evidence(learner_tol.ttt_head, q_new)
+        assert ev_new["priceable"] and ev_new["adaptable"] and ev_new["scale_source"] == "raw_band_over_tol"
+        fees_new = [
+            float(learner_tol._compute_imagined_cost(q_new, h, p, torch.full((1, 1, 1), m), 0, 1).detach())
+            for m in (0.0, 0.5, 1.0)
+        ]
+        assert fees_new[2] < fees_new[1] < fees_new[0] and abs(fees_new[2] - 0.04) < 1e-3
+
+        # Old NPZ (clamped 200) + tol head: UNPRICEABLE & NOT ADAPTABLE (never flips 0.5 > 1.0!)
+        ev_old = audit_world_pred_scale_evidence(learner_tol.ttt_head, q_old)
+        assert (not ev_old["priceable"]) and (not ev_old["adaptable"])
+        assert ev_old["reason"] == "missing_raw_band_over_tol_boundary_clamped"
+        with pytest.raises(UnverifiableWorldPredScaleError):
+            learner_tol._predict_ttt_in_band(learner_tol.ttt_head, q_old, h, p, torch.full((1, 1, 1), 0.5), q_old.cm[:, :1], q_old.mm[:, :1], 0, 1)
+        with pytest.raises(UnverifiableWorldPredScaleError):
+            learner_tol._compute_imagined_cost(q_old, h, p, torch.full((1, 1, 1), 0.5), 0, 1)
+
+        # adapt_from_episodes cleanly refuses entry on old NPZ + tol head without crashing or mutating weights
+        w_before = {k: v.detach().clone() for k, v in learner_tol.ttt_head.state_dict().items()}
+        rep_old = learner_tol.adapt_from_episodes([q_old], ttt_steps=2, policy_steps=2)
+        assert rep_old.promoted is False
+        assert rep_old.holdout_verified is False
+        assert rep_old.reason == "unverifiable:unverifiable_world_pred_scale"
+        for k, v in w_before.items():
+            assert torch.equal(v, learner_tol.ttt_head.state_dict()[k])
+
+        # New 'band' head stays 100% unaffected on old NPZ (no conversion needed!)
+        ev_b = audit_world_pred_scale_evidence(learner_band.ttt_head, q_old)
+        assert ev_b["needs_conversion"] is False and ev_b["priceable"] and ev_b["adaptable"]
+        fee_b = float(learner_band._compute_imagined_cost(q_old, h, p, torch.full((1, 1, 1), 1.0), 0, 1).detach())
+        assert np.isfinite(fee_b)
+
+    # 2. Lower-clamp boundary (scale=0.25, tol=1 -> band_over_tol=1.0) without raw_band_over_tol is also rejected
+    e = torch.ones(1, 1)
+    z = e * 0.0
+    rec_lo = FieldTelemetryRecorder(units="physical", action_source="confirmed_command")
+    for t in range(17):
+        x = build_obs(
+            y=-0.5 * e, prev_y=-0.5 * e, target=z, prev_target=z, lo=-0.25 * e, hi=0.25 * e, scale=0.25 * e, tol=e,
+            cv_mask=e, cv_is_tracked=z, cv_is_zone=e, cv_is_dv=z, cv_known=e, cv_age=z, cv_priority=e,
+            u=0.5 * e, prev_u=0.5 * e, u_lo=z, u_hi=e, slew=0.1 * e, mv_mask=e,
+            pairing=e[:, None], gain_sign=e, dt=e[0], units="physical",
+        )
+        rec_lo.record(x, z, step_index=t)
+    q_lo = rec_lo.build_episode()
+    q_lo.raw_band_over_tol = None
+    assert float(q_lo.band_over_tol[0, 0, 0]) == 1.0
+    ev_lo = audit_world_pred_scale_evidence(learner_tol.ttt_head, q_lo)
+    assert (not ev_lo["priceable"]) and (not ev_lo["adaptable"])
+    with pytest.raises(UnverifiableWorldPredScaleError):
+        learner_tol._compute_imagined_cost(q_lo, h, p, torch.ones(1, 1, 1), 0, 1)
+
+    # 3. Strictly interior legacy archive (band=4, tol=1 -> 1 < 4 < 200) is provably unclipped: priceable & adaptable!
+    rec_in = FieldTelemetryRecorder(units="physical", action_source="confirmed_command")
+    for t in range(17):
+        x = build_obs(
+            y=-5.0 * e, prev_y=-5.0 * e, target=z, prev_target=z, lo=-4.0 * e, hi=4.0 * e, scale=4.0 * e, tol=e,
+            cv_mask=e, cv_is_tracked=z, cv_is_zone=e, cv_is_dv=z, cv_known=e, cv_age=z, cv_priority=e,
+            u=0.5 * e, prev_u=0.5 * e, u_lo=z, u_hi=e, slew=0.1 * e, mv_mask=e,
+            pairing=e[:, None], gain_sign=e, dt=e[0], units="physical",
+        )
+        rec_in.record(x, z, step_index=t)
+    q_in = rec_in.build_episode()
+    q_in.raw_band_over_tol = None
+    ev_in = audit_world_pred_scale_evidence(learner_tol.ttt_head, q_in)
+    assert ev_in["priceable"] and ev_in["adaptable"] and ev_in["scale_source"] == "interior_band_over_tol"
+    fee_in = float(learner_tol._compute_imagined_cost(q_in, h, p, torch.ones(1, 1, 1), 0, 1).detach())
+    assert abs(fee_in - 0.04) < 1e-3
+
+    # 4. Mixed legacy archive: controlled zone CV interior (4.0) + DV clamped at lower bound (1.0):
+    #    explicitly distinguishes priceable=True vs adaptable=False!
+    e2 = torch.ones(1, 2)
+    z2 = torch.zeros(1, 2)
+    rec_mix = FieldTelemetryRecorder(units="physical", action_source="confirmed_command")
+    for t in range(17):
+        x = build_obs(
+            y=torch.tensor([[-5.0, 0.0]]), prev_y=torch.tensor([[-5.0, 0.0]]),
+            target=z2, prev_target=z2,
+            lo=torch.tensor([[-4.0, -1.0]]), hi=torch.tensor([[4.0, 1.0]]),
+            scale=torch.tensor([[4.0, 1.0]]), tol=e2,
+            cv_mask=e2, cv_is_tracked=z2, cv_is_zone=torch.tensor([[1.0, 0.0]]), cv_is_dv=torch.tensor([[0.0, 1.0]]),
+            cv_known=e2, cv_age=z2, cv_priority=e2,
+            u=0.5 * e, prev_u=0.5 * e, u_lo=z, u_hi=e, slew=0.1 * e, mv_mask=e,
+            pairing=torch.tensor([[[1.0], [0.0]]]), gain_sign=e, dt=e[0], units="physical",
+        )
+        rec_mix.record(x, z, step_index=t)
+    q_mix = rec_mix.build_episode()
+    q_mix.raw_band_over_tol = None
+    ev_mix = audit_world_pred_scale_evidence(learner_tol.ttt_head, q_mix)
+    assert ev_mix["priceable"] is True and ev_mix["adaptable"] is False
+    h2 = torch.zeros(1, 1, 2, 48)
+    p2 = torch.zeros(1, 1, 2, 1, 16)
+    fee_mix = float(learner_tol._compute_imagined_cost(q_mix, h2, p2, torch.ones(1, 1, 1), 0, 1).detach())
+    assert abs(fee_mix - 0.04) < 1e-3
+    rep_mix = learner_tol.adapt_from_episodes([q_mix], ttt_steps=1, policy_steps=1)
+    assert rep_mix.promoted is False and rep_mix.reason == "unverifiable:unverifiable_world_pred_scale"
+
+

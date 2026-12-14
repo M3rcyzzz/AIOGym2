@@ -32,7 +32,7 @@ import math
 import time
 from collections import deque
 from pathlib import Path
-from typing import Any, Optional, Sequence
+from typing import Any, Mapping, Optional, Sequence
 
 import numpy as np
 import torch
@@ -63,6 +63,7 @@ from aio.dev_val import (
     DEV_VAL_SPECS,
     DevValCache,
     build_ckpt_controller_factory,
+    canonicalize_policy_cfg,
     dev_eval_id,
     dev_val_scoring_spec,
     evaluate_dev_validation,
@@ -87,6 +88,7 @@ from aio.m2_net import (
     MF_M2,
     PipeRingCache,
     PolicyStateM2,
+    _clean_state_dict_m2,
     clone_expand_policy_state_m2,
     encode_public_obs_m2,
     save_aio_m2_ckpt,
@@ -96,9 +98,13 @@ from aio.m3_net import (
     AIOM3Controller,
     AIOM3Net,
     SurpriseCacheM3,
+    WORLD_PRED_UNITS_TOL,
     clone_expand_policy_state_m3,
+    migrate_aio_m3_world_pred_to_band,
+    resolve_aio_m3_policy_cfg,
     save_aio_m3_ckpt,
     snapshot_policy_state_m3,
+    validate_aio_m3_world_pred_units,
 )
 from aio.nodiff_env import AsyncBatchPrefetcher, ReadyBatch, assert_zero_leakage
 from aio.train import MuonAdamW
@@ -2129,12 +2135,16 @@ def train_base_step_m2(
                 a_ex_sl = _safe_zero(ep["a_exec"][b_sl, t0:t1].to(device=device, dtype=torch.float32), mm > 0.5)
                 w_pred = policy.predict_public_world(h_cv, z_pair, a_ex_sl, cm_sl, mm)
                 yt_f = ep["yt_bandf"][b_sl].to(device=device, dtype=torch.float32)
-                wp_units = str(getattr(getattr(policy, "world_pred", None), "output_units", "band")).strip().lower()
-                tob_raw_sl = (
-                    ep["tol_over_band"][b_sl, t0:t1].to(device=device, dtype=torch.float32)
-                    if (wp_units == "band" and "tol_over_band" in ep)
-                    else None
-                )
+                wp_units = validate_aio_m3_world_pred_units(policy, label="train_base_step_m2(policy)")
+                if wp_units == "band":
+                    if "tol_over_band" not in ep:
+                        raise KeyError(
+                            "M.3 policy with world_pred_units='band' requires ep['tol_over_band'] "
+                            "for observation-bandwidth world_pred supervision"
+                        )
+                    tob_raw_sl = ep["tol_over_band"][b_sl, t0:t1].to(device=device, dtype=torch.float32)
+                else:
+                    tob_raw_sl = None
                 T_e = int(ep["T"])
                 wp_losses = []
                 for hi_w, h_off_w in enumerate((1, 4, 16)):
@@ -3192,6 +3202,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--quiet-hours", type=str, default="")
     ap.add_argument("--quiet-eval-margin-min", type=float, default=20.0)
     ap.add_argument("--resume-from-ema", action="store_true", default=False)
+    ap.add_argument(
+        "--migrate-world-pred-to-band",
+        action="store_true",
+        default=False,
+        help="Explicitly migrate a resumed legacy M.3 'tol' world_pred head to 'band' by resetting world_pred on policy & EMA and clearing its optimizer state.",
+    )
     ap.add_argument("--reset-iter", action="store_true", default=False)
     ap.add_argument("--reset-best", action="store_true", default=False)
     ap.add_argument("--seed", type=int, default=20261301)
@@ -3239,15 +3255,46 @@ def main(argv: Optional[list[str]] = None) -> int:
     rng = torch.Generator().manual_seed(args.seed + 19)
     assert_zero_leakage(seed=None)
 
-    net_cls = AIOM3Net if str(args.arch).lower() == "m3" else AIOM2Net
-    save_fn = save_aio_m3_ckpt if str(args.arch).lower() == "m3" else save_aio_m2_ckpt
-    policy = net_cls(
-        d=args.d, n_layers=args.layers, n_heads=args.heads, d_pair=args.d_pair, n_plan_iters=args.plan_iters
-    ).to(device)
+    is_m3_cli = str(args.arch).lower() == "m3"
+    net_cls = AIOM3Net if is_m3_cli else AIOM2Net
+    save_fn = save_aio_m3_ckpt if is_m3_cli else save_aio_m2_ckpt
+    resumed_ck: Optional[dict[str, Any]] = None
+    if args.resume:
+        resumed_ck = torch.load(args.resume, map_location=device, weights_only=False)
+        ck_arch = str(resumed_ck.get("arch", "")).strip()
+        if ck_arch and (("m3" in ck_arch.lower()) != is_m3_cli):
+            raise ValueError(
+                f"--resume checkpoint arch={ck_arch!r} does not match --arch={args.arch!r}"
+            )
+        if "policy_cfg" in resumed_ck and isinstance(resumed_ck["policy_cfg"], Mapping):
+            pol_cfg = (
+                resolve_aio_m3_policy_cfg(
+                    resumed_ck["policy_cfg"],
+                    from_checkpoint=True,
+                    ckpt_arch=ck_arch or None,
+                )
+                if is_m3_cli
+                else canonicalize_policy_cfg(resumed_ck["policy_cfg"], is_m3=False)
+            )
+        else:
+            pol_cfg = {
+                "d": args.d,
+                "n_layers": args.layers,
+                "n_heads": args.heads,
+                "d_pair": args.d_pair,
+                "n_plan_iters": args.plan_iters,
+            }
+            if is_m3_cli:
+                pol_cfg["world_pred_units"] = WORLD_PRED_UNITS_TOL
+        policy = net_cls(**pol_cfg).to(device)
+    else:
+        policy = net_cls(
+            d=args.d, n_layers=args.layers, n_heads=args.heads, d_pair=args.d_pair, n_plan_iters=args.plan_iters
+        ).to(device)
     policy_ema = copy.deepcopy(policy).to(device)
     for p in policy_ema.parameters():
         p.requires_grad_(False)
-    aux = AuxWorldHeadsM2(d=args.d, d_pair_in=args.d_pair).to(device)
+    aux = AuxWorldHeadsM2(d=policy.d, d_pair_in=policy.d_pair).to(device)
     opt = build_muon_adamw_m2(
         policy, aux, lr=args.lr, muon_lr_mult=args.muon_lr_mult, routing_lr_mult=args.routing_lr_mult, opt_kind=args.opt
     )
@@ -3285,16 +3332,17 @@ def main(argv: Optional[list[str]] = None) -> int:
     total_env_steps = 0
     meta_r: dict[str, Any] = {}
     legacy_best_dev_history: list[dict[str, Any]] = []
+    world_pred_migration: Optional[dict[str, Any]] = None
     dev_val_cache = DevValCache(steps=int(args.dev_val_steps))
     rescore_rows: list[dict[str, Any]] = []
-    if args.resume:
-        ck = torch.load(args.resume, map_location=device, weights_only=False)
-        pol_src = ck.get("policy_ema", ck["policy"]) if args.resume_from_ema else ck["policy"]
-        ema_src = ck.get("policy_ema", ck["policy"])
+    if resumed_ck is not None:
+        ck = resumed_ck
+        pol_src = _clean_state_dict_m2(ck.get("policy_ema", ck["policy"]) if args.resume_from_ema else ck["policy"])
+        ema_src = _clean_state_dict_m2(ck.get("policy_ema", ck["policy"]))
         policy.load_state_dict(pol_src, strict=True)
         policy_ema.load_state_dict(ema_src, strict=True)
         if "aux" in ck:
-            aux.load_state_dict(ck["aux"])
+            aux.load_state_dict(_clean_state_dict_m2(ck["aux"]))
         if "opt" in ck and not args.resume_from_ema:
             saved_mults = [pg.get("lr_mult", 1.0) for pg in opt.param_groups]
             try:
@@ -3305,6 +3353,22 @@ def main(argv: Optional[list[str]] = None) -> int:
                 print(f"[{args.name}] Optimizer group layout changed ({exc}); starting fresh opt state.", flush=True)
         meta_r = dict(ck.get("meta") or {})
         start_iter = 0 if args.reset_iter else int(meta_r.get("iter", 0))
+        if isinstance(meta_r.get("world_pred_migration"), Mapping):
+            world_pred_migration = dict(meta_r["world_pred_migration"])
+        if is_m3_cli:
+            validate_aio_m3_world_pred_units(policy, label="resumed policy")
+            validate_aio_m3_world_pred_units(policy_ema, label="resumed policy_ema")
+            if args.migrate_world_pred_to_band:
+                world_pred_migration = migrate_aio_m3_world_pred_to_band(
+                    policy,
+                    policy_ema=policy_ema,
+                    opt=opt,
+                    at_iter=start_iter,
+                )
+                print(
+                    f"[{args.name}] Explicit world_pred migration: {world_pred_migration}",
+                    flush=True,
+                )
         if not args.reset_best and args.eval_every > 0:
             best_main_id = bench_eval_id(Path(args.refs_dir), eval_suites)
             best_main = resume_best(meta_r, "best_main", best_main_id)
@@ -3328,8 +3392,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             verbose=True,
         )
         total_env_steps = 0 if args.reset_iter else int(meta_r.get("env_steps", 0))
+        wp_tag = f" world_pred_units={policy.world_pred_units}" if is_m3_cli else ""
         print(
-            f"[{args.name}] Resumed {args.resume} iter={start_iter} best_main={best_main:+.2f} "
+            f"[{args.name}] Resumed {args.resume} iter={start_iter}{wp_tag} best_main={best_main:+.2f} "
             f"best_dev={best_dev:+.2f} ({DEV_VAL_PROTOCOL}) select_by={args.select_by}",
             flush=True,
         )
@@ -3667,6 +3732,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                         "dev_scoring": dev_scoring_cfg,
                         "dev_val_steps": args.dev_val_steps,
                         "legacy_best_dev_history": legacy_best_dev_history,
+                        **({"world_pred_migration": world_pred_migration} if world_pred_migration is not None else {}),
                     },
                 )
 
@@ -3710,6 +3776,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     "suites": dv_res,
                     "dev_audit": copy.deepcopy(dev_val_cache.last_audit),
                     "legacy_best_dev_history": legacy_best_dev_history,
+                    **({"world_pred_migration": world_pred_migration} if world_pred_migration is not None else {}),
                 }
                 eval_f.write(json.dumps(dv_row) + "\n")
                 eval_f.flush()
@@ -3788,6 +3855,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     "suites": ev,
                     "classical_pathologies": classical,
                     "legacy_best_dev_history": legacy_best_dev_history,
+                    **({"world_pred_migration": world_pred_migration} if world_pred_migration is not None else {}),
                 }
                 eval_f.write(json.dumps(ev_row) + "\n")
                 eval_f.flush()
