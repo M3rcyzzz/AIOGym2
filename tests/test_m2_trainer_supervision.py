@@ -1,0 +1,530 @@
+"""Regression tests for M.2/M.3 teacher supervision, termination masking, and chunk invariance.
+
+Covers:
+  - #226: Decoupled fixed-horizon dynamic supervision invariant to batch-neighbor planning horizon.
+  - #227: Global-batch denominators & per-unit active-branch masking in `train_tree_rl_step_m2`.
+  - #228: Safe-first AWR winner selection & alive-only PPO advantages / post-termination masking.
+  - #233: Explicit `alive_before` / `first_term_k` / `term_cause`, NaN-safe dead-suffix masking,
+          future-endpoint masking across terminations, and empty-step optimizer skip in base training.
+  - #234: Exact global-batch denominators & permutation/micro-batch invariance in `train_base_step_m2`.
+  - #239: Unclamped matched-horizon matched-start Hold verification & separated post-probe eligibility.
+  - #246: Scale-consistent DMC query bound to linearization `sr.scale0` metadata.
+"""
+from __future__ import annotations
+
+import copy
+from copy import deepcopy
+
+import pytest
+import torch
+
+import hflash
+import aio.m2_env as m2_env
+import aio.m2_train as m2_train
+from aio.m2_env import AdaptiveCausalOracleM2
+from aio.m2_net import AIOM2Net, AuxWorldHeadsM2, CF_M2, MF_M2, encode_public_obs_m2
+from aio.m3_net import AIOM3Net
+from aio.m2_train import (
+    ReadyBatch,
+    _score_and_select_tree_branches_m2,
+    collect_base_and_tree_m2,
+    train_base_step_m2,
+    train_tree_rl_step_m2,
+)
+from hflash.bench.suites import build_suite_batches
+from hflash.control.dmc import step_responses
+from hflash.core.types import L_FAIL
+from hflash.plants.mech_builder import build_mech
+
+
+def _tiny_m2(seed: int = 32791) -> AIOM2Net:
+    torch.manual_seed(seed)
+    return AIOM2Net(
+        d=48, n_layers=4, n_heads=4, d_pair=16, n_plan_iters=2, window=96, lags=(1, 2, 4, 8, 16), max_lag=16
+    ).eval()
+
+
+def _tiny_m3(seed: int = 32791) -> AIOM3Net:
+    torch.manual_seed(seed)
+    return AIOM3Net(
+        d=48, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2, window=96, lags=(1, 2, 4, 8, 16), max_lag=16
+    ).eval()
+
+
+def _flat_grads(module: torch.nn.Module) -> torch.Tensor:
+    return torch.cat([
+        (p.grad.detach().reshape(-1) if p.grad is not None else torch.zeros_like(p).reshape(-1))
+        for p in module.parameters()
+    ])
+
+
+def test_226_dynamic_supervision_invariant_to_neighbor_horizon() -> None:
+    """#226: Switching a batch neighbor from short to long dead-time must not alter unit 0 targets."""
+    torch.set_num_threads(1)
+    cpu = torch.device("cpu")
+    b, = build_suite_batches("synth-48x20", n_units=16, n_windows=1, seed=503001, device="cpu")
+
+    def run(neighbor: int):
+        q = b.select_units(torch.tensor([2, neighbor]))
+        s = hflash.reset(q)
+        teacher = AdaptiveCausalOracleM2(horizon=80)
+        fixed = AdaptiveCausalOracleM2(horizon=128)
+        fixed.reset(q)
+        fixed._sr = step_responses(q.freeze_at(0), seg=0, k=0, horizon=128, state=s, apply_public_perm=False)
+        z = torch.zeros(2, q.nmv, dtype=q.dtype)
+        for t in range(13):
+            obs = hflash.observe(q, s, t, units="normalized", unpaired=False)
+            teacher.ensure_linearized(q, s, t)
+            if t < 12:
+                s, _ = hflash.step(q, s, z, t, guard_mode="fixed")
+        _, _, _, cm, mm, sign = encode_public_obs_m2(obs, z, device=cpu, dtype=torch.float32, units="normalized")
+        assert cm[0, 41] * mm[0, 5] == 1
+        g_t, p_t, r_t = teacher.extract_step_response_targets(q, sign, mm, 12)
+        g_f, p_f, r_f = fixed.extract_step_response_targets(q, sign, mm, 12)
+        return (g_t[0], p_t[0], r_t[0]), (g_f[0], p_f[0], r_f[0])
+
+    (g1, p1, r1), (gf1, pf1, rf1) = run(1)
+    (g0, p0, r0), (gf0, pf0, rf0) = run(0)
+
+    # Full unit-0 tensors must agree across neighbor [2,1] vs [2,0] and match fixed L=128
+    torch.testing.assert_close(g1, g0, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(p1, p0, atol=1e-4, rtol=1e-4)
+    assert torch.equal(r1, r0)
+    torch.testing.assert_close(g1, gf1, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(p1, pf1, atol=1e-4, rtol=1e-4)
+    assert torch.equal(r1, rf1)
+    # Exact channel from #226
+    assert abs(g1[41, 5].item() - g0[41, 5].item()) < 1e-5
+    assert r1[41, 5].item() == 0.0 and r0[41, 5].item() == 0.0
+
+
+def test_227_tree_rl_micro_units_permutation_and_active_branch_isolation() -> None:
+    """#227: Tree RL gradients and losses must be invariant to micro_units, branch chunking, and unit order."""
+    torch.set_num_threads(1)
+    cpu = torch.device("cpu")
+
+    class Scalar(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.theta = torch.nn.Parameter(torch.zeros(()))
+
+        def forward_seq(self, cv, mv, pair, cm, mm, **kw):
+            return self.theta.expand_as(mm), torch.zeros_like(mm), None, None, None, None
+
+    class NoUpdate:
+        def zero_grad(self, **kw) -> None:
+            pass
+
+        def step(self) -> None:
+            pass
+
+    def grad_scalar(chunk: int, ppo: bool, gap: float, awr: float) -> float:
+        p = Scalar()
+        B, K, T = 2, 7, 16
+        d = (B, K, T)
+        x = torch.zeros(*d, 1)
+        x[:, 1, :, 0] = torch.tensor([[0.06], [-0.03]])
+        adv = torch.zeros(*d)
+        adv[:, 1], adv[:, 2] = 1.0, -1.0
+        rec = dict(
+            k0=0, H=T, credit_len=T, t_credit_w=torch.ones(T),
+            Bf=B, K_pol=K, n_ppo_br=4, idx_b=torch.arange(B),
+            cv_obs=torch.zeros(*d, 1, CF_M2), mv_obs=torch.zeros(*d, 1, MF_M2),
+            pair=torch.ones(*d, 1, 1), cm=torch.ones(*d, 1), mm=torch.ones(*d, 1),
+            a_raw=x, a_exec=x.tanh(), old_lp=torch.zeros(*d), adv=adv,
+            best_g=torch.ones(B, dtype=torch.long),
+            gap_w=torch.tensor([1.0, gap]), awr_w=torch.tensor([1.0, awr]),
+        )
+        train_tree_rl_step_m2(
+            p, Scalar(), NoUpdate(), dict(ncv=1, nmv=1), rec,
+            micro_units=chunk, ppo_coef=float(ppo), awr_coef=float(not ppo),
+            kl_coef=0.0, std_anchor_coef=0.0, snap_old_lp=True, cache_ema=False,
+            amp=False, device=cpu,
+        )
+        return float(p.theta.grad.item())
+
+    for ppo, gap, awr in [(True, 1.0, 1.0), (True, 6.0, 1.0), (False, 1.0, 1.0), (False, 6.0, 1.0), (False, 1.0, 2.2)]:
+        g1 = grad_scalar(1, ppo, gap, awr)
+        g2 = grad_scalar(2, ppo, gap, awr)
+        assert abs(g1 - g2) < 1e-6, f"Mismatch for ppo={ppo}, gap={gap}, awr={awr}: {g1} vs {g2}"
+
+    # Full AIOM2Net test: distinct winning branches per unit, KL + std_anchor enabled, uneven chunks & permutation
+    B, K, T, ncv, nmv = 5, 7, 16, 4, 2
+    g_rng = torch.Generator().manual_seed(12345)
+    base_pol = _tiny_m2(77)
+    base_ema = _tiny_m2(88)
+    mm = torch.ones(B, K, T, nmv)
+    mm[0, :, :, 1] = 0.0  # different active MV counts
+    alive = torch.ones(B, K, T, dtype=torch.bool)
+    alive[2, 1, 9:] = False  # early termination on unit 2 branch 1
+    alive[4, 4, 12:] = False  # early termination on unit 4 branch 4
+    a_raw = torch.randn(B, K, T, nmv, generator=g_rng) * 0.3
+    adv = torch.randn(B, K, T, generator=g_rng)
+    adv[:, 0, :] = 0.0
+    adv[:, 4:, :] = 0.0
+    adv = torch.where(alive, adv, torch.zeros_like(adv))
+    rec_full = dict(
+        k0=0, H=T, credit_len=T, t_credit_w=torch.linspace(1.0, 0.5, T),
+        Bf=B, K_pol=K, n_ppo_br=4, idx_b=torch.arange(B),
+        cv_obs=torch.randn(B, K, T, ncv, CF_M2, generator=g_rng) * 0.2,
+        mv_obs=torch.randn(B, K, T, nmv, MF_M2, generator=g_rng) * 0.2,
+        pair=torch.ones(B, K, T, ncv, nmv),
+        cm=torch.ones(B, K, T, ncv),
+        mm=mm,
+        a_raw=a_raw,
+        a_exec=a_raw.tanh() * mm,
+        old_lp=torch.zeros(B, K, T),
+        alive_before=alive,
+        adv=adv,
+        best_g=torch.tensor([4, 5, 1, 6, 0], dtype=torch.long),
+        gap_w=torch.tensor([1.0, 4.5, 2.2, 6.0, 1.3]),
+        awr_w=torch.tensor([1.8, 0.0, 2.2, 0.7, 0.0]),
+    )
+    perm = [3, 0, 4, 1, 2]
+
+    def run_tree(ids: list[int], mu: int, br_chunk: int, poison_dead_nan: bool = False):
+        rec_p = {}
+        for k, v in rec_full.items():
+            if torch.is_tensor(v) and v.ndim >= 1 and v.shape[0] == B:
+                rec_p[k] = v[ids].clone()
+            else:
+                rec_p[k] = v.clone() if torch.is_tensor(v) else v
+        if poison_dead_nan:
+            dead_m = ~rec_p["alive_before"]
+            rec_p["cv_obs"] = torch.where(dead_m[..., None, None], torch.full_like(rec_p["cv_obs"], float("nan")), rec_p["cv_obs"])
+            rec_p["a_raw"] = torch.where(dead_m[..., None], torch.full_like(rec_p["a_raw"], float("nan")), rec_p["a_raw"])
+            rec_p["a_exec"] = torch.where(dead_m[..., None], torch.full_like(rec_p["a_exec"], float("nan")), rec_p["a_exec"])
+            rec_p["adv"] = torch.where(dead_m, torch.full_like(rec_p["adv"], float("nan")), rec_p["adv"])
+        pol = copy.deepcopy(base_pol)
+        ema = copy.deepcopy(base_ema)
+        opt = torch.optim.SGD(pol.parameters(), lr=0.0)
+        stats = train_tree_rl_step_m2(
+            pol, ema, opt, dict(ncv=ncv, nmv=nmv), rec_p,
+            micro_units=mu, max_branch_chunk=br_chunk,
+            ppo_coef=0.45, awr_coef=0.65, kl_coef=0.22, std_anchor_coef=0.06,
+            snap_old_lp=True, active_branches_only=True, cache_ema=False,
+            amp=False, device=cpu,
+        )
+        return stats, _flat_grads(pol)
+
+    ref_s, ref_g = run_tree(list(range(B)), mu=5, br_chunk=7)
+    for ids, mu, bc, pnan in [
+        (list(range(B)), 1, 2, False),
+        (list(range(B)), 2, 1, False),
+        (list(range(B)), 3, 4, False),
+        (perm, 1, 2, False),
+        (perm, 2, 3, False),
+        (list(range(B)), 2, 2, True),
+    ]:
+        s, g = run_tree(ids, mu=mu, br_chunk=bc, poison_dead_nan=pnan)
+        assert torch.isfinite(g).all()
+        rel = float((g - ref_g).norm().item() / max(1e-8, float(ref_g.norm().item())))
+        assert rel < 1e-5, f"Tree grad mismatch (mu={mu}, bc={bc}, nan={pnan}): rel={rel}"
+        for k in ("l_ppo", "l_awr", "l_kl", "rl_gn"):
+            assert abs(s[k] - ref_s[k]) < 1e-4, f"{k} mismatch: {s[k]} vs {ref_s[k]}"
+
+    # All-dead tree record must skip opt.step() completely (even under AdamW with weight_decay!)
+    rec_dead = {k: (v.clone() if torch.is_tensor(v) else v) for k, v in rec_full.items()}
+    rec_dead["alive_before"] = torch.zeros_like(alive)
+    pol_d = copy.deepcopy(base_pol)
+    before_w = [p.detach().clone() for p in pol_d.parameters()]
+    opt_d = torch.optim.AdamW(pol_d.parameters(), lr=1e-2, weight_decay=0.1)
+    st_d = train_tree_rl_step_m2(
+        pol_d, copy.deepcopy(base_ema), opt_d, dict(ncv=ncv, nmv=nmv), rec_dead,
+        micro_units=1, snap_old_lp=True, cache_ema=False, amp=False, device=cpu,
+    )
+    assert st_d["rl_gn"] == 0.0 and st_d["skipped_step"] == 1.0
+    for b_p, a_p in zip(before_w, pol_d.parameters()):
+        assert torch.equal(b_p, a_p)
+
+
+def test_228_safe_first_winner_and_post_termination_advantage_masking() -> None:
+    """#228: Tripped branches never win AWR; post-termination actions receive zero PPO advantage."""
+    Bf, K, K_pol, H_f = 4, 8, 7, 160
+    br_losses = torch.full((Bf, K, H_f), 7.0)
+    br_losses[:, 0] = 4.0
+    br_losses[:, 7] = 1.0
+    br_dead = torch.zeros(Bf, K, dtype=torch.float32)
+    alive_pol = torch.ones(Bf, K_pol, H_f, dtype=torch.bool)
+
+    # Unit 0: late trip on branch 1 at t=159 (lower mean loss 3.22 < 4.0), det is safe -> must NOT win!
+    br_dead[0, 1] = 1.0
+    br_losses[0, 1, :159] = 0.1
+    br_losses[0, 1, 159:] = L_FAIL
+
+    # Unit 1: early trip on branch 1 at t=20 -> t=20 gets negative adv, t=21..credit_len get exact 0.0
+    br_dead[1, 1] = 1.0
+    br_losses[1, 1, :20] = 0.1
+    br_losses[1, 1, 20:] = L_FAIL
+    alive_pol[1, 1, 21:] = False
+    # Make branch 2 slightly better than branch 3 after t=20 so living-branch PPO contrast is verified
+    br_losses[1, 2, :] = 6.0
+    br_losses[1, 3, :] = 8.0
+
+    # Unit 2: ALL policy branches trip -> won=False, awr_w=0.0
+    br_dead[2, :K_pol] = 1.0
+    br_losses[2, :K_pol, 40:] = L_FAIL
+    alive_pol[2, :K_pol, 41:] = False
+
+    # Unit 3: det trips late (mean 3.22), Safe-Hold (g=5) stays safe (mean 4.0) -> Safe-Hold rescues!
+    br_dead[3, 0] = 1.0
+    br_losses[3, 0, :159] = 0.1
+    br_losses[3, 0, 159:] = L_FAIL
+    br_dead[3, 1:5] = 1.0
+    br_losses[3, 1:5, 50:] = L_FAIL
+    alive_pol[3, 1:5, 51:] = False
+    br_losses[3, 5, :] = 4.0
+    br_dead[3, 6] = 1.0
+    br_losses[3, 6, 50:] = L_FAIL
+
+    sel = _score_and_select_tree_branches_m2(
+        br_losses, br_dead, alive_pol,
+        hs_f=torch.full((Bf,), 10.0),
+        hold_fork_raw=torch.full((Bf,), 10.0),
+        told_bf=torch.ones(Bf, dtype=torch.bool),
+        K_pol=K_pol, n_ppo_br=4, gentle_g=4, hold_g=5, hyb_g=6,
+        tail_mask_steps=64, gamma=0.992,
+    )
+    # Unit 0: late-tripping branch 1 rejected
+    assert sel["best_g"][0].item() == 0
+    assert sel["trip_best"][0].item() == 0.0
+    assert not bool(sel["won"][0].item())
+    assert sel["awr_w"][0].item() == 0.0
+
+    # Unit 1: action 20 receives negative adv, t=21..credit_len-1 are identically 0, living branches 2 & 3 still contrast
+    cl = sel["credit_len"]
+    assert cl == 107
+    assert sel["adv_full"][1, 1, 20].item() < -0.5
+    assert int(torch.count_nonzero(sel["adv_full"][1, 1, 21:cl]).item()) == 0
+    assert sel["adv_full"][1, 2, 25].item() > 0.0 and sel["adv_full"][1, 3, 25].item() < 0.0
+
+    # Unit 2: all-failed -> no AWR winner
+    assert not bool(sel["won"][2].item()) and sel["awr_w"][2].item() == 0.0
+
+    # Unit 3: Safe-Hold rescues late-tripping det
+    assert sel["best_g"][3].item() == 5
+    assert bool(sel["won"][3].item()) and bool(sel["saved_trip"][3].item())
+    assert sel["awr_w"][3].item() == pytest.approx(2.2)
+
+
+def test_233_base_training_dead_suffix_nan_masking_and_empty_chunk_skip() -> None:
+    """#233: Perturbing/NaN-ing post-trip suffix leaves gradients identical; all-dead chunk skips opt.step()."""
+    torch.set_num_threads(1)
+    cpu = torch.device("cpu")
+    B, T, seed = 8, 160, 51170920
+    p = _tiny_m2(32791)
+    with torch.no_grad():
+        p.planner.delta_mu[-1][-1].bias.fill_(1.0)
+    q = build_mech(B, seed=seed, plants=("excstr",), dims=(12, 5, 2, 2), device="cpu", permute_slots=True, stratified=True)
+    batch = ReadyBatch(batch=q, teacher=None, dims=(12, 5), is_mech=True, seed=seed, stay_windows=1, unpaired=torch.zeros(B, dtype=torch.bool))
+    torch.manual_seed(seed + 9933)
+    ep = collect_base_and_tree_m2(
+        batch, p, steps=T, device=cpu, amp=False, mode="policy", pair_drop_prob=0.0,
+        do_tree=False, rng=torch.Generator().manual_seed(seed + 9936), sim_device="cpu",
+    )
+    first = ep["first_term_k"]
+    assert first.tolist() == [160, 160, 79, 160, 66, 160, 153, 160]
+    assert ep["term_cause"].tolist() == [0, 0, 1, 0, 1, 0, 1, 0]
+    t_ar = torch.arange(T)
+    post = t_ar[None, :] > first[:, None]
+    assert torch.equal(ep["alive_before"], ~post)
+
+    width = 24
+    s_pick = next(s for s in range(200) if (torch.manual_seed(s) and int(torch.randint(0, T - width + 1, (1,))) >= 80))
+
+    def run_grad(policy_proto: torch.nn.Module, edit_mode: str):
+        torch.manual_seed(91)
+        net = copy.deepcopy(policy_proto)
+        aux = AuxWorldHeadsM2(d=48, d_pair_in=16)
+        opt = torch.optim.SGD([*net.parameters(), *aux.parameters()], lr=0.0)
+        z = {k: (v.clone() if torch.is_tensor(v) else v) for k, v in ep.items()}
+        if edit_mode == "ones":
+            z["oracle_can"] = torch.where(post[..., None], torch.ones_like(ep["oracle_can"]), ep["oracle_can"])
+            z["yt_bandf"] = torch.where(post[..., None], torch.full_like(ep["yt_bandf"], 999.0), ep["yt_bandf"])
+        elif edit_mode == "nan":
+            for key in ("oracle_can", "oracle_plan", "cv_obs", "mv_obs", "err_true", "dy_true", "yt_bandf", "keff", "sprof"):
+                t_v = ep[key]
+                m = post.view(B, T, *([1] * (t_v.ndim - 2)))
+                z[key] = torch.where(m, torch.full_like(t_v, float("nan")), t_v)
+        torch.manual_seed(s_pick)
+        r = train_base_step_m2(
+            net, copy.deepcopy(policy_proto), aux, opt, z,
+            chunk_len=width, micro_batch=B, oracle_coef=1.0, world_coef=1.0, tr_coef=0.0,
+            amp=False, device=cpu,
+        )
+        return r, _flat_grads(net), _flat_grads(aux)
+
+    # Verify both AIOM2Net and AIOM3Net (covers M.3 surprise & predict_public_world endpoint masking)
+    for proto in (p, _tiny_m3(32791)):
+        r0, gn0, ga0 = run_grad(proto, "orig")
+        r1, gn1, ga1 = run_grad(proto, "ones")
+        rn, gnn, gan = run_grad(proto, "nan")
+        assert torch.isfinite(gnn).all() and torch.isfinite(gan).all()
+        torch.testing.assert_close(gn0, gn1, atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(gn0, gnn, atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(ga0, ga1, atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(ga0, gan, atol=1e-6, rtol=1e-6)
+        assert abs(r0["l_orc"] - rn["l_orc"]) < 1e-6 and abs(r0["l_world"] - rn["l_world"]) < 1e-6
+
+    # All-dead chunk must skip opt.step() so AdamW momentum & weight decay never touch weights!
+    z_dead = {k: (v.clone() if torch.is_tensor(v) else v) for k, v in ep.items()}
+    z_dead["alive_before"] = torch.zeros_like(ep["alive_before"])
+    net_d = copy.deepcopy(p)
+    aux_d = AuxWorldHeadsM2(d=48, d_pair_in=16)
+    opt_d = torch.optim.AdamW([*net_d.parameters(), *aux_d.parameters()], lr=1e-2, weight_decay=0.1)
+    before_w = [q_p.detach().clone() for q_p in [*net_d.parameters(), *aux_d.parameters()]]
+    r_d = train_base_step_m2(
+        net_d, copy.deepcopy(p), aux_d, opt_d, z_dead,
+        chunk_len=width, micro_batch=2, oracle_coef=1.0, world_coef=1.0, tr_coef=0.1,
+        amp=False, device=cpu,
+    )
+    assert r_d["gn"] == 0.0 and r_d["skipped_step"] == 1.0
+    for b_p, a_p in zip(before_w, [*net_d.parameters(), *aux_d.parameters()]):
+        assert torch.equal(b_p, a_p)
+
+
+def test_234_base_training_micro_batch_and_permutation_invariance() -> None:
+    """#234: Base training gradients and logged losses must match across micro_batch 1/2/3/8 and permutations."""
+    torch.set_num_threads(1)
+    cpu = torch.device("cpu")
+    p = _tiny_m2(32791)
+    seed = 51170821
+    q, = build_suite_batches("synth-12x5", n_units=8, n_windows=1, seed=seed, device="cpu")
+    b = ReadyBatch(batch=q, teacher=None, dims=(12, 5), is_mech=False, seed=seed, stay_windows=1, unpaired=torch.zeros(8, dtype=torch.bool))
+    torch.manual_seed(seed + 9933)
+    ep = collect_base_and_tree_m2(
+        b, p, steps=160, device=cpu, amp=False, mode="policy", pair_drop_prob=0.0,
+        do_tree=True, n_forks=1, fork_batch=8, fork_horizon=160, fork_k=8, gamma=0.992,
+        skip_easy_tree_thresh=0.0, rng=torch.Generator().manual_seed(seed + 9936), sim_device="cpu",
+    )
+    # Also force an empty tail micro-batch scenario by zeroing one unit's gate
+    ep["oracle_gate"] = ep["oracle_gate"].clone()
+    ep["oracle_gate"][3] = 0.0
+
+    def run(ids: list[int], mb: int, orc_c: float, w_c: float):
+        z = {
+            k: (v[ids] if torch.is_tensor(v) and v.ndim and v.shape[0] == 8 else v)
+            for k, v in ep.items()
+            if k != "tree_records"
+        }
+        torch.manual_seed(8181)
+        net = copy.deepcopy(p)
+        aux = AuxWorldHeadsM2(d=48, d_pair_in=16)
+        opt = torch.optim.SGD([*net.parameters(), *aux.parameters()], lr=0.0)
+        torch.manual_seed(9872)
+        r = train_base_step_m2(
+            net, copy.deepcopy(p), aux, opt, z,
+            chunk_len=24, micro_batch=mb, oracle_coef=orc_c, world_coef=w_c, tr_coef=0.0,
+            amp=False, device=cpu,
+        )
+        return r, _flat_grads(net), _flat_grads(aux)
+
+    a = list(range(8))
+    b_perm = [0, 2, 4, 6, 1, 3, 5, 7]
+    for orc_c, w_c in ((1.0, 0.0), (0.0, 1.0), (1.0, 1.0)):
+        r_ref, gn_ref, ga_ref = run(a, 8, orc_c, w_c)
+        for ids, mb in [(a, 1), (a, 2), (a, 3), (b_perm, 2), (b_perm, 3), (b_perm, 8)]:
+            r, gn, ga = run(ids, mb, orc_c, w_c)
+            rel_n = float((gn - gn_ref).norm().item() / max(1e-8, float(gn_ref.norm().item())))
+            rel_a = float((ga - ga_ref).norm().item() / max(1e-8, float(ga_ref.norm().item()))) if w_c > 0 else 0.0
+            assert rel_n < 1e-5, f"net grad drift (orc={orc_c}, w={w_c}, mb={mb}): {rel_n}"
+            assert rel_a < 1e-5, f"aux grad drift (orc={orc_c}, w={w_c}, mb={mb}): {rel_a}"
+            for key in ("gn", "l_orc", "l_world", "l_plan", "l_sprof", "l_rhp", "act_rms", "std_mean"):
+                assert abs(r[key] - r_ref[key]) < 1e-4, f"{key} mismatch: {r[key]} vs {r_ref[key]}"
+
+
+def test_239_unclamped_matched_horizon_hold_verification() -> None:
+    """#239: Teacher verification uses unclamped matched-horizon Hold & matched-state post-probe Hold."""
+    torch.set_num_threads(1)
+    cpu = torch.device("cpu")
+    B, T, seed = 32, 360, 54001000
+    b = hflash.build(B, seed=seed, dims="12x5", family="standard_v2", device="cpu")
+    blind = torch.arange(B) % 2 == 1
+    q = ReadyBatch(b, None, (12, 5), False, seed, 1, blind)
+    torch.manual_seed(1751)
+    ep = collect_base_and_tree_m2(
+        q, torch.nn.Identity(), device=cpu, steps=T, amp=False,
+        mode="oracle_noisy", do_tree=False, sim_device="cpu",
+        rng=torch.Generator().manual_seed(2386),
+    )
+    # Unit 2 (told): true 360-step Hold is ~0.08151 (< 0.5 clamp floor); worse-than-Hold noisy teacher must FAIL!
+    assert float(ep["hold_full_raw"][2].item()) < 0.10
+    assert not bool(ep["oracle_verified"][2].item())
+    assert not bool(ep["oracle_full_verified"][2].item())
+    assert float(ep["oracle_gate"][2].item()) == 0.0
+
+    # Unit 13 (blind): true 360-step Hold ~5.496 and matched-state post-probe Hold ~75.42 -> must PASS!
+    assert float(ep["hold_full_raw"][13].item()) > 5.0
+    assert float(ep["hold_post_cont_raw"][13].item()) > 50.0
+    assert bool(ep["oracle_verified"][13].item())
+    assert bool(ep["oracle_post_verified"][13].item())
+    assert bool(ep["oracle_full_verified"][13].item())
+    assert float(ep["oracle_gate"][13].item()) == 1.0
+
+
+def test_246_scale_consistent_oracle_query_on_zone_width_change() -> None:
+    """#246: Reused DMC solver must divide free response and bounds by linearization scale0, not live scale."""
+    torch.set_num_threads(1)
+    cpu = torch.device("cpu")
+    seed, B, i_u = 54088700, 8, 3
+    b = hflash.build(B, seed=seed, dims="12x5", family="safety_trip_unstable", device="cpu", permute_slots=True)
+    mask = torch.zeros(B, dtype=torch.bool)
+    mask[torch.randperm(B, generator=torch.Generator().manual_seed(seed + 311031))[:2]] = True
+    data = ReadyBatch(batch=b, teacher=None, dims=(12, 5), is_mech=False, seed=seed, stay_windows=1, unpaired=mask)
+
+    checked: list[tuple[int, float]] = []
+
+    class Inspect(AdaptiveCausalOracleM2):
+        @torch.no_grad()
+        def query(self, batch, x, k, sign, mm):
+            a, plan = super().query(batch, x, k, sign, mm)
+            f = batch.freeze_at(k)
+            t = f.task(torch.zeros(B, dtype=torch.long))
+            ref = self._sr.scale0
+            ratio = (t["scale"] / ref).abs()
+            if (
+                int(self._last_plan_k_vec[i_u].item()) == k
+                and not bool((x.fail | x.tripped)[i_u].item())
+                and float((ratio[i_u] - 1.0).abs().max().item()) > 1e-3
+            ):
+                c, goal = f.c, x.target
+                s = c["slew"].clamp_min(1e-12)
+                stuck, rate = m2_env._active_actuator_faults(f)
+                active = c["mvm"] * (~stuck)
+                r = ref.clamp_min(1e-12)
+                z = deepcopy(self._solver).solve(
+                    (self._yf[:, 1:] - goal[:, None]) / r[:, None],
+                    y_target=torch.zeros_like(goal),
+                    cv_is_tracked=c["trk"],
+                    cv_is_zone=c["zon"],
+                    cv_priority=t["cvw"],
+                    cv_mask=c["rowm"],
+                    z_lo=(t["lo"] - goal) / r,
+                    z_hi=(t["hi"] - goal) / r,
+                    u_lo_rel=(t["ulo"] - x.u) / s,
+                    u_hi_rel=(t["uhi"] - x.u) / s,
+                    mv_mask=active,
+                    slew_scale=rate,
+                    full_plan=True,
+                )
+                u = (x.u + z[:, 0] * s).clamp(t["ulo"], t["uhi"])
+                v = ((u - x.u) / (s * rate).clamp_min(1e-12)).clamp(-1, 1) * active
+                if batch.mv_perm is not None:
+                    v = m2_env.permute_action(v, batch.mv_perm)
+                consistent = (v.float() * sign * mm).nan_to_num().clamp(-1, 1)
+                diff = float((a[i_u] - consistent[i_u]).abs().max().item())
+                checked.append((k, diff))
+                assert diff < 1e-5
+            return a, plan
+
+    torch.manual_seed(seed + 700701)
+    m2_train.AdaptiveCausalOracleM2 = Inspect
+    try:
+        collect_base_and_tree_m2(
+            data, torch.nn.Identity(), steps=160, device=cpu, amp=False,
+            mode="oracle_noisy", pair_drop_prob=0.25, do_tree=False,
+            rng=torch.Generator().manual_seed(seed + 700081), sim_device="cpu",
+        )
+    finally:
+        m2_train.AdaptiveCausalOracleM2 = AdaptiveCausalOracleM2
+    assert len(checked) > 0
