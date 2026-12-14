@@ -66,6 +66,8 @@ ENV_ALIASES: dict[str, str] = {
     "PolymerExtruder-v1": "polymer_extruder",
     "RotaryKiln-v1": "rotary_kiln",
     "MicrogridBESS-v1": "microgrid_bess_hx",
+    "PlantwideRxnUtility-v1": "plantwide_rxn_utility",
+    "PlantwideDualTrain-v1": "plantwide_dual_train",
     # contrib_suite (6 attributed industrial benchmarks)
     "TEP-v1": "tep",
     "TEP9-v1": "tep9",

@@ -1,18 +1,20 @@
-"""MIT-licensed pretraining mechanistic suite (8 multi-scale industrial ODE families, clean-room MIT).
+"""MIT-licensed pretraining mechanistic suite (10 multi-scale industrial ODE families, clean-room MIT).
 
-Eight first-principles ODE plants explicitly designed for large-scale GPU pretraining
-(`split='train'`, `heldout=False`, `nx <= 14`, `substeps=4`) covering high-MV plantwide
+Ten first-principles ODE plants explicitly designed for large-scale GPU pretraining
+(`split='train'`, `heldout=False`, `nx <= 20`, `substeps=4`) covering 4–16 MV plantwide
 topologies and cross-industry nonlinear regimes while remaining 100% disjoint from all 20
 evaluation plants (`mech-heldout` + `mech-industrial`):
 
-  1. plantwide_rxn_col — 8-MV reactor-separator-gas-recycle-stripper plantwide process
-  2. semicon_rtp       — 6-MV 300mm semiconductor RTP chamber (T^4 radiation, radial slip trip)
-  3. hrsg_steam_net    — 5-MV dual-pressure HRSG steam drums, attemperator spray & shrink-swell
-  4. cryo_heatpump     — 4-MV low-temperature cryogenic heat pump / chiller (superheat floodback trip)
-  5. petlyuk_dwcol     — 5-MV ternary Petlyuk Dividing-Wall Column (high-RGA & purity pinch)
-  6. polymer_extruder  — 4-MV twin-screw reactive extruder (shear-thinning viscosity & die pressure)
-  7. rotary_kiln       — 4-MV counter-current rotary calcining kiln (advection lag & flame radiation)
-  8. microgrid_bess_hx — 5-MV hybrid BESS + CHP + thermal bus (AC frequency + integrating SOC)
+  1. plantwide_rxn_col     — 8-MV reactor-separator-gas-recycle-stripper plantwide process
+  2. plantwide_rxn_utility — 12-MV reactor-separator-two-column complex + shared steam/cooling utility
+  3. plantwide_dual_train  — 16-MV twin-train petrochemical complex + shared recycle/column/utilities
+  4. semicon_rtp           — 6-MV 300mm semiconductor RTP chamber (T^4 radiation, radial slip trip)
+  5. hrsg_steam_net        — 5-MV dual-pressure HRSG steam drums, attemperator spray & shrink-swell
+  6. cryo_heatpump         — 4-MV low-temperature cryogenic heat pump / chiller (superheat floodback trip)
+  7. petlyuk_dwcol         — 5-MV ternary Petlyuk Dividing-Wall Column (high-RGA & purity pinch)
+  8. polymer_extruder      — 4-MV twin-screw reactive extruder (shear-thinning viscosity & die pressure)
+  9. rotary_kiln           — 4-MV counter-current rotary calcining kiln (advection lag & flame radiation)
+ 10. microgrid_bess_hx     — 5-MV hybrid BESS + CHP + thermal bus (AC frequency + integrating SOC)
 
 All plants compile cleanly into `hflash.engine.solver.Plant` tables with zero external
 proprietary code and verified open-literature citations in root `CITATIONS.bib`.
@@ -21,13 +23,17 @@ from hflash.plants.pretrain_suite.cryo_heatpump import cryo_heatpump
 from hflash.plants.pretrain_suite.hrsg_steam_net import hrsg_steam_net
 from hflash.plants.pretrain_suite.microgrid_bess_hx import microgrid_bess_hx
 from hflash.plants.pretrain_suite.petlyuk_dwcol import petlyuk_dwcol
+from hflash.plants.pretrain_suite.plantwide_dual_train import plantwide_dual_train
 from hflash.plants.pretrain_suite.plantwide_rxn_col import plantwide_rxn_col
+from hflash.plants.pretrain_suite.plantwide_rxn_utility import plantwide_rxn_utility
 from hflash.plants.pretrain_suite.polymer_extruder import polymer_extruder
 from hflash.plants.pretrain_suite.rotary_kiln import rotary_kiln
 from hflash.plants.pretrain_suite.semicon_rtp import semicon_rtp
 
 PRETRAIN_PLANTS = {
     'plantwide_rxn_col': plantwide_rxn_col,
+    'plantwide_rxn_utility': plantwide_rxn_utility,
+    'plantwide_dual_train': plantwide_dual_train,
     'semicon_rtp': semicon_rtp,
     'hrsg_steam_net': hrsg_steam_net,
     'cryo_heatpump': cryo_heatpump,
@@ -58,6 +64,52 @@ PRETRAIN_META = {
         'description': (
             '8-MV plantwide exothermic reactor, flash separator with gas recycle and '
             'inert purge, and product distillation/stripper column.'
+        ),
+    },
+    'plantwide_rxn_utility': {
+        'domain': 'chemical_plant',
+        'regime_tags': [
+            'plantwide',
+            'many_mv',
+            'large_scale',
+            'recycle_loop',
+            'utility_coupling',
+            'exothermic',
+            'safety_interlock',
+        ],
+        'license': 'MIT',
+        'heldout_recommended': False,
+        'citations': [
+            'luyben1998plantwide',
+            'larsson2001plantwide',
+            'ordys1994power',
+        ],
+        'description': (
+            '12-MV coupled reactor-separator-two-column complex sharing a site steam header '
+            'and cooling-water basin across all four unit operations.'
+        ),
+    },
+    'plantwide_dual_train': {
+        'domain': 'chemical_plant',
+        'regime_tags': [
+            'plantwide',
+            'many_mv',
+            'large_scale',
+            'recycle_loop',
+            'utility_coupling',
+            'exothermic',
+            'safety_interlock',
+        ],
+        'license': 'MIT',
+        'heldout_recommended': False,
+        'citations': [
+            'luyben1998plantwide',
+            'larsson2001plantwide',
+            'ordys1994power',
+        ],
+        'description': (
+            '16-MV asymmetric dual-train petrochemical complex coupled via a shared gas-recycle '
+            'header, common finishing column, and site steam/cooling utility island.'
         ),
     },
     'semicon_rtp': {
@@ -210,7 +262,9 @@ __all__ = [
     'hrsg_steam_net',
     'microgrid_bess_hx',
     'petlyuk_dwcol',
+    'plantwide_dual_train',
     'plantwide_rxn_col',
+    'plantwide_rxn_utility',
     'polymer_extruder',
     'rotary_kiln',
     'semicon_rtp',

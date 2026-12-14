@@ -243,12 +243,22 @@ class OmniPathologyEnvFactory:
                 n = max(1, base_mb // 2)
             else:
                 n = max(1, base_mb)
-            # Sample across ALL 26 MIT train plants (18 mech-dev + 8 multi-scale pretrain_suite) whose nmv fits `dims`!
+            # Scale-stratified sampling across ALL MIT train plants (including 12-MV & 16-MV coupled plantwide
+            # complexes) so 24x10 / 48x20 mechanistic batches prioritize high-MV coupled topologies instead of
+            # being drowned out by 2-5 MV plants (#240).
             eligible_mech = tuple(
                 nm for nm in ALLOWED_MECH_TRAIN if (nm not in HF_PLANT_REGISTRY or HF_PLANT_REGISTRY[nm].nmv <= dims[1])
             ) or ALLOWED_MECH_DEV
             k_fams = min(int(cfg["mech_fams_per_batch"]), len(eligible_mech))
-            perm = torch.randperm(len(eligible_mech), generator=g)[:k_fams].tolist()
+            if dims[1] >= 8 and len(eligible_mech) > k_fams:
+                pw = 2.5 if dims[1] >= 15 else 2.0
+                w_elig = torch.tensor(
+                    [float(max(1, HF_PLANT_REGISTRY[nm].nmv if nm in HF_PLANT_REGISTRY else 2)) ** pw for nm in eligible_mech],
+                    dtype=torch.float64,
+                )
+                perm = torch.multinomial(w_elig, k_fams, replacement=False, generator=g).tolist()
+            else:
+                perm = torch.randperm(len(eligible_mech), generator=g)[:k_fams].tolist()
             picked_plants = tuple(eligible_mech[i] for i in perm)
             mech_kw: dict[str, Any] = {"fast_train": True}
             if float(cfg["mech_drift_prob"]) > 0.0 and float(torch.rand(1, generator=g).item()) < float(cfg["mech_drift_prob"]):

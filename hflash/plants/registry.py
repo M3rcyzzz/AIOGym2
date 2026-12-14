@@ -1,8 +1,8 @@
-"""Unified registry of all 46 mechanistic process plants in hflash.
+"""Unified registry of all 48 mechanistic process plants in hflash.
 
 Taxonomy (unified across training, evaluation, Studio, and docs):
-  - `split="train"` (26 mechanistic training scenes, `scene_kind="mech"`):
-      15 from `core_suite` + 3 from `modern_suite` + 8 from `pretrain_suite`
+  - `split="train"` (28 mechanistic training scenes, `scene_kind="mech"`):
+      15 from `core_suite` + 3 from `modern_suite` + 10 from `pretrain_suite`
       (paired with 13 generated training scenes in `hflash.plants.prior`).
   - `split="eval"`  (20 mechanistic evaluation scenes, `scene_kind="mech"`):
       14 MIT-licensed evaluation plants (9 `core_suite` + 5 `modern_suite`) + 6 third-party attributed
@@ -100,6 +100,8 @@ _MODERN_DIMS: dict[str, tuple[int, int, int, int, int, int, float, bool]] = {
 _PRETRAIN_DIMS: dict[str, tuple[int, int, int, int, int, int, float, bool]] = {
     # name: (nx, nmv, ncv, nd, nq, ny, dt, is_dae)
     "plantwide_rxn_col": (14, 8, 12, 1, 1, 13, 30.0, False),
+    "plantwide_rxn_utility": (16, 12, 16, 2, 1, 18, 30.0, False),
+    "plantwide_dual_train": (20, 16, 19, 2, 1, 21, 30.0, False),
     "semicon_rtp": (10, 6, 8, 1, 1, 9, 1.0, False),
     "hrsg_steam_net": (10, 5, 8, 1, 1, 9, 10.0, False),
     "cryo_heatpump": (8, 4, 7, 1, 1, 8, 5.0, False),

@@ -26,6 +26,8 @@ ALL_NAMES = tuple(PRETRAIN_PLANTS.keys())
 
 EXTREME_RUNAWAY = {
     "plantwide_rxn_col": {"F_A": 3.2, "F_B": 3.2, "F_cw_r": 0.4, "u_purge": 0.04, "u_rec": 0.2},
+    "plantwide_rxn_utility": {"F_A": 3.2, "F_B": 3.2, "F_cw_r": 0.4, "F_fuel_u": 3.8, "F_fan_cw": 0.4},
+    "plantwide_dual_train": {"F_A1": 2.8, "F_B1": 2.8, "F_cw1": 0.35, "F_fuel_s": 4.0, "F_ct_air": 0.45},
     "semicon_rtp": {"u_lamp1": 1.0, "u_lamp2": 1.0, "u_lamp3": 1.0, "u_lamp4": 1.0, "u_lamp5": 0.05, "F_gas": 0.15},
     "hrsg_steam_net": {"F_fw_hp": 40.0, "F_spray": 0.0, "u_hp": 0.20, "Q_gt": 130.0},
     "cryo_heatpump": {"u_comp": 0.15, "u_eev": 1.0, "u_cond": 0.15, "Q_load": 185.0},
@@ -38,7 +40,7 @@ EXTREME_RUNAWAY = {
 
 def test_pretrain_suite_clean_mit_hygiene_and_zero_eval_overlap():
     py_files = sorted(SUITE_DIR.glob("*.py"))
-    assert len(py_files) == 9, f"Expected __init__.py + 8 plant modules, found {len(py_files)}"
+    assert len(py_files) == 11, f"Expected __init__.py + 10 plant modules, found {len(py_files)}"
     bad_word = "a" + "p" + "c"
 
     for path in py_files:
@@ -56,7 +58,7 @@ def test_pretrain_suite_clean_mit_hygiene_and_zero_eval_overlap():
 
     # Strictly disjoint from ALL 20 eval plants and all 18 original mech-dev plants
     pre_set = set(MECH_PRETRAIN_FAMILIES)
-    assert len(pre_set) == 8
+    assert len(pre_set) == 10
     assert pre_set.isdisjoint(set(MECH_HELDOUT_FAMILIES))
     assert pre_set.isdisjoint(set(MECH_INDUSTRIAL_FAMILIES))
     assert pre_set.isdisjoint(set(MECH_DEV_FAMILIES))
@@ -67,7 +69,7 @@ def test_pretrain_suite_clean_mit_hygiene_and_zero_eval_overlap():
         info = REGISTRY[name]
         assert info.split == "train" and info.heldout is False and info.license == "MIT"
         assert info.suite == "pretrain_suite" and info.has_trip is True
-        assert info.nx <= 14 and info.nmv >= 4
+        assert info.nx <= 20 and info.nmv >= 4
         meta = PRETRAIN_META[name]
         assert meta["license"] == "MIT" and meta["heldout_recommended"] is False
         for ck in meta["citations"]:
@@ -171,18 +173,18 @@ def test_pretrain_plant_steady_stability_radau_parity_and_trip(name: str):
 
 
 def test_pretrain_suite_build_mech_and_controllers():
-    # Build mixed 8-plant batch across 24x10 (accommodates 8-MV plantwide_rxn_col!) and run StaticMPC & ExactLinearNow
+    # Build mixed 10-plant batch across 48x20 (accommodates 12-MV & 16-MV coupled plantwide complexes!)
     b = build_mech(
-        8,
+        10,
         seed=404,
         plants=MECH_PRETRAIN_FAMILIES,
-        dims="24x10",
+        dims="48x20",
         nseg=4,
         stratified=True,
         fast_train=True,
         dtype=torch.float32,
     )
-    assert b.n == 8 and b.nmv == 10 and b.ncv == 24
+    assert b.n == 10 and b.nmv == 20 and b.ncv == 48
     for ctl_kind in ("static", "exact"):
         st = reset(b)
         if ctl_kind == "static":
@@ -197,3 +199,34 @@ def test_pretrain_suite_build_mech_and_controllers():
             assert torch.isfinite(a).all(), f"{ctl_kind} returned non-finite action at k={kk}"
             st, out = step(b, st, a, kk, guard_mode="adaptive_fast")
             assert torch.isfinite(out.loss).all(), f"{ctl_kind} produced non-finite loss at k={kk}"
+
+
+@pytest.mark.parametrize(
+    "name,expected_nmv,cross_cvs",
+    [
+        ("plantwide_rxn_utility", 12, ("T_cw_hdr", "L_b1", "x_bot1", "x_bot2")),
+        ("plantwide_dual_train", 16, ("T_r2", "P_r2", "P_hdr", "x_bot_c", "P_stm", "T_cw")),
+    ],
+)
+def test_large_mv_pretrain_plants_cross_unit_physical_coupling(name: str, expected_nmv: int, cross_cvs: tuple[str, ...]):
+    """#240: 12-MV and 16-MV pretrain plants must couple mass/energy/utility balances across units (not side-by-side copies)."""
+    P = PRETRAIN_PLANTS[name]()
+    M = Mech([P], n=1, dtype=F64)
+    xn, _, ok = M.steady(M.wnom, M.pnom)
+    assert bool(ok[0])
+    _, _, Jx, Jw, Cx, Cw = M.linearise(xn, M.wnom, M.pnom)
+    mv_idx = [i for i, w in enumerate(P.ws) if w["kind"] == "mv"]
+    trk_idx = [i for i, o in enumerate(P.ys) if o.get("track")]
+    assert len(mv_idx) == expected_nmv
+    G = (-Cx[0].numpy() @ np.linalg.pinv(Jx[0].numpy()) @ Jw[0].numpy()) + Cw[0].numpy()
+    G_tm = G[np.ix_(trk_idx, mv_idx)]
+    mv_span = np.array([P.ws[i]["hi"] - P.ws[i]["lo"] for i in mv_idx], dtype=np.float64)
+    cv_band = np.array([P.ys[i]["band"] for i in trk_idx], dtype=np.float64)
+    G_norm = G_tm * (mv_span[None, :] / cv_band[:, None])
+    svals = np.linalg.svd(G_norm, compute_uv=False)
+    assert len(svals) == expected_nmv and float(svals[-1]) > 0.5
+    # Unit-1 MV 0 must materially perturb downstream & shared-utility CVs
+    trk_names = {P.ys[idx]["name"]: row for row, idx in enumerate(trk_idx)}
+    for cv_name in cross_cvs:
+        assert abs(float(G_norm[trk_names[cv_name], 0])) > 0.5, f"{name}: weak cross-unit coupling to {cv_name}"
+
