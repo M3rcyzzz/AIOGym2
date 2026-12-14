@@ -671,6 +671,7 @@ def collect_base_and_tree_m2(
     log_stiff_seq = torch.zeros(B, steps, ncv, dtype=torch.float16, device=buf_dev)
     dy_true_seq = torch.zeros(B, steps, ncv, dtype=torch.float16, device=buf_dev)
     yt_bandf_seq = torch.zeros(B, steps, ncv, dtype=torch.float32, device=buf_dev)
+    tol_over_band_seq = torch.ones(B, steps, ncv, dtype=torch.float32, device=buf_dev)
     dd_norm_seq = torch.zeros(B, steps, ncv, nmv, dtype=torch.float16, device=buf_dev)
     inflight_seq = torch.zeros(B, steps, ncv, dtype=torch.float16, device=buf_dev)
     dist_eff_seq = torch.zeros(B, steps, ncv, dtype=torch.float16, device=buf_dev)
@@ -853,6 +854,9 @@ def collect_base_and_tree_m2(
         log_stiff_seq[:, k] = priv["p_cv"][..., 13].half().to(device=buf_dev)
         dy_true_seq[:, k] = priv["dy_true"].half().to(device=buf_dev)
         yt_bandf_seq[:, k] = priv["yt_bandf"].to(device=buf_dev)
+        tol_over_band_seq[:, k] = (
+            obs_raw["cv_tol"].to(dtype=torch.float32) / obs_raw["cv_band"].to(dtype=torch.float32).clamp_min(1e-12)
+        ).to(device=buf_dev)
         dd_norm_seq[:, k] = priv["dd_norm"].half().to(device=buf_dev)
         inflight_seq[:, k] = priv["p_cv"][..., 10].half().to(device=buf_dev)
         dist_eff_seq[:, k] = priv["p_cv"][..., 12].half().to(device=buf_dev)
@@ -881,6 +885,7 @@ def collect_base_and_tree_m2(
         log_stiff_seq = log_stiff_seq.cpu()
         dy_true_seq = dy_true_seq.cpu()
         yt_bandf_seq = yt_bandf_seq.cpu()
+        tol_over_band_seq = tol_over_band_seq.cpu()
         dd_norm_seq = dd_norm_seq.cpu()
         inflight_seq = inflight_seq.cpu()
         dist_eff_seq = dist_eff_seq.cpu()
@@ -1399,6 +1404,7 @@ def collect_base_and_tree_m2(
         "log_stiff": log_stiff_seq,
         "dy_true": dy_true_seq,
         "yt_bandf": yt_bandf_seq,
+        "tol_over_band": tol_over_band_seq,
         "dd_norm": dd_norm_seq,
         "in_flight": inflight_seq,
         "dist_eff": dist_eff_seq,
@@ -2064,6 +2070,12 @@ def train_base_step_m2(
                 a_ex_sl = _safe_zero(ep["a_exec"][b_sl, t0:t1].to(device=device, dtype=torch.float32), mm > 0.5)
                 w_pred = policy.predict_public_world(h_cv, z_pair, a_ex_sl, cm_sl, mm)
                 yt_f = ep["yt_bandf"][b_sl].to(device=device, dtype=torch.float32)
+                wp_units = str(getattr(getattr(policy, "world_pred", None), "output_units", "band")).strip().lower()
+                tob_raw_sl = (
+                    ep["tol_over_band"][b_sl, t0:t1].to(device=device, dtype=torch.float32)
+                    if (wp_units == "band" and "tol_over_band" in ep)
+                    else None
+                )
                 T_e = int(ep["T"])
                 wp_losses = []
                 for hi_w, h_off_w in enumerate((1, 4, 16)):
@@ -2079,7 +2091,12 @@ def train_base_step_m2(
                     mw_w = valid_w.float() * cm_sl
                     yt_cur_w = _safe_zero(yt_f[:, t0:t1], valid_w)
                     yt_end_w = _safe_zero(yt_f[:, tf_w], valid_w)
-                    dy_t_w = (yt_end_w - yt_cur_w).clamp(-20.0, 20.0)
+                    dy_raw_w = yt_end_w - yt_cur_w
+                    if tob_raw_sl is not None:
+                        # Convert `dy / tol` to observation-bandwidth `dy / band_t` BEFORE clamping (#265),
+                        # matching OnlineFieldLearner's `(y_{t+h} - y_t) / band_t` across setpoint & scale changes.
+                        dy_raw_w = dy_raw_w * _safe_zero(tob_raw_sl, valid_w)
+                    dy_t_w = dy_raw_w.clamp(-20.0, 20.0)
                     wp_losses.append(
                         (F.smooth_l1_loss(w_pred[..., hi_w], dy_t_w, beta=0.20, reduction="none") * mw_w).sum() / dw
                     )

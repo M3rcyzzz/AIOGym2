@@ -297,13 +297,15 @@ class PublicWorldTTTHead(nn.Module):
     """
 
     HORIZONS: tuple[int, ...] = (1, 4, 16)
+    output_units: str = "band"
 
-    def __init__(self, d: int, d_pair: int, max_delta: float = 8.0) -> None:
+    def __init__(self, d: int, d_pair: int, max_delta: float = 8.0, *, output_units: str = "band") -> None:
         super().__init__()
         self.d = int(d)
         self.d_pair = int(d_pair)
         self.n_h = len(self.HORIZONS)
         self.max_delta = float(max_delta)
+        self.output_units = str(output_units).strip().lower()
 
         self.drift_mlp = nn.Sequential(
             nn.Linear(d, d // 2),
@@ -376,7 +378,7 @@ _FIELD_EPISODE_TENSOR_FIELDS: tuple[str, ...] = (
     "cv_age_steps",
     "time_index",
 )
-_FIELD_EPISODE_OPTIONAL_EXT_TENSOR_FIELDS: tuple[str, ...] = ("coord_scale",)
+_FIELD_EPISODE_OPTIONAL_EXT_TENSOR_FIELDS: tuple[str, ...] = ("coord_scale", "raw_band_over_tol")
 
 
 def _new_export_batch_id() -> str:
@@ -500,6 +502,7 @@ class FieldEpisode:
     action_source: str = "confirmed_command"     # 'proposed_and_executed' | 'confirmed_command' | 'executed_only' (#217)
     unit_ids_origin: str = "unspecified"         # 'caller' | 'auto' | 'unspecified' (#223)
     coord_scale: Optional[torch.Tensor] = None   # (B, T, ncv) relative scale s_t / s_0 for opt-in conversion (#232)
+    raw_band_over_tol: Optional[torch.Tensor] = None  # (B, T, ncv) unclipped band / tol for exact unit conversion (#265)
     scale_mode: Optional[str] = None             # 'physical' | 'normalized_segmented' | 'normalized_converted' | 'unknown' (#236)
     scale_verifiable: Optional[bool] = None      # strict bool resolved by unit & scale_mode provenance (#232/#236)
 
@@ -615,6 +618,7 @@ class FieldEpisode:
             action_source=str(self.action_source),
             unit_ids_origin=str(self.unit_ids_origin),
             coord_scale=self.coord_scale.detach().clone() if self.coord_scale is not None else None,
+            raw_band_over_tol=self.raw_band_over_tol.detach().clone() if self.raw_band_over_tol is not None else None,
             scale_mode=str(self.scale_mode),
             scale_verifiable=bool(self.scale_verifiable),
         )
@@ -656,6 +660,7 @@ class FieldEpisode:
             action_source=self.action_source,
             unit_ids_origin=self.unit_ids_origin,
             coord_scale=self.coord_scale[:, t0:t1].clone() if self.coord_scale is not None else None,
+            raw_band_over_tol=self.raw_band_over_tol[:, t0:t1].clone() if self.raw_band_over_tol is not None else None,
             scale_mode=str(self.scale_mode),
             scale_verifiable=bool(self.scale_verifiable),
         )
@@ -706,6 +711,7 @@ class FieldEpisode:
             action_source=self.action_source,
             unit_ids_origin=self.unit_ids_origin,
             coord_scale=_sel(self.coord_scale),
+            raw_band_over_tol=_sel(self.raw_band_over_tol),
             scale_mode=str(self.scale_mode),
             scale_verifiable=bool(self.scale_verifiable),
         )
@@ -744,6 +750,7 @@ class FieldEpisode:
             action_source=self.action_source,
             unit_ids_origin=self.unit_ids_origin,
             coord_scale=self.coord_scale.clone() if self.coord_scale is not None else None,
+            raw_band_over_tol=self.raw_band_over_tol.clone() if self.raw_band_over_tol is not None else None,
             scale_mode=str(self.scale_mode),
             scale_verifiable=bool(self.scale_verifiable),
         )
@@ -1782,6 +1789,7 @@ class FieldTelemetryRecorder:
             "lo_rel_b": (lo - tgt) / band,
             "hi_rel_b": (hi - tgt) / band,
             "band_over_tol": (band / tol).clamp(1.0, 200.0),
+            "raw_band_over_tol": (band / tol),
             "is_trk": is_trk,
             "is_zon": is_zon,
             "known": known,
@@ -2611,6 +2619,7 @@ class OnlineFieldLearner:
                 "request_key": p.request_key,
                 "lora_state": {k: v.detach().cpu().clone() for k, v in p.lora_state.items()},
                 "ttt_state": {k: v.detach().cpu().clone() for k, v in p.ttt_state.items()},
+                "ttt_head_units": str(getattr(p.ttt_head, "output_units", "band")),
                 "trained_keys": [tuple(k) for k in sorted(p.trained_keys)],
                 "trained_source_origins": [[str(s), str(o)] for s, o in sorted(p.trained_source_origins)],
                 "has_untraceable_training": bool(p.has_untraceable_training),
@@ -2629,6 +2638,7 @@ class OnlineFieldLearner:
             "last_verify_reason": last_verify,
             "lora_state": {k: v.detach().cpu().clone() for k, v in snap.lora_state.items()},
             "ttt_state": {k: v.detach().cpu().clone() for k, v in snap.ttt_state.items()},
+            "ttt_head_units": str(getattr(snap.ttt_head, "output_units", "band")),
             "last_candidate_lora": {k: v.detach().cpu().clone() for k, v in snap.last_candidate_lora.items()},
             "trained_keys": [tuple(k) for k in sorted(snap.trained_keys)],
             "trained_source_origins": [[str(s), str(o)] for s, o in sorted(snap.trained_source_origins)],
@@ -2791,6 +2801,31 @@ class OnlineFieldLearner:
             cand_ttt.eval()
 
             trained_keys = frozenset((str(a), str(b), _parse_sample_time_key(c)) for a, b, c in state["trained_keys"])
+
+            def _resolve_ttt_units(
+                blob: Mapping[str, Any],
+                sd_in: Mapping[str, torch.Tensor],
+                ver_in: int,
+                tk_in: frozenset[Any],
+                lora_in: Mapping[str, torch.Tensor],
+            ) -> str:
+                raw_u = blob.get("ttt_head_units")
+                if raw_u is not None:
+                    u_s = str(raw_u).strip().lower()
+                    if u_s not in ("band", "tol"):
+                        raise ValueError(f"Unsupported ttt_head_units={raw_u!r}; expected 'band' or 'tol'")
+                    return u_s
+                # Legacy pre-#265 resumable bundles lacking `ttt_head_units`: if already fine-tuned
+                # on-site in band coordinates, keep 'band' so restored weights are NEVER double-scaled!
+                cur_u = str(getattr(cur.ttt_head, "output_units", "band")).strip().lower()
+                if cur_u == "band":
+                    return "band"
+                ttt_changed = any(not torch.equal(sd_in[k], ttt_tmpl[k]) for k in ttt_tmpl)
+                if ver_in > 0 or len(tk_in) > 0 or _lora_state_is_nonzero(lora_in) or ttt_changed:
+                    return "band"
+                return cur_u
+
+            cand_ttt.output_units = _resolve_ttt_units(state, ttt_sd, ver, trained_keys, lora_sd)
             trained_source_origins = tuple(
                 sorted((str(s), str(o)) for s, o in state.get("trained_source_origins", ()))
             )
@@ -2833,6 +2868,7 @@ class OnlineFieldLearner:
                 p_ttt.eval()
                 p_rep = None if p_raw.get("report") is None else _report_from_dict(p_raw["report"])
                 p_trained_keys = frozenset((str(a), str(b), _parse_sample_time_key(c)) for a, b, c in p_raw["trained_keys"])
+                p_ttt.output_units = _resolve_ttt_units(p_raw, p_ttt_sd, int(p_raw["version"]), p_trained_keys, p_lora_sd)
                 if "has_untraceable_training" in p_raw and p_raw["has_untraceable_training"] is not None:
                     p_has_untraceable = bool(p_raw["has_untraceable_training"])
                 else:
@@ -3012,6 +3048,8 @@ class OnlineFieldLearner:
             checks.append(("coord_offset", ep.coord_offset, (B, T, ncv)))
         if ep.coord_scale is not None:
             checks.append(("coord_scale", ep.coord_scale, (B, T, ncv)))
+        if ep.raw_band_over_tol is not None:
+            checks.append(("raw_band_over_tol", ep.raw_band_over_tol, (B, T, ncv)))
         if ep.a_prop_can is not None:
             checks.append(("a_prop_can", ep.a_prop_can, (B, T, nmv)))
         if ep.cv_age_steps is not None:
@@ -3119,7 +3157,7 @@ class OnlineFieldLearner:
         seg_seg = ep.seg_id[:, :t_end].to(dev) if ep.seg_id is not None else None
         age_seg = ep.cv_age_steps[:, :t_end].to(dev) if ep.cv_age_steps is not None else None
 
-        dy_pred = head(h_cv, z_pair, a_exec, cm, mm)  # (B, L, ncv, 3)
+        dy_pred = OnlineFieldLearner._predict_ttt_in_band(head, ep, h_cv, z_pair, a_exec, cm, mm, t0, t_end)  # (B, L, ncv, 3)
         t_idx = torch.arange(t0, t_end, device=dev)
         L_cur = max(0, int(t_end - t0))
         has_time_index = ep.time_index is not None
@@ -3356,6 +3394,36 @@ class OnlineFieldLearner:
         loss, _ = self._compute_ttt_loss_with_count(ep, h_cv, z_pair, a_exec, t0, t1, ttt_head=ttt_head)
         return loss
 
+    @staticmethod
+    def _predict_ttt_in_band(
+        head: nn.Module,
+        ep: FieldEpisode,
+        h_cv: torch.Tensor,
+        z_pair: torch.Tensor,
+        a_in: torch.Tensor,
+        cm: torch.Tensor,
+        mm: torch.Tensor,
+        t0: int,
+        t1: int,
+    ) -> torch.Tensor:
+        """Invoke `head` and express predictions in observation-bandwidth `(y_{t+h} - y_t) / band_t` units (#265).
+
+        Heads with `output_units == 'band'` (new M.3 `DeployableWorldHeadM3` and M.2 `PublicWorldTTTHead`)
+        pass through untouched. Legacy pre-#265 M.3 heads with `output_units == 'tol'` are converted per
+        channel at each origin step `t` using the unclipped `raw_band_over_tol` ratio (`tol_t / band_t`).
+        """
+        dy_hat = head(h_cv, z_pair, a_in, cm, mm)
+        head_units = str(getattr(head, "output_units", "band")).strip().lower()
+        if head_units == "tol":
+            dev = dy_hat.device
+            bot = (
+                ep.raw_band_over_tol[:, t0:t1].to(device=dev, dtype=dy_hat.dtype)
+                if ep.raw_band_over_tol is not None
+                else ep.band_over_tol[:, t0:t1].to(device=dev, dtype=dy_hat.dtype)
+            )
+            dy_hat = dy_hat / bot.clamp_min(1e-12)[..., None]
+        return dy_hat
+
     def _compute_imagined_cost(
         self,
         ep: FieldEpisode,
@@ -3378,7 +3446,7 @@ class OnlineFieldLearner:
         w_trk = cm * ep.is_trk[:, t0:t1].to(dev) * ep.known[:, t0:t1].to(dev) * ep.prio[:, t0:t1].to(dev)
         w_zon = cm * ep.is_zon[:, t0:t1].to(dev) * ep.known[:, t0:t1].to(dev) * ep.prio[:, t0:t1].to(dev)
 
-        dy_hat = head(h_cv, z_pair, a_pol, cm, mm)  # (B, L, ncv, 3)
+        dy_hat = OnlineFieldLearner._predict_ttt_in_band(head, ep, h_cv, z_pair, a_pol, cm, mm, t0, t1)  # (B, L, ncv, 3)
         h_weights = (0.20, 0.35, 0.45)
         tot_cost = torch.zeros((), device=dev)
         cv_den = (w_trk + w_zon).sum().clamp_min(1.0)
