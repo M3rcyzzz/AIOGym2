@@ -127,12 +127,12 @@ def test_m3_bit_exact_seq_step_prefix_snapshot_surprise_and_zero_formula(tmp_pat
     ctl3.reset(PublicSpec(ncv=b.ncv, nmv=b.nmv, dt=1.0))
     rec = FieldTelemetryRecorder()
     st_b = hflash.reset(b)
-    for k in range(64):
+    for k in range(128):
         obs = hflash.observe(b, st_b, k, units="normalized", unpaired=False)
         a_p = ctl3.act(obs)
         rec.record(obs, a_p)
         st_b, _ = hflash.step(b, st_b, a_p.to(device=b.device, dtype=b.dtype), k)
-    rep = learner.adapt_from_episodes([rec.build_episode()], ttt_steps=6, policy_steps=4, max_seq_len=64)
+    rep = learner.adapt_from_episodes([rec.build_episode()], ttt_steps=6, policy_steps=4, max_seq_len=128)
     assert rep.promoted and rep.ttt_loss_after < rep.ttt_loss_before
     dep_ctl = learner.export_deploy_controller(merge=True, amp=False)
     assert isinstance(dep_ctl, AIOM3Controller) and _contains_forbidden_ref(dep_ctl) is None
