@@ -425,6 +425,32 @@ def _compute_ref_digest(hold_losses: np.ndarray, oracle_losses: np.ndarray, tau_
     return h.hexdigest()
 
 
+def resolve_sim_device_tag(sim_device: str, device: torch.device) -> str:
+    """Canonical resolved simulation-device tag for recipes & dev-val config IDs.
+
+    - `'cpu'` -> `'cpu'`
+    - `'hybrid'` on CUDA -> `'hybrid'` (mechanistic Triton DAG VM on CUDA; synthetic sim/DMC on CPU)
+    - `'hybrid'` on non-CUDA -> `'cpu'`
+    - `'auto'` / `'cuda'` -> `str(device.type)` (bit-identical to legacy hashes)
+    """
+    mode = str(sim_device).lower()
+    if mode == "cpu":
+        return "cpu"
+    if mode == "hybrid":
+        return "hybrid" if device.type == "cuda" else "cpu"
+    return str(device.type)
+
+
+def resolve_track_sim_device(sim_device: str, device: torch.device, *, is_mech: bool) -> torch.device:
+    """Resolve concrete simulator/oracle execution device for one batch or track."""
+    mode = str(sim_device).lower()
+    if mode == "cpu":
+        return torch.device("cpu")
+    if mode == "hybrid":
+        return device if (bool(is_mech) and device.type == "cuda") else torch.device("cpu")
+    return device
+
+
 def dev_eval_id(
     *,
     steps: int = 360,
@@ -498,13 +524,12 @@ def bind_dev_val_cache(
         cache.tracks.clear()
         cache.last_audit = {}
         cache.steps = steps
-    use_cuda_sim = (device.type == "cuda") and (sim_device != "cpu")
-    run_dev = device if use_cuda_sim else torch.device("cpu")
     batch_digests: dict[str, str] = {}
     ref_digests: dict[str, str] = {}
     for spec in specs:
         name = str(spec["name"])
         is_mech = spec["kind"] == "mech"
+        run_dev = resolve_track_sim_device(sim_device, device, is_mech=is_mech)
         n_units = max(2, int(round(int(spec["n_units"]) * float(unit_scale))))
         _assert_dev_val_seed(int(spec["seed"]))
         cached = cache.tracks.get(name)
@@ -572,7 +597,7 @@ def bind_dev_val_cache(
             tr.ref_sha256 = _compute_ref_digest(tr.hold_losses, tr.oracle_losses, tr.tau_floor)
         batch_digests[name] = tr.batch_sha256
         ref_digests[name] = tr.ref_sha256
-    dev_sim = "cpu" if sim_device == "cpu" else device.type
+    dev_sim = resolve_sim_device_tag(sim_device, device)
     config_id = dev_eval_id(
         steps=steps,
         specs=specs,
@@ -661,13 +686,12 @@ def load_dev_tracks_into_cache(
     eff_unit_scale = 1.0 if allow_unit_count_override else float(unit_scale)
 
     # Phase 2: Stage Hold/Oracle refs into a temporary dict, then commit atomically to cache
-    use_cuda_sim = (device.type == "cuda") and (sim_device != "cpu")
-    run_dev = device if use_cuda_sim else torch.device("cpu")
     staged: dict[str, _CachedDevTrack] = {}
     batch_digests: dict[str, str] = {}
     ref_digests: dict[str, str] = {}
     for name, eff_spec, batch_cpu, batch_digest in validated_batches:
         is_mech = eff_spec["kind"] == "mech"
+        run_dev = resolve_track_sim_device(sim_device, device, is_mech=is_mech)
         h_loss, o_loss = _compute_dev_refs(
             batch_cpu,
             steps=steps,
@@ -690,7 +714,7 @@ def load_dev_tracks_into_cache(
         batch_digests[name] = batch_digest
         ref_digests[name] = r_dig
 
-    dev_sim = "cpu" if sim_device == "cpu" else device.type
+    dev_sim = resolve_sim_device_tag(sim_device, device)
     config_id = dev_eval_id(
         steps=steps,
         specs=eff_specs,
@@ -957,7 +981,6 @@ def evaluate_dev_validation(
     weights = scoring["track_weights"]
     results: dict[str, dict[str, float]] = {}
     audit_tracks: dict[str, dict[str, Any]] = {}
-    use_cuda_sim = (device.type == "cuda") and (sim_device != "cpu")
 
     for spec in specs:
         name = str(spec["name"])
@@ -968,7 +991,7 @@ def evaluate_dev_validation(
         _assert_dev_val_seed(int(spec["seed"]))
         if name in results:
             raise ValueError(f"Duplicate dev track: {name}")
-        run_dev = device if use_cuda_sim else torch.device("cpu")
+        run_dev = resolve_track_sim_device(sim_device, device, is_mech=is_mech)
         cached = cache.tracks.get(name)
         if cached is not None and cached.pinned:
             if cached.batch_cpu.n != n_units:
@@ -1075,7 +1098,7 @@ def evaluate_dev_validation(
     dev_main = float(sum(float(weights[nm]) * float(results[nm]["score"]) for nm in results)) if results else -1e9
     batch_digests_map = {nm: tr_a["batch_sha256"] for nm, tr_a in audit_tracks.items()}
     ref_digests_map = {nm: tr_a["ref_sha256"] for nm, tr_a in audit_tracks.items()}
-    dev_sim_tag = "cpu" if sim_device == "cpu" else device.type
+    dev_sim_tag = resolve_sim_device_tag(sim_device, device)
     bound_id = dev_eval_id(
         steps=steps,
         specs=specs,
@@ -1121,7 +1144,7 @@ def rescore_dev_candidates(
     """Re-score one or more candidate controllers on one shared dev-val ruler and reference cache."""
     if cache is None:
         cache = DevValCache(steps=steps)
-    dev_sim = "cpu" if sim_device == "cpu" else device.type
+    dev_sim = resolve_sim_device_tag(sim_device, device)
     config_id = dev_eval_id(
         steps=steps,
         specs=specs,
@@ -1429,7 +1452,7 @@ def _cli_main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--ckpt", nargs="+", required=True, help="Checkpoint paths to re-score on the same dev-val ruler")
     ap.add_argument("--steps", type=int, default=360)
     ap.add_argument("--unit-scale", type=float, default=1.0)
-    ap.add_argument("--sim-device", choices=["auto", "cpu"], default="auto")
+    ap.add_argument("--sim-device", choices=["auto", "cpu", "cuda", "hybrid"], default="auto")
     ap.add_argument("--device", default="auto")
     ap.add_argument("--amp", action="store_true", default=False)
     ap.add_argument("--no-ema", dest="use_ema", action="store_false", default=True)

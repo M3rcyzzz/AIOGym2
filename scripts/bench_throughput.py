@@ -441,6 +441,7 @@ def run_benchmark(args: argparse.Namespace) -> list[dict[str, Any]]:
                 fork_horizon_48=int(args.horizon),
                 skip_easy_tree_thresh=1000.0,
                 cuda_sync_every=0,
+                sim_device=str(getattr(args, "sim_device", "auto")),
             )
         finally:
             net.forward_step = ref_net_step  # type: ignore[method-assign]
@@ -655,6 +656,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Fixed-ticket effective-decision throughput & reproducibility meter (#279, #281, #303).")
     ap.add_argument("--out", type=str, default="", help="Optional CSV output path (exact #279 43-column schema)")
     ap.add_argument("--device", default="cpu", choices=("cpu", "cuda"))
+    ap.add_argument("--sim-device", default="auto", choices=("auto", "cpu", "cuda", "hybrid"))
     ap.add_argument("--name", default="mini", choices=tuple(MODEL_CONFIGS))
     ap.add_argument("--steps", type=int, default=64)
     ap.add_argument("--chunk-len", type=int, default=64)
