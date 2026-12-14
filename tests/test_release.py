@@ -120,6 +120,42 @@ def test_export_seqaio_v4_r2_round_trips_bit_for_bit(tmp_path):
     assert (out/'code/aio/seqnet.py').is_file()
 
 
+def test_export_aio_m2_round_trips_bit_for_bit(tmp_path):
+    pytest.importorskip('safetensors')
+    from aio.m2_net import AIOM2Net, save_aio_m2_ckpt
+    torch.manual_seed(7)
+    net = AIOM2Net(d=32, n_layers=4, n_heads=4, d_pair=16, n_plan_iters=2, window=32, lags=(1, 2, 4, 8), max_lag=8).eval()
+    ema = AIOM2Net(d=32, n_layers=4, n_heads=4, d_pair=16, n_plan_iters=2, window=32, lags=(1, 2, 4, 8), max_lag=8).eval()
+    with torch.no_grad():
+        ema.planner.mu_init[-1].weight.normal_(0.0, 0.1)
+        ema.planner.delta_mu[-1][-1].weight.normal_(0.0, 0.08)
+    ck_path = tmp_path/'m2_best.pt'
+    save_aio_m2_ckpt(str(ck_path), net, policy_ema=ema, meta=dict(iter=1080))
+    out, ms = tmp_path/'hf_m2', tmp_path/'ms_m2'
+    said = json.loads(run(ROOT/'release/huggingface/export.py', '--ckpt', ck_path, '--out', out, '--name', 'AIO M.2.30M.OmniPlan', cwd=tmp_path).splitlines()[-1])
+    assert said['arch'] == 'aio_m2_omniplan' and said['weights'] == 'policy_ema' and said['row'] == 1080
+    assert (out/'code/aio/m2_net.py').is_file()
+    for f in (out/'code').rglob('*.py'):
+        src = f.read_text(encoding='utf-8')
+        assert '"""' not in src and '#' not in src and 'hflash' not in src and 'AuxWorldHeads' not in src, f
+    # Verify README usage snippet (M.encode + M.Controller + step) works in an isolated fresh interpreter
+    smoke = (
+        f"import sys, numpy as np; sys.path.insert(0, {str(out)!r}); "
+        "import modeling_aio as M; "
+        "net = M.load(device='cpu'); ctl = M.Controller(net); "
+        "y = np.array([0.48, 0.53]); sp = np.array([0.5, 0.5]); u = np.array([0.5]); du = np.array([0.05]); "
+        "pkt = M.encode(values=y, previous=y, target=sp, last_target=sp, scale=np.ones(2), "
+        "lower=sp-0.2, upper=sp+0.2, tracking=np.ones(2), command=u, last_command=u, "
+        "u_low=np.zeros(1), u_high=np.ones(1), slew=du, pairing=[0], dt=60.0, sign=[1]); "
+        "mv = ctl.step(pkt); assert mv.shape == (1,) and np.isfinite(mv).all()"
+    )
+    subprocess.run((sys.executable, '-I', '-c', smoke), check=True, cwd=tmp_path)
+    run(ROOT/'release/modelscope/build.py', '--hf', out, '--out', ms, '--ms-repo', 'M3rcyzzz/AIO1', cwd=tmp_path)
+    assert (ms/'model.safetensors').read_bytes() == (out/'model.safetensors').read_bytes()
+    assert 'Mirror of Hugging Face' in (ms/'README_en.md').read_text(encoding='utf-8')
+    assert 'ModelScope 下载' in (ms/'README.md').read_text(encoding='utf-8')
+
+
 def test_export_py310_syntax_and_inference_mode_parity(tmp_path):
     """Issue #202: every exported .py file must parse under Python 3.10/3.11 grammar and match bit-for-bit
     across default, torch.no_grad(), and torch.inference_mode() in an isolated out-of-repo interpreter."""
