@@ -41,7 +41,7 @@ def test_277_toy_ab_exact_rational_bounds() -> None:
 def test_277_belief_seq_step_parity_gating_and_controls() -> None:
     torch.set_num_threads(1)
     torch.manual_seed(2771)
-    B, T, ncv, nmv = 2, 24, 6, 3
+    B, T, ncv, nmv = 2, 32, 6, 3
     net = AIOM3Net(
         d=48, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2,
         window=32, lags=(1, 2, 4, 8), max_lag=8, use_belief=True,
@@ -49,7 +49,7 @@ def test_277_belief_seq_step_parity_gating_and_controls() -> None:
     ).eval()
 
     # Build synthetic sequence with fresh steps, held slow-analyzer steps (age>0),
-    # out-of-window ancient lab arrival (age=20 -> 0), unconfirmed MV steps, and saturated MV steps.
+    # out-of-window ancient lab arrival (age=25 > BELIEF_MAX_DELAY=24), unconfirmed MV steps, and saturated MV steps.
     cv_f = torch.randn(B, T, ncv, CF_M2) * 0.4
     mv_f = torch.randn(B, T, nmv, MF_M3) * 0.4
     pair = torch.zeros(B, T, ncv, nmv)
@@ -64,9 +64,10 @@ def test_277_belief_seq_step_parity_gating_and_controls() -> None:
     # Hold CV 0 for steps 5..8 (age=1..4), then fresh arrival at step 9 (delayed in-window!)
     for idx_k, age_v in enumerate((1.0, 2.0, 3.0, 4.0), start=5):
         cv_f[:, idx_k, 0, 17] = float(torch.log1p(torch.tensor(age_v)))
-    # Hold CV 1 with age=20 at step 14, then fresh at step 15 (out-of-window!)
-    cv_f[:, 14, 1, 17] = float(torch.log1p(torch.tensor(20.0)))
-    cv_f[:, 15, 1, 17] = 0.0
+    # Hold CV 1 from t=1..25 (age=1..25, t_samp=0), then deliver out-of-window sample at t=26 (age=25 -> t_samp=1, d_lag=25 > 24!)
+    for idx_k in range(1, 26):
+        cv_f[:, idx_k, 1, 17] = float(torch.log1p(torch.tensor(float(idx_k))))
+    cv_f[:, 26, 1, 17] = float(torch.log1p(torch.tensor(25.0)))
 
     mv_f[..., 14] = 0.0  # mv_sat_can
     mv_f[..., 15] = 1.0  # mv_confirmed
@@ -110,15 +111,15 @@ def test_277_belief_seq_step_parity_gating_and_controls() -> None:
         assert torch.equal(st5.belief.z_cv_slow[:, 0], z_cv_s_before_hold)
         assert torch.equal(st5.belief.z_edge_slow[:, 0], z_ed_s_before_hold)
 
-        # Advance to step 14 (CV 1 has age=20), then step 15 (fresh arrival with lag=21 > 16 -> out-of-window!)
+        # Advance to step 25 (CV 1 held at t_samp=0), then step 26 (delayed arrival with d_lag=25 > 24 -> out-of-window!)
         st_cur = st5
-        for t in range(6, 15):
+        for t in range(6, 26):
             _, _, _, _, _, st_cur = net.forward_step(cv_f[:, t], mv_f[:, t], pair[:, t], cm[:, t], mm[:, t], st_cur)
         assert st_cur.belief is not None
         z_cv1_before_oow = st_cur.belief.z_cv_slow[:, 1].clone()
-        _, _, _, _, _, st15 = net.forward_step(cv_f[:, 15], mv_f[:, 15], pair[:, 15], cm[:, 15], mm[:, 15], st_cur)
-        assert st15.belief is not None
-        assert torch.equal(st15.belief.z_cv_slow[:, 1], z_cv1_before_oow)
+        _, _, _, _, _, st26 = net.forward_step(cv_f[:, 26], mv_f[:, 26], pair[:, 26], cm[:, 26], mm[:, 26], st_cur)
+        assert st26.belief is not None
+        assert torch.equal(st26.belief.z_cv_slow[:, 1], z_cv1_before_oow)
 
         # Step 10 (MV 0 unconfirmed) & Step 11 (MV 1 saturated) must NOT update slow edge column!
         st_u = st5
@@ -319,12 +320,7 @@ def test_277_five_way_counterfactual_falsification_and_learning() -> None:
         # Swapped belief ONLY (keep encoder state identical, swap batch indices 0<->1 inside BeliefCacheM3!)
         st_swap = copy.deepcopy(st)
         idx_swap = torch.tensor([1, 0], dtype=torch.long)
-        for fname in (
-            "z_cv_fast", "z_cv_slow", "z_mv_fast", "z_mv_slow", "z_edge_fast", "z_edge_slow",
-            "pred_ring", "pred_valid_ring", "dy_ring", "mv_act_ring", "prev_age",
-            "mv_coact_ema", "mv_e_ema", "mv_sat_ema", "mv_conf_ema",
-        ):
-            setattr(st_swap.belief, fname, getattr(st.belief, fname)[idx_swap].clone())
+        st_swap.belief = st.belief.index_select(idx_swap)
         mu_swap, *_ = tiny.forward_step(cv_toy[:, -1], mv_toy[:, -1], pair_toy[:, -1], cm_toy[:, -1], mm_toy[:, -1], st_swap)
         j_swap = _eval_toy_j(torch.tanh(mu_swap[:, 0]))
 
