@@ -14,7 +14,7 @@ seconds the run's new and changed files come back to ~/colab-runs/NAME/run; a VM
 last.pt it starts from nothing, so one command serves every VM); when the command has ended its files come back and the
 VM is stopped.
 """
-import argparse, contextlib, fcntl, json, os, re, shlex, shutil, subprocess, sys, tarfile, tempfile, threading, time, zipfile, zlib
+import argparse, contextlib, fcntl, hashlib, json, os, re, shlex, shutil, subprocess, sys, tarfile, tempfile, threading, time, zipfile, zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -31,6 +31,9 @@ POLL = 120                  # seconds between the watcher's looks at whether the
 AHEAD = 3                   # hours before a VM is too old (--max-hours) from which the next one is asked for, while it runs on
 PIP = ['numpy>=2', 'scipy']  # Colab runtime packages (torch is the VM’s own)
 ROW_CKPT = re.compile(r'^row\d+\.pt$')   # bulk historical snapshots from --save-every; skipped by sync unless --sync-rows
+CKPT_BUNDLE_NAMES = ('replay_state.pt', 'replay_state.prev.pt', 'last.prev.pt', 'last.pt')
+COMMITTED_MANIFEST_NAME = 'committed_gen.json'
+_PULL_ROOT_OVERRIDE = None
 TRANSIENT = (
     'SSLError', 'SSLEOFError', 'UNEXPECTED_EOF_WHILE_READING', 'EOF occurred in violation of protocol',
     'ConnectionError', 'ConnectionResetError', 'RemoteDisconnected', 'ChunkedEncodingError',
@@ -460,7 +463,9 @@ def wants_sync(rel, sync_rows=False, sync_last=True, sync_eval=True):
     historical rowN.pt snapshots (2+ GB each) are skipped by default unless --sync-rows is set; heavy last.pt
     can be throttled via sync_last=False (default in --tunnel DiLoCo mode where Hub holds hub_last.pt)."""
     p = Path(rel)
-    if p.suffix == '.tmp' or p.name.startswith('.'):
+    if p.suffix == '.tmp' or p.name.startswith('.') or p.name == COMMITTED_MANIFEST_NAME:
+        return False
+    if any(part.startswith('.') for part in p.parts):
         return False
     if p.parent.name == 'eval':
         return bool(sync_eval)
@@ -502,9 +507,22 @@ def download_part(s, remote_path, local_path, expected_size=None, tries=5, backo
     raise last_err
 
 
+@contextlib.contextmanager
+def _pull_into(dst_root):
+    """Temporarily direct `pull()` output into an isolated staging root on the same filesystem (#309)."""
+    global _PULL_ROOT_OVERRIDE
+    prev = _PULL_ROOT_OVERRIDE
+    _PULL_ROOT_OVERRIDE = Path(dst_root)
+    try:
+        yield
+    finally:
+        _PULL_ROOT_OVERRIDE = prev
+
+
 def pull(s, job, rels, tar):
     """J/rels (each written by nobody for 5 s; job.log as it is) to the job's folder here -> {rel: [size, mtime] there}."""
-    d = ROOT/job['name']
+    d = _PULL_ROOT_OVERRIDE if _PULL_ROOT_OVERRIDE is not None else (ROOT/job['name'])
+    d.mkdir(parents=True, exist_ok=True)
     use_ssh = bool(job.get('ssh_xfer')) and (not tar) and len(rels) == 1
     st = rexec(s, job, STAGE, timeout=300, RELS=rels, TAR=tar, SPLIT=not use_ssh)
     if not st['files']:
@@ -556,15 +574,537 @@ def pull(s, job, rels, tar):
 
 def save_seen(d, seen):
     p = d/'synced.json'
-    p.with_suffix('.tmp').write_text(json.dumps(seen))
-    os.replace(p.with_suffix('.tmp'), p)
+    tmp = p.with_suffix('.tmp')
+    with open(tmp, 'w', encoding='utf-8') as f:
+        f.write(json.dumps(seen))
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, p)
+
+
+def _sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for chunk in iter(lambda: f.read(1 << 20), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _syncdir(folder):
+    """Fsync a directory descriptor on POSIX so renames and creations are durable (#309)."""
+    try:
+        fd = os.open(str(folder), os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def _writer_lock(run_sub):
+    """Exclusive local POSIX writer lock around generation installation and selector updates (#309)."""
+    gens_root = Path(run_sub)/'.gens'
+    gens_root.mkdir(parents=True, exist_ok=True)
+    with open(gens_root/'writer.lock', 'a+b') as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def _atomic_install_file(src, dst, *, readonly=False):
+    """Atomically copy `src` to `dst` as an independent inode on the same filesystem (#309).
+
+    Never hard-links immutable `.gens/` archive files to mutable flat paths so in-place writes
+    on flat `last.pt` cannot corrupt the committed generation archive.
+    """
+    src, dst = Path(src), Path(dst)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if src.resolve() == dst.resolve():
+        return
+    tmp = dst.with_name(f'.{dst.name}.{os.getpid()}.commit.tmp')
+    try:
+        with open(src, 'rb') as fin, open(tmp, 'wb') as fout:
+            shutil.copyfileobj(fin, fout, 4 << 20)
+            fout.flush()
+            os.fsync(fout.fileno())
+        st_s = src.stat()
+        os.utime(tmp, (st_s.st_atime, st_s.st_mtime))
+        if readonly:
+            os.chmod(tmp, 0o444)
+        os.replace(tmp, dst)
+        _syncdir(dst.parent)
+    finally:
+        if tmp.exists():
+            try:
+                os.chmod(tmp, 0o600)
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def _rmtree_ro(path):
+    """Remove a directory tree that may contain read-only immutable generation files."""
+    p = Path(path)
+    if not p.exists():
+        return
+    for root, dirs, files in os.walk(p, topdown=False):
+        for fn in files:
+            try:
+                os.chmod(os.path.join(root, fn), 0o600)
+            except OSError:
+                pass
+        for dn in dirs:
+            try:
+                os.chmod(os.path.join(root, dn), 0o700)
+            except OSError:
+                pass
+    try:
+        os.chmod(p, 0o700)
+    except OSError:
+        pass
+    shutil.rmtree(p, ignore_errors=True)
+
+
+def _inspect_trusted_ckpt(path):
+    """Inspect a trusted own-job checkpoint for atomic generation verification (#309).
+
+    Returns a dict with `{path, ckpt_sha, iter, consumed_ticket, replay_sha, recipe_sha, factory_sha,
+    branch_id, mtime, verified_format}` or `None` if the file is unreadable/corrupt. Only deserializes
+    checkpoints produced by this job.
+    """
+    p = Path(path)
+    if not p.is_file():
+        return None
+    try:
+        ckpt_sha = _sha256_file(p)
+        mtime = float(p.stat().st_mtime)
+    except OSError:
+        return None
+    try:
+        import torch
+    except Exception:
+        return dict(
+            path=p, ckpt_sha=ckpt_sha, iter=-1, consumed_ticket=-1, replay_sha='', recipe_sha='',
+            factory_sha='', branch_id='', mtime=mtime, verified_format=False,
+        )
+    if not zipfile.is_zipfile(p):
+        return None
+    try:
+        ck = torch.load(p, map_location='cpu', weights_only=False)
+    except Exception:
+        return None
+    if not isinstance(ck, dict):
+        return None
+    rs = ck.get('resume_state') if isinstance(ck.get('resume_state'), dict) else {}
+    meta = ck.get('meta') if isinstance(ck.get('meta'), dict) else {}
+    raw_iter = rs.get('iter', meta.get('iter', -1))
+    try:
+        iter_num = int(raw_iter)
+    except (TypeError, ValueError):
+        iter_num = -1
+    raw_ticket = rs.get('consumed_ticket', -1)
+    try:
+        ticket_num = int(raw_ticket)
+    except (TypeError, ValueError):
+        ticket_num = -1
+    return dict(
+        path=p,
+        ckpt_sha=ckpt_sha,
+        iter=iter_num,
+        consumed_ticket=ticket_num,
+        replay_sha=str(rs.get('replay_sha256') or '').strip(),
+        recipe_sha=str(rs.get('train_recipe_sha256') or '').strip(),
+        factory_sha=str(rs.get('factory_cfg_sha256') or '').strip(),
+        branch_id=str(rs.get('branch_id') or '').strip(),
+        mtime=mtime,
+        verified_format=True,
+    )
+
+
+def _verify_trusted_replay(path, expected_sha, *, expected_iter=None, expected_ticket=None):
+    """Verify a trusted own-job replay sidecar matches `expected_sha`, schema, and cursors (#309)."""
+    p = Path(path)
+    if not p.is_file():
+        return False
+    try:
+        if _sha256_file(p) != expected_sha:
+            return False
+    except OSError:
+        return False
+    try:
+        import torch
+    except Exception:
+        return True
+    try:
+        obj = torch.load(p, map_location='cpu', weights_only=False)
+    except Exception:
+        return False
+    if not isinstance(obj, dict) or not ('episodes' in obj or 'replay' in obj):
+        return False
+    if expected_iter is not None and expected_iter >= 0 and 'iter' in obj:
+        try:
+            if int(obj['iter']) != int(expected_iter):
+                return False
+        except (TypeError, ValueError):
+            return False
+    if expected_ticket is not None and expected_ticket >= 0 and 'consumed_ticket' in obj:
+        try:
+            if int(obj['consumed_ticket']) != int(expected_ticket):
+                return False
+        except (TypeError, ValueError):
+            return False
+    return True
+
+
+def _collect_local_replay_pool(run_sub):
+    """Map `sha256 -> Path` for existing committed replay sidecars in `run_sub` and `run_sub/.gens`."""
+    pool = {}
+    candidates = [run_sub/'replay_state.pt', run_sub/'replay_state.prev.pt']
+    gens = run_sub/'.gens'
+    if gens.is_dir():
+        for gd in sorted(gens.iterdir()):
+            if gd.is_dir():
+                candidates.append(gd/'replay_state.pt')
+    for rp in candidates:
+        if rp.is_file():
+            try:
+                sha = _sha256_file(rp)
+                pool.setdefault(sha, rp)
+            except OSError:
+                pass
+    return pool
+
+
+def _collect_existing_verified_gens(run_sub, replay_pool):
+    """Read already-committed verified generations from `run_sub` so an interrupted or mismatched sync never degrades them."""
+    out = []
+    seen_keys = set()
+    cand_ckpts = []
+    manifest_p = run_sub/COMMITTED_MANIFEST_NAME
+    if manifest_p.is_file():
+        try:
+            man = json.loads(manifest_p.read_text(encoding='utf-8'))
+            for slot in ('primary', 'prev'):
+                ent = man.get(slot)
+                if isinstance(ent, dict) and ent.get('gen_dir'):
+                    cand_ckpts.append(run_sub/'.gens'/ent['gen_dir']/'last.pt')
+        except Exception:
+            pass
+    cand_ckpts.extend([run_sub/'last.pt', run_sub/'last.prev.pt'])
+    for cp in cand_ckpts:
+        info = _inspect_trusted_ckpt(cp)
+        if info is None:
+            continue
+        rsha = info['replay_sha']
+        rp = None
+        if rsha:
+            rp = replay_pool.get(rsha)
+            if rp is None or not _verify_trusted_replay(
+                rp, rsha, expected_iter=info['iter'], expected_ticket=info['consumed_ticket']
+            ):
+                continue
+        key = (info['ckpt_sha'], rsha)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        out.append(dict(info, replay_path=rp, from_stage=False, remote_meta={}))
+    return out
+
+
+def _commit_verified_generations(run_sub, primary, prev=None):
+    """Atomically publish up to two verified immutable generations (`primary`, `prev`) into `run_sub/.gens`,
+    `committed_gen.json`, and independent flat paths (`replay_state*.pt`, `last*.pt`) under writer lock (#309).
+
+    Enforces monotonicity & lineage consistency against any existing committed generation so stale,
+    cross-branch, or corrupted syncs can never move the active selector backwards.
+    """
+    gens_root = run_sub/'.gens'
+    gens_root.mkdir(parents=True, exist_ok=True)
+    mp = run_sub/COMMITTED_MANIFEST_NAME
+
+    with _writer_lock(run_sub):
+        old_man = None
+        if mp.is_file():
+            try:
+                old_man = json.loads(mp.read_text(encoding='utf-8'))
+            except Exception:
+                old_man = None
+        old_prim = old_man.get('primary') if isinstance(old_man, dict) else None
+        if isinstance(old_prim, dict) and old_prim.get('gen_dir'):
+            old_gdir = gens_root/old_prim['gen_dir']
+            old_ck_ok = (old_gdir/'last.pt').is_file() and _sha256_file(old_gdir/'last.pt') == old_prim.get('ckpt_sha256')
+            old_rp_ok = (not old_prim.get('has_replay')) or (
+                (old_gdir/'replay_state.pt').is_file()
+                and _sha256_file(old_gdir/'replay_state.pt') == old_prim.get('replay_sha256')
+            )
+            if old_ck_ok and old_rp_ok:
+                same_primary = (
+                    primary['ckpt_sha'] == old_prim.get('ckpt_sha256')
+                    and primary['replay_sha'] == old_prim.get('replay_sha256', '')
+                )
+                if not same_primary:
+                    # Lineage & monotonicity guard (#309): never move active pointer backwards or across branches
+                    for fld, key in (
+                        ('branch_id', 'branch_id'),
+                        ('recipe_sha', 'train_recipe_sha256'),
+                        ('factory_sha', 'factory_cfg_sha256'),
+                    ):
+                        ov = str(old_prim.get(key) or '').strip()
+                        nv = str(primary.get(fld) or '').strip()
+                        if ov and nv and ov != nv:
+                            raise ValueError(f'lineage changed: {key}')
+                    old_it = int(old_prim.get('iter', -1))
+                    old_tk = int(old_prim.get('consumed_ticket', -1))
+                    if old_it >= 0 and int(primary['iter']) >= 0 and int(primary['iter']) < old_it:
+                        raise ValueError('stale generation: iter moved backwards')
+                    if old_tk >= 0 and int(primary.get('consumed_ticket', -1)) >= 0 and int(primary['consumed_ticket']) < old_tk:
+                        raise ValueError('stale generation: consumed_ticket moved backwards')
+
+        published = {}
+        keep_dirs = set()
+        for slot, g in (('primary', primary), ('prev', prev)):
+            if g is None:
+                continue
+            receipt = dict(
+                format='colab_exact_pair_v1',
+                iter=int(g['iter']),
+                consumed_ticket=int(g.get('consumed_ticket', -1)),
+                ckpt_sha256=g['ckpt_sha'],
+                replay_sha256=g['replay_sha'],
+                train_recipe_sha256=g['recipe_sha'],
+                factory_cfg_sha256=g.get('factory_sha', ''),
+                branch_id=g['branch_id'],
+                has_replay=bool(g.get('replay_path') is not None),
+            )
+            raw_receipt = (json.dumps(receipt, allow_nan=False, sort_keys=True, separators=(',', ':')) + '\n').encode('utf-8')
+            rec_key = hashlib.sha256(raw_receipt).hexdigest()[:16]
+            gname = f'g{g["iter"]}_{rec_key}'
+            gdir = gens_root/gname
+            keep_dirs.add(gname)
+            g_ckpt = gdir/'last.pt'
+            g_rep = gdir/'replay_state.pt'
+            if not (g_ckpt.is_file() and _sha256_file(g_ckpt) == g['ckpt_sha']):
+                stage_dir = gens_root/f'.incoming_{os.getpid()}_{time.time_ns()}'
+                stage_dir.mkdir(parents=True, exist_ok=True)
+                try:
+                    if g.get('replay_path') is not None:
+                        _atomic_install_file(g['replay_path'], stage_dir/'replay_state.pt', readonly=True)
+                        if g['replay_sha'] and _sha256_file(stage_dir/'replay_state.pt') != g['replay_sha']:
+                            raise ValueError('replay checksum mismatch during install')
+                    _atomic_install_file(g['path'], stage_dir/'last.pt', readonly=True)
+                    if _sha256_file(stage_dir/'last.pt') != g['ckpt_sha']:
+                        raise ValueError('checkpoint checksum mismatch during install')
+                    with open(stage_dir/'receipt.json', 'wb') as rf:
+                        rf.write(raw_receipt)
+                        rf.flush()
+                        os.fsync(rf.fileno())
+                    os.chmod(stage_dir/'receipt.json', 0o444)
+                    _syncdir(stage_dir)
+                    if gdir.exists():
+                        _rmtree_ro(gdir)
+                    os.rename(stage_dir, gdir)
+                    _syncdir(gens_root)
+                finally:
+                    if stage_dir.exists():
+                        _rmtree_ro(stage_dir)
+            published[slot] = dict(receipt, gen_dir=gname)
+            # Update flat paths strictly as independent copies from immutable gen_dir (replay before ckpt!)
+            if slot == 'primary':
+                if g.get('replay_path') is not None:
+                    _atomic_install_file(g_rep, run_sub/'replay_state.pt')
+                _atomic_install_file(g_ckpt, run_sub/'last.pt')
+            else:
+                if g.get('replay_path') is not None:
+                    _atomic_install_file(g_rep, run_sub/'replay_state.prev.pt')
+                _atomic_install_file(g_ckpt, run_sub/'last.prev.pt')
+
+        manifest = dict(
+            schema='colab_committed_gen_v1',
+            committed_at=time.time(),
+            primary=published.get('primary'),
+            prev=published.get('prev'),
+        )
+        mtmp = mp.with_suffix('.tmp')
+        with open(mtmp, 'w', encoding='utf-8') as f:
+            f.write(json.dumps(manifest, indent=1, sort_keys=True))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(mtmp, mp)
+        _syncdir(run_sub)
+
+        # Prune old generation snapshots no longer referenced by primary or prev
+        for old in list(gens_root.iterdir()):
+            if old.is_dir() and not old.name.startswith('.incoming_') and old.name not in keep_dirs:
+                _rmtree_ro(old)
+        return manifest
+
+
+def _sync_ckpt_bundle_group(job, s, d, seen, st_files, parent_rel, changed_rels):
+    """Transactionally stage, SHA-verify, and atomically commit checkpoint+replay generations (#309).
+
+    Never overwrites existing committed `last*.pt` / `replay_state*.pt` in place during transfer.
+    If transfer interrupts or source advances mid-sync, existing committed generations remain 100% intact;
+    on source advance, performs one bounded replay re-fetch to pair newly saved checkpoints by exact SHA-256.
+    """
+    run_sub = d/parent_rel
+    run_sub.mkdir(parents=True, exist_ok=True)
+    order_idx = {nm: i for i, nm in enumerate(CKPT_BUNDLE_NAMES)}
+    # Pull replay files strictly BEFORE checkpoint files into an isolated staging directory
+    to_pull = sorted(
+        changed_rels,
+        key=lambda x: (order_idx.get(Path(x).name, 99), x),
+    )
+    stage_root = d/'.sync_stage'/f's_{os.getpid()}_{int(time.time()*1e6)}'
+    (stage_root/parent_rel).mkdir(parents=True, exist_ok=True)
+    got_group = {}
+    pulled_meta = {}
+    try:
+        for r in to_pull:
+            with _pull_into(stage_root):
+                one = pull(s, job, [r], False)
+            if one:
+                pulled_meta.update(one)
+        stage_sub = stage_root/parent_rel
+        staged_pts = list(stage_sub.glob('*.pt'))
+        if not staged_pts:
+            # Mocked `pull()` in unit tests that does not write local files
+            got_group.update(pulled_meta)
+            seen.update(pulled_meta)
+            save_seen(d, seen)
+            return got_group
+
+        # Build content-addressed replay pool from newly staged + existing committed replays
+        replay_pool = _collect_local_replay_pool(run_sub)
+        staged_replay_meta = {}  # sha -> (rel, meta)
+        for rname in ('replay_state.pt', 'replay_state.prev.pt'):
+            rp = stage_sub/rname
+            if rp.is_file():
+                rsha = _sha256_file(rp)
+                replay_pool[rsha] = rp
+                rrel = f'{parent_rel}/{rname}' if parent_rel != '.' else rname
+                if rrel in pulled_meta:
+                    staged_replay_meta[rsha] = (rrel, pulled_meta[rrel])
+
+        # Inspect staged checkpoints
+        staged_ckpts = []
+        for cname in ('last.pt', 'last.prev.pt'):
+            cp = stage_sub/cname
+            if cp.is_file():
+                info = _inspect_trusted_ckpt(cp)
+                if info is not None:
+                    crel = f'{parent_rel}/{cname}' if parent_rel != '.' else cname
+                    info['rel'] = crel
+                    info['meta'] = pulled_meta.get(crel)
+                    staged_ckpts.append(info)
+
+        # Bounded 1-round replay re-fetch when source saved a newer generation mid-transfer (#309)
+        missing_shas = {
+            c['replay_sha'] for c in staged_ckpts
+            if c['replay_sha'] and c['replay_sha'] not in replay_pool
+        }
+        if missing_shas:
+            refetch_root = stage_root/'_refetch'
+            (refetch_root/parent_rel).mkdir(parents=True, exist_ok=True)
+            for rname in ('replay_state.pt', 'replay_state.prev.pt'):
+                rrel = f'{parent_rel}/{rname}' if parent_rel != '.' else rname
+                if rrel not in st_files:
+                    continue
+                try:
+                    with _pull_into(refetch_root):
+                        one_r = pull(s, job, [rrel], False)
+                except Exception:
+                    one_r = {}
+                rp_new = refetch_root/rrel
+                if rp_new.is_file():
+                    rsha = _sha256_file(rp_new)
+                    replay_pool[rsha] = rp_new
+                    if rrel in one_r:
+                        staged_replay_meta[rsha] = (rrel, one_r[rrel])
+
+        # Verify every candidate generation (both staged and previously committed)
+        existing_gens = _collect_existing_verified_gens(run_sub, replay_pool)
+        verified_map = {}
+        unmatched_iters = []
+        for g in existing_gens:
+            verified_map[(g['ckpt_sha'], g['replay_sha'])] = g
+        for c in staged_ckpts:
+            rsha = c['replay_sha']
+            rp = None
+            if rsha:
+                rp = replay_pool.get(rsha)
+                if rp is None or not _verify_trusted_replay(
+                    rp, rsha, expected_iter=c['iter'], expected_ticket=c['consumed_ticket']
+                ):
+                    unmatched_iters.append(c['iter'])
+                    continue
+            rm = {}
+            if c.get('meta') is not None:
+                rm[c['rel']] = c['meta']
+            if rsha and rsha in staged_replay_meta:
+                rr, rmeta = staged_replay_meta[rsha]
+                rm[rr] = rmeta
+            verified_map[(c['ckpt_sha'], rsha)] = dict(c, replay_path=rp, from_stage=True, remote_meta=rm)
+
+        ranked = sorted(
+            verified_map.values(),
+            key=lambda g: (int(g['iter']), float(g['mtime']), g['ckpt_sha']),
+            reverse=True,
+        )
+        if not ranked:
+            # Non-torch/mock checkpoints with no verified generation: preserve prior state without corrupting
+            if unmatched_iters:
+                say(job['name'], f'new recovery point uncommitted (unmatched iters={unmatched_iters}); keeping prior committed state')
+            return got_group
+
+        best_primary = ranked[0]
+        best_prev = ranked[1] if len(ranked) > 1 else None
+        prev_keys = {(g['ckpt_sha'], g['replay_sha']) for g in existing_gens[:2]}
+        new_keys = {(best_primary['ckpt_sha'], best_primary['replay_sha'])}
+        if best_prev is not None:
+            new_keys.add((best_prev['ckpt_sha'], best_prev['replay_sha']))
+
+        if new_keys != prev_keys or not (run_sub/COMMITTED_MANIFEST_NAME).is_file():
+            try:
+                _commit_verified_generations(run_sub, best_primary, best_prev)
+            except ValueError as e:
+                say(job['name'], f'rejected checkpoint generation commit ({e}); keeping prior committed state')
+                return got_group
+            for g in (best_primary, best_prev):
+                if g is not None and g.get('remote_meta'):
+                    got_group.update(g['remote_meta'])
+            if not unmatched_iters:
+                # All staged bundle files reconciled cleanly into the committed generation(s)
+                for r, m in pulled_meta.items():
+                    if st_files.get(r) == m:
+                        seen[r] = m
+                save_seen(d, seen)
+            else:
+                # Commit verified subset, leave unmatched remote entries out of `seen` so next sync retries
+                for g in (best_primary, best_prev):
+                    if g is not None:
+                        for r, m in g.get('remote_meta', {}).items():
+                            if st_files.get(r) == m:
+                                seen[r] = m
+                save_seen(d, seen)
+                say(job['name'], f'new recovery point partially uncommitted ({unmatched_iters}); committed gen {best_primary["iter"]}')
+        elif unmatched_iters:
+            say(job['name'], f'new recovery point uncommitted ({unmatched_iters}); keeping committed gen {best_primary["iter"]}')
+        return got_group
+    finally:
+        shutil.rmtree(stage_root, ignore_errors=True)
 
 
 def sync(job, s, sync_rows=None, sync_last=None, sync_eval=None):
     """The run's new and changed files and job.log from VM s -> (its status, the files that came back). The .pt first:
-    metrics.jsonl is not behind the last.pt here (a row more is done again after a resume). Bulk rowN.pt snapshots are
-    skipped unless sync_rows (or job['sync_rows']) is set; last.pt and eval/row*.pt default to skipped in --tunnel
-    (DiLoCo) mode where the local Mac Hub already holds hub_last.pt and eval/outer_r*.pt."""
+    metrics.jsonl is not behind the last.pt here (a row more is done again after a resume). Checkpoint+replay bundles
+    (`last*.pt`, `replay_state*.pt`) are staged, SHA-verified, and atomically committed per generation so interrupted
+    transfers or mid-sync saves never corrupt previously verified recovery points (#309)."""
     if sync_rows is None:
         sync_rows = bool(job.get('sync_rows'))
     if sync_last is None:
@@ -577,15 +1117,23 @@ def sync(job, s, sync_rows=None, sync_last=None, sync_eval=None):
     new = [r for r, v in st['files'].items()
            if seen.get(r) != v and wants_sync(r, sync_rows, sync_last=sync_last, sync_eval=sync_eval)]
     got = {}
-    for r in sorted(
-        (x for x in new if x.endswith('.pt')),
-        key=lambda x: (Path(x).name == 'last.pt', Path(x).name == 'last.prev.pt', x),
-    ):  # sync replay_state*.pt strictly BEFORE last*.pt so exact-resume SHA always resolves
+    bundle_groups = {}
+    other_pts = []
+    for r in new:
+        if not r.endswith('.pt'):
+            continue
+        if Path(r).name in CKPT_BUNDLE_NAMES:
+            bundle_groups.setdefault(str(Path(r).parent), []).append(r)
+        else:
+            other_pts.append(r)
+    for r in sorted(other_pts):
         one = pull(s, job, [r], False)
         got.update(one)
         if one:
             seen.update(one)
             save_seen(d, seen)
+    for parent_rel, rels in sorted(bundle_groups.items()):
+        got.update(_sync_ckpt_bundle_group(job, s, d, seen, st['files'], parent_rel, rels))
     small = pull(s, job, sorted(x for x in new if not x.endswith('.pt'))+['job.log'], True)
     got.update(small)
     seen.update((r, v) for r, v in small.items() if r != 'job.log')
@@ -646,16 +1194,67 @@ def should_skip_in_pt(job, back, run_dir):
 
 
 def prune_orphaned_tmps(job_dir):
-    """Remove orphaned tmp* staging directories left behind inside a job folder by interrupted pulls."""
+    """Remove orphaned tmp* / .sync_stage staging directories left behind inside a job folder by interrupted pulls."""
     removed = []
     d = Path(job_dir)
     if not d.exists():
         return removed
     for p in sorted(d.iterdir()):
-        if p.is_dir() and p.name.startswith('tmp'):
+        if p.is_dir() and (p.name.startswith('tmp') or p.name == '.sync_stage'):
             shutil.rmtree(p, ignore_errors=True)
             removed.append(p.name)
     return removed
+
+
+def _collect_launch_run_files(run):
+    """Collect verified run files to upload to a fresh VM, honoring committed_gen.json when present (#309)."""
+    if not run.exists():
+        return []
+    # Re-ensure flat paths match committed_gen.json in any sub-run directory that has one
+    for mp in sorted(run.rglob(COMMITTED_MANIFEST_NAME)):
+        if any(part.startswith('.') for part in mp.relative_to(run).parts):
+            continue
+        sub = mp.parent
+        try:
+            man = json.loads(mp.read_text(encoding='utf-8'))
+        except Exception:
+            continue
+        for slot, ck_name, rp_name in (
+            ('primary', 'last.pt', 'replay_state.pt'),
+            ('prev', 'last.prev.pt', 'replay_state.prev.pt'),
+        ):
+            ent = man.get(slot)
+            if not isinstance(ent, dict) or not ent.get('gen_dir'):
+                continue
+            gdir = sub/'.gens'/ent['gen_dir']
+            g_ck = gdir/'last.pt'
+            g_rp = gdir/'replay_state.pt'
+            if g_ck.is_file() and _sha256_file(g_ck) == ent.get('ckpt_sha256'):
+                if ent.get('has_replay') and g_rp.is_file() and _sha256_file(g_rp) == ent.get('replay_sha256'):
+                    if not (sub/rp_name).is_file() or _sha256_file(sub/rp_name) != ent['replay_sha256']:
+                        _atomic_install_file(g_rp, sub/rp_name)
+                if not (sub/ck_name).is_file() or _sha256_file(sub/ck_name) != ent['ckpt_sha256']:
+                    _atomic_install_file(g_ck, sub/ck_name)
+    has_last = any(
+        f.name == 'last.pt' and not any(part.startswith('.') for part in f.relative_to(run).parts)
+        for f in run.rglob('last.pt') if f.is_file()
+    )
+    if not has_last:
+        return []
+    return sorted(
+        (
+            f for f in run.rglob('*')
+            if f.is_file()
+            and not f.name.startswith('.')
+            and f.name != COMMITTED_MANIFEST_NAME
+            and not any(part.startswith('.') for part in f.relative_to(run).parts)
+            and (
+                f.name in ('last.pt', 'last.prev.pt', 'replay_state.pt', 'replay_state.prev.pt', 'metrics.jsonl', 'eval_history.jsonl')
+                or (f.suffix != '.pt' and f.stat().st_size <= SMALL)
+            )
+        ),
+        key=lambda p: (p.name == 'last.pt', p.name == 'last.prev.pt', str(p)),
+    )
 
 
 def launch(job, vm=None):
@@ -667,16 +1266,7 @@ def launch(job, vm=None):
     job['starts'].append(dict(time=time.time(), session=s, gpu=g))
     save(job)
     run = d/'run'
-    back = sorted(
-        (
-            f for f in run.rglob('*') if f.is_file() and not f.name.startswith('.') and
-            (
-                f.name in ('last.pt', 'last.prev.pt', 'replay_state.pt', 'replay_state.prev.pt', 'metrics.jsonl', 'eval_history.jsonl')
-                or (f.suffix != '.pt' and f.stat().st_size <= SMALL)
-            )
-        ),
-        key=lambda p: (p.name == 'last.pt', p.name == 'last.prev.pt', str(p)),
-    ) if any(run.rglob('last.pt')) else []
+    back = _collect_launch_run_files(run)
     skip_in_pt = should_skip_in_pt(job, back, run)
     try:
         dirs = sorted({'in', 'run'} | {str(Path('run')/f.relative_to(run).parent) for f in back})

@@ -311,11 +311,12 @@ def test_306_permutation_mirror_and_unit_scale_invariance() -> None:
             o_base = dict(hflash.observe(b, x, k, units="normalized", unpaired=True))
             o_perm = apply_permutation(o_base, row_perm=rperm, mv_perm=mperm)
 
-            # Mirror MV coordinate (negate mv_pos, mv_prev_pos, mv_achieved, mv_sat; swap mv_lo/mv_hi)
+            # Mirror MV coordinate (negate mv_pos, mv_prev_pos, mv_achieved, mv_prev_achieved, mv_sat; swap mv_lo/mv_hi)
             o_mirr = dict(o_base)
             o_mirr["mv_pos"] = -o_base["mv_pos"]
             o_mirr["mv_prev_pos"] = -o_base["mv_prev_pos"]
             o_mirr["mv_achieved"] = -o_base["mv_achieved"]
+            o_mirr["mv_prev_achieved"] = -o_base["mv_prev_achieved"]
             o_mirr["mv_sat"] = -o_base["mv_sat"]
             o_mirr["mv_lo"] = -o_base["mv_hi"]
             o_mirr["mv_hi"] = -o_base["mv_lo"]
@@ -327,9 +328,11 @@ def test_306_permutation_mirror_and_unit_scale_invariance() -> None:
             o_phys["mv_pos"] = off_m + o_phys["mv_pos"] * sc_m
             o_phys["mv_prev_pos"] = off_m + o_phys["mv_prev_pos"] * sc_m
             o_phys["mv_achieved"] = off_m + o_phys["mv_achieved"] * sc_m
+            o_phys["mv_prev_achieved"] = off_m + o_phys["mv_prev_achieved"] * sc_m
             o_phys["mv_lo"] = off_m + o_phys["mv_lo"] * sc_m
             o_phys["mv_hi"] = off_m + o_phys["mv_hi"] * sc_m
             o_phys["mv_slew"] = o_phys["mv_slew"] * sc_m
+            o_phys["mv_slew_nom"] = o_phys["mv_slew_nom"] * sc_m
 
             a_orig = ctl_orig.act(o_base)
             a_perm = ctl_perm.act(o_perm)

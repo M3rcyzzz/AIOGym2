@@ -47,6 +47,7 @@ _MV_1D_KEYS: tuple[str, ...] = (
     "mv_lo",
     "mv_hi",
     "mv_slew",
+    "mv_slew_nom",
     "mv_mask",
     "gain_sign",
 )

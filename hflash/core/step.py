@@ -47,6 +47,7 @@ def reset(batch: ProcessBatch, *, calm: bool = False) -> SimState:
         prev_u=(s["un"] * c["mvm"]).clone(),
         ua=s["un"].clone(),
         xv=s["un"].clone(),
+        prev_xv=s["un"].clone(),
         buf=w[:, None, :].expand(n, dmax + 1, nu).contiguous(),
         sr=w[:, None, :, None].expand(n, ncv, nu, 2).contiguous(),
         si=torch.zeros(n, ncv, nu, 2, dtype=f, device=dev),
@@ -155,8 +156,14 @@ def _apply_phys_map_to_obs(obs: Obs, batch: ProcessBatch) -> Obs:
     out["mv_lo"] = (mv_off + obs["mv_lo"] * mv_sc) * mm
     out["mv_hi"] = (mv_off + obs["mv_hi"] * mv_sc) * mm
     out["mv_slew"] = (obs["mv_slew"] * mv_sc) * mm
+    if "mv_slew_nom" in obs and obs["mv_slew_nom"] is not None:
+        out["mv_slew_nom"] = (obs["mv_slew_nom"] * mv_sc) * mm
+    if "mv_prev_slew_nom" in obs and obs["mv_prev_slew_nom"] is not None:
+        out["mv_prev_slew_nom"] = (obs["mv_prev_slew_nom"] * mv_sc) * mm
     if "mv_achieved" in obs and obs["mv_achieved"] is not None:
         out["mv_achieved"] = (mv_off + obs["mv_achieved"] * mv_sc) * mm
+    if "mv_prev_achieved" in obs and obs["mv_prev_achieved"] is not None:
+        out["mv_prev_achieved"] = (mv_off + obs["mv_prev_achieved"] * mv_sc) * mm
     return out  # type: ignore[return-value]
 
 
@@ -185,8 +192,10 @@ def observe(
     u_lo_pub = t["ulo"]
     u_hi_pub = t["uhi"]
     mv_ach_pub: Optional[torch.Tensor] = None
+    mv_prev_ach_pub: Optional[torch.Tensor] = None
     mv_sat_pub: Optional[torch.Tensor] = None
     mv_ach_known_pub: Optional[torch.Tensor] = None
+    mv_prev_ach_known_pub: Optional[torch.Tensor] = None
     cap = batch.cap
     if cap is not None:
         cap_on = cap.active_at(k)
@@ -198,9 +207,12 @@ def observe(
         if bool(cap.expose_obs.any()):
             exp_m = cap.expose_obs[:, None]
             mv_ach_pub = torch.where(exp_m, state.xv, state.u)
+            pxv = state.prev_xv if state.prev_xv is not None else state.xv
+            mv_prev_ach_pub = torch.where(exp_m, pxv, state.prev_u)
             raw_sat = state.mv_sat if state.mv_sat is not None else torch.zeros_like(state.u)
             mv_sat_pub = torch.where(exp_m, raw_sat, torch.zeros_like(state.u))
             mv_ach_known_pub = exp_m.expand_as(state.u).to(state.u.dtype) * c["mvm"]
+            mv_prev_ach_known_pub = mv_ach_known_pub if k > 0 else torch.zeros_like(mv_ach_known_pub)
     obs = build_obs(
         y=state.y,
         prev_y=state.prev_y,
@@ -231,8 +243,10 @@ def observe(
         row_perm=batch.row_perm,
         mv_perm=batch.mv_perm,
         mv_achieved=mv_ach_pub,
+        mv_prev_achieved=mv_prev_ach_pub,
         mv_sat=mv_sat_pub,
         mv_ach_known=mv_ach_known_pub,
+        mv_prev_ach_known=mv_prev_ach_known_pub,
     )
     if units == "physical" and apply_phys_map:
         return _apply_phys_map_to_obs(obs, batch)
