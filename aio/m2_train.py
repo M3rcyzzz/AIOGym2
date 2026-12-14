@@ -714,6 +714,7 @@ def _forward_seq_any(
     cv_value: Optional[torch.Tensor] = None,
     cv_band: Optional[torch.Tensor] = None,
     cv_frame_id: Optional[torch.Tensor] = None,
+    cv_age_steps: Optional[torch.Tensor] = None,
     mv_ach_known: Optional[torch.Tensor] = None,
     mv_du_real: Optional[torch.Tensor] = None,
     mv_du_real_valid: Optional[torch.Tensor] = None,
@@ -740,6 +741,8 @@ def _forward_seq_any(
             kw["cv_band"] = cv_band
         if cv_frame_id is not None:
             kw["cv_frame_id"] = cv_frame_id
+        if cv_age_steps is not None:
+            kw["cv_age_steps"] = cv_age_steps
         if mv_ach_known is not None:
             kw["mv_ach_known"] = mv_ach_known
         if mv_du_real is not None:
@@ -1173,6 +1176,7 @@ def collect_base_and_tree_m2(
     cv_val_seq = torch.zeros(B, steps, ncv, dtype=torch.float32, device=buf_dev)
     cv_band_seq = torch.ones(B, steps, ncv, dtype=torch.float32, device=buf_dev)
     cv_frame_seq = torch.zeros(B, steps, ncv, dtype=torch.int16, device=buf_dev)
+    cv_age_seq = torch.zeros(B, steps, ncv, dtype=torch.float32, device=buf_dev)
     mv_ach_known_seq = torch.zeros(B, steps, nmv, dtype=torch.bool, device=buf_dev)
     mv_du_real_seq = torch.zeros(B, steps, nmv, dtype=torch.float32, device=buf_dev)
     mv_du_real_valid_seq = torch.zeros(B, steps, nmv, dtype=torch.bool, device=buf_dev)
@@ -1278,6 +1282,7 @@ def collect_base_and_tree_m2(
         cv_meas_k, cv_band_meas_k = _extract_public_fixed_origin_cv(cur_batch, st, k_env, device=device)
         cv_frame_val = 1 if (switch_k > 0 and k >= switch_k) else 0
         cv_frame_k = torch.full((B, ncv), cv_frame_val, device=device, dtype=torch.long)
+        cv_age_k = obs_raw["cv_age"].to(device=device, dtype=torch.float32)
         cv_f, mv_f, pair, cm, mm, s_sign, dual_mv_k, pair_is_signed_k = encode_public_obs_m2_dual(
             obs, prev_act_pub, device=device, dtype=torch.float32, units="normalized",
             mv_dim=mv_dim_pol, use_nominal_slew=use_nom_slew_pol,
@@ -1344,6 +1349,7 @@ def collect_base_and_tree_m2(
                 step_kw["cv_value"] = cv_meas_k
                 step_kw["cv_band"] = cv_band_meas_k
                 step_kw["cv_frame_id"] = cv_frame_k
+                step_kw["cv_age_steps"] = cv_age_k
                 if obs_raw.get("mv_ach_known") is not None:
                     ak_k = (obs_raw["mv_ach_known"].to(device=device, dtype=torch.float32) > 0.5).to(torch.float32) * mm
                 elif obs_raw.get("mv_achieved") is not None:
@@ -1440,6 +1446,7 @@ def collect_base_and_tree_m2(
         cv_val_seq[:, k] = cv_meas_k.to(device=buf_dev, dtype=torch.float32)
         cv_band_seq[:, k] = cv_band_meas_k.to(device=buf_dev, dtype=torch.float32)
         cv_frame_seq[:, k] = cv_frame_val
+        cv_age_seq[:, k] = cv_age_k.to(device=buf_dev, dtype=torch.float32)
         if obs_raw.get("mv_ach_known") is not None:
             ak_b_k = (obs_raw["mv_ach_known"].to(device=buf_dev) > 0.5) & (mm.to(device=buf_dev) > 0.5)
         elif obs_raw.get("mv_achieved") is not None:
@@ -1503,6 +1510,7 @@ def collect_base_and_tree_m2(
         cv_val_seq = cv_val_seq.cpu()
         cv_band_seq = cv_band_seq.cpu()
         cv_frame_seq = cv_frame_seq.cpu()
+        cv_age_seq = cv_age_seq.cpu()
         mv_ach_known_seq = mv_ach_known_seq.cpu()
         mv_du_real_seq = mv_du_real_seq.cpu()
         mv_du_real_valid_seq = mv_du_real_valid_seq.cpu()
@@ -1680,6 +1688,7 @@ def collect_base_and_tree_m2(
                             rec_kw["cv_value"] = cv_val_seq[idx_b, kr].to(device=device, dtype=torch.float32)
                             rec_kw["cv_band"] = cv_band_seq[idx_b, kr].to(device=device, dtype=torch.float32)
                             rec_kw["cv_frame_id"] = cv_frame_seq[idx_b, kr].to(device=device, dtype=torch.long)
+                            rec_kw["cv_age_steps"] = cv_age_seq[idx_b, kr].to(device=device, dtype=torch.float32)
                             rec_kw["mv_ach_known"] = mv_ach_known_seq[idx_b, kr].to(device=device, dtype=torch.float32)
                             rec_kw["mv_du_real"] = mv_du_real_seq[idx_b, kr].to(device=device, dtype=torch.float32)
                             rec_kw["mv_du_real_valid"] = mv_du_real_valid_seq[idx_b, kr].to(device=device, dtype=torch.float32)
@@ -1741,6 +1750,7 @@ def collect_base_and_tree_m2(
         br_cv_val = torch.zeros(Bf * K_pol, H_f, ncv, dtype=torch.float32, device=br_buf_dev)
         br_cv_band = torch.ones(Bf * K_pol, H_f, ncv, dtype=torch.float32, device=br_buf_dev)
         br_cv_frame = torch.zeros(Bf * K_pol, H_f, ncv, dtype=torch.int16, device=br_buf_dev)
+        br_cv_age = torch.zeros(Bf * K_pol, H_f, ncv, dtype=torch.float32, device=br_buf_dev)
         br_frame_val = 1 if (switch_k > 0 and k0 >= switch_k) else 0
         br_mv_ak = torch.zeros(Bf * K_pol, H_f, nmv, dtype=torch.bool, device=br_buf_dev)
         br_mv_dur = torch.zeros(Bf * K_pol, H_f, nmv, dtype=torch.float32, device=br_buf_dev)
@@ -1803,10 +1813,12 @@ def collect_base_and_tree_m2(
             br_meas_p = br_meas_all[pol_idx_dev]
             br_band_p = br_band_all[pol_idx_dev]
             br_frame_p = torch.full((Bf * K_pol, ncv), br_frame_val, device=device, dtype=torch.long)
+            br_age_p = obs_pol["cv_age"].to(device=device, dtype=torch.float32)
             if _is_m3(policy):
                 br_step_kw["cv_value"] = br_meas_p
                 br_step_kw["cv_band"] = br_band_p
                 br_step_kw["cv_frame_id"] = br_frame_p
+                br_step_kw["cv_age_steps"] = br_age_p
                 if obs_pol.get("mv_ach_known") is not None:
                     ak_p = (obs_pol["mv_ach_known"].to(device=device, dtype=torch.float32) > 0.5).to(torch.float32) * mm_p
                 elif obs_pol.get("mv_achieved") is not None:
@@ -1936,6 +1948,7 @@ def collect_base_and_tree_m2(
             br_cv_val[:, t] = br_meas_p.to(device=br_buf_dev, dtype=torch.float32)
             br_cv_band[:, t] = br_band_p.to(device=br_buf_dev, dtype=torch.float32)
             br_cv_frame[:, t] = br_frame_val
+            br_cv_age[:, t] = br_age_p.to(device=br_buf_dev, dtype=torch.float32)
             if obs_pol.get("mv_ach_known") is not None:
                 ak_pb = (obs_pol["mv_ach_known"].to(device=br_buf_dev) > 0.5) & (mm_p.to(device=br_buf_dev) > 0.5)
             elif obs_pol.get("mv_achieved") is not None:
@@ -1982,6 +1995,7 @@ def collect_base_and_tree_m2(
             br_cv_val = br_cv_val.cpu()
             br_cv_band = br_cv_band.cpu()
             br_cv_frame = br_cv_frame.cpu()
+            br_cv_age = br_cv_age.cpu()
             br_mv_ak = br_mv_ak.cpu()
             br_mv_dur = br_mv_dur.cpu()
             br_mv_duv = br_mv_duv.cpu()
@@ -2085,6 +2099,7 @@ def collect_base_and_tree_m2(
                 "cv_value": br_cv_val.reshape(Bf, K_pol, H_f, ncv),
                 "cv_band": br_cv_band.reshape(Bf, K_pol, H_f, ncv),
                 "cv_frame_id": br_cv_frame.reshape(Bf, K_pol, H_f, ncv),
+                "cv_age": br_cv_age.reshape(Bf, K_pol, H_f, ncv),
                 "mv_ach_known": br_mv_ak.reshape(Bf, K_pol, H_f, nmv),
                 "mv_du_real": br_mv_dur.reshape(Bf, K_pol, H_f, nmv),
                 "mv_du_real_valid": br_mv_duv.reshape(Bf, K_pol, H_f, nmv),
@@ -2171,6 +2186,7 @@ def collect_base_and_tree_m2(
         "cv_value": cv_val_seq,
         "cv_band": cv_band_seq,
         "cv_frame_id": cv_frame_seq,
+        "cv_age": cv_age_seq,
         "mv_ach_known": mv_ach_known_seq,
         "mv_du_real": mv_du_real_seq,
         "mv_du_real_valid": mv_du_real_valid_seq,
@@ -2791,6 +2807,11 @@ def train_base_step_m2(
             if "cv_frame_id" in ep
             else None
         )
+        cv_age_full = (
+            _safe_zero(ep["cv_age"][b_sl, :t1].to(device=device, dtype=torch.float32), alive_pre[:, :, None])
+            if "cv_age" in ep
+            else _safe_zero(torch.expm1(cv_obs[..., 17].clamp(0.0, 6.0)).clamp(0.0, 256.0).round(), alive_pre[:, :, None])
+        )
         mv_ak_full = (
             (ep["mv_ach_known"][b_sl, :t1].to(device=device, dtype=torch.bool) & alive_pre[:, :, None]).to(torch.float32)
             if "mv_ach_known" in ep
@@ -2854,6 +2875,7 @@ def train_base_step_m2(
                     cv_value=(cv_val_full[:, s_start:t1] if cv_val_full is not None else None),
                     cv_band=(cv_band_full[:, s_start:t1] if cv_band_full is not None else None),
                     cv_frame_id=(cv_frame_full[:, s_start:t1] if cv_frame_full is not None else None),
+                    cv_age_steps=cv_age_full[:, s_start:t1],
                     mv_ach_known=(mv_ak_full[:, s_start:t1] if mv_ak_full is not None else None),
                     mv_du_real=(mv_dur_full[:, s_start:t1] if mv_dur_full is not None else None),
                     mv_du_real_valid=(mv_duv_full[:, s_start:t1] if mv_duv_full is not None else None),
@@ -2891,6 +2913,7 @@ def train_base_step_m2(
                 cv_value=(cv_val_full[:, s_start:t1] if cv_val_full is not None else None),
                 cv_band=(cv_band_full[:, s_start:t1] if cv_band_full is not None else None),
                 cv_frame_id=(cv_frame_full[:, s_start:t1] if cv_frame_full is not None else None),
+                cv_age_steps=cv_age_full[:, s_start:t1],
                 mv_ach_known=(mv_ak_full[:, s_start:t1] if mv_ak_full is not None else None),
                 mv_du_real=(mv_dur_full[:, s_start:t1] if mv_dur_full is not None else None),
                 mv_du_real_valid=(mv_duv_full[:, s_start:t1] if mv_duv_full is not None else None),
@@ -3312,6 +3335,11 @@ def train_tree_rl_step_m2(
                     if "cv_frame_id" in ep
                     else None
                 )
+                c_cva_u = (
+                    ep["cv_age"][orig_idx, s_start:k0].to(device=device, dtype=torch.float32)
+                    if "cv_age" in ep
+                    else torch.expm1(c_cv_u[..., 17].clamp(0.0, 6.0)).clamp(0.0, 256.0).round()
+                )
                 c_mvak_u = (
                     ep["mv_ach_known"][orig_idx, s_start:k0].to(device=device, dtype=torch.float32)
                     if "mv_ach_known" in ep
@@ -3340,6 +3368,8 @@ def train_tree_rl_step_m2(
                         c_cvv_u = _safe_zero(c_cvv_u, al_c0[:, :, None])
                     if c_cvb_u is not None:
                         c_cvb_u = torch.where(al_c0[:, :, None], c_cvb_u, torch.ones_like(c_cvb_u))
+                    if c_cva_u is not None:
+                        c_cva_u = _safe_zero(c_cva_u, al_c0[:, :, None])
                     if c_mvak_u is not None:
                         c_mvak_u = _safe_zero(c_mvak_u, al_c0[:, :, None])
                     if c_mvdur_u is not None:
@@ -3353,7 +3383,7 @@ def train_tree_rl_step_m2(
                     if c_dm_u is not None:
                         c_dm_u = c_dm_u & al_c0[:, :, None]
             else:
-                c_cv_u = c_cvv_u = c_cvb_u = c_cvf_u = c_mvak_u = c_mvdur_u = c_mvduv_u = c_mv_u = c_pr_u = c_cm_u = c_mm_u = c_dm_u = c_ss_u = None
+                c_cv_u = c_cvv_u = c_cvb_u = c_cvf_u = c_cva_u = c_mvak_u = c_mvdur_u = c_mvduv_u = c_mv_u = c_pr_u = c_cm_u = c_mm_u = c_dm_u = c_ss_u = None
 
             for g_list in chunks_g:
                 Kg = len(g_list)
@@ -3417,6 +3447,11 @@ def train_tree_rl_step_m2(
                     if "cv_frame_id" in r
                     else None
                 )
+                b_cva = (
+                    _safe_zero(r["cv_age"][u0:u1, g_list, :eval_len].to(device=device, dtype=torch.float32), alive_cg[:, :, :, None])
+                    if "cv_age" in r
+                    else _safe_zero(torch.expm1(b_cv[..., 17].clamp(0.0, 6.0)).clamp(0.0, 256.0).round(), alive_cg[:, :, :, None])
+                )
                 b_mvak = (
                     _safe_zero(r["mv_ach_known"][u0:u1, g_list, :eval_len].to(device=device, dtype=torch.float32), alive_cg[:, :, :, None])
                     if "mv_ach_known" in r
@@ -3465,6 +3500,11 @@ def train_tree_rl_step_m2(
                         if (c_cvf_u is not None and b_cvf is not None)
                         else None
                     )
+                    cva_in = (
+                        torch.cat((c_cva_u[:, None].expand(-1, Kg, -1, -1), b_cva), dim=2).reshape(Bu * Kg, ctx + eval_len, ep["ncv"])
+                        if (c_cva_u is not None and b_cva is not None)
+                        else None
+                    )
                     mvak_in = (
                         torch.cat((c_mvak_u[:, None].expand(-1, Kg, -1, -1), b_mvak), dim=2).reshape(Bu * Kg, ctx + eval_len, ep["nmv"])
                         if (c_mvak_u is not None and b_mvak is not None)
@@ -3499,6 +3539,7 @@ def train_tree_rl_step_m2(
                     cvv_in = b_cvv.reshape(Bu * Kg, eval_len, ep["ncv"]) if b_cvv is not None else None
                     cvb_in = b_cvb.reshape(Bu * Kg, eval_len, ep["ncv"]) if b_cvb is not None else None
                     cvf_in = b_cvf.reshape(Bu * Kg, eval_len, ep["ncv"]) if b_cvf is not None else None
+                    cva_in = b_cva.reshape(Bu * Kg, eval_len, ep["ncv"]) if b_cva is not None else None
                     mvak_in = b_mvak.reshape(Bu * Kg, eval_len, ep["nmv"]) if b_mvak is not None else None
                     mvdur_in = b_mvdur.reshape(Bu * Kg, eval_len, ep["nmv"]) if b_mvdur is not None else None
                     mvduv_in = b_mvduv.reshape(Bu * Kg, eval_len, ep["nmv"]) if b_mvduv is not None else None
@@ -3523,7 +3564,7 @@ def train_tree_rl_step_m2(
                                 gru_h0=e_gh0, ms_ema0=e_ms0, pair0_state0=e_p0_0, pipe_state0=e_pp0, gram_ema0=e_gr0, surprise_state0=e_su0,
                                 t_offset=s_start, sync_layers=sync_layers,
                                 dual_mv=dm_in, pair_is_signed=ep_pis_r, canonical_sign=ss_in, force_dual=use_dual_u,
-                                cv_value=cvv_in, cv_band=cvb_in, cv_frame_id=cvf_in, mv_ach_known=mvak_in,
+                                cv_value=cvv_in, cv_band=cvb_in, cv_frame_id=cvf_in, cv_age_steps=cva_in, mv_ach_known=mvak_in,
                                 mv_du_real=mvdur_in, mv_du_real_valid=mvduv_in,
                             )
                             raw_ema_t = getattr(policy_ema, "_orig_mod", policy_ema)
@@ -3543,7 +3584,7 @@ def train_tree_rl_step_m2(
                         gru_h0=gh0, ms_ema0=ms0, pair0_state0=p0_0, pipe_state0=pp0, gram_ema0=gr0, surprise_state0=su0,
                         t_offset=s_start, grad_ckpt=True, sync_layers=sync_layers,
                         dual_mv=dm_in, pair_is_signed=ep_pis_r, canonical_sign=ss_in, force_dual=use_dual_u,
-                        cv_value=cvv_in, cv_band=cvb_in, cv_frame_id=cvf_in, mv_ach_known=mvak_in,
+                        cv_value=cvv_in, cv_band=cvb_in, cv_frame_id=cvf_in, cv_age_steps=cva_in, mv_ach_known=mvak_in,
                         mv_du_real=mvdur_in, mv_du_real_valid=mvduv_in,
                     )
                     raw_pol_t = getattr(policy, "_orig_mod", policy)
