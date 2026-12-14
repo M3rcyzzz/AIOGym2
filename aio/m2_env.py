@@ -129,6 +129,135 @@ def parse_size_weights_m2(spec: str) -> tuple[tuple[int, int, float], ...]:
     return tuple((c, m, w / tot) for c, m, w in items)
 
 
+def _resolve_mech_batch_size(
+    dims: tuple[int, int],
+    base_mb: int,
+    mech_batch_by_size: Optional[Mapping[tuple[int, int], int]] = None,
+) -> int:
+    """Resolve mechanistic hardware batch size for `dims`, honoring explicit per-size overrides (#279)."""
+    if mech_batch_by_size:
+        if dims in mech_batch_by_size:
+            return max(1, int(mech_batch_by_size[dims]))
+        for (c_k, m_k), b_v in mech_batch_by_size.items():
+            if int(c_k) == int(dims[0]) and int(m_k) == int(dims[1]):
+                return max(1, int(b_v))
+    if dims[0] >= 48:
+        return max(1, int(base_mb) // 4)
+    if dims[0] >= 24:
+        return max(1, int(base_mb) // 2)
+    return max(1, int(base_mb))
+
+
+def _resolve_synth_batch_size(
+    dims: tuple[int, int],
+    batch_by_size: Mapping[tuple[int, int], int],
+) -> int:
+    if dims in batch_by_size:
+        return max(1, int(batch_by_size[dims]))
+    ncv = int(dims[0])
+    if ncv >= 48:
+        return max(1, int(batch_by_size.get((48, 20), 12)))
+    if ncv >= 16:
+        return max(1, int(batch_by_size.get((24, 10), 24)))
+    if ncv >= 8:
+        return max(1, int(batch_by_size.get((12, 5), 48)))
+    return max(1, int(batch_by_size.get((4, 2), 48)))
+
+
+def compute_sampling_exposure_table(
+    *,
+    size_weights: Sequence[tuple[int, int, float]],
+    batch_by_size: Mapping[tuple[int, int], int],
+    mech_prob: float,
+    mech_batch: int,
+    mech_size_weights: Sequence[tuple[int, int, float]],
+    mech_batch_by_size: Optional[Mapping[tuple[int, int], int]] = None,
+) -> dict[str, Any]:
+    """Compute analytical instance-level exposure shares decoupled from hardware batch sizes (#279)."""
+    mp = float(max(0.0, min(1.0, mech_prob)))
+    sp = 1.0 - mp
+    st = sum(float(p) for _, _, p in size_weights) or 1.0
+    mt = sum(float(p) for _, _, p in mech_size_weights) or 1.0
+
+    synth_rows: dict[str, dict[str, float]] = {}
+    eb_synth = 0.0
+    for c_s, m_s, p in size_weights:
+        dims = (int(c_s), int(m_s))
+        pw = float(p) / st
+        b = float(_resolve_synth_batch_size(dims, batch_by_size))
+        eb_synth += pw * b
+        synth_rows[f"{dims[0]}x{dims[1]}"] = {"batch_prob": sp * pw, "B": b, "exp_units": sp * pw * b}
+
+    mech_rows: dict[str, dict[str, float]] = {}
+    eb_mech = 0.0
+    for c_s, m_s, p in mech_size_weights:
+        dims = (int(c_s), int(m_s))
+        pw = float(p) / mt
+        b = float(_resolve_mech_batch_size(dims, mech_batch, mech_batch_by_size))
+        eb_mech += pw * b
+        mech_rows[f"{dims[0]}x{dims[1]}"] = {"batch_prob": mp * pw, "B": b, "exp_units": mp * pw * b}
+
+    eb_total = sp * eb_synth + mp * eb_mech
+    den = max(1e-12, eb_total)
+    for row in synth_rows.values():
+        row["instance_share"] = row["exp_units"] / den
+    for row in mech_rows.values():
+        row["instance_share"] = row["exp_units"] / den
+
+    return {
+        "E_B_synth": eb_synth,
+        "E_B_mech": eb_mech,
+        "E_B_total": eb_total,
+        "mech_batch_prob": mp,
+        "mech_instance_share": (mp * eb_mech) / den,
+        "synth_instance_share": (sp * eb_synth) / den,
+        "synth": synth_rows,
+        "mech": mech_rows,
+    }
+
+
+def exposure_matched_sampling_plan(
+    *,
+    target_mech_share: float,
+    size_weights: Sequence[tuple[int, int, float]],
+    batch_by_size: Mapping[tuple[int, int], int],
+    mech_size_shares: Sequence[tuple[int, int, float]],
+    mech_batch: int,
+    mech_batch_by_size: Optional[Mapping[tuple[int, int], int]] = None,
+) -> tuple[float, tuple[tuple[int, int, float], ...], dict[str, Any]]:
+    """Solve exact `(mech_prob, mech_size_weights)` so instance-level exposure matches `target_mech_share`
+    and `mech_size_shares` independently of hardware batch sizes (#279)."""
+    tgt = float(target_mech_share)
+    if not (0.0 <= tgt < 1.0):
+        raise ValueError(f"target_mech_share must lie in [0, 1), got {target_mech_share}")
+    st = sum(float(p) for _, _, p in size_weights) or 1.0
+    eb_synth = sum((float(p) / st) * float(_resolve_synth_batch_size((int(c), int(m)), batch_by_size)) for c, m, p in size_weights)
+
+    # Inside mechanistic pool: batch prob w_i proportional to target_share_i / B_i!
+    mt = sum(float(p) for _, _, p in mech_size_shares) or 1.0
+    raw_mw = []
+    for c_s, m_s, p in mech_size_shares:
+        dims = (int(c_s), int(m_s))
+        b = float(_resolve_mech_batch_size(dims, mech_batch, mech_batch_by_size))
+        raw_mw.append((dims[0], dims[1], (float(p) / mt) / b))
+    norm_mw = sum(w for _, _, w in raw_mw) or 1.0
+    eff_mech_sw = tuple((c, m, w / norm_mw) for c, m, w in raw_mw)
+    eb_mech = sum(w * float(_resolve_mech_batch_size((c, m), mech_batch, mech_batch_by_size)) for c, m, w in eff_mech_sw)
+
+    # Solve mp * eb_mech / ((1 - mp) * eb_synth + mp * eb_mech) = tgt
+    # => mp = (tgt * eb_synth) / ((1 - tgt) * eb_mech + tgt * eb_synth)
+    eff_mp = (tgt * eb_synth) / max(1e-12, (1.0 - tgt) * eb_mech + tgt * eb_synth)
+    table = compute_sampling_exposure_table(
+        size_weights=size_weights,
+        batch_by_size=batch_by_size,
+        mech_prob=eff_mp,
+        mech_batch=mech_batch,
+        mech_size_weights=eff_mech_sw,
+        mech_batch_by_size=mech_batch_by_size,
+    )
+    return float(eff_mp), eff_mech_sw, table
+
+
 class OmniPathologyEnvFactory:
     """Zero-leakage black-box Universal Pretrained APC training factory mixing:
       - Globally balanced `UNIVERSAL_M2_MIXTURE` across continuous multi-scale topologies
@@ -153,6 +282,7 @@ class OmniPathologyEnvFactory:
         mixture: Optional[Mapping[str, float]] = None,
         mech_prob: float = 0.24,
         mech_batch: int = 12,
+        mech_batch_by_size: Optional[Mapping[tuple[int, int], int]] = None,
         mech_size_weights: Sequence[tuple[int, int, float]] = (
             (12, 5, 0.65),
             (24, 10, 0.20),
@@ -174,6 +304,11 @@ class OmniPathologyEnvFactory:
         self.mixture = dict(UNIVERSAL_M2_MIXTURE if mixture is None else mixture)
         self.mech_prob = float(max(0.0, min(1.0, mech_prob)))
         self.mech_batch = max(1, int(mech_batch))
+        self.mech_batch_by_size: Optional[dict[tuple[int, int], int]] = (
+            {(int(c), int(m)): max(1, int(b)) for (c, m), b in mech_batch_by_size.items()}
+            if mech_batch_by_size
+            else None
+        )
         self.mech_size_weights = tuple(mech_size_weights)
         self.mech_fams_per_batch = max(1, min(len(ALLOWED_MECH_TRAIN), int(mech_fams_per_batch)))
         self.mech_drift_prob = float(max(0.0, min(1.0, mech_drift_prob)))
@@ -194,7 +329,7 @@ class OmniPathologyEnvFactory:
             return self._counter
 
     def _export_cfg(self) -> dict[str, Any]:
-        return dict(
+        out = dict(
             size_weights=self.size_weights,
             batch_by_size=self.batch_by_size,
             mixture=self.mixture,
@@ -207,6 +342,20 @@ class OmniPathologyEnvFactory:
             faults_prob=self.faults_prob,
             stock_p=self.stock_p,
             iz_p=self.iz_p,
+        )
+        if self.mech_batch_by_size:
+            out["mech_batch_by_size"] = dict(self.mech_batch_by_size)
+        return out
+
+    def exposure_table(self) -> dict[str, Any]:
+        """Return analytical instance-level sampling exposure breakdown for this factory (#279)."""
+        return compute_sampling_exposure_table(
+            size_weights=self.size_weights,
+            batch_by_size=self.batch_by_size,
+            mech_prob=self.mech_prob,
+            mech_batch=self.mech_batch,
+            mech_size_weights=self.mech_size_weights,
+            mech_batch_by_size=self.mech_batch_by_size,
         )
 
     def cfg_sha256(self) -> str:
@@ -228,6 +377,10 @@ class OmniPathologyEnvFactory:
             "stock_p": round(float(cfg["stock_p"]), 12),
             "iz_p": round(float(cfg["iz_p"]), 12),
         }
+        if cfg.get("mech_batch_by_size"):
+            canon["mech_batch_by_size"] = {
+                f"{int(c)}x{int(m)}": int(b) for (c, m), b in sorted(cfg["mech_batch_by_size"].items())
+            }
         return hashlib.sha256(json.dumps(canon, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
     @staticmethod
@@ -263,12 +416,7 @@ class OmniPathologyEnvFactory:
                         dims = (int(c_s), int(m_s))
                         break
             base_mb = int(cfg["mech_batch"])
-            if dims[0] >= 48:
-                n = max(1, base_mb // 4)
-            elif dims[0] >= 24:
-                n = max(1, base_mb // 2)
-            else:
-                n = max(1, base_mb)
+            n = _resolve_mech_batch_size(dims, base_mb, cfg.get("mech_batch_by_size"))
             # Scale-stratified sampling across ALL MIT train plants (including 12-MV & 16-MV coupled plantwide
             # complexes) so 24x10 / 48x20 mechanistic batches prioritize high-MV coupled topologies instead of
             # being drowned out by 2-5 MV plants (#240).

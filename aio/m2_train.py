@@ -81,7 +81,9 @@ from aio.m2_env import (
     AdaptiveCausalOracleM2,
     AsyncPathologyPrefetcher,
     OmniPathologyEnvFactory,
+    compute_sampling_exposure_table,
     evaluate_classical_pathologies_m2,
+    exposure_matched_sampling_plan,
     extract_fault_targets_m2,
     parse_size_weights_m2,
 )
@@ -3562,6 +3564,15 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--tb-48", type=int, default=4)
     ap.add_argument("--mech-prob", type=float, default=0.24)
     ap.add_argument("--mech-batch", type=int, default=12)
+    ap.add_argument("--mech-batch-12", type=int, default=0, help="Optional per-size mechanistic batch override for 12x5 (#279).")
+    ap.add_argument("--mech-batch-24", type=int, default=0, help="Optional per-size mechanistic batch override for 24x10 (#279).")
+    ap.add_argument("--mech-batch-48", type=int, default=0, help="Optional per-size mechanistic batch override for 48x20 (#279).")
+    ap.add_argument(
+        "--target-mech-share",
+        type=float,
+        default=0.0,
+        help="Optional target mechanistic *instance* exposure share in (0, 1); decouples logical exposure from hardware batch sizes (#279).",
+    )
     ap.add_argument("--mech-sizes", type=str, default="12x5:0.65,24x10:0.20,48x20:0.15")
     ap.add_argument("--mech-drift-prob", type=float, default=0.55)
     ap.add_argument("--unpaired", type=float, default=0.22)
@@ -3719,15 +3730,36 @@ def main(argv: Optional[list[str]] = None) -> int:
     size_weights = parse_size_weights_m2(args.sizes)
     mech_size_weights = parse_size_weights_m2(args.mech_sizes)
     batch_by_size = {(4, 2): args.batch_4, (12, 5): args.batch_12, (24, 10): args.batch_24, (48, 20): args.batch_48}
+    mech_batch_by_size: Optional[dict[tuple[int, int], int]] = {}
+    if int(args.mech_batch_12) > 0:
+        mech_batch_by_size[(12, 5)] = int(args.mech_batch_12)
+    if int(args.mech_batch_24) > 0:
+        mech_batch_by_size[(24, 10)] = int(args.mech_batch_24)
+    if int(args.mech_batch_48) > 0:
+        mech_batch_by_size[(48, 20)] = int(args.mech_batch_48)
+    if not mech_batch_by_size:
+        mech_batch_by_size = None
+    eff_mech_prob = float(args.mech_prob)
+    eff_mech_size_weights = mech_size_weights
+    if float(args.target_mech_share) > 0.0:
+        eff_mech_prob, eff_mech_size_weights, _exp_tbl = exposure_matched_sampling_plan(
+            target_mech_share=float(args.target_mech_share),
+            size_weights=size_weights,
+            batch_by_size=batch_by_size,
+            mech_size_shares=mech_size_weights,
+            mech_batch=args.mech_batch,
+            mech_batch_by_size=mech_batch_by_size,
+        )
     mb_by_ncv = {4: args.mb_4, 12: args.mb_12, 24: args.mb_24, 48: args.mb_48}
     tb_by_ncv = {4: args.tb_4, 12: args.tb_12, 24: args.tb_24, 48: args.tb_48}
     fb_by_ncv = {4: args.fork_batch_4, 12: args.fork_batch_12, 24: args.fork_batch_24, 48: args.fork_batch_48}
     _probe_factory = OmniPathologyEnvFactory(
         size_weights=size_weights,
         batch_by_size=batch_by_size,
-        mech_prob=args.mech_prob,
+        mech_prob=eff_mech_prob,
         mech_batch=args.mech_batch,
-        mech_size_weights=mech_size_weights,
+        mech_batch_by_size=mech_batch_by_size,
+        mech_size_weights=eff_mech_size_weights,
         mech_fams_per_batch=3,
         mech_drift_prob=args.mech_drift_prob,
         unpaired_prob=args.unpaired,
@@ -4062,9 +4094,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     factory = OmniPathologyEnvFactory(
         size_weights=size_weights,
         batch_by_size=batch_by_size,
-        mech_prob=args.mech_prob,
+        mech_prob=eff_mech_prob,
         mech_batch=args.mech_batch,
-        mech_size_weights=mech_size_weights,
+        mech_batch_by_size=mech_batch_by_size,
+        mech_size_weights=eff_mech_size_weights,
         mech_fams_per_batch=3,
         mech_drift_prob=args.mech_drift_prob,
         unpaired_prob=args.unpaired,

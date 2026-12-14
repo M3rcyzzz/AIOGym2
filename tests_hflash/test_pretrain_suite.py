@@ -37,13 +37,17 @@ EXTREME_RUNAWAY = {
     "microgrid_bess_hx": {"P_bess": 220.0, "u_cool": 0.15, "P_grid": 360.0, "P_load": 180.0},
     "exothermic_cstr_direct": {"F_cw": 1.2, "F_trim": 0.12, "F_in": 9.0, "F_out": 9.0},
     "mixing_tank_cascade": {"F_hot_sp": 1.5, "F_cold_sp": 1.5, "F_out_sp": 32.0, "P_hdr": 0.25},
+    "district_cooling_2z": {"u_pump": 1.0, "u_chw_1": 1.0, "u_chw_2": 1.0, "T_amb": 41.0},
+    "district_cooling_4z": {"u_pump": 1.0, "u_chw_1": 1.0, "u_chw_2": 1.0, "u_chw_3": 1.0, "u_chw_4": 1.0, "T_amb": 41.0},
+    "district_cooling_6z": {"u_pump": 1.0, "u_chw_1": 1.0, "u_chw_2": 1.0, "u_chw_3": 1.0, "u_chw_4": 1.0, "u_chw_5": 1.0, "u_chw_6": 1.0, "T_amb": 41.0},
+    "transport_inventory_net": {"F_in1": 1.0, "F_in2": 1.0, "u_bst": 0.25, "P_feed": 1.35},
 }
 OPEN_LOOP_UNSTABLE_PLANTS = {"exothermic_cstr_direct"}
 
 
 def test_pretrain_suite_clean_mit_hygiene_and_zero_eval_overlap():
     py_files = sorted(SUITE_DIR.glob("*.py"))
-    assert len(py_files) == 13, f"Expected __init__.py + 12 plant modules, found {len(py_files)}"
+    assert len(py_files) == 15, f"Expected __init__.py + 14 plant modules, found {len(py_files)}"
     bad_word = "a" + "p" + "c"
 
     for path in py_files:
@@ -61,7 +65,7 @@ def test_pretrain_suite_clean_mit_hygiene_and_zero_eval_overlap():
 
     # Strictly disjoint from ALL 20 eval plants and all 18 original mech-dev plants
     pre_set = set(MECH_PRETRAIN_FAMILIES)
-    assert len(pre_set) == 12
+    assert len(pre_set) == 16
     assert pre_set.isdisjoint(set(MECH_HELDOUT_FAMILIES))
     assert pre_set.isdisjoint(set(MECH_INDUSTRIAL_FAMILIES))
     assert pre_set.isdisjoint(set(MECH_DEV_FAMILIES))
