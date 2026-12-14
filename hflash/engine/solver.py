@@ -15,7 +15,9 @@ symbolic expressions (`hflash.engine.expr`). `Mech` packs the compiled tables of
   steady        batched damped Newton with exact Jacobian and continuation homotopy
   linearise / linearize, discrete, gains, responses, sub, tripped
 """
+from dataclasses import dataclass
 import math
+from typing import Literal, Optional
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -28,6 +30,19 @@ BIG = 96                         # batched CPU LU above this order runs single-t
 ERR_TOL, REFINE, AHEAD, RICH_OWN = 1.0, 4, 8, 2.0
 GUARD = 2
 GUARD_MODES = ("adaptive", "adaptive_fast", "static_guarded", "fixed")
+TRIP_CHECK_MODES = ("endpoint", "intra_step")
+
+
+@dataclass(frozen=True)
+class TripAudit:
+    """Per-episode interlock check diagnostics for one decision interval."""
+
+    hit: torch.Tensor          # (n,) bool: whether any interlock violated during [0, pace]
+    first_hit_t: torch.Tensor  # (n,) float: earliest crossing time in [0, pace] (NaN if no hit)
+    trip_var: torch.Tensor     # (n,) long: output channel index of earliest crossing (-1 if no hit)
+    min_margin: torch.Tensor   # (n,) float: minimum signed margin across interlocks (< 0 iff violated)
+    resolved: torch.Tensor     # (n,) bool: True when the full interval [0, pace] was resolved cleanly
+    mode: str                  # "endpoint" | "intra_step"
 STATS = None                     # optional list to collect plain-step error estimates (n,)
 _PACKED_CACHE: dict = {}         # bounded cache of Packed tables keyed by table identities & device/dtype
 _PACKED_CACHE_MAX = 512
@@ -882,6 +897,151 @@ class Mech:
             trhi = trhi.to(y.dtype)
         return ((y < trlo) | (y > trhi)).any(-1)
 
+    def _trip_margins(self, y):
+        """Return `(min_margin (n,), argmin_var (n,))` in physical output units (< 0 iff tripped)."""
+        n = y.shape[0]
+        dev, dt = y.device, y.dtype
+        if not self.trips or y.shape[-1] == 0:
+            return torch.full((n,), INF, dtype=dt, device=dev), torch.full((n,), -1, dtype=torch.long, device=dev)
+        trlo = self.r["trlo"].to(device=dev, dtype=dt)
+        trhi = self.r["trhi"].to(device=dev, dtype=dt)
+        has_lo = trlo > -1e20
+        has_hi = trhi < 1e20
+        m_lo = torch.where(has_lo, y - trlo, torch.full_like(y, INF))
+        m_hi = torch.where(has_hi, trhi - y, torch.full_like(y, INF))
+        m_ch = torch.minimum(m_lo, m_hi)
+        min_m, min_v = m_ch.min(dim=-1)
+        has_any = (has_lo | has_hi).any(dim=-1)
+        min_v = torch.where(has_any, min_v, torch.full_like(min_v, -1))
+        return min_m, min_v
+
+    @torch.no_grad()
+    def _ros2_single_step(self, x, w, p, dt_col, *, static=False):
+        """Advance one L-stable ROS2 step with per-episode step sizes `dt_col (n, 1)`."""
+        r = self.r
+        dt_safe = dt_col.clamp_min(1e-12)
+        mass_gh = r["mass"] / (GAMMA * dt_safe)
+        f, J = self.fj(x, w, p)
+        W = torch.diag_embed(mass_gh) - J
+        with one(W):
+            LU, piv, _ = torch.linalg.lu_factor_ex(W)
+        with one(LU):
+            k1 = torch.linalg.lu_solve(LU, piv, (f / GAMMA)[..., None])[..., 0]
+        fm = self.f(x + k1, w, p)
+        with one(LU):
+            k2 = torch.linalg.lu_solve(LU, piv, ((fm - 2.0 * r["mass"] * k1 / dt_safe) / GAMMA)[..., None])[..., 0]
+        dx = 1.5 * k1 + 0.5 * k2
+        if self.alg:
+            dx = torch.minimum(torch.maximum(dx, -r["zstep"]), r["zstep"])
+        x1 = torch.minimum(torch.maximum(x + dx, r["xlo"]), r["xhi"])
+        if self.alg:
+            x1 = self._algebraic(x1, w, p, static=static)
+        active = dt_col[:, 0] > 0.0
+        return torch.where(active[:, None], x1, x)
+
+    @torch.no_grad()
+    def _check_intra_step_trip(self, x0, w, p, S_acc, y_end, *, max_substeps: int = 80) -> TripAudit:
+        """Continuous intra-step interlock monitor over `[0, pace]` along an accepted trajectory (#241)."""
+        n = x0.shape[0]
+        dev, dt = x0.device, x0.dtype
+        if not self.trips:
+            return TripAudit(
+                hit=torch.zeros(n, dtype=torch.bool, device=dev),
+                first_hit_t=torch.full((n,), float("nan"), dtype=dt, device=dev),
+                trip_var=torch.full((n,), -1, dtype=torch.long, device=dev),
+                min_margin=torch.full((n,), INF, dtype=dt, device=dev),
+                resolved=torch.ones(n, dtype=torch.bool, device=dev),
+                mode="intra_step",
+            )
+
+        r = self.r
+        pace = r["h"][:, 0].to(device=dev, dtype=dt)
+        y0 = self.y(x0, w, p)
+        m_prev, v_prev = self._trip_margins(y0)
+        hit = m_prev < 0.0
+        first_hit_t = torch.where(hit, torch.zeros(n, dtype=dt, device=dev), torch.full((n,), float("nan"), dtype=dt, device=dev))
+        trip_var = torch.where(hit, v_prev, torch.full((n,), -1, dtype=torch.long, device=dev))
+        min_margin = m_prev.clone()
+
+        # Estimate local fastest differential mode time-scale to resolve fast boundary-layer transients
+        _, J0 = self.fj(x0, w, p)
+        dif = (r["mass"] > 0).to(dt)
+        rate_max = ((J0.abs().sum(dim=-1) / r["mass"].clamp_min(1e-12)) * dif).amax(dim=-1)
+        tau_fast = 1.0 / rate_max.clamp_min(1e-6)
+        h_acc = pace / float(max(int(S_acc), 8))
+        dt_cur = torch.minimum(h_acc, (0.20 * tau_fast).clamp_min(pace / 2000.0))
+
+        t_cur = torch.zeros(n, dtype=dt, device=dev)
+        x_cur = x0.clone()
+        prev_dm = torch.zeros(n, dtype=dt, device=dev)
+
+        for _ in range(max(16, int(max_substeps))):
+            rem = (pace - t_cur).clamp_min(0.0)
+            active = rem > (1e-9 * pace.clamp_min(1e-12))
+            if not bool(active.any()):
+                break
+            dt_step = torch.where(active, torch.minimum(dt_cur, rem), torch.zeros_like(dt_cur))
+            x_nxt = self._ros2_single_step(x_cur, w, p, dt_step[:, None], static=False)
+            y_nxt = self.y(x_nxt, w, p)
+            m_nxt, v_nxt = self._trip_margins(y_nxt)
+
+            min_margin = torch.where(active, torch.minimum(min_margin, m_nxt), min_margin)
+            newly_hit = active & (~hit) & (m_nxt < 0.0)
+            if bool(newly_hit.any()):
+                denom = (m_prev.clamp_min(0.0) - m_nxt).clamp_min(1e-12)
+                frac = (m_prev.clamp_min(0.0) / denom).clamp(0.0, 1.0)
+                t_cross = t_cur + frac * dt_step
+                first_hit_t = torch.where(newly_hit, t_cross, first_hit_t)
+                trip_var = torch.where(newly_hit, v_nxt, trip_var)
+                hit = hit | newly_hit
+
+            # Same-sign dip refinement: check midpoint whenever margin turns upward after dipping or runs thin
+            dm = m_nxt - m_prev
+            turned = (prev_dm < 0.0) & (dm > 0.0)
+            near_lim = torch.minimum(m_prev, m_nxt) < 0.25 * (m_prev.abs() + 0.1)
+            need_mid = active & (~hit) & (dt_step > 0.25 * tau_fast) & (turned | near_lim)
+            if bool(need_mid.any()):
+                dt_mid = torch.where(need_mid, 0.5 * dt_step, torch.zeros_like(dt_step))
+                x_mid = self._ros2_single_step(x_cur, w, p, dt_mid[:, None], static=False)
+                y_mid = self.y(x_mid, w, p)
+                m_mid, v_mid = self._trip_margins(y_mid)
+                min_margin = torch.where(need_mid, torch.minimum(min_margin, m_mid), min_margin)
+                mid_hit = need_mid & (~hit) & (m_mid < 0.0)
+                if bool(mid_hit.any()):
+                    denom_m = (m_prev.clamp_min(0.0) - m_mid).clamp_min(1e-12)
+                    frac_m = (m_prev.clamp_min(0.0) / denom_m).clamp(0.0, 1.0)
+                    first_hit_t = torch.where(mid_hit, t_cur + frac_m * dt_mid, first_hit_t)
+                    trip_var = torch.where(mid_hit, v_mid, trip_var)
+                    hit = hit | mid_hit
+
+            t_cur = t_cur + dt_step
+            x_cur = x_nxt
+            prev_dm = torch.where(active, dm, prev_dm)
+            m_prev = torch.where(active, m_nxt, m_prev)
+            # Stay fine inside fast boundary layer [0, 6*tau_fast], then expand smoothly to h_acc
+            in_bl = t_cur < (6.0 * tau_fast)
+            grow = torch.where(in_bl, torch.full_like(dt_cur, 1.12), torch.full_like(dt_cur, 1.50))
+            dt_cur = torch.minimum(h_acc, dt_cur * grow)
+
+        # Ensure intra-step is always a strict superset of accepted endpoint check
+        m_end, v_end = self._trip_margins(y_end)
+        min_margin = torch.minimum(min_margin, m_end)
+        end_hit = (~hit) & (m_end < 0.0)
+        if bool(end_hit.any()):
+            first_hit_t = torch.where(end_hit, pace, first_hit_t)
+            trip_var = torch.where(end_hit, v_end, trip_var)
+            hit = hit | end_hit
+
+        resolved = (t_cur >= pace * (1.0 - 1e-6)) & torch.isfinite(min_margin)
+        return TripAudit(
+            hit=hit,
+            first_hit_t=first_hit_t,
+            trip_var=trip_var,
+            min_margin=min_margin,
+            resolved=resolved,
+            mode="intra_step",
+        )
+
     # ---- one decision
     def atol(self):
         """State and output error tolerances in output-band units (`atol`: (n, nx), `oband`: (n, ny))."""
@@ -922,6 +1082,8 @@ class Mech:
         guard_mode=None,
         static_depth=1,
         return_y=False,
+        trip_check: Literal["endpoint", "intra_step"] = "endpoint",
+        return_trip_info: bool = False,
     ):
         """Advance states by one decision with inputs held constant under `torch.no_grad()`.
 
@@ -933,7 +1095,11 @@ class Mech:
                         (or 'fixed' when explicit `substeps` is given without `guard`/`guard_mode`).
             static_depth: number of 4x refinement levels in 'static_guarded' mode (default 1: S vs 4*S).
             return_y: if True, returns `(x1, y1)` reusing the terminal `self.y(x1, w, p)` computed during guard checks.
+            trip_check: 'endpoint' (v1 default) or 'intra_step' (continuous boundary-layer interlock check).
+            return_trip_info: if True, appends a `TripAudit` to the return tuple (`(x1, y1, audit)` or `(x1, audit)`).
         """
+        if trip_check not in TRIP_CHECK_MODES:
+            raise ValueError(f"trip_check must be one of {TRIP_CHECK_MODES}, got {trip_check!r}")
         S = substeps or self.substeps
         if guard_mode is None:
             if guard is not None:
@@ -948,6 +1114,8 @@ class Mech:
             raise ValueError(f"guard_mode must be one of {GUARD_MODES}, got {mode!r}")
 
         ref = self.refresh if refresh is None else bool(refresh)
+        need_y = bool(return_y or return_trip_info)
+        s_acc = int(S)
 
         if mode == "fixed":
             if STATS is not None:
@@ -955,10 +1123,8 @@ class Mech:
                 STATS.append(err.cpu())
             else:
                 x1 = self._run_fixed(x, w, p, S, ref)
-                y1 = self.y(x1, w, p) if return_y else None
-            return (x1, y1) if return_y else x1
-
-        if mode == "static_guarded":
+                y1 = self.y(x1, w, p) if need_y else None
+        elif mode == "static_guarded":
             # Zero .nonzero(), zero CPU-GPU sync: branchless torch.where refinement.
             x1, err, y1 = self._run(x, w, p, S, ref, static=True)
             if STATS is not None:
@@ -972,6 +1138,7 @@ class Mech:
                 x_prev, y_prev = x1, y1
                 x1 = torch.where(need[:, None], xr, x1)
                 y1 = torch.where(need[:, None], yr, y1)
+                s_acc = max(s_acc, int(S * k))
                 if lvl + 1 >= static_depth:
                     break
                 d = ((xr - x_prev).abs() / atol).nan_to_num(INF, INF, INF).amax(-1)
@@ -979,9 +1146,7 @@ class Mech:
                 still = (torch.maximum(d, dy) / (REFINE**2 - 1) > ERR_TOL) | (e_fine > RICH_OWN * ERR_TOL)
                 need = need & still
                 k *= REFINE
-            return (x1, y1) if return_y else x1
-
-        if mode == "adaptive_fast":
+        elif mode == "adaptive_fast":
             # Branchless coarse step (zero per-substep syncs on ODEs) + 1 single check to skip 4x fine pass on smooth steps!
             x1, err, y1 = self._run(x, w, p, S, ref, static=True, alg_static=False)
             if STATS is not None:
@@ -994,6 +1159,7 @@ class Mech:
                     sub = self if bad.numel() == self.n else self.sub(bad)
                     xb, wb, pb = x[bad], w[bad], p[bad]
                     xr, e, yr = sub._run(xb, wb, pb, S * k, True, static=True, alg_static=False)
+                    s_acc = max(s_acc, int(S * k))
                     if bad.numel() == self.n:
                         x1, y1 = xr, yr
                     else:
@@ -1006,31 +1172,50 @@ class Mech:
                     dy = ((yr - yc[bad]).abs() / band[bad]).nan_to_num(INF, INF, INF).amax(-1)
                     keep = (torch.maximum(d, dy) / (REFINE**2 - 1) > ERR_TOL) | (e > RICH_OWN * ERR_TOL)
                     bad, xc, yc, k = bad[keep], x1, y1, k * REFINE
+        else:
+            # 'adaptive': Shampine + Richardson multi-level episode-selective refinement
+            x1, err, y1 = self._run(x, w, p, S, ref, static=False)
+            if STATS is not None:
+                STATS.append(err.cpu())
+            bad = ((err > ERR_TOL) & torch.isfinite(x).all(-1)).nonzero().flatten()
+            k, xc, yc = REFINE, x1, y1
+            while bad.numel():
+                sub = self if bad.numel() == self.n else self.sub(bad)
+                xb, wb, pb = x[bad], w[bad], p[bad]
+                xr, e, yr = sub._run(xb, wb, pb, S * k, True, static=False)
+                s_acc = max(s_acc, int(S * k))
+                if bad.numel() == self.n:
+                    x1, y1 = xr, yr
+                else:
+                    x1 = x1.index_copy(0, bad, xr)
+                    y1 = y1.index_copy(0, bad, yr)
+                if k >= REFINE**3:
+                    break
+                atol, band = self.atol()
+                d = ((xr - xc[bad]).abs() / atol[bad]).nan_to_num(INF, INF, INF).amax(-1)
+                dy = ((yr - yc[bad]).abs() / band[bad]).nan_to_num(INF, INF, INF).amax(-1)
+                keep = (torch.maximum(d, dy) / (REFINE**2 - 1) > ERR_TOL) | (e > RICH_OWN * ERR_TOL)
+                bad, xc, yc, k = bad[keep], x1, y1, k * REFINE
+
+        if not return_trip_info:
             return (x1, y1) if return_y else x1
 
-        # 'adaptive': Shampine + Richardson multi-level episode-selective refinement
-        x1, err, y1 = self._run(x, w, p, S, ref, static=False)
-        if STATS is not None:
-            STATS.append(err.cpu())
-        bad = ((err > ERR_TOL) & torch.isfinite(x).all(-1)).nonzero().flatten()
-        k, xc, yc = REFINE, x1, y1
-        while bad.numel():
-            sub = self if bad.numel() == self.n else self.sub(bad)
-            xb, wb, pb = x[bad], w[bad], p[bad]
-            xr, e, yr = sub._run(xb, wb, pb, S * k, True, static=False)
-            if bad.numel() == self.n:
-                x1, y1 = xr, yr
-            else:
-                x1 = x1.index_copy(0, bad, xr)
-                y1 = y1.index_copy(0, bad, yr)
-            if k >= REFINE**3:
-                break
-            atol, band = self.atol()
-            d = ((xr - xc[bad]).abs() / atol[bad]).nan_to_num(INF, INF, INF).amax(-1)
-            dy = ((yr - yc[bad]).abs() / band[bad]).nan_to_num(INF, INF, INF).amax(-1)
-            keep = (torch.maximum(d, dy) / (REFINE**2 - 1) > ERR_TOL) | (e > RICH_OWN * ERR_TOL)
-            bad, xc, yc, k = bad[keep], x1, y1, k * REFINE
-        return (x1, y1) if return_y else x1
+        assert y1 is not None
+        if trip_check == "intra_step":
+            audit = self._check_intra_step_trip(x, w, p, s_acc, y1)
+        else:
+            m_end, v_end = self._trip_margins(y1)
+            hit_e = m_end < 0.0
+            pace = self.r["h"][:, 0].to(device=x.device, dtype=x.dtype)
+            audit = TripAudit(
+                hit=hit_e,
+                first_hit_t=torch.where(hit_e, pace, torch.full_like(pace, float("nan"))),
+                trip_var=torch.where(hit_e, v_end, torch.full_like(v_end, -1)),
+                min_margin=m_end,
+                resolved=torch.ones(x.shape[0], dtype=torch.bool, device=x.device),
+                mode="endpoint",
+            )
+        return (x1, y1, audit) if return_y else (x1, audit)
 
     @torch.no_grad()
     def _run_fixed(self, x, w, p, S, refresh):

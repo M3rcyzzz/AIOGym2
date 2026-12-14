@@ -267,13 +267,24 @@ class SimState:
     tripped: torch.Tensor
     phi: torch.Tensor
     dead_steps: torch.Tensor
+    phi_hist: Optional[torch.Tensor] = None
 
     def clone(self) -> "SimState":
-        return SimState(**{f.name: getattr(self, f.name).clone() for f in fields(self)})
+        return SimState(
+            **{
+                f.name: (getattr(self, f.name).clone() if getattr(self, f.name) is not None else None)
+                for f in fields(self)
+            }
+        )
 
     def to(self, device: Union[str, torch.device, None] = None, dtype: Optional[torch.dtype] = None) -> "SimState":
         dev = torch.device(device) if device is not None else None
-        return SimState(**{f.name: _move_tensor(getattr(self, f.name), dev, dtype) for f in fields(self)})
+        return SimState(
+            **{
+                f.name: (_move_tensor(getattr(self, f.name), dev, dtype) if getattr(self, f.name) is not None else None)
+                for f in fields(self)
+            }
+        )
 
     def replace(self, **kwargs: Any) -> "SimState":
         return replace(self, **kwargs)
