@@ -600,3 +600,228 @@ def test_272_disclosed_negative_edges_excluded_from_unpub_and_mirror_invariant()
     wt_bin = t._world_masks_and_targets_m2(ep_bin, slice(None), 0, 64, cpu, plan_coef=0.0)
     old_is_unpub = (wt_bin["pair_pub"] < 0.5) | (~wt_bin["told"][:, None, None, None])
     assert torch.equal(wt_bin["is_unpub"], old_is_unpub)
+
+
+def test_282_dynamic_gain_sign_visibility_slot_symmetry_and_grad() -> None:
+    """#282: dynamic appearance/disappearance of 1-D gain_sign preserves exact odd mirror
+    symmetry, single-vs-mixed-batch independence, forward_seq==forward_step parity, prefix
+    warmup mirror equivariance, and exact backward gradient equivariance without resetting
+    recurrent memory (both default lazy 1x->2x and explicit physical_slots=True)."""
+    from aio.m2_net import encode_public_obs_m2_dual
+
+    torch.set_num_threads(1)
+
+    def _play_2x1(net, ctl_cls, orient: int, mask: list[int], physical_slots: bool):
+        ctl = ctl_cls(net, device=torch.device("cpu"), amp=False, physical_slots=physical_slots)
+        ctl.reset(PublicSpec(ncv=2, nmv=1, dt=1.0, units="normalized"))
+        acts, slots = [], []
+        for k, seen in enumerate(mask):
+            d = float(orient)
+            o = _make_2cv_1mv_obs(
+                u_val=(0.15 + 0.05 * k) * d,
+                prev_u=(0.10 + 0.05 * k) * d,
+                gain_sign=d * int(seen),
+                pairing=[[float(seen)], [0.0]],
+                pair_sign=[[d], [-d]],
+            )
+            if k:
+                o["cv_prev"] = o["cv_value"].clone()
+            acts.append(ctl.act(o).item())
+            slots.append(int(ctl._state.pipe.mv_ring.shape[1]))
+        return acts, slots
+
+    def _make_4x3_dyn_unit(seed: int, mask_fn, flip_mvs: tuple[int, ...] = (), cv_perm=None, T: int = 19):
+        g = torch.Generator().manual_seed(seed)
+        ncv, nmv = 4, 3
+        y = torch.randn(T + 1, 1, ncv, generator=g) * 0.6
+        tgt = torch.randn(T + 1, 1, ncv, generator=g) * 0.2
+        lo, hi = tgt - 2.0, tgt + 2.0
+        u_lo = torch.tensor([[-1.5, -0.8, 0.2]])
+        u_hi = torch.tensor([[2.5, 1.4, 3.0]])
+        slew = torch.tensor([[0.15, 0.12, 0.20]])
+        u = torch.empty(T + 1, 1, nmv)
+        u[0] = u_lo + (u_hi - u_lo) * torch.rand(1, nmv, generator=g)
+        for t in range(T):
+            u[t + 1] = (u[t] + torch.randn(1, nmv, generator=g) * slew * 0.7).clamp(u_lo, u_hi)
+        ps_base = torch.tensor([[[1.0, -1.0, 1.0], [-1.0, 1.0, -1.0], [0.0, 1.0, 1.0], [1.0, 0.0, -1.0]]])
+        gs_init = torch.tensor([[1.0, -1.0, 1.0]])
+        if flip_mvs:
+            u, u_lo, u_hi = u.clone(), u_lo.clone(), u_hi.clone()
+            ps_base, gs_init = ps_base.clone(), gs_init.clone()
+            for j in flip_mvs:
+                u[:, :, j] = -u[:, :, j]
+                lo_j, hi_j = u_lo[:, j].clone(), u_hi[:, j].clone()
+                u_lo[:, j], u_hi[:, j] = -hi_j, -lo_j
+                gs_init[:, j] = -gs_init[:, j]
+                ps_base[:, :, j] = -ps_base[:, :, j]
+        trk = torch.tensor([[1.0, 1.0, 0.0, 1.0]])
+        zon = torch.tensor([[0.0, 0.0, 1.0, 0.0]])
+        if cv_perm is not None:
+            idx = torch.tensor(cv_perm, dtype=torch.long)
+            y, tgt, lo, hi = y[:, :, idx], tgt[:, :, idx], lo[:, :, idx], hi[:, :, idx]
+            ps_base, trk, zon = ps_base[:, idx, :], trk[:, idx], zon[:, idx]
+        seq = []
+        for t in range(T):
+            vis = torch.tensor([[float(v) for v in mask_fn(t)]], dtype=torch.float32)
+            gs_t = gs_init * vis
+            pair_t = torch.zeros(1, ncv, nmv)
+            for j in range(nmv):
+                if vis[0, j] > 0.5:
+                    pair_t[0, j, j] = 1.0
+            if cv_perm is not None:
+                pair_t = pair_t[:, torch.tensor(cv_perm, dtype=torch.long), :]
+            obs = build_obs(
+                y=y[t + 1], prev_y=y[t], target=tgt[t + 1], prev_target=tgt[t],
+                lo=lo[t + 1], hi=hi[t + 1], scale=torch.ones(1, ncv), tol=torch.ones(1, ncv),
+                cv_mask=torch.ones(1, ncv), cv_is_tracked=trk, cv_is_zone=zon,
+                cv_is_dv=torch.zeros(1, ncv), cv_known=torch.ones(1, ncv),
+                cv_age=torch.zeros(1, ncv), cv_priority=torch.ones(1, ncv),
+                u=u[t + 1], prev_u=u[t], u_lo=u_lo, u_hi=u_hi, slew=slew, mv_mask=torch.ones(1, nmv),
+                pairing=pair_t, gain_sign=gs_t, dt=torch.tensor([1.0]), units="physical",
+            )
+            obs["pair_sign"] = ps_base.clone()
+            seq.append(obs)
+        return seq
+
+    def _cat_obs_seq(unit_seqs):
+        T = len(unit_seqs[0])
+        out = []
+        for t in range(T):
+            d = {}
+            for k in unit_seqs[0][t]:
+                v0 = unit_seqs[0][t][k]
+                if isinstance(v0, torch.Tensor):
+                    d[k] = torch.cat([u[t][k] for u in unit_seqs], dim=0)
+                else:
+                    d[k] = v0
+            out.append(d)
+        return out
+
+    mask_fns = [
+        lambda t: (1, 1, 1),
+        lambda t: (0, 0, 0),
+        lambda t: (t % 3 == 0, (5 * t + 2) % 7 > 3, t % 5 != 0),
+        lambda t: (1, 1, 1) if t < 9 else (0, 0, 0),
+        lambda t: (0, 0, 0) if t < 9 else (1, 1, 1),
+    ]
+    flip_vec = torch.tensor([-1.0, 1.0, -1.0])
+
+    for net_cls, ctl_cls in ((AIOM2Net, AIOM2Controller), (AIOM3Net, AIOM3Controller)):
+        torch.manual_seed(29)
+        net = net_cls(d=32, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2, window=32, lags=(1, 2, 4, 8), max_lag=8).eval()
+        with torch.no_grad():
+            net.planner.mu_init[-1].weight.normal_(0.0, 0.25)
+            net.pair_mem0.out_proj[-1].weight.normal_(0.0, 0.25)
+
+        for phys in (False, True):
+            for code in ("111111", "000000", "111000", "000111", "101001"):
+                a, w = _play_2x1(net, ctl_cls, 1, list(map(int, code)), phys)
+                b, _ = _play_2x1(net, ctl_cls, -1, list(map(int, code)), phys)
+                assert max(abs(x + y) for x, y in zip(a, b)) < 1e-5
+                if not phys and code == "111111":
+                    assert w == [1] * 6
+                if not phys:
+                    a_p, _ = _play_2x1(net, ctl_cls, 1, list(map(int, code)), True)
+                    assert max(abs(x - y) for x, y in zip(a, a_p)) < 1e-5
+
+        T = 19
+        orig_units = [_make_4x3_dyn_unit(1741 + 134 * b, fn, (), None, T) for b, fn in enumerate(mask_fns)]
+        mirr_units = [_make_4x3_dyn_unit(1741 + 134 * b, fn, (0, 2), [2, 0, 3, 1], T) for b, fn in enumerate(mask_fns)]
+        orig_batch = _cat_obs_seq(orig_units)
+        mirr_batch = _cat_obs_seq(mirr_units)
+
+        for phys in (False, True):
+            c_o = ctl_cls(net, device=torch.device("cpu"), amp=False, physical_slots=phys)
+            c_m = ctl_cls(net, device=torch.device("cpu"), amp=False, physical_slots=phys)
+            c_o.reset(PublicSpec(ncv=4, nmv=3, dt=1.0, units="physical"))
+            c_m.reset(PublicSpec(ncv=4, nmv=3, dt=1.0, units="physical"))
+            ao = torch.stack([c_o.act(orig_batch[t]) for t in range(T)], dim=1)
+            am = torch.stack([c_m.act(mirr_batch[t]) for t in range(T)], dim=1)
+            assert float((ao - am * flip_vec).abs().max().item()) < 1e-5
+
+            singles = []
+            for b in range(5):
+                cb = ctl_cls(net, device=torch.device("cpu"), amp=False, physical_slots=phys)
+                cb.reset(PublicSpec(ncv=4, nmv=3, dt=1.0, units="physical"))
+                singles.append(torch.stack([cb.act(orig_units[b][t]) for t in range(T)], dim=1))
+            a_single = torch.cat(singles, dim=0)
+            assert float((ao - a_single).abs().max().item()) < 1e-5
+
+        def _encode_seq(seq_obs, flip_prev: bool):
+            cv_l, mv_l, pr_l, cm_l, mm_l, ss_l, dm_l = [], [], [], [], [], [], []
+            mv_dim = getattr(net, "d_mv_in", 12)
+            for t in range(T):
+                if t == 0:
+                    pa = None
+                else:
+                    idx_b = torch.arange(5, dtype=torch.float32)[:, None]
+                    idx_j = torch.arange(3, dtype=torch.float32)[None, :]
+                    pa = 0.17 * torch.sin(3.0 * idx_b + idx_j + float(t))
+                    if flip_prev:
+                        pa = pa * flip_vec[None, :]
+                cv_f, mv_f, pair, cm, mm, s_sign, dual_mv, pis = encode_public_obs_m2_dual(
+                    seq_obs[t], pa, device=torch.device("cpu"), dtype=torch.float32, units="physical", mv_dim=mv_dim
+                )
+                cv_l.append(cv_f); mv_l.append(mv_f); pr_l.append(pair); cm_l.append(cm)
+                mm_l.append(mm); ss_l.append(s_sign); dm_l.append(dual_mv)
+            return (
+                torch.stack(cv_l, 1), torch.stack(mv_l, 1), torch.stack(pr_l, 1),
+                torch.stack(cm_l, 1), torch.stack(mm_l, 1), torch.stack(ss_l, 1), torch.stack(dm_l, 1), pis,
+            )
+
+        cv_o, mv_o, pr_o, cm_o, mm_o, ss_o, dm_o, pis = _encode_seq(orig_batch, False)
+        cv_m, mv_m, pr_m, cm_m, mm_m, ss_m, dm_m, _ = _encode_seq(mirr_batch, True)
+
+        with torch.no_grad():
+            mu_seq = net.forward_seq(
+                cv_o, mv_o, pr_o, cm_o, mm_o, dual_mv=dm_o, pair_is_signed=pis, canonical_sign=ss_o, force_dual=True
+            )[0]
+            st = None
+            mu_steps = []
+            for t in range(T):
+                mu_t, _, _, _, _, st = net.forward_step(
+                    cv_o[:, t], mv_o[:, t], pr_o[:, t], cm_o[:, t], mm_o[:, t], st,
+                    dual_mv=dm_o[:, t], pair_is_signed=pis, canonical_sign=ss_o[:, t], force_dual=True,
+                )
+                mu_steps.append(mu_t)
+            assert float((mu_seq - torch.stack(mu_steps, 1)).abs().max().item()) < 1e-5
+
+            w_o = net.warmup_prefix_state(
+                cv_o[:, :9], mv_o[:, :9], pr_o[:, :9], cm_o[:, :9], mm_o[:, :9],
+                dual_mv=dm_o[:, :9], pair_is_signed=pis, canonical_sign=ss_o[:, :9], force_dual=True,
+            )
+            w_m = net.warmup_prefix_state(
+                cv_m[:, :9], mv_m[:, :9], pr_m[:, :9], cm_m[:, :9], mm_m[:, :9],
+                dual_mv=dm_m[:, :9], pair_is_signed=pis, canonical_sign=ss_m[:, :9], force_dual=True,
+            )
+            kw_o = dict(gru_h0=w_o[0], ms_ema0=w_o[1], pair0_state0=w_o[2], pipe_state0=w_o[3], gram_ema0=w_o[4], t_offset=9)
+            kw_m = dict(gru_h0=w_m[0], ms_ema0=w_m[1], pair0_state0=w_m[2], pipe_state0=w_m[3], gram_ema0=w_m[4], t_offset=9)
+            if net_cls is AIOM3Net:
+                kw_o["surprise_state0"] = w_o[5]
+                kw_m["surprise_state0"] = w_m[5]
+            mu_po = net.forward_seq(
+                cv_o[:, 9:], mv_o[:, 9:], pr_o[:, 9:], cm_o[:, 9:], mm_o[:, 9:],
+                dual_mv=dm_o[:, 9:], pair_is_signed=pis, canonical_sign=ss_o[:, 9:], force_dual=True, **kw_o,
+            )[0] * ss_o[:, 9:]
+            mu_pm = net.forward_seq(
+                cv_m[:, 9:], mv_m[:, 9:], pr_m[:, 9:], cm_m[:, 9:], mm_m[:, 9:],
+                dual_mv=dm_m[:, 9:], pair_is_signed=pis, canonical_sign=ss_m[:, 9:], force_dual=True, **kw_m,
+            )[0] * ss_m[:, 9:] * flip_vec
+            assert float((mu_po - mu_pm).abs().max().item()) < 1e-5
+
+        idx_flat = torch.arange(5 * T * 3, dtype=torch.float32).reshape(5, T, 3)
+        tgt_phys = 0.36 * torch.cos(idx_flat / 13.0)
+        grads = []
+        for cv_, mv_, pr_, cm_, mm_, ss_, dm_, sgn_out in (
+            (cv_o, mv_o, pr_o, cm_o, mm_o, ss_o, dm_o, torch.ones(3)),
+            (cv_m, mv_m, pr_m, cm_m, mm_m, ss_m, dm_m, flip_vec),
+        ):
+            net.zero_grad(set_to_none=True)
+            mu_ = net.forward_seq(
+                cv_, mv_, pr_, cm_, mm_, dual_mv=dm_, pair_is_signed=pis, canonical_sign=ss_, force_dual=True
+            )[0]
+            loss = ((mu_ * ss_ * sgn_out - tgt_phys) ** 2).mean()
+            loss.backward()
+            grads.append(torch.cat([p.grad.detach().reshape(-1) for p in net.parameters() if p.grad is not None]))
+        rel_grad_err = float((grads[0] - grads[1]).norm() / grads[0].norm().clamp_min(1e-12))
+        assert rel_grad_err < 1e-5, f"{net_cls.__name__} relative grad mirror error {rel_grad_err}"
