@@ -152,16 +152,8 @@ def _resolve_synth_batch_size(
     dims: tuple[int, int],
     batch_by_size: Mapping[tuple[int, int], int],
 ) -> int:
-    if dims in batch_by_size:
-        return max(1, int(batch_by_size[dims]))
-    ncv = int(dims[0])
-    if ncv >= 48:
-        return max(1, int(batch_by_size.get((48, 20), 12)))
-    if ncv >= 16:
-        return max(1, int(batch_by_size.get((24, 10), 24)))
-    if ncv >= 8:
-        return max(1, int(batch_by_size.get((12, 5), 48)))
-    return max(1, int(batch_by_size.get((4, 2), 48)))
+    """Resolve synthetic hardware batch size identically to `OmniPathologyEnvFactory._build_from_cfg` (#317)."""
+    return lookup_batch_by_size(dims, batch_by_size, default=16)
 
 
 def compute_sampling_exposure_table(
@@ -299,7 +291,7 @@ class OmniPathologyEnvFactory:
     ) -> None:
         self.size_weights = tuple(size_weights)
         self.batch_by_size = dict(
-            batch_by_size or {(4, 2): 48, (12, 5): 48, (24, 10): 24, (48, 20): 12}
+            {(4, 2): 48, (12, 5): 48, (24, 10): 24, (48, 20): 12} if batch_by_size is None else batch_by_size
         )
         self.mixture = dict(UNIVERSAL_M2_MIXTURE if mixture is None else mixture)
         self.mech_prob = float(max(0.0, min(1.0, mech_prob)))
