@@ -352,6 +352,82 @@ def _hold_rollout_losses(
     return losses, dead
 
 
+def _equivariant_probe_order(
+    mv_obs0: torch.Tensor,
+    mm0: torch.Tensor,
+    *,
+    tol: float = 1e-4,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute a strictly MV-permutation-equivariant active-MV probe ordering from public MV features (#167).
+
+    Uses ONLY public per-MV features visible to the policy (`slew_norm`, `u_can`, `log_head_lo_slew`,
+    `log_head_hi_slew`, `du_can`, `pa_can`) quantized to `tol` so floating-point noise never breaks
+    exact symmetry ties (`Pz = z`).
+
+    Returns:
+      - `order`: `(B, nmv)` LongTensor mapping probe rank `r < n_act[b]` -> active MV slot index.
+      - `n_act`: `(B,)` LongTensor of active (`mm0 > 0.5`) MV counts per unit.
+      - `rank_tied`: `(B, nmv)` BoolTensor marking whether rank `r` belongs to an exact-tie
+        equivalence class (>= 2 active MVs sharing identical initial public features).
+    """
+    dev = mv_obs0.device
+    B, nmv = int(mv_obs0.shape[0]), int(mv_obs0.shape[1])
+    sig = mv_obs0[..., (3, 0, 10, 11, 1, 2)].detach().float().cpu()
+    q_sig = torch.round(sig / float(tol)).clamp(-10**9, 10**9).to(torch.int64)
+    mm_b = (mm0.detach().cpu() > 0.5)
+
+    order = torch.zeros((B, nmv), dtype=torch.long)
+    n_act = torch.zeros((B,), dtype=torch.long)
+    rank_tied = torch.zeros((B, nmv), dtype=torch.bool)
+
+    for b in range(B):
+        act_slots = [m for m in range(nmv) if bool(mm_b[b, m].item())]
+        na = len(act_slots)
+        n_act[b] = na
+        if na == 0:
+            continue
+        keys: dict[int, tuple[int, ...]] = {m: tuple(int(v) for v in q_sig[b, m].tolist()) for m in act_slots}
+        counts: dict[tuple[int, ...], int] = {}
+        for k_t in keys.values():
+            counts[k_t] = counts.get(k_t, 0) + 1
+        # Descending by public feature signature -> identical physical MV order under ANY MV permutation P
+        # whenever features are distinct; tied slots retain deterministic execution order and are flagged.
+        ranked = sorted(act_slots, key=lambda m: keys[m], reverse=True)
+        for r, m in enumerate(ranked):
+            order[b, r] = m
+            rank_tied[b, r] = counts[keys[m]] > 1
+
+    return order.to(device=dev), n_act.to(device=dev), rank_tied.to(device=dev)
+
+
+def _equivariant_probe_action(
+    order: torch.Tensor,
+    n_act: torch.Tensor,
+    rank_tied: torch.Tensor,
+    mm: torch.Tensor,
+    step_idx: int,
+    *,
+    block_steps: int = 4,
+    amp: float = 0.25,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Generate active-MV equivariant bipolar probe action `(B, nmv)` and tied-symmetry mask `(B,)` (#167)."""
+    B, nmv = int(mm.shape[0]), int(mm.shape[1])
+    a_pr = torch.zeros((B, nmv), dtype=torch.float32, device=mm.device)
+    has_act = n_act > 0
+    if not bool(has_act.any().item()):
+        return a_pr, torch.zeros((B,), dtype=torch.bool, device=mm.device)
+
+    blk = max(1, int(block_steps))
+    half = max(1, blk // 2)
+    sgn_pr = float(amp) if ((int(step_idx) // half) % 2 == 0) else -float(amp)
+    rank_idx = (int(step_idx) // blk) % n_act.clamp_min(1)  # (B,)
+    ar = torch.arange(B, device=mm.device, dtype=torch.long)
+    slots = order[ar, rank_idx]
+    step_tied = rank_tied[ar, rank_idx] & has_act
+    a_pr[ar[has_act], slots[has_act]] = sgn_pr
+    return a_pr * mm, step_tied
+
+
 def _score_and_select_tree_branches_m2(
     L_bk: torch.Tensor,
     dead_bk: torch.Tensor,
@@ -633,6 +709,10 @@ def collect_base_and_tree_m2(
     eps_blk = torch.zeros(B, nmv, device=device)
     eps_orc = torch.zeros(B, nmv, device=device)
     skip_pol_in_oracle = bool(turbo_oracle_skip_pol) and (mode == "oracle_noisy")
+    turbo_pr_order: Optional[torch.Tensor] = None
+    turbo_pr_nact: Optional[torch.Tensor] = None
+    turbo_pr_tied: Optional[torch.Tensor] = None
+    turbo_pr_len: Optional[torch.Tensor] = None
 
     policy.eval()
     t_base0 = time.time()
@@ -701,17 +781,19 @@ def collect_base_and_tree_m2(
             a_can = eps_blk.clamp(-1.0, 1.0) * mm
         elif skip_pol_in_oracle and a_o_can is not None:
             # Zero-policy Turbo Oracle rollout (~50x faster!): told units follow size-scaled crisp jittered Oracle;
-            # unpaired units run clean orthogonal active probing (k_env < probe_len) then crisp Oracle tracking!
+            # unpaired units run equivariant active-MV probing (k_env < probe_len_b) then crisp Oracle tracking (#167)!
             a_jit = (a_o_can + orc_jit_std * eps_orc).clamp(-1.0, 1.0) * mm
             if bool((~told_dev).any()):
-                if k_env < probe_len:
-                    slot = (k_env // 4) % nmv
-                    sgn_pr = 1.0 if ((k_env // 2) % 2 == 0) else -1.0
-                    a_unp = torch.zeros_like(a_jit)
-                    a_unp[:, slot] = 0.25 * sgn_pr
-                    a_unp = (a_unp + 0.03 * eps_orc).clamp(-1.0, 1.0) * mm
-                else:
-                    a_unp = (0.85 * a_o_can + (1.6 * orc_jit_std) * eps_orc).clamp(-1.0, 1.0) * mm
+                if turbo_pr_order is None:
+                    turbo_pr_order, turbo_pr_nact, turbo_pr_tied = _equivariant_probe_order(mv_f, mm)
+                    turbo_pr_len = (4 * turbo_pr_nact).clamp_max(probe_len)
+                assert turbo_pr_nact is not None and turbo_pr_tied is not None and turbo_pr_len is not None
+                in_pr = (~told_dev) & (k_env < turbo_pr_len)
+                a_unp = (0.85 * a_o_can + (1.6 * orc_jit_std) * eps_orc).clamp(-1.0, 1.0) * mm
+                if bool(in_pr.any().item()):
+                    a_pr_raw, _ = _equivariant_probe_action(turbo_pr_order, turbo_pr_nact, turbo_pr_tied, mm, k_env, block_steps=4, amp=0.25)
+                    a_pr_jit = (a_pr_raw + 0.03 * eps_orc).clamp(-1.0, 1.0) * mm
+                    a_unp = torch.where(in_pr[:, None], a_pr_jit, a_unp)
                 a_can = torch.where(told_dev[:, None], a_jit, a_unp)
             else:
                 a_can = a_jit
@@ -1022,6 +1104,12 @@ def collect_base_and_tree_m2(
         br_first_term_t = torch.full((BK,), H_f, dtype=torch.long, device=sim_dev)
         br_term_cause = torch.zeros(BK, dtype=torch.int8, device=sim_dev)  # 0=none/truncated, 1=trip, 2=fail
         br_dead = torch.zeros(BK, dtype=torch.bool, device=sim_dev)
+        hyb_pr_order: Optional[torch.Tensor] = None
+        hyb_pr_nact: Optional[torch.Tensor] = None
+        hyb_pr_tied: Optional[torch.Tensor] = None
+        hyb_pr_steps: Optional[torch.Tensor] = None
+        hyb_tied_steps = torch.zeros((Bf, H_f), dtype=torch.bool, device=device)
+        hyb_probe_steps_mask = torch.zeros((Bf, H_f), dtype=torch.bool, device=device)
 
         for t in range(H_f):
             kt = k0 + t
@@ -1099,15 +1187,21 @@ def collect_base_and_tree_m2(
                 a_can_p[hyb_pos] = torch.where(told_h, a_blend, a_can_p[hyb_pos])
                 a_raw_p[hyb_pos] = torch.where(told_h, torch.atanh(a_blend.clamp(-0.995, 0.995)), a_raw_p[hyb_pos])
             if k0 == 0 and t < min(24, 4 * nmv):
-                slot = (t // 4) % nmv
-                sgn_pr = 1.0 if ((t // 2) % 2 == 0) else -1.0
-                a_pr = torch.zeros_like(a_can_p[hyb_pos])
-                a_pr[:, slot] = 0.25 * sgn_pr
-                a_pr = a_pr * mm_p[hyb_pos]
-                a_can_p = a_can_p.clone()
-                a_raw_p = a_raw_p.clone()
-                a_can_p[hyb_pos] = torch.where(~told_h, a_pr, a_can_p[hyb_pos])
-                a_raw_p[hyb_pos] = torch.where(~told_h, torch.atanh(a_pr.clamp(-0.995, 0.995)), a_raw_p[hyb_pos])
+                if hyb_pr_order is None:
+                    hyb_pr_order, hyb_pr_nact, hyb_pr_tied = _equivariant_probe_order(mv_p[hyb_pos], mm_p[hyb_pos])
+                    hyb_pr_steps = (4 * hyb_pr_nact).clamp_max(min(24, 4 * nmv))
+                assert hyb_pr_nact is not None and hyb_pr_tied is not None and hyb_pr_steps is not None
+                in_pr_h = (~told_h[:, 0]) & (t < hyb_pr_steps)
+                if bool(in_pr_h.any().item()):
+                    a_pr, step_tied_h = _equivariant_probe_action(
+                        hyb_pr_order, hyb_pr_nact, hyb_pr_tied, mm_p[hyb_pos], t, block_steps=4, amp=0.25
+                    )
+                    hyb_probe_steps_mask[:, t] = in_pr_h
+                    hyb_tied_steps[:, t] = in_pr_h & step_tied_h
+                    a_can_p = a_can_p.clone()
+                    a_raw_p = a_raw_p.clone()
+                    a_can_p[hyb_pos] = torch.where(in_pr_h[:, None], a_pr, a_can_p[hyb_pos])
+                    a_raw_p[hyb_pos] = torch.where(in_pr_h[:, None], torch.atanh(a_pr.clamp(-0.995, 0.995)), a_raw_p[hyb_pos])
 
             old_lp_p, _ = _mv_mean_log_prob(a_raw_p, mu_pf, lstd_pf, mm_p)
             a_pub_pol = a_can_p * s_sgn_p
@@ -1203,6 +1297,16 @@ def collect_base_and_tree_m2(
         best_g = sel["best_g"]
         awr_w = sel["awr_w"]
         won = sel["won"]
+        # Mask exact-symmetry-tie probe steps out of deterministic AWR when g6 wins on an unpaired unit (#167):
+        # a deterministic equivariant policy satisfies P f(z) = f(Pz) = f(z) and cannot imitate symmetry-breaking
+        # tie-break targets; distinct-feature units keep full equivariant probing supervision, while tied units
+        # supervise post-probe feedback steps and stochastic PPO exploration branches cleanly.
+        hyb_tied_cpu = hyb_tied_steps.cpu()
+        awr_t_mask = torch.where(
+            ((best_g == hyb_g) & (~told_bf))[:, None] & hyb_tied_cpu,
+            torch.zeros((Bf, H_f), dtype=torch.float32),
+            torch.ones((Bf, H_f), dtype=torch.float32),
+        )
 
         oracle_gap_vals.append(float((J_det - J_orc).mean().item()))
         win_rate_vals.append(float(won.float().mean().item()))
@@ -1240,6 +1344,9 @@ def collect_base_and_tree_m2(
                 "adv": adv_full,
                 "best_g": best_g,
                 "awr_w": awr_w,
+                "awr_t_mask": awr_t_mask,
+                "hyb_probe_mask": hyb_probe_steps_mask.cpu(),
+                "hyb_tied_mask": hyb_tied_cpu,
                 "gap_w": gap_w,
             }
         )
@@ -2168,8 +2275,12 @@ def train_tree_rl_step_m2(
         ar_bf_cpu = torch.arange(Bf, dtype=torch.long)
         bg_safe_cpu = best_g_all.clamp(0, max(0, K_pol - 1))
         awr_mm_all = mm_alive_all_cpu[ar_bf_cpu, bg_safe_cpu]
+        if "awr_t_mask" in r:
+            awr_tm_all = r["awr_t_mask"][:, :eval_len].to(device="cpu", dtype=torch.float32)
+        else:
+            awr_tm_all = torch.ones((Bf, eval_len), dtype=torch.float32)
         awr_denom_global = _norm_den(
-            float(((awr_w_all * gap_w_all)[:, None, None] * t_cw_cpu[None, :, None] * awr_mm_all).sum().item())
+            float(((awr_w_all * gap_w_all)[:, None, None] * (t_cw_cpu[None, :] * awr_tm_all)[:, :, None] * awr_mm_all).sum().item())
         )
         kl_mask_all = mm_alive_all_cpu * unit_br_active[:, :, None, None].float()
         kl_denom_global = _norm_den(float(kl_mask_all.sum().item()))
@@ -2197,6 +2308,7 @@ def train_tree_rl_step_m2(
             gap_w = gap_w_all[u0:u1].to(device=device, dtype=torch.float32)
             best_g = best_g_all[u0:u1].to(device=device, dtype=torch.long)
             awr_w = awr_w_all[u0:u1].to(device=device, dtype=torch.float32)
+            awr_tm_u = awr_tm_all[u0:u1].to(device=device, dtype=torch.float32)
             ub_u = unit_br_active[u0:u1]
 
             active_gs = [g_i for g_i in range(K_pol) if bool(ub_u[:, g_i].any().item())]
@@ -2386,7 +2498,7 @@ def train_tree_rl_step_m2(
                         wi = torch.tensor(win_u, device=device, dtype=torch.long)
                         gi = torch.tensor(win_loc, device=device, dtype=torch.long)
                         mm_win = b_mm[wi, gi]
-                        w_win = (awr_w[wi] * gap_w[wi])[:, None, None] * t_cw[None, :, None] * mm_win
+                        w_win = (awr_w[wi] * gap_w[wi])[:, None, None] * (t_cw[None, :] * awr_tm_u[wi])[:, :, None] * mm_win
                         if float(w_win.sum().item()) > 0.0:
                             a_det_win = torch.tanh(mu[wi, gi]) * mm_win
                             a_tgt_win = _safe_zero(

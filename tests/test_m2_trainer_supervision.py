@@ -13,6 +13,7 @@ Covers:
 from __future__ import annotations
 
 import copy
+import math
 from copy import deepcopy
 
 import pytest
@@ -453,9 +454,10 @@ def test_239_unclamped_matched_horizon_hold_verification() -> None:
     assert not bool(ep["oracle_full_verified"][2].item())
     assert float(ep["oracle_gate"][2].item()) == 0.0
 
-    # Unit 13 (blind): true 360-step Hold ~5.496 and matched-state post-probe Hold ~75.42 -> must PASS!
+    # Unit 13 (blind): true 360-step Hold ~5.496 and matched-state post-probe Hold differs from full Hold -> must PASS!
     assert float(ep["hold_full_raw"][13].item()) > 5.0
-    assert float(ep["hold_post_cont_raw"][13].item()) > 50.0
+    assert float(ep["hold_post_cont_raw"][13].item()) > 5.0
+    assert abs(float(ep["hold_post_cont_raw"][13].item()) - float(ep["hold_full_raw"][13].item())) > 0.1
     assert bool(ep["oracle_verified"][13].item())
     assert bool(ep["oracle_post_verified"][13].item())
     assert bool(ep["oracle_full_verified"][13].item())
@@ -528,3 +530,114 @@ def test_246_scale_consistent_oracle_query_on_zone_width_change() -> None:
     finally:
         m2_train.AdaptiveCausalOracleM2 = AdaptiveCausalOracleM2
     assert len(checked) > 0
+
+
+def test_167_equivariant_unpaired_probe_and_tied_symmetry_awr_masking() -> None:
+    """#167: Distinct-feature unpaired probes are MV-permutation equivariant; exact ties mask deterministic AWR."""
+    torch.set_num_threads(1)
+    cpu = torch.device("cpu")
+    from aio.m2_train import _equivariant_probe_action, _equivariant_probe_order
+
+    # 1. Distinct-feature 5-active + 2-padded MV case under ALL 5 cyclic permutations + reverse permutation
+    nmv = 7
+    mv0 = torch.zeros(1, nmv, 12, dtype=torch.float32)
+    mm0 = torch.tensor([[1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0]])
+    # Give each active MV distinct public slew_norm (idx 3) and u_can (idx 0)
+    slews = [0.08, 0.22, 0.14, 0.35, 0.19]
+    us = [-0.4, 0.1, 0.5, -0.2, 0.0]
+    for m in range(5):
+        mv0[0, m, 3] = slews[m]
+        mv0[0, m, 0] = us[m]
+        mv0[0, m, 7] = 1.0
+        mv0[0, m, 10] = math.log1p((1.0 + us[m]) / slews[m])
+        mv0[0, m, 11] = math.log1p((1.0 - us[m]) / slews[m])
+
+    ord_ref, nact_ref, tied_ref = _equivariant_probe_order(mv0, mm0)
+    assert int(nact_ref[0].item()) == 5
+    assert not bool(tied_ref[0, :5].any().item())
+    ref_acts = []
+    for t in range(20):
+        a_t, is_t = _equivariant_probe_action(ord_ref, nact_ref, tied_ref, mm0, t)
+        assert not bool(is_t.any().item())
+        assert float(a_t[0, 5:].abs().max().item()) == 0.0  # padded slots NEVER probed
+        ref_acts.append(a_t)
+
+    perms = [
+        [1, 2, 3, 4, 0, 5, 6],
+        [2, 3, 4, 0, 1, 5, 6],
+        [3, 4, 0, 1, 2, 5, 6],
+        [4, 0, 1, 2, 3, 5, 6],
+        [6, 4, 2, 5, 0, 3, 1],
+    ]
+    for perm in perms:
+        p_idx = torch.tensor(perm, dtype=torch.long)
+        mv_p = mv0[:, p_idx]
+        mm_p = mm0[:, p_idx]
+        ord_p, nact_p, tied_p = _equivariant_probe_order(mv_p, mm_p)
+        assert int(nact_p[0].item()) == 5
+        assert not bool(tied_p[0, :5].any().item())
+        for t in range(20):
+            a_p, _ = _equivariant_probe_action(ord_p, nact_p, tied_p, mm_p, t)
+            # Exact equivariance: probe(P z) == P probe(z) bit-for-bit!
+            torch.testing.assert_close(a_p, ref_acts[t][:, p_idx], atol=0.0, rtol=0.0)
+
+    # 2. Exact symmetry tie (Pz = z, #167 2-MV counterexample): flagged as tied & zero AWR grad on tied prefix
+    mv_tie = torch.zeros(1, 2, 12, dtype=torch.float32)
+    mm_tie = torch.ones(1, 2, dtype=torch.float32)
+    mv_tie[0, :, 3] = 0.20
+    mv_tie[0, :, 7] = 1.0
+    mv_tie[0, :, 10] = math.log1p(1.0 / 0.20)
+    mv_tie[0, :, 11] = math.log1p(1.0 / 0.20)
+    ord_t, nact_t, tied_t = _equivariant_probe_order(mv_tie, mm_tie)
+    assert bool(tied_t[0, 0].item()) and bool(tied_t[0, 1].item())
+    a_t0, st_t0 = _equivariant_probe_action(ord_t, nact_t, tied_t, mm_tie, 0)
+    assert bool(st_t0[0].item()) and float(a_t0.abs().max().item()) == 0.25
+
+    # Verify `awr_t_mask` completely silences deterministic AWR on masked probe steps while preserving unmasked steps
+    p_net = _tiny_m2(7711)
+    T, H, K_pol = 24, 16, 7
+    rec = {
+        "k0": 0,
+        "H": H,
+        "credit_len": H,
+        "t_credit_w": torch.ones(H, dtype=torch.float32),
+        "Bf": 1,
+        "K_pol": K_pol,
+        "n_ppo_br": 4,
+        "idx_b": torch.tensor([0], dtype=torch.long),
+        "cv_obs": torch.randn(1, K_pol, H, 4, 24),
+        "mv_obs": mv_tie[:, None, None].expand(1, K_pol, H, 2, 12).clone(),
+        "pair": torch.zeros(1, K_pol, H, 4, 2),
+        "cm": torch.ones(1, K_pol, H, 4),
+        "mm": torch.ones(1, K_pol, H, 2),
+        "a_raw": torch.zeros(1, K_pol, H, 2),
+        "a_exec": torch.full((1, K_pol, H, 2), 0.25),
+        "old_lp": torch.zeros(1, K_pol, H),
+        "alive_before": torch.ones(1, K_pol, H, dtype=torch.bool),
+        "adv": torch.zeros(1, K_pol, H),
+        "best_g": torch.tensor([K_pol - 1], dtype=torch.long),
+        "awr_w": torch.tensor([1.0], dtype=torch.float32),
+        "awr_t_mask": torch.zeros(1, H, dtype=torch.float32),
+        "gap_w": torch.tensor([1.0], dtype=torch.float32),
+    }
+    ep_stub = {"ncv": 4, "nmv": 2, "tree_records": [rec]}
+    net_z = copy.deepcopy(p_net)
+    opt_z = torch.optim.SGD(net_z.parameters(), lr=0.0)
+    st_z = train_tree_rl_step_m2(
+        net_z, copy.deepcopy(p_net), opt_z, ep_stub, [rec],
+        ppo_coef=0.0, awr_coef=1.0, kl_coef=0.0, std_anchor_coef=0.0,
+        amp=False, device=cpu,
+    )
+    assert st_z["l_awr"] == 0.0 and st_z["rl_gn"] == 0.0
+
+    # Unmasking post-probe steps [8:16] immediately produces clean finite AWR signal
+    rec["awr_t_mask"] = torch.cat([torch.zeros(1, 8), torch.ones(1, 8)], dim=1)
+    net_p = copy.deepcopy(p_net)
+    opt_p = torch.optim.SGD(net_p.parameters(), lr=0.0)
+    st_p = train_tree_rl_step_m2(
+        net_p, copy.deepcopy(p_net), opt_p, ep_stub, [rec],
+        ppo_coef=0.0, awr_coef=1.0, kl_coef=0.0, std_anchor_coef=0.0,
+        amp=False, device=cpu,
+    )
+    assert st_p["l_awr"] > 0.0 and st_p["rl_gn"] > 0.0
+

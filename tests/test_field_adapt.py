@@ -4201,3 +4201,112 @@ def test_field_adapt_large_time_index_shift_invariance_and_exact_gap_age_checks(
         assert au_ext["horizon_valid_cnt"][0] == 18
     finally:
         torch.set_num_threads(prev_threads)
+
+
+def test_field_adapt_separates_action_evidence_and_blocks_zero_action_promotion():
+    """Issue #244: zero-action-variation recordings must separate predictive holdout from action support,
+    never promote altered deploy actions under default `require_action_evidence=True`, report holdout
+    action shift metrics, and keep explicit shadow-only opt-in honestly flagged."""
+    from types import SimpleNamespace
+
+    prev_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        x = torch.ones(1, 1)
+        z = torch.zeros_like(x)
+
+        def _make_resting_ep(u_const: float = 0.0):
+            u_t = torch.full((1, 1), float(u_const))
+            rec = FieldTelemetryRecorder(
+                units="physical",
+                source_id="commissioning",
+                unit_ids=["rest"],
+                action_source="confirmed_command",
+            )
+            for k in range(107):
+                fr = dict(
+                    cv_value=z,
+                    cv_prev=z,
+                    cv_target=x * (3.0 if k >= 80 else 0.0),
+                    cv_prev_target=x * (3.0 if k > 80 else 0.0),
+                    cv_lo=-10.0 * x,
+                    cv_hi=10.0 * x,
+                    cv_band=x,
+                    cv_tol=x,
+                    cv_mask=x,
+                    cv_is_tracked=x,
+                    cv_is_zone=z,
+                    cv_is_dv=z,
+                    cv_known=x,
+                    cv_age=z,
+                    cv_priority=x,
+                    dt=torch.ones(1),
+                    mv_pos=u_t,
+                    mv_prev_pos=u_t,
+                    mv_lo=-x,
+                    mv_hi=x,
+                    mv_slew=0.1 * x,
+                    mv_mask=x,
+                    pairing=x[..., None],
+                    gain_sign=x,
+                )
+                rec.record(fr, z, step_index=k)
+            return rec.build_episode(), fr
+
+        for u_c in (0.0, 0.45):
+            ep, fr80 = _make_resting_ep(u_c)
+            torch.manual_seed(929)
+            net = AIOM2Net(
+                d=32, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2, window=64, lags=(1, 2, 4, 8, 12), max_lag=12
+            )
+            lrn = OnlineFieldLearner(net, rank=4, device=torch.device("cpu"), amp=False)
+            before = lrn.export_deploy_controller(merge=False, amp=False)
+            torch.manual_seed(855)
+            rep = lrn.adapt_from_episodes([ep])
+            after = lrn.export_deploy_controller(merge=False, amp=False)
+
+            # Predictive holdout is verified, but action evidence is strictly absent -> MUST NOT promote!
+            assert rep.holdout_verified is True
+            assert rep.action_evidence_verified is False
+            assert rep.action_excitation_max == 0.0
+            assert rep.policy_value_verified is False
+            assert rep.promoted is False
+            assert rep.reason == "unverifiable:zero_action_evidence"
+            assert rep.val_response_pairs == 60 and rep.val_unique_samples == 26
+            assert rep.val_max_delta_a >= rep.val_mean_delta_a > 0.0
+
+            # Exported deploy controller actions must remain bit-for-bit identical before & after!
+            with torch.no_grad():
+                a_b = before.net.forward_seq(ep.cv_obs, ep.mv_obs, ep.pair, ep.cm, ep.mm)[0].tanh()
+                a_a = after.net.forward_seq(ep.cv_obs, ep.mv_obs, ep.pair, ep.cm, ep.mm)[0].tanh()
+            assert float((a_b - a_a).abs().max().item()) == 0.0
+            for ctl in (before, after):
+                ctl.reset(SimpleNamespace(units="physical"))
+            assert before.act(fr80).item() == after.act(fr80).item()
+
+        # Explicit shadow/offline opt-in (`require_action_evidence=False`) allows predictive promotion
+        # while transparently keeping `action_evidence_verified=False` & `policy_value_verified=False`,
+        # and idempotency key conflict detection guards flipping `require_action_evidence`.
+        ep0, _ = _make_resting_ep(0.0)
+        torch.manual_seed(929)
+        net2 = AIOM2Net(
+            d=32, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2, window=64, lags=(1, 2, 4, 8, 12), max_lag=12
+        )
+        lrn2 = OnlineFieldLearner(net2, rank=4, device=torch.device("cpu"), amp=False)
+        torch.manual_seed(855)
+        rep_opt = lrn2.adapt_from_episodes(
+            [ep0], require_action_evidence=False, idempotency_key="shadow-rest-1"
+        )
+        assert rep_opt.holdout_verified is True
+        assert rep_opt.action_evidence_verified is False
+        assert rep_opt.policy_value_verified is False
+        assert rep_opt.promoted is True
+        assert "action_evidence_unverified" in rep_opt.reason
+        try:
+            lrn2.adapt_from_episodes([ep0], require_action_evidence=True, idempotency_key="shadow-rest-1")
+            raise AssertionError("Expected IdempotencyConflictError when flipping require_action_evidence")
+        except IdempotencyConflictError:
+            pass
+    finally:
+        torch.set_num_threads(prev_threads)
+
