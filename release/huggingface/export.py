@@ -107,11 +107,188 @@ def commit():
     return git('rev-parse', 'HEAD')+('+changes' if git('status', '--porcelain', '--untracked-files=no') else '')
 
 
+CHECK_M2 = '''
+import pickle
+import sys
+import numpy as np
+sys.path.insert(0, sys.argv[1])
+import modeling_aio as M
+assert M._N.__file__.startswith(sys.argv[1]), M._N.__file__
+assert 'hflash' not in sys.modules
+net = M.load(device='cpu')
+with open(sys.argv[2], 'rb') as f:
+    plants = pickle.load(f)
+out = {}
+for k, seq in plants.items():
+    ctl = M.Controller(net, device='cpu', amp=False)
+    out[k] = np.stack([ctl.step(p) for p in seq])
+np.savez(sys.argv[3], **out)
+'''
+
+
+def m2_plants(seed=0):
+    """Multi-size public Obs sequences (3x2, 5x4, 12x5, 24x10, and unpaired 4x2) for bit-exact M.2 checks."""
+    g, out = np.random.default_rng(seed), {}
+    specs = (
+        ('plant3x2', 3, 2, (1, -1), False),
+        ('plant5x4', 5, 4, (1, 1, -1, 0), False),
+        ('plant12x5', 12, 5, (1, -1, 1, -1, 1), False),
+        ('plant24x10', 24, 10, tuple(1 if i % 2 == 0 else -1 for i in range(10)), False),
+        ('unpaired4x2', 4, 2, (0, 0), True),
+    )
+    for name, n, m, sign, unp in specs:
+        y, u = g.normal(size=n).astype(np.float32), g.uniform(0.3, 0.7, m).astype(np.float32)
+        sp = (y + 0.5 * g.normal(size=n)).astype(np.float32)
+        py, pu, psp = y.copy(), u.copy(), sp.copy()
+        trk = np.ones(n, dtype=np.float32)
+        if n >= 3:
+            trk[-1] = 0.0
+        pair = np.zeros((n, m), dtype=np.float32)
+        if not unp:
+            for j in range(m):
+                pair[j % n, j] = 1.0
+        gs = np.zeros(m, dtype=np.float32) if unp else np.asarray(sign, dtype=np.float32)
+        seq = []
+        for t in range(10):
+            seq.append({
+                'cv_value': y.copy(),
+                'cv_prev': py.copy(),
+                'cv_target': sp.copy(),
+                'cv_prev_target': psp.copy(),
+                'cv_lo': (sp - 1.0).astype(np.float32),
+                'cv_hi': (sp + 1.0).astype(np.float32),
+                'cv_band': np.ones(n, dtype=np.float32),
+                'cv_tol': np.ones(n, dtype=np.float32),
+                'cv_mask': np.ones(n, dtype=np.float32),
+                'cv_is_tracked': trk.copy(),
+                'cv_is_zone': (1.0 - trk).copy(),
+                'cv_is_dv': np.zeros(n, dtype=np.float32),
+                'cv_known': np.ones(n, dtype=np.float32),
+                'cv_age': np.zeros(n, dtype=np.float32),
+                'cv_priority': np.ones(n, dtype=np.float32),
+                'mv_pos': u.copy(),
+                'mv_prev_pos': pu.copy(),
+                'mv_lo': np.zeros(m, dtype=np.float32),
+                'mv_hi': np.ones(m, dtype=np.float32),
+                'mv_slew': np.full(m, 0.05, dtype=np.float32),
+                'mv_mask': np.ones(m, dtype=np.float32),
+                'pairing': pair.copy(),
+                'gain_sign': gs.copy(),
+                'dt': np.asarray(60.0, dtype=np.float32),
+            })
+            py, pu, psp = y.copy(), u.copy(), sp.copy()
+            y = (y + 0.1 * g.normal(size=n)).astype(np.float32)
+            u = np.clip(u + 0.02 * g.normal(size=m), 0.0, 1.0).astype(np.float32)
+            if t == 4:
+                sp = (sp + 0.3 * g.normal(size=n)).astype(np.float32)
+        out[name] = seq
+    return out
+
+
+def _export_m2(a, ck):
+    import pickle
+    from aio import m2_net as M2
+
+    weights_key = a.weights
+    if weights_key == 'auto':
+        weights_key = 'policy_ema' if 'policy_ema' in ck else 'policy'
+    if weights_key not in ck:
+        raise KeyError(f'Missing {weights_key!r} in M.2 checkpoint')
+    cfg = dict(ck['policy_cfg'])
+    if cfg.get('lag_bins') is not None:
+        cfg['lag_bins'] = tuple((int(x), int(y)) for x, y in cfg['lag_bins'])
+    if cfg.get('lags') is not None:
+        cfg['lags'] = tuple(int(x) for x in cfg['lags'])
+    net = M2.AIOM2Net(**cfg).eval()
+    sd_raw = M2._clean_state_dict_m2(ck[weights_key])
+    net.load_state_dict(sd_raw, strict=True)
+
+    plants = m2_plants()
+    ref = {}
+    for k, seq in plants.items():
+        ctl = M2.AIOM2Controller(net, device=torch.device('cpu'), amp=False)
+        ref[k] = np.stack([ctl.act(p).detach().cpu().numpy().astype(np.float32) for p in seq])
+
+    a.out.mkdir(parents=True, exist_ok=True)
+    for p in a.out.iterdir():
+        if not p.name.startswith(KEEP):
+            shutil.rmtree(p) if p.is_dir() else p.unlink()
+
+    state = {k: v.detach().cpu().clone().contiguous() for k, v in net.state_dict().items()}
+    meta_ck = ck.get('meta') or {}
+    row = meta_ck.get('iter', ck.get('iter'))
+    n_params = sum(v.numel() for v in state.values())
+    config = dict(
+        name=a.name,
+        arch='aio_m2_omniplan',
+        row=row,
+        weights=weights_key,
+        params=dict(policy=n_params),
+        policy_cfg=net.config(),
+    )
+    save_file(
+        state,
+        a.out/'model.safetensors',
+        metadata=dict(release=json.dumps(dict(name=a.name, arch='aio_m2_omniplan', row=row, weights=weights_key))),
+    )
+    (a.out/'config.json').write_text(json.dumps(config, indent=1, default=str, ensure_ascii=False), encoding='utf-8')
+
+    files = [Path('aio/dense_apc.py'), Path('aio/dense_v3.py'), Path('aio/m2_net.py')]
+    roots = {'aio.m2_net': {'AIOM2Net', 'AIOM2Controller', 'encode_public_obs_m2'}}
+    (a.out/'code'/'aio').mkdir(parents=True, exist_ok=True)
+    (a.out/'code'/'aio'/'__init__.py').write_text('', encoding='utf-8')
+    for f, src in slim(ROOT, files, roots, drop_modules=('hflash',)).items():
+        (a.out/'code'/f).parent.mkdir(parents=True, exist_ok=True)
+        (a.out/'code'/f).write_text(src, encoding='utf-8')
+
+    for f in ('modeling_aio.py', 'LICENSE'):
+        shutil.copyfile(HERE/f, a.out/f)
+
+    repo_id = a.hf_repo
+    for f in ('README.md', 'README_zh.md'):
+        card = (HERE/f).read_text(encoding='utf-8')
+        card = card.replace('~131M parameters', f'{n_params:,} parameters').replace('约 1.31 亿参数', f'{n_params:,} 个参数')
+        card = card.replace('1–12 controlled variables and 1–5 manipulated variables', 'arbitrary numbers of controlled and manipulated variables')
+        card = card.replace('1–12 个受控变量和 1–5 个操纵量', '任意数量的受控变量和操纵量')
+        if repo_id != 'M3rcyzzz/AIO1':
+            card = card.replace('M3rcyzzz/AIO1', repo_id)
+        (a.out/f).write_text(card, encoding='utf-8')
+
+    for f in list(a.eval):
+        (a.out/'eval').mkdir(exist_ok=True)
+        shutil.copyfile(f, a.out/'eval'/f.name)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        p_in = Path(tmp)/'plants.pkl'
+        p_out = Path(tmp)/'moves.npz'
+        with open(p_in, 'wb') as f:
+            pickle.dump(plants, f)
+        subprocess.run((sys.executable, '-I', '-c', CHECK_M2, str(a.out.resolve()), str(p_in), str(p_out)), check=True, cwd=tmp)
+        got = np.load(p_out)
+        for k, x in ref.items():
+            assert np.array_equal(x, got[k]) and np.abs(x).max() > 0, f'{k}: released M.2 network does not match checkpoint bit for bit'
+
+    for p in list(a.out.rglob('__pycache__')):
+        shutil.rmtree(p, ignore_errors=True)
+    print(json.dumps(dict(
+        name=a.name,
+        arch='aio_m2_omniplan',
+        row=row,
+        weights=weights_key,
+        commit=commit(),
+        params=config['params'],
+        checked=sorted(ref),
+        files={str(p.relative_to(a.out)): p.stat().st_size for p in sorted(a.out.rglob('*')) if p.is_file() and not p.name.startswith('.')},
+    )))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--ckpt', type=Path, required=True)
     ap.add_argument('--out', type=Path, required=True, help='the staging folder; emptied first')
     ap.add_argument('--name', required=True, help='what the release is called in config.json and the cards (the run)')
+    ap.add_argument('--weights', choices=('auto', 'policy_ema', 'policy'), default='auto', help='M.2 weight key to export')
+    ap.add_argument('--hf-repo', default='M3rcyzzz/AIO1', help='Hugging Face repo id referenced in cards')
     ap.add_argument('--eval', type=Path, nargs='*', default=(), help='more files of results, copied to eval/ with this folder\'s')
     a = ap.parse_args()
     destination = a.out.resolve()
@@ -122,6 +299,11 @@ def main():
     for f in a.eval:
         if not f.is_file():
             ap.error(f"Missing evaluation file: {f}")
+    raw_ck = torch.load(a.ckpt, map_location='cpu', weights_only=False)
+    if isinstance(raw_ck, dict) and (raw_ck.get('arch') == 'aio_m2_omniplan' or 'policy_cfg' in raw_ck):
+        _export_m2(a, raw_ck)
+        return
+    del raw_ck
     net, ck = N.load(a.ckpt)
     plants = packets()
     ref = moves(net, plants)                                      # (and what running it imports is loaded now)
