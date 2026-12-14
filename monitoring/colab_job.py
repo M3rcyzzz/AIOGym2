@@ -464,7 +464,7 @@ def wants_sync(rel, sync_rows=False, sync_last=True, sync_eval=True):
         return False
     if p.parent.name == 'eval':
         return bool(sync_eval)
-    if p.name == 'last.pt' and not sync_last:
+    if p.name in ('last.pt', 'last.prev.pt', 'replay_state.pt', 'replay_state.prev.pt') and not sync_last:
         return False
     if sync_rows:
         return True
@@ -577,7 +577,10 @@ def sync(job, s, sync_rows=None, sync_last=None, sync_eval=None):
     new = [r for r, v in st['files'].items()
            if seen.get(r) != v and wants_sync(r, sync_rows, sync_last=sync_last, sync_eval=sync_eval)]
     got = {}
-    for r in sorted((x for x in new if x.endswith('.pt')), key=lambda x: (x.endswith('/last.pt'), x)):   # last.pt last
+    for r in sorted(
+        (x for x in new if x.endswith('.pt')),
+        key=lambda x: (Path(x).name == 'last.pt', Path(x).name == 'last.prev.pt', x),
+    ):  # sync replay_state*.pt strictly BEFORE last*.pt so exact-resume SHA always resolves
         one = pull(s, job, [r], False)
         got.update(one)
         if one:
@@ -664,8 +667,16 @@ def launch(job, vm=None):
     job['starts'].append(dict(time=time.time(), session=s, gpu=g))
     save(job)
     run = d/'run'
-    back = [f for f in run.rglob('*') if f.is_file() and not f.name.startswith('.') and
-            (f.name in ('last.pt', 'metrics.jsonl') or (f.suffix != '.pt' and f.stat().st_size <= SMALL))] if any(run.rglob('last.pt')) else []
+    back = sorted(
+        (
+            f for f in run.rglob('*') if f.is_file() and not f.name.startswith('.') and
+            (
+                f.name in ('last.pt', 'last.prev.pt', 'replay_state.pt', 'replay_state.prev.pt', 'metrics.jsonl', 'eval_history.jsonl')
+                or (f.suffix != '.pt' and f.stat().st_size <= SMALL)
+            )
+        ),
+        key=lambda p: (p.name == 'last.pt', p.name == 'last.prev.pt', str(p)),
+    ) if any(run.rglob('last.pt')) else []
     skip_in_pt = should_skip_in_pt(job, back, run)
     try:
         dirs = sorted({'in', 'run'} | {str(Path('run')/f.relative_to(run).parent) for f in back})

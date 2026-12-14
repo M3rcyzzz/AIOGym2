@@ -559,7 +559,7 @@ def _causal_gated_scan(
 
 @dataclass
 class BeliefCacheM3:
-    """Explicitly clearable, freezable, swappable fast/slow online belief state (#277, #298, #300)."""
+    """Explicitly clearable, freezable, swappable fast/slow online belief state (#277, #298, #300, #306)."""
 
     z_cv_fast: torch.Tensor           # (B, ncv, d_node)
     z_cv_slow: torch.Tensor           # (B, ncv, d_node)
@@ -573,7 +573,12 @@ class BeliefCacheM3:
     pred_step1_lin_ring: torch.Tensor # (B, H, ncv) linear 1-step predicted delta (raw y units)
     arr_t_ring: torch.Tensor          # (B, H, ncv) int64 collection timestamp of accepted arrivals (or _UNSET_SAMP_T)
     arr_y_ring: torch.Tensor          # (B, H, ncv) float32 accepted sample value
-    mv_act_ring: torch.Tensor         # (B, H, M_slots)
+    mv_act_ring: torch.Tensor         # (B, H, M_slots) accepted-command voluntary excitation
+    mv_real_ring: torch.Tensor        # (B, H, M_slots) realized non-saturated voluntary excitation (#306)
+    mv_real_tot_ring: torch.Tensor    # (B, H, M_slots) realized total displacement incl. forced cap moves (#306)
+    mv_real_valid_ring: torch.Tensor  # (B, H, M_slots) 1.0 iff 2 consecutive true readbacks exist (#306)
+    prev_gap_slew: torch.Tensor       # (B, M_slots) last canonical (u - u_ach) / slew * s_sign (#306)
+    prev_ach_known: torch.Tensor      # (B, M_slots) 1.0 iff previous step had genuine actuator readback (#306)
     last_samp_t: torch.Tensor         # (B, ncv) int64 monotonic max accepted collection time
     last_samp_id: torch.Tensor        # (B, ncv) int64 monotonic max accepted explicit sample id
     y_rec_last: torch.Tensor          # (B, ncv) float32 reconstructed y fallback when cv_value is absent
@@ -588,7 +593,9 @@ class BeliefCacheM3:
             self.z_cv_fast, self.z_cv_slow, self.z_mv_fast, self.z_mv_slow,
             self.z_edge_fast, self.z_edge_slow, self.pred_ring, self.pred_valid_ring,
             self.pred_band_ring, self.pred_step1_lin_ring, self.arr_t_ring, self.arr_y_ring,
-            self.mv_act_ring, self.last_samp_t, self.last_samp_id, self.y_rec_last,
+            self.mv_act_ring, self.mv_real_ring, self.mv_real_tot_ring, self.mv_real_valid_ring,
+            self.prev_gap_slew, self.prev_ach_known,
+            self.last_samp_t, self.last_samp_id, self.y_rec_last,
             self.mv_coact_ema, self.mv_e_ema, self.mv_sat_ema, self.mv_conf_ema,
         )
         return int(sum(t.numel() * t.element_size() for t in tensors))
@@ -608,6 +615,11 @@ class BeliefCacheM3:
             arr_t_ring=torch.full_like(self.arr_t_ring, _UNSET_SAMP_T),
             arr_y_ring=torch.zeros_like(self.arr_y_ring),
             mv_act_ring=torch.zeros_like(self.mv_act_ring),
+            mv_real_ring=torch.zeros_like(self.mv_real_ring),
+            mv_real_tot_ring=torch.zeros_like(self.mv_real_tot_ring),
+            mv_real_valid_ring=torch.zeros_like(self.mv_real_valid_ring),
+            prev_gap_slew=torch.zeros_like(self.prev_gap_slew),
+            prev_ach_known=torch.zeros_like(self.prev_ach_known),
             last_samp_t=torch.full_like(self.last_samp_t, _UNSET_SAMP_T),
             last_samp_id=torch.full_like(self.last_samp_id, _UNSET_SAMP_T),
             y_rec_last=torch.zeros_like(self.y_rec_last),
@@ -634,6 +646,11 @@ class BeliefCacheM3:
             arr_t_ring=self.arr_t_ring[ix].clone(),
             arr_y_ring=self.arr_y_ring[ix].clone(),
             mv_act_ring=self.mv_act_ring[ix].clone(),
+            mv_real_ring=self.mv_real_ring[ix].clone(),
+            mv_real_tot_ring=self.mv_real_tot_ring[ix].clone(),
+            mv_real_valid_ring=self.mv_real_valid_ring[ix].clone(),
+            prev_gap_slew=self.prev_gap_slew[ix].clone(),
+            prev_ach_known=self.prev_ach_known[ix].clone(),
             last_samp_t=self.last_samp_t[ix].clone(),
             last_samp_id=self.last_samp_id[ix].clone(),
             y_rec_last=self.y_rec_last[ix].clone(),
@@ -671,6 +688,11 @@ def _snapshot_belief_cache(
         arr_t_ring=_cp(bc.arr_t_ring),
         arr_y_ring=_cp(bc.arr_y_ring),
         mv_act_ring=_cp(bc.mv_act_ring),
+        mv_real_ring=_cp(bc.mv_real_ring),
+        mv_real_tot_ring=_cp(bc.mv_real_tot_ring),
+        mv_real_valid_ring=_cp(bc.mv_real_valid_ring),
+        prev_gap_slew=_cp(bc.prev_gap_slew),
+        prev_ach_known=_cp(bc.prev_ach_known),
         last_samp_t=_cp(bc.last_samp_t),
         last_samp_id=_cp(bc.last_samp_id),
         y_rec_last=_cp(bc.y_rec_last),
@@ -709,6 +731,11 @@ def _clone_expand_belief_cache(
         arr_t_ring=_mv(bc.arr_t_ring),
         arr_y_ring=_mv(bc.arr_y_ring),
         mv_act_ring=_mv(bc.mv_act_ring),
+        mv_real_ring=_mv(bc.mv_real_ring),
+        mv_real_tot_ring=_mv(bc.mv_real_tot_ring),
+        mv_real_valid_ring=_mv(bc.mv_real_valid_ring),
+        prev_gap_slew=_mv(bc.prev_gap_slew),
+        prev_ach_known=_mv(bc.prev_ach_known),
         last_samp_t=_mv(bc.last_samp_t),
         last_samp_id=_mv(bc.last_samp_id),
         y_rec_last=_mv(bc.y_rec_last),
@@ -741,6 +768,11 @@ def _expand_belief_cache_to_dual(
         arr_t_ring=bc.arr_t_ring,
         arr_y_ring=bc.arr_y_ring,
         mv_act_ring=_pad_and_place_mv_slots(bc.mv_act_ring, nmv, 2, slot_sign),
+        mv_real_ring=_pad_and_place_mv_slots(bc.mv_real_ring, nmv, 2, slot_sign),
+        mv_real_tot_ring=_pad_and_place_mv_slots(bc.mv_real_tot_ring, nmv, 2, slot_sign),
+        mv_real_valid_ring=_pad_and_place_mv_slots(bc.mv_real_valid_ring, nmv, 2, slot_sign),
+        prev_gap_slew=_pad_and_place_mv_slots(bc.prev_gap_slew, nmv, 1, slot_sign),
+        prev_ach_known=_pad_and_place_mv_slots(bc.prev_ach_known, nmv, 1, slot_sign),
         last_samp_t=bc.last_samp_t,
         last_samp_id=bc.last_samp_id,
         y_rec_last=bc.y_rec_last,
@@ -786,9 +818,10 @@ class OnlineBeliefModuleM3(nn.Module):
         self.h_mv_norm = RMSNorm(self.d)
         self.z_pair_norm = RMSNorm(self.d_pair)
 
-        # Multi-horizon (1, 4, 16) pending public-CV delta predictor (pure neural)
+        # Multi-horizon (1, 4, 16) pending public-CV delta predictor (pure neural):
+        # 6 edge channels = [cmd_1, cmd_4, cmd_16, real_tot_1, real_tot_4, real_tot_16] (#306)
         self.pred_node = nn.Sequential(nn.Linear(self.d, max(32, self.d // 4)), nn.SiLU(), nn.Linear(max(32, self.d // 4), 3))
-        self.pred_edge = nn.Sequential(nn.Linear(self.d_pair, self.d_pair), nn.SiLU(), nn.Linear(self.d_pair, 3))
+        self.pred_edge = nn.Sequential(nn.Linear(self.d_pair, self.d_pair), nn.SiLU(), nn.Linear(self.d_pair, 6))
         nn.init.normal_(self.pred_node[-1].weight, std=0.02)
         nn.init.zeros_(self.pred_node[-1].bias)
         nn.init.normal_(self.pred_edge[-1].weight, std=0.03)
@@ -799,9 +832,9 @@ class OnlineBeliefModuleM3(nn.Module):
         self.cv_h_proj = nn.Linear(self.d, 4 * self.d_node)
         self.cv_ev_proj = nn.Linear(10, 4 * self.d_node)
         self.mv_h_proj = nn.Linear(self.d, 4 * self.d_node)
-        self.mv_ev_proj = nn.Linear(8, 4 * self.d_node)
+        self.mv_ev_proj = nn.Linear(11, 4 * self.d_node)
         self.edge_z_proj = nn.Linear(self.d_pair, 4 * self.d_edge)
-        self.edge_ev_proj = nn.Linear(8, 4 * self.d_edge)
+        self.edge_ev_proj = nn.Linear(13, 4 * self.d_edge)
 
         # Residual belief readout into encoder representations ahead of planner:
         # Pool edge belief into both CV (weighted by `w_m`) and MV (weighted by `cv_mask`) so
@@ -836,6 +869,11 @@ class OnlineBeliefModuleM3(nn.Module):
             arr_t_ring=torch.full((B, BELIEF_RING_H, ncv), _UNSET_SAMP_T, device=device, dtype=torch.long),
             arr_y_ring=z(B, BELIEF_RING_H, ncv),
             mv_act_ring=z(B, BELIEF_RING_H, nmv),
+            mv_real_ring=z(B, BELIEF_RING_H, nmv),
+            mv_real_tot_ring=z(B, BELIEF_RING_H, nmv),
+            mv_real_valid_ring=z(B, BELIEF_RING_H, nmv),
+            prev_gap_slew=z(B, nmv),
+            prev_ach_known=z(B, nmv),
             last_samp_t=torch.full((B, ncv), _UNSET_SAMP_T, device=device, dtype=torch.long),
             last_samp_id=torch.full((B, ncv), _UNSET_SAMP_T, device=device, dtype=torch.long),
             y_rec_last=z(B, ncv),
@@ -862,6 +900,7 @@ class OnlineBeliefModuleM3(nn.Module):
         cv_value: Optional[torch.Tensor] = None,
         cv_band: Optional[torch.Tensor] = None,
         cv_sample_id: Optional[torch.Tensor] = None,
+        mv_ach_known: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, BeliefCacheM3]:
         """Unified causal window forward used by BOTH `forward_seq` (T>=1) and `forward_step` (T=1)."""
         B, T, ncv, _ = h_cv.shape
@@ -918,26 +957,54 @@ class OnlineBeliefModuleM3(nn.Module):
         late_oow = late_oow_b.float()
         in_win_arr_f = in_win_arr_b.float()
 
-        du_real = mv_feat[..., 8].float() * mm_f
+        du_cmd = mv_feat[..., 8].float() * mm_f
+        du_cmd_unclip = ((_inv_symlog(mv_feat[..., 1].float()) * 0.25) / mv_feat[..., 3].float().clamp_min(1e-6)) * mm_f
+        du_cmd_exact = torch.where(du_cmd.abs() >= 1.999, du_cmd_unclip, du_cmd) * mm_f
         act_slip = mv_feat[..., 9].float() * mm_f
+        if mv_ach_known is not None:
+            ak_t = mv_ach_known.to(device=dev, dtype=torch.float32)
+            if ak_t.ndim == 2:
+                ak_t = ak_t[:, None]
+            has_rb = (ak_t > 0.5) & (mm_f > 0.5)
+        else:
+            has_rb = torch.zeros((B, T, nmv), device=dev, dtype=torch.bool)
+        has_rb_f = has_rb.float()
         if int(mv_feat.shape[-1]) >= MF_M3:
-            u_ach_gap = mv_feat[..., 12].float() * mm_f
+            u_ach_gap = mv_feat[..., 12].float() * mm_f * has_rb_f
+            gap_slew_can = _inv_symlog(mv_feat[..., 13].float()) * has_rb_f
             mv_sat_abs = mv_feat[..., 14].float().abs().clamp(0.0, 1.0) * mm_f
             mv_conf = mv_feat[..., 15].float().clamp(0.0, 1.0) * mm_f
         else:
-            u_ach_gap = torch.zeros_like(du_real)
-            mv_sat_abs = torch.zeros_like(du_real)
+            u_ach_gap = torch.zeros_like(du_cmd)
+            gap_slew_can = torch.zeros_like(du_cmd)
+            mv_sat_abs = torch.zeros_like(du_cmd)
             mv_conf = mm_f
-        u_eff = du_real * mv_conf * (1.0 - mv_sat_abs)
+        # Dual evidence channels (#306):
+        #   1) Accepted-command voluntary excitation (`u_cmd_exc` -> `mv_act_ring`)
+        #   2) Realized actuator displacement (`u_real_tot` -> `mv_real_tot_ring`, requires 2 consecutive
+        #      genuine readbacks `has_real_delta = has_rb[t] & has_rb[t-1]`, strictly 0 when readback hidden)
+        #   3) Realized voluntary excitation (`u_real_exc` -> `mv_real_ring`, excludes forced cap slams `sat=1`)
+        u_cmd_exc = du_cmd * mv_conf * (1.0 - mv_sat_abs)
+        prev_gap_seq = torch.cat((st0.prev_gap_slew.to(device=dev, dtype=torch.float32)[:, None], gap_slew_can[:, :-1]), dim=1)
+        prev_ak_seq = torch.cat((st0.prev_ach_known.to(device=dev, dtype=torch.float32)[:, None], has_rb_f[:, :-1]), dim=1)
+        has_real_delta = has_rb & (prev_ak_seq > 0.5)
+        has_real_delta_f = has_real_delta.float()
+        u_real_tot = (du_cmd_exact - (gap_slew_can - prev_gap_seq)) * has_real_delta_f
+        u_real_exc = u_real_tot * mv_conf * (1.0 - mv_sat_abs)
+        u_real_tot_sym = symlog(u_real_tot.clamp(-50.0, 50.0))
 
-        # 2. Pure-neural multi-horizon (1, 4, 16) pending prediction from post-encoder features
+        # 2. Pure-neural multi-horizon (1, 4, 16) pending prediction from post-encoder features:
+        # accepts BOTH accepted-command voluntary excitation AND realized total displacement (incl. cap slams)
         h_cv_n = self.h_cv_norm(h_cv)
         h_mv_n = self.h_mv_norm(h_mv)
         z_p_n = self.z_pair_norm(z_pair)
 
         p_node = self.pred_node(h_cv_n).float()
         p_edge = self.pred_edge(z_p_n).float() * pm_f[..., None]
-        p_mv = torch.einsum("btijh,btj->btih", p_edge, u_eff * w_m)
+        p_mv = (
+            torch.einsum("btijh,btj->btih", p_edge[..., :3], u_cmd_exc * w_m)
+            + torch.einsum("btijh,btj->btih", p_edge[..., 3:6], u_real_tot_sym * w_m)
+        )
         pred_dy = self.max_dy * torch.tanh((p_node + p_mv) / self.max_dy) * cm_f[..., None]
 
         # 3. Exact unit-matched & collection-time-aligned prediction verification (#298, #300)
@@ -1041,10 +1108,15 @@ class OnlineBeliefModuleM3(nn.Module):
         e_4 = torch.where(ok_sparse & (gap_prev > 2) & (gap_prev <= 8), err_sp, e_4)
         e_16 = torch.where(ok_sparse & (gap_prev > 8), err_sp, e_16)
 
-        # Collection-time-aligned causal MV action windows for edge belief credit assignment
-        u_all = torch.cat((st0.mv_act_ring.to(device=dev, dtype=torch.float32), u_eff), dim=1)
+        # Collection-time-aligned causal MV action windows (separate command & realized channels, #306)
+        u_all = torch.cat((st0.mv_act_ring.to(device=dev, dtype=torch.float32), u_cmd_exc), dim=1)
+        ur_all = torch.cat((st0.mv_real_ring.to(device=dev, dtype=torch.float32), u_real_exc), dim=1)
+        urt_all = torch.cat((st0.mv_real_tot_ring.to(device=dev, dtype=torch.float32), u_real_tot), dim=1)
+        urv_all = torch.cat((st0.mv_real_valid_ring.to(device=dev, dtype=torch.float32), has_real_delta_f), dim=1)
         z_u0 = torch.zeros((B, 1, nmv), device=dev, dtype=torch.float32)
         cs_u = torch.cat((z_u0, u_all.cumsum(dim=1)), dim=1)
+        cs_ur = torch.cat((z_u0, ur_all.cumsum(dim=1)), dim=1)
+        cs_urv = torch.cat((z_u0, urv_all.cumsum(dim=1)), dim=1)
         d_lag_c = d_lag.clamp(0, BELIEF_MAX_DELAY)
         u_end = H + t_pos - d_lag_c + 1
         b_ix = torch.arange(B, device=dev, dtype=torch.long)[:, None, None]
@@ -1053,6 +1125,16 @@ class OnlineBeliefModuleM3(nn.Module):
         u_4_pair = (cs_u_end - cs_u[b_ix, u_end - 4]) * 0.25
         u_16_pair = (cs_u_end - cs_u[b_ix, u_end - 16]) * 0.0625
 
+        cs_ur_end = cs_ur[b_ix, u_end]
+        ur_1_pair = symlog((cs_ur_end - cs_ur[b_ix, u_end - 1]).clamp(-50.0, 50.0))
+        ur_4_pair = symlog(((cs_ur_end - cs_ur[b_ix, u_end - 4]) * 0.25).clamp(-50.0, 50.0))
+        ur_16_pair = symlog(((cs_ur_end - cs_ur[b_ix, u_end - 16]) * 0.0625).clamp(-50.0, 50.0))
+
+        cs_urv_end = cs_urv[b_ix, u_end]
+        ur_valid_1 = (cs_urv_end - cs_urv[b_ix, u_end - 1]).clamp(0.0, 1.0)
+        ur_valid_4 = ((cs_urv_end - cs_urv[b_ix, u_end - 4]) * 0.25).clamp(0.0, 1.0)
+        ur_valid_pair = 0.5 * (ur_valid_1 + ur_valid_4)
+
         # 4. Causal actuator collinearity / co-movement confidence (exact 1x/2x & sign invariant!)
         if freeze_belief:
             dec_co = torch.ones((B, T, 1), device=dev, dtype=torch.float32)
@@ -1060,8 +1142,9 @@ class OnlineBeliefModuleM3(nn.Module):
         else:
             dec_co = torch.full((B, T, 1), 0.96, device=dev, dtype=torch.float32)
             inp_scale_co = 0.04
-        u_sq = u_eff * u_eff
-        u_outer = u_eff[..., :, None] * u_eff[..., None, :]
+        u_co = torch.where(has_real_delta, u_real_exc.clamp(-4.0, 4.0), u_cmd_exc)
+        u_sq = u_co * u_co
+        u_outer = u_co[..., :, None] * u_co[..., None, :]
         mv_e_seq, mv_e_end = _causal_gated_scan(dec_co, inp_scale_co * u_sq, st0.mv_e_ema.to(dev))
         mv_co_seq, mv_co_end = _causal_gated_scan(dec_co[..., None], inp_scale_co * u_outer, st0.mv_coact_ema.to(dev))
         mv_sat_seq, mv_sat_end = _causal_gated_scan(dec_co, inp_scale_co * mv_sat_abs, st0.mv_sat_ema.to(dev))
@@ -1095,12 +1178,24 @@ class OnlineBeliefModuleM3(nn.Module):
             z_cv_s, z_cv_s_end = _causal_gated_scan(1.0 - cv_gs, cv_gs * torch.tanh(cv_vs), st0.z_cv_slow.to(dev))
 
             mv_aux = torch.stack(
-                (du_real, act_slip, u_ach_gap, mv_sat_abs, mv_conf, torch.log1p(mv_e_seq), indep_exc, mv_sat_seq),
+                (
+                    du_cmd,
+                    act_slip,
+                    u_ach_gap,
+                    mv_sat_abs,
+                    mv_conf,
+                    torch.log1p(mv_e_seq),
+                    indep_exc,
+                    mv_sat_seq,
+                    has_rb_f,
+                    has_real_delta_f,
+                    u_real_tot_sym,
+                ),
                 dim=-1,
             ).to(dt)
             mv_p = (self.mv_h_proj(h_mv_n) + self.mv_ev_proj(mv_aux)).float()
             mv_vf, mv_gf_l, mv_vs, mv_gs_l = mv_p.chunk(4, dim=-1)
-            mv_ev_sup = torch.tanh(4.0 * (du_real.abs() + act_slip.abs() + u_ach_gap.abs() + mv_sat_abs))
+            mv_ev_sup = torch.tanh(4.0 * (du_cmd.abs() + act_slip.abs() + u_ach_gap.abs() + mv_sat_abs + u_real_tot_sym.abs()))
             mv_gf = (0.15 + 0.70 * torch.sigmoid(mv_gf_l)) * mm_f[..., None]
             mv_gs = (0.02 + 0.45 * torch.sigmoid(mv_gs_l)) * (mv_conf * mv_ev_sup)[..., None]
             z_mv_f, z_mv_f_end = _causal_gated_scan(1.0 - mv_gf, mv_gf * torch.tanh(mv_vf), st0.z_mv_fast.to(dev))
@@ -1108,7 +1203,9 @@ class OnlineBeliefModuleM3(nn.Module):
 
             ev_gate_fresh = fresh_f[..., :, None] * mv_conf[..., None, :] * (1.0 - mv_sat_abs[..., None, :])
             ev_gate = torch.where(late_in_win_b[..., :, None], late_in_win[..., :, None].expand(B, T, ncv, nmv), ev_gate_fresh)
-            act_sup = torch.tanh(4.0 * (u_1_pair.abs() + u_4_pair.abs() + u_16_pair.abs()))
+            act_sup_cmd = u_1_pair.abs() + u_4_pair.abs() + u_16_pair.abs()
+            act_sup_real = ur_1_pair.abs() + ur_4_pair.abs() + ur_16_pair.abs()
+            act_sup = torch.tanh(4.0 * (act_sup_cmd + act_sup_real))
             ed_aux = torch.stack(
                 (
                     e_1[..., :, None] * u_1_pair,
@@ -1119,6 +1216,11 @@ class OnlineBeliefModuleM3(nn.Module):
                     ev_gate,
                     indep_exc[..., None, :].expand(B, T, ncv, nmv),
                     late_in_win[..., :, None].expand(B, T, ncv, nmv),
+                    e_1[..., :, None] * ur_1_pair,
+                    e_4[..., :, None] * ur_4_pair,
+                    e_16[..., :, None] * ur_16_pair,
+                    ur_1_pair.abs(),
+                    ur_valid_pair,
                 ),
                 dim=-1,
             ).to(dt)
@@ -1143,6 +1245,11 @@ class OnlineBeliefModuleM3(nn.Module):
                 arr_t_ring=arr_t_all[:, -H:].detach(),
                 arr_y_ring=arr_y_all[:, -H:].detach(),
                 mv_act_ring=u_all[:, -H:].detach(),
+                mv_real_ring=ur_all[:, -H:].detach(),
+                mv_real_tot_ring=urt_all[:, -H:].detach(),
+                mv_real_valid_ring=urv_all[:, -H:].detach(),
+                prev_gap_slew=gap_slew_can[:, -1].detach(),
+                prev_ach_known=has_rb_f[:, -1].detach(),
                 last_samp_t=cur_last_samp_t_end.detach(),
                 last_samp_id=cur_last_id_end.detach(),
                 y_rec_last=y_rec_end.detach(),
@@ -1180,11 +1287,13 @@ class OnlineBeliefModuleM3(nn.Module):
         cv_value: Optional[torch.Tensor] = None,
         cv_band: Optional[torch.Tensor] = None,
         cv_sample_id: Optional[torch.Tensor] = None,
+        mv_ach_known: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, BeliefCacheM3]:
         return self._run_window(
             h_cv, h_mv, z_pair, cv_feat, mv_feat, cv_mask, mv_mask,
             state0=state0, mv_weight=mv_weight, freeze_belief=freeze_belief,
             cv_value=cv_value, cv_band=cv_band, cv_sample_id=cv_sample_id,
+            mv_ach_known=mv_ach_known,
         )
 
     def forward_step(
@@ -1203,11 +1312,13 @@ class OnlineBeliefModuleM3(nn.Module):
         cv_value: Optional[torch.Tensor] = None,
         cv_band: Optional[torch.Tensor] = None,
         cv_sample_id: Optional[torch.Tensor] = None,
+        mv_ach_known: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, BeliefCacheM3]:
         return self._run_window(
             h_cv, h_mv, z_pair, cv_feat, mv_feat, cv_mask, mv_mask,
             state0=state0, mv_weight=mv_weight, freeze_belief=freeze_belief,
             cv_value=cv_value, cv_band=cv_band, cv_sample_id=cv_sample_id,
+            mv_ach_known=mv_ach_known,
         )
 
 
@@ -1734,6 +1845,7 @@ class AIOM3Net(nn.Module):
         cv_value: Optional[torch.Tensor] = None,
         cv_band: Optional[torch.Tensor] = None,
         cv_sample_id: Optional[torch.Tensor] = None,
+        mv_ach_known: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, list[torch.Tensor], torch.Tensor]:
         """Full parallel sequence forward -> `(mu, log_std, h_cv, h_mv, z_pair, mus_iter, dy_hat_0)`."""
         B, T, ncv, _ = cv_feat.shape
@@ -1855,10 +1967,17 @@ class AIOM3Net(nn.Module):
         x = self.final_norm(x) * on[..., None]
         if self.belief_mod is not None:
             mv_feat_al = self._align_mv_feat(mv_feat, mv_mask)
+            if mv_ach_known is not None:
+                ak_in = mv_ach_known.to(device=mv_mask.device, dtype=torch.float32)
+                if use_dual and int(ak_in.shape[-1]) == nmv_phys:
+                    ak_in = torch.cat((ak_in, ak_in), dim=-1) * mv_mask.float()
+            else:
+                ak_in = None
             h_cv_b, h_mv_b, z_pair, b_pred_dy, b_indep, _ = self.belief_mod.forward_seq(
                 x[:, :, :ncv], x[:, :, ncv:], z_pair, cv_feat, mv_feat_al, cv_mask, mv_mask,
                 state0=belief_state0, mv_weight=mv_weight, freeze_belief=freeze_belief,
                 cv_value=cv_value, cv_band=cv_band, cv_sample_id=cv_sample_id,
+                mv_ach_known=ak_in,
             )
             x = torch.cat((h_cv_b, h_mv_b), dim=2)
             self._last_belief_pred_dy = b_pred_dy if torch.is_grad_enabled() else b_pred_dy.detach()
@@ -1899,6 +2018,7 @@ class AIOM3Net(nn.Module):
         cv_value: Optional[torch.Tensor] = None,
         cv_band: Optional[torch.Tensor] = None,
         cv_sample_id: Optional[torch.Tensor] = None,
+        mv_ach_known: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, PolicyStateM3]:
         """Exact O(W) single-step forward -> `(mu, log_std, h_cv, h_mv, z_pair, new_state)`."""
         B, ncv, _ = cv_feat.shape
@@ -2023,12 +2143,21 @@ class AIOM3Net(nn.Module):
         x = self.final_norm(x) * on[..., None]
         if self.belief_mod is not None:
             mv_feat_al = self._align_mv_feat(mv_feat[:, None], mv_mask[:, None])
+            if mv_ach_known is not None:
+                ak_st = mv_ach_known.to(device=mv_mask.device, dtype=torch.float32)
+                if ak_st.ndim == 2:
+                    ak_st = ak_st[:, None]
+                if want_dual and int(ak_st.shape[-1]) == nmv_phys:
+                    ak_st = torch.cat((ak_st, ak_st), dim=-1) * mv_mask[:, None].float()
+            else:
+                ak_st = None
             h_cv_b, h_mv_b, z_pair, _, b_indep, belief_next = self.belief_mod.forward_step(
                 x[:, :, :ncv], x[:, :, ncv:], z_pair, cv_feat[:, None], mv_feat_al, cv_mask[:, None], mv_mask[:, None],
                 belief0, mv_weight=mw_step, freeze_belief=freeze_belief,
                 cv_value=(cv_value[:, None] if (cv_value is not None and cv_value.ndim == 2) else cv_value),
                 cv_band=(cv_band[:, None] if (cv_band is not None and cv_band.ndim == 2) else cv_band),
                 cv_sample_id=(cv_sample_id[:, None] if (cv_sample_id is not None and cv_sample_id.ndim == 2) else cv_sample_id),
+                mv_ach_known=ak_st,
             )
             x = torch.cat((h_cv_b, h_mv_b), dim=2)
             self._last_belief_indep_exc = b_indep[:, 0].detach()
@@ -2202,6 +2331,13 @@ class AIOM3Controller:
             if cv_sid_raw is not None
             else None
         )
+        mv_ak_raw = obs.get("mv_ach_known")
+        if mv_ak_raw is not None:
+            mv_ak_t = (torch.as_tensor(mv_ak_raw, device=self.device, dtype=torch.float32) > 0.5).to(torch.float32)
+        elif obs.get("mv_achieved") is not None:
+            mv_ak_t = torch.ones_like(mm, dtype=torch.float32)
+        else:
+            mv_ak_t = torch.zeros_like(mm, dtype=torch.float32)
         unbatched = cv_f.ndim == 2
         if unbatched:
             cv_f, mv_f, pair, cm, mm, s_sign, dual_mv = (
@@ -2211,6 +2347,9 @@ class AIOM3Controller:
             cv_band_t = cv_band_t[None]
             if cv_sid_t is not None:
                 cv_sid_t = cv_sid_t[None]
+            if mv_ak_t.ndim == 1:
+                mv_ak_t = mv_ak_t[None]
+        mv_ak_t = mv_ak_t.reshape_as(mm) * mm.float()
         B, ncv = int(cv_f.shape[0]), int(cv_f.shape[1])
         if self.max_batch is not None:
             eff_max_b = max(1, int(self.max_batch))
@@ -2227,6 +2366,7 @@ class AIOM3Controller:
                     canonical_sign=s_sign, force_dual=self.physical_slots,
                     freeze_belief=self._freeze_belief,
                     cv_value=cv_val_t, cv_band=cv_band_t, cv_sample_id=cv_sid_t,
+                    mv_ach_known=mv_ak_t,
                 )
             else:
                 n_chunks = (B + eff_max_b - 1) // eff_max_b
@@ -2243,6 +2383,7 @@ class AIOM3Controller:
                         freeze_belief=self._freeze_belief,
                         cv_value=cv_val_t[b0:b1], cv_band=cv_band_t[b0:b1],
                         cv_sample_id=(cv_sid_t[b0:b1] if cv_sid_t is not None else None),
+                        mv_ach_known=mv_ak_t[b0:b1],
                     )
                     self._states[ci] = st_c
                     mus.append(mu_c)
