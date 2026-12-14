@@ -506,3 +506,94 @@ except ValueError as exc:
     assert "2-D coupling matrix" in str(exc)
 """
     subprocess.run((sys.executable, "-I", "-c", script, str(out)), check=True, cwd=tmp_path)
+
+
+def test_272_disclosed_negative_edges_excluded_from_unpub_and_mirror_invariant() -> None:
+    """Issue #272: disclosed negative edges (`pair_pub == -1`) are disclosed, not unpublished.
+
+    Verifies:
+      1. Copy-hint head scores 0 / 1,040 (0.0%) on `unpub_sgn` in the exact #272 reproducer.
+      2. `w_sgn`, `w_k`, `w_coup`, `w_sp` are bit-identical to `abs(pair)` (0 changed entries,
+         max factor == 1.0), while signed `pair_pub` retains original {-1, 0, +1} signs.
+      3. Flipping the sign of disclosed edges (± mirror) leaves all 4 weights and unpub/blind
+         denominators bit-identical.
+      4. Legacy 0/1 pairing (`pair_sign_prob=0.0`) produces identical masks, weights, and stats.
+    """
+    from aio import m2_train as t
+
+    torch.manual_seed(77)
+    torch.set_num_threads(1)
+    cpu = torch.device("cpu")
+    q, = build_suite_batches("synth-12x5", n_units=4, n_windows=1, seed=507711, device="cpu")
+    ready = ReadyBatch(
+        batch=q, teacher=None, dims=(12, 5), is_mech=False, seed=507711,
+        stay_windows=1, unpaired=torch.zeros(4, dtype=torch.bool),
+    )
+    pol = AIOM3Net(d=48, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=2, window=64, lags=(1, 2, 4, 8, 12), max_lag=12)
+
+    ep = collect_base_and_tree_m2(
+        ready, pol, steps=64, device=cpu, amp=False, mode="prbs",
+        pair_drop_prob=0.0, pair_sign_prob=1.0, do_tree=False,
+        rng=torch.Generator().manual_seed(909), sim_device="cpu",
+    )
+    args = (ep, slice(None), 0, 64, cpu)
+    wt = t._world_masks_and_targets_m2(*args, plan_coef=0.0)
+    P = wt["pair_pub"]
+    assert bool((P < -0.5).any().item()) and bool((P > 0.5).any().item()), "Signed pair_pub must stay intact"
+    assert torch.equal(wt["disclosed"], wt["told"][:, None, None, None] & (P.abs() >= 0.5))
+    assert torch.equal(wt["is_unpub"], ~wt["disclosed"])
+
+    class CopyHintHead:
+        def __call__(self, *unused):
+            pred = torch.zeros(*P.shape, 9)
+            pred[..., 0] = P
+            return pred, torch.zeros(4, 64, 12, 11), torch.zeros(4, 64, 5, 6)
+
+    _, stats = t._compute_world_and_plan_loss_m2(CopyHintHead(), None, None, None, *args, plan_coef=0.0)
+    strong = (wt["keff"].abs() > 0.25) & (wt["pm_id"] > 0.5)
+    cnts = [int((strong & (P == v)).sum().item()) for v in (-1, 0, 1)]
+    assert cnts == [312, 1040, 364], f"Unexpected reproducer counts: {cnts}"
+    assert stats["_unpub_hit"] == 0.0
+    assert stats["_unpub_cnt"] == 1040.0
+    assert stats["unpub_sgn"] == 0.0
+
+    # Compare against abs(pair): zero changed entries across all 4 weights, exact sums, max factor == 1.0
+    wt_mag = t._world_masks_and_targets_m2(dict(ep, pair=ep["pair"].abs()), *args[1:], plan_coef=0.0)
+    expected_sums = {"w_sgn": 32165.41, "w_k": 5855.00, "w_coup": 12906.87, "w_sp": 10471.12}
+    for k, exp_sum in expected_sums.items():
+        a, b = wt[k], wt_mag[k]
+        assert int((a != b).sum().item()) == 0, f"{k} differed from abs(pair)"
+        assert float((a / b.clamp_min(1e-8)).max().item()) == pytest.approx(1.0, abs=1e-6)
+        assert round(float(a.sum().item()), 2) == pytest.approx(exp_sum, abs=0.02)
+
+    # ± mirror invariance on disclosed edges: negating MV columns in pair & keff preserves weights and denominators
+    ep_flip = dict(ep, pair=ep["pair"].clone(), keff=ep["keff"].clone())
+    ep_flip["pair"][..., [0, 2, 4]] = -ep_flip["pair"][..., [0, 2, 4]]
+    ep_flip["keff"][..., [0, 2, 4]] = -ep_flip["keff"][..., [0, 2, 4]]
+    wt_flip = t._world_masks_and_targets_m2(ep_flip, slice(None), 0, 64, cpu, plan_coef=0.0)
+    for k in ("disclosed", "is_unpub", "w_sgn", "w_k", "w_coup", "w_sp"):
+        assert torch.equal(wt[k], wt_flip[k]), f"Mirror invariance broken for {k}"
+
+    class CopyFlipHead:
+        def __call__(self, *unused):
+            pred = torch.zeros(*wt_flip["pair_pub"].shape, 9)
+            pred[..., 0] = wt_flip["pair_pub"]
+            return pred, torch.zeros(4, 64, 12, 11), torch.zeros(4, 64, 5, 6)
+
+    _, stats_flip = t._compute_world_and_plan_loss_m2(
+        CopyFlipHead(), None, None, None, ep_flip, slice(None), 0, 64, cpu, plan_coef=0.0
+    )
+    assert stats_flip["_unpub_cnt"] == stats["_unpub_cnt"] == 1040.0
+    assert stats_flip["_blind_cnt"] == stats["_blind_cnt"] == 0.0
+    assert stats_flip["_unpub_hit"] == 0.0
+
+    # Legacy 0/1 pairing path (`pair_sign_prob=0.0`) remains bit-identical to abs(pair)
+    ep_bin = collect_base_and_tree_m2(
+        ready, pol, steps=64, device=cpu, amp=False, mode="prbs",
+        pair_drop_prob=0.0, pair_sign_prob=0.0, do_tree=False,
+        rng=torch.Generator().manual_seed(909), sim_device="cpu",
+    )
+    assert float(ep_bin["pair"].min().item()) >= 0.0
+    wt_bin = t._world_masks_and_targets_m2(ep_bin, slice(None), 0, 64, cpu, plan_coef=0.0)
+    old_is_unpub = (wt_bin["pair_pub"] < 0.5) | (~wt_bin["told"][:, None, None, None])
+    assert torch.equal(wt_bin["is_unpub"], old_is_unpub)

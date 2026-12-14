@@ -545,7 +545,9 @@ def _compute_sysid_loss(
     ).sum() / lin_cv.sum().clamp_min(1.0)
 
     pm = cm[:, :, :, None] * mm[:, :, None, :] * has_lin
-    unpub_w = torch.where((pair_pub < 0.5) | (~told[:, None, None, None]), torch.full_like(pm, 3.0), torch.ones_like(pm))
+    disclosed = told[:, None, None, None] & (pair_pub.abs() >= 0.5)
+    is_unpub = ~disclosed
+    unpub_w = torch.where(is_unpub, torch.full_like(pm, 3.0), torch.ones_like(pm))
     time_w = (t_idx >= 12).float()[None, :, None, None]
     pm_id = pm * time_w
 
@@ -565,7 +567,7 @@ def _compute_sysid_loss(
 
     with torch.no_grad():
         strong = (keff.abs() > 0.25) & (pm_id > 0.5)
-        unpub_m = strong & ((pair_pub < 0.5) | (~told[:, None, None, None]))
+        unpub_m = strong & is_unpub
         blind_m = strong & (~told[:, None, None, None])
         hit = (sgn_pred * sgn_tgt) > 0
         unpub_acc = float(hit[unpub_m].float().mean().item()) if bool(unpub_m.any()) else float("nan")
