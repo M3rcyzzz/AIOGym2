@@ -1417,6 +1417,7 @@ def save_aio_m3_ckpt(
     policy_ema: Optional[AIOM3Net] = None,
     opt: Optional[torch.optim.Optimizer] = None,
     meta: Optional[dict[str, Any]] = None,
+    resume_state: Optional[dict[str, Any]] = None,
 ) -> None:
     pol_units = validate_aio_m3_world_pred_units(policy, label="save_aio_m3_ckpt(policy)")
     if policy_ema is not None:
@@ -1438,6 +1439,8 @@ def save_aio_m3_ckpt(
         payload["aux"] = _clean_state_dict_m2(aux.state_dict())
     if opt is not None:
         payload["opt"] = opt.state_dict()
+    if resume_state is not None:
+        payload["resume_state"] = resume_state
     tmp = f"{path}.tmp"
     torch.save(payload, tmp)
     os.replace(tmp, path)

@@ -29,6 +29,9 @@ import dataclasses
 import hashlib
 import json
 import math
+import os
+import random
+import shutil
 import time
 from collections import deque
 from pathlib import Path
@@ -124,7 +127,214 @@ from aio.frozen_eval import (
 )
 from hflash.bench.runner import PublicRunner
 from hflash.bench.scale import per_unit_recovery
+from hflash.control.oracle import compute_batch_sha256
 from hflash.core.types import L_FAIL, ProcessBatch, SimState
+
+
+RESUME_STATE_SCHEMA: str = "aio_resume_v1"
+REPLAY_STATE_SCHEMA: str = "aio_replay_v1"
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _capture_rng_states(rng: torch.Generator, device: torch.device) -> dict[str, Any]:
+    np_st = np.random.get_state()
+    state: dict[str, Any] = {
+        "torch_cpu": torch.get_rng_state().clone(),
+        "local_rng": rng.get_state().clone(),
+        "py_random": random.getstate(),
+        "np_random": (np_st[0], np_st[1].copy(), int(np_st[2]), int(np_st[3]), float(np_st[4])),
+        "device_type": device.type,
+    }
+    if device.type == "cuda" and torch.cuda.is_available():
+        state["torch_cuda"] = torch.cuda.get_rng_state(device).clone()
+    return state
+
+
+def _restore_rng_states(states: Mapping[str, Any], rng: torch.Generator, device: torch.device) -> None:
+    if "torch_cpu" in states and isinstance(states["torch_cpu"], torch.Tensor):
+        torch.set_rng_state(states["torch_cpu"].detach().to(device="cpu", dtype=torch.uint8).clone())
+    if "local_rng" in states and isinstance(states["local_rng"], torch.Tensor):
+        rng.set_state(states["local_rng"].detach().to(device="cpu", dtype=torch.uint8).clone())
+    if "py_random" in states:
+        random.setstate(states["py_random"])
+    if "np_random" in states:
+        np.random.set_state(states["np_random"])
+    if device.type == "cuda" and torch.cuda.is_available() and isinstance(states.get("torch_cuda"), torch.Tensor):
+        torch.cuda.set_rng_state(states["torch_cuda"].detach().to(device="cpu", dtype=torch.uint8).clone(), device=device)
+
+
+def _reconcile_jsonl_high_water(path: Path, *, max_iter: int) -> int:
+    """Trim any trailing JSONL rows whose `iter` exceeds the committed checkpoint high-water mark (#280)."""
+    if not path.exists():
+        return 0
+    lines = path.read_text(encoding="utf-8").splitlines()
+    kept: list[str] = []
+    trimmed = 0
+    for ln in lines:
+        s = ln.strip()
+        if not s:
+            continue
+        try:
+            rec = json.loads(s)
+        except Exception:
+            trimmed += 1
+            continue
+        rec_it = rec.get("iter")
+        if isinstance(rec_it, (int, float)) and int(rec_it) > int(max_iter):
+            trimmed += 1
+            continue
+        kept.append(s)
+    if trimmed > 0:
+        bak = path.with_suffix(path.suffix + ".pre_resume.bak")
+        shutil.copy2(path, bak)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(("\n".join(kept) + ("\n" if kept else "")), encoding="utf-8")
+        os.replace(tmp, path)
+    return trimmed
+
+
+def _append_replay_dedup(replay: deque[dict[str, Any]], ep: dict[str, Any]) -> bool:
+    """Append episode to replay idempotently: skip duplicate `(ticket, batch_sha256)` deliveries (#280)."""
+    tk = ep.get("ticket")
+    sha = ep.get("batch_sha256")
+    if tk is not None and sha is not None:
+        key = (int(tk), str(sha))
+        for prev in replay:
+            if prev.get("ticket") is not None and prev.get("batch_sha256") is not None:
+                if (int(prev["ticket"]), str(prev["batch_sha256"])) == key:
+                    return False
+    replay.append(ep)
+    return True
+
+
+def _backup_then_replace(src_tmp: Path, dst: Path, prev_backup: Path) -> None:
+    if dst.exists():
+        bak_tmp = prev_backup.with_suffix(prev_backup.suffix + ".tmp")
+        shutil.copy2(dst, bak_tmp)
+        os.replace(bak_tmp, prev_backup)
+    os.replace(src_tmp, dst)
+
+
+def _save_atomic_last_checkpoint(
+    save_fn: Any,
+    out_dir: Path,
+    policy: nn.Module,
+    aux: Optional[AuxWorldHeadsM2],
+    *,
+    policy_ema: Optional[nn.Module],
+    opt: Optional[torch.optim.Optimizer],
+    meta: dict[str, Any],
+    resume_state: dict[str, Any],
+    replay: Sequence[dict[str, Any]],
+    save_replay: bool = True,
+) -> dict[str, Any]:
+    """Atomically commit replay sidecar + `last.pt` with `.prev.pt` crash-recovery backups (#280)."""
+    rs = copy.deepcopy(resume_state)
+    replay_path = out_dir / "replay_state.pt"
+    replay_prev = out_dir / "replay_state.prev.pt"
+    if save_replay:
+        rep_payload = {
+            "schema": REPLAY_STATE_SCHEMA,
+            "iter": int(rs["iter"]),
+            "consumed_ticket": int(rs["consumed_ticket"]),
+            "episodes": list(replay),
+        }
+        rep_tmp = out_dir / "replay_state.pt.tmp"
+        torch.save(rep_payload, str(rep_tmp))
+        rep_sha = _file_sha256(rep_tmp)
+        _backup_then_replace(rep_tmp, replay_path, replay_prev)
+        rs["replay_file"] = replay_path.name
+        rs["replay_sha256"] = rep_sha
+        rs["replay_len"] = len(replay)
+    else:
+        rs["replay_file"] = None
+        rs["replay_sha256"] = None
+        rs["replay_len"] = 0
+
+    last_path = out_dir / "last.pt"
+    last_prev = out_dir / "last.prev.pt"
+    last_stage = out_dir / "last.stage.pt"
+    save_fn(
+        str(last_stage),
+        policy,
+        aux,
+        policy_ema=policy_ema,
+        opt=opt,
+        meta=meta,
+        resume_state=rs,
+    )
+    _backup_then_replace(last_stage, last_path, last_prev)
+    return rs
+
+
+def _load_checkpoint_with_fallback(
+    path: Path | str,
+    device: torch.device,
+) -> tuple[dict[str, Any], Path, bool]:
+    """Load checkpoint; if primary was truncated/corrupted mid-save, fall back to `.prev.pt` (#280)."""
+    p = Path(path)
+    prev = p.with_name(f"{p.stem}.prev{p.suffix}")
+    try:
+        ck = torch.load(str(p), map_location=device, weights_only=False)
+        if not isinstance(ck, Mapping) or "policy" not in ck:
+            raise RuntimeError("incomplete checkpoint payload")
+        return dict(ck), p, False
+    except Exception as primary_exc:
+        if prev.exists():
+            ck_prev = torch.load(str(prev), map_location=device, weights_only=False)
+            if isinstance(ck_prev, Mapping) and "policy" in ck_prev:
+                print(
+                    f"[resume] Primary checkpoint {p} unreadable ({primary_exc}); "
+                    f"falling back to intact previous commit {prev}.",
+                    flush=True,
+                )
+                return dict(ck_prev), prev, True
+        raise
+
+
+def _load_verified_replay_sidecar(
+    ckpt_loaded_path: Path,
+    resume_state: Mapping[str, Any],
+    *,
+    used_prev_ckpt: bool,
+) -> list[dict[str, Any]]:
+    """Load and SHA-256-verify the exact replay sidecar paired with a committed checkpoint (#280)."""
+    rep_name = resume_state.get("replay_file")
+    exp_sha = resume_state.get("replay_sha256")
+    if not rep_name or not exp_sha:
+        raise ValueError("exact resume requires a verified replay_state sidecar (missing replay_file/replay_sha256)")
+    base_dir = ckpt_loaded_path.parent
+    candidates = [base_dir / str(rep_name)]
+    prev_cand = base_dir / (Path(str(rep_name)).stem + ".prev" + Path(str(rep_name)).suffix)
+    if used_prev_ckpt:
+        candidates = [prev_cand, base_dir / str(rep_name)]
+    else:
+        candidates.append(prev_cand)
+    last_err = "sidecar not found"
+    for cand in candidates:
+        if not cand.exists():
+            continue
+        got_sha = _file_sha256(cand)
+        if got_sha != str(exp_sha):
+            last_err = f"{cand.name} sha256 {got_sha[:12]} != expected {str(exp_sha)[:12]}"
+            continue
+        payload = torch.load(str(cand), map_location="cpu", weights_only=False)
+        if not isinstance(payload, Mapping) or payload.get("schema") != REPLAY_STATE_SCHEMA:
+            last_err = f"{cand.name} invalid schema"
+            continue
+        eps = payload.get("episodes")
+        if not isinstance(eps, list):
+            last_err = f"{cand.name} missing episodes list"
+            continue
+        return eps
+    raise ValueError(f"exact resume replay sidecar verification failed: {last_err}")
 
 
 def build_muon_adamw_m2(
@@ -3378,6 +3588,25 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--eval-ema", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--quiet-hours", type=str, default="")
     ap.add_argument("--quiet-eval-margin-min", type=float, default=20.0)
+    ap.add_argument(
+        "--resume-mode",
+        type=str,
+        default="auto",
+        choices=["auto", "exact", "fork"],
+        help="Resume contract (#280): 'exact' requires intact resume_state + replay + matching factory config (never silently forks); 'fork' starts a new lineage branch; 'auto' picks exact if compatible else fork.",
+    )
+    ap.add_argument(
+        "--fork-reset-opt",
+        action="store_true",
+        default=False,
+        help="Reset optimizer moment state when forking (always forced true when --resume-from-ema is set).",
+    )
+    ap.add_argument(
+        "--save-replay",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Persist atomic replay_state.pt sidecar alongside last.pt for bit-exact resume (#280).",
+    )
     ap.add_argument("--resume-from-ema", action="store_true", default=False)
     ap.add_argument(
         "--migrate-world-pred-to-band",
@@ -3388,6 +3617,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--reset-iter", action="store_true", default=False)
     ap.add_argument("--reset-best", action="store_true", default=False)
     ap.add_argument("--seed", type=int, default=20261301)
+    ap.add_argument("--cpu-threads", type=int, default=4)
     ap.add_argument("--amp", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--prefetch-workers", type=int, default=3)
     # Two-Phase Turbo Engine (100x effective efficiency: fast high-UTD P1 foundation -> surgical P2 Tree-RL!)
@@ -3418,26 +3648,53 @@ def main(argv: Optional[list[str]] = None) -> int:
         ap.error("--eval-every must be non-negative")
     if args.select_by == "dev" and (args.dev_val_every <= 0 or args.dev_val_steps <= 0):
         ap.error("--select-by dev requires positive --dev-val-every and --dev-val-steps")
+    if args.resume_mode == "exact" and not args.resume:
+        ap.error("--resume-mode exact requires --resume <checkpoint_path>")
 
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
-    torch.set_num_threads(4)
+    torch.set_num_threads(max(1, int(args.cpu_threads)))
     if torch.cuda.is_available():
         torch.set_float32_matmul_precision("high")
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    random.seed(args.seed)
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
     rng = torch.Generator().manual_seed(args.seed + 19)
     assert_zero_leakage(seed=None)
 
+    size_weights = parse_size_weights_m2(args.sizes)
+    mech_size_weights = parse_size_weights_m2(args.mech_sizes)
+    batch_by_size = {(4, 2): args.batch_4, (12, 5): args.batch_12, (24, 10): args.batch_24, (48, 20): args.batch_48}
+    mb_by_ncv = {4: args.mb_4, 12: args.mb_12, 24: args.mb_24, 48: args.mb_48}
+    tb_by_ncv = {4: args.tb_4, 12: args.tb_12, 24: args.tb_24, 48: args.tb_48}
+    fb_by_ncv = {4: args.fork_batch_4, 12: args.fork_batch_12, 24: args.fork_batch_24, 48: args.fork_batch_48}
+    _probe_factory = OmniPathologyEnvFactory(
+        size_weights=size_weights,
+        batch_by_size=batch_by_size,
+        mech_prob=args.mech_prob,
+        mech_batch=args.mech_batch,
+        mech_size_weights=mech_size_weights,
+        mech_fams_per_batch=3,
+        mech_drift_prob=args.mech_drift_prob,
+        unpaired_prob=args.unpaired,
+        faults_prob=args.faults,
+        stock_p=args.stock_p,
+        iz_p=args.iz_p,
+        base_seed=args.seed,
+    )
+    expected_factory_sha = _probe_factory.cfg_sha256()
+
     is_m3_cli = str(args.arch).lower() == "m3"
     net_cls = AIOM3Net if is_m3_cli else AIOM2Net
     save_fn = save_aio_m3_ckpt if is_m3_cli else save_aio_m2_ckpt
     resumed_ck: Optional[dict[str, Any]] = None
+    resumed_loaded_path: Optional[Path] = None
+    resumed_used_prev = False
     if args.resume:
-        resumed_ck = torch.load(args.resume, map_location=device, weights_only=False)
+        resumed_ck, resumed_loaded_path, resumed_used_prev = _load_checkpoint_with_fallback(args.resume, device)
         ck_arch = str(resumed_ck.get("arch", "")).strip()
         if ck_arch and (("m3" in ck_arch.lower()) != is_m3_cli):
             raise ValueError(
@@ -3454,6 +3711,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                 else canonicalize_policy_cfg(resumed_ck["policy_cfg"], is_m3=False)
             )
         else:
+            if args.resume_mode == "exact":
+                raise ValueError("--resume-mode exact requires policy_cfg in checkpoint")
             pol_cfg = {
                 "d": args.d,
                 "n_layers": args.layers,
@@ -3507,29 +3766,175 @@ def main(argv: Optional[list[str]] = None) -> int:
     best_main = -1e9
     best_dev = -1e9
     total_env_steps = 0
+    total_grad_steps = 0
+    inherited_env_steps = 0
+    inherited_grad_steps = 0
+    session_env_steps = 0
+    session_grad_steps = 0
     meta_r: dict[str, Any] = {}
     legacy_best_dev_history: list[dict[str, Any]] = []
     world_pred_migration: Optional[dict[str, Any]] = None
     dev_val_cache = DevValCache(steps=int(args.dev_val_steps))
     rescore_rows: list[dict[str, Any]] = []
+
+    active_resume_mode = "fresh"
+    branch_id = f"root-{args.seed}"
+    lineage: dict[str, Any] = {"mode": "fresh", "branch_id": branch_id, "parent_ckpt_sha256": None}
+    factory_base_seed = int(args.seed)
+    factory_start_ticket: Optional[int] = None
+    consumed_ticket = int(args.seed)
+    restored_replay_eps: Optional[list[dict[str, Any]]] = None
+    restored_rng_states: Optional[dict[str, Any]] = None
+    restored_bucket_ema: dict[str, float] = {}
+    restored_prev_ncv: Optional[int] = None
+    restored_phase2: Optional[bool] = None
+    restored_pol_score_ema: Optional[float] = None
+    phase2_enter_iter: Optional[int] = None
+
     if resumed_ck is not None:
+        assert resumed_loaded_path is not None
         ck = resumed_ck
-        pol_src = _clean_state_dict_m2(ck.get("policy_ema", ck["policy"]) if args.resume_from_ema else ck["policy"])
-        ema_src = _clean_state_dict_m2(ck.get("policy_ema", ck["policy"]))
-        policy.load_state_dict(pol_src, strict=True)
-        policy_ema.load_state_dict(ema_src, strict=True)
-        if "aux" in ck:
-            aux.load_state_dict(_clean_state_dict_m2(ck["aux"]))
-        if "opt" in ck and not args.resume_from_ema:
-            saved_mults = [pg.get("lr_mult", 1.0) for pg in opt.param_groups]
-            try:
-                opt.load_state_dict(ck["opt"])
-                for pg, mult in zip(opt.param_groups, saved_mults):
-                    pg["lr_mult"] = mult
-            except ValueError as exc:
-                print(f"[{args.name}] Optimizer group layout changed ({exc}); starting fresh opt state.", flush=True)
         meta_r = dict(ck.get("meta") or {})
-        start_iter = 0 if args.reset_iter else int(meta_r.get("iter", 0))
+        rs_raw = ck.get("resume_state") if isinstance(ck.get("resume_state"), Mapping) else None
+        parent_sha = _file_sha256(resumed_loaded_path)
+
+        exact_blockers: list[str] = []
+        if args.resume_from_ema:
+            exact_blockers.append("--resume-from-ema")
+        if args.fork_reset_opt:
+            exact_blockers.append("--fork-reset-opt")
+        if args.reset_iter:
+            exact_blockers.append("--reset-iter")
+        if args.reset_best:
+            exact_blockers.append("--reset-best")
+        if args.migrate_world_pred_to_band:
+            exact_blockers.append("--migrate-world-pred-to-band")
+        if rs_raw is None or rs_raw.get("schema") != RESUME_STATE_SCHEMA:
+            exact_blockers.append("missing_or_legacy_resume_state")
+        else:
+            if rs_raw.get("consumed_ticket") is None:
+                exact_blockers.append("missing_consumed_ticket")
+            if rs_raw.get("factory_cfg_sha256") != expected_factory_sha:
+                exact_blockers.append(
+                    f"factory_cfg_sha256_mismatch({str(rs_raw.get('factory_cfg_sha256'))[:10]}!={expected_factory_sha[:10]})"
+                )
+            if "opt" not in ck:
+                exact_blockers.append("missing_optimizer_state")
+            if "rng_states" not in rs_raw:
+                exact_blockers.append("missing_rng_states")
+
+        cand_replay_eps: Optional[list[dict[str, Any]]] = None
+        if not exact_blockers and rs_raw is not None:
+            try:
+                cand_replay_eps = _load_verified_replay_sidecar(
+                    resumed_loaded_path, rs_raw, used_prev_ckpt=resumed_used_prev
+                )
+            except Exception as exc:
+                exact_blockers.append(str(exc))
+
+        if args.resume_mode == "exact":
+            if exact_blockers:
+                raise ValueError(
+                    f"--resume-mode exact refused to silently fork from {resumed_loaded_path}: "
+                    + "; ".join(exact_blockers)
+                )
+            active_resume_mode = "exact"
+        elif args.resume_mode == "fork":
+            active_resume_mode = "fork"
+        else:
+            active_resume_mode = "exact" if not exact_blockers else "fork"
+            if exact_blockers:
+                print(
+                    f"[{args.name}] --resume-mode auto -> FORK ({'; '.join(exact_blockers)})",
+                    flush=True,
+                )
+
+        if active_resume_mode == "exact":
+            assert rs_raw is not None and cand_replay_eps is not None
+            policy.load_state_dict(_clean_state_dict_m2(ck["policy"]), strict=True)
+            policy_ema.load_state_dict(_clean_state_dict_m2(ck.get("policy_ema", ck["policy"])), strict=True)
+            if "aux" in ck:
+                aux.load_state_dict(_clean_state_dict_m2(ck["aux"]))
+            saved_mults = [pg.get("lr_mult", 1.0) for pg in opt.param_groups]
+            opt.load_state_dict(ck["opt"])
+            for pg, mult in zip(opt.param_groups, saved_mults):
+                pg["lr_mult"] = mult
+            start_iter = int(rs_raw["iter"])
+            consumed_ticket = int(rs_raw["consumed_ticket"])
+            factory_base_seed = int(rs_raw.get("factory_base_seed", args.seed))
+            factory_start_ticket = consumed_ticket
+            total_env_steps = int(rs_raw.get("total_env_steps", meta_r.get("env_steps", 0)))
+            total_grad_steps = int(rs_raw.get("total_grad_steps", meta_r.get("grad_steps", 0)))
+            inherited_env_steps = int(rs_raw.get("inherited_env_steps", 0))
+            inherited_grad_steps = int(rs_raw.get("inherited_grad_steps", 0))
+            session_env_steps = total_env_steps - inherited_env_steps
+            session_grad_steps = total_grad_steps - inherited_grad_steps
+            restored_bucket_ema = {str(k): float(v) for k, v in (rs_raw.get("bucket_ema") or {}).items()}
+            restored_prev_ncv = rs_raw.get("prev_ncv")
+            restored_phase2 = bool(rs_raw.get("in_phase2", False))
+            restored_pol_score_ema = (
+                float(rs_raw["pol_score_ema"]) if rs_raw.get("pol_score_ema") is not None else None
+            )
+            phase2_enter_iter = (
+                int(rs_raw["phase2_enter_iter"]) if rs_raw.get("phase2_enter_iter") is not None else None
+            )
+            restored_replay_eps = cand_replay_eps
+            restored_rng_states = dict(rs_raw["rng_states"])
+            branch_id = str(rs_raw.get("branch_id") or meta_r.get("branch_id") or f"root-{factory_base_seed}")
+            lineage = dict(meta_r.get("lineage") or {"mode": "exact", "branch_id": branch_id})
+            lineage["last_exact_resume_from"] = str(resumed_loaded_path)
+            lineage["last_exact_resume_sha256"] = parent_sha
+            lineage["used_prev_fallback"] = bool(resumed_used_prev)
+        else:
+            pol_src = _clean_state_dict_m2(ck.get("policy_ema", ck["policy"]) if args.resume_from_ema else ck["policy"])
+            ema_src = _clean_state_dict_m2(ck.get("policy_ema", ck["policy"]))
+            policy.load_state_dict(pol_src, strict=True)
+            policy_ema.load_state_dict(ema_src, strict=True)
+            if "aux" in ck:
+                aux.load_state_dict(_clean_state_dict_m2(ck["aux"]))
+            load_opt_on_fork = ("opt" in ck) and (not args.resume_from_ema) and (not args.fork_reset_opt)
+            if load_opt_on_fork:
+                saved_mults = [pg.get("lr_mult", 1.0) for pg in opt.param_groups]
+                try:
+                    opt.load_state_dict(ck["opt"])
+                    for pg, mult in zip(opt.param_groups, saved_mults):
+                        pg["lr_mult"] = mult
+                except ValueError as exc:
+                    print(f"[{args.name}] Fork optimizer group layout changed ({exc}); starting fresh opt state.", flush=True)
+                    load_opt_on_fork = False
+            start_iter = 0 if args.reset_iter else int(meta_r.get("iter", 0))
+            inherited_env_steps = 0 if args.reset_iter else int(meta_r.get("env_steps", 0))
+            inherited_grad_steps = 0 if args.reset_iter else int(meta_r.get("grad_steps", 0))
+            total_env_steps = inherited_env_steps
+            total_grad_steps = inherited_grad_steps
+            session_env_steps = 0
+            session_grad_steps = 0
+            parent_consumed = (
+                int(rs_raw["consumed_ticket"])
+                if (rs_raw is not None and rs_raw.get("consumed_ticket") is not None)
+                else int(args.seed + start_iter * 23)
+            )
+            fork_salt = int(hashlib.sha256(f"{parent_sha}:{start_iter}:{args.seed}".encode()).hexdigest()[:6], 16)
+            factory_base_seed = max(int(args.seed), parent_consumed) + 100_000 + (fork_salt % 900_000)
+            consumed_ticket = factory_base_seed
+            branch_id = f"fork-{parent_sha[:8]}-it{start_iter}-{fork_salt % 10000:04d}"
+            lineage = {
+                "mode": "fork",
+                "branch_id": branch_id,
+                "parent_ckpt_path": str(resumed_loaded_path),
+                "parent_ckpt_sha256": parent_sha,
+                "parent_branch_id": (
+                    (rs_raw or {}).get("branch_id") or meta_r.get("branch_id") or "unknown"
+                ),
+                "parent_iter": int(meta_r.get("iter", 0)),
+                "parent_weight_source": ("policy_ema" if args.resume_from_ema else "policy"),
+                "opt_restored": bool(load_opt_on_fork),
+                "inherited_env_steps": int(inherited_env_steps),
+                "inherited_grad_steps": int(inherited_grad_steps),
+                "fork_factory_base_seed": int(factory_base_seed),
+                "fork_reasons": exact_blockers if exact_blockers else ["explicit_fork"],
+            }
+
         if isinstance(meta_r.get("world_pred_migration"), Mapping):
             world_pred_migration = dict(meta_r["world_pred_migration"])
         if is_m3_cli:
@@ -3568,10 +3973,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             rescore_legacy_candidates=bool(args.rescore_legacy_dev),
             verbose=True,
         )
-        total_env_steps = 0 if args.reset_iter else int(meta_r.get("env_steps", 0))
         wp_tag = f" world_pred_units={policy.world_pred_units}" if is_m3_cli else ""
         print(
-            f"[{args.name}] Resumed {args.resume} iter={start_iter}{wp_tag} best_main={best_main:+.2f} "
+            f"[{args.name}] Resumed ({active_resume_mode}, branch={branch_id}) {resumed_loaded_path} "
+            f"iter={start_iter} ticket={consumed_ticket}{wp_tag} best_main={best_main:+.2f} "
             f"best_dev={best_dev:+.2f} ({DEV_VAL_PROTOCOL}) select_by={args.select_by}",
             flush=True,
         )
@@ -3582,16 +3987,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         f"[{args.name}] device={device} | policy={n_pol/1e6:.2f}M (pure neural, 0 formulas, R={args.plan_iters}) | "
         f"aux={n_aux/1e6:.2f}M | B={args.batch_4}/{args.batch_12}/{args.batch_24}/{args.batch_48} mech={args.mech_batch}({'CPU' if args.sim_device == 'cpu' else str(device).upper()}) | "
         f"tree K={args.fork_k} H={args.fork_horizon}/{args.fork_horizon_48} tail_mask={args.tail_mask_steps} | "
-        f"{args.opt} lr={args.lr} | quiet='{args.quiet_hours}' | out={out_dir}",
+        f"{args.opt} lr={args.lr} | mode={active_resume_mode} branch={branch_id} | quiet='{args.quiet_hours}' | out={out_dir}",
         flush=True,
     )
-
-    size_weights = parse_size_weights_m2(args.sizes)
-    mech_size_weights = parse_size_weights_m2(args.mech_sizes)
-    batch_by_size = {(4, 2): args.batch_4, (12, 5): args.batch_12, (24, 10): args.batch_24, (48, 20): args.batch_48}
-    mb_by_ncv = {4: args.mb_4, 12: args.mb_12, 24: args.mb_24, 48: args.mb_48}
-    tb_by_ncv = {4: args.tb_4, 12: args.tb_12, 24: args.tb_24, 48: args.tb_48}
-    fb_by_ncv = {4: args.fork_batch_4, 12: args.fork_batch_12, 24: args.fork_batch_24, 48: args.fork_batch_48}
 
     factory = OmniPathologyEnvFactory(
         size_weights=size_weights,
@@ -3605,10 +4003,28 @@ def main(argv: Optional[list[str]] = None) -> int:
         faults_prob=args.faults,
         stock_p=args.stock_p,
         iz_p=args.iz_p,
-        base_seed=args.seed + start_iter * 23,
+        base_seed=factory_base_seed,
+        start_ticket=factory_start_ticket,
     )
-    prefetch = AsyncPathologyPrefetcher(factory, workers=args.prefetch_workers, maxsize=6).start()
+    prefetch = AsyncPathologyPrefetcher(factory, workers=max(1, args.prefetch_workers), maxsize=6)
+    if args.prefetch_workers > 0:
+        prefetch.start()
+
     replay: deque[dict[str, Any]] = deque(maxlen=args.replay_cap)
+    if restored_replay_eps is not None:
+        for ep_old in restored_replay_eps:
+            _append_replay_dedup(replay, ep_old)
+
+    if active_resume_mode == "exact":
+        trimmed_m = _reconcile_jsonl_high_water(out_dir / "metrics.jsonl", max_iter=start_iter)
+        trimmed_e = _reconcile_jsonl_high_water(out_dir / "eval_history.jsonl", max_iter=start_iter)
+        if trimmed_m or trimmed_e:
+            print(
+                f"[{args.name}] Reconciled log high-water to iter={start_iter} "
+                f"(trimmed metrics={trimmed_m}, eval={trimmed_e}).",
+                flush=True,
+            )
+
     metrics_f = (out_dir / "metrics.jsonl").open("a", encoding="utf-8")
     eval_f = (out_dir / "eval_history.jsonl").open("a", encoding="utf-8")
     for rs_row in rescore_rows:
@@ -3617,22 +4033,28 @@ def main(argv: Optional[list[str]] = None) -> int:
         eval_f.flush()
     t_start = time.time()
     best_anchor = best_dev if args.select_by == "dev" else best_main
-    metrics_last_phase = None if args.reset_iter else _read_last_metrics_phase(out_dir, expected_iter=start_iter)
-    in_phase2, pol_score_ema = _resolve_initial_phase2(
-        start_iter=start_iter,
-        reset_iter=bool(args.reset_iter),
-        meta=meta_r,
-        best_anchor=best_anchor,
-        phase2_min_iter=int(args.phase2_min_iter),
-        phase2_max_iter=int(args.phase2_max_iter),
-        tree_start_iter=int(args.tree_start_iter),
-        phase2_score_thresh=float(args.phase2_score_thresh),
-        metrics_last_phase=metrics_last_phase,
-    )
-    bucket_ema: dict[str, float] = {}
-    total_grad_steps = 0
-    prev_ncv: Optional[int] = None
+    if restored_phase2 is not None:
+        in_phase2 = bool(restored_phase2)
+        pol_score_ema = restored_pol_score_ema
+    else:
+        metrics_last_phase = None if args.reset_iter else _read_last_metrics_phase(out_dir, expected_iter=start_iter)
+        in_phase2, pol_score_ema = _resolve_initial_phase2(
+            start_iter=start_iter,
+            reset_iter=bool(args.reset_iter),
+            meta=meta_r,
+            best_anchor=best_anchor,
+            phase2_min_iter=int(args.phase2_min_iter),
+            phase2_max_iter=int(args.phase2_max_iter),
+            tree_start_iter=int(args.tree_start_iter),
+            phase2_score_thresh=float(args.phase2_score_thresh),
+            metrics_last_phase=metrics_last_phase,
+        )
+    bucket_ema: dict[str, float] = dict(restored_bucket_ema)
+    prev_ncv: Optional[int] = restored_prev_ncv
     trim_frac = 0.58 if args.wddm_yield_ms > 0.0 else 0.75
+
+    if restored_rng_states is not None:
+        _restore_rng_states(restored_rng_states, rng, device)
 
     try:
         for it in range(start_iter + 1, start_iter + args.max_iters + 1):
@@ -3653,6 +4075,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 score_ready = (pol_score_ema is not None) and (pol_score_ema >= float(args.phase2_score_thresh))
                 if (it >= eff_p2_min and score_ready) or (it >= max(eff_p2_min, int(args.phase2_max_iter))):
                     in_phase2 = True
+                    phase2_enter_iter = int(it)
                     policy_ema.load_state_dict(policy.state_dict())
                     print(
                         f"*** [{args.name} it={it}] AUTO-HANDOFF Phase 1 -> Phase 2 (Surgical Tree-RL) "
@@ -3661,6 +4084,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                     )
 
             ready = prefetch.get()
+            consumed_ticket = int(ready.ticket)
+            batch_sha = compute_batch_sha256([ready.batch])
             in_warmup = it <= args.warmup_iters
             u = float(torch.rand(1, generator=rng).item())
             if not in_phase2:
@@ -3735,7 +4160,11 @@ def main(argv: Optional[list[str]] = None) -> int:
                 bucket_ema[bname] = sc_now if bname not in bucket_ema else (0.75 * bucket_ema[bname] + 0.25 * sc_now)
             iter_steps = ep["B"] * ep["T"] + int(ep["tree_env_steps"])
             total_env_steps += iter_steps
-            replay.append(ep)
+            session_env_steps += iter_steps
+            ep["ticket"] = consumed_ticket
+            ep["iter"] = int(it)
+            ep["batch_sha256"] = batch_sha
+            _append_replay_dedup(replay, ep)
             if device.type == "cuda" and ep["ncv"] >= 24:
                 _maybe_trim_cuda_cache(device, frac=trim_frac)
 
@@ -3767,6 +4196,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     )
                     rl_stats.append(st_r)
                     total_grad_steps += 1
+                    session_grad_steps += 1
                     if ep_idx > 0 and st_r.get("approx_kl", 0.0) > float(args.kl_stop):
                         break
                 for rec_r in ep["tree_records"]:
@@ -3804,6 +4234,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 )
                 base_stats.append(st_b)
                 total_grad_steps += 1
+                session_grad_steps += 1
                 if args.wddm_yield_ms > 0.0:
                     _maybe_trim_cuda_cache(device, frac=0.62)
 
@@ -3829,9 +4260,17 @@ def main(argv: Optional[list[str]] = None) -> int:
                 "model": args.name,
                 "phase": "P2" if in_phase2 else "P1",
                 "iter": it,
+                "ticket": consumed_ticket,
+                "batch_sha256": batch_sha,
+                "branch_id": branch_id,
+                "resume_mode": active_resume_mode,
                 "elapsed_min": round((time.time() - t_start) / 60.0, 2),
                 "env_steps": total_env_steps,
                 "grad_steps": total_grad_steps,
+                "session_env_steps": session_env_steps,
+                "session_grad_steps": session_grad_steps,
+                "inherited_env_steps": inherited_env_steps,
+                "inherited_grad_steps": inherited_grad_steps,
                 "gs_per_min": round(gs_per_min, 1),
                 "steps_per_s": round(iter_steps / dt_tot, 1),
                 "mode": mode,
@@ -3886,9 +4325,35 @@ def main(argv: Optional[list[str]] = None) -> int:
 
             is_dev_val_iter = (args.dev_val_every > 0) and (it % args.dev_val_every == 0)
             is_eval_iter = (args.eval_every > 0) and ((it % args.eval_every == 0) or (args.warmup_iters > 0 and it == args.warmup_iters))
-            if args.save_every > 0 and (it % args.save_every == 0) and not is_eval_iter and not is_dev_val_iter:
-                save_fn(
-                    str(out_dir / "last.pt"),
+            is_final_iter = it == (start_iter + args.max_iters)
+            is_save_iter = (args.save_every > 0) and ((it % args.save_every == 0) or is_final_iter)
+
+            # Capture exact post-update + post-EMA resume state BEFORE any evaluation so eval never perturbs training RNG (#280)
+            post_update_rng = _capture_rng_states(rng, device)
+            resume_state_now: dict[str, Any] = {
+                "schema": RESUME_STATE_SCHEMA,
+                "iter": int(it),
+                "consumed_ticket": int(consumed_ticket),
+                "factory_base_seed": int(factory_base_seed),
+                "factory_cfg_sha256": expected_factory_sha,
+                "branch_id": branch_id,
+                "in_phase2": bool(in_phase2),
+                "phase2_enter_iter": phase2_enter_iter,
+                "pol_score_ema": (float(pol_score_ema) if pol_score_ema is not None else None),
+                "bucket_ema": {str(k): float(v) for k, v in bucket_ema.items()},
+                "prev_ncv": (int(prev_ncv) if prev_ncv is not None else None),
+                "total_env_steps": int(total_env_steps),
+                "total_grad_steps": int(total_grad_steps),
+                "inherited_env_steps": int(inherited_env_steps),
+                "inherited_grad_steps": int(inherited_grad_steps),
+                "metrics_high_water_iter": int(it),
+                "rng_states": post_update_rng,
+            }
+
+            if is_save_iter and not is_eval_iter and not is_dev_val_iter:
+                _save_atomic_last_checkpoint(
+                    save_fn,
+                    out_dir,
                     policy,
                     aux,
                     policy_ema=policy_ema,
@@ -3899,8 +4364,17 @@ def main(argv: Optional[list[str]] = None) -> int:
                         "in_phase2": bool(in_phase2),
                         "pol_score_ema": round(pol_score_ema, 2) if pol_score_ema is not None else None,
                         "iter": it,
+                        "ticket": consumed_ticket,
+                        "batch_sha256": batch_sha,
+                        "branch_id": branch_id,
+                        "lineage": lineage,
                         "elapsed_min": row["elapsed_min"],
                         "env_steps": total_env_steps,
+                        "grad_steps": total_grad_steps,
+                        "session_env_steps": session_env_steps,
+                        "session_grad_steps": session_grad_steps,
+                        "inherited_env_steps": inherited_env_steps,
+                        "inherited_grad_steps": inherited_grad_steps,
                         "best_main": round(best_main, 2) if best_main > -1e8 else -1e9,
                         "best_main_id": best_main_id,
                         "best_dev": round(best_dev, 2) if best_dev > -1e8 else -1e9,
@@ -3911,6 +4385,9 @@ def main(argv: Optional[list[str]] = None) -> int:
                         "legacy_best_dev_history": legacy_best_dev_history,
                         **({"world_pred_migration": world_pred_migration} if world_pred_migration is not None else {}),
                     },
+                    resume_state=resume_state_now,
+                    replay=replay,
+                    save_replay=bool(args.save_replay),
                 )
 
             if is_dev_val_iter:
@@ -3941,8 +4418,16 @@ def main(argv: Optional[list[str]] = None) -> int:
                     "in_phase2": bool(in_phase2),
                     "pol_score_ema": round(pol_score_ema, 2) if pol_score_ema is not None else None,
                     "iter": it,
+                    "ticket": consumed_ticket,
+                    "branch_id": branch_id,
+                    "lineage": lineage,
                     "elapsed_min": row["elapsed_min"],
                     "env_steps": total_env_steps,
+                    "grad_steps": total_grad_steps,
+                    "session_env_steps": session_env_steps,
+                    "session_grad_steps": session_grad_steps,
+                    "inherited_env_steps": inherited_env_steps,
+                    "inherited_grad_steps": inherited_grad_steps,
                     "dev_main": round(dev_main, 2),
                     "best_dev": round(best_dev, 2) if best_dev > -1e8 else -1e9,
                     "best_dev_id": best_dev_id,
@@ -3971,7 +4456,18 @@ def main(argv: Optional[list[str]] = None) -> int:
                     f"dev_main={dev_main:+.2f} [{elig_tag}] | {dv_sum}",
                     flush=True,
                 )
-                save_fn(str(out_dir / "last.pt"), policy, aux, policy_ema=policy_ema, opt=opt, meta=dv_row)
+                _save_atomic_last_checkpoint(
+                    save_fn,
+                    out_dir,
+                    policy,
+                    aux,
+                    policy_ema=policy_ema,
+                    opt=opt,
+                    meta=dv_row,
+                    resume_state=resume_state_now,
+                    replay=replay,
+                    save_replay=bool(args.save_replay),
+                )
                 if is_new_best_dev:
                     save_fn(str(out_dir / "best_dev.pt"), dv_pol, aux, policy_ema=policy_ema, opt=opt, meta=dv_row)
                     if args.select_by == "dev":
@@ -3985,6 +4481,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                         f"preserving prior eligible best_dev={best_dev:+.2f}",
                         flush=True,
                     )
+                _restore_rng_states(post_update_rng, rng, device)
 
             if is_eval_iter:
                 _maybe_sleep_quiet_hours(args.quiet_hours, device=device, margin_sec=max(0.0, float(args.quiet_eval_margin_min)) * 60.0)
@@ -4026,8 +4523,16 @@ def main(argv: Optional[list[str]] = None) -> int:
                     "in_phase2": bool(in_phase2),
                     "pol_score_ema": round(pol_score_ema, 2) if pol_score_ema is not None else None,
                     "iter": it,
+                    "ticket": consumed_ticket,
+                    "branch_id": branch_id,
+                    "lineage": lineage,
                     "elapsed_min": row["elapsed_min"],
                     "env_steps": total_env_steps,
+                    "grad_steps": total_grad_steps,
+                    "session_env_steps": session_env_steps,
+                    "session_grad_steps": session_grad_steps,
+                    "inherited_env_steps": inherited_env_steps,
+                    "inherited_grad_steps": inherited_grad_steps,
                     "complete": ran_full,
                     "main_mean": main_mean_opt,
                     "partial_main_mean": ev_meta["partial_main_mean"],
@@ -4070,12 +4575,24 @@ def main(argv: Optional[list[str]] = None) -> int:
                     f"main={main_str} | {summary}\n    {cls_s}",
                     flush=True,
                 )
-                save_fn(str(out_dir / "last.pt"), policy, aux, policy_ema=policy_ema, opt=opt, meta=ev_row)
+                _save_atomic_last_checkpoint(
+                    save_fn,
+                    out_dir,
+                    policy,
+                    aux,
+                    policy_ema=policy_ema,
+                    opt=opt,
+                    meta=ev_row,
+                    resume_state=resume_state_now,
+                    replay=replay,
+                    save_replay=bool(args.save_replay),
+                )
                 if is_new_best and args.select_by == "bench":
                     save_fn(str(out_dir / "best.pt"), eval_pol, aux, policy_ema=policy_ema, opt=opt, meta=ev_row)
                     print(f"    -> NEW BEST {args.name} saved (main={best_main:+.2f})", flush=True)
                 elif is_new_best and args.select_by == "dev":
                     print(f"    -> [read-only milestone] new bench main={best_main:+.2f} (best.pt remains dev-selected)", flush=True)
+                _restore_rng_states(post_update_rng, rng, device)
     finally:
         prefetch.stop()
         metrics_f.close()
