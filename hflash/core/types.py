@@ -329,6 +329,7 @@ class SimState:
     dead_steps: torch.Tensor
     phi_hist: Optional[torch.Tensor] = None
     mv_sat: Optional[torch.Tensor] = None
+    prev_xv: Optional[torch.Tensor] = None
 
     def clone(self) -> "SimState":
         return SimState(

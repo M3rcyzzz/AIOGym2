@@ -757,6 +757,7 @@ def step_linear(
             prev_u=u0,
             ua=ua,
             xv=xv,
+            prev_xv=st.xv,
             buf=buf,
             sr=sr,
             si=si,

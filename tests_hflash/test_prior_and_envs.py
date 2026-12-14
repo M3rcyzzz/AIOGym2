@@ -178,7 +178,18 @@ def test_all_8_prior_families_operable_and_step_finite(family: str):
     for k in range(40):
         obs = observe(b, st, k)
         assert set(OBS_KEYS).issubset(set(obs.keys()))
-        assert set(obs.keys()).issubset(set(OBS_KEYS) | {"mv_achieved", "mv_sat", "mv_confirmed", "pair_sign"})
+        assert set(obs.keys()).issubset(
+            set(OBS_KEYS)
+            | {
+                "mv_achieved",
+                "mv_prev_achieved",
+                "mv_sat",
+                "mv_confirmed",
+                "mv_ach_known",
+                "mv_prev_ach_known",
+                "pair_sign",
+            }
+        )
         a = torch.zeros(b.n, b.nmv, dtype=b.dtype)
         st, out = step(b, st, a, k)
         assert torch.isfinite(out.loss).all() and torch.isfinite(out.cost).all()

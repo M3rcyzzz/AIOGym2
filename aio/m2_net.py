@@ -55,6 +55,9 @@ from hflash.protocol.obs import Obs, PublicSpec
 CF_M2: int = 24
 MF_M2: int = 12
 MF_M3: int = 16
+SLEW_COORD_CAPPED_V1: str = "capped_v1"
+SLEW_COORD_NOMINAL_V2: str = "nominal_v2"
+VALID_SLEW_COORD_VERSIONS: tuple[str, ...] = (SLEW_COORD_CAPPED_V1, SLEW_COORD_NOMINAL_V2)
 
 # 15 contiguous gapless causal lag bins spanning EVERY integer lag from 1 to 128 (zero blind gaps!)
 DEFAULT_LAG_BINS_M2: tuple[tuple[int, int], ...] = (
@@ -157,6 +160,7 @@ def encode_public_obs_m2(
     dtype: torch.dtype = torch.float32,
     units: Optional[str] = None,
     mv_dim: int = MF_M2,
+    use_nominal_slew: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Encode public `Obs` into canonical direct-acting `(cv_feat (24), mv_feat (12), pairing, cm, mm, s_sign)`.
 
@@ -304,7 +308,27 @@ def encode_public_obs_m2(
     )
 
     span = (u_hi - u_lo).clamp_min(1e-9)
-    slew_safe = slew.clamp_min(1e-9)
+    # `mv_slew` is max reachable single-step travel within `[u_lo, u_hi]`; `mv_slew_nom` is the
+    # nominal action `1.0` step increment (#312). Preserve exact legacy `capped_v1` encoding when
+    # `use_nominal_slew=False` or when reading older packets without `mv_slew_nom`.
+    has_slew_nom = bool(use_nominal_slew) and ("mv_slew_nom" in obs) and (obs["mv_slew_nom"] is not None)
+    if has_slew_nom:
+        slew_nom_raw = g("mv_slew_nom")
+        if unbatched and slew_nom_raw.ndim == 1:
+            slew_nom_raw = slew_nom_raw[None]
+        slew_act = slew_nom_raw.clamp_min(1e-9)
+    else:
+        slew_act = slew.clamp_min(1e-9)
+    has_prev_slew_nom = (
+        bool(use_nominal_slew) and ("mv_prev_slew_nom" in obs) and (obs["mv_prev_slew_nom"] is not None)
+    )
+    if has_prev_slew_nom:
+        psn_raw = g("mv_prev_slew_nom")
+        if unbatched and psn_raw.ndim == 1:
+            psn_raw = psn_raw[None]
+        slew_req = psn_raw.clamp_min(1e-9)
+    else:
+        slew_req = slew_act
     u_norm = 2.0 * (u - u_lo) / span - 1.0
     du_norm = 2.0 * (u - prev_u) / span
     slew_norm = 2.0 * torch.minimum(slew, span) / span
@@ -326,11 +350,26 @@ def encode_public_obs_m2(
     else:
         sign_can = (gain_sign.abs() > 0.5).to(dtype)
 
-    # New M.2 public MV features in slew-step coordinates (exact sign-mirror equivariant!)
-    du_slew_can = (((u - prev_u) / slew_safe) * s_sign).clamp(-2.0, 2.0)
-    act_slip = (pa_can - du_slew_can).clamp(-2.0, 2.0)
-    hl_raw = ((u - u_lo) / slew_safe).clamp_min(0.0)
-    hh_raw = ((u_hi - u) / slew_safe).clamp_min(0.0)
+    # New M.2 public MV features in nominal action-unit slew coordinates (exact sign-mirror equivariant!)
+    has_du_cmd = bool(use_nominal_slew) and ("mv_du_cmd" in obs) and (obs["mv_du_cmd"] is not None)
+    if has_du_cmd:
+        du_cmd_raw = g("mv_du_cmd")
+        if unbatched and du_cmd_raw.ndim == 1:
+            du_cmd_raw = du_cmd_raw[None]
+        if ("mv_du_cmd_valid" in obs) and (obs["mv_du_cmd_valid"] is not None):
+            cv_cmd = g("mv_du_cmd_valid")
+            if unbatched and cv_cmd.ndim == 1:
+                cv_cmd = cv_cmd[None]
+            cmd_valid = (cv_cmd > 0.5).to(dtype) * mv_mask
+        else:
+            cmd_valid = mv_mask
+        du_slew_can = (du_cmd_raw * s_sign).clamp(-2.0, 2.0) * cmd_valid
+        act_slip = (pa_can - du_slew_can).clamp(-2.0, 2.0) * cmd_valid
+    else:
+        du_slew_can = (((u - prev_u) / slew_req) * s_sign).clamp(-2.0, 2.0)
+        act_slip = (pa_can - du_slew_can).clamp(-2.0, 2.0)
+    hl_raw = ((u - u_lo) / slew_act).clamp_min(0.0)
+    hh_raw = ((u_hi - u) / slew_act).clamp_min(0.0)
     hl_can = torch.where(s_sign < 0.0, hh_raw, hl_raw)
     hh_can = torch.where(s_sign < 0.0, hl_raw, hh_raw)
     log_head_lo_slew = torch.log1p(hl_can)
@@ -367,7 +406,7 @@ def encode_public_obs_m2(
             if unbatched and u_ach.ndim == 1:
                 u_ach = u_ach[None]
             u_ach_gap = ((2.0 * (u - u_ach) / span) * s_sign).clamp(-4.0, 4.0) * ak_mask
-            u_ach_gap_slew = symlog(((u - u_ach) / slew_safe) * s_sign) * ak_mask
+            u_ach_gap_slew = symlog(((u - u_ach) / slew_act) * s_sign) * ak_mask
         else:
             u_ach_gap = torch.zeros_like(u_can)
             u_ach_gap_slew = torch.zeros_like(u_can)
@@ -435,6 +474,7 @@ def encode_public_obs_m2_dual(
     dtype: torch.dtype = torch.float32,
     units: Optional[str] = None,
     mv_dim: int = MF_M2,
+    use_nominal_slew: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, bool]:
     """Encode public `Obs` plus per-MV dual-orientation mask `dual_mv` and `pair_is_signed` (#270).
 
@@ -443,7 +483,7 @@ def encode_public_obs_m2_dual(
     relying on any CV-row-order heuristic.
     """
     cv_f, mv_f, pair, cm, mm, s_sign = encode_public_obs_m2(
-        obs, prev_act, device=device, dtype=dtype, units=units, mv_dim=mv_dim
+        obs, prev_act, device=device, dtype=dtype, units=units, mv_dim=mv_dim, use_nominal_slew=use_nominal_slew
     )
     dev = mv_f.device
     gs = _to_tensor(obs["gain_sign"], dev, dtype)
@@ -1677,8 +1717,14 @@ class AIOM2Net(nn.Module):
         lags: tuple[int, ...] = DEFAULT_LAGS_V3,
         lag_bins: Optional[tuple[tuple[int, int], ...]] = None,
         max_lag: Optional[int] = None,
+        slew_coord_version: str = SLEW_COORD_NOMINAL_V2,
     ) -> None:
         super().__init__()
+        scv = str(slew_coord_version).strip().lower()
+        if scv not in VALID_SLEW_COORD_VERSIONS:
+            raise ValueError(
+                f"Unsupported slew_coord_version={slew_coord_version!r}; expected one of {VALID_SLEW_COORD_VERSIONS}"
+            )
         self.d = int(d)
         self.n_layers = int(n_layers)
         self.n_heads = int(n_heads)
@@ -1689,6 +1735,7 @@ class AIOM2Net(nn.Module):
         eff_max_lag = int(max_lag) if max_lag is not None else max(self.lags)
         self.lag_bins = resolve_lag_bins(lag_bins, max_lag=eff_max_lag)
         self.max_lag = max(hi for _, hi in self.lag_bins)
+        self.slew_coord_version: str = scv
 
         self.stage1 = max(1, self.n_layers // 3)
         self.stage2 = max(self.stage1 + 1, (2 * self.n_layers) // 3) if self.n_layers >= 4 else -1
@@ -2152,6 +2199,7 @@ class AIOM2Net(nn.Module):
             "lags": list(self.lags),
             "lag_bins": [list(b) for b in self.lag_bins],
             "max_lag": self.max_lag,
+            "slew_coord_version": self.slew_coord_version,
         }
 
 
@@ -2194,8 +2242,10 @@ class AIOM2Controller:
     def act(self, obs: Obs) -> torch.Tensor:
         ref = obs["cv_value"]
         out_dev = ref.device if isinstance(ref, torch.Tensor) else self.device
+        use_nom = getattr(self.net, "slew_coord_version", SLEW_COORD_CAPPED_V1) == SLEW_COORD_NOMINAL_V2
         cv_f, mv_f, pair, cm, mm, s_sign, dual_mv, pair_is_signed = encode_public_obs_m2_dual(
-            obs, self._prev_act, device=self.device, dtype=torch.float32, units=self._units
+            obs, self._prev_act, device=self.device, dtype=torch.float32, units=self._units,
+            use_nominal_slew=use_nom,
         )
         unbatched = cv_f.ndim == 2
         if unbatched:
@@ -2323,6 +2373,8 @@ def load_aio_m2_policy(path: str, device: torch.device | str = "cpu") -> tuple[A
         cfg["lag_bins"] = tuple((int(a), int(b)) for a, b in cfg["lag_bins"])
     if "lags" in cfg and cfg["lags"] is not None:
         cfg["lags"] = tuple(int(x) for x in cfg["lags"])
+    if not cfg.get("slew_coord_version"):
+        cfg["slew_coord_version"] = SLEW_COORD_CAPPED_V1
     net = AIOM2Net(**cfg).to(device)
     net.load_state_dict(_clean_state_dict_m2(ck["policy"]), strict=True)
     net.eval()
@@ -2345,6 +2397,9 @@ __all__ = [
     "NeuralPipelineMemoryM2",
     "PipeRingCache",
     "PolicyStateM2",
+    "SLEW_COORD_CAPPED_V1",
+    "SLEW_COORD_NOMINAL_V2",
+    "VALID_SLEW_COORD_VERSIONS",
     "clone_expand_policy_state_m2",
     "collapse_dual_mv_tensor",
     "encode_public_obs_m2",

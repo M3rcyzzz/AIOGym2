@@ -22,7 +22,8 @@ Coordinate conventions:
         mv_prev_pos    = 2 * (prev_u - u_lo) / span - 1
         mv_lo          = -1 * mv_mask
         mv_hi          = +1 * mv_mask
-        mv_slew        = 2 * min(slew, span) / span
+        mv_slew        = 2 * min(slew, span) / span    (max reachable single-step travel in [-1, 1])
+        mv_slew_nom    = 2 * slew / span               (nominal action 1.0 increment in [-1, 1])
   units="physical" (true engineering / shell units):
     - CV and MV quantities retain their physical/engineering scales; unknown
       measurements (`cv_known == 0`) still mask `cv_value` and `cv_prev` to 0
@@ -68,6 +69,7 @@ OBS_KEYS: tuple[str, ...] = (
     "mv_lo",
     "mv_hi",
     "mv_slew",
+    "mv_slew_nom",
     "mv_mask",
     "pairing",
     "gain_sign",
@@ -98,6 +100,7 @@ _MV_1D_KEYS: tuple[str, ...] = (
     "mv_lo",
     "mv_hi",
     "mv_slew",
+    "mv_slew_nom",
     "mv_mask",
     "gain_sign",
 )
@@ -126,6 +129,7 @@ class Obs(TypedDict):
     mv_lo: ArrayLike
     mv_hi: ArrayLike
     mv_slew: ArrayLike
+    mv_slew_nom: ArrayLike
     mv_mask: ArrayLike
     pairing: ArrayLike
     gain_sign: ArrayLike
@@ -410,7 +414,19 @@ def apply_permutation(
         else:
             for k in _MV_1D_KEYS:
                 out[k] = _gather_last(out[k], mv_perm)
-        for opt_k in ("mv_achieved", "mv_sat", "mv_confirmed", "mv_ach_known"):
+        for opt_k in (
+            "mv_prev_slew_nom",
+            "mv_du_cmd",
+            "mv_du_cmd_valid",
+            "mv_du_real",
+            "mv_du_real_valid",
+            "mv_achieved",
+            "mv_prev_achieved",
+            "mv_sat",
+            "mv_confirmed",
+            "mv_ach_known",
+            "mv_prev_ach_known",
+        ):
             if opt_k in out and out[opt_k] is not None:
                 out[opt_k] = _gather_last(out[opt_k], mv_perm)
     if row_perm is not None or mv_perm is not None:
@@ -461,9 +477,11 @@ def build_obs(
     row_perm: Optional[ArrayLike] = None,
     mv_perm: Optional[ArrayLike] = None,
     mv_achieved: Optional[ArrayLike] = None,
+    mv_prev_achieved: Optional[ArrayLike] = None,
     mv_sat: Optional[ArrayLike] = None,
     mv_confirmed: Optional[ArrayLike] = None,
     mv_ach_known: Optional[ArrayLike] = None,
+    mv_prev_ach_known: Optional[ArrayLike] = None,
 ) -> Obs:
     """Build a semantic `Obs` dict in either dimensionless ('normalized') or engineering ('physical') units.
 
@@ -501,12 +519,16 @@ def build_obs(
         dt = np.asarray(dt, dtype=f)
         if mv_achieved is not None:
             mv_achieved = np.asarray(mv_achieved, dtype=f)
+        if mv_prev_achieved is not None:
+            mv_prev_achieved = np.asarray(mv_prev_achieved, dtype=f)
         if mv_sat is not None:
             mv_sat = np.asarray(mv_sat, dtype=f)
         if mv_confirmed is not None:
             mv_confirmed = np.asarray(mv_confirmed, dtype=f)
         if mv_ach_known is not None:
             mv_ach_known = np.asarray(mv_ach_known, dtype=f)
+        if mv_prev_ach_known is not None:
+            mv_prev_ach_known = np.asarray(mv_prev_ach_known, dtype=f)
 
     zero_cv = _zeros_like(y)
     one_cv = _ones_like(y)
@@ -533,6 +555,7 @@ def build_obs(
         mv_lo = (-one_mv) * mv_mask
         mv_hi = one_mv * mv_mask
         mv_slew = (2.0 * eff_slew / span) * mv_mask
+        mv_slew_nom = (2.0 * slew / span) * mv_mask
     else:
         cv_value = _where(known_bool, y, zero_cv) * cv_mask
         cv_prev = _where(known_bool, prev_y, zero_cv) * cv_mask
@@ -553,6 +576,7 @@ def build_obs(
         mv_lo = u_lo * mv_mask
         mv_hi = u_hi * mv_mask
         mv_slew = eff_slew * mv_mask
+        mv_slew_nom = slew * mv_mask
 
     obs: Obs = {
         "cv_value": cv_value,
@@ -575,6 +599,7 @@ def build_obs(
         "mv_lo": mv_lo,
         "mv_hi": mv_hi,
         "mv_slew": mv_slew,
+        "mv_slew_nom": mv_slew_nom,
         "mv_mask": mv_mask,
         "pairing": pairing * cv_mask[..., :, None] * mv_mask[..., None, :],
         "gain_sign": _sign(gain_sign) * mv_mask,
@@ -586,12 +611,20 @@ def build_obs(
             if units == "normalized"
             else (mv_achieved * mv_mask)
         )
+    if mv_prev_achieved is not None:
+        obs["mv_prev_achieved"] = (
+            ((2.0 * (mv_prev_achieved - u_lo) / span - 1.0) * mv_mask)
+            if units == "normalized"
+            else (mv_prev_achieved * mv_mask)
+        )
     if mv_sat is not None:
         obs["mv_sat"] = _sign(mv_sat) * mv_mask
     if mv_confirmed is not None:
         obs["mv_confirmed"] = _where(mv_confirmed > 0.5, one_mv, zero_mv) * mv_mask
     if mv_ach_known is not None:
         obs["mv_ach_known"] = _where(mv_ach_known > 0.5, one_mv, zero_mv) * mv_mask
+    if mv_prev_ach_known is not None:
+        obs["mv_prev_ach_known"] = _where(mv_prev_ach_known > 0.5, one_mv, zero_mv) * mv_mask
 
     if unpaired:
         obs = apply_unpaired(obs)
