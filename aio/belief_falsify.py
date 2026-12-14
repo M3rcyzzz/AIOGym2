@@ -1,4 +1,4 @@
-"""Falsifiable online-identification & counterfactual history evaluation harness (#277).
+"""Falsifiable online-identification & counterfactual history evaluation harness (#277, #333).
 
 Implements:
   1. `verify_toy_ab_bounds()`: exact rational (`fractions.Fraction`) verifier of the two exhaustive
@@ -17,6 +17,19 @@ Implements:
      observation, reporting full-order `J`, worst-10% tail, actual stroke, trips/recovery, per-step
      p50/p99 latency, per-unit belief memory bytes, and the strict falsification gate
      `J_real < min(J_swapped, J_cleared)`.
+  5. `#333` MIMO Subspace-Mode Identifiability Harness:
+     - `verify_mimo_subspace_bounds()`: exact rational verifier for `(H+, H-)` all-positive,
+       diagonally dominant, identical-singular-value MIMO twins (`m in {4, 8, 12, 16, 20}`) whose
+       rank-`(m-1)` blind history leaves `b` unidentifiable (`J_blind = 1/2`, `J_known = 1/4`,
+       `J_wrong = 5/4`, paid probe total `117/320`).
+     - `sample_subspace_mode_pair()` & `build_mimo_subspace_pair()`: whole-subspace-family train/eval
+       splitter, random axis permutation & physical sign flip, shared causal H-Flash dynamics, and
+       independent difficulty axes (`sensor_noise_std` vs `0.5/m` separation, `readback_known`,
+       `analyzer_period`).
+     - `audit_mimo_subspace_indep_exc()` & `run_mimo_subspace_falsification()`: reproduces the
+       `indep_exc` boundary across 1x/dual slots and evaluates a controller's same weights across
+       `info_real`, `info_swapped`, `info_cleared`, `blind`, `diag_only`, `rand_budget`, and
+       `irrelevant_target` with decomposed value metrics and zero blind-world leakage.
 """
 from __future__ import annotations
 
@@ -24,7 +37,9 @@ import copy
 import math
 import time
 from fractions import Fraction
-from typing import Any, Callable, Optional
+from itertools import product
+from types import SimpleNamespace
+from typing import Any, Callable, Optional, Sequence
 
 import numpy as np
 import torch
@@ -32,6 +47,7 @@ import torch
 import hflash
 from hflash.bench.runner import _normalize_action
 from hflash.core.types import ProcessBatch, SimState
+from hflash.plants.prior import best_pairing as _best_pairing
 from hflash.plants.prior import derive as _derive_zoh_modes
 
 
@@ -498,9 +514,805 @@ def run_five_way_belief_falsification(
     }
 
 
+# ---------------------------------------------------------------- #333 MIMO Subspace-Mode Identifiability Harness
+def verify_mimo_subspace_bounds(dims: Sequence[int] = (4, 8, 12, 16, 20)) -> dict[int, dict[str, Any]]:
+    """Exact rational (`fractions.Fraction`) verification of the #333 MIMO subspace-twin witness.
+
+    For each `m` divisible by 4 (`m >= 4`), constructs:
+      - `b = (1, 1, -1, -1) * (m // 4)`, `c = (1, -1, 1, -1) * (m // 4)`
+      - `H+ = 2.5 J + 0.75 Q + 0.5 P`, `H- = 2.5 J + 0.75 Q - 0.5 P`
+        where `J = 11^T / m`, `P = bb^T / m`, `Q = I - J - P`.
+    Verifies strict positivity, strict diagonal dominance, symmetry, identical `H^T H`,
+    rank-`(m-1)` blind subspace `b^perp`, exact single-order static costs
+    (`J_blind = 1/2`, `J_known = 1/4`, `J_wrong = 5/4`), nominal-map zero-gradient trap,
+    and single-step paid probe (`p = b/4`, price `37/320`, total `117/320 < 1/2`).
+    """
+    Q = Fraction
+
+    def _dot(x: tuple[Fraction, ...], y: tuple[Fraction, ...]) -> Fraction:
+        return sum((a * b for a, b in zip(x, y)), Q(0))
+
+    def _add(x: tuple[Fraction, ...], y: tuple[Fraction, ...]) -> tuple[Fraction, ...]:
+        return tuple(a + b for a, b in zip(x, y))
+
+    def _mul(t: Fraction | int, x: tuple[Fraction, ...]) -> tuple[Fraction, ...]:
+        return tuple(t * a for a in x)
+
+    def _mv(A: tuple[tuple[Fraction, ...], ...], x: tuple[Fraction, ...]) -> tuple[Fraction, ...]:
+        return tuple(_dot(row, x) for row in A)
+
+    def _mean(x: tuple[Fraction, ...]) -> Fraction:
+        return sum(x, Q(0)) / Q(len(x))
+
+    results: dict[int, dict[str, Any]] = {}
+    for m in dims:
+        if m < 4 or m % 4 != 0:
+            raise ValueError(f"MIMO subspace witness requires m >= 4 divisible by 4, got {m}")
+        b = tuple(Q(v) for v in ((1, 1, -1, -1) * (m // 4)))
+        c = tuple(Q(v) for v in ((1, -1, 1, -1) * (m // 4)))
+        ones = (Q(1),) * m
+        zero = (Q(0),) * m
+
+        def _make_H(sign: int) -> tuple[tuple[Fraction, ...], ...]:
+            return tuple(
+                tuple(
+                    Q(3, 4) * int(i == j) + Q(7, 4 * m) + (sign * Q(1, 2) - Q(3, 4)) * a * z / m
+                    for j, z in enumerate(b)
+                )
+                for i, a in enumerate(b)
+            )
+
+        G, R = _make_H(1), _make_H(-1)
+        # Strict positivity and strict diagonal dominance in every row & column
+        for A in (G, R):
+            assert tuple(zip(*A)) == A, "H must be symmetric"
+            for i, row in enumerate(A):
+                assert min(row) > 0, "All entries of H must be strictly positive"
+                assert row[i] > max(row[:i] + row[i + 1 :]), "Diagonal entry must strictly dominate row"
+        # Exact difference H+ - H- = b b^T / m and identical Gram H^T H
+        for i in range(m):
+            for j in range(m):
+                assert G[i][j] - R[i][j] == b[i] * b[j] / m
+                g_gram = sum((G[k][i] * G[k][j] for k in range(m)), Q(0))
+                r_gram = sum((R[k][i] * R[k][j] for k in range(m)), Q(0))
+                assert g_gram == r_gram, "H+^T H+ must equal H-^T H- identically"
+
+        # Exact eigen-actions on 1, c, b
+        for A, s in ((G, 1), (R, -1)):
+            assert _mv(A, ones) == _mul(Q(5, 2), ones)
+            assert _mv(A, c) == _mul(Q(3, 4), c)
+            assert _mv(A, b) == _mul(Q(s, 2), b)
+
+        # m - 1 independent zero-information basis vectors in b^perp
+        for j in range(1, m):
+            xj = tuple(Q(int(k == j)) - Q(int(k == 0)) * b[0] * b[j] for k in range(m))
+            assert _dot(xj, b) == 0 and _mv(G, xj) == _mv(R, xj)
+
+        lam = Q(1, 4)
+
+        def _cost(A: tuple[tuple[Fraction, ...], ...], x: tuple[Fraction, ...], r: tuple[Fraction, ...] = b) -> Fraction:
+            err = _add(_mv(A, x), _mul(-1, r))
+            return (_dot(err, err) + lam * _dot(x, x)) / (2 * m)
+
+        for A, s in ((G, 1), (R, -1)):
+            x_opt = _mul(s, b)
+            assert _add(_mv(A, _add(_mv(A, x_opt), _mul(-1, b))), _mul(lam, x_opt)) == zero
+            assert _cost(A, x_opt) == Q(1, 4)
+            assert _cost(A, zero) == Q(1, 2)
+            assert _cost(A, _mul(-1, x_opt)) == Q(5, 4)
+
+        # Nominal-map zero-gradient trap along b: R^T G b + lam b = 0
+        assert _add(_mv(R, _mv(G, b)), _mul(lam, b)) == zero
+
+        # Single-step paid probe p = b / 4 + reset (distinguishable under +-1/16 sensor noise)
+        p = _mul(Q(1, 4), b)
+        probe_price = Q(37, 320)
+        for A, s in ((G, 1), (R, -1)):
+            assert min(s * a * y for a, y in zip(b, _mv(A, p))) > Q(1, 16)
+            price = _cost(A, p, zero) + Q(2, 5) * _mean(tuple(abs(v) for v in p))
+            assert price == probe_price
+            assert _cost(A, _mul(s, b)) + price == Q(117, 320)
+
+        if m == 4:
+            grid_min = min((_cost(G, x) + _cost(R, x)) / 2 for x in product((Q(-1), Q(0), Q(1)), repeat=4))
+            assert grid_min == Q(1, 2)
+
+        results[m] = {
+            "blind_rank": m - 1,
+            "smallest_primary_margin": float(R[0][0] - max(R[0][1:])),
+            "smallest_primary_margin_frac": R[0][0] - max(R[0][1:]),
+            "J_blind": 0.5,
+            "J_known": 0.25,
+            "J_wrong": 1.25,
+            "probe_price": float(probe_price),
+            "J_paid": float(Q(117, 320)),
+            "paid_margin": float(Q(1, 2) - Q(117, 320)),
+            "separation_scale": 0.5 / float(m),
+        }
+    return results
+
+
+def _balanced_walsh_candidates(m: int) -> list[tuple[int, ...]]:
+    """Deterministic pool of distinct balanced {+1,-1}^m directions orthogonal to 1."""
+    assert m >= 4 and m % 4 == 0
+    # Build canonical 4-periodic Walsh modes + quarter-block permutations / higher-order modes
+    base4 = [
+        (1, 1, -1, -1),
+        (1, -1, 1, -1),
+        (1, -1, -1, 1),
+    ]
+    cands: list[tuple[int, ...]] = [pat * (m // 4) for pat in base4]
+    if m >= 8:
+        half = m // 2
+        # Add block-modulated modes (each orthogonal to 1 and to many peers)
+        block_signs = [(1,) * half + (-1,) * half]
+        if m >= 12 and m % 4 == 0:
+            q = m // 4
+            block_signs.append((1,) * q + (-1,) * q + (1,) * q + (-1,) * q)
+            block_signs.append((1,) * q + (-1,) * q + (-1,) * q + (1,) * q)
+        for bs in block_signs:
+            if bs not in cands and sum(bs) == 0:
+                cands.append(bs)
+            for pat in base4:
+                rep = pat * (m // 4)
+                prod_v = tuple(a * b for a, b in zip(bs, rep))
+                if sum(prod_v) == 0 and prod_v not in cands:
+                    cands.append(prod_v)
+    return cands
+
+
+def sample_subspace_mode_pair(
+    m: int,
+    *,
+    split: str = "canonical",
+    seed: int = 33301,
+    permute_axes: bool = False,
+    flip_signs: bool = False,
+) -> dict[str, Any]:
+    """Sample orthogonal Rademacher directions `(b, c)`, twin gain matrices `(H+, H-)`, and
+    matched rank-`(m-1)` histories (`blind_u`, `info_u`, `rand_u`) for #333.
+
+    `split`:
+      - `'canonical'`: exact #333 `(1, 1, -1, -1)*` and `(1, -1, 1, -1)*`.
+      - `'train'` / `'eval'`: disjoint whole-subspace-family splits (for `m >= 8`, train and eval
+        draw `b` from strictly disjoint canonical mode families so unseen subspace directions are
+        held out by family; `b` is never exposed to the policy).
+    """
+    if m < 4 or m % 4 != 0:
+        raise ValueError(f"m must be >= 4 and divisible by 4, got {m}")
+    if split not in ("canonical", "train", "eval"):
+        raise ValueError(f"Unsupported split={split!r}; expected 'canonical', 'train', or 'eval'")
+
+    gen = torch.Generator(device="cpu").manual_seed(int(seed))
+
+    if split == "canonical":
+        b_raw = torch.tensor([1.0, 1.0, -1.0, -1.0] * (m // 4), dtype=torch.float64)
+        c_raw = torch.tensor([1.0, -1.0, 1.0, -1.0] * (m // 4), dtype=torch.float64)
+        family_index = 0
+    else:
+        pool = _balanced_walsh_candidates(m)
+        # Partition canonical mode families strictly into disjoint train (even) vs eval (odd)
+        # (for m=4, pool has 3 modes: train uses {0, 2}, eval uses {1})
+        elig_b = [idx for idx in range(len(pool)) if (idx % 2 == (0 if split == "train" else 1))]
+        if not elig_b:
+            elig_b = [0]
+        pick_i = int(torch.randint(0, len(elig_b), (1,), generator=gen).item())
+        family_index = elig_b[pick_i]
+        b_raw = torch.tensor(pool[family_index], dtype=torch.float64)
+        # Choose an orthogonal companion c from pool (always exists since Walsh modes are pairwise orthogonal)
+        ortho_c = [
+            idx for idx, vec in enumerate(pool)
+            if idx != family_index and abs(sum(a * d for a, d in zip(pool[family_index], vec))) == 0
+        ]
+        if not ortho_c:
+            raise RuntimeError(f"No orthogonal companion mode found for m={m}, family_index={family_index}")
+        pick_c = int(torch.randint(0, len(ortho_c), (1,), generator=gen).item())
+        c_raw = torch.tensor(pool[ortho_c[pick_c]], dtype=torch.float64)
+
+    perm = torch.randperm(m, generator=gen) if permute_axes else torch.arange(m, dtype=torch.long)
+    if flip_signs:
+        sign = torch.where(
+            torch.randint(0, 2, (m,), generator=gen, dtype=torch.long) == 0,
+            torch.ones(m, dtype=torch.float64),
+            -torch.ones(m, dtype=torch.float64),
+        )
+    else:
+        sign = torch.ones(m, dtype=torch.float64)
+
+    # Apply permutation first (in all-positive coordinate space) so H_pos/H_neg retain exact positivity
+    # and diagonal dominance under arbitrary wire relabeling, then optionally flip physical coordinate signs.
+    b_perm = b_raw[perm]
+    c_perm = c_raw[perm]
+    P = torch.outer(b_perm, b_perm) / float(m)
+    S = 0.75 * torch.eye(m, dtype=torch.float64) + (1.75 / float(m)) - 0.75 * P
+    H_pos_raw = S + 0.5 * P
+    H_neg_raw = S - 0.5 * P
+
+    # Physical sign flip D_s H D_s maps b -> s * b, c -> s * c while preserving H+^T H+ == H-^T H-
+    D = sign[:, None] * sign[None, :]
+    H_pos = H_pos_raw * D
+    H_neg = H_neg_raw * D
+    b = b_perm * sign
+    c = c_perm * sign
+
+    # Construct rank-(m-1) blind history x (x @ b == 0) and informative history z = x * (b * c) (z @ c == 0)
+    # Using anchor index 0: x_j = (e_j - (b_j * b_0) e_0) / 4 for j = 1..m-1, plus zero start & 2 quiet tail steps.
+    x = torch.zeros((m + 2, m), dtype=torch.float64)
+    x[1:m, 1:] = torch.eye(m - 1, dtype=torch.float64) * 0.25
+    x[1:m, 0] = -0.25 * b[1:] * b[0]
+    z = x * (b * c)
+
+    # Matched-stroke / matched-L2 random-direction history with same T = m + 2 and zero start + 2 quiet tail steps
+    rand_u = torch.zeros((m + 2, m), dtype=torch.float64)
+    raw_r = torch.randn((m - 1, m), generator=gen, dtype=torch.float64)
+    # Match exact per-step L2 norm of z[1:m] (0.25 * sqrt(2)) and clamp safely within [-0.5, 0.5]
+    step_norm = z[1:m].norm(dim=-1, keepdim=True).clamp_min(1e-9)
+    raw_r = raw_r / raw_r.norm(dim=-1, keepdim=True).clamp_min(1e-9) * step_norm
+    rand_u[1:m] = raw_r.clamp(-0.5, 0.5)
+
+    G_pair = torch.stack((H_pos, H_neg), dim=0)
+    order = _best_pairing(G_pair.float(), torch.ones((2, m), dtype=torch.float32))
+    same_default_rga = bool(torch.equal(order[0], order[1]))
+
+    return {
+        "m": m,
+        "split": split,
+        "family_index": family_index,
+        "perm": perm,
+        "sign": sign,
+        "b": b,
+        "c": c,
+        "H_pos": H_pos,
+        "H_neg": H_neg,
+        "blind_u": x,
+        "info_u": z,
+        "rand_u": rand_u,
+        "rga_order": order,
+        "same_default_rga": same_default_rga,
+        "separation_scale": 0.5 / float(m),
+    }
+
+
+def build_mimo_subspace_pair(
+    *,
+    m: int = 8,
+    n_units: int = 2,
+    seed: int = 33308,
+    device: torch.device | str = "cpu",
+    split: str = "canonical",
+    permute_axes: bool = False,
+    flip_signs: bool = False,
+    pole_r: float = 0.0,
+    dead_steps: float = 0.0,
+    sensor_noise_std: float = 0.0,
+    analyzer_period: int = 0,
+    readback_known: bool = True,
+    order_target: str = "b",
+) -> tuple[ProcessBatch, ProcessBatch, dict[str, Any]]:
+    """Build matched real H-Flash MIMO twin batches `(batch_pos, batch_neg, meta)` for #333.
+
+    Maps normalized `x in [-1, 1]^m` linearly onto H-Flash valve space `u = 0.5 + 0.5 * x in [0, 1]^m`
+    with `K_phys = 2 * H±` and equilibrium `u_e = 0.5`, `bias = -K_phys @ u_e` so steady-state
+    `y(u) = H± @ x` exactly, normalized `mv_pos == x`, and `mv_slew == 0.5`.
+    Exposes explicit independent difficulty axes:
+      - `pole_r` (0.0 for fast/near-static lag; negative in (-0.9, 0) for shared causal lag)
+      - `dead_steps` (shared causal transport delay)
+      - `sensor_noise_std` (reported alongside `noise_to_sep_ratio = sensor_noise_std / (0.5 / m)`)
+      - `analyzer_period` (0 for fresh every step; >= 2 for slow-clock held analyzer)
+      - `readback_known` (controls whether achieved valve readback is observed)
+    """
+    if order_target not in ("b", "c"):
+        raise ValueError(f"Unsupported order_target={order_target!r}; expected 'b' or 'c'")
+    dev = torch.device(device)
+    spec = sample_subspace_mode_pair(
+        m,
+        split=split,
+        seed=seed,
+        permute_axes=permute_axes,
+        flip_signs=flip_signs,
+    )
+    base = hflash.build(
+        n=n_units,
+        dims=(m, m, 1, 0),
+        family="standard_v2",
+        seed=seed,
+        device=dev,
+        faults=0.0,
+    )
+    base = _zero_disturbances_and_noise(base)
+
+    # Configure uniform square tracked CVs & active MVs with zero nonlinearity/friction
+    c_new = {k: v.clone() for k, v in base.c.items()}
+    c_new["trk"].fill_(1.0)
+    c_new["zon"].zero_()
+    c_new["dvr"].zero_()
+    c_new["mvm"].fill_(1.0)
+    if "mvf" in c_new:
+        c_new["mvf"].fill_(1.0)
+    c_new["rowm"].fill_(1.0)
+    if "mrow" in c_new:
+        c_new["mrow"].zero_()
+    if "curve_kind" in c_new:
+        c_new["curve_kind"].zero_()
+    if "warp" in c_new:
+        c_new["warp"].zero_()
+    if "kap" in c_new:
+        c_new["kap"].zero_()
+    c_new["aa"].zero_()  # aa=0 -> instantaneous valve tracking (ua = u, no valve lag)
+    if "uact" in c_new:
+        c_new["uact"].zero_()
+        c_new["uact"][:, :m].fill_(1.0)
+    if "dact" in c_new:
+        c_new["dact"].zero_()
+    c_new["slew"].fill_(0.25)  # 2 * 0.25 / 1.0 == 0.5 in normalized MV space
+    c_new["c_seat"].zero_()
+    c_new["link"] = torch.eye(m, device=dev, dtype=c_new["link"].dtype).unsqueeze(0).expand(n_units, -1, -1).clone()
+    # Public diagonal gain sign (identical for H+ and H- since sign^2 == 1 -> diag(H+) > 0 and diag(H-) > 0!)
+    c_new["psign"].fill_(1.0)
+    c_new["nw"].fill_(float(sensor_noise_std))
+    if analyzer_period > 1:
+        c_new["an_T"].fill_(float(analyzer_period))
+        c_new["an_ph"].zero_()
+    c_new["dt"].fill_(1.0)
+    if "bandf" in c_new:
+        c_new["bandf"].fill_(1.0)
+    if "sband" in c_new:
+        c_new["sband"].fill_(1.0)
+
+    # Task window: wide cv bounds [-10, 10], scale=1, mv box [0, 1], target = 0 during prefix (caller sets order target)
+    T_new = base.T.clone()
+    for tk, val in (
+        ("ulo", 0.0),
+        ("uhi", 1.0),
+        ("lo", -10.0),
+        ("hi", 10.0),
+        ("plo", -10.0),
+        ("phi", 10.0),
+        ("alo", -10.0),
+        ("ahi", 10.0),
+        ("blo", -10.0),
+        ("bhi", 10.0),
+        ("scale", 1.0),
+        ("cvw", 1.0),
+        ("tgt", 0.0),
+        ("rtgt", 0.0),
+    ):
+        if tk in base.tlay:
+            s0, s1, _ = base.tlay[tk]
+            T_new[:, :, s0:s1].fill_(val)
+
+    # Shared causal dynamics across all (i, j) edges
+    K_base = _get_P_field(base.P, base.lay, "K")
+    ncv_d, nu_d = K_base.shape[-2], K_base.shape[-1]
+    n_seg = base.P.shape[1]
+    shp = (n_units, n_seg, ncv_d, nu_d)
+
+    def _build_one(H_mat: torch.Tensor) -> ProcessBatch:
+        P_cur = base.P.clone()
+        K_cur = torch.zeros(shp, device=dev, dtype=P_cur.dtype)
+        # K_phys = 2 * H so u = 0.5 + 0.5 * x yields K_phys @ (u - 0.5) = H @ x
+        K_phys = (2.0 * H_mat).to(device=dev, dtype=P_cur.dtype)
+        K_cur[..., :m, :m] = K_phys.view(1, 1, m, m)
+        _set_P_field(P_cur, base.lay, "K", K_cur)
+
+        # Exact first-order ZOH dynamics: sr(k+1) = exp(p1r) sr(k) + (1 - exp(p1r)) u(k), steady-state gain = 1.0
+        # Static instantaneous mode uses p1r = -60.0 (exp(-60) == 0 in FP32 -> sr(k+1) == u(k)).
+        p1_eff = float(pole_r) if pole_r < -1e-4 else -60.0
+        for fk, fv in (
+            ("p1r", p1_eff),
+            ("p1i", 0.0),
+            ("p2r", -60.0),
+            ("p2i", 0.0),
+            ("c0r", 1.0),
+            ("c0i", 0.0),
+            ("c1r", 0.0),
+            ("c1i", 0.0),
+        ):
+            _set_P_field(P_cur, base.lay, fk, torch.full(shp, fv, device=dev, dtype=P_cur.dtype))
+
+        dead_t = torch.zeros(shp, device=dev, dtype=P_cur.dtype)
+        dead_t[..., :m] = float(dead_steps)
+        _set_P_field(P_cur, base.lay, "dead", dead_t)
+        _set_P_field(P_cur, base.lay, "wa", torch.zeros_like(_get_P_field(P_cur, base.lay, "wa")))
+        _set_P_field(P_cur, base.lay, "wb", torch.zeros_like(_get_P_field(P_cur, base.lay, "wb")))
+        _set_P_field(P_cur, base.lay, "wc", torch.zeros_like(_get_P_field(P_cur, base.lay, "wc")))
+        _set_P_field(P_cur, base.lay, "fs", torch.zeros_like(_get_P_field(P_cur, base.lay, "fs")))
+        _set_P_field(P_cur, base.lay, "fd", torch.zeros_like(_get_P_field(P_cur, base.lay, "fd")))
+        _set_P_field(P_cur, base.lay, "gam", torch.ones_like(_get_P_field(P_cur, base.lay, "gam")))
+        if "tlag" in base.lay:
+            _set_P_field(P_cur, base.lay, "tlag", torch.zeros_like(_get_P_field(P_cur, base.lay, "tlag")))
+        # Bias cancels equilibrium K_phys @ (0.5 * 1) so y(u=0.5) == 0 exactly
+        eq_bias = -(K_phys @ torch.full((m,), 0.5, device=dev, dtype=P_cur.dtype))
+        _set_P_field(P_cur, base.lay, "bias", eq_bias.view(1, 1, m).expand(n_units, n_seg, m).clone())
+
+        out = _clone_batch_with_P(base, P_cur)
+        out.row_perm = None
+        out.mv_perm = None
+        out.c = {k: v.clone() for k, v in c_new.items()}
+        out.c["bias"] = eq_bias.view(1, m).expand(n_units, m).clone()
+        out.T = T_new.clone()
+        for sk in ("u", "un", "ue"):
+            if sk in out.start:
+                out.start[sk] = torch.full((n_units, m), 0.5, device=dev, dtype=P_cur.dtype)
+        for sk in ("v", "tgt"):
+            if sk in out.start:
+                out.start[sk] = torch.zeros((n_units, m), device=dev, dtype=P_cur.dtype)
+        return out
+
+    batch_pos = _build_one(spec["H_pos"])
+    batch_neg = _build_one(spec["H_neg"])
+    sep_scale = float(spec["separation_scale"])
+    meta = dict(spec)
+    meta.update(
+        {
+            "pole_r": float(pole_r),
+            "dead_steps": float(dead_steps),
+            "sensor_noise_std": float(sensor_noise_std),
+            "noise_to_sep_ratio": float(sensor_noise_std) / max(sep_scale, 1e-12),
+            "analyzer_period": int(analyzer_period),
+            "readback_known": bool(readback_known),
+            "order_target": order_target,
+        }
+    )
+    return batch_pos, batch_neg, meta
+
+
+@torch.no_grad()
+def audit_mimo_subspace_indep_exc(
+    dims: Sequence[int] = (4, 8, 12, 16, 20),
+    *,
+    seed: int = 27702,
+    device: torch.device | str = "cpu",
+) -> list[dict[str, Any]]:
+    """Reproduce the #333 `indep_exc` boundary audit across `dims` in both 1x and dual-slot modes."""
+    from aio.m3_net import AIOM3Controller, AIOM3Net
+
+    dev = torch.device(device)
+    rows: list[dict[str, Any]] = []
+    for m in dims:
+        spec = sample_subspace_mode_pair(m, split="canonical", seed=seed)
+        G = torch.stack((spec["H_pos"], spec["H_neg"]), dim=0)
+        x = spec["blind_u"]
+        z = spec["info_u"]
+        rank_x = int(torch.linalg.matrix_rank(x).item())
+        rank_z = int(torch.linalg.matrix_rank(z).item())
+        u = torch.stack((x, x, z, z), dim=0)
+        y = (u @ G.repeat(2, 1, 1)).to(device=dev, dtype=torch.float32)
+        u_f = u.to(device=dev, dtype=torch.float32)
+        blind_resp_gap = float((y[0] - y[1]).abs().max().item())
+        info_resp_gap = float((y[2] - y[3]).abs().max().item())
+
+        gaps: list[float] = []
+        for dual in (False, True):
+            torch.manual_seed(int(seed))
+            net = AIOM3Net(
+                d=48,
+                n_layers=2,
+                n_heads=4,
+                d_pair=16,
+                n_plan_iters=2,
+                window=32,
+                lags=(1, 2, 4, 8),
+                max_lag=8,
+                use_belief=True,
+            ).to(dev).eval()
+            ctl = AIOM3Controller(net, device=dev, amp=False, physical_slots=dual)
+            ctl.reset(SimpleNamespace(units="normalized"))
+            one = torch.ones((4, m), device=dev, dtype=torch.float32)
+            zero = torch.zeros_like(one)
+            eye = torch.eye(m, device=dev, dtype=torch.float32).expand(4, -1, -1)
+            scores = []
+            for k in range(m + 2):
+                p = max(0, k - 1)
+                a, ap = u_f[:, k], u_f[:, p]
+                obs = {
+                    "cv_value": y[:, k],
+                    "cv_prev": y[:, p],
+                    "cv_target": zero,
+                    "cv_prev_target": zero,
+                    "cv_lo": -10.0 * one,
+                    "cv_hi": 10.0 * one,
+                    "cv_band": one,
+                    "cv_tol": one,
+                    "cv_mask": one,
+                    "cv_is_tracked": one,
+                    "cv_is_zone": zero,
+                    "cv_is_dv": zero,
+                    "cv_known": one,
+                    "cv_age": zero,
+                    "cv_priority": one,
+                    "dt": torch.ones((4,), device=dev, dtype=torch.float32),
+                    "mv_pos": a,
+                    "mv_prev_pos": ap,
+                    "mv_lo": -one,
+                    "mv_hi": one,
+                    "mv_slew": 0.5 * one,
+                    "mv_slew_nom": 0.5 * one,
+                    "mv_achieved": a,
+                    "mv_prev_achieved": ap,
+                    "mv_ach_known": one,
+                    "mv_confirmed": one,
+                    "mv_sat": zero,
+                    "mv_mask": one,
+                    "pairing": eye,
+                    "gain_sign": one,
+                }
+                _ = ctl.act(obs)
+                scores.append(net._last_belief_indep_exc.clone())
+            indep = torch.stack(scores, dim=0)
+            gap = float((indep - indep[:, :1]).abs().max().item())
+            gaps.append(gap)
+
+        rows.append(
+            {
+                "m": m,
+                "same_default_rga": bool(spec["same_default_rga"]),
+                "rank_blind": rank_x,
+                "rank_info": rank_z,
+                "blind_response_gap": blind_resp_gap,
+                "info_response_gap": info_resp_gap,
+                "indep_exc_gap_1x": gaps[0],
+                "indep_exc_gap_dual": gaps[1],
+            }
+        )
+    return rows
+
+
+def _mimo_subspace_static_cost(H_pair: torch.Tensor, x_pair: torch.Tensor, r_vec: torch.Tensor) -> torch.Tensor:
+    """Exact #333 static single-order cost `J(H, x; r) = (||Hx - r||^2 + 0.25 ||x||^2) / (2m)`."""
+    m = H_pair.shape[-1]
+    err = torch.einsum("bij,bj->bi", H_pair.double(), x_pair.double()) - r_vec.double()[None, :]
+    return ((err * err).sum(dim=-1) + 0.25 * (x_pair.double() * x_pair.double()).sum(dim=-1)) / (2.0 * float(m))
+
+
+@torch.no_grad()
+def run_mimo_subspace_falsification(
+    make_controller: Callable[[], Any],
+    *,
+    m: int = 8,
+    split: str = "canonical",
+    seed: int = 33308,
+    permute_axes: bool = False,
+    flip_signs: bool = False,
+    sensor_noise_std: float = 0.0,
+    readback_known: bool = True,
+    analyzer_period: int = 0,
+    device: torch.device | str = "cpu",
+    swap_scope: str = "belief",
+) -> dict[str, Any]:
+    """Evaluate one controller (same weights) across all #333 MIMO subspace-identifiability modes:
+      - `info_real`: informative rank-`(m-1)` history `z`, true responses, target `b`
+      - `info_swapped`: informative history `z`, swapped responses / belief (`H+ <-> H-`), target `b`
+      - `info_cleared`: informative history `z`, cleared belief / state at takeover, target `b`
+      - `blind`: unidentifiable rank-`(m-1)` history `x` (`x @ b == 0`), target `b`
+        (guarantees zero leakage: `blind_world_action_diff == 0.0` when `sensor_noise_std == 0`)
+      - `diag_only`: diagonal-only / per-loop feedback history (`y_i = H_ii * z_i`, no cross-MV coupling)
+      - `rand_budget`: matched-stroke random-direction history, target `b`
+      - `irrelevant_target_info` & `irrelevant_target_blind`: target `c` in `b^perp` (zero value of `b`-info)
+
+    Reports signed action projections along `b` & `c`, full-order cost `J_mean`, `J_worst10`,
+    actual history+order stroke, and explicitly decomposed value metrics:
+      - `net_info_gain = J_blind - J_info_real`
+      - `net_clear_gain = J_info_cleared - J_info_real`
+      - `wrong_history_loss = J_info_swapped - J_info_real`
+      - `worthy_probe_ceiling = max(0.0, J_blind - J_info_real)`
+      - `irrelevant_target_delta = J_irrelevant_info - J_irrelevant_blind`
+    """
+    if swap_scope not in ("belief", "full"):
+        raise ValueError(f"Unsupported swap_scope={swap_scope!r}; expected 'belief' or 'full'")
+    dev = torch.device(device)
+    spec = sample_subspace_mode_pair(
+        m,
+        split=split,
+        seed=seed,
+        permute_axes=permute_axes,
+        flip_signs=flip_signs,
+    )
+    H_pair = torch.stack((spec["H_pos"], spec["H_neg"]), dim=0)  # (2, m, m) float64
+    b_vec = spec["b"].to(device=dev, dtype=torch.float32)
+    c_vec = spec["c"].to(device=dev, dtype=torch.float32)
+    T = m + 2
+
+    gen = torch.Generator(device="cpu").manual_seed(int(seed) + 997)
+    noise_seq = (
+        torch.randn((2, T, m), generator=gen, dtype=torch.float64) * float(sensor_noise_std)
+        if sensor_noise_std > 0.0
+        else torch.zeros((2, T, m), dtype=torch.float64)
+    )
+
+    def _build_obs_seq(
+        u_traj: torch.Tensor,
+        *,
+        target_vec: torch.Tensor,
+        diag_only: bool = False,
+        swap_y: bool = False,
+    ) -> list[dict[str, torch.Tensor]]:
+        u2 = u_traj.unsqueeze(0).expand(2, -1, -1)  # (2, T, m) float64
+        if diag_only:
+            diag_h = torch.diagonal(H_pair, dim1=-2, dim2=-1)  # (2, m)
+            y_true = u2 * diag_h[:, None, :]
+        else:
+            y_true = torch.einsum("btj,bij->bti", u2, H_pair)
+        if swap_y:
+            y_true = y_true.flip(0)
+        y_meas = (y_true + noise_seq).to(device=dev, dtype=torch.float32)
+        u_f = u2.to(device=dev, dtype=torch.float32)
+
+        # Optional slow-clock hold (independent clock difficulty axis)
+        ages = torch.zeros((2, T, m), device=dev, dtype=torch.float32)
+        if analyzer_period > 1:
+            y_held = y_meas[:, 0].clone()
+            cur_age = torch.zeros((2, m), device=dev, dtype=torch.float32)
+            y_clocked = []
+            for k in range(T):
+                if k == 0 or (k % analyzer_period == 0):
+                    y_held = y_meas[:, k].clone()
+                    cur_age.zero_()
+                else:
+                    cur_age = cur_age + 1.0
+                y_clocked.append(y_held.clone())
+                ages[:, k] = cur_age
+            y_meas = torch.stack(y_clocked, dim=1)
+
+        one = torch.ones((2, m), device=dev, dtype=torch.float32)
+        zero = torch.zeros_like(one)
+        eye = torch.eye(m, device=dev, dtype=torch.float32).expand(2, -1, -1)
+        rb_known = one if readback_known else zero
+        tgt_final = target_vec.view(1, m).expand(2, m)
+
+        obs_list: list[dict[str, torch.Tensor]] = []
+        for k in range(T):
+            p = max(0, k - 1)
+            tgt = tgt_final if k == T - 1 else zero
+            ptgt = zero
+            obs_list.append(
+                {
+                    "cv_value": y_meas[:, k] - tgt,
+                    "cv_prev": y_meas[:, p] - tgt,
+                    "cv_target": zero,
+                    "cv_prev_target": ptgt - tgt,
+                    "cv_lo": -10.0 * one - tgt,
+                    "cv_hi": 10.0 * one - tgt,
+                    "cv_band": one,
+                    "cv_tol": one,
+                    "cv_mask": one,
+                    "cv_is_tracked": one,
+                    "cv_is_zone": zero,
+                    "cv_is_dv": zero,
+                    "cv_known": one,
+                    "cv_age": ages[:, k],
+                    "cv_priority": one,
+                    "dt": torch.ones((2,), device=dev, dtype=torch.float32),
+                    "mv_pos": u_f[:, k],
+                    "mv_prev_pos": u_f[:, p],
+                    "mv_lo": -one,
+                    "mv_hi": one,
+                    "mv_slew": 0.5 * one,
+                    "mv_slew_nom": 0.5 * one,
+                    "mv_achieved": u_f[:, k] if readback_known else zero,
+                    "mv_prev_achieved": u_f[:, p] if readback_known else zero,
+                    "mv_ach_known": rb_known,
+                    "mv_confirmed": one,
+                    "mv_sat": zero,
+                    "mv_mask": one,
+                    "pairing": eye,
+                    "gain_sign": one,
+                }
+            )
+        return obs_list
+
+    def _run_mode(
+        u_traj: torch.Tensor,
+        *,
+        target_vec: torch.Tensor,
+        diag_only: bool = False,
+        swap_mode: bool = False,
+        clear_mode: bool = False,
+    ) -> dict[str, Any]:
+        obs_seq = _build_obs_seq(u_traj, target_vec=target_vec, diag_only=diag_only, swap_y=(swap_mode and swap_scope == "full"))
+        ctl = make_controller()
+        ctl.reset(SimpleNamespace(units="normalized"))
+        for k in range(T - 1):
+            _ = ctl.act(obs_seq[k])
+        if clear_mode:
+            if swap_scope == "belief" and hasattr(ctl, "clear_belief"):
+                ctl.clear_belief()
+            else:
+                ctl.reset(SimpleNamespace(units="normalized"))
+        elif swap_mode and swap_scope == "belief" and hasattr(ctl, "get_belief") and hasattr(ctl, "set_belief"):
+            b_state = ctl.get_belief()
+            idx_swap = torch.tensor([1, 0], device=dev, dtype=torch.long)
+            if isinstance(b_state, tuple) and len(b_state) == 2:
+                tag, data = b_state
+                if tag == "single" and data is not None:
+                    ctl.set_belief(("single", data.index_select(idx_swap)))
+                elif tag == "chunks" and isinstance(data, list):
+                    ctl.set_belief(("chunks", [bc.index_select(idx_swap) if bc is not None else None for bc in data]))
+            elif b_state is not None and hasattr(b_state, "index_select"):
+                ctl.set_belief(b_state.index_select(idx_swap))
+        act_raw = ctl.act(obs_seq[-1])
+        act = _normalize_action(act_raw, 2, m, dev, torch.float32).clamp(-1.0, 1.0)
+        costs = _mimo_subspace_static_cost(H_pair.to(dev), act, target_vec)
+        hist_stroke = float((u_traj[1:] - u_traj[:-1]).abs().sum().item()) / float(m)
+        order_stroke = float(act.abs().mean().item())
+        proj_b = ((act @ b_vec) / float(m)).cpu().tolist()
+        proj_c = ((act @ c_vec) / float(m)).cpu().tolist()
+        return {
+            "J_mean": float(costs.mean().item()),
+            "J_pos": float(costs[0].item()),
+            "J_neg": float(costs[1].item()),
+            "J_worst10": float(costs.max().item()),
+            "proj_b_pos": float(proj_b[0]),
+            "proj_b_neg": float(proj_b[1]),
+            "proj_c_pos": float(proj_c[0]),
+            "proj_c_neg": float(proj_c[1]),
+            "action_pos_neg_diff": float((act[0] - act[1]).abs().max().item()),
+            "history_stroke_per_mv": hist_stroke,
+            "order_stroke_per_mv": order_stroke,
+            "total_stroke_per_mv": hist_stroke + order_stroke,
+            "obs_pos_neg_max_diff": max(float((o["cv_value"][0] - o["cv_value"][1]).abs().max().item()) for o in obs_seq),
+        }
+
+    modes = {
+        "info_real": _run_mode(spec["info_u"], target_vec=b_vec),
+        "info_swapped": _run_mode(spec["info_u"], target_vec=b_vec, swap_mode=True),
+        "info_cleared": _run_mode(spec["info_u"], target_vec=b_vec, clear_mode=True),
+        "blind": _run_mode(spec["blind_u"], target_vec=b_vec),
+        "diag_only": _run_mode(spec["info_u"], target_vec=b_vec, diag_only=True),
+        "rand_budget": _run_mode(spec["rand_u"], target_vec=b_vec),
+        "irrelevant_target_info": _run_mode(spec["info_u"], target_vec=c_vec),
+        "irrelevant_target_blind": _run_mode(spec["blind_u"], target_vec=c_vec),
+    }
+
+    j_real = modes["info_real"]["J_mean"]
+    j_swap = modes["info_swapped"]["J_mean"]
+    j_clear = modes["info_cleared"]["J_mean"]
+    j_blind = modes["blind"]["J_mean"]
+    sep_scale = float(spec["separation_scale"])
+    return {
+        "m": m,
+        "split": split,
+        "same_default_rga": bool(spec["same_default_rga"]),
+        "separation_scale": sep_scale,
+        "sensor_noise_std": float(sensor_noise_std),
+        "noise_to_sep_ratio": float(sensor_noise_std) / max(sep_scale, 1e-12),
+        "readback_known": bool(readback_known),
+        "analyzer_period": int(analyzer_period),
+        "swap_scope": swap_scope,
+        "blind_obs_max_diff": modes["blind"]["obs_pos_neg_max_diff"],
+        "blind_world_action_diff": modes["blind"]["action_pos_neg_diff"],
+        "modes": modes,
+        "value_decomposition": {
+            "net_info_gain": j_blind - j_real,
+            "net_clear_gain": j_clear - j_real,
+            "wrong_history_loss": j_swap - j_real,
+            "worthy_probe_ceiling": max(0.0, j_blind - j_real),
+            "irrelevant_target_delta": modes["irrelevant_target_info"]["J_mean"] - modes["irrelevant_target_blind"]["J_mean"],
+        },
+        "reference_bounds": {
+            "J_blind_opt": 0.5,
+            "J_known_opt": 0.25,
+            "J_wrong_sign": 1.25,
+            "J_paid_probe_total": float(Fraction(117, 320)),
+        },
+        "gates": {
+            "zero_blind_leakage": bool(modes["blind"]["action_pos_neg_diff"] < 1e-6) if sensor_noise_std == 0.0 else True,
+            "history_beats_blind": bool(j_real < j_blind),
+            "history_beats_swapped": bool(j_real < j_swap),
+            "history_beats_cleared": bool(j_real < j_clear),
+            "falsification_passed": bool(j_real < min(j_blind, j_swap, j_clear)),
+        },
+    }
+
+
 __all__ = [
+    "audit_mimo_subspace_indep_exc",
     "build_collinear_actuator_pair",
     "build_counterfactual_plant_pair",
+    "build_mimo_subspace_pair",
     "run_five_way_belief_falsification",
+    "run_mimo_subspace_falsification",
+    "sample_subspace_mode_pair",
+    "verify_mimo_subspace_bounds",
     "verify_toy_ab_bounds",
 ]
