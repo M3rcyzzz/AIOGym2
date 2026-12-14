@@ -4620,10 +4620,23 @@ def main(argv: Optional[list[str]] = None) -> int:
     best_dev = -1e9
     total_env_steps = 0
     total_grad_steps = 0
+    total_grad_attempts = 0
+    total_grad_skipped_empty = 0
+    total_grad_skipped_nonfinite = 0
+    total_tree_attempts = 0
+    total_tree_applied = 0
+    total_tree_skipped_empty = 0
+    total_tree_skipped_nonfinite = 0
+    total_base_attempts = 0
+    total_base_applied = 0
+    total_base_skipped_empty = 0
+    total_base_skipped_nonfinite = 0
     inherited_env_steps = 0
     inherited_grad_steps = 0
+    inherited_grad_attempts = 0
     session_env_steps = 0
     session_grad_steps = 0
+    session_grad_attempts = 0
     meta_r: dict[str, Any] = {}
     legacy_best_dev_history: list[dict[str, Any]] = []
     world_pred_migration: Optional[dict[str, Any]] = None
@@ -4687,10 +4700,23 @@ def main(argv: Optional[list[str]] = None) -> int:
             factory_start_ticket = consumed_ticket
             total_env_steps = int(rs_raw.get("total_env_steps", meta_r.get("env_steps", 0)))
             total_grad_steps = int(rs_raw.get("total_grad_steps", meta_r.get("grad_steps", 0)))
+            total_grad_attempts = int(rs_raw.get("total_grad_attempts", meta_r.get("grad_attempts", total_grad_steps)))
+            total_grad_skipped_empty = int(rs_raw.get("total_grad_skipped_empty", 0))
+            total_grad_skipped_nonfinite = int(rs_raw.get("total_grad_skipped_nonfinite", 0))
+            total_tree_attempts = int(rs_raw.get("total_tree_attempts", 0))
+            total_tree_applied = int(rs_raw.get("total_tree_applied", 0))
+            total_tree_skipped_empty = int(rs_raw.get("total_tree_skipped_empty", 0))
+            total_tree_skipped_nonfinite = int(rs_raw.get("total_tree_skipped_nonfinite", 0))
+            total_base_attempts = int(rs_raw.get("total_base_attempts", 0))
+            total_base_applied = int(rs_raw.get("total_base_applied", 0))
+            total_base_skipped_empty = int(rs_raw.get("total_base_skipped_empty", 0))
+            total_base_skipped_nonfinite = int(rs_raw.get("total_base_skipped_nonfinite", 0))
             inherited_env_steps = int(rs_raw.get("inherited_env_steps", 0))
             inherited_grad_steps = int(rs_raw.get("inherited_grad_steps", 0))
+            inherited_grad_attempts = int(rs_raw.get("inherited_grad_attempts", inherited_grad_steps))
             session_env_steps = total_env_steps - inherited_env_steps
             session_grad_steps = total_grad_steps - inherited_grad_steps
+            session_grad_attempts = total_grad_attempts - inherited_grad_attempts
             restored_bucket_ema = {str(k): float(v) for k, v in (rs_raw.get("bucket_ema") or {}).items()}
             restored_prev_ncv = rs_raw.get("prev_ncv")
             restored_phase2 = bool(rs_raw.get("in_phase2", False))
@@ -4729,10 +4755,13 @@ def main(argv: Optional[list[str]] = None) -> int:
             start_iter = 0 if args.reset_iter else int(meta_r.get("iter", 0))
             inherited_env_steps = 0 if args.reset_iter else int(meta_r.get("env_steps", 0))
             inherited_grad_steps = 0 if args.reset_iter else int(meta_r.get("grad_steps", 0))
+            inherited_grad_attempts = 0 if args.reset_iter else int(meta_r.get("grad_attempts", inherited_grad_steps))
             total_env_steps = inherited_env_steps
             total_grad_steps = inherited_grad_steps
+            total_grad_attempts = inherited_grad_attempts
             session_env_steps = 0
             session_grad_steps = 0
+            session_grad_attempts = 0
             parent_consumed = (
                 int(rs_raw["consumed_ticket"])
                 if (rs_raw is not None and rs_raw.get("consumed_ticket") is not None)
@@ -5025,8 +5054,19 @@ def main(argv: Optional[list[str]] = None) -> int:
                         device=device,
                     )
                     rl_stats.append(st_r)
-                    total_grad_steps += 1
-                    session_grad_steps += 1
+                    total_grad_attempts += 1
+                    session_grad_attempts += 1
+                    total_tree_attempts += 1
+                    if st_r.get("skipped_step", 0.0) < 0.5:
+                        total_grad_steps += 1
+                        session_grad_steps += 1
+                        total_tree_applied += 1
+                    elif st_r.get("nonfinite_grad", 0.0) >= 0.5:
+                        total_grad_skipped_nonfinite += 1
+                        total_tree_skipped_nonfinite += 1
+                    else:
+                        total_grad_skipped_empty += 1
+                        total_tree_skipped_empty += 1
                     if ep_idx > 0 and st_r.get("approx_kl", 0.0) > float(args.kl_stop):
                         break
                 for rec_r in ep["tree_records"]:
@@ -5065,9 +5105,19 @@ def main(argv: Optional[list[str]] = None) -> int:
                     sync_layers=args.sync_layers,
                 )
                 base_stats.append(st_b)
+                total_grad_attempts += 1
+                session_grad_attempts += 1
+                total_base_attempts += 1
                 if st_b.get("skipped_step", 0.0) < 0.5:
                     total_grad_steps += 1
                     session_grad_steps += 1
+                    total_base_applied += 1
+                elif st_b.get("nonfinite_grad", 0.0) >= 0.5:
+                    total_grad_skipped_nonfinite += 1
+                    total_base_skipped_nonfinite += 1
+                else:
+                    total_grad_skipped_empty += 1
+                    total_base_skipped_empty += 1
                 if args.wddm_yield_ms > 0.0:
                     _maybe_trim_cuda_cache(device, frac=0.62)
 
@@ -5097,13 +5147,56 @@ def main(argv: Optional[list[str]] = None) -> int:
                 vals = [x[key] for x in lst if key in x and math.isfinite(x[key])]
                 return float(np.mean(vals)) if vals else float("nan")
 
+            def _step_status(st: Mapping[str, float]) -> str:
+                if st.get("nonfinite_grad", 0.0) >= 0.5:
+                    return "skipped_nonfinite"
+                if st.get("skipped_step", 0.0) >= 0.5:
+                    return "skipped_empty"
+                return "applied"
+
+            def _gn_or_null(st: Mapping[str, float], key: str) -> Optional[float]:
+                v = float(st.get(key, 0.0))
+                return round(v, 6) if math.isfinite(v) else None
+
             dt_tot = max(1e-3, ep["dt_base"] + ep["dt_tree"] + dt_upd)
-            gs_per_min = 60.0 * float(len(base_stats) + len(rl_stats)) / dt_tot
-            grad_norms_iter = [round(float(s.get("rl_gn", 0.0)), 6) for s in rl_stats] + [
-                round(float(s.get("gn", 0.0)), 6) for s in base_stats
-            ]
+            tree_statuses = [_step_status(s) for s in rl_stats]
+            base_statuses = [_step_status(s) for s in base_stats]
+            iter_tree_applied = sum(1 for st_s in tree_statuses if st_s == "applied")
+            iter_tree_skip_nf = sum(1 for st_s in tree_statuses if st_s == "skipped_nonfinite")
+            iter_tree_skip_em = len(tree_statuses) - iter_tree_applied - iter_tree_skip_nf
+            iter_base_applied = sum(1 for st_s in base_statuses if st_s == "applied")
+            iter_base_skip_nf = sum(1 for st_s in base_statuses if st_s == "skipped_nonfinite")
+            iter_base_skip_em = len(base_statuses) - iter_base_applied - iter_base_skip_nf
+            iter_attempts = len(rl_stats) + len(base_stats)
+            iter_applied = iter_tree_applied + iter_base_applied
+            gs_per_min = 60.0 * float(iter_applied) / dt_tot
+            grad_attempts_per_min = 60.0 * float(iter_attempts) / dt_tot
+            grad_norms_iter = [_gn_or_null(s, "rl_gn") for s in rl_stats] + [_gn_or_null(s, "gn") for s in base_stats]
+            grad_step_statuses = tree_statuses + base_statuses
+            grad_step_kinds = (["tree"] * len(rl_stats)) + (["base"] * len(base_stats))
+            grad_step_counts = {
+                "tree": {
+                    "attempts": len(rl_stats),
+                    "applied": iter_tree_applied,
+                    "skipped_empty": iter_tree_skip_em,
+                    "skipped_nonfinite": iter_tree_skip_nf,
+                },
+                "base": {
+                    "attempts": len(base_stats),
+                    "applied": iter_base_applied,
+                    "skipped_empty": iter_base_skip_em,
+                    "skipped_nonfinite": iter_base_skip_nf,
+                },
+            }
             grad_digest = hashlib.sha256(
-                json.dumps({"replay_tickets": replay_tickets_iter, "grad_norms": grad_norms_iter}, separators=(",", ":")).encode("utf-8")
+                json.dumps(
+                    {
+                        "replay_tickets": replay_tickets_iter,
+                        "grad_norms": grad_norms_iter,
+                        "grad_step_statuses": grad_step_statuses,
+                    },
+                    separators=(",", ":"),
+                ).encode("utf-8")
             ).hexdigest()[:16]
             row = {
                 "model": args.name,
@@ -5116,15 +5209,24 @@ def main(argv: Optional[list[str]] = None) -> int:
                 "train_recipe_sha256": expected_train_recipe_sha[:16],
                 "replay_tickets": replay_tickets_iter,
                 "grad_norms": grad_norms_iter,
+                "grad_step_kinds": grad_step_kinds,
+                "grad_step_statuses": grad_step_statuses,
+                "grad_step_counts": grad_step_counts,
                 "grad_digest": grad_digest,
                 "elapsed_min": round((time.time() - t_start) / 60.0, 2),
                 "env_steps": total_env_steps,
                 "grad_steps": total_grad_steps,
+                "grad_attempts": total_grad_attempts,
+                "grad_skipped_empty": total_grad_skipped_empty,
+                "grad_skipped_nonfinite": total_grad_skipped_nonfinite,
                 "session_env_steps": session_env_steps,
                 "session_grad_steps": session_grad_steps,
+                "session_grad_attempts": session_grad_attempts,
                 "inherited_env_steps": inherited_env_steps,
                 "inherited_grad_steps": inherited_grad_steps,
+                "inherited_grad_attempts": inherited_grad_attempts,
                 "gs_per_min": round(gs_per_min, 1),
+                "grad_attempts_per_min": round(grad_attempts_per_min, 1),
                 "steps_per_s": round(iter_steps / dt_tot, 1),
                 "mode": mode,
                 "dims": f"{ep['ncv']}x{ep['nmv']}",
@@ -5200,8 +5302,20 @@ def main(argv: Optional[list[str]] = None) -> int:
                 "prev_ncv": (int(prev_ncv) if prev_ncv is not None else None),
                 "total_env_steps": int(total_env_steps),
                 "total_grad_steps": int(total_grad_steps),
+                "total_grad_attempts": int(total_grad_attempts),
+                "total_grad_skipped_empty": int(total_grad_skipped_empty),
+                "total_grad_skipped_nonfinite": int(total_grad_skipped_nonfinite),
+                "total_tree_attempts": int(total_tree_attempts),
+                "total_tree_applied": int(total_tree_applied),
+                "total_tree_skipped_empty": int(total_tree_skipped_empty),
+                "total_tree_skipped_nonfinite": int(total_tree_skipped_nonfinite),
+                "total_base_attempts": int(total_base_attempts),
+                "total_base_applied": int(total_base_applied),
+                "total_base_skipped_empty": int(total_base_skipped_empty),
+                "total_base_skipped_nonfinite": int(total_base_skipped_nonfinite),
                 "inherited_env_steps": int(inherited_env_steps),
                 "inherited_grad_steps": int(inherited_grad_steps),
+                "inherited_grad_attempts": int(inherited_grad_attempts),
                 "metrics_high_water_iter": int(it),
                 "rng_states": post_update_rng,
             }
@@ -5227,10 +5341,15 @@ def main(argv: Optional[list[str]] = None) -> int:
                         "elapsed_min": row["elapsed_min"],
                         "env_steps": total_env_steps,
                         "grad_steps": total_grad_steps,
+                        "grad_attempts": total_grad_attempts,
+                        "grad_skipped_empty": total_grad_skipped_empty,
+                        "grad_skipped_nonfinite": total_grad_skipped_nonfinite,
                         "session_env_steps": session_env_steps,
                         "session_grad_steps": session_grad_steps,
+                        "session_grad_attempts": session_grad_attempts,
                         "inherited_env_steps": inherited_env_steps,
                         "inherited_grad_steps": inherited_grad_steps,
+                        "inherited_grad_attempts": inherited_grad_attempts,
                         "best_main": round(best_main, 2) if best_main > -1e8 else -1e9,
                         "best_main_id": best_main_id,
                         "best_dev": round(best_dev, 2) if best_dev > -1e8 else -1e9,
@@ -5281,10 +5400,15 @@ def main(argv: Optional[list[str]] = None) -> int:
                     "elapsed_min": row["elapsed_min"],
                     "env_steps": total_env_steps,
                     "grad_steps": total_grad_steps,
+                    "grad_attempts": total_grad_attempts,
+                    "grad_skipped_empty": total_grad_skipped_empty,
+                    "grad_skipped_nonfinite": total_grad_skipped_nonfinite,
                     "session_env_steps": session_env_steps,
                     "session_grad_steps": session_grad_steps,
+                    "session_grad_attempts": session_grad_attempts,
                     "inherited_env_steps": inherited_env_steps,
                     "inherited_grad_steps": inherited_grad_steps,
+                    "inherited_grad_attempts": inherited_grad_attempts,
                     "dev_main": round(dev_main, 2),
                     "best_dev": round(best_dev, 2) if best_dev > -1e8 else -1e9,
                     "best_dev_id": best_dev_id,
@@ -5386,10 +5510,15 @@ def main(argv: Optional[list[str]] = None) -> int:
                     "elapsed_min": row["elapsed_min"],
                     "env_steps": total_env_steps,
                     "grad_steps": total_grad_steps,
+                    "grad_attempts": total_grad_attempts,
+                    "grad_skipped_empty": total_grad_skipped_empty,
+                    "grad_skipped_nonfinite": total_grad_skipped_nonfinite,
                     "session_env_steps": session_env_steps,
                     "session_grad_steps": session_grad_steps,
+                    "session_grad_attempts": session_grad_attempts,
                     "inherited_env_steps": inherited_env_steps,
                     "inherited_grad_steps": inherited_grad_steps,
+                    "inherited_grad_attempts": inherited_grad_attempts,
                     "complete": ran_full,
                     "main_mean": main_mean_opt,
                     "partial_main_mean": ev_meta["partial_main_mean"],
