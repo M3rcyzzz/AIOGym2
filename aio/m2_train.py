@@ -65,6 +65,7 @@ from aio.dev_val import (
     DEV_VAL_SCORE_MAX,
     DEV_VAL_SPECS,
     DevValCache,
+    bind_dev_val_cache,
     build_ckpt_controller_factory,
     canonicalize_policy_cfg,
     dev_eval_id,
@@ -3346,6 +3347,7 @@ def _resume_dev_selection_state(
             specs=specs,
             unit_scale=unit_scale,
             sim_device=sim_device,
+            amp=bool(amp),
             verbose=verbose,
         )
         del cand_factory
@@ -3772,13 +3774,24 @@ def main(argv: Optional[list[str]] = None) -> int:
     best_main_id = None
     dev_device = "cpu" if args.sim_device == "cpu" else device.type
     dev_scoring_cfg = dev_val_scoring_spec(steps=int(args.dev_val_steps), specs=DEV_VAL_SPECS)
-    best_dev_id = dev_eval_id(
-        steps=int(args.dev_val_steps),
-        specs=DEV_VAL_SPECS,
-        sim_device=dev_device,
-        eval_device=device.type,
-        amp=bool(args.amp),
-    )
+    dev_val_cache = DevValCache(steps=int(args.dev_val_steps))
+    if args.dev_val_every > 0:
+        best_dev_id, _, _ = bind_dev_val_cache(
+            dev_val_cache,
+            device,
+            steps=int(args.dev_val_steps),
+            specs=DEV_VAL_SPECS,
+            sim_device=args.sim_device,
+            amp=bool(args.amp),
+        )
+    else:
+        best_dev_id = dev_eval_id(
+            steps=int(args.dev_val_steps),
+            specs=DEV_VAL_SPECS,
+            sim_device=dev_device,
+            eval_device=device.type,
+            amp=bool(args.amp),
+        )
     start_iter = 0
     best_main = -1e9
     best_dev = -1e9
@@ -3791,7 +3804,6 @@ def main(argv: Optional[list[str]] = None) -> int:
     meta_r: dict[str, Any] = {}
     legacy_best_dev_history: list[dict[str, Any]] = []
     world_pred_migration: Optional[dict[str, Any]] = None
-    dev_val_cache = DevValCache(steps=int(args.dev_val_steps))
     rescore_rows: list[dict[str, Any]] = []
 
     active_resume_mode = "fresh"
@@ -4419,6 +4431,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     steps=int(args.dev_val_steps),
                     cache=dev_val_cache,
                     sim_device=args.sim_device,
+                    amp=bool(args.amp),
                     verbose=True,
                 )
                 dt_dv = time.time() - t_dv0
