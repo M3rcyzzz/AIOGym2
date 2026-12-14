@@ -17,13 +17,19 @@ Coordinate conventions:
         cv_band        = 1 * cv_mask
         cv_tol         = (tol / scale) * cv_mask       (1 for tracked CVs; bandf/scale for zone CVs)
         cv_age         = age (decision steps)
-    - MV quantities are affinely mapped to [-1, 1] over `[mv_lo, mv_hi]`:
-        mv_pos         = 2 * (u - u_lo) / span - 1
-        mv_prev_pos    = 2 * (prev_u - u_lo) / span - 1
-        mv_lo          = -1 * mv_mask
-        mv_hi          = +1 * mv_mask
-        mv_slew        = 2 * min(slew, span) / span    (max reachable single-step travel in [-1, 1])
-        mv_slew_nom    = 2 * slew / span               (nominal action 1.0 increment in [-1, 1])
+    - MV quantities separate geometric width from numerical scale (#325):
+        width          = max(0, u_hi - u_lo)
+        span           = max(width, max(slew / 64, 1e-9))
+        radius         = width / span                  (1 for normal intervals, 0 when pinned)
+        mv_pos         = 2 * (u - u_lo) / span - radius
+        mv_prev_pos    = 2 * (prev_u - u_lo) / span - radius
+        mv_lo          = -radius * mv_mask
+        mv_hi          = +radius * mv_mask
+        mv_slew        = 2 * min(slew, width) / span   (max reachable single-step travel)
+        mv_slew_nom    = 2 * slew / span               (nominal action 1.0 increment)
+      Optional `mv_achieved` / `mv_prev_achieved` use the same `2*(x-u_lo)/span - radius` map.
+      A pinned MV (`u_lo == u_hi`, `radius == 0`) retains `mv_mask == 1`. Pass explicit `units`
+      on both producer and controller (`PublicSpec.units`) for unambiguous round-tripping.
   units="physical" (true engineering / shell units):
     - CV and MV quantities retain their physical/engineering scales; unknown
       measurements (`cv_known == 0`) still mask `cv_value` and `cv_prev` to 0
@@ -544,8 +550,15 @@ def build_obs(
     known_bool = cv_known > 0
     safe_scale = _clamp_min(scale, 1e-12)
     safe_tol = _clamp_min(scale if tol is None else tol, 1e-12)
-    span = _clamp_min(u_hi - u_lo, 1e-9)
-    eff_slew = _minimum(slew, span)
+    # Separate geometric interval width from numerical denominator scale (#325):
+    # span >= max(slew / 64, 1e-9) guarantees idempotence when normalized obs are re-encoded,
+    # exact odd symmetry at pinned single-point boxes (radius = 0), and bit-identical values
+    # on all normal open intervals (width >= slew / 64 -> radius = 1).
+    width = _clamp_min(u_hi - u_lo, 0.0)
+    floor = _clamp_min(slew / 64.0, 1e-9)
+    span = _where(width >= floor, width, floor)
+    radius = width / span
+    eff_slew = _minimum(slew, width)
 
     if units == "normalized":
         cv_value = _where(known_bool, (y - target) / safe_scale, zero_cv) * cv_mask
@@ -557,10 +570,10 @@ def build_obs(
         cv_band = one_cv * cv_mask
         cv_tol = (safe_tol / safe_scale) * cv_mask
         age_out = cv_age * cv_mask
-        mv_pos = (2.0 * (u - u_lo) / span - 1.0) * mv_mask
-        mv_prev_pos = (2.0 * (prev_u - u_lo) / span - 1.0) * mv_mask
-        mv_lo = (-one_mv) * mv_mask
-        mv_hi = one_mv * mv_mask
+        mv_pos = (2.0 * (u - u_lo) / span - radius) * mv_mask
+        mv_prev_pos = (2.0 * (prev_u - u_lo) / span - radius) * mv_mask
+        mv_lo = (-radius) * mv_mask
+        mv_hi = radius * mv_mask
         mv_slew = (2.0 * eff_slew / span) * mv_mask
         mv_slew_nom = (2.0 * slew / span) * mv_mask
     else:
@@ -614,13 +627,13 @@ def build_obs(
     }
     if mv_achieved is not None:
         obs["mv_achieved"] = (
-            ((2.0 * (mv_achieved - u_lo) / span - 1.0) * mv_mask)
+            ((2.0 * (mv_achieved - u_lo) / span - radius) * mv_mask)
             if units == "normalized"
             else (mv_achieved * mv_mask)
         )
     if mv_prev_achieved is not None:
         obs["mv_prev_achieved"] = (
-            ((2.0 * (mv_prev_achieved - u_lo) / span - 1.0) * mv_mask)
+            ((2.0 * (mv_prev_achieved - u_lo) / span - radius) * mv_mask)
             if units == "normalized"
             else (mv_prev_achieved * mv_mask)
         )

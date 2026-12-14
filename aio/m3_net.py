@@ -2586,6 +2586,17 @@ class AIOM3Controller:
                 if b_raw_t.ndim == 1:
                     b_raw_t = b_raw_t[None]
                 mv_bad = (((u_lo_t + 1.0).abs() > 1e-3) | ((u_hi_t - 1.0).abs() > 1e-3)) & (mm_chk > 0.5)
+                if obs.get("mv_slew_nom") is not None:
+                    nom_chk_t = torch.as_tensor(obs["mv_slew_nom"], device=self.device, dtype=torch.float32)
+                    if nom_chk_t.ndim == 1:
+                        nom_chk_t = nom_chk_t[None]
+                    scaled_t = (
+                        ((u_hi_t + u_lo_t).abs() <= 1e-5)
+                        & (u_hi_t >= -1e-6)
+                        & (u_hi_t <= 1.0 + 1e-5)
+                        & ((nom_chk_t - 128.0).abs() < 1e-3)
+                    )
+                    mv_bad = mv_bad & (~scaled_t)
                 cv_bad = ((b_raw_t - 1.0).abs() > 1e-3) & (cm_chk > 0.5)
                 is_norm_row = (~mv_bad.any(dim=-1)) & (~cv_bad.any(dim=-1))
                 cv_age_t = torch.where(is_norm_row.unsqueeze(-1), age_t, age_t / dt_cv)
@@ -2611,8 +2622,15 @@ class AIOM3Controller:
         elif obs.get("mv_achieved") is not None and obs.get("mv_prev_achieved") is not None:
             ach_t = torch.as_tensor(obs["mv_achieved"], device=self.device, dtype=torch.float32)
             pach_t = torch.as_tensor(obs["mv_prev_achieved"], device=self.device, dtype=torch.float32)
-            slew_raw = obs["mv_slew_nom"] if (use_nom and obs.get("mv_slew_nom") is not None) else obs["mv_slew"]
-            slew_t = torch.as_tensor(slew_raw, device=self.device, dtype=torch.float32)
+            slew_t = torch.as_tensor(obs["mv_slew"], device=self.device, dtype=torch.float32)
+            if obs.get("mv_slew_nom") is not None:
+                slew_nom_t = torch.as_tensor(obs["mv_slew_nom"], device=self.device, dtype=torch.float32)
+                if use_nom:
+                    slew_t = slew_nom_t
+                else:
+                    u_lo_d = torch.as_tensor(obs["mv_lo"], device=self.device, dtype=torch.float32)
+                    u_hi_d = torch.as_tensor(obs["mv_hi"], device=self.device, dtype=torch.float32)
+                    slew_t = torch.where((u_hi_d - u_lo_d) <= 0.0, slew_nom_t, slew_t)
             pak_raw = obs.get("mv_prev_ach_known")
             if pak_raw is not None:
                 pak_t = (torch.as_tensor(pak_raw, device=self.device, dtype=torch.float32) > 0.5).to(torch.float32)
