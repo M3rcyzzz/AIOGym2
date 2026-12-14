@@ -31,11 +31,12 @@ Coordinate conventions:
 
 Slot permutation & unpaired masking:
   - `apply_permutation(obs, row_perm, mv_perm)` reorders CV and MV axes and
-    jointly permutes `pairing` along `(-2, -1)` and `gain_sign` along `-1`.
+    jointly permutes `pairing` (and optional `pair_sign`) along `(-2, -1)` and
+    `gain_sign` along `-1`.
   - `unpermute_action(action, mv_perm)` maps a policy's action from the
     permuted public MV order back to the plant's canonical MV order.
-  - `apply_unpaired(obs)` zeroes `pairing` and `gain_sign` for blind-pairing
-    evaluation and training.
+  - `apply_unpaired(obs)` zeroes `pairing`, `gain_sign`, and optional
+    `pair_sign` for blind-pairing evaluation and training.
 """
 from __future__ import annotations
 
@@ -411,14 +412,18 @@ def apply_permutation(
                 out[k] = _gather_last(out[k], mv_perm)
     if row_perm is not None or mv_perm is not None:
         out["pairing"] = _gather_2d(out["pairing"], row_perm, mv_perm)
+        if "pair_sign" in out and out["pair_sign"] is not None:
+            out["pair_sign"] = _gather_2d(out["pair_sign"], row_perm, mv_perm)
     return out  # type: ignore[return-value]
 
 
 def apply_unpaired(obs: Obs) -> Obs:
-    """Return a new Obs with `pairing` and `gain_sign` masked to zero."""
+    """Return a new Obs with `pairing`, `gain_sign`, and optional `pair_sign` masked to zero."""
     out: dict[str, Any] = dict(obs)
     out["pairing"] = _zeros_like(out["pairing"])
     out["gain_sign"] = _zeros_like(out["gain_sign"])
+    if "pair_sign" in out and out["pair_sign"] is not None:
+        out["pair_sign"] = _zeros_like(out["pair_sign"])
     return out  # type: ignore[return-value]
 
 

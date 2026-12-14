@@ -588,9 +588,10 @@ class AIOM3Net(nn.Module):
         lead = pairing.shape[:-2]
         ncv, nmv = pairing.shape[-2], pairing.shape[-1]
         N = ncv + nmv
+        p_mag = pairing.abs()
         ps = pairing.new_zeros(*lead, N, N)
-        ps[..., :ncv, ncv:] = pairing
-        ps[..., ncv:, :ncv] = pairing.transpose(-1, -2)
+        ps[..., :ncv, ncv:] = p_mag
+        ps[..., ncv:, :ncv] = p_mag.transpose(-1, -2)
         return ps
 
     def _embed(
