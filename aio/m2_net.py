@@ -376,7 +376,7 @@ def encode_public_obs_m2(
     log_head_hi_slew = torch.log1p(hh_can)
 
     mv_cols: list[torch.Tensor] = [
-        u_can,
+        u_can.clamp(-4.0, 4.0),
         symlog(du_can * 4.0),
         pa_can,
         slew_norm,

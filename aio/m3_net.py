@@ -153,7 +153,10 @@ class CausalSurpriseModuleM3(nn.Module):
         raw = drift + act_eff + pipe_eff
         valid = cm.float() * has_prev_mask.float()
         dy_hat = self.max_dy * torch.tanh(raw / self.max_dy) * valid
-        e_surp = symlog((dy_obs_pub.float() - dy_hat).clamp(-50.0, 50.0)) * valid
+        dy_obs_f = dy_obs_pub.float()
+        dy_obs_ok = (valid > 0.5) & torch.isfinite(dy_obs_f)
+        dy_obs_safe = torch.where(dy_obs_ok, dy_obs_f, torch.zeros_like(dy_obs_f))
+        e_surp = torch.where(dy_obs_ok, symlog((dy_obs_safe - dy_hat).clamp(-50.0, 50.0)), torch.zeros_like(dy_hat))
         surp_in = torch.stack((e_surp, e_surp.abs(), dy_hat), dim=-1).to(dt)
         delta_h = self.surp_out(surp_in) * valid.to(dt)[..., None]
         return delta_h, dy_hat, e_surp
@@ -1089,14 +1092,18 @@ class OnlineBeliefModuleM3(nn.Module):
                 band_cur = torch.ones_like(y_cur)
             y_rec_end = st0.y_rec_last.to(device=dev, dtype=torch.float32)
             val_ok = torch.isfinite(y_cur) & torch.isfinite(band_cur)
+            y_cur = torch.where(val_ok, y_cur, torch.zeros_like(y_cur))
+            band_cur = torch.where(val_ok, band_cur, torch.ones_like(band_cur))
         else:
             # Exact linear reconstruction by inverting single-step symlog BEFORE summing (#298)
-            dy_inv_ok = dy_obs.abs() < 11.9
-            dy_lin_arr = _inv_symlog(dy_obs) * (is_arrival & dy_inv_ok).float()
+            dy_inv_ok = torch.isfinite(dy_obs) & (dy_obs.abs() < 11.9)
+            dy_obs_safe = torch.where(dy_inv_ok, dy_obs, torch.zeros_like(dy_obs))
+            dy_lin_arr = _inv_symlog(dy_obs_safe) * (is_arrival & dy_inv_ok).float()
             y_cur = st0.y_rec_last.to(device=dev, dtype=torch.float32)[:, None] + dy_lin_arr.cumsum(dim=1)
             band_cur = torch.ones_like(y_cur)
             y_rec_end = y_cur[:, -1]
-            val_ok = dy_inv_ok
+            val_ok = dy_inv_ok & torch.isfinite(y_cur)
+            y_cur = torch.where(val_ok, y_cur, torch.zeros_like(y_cur))
 
         H = BELIEF_RING_H
         if cv_frame_id is not None:
@@ -1112,7 +1119,7 @@ class OnlineBeliefModuleM3(nn.Module):
         pvalid_all = torch.cat((st0.pred_valid_ring.to(device=dev, dtype=torch.float32), cm_f), dim=1)
         pband_all = torch.cat((st0.pred_band_ring.to(device=dev, dtype=torch.float32), band_cur), dim=1)
         pframe_all = torch.cat((st0.pred_frame_ring.to(device=dev, dtype=torch.long), frame_cur), dim=1)
-        p1_lin_cur = _inv_symlog(pred_dy[..., 0]) * band_cur * cm_f
+        p1_lin_cur = _inv_symlog(pred_dy[..., 0].clamp(-6.0, 6.0)) * band_cur * cm_f
         p1lin_all = torch.cat((st0.pred_step1_lin_ring.to(device=dev, dtype=torch.float32), p1_lin_cur), dim=1)
 
         arr_store_ok = is_arrival & val_ok
@@ -1149,7 +1156,7 @@ class OnlineBeliefModuleM3(nn.Module):
             same_frame_h = (orig_frame == frame_cur) & (pf_h == frame_cur)
             ok_h = in_ring & has_orig & (v_h > 0.5) & same_frame_h
             actual_h = symlog(((y_cur - y_orig) / b_h).clamp(-20.0, 20.0))
-            err_h = symlog((actual_h - p_h).clamp(-50.0, 50.0)) * ok_h.float()
+            err_h = torch.where(ok_h, symlog((actual_h - p_h).clamp(-50.0, 50.0)), torch.zeros_like(p_h))
             errs_exact.append(err_h)
             oks_exact.append(ok_h)
 
@@ -1194,7 +1201,7 @@ class OnlineBeliefModuleM3(nn.Module):
 
         actual_sp = symlog(((y_cur - y_prev) / b_prev).clamp(-20.0, 20.0))
         pred_sp = symlog((pred_sum_lin / b_prev).clamp(-20.0, 20.0))
-        err_sp = symlog((actual_sp - pred_sp).clamp(-50.0, 50.0)) * ok_sparse.float()
+        err_sp = torch.where(ok_sparse, symlog((actual_sp - pred_sp).clamp(-50.0, 50.0)), torch.zeros_like(pred_sp))
 
         e_1 = torch.where(ok_sparse & (gap_prev <= 2), err_sp, e_1)
         e_4 = torch.where(ok_sparse & (gap_prev > 2) & (gap_prev <= 8), err_sp, e_4)
