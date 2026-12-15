@@ -1,13 +1,14 @@
 """Opt-in offline shadow-mode handoff audit, model-free PI handback necessary-condition envelope,
-and 3-way (Original PI vs Direct-OP vs Supervisory SP) dead-time flow-loop comparison (#379).
+monotone counterfactual exclusion, scale/unit sensitivity preview, and 4-way dead-time flow-loop
+comparison (#379, #381, #382, #383, #384).
 
 STRICT SCOPE & DEPLOYMENT BOUNDARY:
   - Offline pre-commissioning / shadow-mode advisory and evaluation utility ONLY.
   - NEVER imported or called by pure-neural deploy controllers (`AIOM2Controller` / `AIOM3Controller`).
   - Explicitly distinguishes NECESSARY exclusion conditions from SUFFICIENT pass certificates
     (`is_sufficient_pass_certificate` is ALWAYS `False` for open-loop / model-free checks).
-  - Never chains unexecuted shadow commands against historical PV beyond a caller-certified minimum
-    transport delay (preventing fake closed-loop extrapolation).
+  - Never silently rewrites user scale/tol/tracking/rate configs or fabricates closed-loop replay
+    past a caller-certified minimum transport delay.
   - Imposes NO hidden universal handback thresholds (all site contract tolerances `a`, `c`, `n`,
     receiver type, and integrator init MUST be declared explicitly by the caller).
 """
@@ -15,14 +16,14 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any, Callable, Literal, Optional, Sequence
+from typing import Any, Callable, Literal, Mapping, Optional, Sequence
 
 import numpy as np
 
 
 @dataclass(frozen=True)
 class HandbackContract:
-    """Explicit site handback contract for one-shot external write -> receiving PI handback (#379).
+    """Explicit site handback contract for one-shot external write -> receiving PI handback (#379, #382).
 
     No universal site defaults are assumed for `recovery_horizon_steps`, `pv_band_halfwidth`, or
     `op_return_halfwidth`: every site must state its own acceptance criteria explicitly.
@@ -45,6 +46,39 @@ class HandbackContract:
     slew_per_step: Optional[float] = None
 
 
+@dataclass(frozen=True)
+class SupervisoryTickContext:
+    """Explicit timestamped context passed to supervisory SP policies (#384).
+
+    Eliminates ambiguity between the fast 1s measurement (`previous_measurement_1s`, `t - 1`) and
+    the previous supervisory decision measurement (`previous_decision_measurement`, `t - dt`).
+    For AIO models (`dt = supervisory_dt_s`), `previous` MUST be wired to `previous_decision_measurement`
+    so `(pv - previous) / dt` reflects the true decision-interval rate of change.
+    """
+
+    step: int
+    time_s: float
+    supervisory_dt_s: float
+    pv: float
+    previous_measurement_1s: float
+    previous_measurement_1s_time_s: float
+    previous_decision_measurement: float
+    previous_decision_time_s: float
+    external_sp: float
+    previous_decision_external_sp: float
+    inner_sp_current: float
+    previous_decision_inner_sp: float
+    inner_sp_lo: float
+    inner_sp_hi: float
+    inner_sp_physical_lo: float
+    inner_sp_physical_hi: float
+    slew_sp: float
+
+
+def _clip_val(x: float, lo: float, hi: float) -> float:
+    return float(min(hi, max(lo, x)))
+
+
 def check_pi_handback_necessary_envelope(
     *,
     contract: HandbackContract,
@@ -52,20 +86,23 @@ def check_pi_handback_necessary_envelope(
     e0: float,
     old_op: Optional[float] = None,
 ) -> dict[str, Any]:
-    """Evaluate model-free necessary handback condition for a single external command `v0_proposed` (#379).
+    """Evaluate model-free necessary handback condition for a single external command `v0_proposed` (#379, #382).
 
-    For a velocity-form PI receiver `dv[k] = kp*(e[k] - e[k-1]) + ki*e[k]` starting at `v[0] = v0`
-    (`receiver="velocity_pi_track_external"`), telescoping sums yield the exact model-free identity:
-        `v[n] = v0 - kp*e0 + kp*e[n] + ki * sum_{k=1..n} e[k]`
-    Hence if `|e[k]| <= a` for all `k = 1..n`, every reachable `v[n]` MUST satisfy:
-        `|v[n] - (v0 - kp*e0)| <= (kp + n*ki) * a`
-    without relying on any process model, future PV prediction, or dead-time estimate.
-
-    IMPORTANT:
-      - Violating this envelope proves the joint `(PV in ±a, OP returns to b ± c within n steps)` goal is
-        mathematically IMPOSSIBLE under the declared receiver (valid pre-issuance exclusion filter).
-      - Passing this envelope is ONLY a necessary condition (`is_sufficient_pass_certificate = False`);
-        it does NOT guarantee the real plant will achieve the goal.
+    Handles BOTH in-band (`|e0| <= a`) AND out-of-band (`|e0| > a`) handback cleanly (#382):
+      - Conservative limit-inactivity certification uses `B = max(|e0|, a) + a` (never assuming `|e0| <= a`!):
+        rate headroom `slew - (kp_hi * B + ki_hi * a + drift) > 0` and box headroom
+        `min(v0 - op_lo, op_hi - v0) - v_tol - (kp_hi * B + n * ki_hi * a + n * drift) > 0`.
+      - When `limits_guaranteed_inactive` is True, the exact unclipped telescoping PI envelope applies.
+      - When `limits_guaranteed_inactive` is False:
+          * For `n == 1`: computes the EXACT clipped reachable interval `[v1(-a), v1(+a)]` under
+            step-increment clipping (`±slew`) followed by output box clipping (`[op_lo, op_hi]`),
+            plus exact worst-case robust clipped interval over `(kp, ki, v0_tol, drift)` corners!
+          * For `n >= 2`: refuses to reject via the unclipped linear formula (`verdict =
+            "indeterminate_limits_may_activate"`, `necessary_condition_violated = False`) while
+            exposing `linear_unclipped_reachable_interval` strictly as an informational reference.
+      - For `receiver == "velocity_pi_keep_integrator"`, separates unclipped PI desired reverse jump
+        (`desired_reverse_jump_lb`) from actuator-feasible jump (`actuated_reverse_jump_lb`).
+      - ALWAYS sets `is_sufficient_pass_certificate = False`.
     """
     n = int(contract.recovery_horizon_steps)
     a = float(contract.pv_band_halfwidth)
@@ -75,6 +112,9 @@ def check_pi_handback_necessary_envelope(
     ki = float(contract.ki)
     v0 = float(v0_proposed)
     e0_f = float(e0)
+    op_lo = float(contract.op_lo)
+    op_hi = float(contract.op_hi)
+    slew = float(contract.slew_per_step) if contract.slew_per_step is not None else None
 
     if n < 1:
         raise ValueError(f"recovery_horizon_steps must be >= 1, got {n}")
@@ -84,31 +124,47 @@ def check_pi_handback_necessary_envelope(
         raise ValueError(f"op_return_halfwidth must be >= 0, got {c}")
     if kp < 0.0 or ki < 0.0:
         raise ValueError(f"PI gains must be non-negative, got kp={kp}, ki={ki}")
+    if slew is not None and slew < 0.0:
+        raise ValueError(f"slew_per_step must be >= 0, got {slew}")
 
     kp_lo = kp * max(0.0, 1.0 - float(contract.kp_rel_unc))
     kp_hi = kp * (1.0 + max(0.0, float(contract.kp_rel_unc)))
+    ki_lo = ki * max(0.0, 1.0 - float(contract.ki_rel_unc))
     ki_hi = ki * (1.0 + max(0.0, float(contract.ki_rel_unc)))
     v_tol = max(0.0, float(contract.v0_abs_tol))
     drift_step = max(0.0, float(contract.drift_per_step))
+    out_of_band_at_handoff = bool(abs(e0_f) > a + 1e-12)
 
     if contract.receiver == "velocity_pi_keep_integrator":
         if old_op is None:
             raise ValueError("old_op is required when receiver='velocity_pi_keep_integrator'")
-        jump_lb = max(0.0, abs(v0 - float(old_op)) - kp * (abs(e0_f) + a) - ki * a)
-        jump_lb_robust = max(
+        old_f = float(old_op)
+        jump_des = max(0.0, abs(v0 - old_f) - kp * (abs(e0_f) + a) - ki * a)
+        jump_des_rob = max(
             0.0,
-            abs(v0 - float(old_op)) - v_tol - kp_hi * (abs(e0_f) + a) - ki_hi * a - drift_step,
+            abs(v0 - old_f) - v_tol - kp_hi * (abs(e0_f) + a) - ki_hi * a - drift_step,
         )
+        max_act_step = max(0.0, op_hi - op_lo)
+        if slew is not None:
+            max_act_step = min(max_act_step, slew)
+        jump_act = min(jump_des, max_act_step)
+        jump_act_rob = min(jump_des_rob, max_act_step)
         return {
             "receiver": contract.receiver,
             "recovery_target": contract.recovery_target,
+            "verdict": "keep_integrator_jump_diagnostic",
+            "out_of_band_at_handoff": out_of_band_at_handoff,
             "necessary_condition_violated": False,
             "robust_violated": False,
             "robust_drift_violated": False,
             "is_sufficient_pass_certificate": False,
-            "next_step_reverse_jump_lb": float(jump_lb),
-            "next_step_reverse_jump_lb_robust": float(jump_lb_robust),
-            "admissible_v0_interval": (float(contract.op_lo), float(contract.op_hi)),
+            "next_step_reverse_jump_lb": float(jump_des),
+            "next_step_reverse_jump_lb_robust": float(jump_des_rob),
+            "desired_reverse_jump_lb": float(jump_des),
+            "desired_reverse_jump_lb_robust": float(jump_des_rob),
+            "actuated_reverse_jump_lb": float(jump_act),
+            "actuated_reverse_jump_lb_robust": float(jump_act_rob),
+            "admissible_v0_interval": (op_lo, op_hi),
         }
 
     if contract.receiver != "velocity_pi_track_external":
@@ -118,71 +174,348 @@ def check_pi_handback_necessary_envelope(
         return {
             "receiver": contract.receiver,
             "recovery_target": "pv_only",
+            "verdict": "pv_only_no_op_return_constraint",
+            "out_of_band_at_handoff": out_of_band_at_handoff,
             "necessary_condition_violated": False,
             "robust_violated": False,
             "robust_drift_violated": False,
             "is_sufficient_pass_certificate": False,
-            "admissible_v0_interval": (float(contract.op_lo), float(contract.op_hi)),
+            "admissible_v0_interval": (op_lo, op_hi),
         }
 
+    # Exact linear unclipped reference envelope
     center = b + kp * e0_f
     allowance = c + (kp + n * ki) * a
     dist = abs(v0 - center)
-    gap = dist - allowance
-    violated = bool(gap > 1e-10)
+    linear_gap = dist - allowance
+    op_center_after_e0 = v0 - kp * e0_f
+    reach = (kp + n * ki) * a
+    linear_reachable = (float(op_center_after_e0 - reach), float(op_center_after_e0 + reach))
 
-    # Worst-case (most favorable to passing) over kp in [kp_lo, kp_hi] and ki_hi
-    # Minimize |v0 - b - kp_u * e0| - (kp_u + n * ki_hi) * a over kp_u in [kp_lo, kp_hi] (piecewise linear -> check endpoints + kink)
-    cand_kps = [kp_lo, kp_hi]
-    if abs(e0_f) > 1e-15:
-        kp_zero = (v0 - b) / e0_f
-        if kp_lo <= kp_zero <= kp_hi:
-            cand_kps.append(kp_zero)
-    robust_gap = min(
-        abs(v0 - b - k_u * e0_f) - c - (k_u + n * ki_hi) * a - v_tol
-        for k_u in cand_kps
-    )
-    robust_drift_gap = robust_gap - drift_step * n
+    # Conservative limit-inactivity check valid for BOTH |e0| <= a AND |e0| > a (#382)!
+    B_err = max(abs(e0_f), a) + a
+    headroom = min(v0 - op_lo, op_hi - v0) - v_tol - (kp_hi * B_err + n * ki_hi * a + drift_step * n)
+    rate_ok = True
+    if slew is not None:
+        rate_ok = (slew - (kp_hi * B_err + ki_hi * a + drift_step)) > 0.0
+    limits_inactive = bool(headroom > 0.0 and rate_ok)
 
     if ki > 0.0:
         earliest = max(1, int(math.ceil((dist - c - kp * a - 1e-10) / (ki * a)))) if dist > c + kp * a + 1e-10 else 1
         min_iae = max(0.0, (dist - c - kp * a) / ki)
     else:
-        earliest = 1 if not violated else (n + 1)
-        min_iae = float("inf") if violated else 0.0
+        earliest = 1 if linear_gap <= 1e-10 else (n + 1)
+        min_iae = float("inf") if linear_gap > 1e-10 else 0.0
     denom_peak = kp + n * ki
     min_pv_peak = (max(0.0, dist - c) / denom_peak) if denom_peak > 0.0 else (float("inf") if dist > c else 0.0)
 
-    # Check whether OP box and rate limits are strictly inactive along any in-band trajectory
-    headroom = min(v0 - float(contract.op_lo), float(contract.op_hi) - v0) - v_tol - (2.0 * kp_hi + n * ki_hi) * a - drift_step * n
-    rate_ok = True
-    if contract.slew_per_step is not None:
-        rate_ok = (float(contract.slew_per_step) - (2.0 * kp_hi + ki_hi) * a - drift_step) > 0.0
-    limits_inactive = bool(headroom > 0.0 and rate_ok)
+    if limits_inactive:
+        violated = bool(linear_gap > 1e-10)
+        cand_kps = [kp_lo, kp_hi]
+        if abs(e0_f) > 1e-15:
+            kp_zero = (v0 - b) / e0_f
+            if kp_lo <= kp_zero <= kp_hi:
+                cand_kps.append(kp_zero)
+        robust_gap = min(
+            abs(v0 - b - k_u * e0_f) - c - (k_u + n * ki_hi) * a - v_tol
+            for k_u in cand_kps
+        )
+        robust_drift_gap = robust_gap - drift_step * n
+        return {
+            "receiver": contract.receiver,
+            "recovery_target": contract.recovery_target,
+            "verdict": "excluded_impossible" if violated else "not_excluded_necessary_only",
+            "out_of_band_at_handoff": out_of_band_at_handoff,
+            "necessary_condition_violated": violated,
+            "robust_violated": bool(robust_gap > 1e-10),
+            "robust_drift_violated": bool(robust_drift_gap > 1e-10),
+            "is_sufficient_pass_certificate": False,
+            "limits_guaranteed_inactive": True,
+            "center": float(center),
+            "allowance": float(allowance),
+            "gap": float(linear_gap),
+            "robust_gap": float(robust_gap),
+            "robust_drift_gap": float(robust_drift_gap),
+            "admissible_v0_interval": (float(center - allowance), float(center + allowance)),
+            "reachable_op_interval": linear_reachable,
+            "linear_unclipped_reachable_interval": linear_reachable,
+            "earliest_possible_return_step": int(earliest),
+            "min_pv_peak_for_return": float(min_pv_peak),
+            "min_cumulative_iae": float(min_iae),
+        }
 
-    # Closest reachable OP to target b within n steps under |e| <= a (nominal)
-    op_center_after_e0 = v0 - kp * e0_f
-    reach = (kp + n * ki) * a
-    reachable_op_interval = (op_center_after_e0 - reach, op_center_after_e0 + reach)
+    # Limits MAY activate: exact clipped evaluation for n == 1, indeterminate for n >= 2 (#382)!
+    if n == 1:
+        def _v1_clipped(v0_c: float, kp_c: float, ki_c: float, e1_c: float, dr_c: float) -> float:
+            du_raw = kp_c * (e1_c - e0_f) + ki_c * e1_c + dr_c
+            du_eff = _clip_val(du_raw, -slew, slew) if slew is not None else du_raw
+            return _clip_val(v0_c + du_eff, op_lo, op_hi)
 
+        v1_lo = _v1_clipped(v0, kp, ki, -a, 0.0)
+        v1_hi = _v1_clipped(v0, kp, ki, +a, 0.0)
+        if v1_lo > v1_hi:
+            v1_lo, v1_hi = v1_hi, v1_lo
+        gap_n1 = max((b - c) - v1_hi, v1_lo - (b + c))
+        viol_n1 = bool(gap_n1 > 1e-10)
+
+        rob_vals = [
+            _v1_clipped(v0 + sv, k_c, i_c, se, 0.0)
+            for sv in (-v_tol, v_tol)
+            for k_c in (kp_lo, kp_hi)
+            for i_c in (ki_lo, ki_hi)
+            for se in (-a, a)
+        ]
+        rob_lo, rob_hi = min(rob_vals), max(rob_vals)
+        rob_gap_n1 = max((b - c) - rob_hi, rob_lo - (b + c))
+
+        rd_vals = [
+            _v1_clipped(v0 + sv, k_c, i_c, se, sd)
+            for sv in (-v_tol, v_tol)
+            for k_c in (kp_lo, kp_hi)
+            for i_c in (ki_lo, ki_hi)
+            for se in (-a, a)
+            for sd in (-drift_step, drift_step)
+        ]
+        rd_lo, rd_hi = min(rd_vals), max(rd_vals)
+        rd_gap_n1 = max((b - c) - rd_hi, rd_lo - (b + c))
+
+        return {
+            "receiver": contract.receiver,
+            "recovery_target": contract.recovery_target,
+            "verdict": "excluded_impossible_exact_n1_clipped" if viol_n1 else "not_excluded_exact_n1_clipped",
+            "out_of_band_at_handoff": out_of_band_at_handoff,
+            "necessary_condition_violated": viol_n1,
+            "robust_violated": bool(rob_gap_n1 > 1e-10),
+            "robust_drift_violated": bool(rd_gap_n1 > 1e-10),
+            "is_sufficient_pass_certificate": False,
+            "limits_guaranteed_inactive": False,
+            "center": float(center),
+            "allowance": float(allowance),
+            "gap": float(gap_n1),
+            "robust_gap": float(rob_gap_n1),
+            "robust_drift_gap": float(rd_gap_n1),
+            "admissible_v0_interval": None,
+            "reachable_op_interval": (float(v1_lo), float(v1_hi)),
+            "robust_reachable_op_interval": (float(rob_lo), float(rob_hi)),
+            "linear_unclipped_reachable_interval": linear_reachable,
+            "earliest_possible_return_step": 1 if not viol_n1 else 2,
+            "min_pv_peak_for_return": None,
+            "min_cumulative_iae": None,
+        }
+
+    # n >= 2 with potentially active saturation: DO NOT falsely reject using the unclipped linear bound!
     return {
         "receiver": contract.receiver,
         "recovery_target": contract.recovery_target,
-        "necessary_condition_violated": violated,
-        "robust_violated": bool(robust_gap > 1e-10),
-        "robust_drift_violated": bool(robust_drift_gap > 1e-10),
+        "verdict": "indeterminate_limits_may_activate",
+        "out_of_band_at_handoff": out_of_band_at_handoff,
+        "necessary_condition_violated": False,
+        "robust_violated": False,
+        "robust_drift_violated": False,
         "is_sufficient_pass_certificate": False,
-        "limits_guaranteed_inactive": limits_inactive,
+        "limits_guaranteed_inactive": False,
         "center": float(center),
         "allowance": float(allowance),
-        "gap": float(gap),
-        "robust_gap": float(robust_gap),
-        "robust_drift_gap": float(robust_drift_gap),
-        "admissible_v0_interval": (float(center - allowance), float(center + allowance)),
-        "reachable_op_interval": (float(reachable_op_interval[0]), float(reachable_op_interval[1])),
-        "earliest_possible_return_step": int(earliest),
-        "min_pv_peak_for_return": float(min_pv_peak),
-        "min_cumulative_iae": float(min_iae),
+        "gap": None,
+        "robust_gap": None,
+        "robust_drift_gap": None,
+        "admissible_v0_interval": None,
+        "reachable_op_interval": None,
+        "linear_unclipped_reachable_interval": linear_reachable,
+        "earliest_possible_return_step": None,
+        "min_pv_peak_for_return": None,
+        "min_cumulative_iae": None,
+    }
+
+
+def check_monotone_counterfactual_exclusion(
+    *,
+    logged_u_window: Sequence[float] | np.ndarray,
+    logged_y_end_window: Sequence[float] | np.ndarray,
+    proposed_u: float,
+    goal: float,
+    tol: float,
+    delta_u: float = 1.0,
+    delta_y: float = 1.0,
+    delivery_horizon_s: float = 150.0,
+    sustained_compliance_window_s: float = 0.0,
+    max_commands_allowed: int = 1,
+    direct_acting: bool = True,
+) -> dict[str, Any]:
+    """Model-free monotone counterfactual exclusion on real logged open-loop step history (#381).
+
+    Under monotone input->output response (same initial state, prior history, and disturbances):
+      - Direct-acting (`direct_acting=True`): if `proposed_u + delta_u <= min(logged_u_window)`
+        and `max(logged_y_end_window) + delta_y < goal - tol`, the proposed command is too low to
+        reach `[goal - tol, goal + tol]` at `delivery_horizon_s` (`excluded_too_low=True`).
+        Symmetrically, if `proposed_u - delta_u >= max(logged_u_window)` and
+        `min(logged_y_end_window) - delta_y > goal + tol`, it is too high (`excluded_too_high=True`).
+      - Reverse-acting (`direct_acting=False`) flips input inequality signs cleanly.
+    Survival (`excluded=False`) is NEVER a pass certificate (`is_sufficient_pass_certificate=False`).
+    """
+    u_arr = np.asarray(logged_u_window, dtype=np.float64).reshape(-1)
+    y_arr = np.asarray(logged_y_end_window, dtype=np.float64).reshape(-1)
+    if u_arr.size == 0 or y_arr.size == 0:
+        raise ValueError("logged_u_window and logged_y_end_window must be non-empty")
+    u_min, u_max = float(np.min(u_arr)), float(np.max(u_arr))
+    y_min, y_max = float(np.min(y_arr)), float(np.max(y_arr))
+    du = max(0.0, float(delta_u))
+    dy = max(0.0, float(delta_y))
+    g = float(goal)
+    t = max(0.0, float(tol))
+    u_new = float(proposed_u)
+
+    if direct_acting:
+        u_strictly_below = (u_new + du) <= u_min + 1e-12
+        u_strictly_above = (u_new - du) >= u_max - 1e-12
+        ex_low = bool(u_strictly_below and (y_max + dy < g - t - 1e-9))
+        ex_high = bool(u_strictly_above and (y_min - dy > g + t + 1e-9))
+        bound_val = (y_max + dy) if u_strictly_below else ((y_min - dy) if u_strictly_above else None)
+        bound_kind = "upper" if u_strictly_below else ("lower" if u_strictly_above else "uncomparable")
+    else:
+        u_strictly_below = (u_new + du) <= u_min + 1e-12
+        u_strictly_above = (u_new - du) >= u_max - 1e-12
+        ex_high = bool(u_strictly_below and (y_min - dy > g + t + 1e-9))
+        ex_low = bool(u_strictly_above and (y_max + dy < g - t - 1e-9))
+        bound_val = (y_min - dy) if u_strictly_below else ((y_max + dy) if u_strictly_above else None)
+        bound_kind = "lower" if u_strictly_below else ("upper" if u_strictly_above else "uncomparable")
+
+    err_lb = (
+        max(0.0, (g - t) - (y_max + dy)) if ex_low
+        else (max(0.0, (y_min - dy) - (g + t)) if ex_high else 0.0)
+    )
+    return {
+        "excluded": bool(ex_low or ex_high),
+        "excluded_too_low": ex_low,
+        "excluded_too_high": ex_high,
+        "is_sufficient_pass_certificate": False,
+        "bound_kind": bound_kind,
+        "monotone_cv_bound": bound_val,
+        "band_miss_lower_bound": float(err_lb),
+        "logged_u_envelope": (u_min, u_max),
+        "logged_y_end_envelope": (y_min, y_max),
+        "delivery_horizon_s": float(delivery_horizon_s),
+        "sustained_compliance_window_s": float(sustained_compliance_window_s),
+        "max_commands_allowed": int(max_commands_allowed),
+    }
+
+
+def preview_missing_target_history_sensitivity(
+    *,
+    proposals_by_proxy: Mapping[str, float],
+    current_u: float,
+    logged_u_window: Optional[Sequence[float] | np.ndarray] = None,
+    logged_y_end_window: Optional[Sequence[float] | np.ndarray] = None,
+    goal: Optional[float] = None,
+    tol: Optional[float] = None,
+    delta_u: float = 1.0,
+    delta_y: float = 1.0,
+) -> dict[str, Any]:
+    """Audit sensitivity to missing historical setpoints without fabricating a fake past order (#381)."""
+    if not proposals_by_proxy:
+        raise ValueError("proposals_by_proxy must be non-empty")
+    u0 = float(current_u)
+    per_proxy: dict[str, dict[str, Any]] = {}
+    signs: set[int] = set()
+    for name, val in proposals_by_proxy.items():
+        v = float(val)
+        du = v - u0
+        sgn = 1 if du > 1e-9 else (-1 if du < -1e-9 else 0)
+        if sgn != 0:
+            signs.add(sgn)
+        entry: dict[str, Any] = {"proposed_u": v, "delta_u": du, "direction": sgn}
+        if logged_u_window is not None and logged_y_end_window is not None and goal is not None and tol is not None:
+            entry["monotone_check"] = check_monotone_counterfactual_exclusion(
+                logged_u_window=logged_u_window,
+                logged_y_end_window=logged_y_end_window,
+                proposed_u=v,
+                goal=goal,
+                tol=tol,
+                delta_u=delta_u,
+                delta_y=delta_y,
+            )
+        per_proxy[str(name)] = entry
+    vals = [float(v) for v in proposals_by_proxy.values()]
+    return {
+        "historical_target_status": "missing_unrecorded",
+        "sign_sensitive_to_missing_target_proxy": bool(len(signs) > 1),
+        "proposal_spread": float(max(vals) - min(vals)),
+        "per_proxy": per_proxy,
+        "is_sufficient_pass_certificate": False,
+    }
+
+
+def preview_scale_and_unit_sensitivity(
+    *,
+    policy_first_move_fn: Callable[[float, float, float], float],
+    step_delta: float,
+    scale: float,
+    tol: float,
+    range_lo: float,
+    range_hi: float,
+    tracking: bool = True,
+    zone: bool = False,
+    actuator_resolution: float = 0.05,
+    unit_check_mult: Optional[float] = 0.01,
+) -> dict[str, Any]:
+    """Pre-commissioning preview of `scale` vs `tol` vs instrument span and unit invariance (#383).
+
+    `policy_first_move_fn(delta_sp, scale_val, mult)` receives `(delta_sp * mult, scale * mult, mult)` and
+    must return the first-step actuator increment converted back to ORIGINAL engineering units!
+    NEVER modifies user settings silently; surfaces `step_in_scales`, `up/idle/down` moves (absolute and
+    relative to `idle`), and unit-rescaling consistency so misconfigured full-span `scale` is caught before go-live.
+    """
+    sc = float(scale)
+    t_val = float(tol)
+    span = float(range_hi) - float(range_lo)
+    d_sp = float(step_delta)
+    if sc <= 0.0:
+        raise ValueError(f"scale must be > 0, got {sc}")
+    if span <= 0.0:
+        raise ValueError(f"range_hi must exceed range_lo, got [{range_lo}, {range_hi}]")
+
+    step_in_scales = abs(d_sp) / sc
+    scale_to_span = sc / span
+    up_mv = float(policy_first_move_fn(+d_sp, sc, 1.0))
+    idle_mv = float(policy_first_move_fn(0.0, sc, 1.0))
+    down_mv = float(policy_first_move_fn(-d_sp, sc, 1.0))
+
+    unit_max_diff: Optional[float] = None
+    if unit_check_mult is not None and float(unit_check_mult) > 0.0:
+        m = float(unit_check_mult)
+        up_m = float(policy_first_move_fn(+d_sp, sc, m))
+        idle_m = float(policy_first_move_fn(0.0, sc, m))
+        down_m = float(policy_first_move_fn(-d_sp, sc, m))
+        unit_max_diff = float(max(abs(up_mv - up_m), abs(idle_mv - idle_m), abs(down_mv - down_m)))
+
+    warning = ""
+    if tracking and step_in_scales < 0.25:
+        warning = (
+            f"step_delta ({d_sp:g}) is only {step_in_scales:.4g}x scale ({sc:g}); "
+            "verify that `scale` is the tracking/error band rather than full instrument span."
+        )
+
+    role_label = "tracking_and_zone" if (tracking and zone) else ("tracking" if tracking else ("zone_only" if zone else "idle"))
+    return {
+        "role": role_label,
+        "scale": sc,
+        "tol": t_val,
+        "instrument_span": span,
+        "step_delta": d_sp,
+        "step_in_scales": float(step_in_scales),
+        "scale_to_span_ratio": float(scale_to_span),
+        "warning": warning,
+        "up_move": up_mv,
+        "idle_move": idle_mv,
+        "down_move": down_mv,
+        "up_relative_to_idle": float(up_mv - idle_mv),
+        "down_relative_to_idle": float(down_mv - idle_mv),
+        "actuator_resolution": float(actuator_resolution),
+        "up_exceeds_resolution": bool(abs(up_mv) > float(actuator_resolution)),
+        "down_exceeds_resolution": bool(abs(down_mv) > float(actuator_resolution)),
+        "unit_rescale_max_diff": unit_max_diff,
+        "config_mutated": False,
+        "is_sufficient_pass_certificate": False,
     }
 
 
@@ -199,17 +532,7 @@ def audit_shadow_handoff_windows(
     calm_lookback: int = 30,
     calm_pv_tol: float = 2.0,
 ) -> dict[str, Any]:
-    """Audit shadow-mode proposals against real logged OP without fabricating a fake closed loop (#379).
-
-    Args:
-      sp, pv, op: 1-D logged arrays of equal length `T`.
-      starts: candidate 0-based handoff indices `t` (with `t >= 1` and `t + horizon_steps <= T`).
-      proposed_op_windows: array of shape `(M, 1 + horizon_steps)` where column 0 is `op[t - 1]` and
-        columns `1..horizon_steps` are shadow-proposed OPs `[op_cand[t], ..., op_cand[t + horizon_steps - 1]]`.
-      horizon_steps: number of shadow steps to compare (`1` = model-free first-move comparison; `> 1` requires
-        `horizon_steps <= verified_min_dead_time_steps` so historical PV is never extrapolated past dead time).
-      verified_min_dead_time_steps: caller-certified minimum transport delay in steps (>= 1).
-    """
+    """Audit shadow-mode proposals against real logged OP without fabricating a fake closed loop (#379)."""
     sp_a = np.asarray(sp, dtype=np.float64).reshape(-1)
     pv_a = np.asarray(pv, dtype=np.float64).reshape(-1)
     op_a = np.asarray(op, dtype=np.float64).reshape(-1)
@@ -240,7 +563,6 @@ def audit_shadow_handoff_windows(
     orig_first = np.abs(actual[:, 1] - actual[:, 0])
     cand_first = np.abs(prop[:, 1] - prop[:, 0])
 
-    # Classify unchanged-SP & calm windows
     sp_unchanged = np.array([
         np.ptp(sp_a[max(0, t - calm_lookback) : min(len(sp_a), t + H)]) == 0.0 for t in st_idx
     ], dtype=bool)
@@ -294,7 +616,8 @@ def audit_shadow_handoff_windows(
 def compare_flow_loop_three_way(
     *,
     direct_op_policy: Callable[[float, float, float, float, int], float],
-    supervisory_sp_policy: Callable[[float, float, float, float, int], float],
+    supervisory_sp_policy: Optional[Callable[[float, float, float, float, int], float]] = None,
+    supervisory_sp_policy_ctx: Optional[Callable[[SupervisoryTickContext], float]] = None,
     kp: float = 0.05,
     ki: float = 0.01,
     plant_gain: float = 1.6,
@@ -304,23 +627,60 @@ def compare_flow_loop_three_way(
     slew_op: float = 2.0,
     slew_sp: float = 4.0,
     supervisory_dt: int = 3,
+    sp_inner_lo: float = 0.0,
+    sp_inner_hi: float = 200.0,
+    sp_inner_max_offset: Optional[float] = None,
+    include_sp_lead_baseline: bool = False,
+    sp_lead_gain: float = 1.0,
     tol_band: float = 2.0,
     steps: int = 240,
     noise_std: float = 0.18,
     seed: int = 379,
+    traces_out: Optional[dict[str, dict[str, dict[str, list[float]]]]] = None,
 ) -> dict[str, dict[str, dict[str, float]]]:
-    """Independent closed-loop 3-way FOPDT dead-time flow-loop comparison (#379 item 3).
+    """Independent closed-loop FOPDT dead-time flow-loop comparison (#379, #384).
 
-    Compares under identical plant dynamics, noise, and slew limits:
+    Compares under identical plant dynamics, noise, and slew/authority limits:
       1. `original_pi`: existing velocity-form regulatory PI (`kp`, `ki`);
       2. `direct_op`: external controller writing OP directly every 1s (same `slew_op`);
       3. `supervisory_sp`: external controller writing supervisory SP every `supervisory_dt` steps
-         while retaining the existing inner velocity PI loop.
-    Separately evaluates `sp_change` and `load_disturbance` scenarios on fixed pre-committed metrics:
-    `iae`, `rmse`, `overshoot`, `settle_and_hold_step`, `move_count`, `cmd_travel`, `realized_valve_travel`.
+         while retaining the existing inner velocity PI loop;
+      4. `sp_lead_feedforward` (optional when `include_sp_lead_baseline=True`): simple same-authority
+         proportional SP lead `sp_target = sp_ext + sp_lead_gain * (sp_ext - pv)` over existing PI.
+
+    Callback timestamp semantics (#384):
+      - Prefer `supervisory_sp_policy_ctx(ctx: SupervisoryTickContext)` which explicitly distinguishes
+        `ctx.previous_measurement_1s` (`y[t - 1]`) from `ctx.previous_decision_measurement` (`y[t - dt]`).
+      - Legacy 5-arg `supervisory_sp_policy(pv, pv_prev_1s, sp, sp_inner, k)` is preserved without
+        silent semantic change: its 2nd argument remains `y[t - 1]` so existing callers must retain
+        their own previous decision measurement when wiring AIO `previous` at `dt = supervisory_dt`.
+      - When `traces_out` is supplied as a mutable dict, populates `traces_out[scenario][mode]`
+        with per-second lists (`time_s`, `external_sp`, `inner_sp`, `u_cmd`, `valve_pos`, `pv`,
+        `pv_clean`) so external orders, accepted inner SPs, valve positions, and measurements can be
+        audited side-by-side.
     """
+    if supervisory_sp_policy is None and supervisory_sp_policy_ctx is None:
+        raise ValueError("Provide either supervisory_sp_policy_ctx or supervisory_sp_policy")
     rng = np.random.default_rng(int(seed))
     noise = rng.normal(0.0, float(noise_std), size=steps)
+    sup_dt = max(1, int(supervisory_dt))
+    modes = ["original_pi", "direct_op", "supervisory_sp"]
+    if include_sp_lead_baseline:
+        modes.append("sp_lead_feedforward")
+
+    def _clamp_inner_sp_slew_safe(sp_current: float, dsp: float, sp_ext_k: float) -> float:
+        lo_eff = float(sp_inner_lo)
+        hi_eff = float(sp_inner_hi)
+        if sp_inner_max_offset is not None:
+            off = max(0.0, float(sp_inner_max_offset))
+            lo_eff = max(lo_eff, sp_ext_k - off)
+            hi_eff = min(hi_eff, sp_ext_k + off)
+        # Never teleport across slew_sp when an external SP step places sp_current outside
+        # [lo_eff, hi_eff], and never allow moving further outside [lo_eff, hi_eff].
+        lo_allowed = min(lo_eff, sp_current)
+        hi_allowed = max(hi_eff, sp_current)
+        cand = sp_current + float(np.clip(dsp, -slew_sp, slew_sp))
+        return float(np.clip(cand, lo_allowed, hi_allowed))
 
     def _run_scenario(scenario: Literal["sp_change", "load_disturbance"], mode: str) -> dict[str, float]:
         sp_ext = np.full(steps, 70.0, dtype=np.float64)
@@ -338,33 +698,82 @@ def compare_flow_loop_three_way(
         xv = op_eq
         xv_hist = [op_eq] * (dead_time + 1)
         pv_clean = pv_eq
-        pv_prev = pv_eq
+        pv_prev_1s = pv_eq
+        prev_dec_pv = pv_eq
+        prev_dec_t = 0.0
+        prev_dec_sp = 70.0
+        prev_dec_inner = 70.0
         sp_inner = 70.0
         e_prev_inner = 0.0
 
         errs: list[float] = []
         cmd_moves: list[float] = []
         val_moves: list[float] = []
+        inner_sp_trace: list[float] = []
+        inner_sp_moves: list[float] = []
+        u_cmd_trace: list[float] = []
+        valve_trace: list[float] = []
+        pv_meas_trace: list[float] = []
+        pv_clean_trace: list[float] = []
 
         for k in range(steps):
             pv_meas = pv_clean + noise[k]
             sp_k = float(sp_ext[k])
+            sp_inner_prev_tick = sp_inner
 
             if mode == "original_pi":
+                sp_inner = sp_k
                 e_k = sp_k - pv_meas
                 du = kp * (e_k - e_prev_inner) + ki * e_k
                 du = float(np.clip(du, -slew_op, slew_op))
                 u_next = float(np.clip(u_cmd + du, 0.0, 100.0))
                 e_prev_inner = e_k
             elif mode == "direct_op":
-                du = float(direct_op_policy(pv_meas, pv_prev, sp_k, u_cmd, k))
+                sp_inner = sp_k
+                du = float(direct_op_policy(pv_meas, pv_prev_1s, sp_k, u_cmd, k))
                 du = float(np.clip(du, -slew_op, slew_op))
                 u_next = float(np.clip(u_cmd + du, 0.0, 100.0))
-            elif mode == "supervisory_sp":
-                if k % max(1, int(supervisory_dt)) == 0:
-                    dsp = float(supervisory_sp_policy(pv_meas, pv_prev, sp_k, sp_inner, k))
-                    dsp = float(np.clip(dsp, -slew_sp, slew_sp))
-                    sp_inner = float(np.clip(sp_inner + dsp, 0.0, 200.0))
+            elif mode in ("supervisory_sp", "sp_lead_feedforward"):
+                if k % sup_dt == 0:
+                    lo_eff = float(sp_inner_lo)
+                    hi_eff = float(sp_inner_hi)
+                    if sp_inner_max_offset is not None:
+                        off = max(0.0, float(sp_inner_max_offset))
+                        lo_eff = max(lo_eff, sp_k - off)
+                        hi_eff = min(hi_eff, sp_k + off)
+                    if mode == "sp_lead_feedforward":
+                        target_inner = sp_k + float(sp_lead_gain) * (sp_k - pv_meas)
+                        dsp = target_inner - sp_inner
+                    elif supervisory_sp_policy_ctx is not None:
+                        ctx = SupervisoryTickContext(
+                            step=int(k),
+                            time_s=float(k),
+                            supervisory_dt_s=float(sup_dt),
+                            pv=float(pv_meas),
+                            previous_measurement_1s=float(pv_prev_1s),
+                            previous_measurement_1s_time_s=float(max(0, k - 1)),
+                            previous_decision_measurement=float(prev_dec_pv),
+                            previous_decision_time_s=float(prev_dec_t),
+                            external_sp=float(sp_k),
+                            previous_decision_external_sp=float(prev_dec_sp),
+                            inner_sp_current=float(sp_inner),
+                            previous_decision_inner_sp=float(prev_dec_inner),
+                            inner_sp_lo=lo_eff,
+                            inner_sp_hi=hi_eff,
+                            inner_sp_physical_lo=float(sp_inner_lo),
+                            inner_sp_physical_hi=float(sp_inner_hi),
+                            slew_sp=float(slew_sp),
+                        )
+                        dsp = float(supervisory_sp_policy_ctx(ctx))
+                    else:
+                        assert supervisory_sp_policy is not None
+                        dsp = float(supervisory_sp_policy(pv_meas, pv_prev_1s, sp_k, sp_inner, k))
+                    sp_next = _clamp_inner_sp_slew_safe(sp_inner, dsp, sp_k)
+                    prev_dec_pv = float(pv_meas)
+                    prev_dec_t = float(k)
+                    prev_dec_sp = float(sp_k)
+                    prev_dec_inner = float(sp_inner)
+                    sp_inner = sp_next
                 e_k = sp_inner - pv_meas
                 du = kp * (e_k - e_prev_inner) + ki * e_k
                 du = float(np.clip(du, -slew_op, slew_op))
@@ -373,32 +782,52 @@ def compare_flow_loop_three_way(
             else:
                 raise ValueError(f"Unknown mode={mode!r}")
 
+            inner_sp_trace.append(sp_inner)
+            inner_sp_moves.append(abs(sp_inner - sp_inner_prev_tick))
             xv_next = xv + (1.0 - float(valve_lag)) * (u_next - xv)
             cmd_moves.append(abs(u_next - u_cmd))
             val_moves.append(abs(xv_next - xv))
             u_cmd = u_next
             xv = xv_next
+            u_cmd_trace.append(float(u_cmd))
+            valve_trace.append(float(xv))
+            pv_meas_trace.append(float(pv_meas))
+            pv_clean_trace.append(float(pv_clean))
             xv_hist.append(xv)
             u_delayed = xv_hist.pop(0)
             y_ss = pv_eq + plant_gain * (u_delayed - op_eq) + load[k]
             pv_clean = pv_clean + alpha_p * (y_ss - pv_clean)
             errs.append(sp_k - pv_clean)
-            pv_prev = pv_meas
+            pv_prev_1s = pv_meas
+
+        if traces_out is not None:
+            traces_out.setdefault(scenario, {})[mode] = {
+                "time_s": [float(i) for i in range(steps)],
+                "external_sp": [float(x) for x in sp_ext.tolist()],
+                "inner_sp": inner_sp_trace,
+                "u_cmd": u_cmd_trace,
+                "valve_pos": valve_trace,
+                "pv": pv_meas_trace,
+                "pv_clean": pv_clean_trace,
+            }
 
         e_post = np.asarray(errs[event_k:], dtype=np.float64)
-        # First step after event_k from which |error| stays <= tol_band until end of episode
         settle = len(e_post)
         for j in range(len(e_post)):
             if bool(np.all(np.abs(e_post[j:]) <= float(tol_band))):
                 settle = j
                 break
         if scenario == "sp_change":
-            overshoot = float(max(0.0, np.max(-e_post)))  # PV above new SP=85
+            overshoot = float(max(0.0, np.max(-e_post)))
         else:
             overshoot = float(max(0.0, np.max(np.abs(e_post))))
 
         cm = np.asarray(cmd_moves[event_k:], dtype=np.float64)
         vm = np.asarray(val_moves[event_k:], dtype=np.float64)
+        isp_post = np.asarray(inner_sp_trace[event_k:], dtype=np.float64)
+        sp_post = sp_ext[event_k:]
+        isp_off = isp_post - sp_post
+        isp_mv = np.asarray(inner_sp_moves[event_k:], dtype=np.float64)
         return {
             "iae": float(np.sum(np.abs(e_post))),
             "rmse": float(np.sqrt(np.mean(e_post ** 2))),
@@ -407,20 +836,28 @@ def compare_flow_loop_three_way(
             "move_count": float(np.sum(cm > 0.05)),
             "cmd_travel": float(np.sum(cm)),
             "realized_valve_travel": float(np.sum(vm)),
+            "inner_sp_peak": float(np.max(isp_post)),
+            "inner_sp_min_offset": float(np.min(isp_off)),
+            "inner_sp_max_offset": float(np.max(isp_off)),
+            "inner_sp_travel": float(np.sum(isp_mv)),
+            "inner_sp_max_slew_step": float(np.max(isp_mv)),
+            "inner_sp_over_tol_steps": float(np.sum(np.abs(isp_off) > float(tol_band))),
+            "inner_sp_final_offset": float(isp_off[-1]),
         }
 
     out: dict[str, dict[str, dict[str, float]]] = {}
     for scen in ("sp_change", "load_disturbance"):
-        out[scen] = {
-            mode: _run_scenario(scen, mode)
-            for mode in ("original_pi", "direct_op", "supervisory_sp")
-        }
+        out[scen] = {mode: _run_scenario(scen, mode) for mode in modes}
     return out
 
 
 __all__ = [
     "HandbackContract",
+    "SupervisoryTickContext",
     "audit_shadow_handoff_windows",
+    "check_monotone_counterfactual_exclusion",
     "check_pi_handback_necessary_envelope",
     "compare_flow_loop_three_way",
+    "preview_missing_target_history_sensitivity",
+    "preview_scale_and_unit_sensitivity",
 ]
