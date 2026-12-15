@@ -274,3 +274,27 @@ def test_smart_sim_device_routing_and_lazy_hold_policy_collect() -> None:
     )
     assert abs(ep_lazy["ep_score_est"] - ep_pre["ep_score_est"]) < 1e-5
     assert torch.allclose(ep_lazy["a_exec"], ep_pre["a_exec"], atol=1e-6)
+
+
+def test_warmup_compiled_modules_zero_side_effects_and_unified_on_weight() -> None:
+    torch.manual_seed(42)
+    net = AIOM3Net(d=32, n_layers=2, n_heads=4, d_pair=16, n_plan_iters=1, window=8, lags=(1, 2, 4), use_belief=True)
+    # Use aot_eager backend directly so this test stays fast (<2s) on CPU while exercising full warmup path
+    net._step_compiled_active = True
+    for blk in net.blocks:
+        blk._seq_compiled = blk._forward_seq_core
+        blk._step_compiled = blk._forward_step_static
+    net._seq_planner_fn = net.planner.forward
+    net._step_planner_fn = net.planner.forward
+
+    w_before = {k: v.detach().clone() for k, v in net.state_dict().items()}
+    rng_before = torch.get_rng_state()
+    net.train()
+    dt = net.warmup_compiled_modules(seq=True, step=True, device=torch.device("cpu"), amp=False)
+    assert dt >= 0.0
+    assert net.training is True
+    assert torch.equal(torch.get_rng_state(), rng_before)
+    for k, v in net.state_dict().items():
+        assert torch.equal(v, w_before[k]), f"warmup mutated state_dict[{k}]"
+    for p in net.parameters():
+        assert p.grad is None

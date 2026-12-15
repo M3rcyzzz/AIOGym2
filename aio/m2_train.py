@@ -5159,6 +5159,19 @@ def main(argv: Optional[list[str]] = None) -> int:
                 policy.compile_modules(seq=True, step=False, seq_mode=str(args.compile_seq_mode))
             if bool(args.compile_step) and hasattr(policy_actor, "compile_modules"):
                 policy_actor.compile_modules(seq=False, step=True, step_mode=str(args.compile_step_mode))
+            # Synchronously pre-warm ALL compiled graphs on the main thread BEFORE rollout_pool ever
+            # runs concurrently, preventing PyTorch Dynamo/Inductor multi-thread compile deadlocks.
+            t_pw_s = 0.0
+            t_pw_q = 0.0
+            if bool(args.compile_step) and hasattr(policy_actor, "warmup_compiled_modules"):
+                t_pw_s = float(policy_actor.warmup_compiled_modules(seq=False, step=True, device=device, amp=args.amp))
+            if bool(args.compile_seq) and hasattr(policy, "warmup_compiled_modules"):
+                t_pw_q = float(policy.warmup_compiled_modules(seq=True, step=False, device=device, amp=args.amp))
+            print(
+                f"[{args.name}] pre-warmed compiled graphs synchronously on main thread "
+                f"(step={t_pw_s:.1f}s, seq={t_pw_q:.1f}s; zero async compile contention)",
+                flush=True,
+            )
         elif hasattr(policy, "compile_modules"):
             policy.compile_modules(
                 seq=bool(args.compile_seq),
