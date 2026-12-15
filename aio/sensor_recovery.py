@@ -19,6 +19,7 @@ policy, zero changes to model training or weights):
 """
 from __future__ import annotations
 
+import math
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Callable, Literal, Mapping, Optional, Sequence
@@ -43,6 +44,11 @@ ChannelRelation = Literal[
     "manual_return",
     "report_by_exception_valid",
 ]
+
+
+def _clock_fp_eps(t_a: float, t_b: float) -> float:
+    """Floating-point endpoint representation bound for `t_a - t_b` (NEVER scales with `1e-9 * |t|`, #388)."""
+    return 4.0 * (math.ulp(float(t_a)) + math.ulp(float(t_b)))
 
 
 def _to_1d_float(x: Any, n: int, name: str) -> np.ndarray:
@@ -149,11 +155,13 @@ class SensorRecoveryTracker:
     def reset(self) -> None:
         self._last_valid_val = np.full((self.ncv,), np.nan, dtype=np.float64)
         self._last_valid_t = np.full((self.ncv,), np.nan, dtype=np.float64)
+        self._last_valid_ns: list[Optional[int]] = [None] * self.ncv
         self._last_valid_step = np.full((self.ncv,), -1, dtype=np.int64)
         self._last_valid_seq = np.full((self.ncv,), -1, dtype=np.int64)
         self._prev_tick_valid = np.zeros((self.ncv,), dtype=bool)
         self._step_idx = 0
         self._last_seen_time_s: Optional[float] = None
+        self._last_seen_ns: Optional[int] = None
         self._last_seen_seq: Optional[int] = None
         self._last_controller_run_time_s: Optional[float] = None
         self._mode: Literal["auto", "manual"] = "auto"
@@ -202,17 +210,18 @@ class SensorRecoveryTracker:
         self,
         time_s: Optional[float],
         cycle_seq: Optional[int],
-    ) -> tuple[bool, str, float, Optional[int]]:
-        """Validate clock & sequence monotonicity BEFORE mutating any tracker state (#388)."""
+        time_ns: Optional[int] = None,
+    ) -> tuple[bool, str, float, Optional[int], Optional[int]]:
+        """Validate clock, integer nanosecond timebase & sequence monotonicity BEFORE mutating any state (#388)."""
         if cycle_seq is not None:
             if isinstance(cycle_seq, bool):
-                return False, "invalid_cycle_seq_bool", 0.0, None
+                return False, "invalid_cycle_seq_bool", 0.0, None, None
             try:
                 seq_f = float(cycle_seq)
             except (TypeError, ValueError):
-                return False, "invalid_cycle_seq_non_numeric", 0.0, None
+                return False, "invalid_cycle_seq_non_numeric", 0.0, None, None
             if not np.isfinite(seq_f) or int(seq_f) != seq_f:
-                return False, f"invalid_cycle_seq ({cycle_seq!r})", 0.0, None
+                return False, f"invalid_cycle_seq ({cycle_seq!r})", 0.0, None, None
             seq_i = int(seq_f)
             if self._last_seen_seq is not None and seq_i <= self._last_seen_seq:
                 return (
@@ -220,17 +229,45 @@ class SensorRecoveryTracker:
                     f"non_monotonic_cycle_seq: got {seq_i} <= last_seen {self._last_seen_seq} (last trusted state preserved)",
                     0.0,
                     None,
+                    None,
                 )
         else:
             seq_i = None
+
+        ns_i: Optional[int] = None
+        if time_ns is not None:
+            if isinstance(time_ns, bool) or not isinstance(time_ns, (int, np.integer)):
+                return False, f"invalid_time_ns ({time_ns!r}; expected exact integer nanoseconds)", 0.0, None, None
+            ns_i = int(time_ns)
+            if self._last_seen_ns is not None and ns_i <= self._last_seen_ns:
+                kind = "duplicate_time_ns" if ns_i == self._last_seen_ns else "backwards_time_ns"
+                return (
+                    False,
+                    f"{kind}: got {ns_i} <= last_seen {self._last_seen_ns} (last trusted state preserved)",
+                    0.0,
+                    None,
+                    None,
+                )
+            t_val = float(ns_i) * 1e-9
+            return True, "ok", t_val, seq_i, ns_i
 
         if time_s is not None:
             try:
                 t_val = float(time_s)
             except (TypeError, ValueError):
-                return False, f"invalid_time_s_non_numeric ({time_s!r})", 0.0, None
+                return False, f"invalid_time_s_non_numeric ({time_s!r})", 0.0, None, None
             if not np.isfinite(t_val):
-                return False, f"invalid_non_finite_time_s ({time_s!r}; last trusted state preserved)", 0.0, None
+                return False, f"invalid_non_finite_time_s ({time_s!r}; last trusted state preserved)", 0.0, None, None
+            # Precision-exhaustion guard (#388): reject when float64 ULP can no longer separate dt_s cleanly
+            if seq_i is None and 4.0 * math.ulp(t_val) >= 0.25 * self.dt_s:
+                return (
+                    False,
+                    f"insufficient_timestamp_precision: math.ulp({t_val:g})={math.ulp(t_val):.3e}s is too coarse "
+                    f"for dt_s={self.dt_s:g}s; pass cycle_seq, integer time_ns, or relative seconds (last trusted state preserved)",
+                    0.0,
+                    None,
+                    None,
+                )
             if self._last_seen_time_s is not None and t_val <= self._last_seen_time_s:
                 kind = "duplicate_time_s" if t_val == self._last_seen_time_s else "backwards_time_s"
                 return (
@@ -238,13 +275,14 @@ class SensorRecoveryTracker:
                     f"{kind}: got {t_val:g} <= last_seen {self._last_seen_time_s:g} (last trusted state preserved)",
                     0.0,
                     None,
+                    None,
                 )
         else:
             if self._last_seen_time_s is not None:
                 t_val = float(self._last_seen_time_s + self.dt_s)
             else:
                 t_val = float(self._step_idx * self.dt_s)
-        return True, "ok", t_val, seq_i
+        return True, "ok", t_val, seq_i, None
 
     def observe_manual_sample(
         self,
@@ -252,11 +290,12 @@ class SensorRecoveryTracker:
         *,
         time_s: Optional[float] = None,
         cycle_seq: Optional[int] = None,
+        time_ns: Optional[int] = None,
         known_flags: Optional[Sequence[float | bool] | np.ndarray] = None,
     ) -> bool:
         """Update last-valid sensor memory while in manual mode; returns False if clock/seq is invalid."""
         y_raw = _to_1d_float(raw_values, self.ncv, "raw_values")
-        ok_clk, _, t_cur, seq_i = self._validate_clock(time_s, cycle_seq)
+        ok_clk, _, t_cur, seq_i, ns_i = self._validate_clock(time_s, cycle_seq, time_ns)
         if not ok_clk:
             return False
         k_in = (
@@ -274,11 +313,14 @@ class SensorRecoveryTracker:
             if ok:
                 self._last_valid_val[i] = val
                 self._last_valid_t[i] = t_cur
+                self._last_valid_ns[i] = ns_i
                 self._last_valid_step[i] = self._step_idx
                 if seq_i is not None:
                     self._last_valid_seq[i] = seq_i
             self._prev_tick_valid[i] = ok
         self._last_seen_time_s = t_cur
+        if ns_i is not None:
+            self._last_seen_ns = ns_i
         if seq_i is not None:
             self._last_seen_seq = seq_i
         self._step_idx += 1
@@ -290,6 +332,7 @@ class SensorRecoveryTracker:
         *,
         time_s: Optional[float] = None,
         cycle_seq: Optional[int] = None,
+        time_ns: Optional[int] = None,
         known_flags: Optional[Sequence[float | bool] | np.ndarray] = None,
     ) -> RecoveryFrameResult:
         """Classify each CV and synthesize safe finite `(values, previous, known, age_seconds)`.
@@ -297,9 +340,11 @@ class SensorRecoveryTracker:
         Never writes untrusted historian placeholder cells (`NaN`, `0`, `10`, out-of-range raw readings)
         into the output arrays. Validates clock/sequence monotonicity BEFORE mutating any trusted state
         and detects multi-step gaps from BOTH explicit `known=0` ticks and disappeared callbacks (#388).
+        Prioritizes exact integer `cycle_seq`, then exact integer `time_ns`, then ULP-bounded float `time_s`
+        (strictly separating business jitter tolerance from floating-point endpoint subtraction error).
         """
         y_raw = _to_1d_float(raw_values, self.ncv, "raw_values")
-        ok_clk, clk_reason, t_cur, seq_i = self._validate_clock(time_s, cycle_seq)
+        ok_clk, clk_reason, t_cur, seq_i, ns_i = self._validate_clock(time_s, cycle_seq, time_ns)
         if not ok_clk:
             vals_safe = np.where(np.isfinite(self._last_valid_val), self._last_valid_val, 0.0)
             return RecoveryFrameResult(
@@ -338,7 +383,7 @@ class SensorRecoveryTracker:
         )
 
         if self._mode == "manual":
-            self.observe_manual_sample(raw_values, time_s=t_cur, cycle_seq=seq_i, known_flags=known_flags)
+            self.observe_manual_sample(raw_values, time_s=t_cur if ns_i is None else None, cycle_seq=seq_i, time_ns=ns_i, known_flags=known_flags)
             vals_safe = np.where(np.isfinite(self._last_valid_val), self._last_valid_val, 0.0)
             return RecoveryFrameResult(
                 accepted=False,
@@ -364,20 +409,26 @@ class SensorRecoveryTracker:
             )
 
         tol_s = self._effective_jitter_tol_s()
-        fp_eps = 1e-9 * max(1.0, abs(t_cur), self.dt_s)
 
         # Detect disappeared callbacks in fixed_period_snapshot mode (or heartbeat timeout in RBE mode)
+        # Strictly separate business jitter `tol_s` from endpoint FP subtraction error (`4 * (ulp(t_cur) + ulp(t_prev))`),
+        # so epoch shifts (e.g. +1.8e9 Unix seconds) NEVER inflate gap or heartbeat tolerances (#388).
         missed_callbacks = 0
         heartbeat_expired = False
         if self._last_seen_time_s is not None:
-            cb_dt = float(t_cur - self._last_seen_time_s)
+            if ns_i is not None and self._last_seen_ns is not None:
+                cb_dt = float(ns_i - self._last_seen_ns) * 1e-9
+                cb_fp_eps = 1e-12 * max(1.0, self.dt_s)
+            else:
+                cb_dt = float(t_cur - self._last_seen_time_s)
+                cb_fp_eps = _clock_fp_eps(t_cur, self._last_seen_time_s)
             if self.delivery_mode == "fixed_period_snapshot":
                 if seq_i is not None and self._last_seen_seq is not None:
                     cb_steps = int(seq_i - self._last_seen_seq)
                 else:
-                    cb_steps = 1 if cb_dt <= self.dt_s + tol_s + fp_eps else max(2, int(round(cb_dt / self.dt_s)))
+                    cb_steps = 1 if cb_dt <= self.dt_s + tol_s + cb_fp_eps else max(2, int(round(cb_dt / self.dt_s)))
                 missed_callbacks = max(0, cb_steps - 1)
-            elif self.heartbeat_timeout_s is not None and cb_dt > self.heartbeat_timeout_s + fp_eps:
+            elif self.heartbeat_timeout_s is not None and cb_dt > self.heartbeat_timeout_s + cb_fp_eps:
                 heartbeat_expired = True
                 missed_callbacks = max(1, int(round(cb_dt / self.dt_s)) - 1)
 
@@ -416,7 +467,16 @@ class SensorRecoveryTracker:
             cur_valid[i] = ok
 
             has_prior = bool(self._last_valid_step[i] >= 0 and np.isfinite(self._last_valid_val[i]))
-            el_i = float(t_cur - float(self._last_valid_t[i])) if has_prior else None
+            if has_prior:
+                if ns_i is not None and self._last_valid_ns[i] is not None:
+                    el_i: Optional[float] = float(ns_i - self._last_valid_ns[i]) * 1e-9
+                    ch_fp_eps = 1e-12 * max(1.0, self.dt_s)
+                else:
+                    el_i = float(t_cur - float(self._last_valid_t[i]))
+                    ch_fp_eps = _clock_fp_eps(t_cur, float(self._last_valid_t[i]))
+            else:
+                el_i = None
+                ch_fp_eps = 0.0
             phys_elapsed.append(el_i)
 
             if not ok:
@@ -442,7 +502,7 @@ class SensorRecoveryTracker:
                 if seq_i is not None and self._last_valid_seq[i] >= 0:
                     gap_steps = int(seq_i - int(self._last_valid_seq[i]))
                 else:
-                    gap_steps = 1 if el_i <= self.dt_s + tol_s + fp_eps else max(2, int(round(el_i / self.dt_s)))
+                    gap_steps = 1 if el_i <= self.dt_s + tol_s + ch_fp_eps else max(2, int(round(el_i / self.dt_s)))
             else:
                 gap_steps = None
 
@@ -563,11 +623,14 @@ class SensorRecoveryTracker:
             if cur_valid[i]:
                 self._last_valid_val[i] = float(y_raw[i])
                 self._last_valid_t[i] = t_cur
+                self._last_valid_ns[i] = ns_i
                 self._last_valid_step[i] = self._step_idx
                 if seq_i is not None:
                     self._last_valid_seq[i] = seq_i
             self._prev_tick_valid[i] = bool(cur_valid[i])
         self._last_seen_time_s = t_cur
+        if ns_i is not None:
+            self._last_seen_ns = ns_i
         if seq_i is not None:
             self._last_seen_seq = seq_i
         self._step_idx += 1

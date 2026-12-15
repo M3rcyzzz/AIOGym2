@@ -347,3 +347,40 @@ def test_388_missing_callbacks_clock_monotonicity_jitter_and_post_reject_recover
     r_rbe_hb = r_rbe.prepare_step([5.14, 3.02], time_s=143.5)
     assert r_rbe_hb.accepted is False
     assert r_rbe_hb.channel_relations == ("recovered_after_gap", "recovered_after_gap")
+
+    # 6. #388 Comment 2: Epoch-shift invariance (Unix epoch +1.8e9 s) for BOTH fixed-period & RBE heartbeat,
+    #    exact integer time_ns timebase, and explicit rejection when float64 ULP is too coarse for dt_s!
+    for origin in (0.0, 1_800_000_000.0):
+        for use_seq in (False, True):
+            r_ep = SensorRecoveryTracker(2, dt_s=0.1, recovery_policy="reject_multi_step_gap")
+            assert r_ep.prepare_step(
+                [5.13815, 3.00442], time_s=origin + 140.3, cycle_seq=1403 if use_seq else None
+            ).accepted is True
+            w_ep = r_ep.prepare_step(
+                [5.13862, 3.02243], time_s=origin + 140.8, cycle_seq=1408 if use_seq else None
+            )
+            assert w_ep.accepted is False
+            assert w_ep.previous_gap_steps == (5, 5)
+            assert w_ep.missed_callbacks == 4
+            assert abs((w_ep.physical_elapsed_s[0] or 0.0) - 0.5) < 1e-6
+
+        # RBE heartbeat timeout MUST ALSO be invariant to Unix-epoch origin shift!
+        r_rbe_ep = SensorRecoveryTracker(
+            2, dt_s=0.1, recovery_policy="reject_multi_step_gap",
+            delivery_mode="report_by_exception", heartbeat_timeout_s=0.4,
+        )
+        assert r_rbe_ep.prepare_step([5.1, 3.0], time_s=origin + 140.3).accepted is True
+        w_hb = r_rbe_ep.prepare_step([5.1, 3.0], time_s=origin + 140.8)  # 0.5s > 0.4s heartbeat!
+        assert w_hb.accepted is False
+
+    # Integer time_ns exact nanosecond timebase at Unix epoch
+    base_ns = 1_800_000_140_300_000_000
+    r_ns = SensorRecoveryTracker(2, dt_s=0.1, recovery_policy="reject_multi_step_gap")
+    assert r_ns.prepare_step([5.13815, 3.00442], time_ns=base_ns).accepted is True
+    w_ns = r_ns.prepare_step([5.13862, 3.02243], time_ns=base_ns + 500_000_000)
+    assert w_ns.accepted is False and w_ns.previous_gap_steps == (5, 5) and w_ns.missed_callbacks == 4
+
+    # Precision-exhaustion guard: float64 at 1e15 has ulp=0.125s >= 0.25*0.1s -> MUST reject cleanly!
+    r_coarse = SensorRecoveryTracker(2, dt_s=0.1, recovery_policy="reject_multi_step_gap")
+    w_coarse = r_coarse.prepare_step([5.0, 3.0], time_s=1e15)
+    assert w_coarse.accepted is False and "insufficient_timestamp_precision" in w_coarse.reason
