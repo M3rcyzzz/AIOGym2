@@ -2705,12 +2705,1202 @@ def compare_flow_loop_three_way(
     return out
 
 
+# ---------------------------------------------------------------------------
+# #401: Windowed shared-actuator command-travel ledger & handoff quote
+# ---------------------------------------------------------------------------
+
+_VALID_WRITE_EVENT_STATES = frozenset({"confirmed", "rejected", "pending", "proposal"})
+_VALID_WINDOW_MODES = frozenset({"per_update", "fixed_window", "rolling_window"})
+_VALID_EXECUTION_PATH_MODES = frozenset({"cumulative_writes", "final_write_only"})
+
+
+@dataclass(frozen=True)
+class ActuatorWriteEvent:
+    """Single write/proposal/receipt record on one physical actuator channel (#401).
+
+    Uses canonical integer native codes and integer clocks so multi-writer accounting
+    cannot drift from float rounding. Separates unissued `proposal` from `pending`,
+    `confirmed`, and `rejected` writes so an unconfirmed incumbent proposal never shifts
+    the starting anchor or deducts command-travel budget.
+    """
+
+    token: str
+    owner: str
+    epoch: int
+    seq: int
+    effective_time: int
+    code: int
+    state: Literal["confirmed", "rejected", "pending", "proposal"]
+
+
+@dataclass(frozen=True)
+class WindowTravelPolicy:
+    """Shared-actuator command-travel budget & authority policy over a time window (#401).
+
+    Accounting attaches to the physical actuator and window — switching controllers across
+    a handoff does NOT reset used command travel.
+    """
+
+    travel_budget_codes: int
+    code_low: int
+    code_high: int
+    window_mode: Literal["per_update", "fixed_window", "rolling_window"] = "fixed_window"
+    window_duration: int = 1
+    execution_path_mode: Literal["cumulative_writes", "final_write_only"] = "cumulative_writes"
+    allow_same_window_second_writer: bool = True
+
+    def __post_init__(self) -> None:
+        if not (
+            _is_exact_int(self.travel_budget_codes)
+            and _is_exact_int(self.code_low)
+            and _is_exact_int(self.code_high)
+            and _is_exact_int(self.window_duration)
+        ):
+            raise ValueError("travel_budget_codes, code_low, code_high, and window_duration must be exact ints")
+        if int(self.travel_budget_codes) < 0:
+            raise ValueError(f"travel_budget_codes must be >= 0, got {self.travel_budget_codes!r}")
+        if int(self.code_low) > int(self.code_high):
+            raise ValueError(f"code_low ({self.code_low}) must be <= code_high ({self.code_high})")
+        if int(self.window_duration) <= 0:
+            raise ValueError(f"window_duration must be > 0, got {self.window_duration!r}")
+        if self.window_mode not in _VALID_WINDOW_MODES:
+            raise ValueError(f"window_mode must be one of {sorted(_VALID_WINDOW_MODES)}, got {self.window_mode!r}")
+        if self.execution_path_mode not in _VALID_EXECUTION_PATH_MODES:
+            raise ValueError(
+                f"execution_path_mode must be one of {sorted(_VALID_EXECUTION_PATH_MODES)}, "
+                f"got {self.execution_path_mode!r}"
+            )
+
+
+def quote_windowed_actuator_write(
+    *,
+    start_code: int,
+    events: Sequence[ActuatorWriteEvent],
+    writer: str,
+    epoch: int,
+    expected_current_code: int,
+    policy: WindowTravelPolicy,
+    desired_code: Optional[int] = None,
+    window_start: int = 0,
+    candidate_effective_time: Optional[int] = None,
+) -> dict[str, Any]:
+    """Audit same-actuator command travel across writers and quote the next legal write (#401).
+
+    Key guarantees:
+      - Unconfirmed `proposal` and `rejected` events NEVER alter the committed anchor or
+        deduct travel budget.
+      - Identical duplicate receipt tokens are idempotent; conflicting payloads with the
+        same token fail closed (`status="receipt_conflict"`).
+      - Any `pending` write or out-of-order / out-of-window timestamp fails closed without
+        issuing a new quote (`pending_confirmation` / `order_violation`).
+      - Separately reports `total_command_travel` vs `net_command_change`, per-owner travel
+        breakdown (`owner_travel_breakdown`), remaining budget, legal integer code interval
+        `legal_code_bounds` (callable with `desired_code=None` BEFORE proposing a move),
+        and `next_writable_time` when budget/authority recovers.
+      - Preserves already-over-budget incidents (`travel_budget_exceeded_before=True`)
+        rather than hiding them.
+    """
+    if not (
+        _is_exact_int(start_code)
+        and _is_exact_int(epoch)
+        and _is_exact_int(expected_current_code)
+        and _is_exact_int(window_start)
+    ):
+        raise ValueError("start_code, epoch, expected_current_code, and window_start must be exact ints")
+    if desired_code is not None and not _is_exact_int(desired_code):
+        raise ValueError(f"desired_code must be an exact int or None, got {desired_code!r}")
+    if not isinstance(writer, str) or not writer:
+        raise ValueError("writer must be a non-empty string")
+    if int(epoch) < 0:
+        raise ValueError(f"epoch must be >= 0, got {epoch!r}")
+
+    lo = int(policy.code_low)
+    hi = int(policy.code_high)
+    budget = int(policy.travel_budget_codes)
+    w_start = int(window_start)
+    w_dur = int(policy.window_duration)
+    w_end = w_start + w_dur
+    cand_t = w_start if candidate_effective_time is None else candidate_effective_time
+    if not _is_exact_int(cand_t):
+        raise ValueError(f"candidate_effective_time must be an exact int, got {cand_t!r}")
+    cand_t = int(cand_t)
+
+    start_c = int(start_code)
+    exp_c = int(expected_current_code)
+    ep = int(epoch)
+    if not (lo <= start_c <= hi and lo <= exp_c <= hi):
+        raise ValueError(f"start_code ({start_c}) and expected_current_code ({exp_c}) must be within [{lo}, {hi}]")
+    if policy.window_mode == "fixed_window" and not (w_start <= cand_t < w_end):
+        raise ValueError(
+            f"candidate_effective_time ({cand_t}) must lie in fixed window [{w_start}, {w_end})"
+        )
+
+    def _in_active_window(t_eff: int) -> bool:
+        if policy.window_mode == "per_update":
+            return False
+        if policy.window_mode == "fixed_window":
+            return w_start <= t_eff < w_end
+        # rolling_window: (cand_t - w_dur, cand_t]
+        return (cand_t - w_dur) < t_eff <= cand_t
+
+    def _fail(
+        status: str,
+        *,
+        current_c: Optional[int],
+        anchor_c: Optional[int],
+        used_before: Optional[int],
+        owner_used: dict[str, int],
+        proposals_seen: list[dict[str, Any]],
+        rejected_count: int,
+        dup_count: int,
+        next_t: Optional[int],
+        reason: str,
+        exceeded_before: bool = False,
+        legal_bounds: Optional[tuple[int, int]] = None,
+    ) -> dict[str, Any]:
+        net_before = (
+            abs(current_c - anchor_c) if (current_c is not None and anchor_c is not None) else None
+        )
+        rem = (
+            max(0, budget - used_before) if used_before is not None else None
+        )
+        return {
+            "status": status,
+            "can_quote": False,
+            "writer": writer,
+            "epoch": ep,
+            "window_mode": policy.window_mode,
+            "execution_path_mode": policy.execution_path_mode,
+            "window_bounds": (
+                (w_start, w_end)
+                if policy.window_mode == "fixed_window"
+                else ((cand_t - w_dur, cand_t) if policy.window_mode == "rolling_window" else (cand_t, cand_t))
+            ),
+            "candidate_effective_time": cand_t,
+            "window_anchor_code": anchor_c,
+            "current_code": current_c,
+            "expected_current_code": exp_c,
+            "desired_code": (None if desired_code is None else int(desired_code)),
+            "quoted_code": None,
+            "effective_code_after": current_c,
+            "legal_code_bounds": legal_bounds,
+            "travel_budget_codes": budget,
+            "travel_used_before": used_before,
+            "travel_remaining_codes": rem,
+            "travel_used_after": used_before,
+            "net_change_before": net_before,
+            "net_change_after": net_before,
+            "travel_budget_exceeded_before": exceeded_before,
+            "was_trimmed_by_remaining_budget": False,
+            "was_cancelled_zero_budget": False,
+            "unconstrained_total_travel": None,
+            "unconstrained_net_change": None,
+            "unconstrained_exceeds_travel_budget": None,
+            "unconstrained_hidden_by_net_change": None,
+            "owner_travel_breakdown": dict(owner_used),
+            "incumbent_proposals_ignored": list(proposals_seen),
+            "rejected_events_ignored": rejected_count,
+            "duplicate_tokens_ignored": dup_count,
+            "next_writable_time": next_t,
+            "audit_reason": reason,
+            "is_sufficient_pass_certificate": False,
+        }
+
+    seen_tokens: dict[str, ActuatorWriteEvent] = {}
+    proposals_seen: list[dict[str, Any]] = []
+    rejected_count = 0
+    dup_count = 0
+    current_c = start_c
+    window_anchor_c = start_c
+    entered_window = False
+    used_before = 0
+    owner_used: dict[str, int] = {}
+    in_window_owners: set[str] = set()
+    earliest_in_window_time: Optional[int] = None
+    last_order_key: Optional[tuple[int, int]] = None
+
+    for ev in events:
+        if ev.state not in _VALID_WRITE_EVENT_STATES:
+            return _fail(
+                "unknown_event_state",
+                current_c=None,
+                anchor_c=None,
+                used_before=None,
+                owner_used=owner_used,
+                proposals_seen=proposals_seen,
+                rejected_count=rejected_count,
+                dup_count=dup_count,
+                next_t=None,
+                reason=f"unrecognized write state {ev.state!r}",
+            )
+        if ev.state == "proposal":
+            proposals_seen.append(
+                {
+                    "token": ev.token,
+                    "owner": ev.owner,
+                    "epoch": ev.epoch,
+                    "effective_time": ev.effective_time,
+                    "code": ev.code,
+                }
+            )
+            continue
+
+        if not isinstance(ev.token, str) or not ev.token or not isinstance(ev.owner, str) or not ev.owner:
+            return _fail(
+                "invalid_event_metadata",
+                current_c=None,
+                anchor_c=None,
+                used_before=None,
+                owner_used=owner_used,
+                proposals_seen=proposals_seen,
+                rejected_count=rejected_count,
+                dup_count=dup_count,
+                next_t=None,
+                reason="confirmed/pending/rejected event missing token or owner",
+            )
+
+        if ev.token in seen_tokens:
+            if seen_tokens[ev.token] != ev:
+                return _fail(
+                    "receipt_conflict",
+                    current_c=None,
+                    anchor_c=None,
+                    used_before=None,
+                    owner_used=owner_used,
+                    proposals_seen=proposals_seen,
+                    rejected_count=rejected_count,
+                    dup_count=dup_count,
+                    next_t=None,
+                    reason=f"conflicting payloads received for duplicate token {ev.token!r}",
+                )
+            dup_count += 1
+            continue
+        seen_tokens[ev.token] = ev
+
+        if ev.state == "rejected":
+            rejected_count += 1
+            continue
+
+        if ev.state == "pending":
+            return _fail(
+                "pending_confirmation",
+                current_c=None,
+                anchor_c=None,
+                used_before=None,
+                owner_used=owner_used,
+                proposals_seen=proposals_seen,
+                rejected_count=rejected_count,
+                dup_count=dup_count,
+                next_t=None,
+                reason=f"unconfirmed pending write token {ev.token!r} blocks new write authority",
+            )
+
+        # Confirmed write validation
+        if not (
+            _is_exact_int(ev.effective_time)
+            and _is_exact_int(ev.seq)
+            and _is_exact_int(ev.epoch)
+            and _is_exact_int(ev.code)
+        ):
+            return _fail(
+                "invalid_event_metadata",
+                current_c=None,
+                anchor_c=None,
+                used_before=None,
+                owner_used=owner_used,
+                proposals_seen=proposals_seen,
+                rejected_count=rejected_count,
+                dup_count=dup_count,
+                next_t=None,
+                reason="confirmed event requires exact integer effective_time, seq, epoch, and code",
+            )
+
+        t_ev = int(ev.effective_time)
+        s_ev = int(ev.seq)
+        ep_ev = int(ev.epoch)
+        c_ev = int(ev.code)
+        order_key = (t_ev, s_ev)
+
+        if last_order_key is not None and order_key <= last_order_key:
+            return _fail(
+                "order_violation",
+                current_c=None,
+                anchor_c=None,
+                used_before=None,
+                owner_used=owner_used,
+                proposals_seen=proposals_seen,
+                rejected_count=rejected_count,
+                dup_count=dup_count,
+                next_t=None,
+                reason=f"late or out-of-order confirmed event {(t_ev, s_ev)} after {last_order_key}",
+            )
+        if t_ev > cand_t:
+            return _fail(
+                "order_violation",
+                current_c=None,
+                anchor_c=None,
+                used_before=None,
+                owner_used=owner_used,
+                proposals_seen=proposals_seen,
+                rejected_count=rejected_count,
+                dup_count=dup_count,
+                next_t=None,
+                reason=f"confirmed event effective_time {t_ev} exceeds candidate_effective_time {cand_t}",
+            )
+        if policy.window_mode == "fixed_window" and t_ev >= w_end:
+            return _fail(
+                "order_violation",
+                current_c=None,
+                anchor_c=None,
+                used_before=None,
+                owner_used=owner_used,
+                proposals_seen=proposals_seen,
+                rejected_count=rejected_count,
+                dup_count=dup_count,
+                next_t=None,
+                reason=f"confirmed event effective_time {t_ev} lies past fixed window end {w_end}",
+            )
+        if not (lo <= c_ev <= hi):
+            return _fail(
+                "range_violation",
+                current_c=None,
+                anchor_c=None,
+                used_before=None,
+                owner_used=owner_used,
+                proposals_seen=proposals_seen,
+                rejected_count=rejected_count,
+                dup_count=dup_count,
+                next_t=None,
+                reason=f"confirmed code {c_ev} outside [{lo}, {hi}]",
+            )
+        if ep_ev > ep or (ep_ev == ep and ev.owner != writer):
+            return _fail(
+                "owner_conflict",
+                current_c=None,
+                anchor_c=None,
+                used_before=None,
+                owner_used=owner_used,
+                proposals_seen=proposals_seen,
+                rejected_count=rejected_count,
+                dup_count=dup_count,
+                next_t=None,
+                reason=f"authority conflict: event owner={ev.owner!r} epoch={ep_ev} vs writer={writer!r} epoch={ep}",
+            )
+
+        if _in_active_window(t_ev):
+            if not entered_window:
+                window_anchor_c = current_c
+                entered_window = True
+            if earliest_in_window_time is None or t_ev < earliest_in_window_time:
+                earliest_in_window_time = t_ev
+            in_window_owners.add(ev.owner)
+            if policy.execution_path_mode == "cumulative_writes":
+                step_tr = abs(c_ev - current_c)
+                used_before += step_tr
+                owner_used[ev.owner] = owner_used.get(ev.owner, 0) + step_tr
+            else:
+                used_before = abs(c_ev - window_anchor_c)
+                owner_used = {ev.owner: used_before}
+        else:
+            # Event precedes the active window: advances anchor cleanly without charging active window!
+            window_anchor_c = c_ev
+
+        current_c = c_ev
+        last_order_key = order_key
+
+    if not entered_window:
+        window_anchor_c = current_c
+
+    def _recovery_time(has_budget_now: bool) -> int:
+        if has_budget_now:
+            return cand_t
+        if policy.window_mode == "fixed_window":
+            return w_end
+        if policy.window_mode == "rolling_window":
+            if earliest_in_window_time is not None:
+                return earliest_in_window_time + w_dur
+            return cand_t + w_dur
+        return cand_t
+
+    if current_c != exp_c:
+        return _fail(
+            "stale_anchor",
+            current_c=current_c,
+            anchor_c=window_anchor_c,
+            used_before=used_before,
+            owner_used=owner_used,
+            proposals_seen=proposals_seen,
+            rejected_count=rejected_count,
+            dup_count=dup_count,
+            next_t=_recovery_time(used_before < budget),
+            reason=f"expected_current_code ({exp_c}) != committed current_code ({current_c})",
+            exceeded_before=(used_before > budget),
+        )
+
+    if not policy.allow_same_window_second_writer:
+        other_owners = sorted(o for o in in_window_owners if o != writer)
+        if other_owners:
+            return _fail(
+                "single_writer_window_occupied",
+                current_c=current_c,
+                anchor_c=window_anchor_c,
+                used_before=used_before,
+                owner_used=owner_used,
+                proposals_seen=proposals_seen,
+                rejected_count=rejected_count,
+                dup_count=dup_count,
+                next_t=_recovery_time(False),
+                reason=f"active window already written by {other_owners}; single effective writer enforced",
+                exceeded_before=(used_before > budget),
+                legal_bounds=(current_c, current_c),
+            )
+
+    if used_before > budget:
+        return _fail(
+            "budget_already_exceeded",
+            current_c=current_c,
+            anchor_c=window_anchor_c,
+            used_before=used_before,
+            owner_used=owner_used,
+            proposals_seen=proposals_seen,
+            rejected_count=rejected_count,
+            dup_count=dup_count,
+            next_t=_recovery_time(False),
+            reason=f"window command travel already used {used_before} > budget {budget}",
+            exceeded_before=True,
+            legal_bounds=(current_c, current_c),
+        )
+
+    rem = budget - used_before
+    if policy.execution_path_mode == "cumulative_writes":
+        legal_lo = max(lo, current_c - rem)
+        legal_hi = min(hi, current_c + rem)
+    else:
+        legal_lo = max(lo, window_anchor_c - budget)
+        legal_hi = min(hi, window_anchor_c + budget)
+
+    net_before = abs(current_c - window_anchor_c)
+
+    if desired_code is None:
+        can_move = legal_lo < current_c or legal_hi > current_c
+        return {
+            "status": ("budget_query_ok" if can_move else "no_budget_remaining"),
+            "can_quote": can_move,
+            "writer": writer,
+            "epoch": ep,
+            "window_mode": policy.window_mode,
+            "execution_path_mode": policy.execution_path_mode,
+            "window_bounds": (
+                (w_start, w_end)
+                if policy.window_mode == "fixed_window"
+                else ((cand_t - w_dur, cand_t) if policy.window_mode == "rolling_window" else (cand_t, cand_t))
+            ),
+            "candidate_effective_time": cand_t,
+            "window_anchor_code": window_anchor_c,
+            "current_code": current_c,
+            "expected_current_code": exp_c,
+            "desired_code": None,
+            "quoted_code": None,
+            "effective_code_after": current_c,
+            "legal_code_bounds": (legal_lo, legal_hi),
+            "travel_budget_codes": budget,
+            "travel_used_before": used_before,
+            "travel_remaining_codes": rem,
+            "travel_used_after": used_before,
+            "net_change_before": net_before,
+            "net_change_after": net_before,
+            "travel_budget_exceeded_before": False,
+            "was_trimmed_by_remaining_budget": False,
+            "was_cancelled_zero_budget": False,
+            "unconstrained_total_travel": None,
+            "unconstrained_net_change": None,
+            "unconstrained_exceeds_travel_budget": None,
+            "unconstrained_hidden_by_net_change": None,
+            "owner_travel_breakdown": dict(owner_used),
+            "incumbent_proposals_ignored": list(proposals_seen),
+            "rejected_events_ignored": rejected_count,
+            "duplicate_tokens_ignored": dup_count,
+            "next_writable_time": _recovery_time(can_move),
+            "audit_reason": (
+                f"remaining travel budget {rem} codes allows [{legal_lo}, {legal_hi}]"
+                if can_move
+                else f"no remaining travel budget ({used_before}/{budget} used)"
+            ),
+            "is_sufficient_pass_certificate": False,
+        }
+
+    des_c = int(desired_code)
+    if policy.execution_path_mode == "cumulative_writes":
+        uncon_total = used_before + abs(des_c - current_c)
+    else:
+        uncon_total = abs(des_c - window_anchor_c)
+    uncon_net = abs(des_c - window_anchor_c)
+    uncon_exceeds = bool(uncon_total > budget)
+    uncon_hidden = bool(uncon_net <= budget < uncon_total)
+
+    quoted_c = min(legal_hi, max(legal_lo, des_c))
+    was_trimmed = bool(quoted_c != des_c)
+    was_cancelled_zero = bool(des_c != current_c and quoted_c == current_c and rem == 0 and policy.execution_path_mode == "cumulative_writes")
+
+    if quoted_c == current_c:
+        status = "no_budget_remaining" if was_cancelled_zero else "no_write_unchanged"
+        reason = (
+            f"remaining travel budget exhausted ({used_before}/{budget} used); candidate move {current_c}->{des_c} cancelled"
+            if was_cancelled_zero
+            else "desired command leaves committed code unchanged"
+        )
+        return {
+            "status": status,
+            "can_quote": False,
+            "writer": writer,
+            "epoch": ep,
+            "window_mode": policy.window_mode,
+            "execution_path_mode": policy.execution_path_mode,
+            "window_bounds": (
+                (w_start, w_end)
+                if policy.window_mode == "fixed_window"
+                else ((cand_t - w_dur, cand_t) if policy.window_mode == "rolling_window" else (cand_t, cand_t))
+            ),
+            "candidate_effective_time": cand_t,
+            "window_anchor_code": window_anchor_c,
+            "current_code": current_c,
+            "expected_current_code": exp_c,
+            "desired_code": des_c,
+            "quoted_code": None,
+            "effective_code_after": current_c,
+            "legal_code_bounds": (legal_lo, legal_hi),
+            "travel_budget_codes": budget,
+            "travel_used_before": used_before,
+            "travel_remaining_codes": rem,
+            "travel_used_after": used_before,
+            "net_change_before": net_before,
+            "net_change_after": net_before,
+            "travel_budget_exceeded_before": False,
+            "was_trimmed_by_remaining_budget": was_trimmed,
+            "was_cancelled_zero_budget": was_cancelled_zero,
+            "unconstrained_total_travel": uncon_total,
+            "unconstrained_net_change": uncon_net,
+            "unconstrained_exceeds_travel_budget": uncon_exceeds,
+            "unconstrained_hidden_by_net_change": uncon_hidden,
+            "owner_travel_breakdown": dict(owner_used),
+            "incumbent_proposals_ignored": list(proposals_seen),
+            "rejected_events_ignored": rejected_count,
+            "duplicate_tokens_ignored": dup_count,
+            "next_writable_time": _recovery_time(not was_cancelled_zero and rem > 0),
+            "audit_reason": reason,
+            "is_sufficient_pass_certificate": False,
+        }
+
+    if policy.execution_path_mode == "cumulative_writes":
+        used_after = used_before + abs(quoted_c - current_c)
+        owner_after = dict(owner_used)
+        owner_after[writer] = owner_after.get(writer, 0) + abs(quoted_c - current_c)
+    else:
+        used_after = abs(quoted_c - window_anchor_c)
+        owner_after = {writer: used_after}
+    net_after = abs(quoted_c - window_anchor_c)
+    rem_after = max(0, budget - used_after)
+    status = "quote_trimmed_by_remaining_budget" if was_trimmed else "quote_ok"
+    reason = (
+        f"candidate {current_c}->{des_c} trimmed to {quoted_c} within remaining window travel {rem}"
+        if was_trimmed
+        else f"quoted {current_c}->{quoted_c} (window travel {used_after}/{budget}, net {net_after})"
+    )
+    return {
+        "status": status,
+        "can_quote": True,
+        "writer": writer,
+        "epoch": ep,
+        "window_mode": policy.window_mode,
+        "execution_path_mode": policy.execution_path_mode,
+        "window_bounds": (
+            (w_start, w_end)
+            if policy.window_mode == "fixed_window"
+            else ((cand_t - w_dur, cand_t) if policy.window_mode == "rolling_window" else (cand_t, cand_t))
+        ),
+        "candidate_effective_time": cand_t,
+        "window_anchor_code": window_anchor_c,
+        "current_code": current_c,
+        "expected_current_code": exp_c,
+        "desired_code": des_c,
+        "quoted_code": quoted_c,
+        "effective_code_after": quoted_c,
+        "legal_code_bounds": (legal_lo, legal_hi),
+        "travel_budget_codes": budget,
+        "travel_used_before": used_before,
+        "travel_remaining_codes": rem,
+        "travel_used_after": used_after,
+        "net_change_before": net_before,
+        "net_change_after": net_after,
+        "travel_budget_exceeded_before": False,
+        "was_trimmed_by_remaining_budget": was_trimmed,
+        "was_cancelled_zero_budget": False,
+        "unconstrained_total_travel": uncon_total,
+        "unconstrained_net_change": uncon_net,
+        "unconstrained_exceeds_travel_budget": uncon_exceeds,
+        "unconstrained_hidden_by_net_change": uncon_hidden,
+        "owner_travel_breakdown": owner_after,
+        "incumbent_proposals_ignored": list(proposals_seen),
+        "rejected_events_ignored": rejected_count,
+        "duplicate_tokens_ignored": dup_count,
+        "next_writable_time": _recovery_time(rem_after > 0),
+        "audit_reason": reason,
+        "is_sufficient_pass_certificate": False,
+    }
+
+
+# ---------------------------------------------------------------------------
+# #402: Honest prefix-matched historical order audit & acceptance summary table
+# ---------------------------------------------------------------------------
+
+def _extract_exact_int_vector(vals: Sequence[int] | np.ndarray, name: str) -> list[int]:
+    if isinstance(vals, np.ndarray):
+        raw = vals.reshape(-1).tolist()
+    else:
+        raw = list(vals)
+    if len(raw) == 0:
+        raise ValueError(f"{name} must be non-empty")
+    out: list[int] = []
+    for item in raw:
+        if not _is_exact_int(item):
+            raise ValueError(f"{name} must contain exact native integer codes, got {item!r}")
+        out.append(int(item))
+    return out
+
+
+def _eval_monotone_dominance_rung(
+    *,
+    logged_codes: list[int],
+    logged_y: list[float],
+    valid: list[bool],
+    ew_lo: int,
+    ew_hi: int,
+    goal: float,
+    tol: float,
+    margin: float,
+    bound_for_low_miss: list[int],
+    bound_for_high_miss: list[int],
+    direct_acting: bool,
+) -> dict[str, Any]:
+    """Evaluate one monotone-dominance rung against the logged command trajectory (#402).
+
+    Direct-acting (`direct_acting=True`):
+      - Low-side miss (`y + margin < goal - tol`): excluded if candidate upper bound `<= logged`
+        at every step `0..t` (candidate can never drive output higher than logged record).
+      - High-side miss (`y - margin > goal + tol`): excluded if candidate lower bound `>= logged`
+        at every step `0..t` (candidate can never drive output lower than logged record).
+    Reverse-acting (`direct_acting=False`) flips input inequality directions cleanly.
+    """
+    h = len(logged_codes)
+    # Longest prefix where bound satisfies dominance ordering
+    low_prefix = h
+    high_prefix = h
+    for t in range(h):
+        if direct_acting:
+            if low_prefix == h and bound_for_low_miss[t] > logged_codes[t]:
+                low_prefix = t
+            if high_prefix == h and bound_for_high_miss[t] < logged_codes[t]:
+                high_prefix = t
+        else:
+            if low_prefix == h and bound_for_low_miss[t] < logged_codes[t]:
+                low_prefix = t
+            if high_prefix == h and bound_for_high_miss[t] > logged_codes[t]:
+                high_prefix = t
+
+    low_deficits: list[tuple[int, float]] = []
+    high_deficits: list[tuple[int, float]] = []
+    for t in range(ew_lo, ew_hi):
+        if not valid[t]:
+            continue
+        gap_lo = (goal - tol - margin) - logged_y[t]
+        if gap_lo > 1e-9 and t < low_prefix:
+            low_deficits.append((t, float(gap_lo)))
+        gap_hi = logged_y[t] - (goal + tol + margin)
+        if gap_hi > 1e-9 and t < high_prefix:
+            high_deficits.append((t, float(gap_hi)))
+
+    all_hits = sorted(low_deficits + high_deficits, key=lambda x: x[0])
+    excluded = bool(len(all_hits) > 0)
+    return {
+        "excluded": excluded,
+        "excluded_low_side": bool(len(low_deficits) > 0),
+        "excluded_high_side": bool(len(high_deficits) > 0),
+        "low_dominance_prefix_length": int(low_prefix),
+        "high_dominance_prefix_length": int(high_prefix),
+        "n_excluded_eval_points": int(len(all_hits)),
+        "first_excluded_eval_step": (int(all_hits[0][0]) if excluded else None),
+        "max_deficit": float(max((d for _, d in all_hits), default=0.0)),
+        "sum_deficit": float(sum(d for _, d in all_hits)),
+    }
+
+
+def audit_historical_prefix_order(
+    *,
+    logged_codes: Sequence[int] | np.ndarray,
+    candidate_codes: Sequence[int] | np.ndarray,
+    logged_y: Sequence[float] | np.ndarray,
+    eval_window: tuple[int, int],
+    goal: float,
+    tol: float,
+    margin: float = 0.0,
+    prev_code: Optional[int] = None,
+    logged_valid_mask: Optional[Sequence[bool] | np.ndarray] = None,
+    command_effective_times_s: Optional[Sequence[float]] = None,
+    sensor_times_s: Optional[Sequence[float]] = None,
+    code_low: Optional[int] = None,
+    code_high: Optional[int] = None,
+    slew_codes: Optional[int] = None,
+    direct_acting: Optional[bool] = None,
+    order_id: Optional[str] = None,
+) -> dict[str, Any]:
+    """Per-order honest historical prefix-replay audit separating unknown vs failure (#402).
+
+    Strict evidence rules:
+      1. Compares exact issued native integer codes (`candidate_codes` vs `logged_codes`) —
+         NEVER treats close continuous proposals as matched physical commands.
+      2. Stops reusing logged CV measurements at the exact first command divergence; missing
+         sensor readings (`logged_valid_mask[t] == False`) stay unknown and are NEVER imputed.
+      3. Keeps command-effective clocks and sensor-measurement clocks strictly separate.
+      4. Optionally runs a 3-rung incremental monotone-dominance ladder ONLY when caller
+         explicitly declares `direct_acting` (`True`/`False`) together with actuator bounds:
+           - Rung 1: full physical actuator range (`[code_low, code_high]`)
+           - Rung 2: customer per-step slew permit (`slew_codes`) — reports incremental exclusions
+           - Rung 3: strongest legal continuation after `candidate_codes[0]` — reports incremental
+             exclusions while explicitly keeping alternative first moves as `"unknown"`.
+         Disabling `direct_acting=None` cleanly retracts all monotone inference while retaining
+         exact matched-prefix replay.
+    """
+    log_c = _extract_exact_int_vector(logged_codes, "logged_codes")
+    cand_c = _extract_exact_int_vector(candidate_codes, "candidate_codes")
+    h = len(log_c)
+    if len(cand_c) > h:
+        raise ValueError(f"candidate_codes length ({len(cand_c)}) exceeds logged_codes length ({h})")
+
+    y_arr = np.asarray(logged_y, dtype=np.float64).reshape(-1)
+    if int(y_arr.size) != h:
+        raise ValueError(f"logged_y length ({y_arr.size}) != logged_codes length ({h})")
+    if not bool(np.all(np.isfinite(y_arr))):
+        # Allow NaN only where explicitly masked invalid
+        if logged_valid_mask is None:
+            raise ValueError("logged_y contains non-finite values without logged_valid_mask")
+
+    if logged_valid_mask is None:
+        valid = [True] * h
+    else:
+        vm = np.asarray(logged_valid_mask, dtype=bool).reshape(-1)
+        if int(vm.size) != h:
+            raise ValueError(f"logged_valid_mask length ({vm.size}) != logged_codes length ({h})")
+        valid = [bool(x) for x in vm.tolist()]
+
+    y_list = [float(v) for v in y_arr.tolist()]
+    for t in range(h):
+        if valid[t] and not math.isfinite(y_list[t]):
+            raise ValueError(f"logged_y[{t}] is non-finite while logged_valid_mask[{t}] is True")
+
+    ew_lo, ew_hi = int(eval_window[0]), int(eval_window[1])
+    if not (0 <= ew_lo < ew_hi <= h):
+        raise ValueError(f"eval_window ({ew_lo}, {ew_hi}) must satisfy 0 <= start < end <= {h}")
+
+    g = float(goal)
+    t_band = float(tol)
+    m_val = float(margin)
+    if not (math.isfinite(g) and math.isfinite(t_band) and math.isfinite(m_val)) or t_band < 0.0 or m_val < 0.0:
+        raise ValueError("goal, tol (>=0), and margin (>=0) must be finite")
+
+    if command_effective_times_s is not None and len(command_effective_times_s) != h:
+        raise ValueError(f"command_effective_times_s length != {h}")
+    if sensor_times_s is not None and len(sensor_times_s) != h:
+        raise ValueError(f"sensor_times_s length != {h}")
+
+    if prev_code is not None and not _is_exact_int(prev_code):
+        raise ValueError(f"prev_code must be an exact integer, got {prev_code!r}")
+    if code_low is not None and not _is_exact_int(code_low):
+        raise ValueError(f"code_low must be an exact integer, got {code_low!r}")
+    if code_high is not None and not _is_exact_int(code_high):
+        raise ValueError(f"code_high must be an exact integer, got {code_high!r}")
+    if slew_codes is not None and (not _is_exact_int(slew_codes) or int(slew_codes) < 0):
+        raise ValueError(f"slew_codes must be a non-negative integer, got {slew_codes!r}")
+    if (code_low is None) != (code_high is None):
+        raise ValueError("code_low and code_high must both be provided or both be None")
+    if code_low is not None and int(code_low) > int(code_high):
+        raise ValueError(f"code_low ({code_low}) must be <= code_high ({code_high})")
+
+    # 1. Exact command-prefix match length (native integer equality only)
+    matched_len = 0
+    for t in range(len(cand_c)):
+        if cand_c[t] == log_c[t]:
+            matched_len += 1
+        else:
+            break
+
+    exact_full_match = bool(matched_len == h)
+    last_matched_step = (matched_len - 1) if matched_len > 0 else None
+    first_div_step = None if exact_full_match else matched_len
+    first_div_log = None if (first_div_step is None or first_div_step >= h) else log_c[first_div_step]
+    first_div_cand = None if (first_div_step is None or first_div_step >= len(cand_c)) else cand_c[first_div_step]
+
+    cmd_clock_last = (
+        float(command_effective_times_s[last_matched_step])
+        if (command_effective_times_s is not None and last_matched_step is not None)
+        else None
+    )
+    sensor_clock_last = (
+        float(sensor_times_s[last_matched_step])
+        if (sensor_times_s is not None and last_matched_step is not None)
+        else None
+    )
+
+    # 2. Incumbent permit compliance
+    incumbent_max_slew: Optional[int] = None
+    if prev_code is not None:
+        seq_prev = [int(prev_code)] + log_c[:-1]
+        incumbent_max_slew = max(abs(a - b) for a, b in zip(log_c, seq_prev))
+    incumbent_permit_ok: Optional[bool] = None
+    if code_low is not None or slew_codes is not None:
+        ok = True
+        if code_low is not None:
+            assert code_high is not None
+            ok = ok and all(int(code_low) <= c <= int(code_high) for c in log_c)
+        if slew_codes is not None:
+            if prev_code is None:
+                raise ValueError("prev_code is required to verify slew_codes compliance")
+            assert incumbent_max_slew is not None
+            ok = ok and (incumbent_max_slew <= int(slew_codes))
+        incumbent_permit_ok = bool(ok)
+
+    # 3. Eval-window sensor validity & incumbent outcomes
+    ew_total = ew_hi - ew_lo
+    ew_valid_steps = [t for t in range(ew_lo, ew_hi) if valid[t]]
+    ew_valid_cnt = len(ew_valid_steps)
+    ew_missing_cnt = ew_total - ew_valid_cnt
+    full_no_dropout = bool(all(valid))
+
+    inc_all_clear = True
+    inc_any_out = False
+    for t in ew_valid_steps:
+        err = abs(y_list[t] - g)
+        if err + m_val > t_band + 1e-9:
+            inc_all_clear = False
+        if err - m_val > t_band + 1e-9:
+            inc_any_out = True
+    inc_verified_delivery = bool(ew_missing_cnt == 0 and inc_all_clear)
+    inc_verified_failure = bool(inc_any_out)
+    inc_uncertain = bool(not inc_verified_delivery and not inc_verified_failure)
+
+    # 4. Exact prefix-replay candidate evidence (zero dynamics / monotone assumption)
+    prefix_bad: list[tuple[int, float]] = []
+    for t in ew_valid_steps:
+        if t < matched_len:
+            err = abs(y_list[t] - g)
+            deficit = err - (t_band + m_val)
+            if deficit > 1e-9:
+                prefix_bad.append((t, float(deficit)))
+
+    excl_prefix = bool(len(prefix_bad) > 0)
+    verified_deliv_exact = bool(exact_full_match and inc_verified_delivery)
+    if excl_prefix:
+        outcome_status = "excluded_delivery_failure"
+        reason = (
+            f"matched logged native codes through step {last_matched_step}; "
+            f"{len(prefix_bad)} valid eval point(s) violate goal±(tol+margin) "
+            f"(earliest step {prefix_bad[0][0]}, max deficit {max(d for _, d in prefix_bad):.4g})"
+        )
+    elif verified_deliv_exact:
+        outcome_status = "verified_delivery_on_exact_match"
+        reason = "matched logged native codes across entire horizon and all eval readings clear goal±(tol-margin)"
+    elif exact_full_match:
+        outcome_status = "unknown_sensor_dropout_or_margin"
+        reason = (
+            f"matched entire horizon ({h} steps) but outcome remains indeterminate due to "
+            f"{ew_missing_cnt} missing eval point(s) or ±{m_val:g} measurement margin"
+        )
+    else:
+        outcome_status = "unknown_diverged_from_logged_inputs"
+        reason = (
+            f"candidate diverged from logged command at step {first_div_step} "
+            f"(logged={first_div_log}, candidate={first_div_cand}) before any matched-prefix failure; "
+            f"counterfactual trajectory is unknown"
+        )
+
+    # 5. Optional 3-rung incremental monotone-dominance ladder
+    monotone_ladder: Optional[dict[str, Any]] = None
+    if direct_acting is not None:
+        if code_low is None or code_high is None:
+            raise ValueError("code_low and code_high are required when direct_acting is specified")
+        c_lo_i = int(code_low)
+        c_hi_i = int(code_high)
+        da = bool(direct_acting)
+
+        # Rung 1: full physical actuator range
+        r1 = _eval_monotone_dominance_rung(
+            logged_codes=log_c,
+            logged_y=y_list,
+            valid=valid,
+            ew_lo=ew_lo,
+            ew_hi=ew_hi,
+            goal=g,
+            tol=t_band,
+            margin=m_val,
+            bound_for_low_miss=[c_hi_i if da else c_lo_i] * h,
+            bound_for_high_miss=[c_lo_i if da else c_hi_i] * h,
+            direct_acting=da,
+        )
+        r1["requires_upstream_or_target_change_discussion"] = bool(r1["excluded"])
+        r1["do_not_treat_as_imitation_success_sample"] = bool(r1["excluded"])
+
+        # Rung 2: customer per-step slew permit (incremental over Rung 1)
+        r2: Optional[dict[str, Any]] = None
+        if slew_codes is not None and prev_code is not None:
+            sc_i = int(slew_codes)
+            p_i = int(prev_code)
+            up_r2 = [min(c_hi_i, p_i + sc_i * (t + 1)) for t in range(h)]
+            dn_r2 = [max(c_lo_i, p_i - sc_i * (t + 1)) for t in range(h)]
+            r2 = _eval_monotone_dominance_rung(
+                logged_codes=log_c,
+                logged_y=y_list,
+                valid=valid,
+                ew_lo=ew_lo,
+                ew_hi=ew_hi,
+                goal=g,
+                tol=t_band,
+                margin=m_val,
+                bound_for_low_miss=(up_r2 if da else dn_r2),
+                bound_for_high_miss=(dn_r2 if da else up_r2),
+                direct_acting=da,
+            )
+            r2["incremental_exclusion_over_rung1"] = bool(r2["excluded"] and not r1["excluded"])
+
+        # Rung 3: strongest legal continuation after candidate's actual first move (incremental over Rung 2)
+        r3: Optional[dict[str, Any]] = None
+        if slew_codes is not None and len(cand_c) >= 1:
+            sc_i = int(slew_codes)
+            u0_i = cand_c[0]
+            up_r3 = [min(c_hi_i, u0_i + sc_i * t) for t in range(h)]
+            dn_r3 = [max(c_lo_i, u0_i - sc_i * t) for t in range(h)]
+            r3 = _eval_monotone_dominance_rung(
+                logged_codes=log_c,
+                logged_y=y_list,
+                valid=valid,
+                ew_lo=ew_lo,
+                ew_hi=ew_hi,
+                goal=g,
+                tol=t_band,
+                margin=m_val,
+                bound_for_low_miss=(up_r3 if da else dn_r3),
+                bound_for_high_miss=(dn_r3 if da else up_r3),
+                direct_acting=da,
+            )
+            prev_excl = bool(r1["excluded"] or (r2 is not None and r2["excluded"]))
+            r3["candidate_first_code"] = u0_i
+            r3["incremental_exclusion_over_rung2"] = bool(r3["excluded"] and not prev_excl)
+            r3["alternative_first_move_outcome"] = "unknown"
+
+        any_mono = bool(
+            r1["excluded"]
+            or (r2 is not None and r2["excluded"])
+            or (r3 is not None and r3["excluded"])
+        )
+        monotone_ladder = {
+            "direct_acting": da,
+            "assumption_status": "opt_in_retractable_physical_order_assumption",
+            "rung1_full_actuator_range": r1,
+            "rung2_customer_slew_limit": r2,
+            "rung3_after_candidate_first_move": r3,
+            "any_rung_excluded": any_mono,
+            "incremental_exclusion_over_matched_prefix": bool(any_mono and not excl_prefix),
+        }
+
+    return {
+        "order_id": order_id,
+        "horizon_steps": h,
+        "eval_window": (ew_lo, ew_hi),
+        "matched_prefix_length": matched_len,
+        "last_matched_command_step": last_matched_step,
+        "last_reusable_sensor_step": last_matched_step,
+        "command_clock_last_matched_s": cmd_clock_last,
+        "sensor_clock_last_reusable_s": sensor_clock_last,
+        "first_divergence_step": first_div_step,
+        "first_divergence_logged_code": first_div_log,
+        "first_divergence_candidate_code": first_div_cand,
+        "exact_full_horizon_match": exact_full_match,
+        "incumbent_satisfies_customer_permit": incumbent_permit_ok,
+        "incumbent_max_step_slew": incumbent_max_slew,
+        "eval_window_total_points": ew_total,
+        "eval_window_valid_points": ew_valid_cnt,
+        "eval_window_missing_points": ew_missing_cnt,
+        "full_horizon_no_dropout": full_no_dropout,
+        "incumbent_verified_delivery": inc_verified_delivery,
+        "incumbent_verified_failure": inc_verified_failure,
+        "incumbent_uncertain": inc_uncertain,
+        "excluded_by_matched_prefix": excl_prefix,
+        "verified_delivery_on_exact_match": verified_deliv_exact,
+        "determinable_without_monotone": bool(excl_prefix or verified_deliv_exact),
+        "outcome_status": outcome_status,
+        "first_failure_step": (int(prefix_bad[0][0]) if excl_prefix else None),
+        "max_deficit": float(max((d for _, d in prefix_bad), default=0.0)),
+        "sum_deficit": float(sum(d for _, d in prefix_bad)),
+        "reason": reason,
+        "monotone_dominance_ladder": monotone_ladder,
+        "is_sufficient_pass_certificate": False,
+    }
+
+
+def summarize_historical_prefix_acceptance_table(
+    order_audits: Sequence[Mapping[str, Any]],
+    *,
+    include_monotone_exclusions: bool = False,
+    milestones: Sequence[int] = (1, 5, 30, 90, 120),
+    cohort_name: str = "all",
+) -> dict[str, Any]:
+    """Aggregate per-order historical audits into an honest acceptance & outer-bound table (#402).
+
+    Strictly separates `unknown_orders` (missing counterfactual evidence or sensor dropouts)
+    from `excluded_delivery_failure_orders`, reports prefix-match survival distribution,
+    permit compliance, sensor dropouts, and paired same-origin delivery delta bounds
+    (`[delta_delivered_min, delta_delivered_max]`) without extrapolating across cohorts.
+    """
+    audits = list(order_audits)
+    n = len(audits)
+    if n == 0:
+        raise ValueError("order_audits must be non-empty")
+
+    match_dist = {
+        f"match_ge_{int(m)}": sum(int(int(r["matched_prefix_length"]) >= int(m)) for r in audits)
+        for m in milestones
+    }
+
+    inc_lo = inc_hi = cand_lo = cand_hi = win = lose = 0
+    exact_cnt = 0
+    exact_fail_cnt = 0
+    partial_fail_cnt = 0
+    mono_r1_cnt = 0
+    mono_r2_inc_cnt = 0
+    mono_r3_inc_cnt = 0
+    verified_deliv_cnt = 0
+    excluded_total_cnt = 0
+    unknown_diverged_cnt = 0
+    unknown_dropout_cnt = 0
+    permit_ok_cnt = 0
+    permit_viol_cnt = 0
+    eval_dropout_orders = 0
+    full_no_dropout_orders = 0
+
+    for r in audits:
+        lo = int(bool(r["incumbent_verified_delivery"]))
+        hi = 1 - int(bool(r["incumbent_verified_failure"]))
+        eq = bool(r["exact_full_horizon_match"])
+        prefix_excl = bool(r["excluded_by_matched_prefix"])
+        ladder = r.get("monotone_dominance_ladder")
+
+        mono_excl = False
+        if ladder is not None:
+            r1 = ladder.get("rung1_full_actuator_range")
+            r2 = ladder.get("rung2_customer_slew_limit")
+            r3 = ladder.get("rung3_after_candidate_first_move")
+            if r1 is not None and bool(r1.get("excluded")):
+                mono_r1_cnt += 1
+            if r2 is not None and bool(r2.get("incremental_exclusion_over_rung1")):
+                mono_r2_inc_cnt += 1
+            if r3 is not None and bool(r3.get("incremental_exclusion_over_rung2")):
+                mono_r3_inc_cnt += 1
+            if include_monotone_exclusions and bool(ladder.get("any_rung_excluded")):
+                mono_excl = True
+
+        blocked = bool(prefix_excl or mono_excl)
+        if blocked:
+            excluded_total_cnt += 1
+            if eq:
+                exact_fail_cnt += 1
+            elif prefix_excl:
+                partial_fail_cnt += 1
+        elif bool(r["verified_delivery_on_exact_match"]):
+            verified_deliv_cnt += 1
+        elif eq:
+            unknown_dropout_cnt += 1
+        else:
+            unknown_diverged_cnt += 1
+
+        if eq:
+            exact_cnt += 1
+
+        p_ok = r.get("incumbent_satisfies_customer_permit")
+        if p_ok is True:
+            permit_ok_cnt += 1
+        elif p_ok is False:
+            permit_viol_cnt += 1
+
+        if int(r["eval_window_missing_points"]) > 0:
+            eval_dropout_orders += 1
+        if bool(r["full_horizon_no_dropout"]):
+            full_no_dropout_orders += 1
+
+        # Paired same-origin outer bounds (preserving exact-match correlation!)
+        inc_lo += lo
+        inc_hi += hi
+        if eq:
+            cand_lo += lo
+            cand_hi += hi
+        elif not blocked:
+            cand_hi += 1
+            win += 1 - lo
+            lose += hi
+        else:
+            # Blocked candidate cannot deliver; incumbent's upper bound hi is 0 whenever blocked
+            # comes from incumbent's own failing logged readings (kept general via `lose += hi`).
+            lose += hi
+
+    determinable = excluded_total_cnt + verified_deliv_cnt
+    unknown_total = unknown_diverged_cnt + unknown_dropout_cnt
+    delta_min = -lose
+    delta_max = win
+    return {
+        "cohort_name": str(cohort_name),
+        "include_monotone_exclusions": bool(include_monotone_exclusions),
+        "total_orders": n,
+        "determinable_orders": determinable,
+        "unknown_orders": unknown_total,
+        "unknown_diverged_orders": unknown_diverged_cnt,
+        "unknown_dropout_or_margin_orders": unknown_dropout_cnt,
+        "verified_delivery_orders": verified_deliv_cnt,
+        "excluded_delivery_failure_orders": excluded_total_cnt,
+        "exact_full_match_orders": exact_cnt,
+        "exact_full_match_failures": exact_fail_cnt,
+        "matched_prefix_partial_failures": partial_fail_cnt,
+        "monotone_rung1_full_range_failures": mono_r1_cnt,
+        "monotone_rung2_incremental_slew_failures": mono_r2_inc_cnt,
+        "monotone_rung3_incremental_first_move_failures": mono_r3_inc_cnt,
+        "matched_prefix_distribution": match_dist,
+        "incumbent_permit_compliant_orders": permit_ok_cnt,
+        "incumbent_permit_violated_orders": permit_viol_cnt,
+        "orders_with_eval_sensor_dropout": eval_dropout_orders,
+        "orders_full_horizon_no_dropout": full_no_dropout_orders,
+        "incumbent_delivered_lower": inc_lo,
+        "incumbent_delivered_upper": inc_hi,
+        "candidate_delivered_lower": cand_lo,
+        "candidate_delivered_upper": cand_hi,
+        "delta_delivered_min": delta_min,
+        "delta_delivered_max": delta_max,
+        "delta_rate_pct_min": float(100.0 * delta_min / n),
+        "delta_rate_pct_max": float(100.0 * delta_max / n),
+        "gain_identified": bool(delta_min > 0),
+        "next_step_guidance": (
+            "isolated_reversible_testbench_required_for_causal_gain"
+            if unknown_total > 0
+            else "cohort_fully_determined_on_identical_inputs"
+        ),
+        "is_sufficient_pass_certificate": False,
+    }
+
+
 __all__ = [
+    "ActuatorWriteEvent",
     "DiscreteWritePanelSpec",
     "HandbackContract",
     "SupervisoryTickContext",
     "TimedDeliveryOrder",
+    "WindowTravelPolicy",
     "audit_discrete_write_panel_order",
+    "audit_historical_prefix_order",
     "audit_shadow_handoff_windows",
     "check_monotone_counterfactual_exclusion",
     "check_pi_handback_necessary_envelope",
@@ -2720,5 +3910,7 @@ __all__ = [
     "preview_missing_target_history_sensitivity",
     "preview_scale_and_unit_sensitivity",
     "quantize_panel_command",
+    "quote_windowed_actuator_write",
+    "summarize_historical_prefix_acceptance_table",
     "validate_timed_delivery_contract",
 ]
