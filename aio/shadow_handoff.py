@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from fractions import Fraction
 from typing import Any, Callable, Literal, Mapping, Optional, Sequence
 
 import numpy as np
@@ -328,6 +329,273 @@ def check_pi_handback_necessary_envelope(
     }
 
 
+def _to_frac(x: float) -> Fraction:
+    """Convert decimal float to exact rational (`Fraction(str(x))` avoids binary-float artifacts like 0.05 -> 36028797.../2^59)."""
+    return Fraction(str(float(x)))
+
+
+def _pwa_eval_seg(x0: Fraction, x1: Fraction, y0: Fraction, y1: Fraction, x: Fraction) -> Fraction:
+    if x1 == x0:
+        return y0
+    return y0 + (y1 - y0) * (x - x0) / (x1 - x0)
+
+
+def _pwa_clip_box(
+    segs: list[tuple[Fraction, Fraction, Fraction, Fraction]],
+    lo: Fraction,
+    hi: Fraction,
+) -> list[tuple[Fraction, Fraction, Fraction, Fraction]]:
+    """Clip a continuous piecewise-affine function to `[lo, hi]` and merge collinear adjacent pieces."""
+    out: list[tuple[Fraction, Fraction, Fraction, Fraction]] = []
+    for x0, x1, y0, y1 in segs:
+        if x1 <= x0:
+            continue
+        cuts = [x0, x1]
+        if y1 != y0:
+            for b in (lo, hi):
+                if (y0 < b < y1) or (y1 < b < y0):
+                    xc = x0 + (b - y0) * (x1 - x0) / (y1 - y0)
+                    if x0 < xc < x1:
+                        cuts.append(xc)
+        cuts = sorted(set(cuts))
+        for a_x, b_x in zip(cuts[:-1], cuts[1:]):
+            ya = _pwa_eval_seg(x0, x1, y0, y1, a_x)
+            yb = _pwa_eval_seg(x0, x1, y0, y1, b_x)
+            ya_c = lo if ya < lo else (hi if ya > hi else ya)
+            yb_c = lo if yb < lo else (hi if yb > hi else yb)
+            out.append((a_x, b_x, ya_c, yb_c))
+    return _pwa_merge(out)
+
+
+def _pwa_merge(
+    segs: list[tuple[Fraction, Fraction, Fraction, Fraction]],
+) -> list[tuple[Fraction, Fraction, Fraction, Fraction]]:
+    if not segs:
+        return []
+    merged: list[tuple[Fraction, Fraction, Fraction, Fraction]] = [segs[0]]
+    for x0, x1, y0, y1 in segs[1:]:
+        if x1 <= x0:
+            continue
+        px0, px1, py0, py1 = merged[-1]
+        if px1 == x0 and py1 == y0:
+            s_prev = (py1 - py0) / (px1 - px0)
+            s_cur = (y1 - y0) / (x1 - x0)
+            if s_prev == s_cur:
+                merged[-1] = (px0, x1, py0, y1)
+                continue
+        merged.append((x0, x1, y0, y1))
+    return merged
+
+
+def _pwa_envelope(
+    candidates: list[list[tuple[Fraction, Fraction, Fraction, Fraction]]],
+    *,
+    dom_lo: Fraction,
+    dom_hi: Fraction,
+    mode: Literal["max", "min"],
+) -> list[tuple[Fraction, Fraction, Fraction, Fraction]]:
+    """Exact pointwise upper (`mode='max'`) or lower (`mode='min'`) envelope of piecewise-affine pieces on `[dom_lo, dom_hi]`."""
+    xs_set: set[Fraction] = {dom_lo, dom_hi}
+    all_segs: list[tuple[Fraction, Fraction, Fraction, Fraction]] = []
+    for pwa in candidates:
+        for x0, x1, y0, y1 in pwa:
+            c0 = max(dom_lo, x0)
+            c1 = min(dom_hi, x1)
+            if c1 > c0:
+                cy0 = _pwa_eval_seg(x0, x1, y0, y1, c0)
+                cy1 = _pwa_eval_seg(x0, x1, y0, y1, c1)
+                all_segs.append((c0, c1, cy0, cy1))
+                xs_set.add(c0)
+                xs_set.add(c1)
+    xs = sorted(xs_set)
+    out: list[tuple[Fraction, Fraction, Fraction, Fraction]] = []
+    take_max = mode == "max"
+
+    for xa, xb in zip(xs[:-1], xs[1:]):
+        active: list[tuple[Fraction, Fraction]] = []
+        for x0, x1, y0, y1 in all_segs:
+            if x0 <= xa and x1 >= xb:
+                ya = _pwa_eval_seg(x0, x1, y0, y1, xa)
+                yb = _pwa_eval_seg(x0, x1, y0, y1, xb)
+                active.append((ya, yb))
+        # Deduplicate identical affine lines on [xa, xb]
+        uniq = list(dict.fromkeys(active))
+        sub_xs: set[Fraction] = {xa, xb}
+        dx = xb - xa
+        for i in range(len(uniq)):
+            ya_i, yb_i = uniq[i]
+            da_i = yb_i - ya_i
+            for j in range(i + 1, len(uniq)):
+                ya_j, yb_j = uniq[j]
+                da_j = yb_j - ya_j
+                denom = da_i - da_j
+                if denom != 0:
+                    t = (ya_j - ya_i) / denom
+                    if Fraction(0) < t < Fraction(1):
+                        sub_xs.add(xa + t * dx)
+        sxs = sorted(sub_xs)
+        for sx0, sx1 in zip(sxs[:-1], sxs[1:]):
+            xm = (sx0 + sx1) / 2
+            best_idx = 0
+            best_vm: Optional[Fraction] = None
+            for idx, (ya, yb) in enumerate(uniq):
+                vm = ya + (yb - ya) * (xm - xa) / dx
+                if best_vm is None or (vm > best_vm if take_max else vm < best_vm):
+                    best_vm = vm
+                    best_idx = idx
+            ya_b, yb_b = uniq[best_idx]
+            y_s0 = ya_b + (yb_b - ya_b) * (sx0 - xa) / dx
+            y_s1 = ya_b + (yb_b - ya_b) * (sx1 - xa) / dx
+            out.append((sx0, sx1, y_s0, y_s1))
+    return _pwa_merge(out)
+
+
+def _pwa_step_velocity_pi(
+    prev_pwa: list[tuple[Fraction, Fraction, Fraction, Fraction]],
+    *,
+    a: Fraction,
+    kp: Fraction,
+    ki: Fraction,
+    r: Fraction,
+    op_lo: Fraction,
+    op_hi: Fraction,
+    mode: Literal["max", "min"],
+) -> list[tuple[Fraction, Fraction, Fraction, Fraction]]:
+    """Exact 1-step DP transition for slew- & box-clipped velocity PI:
+    F_k(x) = clip_[op_lo, op_hi] opt_{z in [-a, a]} [ F_{k-1}(z) + clip_[-r, r]((kp + ki)*x - kp*z) ].
+    """
+    pi_sum = kp + ki
+    cands: list[list[tuple[Fraction, Fraction, Fraction, Fraction]]] = []
+
+    # 1. Fixed knots z = z_j of prev_pwa (always includes z = -a and z = +a)
+    knots: dict[Fraction, Fraction] = {}
+    for x0, x1, y0, y1 in prev_pwa:
+        knots[x0] = y0
+        knots[x1] = y1
+    for zj, yj in knots.items():
+        # h_j(x) = yj + clip_[-r, r]((kp + ki)*x - kp*zj) on [-a, a]
+        y_lo_x = pi_sum * (-a) - kp * zj
+        y_hi_x = pi_sum * a - kp * zj
+        clipped_du = _pwa_clip_box([(-a, a, y_lo_x, y_hi_x)], -r, r)
+        cands.append([(sx0, sx1, yj + sy0, yj + sy1) for sx0, sx1, sy0, sy1 in clipped_du])
+
+    # 2. Moving slew-clip kinks z_hi(x) = ((kp + ki)*x - r)/kp (du=+r) and z_lo(x) = ((kp + ki)*x + r)/kp (du=-r)
+    if kp != 0 and pi_sum != 0:
+        for shift_r in (r, -r):
+            # (kp + ki)*x - kp*z = shift_r  ==>  x(z) = (kp*z + shift_r) / (kp + ki)
+            moved: list[tuple[Fraction, Fraction, Fraction, Fraction]] = []
+            for z0, z1, y0, y1 in prev_pwa:
+                x_of_z0 = (kp * z0 + shift_r) / pi_sum
+                x_of_z1 = (kp * z1 + shift_r) / pi_sum
+                if x_of_z0 < x_of_z1:
+                    moved.append((x_of_z0, x_of_z1, y0 + shift_r, y1 + shift_r))
+                elif x_of_z1 < x_of_z0:
+                    moved.append((x_of_z1, x_of_z0, y1 + shift_r, y0 + shift_r))
+            if moved:
+                cands.append(moved)
+
+    env = _pwa_envelope(cands, dom_lo=-a, dom_hi=a, mode=mode)
+    return _pwa_clip_box(env, op_lo, op_hi)
+
+
+def check_velocity_pi_clipped_multistep_envelope(
+    *,
+    contract: HandbackContract,
+    v0_proposed: float,
+    e0: float,
+    max_horizon_steps: Optional[int] = None,
+) -> dict[str, Any]:
+    """Opt-in exact rational piecewise-affine DP for slew- & box-clipped velocity PI handback (#382).
+
+    STRICT SCOPE:
+      - Applies ONLY when the site explicitly asserts the receiving controller is an exact known-gain
+        `velocity_pi_track_external` (`kp`, `ki`, `slew_per_step`, `[op_lo, op_hi]`, increment-clip
+        followed by output-box-clip, zero unknown parameter uncertainty or drift).
+      - Computes the exact reachable OP interval `[L_k, U_k]` over ALL adversarial in-band error
+        sequences `e_1..e_k in [-a, +a]` (including out-of-band `|e0| > a` and repeated slew clipping!)
+        via exact `fractions.Fraction` piecewise-affine envelopes:
+            F_k(x) = clip_OP opt_{z in [-a, a]} [ F_{k-1}(z) + clip_+-r((kp + ki)*x - kp*z) ].
+      - If `[L_n, U_n]` misses `[c - b, c + b]`, the handback is mathematically impossible under the
+        declared receiver. If it intersects, that proves ONLY existence of a mathematical error path —
+        NOT that the real plant can follow it (`is_sufficient_pass_certificate` is ALWAYS `False`).
+    """
+    if contract.receiver != "velocity_pi_track_external":
+        raise ValueError(
+            "check_velocity_pi_clipped_multistep_envelope applies only to receiver='velocity_pi_track_external'"
+        )
+    if contract.slew_per_step is None:
+        raise ValueError("slew_per_step must be specified for clipped multi-step DP; use check_pi_handback_necessary_envelope for unclipped linear bounds.")
+    n = int(contract.recovery_horizon_steps)
+    n_max = n if max_horizon_steps is None else max(n, int(max_horizon_steps))
+    if n < 1:
+        raise ValueError(f"recovery_horizon_steps must be >= 1, got {n}")
+
+    a = _to_frac(max(0.0, contract.pv_band_halfwidth))
+    kp = _to_frac(contract.kp)
+    ki = _to_frac(contract.ki)
+    r = _to_frac(max(0.0, contract.slew_per_step))
+    op_lo = _to_frac(contract.op_lo)
+    op_hi = _to_frac(contract.op_hi)
+    v0 = _to_frac(v0_proposed)
+    e0_f = _to_frac(e0)
+    c = _to_frac(contract.op_return_target)
+    b = _to_frac(max(0.0, contract.op_return_halfwidth))
+    tgt_lo, tgt_hi = c - b, c + b
+
+    # Step 1 exact clipped profile (identical for upper and lower since e0, v0 are fixed)
+    if a == 0:
+        du1 = (kp + ki) * Fraction(0) - kp * e0_f
+        du1_c = -r if du1 < -r else (r if du1 > r else du1)
+        v1 = v0 + du1_c
+        v1_c = op_lo if v1 < op_lo else (op_hi if v1 > op_hi else v1)
+        per_step: list[tuple[float, float]] = [(float(v1_c), float(v1_c))]
+        cur_v = v1_c
+        for _ in range(2, n_max + 1):
+            per_step.append((float(cur_v), float(cur_v)))
+        lo_n, hi_n = per_step[n - 1]
+        earliest = 1 if (tgt_lo <= v1_c <= tgt_hi) else None
+    else:
+        pi_sum = kp + ki
+        du1_segs = _pwa_clip_box([(-a, a, pi_sum * (-a) - kp * e0_f, pi_sum * a - kp * e0_f)], -r, r)
+        u_pwa = _pwa_clip_box([(x0, x1, v0 + y0, v0 + y1) for x0, x1, y0, y1 in du1_segs], op_lo, op_hi)
+        l_pwa = list(u_pwa)
+
+        def _range(pwa: list[tuple[Fraction, Fraction, Fraction, Fraction]]) -> tuple[Fraction, Fraction]:
+            ys = [y for _, _, y0, y1 in pwa for y in (y0, y1)]
+            return min(ys), max(ys)
+
+        per_step_frac: list[tuple[Fraction, Fraction]] = [(_range(l_pwa)[0], _range(u_pwa)[1])]
+        for _ in range(2, n_max + 1):
+            u_pwa = _pwa_step_velocity_pi(u_pwa, a=a, kp=kp, ki=ki, r=r, op_lo=op_lo, op_hi=op_hi, mode="max")
+            l_pwa = _pwa_step_velocity_pi(l_pwa, a=a, kp=kp, ki=ki, r=r, op_lo=op_lo, op_hi=op_hi, mode="min")
+            per_step_frac.append((_range(l_pwa)[0], _range(u_pwa)[1]))
+
+        per_step = [(float(lo_k), float(hi_k)) for lo_k, hi_k in per_step_frac]
+        lo_nf, hi_nf = per_step_frac[n - 1]
+        lo_n, hi_n = float(lo_nf), float(hi_nf)
+        earliest = None
+        for idx, (lk, hk) in enumerate(per_step_frac, start=1):
+            if hk >= tgt_lo and lk <= tgt_hi:
+                earliest = idx
+                break
+
+    violated = bool((hi_n < float(tgt_lo) - 1e-12) or (lo_n > float(tgt_hi) + 1e-12))
+    gap = max(0.0, float(tgt_lo) - hi_n, lo_n - float(tgt_hi))
+    return {
+        "receiver": contract.receiver,
+        "exact_rational_dp": True,
+        "requires_known_exact_pi_gains_and_clipping_order": True,
+        "is_sufficient_pass_certificate": False,
+        "necessary_condition_violated": violated,
+        "verdict": "excluded_exact_clipped_dp" if violated else "not_excluded_exact_clipped_dp",
+        "reachable_op_interval": (lo_n, hi_n),
+        "recovery_target": (float(tgt_lo), float(tgt_hi)),
+        "gap": float(gap),
+        "earliest_possible_return_step": earliest,
+        "per_step_intervals": per_step,
+    }
+
+
 def check_monotone_counterfactual_exclusion(
     *,
     logged_u_window: Sequence[float] | np.ndarray,
@@ -384,8 +652,29 @@ def check_monotone_counterfactual_exclusion(
         max(0.0, (g - t) - (y_max + dy)) if ex_low
         else (max(0.0, (y_min - dy) - (g + t)) if ex_high else 0.0)
     )
+    const_hold_excl = bool(ex_low or ex_high)
+    max_cmds = max(1, int(max_commands_allowed))
+    warns: list[str] = []
+    if max_cmds > 1:
+        warns.append(
+            f"max_commands_allowed={max_cmds} > 1: `constant_hold_excluded` ONLY excludes holding "
+            "proposed_u constant until delivery_horizon_s; it does NOT prove later corrective commands "
+            "cannot recover the order without specifying future write times, budget, travel, bounds, and dead time."
+        )
+    if float(sustained_compliance_window_s) > 0.0:
+        warns.append(
+            f"sustained_compliance_window_s={float(sustained_compliance_window_s):g}s > 0: "
+            "terminal-point monotone check does not verify sustained compliance over the full hold window."
+        )
     return {
-        "excluded": bool(ex_low or ex_high),
+        "excluded": const_hold_excl,
+        "constant_hold_excluded": const_hold_excl,
+        "exclusion_scope": "constant_hold_only",
+        "recoverable_by_later_commands": (
+            "not_applicable_single_command"
+            if max_cmds == 1
+            else "indeterminate_requires_future_schedule_and_authority"
+        ),
         "excluded_too_low": ex_low,
         "excluded_too_high": ex_high,
         "is_sufficient_pass_certificate": False,
@@ -396,7 +685,8 @@ def check_monotone_counterfactual_exclusion(
         "logged_y_end_envelope": (y_min, y_max),
         "delivery_horizon_s": float(delivery_horizon_s),
         "sustained_compliance_window_s": float(sustained_compliance_window_s),
-        "max_commands_allowed": int(max_commands_allowed),
+        "max_commands_allowed": max_cmds,
+        "warnings": tuple(warns),
     }
 
 
@@ -460,10 +750,17 @@ def preview_scale_and_unit_sensitivity(
 ) -> dict[str, Any]:
     """Pre-commissioning preview of `scale` vs `tol` vs instrument span and unit invariance (#383).
 
-    `policy_first_move_fn(delta_sp, scale_val, mult)` receives `(delta_sp * mult, scale * mult, mult)` and
-    must return the first-step actuator increment converted back to ORIGINAL engineering units!
-    NEVER modifies user settings silently; surfaces `step_in_scales`, `up/idle/down` moves (absolute and
-    relative to `idle`), and unit-rescaling consistency so misconfigured full-span `scale` is caught before go-live.
+    Callback contract (IMPORTANT — do not double-scale):
+      - `policy_first_move_fn(delta_sp, scale_val, mult)` ALWAYS receives `delta_sp` and `scale_val`
+        in ORIGINAL engineering units, together with the unit-rescaling factor `mult` (`1.0` for the
+        original unit sheet, `unit_check_mult` e.g. `0.01` for the rescaled unit sheet).
+      - Inside the callback, multiply ALL physical quantities (values, previous, target, last_target,
+        `delta_sp`, `scale_val`, tol, lower, upper, command, last_command, u_low, u_high, slew) by
+        `mult` once, invoke the policy, and divide the returned actuator increment by `mult` to
+        convert back to ORIGINAL engineering units!
+      - NEVER modifies user settings silently; surfaces `step_in_scales`, `up/idle/down` moves
+        (absolute and relative to `idle`), side-by-side original vs rescaled input sheets
+        (`unit_example_orders`), and unit-rescaling consistency.
     """
     sc = float(scale)
     t_val = float(tol)
@@ -495,6 +792,31 @@ def preview_scale_and_unit_sensitivity(
             "verify that `scale` is the tracking/error band rather than full instrument span."
         )
 
+    unit_example_orders: dict[str, dict[str, float | bool | str]] = {
+        "original_units": {
+            "mult": 1.0,
+            "step_delta": d_sp,
+            "scale": sc,
+            "tol": t_val,
+            "range_lo": float(range_lo),
+            "range_hi": float(range_hi),
+            "tracking": bool(tracking),
+            "zone": bool(zone),
+        }
+    }
+    if unit_check_mult is not None and float(unit_check_mult) > 0.0:
+        m = float(unit_check_mult)
+        unit_example_orders["rescaled_units"] = {
+            "mult": m,
+            "step_delta": d_sp * m,
+            "scale": sc * m,
+            "tol": t_val * m,
+            "range_lo": float(range_lo) * m,
+            "range_hi": float(range_hi) * m,
+            "tracking": bool(tracking),
+            "zone": bool(zone),
+        }
+
     role_label = "tracking_and_zone" if (tracking and zone) else ("tracking" if tracking else ("zone_only" if zone else "idle"))
     return {
         "role": role_label,
@@ -514,6 +836,7 @@ def preview_scale_and_unit_sensitivity(
         "up_exceeds_resolution": bool(abs(up_mv) > float(actuator_resolution)),
         "down_exceeds_resolution": bool(abs(down_mv) > float(actuator_resolution)),
         "unit_rescale_max_diff": unit_max_diff,
+        "unit_example_orders": unit_example_orders,
         "config_mutated": False,
         "is_sufficient_pass_certificate": False,
     }
@@ -857,6 +1180,7 @@ __all__ = [
     "audit_shadow_handoff_windows",
     "check_monotone_counterfactual_exclusion",
     "check_pi_handback_necessary_envelope",
+    "check_velocity_pi_clipped_multistep_envelope",
     "compare_flow_loop_three_way",
     "preview_missing_target_history_sensitivity",
     "preview_scale_and_unit_sensitivity",
