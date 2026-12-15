@@ -687,4 +687,149 @@ def test_358_basis_transform_diag_invalidation_endpoint_radii_and_unit_isolation
     assert rep_mix["valid"].tolist() == [False, False]  # both safely reject k=26 without false certification!
 
 
+def test_362_fp64_evidence_local_target_diff_and_upstream_rounding():
+    """#362: Decouple FP64 evidence from FP32 network input, use local compensated 3-sum on normalized
+    target-relative streams (zero FP32 origin rounding), propagate TwoSum residual error into R & JR
+    fallback, handle arrival gaps / extreme target drift / tiny motions under noise & underflow, and
+    keep default AIOM3Controller actions bit-exact.
+    """
+    net = _make_small_net(349)
+
+    # 1. Verbatim #362 6-instance reproducer across all 3 input paths (normalized, explicit, physical) & JR=False/True
+    dx = torch.tensor([2.0 ** -23, 2.0 ** -23, 2.0 ** -18, 2.0 ** -12, 0.125, 0.125])[:, None]
+    h = torch.tensor([0.375, 0.375, 0.375 + 2.0 ** -8, 0.375 + 2.0 ** -14, 0.375 + 2.0 ** -24, 0.375])[:, None]
+    one = torch.ones_like(dx)
+    z = 0.0 * one
+    old = -0.75 * one
+    old[1] = 0.0
+    a = dx.double() ** -2
+
+    bc_by_mode = {}
+    for name in ("normalized", "explicit", "physical"):
+        ctl = AIOM3Controller(
+            net, device=torch.device("cpu"), amp=False,
+            track_phys_moments=True, phys_decay=1.0, phys_fir_lags=1,
+        )
+        unit = "physical" if name == "physical" else "normalized"
+        ctl.reset(SimpleNamespace(units=unit))
+        for k in range(2):
+            x = k * dx
+            y = h * x
+            o = build_obs(
+                y=y, prev_y=z, target=(z if k else old), prev_target=old, lo=-one, hi=one,
+                scale=one, tol=one, cv_mask=one, cv_is_tracked=one, cv_is_zone=z, cv_is_dv=z,
+                cv_known=one, cv_age=z, cv_priority=one,
+                u=x, prev_u=z, u_lo=-one, u_hi=one, slew=0.5 * one,
+                mv_mask=one, pairing=one[:, :, None], gain_sign=one, dt=one[:, 0], units=unit,
+                mv_achieved=x, mv_prev_achieved=z, mv_sat=z, mv_confirmed=one,
+                mv_ach_known=one, mv_prev_ach_known=(one if k else z), stamp_frame_ids=True,
+            )
+            if name == "explicit":
+                o.update(cv_meas=y, cv_meas_band=one)
+            ctl.act(o)
+        s = ctl.get_phys_moments()
+        assert s is not None
+        bc_by_mode[name] = (s.B_xy / s.C_xy).flatten()
+        assert torch.allclose(bc_by_mode[name], h[:, 0].double(), atol=1e-12, rtol=1e-12)
+        for variant in (False, True):
+            r = evaluate_cache_directional_interval(
+                s, z[:, :, None], one, one, a, a_lo=-a, rho=1.0, sigma=0.0,
+                use_jeannerod_rump=variant, expected_epoch=s.coord_epoch,
+            )
+            assert int(r["valid"].sum().item()) == 6
+            miss = (h[:, 0].double() < r["lo"]) | (h[:, 0].double() > r["hi"])
+            assert int((miss & r["valid"]).sum().item()) == 0
+            assert float(r["lo"][0].item()) <= 0.375 <= float(r["hi"][0].item())
+        # Tiny motion dx=2^-23 under realistic noise sigma=1e-4 must NEVER falsely contract as trade signal!
+        r_noisy = evaluate_cache_directional_interval(
+            s, z[:, :, None], one, one, a, a_lo=-a, rho=1.0, sigma=1e-4, expected_epoch=s.coord_epoch,
+        )
+        assert not bool(r_noisy["can_contract"][0].item())
+    assert torch.equal(bc_by_mode["normalized"], bc_by_mode["physical"])
+    assert torch.equal(bc_by_mode["normalized"], bc_by_mode["explicit"])
+
+    # 2. Long-horizon extreme target drift (+/-1e6 over 10 steps) + arrival gap during target move (normalized)
+    ctl_gap = AIOM3Controller(
+        net, device=torch.device("cpu"), amp=False,
+        track_phys_moments=True, phys_decay=1.0, phys_fir_lags=1,
+    )
+    ctl_gap.reset(SimpleNamespace(units="normalized"))
+    u1 = torch.ones((1, 1), dtype=torch.float64)
+    z1 = torch.zeros((1, 1), dtype=torch.float64)
+    h_gap = 0.375
+    prev_tgt = torch.tensor([[-1e6]], dtype=torch.float64)
+    prev_x = z1.clone()
+    prev_y_val = z1.clone()
+    # Step 0..3: huge target jump with known readings; Step 4: arrival gap (cv_known=0) + target move; Step 5..6: resume
+    targets = [-1e6, 0.0, 1e6, -5e5, 2.5e5, 0.0, 1e4]
+    dxs = [0.0, 2.0 ** -23, 0.0, 2.0 ** -23, 1.0, 0.0, 2.0 ** -23]
+    knowns = [1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0]
+    for step_i, (tgt_v, dx_v, kn_v) in enumerate(zip(targets, dxs, knowns)):
+        cur_tgt = torch.tensor([[tgt_v]], dtype=torch.float64)
+        cur_x = prev_x + dx_v
+        cur_y = h_gap * cur_x
+        o = build_obs(
+            y=cur_y, prev_y=prev_y_val, target=cur_tgt, prev_target=prev_tgt, lo=-u1, hi=u1,
+            scale=u1, tol=u1, cv_mask=u1, cv_is_tracked=u1, cv_is_zone=z1, cv_is_dv=z1,
+            cv_known=u1 * kn_v, cv_age=z1, cv_priority=u1,
+            u=cur_x, prev_u=prev_x, u_lo=-u1 * 1e3, u_hi=u1 * 1e3, slew=u1 * 10.0,
+            mv_mask=u1, pairing=u1[:, :, None], gain_sign=u1, dt=u1[:, 0], units="normalized",
+            mv_achieved=cur_x, mv_prev_achieved=prev_x, mv_sat=z1, mv_confirmed=u1,
+            mv_ach_known=u1, mv_prev_ach_known=(u1 if step_i else z1), stamp_frame_ids=True,
+        )
+        ctl_gap.act(o)
+        prev_tgt, prev_x, prev_y_val = cur_tgt, cur_x, cur_y
+    sg = ctl_gap.get_phys_moments()
+    assert sg is not None
+    # Step 4 gap + Step 5 re-anchor must not splice; 4 paired rows (steps 1,2,3,6) with true gain 0.375!
+    assert float(sg.n_xy_rows.item()) == 4.0
+    a_g = (1.0 / sg.C_xy[0, 0, 0]).reshape(1, 1)
+    for variant in (False, True):
+        rg = evaluate_cache_directional_interval(
+            sg, z1[:, :, None], u1, u1, a_g, a_lo=-a_g, rho=1.0, sigma=0.0,
+            use_jeannerod_rump=variant, expected_epoch=sg.coord_epoch,
+        )
+        assert float(rg["lo"].item()) <= h_gap <= float(rg["hi"].item())
+
+    # 3. Non-exact FP64 3-sum rounding (`1.0 - 0.25 + 2^-60` cannot fit in binary64): TwoSum detects residual
+    #    error, propagates into R_B/R_D, disables diagonal_bound_applicable, and BOTH JR=False & JR=True cover truth!
+    s_ne = init_phys_second_moment_cache(1, 1, 1)
+    s_ne = update_phys_second_moment_step(
+        s_ne, dx_real=z1, dx_valid=u1, mv_mask=u1, y_meas=torch.tensor([[0.25]], dtype=torch.float64),
+        cv_known=u1, cv_age_steps=z1, cv_mask=u1,
+    )
+    # Exact real dy = 1.0 - 0.25 + 2^-60 = 0.75 + 2^-60, dx = 1.0 -> true gain = 0.75 + 2^-60
+    s_ne = update_phys_second_moment_step(
+        s_ne, dx_real=u1, dx_valid=u1, mv_mask=u1,
+        y_meas=torch.tensor([[1.0]], dtype=torch.float64),
+        y_target_step=torch.tensor([[2.0 ** -60]], dtype=torch.float64),
+        cv_known=u1, cv_age_steps=z1, cv_mask=u1,
+    )
+    assert bool(s_ne.diagonal_bound_applicable.item()) is False
+    assert float(s_ne.R_B_xy.item()) > 2.0 ** -60
+    for variant in (False, True):
+        r_ne = evaluate_cache_directional_interval(
+            s_ne, z1[:, :, None], u1, u1, u1, a_lo=-u1, rho=2.0, sigma=0.0,
+            use_jeannerod_rump=variant, expected_epoch=s_ne.coord_epoch,
+        )
+        assert bool(r_ne["diagonal_bound_used"].item()) is False
+        assert float(r_ne["lo"].item()) <= 0.75
+        assert float(r_ne["hi"].item()) >= 0.75 + 2.0 ** -60
+
+    # 4. FP64 underflow tiny motion (`dx = 1e-200`, `dx^2 = 0` in FP64) never falsely contracts
+    s_uf = init_phys_second_moment_cache(1, 1, 1)
+    s_uf = update_phys_second_moment_step(
+        s_uf, dx_real=z1, dx_valid=u1, mv_mask=u1, y_meas=z1, cv_known=u1, cv_age_steps=z1, cv_mask=u1,
+    )
+    s_uf = update_phys_second_moment_step(
+        s_uf, dx_real=u1 * 1e-200, dx_valid=u1, mv_mask=u1, y_meas=u1 * (0.375e-200),
+        cv_known=u1, cv_age_steps=z1, cv_mask=u1,
+    )
+    r_uf = evaluate_cache_directional_interval(
+        s_uf, z1[:, :, None], u1, u1, u1, a_lo=-u1, rho=1.0, sigma=0.0, expected_epoch=s_uf.coord_epoch,
+    )
+    assert not bool(r_uf["can_contract"].item())
+
+
+
 

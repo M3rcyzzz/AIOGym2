@@ -2119,6 +2119,53 @@ def transform_phys_second_moments(
     )
 
 
+def _two_sum_fp64(a: torch.Tensor, b: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Knuth error-free transformation in IEEE-754 binary64: `a + b == s + e` exactly in R (no overflow)."""
+    s = a + b
+    v = s - a
+    e = (a - (s - v)) + (b - v)
+    return s, e
+
+
+def _sub_fp64_with_err(a: torch.Tensor, b: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute `a - b` in FP64 with exact non-negative residual rounding radius (0.0 iff exact in binary64)."""
+    s, e = _two_sum_fp64(a, -b)
+    sub_mask = ((a != 0.0) & (a.abs() < 1e-290)) | ((b != 0.0) & (b.abs() < 1e-290))
+    sub_guard = torch.where(sub_mask, torch.full_like(s, 4.0 * _FP64_TINY), torch.zeros_like(s))
+    r = e.abs() * (1.0 + 4.0 * _FP64_U) + sub_guard
+    r = torch.where(torch.isfinite(s) & torch.isfinite(r), r, torch.zeros_like(r))
+    return s, r
+
+
+def _compensated_3sum_fp64(
+    a: torch.Tensor, b: torch.Tensor, c: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Magnitude-sorted Knuth compensated 3-sum `a + b + c` in FP64 + rigorous non-negative rounding bound (#362).
+
+    Adds the two largest-magnitude terms first (cancelling equal/opposite target offsets before adding a small
+    increment) and compensates with TwoSum (106-bit intermediate precision). Returns `(s_out, r_err)` where
+    `r_err == 0.0` whenever the exact real sum is representable in binary64 without underflow.
+    """
+    stacked = torch.stack((a, b, c), dim=-1)
+    order = torch.argsort(stacked.abs(), dim=-1, descending=True)
+    sorted_t = torch.gather(stacked, -1, order)
+    t0, t1, t2 = sorted_t[..., 0], sorted_t[..., 1], sorted_t[..., 2]
+    s1, e1 = _two_sum_fp64(t0, t1)
+    s2, e2 = _two_sum_fp64(s1, t2)
+    e_tail, e_tail_err = _two_sum_fp64(e1, e2)
+    s_out, e_fin = _two_sum_fp64(s2, e_tail)
+    sub_mask = (
+        ((a != 0.0) & (a.abs() < 1e-290))
+        | ((b != 0.0) & (b.abs() < 1e-290))
+        | ((c != 0.0) & (c.abs() < 1e-290))
+    )
+    sub_guard = torch.where(sub_mask, torch.full_like(s_out, 4.0 * _FP64_TINY), torch.zeros_like(s_out))
+    r_err = (e_fin.abs() + e_tail_err.abs()) * (1.0 + 4.0 * _FP64_U) + sub_guard
+    ok = torch.isfinite(s_out) & torch.isfinite(r_err)
+    r_err = torch.where(ok, r_err, torch.zeros_like(r_err))
+    return s_out, r_err
+
+
 @torch.no_grad()
 def update_phys_second_moment_step(
     cache: PhysSecondMomentCache,
@@ -2130,6 +2177,9 @@ def update_phys_second_moment_step(
     cv_known: torch.Tensor,
     cv_age_steps: torch.Tensor,
     cv_mask: torch.Tensor,
+    y_target_step: Optional[torch.Tensor] = None,
+    r_dx_in: Optional[torch.Tensor] = None,
+    r_y_in: Optional[torch.Tensor] = None,
     cv_frame_id: Optional[torch.Tensor] = None,
     mv_frame_id: Optional[torch.Tensor] = None,
     dt_s: Optional[torch.Tensor] = None,
@@ -2297,8 +2347,16 @@ def update_phys_second_moment_step(
         torch.zeros_like(dx),
     )
 
-    # Shift FIR ring & its conversion error radii: slot 0 holds fresh incoming `dx(t)` (0 conversion radius)
-    z_r_dx = torch.zeros_like(dx_clean)
+    # Shift FIR ring & its conversion/input error radii: slot 0 holds fresh incoming `dx(t)` & `r_dx_in` (#362)
+    if r_dx_in is not None:
+        r_dx_t = r_dx_in.detach().to(device=dev, dtype=torch.float64).clamp_min(0.0)
+        z_r_dx = torch.where(
+            mm & dxv & torch.isfinite(dx) & torch.isfinite(r_dx_t) & (~dx_boundary_blocked[:, None]),
+            r_dx_t,
+            torch.zeros_like(dx_clean),
+        )
+    else:
+        z_r_dx = torch.zeros_like(dx_clean)
     if L == 1:
         new_fir = dx_clean[:, None, :]
         new_r_fir = z_r_dx[:, None, :]
@@ -2312,12 +2370,31 @@ def update_phys_second_moment_step(
     r_phi = new_r_fir.reshape(B, L * nmv) # (B, m*L)
 
     # Fresh synchronous CV check (never reads stale `age >= 0.5`, missing `known == 0`, or cross-boundary diffs!)
-    cv_fresh = cm & ck & (cage < 0.5) & torch.isfinite(ym)
+    r_y_cur = (
+        r_y_in.detach().to(device=dev, dtype=torch.float64).clamp_min(0.0)
+        if r_y_in is not None
+        else torch.zeros_like(ym)
+    )
+    cv_fresh = cm & ck & (cage < 0.5) & torch.isfinite(ym) & torch.isfinite(r_y_cur)
     same_frame = fid == cache.prev_frame
-    cv_pair_fresh = cv_fresh & cache.prev_y_valid & same_frame & (~paired_reset[:, None])
+    if y_target_step is not None:
+        dtgt = y_target_step.detach().to(device=dev, dtype=torch.float64)
+        dtgt_safe = torch.where(torch.isfinite(dtgt), dtgt, torch.zeros_like(dtgt))
+        dy_raw, r_dy_sub = _compensated_3sum_fp64(ym, -cache.prev_y, dtgt_safe)
+        cv_pair_fresh = (
+            cv_fresh & cache.prev_y_valid & same_frame & (~paired_reset[:, None])
+            & torch.isfinite(dtgt) & torch.isfinite(dy_raw)
+        )
+    else:
+        dy_raw, r_dy_sub = _sub_fp64_with_err(ym, cache.prev_y)
+        cv_pair_fresh = cv_fresh & cache.prev_y_valid & same_frame & (~paired_reset[:, None]) & torch.isfinite(dy_raw)
     y_row_complete = (cv_pair_fresh | (~cm)).all(dim=-1) & cm.any(dim=-1) & (~paired_reset)
-    dy_clean = torch.where(cv_pair_fresh, ym - cache.prev_y, torch.zeros_like(ym))
-    r_dy_in = torch.where(cv_pair_fresh, cache.r_prev_y, torch.zeros_like(cache.r_prev_y))
+    dy_clean = torch.where(cv_pair_fresh, dy_raw, torch.zeros_like(ym))
+    r_dy_in = torch.where(
+        cv_pair_fresh,
+        (cache.r_prev_y + r_y_cur + r_dy_sub) * (1.0 + 4.0 * _FP64_U),
+        torch.zeros_like(cache.r_prev_y),
+    )
 
     if row_weight is None:
         w_base = torch.ones((B,), device=dev, dtype=torch.float64)
@@ -2402,9 +2479,9 @@ def update_phys_second_moment_step(
         + u * new_D_xy.abs() * add_dxy_both + tiny_xy
     ) * up_mul
 
-    # Advance `prev_y` strictly ONLY on fresh samples (zero conversion radius); stale/missing steps invalidate it.
+    # Advance `prev_y` strictly ONLY on fresh samples (preserving any input radius); stale/missing steps invalidate it.
     next_prev_y = torch.where(cv_fresh, ym, torch.zeros_like(ym))
-    next_r_prev_y = torch.zeros_like(cache.r_prev_y)
+    next_r_prev_y = torch.where(cv_fresh, r_y_cur, torch.zeros_like(cache.r_prev_y))
     next_prev_y_valid = cv_fresh
     next_prev_frame = torch.where(cv_fresh, fid, torch.full_like(fid, -1))
     next_active_cv_frame = torch.where(cm, fid, torch.zeros_like(fid))
@@ -5122,13 +5199,14 @@ class AIOM3Controller:
                     decay=self.phys_decay,
                     device=self.device,
                 )
-            # Fixed physical/public realized displacement (NEVER multiplied by `1 - |mv_sat|` or `mv_confirmed`!)
+            # Fixed physical/public realized displacement in native FP64 with exact TwoSum subtraction bound (#362)
+            # (NEVER multiplied by `1 - |mv_sat|` or `mv_confirmed`!)
             if obs.get("mv_achieved") is not None and obs.get("mv_prev_achieved") is not None:
                 ach_pm = torch.as_tensor(obs["mv_achieved"], device=self.device, dtype=torch.float64)
                 pach_pm = torch.as_tensor(obs["mv_prev_achieved"], device=self.device, dtype=torch.float64)
                 if unbatched and ach_pm.ndim == 1:
                     ach_pm, pach_pm = ach_pm[None], pach_pm[None]
-                dx_pm = ach_pm - pach_pm
+                dx_pm, r_dx_pm = _sub_fp64_with_err(ach_pm, pach_pm)
                 ak_pm = mv_ak_t > 0.5
                 pak_raw_pm = obs.get("mv_prev_ach_known")
                 if pak_raw_pm is not None:
@@ -5140,6 +5218,7 @@ class AIOM3Controller:
                 dxv_pm = (ak_pm & pak_pm).to(dtype=torch.float32)
             else:
                 dx_pm = torch.zeros((B_pm, nmv_pm), device=self.device, dtype=torch.float64)
+                r_dx_pm = torch.zeros_like(dx_pm)
                 dxv_pm = torch.zeros((B_pm, nmv_pm), device=self.device, dtype=torch.float32)
             ck_pm = torch.as_tensor(obs["cv_known"], device=self.device, dtype=torch.float32)
             if unbatched and ck_pm.ndim == 1:
@@ -5242,15 +5321,54 @@ class AIOM3Controller:
             cv_cert_pm = (~is_norm_mv) | has_cv_fixed | has_stamped_cv
             coord_cert_pm = mv_cert_pm & cv_cert_pm
 
+            # Native FP64 CV evidence path decoupled from the neural network's FP32 input cast (#362):
+            # - With explicit `cv_meas` or `units="physical"`: read raw measurements directly in FP64.
+            # - On target-relative `units="normalized"` without `cv_meas`: keep local target-relative
+            #   readings `cv_value` in FP64 and pass single-step `y_target_step = -cv_prev_target` in FP64
+            #   for compensated local 3-sum differencing (zero FP32 origin addition or long-run drift).
+            cm_pm64 = cm.to(device=self.device, dtype=torch.float64)
+            if has_explicit_meas:
+                y_pm = torch.as_tensor(obs["cv_meas"], device=self.device, dtype=torch.float64)
+                if unbatched and y_pm.ndim == 1:
+                    y_pm = y_pm[None]
+                y_tgt_step_pm: Optional[torch.Tensor] = None
+            else:
+                y_pm = torch.as_tensor(obs["cv_value"], device=self.device, dtype=torch.float64)
+                if unbatched and y_pm.ndim == 1:
+                    y_pm = y_pm[None]
+                if self._units == "physical":
+                    is_norm_cv_pm = torch.zeros((B_pm,), device=self.device, dtype=torch.bool)
+                elif self._units == "normalized":
+                    is_norm_cv_pm = torch.ones((B_pm,), device=self.device, dtype=torch.bool)
+                else:
+                    cv_tgt_pm = torch.as_tensor(obs["cv_target"], device=self.device, dtype=torch.float64)
+                    if unbatched and cv_tgt_pm.ndim == 1:
+                        cv_tgt_pm = cv_tgt_pm[None]
+                    tgt_zero_pm = ((cv_tgt_pm * cm_pm64).abs().amax(dim=-1) == 0.0)
+                    is_norm_cv_pm = is_norm_mv & tgt_zero_pm
+                if bool(is_norm_cv_pm.any().item()) and obs.get("cv_prev_target") is not None:
+                    ptgt_pm = torch.as_tensor(obs["cv_prev_target"], device=self.device, dtype=torch.float64)
+                    if unbatched and ptgt_pm.ndim == 1:
+                        ptgt_pm = ptgt_pm[None]
+                    y_tgt_step_pm = torch.where(
+                        is_norm_cv_pm[:, None],
+                        (-ptgt_pm) * cm_pm64,
+                        torch.zeros_like(y_pm),
+                    )
+                else:
+                    y_tgt_step_pm = None
+
             self._phys_moments = update_phys_second_moment_step(
                 self._phys_moments,
                 dx_real=dx_pm,
                 dx_valid=dxv_pm,
                 mv_mask=mm,
-                y_meas=cv_val_t,
+                y_meas=y_pm,
                 cv_known=ck_pm,
                 cv_age_steps=age_pm,
                 cv_mask=cm,
+                y_target_step=y_tgt_step_pm,
+                r_dx_in=r_dx_pm,
                 cv_frame_id=cv_frame_t,
                 mv_frame_id=mv_frame_pm,
                 dt_s=dt_pm,
