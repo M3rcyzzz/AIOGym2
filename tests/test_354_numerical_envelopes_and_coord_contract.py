@@ -1,0 +1,361 @@
+"""Regression tests for Issue #354 (Higham running error envelopes, numerically_unresolved, QR baseline)
+and Issue #352 Comment 2 (co-scaled normalized span/slew contract & apply_permutation mv_frame_id).
+"""
+from __future__ import annotations
+
+from fractions import Fraction
+import time
+from types import SimpleNamespace
+import numpy as np
+import torch
+
+from aio.m3_net import (
+    AIOM3Controller,
+    AIOM3Net,
+    evaluate_cache_directional_interval,
+    evaluate_exact_rows_directional_interval,
+    evaluate_scalar_directional_interval,
+    init_phys_second_moment_cache,
+    transform_phys_second_moments,
+    update_phys_second_moment_step,
+)
+from hflash.protocol.obs import apply_permutation, build_obs, stamp_coord_frame_ids
+
+
+def _make_small_net(seed: int = 349) -> AIOM3Net:
+    torch.manual_seed(seed)
+    return AIOM3Net(
+        d=32, n_layers=1, n_heads=4, d_pair=8, n_plan_iters=1,
+        window=16, lags=(1, 2, 4), max_lag=4, use_belief=True,
+    ).eval()
+
+
+def test_354_verbatim_ill_conditioned_k24_k26_moments_and_qr():
+    """Verify #354 verbatim reproducer: k=26 must NEVER certify profit > 7/16; QR recovers exact 3/8 +/- sigma/delta."""
+    torch.set_num_threads(1)
+
+    def f(x):
+        return torch.tensor([x], dtype=torch.float64)
+
+    one = f([1.0])
+    both = f([1.0, 1.0])
+    h_true = 3.0 / 8.0
+    tariff = 7.0 / 16.0
+
+    for k in (24, 26):
+        z = 2.0 ** (-k)
+        s = init_phys_second_moment_cache(1, 1, 2)
+        for dx, y in [([0.0, 0.0], 0.0), ([1.0, 1.0], 7.0 / 8.0), ([0.0, z], 7.0 / 8.0 + 3.0 * z / 8.0)]:
+            s = update_phys_second_moment_step(
+                s,
+                dx_real=f(dx),
+                dx_valid=both,
+                mv_mask=both,
+                y_meas=one * y,
+                cv_known=one,
+                cv_age_steps=one * 0.0,
+                cv_mask=one,
+            )
+        a = f([-1.0, 1.0]) / (z * z)
+        A0 = f([[0.0, 0.0]])
+        v = f([0.0, 1.0])
+        sigma = 2.0 ** (-34)
+
+        b_raw = evaluate_scalar_directional_interval(
+            s.C_xy, s.B_xy, s.D_xy, A0, one, v, a, a_lo=-a, rho=1.0, sigma=sigma,
+        )
+        b_aud = evaluate_cache_directional_interval(
+            s, A0, one, v, a, a_lo=-a, rho=1.0, sigma=sigma, expected_epoch=s.coord_epoch,
+        )
+        X_r = torch.tensor([[[1.0, 1.0], [0.0, z]]], dtype=torch.float64)
+        Y_r = torch.tensor([[[7.0 / 8.0], [3.0 * z / 8.0]]], dtype=torch.float64)
+        b_qr = evaluate_exact_rows_directional_interval(
+            X_r, Y_r, A0, one, v, use_qr_witness=True, rho=1.0, sigma=sigma,
+        )
+
+        # Exact rational interval on the two actual rows
+        x_rat = Fraction(1, 2**k)
+        rad_rat = Fraction(1, 2**34) / x_rat
+        exact_lo = float(Fraction(3, 8) - rad_rat)
+        exact_hi = float(Fraction(3, 8) + rad_rat)
+
+        # ALL three verifiers MUST cover true 3/8 and NEVER put lower bound above tariff 7/16!
+        for rep in (b_raw, b_aud, b_qr):
+            lo_v = float(rep["lo"].item())
+            hi_v = float(rep["hi"].item())
+            assert lo_v <= h_true <= hi_v, f"k={k} interval [{lo_v}, {hi_v}] missed true 3/8"
+            assert lo_v <= tariff, f"k={k} falsely certified profit: lo={lo_v} > tariff={tariff}"
+
+        # QR baseline recovers exact rational interval to < 1e-10 on BOTH k=24 and k=26!
+        assert bool(b_qr["valid"].item()) is True
+        assert bool(b_qr["can_contract"].item()) is True
+        assert abs(float(b_qr["lo"].item()) - exact_lo) < 1e-10
+        assert abs(float(b_qr["hi"].item()) - exact_hi) < 1e-10
+
+        # On k=26, normal-equation path MUST reject numerical resolution and return wide prior [-1, 1]
+        if k == 26:
+            for rep in (b_raw, b_aud):
+                assert bool(rep["numerically_unresolved"].item()) is True
+                assert bool(rep["valid"].item()) is False
+                assert bool(rep["can_contract"].item()) is False
+                assert float(rep["lo"].item()) <= -1.0 and float(rep["hi"].item()) >= 1.0
+        else:
+            # On k=24, audited normal-equation path still contracts while strictly covering 3/8
+            assert bool(b_aud["valid"].item()) is True
+            assert bool(b_aud["can_contract"].item()) is True
+            assert bool(b_aud["numerically_unresolved"].item()) is False
+
+
+def test_354_duplicate_rows_long_decay_basis_transform_and_mimo_nonzero_A():
+    """Verify running error envelopes across duplicate rows, 400-step decay, non-zero A, MIMO q, and basis transform."""
+    torch.set_num_threads(1)
+    rng = torch.Generator().manual_seed(3541)
+
+    # 1. Duplicate rows at k=24 amplify accumulation rounding -> audited envelope stays sound!
+    z = 2.0 ** (-24)
+    one = torch.ones((1, 1), dtype=torch.float64)
+    both = torch.ones((1, 2), dtype=torch.float64)
+    s_dup = init_phys_second_moment_cache(1, 1, 2, decay=1.0)
+    y_acc = 0.0
+    s_dup = update_phys_second_moment_step(
+        s_dup, dx_real=torch.zeros((1, 2), dtype=torch.float64), dx_valid=both, mv_mask=both,
+        y_meas=one * y_acc, cv_known=one, cv_age_steps=one * 0.0, cv_mask=one,
+    )
+    for _ in range(80):
+        y_acc += 7.0 / 8.0
+        s_dup = update_phys_second_moment_step(
+            s_dup, dx_real=torch.tensor([[1.0, 1.0]], dtype=torch.float64), dx_valid=both, mv_mask=both,
+            y_meas=one * y_acc, cv_known=one, cv_age_steps=one * 0.0, cv_mask=one,
+        )
+    y_acc += 3.0 * z / 8.0
+    s_dup = update_phys_second_moment_step(
+        s_dup, dx_real=torch.tensor([[0.0, z]], dtype=torch.float64), dx_valid=both, mv_mask=both,
+        y_meas=one * y_acc, cv_known=one, cv_age_steps=one * 0.0, cv_mask=one,
+    )
+    a_dup = torch.tensor([[-1.0, 1.0]], dtype=torch.float64) / (z * z)
+    r_dup = evaluate_cache_directional_interval(
+        s_dup, torch.zeros((1, 1, 2), dtype=torch.float64), one,
+        torch.tensor([[0.0, 1.0]], dtype=torch.float64), a_dup, a_lo=-a_dup, rho=1.0, sigma=2.0 ** (-34),
+    )
+    assert float(r_dup["lo"].item()) <= 3.0 / 8.0 <= float(r_dup["hi"].item())
+    assert float(r_dup["lo"].item()) <= 7.0 / 16.0
+
+    # 2. Long history (400 steps) with decay=0.98 + non-zero A + MIMO q + linear basis transform (D_in, E_out)
+    B, ncv, nmv = 1, 3, 3
+    A = torch.randn((ncv, nmv), generator=rng, dtype=torch.float64) * 0.4
+    dH = torch.randn((ncv, nmv), generator=rng, dtype=torch.float64)
+    rho = 0.5
+    dH = dH * (rho * 0.8 / float(torch.linalg.matrix_norm(dH, ord=2).item()))
+    H = A + dH
+
+    s = init_phys_second_moment_cache(B, ncv, nmv, fir_lags=1, decay=0.98)
+    cm = torch.ones((B, ncv))
+    mm = torch.ones((B, nmv))
+    zero_age = torch.zeros((B, ncv))
+    y = torch.zeros((B, ncv), dtype=torch.float64)
+    for t_step in range(400):
+        dx = torch.randn((B, nmv), generator=rng, dtype=torch.float64) * 0.25 if t_step >= 1 else torch.zeros((B, nmv), dtype=torch.float64)
+        y = y + dx @ H.T
+        s = update_phys_second_moment_step(
+            s, dx_real=dx, dx_valid=mm if t_step >= 1 else torch.zeros_like(mm),
+            mv_mask=mm, y_meas=y, cv_known=cm, cv_age_steps=zero_age, cv_mask=cm,
+        )
+
+    # Running error envelope must stay tiny on well-conditioned 400-step decayed history (< 1e-11 relative)
+    assert float(s.R_C_xy.max().item()) < 1e-11
+    assert float(s.R_B_xy.max().item()) < 1e-11
+    assert float(s.R_D_xy.max().item()) < 1e-11
+
+    # Transform to new basis (D_in, E_out) and verify transformed audited interval covers true q^T H_new v
+    D_in = torch.tensor([[1.8, -0.2, 0.1], [0.0, 0.6, 0.3], [-0.1, 0.2, 1.4]], dtype=torch.float64)
+    E_out = torch.tensor([[0.9, 0.2, -0.1], [0.1, 1.3, 0.0], [-0.2, 0.1, 0.7]], dtype=torch.float64)
+    s_tr = transform_phys_second_moments(s, D_in=D_in, E_out=E_out)
+    H_new = E_out @ H @ torch.linalg.inv(D_in)
+    A_new = E_out @ A @ torch.linalg.inv(D_in)
+    rho_new = rho * float(torch.linalg.matrix_norm(E_out, ord=2).item()) * float(torch.linalg.matrix_norm(torch.linalg.inv(D_in), ord=2).item())
+
+    q = torch.tensor([[0.5, -0.7, 0.4]], dtype=torch.float64)
+    v = torch.tensor([[0.3, -0.5, 0.8]], dtype=torch.float64)
+    a_opt = torch.linalg.solve(s_tr.C_xy[0], v[0])[None]
+    res_tr = evaluate_cache_directional_interval(
+        s_tr, A_new[None], q, v, a_opt, a_lo=-a_opt, rho=rho_new, sigma=0.0, expected_epoch=s_tr.coord_epoch,
+    )
+    true_val = float((q[0] @ H_new @ v[0]).item())
+    assert bool(res_tr["valid"].item()) is True
+    assert bool(res_tr["can_contract"].item()) is True
+    assert float(res_tr["lo"].item()) <= true_val <= float(res_tr["hi"].item())
+    assert float(res_tr["half_width"].item()) < 1e-9
+
+
+def test_354_normal_excited_usability_rate_and_step_cost():
+    """Well-conditioned excited samples must keep 100% usability (0% loss) with tiny numerical margin."""
+    torch.set_num_threads(1)
+    rng = torch.Generator().manual_seed(3542)
+    ncv, nmv = 4, 4
+    n_trials = 25
+    usable = 0
+    t0 = time.perf_counter()
+    for _ in range(n_trials):
+        H = torch.randn((ncv, nmv), generator=rng, dtype=torch.float64) * 0.4
+        s = init_phys_second_moment_cache(1, ncv, nmv, decay=0.99)
+        cm = torch.ones((1, ncv))
+        mm = torch.ones((1, nmv))
+        z_age = torch.zeros((1, ncv))
+        y = torch.zeros((1, ncv), dtype=torch.float64)
+        for step in range(20):
+            dx = torch.randn((1, nmv), generator=rng, dtype=torch.float64) * 0.3 if step >= 1 else torch.zeros((1, nmv), dtype=torch.float64)
+            y = y + dx @ H.T
+            s = update_phys_second_moment_step(
+                s, dx_real=dx, dx_valid=mm if step >= 1 else torch.zeros_like(mm),
+                mv_mask=mm, y_meas=y, cv_known=cm, cv_age_steps=z_age, cv_mask=cm,
+            )
+        q = torch.randn((1, ncv), generator=rng, dtype=torch.float64)
+        v = torch.randn((1, nmv), generator=rng, dtype=torch.float64)
+        a_opt = torch.linalg.solve(s.C_xy[0], v[0])[None]
+        rep = evaluate_cache_directional_interval(
+            s, torch.zeros((1, ncv, nmv), dtype=torch.float64), q, v, a_opt, a_lo=-a_opt, rho=2.0, sigma=0.0,
+        )
+        true_v = float((q[0] @ H @ v[0]).item())
+        assert float(rep["lo"].item()) <= true_v <= float(rep["hi"].item())
+        assert float(rep["num_err_margin"].item()) < 1e-10
+        if bool(rep["valid"].item()) and bool(rep["can_contract"].item()):
+            usable += 1
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert usable == n_trials, f"Lost usability on normal excited trials: {usable}/{n_trials}"
+    assert elapsed_ms < 5000.0
+
+
+def test_352_comment2_coscaled_span_slew_contract_and_permutation():
+    """Verify #352 c2: unstamped co-scaled normalized streams refuse certification; stamped/auto-stamped/physical work & permute."""
+    torch.set_num_threads(1)
+    net = _make_small_net(349)
+    u = torch.ones(2, 1)
+    z0 = 0.0 * u
+
+    def run_game(mode: str, stamp: bool, auto_stamp: bool = False, fixed_pledge: bool = False):
+        ctl = AIOM3Controller(
+            net, device=torch.device("cpu"), amp=False,
+            track_phys_moments=True, phys_decay=1.0, phys_fir_lags=1,
+            norm_scale_fixed=fixed_pledge,
+        )
+        ctl.reset(SimpleNamespace(units=mode))
+        p = 0.0
+        same_slices = 0
+        for k, y in enumerate((0.0, 0.25, 0.0, 0.0)):
+            span = u.clone()
+            if k == 3:
+                span[1] = 0.5
+            obs = build_obs(
+                y=y * u, prev_y=p * u, target=z0, prev_target=z0,
+                lo=-u, hi=u, scale=u, tol=u, cv_mask=u, cv_is_tracked=u,
+                cv_is_zone=z0, cv_is_dv=z0, cv_known=u, cv_age=z0, cv_priority=u,
+                u=y * u, prev_u=p * u, u_lo=-span, u_hi=span, slew=0.5 * span,
+                mv_mask=u, pairing=u[:, :, None], gain_sign=u, dt=u[:, 0], units=mode,
+                mv_achieved=y * u, mv_prev_achieved=p * u, mv_sat=z0, mv_confirmed=u,
+                mv_ach_known=u, mv_prev_ach_known=u if k else z0,
+                stamp_frame_ids=auto_stamp,
+            )
+            if stamp:
+                obs["mv_frame_id"] = (span < 1.0).long()
+            if mode == "normalized" and not stamp and not auto_stamp:
+                for key, arr in obs.items():
+                    assert torch.is_tensor(arr) and torch.equal(arr[0], arr[1]), key
+                    same_slices += 1
+            ctl.act(obs)
+            p = y
+        s = ctl.get_phys_moments()
+        assert s is not None
+        v = 0.5 * u if mode == "normalized" else 0.5 * span
+        a = v.double() * 8.0
+        d = evaluate_cache_directional_interval(
+            s, z0[:, :, None], u, v, a, a_lo=-a, rho=2.0, sigma=0.0, expected_epoch=s.coord_epoch,
+        )
+        return s, d, same_slices
+
+    # 1. Unstamped variable-scale normalized: 128 identical slices -> refuses cross-segment certification!
+    s1, d1, eq1 = run_game("normalized", stamp=False, auto_stamp=False)
+    assert eq1 == 128
+    assert s1.coord_contract_certified.tolist() == [False, False]
+    assert d1["valid"].tolist() == [False, False]
+    assert d1["coord_unverified"].tolist() == [True, True]
+    assert torch.equal(d1["lo"], d1["prior_lo"]) and torch.equal(d1["hi"], d1["prior_hi"])
+    assert all(x <= -1.0 for x in d1["lo"].tolist()) and all(x >= 1.0 for x in d1["hi"].tolist())
+
+    # 2. Explicit mv_frame_id OR build_obs(stamp_frame_ids=True): unit 0 certified ~0.5, unit 1 reset to [-1, 1]!
+    for stamp, auto in ((True, False), (False, True)):
+        s2, d2, _ = run_game("normalized", stamp=stamp, auto_stamp=auto)
+        assert s2.n_xy_rows.tolist() == [3.0, 0.0]
+        assert s2.coord_epoch.tolist() == [0, 1]
+        assert s2.coord_contract_certified.tolist() == [True, True]
+        assert d2["valid"].tolist() == [True, True]
+        assert abs(float(d2["lo"][0].item()) - 0.5) < 1e-12
+        assert abs(float(d2["hi"][0].item()) - 0.5) < 1e-12
+        assert float(d2["lo"][1].item()) <= -1.0 and float(d2["hi"][1].item()) >= 1.0
+
+    # 3. Physical units: both units certified with exact 0.5 and 0.25!
+    s3, d3, _ = run_game("physical", stamp=False)
+    assert s3.n_xy_rows.tolist() == [3.0, 3.0]
+    assert s3.coord_contract_certified.tolist() == [True, True]
+    assert d3["valid"].tolist() == [True, True]
+    assert abs(float(d3["lo"][0].item()) - 0.5) < 1e-12 and abs(float(d3["lo"][1].item()) - 0.25) < 1e-12
+
+    # 4. apply_permutation MUST permute mv_frame_id & cv_frame_id identically in both Torch and NumPy!
+    for use_torch in (True, False):
+        B, ncv, nmv = 2, 3, 4
+        if use_torch:
+            y = torch.zeros(B, ncv)
+            u_arr = torch.zeros(B, nmv)
+            one_c = torch.ones(B, ncv)
+            one_m = torch.ones(B, nmv)
+            u_lo = -torch.tensor([[1.0, 2.0, 3.0, 4.0], [4.0, 3.0, 2.0, 1.0]])
+            u_hi = -u_lo
+            scale = torch.tensor([[1.0, 2.0, 5.0], [5.0, 2.0, 1.0]])
+            pair = torch.zeros(B, ncv, nmv)
+            dt = torch.ones(B)
+            rperm = torch.tensor([2, 0, 1])
+            mperm = torch.tensor([3, 1, 0, 2])
+            mv_fid = torch.tensor([[10, 20, 30, 40], [50, 60, 70, 80]], dtype=torch.long)
+            cv_fid = torch.tensor([[1, 2, 3], [4, 5, 6]], dtype=torch.long)
+        else:
+            y = np.zeros((B, ncv), dtype=np.float32)
+            u_arr = np.zeros((B, nmv), dtype=np.float32)
+            one_c = np.ones((B, ncv), dtype=np.float32)
+            one_m = np.ones((B, nmv), dtype=np.float32)
+            u_lo = -np.array([[1.0, 2.0, 3.0, 4.0], [4.0, 3.0, 2.0, 1.0]], dtype=np.float32)
+            u_hi = -u_lo
+            scale = np.array([[1.0, 2.0, 5.0], [5.0, 2.0, 1.0]], dtype=np.float32)
+            pair = np.zeros((B, ncv, nmv), dtype=np.float32)
+            dt = np.ones((B,), dtype=np.float32)
+            rperm = np.array([2, 0, 1])
+            mperm = np.array([3, 1, 0, 2])
+            mv_fid = np.array([[10, 20, 30, 40], [50, 60, 70, 80]], dtype=np.int64)
+            cv_fid = np.array([[1, 2, 3], [4, 5, 6]], dtype=np.int64)
+
+        obs_raw = build_obs(
+            y=y, prev_y=y, target=y, prev_target=y, lo=-one_c, hi=one_c, scale=scale, tol=one_c,
+            cv_mask=one_c, cv_is_tracked=one_c, cv_is_zone=y, cv_is_dv=y, cv_known=one_c, cv_age=y, cv_priority=one_c,
+            u=u_arr, prev_u=u_arr, u_lo=u_lo, u_hi=u_hi, slew=0.5 * one_m, mv_mask=one_m,
+            pairing=pair, gain_sign=one_m, dt=dt, units="normalized",
+            cv_frame_id=cv_fid, mv_frame_id=mv_fid,
+        )
+        obs_p = apply_permutation(obs_raw, row_perm=rperm, mv_perm=mperm)
+        if use_torch:
+            assert torch.equal(obs_p["mv_frame_id"], mv_fid[:, mperm])
+            assert torch.equal(obs_p["cv_frame_id"], cv_fid[:, rperm])
+        else:
+            assert np.array_equal(obs_p["mv_frame_id"], mv_fid[:, mperm])
+            assert np.array_equal(obs_p["cv_frame_id"], cv_fid[:, rperm])
+
+        # Also verify stamp_coord_frame_ids stability & permutation equivariance
+        obs_st = build_obs(
+            y=y, prev_y=y, target=y, prev_target=y, lo=-one_c, hi=one_c, scale=scale, tol=one_c,
+            cv_mask=one_c, cv_is_tracked=one_c, cv_is_zone=y, cv_is_dv=y, cv_known=one_c, cv_age=y, cv_priority=one_c,
+            u=u_arr, prev_u=u_arr, u_lo=u_lo, u_hi=u_hi, slew=0.5 * one_m, mv_mask=one_m,
+            pairing=pair, gain_sign=one_m, dt=dt, units="normalized",
+            stamp_frame_ids=True, row_perm=rperm, mv_perm=mperm,
+        )
+        expected_mv_st = stamp_coord_frame_ids(u_hi - u_lo, u_lo, unit_version=1)
+        if use_torch:
+            assert torch.equal(obs_st["mv_frame_id"], expected_mv_st[:, mperm])
+        else:
+            assert np.array_equal(obs_st["mv_frame_id"], expected_mv_st[:, mperm])

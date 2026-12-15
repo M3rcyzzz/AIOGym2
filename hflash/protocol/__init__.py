@@ -14,6 +14,7 @@ from hflash.protocol.obs import (
     encode_public_schedule,
     make_spec,
     permute_action,
+    stamp_coord_frame_ids,
     unpermute_action,
 )
 from hflash.protocol.cascade import ROOM, Pair, Tiers, narrow
@@ -36,5 +37,6 @@ __all__ = [
     "make_spec",
     "narrow",
     "permute_action",
+    "stamp_coord_frame_ids",
     "unpermute_action",
 ]
