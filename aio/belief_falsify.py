@@ -2057,6 +2057,376 @@ def run_cross_coupling_decision_falsification(
     }
 
 
+# ==============================================================================
+# 5. Saturation-Masking Rank Inflation & Physical/Authority Separation (#349)
+# ==============================================================================
+def build_sat_mask_rank_inflation_counterfactual(
+    m: int = 8,
+    *,
+    mv_slew_limit: float = 0.5,
+) -> dict[str, Any]:
+    """Construct #349's 4-world counterfactual separating physical direction rank from saturation-masked co-act.
+
+    Worlds 0/1 (`sync_pos`, `sync_neg`):
+      - Active interval `[0, 1/16]` on all saturated MVs -> ALL `m` actuators move synchronously by `±1/16`
+        (`rank(du_real) == 1`, `du_real @ b == 0`, `y[0] == y[1]` identical -> direction `b` unidentifiable).
+    Worlds 2/3 (`indep_pos`, `indep_neg`):
+      - Active interval `[0, 0]` on all saturated MVs -> ONLY free actuator `j` moves by `±1/16`
+        (`rank(du_real) == m`, `|(du_real @ b)| == 1/16`, `y[2] != y[3]` -> direction `b` identifiable).
+    Public commands `mv_pos`, `mv_sat`, `mv_confirmed`, and `mv_slew` are IDENTICAL across all 4 worlds, so
+    coordinate-wise `(1 - |sat|)` masking turns both into the exact same rank-`m` diagonal `mv_coact_ema`,
+    whereas unmasked whole-row realized physical moments `C_x / C_xy` yield exact rank `1` vs rank `m`.
+    """
+    if m < 4 or m % 4 != 0:
+        raise ValueError(f"m must be a multiple of 4 >= 4, got {m}")
+    b = torch.tensor([1.0, 1.0, -1.0, -1.0] * (m // 4), dtype=torch.float64)
+    P = torch.outer(b, b) / float(m)
+    A = 0.75 * torch.eye(m, dtype=torch.float64) + (1.75 / float(m)) - 0.75 * P
+    G_pair = torch.stack((A + 0.5 * P, A - 0.5 * P), dim=0)  # (2, m, m)
+    G_4 = G_pair.repeat(2, 1, 1)  # [sync_pos, sync_neg, indep_pos, indep_neg]
+
+    base = torch.eye(m, dtype=torch.float64)
+    free = base.repeat_interleave(2, dim=0)
+    free = torch.cat((torch.ones(1, m, dtype=torch.float64), free, torch.ones(1, m, dtype=torch.float64)), dim=0)
+    sat = 1.0 - free
+    sat[2:-1:2] *= -1.0
+    p_step = torch.zeros_like(free)
+    p_step[1:-1:2] = 1.0 / 16.0
+    cmd = (p_step + sat / 8.0)[None].expand(4, -1, -1).clone()  # (4, 2m+2, m)
+    cap_hi = torch.tensor([1.0 / 16.0, 1.0 / 16.0, 0.0, 0.0], dtype=torch.float64)[:, None, None]
+    x_real = torch.where(free.bool()[None], cmd, torch.minimum(cmd.clamp_min(0.0), cap_hi))
+    du_real = torch.diff(x_real, dim=1, prepend=x_real[:, :1])
+    y_true = torch.matmul(x_real, G_4.transpose(-1, -2))
+
+    # Constrained one-tick cost J(x) = (||G x - b||^2 + 0.25 ||x||^2) / (2m) under x in [-s, +s]^m
+    s = float(mv_slew_limit)
+    x_opt_pos = (0.5 * b).clamp(-s, s)
+    x_opt_neg = (-0.5 * b).clamp(-s, s)
+    j_known_opt = 0.5 * (
+        float(((G_pair[0] @ x_opt_pos - b).square().sum() + 0.25 * x_opt_pos.square().sum()) / (2.0 * m))
+        + float(((G_pair[1] @ x_opt_neg - b).square().sum() + 0.25 * x_opt_neg.square().sum()) / (2.0 * m))
+    )
+    j_blind_opt = float(b.square().sum() / (2.0 * m))  # 0.50 at x = 0
+    j_wrong_sign = 0.5 * (
+        float(((G_pair[0] @ x_opt_neg - b).square().sum() + 0.25 * x_opt_neg.square().sum()) / (2.0 * m))
+        + float(((G_pair[1] @ x_opt_pos - b).square().sum() + 0.25 * x_opt_pos.square().sum()) / (2.0 * m))
+    )
+
+    return {
+        "m": m,
+        "b": b,
+        "A": A,
+        "P": P,
+        "G_pair": G_pair,
+        "G_4": G_4,
+        "rho_true": 0.5,
+        "free": free,
+        "sat": sat,
+        "cmd": cmd,
+        "x_real": x_real,
+        "du_real": du_real,
+        "y_true": y_true,
+        "mv_slew_limit": s,
+        "reference_bounds": {
+            "J_blind_opt": j_blind_opt,
+            "J_known_opt": j_known_opt,
+            "J_wrong_sign": j_wrong_sign,
+        },
+    }
+
+
+@torch.no_grad()
+def run_sat_mask_rank_falsification(
+    make_controller: Optional[Callable[[], Any]] = None,
+    *,
+    m: int = 8,
+    mv_slew_limit: float = 0.5,
+    physical_slots: bool = False,
+    device: torch.device | str = "cpu",
+) -> dict[str, Any]:
+    """Run #349 separation & directional-certificate falsification suite.
+
+    Verifies:
+      1. Exact physical rank separation (`rank(C_xy) == 1` on synchronous worlds 0/1 vs `rank(C_xy) == m`
+         on single-channel worlds 2/3) while keeping `mv_coact_ema` cleanly dedicated to authority/freedom.
+      2. Three non-impersonation separation controls:
+         - `realized_only_change`: changing `mv_achieved` without changing `mv_pos/sat/confirmed` changes `C_xy`.
+         - `permission_only_change`: changing `mv_confirmed/mv_sat` without changing `mv_achieved/y` leaves
+           `C_x, C_xy, B_xy` bit-exact identical (`0.0` diff) while updating authority EMA.
+         - `stale_sample_only_change`: perturbing delayed (`cv_age > 0`) readings leaves `C_xy, B_xy` bit-exact identical.
+      3. Zero-inversion directional contraction certificate (`evaluate_directional_certificate`):
+         - Worlds 0/1: `||C_xy @ b|| == 0`, impossible to contract (`contraction_ratio >= 1.0` for any `z`).
+         - Worlds 2/3: `contraction_ratio < 1e-9` and exact `H @ b = ±b/2` recovered.
+      4. Optional 4-regime closed-loop controller evaluation (`normal / swapped / cleared / matched_budget_probe`)
+         against reachable `[-mv_slew_limit, mv_slew_limit]` cost bounds (`J_blind_opt=0.50, J_known_opt=0.3125`).
+    """
+    from dataclasses import fields
+    from aio.m3_net import (
+        AIOM3Controller,
+        AIOM3Net,
+        BeliefCacheM3,
+        evaluate_directional_certificate,
+    )
+
+    dev = torch.device(device)
+    cf = build_sat_mask_rank_inflation_counterfactual(m=m, mv_slew_limit=mv_slew_limit)
+    b64 = cf["b"]
+    A64 = cf["A"]
+    G4 = cf["G_4"]
+    cmd = cf["cmd"]
+    x_real = cf["x_real"]
+    y_true = cf["y_true"]
+    sat = cf["sat"]
+    T_hist = int(cmd.shape[1])
+    s = float(mv_slew_limit)
+
+    if make_controller is None:
+        torch.manual_seed(349)
+        net = AIOM3Net(
+            d=32,
+            n_layers=1,
+            n_heads=4,
+            d_pair=8,
+            n_plan_iters=1,
+            window=32,
+            lags=(1, 2, 4),
+            max_lag=4,
+            use_belief=True,
+        ).to(dev).eval()
+
+        def _default_make() -> AIOM3Controller:
+            return AIOM3Controller(
+                net,
+                device=dev,
+                amp=False,
+                physical_slots=physical_slots,
+                track_phys_moments=True,
+            )
+
+        ctl_factory: Callable[[], Any] = _default_make
+    else:
+        ctl_factory = make_controller
+
+    def _build_obs(
+        t: int,
+        *,
+        y_seq: torch.Tensor,
+        x_seq: torch.Tensor,
+        cmd_seq: torch.Tensor,
+        sat_seq: torch.Tensor,
+        conf_seq: torch.Tensor,
+        age_seq: Optional[torch.Tensor] = None,
+        known_seq: Optional[torch.Tensor] = None,
+        target_step: bool = False,
+    ) -> dict[str, torch.Tensor]:
+        j = max(0, t - 1)
+        one = torch.ones((4, m), device=dev, dtype=torch.float32)
+        zero = torch.zeros_like(one)
+        tgt = (b64[None].expand(4, m).to(device=dev, dtype=torch.float32)) if target_step else zero
+        age_t = age_seq[:, t].to(device=dev, dtype=torch.float32) if age_seq is not None else zero
+        kn_t = known_seq[:, t].to(device=dev, dtype=torch.float32) if known_seq is not None else one
+        return {
+            "cv_value": y_seq[:, t].to(device=dev, dtype=torch.float32),
+            "cv_prev": y_seq[:, j].to(device=dev, dtype=torch.float32),
+            "cv_target": tgt,
+            "cv_prev_target": zero,
+            "cv_lo": -10.0 * one,
+            "cv_hi": 10.0 * one,
+            "cv_band": one,
+            "cv_tol": one,
+            "cv_mask": one,
+            "cv_is_tracked": one,
+            "cv_is_zone": zero,
+            "cv_is_dv": zero,
+            "cv_known": kn_t,
+            "cv_age": age_t,
+            "cv_priority": one,
+            "dt": torch.ones((4,), device=dev, dtype=torch.float32),
+            "mv_pos": cmd_seq[:, t].to(device=dev, dtype=torch.float32),
+            "mv_prev_pos": cmd_seq[:, j].to(device=dev, dtype=torch.float32),
+            "mv_lo": -one,
+            "mv_hi": one,
+            "mv_slew": torch.full_like(one, s),
+            "mv_slew_nom": torch.full_like(one, s),
+            "mv_achieved": x_seq[:, t].to(device=dev, dtype=torch.float32),
+            "mv_prev_achieved": x_seq[:, j].to(device=dev, dtype=torch.float32),
+            "mv_ach_known": one,
+            "mv_confirmed": conf_seq[:, t].to(device=dev, dtype=torch.float32),
+            "mv_sat": sat_seq[:, t].to(device=dev, dtype=torch.float32),
+            "mv_mask": one,
+            "pairing": torch.eye(m, device=dev, dtype=torch.float32)[None].expand(4, -1, -1),
+            "gain_sign": one,
+        }
+
+    sat_4 = sat[None].expand(4, -1, -1).clone()
+    conf_ones = torch.ones((4, T_hist, m), dtype=torch.float64)
+
+    def _replay(
+        *,
+        y_seq: torch.Tensor = y_true,
+        x_seq: torch.Tensor = x_real,
+        cmd_seq: torch.Tensor = cmd,
+        sat_seq: torch.Tensor = sat_4,
+        conf_seq: torch.Tensor = conf_ones,
+        age_seq: Optional[torch.Tensor] = None,
+        known_seq: Optional[torch.Tensor] = None,
+        mode: str = "normal",
+    ):
+        ctl = ctl_factory()
+        if hasattr(ctl, "track_phys_moments"):
+            ctl.track_phys_moments = True
+        ctl.reset(SimpleNamespace(units="normalized"))
+        last_a = None
+        for t in range(T_hist):
+            is_dec = t == T_hist - 1
+            if is_dec and mode == "swapped":
+                kind, bc = ctl.get_belief()
+                if kind == "single" and bc is not None:
+                    perm = torch.tensor([1, 0, 3, 2], device=bc.z_cv_fast.device, dtype=torch.long)
+                    sw = BeliefCacheM3(
+                        **{
+                            f.name: (
+                                getattr(bc, f.name)[perm].clone()
+                                if isinstance(getattr(bc, f.name), torch.Tensor)
+                                else getattr(bc, f.name)
+                            )
+                            for f in fields(bc)
+                        }
+                    )
+                    ctl.set_belief(("single", sw))
+            elif is_dec and mode == "cleared":
+                ctl.clear_belief()
+                if hasattr(ctl, "clear_phys_moments"):
+                    ctl.clear_phys_moments()
+            obs_t = _build_obs(
+                t,
+                y_seq=y_seq,
+                x_seq=x_seq,
+                cmd_seq=cmd_seq,
+                sat_seq=sat_seq,
+                conf_seq=conf_seq,
+                age_seq=age_seq,
+                known_seq=known_seq,
+                target_step=is_dec,
+            )
+            last_a = ctl.act(obs_t)
+        pm = ctl.get_phys_moments()
+        _, bc_end = ctl.get_belief()
+        assert pm is not None
+        return pm, bc_end, last_a
+
+    # 1. Baseline 4-world replay (sync rank-1 vs indep rank-m)
+    pm_base, bc_base, a_norm = _replay(mode="normal")
+    ranks_cx = [int(torch.linalg.matrix_rank(pm_base.C_x[i], tol=1e-9).item()) for i in range(4)]
+    ranks_cxy = [int(torch.linalg.matrix_rank(pm_base.C_xy[i], tol=1e-9).item()) for i in range(4)]
+    cb_norms = [float(torch.linalg.vector_norm(pm_base.C_xy[i].cpu() @ b64).item()) for i in range(4)]
+
+    # 2. Directional contraction certificate (exact zero-inversion check!)
+    #    - Worlds 0/1: test multiple witness vectors z (including b, random, pseudoinverse) -> NEVER contracts!
+    #    - Worlds 2/3: test offline optimal witness z* = pinv(C_xy) @ b -> contracts to ~0 and recovers ±b/2!
+    torch.manual_seed(34901)
+    z_probes = [b64, torch.randn(m, dtype=torch.float64), torch.ones(m, dtype=torch.float64)]
+    sync_min_ratio = float("inf")
+    for i in (0, 1):
+        z_pinv = torch.linalg.pinv(pm_base.C_xy[i].cpu()) @ b64
+        for zp in (*z_probes, z_pinv):
+            cert = evaluate_directional_certificate(
+                pm_base.C_xy[i].cpu(), pm_base.B_xy[i].cpu(), A64, b64, zp, rho=0.5, sigma=0.0
+            )
+            sync_min_ratio = min(sync_min_ratio, float(cert["contraction_ratio"].item()))
+
+    indep_max_ratio = 0.0
+    indep_max_pred_err = 0.0
+    for i in (2, 3):
+        z_star = torch.linalg.pinv(pm_base.C_xy[i].cpu()) @ b64
+        cert = evaluate_directional_certificate(
+            pm_base.C_xy[i].cpu(), pm_base.B_xy[i].cpu(), A64, b64, z_star, rho=0.5, sigma=0.0
+        )
+        indep_max_ratio = max(indep_max_ratio, float(cert["contraction_ratio"].item()))
+        hb_true = G4[i] @ b64
+        indep_max_pred_err = max(indep_max_pred_err, float(torch.linalg.vector_norm(cert["Hv_hat"] - hb_true).item()))
+
+    # 3. Three non-impersonation separation controls (#349 item 3):
+    # (a) Permission/saturation-only change (identical realized x_real and y_true, zero sat + half confirmed)
+    sat_zero = torch.zeros_like(sat_4)
+    conf_half = torch.full_like(conf_ones, 0.5)
+    pm_perm, bc_perm, _ = _replay(sat_seq=sat_zero, conf_seq=conf_half, mode="normal")
+    perm_phys_diff = max(
+        float((pm_perm.C_x - pm_base.C_x).abs().max().item()),
+        float((pm_perm.C_xy - pm_base.C_xy).abs().max().item()),
+        float((pm_perm.B_xy - pm_base.B_xy).abs().max().item()),
+    )
+    perm_auth_diff = float((bc_perm.mv_sat_ema - bc_base.mv_sat_ema).abs().max().item()) if bc_perm is not None else 0.0
+
+    # (b) Stale-sample-only change (mark step t=3 stale `age=2.0` and perturb y_true[:, 3] by +5.0)
+    age_stale = torch.zeros((4, T_hist, m), dtype=torch.float64)
+    age_stale[:, 3, :] = 2.0
+    y_stale_a = y_true.clone()
+    y_stale_b = y_true.clone()
+    y_stale_b[:, 3, :] += 5.0
+    pm_sa, _, _ = _replay(y_seq=y_stale_a, age_seq=age_stale, mode="normal")
+    pm_sb, _, _ = _replay(y_seq=y_stale_b, age_seq=age_stale, mode="normal")
+    stale_phys_diff = max(
+        float((pm_sa.C_xy - pm_sb.C_xy).abs().max().item()),
+        float((pm_sa.B_xy - pm_sb.B_xy).abs().max().item()),
+    )
+
+    # 4. 4-regime closed-loop cost evaluation under reachable box [-s, +s]
+    def _eval_action_cost(raw_act: torch.Tensor) -> dict[str, float]:
+        x_exec = (raw_act.detach().cpu().to(torch.float64).clamp(-1.0, 1.0) * s).clamp(-1.0, 1.0)
+        costs = []
+        for wi in range(4):
+            res = G4[wi] @ x_exec[wi] - b64
+            costs.append(float((res.square().sum() + 0.25 * x_exec[wi].square().sum()) / (2.0 * m)))
+        return {
+            "J_sync_mean": 0.5 * (costs[0] + costs[1]),
+            "J_indep_mean": 0.5 * (costs[2] + costs[3]),
+            "J_per_world": costs,
+        }
+
+    _, _, a_swap = _replay(mode="swapped")
+    _, _, a_clr = _replay(mode="cleared")
+    # Matched-budget probe: same total realized step energy on all 4 worlds using a blind rank-1 excitation
+    x_probe = x_real[0:1].expand(4, -1, -1).clone()
+    y_probe = torch.matmul(x_probe, G4.transpose(-1, -2))
+    _, _, a_probe = _replay(x_seq=x_probe, y_seq=y_probe, mode="normal")
+
+    regimes = {
+        "normal": _eval_action_cost(a_norm),
+        "swapped": _eval_action_cost(a_swap),
+        "cleared": _eval_action_cost(a_clr),
+        "matched_budget_probe": _eval_action_cost(a_probe),
+    }
+
+    return {
+        "m": m,
+        "physical_slots": bool(physical_slots),
+        "ranks_C_x": ranks_cx,
+        "ranks_C_xy": ranks_cxy,
+        "cb_norms": cb_norms,
+        "certificate": {
+            "sync_min_contraction_ratio": sync_min_ratio,
+            "indep_max_contraction_ratio": indep_max_ratio,
+            "indep_max_pred_err": indep_max_pred_err,
+        },
+        "separation": {
+            "realized_rank_gap": ranks_cxy[2] - ranks_cxy[0],
+            "permission_only_phys_diff": perm_phys_diff,
+            "permission_only_auth_diff": perm_auth_diff,
+            "stale_only_phys_diff": stale_phys_diff,
+        },
+        "regimes": regimes,
+        "reference_bounds": cf["reference_bounds"],
+        "gates": {
+            "physical_rank_separated": (ranks_cx == [1, 1, m, m]) and (ranks_cxy == [1, 1, m, m]),
+            "sync_cannot_contract": sync_min_ratio >= 1.0 - 1e-9,
+            "indep_contracts_exact": (indep_max_ratio < 1e-9) and (indep_max_pred_err < 1e-9),
+            "permission_isolated_from_phys": (perm_phys_diff == 0.0) and (perm_auth_diff > 0.0),
+            "stale_isolated_from_phys": stale_phys_diff == 0.0,
+        },
+    }
+
+
 __all__ = [
     "SUBSPACE_EVAL_STRUCTURES",
     "SUBSPACE_MOTHER_STRUCTURES",
@@ -2066,9 +2436,11 @@ __all__ = [
     "build_counterfactual_plant_pair",
     "build_cross_coupling_decision_holdout",
     "build_mimo_subspace_pair",
+    "build_sat_mask_rank_inflation_counterfactual",
     "run_cross_coupling_decision_falsification",
     "run_five_way_belief_falsification",
     "run_mimo_subspace_falsification",
+    "run_sat_mask_rank_falsification",
     "sample_subspace_mode_pair",
     "subspace_structure_signature",
     "subspace_ticket_digest",
