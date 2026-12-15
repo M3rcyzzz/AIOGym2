@@ -12,6 +12,7 @@ from aio.shadow_handoff import (
     audit_shadow_handoff_windows,
     check_monotone_counterfactual_exclusion,
     check_pi_handback_necessary_envelope,
+    check_velocity_pi_clipped_multistep_envelope,
     compare_flow_loop_three_way,
     preview_missing_target_history_sensitivity,
     preview_scale_and_unit_sensitivity,
@@ -312,3 +313,87 @@ def test_384_supervisory_context_timestamps_authority_bounds_and_four_way_harnes
             tr = traces[scen][mode]
             assert set(tr.keys()) == {"time_s", "external_sp", "inner_sp", "u_cmd", "valve_pos", "pv", "pv_clean"}
             assert len(tr["inner_sp"]) == 240
+
+
+def test_381_382_383_followup_exact_clipped_dp_constant_hold_scope_and_unit_sheet() -> None:
+    """Verify follow-ups on #381, #382, and #383:
+      - #382: exact rational piecewise-affine DP matches all 6 paper-mill sec-161/171 rows + sec-1164 + ratcheting;
+      - #381: constant_hold_excluded scope & recoverable_by_later_commands='indeterminate...' when max_commands_allowed > 1;
+      - #383: callback always receives original-unit (delta_sp, scale_val, mult) and returns dual unit_example_orders.
+    """
+    # #382 exact clipped multi-step rational DP
+    cases = [
+        (50.289003043174745, -0.88, 51.875, 2.0, 51.0330, 48, True),
+        (50.289003043174745, -0.88, 51.875, 0.10, 51.4190, 29, False),
+        (50.289003043174745, -0.88, 51.875, 0.05, 51.2743, 33, True),
+        (49.9958460855484, -1.13, 51.84, 2.0, 50.7523, 60, True),
+        (49.9958460855484, -1.13, 51.84, 0.10, 51.1363, 37, True),
+        (49.9958460855484, -1.13, 51.84, 0.05, 50.9884, 41, True),
+    ]
+    for u0, e0, tgt, r, exp_hi, exp_earliest, exp_viol in cases:
+        c = HandbackContract(
+            receiver="velocity_pi_track_external",
+            kp=0.05,
+            ki=0.01,
+            recovery_horizon_steps=30,
+            pv_band_halfwidth=2.0,
+            op_return_target=tgt,
+            op_return_halfwidth=0.50,
+            slew_per_step=r,
+        )
+        res = check_velocity_pi_clipped_multistep_envelope(
+            contract=c, v0_proposed=u0, e0=e0, max_horizon_steps=60
+        )
+        assert res["is_sufficient_pass_certificate"] is False
+        assert res["exact_rational_dp"] is True
+        assert abs(res["reachable_op_interval"][1] - exp_hi) < 1e-4
+        assert res["earliest_possible_return_step"] == exp_earliest
+        assert res["necessary_condition_violated"] is exp_viol
+
+    # #381 multi-command constant-hold scope clarity
+    r_single = check_monotone_counterfactual_exclusion(
+        logged_u_window=[48.0, 48.0],
+        logged_y_end_window=[50.29, 50.35, 50.39],
+        proposed_u=44.9174,
+        goal=60.0,
+        tol=2.0,
+        max_commands_allowed=1,
+    )
+    assert r_single["constant_hold_excluded"] is True
+    assert r_single["exclusion_scope"] == "constant_hold_only"
+    assert r_single["recoverable_by_later_commands"] == "not_applicable_single_command"
+
+    r_two = check_monotone_counterfactual_exclusion(
+        logged_u_window=[48.0, 48.0],
+        logged_y_end_window=[50.29, 50.35, 50.39],
+        proposed_u=44.9174,
+        goal=60.0,
+        tol=2.0,
+        max_commands_allowed=2,
+        sustained_compliance_window_s=30.0,
+    )
+    assert r_two["constant_hold_excluded"] is True
+    assert r_two["recoverable_by_later_commands"] == "indeterminate_requires_future_schedule_and_authority"
+    assert len(r_two["warnings"]) == 2
+
+    # #383 original-unit callback contract + side-by-side unit_example_orders
+    seen_args: list[tuple[float, float, float]] = []
+
+    def cb(d_sp: float, sc: float, mult: float) -> float:
+        seen_args.append((d_sp, sc, mult))
+        return ((d_sp * mult) / (sc * mult)) * 0.5  # exact unit-invariant move in original units
+
+    p = preview_scale_and_unit_sensitivity(
+        policy_first_move_fn=cb,
+        step_delta=5.0,
+        scale=2.0,
+        tol=2.0,
+        range_lo=0.0,
+        range_hi=100.0,
+        unit_check_mult=0.01,
+    )
+    assert (5.0, 2.0, 0.01) in seen_args  # ALWAYS passed in original units alongside mult
+    assert p["unit_example_orders"]["original_units"]["step_delta"] == 5.0
+    assert abs(p["unit_example_orders"]["rescaled_units"]["step_delta"] - 0.05) < 1e-12
+    assert abs(p["unit_example_orders"]["rescaled_units"]["scale"] - 0.02) < 1e-12
+    assert p["unit_rescale_max_diff"] == 0.0
