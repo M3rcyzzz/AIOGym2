@@ -553,5 +553,6 @@ def test_352_default_controller_zero_overhead_and_bitwise_identical():
         a1 = c1.act(o)
         assert torch.equal(a0, a1)
     assert c0.get_phys_moments() is None
-    assert c0._norm_mv_frame_id is None
+    assert c0._mv_mono_epoch is None
+    assert c0._mv_prev_ext_frame is None
     assert c1.get_phys_moments() is not None

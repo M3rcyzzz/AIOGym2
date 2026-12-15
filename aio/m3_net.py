@@ -4761,16 +4761,18 @@ class AIOM3Controller:
         self._units: Optional[str] = None
         self._freeze_belief: bool = False
         self._norm_target_acc: Optional[torch.Tensor] = None
-        self._norm_frame_id: Optional[torch.Tensor] = None
         self._norm_prev_span: Optional[torch.Tensor] = None
         self._norm_prev_tol: Optional[torch.Tensor] = None
-        self._norm_mv_frame_id: Optional[torch.Tensor] = None
         self._norm_prev_mv_slew: Optional[torch.Tensor] = None
         self._norm_prev_mv_span: Optional[torch.Tensor] = None
-        self._prev_ext_cv_frame: Optional[torch.Tensor] = None
-        self._ext_cv_epoch: Optional[torch.Tensor] = None
-        self._prev_ext_mv_frame: Optional[torch.Tensor] = None
-        self._ext_mv_epoch: Optional[torch.Tensor] = None
+        self._cv_mono_epoch: Optional[torch.Tensor] = None
+        self._cv_prev_source: Optional[torch.Tensor] = None
+        self._cv_prev_has_ext_frame: Optional[torch.Tensor] = None
+        self._cv_prev_ext_frame: Optional[torch.Tensor] = None
+        self._mv_mono_epoch: Optional[torch.Tensor] = None
+        self._mv_prev_is_norm: Optional[torch.Tensor] = None
+        self._mv_prev_has_ext_frame: Optional[torch.Tensor] = None
+        self._mv_prev_ext_frame: Optional[torch.Tensor] = None
 
     def reset(self, spec: PublicSpec) -> None:
         self._state = None
@@ -4781,16 +4783,18 @@ class AIOM3Controller:
         self._units = getattr(spec, "units", None)
         self._freeze_belief = False
         self._norm_target_acc = None
-        self._norm_frame_id = None
         self._norm_prev_span = None
         self._norm_prev_tol = None
-        self._norm_mv_frame_id = None
         self._norm_prev_mv_slew = None
         self._norm_prev_mv_span = None
-        self._prev_ext_cv_frame = None
-        self._ext_cv_epoch = None
-        self._prev_ext_mv_frame = None
-        self._ext_mv_epoch = None
+        self._cv_mono_epoch = None
+        self._cv_prev_source = None
+        self._cv_prev_has_ext_frame = None
+        self._cv_prev_ext_frame = None
+        self._mv_mono_epoch = None
+        self._mv_prev_is_norm = None
+        self._mv_prev_has_ext_frame = None
+        self._mv_prev_ext_frame = None
 
     def clear_belief(self) -> None:
         """Clear ONLY the online belief state `z` while preserving encoder weights & control interface (#277)."""
@@ -4842,16 +4846,18 @@ class AIOM3Controller:
             "units": self._units,
             "freeze_belief": bool(self._freeze_belief),
             "norm_target_acc": self._norm_target_acc.detach().clone() if self._norm_target_acc is not None else None,
-            "norm_frame_id": self._norm_frame_id.detach().clone() if self._norm_frame_id is not None else None,
             "norm_prev_span": self._norm_prev_span.detach().clone() if self._norm_prev_span is not None else None,
             "norm_prev_tol": self._norm_prev_tol.detach().clone() if self._norm_prev_tol is not None else None,
-            "norm_mv_frame_id": self._norm_mv_frame_id.detach().clone() if self._norm_mv_frame_id is not None else None,
             "norm_prev_mv_slew": self._norm_prev_mv_slew.detach().clone() if self._norm_prev_mv_slew is not None else None,
             "norm_prev_mv_span": self._norm_prev_mv_span.detach().clone() if self._norm_prev_mv_span is not None else None,
-            "prev_ext_cv_frame": self._prev_ext_cv_frame.detach().clone() if self._prev_ext_cv_frame is not None else None,
-            "ext_cv_epoch": self._ext_cv_epoch.detach().clone() if self._ext_cv_epoch is not None else None,
-            "prev_ext_mv_frame": self._prev_ext_mv_frame.detach().clone() if self._prev_ext_mv_frame is not None else None,
-            "ext_mv_epoch": self._ext_mv_epoch.detach().clone() if self._ext_mv_epoch is not None else None,
+            "cv_mono_epoch": self._cv_mono_epoch.detach().clone() if self._cv_mono_epoch is not None else None,
+            "cv_prev_source": self._cv_prev_source.detach().clone() if self._cv_prev_source is not None else None,
+            "cv_prev_has_ext_frame": self._cv_prev_has_ext_frame.detach().clone() if self._cv_prev_has_ext_frame is not None else None,
+            "cv_prev_ext_frame": self._cv_prev_ext_frame.detach().clone() if self._cv_prev_ext_frame is not None else None,
+            "mv_mono_epoch": self._mv_mono_epoch.detach().clone() if self._mv_mono_epoch is not None else None,
+            "mv_prev_is_norm": self._mv_prev_is_norm.detach().clone() if self._mv_prev_is_norm is not None else None,
+            "mv_prev_has_ext_frame": self._mv_prev_has_ext_frame.detach().clone() if self._mv_prev_has_ext_frame is not None else None,
+            "mv_prev_ext_frame": self._mv_prev_ext_frame.detach().clone() if self._mv_prev_ext_frame is not None else None,
         }
 
     def restore_state(self, snap: Mapping[str, Any]) -> None:
@@ -4867,16 +4873,18 @@ class AIOM3Controller:
         self._freeze_belief = bool(snap.get("freeze_belief", False))
         for attr, key in (
             ("_norm_target_acc", "norm_target_acc"),
-            ("_norm_frame_id", "norm_frame_id"),
             ("_norm_prev_span", "norm_prev_span"),
             ("_norm_prev_tol", "norm_prev_tol"),
-            ("_norm_mv_frame_id", "norm_mv_frame_id"),
             ("_norm_prev_mv_slew", "norm_prev_mv_slew"),
             ("_norm_prev_mv_span", "norm_prev_mv_span"),
-            ("_prev_ext_cv_frame", "prev_ext_cv_frame"),
-            ("_ext_cv_epoch", "ext_cv_epoch"),
-            ("_prev_ext_mv_frame", "prev_ext_mv_frame"),
-            ("_ext_mv_epoch", "ext_mv_epoch"),
+            ("_cv_mono_epoch", "cv_mono_epoch"),
+            ("_cv_prev_source", "cv_prev_source"),
+            ("_cv_prev_has_ext_frame", "cv_prev_has_ext_frame"),
+            ("_cv_prev_ext_frame", "cv_prev_ext_frame"),
+            ("_mv_mono_epoch", "mv_mono_epoch"),
+            ("_mv_prev_is_norm", "mv_prev_is_norm"),
+            ("_mv_prev_has_ext_frame", "mv_prev_has_ext_frame"),
+            ("_mv_prev_ext_frame", "mv_prev_ext_frame"),
         ):
             v = snap.get(key)
             setattr(self, attr, v.detach().to(device=self.device).clone() if isinstance(v, torch.Tensor) else None)
@@ -4897,13 +4905,21 @@ class AIOM3Controller:
             mv_dim=self.net.d_mv_in, use_nominal_slew=use_nom,
         )
         has_explicit_meas = obs.get("cv_meas") is not None
+        cv_val_obs_t = torch.as_tensor(obs["cv_value"], device=self.device, dtype=torch.float32)
+        cv_band_obs_t = torch.as_tensor(obs["cv_band"], device=self.device, dtype=torch.float32).clamp_min(1e-12)
         if has_explicit_meas:
-            cv_val_t = torch.as_tensor(obs["cv_meas"], device=self.device, dtype=torch.float32)
-            cv_band_raw = obs.get("cv_meas_band", obs["cv_band"])
-            cv_band_t = torch.as_tensor(cv_band_raw, device=self.device, dtype=torch.float32).clamp_min(1e-12)
+            cv_meas_t = torch.as_tensor(obs["cv_meas"], device=self.device, dtype=torch.float32)
+            cv_mband_raw = obs.get("cv_meas_band", obs["cv_band"])
+            cv_mband_t = torch.as_tensor(cv_mband_raw, device=self.device, dtype=torch.float32).clamp_min(1e-12)
+            cmv_raw = obs.get("cv_meas_valid")
+            if cmv_raw is not None:
+                cv_exp_mask_t = torch.as_tensor(cmv_raw, device=self.device, dtype=torch.float32) > 0.5
+            else:
+                cv_exp_mask_t = torch.ones_like(cv_meas_t, dtype=torch.bool)
         else:
-            cv_val_t = torch.as_tensor(obs["cv_value"], device=self.device, dtype=torch.float32)
-            cv_band_t = torch.as_tensor(obs["cv_band"], device=self.device, dtype=torch.float32).clamp_min(1e-12)
+            cv_meas_t = None
+            cv_mband_t = None
+            cv_exp_mask_t = torch.zeros_like(cv_val_obs_t, dtype=torch.bool)
         cv_fid_raw = obs.get("cv_frame_id")
         cv_frame_t: Optional[torch.Tensor] = (
             torch.as_tensor(cv_fid_raw, device=self.device, dtype=torch.long)
@@ -5039,8 +5055,14 @@ class AIOM3Controller:
             cv_f, mv_f, pair, cm, mm, s_sign, dual_mv = (
                 cv_f[None], mv_f[None], pair[None], cm[None], mm[None], s_sign[None], dual_mv[None]
             )
-            cv_val_t = cv_val_t[None]
-            cv_band_t = cv_band_t[None]
+            cv_val_obs_t = cv_val_obs_t[None]
+            cv_band_obs_t = cv_band_obs_t[None]
+            if cv_meas_t is not None and cv_meas_t.ndim == 1:
+                cv_meas_t = cv_meas_t[None]
+            if cv_mband_t is not None and cv_mband_t.ndim == 1:
+                cv_mband_t = cv_mband_t[None]
+            if cv_exp_mask_t.ndim == 1:
+                cv_exp_mask_t = cv_exp_mask_t[None]
             if cv_frame_t is not None and cv_frame_t.ndim == 1:
                 cv_frame_t = cv_frame_t[None]
             if cv_sid_t is not None:
@@ -5053,83 +5075,133 @@ class AIOM3Controller:
                 mv_dur_t = mv_dur_t[None]
             if mv_duv_t is not None and mv_duv_t.ndim == 1:
                 mv_duv_t = mv_duv_t[None]
-        # Fixed-origin public measurement alignment for `units="normalized"` without explicit `cv_meas` (#313):
-        # accumulate target increments `d_target = -cv_prev_target` while bandwidth is constant, and
-        # bump `cv_frame_id` (masking unmapped cross-scale diffs) whenever span/tol scale shifts.
-        if not has_explicit_meas:
-            cv_tgt_t = torch.as_tensor(obs["cv_target"], device=self.device, dtype=torch.float32)
-            if unbatched and cv_tgt_t.ndim == 1:
-                cv_tgt_t = cv_tgt_t[None]
-            if self._units == "physical":
-                is_norm_stream = False
-            elif self._units == "normalized":
-                is_norm_stream = True
-            else:
-                is_norm_stream = bool(
-                    float((cv_tgt_t * cm).abs().max().item()) == 0.0
-                    and float(((cv_band_t - cm) * cm).abs().max().item()) < 1e-6
-                )
-            if is_norm_stream:
-                cv_hi_t = torch.as_tensor(obs["cv_hi"], device=self.device, dtype=torch.float32)
-                cv_lo_t = torch.as_tensor(obs["cv_lo"], device=self.device, dtype=torch.float32)
-                cv_ptgt_t = torch.as_tensor(obs["cv_prev_target"], device=self.device, dtype=torch.float32)
-                cv_kn_t = torch.as_tensor(obs["cv_known"], device=self.device, dtype=torch.float32)
-                cv_tol_raw = obs.get("cv_tol")
-                cv_tol_t = (
-                    torch.as_tensor(cv_tol_raw, device=self.device, dtype=torch.float32)
-                    if cv_tol_raw is not None
-                    else torch.ones_like(cv_val_t)
-                )
-                if unbatched:
-                    if cv_hi_t.ndim == 1:
-                        cv_hi_t = cv_hi_t[None]
-                    if cv_lo_t.ndim == 1:
-                        cv_lo_t = cv_lo_t[None]
-                    if cv_ptgt_t.ndim == 1:
-                        cv_ptgt_t = cv_ptgt_t[None]
-                    if cv_kn_t.ndim == 1:
-                        cv_kn_t = cv_kn_t[None]
-                    if cv_tol_t.ndim == 1:
-                        cv_tol_t = cv_tol_t[None]
-                cur_span = (cv_hi_t - cv_lo_t) * cm
-                cur_tol = cv_tol_t * cm
-                d_tgt = (-cv_ptgt_t) * cm
-                if self._norm_target_acc is None or self._norm_target_acc.shape != cv_val_t.shape:
-                    self._norm_target_acc = torch.zeros_like(cv_val_t)
-                    self._norm_frame_id = torch.zeros(cv_val_t.shape, device=self.device, dtype=torch.long)
-                    self._norm_prev_span = cur_span.clone()
-                    self._norm_prev_tol = cur_tol.clone()
-                else:
-                    assert self._norm_frame_id is not None and self._norm_prev_span is not None and self._norm_prev_tol is not None
-                    sp_max = torch.maximum(cur_span.abs(), self._norm_prev_span.abs()).clamp_min(1e-6)
-                    sp_chg = (cur_span - self._norm_prev_span).abs() > 1e-4 * sp_max
-                    tl_max = torch.maximum(cur_tol.abs(), self._norm_prev_tol.abs()).clamp_min(1e-6)
-                    tl_chg = (cur_tol - self._norm_prev_tol).abs() > 1e-4 * tl_max
-                    bad_dt = ~torch.isfinite(d_tgt)
-                    f_sw = (sp_chg | tl_chg | bad_dt) & (cm > 0.5)
-                    self._norm_frame_id = self._norm_frame_id + f_sw.long()
-                    self._norm_target_acc = torch.where(
-                        f_sw,
-                        torch.zeros_like(self._norm_target_acc),
-                        self._norm_target_acc + torch.where(torch.isfinite(d_tgt), d_tgt, torch.zeros_like(d_tgt)),
-                    )
-                    self._norm_prev_span = cur_span.clone()
-                    self._norm_prev_tol = cur_tol.clone()
-                cv_val_t = torch.where(cv_kn_t > 0.5, cv_val_t + self._norm_target_acc, torch.zeros_like(cv_val_t)) * cm
-                # Full 64-bit signed int64 external CV frame tracking without bit-mask truncation (#356)
-                if cv_frame_t is not None:
-                    ext_cv_cur = cv_frame_t.expand_as(cv_val_t) if cv_frame_t.shape != cv_val_t.shape else cv_frame_t
-                    if self._prev_ext_cv_frame is None or self._prev_ext_cv_frame.shape != ext_cv_cur.shape:
-                        self._prev_ext_cv_frame = ext_cv_cur.detach().clone()
-                        self._ext_cv_epoch = torch.zeros_like(ext_cv_cur, dtype=torch.long)
-                    else:
-                        assert self._ext_cv_epoch is not None
-                        ext_cv_sw = (ext_cv_cur != self._prev_ext_cv_frame) & (cm > 0.5)
-                        self._ext_cv_epoch = self._ext_cv_epoch + ext_cv_sw.long()
-                        self._prev_ext_cv_frame = ext_cv_cur.detach().clone()
-                    cv_frame_t = self._ext_cv_epoch + self._norm_frame_id
-                else:
-                    cv_frame_t = self._norm_frame_id
+        B_cv, ncv_cv = int(cm.shape[0]), int(cm.shape[1])
+        if cv_exp_mask_t.ndim == 1:
+            cv_exp_mask_t = cv_exp_mask_t[:, None].expand(B_cv, ncv_cv)
+        elif cv_exp_mask_t.shape != (B_cv, ncv_cv):
+            cv_exp_mask_t = cv_exp_mask_t.expand(B_cv, ncv_cv)
+        if cv_meas_t is not None and cv_mband_t is not None:
+            cv_val_t = torch.where(cv_exp_mask_t, cv_meas_t, cv_val_obs_t)
+            cv_band_t = torch.where(cv_exp_mask_t, cv_mband_t, cv_band_obs_t)
+        else:
+            cv_val_t = cv_val_obs_t
+            cv_band_t = cv_band_obs_t
+
+        # Unified, bijection-invariant monotonic per-channel CV coordinate epoch (#313, #356, #367):
+        # compare reading source (0=physical cv_value, 1=normalized target-relative cv_value, 2=explicit cv_meas),
+        # presence of external cv_frame_id, raw 64-bit external cv_frame_id, and normalized scale/span/tol
+        # independently per channel so switching cv_meas on/off or changing external frame numbering can NEVER
+        # collide with an internal epoch counter across either fast state or PhysSecondMomentCache.
+        cv_tgt_t = torch.as_tensor(obs["cv_target"], device=self.device, dtype=torch.float32)
+        if unbatched and cv_tgt_t.ndim == 1:
+            cv_tgt_t = cv_tgt_t[None]
+        if self._units == "physical":
+            is_norm_cv_row = torch.zeros((B_cv,), device=self.device, dtype=torch.bool)
+        elif self._units == "normalized":
+            is_norm_cv_row = torch.ones((B_cv,), device=self.device, dtype=torch.bool)
+        else:
+            is_norm_cv_row = (
+                ((cv_tgt_t * cm).abs().amax(dim=-1) == 0.0)
+                & (((cv_band_obs_t - cm) * cm).abs().amax(dim=-1) < 1e-6)
+            )
+        is_norm_rel_ch = (~cv_exp_mask_t) & is_norm_cv_row[:, None]
+        cur_cv_source = torch.where(
+            cv_exp_mask_t,
+            torch.full((B_cv, ncv_cv), 2, device=self.device, dtype=torch.long),
+            torch.where(
+                is_norm_rel_ch,
+                torch.ones((B_cv, ncv_cv), device=self.device, dtype=torch.long),
+                torch.zeros((B_cv, ncv_cv), device=self.device, dtype=torch.long),
+            ),
+        )
+        has_ext_cv_frame = torch.full(
+            (B_cv, ncv_cv),
+            cv_frame_t is not None,
+            device=self.device,
+            dtype=torch.bool,
+        )
+        if cv_frame_t is not None:
+            ext_cv_cur = cv_frame_t
+            if ext_cv_cur.ndim == 1:
+                ext_cv_cur = ext_cv_cur[:, None].expand(B_cv, ncv_cv)
+            elif ext_cv_cur.shape != (B_cv, ncv_cv):
+                ext_cv_cur = ext_cv_cur.expand(B_cv, ncv_cv)
+        else:
+            ext_cv_cur = torch.zeros((B_cv, ncv_cv), device=self.device, dtype=torch.long)
+
+        cm_active = cm > 0.5
+        cv_hi_t = torch.as_tensor(obs["cv_hi"], device=self.device, dtype=torch.float32)
+        cv_lo_t = torch.as_tensor(obs["cv_lo"], device=self.device, dtype=torch.float32)
+        cv_ptgt_t = torch.as_tensor(obs["cv_prev_target"], device=self.device, dtype=torch.float32)
+        cv_kn_t = torch.as_tensor(obs["cv_known"], device=self.device, dtype=torch.float32)
+        cv_tol_raw = obs.get("cv_tol")
+        cv_tol_t = (
+            torch.as_tensor(cv_tol_raw, device=self.device, dtype=torch.float32)
+            if cv_tol_raw is not None
+            else torch.ones_like(cv_val_t)
+        )
+        if unbatched:
+            if cv_hi_t.ndim == 1:
+                cv_hi_t = cv_hi_t[None]
+            if cv_lo_t.ndim == 1:
+                cv_lo_t = cv_lo_t[None]
+            if cv_ptgt_t.ndim == 1:
+                cv_ptgt_t = cv_ptgt_t[None]
+            if cv_kn_t.ndim == 1:
+                cv_kn_t = cv_kn_t[None]
+            if cv_tol_t.ndim == 1:
+                cv_tol_t = cv_tol_t[None]
+        cur_span = (cv_hi_t - cv_lo_t) * cm
+        cur_tol = cv_tol_t * cm
+        d_tgt = (-cv_ptgt_t) * cm
+
+        if self._cv_mono_epoch is None or self._cv_mono_epoch.shape != (B_cv, ncv_cv):
+            self._cv_mono_epoch = torch.zeros((B_cv, ncv_cv), device=self.device, dtype=torch.long)
+            self._cv_prev_source = cur_cv_source.detach().clone()
+            self._cv_prev_has_ext_frame = has_ext_cv_frame.detach().clone()
+            self._cv_prev_ext_frame = ext_cv_cur.detach().clone()
+            self._norm_target_acc = torch.zeros((B_cv, ncv_cv), device=self.device, dtype=torch.float32)
+            self._norm_prev_span = cur_span.detach().clone()
+            self._norm_prev_tol = cur_tol.detach().clone()
+        else:
+            assert (
+                self._cv_prev_source is not None
+                and self._cv_prev_has_ext_frame is not None
+                and self._cv_prev_ext_frame is not None
+                and self._norm_target_acc is not None
+                and self._norm_prev_span is not None
+                and self._norm_prev_tol is not None
+            )
+            src_chg = cur_cv_source != self._cv_prev_source
+            ext_pres_chg = has_ext_cv_frame != self._cv_prev_has_ext_frame
+            ext_val_chg = has_ext_cv_frame & self._cv_prev_has_ext_frame & (ext_cv_cur != self._cv_prev_ext_frame)
+            same_norm_rel = is_norm_rel_ch & (self._cv_prev_source == 1)
+            sp_max = torch.maximum(cur_span.abs(), self._norm_prev_span.abs()).clamp_min(1e-6)
+            sp_chg = (cur_span - self._norm_prev_span).abs() > 1e-4 * sp_max
+            tl_max = torch.maximum(cur_tol.abs(), self._norm_prev_tol.abs()).clamp_min(1e-6)
+            tl_chg = (cur_tol - self._norm_prev_tol).abs() > 1e-4 * tl_max
+            bad_dt = ~torch.isfinite(d_tgt)
+            norm_scale_chg = same_norm_rel & (sp_chg | tl_chg | bad_dt)
+            cv_ch_sw = (src_chg | ext_pres_chg | ext_val_chg | norm_scale_chg) & cm_active
+            self._cv_mono_epoch = self._cv_mono_epoch + cv_ch_sw.long()
+            reanchor_norm = (~same_norm_rel) | cv_ch_sw
+            self._norm_target_acc = torch.where(
+                reanchor_norm,
+                torch.zeros_like(self._norm_target_acc),
+                self._norm_target_acc + torch.where(torch.isfinite(d_tgt), d_tgt, torch.zeros_like(d_tgt)),
+            )
+            self._norm_prev_span = cur_span.detach().clone()
+            self._norm_prev_tol = cur_tol.detach().clone()
+            self._cv_prev_source = cur_cv_source.detach().clone()
+            self._cv_prev_has_ext_frame = has_ext_cv_frame.detach().clone()
+            self._cv_prev_ext_frame = ext_cv_cur.detach().clone()
+
+        if bool(is_norm_rel_ch.any().item()):
+            norm_aligned_cv = (
+                torch.where(cv_kn_t > 0.5, cv_val_obs_t + self._norm_target_acc, torch.zeros_like(cv_val_obs_t)) * cm
+            )
+            cv_val_t = torch.where(is_norm_rel_ch, norm_aligned_cv, cv_val_t)
+        cv_frame_t = self._cv_mono_epoch
         mv_ak_t = mv_ak_t.reshape_as(mm) * mm.float()
         if mv_dur_t is not None and mv_duv_t is not None:
             mv_duv_t = mv_duv_t.reshape_as(mm) * mv_ak_t
@@ -5255,44 +5327,63 @@ class AIOM3Controller:
                 cv_bad_pm = ((b_chk - 1.0).abs() > 1e-3) & (cm > 0.5)
                 is_norm_mv = (~mv_bad_pm.any(dim=-1)) & (~cv_bad_pm.any(dim=-1))
 
-            if bool(is_norm_mv.any().item()):
-                mv_lo_pm = torch.as_tensor(obs["mv_lo"], device=self.device, dtype=torch.float64)
-                mv_hi_pm = torch.as_tensor(obs["mv_hi"], device=self.device, dtype=torch.float64)
-                mv_slew_raw = obs.get("mv_slew_nom") if obs.get("mv_slew_nom") is not None else obs["mv_slew"]
-                mv_slew_pm = torch.as_tensor(mv_slew_raw, device=self.device, dtype=torch.float64)
-                if unbatched and mv_lo_pm.ndim == 1:
-                    mv_lo_pm, mv_hi_pm, mv_slew_pm = mv_lo_pm[None], mv_hi_pm[None], mv_slew_pm[None]
-                cur_mv_span = (mv_hi_pm - mv_lo_pm) * mm.to(dtype=torch.float64)
-                cur_mv_slew = mv_slew_pm * mm.to(dtype=torch.float64)
-                if self._norm_mv_frame_id is None or self._norm_mv_frame_id.shape != (B_pm, nmv_pm):
-                    self._norm_mv_frame_id = torch.zeros((B_pm, nmv_pm), device=self.device, dtype=torch.long)
-                    self._norm_prev_mv_slew = cur_mv_slew.clone()
-                    self._norm_prev_mv_span = cur_mv_span.clone()
-                else:
-                    assert self._norm_prev_mv_slew is not None and self._norm_prev_mv_span is not None
-                    sl_max = torch.maximum(cur_mv_slew.abs(), self._norm_prev_mv_slew.abs()).clamp_min(1e-9)
-                    sl_chg = (cur_mv_slew - self._norm_prev_mv_slew).abs() > 1e-4 * sl_max
-                    sp_max = torch.maximum(cur_mv_span.abs(), self._norm_prev_mv_span.abs()).clamp_min(1e-9)
-                    sp_chg = (cur_mv_span - self._norm_prev_mv_span).abs() > 1e-4 * sp_max
-                    bad_mv = (~torch.isfinite(cur_mv_slew)) | (~torch.isfinite(cur_mv_span))
-                    mv_f_sw = (sl_chg | sp_chg | bad_mv) & (mm > 0.5) & is_norm_mv[:, None]
-                    self._norm_mv_frame_id = self._norm_mv_frame_id + mv_f_sw.long()
-                    self._norm_prev_mv_slew = cur_mv_slew.clone()
-                    self._norm_prev_mv_span = cur_mv_span.clone()
-                # Full 64-bit signed int64 external MV frame tracking without bit-mask truncation (#356)
-                if mv_frame_pm is not None:
-                    ext_mv_cur = mv_frame_pm.expand(B_pm, nmv_pm) if mv_frame_pm.shape != (B_pm, nmv_pm) else mv_frame_pm
-                    if self._prev_ext_mv_frame is None or self._prev_ext_mv_frame.shape != (B_pm, nmv_pm):
-                        self._prev_ext_mv_frame = ext_mv_cur.detach().clone()
-                        self._ext_mv_epoch = torch.zeros((B_pm, nmv_pm), device=self.device, dtype=torch.long)
-                    else:
-                        assert self._ext_mv_epoch is not None
-                        ext_mv_sw = (ext_mv_cur != self._prev_ext_mv_frame) & (mm > 0.5)
-                        self._ext_mv_epoch = self._ext_mv_epoch + ext_mv_sw.long()
-                        self._prev_ext_mv_frame = ext_mv_cur.detach().clone()
-                    mv_frame_pm = self._ext_mv_epoch + self._norm_mv_frame_id
-                else:
-                    mv_frame_pm = self._norm_mv_frame_id
+            # Unified, bijection-invariant monotonic per-channel MV coordinate epoch (#352, #356, #367):
+            # compare is_norm_mv, presence of external mv_frame_id, raw 64-bit external mv_frame_id,
+            # and normalized MV span/slew shifts independently per channel.
+            mv_lo_pm = torch.as_tensor(obs["mv_lo"], device=self.device, dtype=torch.float64)
+            mv_hi_pm = torch.as_tensor(obs["mv_hi"], device=self.device, dtype=torch.float64)
+            mv_slew_raw = obs.get("mv_slew_nom") if obs.get("mv_slew_nom") is not None else obs["mv_slew"]
+            mv_slew_pm = torch.as_tensor(mv_slew_raw, device=self.device, dtype=torch.float64)
+            if unbatched and mv_lo_pm.ndim == 1:
+                mv_lo_pm, mv_hi_pm, mv_slew_pm = mv_lo_pm[None], mv_hi_pm[None], mv_slew_pm[None]
+            cur_mv_span = (mv_hi_pm - mv_lo_pm) * mm.to(dtype=torch.float64)
+            cur_mv_slew = mv_slew_pm * mm.to(dtype=torch.float64)
+            cur_mv_is_norm = is_norm_mv[:, None].expand(B_pm, nmv_pm)
+            has_ext_mv_frame = torch.full((B_pm, nmv_pm), mv_frame_pm is not None, device=self.device, dtype=torch.bool)
+            if mv_frame_pm is not None:
+                ext_mv_cur = mv_frame_pm
+                if ext_mv_cur.ndim == 1:
+                    ext_mv_cur = ext_mv_cur[:, None].expand(B_pm, nmv_pm)
+                elif ext_mv_cur.shape != (B_pm, nmv_pm):
+                    ext_mv_cur = ext_mv_cur.expand(B_pm, nmv_pm)
+            else:
+                ext_mv_cur = torch.zeros((B_pm, nmv_pm), device=self.device, dtype=torch.long)
+
+            if self._mv_mono_epoch is None or self._mv_mono_epoch.shape != (B_pm, nmv_pm):
+                self._mv_mono_epoch = torch.zeros((B_pm, nmv_pm), device=self.device, dtype=torch.long)
+                self._mv_prev_is_norm = cur_mv_is_norm.detach().clone()
+                self._mv_prev_has_ext_frame = has_ext_mv_frame.detach().clone()
+                self._mv_prev_ext_frame = ext_mv_cur.detach().clone()
+                self._norm_prev_mv_slew = cur_mv_slew.detach().clone()
+                self._norm_prev_mv_span = cur_mv_span.detach().clone()
+            else:
+                assert (
+                    self._mv_prev_is_norm is not None
+                    and self._mv_prev_has_ext_frame is not None
+                    and self._mv_prev_ext_frame is not None
+                    and self._norm_prev_mv_slew is not None
+                    and self._norm_prev_mv_span is not None
+                )
+                mv_mode_chg = cur_mv_is_norm != self._mv_prev_is_norm
+                mv_ext_pres_chg = has_ext_mv_frame != self._mv_prev_has_ext_frame
+                mv_ext_val_chg = (
+                    has_ext_mv_frame & self._mv_prev_has_ext_frame & (ext_mv_cur != self._mv_prev_ext_frame)
+                )
+                same_mv_norm = cur_mv_is_norm & self._mv_prev_is_norm
+                sl_max = torch.maximum(cur_mv_slew.abs(), self._norm_prev_mv_slew.abs()).clamp_min(1e-9)
+                sl_chg = (cur_mv_slew - self._norm_prev_mv_slew).abs() > 1e-4 * sl_max
+                sp_max = torch.maximum(cur_mv_span.abs(), self._norm_prev_mv_span.abs()).clamp_min(1e-9)
+                sp_chg = (cur_mv_span - self._norm_prev_mv_span).abs() > 1e-4 * sp_max
+                bad_mv = (~torch.isfinite(cur_mv_slew)) | (~torch.isfinite(cur_mv_span))
+                mv_scale_chg = same_mv_norm & (sl_chg | sp_chg | bad_mv)
+                mv_ch_sw = (mv_mode_chg | mv_ext_pres_chg | mv_ext_val_chg | mv_scale_chg) & (mm > 0.5)
+                self._mv_mono_epoch = self._mv_mono_epoch + mv_ch_sw.long()
+                self._mv_prev_is_norm = cur_mv_is_norm.detach().clone()
+                self._mv_prev_has_ext_frame = has_ext_mv_frame.detach().clone()
+                self._mv_prev_ext_frame = ext_mv_cur.detach().clone()
+                self._norm_prev_mv_slew = cur_mv_slew.detach().clone()
+                self._norm_prev_mv_span = cur_mv_span.detach().clone()
+            mv_frame_pm = self._mv_mono_epoch
 
             dt_raw_pm = obs.get("dt")
             dt_pm: Optional[torch.Tensor] = (
@@ -5321,42 +5412,33 @@ class AIOM3Controller:
             cv_cert_pm = (~is_norm_mv) | has_cv_fixed | has_stamped_cv
             coord_cert_pm = mv_cert_pm & cv_cert_pm
 
-            # Native FP64 CV evidence path decoupled from the neural network's FP32 input cast (#362):
-            # - With explicit `cv_meas` or `units="physical"`: read raw measurements directly in FP64.
-            # - On target-relative `units="normalized"` without `cv_meas`: keep local target-relative
+            # Native FP64 CV evidence path decoupled from the neural network's FP32 input cast (#362, #367):
+            # - Channels with explicit `cv_meas` (or physical `cv_value`): read raw measurements directly in FP64.
+            # - Channels on target-relative `units="normalized"` without `cv_meas`: keep local target-relative
             #   readings `cv_value` in FP64 and pass single-step `y_target_step = -cv_prev_target` in FP64
             #   for compensated local 3-sum differencing (zero FP32 origin addition or long-run drift).
             cm_pm64 = cm.to(device=self.device, dtype=torch.float64)
+            y_obs_pm = torch.as_tensor(obs["cv_value"], device=self.device, dtype=torch.float64)
+            if unbatched and y_obs_pm.ndim == 1:
+                y_obs_pm = y_obs_pm[None]
             if has_explicit_meas:
-                y_pm = torch.as_tensor(obs["cv_meas"], device=self.device, dtype=torch.float64)
-                if unbatched and y_pm.ndim == 1:
-                    y_pm = y_pm[None]
-                y_tgt_step_pm: Optional[torch.Tensor] = None
+                y_meas_pm = torch.as_tensor(obs["cv_meas"], device=self.device, dtype=torch.float64)
+                if unbatched and y_meas_pm.ndim == 1:
+                    y_meas_pm = y_meas_pm[None]
+                y_pm = torch.where(cv_exp_mask_t, y_meas_pm, y_obs_pm)
             else:
-                y_pm = torch.as_tensor(obs["cv_value"], device=self.device, dtype=torch.float64)
-                if unbatched and y_pm.ndim == 1:
-                    y_pm = y_pm[None]
-                if self._units == "physical":
-                    is_norm_cv_pm = torch.zeros((B_pm,), device=self.device, dtype=torch.bool)
-                elif self._units == "normalized":
-                    is_norm_cv_pm = torch.ones((B_pm,), device=self.device, dtype=torch.bool)
-                else:
-                    cv_tgt_pm = torch.as_tensor(obs["cv_target"], device=self.device, dtype=torch.float64)
-                    if unbatched and cv_tgt_pm.ndim == 1:
-                        cv_tgt_pm = cv_tgt_pm[None]
-                    tgt_zero_pm = ((cv_tgt_pm * cm_pm64).abs().amax(dim=-1) == 0.0)
-                    is_norm_cv_pm = is_norm_mv & tgt_zero_pm
-                if bool(is_norm_cv_pm.any().item()) and obs.get("cv_prev_target") is not None:
-                    ptgt_pm = torch.as_tensor(obs["cv_prev_target"], device=self.device, dtype=torch.float64)
-                    if unbatched and ptgt_pm.ndim == 1:
-                        ptgt_pm = ptgt_pm[None]
-                    y_tgt_step_pm = torch.where(
-                        is_norm_cv_pm[:, None],
-                        (-ptgt_pm) * cm_pm64,
-                        torch.zeros_like(y_pm),
-                    )
-                else:
-                    y_tgt_step_pm = None
+                y_pm = y_obs_pm
+            if bool(is_norm_rel_ch.any().item()) and obs.get("cv_prev_target") is not None:
+                ptgt_pm = torch.as_tensor(obs["cv_prev_target"], device=self.device, dtype=torch.float64)
+                if unbatched and ptgt_pm.ndim == 1:
+                    ptgt_pm = ptgt_pm[None]
+                y_tgt_step_pm: Optional[torch.Tensor] = torch.where(
+                    is_norm_rel_ch,
+                    (-ptgt_pm) * cm_pm64,
+                    torch.zeros_like(y_pm),
+                )
+            else:
+                y_tgt_step_pm = None
 
             self._phys_moments = update_phys_second_moment_step(
                 self._phys_moments,
