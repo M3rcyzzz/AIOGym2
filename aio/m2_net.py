@@ -1872,6 +1872,12 @@ class AIOM2Net(nn.Module):
                 _dynamo.config.cache_size_limit = max(int(_dynamo.config.cache_size_limit), 64)
             except Exception:
                 pass
+            try:
+                import torch.fx.experimental._config as _fx_cfg
+
+                _fx_cfg.use_duck_shape = False
+            except Exception:
+                pass
         for blk in self.blocks:
             blk.set_compile_hooks(seq=seq, step=step, seq_mode=seq_mode, step_mode=step_mode)
         self._step_compiled_active = bool(step)
@@ -1886,6 +1892,83 @@ class AIOM2Net(nn.Module):
 
     def clear_compiled_modules(self) -> None:
         self.compile_modules(seq=False, step=False)
+
+    def warmup_compiled_modules(
+        self,
+        *,
+        seq: bool = False,
+        step: bool = False,
+        device: Optional[torch.device] = None,
+        amp: bool = True,
+    ) -> float:
+        """Synchronously pre-warm compiled `seq`/`step` graphs on the main thread with zero side effects."""
+        import time as _time
+
+        t0 = _time.perf_counter()
+        dev = device if device is not None else next(self.parameters()).device
+        use_amp = bool(amp) and dev.type == "cuda"
+        was_training = self.training
+        cpu_rng = torch.get_rng_state()
+        cuda_rng = torch.cuda.get_rng_state(dev) if dev.type == "cuda" else None
+        try:
+            if step and self._step_compiled_active:
+                self.eval()
+                for B_w, ncv_w, nmv_w, dual_w in ((6, 12, 5, False), (10, 8, 4, False), (6, 8, 4, True)):
+                    cv = torch.zeros(B_w, ncv_w, CF_M2, device=dev)
+                    mv = torch.zeros(B_w, nmv_w, MF_M2, device=dev)
+                    pr = torch.zeros(B_w, ncv_w, nmv_w, device=dev)
+                    cm = torch.ones(B_w, ncv_w, device=dev)
+                    mm = torch.ones(B_w, nmv_w, device=dev)
+                    dl = torch.ones(B_w, nmv_w, dtype=torch.bool, device=dev) if dual_w else None
+                    st = None
+                    with torch.no_grad(), torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=use_amp):
+                        for _ in range(2):
+                            _, _, _, _, _, st = self.forward_step(
+                                cv, mv, pr, cm, mm, st, dual_mv=dl, known_no_dual=(not dual_w)
+                            )
+                    del cv, mv, pr, cm, mm, dl, st
+            if seq and (self._seq_planner_fn is not None or any(b._seq_compiled is not None for b in self.blocks)):
+                self.train()
+                for B_w, T_w, ncv_w, nmv_w, dual_w, gc_w in (
+                    (3, 128, 12, 5, False, "half"),
+                    (5, 128, 8, 4, False, "full"),
+                    (8, 256, 12, 5, False, "off"),
+                    (6, 256, 8, 4, False, "full"),
+                    (3, 128, 8, 4, True, "half"),
+                    (6, 256, 8, 4, True, "half"),
+                ):
+                    self.zero_grad(set_to_none=True)
+                    cv = torch.zeros(B_w, T_w, ncv_w, CF_M2, device=dev)
+                    mv = torch.zeros(B_w, T_w, nmv_w, MF_M2, device=dev)
+                    pr = torch.zeros(B_w, T_w, ncv_w, nmv_w, device=dev)
+                    cm = torch.ones(B_w, T_w, ncv_w, device=dev)
+                    mm = torch.ones(B_w, T_w, nmv_w, device=dev)
+                    dl = torch.ones(B_w, T_w, nmv_w, dtype=torch.bool, device=dev) if dual_w else None
+                    with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=use_amp):
+                        mu, ls, hcv, hmv, zp, mus = self.forward_seq(
+                            cv, mv, pr, cm, mm, t_offset=0, grad_ckpt=gc_w, dual_mv=dl, force_dual=dual_w
+                        )
+                        loss = (
+                            mu.float().sum()
+                            + ls.float().sum()
+                            + hcv.float().sum()
+                            + hmv.float().sum()
+                            + zp.float().sum()
+                            + sum(m.float().sum() for m in mus)
+                        ) * 0.0
+                    loss.backward()
+                    self.zero_grad(set_to_none=True)
+                    del cv, mv, pr, cm, mm, dl, mu, ls, hcv, hmv, zp, mus, loss
+            if dev.type == "cuda":
+                torch.cuda.synchronize(dev)
+                torch.cuda.empty_cache()
+        finally:
+            self.zero_grad(set_to_none=True)
+            self.train(was_training)
+            torch.set_rng_state(cpu_rng)
+            if cuda_rng is not None and dev.type == "cuda":
+                torch.cuda.set_rng_state(cuda_rng, dev)
+        return _time.perf_counter() - t0
 
     @staticmethod
     def _build_pair_sym(pairing: torch.Tensor) -> torch.Tensor:

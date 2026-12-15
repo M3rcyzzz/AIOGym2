@@ -1126,6 +1126,12 @@ class SpatioTemporalBlockV3(nn.Module):
                 _dynamo.config.cache_size_limit = max(int(_dynamo.config.cache_size_limit), 64)
             except Exception:
                 pass
+            try:
+                import torch.fx.experimental._config as _fx_cfg
+
+                _fx_cfg.use_duck_shape = False
+            except Exception:
+                pass
         if seq:
             self._seq_compiled = torch.compile(
                 self._forward_seq_core,
@@ -1192,10 +1198,7 @@ class SpatioTemporalBlockV3(nn.Module):
         b_mm = 4.0 * torch.tanh(0.125 * (b_mm_r + b_mm_r.transpose(-1, -2)))
         zcq = self.z_cv_q(z_bt).to(q.dtype) * pm_bt
         zck = self.z_cv_k(z_bt).to(q.dtype) * pm_bt
-        if on_weight is not None:
-            zcq_w = zcq * w_mv.reshape(bt, 1, nmv, 1).to(q.dtype)
-        else:
-            zcq_w = zcq
+        zcq_w = zcq * w_mv.reshape(bt, 1, nmv, 1).to(q.dtype)
         b_cc_r = torch.einsum("bikh,bjkh->bhij", zcq_w, zck) / n_mv_s
         b_cc = 4.0 * torch.tanh(0.125 * (b_cc_r + b_cc_r.transpose(-1, -2)))
         bias[:, :, :ncv, :ncv] = bias[:, :, :ncv, :ncv] + b_cc
@@ -1204,9 +1207,8 @@ class SpatioTemporalBlockV3(nn.Module):
             mm_p = (mm[..., :, None] * mm[..., None, :]).reshape(bt, 1, nmv, nmv).to(q.dtype)
             zg_b = self.z_gram_bias(z_gram.reshape(bt, nmv, nmv, self.d_gram)).to(q.dtype).permute(0, 3, 1, 2) * mm_p
             bias[:, :, ncv:, ncv:] = bias[:, :, ncv:, ncv:] + zg_b
-        if on_weight is not None:
-            log_on_k = torch.log(on_w.float().clamp_min(1e-6)).reshape(bt, 1, 1, N).to(bias.dtype)
-            bias = bias + log_on_k
+        log_on_k = torch.log(on_w.float().clamp_min(1e-6)).reshape(bt, 1, 1, N).to(bias.dtype)
+        bias = bias + log_on_k
         bias = bias.masked_fill(~on_k, -1e4).contiguous()
 
         y = F.scaled_dot_product_attention(q, k, v, attn_mask=bias)
@@ -1224,8 +1226,7 @@ class SpatioTemporalBlockV3(nn.Module):
         e_c2m = self.pv_att_c2m_e(z_pair) + self.pv_att_c2m_cv(xn_cv).unsqueeze(-2)
         w_c2m = torch.softmax(e_c2m.float().masked_fill(~(cm > 0.5)[..., :, None, None], -1e4), dim=-3).to(ew.dtype) * cm[..., :, None, None]
         e_m2c = (self.pv_att_m2c_e(z_pair) + self.pv_att_m2c_mv(xn_mv).unsqueeze(-3)).float()
-        if on_weight is not None:
-            e_m2c = e_m2c + torch.log(w_mv.float().clamp_min(1e-6))[..., None, :, None]
+        e_m2c = e_m2c + torch.log(w_mv.float().clamp_min(1e-6))[..., None, :, None]
         w_m2c = torch.softmax(e_m2c.masked_fill(~(mm > 0.5)[..., None, :, None], -1e4), dim=-2).to(ew.dtype) * mm[..., None, :, None]
         d_mv = self.pv_mv_out(torch.einsum("btijd,btid->btjd", (ew_h * w_c2m.unsqueeze(-1)).reshape_as(ew), cv_v)) * mm[..., None]
         d_cv = self.pv_cv_out(torch.einsum("btijd,btjd->btid", (ew_h * w_m2c.unsqueeze(-1)).reshape_as(ew), mv_v)) * cm[..., None]
@@ -1297,10 +1298,9 @@ class SpatioTemporalBlockV3(nn.Module):
         abias_5d[:, :, :ncv, :, ncv:] = abias_5d[:, :, :ncv, :, ncv:] + zlb
         abias_5d[:, :, ncv:, :, :ncv] = abias_5d[:, :, ncv:, :, :ncv] + zlb.permute(0, 1, 4, 3, 2)
         abias = abias_5d.reshape(B * T, h, N, L * N)
-        if on_weight is not None:
-            on_w_pad = F.pad(on_weight, (0, 0, max_lag, 0))
-            log_w_g = torch.log(on_w_pad[:, t_idx].float().clamp_min(1e-6)).reshape(B * T, 1, 1, L * N).to(dt_q)
-            abias = abias + log_w_g
+        on_w_pad = F.pad(on_w, (0, 0, max_lag, 0))
+        log_w_g = torch.log(on_w_pad[:, t_idx].float().clamp_min(1e-6)).reshape(B * T, 1, 1, L * N).to(dt_q)
+        abias = abias + log_w_g
         has_any = on_g.any(dim=-1, keepdim=True)
         safe_mask = on_g | (~has_any)
         abias = abias.masked_fill(~safe_mask, -1e4).contiguous()
@@ -1309,7 +1309,7 @@ class SpatioTemporalBlockV3(nn.Module):
         yl = yl * has_any.reshape(B, T, 1, 1).to(yl.dtype)
         x = x + self.out_l(yl) * on[..., None]
 
-        return self._spatial_and_ffn(x, on, pair_sym, z_pair, ncv, z_gram=z_gram, on_weight=on_weight)
+        return self._spatial_and_ffn(x, on, pair_sym, z_pair, ncv, z_gram=z_gram, on_weight=on_w)
 
     def forward_seq(
         self,
@@ -1326,8 +1326,9 @@ class SpatioTemporalBlockV3(nn.Module):
         T = x.shape[1]
         cos_base = self._rope_cos[t_offset : t_offset + T]
         sin_base = self._rope_sin[t_offset : t_offset + T]
+        on_w = on.clone() if on_weight is None else on_weight
         fn = self._seq_compiled if self._seq_compiled is not None else self._forward_seq_core
-        return fn(x, on, pair_sym, z_pair, cos_base, sin_base, z_gram, on_weight)
+        return fn(x, on, pair_sym, z_pair, cos_base, sin_base, z_gram, on_w)
 
     def _forward_step_static(
         self,
@@ -1415,7 +1416,7 @@ class SpatioTemporalBlockV3(nn.Module):
         if w_lag_ring is not None:
             w_lag_ring.index_copy_(1, lptr_t, on_w[:, 0:1].float())
 
-        return self._spatial_and_ffn(x, on, pair_sym, z_pair, ncv, z_gram=z_gram, on_weight=on_weight)
+        return self._spatial_and_ffn(x, on, pair_sym, z_pair, ncv, z_gram=z_gram, on_weight=on_w)
 
     def forward_step(
         self,
@@ -1433,7 +1434,7 @@ class SpatioTemporalBlockV3(nn.Module):
         B, _, N, d = x.shape
         h, dh, W = self.h, self.dh, self.window
         W_lag = self.lags[-1] + 1
-        on_w = on if on_weight is None else on_weight
+        on_w = on.clone() if (on_weight is None and (self._step_compiled is not None or step_meta is not None)) else (on if on_weight is None else on_weight)
 
         if self._step_compiled is not None or step_meta is not None:
             ring_dtype = (
@@ -1450,14 +1451,10 @@ class SpatioTemporalBlockV3(nn.Module):
                     ptr=0,
                     filled=0,
                     lag_ptr=0,
-                    w_lag_ring=(
-                        torch.zeros(B, W_lag, N, device=x.device, dtype=torch.float32)
-                        if on_weight is not None
-                        else None
-                    ),
+                    w_lag_ring=torch.zeros(B, W_lag, N, device=x.device, dtype=torch.float32),
                 )
-            elif on_weight is not None and cache.w_lag_ring is None:
-                cache.w_lag_ring = torch.ones(B, W_lag, N, device=x.device, dtype=torch.float32)
+            elif cache.w_lag_ring is None:
+                cache.w_lag_ring = on[:, 0:1].float().expand(B, W_lag, N).contiguous()
             s_clamped = step if step < MAX_ROPE_POS else (step % MAX_ROPE_POS)
             ptr = cache.ptr
             lptr = cache.lag_ptr
@@ -1482,7 +1479,7 @@ class SpatioTemporalBlockV3(nn.Module):
                 lptr_t,
                 filled_t,
                 z_gram,
-                on_weight,
+                on_w,
                 cache.w_lag_ring,
             )
             cache.ptr = (ptr + 1) % W
