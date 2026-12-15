@@ -596,6 +596,283 @@ def check_velocity_pi_clipped_multistep_envelope(
     }
 
 
+@dataclass(frozen=True)
+class TimedDeliveryOrder:
+    """Explicit task & timed-delivery contract separating write cadence from sampling window (#392).
+
+    Default `delivery_mode="continuous"` (with `sample_window_start_s=None`) preserves standard
+    continuous regulation. Any timed-delivery clause MUST be carried explicitly rather than
+    faking `dt` from the write period to the sampling time (which would fabricate extra write authority).
+    """
+
+    obs_period_s: float
+    next_write_time_s: float
+    sample_window_start_s: Optional[float] = None
+    sample_window_end_s: Optional[float] = None
+    delivery_mode: Literal["continuous", "point_sample", "window_sustained"] = "continuous"
+    remaining_writes: Optional[int] = None
+    total_travel_budget: Optional[float] = None
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(float(self.obs_period_s)) or float(self.obs_period_s) <= 0.0:
+            raise ValueError(f"obs_period_s must be finite and > 0, got {self.obs_period_s!r}")
+        if not math.isfinite(float(self.next_write_time_s)) or float(self.next_write_time_s) < 0.0:
+            raise ValueError(f"next_write_time_s must be finite and >= 0, got {self.next_write_time_s!r}")
+        if self.delivery_mode not in ("continuous", "point_sample", "window_sustained"):
+            raise ValueError(
+                f"delivery_mode must be 'continuous', 'point_sample', or 'window_sustained', got {self.delivery_mode!r}"
+            )
+        if self.remaining_writes is not None and int(self.remaining_writes) < 0:
+            raise ValueError(f"remaining_writes must be >= 0, got {self.remaining_writes!r}")
+        if self.total_travel_budget is not None and (
+            not math.isfinite(float(self.total_travel_budget)) or float(self.total_travel_budget) < 0.0
+        ):
+            raise ValueError(f"total_travel_budget must be finite and >= 0, got {self.total_travel_budget!r}")
+        if self.sample_window_start_s is not None:
+            s0 = float(self.sample_window_start_s)
+            if not math.isfinite(s0) or s0 < 0.0:
+                raise ValueError(f"sample_window_start_s must be finite and >= 0, got {self.sample_window_start_s!r}")
+            s1 = s0 if self.sample_window_end_s is None else float(self.sample_window_end_s)
+            if not math.isfinite(s1) or s1 < s0:
+                raise ValueError(
+                    f"sample_window_end_s ({self.sample_window_end_s!r}) must be finite and >= sample_window_start_s ({s0!r})"
+                )
+        elif self.sample_window_end_s is not None:
+            raise ValueError("sample_window_end_s requires sample_window_start_s")
+        elif self.delivery_mode != "continuous":
+            raise ValueError(f"delivery_mode={self.delivery_mode!r} requires sample_window_start_s")
+
+    def is_timed_delivery(self) -> bool:
+        return self.delivery_mode != "continuous" or self.sample_window_start_s is not None
+
+
+def validate_timed_delivery_contract(
+    order: TimedDeliveryOrder,
+    *,
+    policy_supports_delivery_clause: bool = False,
+    encoded_dt_s: Optional[float] = None,
+) -> dict[str, Any]:
+    """Gate whether a controller's public observation contract can accept a `TimedDeliveryOrder` (#392).
+
+    - Without a timed-delivery clause (`continuous`), standard regulation proceeds normally.
+    - With a timed-delivery clause (`point_sample` or `window_sustained`), a policy lacking a
+      dedicated sampling-window input MUST NOT pass off its continuous-regulation output as a
+      verified timed-delivery proposal (`accepted=False`), and callers MUST NOT substitute
+      `sample_window_start_s` into `dt` (`dt_write_period_mismatch=True`).
+    """
+    warns: list[str] = []
+    dt_mismatch = False
+    if encoded_dt_s is not None:
+        edt = float(encoded_dt_s)
+        if not math.isfinite(edt) or edt <= 0.0:
+            raise ValueError(f"encoded_dt_s must be finite and > 0, got {encoded_dt_s!r}")
+        if float(order.next_write_time_s) > 0.0 and abs(edt - float(order.next_write_time_s)) > 1e-9:
+            dt_mismatch = True
+            warns.append(
+                f"encoded_dt_s={edt:g}s != next_write_time_s={float(order.next_write_time_s):g}s: "
+                "do NOT substitute the sampling time into `dt`, as that fabricates nonexistent write authority."
+            )
+
+    if not order.is_timed_delivery():
+        return {
+            "accepted": not dt_mismatch,
+            "mode": "continuous_regulation",
+            "reason": ("dt_write_period_mismatch" if dt_mismatch else "ok"),
+            "can_certify_timed_delivery": False,
+            "dt_write_period_mismatch": dt_mismatch,
+            "is_sufficient_pass_certificate": False,
+            "warnings": tuple(warns),
+        }
+
+    if not bool(policy_supports_delivery_clause):
+        warns.append(
+            "Current public observation schema has no dedicated sampling-window input; refusing to treat "
+            "a continuous-regulation output as a verified timed-delivery recommendation (#392)."
+        )
+        return {
+            "accepted": False,
+            "mode": str(order.delivery_mode),
+            "reason": (
+                "dt_write_period_mismatch_and_unsupported_delivery_clause"
+                if dt_mismatch
+                else "timed_delivery_clause_unsupported_by_public_obs"
+            ),
+            "can_certify_timed_delivery": False,
+            "dt_write_period_mismatch": dt_mismatch,
+            "sample_window_s": (
+                float(order.sample_window_start_s),
+                float(order.sample_window_start_s if order.sample_window_end_s is None else order.sample_window_end_s),
+            ),
+            "remaining_writes": order.remaining_writes,
+            "total_travel_budget": order.total_travel_budget,
+            "is_sufficient_pass_certificate": False,
+            "warnings": tuple(warns),
+        }
+
+    if dt_mismatch:
+        return {
+            "accepted": False,
+            "mode": str(order.delivery_mode),
+            "reason": "dt_write_period_mismatch",
+            "can_certify_timed_delivery": False,
+            "dt_write_period_mismatch": True,
+            "sample_window_s": (
+                float(order.sample_window_start_s),
+                float(order.sample_window_start_s if order.sample_window_end_s is None else order.sample_window_end_s),
+            ),
+            "remaining_writes": order.remaining_writes,
+            "total_travel_budget": order.total_travel_budget,
+            "is_sufficient_pass_certificate": False,
+            "warnings": tuple(warns),
+        }
+
+    return {
+        "accepted": True,
+        "mode": str(order.delivery_mode),
+        "reason": "ok",
+        "can_certify_timed_delivery": False,
+        "dt_write_period_mismatch": False,
+        "sample_window_s": (
+            float(order.sample_window_start_s),
+            float(order.sample_window_start_s if order.sample_window_end_s is None else order.sample_window_end_s),
+        ),
+        "remaining_writes": order.remaining_writes,
+        "total_travel_budget": order.total_travel_budget,
+        "is_sufficient_pass_certificate": False,
+        "warnings": tuple(warns),
+    }
+
+
+def check_timed_delivery_opposite_side_conflict(
+    *,
+    logged_u_window: Sequence[float] | np.ndarray,
+    logged_y_early_window: Sequence[float] | np.ndarray,
+    logged_y_late_window: Sequence[float] | np.ndarray,
+    goal: float,
+    tol: float,
+    t_early_s: float,
+    t_late_s: float,
+    delta_u: float = 0.0,
+    delta_y: float = 1.0,
+    direct_acting: bool = True,
+    proposed_u_early: Optional[float] = None,
+    proposed_u_late: Optional[float] = None,
+) -> dict[str, Any]:
+    """Model-free monotone opposite-side conflict audit for two sampling horizons sharing one write (#392).
+
+    Given one logged constant-hold step (`logged_u_window`) and measured response neighborhoods around
+    an early (`t_early_s`) and late (`t_late_s`) sampling time for the same target band `goal ± tol`:
+      - Checks whether exact monotonicity forces `u_early` and `u_late` onto strictly opposite sides
+        of the logged reference command (so NO single fixed output can satisfy both orders).
+      - Separately tracks `strict_opposite_side_conflict` (exact actuation `delta_u = 0`) vs
+        `tolerance_separated_conflict` (when actuation error `delta_u > 0` leaves a `[u_ref - delta_u, u_ref + delta_u]`
+        indeterminate band), while still evaluating `check_monotone_counterfactual_exclusion` on both
+        optional proposals (`proposed_u_early`, `proposed_u_late`).
+    Individual order feasibility is NOT proven by monotonicity alone (`proves_individual_feasibility=False`).
+    """
+    u_arr = np.asarray(logged_u_window, dtype=np.float64).reshape(-1)
+    ye_arr = np.asarray(logged_y_early_window, dtype=np.float64).reshape(-1)
+    yl_arr = np.asarray(logged_y_late_window, dtype=np.float64).reshape(-1)
+    if u_arr.size == 0 or ye_arr.size == 0 or yl_arr.size == 0:
+        raise ValueError("logged_u_window, logged_y_early_window, and logged_y_late_window must be non-empty")
+    u_min, u_max = float(np.min(u_arr)), float(np.max(u_arr))
+    ye_min, ye_max = float(np.min(ye_arr)), float(np.max(ye_arr))
+    yl_min, yl_max = float(np.min(yl_arr)), float(np.max(yl_arr))
+    du = max(0.0, float(delta_u))
+    dy = max(0.0, float(delta_y))
+    g = float(goal)
+    t = max(0.0, float(tol))
+
+    def _req_side(y_lo: float, y_hi: float) -> tuple[str, Optional[float]]:
+        # Under direct-acting monotone constant hold:
+        #   if y_hi + dy < g - t, any u <= u_min - du is excluded -> must lie strictly above u_min - du.
+        #   if y_lo - dy > g + t, any u >= u_max + du is excluded -> must lie strictly below u_max + du.
+        too_cool = (y_hi + dy) < (g - t - 1e-9)
+        too_warm = (y_lo - dy) > (g + t + 1e-9)
+        if direct_acting:
+            if too_cool:
+                return "above_ref", float(y_hi + dy)
+            if too_warm:
+                return "below_ref", float(y_lo - dy)
+        else:
+            if too_cool:
+                return "below_ref", float(y_hi + dy)
+            if too_warm:
+                return "above_ref", float(y_lo - dy)
+        return "unconstrained", None
+
+    side_early, bound_early = _req_side(ye_min, ye_max)
+    side_late, bound_late = _req_side(yl_min, yl_max)
+    opposite_sides = (
+        (side_early == "above_ref" and side_late == "below_ref")
+        or (side_early == "below_ref" and side_late == "above_ref")
+    )
+    # Exact conflict (delta_u == 0) requires u_min == u_max (or overlapping exclusion rays: u_min >= u_max -> impossible unless equal)
+    # Specifically, u > u_min AND u < u_max has NO solution iff u_min >= u_max (constant hold u_min == u_max).
+    strict_conflict = bool(opposite_sides and (u_min >= u_max - 1e-12))
+    # With relative execution uncertainty +/- du, allowed intervals are (u_min - du, +inf) and (-inf, u_max + du),
+    # which overlap on (u_min - du, u_max + du) whenever du > 0!
+    robust_conflict = bool(opposite_sides and (u_min - du >= u_max + du - 1e-12))
+
+    early_excl = (
+        check_monotone_counterfactual_exclusion(
+            logged_u_window=u_arr,
+            logged_y_end_window=ye_arr,
+            proposed_u=float(proposed_u_early),
+            goal=g,
+            tol=t,
+            delta_u=du,
+            delta_y=dy,
+            delivery_horizon_s=float(t_early_s),
+            max_commands_allowed=1,
+            direct_acting=direct_acting,
+        )
+        if proposed_u_early is not None
+        else None
+    )
+    late_excl = (
+        check_monotone_counterfactual_exclusion(
+            logged_u_window=u_arr,
+            logged_y_end_window=yl_arr,
+            proposed_u=float(proposed_u_late),
+            goal=g,
+            tol=t,
+            delta_u=du,
+            delta_y=dy,
+            delivery_horizon_s=float(t_late_s),
+            max_commands_allowed=1,
+            direct_acting=direct_acting,
+        )
+        if proposed_u_late is not None
+        else None
+    )
+    same_proposal = (
+        bool(abs(float(proposed_u_early) - float(proposed_u_late)) <= 1e-6)
+        if (proposed_u_early is not None and proposed_u_late is not None)
+        else None
+    )
+    return {
+        "t_early_s": float(t_early_s),
+        "t_late_s": float(t_late_s),
+        "logged_u_envelope": (u_min, u_max),
+        "early_required_side": side_early,
+        "late_required_side": side_late,
+        "early_monotone_bound": bound_early,
+        "late_monotone_bound": bound_late,
+        "opposite_required_sides": bool(opposite_sides),
+        "strict_opposite_side_conflict": strict_conflict,
+        "robust_opposite_side_conflict": robust_conflict,
+        "indeterminate_u_band_with_delta_u": (
+            (float(u_min - du), float(u_max + du)) if (opposite_sides and not robust_conflict) else None
+        ),
+        "controller_blind_to_sample_time": same_proposal,
+        "early_proposal_check": early_excl,
+        "late_proposal_check": late_excl,
+        "proves_individual_feasibility": False,
+        "is_sufficient_pass_certificate": False,
+    }
+
+
 def check_monotone_counterfactual_exclusion(
     *,
     logged_u_window: Sequence[float] | np.ndarray,
@@ -1177,11 +1454,14 @@ def compare_flow_loop_three_way(
 __all__ = [
     "HandbackContract",
     "SupervisoryTickContext",
+    "TimedDeliveryOrder",
     "audit_shadow_handoff_windows",
     "check_monotone_counterfactual_exclusion",
     "check_pi_handback_necessary_envelope",
+    "check_timed_delivery_opposite_side_conflict",
     "check_velocity_pi_clipped_multistep_envelope",
     "compare_flow_loop_three_way",
     "preview_missing_target_history_sensitivity",
     "preview_scale_and_unit_sensitivity",
+    "validate_timed_delivery_contract",
 ]
