@@ -12,6 +12,7 @@ Provides:
 """
 from __future__ import annotations
 
+from dataclasses import fields
 import hashlib
 import json
 import math
@@ -109,13 +110,20 @@ def _calm_input_sequences(
         -sl_eff[:, None, :] * j1[None, :, None],
         sl_eff[:, None, :] * j1[None, :, None],
     )
-    if not bool((du_need.abs() > 1e-7).any()):
+    du_need_row = (du_need.abs() > 1e-7).any(dim=-1)
+    if not bool(du_need_row.any()):
         ua_seq = u_tgt[:, None, :] + (st.ua - u_tgt)[:, None, :] * aa[:, None, :].pow(j1[None, :, None])
-    else:
+    elif bool(du_need_row.all()):
         ua_seq = _rfft_1pole(u_seq.transpose(1, 2), aa, st.ua).transpose(1, 2).to(dt)
+    else:
+        # Per-row dispatch (#346): zero-du_need rows stay on exact closed-form decay independent of peers
+        ua_seq = u_tgt[:, None, :] + (st.ua - u_tgt)[:, None, :] * aa[:, None, :].pow(j1[None, :, None])
+        idx_du = du_need_row.nonzero(as_tuple=False).reshape(-1)
+        ua_du = _rfft_1pole(u_seq[idx_du].transpose(1, 2), aa[idx_du], st.ua[idx_du]).transpose(1, 2).to(dt)
+        ua_seq[idx_du] = ua_du
 
-    has_moving_stiction = bool(((fs_base > 0.0) & (((st.ua - u_tgt).abs() > 1e-6) | (du_need.abs() > 1e-6))).any())
-    if not has_moving_stiction:
+    row_moving_stiction = ((fs_base > 0.0) & (((st.ua - u_tgt).abs() > 1e-6) | (du_need.abs() > 1e-6))).any(dim=-1)
+    if not bool(row_moving_stiction.any()):
         dl = ua_seq - st.xv[:, None, :]
         fs_eff = (
             fs_base[:, None, :] * (1.0 + c["c_seat"][:, None, :] * torch.exp(-st.xv.clamp_min(0.0)[:, None, :] / 0.12))
@@ -125,25 +133,50 @@ def _calm_input_sequences(
         xv_raw = torch.where(dl.abs() > fs_eff, ua_seq - torch.sign(dl) * fd[:, None, :], st.xv[:, None, :]).clamp(0.0, 1.0)
         xv_seq = torch.where(stick_mv[:, None, :], st.xv[:, None, :], xv_raw)
     else:
-        xv_cur = st.xv
-        xv_list: list[torch.Tensor] = []
-        early_tail: Optional[torch.Tensor] = None
-        c_seat = c["c_seat"] if has_cseat else None
-        for j in range(P):
-            ua_j = ua_seq[:, j]
-            dl_j = ua_j - xv_cur
-            fs_j = fs_base * (1.0 + c_seat * torch.exp(-xv_cur.clamp_min(0.0) / 0.12)) if c_seat is not None else fs_base
-            xv_n = torch.where(dl_j.abs() > fs_j, ua_j - torch.sign(dl_j) * fd, xv_cur).clamp(0.0, 1.0)
-            xv_cur = torch.where(stick_mv, xv_cur, xv_n)
-            xv_list.append(xv_cur)
-            if j >= 8 and j < P - 1 and (j % 8 == 7):
-                if not bool(((ua_seq[:, j + 1 :] - ua_j[:, None, :]).abs() > 1e-7).any()):
-                    early_tail = xv_cur[:, None, :].expand(B, P - 1 - j, nmv)
-                    break
-        if early_tail is None:
-            xv_seq = torch.stack(xv_list, dim=1)
+        # Per-row moving-stiction dispatch (#346): run sequential stiction recurrence ONLY on rows with
+        # active moving stiction without peer-coupled early-exit tolerances, and scatter back by row identity.
+        def _stiction_loop_subset(
+            ua_sub: torch.Tensor,
+            xv0_sub: torch.Tensor,
+            fs_sub: torch.Tensor,
+            fd_sub: torch.Tensor,
+            stick_sub: torch.Tensor,
+            cseat_sub: Optional[torch.Tensor],
+        ) -> torch.Tensor:
+            xv_cur = xv0_sub
+            xv_list: list[torch.Tensor] = []
+            for j in range(P):
+                ua_j = ua_sub[:, j]
+                dl_j = ua_j - xv_cur
+                fs_j = fs_sub * (1.0 + cseat_sub * torch.exp(-xv_cur.clamp_min(0.0) / 0.12)) if cseat_sub is not None else fs_sub
+                xv_n = torch.where(dl_j.abs() > fs_j, ua_j - torch.sign(dl_j) * fd_sub, xv_cur).clamp(0.0, 1.0)
+                xv_cur = torch.where(stick_sub, xv_cur, xv_n)
+                xv_list.append(xv_cur)
+            return torch.stack(xv_list, dim=1)
+
+        if bool(row_moving_stiction.all()):
+            xv_seq = _stiction_loop_subset(
+                ua_seq, st.xv, fs_base, fd, stick_mv, (c["c_seat"] if has_cseat else None)
+            )
         else:
-            xv_seq = torch.cat((torch.stack(xv_list, dim=1), early_tail), dim=1)
+            dl = ua_seq - st.xv[:, None, :]
+            fs_eff = (
+                fs_base[:, None, :] * (1.0 + c["c_seat"][:, None, :] * torch.exp(-st.xv.clamp_min(0.0)[:, None, :] / 0.12))
+                if has_cseat
+                else fs_base[:, None, :]
+            )
+            xv_raw = torch.where(dl.abs() > fs_eff, ua_seq - torch.sign(dl) * fd[:, None, :], st.xv[:, None, :]).clamp(0.0, 1.0)
+            xv_seq = torch.where(stick_mv[:, None, :], st.xv[:, None, :], xv_raw)
+            idx_ms = row_moving_stiction.nonzero(as_tuple=False).reshape(-1)
+            xv_ms = _stiction_loop_subset(
+                ua_seq[idx_ms],
+                st.xv[idx_ms],
+                fs_base[idx_ms],
+                fd[idx_ms],
+                stick_mv[idx_ms],
+                (c["c_seat"][idx_ms] if has_cseat else None),
+            )
+            xv_seq[idx_ms] = xv_ms
 
     q_raw = valve_flow(xv_seq, P0["gam"][:, None, :], mvf[:, None, :])
     ue_seq = (
@@ -178,34 +211,52 @@ def _calm_input_sequences(
 
 
 @torch.no_grad()
-def calm_free_response_linear(fz: ProcessBatch, st: SimState, k: int, P: int) -> Optional[torch.Tensor]:
-    """Zero-loop vectorized cuFFT/rfft calm free response for frozen linear `ProcessBatch`.
+def _slice_sim_state(st: SimState, idx: torch.Tensor) -> SimState:
+    """Slice every batch tensor in `SimState` along dim 0 without mutating the original."""
+    idx_d = idx.to(device=st.u.device, dtype=torch.long)
+    kw: dict[str, Any] = {}
+    for f in fields(SimState):
+        v = getattr(st, f.name)
+        kw[f.name] = v[idx_d].clone() if isinstance(v, torch.Tensor) else v
+    return SimState(**kw)
 
-    Returns `None` if fallback to exact step-by-step rollout is required (mechanistic groups,
-    tiny horizon, time-varying `warp`, or unstable poles).
-    """
-    if len(fz.mech_groups) > 0 or P < 4:
-        return None
-    B, ncv, _ = fz.n, fz.ncv, fz.nmv
+
+@torch.no_grad()
+def _calm_free_response_exact_steps(fz: ProcessBatch, state: SimState, k: int, horizon: int) -> torch.Tensor:
+    """Exact step-by-step zero-move calm rollout (never re-enters batched FFT fast-path checks, #346)."""
+    st = state.clone()
+    zero_a = torch.zeros(fz.n, fz.nmv, dtype=fz.dtype, device=fz.device)
+    ys: list[torch.Tensor] = []
+    gm: Literal["adaptive", "adaptive_fast", "static_guarded", "fixed"] = (
+        "adaptive_fast" if len(fz.mech_groups) > 0 else "fixed"
+    )
+    for j in range(horizon):
+        st, _ = step_pure(fz, st, zero_a, k + j, guard_mode=gm, calm=True, unpermute=False)
+        ys.append(st.yt)
+    return torch.stack(ys, dim=1)  # (B, H, ncv)
+
+
+@torch.no_grad()
+def _calm_free_response_linear_fast_subset(
+    fz: ProcessBatch,
+    st: SimState,
+    P: int,
+    d_seq: torch.Tensor,
+    w_seq: torch.Tensor,
+    P0: dict[str, torch.Tensor],
+    phi_eff: torch.Tensor,
+    m0: torch.Tensor,
+    m1: torch.Tensor,
+    r_lam: torch.Tensor,
+) -> torch.Tensor:
+    """Vectorized rfft linear calm free response for a fast-eligible batch (strictly per-row independent, #346)."""
+    B, ncv = fz.n, fz.ncv
     nd, nu = fz.nd, fz.nu
     c, dmax = fz.c, fz.dmax
     dt = st.u.dtype
     dev_b = fz.device
 
-    xv_seq, d_seq, w_seq, P0 = _calm_input_sequences(fz, st, k, P)
-    phi0 = compute_phi(xv_seq[:, 0], d_seq[:, 0], c, nd=nd)
-    if bool((c["warp"] > 0).any()):
-        phi_end = compute_phi(xv_seq[:, -1], d_seq[:, -1], c, nd=nd)
-        if bool((((phi_end - phi0).abs() / phi0.clamp_min(1e-3)) > 0.25).any()):
-            return None
-        phi0 = 0.5 * (phi0 + phi_end)
-
-    e = phi0[:, None, None]
-    m0, m1 = torch.exp(P0["p1r"] * e), torch.exp(P0["p2r"] * e)
-    r_lam = torch.stack((m0, m1), dim=-1)
-    if bool((r_lam > 1.0001).any()):
-        return None
-
+    e = phi_eff[:, None, None]
     W_hist = torch.cat((st.buf.flip(1), w_seq), dim=1)  # (B, dmax + 1 + P, nu)
     df = (P0["dead"] / e).clamp(0.0, float(dmax))
     d0 = df.floor().long()
@@ -248,7 +299,7 @@ def calm_free_response_linear(fz: ProcessBatch, st: SimState, k: int, P: int) ->
 
     nlag = c["nlag"]
     if bool((nlag > 0).any()):
-        al = torch.exp(-phi0[:, None] / P0["tlag"].clamp_min(1e-12))
+        al = torch.exp(-phi_eff[:, None] / P0["tlag"].clamp_min(1e-12))
         l1_seq = _rfft_1pole(fast_seq, al, st.l1)
         if bool((nlag > 1).any()):
             l2_seq = _rfft_1pole(l1_seq, al, st.l2)
@@ -264,29 +315,44 @@ def calm_free_response_linear(fz: ProcessBatch, st: SimState, k: int, P: int) ->
         tint = c["tint"].clamp_min(1e-12)
         vc = c["vc"]
         a_v = 1.0 + lam_ig / tint
-        use_loop_ig = bool((a_v[ig] > 1.0001).any())
-        if not use_loop_ig:
-            if not bool((lam_ig[ig].abs() > 1e-12).any()):
-                v_un = st.v.unsqueeze(-1) + fl_seq.cumsum(dim=-1) / tint.unsqueeze(-1)
-            else:
-                inp_v = (fl_seq - (lam_ig * vc).unsqueeze(-1)) / tint.unsqueeze(-1)
-                a_v_pow = a_v.unsqueeze(-1).pow(m_grid)
-                v_un = st.v.unsqueeze(-1) * (a_v_pow * a_v.unsqueeze(-1)) + torch.fft.irfft(
-                    torch.fft.rfft(inp_v, n=nfft, dim=-1) * torch.fft.rfft(a_v_pow, n=nfft, dim=-1),
-                    n=nfft,
-                    dim=-1,
-                )[..., :P]
-            # If any integrating row hits LEV_STOP clamp mid-horizon, fall back to exact recurrence
-            hit_stop = ((v_un < LEV_STOP[0]) | (v_un > LEV_STOP[1])) & ig.unsqueeze(-1)
-            if bool(hit_stop.any()):
-                use_loop_ig = True
-        if use_loop_ig:
-            v_cur = st.v
-            vh = []
+        # Strictly per-channel integrating dispatch (#346): no peer's lam_ig, unstable a_v, or LEV_STOP clamp
+        # can ever change another channel's or another unit's integration path!
+        pure_ig = ig & (lam_ig.abs() <= 1e-12)
+        damp_ig = ig & (lam_ig.abs() > 1e-12) & (a_v <= 1.0001)
+        unstab_ig = ig & (a_v > 1.0001)
+
+        v_un = torch.zeros_like(fl_seq)
+        if bool(pure_ig.any()):
+            v_pure = st.v.unsqueeze(-1) + fl_seq.cumsum(dim=-1) / tint.unsqueeze(-1)
+            v_un = torch.where(pure_ig.unsqueeze(-1), v_pure, v_un)
+        if bool(damp_ig.any()):
+            a_v_safe = torch.where(damp_ig, a_v, torch.zeros_like(a_v))
+            inp_v = (fl_seq - (lam_ig * vc).unsqueeze(-1)) / tint.unsqueeze(-1)
+            a_v_pow = a_v_safe.unsqueeze(-1).pow(m_grid)
+            v_damp = st.v.unsqueeze(-1) * (a_v_pow * a_v_safe.unsqueeze(-1)) + torch.fft.irfft(
+                torch.fft.rfft(inp_v, n=nfft, dim=-1) * torch.fft.rfft(a_v_pow, n=nfft, dim=-1),
+                n=nfft,
+                dim=-1,
+            )[..., :P]
+            v_un = torch.where(damp_ig.unsqueeze(-1), v_damp, v_un)
+
+        hit_stop_ch = ((v_un < LEV_STOP[0]) | (v_un > LEV_STOP[1])).any(dim=-1) & (pure_ig | damp_ig)
+        need_loop_ch = unstab_ig | hit_stop_ch
+        need_loop_row = need_loop_ch.any(dim=-1)
+        if bool(need_loop_row.any()):
+            idx_ig = need_loop_row.nonzero(as_tuple=False).reshape(-1)
+            v_cur = st.v[idx_ig]
+            fl_sub = fl_seq[idx_ig]
+            lam_sub = lam_ig[idx_ig]
+            vc_sub = vc[idx_ig]
+            tint_sub = tint[idx_ig]
+            vh: list[torch.Tensor] = []
             for j in range(P):
-                v_cur = (v_cur + (fl_seq[:, :, j] + lam_ig * (v_cur - vc)) / tint).clamp(*LEV_STOP)
+                v_cur = (v_cur + (fl_sub[:, :, j] + lam_sub * (v_cur - vc_sub)) / tint_sub).clamp(*LEV_STOP)
                 vh.append(v_cur)
-            v_un = torch.stack(vh, dim=-1)
+            v_loop = torch.stack(vh, dim=-1)
+            ch_sub = need_loop_ch[idx_ig].unsqueeze(-1)
+            v_un[idx_ig] = torch.where(ch_sub, v_loop, v_un[idx_ig])
         v_seq = torch.where(ig.unsqueeze(-1), v_un.clamp(*LEV_STOP), fl_seq)
     else:
         v_seq = fl_seq
@@ -306,6 +372,73 @@ def calm_free_response_linear(fz: ProcessBatch, st: SimState, k: int, P: int) ->
         dv_vals = torch.gather(d_seq[:, :, :nd], 2, c["dvsel"][:, None, :].expand(B, P, ncv))
         y_bp = torch.where(c["dvr"][:, None, :] > 0, dv_vals, y_bp)
     return y_bp * c["rowm"][:, None, :]
+
+
+@torch.no_grad()
+def calm_free_response_linear(fz: ProcessBatch, st: SimState, k: int, P: int) -> Optional[torch.Tensor]:
+    """Per-row independent vectorized cuFFT/rfft calm free response for frozen linear `ProcessBatch` (#346).
+
+    Evaluates time-varying `warp` (`|phi_end - phi0| / phi0 > 0.25`) and unstable-pole (`r_lam > 1.0001`)
+    fallback predicates strictly per unit:
+      - If all units are fast-eligible, runs the single vectorized FFT kernel with zero extra copies.
+      - If all units require exact step-by-step rollout (or `mech_groups` / `P < 4`), returns `None`.
+      - If mixed, runs vectorized FFT on the fast subset and exact `step_pure` rollout on the slow subset,
+        scattering both back by original unit identity so no peer's trajectory can ever alter another unit.
+    """
+    if len(fz.mech_groups) > 0 or P < 4:
+        return None
+    B, ncv = fz.n, fz.ncv
+    nd = fz.nd
+    c = fz.c
+    dev_b = fz.device
+
+    xv_seq, d_seq, w_seq, P0 = _calm_input_sequences(fz, st, k, P)
+    phi0 = compute_phi(xv_seq[:, 0], d_seq[:, 0], c, nd=nd)
+    has_warp = c["warp"] > 0
+    if bool(has_warp.any()):
+        phi_end = compute_phi(xv_seq[:, -1], d_seq[:, -1], c, nd=nd)
+        warp_fallback = has_warp & (((phi_end - phi0).abs() / phi0.clamp_min(1e-3)) > 0.25)
+        phi_eff = torch.where(has_warp, 0.5 * (phi0 + phi_end), phi0)
+    else:
+        warp_fallback = torch.zeros(B, dtype=torch.bool, device=dev_b)
+        phi_eff = phi0
+
+    e = phi_eff[:, None, None]
+    m0, m1 = torch.exp(P0["p1r"] * e), torch.exp(P0["p2r"] * e)
+    r_lam = torch.stack((m0, m1), dim=-1)
+    pole_fallback = (r_lam > 1.0001).flatten(1).any(dim=-1)
+    row_fallback = warp_fallback | pole_fallback
+
+    if not bool(row_fallback.any()):
+        return _calm_free_response_linear_fast_subset(fz, st, P, d_seq, w_seq, P0, phi_eff, m0, m1, r_lam)
+    if bool(row_fallback.all()):
+        return None
+
+    idx_fast = (~row_fallback).nonzero(as_tuple=False).reshape(-1)
+    idx_slow = row_fallback.nonzero(as_tuple=False).reshape(-1)
+    P0_fast = {pk: pv[idx_fast] for pk, pv in P0.items()}
+    y_fast = _calm_free_response_linear_fast_subset(
+        fz.select_units(idx_fast),
+        _slice_sim_state(st, idx_fast),
+        P,
+        d_seq[idx_fast],
+        w_seq[idx_fast],
+        P0_fast,
+        phi_eff[idx_fast],
+        m0[idx_fast],
+        m1[idx_fast],
+        r_lam[idx_fast],
+    )
+    y_slow = _calm_free_response_exact_steps(
+        fz.select_units(idx_slow),
+        _slice_sim_state(st, idx_slow),
+        k,
+        P,
+    )
+    out = torch.empty((B, P, ncv), dtype=y_fast.dtype, device=dev_b)
+    out[idx_fast] = y_fast
+    out[idx_slow] = y_slow.to(dtype=out.dtype)
+    return out
 
 
 def _repeat_sim_state(st: SimState, reps: int) -> SimState:
@@ -610,14 +743,7 @@ class ExactLinearNow:
         fast_y = calm_free_response_linear(fz, state, k, horizon)
         if fast_y is not None:
             return fast_y
-        st = state.clone()
-        zero_a = torch.zeros(fz.n, fz.nmv, dtype=fz.dtype, device=fz.device)
-        ys = []
-        gm: Literal["adaptive", "adaptive_fast", "static_guarded", "fixed"] = "adaptive_fast" if len(fz.mech_groups) > 0 else "fixed"
-        for j in range(horizon):
-            st, _ = step_pure(fz, st, zero_a, k + j, guard_mode=gm, calm=True, unpermute=False)
-            ys.append(st.yt)
-        return torch.stack(ys, dim=1)  # (B, H, ncv)
+        return _calm_free_response_exact_steps(fz, state, k, horizon)
 
     @torch.no_grad()
     def _dmc_free_response(self, sr: StepResponseModel, state: SimState, k: int, P: int) -> torch.Tensor:
