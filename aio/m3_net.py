@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, Optional, Sequence
 
 import torch
 import torch.nn as nn
@@ -3194,6 +3194,456 @@ def evaluate_rescaled_cache_interval(
 
 
 @torch.no_grad()
+def _ray_score_candidates(
+    M: torch.Tensor,
+    cand: torch.Tensor,
+    target: torch.Tensor,
+    s: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Vectorized closed-form nonnegative ray rescaling over candidate witnesses `(B, K, p+1)` (#349 c6)."""
+    g = torch.matmul(cand, M)  # (B, K, p+1)
+    w = torch.sqrt((cand * g).sum(dim=-1).clamp_min(0.0))  # (B, K)
+    d = g[..., :-1]  # (B, K, p)
+    a = (d * d).sum(dim=-1).clamp_min(0.0)
+    b = (target[:, None, :] * d).sum(dim=-1)
+    k = g[..., -1] + s[:, None] * w
+    n = (target * target).sum(dim=-1, keepdim=True).clamp_min(1e-28)
+    sqrt_n = torch.sqrt(n)
+    xp = (a * n - b * b).clamp_min(0.0)
+    good = (
+        torch.isfinite(a)
+        & torch.isfinite(b)
+        & torch.isfinite(k)
+        & (a > 1e-24)
+        & (k < b / sqrt_n)
+        & (k * k < a * (1.0 - 2e-9))
+    )
+    denom_k = (a - k * k).clamp_min(1e-26)
+    alpha_raw = (b - k * torch.sqrt(xp / denom_k)) / a.clamp_min(1e-24)
+    alpha = torch.where(good & torch.isfinite(alpha_raw), alpha_raw.clamp(0.0, 1e6), torch.ones_like(alpha_raw))
+
+    def _cost(x: torch.Tensor) -> torch.Tensor:
+        rem = target[:, None, :] - x[..., None] * d
+        return x * k + torch.sqrt((rem * rem).sum(dim=-1).clamp_min(0.0))
+
+    price_opt = _cost(alpha)
+    price_one = _cost(torch.ones_like(alpha))
+    use_opt = torch.isfinite(price_opt) & ((~torch.isfinite(price_one)) | (price_opt < price_one))
+    best_alpha = torch.where(use_opt, alpha, torch.ones_like(alpha))
+    best_price = torch.where(use_opt, price_opt, price_one)
+
+    # Zero witness (`alpha=0`) achieves exact prior cost `||target||_2`
+    price_zero = sqrt_n.expand_as(best_price)
+    use_zero = (~torch.isfinite(best_price)) | (price_zero < best_price)
+    best_alpha = torch.where(use_zero, torch.zeros_like(best_alpha), best_alpha)
+    best_price = torch.where(use_zero, price_zero, best_price)
+
+    cand_fin = torch.isfinite(cand).all(dim=-1)
+    best_price = torch.where(cand_fin & torch.isfinite(best_price), best_price, torch.full_like(best_price, float("inf")))
+    best_alpha = torch.where(cand_fin, best_alpha, torch.zeros_like(best_alpha))
+    return best_price, cand * best_alpha[..., None]
+
+
+@torch.no_grad()
+def propose_budget_witness_candidates(
+    C_xy: torch.Tensor,
+    B_xy: torch.Tensor,
+    D_xy: torch.Tensor,
+    A_prior: torch.Tensor,
+    q: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    rho: float,
+    sigma: float = 0.0,
+    n_doublings: int = 15,
+    mode: str = "budget",
+) -> dict[str, torch.Tensor]:
+    """Zero-parameter, zero-inversion doubling-filter witness proposer capturing orthogonal-readout norm budgets (#349 c6).
+
+    Normalizes `(C_xy, B_xy, D_xy, A_prior, q, v, rho, sigma)` to the unit prior ball and runs `n_doublings`
+    powers of `P_t = sum_{j=0}^{t-1} (I - C_norm)^j` (pure matmuls; zero `solve`/`pinv`/SVD) while tracking
+    `(g_t = P_t q_dir, h_t = P_t d_norm, p_t = P_t^2 d_norm)` by multiplying `p` by `(I + R)` twice per doubling.
+
+    The exact noiseless budget witness `w = F (P_t target - gamma P_t^2 d)` with
+    `gamma = ||target - C_norm P_t target||_2 / sqrt(max(1 - ||P_t d||_2^2, 1/1024))` captures how observed
+    orthogonal readout rows consume part of the finite norm prior `||H - A|| <= rho`, tightening bounds on
+    partially observed combination actions.
+
+    This is a CANDIDATE GENERATOR only (never a certificate by itself): always price its outputs independently
+    through `evaluate_cache_directional_interval()` (`#354/#358/#359/#360`).
+    """
+    if int(n_doublings) < 1:
+        raise ValueError(f"n_doublings must be >= 1, got {n_doublings!r}")
+    mode_s = str(mode).strip().lower()
+    if mode_s not in ("budget", "union", "residual"):
+        raise ValueError(f"mode must be one of 'budget', 'union', 'residual', got {mode!r}")
+    if float(rho) < 0.0 or float(sigma) < 0.0:
+        raise ValueError(f"rho and sigma must be non-negative, got rho={rho!r}, sigma={sigma!r}")
+
+    C64 = C_xy.to(dtype=torch.float64)
+    dev = C64.device
+    B64 = B_xy.to(device=dev, dtype=torch.float64)
+    D64 = D_xy.to(device=dev, dtype=torch.float64)
+    A64 = A_prior.to(device=dev, dtype=torch.float64)
+    q64 = q.to(device=dev, dtype=torch.float64)
+    v64 = v.to(device=dev, dtype=torch.float64)
+
+    unbatched = C64.ndim == 2
+    if unbatched:
+        C64, B64, D64 = C64[None], B64[None], D64[None]
+        A64 = A64[None] if A64.ndim == 2 else A64
+        q64 = q64[None] if q64.ndim == 1 else q64
+        v64 = v64[None] if v64.ndim == 1 else v64
+    B_sz, pdim = int(C64.shape[0]), int(C64.shape[-1])
+    if not unbatched:
+        if A64.ndim == 2:
+            A64 = A64[None].expand(B_sz, -1, -1)
+        if q64.ndim == 1:
+            q64 = q64[None].expand(B_sz, -1)
+        if v64.ndim == 1:
+            v64 = v64[None].expand(B_sz, -1)
+
+    # Reduced scalarized augmented Gram matrix for r = (Y - X A^T) q
+    C_sym = 0.5 * (C64 + C64.transpose(-1, -2))
+    B_res = B64 - torch.matmul(A64, C_sym)
+    d_raw = torch.matmul(B_res.transpose(-1, -2), q64[..., None])[..., 0]
+    AT = A64.transpose(-1, -2)
+    M_f = D64 - torch.matmul(B64, AT) - torch.matmul(A64, B64.transpose(-1, -2)) + torch.matmul(A64, torch.matmul(C_sym, AT))
+    f_raw = (q64 * torch.matmul(M_f, q64[..., None])[..., 0]).sum(dim=-1).clamp_min(0.0)
+
+    q_norm = torch.linalg.vector_norm(q64, dim=-1)
+    mass = torch.linalg.vector_norm(v64, dim=-1)
+    rho_q = float(rho) * q_norm
+    frob_sq = (C_sym * C_sym).sum(dim=(-2, -1))
+    valid_prob = (
+        torch.isfinite(frob_sq)
+        & torch.isfinite(f_raw)
+        & torch.isfinite(d_raw).all(dim=-1)
+        & torch.isfinite(mass)
+        & torch.isfinite(rho_q)
+        & (rho_q > 1e-18)
+        & (mass > 1e-12)
+        & (frob_sq > 1e-56)
+    )
+
+    lam = frob_sq.clamp_min(1e-28).pow(0.25) * (1.0 + 1e-12)
+    inv_lam = 1.0 / lam
+    rho_q_safe = rho_q.clamp_min(1e-18)
+    row = torch.ones((B_sz, pdim + 1), device=dev, dtype=torch.float64) * inv_lam[:, None]
+    row[:, -1] = inv_lam / rho_q_safe
+
+    G_red = torch.zeros((B_sz, pdim + 1, pdim + 1), device=dev, dtype=torch.float64)
+    G_red[:, :pdim, :pdim] = C_sym
+    G_red[:, :pdim, pdim] = d_raw
+    G_red[:, pdim, :pdim] = d_raw
+    G_red[:, pdim, pdim] = f_raw
+
+    M = G_red * row[:, None, :] * row[:, :, None]
+    C_n = M[:, :pdim, :pdim]
+    d_n = M[:, :pdim, pdim]
+    q_dir = v64 / mass.clamp_min(1e-12)[:, None]
+    s = (float(sigma) * q_norm) / (rho_q_safe * lam)
+    scale = row * (mass / lam)[:, None]  # maps normalized [a_n, b_n] -> physical [a, b]
+
+    # Doubling Neumann filter: P_{2t} = (I + R_t) P_t, P_{2t}^2 d = (I + R_t)^2 (P_t^2 d)
+    eye_p = torch.eye(pdim, device=dev, dtype=torch.float64)[None].expand(B_sz, -1, -1)
+    R = eye_p - C_n
+    seed = torch.stack((q_dir, d_n, d_n), dim=-1)  # (B, p, 3) -> (g, h, p)
+    window = [seed]
+    cnt = int(n_doublings)
+    for j in range(cnt - 1):
+        seed = seed + torch.matmul(R, seed)
+        p_twice = seed[:, :, 2:] + torch.matmul(R, seed[:, :, 2:])
+        seed = torch.cat((seed[:, :, :2], p_twice), dim=-1)
+        window.append(seed)
+        if j < cnt - 2:
+            R = torch.matmul(R, R)
+    win = torch.stack(window, dim=1)  # (B, cnt, p, 3)
+    g_seq = win[..., 0]  # (B, cnt, p)
+    h_seq = win[..., 1]  # (B, cnt, p)
+    p_seq = win[..., 2]  # (B, cnt, p)
+
+    ones = torch.ones((B_sz, cnt, 1), device=dev, dtype=torch.float64)
+    zeros = torch.zeros((B_sz, cnt, 1), device=dev, dtype=torch.float64)
+    e_cand = torch.cat((h_seq, -ones), dim=-1)  # (B, cnt, p+1)
+    z_cand = torch.cat((g_seq, zeros), dim=-1)  # (B, cnt, p+1)
+
+    gC = torch.matmul(g_seq, C_n)
+    left = torch.sqrt(((q_dir[:, None, :] - gC) ** 2).sum(dim=-1).clamp_min(0.0))
+    used = (h_seq * h_seq).sum(dim=-1)
+    gamma = left / torch.sqrt((1.0 - used).clamp_min(1.0 / 1024.0))
+    side = torch.cat((p_seq * gamma[..., None], zeros), dim=-1)
+
+    def _mass_w(u_c: torch.Tensor) -> torch.Tensor:
+        return (torch.matmul(u_c, M) * u_c).sum(dim=-1).clamp_min(0.0)
+
+    s2 = (s * s)[:, None]
+    rem = torch.sqrt((s2 - _mass_w(e_cand)).clamp_min(s2.clamp_min(1e-24) / 256.0))
+
+    def _raised(t_c: torch.Tensor) -> torch.Tensor:
+        return t_c + (torch.sqrt(_mass_w(t_c)) / rem)[..., None] * e_cand
+
+    def _pick(tar: torch.Tensor, cands: torch.Tensor) -> torch.Tensor:
+        price, scaled = _ray_score_candidates(M, cands, tar, s)
+        idx = price.argmin(dim=1)
+        b_idx = torch.arange(B_sz, device=dev)
+        chosen = scaled[b_idx, idx] * scale
+        return torch.where(valid_prob[:, None], chosen, torch.zeros_like(chosen))
+
+    measured = torch.cat((torch.zeros((B_sz, 1, pdim), device=dev, dtype=torch.float64), -ones[:, :1]), dim=-1)
+    picks_main: list[torch.Tensor] = []
+    picks_simple: list[torch.Tensor] = []
+    n_cand_side = 0
+    for sign in (1.0, -1.0):
+        tar = q_dir * sign
+        point = z_cand * sign
+        adjust = point - side
+        proj = _raised(point)
+        both = _raised(adjust)
+        first = point[:, :1]
+        base = torch.cat((point, -point, proj), dim=1)
+        if mode_s == "budget":
+            cands = torch.cat((point, adjust, both), dim=1)
+        elif mode_s == "union":
+            cands = torch.cat((base, adjust, both, measured, first + measured), dim=1)
+        else:  # "residual"
+            cands = base
+        n_cand_side = int(cands.shape[1])
+        if mode_s == "residual":
+            simple_cands = torch.cat((first, -first), dim=1)
+        else:
+            simple_cands = torch.cat((first, -first, measured, first + measured), dim=1)
+        picks_main.append(_pick(tar, cands))
+        picks_simple.append(_pick(tar, simple_cands))
+
+    u_hi, u_lo = picks_main[0], picks_main[1]
+    u_hi_s, u_lo_s = picks_simple[0], picks_simple[1]
+    out: dict[str, torch.Tensor] = {
+        "a_hi": u_hi[:, :pdim],
+        "b_hi": u_hi[:, pdim],
+        "a_lo": u_lo[:, :pdim],
+        "b_lo": u_lo[:, pdim],
+        "a_hi_simple": u_hi_s[:, :pdim],
+        "b_hi_simple": u_hi_s[:, pdim],
+        "a_lo_simple": u_lo_s[:, :pdim],
+        "b_lo_simple": u_lo_s[:, pdim],
+        "valid_problem": valid_prob,
+        "n_candidates_per_side": torch.tensor(n_cand_side, device=dev, dtype=torch.long),
+    }
+    if unbatched:
+        return {k: (val[0] if val.ndim >= 1 else val) for k, val in out.items()}
+    return out
+
+
+@torch.no_grad()
+def evaluate_budget_cache_interval(
+    cache: PhysSecondMomentCache,
+    A_prior: torch.Tensor,
+    q: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    rho: float,
+    sigma: float = 0.0,
+    n_doublings: int = 15,
+    mode: str = "budget",
+    extra_a_hi: Optional[torch.Tensor] = None,
+    extra_b_hi: Optional[torch.Tensor | float] = None,
+    extra_a_lo: Optional[torch.Tensor] = None,
+    extra_b_lo: Optional[torch.Tensor | float] = None,
+    use_jeannerod_rump: bool = False,
+    expected_epoch: Optional[torch.Tensor | int] = None,
+    prior_source: str = "unspecified",
+    prior_stress_factors: Optional[Sequence[float]] = None,
+    eps_num: float = 1e-12,
+) -> dict[str, Any]:
+    """Zero-inversion audited directional interval using doubling-filter budget witnesses (`#349 c6`) + `#354/#358/#359/#360` certification.
+
+    Soundness contract:
+      - Candidate generation (`propose_budget_witness_candidates` and/or optional caller/neural witnesses
+        `extra_a_*`/`extra_b_*`) NEVER produces a bound on its own: every evaluated candidate is priced
+        independently via `evaluate_cache_directional_interval()` under the full running/JR rounding
+        envelopes, outward FP64 ULP rounding, and MV+CV coordinate certification.
+      - Intersects ONLY `valid=True` audited intervals; enforces strict `lo <= hi` (inconsistent premises
+        return `valid=False`, `inconsistent_premises=True`, falling back to prior).
+      - Reports `prior_source`, `coord_contract_certified`, `coord_epoch`, `diagonal_bound_used`, and
+        optional `prior_stress_factors` (re-certifying at `rho * factor` so prior-norm fragility is
+        explicitly visible rather than masked by a single nominal radius).
+    """
+    mode_s = str(mode).strip().lower()
+    if mode_s not in ("budget", "union", "residual", "none"):
+        raise ValueError(f"mode must be 'budget', 'union', 'residual', or 'none', got {mode!r}")
+    if mode_s == "none" and extra_a_hi is None:
+        raise ValueError("mode='none' requires extra_a_hi")
+
+    dev = cache.C_xy.device
+    B_sz = int(cache.C_xy.shape[0])
+    pdim = int(cache.C_xy.shape[-1])
+
+    cand_list: list[tuple[torch.Tensor, torch.Tensor | float, torch.Tensor, torch.Tensor | float]] = []
+    n_cand_side = 0
+    if mode_s != "none":
+        prop = propose_budget_witness_candidates(
+            cache.C_xy,
+            cache.B_xy,
+            cache.D_xy,
+            A_prior,
+            q,
+            v,
+            rho=rho,
+            sigma=sigma,
+            n_doublings=n_doublings,
+            mode=mode_s,
+        )
+        n_cand_side = int(prop["n_candidates_per_side"].item())
+        cand_list.append((prop["a_hi"], prop["b_hi"], prop["a_lo"], prop["b_lo"]))
+        cand_list.append((prop["a_hi_simple"], prop["b_hi_simple"], prop["a_lo_simple"], prop["b_lo_simple"]))
+
+    if extra_a_hi is not None:
+        eah = extra_a_hi.to(device=dev, dtype=torch.float64)
+        eal = (-eah) if extra_a_lo is None else extra_a_lo.to(device=dev, dtype=torch.float64)
+        ebh: torch.Tensor | float = 0.0 if extra_b_hi is None else torch.as_tensor(extra_b_hi, device=dev, dtype=torch.float64)
+        ebl: torch.Tensor | float = (
+            (ebh.clone() if isinstance(ebh, torch.Tensor) else ebh)
+            if extra_b_lo is None
+            else torch.as_tensor(extra_b_lo, device=dev, dtype=torch.float64)
+        )
+        cand_list.append((eah, ebh, eal, ebl))
+        prop_eh = propose_optimal_witness_scale(
+            cache.C_xy, cache.B_xy, cache.D_xy, A_prior, q, v, eah, ebh, rho=rho, sigma=sigma
+        )
+        prop_el = propose_optimal_witness_scale(
+            cache.C_xy, cache.B_xy, cache.D_xy, A_prior, q, -v, eal, ebl, rho=rho, sigma=sigma
+        )
+        cand_list.append((prop_eh["a_scaled"], prop_eh["b_scaled"], prop_el["a_scaled"], prop_el["b_scaled"]))
+
+    reps = [
+        evaluate_cache_directional_interval(
+            cache,
+            A_prior,
+            q,
+            v,
+            ah,
+            bh,
+            a_lo=al,
+            b_lo=bl,
+            rho=rho,
+            sigma=sigma,
+            use_jeannerod_rump=use_jeannerod_rump,
+            expected_epoch=expected_epoch,
+            eps_num=eps_num,
+        )
+        for (ah, bh, al, bl) in cand_list
+    ]
+
+    rep0 = reps[0]
+    prior_lo = rep0["prior_lo"]
+    prior_hi = rep0["prior_hi"]
+    prior_half = rep0["prior_half"]
+    coord_unv = rep0["coord_unverified"]
+    epoch_mm = rep0["epoch_mismatch"]
+    diag_used = rep0["diagonal_bound_used"]
+
+    lo_best = prior_lo.clone()
+    hi_best = prior_hi.clone()
+    any_valid = torch.zeros_like(rep0["valid"])
+    any_num_unres = torch.zeros_like(rep0["numerically_unresolved"])
+    win_a_hi = torch.zeros((B_sz, pdim), device=dev, dtype=torch.float64)
+    win_b_hi = torch.zeros((B_sz,), device=dev, dtype=torch.float64)
+    win_a_lo = torch.zeros((B_sz, pdim), device=dev, dtype=torch.float64)
+    win_b_lo = torch.zeros((B_sz,), device=dev, dtype=torch.float64)
+
+    for (ah, bh, al, bl), rep in zip(cand_list, reps):
+        v_i = rep["valid"]
+        any_valid = any_valid | v_i
+        any_num_unres = any_num_unres | rep["numerically_unresolved"]
+
+        ah_b = ah.to(device=dev, dtype=torch.float64)
+        al_b = al.to(device=dev, dtype=torch.float64)
+        if ah_b.ndim == 1:
+            ah_b = ah_b[None].expand(B_sz, -1)
+        if al_b.ndim == 1:
+            al_b = al_b[None].expand(B_sz, -1)
+        bh_b = torch.as_tensor(bh, device=dev, dtype=torch.float64).reshape(-1)
+        bl_b = torch.as_tensor(bl, device=dev, dtype=torch.float64).reshape(-1)
+        if bh_b.numel() == 1 and B_sz > 1:
+            bh_b = bh_b.expand(B_sz)
+        if bl_b.numel() == 1 and B_sz > 1:
+            bl_b = bl_b.expand(B_sz)
+
+        better_lo = v_i & (rep["lo"] > lo_best)
+        better_hi = v_i & (rep["hi"] < hi_best)
+        lo_best = torch.where(better_lo, rep["lo"], lo_best)
+        hi_best = torch.where(better_hi, rep["hi"], hi_best)
+        win_a_lo = torch.where(better_lo[:, None], al_b, win_a_lo)
+        win_b_lo = torch.where(better_lo, bl_b, win_b_lo)
+        win_a_hi = torch.where(better_hi[:, None], ah_b, win_a_hi)
+        win_b_hi = torch.where(better_hi, bh_b, win_b_hi)
+
+    inconsistent = any_valid & (lo_best > hi_best)
+    valid = any_valid & (~inconsistent)
+    lo = torch.where(valid, lo_best, prior_lo)
+    hi = torch.where(valid, hi_best, prior_hi)
+    half_width = 0.5 * (hi - lo)
+    ratio = torch.where(prior_half > 1e-12, half_width / prior_half.clamp_min(1e-12), torch.ones_like(half_width))
+    num_unres = (~any_valid) & (~coord_unv) & (~epoch_mm) & any_num_unres
+
+    out: dict[str, Any] = {
+        "lo": lo,
+        "hi": hi,
+        "center": 0.5 * (lo + hi),
+        "half_width": half_width,
+        "prior_lo": prior_lo,
+        "prior_hi": prior_hi,
+        "prior_half": prior_half,
+        "contraction_ratio": ratio,
+        "can_contract": valid & (half_width < (prior_half - 1e-9)),
+        "valid": valid,
+        "coord_unverified": coord_unv,
+        "epoch_mismatch": epoch_mm,
+        "numerically_unresolved": num_unres,
+        "inconsistent_premises": inconsistent,
+        "diagonal_bound_used": diag_used,
+        "coord_contract_certified": cache.coord_contract_certified.clone(),
+        "coord_epoch": cache.coord_epoch.clone(),
+        "prior_source": str(prior_source),
+        "n_candidates_per_side": n_cand_side,
+        "a_hi": torch.where(valid[:, None], win_a_hi, torch.zeros_like(win_a_hi)),
+        "b_hi": torch.where(valid, win_b_hi, torch.zeros_like(win_b_hi)),
+        "a_lo": torch.where(valid[:, None], win_a_lo, torch.zeros_like(win_a_lo)),
+        "b_lo": torch.where(valid, win_b_lo, torch.zeros_like(win_b_lo)),
+    }
+
+    if prior_stress_factors is not None:
+        stress: dict[float, dict[str, Any]] = {}
+        for fac in prior_stress_factors:
+            f_val = float(fac)
+            if not (f_val > 0.0):
+                raise ValueError(f"prior_stress_factors must be > 0, got {fac!r}")
+            stress[f_val] = evaluate_budget_cache_interval(
+                cache,
+                A_prior,
+                q,
+                v,
+                rho=float(rho) * f_val,
+                sigma=sigma,
+                n_doublings=n_doublings,
+                mode=mode_s,
+                extra_a_hi=extra_a_hi,
+                extra_b_hi=extra_b_hi,
+                extra_a_lo=extra_a_lo,
+                extra_b_lo=extra_b_lo,
+                use_jeannerod_rump=use_jeannerod_rump,
+                expected_epoch=expected_epoch,
+                prior_source=f"{prior_source}*stress({f_val:g})",
+                prior_stress_factors=None,
+                eps_num=eps_num,
+            )
+        out["stress_intervals"] = stress
+
+    return out
+
+
+@torch.no_grad()
 def evaluate_exact_rows_directional_interval(
     X_rows: torch.Tensor,
     Y_rows: torch.Tensor,
@@ -4896,6 +5346,7 @@ __all__ = [
     "WORLD_PRED_UNITS_BAND",
     "WORLD_PRED_UNITS_TOL",
     "clone_expand_policy_state_m3",
+    "evaluate_budget_cache_interval",
     "evaluate_cache_directional_interval",
     "evaluate_directional_certificate",
     "evaluate_exact_rows_directional_interval",
@@ -4904,6 +5355,7 @@ __all__ = [
     "init_phys_second_moment_cache",
     "load_aio_m3_policy",
     "migrate_aio_m3_world_pred_to_band",
+    "propose_budget_witness_candidates",
     "propose_optimal_witness_scale",
     "resolve_aio_m3_policy_cfg",
     "save_aio_m3_ckpt",
