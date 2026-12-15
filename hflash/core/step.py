@@ -231,6 +231,7 @@ def observe(
         cv_known=known,
         cv_age=age,
         cv_priority=t["cvw"],
+        cv_zone_weight=t["zonw"] if "zonw" in t else c["zon"],
         u=state.u,
         prev_u=state.prev_u,
         u_lo=u_lo_pub,

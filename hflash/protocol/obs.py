@@ -250,6 +250,7 @@ OBS_KEYS: tuple[str, ...] = (
     "cv_known",
     "cv_age",
     "cv_priority",
+    "cv_zone_weight",
     "mv_pos",
     "mv_prev_pos",
     "mv_lo",
@@ -278,6 +279,7 @@ _CV_1D_KEYS: tuple[str, ...] = (
     "cv_known",
     "cv_age",
     "cv_priority",
+    "cv_zone_weight",
 )
 
 _MV_1D_KEYS: tuple[str, ...] = (
@@ -310,6 +312,7 @@ class Obs(TypedDict):
     cv_known: ArrayLike
     cv_age: ArrayLike
     cv_priority: ArrayLike
+    cv_zone_weight: ArrayLike
     mv_pos: ArrayLike
     mv_prev_pos: ArrayLike
     mv_lo: ArrayLike
@@ -663,6 +666,7 @@ def build_obs(
     cv_known: ArrayLike,
     cv_age: ArrayLike,
     cv_priority: ArrayLike,
+    cv_zone_weight: Optional[ArrayLike] = None,
     u: ArrayLike,
     prev_u: ArrayLike,
     u_lo: ArrayLike,
@@ -709,6 +713,8 @@ def build_obs(
         cv_known = np.asarray(cv_known, dtype=f)
         cv_age = np.asarray(cv_age, dtype=f)
         cv_priority = np.asarray(cv_priority, dtype=f)
+        if cv_zone_weight is not None:
+            cv_zone_weight = np.asarray(cv_zone_weight, dtype=f)
         u = np.asarray(u, dtype=f)
         prev_u = np.asarray(prev_u, dtype=f)
         u_lo = np.asarray(u_lo, dtype=f)
@@ -788,6 +794,10 @@ def build_obs(
         mv_slew = eff_slew * mv_mask
         mv_slew_nom = slew * mv_mask
 
+    not_dv = _clamp_min(one_cv - cv_is_dv, 0.0)
+    raw_zone_w = cv_priority if cv_zone_weight is None else cv_zone_weight
+    cv_zone_weight_out = _clamp_min(raw_zone_w, 0.0) * cv_is_zone * not_dv * cv_mask
+
     obs: Obs = {
         "cv_value": cv_value,
         "cv_prev": cv_prev,
@@ -804,6 +814,7 @@ def build_obs(
         "cv_known": _where(known_bool, one_cv, zero_cv) * cv_mask,
         "cv_age": age_out,
         "cv_priority": cv_priority * cv_mask,
+        "cv_zone_weight": cv_zone_weight_out,
         "mv_pos": mv_pos,
         "mv_prev_pos": mv_prev_pos,
         "mv_lo": mv_lo,

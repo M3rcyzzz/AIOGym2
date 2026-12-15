@@ -169,6 +169,9 @@ class Tiers:
                 cv_known=np.ones(ncv, dtype=np.float64),
                 cv_age=np.zeros(ncv, dtype=np.float64),
                 cv_priority=np.array([float(r.get("weight", 1.0)) for r in rows], dtype=np.float64),
+                cv_zone_weight=np.array(
+                    [float(r.get("zone_weight", r.get("weight", 1.0))) for r in rows], dtype=np.float64
+                ),
                 u=u,
                 prev_u=pu,
                 u_lo=lo,

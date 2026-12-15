@@ -3835,12 +3835,34 @@ def test_field_adapt_legacy_normalized_archive_scale_modes_v2_gating_and_reconst
             ).copy()
             np.savez(dst_path, **arrs)
 
-        # 1. Exact #236 legacy v1 archive simulation (missing scale_mode & scale_verifiable, unsegmented normalized seg_id=0)
+        # 1. Exact #236/#345 archive gating:
+        #    - Unit 22 carries active zone CVs (`cv_zone_weight=1` with tracking-only `cv_priority=0`), so
+        #      saving bumps `schema_version=3` + `required_capabilities=['zone_weight']` (protecting pre-#345 readers).
+        #    - Stripping active zone CVs yields tracked-only `schema_version=1` (or `2` with `coord_scale`).
         p_n_new = tmp_path / "new_norm.npz"
         p_p_new = tmp_path / "new_phys.npz"
         meta_n_new = save_field_episode(p_n_new, ep_n)
         meta_p_new = save_field_episode(p_p_new, ep_p)
-        assert meta_n_new["schema_version"] == 1 and meta_p_new["schema_version"] == 1
+        assert meta_n_new["schema_version"] == 3 and meta_n_new.get("required_capabilities") == ["zone_weight"]
+        assert meta_p_new["schema_version"] == 3 and meta_p_new.get("required_capabilities") == ["zone_weight"]
+
+        ep_n_nozon = ep_n.clone()
+        ep_n_nozon.is_zon.zero_()
+        ep_n_nozon.zone_weight = None
+        ep_n_nozon.zone_weight_source = "shared_priority"
+        ep_p_nozon = ep_p.clone()
+        ep_p_nozon.is_zon.zero_()
+        ep_p_nozon.zone_weight = None
+        ep_p_nozon.zone_weight_source = "shared_priority"
+        ep_conv_nozon = ep_conv.clone()
+        ep_conv_nozon.is_zon.zero_()
+        ep_conv_nozon.zone_weight = None
+        ep_conv_nozon.zone_weight_source = "shared_priority"
+        meta_n_v1 = save_field_episode(tmp_path / "v1_norm.npz", ep_n_nozon)
+        meta_p_v1 = save_field_episode(tmp_path / "v1_phys.npz", ep_p_nozon)
+        assert meta_n_v1["schema_version"] == 1 and meta_p_v1["schema_version"] == 1
+        meta_conv_v2 = save_field_episode(tmp_path / "v2_conv_nozon.npz", ep_conv_nozon)
+        assert meta_conv_v2["schema_version"] == 2 and meta_conv_v2.get("required_capabilities") == ["coord_scale"]
 
         p_n_leg = tmp_path / "legacy_3d0d9bd6_norm.npz"
         p_p_leg = tmp_path / "legacy_3d0d9bd6_phys.npz"
@@ -3894,14 +3916,15 @@ def test_field_adapt_legacy_normalized_archive_scale_modes_v2_gating_and_reconst
         assert rep_leg.promoted is False and rep_leg.holdout_verified is False
         assert rep_leg.val_response_pairs == 0 and rep_leg.reason == "unverifiable:unverifiable_coordinate_scale"
 
-        # 2. v2 archive gating for `normalized_converted` (old v1-only readers reject schema_version=2!)
-        p_conv = tmp_path / "conv_v2.npz"
+        # 2. Combined v3 archive gating for `normalized_converted` + `zone_weight` (old v1/v2 readers reject schema_version=3!)
+        p_conv = tmp_path / "conv_v3.npz"
         meta_conv = save_field_episode(p_conv, ep_conv)
-        assert meta_conv["schema_version"] == 2
-        assert meta_conv.get("required_capabilities") == ["coord_scale"]
+        assert meta_conv["schema_version"] == 3
+        assert meta_conv.get("required_capabilities") == ["coord_scale", "zone_weight"]
         ld_conv = load_field_episode(p_conv)
         assert ld_conv.scale_mode == "normalized_converted" and ld_conv.scale_verifiable is True
         assert ld_conv.coord_scale is not None and torch.equal(ld_conv.coord_scale, ep_conv.coord_scale)
+        assert ld_conv.zone_weight is not None and torch.equal(ld_conv.zone_weight, ep_conv.zone_weight)
 
         # 3. Malformed / fail-safe archive metadata cases:
         #    (a) non-bool scale_verifiable ("true", 1) -> unknown/False
