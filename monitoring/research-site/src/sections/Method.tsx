@@ -72,8 +72,8 @@ const SPEC_BLOCKS: Block[] = [
         "训练选模使用独立的 6 赛道 dev-val 验证集；冻结的 8 条 AIOGym Bench 赛道（含 20 族留出机理案例）仅作选模后检验。",
       ],
       [
-        "Before public release, candidates pass an independent blind audit (blind-release-audit-v2) covering 3 external SciPy ODE plants and 4 unseen extreme MIMO topologies (up to 36×15, 900 steps) plus zero-formula deployment checks.",
-        "公开发布前须通过独立封闭盲审（blind-release-audit-v2）：覆盖 3 套未见外部 SciPy ODE 装置、4 组未见极端 MIMO 拓扑（最大 36×15、900 步）及零公式部署纯度检查。",
+        "Before public release, candidates pass an independent blind audit (blind-release-audit-v3) covering 3 external SciPy ODE plants (StaticLinearMPC calibrated via matched-time central differences) and 4 unseen extreme MIMO topologies (up to 36×15, 900 steps), plus a multi-stage simulator-object isolation check (no direct ProcessBatch/SimState/ExternalPlantSpec references at init, reset, or step; control-law provenance is audited separately).",
+        "公开发布前须通过独立封闭盲审（blind-release-audit-v3）：覆盖 3 套未见外部 SciPy ODE 装置（静态模型 MPC 采用同拍名义中心差分校准）与 4 组未见极端 MIMO 拓扑（最大 36×15、900 步），并在初始化、重置与执行后检查控制器未直接持有仿真内部对象（ProcessBatch / SimState / ExternalPlantSpec；控制律纯神经来源需另行独立审阅）。",
       ],
     ],
   },

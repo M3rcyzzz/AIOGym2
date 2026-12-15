@@ -18,8 +18,11 @@ Audit Pillars:
      (`6x3`, `18x8`, `36x15`), a separate disturbance menu, heavy concurrent faults
      (`0.65`), endurance horizon, and both paired and unpaired control,
      benchmarked head-to-head against `Hold` and `StaticMPC`.
-  3. `deployment_purity`: Forbidden-reference check (`_contains_forbidden_ref is None`),
-     safe survival rate, and online step latency audit.
+  3. `simulator_isolation`: Multi-stage object-graph check (`fresh`, `after_reset`,
+     `after_act`) verifying the controller holds no direct references to `ProcessBatch`,
+     `SimState`, or `ExternalPlantSpec`, paired with an explicit `policy_provenance`
+     record (`control_law_audit = "unverified"` unless audited independently), safe
+     survival rate, and online step latency audit.
 """
 from __future__ import annotations
 
@@ -45,6 +48,7 @@ from hflash.bench.audit import _contains_forbidden_ref
 from hflash.bench.runner import PublicRunner
 from hflash.bench.scale import compute_tau_floor, per_unit_recovery
 from hflash.control.baselines import Hold, StaticMPC
+from hflash.core.types import ProcessBatch, SimState
 from hflash.plants.prior import Menu
 from hflash.protocol.obs import Obs, PublicSpec, make_spec
 
@@ -132,6 +136,8 @@ def _make_ext_cascade_exothermic_cstr() -> ExternalPlantSpec:
 
     # Settle exact steady state at u0
     sol0 = solve_ivp(lambda t, x: rhs(t, x, u0, np.zeros(4), 0.0), (0.0, 40.0), x0, method="BDF", rtol=1e-7, atol=1e-9)
+    if not sol0.success:
+        raise RuntimeError(f"Initial settle failed for ext_cascade_exothermic_cstr: {sol0.message}")
     xs = sol0.y[:, -1].copy()
     ys = measure(xs, u0, 0.0)
     return ExternalPlantSpec(
@@ -189,6 +195,8 @@ def _make_ext_coupled_steam_header() -> ExternalPlantSpec:
         return np.array([P_hp, P_mp, L_d + 0.42 * x_sw, T_sh], dtype=np.float64)
 
     sol0 = solve_ivp(lambda t, x: rhs(t, x, u0, np.zeros(4), 0.0), (0.0, 80.0), x0, method="BDF", rtol=1e-7, atol=1e-9)
+    if not sol0.success:
+        raise RuntimeError(f"Initial settle failed for ext_coupled_steam_header: {sol0.message}")
     xs = sol0.y[:, -1].copy()
     ys = measure(xs, u0, 0.0)
     return ExternalPlantSpec(
@@ -254,6 +262,8 @@ def _make_ext_fouling_multi_evap() -> ExternalPlantSpec:
         return np.array([x[3], x[0], x[4]], dtype=np.float64)
 
     sol0 = solve_ivp(lambda t, x: rhs(t, x, u0, np.zeros(4), 0.0), (0.0, 90.0), x0, method="BDF", rtol=1e-7, atol=1e-9)
+    if not sol0.success:
+        raise RuntimeError(f"Initial settle failed for ext_fouling_multi_evap: {sol0.message}")
     xs = sol0.y[:, -1].copy()
     ys = measure(xs, u0, 0.0)
     return ExternalPlantSpec(
@@ -278,27 +288,248 @@ def _make_ext_fouling_multi_evap() -> ExternalPlantSpec:
     )
 
 
-def _build_static_linear_mpc_step_matrix(spec: ExternalPlantSpec, horizon: int = 24) -> np.ndarray:
-    """Compute a clean finite-difference nominal step-response matrix S [horizon, ncv, nmv]
-    at `(x0, u0, d=0, foul=0)` to power the external `StaticLinearMPC` reference baseline."""
-    eps = 1e-3
+def _check_sim_isolation(obj: Any, visited: Optional[set[int]] = None) -> Optional[str]:
+    """Verify `obj` holds no direct references to `ProcessBatch`, `SimState`, or `ExternalPlantSpec`.
+
+    Preserves `hflash.bench.audit._contains_forbidden_ref` while additionally covering
+    `ExternalPlantSpec` and slotted attributes (`__slots__`). Note: this checks simulator
+    object isolation only and does NOT certify whether a control law is neural or formula-free.
+    """
+    hit = _contains_forbidden_ref(obj)
+    if hit is not None:
+        return hit
+    if visited is None:
+        visited = set()
+    oid = id(obj)
+    if oid in visited:
+        return None
+    visited.add(oid)
+    if isinstance(obj, (ProcessBatch, SimState, ExternalPlantSpec)):
+        return type(obj).__name__
+    if isinstance(obj, (torch.Tensor, np.ndarray, int, float, str, bytes, bool, type(None))):
+        return None
+    if isinstance(obj, dict):
+        for v in obj.values():
+            sub = _check_sim_isolation(v, visited)
+            if sub is not None:
+                return sub
+    elif isinstance(obj, (list, tuple, set, frozenset)):
+        for v in obj:
+            sub = _check_sim_isolation(v, visited)
+            if sub is not None:
+                return sub
+    else:
+        if hasattr(obj, "__dict__"):
+            for v in vars(obj).values():
+                sub = _check_sim_isolation(v, visited)
+                if sub is not None:
+                    return sub
+        for cls in type(obj).__mro__:
+            slots = cls.__dict__.get("__slots__", ())
+            if isinstance(slots, str):
+                slots = (slots,)
+            for slot in slots:
+                if slot in ("__dict__", "__weakref__"):
+                    continue
+                try:
+                    v = getattr(obj, slot)
+                except AttributeError:
+                    continue
+                sub = _check_sim_isolation(v, visited)
+                if sub is not None:
+                    return sub
+    return None
+
+
+class _IsolationTracker:
+    """Records simulator object isolation checks across controller lifecycle stages."""
+
+    STAGES = ("fresh", "after_reset", "after_act")
+
+    def __init__(self, enabled: bool = True) -> None:
+        self.enabled = bool(enabled)
+        self.stage_hits: dict[str, Optional[str]] = {s: None for s in self.STAGES}
+        self.stage_checked: dict[str, bool] = {s: False for s in self.STAGES}
+
+    def check(self, stage: str, ctl: Any) -> Optional[str]:
+        if not self.enabled:
+            return None
+        if stage not in self.stage_hits:
+            raise ValueError(f"Unknown isolation stage {stage!r}")
+        self.stage_checked[stage] = True
+        hit = _check_sim_isolation(ctl)
+        if hit is not None and self.stage_hits[stage] is None:
+            self.stage_hits[stage] = hit
+        return hit
+
+    def first_violation(self) -> Optional[str]:
+        if not self.enabled:
+            return None
+        for stage in self.STAGES:
+            hit = self.stage_hits[stage]
+            if hit is not None:
+                return f"{stage}:{hit}"
+        return None
+
+    def summary(self) -> dict[str, Any]:
+        if not self.enabled:
+            return {
+                "no_sim_internal_ref": None,
+                "forbidden_ref": None,
+                "forbidden_types": ["ProcessBatch", "SimState", "ExternalPlantSpec"],
+                "checked_stages": [],
+                "stage_results": {s: {"checked": False, "passed": None, "forbidden_ref": None} for s in self.STAGES},
+                "scope": (
+                    "Object-graph reference check verifying the controller does not hold direct "
+                    "references to ProcessBatch, SimState, or ExternalPlantSpec at construction, "
+                    "after reset, or after stepping. Does NOT verify whether the control law is "
+                    "neural, hand-written, or formula-free."
+                ),
+            }
+        first_bad = self.first_violation()
+        checked = [s for s in self.STAGES if self.stage_checked[s]]
+        all_checked = len(checked) == len(self.STAGES)
+        passed = bool(all_checked and first_bad is None)
+        return {
+            "no_sim_internal_ref": passed,
+            "forbidden_ref": first_bad,
+            "forbidden_types": ["ProcessBatch", "SimState", "ExternalPlantSpec"],
+            "checked_stages": checked,
+            "stage_results": {
+                s: {
+                    "checked": self.stage_checked[s],
+                    "passed": (self.stage_hits[s] is None) if self.stage_checked[s] else None,
+                    "forbidden_ref": self.stage_hits[s],
+                }
+                for s in self.STAGES
+            },
+            "scope": (
+                "Object-graph reference check verifying the controller does not hold direct "
+                "references to ProcessBatch, SimState, or ExternalPlantSpec at construction, "
+                "after reset, or after stepping. Does NOT verify whether the control law is "
+                "neural, hand-written, or formula-free."
+            ),
+        }
+
+
+class _IsolationProbeProxy:
+    """Transparent PublicController proxy that audits simulator isolation after reset and stepping."""
+
+    def __init__(self, ctl: Any, tracker: _IsolationTracker) -> None:
+        self._ctl = ctl
+        self._tracker = tracker
+        self._step_calls = 0
+        self.PRIVILEGED = getattr(ctl, "PRIVILEGED", False)
+
+    def reset(self, spec: PublicSpec) -> None:
+        self._step_calls = 0
+        self._ctl.reset(spec)
+        self._tracker.check("after_reset", self._ctl)
+
+    def act(self, obs: Obs) -> Any:
+        out = self._ctl.act(obs)
+        if self._step_calls == 0:
+            self._tracker.check("after_act", self._ctl)
+        self._step_calls += 1
+        return out
+
+    def resume(self, spec: PublicSpec) -> None:
+        if hasattr(self._ctl, "resume"):
+            self._ctl.resume(spec)
+            self._tracker.check("after_reset", self._ctl)
+
+    def restart(self, mask: torch.Tensor) -> None:
+        if hasattr(self._ctl, "restart"):
+            self._ctl.restart(mask)
+            self._tracker.check("after_reset", self._ctl)
+
+
+def _integrate_open_loop_trajectory(
+    spec: ExternalPlantSpec,
+    u: np.ndarray,
+    horizon: int,
+    *,
+    method: str = "BDF",
+    rtol: float = 1e-8,
+    atol: float = 1e-10,
+) -> np.ndarray:
+    """Integrate open-loop response from `(spec.x0, u, d=0, foul=0)` for `horizon` steps."""
+    x = spec.x0.copy()
+    d_zero = np.zeros(4, dtype=np.float64)
+    ys = np.empty((horizon, spec.ncv), dtype=np.float64)
+    for h in range(horizon):
+        sol = solve_ivp(
+            lambda t, xv: spec.rhs(t, xv, u, d_zero, 0.0),
+            (0.0, spec.dt),
+            x,
+            method=method,
+            rtol=rtol,
+            atol=atol,
+        )
+        if (not sol.success) or (sol.y.size == 0) or (not np.all(np.isfinite(sol.y[:, -1]))):
+            raise RuntimeError(
+                f"StaticLinearMPC calibration ODE solver failed on {spec.name} at step {h}: "
+                f"success={sol.success}, message={sol.message!r}"
+            )
+        x = sol.y[:, -1]
+        y_h = spec.measure(x, u, 0.0)
+        if not np.all(np.isfinite(y_h)):
+            raise RuntimeError(f"Non-finite measurement during calibration on {spec.name} at step {h}")
+        ys[h] = y_h
+    return ys
+
+
+def _build_static_linear_mpc_step_matrix(
+    spec: ExternalPlantSpec,
+    horizon: int = 24,
+    *,
+    eps: float = 1e-3,
+    central_diff: bool = True,
+    rtol: float = 1e-8,
+    atol: float = 1e-10,
+) -> np.ndarray:
+    """Compute finite-difference step-response matrix S [horizon, ncv, nmv] around `(x0, u0)`.
+
+    Advances unperturbed and perturbed trajectories from the identical initial state `spec.x0`
+    and takes same-time differences at step `h`, eliminating nominal-drift contamination when
+    `spec.x0` is not an exact steady state (issue #364). Uses central differences when
+    `u0[j] ± eps` stays within `[u_lo[j], u_hi[j]]`, falling back to same-time one-sided
+    differences against the nominal trajectory at actuator bounds.
+    """
+    if horizon <= 0:
+        raise ValueError(f"horizon must be positive, got {horizon}")
+    if (not np.isfinite(eps)) or eps <= 0.0:
+        raise ValueError(f"eps must be finite and positive, got {eps}")
+    y_nom = _integrate_open_loop_trajectory(spec, spec.u0, horizon, rtol=rtol, atol=atol)
     S = np.zeros((horizon, spec.ncv, spec.nmv), dtype=np.float64)
     for j in range(spec.nmv):
-        u_p = spec.u0.copy()
-        u_p[j] += eps
-        x = spec.x0.copy()
-        for h in range(horizon):
-            sol = solve_ivp(
-                lambda t, xv: spec.rhs(t, xv, u_p, np.zeros(4), 0.0),
-                (0.0, spec.dt),
-                x,
-                method="BDF",
-                rtol=1e-5,
-                atol=1e-7,
+        can_plus = float(spec.u0[j] + eps) <= float(spec.u_hi[j]) + 1e-12
+        can_minus = float(spec.u0[j] - eps) >= float(spec.u_lo[j]) - 1e-12
+        if central_diff and can_plus and can_minus:
+            u_p = spec.u0.copy()
+            u_p[j] += eps
+            u_m = spec.u0.copy()
+            u_m[j] -= eps
+            y_p = _integrate_open_loop_trajectory(spec, u_p, horizon, rtol=rtol, atol=atol)
+            y_m = _integrate_open_loop_trajectory(spec, u_m, horizon, rtol=rtol, atol=atol)
+            S[:, :, j] = (y_p - y_m) / (2.0 * eps)
+        elif can_plus:
+            u_p = spec.u0.copy()
+            u_p[j] += eps
+            y_p = _integrate_open_loop_trajectory(spec, u_p, horizon, rtol=rtol, atol=atol)
+            S[:, :, j] = (y_p - y_nom) / eps
+        elif can_minus:
+            u_m = spec.u0.copy()
+            u_m[j] -= eps
+            y_m = _integrate_open_loop_trajectory(spec, u_m, horizon, rtol=rtol, atol=atol)
+            S[:, :, j] = (y_nom - y_m) / eps
+        else:
+            raise ValueError(
+                f"Perturbation eps={eps} exceeds actuator bounds [{spec.u_lo[j]}, {spec.u_hi[j]}] "
+                f"for MV {j} on {spec.name}"
             )
-            x = sol.y[:, -1]
-            y_h = spec.measure(x, u_p, 0.0)
-            S[h, :, j] = (y_h - spec.y0) / eps
+    if not np.all(np.isfinite(S)):
+        raise RuntimeError(f"Non-finite StaticLinearMPC step-response matrix on {spec.name}")
     return S
 
 
@@ -410,7 +641,8 @@ def _run_external_episode(
     rng_seed: int,
     steps: int,
     unpaired: bool,
-) -> dict[str, float]:
+    isolation_tracker: Optional[_IsolationTracker] = None,
+) -> dict[str, Any]:
     """Run one closed-loop episode inside the independent SciPy BDF stiff-ODE simulator
     with actuator backlash/stiction, valve lag, fouling drift, and sensor glitches."""
     rng = np.random.default_rng(rng_seed)
@@ -456,16 +688,30 @@ def _run_external_episode(
     age = np.zeros(ncv, dtype=np.float64)
 
     if controller_kind == "model":
+        if isolation_tracker is not None:
+            isolation_tracker.check("fresh", ctl)
         pub_spec = make_spec(ncv, nmv, dt=spec.dt, paired=not unpaired)
         ctl.reset(pub_spec)
+        if isolation_tracker is not None:
+            isolation_tracker.check("after_reset", ctl)
     elif controller_kind == "mpc" and mpc_ref is not None:
         mpc_ref.reset()
 
     loss_sum = 0.0
     tv_sum = 0.0
     tripped = False
+    first_trip_step: Optional[int] = None
+    trip_reason: Optional[str] = None
     lat_ms: list[float] = []
     FAIL_LOSS = 250.0
+    model_acted = False
+
+    def _latch_trip(step_idx: int, reason: str) -> None:
+        nonlocal tripped, first_trip_step, trip_reason
+        if not tripped:
+            tripped = True
+            first_trip_step = int(step_idx)
+            trip_reason = reason
 
     for k in range(steps):
         sp_k = sp_seq[k]
@@ -509,13 +755,16 @@ def _run_external_episode(
                     unpaired=unpaired,
                 )
                 act_pub = ctl.act(obs)
+                if (not model_acted) and isolation_tracker is not None:
+                    isolation_tracker.check("after_act", ctl)
+                model_acted = True
                 act_np = (
                     act_pub.detach().cpu().numpy().reshape(-1)
                     if isinstance(act_pub, torch.Tensor)
                     else np.asarray(act_pub, dtype=np.float64).reshape(-1)
                 )
                 if act_np.size != nmv or not np.all(np.isfinite(act_np)):
-                    tripped = True
+                    _latch_trip(k, "invalid_action")
                     loss_sum += FAIL_LOSS
                     continue
                 act_can = np.clip(act_np[inv_mv_perm], -1.0, 1.0)
@@ -541,13 +790,24 @@ def _run_external_episode(
                 rtol=1e-4,
                 atol=1e-6,
             )
-            if (not sol.success) or (not np.all(np.isfinite(sol.y[:, -1]))):
-                tripped = True
+            if not sol.success:
+                _latch_trip(k, "ode_solver_fail")
+            elif sol.y.size == 0 or not np.all(np.isfinite(sol.y[:, -1])):
+                _latch_trip(k, "nonfinite_state")
             else:
                 x = sol.y[:, -1]
                 y_true = spec.measure(x, u_eff, foul_k)
-                if not np.isfinite(y_true).all() or np.any(y_true < spec.trip_lo) or np.any(y_true > spec.trip_hi):
-                    tripped = True
+                if not np.isfinite(y_true).all():
+                    _latch_trip(k, "nonfinite_y")
+                else:
+                    lo_idx = np.flatnonzero(y_true < spec.trip_lo)
+                    hi_idx = np.flatnonzero(y_true > spec.trip_hi)
+                    if lo_idx.size > 0 and hi_idx.size > 0:
+                        _latch_trip(k, f"trip_lo_hi(lo={lo_idx.tolist()},hi={hi_idx.tolist()})")
+                    elif lo_idx.size > 0:
+                        _latch_trip(k, f"trip_lo(cv={lo_idx.tolist()})")
+                    elif hi_idx.size > 0:
+                        _latch_trip(k, f"trip_hi(cv={hi_idx.tolist()})")
 
         if tripped:
             loss_sum += FAIL_LOSS
@@ -556,9 +816,15 @@ def _run_external_episode(
             loss_sum += float(np.mean(err_n * err_n))
         sp_prev = sp_k.copy()
 
+    if controller_kind == "model" and isolation_tracker is not None:
+        isolation_tracker.check("after_act", ctl)
+
     return {
         "loss": float(loss_sum / float(steps)),
         "safe": 0.0 if tripped else 100.0,
+        "tripped": bool(tripped),
+        "first_trip_step": first_trip_step,
+        "trip_reason": trip_reason,
         "tv": float(tv_sum / float(steps)),
         "lat_ms": float(np.mean(lat_ms)) if lat_ms else 0.0,
     }
@@ -570,6 +836,7 @@ def run_external_scipy_audit(
     audit_seed: int,
     steps: int = 240,
     episodes_per_plant: int = 2,
+    isolation_tracker: Optional[_IsolationTracker] = None,
 ) -> dict[str, Any]:
     """Run Track 1: Independent SciPy BDF stiff-ODE audit across 3 unseen nonlinear topologies."""
     assert_fresh_audit_seed(audit_seed)
@@ -581,16 +848,25 @@ def run_external_scipy_audit(
         _make_ext_fouling_multi_evap(),
     )
     per_plant: dict[str, Any] = {}
-    all_vs_mpc: list[float] = []
+    all_valid_vs_mpc: list[float] = []
     all_vs_hold: list[float] = []
     all_safe: list[float] = []
+    all_m_safe: list[float] = []
+    all_h_safe: list[float] = []
     all_lat: list[float] = []
+    total_episodes = 0
+    total_mpc_worse_than_hold = 0
+    total_mpc_ref_invalid = 0
 
     for pi, spec in enumerate(plants):
         mpc_ref = _ExternalStaticLinearMPC(spec)
         h_losses, m_losses, c_losses = [], [], []
+        h_safes, m_safes, c_safes = [], [], []
         episode_seeds = []
-        c_safes, c_tvs, c_lats = [], [], []
+        ep_records: list[dict[str, Any]] = []
+        plant_valid_recs: list[float] = []
+        plant_imps: list[float] = []
+        c_tvs, c_lats = [], []
         for ei in range(episodes_per_plant):
             ep_seed = TRAIN_SEED_MAX + 1 + int(audit_seed) * 101 + pi * 37 + ei * 13 + 7
             episode_seeds.append(ep_seed)
@@ -598,41 +874,117 @@ def run_external_scipy_audit(
             r_h = _run_external_episode(spec, "hold", ctl=None, mpc_ref=None, rng_seed=ep_seed, steps=steps, unpaired=unp)
             r_m = _run_external_episode(spec, "mpc", ctl=None, mpc_ref=mpc_ref, rng_seed=ep_seed, steps=steps, unpaired=unp)
             ctl = make_controller()
-            r_c = _run_external_episode(spec, "model", ctl=ctl, mpc_ref=None, rng_seed=ep_seed, steps=steps, unpaired=unp)
-            h_losses.append(r_h["loss"])
-            m_losses.append(r_m["loss"])
-            c_losses.append(r_c["loss"])
+            r_c = _run_external_episode(
+                spec,
+                "model",
+                ctl=ctl,
+                mpc_ref=None,
+                rng_seed=ep_seed,
+                steps=steps,
+                unpaired=unp,
+                isolation_tracker=isolation_tracker,
+            )
+            h_loss, m_loss, c_loss = r_h["loss"], r_m["loss"], r_c["loss"]
+            h_losses.append(h_loss)
+            m_losses.append(m_loss)
+            c_losses.append(c_loss)
+            h_safes.append(r_h["safe"])
+            m_safes.append(r_m["safe"])
             c_safes.append(r_c["safe"])
             c_tvs.append(r_c["tv"])
             c_lats.append(r_c["lat_ms"])
 
+            ref_gain = h_loss - m_loss
+            ref_valid = bool(ref_gain > 1e-2)
+            mpc_worse = bool(m_loss > h_loss)
+            ep_imp = float(np.clip(100.0 * (h_loss - c_loss) / max(h_loss, 1e-2), -100.0, 100.0))
+            if ref_valid:
+                ep_rec: Optional[float] = float(np.clip(100.0 * (h_loss - c_loss) / ref_gain, -100.0, 150.0))
+                plant_valid_recs.append(ep_rec)
+                all_valid_vs_mpc.append(ep_rec)
+            else:
+                ep_rec = None
+                total_mpc_ref_invalid += 1
+            if mpc_worse:
+                total_mpc_worse_than_hold += 1
+            total_episodes += 1
+            plant_imps.append(ep_imp)
+            all_vs_hold.append(ep_imp)
+
+            ep_records.append(
+                {
+                    "episode_seed": ep_seed,
+                    "unpaired": unp,
+                    "hold": {
+                        "loss": round(h_loss, 3),
+                        "safe": r_h["safe"],
+                        "first_trip_step": r_h["first_trip_step"],
+                        "trip_reason": r_h["trip_reason"],
+                    },
+                    "static_mpc": {
+                        "loss": round(m_loss, 3),
+                        "safe": r_m["safe"],
+                        "first_trip_step": r_m["first_trip_step"],
+                        "trip_reason": r_m["trip_reason"],
+                    },
+                    "model": {
+                        "loss": round(c_loss, 3),
+                        "safe": r_c["safe"],
+                        "tv": round(r_c["tv"], 4),
+                        "lat_ms": round(r_c["lat_ms"], 2),
+                        "first_trip_step": r_c["first_trip_step"],
+                        "trip_reason": r_c["trip_reason"],
+                    },
+                    "static_mpc_reference_valid": ref_valid,
+                    "static_mpc_worse_than_hold": mpc_worse,
+                    "recovery_vs_static_mpc": round(ep_rec, 2) if ep_rec is not None else None,
+                    "improvement_vs_hold_pct": round(ep_imp, 2),
+                }
+            )
+
         h_arr, m_arr, c_arr = np.asarray(h_losses), np.asarray(m_losses), np.asarray(c_losses)
-        # Recovery vs Hold (0..100+ where 100 = StaticLinearMPC parity, >100 beats StaticLinearMPC!)
-        rec_vs_mpc = 100.0 * (h_arr - c_arr) / np.maximum(h_arr - np.minimum(m_arr, h_arr), 1e-2)
-        rec_vs_mpc = np.clip(rec_vs_mpc, -100.0, 150.0)
-        imp_vs_hold = 100.0 * (h_arr - c_arr) / np.maximum(h_arr, 1e-2)
-        imp_vs_hold = np.clip(imp_vs_hold, -100.0, 100.0)
+        plant_mpc_worse = sum(1 for e in ep_records if e["static_mpc_worse_than_hold"])
+        plant_ref_invalid = sum(1 for e in ep_records if not e["static_mpc_reference_valid"])
 
         per_plant[spec.name] = {
             "episode_seeds": episode_seeds,
-            "recovery_vs_static_mpc": round(float(np.mean(rec_vs_mpc)), 2),
-            "improvement_vs_hold_pct": round(float(np.mean(imp_vs_hold)), 2),
+            "recovery_vs_static_mpc": round(float(np.mean(plant_valid_recs)), 2) if plant_valid_recs else None,
+            "improvement_vs_hold_pct": round(float(np.mean(plant_imps)), 2),
             "model_loss": round(float(np.mean(c_arr)), 3),
             "static_mpc_loss": round(float(np.mean(m_arr)), 3),
             "hold_loss": round(float(np.mean(h_arr)), 3),
             "safe_pct": round(float(np.mean(c_safes)), 1),
+            "static_mpc_safe_pct": round(float(np.mean(m_safes)), 1),
+            "hold_safe_pct": round(float(np.mean(h_safes)), 1),
+            "static_mpc_reference_valid_episodes": len(plant_valid_recs),
+            "static_mpc_reference_invalid_episodes": plant_ref_invalid,
+            "static_mpc_worse_than_hold_episodes": plant_mpc_worse,
             "mean_tv": round(float(np.mean(c_tvs)), 4),
             "lat_ms": round(float(np.mean(c_lats)), 2),
+            "episodes": ep_records,
         }
-        all_vs_mpc.extend(rec_vs_mpc.tolist())
-        all_vs_hold.extend(imp_vs_hold.tolist())
         all_safe.extend(c_safes)
+        all_m_safe.extend(m_safes)
+        all_h_safe.extend(h_safes)
         all_lat.extend(c_lats)
 
     return {
-        "mean_recovery_vs_static_mpc": round(float(np.mean(all_vs_mpc)), 2),
+        "calibration": {
+            "method": "matched_nominal_central_diff",
+            "horizon": 24,
+            "eps": 1e-3,
+            "rtol": 1e-8,
+            "atol": 1e-10,
+        },
+        "mean_recovery_vs_static_mpc": round(float(np.mean(all_valid_vs_mpc)), 2) if all_valid_vs_mpc else None,
         "mean_improvement_vs_hold_pct": round(float(np.mean(all_vs_hold)), 2),
         "safe_pct": round(float(np.mean(all_safe)), 1),
+        "static_mpc_safe_pct": round(float(np.mean(all_m_safe)), 1),
+        "hold_safe_pct": round(float(np.mean(all_h_safe)), 1),
+        "static_mpc_reference_valid_episodes": len(all_valid_vs_mpc),
+        "static_mpc_reference_invalid_episodes": total_mpc_ref_invalid,
+        "static_mpc_worse_than_hold_episodes": total_mpc_worse_than_hold,
+        "total_episodes": total_episodes,
         "mean_lat_ms": round(float(np.mean(all_lat)), 2),
         "plants": per_plant,
     }
@@ -649,6 +1001,7 @@ def run_extreme_mimo_audit(
     audit_seed: int,
     steps: int = 900,
     n_units: int = 12,
+    isolation_tracker: Optional[_IsolationTracker] = None,
 ) -> dict[str, Any]:
     """Evaluate unseen rectangular MIMO sizes (`6x3`, `18x8`, `36x15`) under harsher-than-exam
     disturbances, heavy concurrent faults (0.65), endurance horizon, and blind pairing."""
@@ -698,7 +1051,14 @@ def run_extreme_mimo_audit(
         res_h = PublicRunner(unpaired=unp).run([batch], Hold(), steps=steps)
         res_m = PublicRunner(unpaired=False).run([batch], StaticMPC.from_batch(batch), steps=steps)
         ctl = make_controller()
-        res_c = PublicRunner(unpaired=unp).run([batch], ctl, steps=steps)
+        if isolation_tracker is not None:
+            isolation_tracker.check("fresh", ctl)
+            run_ctl: Any = _IsolationProbeProxy(ctl, isolation_tracker)
+        else:
+            run_ctl = ctl
+        res_c = PublicRunner(unpaired=unp).run([batch], run_ctl, steps=steps)
+        if isolation_tracker is not None:
+            isolation_tracker.check("after_act", ctl)
 
         h_l = res_h.unit_losses.detach().cpu().numpy()
         m_l = res_m.unit_losses.detach().cpu().numpy()
@@ -721,7 +1081,7 @@ def run_extreme_mimo_audit(
         }
         all_vs_mpc.append(float(np.mean(rec_vs_mpc)))
         all_safe.append(float(res_c.safe_pct))
-        del batch, ctl
+        del batch, ctl, run_ctl
         if device.type == "cuda":
             torch.cuda.empty_cache()
 
@@ -745,16 +1105,16 @@ def run_blind_release_audit(
     scipy_episodes: int = 2,
     mimo_steps: int = 900,
     mimo_units: int = 12,
-    check_purity: bool = True,
+    check_isolation: bool = True,
 ) -> dict[str, Any]:
     """Run the complete sealed external blind audit gate and return a structured report."""
     seed = assert_fresh_audit_seed(audit_seed)
     t0 = time.time()
 
-    purity_bad: Optional[str] = None
-    if check_purity:
+    tracker = _IsolationTracker(enabled=check_isolation)
+    if check_isolation:
         ctl0 = make_controller()
-        purity_bad = _contains_forbidden_ref(ctl0)
+        tracker.check("fresh", ctl0)
         del ctl0
 
     ext_res = run_external_scipy_audit(
@@ -762,6 +1122,7 @@ def run_blind_release_audit(
         audit_seed=seed,
         steps=scipy_steps,
         episodes_per_plant=scipy_episodes,
+        isolation_tracker=tracker if check_isolation else None,
     )
     mimo_res = run_extreme_mimo_audit(
         make_controller,
@@ -769,29 +1130,36 @@ def run_blind_release_audit(
         audit_seed=seed,
         steps=mimo_steps,
         n_units=mimo_units,
+        isolation_tracker=tracker if check_isolation else None,
     )
 
-    passed_purity = purity_bad is None if check_purity else None
+    iso_summary = tracker.summary()
+    passed_isolation = iso_summary["no_sim_internal_ref"]
     passed_safety = (ext_res["safe_pct"] >= 80.0) and (mimo_res["safe_pct"] >= 85.0)
     passed_control = (ext_res["mean_improvement_vs_hold_pct"] > 20.0) and (mimo_res["mean_score_vs_static_mpc"] > 0.0)
-    if not check_purity:
+    if not check_isolation:
         verdict = "INCOMPLETE"
-    elif not passed_purity:
-        verdict = "FAIL_PURITY"
+    elif not passed_isolation:
+        verdict = "FAIL_ISOLATION"
     else:
         verdict = "PASS" if passed_safety and passed_control else "WARN_OR_FAIL"
 
     return {
-        "audit_version": "blind-release-audit-v2",
+        "audit_version": "blind-release-audit-v3",
         "configuration": {"scipy_steps": scipy_steps, "scipy_episodes": scipy_episodes,
                           "mimo_steps": mimo_steps, "mimo_units": mimo_units},
         "model": model_name,
         "audit_seed": seed,
         "elapsed_s": round(time.time() - t0, 2),
         "verdict": verdict,
-        "deployment_purity": {
-            "zero_formula_passed": passed_purity,
-            "forbidden_ref": purity_bad,
+        "simulator_isolation": iso_summary,
+        "policy_provenance": {
+            "control_law_audit": "unverified",
+            "note": (
+                "run_blind_release_audit() checks simulator-object isolation only; it does not "
+                "audit source code, weights, or replay equivalence to certify a pure-neural "
+                "or formula-free control law."
+            ),
         },
         "blind_external_scipy_ode": ext_res,
         "blind_extreme_mimo": mimo_res,

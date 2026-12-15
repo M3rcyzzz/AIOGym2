@@ -1,5 +1,5 @@
 {
- "as_of": "2026-12-15T12:20:00+08:00",
+ "as_of": "2026-12-15T12:40:00+08:00",
  "status": {
   "pill": "Public checkpoint · AIO M.2.30M.OmniPlan (30.4M)",
   "pill_zh": "公开权重 · AIO M.2.30M.OmniPlan（3040 万参数）"
@@ -8,7 +8,7 @@
   "finding_title": "AIO M.2.30M.OmniPlan averaged 69.9 vs. 58.6 for Static-model MPC on 7 tracks",
   "finding": "At 30.4M parameters (4.3× smaller than the archived 131M release), AIO M.2.30M.OmniPlan outperformed Static-model MPC on 6 of 7 main AIOGym Bench tracks and matched it on 24×10 (62.0 vs. 62.4). All 6 industrial simulation cases stayed 100% safe (mean 97.7, worst 95.0), blind pairing rose from −11.6 to 61.7 (100% safe), and unseen extreme MIMO topologies up to 36×15 passed the blind audit at 100% safety (mean 69.6).",
   "bottleneck_title": "Two MIT mechanistic cases, 48×20 tails, and one blind ODE case remain open",
-  "bottleneck": "On the 14 MIT mechanistic cases (mean 65.3, median 94.1, 13/14 safe), benzene–toluene column (−100.0) and FCCU (−86.6) still fail. On 48×20, the arithmetic mean (42.4) lags the median (86.8) due to worst-decile units. In the 6-episode SciPy ODE blind audit (83.3% safe), one of two ext_coupled_steam_header episodes tripped, and NeqSim/DWSIM and archived episode replays have not yet been re-recorded on M.2.30M.",
+  "bottleneck": "On the 14 MIT mechanistic cases (mean 65.3, median 94.1, 13/14 safe), benzene–toluene column (−100.0) and FCCU (−86.6) still fail. On 48×20, the arithmetic mean (42.4) lags the median (86.8) due to worst-decile units. In the recalibrated 6-episode SciPy ODE blind audit (blind-release-audit-v3, 69.5% mean recovery vs. Static-model MPC on published standalone inference, 83.3% safe), the unpaired ext_coupled_steam_header episode tripped at step 161, and NeqSim/DWSIM and archived episode replays have not yet been re-recorded on M.2.30M.",
   "next_title": "M.3 OmniFound scales from 31M to 118M with online surprise and belief state",
   "next": "AIO M.2.50M.OmniPlan is continuing past iter 1000 on RTX 5090 (dev-val peak 67.6). Alongside it, the M.3 OmniFound scaling ladder (31M / 76M / 118M) tests whether Layer-0 causal predictive surprise, online fast/slow belief state, and larger width improve hard regimes and generalization—already reaching dev-val 52.5 at iter 280 for 118M vs. 47.8 for 31M at the same iteration."
  },
@@ -16,11 +16,17 @@
   "finding_title": "AIO M.2.30M.OmniPlan 在 7 条主赛道均分 69.9，高于静态模型 MPC（58.6）",
   "finding": "参数量缩至 3040 万（为旧版 131M 的 1/4.3）后，AIO M.2.30M.OmniPlan 在 7 条 AIOGym Bench 主赛道中 6 条高于静态模型 MPC、24×10 持平（62.0 vs 62.4）。6 族工业机理全部零跳停（均分 97.7，最低 95.0）；隐藏配对盲控由 −11.6 升至 61.7（零跳停）；独立盲审中最大至 36×15 的未见极端 MIMO 拓扑全程 100% 安全（均分 69.6）。",
   "bottleneck_title": "2 族 MIT 机理失败、48×20 尾部与 1 次盲审 ODE 跳停仍待攻克",
-  "bottleneck": "14 族 MIT 机理均分 65.3（中位 94.1，13/14 安全），但苯–甲苯塔（−100.0）与 FCCU（−86.6）仍未解决；48×20 均值（42.4）与中位数（86.8）的差距仍由尾部最难 10% 单元拉低；独立 SciPy ODE 盲审（6 回合，安全率 83.3%）中 ext_coupled_steam_header 出现 1/2 次跳停；NeqSim / DWSIM 与页面 5 组交互回放尚未切至 M.2.30M 重录。",
+  "bottleneck": "14 族 MIT 机理均分 65.3（中位 94.1，13/14 安全），但苯–甲苯塔（−100.0）与 FCCU（−86.6）仍未解决；48×20 均值（42.4）与中位数（86.8）的差距仍由尾部最难 10% 单元拉低；校准后的 6 回合 SciPy ODE 盲审（blind-release-audit-v3，公开独立推理路径相对静态模型 MPC 均分 69.5%、安全率 83.3%）中，ext_coupled_steam_header 盲控回合于第 161 步跳停；NeqSim / DWSIM 与页面 5 组交互回放尚未切至 M.2.30M 重录。",
   "next_title": "M.3 OmniFound 以因果预测惊讶与在线信念从 31M 扩展至 118M",
   "next": "RTX 5090 上的 AIO M.2.50M.OmniPlan 已稳步推进过第 1000 轮（dev-val 峰值 67.6）。同时，新一代 AIO M.3 OmniFound（31M / 76M / 118M）在纯神经零公式部署约束下引入第 0 层因果惊讶与快慢在线信念，同轮次扩展优势已显现：第 280 轮 dev-val 上 118M 达 52.5，高于 31M 同轮次的 47.8（31M 至第 320 轮为 50.4）。"
  },
  "timeline": [
+  {
+   "date": "2026-12-15 12:40",
+   "tone": "bad",
+   "text": "Corrected two blind-audit methodology bugs (#364, #365) in blind-release-audit-v3. First, v2's StaticLinearMPC calibration on ext_coupled_steam_header subtracted constant y0 instead of the unperturbed same-time trajectory, injecting a −24.13 drift bias that broke the baseline (loss 235.4) and inflated v2 external recovery to 101.5% (150.0% clip). Switching to matched-time central differences restores StaticLinearMPC (loss 10.96, 100% safe across all 6 episodes; Hflash 7-track StaticMPC was unaffected). Re-running the same AIO M.2.30M.OmniPlan policy_ema weights (audit_seed=987654321) recalibrates external SciPy ODE mean recovery from 101.5% to 69.5% on the published standalone (8f526e90) inference path (48.9% loss cut vs. Hold, 83.3% safe: CSTR 58.3%, multi-evaporator 92.7%, steam header 57.3% [paired 108.8%, unpaired 5.9% with 1 trip at step 161]) and 68.3% at 100% safety on current main AIOM2Controller; overall PASS verdict is unchanged. Second, replaced the misnamed zero_formula_passed field with a multi-stage simulator-object isolation check (init/reset/step) and explicit control_law_audit='unverified' provenance.",
+   "text_zh": "在 blind-release-audit-v3 中修正两项盲审方法学问题（#364、#365）。其一，v2 校准外部 SciPy ODE 的 StaticLinearMPC 时减去固定初值 y0 而非同拍名义轨迹，使蒸汽母管自身漂移放大为 −24.13 假增益，导致对照基准失稳（代价 235.4）并将 v2 恢复率虚高至 101.5%（蒸汽母管截断 150.0%；Hflash 七主赛道 StaticMPC 不受影响）。改为同拍中心差分后，StaticLinearMPC 全程 6/6 安全（蒸汽母管代价降至 10.96）；同一份公开 AIO M.2.30M.OmniPlan（policy_ema，seed=987654321）在公开独立推理路径（8f526e90）上重算的外部 SciPy ODE 平均恢复率为 69.5%（较不动降损 48.9%、安全率 83.3%：CSTR 58.3%、多效蒸发 92.7%、蒸汽母管 57.3% [配对 108.8%、盲控 5.9% 且第 161 步跳停]），在当前 main 的 AIOM2Controller 上为 68.3%（安全率 100%），总体通过结论未翻转。其二，将原误称的 zero_formula_passed 改为覆盖初始化/重置/执行三阶段的仿真对象隔离检查，并将控制律纯神经来源显式标注为未核实（须独立代码与重放审计）。"
+  },
   {
    "date": "2026-12-15 12:15",
    "tone": "good",
@@ -30,8 +36,8 @@
   {
    "date": "2026-12-14 15:40",
    "tone": "good",
-   "text": "Published AIO M.2.30M.OmniPlan (30.4M, row=1080, policy_ema, selected on dev-val) as M3rcyzzz/AIO1 on Hugging Face and ModelScope, superseding archived Stage 15B r50 (131M). On frozen 720-step AIOGym Bench, 7-track main mean reached 69.9 vs. 58.6 for Static-model MPC (+23.5 over 131M): 6 industrial plants 97.7 (100% safe), synth-12x5 83.7, shift-12x5 78.3, 14 MIT plants 65.3 (13/14 safe; btcol −100.0 and fccu −86.6 still open), 24×10 62.0, fault-12x5 60.2, 48×20 42.4 (median 86.8), and blind pairing 61.7 (100% safe, +73.3 over 131M). Passed blind-release-audit-v2 (unseen extreme MIMO up to 36×15: 69.6, 100% safe; 3 unseen SciPy ODE plants: 101.5% recovery vs. MPC, 83.3% safe, zero-formula purity PASS).",
-   "text_zh": "公开发布 AIO M.2.30M.OmniPlan（3040 万参数，第 1080 轮 policy_ema，由 dev-val 选模）至 Hugging Face 与 ModelScope（M3rcyzzz/AIO1），替换归档版 131M（15B r50）。在冻结 720 步 AIOGym Bench 上，7 条主赛道均分达 69.9（高于静态模型 MPC 58.6 达 +11.3 分，较 131M 高 +23.5 分）：6 族工业机理 97.7（零跳停）、标准 12×5 83.7、漂移 78.3、14 族 MIT 机理 65.3（13/14 安全，btcol −100.0 与 fccu −86.6 仍待攻克）、24×10 62.0、故障 60.2、48×20 42.4（中位 86.8）、盲控 61.7（零跳停，较 131M 升 +73.3 分）。同时通过独立封闭盲审 blind-release-audit-v2（未见极端 MIMO 至 36×15 均分 69.6、100% 安全；3 套未见 SciPy ODE 相对 MPC 恢复率 101.5%、安全率 83.3%，零公式纯度通过）。"
+   "text": "Published AIO M.2.30M.OmniPlan (30.4M, row=1080, policy_ema, selected on dev-val) as M3rcyzzz/AIO1 on Hugging Face and ModelScope, superseding archived Stage 15B r50 (131M). On frozen 720-step AIOGym Bench, 7-track main mean reached 69.9 vs. 58.6 for Static-model MPC (+23.5 over 131M): 6 industrial plants 97.7 (100% safe), synth-12x5 83.7, shift-12x5 78.3, 14 MIT plants 65.3 (13/14 safe; btcol −100.0 and fccu −86.6 still open), 24×10 62.0, fault-12x5 60.2, 48×20 42.4 (median 86.8), and blind pairing 61.7 (100% safe, +73.3 over 131M). Passed closed blind audit (unseen extreme MIMO up to 36×15: 69.6, 100% safe; recalibrated v3 3-plant SciPy ODE: 69.5% mean recovery vs. Static-model MPC on standalone inference [68.3% on main], 83.3%–100% safe, simulator-object isolation PASS).",
+   "text_zh": "公开发布 AIO M.2.30M.OmniPlan（3040 万参数，第 1080 轮 policy_ema，由 dev-val 选模）至 Hugging Face 与 ModelScope（M3rcyzzz/AIO1），替换归档版 131M（15B r50）。在冻结 720 步 AIOGym Bench 上，7 条主赛道均分达 69.9（高于静态模型 MPC 58.6 达 +11.3 分，较 131M 高 +23.5 分）：6 族工业机理 97.7（零跳停）、标准 12×5 83.7、漂移 78.3、14 族 MIT 机理 65.3（13/14 安全，btcol −100.0 与 fccu −86.6 仍待攻克）、24×10 62.0、故障 60.2、48×20 42.4（中位 86.8）、盲控 61.7（零跳停，较 131M 升 +73.3 分）。同时通过独立封闭盲审（未见极端 MIMO 至 36×15 均分 69.6、100% 安全；v3 重校准后 3 套外部 SciPy ODE 公开独立路径相对静态模型 MPC 恢复率 69.5% [main 为 68.3%]、安全率 83.3%–100%，仿真对象隔离检查通过）。"
   },
   {
    "date": "2026-12-13 02:04",
@@ -995,8 +1001,8 @@
   "pill_zh": "正在训练 · M.2 50M 与 M.3 三档扩展（31M / 76M / 118M）",
   "title": "AIO M.2.30M.OmniPlan is published; M.3 OmniFound scales across 31M, 76M, and 118M",
   "title_zh": "AIO M.2.30M.OmniPlan 已公开发布；M.3 OmniFound 正跨 31M / 76M / 118M 扩展训练",
-  "text": "Public weights on Hugging Face and ModelScope (M3rcyzzz/AIO1) were updated on 2026-12-14 to AIO M.2.30M.OmniPlan (30.4M, row=1080, policy_ema), which averages 69.9 vs. 58.6 for Static-model MPC across the seven main AIOGym Bench tracks, reaches 61.7 (100% safe) on blind pairing, and passes blind-release-audit-v2. Active training continues on two lines: AIO M.2.50M.OmniPlan on RTX 5090 (past P2 iter 1000, dev-val peak 67.6, quiet 00:00–10:30 CST) and the next-generation pure-neural AIO M.3 OmniFound architecture across 31M (RTX 4090, P2 it320 dev-val 50.4), 76M (Colab G4, P2 it280 dev-val 46.2), and 118M (Colab G4, P2 it280 dev-val 52.5). M.3 scores are in-training dev-val selection metrics, not frozen AIOGym Bench results.",
-  "text_zh": "Hugging Face 与 ModelScope（M3rcyzzz/AIO1）的公开权重已于 2026-12-14 更新为 AIO M.2.30M.OmniPlan（3040 万参数，第 1080 轮 policy_ema）：7 条 AIOGym Bench 主赛道均分 69.9（静态模型 MPC 为 58.6），隐藏配对盲控达 61.7（零跳停），并通过独立封闭盲审 blind-release-audit-v2。当前在训分为两条线：RTX 5090 上的 AIO M.2.50M.OmniPlan（已过 P2 第 1000 轮，dev-val 峰值 67.6，每日 00:00–10:30 静音）与新一代纯神经 AIO M.3 OmniFound 三档扩展——31M（RTX 4090，P2 第 320 轮 dev-val 50.4）、76M（Colab G4，P2 第 280 轮 dev-val 46.2）及 118M（Colab G4，P2 第 280 轮 dev-val 52.5）。注：M.3 分数均为训练期 6 赛道 dev-val 选模指标，尚未上冻结 8 赛道考场。"
+  "text": "Public weights on Hugging Face and ModelScope (M3rcyzzz/AIO1) were updated on 2026-12-14 to AIO M.2.30M.OmniPlan (30.4M, row=1080, policy_ema), which averages 69.9 vs. 58.6 for Static-model MPC across the seven main AIOGym Bench tracks, reaches 61.7 (100% safe) on blind pairing, and passes the recalibrated blind-release-audit-v3. Active training continues on two lines: AIO M.2.50M.OmniPlan on RTX 5090 (past P2 iter 1000, dev-val peak 67.6, quiet 00:00–10:30 CST) and the next-generation pure-neural AIO M.3 OmniFound architecture across 31M (RTX 4090, P2 it320 dev-val 50.4), 76M (Colab G4, P2 it280 dev-val 46.2), and 118M (Colab G4, P2 it280 dev-val 52.5). M.3 scores are in-training dev-val selection metrics, not frozen AIOGym Bench results.",
+  "text_zh": "Hugging Face 与 ModelScope（M3rcyzzz/AIO1）的公开权重已于 2026-12-14 更新为 AIO M.2.30M.OmniPlan（3040 万参数，第 1080 轮 policy_ema）：7 条 AIOGym Bench 主赛道均分 69.9（静态模型 MPC 为 58.6），隐藏配对盲控达 61.7（零跳停），并通过重校准后的独立封闭盲审 blind-release-audit-v3。当前在训分为两条线：RTX 5090 上的 AIO M.2.50M.OmniPlan（已过 P2 第 1000 轮，dev-val 峰值 67.6，每日 00:00–10:30 静音）与新一代纯神经 AIO M.3 OmniFound 三档扩展——31M（RTX 4090，P2 第 320 轮 dev-val 50.4）、76M（Colab G4，P2 第 280 轮 dev-val 46.2）及 118M（Colab G4，P2 第 280 轮 dev-val 52.5）。注：M.3 分数均为训练期 6 赛道 dev-val 选模指标，尚未上冻结 8 赛道考场。"
  },
  "tables": [
   {
@@ -1216,8 +1222,8 @@
    "chart": true,
    "title": "Closed blind release audit · unseen extreme MIMO (900 steps · PASS)",
    "title_zh": "独立封闭盲审 · 未见极端 MIMO 拓扑（900 步 · 通过）",
-   "note": "blind-release-audit-v2 (0% overlap with training or AIOGym Bench; zero-formula purity PASS): unseen extreme MIMO averaged 69.6 vs. Static-model MPC at 100% safety across all 42 units (medians 90.1–96.2; on 18×8 blind, AIO received zero pairing hints while Static-model MPC used true pairing). On 3 unseen external SciPy ODE plants (240 steps × 2), AIO averaged 101.5% recovery vs. Static-model MPC (51.9% loss cut vs. Hold, 43.0 ms/step CPU, 83.3% safe: CSTR 58.2% [100% safe], multi-evaporator 96.2% [100% safe], coupled steam header 150.0% [1/2 trip, AIO loss 36.7 vs. Hold 95.5 and Static-model MPC 235.4]).",
-   "note_zh": "blind-release-audit-v2（与训练池和 AIOGym Bench 零重叠，零公式纯度通过）：4 组未见极端 MIMO 拓扑均分 69.6（对照静态模型 MPC，42 台全程 100% 安全，中位数 90.1–96.2；其中 18×8 盲控组 AIO 零配对提示、静态模型 MPC 已知配对）。另在 3 套未见外部 SciPy ODE 装置（240 步 × 2 回合）上相对静态模型 MPC 平均恢复率 101.5%（较不动降损 51.9%，CPU 43.0 ms/步，安全率 83.3%：串联 CSTR 58.2% [100% 安全]、多效蒸发结垢 96.2% [100% 安全]、耦合蒸汽母管 150.0% [1/2 次跳停，AIO 代价 36.7 vs 不动 95.5、静态模型 MPC 235.4]）。",
+   "note": "blind-release-audit-v3 (0% overlap with training or AIOGym Bench; multi-stage simulator-object isolation PASS, control-law provenance audited separately): unseen extreme MIMO averaged 69.6 vs. Static-model MPC at 100% safety across all 42 units (medians 90.1–96.2; on 18×8 blind, AIO received zero pairing hints while Static-model MPC used true pairing). On 3 unseen external SciPy ODE plants (240 steps × 2, Static-model MPC recalibrated via matched-time central differences so all 6 reference episodes stay 100% safe, superseding v2's inflated 101.5% / 150.0% figures), AIO M.2.30M.OmniPlan averaged 69.5% recovery vs. Static-model MPC on the published standalone (8f526e90) inference path (48.9% loss cut vs. Hold, 83.3% safe: CSTR 58.3% [100% safe], multi-evaporator 92.7% [100% safe], coupled steam header 57.3% [paired 108.8%, loss 1.02 vs. MPC 8.70; unpaired 5.9%, 1 trip at step 161 vs. Hold trip at step 155]). On current main AIOM2Controller (with dual-orientation averaging), external recovery is 68.3% at 100% safety (51.9% loss cut vs. Hold, steam header 102.8%).",
+   "note_zh": "blind-release-audit-v3（与训练池和 AIOGym Bench 零重叠；初始化/重置/执行三阶段仿真对象隔离检查通过，控制律纯神经来源须另行独立审阅）：4 组未见极端 MIMO 拓扑均分 69.6（对照静态模型 MPC，42 台全程 100% 安全，中位数 90.1–96.2；其中 18×8 盲控组 AIO 零配对提示、静态模型 MPC 已知配对）。另在 3 套未见外部 SciPy ODE 装置（240 步 × 2 回合；静态模型 MPC 已改用同拍中心差分重校准，6/6 参照安全有效，替代原 v2 因漂移注入而虚高的 101.5% / 150.0%）上，公开独立推理路径（8f526e90）相对静态模型 MPC 平均恢复率 69.5%（较不动降损 48.9%，安全率 83.3%：串联 CSTR 58.3% [100% 安全]、多效蒸发结垢 92.7% [100% 安全]、耦合蒸汽母管 57.3% [配对 108.8%，代价 1.02 vs MPC 8.70；盲控 5.9%，第 161 步跳停 vs 不动第 155 步跳停]）；当前 main 的 AIOM2Controller 路径为 68.3%、100% 安全（较不动降损 51.9%，蒸汽母管 102.8%）。",
    "cols": [
     [
      "Extreme 6×3 (told, 12)",
@@ -1504,8 +1510,8 @@
   }
  ],
  "exam_note": {
-  "en": "Main tables report the current public release AIO M.2.30M.OmniPlan (30.4M, row=1080, policy_ema, selected on dev-val) on the frozen 720-step AIOGym Bench (0 = Hold, 100 = causal oracle MPC) and the independent blind-release-audit-v2 (unseen SciPy ODE and extreme MIMO). Archived NeqSim/DWSIM results and the five archived episode replays still reflect earlier Stage 15B r50 (131M) and are labeled explicitly. M.3 curves report in-training dev-val scores.",
-  "zh": "主表报告当前公开版 AIO M.2.30M.OmniPlan（3040 万参数，第 1080 轮 policy_ema，由独立 dev-val 选模）在冻结 720 步 AIOGym Bench（0 = 阀门不动，100 = 因果 oracle MPC）及独立封闭盲审 blind-release-audit-v2（未见外部 SciPy ODE 与极端 MIMO）上的实测。NeqSim / DWSIM 外部仿真表与下方 5 组交互回放仍对应归档版 131M（15B r50），文中已单独注明；M.3 曲线为训练期 dev-val 验证分。"
+  "en": "Main tables report the current public release AIO M.2.30M.OmniPlan (30.4M, row=1080, policy_ema, selected on dev-val) on the frozen 720-step AIOGym Bench (0 = Hold, 100 = causal oracle MPC) and the recalibrated independent blind-release-audit-v3 (unseen SciPy ODE and extreme MIMO). Archived NeqSim/DWSIM results and the five archived episode replays still reflect earlier Stage 15B r50 (131M) and are labeled explicitly. M.3 curves report in-training dev-val scores.",
+  "zh": "主表报告当前公开版 AIO M.2.30M.OmniPlan（3040 万参数，第 1080 轮 policy_ema，由独立 dev-val 选模）在冻结 720 步 AIOGym Bench（0 = 阀门不动，100 = 因果 oracle MPC）及重校准后的独立封闭盲审 blind-release-audit-v3（未见外部 SciPy ODE 与极端 MIMO）上的实测。NeqSim / DWSIM 外部仿真表与下方 5 组交互回放仍对应归档版 131M（15B r50），文中已单独注明；M.3 曲线为训练期 dev-val 验证分。"
  },
  "curve": {
   "title": "Archived 131M public lineage (15B r50 [151], frozen)",
