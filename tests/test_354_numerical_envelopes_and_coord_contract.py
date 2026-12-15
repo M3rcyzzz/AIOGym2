@@ -576,3 +576,115 @@ def test_356_joint_cv_mv_cert_high_int64_swapped_order_and_snapshot_epoch():
     assert abs(float(d_p["lo"][0].item()) - 0.5) < 1e-12 and abs(float(d_p["lo"][1].item()) - 0.5) < 1e-12
 
 
+def test_358_basis_transform_diag_invalidation_endpoint_radii_and_unit_isolation():
+    """Verify #358 A (JR invalidation after general basis change) & B (retained endpoint/FIR conversion radii)."""
+    torch.set_num_threads(1)
+
+    # Part A: Verbatim #358 A (k=24, 26; transform vs fresh; quote & rescaled; jr=False & jr=True)
+    T = lambda x: torch.tensor(x, dtype=torch.float64)
+    D = T([[1.0, 0.0], [-1.0, 1.0]])
+    v = T([[0.0, 1.0]])
+    q = T([[1.0]])
+    A0 = T([[[0.0, 0.0]]])
+    m = T([[1.0, 1.0]])
+    for k in (24, 26):
+        z = 2.0 ** (-k)
+        X = T([[0.0, 0.0], [1.0, 1.0], [0.0, z]])
+        Y = T([[0.0], [7.0 / 8.0], [7.0 / 8.0 + (3.0 / 8.0) * z]])
+        U = X @ D.T
+        a = v / (z * z)
+        opt = dict(a_lo=-a, rho=2.0, sigma=2.0 ** (-34))
+
+        for route in ("transform", "fresh"):
+            s = init_phys_second_moment_cache(1, 1, 2)
+            for x, y in zip(X if route == "transform" else U, Y):
+                s = update_phys_second_moment_step(
+                    s, dx_real=x[None], dx_valid=m, mv_mask=m, y_meas=y[None],
+                    cv_known=q, cv_age_steps=0.0 * q, cv_mask=q,
+                )
+            if route == "transform":
+                s = transform_phys_second_moments(s, D_in=D)
+                assert bool(s.diagonal_bound_applicable.item()) is False
+            else:
+                assert bool(s.diagonal_bound_applicable.item()) is True
+
+            for jr in (False, True):
+                for fn in (evaluate_cache_directional_interval, evaluate_rescaled_cache_interval):
+                    w = fn(s, A0, q, v, a, expected_epoch=s.coord_epoch, use_jeannerod_rump=jr, **opt)
+                    lo_v, hi_v = float(w["lo"].item()), float(w["hi"].item())
+                    assert lo_v <= 3.0 / 8.0 <= hi_v
+                    assert lo_v <= 7.0 / 16.0
+                    if route == "transform" and k == 26:
+                        assert bool(w["valid"].item()) is False
+                        assert lo_v <= -2.0 and hi_v >= 2.0
+                    if route == "fresh":
+                        assert bool(w["valid"].item()) is True and bool(w["can_contract"].item()) is True
+
+    # Part B: Verbatim #358 B (k=27 -> 3/8, k=28 -> 15/32 endpoint conversion rounding)
+    u1 = torch.ones((1, 1), dtype=torch.float64)
+    for k in (27, 28):
+        e = 1 + Fraction(1, 2**k)
+        old = e
+        y_val = 1 + Fraction(1, 2 ** (k - 1)) + Fraction(1, 2**52)
+        x_val = Fraction(1, 2**51)
+        truth = float((y_val - e * old) / x_val)
+
+        s = init_phys_second_moment_cache(1, 1, 1)
+        s = update_phys_second_moment_step(
+            s, dx_real=u1 * 0.0, dx_valid=u1, mv_mask=u1, y_meas=u1 * float(old),
+            cv_known=u1, cv_age_steps=u1 * 0.0, cv_mask=u1,
+        )
+        s = transform_phys_second_moments(s, E_out=u1 * float(e))
+        assert float(s.r_prev_y.item()) > 0.0
+        assert bool(s.diagonal_bound_applicable.item()) is False
+        # Verify snapshot/clone preserves conversion radius & applicability flag
+        s_cl = s.clone()
+        assert torch.equal(s_cl.r_prev_y, s.r_prev_y)
+        assert torch.equal(s_cl.diagonal_bound_applicable, s.diagonal_bound_applicable)
+
+        s = update_phys_second_moment_step(
+            s, dx_real=u1 * float(x_val), dx_valid=u1, mv_mask=u1, y_meas=u1 * float(y_val),
+            cv_known=u1, cv_age_steps=u1 * 0.0, cv_mask=u1,
+        )
+        a_b = u1 / float(x_val * x_val)
+        for jr in (False, True):
+            w = evaluate_cache_directional_interval(
+                s, (u1 * 0.0)[:, :, None], u1, u1, a_b, a_lo=-a_b,
+                expected_epoch=s.coord_epoch, rho=2.0, sigma=0.0, use_jeannerod_rump=jr,
+            )
+            assert float(w["lo"].item()) <= truth <= float(w["hi"].item())
+            assert float(w["lo"].item()) <= 7.0 / 16.0
+
+        # Clean boundary reset restores diagonal_bound_applicable=True!
+        s_rst = update_phys_second_moment_step(
+            s, dx_real=u1 * 0.0, dx_valid=u1, mv_mask=u1, y_meas=u1 * 0.0,
+            cv_known=u1, cv_age_steps=u1 * 0.0, cv_mask=u1,
+            boundary_reset=torch.tensor([True]),
+        )
+        assert bool(s_rst.diagonal_bound_applicable.item()) is True
+        assert float(s_rst.r_prev_y.item()) == 0.0
+
+    # Part C: Per-unit isolation in batched transform (unit 0 shear vs unit 1 signed permutation!)
+    s2 = init_phys_second_moment_cache(2, 1, 2)
+    z = 2.0 ** (-26)
+    X_u = T([[0.0, 0.0], [1.0, 1.0], [0.0, z]])
+    Y_u = T([[0.0], [7.0 / 8.0], [7.0 / 8.0 + (3.0 / 8.0) * z]])
+    D_batch = torch.stack([D, T([[0.0, -1.0], [1.0, 0.0]])], dim=0)  # unit 0 shear, unit 1 exact signed perm!
+    for x, y in zip(X_u, Y_u):
+        s2 = update_phys_second_moment_step(
+            s2, dx_real=x[None].expand(2, -1), dx_valid=m.expand(2, -1), mv_mask=m.expand(2, -1),
+            y_meas=y[None].expand(2, -1), cv_known=q.expand(2, -1), cv_age_steps=0.0 * q.expand(2, -1),
+            cv_mask=q.expand(2, -1),
+        )
+    s2_tr = transform_phys_second_moments(s2, D_in=D_batch)
+    assert s2_tr.diagonal_bound_applicable.tolist() == [False, True]
+    rep_mix = evaluate_cache_directional_interval(
+        s2_tr, A0.expand(2, -1, -1), q.expand(2, -1), v.expand(2, -1),
+        (v / (z * z)).expand(2, -1), a_lo=-(v / (z * z)).expand(2, -1),
+        rho=2.0, sigma=2.0 ** (-34), use_jeannerod_rump=True,
+    )
+    assert rep_mix["diagonal_bound_used"].tolist() == [False, True]
+    assert rep_mix["valid"].tolist() == [False, False]  # both safely reject k=26 without false certification!
+
+
+
