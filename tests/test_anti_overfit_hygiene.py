@@ -19,6 +19,7 @@ from aio.blind_audit import (
     _make_ext_coupled_steam_header,
     _make_ext_fouling_multi_evap,
     assert_fresh_audit_seed,
+    canonical_tensor_sha256,
     run_blind_release_audit,
     run_external_scipy_audit,
 )
@@ -1128,3 +1129,75 @@ def test_blind_audit_368_static_mpc_free_response_tail_and_saturated_du_accounti
     for pdata in ext["plants"].values():
         assert "pos_sat_steps" in pdata["episodes"][0]["static_mpc"]
         assert "pos_sat_steps" in pdata["episodes"][0]["model"]
+
+
+def test_blind_audit_371_provenance_tensor_sha_and_zero_evidence_split():
+    """Issue #371: Canonical FP32 tensor SHA256 must be container/order-independent, reports must carry
+    runtime provenance, and paired vs. zero-directional-evidence blind episodes must be reported separately."""
+    prev_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        t1 = torch.tensor([[1.0, -2.5], [0.25, 3.0]], dtype=torch.float32)
+        t2 = torch.tensor([0.5, -0.75, 4.0], dtype=torch.float32)
+        sha_a, n_a, p_a = canonical_tensor_sha256({"b": t2, "a": t1})
+        sha_b, n_b, p_b = canonical_tensor_sha256({"a": t1.to(torch.float64), "b": t2.clone()})
+        assert sha_a == sha_b and len(sha_a) == 64
+        assert n_a == n_b == 2 and p_a == p_b == 7
+
+        # Odd-equivariant AIOM2Controller on centered zero-evidence blind steam_header outputs exact 0
+        # at threads=1, whereas a controlled non-centered offset or weak prior breaks symmetry cleanly.
+        torch.manual_seed(371)
+        tiny_pol = AIOM2Net(d=16, n_layers=1, n_heads=2, d_pair=8, n_plan_iters=1, window=8, lags=(1, 2), max_lag=2).eval()
+        steam = _make_ext_coupled_steam_header()
+        r_sym = blind_audit._run_external_episode(
+            steam,
+            "model",
+            ctl=AIOM2Controller(tiny_pol, device=torch.device("cpu"), amp=False),
+            mpc_ref=None,
+            rng_seed=99903086479,
+            steps=24,
+            unpaired=True,
+        )
+        assert r_sym["max_abs_action"] == 0.0
+        assert r_sym["first_any_nonzero_step"] is None
+        assert r_sym["first_nonzero_action_step"] is None
+
+        # Controlled small offset breaks reflection symmetry cleanly (u0 != midpoint -> moves at step 0!)
+        u_off = steam.u0.copy()
+        u_off[0] = 0.55
+        r_off = blind_audit._run_external_episode(
+            replace(steam, u0=u_off),
+            "model",
+            ctl=AIOM2Controller(tiny_pol, device=torch.device("cpu"), amp=False),
+            mpc_ref=None,
+            rng_seed=99903086479,
+            steps=12,
+            unpaired=True,
+        )
+        assert r_off["first_nonzero_action_step"] == 0 and r_off["max_abs_action"] > 1e-4
+
+        # Full audit report emits runtime provenance and explicit paired / unpaired / zero_directional_evidence splits
+        rep = run_blind_release_audit(
+            lambda: AIOM2Controller(tiny_pol, device=torch.device("cpu"), amp=False),
+            model_name="tiny-m2-371",
+            audit_seed=184_001_371,
+            device=torch.device("cpu"),
+            scipy_steps=16,
+            scipy_episodes=2,
+            mimo_steps=16,
+            mimo_units=2,
+            check_isolation=True,
+        )
+        assert rep["runtime"]["cpu_threads"] == 1
+        assert rep["runtime"]["torch_version"] == torch.__version__
+        assert "AIOM2Controller" in rep["runtime"]["controller_class"]
+        ext = rep["blind_external_scipy_ode"]
+        assert ext["paired_summary"]["episodes"] == 3
+        assert ext["unpaired_summary"]["episodes"] == 3
+        assert ext["zero_directional_evidence_summary"]["episodes"] == 3
+        for pdata in ext["plants"].values():
+            assert pdata["episodes"][0]["zero_directional_evidence"] is False
+            assert pdata["episodes"][1]["zero_directional_evidence"] is True
+            assert "first_nonzero_action_step" in pdata["episodes"][1]["model"]
+    finally:
+        torch.set_num_threads(prev_threads)

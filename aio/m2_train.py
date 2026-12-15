@@ -105,6 +105,7 @@ from aio.m2_net import (
     clone_expand_policy_state_m2,
     encode_public_obs_m2,
     encode_public_obs_m2_dual,
+    flip_mv_feat_m2,
     resolve_mv_unit_slew,
     save_aio_m2_ckpt,
     snapshot_policy_state_m2,
@@ -883,6 +884,88 @@ def _equivariant_probe_action(
     step_tied = rank_tied[ar, rank_idx] & has_act
     a_pr[ar[has_act], slots[has_act]] = sgn_pr
     return a_pr * mm, step_tied
+
+
+def _mv_step_sign_reflection_broken(
+    mv_seq: torch.Tensor,
+    pair_seq: torch.Tensor,
+    mm_seq: torch.Tensor,
+    dual_seq: torch.Tensor,
+    *,
+    pair_is_signed: bool = True,
+    mv_dur_seq: Optional[torch.Tensor] = None,
+    mv_duv_seq: Optional[torch.Tensor] = None,
+    tol: float = 1e-5,
+) -> torch.Tensor:
+    """Return `(..., T, nmv)` bool marking where MV column `j` breaks single-column sign reflection `R_j` (#372).
+
+    Under single-MV reflection `R_j` (flipping MV `j`'s sign while holding all CVs and other MVs fixed),
+    step `t` is reflection-invariant for active MV `j` iff:
+      1. `dual_seq[..., t, j]` is True (no 1-D `gain_sign` prior on MV `j`);
+      2. `|flip_mv_feat_m2(mv_seq) - mv_seq| <= tol` across ALL features of MV `j` (position, headrooms,
+         previous command/proposal `pa_can`, realized readback gap, saturation);
+      3. if `pair_is_signed`, `|pair_seq[..., t, :, j]| <= tol` across all CV rows (no signed 2-D edge);
+      4. if `mv_dur_seq` is present, realized displacement `mv_du_real` is invalid or `|mv_du_real| <= tol`.
+    """
+    mv_f = mv_seq.detach().float()
+    mm_b = mm_seq.detach().float() > 0.5
+    dual_b = dual_seq.detach().to(device=mv_f.device, dtype=torch.bool) & mm_b
+    feat_asym = (flip_mv_feat_m2(mv_f) - mv_f).abs().amax(dim=-1) > float(tol)
+    if pair_is_signed:
+        pair_asym = pair_seq.detach().float().abs().amax(dim=-2) > float(tol)
+    else:
+        pair_asym = torch.zeros_like(feat_asym)
+    if mv_dur_seq is not None:
+        dur_f = mv_dur_seq.detach().float()
+        if mv_duv_seq is not None:
+            duv_b = mv_duv_seq.detach().to(device=dur_f.device, dtype=torch.bool)
+            dur_asym = duv_b & (dur_f.abs() > float(tol))
+        else:
+            dur_asym = dur_f.abs() > float(tol)
+    else:
+        dur_asym = torch.zeros_like(feat_asym)
+    step_invariant = dual_b & (~feat_asym) & (~pair_asym) & (~dur_asym)
+    return ~step_invariant
+
+
+def _mv_reflection_unlearnable_awr_mask(
+    mv_win: torch.Tensor,
+    pair_win: torch.Tensor,
+    mm_win: torch.Tensor,
+    dual_win: torch.Tensor,
+    a_tgt_win: torch.Tensor,
+    *,
+    pair_is_signed: bool = True,
+    mv_dur_win: Optional[torch.Tensor] = None,
+    mv_duv_win: Optional[torch.Tensor] = None,
+    prefix_broken: Optional[torch.Tensor] = None,
+    tol: float = 1e-5,
+    act_tol: float = 1e-6,
+) -> torch.Tensor:
+    """Return `(Bf, H_f, nmv)` bool of unlearnable nonzero deterministic AWR targets under `R_j` (#372).
+
+    An active MV entry `(b, t, j)` is strictly reflection-invariant across the ENTIRE history `0..k0+t`
+    iff `prefix_broken[b, j]` is False AND no step `s <= t` breaks `R_j`. Under any deterministic
+    odd-equivariant policy, `pi_j(h) = -pi_j(h) = 0` and `grad_theta pi_j(h) = 0`; any nonzero
+    deterministic target `|a_tgt[b, t, j]| > act_tol` on that `[unit, time, MV]` entry is excluded
+    from BOTH AWR numerator and denominator without masking learnable MVs on the same step.
+    """
+    step_broken = _mv_step_sign_reflection_broken(
+        mv_win,
+        pair_win,
+        mm_win,
+        dual_win,
+        pair_is_signed=pair_is_signed,
+        mv_dur_seq=mv_dur_win,
+        mv_duv_seq=mv_duv_win,
+        tol=tol,
+    )
+    cum_broken = torch.cumsum(step_broken.long(), dim=1) > 0
+    if prefix_broken is not None:
+        cum_broken = cum_broken | prefix_broken.to(device=cum_broken.device, dtype=torch.bool)[:, None, :]
+    mm_b = mm_win.detach().float() > 0.5
+    tgt_nz = a_tgt_win.detach().float().abs() > float(act_tol)
+    return (~cum_broken) & mm_b & tgt_nz
 
 
 def _score_and_select_tree_branches_m2(
@@ -2086,6 +2169,67 @@ def collect_base_and_tree_m2(
             torch.ones((Bf, H_f), dtype=torch.float32),
         )
 
+        # Per-[unit, time, MV] single-column sign-reflection unlearnability mask across ALL winning
+        # branches (g6 probe AND stochastic PPO branches) over full prefix + branch history (#372).
+        br_mv_4d = br_mv.reshape(Bf, K_pol, H_f, nmv, mv_dim_pol)
+        br_pair_4d = br_pair.reshape(Bf, K_pol, H_f, ncv, nmv)
+        br_mm_4d = br_mm.reshape(Bf, K_pol, H_f, nmv)
+        br_dual_4d = br_dual.reshape(Bf, K_pol, H_f, nmv)
+        br_aexec_4d = br_aexec.reshape(Bf, K_pol, H_f, nmv)
+        br_mv_dur_4d = br_mv_dur.reshape(Bf, K_pol, H_f, nmv)
+        br_mv_duv_4d = br_mv_duv.reshape(Bf, K_pol, H_f, nmv)
+        ar_bf_loc = torch.arange(Bf, dtype=torch.long)
+        bg_safe_loc = best_g.clamp(0, max(0, K_pol - 1))
+        if k0 > 0:
+            pref_br_t = _mv_step_sign_reflection_broken(
+                mv_obs_seq[idx_b, :k0],
+                pair_seq[idx_b, :k0],
+                mm_seq[idx_b, :k0],
+                dual_mv_seq[idx_b, :k0],
+                pair_is_signed=ep_pair_is_signed,
+                mv_dur_seq=mv_du_real_seq[idx_b, :k0],
+                mv_duv_seq=mv_du_real_valid_seq[idx_b, :k0],
+            ).any(dim=1)
+        else:
+            pref_br_t = torch.zeros((Bf, nmv), dtype=torch.bool)
+        refl_unlearn_mv = _mv_reflection_unlearnable_awr_mask(
+            br_mv_4d[ar_bf_loc, bg_safe_loc],
+            br_pair_4d[ar_bf_loc, bg_safe_loc],
+            br_mm_4d[ar_bf_loc, bg_safe_loc],
+            br_dual_4d[ar_bf_loc, bg_safe_loc],
+            br_aexec_4d[ar_bf_loc, bg_safe_loc],
+            pair_is_signed=ep_pair_is_signed,
+            mv_dur_win=br_mv_dur_4d[ar_bf_loc, bg_safe_loc],
+            mv_duv_win=br_mv_duv_4d[ar_bf_loc, bg_safe_loc],
+            prefix_broken=pref_br_t,
+        )
+        awr_mv_mask = torch.where(
+            refl_unlearn_mv,
+            torch.zeros((Bf, H_f, nmv), dtype=torch.float32),
+            torch.ones((Bf, H_f, nmv), dtype=torch.float32),
+        )
+        # Diagnostic frequency & weight-mass counters (mech/synth, step0 vs later, per winning branch)
+        eff_refl_m = refl_unlearn_mv & (awr_t_mask[:, :, None] > 0.5) & (awr_w > 0.0)[:, None, None] & alive_pol[ar_bf_loc, bg_safe_loc][:, :, None]
+        refl_w_map = (awr_w * gap_w)[:, None, None] * t_credit_w[None, :H_f, None] * eff_refl_m.float()
+        by_branch_cnt: dict[int, int] = {}
+        by_branch_w: dict[int, float] = {}
+        for li in range(Bf):
+            c_i = int(eff_refl_m[li].sum().item())
+            if c_i > 0:
+                bg_i = int(best_g[li].item())
+                by_branch_cnt[bg_i] = by_branch_cnt.get(bg_i, 0) + c_i
+                by_branch_w[bg_i] = by_branch_w.get(bg_i, 0.0) + float(refl_w_map[li].sum().item())
+        refl_awr_stats = {
+            "is_mech": bool(is_mech),
+            "k0": int(k0),
+            "masked_elems": int(eff_refl_m.sum().item()),
+            "masked_step0_elems": int(eff_refl_m[:, 0, :].sum().item()) if H_f > 0 else 0,
+            "masked_later_elems": int(eff_refl_m[:, 1:, :].sum().item()) if H_f > 1 else 0,
+            "masked_weight_mass": float(refl_w_map.sum().item()),
+            "by_branch_elems": by_branch_cnt,
+            "by_branch_weight_mass": by_branch_w,
+        }
+
         oracle_gap_vals.append(float((J_det - J_orc).mean().item()))
         win_rate_vals.append(float(won.float().mean().item()))
 
@@ -2114,16 +2258,16 @@ def collect_base_and_tree_m2(
                 "cv_frame_id": br_cv_frame.reshape(Bf, K_pol, H_f, ncv),
                 "cv_age": br_cv_age.reshape(Bf, K_pol, H_f, ncv),
                 "mv_ach_known": br_mv_ak.reshape(Bf, K_pol, H_f, nmv),
-                "mv_du_real": br_mv_dur.reshape(Bf, K_pol, H_f, nmv),
-                "mv_du_real_valid": br_mv_duv.reshape(Bf, K_pol, H_f, nmv),
-                "mv_obs": br_mv.reshape(Bf, K_pol, H_f, nmv, mv_dim_pol),
-                "pair": br_pair.reshape(Bf, K_pol, H_f, ncv, nmv),
+                "mv_du_real": br_mv_dur_4d,
+                "mv_du_real_valid": br_mv_duv_4d,
+                "mv_obs": br_mv_4d,
+                "pair": br_pair_4d,
                 "cm": br_cm.reshape(Bf, K_pol, H_f, ncv),
-                "mm": br_mm.reshape(Bf, K_pol, H_f, nmv),
-                "dual_mv": br_dual.reshape(Bf, K_pol, H_f, nmv),
+                "mm": br_mm_4d,
+                "dual_mv": br_dual_4d,
                 "s_sign": br_s_sign.reshape(Bf, K_pol, H_f, nmv),
                 "a_raw": br_araw.reshape(Bf, K_pol, H_f, nmv),
-                "a_exec": br_aexec.reshape(Bf, K_pol, H_f, nmv),
+                "a_exec": br_aexec_4d,
                 "u_cmd": br_u_cmd.reshape(Bf, K_pol, H_f, nmv),
                 "xv_real": br_xv_real.reshape(Bf, K_pol, H_f, nmv),
                 "old_lp": br_oldlp.reshape(Bf, K_pol, H_f),
@@ -2134,8 +2278,11 @@ def collect_base_and_tree_m2(
                 "best_g": best_g,
                 "awr_w": awr_w,
                 "awr_t_mask": awr_t_mask,
+                "awr_mv_mask": awr_mv_mask,
                 "hyb_probe_mask": hyb_probe_steps_mask.cpu(),
                 "hyb_tied_mask": hyb_tied_cpu,
+                "refl_unlearn_mask": refl_unlearn_mv,
+                "refl_awr_stats": refl_awr_stats,
                 "gap_w": gap_w,
             }
         )
@@ -3246,8 +3393,12 @@ def train_tree_rl_step_m2(
             awr_tm_all = r["awr_t_mask"][:, :eval_len].to(device="cpu", dtype=torch.float32)
         else:
             awr_tm_all = torch.ones((Bf, eval_len), dtype=torch.float32)
+        if "awr_mv_mask" in r:
+            awr_mvm_all = r["awr_mv_mask"][:, :eval_len].to(device="cpu", dtype=torch.float32)
+        else:
+            awr_mvm_all = torch.ones_like(awr_mm_all)
         awr_denom_global = _norm_den(
-            float(((awr_w_all * gap_w_all)[:, None, None] * (t_cw_cpu[None, :] * awr_tm_all)[:, :, None] * awr_mm_all).sum().item())
+            float(((awr_w_all * gap_w_all)[:, None, None] * (t_cw_cpu[None, :] * awr_tm_all)[:, :, None] * awr_mvm_all * awr_mm_all).sum().item())
         )
         kl_mask_all = mm_alive_all_cpu * unit_br_active[:, :, None, None].float()
         kl_denom_global = _norm_den(float(kl_mask_all.sum().item()))
@@ -3276,6 +3427,7 @@ def train_tree_rl_step_m2(
             best_g = best_g_all[u0:u1].to(device=device, dtype=torch.long)
             awr_w = awr_w_all[u0:u1].to(device=device, dtype=torch.float32)
             awr_tm_u = awr_tm_all[u0:u1].to(device=device, dtype=torch.float32)
+            awr_mvm_u = awr_mvm_all[u0:u1].to(device=device, dtype=torch.float32)
             ub_u = unit_br_active[u0:u1]
 
             active_gs = [g_i for g_i in range(K_pol) if bool(ub_u[:, g_i].any().item())]
@@ -3652,7 +3804,12 @@ def train_tree_rl_step_m2(
                         wi = torch.tensor(win_u, device=device, dtype=torch.long)
                         gi = torch.tensor(win_loc, device=device, dtype=torch.long)
                         mm_win = b_mm[wi, gi]
-                        w_win = (awr_w[wi] * gap_w[wi])[:, None, None] * (t_cw[None, :] * awr_tm_u[wi])[:, :, None] * mm_win
+                        w_win = (
+                            (awr_w[wi] * gap_w[wi])[:, None, None]
+                            * (t_cw[None, :] * awr_tm_u[wi])[:, :, None]
+                            * awr_mvm_u[wi]
+                            * mm_win
+                        )
                         if float(w_win.sum().item()) > 0.0:
                             a_det_win = torch.tanh(mu[wi, gi]) * mm_win
                             a_tgt_win = _safe_zero(

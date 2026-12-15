@@ -33,7 +33,7 @@ import math
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Mapping, Optional
 
 import numpy as np
 import torch
@@ -51,6 +51,25 @@ from hflash.control.baselines import Hold, StaticMPC
 from hflash.core.types import ProcessBatch, SimState
 from hflash.plants.prior import Menu
 from hflash.protocol.obs import Obs, PublicSpec, make_spec
+
+
+def canonical_tensor_sha256(state_dict: Mapping[str, torch.Tensor]) -> tuple[str, int, int]:
+    """Compute container-independent canonical FP32 tensor SHA256 across sorted `state_dict` keys (#371).
+
+    For each key in `sorted(state_dict.keys())`, hashes compact JSON `[key, list(shape)] + "\\n"`
+    followed by C-order little-endian float32 bytes. Returns `(sha256_hex, n_tensors, n_params)`.
+    """
+    digest = hashlib.sha256()
+    n_tensors = 0
+    n_params = 0
+    for key in sorted(state_dict.keys()):
+        t = state_dict[key].detach().cpu().to(torch.float32).contiguous()
+        header = json.dumps([str(key), list(t.shape)], separators=(",", ":")) + "\n"
+        digest.update(header.encode("utf-8"))
+        digest.update(t.numpy().astype("<f4", copy=False).tobytes(order="C"))
+        n_tensors += 1
+        n_params += int(t.numel())
+    return digest.hexdigest(), n_tensors, n_params
 
 
 # ==============================================================================
@@ -745,6 +764,9 @@ def _run_external_episode(
     loss_sum = 0.0
     tv_sum = 0.0
     pos_sat_steps = 0
+    max_abs_action = 0.0
+    first_any_nonzero_step: Optional[int] = None
+    first_nonzero_action_step: Optional[int] = None
     tripped = False
     first_trip_step: Optional[int] = None
     trip_reason: Optional[str] = None
@@ -814,6 +836,13 @@ def _run_external_episode(
                     loss_sum += FAIL_LOSS
                     continue
                 act_can = np.clip(act_np[inv_mv_perm], -1.0, 1.0)
+                step_max_act = float(np.max(np.abs(act_can))) if act_can.size > 0 else 0.0
+                if step_max_act > max_abs_action:
+                    max_abs_action = step_max_act
+                if first_any_nonzero_step is None and step_max_act > 0.0:
+                    first_any_nonzero_step = int(k)
+                if first_nonzero_action_step is None and step_max_act > 1e-6:
+                    first_nonzero_action_step = int(k)
                 du = act_can * spec.slew
             lat_ms.append((time.perf_counter() - t_a0) * 1000.0)
 
@@ -878,6 +907,9 @@ def _run_external_episode(
         "first_trip_step": first_trip_step,
         "trip_reason": trip_reason,
         "pos_sat_steps": int(pos_sat_steps),
+        "max_abs_action": float(max_abs_action),
+        "first_any_nonzero_step": first_any_nonzero_step,
+        "first_nonzero_action_step": first_nonzero_action_step,
         "tv": float(tv_sum / float(steps)),
         "lat_ms": float(np.mean(lat_ms)) if lat_ms else 0.0,
     }
@@ -911,6 +943,7 @@ def run_external_scipy_audit(
     total_episodes = 0
     total_mpc_worse_than_hold = 0
     total_mpc_ref_invalid = 0
+    all_ep_records: list[dict[str, Any]] = []
 
     for pi, spec in enumerate(plants):
         mpc_ref = (
@@ -969,38 +1002,43 @@ def run_external_scipy_audit(
             plant_imps.append(ep_imp)
             all_vs_hold.append(ep_imp)
 
-            ep_records.append(
-                {
-                    "episode_seed": ep_seed,
-                    "unpaired": unp,
-                    "hold": {
-                        "loss": round(h_loss, 3),
-                        "safe": r_h["safe"],
-                        "first_trip_step": r_h["first_trip_step"],
-                        "trip_reason": r_h["trip_reason"],
-                    },
-                    "static_mpc": {
-                        "loss": round(m_loss, 3),
-                        "safe": r_m["safe"],
-                        "pos_sat_steps": r_m["pos_sat_steps"],
-                        "first_trip_step": r_m["first_trip_step"],
-                        "trip_reason": r_m["trip_reason"],
-                    },
-                    "model": {
-                        "loss": round(c_loss, 3),
-                        "safe": r_c["safe"],
-                        "pos_sat_steps": r_c["pos_sat_steps"],
-                        "tv": round(r_c["tv"], 4),
-                        "lat_ms": round(r_c["lat_ms"], 2),
-                        "first_trip_step": r_c["first_trip_step"],
-                        "trip_reason": r_c["trip_reason"],
-                    },
-                    "static_mpc_reference_valid": ref_valid,
-                    "static_mpc_worse_than_hold": mpc_worse,
-                    "recovery_vs_static_mpc": round(ep_rec, 2) if ep_rec is not None else None,
-                    "improvement_vs_hold_pct": round(ep_imp, 2),
-                }
-            )
+            zero_dir_ev = bool(unp and np.allclose(spec.u0, 0.5 * (spec.u_lo + spec.u_hi), atol=1e-12))
+            ep_rec_obj = {
+                "episode_seed": ep_seed,
+                "unpaired": unp,
+                "zero_directional_evidence": zero_dir_ev,
+                "hold": {
+                    "loss": round(h_loss, 3),
+                    "safe": r_h["safe"],
+                    "first_trip_step": r_h["first_trip_step"],
+                    "trip_reason": r_h["trip_reason"],
+                },
+                "static_mpc": {
+                    "loss": round(m_loss, 3),
+                    "safe": r_m["safe"],
+                    "pos_sat_steps": r_m["pos_sat_steps"],
+                    "first_trip_step": r_m["first_trip_step"],
+                    "trip_reason": r_m["trip_reason"],
+                },
+                "model": {
+                    "loss": round(c_loss, 3),
+                    "safe": r_c["safe"],
+                    "pos_sat_steps": r_c["pos_sat_steps"],
+                    "max_abs_action": round(r_c["max_abs_action"], 6),
+                    "first_any_nonzero_step": r_c["first_any_nonzero_step"],
+                    "first_nonzero_action_step": r_c["first_nonzero_action_step"],
+                    "tv": round(r_c["tv"], 4),
+                    "lat_ms": round(r_c["lat_ms"], 2),
+                    "first_trip_step": r_c["first_trip_step"],
+                    "trip_reason": r_c["trip_reason"],
+                },
+                "static_mpc_reference_valid": ref_valid,
+                "static_mpc_worse_than_hold": mpc_worse,
+                "recovery_vs_static_mpc": round(ep_rec, 2) if ep_rec is not None else None,
+                "improvement_vs_hold_pct": round(ep_imp, 2),
+            }
+            ep_records.append(ep_rec_obj)
+            all_ep_records.append(ep_rec_obj)
 
         h_arr, m_arr, c_arr = np.asarray(h_losses), np.asarray(m_losses), np.asarray(c_losses)
         plant_mpc_worse = sum(1 for e in ep_records if e["static_mpc_worse_than_hold"])
@@ -1030,6 +1068,28 @@ def run_external_scipy_audit(
         all_h_safe.extend(h_safes)
         all_lat.extend(c_lats)
 
+    def _subset_summary(subset: list[dict[str, Any]]) -> dict[str, Any]:
+        if not subset:
+            return {
+                "episodes": 0,
+                "mean_recovery_vs_static_mpc": None,
+                "mean_improvement_vs_hold_pct": None,
+                "safe_pct": None,
+            }
+        v_recs = [float(e["recovery_vs_static_mpc"]) for e in subset if e["static_mpc_reference_valid"]]
+        imps = [float(e["improvement_vs_hold_pct"]) for e in subset]
+        safes = [float(e["model"]["safe"]) for e in subset]
+        return {
+            "episodes": len(subset),
+            "mean_recovery_vs_static_mpc": round(float(np.mean(v_recs)), 2) if v_recs else None,
+            "mean_improvement_vs_hold_pct": round(float(np.mean(imps)), 2),
+            "safe_pct": round(float(np.mean(safes)), 1),
+        }
+
+    paired_eps = [e for e in all_ep_records if not e["unpaired"]]
+    unpaired_eps = [e for e in all_ep_records if e["unpaired"]]
+    zero_dir_eps = [e for e in all_ep_records if e["zero_directional_evidence"]]
+
     return {
         "calibration": {
             "method": "matched_nominal_central_diff",
@@ -1052,6 +1112,9 @@ def run_external_scipy_audit(
         "static_mpc_pos_sat_episodes": sum(p["static_mpc_pos_sat_episodes"] for p in per_plant.values()),
         "static_mpc_pos_sat_steps": sum(p["static_mpc_pos_sat_steps"] for p in per_plant.values()),
         "total_episodes": total_episodes,
+        "paired_summary": _subset_summary(paired_eps),
+        "unpaired_summary": _subset_summary(unpaired_eps),
+        "zero_directional_evidence_summary": _subset_summary(zero_dir_eps),
         "mean_lat_ms": round(float(np.mean(all_lat)), 2),
         "plants": per_plant,
     }
@@ -1179,10 +1242,11 @@ def run_blind_release_audit(
     t0 = time.time()
 
     tracker = _IsolationTracker(enabled=check_isolation)
+    ctl0 = make_controller()
+    ctl_cls_name = f"{type(ctl0).__module__}.{type(ctl0).__qualname__}"
     if check_isolation:
-        ctl0 = make_controller()
         tracker.check("fresh", ctl0)
-        del ctl0
+    del ctl0
 
     ext_res = run_external_scipy_audit(
         make_controller,
@@ -1215,6 +1279,13 @@ def run_blind_release_audit(
         "audit_version": "blind-release-audit-v3",
         "configuration": {"scipy_steps": scipy_steps, "scipy_episodes": scipy_episodes,
                           "mimo_steps": mimo_steps, "mimo_units": mimo_units},
+        "runtime": {
+            "torch_version": torch.__version__,
+            "device": str(device),
+            "cpu_threads": int(torch.get_num_threads()),
+            "interop_threads": int(torch.get_num_interop_threads()),
+            "controller_class": ctl_cls_name,
+        },
         "model": model_name,
         "audit_seed": seed,
         "elapsed_s": round(time.time() - t0, 2),
@@ -1284,8 +1355,15 @@ def main(argv: Optional[list[str]] = None) -> int:
         mimo_steps=args.mimo_steps,
         mimo_units=args.mimo_units,
     )
-    report["checkpoint"] = {"sha256": digest.hexdigest(), "arch": args.arch,
-                            "weights": "policy_ema" if using_ema else "policy"}
+    t_sha256, n_tensors, n_params = canonical_tensor_sha256(pol.state_dict())
+    report["checkpoint"] = {
+        "sha256": digest.hexdigest(),
+        "canonical_tensor_sha256": t_sha256,
+        "n_tensors": n_tensors,
+        "n_params": n_params,
+        "arch": args.arch,
+        "weights": "policy_ema" if using_ema else "policy",
+    }
     out_p = Path(args.out)
     out_p.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(report, indent=2, allow_nan=False)
