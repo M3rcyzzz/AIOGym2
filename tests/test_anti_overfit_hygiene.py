@@ -2,13 +2,25 @@
 from __future__ import annotations
 
 import json
+import math
+from dataclasses import replace
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 
 import hflash
-from aio.blind_audit import assert_fresh_audit_seed, run_blind_release_audit
+import aio.blind_audit as blind_audit
+from aio.blind_audit import (
+    _build_static_linear_mpc_step_matrix,
+    _make_ext_cascade_exothermic_cstr,
+    _make_ext_coupled_steam_header,
+    _make_ext_fouling_multi_evap,
+    assert_fresh_audit_seed,
+    run_blind_release_audit,
+    run_external_scipy_audit,
+)
 from aio.dev_val import (
     DEV_VAL_PROTOCOL,
     DEV_VAL_SCORE_MAX,
@@ -22,7 +34,7 @@ from aio.dev_val import (
     rescore_dev_candidates,
 )
 from aio.frozen_eval import eval_id
-from aio.m2_net import AIOM2Net, save_aio_m2_ckpt
+from aio.m2_net import AIOM2Controller, AIOM2Net, save_aio_m2_ckpt
 from aio.m2_train import (
     _read_last_metrics_phase,
     _resolve_initial_phase2,
@@ -140,9 +152,13 @@ def test_blind_release_audit_seed_guard_and_harness_smoke():
         scipy_episodes=1,
         mimo_steps=18,
         mimo_units=2,
-        check_purity=True,
+        check_isolation=True,
     )
-    assert rep["deployment_purity"]["zero_formula_passed"] is True
+    assert rep["audit_version"] == "blind-release-audit-v3"
+    assert "deployment_purity" not in rep
+    assert rep["simulator_isolation"]["no_sim_internal_ref"] is True
+    assert rep["simulator_isolation"]["checked_stages"] == ["fresh", "after_reset", "after_act"]
+    assert rep["policy_provenance"]["control_law_audit"] == "unverified"
     assert set(rep["blind_external_scipy_ode"]["plants"].keys()) == {
         "ext_cascade_exothermic_cstr",
         "ext_coupled_steam_header",
@@ -802,5 +818,224 @@ def test_resume_dev_migration_honors_ckpt_policy_cfg_lags_and_reload_parity(tmp_
         assert len(strict_rows) == 1 and strict_rows[0]["kind"] == "dev_val_rescore_rejected"
         assert strict_rows[0]["reason"] == "incompatible_policy_cfg"
         assert strict_ckpt.read_bytes() == orig_bytes
+    finally:
+        torch.set_num_threads(prev_threads)
+
+
+def test_blind_audit_364_static_mpc_matched_nominal_calibration_and_telemetry(monkeypatch):
+    """Issue #364: StaticLinearMPC step matrix must cancel nominal drift via matched-time differences,
+    raise on calibration ODE failure, and expose per-episode trips & invalid-reference status."""
+    steam = _make_ext_coupled_steam_header()
+    S_def = _build_static_linear_mpc_step_matrix(steam, horizon=24)
+    S_one = _build_static_linear_mpc_step_matrix(steam, horizon=24, eps=1e-3, central_diff=False)
+    S_1e4 = _build_static_linear_mpc_step_matrix(steam, horizon=24, eps=1e-4, central_diff=True)
+    S_1e5 = _build_static_linear_mpc_step_matrix(steam, horizon=24, eps=1e-5, central_diff=True)
+
+    # Exact closed-form analytical step-24 response of feedwater -> apparent drum level (T = 24 * 0.4 = 9.6)
+    T = 24.0 * steam.dt
+    analytic_fw_to_level = (
+        (0.45 * 0.85 / 0.03) * (1.0 - math.exp(-0.03 * T))
+        - 0.42 * 0.48 * (1.0 - math.exp(-T / 1.8))
+    )
+    assert abs(S_def[-1, 2, 1] - analytic_fw_to_level) < 2e-4
+    # Letdown valve (col 2) and attemperator spray (col 3) have zero causal path to apparent drum level
+    assert abs(S_def[-1, 2, 2]) < 1e-5
+    assert abs(S_def[-1, 2, 3]) < 1e-5
+    # Central difference, one-sided matched-nominal, and eps=1e-4/1e-5 all agree closely
+    assert float(np.max(np.abs(S_def - S_one))) < 2e-3
+    assert float(np.max(np.abs(S_def - S_1e4))) < 5e-4
+    assert float(np.max(np.abs(S_def - S_1e5))) < 5e-4
+
+    # Actuator-bound one-sided fallback (both lower and upper boundary) works without leaving [u_lo, u_hi]
+    u_lo_pin = steam.u0.copy()
+    u_lo_pin[0] = steam.u_lo[0]
+    u_hi_pin = steam.u0.copy()
+    u_hi_pin[1] = steam.u_hi[1]
+    S_lo = _build_static_linear_mpc_step_matrix(replace(steam, u0=u_lo_pin), horizon=4)
+    S_hi = _build_static_linear_mpc_step_matrix(replace(steam, u0=u_hi_pin), horizon=4)
+    assert np.all(np.isfinite(S_lo)) and np.all(np.isfinite(S_hi))
+
+    # Solver failure during calibration must raise explicitly (never silently consume a failed solve_ivp)
+    class _FailSol:
+        success = False
+        message = "injected BDF failure"
+        y = np.zeros((steam.nx, 1), dtype=np.float64)
+
+    monkeypatch.setattr(blind_audit, "solve_ivp", lambda *a, **kw: _FailSol())
+    with pytest.raises(RuntimeError, match="calibration ODE solver failed"):
+        _build_static_linear_mpc_step_matrix(steam, horizon=4)
+    monkeypatch.undo()
+
+    # Invalid StaticLinearMPC reference (loss >= Hold) must be flagged and NEVER fabricated into clipped 150.0
+    class _BrokenRefMPC:
+        def __init__(self, spec):
+            self.spec = spec
+        def reset(self):
+            pass
+        def act_du(self, y_meas, sp):
+            return self.spec.slew.copy()  # drives actuators to rail -> trips / worse than Hold
+
+    class _ZeroCtl:
+        def reset(self, spec):
+            pass
+        def act(self, obs):
+            return torch.zeros_like(obs["mv_mask"])
+
+    monkeypatch.setattr(blind_audit, "_ExternalStaticLinearMPC", _BrokenRefMPC)
+    ext = run_external_scipy_audit(_ZeroCtl, audit_seed=888_123, steps=40, episodes_per_plant=1)
+    monkeypatch.undo()
+
+    assert ext["calibration"]["method"] == "matched_nominal_central_diff"
+    assert ext["total_episodes"] == 3
+    assert ext["static_mpc_worse_than_hold_episodes"] >= 1
+    assert ext["static_mpc_reference_invalid_episodes"] >= 1
+    for pdata in ext["plants"].values():
+        assert len(pdata["episodes"]) == 1
+        ep = pdata["episodes"][0]
+        assert set(ep["hold"].keys()) >= {"loss", "safe", "first_trip_step", "trip_reason"}
+        assert set(ep["static_mpc"].keys()) >= {"loss", "safe", "first_trip_step", "trip_reason"}
+        assert set(ep["model"].keys()) >= {"loss", "safe", "first_trip_step", "trip_reason"}
+        if not ep["static_mpc_reference_valid"]:
+            assert ep["recovery_vs_static_mpc"] is None
+
+
+def test_blind_audit_365_isolation_lifecycle_and_three_way_semantics():
+    """Issue #365: Preserve simulator-object isolation checks across fresh/reset/act stages,
+    never mislabel them as zero_formula_passed, and verify 3-way semantic contrast."""
+    prev_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        # 1) Explicit hand-written Proportional controller (zero neural parameters)
+        class _Proportional:
+            def reset(self, spec):
+                pass
+            def act(self, obs):
+                z = obs["cv_target"] - obs["cv_value"]
+                u = (obs["pairing"].transpose(-2, -1) @ z.unsqueeze(-1)).squeeze(-1)
+                return (0.12 * obs["gain_sign"] * u).clamp(-1.0, 1.0)
+
+        # 2) Pure public-input explicit MPC-like damped multi-variable gain law (no sim internals, no NN)
+        class _PublicLinearLaw:
+            def reset(self, spec):
+                self._prev_u = None
+            def act(self, obs):
+                err = obs["cv_target"] - obs["cv_value"]
+                de = obs["cv_value"] - obs["cv_prev"]
+                P = obs["pairing"]
+                cmd = (P.transpose(-2, -1) @ (0.20 * err - 0.08 * de).unsqueeze(-1)).squeeze(-1)
+                act = (obs["gain_sign"] * cmd).clamp(-1.0, 1.0)
+                self._prev_u = act.detach().clone()
+                return act
+
+        # 3) Real neural AIOM2Controller
+        tiny_pol = AIOM2Net(d=16, n_layers=1, n_heads=2, d_pair=8, n_plan_iters=1, window=8, lags=(1, 2), max_lag=2)
+        tiny_pol.eval()
+
+        for label, factory in (
+            ("explicit-P", _Proportional),
+            ("public-linear-law", _PublicLinearLaw),
+            ("neural-m2", lambda: AIOM2Controller(tiny_pol, device=torch.device("cpu"), amp=False)),
+        ):
+            rep = run_blind_release_audit(
+                factory,
+                model_name=label,
+                audit_seed=184_001_433,
+                device=torch.device("cpu"),
+                scipy_steps=16,
+                scipy_episodes=1,
+                mimo_steps=16,
+                mimo_units=2,
+                check_isolation=True,
+            )
+            assert rep["audit_version"] == "blind-release-audit-v3"
+            assert "deployment_purity" not in rep
+            assert "zero_formula_passed" not in rep["simulator_isolation"]
+            assert rep["simulator_isolation"]["no_sim_internal_ref"] is True
+            assert rep["simulator_isolation"]["forbidden_ref"] is None
+            assert rep["simulator_isolation"]["checked_stages"] == ["fresh", "after_reset", "after_act"]
+            for st in ("fresh", "after_reset", "after_act"):
+                assert rep["simulator_isolation"]["stage_results"][st]["checked"] is True
+                assert rep["simulator_isolation"]["stage_results"][st]["passed"] is True
+            assert rep["policy_provenance"]["control_law_audit"] == "unverified"
+
+        # Build real forbidden simulator objects for lifecycle leak tests
+        sim_batch = hflash.build(2, seed=20_269_101, dims=(4, 2), device=torch.device("cpu"))
+        sim_state = hflash.reset(sim_batch)
+        ext_spec = _make_ext_fouling_multi_evap()
+
+        # Leak stage A: forbidden reference already present at fresh construction
+        class _LeakFresh:
+            def __init__(self):
+                self.leaked = ext_spec
+            def reset(self, spec):
+                pass
+            def act(self, obs):
+                return torch.zeros_like(obs["mv_mask"])
+
+        rep_fresh = run_blind_release_audit(
+            _LeakFresh,
+            model_name="leak-fresh",
+            audit_seed=184_001_434,
+            device=torch.device("cpu"),
+            scipy_steps=8,
+            scipy_episodes=1,
+            mimo_steps=8,
+            mimo_units=2,
+            check_isolation=True,
+        )
+        assert rep_fresh["verdict"] == "FAIL_ISOLATION"
+        assert rep_fresh["simulator_isolation"]["no_sim_internal_ref"] is False
+        assert rep_fresh["simulator_isolation"]["forbidden_ref"] == "fresh:ExternalPlantSpec"
+
+        # Leak stage B: clean at fresh init, attaches SimState during reset()
+        class _LeakAfterReset:
+            def reset(self, spec):
+                self.leaked = sim_state
+            def act(self, obs):
+                return torch.zeros_like(obs["mv_mask"])
+
+        rep_reset = run_blind_release_audit(
+            _LeakAfterReset,
+            model_name="leak-reset",
+            audit_seed=184_001_435,
+            device=torch.device("cpu"),
+            scipy_steps=8,
+            scipy_episodes=1,
+            mimo_steps=8,
+            mimo_units=2,
+            check_isolation=True,
+        )
+        assert rep_reset["verdict"] == "FAIL_ISOLATION"
+        assert rep_reset["simulator_isolation"]["stage_results"]["fresh"]["passed"] is True
+        assert rep_reset["simulator_isolation"]["stage_results"]["after_reset"]["passed"] is False
+        assert rep_reset["simulator_isolation"]["forbidden_ref"] == "after_reset:SimState"
+
+        # Leak stage C: clean at fresh & reset, hides ProcessBatch in __slots__ during act()
+        class _LeakAfterActSlotted:
+            __slots__ = ("_hidden",)
+            def __init__(self):
+                self._hidden = None
+            def reset(self, spec):
+                self._hidden = None
+            def act(self, obs):
+                self._hidden = sim_batch
+                return torch.zeros_like(obs["mv_mask"])
+
+        rep_act = run_blind_release_audit(
+            _LeakAfterActSlotted,
+            model_name="leak-act",
+            audit_seed=184_001_436,
+            device=torch.device("cpu"),
+            scipy_steps=8,
+            scipy_episodes=1,
+            mimo_steps=8,
+            mimo_units=2,
+            check_isolation=True,
+        )
+        assert rep_act["verdict"] == "FAIL_ISOLATION"
+        assert rep_act["simulator_isolation"]["stage_results"]["fresh"]["passed"] is True
+        assert rep_act["simulator_isolation"]["stage_results"]["after_reset"]["passed"] is True
+        assert rep_act["simulator_isolation"]["stage_results"]["after_act"]["passed"] is False
+        assert rep_act["simulator_isolation"]["forbidden_ref"] == "after_act:ProcessBatch"
     finally:
         torch.set_num_threads(prev_threads)
