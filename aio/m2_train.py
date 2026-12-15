@@ -1225,10 +1225,16 @@ def collect_base_and_tree_m2(
     prev_act_pub = torch.zeros(B, nmv, device=device, dtype=torch.float32)
     pol_state: Optional[PolicyStateM2] = None
 
-    # Keep rollout buffers on GPU during GPU rollouts to eliminate 12,000+ per-step PCIe D2H sync stalls!
-    # Peak GPU buffer size for B=64, T=360, 12x5 is ~140 MB; cap at ~450 MB for large 48x20 batches.
+    # Keep rollout buffers on GPU to eliminate 25,000+ per-step PCIe D2H sync stalls!
+    # Scale the buffer cap for high-VRAM datacenter GPUs (>=40 GB, e.g. G4 96 GB Blackwell).
     est_edge_elems = B * steps * ncv * nmv
-    buf_dev = device if (device.type == "cuda" and sim_dev.type == "cuda" and est_edge_elems <= 40_000_000) else torch.device("cpu")
+    max_edge_elems = (
+        200_000_000
+        if (device.type == "cuda" and torch.cuda.get_device_properties(device).total_memory >= 40 * (1024 ** 3))
+        else 40_000_000
+    )
+    buf_dev = device if (device.type == "cuda" and est_edge_elems <= max_edge_elems) else torch.device("cpu")
+    has_unp_sim = bool(unp_sim.any().item())
 
     cv_obs_seq = torch.zeros(B, steps, ncv, CF_M2, dtype=torch.float16, device=buf_dev)
     pol_raw = getattr(policy, "_orig_mod", policy)
@@ -1356,7 +1362,7 @@ def collect_base_and_tree_m2(
             obs["pair_sign"] = torch.where(use_ps[:, None, None], ep_pair_sign, leg_ps)
             obs["pairing"] = torch.where(use_ps[:, None, None], ep_pair_sign.abs(), leg_pair)
             obs["gain_sign"] = torch.where(zero_gs_ps[:, None], torch.zeros_like(leg_gs), leg_gs)
-        elif bool(unp_sim.any()) or has_pair_drop:
+        elif has_unp_sim or has_pair_drop:
             obs = dict(obs_raw)
             obs["pairing"] = obs_raw["pairing"] * keep_pair[:, None, None] * ep_pair_keep
             obs["gain_sign"] = obs_raw["gain_sign"] * keep_pair[:, None]
@@ -1489,7 +1495,7 @@ def collect_base_and_tree_m2(
         xv_real_moved_bit_seq[:, k] = (st.xv != xv_before_step).any(dim=-1).to(device=buf_dev)
 
         newly_dead = (~dead) & (out.fail | out.trip)
-        if k >= switch_k and bool(newly_dead.any()):
+        if k >= switch_k:
             first_term_k = torch.where(newly_dead, torch.full_like(first_term_k, k), first_term_k)
             cause_now = (
                 out.trip.to(torch.int8) * TERM_CAUSE_TRIP + out.fail.to(torch.int8) * TERM_CAUSE_FAIL
@@ -1624,7 +1630,7 @@ def collect_base_and_tree_m2(
     if device.type == "cuda":
         _cuda_sync_yield(device, wddm_yield_ms)
         if wddm_yield_ms <= 0.0:
-            torch.cuda.empty_cache()
+            _maybe_trim_cuda_cache(device, frac=0.85)
 
     mean_loss = raw_loss_sum / float(eval_steps_main)
     score_est = (100.0 * (hold_scale - mean_loss) / hold_scale.clamp_min(1.0)).clamp(-100.0, 110.0)
@@ -1835,7 +1841,13 @@ def collect_base_and_tree_m2(
         use_mv_drop = (unit_ids_pol % 2 == 1) & (nmv >= 2)
         drop_mv_j = torch.randint(0, nmv, (Bf,), generator=rng).to(device).repeat_interleave(K_pol)
 
-        br_buf_dev = device if (device.type == "cuda" and sim_dev.type == "cuda" and (Bf * K_pol * H_f * ncv * nmv) <= 25_000_000) else torch.device("cpu")
+        max_br_elems = (
+            150_000_000
+            if (device.type == "cuda" and torch.cuda.get_device_properties(device).total_memory >= 40 * (1024 ** 3))
+            else 25_000_000
+        )
+        br_buf_dev = device if (device.type == "cuda" and (Bf * K_pol * H_f * ncv * nmv) <= max_br_elems) else torch.device("cpu")
+        has_sub_unp_sim = bool(sub_unp_sim.any().item())
         br_cv = torch.zeros(Bf * K_pol, H_f, ncv, CF_M2, dtype=torch.float16, device=br_buf_dev)
         br_cv_val = torch.zeros(Bf * K_pol, H_f, ncv, dtype=torch.float32, device=br_buf_dev)
         br_cv_band = torch.ones(Bf * K_pol, H_f, ncv, dtype=torch.float32, device=br_buf_dev)
@@ -1879,7 +1891,7 @@ def collect_base_and_tree_m2(
                 obs_all["pair_sign"] = torch.where(sub_use_ps[:, None, None], sub_ep_pair_sign, sub_leg_ps)
                 obs_all["pairing"] = torch.where(sub_use_ps[:, None, None], sub_ep_pair_sign.abs(), sub_leg_pair)
                 obs_all["gain_sign"] = torch.where(sub_zero_gs_ps[:, None], torch.zeros_like(sub_leg_gs), sub_leg_gs)
-            elif bool(sub_unp_sim.any()) or has_pair_drop:
+            elif has_sub_unp_sim or has_pair_drop:
                 obs_all = dict(obs_all_raw)
                 obs_all["pairing"] = obs_all_raw["pairing"] * sub_keep_pair[:, None, None] * sub_ep_pair_keep
                 obs_all["gain_sign"] = obs_all_raw["gain_sign"] * sub_keep_pair[:, None]
@@ -2026,12 +2038,11 @@ def collect_base_and_tree_m2(
             prev_act_pol = a_pub_pol
 
             br_newly_dead = (~br_dead) & (sub_out.fail | sub_out.trip)
-            if bool(br_newly_dead.any()):
-                br_first_term_t = torch.where(br_newly_dead, torch.full_like(br_first_term_t, t), br_first_term_t)
-                br_cause_now = (
-                    sub_out.trip.to(torch.int8) * TERM_CAUSE_TRIP + sub_out.fail.to(torch.int8) * TERM_CAUSE_FAIL
-                )
-                br_term_cause = torch.where(br_newly_dead, br_cause_now, br_term_cause)
+            br_first_term_t = torch.where(br_newly_dead, torch.full_like(br_first_term_t, t), br_first_term_t)
+            br_cause_now = (
+                sub_out.trip.to(torch.int8) * TERM_CAUSE_TRIP + sub_out.fail.to(torch.int8) * TERM_CAUSE_FAIL
+            )
+            br_term_cause = torch.where(br_newly_dead, br_cause_now, br_term_cause)
             br_dead = br_dead | sub_out.fail | sub_out.trip
             ls = sub_out.loss.float().nan_to_num(L_FAIL, L_FAIL, L_FAIL)
             br_losses[:, t] = torch.where(br_dead, torch.full_like(ls, L_FAIL), ls)
@@ -2290,7 +2301,7 @@ def collect_base_and_tree_m2(
         if device.type == "cuda":
             _cuda_sync_yield(device, wddm_yield_ms)
             if wddm_yield_ms <= 0.0:
-                torch.cuda.empty_cache()
+                _maybe_trim_cuda_cache(device, frac=0.85)
 
     dt_tree = time.time() - t_tree0
     return {
@@ -2861,6 +2872,7 @@ def train_base_step_m2(
     device: torch.device,
     wddm_yield_ms: float = 0.0,
     sync_layers: bool = False,
+    grad_ckpt: bool = True,
 ) -> dict[str, float]:
     B, T = ep["B"], ep["T"]
     t0 = int(torch.randint(0, max(1, T - chunk_len + 1), (1,)).item())
@@ -3065,7 +3077,7 @@ def train_base_step_m2(
                 policy,
                 cv_obs[:, s_start:t1], mv_obs[:, s_start:t1], pair[:, s_start:t1], cm_full[:, s_start:t1], mm_full[:, s_start:t1],
                 gru_h0=gh0, ms_ema0=ms0, pair0_state0=p0, pipe_state0=pp0, gram_ema0=gr0, surprise_state0=su0,
-                t_offset=s_start, grad_ckpt=True, sync_layers=sync_layers,
+                t_offset=s_start, grad_ckpt=bool(grad_ckpt), sync_layers=sync_layers,
                 dual_mv=(dual_full[:, s_start:t1] if use_dual_mb else None),
                 pair_is_signed=ep_pis,
                 canonical_sign=(ss_full[:, s_start:t1] if (use_dual_mb and ss_full is not None) else None),
@@ -3307,6 +3319,7 @@ def train_tree_rl_step_m2(
     cache_ema: bool = True,
     wddm_yield_ms: float = 0.0,
     sync_layers: bool = False,
+    grad_ckpt: bool = True,
     amp: bool = True,
     device: torch.device,
 ) -> dict[str, float]:
@@ -3747,7 +3760,7 @@ def train_tree_rl_step_m2(
                         policy,
                         cv_in, mv_in, pr_in, cm_in, mm_in,
                         gru_h0=gh0, ms_ema0=ms0, pair0_state0=p0_0, pipe_state0=pp0, gram_ema0=gr0, surprise_state0=su0,
-                        t_offset=s_start, grad_ckpt=True, sync_layers=sync_layers,
+                        t_offset=s_start, grad_ckpt=bool(grad_ckpt), sync_layers=sync_layers,
                         dual_mv=dm_in, pair_is_signed=ep_pis_r, canonical_sign=ss_in, force_dual=use_dual_u,
                         cv_value=cvv_in, cv_band=cvb_in, cv_frame_id=cvf_in, cv_age_steps=cva_in, mv_ach_known=mvak_in,
                         mv_du_real=mvdur_in, mv_du_real_valid=mvduv_in,
@@ -4528,6 +4541,18 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--seed", type=int, default=20261301)
     ap.add_argument("--cpu-threads", type=int, default=4)
     ap.add_argument("--amp", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument(
+        "--grad-ckpt",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable gradient checkpointing during base/tree updates (disable with --no-grad-ckpt on >=48 GB GPUs to avoid double-forward recomputation).",
+    )
+    ap.add_argument(
+        "--tree-micro-units",
+        type=int,
+        default=1,
+        help="Micro-unit batch size for Tree-RL updates (raise on high-VRAM GPUs to batch tree units in parallel).",
+    )
     ap.add_argument("--prefetch-workers", type=int, default=3)
     # Two-Phase Turbo Engine (100x effective efficiency: fast high-UTD P1 foundation -> surgical P2 Tree-RL!)
     ap.add_argument("--phase1-base-steps", type=int, default=14)
@@ -5013,7 +5038,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     sim_tag = resolve_sim_device_tag(str(args.sim_device), device).upper()
     print(
         f"[{args.name}] device={device} | policy={n_pol/1e6:.2f}M (pure neural, 0 formulas, R={args.plan_iters}) | "
-        f"aux={n_aux/1e6:.2f}M | B={args.batch_4}/{args.batch_12}/{args.batch_24}/{args.batch_48} mech={args.mech_batch}(sim={sim_tag}) | "
+        f"aux={n_aux/1e6:.2f}M | B={args.batch_4}/{args.batch_12}/{args.batch_24}/{args.batch_48} "
+        f"mech={args.mech_batch}({args.mech_batch_12}/{args.mech_batch_24}/{args.mech_batch_48},sim={sim_tag}) | "
+        f"grad_ckpt={bool(args.grad_ckpt)} tree_mu={max(1, int(args.tree_micro_units))} | "
         f"tree K={args.fork_k} H={args.fork_horizon}/{args.fork_horizon_48} tail_mask={args.tail_mask_steps} | "
         f"{args.opt} lr={args.lr} | mode={active_resume_mode} branch={branch_id} | quiet='{args.quiet_hours}' | out={out_dir}",
         flush=True,
@@ -5208,7 +5235,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                         opt,
                         ep,
                         ep["tree_records"],
-                        micro_units=1,
+                        micro_units=max(1, int(args.tree_micro_units)),
                         ppo_coef=args.ppo_coef,
                         awr_coef=args.awr_coef,
                         kl_coef=args.kl_coef,
@@ -5220,6 +5247,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                         cache_ema=True,
                         wddm_yield_ms=args.wddm_yield_ms,
                         sync_layers=args.sync_layers,
+                        grad_ckpt=bool(args.grad_ckpt),
                         amp=args.amp,
                         device=device,
                     )
@@ -5273,6 +5301,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     device=device,
                     wddm_yield_ms=args.wddm_yield_ms,
                     sync_layers=args.sync_layers,
+                    grad_ckpt=bool(args.grad_ckpt),
                 )
                 base_stats.append(st_b)
                 total_grad_attempts += 1
