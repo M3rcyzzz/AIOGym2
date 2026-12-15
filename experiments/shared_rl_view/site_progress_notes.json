@@ -1,26 +1,38 @@
 {
- "as_of": "2026-12-13T02:04:47+08:00",
+ "as_of": "2026-12-15T12:20:00+08:00",
  "status": {
-  "pill": "Public checkpoint · Stage 15B r50 (131M)",
-  "pill_zh": "公开权重 · 第十五阶段 B 第 50 轮（1.31 亿参数）"
+  "pill": "Public checkpoint · AIO M.2.30M.OmniPlan (30.4M)",
+  "pill_zh": "公开权重 · AIO M.2.30M.OmniPlan（3040 万参数）"
  },
  "insights": {
-  "finding_title": "Industrial simulations averaged 89.7 for AIO and 90.3 for static MPC",
-  "finding": "Stage 15B r50 beat static MPC on GasLib and scored lower on the other five industrial cases. It also scored higher on permanent drift (66.3 vs. 39.2), NeqSim (83.0 vs. 32.3) and DWSIM (45.0 vs. −38.6). The two TEP cases share a plant model.",
-  "bottleneck_title": "AIO trailed static MPC by 12.2 points across the seven main tracks",
-  "bottleneck": "On the 14 MIT-licensed cases, AIO averaged 35.4 vs. 63.3 for static MPC. The archived scorecard reports 12/14 cases without failure or trip (85.7%). Three scores round to −100, including cases with large control losses. The 11 positive scores average 72.4.",
-  "next_title": "M.2 experiments use separate 30M and 50M models",
-  "next": "The December 13 snapshot lists M.2 OmniPlan experiments on two GPUs. The historical DenseAPC v3.1 run reached a seven-track mean of 54.5 at iteration 50 and 54.0 at iteration 100. The public tables and episode replays use the earlier 131M release or explicitly identify the checkpoint."
+  "finding_title": "AIO M.2.30M.OmniPlan averaged 69.9 vs. 58.6 for Static-model MPC on 7 tracks",
+  "finding": "At 30.4M parameters (4.3× smaller than the archived 131M release), AIO M.2.30M.OmniPlan outperformed Static-model MPC on 6 of 7 main AIOGym Bench tracks and matched it on 24×10 (62.0 vs. 62.4). All 6 industrial simulation cases stayed 100% safe (mean 97.7, worst 95.0), blind pairing rose from −11.6 to 61.7 (100% safe), and unseen extreme MIMO topologies up to 36×15 passed the blind audit at 100% safety (mean 69.6).",
+  "bottleneck_title": "Two MIT mechanistic cases, 48×20 tails, and one blind ODE case remain open",
+  "bottleneck": "On the 14 MIT mechanistic cases (mean 65.3, median 94.1, 13/14 safe), benzene–toluene column (−100.0) and FCCU (−86.6) still fail. On 48×20, the arithmetic mean (42.4) lags the median (86.8) due to worst-decile units. In the 6-episode SciPy ODE blind audit (83.3% safe), one of two ext_coupled_steam_header episodes tripped, and NeqSim/DWSIM and archived episode replays have not yet been re-recorded on M.2.30M.",
+  "next_title": "M.3 OmniFound scales from 31M to 118M with online surprise and belief state",
+  "next": "AIO M.2.50M.OmniPlan is continuing past iter 1000 on RTX 5090 (dev-val peak 67.6). Alongside it, the M.3 OmniFound scaling ladder (31M / 76M / 118M) tests whether Layer-0 causal predictive surprise, online fast/slow belief state, and larger width improve hard regimes and generalization—already reaching dev-val 52.5 at iter 280 for 118M vs. 47.8 for 31M at the same iteration."
  },
  "insights_zh": {
-  "finding_title": "6 个工业仿真案例中，AIO 均分 89.7，静态模型 MPC 为 90.3",
-  "finding": "公开版 15B r50 在 GasLib 上得分更高，其余 5 个工业案例均低于静态模型 MPC。永久漂移赛道、NeqSim 和 DWSIM 上，AIO 与静态模型 MPC 分别得 66.3 对 39.2、83.0 对 32.3、45.0 对 −38.6。两个 TEP 案例共用同一装置模型。",
-  "bottleneck_title": "7 条主赛道上，AIO 均分低于静态模型 MPC 12.2 分",
-  "bottleneck": "在 14 个 MIT 许可的机理案例中，AIO 均分 35.4，静态模型 MPC 为 63.3。原评测记录显示 12/14 未发生失效或跳停（85.7%）。3 个案例的分数舍入后为 −100，大幅控制偏差也会产生这样的分数。11 个正分案例的平均分为 72.4。",
-  "next_title": "M.2 实验分别使用 3000 万和 5000 万参数的模型",
-  "next": "12 月 13 日记录的两组实验均为 M.2 OmniPlan。此前 DenseAPC v3.1 的 7 赛道均分在第 50 轮达到 54.5，第 100 轮为 54.0。主表和回放仍对应公开版 1.31 亿参数模型，其他实验在训练曲线中单独标注。"
+  "finding_title": "AIO M.2.30M.OmniPlan 在 7 条主赛道均分 69.9，高于静态模型 MPC（58.6）",
+  "finding": "参数量缩至 3040 万（为旧版 131M 的 1/4.3）后，AIO M.2.30M.OmniPlan 在 7 条 AIOGym Bench 主赛道中 6 条高于静态模型 MPC、24×10 持平（62.0 vs 62.4）。6 族工业机理全部零跳停（均分 97.7，最低 95.0）；隐藏配对盲控由 −11.6 升至 61.7（零跳停）；独立盲审中最大至 36×15 的未见极端 MIMO 拓扑全程 100% 安全（均分 69.6）。",
+  "bottleneck_title": "2 族 MIT 机理失败、48×20 尾部与 1 次盲审 ODE 跳停仍待攻克",
+  "bottleneck": "14 族 MIT 机理均分 65.3（中位 94.1，13/14 安全），但苯–甲苯塔（−100.0）与 FCCU（−86.6）仍未解决；48×20 均值（42.4）与中位数（86.8）的差距仍由尾部最难 10% 单元拉低；独立 SciPy ODE 盲审（6 回合，安全率 83.3%）中 ext_coupled_steam_header 出现 1/2 次跳停；NeqSim / DWSIM 与页面 5 组交互回放尚未切至 M.2.30M 重录。",
+  "next_title": "M.3 OmniFound 以因果预测惊讶与在线信念从 31M 扩展至 118M",
+  "next": "RTX 5090 上的 AIO M.2.50M.OmniPlan 已稳步推进过第 1000 轮（dev-val 峰值 67.6）。同时，新一代 AIO M.3 OmniFound（31M / 76M / 118M）在纯神经零公式部署约束下引入第 0 层因果惊讶与快慢在线信念，同轮次扩展优势已显现：第 280 轮 dev-val 上 118M 达 52.5，高于 31M 同轮次的 47.8（31M 至第 320 轮为 50.4）。"
  },
  "timeline": [
+  {
+   "date": "2026-12-15 12:15",
+   "tone": "good",
+   "text": "AIO M.3 OmniFound (pure neural, Layer-0 causal predictive surprise + online belief state + scale-aware latent planner) established a 3-point scaling ladder on in-training 6-track dev-val: AIO M.3.118M.OmniFound reached 52.5 at P2 iter 280 (dev-mimo-12x5 75.0 [95.8% safe], stress 42.5, unpaired 45.2, mech-harsh 62.2), ahead of 76M (46.2 at iter 280) and 31M (47.8 at iter 280; 50.4 at iter 320). On RTX 5090, AIO M.2.50M.OmniPlan crossed P2 iter 1000 (dev-val peak 67.6). Merged PRs #348–#361 hardening public observation contracts, coordinate-frame certification, and opt-in offline directional interval verifiers without altering deploy inference.",
+   "text_zh": "新一代纯神经架构 AIO M.3 OmniFound（第 0 层因果预测惊讶 + 在线快慢信念 + 规模感知隐空间规划）在训练期 6 赛道 dev-val 上确立三档扩展阶梯：AIO M.3.118M.OmniFound 在 P2 第 280 轮达到 52.5（12×5 达 75.0 [安全率 95.8%]、强扰动 42.5、盲控 45.2、苛刻机理 62.2），领先同轮次 76M（46.2）与 31M（47.8；31M 至第 320 轮达 50.4）。RTX 5090 上的 AIO M.2.50M.OmniPlan 突破 P2 第 1000 轮（dev-val 峰值 67.6）。同期合入 PR #348–#361，加固公开观测协议、坐标帧认证与可选离线方向区间核验（不影响部署期纯神经推理）。"
+  },
+  {
+   "date": "2026-12-14 15:40",
+   "tone": "good",
+   "text": "Published AIO M.2.30M.OmniPlan (30.4M, row=1080, policy_ema, selected on dev-val) as M3rcyzzz/AIO1 on Hugging Face and ModelScope, superseding archived Stage 15B r50 (131M). On frozen 720-step AIOGym Bench, 7-track main mean reached 69.9 vs. 58.6 for Static-model MPC (+23.5 over 131M): 6 industrial plants 97.7 (100% safe), synth-12x5 83.7, shift-12x5 78.3, 14 MIT plants 65.3 (13/14 safe; btcol −100.0 and fccu −86.6 still open), 24×10 62.0, fault-12x5 60.2, 48×20 42.4 (median 86.8), and blind pairing 61.7 (100% safe, +73.3 over 131M). Passed blind-release-audit-v2 (unseen extreme MIMO up to 36×15: 69.6, 100% safe; 3 unseen SciPy ODE plants: 101.5% recovery vs. MPC, 83.3% safe, zero-formula purity PASS).",
+   "text_zh": "公开发布 AIO M.2.30M.OmniPlan（3040 万参数，第 1080 轮 policy_ema，由 dev-val 选模）至 Hugging Face 与 ModelScope（M3rcyzzz/AIO1），替换归档版 131M（15B r50）。在冻结 720 步 AIOGym Bench 上，7 条主赛道均分达 69.9（高于静态模型 MPC 58.6 达 +11.3 分，较 131M 高 +23.5 分）：6 族工业机理 97.7（零跳停）、标准 12×5 83.7、漂移 78.3、14 族 MIT 机理 65.3（13/14 安全，btcol −100.0 与 fccu −86.6 仍待攻克）、24×10 62.0、故障 60.2、48×20 42.4（中位 86.8）、盲控 61.7（零跳停，较 131M 升 +73.3 分）。同时通过独立封闭盲审 blind-release-audit-v2（未见极端 MIMO 至 36×15 均分 69.6、100% 安全；3 套未见 SciPy ODE 相对 MPC 恢复率 101.5%、安全率 83.3%，零公式纯度通过）。"
+  },
   {
    "date": "2026-12-13 02:04",
    "tone": "bad",
@@ -978,21 +990,21 @@
  ],
  "runs": [],
  "sim_rl": {
-  "state": "snapshot",
-  "pill": "Dec 13 · 02:04 (UTC+8)",
-  "pill_zh": "12 月 13 日 02:04（北京时间）",
-  "title": "M.2 OmniPlan experiments",
-  "title_zh": "M.2 OmniPlan 实验",
-  "text": "At this snapshot the 30M run had logged 185 iterations. The 50M run had logged 139 iterations and entered its scheduled quiet hours (00:00–10:30, UTC+8). Progress bars use the latest reported metrics.",
-  "text_zh": "记录时，3000 万参数组已跑到第 185 轮，5000 万参数组在第 139 轮进入计划静默时段（北京时间 00:00–10:30）。进度条只显示最近上报的实测进度。"
+  "state": "active",
+  "pill": "Active training · M.2 50M & M.3 scaling (31M / 76M / 118M)",
+  "pill_zh": "正在训练 · M.2 50M 与 M.3 三档扩展（31M / 76M / 118M）",
+  "title": "AIO M.2.30M.OmniPlan is published; M.3 OmniFound scales across 31M, 76M, and 118M",
+  "title_zh": "AIO M.2.30M.OmniPlan 已公开发布；M.3 OmniFound 正跨 31M / 76M / 118M 扩展训练",
+  "text": "Public weights on Hugging Face and ModelScope (M3rcyzzz/AIO1) were updated on 2026-12-14 to AIO M.2.30M.OmniPlan (30.4M, row=1080, policy_ema), which averages 69.9 vs. 58.6 for Static-model MPC across the seven main AIOGym Bench tracks, reaches 61.7 (100% safe) on blind pairing, and passes blind-release-audit-v2. Active training continues on two lines: AIO M.2.50M.OmniPlan on RTX 5090 (past P2 iter 1000, dev-val peak 67.6, quiet 00:00–10:30 CST) and the next-generation pure-neural AIO M.3 OmniFound architecture across 31M (RTX 4090, P2 it320 dev-val 50.4), 76M (Colab G4, P2 it280 dev-val 46.2), and 118M (Colab G4, P2 it280 dev-val 52.5). M.3 scores are in-training dev-val selection metrics, not frozen AIOGym Bench results.",
+  "text_zh": "Hugging Face 与 ModelScope（M3rcyzzz/AIO1）的公开权重已于 2026-12-14 更新为 AIO M.2.30M.OmniPlan（3040 万参数，第 1080 轮 policy_ema）：7 条 AIOGym Bench 主赛道均分 69.9（静态模型 MPC 为 58.6），隐藏配对盲控达 61.7（零跳停），并通过独立封闭盲审 blind-release-audit-v2。当前在训分为两条线：RTX 5090 上的 AIO M.2.50M.OmniPlan（已过 P2 第 1000 轮，dev-val 峰值 67.6，每日 00:00–10:30 静音）与新一代纯神经 AIO M.3 OmniFound 三档扩展——31M（RTX 4090，P2 第 320 轮 dev-val 50.4）、76M（Colab G4，P2 第 280 轮 dev-val 46.2）及 118M（Colab G4，P2 第 280 轮 dev-val 52.5）。注：M.3 分数均为训练期 6 赛道 dev-val 选模指标，尚未上冻结 8 赛道考场。"
  },
  "tables": [
   {
    "chart": true,
-   "title": "AIOGym Bench · seven main tracks (720 steps)",
-   "title_zh": "AIOGym Bench 七条主赛道（720 步）",
-   "note": "The seven-track mean is 46.4 for AIO and 58.6 for static MPC. The separate blind-pairing track scored −11.6 for AIO.",
-   "note_zh": "7 条主赛道均分为 AIO 46.4、静态模型 MPC 58.6。另计的隐藏配对赛道中，AIO 得 −11.6。",
+   "title": "AIOGym Bench · seven main tracks (720 steps · AIO M.2.30M.OmniPlan)",
+   "title_zh": "AIOGym Bench 七条主赛道（720 步 · AIO M.2.30M.OmniPlan）",
+   "note": "Seven-track mean: 69.9 for AIO M.2.30M.OmniPlan (30.4M, public) vs. 58.6 for Static-model MPC (up from 46.4 for archived 131M). Separate blind-pairing track unpaired-12x5 scored 61.7 (100% safe, median 77.7, vs. −11.6 for archived 131M).",
+   "note_zh": "7 条主赛道均分：公开版 AIO M.2.30M.OmniPlan（3040 万参数）为 69.9，静态模型 MPC 为 58.6（旧 131M 版为 46.4）。另计的隐藏配对盲控赛道 unpaired-12x5 得 61.7（零跳停，中位数 77.7，旧 131M 版为 −11.6）。",
    "cols": [
     [
      "Eval · Industrial mech (6)",
@@ -1026,22 +1038,22 @@
    "rows": [
     {
      "key": "net",
-     "name": "Model (Stage 15B r50)",
-     "name_zh": "模型（第十五阶段 B 第 50 轮）",
+     "name": "AIO M.2.30M.OmniPlan (30.4M · public)",
+     "name_zh": "AIO M.2.30M.OmniPlan（30.4M 公开版）",
      "v": [
-      "89.7",
-      "66.3",
-      "54.0",
-      "35.4",
-      "27.4",
-      "26.9",
-      "25.2"
+      "97.7",
+      "78.3",
+      "83.7",
+      "65.3",
+      "62.0",
+      "42.4",
+      "60.2"
      ]
     },
     {
      "key": "dmc",
      "name": "Static-model MPC",
-     "name_zh": "静态模型MPC",
+     "name_zh": "静态模型 MPC",
      "v": [
       "90.3",
       "39.2",
@@ -1057,18 +1069,26 @@
   {
    "chart": true,
    "dots": true,
-   "title": "20 mechanistic simulation cases (720 steps)",
-   "title_zh": "20 个机理仿真案例（720 步）",
-   "note": "The scorecard reports 12/14 MIT cases without failure or trip, even though three scores round to −100.",
-   "note_zh": "14 个 MIT 机理案例中，原记录显示 12 个未失效、未跳停。分数舍入为 −100 的案例有 3 个。",
+   "title": "20 mechanistic simulation cases (720 steps · AIO M.2.30M.OmniPlan)",
+   "title_zh": "20 个机理仿真案例（720 步 · AIO M.2.30M.OmniPlan）",
+   "note": "All 6 industrial cases scored 95.0–100.3 (mean 97.7, 100% safe). Across the 14 MIT cases (mean 65.3, median 94.1, 13/14 safe), 12 scored 71.2–103.5 while FCCU (−86.6) and benzene–toluene column (−100.0) remained negative.",
+   "note_zh": "6 族工业机理全部在 95.0–100.3 之间（均分 97.7，零跳停）。14 族 MIT 机理均分 65.3（中位 94.1，13/14 安全），其中 12 族在 71.2–103.5 之间，FCCU（−86.6）与苯–甲苯精馏塔（−100.0）仍为负分。",
    "cols": [
+    [
+     "Debutanizer column",
+     "脱丁烷塔"
+    ],
+    [
+     "GasLib-24 pipeline",
+     "GasLib 燃气管网"
+    ],
     [
      "Methanol column",
      "甲醇精馏塔"
     ],
     [
-     "VAM vinyl acetate",
-     "VAM 醋酸乙烯装置"
+     "BSM1 wastewater",
+     "BSM1 污水处理"
     ],
     [
      "Badgwell 4-stage reactor",
@@ -1079,12 +1099,28 @@
      "工业制冷循环"
     ],
     [
-     "GasLib-24 pipeline",
-     "GasLib 燃气管网"
+     "VAM vinyl acetate",
+     "VAM 醋酸乙烯装置"
+    ],
+    [
+     "Fed-batch bioreactor",
+     "补料分批生物反应器"
+    ],
+    [
+     "MMA polymerization",
+     "MMA 聚合釜"
     ],
     [
      "Data-center chiller",
      "数据中心冷机"
+    ],
+    [
+     "TEP-9 (9-MV plantwide)",
+     "TEP（9 阀门大版）"
+    ],
+    [
+     "TEP (Tennessee Eastman)",
+     "TEP 田纳西–伊斯曼"
     ],
     [
      "PEM electrolyzer",
@@ -1095,117 +1131,131 @@
      "Williams–Otto 反应器"
     ],
     [
-     "TEP-9 (9-MV plantwide)",
-     "TEP（9 阀门大版）"
-    ],
-    [
-     "MMA polymerization",
-     "MMA 聚合釜"
-    ],
-    [
-     "BSM1 wastewater",
-     "BSM1 污水处理"
+     "Crystallizer",
+     "结晶器"
     ],
     [
      "Drum boiler (2-loop)",
      "双回路汽包锅炉"
     ],
     [
-     "Crystallizer",
-     "结晶器"
-    ],
-    [
-     "TEP (Tennessee Eastman)",
-     "TEP 田纳西–伊斯曼"
-    ],
-    [
      "Paper headbox",
      "造纸流浆箱"
-    ],
-    [
-     "Debutanizer column",
-     "脱丁烷塔"
-    ],
-    [
-     "Fed-batch bioreactor",
-     "补料分批生物反应器"
     ],
     [
      "Drum boiler (3-loop)",
      "三回路汽包锅炉"
     ],
     [
-     "Benzene–Toluene col.",
-     "苯–甲苯精馏塔"
-    ],
-    [
      "FCCU cat cracker",
      "FCCU 催化裂化"
+    ],
+    [
+     "Benzene–Toluene col.",
+     "苯–甲苯精馏塔"
     ]
    ],
    "rows": [
     {
      "key": "net",
-     "name": "Model (Stage 15B r50)",
-     "name_zh": "模型（第十五阶段 B 第 50 轮）",
+     "name": "AIO M.2.30M.OmniPlan (30.4M)",
+     "name_zh": "AIO M.2.30M.OmniPlan（30.4M）",
      "v": [
+      "103.5",
+      "100.2",
+      "99.5",
+      "99.3",
+      "98.7",
+      "98.5",
       "98.0",
-      "97.9",
-      "97.1",
-      "95.4",
-      "95.2",
-      "92.5",
-      "91.9",
-      "89.5",
-      "86.8",
-      "86.1",
-      "82.7",
-      "82.5",
-      "81.9",
-      "65.9",
-      "38.2",
-      "28.4",
-      "24.2",
-      "-100.0",
-      "-100.0",
+      "97.7",
+      "97.6",
+      "97.6",
+      "96.0",
+      "95.0",
+      "94.6",
+      "93.6",
+      "89.3",
+      "82.0",
+      "74.6",
+      "71.2",
+      "-86.6",
       "-100.0"
      ]
     },
     {
      "key": "dmc",
      "name": "Static-model MPC",
-     "name_zh": "静态模型MPC",
+     "name_zh": "静态模型 MPC",
      "v": [
+      "80.2",
+      "53.3",
       "100.0",
-      "99.9",
+      "100.0",
       "99.6",
       "99.9",
-      "53.3",
+      "99.9",
+      "-100.0",
+      "78.3",
       "96.0",
+      "98.9",
+      "90.0",
       "94.4",
       "95.0",
-      "98.9",
-      "78.3",
-      "100.0",
-      "98.9",
       "90.1",
-      "90.0",
+      "98.9",
       "89.6",
-      "80.2",
-      "-100.0",
       "98.7",
-      "-100.0",
-      "65.0"
+      "65.0",
+      "-100.0"
      ]
     }
    ]
   },
   {
    "chart": true,
-   "title": "External simulators · six episodes each",
-   "title_zh": "外部仿真器（各 6 个回合）",
-   "note": "6 industrial-drift episodes per simulator: Model scores 83.0 on NeqSim 3.30 and 45.0 on DWSIM 10.3 with 0 trips; Static-model MPC scores 32.3 on NeqSim and −38.6 on DWSIM (1/6 trips).",
-   "note_zh": "每个外部仿真器运行 6 个含漂移回合：模型在 NeqSim 3.30 得 83.0、在 DWSIM 10.3 得 45.0（均零跳停）；静态模型MPC 分别为 32.3 与 −38.6（DWSIM 跳停 1/6）。",
+   "title": "Closed blind release audit · unseen extreme MIMO (900 steps · PASS)",
+   "title_zh": "独立封闭盲审 · 未见极端 MIMO 拓扑（900 步 · 通过）",
+   "note": "blind-release-audit-v2 (0% overlap with training or AIOGym Bench; zero-formula purity PASS): unseen extreme MIMO averaged 69.6 vs. Static-model MPC at 100% safety across all 42 units (medians 90.1–96.2; on 18×8 blind, AIO received zero pairing hints while Static-model MPC used true pairing). On 3 unseen external SciPy ODE plants (240 steps × 2), AIO averaged 101.5% recovery vs. Static-model MPC (51.9% loss cut vs. Hold, 43.0 ms/step CPU, 83.3% safe: CSTR 58.2% [100% safe], multi-evaporator 96.2% [100% safe], coupled steam header 150.0% [1/2 trip, AIO loss 36.7 vs. Hold 95.5 and Static-model MPC 235.4]).",
+   "note_zh": "blind-release-audit-v2（与训练池和 AIOGym Bench 零重叠，零公式纯度通过）：4 组未见极端 MIMO 拓扑均分 69.6（对照静态模型 MPC，42 台全程 100% 安全，中位数 90.1–96.2；其中 18×8 盲控组 AIO 零配对提示、静态模型 MPC 已知配对）。另在 3 套未见外部 SciPy ODE 装置（240 步 × 2 回合）上相对静态模型 MPC 平均恢复率 101.5%（较不动降损 51.9%，CPU 43.0 ms/步，安全率 83.3%：串联 CSTR 58.2% [100% 安全]、多效蒸发结垢 96.2% [100% 安全]、耦合蒸汽母管 150.0% [1/2 次跳停，AIO 代价 36.7 vs 不动 95.5、静态模型 MPC 235.4]）。",
+   "cols": [
+    [
+     "Extreme 6×3 (told, 12)",
+     "极端 6×3（告知，12）"
+    ],
+    [
+     "Extreme 18×8 (told, 12)",
+     "极端 18×8（告知，12）"
+    ],
+    [
+     "Extreme 36×15 (told, 6)",
+     "极端 36×15（告知，6）"
+    ],
+    [
+     "Extreme 18×8 (blind, 12)",
+     "极端 18×8（盲控，12）"
+    ]
+   ],
+   "rows": [
+    {
+     "key": "net",
+     "name": "AIO M.2.30M.OmniPlan (score vs. Static-model MPC)",
+     "name_zh": "AIO M.2.30M.OmniPlan（相对静态模型 MPC）",
+     "v": [
+      "71.7",
+      "53.6",
+      "72.2",
+      "80.7"
+     ]
+    }
+   ]
+  },
+  {
+   "chart": true,
+   "title": "External simulators · six episodes each (archived 131M Stage 15B r50)",
+   "title_zh": "外部仿真器 · 各 6 回合（归档 131M 15B r50）",
+   "note": "Archived Stage 15B r50 (131M) evaluation across 6 drift episodes per external simulator (NeqSim 3.30: 83.0 vs. 32.3; DWSIM 10.3: 45.0 vs. −38.6, 0 trips vs. 1/6 for MPC). Re-evaluation of AIO M.2.30M.OmniPlan on NeqSim/DWSIM has not been run yet.",
+   "note_zh": "归档版 131M（15B r50）在两套第三方仿真器各 6 个含漂移回合上的历史评测（NeqSim 3.30 为 83.0 对 32.3，DWSIM 10.3 为 45.0 对 −38.6；模型零跳停，MPC 在 DWSIM 跳停 1/6）。M.2.30M 尚未重跑 NeqSim / DWSIM。",
    "cols": [
     [
      "NeqSim 3.30 (5×5 Oil-Gas)",
@@ -1219,8 +1269,8 @@
    "rows": [
     {
      "key": "net",
-     "name": "Model (Stage 15B r50)",
-     "name_zh": "模型（第十五阶段 B 第 50 轮）",
+     "name": "Archived 131M (Stage 15B r50)",
+     "name_zh": "归档 131M（15B 第 50 轮）",
      "v": [
       "83.0",
       "45.0"
@@ -1229,7 +1279,7 @@
     {
      "key": "dmc",
      "name": "Static-model MPC",
-     "name_zh": "静态模型MPC",
+     "name_zh": "静态模型 MPC",
      "v": [
       "32.3",
       "-38.6"
@@ -1238,20 +1288,16 @@
    ]
   },
   {
-   "title": "Eight historical 720-step tracks by checkpoint",
-   "title_zh": "不同权重在 8 条历史赛道上的得分（720 步）",
-   "note": "Each column evaluates a single checkpoint on the same frozen 720-step AIOGym Bench (0 = valves frozen, 100 = causal oracle MPC). At 18.8M parameters (one-seventh of 131M), DenseAPC v3.1 surpasses 131M 15B r50 on 7-track mean (54.5 at iter 50, 54.0 at iter 100 vs. 46.4) and on 6 of 8 tracks, and exceeds Static-model MPC on synth-12x5, shift-12x5, and fault-12x5, while still trailing Static-model MPC overall (58.6) and trailing 131M on 48×20 (13.7–19.1 vs. 26.9) and 6 industrial plants (83.1–84.8 vs. 89.7).",
-   "note_zh": "每一列均为单个权重在同一套冻结 720 步 AIOGym Bench（0 = 阀门不动，100 = 因果 oracle MPC）上的配对实测。仅 18.8M 参数（131M 的 1/7）的 DenseAPC v3.1 在 7 赛道均分（第 50 轮 54.5、第 100 轮 54.0 vs 46.4）与 6/8 赛道上超过 131M 公开版，并在标准 12×5、永久漂移 12×5 与并发故障 12×5 上超过静态模型MPC；但在 7 赛道总分上仍低于静态模型MPC（58.6），且在 48×20（13.7–19.1 vs 26.9）与 6 族工业机理（83.1–84.8 vs 89.7）上仍低于 131M。",
+   "title": "Eight frozen 720-step tracks by checkpoint",
+   "title_zh": "不同代际权重在 8 条冻结赛道上的得分（720 步）",
+   "note": "Paired evaluation on the same frozen 720-step AIOGym Bench (0 = Hold, 100 = causal oracle MPC). AIO M.2.30M.OmniPlan (30.4M, row=1080, public) lifts 7-track mean to 69.9 (+11.3 over Static-model MPC 58.6; +23.5 over archived 131M 46.4) and lifts 8-track mean to 68.9 (+29.7 over 131M 39.2), with blind pairing at 61.7.",
+   "note_zh": "各列均为单个权重在同一套冻结 720 步 AIOGym Bench（0 = 阀门不动，100 = 因果 oracle MPC）上的配对实测。公开版 AIO M.2.30M.OmniPlan（30.4M，第 1080 轮）将 7 主赛道均分推至 69.9（高于静态模型 MPC 58.6 达 +11.3 分，高于归档 131M 版 +23.5 分），全 8 赛道均分 68.9（+29.7 分），隐藏配对盲控达 61.7。",
    "rowhead": "AIOGym Bench Track",
    "rowhead_zh": "AIOGym Bench 赛道",
    "cols": [
     [
-     "r82 (131M prev)",
-     "旧版 131M r82"
-    ],
-    [
-     "15B r50 (131M public)",
-     "131M 15B 第 50 轮"
+     "15B r50 (131M prev)",
+     "旧公开 131M 15B"
     ],
     [
      "v2.1 25M (it2050)",
@@ -1266,8 +1312,12 @@
      "v3.1 18.8M it100"
     ],
     [
+     "AIO M.2.30M (public)",
+     "M.2.30M（公开版）"
+    ],
+    [
      "Static-model MPC",
-     "静态模型MPC"
+     "静态模型 MPC"
     ]
    ],
    "rows": [
@@ -1275,11 +1325,11 @@
      "name": "7-track main mean",
      "name_zh": "7 条主赛道均分",
      "v": [
-      "42.1",
       "46.4",
       "31.7",
       "54.5",
       "54.0",
+      "69.9",
       "58.6"
      ]
     },
@@ -1287,11 +1337,11 @@
      "name": "Eval · 6 industrial mech (100% safe)",
      "name_zh": "评测 · 6 族工业机理（零跳停）",
      "v": [
-      "91.3",
       "89.7",
       "91.0",
       "83.1",
       "84.8",
+      "97.7",
       "90.3"
      ]
     },
@@ -1299,11 +1349,11 @@
      "name": "Eval · shift-12x5 (drift, 32)",
      "name_zh": "评测 · 永久漂移 12×5（32）",
      "v": [
-      "69.1",
       "66.3",
       "53.4",
       "75.9",
       "74.7",
+      "78.3",
       "39.2"
      ]
     },
@@ -1311,11 +1361,11 @@
      "name": "synth-12x5 (standard, 64)",
      "name_zh": "标准 12×5（64）",
      "v": [
-      "46.4",
       "54.0",
       "54.3",
       "79.6",
       "79.7",
+      "83.7",
       "69.8"
      ]
     },
@@ -1323,11 +1373,11 @@
      "name": "Eval · 14 MIT mech (drift)",
      "name_zh": "评测 · 14 族留出机理（含漂移）",
      "v": [
-      "31.4",
       "35.4",
       "10.8",
       "46.6",
       "47.0",
+      "65.3",
       "63.3"
      ]
     },
@@ -1335,11 +1385,11 @@
      "name": "synth-24x10 (large, 32)",
      "name_zh": "大规模 24×10（32）",
      "v": [
-      "20.0",
       "27.4",
       "1.4",
       "29.6",
       "33.6",
+      "62.0",
       "62.4"
      ]
     },
@@ -1347,11 +1397,11 @@
      "name": "synth-48x20 (plantwide, 16)",
      "name_zh": "超大规模 48×20（16）",
      "v": [
-      "12.2",
       "26.9",
       "-0.8",
       "19.1",
       "13.7",
+      "42.4",
       "39.4"
      ]
     },
@@ -1359,11 +1409,11 @@
      "name": "fault-12x5 (faults, 32)",
      "name_zh": "并发故障 12×5（32）",
      "v": [
-      "24.1",
       "25.2",
       "12.1",
       "48.0",
       "44.4",
+      "60.2",
       "46.1"
      ]
     },
@@ -1371,11 +1421,11 @@
      "name": "unpaired-12x5 (blind, 64)",
      "name_zh": "隐藏配对盲控 12×5（64）",
      "v": [
-      "-4.9",
       "-11.6",
       "15.7",
       "16.5",
       "27.8",
+      "61.7",
       "—"
      ]
     }
@@ -1411,21 +1461,51 @@
  ],
  "train_labels": [
   {
-   "prefix": "AIO-M.2.30M.OmniPlan",
-   "en": "M.2 OmniPlan · 30M",
-   "zh": "M.2 OmniPlan · 3000 万参数",
+   "prefix": "m3_118m",
+   "en": "AIO M.3.118M.OmniFound (Colab G4)",
+   "zh": "AIO M.3.118M.OmniFound（Colab G4）",
+   "show": true
+  },
+  {
+   "prefix": "AIO-M.3.118M.OmniFound",
+   "en": "AIO M.3.118M.OmniFound (Colab G4)",
+   "zh": "AIO M.3.118M.OmniFound（Colab G4）",
+   "show": true
+  },
+  {
+   "prefix": "m3_76m",
+   "en": "AIO M.3.76M.OmniFound (Colab G4)",
+   "zh": "AIO M.3.76M.OmniFound（Colab G4）",
+   "show": true
+  },
+  {
+   "prefix": "AIO-M.3.76M.OmniFound",
+   "en": "AIO M.3.76M.OmniFound (Colab G4)",
+   "zh": "AIO M.3.76M.OmniFound（Colab G4）",
+   "show": true
+  },
+  {
+   "prefix": "AIO-M.3.31M.OmniFound",
+   "en": "AIO M.3.31M.OmniFound (RTX 4090)",
+   "zh": "AIO M.3.31M.OmniFound（RTX 4090）",
    "show": true
   },
   {
    "prefix": "AIO-M.2.50M.OmniPlan",
-   "en": "M.2 OmniPlan · 50M",
-   "zh": "M.2 OmniPlan · 5000 万参数",
+   "en": "AIO M.2.50M.OmniPlan (RTX 5090)",
+   "zh": "AIO M.2.50M.OmniPlan（RTX 5090）",
    "show": true
+  },
+  {
+   "prefix": "AIO-M.2.30M.OmniPlan",
+   "en": "AIO M.2.30M.OmniPlan (RTX 4090)",
+   "zh": "AIO M.2.30M.OmniPlan（RTX 4090）",
+   "show": false
   }
  ],
  "exam_note": {
-  "en": "The archived Stage 15B r50 results use 720 steps per episode. Frozen Hold and oracle losses define the scoring scale. Replay scores use the recorded episode loss, which can differ from these references. The original simulator packs do not all pass current integrity checks. These are historical results.",
-  "zh": "公开版 15B r50 的存档评测每回合 720 步，以冻结的不动和 oracle 代价作为计分基准。回放按当次实际代价计分，可能偏离基准。部分旧仿真包未通过现版完整性校验，以下保留历史结果。"
+  "en": "Main tables report the current public release AIO M.2.30M.OmniPlan (30.4M, row=1080, policy_ema, selected on dev-val) on the frozen 720-step AIOGym Bench (0 = Hold, 100 = causal oracle MPC) and the independent blind-release-audit-v2 (unseen SciPy ODE and extreme MIMO). Archived NeqSim/DWSIM results and the five archived episode replays still reflect earlier Stage 15B r50 (131M) and are labeled explicitly. M.3 curves report in-training dev-val scores.",
+  "zh": "主表报告当前公开版 AIO M.2.30M.OmniPlan（3040 万参数，第 1080 轮 policy_ema，由独立 dev-val 选模）在冻结 720 步 AIOGym Bench（0 = 阀门不动，100 = 因果 oracle MPC）及独立封闭盲审 blind-release-audit-v2（未见外部 SciPy ODE 与极端 MIMO）上的实测。NeqSim / DWSIM 外部仿真表与下方 5 组交互回放仍对应归档版 131M（15B r50），文中已单独注明；M.3 曲线为训练期 dev-val 验证分。"
  },
  "curve": {
   "title": "Archived 131M public lineage (15B r50 [151], frozen)",
@@ -1595,6 +1675,223 @@
   ]
  },
  "curves": [
+  {
+   "label": "M.3 OmniFound · 31M / 76M / 118M (dev-val)",
+   "label_zh": "M.3 OmniFound 三档扩展（dev-val）",
+   "title": "AIO M.3 OmniFound · 3-point scaling ladder (in-training 6-track dev-val)",
+   "title_zh": "AIO M.3 OmniFound 三档规模扩展曲线（训练期 6 赛道 dev-val）",
+   "note": "In-training 6-track dev-val selection mean (dev-mimo 12×5/24×10/48×20, stress, unpaired, mech-harsh; distinct from the frozen 8-track AIOGym Bench). At iter 200, 240, and 280, 118M leads 31M at matched iterations (36.6 vs. 30.2, 44.5 vs. 37.9, 52.5 vs. 47.8), and 31M reached 50.4 at iter 320.",
+   "note_zh": "训练期 6 赛道 dev-val 选模均分（含 12×5/24×10/48×20、强扰动、盲控与苛刻机理，与冻结 8 赛道测试集严格隔离）。在同轮次 200 / 240 / 280 上，118M 持续领先 31M（36.6 vs 30.2、44.5 vs 37.9、52.5 vs 47.8），31M 至第 320 轮达 50.4。",
+   "ymin": -20,
+   "ymax": 65,
+   "x_label": "Training iteration (in-training dev-val, all eligible)",
+   "x_label_zh": "训练迭代轮数（训练期 dev-val，全部合格）",
+   "series": [
+    {
+     "key": "ind",
+     "name": "AIO M.3.118M.OmniFound (Colab G4)",
+     "name_zh": "AIO M.3.118M.OmniFound（Colab G4）"
+    },
+    {
+     "key": "level",
+     "name": "AIO M.3.76M.OmniFound (Colab G4)",
+     "name_zh": "AIO M.3.76M.OmniFound（Colab G4）"
+    },
+    {
+     "key": "all",
+     "name": "AIO M.3.31M.OmniFound (RTX 4090)",
+     "name_zh": "AIO M.3.31M.OmniFound（RTX 4090）"
+    }
+   ],
+   "points": [
+    [
+     40,
+     -11.4,
+     -8.4,
+     7.9
+    ],
+    [
+     80,
+     11.7,
+     20.1,
+     27.2
+    ],
+    [
+     120,
+     24.0,
+     28.0,
+     28.6
+    ],
+    [
+     160,
+     28.2,
+     34.0,
+     33.9
+    ],
+    [
+     200,
+     36.6,
+     34.5,
+     30.2
+    ],
+    [
+     240,
+     44.5,
+     44.0,
+     37.9
+    ],
+    [
+     280,
+     52.5,
+     46.2,
+     47.8
+    ],
+    [
+     320,
+     null,
+     null,
+     50.4
+    ]
+   ]
+  },
+  {
+   "label": "M.2 OmniPlan · 30M & 50M (dev-val)",
+   "label_zh": "M.2 OmniPlan 30M 与 50M（dev-val）",
+   "title": "AIO M.2 OmniPlan · 30M (completed, public it1080) & 50M (live) dev-val trajectory",
+   "title_zh": "AIO M.2 OmniPlan · 30M（已封板公开 it1080）与 50M（在训）dev-val 轨迹",
+   "note": "In-training 6-track dev-val mean. AIO M.2.30M.OmniPlan peaked at 70.4 (iter 1080, published as M3rcyzzz/AIO1; iter 300 pre-fix denominator outlier omitted). AIO M.2.50M.OmniPlan on RTX 5090 reached 67.6 at iter 720 and 67.1 at iter 960 while continuing past iter 1000.",
+   "note_zh": "训练期 6 赛道 dev-val 均分。AIO M.2.30M.OmniPlan 在第 1080 轮达到峰值 70.4 并公开发布为 M3rcyzzz/AIO1（已剔除修复前第 300 轮分母异常点）；RTX 5090 上的 AIO M.2.50M.OmniPlan 第 720 轮 67.6、第 960 轮 67.1，现已过第 1000 轮。",
+   "ymin": 40,
+   "ymax": 80,
+   "x_label": "Training iteration (in-training dev-val)",
+   "x_label_zh": "训练迭代轮数（训练期 dev-val）",
+   "series": [
+    {
+     "key": "ind",
+     "name": "AIO M.2.30M.OmniPlan (RTX 4090)",
+     "name_zh": "AIO M.2.30M.OmniPlan（RTX 4090）"
+    },
+    {
+     "key": "level",
+     "name": "AIO M.2.50M.OmniPlan (RTX 5090 · live)",
+     "name_zh": "AIO M.2.50M.OmniPlan（RTX 5090 在训）"
+    }
+   ],
+   "refs": [
+    {
+     "name": "M.2.30M public ckpt (it1080 dev-val)",
+     "name_zh": "M.2.30M 公开权重（it1080 dev-val）",
+     "v": 70.4
+    }
+   ],
+   "points": [
+    [
+     180,
+     null,
+     51.6
+    ],
+    [
+     240,
+     54.4,
+     53.5
+    ],
+    [
+     300,
+     null,
+     55.3
+    ],
+    [
+     360,
+     66.7,
+     61.6
+    ],
+    [
+     420,
+     63.0,
+     62.7
+    ],
+    [
+     480,
+     64.0,
+     59.9
+    ],
+    [
+     540,
+     64.9,
+     61.3
+    ],
+    [
+     600,
+     66.0,
+     62.1
+    ],
+    [
+     660,
+     64.3,
+     65.1
+    ],
+    [
+     720,
+     67.7,
+     67.6
+    ],
+    [
+     780,
+     68.7,
+     64.2
+    ],
+    [
+     840,
+     66.2,
+     65.2
+    ],
+    [
+     900,
+     69.2,
+     65.0
+    ],
+    [
+     960,
+     68.0,
+     67.1
+    ],
+    [
+     1020,
+     69.4,
+     null
+    ],
+    [
+     1080,
+     70.4,
+     null
+    ],
+    [
+     1140,
+     64.8,
+     null
+    ],
+    [
+     1200,
+     66.4,
+     null
+    ],
+    [
+     1260,
+     62.9,
+     null
+    ],
+    [
+     1320,
+     59.2,
+     null
+    ],
+    [
+     1380,
+     62.4,
+     null
+    ]
+   ]
+  },
   {
    "label": "DenseAPC v3/v3.1 · 18.8M (4090)",
    "label_zh": "DenseAPC v3/v3.1 · 18.8M（4090）",

@@ -48,6 +48,7 @@ function HeroScoreboard({ p, tr }: { p: Progress | null; tr: Tr }) {
   const tables = p.tables || []
   const tMain = tables.find((t) => t.chart && !t.dots && !t.compare && t.cols.length >= 5)
   const tExt = tables.find((t) => t.chart && !t.dots && !t.compare && t.cols.length === 2)
+  const tLineage = tables.find((t) => !t.chart && t.rows.some((r) => r.name.toLowerCase().includes("unpaired")))
   const iInd = findCol(tMain, "industrial")
   const iShift = findCol(tMain, "shift")
   const iNeq = findCol(tExt, "neqsim")
@@ -64,7 +65,13 @@ function HeroScoreboard({ p, tr }: { p: Progress | null; tr: Tr }) {
   const meanNet = rowMean(tMain, "net")
   const meanMpc = rowMean(tMain, "dmc")
 
-  if (indNet == null && shiftNet == null && neqNet == null && meanNet == null) return null
+  const blindRow = tLineage?.rows.find((r) => r.name.toLowerCase().includes("unpaired"))
+  const iPub = tLineage ? tLineage.cols.findIndex(([en]) => en.toLowerCase().includes("public")) : -1
+  const iPrev131 = tLineage ? tLineage.cols.findIndex(([en]) => en.toLowerCase().includes("15b")) : -1
+  const blindNet = blindRow && iPub >= 0 ? parseScore(blindRow.v[iPub]) : null
+  const blindPrev = blindRow && iPrev131 >= 0 && iPrev131 !== iPub ? parseScore(blindRow.v[iPrev131]) : null
+
+  if (indNet == null && shiftNet == null && neqNet == null && meanNet == null && blindNet == null) return null
 
   return (
     <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4">
@@ -74,7 +81,7 @@ function HeroScoreboard({ p, tr }: { p: Progress | null; tr: Tr }) {
           unit={meanMpc != null ? `vs ${meanMpc.toFixed(1)}` : undefined}
           label={tr(
             "7-track AIOGym Bench mean (vs. Static-model MPC)",
-            "7 条主赛道均分（对照静态模型MPC）",
+            "7 条主赛道均分（对照静态模型 MPC）",
           )}
         />
       )}
@@ -94,16 +101,25 @@ function HeroScoreboard({ p, tr }: { p: Progress | null; tr: Tr }) {
           unit={shiftMpc != null ? `vs ${shiftMpc.toFixed(1)}` : undefined}
           label={tr(
             `Permanent drift 12×5 (Static-model MPC ${shiftMpc?.toFixed(1) ?? "—"})`,
-            `永久漂移 12×5（静态模型MPC ${shiftMpc?.toFixed(1) ?? "—"}）`,
+            `永久漂移 12×5（静态模型 MPC ${shiftMpc?.toFixed(1) ?? "—"}）`,
           )}
         />
       )}
-      {neqNet != null && dwNet != null && (
+      {blindNet != null ? (
+        <Stat
+          value={blindNet.toFixed(1)}
+          unit={tr("100% safe", "零跳停")}
+          label={tr(
+            `Blind pairing 12×5 · no pairing hints${blindPrev != null ? ` (prev 131M ${blindPrev.toFixed(1)})` : ""}`,
+            `隐藏配对盲控 12×5 · 零配对提示${blindPrev != null ? `（旧 131M ${blindPrev.toFixed(1)}）` : ""}`,
+          )}
+        />
+      ) : neqNet != null && dwNet != null && (
         <Stat
           value={`${neqNet.toFixed(1)} / ${dwNet.toFixed(1)}`}
           label={tr(
             `NeqSim / DWSIM (Static-model MPC ${neqMpc?.toFixed(1) ?? "—"} / ${dwMpc?.toFixed(1) ?? "—"})`,
-            `NeqSim / DWSIM 外部仿真（静态模型MPC ${neqMpc?.toFixed(1) ?? "—"} / ${dwMpc?.toFixed(1) ?? "—"}）`,
+            `NeqSim / DWSIM 外部仿真（静态模型 MPC ${neqMpc?.toFixed(1) ?? "—"} / ${dwMpc?.toFixed(1) ?? "—"}）`,
           )}
         />
       )}
@@ -140,16 +156,16 @@ export function App() {
 
           <dl className="grid gap-2 text-[13px] text-foreground/85 sm:grid-cols-3">
             <div className="rounded-[8px] border bg-card px-3 py-2">
-              <dt className="font-semibold text-foreground">{tr("Model (Stage 15B r50)", "模型（公开版 15B r50）")}</dt>
-              <dd className="mt-0.5 text-muted-foreground">{tr("The same 131M weights were evaluated at 12×5, 24×10 and 48×20.", "同一套约 1.31 亿参数的权重在 12×5、24×10 和 48×20 三种规模上评测。")}</dd>
+              <dt className="font-semibold text-foreground">{tr("Public model · AIO M.2.30M.OmniPlan", "公开模型 · AIO M.2.30M.OmniPlan")}</dt>
+              <dd className="mt-0.5 text-muted-foreground">{tr("One 30.4M pure-neural checkpoint (zero deploy formulas) evaluated at 12×5, 24×10 and 48×20.", "单一 3040 万参数纯神经网络权重（部署零公式），直接评测于 12×5、24×10 与 48×20。")}</dd>
             </div>
             <div className="rounded-[8px] border bg-card px-3 py-2">
               <dt className="font-semibold text-foreground">{tr("Score anchors", "计分基准")}</dt>
-              <dd className="mt-0.5 text-muted-foreground">{tr("Hold defines zero. The oracle reference sets the nominal 100-point mark. Scores can be negative or exceed 100.", "不动基准为 0 分，oracle 为名义 100 分基准。得分可以为负，也可以超过 100。")}</dd>
+              <dd className="mt-0.5 text-muted-foreground">{tr("Hold defines zero. Causal oracle MPC sets the nominal 100-point mark. Scores can be negative or exceed 100.", "不动基准为 0 分，因果 oracle MPC 为名义 100 分基准。得分可为负，也可略超 100。")}</dd>
             </div>
             <div className="rounded-[8px] border bg-card px-3 py-2">
-              <dt className="font-semibold text-foreground">{tr("Simulation coverage", "仿真评测范围")}</dt>
-              <dd className="mt-0.5 text-muted-foreground">{tr("20 Hflash cases and two external simulators. These scores were visible during development.", "20 个 Hflash 机理案例与两个外部仿真器。研发期间可见这些评测结果。")}</dd>
+              <dt className="font-semibold text-foreground">{tr("Separated validation & blind audit", "选模隔离与盲审")}</dt>
+              <dd className="mt-0.5 text-muted-foreground">{tr("Checkpoints are selected on dev-val, tested on 8 frozen AIOGym Bench tracks, and verified on unseen SciPy ODE & extreme MIMO audits.", "权重由 dev-val 选模，再经冻结 8 赛道与未见外部 SciPy ODE / 极端 MIMO 盲审验收。")}</dd>
             </div>
           </dl>
 
