@@ -5,6 +5,7 @@ import json
 import math
 from dataclasses import replace
 from pathlib import Path
+from types import FunctionType, SimpleNamespace
 
 import numpy as np
 import pytest
@@ -1039,3 +1040,91 @@ def test_blind_audit_365_isolation_lifecycle_and_three_way_semantics():
         assert rep_act["simulator_isolation"]["forbidden_ref"] == "after_act:ProcessBatch"
     finally:
         torch.set_num_threads(prev_threads)
+
+
+def test_blind_audit_368_static_mpc_free_response_tail_and_saturated_du_accounting():
+    """Issue #368: StaticLinearMPC must include full constant-tail free-response increments up to N-1,
+    separate proposal from applied-command history under position saturation, and support N > H."""
+    Original = blind_audit._ExternalStaticLinearMPC
+
+    def _step_fn(spec, horizon):
+        if horizon == 3:
+            return np.array([0.25, 1.0, 1.0], dtype=np.float64)[:, None, None]
+        if horizon == 5:
+            return np.array([0.2, 0.4, 0.6, 0.8, 1.0], dtype=np.float64)[:, None, None]
+        raise AssertionError(f"Unexpected horizon {horizon}")
+
+    f = Original.__init__
+
+    class _KnownMPC(Original):
+        __init__ = FunctionType(
+            f.__code__,
+            dict(f.__globals__, _build_static_linear_mpc_step_matrix=_step_fn),
+            f.__name__,
+            f.__defaults__,
+            f.__closure__,
+        )
+
+    spec = SimpleNamespace(
+        ncv=1,
+        nmv=1,
+        band=np.ones(1),
+        slew=np.ones(1),
+        u_lo=np.zeros(1),
+        u_hi=np.ones(1),
+    )
+
+    # 1. Exact DMC free-response tail (Bug 1): H=3, S=[0.25, 1, 1], past move=+1 -> y_free=[1, 1, 1]
+    a = _KnownMPC(spec, horizon=3, ctrl_h=1, move_w=0.8)
+    assert a.act_du(np.array([0.0]), np.array([1.5]))[0] == pytest.approx(1.0)
+    y = np.array([0.25])
+    sp = np.array([0.85])
+    np.testing.assert_allclose(a.free_response(y)[:, 0], np.array([1.0, 1.0, 1.0]), atol=1e-12)
+    u = a.act_du(y, sp)
+    exact = a.K_gain @ (sp - np.ones(3))
+    assert float(u.item()) == pytest.approx(float(exact.item()), abs=1e-12)
+    assert float(u.item()) < 0.0  # exact negative pullback (-0.124884), NOT buggy +0.152636
+
+    # 2. Separate proposal & applied-command accounting under position saturation (Bug 2)
+    b = _KnownMPC(spec, horizon=3, ctrl_h=1, move_w=0.8)
+    asked = b.propose_du(np.array([1.0]), np.array([1.8]))
+    assert float(asked.item()) > 0.5
+    assert float(b.du_hist[0].item()) == 0.0  # propose_du does not mutate du_hist
+    actual = np.clip(1.0 + asked, spec.u_lo, spec.u_hi) - 1.0
+    b.record_applied_du(actual)
+    assert float(b.du_hist[0].item()) == pytest.approx(0.0, abs=1e-12)
+    next_after_sat = b.propose_du(np.array([1.0]), np.array([1.1]))
+    fresh_next = _KnownMPC(spec, horizon=3, ctrl_h=1, move_w=0.8).propose_du(np.array([1.0]), np.array([1.1]))
+    assert float(next_after_sat.item()) == pytest.approx(float(fresh_next.item()), abs=1e-12)
+    assert float(next_after_sat.item()) > 0.0  # holds at upper bound (+0.083256), NOT spurious -0.147797
+
+    # Also verify act_du(..., u_cmd=...) clips and records applied command directly
+    b2 = _KnownMPC(spec, horizon=3, ctrl_h=1, move_w=0.8)
+    applied = b2.act_du(np.array([1.0]), np.array([1.8]), u_cmd=np.array([1.0]))
+    assert float(applied.item()) == pytest.approx(0.0, abs=1e-12)
+    assert float(b2.du_hist[0].item()) == pytest.approx(0.0, abs=1e-12)
+
+    # 3. Decoupled step_horizon N > H (slow dynamics): H=3, N=5, S=[0.2,0.4,0.6,0.8,1.0]
+    c = _KnownMPC(spec, horizon=3, ctrl_h=1, move_w=0.8, step_horizon=5)
+    c.record_applied_du(np.array([1.0]))
+    # Measured y=0.2 (1 step after +1 move) -> next 3 free-response steps are [0.4, 0.6, 0.8]
+    np.testing.assert_allclose(c.free_response(np.array([0.2]))[:, 0], np.array([0.4, 0.6, 0.8]), atol=1e-12)
+    c.record_applied_du(np.array([0.0]))
+    # Now 2 steps after +1 move, measured y=0.4 -> next 3 free-response steps are [0.6, 0.8, 1.0]
+    np.testing.assert_allclose(c.free_response(np.array([0.4]))[:, 0], np.array([0.6, 0.8, 1.0]), atol=1e-12)
+
+    # 4. End-to-end episode reports pos_sat_steps and records clipped du_applied in run_external_scipy_audit
+    class _ZeroCtl:
+        def reset(self, spec):
+            pass
+        def act(self, obs):
+            return torch.zeros_like(obs["mv_mask"])
+
+    ext = run_external_scipy_audit(_ZeroCtl, audit_seed=888_234, steps=60, episodes_per_plant=1, mpc_step_horizon=24)
+    assert ext["calibration"]["free_response_tail"] == "constant_plateau_full_N"
+    assert ext["calibration"]["du_history_accounting"] == "applied_clipped_command"
+    assert ext["calibration"]["step_horizon"] == 24
+    assert "static_mpc_pos_sat_episodes" in ext and "static_mpc_pos_sat_steps" in ext
+    for pdata in ext["plants"].values():
+        assert "pos_sat_steps" in pdata["episodes"][0]["static_mpc"]
+        assert "pos_sat_steps" in pdata["episodes"][0]["model"]

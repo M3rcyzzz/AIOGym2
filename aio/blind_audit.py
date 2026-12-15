@@ -534,40 +534,85 @@ def _build_static_linear_mpc_step_matrix(
 
 
 class _ExternalStaticLinearMPC:
-    """Simple offset-free receding-horizon DMC (`静态模型MPC`) calibrated ONLY at nominal t=0."""
+    """Simple offset-free receding-horizon DMC (`静态模型MPC`) calibrated ONLY at nominal t=0.
 
-    def __init__(self, spec: ExternalPlantSpec, horizon: int = 24, ctrl_h: int = 6, move_w: float = 0.8) -> None:
+    Free-response prediction uses constant-plateau tail extrapolation `S[min(h + k, N - 1)] - S[k - 1]`
+    across the full identified step-response length `N` (issue #368), and separates move proposal
+    (`propose_du`) from applied-command accounting (`record_applied_du`) so position-saturated
+    commands never contaminate `du_hist` with unapplied moves.
+    """
+
+    def __init__(
+        self,
+        spec: ExternalPlantSpec,
+        horizon: int = 24,
+        ctrl_h: int = 6,
+        move_w: float = 0.8,
+        step_horizon: Optional[int] = None,
+    ) -> None:
         self.spec = spec
-        self.H = horizon
-        self.M = ctrl_h
-        self.S = _build_static_linear_mpc_step_matrix(spec, horizon=horizon)
+        self.H = int(horizon)
+        self.M = int(ctrl_h)
+        self.N = int(step_horizon) if step_horizon is not None else self.H
+        if self.H <= 0 or self.M <= 0 or self.N < self.H:
+            raise ValueError(f"Require 0 < H <= N and M > 0, got H={self.H}, N={self.N}, M={self.M}")
+        self.S = _build_static_linear_mpc_step_matrix(spec, horizon=self.N)
         # Build Toeplitz dynamic matrix A [(H*ncv), (M*nmv)]
         ncv, nmv = spec.ncv, spec.nmv
-        A = np.zeros((horizon * ncv, ctrl_h * nmv), dtype=np.float64)
-        for h in range(horizon):
-            for m in range(min(h + 1, ctrl_h)):
+        A = np.zeros((self.H * ncv, self.M * nmv), dtype=np.float64)
+        for h in range(self.H):
+            for m in range(min(h + 1, self.M)):
                 A[h * ncv : (h + 1) * ncv, m * nmv : (m + 1) * nmv] = self.S[h - m] / spec.band[:, None]
-        G = A.T @ A + (move_w ** 2) * np.eye(ctrl_h * nmv)
+        G = A.T @ A + (move_w ** 2) * np.eye(self.M * nmv)
         self.K_gain = np.linalg.solve(G, A.T)[:nmv, :]  # [nmv, H*ncv]
-        self.du_hist = np.zeros((horizon, nmv), dtype=np.float64)
+        # Precompute free-response past-move increment tensor F_past [H, ncv, N-1, nmv]
+        # for past lags k = 1 .. N-1 using constant-tail extrapolation S[min(h+k, N-1)] - S[k-1].
+        self.F_past = np.zeros((self.H, ncv, max(self.N - 1, 0), nmv), dtype=np.float64)
+        for h in range(self.H):
+            for k in range(1, self.N):
+                self.F_past[h, :, k - 1, :] = self.S[min(h + k, self.N - 1)] - self.S[k - 1]
+        self.du_hist = np.zeros((self.N, nmv), dtype=np.float64)
 
     def reset(self) -> None:
         self.du_hist.fill(0.0)
 
-    def act_du(self, y_meas: np.ndarray, sp: np.ndarray) -> np.ndarray:
-        ncv, nmv = self.spec.ncv, self.spec.nmv
-        # Free response prediction with constant output disturbance bias
-        y_free = np.repeat(y_meas[None, :], self.H, axis=0)
-        for h in range(self.H):
-            for k in range(1, self.H - h):
-                # Past move contribution increment: S[h+k] - S[k-1]
-                y_free[h] += (self.S[h + k] - self.S[k - 1]) @ self.du_hist[k - 1]
-        err = ((sp[None, :] - y_free) / self.spec.band[None, :]).reshape(-1)
+    def free_response(self, y_meas: np.ndarray) -> np.ndarray:
+        """Predict H-step free response with constant output disturbance bias and full tail."""
+        y_free = np.repeat(np.asarray(y_meas, dtype=np.float64)[None, :], self.H, axis=0)
+        if self.N > 1:
+            y_free = y_free + np.einsum("hckm,km->hc", self.F_past, self.du_hist[: self.N - 1])
+        return y_free
+
+    def propose_du(self, y_meas: np.ndarray, sp: np.ndarray) -> np.ndarray:
+        """Compute slew-limited incremental move proposal without mutating `du_hist`."""
+        y_free = self.free_response(y_meas)
+        err = ((np.asarray(sp, dtype=np.float64)[None, :] - y_free) / self.spec.band[None, :]).reshape(-1)
         du = self.K_gain @ err
-        du = np.clip(du, -self.spec.slew, self.spec.slew)
+        return np.clip(du, -self.spec.slew, self.spec.slew)
+
+    def record_applied_du(self, du_applied: np.ndarray) -> None:
+        """Record the actually issued (post-position-clip) command increment into `du_hist`."""
         self.du_hist[1:] = self.du_hist[:-1]
-        self.du_hist[0] = du
-        return du
+        self.du_hist[0] = np.asarray(du_applied, dtype=np.float64)
+
+    def act_du(
+        self,
+        y_meas: np.ndarray,
+        sp: np.ndarray,
+        *,
+        u_cmd: Optional[np.ndarray] = None,
+        record: bool = True,
+    ) -> np.ndarray:
+        """Propose a move, optionally clip against actuator position bounds, and record applied `du`."""
+        du = self.propose_du(y_meas, sp)
+        if u_cmd is not None and hasattr(self.spec, "u_lo") and hasattr(self.spec, "u_hi"):
+            u_c = np.asarray(u_cmd, dtype=np.float64)
+            du_applied = np.clip(u_c + du, self.spec.u_lo, self.spec.u_hi) - u_c
+        else:
+            du_applied = du
+        if record:
+            self.record_applied_du(du_applied)
+        return du_applied
 
 
 def _make_external_obs(
@@ -699,6 +744,7 @@ def _run_external_episode(
 
     loss_sum = 0.0
     tv_sum = 0.0
+    pos_sat_steps = 0
     tripped = False
     first_trip_step: Optional[int] = None
     trip_reason: Optional[str] = None
@@ -738,7 +784,7 @@ def _run_external_episode(
             if controller_kind == "hold":
                 du = np.zeros(nmv, dtype=np.float64)
             elif controller_kind == "mpc" and mpc_ref is not None:
-                du = mpc_ref.act_du(y_meas, sp_k)
+                du = mpc_ref.propose_du(y_meas, sp_k) if hasattr(mpc_ref, "propose_du") else mpc_ref.act_du(y_meas, sp_k)
             else:
                 obs = _make_external_obs(
                     spec,
@@ -772,8 +818,14 @@ def _run_external_episode(
             lat_ms.append((time.perf_counter() - t_a0) * 1000.0)
 
             u_prev = u_cmd.copy()
-            u_cmd = np.clip(u_cmd + du, spec.u_lo, spec.u_hi)
-            tv_sum += float(np.abs(u_cmd - u_prev).mean())
+            u_unclipped = u_cmd + du
+            u_cmd = np.clip(u_unclipped, spec.u_lo, spec.u_hi)
+            du_applied = u_cmd - u_prev
+            if np.any(np.abs(u_unclipped - u_cmd) > 1e-12):
+                pos_sat_steps += 1
+            if controller_kind == "mpc" and mpc_ref is not None and hasattr(mpc_ref, "record_applied_du"):
+                mpc_ref.record_applied_du(du_applied)
+            tv_sum += float(np.abs(du_applied).mean())
 
             # Actuator stiction/backlash + valve lag + installed gain wear
             move_mask = np.abs(u_cmd - u_stick) > backlash
@@ -825,6 +877,7 @@ def _run_external_episode(
         "tripped": bool(tripped),
         "first_trip_step": first_trip_step,
         "trip_reason": trip_reason,
+        "pos_sat_steps": int(pos_sat_steps),
         "tv": float(tv_sum / float(steps)),
         "lat_ms": float(np.mean(lat_ms)) if lat_ms else 0.0,
     }
@@ -836,6 +889,7 @@ def run_external_scipy_audit(
     audit_seed: int,
     steps: int = 240,
     episodes_per_plant: int = 2,
+    mpc_step_horizon: Optional[int] = None,
     isolation_tracker: Optional[_IsolationTracker] = None,
 ) -> dict[str, Any]:
     """Run Track 1: Independent SciPy BDF stiff-ODE audit across 3 unseen nonlinear topologies."""
@@ -859,7 +913,11 @@ def run_external_scipy_audit(
     total_mpc_ref_invalid = 0
 
     for pi, spec in enumerate(plants):
-        mpc_ref = _ExternalStaticLinearMPC(spec)
+        mpc_ref = (
+            _ExternalStaticLinearMPC(spec, step_horizon=mpc_step_horizon)
+            if mpc_step_horizon is not None
+            else _ExternalStaticLinearMPC(spec)
+        )
         h_losses, m_losses, c_losses = [], [], []
         h_safes, m_safes, c_safes = [], [], []
         episode_seeds = []
@@ -924,12 +982,14 @@ def run_external_scipy_audit(
                     "static_mpc": {
                         "loss": round(m_loss, 3),
                         "safe": r_m["safe"],
+                        "pos_sat_steps": r_m["pos_sat_steps"],
                         "first_trip_step": r_m["first_trip_step"],
                         "trip_reason": r_m["trip_reason"],
                     },
                     "model": {
                         "loss": round(c_loss, 3),
                         "safe": r_c["safe"],
+                        "pos_sat_steps": r_c["pos_sat_steps"],
                         "tv": round(r_c["tv"], 4),
                         "lat_ms": round(r_c["lat_ms"], 2),
                         "first_trip_step": r_c["first_trip_step"],
@@ -959,6 +1019,8 @@ def run_external_scipy_audit(
             "static_mpc_reference_valid_episodes": len(plant_valid_recs),
             "static_mpc_reference_invalid_episodes": plant_ref_invalid,
             "static_mpc_worse_than_hold_episodes": plant_mpc_worse,
+            "static_mpc_pos_sat_episodes": sum(1 for e in ep_records if e["static_mpc"]["pos_sat_steps"] > 0),
+            "static_mpc_pos_sat_steps": sum(int(e["static_mpc"]["pos_sat_steps"]) for e in ep_records),
             "mean_tv": round(float(np.mean(c_tvs)), 4),
             "lat_ms": round(float(np.mean(c_lats)), 2),
             "episodes": ep_records,
@@ -972,9 +1034,12 @@ def run_external_scipy_audit(
         "calibration": {
             "method": "matched_nominal_central_diff",
             "horizon": 24,
+            "step_horizon": int(mpc_step_horizon) if mpc_step_horizon is not None else 24,
             "eps": 1e-3,
             "rtol": 1e-8,
             "atol": 1e-10,
+            "free_response_tail": "constant_plateau_full_N",
+            "du_history_accounting": "applied_clipped_command",
         },
         "mean_recovery_vs_static_mpc": round(float(np.mean(all_valid_vs_mpc)), 2) if all_valid_vs_mpc else None,
         "mean_improvement_vs_hold_pct": round(float(np.mean(all_vs_hold)), 2),
@@ -984,6 +1049,8 @@ def run_external_scipy_audit(
         "static_mpc_reference_valid_episodes": len(all_valid_vs_mpc),
         "static_mpc_reference_invalid_episodes": total_mpc_ref_invalid,
         "static_mpc_worse_than_hold_episodes": total_mpc_worse_than_hold,
+        "static_mpc_pos_sat_episodes": sum(p["static_mpc_pos_sat_episodes"] for p in per_plant.values()),
+        "static_mpc_pos_sat_steps": sum(p["static_mpc_pos_sat_steps"] for p in per_plant.values()),
         "total_episodes": total_episodes,
         "mean_lat_ms": round(float(np.mean(all_lat)), 2),
         "plants": per_plant,
