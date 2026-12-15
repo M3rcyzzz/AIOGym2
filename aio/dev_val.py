@@ -431,6 +431,8 @@ def resolve_sim_device_tag(sim_device: str, device: torch.device) -> str:
     - `'cpu'` -> `'cpu'`
     - `'hybrid'` on CUDA -> `'hybrid'` (mechanistic Triton DAG VM on CUDA; synthetic sim/DMC on CPU)
     - `'hybrid'` on non-CUDA -> `'cpu'`
+    - `'smart'` on CUDA -> `'smart'` (mechanistic & large `ncv >= 24` synthetic on CUDA; small synthetic on CPU)
+    - `'smart'` on non-CUDA -> `'cpu'`
     - `'auto'` / `'cuda'` -> `str(device.type)` (bit-identical to legacy hashes)
     """
     mode = str(sim_device).lower()
@@ -438,16 +440,26 @@ def resolve_sim_device_tag(sim_device: str, device: torch.device) -> str:
         return "cpu"
     if mode == "hybrid":
         return "hybrid" if device.type == "cuda" else "cpu"
+    if mode == "smart":
+        return "smart" if device.type == "cuda" else "cpu"
     return str(device.type)
 
 
-def resolve_track_sim_device(sim_device: str, device: torch.device, *, is_mech: bool) -> torch.device:
+def resolve_track_sim_device(
+    sim_device: str,
+    device: torch.device,
+    *,
+    is_mech: bool,
+    ncv: int = 0,
+) -> torch.device:
     """Resolve concrete simulator/oracle execution device for one batch or track."""
     mode = str(sim_device).lower()
     if mode == "cpu":
         return torch.device("cpu")
     if mode == "hybrid":
         return device if (bool(is_mech) and device.type == "cuda") else torch.device("cpu")
+    if mode == "smart":
+        return device if ((bool(is_mech) or int(ncv) >= 24) and device.type == "cuda") else torch.device("cpu")
     return device
 
 

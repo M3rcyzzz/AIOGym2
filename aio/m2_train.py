@@ -34,6 +34,7 @@ import random
 import shutil
 import time
 from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
@@ -106,6 +107,7 @@ from aio.m2_net import (
     encode_public_obs_m2,
     encode_public_obs_m2_dual,
     flip_mv_feat_m2,
+    parse_grad_ckpt_mode,
     resolve_mv_unit_slew,
     save_aio_m2_ckpt,
     snapshot_policy_state_m2,
@@ -269,6 +271,8 @@ def build_train_recipe(
         "sim_device_effective": sim_device_effective,
         "device_type": str(device.type),
     }
+    if bool(getattr(args, "async_rollout", False)):
+        recipe["async_rollout"] = True
     return _norm_recipe_val(recipe)
 
 
@@ -647,11 +651,13 @@ def _warmup_prefix_any(
     pair_is_signed: bool = True,
     canonical_sign: Optional[torch.Tensor] = None,
     force_dual: bool = False,
+    sync_chunks: bool = False,
 ) -> tuple[torch.Tensor, CascadedEMACache, GaplessPairCache, PipeRingCache, torch.Tensor, Optional[SurpriseCacheM3]]:
     res = policy.warmup_prefix_state(
         cv_obs, mv_obs, pair, cm, mm,
         dual_mv=dual_mv, pair_is_signed=pair_is_signed,
         canonical_sign=canonical_sign, force_dual=force_dual,
+        sync_chunks=sync_chunks,
     )
     if len(res) == 6:
         return res[0], res[1], res[2], res[3], res[4], res[5]
@@ -707,7 +713,7 @@ def _forward_seq_any(
     gram_ema0: Optional[torch.Tensor] = None,
     surprise_state0: Optional[SurpriseCacheM3] = None,
     t_offset: int = 0,
-    grad_ckpt: bool = False,
+    grad_ckpt: bool | int | str = False,
     sync_layers: bool = False,
     dual_mv: Optional[torch.Tensor] = None,
     pair_is_signed: bool = True,
@@ -1128,8 +1134,8 @@ def collect_base_and_tree_m2(
 ) -> dict[str, Any]:
     is_mech = bool(ready.is_mech)
     # GPU-native Triton single-launch DAG VM makes mechanistic ODE/DAE rollouts 100x+ faster directly on CUDA,
-    # while `hybrid` routes synthetic rollouts/DMC onto CPU to avoid consumer-GPU FP64 & sync-loop overhead.
-    sim_dev = resolve_track_sim_device(sim_device, device, is_mech=is_mech)
+    # while `hybrid` routes synthetic rollouts/DMC onto CPU and `smart` keeps mech + ncv>=24 on CUDA.
+    sim_dev = resolve_track_sim_device(sim_device, device, is_mech=is_mech, ncv=ready.batch.ncv)
     batch = ready.batch.to(sim_dev)
     step_gm = "adaptive_fast" if is_mech else "fixed"
     B, ncv, nmv = batch.n, batch.ncv, batch.nmv
@@ -1199,8 +1205,23 @@ def collect_base_and_tree_m2(
         return torch.where(use_ps[:, None, None] & e_keep, raw_ps, torch.zeros_like(raw_ps)).to(dtype=b_cur.dtype)
 
     eval_steps_main = max(1, steps - switch_k)
-    hold_steps_main, _ = _hold_rollout_losses(batch, steps=eval_steps_main, guard_mode=step_gm)
-    hold_full_raw = hold_steps_main.mean(dim=1)
+    hold_steps_main: Optional[torch.Tensor]
+    if (
+        ready.hold_steps_loss is not None
+        and int(ready.hold_steps_loss.shape[0]) == B
+        and int(ready.hold_steps_loss.shape[1]) >= eval_steps_main
+    ):
+        hold_steps_main = ready.hold_steps_loss[:, :eval_steps_main].to(device=sim_dev, dtype=torch.float32)
+        hold_full_raw = hold_steps_main.mean(dim=1)
+    elif mode != "oracle_noisy" and ready.hold_loss is not None and int(ready.hold_loss.shape[0]) == B:
+        # On policy/prbs rollouts with precomputed `ready.hold_loss`, skip the redundant B-wide 720-step
+        # Hold rollout (e.g. saves ~33s on 12x5 mech); k0==0 tree forks still compute exact matched Hold
+        # strictly for their `Bf` (2..8) selected units below.
+        hold_steps_main = None
+        hold_full_raw = ready.hold_loss.to(device=sim_dev, dtype=torch.float32)
+    else:
+        hold_steps_main, _ = _hold_rollout_losses(batch, steps=eval_steps_main, guard_mode=step_gm)
+        hold_full_raw = hold_steps_main.mean(dim=1)
     hold_scale = (
         ready.hold_loss.to(device=sim_dev, dtype=torch.float32).clamp(0.5, 200.0)
         if ready.hold_loss is not None
@@ -1320,6 +1341,7 @@ def collect_base_and_tree_m2(
 
     policy.eval()
     t_base0 = time.time()
+    cur_has_dual_cache: Optional[bool] = None
     for k in range(steps):
         if switch_k > 0 and k == switch_k:
             # Seamless live plant switch WITHOUT resetting pol_state -> teaches online forgetting & rapid re-ID!
@@ -1333,6 +1355,7 @@ def collect_base_and_tree_m2(
             raw_loss_sum.zero_()
             first_term_k.fill_(steps)
             term_cause.zero_()
+            cur_has_dual_cache = None
 
         k_env = (k - switch_k) if (switch_k > 0 and k >= switch_k) else k
         if (
@@ -1431,10 +1454,31 @@ def collect_base_and_tree_m2(
             else:
                 a_can = a_jit
         else:
-            step_kw: dict[str, Any] = dict(
-                dual_mv=dual_mv_k, pair_is_signed=pair_is_signed_k,
-                canonical_sign=s_sign,
+            if cur_has_dual_cache is None:
+                cur_has_dual_cache = bool(dual_mv_k.any().item())
+                just_switched = switch_k > 0 and k == switch_k
+            else:
+                just_switched = False
+            st_already_dual = (
+                pol_state is not None
+                and pol_state.pipe is not None
+                and int(pol_state.pipe.mv_ring.shape[1]) == 2 * nmv
             )
+            if cur_has_dual_cache or st_already_dual:
+                step_kw: dict[str, Any] = dict(
+                    dual_mv=dual_mv_k, pair_is_signed=pair_is_signed_k,
+                    canonical_sign=s_sign, force_dual=True,
+                )
+            elif just_switched:
+                step_kw = dict(
+                    dual_mv=dual_mv_k, pair_is_signed=pair_is_signed_k,
+                    canonical_sign=s_sign, force_dual=False,
+                )
+            else:
+                step_kw = dict(
+                    dual_mv=dual_mv_k, pair_is_signed=pair_is_signed_k,
+                    canonical_sign=s_sign, force_dual=False, known_no_dual=True,
+                )
             if _is_m3(policy):
                 step_kw["cv_value"] = cv_meas_k
                 step_kw["cv_band"] = cv_band_meas_k
@@ -1640,7 +1684,11 @@ def collect_base_and_tree_m2(
     oracle_post_verified = torch.zeros(B, dtype=torch.bool)
     hold_full_raw_cpu = hold_full_raw.cpu()
     post_off_main = max(0, min(eval_steps_main - 1, post_start - switch_k))
-    hold_post_cont_raw_cpu = hold_steps_main[:, post_off_main:].mean(dim=1).cpu()
+    hold_post_cont_raw_cpu = (
+        hold_steps_main[:, post_off_main:].mean(dim=1).cpu()
+        if hold_steps_main is not None
+        else hold_full_raw_cpu.clone()
+    )
     if mode == "oracle_noisy":
         # Unclamped, matched-horizon, matched-start Hold verification (#239):
         # - Full-episode value (`oracle_full_verified`): compares full main rollout from t=0 against
@@ -1880,6 +1928,7 @@ def collect_base_and_tree_m2(
         hyb_tied_steps = torch.zeros((Bf, H_f), dtype=torch.bool, device=device)
         hyb_probe_steps_mask = torch.zeros((Bf, H_f), dtype=torch.bool, device=device)
 
+        sub_has_dual_cache: Optional[bool] = None
         for t in range(H_f):
             kt = k0 + t
             obs_all_raw = hflash.observe(sub_batch, sub_st, kt, units="normalized", unpaired=False)
@@ -1907,10 +1956,23 @@ def collect_base_and_tree_m2(
                 mv_dim=mv_dim_pol, use_nominal_slew=use_nom_slew_pol,
             )
 
-            br_step_kw: dict[str, Any] = dict(
-                dual_mv=dual_p, pair_is_signed=pis_p,
-                canonical_sign=s_sgn_p,
+            if sub_has_dual_cache is None:
+                sub_has_dual_cache = bool(dual_p.any().item())
+            sub_st_dual = (
+                sub_pol_st is not None
+                and sub_pol_st.pipe is not None
+                and int(sub_pol_st.pipe.mv_ring.shape[1]) == 2 * nmv
             )
+            if sub_has_dual_cache or sub_st_dual:
+                br_step_kw: dict[str, Any] = dict(
+                    dual_mv=dual_p, pair_is_signed=pis_p,
+                    canonical_sign=s_sgn_p, force_dual=True,
+                )
+            else:
+                br_step_kw = dict(
+                    dual_mv=dual_p, pair_is_signed=pis_p,
+                    canonical_sign=s_sgn_p, force_dual=False, known_no_dual=True,
+                )
             br_meas_all, br_band_all = _extract_public_fixed_origin_cv(sub_batch, sub_st, kt, device=device)
             br_meas_p = br_meas_all[pol_idx_dev]
             br_band_p = br_band_all[pol_idx_dev]
@@ -2129,7 +2191,7 @@ def collect_base_and_tree_m2(
         told_bf = told_sim[idx_b.to(sim_dev)].cpu()
 
         # Matched-start, matched-horizon unclamped Hold for fork teacher verification (#239)
-        if k0 == 0 and switch_k == 0 and H_f <= hold_steps_main.shape[1]:
+        if k0 == 0 and switch_k == 0 and hold_steps_main is not None and H_f <= hold_steps_main.shape[1]:
             hold_fork_raw = hold_steps_main[idx_b.to(sim_dev), :H_f].mean(dim=1).cpu()
         elif k0 > 0 and hold_g >= 0:
             hold_fork_raw = L_bk[:, hold_g, :].mean(dim=-1)
@@ -2872,7 +2934,7 @@ def train_base_step_m2(
     device: torch.device,
     wddm_yield_ms: float = 0.0,
     sync_layers: bool = False,
-    grad_ckpt: bool = True,
+    grad_ckpt: bool | int | str = True,
 ) -> dict[str, float]:
     B, T = ep["B"], ep["T"]
     t0 = int(torch.randint(0, max(1, T - chunk_len + 1), (1,)).item())
@@ -3031,6 +3093,7 @@ def train_base_step_m2(
                         pair_is_signed=ep_pis,
                         canonical_sign=(ss_full[:, :s_start] if (use_dual_mb and ss_full is not None) else None),
                         force_dual=use_dual_mb,
+                        sync_chunks=bool(sync_layers or wddm_yield_ms > 0.0),
                     )
                     _cuda_sync_yield(device, wddm_yield_ms)
                 else:
@@ -3067,6 +3130,7 @@ def train_base_step_m2(
                     pair_is_signed=ep_pis,
                     canonical_sign=(ss_full[:, :s_start] if (use_dual_mb and ss_full is not None) else None),
                     force_dual=use_dual_mb,
+                    sync_chunks=bool(sync_layers or wddm_yield_ms > 0.0),
                 )
             _cuda_sync_yield(device, wddm_yield_ms)
         else:
@@ -3077,7 +3141,7 @@ def train_base_step_m2(
                 policy,
                 cv_obs[:, s_start:t1], mv_obs[:, s_start:t1], pair[:, s_start:t1], cm_full[:, s_start:t1], mm_full[:, s_start:t1],
                 gru_h0=gh0, ms_ema0=ms0, pair0_state0=p0, pipe_state0=pp0, gram_ema0=gr0, surprise_state0=su0,
-                t_offset=s_start, grad_ckpt=bool(grad_ckpt), sync_layers=sync_layers,
+                t_offset=s_start, grad_ckpt=grad_ckpt, sync_layers=sync_layers,
                 dual_mv=(dual_full[:, s_start:t1] if use_dual_mb else None),
                 pair_is_signed=ep_pis,
                 canonical_sign=(ss_full[:, s_start:t1] if (use_dual_mb and ss_full is not None) else None),
@@ -3319,7 +3383,7 @@ def train_tree_rl_step_m2(
     cache_ema: bool = True,
     wddm_yield_ms: float = 0.0,
     sync_layers: bool = False,
-    grad_ckpt: bool = True,
+    grad_ckpt: bool | int | str = True,
     amp: bool = True,
     device: torch.device,
 ) -> dict[str, float]:
@@ -3483,12 +3547,14 @@ def train_tree_rl_step_m2(
                     gh_b, ms_b, p0_b, pp_b, gr_b, su_b = _warmup_prefix_any(
                         policy, p_cv0, p_mv0, p_pr0, p_cm0, p_mm0,
                         dual_mv=p_dm0, pair_is_signed=ep_pis_r, canonical_sign=p_ss0, force_dual=use_dual_u,
+                        sync_chunks=bool(sync_layers or wddm_yield_ms > 0.0),
                     )
                     _cuda_sync_yield(device, wddm_yield_ms)
                     if need_ema_warmup:
                         e_gh_b, e_ms_b, e_p0_b, e_pp_b, e_gr_b, e_su_b = _warmup_prefix_any(
                             policy_ema, p_cv0, p_mv0, p_pr0, p_cm0, p_mm0,
                             dual_mv=p_dm0, pair_is_signed=ep_pis_r, canonical_sign=p_ss0, force_dual=use_dual_u,
+                            sync_chunks=bool(sync_layers or wddm_yield_ms > 0.0),
                         )
                         _cuda_sync_yield(device, wddm_yield_ms)
                     else:
@@ -3760,7 +3826,7 @@ def train_tree_rl_step_m2(
                         policy,
                         cv_in, mv_in, pr_in, cm_in, mm_in,
                         gru_h0=gh0, ms_ema0=ms0, pair0_state0=p0_0, pipe_state0=pp0, gram_ema0=gr0, surprise_state0=su0,
-                        t_offset=s_start, grad_ckpt=bool(grad_ckpt), sync_layers=sync_layers,
+                        t_offset=s_start, grad_ckpt=grad_ckpt, sync_layers=sync_layers,
                         dual_mv=dm_in, pair_is_signed=ep_pis_r, canonical_sign=ss_in, force_dual=use_dual_u,
                         cv_value=cvv_in, cv_band=cvb_in, cv_frame_id=cvf_in, cv_age_steps=cva_in, mv_ach_known=mvak_in,
                         mv_du_real=mvdur_in, mv_du_real_valid=mvduv_in,
@@ -4466,7 +4532,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--cuda-sync-every", type=int, default=8)
     ap.add_argument("--max-branch-chunk", type=int, default=0)
     ap.add_argument("--wddm-yield-ms", type=float, default=0.0)
-    ap.add_argument("--sim-device", type=str, default="auto", choices=["auto", "cpu", "cuda", "hybrid"])
+    ap.add_argument("--sim-device", type=str, default="auto", choices=["auto", "cpu", "cuda", "hybrid", "smart"])
     ap.add_argument("--sync-layers", action="store_true", default=False)
     ap.add_argument("--save-every", type=int, default=15)
     ap.add_argument("--gamma", type=float, default=0.992)
@@ -4547,6 +4613,21 @@ def main(argv: Optional[list[str]] = None) -> int:
         default=True,
         help="Enable gradient checkpointing during base/tree updates (disable with --no-grad-ckpt on >=48 GB GPUs to avoid double-forward recomputation).",
     )
+    ap.add_argument("--grad-ckpt-4", type=str, default="", help="Per-size grad_ckpt override for ncv<=4: ''(inherit)|off|light|half|full.")
+    ap.add_argument("--grad-ckpt-12", type=str, default="", help="Per-size grad_ckpt override for ncv<=12: ''(inherit)|off|light|half|full.")
+    ap.add_argument("--grad-ckpt-24", type=str, default="", help="Per-size grad_ckpt override for ncv<=24: ''(inherit)|off|light|half|full.")
+    ap.add_argument("--grad-ckpt-48", type=str, default="", help="Per-size grad_ckpt override for ncv>24: ''(inherit)|off|light|half|full.")
+    ap.add_argument("--grad-ckpt-tree", type=str, default="", help="Optional grad_ckpt override for Tree-RL updates: ''(per-size)|off|light|half|full.")
+    ap.add_argument("--compile-seq", action=argparse.BooleanOptionalAction, default=False, help="Compile forward_seq blocks & planner with torch.compile.")
+    ap.add_argument("--compile-seq-mode", type=str, default="default", choices=["default", "reduce-overhead", "max-autotune"])
+    ap.add_argument("--compile-step", action=argparse.BooleanOptionalAction, default=False, help="Compile static-shape forward_step blocks & planner with torch.compile.")
+    ap.add_argument("--compile-step-mode", type=str, default="reduce-overhead", choices=["default", "reduce-overhead", "max-autotune"])
+    ap.add_argument(
+        "--async-rollout",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Double-buffered async rollout worker overlapping next rollout with GPU dt_upd (1-iter bounded off-policy actor with exact behavior PPO old_lp).",
+    )
     ap.add_argument(
         "--tree-micro-units",
         type=int,
@@ -4584,6 +4665,24 @@ def main(argv: Optional[list[str]] = None) -> int:
         ap.error("--select-by dev requires positive --dev-val-every and --dev-val-steps")
     if args.resume_mode == "exact" and not args.resume:
         ap.error("--resume-mode exact requires --resume <checkpoint_path>")
+    _default_gc_mode = "full" if bool(args.grad_ckpt) else "off"
+    gc_by_ncv: dict[int, str] = {
+        4: str(args.grad_ckpt_4).strip() or _default_gc_mode,
+        12: str(args.grad_ckpt_12).strip() or _default_gc_mode,
+        24: str(args.grad_ckpt_24).strip() or _default_gc_mode,
+        48: str(args.grad_ckpt_48).strip() or _default_gc_mode,
+    }
+    for _gc_k, _gc_v in list(gc_by_ncv.items()):
+        parse_grad_ckpt_mode(_gc_v)
+    gc_tree_override = str(args.grad_ckpt_tree).strip()
+    if gc_tree_override:
+        parse_grad_ckpt_mode(gc_tree_override)
+
+    def _grad_ckpt_for_ncv(ncv_val: int) -> str:
+        for tier in (4, 12, 24, 48):
+            if int(ncv_val) <= tier:
+                return gc_by_ncv[tier]
+        return gc_by_ncv[48]
 
     out_dir = Path(args.out)
     torch.set_num_threads(max(1, int(args.cpu_threads)))
@@ -5036,16 +5135,57 @@ def main(argv: Optional[list[str]] = None) -> int:
     n_pol = sum(p.numel() for p in policy.parameters())
     n_aux = sum(p.numel() for p in aux.parameters())
     sim_tag = resolve_sim_device_tag(str(args.sim_device), device).upper()
+    use_async_rollout = bool(args.async_rollout) and (device.type == "cuda")
+    policy_actor: Optional[nn.Module] = None
+    rollout_stream: Optional[torch.cuda.Stream] = None
+    rollout_pool: Optional[ThreadPoolExecutor] = None
+    if use_async_rollout:
+        policy_actor = copy.deepcopy(policy).to(device).eval()
+        for p in policy_actor.parameters():
+            p.requires_grad_(False)
+        rollout_stream = torch.cuda.Stream(device=device)
+        rollout_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="aio_rollout")
+
+    def _sync_actor_weights(dst: nn.Module, src: nn.Module) -> None:
+        with torch.no_grad():
+            for pa, pp in zip(dst.parameters(), src.parameters()):
+                pa.data.copy_(pp.data)
+            for ba, bp in zip(dst.buffers(), src.buffers()):
+                ba.data.copy_(bp.data)
+
+    if bool(args.compile_seq) or bool(args.compile_step):
+        if use_async_rollout and policy_actor is not None:
+            if bool(args.compile_seq) and hasattr(policy, "compile_modules"):
+                policy.compile_modules(seq=True, step=False, seq_mode=str(args.compile_seq_mode))
+            if bool(args.compile_step) and hasattr(policy_actor, "compile_modules"):
+                policy_actor.compile_modules(seq=False, step=True, step_mode=str(args.compile_step_mode))
+        elif hasattr(policy, "compile_modules"):
+            policy.compile_modules(
+                seq=bool(args.compile_seq),
+                step=bool(args.compile_step),
+                seq_mode=str(args.compile_seq_mode),
+                step_mode=str(args.compile_step_mode),
+            )
+
+    gc_tag = f"{gc_by_ncv[4]}/{gc_by_ncv[12]}/{gc_by_ncv[24]}/{gc_by_ncv[48]}"
+    if gc_tree_override:
+        gc_tag += f"(tree={gc_tree_override})"
+    comp_tag = (
+        f"seq={args.compile_seq_mode if args.compile_seq else 'off'},"
+        f"step={args.compile_step_mode if args.compile_step else 'off'},"
+        f"async={use_async_rollout}"
+    )
     print(
         f"[{args.name}] device={device} | policy={n_pol/1e6:.2f}M (pure neural, 0 formulas, R={args.plan_iters}) | "
         f"aux={n_aux/1e6:.2f}M | B={args.batch_4}/{args.batch_12}/{args.batch_24}/{args.batch_48} "
         f"mech={args.mech_batch}({args.mech_batch_12}/{args.mech_batch_24}/{args.mech_batch_48},sim={sim_tag}) | "
-        f"grad_ckpt={bool(args.grad_ckpt)} tree_mu={max(1, int(args.tree_micro_units))} | "
+        f"grad_ckpt={gc_tag} compile=({comp_tag}) tree_mu={max(1, int(args.tree_micro_units))} | "
         f"tree K={args.fork_k} H={args.fork_horizon}/{args.fork_horizon_48} tail_mask={args.tail_mask_steps} | "
         f"{args.opt} lr={args.lr} | mode={active_resume_mode} branch={branch_id} | quiet='{args.quiet_hours}' | out={out_dir}",
         flush=True,
     )
 
+    pre_hold_steps = max(int(args.steps), int(args.long_steps)) if int(args.prefetch_workers) > 0 else 0
     factory = OmniPathologyEnvFactory(
         size_weights=size_weights,
         batch_by_size=batch_by_size,
@@ -5061,6 +5201,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         iz_p=args.iz_p,
         base_seed=factory_base_seed,
         start_ticket=factory_start_ticket,
+        precompute_hold_steps=pre_hold_steps,
     )
     prefetch = AsyncPathologyPrefetcher(factory, workers=max(1, args.prefetch_workers), maxsize=6)
     if args.prefetch_workers > 0:
@@ -5112,8 +5253,94 @@ def main(argv: Optional[list[str]] = None) -> int:
     if restored_rng_states is not None:
         _restore_rng_states(restored_rng_states, rng, device)
 
+    pending_rollout: Optional[dict[str, Any]] = None
+
+    def _prepare_iter_plan(it_target: int, eff_p2_min_val: int, in_p2_val: bool) -> dict[str, Any]:
+        rdy = prefetch.get()
+        tkt = int(rdy.ticket)
+        b_sha = compute_batch_sha256([rdy.batch])
+        in_w = it_target <= args.warmup_iters
+        u_v = float(torch.rand(1, generator=rng).item())
+        if not in_p2_val:
+            p_orc = float(args.phase1_oracle_prob)
+            p_prbs = float(args.phase1_prbs_prob)
+            md = "oracle_noisy" if u_v < p_orc else ("prbs" if u_v < (p_orc + p_prbs) else "policy")
+            ow = float(args.oracle_coef)
+        else:
+            md = "oracle_noisy" if u_v < 0.10 else ("prbs" if u_v < 0.16 else "policy")
+            prog = min(1.0, float(max(0, it_target - eff_p2_min_val)) / float(max(1, args.oracle_decay_iters)))
+            ow = float(args.oracle_floor) + (float(args.oracle_coef) - float(args.oracle_floor)) * 0.5 * (
+                1.0 + math.cos(math.pi * prog)
+            )
+        u_long = (
+            in_p2_val
+            and md == "policy"
+            and args.long_rollout_prob > 0.0
+            and args.long_steps > args.steps
+            and float(torch.rand(1, generator=rng).item()) < args.long_rollout_prob
+        )
+        r_steps = int(args.long_steps) if u_long else int(args.steps)
+        d_tree = in_p2_val and md == "policy" and (it_target % max(1, args.tree_every) == 0) and args.n_forks > 0
+        fb = _tier_lookup(rdy.batch.ncv, fb_by_ncv, args.fork_batch_12)
+        d_carry = (
+            (not in_w)
+            and (not d_tree)
+            and (md in ("policy", "oracle_noisy"))
+            and (float(args.carry_prob) > 0.0)
+            and (int(args.carry_steps) > 0)
+            and (float(torch.rand(1, generator=rng).item()) < float(args.carry_prob))
+        )
+        return {
+            "it": int(it_target),
+            "ready": rdy,
+            "consumed_ticket": tkt,
+            "batch_sha": b_sha,
+            "mode": md,
+            "orc_w": ow,
+            "roll_steps": r_steps,
+            "do_tree": d_tree,
+            "f_batch": fb,
+            "do_carry": d_carry,
+        }
+
+    def _run_collect(plan: dict[str, Any], actor_mod: nn.Module, roll_rng: torch.Generator) -> dict[str, Any]:
+        return collect_base_and_tree_m2(
+            plan["ready"],
+            actor_mod,
+            steps=plan["roll_steps"],
+            device=device,
+            amp=args.amp,
+            mode=plan["mode"],
+            blind_probe_steps=args.blind_dag_start,
+            blind_probe_std=args.blind_probe_std,
+            base_noise_scale=args.base_noise_scale,
+            pair_drop_prob=args.pair_drop_prob,
+            pair_sign_prob=args.pair_sign_prob,
+            replan_every=args.replan_every,
+            relinearize_every=args.relinearize_every,
+            calm_sync_every=args.calm_sync_every,
+            move_suppression=args.move_suppression,
+            damped_move_suppression=args.damped_move_suppression,
+            carry_switch_steps=(int(args.carry_steps) if plan["do_carry"] else 0),
+            do_tree=plan["do_tree"],
+            n_forks=args.n_forks,
+            fork_batch=plan["f_batch"],
+            fork_k=args.fork_k,
+            fork_horizon=args.fork_horizon,
+            fork_horizon_48=args.fork_horizon_48,
+            tail_mask_steps=args.tail_mask_steps,
+            gamma=args.gamma,
+            cuda_sync_every=args.cuda_sync_every,
+            wddm_yield_ms=args.wddm_yield_ms,
+            sim_device=args.sim_device,
+            turbo_oracle_skip_pol=args.turbo_oracle_skip_pol,
+            skip_easy_tree_thresh=args.skip_easy_tree_thresh,
+            rng=roll_rng,
+        )
+
     try:
         for it in range(start_iter + 1, start_iter + args.max_iters + 1):
+            t_iter0 = time.time()
             _maybe_sleep_quiet_hours(args.quiet_hours, device=device, margin_sec=120.0)
             if (time.time() - t_start) / 3600.0 >= args.hours:
                 print(f"[{args.name}] Reached budget {args.hours}h at iter {it-1}, stopping cleanly.", flush=True)
@@ -5139,76 +5366,27 @@ def main(argv: Optional[list[str]] = None) -> int:
                         flush=True,
                     )
 
-            ready = prefetch.get()
-            consumed_ticket = int(ready.ticket)
-            batch_sha = compute_batch_sha256([ready.batch])
-            in_warmup = it <= args.warmup_iters
-            u = float(torch.rand(1, generator=rng).item())
-            if not in_phase2:
-                # Phase 1 Turbo: fast zero-policy exact cuFFT Oracle + on-policy DAgger + PRBS (zero premature Tree-RL!)
-                p_orc = float(args.phase1_oracle_prob)
-                p_prbs = float(args.phase1_prbs_prob)
-                mode = "oracle_noisy" if u < p_orc else ("prbs" if u < (p_orc + p_prbs) else "policy")
-                orc_w = float(args.oracle_coef)
+            ep_is_async = False
+            if pending_rollout is not None and int(pending_rollout["plan"]["it"]) == int(it):
+                ep, done_ev = pending_rollout["fut"].result()
+                if done_ev is not None and device.type == "cuda":
+                    torch.cuda.default_stream(device).wait_event(done_ev)
+                cur_plan = pending_rollout["plan"]
+                pending_rollout = None
+                ep_is_async = True
             else:
-                mode = "oracle_noisy" if u < 0.10 else ("prbs" if u < 0.16 else "policy")
-                prog = min(1.0, float(max(0, it - eff_p2_min)) / float(max(1, args.oracle_decay_iters)))
-                orc_w = float(args.oracle_floor) + (float(args.oracle_coef) - float(args.oracle_floor)) * 0.5 * (
-                    1.0 + math.cos(math.pi * prog)
-                )
+                cur_plan = _prepare_iter_plan(it, eff_p2_min, in_phase2)
+                if use_async_rollout and policy_actor is not None:
+                    _sync_actor_weights(policy_actor, policy)
+                    ep = _run_collect(cur_plan, policy_actor, rng)
+                else:
+                    ep = _run_collect(cur_plan, policy, rng)
 
-            use_long = (
-                in_phase2
-                and mode == "policy"
-                and args.long_rollout_prob > 0.0
-                and args.long_steps > args.steps
-                and float(torch.rand(1, generator=rng).item()) < args.long_rollout_prob
-            )
-            roll_steps = int(args.long_steps) if use_long else int(args.steps)
-            do_tree = in_phase2 and mode == "policy" and (it % max(1, args.tree_every) == 0) and args.n_forks > 0
-            f_batch = _tier_lookup(ready.batch.ncv, fb_by_ncv, args.fork_batch_12)
-            do_carry = (
-                (not in_warmup)
-                and (not do_tree)
-                and (mode in ("policy", "oracle_noisy"))
-                and (float(args.carry_prob) > 0.0)
-                and (int(args.carry_steps) > 0)
-                and (float(torch.rand(1, generator=rng).item()) < float(args.carry_prob))
-            )
-
-            ep = collect_base_and_tree_m2(
-                ready,
-                policy,
-                steps=roll_steps,
-                device=device,
-                amp=args.amp,
-                mode=mode,
-                blind_probe_steps=args.blind_dag_start,
-                blind_probe_std=args.blind_probe_std,
-                base_noise_scale=args.base_noise_scale,
-                pair_drop_prob=args.pair_drop_prob,
-                pair_sign_prob=args.pair_sign_prob,
-                replan_every=args.replan_every,
-                relinearize_every=args.relinearize_every,
-                calm_sync_every=args.calm_sync_every,
-                move_suppression=args.move_suppression,
-                damped_move_suppression=args.damped_move_suppression,
-                carry_switch_steps=(int(args.carry_steps) if do_carry else 0),
-                do_tree=do_tree,
-                n_forks=args.n_forks,
-                fork_batch=f_batch,
-                fork_k=args.fork_k,
-                fork_horizon=args.fork_horizon,
-                fork_horizon_48=args.fork_horizon_48,
-                tail_mask_steps=args.tail_mask_steps,
-                gamma=args.gamma,
-                cuda_sync_every=args.cuda_sync_every,
-                wddm_yield_ms=args.wddm_yield_ms,
-                sim_device=args.sim_device,
-                turbo_oracle_skip_pol=args.turbo_oracle_skip_pol,
-                skip_easy_tree_thresh=args.skip_easy_tree_thresh,
-                rng=rng,
-            )
+            consumed_ticket = int(cur_plan["consumed_ticket"])
+            batch_sha = str(cur_plan["batch_sha"])
+            mode = str(cur_plan["mode"])
+            orc_w = float(cur_plan["orc_w"])
+            ep["is_async_actor"] = bool(ep_is_async)
             if mode == "policy":
                 sc_now = float(ep["ep_score_est"])
                 pol_score_ema = sc_now if pol_score_ema is None else (0.75 * pol_score_ema + 0.25 * sc_now)
@@ -5221,13 +5399,59 @@ def main(argv: Optional[list[str]] = None) -> int:
             ep["iter"] = int(it)
             ep["batch_sha256"] = batch_sha
             _append_replay_dedup(replay, ep)
-            if device.type == "cuda" and ep["ncv"] >= 24:
+            if device.type == "cuda" and ep["ncv"] >= 24 and not use_async_rollout:
                 _maybe_trim_cuda_cache(device, frac=trim_frac)
+
+            is_dev_val_iter = (args.dev_val_every > 0) and (it % args.dev_val_every == 0)
+            is_eval_iter = (args.eval_every > 0) and ((it % args.eval_every == 0) or (args.warmup_iters > 0 and it == args.warmup_iters))
+            is_final_iter = it == (start_iter + args.max_iters)
+            is_save_iter = (args.save_every > 0) and ((it % args.save_every == 0) or is_final_iter)
+            near_hours_limit = ((time.time() - t_start) / 3600.0) >= (float(args.hours) - 0.05)
+            phase_boundary_next = (not in_phase2) and ((it + 1) >= eff_p2_min)
+            can_overlap_next = (
+                use_async_rollout
+                and policy_actor is not None
+                and rollout_stream is not None
+                and rollout_pool is not None
+                and (not is_save_iter)
+                and (not is_eval_iter)
+                and (not is_dev_val_iter)
+                and (not is_final_iter)
+                and (not near_hours_limit)
+                and (not phase_boundary_next)
+                and (not str(args.quiet_hours).strip())
+            )
+            if can_overlap_next:
+                assert policy_actor is not None and rollout_stream is not None and rollout_pool is not None
+                _sync_actor_weights(policy_actor, policy)
+                sync_ev = torch.cuda.Event()
+                sync_ev.record(torch.cuda.default_stream(device))
+                rollout_stream.wait_event(sync_ev)
+                next_plan = _prepare_iter_plan(it + 1, eff_p2_min, in_phase2)
+                worker_seed = int(torch.randint(0, (1 << 31) - 1, (1,), generator=rng).item())
+                worker_rng = torch.Generator().manual_seed(worker_seed)
+
+                def _worker_fn(
+                    p_loc: dict[str, Any] = next_plan,
+                    r_loc: torch.Generator = worker_rng,
+                ) -> tuple[dict[str, Any], torch.cuda.Event]:
+                    assert policy_actor is not None and rollout_stream is not None
+                    with torch.no_grad(), torch.cuda.stream(rollout_stream):
+                        ep_n = _run_collect(p_loc, policy_actor, r_loc)
+                        d_ev = torch.cuda.Event()
+                        d_ev.record(rollout_stream)
+                    return ep_n, d_ev
+
+                pending_rollout = {
+                    "plan": next_plan,
+                    "fut": rollout_pool.submit(_worker_fn),
+                }
 
             t_u0 = time.time()
             rl_stats: list[dict[str, float]] = []
             if ep["tree_records"] and args.rl_epochs > 0:
                 _set_opt_lr(opt, lr_cur * float(args.rl_lr_mult))
+                gc_tree_now = gc_tree_override or _grad_ckpt_for_ncv(ep["ncv"])
                 for ep_idx in range(args.rl_epochs):
                     st_r = train_tree_rl_step_m2(
                         policy,
@@ -5241,13 +5465,13 @@ def main(argv: Optional[list[str]] = None) -> int:
                         kl_coef=args.kl_coef,
                         target_std=args.target_std,
                         std_anchor_coef=args.std_anchor_coef,
-                        snap_old_lp=(ep_idx == 0),
+                        snap_old_lp=(ep_idx == 0) and (not ep_is_async),
                         max_branch_chunk=(args.max_branch_chunk if args.max_branch_chunk > 0 else None),
                         active_branches_only=args.active_branches_only,
                         cache_ema=True,
                         wddm_yield_ms=args.wddm_yield_ms,
                         sync_layers=args.sync_layers,
-                        grad_ckpt=bool(args.grad_ckpt),
+                        grad_ckpt=gc_tree_now,
                         amp=args.amp,
                         device=device,
                     )
@@ -5281,6 +5505,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 replay_tickets_iter.append(int(ep_b.get("ticket", -1)))
                 mb = _tier_lookup(ep_b["ncv"], mb_by_ncv, args.mb_12)
                 tb = _tier_lookup(ep_b["ncv"], tb_by_ncv, args.tb_12)
+                gc_b = _grad_ckpt_for_ncv(ep_b["ncv"])
                 st_b = train_base_step_m2(
                     policy,
                     policy_ema,
@@ -5301,7 +5526,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     device=device,
                     wddm_yield_ms=args.wddm_yield_ms,
                     sync_layers=args.sync_layers,
-                    grad_ckpt=bool(args.grad_ckpt),
+                    grad_ckpt=gc_b,
                 )
                 base_stats.append(st_b)
                 total_grad_attempts += 1
@@ -5358,6 +5583,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                 return round(v, 6) if math.isfinite(v) else None
 
             dt_tot = max(1e-3, ep["dt_base"] + ep["dt_tree"] + dt_upd)
+            dt_wall = max(1e-3, time.time() - t_iter0)
+            dt_eff = dt_wall if use_async_rollout else dt_tot
             tree_statuses = [_step_status(s) for s in rl_stats]
             base_statuses = [_step_status(s) for s in base_stats]
             iter_tree_applied = sum(1 for st_s in tree_statuses if st_s == "applied")
@@ -5368,8 +5595,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             iter_base_skip_em = len(base_statuses) - iter_base_applied - iter_base_skip_nf
             iter_attempts = len(rl_stats) + len(base_stats)
             iter_applied = iter_tree_applied + iter_base_applied
-            gs_per_min = 60.0 * float(iter_applied) / dt_tot
-            grad_attempts_per_min = 60.0 * float(iter_attempts) / dt_tot
+            gs_per_min = 60.0 * float(iter_applied) / dt_eff
+            grad_attempts_per_min = 60.0 * float(iter_attempts) / dt_eff
             grad_norms_iter = [_gn_or_null(s, "rl_gn") for s in rl_stats] + [_gn_or_null(s, "gn") for s in base_stats]
             grad_step_statuses = tree_statuses + base_statuses
             grad_step_kinds = (["tree"] * len(rl_stats)) + (["base"] * len(base_stats))
@@ -5426,7 +5653,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 "inherited_grad_attempts": inherited_grad_attempts,
                 "gs_per_min": round(gs_per_min, 1),
                 "grad_attempts_per_min": round(grad_attempts_per_min, 1),
-                "steps_per_s": round(iter_steps / dt_tot, 1),
+                "steps_per_s": round(iter_steps / dt_eff, 1),
                 "mode": mode,
                 "dims": f"{ep['ncv']}x{ep['nmv']}",
                 "mech": ep["is_mech"],
@@ -5456,7 +5683,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                 "dt_base": round(ep["dt_base"], 2),
                 "dt_tree": round(ep["dt_tree"], 2),
                 "dt_upd": round(dt_upd, 2),
-                "t_row": round(dt_tot, 2),
+                "t_wall": round(dt_wall, 2),
+                "t_row": round(dt_eff, 2),
             }
             metrics_f.write(json.dumps(row) + "\n")
             metrics_f.flush()
@@ -5476,11 +5704,6 @@ def main(argv: Optional[list[str]] = None) -> int:
                     f"rms={row['rms']:.2f} ({row['dt_base']:.0f}+{row['dt_tree']:.0f}+{row['dt_upd']:.0f}s)",
                     flush=True,
                 )
-
-            is_dev_val_iter = (args.dev_val_every > 0) and (it % args.dev_val_every == 0)
-            is_eval_iter = (args.eval_every > 0) and ((it % args.eval_every == 0) or (args.warmup_iters > 0 and it == args.warmup_iters))
-            is_final_iter = it == (start_iter + args.max_iters)
-            is_save_iter = (args.save_every > 0) and ((it % args.save_every == 0) or is_final_iter)
 
             # Capture exact post-update + post-EMA resume state BEFORE any evaluation so eval never perturbs training RNG (#280)
             post_update_rng = _capture_rng_states(rng, device)
@@ -5779,6 +6002,14 @@ def main(argv: Optional[list[str]] = None) -> int:
                     print(f"    -> [read-only milestone] new bench main={best_main:+.2f} (best.pt remains dev-selected)", flush=True)
                 _restore_rng_states(post_update_rng, rng, device)
     finally:
+        if pending_rollout is not None:
+            try:
+                pending_rollout["fut"].result()
+            except Exception:
+                pass
+            pending_rollout = None
+        if rollout_pool is not None:
+            rollout_pool.shutdown(wait=True)
         prefetch.stop()
         metrics_f.close()
         eval_f.close()
