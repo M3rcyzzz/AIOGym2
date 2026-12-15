@@ -40,7 +40,12 @@ from hflash.control.dmc import (
     effective_horizon,
     step_responses,
 )
-from hflash.control.oracle import ExactLinearNow, _active_actuator_faults, calm_free_response_linear
+from hflash.control.oracle import (
+    ExactLinearNow,
+    _active_actuator_faults,
+    _calm_free_response_exact_steps,
+    calm_free_response_linear,
+)
 from hflash.plants.registry import REGISTRY as HF_PLANT_REGISTRY
 from hflash.core.linear_kernel import (
     LEV_STOP,
@@ -565,11 +570,14 @@ def fast_calm_free_response_linear(
     P: int,
     ex_fallback: Optional[ExactLinearNow] = None,
 ) -> torch.Tensor:
-    """Thin delegate to native vectorized cuFFT `hflash.control.oracle.calm_free_response_linear`."""
+    """Thin delegate to per-row independent cuFFT `hflash.control.oracle.calm_free_response_linear` (#346)."""
     if len(fz.mech_groups) == 0 and P >= 1:
         y_fft = calm_free_response_linear(fz, st, k, P)
         if y_fft is not None:
             return y_fft
+        # All linear rows required exact step-by-step fallback (or P < 4); run directly without
+        # re-invoking calm_free_response_linear (#346).
+        return _calm_free_response_exact_steps(fz, st, k, P)
     assert ex_fallback is not None
     return ex_fallback._calm_free_response(fz, st, k, P)
 

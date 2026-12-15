@@ -12,7 +12,11 @@ from typing import Literal, Optional
 import torch
 
 from hflash.control.dmc import DMCSolver, StepResponseModel, step_responses
-from hflash.control.oracle import _active_actuator_faults, calm_free_response_linear
+from hflash.control.oracle import (
+    _active_actuator_faults,
+    _calm_free_response_exact_steps,
+    calm_free_response_linear,
+)
 from hflash.core.rng import rand_stateless
 from hflash.core.step import step_pure
 from hflash.core.types import BIG, ProcessBatch, SimState
@@ -123,13 +127,7 @@ class TeacherSidecar:
         fast_y = calm_free_response_linear(fz, state, k, H)
         if fast_y is not None:
             return fast_y
-        st = state.clone()
-        zero_a = torch.zeros(b.n, b.nmv, dtype=b.dtype, device=b.device)
-        ys = []
-        for j in range(H):
-            st, _ = step_pure(fz, st, zero_a, k + j, guard_mode="fixed", calm=True, unpermute=False)
-            ys.append(st.yt)
-        return torch.stack(ys, dim=1)  # (B, H, ncv)
+        return _calm_free_response_exact_steps(fz, state, k, H)
 
     @torch.no_grad()
     def act(
