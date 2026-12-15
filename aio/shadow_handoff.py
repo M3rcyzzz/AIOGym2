@@ -757,6 +757,8 @@ def check_timed_delivery_opposite_side_conflict(
     direct_acting: bool = True,
     proposed_u_early: Optional[float] = None,
     proposed_u_late: Optional[float] = None,
+    u_bounds: Optional[tuple[float, float]] = None,
+    proposal_tol: float = 1e-6,
 ) -> dict[str, Any]:
     """Model-free monotone opposite-side conflict audit for two sampling horizons sharing one write (#392).
 
@@ -765,9 +767,14 @@ def check_timed_delivery_opposite_side_conflict(
       - Checks whether exact monotonicity forces `u_early` and `u_late` onto strictly opposite sides
         of the logged reference command (so NO single fixed output can satisfy both orders).
       - Separately tracks `strict_opposite_side_conflict` (exact actuation `delta_u = 0`) vs
-        `tolerance_separated_conflict` (when actuation error `delta_u > 0` leaves a `[u_ref - delta_u, u_ref + delta_u]`
+        `robust_opposite_side_conflict` (when actuation error `delta_u > 0` leaves a `[u_ref - delta_u, u_ref + delta_u]`
         indeterminate band), while still evaluating `check_monotone_counterfactual_exclusion` on both
         optional proposals (`proposed_u_early`, `proposed_u_late`).
+      - Separately records `same_proposal_within_tol`, optional saturation against `u_bounds`
+        (`proposals_saturated`), and `cannot_jointly_satisfy_both` — because identical outputs (e.g. both
+        hitting the upper saturation rail `70%`) do NOT prove a controller ignores sample time; whether
+        the controller exposes a timed-delivery input must be checked at the interface level via
+        `validate_timed_delivery_contract`.
     Individual order feasibility is NOT proven by monotonicity alone (`proves_individual_feasibility=False`).
     """
     u_arr = np.asarray(logged_u_window, dtype=np.float64).reshape(-1)
@@ -846,10 +853,38 @@ def check_timed_delivery_opposite_side_conflict(
         if proposed_u_late is not None
         else None
     )
+    tol_u = max(0.0, float(proposal_tol))
     same_proposal = (
-        bool(abs(float(proposed_u_early) - float(proposed_u_late)) <= 1e-6)
+        bool(abs(float(proposed_u_early) - float(proposed_u_late)) <= tol_u)
         if (proposed_u_early is not None and proposed_u_late is not None)
         else None
+    )
+    proposals_saturated: Optional[dict[str, Any]] = None
+    if u_bounds is not None:
+        u_lo, u_hi = float(u_bounds[0]), float(u_bounds[1])
+        if not (math.isfinite(u_lo) and math.isfinite(u_hi)) or u_lo > u_hi:
+            raise ValueError(f"u_bounds must be finite (u_low <= u_high), got {u_bounds!r}")
+
+        def _sat_side(val: Optional[float]) -> Optional[str]:
+            if val is None:
+                return None
+            v = float(val)
+            if v <= u_lo + tol_u:
+                return "lower"
+            if v >= u_hi - tol_u:
+                return "upper"
+            return None
+
+        e_sat = _sat_side(proposed_u_early)
+        l_sat = _sat_side(proposed_u_late)
+        proposals_saturated = {
+            "u_bounds": (u_lo, u_hi),
+            "early": e_sat,
+            "late": l_sat,
+            "both_same_bound": bool(e_sat is not None and e_sat == l_sat),
+        }
+    cannot_jointly_satisfy_both = (
+        bool(same_proposal and strict_conflict) if same_proposal is not None else None
     )
     return {
         "t_early_s": float(t_early_s),
@@ -865,6 +900,11 @@ def check_timed_delivery_opposite_side_conflict(
         "indeterminate_u_band_with_delta_u": (
             (float(u_min - du), float(u_max + du)) if (opposite_sides and not robust_conflict) else None
         ),
+        "same_proposal_within_tol": same_proposal,
+        "proposals_saturated": proposals_saturated,
+        "cannot_jointly_satisfy_both": cannot_jointly_satisfy_both,
+        # Deprecated compatibility alias of `same_proposal_within_tol`; equal (e.g. saturated) outputs
+        # do NOT prove sample-time blindness — verify clause visibility via `validate_timed_delivery_contract`.
         "controller_blind_to_sample_time": same_proposal,
         "early_proposal_check": early_excl,
         "late_proposal_check": late_excl,
