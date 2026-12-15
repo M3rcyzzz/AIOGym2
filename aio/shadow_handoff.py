@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from decimal import Decimal, ROUND_CEILING, ROUND_DOWN, ROUND_FLOOR, ROUND_HALF_EVEN, ROUND_HALF_UP
 from fractions import Fraction
 from typing import Any, Callable, Literal, Mapping, Optional, Sequence
 
@@ -757,24 +758,26 @@ def check_timed_delivery_opposite_side_conflict(
     direct_acting: bool = True,
     proposed_u_early: Optional[float] = None,
     proposed_u_late: Optional[float] = None,
+    executed_u_early: Optional[float] = None,
+    executed_u_late: Optional[float] = None,
     u_bounds: Optional[tuple[float, float]] = None,
     proposal_tol: float = 1e-6,
 ) -> dict[str, Any]:
-    """Model-free monotone opposite-side conflict audit for two sampling horizons sharing one write (#392).
+    """Model-free monotone opposite-side conflict audit for two sampling horizons sharing one write (#392, #396).
 
     Given one logged constant-hold step (`logged_u_window`) and measured response neighborhoods around
     an early (`t_early_s`) and late (`t_late_s`) sampling time for the same target band `goal ± tol`:
       - Checks whether exact monotonicity forces `u_early` and `u_late` onto strictly opposite sides
-        of the logged reference command (so NO single fixed output can satisfy both orders).
-      - Separately tracks `strict_opposite_side_conflict` (exact actuation `delta_u = 0`) vs
-        `robust_opposite_side_conflict` (when actuation error `delta_u > 0` leaves a `[u_ref - delta_u, u_ref + delta_u]`
-        indeterminate band), while still evaluating `check_monotone_counterfactual_exclusion` on both
-        optional proposals (`proposed_u_early`, `proposed_u_late`).
-      - Separately records `same_proposal_within_tol`, optional saturation against `u_bounds`
-        (`proposals_saturated`), and `cannot_jointly_satisfy_both` — because identical outputs (e.g. both
-        hitting the upper saturation rail `70%`) do NOT prove a controller ignores sample time; whether
-        the controller exposes a timed-delivery input must be checked at the interface level via
-        `validate_timed_delivery_contract`.
+        of the logged reference command (`single_constant_action_cannot_satisfy_both` /
+        `strict_opposite_side_conflict`).
+      - Separately evaluates each order's proposal (or actual executed command `executed_u_early` /
+        `executed_u_late` when panel quantization is known) via `check_monotone_counterfactual_exclusion`,
+        yielding `at_least_one_proposal_excluded`.
+      - Strictly decouples the display/similarity hint `same_proposal_within_tol` (`proposal_tol`) from
+        feasibility/rejection (#396): `cannot_jointly_satisfy_both` is `True` ONLY when at least one
+        order's actual executed command is individually excluded OR both orders execute the EXACT same
+        physical value (`proposals_collapse_to_same_executed_value=True`) under a strict opposite-side
+        conflict. Changing `proposal_tol` NEVER flips `cannot_jointly_satisfy_both`!
     Individual order feasibility is NOT proven by monotonicity alone (`proves_individual_feasibility=False`).
     """
     u_arr = np.asarray(logged_u_window, dtype=np.float64).reshape(-1)
@@ -821,11 +824,14 @@ def check_timed_delivery_opposite_side_conflict(
     # which overlap on (u_min - du, u_max + du) whenever du > 0!
     robust_conflict = bool(opposite_sides and (u_min - du >= u_max + du - 1e-12))
 
+    u_eval_early = executed_u_early if executed_u_early is not None else proposed_u_early
+    u_eval_late = executed_u_late if executed_u_late is not None else proposed_u_late
+
     early_excl = (
         check_monotone_counterfactual_exclusion(
             logged_u_window=u_arr,
             logged_y_end_window=ye_arr,
-            proposed_u=float(proposed_u_early),
+            proposed_u=float(u_eval_early),
             goal=g,
             tol=t,
             delta_u=du,
@@ -834,14 +840,14 @@ def check_timed_delivery_opposite_side_conflict(
             max_commands_allowed=1,
             direct_acting=direct_acting,
         )
-        if proposed_u_early is not None
+        if u_eval_early is not None
         else None
     )
     late_excl = (
         check_monotone_counterfactual_exclusion(
             logged_u_window=u_arr,
             logged_y_end_window=yl_arr,
-            proposed_u=float(proposed_u_late),
+            proposed_u=float(u_eval_late),
             goal=g,
             tol=t,
             delta_u=du,
@@ -850,13 +856,26 @@ def check_timed_delivery_opposite_side_conflict(
             max_commands_allowed=1,
             direct_acting=direct_acting,
         )
-        if proposed_u_late is not None
+        if u_eval_late is not None
         else None
     )
     tol_u = max(0.0, float(proposal_tol))
     same_proposal = (
         bool(abs(float(proposed_u_early) - float(proposed_u_late)) <= tol_u)
         if (proposed_u_early is not None and proposed_u_late is not None)
+        else None
+    )
+    exact_same_executed = (
+        bool(float(u_eval_early) == float(u_eval_late))
+        if (u_eval_early is not None and u_eval_late is not None)
+        else None
+    )
+    at_least_one_excluded = (
+        bool(
+            (early_excl is not None and bool(early_excl["excluded"]))
+            or (late_excl is not None and bool(late_excl["excluded"]))
+        )
+        if (early_excl is not None or late_excl is not None)
         else None
     )
     proposals_saturated: Optional[dict[str, Any]] = None
@@ -869,23 +888,33 @@ def check_timed_delivery_opposite_side_conflict(
             if val is None:
                 return None
             v = float(val)
-            if v <= u_lo + tol_u:
+            if v <= u_lo + 1e-12:
                 return "lower"
-            if v >= u_hi - tol_u:
+            if v >= u_hi - 1e-12:
                 return "upper"
             return None
 
-        e_sat = _sat_side(proposed_u_early)
-        l_sat = _sat_side(proposed_u_late)
+        e_sat = _sat_side(u_eval_early)
+        l_sat = _sat_side(u_eval_late)
         proposals_saturated = {
             "u_bounds": (u_lo, u_hi),
             "early": e_sat,
             "late": l_sat,
             "both_same_bound": bool(e_sat is not None and e_sat == l_sat),
         }
-    cannot_jointly_satisfy_both = (
-        bool(same_proposal and strict_conflict) if same_proposal is not None else None
-    )
+    # #396: Display similarity (`proposal_tol`) MUST NEVER drive rejection/feasibility!
+    # Two distinct proposals can only be ruled unable to jointly satisfy both orders when:
+    #   (a) at least one order's actual executed command is individually excluded, OR
+    #   (b) both orders actually collapse to the exact same physical executed value under a
+    #       strict opposite-side conflict (no single constant action can satisfy both).
+    if u_eval_early is not None and u_eval_late is not None:
+        cannot_jointly_satisfy_both: Optional[bool] = bool(
+            bool(at_least_one_excluded) or (bool(exact_same_executed) and strict_conflict)
+        )
+    elif at_least_one_excluded is not None:
+        cannot_jointly_satisfy_both = bool(at_least_one_excluded)
+    else:
+        cannot_jointly_satisfy_both = None
     return {
         "t_early_s": float(t_early_s),
         "t_late_s": float(t_late_s),
@@ -896,19 +925,457 @@ def check_timed_delivery_opposite_side_conflict(
         "late_monotone_bound": bound_late,
         "opposite_required_sides": bool(opposite_sides),
         "strict_opposite_side_conflict": strict_conflict,
+        "single_constant_action_cannot_satisfy_both": strict_conflict,
         "robust_opposite_side_conflict": robust_conflict,
         "indeterminate_u_band_with_delta_u": (
             (float(u_min - du), float(u_max + du)) if (opposite_sides and not robust_conflict) else None
         ),
         "same_proposal_within_tol": same_proposal,
+        "proposals_collapse_to_same_executed_value": exact_same_executed,
+        "at_least_one_proposal_excluded": at_least_one_excluded,
         "proposals_saturated": proposals_saturated,
         "cannot_jointly_satisfy_both": cannot_jointly_satisfy_both,
-        # Deprecated compatibility alias of `same_proposal_within_tol`; equal (e.g. saturated) outputs
-        # do NOT prove sample-time blindness — verify clause visibility via `validate_timed_delivery_contract`.
+        "audit_verdict": (
+            "excluded_cannot_jointly_satisfy"
+            if cannot_jointly_satisfy_both is True
+            else ("not_excluded_insufficient_evidence" if cannot_jointly_satisfy_both is False else "orders_only")
+        ),
+        # Deprecated compatibility alias of `same_proposal_within_tol`; display similarity does NOT
+        # prove sample-time blindness or shared execution.
         "controller_blind_to_sample_time": same_proposal,
         "early_proposal_check": early_excl,
         "late_proposal_check": late_excl,
         "proves_individual_feasibility": False,
+        "is_sufficient_pass_certificate": False,
+    }
+
+
+_DECIMAL_ROUNDING_MAP: dict[str, str] = {
+    "half_up": ROUND_HALF_UP,
+    "half_even": ROUND_HALF_EVEN,
+    "floor": ROUND_FLOOR,
+    "ceil": ROUND_CEILING,
+    "trunc": ROUND_DOWN,
+}
+
+
+@dataclass(frozen=True)
+class DiscreteWritePanelSpec:
+    """Explicit offline shadow-wiring declaration for discrete/quantized panel writes (#397).
+
+    Separates absolute grid origin, tick size, rounding mode, authorized range, per-write slew,
+    optional deadband, write authority mask, and effective time — NEVER assuming `|du| < grid_step`
+    is automatically a no-op (e.g. a 0.6 move on a 1.0-tick panel can cross a tick boundary) and
+    NEVER substituting quantized setpoints for actual field readback.
+    """
+
+    u_low: float | Sequence[float]
+    u_high: float | Sequence[float]
+    grid_step: Optional[float | Sequence[Optional[float]]] = None
+    grid_origin: float | Sequence[float] = 0.0
+    rounding: Literal["half_up", "half_even", "floor", "ceil", "trunc"] = "half_up"
+    slew_limit: Optional[float | Sequence[Optional[float]]] = None
+    deadband: float | Sequence[float] = 0.0
+    effective_time_s: float = 0.0
+    writable_mask: Optional[Sequence[bool]] = None
+
+    def __post_init__(self) -> None:
+        if self.rounding not in _DECIMAL_ROUNDING_MAP:
+            raise ValueError(
+                f"rounding must be one of {sorted(_DECIMAL_ROUNDING_MAP)}, got {self.rounding!r}"
+            )
+        if not math.isfinite(float(self.effective_time_s)) or float(self.effective_time_s) < 0.0:
+            raise ValueError(f"effective_time_s must be finite and >= 0, got {self.effective_time_s!r}")
+
+
+def _broadcast_panel_seq(val: Any, n: int, name: str, *, allow_none: bool = False) -> list[Any]:
+    if val is None:
+        if allow_none:
+            return [None] * n
+        raise ValueError(f"{name} cannot be None")
+    if isinstance(val, (int, float, bool, np.number, Decimal)):
+        return [val] * n
+    arr = list(val)
+    if len(arr) == 1 and n > 1:
+        return arr * n
+    if len(arr) != n:
+        raise ValueError(f"{name} length {len(arr)} != channel count {n}")
+    return arr
+
+
+def _quantize_scalar_decimal(
+    u_prev: float,
+    u_proposed: float,
+    *,
+    u_low: float,
+    u_high: float,
+    grid_step: Optional[float],
+    grid_origin: float,
+    rounding: str,
+    slew_limit: Optional[float],
+    deadband: float,
+    writable: bool,
+) -> dict[str, Any]:
+    if not (math.isfinite(u_prev) and math.isfinite(u_proposed)):
+        raise ValueError(f"u_prev ({u_prev!r}) and u_proposed ({u_proposed!r}) must be finite")
+    if not (math.isfinite(u_low) and math.isfinite(u_high)) or u_low > u_high:
+        raise ValueError(f"u_low ({u_low!r}) must be <= u_high ({u_high!r}) and finite")
+    if deadband < 0.0 or not math.isfinite(deadband):
+        raise ValueError(f"deadband must be finite and >= 0, got {deadband!r}")
+    if slew_limit is not None and (not math.isfinite(slew_limit) or slew_limit < 0.0):
+        raise ValueError(f"slew_limit must be finite and >= 0, got {slew_limit!r}")
+
+    d_prev = Decimal(str(float(u_prev)))
+    d_prop_raw = Decimal(str(float(u_proposed)))
+    d_lo = Decimal(str(float(u_low)))
+    d_hi = Decimal(str(float(u_high)))
+    d_db = Decimal(str(float(deadband)))
+
+    if not writable:
+        return {
+            "writable": False,
+            "has_legal_grid_point": True,
+            "u_continuous_proposed": float(d_prev),
+            "u_written_legal": float(d_prev),
+            "u_confirmed_command": float(d_prev),
+            "continuous_wanted_move": False,
+            "continuous_direction": "hold",
+            "unchanged_after_quantization": True,
+            "move_vanished_on_grid": False,
+            "travel_continuous": 0.0,
+            "travel_written": 0.0,
+            "status": "held_not_writable",
+        }
+
+    # Authorized continuous interval: intersection of box [u_low, u_high] and slew [u_prev - slew, u_prev + slew]
+    if slew_limit is not None:
+        d_slew = Decimal(str(float(slew_limit)))
+        d_auth_lo = max(d_lo, d_prev - d_slew)
+        d_auth_hi = min(d_hi, d_prev + d_slew)
+    else:
+        d_auth_lo = d_lo
+        d_auth_hi = d_hi
+
+    if d_auth_lo > d_auth_hi:
+        return {
+            "writable": True,
+            "has_legal_grid_point": False,
+            "u_continuous_proposed": float(d_prop_raw),
+            "u_written_legal": None,
+            "u_confirmed_command": None,
+            "continuous_wanted_move": bool(d_prop_raw != d_prev),
+            "continuous_direction": ("increase" if d_prop_raw > d_prev else ("decrease" if d_prop_raw < d_prev else "hold")),
+            "unchanged_after_quantization": None,
+            "move_vanished_on_grid": False,
+            "travel_continuous": float(abs(d_prop_raw - d_prev)),
+            "travel_written": None,
+            "status": "no_legal_continuous_interval",
+        }
+
+    d_cont = min(d_auth_hi, max(d_auth_lo, d_prop_raw))
+    wanted_move = bool(d_cont != d_prev)
+    cont_dir = "increase" if d_cont > d_prev else ("decrease" if d_cont < d_prev else "hold")
+    travel_cont = float(abs(d_cont - d_prev))
+
+    # Apply explicit deadband only when configured (> 0); never drop sub-tick moves blindly
+    d_target = d_prev if (d_db > 0 and abs(d_cont - d_prev) <= d_db) else d_cont
+
+    if grid_step is None or float(grid_step) <= 0.0:
+        d_written = d_target
+        unchanged = bool(d_written == d_prev)
+        return {
+            "writable": True,
+            "has_legal_grid_point": True,
+            "u_continuous_proposed": float(d_cont),
+            "u_written_legal": float(d_written),
+            "u_confirmed_command": float(d_written),
+            "continuous_wanted_move": wanted_move,
+            "continuous_direction": cont_dir,
+            "unchanged_after_quantization": unchanged,
+            "move_vanished_on_grid": bool(wanted_move and unchanged),
+            "travel_continuous": travel_cont,
+            "travel_written": float(abs(d_written - d_prev)),
+            "status": ("deadband_held" if (wanted_move and unchanged) else "continuous_ok"),
+        }
+
+    if not math.isfinite(float(grid_step)) or not math.isfinite(float(grid_origin)):
+        raise ValueError(f"grid_step ({grid_step!r}) and grid_origin ({grid_origin!r}) must be finite")
+    d_step = Decimal(str(float(grid_step)))
+    d_orig = Decimal(str(float(grid_origin)))
+    k_min = int(((d_auth_lo - d_orig) / d_step).to_integral_value(rounding=ROUND_CEILING))
+    k_max = int(((d_auth_hi - d_orig) / d_step).to_integral_value(rounding=ROUND_FLOOR))
+    if k_min > k_max:
+        return {
+            "writable": True,
+            "has_legal_grid_point": False,
+            "u_continuous_proposed": float(d_cont),
+            "u_written_legal": None,
+            "u_confirmed_command": None,
+            "continuous_wanted_move": wanted_move,
+            "continuous_direction": cont_dir,
+            "unchanged_after_quantization": None,
+            "move_vanished_on_grid": False,
+            "travel_continuous": travel_cont,
+            "travel_written": None,
+            "status": "no_legal_grid_point_within_authority",
+        }
+
+    d_ratio = (d_target - d_orig) / d_step
+    k_raw = int(d_ratio.to_integral_value(rounding=_DECIMAL_ROUNDING_MAP[rounding]))
+    # Clamp strictly inward to legal authorized grid interval; NEVER auto-nudge outward past proposal
+    k_leg = min(k_max, max(k_min, k_raw))
+    d_written = d_orig + Decimal(k_leg) * d_step
+    unchanged = bool(d_written == d_prev)
+    vanished = bool(wanted_move and unchanged)
+    return {
+        "writable": True,
+        "has_legal_grid_point": True,
+        "u_continuous_proposed": float(d_cont),
+        "u_written_legal": float(d_written),
+        "u_confirmed_command": float(d_written),
+        "continuous_wanted_move": wanted_move,
+        "continuous_direction": cont_dir,
+        "unchanged_after_quantization": unchanged,
+        "move_vanished_on_grid": vanished,
+        "travel_continuous": travel_cont,
+        "travel_written": float(abs(d_written - d_prev)),
+        "status": (
+            "quantized_to_previous_value"
+            if vanished
+            else ("held_no_change" if unchanged else "quantized_move_ok")
+        ),
+    }
+
+
+def quantize_panel_command(
+    *,
+    u_prev: float | Sequence[float] | np.ndarray,
+    u_proposed: float | Sequence[float] | np.ndarray,
+    spec: DiscreteWritePanelSpec,
+    u_actual_receipt: Optional[float | Sequence[Optional[float]] | np.ndarray] = None,
+) -> dict[str, Any]:
+    """Offline shadow panel write conversion with strict 4-column separation (#397).
+
+    Returns separate columns for:
+      1. `u_continuous_proposed` (authorized continuous recommendation before quantization)
+      2. `u_written_legal` (legal quantized panel write; `None` if no legal grid point exists)
+      3. `u_confirmed_command` (confirmed panel setpoint; `None` if command cannot be legally issued)
+      4. `u_actual_receipt` (actual field readback; `None` / `"unknown"` when not yet received —
+         NEVER populated by copying `u_written_legal`!)
+    Works identically for single-actuator and multi-actuator command vectors.
+    """
+    prev_arr = np.asarray(u_prev, dtype=np.float64).reshape(-1)
+    prop_arr = np.asarray(u_proposed, dtype=np.float64).reshape(-1)
+    if prev_arr.size == 0 or prev_arr.size != prop_arr.size:
+        raise ValueError(f"u_prev (len={prev_arr.size}) and u_proposed (len={prop_arr.size}) must be non-empty and match")
+    n = int(prev_arr.size)
+
+    lo_s = _broadcast_panel_seq(spec.u_low, n, "u_low")
+    hi_s = _broadcast_panel_seq(spec.u_high, n, "u_high")
+    step_s = _broadcast_panel_seq(spec.grid_step, n, "grid_step", allow_none=True)
+    orig_s = _broadcast_panel_seq(spec.grid_origin, n, "grid_origin")
+    slew_s = _broadcast_panel_seq(spec.slew_limit, n, "slew_limit", allow_none=True)
+    db_s = _broadcast_panel_seq(spec.deadband, n, "deadband")
+    wr_s = (
+        [True] * n
+        if spec.writable_mask is None
+        else [bool(x) for x in _broadcast_panel_seq(spec.writable_mask, n, "writable_mask")]
+    )
+    if u_actual_receipt is None:
+        rcpt_s: list[Optional[float]] = [None] * n
+    else:
+        raw_r = _broadcast_panel_seq(u_actual_receipt, n, "u_actual_receipt", allow_none=True)
+        rcpt_s = [None if x is None else float(x) for x in raw_r]
+
+    channels: list[dict[str, Any]] = []
+    for j in range(n):
+        ch = _quantize_scalar_decimal(
+            float(prev_arr[j]),
+            float(prop_arr[j]),
+            u_low=float(lo_s[j]),
+            u_high=float(hi_s[j]),
+            grid_step=(None if step_s[j] is None else float(step_s[j])),
+            grid_origin=float(orig_s[j]),
+            rounding=str(spec.rounding),
+            slew_limit=(None if slew_s[j] is None else float(slew_s[j])),
+            deadband=float(db_s[j]),
+            writable=bool(wr_s[j]),
+        )
+        ch["u_actual_receipt"] = rcpt_s[j]
+        ch["receipt_known"] = rcpt_s[j] is not None
+        channels.append(ch)
+
+    all_legal = all(bool(c["has_legal_grid_point"]) for c in channels)
+    u_cont_vec = [float(c["u_continuous_proposed"]) for c in channels]
+    u_writ_vec = [c["u_written_legal"] for c in channels]
+    u_conf_vec = [c["u_confirmed_command"] for c in channels] if all_legal else [None] * n
+    unchanged_all = all(bool(c["unchanged_after_quantization"]) for c in channels) if all_legal else None
+    any_wanted = any(bool(c["continuous_wanted_move"]) for c in channels)
+    any_vanished = any(bool(c["move_vanished_on_grid"]) for c in channels)
+    travel_cont_total = float(sum(float(c["travel_continuous"]) for c in channels))
+    travel_writ_total = (
+        float(sum(float(c["travel_written"]) for c in channels)) if all_legal else None
+    )
+    receipt_known_all = all(bool(c["receipt_known"]) for c in channels)
+    return {
+        "n_channels": n,
+        "effective_time_s": float(spec.effective_time_s),
+        "all_channels_have_legal_grid_point": all_legal,
+        "can_issue_command": all_legal,
+        "u_continuous_proposed": u_cont_vec,
+        "u_written_legal": u_writ_vec,
+        "u_confirmed_command": u_conf_vec,
+        "u_actual_receipt": rcpt_s,
+        "receipt_status": ("received" if receipt_known_all else "unknown"),
+        "any_continuous_wanted_move": any_wanted,
+        "any_move_vanished_on_grid": any_vanished,
+        "all_channels_unchanged_after_quantization": unchanged_all,
+        "travel_continuous_total": travel_cont_total,
+        "travel_written_total": travel_writ_total,
+        "channels": channels,
+    }
+
+
+def audit_discrete_write_panel_order(
+    *,
+    u_prev: float | Sequence[float] | np.ndarray,
+    u_proposed: float | Sequence[float] | np.ndarray,
+    spec: DiscreteWritePanelSpec,
+    logged_u_window: Sequence[float] | Sequence[Sequence[float]] | np.ndarray,
+    logged_y_end_window: Sequence[float] | Sequence[Sequence[float]] | np.ndarray,
+    goal: float | Sequence[float] | np.ndarray,
+    tol: float | Sequence[float] | np.ndarray,
+    delta_y: float | Sequence[float] | np.ndarray = 0.0,
+    u_actual_receipt: Optional[float | Sequence[Optional[float]] | np.ndarray] = None,
+    direct_acting: Optional[bool | Sequence[bool]] = None,
+) -> dict[str, Any]:
+    """Offline shadow-mode discrete-panel order audit without touching live actuators (#397).
+
+    Evaluates:
+      1. Exact 4-column discrete write conversion (`quantize_panel_command`) — never auto-nudges
+         outward by an extra tick and never fabricates actual field readback.
+      2. Model-free identical-input-path check on the REAL written vector (`u_written_legal`):
+         when the quantized vector matches the logged constant-hold path across ALL channels and
+         any CV's measured neighborhood envelope (inflated by `±delta_y`) lies strictly outside
+         `[goal - tol, goal + tol]`, the written command is excluded with ZERO plant-gain model
+         (`written_path_excluded_by_logged_record=True`).
+      3. When the written command differs from the logged hold (e.g., `grid_step=0.1` writes `99.8`
+         instead of `100.0`), reports `written_path_status="effect_unknown_differs_from_logged_path"`
+         and `is_sufficient_pass_certificate=False`.
+    """
+    q = quantize_panel_command(
+        u_prev=u_prev,
+        u_proposed=u_proposed,
+        spec=spec,
+        u_actual_receipt=u_actual_receipt,
+    )
+    n_mv = int(q["n_channels"])
+
+    u_log = np.asarray(logged_u_window, dtype=np.float64)
+    if u_log.ndim == 1:
+        u_log = u_log[:, None] if n_mv == 1 else u_log[None, :]
+    if u_log.ndim != 2 or u_log.shape[0] == 0 or u_log.shape[1] != n_mv:
+        raise ValueError(
+            f"logged_u_window must have shape (T_log, {n_mv}), got {tuple(u_log.shape)}"
+        )
+
+    goal_arr = np.asarray(goal, dtype=np.float64).reshape(-1)
+    n_cv = int(goal_arr.size)
+    tol_arr = np.asarray(_broadcast_panel_seq(tol, n_cv, "tol"), dtype=np.float64)
+    dy_arr = np.asarray(_broadcast_panel_seq(delta_y, n_cv, "delta_y"), dtype=np.float64)
+    y_log = np.asarray(logged_y_end_window, dtype=np.float64)
+    if y_log.ndim == 1:
+        y_log = y_log[:, None] if n_cv == 1 else y_log[None, :]
+    if y_log.ndim != 2 or y_log.shape[0] == 0 or y_log.shape[1] != n_cv:
+        raise ValueError(
+            f"logged_y_end_window must have shape (T_y, {n_cv}), got {tuple(y_log.shape)}"
+        )
+
+    u_log_min = np.min(u_log, axis=0)
+    u_log_max = np.max(u_log, axis=0)
+    logged_constant = bool(np.all((u_log_max - u_log_min) <= 1e-12))
+
+    identical_logged_path = False
+    if bool(q["all_channels_have_legal_grid_point"]) and logged_constant:
+        u_w_arr = np.asarray([float(v) for v in q["u_written_legal"]], dtype=np.float64)
+        identical_logged_path = bool(
+            np.all(u_w_arr >= u_log_min - 1e-12) and np.all(u_w_arr <= u_log_max + 1e-12)
+        )
+
+    cv_envelopes: list[dict[str, Any]] = []
+    any_cv_out_of_band = False
+    for i in range(n_cv):
+        y_lo = float(np.min(y_log[:, i])) - max(0.0, float(dy_arr[i]))
+        y_hi = float(np.max(y_log[:, i])) + max(0.0, float(dy_arr[i]))
+        g_lo = float(goal_arr[i]) - max(0.0, float(tol_arr[i]))
+        g_hi = float(goal_arr[i]) + max(0.0, float(tol_arr[i]))
+        too_high = bool(y_lo > g_hi + 1e-12)
+        too_low = bool(y_hi < g_lo - 1e-12)
+        oob = bool(too_high or too_low)
+        if oob:
+            any_cv_out_of_band = True
+        margin = (y_lo - g_hi) if too_high else ((g_lo - y_hi) if too_low else 0.0)
+        cv_envelopes.append(
+            {
+                "cv_index": i,
+                "goal": float(goal_arr[i]),
+                "tol": float(tol_arr[i]),
+                "target_band": (g_lo, g_hi),
+                "logged_y_envelope": (y_lo, y_hi),
+                "out_of_band": oob,
+                "direction": ("too_high" if too_high else ("too_low" if too_low else "intersects_band")),
+                "exclusion_margin": float(max(0.0, margin)),
+            }
+        )
+
+    written_excluded = bool(identical_logged_path and any_cv_out_of_band)
+    if not bool(q["all_channels_have_legal_grid_point"]):
+        written_status = "cannot_issue_no_legal_grid_point"
+    elif written_excluded:
+        written_status = "excluded_identical_logged_path_out_of_band"
+    elif identical_logged_path:
+        written_status = "identical_logged_path_not_excluded"
+    else:
+        written_status = "effect_unknown_differs_from_logged_path"
+
+    # Optional componentwise monotone preview on continuous proposal (for 1-to-1 single-writable channel)
+    continuous_monotone_preview: Optional[dict[str, Any]] = None
+    writable_indices = [j for j, c in enumerate(q["channels"]) if bool(c["writable"])]
+    if direct_acting is not None and n_cv == 1 and len(writable_indices) == 1:
+        j_act = writable_indices[0]
+        # Only comparable if all non-writable channels match the logged constant hold
+        other_match = all(
+            abs(float(q["u_continuous_proposed"][k]) - float(u_log_min[k])) <= 1e-12
+            and abs(float(u_log_max[k]) - float(u_log_min[k])) <= 1e-12
+            for k in range(n_mv)
+            if k != j_act
+        )
+        if other_match:
+            da_flag = bool(direct_acting if isinstance(direct_acting, bool) else list(direct_acting)[0])
+            continuous_monotone_preview = check_monotone_counterfactual_exclusion(
+                logged_u_window=u_log[:, j_act],
+                logged_y_end_window=y_log[:, 0],
+                proposed_u=float(q["u_continuous_proposed"][j_act]),
+                goal=float(goal_arr[0]),
+                tol=float(tol_arr[0]),
+                delta_u=0.0,
+                delta_y=float(dy_arr[0]),
+                direct_acting=da_flag,
+            )
+
+    return {
+        "panel_quantization": q,
+        "u_continuous_proposed": q["u_continuous_proposed"],
+        "u_written_legal": q["u_written_legal"],
+        "u_confirmed_command": q["u_confirmed_command"],
+        "u_actual_receipt": q["u_actual_receipt"],
+        "receipt_status": q["receipt_status"],
+        "logged_u_is_constant": logged_constant,
+        "identical_logged_path": identical_logged_path,
+        "cv_envelopes": cv_envelopes,
+        "written_path_excluded_by_logged_record": written_excluded,
+        "written_path_status": written_status,
+        "continuous_monotone_preview": continuous_monotone_preview,
         "is_sufficient_pass_certificate": False,
     }
 
@@ -1492,9 +1959,11 @@ def compare_flow_loop_three_way(
 
 
 __all__ = [
+    "DiscreteWritePanelSpec",
     "HandbackContract",
     "SupervisoryTickContext",
     "TimedDeliveryOrder",
+    "audit_discrete_write_panel_order",
     "audit_shadow_handoff_windows",
     "check_monotone_counterfactual_exclusion",
     "check_pi_handback_necessary_envelope",
@@ -1503,5 +1972,6 @@ __all__ = [
     "compare_flow_loop_three_way",
     "preview_missing_target_history_sensitivity",
     "preview_scale_and_unit_sensitivity",
+    "quantize_panel_command",
     "validate_timed_delivery_contract",
 ]
