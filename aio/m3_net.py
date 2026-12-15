@@ -1698,38 +1698,56 @@ def _expand_policy_state_m3_to_dual(
 
 
 # ==============================================================================
-# 4c. Whole-Row Realized Physical Second-Moment & Directional Certificate (#349, #352)
+# 4c. Whole-Row Realized Physical Second-Moment & Directional Certificate (#349, #352, #354)
 # ==============================================================================
+_FP64_U: float = 0.5 * float(torch.finfo(torch.float64).eps)  # IEEE-754 unit roundoff u = 2^-53
+
+
+def _higham_gamma(n: int) -> float:
+    """Higham forward-rounding constant gamma_n = n*u / (1 - n*u) for IEEE-754 FP64 (#354)."""
+    k = max(0, int(n))
+    if k == 0:
+        return 0.0
+    nu = float(k) * _FP64_U
+    if nu >= 0.5:
+        return 1.0
+    return nu / (1.0 - nu)
+
+
 @dataclass
 class PhysSecondMomentCache:
-    """Whole-row unmasked realized physical second-moment state separated from authority/saturation (#349, #352).
+    """Whole-row unmasked realized physical second-moment state separated from authority/saturation (#349, #352, #354).
 
     Maintains strictly separated layers:
-      1) Accumulated whole-row moments (FP64, identical coordinate epoch & row subset):
-         - `C_x`: `(B, m*L, m*L)` whole-row realized input Gram matrix (never masked by `1 - |sat|` or `mv_confirmed`).
-         - `C_xy`: `(B, m*L, m*L)` Gram matrix restricted strictly to complete-MV + fresh-CV whole rows so
-           `B_xy - A @ C_xy == (Y - X A^T)^T W X` holds identically for directional uncertainty certificates.
-         - `B_xy`: `(B, ncv, m*L)` cross-moment `sum w_t dy_t phi_t^T` on paired complete+fresh whole rows.
-         - `D_xy`: `(B, ncv, ncv)` output second moment `sum w_t dy_t dy_t^T` on the EXACT same rows, weights,
-           decay, and coordinate epoch as `(C_xy, B_xy)` (#349 comment 2; never backfilled from `C_x`).
+      1) Accumulated whole-row moments & running IEEE-754 forward-rounding error envelopes (FP64, identical epoch):
+         - `C_x`, `R_C_x`: `(B, m*L, m*L)` realized input Gram matrix and entrywise error envelope `|C_x - C_x*| <= R_C_x`.
+         - `C_xy`, `R_C_xy`: `(B, m*L, m*L)` paired complete-MV + fresh-CV Gram matrix & entrywise error envelope.
+         - `B_xy`, `R_B_xy`: `(B, ncv, m*L)` paired cross-moment `sum w_t dy_t phi_t^T` & entrywise error envelope.
+         - `D_xy`, `R_D_xy`: `(B, ncv, ncv)` paired output second moment `sum w_t dy_t dy_t^T` & entrywise error envelope
+           on the EXACT same rows, weights, decay, and coordinate epoch as `(C_xy, B_xy)` (#349 comment 2).
          - `n_x_rows`, `n_xy_rows`: `(B,)` effective row counts.
       2) Continuous input lag queue & measurement difference endpoints (broken on freeze/scale/dt/mask boundaries):
          - `fir_ring`, `fir_valid`: `(B, L, m)` / `(B, L)` causal FIR lag buffer for lagged physical systems.
          - `prev_y`, `prev_y_valid`, `prev_frame`: `(B, ncv)` previous fresh CV observation & frame ID for `dy_t`.
          - `gap_open`: `(B,)` bool flag marking a freeze/discontinuity breakpoint awaiting re-anchor before resuming.
-      3) Per-unit coordinate-epoch & boundary identity trackers (changing one unit never drifts untouched units):
-         - `active_cv_frame`: `(B, ncv)` int64 active CV coordinate frame (`-1` = unset).
-         - `active_mv_frame`: `(B, nmv)` int64 active MV coordinate frame (`-1` = unset).
+      3) Per-unit coordinate-epoch & contract certification trackers (changing one unit never drifts untouched units):
+         - `active_cv_frame`, `active_mv_frame`: `(B, ncv)` / `(B, nmv)` int64 active coordinate frames (`-1` = unset).
          - `active_dt`: `(B,)` FP64 active sampling period (`<= 0` = unset).
          - `active_cv_mask`, `active_mv_mask`: `(B, ncv)` / `(B, nmv)` bool active channel identity masks.
          - `has_active_epoch`: `(B,)` bool indicating whether unit `b` has initialized an active coordinate epoch.
          - `coord_epoch`: `(B,)` int64 monotonically incremented on every per-unit coordinate/boundary reset.
+         - `coord_contract_certified`: `(B,)` bool (`True` iff every step in the current epoch satisfies an explicit
+           physical-units, fixed-scale-pledge, or pre-normalization stamped `mv_frame_id` contract; #352 comment 2).
     """
 
     C_x: torch.Tensor
     C_xy: torch.Tensor
     B_xy: torch.Tensor
     D_xy: torch.Tensor
+    R_C_x: torch.Tensor
+    R_C_xy: torch.Tensor
+    R_B_xy: torch.Tensor
+    R_D_xy: torch.Tensor
     n_x_rows: torch.Tensor
     n_xy_rows: torch.Tensor
     fir_ring: torch.Tensor
@@ -1745,6 +1763,7 @@ class PhysSecondMomentCache:
     active_mv_mask: torch.Tensor
     has_active_epoch: torch.Tensor
     coord_epoch: torch.Tensor
+    coord_contract_certified: torch.Tensor
     fir_lags: int = 1
     decay: float = 1.0
 
@@ -1755,6 +1774,10 @@ class PhysSecondMomentCache:
             C_xy=mv(self.C_xy),
             B_xy=mv(self.B_xy),
             D_xy=mv(self.D_xy),
+            R_C_x=mv(self.R_C_x),
+            R_C_xy=mv(self.R_C_xy),
+            R_B_xy=mv(self.R_B_xy),
+            R_D_xy=mv(self.R_D_xy),
             n_x_rows=mv(self.n_x_rows),
             n_xy_rows=mv(self.n_xy_rows),
             fir_ring=mv(self.fir_ring),
@@ -1770,6 +1793,7 @@ class PhysSecondMomentCache:
             active_mv_mask=mv(self.active_mv_mask),
             has_active_epoch=mv(self.has_active_epoch),
             coord_epoch=mv(self.coord_epoch),
+            coord_contract_certified=mv(self.coord_contract_certified),
             fir_lags=int(self.fir_lags),
             decay=float(self.decay),
         )
@@ -1780,6 +1804,10 @@ class PhysSecondMomentCache:
             C_xy=torch.zeros_like(self.C_xy),
             B_xy=torch.zeros_like(self.B_xy),
             D_xy=torch.zeros_like(self.D_xy),
+            R_C_x=torch.zeros_like(self.R_C_x),
+            R_C_xy=torch.zeros_like(self.R_C_xy),
+            R_B_xy=torch.zeros_like(self.R_B_xy),
+            R_D_xy=torch.zeros_like(self.R_D_xy),
             n_x_rows=torch.zeros_like(self.n_x_rows),
             n_xy_rows=torch.zeros_like(self.n_xy_rows),
             fir_ring=torch.zeros_like(self.fir_ring),
@@ -1795,6 +1823,7 @@ class PhysSecondMomentCache:
             active_mv_mask=torch.zeros_like(self.active_mv_mask),
             has_active_epoch=torch.zeros_like(self.has_active_epoch),
             coord_epoch=self.coord_epoch + 1,
+            coord_contract_certified=torch.ones_like(self.coord_contract_certified),
             fir_lags=int(self.fir_lags),
             decay=float(self.decay),
         )
@@ -1809,7 +1838,7 @@ def init_phys_second_moment_cache(
     decay: float = 1.0,
     device: torch.device | str = "cpu",
 ) -> PhysSecondMomentCache:
-    """Initialize an empty whole-row realized physical second-moment cache (#349, #352)."""
+    """Initialize an empty whole-row realized physical second-moment cache (#349, #352, #354)."""
     L = max(1, int(fir_lags))
     dec = float(decay)
     if not (0.0 < dec <= 1.0):
@@ -1821,6 +1850,10 @@ def init_phys_second_moment_cache(
         C_xy=torch.zeros((B, pdim, pdim), device=dev, dtype=torch.float64),
         B_xy=torch.zeros((B, int(ncv), pdim), device=dev, dtype=torch.float64),
         D_xy=torch.zeros((B, int(ncv), int(ncv)), device=dev, dtype=torch.float64),
+        R_C_x=torch.zeros((B, pdim, pdim), device=dev, dtype=torch.float64),
+        R_C_xy=torch.zeros((B, pdim, pdim), device=dev, dtype=torch.float64),
+        R_B_xy=torch.zeros((B, int(ncv), pdim), device=dev, dtype=torch.float64),
+        R_D_xy=torch.zeros((B, int(ncv), int(ncv)), device=dev, dtype=torch.float64),
         n_x_rows=torch.zeros((B,), device=dev, dtype=torch.float64),
         n_xy_rows=torch.zeros((B,), device=dev, dtype=torch.float64),
         fir_ring=torch.zeros((B, L, int(nmv)), device=dev, dtype=torch.float64),
@@ -1836,6 +1869,7 @@ def init_phys_second_moment_cache(
         active_mv_mask=torch.zeros((B, int(nmv)), device=dev, dtype=torch.bool),
         has_active_epoch=torch.zeros((B,), device=dev, dtype=torch.bool),
         coord_epoch=torch.zeros((B,), device=dev, dtype=torch.long),
+        coord_contract_certified=torch.ones((B,), device=dev, dtype=torch.bool),
         fir_lags=L,
         decay=dec,
     )
@@ -1851,10 +1885,11 @@ def transform_phys_second_moments(
     new_cv_frame_id: Optional[torch.Tensor] = None,
     bump_epoch: bool = True,
 ) -> PhysSecondMomentCache:
-    """Apply an exact verified linear coordinate basis change to `PhysSecondMomentCache` (#352).
+    """Apply an exact verified linear coordinate basis change to `PhysSecondMomentCache` (#352, #354).
 
     Given verified new-coordinate transforms `x_new = D_in @ x_old` and `y_new = E_out @ y_old`,
-    consistently transforms all accumulated moments, FIR lag history, and CV difference endpoints:
+    consistently transforms all accumulated moments, Higham entrywise error envelopes `(R_C, R_B, R_D)`,
+    FIR lag history, and CV difference endpoints:
       - `C_x <- D_blk @ C_x @ D_blk^T`, `C_xy <- D_blk @ C_xy @ D_blk^T` (`D_blk = block_diag(D_in, ..., D_in)`)
       - `B_xy <- E_out @ B_xy @ D_blk^T`
       - `D_xy <- E_out @ D_xy @ E_out^T`
@@ -1867,6 +1902,9 @@ def transform_phys_second_moments(
     B, ncv = int(cache.B_xy.shape[0]), int(cache.B_xy.shape[1])
     L, nmv = int(cache.fir_lags), int(cache.fir_ring.shape[2])
     pdim = L * nmv
+    gp = _higham_gamma(pdim)
+    gc = _higham_gamma(ncv)
+    up_mul = 1.0 + 4.0 * _FP64_U
 
     if D_in is not None:
         Dm = D_in.detach().to(device=dev, dtype=torch.float64)
@@ -1881,13 +1919,29 @@ def transform_phys_second_moments(
             for lag in range(L):
                 s0 = lag * nmv
                 D_blk[:, s0 : s0 + nmv, s0 : s0 + nmv] = Dm
-        new_C_x = torch.matmul(torch.matmul(D_blk, cache.C_x), D_blk.transpose(-1, -2))
-        new_C_xy = torch.matmul(torch.matmul(D_blk, cache.C_xy), D_blk.transpose(-1, -2))
+        D_abs = D_blk.abs()
+        DT = D_blk.transpose(-1, -2)
+        DT_abs = D_abs.transpose(-1, -2)
+
+        T_cx = torch.matmul(D_blk, cache.C_x)
+        R_T_cx = torch.matmul(D_abs, cache.R_C_x) + gp * torch.matmul(D_abs, cache.C_x.abs())
+        new_C_x = torch.matmul(T_cx, DT)
+        new_R_C_x = (torch.matmul(R_T_cx, DT_abs) + gp * torch.matmul(T_cx.abs(), DT_abs)) * up_mul
+
+        T_cxy = torch.matmul(D_blk, cache.C_xy)
+        R_T_cxy = torch.matmul(D_abs, cache.R_C_xy) + gp * torch.matmul(D_abs, cache.C_xy.abs())
+        new_C_xy = torch.matmul(T_cxy, DT)
+        new_R_C_xy = (torch.matmul(R_T_cxy, DT_abs) + gp * torch.matmul(T_cxy.abs(), DT_abs)) * up_mul
+
         new_fir = torch.matmul(cache.fir_ring, Dm.transpose(-1, -2))
     else:
         D_blk = None
+        DT = None
+        DT_abs = None
         new_C_x = cache.C_x.detach().clone()
         new_C_xy = cache.C_xy.detach().clone()
+        new_R_C_x = cache.R_C_x.detach().clone()
+        new_R_C_xy = cache.R_C_xy.detach().clone()
         new_fir = cache.fir_ring.detach().clone()
 
     if E_out is not None:
@@ -1896,22 +1950,37 @@ def transform_phys_second_moments(
             Em = Em[None].expand(B, ncv, ncv)
         elif not (Em.ndim == 3 and Em.shape == (B, ncv, ncv)):
             raise ValueError(f"E_out must have shape ({ncv}, {ncv}) or ({B}, {ncv}, {ncv}), got {tuple(Em.shape)}")
-        new_D_xy = torch.matmul(torch.matmul(Em, cache.D_xy), Em.transpose(-1, -2))
+        E_abs = Em.abs()
+        ET = Em.transpose(-1, -2)
+        ET_abs = E_abs.transpose(-1, -2)
+
+        T_d = torch.matmul(Em, cache.D_xy)
+        R_T_d = torch.matmul(E_abs, cache.R_D_xy) + gc * torch.matmul(E_abs, cache.D_xy.abs())
+        new_D_xy = torch.matmul(T_d, ET)
+        new_R_D_xy = (torch.matmul(R_T_d, ET_abs) + gc * torch.matmul(T_d.abs(), ET_abs)) * up_mul
+
         new_prev_y = torch.where(
             cache.prev_y_valid,
-            torch.matmul(cache.prev_y[:, None, :], Em.transpose(-1, -2))[:, 0, :],
+            torch.matmul(cache.prev_y[:, None, :], ET)[:, 0, :],
             torch.zeros_like(cache.prev_y),
         )
     else:
         Em = None
+        E_abs = None
         new_D_xy = cache.D_xy.detach().clone()
+        new_R_D_xy = cache.R_D_xy.detach().clone()
         new_prev_y = cache.prev_y.detach().clone()
 
     new_B_xy = cache.B_xy.detach().clone()
-    if Em is not None:
-        new_B_xy = torch.matmul(Em, new_B_xy)
-    if D_blk is not None:
-        new_B_xy = torch.matmul(new_B_xy, D_blk.transpose(-1, -2))
+    new_R_B_xy = cache.R_B_xy.detach().clone()
+    if Em is not None and E_abs is not None:
+        T_b = torch.matmul(Em, new_B_xy)
+        new_R_B_xy = (torch.matmul(E_abs, new_R_B_xy) + gc * torch.matmul(E_abs, new_B_xy.abs())) * up_mul
+        new_B_xy = T_b
+    if D_blk is not None and DT is not None and DT_abs is not None:
+        T_b2 = torch.matmul(new_B_xy, DT)
+        new_R_B_xy = (torch.matmul(new_R_B_xy, DT_abs) + gp * torch.matmul(new_B_xy.abs(), DT_abs)) * up_mul
+        new_B_xy = T_b2
 
     if new_mv_frame_id is not None:
         mfid = new_mv_frame_id.detach().to(device=dev, dtype=torch.long)
@@ -1936,6 +2005,10 @@ def transform_phys_second_moments(
         C_xy=new_C_xy,
         B_xy=new_B_xy,
         D_xy=new_D_xy,
+        R_C_x=new_R_C_x,
+        R_C_xy=new_R_C_xy,
+        R_B_xy=new_R_B_xy,
+        R_D_xy=new_R_D_xy,
         n_x_rows=cache.n_x_rows.detach().clone(),
         n_xy_rows=cache.n_xy_rows.detach().clone(),
         fir_ring=new_fir,
@@ -1951,6 +2024,7 @@ def transform_phys_second_moments(
         active_mv_mask=cache.active_mv_mask.detach().clone(),
         has_active_epoch=cache.has_active_epoch.detach().clone(),
         coord_epoch=(cache.coord_epoch + 1) if bump_epoch else cache.coord_epoch.detach().clone(),
+        coord_contract_certified=cache.coord_contract_certified.detach().clone(),
         fir_lags=L,
         decay=float(cache.decay),
     )
@@ -1971,24 +2045,27 @@ def update_phys_second_moment_step(
     mv_frame_id: Optional[torch.Tensor] = None,
     dt_s: Optional[torch.Tensor] = None,
     boundary_reset: Optional[torch.Tensor] = None,
+    coord_certified: Optional[torch.Tensor] = None,
     row_weight: Optional[torch.Tensor] = None,
     freeze: bool = False,
 ) -> PhysSecondMomentCache:
-    """Strictly causal O(1) whole-row update of realized physical second moments (#349, #352).
+    """Strictly causal O(1) whole-row update of realized physical second moments & Higham error bounds (#349, #352, #354).
 
     Rules:
       - NEVER multiplies `dx_real` by `(1 - |mv_sat|)` or `mv_confirmed` (saturated actuators that physically
         moved stay intact in fixed physical coordinates, preventing rank inflation from coordinate masking).
-      - Freeze discontinuity semantics (#352): when `freeze=True`, all accumulated moments `(C_x, C_xy, B_xy, D_xy,
-        n_x_rows, n_xy_rows)` and active coordinate epochs stay bit-exact untouched, while `fir_valid`, `prev_y_valid`,
-        `prev_frame` are invalidated and `gap_open=True` is latched so unfreezing re-anchors endpoints and rebuilds
-        continuous FIR lags without ever pairing pre-freeze endpoints with post-freeze displacements.
+      - Freeze discontinuity semantics (#352): when `freeze=True`, all accumulated moments, error envelopes, and
+        active coordinate epochs stay bit-exact untouched, while `fir_valid`, `prev_y_valid`, `prev_frame` are
+        invalidated and `gap_open=True` is latched so unfreezing re-anchors cleanly without cross-gap splicing.
       - Per-unit coordinate & boundary isolation (#352): changing `mv_frame_id`, `dt_s`, `mv_mask`, or triggering
-        `boundary_reset` on unit `b` resets ONLY unit `b`'s moments & FIR lag buffer (and increments `coord_epoch[b]`);
-        changing `cv_frame_id` or `cv_mask` on unit `b` resets ONLY unit `b`'s paired `(C_xy, B_xy, D_xy, n_xy_rows)`
-        and re-anchors `prev_y[b]`. Untouched units `j != b` experience zero drift.
-      - Enforces whole-row MV completeness (never zero-fills missing MVs) and whole-row CV freshness
-        (`cv_known > 0.5 & cv_age_steps < 0.5`) on identical frame/epoch for `(C_xy, B_xy, D_xy)`.
+        `boundary_reset` on unit `b` resets ONLY unit `b`'s moments, error envelopes & FIR lag buffer (and increments
+        `coord_epoch[b]`); changing `cv_frame_id` or `cv_mask` on unit `b` resets ONLY unit `b`'s paired
+        `(C_xy, B_xy, D_xy, R_*_xy, n_xy_rows)` and re-anchors `prev_y[b]`. Untouched units `j != b` have 0.0 drift.
+      - Running IEEE-754 forward-rounding error envelopes `(R_C_x, R_C_xy, R_B_xy, R_D_xy)` (#354): track exact
+        worst-case rounding from `dy = y - prev_y`, outer products, weights, exponential decay, and summation.
+      - Coordinate contract certification (#352 comment 2): if `coord_certified` is `False` on any step in an epoch,
+        `coord_contract_certified[b]` latches to `False` for that epoch (moments remain available for diagnostics
+        while certified interval queries refuse cross-segment claims).
     """
     dev = cache.C_x.device
     B, ncv = int(cache.B_xy.shape[0]), int(cache.B_xy.shape[1])
@@ -2000,6 +2077,10 @@ def update_phys_second_moment_step(
             C_xy=cache.C_xy.detach().clone(),
             B_xy=cache.B_xy.detach().clone(),
             D_xy=cache.D_xy.detach().clone(),
+            R_C_x=cache.R_C_x.detach().clone(),
+            R_C_xy=cache.R_C_xy.detach().clone(),
+            R_B_xy=cache.R_B_xy.detach().clone(),
+            R_D_xy=cache.R_D_xy.detach().clone(),
             n_x_rows=cache.n_x_rows.detach().clone(),
             n_xy_rows=cache.n_xy_rows.detach().clone(),
             fir_ring=torch.zeros_like(cache.fir_ring),
@@ -2015,6 +2096,7 @@ def update_phys_second_moment_step(
             active_mv_mask=cache.active_mv_mask.detach().clone(),
             has_active_epoch=cache.has_active_epoch.detach().clone(),
             coord_epoch=cache.coord_epoch.detach().clone(),
+            coord_contract_certified=cache.coord_contract_certified.detach().clone(),
             fir_lags=L,
             decay=float(cache.decay),
         )
@@ -2050,6 +2132,16 @@ def update_phys_second_moment_step(
     else:
         explicit_reset = torch.zeros((B,), device=dev, dtype=torch.bool)
 
+    if coord_certified is not None:
+        cc = coord_certified.detach().to(device=dev)
+        if cc.ndim == 0:
+            cc = cc.reshape(1).expand(B)
+        else:
+            cc = cc.reshape(B)
+        step_cert = cc > 0.5
+    else:
+        step_cert = torch.ones((B,), device=dev, dtype=torch.bool)
+
     if dt_s is not None:
         dt_cur = dt_s.detach().to(device=dev, dtype=torch.float64).reshape(-1)
         if dt_cur.numel() == 1 and B > 1:
@@ -2073,6 +2165,7 @@ def update_phys_second_moment_step(
     any_reset = paired_reset
 
     base_C_x = torch.where(full_reset[:, None, None], torch.zeros_like(cache.C_x), cache.C_x)
+    base_R_C_x = torch.where(full_reset[:, None, None], torch.zeros_like(cache.R_C_x), cache.R_C_x)
     base_nx = torch.where(full_reset, torch.zeros_like(cache.n_x_rows), cache.n_x_rows)
     base_fir = torch.where(full_reset[:, None, None], torch.zeros_like(cache.fir_ring), cache.fir_ring)
     base_fir_v = torch.where(full_reset[:, None], torch.zeros_like(cache.fir_valid), cache.fir_valid)
@@ -2080,6 +2173,9 @@ def update_phys_second_moment_step(
     base_C_xy = torch.where(paired_reset[:, None, None], torch.zeros_like(cache.C_xy), cache.C_xy)
     base_B_xy = torch.where(paired_reset[:, None, None], torch.zeros_like(cache.B_xy), cache.B_xy)
     base_D_xy = torch.where(paired_reset[:, None, None], torch.zeros_like(cache.D_xy), cache.D_xy)
+    base_R_C_xy = torch.where(paired_reset[:, None, None], torch.zeros_like(cache.R_C_xy), cache.R_C_xy)
+    base_R_B_xy = torch.where(paired_reset[:, None, None], torch.zeros_like(cache.R_B_xy), cache.R_B_xy)
+    base_R_D_xy = torch.where(paired_reset[:, None, None], torch.zeros_like(cache.R_D_xy), cache.R_D_xy)
     base_nxy = torch.where(paired_reset, torch.zeros_like(cache.n_xy_rows), cache.n_xy_rows)
 
     # On a freeze-unfreeze re-anchor tick (`gap_open`) or `full_reset` tick, `dx` may cross the discontinuity
@@ -2123,12 +2219,53 @@ def update_phys_second_moment_step(
     yx_outer = dy_clean[:, :, None] * phi[:, None, :]
     yy_outer = dy_clean[:, :, None] * dy_clean[:, None, :]
 
-    new_C_x = dec * base_C_x + w_x[:, None, None] * xx_outer
-    new_C_xy = dec * base_C_xy + w_xy[:, None, None] * xx_outer
-    new_B_xy = dec * base_B_xy + w_xy[:, None, None] * yx_outer
-    new_D_xy = dec * base_D_xy + w_xy[:, None, None] * yy_outer
+    t_C_x = w_x[:, None, None] * xx_outer
+    t_C_xy = w_xy[:, None, None] * xx_outer
+    t_B_xy = w_xy[:, None, None] * yx_outer
+    t_D_xy = w_xy[:, None, None] * yy_outer
+
+    dec_C_x = dec * base_C_x
+    dec_C_xy = dec * base_C_xy
+    dec_B_xy = dec * base_B_xy
+    dec_D_xy = dec * base_D_xy
+
+    new_C_x = dec_C_x + t_C_x
+    new_C_xy = dec_C_xy + t_C_xy
+    new_B_xy = dec_B_xy + t_B_xy
+    new_D_xy = dec_D_xy + t_D_xy
     new_nx = dec * base_nx + w_x
     new_nxy = dec * base_nxy + w_xy
+
+    # Exact running IEEE-754 forward-rounding error envelopes (#354):
+    #   - decay multiply rounding (0 when dec == 1.0, else u * |dec * M|)
+    #   - outer product + optional non-unit weight + dy subtraction rounding
+    #   - addition rounding (u * |M_new| strictly when BOTH addends are nonzero)
+    #   - upward rounding multiplier (1 + 4u) so the error bound itself never under-bounds in FP64.
+    u = _FP64_U
+    w_is_unit = row_weight is None
+    g_xx = _higham_gamma(1 if w_is_unit else 2)
+    g_yx = _higham_gamma(2 if w_is_unit else 3)
+    g_yy = _higham_gamma(3 if w_is_unit else 4)
+    up_mul = 1.0 + 4.0 * u
+    dec_err_u = 0.0 if dec == 1.0 else u
+
+    add_x_both = ((w_x > 0.0)[:, None, None] & (dec_C_x != 0.0) & (t_C_x != 0.0)).to(dtype=torch.float64)
+    add_cxy_both = ((w_xy > 0.0)[:, None, None] & (dec_C_xy != 0.0) & (t_C_xy != 0.0)).to(dtype=torch.float64)
+    add_bxy_both = ((w_xy > 0.0)[:, None, None] & (dec_B_xy != 0.0) & (t_B_xy != 0.0)).to(dtype=torch.float64)
+    add_dxy_both = ((w_xy > 0.0)[:, None, None] & (dec_D_xy != 0.0) & (t_D_xy != 0.0)).to(dtype=torch.float64)
+
+    new_R_C_x = (
+        dec * base_R_C_x + dec_err_u * dec_C_x.abs() + g_xx * t_C_x.abs() + u * new_C_x.abs() * add_x_both
+    ) * up_mul
+    new_R_C_xy = (
+        dec * base_R_C_xy + dec_err_u * dec_C_xy.abs() + g_xx * t_C_xy.abs() + u * new_C_xy.abs() * add_cxy_both
+    ) * up_mul
+    new_R_B_xy = (
+        dec * base_R_B_xy + dec_err_u * dec_B_xy.abs() + g_yx * t_B_xy.abs() + u * new_B_xy.abs() * add_bxy_both
+    ) * up_mul
+    new_R_D_xy = (
+        dec * base_R_D_xy + dec_err_u * dec_D_xy.abs() + g_yy * t_D_xy.abs() + u * new_D_xy.abs() * add_dxy_both
+    ) * up_mul
 
     # Advance `prev_y` strictly ONLY on fresh samples; stale/missing steps reset `prev_y_valid=False`
     # so a stale tick cannot poison the next tick's synchronous difference either.
@@ -2139,12 +2276,18 @@ def update_phys_second_moment_step(
     next_active_mv_frame = torch.where(mm, mfid, torch.full_like(mfid, -1))
     next_has_epoch = cache.has_active_epoch | mm.any(dim=-1) | cm.any(dim=-1)
     next_coord_epoch = cache.coord_epoch + any_reset.long()
+    base_cert = torch.where(any_reset | (~cache.has_active_epoch), torch.ones_like(step_cert), cache.coord_contract_certified)
+    next_coord_cert = base_cert & step_cert
 
     return PhysSecondMomentCache(
         C_x=new_C_x,
         C_xy=new_C_xy,
         B_xy=new_B_xy,
         D_xy=new_D_xy,
+        R_C_x=new_R_C_x,
+        R_C_xy=new_R_C_xy,
+        R_B_xy=new_R_B_xy,
+        R_D_xy=new_R_D_xy,
         n_x_rows=new_nx,
         n_xy_rows=new_nxy,
         fir_ring=new_fir,
@@ -2160,6 +2303,7 @@ def update_phys_second_moment_step(
         active_mv_mask=mm,
         has_active_epoch=next_has_epoch,
         coord_epoch=next_coord_epoch,
+        coord_contract_certified=next_coord_cert,
         fir_lags=L,
         decay=dec,
     )
@@ -2236,6 +2380,18 @@ def evaluate_directional_certificate(
     return out
 
 
+def _step_outward_fp64(lo: torch.Tensor, hi: torch.Tensor, ulps: int = 2) -> tuple[torch.Tensor, torch.Tensor]:
+    """Round finite FP64 interval `[lo, hi]` strictly outward by `ulps` ULPs (#354)."""
+    neg_inf = torch.full_like(lo, float("-inf"))
+    pos_inf = torch.full_like(hi, float("inf"))
+    lo_out = lo
+    hi_out = hi
+    for _ in range(max(1, int(ulps))):
+        lo_out = torch.where(torch.isfinite(lo_out), torch.nextafter(lo_out, neg_inf), lo_out)
+        hi_out = torch.where(torch.isfinite(hi_out), torch.nextafter(hi_out, pos_inf), hi_out)
+    return lo_out, hi_out
+
+
 @torch.no_grad()
 def evaluate_scalar_directional_interval(
     C_xy: torch.Tensor,
@@ -2251,24 +2407,35 @@ def evaluate_scalar_directional_interval(
     b_lo: Optional[torch.Tensor | float] = None,
     rho: float,
     sigma: float = 0.0,
+    R_C: Optional[torch.Tensor] = None,
+    R_B: Optional[torch.Tensor] = None,
+    R_D: Optional[torch.Tensor] = None,
+    coord_certified: Optional[torch.Tensor] = None,
     expected_epoch: Optional[torch.Tensor | int] = None,
     actual_epoch: Optional[torch.Tensor | int] = None,
     eps_num: float = 1e-12,
 ) -> dict[str, torch.Tensor]:
-    """Zero-inversion dual-witness scalar directional interval using `(C_xy, B_xy, D_xy)` (#349 comment 2).
+    """Zero-inversion audited dual-witness scalar directional interval using `(C_xy, B_xy, D_xy)` (#349 c2, #354).
 
     For `W^{1/2} Y = W^{1/2} X H^T + W^{1/2} N` with `||H - A||_2 <= rho`, `||W^{1/2} N||_2 <= sigma`,
     value direction `q`, candidate input direction `v`, and shared-row second moments
     `(C_xy = X^T W X, B_xy = Y^T W X, D_xy = Y^T W Y)`:
       - `d = (B_xy - A C_xy)^T q`
       - `f = q^T (D_xy - B_xy A^T - A B_xy^T + A C_xy A^T) q`
-      - For any witness `(a, b)` representing `w = X a + b r`,
+      - For any finite witness `(a, b)` representing `w = X a + b r`,
         `U(u; a, b) = d^T a + b f + rho ||q||_2 ||u - C_xy a - b d||_2 + sigma ||q||_2 sqrt(a^T C_xy a + 2 b d^T a + b^2 f)`
       - Certifies `q^T H v in [q^T A v - U(-v; a_lo, b_lo), q^T A v + U(+v; a_hi, b_hi)]`, clamped to the prior
         interval `q^T A v +/- rho ||q||_2 ||v||_2`.
-    Setting `b_hi = b_lo = 0` with `a_lo = -a_hi` recovers the `(C_xy, B_xy)`-only certificate family.
-    Includes conservative floating-point cancellation padding and falls back to the wide prior interval
-    (`valid=False`) on numerical indefiniteness, empty interval, or coordinate-epoch mismatch.
+
+    Numerical & coordinate soundness guarantees (#354, #352 c2):
+      - Propagates entrywise error envelopes `(R_C, R_B, R_D)` (or conservative `4u |M|` storage envelopes when
+        omitted) BEFORE projecting onto `q` (preserving cross-term errors for non-zero `A` and MIMO `q`), plus
+        pre-cancellation Higham `gamma_n |M||c|` dot-product rounding, interval farthest-endpoint residual norms,
+        quadratic upper endpoints, and outward ULP rounding (`torch.nextafter`).
+      - Flags `numerically_unresolved=True` and safely falls back to the wide prior interval (`valid=False`,
+        `can_contract=False`) whenever numerical rounding wipes out contraction or when un-audited rounding
+        exceeds safe resolution margins.
+      - Flags `coord_unverified=True` (`valid=False`, prior fallback) when `coord_certified` is `False`.
     """
     if float(rho) < 0.0 or float(sigma) < 0.0:
         raise ValueError(f"rho and sigma must be non-negative, got rho={rho!r}, sigma={sigma!r}")
@@ -2284,9 +2451,16 @@ def evaluate_scalar_directional_interval(
     bh64 = torch.as_tensor(b_hi, device=dev, dtype=torch.float64)
     bl64 = bh64.clone() if b_lo is None else torch.as_tensor(b_lo, device=dev, dtype=torch.float64)
 
+    audited = (R_C is not None) and (R_B is not None) and (R_D is not None)
+    u = _FP64_U
+    RC64 = (4.0 * u * C64.abs()) if R_C is None else R_C.to(device=dev, dtype=torch.float64).clamp_min(0.0)
+    RB64 = (4.0 * u * B64.abs()) if R_B is None else R_B.to(device=dev, dtype=torch.float64).clamp_min(0.0)
+    RD64 = (4.0 * u * D64.abs()) if R_D is None else R_D.to(device=dev, dtype=torch.float64).clamp_min(0.0)
+
     unbatched = C64.ndim == 2
     if unbatched:
         C64, B64, D64 = C64[None], B64[None], D64[None]
+        RC64, RB64, RD64 = RC64[None], RB64[None], RD64[None]
         A64 = A64[None] if A64.ndim == 2 else A64
         q64 = q64[None] if q64.ndim == 1 else q64
         v64 = v64[None] if v64.ndim == 1 else v64
@@ -2296,6 +2470,12 @@ def evaluate_scalar_directional_interval(
         bl64 = bl64.reshape(1)
     else:
         B_sz = int(C64.shape[0])
+        if RC64.ndim == 2:
+            RC64 = RC64[None].expand(B_sz, -1, -1)
+        if RB64.ndim == 2:
+            RB64 = RB64[None].expand(B_sz, -1, -1)
+        if RD64.ndim == 2:
+            RD64 = RD64[None].expand(B_sz, -1, -1)
         if A64.ndim == 2:
             A64 = A64[None].expand(B_sz, -1, -1)
         if q64.ndim == 1:
@@ -2314,6 +2494,13 @@ def evaluate_scalar_directional_interval(
             bl64 = bl64.expand(B_sz)
 
     B_sz = int(C64.shape[0])
+    ncv = int(B64.shape[1])
+    pdim = int(C64.shape[2])
+    gp = _higham_gamma(pdim)
+    gp1 = _higham_gamma(pdim + 1)
+    gc = _higham_gamma(ncv)
+    gc1 = _higham_gamma(ncv + 1)
+
     if expected_epoch is not None and actual_epoch is not None:
         ep_exp = torch.as_tensor(expected_epoch, device=dev, dtype=torch.long).reshape(-1)
         ep_act = torch.as_tensor(actual_epoch, device=dev, dtype=torch.long).reshape(-1)
@@ -2325,10 +2512,21 @@ def evaluate_scalar_directional_interval(
     else:
         epoch_mismatch = torch.zeros((B_sz,), device=dev, dtype=torch.bool)
 
+    if coord_certified is not None:
+        cc = torch.as_tensor(coord_certified, device=dev).reshape(-1)
+        if cc.numel() == 1 and B_sz > 1:
+            cc = cc.expand(B_sz)
+        coord_unverified = ~(cc > 0.5)
+    else:
+        coord_unverified = torch.zeros((B_sz,), device=dev, dtype=torch.bool)
+
     fin_ok = (
         torch.isfinite(C64).all(dim=(-2, -1))
         & torch.isfinite(B64).all(dim=(-2, -1))
         & torch.isfinite(D64).all(dim=(-2, -1))
+        & torch.isfinite(RC64).all(dim=(-2, -1))
+        & torch.isfinite(RB64).all(dim=(-2, -1))
+        & torch.isfinite(RD64).all(dim=(-2, -1))
         & torch.isfinite(A64).all(dim=(-2, -1))
         & torch.isfinite(q64).all(dim=-1)
         & torch.isfinite(v64).all(dim=-1)
@@ -2338,55 +2536,134 @@ def evaluate_scalar_directional_interval(
         & torch.isfinite(bl64)
     )
 
-    B_res = B64 - torch.matmul(A64, C64)
+    C_abs = C64.abs()
+    B_abs = B64.abs()
+    D_abs = D64.abs()
+    A_abs = A64.abs()
+    q_abs = q64.abs()
+    v_abs = v64.abs()
+
+    # Pre-projection matrix error propagation (preserves cross-term errors when A != 0 or ncv > 1; #354)
+    AC = torch.matmul(A64, C64)
+    B_res = B64 - AC
+    R_AC = torch.matmul(A_abs, RC64) + gp * torch.matmul(A_abs, C_abs)
+    R_Bres = RB64 + R_AC + u * (B_abs + AC.abs())
+
     d = torch.matmul(B_res.transpose(-1, -2), q64[..., None])[..., 0]  # (B, p)
-    Aq = torch.matmul(A64.transpose(-1, -2), q64[..., None])[..., 0]   # (B, p)
-    Bq = torch.matmul(B64.transpose(-1, -2), q64[..., None])[..., 0]   # (B, p)
-    Dq = torch.matmul(D64, q64[..., None])[..., 0]                     # (B, ncv)
-    CAq = torch.matmul(C64, Aq[..., None])[..., 0]                     # (B, p)
+    r_d = (
+        torch.matmul(R_Bres.transpose(-1, -2), q_abs[..., None])[..., 0]
+        + gc * torch.matmul(B_res.abs().transpose(-1, -2), q_abs[..., None])[..., 0]
+    )
 
-    t_D = (q64 * Dq).sum(dim=-1)
-    t_AB = (Bq * Aq).sum(dim=-1)
-    t_ACA = (Aq * CAq).sum(dim=-1)
-    f = t_D - 2.0 * t_AB + t_ACA
-    f_pos_scale = t_D.abs() + 2.0 * t_AB.abs() + t_ACA.abs()
+    AT = A64.transpose(-1, -2)
+    AT_abs = A_abs.transpose(-1, -2)
+    BA_T = torch.matmul(B64, AT)
+    AB_T = BA_T.transpose(-1, -2)
+    CA_T = torch.matmul(C64, AT)
+    ACA_T = torch.matmul(A64, CA_T)
+    M_f = D64 - BA_T - AB_T + ACA_T
 
-    eps_m = float(torch.finfo(torch.float64).eps)
-    f_tol = torch.maximum(torch.full_like(f_pos_scale, float(eps_num)), 64.0 * eps_m * f_pos_scale)
+    R_BA_T = torch.matmul(RB64, AT_abs) + gp * torch.matmul(B_abs, AT_abs)
+    R_AB_T = R_BA_T.transpose(-1, -2)
+    R_CA_T = torch.matmul(RC64, AT_abs) + gp * torch.matmul(C_abs, AT_abs)
+    R_ACA_T = torch.matmul(A_abs, R_CA_T) + gp * torch.matmul(A_abs, CA_T.abs())
+    R_Mf = RD64 + R_BA_T + R_AB_T + R_ACA_T + 3.0 * u * (D_abs + BA_T.abs() + AB_T.abs() + ACA_T.abs())
+
+    Mf_q = torch.matmul(M_f, q64[..., None])[..., 0]
+    f = (q64 * Mf_q).sum(dim=-1)
+    r_f = (
+        (q_abs * torch.matmul(R_Mf, q_abs[..., None])[..., 0]).sum(dim=-1)
+        + gc1 * (q_abs * torch.matmul(M_f.abs(), q_abs[..., None])[..., 0]).sum(dim=-1)
+    )
+    f_tol = torch.maximum(torch.full_like(r_f, float(eps_num)), r_f)
     f_bad = f < -f_tol
 
+    Aq = torch.matmul(AT, q64[..., None])[..., 0]
     q_norm = torch.linalg.vector_norm(q64, dim=-1)
     v_norm = torch.linalg.vector_norm(v64, dim=-1)
+    q_norm_hi = (1.0 + gc) * q_norm
+    v_norm_hi = (1.0 + gp) * v_norm
     prior_center = (Aq * v64).sum(dim=-1)
-    prior_half = float(rho) * q_norm * v_norm
-    prior_lo = prior_center - prior_half
-    prior_hi = prior_center + prior_half
+    prior_center_err = (
+        gc * (torch.matmul(AT_abs, q_abs[..., None])[..., 0] * v_abs).sum(dim=-1)
+        + gp * (Aq.abs() * v_abs).sum(dim=-1)
+    )
+    prior_half = float(rho) * q_norm_hi * v_norm_hi + prior_center_err
+    prior_lo, prior_hi = _step_outward_fp64(prior_center - prior_half, prior_center + prior_half, ulps=1)
 
-    def _eval_upper(u_vec: torch.Tensor, a_vec: torch.Tensor, b_val: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def _eval_upper(
+        u_vec: torch.Tensor,
+        a_vec: torch.Tensor,
+        b_val: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        a_abs = a_vec.abs()
+        b_abs = b_val.abs()
         da = (d * a_vec).sum(dim=-1)
+        da_abs_dot = (d.abs() * a_abs).sum(dim=-1)
+        r_da = (r_d * a_abs).sum(dim=-1) + gp * da_abs_dot
+
         Ca = torch.matmul(C64, a_vec[..., None])[..., 0]
+        r_Ca = torch.matmul(RC64, a_abs[..., None])[..., 0] + gp * torch.matmul(C_abs, a_abs[..., None])[..., 0]
+
+        bd = b_val[..., None] * d
+        r_bd = b_abs[..., None] * r_d + u * bd.abs()
+        resid_vec = u_vec - Ca - bd
+        r_resid = r_Ca + r_bd + 2.0 * u * (u_vec.abs() + Ca.abs() + bd.abs())
+        # Farthest endpoint of interval [resid_vec - r_resid, resid_vec + r_resid] (#354)
+        resid_norm_hi = (1.0 + gp) * torch.linalg.vector_norm(resid_vec.abs() + r_resid, dim=-1)
+        resid_norm_nom = torch.linalg.vector_norm(resid_vec, dim=-1)
+
         aCa = (a_vec * Ca).sum(dim=-1)
-        resid_norm = torch.linalg.vector_norm(u_vec - Ca - b_val[..., None] * d, dim=-1)
+        r_aCa = (
+            (a_abs * torch.matmul(RC64, a_abs[..., None])[..., 0]).sum(dim=-1)
+            + gp1 * (a_abs * torch.matmul(C_abs, a_abs[..., None])[..., 0]).sum(dim=-1)
+        )
         Q_raw = aCa + 2.0 * b_val * da + (b_val * b_val) * f
-        Q_scale = aCa.abs() + 2.0 * (b_val * da).abs() + (b_val * b_val) * f_pos_scale
-        Q_tol = torch.maximum(torch.full_like(Q_scale, float(eps_num)), 64.0 * eps_m * Q_scale)
+        err_Q = (
+            r_aCa
+            + 2.0 * b_abs * r_da
+            + (b_val * b_val) * r_f
+            + 3.0 * u * (aCa.abs() + 2.0 * (b_val * da).abs() + (b_val * b_val) * f.abs())
+        )
+        Q_tol = torch.maximum(torch.full_like(err_Q, float(eps_num)), err_Q)
         Q_bad = Q_raw < -Q_tol
-        Q_pad = (Q_raw + 64.0 * eps_m * Q_scale).clamp_min(0.0)
-        lin_pad = 64.0 * eps_m * (da.abs() + b_val.abs() * f_pos_scale)
-        U_val = da + b_val * f + lin_pad + float(rho) * q_norm * resid_norm + float(sigma) * q_norm * torch.sqrt(Q_pad)
-        return U_val, Q_bad
+        Q_hi = (Q_raw + err_Q).clamp_min(0.0)
+        sqrt_Q_hi = (1.0 + 2.0 * u) * torch.sqrt(Q_hi)
+        sqrt_Q_nom = torch.sqrt(Q_raw.clamp_min(0.0))
 
-    U_hi, Q_hi_bad = _eval_upper(v64, ah64, bh64)
-    U_lo, Q_lo_bad = _eval_upper(-v64, al64, bl64)
+        err_L = r_da + b_abs * r_f + 2.0 * u * (da.abs() + (b_val * f).abs()) + u * (da + b_val * f).abs()
+        U_nom = da + b_val * f + float(rho) * q_norm * resid_norm_nom + float(sigma) * q_norm * sqrt_Q_nom
+        U_aud = (
+            da + b_val * f + err_L
+            + float(rho) * q_norm_hi * resid_norm_hi
+            + float(sigma) * q_norm_hi * sqrt_Q_hi
+            + prior_center_err
+        )
+        num_margin = (U_aud - U_nom).clamp_min(0.0)
+        return U_aud, U_nom, num_margin, Q_bad
 
-    raw_hi = prior_center + U_hi
-    raw_lo = prior_center - U_lo
+    U_hi, U_hi_nom, margin_hi, Q_hi_bad = _eval_upper(v64, ah64, bh64)
+    U_lo, U_lo_nom, margin_lo, Q_lo_bad = _eval_upper(-v64, al64, bl64)
+
+    raw_lo, raw_hi = _step_outward_fp64(prior_center - U_lo, prior_center + U_hi, ulps=2)
     clamped_lo = torch.maximum(raw_lo, prior_lo)
     clamped_hi = torch.minimum(raw_hi, prior_hi)
 
+    # Nominal interval (for detecting when numerical error alone destroyed contraction; #354)
+    nom_lo = torch.maximum(prior_center - U_lo_nom, prior_lo)
+    nom_hi = torch.minimum(prior_center + U_hi_nom, prior_hi)
+    nom_contracts = (0.5 * (nom_hi - nom_lo)) < (prior_half - 1e-9)
+    aud_at_prior = (clamped_lo <= prior_lo + 1e-12) & (clamped_hi >= prior_hi - 1e-12)
+    max_margin = torch.maximum(margin_hi, margin_lo)
+
     empty_interval = (raw_lo > raw_hi + 1e-9) | (clamped_lo > clamped_hi + 1e-9)
     numerical_fallback = (~fin_ok) | f_bad | Q_hi_bad | Q_lo_bad | (~torch.isfinite(raw_lo)) | (~torch.isfinite(raw_hi))
-    valid = (~numerical_fallback) & (~empty_interval) & (~epoch_mismatch)
+    numerically_unresolved = (
+        numerical_fallback
+        | (max_margin >= prior_half - 1e-12) & (prior_half > 1e-12)
+        | (nom_contracts & aud_at_prior)
+    )
+    valid = (~numerical_fallback) & (~empty_interval) & (~epoch_mismatch) & (~coord_unverified) & (~numerically_unresolved)
 
     lo_ok = torch.minimum(clamped_lo, clamped_hi)
     hi_ok = torch.maximum(clamped_lo, clamped_hi)
@@ -2411,10 +2688,245 @@ def evaluate_scalar_directional_interval(
         "can_contract": can_contract,
         "d": d,
         "f": f,
+        "num_err_margin": max_margin,
         "valid": valid,
+        "numerically_unresolved": numerically_unresolved,
+        "coord_unverified": coord_unverified,
+        "error_envelope_audited": torch.full((B_sz,), audited, device=dev, dtype=torch.bool),
         "empty_interval": empty_interval,
         "epoch_mismatch": epoch_mismatch,
         "numerical_fallback": numerical_fallback,
+    }
+    if unbatched:
+        return {k: val[0] for k, val in out.items()}
+    return out
+
+
+@torch.no_grad()
+def evaluate_cache_directional_interval(
+    cache: PhysSecondMomentCache,
+    A_prior: torch.Tensor,
+    q: torch.Tensor,
+    v: torch.Tensor,
+    a_hi: torch.Tensor,
+    b_hi: torch.Tensor | float = 0.0,
+    *,
+    a_lo: Optional[torch.Tensor] = None,
+    b_lo: Optional[torch.Tensor | float] = None,
+    rho: float,
+    sigma: float = 0.0,
+    expected_epoch: Optional[torch.Tensor | int] = None,
+    eps_num: float = 1e-12,
+) -> dict[str, torch.Tensor]:
+    """Audited wrapper querying `PhysSecondMomentCache` with its running `(R_C, R_B, R_D)`, epoch, and contract (#354, #352 c2)."""
+    return evaluate_scalar_directional_interval(
+        cache.C_xy,
+        cache.B_xy,
+        cache.D_xy,
+        A_prior,
+        q,
+        v,
+        a_hi,
+        b_hi,
+        a_lo=a_lo,
+        b_lo=b_lo,
+        rho=rho,
+        sigma=sigma,
+        R_C=cache.R_C_xy,
+        R_B=cache.R_B_xy,
+        R_D=cache.R_D_xy,
+        coord_certified=cache.coord_contract_certified,
+        expected_epoch=expected_epoch,
+        actual_epoch=(cache.coord_epoch if expected_epoch is not None else None),
+        eps_num=eps_num,
+    )
+
+
+@torch.no_grad()
+def evaluate_exact_rows_directional_interval(
+    X_rows: torch.Tensor,
+    Y_rows: torch.Tensor,
+    A_prior: torch.Tensor,
+    q: torch.Tensor,
+    v: torch.Tensor,
+    a_hi: Optional[torch.Tensor] = None,
+    b_hi: torch.Tensor | float = 0.0,
+    *,
+    a_lo: Optional[torch.Tensor] = None,
+    b_lo: Optional[torch.Tensor | float] = None,
+    w_hi: Optional[torch.Tensor] = None,
+    w_lo: Optional[torch.Tensor] = None,
+    use_qr_witness: bool = False,
+    W_rows: Optional[torch.Tensor] = None,
+    rho: float,
+    sigma: float = 0.0,
+) -> dict[str, torch.Tensor]:
+    """Direct raw-row / tall-skinny QR directional interval verifier avoiding normal-equation squaring (#354).
+
+    Evaluates `w^T r`, `u - X_s^T w`, and `||w||_2` directly on retained weighted rows `(X_s, Y_s)` with
+    rigorous Higham row-dot error bounds and outward FP64 rounding. Supports:
+      - Explicit row-space witnesses `(w_hi, w_lo)` directly (norm `O(kappa(X))`, never `kappa(X)^2`),
+      - `use_qr_witness=True`: tall-skinny QR square-root factor `X_s = Q R`, forming `w_hi = Q R^{-T} v`
+        (`w_lo = -w_hi`) without forming `X^T X` (offline/audit baseline only; never used at deploy), or
+      - Parameter-space witnesses `(a_hi, b_hi, a_lo, b_lo)` computing `w = X_s a + b r`.
+    """
+    if float(rho) < 0.0 or float(sigma) < 0.0:
+        raise ValueError(f"rho and sigma must be non-negative, got rho={rho!r}, sigma={sigma!r}")
+    X64 = X_rows.to(dtype=torch.float64)
+    dev = X64.device
+    Y64 = Y_rows.to(device=dev, dtype=torch.float64)
+    A64 = A_prior.to(device=dev, dtype=torch.float64)
+    q64 = q.to(device=dev, dtype=torch.float64)
+    v64 = v.to(device=dev, dtype=torch.float64)
+
+    unbatched = X64.ndim == 2
+    if unbatched:
+        X64, Y64 = X64[None], Y64[None]
+        A64 = A64[None] if A64.ndim == 2 else A64
+        q64 = q64[None] if q64.ndim == 1 else q64
+        v64 = v64[None] if v64.ndim == 1 else v64
+    B_sz, N_rows, pdim = int(X64.shape[0]), int(X64.shape[1]), int(X64.shape[2])
+    ncv = int(Y64.shape[2])
+    if not unbatched:
+        if A64.ndim == 2:
+            A64 = A64[None].expand(B_sz, -1, -1)
+        if q64.ndim == 1:
+            q64 = q64[None].expand(B_sz, -1)
+        if v64.ndim == 1:
+            v64 = v64[None].expand(B_sz, -1)
+
+    u = _FP64_U
+    gN = _higham_gamma(N_rows)
+    gp = _higham_gamma(pdim)
+    gc = _higham_gamma(ncv)
+
+    if W_rows is None:
+        sw = torch.ones((B_sz, N_rows), device=dev, dtype=torch.float64)
+        sw_err_u = 0.0
+    else:
+        w64 = W_rows.to(device=dev, dtype=torch.float64)
+        if w64.ndim == 1:
+            w64 = w64[None].expand(B_sz, N_rows)
+        sw = torch.sqrt(w64.clamp_min(0.0))
+        sw_err_u = 2.0 * u
+
+    Xs = sw[:, :, None] * X64
+    Ys = sw[:, :, None] * Y64
+    r_Xs = sw_err_u * Xs.abs()
+    r_Ys = sw_err_u * Ys.abs()
+
+    AT = A64.transpose(-1, -2)
+    XAT = torch.matmul(Xs, AT)
+    R_mat = Ys - XAT
+    r_Rmat = r_Ys + torch.matmul(r_Xs, AT.abs()) + gp * torch.matmul(Xs.abs(), AT.abs()) + u * (Ys.abs() + XAT.abs())
+    r_vec = torch.matmul(R_mat, q64[..., None])[..., 0]
+    r_rvec = torch.matmul(r_Rmat, q64.abs()[..., None])[..., 0] + gc * torch.matmul(R_mat.abs(), q64.abs()[..., None])[..., 0]
+
+    Aq = torch.matmul(AT, q64[..., None])[..., 0]
+    q_norm_hi = (1.0 + gc) * torch.linalg.vector_norm(q64, dim=-1)
+    v_norm_hi = (1.0 + gp) * torch.linalg.vector_norm(v64, dim=-1)
+    prior_center = (Aq * v64).sum(dim=-1)
+    prior_center_err = (
+        gc * (torch.matmul(AT.abs(), q64.abs()[..., None])[..., 0] * v64.abs()).sum(dim=-1)
+        + gp * (Aq.abs() * v64.abs()).sum(dim=-1)
+    )
+    prior_half = float(rho) * q_norm_hi * v_norm_hi + prior_center_err
+    prior_lo, prior_hi = _step_outward_fp64(prior_center - prior_half, prior_center + prior_half, ulps=1)
+
+    def _eval_from_w(u_vec: torch.Tensor, w_vec: torch.Tensor, r_w: torch.Tensor) -> torch.Tensor:
+        wr = (w_vec * r_vec).sum(dim=-1)
+        r_wr = (r_w * r_vec.abs() + w_vec.abs() * r_rvec + r_w * r_rvec).sum(dim=-1) + gN * (w_vec.abs() * r_vec.abs()).sum(dim=-1)
+        XTw = torch.matmul(Xs.transpose(-1, -2), w_vec[..., None])[..., 0]
+        r_XTw = (
+            torch.matmul(r_Xs.transpose(-1, -2), w_vec.abs()[..., None])[..., 0]
+            + torch.matmul(Xs.abs().transpose(-1, -2), r_w[..., None])[..., 0]
+            + gN * torch.matmul(Xs.abs().transpose(-1, -2), w_vec.abs()[..., None])[..., 0]
+        )
+        resid = u_vec - XTw
+        r_resid = r_XTw + u * (u_vec.abs() + XTw.abs())
+        resid_norm_hi = (1.0 + gp) * torch.linalg.vector_norm(resid.abs() + r_resid, dim=-1)
+        w_norm_hi = (1.0 + gN) * torch.linalg.vector_norm(w_vec.abs() + r_w, dim=-1)
+        return wr + r_wr + float(rho) * q_norm_hi * resid_norm_hi + float(sigma) * q_norm_hi * w_norm_hi + prior_center_err
+
+    if w_hi is not None:
+        wh = w_hi.to(device=dev, dtype=torch.float64)
+        if wh.ndim == 1:
+            wh = wh[None].expand(B_sz, N_rows)
+        wl = (-wh) if w_lo is None else w_lo.to(device=dev, dtype=torch.float64)
+        if wl.ndim == 1:
+            wl = wl[None].expand(B_sz, N_rows)
+        z_rw = torch.zeros_like(wh)
+        U_hi = _eval_from_w(v64, wh, z_rw)
+        U_lo = _eval_from_w(-v64, wl, z_rw)
+    elif use_qr_witness:
+        # Tall-skinny QR square-root factorization X_s = Q R -> w = Q (R^{-T} v) (never squares kappa(X)!)
+        Q_mat, R_mat_qr = torch.linalg.qr(Xs, mode="reduced")
+        # Solve R^T z = v via lstsq (handles rank-deficient matrices gracefully without throwing)
+        z_qr = torch.linalg.lstsq(R_mat_qr.transpose(-1, -2), v64[..., None]).solution[..., 0]
+        wh = torch.matmul(Q_mat, z_qr[..., None])[..., 0]
+        # Any finite witness vector `w` is an exact valid test vector in `h^T v = w^T r + h^T(v - X_s^T w) - w^T e`,
+        # so `_eval_from_w` audits the ACTUAL finite `wh` with zero assumption on QR accuracy!
+        z_rw = torch.zeros_like(wh)
+        U_hi = _eval_from_w(v64, wh, z_rw)
+        U_lo = _eval_from_w(-v64, -wh, z_rw)
+    else:
+        if a_hi is None:
+            raise ValueError("Provide a_hi, w_hi, or use_qr_witness=True")
+        ah64 = a_hi.to(device=dev, dtype=torch.float64)
+        al64 = (-ah64) if a_lo is None else a_lo.to(device=dev, dtype=torch.float64)
+        bh64 = torch.as_tensor(b_hi, device=dev, dtype=torch.float64)
+        bl64 = bh64.clone() if b_lo is None else torch.as_tensor(b_lo, device=dev, dtype=torch.float64)
+        if unbatched:
+            ah64 = ah64[None] if ah64.ndim == 1 else ah64
+            al64 = al64[None] if al64.ndim == 1 else al64
+            bh64 = bh64.reshape(1)
+            bl64 = bl64.reshape(1)
+        else:
+            if ah64.ndim == 1:
+                ah64 = ah64[None].expand(B_sz, -1)
+            if al64.ndim == 1:
+                al64 = al64[None].expand(B_sz, -1)
+            bh64 = bh64.reshape(-1)
+            if bh64.numel() == 1 and B_sz > 1:
+                bh64 = bh64.expand(B_sz)
+            bl64 = bl64.reshape(-1)
+            if bl64.numel() == 1 and B_sz > 1:
+                bl64 = bl64.expand(B_sz)
+
+        def _make_w(a_vec: torch.Tensor, b_val: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            a_abs = a_vec.abs()
+            b_abs = b_val.abs()
+            Xa = torch.matmul(Xs, a_vec[..., None])[..., 0]
+            r_Xa = torch.matmul(r_Xs, a_abs[..., None])[..., 0] + gp * torch.matmul(Xs.abs(), a_abs[..., None])[..., 0]
+            br = b_val[:, None] * r_vec
+            r_br = b_abs[:, None] * r_rvec + u * br.abs()
+            w_vec = Xa + br
+            r_w = r_Xa + r_br + u * w_vec.abs()
+            return w_vec, r_w
+
+        wh, r_wh = _make_w(ah64, bh64)
+        wl, r_wl = _make_w(al64, bl64)
+        U_hi = _eval_from_w(v64, wh, r_wh)
+        U_lo = _eval_from_w(-v64, wl, r_wl)
+
+    raw_lo, raw_hi = _step_outward_fp64(prior_center - U_lo, prior_center + U_hi, ulps=2)
+    clamped_lo = torch.maximum(raw_lo, prior_lo)
+    clamped_hi = torch.minimum(raw_hi, prior_hi)
+    empty = (raw_lo > raw_hi + 1e-9) | (clamped_lo > clamped_hi + 1e-9)
+    fin_ok = torch.isfinite(raw_lo) & torch.isfinite(raw_hi)
+    valid = fin_ok & (~empty)
+    lo = torch.where(valid, torch.minimum(clamped_lo, clamped_hi), prior_lo)
+    hi = torch.where(valid, torch.maximum(clamped_lo, clamped_hi), prior_hi)
+    half_width = 0.5 * (hi - lo)
+    out = {
+        "lo": lo,
+        "hi": hi,
+        "center": 0.5 * (lo + hi),
+        "half_width": half_width,
+        "prior_lo": prior_lo,
+        "prior_hi": prior_hi,
+        "valid": valid,
+        "can_contract": valid & (half_width < (prior_half - 1e-9)),
     }
     if unbatched:
         return {k: val[0] for k, val in out.items()}
@@ -3247,6 +3759,7 @@ class AIOM3Controller:
         track_phys_moments: bool = False,
         phys_fir_lags: int = 1,
         phys_decay: float = 1.0,
+        norm_scale_fixed: bool = False,
     ) -> None:
         self.net = net
         self.device = device if device is not None else next(net.parameters()).device
@@ -3257,6 +3770,7 @@ class AIOM3Controller:
         self.track_phys_moments = bool(track_phys_moments)
         self.phys_fir_lags = max(1, int(phys_fir_lags))
         self.phys_decay = float(phys_decay)
+        self.norm_scale_fixed = bool(norm_scale_fixed)
         self._state: Optional[PolicyStateM3] = None
         self._states: list[Optional[PolicyStateM3]] = []
         self._phys_moments: Optional[PhysSecondMomentCache] = None
@@ -3607,7 +4121,7 @@ class AIOM3Controller:
                 if cv_frame_t is None:
                     cv_frame_t = self._norm_frame_id
                 else:
-                    cv_frame_t = cv_frame_t * 1_000_003 + self._norm_frame_id
+                    cv_frame_t = (cv_frame_t & 0x7FFFFFFF) * 1_000_003 + self._norm_frame_id
         mv_ak_t = mv_ak_t.reshape_as(mm) * mm.float()
         if mv_dur_t is not None and mv_duv_t is not None:
             mv_duv_t = mv_duv_t.reshape_as(mm) * mv_ak_t
@@ -3758,7 +4272,7 @@ class AIOM3Controller:
                 if mv_frame_pm is None:
                     mv_frame_pm = self._norm_mv_frame_id
                 else:
-                    mv_frame_pm = mv_frame_pm * 1_000_003 + self._norm_mv_frame_id
+                    mv_frame_pm = (mv_frame_pm & 0x7FFFFFFF) * 1_000_003 + self._norm_mv_frame_id
 
             dt_raw_pm = obs.get("dt")
             dt_pm: Optional[torch.Tensor] = (
@@ -3775,6 +4289,10 @@ class AIOM3Controller:
                 else None
             )
 
+            has_fixed_pledge = bool(self.norm_scale_fixed) or bool(obs.get("norm_scale_fixed", False))
+            has_stamped_mv = mv_fid_raw is not None
+            coord_cert_pm = (~is_norm_mv) | has_fixed_pledge | has_stamped_mv
+
             self._phys_moments = update_phys_second_moment_step(
                 self._phys_moments,
                 dx_real=dx_pm,
@@ -3788,6 +4306,7 @@ class AIOM3Controller:
                 mv_frame_id=mv_frame_pm,
                 dt_s=dt_pm,
                 boundary_reset=br_pm,
+                coord_certified=coord_cert_pm,
                 freeze=self._freeze_belief,
             )
 
@@ -3876,7 +4395,9 @@ __all__ = [
     "WORLD_PRED_UNITS_BAND",
     "WORLD_PRED_UNITS_TOL",
     "clone_expand_policy_state_m3",
+    "evaluate_cache_directional_interval",
     "evaluate_directional_certificate",
+    "evaluate_exact_rows_directional_interval",
     "evaluate_scalar_directional_interval",
     "init_phys_second_moment_cache",
     "load_aio_m3_policy",

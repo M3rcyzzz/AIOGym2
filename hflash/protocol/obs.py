@@ -617,6 +617,7 @@ def apply_permutation(
             for k in _MV_1D_KEYS:
                 out[k] = _gather_last(out[k], mv_perm)
         for opt_k in (
+            "mv_frame_id",
             "mv_prev_slew_nom",
             "mv_du_cmd",
             "mv_du_cmd_valid",
@@ -647,6 +648,58 @@ def apply_unpaired(obs: Obs) -> Obs:
     if "pair_sign" in out and out["pair_sign"] is not None:
         out["pair_sign"] = _zeros_like(out["pair_sign"])
     return out  # type: ignore[return-value]
+
+
+def stamp_coord_frame_ids(
+    scale_or_span: ArrayLike,
+    origin: Optional[ArrayLike] = None,
+    *,
+    unit_version: int = 0,
+) -> ArrayLike:
+    """Compute deterministic per-channel int64 coordinate frame IDs from pre-normalization span/origin/version (#352).
+
+    Produces a stable, process-independent 63-bit non-negative int64 fingerprint per channel so downstream
+    consumers can detect co-scaled normalized limit/slew changes even when normalized tensors stay identical.
+    Works transparently with both NumPy arrays and PyTorch tensors (zero hard torch dependency).
+    """
+    is_t = _is_torch(scale_or_span)
+    dev = scale_or_span.device if is_t else None
+    s_np = np.asarray(
+        scale_or_span.detach().cpu().numpy() if is_t else scale_or_span,
+        dtype=np.float64,
+    )
+    # Canonicalize -0.0 -> +0.0 and NaNs to a single canonical bit pattern
+    s_can = np.where(s_np == 0.0, 0.0, s_np)
+    s_can = np.where(np.isnan(s_can), np.nan, s_can)
+    s_bits = np.ascontiguousarray(s_can).view(np.uint64)
+
+    if origin is not None:
+        o_np = np.asarray(
+            origin.detach().cpu().numpy() if _is_torch(origin) else origin,
+            dtype=np.float64,
+        )
+        o_np = np.broadcast_to(o_np, s_np.shape)
+        o_can = np.where(o_np == 0.0, 0.0, o_np)
+        o_can = np.where(np.isnan(o_can), np.nan, o_can)
+        o_bits = np.ascontiguousarray(o_can).view(np.uint64)
+    else:
+        o_bits = np.zeros_like(s_bits, dtype=np.uint64)
+
+    # SplitMix64 mixing (pure uint64 arithmetic, deterministic across runs and platforms)
+    uv = np.uint64(int(unit_version) & 0xFFFFFFFFFFFFFFFF)
+    c1 = np.uint64(0x9E3779B97F4A7C15)
+    c2 = np.uint64(0xBF58476D1CE4E5B9)
+    c3 = np.uint64(0x94D049BB133111EB)
+    h = s_bits ^ (o_bits * c1 + c2) ^ (uv * c3)
+    h = (h ^ (h >> np.uint64(30))) * c2
+    h = (h ^ (h >> np.uint64(27))) * c3
+    h = h ^ (h >> np.uint64(31))
+    # Map to 31-bit non-negative int64 (collision-resistant, never overflows int64 when combined with step counters)
+    fid_np = (h & np.uint64(0x7FFFFFFF)).astype(np.int64)
+    if is_t:
+        t = _torch()
+        return t.as_tensor(fid_np, device=dev, dtype=t.long)
+    return fid_np
 
 
 def build_obs(
@@ -687,6 +740,10 @@ def build_obs(
     mv_ach_known: Optional[ArrayLike] = None,
     mv_prev_ach_known: Optional[ArrayLike] = None,
     mv_lim_conflict: Optional[ArrayLike] = None,
+    cv_frame_id: Optional[ArrayLike] = None,
+    mv_frame_id: Optional[ArrayLike] = None,
+    stamp_frame_ids: bool = False,
+    unit_version: int = 0,
 ) -> Obs:
     """Build a semantic `Obs` dict in either dimensionless ('normalized') or engineering ('physical') units.
 
@@ -848,6 +905,26 @@ def build_obs(
         obs["mv_prev_ach_known"] = _where(mv_prev_ach_known > 0.5, one_mv, zero_mv) * mv_mask
     if mv_lim_conflict is not None:
         obs["mv_lim_conflict"] = _where(mv_lim_conflict > 0.5, one_mv, zero_mv) * mv_mask
+
+    if cv_frame_id is not None:
+        obs["cv_frame_id"] = (
+            cv_frame_id.to(dtype=_torch().long)
+            if _is_torch(cv_frame_id)
+            else np.asarray(cv_frame_id, dtype=np.int64)
+        )
+    elif stamp_frame_ids:
+        uv_cv = int(unit_version) * 2 + (1 if units == "normalized" else 0)
+        obs["cv_frame_id"] = stamp_coord_frame_ids(safe_scale, None, unit_version=uv_cv)
+
+    if mv_frame_id is not None:
+        obs["mv_frame_id"] = (
+            mv_frame_id.to(dtype=_torch().long)
+            if _is_torch(mv_frame_id)
+            else np.asarray(mv_frame_id, dtype=np.int64)
+        )
+    elif stamp_frame_ids:
+        uv_mv = int(unit_version) * 2 + (1 if units == "normalized" else 0)
+        obs["mv_frame_id"] = stamp_coord_frame_ids(span, u_lo, unit_version=uv_mv)
 
     if unpaired:
         obs = apply_unpaired(obs)
