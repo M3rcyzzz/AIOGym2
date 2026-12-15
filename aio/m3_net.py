@@ -1737,8 +1737,9 @@ class PhysSecondMomentCache:
          - `active_cv_mask`, `active_mv_mask`: `(B, ncv)` / `(B, nmv)` bool active channel identity masks.
          - `has_active_epoch`: `(B,)` bool indicating whether unit `b` has initialized an active coordinate epoch.
          - `coord_epoch`: `(B,)` int64 monotonically incremented on every per-unit coordinate/boundary reset.
-         - `coord_contract_certified`: `(B,)` bool (`True` iff every step in the current epoch satisfies an explicit
-           physical-units, fixed-scale-pledge, or pre-normalization stamped `mv_frame_id` contract; #352 comment 2).
+         - `coord_contract_certified`: `(B,)` bool (`True` iff every step in the current epoch certifies BOTH MV and
+           CV coordinates via physical units, explicit per-side fixed-scale pledges, or stamped frame IDs; #352 c2, #356).
+         - `mv_coord_certified`, `cv_coord_certified`: `(B,)` bool independent per-side coordinate certification flags.
     """
 
     C_x: torch.Tensor
@@ -1761,12 +1762,16 @@ class PhysSecondMomentCache:
     gap_open: torch.Tensor
     active_cv_frame: torch.Tensor
     active_mv_frame: torch.Tensor
+    has_active_cv_frame: torch.Tensor
+    has_active_mv_frame: torch.Tensor
     active_dt: torch.Tensor
     active_cv_mask: torch.Tensor
     active_mv_mask: torch.Tensor
     has_active_epoch: torch.Tensor
     coord_epoch: torch.Tensor
     coord_contract_certified: torch.Tensor
+    mv_coord_certified: torch.Tensor
+    cv_coord_certified: torch.Tensor
     fir_lags: int = 1
     decay: float = 1.0
 
@@ -1793,12 +1798,16 @@ class PhysSecondMomentCache:
             gap_open=mv(self.gap_open),
             active_cv_frame=mv(self.active_cv_frame),
             active_mv_frame=mv(self.active_mv_frame),
+            has_active_cv_frame=mv(self.has_active_cv_frame),
+            has_active_mv_frame=mv(self.has_active_mv_frame),
             active_dt=mv(self.active_dt),
             active_cv_mask=mv(self.active_cv_mask),
             active_mv_mask=mv(self.active_mv_mask),
             has_active_epoch=mv(self.has_active_epoch),
             coord_epoch=mv(self.coord_epoch),
             coord_contract_certified=mv(self.coord_contract_certified),
+            mv_coord_certified=mv(self.mv_coord_certified),
+            cv_coord_certified=mv(self.cv_coord_certified),
             fir_lags=int(self.fir_lags),
             decay=float(self.decay),
         )
@@ -1823,14 +1832,18 @@ class PhysSecondMomentCache:
             prev_y_valid=torch.zeros_like(self.prev_y_valid),
             prev_frame=torch.full_like(self.prev_frame, -1),
             gap_open=torch.zeros_like(self.gap_open),
-            active_cv_frame=torch.full_like(self.active_cv_frame, -1),
-            active_mv_frame=torch.full_like(self.active_mv_frame, -1),
+            active_cv_frame=torch.zeros_like(self.active_cv_frame),
+            active_mv_frame=torch.zeros_like(self.active_mv_frame),
+            has_active_cv_frame=torch.zeros_like(self.has_active_cv_frame),
+            has_active_mv_frame=torch.zeros_like(self.has_active_mv_frame),
             active_dt=torch.full_like(self.active_dt, -1.0),
             active_cv_mask=torch.zeros_like(self.active_cv_mask),
             active_mv_mask=torch.zeros_like(self.active_mv_mask),
             has_active_epoch=torch.zeros_like(self.has_active_epoch),
             coord_epoch=self.coord_epoch + 1,
             coord_contract_certified=torch.ones_like(self.coord_contract_certified),
+            mv_coord_certified=torch.ones_like(self.mv_coord_certified),
+            cv_coord_certified=torch.ones_like(self.cv_coord_certified),
             fir_lags=int(self.fir_lags),
             decay=float(self.decay),
         )
@@ -1845,7 +1858,7 @@ def init_phys_second_moment_cache(
     decay: float = 1.0,
     device: torch.device | str = "cpu",
 ) -> PhysSecondMomentCache:
-    """Initialize an empty whole-row realized physical second-moment cache (#349, #352, #354)."""
+    """Initialize an empty whole-row realized physical second-moment cache (#349, #352, #354, #356)."""
     L = max(1, int(fir_lags))
     dec = float(decay)
     if not (0.0 < dec <= 1.0):
@@ -1871,14 +1884,18 @@ def init_phys_second_moment_cache(
         prev_y_valid=torch.zeros((B, int(ncv)), device=dev, dtype=torch.bool),
         prev_frame=torch.full((B, int(ncv)), -1, device=dev, dtype=torch.long),
         gap_open=torch.zeros((B,), device=dev, dtype=torch.bool),
-        active_cv_frame=torch.full((B, int(ncv)), -1, device=dev, dtype=torch.long),
-        active_mv_frame=torch.full((B, int(nmv)), -1, device=dev, dtype=torch.long),
+        active_cv_frame=torch.zeros((B, int(ncv)), device=dev, dtype=torch.long),
+        active_mv_frame=torch.zeros((B, int(nmv)), device=dev, dtype=torch.long),
+        has_active_cv_frame=torch.zeros((B, int(ncv)), device=dev, dtype=torch.bool),
+        has_active_mv_frame=torch.zeros((B, int(nmv)), device=dev, dtype=torch.bool),
         active_dt=torch.full((B,), -1.0, device=dev, dtype=torch.float64),
         active_cv_mask=torch.zeros((B, int(ncv)), device=dev, dtype=torch.bool),
         active_mv_mask=torch.zeros((B, int(nmv)), device=dev, dtype=torch.bool),
         has_active_epoch=torch.zeros((B,), device=dev, dtype=torch.bool),
         coord_epoch=torch.zeros((B,), device=dev, dtype=torch.long),
         coord_contract_certified=torch.ones((B,), device=dev, dtype=torch.bool),
+        mv_coord_certified=torch.ones((B,), device=dev, dtype=torch.bool),
+        cv_coord_certified=torch.ones((B,), device=dev, dtype=torch.bool),
         fir_lags=L,
         decay=dec,
     )
@@ -1995,7 +2012,7 @@ def transform_phys_second_moments(
         mfid = new_mv_frame_id.detach().to(device=dev, dtype=torch.long)
         if mfid.ndim == 1:
             mfid = mfid[:, None].expand(B, nmv)
-        next_active_mv_frame = torch.where(cache.active_mv_frame >= 0, mfid, cache.active_mv_frame)
+        next_active_mv_frame = torch.where(cache.has_active_mv_frame, mfid, cache.active_mv_frame)
     else:
         next_active_mv_frame = cache.active_mv_frame.detach().clone()
 
@@ -2004,7 +2021,7 @@ def transform_phys_second_moments(
         if cfid.ndim == 1:
             cfid = cfid[:, None].expand(B, ncv)
         next_prev_frame = torch.where(cache.prev_y_valid, cfid, cache.prev_frame)
-        next_active_cv_frame = torch.where(cache.active_cv_frame >= 0, cfid, cache.active_cv_frame)
+        next_active_cv_frame = torch.where(cache.has_active_cv_frame, cfid, cache.active_cv_frame)
     else:
         next_prev_frame = cache.prev_frame.detach().clone()
         next_active_cv_frame = cache.active_cv_frame.detach().clone()
@@ -2030,12 +2047,16 @@ def transform_phys_second_moments(
         gap_open=cache.gap_open.detach().clone(),
         active_cv_frame=next_active_cv_frame,
         active_mv_frame=next_active_mv_frame,
+        has_active_cv_frame=cache.has_active_cv_frame.detach().clone(),
+        has_active_mv_frame=cache.has_active_mv_frame.detach().clone(),
         active_dt=cache.active_dt.detach().clone(),
         active_cv_mask=cache.active_cv_mask.detach().clone(),
         active_mv_mask=cache.active_mv_mask.detach().clone(),
         has_active_epoch=cache.has_active_epoch.detach().clone(),
         coord_epoch=(cache.coord_epoch + 1) if bump_epoch else cache.coord_epoch.detach().clone(),
         coord_contract_certified=cache.coord_contract_certified.detach().clone(),
+        mv_coord_certified=cache.mv_coord_certified.detach().clone(),
+        cv_coord_certified=cache.cv_coord_certified.detach().clone(),
         fir_lags=L,
         decay=float(cache.decay),
     )
@@ -2057,6 +2078,8 @@ def update_phys_second_moment_step(
     dt_s: Optional[torch.Tensor] = None,
     boundary_reset: Optional[torch.Tensor] = None,
     coord_certified: Optional[torch.Tensor] = None,
+    mv_coord_certified: Optional[torch.Tensor] = None,
+    cv_coord_certified: Optional[torch.Tensor] = None,
     row_weight: Optional[torch.Tensor] = None,
     freeze: bool = False,
 ) -> PhysSecondMomentCache:
@@ -2104,12 +2127,16 @@ def update_phys_second_moment_step(
             gap_open=torch.ones_like(cache.gap_open),
             active_cv_frame=cache.active_cv_frame.detach().clone(),
             active_mv_frame=cache.active_mv_frame.detach().clone(),
+            has_active_cv_frame=cache.has_active_cv_frame.detach().clone(),
+            has_active_mv_frame=cache.has_active_mv_frame.detach().clone(),
             active_dt=cache.active_dt.detach().clone(),
             active_cv_mask=cache.active_cv_mask.detach().clone(),
             active_mv_mask=cache.active_mv_mask.detach().clone(),
             has_active_epoch=cache.has_active_epoch.detach().clone(),
             coord_epoch=cache.coord_epoch.detach().clone(),
             coord_contract_certified=cache.coord_contract_certified.detach().clone(),
+            mv_coord_certified=cache.mv_coord_certified.detach().clone(),
+            cv_coord_certified=cache.cv_coord_certified.detach().clone(),
             fir_lags=L,
             decay=float(cache.decay),
         )
@@ -2145,15 +2172,19 @@ def update_phys_second_moment_step(
     else:
         explicit_reset = torch.zeros((B,), device=dev, dtype=torch.bool)
 
-    if coord_certified is not None:
-        cc = coord_certified.detach().to(device=dev)
-        if cc.ndim == 0:
-            cc = cc.reshape(1).expand(B)
+    def _norm_bool_b(arg: Optional[torch.Tensor]) -> torch.Tensor:
+        if arg is None:
+            return torch.ones((B,), device=dev, dtype=torch.bool)
+        t_b = arg.detach().to(device=dev)
+        if t_b.ndim == 0:
+            t_b = t_b.reshape(1).expand(B)
         else:
-            cc = cc.reshape(B)
-        step_cert = cc > 0.5
-    else:
-        step_cert = torch.ones((B,), device=dev, dtype=torch.bool)
+            t_b = t_b.reshape(B)
+        return t_b > 0.5
+
+    step_mv_cert = _norm_bool_b(mv_coord_certified)
+    step_cv_cert = _norm_bool_b(cv_coord_certified)
+    step_cert = _norm_bool_b(coord_certified) & step_mv_cert & step_cv_cert
 
     if dt_s is not None:
         dt_cur = dt_s.detach().to(device=dev, dtype=torch.float64).reshape(-1)
@@ -2168,8 +2199,9 @@ def update_phys_second_moment_step(
         dt_switched = torch.zeros((B,), device=dev, dtype=torch.bool)
         next_active_dt = cache.active_dt.detach().clone()
 
-    mv_frame_switched = (mm & (cache.active_mv_frame >= 0) & (mfid != cache.active_mv_frame)).any(dim=-1)
-    cv_frame_switched = (cm & (cache.active_cv_frame >= 0) & (fid != cache.active_cv_frame)).any(dim=-1)
+    # Full 64-bit signed int64 comparison using explicit `has_active_*_frame` masks (zero sentinel collision!)
+    mv_frame_switched = (mm & cache.has_active_mv_frame & (mfid != cache.active_mv_frame)).any(dim=-1)
+    cv_frame_switched = (cm & cache.has_active_cv_frame & (fid != cache.active_cv_frame)).any(dim=-1)
     mv_mask_switched = cache.has_active_epoch & (mm != cache.active_mv_mask).any(dim=-1)
     cv_mask_switched = cache.has_active_epoch & (cm != cache.active_cv_mask).any(dim=-1)
 
@@ -2295,12 +2327,18 @@ def update_phys_second_moment_step(
     next_prev_y = torch.where(cv_fresh, ym, torch.zeros_like(ym))
     next_prev_y_valid = cv_fresh
     next_prev_frame = torch.where(cv_fresh, fid, torch.full_like(fid, -1))
-    next_active_cv_frame = torch.where(cm, fid, torch.full_like(fid, -1))
-    next_active_mv_frame = torch.where(mm, mfid, torch.full_like(mfid, -1))
+    next_active_cv_frame = torch.where(cm, fid, torch.zeros_like(fid))
+    next_active_mv_frame = torch.where(mm, mfid, torch.zeros_like(mfid))
+    next_has_cv_frame = cm
+    next_has_mv_frame = mm
     next_has_epoch = cache.has_active_epoch | mm.any(dim=-1) | cm.any(dim=-1)
     next_coord_epoch = cache.coord_epoch + any_reset.long()
+    base_mv_cert = torch.where(full_reset | (~cache.has_active_epoch), torch.ones_like(step_mv_cert), cache.mv_coord_certified)
+    base_cv_cert = torch.where(paired_reset | (~cache.has_active_epoch), torch.ones_like(step_cv_cert), cache.cv_coord_certified)
+    next_mv_cert = base_mv_cert & step_mv_cert
+    next_cv_cert = base_cv_cert & step_cv_cert
     base_cert = torch.where(any_reset | (~cache.has_active_epoch), torch.ones_like(step_cert), cache.coord_contract_certified)
-    next_coord_cert = base_cert & step_cert
+    next_coord_cert = base_cert & step_cert & next_mv_cert & next_cv_cert
 
     return PhysSecondMomentCache(
         C_x=new_C_x,
@@ -2323,12 +2361,16 @@ def update_phys_second_moment_step(
         gap_open=torch.zeros_like(cache.gap_open),
         active_cv_frame=next_active_cv_frame,
         active_mv_frame=next_active_mv_frame,
+        has_active_cv_frame=next_has_cv_frame,
+        has_active_mv_frame=next_has_mv_frame,
         active_dt=next_active_dt,
         active_cv_mask=cm,
         active_mv_mask=mm,
         has_active_epoch=next_has_epoch,
         coord_epoch=next_coord_epoch,
         coord_contract_certified=next_coord_cert,
+        mv_coord_certified=next_mv_cert,
+        cv_coord_certified=next_cv_cert,
         fir_lags=L,
         decay=dec,
     )
@@ -3998,6 +4040,8 @@ class AIOM3Controller:
         phys_fir_lags: int = 1,
         phys_decay: float = 1.0,
         norm_scale_fixed: bool = False,
+        norm_mv_scale_fixed: Optional[bool] = None,
+        norm_cv_scale_fixed: Optional[bool] = None,
     ) -> None:
         self.net = net
         self.device = device if device is not None else next(net.parameters()).device
@@ -4009,6 +4053,8 @@ class AIOM3Controller:
         self.phys_fir_lags = max(1, int(phys_fir_lags))
         self.phys_decay = float(phys_decay)
         self.norm_scale_fixed = bool(norm_scale_fixed)
+        self.norm_mv_scale_fixed = bool(norm_scale_fixed) if norm_mv_scale_fixed is None else bool(norm_mv_scale_fixed)
+        self.norm_cv_scale_fixed = bool(norm_scale_fixed) if norm_cv_scale_fixed is None else bool(norm_cv_scale_fixed)
         self._state: Optional[PolicyStateM3] = None
         self._states: list[Optional[PolicyStateM3]] = []
         self._phys_moments: Optional[PhysSecondMomentCache] = None
@@ -4023,6 +4069,10 @@ class AIOM3Controller:
         self._norm_mv_frame_id: Optional[torch.Tensor] = None
         self._norm_prev_mv_slew: Optional[torch.Tensor] = None
         self._norm_prev_mv_span: Optional[torch.Tensor] = None
+        self._prev_ext_cv_frame: Optional[torch.Tensor] = None
+        self._ext_cv_epoch: Optional[torch.Tensor] = None
+        self._prev_ext_mv_frame: Optional[torch.Tensor] = None
+        self._ext_mv_epoch: Optional[torch.Tensor] = None
 
     def reset(self, spec: PublicSpec) -> None:
         self._state = None
@@ -4039,6 +4089,10 @@ class AIOM3Controller:
         self._norm_mv_frame_id = None
         self._norm_prev_mv_slew = None
         self._norm_prev_mv_span = None
+        self._prev_ext_cv_frame = None
+        self._ext_cv_epoch = None
+        self._prev_ext_mv_frame = None
+        self._ext_mv_epoch = None
 
     def clear_belief(self) -> None:
         """Clear ONLY the online belief state `z` while preserving encoder weights & control interface (#277)."""
@@ -4096,6 +4150,10 @@ class AIOM3Controller:
             "norm_mv_frame_id": self._norm_mv_frame_id.detach().clone() if self._norm_mv_frame_id is not None else None,
             "norm_prev_mv_slew": self._norm_prev_mv_slew.detach().clone() if self._norm_prev_mv_slew is not None else None,
             "norm_prev_mv_span": self._norm_prev_mv_span.detach().clone() if self._norm_prev_mv_span is not None else None,
+            "prev_ext_cv_frame": self._prev_ext_cv_frame.detach().clone() if self._prev_ext_cv_frame is not None else None,
+            "ext_cv_epoch": self._ext_cv_epoch.detach().clone() if self._ext_cv_epoch is not None else None,
+            "prev_ext_mv_frame": self._prev_ext_mv_frame.detach().clone() if self._prev_ext_mv_frame is not None else None,
+            "ext_mv_epoch": self._ext_mv_epoch.detach().clone() if self._ext_mv_epoch is not None else None,
         }
 
     def restore_state(self, snap: Mapping[str, Any]) -> None:
@@ -4117,6 +4175,10 @@ class AIOM3Controller:
             ("_norm_mv_frame_id", "norm_mv_frame_id"),
             ("_norm_prev_mv_slew", "norm_prev_mv_slew"),
             ("_norm_prev_mv_span", "norm_prev_mv_span"),
+            ("_prev_ext_cv_frame", "prev_ext_cv_frame"),
+            ("_ext_cv_epoch", "ext_cv_epoch"),
+            ("_prev_ext_mv_frame", "prev_ext_mv_frame"),
+            ("_ext_mv_epoch", "ext_mv_epoch"),
         ):
             v = snap.get(key)
             setattr(self, attr, v.detach().to(device=self.device).clone() if isinstance(v, torch.Tensor) else None)
@@ -4356,10 +4418,20 @@ class AIOM3Controller:
                     self._norm_prev_span = cur_span.clone()
                     self._norm_prev_tol = cur_tol.clone()
                 cv_val_t = torch.where(cv_kn_t > 0.5, cv_val_t + self._norm_target_acc, torch.zeros_like(cv_val_t)) * cm
-                if cv_frame_t is None:
-                    cv_frame_t = self._norm_frame_id
+                # Full 64-bit signed int64 external CV frame tracking without bit-mask truncation (#356)
+                if cv_frame_t is not None:
+                    ext_cv_cur = cv_frame_t.expand_as(cv_val_t) if cv_frame_t.shape != cv_val_t.shape else cv_frame_t
+                    if self._prev_ext_cv_frame is None or self._prev_ext_cv_frame.shape != ext_cv_cur.shape:
+                        self._prev_ext_cv_frame = ext_cv_cur.detach().clone()
+                        self._ext_cv_epoch = torch.zeros_like(ext_cv_cur, dtype=torch.long)
+                    else:
+                        assert self._ext_cv_epoch is not None
+                        ext_cv_sw = (ext_cv_cur != self._prev_ext_cv_frame) & (cm > 0.5)
+                        self._ext_cv_epoch = self._ext_cv_epoch + ext_cv_sw.long()
+                        self._prev_ext_cv_frame = ext_cv_cur.detach().clone()
+                    cv_frame_t = self._ext_cv_epoch + self._norm_frame_id
                 else:
-                    cv_frame_t = (cv_frame_t & 0x7FFFFFFF) * 1_000_003 + self._norm_frame_id
+                    cv_frame_t = self._norm_frame_id
         mv_ak_t = mv_ak_t.reshape_as(mm) * mm.float()
         if mv_dur_t is not None and mv_duv_t is not None:
             mv_duv_t = mv_duv_t.reshape_as(mm) * mv_ak_t
@@ -4507,10 +4579,20 @@ class AIOM3Controller:
                     self._norm_mv_frame_id = self._norm_mv_frame_id + mv_f_sw.long()
                     self._norm_prev_mv_slew = cur_mv_slew.clone()
                     self._norm_prev_mv_span = cur_mv_span.clone()
-                if mv_frame_pm is None:
-                    mv_frame_pm = self._norm_mv_frame_id
+                # Full 64-bit signed int64 external MV frame tracking without bit-mask truncation (#356)
+                if mv_frame_pm is not None:
+                    ext_mv_cur = mv_frame_pm.expand(B_pm, nmv_pm) if mv_frame_pm.shape != (B_pm, nmv_pm) else mv_frame_pm
+                    if self._prev_ext_mv_frame is None or self._prev_ext_mv_frame.shape != (B_pm, nmv_pm):
+                        self._prev_ext_mv_frame = ext_mv_cur.detach().clone()
+                        self._ext_mv_epoch = torch.zeros((B_pm, nmv_pm), device=self.device, dtype=torch.long)
+                    else:
+                        assert self._ext_mv_epoch is not None
+                        ext_mv_sw = (ext_mv_cur != self._prev_ext_mv_frame) & (mm > 0.5)
+                        self._ext_mv_epoch = self._ext_mv_epoch + ext_mv_sw.long()
+                        self._prev_ext_mv_frame = ext_mv_cur.detach().clone()
+                    mv_frame_pm = self._ext_mv_epoch + self._norm_mv_frame_id
                 else:
-                    mv_frame_pm = (mv_frame_pm & 0x7FFFFFFF) * 1_000_003 + self._norm_mv_frame_id
+                    mv_frame_pm = self._norm_mv_frame_id
 
             dt_raw_pm = obs.get("dt")
             dt_pm: Optional[torch.Tensor] = (
@@ -4527,9 +4609,17 @@ class AIOM3Controller:
                 else None
             )
 
-            has_fixed_pledge = bool(self.norm_scale_fixed) or bool(obs.get("norm_scale_fixed", False))
+            # Independent per-side MV & CV coordinate certification (#356):
+            # joint I/O certification requires BOTH MV and CV to be certified via physical units,
+            # explicit fixed-scale pledge, or explicit pre-normalization frame IDs.
+            has_all_fixed = bool(obs.get("norm_scale_fixed", False))
+            has_mv_fixed = bool(self.norm_mv_scale_fixed) or has_all_fixed or bool(obs.get("norm_mv_scale_fixed", False))
+            has_cv_fixed = bool(self.norm_cv_scale_fixed) or has_all_fixed or bool(obs.get("norm_cv_scale_fixed", False))
             has_stamped_mv = mv_fid_raw is not None
-            coord_cert_pm = (~is_norm_mv) | has_fixed_pledge | has_stamped_mv
+            has_stamped_cv = cv_fid_raw is not None
+            mv_cert_pm = (~is_norm_mv) | has_mv_fixed | has_stamped_mv
+            cv_cert_pm = (~is_norm_mv) | has_cv_fixed | has_stamped_cv
+            coord_cert_pm = mv_cert_pm & cv_cert_pm
 
             self._phys_moments = update_phys_second_moment_step(
                 self._phys_moments,
@@ -4545,6 +4635,8 @@ class AIOM3Controller:
                 dt_s=dt_pm,
                 boundary_reset=br_pm,
                 coord_certified=coord_cert_pm,
+                mv_coord_certified=mv_cert_pm,
+                cv_coord_certified=cv_cert_pm,
                 freeze=self._freeze_belief,
             )
 

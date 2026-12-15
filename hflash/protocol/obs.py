@@ -694,8 +694,8 @@ def stamp_coord_frame_ids(
     h = (h ^ (h >> np.uint64(30))) * c2
     h = (h ^ (h >> np.uint64(27))) * c3
     h = h ^ (h >> np.uint64(31))
-    # Map to 31-bit non-negative int64 (collision-resistant, never overflows int64 when combined with step counters)
-    fid_np = (h & np.uint64(0x7FFFFFFF)).astype(np.int64)
+    # Map to 63-bit non-negative int64 (matches docstring; full 64-bit IDs are compared losslessly downstream)
+    fid_np = (h & np.uint64(0x7FFFFFFFFFFFFFFF)).astype(np.int64)
     if is_t:
         t = _torch()
         return t.as_tensor(fid_np, device=dev, dtype=t.long)
