@@ -638,6 +638,7 @@ class DMCSolver:
         block_execution: Literal["zoh", "ramp"] = "zoh",
         integ: Optional[torch.Tensor] = None,
         zone_weight_ratio: Optional[torch.Tensor] = None,
+        fast_cuda_f32: bool = False,
     ) -> None:
         """Build solver for step-response tensor `S (B, L+1, ncv, nmv)`."""
         self.B, lp1, self.ncv, self.nmv = S.shape
@@ -760,7 +761,9 @@ class DMCSolver:
         # Precompute unweighted dynamic response in X coordinates:
         # A_raw: (B, P, ncv, M*nmv), Az_raw: (B, len(ZL), ncv, M*nmv)
         self._A_X, self._Az_X = self._build_dynamic_matrices(self.S)
-        self._use_cuda_f32_gemm = self.device.type == "cuda" and self.dtype == torch.float32
+        self._use_cuda_f32_gemm = (self.device.type == "cuda") and (
+            self.dtype == torch.float32 or bool(fast_cuda_f32)
+        )
         self._A_X_f32 = self._A_X.float() if self._use_cuda_f32_gemm else None
         self._Az_X_f32 = self._Az_X.float() if self._use_cuda_f32_gemm else None
         # Block lower-triangular D^{-1} for exact H_dU = D^{-T} H_X D^{-1} diagonal extraction
@@ -790,6 +793,76 @@ class DMCSolver:
         self.last_inter_knot_slew_violated: Optional[torch.Tensor] = None
         self.last_post_clamped_knots: Optional[torch.Tensor] = None
         self.last_plan_timing_executable: Optional[torch.Tensor] = None
+
+    def slice_rows(self, row_idx: torch.Tensor) -> "DMCSolver":
+        """Zero-recompute row-sliced view sharing all precomputed dynamic matrices for partial-batch solves."""
+        idx = row_idx.to(device=self.device, dtype=torch.long).reshape(-1)
+        sub = object.__new__(DMCSolver)
+        sub.B = int(idx.numel())
+        sub.device = self.device
+        sub.dtype = self.dtype
+        sub.P = self.P
+        sub.ncv = self.ncv
+        sub.nmv = self.nmv
+        sub.MT = self.MT
+        sub.M = self.M
+        sub.ZL = self.ZL
+        sub.ZDT = self.ZDT
+        sub.move_suppression = self.move_suppression
+        sub._ms_vec = self._ms_vec[idx] if self._ms_vec is not None else None
+        sub._horizon_vec = self._horizon_vec[idx] if self._horizon_vec is not None else None
+        sub._has_var_horizon = self._has_var_horizon
+        sub._P_vec = self._P_vec[idx] if self._P_vec is not None else None
+        sub._p_mask = self._p_mask[idx] if self._p_mask is not None else None
+        sub._zl_idx_b = self._zl_idx_b[idx] if self._zl_idx_b is not None else None
+        sub._zdt_sqrt_b = self._zdt_sqrt_b[idx] if self._zdt_sqrt_b is not None else None
+        sub._zl_valid_b = self._zl_valid_b[idx] if self._zl_valid_b is not None else None
+        sub._zl_p_groups = None
+        sub._nz = self._nz
+        sub.lam_rel = self.lam_rel
+        sub.zone_weight = self.zone_weight
+        sub.zone_backoff = self.zone_backoff
+        sub.huber_delta = self.huber_delta
+        sub.use_steady_layer = self.use_steady_layer
+        sub.qp_iters = self.qp_iters
+        sub.steady_iters = self.steady_iters
+        sub.qp_retry_iters = self.qp_retry_iters
+        sub.steady_retry_iters = self.steady_retry_iters
+        sub.on_unconverged = self.on_unconverged
+        sub.rate_constraint_mode = self.rate_constraint_mode
+        sub.block_execution = self.block_execution
+        sub.S = self.S[idx]
+        sub.integ = self.integ[idx]
+        sub.zone_weight_ratio = self.zone_weight_ratio[idx]
+        sub._D = self._D
+        sub._MT_t = self._MT_t
+        sub._ZDT_sqrt = self._ZDT_sqrt
+        sub._A_X = self._A_X[idx]
+        sub._Az_X = self._Az_X[idx]
+        sub._use_cuda_f32_gemm = self._use_cuda_f32_gemm
+        sub._A_X_f32 = self._A_X_f32[idx] if self._A_X_f32 is not None else None
+        sub._Az_X_f32 = self._Az_X_f32[idx] if self._Az_X_f32 is not None else None
+        sub._D_inv = self._D_inv
+        sub._D_f32 = self._D_f32
+        sub._D_inv_f32 = self._D_inv_f32
+        sub._mt_gaps = self._mt_gaps
+        sub._G_ss = self._G_ss[idx]
+        sub.last_steady_converged = None
+        sub.last_steady_primary_converged = None
+        sub.last_steady_retried = None
+        sub.last_steady_iters = None
+        sub.last_steady_kkt_residual = None
+        sub.last_qp_converged = None
+        sub.last_qp_primary_converged = None
+        sub.last_qp_retried = None
+        sub.last_qp_iters = None
+        sub.last_qp_kkt_residual = None
+        sub.last_feasible = None
+        sub.last_action_source = None
+        sub.last_inter_knot_slew_violated = None
+        sub.last_post_clamped_knots = None
+        sub.last_plan_timing_executable = None
+        return sub
 
     def _compute_g_ss(self, S: torch.Tensor, integ: torch.Tensor) -> torch.Tensor:
         if self._has_var_horizon and self._horizon_vec is not None:
@@ -898,6 +971,7 @@ class DMCSolver:
         *,
         integ: Optional[torch.Tensor] = None,
         zone_weight_ratio: Optional[torch.Tensor] = None,
+        fast_cuda_f32: bool = False,
     ) -> None:
         """Refresh internal dynamic matrices when step response `S` changes (used by `AdaptiveMPC`)."""
         self.S = S[:, : self.P + 1].detach().clone().to(self.device, self.dtype)
@@ -1377,25 +1451,18 @@ class DMCSolver:
             H_track = A_w.transpose(1, 2) @ A_w  # (B, M*nmv, M*nmv)
             g_track = (A_w.transpose(1, 2) @ E_w.unsqueeze(-1)).squeeze(-1)
 
-        # Solve helper: on consumer CUDA GPUs (1:64 FP64:FP32), solve large k > 64 SPD normal equations
-        # in FP32 with strictly per-unit FP64 fallback if ill-conditioned, giving ~30x faster GPU QP solves.
+        # Solve helper: on consumer/workstation CUDA GPUs (1:64 FP64:FP32), solve SPD normal equations
+        # (n >= 12) in FP32 with a single-sync per-row FP64 fallback if ill-conditioned or non-finite,
+        # while keeping outer KKT verification strictly in FP64.
         def _fast_spd(H_m: torch.Tensor, g_m: torch.Tensor) -> torch.Tensor:
-            if self._use_cuda_f32_gemm and H_m.shape[-1] > LU_MAX:
+            if self._use_cuda_f32_gemm and H_m.shape[-1] >= 12:
                 H32 = H_m.float()
                 g32 = g_m.float().unsqueeze(-1)
                 L32, info32 = torch.linalg.cholesky_ex(H32)
-                ok = info32 == 0
-                X_out = torch.empty_like(g_m)
-                bad = ~ok
-                if bool(ok.any()):
-                    X32 = torch.cholesky_solve(g32[ok], L32[ok]).squeeze(-1)
-                    fin = torch.isfinite(X32).all(-1)
-                    ok_idx = ok.nonzero().flatten()
-                    if bool(fin.any()):
-                        X_out[ok_idx[fin]] = X32[fin].double()
-                    if not bool(fin.all()):
-                        bad[ok_idx[~fin]] = True
-                if bool(bad.any()):
+                X32 = torch.cholesky_solve(g32, L32).squeeze(-1)
+                bad = (info32 != 0) | (~torch.isfinite(X32).all(-1))
+                X_out = X32.double()
+                if bool(bad.any().item()):
                     X_out[bad] = spd_solve(H_m[bad], g_m[bad])
                 return X_out
             return spd_solve(H_m, g_m)
@@ -1512,7 +1579,7 @@ class DMCSolver:
         ret_all = torch.zeros(B, dtype=torch.bool, device=self.device)
         iters_all = torch.zeros(B, dtype=torch.long, device=self.device)
         res_all = torch.zeros(B, dtype=torch.float64, device=self.device)
-        tol_rel_qp = 1e-5 if (self._use_cuda_f32_gemm and (self.M * self.nmv) > LU_MAX) else 1e-9
+        tol_rel_qp = 1e-5 if (self._use_cuda_f32_gemm and (self.M * self.nmv) >= 12) else 1e-9
         if bool(need.any()):
             idx_n = need.nonzero().flatten()
             n_need = int(idx_n.numel())
@@ -1596,6 +1663,96 @@ class DMCSolver:
                 kkt_res_a = pg_viol.amax(-1)
                 return obj_a, Hc_a, gc_a, grad_a, tol_a, kkt_res_a, kkt_res_a <= tol_a.squeeze(-1)
 
+            def _qp_obj_only(idx_a: torch.Tensor, xc_a: torch.Tensor) -> torch.Tensor:
+                H_base, g_base = Hn[idx_a], gn[idx_a]
+                Hx = (H_base @ xc_a.unsqueeze(-1)).squeeze(-1)
+                obj_a = 0.5 * (xc_a * Hx).sum(-1) - (g_base * xc_a).sum(-1)
+                if has_zone and Azn is not None and zln is not None and zhn is not None and zfn is not None and hzn is not None:
+                    zln_a, zhn_a, zfn_a, hzn_a = zln[idx_a], zhn[idx_a], zfn[idx_a], hzn[idx_a]
+                    if self._use_cuda_f32_gemm and Azn32 is not None:
+                        pz_a = (Azn32[idx_a] @ xc_a.float().unsqueeze(-1)).squeeze(-1).double()
+                    else:
+                        pz_a = (Azn[idx_a] @ xc_a.unsqueeze(-1)).squeeze(-1)
+                    z_act = ((pz_a < zln_a) | (pz_a > zhn_a)) & zfn_a
+                    z_viol = torch.where(z_act, torch.where(pz_a < zln_a, zln_a - pz_a, pz_a - zhn_a).clamp_min(0.0), torch.zeros_like(pz_a))
+                    if self.huber_delta > 0:
+                        z_pen = torch.where(
+                            z_viol <= hzn_a,
+                            0.5 * (z_viol ** 2),
+                            hzn_a * (z_viol - 0.5 * hzn_a),
+                        )
+                    else:
+                        z_pen = 0.5 * (z_viol ** 2)
+                    obj_a = obj_a + z_pen.sum(-1)
+                return obj_a
+
+            def _qp_obj_grad_matfree(
+                idx_a: torch.Tensor,
+                xc_a: torch.Tensor,
+                d_curv: Optional[torch.Tensor] = None,
+                *,
+                need_tol: bool = False,
+            ) -> tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+                """Exact matrix-free `(obj, grad, curv_or_None, tol_or_None)` in O(n*m) without forming `Aa^T @ Aa`."""
+                H_base, g_base = Hn[idx_a], gn[idx_a]
+                Hx = (H_base @ xc_a.unsqueeze(-1)).squeeze(-1)
+                obj_a = 0.5 * (xc_a * Hx).sum(-1) - (g_base * xc_a).sum(-1)
+                grad_a = Hx - g_base
+                curv_a = (d_curv * (H_base @ d_curv.unsqueeze(-1)).squeeze(-1)).sum(-1) if d_curv is not None else None
+                gc_a = g_base if need_tol else None
+                h_diag_a = H_base.diagonal(dim1=-2, dim2=-1) if need_tol else None
+                if has_zone and Azn is not None and zln is not None and zhn is not None and zfn is not None and hzn is not None:
+                    zln_a, zhn_a, zfn_a, hzn_a = zln[idx_a], zhn[idx_a], zfn[idx_a], hzn[idx_a]
+                    if self._use_cuda_f32_gemm and Azn32 is not None:
+                        Azn32_a = Azn32[idx_a]
+                        pz_a = (Azn32_a @ xc_a.float().unsqueeze(-1)).squeeze(-1).double()
+                    else:
+                        Azn_a = Azn[idx_a]
+                        pz_a = (Azn_a @ xc_a.unsqueeze(-1)).squeeze(-1)
+                    z_act = ((pz_a < zln_a) | (pz_a > zhn_a)) & zfn_a
+                    z_tgt = torch.where(pz_a < zln_a, zln_a, zhn_a)
+                    z_viol = torch.where(z_act, torch.where(pz_a < zln_a, zln_a - pz_a, pz_a - zhn_a).clamp_min(0.0), torch.zeros_like(pz_a))
+                    if self.huber_delta > 0:
+                        hz = torch.where(
+                            z_viol > hzn_a,
+                            torch.sqrt(hzn_a / z_viol.clamp_min(1e-6)),
+                            torch.ones_like(z_viol),
+                        )
+                        za_w = z_act.double() * hz
+                        z_pen = torch.where(
+                            z_viol <= hzn_a,
+                            0.5 * (z_viol ** 2),
+                            hzn_a * (z_viol - 0.5 * hzn_a),
+                        )
+                    else:
+                        za_w = z_act.double()
+                        z_pen = 0.5 * (z_viol ** 2)
+                    obj_a = obj_a + z_pen.sum(-1)
+                    w2 = za_w * za_w
+                    z_res = (pz_a - z_tgt) * w2
+                    if self._use_cuda_f32_gemm and Azn32 is not None:
+                        grad_a = grad_a + (Azn32_a.transpose(1, 2) @ z_res.float().unsqueeze(-1)).squeeze(-1).double()
+                        if d_curv is not None and curv_a is not None:
+                            Ad = (Azn32_a @ d_curv.float().unsqueeze(-1)).squeeze(-1).double() * za_w
+                            curv_a = curv_a + (Ad * Ad).sum(-1)
+                        if need_tol and gc_a is not None and h_diag_a is not None:
+                            gc_a = gc_a + (Azn32_a.transpose(1, 2) @ (z_tgt * w2).float().unsqueeze(-1)).squeeze(-1).double()
+                            h_diag_a = h_diag_a + (Azn32_a.square().double() * w2[:, :, None]).sum(dim=1)
+                    else:
+                        grad_a = grad_a + (Azn_a.transpose(1, 2) @ z_res.unsqueeze(-1)).squeeze(-1)
+                        if d_curv is not None and curv_a is not None:
+                            Ad = (Azn_a @ d_curv.unsqueeze(-1)).squeeze(-1) * za_w
+                            curv_a = curv_a + (Ad * Ad).sum(-1)
+                        if need_tol and gc_a is not None and h_diag_a is not None:
+                            gc_a = gc_a + (Azn_a.transpose(1, 2) @ (z_tgt * w2).unsqueeze(-1)).squeeze(-1)
+                            h_diag_a = h_diag_a + (Azn_a.square() * w2[:, :, None]).sum(dim=1)
+                tol_a = (
+                    tol_rel * (gc_a.abs().amax(-1, keepdim=True) + (h_diag_a.abs() * xc_a.abs()).amax(-1, keepdim=True) + 1.0)
+                    if (need_tol and gc_a is not None and h_diag_a is not None)
+                    else None
+                )
+                return obj_a, grad_a, curv_a, tol_a
+
             def _qp_linesearch(
                 idx_ls: torch.Tensor,
                 x0_ls: torch.Tensor,
@@ -1609,17 +1766,17 @@ class DMCSolver:
                 best_x = x0_ls.clone()
                 best_obj = obj0_ls.clone()
 
-                # 1. Projected-arc geometric backtracking along unclamped Newton ray d_raw
+                # 1. Projected-arc geometric backtracking along unclamped Newton ray d_raw (matrix-free O(n*m))
                 a_arc = 0.5
                 for _ in range(10):
                     xa = torch.minimum(torch.maximum(x0_ls + a_arc * d_raw, lo_ls), hi_ls)
-                    obja = _qp_obj_grad(idx_ls, xa)[0]
+                    obja = _qp_obj_only(idx_ls, xa)
                     imp = obja < best_obj
                     best_x = torch.where(imp[:, None], xa, best_x)
                     best_obj = torch.where(imp, obja, best_obj)
                     a_arc *= 0.5
 
-                # 2. Exact 1D safeguarded Newton-bisection along feasible straight chord d_ls
+                # 2. Exact 1D safeguarded Newton-bisection along feasible straight chord d_ls (matrix-free O(n*m))
                 d_ls = d_clamped
                 slope0 = (g0_ls * d_ls).sum(-1)
                 d_norm = d_ls.norm(dim=-1)
@@ -1632,7 +1789,7 @@ class DMCSolver:
                     slope0 = (g0_ls * d_ls).sum(-1)
 
                 x1 = torch.minimum(torch.maximum(x0_ls + d_ls, lo_ls), hi_ls)
-                obj1, _, _, g1, _, _, _ = _qp_obj_grad(idx_ls, x1)
+                obj1, g1, _, _ = _qp_obj_grad_matfree(idx_ls, x1)
                 slope1 = (g1 * d_ls).sum(-1)
                 better1 = obj1 < best_obj
                 best_x = torch.where(better1[:, None], x1, best_x)
@@ -1648,9 +1805,10 @@ class DMCSolver:
                     if bool(ls_done.all()):
                         break
                     xa = torch.minimum(torch.maximum(x0_ls + alpha[:, None] * d_ls, lo_ls), hi_ls)
-                    obja, Ha, _, ga, _, _, _ = _qp_obj_grad(idx_ls, xa)
+                    obja, ga, curv_raw, _ = _qp_obj_grad_matfree(idx_ls, xa, d_curv=d_ls)
                     slopea = (ga * d_ls).sum(-1)
-                    curv = (d_ls * (Ha @ d_ls.unsqueeze(-1)).squeeze(-1)).sum(-1).clamp_min(1e-15)
+                    assert curv_raw is not None
+                    curv = curv_raw.clamp_min(1e-15)
                     imp = (~ls_done) & (obja < best_obj)
                     best_x = torch.where(imp[:, None], xa, best_x)
                     best_obj = torch.where(imp, obja, best_obj)
@@ -1665,7 +1823,8 @@ class DMCSolver:
                     alpha_next = torch.where(in_br, a_newt, 0.5 * (a_br + b_br))
                     alpha = torch.where(ls_done, alpha, alpha_next)
 
-                _, _, _, g_best, tol_best, _, _ = _qp_obj_grad(idx_ls, best_x)
+                _, g_best, _, tol_best = _qp_obj_grad_matfree(idx_ls, best_x, need_tol=True)
+                assert tol_best is not None
                 mov_ls = movable[idx_ls]
                 fix_best = mov_ls & (
                     ((best_x >= hi_ls - 1e-9) & (g_best < -tol_best))

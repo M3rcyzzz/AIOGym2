@@ -36,6 +36,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from aio.dense_apc import (
+    MAX_ROPE_POS,
     RMSNorm,
     _to_tensor,
     symlog,
@@ -1482,7 +1483,7 @@ def snapshot_policy_state_m2(
             )
         )
         if cross_dev and state.gru_h.device.type == "cuda":
-            torch.cuda.synchronize(state.gru_h.device)
+            torch.cuda.current_stream(state.gru_h.device).synchronize()
     return PolicyStateM2(
         gru_h=_cp(state.gru_h),
         ms_ema=CascadedEMACache(e1=_cp(state.ms_ema.e1), e2=_cp(state.ms_ema.e2)),
@@ -1560,9 +1561,9 @@ def clone_expand_policy_state_m2(
         wlr = _mv(lc.w_lag_ring[idx]) if lc.w_lag_ring is not None else None
         if cross_dev:
             if tgt_dev.type == "cuda":
-                torch.cuda.synchronize(tgt_dev)
+                torch.cuda.current_stream(tgt_dev).synchronize()
             elif src_dev.type == "cuda":
-                torch.cuda.synchronize(src_dev)
+                torch.cuda.current_stream(src_dev).synchronize()
         layers_new.append(
             LayerCacheV3(
                 k_ring=kr,
@@ -1741,6 +1742,37 @@ def _expand_policy_state_m2_to_dual(
     )
 
 
+def parse_grad_ckpt_mode(grad_ckpt: bool | int | str) -> tuple[int, bool]:
+    """Parse selective gradient-checkpointing mode -> `(block_stride, ckpt_mid)`.
+
+    - `False` / `0` / `'off'` / `'none'` / `'false'` -> `(0, False)` (no checkpointing)
+    - `'light'` / `3` -> `(3, False)` (checkpoint every 3rd block, skip mid-stage ckpt)
+    - `'half'` / `2` -> `(2, False)` (checkpoint every 2nd block, skip mid-stage ckpt)
+    - `True` / `1` / `'full'` / `'true'` -> `(1, True)` (checkpoint every block + mid-stage)
+    """
+    if isinstance(grad_ckpt, bool):
+        return (1, True) if grad_ckpt else (0, False)
+    if isinstance(grad_ckpt, int):
+        if grad_ckpt <= 0:
+            return (0, False)
+        if grad_ckpt == 1:
+            return (1, True)
+        return (int(grad_ckpt), False)
+    s = str(grad_ckpt).strip().lower()
+    if s in ("", "0", "off", "none", "false", "no"):
+        return (0, False)
+    if s in ("1", "full", "all", "true", "yes"):
+        return (1, True)
+    if s in ("2", "half"):
+        return (2, False)
+    if s in ("3", "light", "third"):
+        return (3, False)
+    if s.isdigit():
+        k = int(s)
+        return (0, False) if k <= 0 else ((1, True) if k == 1 else (k, False))
+    raise ValueError(f"Unsupported grad_ckpt mode {grad_ckpt!r}; expected off|light|half|full or bool/int")
+
+
 # ==============================================================================
 # 7. Standalone Pure-Neural Universal APC Foundation Model (`AIOM2Net`)
 # ==============================================================================
@@ -1819,6 +1851,41 @@ class AIOM2Net(nn.Module):
         )
         self.final_norm = RMSNorm(d)
         self.planner = LatentMPCPlannerM2(d=d, d_pair=d_pair, n_iters=self.n_plan_iters)
+        self._step_compiled_active: bool = False
+        self._step_use_cudagraph: bool = False
+        self._seq_planner_fn: Optional[Any] = None
+        self._step_planner_fn: Optional[Any] = None
+
+    def compile_modules(
+        self,
+        *,
+        seq: bool = False,
+        step: bool = False,
+        seq_mode: str = "default",
+        step_mode: str = "reduce-overhead",
+    ) -> None:
+        """Attach `torch.compile` hooks to heavy submodules without altering `state_dict()` keys."""
+        if seq or step:
+            try:
+                import torch._dynamo as _dynamo
+
+                _dynamo.config.cache_size_limit = max(int(_dynamo.config.cache_size_limit), 64)
+            except Exception:
+                pass
+        for blk in self.blocks:
+            blk.set_compile_hooks(seq=seq, step=step, seq_mode=seq_mode, step_mode=step_mode)
+        self._step_compiled_active = bool(step)
+        self._step_use_cudagraph = bool(step) and (str(step_mode) in ("reduce-overhead", "max-autotune"))
+        self._seq_planner_fn = (
+            torch.compile(self.planner.forward, mode=str(seq_mode), dynamic=True) if seq else None
+        )
+        step_dyn = str(step_mode) == "default"
+        self._step_planner_fn = (
+            torch.compile(self.planner.forward, mode=str(step_mode), dynamic=step_dyn) if step else None
+        )
+
+    def clear_compiled_modules(self) -> None:
+        self.compile_modules(seq=False, step=False)
 
     @staticmethod
     def _build_pair_sym(pairing: torch.Tensor) -> torch.Tensor:
@@ -1866,6 +1933,7 @@ class AIOM2Net(nn.Module):
         pair_is_signed: bool = True,
         canonical_sign: Optional[torch.Tensor] = None,
         force_dual: bool = False,
+        sync_chunks: bool = False,
     ) -> tuple[torch.Tensor, CascadedEMACache, GaplessPairCache, PipeRingCache, torch.Tensor]:
         """Compute exact Layer-0 recurrent prefix states `(gru_hn, ms_end, pair0_end, pipe_end, gram_end)`
         in chunks, skipping all Transformer blocks (~20x lower FLOPs/VRAM on 720-step prefixes)."""
@@ -1873,17 +1941,18 @@ class AIOM2Net(nn.Module):
         nmv_phys = mv_feat.shape[2]
         if canonical_sign is not None and dual_mv is None:
             raise ValueError("pass dual_mv alongside canonical_sign")
-        sign_changed = (
-            canonical_sign is not None
-            and T > 1
-            and bool((canonical_sign[:, 1:] * canonical_sign[:, :-1] < 0).any().item())
-        )
-        use_dual = (dual_mv is not None) and (
-            bool(force_dual)
-            or bool(dual_mv.any().item())
-            or sign_changed
-            or (pipe_state0 is not None and int(pipe_state0.mv_ring.shape[1]) == 2 * nmv_phys)
-        )
+        if dual_mv is None:
+            use_dual = False
+        elif bool(force_dual) or (pipe_state0 is not None and int(pipe_state0.mv_ring.shape[1]) == 2 * nmv_phys):
+            use_dual = True
+        elif bool(dual_mv.any().item()):
+            use_dual = True
+        else:
+            use_dual = (
+                canonical_sign is not None
+                and T > 1
+                and bool((canonical_sign[:, 1:] * canonical_sign[:, :-1] < 0).any().item())
+            )
         if use_dual:
             assert dual_mv is not None
             mv_feat, pairing, mv_mask, mv_weight = expand_dual_mv_inputs(
@@ -1924,7 +1993,7 @@ class AIOM2Net(nn.Module):
                 mv_weight=(mv_weight[:, s0:s1] if mv_weight is not None else None),
             )
             _, gr = self.mv_gram.forward_seq(x[:, :, ncv:], mv_mask[:, s0:s1], state0=gr, need_output=False)
-            if x.device.type == "cuda":
+            if sync_chunks and x.device.type == "cuda":
                 torch.cuda.synchronize(x.device)
         assert gh is not None and ms is not None and p0 is not None and pp is not None and gr is not None
         return gh, ms, p0, pp, gr
@@ -1944,7 +2013,7 @@ class AIOM2Net(nn.Module):
         pipe_state0: Optional[PipeRingCache] = None,
         gram_ema0: Optional[torch.Tensor] = None,
         t_offset: int = 0,
-        grad_ckpt: bool = False,
+        grad_ckpt: bool | int | str = False,
         sync_layers: bool = False,
         dual_mv: Optional[torch.Tensor] = None,
         pair_is_signed: bool = True,
@@ -1957,17 +2026,18 @@ class AIOM2Net(nn.Module):
         mm_phys = mv_mask
         if canonical_sign is not None and dual_mv is None:
             raise ValueError("pass dual_mv alongside canonical_sign")
-        sign_changed = (
-            canonical_sign is not None
-            and T > 1
-            and bool((canonical_sign[:, 1:] * canonical_sign[:, :-1] < 0).any().item())
-        )
-        use_dual = (dual_mv is not None) and (
-            bool(force_dual)
-            or bool(dual_mv.any().item())
-            or sign_changed
-            or (pipe_state0 is not None and pipe_state0.mv_ring.shape[1] == 2 * nmv_phys)
-        )
+        if dual_mv is None:
+            use_dual = False
+        elif bool(force_dual) or (pipe_state0 is not None and int(pipe_state0.mv_ring.shape[1]) == 2 * nmv_phys):
+            use_dual = True
+        elif bool(dual_mv.any().item()):
+            use_dual = True
+        else:
+            use_dual = (
+                canonical_sign is not None
+                and T > 1
+                and bool((canonical_sign[:, 1:] * canonical_sign[:, :-1] < 0).any().item())
+            )
         if use_dual:
             assert dual_mv is not None
             dual_b = dual_mv.to(device=mv_mask.device, dtype=torch.bool) & (mv_mask > 0.5)
@@ -2009,11 +2079,11 @@ class AIOM2Net(nn.Module):
         x = x + torch.cat((d_cv, d_mv), dim=2)
 
         pair_sym = self._build_pair_sym(pairing)
-        use_ckpt = bool(grad_ckpt) and torch.is_grad_enabled()
+        ckpt_stride, ckpt_mid = parse_grad_ckpt_mode(grad_ckpt) if torch.is_grad_enabled() else (0, False)
         for li, blk in enumerate(self.blocks):
             if li == self.stage1:
                 z_pair = self.pair_refiner0(x[:, :, :ncv], x[:, :, ncv:], z_pair, cv_mask, mv_mask)
-                if use_ckpt and pair_mid_state0 is None:
+                if ckpt_mid and pair_mid_state0 is None:
                     z_pair = torch.utils.checkpoint.checkpoint(
                         lambda hc_, hm_, zp_, cm_, mm_: self.pair_mem_mid.forward_seq(hc_, hm_, zp_, cm_, mm_)[0],
                         x[:, :, :ncv], x[:, :, ncv:], z_pair, cv_mask, mv_mask, use_reentrant=False,
@@ -2025,7 +2095,7 @@ class AIOM2Net(nn.Module):
                     assert z_pair_m is not None
                     z_pair = z_pair_m
                 z_pair = self.pair_axial1(z_pair, cv_mask, mv_mask, z_gram=z_gram, mv_weight=mv_weight)
-                if use_ckpt:
+                if ckpt_mid:
                     d_pipe = torch.utils.checkpoint.checkpoint(
                         lambda zp_, mb_, cm_, mm_, mw_=mv_weight: self.pipe_mem.inject_cv(zp_, mb_, cm_, mm_, mv_weight=mw_),
                         z_pair, m_bins_flat, cv_mask, mv_mask, use_reentrant=False,
@@ -2037,7 +2107,7 @@ class AIOM2Net(nn.Module):
             if li == self.stage2 and self.pair_refiner1 is not None and self.pair_axial2 is not None:
                 z_pair = self.pair_refiner1(x[:, :, :ncv], x[:, :, ncv:], z_pair, cv_mask, mv_mask)
                 z_pair = self.pair_axial2(z_pair, cv_mask, mv_mask, z_gram=z_gram, mv_weight=mv_weight)
-                if use_ckpt:
+                if ckpt_mid:
                     d_pipe2 = torch.utils.checkpoint.checkpoint(
                         lambda zp_, mb_, cm_, mm_, mw_=mv_weight: self.pipe_mem.inject_cv(zp_, mb_, cm_, mm_, mv_weight=mw_),
                         z_pair, m_bins_flat, cv_mask, mv_mask, use_reentrant=False,
@@ -2046,7 +2116,7 @@ class AIOM2Net(nn.Module):
                     d_pipe2 = self.pipe_mem.inject_cv(z_pair, m_bins_flat, cv_mask, mv_mask, mv_weight=mv_weight)
                 x = torch.cat((x[:, :, :ncv] + d_pipe2, x[:, :, ncv:]), dim=2)
 
-            if use_ckpt:
+            if ckpt_stride > 0 and (li % ckpt_stride == 0):
                 x = torch.utils.checkpoint.checkpoint(
                     lambda x_, on_, ps_, zp_, zg_, b_=blk, ow_=on_weight: b_.forward_seq(
                         x_, on_, ps_, zp_, ncv, z_gram=zg_, t_offset=t_offset, on_weight=ow_
@@ -2066,7 +2136,8 @@ class AIOM2Net(nn.Module):
             x, z_pair, mv_mask, mv_weight = _planner_slots(
                 canonical_sign, x, ncv, z_pair, mv_mask, mv_weight
             )
-        mu, log_std, h_cv, h_mv, mus = self.planner(
+        planner_fn = self._seq_planner_fn if self._seq_planner_fn is not None else self.planner
+        mu, log_std, h_cv, h_mv, mus = planner_fn(
             x[:, :, :ncv], x[:, :, ncv:], z_pair, cv_mask, mv_mask,
             mv_weight=mv_weight, dual_mv=dual_b,
         )
@@ -2090,6 +2161,7 @@ class AIOM2Net(nn.Module):
         pair_is_signed: bool = True,
         canonical_sign: Optional[torch.Tensor] = None,
         force_dual: bool = False,
+        known_no_dual: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, PolicyStateM2]:
         """Exact O(W) single-step forward -> `(mu, log_std, h_cv, h_mv, z_pair, new_state)`."""
         B, ncv, _ = cv_feat.shape
@@ -2102,19 +2174,19 @@ class AIOM2Net(nn.Module):
         )
         if canonical_sign is not None and dual_mv is None:
             raise ValueError("pass dual_mv alongside canonical_sign")
-        sign_flipped_1x = (
-            not state_is_dual
-            and state is not None
-            and state.slot_sign is not None
-            and canonical_sign is not None
-            and bool((canonical_sign * state.slot_sign.to(device=canonical_sign.device) < 0).any().item())
-        )
-        want_dual = (
-            bool(force_dual)
-            or state_is_dual
-            or sign_flipped_1x
-            or (dual_mv is not None and bool(dual_mv.any().item()))
-        )
+        if bool(force_dual) or state_is_dual:
+            want_dual = True
+        elif bool(known_no_dual) or dual_mv is None:
+            want_dual = False
+        elif bool(dual_mv.any().item()):
+            want_dual = True
+        else:
+            want_dual = (
+                state is not None
+                and state.slot_sign is not None
+                and canonical_sign is not None
+                and bool((canonical_sign * state.slot_sign.to(device=canonical_sign.device) < 0).any().item())
+            )
         if want_dual:
             if dual_mv is None:
                 dual_b = torch.zeros(B, nmv_phys, device=mv_mask.device, dtype=torch.bool)
@@ -2180,6 +2252,23 @@ class AIOM2Net(nn.Module):
         x = x + torch.cat((d_cv, d_mv), dim=2)
 
         pair_sym = self._build_pair_sym(pairing[:, None])
+        shared_step_meta: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = None
+        if self._step_compiled_active:
+            if self._step_use_cudagraph and x.device.type == "cuda" and hasattr(torch.compiler, "cudagraph_mark_step_begin"):
+                torch.compiler.cudagraph_mark_step_begin()
+            lc0 = layer_caches[0]
+            ptr0 = lc0.ptr if lc0 is not None else 0
+            lptr0 = lc0.lag_ptr if lc0 is not None else 0
+            W_lag0 = self.lags[-1] + 1
+            filled0 = min((lc0.filled if lc0 is not None else 0) + 1, max(self.window, W_lag0))
+            if all(
+                (lc is None and lc0 is None)
+                or (lc is not None and lc0 is not None and lc.ptr == ptr0 and lc.lag_ptr == lptr0 and lc.filled == lc0.filled)
+                for lc in layer_caches
+            ):
+                s_cl = step if step < MAX_ROPE_POS else (step % MAX_ROPE_POS)
+                m4 = torch.tensor([s_cl, ptr0, lptr0, filled0], device=x.device, dtype=torch.long)
+                shared_step_meta = (m4[0:1], m4[1:2], m4[2:3], m4[3:4])
         new_caches: list[LayerCacheV3] = []
         pmid_next: Optional[GaplessPairCache] = pmid_c
         for li, (blk, lc) in enumerate(zip(self.blocks, layer_caches)):
@@ -2196,7 +2285,9 @@ class AIOM2Net(nn.Module):
                 z_pair = self.pair_axial2(z_pair, cv_mask[:, None], mv_mask[:, None], z_gram=z_gram, mv_weight=mw_step)
                 d_pipe2 = self.pipe_mem.inject_cv(z_pair, m_bins_flat, cv_mask[:, None], mv_mask[:, None], mv_weight=mw_step)
                 x = torch.cat((x[:, :, :ncv] + d_pipe2, x[:, :, ncv:]), dim=2)
-            x, nlc = blk.forward_step(x, on, pair_sym, z_pair, ncv, lc, step, z_gram=z_gram, on_weight=on_weight)
+            x, nlc = blk.forward_step(
+                x, on, pair_sym, z_pair, ncv, lc, step, z_gram=z_gram, on_weight=on_weight, step_meta=shared_step_meta
+            )
             new_caches.append(nlc)
 
         x = self.final_norm(x) * on[..., None]
@@ -2205,7 +2296,8 @@ class AIOM2Net(nn.Module):
             x, z_pair, mv_mask, mv_weight = _planner_slots(
                 canonical_sign, x, ncv, z_pair, mv_mask, mv_weight
             )
-        mu, log_std, h_cv, h_mv, _ = self.planner(
+        planner_fn = self._step_planner_fn if self._step_planner_fn is not None else self.planner
+        mu, log_std, h_cv, h_mv, _ = planner_fn(
             x[:, 0, :ncv], x[:, 0, ncv:], z_pair[:, 0], cv_mask, mv_mask,
             mv_weight=mv_weight, dual_mv=dual_b,
         )

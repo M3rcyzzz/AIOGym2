@@ -1105,6 +1105,44 @@ class SpatioTemporalBlockV3(nn.Module):
         self.register_buffer("_rope_cos", cos_t, persistent=False)
         self.register_buffer("_rope_sin", sin_t, persistent=False)
         self.register_buffer("_lag_t", torch.tensor(self.lags, dtype=torch.long), persistent=False)
+        self.register_buffer("_w_ar", torch.arange(self.window, dtype=torch.long), persistent=False)
+        self._seq_compiled: Optional[Any] = None
+        self._step_compiled: Optional[Any] = None
+
+    def set_compile_hooks(
+        self,
+        *,
+        seq: bool = False,
+        step: bool = False,
+        seq_mode: str = "default",
+        step_mode: str = "reduce-overhead",
+        seq_dynamic: bool = True,
+        step_dynamic: Optional[bool] = None,
+    ) -> None:
+        if seq or step:
+            try:
+                import torch._dynamo as _dynamo
+
+                _dynamo.config.cache_size_limit = max(int(_dynamo.config.cache_size_limit), 64)
+            except Exception:
+                pass
+        if seq:
+            self._seq_compiled = torch.compile(
+                self._forward_seq_core,
+                mode=str(seq_mode),
+                dynamic=bool(seq_dynamic),
+            )
+        else:
+            self._seq_compiled = None
+        if step:
+            sd = (str(step_mode) == "default") if step_dynamic is None else bool(step_dynamic)
+            self._step_compiled = torch.compile(
+                self._forward_step_static,
+                mode=str(step_mode),
+                dynamic=sd,
+            )
+        else:
+            self._step_compiled = None
 
     def _log_n_mult(self, on: torch.Tensor, alpha: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
         # on: (B, T, N) -> returns (B * T, h, 1, 1)
@@ -1169,7 +1207,7 @@ class SpatioTemporalBlockV3(nn.Module):
         if on_weight is not None:
             log_on_k = torch.log(on_w.float().clamp_min(1e-6)).reshape(bt, 1, 1, N).to(bias.dtype)
             bias = bias + log_on_k
-        bias = bias.masked_fill(~on_k, -1e4)
+        bias = bias.masked_fill(~on_k, -1e4).contiguous()
 
         y = F.scaled_dot_product_attention(q, k, v, attn_mask=bias)
         y = y.transpose(1, 2).reshape(B, T, N, d)
@@ -1198,19 +1236,19 @@ class SpatioTemporalBlockV3(nn.Module):
         x = x + self.w3(F.silu(g) * u) * on[..., None]
         return x
 
-    def forward_seq(
+    def _forward_seq_core(
         self,
         x: torch.Tensor,
         on: torch.Tensor,
         pair_sym: torch.Tensor,
         z_pair: torch.Tensor,
-        ncv: int,
-        *,
+        cos_base: torch.Tensor,
+        sin_base: torch.Tensor,
         z_gram: Optional[torch.Tensor] = None,
-        t_offset: int = 0,
         on_weight: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         B, T, N, d = x.shape
+        ncv = z_pair.shape[2]
         h, dh = self.h, self.dh
         on_w = on if on_weight is None else on_weight
 
@@ -1218,8 +1256,8 @@ class SpatioTemporalBlockV3(nn.Module):
         xt = self.n_t(x).transpose(1, 2).reshape(B * N, T, d)
         q, k, v = self.qkv_t(xt).reshape(B * N, T, 3, h, dh).permute(2, 0, 3, 1, 4).unbind(0)
         q, k = self.qn_t(q), self.kn_t(k)
-        cos = self._rope_cos[t_offset : t_offset + T].to(q.dtype)
-        sin = self._rope_sin[t_offset : t_offset + T].to(q.dtype)
+        cos = cos_base.to(q.dtype)
+        sin = sin_base.to(q.dtype)
         q, k = _apply_rope(q, cos, sin), _apply_rope(k, cos, sin)
 
         if T <= self.window:
@@ -1265,11 +1303,117 @@ class SpatioTemporalBlockV3(nn.Module):
             abias = abias + log_w_g
         has_any = on_g.any(dim=-1, keepdim=True)
         safe_mask = on_g | (~has_any)
-        abias = abias.masked_fill(~safe_mask, -1e4)
+        abias = abias.masked_fill(~safe_mask, -1e4).contiguous()
         yl = F.scaled_dot_product_attention(ql_bt, kl_g, vl_g, attn_mask=abias)
         yl = yl.transpose(1, 2).reshape(B, T, N, d)
         yl = yl * has_any.reshape(B, T, 1, 1).to(yl.dtype)
         x = x + self.out_l(yl) * on[..., None]
+
+        return self._spatial_and_ffn(x, on, pair_sym, z_pair, ncv, z_gram=z_gram, on_weight=on_weight)
+
+    def forward_seq(
+        self,
+        x: torch.Tensor,
+        on: torch.Tensor,
+        pair_sym: torch.Tensor,
+        z_pair: torch.Tensor,
+        ncv: int,
+        *,
+        z_gram: Optional[torch.Tensor] = None,
+        t_offset: int = 0,
+        on_weight: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        T = x.shape[1]
+        cos_base = self._rope_cos[t_offset : t_offset + T]
+        sin_base = self._rope_sin[t_offset : t_offset + T]
+        fn = self._seq_compiled if self._seq_compiled is not None else self._forward_seq_core
+        return fn(x, on, pair_sym, z_pair, cos_base, sin_base, z_gram, on_weight)
+
+    def _forward_step_static(
+        self,
+        x: torch.Tensor,
+        on: torch.Tensor,
+        pair_sym: torch.Tensor,
+        z_pair: torch.Tensor,
+        k_ring: torch.Tensor,
+        v_ring: torch.Tensor,
+        k_lag_ring: torch.Tensor,
+        v_lag_ring: torch.Tensor,
+        s_t: torch.Tensor,
+        ptr_t: torch.Tensor,
+        lptr_t: torch.Tensor,
+        filled_t: torch.Tensor,
+        z_gram: Optional[torch.Tensor] = None,
+        on_weight: Optional[torch.Tensor] = None,
+        w_lag_ring: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Static-shape, branchless, zero-Python-int step core for `torch.compile` / CUDA Graphs."""
+        B, _, N, d = x.shape
+        ncv = z_pair.shape[2]
+        h, dh, W = self.h, self.dh, self.window
+        W_lag = self.lags[-1] + 1
+        on_w = on if on_weight is None else on_weight
+
+        # 1. Temporal attention with static-shape ring KV cache
+        xt = self.n_t(x).reshape(B * N, 1, d)
+        q, k, v = self.qkv_t(xt).reshape(B * N, 1, 3, h, dh).permute(2, 0, 3, 1, 4).unbind(0)
+        q, k = self.qn_t(q), self.kn_t(k)
+
+        cos = self._rope_cos.index_select(0, s_t).to(q.dtype)
+        sin = self._rope_sin.index_select(0, s_t).to(q.dtype)
+        q, k = _apply_rope(q, cos, sin), _apply_rope(k, cos, sin)
+
+        k_ring.index_copy_(2, ptr_t, k.to(k_ring.dtype))
+        v_ring.index_copy_(2, ptr_t, v.to(v_ring.dtype))
+
+        t_mask = (self._w_ar < filled_t).view(1, 1, 1, W)
+        yt = F.scaled_dot_product_attention(q, k_ring.to(q.dtype), v_ring.to(q.dtype), attn_mask=t_mask)
+        yt = yt.transpose(1, 2).reshape(B, N, 1, d).transpose(1, 2)
+        x = x + self.out_t(yt) * on[..., None]
+
+        # 2. Multi-lag cross-channel attention with Log-N scaling (branchless static shape; bit-exact at step=0)
+        xl = self.n_l(x)
+        ql = self.qn_l(self.q_l(xl).reshape(B, 1, N, h, dh)).permute(0, 1, 3, 2, 4)[:, 0]
+        ql = ql * self._log_n_mult(on_w, self.log_n_scale_l, ql.dtype)
+        kl, vl = self.kv_l(xl).reshape(B, 1, N, 2, h, dh).permute(3, 0, 1, 4, 2, 5).unbind(0)
+        kl = self.kn_l(kl)[:, 0]
+        vl = vl[:, 0]
+
+        L = len(self.lags)
+        idx_t = torch.remainder(lptr_t - self._lag_t, W_lag)
+        ok_t = self._lag_t < filled_t
+        kl_g = k_lag_ring.index_select(2, idx_t).reshape(B, h, L * N, dh).to(ql.dtype)
+        vl_g = v_lag_ring.index_select(2, idx_t).reshape(B, h, L * N, dh).to(ql.dtype)
+        if w_lag_ring is not None:
+            w_hist = w_lag_ring.index_select(1, idx_t)
+            valid_g = (ok_t[None, :, None] & (w_hist > 0.0)).reshape(B, 1, 1, L * N)
+        else:
+            on_l = on[:, 0] > 0.5
+            w_hist = None
+            valid_g = (ok_t[None, :, None] & on_l[:, None, :]).reshape(B, 1, 1, L * N)
+        has_any = valid_g.any(dim=-1, keepdim=True)
+        safe_g = valid_g | (~has_any)
+        dt_q = ql.dtype
+        lb = self.lag_bias.to(dt_q)[None, :, None, :, None].expand(B, h, N, L, N)
+        pb = pair_sym[:, 0, None, :, None, :].to(dt_q) * self.lag_pair_bias.to(dt_q)[None, :, None, :, None]
+        abias_5d = lb + pb
+        zlb = self.z_lag_bias(z_pair[:, 0]).to(dt_q).reshape(B, ncv, N - ncv, h, L).permute(0, 3, 1, 4, 2)
+        abias_5d[:, :, :ncv, :, ncv:] = abias_5d[:, :, :ncv, :, ncv:] + zlb
+        abias_5d[:, :, ncv:, :, :ncv] = abias_5d[:, :, ncv:, :, :ncv] + zlb.permute(0, 1, 4, 3, 2)
+        abias = abias_5d.reshape(B, h, N, L * N)
+        if w_hist is not None:
+            log_w_g = torch.log(w_hist.float().clamp_min(1e-6)).reshape(B, 1, 1, L * N).to(dt_q)
+            abias = abias + log_w_g
+        abias = abias.masked_fill(~safe_g, -1e4).contiguous()
+        yl = F.scaled_dot_product_attention(ql, kl_g, vl_g, attn_mask=abias)
+        yl = yl.transpose(1, 2).reshape(B, 1, N, d)
+        yl = yl * has_any.reshape(B, 1, 1, 1).to(yl.dtype)
+        x = x + self.out_l(yl) * on[..., None]
+
+        k_lag_ring.index_copy_(2, lptr_t, kl.unsqueeze(2).to(k_lag_ring.dtype))
+        v_lag_ring.index_copy_(2, lptr_t, vl.unsqueeze(2).to(v_lag_ring.dtype))
+        if w_lag_ring is not None:
+            w_lag_ring.index_copy_(1, lptr_t, on_w[:, 0:1].float())
 
         return self._spatial_and_ffn(x, on, pair_sym, z_pair, ncv, z_gram=z_gram, on_weight=on_weight)
 
@@ -1284,13 +1428,69 @@ class SpatioTemporalBlockV3(nn.Module):
         step: int,
         z_gram: Optional[torch.Tensor] = None,
         on_weight: Optional[torch.Tensor] = None,
+        step_meta: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = None,
     ) -> tuple[torch.Tensor, LayerCacheV3]:
         B, _, N, d = x.shape
         h, dh, W = self.h, self.dh, self.window
         W_lag = self.lags[-1] + 1
         on_w = on if on_weight is None else on_weight
 
-        # 1. Temporal attention with ring KV cache
+        if self._step_compiled is not None or step_meta is not None:
+            ring_dtype = (
+                torch.get_autocast_dtype(x.device.type)
+                if torch.is_autocast_enabled(x.device.type)
+                else x.dtype
+            )
+            if cache is None:
+                cache = LayerCacheV3(
+                    k_ring=torch.zeros(B * N, h, W, dh, device=x.device, dtype=ring_dtype),
+                    v_ring=torch.zeros(B * N, h, W, dh, device=x.device, dtype=ring_dtype),
+                    k_lag_ring=torch.zeros(B, h, W_lag, N, dh, device=x.device, dtype=ring_dtype),
+                    v_lag_ring=torch.zeros(B, h, W_lag, N, dh, device=x.device, dtype=ring_dtype),
+                    ptr=0,
+                    filled=0,
+                    lag_ptr=0,
+                    w_lag_ring=(
+                        torch.zeros(B, W_lag, N, device=x.device, dtype=torch.float32)
+                        if on_weight is not None
+                        else None
+                    ),
+                )
+            elif on_weight is not None and cache.w_lag_ring is None:
+                cache.w_lag_ring = torch.ones(B, W_lag, N, device=x.device, dtype=torch.float32)
+            s_clamped = step if step < MAX_ROPE_POS else (step % MAX_ROPE_POS)
+            ptr = cache.ptr
+            lptr = cache.lag_ptr
+            filled = min(cache.filled + 1, max(W, W_lag))
+            if step_meta is not None:
+                s_t, ptr_t, lptr_t, filled_t = step_meta
+            else:
+                meta4 = torch.tensor([s_clamped, ptr, lptr, filled], device=x.device, dtype=torch.long)
+                s_t, ptr_t, lptr_t, filled_t = meta4[0:1], meta4[1:2], meta4[2:3], meta4[3:4]
+            step_fn = self._step_compiled if self._step_compiled is not None else self._forward_step_static
+            x = step_fn(
+                x,
+                on,
+                pair_sym,
+                z_pair,
+                cache.k_ring,
+                cache.v_ring,
+                cache.k_lag_ring,
+                cache.v_lag_ring,
+                s_t,
+                ptr_t,
+                lptr_t,
+                filled_t,
+                z_gram,
+                on_weight,
+                cache.w_lag_ring,
+            )
+            cache.ptr = (ptr + 1) % W
+            cache.lag_ptr = (lptr + 1) % W_lag
+            cache.filled = filled
+            return x, cache
+
+        # 1. Temporal attention with ring KV cache (eager fast path)
         xt = self.n_t(x).reshape(B * N, 1, d)
         q, k, v = self.qkv_t(xt).reshape(B * N, 1, 3, h, dh).permute(2, 0, 3, 1, 4).unbind(0)
         q, k = self.qn_t(q), self.kn_t(k)

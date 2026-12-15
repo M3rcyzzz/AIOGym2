@@ -742,6 +742,7 @@ class ReadyBatch:
     stay_windows: int
     unpaired: torch.Tensor  # (B,) bool on CPU
     hold_loss: Optional[torch.Tensor] = None      # (B,) float32 on CPU
+    hold_steps_loss: Optional[torch.Tensor] = None  # (B, T_hold) per-step Hold rollout loss on CPU
     teacher_loss: Optional[torch.Tensor] = None   # (B,) float32 on CPU
     teacher_ok: Optional[torch.Tensor] = None     # (B,) bool on CPU
     tau_floor: Optional[float] = None
