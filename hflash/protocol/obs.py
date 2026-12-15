@@ -54,6 +54,186 @@ import numpy as np
 
 ArrayLike = Any
 
+SCHEDULE_MAX_EVENTS: int = 2
+VALID_SCHEDULE_STATUSES: tuple[str, ...] = ("confirmed", "forecast", "revoked", "unknown")
+
+
+@dataclass(frozen=True)
+class ScheduleEvent:
+    """Causal, versioned public schedule announcement for one CV (#342).
+
+    `available_time_s` is the earliest physical time this revision is publicly known
+    (late arrivals never backfill earlier history). `effective_time_s` is when the
+    target change takes effect. `status` explicitly separates `confirmed`, `forecast`,
+    `revoked`, and `unknown` (`unknown` never implies 'confirmed unchanged').
+    """
+
+    cv_index: int
+    event_key: str
+    revision: int
+    available_time_s: float
+    effective_time_s: float
+    target_value: float
+    valid_until_s: Optional[float] = None
+    lo: Optional[float] = None
+    hi: Optional[float] = None
+    status: Literal["confirmed", "forecast", "revoked", "unknown"] = "confirmed"
+
+    def __post_init__(self) -> None:
+        if self.status not in VALID_SCHEDULE_STATUSES:
+            raise ValueError(f"Unsupported schedule status={self.status!r}; expected one of {VALID_SCHEDULE_STATUSES}")
+        if self.cv_index < 0:
+            raise ValueError(f"cv_index must be >= 0, got {self.cv_index}")
+
+
+class ScheduleLedger:
+    """Append-only causal ledger reconstructing publicly visible upcoming CV events at `now_s` (#342)."""
+
+    def __init__(self, events: Sequence[ScheduleEvent] = ()) -> None:
+        self._events: tuple[ScheduleEvent, ...] = tuple(events)
+
+    @property
+    def events(self) -> tuple[ScheduleEvent, ...]:
+        return self._events
+
+    def visible_events_at(
+        self,
+        now_s: float,
+        *,
+        include_forecast: bool = False,
+    ) -> list[ScheduleEvent]:
+        """Reconstruct strictly causal upcoming events visible at physical time `now_s`.
+
+        - Ignores revisions with `available_time_s > now_s` (no future peek / no backfill).
+        - Keeps only the highest `revision` per `(cv_index, event_key)` received by `now_s`.
+        - Drops `revoked`, `unknown`, expired (`valid_until_s <= now_s`), and already-effective
+          (`effective_time_s <= now_s`) events, plus `forecast` unless `include_forecast=True`.
+        """
+        now_f = float(now_s)
+        latest: dict[tuple[int, str], ScheduleEvent] = {}
+        for ev in self._events:
+            if float(ev.available_time_s) > now_f:
+                continue
+            key = (int(ev.cv_index), str(ev.event_key))
+            prev = latest.get(key)
+            if prev is None or (int(ev.revision), float(ev.available_time_s)) > (
+                int(prev.revision),
+                float(prev.available_time_s),
+            ):
+                latest[key] = ev
+        allowed = ("confirmed", "forecast") if include_forecast else ("confirmed",)
+        out: list[ScheduleEvent] = []
+        for ev in latest.values():
+            if ev.status not in allowed:
+                continue
+            if float(ev.effective_time_s) <= now_f:
+                continue
+            if ev.valid_until_s is not None and now_f >= float(ev.valid_until_s):
+                continue
+            out.append(ev)
+        out.sort(key=lambda e: (int(e.cv_index), float(e.effective_time_s), str(e.event_key)))
+        return out
+
+
+def encode_public_schedule(
+    ledgers: Union[ScheduleLedger, Sequence[Optional[ScheduleLedger]], None],
+    now_s: Union[float, ArrayLike],
+    *,
+    current_target: ArrayLike,
+    scale: ArrayLike,
+    cv_mask: ArrayLike,
+    cv_is_tracked: ArrayLike,
+    units: Literal["normalized", "physical"] = "normalized",
+    max_events: int = SCHEDULE_MAX_EVENTS,
+    include_forecast: bool = False,
+) -> dict[str, ArrayLike]:
+    """Encode earliest `max_events` upcoming confirmed tracked-CV target events into public arrays (#342).
+
+    Returns `{'cv_sched_delta', 'cv_sched_tau_s', 'cv_sched_valid'}` with shape `(*lead, ncv, max_events)`
+    matching `current_target`'s backend (NumPy or PyTorch) and dtype. Never alters current `cv_value`.
+    """
+    is_t = _is_torch(current_target)
+    tgt_np = current_target.detach().cpu().numpy() if is_t else np.asarray(current_target, dtype=np.float64)
+    scl_np = scale.detach().cpu().numpy() if _is_torch(scale) else np.asarray(scale, dtype=np.float64)
+    cm_np = cv_mask.detach().cpu().numpy() if _is_torch(cv_mask) else np.asarray(cv_mask, dtype=np.float64)
+    trk_np = cv_is_tracked.detach().cpu().numpy() if _is_torch(cv_is_tracked) else np.asarray(cv_is_tracked, dtype=np.float64)
+    unbatched = tgt_np.ndim == 1
+    if unbatched:
+        tgt_b = tgt_np[None, :]
+        scl_b = scl_np[None, :]
+        cm_b = cm_np[None, :]
+        trk_b = trk_np[None, :]
+    else:
+        tgt_b = tgt_np
+        scl_b = scl_np
+        cm_b = cm_np
+        trk_b = trk_np
+    B, ncv = tgt_b.shape
+    K = int(max_events)
+    delta_np = np.zeros((B, ncv, K), dtype=np.float64)
+    tau_np = np.zeros((B, ncv, K), dtype=np.float64)
+    valid_np = np.zeros((B, ncv, K), dtype=np.float64)
+
+    if ledgers is not None:
+        if isinstance(ledgers, ScheduleLedger):
+            led_list: list[Optional[ScheduleLedger]] = [ledgers] * B
+        else:
+            led_list = list(ledgers)
+            if len(led_list) != B:
+                raise ValueError(f"Expected {B} schedule ledgers, got {len(led_list)}")
+        if _is_torch(now_s):
+            now_arr = now_s.detach().cpu().numpy().reshape(-1)
+        elif isinstance(now_s, np.ndarray):
+            now_arr = now_s.reshape(-1)
+        else:
+            now_arr = np.full((B,), float(now_s), dtype=np.float64)
+        if now_arr.size == 1 and B > 1:
+            now_arr = np.full((B,), float(now_arr.item()), dtype=np.float64)
+
+        for bi in range(B):
+            led = led_list[bi]
+            if led is None:
+                continue
+            t_now = float(now_arr[bi])
+            vis = led.visible_events_at(t_now, include_forecast=include_forecast)
+            slot_cnt = [0] * ncv
+            for ev in vis:
+                ci = int(ev.cv_index)
+                if ci < 0 or ci >= ncv:
+                    continue
+                if cm_b[bi, ci] <= 0.5 or trk_b[bi, ci] <= 0.5:
+                    continue
+                si = slot_cnt[ci]
+                if si >= K:
+                    continue
+                raw_delta = float(ev.target_value) - float(tgt_b[bi, ci])
+                if units == "normalized":
+                    denom = max(float(scl_b[bi, ci]), 1e-12)
+                    delta_np[bi, ci, si] = raw_delta / denom
+                else:
+                    delta_np[bi, ci, si] = raw_delta
+                tau_np[bi, ci, si] = max(0.0, float(ev.effective_time_s) - t_now)
+                valid_np[bi, ci, si] = 1.0
+                slot_cnt[ci] = si + 1
+
+    if unbatched:
+        delta_np, tau_np, valid_np = delta_np[0], tau_np[0], valid_np[0]
+    if is_t:
+        t = _torch()
+        dev = current_target.device
+        dt_t = current_target.dtype
+        return {
+            "cv_sched_delta": t.as_tensor(delta_np, device=dev, dtype=dt_t),
+            "cv_sched_tau_s": t.as_tensor(tau_np, device=dev, dtype=dt_t),
+            "cv_sched_valid": t.as_tensor(valid_np, device=dev, dtype=dt_t),
+        }
+    dt_np = np.asarray(current_target).dtype
+    return {
+        "cv_sched_delta": delta_np.astype(dt_np, copy=False),
+        "cv_sched_tau_s": tau_np.astype(dt_np, copy=False),
+        "cv_sched_valid": valid_np.astype(dt_np, copy=False),
+    }
+
 OBS_KEYS: tuple[str, ...] = (
     "cv_value",
     "cv_prev",
@@ -405,6 +585,9 @@ def apply_permutation(
         for opt_ck in ("cv_meas", "cv_meas_band", "cv_frame_id", "cv_sample_id"):
             if opt_ck in out and out[opt_ck] is not None:
                 out[opt_ck] = _gather_last(out[opt_ck], row_perm)
+        for opt_sk in ("cv_sched_delta", "cv_sched_tau_s", "cv_sched_valid"):
+            if opt_sk in out and out[opt_sk] is not None:
+                out[opt_sk] = _gather_2d(out[opt_sk], row_perm, None)
     if mv_perm is not None:
         ref = out[_MV_1D_KEYS[0]]
         if _is_torch(ref):
