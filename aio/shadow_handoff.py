@@ -961,23 +961,37 @@ _DECIMAL_ROUNDING_MAP: dict[str, str] = {
 
 @dataclass(frozen=True)
 class DiscreteWritePanelSpec:
-    """Explicit offline shadow-wiring declaration for discrete/quantized panel writes (#397).
+    """Explicit offline shadow-wiring declaration for discrete/quantized panel writes (#397, #400).
 
-    Separates absolute grid origin, tick size, rounding mode, authorized range, per-write slew,
-    optional deadband, write authority mask, and effective time — NEVER assuming `|du| < grid_step`
-    is automatically a no-op (e.g. a 0.6 move on a 1.0-tick panel can cross a tick boundary) and
-    NEVER substituting quantized setpoints for actual field readback.
+    Supports both:
+      1. Native-code panel declaration (`native_code_low`, `native_code_high`, `eng_low`,
+         `eng_high`, optional `slew_codes`): computes legal code endpoints and
+         `unchanged_after_quantization` strictly in exact native integers while converting
+         engineering values via exact rational scaling (`Fraction`).
+      2. Engineering-unit grid declaration (`u_low`, `u_high`, `grid_step`, `grid_origin`,
+         `slew_limit`): computes grid bounds in exact rational arithmetic with strict IEEE-754
+         float64 ULP-only guards so repeating-decimal tick sizes (e.g. `100/255`) neither drop
+         authorized integer ticks nor misreport holds as moved, while keeping genuine sub-tick
+         hard limits strictly inward.
+
+    NEVER assumes `|du| < grid_step` is automatically a no-op and NEVER substitutes quantized
+    setpoints for actual field readback.
     """
 
-    u_low: float | Sequence[float]
-    u_high: float | Sequence[float]
-    grid_step: Optional[float | Sequence[Optional[float]]] = None
-    grid_origin: float | Sequence[float] = 0.0
+    u_low: Optional[float | Decimal | Fraction | Sequence[Optional[float | Decimal | Fraction]]] = None
+    u_high: Optional[float | Decimal | Fraction | Sequence[Optional[float | Decimal | Fraction]]] = None
+    grid_step: Optional[float | Decimal | Fraction | Sequence[Optional[float | Decimal | Fraction]]] = None
+    grid_origin: float | Decimal | Fraction | Sequence[float | Decimal | Fraction] = 0
     rounding: Literal["half_up", "half_even", "floor", "ceil", "trunc"] = "half_up"
-    slew_limit: Optional[float | Sequence[Optional[float]]] = None
-    deadband: float | Sequence[float] = 0.0
+    slew_limit: Optional[float | Decimal | Fraction | Sequence[Optional[float | Decimal | Fraction]]] = None
+    deadband: float | Decimal | Fraction | Sequence[float | Decimal | Fraction] = 0
     effective_time_s: float = 0.0
     writable_mask: Optional[Sequence[bool]] = None
+    native_code_low: Optional[int | Sequence[Optional[int]]] = None
+    native_code_high: Optional[int | Sequence[Optional[int]]] = None
+    eng_low: Optional[float | Decimal | Fraction | Sequence[Optional[float | Decimal | Fraction]]] = None
+    eng_high: Optional[float | Decimal | Fraction | Sequence[Optional[float | Decimal | Fraction]]] = None
+    slew_codes: Optional[int | Sequence[Optional[int]]] = None
 
     def __post_init__(self) -> None:
         if self.rounding not in _DECIMAL_ROUNDING_MAP:
@@ -993,7 +1007,7 @@ def _broadcast_panel_seq(val: Any, n: int, name: str, *, allow_none: bool = Fals
         if allow_none:
             return [None] * n
         raise ValueError(f"{name} cannot be None")
-    if isinstance(val, (int, float, bool, np.number, Decimal)):
+    if isinstance(val, (int, float, bool, np.number, Decimal, Fraction)):
         return [val] * n
     arr = list(val)
     if len(arr) == 1 and n > 1:
@@ -1003,41 +1017,334 @@ def _broadcast_panel_seq(val: Any, n: int, name: str, *, allow_none: bool = Fals
     return arr
 
 
-def _quantize_scalar_decimal(
-    u_prev: float,
-    u_proposed: float,
-    *,
-    u_low: float,
-    u_high: float,
-    grid_step: Optional[float],
-    grid_origin: float,
-    rounding: str,
-    slew_limit: Optional[float],
-    deadband: float,
-    writable: bool,
-) -> dict[str, Any]:
-    if not (math.isfinite(u_prev) and math.isfinite(u_proposed)):
-        raise ValueError(f"u_prev ({u_prev!r}) and u_proposed ({u_proposed!r}) must be finite")
-    if not (math.isfinite(u_low) and math.isfinite(u_high)) or u_low > u_high:
-        raise ValueError(f"u_low ({u_low!r}) must be <= u_high ({u_high!r}) and finite")
-    if deadband < 0.0 or not math.isfinite(deadband):
-        raise ValueError(f"deadband must be finite and >= 0, got {deadband!r}")
-    if slew_limit is not None and (not math.isfinite(slew_limit) or slew_limit < 0.0):
-        raise ValueError(f"slew_limit must be finite and >= 0, got {slew_limit!r}")
+def _extract_panel_values(val: Any, name: str) -> list[Any]:
+    if isinstance(val, bool):
+        raise ValueError(f"{name} cannot be bool")
+    if isinstance(val, (int, float, np.number, Decimal, Fraction)):
+        return [val]
+    if isinstance(val, np.ndarray):
+        out = val.reshape(-1).tolist()
+    else:
+        out = list(val)
+    if len(out) == 0:
+        raise ValueError(f"{name} must be non-empty")
+    for item in out:
+        if isinstance(item, bool):
+            raise ValueError(f"{name} cannot contain bool")
+    return out
 
-    d_prev = Decimal(str(float(u_prev)))
-    d_prop_raw = Decimal(str(float(u_proposed)))
-    d_lo = Decimal(str(float(u_low)))
-    d_hi = Decimal(str(float(u_high)))
-    d_db = Decimal(str(float(deadband)))
+
+def _is_exact_int(val: Any) -> bool:
+    return isinstance(val, (int, np.integer)) and not isinstance(val, bool)
+
+
+def _extract_optional_int_seq(val: Any, n: int, name: str) -> list[Optional[int]]:
+    if val is None:
+        return [None] * n
+    if _is_exact_int(val):
+        if n != 1:
+            raise ValueError(f"{name} scalar provided for {n} channels; pass a sequence of length {n}")
+        return [int(val)]
+    if isinstance(val, (bool, float, np.floating, Decimal, Fraction)):
+        raise ValueError(f"{name} must contain exact integers or None, got {val!r}")
+    if isinstance(val, np.ndarray):
+        raw = val.reshape(-1).tolist()
+    else:
+        raw = list(val)
+    if len(raw) != n:
+        raise ValueError(f"{name} length {len(raw)} != channel count {n}")
+    out: list[Optional[int]] = []
+    for item in raw:
+        if item is None:
+            out.append(None)
+        elif _is_exact_int(item):
+            out.append(int(item))
+        else:
+            raise ValueError(f"{name} must contain exact integers or None, got {item!r}")
+    return out
+
+
+def _to_exact_fraction(val: Any, name: str) -> tuple[Fraction, bool]:
+    """Convert scalar to `(exact_fraction, came_from_float)`.
+
+    Preserves exactness of `int`, `Decimal`, and `Fraction` (`came_from_float=False`) while
+    converting binary `float` via its shortest exact decimal representation (`str(float(val))`)
+    and flagging `came_from_float=True` so IEEE-754 float64 ULP guards apply only where needed.
+    """
+    if isinstance(val, bool):
+        raise ValueError(f"{name} cannot be bool, got {val!r}")
+    if isinstance(val, Fraction):
+        return val, False
+    if isinstance(val, (int, np.integer)):
+        return Fraction(int(val)), False
+    if isinstance(val, Decimal):
+        if not val.is_finite():
+            raise ValueError(f"{name} must be finite, got {val!r}")
+        return Fraction(val), False
+    if isinstance(val, (float, np.floating)):
+        fv = float(val)
+        if not math.isfinite(fv):
+            raise ValueError(f"{name} must be finite, got {val!r}")
+        return Fraction(str(fv)), True
+    raise ValueError(f"{name} must be a finite numeric scalar, got {val!r}")
+
+
+def _round_fraction(r: Fraction, rounding: str) -> int:
+    if rounding == "floor":
+        return math.floor(r)
+    if rounding == "ceil":
+        return math.ceil(r)
+    if rounding == "trunc":
+        return math.trunc(r)
+    if rounding == "half_even":
+        return round(r)
+    if rounding == "half_up":
+        if r >= 0:
+            return math.floor(r + Fraction(1, 2))
+        return -math.floor((-r) + Fraction(1, 2))
+    raise ValueError(f"unsupported rounding mode: {rounding!r}")
+
+
+_MAX_FLOAT_ULP_TICKS_CAP = Fraction(1, 10_000_000)
+
+
+def _float_ulp_ticks_frac(
+    val_f: Fraction,
+    *,
+    orig_f: Fraction,
+    step_f: Fraction,
+    extra_mags: Sequence[Fraction] = (),
+    ulp_mult: float = 4.0,
+) -> Fraction:
+    """Strict IEEE-754 float64 representation-noise bound in grid ticks (~1e-14..1e-12 for 8-12b).
+
+    Guards ONLY O(1) float64 ULP rounding noise (e.g. `36 * 100/255 + 100/255` falling 8e-17
+    below tick 37) and NEVER widens genuine sub-tick engineering limits (even `1e-9` ticks
+    below an integer stays strictly inward).
+    """
+    step_abs = abs(float(step_f))
+    if step_abs <= 0.0:
+        return Fraction(0)
+    k_mag = abs(float(val_f - orig_f)) / step_abs
+    val_mag = max(
+        abs(float(val_f)),
+        abs(float(orig_f)),
+        *(abs(float(m)) for m in extra_mags),
+        step_abs,
+    )
+    err_eng = ulp_mult * (math.ulp(val_mag) + max(1.0, k_mag) * math.ulp(step_abs))
+    eps_ticks = Fraction(str(err_eng / step_abs))
+    return min(eps_ticks, _MAX_FLOAT_ULP_TICKS_CAP)
+
+
+def _snap_float_ulp_grid(r: Fraction, eps: Fraction, *, snap_half: bool = True) -> Fraction:
+    """Snap a float-derived grid coordinate to exact `n` or `n + 1/2` ONLY within float64 ULP."""
+    if eps <= 0:
+        return r
+    k_near = round(r)
+    if abs(r - k_near) <= eps:
+        return Fraction(k_near)
+    if snap_half:
+        h_near = Fraction(math.floor(r) * 2 + 1, 2)
+        if abs(r - h_near) <= eps:
+            return h_near
+    return r
+
+
+def _quantize_scalar_decimal(
+    u_prev: Optional[Any],
+    u_proposed: Any,
+    *,
+    u_low: Optional[Any],
+    u_high: Optional[Any],
+    grid_step: Optional[Any],
+    grid_origin: Any,
+    rounding: str,
+    slew_limit: Optional[Any],
+    deadband: Any,
+    writable: bool,
+    native_code_low: Optional[int] = None,
+    native_code_high: Optional[int] = None,
+    eng_low: Optional[Any] = None,
+    eng_high: Optional[Any] = None,
+    slew_codes: Optional[int] = None,
+    prev_native_code: Optional[int] = None,
+) -> dict[str, Any]:
+    if (native_code_low is None) != (native_code_high is None):
+        raise ValueError("native_code_low and native_code_high must both be set or both be None")
+    if (eng_low is None) != (eng_high is None):
+        raise ValueError("eng_low and eng_high must both be set or both be None")
+    native_mode = native_code_low is not None
+
+    if not native_mode:
+        if slew_codes is not None:
+            raise ValueError("slew_codes requires native_code_low and native_code_high")
+        if prev_native_code is not None:
+            raise ValueError("prev_native_code requires native_code_low and native_code_high")
+        if eng_low is not None:
+            raise ValueError("eng_low/eng_high require native_code_low and native_code_high")
+        if u_low is None or u_high is None:
+            raise ValueError("u_low and u_high are required when native_code_low/native_code_high are not set")
+        if u_prev is None:
+            raise ValueError("u_prev is required when prev_native_code is not provided")
+
+    if slew_codes is not None:
+        if not _is_exact_int(slew_codes) or int(slew_codes) < 0:
+            raise ValueError(f"slew_codes must be a non-negative integer, got {slew_codes!r}")
+        slew_codes = int(slew_codes)
+    if prev_native_code is not None:
+        if not _is_exact_int(prev_native_code):
+            raise ValueError(f"prev_native_code must be an exact integer, got {prev_native_code!r}")
+        prev_native_code = int(prev_native_code)
+
+    db_f, _ = _to_exact_fraction(deadband, "deadband")
+    if db_f < 0:
+        raise ValueError(f"deadband must be finite and >= 0, got {deadband!r}")
+
+    slew_f: Optional[Fraction] = None
+    slew_is_float = False
+    if slew_limit is not None:
+        slew_f, slew_is_float = _to_exact_fraction(slew_limit, "slew_limit")
+        if slew_f < 0:
+            raise ValueError(f"slew_limit must be finite and >= 0, got {slew_limit!r}")
+
+    u_prop_raw_f, prop_is_float = _to_exact_fraction(u_proposed, "u_proposed")
+
+    # Resolve calibration & grid coordinates
+    c_lo: Optional[int] = None
+    c_hi: Optional[int] = None
+    eng_lo_f: Optional[Fraction] = None
+    eng_hi_f: Optional[Fraction] = None
+    step_f: Optional[Fraction] = None
+    step_is_float = False
+    orig_f = Fraction(0)
+    orig_is_float = False
+
+    if native_mode:
+        if not (_is_exact_int(native_code_low) and _is_exact_int(native_code_high)):
+            raise ValueError(
+                f"native_code_low ({native_code_low!r}) and native_code_high ({native_code_high!r}) must be exact ints"
+            )
+        c_lo = int(native_code_low)
+        c_hi = int(native_code_high)
+        if c_lo >= c_hi:
+            raise ValueError(f"native_code_low ({c_lo}) must be < native_code_high ({c_hi})")
+        if eng_low is None:
+            if u_low is not None and u_high is not None:
+                eng_low_eff, eng_high_eff = u_low, u_high
+            else:
+                eng_low_eff, eng_high_eff = c_lo, c_hi
+        else:
+            eng_low_eff, eng_high_eff = eng_low, eng_high
+        eng_lo_f, _ = _to_exact_fraction(eng_low_eff, "eng_low")
+        eng_hi_f, _ = _to_exact_fraction(eng_high_eff, "eng_high")
+        if eng_lo_f >= eng_hi_f:
+            raise ValueError(f"eng_low ({eng_low_eff!r}) must be < eng_high ({eng_high_eff!r})")
+        step_f = (eng_hi_f - eng_lo_f) / (c_hi - c_lo)
+        orig_f = eng_lo_f - c_lo * step_f
+        step_is_float = False
+        orig_is_float = False
+        if grid_step is not None:
+            gs_f, gs_is_float = _to_exact_fraction(grid_step, "grid_step")
+            if gs_f <= 0:
+                raise ValueError(f"grid_step must be > 0 when combined with native codes, got {grid_step!r}")
+            tol_gs = (
+                Fraction(str(4.0 * math.ulp(abs(float(step_f)))))
+                if gs_is_float
+                else Fraction(0)
+            )
+            if abs(gs_f - step_f) > tol_gs:
+                raise ValueError(
+                    f"grid_step ({grid_step!r}) conflicts with native calibration step {float(step_f)!r}"
+                )
+        u_low_eff = eng_low_eff if u_low is None else u_low
+        u_high_eff = eng_high_eff if u_high is None else u_high
+        u_lo_f, u_lo_is_float = _to_exact_fraction(u_low_eff, "u_low")
+        u_hi_f, u_hi_is_float = _to_exact_fraction(u_high_eff, "u_high")
+        if u_lo_f > u_hi_f:
+            raise ValueError(f"u_low ({u_low_eff!r}) must be <= u_high ({u_high_eff!r})")
+    else:
+        u_lo_f, u_lo_is_float = _to_exact_fraction(u_low, "u_low")
+        u_hi_f, u_hi_is_float = _to_exact_fraction(u_high, "u_high")
+        if u_lo_f > u_hi_f:
+            raise ValueError(f"u_low ({u_low!r}) must be <= u_high ({u_high!r})")
+        if grid_step is not None:
+            gs_f, gs_is_float = _to_exact_fraction(grid_step, "grid_step")
+            if gs_f > 0:
+                step_f = gs_f
+                step_is_float = gs_is_float
+                orig_f, orig_is_float = _to_exact_fraction(grid_origin, "grid_origin")
+
+    # Resolve previous state (exact native code or grid index if on-grid)
+    code_prev: Optional[int] = None
+    k_prev: Optional[int] = None
+    if native_mode:
+        assert c_lo is not None and eng_lo_f is not None and eng_hi_f is not None and step_f is not None
+        if prev_native_code is not None:
+            code_prev = prev_native_code
+            k_prev = code_prev
+            r_prev = Fraction(code_prev)
+            u_prev_f = eng_lo_f + (code_prev - c_lo) * step_f
+            prev_is_float = False
+        else:
+            if u_prev is None:
+                raise ValueError("either u_prev or prev_native_code must be provided")
+            u_prev_f, prev_is_float = _to_exact_fraction(u_prev, "u_prev")
+            r_prev_raw = Fraction(c_lo) + (u_prev_f - eng_lo_f) / step_f
+            if prev_is_float:
+                eps_p = _float_ulp_ticks_frac(u_prev_f, orig_f=eng_lo_f, step_f=step_f, extra_mags=(eng_hi_f,))
+                k_near = round(r_prev_raw)
+                if abs(r_prev_raw - k_near) <= eps_p:
+                    code_prev = int(k_near)
+                    k_prev = code_prev
+                    r_prev = Fraction(code_prev)
+                    u_prev_f = eng_lo_f + (code_prev - c_lo) * step_f
+                    prev_is_float = False
+                else:
+                    r_prev = r_prev_raw
+            else:
+                if r_prev_raw.denominator == 1:
+                    code_prev = int(r_prev_raw.numerator)
+                    k_prev = code_prev
+                    r_prev = Fraction(code_prev)
+                else:
+                    r_prev = r_prev_raw
+    else:
+        u_prev_f, prev_is_float = _to_exact_fraction(u_prev, "u_prev")
+        if step_f is not None:
+            r_prev_raw = (u_prev_f - orig_f) / step_f
+            if prev_is_float or step_is_float or orig_is_float:
+                eps_p = _float_ulp_ticks_frac(u_prev_f, orig_f=orig_f, step_f=step_f)
+                k_near = round(r_prev_raw)
+                if abs(r_prev_raw - k_near) <= eps_p:
+                    k_prev = int(k_near)
+                    r_prev = Fraction(k_prev)
+                else:
+                    r_prev = r_prev_raw
+            else:
+                if r_prev_raw.denominator == 1:
+                    k_prev = int(r_prev_raw.numerator)
+                    r_prev = Fraction(k_prev)
+                else:
+                    r_prev = r_prev_raw
+        else:
+            r_prev = Fraction(0)
 
     if not writable:
         return {
             "writable": False,
             "has_legal_grid_point": True,
-            "u_continuous_proposed": float(d_prev),
-            "u_written_legal": float(d_prev),
-            "u_confirmed_command": float(d_prev),
+            "u_raw_proposed": float(u_prop_raw_f),
+            "u_continuous_proposed": float(u_prev_f),
+            "u_written_legal": float(u_prev_f),
+            "u_confirmed_command": float(u_prev_f),
+            "native_code_mode": native_mode,
+            "native_code_prev": code_prev,
+            "native_code_written": code_prev,
+            "native_code_confirmed": code_prev,
+            "native_code_legal_bounds": (code_prev, code_prev) if (native_mode and code_prev is not None) else None,
+            "grid_index_prev": k_prev,
+            "grid_index_written": k_prev,
             "continuous_wanted_move": False,
             "continuous_direction": "hold",
             "unchanged_after_quantization": True,
@@ -1045,72 +1352,223 @@ def _quantize_scalar_decimal(
             "travel_continuous": 0.0,
             "travel_written": 0.0,
             "status": "held_not_writable",
+            "change_reason": "not_writable",
         }
 
-    # Authorized continuous interval: intersection of box [u_low, u_high] and slew [u_prev - slew, u_prev + slew]
-    if slew_limit is not None:
-        d_slew = Decimal(str(float(slew_limit)))
-        d_auth_lo = max(d_lo, d_prev - d_slew)
-        d_auth_hi = min(d_hi, d_prev + d_slew)
-    else:
-        d_auth_lo = d_lo
-        d_auth_hi = d_hi
+    # Authorized continuous interval: intersection of box bounds and slew bounds
+    auth_lo_f = u_lo_f
+    auth_hi_f = u_hi_f
+    if native_mode:
+        assert eng_lo_f is not None and eng_hi_f is not None and step_f is not None
+        auth_lo_f = max(auth_lo_f, eng_lo_f)
+        auth_hi_f = min(auth_hi_f, eng_hi_f)
+        if slew_codes is not None:
+            slew_eng_c = slew_codes * step_f
+            auth_lo_f = max(auth_lo_f, u_prev_f - slew_eng_c)
+            auth_hi_f = min(auth_hi_f, u_prev_f + slew_eng_c)
+    if slew_f is not None:
+        auth_lo_f = max(auth_lo_f, u_prev_f - slew_f)
+        auth_hi_f = min(auth_hi_f, u_prev_f + slew_f)
 
-    if d_auth_lo > d_auth_hi:
-        return {
-            "writable": True,
-            "has_legal_grid_point": False,
-            "u_continuous_proposed": float(d_prop_raw),
-            "u_written_legal": None,
-            "u_confirmed_command": None,
-            "continuous_wanted_move": bool(d_prop_raw != d_prev),
-            "continuous_direction": ("increase" if d_prop_raw > d_prev else ("decrease" if d_prop_raw < d_prev else "hold")),
-            "unchanged_after_quantization": None,
-            "move_vanished_on_grid": False,
-            "travel_continuous": float(abs(d_prop_raw - d_prev)),
-            "travel_written": None,
-            "status": "no_legal_continuous_interval",
-        }
+    if auth_lo_f > auth_hi_f:
+        # Collapse ONLY if the inversion is <= float64 ULP noise from float endpoints
+        any_bound_float = u_lo_is_float or u_hi_is_float or prev_is_float or slew_is_float
+        collapsed = False
+        if any_bound_float:
+            mag_b = max(abs(float(auth_lo_f)), abs(float(auth_hi_f)), 1e-300)
+            if float(auth_lo_f - auth_hi_f) <= 4.0 * math.ulp(mag_b):
+                mid = (auth_lo_f + auth_hi_f) / 2
+                auth_lo_f = mid
+                auth_hi_f = mid
+                collapsed = True
+        if not collapsed:
+            return {
+                "writable": True,
+                "has_legal_grid_point": False,
+                "u_raw_proposed": float(u_prop_raw_f),
+                "u_continuous_proposed": float(u_prop_raw_f),
+                "u_written_legal": None,
+                "u_confirmed_command": None,
+                "native_code_mode": native_mode,
+                "native_code_prev": code_prev,
+                "native_code_written": None,
+                "native_code_confirmed": None,
+                "native_code_legal_bounds": None,
+                "grid_index_prev": k_prev,
+                "grid_index_written": None,
+                "continuous_wanted_move": bool(u_prop_raw_f != u_prev_f),
+                "continuous_direction": (
+                    "increase" if u_prop_raw_f > u_prev_f else ("decrease" if u_prop_raw_f < u_prev_f else "hold")
+                ),
+                "unchanged_after_quantization": None,
+                "move_vanished_on_grid": False,
+                "travel_continuous": float(abs(u_prop_raw_f - u_prev_f)),
+                "travel_written": None,
+                "status": "no_legal_continuous_interval",
+                "change_reason": "no_legal_continuous_interval",
+            }
 
-    d_cont = min(d_auth_hi, max(d_auth_lo, d_prop_raw))
-    wanted_move = bool(d_cont != d_prev)
-    cont_dir = "increase" if d_cont > d_prev else ("decrease" if d_cont < d_prev else "hold")
-    travel_cont = float(abs(d_cont - d_prev))
+    u_cont_f = min(auth_hi_f, max(auth_lo_f, u_prop_raw_f))
+    cont_was_clamped = bool(u_prop_raw_f < auth_lo_f or u_prop_raw_f > auth_hi_f)
 
-    # Apply explicit deadband only when configured (> 0); never drop sub-tick moves blindly
-    d_target = d_prev if (d_db > 0 and abs(d_cont - d_prev) <= d_db) else d_cont
-
-    if grid_step is None or float(grid_step) <= 0.0:
-        d_written = d_target
-        unchanged = bool(d_written == d_prev)
+    # Continuous panel (no grid_step and not native_mode)
+    if step_f is None:
+        wanted_move = bool(u_cont_f != u_prev_f)
+        cont_dir = "increase" if u_cont_f > u_prev_f else ("decrease" if u_cont_f < u_prev_f else "hold")
+        travel_cont = 0.0 if not wanted_move else float(abs(u_cont_f - u_prev_f))
+        in_deadband = bool(db_f > 0 and wanted_move and abs(u_cont_f - u_prev_f) <= db_f)
+        u_written_f = u_prev_f if in_deadband else u_cont_f
+        unchanged = bool(u_written_f == u_prev_f)
         return {
             "writable": True,
             "has_legal_grid_point": True,
-            "u_continuous_proposed": float(d_cont),
-            "u_written_legal": float(d_written),
-            "u_confirmed_command": float(d_written),
+            "u_raw_proposed": float(u_prop_raw_f),
+            "u_continuous_proposed": float(u_cont_f),
+            "u_written_legal": float(u_written_f),
+            "u_confirmed_command": float(u_written_f),
+            "native_code_mode": False,
+            "native_code_prev": None,
+            "native_code_written": None,
+            "native_code_confirmed": None,
+            "native_code_legal_bounds": None,
+            "grid_index_prev": None,
+            "grid_index_written": None,
             "continuous_wanted_move": wanted_move,
             "continuous_direction": cont_dir,
             "unchanged_after_quantization": unchanged,
             "move_vanished_on_grid": bool(wanted_move and unchanged),
             "travel_continuous": travel_cont,
-            "travel_written": float(abs(d_written - d_prev)),
+            "travel_written": 0.0 if unchanged else float(abs(u_written_f - u_prev_f)),
             "status": ("deadband_held" if (wanted_move and unchanged) else "continuous_ok"),
+            "change_reason": (
+                "held_within_deadband"
+                if in_deadband
+                else ("held_no_change" if unchanged else "moved_continuous")
+            ),
         }
 
-    if not math.isfinite(float(grid_step)) or not math.isfinite(float(grid_origin)):
-        raise ValueError(f"grid_step ({grid_step!r}) and grid_origin ({grid_origin!r}) must be finite")
-    d_step = Decimal(str(float(grid_step)))
-    d_orig = Decimal(str(float(grid_origin)))
-    k_min = int(((d_auth_lo - d_orig) / d_step).to_integral_value(rounding=ROUND_CEILING))
-    k_max = int(((d_auth_hi - d_orig) / d_step).to_integral_value(rounding=ROUND_FLOOR))
+    # Discrete grid / native-code path
+    if native_mode:
+        assert c_lo is not None and c_hi is not None and eng_lo_f is not None and eng_hi_f is not None
+        r_cont = Fraction(c_lo) + (u_cont_f - eng_lo_f) / step_f
+        extra_mags_ctx: tuple[Fraction, ...] = (u_prev_f, eng_hi_f)
+        ref_orig_f = eng_lo_f
+    else:
+        r_cont = (u_cont_f - orig_f) / step_f
+        extra_mags_ctx = (u_prev_f,)
+        ref_orig_f = orig_f
+
+    prop_or_ctx_float = prop_is_float or prev_is_float or step_is_float or orig_is_float or u_lo_is_float or u_hi_is_float or slew_is_float
+    if prop_or_ctx_float:
+        eps_prop = _float_ulp_ticks_frac(u_cont_f, orig_f=ref_orig_f, step_f=step_f, extra_mags=extra_mags_ctx)
+        if abs(r_cont - r_prev) <= eps_prop:
+            r_cont = r_prev
+            u_cont_f = u_prev_f
+
+    wanted_move = bool(r_cont != r_prev)
+    cont_dir = "increase" if r_cont > r_prev else ("decrease" if r_cont < r_prev else "hold")
+    travel_cont = 0.0 if not wanted_move else float(abs(u_cont_f - u_prev_f))
+
+    # Legal integer tick bounds [k_min, k_max], strictly inward (ULP guard ONLY for float inputs)
+    if native_mode:
+        assert c_lo is not None and c_hi is not None and eng_lo_f is not None and eng_hi_f is not None
+        k_min = c_lo
+        k_max = c_hi
+        r_ulo = Fraction(c_lo) + (u_lo_f - eng_lo_f) / step_f
+        eps_ulo = (
+            _float_ulp_ticks_frac(u_lo_f, orig_f=eng_lo_f, step_f=step_f, extra_mags=(eng_hi_f,))
+            if u_lo_is_float
+            else Fraction(0)
+        )
+        k_min = max(k_min, math.ceil(r_ulo - eps_ulo))
+
+        r_uhi = Fraction(c_lo) + (u_hi_f - eng_lo_f) / step_f
+        eps_uhi = (
+            _float_ulp_ticks_frac(u_hi_f, orig_f=eng_lo_f, step_f=step_f, extra_mags=(eng_hi_f,))
+            if u_hi_is_float
+            else Fraction(0)
+        )
+        k_max = min(k_max, math.floor(r_uhi + eps_uhi))
+
+        if slew_codes is not None:
+            if code_prev is not None:
+                k_min = max(k_min, code_prev - slew_codes)
+                k_max = min(k_max, code_prev + slew_codes)
+            else:
+                eps_sc = (
+                    _float_ulp_ticks_frac(u_prev_f, orig_f=eng_lo_f, step_f=step_f, extra_mags=(eng_hi_f,))
+                    if prev_is_float
+                    else Fraction(0)
+                )
+                k_min = max(k_min, math.ceil(r_prev - slew_codes - eps_sc))
+                k_max = min(k_max, math.floor(r_prev + slew_codes + eps_sc))
+
+        if slew_f is not None:
+            slew_ticks = slew_f / step_f
+            slew_any_float = slew_is_float or prev_is_float
+            eps_sl_lo = (
+                _float_ulp_ticks_frac(
+                    u_prev_f - slew_f, orig_f=eng_lo_f, step_f=step_f, extra_mags=(u_prev_f, slew_f, eng_hi_f)
+                )
+                if slew_any_float
+                else Fraction(0)
+            )
+            eps_sl_hi = (
+                _float_ulp_ticks_frac(
+                    u_prev_f + slew_f, orig_f=eng_lo_f, step_f=step_f, extra_mags=(u_prev_f, slew_f, eng_hi_f)
+                )
+                if slew_any_float
+                else Fraction(0)
+            )
+            k_min = max(k_min, math.ceil(r_prev - slew_ticks - eps_sl_lo))
+            k_max = min(k_max, math.floor(r_prev + slew_ticks + eps_sl_hi))
+    else:
+        r_lo = (auth_lo_f - orig_f) / step_f
+        r_hi = (auth_hi_f - orig_f) / step_f
+        lo_any_float = u_lo_is_float or orig_is_float or step_is_float or (
+            slew_f is not None and (prev_is_float or slew_is_float)
+        )
+        hi_any_float = u_hi_is_float or orig_is_float or step_is_float or (
+            slew_f is not None and (prev_is_float or slew_is_float)
+        )
+        eps_lo = (
+            _float_ulp_ticks_frac(
+                auth_lo_f,
+                orig_f=orig_f,
+                step_f=step_f,
+                extra_mags=(u_prev_f, slew_f if slew_f is not None else Fraction(0), u_lo_f),
+            )
+            if lo_any_float
+            else Fraction(0)
+        )
+        eps_hi = (
+            _float_ulp_ticks_frac(
+                auth_hi_f,
+                orig_f=orig_f,
+                step_f=step_f,
+                extra_mags=(u_prev_f, slew_f if slew_f is not None else Fraction(0), u_hi_f),
+            )
+            if hi_any_float
+            else Fraction(0)
+        )
+        k_min = math.ceil(r_lo - eps_lo)
+        k_max = math.floor(r_hi + eps_hi)
+
     if k_min > k_max:
         return {
             "writable": True,
             "has_legal_grid_point": False,
-            "u_continuous_proposed": float(d_cont),
+            "u_raw_proposed": float(u_prop_raw_f),
+            "u_continuous_proposed": float(u_cont_f),
             "u_written_legal": None,
             "u_confirmed_command": None,
+            "native_code_mode": native_mode,
+            "native_code_prev": code_prev,
+            "native_code_written": None,
+            "native_code_confirmed": None,
+            "native_code_legal_bounds": None,
+            "grid_index_prev": k_prev,
+            "grid_index_written": None,
             "continuous_wanted_move": wanted_move,
             "continuous_direction": cont_dir,
             "unchanged_after_quantization": None,
@@ -1118,64 +1576,141 @@ def _quantize_scalar_decimal(
             "travel_continuous": travel_cont,
             "travel_written": None,
             "status": "no_legal_grid_point_within_authority",
+            "change_reason": "no_legal_grid_point_within_authority",
         }
 
-    d_ratio = (d_target - d_orig) / d_step
-    k_raw = int(d_ratio.to_integral_value(rounding=_DECIMAL_ROUNDING_MAP[rounding]))
+    # Apply explicit deadband only when configured (> 0); never drop sub-tick moves blindly
+    in_deadband = bool(db_f > 0 and wanted_move and abs(u_cont_f - u_prev_f) <= db_f)
+    r_target = r_prev if in_deadband else r_cont
+    target_is_float = False if in_deadband else prop_or_ctx_float
+    if target_is_float:
+        if native_mode:
+            assert c_lo is not None and eng_lo_f is not None and eng_hi_f is not None
+            u_t_f = eng_lo_f + (r_target - c_lo) * step_f
+            eps_t = _float_ulp_ticks_frac(u_t_f, orig_f=eng_lo_f, step_f=step_f, extra_mags=(eng_hi_f,))
+        else:
+            u_t_f = orig_f + r_target * step_f
+            eps_t = _float_ulp_ticks_frac(u_t_f, orig_f=orig_f, step_f=step_f)
+        r_target_eff = _snap_float_ulp_grid(r_target, eps_t, snap_half=True)
+    else:
+        r_target_eff = r_target
+
+    k_raw = _round_fraction(r_target_eff, rounding)
     # Clamp strictly inward to legal authorized grid interval; NEVER auto-nudge outward past proposal
     k_leg = min(k_max, max(k_min, k_raw))
-    d_written = d_orig + Decimal(k_leg) * d_step
-    unchanged = bool(d_written == d_prev)
+
+    if native_mode:
+        assert c_lo is not None and eng_lo_f is not None
+        u_written_f = eng_lo_f + (k_leg - c_lo) * step_f
+        u_written_float = float(u_written_f)
+    else:
+        u_written_f = orig_f + k_leg * step_f
+        # Prevent 1-ULP display overshoot past box bounds from float grid_step representation
+        u_written_float = min(float(u_hi_f), max(float(u_lo_f), float(u_written_f)))
+
+    # Judge "unchanged" in exact native/grid integer coordinates whenever u_prev lies on the grid!
+    if native_mode and code_prev is not None:
+        unchanged = bool(k_leg == code_prev)
+    elif k_prev is not None:
+        unchanged = bool(k_leg == k_prev)
+    else:
+        unchanged = bool(u_written_f == u_prev_f)
+
     vanished = bool(wanted_move and unchanged)
+    travel_written = 0.0 if unchanged else float(abs(u_written_f - u_prev_f))
+
+    if unchanged:
+        if not wanted_move:
+            reason = "held_no_change"
+        elif in_deadband:
+            reason = "held_within_deadband"
+        elif k_raw != k_leg:
+            reason = "held_clamped_by_authority"
+        else:
+            reason = "held_quantized_to_previous"
+    else:
+        raw_clamped = bool(k_raw != k_leg)
+        if cont_was_clamped and not raw_clamped:
+            eps_cl = (
+                _float_ulp_ticks_frac(u_prop_raw_f, orig_f=ref_orig_f, step_f=step_f, extra_mags=extra_mags_ctx)
+                if prop_or_ctx_float
+                else Fraction(0)
+            )
+            if abs(u_prop_raw_f - u_cont_f) > eps_cl * step_f:
+                raw_clamped = True
+        reason = "moved_on_grid_clamped_by_authority" if raw_clamped else "moved_on_grid"
+
     return {
         "writable": True,
         "has_legal_grid_point": True,
-        "u_continuous_proposed": float(d_cont),
-        "u_written_legal": float(d_written),
-        "u_confirmed_command": float(d_written),
+        "u_raw_proposed": float(u_prop_raw_f),
+        "u_continuous_proposed": float(u_cont_f),
+        "u_written_legal": u_written_float,
+        "u_confirmed_command": u_written_float,
+        "native_code_mode": native_mode,
+        "native_code_prev": code_prev,
+        "native_code_written": (int(k_leg) if native_mode else None),
+        "native_code_confirmed": (int(k_leg) if native_mode else None),
+        "native_code_legal_bounds": ((int(k_min), int(k_max)) if native_mode else None),
+        "grid_index_prev": k_prev,
+        "grid_index_written": int(k_leg),
         "continuous_wanted_move": wanted_move,
         "continuous_direction": cont_dir,
         "unchanged_after_quantization": unchanged,
         "move_vanished_on_grid": vanished,
         "travel_continuous": travel_cont,
-        "travel_written": float(abs(d_written - d_prev)),
+        "travel_written": travel_written,
         "status": (
             "quantized_to_previous_value"
             if vanished
             else ("held_no_change" if unchanged else "quantized_move_ok")
         ),
+        "change_reason": reason,
     }
 
 
 def quantize_panel_command(
     *,
-    u_prev: float | Sequence[float] | np.ndarray,
-    u_proposed: float | Sequence[float] | np.ndarray,
+    u_prev: Optional[float | Decimal | Fraction | Sequence[float | Decimal | Fraction] | np.ndarray] = None,
+    u_proposed: float | Decimal | Fraction | Sequence[float | Decimal | Fraction] | np.ndarray,
     spec: DiscreteWritePanelSpec,
     u_actual_receipt: Optional[float | Sequence[Optional[float]] | np.ndarray] = None,
+    prev_native_code: Optional[int | Sequence[Optional[int]]] = None,
+    actual_receipt_native_code: Optional[int | Sequence[Optional[int]]] = None,
 ) -> dict[str, Any]:
-    """Offline shadow panel write conversion with strict 4-column separation (#397).
+    """Offline shadow panel write conversion with strict 4-column separation (#397, #400).
 
     Returns separate columns for:
-      1. `u_continuous_proposed` (authorized continuous recommendation before quantization)
-      2. `u_written_legal` (legal quantized panel write; `None` if no legal grid point exists)
-      3. `u_confirmed_command` (confirmed panel setpoint; `None` if command cannot be legally issued)
-      4. `u_actual_receipt` (actual field readback; `None` / `"unknown"` when not yet received —
-         NEVER populated by copying `u_written_legal`!)
+      1. `u_raw_proposed` / `u_continuous_proposed` (raw & authorized continuous proposal)
+      2. `u_written_legal` & `native_code_written` (legal quantized panel write; `None` if illegal)
+      3. `u_confirmed_command` & `native_code_confirmed` (confirmed panel setpoint; `None` if refused)
+      4. `u_actual_receipt` & `native_code_actual_receipt` (actual field readback; `None` /
+         `"unknown"` when not yet received — NEVER populated by copying `u_written_legal`!)
     Works identically for single-actuator and multi-actuator command vectors.
     """
-    prev_arr = np.asarray(u_prev, dtype=np.float64).reshape(-1)
-    prop_arr = np.asarray(u_proposed, dtype=np.float64).reshape(-1)
-    if prev_arr.size == 0 or prev_arr.size != prop_arr.size:
-        raise ValueError(f"u_prev (len={prev_arr.size}) and u_proposed (len={prop_arr.size}) must be non-empty and match")
-    n = int(prev_arr.size)
+    prop_list = _extract_panel_values(u_proposed, "u_proposed")
+    n = len(prop_list)
+    if u_prev is None:
+        prev_list: list[Optional[Any]] = [None] * n
+    else:
+        prev_list = _extract_panel_values(u_prev, "u_prev")
+        if len(prev_list) != n:
+            raise ValueError(f"u_prev (len={len(prev_list)}) and u_proposed (len={n}) must match")
 
-    lo_s = _broadcast_panel_seq(spec.u_low, n, "u_low")
-    hi_s = _broadcast_panel_seq(spec.u_high, n, "u_high")
+    prev_code_s = _extract_optional_int_seq(prev_native_code, n, "prev_native_code")
+    rcpt_code_s = _extract_optional_int_seq(actual_receipt_native_code, n, "actual_receipt_native_code")
+
+    lo_s = _broadcast_panel_seq(spec.u_low, n, "u_low", allow_none=True)
+    hi_s = _broadcast_panel_seq(spec.u_high, n, "u_high", allow_none=True)
     step_s = _broadcast_panel_seq(spec.grid_step, n, "grid_step", allow_none=True)
     orig_s = _broadcast_panel_seq(spec.grid_origin, n, "grid_origin")
     slew_s = _broadcast_panel_seq(spec.slew_limit, n, "slew_limit", allow_none=True)
     db_s = _broadcast_panel_seq(spec.deadband, n, "deadband")
+    nc_lo_s = _broadcast_panel_seq(spec.native_code_low, n, "native_code_low", allow_none=True)
+    nc_hi_s = _broadcast_panel_seq(spec.native_code_high, n, "native_code_high", allow_none=True)
+    eng_lo_s = _broadcast_panel_seq(spec.eng_low, n, "eng_low", allow_none=True)
+    eng_hi_s = _broadcast_panel_seq(spec.eng_high, n, "eng_high", allow_none=True)
+    slew_c_s = _broadcast_panel_seq(spec.slew_codes, n, "slew_codes", allow_none=True)
     wr_s = (
         [True] * n
         if spec.writable_mask is None
@@ -1188,27 +1723,71 @@ def quantize_panel_command(
         rcpt_s = [None if x is None else float(x) for x in raw_r]
 
     channels: list[dict[str, Any]] = []
+    out_rcpt_eng: list[Optional[float]] = []
+    out_rcpt_code: list[Optional[int]] = []
     for j in range(n):
+        if rcpt_code_s[j] is not None and nc_lo_s[j] is None:
+            raise ValueError("actual_receipt_native_code requires native_code_low and native_code_high")
         ch = _quantize_scalar_decimal(
-            float(prev_arr[j]),
-            float(prop_arr[j]),
-            u_low=float(lo_s[j]),
-            u_high=float(hi_s[j]),
-            grid_step=(None if step_s[j] is None else float(step_s[j])),
-            grid_origin=float(orig_s[j]),
+            prev_list[j],
+            prop_list[j],
+            u_low=lo_s[j],
+            u_high=hi_s[j],
+            grid_step=step_s[j],
+            grid_origin=orig_s[j],
             rounding=str(spec.rounding),
-            slew_limit=(None if slew_s[j] is None else float(slew_s[j])),
-            deadband=float(db_s[j]),
+            slew_limit=slew_s[j],
+            deadband=db_s[j],
             writable=bool(wr_s[j]),
+            native_code_low=nc_lo_s[j],
+            native_code_high=nc_hi_s[j],
+            eng_low=eng_lo_s[j],
+            eng_high=eng_hi_s[j],
+            slew_codes=slew_c_s[j],
+            prev_native_code=prev_code_s[j],
         )
-        ch["u_actual_receipt"] = rcpt_s[j]
-        ch["receipt_known"] = rcpt_s[j] is not None
+        # Reconcile actual field readback without ever fabricating it from written/confirmed command
+        r_eng = rcpt_s[j]
+        r_code = rcpt_code_s[j]
+        if ch["native_code_mode"]:
+            c_lo_j = int(nc_lo_s[j])
+            c_hi_j = int(nc_hi_s[j])
+            e_lo_raw = eng_lo_s[j] if eng_lo_s[j] is not None else (lo_s[j] if lo_s[j] is not None else c_lo_j)
+            e_hi_raw = eng_hi_s[j] if eng_hi_s[j] is not None else (hi_s[j] if hi_s[j] is not None else c_hi_j)
+            e_lo_f, _ = _to_exact_fraction(e_lo_raw, "eng_low")
+            e_hi_f, _ = _to_exact_fraction(e_hi_raw, "eng_high")
+            st_f = (e_hi_f - e_lo_f) / (c_hi_j - c_lo_j)
+            if r_code is not None and r_eng is None:
+                r_eng = float(e_lo_f + (r_code - c_lo_j) * st_f)
+            elif r_eng is not None and r_code is None:
+                re_f, re_is_float = _to_exact_fraction(r_eng, "u_actual_receipt")
+                rr = Fraction(c_lo_j) + (re_f - e_lo_f) / st_f
+                eps_r = (
+                    _float_ulp_ticks_frac(re_f, orig_f=e_lo_f, step_f=st_f, extra_mags=(e_hi_f,))
+                    if re_is_float
+                    else Fraction(0)
+                )
+                k_near = round(rr)
+                if abs(rr - k_near) <= eps_r:
+                    r_code = int(k_near)
+        ch["u_actual_receipt"] = r_eng
+        ch["native_code_actual_receipt"] = r_code
+        ch["receipt_known"] = (r_eng is not None) or (r_code is not None)
+        out_rcpt_eng.append(r_eng)
+        out_rcpt_code.append(r_code)
         channels.append(ch)
 
     all_legal = all(bool(c["has_legal_grid_point"]) for c in channels)
+    u_raw_vec = [float(c["u_raw_proposed"]) for c in channels]
     u_cont_vec = [float(c["u_continuous_proposed"]) for c in channels]
     u_writ_vec = [c["u_written_legal"] for c in channels]
     u_conf_vec = [c["u_confirmed_command"] for c in channels] if all_legal else [None] * n
+    nc_prev_vec = [c["native_code_prev"] for c in channels]
+    nc_writ_vec = [c["native_code_written"] for c in channels]
+    nc_conf_vec = [c["native_code_confirmed"] for c in channels] if all_legal else [None] * n
+    gi_prev_vec = [c["grid_index_prev"] for c in channels]
+    gi_writ_vec = [c["grid_index_written"] for c in channels]
+    reasons_vec = [str(c["change_reason"]) for c in channels]
     unchanged_all = all(bool(c["unchanged_after_quantization"]) for c in channels) if all_legal else None
     any_wanted = any(bool(c["continuous_wanted_move"]) for c in channels)
     any_vanished = any(bool(c["move_vanished_on_grid"]) for c in channels)
@@ -1222,10 +1801,18 @@ def quantize_panel_command(
         "effective_time_s": float(spec.effective_time_s),
         "all_channels_have_legal_grid_point": all_legal,
         "can_issue_command": all_legal,
+        "u_raw_proposed": u_raw_vec,
         "u_continuous_proposed": u_cont_vec,
         "u_written_legal": u_writ_vec,
         "u_confirmed_command": u_conf_vec,
-        "u_actual_receipt": rcpt_s,
+        "u_actual_receipt": out_rcpt_eng,
+        "native_code_prev": nc_prev_vec,
+        "native_code_written": nc_writ_vec,
+        "native_code_confirmed": nc_conf_vec,
+        "native_code_actual_receipt": out_rcpt_code,
+        "grid_index_prev": gi_prev_vec,
+        "grid_index_written": gi_writ_vec,
+        "change_reasons": reasons_vec,
         "receipt_status": ("received" if receipt_known_all else "unknown"),
         "any_continuous_wanted_move": any_wanted,
         "any_move_vanished_on_grid": any_vanished,
@@ -1236,48 +1823,133 @@ def quantize_panel_command(
     }
 
 
+def _parse_logged_native_code_matrix(
+    logged_native_code_window: Sequence[int] | Sequence[Sequence[int]] | np.ndarray,
+    n_mv: int,
+) -> list[list[int]]:
+    if isinstance(logged_native_code_window, np.ndarray):
+        arr = logged_native_code_window
+        if arr.ndim == 1:
+            rows_raw = [[x] for x in arr.tolist()] if n_mv == 1 else [arr.tolist()]
+        elif arr.ndim == 2:
+            rows_raw = arr.tolist()
+        else:
+            raise ValueError(
+                f"logged_native_code_window must be 1D or 2D, got shape {tuple(arr.shape)}"
+            )
+    else:
+        raw_seq = list(logged_native_code_window)
+        if len(raw_seq) == 0:
+            raise ValueError("logged_native_code_window must be non-empty")
+        first = raw_seq[0]
+        if isinstance(first, (list, tuple, np.ndarray)):
+            rows_raw = [list(r) for r in raw_seq]
+        else:
+            rows_raw = [[x] for x in raw_seq] if n_mv == 1 else [raw_seq]
+    if len(rows_raw) == 0 or any(len(r) != n_mv for r in rows_raw):
+        raise ValueError(f"logged_native_code_window must have shape (T_log, {n_mv})")
+    out: list[list[int]] = []
+    for r in rows_raw:
+        row_i: list[int] = []
+        for x in r:
+            if not _is_exact_int(x):
+                raise ValueError(f"logged_native_code_window entries must be exact integers, got {x!r}")
+            row_i.append(int(x))
+        out.append(row_i)
+    return out
+
+
 def audit_discrete_write_panel_order(
     *,
-    u_prev: float | Sequence[float] | np.ndarray,
-    u_proposed: float | Sequence[float] | np.ndarray,
+    u_prev: Optional[float | Decimal | Fraction | Sequence[float | Decimal | Fraction] | np.ndarray] = None,
+    u_proposed: float | Decimal | Fraction | Sequence[float | Decimal | Fraction] | np.ndarray,
     spec: DiscreteWritePanelSpec,
-    logged_u_window: Sequence[float] | Sequence[Sequence[float]] | np.ndarray,
+    logged_u_window: Optional[Sequence[float] | Sequence[Sequence[float]] | np.ndarray] = None,
     logged_y_end_window: Sequence[float] | Sequence[Sequence[float]] | np.ndarray,
     goal: float | Sequence[float] | np.ndarray,
     tol: float | Sequence[float] | np.ndarray,
     delta_y: float | Sequence[float] | np.ndarray = 0.0,
     u_actual_receipt: Optional[float | Sequence[Optional[float]] | np.ndarray] = None,
     direct_acting: Optional[bool | Sequence[bool]] = None,
+    prev_native_code: Optional[int | Sequence[Optional[int]]] = None,
+    actual_receipt_native_code: Optional[int | Sequence[Optional[int]]] = None,
+    logged_native_code_window: Optional[Sequence[int] | Sequence[Sequence[int]] | np.ndarray] = None,
 ) -> dict[str, Any]:
-    """Offline shadow-mode discrete-panel order audit without touching live actuators (#397).
+    """Offline shadow-mode discrete-panel order audit without touching live actuators (#397, #400).
 
     Evaluates:
       1. Exact 4-column discrete write conversion (`quantize_panel_command`) — never auto-nudges
          outward by an extra tick and never fabricates actual field readback.
-      2. Model-free identical-input-path check on the REAL written vector (`u_written_legal`):
-         when the quantized vector matches the logged constant-hold path across ALL channels and
+      2. Model-free identical-input-path check on the REAL written command (`native_code_written`
+         when comparing native codes, or `u_written_legal` in engineering units):
+         when the written vector matches the logged constant-hold path across ALL channels and
          any CV's measured neighborhood envelope (inflated by `±delta_y`) lies strictly outside
          `[goal - tol, goal + tol]`, the written command is excluded with ZERO plant-gain model
          (`written_path_excluded_by_logged_record=True`).
       3. When the written command differs from the logged hold (e.g., `grid_step=0.1` writes `99.8`
-         instead of `100.0`), reports `written_path_status="effect_unknown_differs_from_logged_path"`
-         and `is_sufficient_pass_certificate=False`.
+         instead of `100.0`, or native byte `37` vs logged `36`), reports
+         `written_path_status="effect_unknown_differs_from_logged_path"` and
+         `is_sufficient_pass_certificate=False`.
     """
+    if logged_u_window is None and logged_native_code_window is None:
+        raise ValueError("either logged_u_window or logged_native_code_window must be provided")
+
     q = quantize_panel_command(
         u_prev=u_prev,
         u_proposed=u_proposed,
         spec=spec,
         u_actual_receipt=u_actual_receipt,
+        prev_native_code=prev_native_code,
+        actual_receipt_native_code=actual_receipt_native_code,
     )
     n_mv = int(q["n_channels"])
 
-    u_log = np.asarray(logged_u_window, dtype=np.float64)
-    if u_log.ndim == 1:
-        u_log = u_log[:, None] if n_mv == 1 else u_log[None, :]
-    if u_log.ndim != 2 or u_log.shape[0] == 0 or u_log.shape[1] != n_mv:
-        raise ValueError(
-            f"logged_u_window must have shape (T_log, {n_mv}), got {tuple(u_log.shape)}"
-        )
+    code_mat: Optional[list[list[int]]] = None
+    if logged_native_code_window is not None:
+        code_mat = _parse_logged_native_code_matrix(logged_native_code_window, n_mv)
+
+    u_log: Optional[np.ndarray] = None
+    if logged_u_window is not None:
+        u_log = np.asarray(logged_u_window, dtype=np.float64)
+        if u_log.ndim == 1:
+            u_log = u_log[:, None] if n_mv == 1 else u_log[None, :]
+        if u_log.ndim != 2 or u_log.shape[0] == 0 or u_log.shape[1] != n_mv:
+            raise ValueError(
+                f"logged_u_window must have shape (T_log, {n_mv}), got {tuple(u_log.shape)}"
+            )
+    elif code_mat is not None:
+        # Derive exact engineering equivalents from logged native codes for optional monotone preview
+        nc_lo_s = _broadcast_panel_seq(spec.native_code_low, n_mv, "native_code_low", allow_none=True)
+        nc_hi_s = _broadcast_panel_seq(spec.native_code_high, n_mv, "native_code_high", allow_none=True)
+        eng_lo_s = _broadcast_panel_seq(spec.eng_low, n_mv, "eng_low", allow_none=True)
+        eng_hi_s = _broadcast_panel_seq(spec.eng_high, n_mv, "eng_high", allow_none=True)
+        lo_s = _broadcast_panel_seq(spec.u_low, n_mv, "u_low", allow_none=True)
+        hi_s = _broadcast_panel_seq(spec.u_high, n_mv, "u_high", allow_none=True)
+        step_s = _broadcast_panel_seq(spec.grid_step, n_mv, "grid_step", allow_none=True)
+        orig_s = _broadcast_panel_seq(spec.grid_origin, n_mv, "grid_origin")
+        eng_rows: list[list[float]] = []
+        for row in code_mat:
+            erow: list[float] = []
+            for j, code_val in enumerate(row):
+                if nc_lo_s[j] is not None:
+                    c_lo_j = int(nc_lo_s[j])
+                    c_hi_j = int(nc_hi_s[j])
+                    e_lo_raw = eng_lo_s[j] if eng_lo_s[j] is not None else (lo_s[j] if lo_s[j] is not None else c_lo_j)
+                    e_hi_raw = eng_hi_s[j] if eng_hi_s[j] is not None else (hi_s[j] if hi_s[j] is not None else c_hi_j)
+                    e_lo_f, _ = _to_exact_fraction(e_lo_raw, "eng_low")
+                    e_hi_f, _ = _to_exact_fraction(e_hi_raw, "eng_high")
+                    st_f = (e_hi_f - e_lo_f) / (c_hi_j - c_lo_j)
+                    erow.append(float(e_lo_f + (code_val - c_lo_j) * st_f))
+                elif step_s[j] is not None and float(step_s[j]) > 0.0:
+                    o_f, _ = _to_exact_fraction(orig_s[j], "grid_origin")
+                    s_f, _ = _to_exact_fraction(step_s[j], "grid_step")
+                    erow.append(float(o_f + code_val * s_f))
+                else:
+                    erow.append(float(code_val))
+            eng_rows.append(erow)
+        u_log = np.asarray(eng_rows, dtype=np.float64)
+
+    assert u_log is not None
 
     goal_arr = np.asarray(goal, dtype=np.float64).reshape(-1)
     n_cv = int(goal_arr.size)
@@ -1293,14 +1965,83 @@ def audit_discrete_write_panel_order(
 
     u_log_min = np.min(u_log, axis=0)
     u_log_max = np.max(u_log, axis=0)
-    logged_constant = bool(np.all((u_log_max - u_log_min) <= 1e-12))
 
-    identical_logged_path = False
-    if bool(q["all_channels_have_legal_grid_point"]) and logged_constant:
-        u_w_arr = np.asarray([float(v) for v in q["u_written_legal"]], dtype=np.float64)
-        identical_logged_path = bool(
-            np.all(u_w_arr >= u_log_min - 1e-12) and np.all(u_w_arr <= u_log_max + 1e-12)
-        )
+    # Compare per channel: prefer exact issued native code when declared/supplied
+    nc_lo_s = _broadcast_panel_seq(spec.native_code_low, n_mv, "native_code_low", allow_none=True)
+    nc_hi_s = _broadcast_panel_seq(spec.native_code_high, n_mv, "native_code_high", allow_none=True)
+    eng_lo_s = _broadcast_panel_seq(spec.eng_low, n_mv, "eng_low", allow_none=True)
+    eng_hi_s = _broadcast_panel_seq(spec.eng_high, n_mv, "eng_high", allow_none=True)
+    lo_s = _broadcast_panel_seq(spec.u_low, n_mv, "u_low", allow_none=True)
+    hi_s = _broadcast_panel_seq(spec.u_high, n_mv, "u_high", allow_none=True)
+
+    ch_constant_flags: list[bool] = []
+    ch_match_flags: list[bool] = []
+    ch_bases: list[str] = []
+    all_legal = bool(q["all_channels_have_legal_grid_point"])
+
+    for j in range(n_mv):
+        ch_j = q["channels"][j]
+        w_code = ch_j["native_code_written"] if ch_j["native_code_mode"] else ch_j["grid_index_written"]
+        if code_mat is not None:
+            col_codes = [row[j] for row in code_mat]
+            c_min_j, c_max_j = min(col_codes), max(col_codes)
+            const_j = bool(c_min_j == c_max_j)
+            if not all_legal or w_code is None:
+                match_j = False
+            else:
+                match_j = bool(const_j and int(w_code) == c_min_j)
+            ch_constant_flags.append(const_j)
+            ch_match_flags.append(match_j)
+            ch_bases.append("native_code")
+            continue
+
+        # No explicit logged_native_code_window; if channel is in native_code_mode and every logged
+        # engineering sample sits within float64 ULP of a native code, compare exact integer codes!
+        matched_via_native = False
+        if ch_j["native_code_mode"] and nc_lo_s[j] is not None:
+            c_lo_j = int(nc_lo_s[j])
+            c_hi_j = int(nc_hi_s[j])
+            e_lo_raw = eng_lo_s[j] if eng_lo_s[j] is not None else (lo_s[j] if lo_s[j] is not None else c_lo_j)
+            e_hi_raw = eng_hi_s[j] if eng_hi_s[j] is not None else (hi_s[j] if hi_s[j] is not None else c_hi_j)
+            e_lo_f, _ = _to_exact_fraction(e_lo_raw, "eng_low")
+            e_hi_f, _ = _to_exact_fraction(e_hi_raw, "eng_high")
+            st_f = (e_hi_f - e_lo_f) / (c_hi_j - c_lo_j)
+            inferred_codes: list[int] = []
+            all_on_code = True
+            for raw_val in u_log[:, j]:
+                vf, _ = _to_exact_fraction(float(raw_val), "logged_u_window")
+                rr = Fraction(c_lo_j) + (vf - e_lo_f) / st_f
+                eps_l = _float_ulp_ticks_frac(vf, orig_f=e_lo_f, step_f=st_f, extra_mags=(e_hi_f,))
+                kn = round(rr)
+                if abs(rr - kn) <= eps_l:
+                    inferred_codes.append(int(kn))
+                else:
+                    all_on_code = False
+                    break
+            if all_on_code and len(inferred_codes) > 0:
+                c_min_j, c_max_j = min(inferred_codes), max(inferred_codes)
+                const_j = bool(c_min_j == c_max_j)
+                match_j = bool(all_legal and const_j and w_code is not None and int(w_code) == c_min_j)
+                ch_constant_flags.append(const_j)
+                ch_match_flags.append(match_j)
+                ch_bases.append("native_code")
+                matched_via_native = True
+
+        if not matched_via_native:
+            const_j = bool((u_log_max[j] - u_log_min[j]) <= 1e-12)
+            if not all_legal or q["u_written_legal"][j] is None:
+                match_j = False
+            else:
+                uw = float(q["u_written_legal"][j])
+                match_j = bool(const_j and uw >= float(u_log_min[j]) - 1e-12 and uw <= float(u_log_max[j]) + 1e-12)
+            ch_constant_flags.append(const_j)
+            ch_match_flags.append(match_j)
+            ch_bases.append("engineering_value")
+
+    logged_constant = bool(all(ch_constant_flags))
+    identical_logged_path = bool(all_legal and logged_constant and all(ch_match_flags))
+    unique_bases = set(ch_bases)
+    comparison_basis = next(iter(unique_bases)) if len(unique_bases) == 1 else "mixed"
 
     cv_envelopes: list[dict[str, Any]] = []
     any_cv_out_of_band = False
@@ -1329,7 +2070,7 @@ def audit_discrete_write_panel_order(
         )
 
     written_excluded = bool(identical_logged_path and any_cv_out_of_band)
-    if not bool(q["all_channels_have_legal_grid_point"]):
+    if not all_legal:
         written_status = "cannot_issue_no_legal_grid_point"
     elif written_excluded:
         written_status = "excluded_identical_logged_path_out_of_band"
@@ -1345,8 +2086,7 @@ def audit_discrete_write_panel_order(
         j_act = writable_indices[0]
         # Only comparable if all non-writable channels match the logged constant hold
         other_match = all(
-            abs(float(q["u_continuous_proposed"][k]) - float(u_log_min[k])) <= 1e-12
-            and abs(float(u_log_max[k]) - float(u_log_min[k])) <= 1e-12
+            ch_match_flags[k] and ch_constant_flags[k]
             for k in range(n_mv)
             if k != j_act
         )
@@ -1365,10 +2105,17 @@ def audit_discrete_write_panel_order(
 
     return {
         "panel_quantization": q,
+        "u_raw_proposed": q["u_raw_proposed"],
         "u_continuous_proposed": q["u_continuous_proposed"],
         "u_written_legal": q["u_written_legal"],
         "u_confirmed_command": q["u_confirmed_command"],
         "u_actual_receipt": q["u_actual_receipt"],
+        "native_code_prev": q["native_code_prev"],
+        "native_code_written": q["native_code_written"],
+        "native_code_confirmed": q["native_code_confirmed"],
+        "native_code_actual_receipt": q["native_code_actual_receipt"],
+        "change_reasons": q["change_reasons"],
+        "comparison_basis": comparison_basis,
         "receipt_status": q["receipt_status"],
         "logged_u_is_constant": logged_constant,
         "identical_logged_path": identical_logged_path,
