@@ -283,16 +283,26 @@ def test_352_comment2_coscaled_span_slew_contract_and_permutation():
     assert torch.equal(d1["lo"], d1["prior_lo"]) and torch.equal(d1["hi"], d1["prior_hi"])
     assert all(x <= -1.0 for x in d1["lo"].tolist()) and all(x >= 1.0 for x in d1["hi"].tolist())
 
-    # 2. Explicit mv_frame_id OR build_obs(stamp_frame_ids=True): unit 0 certified ~0.5, unit 1 reset to [-1, 1]!
-    for stamp, auto in ((True, False), (False, True)):
-        s2, d2, _ = run_game("normalized", stamp=stamp, auto_stamp=auto)
-        assert s2.n_xy_rows.tolist() == [3.0, 0.0]
-        assert s2.coord_epoch.tolist() == [0, 1]
-        assert s2.coord_contract_certified.tolist() == [True, True]
-        assert d2["valid"].tolist() == [True, True]
-        assert abs(float(d2["lo"][0].item()) - 0.5) < 1e-12
-        assert abs(float(d2["hi"][0].item()) - 0.5) < 1e-12
-        assert float(d2["lo"][1].item()) <= -1.0 and float(d2["hi"][1].item()) >= 1.0
+    # 2. Explicit mv_frame_id + cv_frame_id OR build_obs(stamp_frame_ids=True) OR mv_frame_id + norm_cv_scale_fixed:
+    # unit 0 certified ~0.5, unit 1 reset to [-1, 1]!
+    for stamp, auto, cv_fix in ((True, False, True), (False, True, False)):
+        s2, d2, _ = run_game("normalized", stamp=stamp, auto_stamp=auto, fixed_pledge=False)
+        if cv_fix:
+            # With mv_frame_id ONLY (no cv_frame_id, no norm_cv_scale_fixed), MV is certified & unit 1 resets,
+            # while joint I/O certification refuses until CV is also certified (#356)!
+            assert s2.n_xy_rows.tolist() == [3.0, 0.0]
+            assert s2.coord_epoch.tolist() == [0, 1]
+            assert s2.mv_coord_certified.tolist() == [True, True]
+            assert s2.cv_coord_certified.tolist() == [False, False]
+            assert d2["valid"].tolist() == [False, False]
+        else:
+            assert s2.n_xy_rows.tolist() == [3.0, 0.0]
+            assert s2.coord_epoch.tolist() == [0, 1]
+            assert s2.coord_contract_certified.tolist() == [True, True]
+            assert d2["valid"].tolist() == [True, True]
+            assert abs(float(d2["lo"][0].item()) - 0.5) < 1e-12
+            assert abs(float(d2["hi"][0].item()) - 0.5) < 1e-12
+            assert float(d2["lo"][1].item()) <= -1.0 and float(d2["hi"][1].item()) >= 1.0
 
     # 3. Physical units: both units certified with exact 0.5 and 0.25!
     s3, d3, _ = run_game("physical", stamp=False)
@@ -455,4 +465,114 @@ def test_354_comment1_update_counter_zero_weight_decay_and_jeannerod_rump_mode()
             assert float(r_jr["lo"].item()) > 0.37 and float(r_jr["hi"].item()) < 0.38
         else:
             assert bool(r_jr["valid"].item()) is False and bool(r_jr["numerically_unresolved"].item()) is True
+
+
+def test_356_joint_cv_mv_cert_high_int64_swapped_order_and_snapshot_epoch():
+    """Verify #356: mv_only refuses joint I/O cert on co-scaled CV; full 64-bit signed int64 frames; snapshot/restore epochs."""
+    torch.set_num_threads(1)
+    net = _make_small_net(349)
+    u = torch.ones(2, 1)
+    z = 0.0 * u
+
+    def run_356(tag: str, *, swap: bool = False, mode: str = "normalized", fixed: bool = False):
+        ctl = AIOM3Controller(
+            net, device=torch.device("cpu"), amp=False,
+            track_phys_moments=True, phys_decay=1.0, phys_fir_lags=1,
+            norm_scale_fixed=fixed,
+        )
+        ctl.reset(SimpleNamespace(units=mode))
+        p = 0.0
+        same = 0
+        snap_k2 = None
+        for k, y in enumerate((0.0, 0.25, 0.0, 0.0)):
+            scale = u.clone()
+            if k == 3:
+                scale[0 if swap else 1] = 2.0
+            opt: dict = {}
+            if tag == "both":
+                opt["stamp_frame_ids"] = True
+            if tag in ("mv_only", "ids", "high_word", "neg64"):
+                opt["mv_frame_id"] = torch.full_like(u, -1 if tag == "neg64" else 0, dtype=torch.long)
+            if tag == "ids":
+                opt["cv_frame_id"] = (scale == 2.0).long()
+            elif tag == "high_word":
+                opt["cv_frame_id"] = (scale == 2.0).long() * (1 << 32)
+            elif tag == "neg64":
+                opt["cv_frame_id"] = torch.where(
+                    scale == 2.0,
+                    torch.full_like(u, -(1 << 62), dtype=torch.long),
+                    torch.full_like(u, -1, dtype=torch.long),
+                )
+            obs = build_obs(
+                y=y * u, prev_y=p * u, target=z, prev_target=z,
+                lo=-scale, hi=scale, scale=scale, tol=scale, cv_mask=u, cv_is_tracked=u,
+                cv_is_zone=z, cv_is_dv=z, cv_known=u, cv_age=z, cv_priority=u,
+                u=y * u, prev_u=p * u, u_lo=-u, u_hi=u, slew=0.5 * u,
+                mv_mask=u, pairing=u[:, :, None], gain_sign=u, dt=u[:, 0], units=mode,
+                mv_achieved=y * u, mv_prev_achieved=p * u, mv_sat=z, mv_confirmed=u,
+                mv_ach_known=u, mv_prev_ach_known=u if k else z, **opt,
+            )
+            if tag in ("mv_only", "none") and mode == "normalized":
+                for key, arr in obs.items():
+                    assert torch.equal(arr[0], arr[1]), key
+                    same += 1
+            ctl.act(obs)
+            if k == 2:
+                snap_k2 = ctl.snapshot_state()
+            p = y
+        s = ctl.get_phys_moments()
+        assert s is not None
+        v = 0.5 * u
+        a = v.double() * 8.0
+        d = evaluate_cache_directional_interval(
+            s, z[:, :, None], u, v, a, a_lo=-a, rho=2.0, sigma=0.0, expected_epoch=s.coord_epoch,
+        )
+        return ctl, s, d, same, snap_k2, obs
+
+    for swap in (False, True):
+        clean_i = 1 if swap else 0
+        mut_i = 0 if swap else 1
+
+        # 1. mv_only & none: refuse joint I/O certification (never certify 0.50 when true is 0.25!)
+        for tag, exp_eq, exp_mv_c in (("mv_only", 132, True), ("none", 128, False)):
+            _, s, d, eq, _, _ = run_356(tag, swap=swap)
+            assert eq == exp_eq
+            assert s.mv_coord_certified.tolist() == [exp_mv_c, exp_mv_c]
+            assert s.cv_coord_certified.tolist() == [False, False]
+            assert s.coord_contract_certified.tolist() == [False, False]
+            assert d["valid"].tolist() == [False, False]
+            assert d["can_contract"].tolist() == [False, False]
+            assert all(x <= -1.0 for x in d["lo"].tolist()) and all(x >= 1.0 for x in d["hi"].tolist())
+
+        # 2. ids, both (stamp_frame_ids=True), high_word (2^32), neg64 (-1 -> -2^62):
+        # ALL isolate mutated unit cleanly (rows=0, epoch=1, valid=True, can_contract=False) and keep clean unit ~0.5!
+        for tag in ("ids", "both", "high_word", "neg64"):
+            ctl, s, d, _, snap_k2, last_obs = run_356(tag, swap=swap)
+            assert float(s.n_xy_rows[clean_i].item()) == 3.0
+            assert float(s.n_xy_rows[mut_i].item()) == 0.0
+            assert int(s.coord_epoch[clean_i].item()) == 0
+            assert int(s.coord_epoch[mut_i].item()) == 1
+            assert d["valid"].tolist() == [True, True]
+            assert bool(d["can_contract"][clean_i].item()) is True
+            assert bool(d["can_contract"][mut_i].item()) is False
+            assert abs(float(d["lo"][clean_i].item()) - 0.5) < 1e-12
+            assert abs(float(d["hi"][clean_i].item()) - 0.5) < 1e-12
+            assert float(d["lo"][mut_i].item()) <= -1.0 and float(d["hi"][mut_i].item()) >= 1.0
+
+            # Verify per-unit epoch & external 64-bit frame state survive snapshot/restore identically!
+            ctl.restore_state(snap_k2)
+            s_k2 = ctl.get_phys_moments()
+            assert s_k2 is not None and s_k2.coord_epoch.tolist() == [0, 0]
+            ctl.act(last_obs)
+            s_re = ctl.get_phys_moments()
+            assert s_re is not None
+            assert torch.equal(s_re.coord_epoch, s.coord_epoch)
+            assert torch.equal(s_re.n_xy_rows, s.n_xy_rows)
+
+    # 3. Positive controls: physical units and explicit norm_scale_fixed=True certify when coordinates are fixed
+    _, s_p, d_p, _, _, _ = run_356("none", swap=False, mode="physical")
+    assert s_p.coord_contract_certified.tolist() == [True, True]
+    assert d_p["valid"].tolist() == [True, True] and d_p["can_contract"].tolist() == [True, True]
+    assert abs(float(d_p["lo"][0].item()) - 0.5) < 1e-12 and abs(float(d_p["lo"][1].item()) - 0.5) < 1e-12
+
 
