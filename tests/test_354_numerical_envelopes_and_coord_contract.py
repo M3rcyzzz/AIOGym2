@@ -14,8 +14,10 @@ from aio.m3_net import (
     AIOM3Net,
     evaluate_cache_directional_interval,
     evaluate_exact_rows_directional_interval,
+    evaluate_rescaled_cache_interval,
     evaluate_scalar_directional_interval,
     init_phys_second_moment_cache,
+    propose_optimal_witness_scale,
     transform_phys_second_moments,
     update_phys_second_moment_step,
 )
@@ -359,3 +361,98 @@ def test_352_comment2_coscaled_span_slew_contract_and_permutation():
             assert torch.equal(obs_st["mv_frame_id"], expected_mv_st[:, mperm])
         else:
             assert np.array_equal(obs_st["mv_frame_id"], expected_mv_st[:, mperm])
+
+
+def test_349_comment4_rank1_partial_identifiability_and_optimal_witness_scale():
+    """Verify #349 c4: rank-1 mixed row X=(3/4,1), y=1 certifies h2 >= 3/5 - 3*sqrt(7)/20 ~ 0.2031373 via alpha*."""
+    torch.set_num_threads(1)
+    f = lambda x: torch.tensor([x], dtype=torch.float64)
+    q = f([1.0])
+    mv = f([1.0, 1.0])
+    v = f([0.0, 1.0])
+    A0 = f([[0.0, 0.0]])
+    s = init_phys_second_moment_cache(1, 1, 2)
+    for x, y in [([0.0, 0.0], 0.0), ([0.75, 1.0], 1.0)]:
+        s = update_phys_second_moment_step(
+            s, dx_real=f(x), dx_valid=mv, mv_mask=mv, y_meas=q * y,
+            cv_known=q, cv_age_steps=q * 0.0, cv_mask=q,
+        )
+    assert int(torch.linalg.matrix_rank(s.C_xy[0]).item()) == 1
+    assert float(s.n_xy_rows[0].item()) == 1.0
+
+    # Min-residual projection alpha=16/25 yields lo <= 0 (misses tariff=0.04)
+    r_proj = evaluate_cache_directional_interval(
+        s, A0, q, v, v * 0.0, a_lo=-(16.0 / 25.0) * v, rho=1.0, sigma=1.0 / 16.0,
+    )
+    assert float(r_proj["lo"].item()) <= 1e-12
+
+    # Closed-form optimal scale alpha* from ANY positive multiple of -v recovers exact global support 3/5 - 3*sqrt(7)/20!
+    exact_lo = 0.6 - 3.0 * (7.0 ** 0.5) / 20.0
+    r_rescaled = evaluate_rescaled_cache_interval(
+        s, A0, q, v, a_hi=v, a_lo=-v, rho=1.0, sigma=1.0 / 16.0, expected_epoch=s.coord_epoch,
+    )
+    assert bool(r_rescaled["valid"].item()) is True
+    assert bool(r_rescaled["can_contract"].item()) is True
+    assert abs(float(r_rescaled["lo"].item()) - exact_lo) < 1e-11
+    assert float(r_rescaled["lo"].item()) <= exact_lo  # outward-rounded strictly conservative!
+    assert abs(float(r_rescaled["hi"].item()) - 1.0) < 1e-11
+    assert float(r_rescaled["lo"].item()) > 0.04  # certifies profitable at tariff 0.04
+    assert float(r_rescaled["lo"].item()) < 0.25  # refuses certification at tariff 0.25 (h=(63/65, 16/65) loses)
+
+    # Also works identically with Jeannerod-Rump diagonal bound mode (no R matrix storage needed)
+    r_jr = evaluate_rescaled_cache_interval(
+        s, A0, q, v, a_hi=v, a_lo=-v, rho=1.0, sigma=1.0 / 16.0,
+        use_jeannerod_rump=True, expected_epoch=s.coord_epoch,
+    )
+    assert bool(r_jr["valid"].item()) is True
+    assert abs(float(r_jr["lo"].item()) - exact_lo) < 1e-11
+    assert float(r_jr["lo"].item()) <= exact_lo
+
+
+def test_354_comment1_update_counter_zero_weight_decay_and_jeannerod_rump_mode():
+    """Verify #354 c1: n_xy_updates counts zero-weight decay steps; Jeannerod-Rump diagonal bound resolves k=18 & rejects k=24,26."""
+    torch.set_num_threads(1)
+    # 1. Zero-weight decay steps MUST still increment n_xy_updates (unlike decayed n_xy_rows!)
+    s_dec = init_phys_second_moment_cache(1, 1, 1, decay=0.9)
+    one = torch.ones((1, 1), dtype=torch.float64)
+    zero = torch.zeros((1, 1), dtype=torch.float64)
+    s_dec = update_phys_second_moment_step(
+        s_dec, dx_real=zero, dx_valid=zero, mv_mask=one, y_meas=zero, cv_known=one, cv_age_steps=zero, cv_mask=one,
+    )
+    s_dec = update_phys_second_moment_step(
+        s_dec, dx_real=one, dx_valid=one, mv_mask=one, y_meas=one, cv_known=one, cv_age_steps=zero, cv_mask=one,
+    )
+    assert int(s_dec.n_xy_updates.item()) == 1 and float(s_dec.n_xy_rows.item()) == 1.0
+    # 5 subsequent zero-weight decay ticks shrink n_xy_rows but MUST increment n_xy_updates to 6!
+    for step in range(5):
+        s_dec = update_phys_second_moment_step(
+            s_dec, dx_real=zero, dx_valid=one, mv_mask=one, y_meas=one, cv_known=one, cv_age_steps=zero, cv_mask=one,
+            row_weight=torch.zeros((1,), dtype=torch.float64),
+        )
+    assert int(s_dec.n_xy_updates.item()) == 6
+    assert float(s_dec.n_xy_rows.item()) < 0.65
+
+    # 2. Jeannerod-Rump diagonal bound on k=18 (contracts tightly around 3/8), k=24 & k=26 (rejects safely to [-1, 1])
+    both = torch.ones((1, 2), dtype=torch.float64)
+    A0 = torch.zeros((1, 1, 2), dtype=torch.float64)
+    v = torch.tensor([[0.0, 1.0]], dtype=torch.float64)
+    for k in (18, 24, 26):
+        z = 2.0 ** (-k)
+        s = init_phys_second_moment_cache(1, 1, 2)
+        for dx, y in [([0.0, 0.0], 0.0), ([1.0, 1.0], 7.0 / 8.0), ([0.0, z], 7.0 / 8.0 + 3.0 * z / 8.0)]:
+            s = update_phys_second_moment_step(
+                s, dx_real=torch.tensor([dx], dtype=torch.float64), dx_valid=both, mv_mask=both,
+                y_meas=one * y, cv_known=one, cv_age_steps=zero, cv_mask=one,
+            )
+        a = torch.tensor([[-1.0, 1.0]], dtype=torch.float64) / (z * z)
+        r_jr = evaluate_cache_directional_interval(
+            s, A0, one, v, a, a_lo=-a, rho=1.0, sigma=2.0 ** (-34), use_jeannerod_rump=True,
+        )
+        assert float(r_jr["lo"].item()) <= 3.0 / 8.0 <= float(r_jr["hi"].item())
+        assert float(r_jr["lo"].item()) <= 7.0 / 16.0
+        if k == 18:
+            assert bool(r_jr["valid"].item()) is True and bool(r_jr["can_contract"].item()) is True
+            assert float(r_jr["lo"].item()) > 0.37 and float(r_jr["hi"].item()) < 0.38
+        else:
+            assert bool(r_jr["valid"].item()) is False and bool(r_jr["numerically_unresolved"].item()) is True
+
