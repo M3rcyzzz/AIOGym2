@@ -60,9 +60,11 @@ from aio.m2_net import (
     GaplessPairCache,
     LatentMPCPlannerM2,
     NeuralPipelineMemoryM2,
+    NonFiniteObservationError,
     PipeRingCache,
     _clean_state_dict_m2,
     _expand_gapless_pair_to_dual,
+    check_encoded_obs_finite,
     _expand_gru_h_to_dual,
     _expand_layer_cache_to_dual,
     _pad_and_place_mv_slots,
@@ -4740,6 +4742,8 @@ class AIOM3Controller:
         norm_scale_fixed: bool = False,
         norm_mv_scale_fixed: Optional[bool] = None,
         norm_cv_scale_fixed: Optional[bool] = None,
+        strict_finite: Optional[bool] = None,
+        strict_output_finite: bool = False,
     ) -> None:
         self.net = net
         self.device = device if device is not None else next(net.parameters()).device
@@ -4747,6 +4751,8 @@ class AIOM3Controller:
         self.max_batch = max_batch
         self.sync_every = max(0, int(sync_every))
         self.physical_slots = bool(physical_slots)
+        self.strict_finite: bool = (self.device.type != "cuda") if strict_finite is None else bool(strict_finite)
+        self.strict_output_finite: bool = bool(strict_output_finite)
         self.track_phys_moments = bool(track_phys_moments)
         self.phys_fir_lags = max(1, int(phys_fir_lags))
         self.phys_decay = float(phys_decay)
@@ -4899,11 +4905,28 @@ class AIOM3Controller:
     def act(self, obs: Obs) -> torch.Tensor:
         ref = obs["cv_value"]
         out_dev = ref.device if isinstance(ref, torch.Tensor) else self.device
+        eff_units = self._units
+        if eff_units is None and isinstance(obs, Mapping) and obs.get("units") in ("physical", "normalized"):
+            eff_units = str(obs["units"])
         use_nom = getattr(self.net, "slew_coord_version", SLEW_COORD_CAPPED_V1) == SLEW_COORD_NOMINAL_V2
         cv_f, mv_f, pair, cm, mm, s_sign, dual_mv, pair_is_signed = encode_public_obs_m2_dual(
-            obs, self._prev_act, device=self.device, dtype=torch.float32, units=self._units,
+            obs, self._prev_act, device=self.device, dtype=torch.float32, units=eff_units,
             mv_dim=self.net.d_mv_in, use_nominal_slew=use_nom,
         )
+        if self.strict_finite:
+            _unb = cv_f.ndim == 2
+            prev_bad = self._prev_act is not None and not bool(torch.isfinite(self._prev_act).all().item())
+            check_encoded_obs_finite(
+                obs,
+                cv_f[None] if _unb else cv_f,
+                mv_f[None] if _unb else mv_f,
+                pair[None] if _unb else pair,
+                cm[None] if _unb else cm,
+                mm[None] if _unb else mm,
+                s_sign[None] if _unb else s_sign,
+                dual_mv[None] if _unb else dual_mv,
+                ignore_prev_act_cols=prev_bad,
+            )
         has_explicit_meas = obs.get("cv_meas") is not None
         cv_val_obs_t = torch.as_tensor(obs["cv_value"], device=self.device, dtype=torch.float32)
         cv_band_obs_t = torch.as_tensor(obs["cv_band"], device=self.device, dtype=torch.float32).clamp_min(1e-12)
@@ -5214,9 +5237,11 @@ class AIOM3Controller:
         else:
             eff_max_b = B
 
+        next_state = self._state
+        next_states = self._states
         with torch.amp.autocast(device_type=self.device.type, dtype=torch.bfloat16, enabled=self.amp):
             if B <= eff_max_b:
-                mu, _, _, _, _, self._state = self.net.forward_step(
+                mu, _, _, _, _, next_state = self.net.forward_step(
                     cv_f, mv_f, pair, cm, mm, self._state,
                     dual_mv=dual_mv, pair_is_signed=pair_is_signed,
                     canonical_sign=s_sign, force_dual=self.physical_slots,
@@ -5228,14 +5253,14 @@ class AIOM3Controller:
                 )
             else:
                 n_chunks = (B + eff_max_b - 1) // eff_max_b
-                if len(self._states) != n_chunks:
-                    self._states = [None] * n_chunks
+                cur_states = self._states if len(self._states) == n_chunks else [None] * n_chunks
+                next_states = [None] * n_chunks
                 mus = []
                 for ci in range(n_chunks):
                     b0 = ci * eff_max_b
                     b1 = min(b0 + eff_max_b, B)
                     mu_c, _, _, _, _, st_c = self.net.forward_step(
-                        cv_f[b0:b1], mv_f[b0:b1], pair[b0:b1], cm[b0:b1], mm[b0:b1], self._states[ci],
+                        cv_f[b0:b1], mv_f[b0:b1], pair[b0:b1], cm[b0:b1], mm[b0:b1], cur_states[ci],
                         dual_mv=dual_mv[b0:b1], pair_is_signed=pair_is_signed,
                         canonical_sign=s_sign[b0:b1], force_dual=self.physical_slots,
                         freeze_belief=self._freeze_belief,
@@ -5250,9 +5275,21 @@ class AIOM3Controller:
                         cv_sched_tau_steps=(cv_st_t[b0:b1] if cv_st_t is not None else None),
                         cv_sched_valid=(cv_sv_t[b0:b1] if cv_sv_t is not None else None),
                     )
-                    self._states[ci] = st_c
+                    next_states[ci] = st_c
                     mus.append(mu_c)
                 mu = torch.cat(mus, dim=0)
+
+        a_can = torch.tanh(mu.float()) * mm
+        a_pub = a_can * s_sign
+        if self.strict_output_finite and not bool(torch.isfinite(a_pub).all().item()):
+            raise NonFiniteObservationError(
+                "Blocked non-finite controller output before committing session state or sending to actuator",
+                offending_fields=("controller_output",),
+            )
+        if B <= eff_max_b:
+            self._state = next_state
+        else:
+            self._states = next_states
 
         if self.track_phys_moments:
             B_pm, ncv_pm = int(cm.shape[0]), int(cm.shape[1])
@@ -5464,8 +5501,6 @@ class AIOM3Controller:
         self._step_cnt += 1
         if self.device.type == "cuda" and self.sync_every > 0 and (self._step_cnt % self.sync_every == 0):
             torch.cuda.synchronize(self.device)
-        a_can = torch.tanh(mu.float()) * mm
-        a_pub = a_can * s_sign
         res = a_pub[0] if unbatched else a_pub
         self._prev_act = res.detach().clone()
         return res.to(out_dev) if res.device != out_dev else res.clone()

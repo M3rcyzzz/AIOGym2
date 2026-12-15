@@ -2252,6 +2252,185 @@ class AIOM2Net(nn.Module):
 # ==============================================================================
 # 8. Standalone Zero-Leakage Deployment Controller (`AIOM2Controller`)
 # ==============================================================================
+class NonFiniteObservationError(ValueError):
+    """Raised BEFORE stateful forward pass when an active observation field or output is non-finite (#386)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        offending_fields: Sequence[str] = (),
+        bad_batch_indices: Sequence[int] = (),
+    ) -> None:
+        super().__init__(message)
+        self.offending_fields: tuple[str, ...] = tuple(str(x) for x in offending_fields)
+        self.bad_batch_indices: tuple[int, ...] = tuple(int(i) for i in bad_batch_indices)
+
+
+def _diagnose_nonfinite_obs(
+    obs: Mapping[str, Any],
+    cm: torch.Tensor,
+    mm: torch.Tensor,
+    cv_f: torch.Tensor,
+    mv_f: torch.Tensor,
+    pair: torch.Tensor,
+    s_sign: torch.Tensor,
+    dual_mv: Optional[torch.Tensor] = None,
+) -> tuple[list[str], list[int]]:
+    """Identify offending raw observation fields & batch indices when encoded active tensors are non-finite."""
+    B = int(cm.shape[0])
+    cm_b = cm > 0.5
+    mm_b = mm > 0.5
+    offending: list[str] = []
+    bad_batches: set[int] = set()
+
+    def _as_2d(val: Any, expect_n: int) -> Optional[torch.Tensor]:
+        if val is None:
+            return None
+        t = torch.as_tensor(val, dtype=torch.float32)
+        if t.ndim == 0:
+            t = t.reshape(1, 1).expand(B, expect_n)
+        elif t.ndim == 1:
+            if int(t.shape[0]) == expect_n:
+                t = t[None].expand(B, expect_n)
+            elif int(t.shape[0]) == B:
+                t = t[:, None].expand(B, expect_n)
+            else:
+                return None
+        elif t.ndim == 2 and int(t.shape[0]) == B and int(t.shape[1]) == expect_n:
+            pass
+        else:
+            return None
+        return t
+
+    ncv, nmv = int(cm.shape[1]), int(mm.shape[1])
+    kn_t = _as_2d(obs.get("cv_known"), ncv)
+    kn_b = (kn_t > 0.5) if kn_t is not None else torch.ones((B, ncv), dtype=torch.bool)
+    kn_fin = torch.isfinite(kn_t) if kn_t is not None else torch.ones((B, ncv), dtype=torch.bool)
+    cm_cpu = cm_b.detach().cpu()
+    mm_cpu = mm_b.detach().cpu()
+
+    if kn_t is not None:
+        bad_kn = (~kn_fin) & cm_cpu
+        if bool(bad_kn.any().item()):
+            for b_idx, c_idx in bad_kn.nonzero(as_tuple=False).tolist():
+                bad_batches.add(int(b_idx))
+                offending.append(f"cv_known[{c_idx}]" if B == 1 else f"batch[{b_idx}].cv_known[{c_idx}]")
+
+    for k in ("cv_value", "cv_prev"):
+        t = _as_2d(obs.get(k), ncv)
+        if t is None:
+            continue
+        # Only active & known CVs enter (y - tgt) and (y - prev_y)
+        bad = (~torch.isfinite(t)) & cm_cpu & kn_b & kn_fin
+        if bool(bad.any().item()):
+            for b_idx, c_idx in bad.nonzero(as_tuple=False).tolist():
+                bad_batches.add(int(b_idx))
+                tag = f"{k}[{c_idx}] (cv_known=1)"
+                offending.append(tag if B == 1 else f"batch[{b_idx}].{tag}")
+
+    for k in ("cv_target", "cv_prev_target", "cv_lo", "cv_hi", "cv_band", "cv_tol", "cv_age", "cv_priority"):
+        t = _as_2d(obs.get(k), ncv)
+        if t is None:
+            continue
+        bad = (~torch.isfinite(t)) & cm_cpu
+        if bool(bad.any().item()):
+            for b_idx, c_idx in bad.nonzero(as_tuple=False).tolist():
+                bad_batches.add(int(b_idx))
+                offending.append(f"{k}[{c_idx}]" if B == 1 else f"batch[{b_idx}].{k}[{c_idx}]")
+
+    for k in ("mv_pos", "mv_prev_pos", "mv_lo", "mv_hi", "mv_slew", "gain_sign"):
+        t = _as_2d(obs.get(k), nmv)
+        if t is None:
+            continue
+        bad = (~torch.isfinite(t)) & mm_cpu
+        if bool(bad.any().item()):
+            for b_idx, m_idx in bad.nonzero(as_tuple=False).tolist():
+                bad_batches.add(int(b_idx))
+                offending.append(f"{k}[{m_idx}]" if B == 1 else f"batch[{b_idx}].{k}[{m_idx}]")
+
+    dt_raw = obs.get("dt")
+    if dt_raw is not None:
+        dt_t = torch.as_tensor(dt_raw, dtype=torch.float32).reshape(-1)
+        if not bool(torch.isfinite(dt_t).all().item()):
+            offending.append("dt")
+            for bi in range(B):
+                if bi < dt_t.numel() and not bool(torch.isfinite(dt_t[bi]).item()):
+                    bad_batches.add(bi)
+                elif dt_t.numel() == 1:
+                    bad_batches.add(bi)
+
+    # Catch any remaining non-finite active encoded tensor entries
+    cv_bad = ((~torch.isfinite(cv_f)).any(dim=-1) & cm_b).detach().cpu()
+    mv_bad = ((~torch.isfinite(mv_f)).any(dim=-1) & mm_b).detach().cpu()
+    pair_mask = cm_b[:, :, None] & mm_b[:, None, :]
+    pair_bad = ((~torch.isfinite(pair)) & pair_mask).detach().cpu()
+    sign_bad = ((~torch.isfinite(s_sign)) & mm_b).detach().cpu()
+    for b_idx in range(B):
+        if (
+            bool(cv_bad[b_idx].any().item())
+            or bool(mv_bad[b_idx].any().item())
+            or bool(pair_bad[b_idx].any().item())
+            or bool(sign_bad[b_idx].any().item())
+            or (dual_mv is not None and bool(((~torch.isfinite(dual_mv[b_idx])) & mm_b[b_idx]).any().item()))
+        ):
+            bad_batches.add(int(b_idx))
+    if not offending:
+        if bool(cv_bad.any().item()):
+            offending.append("encoded_cv_feat")
+        if bool(mv_bad.any().item()):
+            offending.append("encoded_mv_feat")
+        if bool(pair_bad.any().item()):
+            offending.append("pairing")
+        if bool(sign_bad.any().item()):
+            offending.append("gain_sign")
+        if dual_mv is not None and not bool(torch.isfinite(dual_mv).all().item()):
+            offending.append("dual_mv")
+    return offending, sorted(bad_batches)
+
+
+def check_encoded_obs_finite(
+    obs: Mapping[str, Any],
+    cv_f: torch.Tensor,
+    mv_f: torch.Tensor,
+    pair: torch.Tensor,
+    cm: torch.Tensor,
+    mm: torch.Tensor,
+    s_sign: torch.Tensor,
+    dual_mv: Optional[torch.Tensor] = None,
+    *,
+    ignore_prev_act_cols: bool = False,
+) -> None:
+    """Raise `NonFiniteObservationError` BEFORE mutating recurrent state if any active feature is non-finite (#386)."""
+    cm_b = cm > 0.5
+    mm_b = mm > 0.5
+    pair_m = cm_b[:, :, None] & mm_b[:, None, :]
+    if ignore_prev_act_cols and int(mv_f.shape[-1]) >= 10:
+        # When an earlier forward pass with corrupted weights emitted NaN prev_act (strict_output_finite=False,
+        # e.g. #278 NaN-checkpoint eligibility audit), still validate all obs-derived MV features while skipping
+        # only columns 2 (pa_can) and 9 (act_slip) that depend on internal prev_act.
+        obs_mv_cols = [c for c in range(int(mv_f.shape[-1])) if c not in (2, 9)]
+        mv_chk = mv_f[..., obs_mv_cols]
+    else:
+        mv_chk = mv_f
+    ok = (
+        bool((torch.isfinite(cv_f) | (~cm_b[:, :, None])).all().item())
+        and bool((torch.isfinite(mv_chk) | (~mm_b[:, :, None])).all().item())
+        and bool((torch.isfinite(pair) | (~pair_m)).all().item())
+        and bool((torch.isfinite(s_sign) | (~mm_b)).all().item())
+        and (dual_mv is None or bool((torch.isfinite(dual_mv) | (~mm_b)).all().item()))
+    )
+    if ok:
+        return
+    offending, bad_batches = _diagnose_nonfinite_obs(obs, cm, mm, cv_f, mv_chk, pair, s_sign, dual_mv)
+    raise NonFiniteObservationError(
+        "Refused non-finite active observation before stateful forward pass "
+        f"(session state preserved); offending fields: {', '.join(offending)}",
+        offending_fields=offending,
+        bad_batch_indices=bad_batches,
+    )
+
+
 class AIOM2Controller:
     """Zero-leakage public controller wrapper for `AIOM2Net` (deterministic `tanh(mu)` at deploy)."""
 
@@ -2264,6 +2443,8 @@ class AIOM2Controller:
         max_batch: Optional[int] = None,
         sync_every: int = 16,
         physical_slots: bool = False,
+        strict_finite: Optional[bool] = None,
+        strict_output_finite: bool = False,
     ) -> None:
         self.net = net
         self.device = device if device is not None else next(net.parameters()).device
@@ -2271,26 +2452,37 @@ class AIOM2Controller:
         self.max_batch = max_batch
         self.sync_every = max(0, int(sync_every))
         self.physical_slots = bool(physical_slots)
+        # Default True on CPU deployment/tests to prevent NaN-input state poisoning (#386);
+        # False by default on CUDA to avoid GPU-CPU syncs in high-throughput bench rollouts
+        # (CUDA live services may pass strict_finite=True explicitly).
+        self.strict_finite: bool = (self.device.type != "cuda") if strict_finite is None else bool(strict_finite)
+        # Optional output guard (kept False by default so dev-val checkpoint audits like #278 can
+        # observe NaN weights and mark checkpoints ineligible; SafeControllerSession always blocks
+        # non-finite actions before equipment delivery).
+        self.strict_output_finite: bool = bool(strict_output_finite)
         self._state: Optional[PolicyStateM2] = None
         self._states: list[Optional[PolicyStateM2]] = []
         self._prev_act: Optional[torch.Tensor] = None
         self._step_cnt: int = 0
         self._units: Optional[str] = None
 
-    def reset(self, spec: PublicSpec) -> None:
+    def reset(self, spec: Optional[PublicSpec] = None) -> None:
         self._state = None
         self._states = []
         self._prev_act = None
         self._step_cnt = 0
-        self._units = getattr(spec, "units", None)
+        self._units = getattr(spec, "units", None) if spec is not None else None
 
     @torch.no_grad()
     def act(self, obs: Obs) -> torch.Tensor:
         ref = obs["cv_value"]
         out_dev = ref.device if isinstance(ref, torch.Tensor) else self.device
+        eff_units = self._units
+        if eff_units is None and isinstance(obs, Mapping) and obs.get("units") in ("physical", "normalized"):
+            eff_units = str(obs["units"])
         use_nom = getattr(self.net, "slew_coord_version", SLEW_COORD_CAPPED_V1) == SLEW_COORD_NOMINAL_V2
         cv_f, mv_f, pair, cm, mm, s_sign, dual_mv, pair_is_signed = encode_public_obs_m2_dual(
-            obs, self._prev_act, device=self.device, dtype=torch.float32, units=self._units,
+            obs, self._prev_act, device=self.device, dtype=torch.float32, units=eff_units,
             use_nominal_slew=use_nom,
         )
         unbatched = cv_f.ndim == 2
@@ -2298,6 +2490,12 @@ class AIOM2Controller:
             cv_f, mv_f, pair, cm, mm, s_sign, dual_mv = (
                 cv_f[None], mv_f[None], pair[None], cm[None], mm[None], s_sign[None], dual_mv[None]
             )
+        if self.strict_finite:
+            prev_bad = self._prev_act is not None and not bool(torch.isfinite(self._prev_act).all().item())
+            check_encoded_obs_finite(
+                obs, cv_f, mv_f, pair, cm, mm, s_sign, dual_mv, ignore_prev_act_cols=prev_bad
+            )
+
         B, ncv = int(cv_f.shape[0]), int(cv_f.shape[1])
         if self.max_batch is not None:
             eff_max_b = max(1, int(self.max_batch))
@@ -2306,35 +2504,46 @@ class AIOM2Controller:
         else:
             eff_max_b = B
 
+        next_state = self._state
+        next_states = self._states
         with torch.amp.autocast(device_type=self.device.type, dtype=torch.bfloat16, enabled=self.amp):
             if B <= eff_max_b:
-                mu, _, _, _, _, self._state = self.net.forward_step(
+                mu, _, _, _, _, next_state = self.net.forward_step(
                     cv_f, mv_f, pair, cm, mm, self._state,
                     dual_mv=dual_mv, pair_is_signed=pair_is_signed,
                     canonical_sign=s_sign, force_dual=self.physical_slots,
                 )
             else:
                 n_chunks = (B + eff_max_b - 1) // eff_max_b
-                if len(self._states) != n_chunks:
-                    self._states = [None] * n_chunks
+                cur_states = self._states if len(self._states) == n_chunks else [None] * n_chunks
+                next_states = [None] * n_chunks
                 mus = []
                 for ci in range(n_chunks):
                     b0 = ci * eff_max_b
                     b1 = min(b0 + eff_max_b, B)
                     mu_c, _, _, _, _, st_c = self.net.forward_step(
-                        cv_f[b0:b1], mv_f[b0:b1], pair[b0:b1], cm[b0:b1], mm[b0:b1], self._states[ci],
+                        cv_f[b0:b1], mv_f[b0:b1], pair[b0:b1], cm[b0:b1], mm[b0:b1], cur_states[ci],
                         dual_mv=dual_mv[b0:b1], pair_is_signed=pair_is_signed,
                         canonical_sign=s_sign[b0:b1], force_dual=self.physical_slots,
                     )
-                    self._states[ci] = st_c
+                    next_states[ci] = st_c
                     mus.append(mu_c)
                 mu = torch.cat(mus, dim=0)
 
+        a_can = torch.tanh(mu.float()) * mm
+        a_pub = a_can * s_sign
+        if self.strict_output_finite and not bool(torch.isfinite(a_pub).all().item()):
+            raise NonFiniteObservationError(
+                "Blocked non-finite controller output before committing session state or sending to actuator",
+                offending_fields=("controller_output",),
+            )
+        if B <= eff_max_b:
+            self._state = next_state
+        else:
+            self._states = next_states
         self._step_cnt += 1
         if self.device.type == "cuda" and self.sync_every > 0 and (self._step_cnt % self.sync_every == 0):
             torch.cuda.synchronize(self.device)
-        a_can = torch.tanh(mu.float()) * mm
-        a_pub = a_can * s_sign
         res = a_pub[0] if unbatched else a_pub
         self._prev_act = res.detach().clone()
         return res.to(out_dev) if res.device != out_dev else res.clone()
@@ -2441,11 +2650,13 @@ __all__ = [
     "MF_M2",
     "MF_M3",
     "NeuralPipelineMemoryM2",
+    "NonFiniteObservationError",
     "PipeRingCache",
     "PolicyStateM2",
     "SLEW_COORD_CAPPED_V1",
     "SLEW_COORD_NOMINAL_V2",
     "VALID_SLEW_COORD_VERSIONS",
+    "check_encoded_obs_finite",
     "clone_expand_policy_state_m2",
     "collapse_dual_mv_tensor",
     "encode_public_obs_m2",
