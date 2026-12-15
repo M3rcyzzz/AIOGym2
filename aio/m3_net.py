@@ -289,6 +289,10 @@ def resolve_aio_m3_policy_cfg(
         cfg["use_belief"] = False if from_checkpoint else True
     else:
         cfg["use_belief"] = bool(raw_use_belief)
+    raw_use_sched = cfg.get("use_schedule")
+    cfg["use_schedule"] = False if raw_use_sched is None else bool(raw_use_sched)
+    if "schedule_max_events" in cfg and cfg["schedule_max_events"] is not None:
+        cfg["schedule_max_events"] = int(cfg["schedule_max_events"])
     if "d_belief_node" in cfg and cfg["d_belief_node"] is not None:
         cfg["d_belief_node"] = int(cfg["d_belief_node"])
     if "d_belief_edge" in cfg and cfg["d_belief_edge"] is not None:
@@ -1696,6 +1700,66 @@ def _expand_policy_state_m3_to_dual(
 # ==============================================================================
 # 5. Standalone Pure-Neural Universal APC Foundation Model (`AIOM3Net`)
 # ==============================================================================
+class ScheduleEncoderM3(nn.Module):
+    """Optional pure-neural confirmed-schedule residual encoder per CV (#342).
+
+    Consumes earliest `K` confirmed upcoming tracked-CV events:
+      - `cv_sched_delta`: band-normalized displacement `(target_future - target_cur) / band`
+      - `cv_sched_tau_steps`: remaining lead time in decision steps `tau_s / max(dt, 1e-6)`
+      - `cv_sched_valid`: binary mask (`1` iff confirmed upcoming event present)
+
+    Strict guarantees:
+      - Zero-increment when absent or all-empty (`valid == 0`): EVERY event slot is multiplied
+        by `valid` prior to projection and the residual is masked by `(any_valid & cv_mask)`,
+        with zero bias on `out_proj`, guaranteeing bit-exact `0.0` output even after training.
+      - Zero-residual initialization (`out_proj.weight = 0`) so fresh `use_schedule=True` starts
+        identical to `use_schedule=False`.
+      - Pure O(1) per-CV neural forward at deploy (zero table lookup, zero online solver).
+    """
+
+    def __init__(self, d: int, max_events: int = 2) -> None:
+        super().__init__()
+        self.d = int(d)
+        self.max_events = int(max_events)
+        d_hid = max(32, d // 4)
+        self.slot_mlp = nn.Sequential(
+            nn.Linear(4, d_hid),
+            nn.SiLU(),
+            nn.Linear(d_hid, d_hid),
+            nn.SiLU(),
+        )
+        self.out_proj = nn.Linear(d_hid, d, bias=False)
+        nn.init.zeros_(self.out_proj.weight)
+
+    def forward(
+        self,
+        cv_sched_delta: Optional[torch.Tensor],
+        cv_sched_tau_steps: Optional[torch.Tensor],
+        cv_sched_valid: Optional[torch.Tensor],
+        cv_mask: torch.Tensor,
+        *,
+        dtype: torch.dtype,
+    ) -> Optional[torch.Tensor]:
+        if cv_sched_delta is None or cv_sched_tau_steps is None or cv_sched_valid is None:
+            return None
+        v = (cv_sched_valid.to(device=cv_mask.device, dtype=torch.float32) > 0.5).to(torch.float32)
+        cm = (cv_mask.to(dtype=torch.float32) > 0.5).to(torch.float32)
+        v = v * cm[..., None]
+        if not bool((v > 0.5).any().item()):
+            return None
+        d_raw = cv_sched_delta.to(device=cv_mask.device, dtype=torch.float32) * v
+        t_raw = cv_sched_tau_steps.to(device=cv_mask.device, dtype=torch.float32).clamp_min(0.0) * v
+        k_use = min(self.max_events, int(v.shape[-1]))
+        v_k = v[..., :k_use]
+        d_sym = symlog(d_raw[..., :k_use].clamp(-100.0, 100.0)) * v_k
+        d_abs = d_sym.abs() * v_k
+        t_log = torch.log1p(t_raw[..., :k_use].clamp(0.0, 1e5)) * v_k
+        feat = torch.stack((d_sym, d_abs, t_log, v_k), dim=-1).to(dtype)
+        h_slot = self.slot_mlp(feat) * v_k.to(dtype)[..., None]
+        any_v = (v_k.sum(dim=-1, keepdim=True) > 0.5).to(dtype) * cm.to(dtype)[..., None]
+        return self.out_proj(h_slot.sum(dim=-2)) * any_v
+
+
 class AIOM3Net(nn.Module):
     """AIO M.3 (`OmniFound`) standalone pure-neural Universal APC Foundation Model (zero formulas at deploy).
 
@@ -1721,6 +1785,8 @@ class AIOM3Net(nn.Module):
         d_belief_node: int = 64,
         d_belief_edge: int = 16,
         slew_coord_version: str = SLEW_COORD_NOMINAL_V2,
+        use_schedule: bool = False,
+        schedule_max_events: int = 2,
     ) -> None:
         super().__init__()
         wp_units = str(world_pred_units).strip().lower()
@@ -1752,6 +1818,8 @@ class AIOM3Net(nn.Module):
         self.d_belief_node: int = int(d_belief_node)
         self.d_belief_edge: int = int(d_belief_edge)
         self.slew_coord_version: str = scv
+        self.use_schedule: bool = bool(use_schedule)
+        self.schedule_max_events: int = int(schedule_max_events)
         self._last_belief_pred_dy: Optional[torch.Tensor] = None
         self._last_belief_indep_exc: Optional[torch.Tensor] = None
 
@@ -1796,6 +1864,13 @@ class AIOM3Net(nn.Module):
         self.belief_mod: Optional[OnlineBeliefModuleM3] = (
             OnlineBeliefModuleM3(d=d, d_pair=d_pair, d_node=self.d_belief_node, d_edge=self.d_belief_edge)
             if self.use_belief
+            else None
+        )
+
+        # Optional Confirmed-Schedule Encoder (#342): opt-in zero-increment residual ahead of planner
+        self.schedule_enc: Optional[ScheduleEncoderM3] = (
+            ScheduleEncoderM3(d=d, max_events=self.schedule_max_events)
+            if self.use_schedule
             else None
         )
 
@@ -1992,6 +2067,9 @@ class AIOM3Net(nn.Module):
         mv_ach_known: Optional[torch.Tensor] = None,
         mv_du_real: Optional[torch.Tensor] = None,
         mv_du_real_valid: Optional[torch.Tensor] = None,
+        cv_sched_delta: Optional[torch.Tensor] = None,
+        cv_sched_tau_steps: Optional[torch.Tensor] = None,
+        cv_sched_valid: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, list[torch.Tensor], torch.Tensor]:
         """Full parallel sequence forward -> `(mu, log_std, h_cv, h_mv, z_pair, mus_iter, dy_hat_0)`."""
         B, T, ncv, _ = cv_feat.shape
@@ -2057,6 +2135,10 @@ class AIOM3Net(nn.Module):
             state0=surprise_state0, mv_weight=mv_weight,
         )
         x = torch.cat((x[:, :, :ncv] + d_surp, x[:, :, ncv:]), dim=2)
+        if self.schedule_enc is not None:
+            d_sched = self.schedule_enc(cv_sched_delta, cv_sched_tau_steps, cv_sched_valid, cv_mask, dtype=x.dtype)
+            if d_sched is not None:
+                x = torch.cat((x[:, :, :ncv] + d_sched, x[:, :, ncv:]), dim=2)
 
         pair_sym = self._build_pair_sym(pairing)
         use_ckpt = bool(grad_ckpt) and torch.is_grad_enabled()
@@ -2185,6 +2267,9 @@ class AIOM3Net(nn.Module):
         mv_ach_known: Optional[torch.Tensor] = None,
         mv_du_real: Optional[torch.Tensor] = None,
         mv_du_real_valid: Optional[torch.Tensor] = None,
+        cv_sched_delta: Optional[torch.Tensor] = None,
+        cv_sched_tau_steps: Optional[torch.Tensor] = None,
+        cv_sched_valid: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, PolicyStateM3]:
         """Exact O(W) single-step forward -> `(mu, log_std, h_cv, h_mv, z_pair, new_state)`."""
         B, ncv, _ = cv_feat.shape
@@ -2285,6 +2370,13 @@ class AIOM3Net(nn.Module):
             mv_weight=mw_step,
         )
         x = torch.cat((x[:, :, :ncv] + d_surp, x[:, :, ncv:]), dim=2)
+        if self.schedule_enc is not None:
+            sd_st = cv_sched_delta[:, None] if (cv_sched_delta is not None and cv_sched_delta.ndim == 3) else cv_sched_delta
+            st_st = cv_sched_tau_steps[:, None] if (cv_sched_tau_steps is not None and cv_sched_tau_steps.ndim == 3) else cv_sched_tau_steps
+            sv_st = cv_sched_valid[:, None] if (cv_sched_valid is not None and cv_sched_valid.ndim == 3) else cv_sched_valid
+            d_sched = self.schedule_enc(sd_st, st_st, sv_st, cv_mask[:, None], dtype=x.dtype)
+            if d_sched is not None:
+                x = torch.cat((x[:, :, :ncv] + d_sched, x[:, :, ncv:]), dim=2)
 
         pair_sym = self._build_pair_sym(pairing[:, None])
         new_caches: list[LayerCacheV3] = []
@@ -2407,6 +2499,9 @@ class AIOM3Net(nn.Module):
             cfg["d_belief_node"] = self.d_belief_node
             cfg["d_belief_edge"] = self.d_belief_edge
         cfg["slew_coord_version"] = self.slew_coord_version
+        if self.use_schedule:
+            cfg["use_schedule"] = True
+            cfg["schedule_max_events"] = self.schedule_max_events
         return cfg
 
 
@@ -2603,6 +2698,7 @@ class AIOM3Controller:
                 cv_age_t = torch.where(is_norm_row.unsqueeze(-1), age_t, age_t / dt_cv)
         else:
             cv_age_t = None
+            is_norm_row = None
         mv_ak_raw = obs.get("mv_ach_known")
         if mv_ak_raw is not None:
             mv_ak_t = (torch.as_tensor(mv_ak_raw, device=self.device, dtype=torch.float32) > 0.5).to(torch.float32)
@@ -2634,6 +2730,42 @@ class AIOM3Controller:
             pak_t = pak_t * denom_ok_t.to(dtype=torch.float32)
             mv_dur_t = torch.where(denom_ok_t, (ach_t - pach_t) / slew_t, torch.zeros_like(ach_t))
             mv_duv_t = pak_t
+        cv_sd_t: Optional[torch.Tensor] = None
+        cv_st_t: Optional[torch.Tensor] = None
+        cv_sv_t: Optional[torch.Tensor] = None
+        if (
+            self.net.schedule_enc is not None
+            and obs.get("cv_sched_delta") is not None
+            and obs.get("cv_sched_tau_s") is not None
+            and obs.get("cv_sched_valid") is not None
+        ):
+            cv_sd_t = torch.as_tensor(obs["cv_sched_delta"], device=self.device, dtype=torch.float32)
+            cv_st_t = torch.as_tensor(obs["cv_sched_tau_s"], device=self.device, dtype=torch.float32)
+            cv_sv_t = torch.as_tensor(obs["cv_sched_valid"], device=self.device, dtype=torch.float32)
+            if cv_sd_t.ndim == 2:
+                cv_sd_t = cv_sd_t[None]
+                cv_st_t = cv_st_t[None]
+                cv_sv_t = cv_sv_t[None]
+            dt_sched_raw = obs.get("dt")
+            dt_sched = (
+                torch.as_tensor(dt_sched_raw, device=self.device, dtype=torch.float32)
+                if dt_sched_raw is not None
+                else torch.ones((cv_sd_t.shape[0],), device=self.device, dtype=torch.float32)
+            )
+            dt_sched = dt_sched.reshape(-1)
+            if dt_sched.numel() == 1 and cv_sd_t.shape[0] > 1:
+                dt_sched = dt_sched.expand(cv_sd_t.shape[0])
+            dt_sched_b = dt_sched[:, None, None].clamp_min(1e-6)
+            cv_st_t = cv_st_t.clamp_min(0.0) / dt_sched_b
+            # Band-normalize physical schedule deltas identically to cv_value (supports explicit & auto units)
+            sched_band = torch.as_tensor(obs["cv_band"], device=self.device, dtype=torch.float32).clamp_min(1e-12)
+            if sched_band.ndim == 1:
+                sched_band = sched_band[None]
+            if self._units is not None:
+                if str(self._units).strip().lower() == "physical":
+                    cv_sd_t = cv_sd_t / sched_band[..., None]
+            elif is_norm_row is not None:
+                cv_sd_t = torch.where(is_norm_row[:, None, None], cv_sd_t, cv_sd_t / sched_band[..., None])
         unbatched = cv_f.ndim == 2
         if unbatched:
             cv_f, mv_f, pair, cm, mm, s_sign, dual_mv = (
@@ -2742,6 +2874,7 @@ class AIOM3Controller:
                     cv_value=cv_val_t, cv_band=cv_band_t, cv_sample_id=cv_sid_t, cv_frame_id=cv_frame_t,
                     cv_age_steps=cv_age_t,
                     mv_ach_known=mv_ak_t, mv_du_real=mv_dur_t, mv_du_real_valid=mv_duv_t,
+                    cv_sched_delta=cv_sd_t, cv_sched_tau_steps=cv_st_t, cv_sched_valid=cv_sv_t,
                 )
             else:
                 n_chunks = (B + eff_max_b - 1) // eff_max_b
@@ -2763,6 +2896,9 @@ class AIOM3Controller:
                         mv_ach_known=mv_ak_t[b0:b1],
                         mv_du_real=(mv_dur_t[b0:b1] if mv_dur_t is not None else None),
                         mv_du_real_valid=(mv_duv_t[b0:b1] if mv_duv_t is not None else None),
+                        cv_sched_delta=(cv_sd_t[b0:b1] if cv_sd_t is not None else None),
+                        cv_sched_tau_steps=(cv_st_t[b0:b1] if cv_st_t is not None else None),
+                        cv_sched_valid=(cv_sv_t[b0:b1] if cv_sv_t is not None else None),
                     )
                     self._states[ci] = st_c
                     mus.append(mu_c)
@@ -2845,6 +2981,7 @@ __all__ = [
     "SLEW_COORD_CAPPED_V1",
     "SLEW_COORD_NOMINAL_V2",
     "ScaleAwareLatentMPCPlannerM3",
+    "ScheduleEncoderM3",
     "SurpriseCacheM3",
     "VALID_SLEW_COORD_VERSIONS",
     "VALID_WORLD_PRED_UNITS",
