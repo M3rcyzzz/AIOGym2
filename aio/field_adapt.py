@@ -235,12 +235,17 @@ def public_step_cost(
     *,
     zone_weight: float = 10.0,
     move_weight: float = 0.04,
+    zone_weight_source: Optional[str] = None,
 ) -> torch.Tensor:
     """Compute unit- & offset-invariant industrial control cost strictly from public `Obs` + `act_pub`.
 
     Requires ZERO Oracle, ZERO simulator state, and ZERO privileged plant knowledge:
       - Tracked CVs: smooth Huber tracking error `|y - tgt| / tol` weighted by `cv_priority`.
-      - Zone CVs: `zone_weight` soft linear + quadratic penalty on zone violation outside `[lo, hi]`.
+      - Zone CVs: `zone_weight` soft linear + quadratic penalty on zone violation outside `[lo, hi]`,
+        weighted by independent `cv_zone_weight` when provided (e.g. `hflash.observe()` or explicit
+        external-site zone weights). When `cv_zone_weight` is absent, falls back to `cv_priority`
+        unless `zone_weight_source='hflash_tracking_only'` is explicitly certified (never coerces
+        external-site explicit zeros to 1).
       - MVs: mild `move_weight * mean(act_pub^2)` actuator smoothness penalty.
     Returns `(B,)` float32 tensor (or scalar tensor if unbatched).
     """
@@ -257,19 +262,36 @@ def public_step_cost(
     cm = g("cv_mask")
     is_trk = g("cv_is_tracked")
     is_zon = g("cv_is_zone")
+    is_dv = _to_tensor(obs["cv_is_dv"], dev, torch.float32) if "cv_is_dv" in obs else torch.zeros_like(cm)
     known = (g("cv_known") > 0.5).float()
     prio = g("cv_priority").clamp_min(0.0)
+    if "cv_zone_weight" in obs and obs["cv_zone_weight"] is not None:
+        zon_w = _to_tensor(obs["cv_zone_weight"], dev, torch.float32).clamp_min(0.0)
+    elif zone_weight_source is not None and str(zone_weight_source).strip().lower() == "hflash_tracking_only":
+        zon_w = torch.ones_like(prio)
+    else:
+        zon_w = prio
     mm = g("mv_mask")
     act = act_pub.to(device=dev, dtype=torch.float32)
 
     unbatched = y.ndim == 1
     if unbatched:
         y, tgt, lo, hi, tol = y[None], tgt[None], lo[None], hi[None], tol[None]
-        cm, is_trk, is_zon, known, prio, mm = cm[None], is_trk[None], is_zon[None], known[None], prio[None], mm[None]
+        cm, is_trk, is_zon, is_dv, known, prio, zon_w, mm = (
+            cm[None],
+            is_trk[None],
+            is_zon[None],
+            is_dv[None],
+            known[None],
+            prio[None],
+            zon_w[None],
+            mm[None],
+        )
         act = act[None] if act.ndim == 1 else act
 
-    w_trk = cm * is_trk * known * prio
-    w_zon = cm * is_zon * known * prio
+    not_dv = (1.0 - is_dv).clamp(0.0, 1.0)
+    w_trk = cm * is_trk * not_dv * known * prio
+    w_zon = cm * is_zon * not_dv * known * zon_w
     e_trk = ((y - tgt) / tol).clamp(-100.0, 100.0)
     c_trk = (F.smooth_l1_loss(e_trk, torch.zeros_like(e_trk), beta=0.25, reduction="none") * w_trk).sum(dim=-1)
 
@@ -323,6 +345,8 @@ def audit_world_pred_scale_evidence(
     T_ep = int(ep.cv_obs.shape[1])
     t0_i = max(0, int(t0))
     t1_i = T_ep if t1 is None else min(T_ep, int(t1))
+    cm_sl = ep.cm[:, t0_i:t1_i]
+    zon_w_sl, zon_ambig, zon_src = ep.resolve_zone_weights(t0_i, t1_i, device=cm_sl.device)
     if head_units == "band":
         return {
             "head_units": head_units,
@@ -333,13 +357,22 @@ def audit_world_pred_scale_evidence(
             "adaptable": True,
             "ambiguous_entries": 0,
             "ambiguous_cost_entries": 0,
+            "zone_weight_source": zon_src,
+            "zone_weights_ambiguous": zon_ambig,
             "reason": "ok",
             "scale": None,
         }
 
-    cm_sl = ep.cm[:, t0_i:t1_i]
-    ctrl_sl = (cm_sl > 0.5) & ((ep.is_trk[:, t0_i:t1_i] > 0.5) | (ep.is_zon[:, t0_i:t1_i] > 0.5))
-    cost_mask = ctrl_sl & (ep.known[:, t0_i:t1_i] > 0.5) & (ep.prio[:, t0_i:t1_i] > 0.0)
+    trk_sl = ep.is_trk[:, t0_i:t1_i] > 0.5
+    zon_sl = ep.is_zon[:, t0_i:t1_i] > 0.5
+    known_sl = ep.known[:, t0_i:t1_i] > 0.5
+    ctrl_sl = (cm_sl > 0.5) & (trk_sl | zon_sl)
+    trk_cost_mask = (cm_sl > 0.5) & trk_sl & known_sl & (ep.prio[:, t0_i:t1_i] > 0.0)
+    zon_cost_mask = (cm_sl > 0.5) & zon_sl & known_sl & (zon_w_sl > 0.0)
+    if zon_ambig:
+        # Conservative: legacy zero-prio zone rows with ambiguous provenance may belong to H-Flash
+        zon_cost_mask = zon_cost_mask | ((cm_sl > 0.5) & zon_sl & known_sl & (ep.prio[:, t0_i:t1_i] <= 0.0))
+    cost_mask = trk_cost_mask | zon_cost_mask
     if active_mask is not None:
         req_mask = active_mask.to(device=cm_sl.device, dtype=torch.bool)
     elif controlled_only:
@@ -378,6 +411,8 @@ def audit_world_pred_scale_evidence(
             "adaptable": adaptable,
             "ambiguous_entries": 0,
             "ambiguous_cost_entries": bad_cost,
+            "zone_weight_source": zon_src,
+            "zone_weights_ambiguous": zon_ambig,
             "reason": "ok",
             "scale": safe_scale,
         }
@@ -390,6 +425,8 @@ def audit_world_pred_scale_evidence(
         "adaptable": False,
         "ambiguous_entries": bad_req,
         "ambiguous_cost_entries": bad_cost,
+        "zone_weight_source": zon_src,
+        "zone_weights_ambiguous": zon_ambig,
         "reason": bad_reason,
         "scale": None,
     }
@@ -455,6 +492,12 @@ VERIFIED_PROVENANCE_ORIGINS: frozenset[str] = frozenset(("caller", "archive"))
 VALID_UNIT_ID_ORIGINS: tuple[str, ...] = ("caller", "auto", "unspecified")
 VALID_ACTION_SOURCES: tuple[str, ...] = ("proposed_and_executed", "confirmed_command", "executed_only")
 VALID_SCALE_MODES: tuple[str, ...] = ("physical", "normalized_segmented", "normalized_converted", "unknown")
+VALID_ZONE_WEIGHT_SOURCES: tuple[str, ...] = (
+    "explicit",
+    "shared_priority",
+    "hflash_tracking_only",
+    "legacy_ambiguous",
+)
 _UNIT_KEY_SLOT_PREFIX: str = "__slot__:"
 _UNIT_KEY_ID_PREFIX: str = "__id__:"
 SEEN_VAL_SAMPLE_KEYS_VERSION: int = 2
@@ -462,7 +505,8 @@ FIELD_EPISODE_ARCHIVE_SCHEMA: str = "aio.field_episode.v1"
 FIELD_EPISODES_ARCHIVE_SCHEMA: str = "aio.field_episodes.v1"
 FIELD_EPISODE_ARCHIVE_VERSION: int = 1
 FIELD_EPISODE_ARCHIVE_VERSION_SCALED: int = 2
-SUPPORTED_ARCHIVE_CAPABILITIES: frozenset[str] = frozenset(("coord_scale",))
+FIELD_EPISODE_ARCHIVE_VERSION_ZONE_WEIGHT: int = 3
+SUPPORTED_ARCHIVE_CAPABILITIES: frozenset[str] = frozenset(("coord_scale", "zone_weight"))
 _FIELD_EPISODE_TENSOR_FIELDS: tuple[str, ...] = (
     "cv_obs",
     "mv_obs",
@@ -486,7 +530,11 @@ _FIELD_EPISODE_TENSOR_FIELDS: tuple[str, ...] = (
     "cv_age_steps",
     "time_index",
 )
-_FIELD_EPISODE_OPTIONAL_EXT_TENSOR_FIELDS: tuple[str, ...] = ("coord_scale", "raw_band_over_tol")
+_FIELD_EPISODE_OPTIONAL_EXT_TENSOR_FIELDS: tuple[str, ...] = (
+    "coord_scale",
+    "raw_band_over_tol",
+    "zone_weight",
+)
 
 
 def _new_export_batch_id() -> str:
@@ -611,6 +659,8 @@ class FieldEpisode:
     unit_ids_origin: str = "unspecified"         # 'caller' | 'auto' | 'unspecified' (#223)
     coord_scale: Optional[torch.Tensor] = None   # (B, T, ncv) relative scale s_t / s_0 for opt-in conversion (#232)
     raw_band_over_tol: Optional[torch.Tensor] = None  # (B, T, ncv) unclipped band / tol for exact unit conversion (#265)
+    zone_weight: Optional[torch.Tensor] = None        # (B, T, ncv) independent per-CV zone violation weight (#345)
+    zone_weight_source: Optional[str] = None          # 'explicit' | 'shared_priority' | 'hflash_tracking_only' | 'legacy_ambiguous' (#345)
     scale_mode: Optional[str] = None             # 'physical' | 'normalized_segmented' | 'normalized_converted' | 'unknown' (#236)
     scale_verifiable: Optional[bool] = None      # strict bool resolved by unit & scale_mode provenance (#232/#236)
 
@@ -691,8 +741,159 @@ class FieldEpisode:
                 raise ValueError("scale_mode='normalized_converted' with scale_verifiable=True requires valid positive coord_scale")
         self.scale_mode = s_mode
         self.scale_verifiable = s_ver
+
+        # Resolve zone_weight & zone_weight_source provenance (#345):
+        # distinguish explicit per-CV zone weights, certified H-Flash tracking-only legacy records,
+        # certified shared-priority external sites, and legacy ambiguous zero-priority zone rows.
+        if self.zone_weight is not None:
+            if not torch.is_tensor(self.zone_weight) or tuple(self.zone_weight.shape) != tuple(self.prio.shape):
+                raise ValueError(
+                    f"zone_weight must be a tensor matching prio shape {tuple(self.prio.shape)}, "
+                    f"got {type(self.zone_weight).__name__} {getattr(self.zone_weight, 'shape', None)}"
+                )
+            if not bool(torch.isfinite(self.zone_weight).all().item()) or bool((self.zone_weight < 0.0).any().item()):
+                raise ValueError("zone_weight must be finite and >= 0.0")
+            if self.zone_weight_source is None:
+                zw_src = "explicit"
+            else:
+                zw_src = str(self.zone_weight_source).strip().lower()
+                if zw_src not in VALID_ZONE_WEIGHT_SOURCES:
+                    raise ValueError(
+                        f"Unsupported zone_weight_source={self.zone_weight_source!r}; "
+                        f"expected one of {VALID_ZONE_WEIGHT_SOURCES}"
+                    )
+                if zw_src == "legacy_ambiguous":
+                    raise ValueError("zone_weight_source='legacy_ambiguous' cannot carry an explicit zone_weight tensor")
+        else:
+            if self.zone_weight_source is None:
+                has_zero_prio_zon = bool(
+                    ((self.cm > 0.5) & (self.is_zon > 0.5) & (self.prio <= 0.0)).any().item()
+                )
+                zw_src = "legacy_ambiguous" if has_zero_prio_zon else "shared_priority"
+            else:
+                zw_src = str(self.zone_weight_source).strip().lower()
+                if zw_src not in VALID_ZONE_WEIGHT_SOURCES:
+                    raise ValueError(
+                        f"Unsupported zone_weight_source={self.zone_weight_source!r}; "
+                        f"expected one of {VALID_ZONE_WEIGHT_SOURCES}"
+                    )
+                if zw_src == "explicit":
+                    raise ValueError("zone_weight_source='explicit' requires a non-None zone_weight tensor")
+        self.zone_weight_source = zw_src
         if self.time_index is not None and torch.is_tensor(self.cv_obs) and self.cv_obs.ndim >= 2:
             _validate_time_index(self.time_index, int(self.cv_obs.shape[1]), ctx="FieldEpisode")
+
+    def resolve_zone_weights(
+        self,
+        t0: int = 0,
+        t1: Optional[int] = None,
+        *,
+        device: Optional[torch.device] = None,
+    ) -> tuple[torch.Tensor, bool, str]:
+        """Resolve per-CV zone weights on `[t0, t1)` without silently coercing unknown external zeros to 1 (#345).
+
+        Returns `(zone_w, is_ambiguous, source)`:
+          - `'explicit'`: uses `self.zone_weight` directly (`is_ambiguous=False`).
+          - `'hflash_tracking_only'`: certified pre-#345 H-Flash tracking-only `prio`; active zone rows
+            receive unit weight `1.0` (`is_ambiguous=False`).
+          - `'shared_priority'`: uses `self.prio` directly, preserving explicit disabled `0`s (`is_ambiguous=False`).
+          - `'legacy_ambiguous'`: uses `self.prio` (never coerces unknown zeros to 1) and flags
+            `is_ambiguous=True` whenever `[t0, t1)` contains active zero-priority zone rows.
+        """
+        T_ep = int(self.prio.shape[1])
+        t0_i = max(0, int(t0))
+        t1_i = T_ep if t1 is None else min(T_ep, int(t1))
+        dev = self.prio.device if device is None else device
+        src = str(self.zone_weight_source or "shared_priority")
+        cm_sl = self.cm[:, t0_i:t1_i].to(dev)
+        zon_sl = self.is_zon[:, t0_i:t1_i].to(dev)
+        if self.zone_weight is not None:
+            zw = self.zone_weight[:, t0_i:t1_i].to(dev).clamp_min(0.0) * cm_sl * zon_sl
+            return zw, False, src
+        if src == "hflash_tracking_only":
+            zw = ((cm_sl > 0.5) & (zon_sl > 0.5)).to(dtype=self.prio.dtype)
+            return zw, False, src
+        prio_sl = self.prio[:, t0_i:t1_i].to(dev).clamp_min(0.0)
+        zw = prio_sl * cm_sl * zon_sl
+        if src == "legacy_ambiguous":
+            ambig = bool(((cm_sl > 0.5) & (zon_sl > 0.5) & (prio_sl <= 0.0)).any().item())
+            return zw, ambig, src
+        return zw, False, src
+
+    def has_ambiguous_zone_weights(self, t0: int = 0, t1: Optional[int] = None) -> bool:
+        _, ambig, _ = self.resolve_zone_weights(t0, t1)
+        return bool(ambig)
+
+    def with_zone_weights(
+        self,
+        *,
+        zone_weight: Optional[torch.Tensor] = None,
+        source: Optional[str] = None,
+        recompute_step_cost: bool = True,
+        zone_cost_weight: float = 10.0,
+        move_cost_weight: float = 0.04,
+    ) -> "FieldEpisode":
+        """Explicitly disambiguate or attach zone weights on a legacy/recorded episode (#345).
+
+        - `source='hflash_tracking_only'`: certifies pre-#345 H-Flash tracking-only `prio` origin and
+          assigns unit zone weight `1.0` to active zone CVs (`(cm > 0.5) & (is_zon > 0.5)`).
+        - `source='shared_priority'`: certifies external-site shared-priority semantics (keeps `prio` zeros as disabled).
+        - `zone_weight=<tensor>`: attaches explicit per-CV zone weights (`source='explicit'`).
+        Recomputes `step_cost` when `recompute_step_cost=True` using `raw_band_over_tol` when available.
+        """
+        ep = self.clone()
+        if zone_weight is not None:
+            zw_t = zone_weight.detach().to(device=ep.prio.device, dtype=ep.prio.dtype).clone()
+            if tuple(zw_t.shape) != tuple(ep.prio.shape):
+                raise ValueError(f"zone_weight shape {tuple(zw_t.shape)} != expected {tuple(ep.prio.shape)}")
+            if not bool(torch.isfinite(zw_t).all().item()) or bool((zw_t < 0.0).any().item()):
+                raise ValueError("zone_weight must be finite and >= 0.0")
+            zw_masked = zw_t * ep.cm * ep.is_zon
+            new_src = "explicit" if source is None else str(source).strip().lower()
+            if new_src == "legacy_ambiguous":
+                raise ValueError("Cannot pass zone_weight tensor with source='legacy_ambiguous'")
+        else:
+            if source is None:
+                raise ValueError("with_zone_weights requires explicit `zone_weight` tensor or `source`")
+            new_src = str(source).strip().lower()
+            if new_src == "hflash_tracking_only":
+                zw_masked = ((ep.cm > 0.5) & (ep.is_zon > 0.5)).to(dtype=ep.prio.dtype)
+            elif new_src == "shared_priority":
+                zw_masked = (ep.prio.clamp_min(0.0) * ep.cm * ep.is_zon).clone()
+            else:
+                raise ValueError(
+                    f"with_zone_weights without tensor supports source='hflash_tracking_only' or "
+                    f"'shared_priority', got {source!r}"
+                )
+
+        new_cost = ep.step_cost
+        if recompute_step_cost:
+            b_over_t = (
+                ep.raw_band_over_tol.to(device=ep.y_band.device, dtype=torch.float32).clamp_min(1e-12)
+                if ep.raw_band_over_tol is not None
+                else ep.band_over_tol.to(device=ep.y_band.device, dtype=torch.float32).clamp_min(1e-12)
+            )
+            cm = ep.cm.float()
+            known = (ep.known > 0.5).float()
+            w_trk = cm * ep.is_trk.float() * known * ep.prio.float().clamp_min(0.0)
+            w_zon = cm * ep.is_zon.float() * known * zw_masked.float().clamp_min(0.0)
+            e_trk = (ep.y_band.float() * b_over_t).clamp(-100.0, 100.0)
+            c_trk = (F.smooth_l1_loss(e_trk, torch.zeros_like(e_trk), beta=0.25, reduction="none") * w_trk).sum(dim=-1)
+            v_lo = F.relu(ep.lo_rel_b.float() - ep.y_band.float()) * b_over_t
+            v_hi = F.relu(ep.y_band.float() - ep.hi_rel_b.float()) * b_over_t
+            v_tot = (v_lo + v_hi).clamp(0.0, 100.0)
+            c_zon = (float(zone_cost_weight) * (v_tot + 0.5 * v_tot.square()) * w_zon).sum(dim=-1)
+            cv_den = (w_trk + w_zon).sum(dim=-1).clamp_min(1.0)
+            mm = ep.mm.float()
+            c_mv = float(move_cost_weight) * (ep.a_can.float().square() * mm).sum(dim=-1) / mm.sum(dim=-1).clamp_min(1.0)
+            new_cost = ((c_trk + c_zon) / cv_den + c_mv).to(dtype=ep.step_cost.dtype)
+
+        return replace(
+            ep,
+            zone_weight=zw_masked,
+            zone_weight_source=new_src,
+            step_cost=new_cost,
+        )
 
     def clone(self) -> "FieldEpisode":
         """Create an isolated private copy with detached cloned tensors and copied provenance metadata (#199/#217)."""
@@ -727,6 +928,8 @@ class FieldEpisode:
             unit_ids_origin=str(self.unit_ids_origin),
             coord_scale=self.coord_scale.detach().clone() if self.coord_scale is not None else None,
             raw_band_over_tol=self.raw_band_over_tol.detach().clone() if self.raw_band_over_tol is not None else None,
+            zone_weight=self.zone_weight.detach().clone() if self.zone_weight is not None else None,
+            zone_weight_source=str(self.zone_weight_source) if self.zone_weight_source is not None else None,
             scale_mode=str(self.scale_mode),
             scale_verifiable=bool(self.scale_verifiable),
         )
@@ -769,6 +972,8 @@ class FieldEpisode:
             unit_ids_origin=self.unit_ids_origin,
             coord_scale=self.coord_scale[:, t0:t1].clone() if self.coord_scale is not None else None,
             raw_band_over_tol=self.raw_band_over_tol[:, t0:t1].clone() if self.raw_band_over_tol is not None else None,
+            zone_weight=self.zone_weight[:, t0:t1].clone() if self.zone_weight is not None else None,
+            zone_weight_source=str(self.zone_weight_source) if self.zone_weight_source is not None else None,
             scale_mode=str(self.scale_mode),
             scale_verifiable=bool(self.scale_verifiable),
         )
@@ -820,6 +1025,8 @@ class FieldEpisode:
             unit_ids_origin=self.unit_ids_origin,
             coord_scale=_sel(self.coord_scale),
             raw_band_over_tol=_sel(self.raw_band_over_tol),
+            zone_weight=_sel(self.zone_weight),
+            zone_weight_source=str(self.zone_weight_source) if self.zone_weight_source is not None else None,
             scale_mode=str(self.scale_mode),
             scale_verifiable=bool(self.scale_verifiable),
         )
@@ -859,6 +1066,8 @@ class FieldEpisode:
             unit_ids_origin=self.unit_ids_origin,
             coord_scale=self.coord_scale.clone() if self.coord_scale is not None else None,
             raw_band_over_tol=self.raw_band_over_tol.clone() if self.raw_band_over_tol is not None else None,
+            zone_weight=self.zone_weight.clone() if self.zone_weight is not None else None,
+            zone_weight_source=str(self.zone_weight_source) if self.zone_weight_source is not None else None,
             scale_mode=str(self.scale_mode),
             scale_verifiable=bool(self.scale_verifiable),
         )
@@ -975,10 +1184,20 @@ def _serialize_episode_entry(
         "action_source": str(ep.action_source),
         "scale_mode": str(ep.scale_mode),
         "scale_verifiable": bool(ep.scale_verifiable),
+        "zone_weight_source": str(ep.zone_weight_source),
         "num_units": B_ep,
         "num_steps": T_ep,
         "tensors": tensors_meta,
     }
+
+
+def _episode_needs_zone_weight_v3(ep: FieldEpisode) -> bool:
+    """Return True when archiving `ep` requires v3 `'zone_weight'` capability so pre-#345 readers cannot drop zone weights."""
+    if ep.zone_weight_source == "hflash_tracking_only":
+        return True
+    if ep.zone_weight is not None and bool(((ep.cm > 0.5) & (ep.is_zon > 0.5)).any().item()):
+        return True
+    return False
 
 
 def _atomic_write_npz(path: str | os.PathLike[str], arrays: Mapping[str, np.ndarray]) -> None:
@@ -1029,14 +1248,25 @@ def save_field_episode(
         arrays_out=arrays,
     )
     needs_scaled_v2 = (episode.scale_mode == "normalized_converted") or (episode.coord_scale is not None)
+    needs_zone_v3 = _episode_needs_zone_weight_v3(episode)
+    req_caps: list[str] = []
+    if needs_scaled_v2:
+        req_caps.append("coord_scale")
+    if needs_zone_v3:
+        req_caps.append("zone_weight")
+    sv_out = (
+        FIELD_EPISODE_ARCHIVE_VERSION_ZONE_WEIGHT
+        if needs_zone_v3
+        else (FIELD_EPISODE_ARCHIVE_VERSION_SCALED if needs_scaled_v2 else FIELD_EPISODE_ARCHIVE_VERSION)
+    )
     meta_body: dict[str, Any] = {
         "schema": FIELD_EPISODE_ARCHIVE_SCHEMA,
-        "schema_version": FIELD_EPISODE_ARCHIVE_VERSION_SCALED if needs_scaled_v2 else FIELD_EPISODE_ARCHIVE_VERSION,
+        "schema_version": sv_out,
         "export_batch_id": batch_id,
         "episode": ep_meta,
     }
-    if needs_scaled_v2:
-        meta_body["required_capabilities"] = ["coord_scale"]
+    if req_caps:
+        meta_body["required_capabilities"] = req_caps
     sha = _archive_payload_sha256(meta_body, arrays)
     meta_full = {**meta_body, "payload_sha256": sha}
     meta_bytes = json.dumps(meta_full, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
@@ -1075,14 +1305,25 @@ def save_field_episodes(
             )
         )
     needs_scaled_v2 = any((ep.scale_mode == "normalized_converted") or (ep.coord_scale is not None) for ep in eps)
+    needs_zone_v3 = any(_episode_needs_zone_weight_v3(ep) for ep in eps)
+    req_caps: list[str] = []
+    if needs_scaled_v2:
+        req_caps.append("coord_scale")
+    if needs_zone_v3:
+        req_caps.append("zone_weight")
+    sv_out = (
+        FIELD_EPISODE_ARCHIVE_VERSION_ZONE_WEIGHT
+        if needs_zone_v3
+        else (FIELD_EPISODE_ARCHIVE_VERSION_SCALED if needs_scaled_v2 else FIELD_EPISODE_ARCHIVE_VERSION)
+    )
     meta_body: dict[str, Any] = {
         "schema": FIELD_EPISODES_ARCHIVE_SCHEMA,
-        "schema_version": FIELD_EPISODE_ARCHIVE_VERSION_SCALED if needs_scaled_v2 else FIELD_EPISODE_ARCHIVE_VERSION,
+        "schema_version": sv_out,
         "export_batch_id": batch_id,
         "episodes": ep_metas,
     }
-    if needs_scaled_v2:
-        meta_body["required_capabilities"] = ["coord_scale"]
+    if req_caps:
+        meta_body["required_capabilities"] = req_caps
     sha = _archive_payload_sha256(meta_body, arrays)
     meta_full = {**meta_body, "payload_sha256": sha}
     meta_bytes = json.dumps(meta_full, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
@@ -1227,6 +1468,53 @@ def _deserialize_episode_entry(
             resolved_sm, resolved_sv = "unknown", False
             kwargs["coord_scale"] = None
 
+    # Strict zone-weight provenance resolution on load (#345):
+    # - Legacy v1/v2 archives missing `zone_weight` with active zero-priority zone rows load as
+    #   `'legacy_ambiguous'` (NEVER silently coerced to 1.0!).
+    # - Active zone weights or `'hflash_tracking_only'` require `schema_version >= 3`; malformed v1/v2
+    #   archives carrying active zone weights without v3 fail safe to `'legacy_ambiguous'`.
+    raw_zws = ep_meta.get("zone_weight_source")
+    zw_ten = kwargs.get("zone_weight")
+    is_zon_ten = kwargs["is_zon"]
+    prio_ten = kwargs["prio"]
+    has_active_zon = bool(((cm_ten > 0.5) & (is_zon_ten > 0.5)).any().item())
+    has_zero_prio_zon = bool(((cm_ten > 0.5) & (is_zon_ten > 0.5) & (prio_ten <= 0.0)).any().item())
+
+    def _zw_valid(ten: Any) -> bool:
+        if ten is None or not torch.is_tensor(ten) or tuple(ten.shape) != tuple(prio_ten.shape):
+            return False
+        return bool(torch.isfinite(ten).all().item() and (ten >= 0.0).all().item())
+
+    zws_str = str(raw_zws).strip().lower() if isinstance(raw_zws, str) else None
+    if zw_ten is not None:
+        if (
+            _zw_valid(zw_ten)
+            and (
+                (not has_active_zon)
+                or int(schema_version) >= FIELD_EPISODE_ARCHIVE_VERSION_ZONE_WEIGHT
+            )
+            and (zws_str in (None, "explicit", "shared_priority", "hflash_tracking_only"))
+        ):
+            resolved_zws = zws_str if zws_str is not None else "explicit"
+        else:
+            kwargs["zone_weight"] = None
+            resolved_zws = "legacy_ambiguous" if has_active_zon else "shared_priority"
+    else:
+        if zws_str == "hflash_tracking_only":
+            if int(schema_version) >= FIELD_EPISODE_ARCHIVE_VERSION_ZONE_WEIGHT:
+                resolved_zws = "hflash_tracking_only"
+            else:
+                resolved_zws = "legacy_ambiguous" if has_active_zon else "shared_priority"
+        elif zws_str == "shared_priority":
+            resolved_zws = "shared_priority"
+        elif zws_str == "legacy_ambiguous":
+            resolved_zws = "legacy_ambiguous"
+        elif zws_str is None:
+            resolved_zws = "legacy_ambiguous" if has_zero_prio_zon else "shared_priority"
+        else:
+            # e.g. zws_str == "explicit" with missing tensor or invalid value -> fail safe
+            resolved_zws = "legacy_ambiguous" if has_active_zon else "shared_priority"
+
     ep = FieldEpisode(
         **kwargs,
         units=units,
@@ -1236,6 +1524,7 @@ def _deserialize_episode_entry(
         export_batch_id=exp_batch_id,
         action_source=act_src,
         unit_ids_origin=unit_ids_origin,
+        zone_weight_source=resolved_zws,
         scale_mode=resolved_sm,
         scale_verifiable=resolved_sv,
     )
@@ -1263,10 +1552,15 @@ def _load_verified_archive(path: str | os.PathLike[str]) -> tuple[dict[str, Any]
         if not isinstance(meta, dict):
             raise ValueError("Archive '__meta_utf8__' JSON root must be an object")
         sv = meta.get("schema_version")
-        if isinstance(sv, bool) or sv not in (FIELD_EPISODE_ARCHIVE_VERSION, FIELD_EPISODE_ARCHIVE_VERSION_SCALED):
+        if isinstance(sv, bool) or sv not in (
+            FIELD_EPISODE_ARCHIVE_VERSION,
+            FIELD_EPISODE_ARCHIVE_VERSION_SCALED,
+            FIELD_EPISODE_ARCHIVE_VERSION_ZONE_WEIGHT,
+        ):
             raise ValueError(
                 f"Unsupported FieldEpisode archive schema_version={sv!r} "
-                f"(supported: {FIELD_EPISODE_ARCHIVE_VERSION}, {FIELD_EPISODE_ARCHIVE_VERSION_SCALED})"
+                f"(supported: {FIELD_EPISODE_ARCHIVE_VERSION}, {FIELD_EPISODE_ARCHIVE_VERSION_SCALED}, "
+                f"{FIELD_EPISODE_ARCHIVE_VERSION_ZONE_WEIGHT})"
             )
         req_caps = meta.get("required_capabilities", [])
         if not isinstance(req_caps, list) or any(not isinstance(c, str) for c in req_caps):
@@ -1495,6 +1789,7 @@ class FieldTelemetryRecorder:
         time_offset: int = 0,
         action_source: Optional[str] = None,
         constant_physical_tol: bool = False,
+        zone_weight_source: Optional[str] = None,
     ) -> None:
         u_mode = str(units).strip().lower()
         if u_mode not in ("normalized", "physical"):
@@ -1511,6 +1806,14 @@ class FieldTelemetryRecorder:
                 raise ValueError(
                     f"Unsupported action_source={action_source!r}; expected one of {VALID_ACTION_SOURCES}"
                 )
+        explicit_zw_src: Optional[str] = None
+        if zone_weight_source is not None:
+            explicit_zw_src = str(zone_weight_source).strip().lower()
+            if explicit_zw_src not in ("shared_priority", "hflash_tracking_only"):
+                raise ValueError(
+                    f"FieldTelemetryRecorder zone_weight_source must be 'shared_priority' or "
+                    f"'hflash_tracking_only' (or None to read obs['cv_zone_weight']), got {zone_weight_source!r}"
+                )
         self.units: str = u_mode
         self.band_rtol: float = rtol
         self.constant_physical_tol: bool = bool(constant_physical_tol)
@@ -1526,6 +1829,9 @@ class FieldTelemetryRecorder:
         self._time_offset: int = int(time_offset)
         self._time_indices: list[int] = []
         self._explicit_action_source: Optional[str] = explicit_act_src
+        self._explicit_zone_weight_source: Optional[str] = explicit_zw_src
+        self._any_explicit_zone_weight: bool = False
+        self._all_explicit_zone_weight: bool = True
         self._any_proposed_supplied: bool = False
         self._all_proposed_supplied: bool = True
         self._steps: list[dict[str, torch.Tensor]] = []
@@ -1582,6 +1888,8 @@ class FieldTelemetryRecorder:
             self.unit_ids = tuple(str(u) for u in unit_ids)
         self._time_offset = int(time_offset)
         self._time_indices.clear()
+        self._any_explicit_zone_weight = False
+        self._all_explicit_zone_weight = True
         self._any_proposed_supplied = False
         self._all_proposed_supplied = True
         self._steps.clear()
@@ -1684,19 +1992,33 @@ class FieldTelemetryRecorder:
         coord_ver_raw = _to_tensor(coord_ver_src, cpu, torch.int64) if coord_ver_src is not None else None
         is_trk = g("cv_is_tracked")
         is_zon = g("cv_is_zone")
+        is_dv = _to_tensor(obs["cv_is_dv"], cpu, torch.float32) if "cv_is_dv" in obs else torch.zeros_like(is_trk)
         known = (g("cv_known") > 0.5).float()
         prio = g("cv_priority").clamp_min(0.0)
+        has_explicit_zw = ("cv_zone_weight" in obs) and (obs["cv_zone_weight"] is not None)
+        zon_w_raw = _to_tensor(obs["cv_zone_weight"], cpu, torch.float32).clamp_min(0.0) if has_explicit_zw else None
         age_raw = _to_tensor(obs["cv_age"], cpu, torch.float32) if "cv_age" in obs else torch.zeros_like(y)
         dt_raw = _to_tensor(obs["dt"], cpu, torch.float32) if "dt" in obs else None
         if unbatched:
             y, tgt, prev_tgt, lo, hi, band_raw, band, tol_raw, tol = (
                 y[None], tgt[None], prev_tgt[None], lo[None], hi[None], band_raw[None], band[None], tol_raw[None], tol[None]
             )
-            is_trk, is_zon, known, prio, age_raw = is_trk[None], is_zon[None], known[None], prio[None], age_raw[None]
+            is_trk, is_zon, is_dv, known, prio, age_raw = (
+                is_trk[None], is_zon[None], is_dv[None], known[None], prio[None], age_raw[None]
+            )
+            if zon_w_raw is not None and zon_w_raw.ndim == 1:
+                zon_w_raw = zon_w_raw[None]
             if exp_scale_raw is not None and exp_scale_raw.ndim == 1:
                 exp_scale_raw = exp_scale_raw[None]
             if coord_ver_raw is not None and coord_ver_raw.ndim == 1:
                 coord_ver_raw = coord_ver_raw[None]
+        not_dv = (1.0 - is_dv).clamp(0.0, 1.0)
+        if has_explicit_zw and zon_w_raw is not None:
+            zon_w_t: Optional[torch.Tensor] = (zon_w_raw * cm * is_zon * not_dv).clamp_min(0.0)
+            self._any_explicit_zone_weight = True
+        else:
+            zon_w_t = None
+            self._all_explicit_zone_weight = False
         if self.units == "physical" and dt_raw is not None:
             if dt_raw.ndim == 0:
                 dt_b = dt_raw.reshape(1, 1)
@@ -1878,7 +2200,11 @@ class FieldTelemetryRecorder:
                 coord_off = self._coord_offset.clone()
 
         seg_t = self._chan_seg_id.clone()
-        cost = public_step_cost(obs, act_t[0] if unbatched else act_t)
+        cost = public_step_cost(
+            obs,
+            act_t[0] if unbatched else act_t,
+            zone_weight_source=self._explicit_zone_weight_source,
+        )
         cost_b = cost.reshape(1) if unbatched else cost.reshape(-1)
         # Clone every recorded tensor before returning so caller-reused input buffers can NEVER mutate
         # already-recorded telemetry history (#188).
@@ -1907,6 +2233,8 @@ class FieldTelemetryRecorder:
         }
         if coord_scale_t is not None:
             row["coord_scale"] = coord_scale_t
+        if zon_w_t is not None:
+            row["zone_weight"] = zon_w_t
         self._steps.append({k: v.detach().clone() for k, v in row.items()})
         self._time_indices.append(cur_step)
         if proposed_act is not None:
@@ -1923,12 +2251,21 @@ class FieldTelemetryRecorder:
         stacked: dict[str, Any] = {
             k: torch.stack([s[k] for s in self._steps], dim=1)
             for k in keys
-            if k != "coord_scale"
+            if k not in ("coord_scale", "zone_weight")
         }
         if self._has_coord_scale and all("coord_scale" in s for s in self._steps):
             stacked["coord_scale"] = torch.stack([s["coord_scale"] for s in self._steps], dim=1)
         else:
             stacked["coord_scale"] = None
+        if self._any_explicit_zone_weight and self._all_explicit_zone_weight and all("zone_weight" in s for s in self._steps):
+            stacked["zone_weight"] = torch.stack([s["zone_weight"] for s in self._steps], dim=1)
+            ep_zw_src: Optional[str] = "explicit"
+        elif self._explicit_zone_weight_source is not None:
+            stacked["zone_weight"] = None
+            ep_zw_src = self._explicit_zone_weight_source
+        else:
+            stacked["zone_weight"] = None
+            ep_zw_src = None  # FieldEpisode.__post_init__ resolves 'shared_priority' vs 'legacy_ambiguous'
         B_ep = int(stacked["cv_obs"].shape[0])
         if self.unit_ids is not None:
             if len(self.unit_ids) != B_ep:
@@ -1976,6 +2313,7 @@ class FieldTelemetryRecorder:
             export_batch_id=batch_id,
             action_source=act_src,
             unit_ids_origin=u_ids_origin,
+            zone_weight_source=ep_zw_src,
             scale_mode=ep_scale_mode,
             scale_verifiable=ep_scale_verifiable,
         )
@@ -3166,6 +3504,8 @@ class OnlineFieldLearner:
             checks.append(("coord_scale", ep.coord_scale, (B, T, ncv)))
         if ep.raw_band_over_tol is not None:
             checks.append(("raw_band_over_tol", ep.raw_band_over_tol, (B, T, ncv)))
+        if ep.zone_weight is not None:
+            checks.append(("zone_weight", ep.zone_weight, (B, T, ncv)))
         if ep.a_prop_can is not None:
             checks.append(("a_prop_can", ep.a_prop_can, (B, T, nmv)))
         if ep.cv_age_steps is not None:
@@ -3584,8 +3924,9 @@ class OnlineFieldLearner:
         lo_b = ep.lo_rel_b[:, t0:t1].to(dev)
         hi_b = ep.hi_rel_b[:, t0:t1].to(dev)
         b_over_t = ep.band_over_tol[:, t0:t1].to(dev)
+        zon_w, _, _ = ep.resolve_zone_weights(t0, t1, device=dev)
         w_trk = cm * ep.is_trk[:, t0:t1].to(dev) * ep.known[:, t0:t1].to(dev) * ep.prio[:, t0:t1].to(dev)
-        w_zon = cm * ep.is_zon[:, t0:t1].to(dev) * ep.known[:, t0:t1].to(dev) * ep.prio[:, t0:t1].to(dev)
+        w_zon = cm * ep.is_zon[:, t0:t1].to(dev) * ep.known[:, t0:t1].to(dev) * zon_w
 
         cost_scale_mask = (w_trk + w_zon) > 0.0
         dy_hat = OnlineFieldLearner._predict_ttt_in_band(
@@ -4331,7 +4672,13 @@ class OnlineFieldLearner:
             if L_val >= min_val_len
         )
 
-        if not wp_scale_adaptable:
+        ambiguous_zone_weight = any(ep_tr.has_ambiguous_zone_weights() for ep_tr in train_eps) or any(
+            ep_full.has_ambiguous_zone_weights(t0=L_tr, t1=L_tr + L_val)
+            for _, _, ep_full, L_tr, L_val in val_entries
+            if L_val >= min_val_len
+        )
+
+        if (not wp_scale_adaptable) or ambiguous_zone_weight:
             ttt_before = float("nan")
             ttt_after = float("nan")
             imag_cal_before = float("nan")
@@ -4468,6 +4815,7 @@ class OnlineFieldLearner:
         holdout_verified = (
             total_val_steps > 0
             and not val_conflicts
+            and not ambiguous_zone_weight
             and not unverifiable_wp_scale
             and not unverifiable_scale
             and not missing_age
@@ -4599,7 +4947,10 @@ class OnlineFieldLearner:
             )
         else:
             reasons = []
-            if unverifiable_wp_scale:
+            if ambiguous_zone_weight:
+                reasons.append("ambiguous_legacy_zone_weight")
+                prefix = "unverifiable:"
+            elif unverifiable_wp_scale:
                 reasons.append("unverifiable_world_pred_scale")
                 prefix = "unverifiable:"
             else:
@@ -4939,6 +5290,7 @@ __all__ = [
     "FIELD_EPISODE_ARCHIVE_SCHEMA",
     "FIELD_EPISODE_ARCHIVE_VERSION",
     "FIELD_EPISODE_ARCHIVE_VERSION_SCALED",
+    "FIELD_EPISODE_ARCHIVE_VERSION_ZONE_WEIGHT",
     "FieldAdaptReport",
     "FieldEpisode",
     "FieldLoRALinear",
@@ -4952,6 +5304,7 @@ __all__ = [
     "VALID_PROVENANCE_ORIGINS",
     "VALID_SCALE_MODES",
     "VALID_UNIT_ID_ORIGINS",
+    "VALID_ZONE_WEIGHT_SOURCES",
     "VERIFIED_PROVENANCE_ORIGINS",
     "attach_field_lora",
     "audit_world_pred_scale_evidence",

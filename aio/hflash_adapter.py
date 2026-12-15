@@ -39,6 +39,7 @@ _CV_1D_KEYS: tuple[str, ...] = (
     "cv_known",
     "cv_age",
     "cv_priority",
+    "cv_zone_weight",
 )
 
 _MV_1D_KEYS: tuple[str, ...] = (
