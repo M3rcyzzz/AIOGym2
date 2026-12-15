@@ -31,12 +31,17 @@ RecoveryPolicy = Literal[
     "hold_last_valid",
     "reject_multi_step_gap",
 ]
+DeliveryMode = Literal[
+    "fixed_period_snapshot",
+    "report_by_exception",
+]
 ChannelRelation = Literal[
     "missing",
     "adjacent_valid",
     "recovered_after_gap",
     "no_prior_valid",
     "manual_return",
+    "report_by_exception_valid",
 ]
 
 
@@ -68,14 +73,27 @@ class RecoveryFrameResult:
     fallback_authority: str
     hold_last_command_verified_feasible: bool = False
     warnings: tuple[str, ...] = ()
+    delivery_mode: DeliveryMode = "fixed_period_snapshot"
+    physical_elapsed_s: tuple[Optional[float], ...] = ()
+    missed_callbacks: int = 0
+    last_controller_run_time_s: Optional[float] = None
+    elapsed_since_controller_run_s: Optional[float] = None
+    awaiting_recovery_authorization: bool = False
 
 
 class SensorRecoveryTracker:
-    """Per-channel sensor dropout, recovery, manual-takeover, and auto-return state tracker (#386).
+    """Per-channel sensor dropout, missing-callback clock-gap, manual-takeover, and auto-return tracker (#386, #388).
 
-    Maintains each CV's last verified valid reading and collection timestamp independently of raw
-    historian placeholders. Supports copy-pasteable `auto -> dropout -> recovery -> manual -> auto`
-    sequences with explicit, auditable recovery policies.
+    Maintains each CV's last verified valid reading, monotonic control clock / cycle sequence, and last
+    actual controller run timestamp independently of raw historian placeholders.
+      - `delivery_mode="fixed_period_snapshot"` (default): detects multi-step gaps from BOTH explicit
+        `known=0` ticks AND disappeared callbacks (elapsed `time_s` exceeding `dt_s + jitter_tol` or
+        skipped `cycle_seq`), rejecting non-finite / duplicate / backwards clocks while preserving
+        the last trusted state intact.
+      - `delivery_mode="report_by_exception"`: for change-notification protocols (e.g. OPC UA
+        subscriptions) where unchanged values are not republished every `dt_s`; validates clock
+        monotonicity and explicit `known_flags` / optional `heartbeat_timeout_s` without falsely
+        declaring communication loss solely from value invariance.
     """
 
     def __init__(
@@ -84,6 +102,11 @@ class SensorRecoveryTracker:
         *,
         dt_s: float,
         recovery_policy: RecoveryPolicy = "require_explicit",
+        delivery_mode: DeliveryMode = "fixed_period_snapshot",
+        clock_jitter_tol_frac: float = 0.25,
+        clock_jitter_tol_s: Optional[float] = None,
+        heartbeat_timeout_s: Optional[float] = None,
+        auto_resume_after_gap_reject: bool = False,
         valid_lo: Optional[Sequence[float]] = None,
         valid_hi: Optional[Sequence[float]] = None,
         fallback_authority: str = "operator_specified_fallback_required",
@@ -99,23 +122,69 @@ class SensorRecoveryTracker:
             "reject_multi_step_gap",
         ):
             raise ValueError(f"Unsupported recovery_policy={recovery_policy!r}")
+        if delivery_mode not in ("fixed_period_snapshot", "report_by_exception"):
+            raise ValueError(f"Unsupported delivery_mode={delivery_mode!r}")
+        if clock_jitter_tol_s is not None and (not np.isfinite(float(clock_jitter_tol_s)) or float(clock_jitter_tol_s) < 0.0):
+            raise ValueError(f"clock_jitter_tol_s must be finite and >= 0, got {clock_jitter_tol_s}")
+        if not np.isfinite(float(clock_jitter_tol_frac)) or float(clock_jitter_tol_frac) < 0.0 or float(clock_jitter_tol_frac) >= 0.5:
+            raise ValueError(f"clock_jitter_tol_frac must be in [0, 0.5), got {clock_jitter_tol_frac}")
+        if heartbeat_timeout_s is not None and (not np.isfinite(float(heartbeat_timeout_s)) or float(heartbeat_timeout_s) <= 0.0):
+            raise ValueError(f"heartbeat_timeout_s must be finite and > 0, got {heartbeat_timeout_s}")
         self.ncv = int(ncv)
         self.dt_s = float(dt_s)
         self.recovery_policy: RecoveryPolicy = recovery_policy
+        self.delivery_mode: DeliveryMode = delivery_mode
+        self.clock_jitter_tol_frac = float(clock_jitter_tol_frac)
+        self.clock_jitter_tol_s = float(clock_jitter_tol_s) if clock_jitter_tol_s is not None else None
+        self.heartbeat_timeout_s = float(heartbeat_timeout_s) if heartbeat_timeout_s is not None else None
+        self.auto_resume_after_gap_reject = bool(auto_resume_after_gap_reject)
         self.valid_lo = _to_1d_float(valid_lo, self.ncv, "valid_lo") if valid_lo is not None else None
         self.valid_hi = _to_1d_float(valid_hi, self.ncv, "valid_hi") if valid_hi is not None else None
         self.fallback_authority = str(fallback_authority)
         self.reset()
 
+    def _effective_jitter_tol_s(self) -> float:
+        return self.clock_jitter_tol_s if self.clock_jitter_tol_s is not None else self.clock_jitter_tol_frac * self.dt_s
+
     def reset(self) -> None:
         self._last_valid_val = np.full((self.ncv,), np.nan, dtype=np.float64)
         self._last_valid_t = np.full((self.ncv,), np.nan, dtype=np.float64)
         self._last_valid_step = np.full((self.ncv,), -1, dtype=np.int64)
+        self._last_valid_seq = np.full((self.ncv,), -1, dtype=np.int64)
         self._prev_tick_valid = np.zeros((self.ncv,), dtype=bool)
         self._step_idx = 0
+        self._last_seen_time_s: Optional[float] = None
+        self._last_seen_seq: Optional[int] = None
+        self._last_controller_run_time_s: Optional[float] = None
         self._mode: Literal["auto", "manual"] = "auto"
         self._just_returned_from_manual = False
         self._manual_reason = ""
+        self._awaiting_recovery_auth = False
+        self._pending_recovery_mode: Optional[Literal["continue", "fresh_zero_delta"]] = None
+
+    def acknowledge_recovery(
+        self,
+        *,
+        mode: Literal["reset", "continue", "fresh_zero_delta"] = "fresh_zero_delta",
+        new_recovery_policy: Optional[RecoveryPolicy] = None,
+    ) -> None:
+        """Explicitly authorize resuming after a gap rejection (`reset`, `fresh_zero_delta`, or `continue`)."""
+        if new_recovery_policy is not None:
+            if new_recovery_policy not in (
+                "require_explicit",
+                "fresh_zero_delta",
+                "hold_last_valid",
+                "reject_multi_step_gap",
+            ):
+                raise ValueError(f"Unsupported recovery_policy={new_recovery_policy!r}")
+            self.recovery_policy = new_recovery_policy
+        if mode == "reset":
+            self.reset()
+        elif mode in ("continue", "fresh_zero_delta"):
+            self._awaiting_recovery_auth = False
+            self._pending_recovery_mode = mode
+        else:
+            raise ValueError(f"Unsupported acknowledge_recovery mode={mode!r}")
 
     def enter_manual(self, reason: str = "operator_manual_takeover") -> None:
         """Transition loop to manual authority (records reason; pauses automatic continuity assumptions)."""
@@ -127,17 +196,69 @@ class SensorRecoveryTracker:
         """Return from manual to automatic authority; marks next tick as `manual_return`."""
         self._mode = "auto"
         self._just_returned_from_manual = True
+        self._awaiting_recovery_auth = False
+
+    def _validate_clock(
+        self,
+        time_s: Optional[float],
+        cycle_seq: Optional[int],
+    ) -> tuple[bool, str, float, Optional[int]]:
+        """Validate clock & sequence monotonicity BEFORE mutating any tracker state (#388)."""
+        if cycle_seq is not None:
+            if isinstance(cycle_seq, bool):
+                return False, "invalid_cycle_seq_bool", 0.0, None
+            try:
+                seq_f = float(cycle_seq)
+            except (TypeError, ValueError):
+                return False, "invalid_cycle_seq_non_numeric", 0.0, None
+            if not np.isfinite(seq_f) or int(seq_f) != seq_f:
+                return False, f"invalid_cycle_seq ({cycle_seq!r})", 0.0, None
+            seq_i = int(seq_f)
+            if self._last_seen_seq is not None and seq_i <= self._last_seen_seq:
+                return (
+                    False,
+                    f"non_monotonic_cycle_seq: got {seq_i} <= last_seen {self._last_seen_seq} (last trusted state preserved)",
+                    0.0,
+                    None,
+                )
+        else:
+            seq_i = None
+
+        if time_s is not None:
+            try:
+                t_val = float(time_s)
+            except (TypeError, ValueError):
+                return False, f"invalid_time_s_non_numeric ({time_s!r})", 0.0, None
+            if not np.isfinite(t_val):
+                return False, f"invalid_non_finite_time_s ({time_s!r}; last trusted state preserved)", 0.0, None
+            if self._last_seen_time_s is not None and t_val <= self._last_seen_time_s:
+                kind = "duplicate_time_s" if t_val == self._last_seen_time_s else "backwards_time_s"
+                return (
+                    False,
+                    f"{kind}: got {t_val:g} <= last_seen {self._last_seen_time_s:g} (last trusted state preserved)",
+                    0.0,
+                    None,
+                )
+        else:
+            if self._last_seen_time_s is not None:
+                t_val = float(self._last_seen_time_s + self.dt_s)
+            else:
+                t_val = float(self._step_idx * self.dt_s)
+        return True, "ok", t_val, seq_i
 
     def observe_manual_sample(
         self,
         raw_values: Sequence[float] | np.ndarray,
         *,
         time_s: Optional[float] = None,
+        cycle_seq: Optional[int] = None,
         known_flags: Optional[Sequence[float | bool] | np.ndarray] = None,
-    ) -> None:
-        """Update last-valid sensor memory while the loop is in manual mode without emitting commands."""
+    ) -> bool:
+        """Update last-valid sensor memory while in manual mode; returns False if clock/seq is invalid."""
         y_raw = _to_1d_float(raw_values, self.ncv, "raw_values")
-        t_cur = float(self._step_idx * self.dt_s) if time_s is None else float(time_s)
+        ok_clk, _, t_cur, seq_i = self._validate_clock(time_s, cycle_seq)
+        if not ok_clk:
+            return False
         k_in = (
             np.ones((self.ncv,), dtype=bool)
             if known_flags is None
@@ -154,31 +275,70 @@ class SensorRecoveryTracker:
                 self._last_valid_val[i] = val
                 self._last_valid_t[i] = t_cur
                 self._last_valid_step[i] = self._step_idx
+                if seq_i is not None:
+                    self._last_valid_seq[i] = seq_i
             self._prev_tick_valid[i] = ok
+        self._last_seen_time_s = t_cur
+        if seq_i is not None:
+            self._last_seen_seq = seq_i
         self._step_idx += 1
+        return True
 
     def prepare_step(
         self,
         raw_values: Sequence[float] | np.ndarray,
         *,
         time_s: Optional[float] = None,
+        cycle_seq: Optional[int] = None,
         known_flags: Optional[Sequence[float | bool] | np.ndarray] = None,
     ) -> RecoveryFrameResult:
         """Classify each CV and synthesize safe finite `(values, previous, known, age_seconds)`.
 
         Never writes untrusted historian placeholder cells (`NaN`, `0`, `10`, out-of-range raw readings)
-        into the output arrays. Always returns strictly finite arrays (or `accepted=False` with reason).
+        into the output arrays. Validates clock/sequence monotonicity BEFORE mutating any trusted state
+        and detects multi-step gaps from BOTH explicit `known=0` ticks and disappeared callbacks (#388).
         """
         y_raw = _to_1d_float(raw_values, self.ncv, "raw_values")
-        t_cur = float(self._step_idx * self.dt_s) if time_s is None else float(time_s)
+        ok_clk, clk_reason, t_cur, seq_i = self._validate_clock(time_s, cycle_seq)
+        if not ok_clk:
+            vals_safe = np.where(np.isfinite(self._last_valid_val), self._last_valid_val, 0.0)
+            return RecoveryFrameResult(
+                accepted=False,
+                reason=clk_reason,
+                values=vals_safe.astype(np.float32),
+                previous=vals_safe.astype(np.float32),
+                known=np.zeros((self.ncv,), dtype=np.float32),
+                age_seconds=np.zeros((self.ncv,), dtype=np.float32),
+                channel_relations=tuple("missing" for _ in range(self.ncv)),
+                previous_gap_steps=tuple(None for _ in range(self.ncv)),
+                multi_step_delta_warning=False,
+                nominal_cycle_gap_warning=False,
+                loop_mode=self._mode,
+                fallback_authority=self.fallback_authority,
+                hold_last_command_verified_feasible=False,
+                warnings=(clk_reason,),
+                delivery_mode=self.delivery_mode,
+                physical_elapsed_s=tuple(None for _ in range(self.ncv)),
+                missed_callbacks=0,
+                last_controller_run_time_s=self._last_controller_run_time_s,
+                elapsed_since_controller_run_s=None,
+                awaiting_recovery_authorization=self._awaiting_recovery_auth,
+            )
+
         k_in = (
             np.ones((self.ncv,), dtype=bool)
             if known_flags is None
             else (_to_1d_float(known_flags, self.ncv, "known_flags") > 0.5)
         )
 
+        elapsed_ctrl_s = (
+            float(t_cur - self._last_controller_run_time_s)
+            if self._last_controller_run_time_s is not None
+            else None
+        )
+
         if self._mode == "manual":
-            self.observe_manual_sample(raw_values, time_s=t_cur, known_flags=known_flags)
+            self.observe_manual_sample(raw_values, time_s=t_cur, cycle_seq=seq_i, known_flags=known_flags)
             vals_safe = np.where(np.isfinite(self._last_valid_val), self._last_valid_val, 0.0)
             return RecoveryFrameResult(
                 accepted=False,
@@ -195,7 +355,31 @@ class SensorRecoveryTracker:
                 fallback_authority=self.fallback_authority,
                 hold_last_command_verified_feasible=False,
                 warnings=("Loop is in manual mode; no automatic suggestion emitted.",),
+                delivery_mode=self.delivery_mode,
+                physical_elapsed_s=tuple(None for _ in range(self.ncv)),
+                missed_callbacks=0,
+                last_controller_run_time_s=self._last_controller_run_time_s,
+                elapsed_since_controller_run_s=elapsed_ctrl_s,
+                awaiting_recovery_authorization=self._awaiting_recovery_auth,
             )
+
+        tol_s = self._effective_jitter_tol_s()
+        fp_eps = 1e-9 * max(1.0, abs(t_cur), self.dt_s)
+
+        # Detect disappeared callbacks in fixed_period_snapshot mode (or heartbeat timeout in RBE mode)
+        missed_callbacks = 0
+        heartbeat_expired = False
+        if self._last_seen_time_s is not None:
+            cb_dt = float(t_cur - self._last_seen_time_s)
+            if self.delivery_mode == "fixed_period_snapshot":
+                if seq_i is not None and self._last_seen_seq is not None:
+                    cb_steps = int(seq_i - self._last_seen_seq)
+                else:
+                    cb_steps = 1 if cb_dt <= self.dt_s + tol_s + fp_eps else max(2, int(round(cb_dt / self.dt_s)))
+                missed_callbacks = max(0, cb_steps - 1)
+            elif self.heartbeat_timeout_s is not None and cb_dt > self.heartbeat_timeout_s + fp_eps:
+                heartbeat_expired = True
+                missed_callbacks = max(1, int(round(cb_dt / self.dt_s)) - 1)
 
         out_val = np.zeros((self.ncv,), dtype=np.float64)
         out_prev = np.zeros((self.ncv,), dtype=np.float64)
@@ -203,12 +387,21 @@ class SensorRecoveryTracker:
         out_age = np.zeros((self.ncv,), dtype=np.float64)
         relations: list[ChannelRelation] = []
         gaps: list[Optional[int]] = []
+        phys_elapsed: list[Optional[float]] = []
         warnings: list[str] = []
 
         accepted = True
         reject_reason = "ok"
         multi_step_warn = False
         cycle_gap_warn = False
+        gap_triggered_reject = False
+
+        if self._pending_recovery_mode is not None:
+            cycle_gap_warn = True
+            warnings.append(
+                f"Resuming after authorized recovery ({self._pending_recovery_mode}); "
+                f"elapsed since last controller run: {elapsed_ctrl_s if elapsed_ctrl_s is not None else 0.0:g}s."
+            )
 
         cur_valid = np.zeros((self.ncv,), dtype=bool)
         for i in range(self.ncv):
@@ -223,6 +416,9 @@ class SensorRecoveryTracker:
             cur_valid[i] = ok
 
             has_prior = bool(self._last_valid_step[i] >= 0 and np.isfinite(self._last_valid_val[i]))
+            el_i = float(t_cur - float(self._last_valid_t[i])) if has_prior else None
+            phys_elapsed.append(el_i)
+
             if not ok:
                 relations.append("missing")
                 gaps.append(None)
@@ -230,8 +426,8 @@ class SensorRecoveryTracker:
                 safe_fill = float(self._last_valid_val[i]) if has_prior else 0.0
                 out_val[i] = safe_fill
                 out_prev[i] = safe_fill
-                if has_prior:
-                    out_age[i] = max(0.0, t_cur - float(self._last_valid_t[i]))
+                if has_prior and el_i is not None:
+                    out_age[i] = max(0.0, el_i)
                 else:
                     out_age[i] = float((self._step_idx + 1) * self.dt_s)
                 continue
@@ -240,9 +436,18 @@ class SensorRecoveryTracker:
             out_val[i] = val
             out_known[i] = 1.0
             out_age[i] = 0.0
+
+            if has_prior:
+                assert el_i is not None
+                if seq_i is not None and self._last_valid_seq[i] >= 0:
+                    gap_steps = int(seq_i - int(self._last_valid_seq[i]))
+                else:
+                    gap_steps = 1 if el_i <= self.dt_s + tol_s + fp_eps else max(2, int(round(el_i / self.dt_s)))
+            else:
+                gap_steps = None
+
             if self._just_returned_from_manual:
                 relations.append("manual_return")
-                gap_steps = int(self._step_idx - int(self._last_valid_step[i])) if has_prior else None
                 gaps.append(gap_steps)
                 if has_prior and gap_steps == 1:
                     out_prev[i] = float(self._last_valid_val[i])
@@ -255,55 +460,123 @@ class SensorRecoveryTracker:
                 relations.append("no_prior_valid")
                 gaps.append(None)
                 out_prev[i] = val
-            elif bool(self._prev_tick_valid[i]) and int(self._step_idx - int(self._last_valid_step[i])) == 1:
+            elif self._pending_recovery_mode == "fresh_zero_delta":
+                relations.append("recovered_after_gap" if (gap_steps is not None and gap_steps >= 2) else "adjacent_valid")
+                gaps.append(gap_steps)
+                out_prev[i] = val
+            elif self._pending_recovery_mode == "continue":
+                relations.append("recovered_after_gap" if (gap_steps is not None and gap_steps >= 2) else "adjacent_valid")
+                gaps.append(gap_steps)
+                out_prev[i] = float(self._last_valid_val[i])
+                if gap_steps is not None and gap_steps >= 2:
+                    multi_step_warn = True
+            elif self.delivery_mode == "report_by_exception" and bool(self._prev_tick_valid[i]) and not heartbeat_expired:
+                # In RBE mode, unchanged values may legitimately arrive > dt_s apart without communication failure
+                relations.append("adjacent_valid" if gap_steps == 1 else "report_by_exception_valid")
+                gaps.append(gap_steps)
+                out_prev[i] = float(self._last_valid_val[i])
+                if gap_steps is not None and gap_steps >= 2:
+                    multi_step_warn = True
+                    warnings.append(
+                        f"cv[{i}] report-by-exception update arrived after {el_i:g}s ({gap_steps} nominal periods); "
+                        "do not interpret (y - previous) as a 1*dt velocity without normalizing by elapsed time."
+                    )
+            elif bool(self._prev_tick_valid[i]) and gap_steps == 1 and missed_callbacks == 0:
                 relations.append("adjacent_valid")
                 gaps.append(1)
                 out_prev[i] = float(self._last_valid_val[i])
             else:
-                # Recovered after >=1 missing ticks (`gap_steps >= 2`)
-                gap_steps = int(self._step_idx - int(self._last_valid_step[i]))
+                # Recovered after >=1 missing ticks OR disappeared callbacks (`gap_steps >= 2`)
+                eff_gap = max(2, int(gap_steps)) if gap_steps is not None else max(2, missed_callbacks + 1)
                 relations.append("recovered_after_gap")
-                gaps.append(gap_steps)
+                gaps.append(eff_gap)
+                span_msg = f"{el_i:g}s" if el_i is not None else f"{eff_gap * self.dt_s:g}s"
                 if self.recovery_policy == "require_explicit":
                     accepted = False
+                    gap_triggered_reject = True
                     reject_reason = (
-                        f"undeclared_recovery_policy: cv[{i}] recovered after {gap_steps}-step gap; "
-                        "refusing to copy historian placeholder. Choose 'fresh_zero_delta', "
+                        f"undeclared_recovery_policy: cv[{i}] recovered after {eff_gap}-step gap ({span_msg}, "
+                        f"missed_callbacks={missed_callbacks}); refusing to guess. Choose 'fresh_zero_delta', "
                         "'hold_last_valid', or 'reject_multi_step_gap' explicitly."
                     )
                     out_prev[i] = val
                 elif self.recovery_policy == "fresh_zero_delta":
                     out_prev[i] = val
+                    if missed_callbacks > 0:
+                        cycle_gap_warn = True
                     warnings.append(
-                        f"cv[{i}] recovered after {gap_steps}-step gap using 'fresh_zero_delta' "
-                        "(previous=current; zero synthetic single-step velocity)."
+                        f"cv[{i}] recovered after {eff_gap}-step gap ({span_msg}, missed_callbacks={missed_callbacks}) "
+                        "using 'fresh_zero_delta' (previous=current; zero synthetic single-step velocity)."
                     )
                 elif self.recovery_policy == "hold_last_valid":
                     out_prev[i] = float(self._last_valid_val[i])
                     multi_step_warn = True
+                    if missed_callbacks > 0:
+                        cycle_gap_warn = True
                     warnings.append(
-                        f"cv[{i}] recovered after {gap_steps}-step gap ({gap_steps * self.dt_s:g}s) using "
-                        "'hold_last_valid': (y - previous) spans multiple steps, NOT a single dt."
+                        f"cv[{i}] recovered after {eff_gap}-step gap ({span_msg}, missed_callbacks={missed_callbacks}) "
+                        "using 'hold_last_valid': (y - previous) spans multiple steps, NOT a single dt."
                     )
                 elif self.recovery_policy == "reject_multi_step_gap":
                     accepted = False
+                    gap_triggered_reject = True
                     cycle_gap_warn = True
                     reject_reason = (
-                        f"multi_step_gap_rejected: cv[{i}] recovered after {gap_steps}-step gap; "
-                        "frame skipped (note: skipping widens the next controller call interval)."
+                        f"multi_step_gap_rejected: cv[{i}] recovered after {eff_gap}-step gap ({span_msg}, "
+                        f"missed_callbacks={missed_callbacks}, last_controller_run_time_s={self._last_controller_run_time_s}); "
+                        "suggestions paused until authorized recovery."
                     )
                     out_prev[i] = val
 
-        # Update last-valid memory for valid readings regardless of whether controller step was accepted,
-        # so subsequent ticks see the newly verified valid measurement as `adjacent_valid`!
+        # Also catch callback-level disappearance in fixed_period_snapshot when all arriving channels are still missing
+        if (
+            accepted
+            and self.delivery_mode == "fixed_period_snapshot"
+            and missed_callbacks > 0
+            and self.recovery_policy in ("reject_multi_step_gap", "require_explicit")
+        ):
+            accepted = False
+            gap_triggered_reject = True
+            cycle_gap_warn = True
+            reject_reason = (
+                f"callback_gap_rejected: missed_callbacks={missed_callbacks} "
+                f"(last_controller_run_time_s={self._last_controller_run_time_s}); suggestions paused until authorized recovery."
+            )
+
+        # If a previous gap rejection paused automatic suggestions, stay paused until authorized recovery (#388)
+        if self._awaiting_recovery_auth and not self.auto_resume_after_gap_reject:
+            accepted = False
+            cycle_gap_warn = True
+            reject_reason = (
+                f"awaiting_authorized_recovery_after_gap: controller last ran at {self._last_controller_run_time_s} "
+                f"(elapsed={elapsed_ctrl_s:g}s); call acknowledge_recovery() or reset() to resume."
+                if elapsed_ctrl_s is not None
+                else "awaiting_authorized_recovery_after_gap: call acknowledge_recovery() or reset() to resume."
+            )
+            warnings.append(reject_reason)
+
+        if gap_triggered_reject and not self.auto_resume_after_gap_reject:
+            self._awaiting_recovery_auth = True
+
+        # Update observed sensor memory & monotonic clock
         for i in range(self.ncv):
             if cur_valid[i]:
                 self._last_valid_val[i] = float(y_raw[i])
                 self._last_valid_t[i] = t_cur
                 self._last_valid_step[i] = self._step_idx
+                if seq_i is not None:
+                    self._last_valid_seq[i] = seq_i
             self._prev_tick_valid[i] = bool(cur_valid[i])
+        self._last_seen_time_s = t_cur
+        if seq_i is not None:
+            self._last_seen_seq = seq_i
         self._step_idx += 1
         self._just_returned_from_manual = False
+        self._pending_recovery_mode = None
+
+        last_run_before = self._last_controller_run_time_s
+        if accepted:
+            self._last_controller_run_time_s = t_cur
 
         return RecoveryFrameResult(
             accepted=accepted,
@@ -320,6 +593,12 @@ class SensorRecoveryTracker:
             fallback_authority=self.fallback_authority,
             hold_last_command_verified_feasible=False,
             warnings=tuple(warnings),
+            delivery_mode=self.delivery_mode,
+            physical_elapsed_s=tuple(phys_elapsed),
+            missed_callbacks=int(missed_callbacks),
+            last_controller_run_time_s=last_run_before,
+            elapsed_since_controller_run_s=elapsed_ctrl_s,
+            awaiting_recovery_authorization=self._awaiting_recovery_auth,
         )
 
 
@@ -734,6 +1013,7 @@ def audit_placeholder_recovery_invariance(
 
 __all__ = [
     "ChannelRelation",
+    "DeliveryMode",
     "RecoveryFrameResult",
     "RecoveryPolicy",
     "SafeControllerSession",

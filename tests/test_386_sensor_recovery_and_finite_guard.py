@@ -257,3 +257,93 @@ def test_386_safe_session_reset_warmup_and_placeholder_invariance_audit() -> Non
     assert rep["safe_valid_post_steps_by_placeholder"] == {k: 17 for k in rep["placeholders"]}
     assert rep["safe_recovery_max_all_mv_diff"] == 0.0
     assert rep["safe_followup_max_all_mv_diff"] == 0.0
+
+
+def test_388_missing_callbacks_clock_monotonicity_jitter_and_post_reject_recovery() -> None:
+    """Issue #388: disappeared callbacks MUST be caught identically to explicit known=0 gaps under
+    fixed_period_snapshot; non-finite/duplicate/backwards clocks reject & preserve state; FP rounding
+    & allowed jitter pass cleanly; post-gap next tick stays paused until authorized recovery; RBE mode
+    does not falsely declare communication loss solely from unchanged values."""
+    # 1. Exact #388 minimal repro: explicit=False (4 vanished callbacks) vs explicit=True (4 known=0)
+    results = {}
+    for explicit in (False, True):
+        r = SensorRecoveryTracker(2, dt_s=0.1, recovery_policy="reject_multi_step_gap")
+        r0 = r.prepare_step([5.13815, 3.00442], time_s=140.3)
+        assert r0.accepted
+        if explicit:
+            for i in range(4):
+                rm = r.prepare_step([0.0, 0.0], known_flags=[0, 0], time_s=140.4 + i / 10.0)
+                assert rm.accepted
+        w = r.prepare_step([5.13862, 3.02243], time_s=140.8)
+        results[explicit] = w
+        assert w.accepted is False
+        assert w.channel_relations == ("recovered_after_gap", "recovered_after_gap")
+        assert w.previous_gap_steps == (5, 5)
+        assert all(abs(e - 0.5) < 1e-9 for e in w.physical_elapsed_s)
+        assert w.awaiting_recovery_authorization is True
+        # First tick AFTER gap rejection stays paused until authorized recovery!
+        w_next = r.prepare_step([5.140, 3.020], time_s=140.9)
+        assert w_next.accepted is False
+        assert "awaiting_authorized_recovery_after_gap" in w_next.reason
+        assert w_next.awaiting_recovery_authorization is True
+        # Authorized recovery explicitly resumes cleanly
+        r.acknowledge_recovery(mode="fresh_zero_delta")
+        w_res = r.prepare_step([5.141, 3.019], time_s=141.0)
+        assert w_res.accepted is True
+        assert w_res.nominal_cycle_gap_warning is True
+        assert np.allclose(w_res.previous, w_res.values)
+
+    assert results[False].missed_callbacks == 4
+    assert results[True].missed_callbacks == 0
+    assert abs((results[False].last_controller_run_time_s or 0.0) - 140.3) < 1e-9
+    assert abs((results[True].last_controller_run_time_s or 0.0) - 140.7) < 1e-9
+
+    # 2. Normal FP rounding (0.1 increments) & allowed clock jitter pass as adjacent_valid
+    r_jit = SensorRecoveryTracker(2, dt_s=0.1, recovery_policy="reject_multi_step_gap", clock_jitter_tol_frac=0.25)
+    t_seq = [140.3, 140.4, 140.5, 140.6, 140.72, 140.8]  # 0.12s jitter <= 0.125s allowed
+    for idx, ts in enumerate(t_seq):
+        res = r_jit.prepare_step([5.0 + 0.01 * idx, 3.0], time_s=ts)
+        assert res.accepted is True
+        if idx > 0:
+            assert res.channel_relations == ("adjacent_valid", "adjacent_valid")
+            assert res.previous_gap_steps == (1, 1)
+            assert res.missed_callbacks == 0
+
+    # 3. Non-finite, duplicate, and backwards time_s rejected while preserving trusted state
+    r_clk = SensorRecoveryTracker(2, dt_s=0.1, recovery_policy="reject_multi_step_gap")
+    assert r_clk.prepare_step([5.1, 3.0], time_s=140.3).accepted is True
+    for bad_t in (float("nan"), float("inf"), 140.3, 140.2):
+        rb = r_clk.prepare_step([9.9, 9.9], time_s=bad_t)
+        assert rb.accepted is False
+    # Next valid in-order tick sees 140.3 preserved (not corrupted by 9.9 or bad_t!)
+    r_ok = r_clk.prepare_step([5.2, 3.1], time_s=140.4)
+    assert r_ok.accepted is True
+    assert r_ok.channel_relations == ("adjacent_valid", "adjacent_valid")
+    assert np.allclose(r_ok.previous, [5.1, 3.0], atol=1e-6)
+
+    # 4. Monotonic cycle_seq catches skipped / duplicate / backwards sequence numbers
+    r_seq = SensorRecoveryTracker(2, dt_s=0.1, recovery_policy="reject_multi_step_gap")
+    assert r_seq.prepare_step([5.0, 3.0], time_s=10.0, cycle_seq=100).accepted is True
+    assert r_seq.prepare_step([5.0, 3.0], time_s=10.1, cycle_seq=100).accepted is False  # duplicate seq
+    assert r_seq.prepare_step([5.0, 3.0], time_s=10.1, cycle_seq=99).accepted is False   # backwards seq
+    r_skip = r_seq.prepare_step([5.1, 3.1], time_s=10.5, cycle_seq=105)
+    assert r_skip.accepted is False
+    assert r_skip.previous_gap_steps == (5, 5)
+    assert r_skip.missed_callbacks == 4
+
+    # 5. report_by_exception mode: unchanged/irregular update > dt_s is NOT falsely treated as outage
+    r_rbe = SensorRecoveryTracker(
+        2, dt_s=0.1, recovery_policy="reject_multi_step_gap",
+        delivery_mode="report_by_exception", heartbeat_timeout_s=2.0,
+    )
+    assert r_rbe.prepare_step([5.13815, 3.00442], time_s=140.3).accepted is True
+    r_rbe_ok = r_rbe.prepare_step([5.13862, 3.02243], time_s=140.8)  # 0.5s <= 2.0s heartbeat
+    assert r_rbe_ok.accepted is True
+    assert r_rbe_ok.channel_relations == ("report_by_exception_valid", "report_by_exception_valid")
+    assert r_rbe_ok.multi_step_delta_warning is True
+    # Duplicate/backwards timestamps are STILL rejected in RBE mode
+    assert r_rbe.prepare_step([5.13862, 3.02243], time_s=140.8).accepted is False
+    # Exceeding heartbeat_timeout_s DOES trigger gap rejection
+    r_rbe_hb = r_rbe.prepare_step([5.14, 3.02], time_s=143.5)
+    assert r_rbe_hb.accepted is False
+    assert r_rbe_hb.channel_relations == ("recovered_after_gap", "recovered_after_gap")
