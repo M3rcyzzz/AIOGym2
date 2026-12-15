@@ -94,11 +94,11 @@ def slice_sim_state(st: SimState, idx: torch.Tensor) -> SimState:
 
 
 def _cuda_sync_yield(device: torch.device, yield_ms: float = 0.0) -> None:
-    """Drain CUDA stream and optionally sleep briefly so Windows WSL2 WDDM DPC queues never starve."""
-    if device.type == "cuda":
+    """Drain CUDA stream and sleep briefly ONLY when WDDM yielding is requested (`yield_ms > 0`).
+    On native Linux CUDA (`yield_ms <= 0`), skip forced stream syncs to avoid pipeline stalls."""
+    if device.type == "cuda" and float(yield_ms) > 0.0:
         torch.cuda.synchronize(device)
-        if yield_ms > 0.0:
-            time.sleep(float(yield_ms) * 1e-3)
+        time.sleep(float(yield_ms) * 1e-3)
 
 
 def _mv_mean_log_prob(

@@ -3097,28 +3097,26 @@ def nets(a, dev):
 
 def zeropower_newtonschulz5(G, steps=5):
     """5-step quintic Newton-Schulz matrix orthogonalization (Jordan 2024; Kimi Moonlight 2025).
-    Projects 2D momentum update G to the nearest semi-orthogonal matrix (equalized singular values)."""
+    Projects 2D momentum update G to the nearest semi-orthogonal matrix (equalized singular values).
+    Zero host-side scalar reads (`_local_scalar_dense`): branchless on-device finite/zero guards (#281)."""
     assert G.ndim == 2
     a, b, c = 3.4445, -4.7750, 2.0315
     G_f = G.float()
     nrm = G_f.norm()
-    if not bool(torch.isfinite(nrm).item()) or float(nrm.item()) == 0.0:
-        return torch.zeros_like(G)
-    X_f = G_f / nrm.clamp_min(1e-7)
+    good = torch.isfinite(nrm) & (nrm != 0.0)
+    X_f = torch.where(good, G_f, 0.0) / torch.where(good, nrm.clamp_min(1e-7), 1.0)
     X = X_f.bfloat16() if G.is_cuda else X_f
     trans = X.size(0) > X.size(1)
     if trans:
         X = X.T
     for _ in range(steps):
-        A = X@X.T
-        B = b*A+c*(A@A)
-        X = a*X+B@X
+        A = X @ X.T
+        B = b * A + c * (A @ A)
+        X = a * X + B @ X
     if trans:
         X = X.T
     out = X.to(G.dtype)
-    if not bool(torch.isfinite(out).all().item()):
-        return torch.zeros_like(G)
-    return out
+    return torch.where(torch.isfinite(out).all(), out, 0.0)
 
 
 class MuonAdamW(torch.optim.Optimizer):
@@ -3133,6 +3131,17 @@ class MuonAdamW(torch.optim.Optimizer):
     @torch.no_grad()
     def step(self, closure=None):
         loss = None if closure is None else closure()
+        # Preserve standalone partial-skip semantics with at most one batched bool-vector D2H read per
+        # device and ZERO per-tensor `_local_scalar_dense` host syncs (#281).
+        batches: dict[torch.device, list[torch.Tensor]] = {}
+        for group in self.param_groups:
+            for p in group['params']:
+                if p.grad is not None:
+                    batches.setdefault(p.grad.device, []).append(p)
+        rejected: set[int] = set()
+        for entries in batches.values():
+            finite = torch.stack([torch.isfinite(p.grad).all() for p in entries])
+            rejected.update(id(p) for p, ok in zip(entries, finite.tolist()) if not ok)
         for g in self.param_groups:
             lr = g['lr']
             wd = g['weight_decay']
@@ -3142,7 +3151,7 @@ class MuonAdamW(torch.optim.Optimizer):
                     if p.grad is None:
                         continue
                     grad = p.grad
-                    if not bool(torch.isfinite(grad).all().item()):
+                    if id(p) in rejected:
                         continue
                     st = self.state[p]
                     if 'buf' not in st:
@@ -3150,8 +3159,6 @@ class MuonAdamW(torch.optim.Optimizer):
                     buf = st['buf']
                     buf.lerp_(grad, 1.-mom)
                     u = zeropower_newtonschulz5(grad.lerp(buf, mom))
-                    if not bool(torch.isfinite(u).all().item()):
-                        continue
                     if wd:
                         p.mul_(1.-lr*wd)
                     p.add_(u, alpha=-lr*(.2*math.sqrt(max(p.shape[0], p.shape[1]))))
@@ -3162,7 +3169,7 @@ class MuonAdamW(torch.optim.Optimizer):
                     if p.grad is None:
                         continue
                     grad = p.grad
-                    if not bool(torch.isfinite(grad).all().item()):
+                    if id(p) in rejected:
                         continue
                     st = self.state[p]
                     if 'step' not in st:
