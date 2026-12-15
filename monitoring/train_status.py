@@ -19,7 +19,7 @@ ROOT = Path(os.environ.get('AIO_COLAB_ROOT', Path.home()/'colab-runs'))
 DEST = '/home/ubuntu/decks/aio/train-status.json'
 # Match the default --hours of each trainer unless the launcher overrides it.
 TRAIN_HOURS = {'aio.train': 2., 'aio.nodiff_train': 24., 'aio.dense_train': 2.5,
-               'aio.dense_v3_train': 36., 'aio.m2_train': 48.}
+               'aio.dense_v3_train': 36., 'aio.m2_train': 48., 'aio.m3_train': 72.}
 TRAIN_MODULES = tuple(TRAIN_HOURS)
 # Match aio.dense_train's frozen suites without importing the GPU training stack.
 CANARY_SUITES = {'synth-12x5', 'shift-12x5', 'fault-12x5', 'unpaired-12x5', 'mech-heldout'}
@@ -44,12 +44,21 @@ def _finite(x):
 
 
 def _is_train_cmd(cmd):
-    return any(m in cmd for m in TRAIN_MODULES)
+    return any(m in cmd for m in TRAIN_MODULES) or any(
+        re.search(r'(?:^|/)run_m[23][^/]*\.py$', str(tok)) for tok in cmd
+    )
 
 
 def _hours_limit(cmd):
     cap = flag(cmd, '--hours')
-    return cap if cap is not None else next((h for m, h in TRAIN_HOURS.items() if m in cmd), None)
+    if cap is not None:
+        return cap
+    h = next((v for m, v in TRAIN_HOURS.items() if m in cmd), None)
+    if h is not None:
+        return h
+    if any(re.search(r'(?:^|/)run_m[23][^/]*\.py$', str(tok)) for tok in cmd):
+        return 72.
+    return None
 
 
 def _row_t_row(r):
