@@ -582,7 +582,14 @@ def apply_permutation(
         else:
             for k in _CV_1D_KEYS:
                 out[k] = _gather_last(out[k], row_perm)
-        for opt_ck in ("cv_meas", "cv_meas_band", "cv_frame_id", "cv_sample_id"):
+        for opt_ck in (
+            "cv_meas",
+            "cv_meas_band",
+            "cv_frame_id",
+            "cv_sample_id",
+            "cv_prev_valid",
+            "cv_last_valid_span",
+        ):
             if opt_ck in out and out[opt_ck] is not None:
                 out[opt_ck] = _gather_last(out[opt_ck], row_perm)
         for opt_sk in ("cv_sched_delta", "cv_sched_tau_s", "cv_sched_valid"):
