@@ -118,10 +118,12 @@ from aio.m3_net import (
     SurpriseCacheM3,
     WORLD_PRED_UNITS_TOL,
     clone_expand_policy_state_m3,
+    migrate_aio_m3_surprise_norm_to_v2,
     migrate_aio_m3_world_pred_to_band,
     resolve_aio_m3_policy_cfg,
     save_aio_m3_ckpt,
     snapshot_policy_state_m3,
+    validate_aio_m3_surprise_norm_version,
     validate_aio_m3_world_pred_units,
 )
 from aio.nodiff_env import AsyncBatchPrefetcher, ReadyBatch, assert_zero_leakage
@@ -273,6 +275,12 @@ def build_train_recipe(
     }
     if bool(getattr(args, "async_rollout", False)):
         recipe["async_rollout"] = True
+    gc_val = float(getattr(args, "grad_clip", 1.5))
+    if abs(gc_val - 1.5) > 1e-12:
+        recipe["grad_clip"] = gc_val
+    rl_gc_val = float(getattr(args, "rl_grad_clip", 1.0))
+    if abs(rl_gc_val - 1.0) > 1e-12:
+        recipe["rl_grad_clip"] = rl_gc_val
     return _norm_recipe_val(recipe)
 
 
@@ -2935,6 +2943,7 @@ def train_base_step_m2(
     wddm_yield_ms: float = 0.0,
     sync_layers: bool = False,
     grad_ckpt: bool | int | str = True,
+    grad_clip: float = 1.5,
 ) -> dict[str, float]:
     B, T = ep["B"], ep["T"]
     t0 = int(torch.randint(0, max(1, T - chunk_len + 1), (1,)).item())
@@ -3330,7 +3339,7 @@ def train_base_step_m2(
 
     step_applied = False
     if has_any_backward and not nonfinite_hit:
-        gn = float(nn.utils.clip_grad_norm_(list(policy.parameters()) + list(aux.parameters()), 1.5).item())
+        gn = float(nn.utils.clip_grad_norm_(list(policy.parameters()) + list(aux.parameters()), float(grad_clip)).item())
         if math.isfinite(gn):
             opt.step()
             step_applied = True
@@ -3384,6 +3393,7 @@ def train_tree_rl_step_m2(
     wddm_yield_ms: float = 0.0,
     sync_layers: bool = False,
     grad_ckpt: bool | int | str = True,
+    grad_clip: float = 1.0,
     amp: bool = True,
     device: torch.device,
 ) -> dict[str, float]:
@@ -3946,7 +3956,7 @@ def train_tree_rl_step_m2(
 
     step_applied = False
     if has_any_backward and not nonfinite_hit:
-        gn = float(nn.utils.clip_grad_norm_(policy.parameters(), 1.0).item())
+        gn = float(nn.utils.clip_grad_norm_(policy.parameters(), float(grad_clip)).item())
         if math.isfinite(gn):
             opt.step()
             step_applied = True
@@ -4602,6 +4612,14 @@ def main(argv: Optional[list[str]] = None) -> int:
         default=False,
         help="Explicitly migrate a resumed legacy M.3 'tol' world_pred head to 'band' by resetting world_pred on policy & EMA and clearing its optimizer state.",
     )
+    ap.add_argument(
+        "--migrate-surprise-norm",
+        action="store_true",
+        default=False,
+        help="Explicitly migrate a resumed legacy M.3 CausalSurpriseModuleM3 ('legacy_v1') to size-invariant 'norm_v2' (symlog + 1/sqrt(n_mv*d_pipe)) on policy & EMA, resetting only surprise_mod/pipe_mem.mv_proj optimizer moments.",
+    )
+    ap.add_argument("--grad-clip", type=float, default=1.5, help="Global grad-norm clip for base update steps (default 1.5).")
+    ap.add_argument("--rl-grad-clip", type=float, default=1.0, help="Global grad-norm clip for Tree-RL update steps (default 1.0).")
     ap.add_argument("--reset-iter", action="store_true", default=False)
     ap.add_argument("--reset-best", action="store_true", default=False)
     ap.add_argument("--seed", type=int, default=20261301)
@@ -4815,6 +4833,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             pre_exact_blockers.append("--reset-best")
         if args.migrate_world_pred_to_band:
             pre_exact_blockers.append("--migrate-world-pred-to-band")
+        if args.migrate_surprise_norm:
+            pre_exact_blockers.append("--migrate-surprise-norm")
         if rs_pre is None or rs_pre.get("schema") != RESUME_STATE_SCHEMA:
             pre_exact_blockers.append("missing_or_legacy_resume_state")
             pre_compat_level = "legacy_no_resume_state"
@@ -4934,6 +4954,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     meta_r: dict[str, Any] = {}
     legacy_best_dev_history: list[dict[str, Any]] = []
     world_pred_migration: Optional[dict[str, Any]] = None
+    surprise_norm_migration: Optional[dict[str, Any]] = None
     rescore_rows: list[dict[str, Any]] = []
 
     active_resume_mode = "fresh"
@@ -5088,9 +5109,14 @@ def main(argv: Optional[list[str]] = None) -> int:
 
         if isinstance(meta_r.get("world_pred_migration"), Mapping):
             world_pred_migration = dict(meta_r["world_pred_migration"])
+        if isinstance(meta_r.get("surprise_norm_migration"), Mapping):
+            surprise_norm_migration = dict(meta_r["surprise_norm_migration"])
         if is_m3_cli:
             validate_aio_m3_world_pred_units(policy, label="resumed policy")
             validate_aio_m3_world_pred_units(policy_ema, label="resumed policy_ema")
+            validate_aio_m3_surprise_norm_version(policy, label="resumed policy")
+            validate_aio_m3_surprise_norm_version(policy_ema, label="resumed policy_ema")
+            migrated_cfg = False
             if args.migrate_world_pred_to_band:
                 world_pred_migration = migrate_aio_m3_world_pred_to_band(
                     policy,
@@ -5098,10 +5124,33 @@ def main(argv: Optional[list[str]] = None) -> int:
                     opt=opt,
                     at_iter=start_iter,
                 )
+                migrated_cfg = migrated_cfg or bool(world_pred_migration.get("migrated", False))
                 print(
                     f"[{args.name}] Explicit world_pred migration: {world_pred_migration}",
                     flush=True,
                 )
+            if args.migrate_surprise_norm:
+                surprise_norm_migration = migrate_aio_m3_surprise_norm_to_v2(
+                    policy,
+                    policy_ema=policy_ema,
+                    opt=opt,
+                    at_iter=start_iter,
+                )
+                migrated_cfg = migrated_cfg or bool(surprise_norm_migration.get("migrated", False))
+                print(
+                    f"[{args.name}] Explicit surprise_norm migration: {surprise_norm_migration}",
+                    flush=True,
+                )
+            if migrated_cfg:
+                expected_train_recipe = build_train_recipe(
+                    args,
+                    arch=str(args.arch).lower(),
+                    policy_cfg=policy.config(),
+                    factory_cfg_sha256=expected_factory_sha,
+                    device=device,
+                )
+                expected_train_recipe_sha = train_recipe_sha256(expected_train_recipe)
+                lineage["train_recipe_sha256"] = expected_train_recipe_sha
         if not args.reset_best and args.eval_every > 0:
             best_main_id = bench_eval_id(Path(args.refs_dir), eval_suites)
             best_main = resume_best(meta_r, "best_main", best_main_id)
@@ -5485,6 +5534,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                         wddm_yield_ms=args.wddm_yield_ms,
                         sync_layers=args.sync_layers,
                         grad_ckpt=gc_tree_now,
+                        grad_clip=float(args.rl_grad_clip),
                         amp=args.amp,
                         device=device,
                     )
@@ -5540,6 +5590,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     wddm_yield_ms=args.wddm_yield_ms,
                     sync_layers=args.sync_layers,
                     grad_ckpt=gc_b,
+                    grad_clip=float(args.grad_clip),
                 )
                 base_stats.append(st_b)
                 total_grad_attempts += 1
@@ -5794,6 +5845,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                         "dev_val_steps": args.dev_val_steps,
                         "legacy_best_dev_history": legacy_best_dev_history,
                         **({"world_pred_migration": world_pred_migration} if world_pred_migration is not None else {}),
+                        **({"surprise_norm_migration": surprise_norm_migration} if surprise_norm_migration is not None else {}),
                     },
                     resume_state=resume_state_now,
                     replay=replay,
@@ -5862,6 +5914,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     "dev_audit": dv_audit,
                     "legacy_best_dev_history": legacy_best_dev_history,
                     **({"world_pred_migration": world_pred_migration} if world_pred_migration is not None else {}),
+                    **({"surprise_norm_migration": surprise_norm_migration} if surprise_norm_migration is not None else {}),
                 }
                 eval_f.write(json.dumps(dv_row) + "\n")
                 eval_f.flush()
@@ -5973,6 +6026,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     "classical_pathologies": classical,
                     "legacy_best_dev_history": legacy_best_dev_history,
                     **({"world_pred_migration": world_pred_migration} if world_pred_migration is not None else {}),
+                    **({"surprise_norm_migration": surprise_norm_migration} if surprise_norm_migration is not None else {}),
                 }
                 eval_f.write(json.dumps(ev_row) + "\n")
                 eval_f.flush()
