@@ -1,8 +1,7 @@
 import { useLang } from "@/lib/i18n"
 
 /* Architecture diagrams matching live code on main:
-   - Current public checkpoint: AIO M.2.30M.OmniPlan (aio/m2_net.py, ~30.4M, 8-layer d=384, NeuralPairMemory 1..128, 3-iter LatentMPCPlanner).
-   - Active next-gen scaling: AIO M.3.{31M,76M,118M}.OmniFound (aio/m3_net.py, causal predictive surprise + online belief state). */
+   - Current public checkpoint: AIO M.2.30M.OmniPlan (aio/m2_net.py, ~30.4M, 8-layer d=384, NeuralPairMemory 1..128, 3-iter LatentMPCPlanner). */
 
 type Item = [string, string]
 
@@ -45,7 +44,7 @@ function NetworkSvg() {
             {tr("Deployed Runtime · One Standalone Neural Network", "上线部署态 · 单一独立神经网络（无公式与求解器）")}
           </text>
           <text x="996" y="34" textAnchor="end" fontSize="12" fill="var(--fx-black-4)">
-            {tr("M.2 public 30.4M · M.3 scaling 31M–118M · any plant size", "M.2 公开版 3040 万 · M.3 扩展 31M–118M · 适配任意规模")}
+            {tr("AIO M.2.30M.OmniPlan · 30.4M · any plant size", "AIO M.2.30M.OmniPlan · 3040 万参数 · 适配任意规模")}
           </text>
 
           <rect x="22" y="64" width="186" height="84" rx="7" fill="var(--surface)" stroke="var(--border)" strokeWidth="1.4" />
@@ -142,10 +141,10 @@ function NetworkSvg() {
             {tr("Online Coupling Memory", "在线耦合与延迟记忆")}
           </text>
           <text x="814" y="313" textAnchor="middle" fontSize="12" fill="var(--fx-black-4)">
-            {tr("M.2: NeuralPairMemory (1–128) · M.3: +Belief", "M.2：NeuralPairMemory（1–128）· M.3：+在线信念")}
+            {tr("NeuralPairMemory (lags 1–128)", "纯神经多滞后记忆 NeuralPairMemory（1–128 步）")}
           </text>
           <text x="814" y="329" textAnchor="middle" fontSize="12" fill="var(--ok)">
-            {tr("Causal surprise & lag ID → Backbone + Planner", "因果惊讶与多滞后辨识 → 注入主干与规划头")}
+            {tr("Multi-lag coupling ID → Backbone + Planner", "多滞后耦合辨识 → 注入主干与规划头")}
           </text>
 
           <path d="M638 155 V223 H656" fill="none" stroke="var(--fx-black)" strokeWidth="1.6" markerEnd="url(#arr-ink)" />
@@ -219,7 +218,7 @@ function TrainingSvg() {
             {tr("Control Policy", "端到端控制网络")}
           </text>
           <text x="126" y="100" textAnchor="middle" fontSize="12" fill="var(--fx-lime)">
-            {tr("M.2: 30.4M · M.3: 31M–118M", "M.2：3040 万 · M.3：31M–118M")}
+            {tr("AIO M.2.30M.OmniPlan (30.4M)", "AIO M.2.30M.OmniPlan（3040 万参数）")}
           </text>
           <text x="126" y="128" textAnchor="middle" fontSize="12" fill="#e2e8f0">
             {tr("Sees ONLY public noisy", "只看公开无量纲含噪仪表")}
@@ -393,10 +392,10 @@ const NET_NOTES: { h: Item; t: Item }[] = [
     ],
   },
   {
-    h: ["M.2 OmniPlan → M.3 OmniFound", "从 M.2 OmniPlan 到 M.3 OmniFound"],
+    h: ["Pure-neural latent planning", "纯神经隐空间规划"],
     t: [
-      "Public M.2.30M pairs NeuralPairMemory (lags 1–128) with a 3-iteration LatentMPCPlanner; active M.3 (31M–118M) adds Layer-0 causal surprise and online belief state.",
-      "公开版 M.2.30M 结合多滞后 NeuralPairMemory（1–128 步）与 3 步隐空间规划头；在训 M.3（31M–118M）进一步引入第 0 层因果预测惊讶与在线信念状态。",
+      "AIO M.2.30M.OmniPlan combines multi-lag NeuralPairMemory (lags 1–128) with a 3-iteration LatentMPCPlanner in one forward pass, without any online solver.",
+      "AIO M.2.30M.OmniPlan 将多滞后 NeuralPairMemory（1–128 步）与 3 步隐空间规划头融入单次前向推理，部署态不含在线求解器。",
     ],
   },
 ]

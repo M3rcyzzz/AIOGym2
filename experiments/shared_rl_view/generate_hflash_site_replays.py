@@ -322,12 +322,47 @@ def _build_raw_for_converter(
     return raw
 
 
+def _build_aio_controller(ckpt: str, arch: str, device: str, batch: Any):
+    if arch == "auto":
+        ck = torch.load(ckpt, map_location="cpu", weights_only=False)
+        if isinstance(ck, dict):
+            a = str(ck.get("arch") or "").lower()
+            m = str(ck.get("model") or "").lower()
+            if a == "m3" or "m.3." in m or "omnifound" in m:
+                arch = "m3"
+            elif a == "m2" or "m.2." in m or "omniplan" in m:
+                arch = "m2"
+            else:
+                arch = "aio"
+        else:
+            arch = "aio"
+    if arch == "m2":
+        from aio.m2_net import AIOM2Controller, load_aio_m2_policy
+        dev = torch.device(device)
+        pol, ck = load_aio_m2_policy(ckpt, device=dev)
+        if isinstance(ck, dict) and "policy_ema" in ck:
+            pol.load_state_dict(ck["policy_ema"], strict=True)
+        pol.eval()
+        return AIOM2Controller(pol, device=dev, amp=False)
+    if arch == "m3":
+        from aio.m3_net import AIOM3Controller, load_aio_m3_policy
+        dev = torch.device(device)
+        pol, ck = load_aio_m3_policy(ckpt, device=dev)
+        if isinstance(ck, dict) and "policy_ema" in ck:
+            pol.load_state_dict(ck["policy_ema"], strict=True)
+        pol.eval()
+        return AIOM3Controller(pol, device=dev, amp=False)
+    aio_ctl, _ = build_controller("aio.hflash_adapter:policy", ckpt, device=device, batch=batch)
+    return aio_ctl
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Generate Hflash H5 v2 site replays for research-site")
     ap.add_argument("--h5-v2-dir", type=Path, default=Path("/mnt/d/aiogym2-runs/h5_bench_v2"))
     ap.add_argument("--ckpt", type=str, required=True)
-    ap.add_argument("--label", type=str, default="Stage 15B r50")
-    ap.add_argument("--label-zh", type=str, default="第十五阶段 B 第 50 轮")
+    ap.add_argument("--arch", type=str, default="auto", choices=("auto", "aio", "m2", "m3"))
+    ap.add_argument("--label", type=str, default="AIO M.2.30M.OmniPlan")
+    ap.add_argument("--label-zh", type=str, default="AIO M.2.30M.OmniPlan")
     ap.add_argument("--steps", type=int, default=720)
     ap.add_argument("--device", type=str, default="cuda")
     ap.add_argument("--out-dir", type=Path, required=True)
@@ -338,7 +373,12 @@ def main(argv: list[str] | None = None) -> int:
     ck_meta = {"iter": ck_raw.get("iter"), "samples": ck_raw.get("samples")} if isinstance(ck_raw, dict) else {}
     del ck_raw
 
-    policy_dev = args.device if (args.device == "cuda" and torch.cuda.is_available()) else "cpu"
+    if args.device == "cuda" and torch.cuda.is_available():
+        policy_dev = "cuda"
+    elif args.device == "mps" and torch.backends.mps.is_available():
+        policy_dev = "mps"
+    else:
+        policy_dev = "cpu"
     batch_cache: dict[str, tuple[Any, dict[str, Any]]] = {}
 
     manifest_rows = []
@@ -362,7 +402,7 @@ def main(argv: list[str] | None = None) -> int:
         batch, refs = batch_cache[sname]
         is_mech = len(batch.mech_groups) > 0
         idx = _pick_unit(batch, refs, spec["pick_mode"])
-        aio_ctl, _ = build_controller("aio.hflash_adapter:policy", args.ckpt, device=policy_dev, batch=batch)
+        aio_ctl = _build_aio_controller(args.ckpt, args.arch, policy_dev, batch)
         # export_replay runs the selected unit. Bind each MPC to that same unit.
         unit = batch.select_units([idx])
         dmc_ctl = StaticMPC.from_batch(unit, horizon=60, robust=is_mech)
