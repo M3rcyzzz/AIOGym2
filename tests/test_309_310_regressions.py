@@ -742,3 +742,130 @@ def test_309_monotonicity_lineage_guard_and_idempotent_repeat_commit(tmp_path: P
     # Active committed state untouched
     man_now = json.loads((dst / cj.COMMITTED_MANIFEST_NAME).read_text(encoding="utf-8"))
     assert man_now["primary"]["iter"] == 2 and man_now["prev"]["iter"] == 1
+
+
+def test_309_stdlib_only_sync_without_torch_preserves_replay_and_upgrades_legacy_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: on stdlib-only watcher hosts (e.g. Mac Homebrew python without `torch`),
+    `colab_job` MUST extract exact `resume_state` and verify `replay_state*.pt` via pure-stdlib
+    zip metadata parsing without importing `torch`, never dropping `replay_state.pt` or writing
+    `has_replay=False, iter=-1`."""
+    import builtins
+
+    cj = _load_colab_job()
+    p = _tiny_m3(79)
+    J = tmp_path / "vm"
+    cj.ROOT = tmp_path / "receiver"
+    job = dict(name="notorch", sync_last=True)
+    received = cj.ROOT / job["name"] / "run"
+    for path in (J / "run", received):
+        path.mkdir(parents=True)
+
+    def save(n: int) -> None:
+        tr._save_atomic_last_checkpoint(
+            save_aio_m3_ckpt,
+            J / "run",
+            p,
+            None,
+            policy_ema=None,
+            opt=None,
+            meta={"iter": n},
+            resume_state=dict(
+                iter=n,
+                consumed_ticket=500 + n,
+                branch_id="branch-stdlib",
+                train_recipe_sha256="c" * 64,
+                factory_cfg_sha256="d" * 64,
+            ),
+            replay=[{"n": n}],
+        )
+
+    def emu(s: str, job_d: dict[str, Any], code: str, **kw: Any) -> dict[str, Any]:
+        if code == cj.STATUS:
+            return {"files": {"run/" + f.name: [f.stat().st_size, f.stat().st_mtime] for f in (J / "run").glob("*.pt")}}
+        sink = io.StringIO()
+        with contextlib.redirect_stdout(sink):
+            exec(cj.STAGE, dict(J=str(J), MARK=cj.MARK, PART=cj.PART, **kw))
+        return json.loads(sink.getvalue().split(cj.MARK)[-1])
+
+    cj.rexec = emu
+    cj.download_part = lambda s, rp, lp, **kw: shutil.copyfile(J / ".xfer" / Path(rp).name, lp)
+
+    save(1)
+    save(2)
+
+    # Seed a legacy broken committed_gen.json (`iter=-1, has_replay=False`) with a stale replay_state.pt
+    (received / "replay_state.pt").write_bytes(b"stale-non-zip-replay")
+    (received / cj.COMMITTED_MANIFEST_NAME).write_text(
+        json.dumps(
+            {
+                "schema": "colab_committed_gen_v1",
+                "committed_at": 1.0,
+                "primary": {
+                    "format": "colab_exact_pair_v1",
+                    "iter": -1,
+                    "consumed_ticket": -1,
+                    "ckpt_sha256": "0" * 64,
+                    "replay_sha256": "",
+                    "train_recipe_sha256": "",
+                    "factory_cfg_sha256": "",
+                    "branch_id": "",
+                    "has_replay": False,
+                    "gen_dir": "g-1_deadbeef",
+                },
+                "prev": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    real_import = builtins.__import__
+
+    def _no_torch_import(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "torch" or name.startswith("torch."):
+            raise ModuleNotFoundError("simulated stdlib-only host without torch")
+        return real_import(name, *args, **kwargs)
+
+    # Run entire inspection, replay verification, and sync with `import torch` completely blocked!
+    with monkeypatch.context() as mp:
+        mp.setattr(builtins, "__import__", _no_torch_import)
+        info = cj._inspect_trusted_ckpt(J / "run" / "last.pt")
+        assert info is not None
+        assert info["verified_format"] is True
+        assert info["iter"] == 2
+        assert info["consumed_ticket"] == 502
+        assert info["branch_id"] == "branch-stdlib"
+        assert len(info["replay_sha"]) == 64
+        assert cj._verify_trusted_replay(
+            J / "run" / "replay_state.pt",
+            info["replay_sha"],
+            expected_iter=2,
+            expected_ticket=502,
+        )
+        # Cursor mismatch must still be rejected without torch!
+        assert not cj._verify_trusted_replay(
+            J / "run" / "replay_state.pt",
+            info["replay_sha"],
+            expected_iter=999,
+            expected_ticket=502,
+        )
+        assert not cj._verify_trusted_replay(
+            J / "run" / "replay_state.pt",
+            info["replay_sha"],
+            expected_iter=2,
+            expected_ticket=999,
+        )
+
+        cj.sync(job, "offline")
+
+    # Verify committed manifest AND full torch-side exact-resume sidecar verification!
+    man = json.loads((received / cj.COMMITTED_MANIFEST_NAME).read_text(encoding="utf-8"))
+    assert man["primary"]["iter"] == 2
+    assert man["primary"]["consumed_ticket"] == 502
+    assert man["primary"]["has_replay"] is True
+    assert len(man["primary"]["replay_sha256"]) == 64
+    assert man["prev"]["iter"] == 1
+    assert man["prev"]["has_replay"] is True
+    assert _valid_generations(received) == {2: True, 1: True}
+

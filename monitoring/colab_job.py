@@ -14,7 +14,7 @@ seconds the run's new and changed files come back to ~/colab-runs/NAME/run; a VM
 last.pt it starts from nothing, so one command serves every VM); when the command has ended its files come back and the
 VM is stopped.
 """
-import argparse, contextlib, fcntl, hashlib, inspect, json, os, re, shlex, shutil, subprocess, sys, tarfile, tempfile, threading, time, zipfile, zlib
+import _codecs, argparse, collections, contextlib, fcntl, hashlib, inspect, json, os, pickle, re, shlex, shutil, subprocess, sys, tarfile, tempfile, threading, time, zipfile, zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -699,12 +699,96 @@ def _rmtree_ro(path):
     shutil.rmtree(p, ignore_errors=True)
 
 
+class _TorchPickleStub:
+    """Lightweight placeholder for non-stdlib objects (tensors, storages, numpy, RNGs) while reading
+    metadata dicts from a PyTorch zip archive's `data.pkl` without importing `torch` or loading weights."""
+
+    def __new__(cls, *args, **kwargs):
+        return super().__new__(cls)
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def __call__(self, *args, **kwargs):
+        return _TorchPickleStub()
+
+    def __setstate__(self, state):
+        pass
+
+    def __setitem__(self, key, value):
+        pass
+
+    def __getitem__(self, key):
+        return None
+
+    def append(self, item):
+        pass
+
+    def extend(self, items):
+        pass
+
+    def update(self, *args, **kwargs):
+        pass
+
+
+_ALLOWED_PICKLE_GLOBALS = {
+    ('builtins', 'dict'): dict,
+    ('builtins', 'list'): list,
+    ('builtins', 'tuple'): tuple,
+    ('builtins', 'set'): set,
+    ('builtins', 'frozenset'): frozenset,
+    ('builtins', 'bytes'): bytes,
+    ('builtins', 'bytearray'): bytearray,
+    ('builtins', 'slice'): slice,
+    ('builtins', 'complex'): complex,
+    ('builtins', 'int'): int,
+    ('builtins', 'float'): float,
+    ('builtins', 'str'): str,
+    ('builtins', 'bool'): bool,
+    ('builtins', 'object'): object,
+    ('collections', 'OrderedDict'): collections.OrderedDict,
+    ('_codecs', 'encode'): _codecs.encode,
+}
+
+
+class _TorchZipMetaUnpickler(pickle.Unpickler):
+    def persistent_load(self, pid):
+        return None
+
+    def find_class(self, module, name):
+        return _ALLOWED_PICKLE_GLOBALS.get((module, name), _TorchPickleStub)
+
+
+def _load_torch_zip_metadata(path):
+    """Read top-level Python metadata from a PyTorch zip checkpoint (`*.pt`) using pure stdlib only.
+
+    Works on stdlib-only watcher hosts (no `torch` required) and avoids loading multi-GB tensor
+    storages into RAM during every periodic sync. Returns `None` if `path` is not a readable PyTorch
+    zip checkpoint dict.
+    """
+    p = Path(path)
+    if not zipfile.is_zipfile(p):
+        return None
+    try:
+        with zipfile.ZipFile(p, 'r') as zf:
+            pkl_members = [n for n in zf.namelist() if n == 'data.pkl' or n.endswith('/data.pkl')]
+            if not pkl_members:
+                return None
+            pkl_name = min(pkl_members, key=lambda n: (n.count('/'), len(n)))
+            with zf.open(pkl_name, 'r') as fp:
+                obj = _TorchZipMetaUnpickler(fp).load()
+    except Exception:
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
 def _inspect_trusted_ckpt(path):
     """Inspect a trusted own-job checkpoint for atomic generation verification (#309).
 
     Returns a dict with `{path, ckpt_sha, iter, consumed_ticket, replay_sha, recipe_sha, factory_sha,
-    branch_id, mtime, verified_format}` or `None` if the file is unreadable/corrupt. Only deserializes
-    checkpoints produced by this job.
+    branch_id, mtime, verified_format}` or `None` if the file is unreadable/corrupt. Uses pure-stdlib
+    PyTorch zip metadata extraction first so stdlib-only watcher hosts verify exact `replay_sha256`
+    and `iter` without importing `torch` or allocating multi-GB tensor storage.
     """
     p = Path(path)
     if not p.is_file():
@@ -714,19 +798,15 @@ def _inspect_trusted_ckpt(path):
         mtime = float(p.stat().st_mtime)
     except OSError:
         return None
-    try:
-        import torch
-    except Exception:
-        return dict(
-            path=p, ckpt_sha=ckpt_sha, iter=-1, consumed_ticket=-1, replay_sha='', recipe_sha='',
-            factory_sha='', branch_id='', mtime=mtime, verified_format=False,
-        )
     if not zipfile.is_zipfile(p):
         return None
-    try:
-        ck = torch.load(p, map_location='cpu', weights_only=False)
-    except Exception:
-        return None
+    ck = _load_torch_zip_metadata(p)
+    if ck is None:
+        try:
+            import torch
+            ck = torch.load(p, map_location='cpu', weights_only=False)
+        except Exception:
+            return None
     if not isinstance(ck, dict):
         return None
     rs = ck.get('resume_state') if isinstance(ck.get('resume_state'), dict) else {}
@@ -765,14 +845,13 @@ def _verify_trusted_replay(path, expected_sha, *, expected_iter=None, expected_t
             return False
     except OSError:
         return False
-    try:
-        import torch
-    except Exception:
-        return True
-    try:
-        obj = torch.load(p, map_location='cpu', weights_only=False)
-    except Exception:
-        return False
+    obj = _load_torch_zip_metadata(p)
+    if obj is None:
+        try:
+            import torch
+            obj = torch.load(p, map_location='cpu', weights_only=False)
+        except Exception:
+            return False
     if not isinstance(obj, dict) or not ('episodes' in obj or 'replay' in obj):
         return False
     if expected_iter is not None and expected_iter >= 0 and 'iter' in obj:
