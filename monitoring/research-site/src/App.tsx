@@ -47,31 +47,22 @@ function HeroScoreboard({ p, tr }: { p: Progress | null; tr: Tr }) {
   }
   const tables = p.tables || []
   const tMain = tables.find((t) => t.chart && !t.dots && !t.compare && t.cols.length >= 5)
-  const tExt = tables.find((t) => t.chart && !t.dots && !t.compare && t.cols.length === 2)
   const tLineage = tables.find((t) => !t.chart && t.rows.some((r) => r.name.toLowerCase().includes("unpaired")))
   const iInd = findCol(tMain, "industrial")
   const iShift = findCol(tMain, "shift")
-  const iNeq = findCol(tExt, "neqsim")
-  const iDw = findCol(tExt, "dwsim")
 
   const indNet = iInd >= 0 ? rowVal(tMain, "net", iInd) : null
   const indMpc = iInd >= 0 ? rowVal(tMain, "dmc", iInd) : null
   const shiftNet = iShift >= 0 ? rowVal(tMain, "net", iShift) : null
   const shiftMpc = iShift >= 0 ? rowVal(tMain, "dmc", iShift) : null
-  const neqNet = iNeq >= 0 ? rowVal(tExt, "net", iNeq) : null
-  const neqMpc = iNeq >= 0 ? rowVal(tExt, "dmc", iNeq) : null
-  const dwNet = iDw >= 0 ? rowVal(tExt, "net", iDw) : null
-  const dwMpc = iDw >= 0 ? rowVal(tExt, "dmc", iDw) : null
   const meanNet = rowMean(tMain, "net")
   const meanMpc = rowMean(tMain, "dmc")
 
   const blindRow = tLineage?.rows.find((r) => r.name.toLowerCase().includes("unpaired"))
   const iPub = tLineage ? tLineage.cols.findIndex(([en]) => en.toLowerCase().includes("public")) : -1
-  const iPrev131 = tLineage ? tLineage.cols.findIndex(([en]) => en.toLowerCase().includes("15b")) : -1
   const blindNet = blindRow && iPub >= 0 ? parseScore(blindRow.v[iPub]) : null
-  const blindPrev = blindRow && iPrev131 >= 0 && iPrev131 !== iPub ? parseScore(blindRow.v[iPrev131]) : null
 
-  if (indNet == null && shiftNet == null && neqNet == null && meanNet == null && blindNet == null) return null
+  if (indNet == null && shiftNet == null && meanNet == null && blindNet == null) return null
 
   return (
     <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4">
@@ -105,21 +96,13 @@ function HeroScoreboard({ p, tr }: { p: Progress | null; tr: Tr }) {
           )}
         />
       )}
-      {blindNet != null ? (
+      {blindNet != null && (
         <Stat
           value={blindNet.toFixed(1)}
           unit={tr("100% safe", "零跳停")}
           label={tr(
-            `Blind pairing 12×5 · no pairing hints${blindPrev != null ? ` (prev 131M ${blindPrev.toFixed(1)})` : ""}`,
-            `隐藏配对盲控 12×5 · 零配对提示${blindPrev != null ? `（旧 131M ${blindPrev.toFixed(1)}）` : ""}`,
-          )}
-        />
-      ) : neqNet != null && dwNet != null && (
-        <Stat
-          value={`${neqNet.toFixed(1)} / ${dwNet.toFixed(1)}`}
-          label={tr(
-            `NeqSim / DWSIM (Static-model MPC ${neqMpc?.toFixed(1) ?? "—"} / ${dwMpc?.toFixed(1) ?? "—"})`,
-            `NeqSim / DWSIM 外部仿真（静态模型 MPC ${neqMpc?.toFixed(1) ?? "—"} / ${dwMpc?.toFixed(1) ?? "—"}）`,
+            "Blind pairing 12×5 · no pairing hints",
+            "隐藏配对盲控 12×5 · 零配对提示",
           )}
         />
       )}

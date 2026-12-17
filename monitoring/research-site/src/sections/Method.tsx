@@ -7,7 +7,6 @@ import { NetworkDiagram, TrainingDiagram } from "@/sections/SeqDiagram"
 /* 02 · How the controller works, interface boundary, Hflash split, and black-box RL pipeline.
    Unified naming: AIO M.<ver>.<params>.<feature>.
    - Current public release: AIO M.2.30M.OmniPlan (aio/m2_net.py, ~30.4M, 8-layer d=384, NeuralPairMemory 1..128, 3-iter LatentMPCPlanner).
-   - Active next-gen scaling: AIO M.3.{31M,76M,118M}.OmniFound (aio/m3_net.py, causal predictive surprise + online belief state).
    - Simulator & benchmark: Hflash (https://github.com/M3rcyzzz/Hflash), strictly forward-only. */
 
 type Item = [string, string]
@@ -78,15 +77,15 @@ const SPEC_BLOCKS: Block[] = [
     ],
   },
   {
-    h: ["3 · Network architecture (M.2 OmniPlan & M.3 OmniFound)", "3 · 网络结构（M.2 OmniPlan 与在训 M.3 OmniFound）"],
+    h: ["3 · Network architecture (AIO M.2.30M.OmniPlan)", "3 · 网络结构（AIO M.2.30M.OmniPlan）"],
     items: [
       [
-        "Public AIO M.2.30M.OmniPlan (30.4M): shared channel encoders (d=384, 8 layers, 8 heads, d_pair=48), pure-neural multi-lag NeuralPairMemory (lags 1–128), and a 3-iteration LatentMPCPlanner outputting rate-limited increments directly.",
-        "公开版 AIO M.2.30M.OmniPlan（3040 万参数）：共享通道编码器（d=384、8 层、8 头、d_pair=48）、纯神经多滞后 NeuralPairMemory（1–128 步）与 3 步迭代 LatentMPCPlanner，直接输出限幅增量。",
+        "AIO M.2.30M.OmniPlan (30.4M): shared channel encoders (d=384, 8 layers, 8 heads, d_pair=48), pure-neural multi-lag NeuralPairMemory (lags 1–128), and a 3-iteration LatentMPCPlanner outputting rate-limited increments directly.",
+        "AIO M.2.30M.OmniPlan（3040 万参数）：共享通道编码器（d=384、8 层、8 头、d_pair=48）、纯神经多滞后 NeuralPairMemory（1–128 步）与 3 步迭代 LatentMPCPlanner，直接输出限幅增量。",
       ],
       [
-        "Active AIO M.3 OmniFound (31M / 76M / 118M): adds deployable Layer-0 CausalSurpriseModuleM3, an online fast/slow belief state, a pre-calibrated public world head, and scale-aware latent planning—still one pure neural forward pass with zero deploy formulas.",
-        "在训 AIO M.3 OmniFound（31M / 76M / 118M）：新增可部署的第 0 层因果预测惊讶模块、快慢在线信念状态、预校准公开世界预测头与规模感知隐空间规划，部署时依然是单次纯神经 O(1) 前向、零公式。",
+        "Shared channel weights and KV caching run a single O(1) pure-neural forward pass per control step across variable plant dimensions (4×2 to 48×20), with zero online MPC solvers or hand-coded formulas at deployment.",
+        "共享通道权重配合 KV 缓存，在任意装置规模（4×2 至 48×20）下每拍仅做单次 O(1) 纯神经前向推理，部署态不含在线 MPC 求解器或手工控制公式。",
       ],
     ],
   },
@@ -117,8 +116,8 @@ const MECH_LIST: [Item, Item, string][] = [
   [
     ["Evaluation · Mechanistic & blind external cases", "评测 · 机理与独立外部盲审案例"],
     [
-      "20 frozen Hflash eval cases (14 MIT: boilers, BSM1 wastewater, debutanizer, methanol & benzene–toluene columns, FCCU, fed-batch bioreactor, crystallizer, Williams–Otto, MMA, chiller, PEM, headbox; + 6 industrial: TEP 4-MV/9-MV, VAM, GasLib-24, refrigeration, Badgwell) + 3 unseen SciPy ODE blind-audit plants + archived NeqSim 3.30 & DWSIM 10.3.",
-      "20 族冻结 Hflash 评测案例（14 族 MIT：双/三回路汽包锅炉、BSM1、脱丁烷塔、甲醇/苯-甲苯塔、FCCU、补料生物反应、结晶器、Williams–Otto、MMA、冷机、PEM、流浆箱；+ 6 族工业：TEP 两档、VAM、GasLib-24、制冷、Badgwell）+ 3 套未见 SciPy ODE 盲审装置 + 归档 NeqSim 3.30 与 DWSIM 10.3。",
+      "20 frozen Hflash eval cases (14 MIT: boilers, BSM1 wastewater, debutanizer, methanol & benzene–toluene columns, FCCU, fed-batch bioreactor, crystallizer, Williams–Otto, MMA, chiller, PEM, headbox; + 6 industrial: TEP 4-MV/9-MV, VAM, GasLib-24, refrigeration, Badgwell) + 3 unseen SciPy ODE blind-audit plants.",
+      "20 族冻结 Hflash 评测案例（14 族 MIT：双/三回路汽包锅炉、BSM1、脱丁烷塔、甲醇/苯-甲苯塔、FCCU、补料生物反应、结晶器、Williams–Otto、MMA、冷机、PEM、流浆箱；+ 6 族工业：TEP 两档、VAM、GasLib-24、制冷、Badgwell）+ 3 套未见 SciPy ODE 盲审装置。",
     ],
     "20 + 3",
   ],
