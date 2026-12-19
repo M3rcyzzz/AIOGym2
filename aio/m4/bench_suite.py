@@ -4447,7 +4447,57 @@ def build_parser() -> argparse.ArgumentParser:
     p_ho.add_argument("--device", choices=("auto", "cpu", "cuda"), default="cpu")
     p_ho.add_argument("--fp32", action="store_true")
     p_ho.add_argument("--threads", type=int, default=1)
+
+    # 8) order-swap (#446 counterfactual order-swap billing audit)
+    p_os = sub.add_parser(
+        "order-swap",
+        help="Run #446 counterfactual 2-order swap billing audit on 7-zone compositional trees (full & mixed prior).",
+    )
+    p_os.add_argument("--actor", default="", help="Optional frozen M.4 checkpoint path.")
+    p_os.add_argument("--priors", default="full,mixed", help="Comma-separated prior visibility tiers (full,mixed).")
+    p_os.add_argument("--b", type=int, default=32, help="Plants per domain per offset.")
+    p_os.add_argument("--steps", type=int, default=192, help="Control horizon ticks (order switches at steps // 2).")
+    p_os.add_argument("--offsets", default="0", help="Comma-separated seed offsets (or 'dev8' for the 8 #446 DEV offsets).")
+    p_os.add_argument("--eval-split", action="store_true", help="Use EVAL_CASE_MAP instead of DEV_CASE_MAP.")
+    p_os.add_argument("--out", default="", help="Optional output JSON path.")
+    p_os.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
+    p_os.add_argument("--fp32", action="store_true")
+    p_os.add_argument("--threads", type=int, default=1)
     return ap
+
+
+def run_order_swap_cmd(args: argparse.Namespace) -> dict[str, Any]:
+    """CLI handler for `python -m aio.m4.bench_suite order-swap` (#446)."""
+    from aio.m4.eval_envs import ORDER_SWAP_DEV_OFFSETS, order_swap_audit
+
+    if int(args.threads) > 0:
+        torch.set_num_threads(int(args.threads))
+    dev = ("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device
+    amp = bool(dev == "cuda" and (not args.fp32) and torch.cuda.is_bf16_supported())
+    net = load_m4_actor(args.actor, device=dev).eval() if str(args.actor).strip() else None
+    cfg = net.cfg if net is not None else M4Config(size="tiny", window=128, archive=1)
+    priors = tuple(p.strip() for p in str(args.priors).split(",") if p.strip())
+    if str(args.offsets).strip().lower() == "dev8":
+        offsets: tuple[int, ...] = ORDER_SWAP_DEV_OFFSETS
+    else:
+        offsets = tuple(int(x.strip()) for x in str(args.offsets).split(",") if x.strip())
+    res = order_swap_audit(
+        cfg,
+        net=net,
+        priors=priors,
+        b=int(args.b),
+        steps=int(args.steps),
+        seed_offsets=offsets,
+        use_dev_cases=(not bool(args.eval_split)),
+        device=dev,
+        amp=amp,
+    )
+    if str(args.out).strip():
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(res, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    print(json.dumps(res, indent=2, allow_nan=False), flush=True)
+    return res
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -4466,6 +4516,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         run_release_audit(args)
     elif args.command == "handover-audit":
         run_handover_audit(args)
+    elif args.command == "order-swap":
+        run_order_swap_cmd(args)
     else:
         raise ValueError(f"Unknown command: {args.command}")
     return 0
