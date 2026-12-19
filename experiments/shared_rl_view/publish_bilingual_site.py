@@ -108,6 +108,9 @@ def build(a):
         write(out / rep, d, ascii_only=True)
     site_i18n.missing_zh(progress, 'progress.json')
     write(out / 'progress.json', progress)
+    if getattr(a, 'train_status', None):
+        ts_data = json.loads(Path(a.train_status).read_text(encoding='utf-8'))
+        write(out / 'train-status.json', ts_data)
     html = (out / 'index.html').read_text(encoding='utf-8')
     assert 'RELEASE_ID' in html and 'UPDATE_TIME_ISO' in html, 'dist/index.html lacks the release placeholders'
     (out / 'index.html').write_text(html.replace('RELEASE_ID', a.release).replace('UPDATE_TIME_ISO', progress['generated_at']), encoding='utf-8')
@@ -188,7 +191,7 @@ try:
 finally:
     up.unlink(missing_ok=True)
 live_status=old/'train-status.json'
-if live_status.is_file():shutil.copy2(live_status,new/'train-status.json')
+if live_status.is_file() and not (new/'train-status.json').is_file():shutil.copy2(live_status,new/'train-status.json')
 require_live(old,{base_digest!r})
 activate(new)
 print(json.dumps(dict(previous=str(old),live=str(new))))
@@ -225,6 +228,7 @@ if __name__ == '__main__':
     p.add_argument('--baolong', default='baolong', help="ssh destination of the training machine, or 'local' when publishing on it (build only)")
     p.add_argument('--allow-stale', action='store_true', help='build even when the notes are behind the data (build only)')
     p.add_argument('--replay', action='append', help='an exam replay from research_site_sim_replay, named as in the notes replays (repeatable; build only; default: keep the live one)')
+    p.add_argument('--train-status', default='', help='optional fresh train-status.json to bundle into the release instead of inheriting the previous release copy (build only)')
     a = p.parse_args()
     if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.-]*', a.release):
         p.error('Choose a release name containing only letters, digits, dots, underscores and dashes')

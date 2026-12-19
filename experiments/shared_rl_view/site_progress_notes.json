@@ -1,8 +1,8 @@
 {
-  "as_of": "2026-12-18T02:00:00+08:00",
+  "as_of": "2026-12-20T00:25:00+08:00",
   "status": {
-    "pill": "Public release · AIO M.2.30M.OmniPlan (30.4M)",
-    "pill_zh": "当前公开版 · AIO M.2.30M.OmniPlan（3040 万参数）"
+    "pill": "Public · AIO M.2.30M.OmniPlan (30.4M) · M.4 v4.2 in training",
+    "pill_zh": "公开版 · AIO M.2.30M.OmniPlan（3040 万）· M.4 v4.2 训练中"
   },
   "model": {
     "repo": "M3rcyzzz/AIO1",
@@ -33,13 +33,13 @@
     ]
   },
   "sim_rl": {
-    "state": "ready",
-    "pill": "Latest audited release · AIO M.2.30M.OmniPlan",
-    "pill_zh": "最新核验版本 · AIO M.2.30M.OmniPlan",
-    "title": "AIO M.2.30M.OmniPlan (30.4M) is the sole published checkpoint",
-    "title_zh": "AIO M.2.30M.OmniPlan（3040 万参数）为当前唯一公开实测版本",
-    "text": "This page retains only the latest audited evaluation of the published checkpoint AIO M.2.30M.OmniPlan (30.4M, row=1080, policy_ema, canonical tensor SHA256 b5030746..., hosted at M3rcyzzz/AIO1). Active training runs are currently paused after the 2026-12-18 full 8-track AIOGym Bench and closed blind-release-audit-v3 check.",
-    "text_zh": "本页仅保留当前公开权重 AIO M.2.30M.OmniPlan（3040 万参数，第 1080 轮 policy_ema，规范张量 SHA256 b5030746...，托管于 M3rcyzzz/AIO1）的一份最新核验记录。2026-12-18 完成全 8 赛道 AIOGym Bench 与独立封闭盲审（blind-release-audit-v3）复核后，当前训练任务处于暂停状态。"
+    "state": "training",
+    "pill": "Active training · AIO M.4 v4.2 (20M / 60M DirectRL)",
+    "pill_zh": "当前训练 · AIO M.4 v4.2（20M / 60M 纯强化学习）",
+    "title": "Public baseline remains AIO M.2.30M.OmniPlan while AIO M.4 v4.2 trains on Hflash v4.2",
+    "title_zh": "公开权重维持 AIO M.2.30M.OmniPlan，新一代 AIO M.4 v4.2 已在 Hflash v4.2 上启动训练",
+    "text": "The published weights on M3rcyzzz/AIO1 remain AIO M.2.30M.OmniPlan (30.4M, row=1080, policy_ema, canonical SHA256 b5030746...), with its single latest audited evaluation retained below. In parallel, AIO M.4 (DirectRL: one pure-RL history-conditioned Temporal + Channel Transformer without a predictive world model, critic, or MPC teacher) and Hflash v4.2 (5 compositional conserving networks, physical-time PhysicalField, 16 mechanistic pretrain ODEs, and a 6-pillar 8-metric industrial bench) are now training at 20.2M and 60.0M scales across baolong, Colab L4, and guomao (quiet-hours compliant 00:00–10:30 UTC+8). Public weights will only be updated after a candidate decisively surpasses AIO M.2.30M.OmniPlan on all 8 frozen AIOGym Bench tracks and the sealed blind audit.",
+    "text_zh": "M3rcyzzz/AIO1 当前公开权重仍为 AIO M.2.30M.OmniPlan（3040 万参数，第 1080 轮 policy_ema，规范 SHA256 b5030746...），下方评测与回放仅保留其唯一一份最新核验实测。同时，全新重构的 AIO M.4（DirectRL：单一纯策略梯度强化学习、历史上下文自适应的时间+通道 Transformer，不含预测模型、Critic 与 MPC 教师）与 Hflash v4.2（5 族质量/能量守恒组合网络、物理时间解耦 PhysicalField、16 族机理预训 ODE 与 6 支柱 8 指标评测体系）已在 baolong、Colab L4 与 guomao（严格遵守 00:00–10:30 静音）上开展 20.2M 与 60.0M 正式训练；仅当新候选在冻结 8 赛道 AIOGym Bench 与独立封闭盲审上全面稳定超越现役公开权重后，才更新公开权重。"
   },
   "exam_note": {
     "en": "All charts, tables, and interactive replays below report the single latest audited evaluation (2026-12-18) of AIO M.2.30M.OmniPlan (30.4M, row=1080, policy_ema) on the frozen 720-step AIOGym Bench (0 = Hold, 100 = causal oracle MPC) and blind-release-audit-v3 (audit_seed=2026121801).",
@@ -50,18 +50,24 @@
     "finding": "On the audited 720-step AIOGym Bench, AIO M.2.30M.OmniPlan stays 100.0% safe across all 8 tracks, averages 70.0 on the 7 paired tracks (67.5 across all 8), leads Static-model MPC on permanent drift (77.7 vs. 61.7), matches it on standard 12×5 (83.6 vs. 82.7), reaches 93.7 across the 6 industrial mechanistic cases, and scores 50.5 (100% safe) on blind pairing without any plant model. On blind-release-audit-v3 (seed 2026121801), it averages 82.0 vs. Static-model MPC across 4 unseen extreme MIMO topologies (97.9% safe) and 91.4% recovery (3/3 safe) on paired external SciPy ODE episodes.",
     "bottleneck_title": "Trails Static-model MPC on large MIMO tails, fedbatch_bio, and zero-evidence blind starts",
     "bottleneck": "Against the calibrated Static-model MPC baseline (which is given the exact initial linear model and averages 79.1 across the 7 paired tracks), the 30.4M network remains behind on 24×10 (62.7 vs. 87.5), 48×20 (42.0 vs. 68.8), and the 14 held-out mechanistic cases (70.6 vs. 91.1, driven mainly by fedbatch_bio at −100.0 and FCCU at 17.8; median 89.7). On the 3 unseen external SciPy ODE blind episodes with strictly centered zero-directional-evidence initial states, the odd-equivariant controller outputs near-zero moves (−3.8% vs. Static-model MPC, 66.7% safe).",
-    "next_title": "Keep M.2.30M as public baseline while addressing tail stability and long-dead-time control",
-    "next": "Active training is paused following the 2026-12-18 audit; AIO M.2.30M.OmniPlan remains the published checkpoint on Hugging Face and ModelScope. Future iterations will target worst-10% MIMO tail stability, calm-plant restraint, and unseen blind-start excitation before replacing public weights."
+    "next_title": "Train AIO M.4 v4.2 (20M / 60M DirectRL) on Hflash v4.2 and gate strictly on frozen bench + blind audit",
+    "next": "AIO M.2.30M.OmniPlan remains the sole published checkpoint on Hugging Face and ModelScope while AIO M.4 v4.2 trains pure on-policy leave-one-out RL across 31 plant families (5 compositional networks, physical-time PhysicalField, and 16 mechanistic pretrain ODEs) at 20.2M and 60.0M parameter scales. Candidates are evaluated on the 6-pillar 8-metric industrial bench, unseen handover coverage (CompressedAirHeaderPlant, DelayCommitRig, ColinearOutageRig), frozen 8-track AIOGym Bench, and sealed blind audit before any public weight release."
   },
   "insights_zh": {
     "finding_title": "单一 30.4M 权重 7 主赛道均分 70.0（全 8 赛道 100% 安全），独立盲审通过",
     "finding": "在最新核验的 720 步 AIOGym Bench 上，AIO M.2.30M.OmniPlan 在全部 8 条赛道保持 100.0% 安全率，7 条配对赛道均分 70.0（全 8 赛道均分 67.5）：永久漂移 12×5 领先静态模型 MPC（77.7 对 61.7），标准 12×5 与其基本持平（83.6 对 82.7），6 族工业机理均分 93.7，无模型盲控 unpaired-12x5 得 50.5（零跳停）。在 blind-release-audit-v3（seed=2026121801）中，4 组未见极端 MIMO 拓扑相对静态模型 MPC 均分 82.0（安全率 97.9%），3 个配对外部 SciPy ODE 回合平均恢复率 91.4%（3/3 安全）。",
     "bottleneck_title": "大规模 MIMO 尾部、补料生物反应与零先验盲控初态仍有差距",
     "bottleneck": "对照拥有初始线性模型的校准版静态模型 MPC（7 主赛道均分 79.1），30.4M 网络在 24×10（62.7 对 87.5）、48×20（42.0 对 68.8）以及 14 族留出机理（70.6 对 91.1，中位 89.7，主要受补料生物反应器 −100.0 与 FCCU 17.8 拖累）上仍落后。在 3 个完全居中、无方向先验的外部 SciPy ODE 盲控回合中，奇对称控制器几乎保持不动（相对静态模型 MPC −3.8%，安全率 66.7%）。",
-    "next_title": "维持 M.2.30M 公开基准，下一代重点收敛尾部稳定性与长纯滞后控制",
-    "next": "2026-12-18 完整复核后当前训练已暂停，Hugging Face 与 ModelScope 继续维持 AIO M.2.30M.OmniPlan 作为唯一公开权重。后续迭代将在不破坏通用性的前提下，重点解决大规模 MIMO 最差 10% 尾部波动、稳态静厂微扰与零先验盲控试探问题，待全面超越后再更新公开权重。"
+    "next_title": "在 Hflash v4.2 上推进 AIO M.4 v4.2（20M / 60M）纯强化学习训练，严格以冻结基准与盲审把关",
+    "next": "Hugging Face 与 ModelScope 继续维持 AIO M.2.30M.OmniPlan 作为唯一公开权重。新一代 AIO M.4 v4.2 正在 31 族训练场（5 族组合网络、物理时间 PhysicalField 与 16 族机理预训 ODE）上开展 20.2M 与 60.0M 纯策略梯度同起点多分支 RL 训练，待候选在 6 支柱 8 指标评测、未见装置交班审核（空压母管、时延预承诺与共线失权）、冻结 8 赛道 AIOGym Bench 与封闭盲审全部稳定超越后，再更新公开权重。"
   },
   "timeline": [
+    {
+      "date": "2026-12-20 00:20",
+      "tone": "good",
+      "text": "Launched full-scale AIO M.4 v4.2 training (AIO M.4.20M.DirectRL on baolong & Colab L4; AIO M.4.60M.DirectRL on guomao with 00:00–10:30 UTC+8 quiet hours) after landing Hflash v4.2 (5 compositional conserving networks, physical-time PhysicalField, 16 mechanistic pretrain ODEs, and the 6-pillar 8-metric industrial & handover-coverage bench) and resolving all 11 M.4 review checks (#416–#420, #422–#424, #426–#428). Published public weights remain AIO M.2.30M.OmniPlan until an M.4 candidate decisively clears all frozen 8-track and sealed blind-audit gates.",
+      "text_zh": "完成 Hflash v4.2（5 族守恒组合网络、物理时间 PhysicalField、16 族机理预训 ODE、6 支柱 8 指标及整班交接覆盖审核）与全部 11 项 M.4 评审复核（#416–#420、#422–#424、#426–#428）后，已在 baolong、Colab L4 与 guomao（00:00–10:30 静音）正式启动 AIO M.4.20M.DirectRL 与 AIO M.4.60M.DirectRL 训练。在 M.4 候选稳定通过冻结 8 赛道与封闭盲审门禁前，公开权重继续维持 AIO M.2.30M.OmniPlan。"
+    },
     {
       "date": "2026-12-18 02:00",
       "tone": "good",
@@ -70,7 +76,26 @@
     }
   ],
   "runs": [],
-  "train_labels": [],
+  "train_labels": [
+    {
+      "prefix": "AIO-M.4.20M.DirectRL-v42",
+      "en": "AIO M.4.20M.DirectRL (v4.2 · 20.2M · baolong RTX 4090)",
+      "zh": "AIO M.4.20M.DirectRL（v4.2 · 2020 万 · baolong 4090）",
+      "show": true
+    },
+    {
+      "prefix": "aio-m4-20m-v42",
+      "en": "AIO M.4.20M.DirectRL (v4.2 · 20.2M · Colab L4)",
+      "zh": "AIO M.4.20M.DirectRL（v4.2 · 2020 万 · Colab L4）",
+      "show": true
+    },
+    {
+      "prefix": "AIO-M.4.60M.DirectRL-v42",
+      "en": "AIO M.4.60M.DirectRL (v4.2 · 60.0M · guomao RTX 5090)",
+      "zh": "AIO M.4.60M.DirectRL（v4.2 · 6000 万 · guomao 5090）",
+      "show": true
+    }
+  ],
   "curves": [
     {
       "label": "AIO M.2.30M.OmniPlan (dev-val)",

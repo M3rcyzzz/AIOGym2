@@ -12,7 +12,7 @@ entries if a host is temporarily unreachable. --push writes the file into the li
 a temporary name, then a rename), so the page shows it without a new release; a deploy carries the live copy into the
 new release.
 """
-import argparse, json, math, os, re, shlex, subprocess, sys, time
+import argparse, base64, json, math, os, re, shlex, subprocess, sys, time
 from pathlib import Path
 
 ROOT = Path(os.environ.get('AIO_COLAB_ROOT', Path.home()/'colab-runs'))
@@ -20,11 +20,11 @@ DEST = '/home/ubuntu/decks/aio/train-status.json'
 # Match the default --hours of each trainer unless the launcher overrides it.
 TRAIN_HOURS = {'aio.train': 2., 'aio.nodiff_train': 24., 'aio.dense_train': 2.5,
                'aio.dense_v3_train': 36., 'aio.m2_train': 48., 'aio.m3_train': 72.}
-TRAIN_MODULES = tuple(TRAIN_HOURS)
+TRAIN_MODULES = tuple(TRAIN_HOURS) + ('aio.m4.train',)
 # Match aio.dense_train's frozen suites without importing the GPU training stack.
 CANARY_SUITES = {'synth-12x5', 'shift-12x5', 'fault-12x5', 'unpaired-12x5', 'mech-heldout'}
 FULL_SUITES = CANARY_SUITES | {'synth-24x10', 'synth-48x20', 'mech-industrial'}
-WORKER_TIMEOUT = 10.0
+WORKER_TIMEOUT = 15.0
 WORKER_SSH_OPTS = (
     '-o', 'KexAlgorithms=curve25519-sha256',
     '-o', 'Ciphers=aes128-gcm@openssh.com',
@@ -33,7 +33,9 @@ WORKER_SSH_OPTS = (
 )
 WORKER_WSL = {
     'guomao': ('Ubuntu-24.04', 'root'),
-    'baolong': ('Ubuntu', 'root'),
+}
+WORKER_WINDOWS = {
+    'baolong': (r'D:\codebase\AIOGym2\.venv\Scripts\python.exe', (r'D:\aiogym2-runs',)),
 }
 WORKER_RUNS_ROOT = '/root/aio-runs'
 WORKER_RUNS_ROOTS = ('/root/aio-runs', '/mnt/d/aiogym2-runs')
@@ -79,7 +81,35 @@ def _row_hours(r):
         return float(r['hours'])
     if _finite(r.get('elapsed_min')):
         return round(float(r['elapsed_min']) / 60.0, 4)
+    if _finite(r.get('elapsed_s')):
+        return round(float(r['elapsed_s']) / 3600.0, 4)
     return None
+
+
+def _row_step(r):
+    if not isinstance(r, dict):
+        return None
+    if _finite(r.get('iter')):
+        return int(r['iter'])
+    if _finite(r.get('step')):
+        return int(r['step'])
+    return None
+
+
+def _estimate_t_row(rows):
+    t = [v for r in rows if (v := _row_t_row(r)) is not None]
+    if t:
+        return sum(t) / len(t)
+    # M.4 metrics.jsonl records (step, elapsed_s); compute median/mean per-step delta ignoring long sleep gaps.
+    dts = []
+    for a, b in zip(rows, rows[1:]):
+        sa, sb = _row_step(a), _row_step(b)
+        ea, eb = a.get('elapsed_s'), b.get('elapsed_s')
+        if sa is not None and sb is not None and sb > sa and _finite(ea) and _finite(eb):
+            dt_step = (float(eb) - float(ea)) / (sb - sa)
+            if 0.0 < dt_step < 1800.0:
+                dts.append(dt_step)
+    return (sum(dts) / len(dts)) if dts else None
 
 
 def _total_rows(cmd):
@@ -107,7 +137,7 @@ def flag(cmd, name, kind=float):
     return None
 
 
-def tail(path, n=6):
+def tail(path, n=20):
     """The last n rows of a metrics.jsonl (a half-written last line is skipped)."""
     try:
         with open(path, 'rb') as f:
@@ -122,7 +152,7 @@ def tail(path, n=6):
             r = json.loads(x)
         except ValueError:
             continue
-        if isinstance(r, dict) and 'iter' in r and 'final' not in r:
+        if isinstance(r, dict) and ('iter' in r or 'step' in r) and 'final' not in r:
             rows.append(r)
     return rows[-n:]
 
@@ -261,9 +291,8 @@ def run_status(job, sub, now, keep_h=24.):
     last = rows[-1] if rows else {}
     total = _total_rows(cmd)
     cap_h = _hours_limit(cmd)
-    t = [v for r in rows if (v := _row_t_row(r)) is not None]
-    t_row = sum(t)/len(t) if t else None
-    done_rows = int(last.get('iter', 0))
+    t_row = _estimate_t_row(rows)
+    done_rows = _row_step(last) or 0
     hours = _row_hours(last)
     seen = (d/'metrics.jsonl').stat().st_mtime if (d/'metrics.jsonl').exists() else None
     end = job.get('done')
@@ -331,9 +360,19 @@ def tjl(path, n=6, require_iter=False):
             r = json.loads(x)
         except ValueError:
             continue
-        if isinstance(r, dict) and (not require_iter or ('iter' in r and 'final' not in r)):
+        if isinstance(r, dict) and (not require_iter or (('iter' in r or 'step' in r) and 'final' not in r)):
             out.append(r)
     return out[-n:]
+
+def is_quiet_log(log_path):
+    try:
+        with open(log_path, 'rb') as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 4096))
+            lines = [ln.strip() for ln in f.read().decode('utf-8', 'replace').splitlines() if ln.strip()]
+        return bool(lines and '[quiet-hours]' in lines[-1] and 'sleeping' in lines[-1])
+    except OSError:
+        return False
 
 def parse_run_sh(path):
     try:
@@ -445,8 +484,9 @@ for root in roots:
             proc_started=proc_started,
             exit=rj(d/'exit'),
             heartbeat=rj(d/'heartbeat.json'),
-            metrics=tjl(mp, 6, require_iter=True),
+            metrics=tjl(mp, 20, require_iter=True),
             metrics_mtime=mp.stat().st_mtime if mp.exists() else None,
+            quiet_hours=is_quiet_log(d / 'train.log'),
             eval_rows=ev_rows[-64:],
             best_eval=rj(d/'run'/'best_eval.json') or rj(d/'best_eval.json'),
         )
@@ -482,8 +522,9 @@ for root in roots:
             proc_started=proc_started,
             exit=rj(d/'exit'),
             heartbeat=hb,
-            metrics=tjl(mp, 6, require_iter=True),
+            metrics=tjl(mp, 20, require_iter=True),
             metrics_mtime=mp.stat().st_mtime if mp.exists() else None,
+            quiet_hours=is_quiet_log(d / 'train.log'),
             eval_rows=ev_rows[-64:],
             best_eval=rj(d/'best_eval.json'),
         )
@@ -511,9 +552,8 @@ def _worker_run_status(host, rec, keep_h, now):
     last = rows[-1] if rows else {}
     total = _total_rows(cmd) if cmd else None
     cap_h = _hours_limit(cmd) if is_train else None
-    t = [v for r in rows if (v := _row_t_row(r)) is not None]
-    t_row = sum(t)/len(t) if t else None
-    done_rows = int(last.get('iter', 0))
+    t_row = _estimate_t_row(rows)
+    done_rows = _row_step(last) or 0
     hours = _row_hours(last)
     seen = rec.get('metrics_mtime')
     proc_started = rec.get('proc_started')
@@ -529,6 +569,8 @@ def _worker_run_status(host, rec, keep_h, now):
         state = 'done' if code == 0 else 'stopped'
     elif not rec.get('running'):
         state = 'stopped'
+    elif rec.get('quiet_hours'):
+        state = 'quiet'
     elif fresh_at and now - fresh_at > max(4*(t_row or 0), 1800) + 900:
         state = 'quiet'
     else:
@@ -559,13 +601,176 @@ def _worker_run_status(host, rec, keep_h, now):
     return {k: v for k, v in out.items() if v is not None and not (isinstance(v, float) and not math.isfinite(v))}
 
 
+def _windows_probe_py(runs_roots):
+    return f'''import json, os, re, shlex, subprocess, time
+from pathlib import Path
+
+roots = [Path(r) for r in {list(runs_roots)!r}]
+train_mods = {list(TRAIN_MODULES)!r}
+
+def rj(path):
+    try:
+        return json.loads(path.read_text(encoding='utf-8'))
+    except Exception:
+        return None
+
+def tjl(path, n=6, require_iter=False):
+    try:
+        with open(path, 'rb') as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 64 * 1024))
+            lines = f.read().decode('utf-8', 'replace').splitlines()
+    except OSError:
+        return []
+    out = []
+    for x in lines:
+        try:
+            r = json.loads(x)
+        except ValueError:
+            continue
+        if isinstance(r, dict) and (not require_iter or (('iter' in r or 'step' in r) and 'final' not in r)):
+            out.append(r)
+    return out[-n:]
+
+def live_proc_cmds():
+    out = []
+    try:
+        r = subprocess.run(
+            ['powershell', '-NoProfile', '-Command',
+             "Get-CimInstance Win32_Process -Filter \\"Name='python.exe'\\" | Select-Object CommandLine | ConvertTo-Json -Compress"],
+            capture_output=True, text=True, timeout=6,
+        )
+        raw = (r.stdout or '').strip()
+        if not raw:
+            return out
+        items = json.loads(raw)
+        if isinstance(items, dict):
+            items = [items]
+        for it in items:
+            cl = (it or {{}}).get('CommandLine') or ''
+            if any(m in cl for m in train_mods):
+                try:
+                    toks = shlex.split(cl, posix=False)
+                except ValueError:
+                    toks = cl.split()
+                toks = [t.strip('"').strip("'") for t in toks]
+                out.append((toks, time.time()))
+    except Exception:
+        pass
+    return out
+
+def norm_p(p):
+    return os.path.normcase(os.path.normpath(str(p).strip('"').strip("'")))
+
+def match_live_cmd(d, procs):
+    target = norm_p(d)
+    for toks, p_start in procs:
+        for i, tok in enumerate(toks):
+            val = None
+            if tok == '--out' and i + 1 < len(toks):
+                val = toks[i + 1]
+            elif tok.startswith('--out='):
+                val = tok.split('=', 1)[1]
+            if val is not None and norm_p(val) == target:
+                return toks, p_start
+    return None, None
+
+def parse_launch_cmd(path):
+    try:
+        raw = path.read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return None
+    joined = re.sub(r'\\^\\r?\\n', ' ', raw)
+    for line in joined.splitlines():
+        s = line.strip()
+        if any(m in s for m in train_mods):
+            s = re.sub(r'>>.*$', '', s).strip()
+            try:
+                toks = shlex.split(s, posix=False)
+            except ValueError:
+                toks = s.split()
+            return [t.strip('"').strip("'") for t in toks]
+    return None
+
+def probe_gpu():
+    try:
+        r = subprocess.run(
+            ['nvidia-smi', '--query-gpu=temperature.gpu,power.draw,utilization.gpu,memory.used,memory.total', '--format=csv,noheader,nounits'],
+            capture_output=True, text=True, timeout=3,
+        )
+        if r.returncode != 0:
+            return None
+        parts = [x.strip() for x in r.stdout.strip().splitlines()[0].split(',')]
+        if len(parts) >= 5:
+            return dict(
+                temp_c=float(parts[0]), power_w=float(parts[1]),
+                util_pct=float(parts[2]), mem_used_mb=float(parts[3]), mem_total_mb=float(parts[4]),
+            )
+    except Exception:
+        return None
+    return None
+
+procs = live_proc_cmds()
+gpu_cache = None
+by_name = {{}}
+for root in roots:
+    if not root.exists():
+        continue
+    for mp in sorted(root.glob('*/metrics.jsonl')):
+        d = mp.parent
+        live_cmd, proc_started = match_live_cmd(d, procs)
+        sh_cmd = parse_launch_cmd(d / 'launch.cmd')
+        cmd = live_cmd or sh_cmd
+        if not cmd:
+            continue
+        alive = live_cmd is not None
+        hb = rj(d / 'heartbeat.json')
+        if hb is None and alive:
+            if gpu_cache is None:
+                gpu_cache = probe_gpu() or {{}}
+            if gpu_cache:
+                hb = dict(gpu=gpu_cache)
+        try:
+            started = (d / 'recipe.json').stat().st_mtime if (d / 'recipe.json').exists() else mp.stat().st_ctime
+        except OSError:
+            started = proc_started
+        eff_proc_started = started if alive else None
+        ev_rows = tjl(d/'eval.jsonl', 64, require_iter=False) + tjl(d/'eval_history.jsonl', 64, require_iter=False)
+        by_name[d.name] = dict(
+            job=d.name, spec=dict(cmd=cmd, started=started), standalone=True,
+            running=alive, proc_started=eff_proc_started, exit=rj(d/'exit'),
+            heartbeat=hb, metrics=tjl(mp, 20, require_iter=True),
+            metrics_mtime=mp.stat().st_mtime if mp.exists() else None,
+            eval_rows=ev_rows[-64:], best_eval=rj(d/'best_eval.json'),
+        )
+print(json.dumps(dict(now=time.time(), train_modules=train_mods, jobs=list(by_name.values()))))
+'''
+
+
 def poll_worker(host, keep_h=24., now=None, timeout=WORKER_TIMEOUT):
-    """Poll one remote WSL2/Linux worker over SSH with strict timeout -> list of TrainRun dicts."""
+    """Poll one remote WSL2/Linux or native Windows worker over SSH with strict timeout -> list of TrainRun dicts."""
     now = now or time.time()
     base_ssh = [
         'ssh', '-o', 'BatchMode=yes', '-o', f'ConnectTimeout={max(1, int(timeout))}',
         *WORKER_SSH_OPTS, host,
     ]
+    if host in WORKER_WINDOWS:
+        win_py, win_roots = WORKER_WINDOWS[host]
+        b64 = base64.b64encode(_windows_probe_py(win_roots).encode('utf-8')).decode('ascii')
+        p = subprocess.run(
+            base_ssh + [f'{win_py} -c "import base64; exec(base64.b64decode(\'{b64}\').decode())"'],
+            stdin=subprocess.DEVNULL, text=True, encoding='utf-8', errors='replace',
+            capture_output=True, timeout=timeout, check=True,
+        )
+        lines = [ln for ln in (p.stdout or '').strip().splitlines() if ln.strip()]
+        payload = json.loads(lines[-1])
+        runs = []
+        for rec in payload.get('jobs') or ():
+            item = _worker_run_status(host, rec, keep_h, now)
+            if item is not None:
+                runs.append(item)
+        return runs
+
     def _wrap(cmd_str):
         if host in WORKER_WSL:
             distro, user = WORKER_WSL[host]
