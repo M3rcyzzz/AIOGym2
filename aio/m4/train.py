@@ -1244,52 +1244,150 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
         except ReplayDivergenceError as exc:
             # Persist pre-update diagnostic evidence in an isolated directory without relaxing
             # the 0.045 / 0.0005 abort gate or mutating weights (#441).
+            # Always save raw binary tensors + pre-update weights BEFORE strict JSON serialization
+            # and sanitize any NaN/Inf floats to JSON null + explicit non_finite_fields tags so a
+            # non-finite divergence never fails with a secondary json.dumps ValueError.
             diag_dir = out / "diagnostics"
             diag_dir.mkdir(parents=True, exist_ok=True)
+            policy_sd = _cpu_state_dict(net)
             w_hash = hashlib.sha256()
-            for k_w in sorted(net.state_dict().keys()):
-                t_w = net.state_dict()[k_w].detach().cpu().contiguous()
+            for k_w in sorted(policy_sd.keys()):
+                t_w = policy_sd[k_w].contiguous()
                 w_hash.update(k_w.encode("utf-8"))
                 w_hash.update(t_w.numpy().tobytes())
-            diag_payload = dict(
-                step=int(i),
-                model_name=mname,
-                params=n_params,
-                config=cfg.to_dict(),
-                pre_update_weight_sha256=w_hash.hexdigest(),
-                ticket=dict(desc),
-                action_seed=int(noise_id),
-                eff_batch=int(eff_batch),
-                eff_micro=int(eff_micro),
-                archive_k=int(step_archive_k),
-                noise_hold=int(step_noise_hold),
-                amp=bool(amp),
-                lr=float(lr),
-                sigma=float(sigma),
-                divergence=exc.report,
-            )
-            diag_json = diag_dir / f"replay_divergence_step_{i:05d}.json"
-            write_text_atomic(diag_json, json.dumps(diag_payload, indent=2, allow_nan=False) + "\n")
-            # Save the offending base plant's fork group for bit-exact offline replay.
+            w_sha = w_hash.hexdigest()
+            src_hash = str(meta.get("source", ""))
+            ng_ep = int(ep["tape"].shape[0])
             g_cnt = max(1, int(ep.get("groups", 1)))
+            chunk_sz = min(ng_ep, max(1, int(eff_micro)))
+
+            policy_pt_name = f"replay_divergence_step_{i:05d}_policy.pt"
+            group_pt_name = f"replay_divergence_step_{i:05d}_group.pt"
+            batch_pt_name = f"replay_divergence_step_{i:05d}_batch.pt"
+
+            save_atomic(
+                diag_dir / policy_pt_name,
+                dict(
+                    step=int(i),
+                    model_name=mname,
+                    params=n_params,
+                    config=cfg.to_dict(),
+                    pre_update_weight_sha256=w_sha,
+                    source_hash=src_hash,
+                    policy=policy_sd,
+                ),
+            )
+
             bad_plant = int(exc.report.get("argmax_all", {}).get("plant", 0))
             lo_tr = bad_plant * g_cnt
-            hi_tr = min(int(ep["tape"].shape[0]), lo_tr + g_cnt)
+            hi_tr = min(ng_ep, lo_tr + g_cnt)
+            mu_rep_full = exc.mu_replay
             snap_pt = dict(
                 step=int(i),
                 plant_idx=bad_plant,
                 groups=g_cnt,
+                noise_hold=int(step_noise_hold),
+                eff_batch=int(eff_batch),
+                eff_micro=int(eff_micro),
+                chunk_layout="segment_major",
+                chunk_size=chunk_sz,
+                amp=bool(amp),
+                orig_shape=dict(exc.report.get("shape", {})),
                 tape=ep["tape"][lo_tr:hi_tr].detach().cpu(),
                 spec=ep["spec"][lo_tr:hi_tr].detach().cpu(),
                 prior=ep["prior"][lo_tr:hi_tr].detach().cpu(),
                 dt=ep["dt"][lo_tr:hi_tr].detach().cpu(),
                 archive=None if ep["archive"] is None else ep["archive"][lo_tr:hi_tr].detach().cpu(),
                 mu=ep["mu"][lo_tr:hi_tr].detach().cpu(),
+                mu_replay=None if mu_rep_full is None else mu_rep_full[lo_tr:hi_tr].detach().cpu(),
                 ok=ep["ok"][lo_tr:hi_tr].detach().cpu(),
                 scores=ep["scores"][lo_tr:hi_tr].detach().cpu(),
-                pre_update_weight_sha256=w_hash.hexdigest(),
+                pre_update_weight_sha256=w_sha,
+                source_hash=src_hash,
             )
-            save_atomic(diag_dir / f"replay_divergence_step_{i:05d}_group.pt", snap_pt)
+            save_atomic(diag_dir / group_pt_name, snap_pt)
+
+            # Also preserve the exact full original-shape batch tape (with archive deduplicated
+            # per base plant) so an independent process can re-run exact original CUDA kernels.
+            arch_full = ep["archive"]
+            arch_base = None if arch_full is None else arch_full[::g_cnt].detach().cpu()
+            batch_pt = dict(
+                step=int(i),
+                groups=g_cnt,
+                noise_hold=int(step_noise_hold),
+                eff_batch=int(eff_batch),
+                eff_micro=int(eff_micro),
+                chunk_layout="segment_major",
+                chunk_size=chunk_sz,
+                amp=bool(amp),
+                ticket=dict(desc),
+                action_seed=int(noise_id),
+                archive_k=int(step_archive_k),
+                tape=ep["tape"].detach().cpu(),
+                spec=ep["spec"].detach().cpu(),
+                prior=ep["prior"].detach().cpu(),
+                dt=ep["dt"].detach().cpu(),
+                archive_base=arch_base,
+                mu=ep["mu"].detach().cpu(),
+                mu_replay=mu_rep_full,
+                ok=ep["ok"].detach().cpu(),
+                scores=ep["scores"].detach().cpu(),
+                pre_update_weight_sha256=w_sha,
+                source_hash=src_hash,
+            )
+            save_atomic(diag_dir / batch_pt_name, batch_pt)
+
+            def _sanitize_json_strict(val: Any, path_str: str, nf_map: dict[str, str]) -> Any:
+                if isinstance(val, float):
+                    if math.isnan(val):
+                        nf_map[path_str] = "NaN"
+                        return None
+                    if math.isinf(val):
+                        nf_map[path_str] = "+Inf" if val > 0.0 else "-Inf"
+                        return None
+                    return val
+                if isinstance(val, dict):
+                    return {
+                        k: _sanitize_json_strict(v, f"{path_str}.{k}" if path_str else str(k), nf_map)
+                        for k, v in val.items()
+                    }
+                if isinstance(val, (list, tuple)):
+                    return [
+                        _sanitize_json_strict(v, f"{path_str}[{idx}]", nf_map)
+                        for idx, v in enumerate(val)
+                    ]
+                return val
+
+            raw_diag_payload = dict(
+                step=int(i),
+                model_name=mname,
+                params=n_params,
+                config=cfg.to_dict(),
+                pre_update_weight_sha256=w_sha,
+                source_hash=src_hash,
+                ticket=dict(desc),
+                action_seed=int(noise_id),
+                eff_batch=int(eff_batch),
+                eff_micro=int(eff_micro),
+                chunk_layout="segment_major",
+                chunk_size=chunk_sz,
+                archive_k=int(step_archive_k),
+                noise_hold=int(step_noise_hold),
+                amp=bool(amp),
+                lr=float(lr),
+                sigma=float(sigma),
+                artifacts=dict(
+                    policy=policy_pt_name,
+                    group=group_pt_name,
+                    batch=batch_pt_name,
+                ),
+                divergence=exc.report,
+            )
+            nf_fields: dict[str, str] = {}
+            diag_payload = _sanitize_json_strict(raw_diag_payload, "", nf_fields)
+            diag_payload["non_finite_fields"] = nf_fields
+            diag_json = diag_dir / f"replay_divergence_step_{i:05d}.json"
+            write_text_atomic(diag_json, json.dumps(diag_payload, indent=2, allow_nan=False) + "\n")
             print(f"[replay-divergence-diag] saved pre-update evidence -> {diag_json}", flush=True)
             raise
 

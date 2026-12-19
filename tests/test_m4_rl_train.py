@@ -1332,3 +1332,123 @@ def test_issue_441_replay_divergence_diagnostics_and_chunk_aligned_replay(tmp_pa
     for k, v in net.state_dict().items():
         assert torch.equal(v, w_before[k]), f"weight {k} mutated after ReplayDivergenceError!"
 
+    # 3) noise_hold > 1 offline_layer_replay_audit matches trainer decision-tick semantics (<1e-6)
+    #    and explicitly exposes both segment_major (current) and traj_major (legacy) layouts.
+    cfg_h = M4Config(size="tiny", window=64, archive=0)
+    net_h = DirectPolicy(cfg_h).eval()
+    opt_h = torch.optim.SGD(net_h.parameters(), lr=0.0)
+    env_h = Field(cfg_h, 4, 1, 1, 7654, "cpu", regime="long_deadtime", steps=48)
+    ep_h = roll(net_h, env_h, 48, 4, 93, 0.29, noise_hold=4, ctx_chunk=16)
+    aud_h = offline_layer_replay_audit(net_h, ep_h, micro=16, amp=False)
+    out_h = update(net_h, ep_h, opt_h, micro=16)
+    assert aud_h["noise_hold"] == 4
+    assert aud_h["fp32_segment_major_micro_s_vs_roll"]["layout"] == "segment_major"
+    assert aud_h["fp32_traj_major_micro_s_vs_roll"]["layout"] == "traj_major"
+    assert aud_h["fp32_micro_s_vs_roll"]["max_err_all"] < 1e-6
+    assert aud_h["fp32_traj_major_micro_s_vs_roll"]["max_err_all"] < 1e-6
+    assert float(out_h[-1]) < 1e-6
+
+
+def test_issue_441_train_exit_path_saves_policy_batch_and_handles_nan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#441: verify real train() exit handler on both finite (+0.25) and non-finite (NaN)
+    fault injections blocks optimizer step, saves strict RFC-8259 JSON (null + non_finite_fields),
+    saves pre-update policy weights with matching SHA-256, and saves group + full-batch replay packs.
+    """
+    import hashlib
+    import aio.m4.train as train_mod
+    from aio.m4.rl import ReplayDivergenceError, offline_layer_replay_audit
+
+    torch.set_num_threads(1)
+
+    def _refuse_step(*_a, **_kw):
+        raise AssertionError("AdamW.step must never be called after ReplayDivergenceError")
+
+    monkeypatch.setattr(torch.optim.AdamW, "step", _refuse_step)
+    orig_roll = train_mod.roll
+
+    for tag, inject_val in (("finite", 0.25), ("nan", float("nan"))):
+        def _faulty_roll(*a, _v=inject_val, **kw):
+            ep = orig_roll(*a, **kw)
+            ep["mu"][1, 4, 0] = ep["mu"][1, 4, 0] + _v
+            return ep
+
+        monkeypatch.setattr(train_mod, "roll", _faulty_roll)
+        run_dir = tmp_path / f"diag_{tag}"
+        args = parse_args(
+            [
+                "--out", str(run_dir),
+                "--device", "cpu",
+                "--size", "tiny",
+                "--steps", "16",
+                "--batch", "4",
+                "--micro", "3",
+                "--iters", "1",
+                "--archive", "1",
+                "--window", "64",
+                "--shapes", "siso",
+                "--groups", "2",
+                "--eval-every", "0",
+            ]
+        )
+        with pytest.raises(ReplayDivergenceError):
+            train(args)
+
+        diag_dir = run_dir / "diagnostics"
+        jpath = diag_dir / "replay_divergence_step_00001.json"
+        pol_path = diag_dir / "replay_divergence_step_00001_policy.pt"
+        grp_path = diag_dir / "replay_divergence_step_00001_group.pt"
+        bat_path = diag_dir / "replay_divergence_step_00001_batch.pt"
+        assert jpath.is_file() and pol_path.is_file() and grp_path.is_file() and bat_path.is_file()
+
+        # Strict JSON parse (no NaN/Infinity tokens allowed)
+        payload = json.loads(jpath.read_text(encoding="utf-8"))
+        assert payload["chunk_layout"] == "segment_major"
+        assert payload["chunk_size"] == 3
+        assert payload["source_hash"]
+        assert payload["divergence"]["argmax_all"]["traj"] == 1
+        assert payload["divergence"]["argmax_all"]["tick"] == 4
+        assert payload["divergence"]["argmax_all"]["mv"] == 0
+        if tag == "nan":
+            assert payload["divergence"]["max_err_all"] is None
+            assert payload["non_finite_fields"]["divergence.max_err_all"] == "NaN"
+            assert payload["non_finite_fields"]["divergence.argmax_all.mu_roll"] == "NaN"
+        else:
+            assert payload["non_finite_fields"] == {}
+            assert payload["divergence"]["max_err_all"] >= 0.24
+
+        # Standalone verification of saved pre-update weights SHA-256 + full-batch replay pack
+        pol_blob = torch.load(pol_path, map_location="cpu", weights_only=True)
+        h = hashlib.sha256()
+        for k_w in sorted(pol_blob["policy"].keys()):
+            h.update(k_w.encode("utf-8"))
+            h.update(pol_blob["policy"][k_w].contiguous().numpy().tobytes())
+        assert h.hexdigest() == payload["pre_update_weight_sha256"] == pol_blob["pre_update_weight_sha256"]
+
+        grp_blob = torch.load(grp_path, map_location="cpu", weights_only=True)
+        assert grp_blob["mu_replay"] is not None
+        bat_blob = torch.load(bat_path, map_location="cpu", weights_only=True)
+        assert bat_blob["mu_replay"] is not None
+        assert tuple(bat_blob["tape"].shape[:2]) == (8, 64 + 1 + 16)
+
+        # Standalone fresh-policy offline audit on the saved original-shape batch tape
+        fresh = DirectPolicy(M4Config(**pol_blob["config"])).eval()
+        fresh.load_state_dict(pol_blob["policy"], strict=True)
+        arch_b = bat_blob["archive_base"]
+        ep_repro = dict(
+            tape=bat_blob["tape"],
+            spec=bat_blob["spec"],
+            prior=bat_blob["prior"],
+            dt=bat_blob["dt"],
+            archive=None if arch_b is None else arch_b.repeat_interleave(int(bat_blob["groups"]), dim=0),
+            mu=bat_blob["mu_replay"],
+            ok=bat_blob["ok"],
+            scores=bat_blob["scores"],
+            groups=int(bat_blob["groups"]),
+            noise_hold=int(bat_blob["noise_hold"]),
+        )
+        aud = offline_layer_replay_audit(fresh, ep_repro, micro=int(bat_blob["eff_micro"]), amp=False)
+        assert aud["fp32_segment_major_micro_s_vs_roll"]["max_err_all"] < 1e-6
+
+

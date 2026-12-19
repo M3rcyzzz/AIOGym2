@@ -47,9 +47,15 @@ __all__ = [
 class ReplayDivergenceError(RuntimeError):
     """Raised when rollout/replay divergence exceeds threshold before any weight update (#441)."""
 
-    def __init__(self, message: str, report: dict[str, Any]) -> None:
+    def __init__(
+        self,
+        message: str,
+        report: dict[str, Any],
+        mu_replay: Optional[torch.Tensor] = None,
+    ) -> None:
         super().__init__(message)
         self.report = report
+        self.mu_replay = None if mu_replay is None else mu_replay.detach().cpu()
 
 
 def _build_replay_divergence_report(
@@ -75,8 +81,8 @@ def _build_replay_divergence_report(
 
     diff = (mu_rep - mu_roll).abs()
     if hold > 1:
-        t_mask = (torch.arange(t_len) % hold) == 0
-        diff = diff * t_mask[None, :, None].to(diff.dtype)
+        t_mask = ((torch.arange(t_len) % hold) == 0)[None, :, None]
+        diff = torch.where(t_mask, diff, torch.zeros_like(diff))
     diff_san = torch.where(torch.isfinite(diff), diff, torch.full_like(diff, float("inf")))
 
     def _loc(arr: torch.Tensor) -> dict[str, Any]:
@@ -104,6 +110,8 @@ def _build_replay_divergence_report(
     spec = ep["spec"].detach().float().cpu()
     return dict(
         path=path_name,
+        chunk_layout="segment_major",
+        chunk_size=min(int(ng), max(1, int(micro))),
         amp_on=bool(amp_on),
         micro=int(micro),
         thresh=float(thresh),
@@ -112,6 +120,8 @@ def _build_replay_divergence_report(
         shape=dict(B=int(ng // g), G=g, T=int(t_len), C=c_dim, M=int(m_dim)),
         max_err_all=float(err_all),
         max_err_authorized_live=float(err_auth),
+        non_finite_roll_count=int((~torch.isfinite(mu_roll)).sum().item()),
+        non_finite_replay_count=int((~torch.isfinite(mu_rep)).sum().item()),
         argmax_all=_loc(diff_san),
         argmax_authorized_live=_loc(diff_auth) if bool(auth_mask.any()) else None,
         tape_max_abs=float(tape.abs().max().item()) if tape.numel() else 0.0,
@@ -797,14 +807,15 @@ def update(
             mu_replay_buf[i[:, None], ticks[None, :]] = mu.detach()
             diff = mu - ep["mu"][i[:, None], ticks[None, :]]
             abs_diff = diff.detach().abs()
-            ok_sub = (ok_tensor[i[:, None], ticks[None, :]] > 0.5).to(abs_diff.dtype)
+            ok_sub = ok_tensor[i[:, None], ticks[None, :]] > 0.5
+            zero_d = abs_diff.new_zeros(())
             if hold == 1:
                 err = torch.maximum(err, abs_diff.amax())
-                err_auth = torch.maximum(err_auth, (abs_diff * ok_sub).amax())
+                err_auth = torch.maximum(err_auth, torch.where(ok_sub, abs_diff, zero_d).amax())
             else:
-                start_mask = ((ticks % hold) == 0)[None, :, None].to(abs_diff.dtype)
-                err = torch.maximum(err, (abs_diff * start_mask).amax())
-                err_auth = torch.maximum(err_auth, (abs_diff * start_mask * ok_sub).amax())
+                start_mask = ((ticks % hold) == 0)[None, :, None]
+                err = torch.maximum(err, torch.where(start_mask, abs_diff, zero_d).amax())
+                err_auth = torch.maximum(err_auth, torch.where(start_mask & ok_sub, abs_diff, zero_d).amax())
             loss = (diff * coeff[i[:, None], ticks[None, :]]).sum()
             loss.backward()
 
@@ -822,7 +833,11 @@ def update(
             err_auth=float(err_auth.detach().item()),
             path_name="update",
         )
-        raise ReplayDivergenceError(f"rollout/replay divergence {float(err):.6g}; weights not updated", rep)
+        raise ReplayDivergenceError(
+            f"rollout/replay divergence {float(err):.6g}; weights not updated",
+            rep,
+            mu_replay=mu_replay_buf,
+        )
     try:
         norm = torch.nn.utils.clip_grad_norm_(net.parameters(), clip, error_if_nonfinite=True)
     except Exception:
@@ -942,14 +957,15 @@ def shared_update(
             mu_replay_buf[i[:, None], ticks[None, :]] = mu.detach()
             diff = mu - ep["mu"][i[:, None], ticks[None, :]]
             abs_diff = diff.detach().abs()
-            ok_sub = (ok_tensor[i[:, None], ticks[None, :]] > 0.5).to(abs_diff.dtype)
+            ok_sub = ok_tensor[i[:, None], ticks[None, :]] > 0.5
+            zero_d = abs_diff.new_zeros(())
             if hold == 1:
                 err = torch.maximum(err, abs_diff.amax())
-                err_auth = torch.maximum(err_auth, (abs_diff * ok_sub).amax())
+                err_auth = torch.maximum(err_auth, torch.where(ok_sub, abs_diff, zero_d).amax())
             else:
-                start_mask = ((ticks % hold) == 0)[None, :, None].to(abs_diff.dtype)
-                err = torch.maximum(err, (abs_diff * start_mask).amax())
-                err_auth = torch.maximum(err_auth, (abs_diff * start_mask * ok_sub).amax())
+                start_mask = ((ticks % hold) == 0)[None, :, None]
+                err = torch.maximum(err, torch.where(start_mask, abs_diff, zero_d).amax())
+                err_auth = torch.maximum(err_auth, torch.where(start_mask & ok_sub, abs_diff, zero_d).amax())
             (diff * coeff[i[:, None], ticks[None, :]]).sum().backward()
 
     if leaf.grad is None:
@@ -971,7 +987,11 @@ def shared_update(
             err_auth=float(err_auth.detach().item()),
             path_name="shared_update",
         )
-        raise ReplayDivergenceError(f"rollout/replay divergence {float(err):.6g}; weights not updated", rep)
+        raise ReplayDivergenceError(
+            f"rollout/replay divergence {float(err):.6g}; weights not updated",
+            rep,
+            mu_replay=mu_replay_buf,
+        )
     try:
         norm = torch.nn.utils.clip_grad_norm_(net.parameters(), clip, error_if_nonfinite=True)
     except Exception:
@@ -998,11 +1018,12 @@ def offline_layer_replay_audit(
     micro: int = 32,
     amp: bool = False,
 ) -> dict[str, Any]:
-    """Offline fixed-weight replay isolation across chunking, S=1 vs S=refresh, and amp (#441).
+    """Offline fixed-weight replay isolation across layout, chunking, S=1 vs S=refresh, and amp (#441).
 
     Compares `ep["mu"]` against deterministic replays on the exact frozen episode tape (`tape`,
     `archive`, `prior`, `dt`, `spec`) without modifying weights, isolating input parity, single-tick
-    vs multi-tick `act()`, micro-batch chunking, and BF16 vs FP32 sensitivity.
+    vs multi-tick `act()`, `segment_major` (current trainer) vs `traj_major` (legacy flattened)
+    micro-batch chunking, `noise_hold` decision-tick semantics, and BF16 vs FP32 sensitivity.
     """
     cfg = net.cfg
     tape = ep["tape"]
@@ -1017,72 +1038,120 @@ def offline_layer_replay_audit(
     amp_on = bool(amp and _device_type(dev) == "cuda")
     ng, t_len, m_dim = mu_roll.shape
     g = max(1, int(ep.get("groups", 1)))
+    hold = max(1, int(ep.get("noise_hold", 1)))
     c_dim = int(prior.shape[1])
     w, s = cfg.window, cfg.refresh
     n_seg = t_len // s
+    dec_mask = ((torch.arange(t_len, device=dev) % hold) == 0)[None, :, None]
+    auth_mask = ok > 0.5
 
-    def _run_mode(use_amp: bool, m_chunk: int, s1: bool) -> torch.Tensor:
+    def _run_mode(use_amp: bool, m_chunk: int, s1: bool, layout: str = "segment_major") -> torch.Tensor:
         out = torch.empty_like(mu_roll)
         with amp_mode(use_amp, dev):
             if archive is None or (archive.ndim == 5 and archive.shape[1] == 0):
                 anc = None
             else:
                 anc = net.archive_edges(archive[::g], dt[::g], prior[::g])
-        idx = torch.arange(ng * n_seg, device=dev)
-        w_ix = torch.arange(w + 1, device=dev)
         f_ix = torch.arange(-cfg.fast, 1, device=dev)
         s_ix = torch.arange(s, device=dev)
-        for part in idx.split(m_chunk):
-            i = part // n_seg
-            start = (part % n_seg) * s
-            ticks = start[:, None] + s_ix
-            h = tape[i[:, None], start[:, None] + w_ix]
-            inputs = tape[i[:, None, None], ticks[:, :, None] + w + f_ix]
-            sp = spec[i[:, None], ticks] if spec.ndim == 4 else spec[i][:, None].expand(-1, s, -1, -1)
-            fast = fast_inputs(inputs.flatten(0, 1), sp.flatten(0, 1), c_dim).view(len(i), s, tape.shape[2], -1)
-            a_arg = None if anc is None else anc[i // g]
-            with amp_mode(use_amp, dev):
-                ctx_r = net.context(h, dt[i], prior[i], a_arg)
-                if s1:
-                    mu_r = torch.stack([net.act(ctx_r, fast[:, k : k + 1])[:, 0] for k in range(s)], dim=1)
-                else:
-                    mu_r = net.act(ctx_r, fast)
-            out[i[:, None], ticks] = mu_r
+        if layout == "segment_major":
+            traj_ids = torch.arange(ng, device=dev, dtype=torch.long)
+            c_sz = min(ng, max(1, int(m_chunk)))
+            for seg in range(n_seg):
+                start = seg * s
+                ticks = start + s_ix
+                for i in traj_ids.split(c_sz):
+                    h = tape[i, start : start + w + 1]
+                    inputs = tape[i[:, None, None], ticks[None, :, None] + w + f_ix]
+                    sp = spec[i[:, None], ticks[None, :]] if spec.ndim == 4 else spec[i][:, None].expand(-1, s, -1, -1)
+                    fast = fast_inputs(inputs.flatten(0, 1), sp.flatten(0, 1), c_dim).view(len(i), s, tape.shape[2], -1)
+                    a_arg = None if anc is None else anc[i // g]
+                    with amp_mode(use_amp, dev):
+                        ctx_r = net.context(h, dt[i], prior[i], a_arg)
+                        if s1:
+                            mu_r = torch.stack([net.act(ctx_r, fast[:, k : k + 1])[:, 0] for k in range(s)], dim=1)
+                        else:
+                            mu_r = net.act(ctx_r, fast)
+                    out[i[:, None], ticks[None, :]] = mu_r
+        elif layout == "traj_major":
+            idx = torch.arange(ng * n_seg, device=dev)
+            w_ix = torch.arange(w + 1, device=dev)
+            for part in idx.split(max(1, int(m_chunk))):
+                i = part // n_seg
+                start = (part % n_seg) * s
+                ticks = start[:, None] + s_ix
+                h = tape[i[:, None], start[:, None] + w_ix]
+                inputs = tape[i[:, None, None], ticks[:, :, None] + w + f_ix]
+                sp = spec[i[:, None], ticks] if spec.ndim == 4 else spec[i][:, None].expand(-1, s, -1, -1)
+                fast = fast_inputs(inputs.flatten(0, 1), sp.flatten(0, 1), c_dim).view(len(i), s, tape.shape[2], -1)
+                a_arg = None if anc is None else anc[i // g]
+                with amp_mode(use_amp, dev):
+                    ctx_r = net.context(h, dt[i], prior[i], a_arg)
+                    if s1:
+                        mu_r = torch.stack([net.act(ctx_r, fast[:, k : k + 1])[:, 0] for k in range(s)], dim=1)
+                    else:
+                        mu_r = net.act(ctx_r, fast)
+                out[i[:, None], ticks] = mu_r
+        else:
+            raise ValueError(f"Unsupported replay layout: {layout!r}")
         return out
 
-    def _diff_summary(mu_cmp: torch.Tensor) -> dict[str, Any]:
-        diff = (mu_cmp - mu_roll).abs()
-        auth_diff = diff * (ok > 0.5).to(diff.dtype)
-        flat = int(diff.argmax().item())
+    def _diff_summary(mu_cmp: torch.Tensor, layout: str) -> dict[str, Any]:
+        raw_diff = (mu_cmp - mu_roll).abs()
+        zero_d = raw_diff.new_zeros(())
+        dec_diff = torch.where(dec_mask, raw_diff, zero_d)
+        auth_diff = torch.where(dec_mask & auth_mask, raw_diff, zero_d)
+        diff_san = torch.where(torch.isfinite(dec_diff), dec_diff, torch.full_like(dec_diff, float("inf")))
+        flat = int(diff_san.argmax().item())
         tr = flat // (t_len * m_dim)
         rem = flat % (t_len * m_dim)
         tk, mv = rem // m_dim, rem % m_dim
         return dict(
-            max_err_all=float(diff[tr, tk, mv].item()),
+            layout=layout,
+            noise_hold=hold,
+            max_err_all=float(dec_diff[tr, tk, mv].item()),
             max_err_authorized_live=float(auth_diff.amax().item()),
+            max_err_unmasked_all=float(raw_diff.amax().item()),
             argmax_all=dict(
                 traj=int(tr),
                 plant=int(tr // g),
                 fork=int(tr % g),
                 tick=int(tk),
                 mv=int(mv),
+                is_decision_tick=bool((tk % hold) == 0),
                 is_dead_at_tick=bool(scores[tr, tk, 4].item() <= 0.5),
                 has_authority=bool(ok[tr, tk, mv].item() > 0.5),
             ),
         )
 
-    mu_fp32_full_s1 = _run_mode(False, ng, True)
-    mu_fp32_micro_s = _run_mode(False, micro, False)
+    mu_fp32_full_s1 = _run_mode(False, ng, True, layout="segment_major")
+    mu_fp32_seg_micro_s = _run_mode(False, micro, False, layout="segment_major")
+    mu_fp32_traj_micro_s = _run_mode(False, micro, False, layout="traj_major")
+    dec_pair_diff = torch.where(dec_mask, (mu_fp32_full_s1 - mu_fp32_seg_micro_s).abs(), mu_roll.new_zeros(()))
+    seg_summary = _diff_summary(mu_fp32_seg_micro_s, "segment_major")
     res: dict[str, Any] = dict(
-        fp32_full_s1_vs_micro_s=float((mu_fp32_full_s1 - mu_fp32_micro_s).abs().amax().item()),
-        fp32_full_s1_vs_roll=_diff_summary(mu_fp32_full_s1),
-        fp32_micro_s_vs_roll=_diff_summary(mu_fp32_micro_s),
+        noise_hold=hold,
+        fp32_full_s1_vs_micro_s=float(dec_pair_diff.amax().item()),
+        fp32_full_s1_vs_roll=_diff_summary(mu_fp32_full_s1, "segment_major"),
+        fp32_micro_s_vs_roll=seg_summary,
+        fp32_segment_major_micro_s_vs_roll=seg_summary,
+        fp32_traj_major_micro_s_vs_roll=_diff_summary(mu_fp32_traj_micro_s, "traj_major"),
     )
     if amp_on:
-        res["bf16_full_s1_vs_roll"] = _diff_summary(_run_mode(True, ng, True))
-        res["bf16_full_s_vs_roll"] = _diff_summary(_run_mode(True, ng, False))
-        res["bf16_micro_s1_vs_roll"] = _diff_summary(_run_mode(True, micro, True))
-        res["bf16_micro_s_vs_roll"] = _diff_summary(_run_mode(True, micro, False))
+        bf16_seg_s1 = _diff_summary(_run_mode(True, micro, True, layout="segment_major"), "segment_major")
+        bf16_seg_s = _diff_summary(_run_mode(True, micro, False, layout="segment_major"), "segment_major")
+        res["bf16_full_s1_vs_roll"] = _diff_summary(_run_mode(True, ng, True, layout="segment_major"), "segment_major")
+        res["bf16_full_s_vs_roll"] = _diff_summary(_run_mode(True, ng, False, layout="segment_major"), "segment_major")
+        res["bf16_micro_s1_vs_roll"] = bf16_seg_s1
+        res["bf16_micro_s_vs_roll"] = bf16_seg_s
+        res["bf16_segment_major_micro_s1_vs_roll"] = bf16_seg_s1
+        res["bf16_segment_major_micro_s_vs_roll"] = bf16_seg_s
+        res["bf16_traj_major_micro_s1_vs_roll"] = _diff_summary(
+            _run_mode(True, micro, True, layout="traj_major"), "traj_major"
+        )
+        res["bf16_traj_major_micro_s_vs_roll"] = _diff_summary(
+            _run_mode(True, micro, False, layout="traj_major"), "traj_major"
+        )
     return res
 
 
