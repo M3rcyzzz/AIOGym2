@@ -939,3 +939,49 @@ def test_issue_439_release_audit_paired_manifest_and_exact_family_risk_counts(tm
     cn = check_family_risk_budgets({"mimo": dict(n_started_live=16, events_process_trip=0, events_numeric_fail=0, all_finite=False)})
     assert not cn["passed"] and cn["failed_families"] == ["mimo"] and cn["families"]["mimo"]["status"] == "FAIL"
     assert abs(clopper_pearson_upper(0, 16, 0.95) - (1.0 - 0.05 ** (1.0 / 16.0))) < 1e-12
+
+
+def test_issue_446_order_swap_counterfactual_audit() -> None:
+    """#446: verify counterfactual order-swap billing audit distinguishes target-blind limit guard
+    (exact 0.0 order-swap gain) from target-following PI (positive gain), preserves exact initial
+    state across prior='full' vs 'mixed', and runs cleanly on DirectPolicy without billing leakage.
+    """
+    from aio.m4.core import DirectPolicy, M4Config
+    from aio.m4.eval_envs import order_swap_audit
+
+    torch.set_num_threads(1)
+    torch.manual_seed(17)
+    cfg = M4Config(size="tiny", window=32, patch=8, refresh=8, fast=5, archive=1, r_dim=32)
+    net = DirectPolicy(cfg).eval()
+    res = order_swap_audit(
+        cfg,
+        net=net,
+        domains=("thermal", "header", "hx", "utility", "quality"),
+        priors=("full", "mixed"),
+        b=2,
+        steps=32,
+        seed_offsets=(0,),
+        use_dev_cases=True,
+        device="cpu",
+        amp=False,
+    )
+    assert res["priors"] == ["full", "mixed"]
+    for pr in ("full", "mixed"):
+        r = res["results"][pr]
+        # Target-blind rules MUST have exact 0.0 counterfactual order-swap gain (0 pos, 0 neg, all zero)
+        for blind_rule in ("hold", "edge85"):
+            assert r[blind_rule]["order_swap_gain"] == 0.0
+            assert r[blind_rule]["pos_n"] == 0
+            assert r[blind_rule]["neg_n"] == 0
+            assert r[blind_rule]["zero_n"] == r[blind_rule]["n"]
+        # Target-following PI must register strictly positive order-swap gain on full prior
+        if pr == "full":
+            assert r["pi"]["order_swap_gain"] > 0.0
+            assert r["pi"]["pos_n"] > r["pi"]["neg_n"]
+        # Candidate neural policy ran cleanly with finite metrics and both Hold/PI 2x2 tables
+        cand = r["candidate"]
+        assert math.isfinite(cand["J_A"])
+        assert math.isfinite(cand["order_swap_gain"])
+        assert cand["vs_hold"]["rescued"] + cand["vs_hold"]["new_fail"] + cand["vs_hold"]["both_fail"] + cand["vs_hold"]["both_surv"] == cand["n"]
+        assert cand["vs_pi"]["rescued"] + cand["vs_pi"]["new_fail"] + cand["vs_pi"]["both_fail"] + cand["vs_pi"]["both_surv"] == cand["n"]
+

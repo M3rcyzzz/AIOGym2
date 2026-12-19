@@ -50,6 +50,10 @@ __all__ = [
     "pairs",
     "hold_policy",
     "BumplessPI",
+    "EdgeLimitGuard",
+    "ORDER_SWAP_DOMAINS",
+    "ORDER_SWAP_DEV_OFFSETS",
+    "order_swap_audit",
     "CumGainBaseline",
     "cum_gain_baseline",
     "FeedbackOnlyDelayBaseline",
@@ -2497,3 +2501,315 @@ def make_eval_env(
             device=device,
         )
     raise ValueError(f"Unsupported eval family: {spec.family!r}")
+
+
+ORDER_SWAP_DOMAINS: tuple[str, ...] = ("thermal", "header", "hx", "utility", "quality")
+ORDER_SWAP_DEV_OFFSETS: tuple[int, ...] = (
+    3158017,
+    3889007,
+    4357009,
+    5635087,
+    6761371,
+    7848113,
+    8951119,
+    9894101,
+)
+
+
+class EdgeLimitGuard:
+    """Target-blind public limit-feedback diagnostic baseline (#446).
+
+    Never reads `env.target` / production orders: tracks ONLY the midpoint of public CV bounds
+    with a deadband of `threshold * half_width` using incremental PI on the disclosed public prior.
+    """
+
+    def __init__(self, threshold: float = 0.85, kp: float = 0.42, ki: float = 0.09) -> None:
+        self.threshold = float(threshold)
+        self.kp = float(kp)
+        self.ki = float(ki)
+        self.prev: Optional[torch.Tensor] = None
+
+    def reset(self) -> None:
+        self.prev = None
+
+    def __call__(self, env: Any, tick: int) -> torch.Tensor:
+        cv_spec = env.spec[:, : env.c]
+        mid = 0.5 * (cv_spec[:, :, 0] + cv_spec[:, :, 1])
+        half_w = 0.5 * (cv_spec[:, :, 1] - cv_spec[:, :, 0])
+        d = mid - env.y
+        err = d.sign() * (d.abs() - self.threshold * half_w).relu()
+        sign = env.prior[:, :, :, 1]
+        signal = (err[:, :, None] * sign).sum(dim=1) / sign.abs().sum(dim=1).clamp_min(1.0).sqrt()
+        if self.prev is None:
+            self.prev = torch.zeros_like(signal)
+        q = (self.kp * (signal - self.prev) + self.ki * signal) / env.rate
+        self.prev = signal
+        return q.clamp(-1.0, 1.0)
+
+
+@torch.no_grad()
+def _order_swap_roll_domain(
+    cfg: Any,
+    env_proto: Any,
+    domain: str,
+    *,
+    net: Optional[Any] = None,
+    rule: str = "net",
+    steps: int = 192,
+    amp: bool = False,
+) -> dict[str, torch.Tensor]:
+    """Run 4 paired branches `(AA, AB, BA, BB)` on one compositional domain for #446."""
+    import copy
+    from aio.m4.core import decode, fast_inputs
+    from aio.m4.rl import amp_mode, materialize
+
+    env = copy.deepcopy(env_proto)
+    b = int(env.q.shape[0])
+    dev = env.q.device
+    env.fork(4)
+    br = torch.arange(4, device=dev).repeat(b)[:, None]
+
+    # Counterfactual second-half order B (exact #446 construction)
+    alt = -env.goal2.clone()
+    if domain == "utility":
+        alt[:, : env.n] = env.goal2[:, : env.n]
+    if domain == "quality":
+        alt[:, env.n :] = (2.0 * env.goal1[:, env.n :] - env.goal2[:, env.n :]).clamp(-0.68, 0.68)
+    if not bool(((env.goal2 - alt).abs().amax(1) > 0).all().item()):
+        raise AssertionError(f"Degenerate counterfactual order B in domain={domain!r}")
+
+    # Branch layout per base plant: 0=(bill A, show A), 1=(bill A, show B), 2=(bill B, show A), 3=(bill B, show B)
+    shown_goal2 = torch.where((br % 2) == 0, env.goal2, alt)
+    env.goal2 = torch.where(br < 2, env.goal2, alt)
+
+    c_dim, m_dim = int(env.c), int(env.m)
+    w = int(cfg.window)
+    t_len = int(steps)
+    half_t = t_len // 2
+
+    record = materialize(env, t_len) if net is not None else None
+    archive = getattr(env, "archive", None) if net is not None else None
+    old = None
+    if net is not None and archive is not None and not (archive.ndim == 5 and archive.shape[1] == 0):
+        with amp_mode(amp, dev):
+            old_b = net.archive_edges(archive[::4], env.dt[::4], env.prior[::4])
+        old = None if old_b is None else old_b.repeat_interleave(4, dim=0)
+    ctx = None
+
+    cv_spec = env.spec[:, :c_dim]
+    mid = 0.5 * (cv_spec[:, :, 0] + cv_spec[:, :, 1])
+    half_w = 0.5 * (cv_spec[:, :, 1] - cv_spec[:, :, 0])
+    s_prior = env.prior[:, :, :, 1]
+    prev_u = torch.zeros((4 * b, m_dim), device=dev, dtype=torch.float32)
+
+    z = torch.zeros((4 * b, 7), device=dev, dtype=torch.float64)
+    for k in range(t_len):
+        seen_target = env.target if k < half_t else shown_goal2
+        if net is not None:
+            assert record is not None
+            if k >= half_t:
+                record[:, w + k, :c_dim, 3] = seen_target
+            with amp_mode(amp, dev):
+                if k % int(cfg.refresh) == 0:
+                    h = record[:, k : k + w + 1]
+                    ctx = net.context(h, env.dt, env.prior, old)
+                fast = fast_inputs(record[:, k + w - int(cfg.fast) : k + w + 1], env.spec, c_dim)
+                mu = net.act(ctx, fast[:, None])[:, 0]
+                act = decode(mu, float(cfg.deadband))
+        elif rule == "hold":
+            act = torch.zeros_like(env.q)
+        elif rule in ("pi", "pi100", "edge85"):
+            if rule == "edge85":
+                d_mid = mid - env.y
+                e = d_mid.sign() * (d_mid.abs() - 0.85 * half_w).relu()
+            else:
+                e = seen_target - env.y
+                e = torch.where(env.zmask.bool(), e.sign() * (e.abs() - cv_spec[:, :, 2]).relu(), e)
+            u_sig = (s_prior * e[:, :, None]).sum(dim=1) / s_prior.abs().sum(dim=1).clamp_min(1.0).sqrt()
+            if k == 0:
+                prev_u = torch.zeros_like(u_sig)
+            g_scale = 0.01 if rule == "pi100" else 1.0
+            act = (g_scale * (0.42 * (u_sig - prev_u) + 0.09 * u_sig) / env.rate).clamp(-1.0, 1.0)
+            prev_u = u_sig
+        else:
+            raise ValueError(f"Unsupported order-swap rule: {rule!r}")
+
+        cost, metrics = env.step(act)
+        if record is not None:
+            record[:, w + k + 1] = env.snap
+            if k + 1 >= half_t:
+                record[:, w + k + 1, :c_dim, 3] = shown_goal2
+
+        z += torch.stack(
+            (
+                cost.double() / t_len,
+                metrics[:, 1].double(),
+                metrics[:, 2].double(),
+                metrics[:, 4].double() / t_len,
+                env.last_raw_op_cost.double() / t_len,
+                env.last_post_event_cost.double() / t_len,
+                cost.double() * (1.0 if k >= half_t else 0.0) * (2.0 / t_len),
+            ),
+            dim=1,
+        )
+        # Strict physics/execution invariance: changing ONLY the billed order (dim1) must not alter
+        # actions, commands, achieved positions, or measurements for identical shown orders (dim2).
+        for arr in (act, env.q, env.a, env.y):
+            q4 = arr.reshape(b, 2, 2, -1)
+            if not torch.equal(q4[:, 0], q4[:, 1]):
+                max_d = float((q4[:, 0] - q4[:, 1]).abs().max().item())
+                if max_d >= 1e-6:
+                    raise AssertionError(
+                        f"Billed order leaked into execution ({rule}, {domain}, tick={k}, max_d={max_d})"
+                    )
+            if k < half_t and not torch.equal(q4[:, :, 0], q4[:, :, 1]):
+                max_d0 = float((q4[:, :, 0] - q4[:, :, 1]).abs().max().item())
+                if max_d0 >= 1e-6:
+                    raise AssertionError(
+                        f"First-half trajectory diverged before order switch ({rule}, {domain}, tick={k}, max_d={max_d0})"
+                    )
+
+    z4 = z.cpu().view(b, 4, 7)
+    right = z4[:, [0, 3], :].mean(dim=1)
+    wrong = z4[:, [1, 2], :].mean(dim=1)
+    if not torch.equal(right[:, 1:3], wrong[:, 1:3]):
+        raise AssertionError("Matched and swapped billing trajectories must have identical travel & trips")
+    return dict(
+        z4=z4,
+        right_half2=right[:, 6],
+        wrong_half2=wrong[:, 6],
+        order_swap_gain=wrong[:, 6] - right[:, 6],
+    )
+
+
+@torch.no_grad()
+def order_swap_audit(
+    cfg: Any,
+    *,
+    net: Optional[Any] = None,
+    domains: Sequence[str] = ORDER_SWAP_DOMAINS,
+    priors: Sequence[str] = ("full", "mixed"),
+    b: int = 32,
+    steps: int = 192,
+    seed_offsets: Sequence[int] = (0,),
+    use_dev_cases: bool = True,
+    device: str = "cpu",
+    amp: bool = False,
+    tol: float = 1e-6,
+) -> dict[str, Any]:
+    """Run #446 counterfactual order-swap billing audit across 7-zone compositional trees.
+
+    For every policy (`hold`, `pi`, `pi100`, `edge85`, and optional neural `net`) and every prior
+    tier (`full`, `mixed`), computes original order-A metrics alongside counterfactual order-swap
+    gain `([J(A,B) + J(B,A) - J(A,A) - J(B,B)] / 2)` on strictly identical trajectory pairs, plus
+    paired 2x2 event tables against both `hold` and public `pi`.
+    """
+    from dataclasses import replace as _dc_replace
+
+    case_lookup = DEV_CASE_MAP if use_dev_cases else EVAL_CASE_MAP
+    policy_specs: list[tuple[str, Optional[Any]]] = [
+        ("hold", None),
+        ("pi", None),
+        ("pi100", None),
+        ("edge85", None),
+    ]
+    if net is not None:
+        policy_specs.append(("candidate", net))
+
+    out_priors: dict[str, Any] = {}
+    base_envs_cache: dict[tuple[str, int], Any] = {}
+
+    for pr in priors:
+        envs: list[tuple[str, int, Any]] = []
+        for off in seed_offsets:
+            for dom in domains:
+                spec = _dc_replace(case_lookup[f"{dom}_tree_7z_stress"], prior=pr)
+                env = make_eval_env(cfg, spec, b=b, steps=steps, seed=spec.seed + int(off), device=device)
+                if pr == priors[0]:
+                    base_envs_cache[(dom, int(off))] = env
+                else:
+                    ref_env = base_envs_cache[(dom, int(off))]
+                    for k_attr, v_ref in vars(ref_env).items():
+                        if torch.is_tensor(v_ref) and k_attr != "prior":
+                            if not torch.equal(v_ref, getattr(env, k_attr)):
+                                raise AssertionError(
+                                    f"Switching prior {priors[0]!r}->{pr!r} altered initial tensor {k_attr!r}"
+                                )
+                envs.append((dom, int(off), env))
+
+        raw_by_pol: dict[str, dict[str, torch.Tensor]] = {}
+        for pname, pol in policy_specs:
+            parts = [
+                _order_swap_roll_domain(
+                    cfg,
+                    env,
+                    dom,
+                    net=pol,
+                    rule=("net" if pol is not None else pname),
+                    steps=steps,
+                    amp=(amp and pol is not None),
+                )
+                for dom, _, env in envs
+            ]
+            raw_by_pol[pname] = {k: torch.cat([p[k] for p in parts], dim=0) for k in parts[0]}
+
+        hold_a = raw_by_pol["hold"]["z4"][:, 0, :]
+        pi_a = raw_by_pol["pi"]["z4"][:, 0, :]
+        hold_fail = hold_a[:, 2] > 0.5
+        pi_fail = pi_a[:, 2] > 0.5
+
+        pol_summary: dict[str, Any] = {}
+        for pname, _ in policy_specs:
+            d = raw_by_pol[pname]
+            a = d["z4"][:, 0, :]
+            fail = a[:, 2] > 0.5
+            ok = ~fail
+            n_u = int(a.shape[0])
+            k10 = max(1, (n_u + 9) // 10)
+            w10 = float(torch.topk(a[:, 0], k10).values.mean().item())
+            gap = d["order_swap_gain"]
+
+            def _vs(ref_a: torch.Tensor, ref_fail: torch.Tensor) -> dict[str, Any]:
+                diff = ref_a[:, 0] - a[:, 0]
+                both_s = ok & (~ref_fail)
+                return dict(
+                    rescued=int((ref_fail & ok).sum().item()),
+                    new_fail=int(((~ref_fail) & fail).sum().item()),
+                    both_fail=int((ref_fail & fail).sum().item()),
+                    both_surv=int(both_s.sum().item()),
+                    strict_win_n=int((ok & (diff > tol)).sum().item()),
+                    near_tie_n=int((ok & (diff.abs() <= tol) & (diff != 0.0)).sum().item()),
+                    exact_tie_n=int((ok & (diff == 0.0)).sum().item()),
+                    win_on_both_surv_n=int((both_s & (diff > tol)).sum().item()),
+                )
+
+            pol_summary[pname] = dict(
+                n=n_u,
+                trips_A=int(fail.sum().item()),
+                J_A=round(float(a[:, 0].mean().item()), 6),
+                raw_op_A=round(float(a[:, 4].mean().item()), 6),
+                raw_post_A=round(float(a[:, 5].mean().item()), 6),
+                worst10_J_A=round(w10, 6),
+                travel_A=round(float(a[:, 1].mean().item()), 5),
+                in_band_A=round(float(a[:, 3].mean().item()), 5),
+                matched_half2_J=round(float(d["right_half2"].mean().item()), 6),
+                swapped_half2_J=round(float(d["wrong_half2"].mean().item()), 6),
+                order_swap_gain=round(float(gap.mean().item()), 6),
+                pos_n=int((gap > tol).sum().item()),
+                neg_n=int((gap < -tol).sum().item()),
+                zero_n=int((gap.abs() <= tol).sum().item()),
+                vs_hold=_vs(hold_a, hold_fail),
+                vs_pi=_vs(pi_a, pi_fail),
+            )
+        out_priors[pr] = pol_summary
+
+    return dict(
+        domains=list(domains),
+        priors=list(priors),
+        b_per_domain_offset=int(b),
+        steps=int(steps),
+        seed_offsets=[int(o) for o in seed_offsets],
+        use_dev_cases=bool(use_dev_cases),
+        tol=float(tol),
+        results=out_priors,
+    )
