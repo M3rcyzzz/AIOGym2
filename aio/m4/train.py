@@ -1,0 +1,922 @@
+"""Production single-GPU / Colab G4 pure on-policy RLOO trainer for AIO M.4 (`python -m aio.m4.train`).
+
+Features:
+  - 100% pure on-policy Leave-One-Out RL (`shared_update` or `update`) with zero teacher/critic/labels.
+  - Full `monitoring/colab_job.py` checkpoint & log sync compatibility:
+      * Atomic writes (hidden `.tmp` + `fsync` + `os.replace`) for `last.pt`, `best.pt`, `actor.pt`,
+        `recipe.json`, and truncated JSONL logs.
+      * `--resume` starts cleanly from step 0 if `last.pt` does not exist yet (VM #1 -> VM #2+ handoff).
+      * Pure-stdlib-readable `resume_state` and `meta` inside `last.pt` for Colab generation verification.
+      * Validates `config` + `recipe_key` on resume and warns (rather than crashing) on benign VM hardware drift
+        unless `--strict-hw-key` is requested.
+  - Deterministic memory-aware batch/micro scaling per shape (`48x20`, `24x10`, `ThermalNetwork`, etc.).
+  - Independent 6-pillar `dev-val` selection (`best.pt`) strictly on held-out dev seeds (`M4_DEV_SEED_BASE`),
+    with explicit single-loop non-regression penalty and hard trip penalty.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import platform
+import time
+from pathlib import Path
+from typing import Any, Mapping, Optional, Sequence
+
+import torch
+
+from aio.m4.arena import (
+    build_env,
+    sample_ticket,
+)
+from aio.m4.core import (
+    SIZES,
+    DirectPolicy,
+    M4Config,
+    load_m4_actor,
+    model_name,
+    model_size,
+)
+from aio.m4.eval_envs import (
+    DEV_CASE_MAP,
+    BumplessPI,
+    PairRig,
+    hold_policy,
+    make_eval_env,
+)
+from aio.m4.rl import digest, roll, segment, shared_update, update
+
+
+def source_id() -> str:
+    """Deterministic SHA-256 fingerprint of the M.4 core/arena/RL/trainer Python sources."""
+    base = Path(__file__).resolve().parent
+    h = hashlib.sha256()
+    for fname in ("core.py", "arena.py", "rl.py", "train.py", "eval_envs.py"):
+        p = base / fname
+        if p.is_file():
+            h.update(fname.encode("utf-8"))
+            h.update(b"\0")
+            h.update(p.read_bytes())
+    return h.hexdigest()
+
+
+def device_info(dev: str) -> dict[str, Any]:
+    """Collect pure-stdlib hardware and runtime metadata (safe for torch zip metadata inspection)."""
+    info: dict[str, Any] = dict(
+        backend=str(dev),
+        torch=str(torch.__version__),
+        cuda=str(torch.version.cuda) if torch.version.cuda is not None else None,
+        python=platform.python_version(),
+        threads=int(torch.get_num_threads()),
+        source=source_id(),
+    )
+    if dev == "cuda" and torch.cuda.is_available():
+        props = torch.cuda.get_device_properties(0)
+        info.update(
+            gpu=str(props.name),
+            gb=round(props.total_memory / 1e9, 2),
+            cc=[int(props.major), int(props.minor)],
+            bf16=bool(torch.cuda.is_bf16_supported()),
+        )
+    return info
+
+
+def _syncdir(folder: Path) -> None:
+    try:
+        fd = os.open(str(folder), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def save_atomic(path: Path, obj: Any) -> None:
+    """Atomically write a PyTorch checkpoint via hidden `.tmp` + `fsync` + `os.replace`.
+
+    Hidden `.tmp` naming ensures `monitoring/colab_job.py` never syncs an in-flight partial write.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.part.tmp")
+    try:
+        with tmp.open("wb") as f:
+            torch.save(obj, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        _syncdir(path.parent)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def write_text_atomic(path: Path, text: str) -> None:
+    """Atomically write UTF-8 text via hidden `.tmp` + `fsync` + `os.replace`."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.part.tmp")
+    try:
+        with tmp.open("w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        _syncdir(path.parent)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def _cpu_state_dict(net: torch.nn.Module) -> dict[str, torch.Tensor]:
+    return {k: v.detach().cpu() for k, v in net.state_dict().items()}
+
+
+def _truncate_jsonl(path: Path, max_step: int) -> list[dict[str, Any]]:
+    """Keep strictly valid JSON lines with `step <= max_step` and rewrite atomically."""
+    if not path.is_file():
+        return []
+    kept_lines: list[str] = []
+    parsed: list[dict[str, Any]] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            break
+        if isinstance(row, dict) and int(row.get("step", -1)) <= max_step:
+            kept_lines.append(json.dumps(row, allow_nan=False))
+            parsed.append(row)
+    write_text_atomic(path, "".join(s + "\n" for s in kept_lines))
+    return parsed
+
+
+def _desc_dims(desc: Mapping[str, Any]) -> tuple[int, int, int]:
+    """Infer `(C, M, N=C+M)` from a ticket descriptor returned by `sample_ticket`."""
+    if "c" in desc and "m" in desc and desc["c"] is not None and desc["m"] is not None:
+        c, m = int(desc["c"]), int(desc["m"])
+        return c, m, c + m
+    if "z" in desc and desc["z"] is not None:
+        z = int(desc["z"])
+        fam = str(desc.get("family", desc.get("kind", ""))).lower()
+        if "header" in fam:
+            c, m = 2 * z, 2 * z + 1
+            return c, m, c + m
+        c, m = 2 * z, 3 * z + 1
+        return c, m, c + m
+    return 1, 1, 2
+
+
+def effective_batch_micro(args: argparse.Namespace, desc: Mapping[str, Any]) -> tuple[int, int]:
+    """Deterministic memory-aware `(batch, micro)` scaling by total channel count `N = C + M`."""
+    _, _, n_ch = _desc_dims(desc)
+    b = int(args.batch)
+    micro = int(args.micro)
+    if args.batch_scale_large:
+        if n_ch >= 50:
+            b = min(b, int(args.max_batch_48))
+            micro = min(micro, int(args.max_micro_48))
+        elif n_ch >= 30:
+            b = min(b, int(args.max_batch_24))
+            micro = min(micro, int(args.max_micro_24))
+    return max(1, b), max(1, micro)
+
+
+def _roll_eval(
+    net: DirectPolicy,
+    cpu_mirror_box: list[Optional[DirectPolicy]],
+    env: Any,
+    steps: int,
+    seed: int,
+    amp: bool = False,
+    baseline: Any = None,
+    history: str = "truth",
+) -> dict[str, Any]:
+    """Run deterministic (`sigma=0`) rollout matching `env`'s actual tensor device seamlessly."""
+    env_dev = env.hist.device
+    net_dev = next(net.parameters()).device
+    if env_dev == net_dev:
+        actor = net
+        use_amp = bool(amp and env_dev.type == "cuda")
+    elif env_dev.type == "cpu":
+        if cpu_mirror_box[0] is None:
+            mirror = DirectPolicy(net.cfg).to("cpu").eval()
+            mirror.load_state_dict(_cpu_state_dict(net))
+            cpu_mirror_box[0] = mirror
+        actor = cpu_mirror_box[0]
+        use_amp = False
+    else:
+        raise RuntimeError(f"Unsupported eval device mismatch: env={env_dev}, net={net_dev}")
+    return roll(actor, env, steps, 1, seed, 0.0, amp=use_amp, baseline=baseline, history=history)
+
+
+def _summarize_digest(d: dict[str, torch.Tensor]) -> dict[str, float]:
+    j = d["J"].numpy()
+    n = len(j)
+    tail_k = max(1, math.ceil(n * 0.10))
+    j_sorted = sorted(float(x) for x in j)
+    tail10 = sum(j_sorted[-tail_k:]) / tail_k
+    return dict(
+        J=round(float(d["J"].mean().item()), 6),
+        tail10=round(float(tail10), 6),
+        trip=round(float(d["trip"].mean().item()), 6),
+        travel=round(float(d["travel"].mean().item()), 6),
+        in_band=round(float(d["in_band"].mean().item()), 6),
+        iae=round(float(d["iae"].mean().item()), 6),
+    )
+
+
+DEV_SINGLE_NAMES: tuple[str, ...] = (
+    "single",
+    "slow",
+    "long_deadtime",
+    "inverse",
+    "quiet",
+    "boundary_quiet",
+)
+DEV_MIMO_NAMES: tuple[str, ...] = (
+    "big_12x5",
+    "mimo_24x10",
+    "outage",
+    "zoh_quant",
+    "stiction",
+)
+
+
+@torch.no_grad()
+def run_dev_val(
+    net: DirectPolicy,
+    cfg: M4Config,
+    *,
+    dev: str,
+    eval_batch: int = 16,
+    eval_steps: int = 96,
+    amp: bool = False,
+    ref_cache: Optional[dict[Any, dict[str, float]]] = None,
+) -> dict[str, Any]:
+    """Run strictly held-out 6-pillar dev validation on `M4_DEV_SEED_BASE` (never touches EVAL/Hflash)."""
+    was_training = net.training
+    net.eval()
+    cpu_mirror: list[Optional[DirectPolicy]] = [None]
+    b = max(2, int(eval_batch))
+    steps = max(8, int(eval_steps))
+    t0 = time.perf_counter()
+
+    try:
+        # 1) Pillar 1: dev_single (ordinary, slow, long_deadtime, inverse, quiet, boundary_quiet)
+        single_cases: dict[str, dict[str, float]] = {}
+        quiet_j_vals: list[float] = []
+        for idx, cname in enumerate(DEV_SINGLE_NAMES):
+            case = DEV_CASE_MAP[cname]
+            env = make_eval_env(cfg, case, b=b, steps=steps, seed=case.seed, device=dev)
+            ep = _roll_eval(net, cpu_mirror, env, steps, 9001 + idx, amp=amp)
+            st = _summarize_digest(digest(ep))
+            single_cases[cname] = st
+            if "quiet" in cname:
+                quiet_j_vals.append(st["J"])
+            del ep, env
+
+        j_single = sum(v["J"] for v in single_cases.values()) / len(single_cases)
+        trip_single = sum(v["trip"] for v in single_cases.values()) / len(single_cases)
+        j_single_quiet = sum(quiet_j_vals) / len(quiet_j_vals) if quiet_j_vals else j_single
+
+        # Stationary dev_single PI & Hold reference (cached once per shape/steps for zero overhead)
+        cache_key = (cfg.window, cfg.archive, b, steps)
+        if ref_cache is not None and cache_key in ref_cache:
+            ref_vals = ref_cache[cache_key]
+        else:
+            pi_js: list[float] = []
+            hold_quiet_js: list[float] = []
+            for idx, cname in enumerate(DEV_SINGLE_NAMES):
+                case = DEV_CASE_MAP[cname]
+                env_pi = make_eval_env(cfg, case, b=b, steps=steps, seed=case.seed, device=dev)
+                pi_ctl = BumplessPI(0.42, 0.09)
+                ep_pi = _roll_eval(net, cpu_mirror, env_pi, steps, 9001 + idx, amp=False, baseline=pi_ctl)
+                pi_js.append(float(digest(ep_pi)["J"].mean().item()))
+                del ep_pi, env_pi
+                if "quiet" in cname:
+                    env_h = make_eval_env(cfg, case, b=b, steps=steps, seed=case.seed, device=dev)
+                    ep_h = _roll_eval(net, cpu_mirror, env_h, steps, 9001 + idx, amp=False, baseline=hold_policy)
+                    hold_quiet_js.append(float(digest(ep_h)["J"].mean().item()))
+                    del ep_h, env_h
+            ref_vals = dict(
+                j_single_pi=sum(pi_js) / len(pi_js),
+                j_single_quiet_hold=(sum(hold_quiet_js) / len(hold_quiet_js)) if hold_quiet_js else 0.0,
+            )
+            if ref_cache is not None:
+                ref_cache[cache_key] = ref_vals
+
+        dev_single = dict(
+            J=round(j_single, 6),
+            trip=round(trip_single, 6),
+            j_quiet=round(j_single_quiet, 6),
+            j_pi_ref=round(ref_vals["j_single_pi"], 6),
+            cases=single_cases,
+        )
+
+        # 2 & 3) Pillars 2 & 3: dev_pair_sign & dev_pair_delay (recent & archive)
+        n_pairs = max(2, b // 2)
+        pair_steps = min(steps, 40)
+        wheres = ("recent", "archive") if cfg.archive > 0 else ("recent",)
+
+        def _eval_pair(task: str) -> dict[str, Any]:
+            per_where: dict[str, dict[str, float]] = {}
+            for where in wheres:
+                cname = f"pair_{task}_{where}"
+                case = DEV_CASE_MAP[cname]
+                views_j: dict[str, float] = {}
+                right_dir = 0.0
+                right_travel = 0.0
+                for view in ("right", "flat"):
+                    env = PairRig(
+                        cfg,
+                        n=n_pairs,
+                        steps=pair_steps,
+                        seed=case.seed,
+                        task=task,
+                        where=where,
+                        view=view,
+                        device=dev,
+                        lag_pair=case.lag_pair,
+                    )
+                    ep = _roll_eval(net, cpu_mirror, env, pair_steps, case.seed + 1, amp=amp)
+                    d = digest(ep)
+                    views_j[view] = float(d["J"].mean().item())
+                    if view == "right":
+                        action0 = ep["cmd"][:, 0, 0]
+                        correct = (action0 * env.target[:, 0] * env.sign) > 0
+                        right_dir = float(correct.float().mean().item())
+                        right_travel = float(d["travel"].mean().item())
+                    del ep, env
+                per_where[where] = dict(
+                    J_right=round(views_j["right"], 6),
+                    J_flat=round(views_j["flat"], 6),
+                    J_right_minus_flat=round(views_j["right"] - views_j["flat"], 6),
+                    right_direction=round(right_dir, 6),
+                    travel=round(right_travel, 6),
+                )
+            mean_j_right = sum(v["J_right"] for v in per_where.values()) / len(per_where)
+            mean_delta = sum(v["J_right_minus_flat"] for v in per_where.values()) / len(per_where)
+            mean_dir = sum(v["right_direction"] for v in per_where.values()) / len(per_where)
+            return dict(
+                J_right=round(mean_j_right, 6),
+                J_right_minus_flat=round(mean_delta, 6),
+                right_direction=round(mean_dir, 6),
+                sources=per_where,
+            )
+
+        dev_pair_sign = _eval_pair("sign")
+        dev_pair_delay = _eval_pair("delay")
+
+        # 4) Pillar 4: dev_ood_thermal (held-out tree topology, z=5, stress=True)
+        b_therm = min(b, 16)
+        case_th = DEV_CASE_MAP["thermal_tree_5z_stress"]
+        env_th = make_eval_env(cfg, case_th, b=b_therm, steps=steps, seed=case_th.seed, device=dev)
+        ep_th = _roll_eval(net, cpu_mirror, env_th, steps, 9401, amp=amp)
+        dev_ood_thermal = _summarize_digest(digest(ep_th))
+        del ep_th, env_th
+
+        # 5) Pillar 5: dev_ood_tanks (IndependentTanks direct + inner)
+        tanks_cases: dict[str, dict[str, float]] = {}
+        for t_idx, (tname, cname) in enumerate((("direct", "transfer_direct"), ("inner", "transfer_inner"))):
+            case_tk = DEV_CASE_MAP[cname]
+            env_tk = make_eval_env(cfg, case_tk, b=b, steps=steps, seed=case_tk.seed, device=dev)
+            ep_tk = _roll_eval(net, cpu_mirror, env_tk, steps, 9501 + t_idx, amp=amp)
+            tanks_cases[tname] = _summarize_digest(digest(ep_tk))
+            del ep_tk, env_tk
+        dev_ood_tanks = dict(
+            J=round(sum(v["J"] for v in tanks_cases.values()) / len(tanks_cases), 6),
+            trip=round(sum(v["trip"] for v in tanks_cases.values()) / len(tanks_cases), 6),
+            cases=tanks_cases,
+        )
+
+        # 6) Pillar 6: dev_mimo (12x5, 24x10, outage, zoh_quant, stiction)
+        mimo_cases: dict[str, dict[str, float]] = {}
+        for idx, cname in enumerate(DEV_MIMO_NAMES):
+            case_m = DEV_CASE_MAP[cname]
+            b_case = min(b, 8) if case_m.c + case_m.m >= 30 else b
+            env_m = make_eval_env(cfg, case_m, b=b_case, steps=steps, seed=case_m.seed, device=dev)
+            ep_m = _roll_eval(net, cpu_mirror, env_m, steps, 9601 + idx, amp=amp)
+            mimo_cases[cname] = _summarize_digest(digest(ep_m))
+            del ep_m, env_m
+        j_mimo = sum(v["J"] for v in mimo_cases.values()) / len(mimo_cases)
+        trip_mimo = sum(v["trip"] for v in mimo_cases.values()) / len(mimo_cases)
+        dev_mimo = dict(
+            J=round(j_mimo, 6),
+            trip=round(trip_mimo, 6),
+            cases=mimo_cases,
+        )
+
+        # Composite dev selection objective (lower is better; stationary across steps)
+        trips = [trip_single, dev_ood_thermal["trip"], dev_ood_tanks["trip"], trip_mimo]
+        mean_trip = sum(trips) / len(trips)
+        max_trip = max(trips)
+
+        # Explicit 5% single-loop non-regression gate vs stationary PI and quiet-hold references
+        single_nonreg_pen = 3.0 * max(0.0, j_single - 1.05 * ref_vals["j_single_pi"]) + 2.0 * max(
+            0.0, j_single_quiet - max(0.02, 1.05 * ref_vals["j_single_quiet_hold"])
+        )
+        pair_sign_term = (
+            dev_pair_sign["J_right"]
+            + max(0.0, 0.90 - dev_pair_sign["right_direction"])
+            + max(0.0, dev_pair_sign["J_right_minus_flat"])
+        )
+        pair_delay_term = dev_pair_delay["J_right"] + max(0.0, dev_pair_delay["J_right_minus_flat"])
+
+        dev_score = (
+            0.25 * j_single
+            + 0.25 * j_mimo
+            + 0.20 * dev_ood_thermal["J"]
+            + 0.15 * dev_ood_tanks["J"]
+            + 0.075 * pair_sign_term
+            + 0.075 * pair_delay_term
+            + 2.5 * mean_trip
+            + 2.5 * max_trip
+            + single_nonreg_pen
+        )
+
+        return dict(
+            dev_score=round(float(dev_score), 6),
+            mean_trip=round(float(mean_trip), 6),
+            max_trip=round(float(max_trip), 6),
+            single_nonreg_pen=round(float(single_nonreg_pen), 6),
+            eval_s=round(time.perf_counter() - t0, 3),
+            dev_single=dev_single,
+            dev_pair_sign=dev_pair_sign,
+            dev_pair_delay=dev_pair_delay,
+            dev_ood_thermal=dev_ood_thermal,
+            dev_ood_tanks=dev_ood_tanks,
+            dev_mimo=dev_mimo,
+        )
+    finally:
+        if was_training:
+            net.train()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="python -m aio.m4.train",
+        description="AIO M.4 pure on-policy RLOO trainer (Colab G4 & local GPU ready).",
+    )
+    p.add_argument("--out", "--run", dest="out", type=str, default="runs/m4", help="Output directory.")
+    p.add_argument("--size", choices=list(SIZES), default="small")
+    p.add_argument("--window", type=int, default=128)
+    p.add_argument("--patch", type=int, default=8)
+    p.add_argument("--refresh", type=int, default=8)
+    p.add_argument("--fast", type=int, default=5)
+    p.add_argument("--deadband", type=float, default=0.10)
+    p.add_argument("--archive", type=int, default=1)
+
+    p.add_argument("--steps", type=int, default=128)
+    p.add_argument("--groups", type=int, default=4)
+    p.add_argument("--batch", type=int, default=32)
+    p.add_argument("--micro", type=int, default=128)
+    p.add_argument("--iters", type=int, default=2000)
+    p.add_argument("--seed", type=int, default=871)
+
+    p.add_argument("--lr", type=float, default=3e-4)
+    p.add_argument("--lr-min-ratio", type=float, default=0.17)
+    p.add_argument("--warmup-frac", type=float, default=0.035)
+    p.add_argument("--weight-decay", type=float, default=0.006)
+    p.add_argument("--clip", type=float, default=1.0)
+    p.add_argument("--sigma", type=float, default=0.30)
+    p.add_argument("--sigma-end", type=float, default=0.14)
+    p.add_argument("--noise-hold", type=int, default=1)
+
+    p.add_argument("--mix-profile", type=str, default="v4_balanced")
+    p.add_argument("--shapes", type=str, default="mixed")
+    p.add_argument("--fixed", type=str, default="", help="Optional fixed physical shape e.g. 12x5")
+    p.add_argument(
+        "--shared",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use single-VJP shared-archive policy gradient (default: True).",
+    )
+
+    p.add_argument(
+        "--batch-scale-large",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Deterministic per-shape batch/micro cap for large plants (24x10, 48x20).",
+    )
+    p.add_argument("--max-batch-24", type=int, default=24)
+    p.add_argument("--max-batch-48", type=int, default=16)
+    p.add_argument("--max-micro-24", type=int, default=64)
+    p.add_argument("--max-micro-48", type=int, default=32)
+
+    p.add_argument("--save", type=int, default=100)
+    p.add_argument("--log", type=int, default=25)
+    p.add_argument("--eval-every", type=int, default=200, help="Run independent 6-pillar dev-val every N steps (0=off).")
+    p.add_argument("--eval-batch", type=int, default=16)
+    p.add_argument("--eval-steps", type=int, default=0, help="0 => min(steps, 96)")
+    p.add_argument("--stop-after", type=int, default=0, help="Optional early stop step for staged/resume testing.")
+
+    p.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto")
+    p.add_argument("--threads", type=int, default=1)
+    p.add_argument("--compile", action="store_true", help="Compile segment replay (best for fixed shapes).")
+    p.add_argument("--fp32", action="store_true", help="Disable CUDA BF16 autocast.")
+    p.add_argument("--resume", action="store_true", help="Resume from last.pt if present; else start cleanly at step 0.")
+    p.add_argument("--strict-hw-key", action="store_true", help="Reject resume if GPU/driver/source hash changed.")
+    p.add_argument("--init", type=str, default="", help="Optional warm-start actor checkpoint for a fresh run.")
+    p.add_argument("--sizes-only", action="store_true", help="Print parameter counts & model names for all tiers and exit.")
+    return p
+
+
+def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    return build_parser().parse_args(argv)
+
+
+def train(a: argparse.Namespace) -> dict[str, Any]:
+    """Run AIO M.4 pure on-policy RLOO training and return final summary metadata."""
+    if a.threads > 0:
+        torch.set_num_threads(int(a.threads))
+
+    if a.sizes_only:
+        table = {}
+        for k in SIZES:
+            c = M4Config(
+                size=k,
+                window=a.window,
+                patch=a.patch,
+                refresh=a.refresh,
+                fast=a.fast,
+                deadband=a.deadband,
+                archive=a.archive,
+            )
+            table[k] = dict(params=model_size(c), name=model_name(c))
+        print(json.dumps(table, indent=2), flush=True)
+        return table
+
+    dev = ("cuda" if torch.cuda.is_available() else "cpu") if a.device == "auto" else a.device
+    gpu = dev == "cuda"
+    if gpu and not torch.cuda.is_available():
+        raise EnvironmentError("CUDA requested but no CUDA device is available")
+
+    if (
+        a.steps % a.refresh != 0
+        or a.groups < 2
+        or a.noise_hold < 1
+        or min(a.iters, a.steps, a.batch, a.micro, a.log, a.save) <= 0
+        or a.sigma <= 0.0
+        or a.sigma_end <= 0.0
+    ):
+        raise ValueError("Require positive counts, groups>=2, noise_hold>=1, sigma>0, steps divisible by refresh")
+
+    cfg = M4Config(
+        size=a.size,
+        window=a.window,
+        patch=a.patch,
+        refresh=a.refresh,
+        fast=a.fast,
+        deadband=a.deadband,
+        archive=a.archive,
+    )
+    mname = model_name(cfg)
+    n_params = model_size(cfg)
+
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    last_path = out / "last.pt"
+    best_path = out / "best.pt"
+    actor_path = out / "actor.pt"
+    metrics_path = out / "metrics.jsonl"
+    eval_hist_path = out / "eval_history.jsonl"
+    recipe_path = out / "recipe.json"
+    wall_path = out / "wall.jsonl"
+
+    torch.manual_seed(int(a.seed))
+    net = DirectPolicy(cfg).to(dev)
+    if a.init and not (a.resume and last_path.is_file()):
+        init_net = load_m4_actor(a.init, device=dev)
+        if init_net.cfg != cfg:
+            raise ValueError(f"--init config mismatch: {init_net.cfg} vs {cfg}")
+        net.load_state_dict(init_net.state_dict(), strict=True)
+        del init_net
+
+    amp = bool(gpu and (not a.fp32) and torch.cuda.is_bf16_supported())
+    opt = torch.optim.AdamW(
+        net.parameters(),
+        lr=float(a.lr),
+        weight_decay=float(a.weight_decay),
+        betas=(0.9, 0.98),
+        fused=gpu,
+    )
+
+    meta = device_info(dev)
+    non_recipe_keys = {
+        "out",
+        "resume",
+        "sizes_only",
+        "log",
+        "save",
+        "stop_after",
+        "device",
+        "threads",
+        "strict_hw_key",
+        "eval_every",
+        "eval_batch",
+        "eval_steps",
+    }
+    spec = {k: v for k, v in vars(a).items() if k not in non_recipe_keys}
+    recipe_key = hashlib.sha256(
+        json.dumps([cfg.to_dict(), spec], sort_keys=True, allow_nan=False).encode("utf-8")
+    ).hexdigest()
+    key = hashlib.sha256(
+        json.dumps([cfg.to_dict(), spec, meta], sort_keys=True, allow_nan=False).encode("utf-8")
+    ).hexdigest()
+
+    start = 0
+    best_dev: Optional[float] = None
+    best_step = 0
+
+    if a.resume and last_path.is_file():
+        ck = torch.load(last_path, map_location="cpu", weights_only=True)
+        ck_cfg = M4Config.from_dict(ck["config"])
+        if ck_cfg != cfg:
+            raise ValueError(f"Resume config mismatch: checkpoint={ck_cfg} vs current={cfg}")
+        ck_rkey = ck.get("recipe_key")
+        if ck_rkey is not None and ck_rkey != recipe_key:
+            raise ValueError("Resume recipe mismatch (seed/iters/schedule/hyperparams changed); start a separate --out")
+        if ck.get("key") != key:
+            if a.strict_hw_key:
+                raise ValueError("Resume hardware/source key mismatch under --strict-hw-key")
+            old_meta = ck.get("meta") if isinstance(ck.get("meta"), dict) else {}
+            diffs = {
+                k: (old_meta.get(k), meta.get(k))
+                for k in sorted(set(old_meta) | set(meta))
+                if k != "iter" and old_meta.get(k) != meta.get(k)
+            }
+            print(f"[resume] Hardware/source metadata changed (allowed on Colab rollover): {diffs}", flush=True)
+        net.load_state_dict(ck["policy"], strict=True)
+        opt.load_state_dict(ck["opt"])
+        for pg in opt.param_groups:
+            if "fused" in pg:
+                pg["fused"] = gpu
+        start = int(ck["step"])
+        raw_best = ck.get("best_dev")
+        best_dev = float(raw_best) if raw_best is not None and math.isfinite(float(raw_best)) else None
+        best_step = int(ck.get("best_step", 0))
+        _truncate_jsonl(metrics_path, start)
+        _truncate_jsonl(eval_hist_path, start)
+        del ck
+    elif (not a.resume) and (last_path.exists() or metrics_path.exists()):
+        raise FileExistsError(f"Run directory {out} already exists; choose a new --out or pass --resume")
+    else:
+        # Fresh start (either without --resume, or --resume on VM #1 before any last.pt exists)
+        write_text_atomic(
+            recipe_path,
+            json.dumps(
+                dict(
+                    model_name=mname,
+                    params=n_params,
+                    config=cfg.to_dict(),
+                    args=spec,
+                    meta=meta,
+                    recipe_key=recipe_key,
+                    key=key,
+                ),
+                indent=2,
+                allow_nan=False,
+            )
+            + "\n",
+        )
+
+    header = dict(
+        **meta,
+        model_name=mname,
+        params=n_params,
+        bf16_used=amp,
+        shared=bool(a.shared),
+        start=start,
+        best_dev=best_dev,
+    )
+    print(json.dumps(header, allow_nan=False), flush=True)
+
+    fn = None
+    if a.compile:
+        dyn = not bool(a.fixed)
+        if a.shared and cfg.archive > 0:
+            fn = torch.compile(segment, dynamic=dyn)
+        else:
+            fn = torch.compile(net, dynamic=dyn)
+
+    end = a.iters if a.stop_after <= 0 else min(int(a.stop_after), int(a.iters))
+    if end <= start:
+        return dict(step=start, best_dev=best_dev, best_step=best_step, model_name=mname, out=str(out))
+
+    eval_steps = int(a.eval_steps) if int(a.eval_steps) > 0 else min(int(a.steps), 96)
+    dev_ref_cache: dict[Any, dict[str, float]] = {}
+
+    if gpu:
+        torch.cuda.reset_peak_memory_stats()
+        torch.cuda.synchronize()
+    t0 = time.perf_counter()
+    live_total = 0
+    step_fn = shared_update if a.shared else update
+
+    for i in range(start + 1, end + 1):
+        desc, noise_id = sample_ticket(
+            int(a.seed),
+            i,
+            int(a.iters),
+            shapes_mode=a.shapes,
+            mix_profile=a.mix_profile,
+            fixed=a.fixed,
+        )
+        p = i / float(a.iters)
+        warmup = max(8.0, float(a.warmup_frac) * float(a.iters))
+        lr = (
+            float(a.lr)
+            * min(1.0, i / warmup)
+            * (float(a.lr_min_ratio) + (1.0 - float(a.lr_min_ratio)) * 0.5 * (1.0 + math.cos(math.pi * p)))
+        )
+        sigma = float(a.sigma) + (float(a.sigma_end) - float(a.sigma)) * p
+        for pg in opt.param_groups:
+            pg["lr"] = lr
+
+        eff_batch, eff_micro = effective_batch_micro(a, desc)
+        env = build_env(cfg, desc, eff_batch, int(a.steps), dev)
+        ep = roll(
+            net,
+            env,
+            int(a.steps),
+            int(a.groups),
+            int(noise_id),
+            sigma,
+            amp=amp,
+            noise_hold=int(a.noise_hold),
+        )
+        vals = step_fn(
+            net,
+            ep,
+            opt,
+            amp=amp,
+            clip=float(a.clip),
+            micro=eff_micro,
+            model_fn=fn,
+        ).tolist()
+
+        if not all(math.isfinite(v) for v in vals):
+            raise FloatingPointError(f"Non-finite training metrics at step {i}: {vals}")
+
+        c_dim, m_dim, _ = _desc_dims(desc)
+        live_step = int(round(vals[2]))
+        live_total += live_step
+        elapsed_s = time.perf_counter() - t0
+
+        row: dict[str, Any] = dict(
+            step=i,
+            c=c_dim,
+            m=m_dim,
+            **{k: v for k, v in desc.items() if k not in ("c", "m")},
+            action_seed=int(noise_id),
+            eff_batch=eff_batch,
+            eff_micro=eff_micro,
+            loss=round(float(vals[0]), 7),
+            trip_rate=round(float(vals[1]), 6),
+            live_steps=live_step,
+            adv_rms=round(float(vals[3]), 7),
+            grad_norm=round(float(vals[4]), 7),
+            replay_error=round(float(vals[5]), 8),
+            sigma=round(float(sigma), 6),
+            lr=float(f"{lr:.8g}"),
+            noise_hold=int(a.noise_hold),
+            elapsed_s=round(elapsed_s, 3),
+        )
+        del ep, env
+
+        # Independent 6-pillar dev-val (never touches EVAL_CASES or Hflash frozen bench)
+        if a.eval_every > 0 and (i % a.eval_every == 0 or i == end):
+            dev_summary = run_dev_val(
+                net,
+                cfg,
+                dev=dev,
+                eval_batch=int(a.eval_batch),
+                eval_steps=eval_steps,
+                amp=amp,
+                ref_cache=dev_ref_cache,
+            )
+            dev_score = float(dev_summary["dev_score"])
+            if not math.isfinite(dev_score):
+                raise FloatingPointError(f"Non-finite dev_score at step {i}: {dev_summary}")
+            is_best = (best_dev is None) or (dev_score < best_dev)
+            if is_best:
+                best_dev = dev_score
+                best_step = i
+                save_atomic(
+                    best_path,
+                    dict(
+                        policy=_cpu_state_dict(net),
+                        step=i,
+                        config=cfg.to_dict(),
+                        model_name=mname,
+                        best_dev=best_dev,
+                        dev_metrics=dev_summary,
+                    ),
+                )
+            row["dev_score"] = dev_score
+            row["best_dev"] = best_dev
+            row["best_step"] = best_step
+            row["dev_val"] = dev_summary
+            ev_rec = dict(
+                step=i,
+                best_dev=best_dev,
+                best_step=best_step,
+                is_best=bool(is_best),
+                **dev_summary,
+            )
+            with eval_hist_path.open("a", encoding="utf-8") as ef:
+                ef.write(json.dumps(ev_rec, allow_nan=False) + "\n")
+                ef.flush()
+            print(
+                f"[dev-val] step={i:05d} score={dev_score:.4f} (best={best_dev:.4f}@{best_step}) "
+                f"single={dev_summary['dev_single']['J']:.4f} "
+                f"sign_dir={dev_summary['dev_pair_sign']['right_direction']:.3f} "
+                f"delay_dJ={dev_summary['dev_pair_delay']['J_right_minus_flat']:+.4f} "
+                f"therm={dev_summary['dev_ood_thermal']['J']:.4f}/t{dev_summary['dev_ood_thermal']['trip']:.3f} "
+                f"tanks={dev_summary['dev_ood_tanks']['J']:.4f}/t{dev_summary['dev_ood_tanks']['trip']:.3f} "
+                f"mimo={dev_summary['dev_mimo']['J']:.4f}/t{dev_summary['dev_mimo']['trip']:.3f} "
+                f"({dev_summary['eval_s']:.1f}s)",
+                flush=True,
+            )
+
+        with metrics_path.open("a", encoding="utf-8") as mf:
+            mf.write(json.dumps(row, allow_nan=False) + "\n")
+            mf.flush()
+
+        if i % a.save == 0 or i == end:
+            cpu_policy = _cpu_state_dict(net)
+            actor_state = dict(
+                policy=cpu_policy,
+                step=i,
+                config=cfg.to_dict(),
+                model_name=mname,
+                key=key,
+                recipe_key=recipe_key,
+            )
+            last_state = dict(
+                **actor_state,
+                opt=opt.state_dict(),
+                best_dev=best_dev,
+                best_step=best_step,
+                meta=dict(meta, iter=i),
+                resume_state=dict(
+                    iter=i,
+                    consumed_ticket=i,
+                    train_recipe_sha256=recipe_key,
+                    replay_sha256="",
+                    factory_cfg_sha256="",
+                    branch_id=f"m4_seed{a.seed}",
+                ),
+            )
+            save_atomic(actor_path, actor_state)
+            save_atomic(last_path, last_state)
+
+        if i % a.log == 0 or i == end or i == start + 1:
+            timing = dict(
+                first=start + 1,
+                last=i,
+                elapsed=round(time.perf_counter() - t0, 3),
+                live=live_total,
+                peak_allocated=torch.cuda.max_memory_allocated() if gpu else None,
+                peak_reserved=torch.cuda.max_memory_reserved() if gpu else None,
+            )
+            with wall_path.open("a", encoding="utf-8") as wf:
+                wf.write(json.dumps(timing, allow_nan=False) + "\n")
+                wf.flush()
+            tag = str(desc.get("kind", desc.get("regime", "env")))
+            print(
+                f"{i:05d}/{a.iters} {c_dim}x{m_dim} {tag} B={eff_batch} "
+                f"J/t={vals[0]:.4f} trips={vals[1]:.3f} gnorm={vals[4]:.3f} "
+                f"replay={vals[5]:.2g} lr={lr:.2e} sig={sigma:.3f} elapsed={timing['elapsed']:.1f}s",
+                flush=True,
+            )
+
+    print(f"ready {actor_path} (best={best_path} @ step {best_step}, dev_score={best_dev})", flush=True)
+    return dict(
+        step=end,
+        best_dev=best_dev,
+        best_step=best_step,
+        model_name=mname,
+        params=n_params,
+        out=str(out),
+    )
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    train(parse_args(argv))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

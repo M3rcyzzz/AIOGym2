@@ -1,0 +1,443 @@
+"""Core pure-neural architecture for AIO M.4 (`DirectPolicy`).
+
+Direct history-conditioned multi-variable industrial controller:
+  - Temporal Transformer over causal `(W // P)` patches per channel (shared weights,
+    CV/MV role embedding + `log(dt)` clock embedding).
+  - Spatial/Channel Transformer across all `C + M` channels (strictly permutation-equivariant
+    under `S_C x S_M`, ZERO absolute channel index embeddings).
+  - Multi-lag historical CV-MV co-movement encoder + 3-field qualitative edge prior
+    `(possible_link, signed_dir, dir_known)` + prior skip + arbitrary-`K` archive recall gate.
+  - Stateless fast 5-tick readout (`act(ctx, fast)`) with `2.5 * tanh(mu / 2.5)` logits
+    and exact-zero deadband decoding (`decode`).
+
+Constitutional deployment guarantee:
+  - 100% pure neural network. ZERO PID/MPC/Smith/QP formulas, ZERO value/world decoders,
+    ZERO references to simulator internals (`ProcessBatch`, `SimState`, `ExternalPlantSpec`).
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Mapping, Optional, Union
+
+import torch
+from torch import nn
+import torch.nn.functional as F
+
+# Last dimension of each instrument record, in common coordinates. Time proceeds to the right:
+#   0: level (PV or last accepted u)
+#   1: valid (0/1)
+#   2: age in seconds (>= 0)
+#   3: reference (CV) or previous requested fraction (MV)
+#   4: (accepted - achieved) in units of full half-span (MV), 0 for CV
+#   5: readback-valid (0/1)
+#   6: directional saturation (-1/0/+1)
+#   7: ack / confirmation (0/1)
+#   8: write authority (0/1)
+#   9: execution role (0=CV, 0.5=cascade inner SP, 1.0=direct valve)
+F_REC: int = 10
+
+# Static per-channel specification fields:
+#   CV: lo, hi, tolerance, weight, zone (0/1), linear economic price
+#   MV: lo, hi, nominal stroke, movement weight, reserved=0, linear economic price
+F_SPEC: int = 6
+
+# Edge prior fields `prior[..., 0:3]`: (possible_link, signed_dir, dir_known).
+# Valid encodings:
+#   [1, +1, 1] known positive edge
+#   [1, -1, 1] known negative edge
+#   [1,  0, 0] unknown link / direction
+#   [0,  0, 1] confirmed no direct link
+
+# Named model tiers: (width D, temporal blocks, channel blocks, attention heads).
+SIZES: dict[str, tuple[int, int, int, int]] = {
+    "tiny": (48, 1, 1, 3),
+    "pilot": (128, 2, 2, 4),
+    "small": (256, 3, 3, 4),
+    "base": (448, 4, 4, 7),
+    "large": (640, 6, 6, 10),
+    "xl": (896, 8, 8, 14),
+}
+
+_LAG_LADDER: tuple[int, ...] = (1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512)
+
+
+@dataclass(frozen=True)
+class M4Config:
+    """Immutable architectural and inference-cadence configuration for AIO M.4."""
+
+    size: str = "small"
+    window: int = 128
+    patch: int = 8
+    refresh: int = 8
+    fast: int = 5
+    deadband: float = 0.10
+    archive: int = 1
+
+    def __post_init__(self) -> None:
+        if self.size not in SIZES:
+            raise ValueError(f"Unsupported size={self.size!r}; expected one of {tuple(SIZES)}")
+        for name in ("window", "patch", "refresh", "fast", "archive"):
+            val = getattr(self, name)
+            if not isinstance(val, int) or isinstance(val, bool):
+                raise ValueError(f"{name} must be an int, got {val!r}")
+        if not (
+            math.isfinite(self.deadband)
+            and 0.0 <= self.deadband < 0.8
+            and self.archive >= 0
+            and self.window >= 16
+            and self.patch > 0
+            and self.window % self.patch == 0
+            and 0 < self.fast <= self.window
+            and self.refresh >= 1
+        ):
+            raise ValueError(
+                f"Invalid M4Config(size={self.size!r}, window={self.window}, patch={self.patch}, "
+                f"refresh={self.refresh}, fast={self.fast}, deadband={self.deadband}, archive={self.archive})"
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize configuration to a plain JSON-safe dictionary."""
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Union[Mapping[str, Any], M4Config]) -> M4Config:
+        """Construct a validated `M4Config` from a dictionary or existing `M4Config`."""
+        if isinstance(data, cls):
+            return data
+        if not isinstance(data, Mapping):
+            raise TypeError(f"Expected Mapping or M4Config, got {type(data).__name__}")
+        return cls(
+            size=str(data.get("size", cls.size)),
+            window=int(data.get("window", cls.window)),
+            patch=int(data.get("patch", cls.patch)),
+            refresh=int(data.get("refresh", cls.refresh)),
+            fast=int(data.get("fast", cls.fast)),
+            deadband=float(data.get("deadband", cls.deadband)),
+            archive=int(data.get("archive", cls.archive)),
+        )
+
+
+class Block(nn.Module):
+    """Pre-norm multi-head self-attention + 4x GELU feed-forward residual block."""
+
+    def __init__(self, d: int, a: int) -> None:
+        super().__init__()
+        if d % a != 0:
+            raise ValueError(f"Block width d={d} must be divisible by heads a={a}")
+        self.a = a
+        self.n = nn.LayerNorm(d)
+        self.qkv = nn.Linear(d, d * 3, bias=False)
+        self.out = nn.Linear(d, d, bias=False)
+        self.ff = nn.Sequential(
+            nn.LayerNorm(d),
+            nn.Linear(d, 4 * d),
+            nn.GELU(),
+            nn.Linear(4 * d, d),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, l, d = x.shape
+        q, k, v = (
+            self.qkv(self.n(x))
+            .view(b, l, 3, self.a, d // self.a)
+            .permute(2, 0, 3, 1, 4)
+            .unbind(0)
+        )
+        h = F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(b, l, d)
+        x = x + self.out(h)
+        return x + self.ff(x)
+
+
+def decode(z: torch.Tensor, deadband: float) -> torch.Tensor:
+    """Map latent action score `z` to bounded move fraction in `[-1, 1]` with exact deadband zero."""
+    a = z.tanh()
+    return a.sign() * (a.abs() - deadband).relu() / (1.0 - deadband)
+
+
+def fast_inputs(hist: torch.Tensor, spec: torch.Tensor, nc: int) -> torch.Tensor:
+    """Build strictly causal stateless fast-path features from the recent suffix + 1 predecessor.
+
+    Args:
+        hist: `(B, F + 1, C + M, F_REC)` finite as-of causal records (time proceeds to the right).
+        spec: `(B, C + M, F_SPEC)` static channel specifications.
+        nc: number of CV channels `C`.
+
+    Returns:
+        `(B, C + M, F * (F_REC + 1) + F_SPEC)` clamped to `[-16, 16]`.
+    """
+    z = hist[:, 1:]
+    val = z[..., 0]
+    ok = z[..., 1]
+    diff = (val - hist[:, :-1, :, 0]) * ok * hist[:, :-1, :, 1]
+    err = torch.cat((z[:, :, :nc, 3] - val[:, :, :nc], z[:, :, nc:, 3]), dim=-1)
+    ctx = torch.cat(
+        (
+            val[..., None],
+            diff[..., None],
+            err[..., None],
+            ok[..., None],
+            torch.log1p(z[..., 2:3].clamp_min(0.0)),
+            z[..., 4:],
+        ),
+        dim=-1,
+    )
+    return torch.cat((ctx.transpose(1, 2).flatten(2), spec), dim=-1).clamp(-16.0, 16.0)
+
+
+class DirectPolicy(nn.Module):
+    """Single pure-neural direct-control actor.
+
+    Slow temporal/channel/edge context updates every `cfg.refresh` ticks; stateless fast
+    readout executes every tick. No learnable process simulator, no value network, no
+    auxiliary decoders, and no absolute channel index embeddings.
+    """
+
+    def __init__(self, cfg: M4Config) -> None:
+        super().__init__()
+        self.cfg = cfg
+        d, nt, ns, heads = SIZES[cfg.size]
+        r = min(128, d)
+        self.r = r
+
+        self.patch = nn.Linear(cfg.patch * (F_REC + 1), d)
+        self.pos = nn.Parameter(torch.randn(1, cfg.window // cfg.patch, d) * 0.03)
+        self.role = nn.Parameter(torch.randn(2, d) * 0.04)
+        self.clock = nn.Linear(1, d)
+        self.time = nn.Sequential(*[Block(d, heads) for _ in range(nt)], nn.LayerNorm(d))
+        self.space = nn.Sequential(*[Block(d, heads) for _ in range(ns)], nn.LayerNorm(d))
+        self.node = nn.Linear(d, r)
+
+        # Historical multi-lag CV-MV co-movement intervals (strictly causal).
+        ends = [k for k in _LAG_LADDER if k <= cfg.window // 2]
+        grid = torch.arange(1, cfg.window + 1)[None, :]
+        cuts = torch.tensor([0] + ends)
+        self.register_buffer("i1", (grid - cuts[:-1, None]).clamp_min(0))
+        self.register_buffer("i0", (grid - cuts[1:, None]).clamp_min(0))
+
+        self.edge = nn.Sequential(
+            nn.Linear(2 * r + len(ends) + 3, r),
+            nn.SiLU(),
+            nn.Linear(r, r),
+        )
+        self.prior_skip = nn.Linear(3, r, bias=False)
+        self.link = nn.Linear(r, r, bias=False)
+        self.recall = nn.Linear(r, 1, bias=False)
+        self.recent = nn.Parameter(torch.tensor(0.0))
+
+        self.cv = nn.Sequential(
+            nn.Linear(cfg.fast * (F_REC + 1) + F_SPEC, r),
+            nn.SiLU(),
+            nn.Linear(r, r),
+        )
+        self.mv = nn.Sequential(
+            nn.Linear(cfg.fast * (F_REC + 1) + F_SPEC, r),
+            nn.SiLU(),
+            nn.Linear(r, r),
+        )
+        self.mix = nn.Sequential(nn.Linear(2 * r, r), nn.SiLU(), nn.Linear(r, r))
+        self.out = nn.Sequential(nn.Linear(2 * r, r), nn.SiLU(), nn.Linear(r, 1, bias=False))
+
+        # Shared skip connections so fast tracking-error changes are not buried under static memory.
+        self.intent = nn.Linear(3, r, bias=False)
+        self.read = nn.Linear(r, 1, bias=False)
+        nn.init.normal_(self.read.weight, std=0.012)
+        nn.init.normal_(self.out[-1].weight, std=0.008)
+
+    def archive_edges(
+        self,
+        archive: torch.Tensor,
+        dt: torch.Tensor,
+        prior: torch.Tensor,
+    ) -> Optional[torch.Tensor]:
+        """Encode `K` archived prehistory chunks `(B, K, W+1, C+M, F_REC)` -> `(B, K, C, M, r)`.
+
+        Computed once per archive version; never differences across chunk boundaries.
+        Handles arbitrary `K >= 1` cleanly (returns `None` when `K == 0`).
+        """
+        if archive.ndim != 5:
+            raise ValueError(
+                f"Expected archive of shape (B, K, W+1, C+M, {F_REC}), got {tuple(archive.shape)}"
+            )
+        b, k = archive.shape[:2]
+        if k == 0:
+            return None
+        e = self.encode(
+            archive.reshape(b * k, *archive.shape[2:]),
+            dt.repeat_interleave(k, dim=0),
+            prior.repeat_interleave(k, dim=0),
+        )[-1]
+        return e.view(b, k, *e.shape[1:])
+
+    def context(
+        self,
+        hist: torch.Tensor,
+        dt: torch.Tensor,
+        prior: torch.Tensor,
+        archive_edges: Optional[torch.Tensor] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Compute slow context `(xc, xm, ec, em)` combining recent history and optional archive."""
+        xc, xm, gate = self.encode(hist, dt, prior)
+        if archive_edges is not None and archive_edges.shape[1] > 0:
+            candidates = torch.cat((gate[:, None], archive_edges), dim=1)
+            logits = self.recall(candidates).float()
+            # Softmax over archive chunks first so archive count K does not outvote recent history.
+            opt = torch.softmax(logits[:, 1:], dim=1).to(gate.dtype)
+            remote = (opt * archive_edges).sum(dim=1)
+            w = torch.sigmoid(logits[:, 0] + self.recent - self.recall(remote).float()).to(gate.dtype)
+            gate = w * gate + (1.0 - w) * remote
+        mask = prior[..., 0].float()
+        gc = mask / mask.sum(dim=-1, keepdim=True).clamp_min(1.0).sqrt()
+        gm = mask / mask.sum(dim=-2, keepdim=True).clamp_min(1.0).sqrt()
+        return xc, xm, gate * gc[..., None].to(gate.dtype), gate * gm[..., None].to(gate.dtype)
+
+    def encode(
+        self,
+        hist: torch.Tensor,
+        dt: torch.Tensor,
+        prior: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Encode one causal history window `(B, W+1, C+M, F_REC)` into node and edge gates."""
+        b, c, m = prior.shape[:3]
+        w, n = self.cfg.window, c + m
+        if hist.shape != (b, w + 1, n, F_REC):
+            raise ValueError(f"Expected hist shape {(b, w + 1, n, F_REC)}, got {tuple(hist.shape)}")
+        z = hist[:, 1:]
+        val = hist[..., 0]
+        diff = val.diff(dim=1) * hist[:, 1:, :, 1] * hist[:, :-1, :, 1]
+        raw = torch.cat(
+            (z[..., :2], torch.log1p(z[..., 2:3].clamp_min(0.0)), z[..., 3:], diff[..., None]),
+            dim=-1,
+        )
+        patches = raw.transpose(1, 2).reshape(b * n, w // self.cfg.patch, -1)
+        add = torch.cat((self.role[0].expand(b, c, -1), self.role[1].expand(b, m, -1)), dim=1)
+        add = add + self.clock(torch.log(dt[:, None].to(hist.dtype).clamp_min(1e-4)))[:, None]
+        tok = self.patch(patches.clamp(-16.0, 16.0)) + self.pos + add.reshape(b * n, 1, -1)
+        x = self.space(self.time(tok)[:, -1].reshape(b, n, -1))
+        x = self.node(x)
+        xc = x[:, :c]
+        xm = x[:, c:]
+
+        ac_type = hist.device.type if hist.device.type in ("cuda", "cpu", "xpu", "hpu", "mps") else "cpu"
+        with torch.autocast(ac_type, enabled=False):
+            p = F.pad(diff[:, :, c:].float().cumsum(1), (0, 0, 1, 0))
+            actions = (p[:, self.i1, :] - p[:, self.i0, :]).permute(0, 3, 1, 2).flatten(1, 2)
+            changes = diff[:, :, :c].float().transpose(1, 2)
+            gram = torch.bmm(
+                F.normalize(changes, dim=-1, eps=0.01),
+                F.normalize(actions, dim=-1, eps=0.01).transpose(1, 2),
+            )
+            corr = gram.view(b, c, m, -1)
+
+        prior_x = prior.to(x.dtype)
+        inputs = torch.cat(
+            (
+                xc[:, :, None, :].expand(-1, -1, m, -1),
+                xm[:, None, :, :].expand(-1, c, -1, -1),
+                corr.to(x.dtype),
+                prior_x,
+            ),
+            dim=-1,
+        )
+        gate = torch.tanh(self.edge(inputs) + self.prior_skip(prior_x))
+        return xc, xm, gate
+
+    def act(
+        self,
+        ctx: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+        fast: torch.Tensor,
+    ) -> torch.Tensor:
+        """Stateless fast readout over `S` parallel ticks (or `S=1` online) -> `(B, S, M)` logits."""
+        xc, xm, ec, em = ctx
+        c = xc.shape[1]
+        cv, mv = fast[:, :, :c], fast[:, :, c:]
+        # Last record fields in fast suffix: [val, diff, err, ok, log1p(age), z4..z9].
+        last = cv[..., -F_SPEC - (F_REC + 1) : -F_SPEC]
+        urge = self.intent(torch.stack((last[..., 2], last[..., 1], last[..., 2] * cv[..., -3]), dim=-1))
+        local = self.cv(cv) + 0.15 * xc[:, None]
+        drive = self.mv(mv) + 0.15 * xm[:, None]
+        feedback = torch.einsum("bcmr,bsmr->bscr", ec, self.link(drive))
+        msg = urge + local + self.mix(torch.cat((local, feedback), dim=-1))
+        result = torch.einsum("bcmr,bscr->bsmr", em, msg)
+        mu = self.read(result) + self.out(torch.cat((drive, result), dim=-1))
+        return 2.5 * torch.tanh(mu[..., 0].float() / 2.5)
+
+    def forward(
+        self,
+        hist: torch.Tensor,
+        dt: torch.Tensor,
+        prior: torch.Tensor,
+        fast: torch.Tensor,
+        archive: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        old = self.archive_edges(archive, dt, prior) if archive is not None else None
+        return self.act(self.context(hist, dt, prior, old), fast)
+
+
+def model_size(cfg: Union[M4Config, DirectPolicy]) -> int:
+    """Return exact trainable parameter count for `cfg` without allocating real weights."""
+    if isinstance(cfg, DirectPolicy):
+        return sum(p.numel() for p in cfg.parameters())
+    with torch.device("meta"):
+        net = DirectPolicy(cfg)
+    return sum(p.numel() for p in net.parameters())
+
+
+def model_name(cfg: Union[M4Config, DirectPolicy]) -> str:
+    """Return canonical AIO naming-constitution identifier `AIO M.4.<params>.DirectRL`."""
+    n = model_size(cfg)
+    if n >= 1_000_000_000:
+        tag = f"{round(n / 1_000_000_000)}B"
+    elif n >= 1_000_000:
+        tag = f"{round(n / 1_000_000)}M"
+    elif n >= 1_000:
+        tag = f"{round(n / 1_000)}K"
+    else:
+        tag = str(n)
+    return f"AIO M.4.{tag}.DirectRL"
+
+
+def _strip_compile_prefix(state_dict: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    prefix = "_orig_mod."
+    if any(k.startswith(prefix) for k in state_dict):
+        return {
+            (k[len(prefix) :] if k.startswith(prefix) else k): v
+            for k, v in state_dict.items()
+        }
+    return dict(state_dict)
+
+
+def load_m4_actor(path: Union[str, Path], device: Union[str, torch.device] = "cpu") -> DirectPolicy:
+    """Load an AIO M.4 `DirectPolicy` checkpoint (`actor.pt`, `best.pt`, or `last.pt`).
+
+    Uses `weights_only=True` for safe deserialization, reads `ck["config"]` and `ck["policy"]`,
+    and returns the actor in `.eval()` mode on `device`.
+    """
+    ck = torch.load(Path(path), map_location="cpu", weights_only=True)
+    if not isinstance(ck, Mapping) or "policy" not in ck:
+        raise ValueError(f"Invalid M.4 checkpoint at {path!s}: missing 'policy' state_dict")
+    cfg_raw = ck.get("config")
+    if cfg_raw is None:
+        cfg_raw = ck.get("policy_cfg")
+    if cfg_raw is None:
+        raise ValueError(f"Invalid M.4 checkpoint at {path!s}: missing 'config'")
+    cfg = M4Config.from_dict(cfg_raw)
+    net = DirectPolicy(cfg)
+    net.load_state_dict(_strip_compile_prefix(ck["policy"]), strict=True)
+    return net.to(device).eval()
+
+
+__all__ = [
+    "F_REC",
+    "F_SPEC",
+    "SIZES",
+    "M4Config",
+    "Block",
+    "decode",
+    "fast_inputs",
+    "DirectPolicy",
+    "model_size",
+    "model_name",
+    "load_m4_actor",
+]
