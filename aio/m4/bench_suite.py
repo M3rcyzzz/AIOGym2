@@ -14,7 +14,7 @@ from __future__ import annotations
 import argparse
 import copy
 import csv
-from dataclasses import fields as dataclass_fields
+from dataclasses import fields as dataclass_fields, replace as dataclass_replace
 import gc
 import hashlib
 import inspect
@@ -1336,9 +1336,24 @@ def run_eval(a: argparse.Namespace) -> dict[str, Any]:
         lat_shapes = [tuple(int(x) for x in s.split("x")) for s in a.latency_shapes.split(",") if s.strip()]
         latency = _measure_step_latency(nets[0], lat_shapes, ticks=min(int(a.steps), 64))
 
-    all_cases = _collect_eval_cases()
+    eval_seed_offset = int(getattr(a, "eval_seed_offset", 0) or 0)
+    if eval_seed_offset < 0:
+        raise ValueError(f"eval_seed_offset must be >= 0, got {eval_seed_offset}")
+    from aio.m4.eval_envs import assert_seed_split as _assert_seed_split
+
+    all_cases = [
+        dataclass_replace(c, seed=int(c.seed) + eval_seed_offset)
+        for c in _collect_eval_cases()
+    ]
+    for _c in all_cases:
+        _assert_seed_split(int(_c.seed), "eval", context=f"run_eval:{_c.name}")
     known_case_names = {c.name for c in all_cases}
     unknown_only_cases = sorted(only_set - known_case_names) if only_set is not None else []
+    resolved_eval_seeds = [
+        dict(name=c.name, family=c.family, seed=int(c.seed))
+        for c in all_cases
+        if (only_set is None or c.name in only_set)
+    ]
     bench_summary: dict[str, Any] = {}
     paired_summary: dict[str, Any] = {}
     unit_rows: list[dict[str, Any]] = []
@@ -1913,6 +1928,8 @@ def run_eval(a: argparse.Namespace) -> dict[str, Any]:
         actors=actor_paths,
         n_seeds=len(nets),
         pi_grid=pi_grid,
+        eval_seed_offset=eval_seed_offset,
+        resolved_eval_seeds=resolved_eval_seeds,
         required_metrics=list(REQUIRED_METRICS),
         pillars_canonical=list(CANONICAL_PILLARS),
         pillars=pillars,
@@ -2562,6 +2579,7 @@ def run_release_audit(a: argparse.Namespace) -> dict[str, Any]:
             skip_latency=bool(a.skip_latency),
             latency_shapes=str(a.latency_shapes),
             only=str(a.eval_only),
+            eval_seed_offset=int(getattr(a, "eval_seed_offset", 0) or 0),
             device=dev,
             fp32=bool(a.fp32),
             threads=int(a.threads),
@@ -3209,6 +3227,63 @@ def run_release_audit(a: argparse.Namespace) -> dict[str, Any]:
         )
 
     # ------------------------------------------------------------------
+    # Gate 7: Seed Split & Exposure Ledger Isolation Audit (#450)
+    # ------------------------------------------------------------------
+    from aio.m4.eval_envs import (
+        DEV_CASES as _DEV_CASES_AUDIT,
+        EVAL_CASES as _EVAL_CASES_AUDIT,
+        audit_seed_disjointness,
+        build_disjoint_dev_selection_manifest,
+        build_exposed_m4_eval_ledger,
+    )
+
+    _eval_off = int(getattr(a, "eval_seed_offset", 0) or 0)
+    _dev_audit_entries = [dict(name=c.name, seed=int(c.seed)) for c in _DEV_CASES_AUDIT] + build_disjoint_dev_selection_manifest()
+    _reg_audit_entries = build_exposed_m4_eval_ledger()
+    if m4_eval_report is not None and m4_eval_report.get("resolved_eval_seeds"):
+        _final_eval_entries = list(m4_eval_report["resolved_eval_seeds"])
+    else:
+        _final_eval_entries = [dict(name=c.name, seed=int(c.seed) + _eval_off) for c in _EVAL_CASES_AUDIT]
+    seed_isolation_audit = audit_seed_disjointness(_dev_audit_entries, _reg_audit_entries, _final_eval_entries)
+    _iso_hard_fail = bool(
+        seed_isolation_audit["dev_vs_final_overlap"]
+        or seed_isolation_audit["dev_vs_final_seed_overlap"]
+        or seed_isolation_audit["dev_band_violations"]
+        or seed_isolation_audit["final_band_violations"]
+    )
+    _iso_reg_overlap = bool(
+        seed_isolation_audit["regression_vs_final_overlap"]
+        or seed_isolation_audit["regression_vs_final_seed_overlap"]
+    )
+    if _iso_hard_fail:
+        iso_status = "FAIL"
+        risks.append(
+            f"Seed isolation violation: dev_vs_final={len(seed_isolation_audit['dev_vs_final_overlap'])}, "
+            f"dev_band_bad={len(seed_isolation_audit['dev_band_violations'])}, "
+            f"final_band_bad={len(seed_isolation_audit['final_band_violations'])}."
+        )
+    elif _iso_reg_overlap:
+        iso_status = "WARN"
+        risks.append(
+            f"Final eval overlaps {len(seed_isolation_audit['regression_vs_final_overlap'])} viewed public-regression "
+            f"cases (eval_seed_offset={_eval_off}); pass a fresh unseen --eval-seed-offset for selection-independent release qualification."
+        )
+    else:
+        iso_status = "PASS"
+    checklist.append(
+        dict(
+            gate="seed_isolation",
+            blocking=_iso_hard_fail,
+            status=iso_status,
+            detail=(
+                f"eval_seed_offset={_eval_off}, dev_vs_final={len(seed_isolation_audit['dev_vs_final_overlap'])}, "
+                f"reg_vs_final={len(seed_isolation_audit['regression_vs_final_overlap'])}, "
+                f"band_bad={len(seed_isolation_audit['dev_band_violations']) + len(seed_isolation_audit['final_band_violations'])}"
+            ),
+        )
+    )
+
+    # ------------------------------------------------------------------
     # Honest Final Go/No-Go Verdict (FAIL > MISSING/SKIPPED > WARN > PASS)
     # ------------------------------------------------------------------
     blocking_fails = [g for g in checklist if g["blocking"] and g["status"] == "FAIL"]
@@ -3240,6 +3315,7 @@ def run_release_audit(a: argparse.Namespace) -> dict[str, Any]:
             config=pol.cfg.to_dict(),
         ),
         manifest=manifest_spec,
+        seed_isolation_audit=seed_isolation_audit,
         checklist=checklist,
         risks_and_regressions=risks,
         multi_seed_summary=multi_seed_summary,
@@ -4356,6 +4432,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_ev.add_argument("--skip-latency", action="store_true")
     p_ev.add_argument("--latency-shapes", default="1x1,12x5,48x20")
     p_ev.add_argument("--only", default="", help="Optional comma-separated subset of EVAL_CASES names.")
+    p_ev.add_argument(
+        "--eval-seed-offset",
+        type=int,
+        default=0,
+        help="Non-negative seed offset added to EVAL_CASES for an independent unseen final-eval draw (#450).",
+    )
     p_ev.add_argument("--device", choices=("auto", "cpu", "cuda"), default="cpu")
     p_ev.add_argument("--fp32", action="store_true")
     p_ev.add_argument("--threads", type=int, default=1)
@@ -4423,6 +4505,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_rel.add_argument("--pi-grid", choices=("standard", "expanded"), default="expanded")
     p_rel.add_argument("--pi-dev-b", type=int, default=20)
     p_rel.add_argument("--eval-only", default="")
+    p_rel.add_argument(
+        "--eval-seed-offset",
+        type=int,
+        default=0,
+        help="Non-negative seed offset added to EVAL_CASES for an independent unseen final-eval draw (#450).",
+    )
     p_rel.add_argument("--skip-pi", action="store_true")
     p_rel.add_argument("--skip-latency", action="store_true")
     p_rel.add_argument("--latency-shapes", default="1x1,12x5,48x20")

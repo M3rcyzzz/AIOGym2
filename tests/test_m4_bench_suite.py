@@ -1057,3 +1057,132 @@ def test_issue_448_public_spec_tolerance_delivery_and_recovery() -> None:
     assert os_res["spec_unrecovered_live_n"] == sd["n_unrecovered_live"]
 
 
+def test_issue_450_seed_split_isolation_ledger_and_disjointness_audit(tmp_path: Path) -> None:
+    """#450: verify hard DEV/EVAL seed-band enforcement, explicit 352-position exposure ledger,
+    disjoint DEV selection manifest, and resolved-seed intersection audit.
+    """
+    import pytest
+    from aio.m4.core import M4Config
+    from aio.m4.eval_envs import (
+        DEV_CASE_MAP,
+        EVAL_CASE_MAP,
+        M4_DEV_SEED_BASE,
+        M4_EVAL_SEED_BASE,
+        ORDER_SWAP_DEV_OFFSETS,
+        assert_seed_split,
+        audit_seed_disjointness,
+        build_disjoint_dev_selection_manifest,
+        build_exposed_m4_eval_ledger,
+        classify_seed_band,
+        make_eval_env,
+    )
+
+    cfg = M4Config(size="tiny", window=32, patch=8, refresh=8, fast=5, archive=1)
+    assert classify_seed_band(M4_DEV_SEED_BASE) == "dev"
+    assert classify_seed_band(M4_EVAL_SEED_BASE) == "eval"
+
+    # make_eval_env(..., split="dev") resolves string name strictly from DEV_CASE_MAP
+    env_dev = make_eval_env(cfg, "single", b=2, steps=8, device="cpu", split="dev")
+    assert env_dev is not None
+    # Passing an EVAL seed with split="dev" MUST raise immediately
+    with pytest.raises(ValueError, match="Seed split violation"):
+        make_eval_env(cfg, EVAL_CASE_MAP["single"], b=2, steps=8, device="cpu", split="dev")
+    # Passing a DEV seed with split="eval" MUST raise immediately
+    with pytest.raises(ValueError, match="Seed split violation"):
+        make_eval_env(cfg, DEV_CASE_MAP["single"], b=2, steps=8, device="cpu", split="eval")
+
+    # Exposure ledger accounts for exact 352 independent exposed EVAL_CASES base positions (11 x 32)
+    # and explicitly tracks the 5 mixed-prior rows with independent_base_positions=0 (reuses_base_seed=True).
+    ledger = build_exposed_m4_eval_ledger()
+    exposed_eval = [e for e in ledger if e["seed_band"] == "eval"]
+    exposed_eval_indep = [e for e in exposed_eval if not e["reuses_base_seed"]]
+    exposed_eval_mixed = [e for e in exposed_eval if e["reuses_base_seed"]]
+    assert len(exposed_eval_indep) == 11
+    assert len(exposed_eval_mixed) == 5
+    assert sum(int(e["independent_base_positions"]) for e in exposed_eval) == 352
+    assert all(int(e["independent_base_positions"]) == 0 for e in exposed_eval_mixed)
+    assert all(len(str(e["config_fingerprint"])) == 64 for e in ledger)
+
+    # Pre-registered disjoint DEV selection manifest is 100% inside DEV band and disjoint from
+    # dev-val (offset 0), ORDER_SWAP_DEV_OFFSETS, and all EVAL_CASES!
+    dev_sel = build_disjoint_dev_selection_manifest()
+    assert len(dev_sel) == 15
+    assert all(len(str(e["config_fingerprint"])) == 64 for e in dev_sel)
+    for e in dev_sel:
+        assert_seed_split(int(e["seed"]), "dev")
+    dev_sel_keys = {(e["name"], int(e["seed"])) for e in dev_sel}
+    dev_val_keys = {(c.name, int(c.seed)) for c in DEV_CASE_MAP.values()}
+    os_dev_keys = {
+        (f"{d}_tree_7z_stress", int(DEV_CASE_MAP[f"{d}_tree_7z_stress"].seed) + off)
+        for d in ("thermal", "header", "hx", "utility", "quality")
+        for off in ORDER_SWAP_DEV_OFFSETS
+    }
+    eval_keys = {(c.name, int(c.seed)) for c in EVAL_CASE_MAP.values()}
+    assert dev_sel_keys.isdisjoint(dev_val_keys)
+    assert dev_sel_keys.isdisjoint(os_dev_keys)
+    assert dev_sel_keys.isdisjoint(eval_keys)
+
+    # Disjointness audit detects exact 11 exposed EVAL_CASES overlapping standard EVAL_CASES,
+    # and also catches raw numeric seed reuse even if a case is renamed.
+    aud_overlap = audit_seed_disjointness(
+        dev_sel,
+        ledger,
+        [dict(name=c.name, seed=int(c.seed)) for c in EVAL_CASE_MAP.values()],
+    )
+    assert aud_overlap["passed"] is False
+    assert len(aud_overlap["regression_vs_final_overlap"]) == 11
+    assert len(aud_overlap["regression_vs_final_seed_overlap"]) == 11
+    assert len(aud_overlap["dev_vs_final_overlap"]) == 0
+
+    aud_alias = audit_seed_disjointness(
+        dev_sel,
+        ledger,
+        [dict(name="renamed_single_alias", seed=int(EVAL_CASE_MAP["single"].seed))],
+    )
+    assert aud_alias["passed"] is False
+    assert int(EVAL_CASE_MAP["single"].seed) in aud_alias["regression_vs_final_seed_overlap"]
+
+    # A fresh independent final-eval draw (e.g. offset +50_000_000 in EVAL band) passes cleanly
+    fresh_final = [dict(name=c.name, seed=int(c.seed) + 50_000_000) for c in EVAL_CASE_MAP.values()]
+    aud_clean = audit_seed_disjointness(dev_sel, ledger, fresh_final)
+    assert aud_clean["passed"] is True
+    assert aud_clean["regression_vs_final_overlap"] == []
+    assert aud_clean["regression_vs_final_seed_overlap"] == []
+    assert aud_clean["dev_vs_final_overlap"] == []
+    assert aud_clean["dev_vs_final_seed_overlap"] == []
+
+    # Verify CLI `bench_suite eval --eval-seed-offset 50000000` records shifted resolved_eval_seeds
+    # strictly in EVAL band with zero overlap against the viewed exposure ledger.
+    ckpt = _save_tiny_ckpt(tmp_path / "iso_actor.pt", seed=77, window=32, archive=1)
+    ev_out = tmp_path / "eval_fresh"
+    rc = bench_main(
+        [
+            "eval",
+            "--actor",
+            str(ckpt),
+            "--out",
+            str(ev_out),
+            "--only",
+            "single",
+            "--eval-seed-offset",
+            "50000000",
+            "--b",
+            "2",
+            "--steps",
+            "8",
+            "--skip-pi",
+            "--skip-latency",
+            "--device",
+            "cpu",
+        ]
+    )
+    assert rc == 0
+    rep = json.loads((ev_out / "bench.json").read_text(encoding="utf-8"))
+    assert rep["eval_seed_offset"] == 50_000_000
+    assert rep["resolved_eval_seeds"] == [
+        dict(name="single", family="field", seed=int(EVAL_CASE_MAP["single"].seed) + 50_000_000)
+    ]
+    assert audit_seed_disjointness(dev_sel, ledger, rep["resolved_eval_seeds"])["passed"] is True
+
+
+
