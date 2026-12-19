@@ -11,11 +11,13 @@ Hard operational guarantees:
 """
 from __future__ import annotations
 
+from collections.abc import Iterable, Iterator, Mapping as AbcMapping, Sequence as AbcSequence
 from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
-from typing import Any, Mapping, Optional, Sequence, Union
+from types import MappingProxyType
+from typing import Any, Literal, Mapping, Optional, Sequence, Union, overload
 
 import torch
 
@@ -88,6 +90,152 @@ class Event:
     good: bool = True
 
 
+@dataclass(frozen=True)
+class SignalRecord:
+    """Latest causal observation for a single `(tag, kind)` signal on the shared monotonic clock."""
+
+    sample: float
+    arrival: float
+    value: float
+    valid: bool = True
+
+    def __post_init__(self) -> None:
+        sample_f = float(self.sample)
+        arrival_f = float(self.arrival)
+        value_f = float(self.value)
+        valid_b = bool(self.valid)
+        if not (math.isfinite(sample_f) and math.isfinite(arrival_f) and sample_f <= arrival_f):
+            raise ValueError(f"bad clocks for signal record {self!r}")
+        object.__setattr__(self, "sample", sample_f)
+        object.__setattr__(self, "arrival", arrival_f)
+        object.__setattr__(self, "value", value_f)
+        object.__setattr__(self, "valid", valid_b)
+
+    @property
+    def v(self) -> float:
+        return self.value
+
+    @property
+    def good(self) -> bool:
+        return self.valid
+
+    def to_event(self, tag: str, kind: str) -> Event:
+        return Event(tag, kind, self.sample, self.arrival, self.value, self.valid)
+
+    @classmethod
+    def from_event(cls, ev: Event) -> SignalRecord:
+        return cls(ev.sample, ev.arrival, ev.v, ev.good)
+
+
+def _coerce_signal_record(
+    raw: Any,
+    *,
+    expected_key: Optional[tuple[str, str]] = None,
+) -> SignalRecord:
+    if isinstance(raw, SignalRecord):
+        return raw
+    if isinstance(raw, Event):
+        if expected_key is not None:
+            exp_tag, exp_kind = expected_key
+            kind_ok = raw.kind == exp_kind or (exp_kind == "achieved" and raw.kind == "actual")
+            if raw.tag != exp_tag or not kind_ok:
+                raise ValueError(
+                    f"Event {(raw.tag, raw.kind)!r} does not match signal state key {expected_key!r}"
+                )
+        return SignalRecord.from_event(raw)
+    if isinstance(raw, AbcMapping):
+        allowed_keys = frozenset({"sample", "arrival", "value", "v", "valid", "good"})
+        unknown = set(raw.keys()) - allowed_keys
+        if unknown:
+            raise ValueError(f"unexpected keys in signal record mapping: {sorted(unknown)!r}")
+        if "sample" not in raw or "arrival" not in raw:
+            raise ValueError("signal record mapping requires 'sample' and 'arrival'")
+        has_value = "value" in raw
+        has_v = "v" in raw
+        if not (has_value or has_v):
+            raise ValueError("signal record mapping requires 'value' (or 'v')")
+        if has_value and has_v and float(raw["value"]) != float(raw["v"]):
+            if not (math.isnan(float(raw["value"])) and math.isnan(float(raw["v"]))):
+                raise ValueError("conflicting 'value' and 'v' in signal record mapping")
+        val = float(raw["value"] if has_value else raw["v"])
+        has_valid = "valid" in raw
+        has_good = "good" in raw
+        if has_valid and has_good and bool(raw["valid"]) != bool(raw["good"]):
+            raise ValueError("conflicting 'valid' and 'good' in signal record mapping")
+        valid = bool(raw["valid"] if has_valid else raw.get("good", True))
+        return SignalRecord(float(raw["sample"]), float(raw["arrival"]), val, valid)
+    if isinstance(raw, tuple) and len(raw) == 4:
+        return SignalRecord(float(raw[0]), float(raw[1]), float(raw[2]), bool(raw[3]))
+    raise TypeError(f"Expected SignalRecord, Event, mapping, or 4-tuple, got {type(raw).__name__}")
+
+
+@dataclass(frozen=True)
+class SignalState(AbcMapping[tuple[str, str], SignalRecord]):
+    """Immutable per-`(tag, kind)` signal-clock sidecar accompanying materialized handoff tensors.
+
+    Preserves independent `(sample, arrival, value, valid)` state for `pv`, `ref`, `accepted`,
+    `actual`, `requested_fraction`, `authority`, and `ack` without altering the compact `(N, 10)`
+    neural tensor.
+    """
+
+    signals: Mapping[tuple[str, str], SignalRecord]
+    now_s: Optional[float] = None
+    unverified: frozenset[tuple[str, str]] = frozenset()
+
+    def __post_init__(self) -> None:
+        normalized: dict[tuple[str, str], SignalRecord] = {}
+        for key, rec in self.signals.items():
+            if not (isinstance(key, tuple) and len(key) == 2 and all(isinstance(x, str) for x in key)):
+                raise ValueError(f"SignalState key must be (tag, kind) strings, got {key!r}")
+            normalized[key] = _coerce_signal_record(rec, expected_key=key)
+        if self.now_s is not None:
+            now_f = float(self.now_s)
+            if not math.isfinite(now_f):
+                raise ValueError(f"nonfinite SignalState.now_s: {self.now_s!r}")
+            object.__setattr__(self, "now_s", now_f)
+        unv = frozenset(self.unverified)
+        for key in unv:
+            if not (isinstance(key, tuple) and len(key) == 2 and all(isinstance(x, str) for x in key)):
+                raise ValueError(f"SignalState.unverified key must be (tag, kind) strings, got {key!r}")
+        object.__setattr__(self, "signals", MappingProxyType(normalized))
+        object.__setattr__(self, "unverified", unv)
+
+    def __getitem__(self, key: tuple[str, str]) -> SignalRecord:
+        return self.signals[key]
+
+    def __iter__(self) -> Iterator[tuple[str, str]]:
+        return iter(self.signals)
+
+    def __len__(self) -> int:
+        return len(self.signals)
+
+    def to_dict(self) -> dict[tuple[str, str], SignalRecord]:
+        return dict(self.signals)
+
+    def to_events(self) -> list[Event]:
+        return [rec.to_event(tag, kind) for (tag, kind), rec in self.signals.items()]
+
+    @classmethod
+    def from_latest(
+        cls,
+        latest: Mapping[tuple[str, str], Event],
+        *,
+        now_s: Optional[float] = None,
+        unverified: Iterable[tuple[str, str]] = (),
+    ) -> SignalState:
+        return cls(
+            signals={k: SignalRecord.from_event(ev) for k, ev in latest.items()},
+            now_s=now_s,
+            unverified=frozenset(unverified),
+        )
+
+
+SignalStateInput = Union[
+    SignalState,
+    Mapping[tuple[str, str], Union[SignalRecord, Event, Mapping[str, Any], tuple[float, float, float, bool]]],
+]
+
+
 def _is_array_like(obj: Any) -> bool:
     return isinstance(obj, torch.Tensor) or (hasattr(obj, "shape") and hasattr(obj, "dtype"))
 
@@ -108,6 +256,90 @@ def _validate_event(e: Event, role: Mapping[str, str]) -> None:
         raise ValueError(f"unknown signal kind {e.kind!r} for {e.tag!r} (role={role[e.tag]!r})")
     if not (math.isfinite(e.sample) and math.isfinite(e.arrival) and e.sample <= e.arrival):
         raise ValueError(f"bad clocks for event {e!r}")
+
+
+def _canonical_state_key(key: Any, role: Mapping[str, str]) -> tuple[str, str]:
+    if not (isinstance(key, tuple) and len(key) == 2 and all(isinstance(x, str) for x in key)):
+        raise ValueError(f"signal state key must be (tag, kind) strings, got {key!r}")
+    tag, kind = key
+    if tag not in role:
+        raise ValueError(f"unknown signal: {tag!r}")
+    canon_kind = "actual" if (role[tag] != "cv" and kind == "achieved") else kind
+    allowed = _CV_KINDS if role[tag] == "cv" else _MV_KINDS
+    if canon_kind not in allowed:
+        raise ValueError(f"unknown signal kind {kind!r} for {tag!r} (role={role[tag]!r})")
+    return (tag, canon_kind)
+
+
+def _coerce_signal_state(
+    state: SignalStateInput,
+    role: Mapping[str, str],
+    now_s: float,
+) -> tuple[dict[tuple[str, str], Event], frozenset[tuple[str, str]], bool]:
+    """Validate and coerce an explicit per-`(tag, kind)` signal-state sidecar as of `now_s`."""
+    if not math.isfinite(now_s):
+        raise ValueError(f"nonfinite now_s: {now_s!r}")
+    clock_tol = 1e-12 * max(1.0, abs(now_s))
+    is_complete = isinstance(state, SignalState)
+    if is_complete:
+        if state.now_s is not None and state.now_s > now_s + clock_tol:
+            raise ValueError(f"signal state timestamp {state.now_s} exceeds now_s {now_s}")
+        raw_map: Mapping[Any, Any] = state.signals
+        raw_unv: Iterable[Any] = state.unverified
+    elif isinstance(state, AbcMapping):
+        raw_map = state
+        raw_unv = ()
+    else:
+        raise TypeError(
+            f"Expected SignalState or mapping keyed by (tag, kind), got {type(state).__name__}"
+        )
+
+    events_by_key: dict[tuple[str, str], Event] = {}
+    for raw_key, raw_rec in raw_map.items():
+        canon_key = _canonical_state_key(raw_key, role)
+        if canon_key in events_by_key:
+            raise ValueError(f"duplicate signal state key for {canon_key!r}")
+        rec = _coerce_signal_record(raw_rec, expected_key=raw_key)
+        if rec.arrival > now_s + clock_tol:
+            raise ValueError(
+                f"future arrival in signal state for {canon_key!r}: arrival={rec.arrival} > now_s={now_s}"
+            )
+        ev = rec.to_event(canon_key[0], canon_key[1])
+        _validate_event(ev, role)
+        events_by_key[canon_key] = ev
+
+    canon_unv = frozenset(_canonical_state_key(k, role) for k in raw_unv)
+    return events_by_key, canon_unv, is_complete
+
+
+def _merge_event(
+    latest: dict[tuple[str, str], Event],
+    unverified: set[tuple[str, str]],
+    ev: Event,
+) -> None:
+    """Causally merge one verified `Event` into `latest`, clearing unverified state when valid."""
+    key = (ev.tag, ev.kind)
+    prev = latest.get(key)
+    if key in unverified:
+        if prev is None or prev.sample < ev.sample:
+            latest[key] = ev
+            unverified.discard(key)
+    else:
+        if prev is None or prev.sample <= ev.sample:
+            latest[key] = ev
+
+
+def _unverified_issues(unverified: Iterable[tuple[str, str]]) -> list[str]:
+    """Emit fail-safe gate tags for any required signal whose freshness clock is unverified."""
+    issues: list[str] = []
+    for tag, kind in sorted(set(unverified)):
+        issues.append(f"{tag}:{kind}_unverified")
+        if kind in _CV_KINDS:
+            issues.append(f"{tag}:pv_ref")
+        elif kind in ("accepted", "authority", "ack"):
+            issues.append(f"{tag}:command")
+            issues.append(f"{tag}:unconfirmed")
+    return issues
 
 
 def _materialize_row(
@@ -192,7 +424,9 @@ def _asof_with_state(
     events: Sequence[Union[Event, Mapping[str, Any]]],
     start: float,
     n: int,
-) -> tuple[torch.Tensor, list[list[str]], dict[tuple[str, str], Event]]:
+    *,
+    collect_states: bool = False,
+) -> tuple[torch.Tensor, list[list[str]], dict[tuple[str, str], Event], list[SignalState]]:
     fields, _, dt, spec, _ = manifest(site)
     if n < 1 or not math.isfinite(start):
         raise ValueError("grid")
@@ -204,6 +438,7 @@ def _asof_with_state(
     ordered = sorted(coerced, key=lambda o: o.arrival)
     tape: list[list[list[float]]] = []
     gates: list[list[str]] = []
+    states: list[SignalState] = []
     cursor = 0
     latest: dict[tuple[str, str], Event] = {}
     for k in range(n):
@@ -217,10 +452,34 @@ def _asof_with_state(
         rows, issues = _materialize_row(fields, latest, now, dt)
         tape.append(rows)
         gates.append(issues)
+        if collect_states:
+            states.append(SignalState.from_latest(latest, now_s=now))
     z = torch.tensor(tape, dtype=torch.float32)
     if not (torch.isfinite(z).all() and torch.isfinite(spec).all()):
         raise ValueError("nonfinite")
-    return z, gates, latest
+    return z, gates, latest, states
+
+
+@overload
+def asof(
+    site: Mapping[str, Any],
+    events: Sequence[Union[Event, Mapping[str, Any]]],
+    start: float,
+    n: int,
+    *,
+    return_state: Literal[False] = False,
+) -> tuple[torch.Tensor, list[list[str]]]: ...
+
+
+@overload
+def asof(
+    site: Mapping[str, Any],
+    events: Sequence[Union[Event, Mapping[str, Any]]],
+    start: float,
+    n: int,
+    *,
+    return_state: Literal[True],
+) -> tuple[torch.Tensor, list[list[str]], list[SignalState]]: ...
 
 
 def asof(
@@ -228,13 +487,21 @@ def asof(
     events: Sequence[Union[Event, Mapping[str, Any]]],
     start: float,
     n: int,
-) -> tuple[torch.Tensor, list[list[str]]]:
+    *,
+    return_state: bool = False,
+) -> Union[
+    tuple[torch.Tensor, list[list[str]]],
+    tuple[torch.Tensor, list[list[str]], list[SignalState]],
+]:
     """Materialize a strictly causal tape `(n, C+M, 10)` and per-tick issue lists.
 
     Simultaneous records resolve by source order. A late laboratory point never rewrites
-    earlier records and never replaces a newer sample.
+    earlier records and never replaces a newer sample. When `return_state=True`, also returns
+    per-tick immutable `SignalState` snapshots carrying exact per-`(tag, kind)` clocks.
     """
-    z, gates, _ = _asof_with_state(site, events, start, n)
+    z, gates, _, states = _asof_with_state(site, events, start, n, collect_states=bool(return_state))
+    if return_state:
+        return z, gates, states
     return z, gates
 
 
@@ -322,70 +589,208 @@ def _inspect_row_issues(
     return issues
 
 
-def _latest_from_row(
+def _is_signal_fresh_and_valid(
+    ev: Optional[Event],
+    now_s: float,
+    seconds_stale: float,
+) -> bool:
+    return bool(
+        ev is not None
+        and ev.good
+        and math.isfinite(ev.v)
+        and (now_s - ev.sample) <= seconds_stale
+    )
+
+
+def _apply_bare_row_to_state(
     fields: Sequence[Channel],
     nc: int,
     row: torch.Tensor,
     now_s: float,
-) -> dict[tuple[str, str], Event]:
-    """Synthesize authoritative per-channel `Event` state from a pre-materialized `(N, 10)` row.
+    latest: dict[tuple[str, str], Event],
+    unverified: set[tuple[str, str]],
+    *,
+    verified_keys: frozenset[tuple[str, str]] = frozenset(),
+    complete_state: bool = False,
+) -> list[str]:
+    """Fail-safely reconcile a materialized `(N, 10)` tensor row with per-signal `latest` clocks.
 
-    Updating `self._latest` from every ingested tensor row ensures subsequent `act(None, now_s=...)`
-    or `act([], now_s=...)` calls advance age from the tensor state and NEVER resurrect older,
-    looser cached events (e.g. pre-revocation authority). Newer explicit events (`sample >= now_s`)
-    cleanly update the signals they carry.
+    Hard invariants:
+      - NEVER uses `accepted` or `pv` age to synthetically renew/overwrite permissive flags
+        (`authority == 1`, `ack == 1`) or existing per-signal clocks (`ref`, `actual`,
+        `requested_fraction`, `authority`, `ack`).
+      - ALWAYS records explicit restrictions/revocations/faults (`authority != 1`, `ack != 1`,
+        invalid CV, stale/invalid `accepted`, or out-of-range `pv`/`ref`/`accepted`/`actual`)
+        authoritatively at `now_s` unless already explained by an explicit `SignalState` sidecar,
+        so earlier cached permissions can NEVER resurrect on `act(None)`/`act([])` (Issue #427).
+      - Marks permissive signals with NO prior per-signal clock as unverified so subsequent
+        clock-advancing `act(None, now_s > t)` / `act([], now_s > t)` fail safe (`NO_ACTION`)
+        until explicit fresh events or `SignalState` arrive (Issue #431).
     """
-    latest: dict[tuple[str, str], Event] = {}
+    extra_issues: list[str] = []
     vals = row.detach().cpu().tolist()
     t_now = float(now_s)
+
     for i, p in enumerate(fields):
         r = vals[i]
-        age = max(0.0, float(r[2]))
-        t_sample = min(t_now, t_now - age)
+        tol = 1e-6 * max(abs(p.lo), abs(p.hi), p.half)
+        age_tol = 1e-6 * max(1.0, p.seconds_stale)
+        sample_tol = 1e-6 * max(1.0, p.seconds_stale) + 1e-15 * max(1.0, abs(t_now))
+        age = float(r[2])
+        age_ok = math.isfinite(age) and (-age_tol <= age <= p.seconds_stale + age_tol)
+        t_sample = min(t_now, t_now - max(0.0, age)) if math.isfinite(age) else t_now
+
         if i < nc:
             pv_n, ok_f, ref_n = float(r[0]), float(r[1]), float(r[3])
             pv = p.center + pv_n * p.half
             ref = p.center + ref_n * p.half
-            cv_good = ok_f == 1.0
-            latest[(p.name, "pv")] = Event(p.name, "pv", t_sample, t_now, pv, cv_good)
-            latest[(p.name, "ref")] = Event(
-                p.name, "ref", t_sample if cv_good else t_now, t_now, ref, cv_good
+            pv_in = math.isfinite(pv) and (p.lo - tol <= pv <= p.hi + tol)
+            ref_in = math.isfinite(ref) and (p.lo - tol <= ref <= p.hi + tol)
+
+            pv_key = (p.name, "pv")
+            ref_key = (p.name, "ref")
+            pv_trusted = complete_state or (pv_key in verified_keys)
+            ref_trusted = complete_state or (ref_key in verified_keys)
+
+            prev_pv = latest.get(pv_key)
+            prev_ref = latest.get(ref_key)
+            prev_pv_ok = _is_signal_fresh_and_valid(prev_pv, t_now, p.seconds_stale) and (
+                prev_pv is not None and p.lo - tol <= prev_pv.v <= p.hi + tol
             )
+            prev_ref_ok = _is_signal_fresh_and_valid(prev_ref, t_now, p.seconds_stale) and (
+                prev_ref is not None and p.lo - tol <= prev_ref.v <= p.hi + tol
+            )
+
+            if ok_f != 1.0 or not age_ok:
+                # If a trusted sidecar already explains the CV fault, preserve exact per-signal clocks.
+                if not (pv_trusted and ref_trusted and (not prev_pv_ok or not prev_ref_ok)):
+                    if not (pv_trusted and not prev_pv_ok):
+                        latest[pv_key] = Event(p.name, "pv", t_now, t_now, pv, False)
+                        unverified.discard(pv_key)
+                    if ok_f != 1.0 and not (ref_trusted and not prev_ref_ok):
+                        latest[ref_key] = Event(p.name, "ref", t_now, t_now, ref, False)
+                        unverified.discard(ref_key)
+            else:
+                if not pv_in:
+                    if not (pv_trusted and not prev_pv_ok):
+                        latest[pv_key] = Event(p.name, "pv", t_now, t_now, pv, True)
+                        unverified.discard(pv_key)
+                elif pv_key not in verified_keys:
+                    # `pv` carries its own exact age in `r[2]`.
+                    if prev_pv is None or t_sample > prev_pv.sample + sample_tol:
+                        latest[pv_key] = Event(p.name, "pv", t_sample, t_now, pv, True)
+                        unverified.discard(pv_key)
+                    elif prev_pv.good and abs(t_sample - prev_pv.sample) <= sample_tol:
+                        if not math.isclose(prev_pv.v, pv, rel_tol=0.0, abs_tol=1e-5 * p.half):
+                            latest[pv_key] = Event(p.name, "pv", prev_pv.sample, t_now, pv, True)
+                    elif not prev_pv_ok:
+                        extra_issues.append(p.name + ":pv_ref")
+
+                if not ref_in:
+                    if not (ref_trusted and not prev_ref_ok):
+                        latest[ref_key] = Event(p.name, "ref", t_now, t_now, ref, True)
+                        unverified.discard(ref_key)
+                elif ref_key not in verified_keys:
+                    # `ref` has NO sample clock in a bare tensor -> NEVER renew its clock!
+                    if prev_ref is None:
+                        unverified.add(ref_key)
+                    elif not prev_ref_ok:
+                        extra_issues.append(p.name + ":pv_ref")
+                    elif not math.isclose(prev_ref.v, ref, rel_tol=0.0, abs_tol=1e-5 * p.half):
+                        unverified.add(ref_key)
         else:
-            q_n, ok_f, req_f, gap_n, seen_f, ack_f, auth_f = (
+            q_n, ok_f, gap_n, seen_f, ack_f, auth_f = (
                 float(r[0]),
                 float(r[1]),
-                float(r[3]),
                 float(r[4]),
                 float(r[5]),
                 float(r[7]),
                 float(r[8]),
             )
             q = p.center + q_n * p.half
-            act = q - gap_n * p.half
-            acc_good = ok_f == 1.0
-            latest[(p.name, "accepted")] = Event(p.name, "accepted", t_sample, t_now, q, acc_good)
+            q_in = math.isfinite(q) and (p.lo - tol <= q <= p.hi + tol)
+
+            acc_key = (p.name, "accepted")
+            act_key = (p.name, "actual")
+            ack_key = (p.name, "ack")
+            auth_key = (p.name, "authority")
+
+            acc_trusted = complete_state or (acc_key in verified_keys)
+            act_trusted = complete_state or (act_key in verified_keys)
+            ack_trusted = complete_state or (ack_key in verified_keys)
+            auth_trusted = complete_state or (auth_key in verified_keys)
+
+            prev_acc = latest.get(acc_key)
+            prev_acc_ok = _is_signal_fresh_and_valid(prev_acc, t_now, p.seconds_stale) and (
+                prev_acc is not None and p.lo - tol <= prev_acc.v <= p.hi + tol
+            )
+
+            # 1. `accepted`: carries its own exact age in `r[2]`.
+            if ok_f != 1.0 or not age_ok:
+                if not (acc_trusted and not prev_acc_ok):
+                    latest[acc_key] = Event(p.name, "accepted", t_now, t_now, q, False)
+                    unverified.discard(acc_key)
+            elif not q_in:
+                if not (acc_trusted and not prev_acc_ok):
+                    latest[acc_key] = Event(p.name, "accepted", t_now, t_now, q, True)
+                    unverified.discard(acc_key)
+            elif acc_key not in verified_keys:
+                if prev_acc is None or t_sample > prev_acc.sample + sample_tol:
+                    latest[acc_key] = Event(p.name, "accepted", t_sample, t_now, q, True)
+                    unverified.discard(acc_key)
+                elif prev_acc.good and abs(t_sample - prev_acc.sample) <= sample_tol:
+                    if not math.isclose(prev_acc.v, q, rel_tol=0.0, abs_tol=1e-5 * p.half):
+                        latest[acc_key] = Event(p.name, "accepted", prev_acc.sample, t_now, q, True)
+                elif not prev_acc_ok:
+                    extra_issues.extend((p.name + ":command", p.name + ":unconfirmed"))
+
+            # 2. `actual` (achieved readback): NO sample clock in a bare tensor.
+            prev_act = latest.get(act_key)
+            prev_act_seen = _is_signal_fresh_and_valid(prev_act, t_now, p.seconds_stale)
+            prev_act_in = prev_act is not None and (p.lo - tol <= prev_act.v <= p.hi + tol)
             if seen_f > 0.0:
-                latest[(p.name, "actual")] = Event(p.name, "actual", t_sample, t_now, act, True)
-            else:
-                latest[(p.name, "actual")] = Event(p.name, "actual", t_now, t_now, q, False)
-            if req_f != 0.0:
-                latest[(p.name, "requested_fraction")] = Event(
-                    p.name, "requested_fraction", t_sample, t_now, req_f, True
-                )
-            else:
-                latest[(p.name, "requested_fraction")] = Event(
-                    p.name, "requested_fraction", t_now, t_now, 0.0, False
-                )
-            if ack_f == 1.0:
-                latest[(p.name, "ack")] = Event(p.name, "ack", t_sample, t_now, 1.0, True)
-            else:
-                latest[(p.name, "ack")] = Event(p.name, "ack", t_now, t_now, 0.0, True)
-            if auth_f == 1.0:
-                latest[(p.name, "authority")] = Event(p.name, "authority", t_sample, t_now, 1.0, True)
-            else:
-                latest[(p.name, "authority")] = Event(p.name, "authority", t_now, t_now, 0.0, True)
-    return latest
+                act = q - gap_n * p.half
+                act_in = math.isfinite(act) and (p.lo - tol <= act <= p.hi + tol)
+                if not act_in:
+                    if not (act_trusted and prev_act_seen and not prev_act_in):
+                        latest[act_key] = Event(p.name, "actual", t_now, t_now, act, True)
+                        unverified.discard(act_key)
+                elif act_key not in verified_keys and prev_act_seen and not prev_act_in:
+                    extra_issues.append(p.name + ":achieved")
+            elif not act_trusted and prev_act_seen:
+                latest[act_key] = Event(p.name, "actual", t_now, t_now, q, False)
+
+            # 3. `ack`: NO sample clock in a bare tensor -> record restrictions, NEVER renew grants!
+            prev_ack = latest.get(ack_key)
+            prev_ack_ok = _is_signal_fresh_and_valid(prev_ack, t_now, p.seconds_stale) and (
+                prev_ack is not None and prev_ack.v == 1.0
+            )
+            if ack_f != 1.0:
+                if not (ack_trusted and not prev_ack_ok):
+                    latest[ack_key] = Event(p.name, "ack", t_now, t_now, 0.0, True)
+                    unverified.discard(ack_key)
+            elif ack_key not in verified_keys:
+                if prev_ack is None:
+                    unverified.add(ack_key)
+                elif not prev_ack_ok:
+                    extra_issues.extend((p.name + ":command", p.name + ":unconfirmed"))
+
+            # 4. `authority`: NO sample clock in a bare tensor -> record restrictions, NEVER renew grants!
+            prev_auth = latest.get(auth_key)
+            prev_auth_ok = _is_signal_fresh_and_valid(prev_auth, t_now, p.seconds_stale) and (
+                prev_auth is not None and prev_auth.v == 1.0
+            )
+            if auth_f != 1.0:
+                if not (auth_trusted and not prev_auth_ok):
+                    latest[auth_key] = Event(p.name, "authority", t_now, t_now, 0.0, True)
+                    unverified.discard(auth_key)
+            elif auth_key not in verified_keys:
+                if prev_auth is None:
+                    unverified.add(auth_key)
+                elif not prev_auth_ok:
+                    extra_issues.extend((p.name + ":command", p.name + ":unconfirmed"))
+
+    return extra_issues
 
 
 def _evaluate_shadow_gate(
@@ -483,6 +888,7 @@ class AIO:
         self._spec_t: Optional[torch.Tensor] = None
         self._prior_t: Optional[torch.Tensor] = None
         self._latest: dict[tuple[str, str], Event] = {}
+        self._unverified: set[tuple[str, str]] = set()
         self._last_now_s: float = 0.0
         self._last_issues: list[str] = []
         self._last_decision: Optional[dict[str, Any]] = None
@@ -519,6 +925,16 @@ class AIO:
             return None
         return _copy_decision(self._last_decision)
 
+    def signal_state(self) -> SignalState:
+        """Read-only immutable snapshot of the current per-`(tag, kind)` signal clocks."""
+        if not self._initialized or self._hist is None:
+            raise RuntimeError("AIO.initialize() must be called before AIO.signal_state()")
+        return SignalState.from_latest(
+            self._latest,
+            now_s=self._last_now_s,
+            unverified=self._unverified,
+        )
+
     def clear_context(self) -> None:
         """Clear all cached context, archive embeddings, and rolling history."""
         self._initialized = False
@@ -530,6 +946,7 @@ class AIO:
         self._spec_t = None
         self._prior_t = None
         self._latest = {}
+        self._unverified = set()
         self._last_now_s = 0.0
         self._last_issues = []
         self._last_decision = None
@@ -543,7 +960,7 @@ class AIO:
         self,
         site_manifest: Optional[Mapping[str, Any]] = None,
         history_events: Optional[Union[Sequence[Union[Event, Mapping[str, Any]]], torch.Tensor]] = None,
-        start: float = 0.0,
+        start: Optional[float] = None,
         n_ticks: Optional[int] = None,
         *,
         channels: Optional[Sequence[Union[Channel, Mapping[str, Any]]]] = None,
@@ -553,14 +970,18 @@ class AIO:
         revision: str = "v1",
         archive: bool = True,
         prior_override: Optional[torch.Tensor] = None,
+        state: Optional[Union[SignalStateInput, Sequence[SignalStateInput]]] = None,
     ) -> None:
         """Initialize a new takeover session, clearing any prior context and encoding archive once.
 
         Accepts either:
           - `initialize(site_manifest, history_events, start, n_ticks)`
-          - `initialize(channels=..., edges=..., dt=..., history=...)`
+          - `initialize(channels=..., edges=..., dt=..., history=..., state=...)`
         where `history_events` / `history` may be either raw causal `Event` records or a
-        pre-materialized `(T, C+M, 10)` tape tensor.
+        pre-materialized `(T, C+M, 10)` tape tensor. When initializing from a tensor, pass
+        `state` (from `asof(..., return_state=True)`) to preserve exact per-`(tag, kind)` clocks;
+        bare-tensor initialization without `state` marks hidden signal clocks unverified so
+        subsequent clock-advancing `act(None)`/`act([])` fail safe (`NO_ACTION`).
         """
         # Always wipe prior context first so failed initialization never leaks stale state.
         self.clear_context()
@@ -587,8 +1008,10 @@ class AIO:
             if prior.shape != (nc, len(fields) - nc, 3):
                 raise ValueError("prior_override shape mismatch")
 
+        role = {p.name: p.role for p in fields}
         n_ch = len(fields)
         w = self.cfg.window
+        unverified: set[tuple[str, str]] = set()
 
         if _is_array_like(hist_in):
             tape = torch.as_tensor(hist_in, dtype=torch.float32).detach()
@@ -599,16 +1022,71 @@ class AIO:
             if not torch.isfinite(tape).all() or bool((tape[..., 2] < 0).any().item()):
                 raise ValueError("invalid tape")
             t_len = tape.shape[0]
-            last_issues = _inspect_row_issues(fields, nc, tape[-1])
-            end_now = float(start) + (t_len - 1) * dt_f
-            latest = _latest_from_row(fields, nc, tape[-1], end_now)
+            if state is not None:
+                if isinstance(state, AbcSequence) and not isinstance(state, (str, bytes, AbcMapping, SignalState)):
+                    if len(state) != t_len:
+                        raise ValueError(f"state sequence length {len(state)} != tape length {t_len}")
+                    state_obj: SignalStateInput = state[-1]
+                else:
+                    state_obj = state
+                if start is None and isinstance(state_obj, SignalState) and state_obj.now_s is not None:
+                    end_now = float(state_obj.now_s)
+                else:
+                    start_f = 0.0 if start is None else float(start)
+                    if not math.isfinite(start_f):
+                        raise ValueError("grid")
+                    end_now = start_f + (t_len - 1) * dt_f
+                state_events, state_unv, is_complete = _coerce_signal_state(state_obj, role, end_now)
+                latest: dict[tuple[str, str], Event] = dict(state_events)
+                unverified.update(k for k in state_unv if k not in latest)
+                extra_issues = _apply_bare_row_to_state(
+                    fields,
+                    nc,
+                    tape[-1],
+                    end_now,
+                    latest,
+                    unverified,
+                    verified_keys=frozenset(state_events.keys()),
+                    complete_state=is_complete,
+                )
+                _, state_issues = _materialize_row(fields, latest, end_now, dt_f)
+                row_issues = _inspect_row_issues(fields, nc, tape[-1])
+                last_issues = sorted(
+                    set(row_issues) | set(state_issues) | set(extra_issues) | set(_unverified_issues(unverified))
+                )
+            else:
+                start_f = 0.0 if start is None else float(start)
+                if not math.isfinite(start_f):
+                    raise ValueError("grid")
+                end_now = start_f + (t_len - 1) * dt_f
+                latest = {}
+                _apply_bare_row_to_state(
+                    fields, nc, tape[-1], end_now, latest, unverified, complete_state=False
+                )
+                last_issues = _inspect_row_issues(fields, nc, tape[-1])
         else:
             if n_ticks is None:
                 raise ValueError("`n_ticks` is required when initializing from raw Event history")
-            tape, gates, latest = _asof_with_state(site, hist_in, float(start), int(n_ticks))
+            start_f = 0.0 if start is None else float(start)
+            tape, gates, latest, _ = _asof_with_state(site, hist_in, start_f, int(n_ticks))
             t_len = tape.shape[0]
+            end_now = start_f + (t_len - 1) * dt_f
             last_issues = list(gates[-1])
-            end_now = float(start) + (t_len - 1) * dt_f
+            if state is not None:
+                if isinstance(state, AbcSequence) and not isinstance(state, (str, bytes, AbcMapping, SignalState)):
+                    if len(state) != t_len:
+                        raise ValueError(f"state sequence length {len(state)} != tape length {t_len}")
+                    state_obj = state[-1]
+                else:
+                    state_obj = state
+                state_events, state_unv, _ = _coerce_signal_state(state_obj, role, end_now)
+                for ev in state_events.values():
+                    _merge_event(latest, unverified, ev)
+                for k in state_unv:
+                    if k not in latest:
+                        unverified.add(k)
+                _, state_issues = _materialize_row(fields, latest, end_now, dt_f)
+                last_issues = sorted(set(last_issues) | set(state_issues) | set(_unverified_issues(unverified)))
 
         if t_len < w + 1:
             raise ValueError(f"short prehistory: need at least {w + 1} ticks, got {t_len}")
@@ -628,13 +1106,14 @@ class AIO:
                 arc_edges = self.net.archive_edges(arc_t, dt_t, prior_t)
 
         self._fields = fields
-        self._role = {p.name: p.role for p in fields}
+        self._role = role
         self._nc = nc
         self._dt = dt_f
         self._dt_t = dt_t
         self._spec_t = spec_t
         self._prior_t = prior_t
         self._latest = latest
+        self._unverified = unverified
         self._last_now_s = end_now
         self._last_issues = last_issues
         self._last_decision = None
@@ -650,28 +1129,37 @@ class AIO:
         observation: Optional[Union[Sequence[Union[Event, Mapping[str, Any]]], torch.Tensor]] = None,
         *,
         now_s: Optional[float] = None,
+        state: Optional[SignalStateInput] = None,
     ) -> dict[str, Any]:
         """Compute one read-only shadow action (or `NO_ACTION`) at the current decision tick.
 
         Clock and idempotency contract:
           - Backward clocks (`now_s < last_now_s`) return `NO_ACTION` (`clock:backward`)
             WITHOUT advancing `tick` or mutating history, latest events, or cached decision.
-          - `act(None)` or `act(None, now_s=last_now_s)`: evaluates and caches the initialized
-            frame on the very first call after `initialize()`, and thereafter idempotently
-            returns the cached decision WITHOUT advancing `tick` or altering rejection reasons.
+          - `act(None)` or `act(None, now_s=last_now_s)` (with `state=None`): evaluates and caches
+            the initialized frame on the very first call after `initialize()`, and thereafter
+            idempotently returns the cached decision WITHOUT advancing `tick` or altering reasons.
           - `act(None, now_s=t)` with `t > last_now_s`: advances the clock identically to
             `act([], now_s=t)`, recomputing every signal's age against `t`.
           - Direct tensor/array rows enforce the same physical-range, finiteness, validity,
-            staleness, ack, and authority checks as raw `Event` inputs.
+            staleness, ack, and authority checks as raw `Event` inputs. Supply `state` (from
+            `asof(..., return_state=True)`) alongside a tensor row to preserve exact per-signal
+            clocks; bare tensor rows (`state=None`) NEVER renew cached permissive flags
+            (`authority`, `ack`, `ref`) from `accepted`/`pv` age and ALWAYS record restrictions
+            authoritatively at `now_s`.
         """
         if not self._initialized or self._hist is None:
             raise RuntimeError("AIO.initialize() must be called before AIO.act()")
         assert self._dt_t is not None and self._spec_t is not None and self._prior_t is not None
 
+        eff_now_s = now_s
+        if eff_now_s is None and isinstance(state, SignalState) and state.now_s is not None:
+            eff_now_s = state.now_s
+
         now_val: Optional[float] = None
         clock_same = False
-        if now_s is not None:
-            now_val = float(now_s)
+        if eff_now_s is not None:
+            now_val = float(eff_now_s)
             if not math.isfinite(now_val):
                 return {"status": "NO_ACTION", "reason": ["clock:nonfinite"]}
             clock_tol = 1e-12 * max(1.0, abs(self._last_now_s))
@@ -682,7 +1170,7 @@ class AIO:
                 return {"status": "NO_ACTION", "reason": ["clock:backward"]}
 
         n_ch = len(self._fields)
-        if observation is None and (now_val is None or clock_same):
+        if observation is None and state is None and (now_val is None or clock_same):
             if self._last_decision is not None:
                 return _copy_decision(self._last_decision)
             issues = list(self._last_issues)
@@ -695,10 +1183,41 @@ class AIO:
             if not torch.isfinite(row).all() or bool((row[..., 2] < 0).any().item()):
                 raise ValueError("invalid observation row")
             t_now = now_val if now_val is not None else (self._last_now_s + self._dt)
-            self._hist = torch.cat((self._hist[:, 1:], row[None, None]), dim=1)
-            self._latest = _latest_from_row(self._fields, self._nc, row, t_now)
-            self._last_now_s = t_now
+            new_latest = dict(self._latest)
+            new_unverified = set(self._unverified)
+            verified_keys: frozenset[tuple[str, str]] = frozenset()
+            is_complete = False
+            if state is not None:
+                state_events, state_unv, is_complete = _coerce_signal_state(state, self._role, t_now)
+                for ev in state_events.values():
+                    _merge_event(new_latest, new_unverified, ev)
+                for k in state_unv:
+                    if k not in new_latest:
+                        new_unverified.add(k)
+                verified_keys = frozenset(state_events.keys())
+
+            extra_issues = _apply_bare_row_to_state(
+                self._fields,
+                self._nc,
+                row,
+                t_now,
+                new_latest,
+                new_unverified,
+                verified_keys=verified_keys,
+                complete_state=is_complete,
+            )
             issues = _inspect_row_issues(self._fields, self._nc, row)
+            issues.extend(extra_issues)
+            if state is not None:
+                _, state_issues = _materialize_row(self._fields, new_latest, t_now, self._dt)
+                issues.extend(state_issues)
+                issues.extend(_unverified_issues(new_unverified))
+            issues = sorted(set(issues))
+
+            self._hist = torch.cat((self._hist[:, 1:], row[None, None]), dim=1)
+            self._latest = new_latest
+            self._unverified = new_unverified
+            self._last_now_s = t_now
             self._last_issues = list(issues)
         else:
             t_now = now_val if now_val is not None else (self._last_now_s + self._dt)
@@ -706,18 +1225,30 @@ class AIO:
             coerced = [_coerce_event(e) for e in events_in]
             for e in coerced:
                 _validate_event(e, self._role)
+            new_latest = dict(self._latest)
+            new_unverified = set(self._unverified)
+            if state is not None:
+                state_events, state_unv, _ = _coerce_signal_state(state, self._role, t_now)
+                for ev in state_events.values():
+                    _merge_event(new_latest, new_unverified, ev)
+                for k in state_unv:
+                    if k not in new_latest:
+                        new_unverified.add(k)
             for e in sorted(coerced, key=lambda o: o.arrival):
                 if e.arrival <= t_now:
-                    key = (e.tag, e.kind)
-                    if key not in self._latest or self._latest[key].sample <= e.sample:
-                        self._latest[key] = e
-            rows, issues = _materialize_row(self._fields, self._latest, t_now, self._dt)
+                    _merge_event(new_latest, new_unverified, e)
+            rows, issues = _materialize_row(self._fields, new_latest, t_now, self._dt)
+            if new_unverified:
+                issues.extend(_unverified_issues(new_unverified))
             row_t = torch.tensor(rows, device=self.device, dtype=torch.float32)
             if not torch.isfinite(row_t).all():
                 raise ValueError("nonfinite")
             self._hist = torch.cat((self._hist[:, 1:], row_t[None, None]), dim=1)
+            self._latest = new_latest
+            self._unverified = new_unverified
             self._last_now_s = t_now
-            self._last_issues = list(issues)
+            self._last_issues = sorted(set(issues))
+            issues = list(self._last_issues)
 
         if self._ctx is None or (self._tick % self.cfg.refresh == 0):
             self._ctx = self.net.context(self._hist, self._dt_t, self._prior_t, self._archive_edges)
@@ -752,6 +1283,8 @@ def main() -> None:
 __all__ = [
     "Channel",
     "Event",
+    "SignalRecord",
+    "SignalState",
     "manifest",
     "asof",
     "bounded",
