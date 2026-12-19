@@ -25,6 +25,7 @@ from aio.m4.core import decode, fast_inputs
 __all__ = [
     "OBJECTIVE_MODES",
     "DEFAULT_FAMILY_RISK_BUDGETS",
+    "clopper_pearson_upper",
     "resolve_family_risk_budget",
     "check_family_risk_budgets",
     "amp_mode",
@@ -74,34 +75,113 @@ def resolve_family_risk_budget(
     return float(table.get("default", DEFAULT_FAMILY_RISK_BUDGETS["default"]))
 
 
+def clopper_pearson_upper(k: int, n: int, conf: float = 0.95) -> Optional[float]:
+    """Exact one-sided Clopper-Pearson upper confidence bound for k events in n trials (#439)."""
+    n_i = int(n)
+    k_i = int(k)
+    if n_i <= 0:
+        return None
+    if k_i <= 0:
+        return float(1.0 - (1.0 - float(conf)) ** (1.0 / float(n_i)))
+    if k_i >= n_i:
+        return 1.0
+    try:
+        from scipy.stats import beta as _sp_beta
+
+        return float(_sp_beta.ppf(float(conf), k_i + 1, n_i - k_i))
+    except Exception:
+        # Exact binomial CDF bisection fallback: solve P(Bin(n, p) <= k) = 1 - conf.
+        alpha = 1.0 - float(conf)
+        lo, hi = float(k_i) / float(n_i), 1.0
+        for _ in range(60):
+            mid = 0.5 * (lo + hi)
+            log_p = math.log(max(mid, 1e-300))
+            log_q = math.log(max(1.0 - mid, 1e-300))
+            cdf = 0.0
+            for j in range(k_i + 1):
+                lc = math.lgamma(n_i + 1) - math.lgamma(j + 1) - math.lgamma(n_i - j + 1)
+                cdf += math.exp(lc + j * log_p + (n_i - j) * log_q)
+            if cdf > alpha:
+                lo = mid
+            else:
+                hi = mid
+        return float(hi)
+
+
 def check_family_risk_budgets(
     family_stats: dict[str, dict[str, Any]],
     budgets: Optional[dict[str, float]] = None,
     override: Optional[float] = None,
 ) -> dict[str, Any]:
-    """Check started-live unplanned event rates per process family against risk budgets (#437)."""
+    """Check started-live unplanned event rates per process family against risk budgets (#437/#439).
+
+    Strictly enforces:
+      - Non-finite metrics or rate > budget => `FAIL` (`passed=False`).
+      - Zero valid started-live samples (`n_started_live <= 0`) => `MISSING` (`passed=False`),
+        never silently treated as passing evidence.
+      - Reports exact integer counts (`n_started_live`, `n_events`, `events_process_trip`,
+        `events_numeric_fail`), micro-pooled `unplanned_event_rate`, optional `macro_mean_rate`,
+        and exact one-sided 95% Clopper-Pearson upper bound (`ci95_upper_bound`) separately so
+        finite-sample uncertainty is never conflated with the observed sample rate.
+    """
     rows: dict[str, dict[str, Any]] = {}
     failed: list[str] = []
+    missing: list[str] = []
     for fam, st in sorted(family_stats.items()):
-        n_live = int(st.get("n_started_live", 0))
-        if "unplanned_event_rate_started_live" in st and st["unplanned_event_rate_started_live"] is not None:
-            rate = float(st["unplanned_event_rate_started_live"])
+        n_live = int(round(float(st.get("n_started_live", 0))))
+        n_pt = int(round(float(st.get("events_process_trip", 0))))
+        n_nf = int(round(float(st.get("events_numeric_fail", 0))))
+        n_ev = n_pt + n_nf
+        all_finite = bool(st.get("all_finite", True))
+        budget = resolve_family_risk_budget(fam, override=override, budgets=budgets)
+        raw_rate = st.get("unplanned_event_rate_started_live")
+        if raw_rate is not None:
+            rate = float(raw_rate)
         elif n_live > 0:
-            n_ev = int(st.get("events_process_trip", 0)) + int(st.get("events_numeric_fail", 0))
             rate = float(n_ev) / float(n_live)
         else:
             rate = float("nan")
-        budget = resolve_family_risk_budget(fam, override=override, budgets=budgets)
-        ok = (not math.isfinite(rate)) or (rate <= budget + 1e-12)
-        if not ok:
+
+        case_rates = st.get("case_rates")
+        macro_rate: Optional[float] = None
+        if isinstance(case_rates, (list, tuple)) and len(case_rates) > 0:
+            if all(math.isfinite(float(x)) for x in case_rates):
+                macro_rate = float(sum(float(x) for x in case_rates) / len(case_rates))
+            else:
+                all_finite = False
+
+        if (not all_finite) or (n_live > 0 and not math.isfinite(rate)) or (raw_rate is not None and not math.isfinite(rate)):
+            status = "FAIL"
             failed.append(fam)
+        elif n_live <= 0:
+            status = "MISSING"
+            missing.append(fam)
+        elif rate > budget + 1e-12:
+            status = "FAIL"
+            failed.append(fam)
+        else:
+            status = "PASS"
+
+        ci95_up = clopper_pearson_upper(n_ev, n_live, 0.95) if n_live > 0 else None
         rows[fam] = dict(
             n_started_live=n_live,
+            n_events=n_ev,
+            events_process_trip=n_pt,
+            events_numeric_fail=n_nf,
             unplanned_event_rate=round(rate, 6) if math.isfinite(rate) else None,
+            macro_mean_rate=round(macro_rate, 6) if macro_rate is not None else None,
+            ci95_upper_bound=round(ci95_up, 6) if ci95_up is not None else None,
             risk_budget=round(budget, 6),
-            passed=bool(ok),
+            all_finite=bool(all_finite),
+            status=status,
+            passed=(status == "PASS"),
         )
-    return dict(passed=len(failed) == 0, failed_families=failed, families=rows)
+    return dict(
+        passed=(len(failed) == 0 and len(missing) == 0 and len(rows) > 0),
+        failed_families=failed,
+        missing_families=missing,
+        families=rows,
+    )
 
 
 def _device_type(device: Any) -> str:

@@ -625,6 +625,24 @@ def _extract_episode_metrics(ep: dict[str, Any], cfg: M4Config) -> dict[str, np.
     d_base = digest(ep)
     out: dict[str, np.ndarray] = {k: v.detach().cpu().numpy().astype(np.float64) for k, v in d_base.items()}
     out["trip_rate"] = out["trip"].copy()
+    # Explicit per-unit event taxonomy masks on started-live units (#437/#439).
+    sl_np = out["started_live"] > 0.5 if "started_live" in out else np.ones(len(out["J"]), dtype=bool)
+    ev_raw = ep.get("events")
+    if ev_raw is not None:
+        ev_np = ev_raw.detach().double().cpu().numpy()
+        ev_pt = (ev_np[:, :, 0].max(axis=1) > 0.5) & sl_np
+        ev_nf = (ev_np[:, :, 1].max(axis=1) > 0.5) & sl_np
+        ev_ae = (ev_np[:, :, 2].max(axis=1) > 0.5) & sl_np
+        out["event_process_trip"] = (ev_pt & (~ev_nf)).astype(np.float64)
+        out["event_numeric_fail"] = ev_nf.astype(np.float64)
+        out["event_auth_exit"] = (ev_ae & (~ev_pt) & (~ev_nf)).astype(np.float64)
+        out["unplanned_event"] = (ev_pt | ev_nf).astype(np.float64)
+    else:
+        unp = (out["trip_rate"] > 0.5) & sl_np
+        out["event_process_trip"] = unp.astype(np.float64)
+        out["event_numeric_fail"] = np.zeros_like(out["trip_rate"])
+        out["event_auth_exit"] = np.zeros_like(out["trip_rate"])
+        out["unplanned_event"] = unp.astype(np.float64)
 
     scores = ep["scores"].detach().double().cpu()  # (B, T, 7)
     b, t_steps = scores.shape[:2]
@@ -1237,12 +1255,31 @@ def _summarize_method_arrays(
     stats["per_seed_tail10"] = per_seed_tail10
     stats["per_seed_n_trips"] = per_seed_n_trips
     stats["per_seed_trip_units"] = per_seed_trip_units
-    # Primary candidate (index 0 = `--ckpt`) isolated metrics for release-audit gates (#422).
+    # Primary candidate (index 0 = `--ckpt`) isolated metrics for release-audit gates (#422/#439).
     stats["primary_J"] = per_seed_j[0] if per_seed_j else 0.0
     stats["primary_tail10"] = per_seed_tail10[0] if per_seed_tail10 else 0.0
     stats["primary_trip_rate"] = per_seed_trip[0] if per_seed_trip else 0.0
     stats["primary_n_trips"] = per_seed_n_trips[0] if per_seed_n_trips else 0
     stats["primary_trip_units"] = per_seed_trip_units[0] if per_seed_trip_units else []
+    n_units_primary = int(trip_arr.shape[1]) if trip_arr.ndim >= 2 else 0
+    stats["primary_n_units"] = n_units_primary
+    if "started_live" in metric_stack and metric_stack["started_live"].shape[0] > 0:
+        stats["primary_n_started_live"] = int((metric_stack["started_live"][0] > 0.5).sum())
+    else:
+        stats["primary_n_started_live"] = n_units_primary
+    if "event_process_trip" in metric_stack and metric_stack["event_process_trip"].shape[0] > 0:
+        stats["primary_n_process_trip"] = int((metric_stack["event_process_trip"][0] > 0.5).sum())
+    else:
+        stats["primary_n_process_trip"] = stats["primary_n_trips"]
+    if "event_numeric_fail" in metric_stack and metric_stack["event_numeric_fail"].shape[0] > 0:
+        stats["primary_n_numeric_fail"] = int((metric_stack["event_numeric_fail"][0] > 0.5).sum())
+    else:
+        stats["primary_n_numeric_fail"] = 0
+    if "event_auth_exit" in metric_stack and metric_stack["event_auth_exit"].shape[0] > 0:
+        stats["primary_n_auth_exit"] = int((metric_stack["event_auth_exit"][0] > 0.5).sum())
+    else:
+        stats["primary_n_auth_exit"] = 0
+    stats["primary_n_unplanned"] = stats["primary_n_process_trip"] + stats["primary_n_numeric_fail"]
     stats["all_finite"] = bool(all(np.isfinite(arr).all() for arr in metric_stack.values()))
     return stats
 
@@ -2453,19 +2490,45 @@ def run_release_audit(a: argparse.Namespace) -> dict[str, Any]:
         risks.append(f"Simulator isolation violation on fresh controller: {iso_hit}")
 
     # ------------------------------------------------------------------
-    # Explicit Release-Audit Manifest (#422: prevents empty/partial exam false PASS)
+    # Explicit Release-Audit Manifest (#422/#439: single source of truth for dispatch & acceptance)
     # ------------------------------------------------------------------
     all_eval_cases = _collect_eval_cases()
-    required_closed_loop_cases = [c.name for c in all_eval_cases if c.family not in ("pair", "delay_choice")]
-    required_sign_cases = ["pair_sign_recent"] + (["pair_sign_archive"] if pol.cfg.archive > 0 else [])
-    required_delay_choice_cases = ["delay_choice_recent"] + (["delay_choice_archive"] if pol.cfg.archive > 0 else [])
+    paired_eval_families = ("pair", "delay_choice", "delay_commit")
+    has_archive = bool(pol.cfg.archive > 0)
+    required_closed_loop_cases = [c.name for c in all_eval_cases if c.family not in paired_eval_families]
+
+    def _paired_case_applicable(ec: EvalCase) -> bool:
+        if ec.family not in paired_eval_families:
+            return False
+        if ec.where == "archive" and not has_archive:
+            return False
+        if ec.family in ("delay_choice", "delay_commit"):
+            max_lag = max(ec.lag_pair)
+            min_w = (max_lag + 4 + pol.cfg.fast + 3) if ec.family == "delay_commit" else (max_lag + 6 + pol.cfg.fast + 4)
+            if pol.cfg.window < min_w:
+                return False
+        elif ec.family == "pair":
+            max_lag = max(ec.lag_pair)
+            min_w = max_lag + pol.cfg.fast + 4
+            if pol.cfg.window < min_w:
+                return False
+        return True
+
+    required_paired_case_objs = [c for c in all_eval_cases if _paired_case_applicable(c)]
+    required_paired_cases = [c.name for c in required_paired_case_objs]
+    required_sign_cases = [c.name for c in required_paired_case_objs if c.family == "pair" and c.task == "sign"]
+    required_delay_choice_cases = [c.name for c in required_paired_case_objs if c.family == "delay_choice"]
+    required_delay_commit_cases = [c.name for c in required_paired_case_objs if c.family == "delay_commit"]
     manifest_spec: dict[str, Any] = dict(
         candidate_ckpt=str(ckpt_path),
         candidate_sha256=file_sha,
         candidate_canonical_tensor_sha256=tensor_sha,
+        paired_eval_families=list(paired_eval_families),
         required_closed_loop_cases=required_closed_loop_cases,
+        required_paired_cases=required_paired_cases,
         required_sign_pair_cases=required_sign_cases,
         required_delay_choice_cases=required_delay_choice_cases,
+        required_delay_commit_cases=required_delay_commit_cases,
         required_hflash_frozen_tracks=list(REQUIRED_HFLASH_FROZEN_TRACKS),
         min_eval_b=RELEASE_AUDIT_MIN_EVAL_B,
         min_eval_b_large=RELEASE_AUDIT_MIN_EVAL_B_LARGE,
@@ -2604,11 +2667,12 @@ def run_release_audit(a: argparse.Namespace) -> dict[str, Any]:
             )
         )
 
-        # 2a-ii. Pre-specified per-family risk budget gate on primary candidate (#437).
-        # Maps every evaluated closed-loop case to its process family and checks started-live
-        # unplanned event rate against DEFAULT_FAMILY_RISK_BUDGETS (failing any violating family).
+        # 2a-ii. Pre-specified per-family risk budget gate on primary candidate (#437/#439).
+        # Accumulates EXACT integer started-live counts and EXACT integer event counts from each
+        # case's actual executed `b` (never nominal `eval_b`, never rounded rate*eval_b), and
+        # reports micro-pooled rate, macro per-case mean, and exact Clopper-Pearson 95% upper bound.
         _case_by_name = {c.name: c for c in EVAL_CASES}
-        _fam_acc: dict[str, dict[str, float]] = {}
+        _fam_acc: dict[str, dict[str, Any]] = {}
         for cname, cdata in bench_dict.items():
             ec = _case_by_name.get(cname)
             if ec is not None:
@@ -2629,23 +2693,51 @@ def run_release_audit(a: argparse.Namespace) -> dict[str, Any]:
             else:
                 f_key = "default"
             actor_m = cdata["methods"]["actor"]
+            actual_b = int(cdata.get("b", actor_m.get("primary_n_units", 0)))
+            n_sl = int(actor_m.get("primary_n_started_live", actual_b))
+            n_pt = int(actor_m.get("primary_n_process_trip", actor_m.get("primary_n_trips", len(actor_m.get("primary_trip_units", [])))))
+            n_nf = int(actor_m.get("primary_n_numeric_fail", 0))
             tr_val = float(actor_m.get("primary_trip_rate", actor_m["per_seed_trip_rate"][0]))
-            n_units = int(a.eval_b)
-            n_ev = int(round(tr_val * n_units)) if math.isfinite(tr_val) else n_units
-            acc = _fam_acc.setdefault(f_key, dict(n_started_live=0.0, events_process_trip=0.0, events_numeric_fail=0.0))
-            acc["n_started_live"] += float(n_units)
-            acc["events_process_trip"] += float(n_ev)
+            case_finite = bool(actor_m.get("all_finite", True)) and math.isfinite(tr_val)
+            acc = _fam_acc.setdefault(
+                f_key,
+                dict(
+                    n_started_live=0,
+                    events_process_trip=0,
+                    events_numeric_fail=0,
+                    all_finite=True,
+                    case_rates=[],
+                ),
+            )
+            acc["n_started_live"] += n_sl
+            acc["events_process_trip"] += n_pt
+            acc["events_numeric_fail"] += n_nf
+            if not case_finite:
+                acc["all_finite"] = False
+            if n_sl > 0 and case_finite:
+                acc["case_rates"].append(float(n_pt + n_nf) / float(n_sl))
+            elif not case_finite:
+                acc["case_rates"].append(float("nan"))
+
         fam_risk_res = check_family_risk_budgets(_fam_acc, budgets=DEFAULT_FAMILY_RISK_BUDGETS)
-        if not fam_risk_res["passed"]:
+        fam_missing = list(cl_manifest_gaps)
+        if fam_risk_res["missing_families"]:
+            fam_missing.append("zero started-live samples in families: " + ",".join(fam_risk_res["missing_families"]))
+        if not fam_risk_res["families"]:
+            fam_missing.append("0 families evaluated")
+        if fam_risk_res["failed_families"]:
             fam_risk_status = "FAIL"
             risks.append(
-                "Pre-specified per-family risk budget exceeded on primary candidate: "
+                "Pre-specified per-family risk budget exceeded or non-finite on primary candidate: "
                 + ", ".join(
-                    f"{f} ({fam_risk_res['families'][f]['unplanned_event_rate']:.2%} > {fam_risk_res['families'][f]['risk_budget']:.2%})"
+                    f"{f} (rate={fam_risk_res['families'][f]['unplanned_event_rate']}, "
+                    f"budget={fam_risk_res['families'][f]['risk_budget']:.2%}, "
+                    f"n={fam_risk_res['families'][f]['n_started_live']}, "
+                    f"ci95_up={fam_risk_res['families'][f]['ci95_upper_bound']})"
                     for f in fam_risk_res["failed_families"]
                 )
             )
-        elif cl_manifest_gaps:
+        elif fam_missing:
             fam_risk_status = "MISSING"
         else:
             fam_risk_status = "PASS"
@@ -2657,11 +2749,12 @@ def run_release_audit(a: argparse.Namespace) -> dict[str, Any]:
                 candidate_ckpt=str(ckpt_path),
                 candidate_sha256=file_sha,
                 failed_families=fam_risk_res["failed_families"],
+                missing_families=fam_risk_res["missing_families"],
                 families=fam_risk_res["families"],
-                missing=cl_manifest_gaps,
+                missing=fam_missing,
                 detail=(
                     f"checked {len(fam_risk_res['families'])} families; "
-                    f"failed={fam_risk_res['failed_families']}"
+                    f"failed={fam_risk_res['failed_families']}, missing={fam_risk_res['missing_families']}"
                 ),
             )
         )
@@ -2723,16 +2816,53 @@ def run_release_audit(a: argparse.Namespace) -> dict[str, Any]:
                 )
             )
 
-        # 2c. PairRig & DelayChoiceRig history adaptation (STRICTLY primary candidate index 0, NO empty-set PASS!)
+        # 2c. PairRig, DelayChoiceRig & DelayCommitRig history adaptation (#422/#439).
+        # Validates ALL required paired cases, required views (including archive K=0 / fast_suffix),
+        # sample sizes, and view-level finiteness. Hard non-finite failure ALWAYS overrides MISSING!
         paired_ran = {k: v for k, v in paired_dict.items() if "views" in v}
         hist_missing: list[str] = []
+        hist_non_finite: list[str] = []
         missing_sign = [s for s in required_sign_cases if s not in paired_ran]
+        missing_dc = [s for s in required_delay_choice_cases if s not in paired_ran]
+        missing_dcom = [s for s in required_delay_commit_cases if s not in paired_ran]
+        missing_other_paired = [
+            s for s in required_paired_cases
+            if s not in paired_ran and s not in missing_sign and s not in missing_dc and s not in missing_dcom
+        ]
         if missing_sign:
             hist_missing.append(f"missing required sign cases: {','.join(missing_sign)}")
+        if missing_dc:
+            hist_missing.append(f"missing required delay_choice cases: {','.join(missing_dc)}")
+        if missing_dcom:
+            hist_missing.append(f"missing required delay_commit cases: {','.join(missing_dcom)}")
+        if missing_other_paired:
+            hist_missing.append(f"missing required paired cases: {','.join(missing_other_paired)}")
         if int(a.pair_n) < RELEASE_AUDIT_MIN_PAIR_N:
             hist_missing.append(f"pair_n={a.pair_n} < {RELEASE_AUDIT_MIN_PAIR_N}")
         if int(a.pair_steps) < RELEASE_AUDIT_MIN_PAIR_STEPS:
             hist_missing.append(f"pair_steps={a.pair_steps} < {RELEASE_AUDIT_MIN_PAIR_STEPS}")
+
+        # Verify required views & finiteness on every executed required paired case.
+        for ec in required_paired_case_objs:
+            if ec.name not in paired_ran:
+                continue
+            pdata = paired_ran[ec.name]
+            views_map = pdata.get("views", {})
+            req_views = ["right", "wrong", "flat", "told"]
+            if ec.where == "archive":
+                req_views.extend(["no_archive", "fast_suffix_only"])
+            miss_v = [vn for vn in req_views if vn not in views_map]
+            if miss_v:
+                hist_missing.append(f"{ec.name} missing views: {','.join(miss_v)}")
+            n_ran = int(pdata.get("n_pairs", 0))
+            st_ran = int(pdata.get("steps", 0))
+            if n_ran < RELEASE_AUDIT_MIN_PAIR_N:
+                hist_missing.append(f"{ec.name} n_pairs={n_ran} < {RELEASE_AUDIT_MIN_PAIR_N}")
+            if st_ran < RELEASE_AUDIT_MIN_PAIR_STEPS:
+                hist_missing.append(f"{ec.name} steps={st_ran} < {RELEASE_AUDIT_MIN_PAIR_STEPS}")
+            for vn, vstats in views_map.items():
+                if not bool(vstats.get("all_finite", True)) or not math.isfinite(float(vstats.get("primary_J", vstats.get("J", float("nan"))))):
+                    hist_non_finite.append(f"{ec.name}:{vn}")
 
         if paired_ran:
             sign_cases = [v for v in paired_ran.values() if v.get("task") == "sign"]
@@ -2747,13 +2877,17 @@ def run_release_audit(a: argparse.Namespace) -> dict[str, Any]:
                 ),
                 key=lambda kv: kv[1],
             )
+            if hist_non_finite:
+                risks.append("Non-finite metrics in paired history views: " + ", ".join(hist_non_finite))
             if sign_cases and not sign_ok:
                 risks.append("PairRig sign adaptation (primary) CI95 upper bound did not stay < 0 on all sign cases.")
             if worst_wrong[1] > 0.05:
                 risks.append(
                     f"Wrong-archive vulnerability (primary): {worst_wrong[0]} J_wrong - J_flat = {worst_wrong[1]:+.5f}"
                 )
-            if hist_missing:
+            if hist_non_finite:
+                h_status = "FAIL"
+            elif hist_missing:
                 h_status = "MISSING"
             elif not sign_ok or worst_wrong[1] > 0.05:
                 h_status = "WARN"
@@ -2765,10 +2899,12 @@ def run_release_audit(a: argparse.Namespace) -> dict[str, Any]:
                     blocking=False,
                     status=h_status,
                     missing=hist_missing,
+                    non_finite_views=hist_non_finite,
                     detail=(
-                        f"{len(paired_ran)} paired cases run (sign_cases={len(sign_cases)}); "
+                        f"{len(paired_ran)}/{len(required_paired_cases)} paired cases run (sign_cases={len(sign_cases)}); "
                         f"primary sign_CI_lt_0={sign_ok if sign_cases else 'N/A'}; "
                         f"max wrong-archive penalty={worst_wrong[0]} ({worst_wrong[1]:+.5f})"
+                        + (f"; non_finite: {','.join(hist_non_finite)}" if hist_non_finite else "")
                         + (f"; missing: {'; '.join(hist_missing)}" if hist_missing else "")
                     ),
                 )
@@ -2779,7 +2915,7 @@ def run_release_audit(a: argparse.Namespace) -> dict[str, Any]:
                     gate="m4_history_adaptation",
                     blocking=False,
                     status="MISSING",
-                    missing=hist_missing or ["0 PairRig/DelayChoiceRig cases ran"],
+                    missing=hist_missing or ["0 PairRig/DelayChoiceRig/DelayCommitRig cases ran"],
                     detail="No paired history cases ran; missing: " + "; ".join(hist_missing or ["all paired cases"]),
                 )
             )
