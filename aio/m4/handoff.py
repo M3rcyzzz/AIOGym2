@@ -322,6 +322,72 @@ def _inspect_row_issues(
     return issues
 
 
+def _latest_from_row(
+    fields: Sequence[Channel],
+    nc: int,
+    row: torch.Tensor,
+    now_s: float,
+) -> dict[tuple[str, str], Event]:
+    """Synthesize authoritative per-channel `Event` state from a pre-materialized `(N, 10)` row.
+
+    Updating `self._latest` from every ingested tensor row ensures subsequent `act(None, now_s=...)`
+    or `act([], now_s=...)` calls advance age from the tensor state and NEVER resurrect older,
+    looser cached events (e.g. pre-revocation authority). Newer explicit events (`sample >= now_s`)
+    cleanly update the signals they carry.
+    """
+    latest: dict[tuple[str, str], Event] = {}
+    vals = row.detach().cpu().tolist()
+    t_now = float(now_s)
+    for i, p in enumerate(fields):
+        r = vals[i]
+        age = max(0.0, float(r[2]))
+        t_sample = min(t_now, t_now - age)
+        if i < nc:
+            pv_n, ok_f, ref_n = float(r[0]), float(r[1]), float(r[3])
+            pv = p.center + pv_n * p.half
+            ref = p.center + ref_n * p.half
+            cv_good = ok_f == 1.0
+            latest[(p.name, "pv")] = Event(p.name, "pv", t_sample, t_now, pv, cv_good)
+            latest[(p.name, "ref")] = Event(
+                p.name, "ref", t_sample if cv_good else t_now, t_now, ref, cv_good
+            )
+        else:
+            q_n, ok_f, req_f, gap_n, seen_f, ack_f, auth_f = (
+                float(r[0]),
+                float(r[1]),
+                float(r[3]),
+                float(r[4]),
+                float(r[5]),
+                float(r[7]),
+                float(r[8]),
+            )
+            q = p.center + q_n * p.half
+            act = q - gap_n * p.half
+            acc_good = ok_f == 1.0
+            latest[(p.name, "accepted")] = Event(p.name, "accepted", t_sample, t_now, q, acc_good)
+            if seen_f > 0.0:
+                latest[(p.name, "actual")] = Event(p.name, "actual", t_sample, t_now, act, True)
+            else:
+                latest[(p.name, "actual")] = Event(p.name, "actual", t_now, t_now, q, False)
+            if req_f != 0.0:
+                latest[(p.name, "requested_fraction")] = Event(
+                    p.name, "requested_fraction", t_sample, t_now, req_f, True
+                )
+            else:
+                latest[(p.name, "requested_fraction")] = Event(
+                    p.name, "requested_fraction", t_now, t_now, 0.0, False
+                )
+            if ack_f == 1.0:
+                latest[(p.name, "ack")] = Event(p.name, "ack", t_sample, t_now, 1.0, True)
+            else:
+                latest[(p.name, "ack")] = Event(p.name, "ack", t_now, t_now, 0.0, True)
+            if auth_f == 1.0:
+                latest[(p.name, "authority")] = Event(p.name, "authority", t_sample, t_now, 1.0, True)
+            else:
+                latest[(p.name, "authority")] = Event(p.name, "authority", t_now, t_now, 0.0, True)
+    return latest
+
+
 def _evaluate_shadow_gate(
     fields: Sequence[Channel],
     nc: int,
@@ -534,8 +600,8 @@ class AIO:
                 raise ValueError("invalid tape")
             t_len = tape.shape[0]
             last_issues = _inspect_row_issues(fields, nc, tape[-1])
-            latest: dict[tuple[str, str], Event] = {}
             end_now = float(start) + (t_len - 1) * dt_f
+            latest = _latest_from_row(fields, nc, tape[-1], end_now)
         else:
             if n_ticks is None:
                 raise ValueError("`n_ticks` is required when initializing from raw Event history")
@@ -630,6 +696,7 @@ class AIO:
                 raise ValueError("invalid observation row")
             t_now = now_val if now_val is not None else (self._last_now_s + self._dt)
             self._hist = torch.cat((self._hist[:, 1:], row[None, None]), dim=1)
+            self._latest = _latest_from_row(self._fields, self._nc, row, t_now)
             self._last_now_s = t_now
             issues = _inspect_row_issues(self._fields, self._nc, row)
             self._last_issues = list(issues)

@@ -681,3 +681,132 @@ def test_release_audit_candidate_isolation_and_manifest_completeness(tmp_path: P
     assert set(by_b2["hflash_frozen_bench"]["missing"]) == set(REQUIRED_HFLASH_FROZEN_TRACKS)
     assert by_b2["hflash_raw_bench"]["blocking"] is False
     assert rep_b2["verdict"] == "INCOMPLETE"
+
+
+def test_issue_426_eval_delay_choice_and_delay_commit_diagnostics(tmp_path: Path) -> None:
+    """Issue #426: `eval` reports pre_feedback_separation, FeedbackOnlyDelayBaseline, DelayAwareHeuristic, and DelayCommitRig."""
+    ckpt = _save_tiny_ckpt(tmp_path / "dc426" / "actor.pt", seed=43, window=64, archive=1)
+    ev_out = tmp_path / "eval_dc426"
+    rc = bench_main(
+        [
+            "eval",
+            "--actor",
+            str(ckpt),
+            "--out",
+            str(ev_out),
+            "--pair-n",
+            "4",
+            "--pair-steps",
+            "48",
+            "--only",
+            "delay_choice_recent,delay_choice_archive,delay_commit_recent,delay_commit_archive",
+            "--skip-latency",
+        ]
+    )
+    assert rc == 0
+    data = json.loads((ev_out / "bench.json").read_text(encoding="utf-8"))
+    _assert_all_finite_json(data)
+
+    for cname, exp_task, exp_t_disc in (
+        ("delay_choice_recent", "delay_choice", 2),
+        ("delay_choice_archive", "delay_choice", 2),
+        ("delay_commit_recent", "delay_commit", 7),
+        ("delay_commit_archive", "delay_commit", 7),
+    ):
+        dc = data["paired"][cname]
+        assert dc["task"] == exp_task
+        assert dc["t_first_disc"] == exp_t_disc
+        vr = dc["views"]["right"]
+        assert "pre_feedback_separation" in vr and "pre_deadline_backup_alloc" in vr
+        assert vr["right_direction"] == vr["pre_deadline_backup_alloc"]
+        assert "pre_feedback_swap_delta" in dc and "pre_feedback_flat_delta" in dc
+        assert "J_right_minus_feedback_only" in dc and "J_right_minus_delay_aware_heuristic" in dc
+
+        bl = dc["baselines"]
+        assert bl["feedback_only_right"]["role"] == "zero_history_post_takeover_feedback_diagnostic"
+        assert bl["feedback_only_right"]["pre_feedback_separation"] == 0.0
+        assert bl["feedback_only_max_right_minus_wrong"] == 0.0
+        assert bl["feedback_only_max_right_minus_flat"] == 0.0
+        assert bl["delay_aware_heuristic"]["role"] == "delay_aware_heuristic_not_convex_upper_bound"
+        assert bl["delay_aware_heuristic"]["pre_feedback_separation"] == 1.0
+        if exp_task == "delay_choice":
+            assert bl["feedback_only_right"]["pre_deadline_backup_alloc"] == 1.0
+        else:
+            # On DelayCommitRig, history-aware DelayAwareHeuristic dramatically beats FeedbackOnlyDelayBaseline!
+            assert bl["delay_aware_heuristic"]["J"] < bl["feedback_only_right"]["J"] * 0.70
+
+
+def test_issue_426_427_handover_audit_paired_grid_honest_bounds_and_delay_commit(tmp_path: Path) -> None:
+    """Issues #426 & #427: paired exogenous grid across 9 cells, honest load profiles/bounds, and delay_commit in handover-audit."""
+    ckpt = _save_tiny_ckpt(tmp_path / "ho427" / "actor.pt", seed=44, window=64, archive=1)
+    ho_out = tmp_path / "ho427_report"
+    rc = bench_main(
+        [
+            "handover-audit",
+            "--actor",
+            str(ckpt),
+            "--out",
+            str(ho_out),
+            "--b",
+            "4",
+            "--steps",
+            "24",
+            "--z",
+            "2",
+            "--pair-n",
+            "4",
+            "--pair-steps",
+            "48",
+            "--device",
+            "cpu",
+        ]
+    )
+    assert rc == 0
+    rep = json.loads((ho_out / "handover_audit.json").read_text(encoding="utf-8"))
+    _assert_all_finite_json(rep)
+
+    # 1. All 9 cells of the 3 auth x 3 prior CompressedAirHeaderPlant grid share the EXACT same exogenous seed!
+    air = rep["compressed_air_header"]
+    assert len(air) == 9
+    seeds = {cell["exogenous_seed"] for cell in air.values()}
+    assert len(seeds) == 1 and next(iter(seeds)) == rep["overall"]["paired_exogenous_seed"]
+    for cell in air.values():
+        assert cell["load_profile"] == "nominal"
+        assert cell["bound_status"] in ("witnessed_feasible", "proven_infeasible", "unproven")
+        assert cell["bound_status"] != "proven_infeasible"
+        assert "hard_limit_satisfied" in cell and "last4_inband" in cell
+
+    # 2. Honest load profiles & analytical supply-vs-demand+inventory bound status (NEVER unverified infeasibility).
+    lpp = rep["load_profile_probe"]
+    assert set(lpp.keys()) == {"nominal", "high_freq_oscillation", "high_load_surge"}
+    probe_seeds = {v["exogenous_seed"] for v in lpp.values()}
+    assert len(probe_seeds) == 1
+    for pname, pv in lpp.items():
+        assert pv["load_profile"] == pname
+        assert pv["bound_status"] in ("witnessed_feasible", "proven_infeasible", "unproven")
+        assert pv["bound_status"] != "proven_infeasible"
+        assert pv["bound_status_counts"]["proven_infeasible"] == 0
+        assert "hard_limit_satisfied" in pv and "hard_limit_satisfied_legacy" in pv
+        assert "last4_inband" in pv and "last4_inband_legacy" in pv
+        assert "inner_sp_comparison" in pv
+    assert lpp["nominal"]["bound_status"] == "witnessed_feasible"
+    assert lpp["high_freq_oscillation"]["bound_status"] == "witnessed_feasible"
+
+    # 3. DelayChoiceRig & DelayCommitRig both wired into handover-audit with pre-feedback diagnostics!
+    for key_rig, exp_t_disc in (("delay_choice", 2), ("delay_commit", 7)):
+        assert set(rep[key_rig].keys()) == {"recent", "archive"}
+        for wk in ("recent", "archive"):
+            entry = rep[key_rig][wk]
+            assert entry["t_first_disc"] == exp_t_disc
+            assert "pre_feedback_separation" in entry["views"]["right"]
+            assert "pre_deadline_backup_alloc" in entry["views"]["right"]
+            assert "pre_feedback_swap_delta" in entry and "pre_feedback_flat_delta" in entry
+            fb = entry["baselines"]["feedback_only"]
+            dh = entry["baselines"]["delay_aware_heuristic"]
+            assert fb["role"] == "zero_history_post_takeover_feedback_diagnostic"
+            assert fb["pre_feedback_separation"] == 0.0
+            assert fb["max_right_minus_wrong"] == 0.0 and fb["max_right_minus_flat"] == 0.0
+            assert dh["role"] == "delay_aware_heuristic_not_convex_upper_bound"
+            assert dh["pre_feedback_separation"] == 1.0
+            if key_rig == "delay_commit":
+                assert dh["J"] < fb["J"] * 0.70

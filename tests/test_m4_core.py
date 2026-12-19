@@ -655,6 +655,98 @@ def test_issue_419_unified_handoff_eligibility_idempotency_and_clock_contract() 
     assert d_obj.last_decision() == r0 and d_obj.tick == 1
 
 
+def test_issue_427_tensor_revocation_never_resurrects_event_authority() -> None:
+    """Issue #427 comment regression: tensor revocation updates live state so None/[] never resurrects older event auth."""
+    torch.manual_seed(7)
+    net = DirectPolicy(M4Config(size="tiny", window=16)).eval()
+    site = dict(
+        revision="one",
+        dt=1.0,
+        edges=[[[1, 1, 1]]],
+        fields=[
+            Channel("Y", "pct", "cv", 0, 100, 5.0, 50, 50, 1),
+            Channel("U", "pct", "direct", 0, 100, 5.0, 50, 50, 5),
+        ],
+    )
+
+    def row(i: float, y: float = 40.0, ack: bool = True) -> list[Event]:
+        vals = [("Y", "pv", y), ("Y", "ref", 75.0), ("U", "accepted", 50.0), ("U", "authority", 1.0)]
+        if ack:
+            vals.append(("U", "ack", 1.0))
+        return [Event(tag, k, i, i, v, True) for tag, k, v in vals]
+
+    history = sum([row(i) for i in range(17)], [])
+
+    def fresh() -> AIO:
+        a_obj = AIO(net)
+        a_obj.initialize(site, history, n_ticks=17)
+        return a_obj
+
+    def rec_auth(i: float, b: int) -> list[Event]:
+        return [x for x in row(i) if x.kind != "authority"] + [Event("U", "authority", i, i, float(b), True)]
+
+    # 1. Exact #427 comment table: BOTH event and tensor paths match for revoked=False and revoked=True.
+    for revoked in (False, True):
+        events = rec_auth(17, int(not revoked))
+        r_tape, _ = asof(site, history + events, 0.0, 18)
+        decisions_by_mode: dict[str, list[dict[str, object]]] = {}
+        for code, obs_17 in (("event", events), ("tensor", r_tape[-1])):
+            s = fresh()
+            decs = [
+                s.act(None, now_s=16),
+                s.act(obs_17, now_s=17),
+                s.act(None, now_s=18),
+                s.act([], now_s=19),
+                s.act(rec_auth(20, 1), now_s=20),
+            ]
+            decisions_by_mode[code] = decs
+            statuses = [d["status"] for d in decs]
+            expected = (
+                ["SHADOW", "NO_ACTION", "NO_ACTION", "NO_ACTION", "SHADOW"]
+                if revoked
+                else ["SHADOW", "SHADOW", "SHADOW", "SHADOW", "SHADOW"]
+            )
+            assert statuses == expected, f"revoked={revoked} mode={code}: got {statuses}"
+        # Even the rejection reasons match identically between event and tensor modes!
+        for k_idx in range(5):
+            assert decisions_by_mode["event"][k_idx]["status"] == decisions_by_mode["tensor"][k_idx]["status"]
+            if decisions_by_mode["event"][k_idx]["status"] == "NO_ACTION":
+                assert decisions_by_mode["event"][k_idx]["reason"] == decisions_by_mode["tensor"][k_idx]["reason"]
+
+    # 2. Late pre-revocation event (sample=16.5 < 17) arriving at t=18 MUST NOT resurrect revoked tensor authority.
+    rev_events = rec_auth(17, 0)
+    r_rev, _ = asof(site, history + rev_events, 0.0, 18)
+    s_late = fresh()
+    assert s_late.act(None, now_s=16)["status"] == "SHADOW"
+    assert s_late.act(r_rev[-1], now_s=17)["status"] == "NO_ACTION"
+    assert s_late.act([Event("U", "authority", 16.5, 18.0, 1.0, True)], now_s=18)["status"] == "NO_ACTION"
+    assert s_late.act([Event("U", "authority", 19.0, 19.0, 1.0, True)], now_s=19)["status"] == "SHADOW"
+
+    # 3. Tensor-ingested unconfirmed ack, invalid CV, and out-of-bounds PV persist across None/[] ticks.
+    for bad_ev, expected_tag in (
+        ([x for x in row(17) if x.kind != "ack"] + [Event("U", "ack", 17, 17, 0, True)], "U:command"),
+        ([x for x in row(17) if x.kind != "pv"] + [Event("Y", "pv", 17, 17, 40, False)], "Y:pv_ref"),
+        (row(17, y=110.0), "Y:pv_ref"),
+    ):
+        r_bad, _ = asof(site, history + bad_ev, 0.0, 18)
+        s_bad = fresh()
+        d17 = s_bad.act(r_bad[-1], now_s=17)
+        d18 = s_bad.act(None, now_s=18)
+        d19 = s_bad.act([], now_s=19)
+        for dec in (d17, d18, d19):
+            assert dec["status"] == "NO_ACTION" and expected_tag in dec["reason"]
+        assert s_bad.act(row(20), now_s=20)["status"] == "SHADOW"
+
+    # 4. Tensor-initialized AIO advances signal age cleanly and expires past seconds_stale=5.0.
+    z_ok, _ = asof(site, history, 0.0, 17)
+    s_tinit = AIO(net)
+    s_tinit.initialize(site, z_ok, start=0.0)
+    assert s_tinit.act(None, now_s=16)["status"] == "SHADOW"
+    assert s_tinit.act(None, now_s=21)["status"] == "SHADOW"   # age = 5.0 <= 5.0
+    d_stale = s_tinit.act(None, now_s=22)                      # age = 6.0 > 5.0 -> stale!
+    assert d_stale["status"] == "NO_ACTION" and "Y:pv_ref" in d_stale["reason"] and "U:command" in d_stale["reason"]
+
+
 # ---------------------------------------------------------------------------
 # 5. AIOM4PublicController on Hflash PublicRunner, audit, equivariance
 # ---------------------------------------------------------------------------

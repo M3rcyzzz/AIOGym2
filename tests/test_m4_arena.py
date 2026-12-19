@@ -36,17 +36,24 @@ from aio.m4.arena import (
 )
 from aio.m4.core import DirectPolicy, M4Config
 from aio.m4.eval_envs import (
+    AIR_LOAD_PROFILES,
     DEV_CASES,
     EVAL_CASES,
     PI_GRID_161,
     BumplessPI,
     ColinearOutageRig,
     CompressedAirHeaderPlant,
+    DelayAwareHeuristic,
     DelayChoiceRig,
+    DelayCommitRig,
+    FeedbackOnlyDelayBaseline,
     IndependentTanks,
+    OracleDelayUpper,
     PairRig,
     SamePlantRateRig,
     cum_gain_baseline,
+    delay_aware_heuristic,
+    feedback_only_delay_baseline,
     hold_policy,
     make_eval_env,
     oracle_delay_upper,
@@ -1032,3 +1039,159 @@ def test_colinear_outage_rig_and_same_plant_rate_rig() -> None:
         if pmode == "quiet":
             for k in ("J_total", "J_per_phys_s", "J_per_nom_tick", "econ_total", "econ_per_phys_s"):
                 assert torch.allclose(s1[k], s2[k], rtol=1e-5, atol=1e-5), f"Mismatch on {k}"
+
+
+def test_issue_427_compressed_air_causal_authority_gate_and_bound() -> None:
+    """Issue #427 regression: causal authority gate on re-grant, honest load profiles, and supply-demand bound."""
+    cfg = _cfg(window=32, archive=1, fast=5)
+    assert AIR_LOAD_PROFILES == ("nominal", "high_freq_oscillation", "high_load_surge")
+
+    # 1. Exact #427 causal authority gate check on partial_outage (32 units, 48 ticks, seed=7654).
+    e = CompressedAirHeaderPlant(
+        cfg, 32, steps=48, z=3, seed=7654, auth_mode="partial_outage", prior="primary_only", dt=2.0, device="cpu"
+    )
+    e.legacy_reset()
+    transitions: dict[int, tuple[int, int, int, int, float]] = {}
+    tick40_moved = 0
+    for k in range(48):
+        given = e.snap[:, e.c + 1, 8].clone()
+        q_before = e.q[:, 1].clone()
+        was_live = ~e.dead.clone()
+        a = e.legacy_action(k)
+        if k in (12, 39):
+            # Explicitly inject a non-zero trim command at revocation (12) and re-grant (39)
+            a[:, 1] = torch.where(q_before <= 0.0, 1.0, -1.0)
+        elif k == 40:
+            a[:, 1] = torch.where(q_before <= 0.0, 1.0, -1.0)
+        e.step(a)
+        used = e.snap[:, e.c + 1, 3]
+        dq = (e.q[:, 1] - q_before).abs()
+        if not torch.equal(given, e.mob[:, 1]):
+            transitions[k] = (
+                int(given.sum().item()),
+                int(e.mob[:, 1].sum().item()),
+                int((used != 0.0).sum().item()),
+                int(((dq > 1e-6) & was_live).sum().item()),
+                float(dq.max().item()),
+            )
+        if k == 40:
+            assert int(given.sum().item()) == 32
+            tick40_moved = int(((dq > 1e-6) & was_live).sum().item())
+
+    # Tick 12 (revocation 1->0): rejected cleanly.
+    assert transitions[12] == (32, 0, 0, 0, 0.0)
+    # Tick 39 (re-grant 0->1): unauthorized command sent while public authority==0 MUST NOT execute!
+    assert transitions[39] == (0, 32, 0, 0, 0.0)
+    # Tick 40: snap after tick 39 announced authority==1 -> command takes effect cleanly now!
+    assert tick40_moved == 32
+
+    # 2. Honest load profile names & bit-exact backward-compatible legacy aliases.
+    for canon, alias in (
+        ("nominal", "feasible"),
+        ("high_freq_oscillation", "inner_fast_only"),
+        ("high_load_surge", "physically_infeasible"),
+    ):
+        e_c = CompressedAirHeaderPlant(
+            cfg, 16, steps=24, seed=7654, z=3, auth_mode="direct", prior="primary_only", dt=2.0, load_profile=canon
+        )
+        e_a = CompressedAirHeaderPlant(
+            cfg, 16, steps=24, seed=7654, z=3, auth_mode="direct", prior="primary_only", dt=2.0, feasibility=alias
+        )
+        assert e_c.load_profile == e_a.load_profile == canon
+        assert torch.equal(e_c.d_surge, e_a.d_surge) and torch.equal(e_c.hist, e_a.hist)
+        bnd = e_c.analyze_hard_limit_bound(24)
+        # None of the 3 standard profiles exceed max supply + usable inventory -> NEVER proven_infeasible!
+        assert int(bnd["proven_infeasible"].sum().item()) == 0
+        # Legacy direct control witnesses hard-limit satisfaction on nominal & high_freq_oscillation.
+        e_c.legacy_reset()
+        viol = []
+        for k in range(24):
+            e_c.step(e_c.legacy_action(k))
+            viol.append(e_c.last_max_viol.clone())
+        ok = (torch.stack(viol).amax(0) <= 1e-6) & (~e_c.dead) & (~e_c.hard_viol_trip)
+        if canon in ("nominal", "high_freq_oscillation"):
+            assert int(ok.sum().item()) == 16
+
+    # 3. Genuinely supply-exceeding demand surge IS proven_infeasible (and even full throttle violates hard limits!).
+    e_inf = CompressedAirHeaderPlant(
+        cfg, 4, steps=48, seed=7654, z=3, auth_mode="direct", prior="primary_only", dt=2.0, load_profile="high_load_surge"
+    )
+    e_inf.d_surge = e_inf.d_base * 3.0
+    bnd_inf = e_inf.analyze_hard_limit_bound(48)
+    assert bool(bnd_inf["proven_infeasible"].all())
+    assert float(bnd_inf["supply_margin"].max().item()) < 0.0
+    viols_ft = []
+    for _ in range(48):
+        e_inf.step(torch.ones_like(e_inf.q))
+        viols_ft.append(e_inf.last_max_viol.clone())
+    assert (torch.stack(viols_ft).amax(0) > 1e-6).all()
+
+
+@pytest.mark.parametrize("where", ["recent", "archive"])
+def test_issue_426_feedback_only_delay_baseline_and_delay_commit_rig(where: str) -> None:
+    """Issue #426 regression: pre-feedback vs pre-deadline separation, FeedbackOnlyDelayBaseline, and DelayCommitRig."""
+    assert OracleDelayUpper is DelayAwareHeuristic
+    assert DelayAwareHeuristic.ROLE == "delay_aware_heuristic_not_convex_upper_bound"
+    assert FeedbackOnlyDelayBaseline.ROLE == "zero_history_post_takeover_feedback_diagnostic"
+
+    cfg = _cfg(window=64, archive=1, fast=5)
+    n_pairs, steps = 16, 48
+
+    def _run(rig_cls: type[DelayChoiceRig], view: str, pol: object) -> tuple[torch.Tensor, float, float]:
+        env = rig_cls(cfg, n=n_pairs, steps=steps, seed=7654, where=where, view=view)
+        u1s = []
+        js = torch.zeros(2 * n_pairs, dtype=torch.float64)
+        for k in range(steps):
+            a = pol(env, k)  # type: ignore[operator]
+            c_t, _ = env.step(a)
+            js += c_t.double()
+            u1s.append(env.snap[:, 2, 0].abs().clone())
+        u1_stack = torch.stack(u1s)
+        m_fb = u1_stack[: env.t_first_disc].mean(0)
+        m_dl = u1_stack[: env.deadline].mean(0)
+        sep_fb = float((m_fb[1::2] > m_fb[::2] + 1e-6).float().mean().item())
+        sep_dl = float((m_dl[1::2] > m_dl[::2] + 1e-6).float().mean().item())
+        return js / steps, sep_fb, sep_dl
+
+    # 1. DelayChoiceRig (lag=(1, 14), deadline=10, t_first_disc=2):
+    # FeedbackOnlyDelayBaseline gets 0.0 pre-feedback separation, 1.0 pre-deadline alloc,
+    # 0.0 history sensitivity, AND beats DelayAwareHeuristic!
+    j_fb_r, fb_sep, fb_dl = _run(DelayChoiceRig, "right", feedback_only_delay_baseline())
+    j_fb_w, _, _ = _run(DelayChoiceRig, "wrong", feedback_only_delay_baseline())
+    j_fb_f, _, _ = _run(DelayChoiceRig, "flat", feedback_only_delay_baseline())
+    j_da_dc, da_sep, da_dl = _run(DelayChoiceRig, "right", delay_aware_heuristic())
+    assert fb_sep == 0.0 and fb_dl == 1.0
+    assert float((j_fb_r - j_fb_w).abs().max().item()) == 0.0
+    assert float((j_fb_r - j_fb_f).abs().max().item()) == 0.0
+    assert da_sep == 1.0 and da_dl == 1.0
+    assert float(j_fb_r.mean().item()) < float(j_da_dc.mean().item())
+
+    # 2. DelayCommitRig (lag=(6, 18), deadline=8, t_first_disc=7):
+    # Matched static gain +1.0, bit-exact identical first 6 post-takeover PV readings before t=7!
+    e_chk = DelayCommitRig(cfg, n=n_pairs, steps=steps, seed=7654, where=where, view="right")
+    assert e_chk.lag_pair == (6, 18) and e_chk.deadline == 8 and e_chk.t_first_disc == 7
+    assert torch.equal(e_chk.snap, pairs(e_chk.snap))
+    assert torch.equal(e_chk.hist[:, -cfg.fast - 1 :], pairs(e_chk.hist[:, -cfg.fast - 1 :]))
+    h_src = e_chk.hist if e_chk.archive is None else e_chk.archive[:, 0]
+    g_cum = h_src[:, :, 0, 0].double().sum(1) / h_src[:, :, 1, 0].double().sum(1)
+    assert torch.allclose(g_cum, torch.ones_like(g_cum), atol=1e-5)
+    with pytest.raises(ValueError):
+        e_chk.fork(2)
+    for k in range(6):
+        e_chk.step(torch.ones_like(e_chk.q))
+        assert torch.equal(e_chk.y, pairs(e_chk.y)), f"PV diverged before t=7 at k={k}"
+    e_chk.step(torch.ones_like(e_chk.q))  # k=6 -> time=7 -> PV first diverges!
+    assert not torch.equal(e_chk.y, pairs(e_chk.y))
+
+    # History-aware DelayAwareHeuristic dramatically beats zero-history FeedbackOnlyDelayBaseline on DelayCommitRig!
+    jc_fb_r, c_fb_sep, _ = _run(DelayCommitRig, "right", feedback_only_delay_baseline())
+    jc_fb_w, _, _ = _run(DelayCommitRig, "wrong", feedback_only_delay_baseline())
+    jc_fb_f, _, _ = _run(DelayCommitRig, "flat", feedback_only_delay_baseline())
+    jc_da, c_da_sep, c_da_dl = _run(DelayCommitRig, "right", delay_aware_heuristic())
+    jc_cg, _, _ = _run(DelayCommitRig, "right", cum_gain_baseline())
+    assert c_fb_sep == 0.0
+    assert float((jc_fb_r - jc_fb_w).abs().max().item()) == 0.0
+    assert float((jc_fb_r - jc_fb_f).abs().max().item()) == 0.0
+    assert c_da_sep == 1.0 and c_da_dl == 1.0
+    assert float(jc_da.mean().item()) < float(jc_fb_r.mean().item()) * 0.70
+    assert float(jc_da.mean().item()) < float(jc_cg.mean().item()) * 0.20

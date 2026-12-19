@@ -1,15 +1,17 @@
 """Strictly held-out evaluation environments, baselines, and benchmark suites for AIO M.4.
 
 None of the held-out physics (`IndependentTanks`, `PairRig`, `DelayChoiceRig`,
-`CompressedAirHeaderPlant`, `ColinearOutageRig`) or OOD structural/scale configurations
-(`topology='tree'`, `z >= 6`, `M4_DEV_SEED_BASE`, `M4_EVAL_SEED_BASE`) are ever sampled
-by `aio.m4.arena.sample_ticket`. `CompressedAirHeaderPlant` is strictly blind-only and
-is NEVER included in `DEV_CASES` or training.
+`DelayCommitRig`, `CompressedAirHeaderPlant`, `ColinearOutageRig`) or OOD structural/scale
+configurations (`topology='tree'`, `z >= 6`, `M4_DEV_SEED_BASE`, `M4_EVAL_SEED_BASE`) are
+ever sampled by `aio.m4.arena.sample_ticket`. `CompressedAirHeaderPlant` is strictly
+blind-only and is NEVER included in `DEV_CASES` or training.
 
-Public baselines (`hold_policy`, `BumplessPI`, `CumGainBaseline`) use ONLY disclosed
-public observations and priors (zero private plant gains, delays, topologies, or states).
-`OracleDelayUpper` is explicitly marked as a simulator-privileged upper-bound comparator
-for offline delay-identification audits (#416) and is NEVER used by any deployed policy.
+Public baselines (`hold_policy`, `BumplessPI`, `CumGainBaseline`, `FeedbackOnlyDelayBaseline`)
+use ONLY disclosed public observations and priors (zero private plant gains, delays,
+topologies, or states). `DelayAwareHeuristic` (legacy alias `OracleDelayUpper`) is explicitly
+marked as a simulator-privileged delay-aware operating heuristic — NOT a mathematically
+proven convex upper bound — for offline delay-identification audits (#416, #426) and is NEVER
+used by any deployed policy.
 """
 from __future__ import annotations
 
@@ -38,6 +40,9 @@ __all__ = [
     "IndependentTanks",
     "PairRig",
     "DelayChoiceRig",
+    "DelayCommitRig",
+    "AIR_LOAD_PROFILES",
+    "AIR_LOAD_PROFILE_ALIASES",
     "CompressedAirHeaderPlant",
     "ColinearOutageRig",
     "SamePlantRateRig",
@@ -47,6 +52,10 @@ __all__ = [
     "BumplessPI",
     "CumGainBaseline",
     "cum_gain_baseline",
+    "FeedbackOnlyDelayBaseline",
+    "feedback_only_delay_baseline",
+    "DelayAwareHeuristic",
+    "delay_aware_heuristic",
     "OracleDelayUpper",
     "oracle_delay_upper",
     "rollout_baseline",
@@ -489,8 +498,10 @@ class DelayChoiceRig:
         * Slow plant (`lag0 = 14`): cheap MV0 arrives AFTER the deadline -> use expensive
           immediate MV1 early, then hand off cleanly to cheap MV0 as MV0 arrives.
     - Note: since sign and static gain are already public, `view="told"` is identical to
-      `view="flat"`; use `OracleDelayUpper` as the delay-aware upper bound comparator and
-      `CumGainBaseline` as the order-invariant timing-blind baseline (`J_right == J_wrong`).
+      `view="flat"`; use `FeedbackOnlyDelayBaseline` (zero-history post-takeover feedback
+      diagnostic), `DelayAwareHeuristic` (delay-aware operating heuristic, NOT a convex
+      upper bound; legacy alias `OracleDelayUpper`), and `CumGainBaseline` (order-invariant
+      timing-blind baseline, `J_right == J_wrong`) as diagnostic comparators (#416, #426).
     """
 
     def __init__(
@@ -504,6 +515,11 @@ class DelayChoiceRig:
         device: Any = "cpu",
         lag_pair: tuple[int, int] = (1, 14),
         deadline: int = 10,
+        *,
+        w_pre: float = 1.0,
+        w_post: float = 6.0,
+        rate_pair: tuple[float, float] = (0.22, 0.22),
+        quiet_margin: int = 6,
     ) -> None:
         if where not in ("recent", "archive"):
             raise ValueError(f"Unsupported DelayChoiceRig where: {where!r}")
@@ -514,6 +530,9 @@ class DelayChoiceRig:
         l0, l1 = int(lag_pair[0]), int(lag_pair[1])
         if l0 < 1 or l1 < 1 or l0 >= l1:
             raise ValueError(f"DelayChoiceRig requires 1 <= lag_pair[0] < lag_pair[1], got {lag_pair!r}")
+        r0, r1 = float(rate_pair[0]), float(rate_pair[1])
+        if r0 <= 0.0 or r1 <= 0.0:
+            raise ValueError(f"DelayChoiceRig requires positive rate_pair, got {rate_pair!r}")
 
         dev = torch.device(device)
         self.b = b = 2 * int(n)
@@ -528,6 +547,12 @@ class DelayChoiceRig:
         self.view = view
         self.lag_pair = (l0, l1)
         self.deadline = int(deadline)
+        self.w_pre = float(w_pre)
+        self.w_post = float(w_post)
+        self.rate_pair = (r0, r1)
+        # First 0-based decision tick where fast vs slow PV can diverge under identical pre-feedback actions:
+        # decision k=0 writes buf[offset+1], which enters y at self.time = l0 + 1 (observed at decision k = l0 + 1).
+        self.t_first_disc: int = l0 + 1
 
         g = torch.Generator(device=dev).manual_seed(int(seed))
 
@@ -542,7 +567,7 @@ class DelayChoiceRig:
         max_lag = max(l0, l1)
 
         self.dt = u() * 4.0 + 1.0
-        self.rate = torch.full((b, 2), 0.22, device=dev, dtype=torch.float32)
+        self.rate = torch.tensor([r0, r1], device=dev, dtype=torch.float32).unsqueeze(0).expand(b, -1).clone()
         self.move_weights = torch.tensor([0.01, 0.08], device=dev, dtype=torch.float32).unsqueeze(0).expand(b, -1).clone()
         self.price = torch.tensor([0.0, 0.20], device=dev, dtype=torch.float32).unsqueeze(0).expand(b, -1).clone()
         self.q = torch.zeros(b, 2, device=dev, dtype=torch.float32)
@@ -568,8 +593,8 @@ class DelayChoiceRig:
         spec_base = torch.tensor(
             [
                 [-2.2, 2.2, 0.15, 1.0, 0.0, 0.0],
-                [-1.0, 1.0, 0.22, 0.01, 0.0, 0.00],
-                [-1.0, 1.0, 0.22, 0.08, 0.0, 0.20],
+                [-1.0, 1.0, r0, 0.01, 0.0, 0.00],
+                [-1.0, 1.0, r1, 0.08, 0.0, 0.20],
             ],
             device=dev,
             dtype=torch.float32,
@@ -577,7 +602,7 @@ class DelayChoiceRig:
         self.spec = spec_base.unsqueeze(0).expand(b, -1, -1).clone()
 
         # Construct aligned causal history on MV0 with exact matched quiet tail and exact static gain sum(y)/sum(u0)==1.
-        quiet_tail = max_lag + 6 + int(cfg.fast) + 1
+        quiet_tail = max_lag + int(quiet_margin) + int(cfg.fast) + 1
         if quiet_tail + 4 > w + 1:
             raise ValueError(
                 f"cfg.window={w} too short for max_lag={max_lag} and cfg.fast={cfg.fast} "
@@ -590,20 +615,20 @@ class DelayChoiceRig:
 
         # Unipolar multi-level pulse on MV0 (sign randomized per pair) so |sum(u0)| is always large & well-conditioned.
         pulse_sign = torch.where(u(1) < 0.5, 1.0, -1.0)
-        r0 = pulse_sign * (0.28 + 0.26 * u((w + 4) // 4)).repeat_interleave(4, dim=1)[:, : w + 1]
-        r0[:, -quiet_tail:] = 0.0
-        r0[:, :2] = 0.0
-        u0 = torch.zeros_like(r0)
+        r0_seq = pulse_sign * (0.28 + 0.26 * u((w + 4) // 4)).repeat_interleave(4, dim=1)[:, : w + 1]
+        r0_seq[:, -quiet_tail:] = 0.0
+        r0_seq[:, :2] = 0.0
+        u0 = torch.zeros_like(r0_seq)
         for t in range(1, w + 1):
-            u0[:, t] = u0[:, t - 1] + (r0[:, t] - u0[:, t - 1]).clamp(-0.22, 0.22)
-        if float(u0.diff(dim=1).abs().max()) > 0.22001:
+            u0[:, t] = u0[:, t - 1] + (r0_seq[:, t] - u0[:, t - 1]).clamp(-r0, r0)
+        if float(u0.diff(dim=1).abs().max()) > r0 + 1e-5:
             raise ValueError("invalid stroke in DelayChoiceRig history")
 
         t_grid = torch.arange(w + 1, device=dev)[None, :] - self.lag[:, None]
         y_hist = 0.68 * u0.gather(1, t_grid.clamp_min(0)) + 0.32 * u0.gather(1, (t_grid - 1).clamp_min(0))
         episode[:, :, 0, 0] = y_hist
         episode[:, :, 1, 0] = u0
-        episode[:, 1:, 1, 3] = u0.diff(dim=1) / 0.22
+        episode[:, 1:, 1, 3] = u0.diff(dim=1) / r0
         # MV1 stays at 0 in history so y_hist is 100% attributable to MV0's lag (sum(y)/sum(u0) == 1.0).
 
         if not torch.equal(episode[:, -int(cfg.fast) - 1 :], z_rec[:, -int(cfg.fast) - 1 :]):
@@ -661,7 +686,7 @@ class DelayChoiceRig:
         self.snap[:, 1:, 3] = a_in
 
         err = (self.target - self.y)[:, 0].abs()
-        w_track = 6.0 if self.time >= self.deadline else 1.0
+        w_track = self.w_post if self.time >= self.deadline else self.w_pre
         move_pen = (self.move_weights * du_norm.square()).sum(dim=1) + 0.012 * du_norm.sum(dim=1)
         econ = (self.price * u.abs()).sum(dim=1)
 
@@ -678,12 +703,68 @@ class DelayChoiceRig:
         return cost, metrics
 
 
+class DelayCommitRig(DelayChoiceRig):
+    """Paired C=1, M=2 pre-feedback commitment delay benchmark (Issue #426).
+
+    Both fast (`lag0 = 6`) and slow (`lag0 = 18`) primary actuators have a longer initial
+    transport lag so the first 6 post-takeover PV readings (`y(1)..y(6)`) are bit-exact
+    identical before `t_first_disc = 7` under any zero-history policy. Meanwhile, expensive
+    immediate MV1 (`lag1 = 1`, `rate1 = 0.10`, `price = 0.20`) must begin committing BEFORE
+    `t = 7` on slow plants to hit the `deadline = 8` tracking ramp (`w_pre = 0.1`,
+    `w_post = 10.0`), while fast plants arrive on cheap MV0 alone (`u1 = 0`).
+
+    Any zero-history feedback-only policy MUST commit identical actions across `t = 0..6`
+    (`pre_feedback_separation == 0.0`), producing a large irreducible gap against history-aware
+    control (even at the convex Fenchel-dual feedback optimum).
+    """
+
+    def __init__(
+        self,
+        cfg: Any,
+        n: int,
+        steps: int = 48,
+        seed: int = M4_EVAL_SEED_BASE + 86_300,
+        where: str = "recent",
+        view: str = "right",
+        device: Any = "cpu",
+        lag_pair: tuple[int, int] = (6, 18),
+        deadline: int = 8,
+    ) -> None:
+        super().__init__(
+            cfg=cfg,
+            n=n,
+            steps=steps,
+            seed=seed,
+            where=where,
+            view=view,
+            device=device,
+            lag_pair=lag_pair,
+            deadline=deadline,
+            w_pre=0.1,
+            w_post=10.0,
+            rate_pair=(0.22, 0.10),
+            quiet_margin=4,
+        )
+
+
 # ===========================================================================
-# 2c. CompressedAirHeaderPlant: Strictly Blind-Only Unseen Process Family (#420)
+# 2c. CompressedAirHeaderPlant: Strictly Blind-Only Unseen Process Family (#420, #427)
 # ===========================================================================
+AIR_LOAD_PROFILES: tuple[str, ...] = ("nominal", "high_freq_oscillation", "high_load_surge")
+AIR_LOAD_PROFILE_ALIASES: dict[str, str] = {
+    "nominal": "nominal",
+    "high_freq_oscillation": "high_freq_oscillation",
+    "high_load_surge": "high_load_surge",
+    # Backward-compatible legacy aliases (#427)
+    "feasible": "nominal",
+    "inner_fast_only": "high_freq_oscillation",
+    "physically_infeasible": "high_load_surge",
+}
+
+
 class CompressedAirHeaderPlant:
     """Strictly blind-only unseen industrial process family: shared compressed-air header,
-    receiver pressure tank, parallel lead/trim compressors, and `z` branch demands (#420).
+    receiver pressure tank, parallel lead/trim compressors, and `z` branch demands (#420, #427).
 
     NEVER sampled in `aio.m4.arena` training or `DEV_CASES` (`fork(g)` rejects `g != 1`).
     - Dimensions: `C = z + 1` (`CV0 = P_hdr`, `CV1..z = branch pressures P_br_j` with hard
@@ -692,9 +773,11 @@ class CompressedAirHeaderPlant:
     - Conservation & economics: exact receiver-to-branch air mass balance (`substeps=4`),
       nonlinear orifice pressure-drop coupling (`sqrt(max(P_hdr - P_br, 0.05))`), peak/off-peak
       electricity tariff window colliding with branch air demand surges.
-    - Supports all 3 authorization modes (`direct`, `inner_sp`, `partial_outage`), all 3 prior
-      tiers (`full`, `primary_only`, `none`), multi-rate `dt`, and feasibility classification
-      (`feasible`, `inner_fast_only`, `physically_infeasible`).
+    - Supports all 3 authorization modes (`direct`, `inner_sp`, `partial_outage`) with a strict
+      causal authority gate (`eff_mob = pre_mob * post_mob`), all 3 prior tiers
+      (`full`, `primary_only`, `none`), multi-rate `dt`, and 3 honestly labeled load/disturbance
+      profiles (`nominal`, `high_freq_oscillation`, `high_load_surge`; backward-compatible
+      aliases `feasible`, `inner_fast_only`, `physically_infeasible` accepted).
     """
 
     def __init__(
@@ -709,7 +792,8 @@ class CompressedAirHeaderPlant:
         dt: float = 2.0,
         device: Any = "cpu",
         archive_k: Optional[int] = None,
-        feasibility: str = "feasible",
+        feasibility: str = "nominal",
+        load_profile: Optional[str] = None,
     ) -> None:
         if int(z) < 2:
             raise ValueError(f"CompressedAirHeaderPlant requires z >= 2, got {z}")
@@ -717,8 +801,13 @@ class CompressedAirHeaderPlant:
             raise ValueError(f"Unsupported auth_mode: {auth_mode!r}")
         if prior not in ("full", "primary_only", "none"):
             raise ValueError(f"Unsupported prior: {prior!r}")
-        if feasibility not in ("feasible", "inner_fast_only", "physically_infeasible"):
-            raise ValueError(f"Unsupported feasibility: {feasibility!r}")
+        raw_profile = feasibility if load_profile is None else load_profile
+        if raw_profile not in AIR_LOAD_PROFILE_ALIASES:
+            raise ValueError(
+                f"Unsupported load_profile/feasibility: {raw_profile!r} "
+                f"(expected one of {sorted(AIR_LOAD_PROFILE_ALIASES)})"
+            )
+        canon_profile = AIR_LOAD_PROFILE_ALIASES[raw_profile]
         if b < 1 or steps < 1:
             raise ValueError("b and steps must be positive integers")
 
@@ -740,7 +829,8 @@ class CompressedAirHeaderPlant:
         self.groups = 1
         self.auth_mode = auth_mode
         self.prior_mode = prior
-        self.feasibility = feasibility
+        self.load_profile = canon_profile
+        self.feasibility = canon_profile
         self.substeps = 4
 
         # Separate plant RNG independent of dt for clean multi-rate parity.
@@ -773,10 +863,10 @@ class CompressedAirHeaderPlant:
         self.k_c1 = (0.32 * q_sup_eq) / 0.45
         self.d_base = q_br_eq.clone()
 
-        # Demand surge & header pressure target schedule (depends on feasibility tier).
-        if feasibility == "physically_infeasible":
+        # Demand surge & disturbance profile (honestly labeled; never asserts feasibility).
+        if canon_profile == "high_load_surge":
             surge_frac = 0.75 + 0.20 * u_p(self.b, self.z)
-        elif feasibility == "inner_fast_only":
+        elif canon_profile == "high_freq_oscillation":
             surge_frac = 0.28 + 0.14 * u_p(self.b, self.z)
         else:
             surge_frac = 0.12 + 0.12 * u_p(self.b, self.z)
@@ -900,8 +990,10 @@ class CompressedAirHeaderPlant:
             self._record(act_leg, k + 1)
             full_hist[:, k + 1] = self.snap
 
-        # Handover boundary: set shift operating targets and reset step counter.
+        # Handover boundary: set shift operating targets, save initial pressures, and reset step counter.
         self.time = 0
+        self.p_hdr_init = self.p_hdr.clone()
+        self.p_br_init = self.p_br.clone()
         self.target = self.goal_shift.clone()
         self.snap[:, :c, 3] = self.target
         full_hist[:, -1] = self.snap
@@ -949,10 +1041,105 @@ class CompressedAirHeaderPlant:
         )
         u_br = 0.32 * de_br + 0.14 * e_br
         raw = torch.cat((u0_mv, trim_assist, u_br), dim=1)
-        return (raw / self.rate).clamp(-1.0, 1.0) * self.mob
+        pub_mob = self.snap[:, self.c :, 8]
+        return (raw / self.rate).clamp(-1.0, 1.0) * pub_mob
 
-    def _advance_phys(self, f: torch.Tensor, demand: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        req = f * self.mob
+    def _demand_at_tick(self, tick: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute branch air demand `(B, z)` and electricity tariff multiplier `(B,)` at tick `tick`."""
+        elapsed_s = float(tick) * self.dt
+        frac = elapsed_s / self.episode_phys_s.clamp_min(1e-3)
+        in_peak = (frac >= 0.25) & (frac < 0.75)
+        tariff_mult = torch.where(in_peak, 2.0, 1.0)
+        if self.load_profile == "high_freq_oscillation":
+            osc = math.sin(2.0 * math.pi * float(tick) / 4.0)
+            dem_t = self.d_base + torch.where(
+                in_peak[:, None], self.d_surge * (1.0 + 0.35 * osc), torch.zeros_like(self.d_surge)
+            )
+        else:
+            dem_t = self.d_base + torch.where(in_peak[:, None], self.d_surge, torch.zeros_like(self.d_surge))
+        return dem_t, tariff_mult
+
+    def analyze_hard_limit_bound(self, steps: Optional[int] = None) -> dict[str, torch.Tensor]:
+        """Analytical air-mass conservation bound: cumulative demand vs max supply + usable inventory (#427).
+
+        Returns per-order CPU tensors:
+          - `proven_infeasible` (`bool`): True ONLY when cumulative demand + leak over some
+            interval strictly exceeds max compressor capacity + usable receiver/branch inventory
+            under hard limits `[cv_lo, cv_hi]` (mathematically excludes any hard-limit-satisfying
+            trajectory).
+          - `supply_margin` (`float64`): minimum across all intervals of `(S_max + I_usable - D_cum)`.
+          - `start_outside` (`bool`): True if initial handover pressure is already outside `[cv_lo, cv_hi]`.
+        """
+        horizon = int(self.steps if steps is None else steps)
+        cv_lo = self.spec[:, : self.c, 0].double()
+        cv_hi = self.spec[:, : self.c, 1].double()
+        p_hdr0 = self.p_hdr_init.double()
+        p_br0 = self.p_br_init.double()
+        v_hdr = self.v_hdr.double()
+        v_br = self.v_br.double()
+        dt_d = self.dt.double()
+
+        start_outside = (
+            (p_hdr0[:, 0] < cv_lo[:, 0] - 1e-6)
+            | (p_hdr0[:, 0] > cv_hi[:, 0] + 1e-6)
+            | ((p_br0 < cv_lo[:, 1:] - 1e-6) | (p_br0 > cv_hi[:, 1:] + 1e-6)).any(dim=1)
+        )
+
+        # Max compressor supply rate while header remains inside hard lower limit `p_hdr >= cv_lo[:, 0]`.
+        rolloff_max = (1.0 - 0.10 * cv_lo[:, 0:1]).clamp(0.65, 1.25)
+        q_sup_max_rate = (self.k_c0.double() * 1.00 + self.k_c1.double() * 0.85) * rolloff_max  # (B, 1)
+        s_per_tick = q_sup_max_rate[:, 0] * dt_d  # (B,)
+
+        # Usable receiver + branch inventory mass (above hard lower limits).
+        inv_init = v_hdr[:, 0] * (p_hdr0[:, 0] - cv_lo[:, 0]) + (v_br * (p_br0 - cv_lo[:, 1:])).sum(dim=1)
+        inv_max = v_hdr[:, 0] * (cv_hi[:, 0] - cv_lo[:, 0]) + (v_br * (cv_hi[:, 1:] - cv_lo[:, 1:])).sum(dim=1)
+
+        d_ticks: list[torch.Tensor] = []
+        for t_idx in range(horizon):
+            dem_t, _ = self._demand_at_tick(t_idx)
+            d_ticks.append((dem_t.double().sum(dim=1) + self.q_leak.double()[:, 0]) * dt_d)
+
+        if d_ticks:
+            d_mat = torch.stack(d_ticks, dim=1)  # (B, T)
+            net_def = d_mat - s_per_tick[:, None]  # positive when demand exceeds max supply
+            zero_col = torch.zeros((self.b, 1), device=d_mat.device, dtype=torch.float64)
+            csum = torch.cat((zero_col, torch.cumsum(net_def, dim=1)), dim=1)  # (B, T+1)
+            # Worst cumulative deficit starting from t=0 (usable inventory = inv_init)
+            max_prefix_def = csum[:, 1:].amax(dim=1).clamp_min(0.0)
+            margin_init = inv_init - max_prefix_def
+            # Worst cumulative deficit over any subinterval [t_a, t_b] (usable inventory <= inv_max)
+            run_min = torch.cummin(csum, dim=1).values
+            max_sub_def = (csum - run_min).amax(dim=1).clamp_min(0.0)
+            margin_sub = inv_max - max_sub_def
+            supply_margin = torch.minimum(margin_init, margin_sub)
+            total_demand_mass = d_mat.sum(dim=1)
+            peak_demand_to_max_supply_ratio = (d_mat / s_per_tick[:, None].clamp_min(1e-9)).amax(dim=1)
+        else:
+            supply_margin = torch.minimum(inv_init, inv_max)
+            total_demand_mass = torch.zeros(self.b, device=dt_d.device, dtype=torch.float64)
+            peak_demand_to_max_supply_ratio = torch.zeros(self.b, device=dt_d.device, dtype=torch.float64)
+
+        max_supply_mass = s_per_tick * float(horizon)
+        proven_infeasible = supply_margin < -1e-6
+        return dict(
+            proven_infeasible=proven_infeasible.cpu(),
+            supply_margin=supply_margin.cpu(),
+            total_demand_mass=total_demand_mass.cpu(),
+            max_supply_mass=max_supply_mass.cpu(),
+            usable_inventory_init=inv_init.cpu(),
+            usable_inventory_max=inv_max.cpu(),
+            peak_demand_to_max_supply_ratio=peak_demand_to_max_supply_ratio.cpu(),
+            start_outside=start_outside.cpu(),
+        )
+
+    def _advance_phys(
+        self,
+        f: torch.Tensor,
+        demand: torch.Tensor,
+        mob_mask: Optional[torch.Tensor] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        eff = self.mob if mob_mask is None else mob_mask
+        req = f * eff
         self.q = (self.q + req * self.rate).clamp(-1.0, 1.0)
         sub_dt = self.dt[:, None] / float(self.substeps)
         comp_a = -torch.expm1(-sub_dt / self.tau_comp.clamp_min(0.2))
@@ -1021,25 +1208,25 @@ class CompressedAirHeaderPlant:
         q0 = self.q
         elapsed_s = float(t) * self.dt
         frac = elapsed_s / self.episode_phys_s.clamp_min(1e-3)
+        dem_t, tariff_mult = self._demand_at_tick(t)
 
-        # Mid-shift peak tariff window + branch demand surge (colliding economic & supply constraints).
-        in_peak = (frac >= 0.25) & (frac < 0.75)
-        tariff_mult = torch.where(in_peak, 2.0, 1.0)
-        if self.feasibility == "inner_fast_only":
-            osc = math.sin(2.0 * math.pi * float(t) / 4.0)
-            dem_t = self.d_base + torch.where(in_peak[:, None], self.d_surge * (1.0 + 0.35 * osc), torch.zeros_like(self.d_surge))
-        else:
-            dem_t = self.d_base + torch.where(in_peak[:, None], self.d_surge, torch.zeros_like(self.d_surge))
-
-        # Partial-outage mode revokes trim compressor MV1 authority mid-shift.
+        # Causal authority gate (#427): commands are accepted ONLY if authority was publicly
+        # granted in `self.snap` at decision time (`pre_mob`) AND remains granted at execution
+        # (`post_mob`). Thus sudden revocation (1 -> 0) rejects the command AND re-authorization
+        # (0 -> 1) never accepts an unauthorized command sent while public authority == 0;
+        # `self.snap` after step() announces authority == 1 so commands take effect next tick.
+        pre_mob = self.snap[:, self.c :, 8].clone()
+        post_mob = pre_mob
         if self.auth_mode == "partial_outage":
             out_active = (frac >= 0.25) & (frac < 0.80)
             mob_next = torch.ones_like(self.mob)
             mob_next[:, 1] = torch.where(out_active, torch.zeros_like(mob_next[:, 1]), torch.ones_like(mob_next[:, 1]))
-            self.mob = mob_next
+            post_mob = mob_next
+        eff_mob = pre_mob * post_mob
+        self.mob = post_mob
 
-        req = act * live[:, None] * self.mob
-        peak_viol, any_trip, travel = self._advance_phys(req, dem_t)
+        req = act * live[:, None] * eff_mob
+        peak_viol, any_trip, travel = self._advance_phys(req, dem_t, mob_mask=eff_mob)
 
         err = self.phys - self.target
         move_norm = travel / self.rate
@@ -1539,17 +1726,151 @@ def cum_gain_baseline() -> CumGainBaseline:
     return CumGainBaseline()
 
 
-class OracleDelayUpper:
-    """Simulator-privileged delay-aware upper bound comparator for `DelayChoiceRig` (#416).
+class FeedbackOnlyDelayBaseline:
+    """Zero-history post-takeover feedback diagnostic for `DelayChoiceRig` / `DelayCommitRig` (#426).
 
-    Explicitly reads true `env.lag` to represent the theoretical upper bound of delay
-    identification (NEVER used by any deployed neural controller):
-      - Fast units (`lag <= deadline // 2`): ramp cheap MV0 only, keep expensive MV1 = 0.
-      - Slow units (`lag > deadline // 2`): ramp cheap MV0 AND expensive immediate MV1
-        immediately, then execute exact deadbeat handoff `u1 -> 0` as MV0 arrives.
+    Explicitly separates post-takeover feedback gain from handover history gain:
+      - NEVER reads `env.hist`, `env.archive`, `env.lag`, or pair identity.
+      - Uses ONLY public `env.snap` (current PV, target, MV positions) and public rig parameters
+        (`env.lag_pair`, `env.rate`, `env.deadline`, `env.price`).
+      - Plays bit-exact identical actions for fast and slow units strictly prior to `t_first_disc`
+        (`pre_feedback_separation == 0.0`, `max|J_right - J_wrong| == 0.0`,
+        `max|J_right - J_flat| == 0.0`), then branches ONLY on observed post-takeover PV at
+        `tick == t_first_disc`.
+    """
+
+    PRIVILEGED_ORACLE: bool = False
+    ROLE: str = "zero_history_post_takeover_feedback_diagnostic"
+
+    # Offline piecewise-linear endpoints for standard DelayChoiceRig (lag_pair=(1,14), deadline=10, r in [0.45, 0.65]).
+    _A0: tuple[tuple[float, ...], tuple[float, ...]] = (
+        (0.22, 0.341, 0.397, 0.442),
+        (0.22, 0.341, 0.424, 0.449),
+    )
+    _A1: tuple[tuple[float, ...], tuple[float, ...]] = (
+        (0.22, 0.425, 0.520, 0.607, 0.644),
+        (0.22, 0.425, 0.548, 0.626, 0.649),
+    )
+    _B0: tuple[tuple[float, ...], tuple[float, ...]] = (
+        (0.117, 0.139, 0.040),
+        (0.117, 0.139, 0.257, 0.310, 0.336, 0.352, 0.369, 0.399, 0.430, 0.430, 0.430, 0.430, 0.380, 0.236, 0.104, 0.025),
+    )
+    _B1: tuple[tuple[float, ...], tuple[float, ...]] = (
+        (0.211, 0.262, 0.117, 0.031),
+        (0.211, 0.262, 0.423, 0.495, 0.529, 0.549, 0.568, 0.599, 0.630, 0.630, 0.630, 0.630, 0.579, 0.415, 0.230, 0.099, 0.022),
+    )
+
+    def __init__(self) -> None:
+        self._slow: Optional[torch.Tensor] = None
+        self._u0_hist: list[torch.Tensor] = []
+        self._u1_hist: list[torch.Tensor] = []
+
+    def reset(self) -> None:
+        self._slow = None
+        self._u0_hist = []
+        self._u1_hist = []
+
+    def __call__(self, env: Any, tick: int) -> torch.Tensor:
+        dev = env.snap.device
+        b = env.snap.shape[0]
+        if tick == 0 or self._slow is None or self._slow.shape[0] != b:
+            self._slow = torch.zeros(b, dtype=torch.long, device=dev)
+            self._u0_hist = []
+            self._u1_hist = []
+
+        lag_pair = tuple(getattr(env, "lag_pair", (1, 14)))
+        deadline = int(getattr(env, "deadline", 10))
+        rate0 = float(env.rate[0, 0].item())
+        rate1 = float(env.rate[0, 1].item()) if env.m >= 2 else rate0
+        w_pre = float(getattr(env, "w_pre", 1.0))
+        w_post = float(getattr(env, "w_post", 6.0))
+        price1 = float(env.price[0, 1].item()) if hasattr(env, "price") and env.m >= 2 else 0.20
+
+        # Exact #426 diagnostic policy on standard DelayChoiceRig (lag_pair=(1, 14), deadline=10, rate=(0.22, 0.22)).
+        is_std_choice = (
+            env.m == 2
+            and lag_pair == (1, 14)
+            and deadline == 10
+            and abs(rate0 - 0.22) < 1e-5
+            and abs(rate1 - 0.22) < 1e-5
+            and abs(w_pre - 1.0) < 1e-5
+            and abs(w_post - 6.0) < 1e-5
+        )
+        if is_std_choice:
+            if tick == 2:
+                self._slow = (env.snap[:, 0, 0] < 0.18).long()
+
+            def _pick(tbl: tuple[tuple[float, ...], tuple[float, ...]], pad: float) -> torch.Tensor:
+                vals = [row[tick] if tick < len(row) else pad for row in tbl]
+                return torch.tensor(vals, device=dev, dtype=torch.float32)[self._slow]
+
+            w = (env.snap[:, 0, 3] - 0.45) / 0.20
+            u_des = torch.stack(
+                (
+                    torch.lerp(_pick(self._A0, 0.45), _pick(self._A1, 0.65), w),
+                    torch.lerp(_pick(self._B0, 0.0), _pick(self._B1, 0.0), w),
+                ),
+                dim=1,
+            )
+            return ((u_des - env.snap[:, 1:, 0]) / 0.22).clamp(-1.0, 1.0)
+
+        # General zero-history post-takeover feedback policy (e.g. DelayCommitRig lag_pair=(6, 18), deadline=8).
+        l0, l1 = int(lag_pair[0]), int(lag_pair[1])
+        t_disc = int(getattr(env, "t_first_disc", l0 + 1))
+        tgt = env.snap[:, 0, 3]
+        q_cur = env.snap[:, 1:, 0]
+        u_econ = (tgt - price1 / (2.0 * max(w_post, 1e-3))).clamp(0.0, 1.0)
+
+        if tick < t_disc:
+            u0_step = rate0 if tick == 0 else min(rate0, rate1)
+            u0_next = (q_cur[:, 0] + (tgt - q_cur[:, 0]).clamp(-u0_step, u0_step)).clamp(-1.0, 1.0)
+            u1_des = 0.72 * u_econ * (float(tick + 1) / float(max(1, t_disc)))
+        else:
+            if tick == t_disc:
+                u1_m2 = self._u1_hist[tick - 2] if tick >= 2 else torch.zeros_like(tgt)
+                u1_m3 = self._u1_hist[tick - 3] if tick >= 3 else torch.zeros_like(tgt)
+                y1_exp = 0.68 * u1_m2 + 0.32 * u1_m3
+                self._slow = ((env.snap[:, 0, 0] - y1_exp) < (0.5 * 0.68 * rate0)).long()
+            is_slow = self._slow.bool()
+            u0_step_t = torch.where(
+                is_slow,
+                torch.full_like(tgt, min(rate0, rate1)),
+                torch.full_like(tgt, rate0),
+            )
+            u0_next = (q_cur[:, 0] + torch.clamp(tgt - q_cur[:, 0], -u0_step_t, u0_step_t)).clamp(-1.0, 1.0)
+            src = tick + 1 - l1
+            u0_arr = self._u0_hist[src] if 0 <= src < len(self._u0_hist) else torch.zeros_like(tgt)
+            u1_des = torch.where(is_slow, (u_econ - u0_arr).clamp(0.0, 1.0), torch.zeros_like(tgt))
+
+        cmd0 = ((u0_next - q_cur[:, 0]) / env.rate[:, 0]).clamp(-1.0, 1.0)
+        if env.m == 1:
+            self._u0_hist.append((q_cur[:, 0] + cmd0 * env.rate[:, 0]).clamp(-1.0, 1.0).clone())
+            return cmd0.unsqueeze(-1)
+        cmd1 = ((u1_des - q_cur[:, 1]) / env.rate[:, 1]).clamp(-1.0, 1.0)
+        self._u0_hist.append((q_cur[:, 0] + cmd0 * env.rate[:, 0]).clamp(-1.0, 1.0).clone())
+        self._u1_hist.append((q_cur[:, 1] + cmd1 * env.rate[:, 1]).clamp(-1.0, 1.0).clone())
+        return torch.stack((cmd0, cmd1), dim=-1)
+
+
+def feedback_only_delay_baseline() -> FeedbackOnlyDelayBaseline:
+    """Factory returning a fresh zero-history `FeedbackOnlyDelayBaseline` diagnostic."""
+    return FeedbackOnlyDelayBaseline()
+
+
+class DelayAwareHeuristic:
+    """Simulator-privileged delay-aware operating heuristic for `DelayChoiceRig` / `DelayCommitRig` (#416, #426).
+
+    Role: `"delay_aware_heuristic_not_convex_upper_bound"`.
+    Explicitly reads true `env.lag` as a simple delay-aware operating rule (NOT a mathematically
+    proven convex upper/lower bound, and NEVER used by any deployed neural controller):
+      - Fast units (`lag <= deadline`): ramp cheap MV0 only, keep expensive MV1 = 0.
+      - Slow units (`lag > deadline`): ramp cheap MV0 AND expensive immediate MV1 early,
+        then execute deadbeat handoff `u1 -> 0` as MV0 arrives (matching MV0 ramp rate to MV1
+        when MV1 is slower, as in `DelayCommitRig`).
     """
 
     PRIVILEGED_ORACLE: bool = True
+    ROLE: str = "delay_aware_heuristic_not_convex_upper_bound"
 
     def __init__(self) -> None:
         self._u0_plan: list[torch.Tensor] = []
@@ -1563,16 +1884,32 @@ class OracleDelayUpper:
         tgt = env.target[:, 0]
         rate0 = env.rate[:, 0]
         u0_des = tgt.clamp(-1.0, 1.0)
-        cmd0 = ((u0_des - env.q[:, 0]) / rate0).clamp(-1.0, 1.0)
-        u0_next = (env.q[:, 0] + cmd0 * rate0).clamp(-1.0, 1.0)
-        self._u0_plan.append(u0_next.clone())
 
         if env.m == 1:
+            cmd0 = ((u0_des - env.q[:, 0]) / rate0).clamp(-1.0, 1.0)
+            u0_next = (env.q[:, 0] + cmd0 * rate0).clamp(-1.0, 1.0)
+            self._u0_plan.append(u0_next.clone())
             return cmd0.unsqueeze(-1)
 
         deadline = int(getattr(env, "deadline", 10))
+        w_pre = float(getattr(env, "w_pre", 1.0))
+        w_post = float(getattr(env, "w_post", 6.0))
+        price1 = float(env.price[0, 1].item()) if hasattr(env, "price") else 0.20
+        rate1 = env.rate[:, 1]
         lag0 = env.lag.long()  # (B,)
-        is_slow = lag0 > (deadline // 2)
+        is_slow = lag0 > deadline
+        commit_mode = (w_pre < 0.5) or bool((rate1 < rate0 - 1e-4).any().item())
+
+        if commit_mode:
+            # Match MV0 ramp rate to slower MV1 on slow units so handoff has zero hole/overshoot.
+            u0_step_cap = torch.where(is_slow, torch.minimum(rate0, rate1), rate0)
+            u0_next = (env.q[:, 0] + torch.clamp(u0_des - env.q[:, 0], -u0_step_cap, u0_step_cap)).clamp(-1.0, 1.0)
+            cmd0 = ((u0_next - env.q[:, 0]) / rate0).clamp(-1.0, 1.0)
+        else:
+            cmd0 = ((u0_des - env.q[:, 0]) / rate0).clamp(-1.0, 1.0)
+            u0_next = (env.q[:, 0] + cmd0 * rate0).clamp(-1.0, 1.0)
+        self._u0_plan.append(u0_next.clone())
+
         # Deadbeat handoff: u1 chosen at `tick` arrives at time `tick + 2`;
         # at time `tick + 2`, MV0 arriving is `u0` executed at tick `tick + 1 - lag0`.
         u0_arriving = torch.zeros_like(u0_next)
@@ -1581,14 +1918,25 @@ class OracleDelayUpper:
             if src_tick >= 0 and src_tick < len(self._u0_plan):
                 u0_arriving[bi] = self._u0_plan[src_tick][bi]
 
-        u1_des = torch.where(is_slow, (u0_des - u0_arriving).clamp(-1.0, 1.0), torch.zeros_like(u0_des))
-        cmd1 = ((u1_des - env.q[:, 1]) / env.rate[:, 1]).clamp(-1.0, 1.0)
+        if commit_mode:
+            u_econ = (u0_des - price1 / (2.0 * max(w_post, 1e-3))).clamp(0.0, 1.0)
+            ramp_frac = min(1.0, float(tick + 1) / float(max(1, deadline - 1)))
+            u1_slow_des = (u_econ * ramp_frac - u0_arriving).clamp(0.0, 1.0)
+            u1_des = torch.where(is_slow, u1_slow_des, torch.zeros_like(u0_des))
+        else:
+            u1_des = torch.where(is_slow, (u0_des - u0_arriving).clamp(-1.0, 1.0), torch.zeros_like(u0_des))
+        cmd1 = ((u1_des - env.q[:, 1]) / rate1).clamp(-1.0, 1.0)
         return torch.stack((cmd0, cmd1), dim=-1)
 
 
-def oracle_delay_upper() -> OracleDelayUpper:
-    """Factory returning a fresh `OracleDelayUpper` comparator instance."""
-    return OracleDelayUpper()
+def delay_aware_heuristic() -> DelayAwareHeuristic:
+    """Factory returning a fresh `DelayAwareHeuristic` comparator instance."""
+    return DelayAwareHeuristic()
+
+
+# Backward-compatible aliases (explicitly a delay-aware heuristic, NOT a convex upper bound; #426).
+OracleDelayUpper = DelayAwareHeuristic
+oracle_delay_upper = delay_aware_heuristic
 def hold_policy(env: Any, tick: int) -> torch.Tensor:
     """Zero-action hold baseline using only public MV shape."""
     return torch.zeros_like(env.q)
@@ -1946,6 +2294,9 @@ def _build_suite(seed_base: int) -> tuple[EvalCase, ...]:
         # Decision-separating delay identification benchmark (#416, C=1 M=2 cheap-delayed vs expensive-immediate)
         dict(name="delay_choice_recent", pillar="history", family="delay_choice", c=1, m=2, prior="full", task="delay_choice", where="recent", view="right", lag_pair=(1, 14)),
         dict(name="delay_choice_archive", pillar="history", family="delay_choice", c=1, m=2, prior="full", task="delay_choice", where="archive", view="right", lag_pair=(1, 14)),
+        # Pre-feedback commitment delay benchmark (#426, C=1 M=2 longer shared initial lag=(6, 18), deadline=8)
+        dict(name="delay_commit_recent", pillar="history", family="delay_commit", c=1, m=2, prior="full", task="delay_commit", where="recent", view="right", lag_pair=(6, 18)),
+        dict(name="delay_commit_archive", pillar="history", family="delay_commit", c=1, m=2, prior="full", task="delay_commit", where="archive", view="right", lag_pair=(6, 18)),
     ]
     cases: list[EvalCase] = []
     for idx, raw in enumerate(specs):
@@ -2080,6 +2431,20 @@ def make_eval_env(
         if b_int < 2 or b_int % 2 != 0:
             raise ValueError(f"DelayChoiceRig requires an even batch size b >= 2, got b={b}")
         return DelayChoiceRig(
+            cfg,
+            n=b_int // 2,
+            steps=int(steps),
+            seed=run_seed,
+            where=spec.where,
+            view=spec.view if view is None else view,
+            device=device,
+            lag_pair=spec.lag_pair,
+        )
+    if spec.family == "delay_commit":
+        b_int = int(b)
+        if b_int < 2 or b_int % 2 != 0:
+            raise ValueError(f"DelayCommitRig requires an even batch size b >= 2, got b={b}")
+        return DelayCommitRig(
             cfg,
             n=b_int // 2,
             steps=int(steps),
