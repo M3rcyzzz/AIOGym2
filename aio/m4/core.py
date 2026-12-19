@@ -24,6 +24,7 @@ from typing import Any, Mapping, Optional, Union
 import torch
 from torch import nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 # Last dimension of each instrument record, in common coordinates. Time proceeds to the right:
 #   0: level (PV or last accepted u)
@@ -74,6 +75,8 @@ class M4Config:
     fast: int = 5
     deadband: float = 0.10
     archive: int = 1
+    r_dim: Optional[int] = None
+    grad_ckpt: bool = False
 
     def __post_init__(self) -> None:
         if self.size not in SIZES:
@@ -82,6 +85,11 @@ class M4Config:
             val = getattr(self, name)
             if not isinstance(val, int) or isinstance(val, bool):
                 raise ValueError(f"{name} must be an int, got {val!r}")
+        if self.r_dim is not None:
+            if not isinstance(self.r_dim, int) or isinstance(self.r_dim, bool) or self.r_dim < 1:
+                raise ValueError(f"r_dim must be None or a positive int, got {self.r_dim!r}")
+        if not isinstance(self.grad_ckpt, bool):
+            raise ValueError(f"grad_ckpt must be a bool, got {self.grad_ckpt!r}")
         if not (
             math.isfinite(self.deadband)
             and 0.0 <= self.deadband < 0.8
@@ -94,8 +102,15 @@ class M4Config:
         ):
             raise ValueError(
                 f"Invalid M4Config(size={self.size!r}, window={self.window}, patch={self.patch}, "
-                f"refresh={self.refresh}, fast={self.fast}, deadband={self.deadband}, archive={self.archive})"
+                f"refresh={self.refresh}, fast={self.fast}, deadband={self.deadband}, archive={self.archive}, "
+                f"r_dim={self.r_dim!r}, grad_ckpt={self.grad_ckpt!r})"
             )
+
+    @property
+    def effective_r(self) -> int:
+        """Resolved edge/readout latent width `r` (`min(128, d)` when `r_dim is None`)."""
+        d = SIZES[self.size][0]
+        return min(128, d) if self.r_dim is None else self.r_dim
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize configuration to a plain JSON-safe dictionary."""
@@ -103,11 +118,29 @@ class M4Config:
 
     @classmethod
     def from_dict(cls, data: Union[Mapping[str, Any], M4Config]) -> M4Config:
-        """Construct a validated `M4Config` from a dictionary or existing `M4Config`."""
+        """Construct a validated `M4Config` from a dictionary or existing `M4Config`.
+
+        Missing v4.2 fields (`r_dim`, `grad_ckpt`) cleanly default to `(None, False)` for
+        100% backward compatibility with v4.0 checkpoints.
+        """
         if isinstance(data, cls):
             return data
         if not isinstance(data, Mapping):
             raise TypeError(f"Expected Mapping or M4Config, got {type(data).__name__}")
+        raw_r = data.get("r_dim", None)
+        if raw_r is None:
+            r_dim: Optional[int] = None
+        elif isinstance(raw_r, bool):
+            raise ValueError(f"r_dim must be None or a positive int, got {raw_r!r}")
+        else:
+            r_dim = int(raw_r)
+        raw_gc = data.get("grad_ckpt", False)
+        if raw_gc is None:
+            grad_ckpt = False
+        elif isinstance(raw_gc, bool):
+            grad_ckpt = raw_gc
+        else:
+            raise ValueError(f"grad_ckpt must be a bool, got {raw_gc!r}")
         return cls(
             size=str(data.get("size", cls.size)),
             window=int(data.get("window", cls.window)),
@@ -116,6 +149,8 @@ class M4Config:
             fast=int(data.get("fast", cls.fast)),
             deadband=float(data.get("deadband", cls.deadband)),
             archive=int(data.get("archive", cls.archive)),
+            r_dim=r_dim,
+            grad_ckpt=grad_ckpt,
         )
 
 
@@ -198,7 +233,7 @@ class DirectPolicy(nn.Module):
         super().__init__()
         self.cfg = cfg
         d, nt, ns, heads = SIZES[cfg.size]
-        r = min(128, d)
+        r = cfg.effective_r
         self.r = r
 
         self.patch = nn.Linear(cfg.patch * (F_REC + 1), d)
@@ -263,6 +298,9 @@ class DirectPolicy(nn.Module):
         b, k = archive.shape[:2]
         if k == 0:
             return None
+        if k == 1:
+            e = self.encode(archive[:, 0], dt, prior)[-1]
+            return e.unsqueeze(1)
         e = self.encode(
             archive.reshape(b * k, *archive.shape[2:]),
             dt.repeat_interleave(k, dim=0),
@@ -280,17 +318,42 @@ class DirectPolicy(nn.Module):
         """Compute slow context `(xc, xm, ec, em)` combining recent history and optional archive."""
         xc, xm, gate = self.encode(hist, dt, prior)
         if archive_edges is not None and archive_edges.shape[1] > 0:
-            candidates = torch.cat((gate[:, None], archive_edges), dim=1)
-            logits = self.recall(candidates).float()
-            # Softmax over archive chunks first so archive count K does not outvote recent history.
-            opt = torch.softmax(logits[:, 1:], dim=1).to(gate.dtype)
-            remote = (opt * archive_edges).sum(dim=1)
-            w = torch.sigmoid(logits[:, 0] + self.recent - self.recall(remote).float()).to(gate.dtype)
+            cur_logit = self.recall(gate).float()
+            if archive_edges.shape[1] == 1:
+                remote = archive_edges[:, 0]
+                rem_logit = self.recall(remote).float()
+            else:
+                # Softmax over archive chunks first so archive count K does not outvote recent history.
+                arc_logits = self.recall(archive_edges).float()
+                opt = torch.softmax(arc_logits, dim=1).to(gate.dtype)
+                remote = (opt * archive_edges).sum(dim=1)
+                rem_logit = self.recall(remote).float()
+            w = torch.sigmoid(cur_logit + self.recent - rem_logit).to(gate.dtype)
             gate = w * gate + (1.0 - w) * remote
         mask = prior[..., 0].float()
         gc = mask / mask.sum(dim=-1, keepdim=True).clamp_min(1.0).sqrt()
         gm = mask / mask.sum(dim=-2, keepdim=True).clamp_min(1.0).sqrt()
         return xc, xm, gate * gc[..., None].to(gate.dtype), gate * gm[..., None].to(gate.dtype)
+
+    def _edge_mlp(
+        self,
+        xc: torch.Tensor,
+        xm: torch.Tensor,
+        corr_x: torch.Tensor,
+        prior_x: torch.Tensor,
+    ) -> torch.Tensor:
+        c = xc.shape[1]
+        m = xm.shape[1]
+        inputs = torch.cat(
+            (
+                xc[:, :, None, :].expand(-1, -1, m, -1),
+                xm[:, None, :, :].expand(-1, c, -1, -1),
+                corr_x,
+                prior_x,
+            ),
+            dim=-1,
+        )
+        return self.edge(inputs)
 
     def encode(
         self,
@@ -314,8 +377,25 @@ class DirectPolicy(nn.Module):
         add = torch.cat((self.role[0].expand(b, c, -1), self.role[1].expand(b, m, -1)), dim=1)
         add = add + self.clock(torch.log(dt[:, None].to(hist.dtype).clamp_min(1e-4)))[:, None]
         tok = self.patch(patches.clamp(-16.0, 16.0)) + self.pos + add.reshape(b * n, 1, -1)
-        x = self.space(self.time(tok)[:, -1].reshape(b, n, -1))
-        x = self.node(x)
+
+        use_ckpt = bool(self.cfg.grad_ckpt and self.training and torch.is_grad_enabled())
+        if use_ckpt:
+            x_t = tok
+            for mod in self.time:
+                if isinstance(mod, Block):
+                    x_t = checkpoint(mod, x_t, use_reentrant=False)
+                else:
+                    x_t = mod(x_t)
+            x_s = x_t[:, -1].reshape(b, n, -1)
+            for mod in self.space:
+                if isinstance(mod, Block):
+                    x_s = checkpoint(mod, x_s, use_reentrant=False)
+                else:
+                    x_s = mod(x_s)
+            x = self.node(x_s)
+        else:
+            x = self.space(self.time(tok)[:, -1].reshape(b, n, -1))
+            x = self.node(x)
         xc = x[:, :c]
         xm = x[:, c:]
 
@@ -330,17 +410,13 @@ class DirectPolicy(nn.Module):
             )
             corr = gram.view(b, c, m, -1)
 
+        corr_x = corr.to(x.dtype)
         prior_x = prior.to(x.dtype)
-        inputs = torch.cat(
-            (
-                xc[:, :, None, :].expand(-1, -1, m, -1),
-                xm[:, None, :, :].expand(-1, c, -1, -1),
-                corr.to(x.dtype),
-                prior_x,
-            ),
-            dim=-1,
-        )
-        gate = torch.tanh(self.edge(inputs) + self.prior_skip(prior_x))
+        if use_ckpt:
+            edge_out = checkpoint(self._edge_mlp, xc, xm, corr_x, prior_x, use_reentrant=False)
+        else:
+            edge_out = self._edge_mlp(xc, xm, corr_x, prior_x)
+        gate = torch.tanh(edge_out + self.prior_skip(prior_x))
         return xc, xm, gate
 
     def act(
@@ -387,9 +463,9 @@ def model_size(cfg: Union[M4Config, DirectPolicy]) -> int:
 def model_name(cfg: Union[M4Config, DirectPolicy]) -> str:
     """Return canonical AIO naming-constitution identifier `AIO M.4.<params>.DirectRL`."""
     n = model_size(cfg)
-    if n >= 1_000_000_000:
+    if n >= 999_500_000:
         tag = f"{round(n / 1_000_000_000)}B"
-    elif n >= 1_000_000:
+    elif n >= 999_500:
         tag = f"{round(n / 1_000_000)}M"
     elif n >= 1_000:
         tag = f"{round(n / 1_000)}K"

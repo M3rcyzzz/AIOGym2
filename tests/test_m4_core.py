@@ -64,11 +64,58 @@ def test_exact_param_counts_and_model_names() -> None:
         assert model_name(net) == model_name(cfg)
 
 
+def test_v42_r_dim_scaling_param_counts_and_model_names() -> None:
+    """`r_dim=256` scales edge/readout capacity cleanly for 20M Base, 60M Large, 155M XL."""
+    expected_r256 = {
+        "base": (20_225_985, "AIO M.4.20M.DirectRL"),
+        "large": (60_048_513, "AIO M.4.60M.DirectRL"),
+        "xl": (155_361_153, "AIO M.4.155M.DirectRL"),
+    }
+    for size, (exp_n, exp_name) in expected_r256.items():
+        cfg = M4Config(size=size, window=128, r_dim=256)
+        assert cfg.effective_r == 256
+        assert model_size(cfg) == exp_n
+        assert model_name(cfg) == exp_name
+        # grad_ckpt never alters parameter count or model name
+        cfg_gc = M4Config(size=size, window=128, r_dim=256, grad_ckpt=True)
+        assert model_size(cfg_gc) == exp_n
+        assert model_name(cfg_gc) == exp_name
+
+    # Materialized parity for custom r_dim on tiny
+    cfg_custom = M4Config(size="tiny", window=32, r_dim=64)
+    net_custom = DirectPolicy(cfg_custom)
+    assert net_custom.r == 64
+    assert model_size(net_custom) == model_size(cfg_custom)
+    assert model_name(net_custom) == model_name(cfg_custom)
+
+
 def test_config_validation_and_serialization() -> None:
     cfg = M4Config(size="tiny", window=32, patch=8, refresh=4, fast=5, deadband=0.12, archive=3)
     d = cfg.to_dict()
     assert M4Config.from_dict(d) == cfg
     assert M4Config.from_dict(cfg) == cfg
+    assert cfg.r_dim is None and cfg.grad_ckpt is False
+
+    # v4.2 fields round-trip
+    cfg42 = M4Config(
+        size="base", window=128, patch=8, refresh=8, fast=5, deadband=0.10, archive=4, r_dim=256, grad_ckpt=True
+    )
+    assert M4Config.from_dict(cfg42.to_dict()) == cfg42
+
+    # 100% v4.0 dict backward compatibility (missing r_dim & grad_ckpt)
+    v40_dict = {
+        "size": "pilot",
+        "window": 128,
+        "patch": 8,
+        "refresh": 8,
+        "fast": 5,
+        "deadband": 0.10,
+        "archive": 1,
+    }
+    cfg_v40 = M4Config.from_dict(v40_dict)
+    assert cfg_v40 == M4Config(size="pilot", window=128, r_dim=None, grad_ckpt=False)
+    assert cfg_v40.effective_r == 128
+    assert model_name(cfg_v40) == "AIO M.4.1M.DirectRL"
 
     with pytest.raises(ValueError):
         M4Config(size="nonexistent")
@@ -82,6 +129,14 @@ def test_config_validation_and_serialization() -> None:
         M4Config(deadband=0.85)  # deadband >= 0.8
     with pytest.raises(ValueError):
         M4Config(archive=-1)
+    with pytest.raises(ValueError):
+        M4Config(r_dim=0)
+    with pytest.raises(ValueError):
+        M4Config(r_dim=-16)
+    with pytest.raises(ValueError):
+        M4Config(r_dim=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        M4Config(grad_ckpt=1)  # type: ignore[arg-type]
 
 
 def test_load_m4_actor_variants(tmp_path: Path) -> None:
@@ -102,6 +157,35 @@ def test_load_m4_actor_variants(tmp_path: Path) -> None:
         for k, v in net.state_dict().items():
             assert torch.equal(loaded.state_dict()[k], v)
 
+    # Legacy v4.0 checkpoint dict (only the 7 original config keys, no r_dim/grad_ckpt)
+    v40_only_cfg = {
+        "size": cfg.size,
+        "window": cfg.window,
+        "patch": cfg.patch,
+        "refresh": cfg.refresh,
+        "fast": cfg.fast,
+        "deadband": cfg.deadband,
+        "archive": cfg.archive,
+    }
+    p_v40 = tmp_path / "legacy_v40_actor.pt"
+    torch.save({"config": v40_only_cfg, "policy": net.state_dict(), "step": 500}, p_v40)
+    loaded_v40 = load_m4_actor(p_v40, device="cpu")
+    assert loaded_v40.cfg == cfg
+    assert loaded_v40.cfg.r_dim is None and loaded_v40.cfg.grad_ckpt is False
+    for k, v in net.state_dict().items():
+        assert torch.equal(loaded_v40.state_dict()[k], v)
+
+    # v4.2 checkpoint with explicit r_dim + grad_ckpt loads cleanly in eval mode
+    cfg_v42 = M4Config(size="tiny", window=16, patch=8, refresh=4, fast=5, deadband=0.1, archive=2, r_dim=64, grad_ckpt=True)
+    net_v42 = DirectPolicy(cfg_v42).eval()
+    p_v42 = tmp_path / "v42_actor.pt"
+    torch.save({"config": cfg_v42.to_dict(), "policy": net_v42.state_dict(), "step": 20}, p_v42)
+    loaded_v42 = load_m4_actor(p_v42, device="cpu")
+    assert loaded_v42.cfg == cfg_v42
+    assert loaded_v42.r == 64 and not loaded_v42.training
+    for k, v in net_v42.state_dict().items():
+        assert torch.equal(loaded_v42.state_dict()[k], v)
+
     # Compiled checkpoint with `_orig_mod.` prefix
     p_comp = tmp_path / "compiled_best.pt"
     compiled_sd = {f"_orig_mod.{k}": v for k, v in net.state_dict().items()}
@@ -109,6 +193,39 @@ def test_load_m4_actor_variants(tmp_path: Path) -> None:
     loaded_c = load_m4_actor(p_comp, device="cpu")
     for k, v in net.state_dict().items():
         assert torch.equal(loaded_c.state_dict()[k], v)
+
+
+@pytest.mark.parametrize("k_arc", [0, 1, 2, 4])
+def test_grad_ckpt_forward_and_backward_parity(k_arc: int) -> None:
+    """`grad_ckpt=True` matches `grad_ckpt=False` bit-for-bit on forward and `< 1e-5` on FP32 gradients."""
+    torch.manual_seed(314 + k_arc)
+    cfg_off = M4Config(size="tiny", window=16, patch=8, refresh=4, fast=5, deadband=0.1, archive=k_arc, r_dim=64, grad_ckpt=False)
+    cfg_on = M4Config(size="tiny", window=16, patch=8, refresh=4, fast=5, deadband=0.1, archive=k_arc, r_dim=64, grad_ckpt=True)
+    net_off = DirectPolicy(cfg_off).train()
+    net_on = DirectPolicy(cfg_on).train()
+    net_on.load_state_dict(net_off.state_dict(), strict=True)
+
+    b, c, m, s_ticks = 2, 4, 3, 4
+    hist, spec, prior, dt, arc = _make_random_m4_inputs(cfg_off, b, c, m, k_arc, seed=512 + k_arc)
+    fast_seq = torch.stack(
+        [fast_inputs(hist[:, -cfg_off.fast - 1 :], spec, c) for _ in range(s_ticks)], dim=1
+    )
+
+    mu_off = net_off(hist, dt, prior, fast_seq, arc)
+    mu_on = net_on(hist, dt, prior, fast_seq, arc)
+    fwd_err = float((mu_off - mu_on).abs().max().item())
+    assert fwd_err < 1e-6, f"K={k_arc}: grad_ckpt forward mismatch {fwd_err:.2e}"
+
+    # Non-trivial weighted loss to exercise every parameter gradient (including recall/recent/edge/blocks)
+    w_loss = torch.randn_like(mu_off)
+    (mu_off * w_loss).sum().backward()
+    (mu_on * w_loss).sum().backward()
+
+    g_off = torch.cat([p.grad.detach().float().flatten() for p in net_off.parameters() if p.grad is not None])
+    g_on = torch.cat([p.grad.detach().float().flatten() for p in net_on.parameters() if p.grad is not None])
+    assert g_off.shape == g_on.shape
+    rel_err = float((g_off - g_on).norm() / g_off.norm().clamp_min(1e-12))
+    assert rel_err < 1e-5, f"K={k_arc}: grad_ckpt backward rel_err={rel_err:.2e}"
 
 
 # ---------------------------------------------------------------------------
@@ -194,7 +311,7 @@ def test_fast_inputs_causality_and_validity_mask() -> None:
     assert torch.allclose(last_mv[..., 2], hist[:, -1, c:, 3].clamp(-16.0, 16.0), atol=1e-6)
 
 
-@pytest.mark.parametrize("k_arc", [0, 1, 3])
+@pytest.mark.parametrize("k_arc", [0, 1, 2, 3, 4])
 def test_direct_policy_permutation_equivariance_and_multi_archive(k_arc: int) -> None:
     torch.manual_seed(101 + k_arc)
     cfg = M4Config(size="tiny", window=16, patch=8, refresh=4, fast=5, deadband=0.1, archive=max(k_arc, 0))

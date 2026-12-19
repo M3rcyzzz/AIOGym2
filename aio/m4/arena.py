@@ -1,4 +1,4 @@
-"""GPU-batched 5-category training arena for AIO M.4 direct RL.
+"""GPU-batched multi-category training arena for AIO M.4 / M.4.2 direct RL.
 
 All physics, costs, and observation assembly run in pure PyTorch (FP32) with zero
 CPU-GPU synchronizations inside `step()` and exact exogenous cloning via `fork(groups)`
@@ -9,33 +9,62 @@ Seed bands are strictly partitioned to prevent leakage across train / dev / eval
     - Dev   : M4_DEV_SEED_BASE                       = 850_000_000+
     - Eval  : M4_EVAL_SEED_BASE                      = 950_000_000+
 
-Structural & scale OOD split (hard-enforced in `sample_ticket`):
-    - Training compositional networks (`ThermalNetwork`, `HeaderBufferNetwork`) ONLY
-      sample `z in (2, 3, 4, 5)` and `topology in ('line', 'ring', 'star', 'islands')`.
+Structural, scale, and mechanistic OOD split (hard-enforced in `sample_ticket`):
+    - Training compositional networks (`thermal`, `header`, `hx_recycle`,
+      `parallel_utility`, `quality_inv`) ONLY sample `z in (2, 3, 4, 5)` and
+      `topology in ('line', 'ring', 'star', 'islands')`.
     - `topology == 'tree'` and `z >= 6` are strictly held out for OOD evaluation.
+    - `HflashPretrainArena` (`hflash_mech`) ONLY draws from Hflash `pretrain_suite`
+      (100% disjoint from all 20 frozen Hflash evaluation families).
+    - Held-out evaluation physics (`IndependentTanks`, `PairRig`) are never sampled.
 """
 from __future__ import annotations
 
 import math
 import random
-from typing import Any
+from typing import Any, Optional
 
 import torch
 
-# ---------------------------------------------------------------------------
-# Feature dimensions & strict seed-band isolation constants
-# ---------------------------------------------------------------------------
-F_REC: int = 10
-F_SPEC: int = 6
-F_PRIOR: int = 3
+from aio.m4.hflash_arena import (
+    FROZEN_EVAL_PLANTS,
+    HFLASH_PRETRAIN_DIMS,
+    HFLASH_PRETRAIN_PLANTS,
+    HflashPretrainArena,
+)
+from hflash.plants.compositional.networks import (
+    ALL_NET_TOPOLOGIES,
+    COMPOSITIONAL_CLASSES,
+    COMPOSITIONAL_FAMILIES,
+    F_PRIOR,
+    F_REC,
+    F_SPEC,
+    NET_MODES,
+    OOD_NET_TOPOLOGIES,
+    PRIORS,
+    TRAIN_NET_TOPOLOGIES,
+    TRAIN_NET_Z,
+    HeaderBufferNetwork,
+    HeatExchangerRecycleNet,
+    ParallelUtilityNetwork,
+    QualityInventoryNet,
+    ThermalNetwork,
+)
+from hflash.plants.physical_field import (
+    PHYSICAL_REGIMES,
+    PhysicalField,
+)
 
+# ---------------------------------------------------------------------------
+# Strict seed-band isolation constants
+# ---------------------------------------------------------------------------
 M4_TRAIN_SEED_MIN: int = 10_000_000
 M4_TRAIN_SEED_MAX: int = 799_999_999
 M4_DEV_SEED_BASE: int = 850_000_000
 M4_EVAL_SEED_BASE: int = 950_000_000
 
 # ---------------------------------------------------------------------------
-# Field shapes, regimes, histories, priors & compositional split constants
+# Legacy Field shapes, regimes & histories (100% backward compatible with v4_balanced)
 # ---------------------------------------------------------------------------
 SHAPES: tuple[tuple[int, int], ...] = (
     (1, 1),
@@ -69,13 +98,8 @@ REGIMES: tuple[str, ...] = (
     "stiction",
 )
 HISTORIES: tuple[str, ...] = ("random", "quiet", "pi", "joint", "confounded_pi")
-PRIORS: tuple[str, ...] = ("full", "none", "mixed")
 
-TRAIN_NET_Z: tuple[int, ...] = (2, 3, 4, 5)
-TRAIN_NET_TOPOLOGIES: tuple[str, ...] = ("line", "ring", "star", "islands")
-OOD_NET_TOPOLOGIES: tuple[str, ...] = ("tree",)
-ALL_NET_TOPOLOGIES: tuple[str, ...] = ("line", "ring", "star", "islands", "tree")
-NET_MODES: tuple[str, ...] = ("direct", "inner", "mixed")
+_HFLASH_PRETRAIN_SET: frozenset[str] = frozenset(HFLASH_PRETRAIN_PLANTS)
 
 __all__ = [
     "F_REC",
@@ -88,6 +112,7 @@ __all__ = [
     "SHAPES",
     "WEIGHTS",
     "REGIMES",
+    "PHYSICAL_REGIMES",
     "HISTORIES",
     "PRIORS",
     "TRAIN_NET_Z",
@@ -95,9 +120,20 @@ __all__ = [
     "OOD_NET_TOPOLOGIES",
     "ALL_NET_TOPOLOGIES",
     "NET_MODES",
+    "COMPOSITIONAL_FAMILIES",
+    "COMPOSITIONAL_CLASSES",
+    "FROZEN_EVAL_PLANTS",
+    "HFLASH_PRETRAIN_PLANTS",
+    "HFLASH_PRETRAIN_DIMS",
     "Field",
+    "PhysicalField",
     "ThermalNetwork",
     "HeaderBufferNetwork",
+    "HeatExchangerRecycleNet",
+    "ParallelUtilityNetwork",
+    "QualityInventoryNet",
+    "HflashPretrainArena",
+    "compositional_dims",
     "sample_ticket",
     "build_env",
 ]
@@ -123,42 +159,25 @@ def _fork_env(self: Any, groups: int) -> None:
     self.groups = g
 
 
-def _build_laplacian(
-    b: int,
-    z: int,
-    topology: str,
-    u_fn: Any,
-    lo: float,
-    span: float,
-    device: Any,
-) -> torch.Tensor:
-    """Build a symmetric graph Laplacian `L = A - diag(A.sum(-1))` of shape `(b, z, z)`."""
-    adj = torch.zeros(b, z, z, device=device, dtype=torch.float32)
-    if topology != "islands":
-        for j in range(z - 1):
-            if topology == "star":
-                i = 0
-            elif topology == "tree":
-                i = j // 2
-            else:
-                i = j
-            w = lo + span * u_fn(b)
-            adj[:, i, j + 1] = w
-            adj[:, j + 1, i] = w
-        if topology == "ring" and z > 2:
-            w = lo + span * u_fn(b)
-            adj[:, 0, -1] = w
-            adj[:, -1, 0] = w
-    return adj - torch.diag_embed(adj.sum(dim=-1))
+def compositional_dims(family: str, z: int) -> tuple[int, int]:
+    """Return exact `(C, M)` channel counts for any compositional network family at scale `z`."""
+    z_i = int(z)
+    if family == "thermal":
+        return 2 * z_i, 3 * z_i + 1
+    if family == "parallel_utility":
+        return z_i + 2, 2 * z_i + 1
+    if family in ("header", "hx_recycle", "quality_inv"):
+        return 2 * z_i, 2 * z_i + 1
+    raise ValueError(f"Unsupported compositional family: {family!r}")
 
 
 # ===========================================================================
-# 1. Field: Upgraded GPU-batched multi-regime synthetic process arena
+# 1. Field: Legacy GPU-batched 16-regime synthetic process arena (v4_balanced)
 # ===========================================================================
 class Field:
     """Batched direct-control training environment covering 16 industrial regimes.
 
-    Produces causal observations `(B, W+1, C+M, 10)`, optional archive `(B, 1, W+1, C+M, 10)`,
+    Produces causal observations `(B, W+1, C+M, 10)`, optional archive `(B, K, W+1, C+M, 10)`,
     public `spec (B, C+M, 6)`, and `prior (B, C, M, 3)`. All dynamics and costs run in FP32
     with zero CPU-GPU synchronizations inside `step()`.
     """
@@ -178,6 +197,7 @@ class Field:
         prior: str = "full",
         history: str = "random",
         rate: float = 0.22,
+        archive_k: Optional[int] = None,
     ) -> None:
         if regime not in REGIMES:
             raise ValueError(f"Unsupported regime: {regime!r}")
@@ -188,11 +208,18 @@ class Field:
         if b < 1 or c < 1 or m < 1 or steps < 1:
             raise ValueError("b, c, m, steps must be positive integers")
 
+        win = int(cfg.window)
+        k_arch = int(getattr(cfg, "archive", 0)) if archive_k is None else int(archive_k)
+        if k_arch < 0:
+            raise ValueError(f"archive_k must be >= 0, got {k_arch}")
+
         dev = torch.device(device)
         self.b = int(b)
         self.c = int(c)
         self.m = int(m)
-        self.w = int(cfg.window) * (1 + int(cfg.archive))
+        self.win = win
+        self.archive_k = k_arch
+        self.w = win * (1 + k_arch)
         self.regime = regime
         self.steps = int(steps)
         self.dev = device
@@ -214,7 +241,6 @@ class Field:
         if regime == "long_deadtime":
             max_delay = min(32, max(16, self.steps // 4))
             self.length = max(36, max_delay + 4)
-            # Sample non-trivial deadtime in [8, max_delay] so early braking is essential.
             self.delay = (8 + (u(self.b, self.m) * (max_delay - 7)).long()).clamp(max=max_delay)
             self.tau = 2.0 + u(self.b, self.m) * 6.0
         elif regime == "slow":
@@ -297,7 +323,6 @@ class Field:
             dim=1,
         )
 
-        # Un-timestamped multi-rate ZOH + coarse quantization parameters (used when regime == "zoh_quant").
         self.zoh_period = (4 + (u(self.b, self.c) * 5.0).long()).clamp(4, 8)
         self.zoh_phase = (u(self.b, self.c) * self.zoh_period.float()).long()
         self.quant_step = 0.02 + 0.08 * u(self.b, self.c)
@@ -309,6 +334,10 @@ class Field:
         self.sensor = zero(self.b, self.c)
         self.time = 0
         self.ptr = 0
+
+        self.last_max_viol = zero(self.b)
+        self.last_any_viol = torch.zeros(self.b, device=dev, dtype=torch.bool)
+        self.last_econ_cost = zero(self.b)
 
         self.snap = zero(self.b, self.c + self.m, F_REC)
         self.snap[:, :, 1] = 1.0
@@ -326,7 +355,6 @@ class Field:
         dirs = self.gain.sign()
         self.base_pair = dirs * prim
 
-        # Boundary-quiet starts in exact steady-state equilibrium near ±0.90..±0.97 with calm disturbance.
         if regime == "boundary_quiet":
             u0_sign = torch.where(u(self.b, self.m) < 0.5, 1.0, -1.0)
             u0 = u0_sign * (0.90 + 0.07 * u(self.b, self.m))
@@ -363,17 +391,17 @@ class Field:
                 req.zero_()
             if history == "joint" or regime == "correlated":
                 req = req[:, :, :1].expand(-1, -1, self.m).clone()
-            if cfg.archive and history not in ("quiet", "confounded_pi") and regime != "quiet":
-                # Some recent windows are naturally quiet while archive windows hold informative moves.
+            if k_arch > 0 and history not in ("quiet", "confounded_pi") and regime != "quiet":
                 stale = u(self.b, 1, 1) < 0.22
-                req[:, cfg.window :] = torch.where(stale, req[:, cfg.window : cfg.window + 1], req[:, cfg.window :])
+                recent_start = self.w - win
+                req[:, recent_start:] = torch.where(
+                    stale, req[:, recent_start : recent_start + 1], req[:, recent_start:]
+                )
 
             base = self.base_pair.transpose(1, 2)
             sp = u(self.b, 1, self.m) * 0.45 - 0.225
 
             if history == "confounded_pi" and regime != "quiet":
-                # Unmeasured load disturbances actively rejected by closed-loop PI create
-                # causal-inversion (reverse-sign) passive correlation between valve and PV.
                 d_renew = u(self.b, self.w, self.c) < 0.11
                 d_idx = (torch.arange(1, self.w + 1, device=dev)[None, :, None] * d_renew).cummax(dim=1).values
                 d_raw = (u(self.b, self.w + 1, self.c) * 2.0 - 1.0) * 0.42
@@ -408,7 +436,6 @@ class Field:
 
             self.time = 0
             if history == "confounded_pi" and regime != "quiet":
-                # Keep prehistory load continuous at takeover and sample reachable goals.
                 self.goal1 = (
                     torch.bmm(self.gain, ((2.0 * u(self.b, self.m) - 1.0) * 0.50).unsqueeze(-1)).squeeze(-1)
                     + self.load
@@ -436,10 +463,11 @@ class Field:
         self.hist[:, -1] = self.snap
         self.dead.zero_()
 
-        self.archive: torch.Tensor | None = None
-        if cfg.archive:
-            self.archive = self.hist[:, None, : cfg.window + 1].clone()
-            self.hist = self.hist[:, -cfg.window - 1 :].clone()
+        self.archive: Optional[torch.Tensor] = None
+        if k_arch > 0:
+            chunks = [self.hist[:, j * win : (j + 1) * win + 1] for j in range(k_arch)]
+            self.archive = torch.stack(chunks, dim=1).clone()
+            self.hist = self.hist[:, -win - 1 :].clone()
 
     def _advance(self, f: torch.Tensor) -> None:
         self.q = (self.q + f * self.rate * self.mob).clamp(-1.0, 1.0)
@@ -490,10 +518,11 @@ class Field:
         """Advance one control tick in FP32 with zero CPU syncs."""
         act = action.to(dtype=torch.float32)
         t = self.time
-        valid = (~self.dead)[:, None] * self.mob
+        prev_dead = self.dead
+        valid = (~prev_dead)[:, None] * self.mob
         a0 = self.a
         q0 = self.q
-        active = (~self.dead).float()
+        active = (~prev_dead).float()
         req = act * valid
         self._advance(req)
 
@@ -506,9 +535,13 @@ class Field:
             + self.move_weight[:, 0] * move.square().mean(1)
             + 0.018 * change.mean(1)
         )
+        viol_vec = torch.maximum((self.phys.abs() - 2.2).relu(), off * self.zmask)
         trip = (self.phys.abs() > 2.6).any(1)
-        newtrip = trip & (~self.dead)
-        self.dead = self.dead | trip
+        newtrip = trip & (~prev_dead)
+        self.dead = prev_dead | trip
+        self.last_max_viol = viol_vec.amax(dim=1) * active
+        self.last_any_viol = ((viol_vec > 0.0).any(dim=1) | trip) & (~prev_dead)
+        self.last_econ_cost = torch.zeros_like(active)
         cost = loss * active + 0.5 * newtrip.float() + self.dead.float() * 3.0
 
         if t + 1 == self.steps // 3:
@@ -537,497 +570,7 @@ class Field:
 
 
 # ===========================================================================
-# 2. ThermalNetwork: Multi-zone shared-cooling energy balance (C=2z, M=3z+1)
-# ===========================================================================
-class ThermalNetwork:
-    """Procedural energy balances for multi-zone thermal loads & a shared cooling header.
-
-    For `z >= 2` zones: `C = 2z` (`[air_0..z-1, store_0..z-1]`), `M = 3z + 1`
-    (`[local_heat_0..z-1, cool_valve_0..z-1, store_heat_0..z-1, shared_speed]`).
-    Training sampler strictly restricts to `z in (2,3,4,5)` and non-tree topologies;
-    `tree` and `z >= 6` are held out for OOD structural & scale evaluation.
-    """
-
-    fork = _fork_env
-
-    def __init__(
-        self,
-        cfg: Any,
-        b: int,
-        z: int,
-        seed: int,
-        device: Any,
-        steps: int,
-        topology: str = "line",
-        mode: str = "mixed",
-        prior: str = "full",
-        stress: bool = False,
-    ) -> None:
-        if z < 2 or topology not in ALL_NET_TOPOLOGIES:
-            raise ValueError(f"Invalid thermal network z={z}, topology={topology!r}")
-        if mode not in NET_MODES or prior not in PRIORS:
-            raise ValueError(f"Invalid mode={mode!r} or prior={prior!r}")
-        if b < 1 or steps < 1:
-            raise ValueError("b and steps must be positive integers")
-
-        dev = torch.device(device)
-        self.b = int(b)
-        self.n = int(z)
-        self.c = c = 2 * self.n
-        self.m = m = 3 * self.n + 1
-        self.steps = int(steps)
-        self.dev = device
-        self.groups = 1
-        self.topology = topology
-        self.mode = mode
-        self.stress = bool(stress)
-        self.w = int(cfg.window) * (1 + int(cfg.archive))
-
-        g = torch.Generator(device=dev).manual_seed(int(seed))
-
-        def u(*shape: int) -> torch.Tensor:
-            return torch.rand(shape, generator=g, device=dev, dtype=torch.float32)
-
-        def zero(*shape: int) -> torch.Tensor:
-            return torch.zeros(shape, device=dev, dtype=torch.float32)
-
-        self.dt = 5.0 + 10.0 * u(self.b)
-        self.air_cap = 85.0 + 150.0 * u(self.b, self.n)
-        self.mass_cap = 145.0 + 340.0 * u(self.b, self.n)
-        self.ka = 0.22 + 0.37 * u(self.b, self.n)
-        self.km = 0.11 + 0.26 * u(self.b, self.n)
-        self.kx = 0.16 + 0.26 * u(self.b, self.n)
-        self.L = _build_laplacian(self.b, self.n, topology, u, 0.045, 0.085, dev)
-
-        self.air = zero(self.b, self.n)
-        self.mass = zero(self.b, self.n)
-        self.q = zero(self.b, m)
-        self.a = zero(self.b, m)
-        self.mob = zero(self.b, m) + 1.0
-        self.rate = (0.007 + 0.009 * u(self.b, m)) * self.dt[:, None]
-        self.can_read = (u(self.b, m) > 0.23).float()
-        inner = (u(self.b, m) < 0.5).float() if mode == "mixed" else (zero(self.b, m) + float(mode == "inner"))
-        self.response = 1.0 - inner * torch.exp(-self.dt[:, None] / (15.0 + 34.0 * u(self.b, m)))
-        self.role = 1.0 - 0.5 * inner
-        self.dead = torch.zeros(self.b, device=dev, dtype=torch.bool)
-        self.nominal = 1.06 + 0.15 * u(self.b, 1)
-        self.avail = self.nominal.clone()
-        self.fault = zero(self.b, m)
-        self.fault[:, self.n : 2 * self.n] = (u(self.b, self.n) < 0.3).float()
-        self.load = zero(self.b, self.n)
-        self.heat = 0.18 + 0.23 * u(self.b, self.n)
-
-        self.target = zero(self.b, c)
-        self.goal1 = (u(self.b, c) - 0.5) * 0.68
-        self.goal2 = (u(self.b, c) - 0.5) * 0.64
-        self.zmask = zero(self.b, c)
-        self.zmask[:, self.n :] = 1.0
-        self.weight = 1.0 - 0.60 * self.zmask
-        cm = zero(self.b, c)
-        mm = zero(self.b, m)
-        self.spec = torch.cat(
-            (
-                torch.stack((cm - 2.0, cm + 2.0, cm + 0.15, self.weight, self.zmask, cm), dim=-1),
-                torch.stack((mm - 1.0, mm + 1.0, self.rate, mm + 0.022, mm, mm), dim=-1),
-            ),
-            dim=1,
-        )
-
-        # Only local signs are disclosed; remote valves steal cooling when header binds.
-        sgn = zero(self.b, c, m)
-        for j in range(self.n):
-            for i in (j, self.n + j):
-                sgn[:, i, j] = 1.0
-                sgn[:, i, self.n + j] = -1.0
-                sgn[:, i, 2 * self.n + j] = 1.0
-        known = (sgn != 0).float()
-        visibility = u(self.b, c, m)
-        if prior == "none":
-            known.zero_()
-        elif prior == "mixed":
-            known = known * (visibility < 0.65).float()
-        self.prior = torch.stack((torch.ones_like(known), sgn * known, known), dim=-1)
-
-        self.limit = zero(self.b, 1) + 1.0
-        self.phys = zero(self.b, c)
-        self.y = zero(self.b, c)
-        self.snap = zero(self.b, c + m, F_REC)
-        self.snap[:, :, 1] = 1.0
-        self.snap[:, c:, 5] = self.can_read
-        self.snap[:, c:, 7:9] = 1.0
-        self.snap[:, c:, 9] = self.role
-        self.noise = torch.randn(self.b, self.w + self.steps + 1, c, device=dev, generator=g) * 0.005
-        self.hist = zero(self.b, self.w + 1, c + m, F_REC)
-
-        self._record(self.q, 0)
-        self.hist[:, 0] = self.snap
-        plateaus = u(self.b, self.w // 13 + 1, m) - 0.5
-        for i in range(self.w):
-            f = ((plateaus[:, i // 13] - self.q) / self.rate).clamp(-1.0, 1.0)
-            self._flow(f)
-            self._record(f, i + 1)
-            self.hist[:, i + 1] = self.snap
-
-        self.time = 0
-        self.target = self.goal1
-        self.snap[:, :c, 3] = self.target
-        self.hist[:, -1] = self.snap
-        self.dead.zero_()
-
-        self.archive: torch.Tensor | None = None
-        if cfg.archive:
-            self.archive = self.hist[:, None, : cfg.window + 1].clone()
-            self.hist = self.hist[:, -cfg.window - 1 :].clone()
-
-    def _flow(self, f: torch.Tensor) -> None:
-        n = self.n
-        self.q = (self.q + self.rate * f * self.mob).clamp(-1.0, 1.0)
-        self.a = self.a + self.response * (self.q - self.a)
-        h, v, w, p = self.a.split([n, n, n, 1], dim=-1)
-        desired = 1.0 + 0.84 * v
-        supply = self.avail * (1.0 + 0.34 * p) * n
-        self.limit = torch.minimum(torch.ones_like(supply), supply / desired.sum(dim=-1, keepdim=True).clamp_min(1e-4))
-        delivered = desired * self.limit
-        conv = self.kx * (self.air - self.mass)
-        between = torch.bmm(self.L, self.air[:, :, None]).squeeze(-1)
-        heat = 0.58 * h + 0.48 - 0.48 * delivered * (1.0 + 0.18 * self.air) + self.load
-        in_air = heat + between - self.ka * self.air - conv
-        in_mass = 0.37 * w - self.km * self.mass + conv
-        self.air = self.air + self.dt[:, None] * in_air / self.air_cap
-        self.mass = self.mass + self.dt[:, None] * in_mass / self.mass_cap
-
-    def _record(self, req: torch.Tensor, t: int) -> None:
-        self.phys = torch.cat((self.air, self.mass), dim=1)
-        self.y = self.phys + self.noise[:, t]
-        self.snap[:, : self.c, 0] = self.y
-        self.snap[:, : self.c, 3] = self.target
-        self.snap[:, self.c :, 0] = self.q
-        self.snap[:, self.c :, 3] = req
-        self.snap[:, self.c :, 4] = (self.q - self.a) * self.can_read
-        self.snap[:, self.c :, 6] = (self.q.abs() > 0.999) * self.q.sign() * self.can_read
-        self.snap[:, self.c :, 8] = self.mob
-
-    def step(self, action: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Advance one thermal control tick in FP32 with zero CPU syncs."""
-        act = action.to(dtype=torch.float32)
-        active = (~self.dead).float()
-        req = act * active[:, None] * self.mob
-        old = self.a
-        q0 = self.q
-        self._flow(req)
-
-        e = torch.cat((self.air, self.mass), dim=-1) - self.target
-        off = (e.abs() - 0.15 * self.zmask).relu()
-        travel = (self.a - old).abs()
-        move = (self.q - q0).abs()
-        loss = (
-            (self.weight * off.square()).mean(1)
-            + 0.022 * (travel / self.rate).square().mean(1)
-            + 0.018 * (move / self.rate).mean(1)
-        )
-        bad = (self.air.abs() > (1.45 if self.stress else 2.0)).any(1)
-        trip = (~self.dead) & bad
-        self.dead = self.dead | bad
-        cost = loss * active + 0.5 * trip.float() + 3.0 * self.dead.float()
-
-        self.time += 1
-        if self.time == self.steps // 4:
-            self.avail = self.nominal * (0.47 if self.stress else 0.78)
-            self.load = self.heat * (2.0 if self.stress else 1.0)
-            self.mob = 1.0 - self.fault
-        if self.time == self.steps // 2:
-            self.target = self.goal2
-        if self.time == (self.steps * 3) // 4:
-            self.avail = self.nominal.clone()
-            self.mob = torch.ones_like(self.mob)
-            self.load = torch.zeros_like(self.load)
-
-        self._record(req, self.w + self.time)
-        metrics = torch.stack(
-            (
-                off.mean(1) * active,
-                travel.sum(1) * active,
-                trip.float(),
-                active,
-                (e.abs() <= 0.15).float().mean(1) * active,
-                move.sum(1) * active,
-            ),
-            dim=-1,
-        )
-        return cost, metrics
-
-
-# ===========================================================================
-# 3. HeaderBufferNetwork: Multi-unit inventory/buffer + heat-exchange cascade
-#    sharing a constrained utility header (C=2z, M=2z+1)
-# ===========================================================================
-class HeaderBufferNetwork:
-    """Compositional multi-unit buffer-tank + heat-exchange network on a shared header.
-
-    For `z >= 2` interconnected process units:
-        - `C = 2z`: tracked outlet qualities `x_0..z-1` (`zmask=0`) + zone-controlled
-          normalized buffer levels `l_0..z-1 = (h - 1.0) / 0.5` (`zmask=1`).
-        - `M = 2z + 1`: local feed/steam valves `u_0..z-1` (drawing from the shared
-          constrained utility header), local discharge/trim valves `r_0..z-1`, and
-          shared utility header pressure/supply setpoint `p`.
-
-    Physics enforces:
-        - Strict positivity of buffer holdups `h > 0` with Torricelli `sqrt(h)` outflow.
-        - Exact header supply conservation `sum(f_in) <= Q_cap` (cross-unit stealing
-          under header binding).
-        - Exact mass & enthalpy conservation on inter-unit recycle edges (`1^T L = 0`).
-        - Realistic direct vs inner-loop `q`/`a` actuator dynamics.
-
-    Training sampler strictly restricts to `z in (2,3,4,5)` and non-tree topologies;
-    `tree` and `z >= 6` are held out for OOD evaluation.
-    """
-
-    fork = _fork_env
-
-    def __init__(
-        self,
-        cfg: Any,
-        b: int,
-        z: int,
-        seed: int,
-        device: Any,
-        steps: int,
-        topology: str = "line",
-        mode: str = "mixed",
-        prior: str = "full",
-        stress: bool = False,
-    ) -> None:
-        if z < 2 or topology not in ALL_NET_TOPOLOGIES:
-            raise ValueError(f"Invalid header-buffer network z={z}, topology={topology!r}")
-        if mode not in NET_MODES or prior not in PRIORS:
-            raise ValueError(f"Invalid mode={mode!r} or prior={prior!r}")
-        if b < 1 or steps < 1:
-            raise ValueError("b and steps must be positive integers")
-
-        dev = torch.device(device)
-        self.b = int(b)
-        self.n = int(z)
-        self.c = c = 2 * self.n
-        self.m = m = 2 * self.n + 1
-        self.steps = int(steps)
-        self.dev = device
-        self.groups = 1
-        self.topology = topology
-        self.mode = mode
-        self.stress = bool(stress)
-        self.w = int(cfg.window) * (1 + int(cfg.archive))
-
-        g = torch.Generator(device=dev).manual_seed(int(seed))
-
-        def u(*shape: int) -> torch.Tensor:
-            return torch.rand(shape, generator=g, device=dev, dtype=torch.float32)
-
-        def zero(*shape: int) -> torch.Tensor:
-            return torch.zeros(shape, device=dev, dtype=torch.float32)
-
-        self.dt = 3.0 + 7.0 * u(self.b)
-        self.area = 20.0 + 35.0 * u(self.b, self.n)
-        self.tau_x = 18.0 + 32.0 * u(self.b, self.n)
-        self.k_in = 0.55 + 0.30 * u(self.b, self.n)
-        self.k_trim = 0.75 + 0.30 * u(self.b, self.n)
-        self.k_loss = 0.45 + 0.35 * u(self.b, self.n)
-        self.k_hx = 0.15 + 0.20 * u(self.b, self.n)
-
-        # Mass-conserving hydraulic and enthalpy-conserving recycle Laplacians.
-        self.L_h = _build_laplacian(self.b, self.n, topology, u, 0.06, 0.10, dev)
-        self.L_x = _build_laplacian(self.b, self.n, topology, u, 0.05, 0.09, dev)
-
-        # Physical states: positive holdup h (nominal 1.0) and quality deviation x (nominal 0.0).
-        self.h = zero(self.b, self.n) + 1.0
-        self.x = zero(self.b, self.n)
-        self.q = zero(self.b, m)
-        self.a = zero(self.b, m)
-        self.mob = zero(self.b, m) + 1.0
-        self.rate = ((0.012 + 0.014 * u(self.b, m)) * self.dt[:, None]).clamp(0.06, 0.32)
-        self.can_read = (u(self.b, m) > 0.20).float()
-        inner = (u(self.b, m) < 0.5).float() if mode == "mixed" else (zero(self.b, m) + float(mode == "inner"))
-        self.response = 1.0 - inner * torch.exp(-self.dt[:, None] / (10.0 + 25.0 * u(self.b, m)))
-        self.role = 1.0 - 0.5 * inner
-        self.dead = torch.zeros(self.b, device=dev, dtype=torch.bool)
-
-        self.nominal = 1.05 + 0.15 * u(self.b, 1)
-        self.avail = self.nominal.clone()
-        self.limit = zero(self.b, 1) + 1.0
-        self.fault = zero(self.b, m)
-        self.fault[:, : self.n] = (u(self.b, self.n) < 0.25).float()
-        self.demand_load = zero(self.b, self.n)
-        self.demand_base = 0.08 + 0.08 * u(self.b, self.n)
-        self.q_load = zero(self.b, self.n)
-        self.q_dist_base = 0.16 + 0.18 * u(self.b, self.n)
-
-        self.target = zero(self.b, c)
-        self.goal1 = torch.cat(((u(self.b, self.n) - 0.5) * 0.64, (u(self.b, self.n) - 0.5) * 0.48), dim=1)
-        self.goal2 = torch.cat(((u(self.b, self.n) - 0.5) * 0.60, (u(self.b, self.n) - 0.5) * 0.44), dim=1)
-        self.zmask = zero(self.b, c)
-        self.zmask[:, self.n :] = 1.0
-        self.weight = 1.0 - 0.55 * self.zmask
-        cm = zero(self.b, c)
-        mm = zero(self.b, m)
-        self.spec = torch.cat(
-            (
-                torch.stack((cm - 2.0, cm + 2.0, cm + 0.15, self.weight, self.zmask, cm), dim=-1),
-                torch.stack((mm - 1.0, mm + 1.0, self.rate, mm + 0.022, mm, mm), dim=-1),
-            ),
-            dim=1,
-        )
-
-        # Disclose only local valve directions; cross-unit recycle & shared header remain undisclosed.
-        # Local 2x2 Jacobian is strongly full-rank (condition number ~3):
-        #   - Cold feed valve j: cools outlet quality (-x_j) and fills buffer tank (+h_j)
-        #   - Reboiler/boiloff trim valve n+j: heats outlet quality (+x_j) and increases boiloff/drain (-h_j)
-        sgn = zero(self.b, c, m)
-        for j in range(self.n):
-            sgn[:, j, j] = -1.0
-            sgn[:, self.n + j, j] = 1.0
-            sgn[:, j, self.n + j] = 1.0
-            sgn[:, self.n + j, self.n + j] = -1.0
-        known = (sgn != 0).float()
-        visibility = u(self.b, c, m)
-        if prior == "none":
-            known.zero_()
-        elif prior == "mixed":
-            known = known * (visibility < 0.65).float()
-        self.prior = torch.stack((torch.ones_like(known), sgn * known, known), dim=-1)
-
-        self.phys = zero(self.b, c)
-        self.y = zero(self.b, c)
-        self.snap = zero(self.b, c + m, F_REC)
-        self.snap[:, :, 1] = 1.0
-        self.snap[:, c:, 5] = self.can_read
-        self.snap[:, c:, 7:9] = 1.0
-        self.snap[:, c:, 9] = self.role
-        self.noise = torch.randn(self.b, self.w + self.steps + 1, c, device=dev, generator=g) * 0.005
-        self.hist = zero(self.b, self.w + 1, c + m, F_REC)
-
-        self._record(self.q, 0)
-        self.hist[:, 0] = self.snap
-        plateaus = (u(self.b, self.w // 13 + 1, m) - 0.5) * 0.55
-        for i in range(self.w):
-            f = ((plateaus[:, i // 13] - self.q) / self.rate).clamp(-1.0, 1.0)
-            self._flow(f)
-            self._record(f, i + 1)
-            self.hist[:, i + 1] = self.snap
-
-        self.time = 0
-        self.target = self.goal1
-        self.snap[:, :c, 3] = self.target
-        self.hist[:, -1] = self.snap
-        self.dead.zero_()
-
-        self.archive: torch.Tensor | None = None
-        if cfg.archive:
-            self.archive = self.hist[:, None, : cfg.window + 1].clone()
-            self.hist = self.hist[:, -cfg.window - 1 :].clone()
-
-    def _flow(self, f: torch.Tensor) -> None:
-        n = self.n
-        self.q = (self.q + self.rate * f * self.mob).clamp(-1.0, 1.0)
-        self.a = self.a + self.response * (self.q - self.a)
-        u_feed, r_trim, p_hdr = self.a.split([n, n, 1], dim=-1)
-
-        # Shared utility header allocation: sum(f_in) <= Q_cap.
-        d_req = 1.0 + 0.65 * u_feed
-        q_cap = self.avail * (1.0 + 0.35 * p_hdr) * n
-        self.limit = torch.minimum(torch.ones_like(q_cap), q_cap / d_req.sum(dim=-1, keepdim=True).clamp_min(1e-4))
-        f_in = d_req * self.limit
-        c_out = 1.0 + 0.30 * r_trim
-
-        # 4 substeps for unconditional CFL stability across topologies and scale z.
-        sub_dt = 0.25 * self.dt[:, None]
-        for _ in range(4):
-            h_pos = self.h.clamp_min(0.02)
-            root_h = h_pos.sqrt()
-            f_out = c_out * root_h
-            inter_h = torch.bmm(self.L_h, root_h[:, :, None]).squeeze(-1)
-            inter_x = torch.bmm(self.L_x, self.x[:, :, None]).squeeze(-1)
-            dh = (f_in - f_out + inter_h - self.demand_load) / self.area
-            holdup_cap = self.tau_x * h_pos.clamp(0.4, 1.8)
-            dx = (
-                -self.k_in * (f_in - 1.0)
-                + self.k_trim * r_trim
-                - self.k_loss * self.x
-                + inter_x
-                + self.k_hx * (h_pos - 1.0)
-                + self.q_load
-            ) / holdup_cap
-            self.h = (self.h + sub_dt * dh).clamp(0.02, 2.50)
-            self.x = (self.x + sub_dt * dx).clamp(-4.0, 4.0)
-
-    def _record(self, req: torch.Tensor, t: int) -> None:
-        l_norm = (self.h - 1.0) / 0.50
-        self.phys = torch.cat((self.x, l_norm), dim=1)
-        self.y = self.phys + self.noise[:, t]
-        self.snap[:, : self.c, 0] = self.y
-        self.snap[:, : self.c, 3] = self.target
-        self.snap[:, self.c :, 0] = self.q
-        self.snap[:, self.c :, 3] = req
-        self.snap[:, self.c :, 4] = (self.q - self.a) * self.can_read
-        self.snap[:, self.c :, 6] = (self.q.abs() > 0.999) * self.q.sign() * self.can_read
-        self.snap[:, self.c :, 8] = self.mob
-
-    def step(self, action: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Advance one header-buffer control tick in FP32 with zero CPU syncs."""
-        act = action.to(dtype=torch.float32)
-        active = (~self.dead).float()
-        req = act * active[:, None] * self.mob
-        old = self.a
-        q0 = self.q
-        self._flow(req)
-
-        l_norm = (self.h - 1.0) / 0.50
-        e = torch.cat((self.x, l_norm), dim=-1) - self.target
-        off = (e.abs() - 0.15 * self.zmask).relu()
-        travel = (self.a - old).abs()
-        move = (self.q - q0).abs()
-        loss = (
-            (self.weight * off.square()).mean(1)
-            + 0.022 * (travel / self.rate).square().mean(1)
-            + 0.018 * (move / self.rate).mean(1)
-        )
-        x_lim = 1.45 if self.stress else 2.0
-        h_lo = 0.25 if self.stress else 0.15
-        h_hi = 1.75 if self.stress else 1.85
-        bad = (self.x.abs() > x_lim).any(1) | (self.h < h_lo).any(1) | (self.h > h_hi).any(1)
-        trip = (~self.dead) & bad
-        self.dead = self.dead | bad
-        cost = loss * active + 0.5 * trip.float() + 3.0 * self.dead.float()
-
-        self.time += 1
-        if self.time == self.steps // 4:
-            self.avail = self.nominal * (0.68 if self.stress else 0.84)
-            self.demand_load = self.demand_base * (1.45 if self.stress else 1.0)
-            self.q_load = self.q_dist_base * (1.75 if self.stress else 1.0)
-            self.mob = 1.0 - self.fault
-        if self.time == self.steps // 2:
-            self.target = self.goal2
-        if self.time == (self.steps * 3) // 4:
-            self.avail = self.nominal.clone()
-            self.mob = torch.ones_like(self.mob)
-            self.demand_load = torch.zeros_like(self.demand_load)
-            self.q_load = torch.zeros_like(self.q_load)
-
-        self._record(req, self.w + self.time)
-        metrics = torch.stack(
-            (
-                off.mean(1) * active,
-                travel.sum(1) * active,
-                trip.float(),
-                active,
-                (e.abs() <= 0.15).float().mean(1) * active,
-                move.sum(1) * active,
-            ),
-            dim=-1,
-        )
-        return cost, metrics
-
-
-# ===========================================================================
-# 4. 5-Category Training Ticket Sampler & Factory
+# 2. Training Ticket Sampler (`v4_balanced` & `v42_full`) & Factory
 # ===========================================================================
 def _choose_prior(rng: random.Random, progress: float, blind_boost: bool = False) -> str:
     if progress < 0.08:
@@ -1039,6 +582,242 @@ def _choose_prior(rng: random.Random, progress: float, blind_boost: bool = False
     return rng.choices(PRIORS, weights=weights, k=1)[0]
 
 
+def _make_compositional_ticket(
+    rng: random.Random,
+    fam: str,
+    z: int,
+    progress: float,
+    env_seed: int,
+    *,
+    category: str = "compositional",
+    stress_prob: float = 0.50,
+) -> dict[str, Any]:
+    if fam not in COMPOSITIONAL_FAMILIES:
+        raise ValueError(f"Unsupported compositional family: {fam!r}")
+    if z not in TRAIN_NET_Z:
+        raise ValueError(f"Training z={z} violates hard train/OOD split {TRAIN_NET_Z}")
+    topo = rng.choice(TRAIN_NET_TOPOLOGIES)
+    assert topo in TRAIN_NET_TOPOLOGIES and topo not in OOD_NET_TOPOLOGIES
+    mode = rng.choice(NET_MODES)
+    stress = rng.random() < stress_prob
+    prior = _choose_prior(rng, progress)
+    c, m = compositional_dims(fam, z)
+    return dict(
+        family=fam,
+        category=category,
+        c=c,
+        m=m,
+        z=z,
+        topology=topo,
+        mode=mode,
+        stress=stress,
+        prior=prior,
+        regime=f"{fam}_{topo}_{mode}{'_stress' if stress else ''}",
+        seed=env_seed,
+    )
+
+
+def _sample_v42_full(
+    rng: random.Random,
+    progress: float,
+    env_seed: int,
+    shapes_mode: str,
+) -> dict[str, Any]:
+    """Sample one ticket from Mercy's full 6-slice industrial training distribution (`v42_full`):
+
+      20% Single-loop & basic control (`PhysicalField` 1x1..2x2, randomized u_eq)
+      20% Arbitrary-dim MIMO & coupling (`PhysicalField` 4x3..48x20, randomized u_eq)
+      25% Compositional mechanistic (16% across all 5 families) + Hflash pretrain_suite ODEs (9%)
+      15% Direct-vs-SP & field anomalies (`PhysicalField` cascade/outage/stiction/zoh_quant/delayed_lab)
+      10% Economic dispatch, changeover, inventory & delayed quality (`PhysicalField` + `quality_inv` + `parallel_utility`)
+      10% Low-info, causal-confounding, wrong-archive & boundary-quiet drills (`wrong_archive_prob=0.25`)
+    """
+    u_cat = rng.random()
+
+    # Slice 1 (20%): Single-loop & basic control
+    if u_cat < 0.20:
+        c, m = rng.choices(((1, 1), (2, 1), (1, 2), (2, 2)), weights=(0.48, 0.14, 0.14, 0.24), k=1)[0]
+        reg = rng.choices(
+            ("ordinary", "slow", "long_deadtime", "long_deadtime_64", "inverse", "inventory", "multi_rate"),
+            weights=(0.22, 0.14, 0.13, 0.12, 0.13, 0.13, 0.13),
+            k=1,
+        )[0]
+        hist = rng.choices(HISTORIES, weights=(0.52, 0.06, 0.20, 0.07, 0.15), k=1)[0]
+        return dict(
+            family="physical_field",
+            category="single_loop",
+            c=c,
+            m=m,
+            regime=reg,
+            prior=_choose_prior(rng, progress),
+            history=hist,
+            randomize_u_eq=True,
+            wrong_archive_prob=0.0,
+            seed=env_seed,
+        )
+
+    # Slice 2 (20%): Arbitrary-dim MIMO & coupling
+    if u_cat < 0.40:
+        if shapes_mode == "micro":
+            c, m = rng.choices(((2, 2), (4, 3)), weights=(0.45, 0.55), k=1)[0]
+        else:
+            c, m = rng.choices(
+                ((4, 3), (8, 5), (12, 5), (24, 10), (48, 20)),
+                weights=(0.24, 0.24, 0.22, 0.18, 0.12),
+                k=1,
+            )[0]
+        reg = rng.choices(
+            ("coupled", "correlated", "shift", "zone", "outage", "ordinary", "slow"),
+            weights=(0.20, 0.13, 0.18, 0.15, 0.13, 0.12, 0.09),
+            k=1,
+        )[0]
+        hist = rng.choices(HISTORIES, weights=(0.48, 0.06, 0.16, 0.14, 0.16), k=1)[0]
+        return dict(
+            family="physical_field",
+            category="mimo",
+            c=c,
+            m=m,
+            regime=reg,
+            prior=_choose_prior(rng, progress, blind_boost=True),
+            history=hist,
+            randomize_u_eq=True,
+            wrong_archive_prob=0.0,
+            seed=env_seed,
+        )
+
+    # Slice 3 (25%): Compositional mechanistic (16%) + Hflash pretrain_suite ODEs (9%)
+    if u_cat < 0.56:
+        fam = rng.choices(
+            COMPOSITIONAL_FAMILIES,
+            weights=(0.24, 0.20, 0.20, 0.18, 0.18),
+            k=1,
+        )[0]
+        z_choices = (2, 3) if shapes_mode == "micro" else TRAIN_NET_Z
+        z = rng.choice(z_choices)
+        return _make_compositional_ticket(
+            rng, fam, z, progress, env_seed, category="compositional", stress_prob=0.50
+        )
+
+    if u_cat < 0.65:
+        if shapes_mode == "micro":
+            pool_names = tuple(p for p in HFLASH_PRETRAIN_PLANTS if HFLASH_PRETRAIN_DIMS[p][1] <= 6)
+            if not pool_names:
+                pool_names = HFLASH_PRETRAIN_PLANTS
+        else:
+            pool_names = HFLASH_PRETRAIN_PLANTS
+        plant_name = rng.choice(pool_names)
+        assert plant_name in _HFLASH_PRETRAIN_SET and plant_name not in FROZEN_EVAL_PLANTS
+        c, m = HFLASH_PRETRAIN_DIMS[plant_name]
+        hist = rng.choices(("mixed", "random", "pi", "quiet"), weights=(0.55, 0.20, 0.15, 0.10), k=1)[0]
+        return dict(
+            family="hflash_mech",
+            category="hflash_mech",
+            plant_name=plant_name,
+            c=c,
+            m=m,
+            regime=f"hflash_{plant_name}",
+            prior=_choose_prior(rng, progress),
+            history=hist,
+            seed=env_seed,
+        )
+
+    # Slice 4 (15%): Direct-vs-SP & field anomalies
+    if u_cat < 0.80:
+        if shapes_mode == "micro":
+            c, m = rng.choices(
+                ((1, 1), (2, 1), (1, 2), (2, 2), (4, 3)),
+                weights=(0.22, 0.12, 0.12, 0.27, 0.27),
+                k=1,
+            )[0]
+        else:
+            c, m = rng.choices(
+                ((1, 1), (2, 1), (1, 2), (2, 2), (4, 3), (8, 5)),
+                weights=(0.18, 0.10, 0.10, 0.22, 0.22, 0.18),
+                k=1,
+            )[0]
+        reg = rng.choices(
+            ("cascade", "outage", "stiction", "zoh_quant", "delayed_lab", "nonlinear"),
+            weights=(0.22, 0.18, 0.18, 0.16, 0.16, 0.10),
+            k=1,
+        )[0]
+        hist = rng.choices(HISTORIES, weights=(0.40, 0.06, 0.20, 0.08, 0.26), k=1)[0]
+        return dict(
+            family="physical_field",
+            category="direct_sp_anomaly",
+            c=c,
+            m=m,
+            regime=reg,
+            prior=_choose_prior(rng, progress, blind_boost=True),
+            history=hist,
+            randomize_u_eq=True,
+            wrong_archive_prob=0.0,
+            seed=env_seed,
+        )
+
+    # Slice 5 (10%): Economic dispatch, changeover, inventory & delayed quality
+    if u_cat < 0.90:
+        if rng.random() < 0.60:
+            if shapes_mode == "micro":
+                c, m = rng.choices(((2, 1), (2, 2), (4, 3)), weights=(0.20, 0.40, 0.40), k=1)[0]
+            else:
+                c, m = rng.choices(
+                    ((2, 1), (2, 2), (4, 3), (8, 5), (12, 5)),
+                    weights=(0.14, 0.24, 0.26, 0.20, 0.16),
+                    k=1,
+                )[0]
+            reg = rng.choices(
+                ("econ_dispatch", "shift", "zone", "inventory"),
+                weights=(0.40, 0.20, 0.20, 0.20),
+                k=1,
+            )[0]
+            hist = rng.choices(HISTORIES, weights=(0.48, 0.06, 0.22, 0.10, 0.14), k=1)[0]
+            return dict(
+                family="physical_field",
+                category="econ_quality",
+                c=c,
+                m=m,
+                regime=reg,
+                prior=_choose_prior(rng, progress),
+                history=hist,
+                randomize_u_eq=True,
+                wrong_archive_prob=0.0,
+                econ_pricing=(reg == "econ_dispatch"),
+                seed=env_seed,
+            )
+        fam = rng.choice(("quality_inv", "parallel_utility"))
+        z_choices = (2, 3) if shapes_mode == "micro" else TRAIN_NET_Z
+        z = rng.choice(z_choices)
+        return _make_compositional_ticket(
+            rng, fam, z, progress, env_seed, category="econ_quality", stress_prob=0.45
+        )
+
+    # Slice 6 (10%): Low-info, causal-confounding, wrong-archive & boundary-quiet drills
+    c, m = rng.choices(((1, 1), (2, 1), (1, 2), (2, 2), (4, 3)), weights=(0.36, 0.12, 0.12, 0.22, 0.18), k=1)[0]
+    drill = rng.choices(("quiet", "boundary_quiet", "confound", "low_info"), weights=(0.22, 0.28, 0.30, 0.20), k=1)[0]
+    if drill == "quiet":
+        reg, hist, prior = "quiet", "quiet", _choose_prior(rng, progress)
+    elif drill == "boundary_quiet":
+        reg, hist, prior = "boundary_quiet", "quiet", _choose_prior(rng, progress)
+    elif drill == "confound":
+        reg = rng.choice(("ordinary", "coupled", "slow", "inverse"))
+        hist = "confounded_pi"
+        prior = _choose_prior(rng, progress, blind_boost=True)
+    else:
+        reg, hist, prior = "ordinary", "quiet", "none"
+    return dict(
+        family="physical_field",
+        category="calm_confound",
+        c=c,
+        m=m,
+        regime=reg,
+        prior=prior,
+        history=hist,
+        randomize_u_eq=True,
+        wrong_archive_prob=0.25,
+        seed=env_seed,
+    )
+
+
 def sample_ticket(
     seed: int,
     step: int,
@@ -1047,17 +826,18 @@ def sample_ticket(
     mix_profile: str = "v4_balanced",
     fixed: str = "",
 ) -> tuple[dict[str, Any], int]:
-    """Deterministically sample a 5-category training ticket and exploration noise seed.
+    """Deterministically sample a training ticket and exploration noise seed.
 
-    Enforces hard train/OOD and seed-band isolation:
+    Enforces hard train/OOD, zero-leakage, and seed-band isolation:
         - `desc["seed"]` and `action_seed` are strictly in `[M4_TRAIN_SEED_MIN, M4_TRAIN_SEED_MAX]`.
-        - Compositional networks (`thermal`, `header`) ONLY sample `z in (2,3,4,5)` and
+        - Compositional networks ONLY sample `z in (2,3,4,5)` and
           `topology in ('line', 'ring', 'star', 'islands')` (NEVER `tree`, NEVER `z >= 6`).
+        - `hflash_mech` ONLY samples plants in `HFLASH_PRETRAIN_PLANTS` (NEVER frozen eval plants).
         - Never samples held-out evaluation families (`IndependentTanks`, `PairRig`).
     """
     if shapes_mode not in ("micro", "mixed", "siso"):
         raise ValueError(f"Unsupported shapes_mode: {shapes_mode!r}")
-    if mix_profile not in ("v4_balanced", "synth_only", "field_only"):
+    if mix_profile not in ("v4_balanced", "v42_full", "synth_only", "field_only"):
         raise ValueError(f"Unsupported mix_profile: {mix_profile!r}")
 
     rng = random.Random(int(seed) * 1_000_003 + int(step))
@@ -1068,39 +848,38 @@ def sample_ticket(
     # Fixed-shape debug / compile mode.
     if fixed:
         if ":" in fixed:
-            fam, z_str = fixed.split(":", 1)
-            z = int(z_str)
-            if fam not in ("thermal", "header"):
+            fam, arg_str = fixed.split(":", 1)
+            if fam == "hflash":
+                plant_name = arg_str.strip()
+                if plant_name in FROZEN_EVAL_PLANTS or plant_name not in _HFLASH_PRETRAIN_SET:
+                    raise ValueError(f"Forbidden or unknown fixed hflash plant: {plant_name!r}")
+                c, m = HFLASH_PRETRAIN_DIMS[plant_name]
+                desc = dict(
+                    family="hflash_mech",
+                    category="hflash_mech",
+                    plant_name=plant_name,
+                    c=c,
+                    m=m,
+                    regime=f"hflash_{plant_name}",
+                    prior=_choose_prior(rng, progress),
+                    history="mixed",
+                    seed=env_seed,
+                )
+                return desc, action_seed
+            z = int(arg_str)
+            if fam not in COMPOSITIONAL_FAMILIES:
                 raise ValueError(f"Unsupported fixed family: {fixed!r}")
-            if z not in TRAIN_NET_Z:
-                raise ValueError(f"Training z={z} violates hard train/OOD split {TRAIN_NET_Z}")
-            topo = rng.choice(TRAIN_NET_TOPOLOGIES)
-            mode = rng.choice(NET_MODES)
-            stress = rng.random() < 0.5
-            prior = _choose_prior(rng, progress)
-            c, m = (2 * z, 3 * z + 1) if fam == "thermal" else (2 * z, 2 * z + 1)
-            desc = dict(
-                family=fam,
-                category="compositional",
-                c=c,
-                m=m,
-                z=z,
-                topology=topo,
-                mode=mode,
-                stress=stress,
-                prior=prior,
-                regime=f"{fam}_{topo}_{mode}{'_stress' if stress else ''}",
-                seed=env_seed,
-            )
+            desc = _make_compositional_ticket(rng, fam, z, progress, env_seed)
             return desc, action_seed
         c_str, m_str = fixed.lower().split("x", 1)
         c, m = int(c_str), int(m_str)
-        reg = rng.choice(REGIMES)
+        use_phys = mix_profile == "v42_full"
+        reg = rng.choice(PHYSICAL_REGIMES if use_phys else REGIMES)
         hist = "quiet" if reg in ("quiet", "boundary_quiet") else rng.choices(
             HISTORIES, weights=(0.52, 0.08, 0.16, 0.08, 0.16), k=1
         )[0]
         desc = dict(
-            family="field",
+            family="physical_field" if use_phys else "field",
             category="single_loop" if (c <= 2 and m <= 2) else "mimo",
             c=c,
             m=m,
@@ -1109,27 +888,52 @@ def sample_ticket(
             history=hist,
             seed=env_seed,
         )
+        if use_phys:
+            desc["randomize_u_eq"] = True
         return desc, action_seed
 
     # Field-only / synth-only ablation profiles, or SISO-only mode.
     if mix_profile in ("field_only", "synth_only") or shapes_mode == "siso":
+        use_phys = mix_profile == "v42_full"
         if shapes_mode == "siso":
             c, m = (1, 1)
-            reg_pool = (
-                "ordinary",
-                "ordinary",
-                "slow",
-                "long_deadtime",
-                "inverse",
-                "inventory",
-                "nonlinear",
-                "cascade",
-                "outage",
-                "quiet",
-                "boundary_quiet",
-                "shift",
-                "zoh_quant",
-                "stiction",
+            reg_pool: tuple[str, ...] = (
+                (
+                    "ordinary",
+                    "ordinary",
+                    "slow",
+                    "long_deadtime",
+                    "long_deadtime_64",
+                    "multi_rate",
+                    "inverse",
+                    "inventory",
+                    "nonlinear",
+                    "cascade",
+                    "outage",
+                    "quiet",
+                    "boundary_quiet",
+                    "shift",
+                    "zoh_quant",
+                    "stiction",
+                    "delayed_lab",
+                )
+                if use_phys
+                else (
+                    "ordinary",
+                    "ordinary",
+                    "slow",
+                    "long_deadtime",
+                    "inverse",
+                    "inventory",
+                    "nonlinear",
+                    "cascade",
+                    "outage",
+                    "quiet",
+                    "boundary_quiet",
+                    "shift",
+                    "zoh_quant",
+                    "stiction",
+                )
             )
         elif shapes_mode == "micro":
             c, m = rng.choices(SHAPES[:5], weights=(0.35, 0.10, 0.10, 0.27, 0.18), k=1)[0]
@@ -1145,7 +949,7 @@ def sample_ticket(
             hist = rng.choices(HISTORIES, weights=(0.50, 0.08, 0.17, 0.08, 0.17), k=1)[0]
             cat = "single_loop" if (c <= 2 and m <= 2) else "mimo"
         desc = dict(
-            family="field",
+            family="physical_field" if use_phys else "field",
             category=cat,
             c=c,
             m=m,
@@ -1154,10 +958,17 @@ def sample_ticket(
             history=hist,
             seed=env_seed,
         )
+        if use_phys:
+            desc["randomize_u_eq"] = True
+        return desc, action_seed
+
+    # Full M.4.2 6-slice industrial training distribution.
+    if mix_profile == "v42_full":
+        desc = _sample_v42_full(rng, progress, env_seed, shapes_mode)
         return desc, action_seed
 
     # ------------------------------------------------------------------
-    # Default M.4 from-scratch 5-category balanced mix ("v4_balanced"):
+    # Legacy M.4 5-category balanced mix ("v4_balanced", 100% preserved):
     #   22% Single-loop
     #   18% Complex dynamics & anomalies
     #   25% Multivariable MIMO
@@ -1167,7 +978,6 @@ def sample_ticket(
     u_cat = rng.random()
 
     if u_cat < 0.22:
-        # Category 1 (~22%): Single-loop & small-loop precision (prevents regression vs PI).
         c, m = rng.choices(((1, 1), (2, 1), (1, 2), (2, 2)), weights=(0.50, 0.15, 0.15, 0.20), k=1)[0]
         reg = rng.choices(
             (
@@ -1200,7 +1010,6 @@ def sample_ticket(
         return desc, action_seed
 
     if u_cat < 0.40:
-        # Category 2 (~18%): Complex dynamics & industrial anomalies.
         shape_pool = ((1, 1), (2, 1), (1, 2), (2, 2), (4, 3)) if shapes_mode == "micro" else (
             (1, 1), (2, 1), (1, 2), (2, 2), (4, 3), (8, 5)
         )
@@ -1227,7 +1036,6 @@ def sample_ticket(
         return desc, action_seed
 
     if u_cat < 0.65:
-        # Category 3 (~25%): Multivariable MIMO scale & coupling.
         if shapes_mode == "micro":
             c, m = rng.choices(((2, 2), (4, 3)), weights=(0.45, 0.55), k=1)[0]
         else:
@@ -1255,32 +1063,12 @@ def sample_ticket(
         return desc, action_seed
 
     if u_cat < 0.90:
-        # Category 4 (~25%): Compositional mechanistic networks from scratch.
-        #   ~15% ThermalNetwork (0.65..0.80) + ~10% HeaderBufferNetwork (0.80..0.90)
         fam = "thermal" if u_cat < 0.80 else "header"
         z_choices = (2, 3) if shapes_mode == "micro" else TRAIN_NET_Z
         z = rng.choice(z_choices)
-        topo = rng.choice(TRAIN_NET_TOPOLOGIES)
-        mode = rng.choice(NET_MODES)
-        stress = rng.random() < 0.50
-        prior = _choose_prior(rng, progress)
-        c, m = (2 * z, 3 * z + 1) if fam == "thermal" else (2 * z, 2 * z + 1)
-        desc = dict(
-            family=fam,
-            category="compositional",
-            c=c,
-            m=m,
-            z=z,
-            topology=topo,
-            mode=mode,
-            stress=stress,
-            prior=prior,
-            regime=f"{fam}_{topo}_{mode}{'_stress' if stress else ''}",
-            seed=env_seed,
-        )
+        desc = _make_compositional_ticket(rng, fam, z, progress, env_seed, category="compositional")
         return desc, action_seed
 
-    # Category 5 (~10%): Calm, boundary-quiet, uninformative-history & causal-confounding drills.
     c, m = rng.choices(((1, 1), (2, 1), (1, 2), (2, 2), (4, 3)), weights=(0.38, 0.12, 0.12, 0.22, 0.16), k=1)[0]
     drill = rng.choices(("quiet", "boundary_quiet", "confound", "low_info"), weights=(0.25, 0.30, 0.30, 0.15), k=1)[0]
     if drill == "quiet":
@@ -1292,7 +1080,6 @@ def sample_ticket(
         hist = "confounded_pi"
         prior = _choose_prior(rng, progress, blind_boost=True)
     else:
-        # Uninformative quiet prehistory with unknown prior: teaches calibrated caution.
         reg, hist, prior = "ordinary", "quiet", "none"
     desc = dict(
         family="field",
@@ -1313,9 +1100,21 @@ def build_env(
     batch: int,
     steps: int,
     device: Any,
-) -> Field | ThermalNetwork | HeaderBufferNetwork:
+    archive_k: Optional[int] = None,
+) -> (
+    Field
+    | PhysicalField
+    | ThermalNetwork
+    | HeaderBufferNetwork
+    | HeatExchangerRecycleNet
+    | ParallelUtilityNetwork
+    | QualityInventoryNet
+    | HflashPretrainArena
+):
     """Construct a training arena environment from a ticket dict produced by `sample_ticket`."""
-    family = desc.get("family", "field")
+    family = str(desc.get("family", "field"))
+    k_arc = int(getattr(cfg, "archive", 0)) if archive_k is None else int(archive_k)
+
     if family == "field":
         return Field(
             cfg,
@@ -1329,9 +1128,31 @@ def build_env(
             prior=str(desc.get("prior", "full")),
             history=str(desc.get("history", "random")),
             rate=float(desc.get("rate", 0.22)),
+            archive_k=k_arc,
         )
-    if family == "thermal":
-        return ThermalNetwork(
+    if family == "physical_field":
+        wrong_p = float(desc.get("wrong_archive_prob", 0.0)) if k_arc >= 1 else 0.0
+        return PhysicalField(
+            cfg,
+            b=int(batch),
+            c=int(desc["c"]),
+            m=int(desc["m"]),
+            seed=int(desc["seed"]),
+            device=device,
+            regime=str(desc["regime"]),
+            steps=int(steps),
+            prior=str(desc.get("prior", "full")),
+            history=str(desc.get("history", "random")),
+            rate=float(desc.get("rate", 0.22)),
+            dt_override=desc.get("dt_override", None),
+            substeps=int(desc.get("substeps", 4)),
+            randomize_u_eq=bool(desc.get("randomize_u_eq", True)),
+            archive_k=k_arc,
+            wrong_archive_prob=wrong_p,
+        )
+    if family in COMPOSITIONAL_CLASSES:
+        cls = COMPOSITIONAL_CLASSES[family]
+        return cls(
             cfg,
             b=int(batch),
             z=int(desc["z"]),
@@ -1342,18 +1163,18 @@ def build_env(
             mode=str(desc.get("mode", "mixed")),
             prior=str(desc.get("prior", "full")),
             stress=bool(desc.get("stress", False)),
+            archive_k=k_arc,
         )
-    if family == "header":
-        return HeaderBufferNetwork(
+    if family == "hflash_mech":
+        return HflashPretrainArena(
             cfg,
             b=int(batch),
-            z=int(desc["z"]),
+            plant_name=str(desc["plant_name"]),
             seed=int(desc["seed"]),
             device=device,
             steps=int(steps),
-            topology=str(desc["topology"]),
-            mode=str(desc.get("mode", "mixed")),
             prior=str(desc.get("prior", "full")),
-            stress=bool(desc.get("stress", False)),
+            history=str(desc.get("history", "mixed")),
+            archive_k=k_arc,
         )
     raise ValueError(f"Unsupported training arena family: {family!r}")

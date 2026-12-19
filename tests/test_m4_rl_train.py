@@ -13,7 +13,13 @@ from aio.m4.arena import Field, ThermalNetwork
 from aio.m4.bench_suite import main as bench_main
 from aio.m4.core import DirectPolicy, M4Config, load_m4_actor, model_name, model_size
 from aio.m4.rl import _score_coeff, advantages, digest, roll, shared_update, update
-from aio.m4.train import effective_batch_micro, parse_args, train
+from aio.m4.train import (
+    _in_quiet_window,
+    _select_noise_hold,
+    effective_batch_micro,
+    parse_args,
+    train,
+)
 from monitoring.colab_job import _inspect_trusted_ckpt
 
 
@@ -82,11 +88,24 @@ def test_roll_replay_consistency_and_divergence_guard() -> None:
     env = Field(cfg, b=2, c=2, m=2, seed=77, device="cpu", regime="ordinary", steps=16, prior="full", history="random")
     ep = roll(net, env, steps=16, groups=2, seed=88, sigma=0.22, amp=False)
 
-    # Confirm digest fields are finite and properly shaped
+    # Confirm digest returns all 11 finite metrics with exact shape
     d = digest(ep)
-    assert set(d.keys()) == {"J", "iae", "travel", "trip", "live", "in_band", "cmd_travel"}
-    assert d["J"].shape == (4,)
-    assert torch.isfinite(d["J"]).all()
+    assert set(d.keys()) == {
+        "J",
+        "iae",
+        "travel",
+        "trip",
+        "live",
+        "in_band",
+        "cmd_travel",
+        "max_viol",
+        "max_viol_dur",
+        "recovery_steps",
+        "econ_cost",
+    }
+    for k, v in d.items():
+        assert v.shape == (4,), f"{k}: unexpected shape {v.shape}"
+        assert torch.isfinite(v).all(), f"{k}: non-finite values"
 
     # Verify exact shared-archive rollout vs naive unshared archive encoding
     env_ref = Field(cfg, b=2, c=2, m=2, seed=77, device="cpu", regime="ordinary", steps=16, prior="full", history="random")
@@ -394,3 +413,384 @@ def test_bench_suite_compare_update_and_profile_smoke(tmp_path: Path) -> None:
     prof_data = json.loads(prof_out.read_text(encoding="utf-8"))
     assert len(prof_data["rows"]) == 2
     assert all(r["status"] == "ok" and r["max_replay"] < 5e-4 for r in prof_data["rows"])
+
+
+def test_digest_11_metrics_exact_values_and_roll_extra_capture() -> None:
+    """Verify exact math of `max_viol`, `max_viol_dur`, `recovery_steps`, `econ_cost`, and `roll` extra capture."""
+    # 1) Exact synthetic check on 5 units across T=16 ticks (mid=8)
+    t = 16
+    scores = torch.zeros(5, t, 7, dtype=torch.float32)
+    extra = torch.zeros(5, t, 3, dtype=torch.float32)
+
+    # Unit 0: always in band -> recovery=0, no viol, econ=1.5/tick
+    scores[0, :, 5] = 1.0
+    extra[0, :, 2] = 1.5
+
+    # Unit 1: out of band 0..4, enters & stays in band 5..15 -> recovery=5; two viol streaks (len 2 and len 4) -> dur=4
+    scores[1, 5:, 5] = 1.0
+    extra[1, 1:3, 0] = torch.tensor([0.2, 0.9])
+    extra[1, 1:3, 1] = 1.0
+    extra[1, 6:10, 0] = torch.tensor([0.1, 0.3, 0.4, 0.2])
+    extra[1, 6:10, 1] = 1.0
+    extra[1, :, 2] = torch.arange(t, dtype=torch.float32)
+
+    # Unit 2: settled before mid (0..7 in band), upset at mid (8..10 out), recovers at 11..15 -> recovery=3
+    scores[2, :8, 5] = 1.0
+    scores[2, 11:, 5] = 1.0
+    extra[2, 8:11, 1] = 1.0  # any_viol only (max_viol=0) -> dur=3
+
+    # Unit 3: only 3 consecutive in-band ticks (never 4) -> unrecovered -> recovery=T=16
+    scores[3, 4:7, 5] = 1.0
+    scores[3, 10:13, 5] = 1.0
+
+    # Unit 4: never settles before mid, enters band at 10..15 -> recovery=10 (from start, NOT 2 from mid!)
+    scores[4, 10:, 5] = 1.0
+
+    d = digest({"scores": scores, "extra": extra})
+    assert len(d) == 11
+    assert torch.allclose(d["max_viol"], torch.tensor([0.0, 0.9, 0.0, 0.0, 0.0], dtype=torch.float64))
+    assert torch.allclose(d["max_viol_dur"], torch.tensor([0.0, 4.0, 3.0, 0.0, 0.0], dtype=torch.float64))
+    assert torch.allclose(d["recovery_steps"], torch.tensor([0.0, 5.0, 3.0, 16.0, 10.0], dtype=torch.float64))
+    assert torch.allclose(d["econ_cost"], torch.tensor([1.5, 7.5, 0.0, 0.0, 0.0], dtype=torch.float64))
+
+    # 2) Verify `roll()` captures env.last_max_viol / last_any_viol / last_econ_cost with zero syncs
+    torch.manual_seed(17)
+    cfg = _tiny_cfg(window=32, archive=1)
+    net = DirectPolicy(cfg)
+    env = Field(cfg, b=2, c=2, m=1, seed=33, device="cpu", regime="ordinary", steps=8, prior="full", history="random")
+    orig_step = env.step
+
+    def _wrapped_step(a: torch.Tensor):
+        cost, metrics = orig_step(a)
+        mask = torch.tensor([True, False, True, False][: cost.shape[0]])
+        env.last_max_viol = torch.where(mask, torch.full_like(cost, 0.42), torch.zeros_like(cost))
+        env.last_any_viol = mask
+        env.last_econ_cost = torch.full((cost.shape[0],), 0.25, dtype=torch.float32)
+        return cost, metrics
+
+    env.step = _wrapped_step  # type: ignore[method-assign]
+    ep = roll(net, env, steps=8, groups=2, seed=44, sigma=0.2, amp=False)
+    assert ep["extra"].shape == (4, 8, 3)
+    d_env = digest(ep)
+    assert torch.allclose(d_env["max_viol"], torch.tensor([0.42, 0.0, 0.42, 0.0], dtype=torch.float64), atol=1e-6)
+    assert torch.allclose(d_env["max_viol_dur"], torch.tensor([8.0, 0.0, 8.0, 0.0], dtype=torch.float64))
+    assert torch.allclose(d_env["econ_cost"], torch.full((4,), 0.25, dtype=torch.float64), atol=1e-6)
+
+
+def test_cvar_rloo_advantages_sign_unbiasedness_and_shared_parity() -> None:
+    """Frozen-threshold CVaR advantages preserve exact LOO zero-sum, correct tail sign, Stein unbiasedness, and shared_update parity."""
+    # 1) Exact LOO zero-sum and sign check on a 1-plant, G=4 group where fork 0 exceeds cvar_q
+    g, t = 4, 8
+    scores = torch.zeros(g, t, 7)
+    scores[0, :, 0] = 2.0  # episode_J = 2.0 > q=1.0 (tail offender)
+    scores[1, :, 0] = 0.5  # episode_J = 0.5 <= q=1.0
+    scores[2, :, 0] = 0.5
+    scores[3, :, 0] = 0.5
+    ep_s = {"scores": scores, "groups": g}
+
+    adv_base = advantages(ep_s)
+    adv_cvar = advantages(ep_s, cvar_q=1.0, cvar_coef=0.5)
+    # Exact zero-sum across siblings at every tick
+    assert torch.allclose(adv_cvar.sum(dim=0), torch.zeros(t), atol=1e-6)
+    # Offending fork 0 becomes strictly MORE negative; safe siblings become strictly MORE positive
+    assert (adv_cvar[0] < adv_base[0]).all()
+    assert (adv_cvar[1:] > adv_base[1:]).all()
+    # Exact analytical delta at every tick: tail_pen_0 = 0.5 * (2.0 - 1.0) * 8 = 4.0
+    # LOO delta for fork 0: -4.0 - 0 = -4.0; for each safe fork: 0 - (-4.0 / 3) = +4.0 / 3
+    assert torch.allclose(adv_cvar[0] - adv_base[0], torch.full((t,), -4.0), atol=1e-6)
+    assert torch.allclose(adv_cvar[1] - adv_base[1], torch.full((t,), 4.0 / 3.0), atol=1e-6)
+
+    # Disabled when cvar_q is None or cvar_coef == 0
+    assert torch.equal(advantages(ep_s, cvar_q=None, cvar_coef=0.5), adv_base)
+    assert torch.equal(advantages(ep_s, cvar_q=1.0, cvar_coef=0.0), adv_base)
+
+    # 2) Direct Monte Carlo Stein-lemma unbiasedness check on L(theta) = E[J + coef * relu(J - q)]
+    rng = torch.Generator().manual_seed(2027)
+    b, g_mc, t_mc = 3000, 4, 8
+    sigma, theta, y_star, q_thr, coef = 0.30, 0.25, 1.0, 0.65, 0.75
+    eps = torch.randn(b * g_mc, t_mc, 1, generator=rng)
+    z = theta + sigma * eps
+    c_tick = (z[..., 0] - y_star).square()
+    ep_j = c_tick.mean(dim=1)
+    # Exact pathwise derivative d/dtheta [J + coef * relu(J - q)] averaged over same samples
+    true_grad_mc = float(((1.0 + coef * (ep_j > q_thr).float())[:, None] * 2.0 * (z[..., 0] - y_star)).mean().item())
+
+    scores_mc = torch.zeros(b * g_mc, t_mc, 7)
+    scores_mc[:, :, 0] = c_tick
+    ep_mc = dict(scores=scores_mc, noise=eps, ok=torch.ones(b * g_mc, t_mc, 1), groups=g_mc, sigma=sigma, noise_hold=1)
+    adv_mc = advantages(ep_mc, cvar_q=q_thr, cvar_coef=coef)
+    est_grad = float(_score_coeff(ep_mc, adv_mc).sum().item())
+    assert abs(est_grad - true_grad_mc) < 0.12, f"CVaR Stein mismatch: est={est_grad:.4f} vs true={true_grad_mc:.4f}"
+
+    # 3) Exact FP32 gradient parity between `update` and `shared_update` with CVaR + grad_ckpt enabled
+    torch.manual_seed(777)
+    cfg_gc = M4Config(size="tiny", window=32, patch=8, refresh=8, fast=5, deadband=0.10, archive=1, grad_ckpt=True)
+    net = DirectPolicy(cfg_gc)
+    env = Field(cfg_gc, b=2, c=2, m=2, seed=808, device="cpu", regime="ordinary", steps=16, prior="mixed", history="random")
+    ep = roll(net, env, steps=16, groups=3, seed=909, sigma=0.25, amp=False)
+    # Pick a frozen threshold guaranteed to trigger on part of the batch
+    q_fixed = float(digest(ep)["J"].median().item())
+
+    n0, n1 = copy.deepcopy(net), copy.deepcopy(net)
+    o0 = torch.optim.AdamW(n0.parameters(), lr=3e-4)
+    o1 = torch.optim.AdamW(n1.parameters(), lr=3e-4)
+    m0 = update(n0, ep, o0, amp=False, clip=1e10, micro=4, cvar_q=q_fixed, cvar_coef=0.5)
+    m1 = shared_update(n1, ep, o1, amp=False, clip=1e10, micro=4, cvar_q=q_fixed, cvar_coef=0.5)
+    assert torch.isfinite(m0).all() and torch.isfinite(m1).all()
+    g0, g1 = _flat_grad(n0), _flat_grad(n1)
+    rel = float((g0 - g1).norm() / g0.norm().clamp_min(1e-12))
+    assert rel < 1e-5, f"CVaR + grad_ckpt update vs shared_update rel_grad={rel}"
+
+
+def test_quiet_hours_window_logic_and_train_integration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """Test `_in_quiet_window` across inside/outside/boundary/midnight-wrap AND train-loop checkpoint+sleep hook."""
+    # Empty spec disables quiet hours
+    assert _in_quiet_window((3, 0), "") is False
+    assert _in_quiet_window("03:00", "   ") is False
+
+    # Standard guomao quiet window "00:00-10:30"
+    assert _in_quiet_window((0, 0), "00:00-10:30") is True
+    assert _in_quiet_window("00:01", "00:00-10:30") is True
+    assert _in_quiet_window((5, 45), "00:00-10:30") is True
+    assert _in_quiet_window((10, 29), "00:00-10:30") is True
+    assert _in_quiet_window((10, 30), "00:00-10:30") is False
+    assert _in_quiet_window("15:00", "00:00-10:30") is False
+    assert _in_quiet_window((23, 59), "00:00-10:30") is False
+
+    # Midnight-wrapping window "23:00-10:30"
+    assert _in_quiet_window((22, 59), "23:00-10:30") is False
+    assert _in_quiet_window((23, 0), "23:00-10:30") is True
+    assert _in_quiet_window("23:59", "23:00-10:30") is True
+    assert _in_quiet_window((0, 0), "23:00-10:30") is True
+    assert _in_quiet_window("04:20", "23:00-10:30") is True
+    assert _in_quiet_window((10, 29), "23:00-10:30") is True
+    assert _in_quiet_window((10, 30), "23:00-10:30") is False
+    assert _in_quiet_window("18:00", "23:00-10:30") is False
+
+    # Malformed specs rejected
+    with pytest.raises(ValueError):
+        _in_quiet_window((1, 0), "bad-window-spec")
+    with pytest.raises(ValueError):
+        _in_quiet_window((25, 0), "00:00-10:30")
+
+    # Mocked quiet-hours trigger inside `train()` (zero real sleep!)
+    from datetime import datetime, timedelta, timezone
+    import aio.m4.train as train_mod
+
+    cst = timezone(timedelta(hours=8))
+    # Step 1: outside quiet window (12:00 CST) -> runs step 1
+    # Step 2: inside quiet window (02:15 CST) -> checkpoints step 1, sleeps once, wakes at 10:31 CST -> finishes step 2
+    clock_seq = iter([
+        datetime(2026, 12, 20, 12, 0, tzinfo=cst),
+        datetime(2026, 12, 20, 2, 15, tzinfo=cst),
+        datetime(2026, 12, 20, 10, 31, tzinfo=cst),
+    ])
+    sleep_calls: list[float] = []
+    monkeypatch.setattr(train_mod, "_now_cst", lambda: next(clock_seq))
+    monkeypatch.setattr(train_mod.time, "sleep", lambda sec: sleep_calls.append(float(sec)))
+
+    out_dir = tmp_path / "quiet_run"
+    res = train(
+        parse_args(
+            [
+                "--out", str(out_dir),
+                "--device", "cpu",
+                "--size", "tiny",
+                "--window", "32",
+                "--patch", "8",
+                "--refresh", "8",
+                "--fast", "5",
+                "--steps", "16",
+                "--batch", "2",
+                "--groups", "2",
+                "--micro", "8",
+                "--iters", "2",
+                "--save", "10",
+                "--log", "2",
+                "--eval-every", "0",
+                "--shapes", "micro",
+                "--seed", "41",
+                "--quiet-hours", "00:00-10:30",
+            ]
+        )
+    )
+    assert res["step"] == 2
+    assert sleep_calls == [60.0]
+    assert (out_dir / "last.pt").is_file()
+    stdout = capsys.readouterr().out
+    assert "[quiet-hours]" in stdout and "10:30 CST (0% GPU)" in stdout
+
+
+def test_v42_max_batch_16_and_noise_hold_choices() -> None:
+    """`--max-batch-16` / `--max-micro-16` caps N>=16, z>=4 compositional, and hflash_mech without affecting small shapes."""
+    args = parse_args(
+        [
+            "--batch", "32",
+            "--micro", "128",
+            "--max-batch-16", "16",
+            "--max-micro-16", "48",
+            "--max-batch-24", "12",
+            "--max-micro-24", "32",
+            "--max-batch-48", "8",
+            "--max-micro-48", "16",
+        ]
+    )
+    assert effective_batch_micro(args, {"c": 1, "m": 1}) == (32, 128)
+    assert effective_batch_micro(args, {"c": 8, "m": 5}) == (32, 128)  # N=13 < 16
+    assert effective_batch_micro(args, {"c": 12, "m": 5}) == (16, 48)  # N=17 >= 16
+    assert effective_batch_micro(args, {"family": "thermal", "z": 4}) == (16, 48)  # z>=4
+    assert effective_batch_micro(args, {"family": "hflash_mech", "c": 12, "m": 5}) == (16, 48)
+    assert effective_batch_micro(args, {"c": 24, "m": 10}) == (12, 32)
+    assert effective_batch_micro(args, {"c": 48, "m": 20}) == (8, 16)
+
+    # `_select_noise_hold` is deterministic and biases longer holds on long_deadtime vs quiet
+    choices = (1, 2, 4)
+    assert _select_noise_hold(77, 5, {"regime": "long_deadtime"}, 1, choices) == _select_noise_hold(
+        77, 5, {"regime": "long_deadtime"}, 1, choices
+    )
+    slow_mean = sum(_select_noise_hold(77, k, {"regime": "long_deadtime"}, 1, choices) for k in range(200)) / 200.0
+    quiet_mean = sum(_select_noise_hold(77, k, {"regime": "quiet"}, 1, choices) for k in range(200)) / 200.0
+    assert slow_mean > quiet_mean + 0.5
+
+
+def test_v42_grad_ckpt_noise_hold_choices_archive_k2_train_and_resume(tmp_path: Path) -> None:
+    """Tiny CPU train + `--resume` with `--grad-ckpt --noise-hold-choices 1,2 --archive-k 2 --cvar-coef 0.25`."""
+    common = [
+        "--device", "cpu",
+        "--size", "tiny",
+        "--r-dim", "64",
+        "--grad-ckpt",
+        "--archive-k", "2",
+        "--noise-hold-choices", "1,2",
+        "--cvar-coef", "0.25",
+        "--window", "32",
+        "--patch", "8",
+        "--refresh", "8",
+        "--fast", "5",
+        "--steps", "16",
+        "--batch", "2",
+        "--groups", "2",
+        "--micro", "8",
+        "--iters", "4",
+        "--save", "2",
+        "--log", "2",
+        "--eval-every", "2",
+        "--eval-batch", "2",
+        "--eval-steps", "16",
+        "--shapes", "micro",
+        "--seed", "123",
+        "--shared",
+    ]
+
+    full_dir = tmp_path / "v42_full"
+    res_dir = tmp_path / "v42_resumed"
+
+    res_full = train(parse_args(["--out", str(full_dir)] + common))
+    assert res_full["step"] == 4
+
+    res1 = train(parse_args(["--out", str(res_dir), "--stop-after", "2", "--resume"] + common))
+    assert res1["step"] == 2
+    res2 = train(parse_args(["--out", str(res_dir), "--resume"] + common))
+    assert res2["step"] == 4
+
+    # Exact bit-for-bit resume equivalence with grad_ckpt + noise_hold_choices + archive_k=2 + frozen-dev CVaR
+    net_full = load_m4_actor(full_dir / "actor.pt", device="cpu")
+    net_res = load_m4_actor(res_dir / "actor.pt", device="cpu")
+    assert net_full.cfg.r_dim == 64
+    assert net_full.cfg.archive == 2
+    assert net_full.cfg.grad_ckpt is True
+    assert float((_flat_params(net_full) - _flat_params(net_res)).abs().max().item()) == 0.0
+
+    # Verify metrics.jsonl contains v4.2 fields (archive_k, noise_hold in {1,2}, max_viol, recovery_steps, cvar_q after dev-val)
+    rows = [json.loads(x) for x in (res_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
+    assert [r["step"] for r in rows] == [1, 2, 3, 4]
+    assert all(r["archive_k"] == 2 for r in rows)
+    assert all(r["noise_hold"] in (1, 2) for r in rows)
+    for key in ("max_viol", "max_viol_dur", "recovery_steps", "econ_cost", "in_band"):
+        assert all(key in r and math.isfinite(r[key]) for r in rows)
+    # Frozen-dev CVaR threshold activates ONLY after independent dev-val at step 2
+    assert "cvar_q" not in rows[0] and "cvar_q" not in rows[1]
+    assert "cvar_q" in rows[2] and "cvar_q" in rows[3]
+    assert rows[2]["cvar_q"] == rows[3]["cvar_q"]  # frozen between dev-val intervals!
+
+    # Also verify --sizes-only --r-dim 256 reports 20M Base / 60M Large / 155M XL cleanly
+    sizes_tbl = train(parse_args(["--sizes-only", "--r-dim", "256"]))
+    assert sizes_tbl["base"]["name"] == "AIO M.4.20M.DirectRL"
+    assert sizes_tbl["large"]["name"] == "AIO M.4.60M.DirectRL"
+    assert sizes_tbl["xl"]["name"] == "AIO M.4.155M.DirectRL"
+
+
+def test_v42_archive_k_choices_build_env_compat_and_ood_comp_dev_val(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify `--archive-k-choices`, `build_env(..., archive_k=...)` forwarding, v4.0 `--init`, and OOD comp tree dev-val."""
+    import aio.m4.train as train_mod
+
+    # 1) `_build_env_with_archive` forwards `archive_k=` when `build_env` accepts it
+    seen_archive_ks: list[int] = []
+    orig_build_env = train_mod.build_env
+
+    def _v42_build_env(cfg, desc, batch, steps, device, *, archive_k: int = 1):
+        seen_archive_ks.append(int(archive_k))
+        return orig_build_env(cfg, desc, batch, steps, device)
+
+    monkeypatch.setattr(train_mod, "build_env", _v42_build_env)
+
+    # Save a v4.0-format actor checkpoint and warm-start a v4.2 `--grad-ckpt --archive-k-choices 0,1,2` run
+    torch.manual_seed(55)
+    v40_cfg = M4Config(size="tiny", window=32, patch=8, refresh=8, fast=5, deadband=0.10, archive=1)
+    v40_net = DirectPolicy(v40_cfg).eval()
+    v40_ckpt = tmp_path / "v40_init.pt"
+    v40_dict = {k: getattr(v40_cfg, k) for k in ("size", "window", "patch", "refresh", "fast", "deadband", "archive")}
+    torch.save({"config": v40_dict, "policy": v40_net.state_dict(), "step": 100}, v40_ckpt)
+
+    out_dir = tmp_path / "archive_choices_run"
+    res = train(
+        parse_args(
+            [
+                "--out", str(out_dir),
+                "--init", str(v40_ckpt),
+                "--device", "cpu",
+                "--size", "tiny",
+                "--grad-ckpt",
+                "--archive-k", "2",
+                "--archive-k-choices", "0,1,2",
+                "--window", "32",
+                "--patch", "8",
+                "--refresh", "8",
+                "--fast", "5",
+                "--steps", "16",
+                "--batch", "2",
+                "--groups", "2",
+                "--micro", "8",
+                "--iters", "4",
+                "--save", "4",
+                "--log", "4",
+                "--eval-every", "0",
+                "--shapes", "micro",
+                "--seed", "202",
+                "--shared",
+            ]
+        )
+    )
+    assert res["step"] == 4
+    assert len(seen_archive_ks) == 4
+    assert all(k in (0, 1, 2) for k in seen_archive_ks)
+
+    # 2) `run_dev_val` automatically evaluates `hx_tree_5z_stress`, `utility_tree_5z_stress`, `quality_tree_5z_stress` if present
+    fake_map = dict(train_mod.DEV_CASE_MAP)
+    th_case = fake_map["thermal_tree_5z_stress"]
+    for extra_name in ("hx_tree_5z_stress", "utility_tree_5z_stress", "quality_tree_5z_stress"):
+        fake_map[extra_name] = th_case
+    monkeypatch.setattr(train_mod, "DEV_CASE_MAP", fake_map)
+
+    dev_out = train_mod.run_dev_val(v40_net, v40_cfg, dev="cpu", eval_batch=2, eval_steps=16, amp=False)
+    assert "dev_ood_comp" in dev_out
+    assert set(dev_out["dev_ood_comp"]["cases"].keys()) == {
+        "thermal_tree_5z_stress",
+        "hx_tree_5z_stress",
+        "utility_tree_5z_stress",
+        "quality_tree_5z_stress",
+    }
+    assert math.isfinite(dev_out["dev_cvar_q"])
+    assert math.isfinite(dev_out["dev_score"])
