@@ -1055,3 +1055,231 @@ def test_issue_433_split_resume_exact_parity_and_eval_recipe_key(tmp_path: Path)
     for bad_flag in (["--eval-every", "4"], ["--eval-batch", "4"], ["--eval-steps", "8"]):
         with pytest.raises(ValueError, match="Resume recipe mismatch"):
             train(parse_args(["--out", str(dir_chk), "--cvar-coef", "0.25", *common, *bad_flag, "--resume"]))
+
+
+def test_issue_437_event_taxonomy_and_mixed_fork_diagnostics() -> None:
+    """#437: summarize_fork_events must separate pre_dead, process_trip, numeric_fail,
+    auth_safe_exit, and survived, and accurately count mixed-group ranking inversions.
+    """
+    from aio.m4.rl import check_family_risk_budgets, summarize_fork_events
+
+    # 3 fork groups x 4 branches x 10 ticks:
+    #   Group 0 (mixed, inversion + costlier pre-trip):
+    #     branch 0: process_trip at t=4; pre-trip cost=20/tick (sum 80), post=3/tick (sum 18) -> J=9.8
+    #     branch 1: survived; cost=12/tick throughout (t<4 sum=48 < 80, total=120) -> J=12.0
+    #     branch 2: numeric_fail at t=6; pre-trip cost=10/tick (sum 60), post=3/tick (sum 12) -> J=7.2
+    #     branch 3: auth_safe_exit at t=5 (explicit authorized shutdown, NOT unplanned event!) -> J=15.0
+    #   Group 1 (pre_dead): started_live=False -> excluded from unplanned event counts & mixed groups.
+    #   Group 2 (all_live): all 4 survive with cost=1.0/tick.
+    b, g, t = 3, 4, 10
+    ng = b * g
+    scores = torch.zeros(ng, t, 7)
+    events = torch.zeros(ng, t, 3)
+    cost_parts = torch.zeros(ng, t, 2)
+    started_live = torch.ones(ng, dtype=torch.bool)
+    scores[:, :, 4] = 1.0  # active
+
+    # Group 0, branch 0: process_trip at t=4
+    scores[0, :4, 0] = 20.0
+    cost_parts[0, :4, 0] = 20.0
+    scores[0, 4:, 0] = 3.0
+    cost_parts[0, 4:, 1] = 3.0
+    scores[0, 4, 3] = 1.0
+    scores[0, 5:, 4] = 0.0
+    events[0, 4, 0] = 1.0
+
+    # Group 0, branch 1: survived with 12.0/tick
+    scores[1, :, 0] = 12.0
+    cost_parts[1, :, 0] = 12.0
+
+    # Group 0, branch 2: numeric_fail at t=6
+    scores[2, :6, 0] = 10.0
+    cost_parts[2, :6, 0] = 10.0
+    scores[2, 6:, 0] = 3.0
+    cost_parts[2, 6:, 1] = 3.0
+    scores[2, 6, 3] = 1.0
+    scores[2, 7:, 4] = 0.0
+    events[2, 6, 1] = 1.0
+
+    # Group 0, branch 3: authorized safe exit at t=5
+    scores[3, :, 0] = 15.0
+    cost_parts[3, :, 0] = 15.0
+    events[3, 5, 2] = 1.0
+
+    # Group 1: pre_dead
+    started_live[4:8] = False
+    scores[4:8, :, 0] = 3.0
+    scores[4:8, :, 4] = 0.0
+    cost_parts[4:8, :, 1] = 3.0
+
+    # Group 2: all_live
+    scores[8:12, :, 0] = 1.0
+    cost_parts[8:12, :, 0] = 1.0
+
+    ep = dict(scores=scores, events=events, cost_parts=cost_parts, started_live=started_live, groups=g)
+
+    s_scalar = summarize_fork_events(ep, objective_mode="scalar")
+    assert s_scalar["groups_total"] == 3
+    assert s_scalar["groups_started_live"] == 2
+    assert s_scalar["groups_pre_dead"] == 1
+    assert s_scalar["groups_all_live"] == 1
+    assert s_scalar["groups_all_ended"] == 0
+    assert s_scalar["groups_mixed"] == 1
+    assert s_scalar["events_process_trip"] == 1
+    assert s_scalar["events_numeric_fail"] == 1
+    assert s_scalar["events_auth_safe_exit"] == 1
+    assert s_scalar["events_pre_dead"] == 4
+    assert s_scalar["events_survived"] == 5  # branch 1 + group 2 (4)
+    assert s_scalar["mixed_ended_lowest_J"] == 1
+    assert s_scalar["mixed_ended_lowest_obj"] == 1
+
+    # Under bounded_lex, inversion must be strictly 0 while raw J inversion remains honestly 1!
+    s_lex = summarize_fork_events(ep, objective_mode="bounded_lex", bounded_bmax=2.0)
+    assert s_lex["mixed_ended_lowest_J"] == 1
+    assert s_lex["mixed_ended_lowest_obj"] == 0
+    assert abs(s_lex["raw_J_started_live"] - s_scalar["raw_J_started_live"]) < 1e-12
+
+    # Pre-specified risk budget gate must catch 2/8 = 25% > 5% failure.
+    chk = check_family_risk_budgets({"hflash_mech": s_scalar})
+    assert not chk["passed"]
+    assert chk["failed_families"] == ["hflash_mech"]
+
+
+def test_issue_437_bounded_lex_and_constrained_zero_inversion_every_tick() -> None:
+    """#437: bounded_lex guarantees strictly worse return-to-go for ANY unplanned failure than
+    ANY surviving sibling at EVERY pre-failure tick t <= t_ev, even for extreme operating costs
+    (1000/tick) and non-unit dt_scale; constrained mode gives exact LOO event credit strictly on
+    pre-failure valid ticks and matches update == shared_update across all 3 objective modes.
+    """
+    from aio.m4.rl import advantages, objective_episode_costs
+
+    b, g, t = 2, 4, 24
+    ng = b * g
+    scores = torch.zeros(ng, t, 7)
+    events = torch.zeros(ng, t, 3)
+    cost_parts = torch.zeros(ng, t, 2)
+    started_live = torch.ones(ng, dtype=torch.bool)
+    scores[:, :, 4] = 1.0
+
+    # Extreme operating cost 1000.0/tick on survivors, while branch 0 trips at t=10 with 0 pre-trip cost.
+    for gi in range(b):
+        base = gi * g
+        scores[base + 1 : base + g, :, 0] = 1000.0
+        cost_parts[base + 1 : base + g, :, 0] = 1000.0
+        # Branch 0: 0 operating cost before trip, trips at t=10.
+        scores[base, 10, 3] = 1.0
+        scores[base, 10:, 0] = 3.0
+        cost_parts[base, 10:, 1] = 3.0
+        scores[base, 11:, 4] = 0.0
+        events[base, 10, 0] = 1.0
+
+    for dt_scale in (0.5, 1.0, 2.0):
+        ep = dict(
+            scores=scores,
+            events=events,
+            cost_parts=cost_parts,
+            started_live=started_live,
+            groups=g,
+            dt=torch.full((ng,), 2.0 * dt_scale),
+            dt_nom=torch.full((ng,), 2.0),
+        )
+        j_lex = objective_episode_costs(ep, objective_mode="bounded_lex", bounded_bmax=2.0).view(b, g)
+        assert (j_lex[:, 0] > j_lex[:, 1:].amax(dim=1)).all()
+        adv_lex = advantages(ep, objective_mode="bounded_lex", bounded_bmax=2.0).view(b, g, t)
+        # Strictly negative advantage for tripped branch 0 at EVERY pre-trip tick t=0..10!
+        assert (adv_lex[:, 0, :11] < 0.0).all()
+        assert (adv_lex[:, 1:, :11] > 0.0).all()
+
+    # Constrained event-only advantage check (zero business cost): exact LOO on E_g = [1, 0, 0, 0]
+    ep_zero_bus = dict(
+        scores=scores.clone(),
+        events=events.clone(),
+        cost_parts=torch.zeros_like(cost_parts),
+        started_live=started_live,
+        groups=g,
+    )
+    ep_zero_bus["scores"][:, :, 0] = 0.0
+    adv_con = advantages(ep_zero_bus, objective_mode="constrained", event_lambda=5.0).view(b, g, t)
+    # Branch 0 (tripped at t=10): adv = -1.0 * (5 * T) for t <= 10, and exact 0.0 for t > 10!
+    assert torch.allclose(adv_con[:, 0, :11], torch.full((b, 11), -5.0 * t))
+    assert torch.allclose(adv_con[:, 0, 11:], torch.zeros((b, t - 11)))
+    # Survivors (branches 1..3): adv = +(1/3) * (5 * T) at every tick!
+    assert torch.allclose(adv_con[:, 1:, :], torch.full((b, g - 1, t), (5.0 * t) / 3.0))
+
+    # Parity check: update == shared_update for all 3 objective modes (including noise_hold=2).
+    torch.set_num_threads(1)
+    cfg = M4Config(size="tiny", window=32, patch=8, refresh=8, fast=5, archive=2, r_dim=32)
+    for mode, extra_kw in (
+        ("scalar", {}),
+        ("constrained", dict(event_lambda=6.0)),
+        ("bounded_lex", dict(bounded_bmax=2.0)),
+    ):
+        torch.manual_seed(42)
+        net1 = DirectPolicy(cfg)
+        net2 = DirectPolicy(cfg)
+        net2.load_state_dict(net1.state_dict())
+        opt1 = torch.optim.AdamW(net1.parameters(), lr=1e-3)
+        opt2 = torch.optim.AdamW(net2.parameters(), lr=1e-3)
+        env = Field(cfg, 4, 2, 2, 1001, "cpu", regime="ordinary", steps=16)
+        ep_r = roll(net1, env, 16, 2, 2002, 0.25, noise_hold=2)
+        update(net1, ep_r, opt1, micro=4, objective_mode=mode, **extra_kw)
+        shared_update(net2, ep_r, opt2, micro=4, objective_mode=mode, **extra_kw)
+        max_diff = max(float((p1.detach() - p2.detach()).abs().max()) for p1, p2 in zip(net1.parameters(), net2.parameters()))
+        assert max_diff < 1e-6, f"mode={mode} update vs shared_update diff={max_diff}"
+
+
+def test_issue_437_petlyuk_dwcol_inversion_eliminated_and_constrained_resume(tmp_path: Path) -> None:
+    """#437: verify petlyuk_dwcol seed 170900 reproduces scalar inversion (10/25) while
+    bounded_lex and sufficiently weighted constrained eliminate objective inversion (0/25),
+    and verify constrained dual_lambdas persist with exact split-resume parity.
+    """
+    from aio.m4.hflash_arena import HflashPretrainArena
+    from aio.m4.rl import summarize_fork_events
+
+    torch.set_num_threads(1)
+    cfg = M4Config(size="tiny", window=128, archive=1)
+    pol = DirectPolicy(cfg).eval()
+    with torch.no_grad():
+        for p in pol.parameters():
+            p.zero_()
+    env = HflashPretrainArena(cfg, 32, "petlyuk_dwcol", 170900, "cpu", 192, history="mixed", prior="none", guard_mode="adaptive_fast")
+    ep = roll(pol, env, 192, 4, 170900 + 121, 0.3)
+
+    s_sc = summarize_fork_events(ep, objective_mode="scalar")
+    s_con = summarize_fork_events(ep, objective_mode="constrained", event_lambda=12.0)
+    s_lex = summarize_fork_events(ep, objective_mode="bounded_lex", bounded_bmax=2.0)
+
+    assert s_sc["groups_mixed"] == 25
+    assert s_sc["mixed_ended_lowest_J"] == 10
+    assert s_sc["mixed_ended_costlier_pre_event"] == 9
+    assert s_sc["events_process_trip"] == 55
+    assert s_sc["events_numeric_fail"] == 0
+    assert s_sc["events_auth_safe_exit"] == 0
+    assert s_con["mixed_ended_lowest_obj"] == 0
+    assert s_lex["mixed_ended_lowest_obj"] == 0
+
+    # Split-resume parity for --objective-mode constrained with live dual-ascent updates.
+    common = [
+        "--device", "cpu", "--threads", "1", "--size", "tiny", "--r-dim", "32",
+        "--archive", "1", "--window", "32", "--patch", "8", "--refresh", "8", "--fast", "5",
+        "--steps", "16", "--fixed", "1x1", "--batch", "4", "--groups", "2", "--micro", "4",
+        "--iters", "4", "--save", "2", "--log", "2", "--eval-every", "0",
+        "--shapes", "micro", "--seed", "77", "--shared",
+        "--objective-mode", "constrained", "--event-lambda", "3.0", "--event-lambda-lr", "2.5",
+        "--risk-budget", "0.02",
+    ]
+    d_full = tmp_path / "con_full"
+    d_split = tmp_path / "con_split"
+    train(parse_args(["--out", str(d_full), *common]))
+    train(parse_args(["--out", str(d_split), *common, "--resume", "--stop-after", "2"]))
+    train(parse_args(["--out", str(d_split), *common, "--resume"]))
+
+    ck_full = torch.load(d_full / "last.pt", map_location="cpu", weights_only=True)
+    ck_split = torch.load(d_split / "last.pt", map_location="cpu", weights_only=True)
+    assert ck_full["dual_lambdas"] == ck_split["dual_lambdas"]
+    max_w_diff = max(float((v - ck_split["policy"][k]).abs().max()) for k, v in ck_full["policy"].items())
+    assert max_w_diff == 0.0
+    assert (d_full / "family_risk_summary.json").is_file()
+    frs = json.loads((d_full / "family_risk_summary.json").read_text(encoding="utf-8"))
+    assert frs["objective_mode"] == "constrained"
+    assert "risk_budget_check" in frs

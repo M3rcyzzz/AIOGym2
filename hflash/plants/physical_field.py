@@ -806,11 +806,21 @@ class PhysicalField:
         econ = (self.price * (0.5 * (self.a + 1.0))).mean(dim=1) * active * self.dt_scale
         self.last_econ_cost = econ
 
-        trip = self._sub_trip
+        num_fail_now = (~torch.isfinite(loss)) | (~torch.isfinite(econ))
+        trip = self._sub_trip | num_fail_now
         newtrip = trip & (~prev_dead)
+        new_num_fail = num_fail_now & (~prev_dead)
+        new_proc_trip = (self._sub_trip & (~num_fail_now)) & (~prev_dead)
         self.dead = prev_dead | trip
         self.last_max_viol = self._sub_peak_viol * active
         self.last_any_viol = ((self._sub_peak_viol > 0.0) | trip) & (~prev_dead)
+        raw_op = torch.nan_to_num((loss * self.dt_scale) * active + econ, nan=0.0, posinf=0.0, neginf=0.0).clamp_min(0.0)
+        post_ev = 0.5 * newtrip.float() + (self.dead.float() * 3.0) * self.dt_scale
+        self.last_new_process_trip = new_proc_trip.float()
+        self.last_new_numeric_fail = new_num_fail.float()
+        self.last_new_auth_exit = torch.zeros_like(active)
+        self.last_raw_op_cost = raw_op
+        self.last_post_event_cost = post_ev
         # Cost dimensions (explicit physical-time accounting, Issue #423):
         #   - Running tracking/zone loss, economic operating rate, and ongoing tripped downtime
         #     integrate over physical time via `dt_scale = dt / dt_nom`.

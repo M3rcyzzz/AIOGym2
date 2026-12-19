@@ -74,7 +74,16 @@ from aio.m4.eval_envs import (
 )
 from aio.m4.hflash_controller import AIOM4PublicController
 from aio.m4.recorded_audit import METHODOLOGICAL_NOTE as RECORDED_METHODOLOGICAL_NOTE, run_recorded_audit
-from aio.m4.rl import digest, roll, segment, shared_update, update
+from aio.m4.rl import (
+    DEFAULT_FAMILY_RISK_BUDGETS,
+    check_family_risk_budgets,
+    digest,
+    roll,
+    segment,
+    shared_update,
+    summarize_fork_events,
+    update,
+)
 from aio.m4.train import device_info, write_text_atomic
 
 
@@ -2592,6 +2601,68 @@ def run_release_audit(a: argparse.Namespace) -> dict[str, Any]:
                 primary_trip_events={n: dict(trip_rate=v, trip_units=u) for n, v, u in tripped_cases},
                 missing=cl_manifest_gaps,
                 detail=safety_detail,
+            )
+        )
+
+        # 2a-ii. Pre-specified per-family risk budget gate on primary candidate (#437).
+        # Maps every evaluated closed-loop case to its process family and checks started-live
+        # unplanned event rate against DEFAULT_FAMILY_RISK_BUDGETS (failing any violating family).
+        _case_by_name = {c.name: c for c in EVAL_CASES}
+        _fam_acc: dict[str, dict[str, float]] = {}
+        for cname, cdata in bench_dict.items():
+            ec = _case_by_name.get(cname)
+            if ec is not None:
+                if ec.family in ("thermal", "header", "hx_recycle", "parallel_utility", "quality_inv", "tank"):
+                    f_key = "compositional"
+                elif ec.pillar == "basic":
+                    f_key = "single_loop"
+                elif ec.pillar == "anomaly":
+                    f_key = "direct_sp_anomaly"
+                elif ec.pillar == "econ":
+                    f_key = "econ_quality"
+                elif ec.pillar == "scale":
+                    f_key = "mimo"
+                elif ec.pillar == "history":
+                    f_key = "calm_confound"
+                else:
+                    f_key = "default"
+            else:
+                f_key = "default"
+            actor_m = cdata["methods"]["actor"]
+            tr_val = float(actor_m.get("primary_trip_rate", actor_m["per_seed_trip_rate"][0]))
+            n_units = int(a.eval_b)
+            n_ev = int(round(tr_val * n_units)) if math.isfinite(tr_val) else n_units
+            acc = _fam_acc.setdefault(f_key, dict(n_started_live=0.0, events_process_trip=0.0, events_numeric_fail=0.0))
+            acc["n_started_live"] += float(n_units)
+            acc["events_process_trip"] += float(n_ev)
+        fam_risk_res = check_family_risk_budgets(_fam_acc, budgets=DEFAULT_FAMILY_RISK_BUDGETS)
+        if not fam_risk_res["passed"]:
+            fam_risk_status = "FAIL"
+            risks.append(
+                "Pre-specified per-family risk budget exceeded on primary candidate: "
+                + ", ".join(
+                    f"{f} ({fam_risk_res['families'][f]['unplanned_event_rate']:.2%} > {fam_risk_res['families'][f]['risk_budget']:.2%})"
+                    for f in fam_risk_res["failed_families"]
+                )
+            )
+        elif cl_manifest_gaps:
+            fam_risk_status = "MISSING"
+        else:
+            fam_risk_status = "PASS"
+        checklist.append(
+            dict(
+                gate="m4_family_risk_budget",
+                blocking=True,
+                status=fam_risk_status,
+                candidate_ckpt=str(ckpt_path),
+                candidate_sha256=file_sha,
+                failed_families=fam_risk_res["failed_families"],
+                families=fam_risk_res["families"],
+                missing=cl_manifest_gaps,
+                detail=(
+                    f"checked {len(fam_risk_res['families'])} families; "
+                    f"failed={fam_risk_res['failed_families']}"
+                ),
             )
         )
 
