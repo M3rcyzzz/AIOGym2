@@ -274,6 +274,54 @@ def bounded(p: Channel, q: float, a: float) -> Optional[float]:
     return v
 
 
+def _copy_decision(decision: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a shallow-copied decision dictionary whose list values cannot alias cached state."""
+    return {k: list(v) if isinstance(v, list) else v for k, v in decision.items()}
+
+
+def _inspect_row_issues(
+    fields: Sequence[Channel],
+    nc: int,
+    row: torch.Tensor,
+) -> list[str]:
+    """Derive unified physical-range, finiteness, validity, staleness, ack, and authority issues.
+
+    Ensures event inputs, `first_actions` probes, and pre-materialized tensor rows share the
+    exact same causal eligibility checks and reason tags.
+    """
+    issues: list[str] = []
+    vals = row.detach().cpu().tolist()
+    for i, p in enumerate(fields):
+        r = vals[i]
+        tol = 1e-6 * max(abs(p.lo), abs(p.hi), p.half)
+        age_tol = 1e-6 * max(1.0, p.seconds_stale)
+        age = r[2]
+        age_ok = math.isfinite(age) and (-age_tol <= age <= p.seconds_stale + age_tol)
+        if i < nc:
+            pv_n, ok_f, ref_n = r[0], r[1], r[3]
+            pv = p.center + pv_n * p.half
+            ref = p.center + ref_n * p.half
+            pv_in = math.isfinite(pv) and (p.lo - tol <= pv <= p.hi + tol)
+            ref_in = math.isfinite(ref) and (p.lo - tol <= ref <= p.hi + tol)
+            if not (ok_f == 1.0 and age_ok and pv_in and ref_in):
+                issues.append(p.name + ":pv_ref")
+            if ok_f != 1.0:
+                issues.append("invalid CV")
+        else:
+            q_n, ok_f, gap_n, seen_f, ack_f, auth_f = r[0], r[1], r[4], r[5], r[7], r[8]
+            q = p.center + q_n * p.half
+            q_in = math.isfinite(q) and (p.lo - tol <= q <= p.hi + tol)
+            if not (ok_f == 1.0 and ack_f == 1.0 and auth_f == 1.0 and age_ok and q_in):
+                issues.append(p.name + ":command")
+            if ok_f != 1.0 or ack_f != 1.0 or auth_f != 1.0:
+                issues.append(p.name + ":unconfirmed")
+            if seen_f > 0.0:
+                act = q - gap_n * p.half
+                if not (math.isfinite(act) and (p.lo - tol <= act <= p.hi + tol)):
+                    issues.append(p.name + ":achieved")
+    return issues
+
+
 def _evaluate_shadow_gate(
     fields: Sequence[Channel],
     nc: int,
@@ -283,17 +331,14 @@ def _evaluate_shadow_gate(
 ) -> dict[str, Any]:
     """Evaluate strict shadow/no-action gates for one plant at one decision tick."""
     issues = list(base_issues)
+    issues.extend(_inspect_row_issues(fields, nc, last_row))
     q_norm = last_row[nc:, 0].detach().cpu().tolist()
     v: list[Optional[float]] = []
     for j, p in enumerate(fields[nc:]):
-        if bool((last_row[nc + j, [1, 7, 8]] != 1.0).any().item()):
-            issues.append(p.name + ":unconfirmed")
         x = bounded(p, p.center + q_norm[j] * p.half, action_row[j])
         if x is None:
             issues.append(p.name + ":bounds")
         v.append(x)
-    if not bool((last_row[:nc, 1] == 1.0).all().item()):
-        issues.append("invalid CV")
     if not all(math.isfinite(x) for x in action_row):
         issues.append("nonfinite")
     if not issues:
@@ -373,7 +418,8 @@ class AIO:
         self._prior_t: Optional[torch.Tensor] = None
         self._latest: dict[tuple[str, str], Event] = {}
         self._last_now_s: float = 0.0
-        self._last_init_issues: list[str] = []
+        self._last_issues: list[str] = []
+        self._last_decision: Optional[dict[str, Any]] = None
         self._hist: Optional[torch.Tensor] = None
         self._archive_edges: Optional[torch.Tensor] = None
         self._ctx: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = None
@@ -395,6 +441,18 @@ class AIO:
         """Number of decision ticks executed since the last `initialize()`."""
         return self._tick
 
+    def last_decision(self) -> Optional[dict[str, Any]]:
+        """Read-only idempotent inspection of the most recent decision.
+
+        Never advances the decision clock or `tick` and never mutates internal history or context.
+        Returns `None` after `initialize()` until the first `act()` evaluation has executed.
+        """
+        if not self._initialized or self._hist is None:
+            raise RuntimeError("AIO.initialize() must be called before AIO.last_decision()")
+        if self._last_decision is None:
+            return None
+        return _copy_decision(self._last_decision)
+
     def clear_context(self) -> None:
         """Clear all cached context, archive embeddings, and rolling history."""
         self._initialized = False
@@ -407,7 +465,8 @@ class AIO:
         self._prior_t = None
         self._latest = {}
         self._last_now_s = 0.0
-        self._last_init_issues = []
+        self._last_issues = []
+        self._last_decision = None
         self._hist = None
         self._archive_edges = None
         self._ctx = None
@@ -474,7 +533,7 @@ class AIO:
             if not torch.isfinite(tape).all() or bool((tape[..., 2] < 0).any().item()):
                 raise ValueError("invalid tape")
             t_len = tape.shape[0]
-            last_issues: list[str] = []
+            last_issues = _inspect_row_issues(fields, nc, tape[-1])
             latest: dict[tuple[str, str], Event] = {}
             end_now = float(start) + (t_len - 1) * dt_f
         else:
@@ -511,7 +570,8 @@ class AIO:
         self._prior_t = prior_t
         self._latest = latest
         self._last_now_s = end_now
-        self._last_init_issues = last_issues
+        self._last_issues = last_issues
+        self._last_decision = None
         self._hist = cur
         self._archive_edges = arc_edges
         self._ctx = None
@@ -527,16 +587,40 @@ class AIO:
     ) -> dict[str, Any]:
         """Compute one read-only shadow action (or `NO_ACTION`) at the current decision tick.
 
-        Slow context refreshes every `cfg.refresh` ticks; stateless fast readout runs every tick.
+        Clock and idempotency contract:
+          - Backward clocks (`now_s < last_now_s`) return `NO_ACTION` (`clock:backward`)
+            WITHOUT advancing `tick` or mutating history, latest events, or cached decision.
+          - `act(None)` or `act(None, now_s=last_now_s)`: evaluates and caches the initialized
+            frame on the very first call after `initialize()`, and thereafter idempotently
+            returns the cached decision WITHOUT advancing `tick` or altering rejection reasons.
+          - `act(None, now_s=t)` with `t > last_now_s`: advances the clock identically to
+            `act([], now_s=t)`, recomputing every signal's age against `t`.
+          - Direct tensor/array rows enforce the same physical-range, finiteness, validity,
+            staleness, ack, and authority checks as raw `Event` inputs.
         """
         if not self._initialized or self._hist is None:
             raise RuntimeError("AIO.initialize() must be called before AIO.act()")
         assert self._dt_t is not None and self._spec_t is not None and self._prior_t is not None
 
+        now_val: Optional[float] = None
+        clock_same = False
+        if now_s is not None:
+            now_val = float(now_s)
+            if not math.isfinite(now_val):
+                return {"status": "NO_ACTION", "reason": ["clock:nonfinite"]}
+            clock_tol = 1e-12 * max(1.0, abs(self._last_now_s))
+            if math.isclose(now_val, self._last_now_s, rel_tol=0.0, abs_tol=clock_tol):
+                now_val = self._last_now_s
+                clock_same = True
+            elif now_val < self._last_now_s:
+                return {"status": "NO_ACTION", "reason": ["clock:backward"]}
+
         n_ch = len(self._fields)
-        if observation is None:
-            issues = list(self._last_init_issues)
-        elif _is_array_like(observation):
+        if observation is None and (now_val is None or clock_same):
+            if self._last_decision is not None:
+                return _copy_decision(self._last_decision)
+            issues = list(self._last_issues)
+        elif observation is not None and _is_array_like(observation):
             row = torch.as_tensor(observation, dtype=torch.float32).detach().to(device=self.device)
             if row.ndim == 3 and row.shape[0] == 1:
                 row = row[0]
@@ -544,17 +628,15 @@ class AIO:
                 raise ValueError(f"Expected row shape ({n_ch}, {F_REC}), got {tuple(row.shape)}")
             if not torch.isfinite(row).all() or bool((row[..., 2] < 0).any().item()):
                 raise ValueError("invalid observation row")
-            t_now = float(now_s) if now_s is not None else (self._last_now_s + self._dt)
-            if not math.isfinite(t_now) or t_now < self._last_now_s:
-                raise ValueError("non-monotonic clock")
+            t_now = now_val if now_val is not None else (self._last_now_s + self._dt)
             self._hist = torch.cat((self._hist[:, 1:], row[None, None]), dim=1)
             self._last_now_s = t_now
-            issues = []
+            issues = _inspect_row_issues(self._fields, self._nc, row)
+            self._last_issues = list(issues)
         else:
-            t_now = float(now_s) if now_s is not None else (self._last_now_s + self._dt)
-            if not math.isfinite(t_now) or t_now < self._last_now_s:
-                raise ValueError("non-monotonic clock")
-            coerced = [_coerce_event(e) for e in observation]
+            t_now = now_val if now_val is not None else (self._last_now_s + self._dt)
+            events_in = () if observation is None else observation
+            coerced = [_coerce_event(e) for e in events_in]
             for e in coerced:
                 _validate_event(e, self._role)
             for e in sorted(coerced, key=lambda o: o.arrival):
@@ -568,6 +650,7 @@ class AIO:
                 raise ValueError("nonfinite")
             self._hist = torch.cat((self._hist[:, 1:], row_t[None, None]), dim=1)
             self._last_now_s = t_now
+            self._last_issues = list(issues)
 
         if self._ctx is None or (self._tick % self.cfg.refresh == 0):
             self._ctx = self.net.context(self._hist, self._dt_t, self._prior_t, self._archive_edges)
@@ -576,7 +659,9 @@ class AIO:
         action_row = decode(mu, self.cfg.deadband)[0].detach().cpu().tolist()
         self._tick += 1
 
-        return _evaluate_shadow_gate(self._fields, self._nc, self._hist[0, -1], action_row, issues)
+        decision = _evaluate_shadow_gate(self._fields, self._nc, self._hist[0, -1], action_row, issues)
+        self._last_decision = _copy_decision(decision)
+        return decision
 
 
 def main() -> None:

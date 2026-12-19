@@ -17,8 +17,11 @@ from aio.m4.arena import M4_DEV_SEED_BASE, M4_EVAL_SEED_BASE
 from aio.m4.bench_suite import (
     CANONICAL_PILLARS,
     EXPANDED_PI_GRID_161,
+    REQUIRED_HFLASH_FROZEN_TRACKS,
     REQUIRED_METRICS,
+    build_parser,
     main as bench_main,
+    run_release_audit,
 )
 from aio.m4.core import DirectPolicy, M4Config, model_name
 from aio.m4.recorded_audit import (
@@ -479,3 +482,202 @@ def test_bench_suite_release_audit_smoke(tmp_path: Path) -> None:
     assert "## 3. 6-Pillar × 8-Metric M.4 Industrial Benchmark" in md_text
     assert "## 6. Offline Recorded-Data Diagnostic (Non-Blocking)" in md_text
     assert "AIO M.2.30M.OmniPlan" in md_text
+
+
+def test_bench_suite_eval_delay_choice_recent_and_archive(tmp_path: Path) -> None:
+    """Issue #416: `eval` runs `delay_choice_recent` & `delay_choice_archive` with cum_gain & oracle comparators."""
+    ckpt = _save_tiny_ckpt(tmp_path / "dc" / "actor.pt", seed=41, window=32, archive=1)
+    ev_out = tmp_path / "eval_dc"
+    rc = bench_main(
+        [
+            "eval",
+            "--actor",
+            str(ckpt),
+            "--out",
+            str(ev_out),
+            "--pair-n",
+            "2",
+            "--pair-steps",
+            "48",
+            "--only",
+            "delay_choice_recent,delay_choice_archive",
+            "--skip-latency",
+        ]
+    )
+    assert rc == 0
+    data = json.loads((ev_out / "bench.json").read_text(encoding="utf-8"))
+    _assert_all_finite_json(data)
+    for cname in ("delay_choice_recent", "delay_choice_archive"):
+        dc = data["paired"][cname]
+        assert dc["task"] == "delay_choice"
+        assert dc["lag_pair"] == [1, 14]
+        assert dc["baselines"]["cum_gain_max_right_minus_wrong"] == 0.0
+        assert dc["baselines"]["oracle_delay_upper"]["J"] < dc["baselines"]["cum_gain_right"]["J"] * 0.40
+        assert "J_right_minus_cum_gain" in dc and "J_right_minus_oracle" in dc
+        assert "mv1_separation_gap" in dc["views"]["right"]
+
+
+def test_bench_suite_handover_audit_smoke(tmp_path: Path) -> None:
+    """Issues #420 & #423: `handover-audit` covers CompressedAirHeaderPlant (3x3), ColinearOutageRig, DelayChoiceRig, and SamePlantRateRig."""
+    ckpt = _save_tiny_ckpt(tmp_path / "ho" / "actor.pt", seed=42, window=32, archive=1)
+    ho_out = tmp_path / "ho_report"
+    rc = bench_main(
+        [
+            "handover-audit",
+            "--actor",
+            str(ckpt),
+            "--out",
+            str(ho_out),
+            "--b",
+            "2",
+            "--steps",
+            "16",
+            "--z",
+            "2",
+            "--pair-n",
+            "2",
+            "--pair-steps",
+            "16",
+            "--device",
+            "cpu",
+        ]
+    )
+    assert rc == 0
+    json_path = ho_out / "handover_audit.json"
+    md_path = ho_out / "handover_audit.md"
+    assert json_path.is_file() and md_path.is_file()
+
+    rep = json.loads(json_path.read_text(encoding="utf-8"))
+    _assert_all_finite_json(rep)
+    ov = rep["overall"]
+    for key in (
+        "n_orders",
+        "delivered_pct",
+        "rejected_or_handback_pct",
+        "autonomous_ticks_pct",
+        "hard_viol_trips",
+        "J_full_shift",
+        "tail10",
+        "travel",
+        "econ_delta",
+    ):
+        assert key in ov
+    assert set(ov["comparators"].keys()) == {"keep_old_controller", "dev_tuned_PI", "fast_suffix_only"}
+    assert len(rep["compressed_air_header"]) == 9
+    assert set(rep["colinear_outage"].keys()) >= {"indistinguishable", "independent_probe", "wrong", "J_probe_minus_wrong"}
+    assert set(rep["delay_choice"].keys()) == {"recent", "archive"}
+    assert set(rep["same_plant_multi_rate"].keys()) == {"econ_dispatch_quiet", "econ_dispatch_shared_trace", "delayed_lab_quiet"}
+    assert rep["same_plant_multi_rate"]["econ_dispatch_quiet"]["zero_action_hold_J_total_diff"] < 1e-4
+    assert rep["same_plant_multi_rate"]["delayed_lab_quiet"]["zero_action_hold_J_total_diff"] < 1e-4
+
+
+def test_release_audit_candidate_isolation_and_manifest_completeness(tmp_path: Path) -> None:
+    """Issue #422: Repro A (candidate isolation vs --extra-ckpts) and Repro B (zero false PASS on empty/partial exam)."""
+    torch.manual_seed(1)
+    cfg = M4Config(size="tiny", window=64, patch=8, refresh=8, fast=5, deadband=0.10, archive=1)
+
+    # Repro A: candidate A trips 3/32 (9.375% > 5% -> FAIL / NO_GO); adding passive --extra-ckpts B MUST NOT dilute it!
+    ck_a = tmp_path / "candidate_a.pt"
+    ck_b = tmp_path / "extra_b.pt"
+    net = DirectPolicy(cfg)
+    with torch.no_grad():
+        for p in net.parameters():
+            p.zero_()
+        net.out[0].bias[0] = 1.0
+        net.out[-1].weight[0, 0] = -10.0
+        torch.save({"config": cfg.to_dict(), "policy": net.state_dict()}, ck_a)
+        net.out[-1].weight[0, 0] = 0.0
+        torch.save({"config": cfg.to_dict(), "policy": net.state_dict()}, ck_b)
+
+    for tag, extra in (("alone", []), ("with_extra", ["--extra-ckpts", str(ck_b)])):
+        args = build_parser().parse_args(
+            [
+                "release-audit",
+                "--ckpt",
+                str(ck_a),
+                "--out-dir",
+                str(tmp_path / f"repro_a_{tag}"),
+                "--device",
+                "cpu",
+                "--eval-only",
+                "econ_dispatch",
+                "--eval-b",
+                "32",
+                "--eval-steps",
+                "80",
+                "--skip-pi",
+                "--skip-latency",
+            ]
+            + extra
+        )
+        rep_a = run_release_audit(args)
+        _assert_all_finite_json(rep_a)
+        g_safe = next(g for g in rep_a["checklist"] if g["gate"] == "m4_hard_safety")
+        assert g_safe["status"] == "FAIL", f"Repro A ({tag}): expected FAIL, got {g_safe}"
+        assert rep_a["verdict"] == "NO_GO", f"Repro A ({tag}): expected NO_GO, got {rep_a['verdict']}"
+        assert g_safe["primary_max_trip_rate"] > 0.05
+        if extra:
+            assert rep_a["multi_seed_summary"] is not None
+            assert rep_a["m4_eval"]["bench"]["econ_dispatch"]["methods"]["actor"]["trip_rate"] < 0.05
+
+    # Repro B: empty/partial exam MUST mark missing gates as MISSING (NEVER PASS!) and list missing items.
+    empty_refs = tmp_path / "empty_refs"
+    empty_refs.mkdir()
+    args_b = build_parser().parse_args(
+        [
+            "release-audit",
+            "--ckpt",
+            str(ck_b),
+            "--out-dir",
+            str(tmp_path / "repro_b"),
+            "--device",
+            "cpu",
+            "--eval-only",
+            "pair_delay_recent",
+            "--pair-n",
+            "2",
+            "--pair-steps",
+            "16",
+            "--skip-pi",
+            "--skip-latency",
+            "--refs-dir",
+            str(empty_refs),
+            "--hflash-suites",
+            "",
+        ]
+    )
+    rep_b = run_release_audit(args_b)
+    _assert_all_finite_json(rep_b)
+    by_b = {g["gate"]: g for g in rep_b["checklist"]}
+    assert rep_b["verdict"] == "INCOMPLETE"
+    for gname in ("m4_hard_safety", "m4_history_adaptation", "m4_tail_stability", "hflash_frozen_bench"):
+        assert by_b[gname]["status"] == "MISSING", f"Repro B gate {gname} must be MISSING, got {by_b[gname]}"
+        assert by_b[gname].get("missing"), f"Repro B gate {gname} should list missing items"
+
+    # Repro B2: --run-raw-hflash without --refs-dir MUST NOT hide blocking MISSING hflash_frozen_bench!
+    args_b2 = build_parser().parse_args(
+        [
+            "release-audit",
+            "--ckpt",
+            str(ck_b),
+            "--out-dir",
+            str(tmp_path / "repro_b2"),
+            "--device",
+            "cpu",
+            "--skip-m4-eval",
+            "--run-raw-hflash",
+            "--hflash-suites",
+            "synth-12x5",
+            "--hflash-n",
+            "2",
+            "--hflash-steps",
+            "8",
+        ]
+    )
+    rep_b2 = run_release_audit(args_b2)
+    by_b2 = {g["gate"]: g for g in rep_b2["checklist"]}
+    assert by_b2["hflash_frozen_bench"]["blocking"] is True
+    assert by_b2["hflash_frozen_bench"]["status"] == "MISSING"
+    assert set(by_b2["hflash_frozen_bench"]["missing"]) == set(REQUIRED_HFLASH_FROZEN_TRACKS)
+    assert by_b2["hflash_raw_bench"]["blocking"] is False
+    assert rep_b2["verdict"] == "INCOMPLETE"

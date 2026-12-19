@@ -41,7 +41,6 @@ from hflash.plants.compositional.networks import (
     F_SPEC,
     NET_MODES,
     OOD_NET_TOPOLOGIES,
-    PRIORS,
     TRAIN_NET_TOPOLOGIES,
     TRAIN_NET_Z,
     HeaderBufferNetwork,
@@ -52,6 +51,7 @@ from hflash.plants.compositional.networks import (
 )
 from hflash.plants.physical_field import (
     PHYSICAL_REGIMES,
+    PRIORS,
     PhysicalField,
 )
 
@@ -224,6 +224,7 @@ class Field:
         self.steps = int(steps)
         self.dev = device
         self.groups = 1
+        self.prior_mode = prior
         self.history_kind = history
 
         g = torch.Generator(device=dev).manual_seed(int(seed))
@@ -278,7 +279,9 @@ class Field:
             self.gain[:, :2, :2] = base_c * (1.0 + 0.1 * u(self.b, 1, 1))
 
         known = torch.ones_like(self.gain)
-        if prior == "mixed":
+        if prior == "primary_only":
+            known = prim.float()
+        elif prior == "mixed":
             known = (u(self.b, self.c, self.m) < 0.65).float()
         elif prior == "none":
             known = zero(self.b, self.c, self.m)
@@ -402,20 +405,60 @@ class Field:
             sp = u(self.b, 1, self.m) * 0.45 - 0.225
 
             if history == "confounded_pi" and regime != "quiet":
-                d_renew = u(self.b, self.w, self.c) < 0.11
+                # Per-episode anti-shortcut legacy controller mix (#420):
+                #   45% disturbance-dominated closed-loop PI (true sign, randomized kp/ki)
+                #   30% mis-wired / reversed-sign legacy controller (clamped safe range, bipolar SP)
+                #   25% open-loop manual/operator step pulses + uncorrelated setpoint chatter
+                conf_mode_u = u(self.b, 1)
+                conf_is_true = conf_mode_u < 0.45
+                conf_is_rev = (conf_mode_u >= 0.45) & (conf_mode_u < 0.75)
+                self.confound_mode = torch.where(
+                    conf_is_true[:, 0],
+                    torch.zeros(self.b, device=dev, dtype=torch.long),
+                    torch.where(
+                        conf_is_rev[:, 0],
+                        torch.ones(self.b, device=dev, dtype=torch.long),
+                        torch.full((self.b,), 2, device=dev, dtype=torch.long),
+                    ),
+                )
+
+                d_renew = u(self.b, self.w, self.c) < 0.14
                 d_idx = (torch.arange(1, self.w + 1, device=dev)[None, :, None] * d_renew).cummax(dim=1).values
-                d_raw = (u(self.b, self.w + 1, self.c) * 2.0 - 1.0) * 0.42
+                d_amp = torch.where(conf_is_true, 0.85, torch.where(conf_is_rev, 0.22, 0.22))
+                d_raw = (u(self.b, self.w + 1, self.c) * 2.0 - 1.0) * d_amp[:, :, None]
                 d_raw[:, 0] = 0.0
                 d_hist = d_raw.gather(1, d_idx)
-                sp_nudge = (u(self.b, self.w // 29 + 1, self.c) * 2.0 - 1.0) * 0.14
+
+                sp_renew_p = torch.where(conf_is_true, 0.03, torch.where(conf_is_rev, 0.09, 0.16))
+                sp_renew = u(self.b, self.w, self.c) < sp_renew_p[:, :, None]
+                sp_idx = (torch.arange(1, self.w + 1, device=dev)[None, :, None] * sp_renew).cummax(dim=1).values
+                sp_amp = torch.where(conf_is_true, 0.06, torch.where(conf_is_rev, 0.42, 0.38))
+                sp_raw = (u(self.b, self.w + 1, self.c) * 2.0 - 1.0) * sp_amp[:, :, None]
+                sp_raw[:, 0] = 0.0
+                sp_hist = sp_raw.gather(1, sp_idx)
+
+                m_renew = u(self.b, self.w, self.m) < 0.14
+                m_idx = (torch.arange(1, self.w + 1, device=dev)[None, :, None] * m_renew).cummax(dim=1).values
+                m_raw = (u(self.b, self.w + 1, self.m) * 2.0 - 1.0) * 0.20
+                m_raw[:, 0] = 0.0
+                man_q = m_raw.gather(1, m_idx).clamp(-0.92, 0.92)
+
+                kp_true = 0.24 + 0.28 * u(self.b, 1)
+                ki_true = 0.025 + 0.055 * u(self.b, 1)
+                kp_rev = 0.10 + 0.14 * u(self.b, 1)
+                ki_rev = 0.04 + 0.07 * u(self.b, 1)
+
                 prev_sig = zero(self.b, self.m)
                 for k in range(self.w):
                     self.load = d_hist[:, k]
-                    if k % 29 == 0:
-                        self.target = sp_nudge[:, k // 29]
+                    self.target = sp_hist[:, k]
                     err_h = self.target - self.y
                     sig = torch.bmm(base, err_h.unsqueeze(-1)).squeeze(-1)
-                    move = 0.30 * (sig - prev_sig) + 0.22 * sig
+                    move_true = kp_true * (sig - prev_sig) + ki_true * sig
+                    raw_rev = -(kp_rev * (sig - prev_sig) + ki_rev * sig)
+                    move_rev = (self.q + raw_rev).clamp(-0.18, 0.18) - self.q
+                    move_man = man_q[:, k] - self.q
+                    move = torch.where(conf_is_true, move_true, torch.where(conf_is_rev, move_rev, move_man))
                     prev_sig = sig
                     f = (move / self.rate).clamp(-1.0, 1.0)
                     self._advance(f)
@@ -573,13 +616,50 @@ class Field:
 # 2. Training Ticket Sampler (`v4_balanced` & `v42_full`) & Factory
 # ===========================================================================
 def _choose_prior(rng: random.Random, progress: float, blind_boost: bool = False) -> str:
+    """Sample from 4 prior tiers (`full`, `primary_only`, `mixed`, `none`) with ~35% `primary_only` (#418)."""
     if progress < 0.08:
-        weights = (0.75, 0.15, 0.10) if not blind_boost else (0.55, 0.25, 0.20)
+        weights = (0.35, 0.35, 0.15, 0.15) if not blind_boost else (0.25, 0.35, 0.20, 0.20)
     elif blind_boost:
-        weights = (0.40, 0.30, 0.30)
+        weights = (0.20, 0.35, 0.20, 0.25)
     else:
-        weights = (0.55, 0.25, 0.20)
+        weights = (0.30, 0.35, 0.20, 0.15)
     return rng.choices(PRIORS, weights=weights, k=1)[0]
+
+
+def _apply_primary_only_prior(env: Any, family: str) -> None:
+    """Mask off-diagonal active CV-MV pairs to `[1, 0, 0]` while keeping primary pairs `[1, sign, 1]` (#418).
+
+    Inactive / DV channels (where an entire CV row or MV column has `possible == 0`) strictly
+    retain `[0, 0, 1]` so padding/DV semantics are preserved 100%.
+    """
+    p = env.prior
+    if family in COMPOSITIONAL_CLASSES:
+        b_sz, c_dim, m_dim = p.shape[:3]
+        prim_mask = torch.zeros((b_sz, c_dim, m_dim), device=p.device, dtype=torch.bool)
+        idx = torch.arange(min(c_dim, m_dim), device=p.device)
+        prim_mask[:, idx, idx] = True
+        known_prim = prim_mask & (p[..., 1].abs() > 0.5) & (p[..., 2] > 0.5)
+        new_p = torch.zeros_like(p)
+        new_p[..., 0] = 1.0
+        new_p[..., 1] = torch.where(known_prim, p[..., 1], torch.zeros_like(p[..., 1]))
+        new_p[..., 2] = known_prim.to(p.dtype)
+        env.prior = new_p
+        env.prior_mode = "primary_only"
+        return
+
+    # HflashPretrainArena / general padded or DV-bearing environments:
+    row_active = p[..., 0].amax(dim=-1, keepdim=True) > 0.5
+    col_active = p[..., 0].amax(dim=-2, keepdim=True) > 0.5
+    active_edge = row_active & col_active
+    declared_link = active_edge & (p[..., 1].abs() > 0.5) & (p[..., 2] > 0.5)
+    unknown_active = active_edge & (~declared_link)
+
+    new_p = p.clone()
+    new_p[..., 0] = torch.where(unknown_active, torch.ones_like(p[..., 0]), p[..., 0])
+    new_p[..., 1] = torch.where(unknown_active, torch.zeros_like(p[..., 1]), p[..., 1])
+    new_p[..., 2] = torch.where(unknown_active, torch.zeros_like(p[..., 2]), p[..., 2])
+    env.prior = new_p
+    env.prior_mode = "primary_only"
 
 
 def _make_compositional_ticket(
@@ -1152,7 +1232,9 @@ def build_env(
         )
     if family in COMPOSITIONAL_CLASSES:
         cls = COMPOSITIONAL_CLASSES[family]
-        return cls(
+        req_prior = str(desc.get("prior", "full"))
+        init_prior = "full" if req_prior == "primary_only" else req_prior
+        env = cls(
             cfg,
             b=int(batch),
             z=int(desc["z"]),
@@ -1161,20 +1243,28 @@ def build_env(
             steps=int(steps),
             topology=str(desc["topology"]),
             mode=str(desc.get("mode", "mixed")),
-            prior=str(desc.get("prior", "full")),
+            prior=init_prior,
             stress=bool(desc.get("stress", False)),
             archive_k=k_arc,
         )
+        if req_prior == "primary_only":
+            _apply_primary_only_prior(env, family)
+        return env
     if family == "hflash_mech":
-        return HflashPretrainArena(
+        req_prior = str(desc.get("prior", "full"))
+        init_prior = "full" if req_prior == "primary_only" else req_prior
+        env = HflashPretrainArena(
             cfg,
             b=int(batch),
             plant_name=str(desc["plant_name"]),
             seed=int(desc["seed"]),
             device=device,
             steps=int(steps),
-            prior=str(desc.get("prior", "full")),
+            prior=init_prior,
             history=str(desc.get("history", "mixed")),
             archive_k=k_arc,
         )
+        if req_prior == "primary_only":
+            _apply_primary_only_prior(env, family)
+        return env
     raise ValueError(f"Unsupported training arena family: {family!r}")

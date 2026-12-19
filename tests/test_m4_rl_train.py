@@ -88,7 +88,7 @@ def test_roll_replay_consistency_and_divergence_guard() -> None:
     env = Field(cfg, b=2, c=2, m=2, seed=77, device="cpu", regime="ordinary", steps=16, prior="full", history="random")
     ep = roll(net, env, steps=16, groups=2, seed=88, sigma=0.22, amp=False)
 
-    # Confirm digest returns all 11 finite metrics with exact shape
+    # Confirm digest returns all 11 original + 8 physical-time/order-invariant finite metrics with exact shape
     d = digest(ep)
     assert set(d.keys()) == {
         "J",
@@ -102,6 +102,16 @@ def test_roll_replay_consistency_and_divergence_guard() -> None:
         "max_viol_dur",
         "recovery_steps",
         "econ_cost",
+        "J_total",
+        "J_per_phys_s",
+        "J_per_nom_tick",
+        "econ_total",
+        "econ_per_phys_s",
+        "econ_per_nom_tick",
+        "viol_phys_s",
+        "recover_phys_s",
+        "started_live",
+        "pre_dead",
     }
     for k, v in d.items():
         assert v.shape == (4,), f"{k}: unexpected shape {v.shape}"
@@ -176,6 +186,146 @@ def test_noise_hold_1_and_4_parity_and_unbiased_scaling() -> None:
     est_grad = float(coeff.sum().item())
     true_grad = 2.0 * (theta - y_star)
     assert abs(est_grad - true_grad) < 0.08, f"Biased noise_hold=4 estimator: got {est_grad:.4f}, expected {true_grad:.4f}"
+
+
+def test_issue_417_noise_hold_exact_block_policy_unbiasedness_and_parity() -> None:
+    """Issue #417 regression: exact block-held policy matches finite differences for all b, delayed/last-tick, mid-block authority changes, early trip, and update==shared_update."""
+    from aio.m4.core import decode
+
+    # 1. Exact #417 counterexample: H in (1, 2), 1-tick delay, dmu_0/dtheta=1, dmu_1/dtheta=b in (1, -1, -3)
+    n, g, sigma = 32768, 4, 0.30
+    h_fd = 1e-5
+    for hold in (1, 2):
+        eps = torch.randn(
+            n, 2 // hold, 1, generator=torch.Generator().manual_seed(109), dtype=torch.float64
+        ).repeat_interleave(hold, dim=1)
+
+        def _last(th: float) -> torch.Tensor:
+            return (decode(th + sigma * eps[:, 0, 0], 0.10) - 0.5).square()
+
+        c = torch.zeros(n, 2, 7, dtype=torch.float64)
+        c[:, 1, 0] = _last(0.0)
+        ep = dict(scores=c, groups=g, sigma=sigma, noise=eps, ok=torch.ones_like(eps), noise_hold=hold)
+        k = _score_coeff(ep, advantages(ep))
+        fd = float(((_last(h_fd) - _last(-h_fd)).mean() / (4.0 * h_fd)).item())
+        for b_slope in (1.0, -1.0, -3.0):
+            trainer_g = float((k[:, 0, 0] + b_slope * k[:, 1, 0]).sum().item())
+            assert abs(trainer_g - fd) < 0.01, f"H={hold}, b={b_slope}: trainer={trainer_g:.5f} vs fd={fd:.5f}"
+        if hold == 2:
+            assert torch.equal(k[:, 1, :], torch.zeros_like(k[:, 1, :]))
+
+    # 2. Last-tick-only effect (T=4, H=2, only block 1 tick 3 incurs cost from held action z_1 = mu_2 + sigma*eps_1)
+    eps4 = torch.randn(
+        n, 2, 1, generator=torch.Generator().manual_seed(211), dtype=torch.float64
+    ).repeat_interleave(2, dim=1)
+    slopes = torch.tensor([1.0, -5.0, 2.0, -7.0], dtype=torch.float64)
+
+    def _cost_last_tick(th: float) -> torch.Tensor:
+        # Block 1 starts at tick 2 with slope 2.0; action held into tick 3
+        return (decode(2.0 * th + sigma * eps4[:, 2, 0], 0.10) - 0.4).square()
+
+    c4 = torch.zeros(n, 4, 7, dtype=torch.float64)
+    c4[:, 3, 0] = _cost_last_tick(0.0)
+    ep4 = dict(scores=c4, groups=g, sigma=sigma, noise=eps4, ok=torch.ones_like(eps4), noise_hold=2)
+    k4 = _score_coeff(ep4, advantages(ep4))
+    fd4 = float(((_cost_last_tick(h_fd) - _cost_last_tick(-h_fd)).mean() / (8.0 * h_fd)).item())
+    est4 = float((k4[:, :, 0] * slopes[None, :]).sum().item())
+    assert abs(est4 - fd4) < 0.02, f"last-tick-only mismatch: est={est4:.5f} vs fd={fd4:.5f}"
+
+    # 3. Mid-block authority loss (ok=[1, 0]) AND mid-block authority gain (ok=[0, 1])
+    for ok_pat in ([1.0, 0.0], [0.0, 1.0]):
+        eps_m = torch.randn(
+            n, 1, 1, generator=torch.Generator().manual_seed(313), dtype=torch.float64
+        ).repeat_interleave(2, dim=1)
+        ok_m = torch.tensor(ok_pat, dtype=torch.float64)[None, :, None].expand(n, 2, 1).clone()
+
+        def _cost_auth(th: float) -> torch.Tensor:
+            a_blk = decode(th + sigma * eps_m[:, 0, 0], 0.10)
+            # Active tick applies a_blk; blocked tick applies 0
+            c0 = (a_blk * ok_pat[0] - 0.5).square()
+            c1 = (a_blk * ok_pat[1] - 0.5).square()
+            return c0, c1
+
+        c_m = torch.zeros(n, 2, 7, dtype=torch.float64)
+        c_m[:, 0, 0], c_m[:, 1, 0] = _cost_auth(0.0)
+        ep_m = dict(scores=c_m, groups=g, sigma=sigma, noise=eps_m, ok=ok_m, noise_hold=2)
+        k_m = _score_coeff(ep_m, advantages(ep_m))
+        p0, p1 = _cost_auth(h_fd)
+        m0, m1 = _cost_auth(-h_fd)
+        fd_m = float((((p0 + p1) - (m0 + m1)).mean() / (4.0 * h_fd)).item())
+        for b_slope in (1.0, -3.0):
+            est_m = float((k_m[:, 0, 0] + b_slope * k_m[:, 1, 0]).sum().item())
+            assert abs(est_m - fd_m) < 0.015, f"ok={ok_pat}, b={b_slope}: est={est_m:.5f} vs fd={fd_m:.5f}"
+
+    # 4. State-dependent early termination (trip mid-block zeros ok for rest of episode)
+    eps_t = torch.randn(
+        n, 2, 1, generator=torch.Generator().manual_seed(419), dtype=torch.float64
+    ).repeat_interleave(2, dim=1)
+
+    def _sim_trip(th: float) -> tuple[torch.Tensor, torch.Tensor]:
+        z0 = th + sigma * eps_t[:, 0, 0]
+        a0 = decode(z0, 0.10)
+        tripped = a0 > 0.25  # discontinuous state-dependent trip on block 0 tick 0
+        z1 = th + sigma * eps_t[:, 2, 0]
+        a1 = decode(z1, 0.10)
+        c_t = torch.zeros(n, 4, dtype=torch.float64)
+        c_t[:, 0] = (a0 - 0.1).square() + 3.5 * tripped.double()
+        c_t[:, 1] = torch.where(tripped, torch.full_like(a0, 3.0), (a0 - 0.1).square())
+        c_t[:, 2] = torch.where(tripped, torch.full_like(a1, 3.0), (a1 - 0.2).square())
+        c_t[:, 3] = torch.where(tripped, torch.full_like(a1, 3.0), (a1 - 0.2).square())
+        ok_t = torch.ones(n, 4, 1, dtype=torch.float64)
+        ok_t[tripped, 1:, :] = 0.0
+        return c_t, ok_t
+
+    c_trip, ok_trip = _sim_trip(0.0)
+    sc_trip = torch.zeros(n, 4, 7, dtype=torch.float64)
+    sc_trip[:, :, 0] = c_trip
+    ep_trip = dict(scores=sc_trip, groups=g, sigma=sigma, noise=eps_t, ok=ok_trip, noise_hold=2)
+    k_trip = _score_coeff(ep_trip, advantages(ep_trip))
+    est_trip = float(k_trip.sum().item())
+    # Exact split-domain integral derivative of E[mean(c_t)] across the discontinuous trip threshold z_star
+    z_star = math.atanh(0.10 + 0.90 * 0.25)
+
+    def _exact_trip_j(th: float) -> torch.Tensor:
+        g1 = torch.linspace(-8.0, z_star, 2001, dtype=torch.float64)
+        g2 = torch.linspace(z_star, 8.0, 2001, dtype=torch.float64)
+        g_all = torch.linspace(-8.0, 8.0, 2001, dtype=torch.float64)
+        norm_c = sigma * math.sqrt(2.0 * math.pi)
+        p1 = torch.exp(-0.5 * ((g1 - th) / sigma).square()) / norm_c
+        p2 = torch.exp(-0.5 * ((g2 - th) / sigma).square()) / norm_c
+        pa = torch.exp(-0.5 * ((g_all - th) / sigma).square()) / norm_c
+        e_a1_sq = torch.trapezoid((decode(g_all, 0.10) - 0.2).square() * pa, g_all)
+        j_safe = (2.0 * (decode(g1, 0.10) - 0.1).square() + 2.0 * e_a1_sq) / 4.0
+        j_trip = ((decode(g2, 0.10) - 0.1).square() + 12.5) / 4.0
+        return torch.trapezoid(j_safe * p1, g1) + torch.trapezoid(j_trip * p2, g2)
+
+    exact_trip_grad = float(((_exact_trip_j(h_fd) - _exact_trip_j(-h_fd)) / (2.0 * h_fd)).item())
+    assert abs(est_trip - exact_trip_grad) < 0.03, (
+        f"early-trip mismatch: est={est_trip:.5f} vs exact={exact_trip_grad:.5f}"
+    )
+
+    # 5. End-to-end `roll` + `update == shared_update` parity for H=2, 3 (non-divisor of refresh=8), and 12 (H > refresh)
+    torch.manual_seed(417)
+    cfg = _tiny_cfg(window=32, archive=1)  # refresh=8
+    net = DirectPolicy(cfg)
+    for hold in (2, 3, 12):
+        env = Field(cfg, b=2, c=2, m=2, seed=417 + hold, device="cpu", regime="outage", steps=16, prior="mixed", history="random")
+        ep_r = roll(net, env, steps=16, groups=3, seed=517 + hold, sigma=0.25, amp=False, noise_hold=hold)
+        # Held mu within each block
+        for b0 in range(0, 16, hold):
+            b1 = min(16, b0 + hold)
+            for tk in range(b0 + 1, b1):
+                assert torch.equal(ep_r["mu"][:, tk], ep_r["mu"][:, b0])
+        n0, n1 = copy.deepcopy(net), copy.deepcopy(net)
+        o0 = torch.optim.AdamW(n0.parameters(), lr=3e-4)
+        o1 = torch.optim.AdamW(n1.parameters(), lr=3e-4)
+        m0 = update(n0, ep_r, o0, amp=False, clip=1e10, micro=4)
+        m1 = shared_update(n1, ep_r, o1, amp=False, clip=1e10, micro=4)
+        assert torch.isfinite(m0).all() and torch.isfinite(m1).all()
+        assert float(m0[-1]) < 1e-4 and float(m1[-1]) < 1e-4
+        g0, g1 = _flat_grad(n0), _flat_grad(n1)
+        rel = float((g0 - g1).norm() / g0.norm().clamp_min(1e-12))
+        assert rel < 1e-5, f"hold={hold}: update vs shared_update rel_grad={rel}"
 
 
 def test_effective_batch_micro_scaling() -> None:
@@ -447,11 +597,17 @@ def test_digest_11_metrics_exact_values_and_roll_extra_capture() -> None:
     scores[4, 10:, 5] = 1.0
 
     d = digest({"scores": scores, "extra": extra})
-    assert len(d) == 11
+    assert len(d) == 21
     assert torch.allclose(d["max_viol"], torch.tensor([0.0, 0.9, 0.0, 0.0, 0.0], dtype=torch.float64))
     assert torch.allclose(d["max_viol_dur"], torch.tensor([0.0, 4.0, 3.0, 0.0, 0.0], dtype=torch.float64))
     assert torch.allclose(d["recovery_steps"], torch.tensor([0.0, 5.0, 3.0, 16.0, 10.0], dtype=torch.float64))
     assert torch.allclose(d["econ_cost"], torch.tensor([1.5, 7.5, 0.0, 0.0, 0.0], dtype=torch.float64))
+    # Fallback dt=1, dt_nom=1: viol_phys_s == total violating ticks, recover_phys_s == recovery_steps
+    assert torch.allclose(d["viol_phys_s"], torch.tensor([0.0, 6.0, 3.0, 0.0, 0.0], dtype=torch.float64))
+    assert torch.allclose(d["recover_phys_s"], d["recovery_steps"])
+    assert torch.allclose(d["econ_total"], torch.tensor([24.0, 120.0, 0.0, 0.0, 0.0], dtype=torch.float64))
+    assert torch.allclose(d["econ_per_phys_s"], d["econ_cost"])
+    assert torch.allclose(d["econ_per_nom_tick"], d["econ_cost"])
 
     # 2) Verify `roll()` captures env.last_max_viol / last_any_viol / last_econ_cost with zero syncs
     torch.manual_seed(17)
@@ -794,3 +950,55 @@ def test_v42_archive_k_choices_build_env_compat_and_ood_comp_dev_val(
     }
     assert math.isfinite(dev_out["dev_cvar_q"])
     assert math.isfinite(dev_out["dev_score"])
+
+
+def test_issue_423_digest_physical_time_invariance_and_roll_dt_capture() -> None:
+    """Issue #423 regression: physical-time/order-invariant digest metrics match across 1x vs 2x dt_override."""
+    from hflash.plants.physical_field import PhysicalField
+
+    cfg = M4Config(size="tiny", window=32, patch=8, refresh=8, fast=5, deadband=0.10, archive=0)
+    e1 = PhysicalField(
+        cfg, b=2, c=2, m=2, seed=909, device="cpu", regime="econ_dispatch", steps=64, history="quiet"
+    )
+    e2 = PhysicalField(
+        cfg,
+        b=2,
+        c=2,
+        m=2,
+        seed=909,
+        device="cpu",
+        regime="econ_dispatch",
+        steps=32,
+        history="quiet",
+        dt_override=2.0 * e1.dt_nom,
+    )
+    net = DirectPolicy(cfg).eval()
+    zero_baseline = lambda env, tick: torch.zeros_like(env.q)  # noqa: E731
+    ep1 = roll(net, e1, steps=64, groups=1, seed=11, sigma=0.0, baseline=zero_baseline)
+    ep2 = roll(net, e2, steps=32, groups=1, seed=11, sigma=0.0, baseline=zero_baseline)
+
+    # roll() captures dt, dt_nom, and episode_phys_s cleanly from PhysicalField
+    assert ep1["dt_nom"] is not None and ep2["dt_nom"] is not None
+    assert torch.allclose(ep1["dt_nom"], ep2["dt_nom"])
+    assert torch.allclose(ep2["dt"], 2.0 * ep1["dt"])
+
+    d1, d2 = digest(ep1), digest(ep2)
+    # Per-tick J and econ_cost remain backward-compatible (double at 2x slower sampling)
+    assert torch.allclose(d2["J"], 2.0 * d1["J"], rtol=1e-5, atol=1e-6)
+    assert torch.allclose(d2["econ_cost"], 2.0 * d1["econ_cost"], rtol=1e-5, atol=1e-6)
+    # Physical-time / order-invariant metrics are IDENTICAL across 1x and 2x dt!
+    for key in (
+        "J_total",
+        "J_per_phys_s",
+        "J_per_nom_tick",
+        "econ_total",
+        "econ_per_phys_s",
+        "econ_per_nom_tick",
+    ):
+        assert torch.allclose(d1[key], d2[key], rtol=1e-5, atol=1e-6), f"{key}: {d1[key]} vs {d2[key]}"
+
+    # Direct dt/dt_nom overrides on digest() match explicit scaling for viol_phys_s and recover_phys_s
+    d_explicit = digest({"scores": ep2["scores"], "extra": ep2["extra"]}, dt=ep2["dt"], dt_nom=ep2["dt_nom"])
+    assert torch.allclose(d_explicit["J_per_phys_s"], d2["J_per_phys_s"], atol=1e-12)
+    assert torch.allclose(d_explicit["viol_phys_s"], d2["viol_phys_s"], atol=1e-12)
+    assert torch.allclose(d_explicit["recover_phys_s"], d2["recover_phys_s"], atol=1e-12)

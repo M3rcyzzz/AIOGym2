@@ -51,7 +51,7 @@ from aio.m4.eval_envs import (
     hold_policy,
     make_eval_env,
 )
-from aio.m4.rl import digest, roll, segment, shared_update, update
+from aio.m4.rl import digest, roll, segment, shared_update, summarize_handover, update
 
 
 def source_id() -> str:
@@ -1148,6 +1148,12 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
         live_total += live_step
         elapsed_s = time.perf_counter() - t0
 
+        ho = summarize_handover(ep_dig)
+        sl_frac = ho["started_live_frac"]
+        j_sl = ho["J_started_live"]
+        tr_sl = ho["trip_rate_started_live"]
+        pre_dead_branches = int(round(ho["n_pre_dead"]))
+
         row: dict[str, Any] = dict(
             step=i,
             c=c_dim,
@@ -1158,7 +1164,11 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
             eff_micro=eff_micro,
             archive_k=step_archive_k,
             loss=round(float(vals[0]), 7),
+            loss_started_live=round(j_sl, 7) if math.isfinite(j_sl) else None,
             trip_rate=round(float(vals[1]), 6),
+            trip_rate_started_live=round(tr_sl, 6) if math.isfinite(tr_sl) else None,
+            started_live_frac=round(sl_frac, 6),
+            pre_dead_branches=pre_dead_branches,
             live_steps=live_step,
             adv_rms=round(float(vals[3]), 7),
             grad_norm=round(float(vals[4]), 7),
@@ -1175,6 +1185,12 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
             noise_hold=step_noise_hold,
             elapsed_s=round(elapsed_s, 3),
         )
+        if hasattr(env, "pre_failed_initial"):
+            row["pre_failed_initial"] = int(getattr(env, "pre_failed_initial", 0))
+            row["pre_recovered_count"] = int(getattr(env, "pre_recovered_count", 0))
+            row["pre_dead_count"] = int(getattr(env, "pre_dead_count", 0))
+            row["pre_dead_tripped"] = int(getattr(env, "pre_dead_tripped", 0))
+            row["pre_dead_fail"] = int(getattr(env, "pre_dead_fail", 0))
         if active_cvar_q is not None:
             row["cvar_q"] = round(float(active_cvar_q), 6)
         del ep, env

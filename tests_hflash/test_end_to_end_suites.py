@@ -65,7 +65,7 @@ def test_top_level_facade_exports_all_high_frequency_apis():
     assert not hasattr(hflash, "SIMCPI")
     assert len(hflash.FAMILIES) == 14
     assert len(hflash.MIXTURES) == 7
-    assert len(hflash.list_plants()) == 50
+    assert len(hflash.list_plants()) == 54
     assert len(hflash.list_suites()) == 10
 
 

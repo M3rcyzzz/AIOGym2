@@ -40,12 +40,19 @@ from aio.m4.eval_envs import (
     EVAL_CASES,
     PI_GRID_161,
     BumplessPI,
+    ColinearOutageRig,
+    CompressedAirHeaderPlant,
+    DelayChoiceRig,
     IndependentTanks,
     PairRig,
+    SamePlantRateRig,
+    cum_gain_baseline,
     hold_policy,
     make_eval_env,
+    oracle_delay_upper,
     pairs,
     rollout_baseline,
+    summarize_physical_time_metrics,
     tune_pi,
     tune_pi_expanded,
 )
@@ -839,3 +846,189 @@ def test_header_buffer_stress_controllable_with_shared_header() -> None:
     res_c = rollout_baseline(env_c, coord_pi)
     assert float(res_c["trip"].mean()) == 0.0
     assert float(res_c["J"].mean()) < float(res_h["J"].mean())
+
+
+# ---------------------------------------------------------------------------
+# 8. Regression tests for Issues #416, #418, #420, and #423
+# ---------------------------------------------------------------------------
+def test_primary_only_prior_distribution_and_build_env_support() -> None:
+    """Issue #418: 4th prior tier `primary_only` (~35% in v42_full) works across all arena families."""
+    assert set(PRIORS) == {"full", "primary_only", "mixed", "none"}
+
+    n_tickets = 1500
+    pri_counts = Counter(
+        sample_ticket(seed=418, step=i, iters=2000, shapes_mode="mixed", mix_profile="v42_full")[0]["prior"]
+        for i in range(1, n_tickets + 1)
+    )
+    prim_share = pri_counts["primary_only"] / n_tickets
+    assert 0.28 <= prim_share <= 0.42, f"Expected ~35% primary_only in v42_full, got {prim_share:.3f}"
+    for tier in PRIORS:
+        assert pri_counts[tier] > 100, f"Prior tier {tier!r} under-sampled: {pri_counts}"
+
+    cfg = _cfg(window=32, archive=0)
+    # Field & PhysicalField
+    for fam in ("field", "physical_field"):
+        env = build_env(
+            cfg,
+            dict(family=fam, c=4, m=3, regime="coupled", prior="primary_only", history="quiet", seed=M4_TRAIN_SEED_MIN + 418),
+            batch=4,
+            steps=8,
+            device="cpu",
+        )
+        j_ix = torch.arange(env.m)
+        pm = env.mix == j_ix[None, None, :]
+        assert (env.prior[..., 0] == 1.0).all()
+        assert (env.prior[..., 2][pm] == 1.0).all()
+        assert (env.prior[..., 1][~pm] == 0.0).all()
+        assert (env.prior[..., 2][~pm] == 0.0).all()
+
+    # All 5 compositional families via build_env
+    for fam in COMPOSITIONAL_FAMILIES:
+        c_dim, m_dim = compositional_dims(fam, 3)
+        env = build_env(
+            cfg,
+            dict(family=fam, c=c_dim, m=m_dim, z=3, topology="ring", mode="mixed", prior="primary_only", stress=False, seed=M4_TRAIN_SEED_MIN + 419),
+            batch=2,
+            steps=8,
+            device="cpu",
+        )
+        assert (env.prior[..., 0] == 1.0).all()
+        diag_mask = torch.zeros(2, c_dim, m_dim, dtype=torch.bool)
+        idx = torch.arange(min(c_dim, m_dim))
+        diag_mask[:, idx, idx] = True
+        assert (env.prior[..., 2][diag_mask] == 1.0).all()
+        assert (env.prior[..., 1][~diag_mask] == 0.0).all()
+        assert (env.prior[..., 2][~diag_mask] == 0.0).all()
+
+    # HflashPretrainArena via build_env
+    env_hf = build_env(
+        cfg,
+        dict(family="hflash_mech", plant_name="exothermic_cstr_direct", prior="primary_only", history="mixed", seed=M4_TRAIN_SEED_MIN + 420),
+        batch=2,
+        steps=8,
+        device="cpu",
+    )
+    row_act = env_hf.prior[..., 0].amax(dim=-1, keepdim=True) > 0.5
+    col_act = env_hf.prior[..., 0].amax(dim=-2, keepdim=True) > 0.5
+    active = row_act & col_act
+    # No active CV-MV pair is falsely encoded as confirmed-zero [0, 0, 1]!
+    assert ((env_hf.prior[..., 0] == 1.0)[active]).all()
+
+
+def test_field_confounded_pi_breaks_linear_shortcut() -> None:
+    """Issue #420: Field `confounded_pi` breaks the exact (req, err) linear shortcut (< 80% instead of 128/128)."""
+    cfg = M4Config()
+    for regime in ("ordinary", "slow", "long_deadtime", "inverse", "stiction"):
+        env = Field(
+            cfg, b=128, c=1, m=1, seed=4917, device="cpu", regime=regime, steps=64, prior="none", history="confounded_pi"
+        )
+        h = env.hist
+        err = h[:, 1:, 0, 3] - h[:, :-1, 0, 0]
+        sign = (h[:, 2:, 1, 3] * (0.52 * err[:, 1:] - 0.30 * err[:, :-1])).sum(1).sign()
+        acc = float((sign == env.gain[:, 0, 0].sign()).float().mean().item())
+        assert acc < 0.80, f"Field confounded_pi ({regime}) shortcut accuracy still too high: {acc:.3f}"
+
+
+@pytest.mark.parametrize("where", ["recent", "archive"])
+def test_delay_choice_rig_decision_separation(where: str) -> None:
+    """Issue #416: DelayChoiceRig strictly separates fast vs slow decisions (`oracle > cum_gain` & `cum_gain right == wrong`)."""
+    cfg = _cfg(window=64, archive=1, fast=5)
+    n_pairs, steps = 8, 48
+    env_r = DelayChoiceRig(cfg, n=n_pairs, steps=steps, seed=M4_EVAL_SEED_BASE + 416, where=where, view="right")
+    env_w = DelayChoiceRig(cfg, n=n_pairs, steps=steps, seed=M4_EVAL_SEED_BASE + 416, where=where, view="wrong")
+    env_f = DelayChoiceRig(cfg, n=n_pairs, steps=steps, seed=M4_EVAL_SEED_BASE + 416, where=where, view="flat")
+    env_o = DelayChoiceRig(cfg, n=n_pairs, steps=steps, seed=M4_EVAL_SEED_BASE + 416, where=where, view="right")
+
+    # Exact matched current state, fast suffix, visible MV1 price, and identical cumulative gain == +1.0.
+    assert torch.equal(env_r.snap, pairs(env_r.snap))
+    assert torch.equal(env_r.hist[:, -cfg.fast - 1 :], pairs(env_r.hist[:, -cfg.fast - 1 :]))
+    assert torch.allclose(env_r.spec[:, 1:, 5], torch.tensor([0.0, 0.20]).expand(2 * n_pairs, 2))
+    h_src = env_r.hist if env_r.archive is None else env_r.archive[:, 0]
+    g_cum = h_src[:, :, 0, 0].double().sum(1) / h_src[:, :, 1, 0].double().sum(1)
+    assert torch.allclose(g_cum, torch.ones_like(g_cum), atol=1e-5)
+
+    res_r = rollout_baseline(env_r, cum_gain_baseline(), steps=steps)
+    res_w = rollout_baseline(env_w, cum_gain_baseline(), steps=steps)
+    res_f = rollout_baseline(env_f, cum_gain_baseline(), steps=steps)
+    res_o = rollout_baseline(env_o, oracle_delay_upper(), steps=steps)
+
+    # Order-invariant cum_gain_baseline gets J_right == J_wrong (cannot exploit timing).
+    assert float((res_r["J"] - res_w["J"]).abs().max().item()) == 0.0
+    # Oracle delay upper bound strictly beats cum_gain and flat by a large margin!
+    assert float(res_o["J"].mean().item()) < float(res_r["J"].mean().item()) * 0.40
+    assert float(res_o["J"].mean().item()) < float(res_f["J"].mean().item()) * 0.40
+    with pytest.raises(ValueError):
+        env_r.fork(2)
+
+
+def test_compressed_air_header_plant_blind_only_and_controllable() -> None:
+    """Issue #420: CompressedAirHeaderPlant is strictly blind-only (never in train/dev) and supports 3 auth x 3 prior x dt."""
+    # Confirm NEVER sampled in v42_full or v4_balanced and NEVER in DEV_CASES.
+    dev_families = {c.family for c in DEV_CASES}
+    assert "compressed_air" not in dev_families and "air_header" not in dev_families
+    for profile in ("v42_full", "v4_balanced"):
+        for step in range(1, 200):
+            desc, _ = sample_ticket(seed=777, step=step, iters=500, mix_profile=profile)
+            assert "air" not in str(desc.get("family", "")).lower()
+
+    cfg = _cfg(window=32, archive=1, fast=5)
+    for auth in ("direct", "inner_sp", "partial_outage"):
+        for pri in ("full", "primary_only", "none"):
+            e_h = CompressedAirHeaderPlant(cfg, b=2, steps=32, seed=M4_EVAL_SEED_BASE + 80_100, z=3, auth_mode=auth, prior=pri, dt=2.0)
+            e_l = CompressedAirHeaderPlant(cfg, b=2, steps=32, seed=M4_EVAL_SEED_BASE + 80_100, z=3, auth_mode=auth, prior=pri, dt=2.0)
+            assert (e_h.c, e_h.m) == (4, 5)
+            with pytest.raises(ValueError):
+                e_h.fork(2)
+            if pri == "primary_only":
+                assert (e_h.prior[..., 0] == 1.0).all()
+                assert int((e_h.prior[..., 2] == 1.0).sum().item()) == 2 * e_h.c
+            rh = rollout_baseline(e_h, hold_policy, steps=32)
+            rl = rollout_baseline(e_l, lambda env, tick: env.legacy_action(tick), steps=32)
+            assert int(rl["trip"].sum().item()) == 0
+            assert float(rl["J"].mean().item()) < float(rh["J"].mean().item())
+            assert float(rl["econ_cost"].mean().item()) > 0.0
+
+    # Multi-rate dt support
+    e_fast = CompressedAirHeaderPlant(cfg, b=2, steps=32, seed=M4_EVAL_SEED_BASE + 80_200, z=2, dt=1.0)
+    e_slow = CompressedAirHeaderPlant(cfg, b=2, steps=16, seed=M4_EVAL_SEED_BASE + 80_200, z=2, dt=2.0)
+    assert torch.equal(e_fast.v_hdr, e_slow.v_hdr)
+    assert torch.equal(e_fast.episode_phys_s, e_slow.episode_phys_s)
+
+
+def test_colinear_outage_rig_and_same_plant_rate_rig() -> None:
+    """Issues #420 & #423: ColinearOutageRig views and SamePlantRateRig physical-time invariance."""
+    cfg = _cfg(window=64, archive=1, fast=5)
+    e_ind = ColinearOutageRig(cfg, n=4, steps=24, seed=M4_EVAL_SEED_BASE + 85_000, view="indistinguishable")
+    e_prb = ColinearOutageRig(cfg, n=4, steps=24, seed=M4_EVAL_SEED_BASE + 85_000, view="independent_probe")
+    e_wrg = ColinearOutageRig(cfg, n=4, steps=24, seed=M4_EVAL_SEED_BASE + 85_000, view="wrong")
+    assert torch.equal(e_ind.hist, pairs(e_ind.hist))
+    assert (e_ind.mob[:, 1] == 0.0).all() and (e_ind.snap[:, 2, 8] == 0.0).all()
+    assert torch.equal(e_prb.snap, pairs(e_prb.snap))
+    assert torch.equal(e_prb.hist[:, -cfg.fast - 1 :], pairs(e_prb.hist[:, -cfg.fast - 1 :]))
+    assert not torch.equal(e_prb.hist, pairs(e_prb.hist))
+    assert torch.equal(e_wrg.hist[:, :-1], pairs(e_prb.hist[:, :-1]))
+    with pytest.raises(ValueError):
+        e_ind.fork(2)
+
+    # SamePlantRateRig quiet & shared_trace (steps_1x=48 so 1/4, 1/3, 1/2, 3/4 events align on 1x & 2x grids)
+    cfg_sm = _cfg(window=32, archive=0, fast=5)
+    for pmode in ("quiet", "shared_trace"):
+        rig = SamePlantRateRig(cfg_sm, b=2, c=2, m=2, seed=M4_EVAL_SEED_BASE + 90_100, regime="econ_dispatch", steps_1x=48, prefix_mode=pmode)
+        e1, e2 = rig.build_pair()
+        assert torch.equal(e1.gain, e2.gain)
+        assert torch.equal(e1.episode_phys_s, e2.episode_phys_s)
+        assert torch.allclose(e1.phys, e2.phys, atol=1e-6)
+        sc1, ex1, sc2, ex2 = [], [], [], []
+        for _ in range(e1.steps):
+            j, m = e1.step(torch.zeros_like(e1.q))
+            sc1.append(torch.cat([j[:, None], m], 1))
+            ex1.append(torch.stack([e1.last_max_viol, e1.last_any_viol.float(), e1.last_econ_cost], 1))
+        for _ in range(e2.steps):
+            j, m = e2.step(torch.zeros_like(e2.q))
+            sc2.append(torch.cat([j[:, None], m], 1))
+            ex2.append(torch.stack([e2.last_max_viol, e2.last_any_viol.float(), e2.last_econ_cost], 1))
+        s1 = summarize_physical_time_metrics(torch.stack(sc1, 1), torch.stack(ex1, 1), e1)
+        s2 = summarize_physical_time_metrics(torch.stack(sc2, 1), torch.stack(ex2, 1), e2)
+        if pmode == "quiet":
+            for k in ("J_total", "J_per_phys_s", "J_per_nom_tick", "econ_total", "econ_per_phys_s"):
+                assert torch.allclose(s1[k], s2[k], rtol=1e-5, atol=1e-5), f"Mismatch on {k}"
