@@ -16,14 +16,19 @@ Features:
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+import gc
 import hashlib
+import inspect
 import json
 import math
 import os
 import platform
+import random
 import time
 from pathlib import Path
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Mapping, Optional, Sequence, Union
 
 import torch
 
@@ -161,6 +166,168 @@ def _truncate_jsonl(path: Path, max_step: int) -> list[dict[str, Any]]:
     return parsed
 
 
+_CST_TZ = timezone(timedelta(hours=8))
+
+
+def _now_cst() -> datetime:
+    """Return current wall-clock time in CST (Asia/Shanghai, UTC+8)."""
+    return datetime.now(_CST_TZ)
+
+
+def _parse_int_choices(raw: str, *, min_val: int, name: str) -> tuple[int, ...]:
+    """Parse a comma-separated list of integers into a validated tuple."""
+    text = str(raw).strip()
+    if not text:
+        return ()
+    out: list[int] = []
+    for tok in text.split(","):
+        tok_s = tok.strip()
+        if not tok_s:
+            raise ValueError(f"{name} contains an empty entry in {raw!r}")
+        val = int(tok_s)
+        if val < min_val:
+            raise ValueError(f"{name} entries must be >= {min_val}, got {val} in {raw!r}")
+        out.append(val)
+    return tuple(out)
+
+
+def _stable_step_rng(seed: int, step: int, tag: str) -> random.Random:
+    """Cross-process deterministic per-step RNG (never depends on salted Python `hash`)."""
+    digest_bytes = hashlib.blake2b(f"{int(seed)}:{int(step)}:{tag}".encode("utf-8"), digest_size=8).digest()
+    return random.Random(int.from_bytes(digest_bytes, "little"))
+
+
+def _select_archive_k(seed: int, step: int, default_k: int, choices: tuple[int, ...]) -> int:
+    """Deterministically select per-step archive chunk count `K`."""
+    if not choices:
+        return int(default_k)
+    if len(choices) == 1:
+        return int(choices[0])
+    return int(_stable_step_rng(seed, step, "archive_k").choice(choices))
+
+
+def _select_noise_hold(
+    seed: int,
+    step: int,
+    desc: Mapping[str, Any],
+    default_hold: int,
+    choices: tuple[int, ...],
+) -> int:
+    """Deterministically select per-step coherent `noise_hold` (biasing longer hold on slow/deadtime regimes)."""
+    if not choices:
+        return int(default_hold)
+    if len(choices) == 1:
+        return int(choices[0])
+    rng = _stable_step_rng(seed, step, "noise_hold")
+    regime = str(desc.get("regime", "")).lower()
+    if regime in ("long_deadtime", "slow", "inventory") or "deadtime" in regime or "slow" in regime:
+        weights = [float(h) for h in choices]
+    elif regime in ("quiet", "boundary_quiet"):
+        weights = [1.0 / float(h) for h in choices]
+    else:
+        weights = [1.0 for _ in choices]
+    return int(rng.choices(choices, weights=weights, k=1)[0])
+
+
+def _parse_hm(value: Union[str, tuple[int, int]], *, allow_24: bool = False) -> int:
+    """Parse `(hour, minute)` or `'HH:MM'` into minutes since midnight."""
+    if isinstance(value, tuple):
+        if len(value) != 2:
+            raise ValueError(f"Expected (hour, minute) 2-tuple, got {value!r}")
+        h, m = int(value[0]), int(value[1])
+    elif isinstance(value, str):
+        parts = value.strip().split(":")
+        if len(parts) != 2:
+            raise ValueError(f"Expected 'HH:MM' time string, got {value!r}")
+        h, m = int(parts[0]), int(parts[1])
+    else:
+        raise TypeError(f"Expected 'HH:MM' str or (H, M) tuple, got {type(value).__name__}")
+    if allow_24 and h == 24 and m == 0:
+        return 24 * 60
+    if not (0 <= h <= 23 and 0 <= m <= 59):
+        raise ValueError(f"Time out of range: {value!r}")
+    return h * 60 + m
+
+
+def _parse_quiet_spec(spec: str) -> list[tuple[int, int, str]]:
+    """Parse quiet-hours spec such as `'00:00-10:30'` or `'23:00-07:30'` into `(start_min, end_min, end_label)`."""
+    text = str(spec).strip()
+    if not text:
+        return []
+    windows: list[tuple[int, int, str]] = []
+    for seg in text.split(","):
+        seg_s = seg.strip()
+        if not seg_s:
+            continue
+        parts = seg_s.split("-")
+        if len(parts) != 2:
+            raise ValueError(f"Invalid quiet-hours window {seg_s!r}; expected 'HH:MM-HH:MM'")
+        start_min = _parse_hm(parts[0].strip(), allow_24=False)
+        end_str = parts[1].strip()
+        end_min = _parse_hm(end_str, allow_24=True)
+        windows.append((start_min, end_min, end_str))
+    if not windows:
+        raise ValueError(f"Invalid empty quiet-hours spec: {spec!r}")
+    return windows
+
+
+def _in_quiet_window(now_hm: Union[str, tuple[int, int]], spec: str) -> bool:
+    """Return True iff wall-clock time `now_hm` (`(H, M)` or `'HH:MM'`) falls in `spec` (`[start, end)`).
+
+    Supports both same-day windows (e.g. `'00:00-10:30'`) and midnight-wrapping windows
+    (e.g. `'22:30-06:00'`). Empty `spec` returns False.
+    """
+    windows = _parse_quiet_spec(spec)
+    if not windows:
+        return False
+    now_min = _parse_hm(now_hm, allow_24=False)
+    for start_min, end_min, _ in windows:
+        if start_min == end_min:
+            continue
+        if start_min < end_min:
+            if start_min <= now_min < end_min:
+                return True
+        else:
+            if now_min >= start_min or now_min < end_min:
+                return True
+    return False
+
+
+def _quiet_window_end_label(now_hm: Union[str, tuple[int, int]], spec: str) -> str:
+    """Return the end-time string (e.g. `'10:30'`) of the active quiet window for `now_hm`."""
+    windows = _parse_quiet_spec(spec)
+    now_min = _parse_hm(now_hm, allow_24=False)
+    for start_min, end_min, end_str in windows:
+        if start_min == end_min:
+            continue
+        if (start_min < end_min and start_min <= now_min < end_min) or (
+            start_min > end_min and (now_min >= start_min or now_min < end_min)
+        ):
+            return end_str
+    return windows[0][2] if windows else ""
+
+
+def _arch_cfg(cfg: M4Config) -> M4Config:
+    """Strip runtime-only `grad_ckpt` flag for architectural compatibility checks."""
+    return replace(cfg, grad_ckpt=False)
+
+
+def _build_env_with_archive(
+    cfg: M4Config,
+    desc: dict[str, Any],
+    batch: int,
+    steps: int,
+    device: str,
+    archive_k: int,
+) -> Any:
+    """Call `build_env`, passing `archive_k` cleanly if supported by the arena version."""
+    step_cfg = cfg if cfg.archive == archive_k else replace(cfg, archive=archive_k)
+    params = inspect.signature(build_env).parameters
+    if "archive_k" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return build_env(step_cfg, desc, batch, steps, device, archive_k=archive_k)
+    return build_env(step_cfg, desc, batch, steps, device)
+
+
 def _desc_dims(desc: Mapping[str, Any]) -> tuple[int, int, int]:
     """Infer `(C, M, N=C+M)` from a ticket descriptor returned by `sample_ticket`."""
     if "c" in desc and "m" in desc and desc["c"] is not None and desc["m"] is not None:
@@ -183,12 +350,26 @@ def effective_batch_micro(args: argparse.Namespace, desc: Mapping[str, Any]) -> 
     b = int(args.batch)
     micro = int(args.micro)
     if args.batch_scale_large:
+        max_b16 = int(getattr(args, "max_batch_16", 0))
+        max_m16 = int(getattr(args, "max_micro_16", 0))
+        z_val = desc.get("z")
+        fam = str(desc.get("family", desc.get("kind", ""))).lower()
+        is_mid_tier = (
+            n_ch >= 16
+            or (z_val is not None and int(z_val) >= 4)
+            or ("hflash" in fam and ("c" not in desc or desc.get("c") is None))
+        )
+        if is_mid_tier:
+            if max_b16 > 0:
+                b = min(b, max_b16)
+            if max_m16 > 0:
+                micro = min(micro, max_m16)
+        if n_ch >= 30:
+            b = min(b, int(args.max_batch_24))
+            micro = min(micro, int(args.max_micro_24))
         if n_ch >= 50:
             b = min(b, int(args.max_batch_48))
             micro = min(micro, int(args.max_micro_48))
-        elif n_ch >= 30:
-            b = min(b, int(args.max_batch_24))
-            micro = min(micro, int(args.max_micro_24))
     return max(1, b), max(1, micro)
 
 
@@ -226,7 +407,7 @@ def _summarize_digest(d: dict[str, torch.Tensor]) -> dict[str, float]:
     tail_k = max(1, math.ceil(n * 0.10))
     j_sorted = sorted(float(x) for x in j)
     tail10 = sum(j_sorted[-tail_k:]) / tail_k
-    return dict(
+    out = dict(
         J=round(float(d["J"].mean().item()), 6),
         tail10=round(float(tail10), 6),
         trip=round(float(d["trip"].mean().item()), 6),
@@ -234,6 +415,10 @@ def _summarize_digest(d: dict[str, torch.Tensor]) -> dict[str, float]:
         in_band=round(float(d["in_band"].mean().item()), 6),
         iae=round(float(d["iae"].mean().item()), 6),
     )
+    for k in ("max_viol", "max_viol_dur", "recovery_steps", "econ_cost"):
+        if k in d:
+            out[k] = round(float(d[k].mean().item()), 6)
+    return out
 
 
 DEV_SINGLE_NAMES: tuple[str, ...] = (
@@ -243,6 +428,11 @@ DEV_SINGLE_NAMES: tuple[str, ...] = (
     "inverse",
     "quiet",
     "boundary_quiet",
+)
+DEV_OOD_COMP_EXTRA_NAMES: tuple[str, ...] = (
+    "hx_tree_5z_stress",
+    "utility_tree_5z_stress",
+    "quality_tree_5z_stress",
 )
 DEV_MIMO_NAMES: tuple[str, ...] = (
     "big_12x5",
@@ -271,6 +461,7 @@ def run_dev_val(
     b = max(2, int(eval_batch))
     steps = max(8, int(eval_steps))
     t0 = time.perf_counter()
+    all_dev_j: list[float] = []
 
     try:
         # 1) Pillar 1: dev_single (ordinary, slow, long_deadtime, inverse, quiet, boundary_quiet)
@@ -280,7 +471,9 @@ def run_dev_val(
             case = DEV_CASE_MAP[cname]
             env = make_eval_env(cfg, case, b=b, steps=steps, seed=case.seed, device=dev)
             ep = _roll_eval(net, cpu_mirror, env, steps, 9001 + idx, amp=amp)
-            st = _summarize_digest(digest(ep))
+            d_ep = digest(ep)
+            all_dev_j.extend(float(v) for v in d_ep["J"].tolist())
+            st = _summarize_digest(d_ep)
             single_cases[cname] = st
             if "quiet" in cname:
                 quiet_j_vals.append(st["J"])
@@ -378,13 +571,35 @@ def run_dev_val(
         dev_pair_sign = _eval_pair("sign")
         dev_pair_delay = _eval_pair("delay")
 
-        # 4) Pillar 4: dev_ood_thermal (held-out tree topology, z=5, stress=True)
+        # 4) Pillar 4: dev_ood_thermal + optional v4.2 OOD compositional tree cases
         b_therm = min(b, 16)
         case_th = DEV_CASE_MAP["thermal_tree_5z_stress"]
         env_th = make_eval_env(cfg, case_th, b=b_therm, steps=steps, seed=case_th.seed, device=dev)
         ep_th = _roll_eval(net, cpu_mirror, env_th, steps, 9401, amp=amp)
-        dev_ood_thermal = _summarize_digest(digest(ep_th))
+        d_th = digest(ep_th)
+        all_dev_j.extend(float(v) for v in d_th["J"].tolist())
+        dev_ood_thermal = _summarize_digest(d_th)
         del ep_th, env_th
+
+        comp_cases: dict[str, dict[str, float]] = {"thermal_tree_5z_stress": dev_ood_thermal}
+        extra_comp_names = [cname for cname in DEV_OOD_COMP_EXTRA_NAMES if cname in DEV_CASE_MAP]
+        for c_idx, cname in enumerate(extra_comp_names):
+            case_c = DEV_CASE_MAP[cname]
+            b_comp = min(b, 8) if case_c.c + case_c.m >= 30 else b_therm
+            env_c = make_eval_env(cfg, case_c, b=b_comp, steps=steps, seed=case_c.seed, device=dev)
+            ep_c = _roll_eval(net, cpu_mirror, env_c, steps, 9402 + c_idx, amp=amp)
+            d_c = digest(ep_c)
+            all_dev_j.extend(float(v) for v in d_c["J"].tolist())
+            comp_cases[cname] = _summarize_digest(d_c)
+            del ep_c, env_c
+
+        j_ood_comp = sum(v["J"] for v in comp_cases.values()) / len(comp_cases)
+        trip_ood_comp = sum(v["trip"] for v in comp_cases.values()) / len(comp_cases)
+        dev_ood_comp = dict(
+            J=round(j_ood_comp, 6),
+            trip=round(trip_ood_comp, 6),
+            cases=comp_cases,
+        )
 
         # 5) Pillar 5: dev_ood_tanks (IndependentTanks direct + inner)
         tanks_cases: dict[str, dict[str, float]] = {}
@@ -392,7 +607,9 @@ def run_dev_val(
             case_tk = DEV_CASE_MAP[cname]
             env_tk = make_eval_env(cfg, case_tk, b=b, steps=steps, seed=case_tk.seed, device=dev)
             ep_tk = _roll_eval(net, cpu_mirror, env_tk, steps, 9501 + t_idx, amp=amp)
-            tanks_cases[tname] = _summarize_digest(digest(ep_tk))
+            d_tk = digest(ep_tk)
+            all_dev_j.extend(float(v) for v in d_tk["J"].tolist())
+            tanks_cases[tname] = _summarize_digest(d_tk)
             del ep_tk, env_tk
         dev_ood_tanks = dict(
             J=round(sum(v["J"] for v in tanks_cases.values()) / len(tanks_cases), 6),
@@ -407,7 +624,9 @@ def run_dev_val(
             b_case = min(b, 8) if case_m.c + case_m.m >= 30 else b
             env_m = make_eval_env(cfg, case_m, b=b_case, steps=steps, seed=case_m.seed, device=dev)
             ep_m = _roll_eval(net, cpu_mirror, env_m, steps, 9601 + idx, amp=amp)
-            mimo_cases[cname] = _summarize_digest(digest(ep_m))
+            d_m = digest(ep_m)
+            all_dev_j.extend(float(v) for v in d_m["J"].tolist())
+            mimo_cases[cname] = _summarize_digest(d_m)
             del ep_m, env_m
         j_mimo = sum(v["J"] for v in mimo_cases.values()) / len(mimo_cases)
         trip_mimo = sum(v["trip"] for v in mimo_cases.values()) / len(mimo_cases)
@@ -417,8 +636,16 @@ def run_dev_val(
             cases=mimo_cases,
         )
 
+        # Frozen-dev CVaR 90th-percentile threshold (independent held-out dev episodes only)
+        if all_dev_j:
+            dev_j_sorted = sorted(all_dev_j)
+            q90_idx = min(len(dev_j_sorted) - 1, max(0, math.ceil(0.90 * len(dev_j_sorted)) - 1))
+            dev_cvar_q = float(dev_j_sorted[q90_idx])
+        else:
+            dev_cvar_q = 0.0
+
         # Composite dev selection objective (lower is better; stationary across steps)
-        trips = [trip_single, dev_ood_thermal["trip"], dev_ood_tanks["trip"], trip_mimo]
+        trips = [trip_single, trip_ood_comp, dev_ood_tanks["trip"], trip_mimo]
         mean_trip = sum(trips) / len(trips)
         max_trip = max(trips)
 
@@ -436,7 +663,7 @@ def run_dev_val(
         dev_score = (
             0.25 * j_single
             + 0.25 * j_mimo
-            + 0.20 * dev_ood_thermal["J"]
+            + 0.20 * j_ood_comp
             + 0.15 * dev_ood_tanks["J"]
             + 0.075 * pair_sign_term
             + 0.075 * pair_delay_term
@@ -445,8 +672,9 @@ def run_dev_val(
             + single_nonreg_pen
         )
 
-        return dict(
+        out_summary: dict[str, Any] = dict(
             dev_score=round(float(dev_score), 6),
+            dev_cvar_q=round(float(dev_cvar_q), 6),
             mean_trip=round(float(mean_trip), 6),
             max_trip=round(float(max_trip), 6),
             single_nonreg_pen=round(float(single_nonreg_pen), 6),
@@ -458,6 +686,9 @@ def run_dev_val(
             dev_ood_tanks=dev_ood_tanks,
             dev_mimo=dev_mimo,
         )
+        if extra_comp_names:
+            out_summary["dev_ood_comp"] = dev_ood_comp
+        return out_summary
     finally:
         if was_training:
             net.train()
@@ -475,7 +706,31 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--refresh", type=int, default=8)
     p.add_argument("--fast", type=int, default=5)
     p.add_argument("--deadband", type=float, default=0.10)
-    p.add_argument("--archive", type=int, default=1)
+    p.add_argument(
+        "--archive",
+        "--archive-k",
+        dest="archive",
+        type=int,
+        default=1,
+        help="Archive chunk count K (0, 1, 2, 4).",
+    )
+    p.add_argument(
+        "--archive-k-choices",
+        type=str,
+        default="",
+        help="Optional comma-separated archive chunk counts e.g. '1,2,4' randomized deterministically per step.",
+    )
+    p.add_argument(
+        "--r-dim",
+        type=int,
+        default=0,
+        help="Optional edge/readout latent width r (0 => auto min(128, d)).",
+    )
+    p.add_argument(
+        "--grad-ckpt",
+        action="store_true",
+        help="Enable activation checkpointing on Temporal/Spatial blocks and edge MLP.",
+    )
 
     p.add_argument("--steps", type=int, default=128)
     p.add_argument("--groups", type=int, default=4)
@@ -492,6 +747,24 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--sigma", type=float, default=0.30)
     p.add_argument("--sigma-end", type=float, default=0.14)
     p.add_argument("--noise-hold", type=int, default=1)
+    p.add_argument(
+        "--noise-hold-choices",
+        type=str,
+        default="",
+        help="Optional comma-separated coherent noise_hold choices e.g. '1,2,4' sampled per step.",
+    )
+    p.add_argument(
+        "--cvar-coef",
+        type=float,
+        default=0.0,
+        help="Optional frozen-dev CVaR tail penalty weight (0.0 disables).",
+    )
+    p.add_argument(
+        "--quiet-hours",
+        type=str,
+        default="",
+        help="Optional CST (UTC+8) quiet window e.g. '00:00-10:30' to checkpoint & sleep at 0%% GPU.",
+    )
 
     p.add_argument("--mix-profile", type=str, default="v4_balanced")
     p.add_argument("--shapes", type=str, default="mixed")
@@ -507,8 +780,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--batch-scale-large",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Deterministic per-shape batch/micro cap for large plants (24x10, 48x20).",
+        help="Deterministic per-shape batch/micro cap for large plants (N>=16, 24x10, 48x20).",
     )
+    p.add_argument("--max-batch-16", type=int, default=0)
+    p.add_argument("--max-micro-16", type=int, default=0)
     p.add_argument("--max-batch-24", type=int, default=24)
     p.add_argument("--max-batch-48", type=int, default=16)
     p.add_argument("--max-micro-24", type=int, default=64)
@@ -541,6 +816,10 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
     if a.threads > 0:
         torch.set_num_threads(int(a.threads))
 
+    if int(a.r_dim) < 0:
+        raise ValueError(f"--r-dim must be >= 0 (0=auto), got {a.r_dim}")
+    r_dim: Optional[int] = None if int(a.r_dim) == 0 else int(a.r_dim)
+
     if a.sizes_only:
         table = {}
         for k in SIZES:
@@ -552,8 +831,10 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
                 fast=a.fast,
                 deadband=a.deadband,
                 archive=a.archive,
+                r_dim=r_dim,
+                grad_ckpt=bool(a.grad_ckpt),
             )
-            table[k] = dict(params=model_size(c), name=model_name(c))
+            table[k] = dict(params=model_size(c), name=model_name(c), effective_r=c.effective_r)
         print(json.dumps(table, indent=2), flush=True)
         return table
 
@@ -561,6 +842,15 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
     gpu = dev == "cuda"
     if gpu and not torch.cuda.is_available():
         raise EnvironmentError("CUDA requested but no CUDA device is available")
+
+    archive_k_choices = _parse_int_choices(a.archive_k_choices, min_val=0, name="--archive-k-choices")
+    noise_hold_choices = _parse_int_choices(a.noise_hold_choices, min_val=1, name="--noise-hold-choices")
+    quiet_spec = str(a.quiet_hours).strip()
+    if quiet_spec:
+        _parse_quiet_spec(quiet_spec)
+    cvar_coef = float(a.cvar_coef)
+    if not math.isfinite(cvar_coef) or cvar_coef < 0.0:
+        raise ValueError(f"--cvar-coef must be finite and >= 0.0, got {a.cvar_coef!r}")
 
     if (
         a.steps % a.refresh != 0
@@ -580,6 +870,8 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
         fast=a.fast,
         deadband=a.deadband,
         archive=a.archive,
+        r_dim=r_dim,
+        grad_ckpt=bool(a.grad_ckpt),
     )
     mname = model_name(cfg)
     n_params = model_size(cfg)
@@ -598,7 +890,14 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
     net = DirectPolicy(cfg).to(dev)
     if a.init and not (a.resume and last_path.is_file()):
         init_net = load_m4_actor(a.init, device=dev)
-        if init_net.cfg != cfg:
+        init_arch = replace(
+            init_net.cfg,
+            grad_ckpt=False,
+            archive=cfg.archive,
+            r_dim=init_net.cfg.effective_r,
+        )
+        cur_arch = replace(cfg, grad_ckpt=False, r_dim=cfg.effective_r)
+        if init_arch != cur_arch:
             raise ValueError(f"--init config mismatch: {init_net.cfg} vs {cfg}")
         net.load_state_dict(init_net.state_dict(), strict=True)
         del init_net
@@ -626,23 +925,28 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
         "eval_every",
         "eval_batch",
         "eval_steps",
+        "grad_ckpt",
+        "quiet_hours",
     }
     spec = {k: v for k, v in vars(a).items() if k not in non_recipe_keys}
+    recipe_cfg_dict = _arch_cfg(cfg).to_dict()
     recipe_key = hashlib.sha256(
-        json.dumps([cfg.to_dict(), spec], sort_keys=True, allow_nan=False).encode("utf-8")
+        json.dumps([recipe_cfg_dict, spec], sort_keys=True, allow_nan=False).encode("utf-8")
     ).hexdigest()
     key = hashlib.sha256(
-        json.dumps([cfg.to_dict(), spec, meta], sort_keys=True, allow_nan=False).encode("utf-8")
+        json.dumps([recipe_cfg_dict, spec, meta], sort_keys=True, allow_nan=False).encode("utf-8")
     ).hexdigest()
 
     start = 0
     best_dev: Optional[float] = None
     best_step = 0
+    cvar_q: Optional[float] = None
+    last_saved_step = -1
 
     if a.resume and last_path.is_file():
         ck = torch.load(last_path, map_location="cpu", weights_only=True)
         ck_cfg = M4Config.from_dict(ck["config"])
-        if ck_cfg != cfg:
+        if _arch_cfg(ck_cfg) != _arch_cfg(cfg):
             raise ValueError(f"Resume config mismatch: checkpoint={ck_cfg} vs current={cfg}")
         ck_rkey = ck.get("recipe_key")
         if ck_rkey is not None and ck_rkey != recipe_key:
@@ -663,9 +967,12 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
             if "fused" in pg:
                 pg["fused"] = gpu
         start = int(ck["step"])
+        last_saved_step = start
         raw_best = ck.get("best_dev")
         best_dev = float(raw_best) if raw_best is not None and math.isfinite(float(raw_best)) else None
         best_step = int(ck.get("best_step", 0))
+        raw_cvar_q = ck.get("cvar_q")
+        cvar_q = float(raw_cvar_q) if raw_cvar_q is not None and math.isfinite(float(raw_cvar_q)) else None
         _truncate_jsonl(metrics_path, start)
         _truncate_jsonl(eval_hist_path, start)
         del ck
@@ -695,8 +1002,12 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
         **meta,
         model_name=mname,
         params=n_params,
+        effective_r=cfg.effective_r,
+        grad_ckpt=cfg.grad_ckpt,
         bf16_used=amp,
         shared=bool(a.shared),
+        cvar_coef=cvar_coef,
+        quiet_hours=quiet_spec,
         start=start,
         best_dev=best_dev,
     )
@@ -705,7 +1016,7 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
     fn = None
     if a.compile:
         dyn = not bool(a.fixed)
-        if a.shared and cfg.archive > 0:
+        if a.shared and (cfg.archive > 0 or any(k > 0 for k in archive_k_choices)):
             fn = torch.compile(segment, dynamic=dyn)
         else:
             fn = torch.compile(net, dynamic=dyn)
@@ -717,6 +1028,37 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
     eval_steps = int(a.eval_steps) if int(a.eval_steps) > 0 else min(int(a.steps), 96)
     dev_ref_cache: dict[Any, dict[str, float]] = {}
 
+    def _save_checkpoint(step_idx: int) -> None:
+        nonlocal last_saved_step
+        cpu_policy = _cpu_state_dict(net)
+        actor_state = dict(
+            policy=cpu_policy,
+            step=step_idx,
+            config=cfg.to_dict(),
+            model_name=mname,
+            key=key,
+            recipe_key=recipe_key,
+        )
+        last_state = dict(
+            **actor_state,
+            opt=opt.state_dict(),
+            best_dev=best_dev,
+            best_step=best_step,
+            cvar_q=cvar_q,
+            meta=dict(meta, iter=step_idx),
+            resume_state=dict(
+                iter=step_idx,
+                consumed_ticket=step_idx,
+                train_recipe_sha256=recipe_key,
+                replay_sha256="",
+                factory_cfg_sha256="",
+                branch_id=f"m4_seed{a.seed}",
+            ),
+        )
+        save_atomic(actor_path, actor_state)
+        save_atomic(last_path, last_state)
+        last_saved_step = step_idx
+
     if gpu:
         torch.cuda.reset_peak_memory_stats()
         torch.cuda.synchronize()
@@ -725,6 +1067,32 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
     step_fn = shared_update if a.shared else update
 
     for i in range(start + 1, end + 1):
+        if quiet_spec:
+            now_cst = _now_cst()
+            now_hm = (now_cst.hour, now_cst.minute)
+            if _in_quiet_window(now_hm, quiet_spec):
+                save_step = i - 1
+                if (not last_path.is_file()) or save_step != last_saved_step:
+                    _save_checkpoint(save_step)
+                gc.collect()
+                if gpu:
+                    torch.cuda.empty_cache()
+                until_str = _quiet_window_end_label(now_hm, quiet_spec)
+                print(
+                    f"[quiet-hours] {now_cst.strftime('%H:%M')} CST inside {quiet_spec}; "
+                    f"sleeping until {until_str} CST (0% GPU)",
+                    flush=True,
+                )
+                while True:
+                    time.sleep(60.0)
+                    now_cst = _now_cst()
+                    if not _in_quiet_window((now_cst.hour, now_cst.minute), quiet_spec):
+                        break
+                print(
+                    f"[quiet-hours] {now_cst.strftime('%H:%M')} CST window ended; resuming at step {i}",
+                    flush=True,
+                )
+
         desc, noise_id = sample_ticket(
             int(a.seed),
             i,
@@ -745,7 +1113,9 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
             pg["lr"] = lr
 
         eff_batch, eff_micro = effective_batch_micro(a, desc)
-        env = build_env(cfg, desc, eff_batch, int(a.steps), dev)
+        step_archive_k = _select_archive_k(int(a.seed), i, cfg.archive, archive_k_choices)
+        step_noise_hold = _select_noise_hold(int(a.seed), i, desc, int(a.noise_hold), noise_hold_choices)
+        env = _build_env_with_archive(cfg, desc, eff_batch, int(a.steps), dev, step_archive_k)
         ep = roll(
             net,
             env,
@@ -754,8 +1124,9 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
             int(noise_id),
             sigma,
             amp=amp,
-            noise_hold=int(a.noise_hold),
+            noise_hold=step_noise_hold,
         )
+        active_cvar_q = cvar_q if cvar_coef > 0.0 else None
         vals = step_fn(
             net,
             ep,
@@ -764,11 +1135,14 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
             clip=float(a.clip),
             micro=eff_micro,
             model_fn=fn,
+            cvar_q=active_cvar_q,
+            cvar_coef=cvar_coef,
         ).tolist()
 
         if not all(math.isfinite(v) for v in vals):
             raise FloatingPointError(f"Non-finite training metrics at step {i}: {vals}")
 
+        ep_dig = digest(ep)
         c_dim, m_dim, _ = _desc_dims(desc)
         live_step = int(round(vals[2]))
         live_total += live_step
@@ -782,17 +1156,27 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
             action_seed=int(noise_id),
             eff_batch=eff_batch,
             eff_micro=eff_micro,
+            archive_k=step_archive_k,
             loss=round(float(vals[0]), 7),
             trip_rate=round(float(vals[1]), 6),
             live_steps=live_step,
             adv_rms=round(float(vals[3]), 7),
             grad_norm=round(float(vals[4]), 7),
             replay_error=round(float(vals[5]), 8),
+            in_band=round(float(ep_dig["in_band"].mean().item()), 6),
+            iae=round(float(ep_dig["iae"].mean().item()), 6),
+            travel=round(float(ep_dig["travel"].mean().item()), 6),
+            max_viol=round(float(ep_dig["max_viol"].mean().item()), 6),
+            max_viol_dur=round(float(ep_dig["max_viol_dur"].mean().item()), 6),
+            recovery_steps=round(float(ep_dig["recovery_steps"].mean().item()), 6),
+            econ_cost=round(float(ep_dig["econ_cost"].mean().item()), 6),
             sigma=round(float(sigma), 6),
             lr=float(f"{lr:.8g}"),
-            noise_hold=int(a.noise_hold),
+            noise_hold=step_noise_hold,
             elapsed_s=round(elapsed_s, 3),
         )
+        if active_cvar_q is not None:
+            row["cvar_q"] = round(float(active_cvar_q), 6)
         del ep, env
 
         # Independent 6-pillar dev-val (never touches EVAL_CASES or Hflash frozen bench)
@@ -809,6 +1193,9 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
             dev_score = float(dev_summary["dev_score"])
             if not math.isfinite(dev_score):
                 raise FloatingPointError(f"Non-finite dev_score at step {i}: {dev_summary}")
+            # Update frozen CVaR tail threshold strictly from independent dev-val (never current batch).
+            if "dev_cvar_q" in dev_summary and math.isfinite(float(dev_summary["dev_cvar_q"])):
+                cvar_q = float(dev_summary["dev_cvar_q"])
             is_best = (best_dev is None) or (dev_score < best_dev)
             if is_best:
                 best_dev = dev_score
@@ -855,32 +1242,7 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
             mf.flush()
 
         if i % a.save == 0 or i == end:
-            cpu_policy = _cpu_state_dict(net)
-            actor_state = dict(
-                policy=cpu_policy,
-                step=i,
-                config=cfg.to_dict(),
-                model_name=mname,
-                key=key,
-                recipe_key=recipe_key,
-            )
-            last_state = dict(
-                **actor_state,
-                opt=opt.state_dict(),
-                best_dev=best_dev,
-                best_step=best_step,
-                meta=dict(meta, iter=i),
-                resume_state=dict(
-                    iter=i,
-                    consumed_ticket=i,
-                    train_recipe_sha256=recipe_key,
-                    replay_sha256="",
-                    factory_cfg_sha256="",
-                    branch_id=f"m4_seed{a.seed}",
-                ),
-            )
-            save_atomic(actor_path, actor_state)
-            save_atomic(last_path, last_state)
+            _save_checkpoint(i)
 
         if i % a.log == 0 or i == end or i == start + 1:
             timing = dict(

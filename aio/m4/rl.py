@@ -12,6 +12,7 @@ Supports:
 from __future__ import annotations
 
 from contextlib import nullcontext
+import math
 from typing import Any, Callable, Optional
 
 import torch
@@ -103,6 +104,7 @@ def roll(
     valid = torch.empty_like(noise)
     mu0 = torch.empty_like(noise)
     scores = record.new_empty(ng, t, 7)
+    extra = torch.zeros(ng, t, 3, device=dev, dtype=torch.float32)
 
     archive = getattr(env, "archive", None)
     if history == "empty" or baseline is not None:
@@ -146,6 +148,15 @@ def roll(
         cost, metrics = env.step(a)
         scores[:, tick, 0] = cost
         scores[:, tick, 1:] = metrics
+        mv = getattr(env, "last_max_viol", None)
+        if mv is not None:
+            extra[:, tick, 0] = mv
+        av = getattr(env, "last_any_viol", None)
+        if av is not None:
+            extra[:, tick, 1] = av
+        ec = getattr(env, "last_econ_cost", None)
+        if ec is not None:
+            extra[:, tick, 2] = ec
         record[:, w + tick + 1] = env.snap
 
     return dict(
@@ -156,6 +167,7 @@ def roll(
         ok=valid,
         mu=mu0,
         scores=scores,
+        extra=extra,
         cmd=actions,
         archive=archive,
         dt=env.dt,
@@ -166,20 +178,39 @@ def roll(
     )
 
 
-def advantages(ep: dict[str, Any]) -> torch.Tensor:
+def advantages(
+    ep: dict[str, Any],
+    cvar_q: Optional[float] = None,
+    cvar_coef: float = 0.0,
+) -> torch.Tensor:
     """Exact unbiased Leave-One-Out (RLOO) advantages across sibling forks.
 
     R_{g,t} = -sum_{k=t}^{T-1} c_{g,k}
+    When frozen-threshold CVaR tail weighting is enabled (`cvar_q is not None` and `cvar_coef > 0`),
+    adds the terminal tail penalty `-T * cvar_coef * relu(episode_J - cvar_q)` to every return-to-go
+    BEFORE exact LOO subtraction (preserving exact unbiasedness for `J + cvar_coef * relu(J - cvar_q)`
+    since `_score_coeff` divides by `T` and `cvar_q` is independent of the current batch).
     A_{g,t} = R_{g,t} - (1 / (G - 1)) * sum_{h != g} R_{h,t}
     No per-group std normalization and no self-subtraction.
     """
     g = int(ep["groups"])
     if g < 2:
         raise ValueError("RLOO requires groups >= 2 independent action sequences")
+    coef = float(cvar_coef)
+    if not math.isfinite(coef) or coef < 0.0:
+        raise ValueError(f"cvar_coef must be finite and >= 0, got {cvar_coef!r}")
     c = ep["scores"][:, :, 0]
     if c.shape[0] % g != 0:
         raise ValueError(f"Trajectory count {c.shape[0]} not divisible by groups {g}")
-    returns = -c.flip(1).cumsum(1).flip(1).reshape(-1, g, c.shape[1])
+    returns = -c.flip(1).cumsum(1).flip(1)
+    if cvar_q is not None and coef > 0.0:
+        q_val = float(cvar_q)
+        if not math.isfinite(q_val):
+            raise ValueError(f"cvar_q must be finite when enabled, got {cvar_q!r}")
+        ep_j = c.mean(dim=1)
+        tail_pen = coef * (ep_j - q_val).relu() * float(c.shape[1])
+        returns = returns - tail_pen[:, None]
+    returns = returns.reshape(-1, g, c.shape[1])
     other = (returns.sum(1, keepdim=True) - returns) / (g - 1)
     return (returns - other).reshape_as(c)
 
@@ -239,6 +270,8 @@ def update(
     clip: float = 1.0,
     micro: int = 32,
     model_fn: Optional[Callable[..., torch.Tensor]] = None,
+    cvar_q: Optional[float] = None,
+    cvar_coef: float = 0.0,
 ) -> torch.Tensor:
     """Standard chunked replay policy gradient at the exact behavior weights (no PPO epochs)."""
     cfg = net.cfg
@@ -252,7 +285,7 @@ def update(
     c = ep["prior"].shape[1]
     dev = scores.device
     amp_on = bool(amp and _device_type(dev) == "cuda")
-    adv = advantages(ep)
+    adv = advantages(ep, cvar_q=cvar_q, cvar_coef=cvar_coef)
     # Score wrt latent Gaussian mean is eps/sigma. Tanh, deadband, interlocks, quantization and
     # trips are part of the environment mapping. Never evaluate density at a clipped valve position.
     coeff = _score_coeff(ep, adv)
@@ -310,6 +343,8 @@ def shared_update(
     clip: float = 1.0,
     micro: int = 32,
     model_fn: Optional[Callable[..., torch.Tensor]] = None,
+    cvar_q: Optional[float] = None,
+    cvar_coef: float = 0.0,
 ) -> torch.Tensor:
     """Single-VJP shared-archive policy gradient; mathematically identical to `update`.
 
@@ -318,7 +353,17 @@ def shared_update(
     """
     archive = ep["archive"]
     if archive is None or (archive.ndim == 5 and archive.shape[1] == 0):
-        return update(net, ep, opt, amp=amp, clip=clip, micro=micro, model_fn=None)
+        return update(
+            net,
+            ep,
+            opt,
+            amp=amp,
+            clip=clip,
+            micro=micro,
+            model_fn=None,
+            cvar_q=cvar_q,
+            cvar_coef=cvar_coef,
+        )
 
     fn = model_fn or segment
     cfg = net.cfg
@@ -331,7 +376,7 @@ def shared_update(
     c = ep["prior"].shape[1]
     dev = scores.device
     amp_on = bool(amp and _device_type(dev) == "cuda")
-    adv = advantages(ep)
+    adv = advantages(ep, cvar_q=cvar_q, cvar_coef=cvar_coef)
     coeff = _score_coeff(ep, adv)
 
     # Sibling groups are forks of a single exogenous prefix, contiguous in memory.
@@ -391,11 +436,58 @@ def shared_update(
     ).detach()
 
 
+def _first_in_band_run(band: torch.Tensor, start_idx: int, win: int) -> torch.Tensor:
+    """Return ticks from `start_idx` until `win` consecutive True ticks in `band`, or `T` if none."""
+    ng, t = band.shape
+    out = torch.full((ng,), float(t), dtype=torch.float64)
+    if t <= start_idx:
+        return out
+    found = torch.zeros(ng, dtype=torch.bool)
+    streak = torch.zeros(ng, dtype=torch.long)
+    for k in range(start_idx, t):
+        streak = torch.where(band[:, k], streak + 1, torch.zeros_like(streak))
+        hit = (~found) & (streak >= win)
+        if bool(hit.any()):
+            enter_offset = float((k - win + 1) - start_idx)
+            out = torch.where(hit, torch.full_like(out, enter_offset), out)
+            found = found | hit
+    return out
+
+
 def digest(ep: dict[str, Any]) -> dict[str, torch.Tensor]:
-    """Summarize episode-level metrics from an episode dict returned by `roll`."""
+    """Summarize episode-level metrics (all 11 industrial/RL metrics) from an episode dict."""
     x = ep["scores"].double().cpu()
+    ng, t = x.shape[:2]
     s = x.sum(1)
-    t = x.shape[1]
+
+    extra = ep.get("extra")
+    if extra is not None:
+        ex = extra.double().cpu()
+    else:
+        ex = torch.zeros(ng, t, 3, dtype=torch.float64)
+
+    max_viol = ex[:, :, 0].amax(dim=1) if t > 0 else torch.zeros(ng, dtype=torch.float64)
+    viol = (ex[:, :, 1] > 0.5) | (ex[:, :, 0] > 1e-12)
+    cur_streak = torch.zeros(ng, dtype=torch.float64)
+    max_viol_dur = torch.zeros(ng, dtype=torch.float64)
+    for k in range(t):
+        v_k = viol[:, k]
+        cur_streak = torch.where(v_k, cur_streak + 1.0, torch.zeros_like(cur_streak))
+        max_viol_dur = torch.maximum(max_viol_dur, cur_streak)
+
+    band = x[:, :, 5] >= 0.999
+    win = min(4, max(1, t))
+    rec_start = _first_in_band_run(band, 0, win)
+    mid = t // 2
+    if t >= 8:
+        rec_mid = _first_in_band_run(band, mid, win)
+        mid_upset = (rec_start < float(mid)) & (~band[:, mid])
+        recovery_steps = torch.where(mid_upset, rec_mid, rec_start)
+    else:
+        recovery_steps = rec_start
+
+    econ_cost = ex[:, :, 2].sum(1) / max(1, t)
+
     return dict(
         J=s[:, 0] / t,
         iae=s[:, 1] / t,
@@ -404,4 +496,8 @@ def digest(ep: dict[str, Any]) -> dict[str, torch.Tensor]:
         live=s[:, 4],
         in_band=s[:, 5] / t,
         cmd_travel=s[:, 6],
+        max_viol=max_viol,
+        max_viol_dur=max_viol_dur,
+        recovery_steps=recovery_steps,
+        econ_cost=econ_cost,
     )

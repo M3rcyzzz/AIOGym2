@@ -1,0 +1,1732 @@
+"""GPU-batched compositional multi-unit industrial physics families for Hflash.
+
+Five pure-PyTorch FP32, physically conserving, controllable multi-unit process
+networks with zero CPU-GPU synchronizations inside `step()`, exact exogenous
+cloning via `fork(groups)`, unified `F_REC=10` / `F_SPEC=6` / `F_PRIOR=3`
+observation protocol, and multi-segment pre-takeover archive generation
+(`archive_k` in `0, 1, 2, 4`):
+
+1. `ThermalNetwork` (`thermal`, `C=2z, M=3z+1`):
+   Multi-zone thermal energy balance + shared cooling header.
+2. `HeaderBufferNetwork` (`header`, `C=2z, M=2z+1`):
+   Multi-vessel Torricelli buffer-tank inventory + reboiler trim + shared header.
+3. `HeatExchangerRecycleNet` (`hx_recycle`, `C=2z, M=2z+1`):
+   Counter-current heat-exchanger train with conserving recycle loop, tube
+   fouling drift, mild inverse-response bypass lag, and shared utility header.
+4. `ParallelUtilityNetwork` (`parallel_utility`, `C=z+2, M=2z+1`):
+   Parallel pump/compressor train feeding a shared discharge header with
+   nonlinear quadratic power/efficiency curves, visible electricity prices in
+   `spec[:, C:, 5]`, surge lower bounds, and outage load redistribution.
+5. `QualityInventoryNet` (`quality_inv`, `C=2z, M=2z+1`):
+   Multi-stream blending + surge tank inventory + true causal asynchronous
+   lab/analyzer quality delay (`3..8` ticks, exact `age_s > 0` in rec col 2),
+   grade changeovers, and visible economic margin prices in `spec[..., 5]`.
+"""
+from __future__ import annotations
+
+from typing import Any, Callable
+
+import torch
+
+F_REC: int = 10
+F_SPEC: int = 6
+F_PRIOR: int = 3
+
+COMPOSITIONAL_FAMILIES: tuple[str, ...] = (
+    "thermal",
+    "header",
+    "hx_recycle",
+    "parallel_utility",
+    "quality_inv",
+)
+TRAIN_NET_Z: tuple[int, ...] = (2, 3, 4, 5)
+TRAIN_NET_TOPOLOGIES: tuple[str, ...] = ("line", "ring", "star", "islands")
+OOD_NET_TOPOLOGIES: tuple[str, ...] = ("tree",)
+ALL_NET_TOPOLOGIES: tuple[str, ...] = ("line", "ring", "star", "islands", "tree")
+NET_MODES: tuple[str, ...] = ("direct", "inner", "mixed")
+PRIORS: tuple[str, ...] = ("full", "none", "mixed")
+
+
+def _fork_env(self: Any, groups: int) -> None:
+    """Replicate all per-plant batched tensors across `groups` sibling rollouts.
+
+    `self.b` stays at base plant count `B` while every tensor attribute grows along
+    `dim=0` from `B` to `B * groups` via contiguous `repeat_interleave`.
+    """
+    g = int(groups)
+    if g < 1:
+        raise ValueError(f"groups must be >= 1, got {groups}")
+    if g == 1:
+        return
+    if self.groups != 1:
+        raise ValueError("one fork per context")
+    for name, val in list(vars(self).items()):
+        if isinstance(val, torch.Tensor):
+            setattr(self, name, val.repeat_interleave(g, dim=0))
+    self.groups = g
+
+
+def _validate_net_args(
+    name: str,
+    cfg: Any,
+    b: int,
+    z: int,
+    steps: int,
+    topology: str,
+    mode: str,
+    prior: str,
+    archive_k: int | None,
+) -> tuple[int, int]:
+    if z < 2 or topology not in ALL_NET_TOPOLOGIES:
+        raise ValueError(f"Invalid {name} z={z}, topology={topology!r}")
+    if mode not in NET_MODES or prior not in PRIORS:
+        raise ValueError(f"Invalid {name} mode={mode!r} or prior={prior!r}")
+    if b < 1 or steps < 1:
+        raise ValueError("b and steps must be positive integers")
+    win = int(cfg.window)
+    if win < 4:
+        raise ValueError(f"cfg.window must be >= 4, got {win}")
+    k_arch = int(getattr(cfg, "archive", 0)) if archive_k is None else int(archive_k)
+    if k_arch < 0:
+        raise ValueError(f"archive_k must be >= 0, got {k_arch}")
+    return win, k_arch
+
+
+def _build_laplacian(
+    b: int,
+    z: int,
+    topology: str,
+    u_fn: Callable[..., torch.Tensor],
+    lo: float,
+    span: float,
+    device: torch.device,
+) -> torch.Tensor:
+    """Build a symmetric conserving graph Laplacian `L = A - diag(A.sum(-1))` of shape `(b, z, z)`."""
+    adj = torch.zeros(b, z, z, device=device, dtype=torch.float32)
+    if topology != "islands":
+        for j in range(z - 1):
+            if topology == "star":
+                i = 0
+            elif topology == "tree":
+                i = j // 2
+            else:
+                i = j
+            w = lo + span * u_fn(b)
+            adj[:, i, j + 1] = w
+            adj[:, j + 1, i] = w
+        if topology == "ring" and z > 2:
+            w = lo + span * u_fn(b)
+            adj[:, 0, -1] = w
+            adj[:, -1, 0] = w
+    return adj - torch.diag_embed(adj.sum(dim=-1))
+
+
+def _build_prior(
+    sgn: torch.Tensor,
+    prior: str,
+    u_fn: Callable[..., torch.Tensor],
+) -> torch.Tensor:
+    """Construct `(B, C, M, 3)` qualitative edge prior `(possible, signed_dir, dir_known)`."""
+    known = (sgn != 0).float()
+    visibility = u_fn(*sgn.shape)
+    if prior == "none":
+        known = torch.zeros_like(known)
+    elif prior == "mixed":
+        known = known * (visibility < 0.65).float()
+    return torch.stack((torch.ones_like(known), sgn * known, known), dim=-1)
+
+
+def _split_archive_and_hist(
+    full_hist: torch.Tensor,
+    win: int,
+    k_arch: int,
+) -> tuple[torch.Tensor | None, torch.Tensor]:
+    """Slice continuous `(B, win*(1+k_arch)+1, N, F_REC)` tape into `archive` and `hist`."""
+    if k_arch <= 0:
+        return None, full_hist.clone()
+    chunks = [full_hist[:, s * win : (s + 1) * win + 1] for s in range(k_arch)]
+    archive = torch.stack(chunks, dim=1).clone()
+    hist = full_hist[:, -win - 1 :].clone()
+    return archive, hist
+
+
+def _run_multi_segment_prehistory(
+    env: Any,
+    win: int,
+    k_arch: int,
+    u_fn: Callable[..., torch.Tensor],
+    amp: float,
+    apply_pulse: Callable[[bool], None],
+    flow_fn: Callable[[torch.Tensor], None],
+    record_fn: Callable[[torch.Tensor, int], None],
+    dev: torch.device,
+) -> torch.Tensor:
+    """Run `k_arch` distinct pre-takeover archive segments plus 1 recent history window.
+
+    Archive segment stories (cycled by `seg % 4`):
+      - 0: Setpoint & plateau excitation (active MV moves + target changes)
+      - 1: Load / supply disturbance pulse (mid-segment pulse, then recovery)
+      - 2: Near-saturation excursion (pushes subset of MVs toward ±0.96, then relaxes)
+      - 3: Calm baseline (gentle low-movement near-steady operation)
+    Final segment (`seg == k_arch`) runs clean plateau excitation at nominal conditions
+    so takeover starts strictly inside safe operating bounds.
+    """
+    b, c, m = env.b, env.c, env.m
+    total = win * (1 + k_arch)
+    full_hist = torch.zeros(b, total + 1, c + m, F_REC, device=dev, dtype=torch.float32)
+
+    record_fn(torch.zeros(b, m, device=dev, dtype=torch.float32), 0)
+    full_hist[:, 0] = env.snap
+
+    n_plat = max(2, win // 13 + 2)
+    step_idx = 0
+    for seg in range(k_arch + 1):
+        is_archive = seg < k_arch
+        seg_kind = (seg % 4) if is_archive else 0
+        plateaus = (u_fn(b, n_plat, m) - 0.5) * 2.0 * amp
+        sp_steps = (u_fn(b, n_plat, c) - 0.5) * 0.50
+
+        if is_archive and seg_kind == 2:
+            # Near-saturation excursion on ~35% of MVs (at least 1 per plant).
+            sat_sel = u_fn(b, m) < 0.35
+            sat_sel[:, 0] = True
+            sat_sign = torch.where(u_fn(b, m) < 0.5, 1.0, -1.0)
+            sat_target = torch.where(sat_sel, sat_sign * (0.94 + 0.06 * u_fn(b, m)), plateaus[:, 0] * 0.5)
+        elif is_archive and seg_kind == 3:
+            calm_pt = (u_fn(b, m) - 0.5) * 0.16
+        else:
+            sat_target = None
+            calm_pt = None
+
+        q1 = win // 4
+        q3 = (3 * win) // 4
+        pulse_on = False
+
+        for k in range(win):
+            if is_archive and seg_kind == 0:
+                if k % 13 == 0:
+                    env.target = sp_steps[:, k // 13]
+                q_des = plateaus[:, k // 13]
+            elif is_archive and seg_kind == 1:
+                want_pulse = q1 <= k < q3
+                if want_pulse != pulse_on:
+                    apply_pulse(want_pulse)
+                    pulse_on = want_pulse
+                q_des = plateaus[:, k // 13] * 0.85
+            elif is_archive and seg_kind == 2:
+                assert sat_target is not None
+                if q1 <= k < q3:
+                    q_des = sat_target
+                else:
+                    q_des = plateaus[:, k // 13] * 0.45
+            elif is_archive and seg_kind == 3:
+                assert calm_pt is not None
+                q_des = calm_pt + 0.03 * plateaus[:, k // 13]
+            else:
+                # Recent window: clean plateau excitation, gently centered in final ticks
+                # so every family enters takeover well inside safe limits.
+                if k >= (7 * win) // 8:
+                    q_des = plateaus[:, k // 13] * 0.35
+                else:
+                    q_des = plateaus[:, k // 13]
+
+            f = ((q_des - env.q) / env.rate).clamp(-1.0, 1.0)
+            flow_fn(f)
+            step_idx += 1
+            record_fn(f, step_idx)
+            full_hist[:, step_idx] = env.snap
+
+        if pulse_on:
+            apply_pulse(False)
+
+    return full_hist
+
+
+# ===========================================================================
+# 1. ThermalNetwork: Multi-zone shared-cooling energy balance (C=2z, M=3z+1)
+# ===========================================================================
+class ThermalNetwork:
+    """Procedural energy balances for multi-zone thermal loads & a shared cooling header.
+
+    For `z >= 2` zones:
+      - `C = 2z`: `[air_0..z-1, store_0..z-1]`
+      - `M = 3z + 1`: `[local_heat_0..z-1, cool_valve_0..z-1, store_heat_0..z-1, shared_speed]`
+    """
+
+    fork = _fork_env
+
+    def __init__(
+        self,
+        cfg: Any,
+        b: int,
+        z: int,
+        seed: int,
+        device: Any,
+        steps: int,
+        topology: str = "line",
+        mode: str = "mixed",
+        prior: str = "full",
+        stress: bool = False,
+        archive_k: int | None = None,
+    ) -> None:
+        win, k_arch = _validate_net_args(
+            "thermal network", cfg, b, z, steps, topology, mode, prior, archive_k
+        )
+        dev = torch.device(device)
+        self.b = int(b)
+        self.n = int(z)
+        self.c = c = 2 * self.n
+        self.m = m = 3 * self.n + 1
+        self.steps = int(steps)
+        self.dev = device
+        self.groups = 1
+        self.topology = topology
+        self.mode = mode
+        self.stress = bool(stress)
+        self.archive_k = k_arch
+        self.w = win * (1 + k_arch)
+
+        g = torch.Generator(device=dev).manual_seed(int(seed))
+
+        def u(*shape: int) -> torch.Tensor:
+            return torch.rand(shape, generator=g, device=dev, dtype=torch.float32)
+
+        def zero(*shape: int) -> torch.Tensor:
+            return torch.zeros(shape, device=dev, dtype=torch.float32)
+
+        self.dt = 5.0 + 10.0 * u(self.b)
+        self.air_cap = 85.0 + 150.0 * u(self.b, self.n)
+        self.mass_cap = 145.0 + 340.0 * u(self.b, self.n)
+        self.ka = 0.22 + 0.37 * u(self.b, self.n)
+        self.km = 0.11 + 0.26 * u(self.b, self.n)
+        self.kx = 0.16 + 0.26 * u(self.b, self.n)
+        self.L = _build_laplacian(self.b, self.n, topology, u, 0.045, 0.085, dev)
+
+        self.air = zero(self.b, self.n)
+        self.mass = zero(self.b, self.n)
+        self.q = zero(self.b, m)
+        self.a = zero(self.b, m)
+        self.mob = zero(self.b, m) + 1.0
+        self.rate = (0.007 + 0.009 * u(self.b, m)) * self.dt[:, None]
+        self.can_read = (u(self.b, m) > 0.23).float()
+        inner = (u(self.b, m) < 0.5).float() if mode == "mixed" else (zero(self.b, m) + float(mode == "inner"))
+        self.response = 1.0 - inner * torch.exp(-self.dt[:, None] / (15.0 + 34.0 * u(self.b, m)))
+        self.role = 1.0 - 0.5 * inner
+        self.dead = torch.zeros(self.b, device=dev, dtype=torch.bool)
+        self.nominal = 1.06 + 0.15 * u(self.b, 1)
+        self.avail = self.nominal.clone()
+        self.fault = zero(self.b, m)
+        self.fault[:, self.n : 2 * self.n] = (u(self.b, self.n) < 0.3).float()
+        self.load = zero(self.b, self.n)
+        self.heat = 0.18 + 0.23 * u(self.b, self.n)
+
+        self.target = zero(self.b, c)
+        self.goal1 = (u(self.b, c) - 0.5) * 0.68
+        self.goal2 = (u(self.b, c) - 0.5) * 0.64
+        self.zmask = zero(self.b, c)
+        self.zmask[:, self.n :] = 1.0
+        self.weight = 1.0 - 0.60 * self.zmask
+        self.air_lim = 1.45 if self.stress else 2.0
+        cm = zero(self.b, c)
+        mm = zero(self.b, m)
+        cv_lo = torch.cat((zero(self.b, self.n) - self.air_lim, zero(self.b, self.n) - 2.0), dim=1)
+        cv_hi = torch.cat((zero(self.b, self.n) + self.air_lim, zero(self.b, self.n) + 2.0), dim=1)
+        self.spec = torch.cat(
+            (
+                torch.stack((cv_lo, cv_hi, cm + 0.15, self.weight, self.zmask, cm), dim=-1),
+                torch.stack((mm - 1.0, mm + 1.0, self.rate, mm + 0.022, mm, mm), dim=-1),
+            ),
+            dim=1,
+        )
+
+        # Only local signs disclosed; remote valves steal cooling when header binds.
+        sgn = zero(self.b, c, m)
+        for j in range(self.n):
+            for i in (j, self.n + j):
+                sgn[:, i, j] = 1.0
+                sgn[:, i, self.n + j] = -1.0
+                sgn[:, i, 2 * self.n + j] = 1.0
+        self.prior = _build_prior(sgn, prior, u)
+
+        self.limit = zero(self.b, 1) + 1.0
+        self.phys = zero(self.b, c)
+        self.y = zero(self.b, c)
+        self.snap = zero(self.b, c + m, F_REC)
+        self.snap[:, :, 1] = 1.0
+        self.snap[:, c:, 5] = self.can_read
+        self.snap[:, c:, 7:9] = 1.0
+        self.snap[:, c:, 9] = self.role
+        self.noise = torch.randn(self.b, self.w + self.steps + 1, c, device=dev, generator=g) * 0.005
+
+        self.last_max_viol = zero(self.b)
+        self.last_any_viol = torch.zeros(self.b, device=dev, dtype=torch.bool)
+        self.last_econ_cost = zero(self.b)
+
+        def _pulse(on: bool) -> None:
+            if on:
+                self.avail = self.nominal * 0.80
+                self.load = self.heat * 0.75
+            else:
+                self.avail = self.nominal.clone()
+                self.load = zero(self.b, self.n)
+
+        full_hist = _run_multi_segment_prehistory(
+            self, win, k_arch, u, amp=0.50, apply_pulse=_pulse, flow_fn=self._flow, record_fn=self._record, dev=dev
+        )
+
+        self.time = 0
+        self.target = self.goal1
+        self.snap[:, :c, 3] = self.target
+        full_hist[:, -1] = self.snap
+        self.dead.zero_()
+        self.archive, self.hist = _split_archive_and_hist(full_hist, win, k_arch)
+
+    def _flow(self, f: torch.Tensor) -> None:
+        n = self.n
+        self.q = (self.q + self.rate * f * self.mob).clamp(-1.0, 1.0)
+        self.a = self.a + self.response * (self.q - self.a)
+        h, v, w, p = self.a.split([n, n, n, 1], dim=-1)
+        desired = 1.0 + 0.84 * v
+        supply = self.avail * (1.0 + 0.34 * p) * n
+        self.limit = torch.minimum(torch.ones_like(supply), supply / desired.sum(dim=-1, keepdim=True).clamp_min(1e-4))
+        delivered = desired * self.limit
+        conv = self.kx * (self.air - self.mass)
+        between = torch.bmm(self.L, self.air[:, :, None]).squeeze(-1)
+        heat = 0.58 * h + 0.48 - 0.48 * delivered * (1.0 + 0.18 * self.air) + self.load
+        in_air = heat + between - self.ka * self.air - conv
+        in_mass = 0.37 * w - self.km * self.mass + conv
+        self.air = (self.air + self.dt[:, None] * in_air / self.air_cap).clamp(-4.0, 4.0)
+        self.mass = (self.mass + self.dt[:, None] * in_mass / self.mass_cap).clamp(-4.0, 4.0)
+
+    def _record(self, req: torch.Tensor, t: int) -> None:
+        self.phys = torch.cat((self.air, self.mass), dim=1)
+        self.y = self.phys + self.noise[:, t]
+        self.snap[:, : self.c, 0] = self.y
+        self.snap[:, : self.c, 3] = self.target
+        self.snap[:, self.c :, 0] = self.q
+        self.snap[:, self.c :, 3] = req
+        self.snap[:, self.c :, 4] = (self.q - self.a) * self.can_read
+        self.snap[:, self.c :, 6] = (self.q.abs() > 0.999) * self.q.sign() * self.can_read
+        self.snap[:, self.c :, 8] = self.mob
+
+    def step(self, action: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Advance one thermal control tick in FP32 with zero CPU syncs."""
+        act = action.to(dtype=torch.float32)
+        prev_dead = self.dead
+        active = (~prev_dead).float()
+        req = act * active[:, None] * self.mob
+        old = self.a
+        q0 = self.q
+        self._flow(req)
+
+        phys_now = torch.cat((self.air, self.mass), dim=-1)
+        e = phys_now - self.target
+        off = (e.abs() - 0.15 * self.zmask).relu()
+        travel = (self.a - old).abs()
+        move = (self.q - q0).abs()
+        loss = (
+            (self.weight * off.square()).mean(1)
+            + 0.022 * (travel / self.rate).square().mean(1)
+            + 0.018 * (move / self.rate).mean(1)
+        )
+        viol_vec = torch.maximum(
+            (self.spec[:, : self.c, 0] - phys_now).relu(),
+            (phys_now - self.spec[:, : self.c, 1]).relu(),
+        )
+        bad = (self.air.abs() > self.air_lim).any(1)
+        trip = (~prev_dead) & bad
+        self.dead = prev_dead | bad
+        self.last_max_viol = viol_vec.max(dim=1).values * active
+        self.last_any_viol = ((viol_vec > 0.0).any(dim=1) | bad) & (~prev_dead)
+        self.last_econ_cost = torch.zeros_like(active)
+        cost = loss * active + 0.5 * trip.float() + 3.0 * self.dead.float()
+
+        self.time += 1
+        if self.time == self.steps // 4:
+            self.avail = self.nominal * (0.47 if self.stress else 0.78)
+            self.load = self.heat * (2.0 if self.stress else 1.0)
+            self.mob = 1.0 - self.fault
+        if self.time == self.steps // 2:
+            self.target = self.goal2
+        if self.time == (self.steps * 3) // 4:
+            self.avail = self.nominal.clone()
+            self.mob = torch.ones_like(self.mob)
+            self.load = torch.zeros_like(self.load)
+
+        self._record(req, self.w + self.time)
+        metrics = torch.stack(
+            (
+                off.mean(1) * active,
+                travel.sum(1) * active,
+                trip.float(),
+                active,
+                (e.abs() <= 0.15).float().mean(1) * active,
+                move.sum(1) * active,
+            ),
+            dim=-1,
+        )
+        return cost, metrics
+
+
+# ===========================================================================
+# 2. HeaderBufferNetwork: Multi-unit inventory/buffer + heat-exchange cascade
+#    sharing a constrained utility header (C=2z, M=2z+1)
+# ===========================================================================
+class HeaderBufferNetwork:
+    """Compositional multi-unit buffer-tank + reboiler-trim network on a shared header.
+
+    For `z >= 2` interconnected vessels:
+      - `C = 2z`: tracked outlet qualities `x_0..z-1` (`zmask=0`) + zone-controlled
+        normalized buffer levels `l_0..z-1 = (h - 1.0) / 0.5` (`zmask=1`).
+      - `M = 2z + 1`: local feed valves `u_0..z-1` (shared utility header), local
+        reboiler/drain trim valves `r_0..z-1`, and shared header pressure setpoint `p`.
+    """
+
+    fork = _fork_env
+
+    def __init__(
+        self,
+        cfg: Any,
+        b: int,
+        z: int,
+        seed: int,
+        device: Any,
+        steps: int,
+        topology: str = "line",
+        mode: str = "mixed",
+        prior: str = "full",
+        stress: bool = False,
+        archive_k: int | None = None,
+    ) -> None:
+        win, k_arch = _validate_net_args(
+            "header-buffer network", cfg, b, z, steps, topology, mode, prior, archive_k
+        )
+        dev = torch.device(device)
+        self.b = int(b)
+        self.n = int(z)
+        self.c = c = 2 * self.n
+        self.m = m = 2 * self.n + 1
+        self.steps = int(steps)
+        self.dev = device
+        self.groups = 1
+        self.topology = topology
+        self.mode = mode
+        self.stress = bool(stress)
+        self.archive_k = k_arch
+        self.w = win * (1 + k_arch)
+
+        g = torch.Generator(device=dev).manual_seed(int(seed))
+
+        def u(*shape: int) -> torch.Tensor:
+            return torch.rand(shape, generator=g, device=dev, dtype=torch.float32)
+
+        def zero(*shape: int) -> torch.Tensor:
+            return torch.zeros(shape, device=dev, dtype=torch.float32)
+
+        self.dt = 3.0 + 7.0 * u(self.b)
+        self.area = 20.0 + 35.0 * u(self.b, self.n)
+        self.tau_x = 18.0 + 32.0 * u(self.b, self.n)
+        self.k_in = 0.55 + 0.30 * u(self.b, self.n)
+        self.k_trim = 0.75 + 0.30 * u(self.b, self.n)
+        self.k_loss = 0.45 + 0.35 * u(self.b, self.n)
+        self.k_hx = 0.15 + 0.20 * u(self.b, self.n)
+
+        # Mass-conserving hydraulic and enthalpy-conserving recycle Laplacians.
+        self.L_h = _build_laplacian(self.b, self.n, topology, u, 0.06, 0.10, dev)
+        self.L_x = _build_laplacian(self.b, self.n, topology, u, 0.05, 0.09, dev)
+
+        self.h = zero(self.b, self.n) + 1.0
+        self.x = zero(self.b, self.n)
+        self.q = zero(self.b, m)
+        self.a = zero(self.b, m)
+        self.mob = zero(self.b, m) + 1.0
+        self.rate = ((0.012 + 0.014 * u(self.b, m)) * self.dt[:, None]).clamp(0.06, 0.32)
+        self.can_read = (u(self.b, m) > 0.20).float()
+        inner = (u(self.b, m) < 0.5).float() if mode == "mixed" else (zero(self.b, m) + float(mode == "inner"))
+        self.response = 1.0 - inner * torch.exp(-self.dt[:, None] / (10.0 + 25.0 * u(self.b, m)))
+        self.role = 1.0 - 0.5 * inner
+        self.dead = torch.zeros(self.b, device=dev, dtype=torch.bool)
+
+        self.nominal = 1.05 + 0.15 * u(self.b, 1)
+        self.avail = self.nominal.clone()
+        self.limit = zero(self.b, 1) + 1.0
+        self.fault = zero(self.b, m)
+        self.fault[:, : self.n] = (u(self.b, self.n) < 0.25).float()
+        self.demand_load = zero(self.b, self.n)
+        self.demand_base = 0.08 + 0.08 * u(self.b, self.n)
+        self.q_load = zero(self.b, self.n)
+        self.q_dist_base = 0.16 + 0.18 * u(self.b, self.n)
+
+        self.target = zero(self.b, c)
+        self.goal1 = torch.cat(((u(self.b, self.n) - 0.5) * 0.64, (u(self.b, self.n) - 0.5) * 0.48), dim=1)
+        self.goal2 = torch.cat(((u(self.b, self.n) - 0.5) * 0.60, (u(self.b, self.n) - 0.5) * 0.44), dim=1)
+        self.zmask = zero(self.b, c)
+        self.zmask[:, self.n :] = 1.0
+        self.weight = 1.0 - 0.55 * self.zmask
+        self.x_lim = 1.45 if self.stress else 2.0
+        self.h_lo = 0.25 if self.stress else 0.15
+        self.h_hi = 1.75 if self.stress else 1.85
+        l_lo = (self.h_lo - 1.0) / 0.50
+        l_hi = (self.h_hi - 1.0) / 0.50
+        cm = zero(self.b, c)
+        mm = zero(self.b, m)
+        cv_lo = torch.cat((zero(self.b, self.n) - self.x_lim, zero(self.b, self.n) + l_lo), dim=1)
+        cv_hi = torch.cat((zero(self.b, self.n) + self.x_lim, zero(self.b, self.n) + l_hi), dim=1)
+        self.spec = torch.cat(
+            (
+                torch.stack((cv_lo, cv_hi, cm + 0.15, self.weight, self.zmask, cm), dim=-1),
+                torch.stack((mm - 1.0, mm + 1.0, self.rate, mm + 0.022, mm, mm), dim=-1),
+            ),
+            dim=1,
+        )
+
+        # Full-rank 2x2 local Jacobian: feed valve (-x, +h), trim valve (+x, -h).
+        sgn = zero(self.b, c, m)
+        for j in range(self.n):
+            sgn[:, j, j] = -1.0
+            sgn[:, self.n + j, j] = 1.0
+            sgn[:, j, self.n + j] = 1.0
+            sgn[:, self.n + j, self.n + j] = -1.0
+        self.prior = _build_prior(sgn, prior, u)
+
+        self.phys = zero(self.b, c)
+        self.y = zero(self.b, c)
+        self.snap = zero(self.b, c + m, F_REC)
+        self.snap[:, :, 1] = 1.0
+        self.snap[:, c:, 5] = self.can_read
+        self.snap[:, c:, 7:9] = 1.0
+        self.snap[:, c:, 9] = self.role
+        self.noise = torch.randn(self.b, self.w + self.steps + 1, c, device=dev, generator=g) * 0.005
+
+        self._sub_peak_viol = zero(self.b)
+        self._sub_bad = torch.zeros(self.b, device=dev, dtype=torch.bool)
+        self.last_max_viol = zero(self.b)
+        self.last_any_viol = torch.zeros(self.b, device=dev, dtype=torch.bool)
+        self.last_econ_cost = zero(self.b)
+
+        def _pulse(on: bool) -> None:
+            if on:
+                self.avail = self.nominal * 0.84
+                self.demand_load = self.demand_base * 0.85
+                self.q_load = self.q_dist_base * 0.85
+            else:
+                self.avail = self.nominal.clone()
+                self.demand_load = zero(self.b, self.n)
+                self.q_load = zero(self.b, self.n)
+
+        full_hist = _run_multi_segment_prehistory(
+            self, win, k_arch, u, amp=0.28, apply_pulse=_pulse, flow_fn=self._flow, record_fn=self._record, dev=dev
+        )
+
+        self.time = 0
+        self.target = self.goal1
+        self.snap[:, :c, 3] = self.target
+        full_hist[:, -1] = self.snap
+        self.dead.zero_()
+        self.archive, self.hist = _split_archive_and_hist(full_hist, win, k_arch)
+
+    def _flow(self, f: torch.Tensor) -> None:
+        n = self.n
+        self.q = (self.q + self.rate * f * self.mob).clamp(-1.0, 1.0)
+        self.a = self.a + self.response * (self.q - self.a)
+        u_feed, r_trim, p_hdr = self.a.split([n, n, 1], dim=-1)
+
+        d_req = 1.0 + 0.65 * u_feed
+        q_cap = self.avail * (1.0 + 0.35 * p_hdr) * n
+        self.limit = torch.minimum(torch.ones_like(q_cap), q_cap / d_req.sum(dim=-1, keepdim=True).clamp_min(1e-4))
+        f_in = d_req * self.limit
+        c_out = 1.0 + 0.30 * r_trim
+
+        sub_dt = 0.25 * self.dt[:, None]
+        peak_viol = torch.zeros(self.h.shape[0], device=self.h.device, dtype=torch.float32)
+        any_bad = torch.zeros(self.h.shape[0], device=self.h.device, dtype=torch.bool)
+        cv_lo = self.spec[:, : self.c, 0]
+        cv_hi = self.spec[:, : self.c, 1]
+
+        for _ in range(4):
+            h_pos = self.h.clamp_min(0.02)
+            root_h = h_pos.sqrt()
+            f_out = c_out * root_h
+            inter_h = torch.bmm(self.L_h, root_h[:, :, None]).squeeze(-1)
+            inter_x = torch.bmm(self.L_x, self.x[:, :, None]).squeeze(-1)
+            dh = (f_in - f_out + inter_h - self.demand_load) / self.area
+            holdup_cap = self.tau_x * h_pos.clamp(0.4, 1.8)
+            dx = (
+                -self.k_in * (f_in - 1.0)
+                + self.k_trim * r_trim
+                - self.k_loss * self.x
+                + inter_x
+                + self.k_hx * (h_pos - 1.0)
+                + self.q_load
+            ) / holdup_cap
+            self.h = (self.h + sub_dt * dh).clamp(0.02, 2.50)
+            self.x = (self.x + sub_dt * dx).clamp(-4.0, 4.0)
+
+            l_sub = (self.h - 1.0) / 0.50
+            p_sub = torch.cat((self.x, l_sub), dim=1)
+            v_sub = torch.maximum((cv_lo - p_sub).relu(), (p_sub - cv_hi).relu()).max(dim=1).values
+            peak_viol = torch.maximum(peak_viol, v_sub)
+            b_sub = (self.x.abs() > self.x_lim).any(1) | (self.h < self.h_lo).any(1) | (self.h > self.h_hi).any(1)
+            any_bad = any_bad | b_sub
+
+        self._sub_peak_viol = peak_viol
+        self._sub_bad = any_bad
+
+    def _record(self, req: torch.Tensor, t: int) -> None:
+        l_norm = (self.h - 1.0) / 0.50
+        self.phys = torch.cat((self.x, l_norm), dim=1)
+        self.y = self.phys + self.noise[:, t]
+        self.snap[:, : self.c, 0] = self.y
+        self.snap[:, : self.c, 3] = self.target
+        self.snap[:, self.c :, 0] = self.q
+        self.snap[:, self.c :, 3] = req
+        self.snap[:, self.c :, 4] = (self.q - self.a) * self.can_read
+        self.snap[:, self.c :, 6] = (self.q.abs() > 0.999) * self.q.sign() * self.can_read
+        self.snap[:, self.c :, 8] = self.mob
+
+    def step(self, action: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Advance one header-buffer control tick in FP32 with zero CPU syncs."""
+        act = action.to(dtype=torch.float32)
+        prev_dead = self.dead
+        active = (~prev_dead).float()
+        req = act * active[:, None] * self.mob
+        old = self.a
+        q0 = self.q
+        self._flow(req)
+
+        l_norm = (self.h - 1.0) / 0.50
+        e = torch.cat((self.x, l_norm), dim=-1) - self.target
+        off = (e.abs() - 0.15 * self.zmask).relu()
+        travel = (self.a - old).abs()
+        move = (self.q - q0).abs()
+        loss = (
+            (self.weight * off.square()).mean(1)
+            + 0.022 * (travel / self.rate).square().mean(1)
+            + 0.018 * (move / self.rate).mean(1)
+        )
+        bad = self._sub_bad
+        trip = (~prev_dead) & bad
+        self.dead = prev_dead | bad
+        self.last_max_viol = self._sub_peak_viol * active
+        self.last_any_viol = ((self._sub_peak_viol > 0.0) | bad) & (~prev_dead)
+        self.last_econ_cost = torch.zeros_like(active)
+        cost = loss * active + 0.5 * trip.float() + 3.0 * self.dead.float()
+
+        self.time += 1
+        if self.time == self.steps // 4:
+            self.avail = self.nominal * (0.68 if self.stress else 0.84)
+            self.demand_load = self.demand_base * (1.45 if self.stress else 1.0)
+            self.q_load = self.q_dist_base * (1.75 if self.stress else 1.0)
+            self.mob = 1.0 - self.fault
+        if self.time == self.steps // 2:
+            self.target = self.goal2
+        if self.time == (self.steps * 3) // 4:
+            self.avail = self.nominal.clone()
+            self.mob = torch.ones_like(self.mob)
+            self.demand_load = torch.zeros_like(self.demand_load)
+            self.q_load = torch.zeros_like(self.q_load)
+
+        self._record(req, self.w + self.time)
+        metrics = torch.stack(
+            (
+                off.mean(1) * active,
+                travel.sum(1) * active,
+                trip.float(),
+                active,
+                (e.abs() <= 0.15).float().mean(1) * active,
+                move.sum(1) * active,
+            ),
+            dim=-1,
+        )
+        return cost, metrics
+
+
+# ===========================================================================
+# 3. HeatExchangerRecycleNet: Counter-current HX train + recycle loop + fouling
+#    + shared utility header (C=2z, M=2z+1)
+# ===========================================================================
+class HeatExchangerRecycleNet:
+    """Counter-current heat-exchanger train with thermal recycle, fouling, and shared utility.
+
+    For `z >= 2` exchanger stages:
+      - `C = 2z`: tracked hot-side outlet temperatures `T_h_0..z-1` (`zmask=0`) +
+        zone-controlled cold/recycle stream temperatures `T_c_0..z-1` (`zmask=1`).
+      - `M = 2z + 1`: per-unit utility cooling valves `v_util_0..z-1` (shared header),
+        per-unit bypass/reheat split valves `u_byp_0..z-1` (mild inverse-response
+        wall-vs-stream dynamics), and shared utility header pressure setpoint `p_hdr`.
+
+    Conservation invariants:
+      - Internal exchanger heat `Q_hx = UA * (T_h - T_c)` leaves `T_h` and enters `T_c`.
+      - Topological recycle Laplacians satisfy `1^T L_h = 0`, `1^T L_c = 0`.
+      - Shared recycle loop `T_loop` exchanges `q_loop = k_loop * (T_loop - T_c)` with
+        exact zero net energy leak (`sum(q_loop) + (-sum(q_loop)) = 0`).
+      - Shared utility allocation satisfies `sum(f_util) <= Q_cap`.
+    """
+
+    fork = _fork_env
+
+    def __init__(
+        self,
+        cfg: Any,
+        b: int,
+        z: int,
+        seed: int,
+        device: Any,
+        steps: int,
+        topology: str = "line",
+        mode: str = "mixed",
+        prior: str = "full",
+        stress: bool = False,
+        archive_k: int | None = None,
+    ) -> None:
+        win, k_arch = _validate_net_args(
+            "hx-recycle network", cfg, b, z, steps, topology, mode, prior, archive_k
+        )
+        dev = torch.device(device)
+        self.b = int(b)
+        self.n = int(z)
+        self.c = c = 2 * self.n
+        self.m = m = 2 * self.n + 1
+        self.steps = int(steps)
+        self.dev = device
+        self.groups = 1
+        self.topology = topology
+        self.mode = mode
+        self.stress = bool(stress)
+        self.archive_k = k_arch
+        self.w = win * (1 + k_arch)
+
+        g = torch.Generator(device=dev).manual_seed(int(seed))
+
+        def u(*shape: int) -> torch.Tensor:
+            return torch.rand(shape, generator=g, device=dev, dtype=torch.float32)
+
+        def zero(*shape: int) -> torch.Tensor:
+            return torch.zeros(shape, device=dev, dtype=torch.float32)
+
+        self.dt = 4.0 + 8.0 * u(self.b)
+        self.cap_h = 26.0 + 36.0 * u(self.b, self.n)
+        self.cap_c = 32.0 + 44.0 * u(self.b, self.n)
+        self.cap_loop = (42.0 + 28.0 * u(self.b, 1)) * float(self.n)
+        self.ua0 = 0.28 + 0.24 * u(self.b, self.n)
+        self.k_loop = 0.14 + 0.14 * u(self.b, self.n)
+        self.k_amb_h = 0.34 + 0.22 * u(self.b, self.n)
+        self.k_amb_c = 0.34 + 0.22 * u(self.b, self.n)
+        self.k_util = 0.85 + 0.35 * u(self.b, self.n)
+        self.k_byp_h = 0.32 + 0.16 * u(self.b, self.n)
+        self.k_byp_c = 0.68 + 0.26 * u(self.b, self.n)
+        # Mild inverse-response bypass time constants (wall lag faster than stream lag).
+        self.tau_w = (1.1 + 0.6 * u(self.b, self.n)) * self.dt[:, None]
+        self.tau_s = (5.2 + 2.8 * u(self.b, self.n)) * self.dt[:, None]
+
+        self.L_h = _build_laplacian(self.b, self.n, topology, u, 0.05, 0.08, dev)
+        self.L_c = _build_laplacian(self.b, self.n, topology, u, 0.06, 0.09, dev)
+
+        # Physical thermal states & fouling state.
+        self.t_h = zero(self.b, self.n)
+        self.t_c = zero(self.b, self.n)
+        self.t_loop = zero(self.b, 1)
+        self.w_byp = zero(self.b, self.n)
+        self.s_byp = zero(self.b, self.n)
+        self.foul = zero(self.b, self.n)
+        self.foul_target = zero(self.b, self.n)
+        self.foul_base = 0.14 + 0.12 * u(self.b, self.n)
+
+        self.q = zero(self.b, m)
+        self.a = zero(self.b, m)
+        self.mob = zero(self.b, m) + 1.0
+        self.rate = ((0.011 + 0.013 * u(self.b, m)) * self.dt[:, None]).clamp(0.06, 0.30)
+        self.can_read = (u(self.b, m) > 0.20).float()
+        inner = (u(self.b, m) < 0.5).float() if mode == "mixed" else (zero(self.b, m) + float(mode == "inner"))
+        self.response = 1.0 - inner * torch.exp(-self.dt[:, None] / (12.0 + 26.0 * u(self.b, m)))
+        self.role = 1.0 - 0.5 * inner
+        self.dead = torch.zeros(self.b, device=dev, dtype=torch.bool)
+
+        self.nominal = 1.08 + 0.16 * u(self.b, 1)
+        self.avail = self.nominal.clone()
+        self.limit = zero(self.b, 1) + 1.0
+        self.fault = zero(self.b, m)
+        # 30% utility-valve outage under stress (always keeping >= 1 healthy utility valve).
+        raw_fault = u(self.b, self.n) < 0.30
+        all_fault = raw_fault.all(dim=1)
+        raw_fault = raw_fault & (~all_fault[:, None])
+        self.fault[:, : self.n] = raw_fault.float()
+        self.hot_load = zero(self.b, self.n)
+        self.hot_load_base = 0.18 + 0.18 * u(self.b, self.n)
+
+        self.target = zero(self.b, c)
+        self.goal1 = torch.cat(((u(self.b, self.n) - 0.5) * 0.62, (u(self.b, self.n) - 0.5) * 0.50), dim=1)
+        self.goal2 = torch.cat(((u(self.b, self.n) - 0.5) * 0.58, (u(self.b, self.n) - 0.5) * 0.46), dim=1)
+        self.zmask = zero(self.b, c)
+        self.zmask[:, self.n :] = 1.0
+        self.weight = 1.0 - 0.55 * self.zmask
+        self.th_lim = 1.45 if self.stress else 2.0
+        self.tc_lim = 1.65 if self.stress else 2.0
+        cm = zero(self.b, c)
+        mm = zero(self.b, m)
+        cv_lo = torch.cat((zero(self.b, self.n) - self.th_lim, zero(self.b, self.n) - self.tc_lim), dim=1)
+        cv_hi = torch.cat((zero(self.b, self.n) + self.th_lim, zero(self.b, self.n) + self.tc_lim), dim=1)
+        self.spec = torch.cat(
+            (
+                torch.stack((cv_lo, cv_hi, cm + 0.15, self.weight, self.zmask, cm), dim=-1),
+                torch.stack((mm - 1.0, mm + 1.0, self.rate, mm + 0.022, mm, mm), dim=-1),
+            ),
+            dim=1,
+        )
+
+        # Local disclosed directions: utility valve cools T_h (-1); bypass warms T_h (+1) & T_c (+1).
+        sgn = zero(self.b, c, m)
+        for j in range(self.n):
+            sgn[:, j, j] = -1.0
+            sgn[:, j, self.n + j] = 1.0
+            sgn[:, self.n + j, self.n + j] = 1.0
+        self.prior = _build_prior(sgn, prior, u)
+
+        self.phys = zero(self.b, c)
+        self.y = zero(self.b, c)
+        self.snap = zero(self.b, c + m, F_REC)
+        self.snap[:, :, 1] = 1.0
+        self.snap[:, c:, 5] = self.can_read
+        self.snap[:, c:, 7:9] = 1.0
+        self.snap[:, c:, 9] = self.role
+        self.noise = torch.randn(self.b, self.w + self.steps + 1, c, device=dev, generator=g) * 0.005
+
+        self._sub_peak_viol = zero(self.b)
+        self._sub_bad = torch.zeros(self.b, device=dev, dtype=torch.bool)
+        self.last_max_viol = zero(self.b)
+        self.last_any_viol = torch.zeros(self.b, device=dev, dtype=torch.bool)
+        self.last_econ_cost = zero(self.b)
+
+        def _pulse(on: bool) -> None:
+            if on:
+                self.avail = self.nominal * 0.82
+                self.hot_load = self.hot_load_base * 0.75
+                self.foul_target = self.foul_base * 0.60
+            else:
+                self.avail = self.nominal.clone()
+                self.hot_load = zero(self.b, self.n)
+                self.foul_target = zero(self.b, self.n)
+
+        full_hist = _run_multi_segment_prehistory(
+            self, win, k_arch, u, amp=0.32, apply_pulse=_pulse, flow_fn=self._flow, record_fn=self._record, dev=dev
+        )
+
+        # Reset fouling smoothly to clean pre-run baseline at takeover.
+        self.foul = self.foul * 0.25
+        self.foul_target = self.foul_base * (1.45 if self.stress else 0.75)
+        self.time = 0
+        self.target = self.goal1
+        self.snap[:, :c, 3] = self.target
+        full_hist[:, -1] = self.snap
+        self.dead.zero_()
+        self.archive, self.hist = _split_archive_and_hist(full_hist, win, k_arch)
+
+    def _flow(self, f: torch.Tensor) -> None:
+        n = self.n
+        self.q = (self.q + self.rate * f * self.mob).clamp(-1.0, 1.0)
+        self.a = self.a + self.response * (self.q - self.a)
+        v_util, u_byp, p_hdr = self.a.split([n, n, 1], dim=-1)
+
+        d_req = 1.0 + 0.72 * v_util
+        q_cap = self.avail * (1.0 + 0.36 * p_hdr) * n
+        self.limit = torch.minimum(torch.ones_like(q_cap), q_cap / d_req.sum(dim=-1, keepdim=True).clamp_min(1e-4))
+        f_util = d_req * self.limit
+
+        sub_dt = 0.25 * self.dt[:, None]
+        aw = -torch.expm1(-sub_dt / self.tau_w.clamp_min(1e-3))
+        as_ = -torch.expm1(-sub_dt / self.tau_s.clamp_min(1e-3))
+        af = -torch.expm1(-sub_dt / (18.0 * self.dt[:, None]))
+
+        peak_viol = torch.zeros(self.t_h.shape[0], device=self.t_h.device, dtype=torch.float32)
+        any_bad = torch.zeros(self.t_h.shape[0], device=self.t_h.device, dtype=torch.bool)
+        cv_lo = self.spec[:, : self.c, 0]
+        cv_hi = self.spec[:, : self.c, 1]
+
+        for _ in range(4):
+            self.w_byp = self.w_byp + aw * (u_byp - self.w_byp)
+            self.s_byp = self.s_byp + as_ * (u_byp - self.s_byp)
+            self.foul = (self.foul + af * (self.foul_target - self.foul)).clamp(0.0, 0.55)
+
+            # Mild inverse response on cold/recycle stream (steady-state gain +1.0).
+            byp_inv = 1.45 * self.s_byp - 0.45 * self.w_byp
+            ua_eff = self.ua0 * (1.0 - self.foul) * (1.0 - 0.14 * self.w_byp).clamp(0.35, 1.35)
+            q_hx = ua_eff * (self.t_h - self.t_c)
+            q_loop = self.k_loop * (self.t_loop - self.t_c)
+            inter_h = torch.bmm(self.L_h, self.t_h[:, :, None]).squeeze(-1)
+            inter_c = torch.bmm(self.L_c, self.t_c[:, :, None]).squeeze(-1)
+
+            in_h = (
+                -q_hx
+                + inter_h
+                - self.k_util * (f_util - 1.0)
+                + self.k_byp_h * self.w_byp
+                - self.k_amb_h * self.t_h
+                + self.hot_load
+            )
+            in_c = (
+                q_hx
+                + inter_c
+                + q_loop
+                + self.k_byp_c * byp_inv
+                - self.k_amb_c * self.t_c
+            )
+            in_loop = -q_loop.sum(dim=-1, keepdim=True)
+
+            self.t_h = (self.t_h + sub_dt * in_h / self.cap_h).clamp(-4.0, 4.0)
+            self.t_c = (self.t_c + sub_dt * in_c / self.cap_c).clamp(-4.0, 4.0)
+            self.t_loop = (self.t_loop + sub_dt * in_loop / self.cap_loop).clamp(-4.0, 4.0)
+
+            p_sub = torch.cat((self.t_h, self.t_c), dim=1)
+            v_sub = torch.maximum((cv_lo - p_sub).relu(), (p_sub - cv_hi).relu()).max(dim=1).values
+            peak_viol = torch.maximum(peak_viol, v_sub)
+            b_sub = (self.t_h.abs() > self.th_lim).any(1) | (self.t_c.abs() > self.tc_lim).any(1)
+            any_bad = any_bad | b_sub
+
+        self._sub_peak_viol = peak_viol
+        self._sub_bad = any_bad
+
+    def _record(self, req: torch.Tensor, t: int) -> None:
+        self.phys = torch.cat((self.t_h, self.t_c), dim=1)
+        self.y = self.phys + self.noise[:, t]
+        self.snap[:, : self.c, 0] = self.y
+        self.snap[:, : self.c, 3] = self.target
+        self.snap[:, self.c :, 0] = self.q
+        self.snap[:, self.c :, 3] = req
+        self.snap[:, self.c :, 4] = (self.q - self.a) * self.can_read
+        self.snap[:, self.c :, 6] = (self.q.abs() > 0.999) * self.q.sign() * self.can_read
+        self.snap[:, self.c :, 8] = self.mob
+
+    def step(self, action: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Advance one heat-exchanger recycle control tick in FP32 with zero CPU syncs."""
+        act = action.to(dtype=torch.float32)
+        prev_dead = self.dead
+        active = (~prev_dead).float()
+        req = act * active[:, None] * self.mob
+        old = self.a
+        q0 = self.q
+        self._flow(req)
+
+        e = torch.cat((self.t_h, self.t_c), dim=-1) - self.target
+        off = (e.abs() - 0.15 * self.zmask).relu()
+        travel = (self.a - old).abs()
+        move = (self.q - q0).abs()
+        loss = (
+            (self.weight * off.square()).mean(1)
+            + 0.022 * (travel / self.rate).square().mean(1)
+            + 0.018 * (move / self.rate).mean(1)
+        )
+        bad = self._sub_bad
+        trip = (~prev_dead) & bad
+        self.dead = prev_dead | bad
+        self.last_max_viol = self._sub_peak_viol * active
+        self.last_any_viol = ((self._sub_peak_viol > 0.0) | bad) & (~prev_dead)
+        self.last_econ_cost = torch.zeros_like(active)
+        cost = loss * active + 0.5 * trip.float() + 3.0 * self.dead.float()
+
+        self.time += 1
+        if self.time == self.steps // 4:
+            self.avail = self.nominal * (0.64 if self.stress else 0.82)
+            self.hot_load = self.hot_load_base * (1.75 if self.stress else 1.0)
+            self.foul_target = self.foul_base * (2.0 if self.stress else 1.0)
+            self.mob = 1.0 - self.fault
+        if self.time == self.steps // 2:
+            self.target = self.goal2
+        if self.time == (self.steps * 3) // 4:
+            self.avail = self.nominal.clone()
+            self.mob = torch.ones_like(self.mob)
+            self.hot_load = torch.zeros_like(self.hot_load)
+            self.foul_target = self.foul_base * 0.65
+
+        self._record(req, self.w + self.time)
+        metrics = torch.stack(
+            (
+                off.mean(1) * active,
+                travel.sum(1) * active,
+                trip.float(),
+                active,
+                (e.abs() <= 0.15).float().mean(1) * active,
+                move.sum(1) * active,
+            ),
+            dim=-1,
+        )
+        return cost, metrics
+
+
+# ===========================================================================
+# 4. ParallelUtilityNetwork: Parallel pumps/compressors on shared discharge
+#    header with nonlinear power & visible electricity price (C=z+2, M=2z+1)
+# ===========================================================================
+class ParallelUtilityNetwork:
+    """Parallel pump/compressor units feeding a shared discharge header.
+
+    For `z >= 2` parallel units:
+      - `C = z + 2`: `z` unit surge margins `m_s_0..z-1` (`zmask=1`, explicit surge
+        lower bound in `spec[:, :z, 0]`) + shared discharge header pressure `P_hdr`
+        (`zmask=0`) + total net delivery flow `Q_deliv` (`zmask=0`).
+      - `M = 2z + 1`: `z` unit speed setpoints `N_spd_0..z-1` + `z` unit anti-surge
+        recycle valves `r_rec_0..z-1` + shared header bypass/trim valve `v_trim`.
+    """
+
+    fork = _fork_env
+
+    def __init__(
+        self,
+        cfg: Any,
+        b: int,
+        z: int,
+        seed: int,
+        device: Any,
+        steps: int,
+        topology: str = "line",
+        mode: str = "mixed",
+        prior: str = "full",
+        stress: bool = False,
+        archive_k: int | None = None,
+    ) -> None:
+        win, k_arch = _validate_net_args(
+            "parallel-utility network", cfg, b, z, steps, topology, mode, prior, archive_k
+        )
+        dev = torch.device(device)
+        self.b = int(b)
+        self.n = int(z)
+        self.c = c = self.n + 2
+        self.m = m = 2 * self.n + 1
+        self.steps = int(steps)
+        self.dev = device
+        self.groups = 1
+        self.topology = topology
+        self.mode = mode
+        self.stress = bool(stress)
+        self.archive_k = k_arch
+        self.w = win * (1 + k_arch)
+
+        g = torch.Generator(device=dev).manual_seed(int(seed))
+
+        def u(*shape: int) -> torch.Tensor:
+            return torch.rand(shape, generator=g, device=dev, dtype=torch.float32)
+
+        def zero(*shape: int) -> torch.Tensor:
+            return torch.zeros(shape, device=dev, dtype=torch.float32)
+
+        self.dt = 2.5 + 5.5 * u(self.b)
+        self.tau_flow = 6.0 + 10.0 * u(self.b, self.n)
+        self.cap_hdr = 12.0 + 18.0 * u(self.b, 1)
+        self.k_spd = 0.72 + 0.24 * u(self.b, self.n)
+        self.k_rec = 0.24 + 0.10 * u(self.b, self.n)
+        self.k_rec_gross = self.k_rec + (0.24 + 0.10 * u(self.b, self.n))
+        self.k_trim = 0.42 + 0.16 * u(self.b, 1)
+        self.eff_c1 = 0.30 + 0.20 * u(self.b, self.n)
+        self.eff_c2 = 0.45 + 0.35 * u(self.b, self.n)
+        self.surge_margin_nom = zero(self.b, self.n) + 0.80
+        # Conserving manifold flow-equalization Laplacian (1^T L_pipe = 0).
+        self.L_pipe = _build_laplacian(self.b, self.n, topology, u, 0.05, 0.08, dev)
+
+        # Physical states: per-unit forward flow q_fwd (nom 1.0), header pressure P_hdr (nom 0.0),
+        # and filtered net delivery Q_deliv (nom 0.0).
+        self.q_fwd = zero(self.b, self.n) + 1.0
+        self.p_hdr = zero(self.b, 1)
+        self.q_deliv = zero(self.b, 1)
+        self.m_surge = zero(self.b, self.n)
+
+        self.q = zero(self.b, m)
+        self.a = zero(self.b, m)
+        self.mob = zero(self.b, m) + 1.0
+        self.rate = ((0.018 + 0.016 * u(self.b, m)) * self.dt[:, None]).clamp(0.08, 0.34)
+        self.can_read = (u(self.b, m) > 0.20).float()
+        inner = (u(self.b, m) < 0.5).float() if mode == "mixed" else (zero(self.b, m) + float(mode == "inner"))
+        self.response = 1.0 - inner * torch.exp(-self.dt[:, None] / (8.0 + 18.0 * u(self.b, m)))
+        self.role = 1.0 - 0.5 * inner
+        self.dead = torch.zeros(self.b, device=dev, dtype=torch.bool)
+
+        # Unit health & stress outage mask (always leaves >= z - max(1, z//3) healthy units).
+        self.unit_health = zero(self.b, self.n) + 1.0
+        self.unit_health_target = zero(self.b, self.n) + 1.0
+        out_count = max(1, self.n // 3)
+        rank = u(self.b, self.n).argsort(dim=1)
+        out_mask = rank < out_count
+        self.outage_unit = out_mask.float()
+        self.fault = zero(self.b, m)
+        self.fault[:, : self.n] = self.outage_unit
+        self.fault[:, self.n : 2 * self.n] = self.outage_unit
+
+        self.demand_load = zero(self.b, 1)
+        self.demand_base = 0.14 + 0.14 * u(self.b, 1)
+
+        # Explicit visible electricity price per MV in spec[:, C:, 5].
+        spd_price = 0.04 + 0.10 * u(self.b, self.n)
+        rec_price = 0.02 + 0.04 * u(self.b, self.n)
+        trim_price = zero(self.b, 1)
+        self.price = torch.cat((spd_price, rec_price, trim_price), dim=1)
+
+        self.target = zero(self.b, c)
+        self.goal1 = torch.cat(
+            (zero(self.b, self.n) + 0.05, (u(self.b, 2) - 0.5) * 0.52),
+            dim=1,
+        )
+        self.goal2 = torch.cat(
+            (zero(self.b, self.n) + 0.05, (u(self.b, 2) - 0.5) * 0.48),
+            dim=1,
+        )
+        self.zmask = zero(self.b, c)
+        self.zmask[:, : self.n] = 1.0
+        self.weight = torch.cat((zero(self.b, self.n) + 0.45, zero(self.b, 2) + 1.15), dim=1)
+
+        self.surge_lo = -0.68 if self.stress else -0.88
+        self.hdr_lim = 1.45 if self.stress else 2.0
+        cm = zero(self.b, c)
+        mm = zero(self.b, m)
+        cv_lo = torch.cat((zero(self.b, self.n) + self.surge_lo, zero(self.b, 2) - self.hdr_lim), dim=1)
+        cv_hi = torch.cat((zero(self.b, self.n) + 2.0, zero(self.b, 2) + self.hdr_lim), dim=1)
+        cv_tol = torch.cat((zero(self.b, self.n) + 0.30, zero(self.b, 2) + 0.15), dim=1)
+        self.spec = torch.cat(
+            (
+                torch.stack((cv_lo, cv_hi, cv_tol, self.weight, self.zmask, cm), dim=-1),
+                torch.stack((mm - 1.0, mm + 1.0, self.rate, mm + 0.022, mm, self.price), dim=-1),
+            ),
+            dim=1,
+        )
+
+        # Disclosed directions:
+        #   N_spd_j: +m_s_j, +P_hdr, +Q_deliv
+        #   r_rec_j: +m_s_j, -P_hdr, -Q_deliv
+        #   v_trim : -P_hdr, +Q_deliv
+        sgn = zero(self.b, c, m)
+        for j in range(self.n):
+            sgn[:, j, j] = 1.0
+            sgn[:, self.n, j] = 1.0
+            sgn[:, self.n + 1, j] = 1.0
+            sgn[:, j, self.n + j] = 1.0
+            sgn[:, self.n, self.n + j] = -1.0
+            sgn[:, self.n + 1, self.n + j] = -1.0
+        sgn[:, self.n, 2 * self.n] = -1.0
+        sgn[:, self.n + 1, 2 * self.n] = 1.0
+        self.prior = _build_prior(sgn, prior, u)
+
+        self.phys = zero(self.b, c)
+        self.y = zero(self.b, c)
+        self.snap = zero(self.b, c + m, F_REC)
+        self.snap[:, :, 1] = 1.0
+        self.snap[:, c:, 5] = self.can_read
+        self.snap[:, c:, 7:9] = 1.0
+        self.snap[:, c:, 9] = self.role
+        self.noise = torch.randn(self.b, self.w + self.steps + 1, c, device=dev, generator=g) * 0.005
+
+        self._sub_peak_viol = zero(self.b)
+        self._sub_bad = torch.zeros(self.b, device=dev, dtype=torch.bool)
+        self.last_max_viol = zero(self.b)
+        self.last_any_viol = torch.zeros(self.b, device=dev, dtype=torch.bool)
+        self.last_econ_cost = zero(self.b)
+
+        def _pulse(on: bool) -> None:
+            if on:
+                self.demand_load = self.demand_base * 0.85
+            else:
+                self.demand_load = zero(self.b, 1)
+
+        full_hist = _run_multi_segment_prehistory(
+            self, win, k_arch, u, amp=0.30, apply_pulse=_pulse, flow_fn=self._flow, record_fn=self._record, dev=dev
+        )
+
+        self.time = 0
+        self.target = self.goal1
+        self.snap[:, :c, 3] = self.target
+        full_hist[:, -1] = self.snap
+        self.dead.zero_()
+        self.archive, self.hist = _split_archive_and_hist(full_hist, win, k_arch)
+
+    def _flow(self, f: torch.Tensor) -> None:
+        n = self.n
+        self.q = (self.q + self.rate * f * self.mob).clamp(-1.0, 1.0)
+        self.a = self.a + self.response * (self.q - self.a)
+        n_spd, r_rec, v_trim = self.a.split([n, n, 1], dim=-1)
+
+        sub_dt = 0.25 * self.dt[:, None]
+        peak_viol = torch.zeros(self.q_fwd.shape[0], device=self.q_fwd.device, dtype=torch.float32)
+        any_bad = torch.zeros(self.q_fwd.shape[0], device=self.q_fwd.device, dtype=torch.bool)
+        cv_lo = self.spec[:, : self.c, 0]
+        cv_hi = self.spec[:, : self.c, 1]
+
+        for _ in range(4):
+            # Smooth physical compressor coast-down (fast) and restart ramp (slower than flow lag).
+            tau_h = torch.where(
+                self.unit_health_target < self.unit_health,
+                0.45 * self.tau_flow,
+                1.35 * self.tau_flow,
+            )
+            a_h = -torch.expm1(-sub_dt / tau_h.clamp_min(1e-3))
+            self.unit_health = (self.unit_health + a_h * (self.unit_health_target - self.unit_health)).clamp(0.25, 1.0)
+
+            # Target unit forward flow from pump/compressor curve (drops under outage).
+            q_curve = (
+                self.unit_health
+                * (1.0 + self.k_spd * n_spd - self.k_rec * r_rec - 0.18 * self.p_hdr).clamp(0.10, 2.60)
+            )
+            inter_q = torch.bmm(self.L_pipe, self.q_fwd[:, :, None]).squeeze(-1)
+            dq_fwd = (q_curve - self.q_fwd + inter_q) / self.tau_flow
+            self.q_fwd = (self.q_fwd + sub_dt * dq_fwd).clamp(0.05, 2.80)
+
+            # Shared discharge header mass balance: C_hdr dP/dt = mean(q_fwd) - Q_out.
+            p_abs = (1.0 + 0.38 * self.p_hdr).clamp_min(0.10)
+            q_out = (1.0 + self.k_trim * v_trim) * p_abs.sqrt() + self.demand_load
+            q_in_avg = self.q_fwd.mean(dim=-1, keepdim=True)
+            dp_hdr = (q_in_avg - q_out) / self.cap_hdr
+            self.p_hdr = (self.p_hdr + sub_dt * dp_hdr).clamp(-3.0, 3.0)
+            self.q_deliv = (1.85 * (q_out - 1.0)).clamp(-3.5, 3.5)
+
+            # Total unit flow = forward + anti-surge recycle; opening recycle raises total unit flow
+            # (strictly positive d(m_surge)/d(r_rec)) while reducing net forward delivery.
+            q_rec = self.unit_health * (0.52 + self.k_rec_gross * r_rec).clamp_min(0.0)
+            q_unit = self.q_fwd + q_rec
+            q_surge = self.unit_health * (0.72 + 0.14 * self.p_hdr).clamp(0.20, 1.40)
+            rel_margin = (q_unit - q_surge) / self.unit_health.clamp_min(0.25)
+            self.m_surge = (1.25 * (rel_margin - self.surge_margin_nom)).clamp(-2.5, 2.5)
+
+            p_sub = torch.cat((self.m_surge, self.p_hdr, self.q_deliv), dim=1)
+            v_sub = torch.maximum((cv_lo - p_sub).relu(), (p_sub - cv_hi).relu()).max(dim=1).values
+            peak_viol = torch.maximum(peak_viol, v_sub)
+            # Surge trip applies to active healthy units; header/delivery limits always apply.
+            healthy_surge_bad = ((self.m_surge < self.surge_lo) & (self.unit_health > 0.75)).any(1)
+            b_sub = (
+                healthy_surge_bad
+                | (self.p_hdr.abs() > self.hdr_lim).any(1)
+                | (self.q_deliv.abs() > self.hdr_lim).any(1)
+            )
+            any_bad = any_bad | b_sub
+
+        self._sub_peak_viol = peak_viol
+        self._sub_bad = any_bad
+
+    def _record(self, req: torch.Tensor, t: int) -> None:
+        self.phys = torch.cat((self.m_surge, self.p_hdr, self.q_deliv), dim=1)
+        self.y = self.phys + self.noise[:, t]
+        self.snap[:, : self.c, 0] = self.y
+        self.snap[:, : self.c, 3] = self.target
+        self.snap[:, self.c :, 0] = self.q
+        self.snap[:, self.c :, 3] = req
+        self.snap[:, self.c :, 4] = (self.q - self.a) * self.can_read
+        self.snap[:, self.c :, 6] = (self.q.abs() > 0.999) * self.q.sign() * self.can_read
+        self.snap[:, self.c :, 8] = self.mob
+
+    def step(self, action: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Advance one parallel-utility control tick in FP32 with zero CPU syncs."""
+        act = action.to(dtype=torch.float32)
+        prev_dead = self.dead
+        active = (~prev_dead).float()
+        req = act * active[:, None] * self.mob
+        old = self.a
+        q0 = self.q
+        self._flow(req)
+
+        phys_now = torch.cat((self.m_surge, self.p_hdr, self.q_deliv), dim=-1)
+        e = phys_now - self.target
+        tol = self.spec[:, : self.c, 2]
+        off = (e.abs() - tol * self.zmask).relu()
+        travel = (self.a - old).abs()
+        move = (self.q - q0).abs()
+        loss = (
+            (self.weight * off.square()).mean(1)
+            + 0.022 * (travel / self.rate).square().mean(1)
+            + 0.018 * (move / self.rate).mean(1)
+        )
+
+        # Nonlinear quadratic power / efficiency cost driven by visible electricity prices.
+        n = self.n
+        n_spd, r_rec, v_trim = self.a.split([n, n, 1], dim=-1)
+        spd_u = 0.5 * (n_spd + 1.0)
+        rec_u = 0.5 * (r_rec + 1.0)
+        unit_power = self.unit_health * (self.eff_c1 * spd_u + self.eff_c2 * spd_u.square())
+        rec_waste = 0.65 * rec_u.square()
+        econ_vec = torch.cat((unit_power, rec_waste, torch.zeros_like(v_trim)), dim=-1)
+        self.last_econ_cost = (self.price * econ_vec).mean(dim=1) * active
+
+        bad = self._sub_bad
+        trip = (~prev_dead) & bad
+        self.dead = prev_dead | bad
+        self.last_max_viol = self._sub_peak_viol * active
+        self.last_any_viol = ((self._sub_peak_viol > 0.0) | bad) & (~prev_dead)
+        cost = loss * active + self.last_econ_cost + 0.5 * trip.float() + 3.0 * self.dead.float()
+
+        self.time += 1
+        if self.time == self.steps // 4:
+            if self.stress:
+                # Forced unit degradation/outage requiring immediate healthy-unit redistribution.
+                self.unit_health_target = 1.0 - 0.62 * self.outage_unit
+                self.mob = 1.0 - self.fault
+                self.demand_load = self.demand_base * 1.10
+            else:
+                self.demand_load = self.demand_base * 0.90
+        if self.time == self.steps // 2:
+            self.target = self.goal2
+        if self.time == (self.steps * 3) // 4:
+            self.unit_health_target = torch.ones_like(self.unit_health_target)
+            self.mob = torch.ones_like(self.mob)
+            self.demand_load = torch.zeros_like(self.demand_load)
+
+        self._record(req, self.w + self.time)
+        metrics = torch.stack(
+            (
+                off.mean(1) * active,
+                travel.sum(1) * active,
+                trip.float(),
+                active,
+                (e.abs() <= 0.15).float().mean(1) * active,
+                move.sum(1) * active,
+            ),
+            dim=-1,
+        )
+        return cost, metrics
+
+
+# ===========================================================================
+# 5. QualityInventoryNet: Multi-stream blending + surge tanks + delayed lab
+#    quality analyzer + grade changeover + economic margin (C=2z, M=2z+1)
+# ===========================================================================
+class QualityInventoryNet:
+    """Multi-stream blending + surge-tank inventory + causal asynchronous lab analyzer.
+
+    For `z >= 2` blending vessels:
+      - `C = 2z`: `z` zone-controlled surge-tank levels `l_0..z-1` (`zmask=1`, fresh
+        every tick, `age_s = 0`) + `z` tracked product qualities `x_q_0..z-1` (`zmask=0`,
+        causal asynchronous analyzer updating every `3..8` ticks with `1..2` tick
+        turnaround delay, exact `age_s > 0` in `snap[:, z:2z, 2]`, and stale hold).
+      - `M = 2z + 1`: `z` base blend feed valves `u_feed_0..z-1` (shared header),
+        `z` high-grade trim/additive valves `u_add_0..z-1`, and shared throughput
+        header pressure setpoint `p_hdr`.
+    """
+
+    fork = _fork_env
+
+    def __init__(
+        self,
+        cfg: Any,
+        b: int,
+        z: int,
+        seed: int,
+        device: Any,
+        steps: int,
+        topology: str = "line",
+        mode: str = "mixed",
+        prior: str = "full",
+        stress: bool = False,
+        archive_k: int | None = None,
+    ) -> None:
+        win, k_arch = _validate_net_args(
+            "quality-inventory network", cfg, b, z, steps, topology, mode, prior, archive_k
+        )
+        dev = torch.device(device)
+        self.b = int(b)
+        self.n = int(z)
+        self.c = c = 2 * self.n
+        self.m = m = 2 * self.n + 1
+        self.steps = int(steps)
+        self.dev = device
+        self.groups = 1
+        self.topology = topology
+        self.mode = mode
+        self.stress = bool(stress)
+        self.archive_k = k_arch
+        self.w = win * (1 + k_arch)
+
+        g = torch.Generator(device=dev).manual_seed(int(seed))
+
+        def u(*shape: int) -> torch.Tensor:
+            return torch.rand(shape, generator=g, device=dev, dtype=torch.float32)
+
+        def zero(*shape: int) -> torch.Tensor:
+            return torch.zeros(shape, device=dev, dtype=torch.float32)
+
+        self.dt = 3.0 + 7.0 * u(self.b)
+        self.area = 24.0 + 36.0 * u(self.b, self.n)
+        self.tau_q = 34.0 + 36.0 * u(self.b, self.n)
+        self.k_base = 0.48 + 0.24 * u(self.b, self.n)
+        self.k_add = 0.78 + 0.28 * u(self.b, self.n)
+        self.k_dil = 0.52 + 0.30 * u(self.b, self.n)
+
+        self.L_h = _build_laplacian(self.b, self.n, topology, u, 0.05, 0.09, dev)
+        self.L_q = _build_laplacian(self.b, self.n, topology, u, 0.04, 0.08, dev)
+
+        self.h = zero(self.b, self.n) + 1.0
+        self.x_q = zero(self.b, self.n)
+        self.q = zero(self.b, m)
+        self.a = zero(self.b, m)
+        self.mob = zero(self.b, m) + 1.0
+        self.rate = ((0.012 + 0.014 * u(self.b, m)) * self.dt[:, None]).clamp(0.06, 0.30)
+        self.can_read = (u(self.b, m) > 0.20).float()
+        inner = (u(self.b, m) < 0.5).float() if mode == "mixed" else (zero(self.b, m) + float(mode == "inner"))
+        self.response = 1.0 - inner * torch.exp(-self.dt[:, None] / (10.0 + 24.0 * u(self.b, m)))
+        self.role = 1.0 - 0.5 * inner
+        self.dead = torch.zeros(self.b, device=dev, dtype=torch.bool)
+
+        self.nominal = 1.06 + 0.16 * u(self.b, 1)
+        self.avail = self.nominal.clone()
+        self.limit = zero(self.b, 1) + 1.0
+        self.fault = zero(self.b, m)
+        raw_fault = u(self.b, self.n) < 0.28
+        raw_fault = raw_fault & (~raw_fault.all(dim=1)[:, None])
+        self.fault[:, : self.n] = raw_fault.float()
+        self.demand_load = zero(self.b, self.n)
+        self.demand_base = 0.06 + 0.07 * u(self.b, self.n)
+        self.q_dist = zero(self.b, self.n)
+        self.q_dist_base = 0.12 + 0.14 * u(self.b, self.n)
+
+        # True causal asynchronous analyzer parameters (3..8 tick period, 1..2 tick lab lag).
+        self.lab_period = (3 + (u(self.b, self.n) * 6.0).long()).clamp(3, 8)
+        self.lab_phase = (u(self.b, self.n) * self.lab_period.float()).long()
+        self.lab_lag = (1 + (u(self.b, self.n) * 2.0).long()).clamp(1, 2)
+        self.lab_buf = zero(self.b, 4, self.n)
+        self.lab_y = zero(self.b, self.n)
+        self.lab_age_ticks = self.lab_lag.float()
+
+        # Visible economic margin prices in spec[..., 5].
+        feed_price = 0.015 + 0.025 * u(self.b, self.n)
+        add_price = 0.045 + 0.085 * u(self.b, self.n)
+        hdr_price = zero(self.b, 1)
+        self.mv_price = torch.cat((feed_price, add_price, hdr_price), dim=1)
+        self.cv_price = torch.cat((zero(self.b, self.n), 0.02 + 0.03 * u(self.b, self.n)), dim=1)
+
+        # Grade targets: goal2 represents an explicit product grade changeover on quality CVs.
+        self.target = zero(self.b, c)
+        g1_lvl = (u(self.b, self.n) - 0.5) * 0.42
+        g1_qual = (u(self.b, self.n) - 0.5) * 0.50
+        grade_shift = torch.where(u(self.b, self.n) < 0.5, 1.0, -1.0) * (0.28 + 0.24 * u(self.b, self.n))
+        g2_lvl = (u(self.b, self.n) - 0.5) * 0.40
+        g2_qual = (g1_qual + grade_shift).clamp(-0.68, 0.68)
+        self.goal1 = torch.cat((g1_lvl, g1_qual), dim=1)
+        self.goal2 = torch.cat((g2_lvl, g2_qual), dim=1)
+
+        self.zmask = zero(self.b, c)
+        self.zmask[:, : self.n] = 1.0
+        self.weight = torch.cat((zero(self.b, self.n) + 0.45, zero(self.b, self.n) + 1.10), dim=1)
+        self.h_lo = 0.25 if self.stress else 0.15
+        self.h_hi = 1.75 if self.stress else 1.85
+        self.q_lim = 1.45 if self.stress else 2.0
+        l_lo = (self.h_lo - 1.0) / 0.50
+        l_hi = (self.h_hi - 1.0) / 0.50
+        cm = zero(self.b, c)
+        mm = zero(self.b, m)
+        cv_lo = torch.cat((zero(self.b, self.n) + l_lo, zero(self.b, self.n) - self.q_lim), dim=1)
+        cv_hi = torch.cat((zero(self.b, self.n) + l_hi, zero(self.b, self.n) + self.q_lim), dim=1)
+        cv_tol = torch.cat((zero(self.b, self.n) + 0.20, zero(self.b, self.n) + 0.15), dim=1)
+        self.spec = torch.cat(
+            (
+                torch.stack((cv_lo, cv_hi, cv_tol, self.weight, self.zmask, self.cv_price), dim=-1),
+                torch.stack((mm - 1.0, mm + 1.0, self.rate, mm + 0.022, mm, self.mv_price), dim=-1),
+            ),
+            dim=1,
+        )
+
+        # Full-rank 2x2 local Jacobian: feed valve (+level, -quality); additive valve (-level, +quality).
+        sgn = zero(self.b, c, m)
+        for j in range(self.n):
+            sgn[:, j, j] = 1.0
+            sgn[:, self.n + j, j] = -1.0
+            sgn[:, j, self.n + j] = -1.0
+            sgn[:, self.n + j, self.n + j] = 1.0
+        self.prior = _build_prior(sgn, prior, u)
+
+        self.phys = zero(self.b, c)
+        self.y = zero(self.b, c)
+        self.snap = zero(self.b, c + m, F_REC)
+        self.snap[:, :, 1] = 1.0
+        self.snap[:, c:, 5] = self.can_read
+        self.snap[:, c:, 7:9] = 1.0
+        self.snap[:, c:, 9] = self.role
+        self.noise = torch.randn(self.b, self.w + self.steps + 1, c, device=dev, generator=g) * 0.005
+
+        self._sub_peak_viol = zero(self.b)
+        self._sub_bad = torch.zeros(self.b, device=dev, dtype=torch.bool)
+        self.last_max_viol = zero(self.b)
+        self.last_any_viol = torch.zeros(self.b, device=dev, dtype=torch.bool)
+        self.last_econ_cost = zero(self.b)
+
+        def _pulse(on: bool) -> None:
+            if on:
+                self.avail = self.nominal * 0.84
+                self.demand_load = self.demand_base * 0.85
+                self.q_dist = self.q_dist_base * 0.85
+            else:
+                self.avail = self.nominal.clone()
+                self.demand_load = zero(self.b, self.n)
+                self.q_dist = zero(self.b, self.n)
+
+        full_hist = _run_multi_segment_prehistory(
+            self, win, k_arch, u, amp=0.28, apply_pulse=_pulse, flow_fn=self._flow, record_fn=self._record, dev=dev
+        )
+
+        self.time = 0
+        self.target = self.goal1
+        self.snap[:, :c, 3] = self.target
+        full_hist[:, -1] = self.snap
+        self.dead.zero_()
+        self.archive, self.hist = _split_archive_and_hist(full_hist, win, k_arch)
+
+    def _flow(self, f: torch.Tensor) -> None:
+        n = self.n
+        self.q = (self.q + self.rate * f * self.mob).clamp(-1.0, 1.0)
+        self.a = self.a + self.response * (self.q - self.a)
+        u_feed, u_add, p_hdr = self.a.split([n, n, 1], dim=-1)
+
+        d_req = 1.0 + 0.65 * u_feed
+        q_cap = self.avail * (1.0 + 0.35 * p_hdr) * n
+        self.limit = torch.minimum(torch.ones_like(q_cap), q_cap / d_req.sum(dim=-1, keepdim=True).clamp_min(1e-4))
+        f_in = d_req * self.limit
+        c_out = 1.0 + 0.25 * u_add
+
+        sub_dt = 0.25 * self.dt[:, None]
+        peak_viol = torch.zeros(self.h.shape[0], device=self.h.device, dtype=torch.float32)
+        any_bad = torch.zeros(self.h.shape[0], device=self.h.device, dtype=torch.bool)
+        cv_lo = self.spec[:, : self.c, 0]
+        cv_hi = self.spec[:, : self.c, 1]
+
+        for _ in range(4):
+            h_pos = self.h.clamp_min(0.05)
+            root_h = h_pos.sqrt()
+            f_out = c_out * root_h
+            inter_h = torch.bmm(self.L_h, root_h[:, :, None]).squeeze(-1)
+            inter_q = torch.bmm(self.L_q, self.x_q[:, :, None]).squeeze(-1)
+            dh = (f_in - f_out + inter_h - self.demand_load) / self.area
+            holdup_cap = self.tau_q * h_pos.clamp(0.4, 1.8)
+            dx_q = (
+                -self.k_base * (f_in - 1.0)
+                + self.k_add * u_add
+                - self.k_dil * f_out * self.x_q
+                + inter_q
+                + self.q_dist
+            ) / holdup_cap
+            self.h = (self.h + sub_dt * dh).clamp(0.05, 2.50)
+            self.x_q = (self.x_q + sub_dt * dx_q).clamp(-4.0, 4.0)
+
+            l_sub = (self.h - 1.0) / 0.50
+            p_sub = torch.cat((l_sub, self.x_q), dim=1)
+            v_sub = torch.maximum((cv_lo - p_sub).relu(), (p_sub - cv_hi).relu()).max(dim=1).values
+            peak_viol = torch.maximum(peak_viol, v_sub)
+            b_sub = (self.h < self.h_lo).any(1) | (self.h > self.h_hi).any(1) | (self.x_q.abs() > self.q_lim).any(1)
+            any_bad = any_bad | b_sub
+
+        self._sub_peak_viol = peak_viol
+        self._sub_bad = any_bad
+
+    def _record(self, req: torch.Tensor, t: int) -> None:
+        n = self.n
+        l_norm = (self.h - 1.0) / 0.50
+        self.phys = torch.cat((l_norm, self.x_q), dim=1)
+        raw = self.phys + self.noise[:, t]
+        y_lvl = raw[:, :n]
+        raw_q = raw[:, n:]
+
+        # Strictly causal asynchronous analyzer with turnaround lag and stale hold.
+        self.lab_buf[:, t % 4] = raw_q
+        if t == 0:
+            self.lab_buf.copy_(raw_q[:, None, :].expand_as(self.lab_buf))
+            self.lab_y = raw_q.clone()
+            self.lab_age_ticks = self.lab_lag.float()
+        else:
+            arrived = torch.remainder(t + self.lab_phase, self.lab_period) == 0
+            read_slot = torch.remainder(t - self.lab_lag, 4).unsqueeze(1)
+            delayed_q = self.lab_buf.gather(1, read_slot).squeeze(1)
+            self.lab_y = torch.where(arrived, delayed_q, self.lab_y)
+            self.lab_age_ticks = torch.where(arrived, self.lab_lag.float(), self.lab_age_ticks + 1.0)
+
+        self.y = torch.cat((y_lvl, self.lab_y), dim=1)
+        self.snap[:, : self.c, 0] = self.y
+        self.snap[:, :n, 2] = 0.0
+        self.snap[:, n : self.c, 2] = self.lab_age_ticks * self.dt[:, None]
+        self.snap[:, : self.c, 3] = self.target
+        self.snap[:, self.c :, 0] = self.q
+        self.snap[:, self.c :, 3] = req
+        self.snap[:, self.c :, 4] = (self.q - self.a) * self.can_read
+        self.snap[:, self.c :, 6] = (self.q.abs() > 0.999) * self.q.sign() * self.can_read
+        self.snap[:, self.c :, 8] = self.mob
+
+    def step(self, action: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Advance one quality-inventory control tick in FP32 with zero CPU syncs."""
+        act = action.to(dtype=torch.float32)
+        prev_dead = self.dead
+        active = (~prev_dead).float()
+        req = act * active[:, None] * self.mob
+        old = self.a
+        q0 = self.q
+        self._flow(req)
+
+        n = self.n
+        l_norm = (self.h - 1.0) / 0.50
+        phys_now = torch.cat((l_norm, self.x_q), dim=-1)
+        e = phys_now - self.target
+        tol = self.spec[:, : self.c, 2]
+        off = (e.abs() - tol * self.zmask).relu()
+        travel = (self.a - old).abs()
+        move = (self.q - q0).abs()
+        loss = (
+            (self.weight * off.square()).mean(1)
+            + 0.022 * (travel / self.rate).square().mean(1)
+            + 0.018 * (move / self.rate).mean(1)
+        )
+
+        # Economic margin cost: additive usage + feed utility + quality giveaway above spec.
+        mv_econ = (self.mv_price * (0.5 * (self.a + 1.0))).mean(dim=1)
+        giveaway = (self.x_q - self.target[:, n:]).relu()
+        cv_econ = (self.cv_price[:, n:] * giveaway).mean(dim=1)
+        self.last_econ_cost = (mv_econ + cv_econ) * active
+
+        bad = self._sub_bad
+        trip = (~prev_dead) & bad
+        self.dead = prev_dead | bad
+        self.last_max_viol = self._sub_peak_viol * active
+        self.last_any_viol = ((self._sub_peak_viol > 0.0) | bad) & (~prev_dead)
+        cost = loss * active + self.last_econ_cost + 0.5 * trip.float() + 3.0 * self.dead.float()
+
+        self.time += 1
+        if self.time == self.steps // 4:
+            self.avail = self.nominal * (0.72 if self.stress else 0.85)
+            self.demand_load = self.demand_base * (1.35 if self.stress else 1.0)
+            self.q_dist = self.q_dist_base * (1.50 if self.stress else 1.0)
+            self.mob = 1.0 - self.fault
+        if self.time == self.steps // 2:
+            self.target = self.goal2
+        if self.time == (self.steps * 3) // 4:
+            self.avail = self.nominal.clone()
+            self.mob = torch.ones_like(self.mob)
+            self.demand_load = torch.zeros_like(self.demand_load)
+            self.q_dist = torch.zeros_like(self.q_dist)
+
+        self._record(req, self.w + self.time)
+        metrics = torch.stack(
+            (
+                off.mean(1) * active,
+                travel.sum(1) * active,
+                trip.float(),
+                active,
+                (e.abs() <= 0.15).float().mean(1) * active,
+                move.sum(1) * active,
+            ),
+            dim=-1,
+        )
+        return cost, metrics
+
+
+COMPOSITIONAL_CLASSES: dict[str, type] = {
+    "thermal": ThermalNetwork,
+    "header": HeaderBufferNetwork,
+    "hx_recycle": HeatExchangerRecycleNet,
+    "parallel_utility": ParallelUtilityNetwork,
+    "quality_inv": QualityInventoryNet,
+}
+
+__all__ = [
+    "F_REC",
+    "F_SPEC",
+    "F_PRIOR",
+    "COMPOSITIONAL_FAMILIES",
+    "TRAIN_NET_Z",
+    "TRAIN_NET_TOPOLOGIES",
+    "OOD_NET_TOPOLOGIES",
+    "ALL_NET_TOPOLOGIES",
+    "NET_MODES",
+    "PRIORS",
+    "ThermalNetwork",
+    "HeaderBufferNetwork",
+    "HeatExchangerRecycleNet",
+    "ParallelUtilityNetwork",
+    "QualityInventoryNet",
+    "COMPOSITIONAL_CLASSES",
+]

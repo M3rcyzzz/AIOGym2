@@ -9,17 +9,23 @@ Baselines (`hold_policy`, `BumplessPI`) use ONLY disclosed public observations a
 """
 from __future__ import annotations
 
+import itertools
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Optional, Sequence
 
 import torch
 
 from aio.m4.arena import (
+    COMPOSITIONAL_CLASSES,
     F_REC,
     M4_DEV_SEED_BASE,
     M4_EVAL_SEED_BASE,
     Field,
     HeaderBufferNetwork,
+    HeatExchangerRecycleNet,
+    ParallelUtilityNetwork,
+    PhysicalField,
+    QualityInventoryNet,
     ThermalNetwork,
 )
 
@@ -30,7 +36,13 @@ __all__ = [
     "hold_policy",
     "BumplessPI",
     "rollout_baseline",
+    "DEFAULT_PI_GRID",
+    "EXPANDED_PI_GRID",
+    "PI_KP_161",
+    "PI_KI_161",
+    "PI_GRID_161",
     "tune_pi",
+    "tune_pi_expanded",
     "EvalCase",
     "DEV_CASES",
     "EVAL_CASES",
@@ -47,14 +59,33 @@ def pairs(x: torch.Tensor) -> torch.Tensor:
     return x.reshape(-1, 2, *x.shape[1:]).flip(1).reshape_as(x)
 
 
+def _first_in_band_run(band: torch.Tensor, start_idx: int, win: int) -> torch.Tensor:
+    """Return ticks from `start_idx` until `win` consecutive True ticks in `band`, or `T` if none."""
+    ng, t = band.shape
+    out = torch.full((ng,), float(t), dtype=torch.float64)
+    if t <= start_idx:
+        return out
+    found = torch.zeros(ng, dtype=torch.bool)
+    streak = torch.zeros(ng, dtype=torch.long)
+    for k in range(start_idx, t):
+        streak = torch.where(band[:, k], streak + 1, torch.zeros_like(streak))
+        hit = (~found) & (streak >= win)
+        if bool(hit.any()):
+            enter_offset = float((k - win + 1) - start_idx)
+            out = torch.where(hit, torch.full_like(out, enter_offset), out)
+            found = found | hit
+    return out
+
+
 # ===========================================================================
 # 1. IndependentTanks: Held-out nonlinear gravity-drained coupled vessels
 # ===========================================================================
 class IndependentTanks:
     """Independent nonlinear benchmark: two gravity-drained vessels on a shared header.
 
-    Strictly evaluation-only (`fork(g)` rejects `g != 1`). Supports both `'cpu'` and `'cuda'`
-    and optional archive prehistory when `cfg.archive == 1`.
+    Strictly evaluation-only (`fork(g)` rejects `g != 1`). Supports both `'cpu'` and `'cuda'`,
+    arbitrary archive chunk count `archive_k`, and the full 8-metric contract
+    (`last_max_viol`, `last_any_viol`, `last_econ_cost`).
     """
 
     def __init__(
@@ -65,9 +96,15 @@ class IndependentTanks:
         steps: int,
         inner: bool = False,
         device: Any = "cpu",
+        archive_k: Optional[int] = None,
     ) -> None:
         if b < 1 or steps < 1:
             raise ValueError("b and steps must be positive integers")
+        win = int(cfg.window)
+        k_arch = int(getattr(cfg, "archive", 0)) if archive_k is None else int(archive_k)
+        if k_arch < 0:
+            raise ValueError(f"archive_k must be >= 0, got {k_arch}")
+
         dev = torch.device(device)
         self.c = 2
         self.m = 2
@@ -76,7 +113,9 @@ class IndependentTanks:
         self.dev = device
         self.groups = 1
         self.inner = bool(inner)
-        self.w = int(cfg.window) * (1 + int(cfg.archive))
+        self.win = win
+        self.archive_k = k_arch
+        self.w = win * (1 + k_arch)
 
         g = torch.Generator(device=dev).manual_seed(int(seed))
 
@@ -99,6 +138,10 @@ class IndependentTanks:
         self.phys = z.clone()
         self.y = z.clone()
         self.noise = torch.randn(self.b, self.w + self.steps + 1, 2, generator=g, device=dev) * 0.007
+
+        self.last_max_viol = torch.zeros(self.b, device=dev, dtype=torch.float32)
+        self.last_any_viol = torch.zeros(self.b, device=dev, dtype=torch.bool)
+        self.last_econ_cost = torch.zeros(self.b, device=dev, dtype=torch.float32)
 
         self.area = 6.0 + 6.0 * u(self.b, 2)
         self.k = 0.09 + 0.12 * u(self.b, 1)
@@ -146,10 +189,11 @@ class IndependentTanks:
         self.dead.zero_()
         self.time = 0
 
-        self.archive: torch.Tensor | None = None
-        if cfg.archive:
-            self.archive = self.hist[:, None, : cfg.window + 1].clone()
-            self.hist = self.hist[:, -cfg.window - 1 :].clone()
+        self.archive: Optional[torch.Tensor] = None
+        if k_arch > 0:
+            chunks = [self.hist[:, j * win : (j + 1) * win + 1] for j in range(k_arch)]
+            self.archive = torch.stack(chunks, dim=1).clone()
+            self.hist = self.hist[:, -win - 1 :].clone()
 
     def fork(self, g: int) -> None:
         if int(g) != 1:
@@ -191,7 +235,8 @@ class IndependentTanks:
         """Advance one control tick in FP32 with zero CPU syncs."""
         act = action.to(dtype=torch.float32)
         t = self.time
-        live = (~self.dead).float()
+        prev_dead = self.dead
+        live = (~prev_dead).float()
         req = act * live[:, None] * self.mob
         old = self.q
         low = self.steps // 4 <= t < (self.steps * 3) // 4
@@ -203,9 +248,13 @@ class IndependentTanks:
             + 0.02 * (self.travel / self.rate).square().mean(1)
             + 0.018 * ((old - self.q).abs() / self.rate).mean(1)
         )
+        viol_vec = torch.maximum((0.12 - self.h).relu(), (self.h - 1.95).relu()) / 0.54
         bad = ((self.h < 0.12) | (self.h > 1.95)).any(1)
-        trip = bad & (~self.dead)
-        self.dead = self.dead | bad
+        trip = bad & (~prev_dead)
+        self.dead = prev_dead | bad
+        self.last_max_viol = viol_vec.amax(dim=1) * live
+        self.last_any_viol = ((viol_vec > 0.0).any(dim=1) | bad) & (~prev_dead)
+        self.last_econ_cost = torch.zeros_like(live)
         cost = loss * live + 0.5 * trip.float() + 3.0 * self.dead.float()
         if t + 1 == (self.steps * 3) // 4:
             self.target = -0.45 * self.des
@@ -233,7 +282,7 @@ class PairRig:
 
     Tests genuine causal history utilization (`task in ('sign', 'delay')`,
     `where in ('recent', 'archive')`, `view in ('right', 'wrong', 'flat', 'told')`)
-    with configurable `lag_pair` (e.g. `(1, 9)` or `(1, 20)`).
+    with configurable `lag_pair` (e.g. `(1, 9)`, `(1, 20)`, or `(1, 48)`).
     """
 
     def __init__(
@@ -302,6 +351,10 @@ class PairRig:
         self.mob = torch.ones_like(q)
         self.dead = torch.zeros(b, device=dev, dtype=torch.bool)
 
+        self.last_max_viol = torch.zeros(b, device=dev, dtype=torch.float32)
+        self.last_any_viol = torch.zeros(b, device=dev, dtype=torch.bool)
+        self.last_econ_cost = torch.zeros(b, device=dev, dtype=torch.float32)
+
         self.buf_offset = max_lag + 2
         self.buf = torch.zeros(b, self.steps + self.buf_offset + 2, device=dev, dtype=torch.float32)
         self.target = (u(1) > 0.5).float() * 0.9 - 0.45
@@ -357,7 +410,7 @@ class PairRig:
         elif view in ("flat", "told"):
             episode = z_rec.clone()
 
-        self.archive: torch.Tensor | None = episode[:, None].clone() if where == "archive" else None
+        self.archive: Optional[torch.Tensor] = episode[:, None].clone() if where == "archive" else None
         self.hist = z_rec.clone() if where == "archive" else episode
         self.hist[:, -1, 0, 3] = self.target[:, 0]
         self.snap = self.hist[:, -1].clone()
@@ -385,6 +438,10 @@ class PairRig:
         self.q = u
         self.a = u
         z = torch.zeros_like(dist)
+        viol = (self.y[:, 0].abs() - 2.2).relu()
+        self.last_max_viol = viol
+        self.last_any_viol = viol > 0.0
+        self.last_econ_cost = z
         cost = err.square() + 0.02 * (dist / 0.22).square() + 0.018 * (dist / 0.22)
         metrics = torch.stack((err, dist, z, z + 1.0, (err <= 0.15).float(), dist), dim=-1)
         return cost, metrics
@@ -408,7 +465,7 @@ class BumplessPI:
         self.kp = float(kp)
         self.ki = float(ki)
         self.kick = float(kick)
-        self.prev: torch.Tensor | None = None
+        self.prev: Optional[torch.Tensor] = None
 
     def reset(self) -> None:
         self.prev = None
@@ -432,19 +489,51 @@ class BumplessPI:
 def rollout_baseline(
     env: Any,
     policy_fn: Callable[[Any, int], torch.Tensor],
-    steps: int | None = None,
+    steps: Optional[int] = None,
 ) -> dict[str, torch.Tensor]:
-    """Run a deterministic baseline policy on `env` and return episode digest metrics."""
+    """Run a deterministic baseline policy on `env` and return all 11 episode digest metrics."""
     horizon = int(env.steps if steps is None else steps)
     b = env.q.shape[0]
     scores = env.q.new_empty(b, horizon, 7)
+    extra = torch.zeros(b, horizon, 3, device=env.q.device, dtype=torch.float32)
     for tick in range(horizon):
         act = policy_fn(env, tick)
         cost, metrics = env.step(act)
         scores[:, tick, 0] = cost
         scores[:, tick, 1:] = metrics
+        mv = getattr(env, "last_max_viol", None)
+        if mv is not None:
+            extra[:, tick, 0] = mv
+        av = getattr(env, "last_any_viol", None)
+        if av is not None:
+            extra[:, tick, 1] = av
+        ec = getattr(env, "last_econ_cost", None)
+        if ec is not None:
+            extra[:, tick, 2] = ec
+
     x = scores.double().cpu()
+    ex = extra.double().cpu()
     s = x.sum(dim=1)
+    max_viol = ex[:, :, 0].amax(dim=1) if horizon > 0 else torch.zeros(b, dtype=torch.float64)
+    viol = (ex[:, :, 1] > 0.5) | (ex[:, :, 0] > 1e-12)
+    cur_streak = torch.zeros(b, dtype=torch.float64)
+    max_viol_dur = torch.zeros(b, dtype=torch.float64)
+    for k in range(horizon):
+        v_k = viol[:, k]
+        cur_streak = torch.where(v_k, cur_streak + 1.0, torch.zeros_like(cur_streak))
+        max_viol_dur = torch.maximum(max_viol_dur, cur_streak)
+
+    band = x[:, :, 5] >= 0.999
+    win = min(4, max(1, horizon))
+    rec_start = _first_in_band_run(band, 0, win)
+    mid = horizon // 2
+    if horizon >= 8:
+        rec_mid = _first_in_band_run(band, mid, win)
+        mid_upset = (rec_start < float(mid)) & (~band[:, mid])
+        recovery_steps = torch.where(mid_upset, rec_mid, rec_start)
+    else:
+        recovery_steps = rec_start
+
     return dict(
         J=s[:, 0] / horizon,
         iae=s[:, 1] / horizon,
@@ -453,6 +542,10 @@ def rollout_baseline(
         live=s[:, 4],
         in_band=s[:, 5] / horizon,
         cmd_travel=s[:, 6],
+        max_viol=max_viol,
+        max_viol_dur=max_viol_dur,
+        recovery_steps=recovery_steps,
+        econ_cost=ex[:, :, 2].sum(1) / max(1, horizon),
     )
 
 
@@ -477,6 +570,16 @@ EXPANDED_PI_GRID: tuple[tuple[float, float], ...] = (
         for i in (0.01, 0.03, 0.07, 0.15, 0.30)
     ),
 )
+
+# Mercy's canonical 161-setting dev-tuned BumplessPI grid (design/05-findings.md §3):
+# 1 zero-action hold + 10 KP x 8 KI x 2 initial-kick modes = 161 unique (kp, ki, kick) settings.
+PI_KP_161: tuple[float, ...] = (0.0, 0.04, 0.08, 0.16, 0.26, 0.4, 0.65, 1.05, 1.65, 2.5)
+PI_KI_161: tuple[float, ...] = (0.005, 0.012, 0.026, 0.055, 0.11, 0.225, 0.42, 0.72)
+PI_GRID_161: tuple[tuple[float, float, float], ...] = (
+    (0.0, 0.0, 0.0),
+    *itertools.product(PI_KP_161, PI_KI_161, (0.0, 1.0)),
+)
+assert len(PI_GRID_161) == 161 and len(set(PI_GRID_161)) == 161
 
 
 @torch.no_grad()
@@ -505,6 +608,108 @@ def tune_pi(
     return best_pair
 
 
+@torch.no_grad()
+def tune_pi_expanded(
+    cfg: Any,
+    case: EvalCase | str | dict[str, Any],
+    steps: int,
+    dev_seed: int,
+    b: int = 20,
+    device: Any = "cpu",
+    grid: Optional[Sequence[tuple[float, ...]]] = None,
+    max_travel: Optional[float] = None,
+    travel_tol: float = 1.05,
+    return_stats: bool = False,
+) -> tuple[float, float, float] | dict[str, Any]:
+    """Tune `BumplessPI(kp, ki, kick)` over Mercy's 161-setting dev grid with optional travel matching.
+
+    Strictly evaluates candidates on `dev_seed` (never eval seeds). Accepts either 3-tuples
+    `(kp, ki, kick)` (default `PI_GRID_161`) or 2-tuples `(kp, ki)` (defaulting `kick=1.0`).
+    When `max_travel` is provided, selects the lowest-`J` PI setting whose mean valve travel does
+    not exceed `max_travel * travel_tol` (always feasible since `(0.0, 0.0, 0.0)` has zero travel).
+    """
+    raw_options = PI_GRID_161 if grid is None else tuple(grid)
+    if not raw_options:
+        raise ValueError("PI tuning grid must be non-empty")
+    options: list[tuple[float, float, float]] = []
+    for item in raw_options:
+        if len(item) == 2:
+            options.append((float(item[0]), float(item[1]), 1.0))
+        elif len(item) == 3:
+            options.append((float(item[0]), float(item[1]), float(item[2])))
+        else:
+            raise ValueError(f"PI grid entries must have length 2 or 3, got {item!r}")
+
+    if max_travel is not None and float(max_travel) < 0.0:
+        raise ValueError(f"max_travel must be >= 0, got {max_travel}")
+    if float(travel_tol) < 0.0:
+        raise ValueError(f"travel_tol must be >= 0, got {travel_tol}")
+
+    travel_cap = None if max_travel is None else float(max_travel) * float(travel_tol)
+
+    unc_triple = (0.0, 0.0, 0.0)
+    unc_j = float("inf")
+    unc_travel = float("inf")
+    unc_trip = 0.0
+
+    mat_triple: Optional[tuple[float, float, float]] = None
+    mat_j = float("inf")
+    mat_travel = float("inf")
+    mat_trip = 0.0
+    n_feasible = 0
+
+    for kp, ki, kick in options:
+        env = make_eval_env(cfg, case, b=b, steps=steps, seed=dev_seed, device=device)
+        pi = BumplessPI(kp, ki, kick=kick)
+        res = rollout_baseline(env, pi, steps=steps)
+        j_val = float(res["J"].mean().item())
+        tr_val = float(res["travel"].mean().item())
+        trip_val = float(res["trip"].mean().item())
+
+        if j_val < unc_j:
+            unc_j = j_val
+            unc_triple = (kp, ki, kick)
+            unc_travel = tr_val
+            unc_trip = trip_val
+
+        if travel_cap is not None and tr_val <= travel_cap + 1e-12:
+            n_feasible += 1
+            if j_val < mat_j:
+                mat_j = j_val
+                mat_triple = (kp, ki, kick)
+                mat_travel = tr_val
+                mat_trip = trip_val
+
+    if travel_cap is not None and mat_triple is not None:
+        sel_triple, sel_j, sel_travel, sel_trip = mat_triple, mat_j, mat_travel, mat_trip
+        matched = True
+    else:
+        sel_triple, sel_j, sel_travel, sel_trip = unc_triple, unc_j, unc_travel, unc_trip
+        matched = False
+
+    if not return_stats:
+        return sel_triple
+
+    return dict(
+        kp=sel_triple[0],
+        ki=sel_triple[1],
+        kick=sel_triple[2],
+        J=sel_j,
+        travel=sel_travel,
+        trip=sel_trip,
+        unconstrained_kp=unc_triple[0],
+        unconstrained_ki=unc_triple[1],
+        unconstrained_kick=unc_triple[2],
+        unconstrained_J=unc_j,
+        unconstrained_travel=unc_travel,
+        unconstrained_trip=unc_trip,
+        travel_matched=matched,
+        max_travel_cap=travel_cap,
+        n_candidates=len(options),
+        n_feasible=n_feasible if travel_cap is not None else len(options),
+    )
+
+
 # ===========================================================================
 # 4. Benchmark Suites Covering All M.4 Pillars (Strict Dev / Eval Separation)
 # ===========================================================================
@@ -517,12 +722,15 @@ class EvalCase:
     family: str
     seed: int
     prior: str = "full"
-    # Field parameters
+    # Field / PhysicalField parameters
     c: int = 1
     m: int = 1
     regime: str = "ordinary"
     history: str = "random"
-    # ThermalNetwork / HeaderBufferNetwork parameters
+    randomize_u_eq: bool = True
+    wrong_archive_prob: float = 0.0
+    dt_override: Optional[float] = None
+    # Compositional network parameters
     z: int = 2
     topology: str = "tree"
     mode: str = "mixed"
@@ -537,8 +745,13 @@ class EvalCase:
 
 
 def _build_suite(seed_base: int) -> tuple[EvalCase, ...]:
-    """Build the complete multi-pillar benchmark suite anchored at `seed_base`."""
+    """Build the complete multi-pillar benchmark suite anchored at `seed_base`.
+
+    The first 29 cases preserve exact M.4 v4.1 names, ordering, and seeds; new M.4.2
+    OOD structural, scale, physical-field, and long-horizon cases are appended cleanly.
+    """
     specs: list[dict[str, Any]] = [
+        # ---- Original 29 M.4 cases (preserved verbatim for exact seed compatibility) ----
         # Pillar 1: Basic control
         dict(name="single", pillar="basic", family="field", c=1, m=1, regime="ordinary", prior="full", history="random"),
         dict(name="quiet", pillar="basic", family="field", c=1, m=1, regime="quiet", prior="full", history="quiet"),
@@ -573,6 +786,24 @@ def _build_suite(seed_base: int) -> tuple[EvalCase, ...]:
         dict(name="zoh_quant", pillar="anomaly", family="field", c=1, m=1, regime="zoh_quant", prior="full", history="random"),
         dict(name="stiction", pillar="anomaly", family="field", c=1, m=1, regime="stiction", prior="full", history="random"),
         dict(name="coupled_confounded", pillar="anomaly", family="field", c=2, m=2, regime="coupled", prior="full", history="confounded_pi"),
+        # ---- New M.4.2 OOD structural, scale, physical-field & long-horizon cases ----
+        # OOD tree stress (z=5) for the 3 new compositional families
+        dict(name="hx_tree_5z_stress", pillar="structural", family="hx_recycle", c=10, m=11, z=5, topology="tree", mode="mixed", prior="full", stress=True),
+        dict(name="utility_tree_5z_stress", pillar="structural", family="parallel_utility", c=7, m=11, z=5, topology="tree", mode="mixed", prior="full", stress=True),
+        dict(name="quality_tree_5z_stress", pillar="structural", family="quality_inv", c=10, m=11, z=5, topology="tree", mode="mixed", prior="full", stress=True),
+        # OOD tree stress scale-up (z=7) for the 3 new compositional families
+        dict(name="hx_tree_7z_stress", pillar="scale", family="hx_recycle", c=14, m=15, z=7, topology="tree", mode="mixed", prior="full", stress=True),
+        dict(name="utility_tree_7z_stress", pillar="scale", family="parallel_utility", c=9, m=15, z=7, topology="tree", mode="mixed", prior="full", stress=True),
+        dict(name="quality_tree_7z_stress", pillar="scale", family="quality_inv", c=14, m=15, z=7, topology="tree", mode="mixed", prior="full", stress=True),
+        # PhysicalField multi-rate, long_deadtime_64, delayed_lab, econ_dispatch & wrong_archive
+        dict(name="multi_rate", pillar="basic", family="physical_field", c=2, m=2, regime="multi_rate", prior="full", history="random", randomize_u_eq=True),
+        dict(name="long_deadtime_64", pillar="basic", family="physical_field", c=1, m=1, regime="long_deadtime_64", prior="full", history="random", randomize_u_eq=True),
+        dict(name="delayed_lab", pillar="anomaly", family="physical_field", c=2, m=2, regime="delayed_lab", prior="full", history="random", randomize_u_eq=True),
+        dict(name="econ_dispatch", pillar="econ", family="physical_field", c=4, m=3, regime="econ_dispatch", prior="full", history="random", randomize_u_eq=True),
+        dict(name="wrong_archive", pillar="history", family="physical_field", c=2, m=2, regime="ordinary", prior="none", history="random", randomize_u_eq=True, wrong_archive_prob=1.0),
+        # Long-horizon delay discrimination (lag_pair=(1, 48), for W >= 64 / W >= 128)
+        dict(name="pair_delay48_recent", pillar="history", family="pair", c=1, m=1, prior="full", task="delay", where="recent", view="right", lag_pair=(1, 48)),
+        dict(name="pair_delay48_archive", pillar="history", family="pair", c=1, m=1, prior="full", task="delay", where="archive", view="right", lag_pair=(1, 48)),
     ]
     cases: list[EvalCase] = []
     for idx, raw in enumerate(specs):
@@ -611,13 +842,25 @@ def make_eval_env(
     case: EvalCase | str | dict[str, Any],
     b: int,
     steps: int,
-    seed: int | None = None,
+    seed: Optional[int] = None,
     device: Any = "cpu",
-    view: str | None = None,
-) -> Field | ThermalNetwork | HeaderBufferNetwork | IndependentTanks | PairRig:
+    view: Optional[str] = None,
+    archive_k: Optional[int] = None,
+) -> (
+    Field
+    | PhysicalField
+    | ThermalNetwork
+    | HeaderBufferNetwork
+    | HeatExchangerRecycleNet
+    | ParallelUtilityNetwork
+    | QualityInventoryNet
+    | IndependentTanks
+    | PairRig
+):
     """Instantiate an evaluation environment for `case` on `device`."""
     spec = _resolve_case(case)
     run_seed = spec.seed if seed is None else int(seed)
+    k_arc = int(getattr(cfg, "archive", 0)) if archive_k is None else int(archive_k)
 
     if spec.family == "field":
         return Field(
@@ -631,9 +874,28 @@ def make_eval_env(
             steps=int(steps),
             prior=spec.prior,
             history=spec.history,
+            archive_k=k_arc,
         )
-    if spec.family == "thermal":
-        return ThermalNetwork(
+    if spec.family == "physical_field":
+        return PhysicalField(
+            cfg,
+            b=int(b),
+            c=spec.c,
+            m=spec.m,
+            seed=run_seed,
+            device=device,
+            regime=spec.regime,
+            steps=int(steps),
+            prior=spec.prior,
+            history=spec.history,
+            dt_override=spec.dt_override,
+            randomize_u_eq=spec.randomize_u_eq,
+            archive_k=k_arc,
+            wrong_archive_prob=(spec.wrong_archive_prob if k_arc >= 1 else 0.0),
+        )
+    if spec.family in COMPOSITIONAL_CLASSES:
+        cls = COMPOSITIONAL_CLASSES[spec.family]
+        return cls(
             cfg,
             b=int(b),
             z=spec.z,
@@ -644,19 +906,7 @@ def make_eval_env(
             mode=spec.mode,
             prior=spec.prior,
             stress=spec.stress,
-        )
-    if spec.family == "header":
-        return HeaderBufferNetwork(
-            cfg,
-            b=int(b),
-            z=spec.z,
-            seed=run_seed,
-            device=device,
-            steps=int(steps),
-            topology=spec.topology,
-            mode=spec.mode,
-            prior=spec.prior,
-            stress=spec.stress,
+            archive_k=k_arc,
         )
     if spec.family == "tank":
         return IndependentTanks(
@@ -666,6 +916,7 @@ def make_eval_env(
             steps=int(steps),
             inner=spec.inner,
             device=device,
+            archive_k=k_arc,
         )
     if spec.family == "pair":
         b_int = int(b)
