@@ -54,6 +54,7 @@ from aio.m4.eval_envs import (
 from aio.m4.rl import (
     DEFAULT_FAMILY_RISK_BUDGETS,
     OBJECTIVE_MODES,
+    ReplayDivergenceError,
     check_family_risk_budgets,
     digest,
     resolve_family_risk_budget,
@@ -1216,6 +1217,7 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
             sigma,
             amp=amp,
             noise_hold=step_noise_hold,
+            ctx_chunk=eff_micro,
         )
         active_cvar_q = cvar_q if cvar_coef > 0.0 else None
         cat_key = str(desc.get("category", desc.get("family", "default")))
@@ -1223,21 +1225,73 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
         step_event_lambda = (
             float(dual_lambdas.get(dual_key, event_lambda_init)) if obj_mode == "constrained" else 0.0
         )
-        vals = step_fn(
-            net,
-            ep,
-            opt,
-            amp=amp,
-            clip=float(a.clip),
-            micro=eff_micro,
-            model_fn=fn,
-            cvar_q=active_cvar_q,
-            cvar_coef=cvar_coef,
-            objective_mode=obj_mode,
-            event_lambda=step_event_lambda,
-            bounded_bmax=bounded_bmax,
-            failure_tier=failure_tier_eff,
-        ).tolist()
+        try:
+            vals = step_fn(
+                net,
+                ep,
+                opt,
+                amp=amp,
+                clip=float(a.clip),
+                micro=eff_micro,
+                model_fn=fn,
+                cvar_q=active_cvar_q,
+                cvar_coef=cvar_coef,
+                objective_mode=obj_mode,
+                event_lambda=step_event_lambda,
+                bounded_bmax=bounded_bmax,
+                failure_tier=failure_tier_eff,
+            ).tolist()
+        except ReplayDivergenceError as exc:
+            # Persist pre-update diagnostic evidence in an isolated directory without relaxing
+            # the 0.045 / 0.0005 abort gate or mutating weights (#441).
+            diag_dir = out / "diagnostics"
+            diag_dir.mkdir(parents=True, exist_ok=True)
+            w_hash = hashlib.sha256()
+            for k_w in sorted(net.state_dict().keys()):
+                t_w = net.state_dict()[k_w].detach().cpu().contiguous()
+                w_hash.update(k_w.encode("utf-8"))
+                w_hash.update(t_w.numpy().tobytes())
+            diag_payload = dict(
+                step=int(i),
+                model_name=mname,
+                params=n_params,
+                config=cfg.to_dict(),
+                pre_update_weight_sha256=w_hash.hexdigest(),
+                ticket=dict(desc),
+                action_seed=int(noise_id),
+                eff_batch=int(eff_batch),
+                eff_micro=int(eff_micro),
+                archive_k=int(step_archive_k),
+                noise_hold=int(step_noise_hold),
+                amp=bool(amp),
+                lr=float(lr),
+                sigma=float(sigma),
+                divergence=exc.report,
+            )
+            diag_json = diag_dir / f"replay_divergence_step_{i:05d}.json"
+            write_text_atomic(diag_json, json.dumps(diag_payload, indent=2, allow_nan=False) + "\n")
+            # Save the offending base plant's fork group for bit-exact offline replay.
+            g_cnt = max(1, int(ep.get("groups", 1)))
+            bad_plant = int(exc.report.get("argmax_all", {}).get("plant", 0))
+            lo_tr = bad_plant * g_cnt
+            hi_tr = min(int(ep["tape"].shape[0]), lo_tr + g_cnt)
+            snap_pt = dict(
+                step=int(i),
+                plant_idx=bad_plant,
+                groups=g_cnt,
+                tape=ep["tape"][lo_tr:hi_tr].detach().cpu(),
+                spec=ep["spec"][lo_tr:hi_tr].detach().cpu(),
+                prior=ep["prior"][lo_tr:hi_tr].detach().cpu(),
+                dt=ep["dt"][lo_tr:hi_tr].detach().cpu(),
+                archive=None if ep["archive"] is None else ep["archive"][lo_tr:hi_tr].detach().cpu(),
+                mu=ep["mu"][lo_tr:hi_tr].detach().cpu(),
+                ok=ep["ok"][lo_tr:hi_tr].detach().cpu(),
+                scores=ep["scores"][lo_tr:hi_tr].detach().cpu(),
+                pre_update_weight_sha256=w_hash.hexdigest(),
+            )
+            save_atomic(diag_dir / f"replay_divergence_step_{i:05d}_group.pt", snap_pt)
+            print(f"[replay-divergence-diag] saved pre-update evidence -> {diag_json}", flush=True)
+            raise
 
         if not all(math.isfinite(v) for v in vals):
             raise FloatingPointError(f"Non-finite training metrics at step {i}: {vals}")
@@ -1352,6 +1406,7 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
             adv_rms=round(float(vals[3]), 7),
             grad_norm=round(float(vals[4]), 7),
             replay_error=round(float(vals[5]), 8),
+            replay_error_auth=round(float(ep.get("_last_replay_err_auth", vals[5])), 8),
             in_band=round(float(ep_dig["in_band"].mean().item()), 6),
             iae=round(float(ep_dig["iae"].mean().item()), 6),
             travel=round(float(ep_dig["travel"].mean().item()), 6),

@@ -8,6 +8,11 @@ Hard operational guarantees:
   - Strict manifest & safety gating: stale sensors, missing/revoked authority, unconfirmed
     command readbacks, out-of-bounds states, off-grid commands, or empty quantized command
     grids are unconditionally rejected with `NO_ACTION`.
+  - Task-specification scope (`F_SPEC = 6`, #442): `Channel` & `manifest()` propagate point vs
+    zone mode (`zone: bool`) and economic marginal cost/price (`price: float`) directly into
+    `spec[..., 4:6]`. Forward time-varying work-order deadlines / future schedule lookahead are
+    NOT yet part of the `F_SPEC = 6` schema and must not be extrapolated from constant-priority
+    benchmarks without extending the schema and training distribution.
 """
 from __future__ import annotations
 
@@ -43,6 +48,8 @@ class Channel:
     step: float                   # CV tolerance or max MV increment per nominal decision
     weight: float = 1.0
     quantum: float = 0.0          # command grid {lo + k * quantum}; 0 disables quantization
+    zone: bool = False            # CV only: True for zone/range control, False for point tracking (#442)
+    price: float = 0.0            # marginal economic cost/price coefficient mapped into spec[..., 5] (#442)
 
     def __post_init__(self) -> None:
         xs = (
@@ -54,14 +61,18 @@ class Channel:
             self.step,
             self.weight,
             self.quantum,
+            self.price,
         )
         if (
             not self.name
             or not self.units
             or self.role not in ("cv", "direct", "sp")
+            or not isinstance(self.zone, bool)
             or not all(map(math.isfinite, xs))
         ):
             raise ValueError(f"Invalid channel specification: {self!r}")
+        if self.role != "cv" and self.zone:
+            raise ValueError(f"MV channel cannot set zone=True: {self!r}")
         if not (
             self.lo < self.hi
             and min(self.step, self.half, self.weight, self.seconds_stale) > 0.0
@@ -413,7 +424,17 @@ def manifest(raw: Mapping[str, Any]) -> tuple[list[Channel], int, float, torch.T
         if tuple(v) not in _VALID_PRIOR_TRIPLES:
             raise ValueError("edge values")
     spec = torch.tensor(
-        [[p.norm(p.lo), p.norm(p.hi), p.step / p.half, p.weight, 0.0, 0.0] for p in fields],
+        [
+            [
+                p.norm(p.lo),
+                p.norm(p.hi),
+                p.step / p.half,
+                p.weight,
+                1.0 if p.zone else 0.0,
+                float(p.price),
+            ]
+            for p in fields
+        ],
         dtype=torch.float32,
     )
     return fields, c, float(dt_val), spec, prior

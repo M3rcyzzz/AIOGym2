@@ -25,6 +25,7 @@ from aio.m4.core import decode, fast_inputs
 __all__ = [
     "OBJECTIVE_MODES",
     "DEFAULT_FAMILY_RISK_BUDGETS",
+    "ReplayDivergenceError",
     "clopper_pearson_upper",
     "resolve_family_risk_budget",
     "check_family_risk_budgets",
@@ -36,10 +37,86 @@ __all__ = [
     "segment",
     "update",
     "shared_update",
+    "offline_layer_replay_audit",
     "digest",
     "summarize_handover",
     "summarize_fork_events",
 ]
+
+
+class ReplayDivergenceError(RuntimeError):
+    """Raised when rollout/replay divergence exceeds threshold before any weight update (#441)."""
+
+    def __init__(self, message: str, report: dict[str, Any]) -> None:
+        super().__init__(message)
+        self.report = report
+
+
+def _build_replay_divergence_report(
+    ep: dict[str, Any],
+    mu_replay: torch.Tensor,
+    *,
+    amp_on: bool,
+    micro: int,
+    thresh: float,
+    err_all: float,
+    err_auth: float,
+    path_name: str,
+) -> dict[str, Any]:
+    """Build exact argmax forensic metadata for a rollout/replay divergence abort (#441)."""
+    mu_roll = ep["mu"].detach().float().cpu()
+    mu_rep = mu_replay.detach().float().cpu()
+    ok = ep["ok"].detach().float().cpu()
+    scores = ep["scores"].detach().float().cpu()
+    hold = int(ep.get("noise_hold", 1))
+    g = max(1, int(ep.get("groups", 1)))
+    ng, t_len, m_dim = mu_roll.shape
+    c_dim = int(ep["prior"].shape[1])
+
+    diff = (mu_rep - mu_roll).abs()
+    if hold > 1:
+        t_mask = (torch.arange(t_len) % hold) == 0
+        diff = diff * t_mask[None, :, None].to(diff.dtype)
+    diff_san = torch.where(torch.isfinite(diff), diff, torch.full_like(diff, float("inf")))
+
+    def _loc(arr: torch.Tensor) -> dict[str, Any]:
+        flat = int(arr.argmax().item())
+        tr = flat // (t_len * m_dim)
+        rem = flat % (t_len * m_dim)
+        tk = rem // m_dim
+        mv = rem % m_dim
+        return dict(
+            traj=int(tr),
+            plant=int(tr // g),
+            fork=int(tr % g),
+            tick=int(tk),
+            mv=int(mv),
+            mu_roll=float(mu_roll[tr, tk, mv].item()),
+            mu_replay=float(mu_rep[tr, tk, mv].item()),
+            abs_diff=float(diff[tr, tk, mv].item()),
+            is_dead_at_tick=bool(scores[tr, tk, 4].item() <= 0.5),
+            has_authority=bool(ok[tr, tk, mv].item() > 0.5),
+        )
+
+    auth_mask = ok > 0.5
+    diff_auth = torch.where(auth_mask, diff_san, torch.zeros_like(diff_san))
+    tape = ep["tape"].detach().float().cpu()
+    spec = ep["spec"].detach().float().cpu()
+    return dict(
+        path=path_name,
+        amp_on=bool(amp_on),
+        micro=int(micro),
+        thresh=float(thresh),
+        noise_hold=hold,
+        groups=g,
+        shape=dict(B=int(ng // g), G=g, T=int(t_len), C=c_dim, M=int(m_dim)),
+        max_err_all=float(err_all),
+        max_err_authorized_live=float(err_auth),
+        argmax_all=_loc(diff_san),
+        argmax_authorized_live=_loc(diff_auth) if bool(auth_mask.any()) else None,
+        tape_max_abs=float(tape.abs().max().item()) if tape.numel() else 0.0,
+        spec_max_abs=float(spec.abs().max().item()) if spec.numel() else 0.0,
+    )
 
 OBJECTIVE_MODES: tuple[str, ...] = ("scalar", "constrained", "bounded_lex")
 
@@ -205,6 +282,31 @@ def materialize(env: Any, steps: int) -> torch.Tensor:
     return x
 
 
+def _context_chunked(
+    net: Any,
+    h: torch.Tensor,
+    dt: torch.Tensor,
+    prior: torch.Tensor,
+    old: Optional[torch.Tensor],
+    chunk: Optional[int],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute `net.context` using exact `chunk` batch slicing so rollout matches replay (#441)."""
+    ng = int(h.shape[0])
+    if chunk is None or int(chunk) >= ng:
+        return net.context(h, dt, prior, old)
+    c_sz = max(1, int(chunk))
+    parts = [
+        net.context(
+            h[s0 : s0 + c_sz],
+            dt[s0 : s0 + c_sz],
+            prior[s0 : s0 + c_sz],
+            None if old is None else old[s0 : s0 + c_sz],
+        )
+        for s0 in range(0, ng, c_sz)
+    ]
+    return tuple(torch.cat([p[k] for p in parts], dim=0) for k in range(4))  # type: ignore[return-value]
+
+
 @torch.no_grad()
 def roll(
     net: Any,
@@ -217,6 +319,7 @@ def roll(
     baseline: Optional[Callable[[Any, int], torch.Tensor]] = None,
     history: str = "truth",
     noise_hold: int = 1,
+    ctx_chunk: Optional[int] = None,
 ) -> dict[str, Any]:
     """Collect on-policy trajectories with strictly causal observations and shared exogenous forks.
 
@@ -308,7 +411,7 @@ def roll(
                             j = w - cfg.fast
                             h = h.clone()
                             h[:, :j] = h[:, j : j + 1].clone() if history == "empty" else h[:, :j].roll(1, 0)
-                        ctx = net.context(h, env.dt, env.prior, old)
+                        ctx = _context_chunked(net, h, env.dt, env.prior, old, ctx_chunk)
                 if hold == 1 or (tick % hold == 0):
                     fast = fast_inputs(record[:, tick + w - cfg.fast : tick + w + 1], env.spec, c)
                     mu = net.act(ctx, fast[:, None])[:, 0]
@@ -377,6 +480,7 @@ def roll(
         spec=spec_tape if spec_tape is not None else env.spec,
         groups=g,
         sigma=sigma_f,
+        ctx_chunk=None if ctx_chunk is None else int(ctx_chunk),
         started_live=started_live,
     )
 
@@ -661,47 +765,64 @@ def update(
     coeff = _score_coeff(ep, adv)
     hold = int(ep.get("noise_hold", 1))
     n_seg = t // s
-    if hold == 1 or hold <= s:
-        indices = torch.arange(ng * n_seg, device=dev)
-    else:
-        seg_ids = torch.tensor(
-            [seg for seg in range(n_seg) if ((seg * s + hold - 1) // hold) * hold < (seg + 1) * s],
-            device=dev,
-            dtype=torch.long,
-        )
-        traj_ids = torch.arange(ng, device=dev, dtype=torch.long)
-        indices = (traj_ids[:, None] * n_seg + seg_ids[None, :]).reshape(-1)
-    context_ix = torch.arange(w + 1, device=dev)
+    valid_segs = [
+        seg
+        for seg in range(n_seg)
+        if hold == 1 or hold <= s or ((seg * s + hold - 1) // hold) * hold < (seg + 1) * s
+    ]
+    traj_ids = torch.arange(ng, device=dev, dtype=torch.long)
+    chunk_sz = min(ng, int(micro))
     f_ix = torch.arange(-cfg.fast, 1, device=dev)
     s_ix = torch.arange(s, device=dev)
     err = scores.new_zeros(())
+    err_auth = scores.new_zeros(())
+    mu_replay_buf = torch.zeros_like(ep["mu"])
+    ok_tensor = ep["ok"]
     opt.zero_grad(set_to_none=True)
     archive = ep["archive"]
+    ep_spec = ep["spec"]
 
-    for ids in indices.split(micro):
-        i = ids // n_seg
-        start = (ids % n_seg) * s
-        h = raw[i[:, None], start[:, None] + context_ix]
-        ticks = start[:, None] + s_ix
-        suffix = raw[i[:, None, None], ticks[:, :, None] + w + f_ix]
-        ep_spec = ep["spec"]
-        spec = ep_spec[i[:, None], ticks] if ep_spec.ndim == 4 else ep_spec[i][:, None].expand(-1, s, -1, -1)
-        fast = fast_inputs(suffix.flatten(0, 1), spec.flatten(0, 1), c).view(len(i), s, raw.shape[2], -1)
-        with amp_mode(amp_on, dev):
-            mu = fn(h, ep["dt"][i], ep["prior"][i], fast, None if archive is None else archive[i])
-        diff = mu - ep["mu"][i[:, None], ticks]
-        if hold == 1:
-            err = torch.maximum(err, diff.detach().abs().amax())
-        else:
-            start_mask = (ticks % hold) == 0
-            err = torch.maximum(err, (diff.detach().abs() * start_mask[..., None]).amax())
-        loss = (diff * coeff[i[:, None], ticks]).sum()
-        loss.backward()
+    # Segment-major trajectory slicing aligns `context()` batch shapes identically to
+    # `roll(..., ctx_chunk=micro)` so CUDA BF16 reduction order matches bit-for-bit (#441).
+    for seg in valid_segs:
+        start = seg * s
+        ticks = start + s_ix
+        for i in traj_ids.split(chunk_sz):
+            h = raw[i, start : start + w + 1]
+            suffix = raw[i[:, None, None], ticks[None, :, None] + w + f_ix]
+            spec = ep_spec[i[:, None], ticks[None, :]] if ep_spec.ndim == 4 else ep_spec[i][:, None].expand(-1, s, -1, -1)
+            fast = fast_inputs(suffix.flatten(0, 1), spec.flatten(0, 1), c).view(len(i), s, raw.shape[2], -1)
+            with amp_mode(amp_on, dev):
+                mu = fn(h, ep["dt"][i], ep["prior"][i], fast, None if archive is None else archive[i])
+            mu_replay_buf[i[:, None], ticks[None, :]] = mu.detach()
+            diff = mu - ep["mu"][i[:, None], ticks[None, :]]
+            abs_diff = diff.detach().abs()
+            ok_sub = (ok_tensor[i[:, None], ticks[None, :]] > 0.5).to(abs_diff.dtype)
+            if hold == 1:
+                err = torch.maximum(err, abs_diff.amax())
+                err_auth = torch.maximum(err_auth, (abs_diff * ok_sub).amax())
+            else:
+                start_mask = ((ticks % hold) == 0)[None, :, None].to(abs_diff.dtype)
+                err = torch.maximum(err, (abs_diff * start_mask).amax())
+                err_auth = torch.maximum(err_auth, (abs_diff * start_mask * ok_sub).amax())
+            loss = (diff * coeff[i[:, None], ticks[None, :]]).sum()
+            loss.backward()
 
+    ep["_last_replay_err_auth"] = float(err_auth.detach().item())
     thresh = 0.045 if amp_on else 0.0005
     if not torch.isfinite(err).item() or float(err) > thresh:
         opt.zero_grad(set_to_none=True)
-        raise RuntimeError(f"rollout/replay divergence {float(err):.6g}; weights not updated")
+        rep = _build_replay_divergence_report(
+            ep,
+            mu_replay_buf,
+            amp_on=amp_on,
+            micro=micro,
+            thresh=thresh,
+            err_all=float(err.detach().item()),
+            err_auth=float(err_auth.detach().item()),
+            path_name="update",
+        )
+        raise ReplayDivergenceError(f"rollout/replay divergence {float(err):.6g}; weights not updated", rep)
     try:
         norm = torch.nn.utils.clip_grad_norm_(net.parameters(), clip, error_if_nonfinite=True)
     except Exception:
@@ -790,50 +911,67 @@ def shared_update(
     leaf = anchor.detach().float().requires_grad_(True)
 
     n_seg = t // s
-    if hold == 1 or hold <= s:
-        idx = torch.arange(ng * n_seg, device=dev)
-    else:
-        seg_ids = torch.tensor(
-            [seg for seg in range(n_seg) if ((seg * s + hold - 1) // hold) * hold < (seg + 1) * s],
-            device=dev,
-            dtype=torch.long,
-        )
-        traj_ids = torch.arange(ng, device=dev, dtype=torch.long)
-        idx = (traj_ids[:, None] * n_seg + seg_ids[None, :]).reshape(-1)
-    w_ix = torch.arange(w + 1, device=dev)
+    valid_segs = [
+        seg
+        for seg in range(n_seg)
+        if hold == 1 or hold <= s or ((seg * s + hold - 1) // hold) * hold < (seg + 1) * s
+    ]
+    traj_ids = torch.arange(ng, device=dev, dtype=torch.long)
+    chunk_sz = min(ng, int(micro))
     f_ix = torch.arange(-cfg.fast, 1, device=dev)
     s_ix = torch.arange(s, device=dev)
     tape = ep["tape"]
+    ep_spec = ep["spec"]
     err = scores.new_zeros(())
+    err_auth = scores.new_zeros(())
+    mu_replay_buf = torch.zeros_like(ep["mu"])
+    ok_tensor = ep["ok"]
 
-    for part in idx.split(micro):
-        i = part // n_seg
-        start = (part % n_seg) * s
-        ticks = start[:, None] + s_ix
-        h = tape[i[:, None], start[:, None] + w_ix]
-        inputs = tape[i[:, None, None], ticks[:, :, None] + w + f_ix]
-        ep_spec = ep["spec"]
-        spec = ep_spec[i[:, None], ticks] if ep_spec.ndim == 4 else ep_spec[i][:, None].expand(-1, s, -1, -1)
-        fast = fast_inputs(inputs.flatten(0, 1), spec.flatten(0, 1), c).view(len(i), s, tape.shape[2], -1)
-        with amp_mode(amp_on, dev):
-            mu = fn(net, h, ep["dt"][i], ep["prior"][i], fast, leaf[i // g].to(anchor.dtype))
-        diff = mu - ep["mu"][i[:, None], ticks]
-        if hold == 1:
-            err = torch.maximum(err, diff.detach().abs().amax())
-        else:
-            start_mask = (ticks % hold) == 0
-            err = torch.maximum(err, (diff.detach().abs() * start_mask[..., None]).amax())
-        (diff * coeff[i[:, None], ticks]).sum().backward()
+    # Segment-major trajectory slicing aligns `context()` batch shapes identically to
+    # `roll(..., ctx_chunk=micro)` so CUDA BF16 reduction order matches bit-for-bit (#441).
+    for seg in valid_segs:
+        start = seg * s
+        ticks = start + s_ix
+        for i in traj_ids.split(chunk_sz):
+            h = tape[i, start : start + w + 1]
+            inputs = tape[i[:, None, None], ticks[None, :, None] + w + f_ix]
+            spec = ep_spec[i[:, None], ticks[None, :]] if ep_spec.ndim == 4 else ep_spec[i][:, None].expand(-1, s, -1, -1)
+            fast = fast_inputs(inputs.flatten(0, 1), spec.flatten(0, 1), c).view(len(i), s, tape.shape[2], -1)
+            with amp_mode(amp_on, dev):
+                mu = fn(net, h, ep["dt"][i], ep["prior"][i], fast, leaf[i // g].to(anchor.dtype))
+            mu_replay_buf[i[:, None], ticks[None, :]] = mu.detach()
+            diff = mu - ep["mu"][i[:, None], ticks[None, :]]
+            abs_diff = diff.detach().abs()
+            ok_sub = (ok_tensor[i[:, None], ticks[None, :]] > 0.5).to(abs_diff.dtype)
+            if hold == 1:
+                err = torch.maximum(err, abs_diff.amax())
+                err_auth = torch.maximum(err_auth, (abs_diff * ok_sub).amax())
+            else:
+                start_mask = ((ticks % hold) == 0)[None, :, None].to(abs_diff.dtype)
+                err = torch.maximum(err, (abs_diff * start_mask).amax())
+                err_auth = torch.maximum(err_auth, (abs_diff * start_mask * ok_sub).amax())
+            (diff * coeff[i[:, None], ticks[None, :]]).sum().backward()
 
     if leaf.grad is None:
         opt.zero_grad(set_to_none=True)
         raise RuntimeError("archive graph disconnected")
     anchor.backward(leaf.grad.to(anchor.dtype))
 
+    ep["_last_replay_err_auth"] = float(err_auth.detach().item())
     thresh = 0.045 if amp_on else 0.0005
     if not torch.isfinite(err).item() or float(err) > thresh:
         opt.zero_grad(set_to_none=True)
-        raise RuntimeError(f"rollout/replay divergence {float(err):.6g}; weights not updated")
+        rep = _build_replay_divergence_report(
+            ep,
+            mu_replay_buf,
+            amp_on=amp_on,
+            micro=micro,
+            thresh=thresh,
+            err_all=float(err.detach().item()),
+            err_auth=float(err_auth.detach().item()),
+            path_name="shared_update",
+        )
+        raise ReplayDivergenceError(f"rollout/replay divergence {float(err):.6g}; weights not updated", rep)
     try:
         norm = torch.nn.utils.clip_grad_norm_(net.parameters(), clip, error_if_nonfinite=True)
     except Exception:
@@ -850,6 +988,102 @@ def shared_update(
             err,
         )
     ).detach()
+
+
+@torch.no_grad()
+def offline_layer_replay_audit(
+    net: Any,
+    ep: dict[str, Any],
+    *,
+    micro: int = 32,
+    amp: bool = False,
+) -> dict[str, Any]:
+    """Offline fixed-weight replay isolation across chunking, S=1 vs S=refresh, and amp (#441).
+
+    Compares `ep["mu"]` against deterministic replays on the exact frozen episode tape (`tape`,
+    `archive`, `prior`, `dt`, `spec`) without modifying weights, isolating input parity, single-tick
+    vs multi-tick `act()`, micro-batch chunking, and BF16 vs FP32 sensitivity.
+    """
+    cfg = net.cfg
+    tape = ep["tape"]
+    spec = ep["spec"]
+    archive = ep["archive"]
+    prior = ep["prior"]
+    dt = ep["dt"]
+    mu_roll = ep["mu"]
+    ok = ep["ok"]
+    scores = ep["scores"]
+    dev = tape.device
+    amp_on = bool(amp and _device_type(dev) == "cuda")
+    ng, t_len, m_dim = mu_roll.shape
+    g = max(1, int(ep.get("groups", 1)))
+    c_dim = int(prior.shape[1])
+    w, s = cfg.window, cfg.refresh
+    n_seg = t_len // s
+
+    def _run_mode(use_amp: bool, m_chunk: int, s1: bool) -> torch.Tensor:
+        out = torch.empty_like(mu_roll)
+        with amp_mode(use_amp, dev):
+            if archive is None or (archive.ndim == 5 and archive.shape[1] == 0):
+                anc = None
+            else:
+                anc = net.archive_edges(archive[::g], dt[::g], prior[::g])
+        idx = torch.arange(ng * n_seg, device=dev)
+        w_ix = torch.arange(w + 1, device=dev)
+        f_ix = torch.arange(-cfg.fast, 1, device=dev)
+        s_ix = torch.arange(s, device=dev)
+        for part in idx.split(m_chunk):
+            i = part // n_seg
+            start = (part % n_seg) * s
+            ticks = start[:, None] + s_ix
+            h = tape[i[:, None], start[:, None] + w_ix]
+            inputs = tape[i[:, None, None], ticks[:, :, None] + w + f_ix]
+            sp = spec[i[:, None], ticks] if spec.ndim == 4 else spec[i][:, None].expand(-1, s, -1, -1)
+            fast = fast_inputs(inputs.flatten(0, 1), sp.flatten(0, 1), c_dim).view(len(i), s, tape.shape[2], -1)
+            a_arg = None if anc is None else anc[i // g]
+            with amp_mode(use_amp, dev):
+                ctx_r = net.context(h, dt[i], prior[i], a_arg)
+                if s1:
+                    mu_r = torch.stack([net.act(ctx_r, fast[:, k : k + 1])[:, 0] for k in range(s)], dim=1)
+                else:
+                    mu_r = net.act(ctx_r, fast)
+            out[i[:, None], ticks] = mu_r
+        return out
+
+    def _diff_summary(mu_cmp: torch.Tensor) -> dict[str, Any]:
+        diff = (mu_cmp - mu_roll).abs()
+        auth_diff = diff * (ok > 0.5).to(diff.dtype)
+        flat = int(diff.argmax().item())
+        tr = flat // (t_len * m_dim)
+        rem = flat % (t_len * m_dim)
+        tk, mv = rem // m_dim, rem % m_dim
+        return dict(
+            max_err_all=float(diff[tr, tk, mv].item()),
+            max_err_authorized_live=float(auth_diff.amax().item()),
+            argmax_all=dict(
+                traj=int(tr),
+                plant=int(tr // g),
+                fork=int(tr % g),
+                tick=int(tk),
+                mv=int(mv),
+                is_dead_at_tick=bool(scores[tr, tk, 4].item() <= 0.5),
+                has_authority=bool(ok[tr, tk, mv].item() > 0.5),
+            ),
+        )
+
+    mu_fp32_full_s1 = _run_mode(False, ng, True)
+    mu_fp32_micro_s = _run_mode(False, micro, False)
+    res: dict[str, Any] = dict(
+        fp32_full_s1_vs_micro_s=float((mu_fp32_full_s1 - mu_fp32_micro_s).abs().amax().item()),
+        fp32_full_s1_vs_roll=_diff_summary(mu_fp32_full_s1),
+        fp32_micro_s_vs_roll=_diff_summary(mu_fp32_micro_s),
+    )
+    if amp_on:
+        res["bf16_full_s1_vs_roll"] = _diff_summary(_run_mode(True, ng, True))
+        res["bf16_full_s_vs_roll"] = _diff_summary(_run_mode(True, ng, False))
+        res["bf16_micro_s1_vs_roll"] = _diff_summary(_run_mode(True, micro, True))
+        res["bf16_micro_s_vs_roll"] = _diff_summary(_run_mode(True, micro, False))
+    return res
 
 
 def _first_in_band_run(band: torch.Tensor, start_idx: int, win: int) -> torch.Tensor:

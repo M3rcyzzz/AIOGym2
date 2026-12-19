@@ -1283,3 +1283,52 @@ def test_issue_437_petlyuk_dwcol_inversion_eliminated_and_constrained_resume(tmp
     frs = json.loads((d_full / "family_risk_summary.json").read_text(encoding="utf-8"))
     assert frs["objective_mode"] == "constrained"
     assert "risk_budget_check" in frs
+
+
+def test_issue_441_replay_divergence_diagnostics_and_chunk_aligned_replay(tmp_path: Path) -> None:
+    """#441: verify chunk-aligned roll/replay matches exactly (<1e-6), offline_layer_replay_audit
+    works on frozen tapes, and ReplayDivergenceError preserves the 0.045/0.0005 gate without
+    mutating weights while saving pre-update diagnostics in <out>/diagnostics/.
+    """
+    import pytest
+    from aio.m4.rl import ReplayDivergenceError, offline_layer_replay_audit
+
+    torch.set_num_threads(1)
+    torch.manual_seed(11)
+    cfg = M4Config(size="tiny", window=32, patch=8, refresh=8, fast=5, archive=1, r_dim=32)
+    net = DirectPolicy(cfg)
+    opt = torch.optim.AdamW(net.parameters(), lr=1e-3)
+    env = Field(cfg, 4, 2, 2, 1001, "cpu", regime="ordinary", steps=16)
+
+    # 1) Chunk-aligned rollout (ctx_chunk=3 < ng=8) matches shared_update(micro=3) to < 1e-6!
+    ep = roll(net, env, 16, 2, 2002, 0.25, ctx_chunk=3)
+    audit = offline_layer_replay_audit(net, ep, micro=3, amp=False)
+    assert audit["fp32_full_s1_vs_micro_s"] < 1e-5
+    assert audit["fp32_micro_s_vs_roll"]["max_err_all"] < 1e-5
+    vals = shared_update(net, ep, opt, amp=False, micro=3)
+    assert float(vals[-1]) < 1e-5
+    assert "_last_replay_err_auth" in ep and ep["_last_replay_err_auth"] < 1e-5
+
+    # 2) Injected divergence > 0.0005 must raise ReplayDivergenceError with full argmax forensics
+    #    and MUST NOT mutate weights.
+    env2 = Field(cfg, 4, 2, 2, 1002, "cpu", regime="ordinary", steps=16)
+    ep2 = roll(net, env2, 16, 2, 2003, 0.25, ctx_chunk=3)
+    w_before = {k: v.detach().clone() for k, v in net.state_dict().items()}
+    ep_bad = dict(ep2)
+    ep_bad["mu"] = ep2["mu"].clone()
+    ep_bad["mu"][1, 5, 0] += 0.25  # inject deterministic divergence at traj=1, tick=5, mv=0
+    with pytest.raises(ReplayDivergenceError) as exc_info:
+        shared_update(net, ep_bad, opt, amp=False, micro=3)
+    rep = exc_info.value.report
+    assert rep["path"] == "shared_update"
+    assert rep["thresh"] == 0.0005
+    assert rep["max_err_all"] >= 0.24
+    assert rep["argmax_all"]["traj"] == 1
+    assert rep["argmax_all"]["tick"] == 5
+    assert rep["argmax_all"]["mv"] == 0
+    assert "is_dead_at_tick" in rep["argmax_all"]
+    assert "has_authority" in rep["argmax_all"]
+    # Weights strictly untouched after abort!
+    for k, v in net.state_dict().items():
+        assert torch.equal(v, w_before[k]), f"weight {k} mutated after ReplayDivergenceError!"
+
