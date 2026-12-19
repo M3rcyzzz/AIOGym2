@@ -424,20 +424,29 @@ class DirectPolicy(nn.Module):
         ctx: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
         fast: torch.Tensor,
     ) -> torch.Tensor:
-        """Stateless fast readout over `S` parallel ticks (or `S=1` online) -> `(B, S, M)` logits."""
-        xc, xm, ec, em = ctx
-        c = xc.shape[1]
-        cv, mv = fast[:, :, :c], fast[:, :, c:]
-        # Last record fields in fast suffix: [val, diff, err, ok, log1p(age), z4..z9].
-        last = cv[..., -F_SPEC - (F_REC + 1) : -F_SPEC]
-        urge = self.intent(torch.stack((last[..., 2], last[..., 1], last[..., 2] * cv[..., -3]), dim=-1))
-        local = self.cv(cv) + 0.15 * xc[:, None]
-        drive = self.mv(mv) + 0.15 * xm[:, None]
-        feedback = torch.einsum("bcmr,bsmr->bscr", ec, self.link(drive))
-        msg = urge + local + self.mix(torch.cat((local, feedback), dim=-1))
-        result = torch.einsum("bcmr,bscr->bsmr", em, msg)
-        mu = self.read(result) + self.out(torch.cat((drive, result), dim=-1))
-        return 2.5 * torch.tanh(mu[..., 0].float() / 2.5)
+        """Stateless fast readout over `S` parallel ticks (or `S=1` online) -> `(B, S, M)` logits.
+
+        Executes strictly in FP32 even under CUDA BF16 autocast so high-magnitude process
+        signals (`|fast| <= 16`, `|intent_in| > 20`) never suffer BF16 `S=1` vs `S=refresh`
+        rounding amplification during rollout/replay verification (#441). Heavy temporal and
+        channel Transformers in `encode()` remain in BF16.
+        """
+        ac_type = fast.device.type if fast.device.type in ("cuda", "cpu", "xpu", "hpu", "mps") else "cpu"
+        with torch.autocast(ac_type, enabled=False):
+            xc, xm, ec, em = (t.float() for t in ctx)
+            fast_f = fast.float()
+            c = xc.shape[1]
+            cv, mv = fast_f[:, :, :c], fast_f[:, :, c:]
+            # Last record fields in fast suffix: [val, diff, err, ok, log1p(age), z4..z9].
+            last = cv[..., -F_SPEC - (F_REC + 1) : -F_SPEC]
+            urge = self.intent(torch.stack((last[..., 2], last[..., 1], last[..., 2] * cv[..., -3]), dim=-1))
+            local = self.cv(cv) + 0.15 * xc[:, None]
+            drive = self.mv(mv) + 0.15 * xm[:, None]
+            feedback = torch.einsum("bcmr,bsmr->bscr", ec, self.link(drive))
+            msg = urge + local + self.mix(torch.cat((local, feedback), dim=-1))
+            result = torch.einsum("bcmr,bscr->bsmr", em, msg)
+            mu = self.read(result) + self.out(torch.cat((drive, result), dim=-1))
+            return 2.5 * torch.tanh(mu[..., 0] / 2.5)
 
     def forward(
         self,

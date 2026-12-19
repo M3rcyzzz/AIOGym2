@@ -1404,3 +1404,36 @@ def test_issue_418_hflash_prior_never_hides_active_cross_coupling() -> None:
         b_s = build_suite_batches(suite_name, n_units=16, n_windows=1, seed=503001)[0]
         _check_batch(b_s)
 
+
+def test_issue_442_handoff_channel_propagates_zone_and_price() -> None:
+    """#442: handoff.Channel & manifest() must propagate CV zone flag and MV/CV economic price
+    directly into spec[..., 4:6] (matching DelayCommitRig / econ_dispatch) instead of zeroing them,
+    while rejecting invalid MV zone=True or non-finite price.
+    """
+    import pytest
+    from aio.m4.eval_envs import DelayCommitRig
+
+    e = DelayCommitRig(M4Config(), 1, steps=48, seed=7654, where="archive")
+    fs = [
+        Channel("y", "pu", "cv", -2.2, 2.2, 20.0, 0.0, 1.0, 0.15, 1.0, zone=False, price=0.0),
+        Channel("u0", "pu", "direct", -1.0, 1.0, 20.0, 0.0, 1.0, 0.22, 0.01, price=0.0),
+        Channel("u1", "pu", "direct", -1.0, 1.0, 20.0, 0.0, 1.0, 0.10, 0.08, price=0.20),
+    ]
+    _, _, _, spec, _ = manifest(dict(fields=fs, dt=float(e.dt[0]), revision="demo", edges=e.prior[0]))
+    assert torch.allclose(spec, e.spec[0], atol=1e-7), f"spec mismatch: {e.spec[0] - spec}"
+
+    # Zone CV + priced MV
+    fs_z = [
+        Channel("lvl", "%", "cv", 20.0, 80.0, 10.0, 50.0, 30.0, 5.0, 2.0, zone=True, price=-0.05),
+        Channel("v0", "%", "direct", 0.0, 100.0, 10.0, 50.0, 50.0, 5.0, 0.05, price=0.35),
+    ]
+    _, _, _, spec_z, _ = manifest(dict(fields=fs_z, dt=5.0, revision="z1", edges=[[[1, 1, 1]]]))
+    assert spec_z[0, 4].item() == 1.0 and abs(spec_z[0, 5].item() - (-0.05)) < 1e-6
+    assert spec_z[1, 4].item() == 0.0 and abs(spec_z[1, 5].item() - 0.35) < 1e-6
+
+    with pytest.raises(ValueError, match="MV channel cannot set zone=True"):
+        Channel("v0", "%", "direct", 0.0, 100.0, 10.0, 50.0, 50.0, 5.0, 0.05, zone=True)
+    with pytest.raises(ValueError):
+        Channel("v0", "%", "direct", 0.0, 100.0, 10.0, 50.0, 50.0, 5.0, 0.05, price=float("nan"))
+
+
