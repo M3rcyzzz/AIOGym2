@@ -985,3 +985,75 @@ def test_issue_446_order_swap_counterfactual_audit() -> None:
         assert cand["vs_hold"]["rescued"] + cand["vs_hold"]["new_fail"] + cand["vs_hold"]["both_fail"] + cand["vs_hold"]["both_surv"] == cand["n"]
         assert cand["vs_pi"]["rescued"] + cand["vs_pi"]["new_fail"] + cand["vs_pi"]["both_fail"] + cand["vs_pi"]["both_surv"] == cand["n"]
 
+
+def test_issue_448_public_spec_tolerance_delivery_and_recovery() -> None:
+    """#448: verify legacy 0.15 and public spec-tolerance delivery metrics coexist cleanly without
+    breaking digest()'s 21 finite tensors, agree identically across roll+digest_spec_delivery,
+    rollout_baseline, and order_swap_audit, separate all-CV simultaneous delivery from channel
+    average, and never average T sentinels.
+    """
+    from aio.m4.core import DirectPolicy, M4Config
+    from aio.m4.eval_envs import (
+        DEV_CASE_MAP,
+        ORDER_SWAP_DEV_OFFSETS,
+        BumplessPI,
+        make_eval_env,
+        order_swap_audit,
+        rollout_baseline,
+    )
+    from aio.m4.rl import digest, digest_spec_delivery, roll, summarize_spec_delivery
+
+    torch.set_num_threads(1)
+    cfg = M4Config(size="tiny", window=128, archive=1)
+    net = DirectPolicy(cfg).eval()
+    case = DEV_CASE_MAP["utility_tree_7z_stress"]
+    off = ORDER_SWAP_DEV_OFFSETS[0]
+
+    env_a = make_eval_env(cfg, case, b=16, steps=192, seed=case.seed + off, device="cpu")
+    env_b = make_eval_env(cfg, case, b=16, steps=192, seed=case.seed + off, device="cpu")
+
+    ep = roll(net, env_a, 192, 1, 9001, 0.0, baseline=BumplessPI(0.42, 0.09))
+    dig = digest(ep)
+    sdig = digest_spec_delivery(ep)
+    rb = rollout_baseline(env_b, BumplessPI(0.42, 0.09))
+
+    # Legacy digest & rollout_baseline remain strictly finite and identical
+    assert len(dig) == 21 and all(torch.isfinite(v).all() for v in dig.values())
+    for k in ("J", "in_band", "recovery_steps", "travel", "trip"):
+        assert torch.equal(dig[k], rb[k]), f"Mismatch between digest and rollout_baseline on {k}"
+    assert torch.equal(dig["in_band"], sdig["in_band_015"])
+
+    # Utility zones have tol=0.30 > 0.15 so spec_in_band strictly exceeds legacy in_band_015
+    assert float(sdig["spec_in_band"].mean()) > float(sdig["in_band_015"].mean()) + 0.05
+    # Simultaneous all-CV fraction can never exceed per-channel average
+    assert (sdig["spec_all_in_band"] <= sdig["spec_in_band"] + 1e-12).all()
+    # Unrecovered episodes have NaN in spec_recovery_steps (no T=192 sentinel)
+    rec_mask = sdig["spec_recovered"] > 0.5
+    assert torch.isfinite(sdig["spec_recovery_steps"][rec_mask]).all()
+    assert torch.isnan(sdig["spec_recovery_steps"][~rec_mask]).all()
+
+    sd = summarize_spec_delivery(ep)
+    assert sd["n_total"] == 16
+    assert sd["n_failed"] + sd["n_recovered"] + sd["n_unrecovered_live"] == 16
+    assert sd["spec_in_band_mean"] > sd["in_band_015_mean"]
+
+    # Order-swap audit agrees identically on order-A spec-tolerance metrics
+    os_res = order_swap_audit(
+        cfg,
+        domains=("utility",),
+        priors=("full",),
+        b=16,
+        steps=192,
+        seed_offsets=(off,),
+        use_dev_cases=True,
+        device="cpu",
+    )["results"]["full"]["pi"]
+    assert abs(os_res["in_band_015_A"] - float(sdig["in_band_015"].mean())) < 1e-4
+    assert abs(os_res["spec_in_band_A"] - float(sdig["spec_in_band"].mean())) < 1e-4
+    assert abs(os_res["spec_all_in_band_A"] - float(sdig["spec_all_in_band"].mean())) < 1e-4
+    assert os_res["spec_any4_after_switch_n"] == sd["spec_any4_after_switch_n"]
+    assert os_res["spec_last4_n"] == sd["spec_last4_in_band_n"]
+    assert os_res["spec_recovered_n"] == sd["n_recovered"]
+    assert os_res["spec_unrecovered_live_n"] == sd["n_unrecovered_live"]
+
+
