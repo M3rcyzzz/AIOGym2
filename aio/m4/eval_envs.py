@@ -15,7 +15,9 @@ used by any deployed policy.
 """
 from __future__ import annotations
 
+import hashlib
 import itertools
+import json
 import math
 from dataclasses import dataclass
 from typing import Any, Callable, Optional, Sequence
@@ -75,6 +77,13 @@ __all__ = [
     "EVAL_CASES",
     "DEV_CASE_MAP",
     "EVAL_CASE_MAP",
+    "M4_DEV_SELECTION_OFFSET",
+    "EXPOSED_M4_EVAL_REGRESSION_NAMES",
+    "classify_seed_band",
+    "assert_seed_split",
+    "build_exposed_m4_eval_ledger",
+    "build_disjoint_dev_selection_manifest",
+    "audit_seed_disjointness",
     "make_eval_env",
 ]
 
@@ -2355,11 +2364,332 @@ EVAL_CASES: tuple[EvalCase, ...] = _build_suite(M4_EVAL_SEED_BASE)
 DEV_CASE_MAP: dict[str, EvalCase] = {c.name: c for c in DEV_CASES}
 EVAL_CASE_MAP: dict[str, EvalCase] = {c.name: c for c in EVAL_CASES}
 
+# Pre-registered DEV selection offset (#450): strictly inside [850_000_000, 950_000_000) and
+# strictly disjoint from train.py dev-val (offset 0), ORDER_SWAP_DEV_OFFSETS (3.15M..9.89M),
+# and M4_EVAL_SEED_BASE (950_000_000+).
+M4_DEV_SELECTION_OFFSET: int = 25_000_000
 
-def _resolve_case(case: EvalCase | str | dict[str, Any]) -> EvalCase:
+EXPOSED_M4_EVAL_REGRESSION_NAMES: tuple[str, ...] = (
+    "single",
+    "long_deadtime_64",
+    "boundary_quiet",
+    "mimo_24x10",
+    "outage",
+    "econ_dispatch",
+    "thermal_tree_7z_stress",
+    "header_tree_7z_stress",
+    "hx_tree_7z_stress",
+    "utility_tree_7z_stress",
+    "quality_tree_7z_stress",
+)
+
+
+def classify_seed_band(seed: int) -> str:
+    """Classify a numeric seed strictly by its partitioned integer band (#450)."""
+    s = int(seed)
+    if s >= M4_EVAL_SEED_BASE:
+        return "eval"
+    if s >= M4_DEV_SEED_BASE:
+        return "dev"
+    if 10_000_000 <= s <= 799_999_999:
+        return "train"
+    return "other"
+
+
+def assert_seed_split(seed: int, expected_split: str, *, context: str = "") -> None:
+    """Enforce that a resolved numeric seed lies in the expected train/dev/eval band (#450)."""
+    exp = str(expected_split).strip().lower()
+    if exp not in ("dev", "eval", "train"):
+        raise ValueError(f"Unsupported expected_split: {expected_split!r}")
+    actual = classify_seed_band(int(seed))
+    if actual != exp:
+        ctx = f" ({context})" if context else ""
+        raise ValueError(
+            f"Seed split violation{ctx}: seed={int(seed)} belongs to band {actual!r}, expected {exp!r}"
+        )
+
+
+def _case_config_fingerprint(payload: dict[str, Any]) -> str:
+    """Deterministic SHA-256 fingerprint of an evaluation case specification (#450)."""
+    blob = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()
+
+
+def build_exposed_m4_eval_ledger() -> list[dict[str, Any]]:
+    """Return the exact ledger of M.4 EVAL_CASES positions exposed during #437/#443 selection (#450).
+
+    These 11 x 32 = 352 independent EVAL base positions are permanently classified as viewed public
+    regression and MUST NOT be counted as unseen selection-independent evidence for final release
+    qualification. The 5 compositional 7-zone `mixed`-prior runs reuse the same base seeds and are
+    logged with `reuses_base_seed=True, independent_base_positions=0` so they are never double-counted.
+    """
+    entries: list[dict[str, Any]] = []
+    for name in EXPOSED_M4_EVAL_REGRESSION_NAMES:
+        ec = EVAL_CASE_MAP[name]
+        fp = _case_config_fingerprint(
+            dict(
+                name=name,
+                family=ec.family,
+                c=int(ec.c),
+                m=int(ec.m),
+                seed=int(ec.seed),
+                b=32,
+                steps=192,
+                prior=ec.prior,
+                regime=ec.regime,
+                history=ec.history,
+                z=int(ec.z),
+                topology=ec.topology,
+                mode=ec.mode,
+                stress=bool(ec.stress),
+            )
+        )
+        entries.append(
+            dict(
+                name=name,
+                family=ec.family,
+                dims=[int(ec.c), int(ec.m)],
+                seed=int(ec.seed),
+                seed_band=classify_seed_band(int(ec.seed)),
+                b=32,
+                independent_base_positions=32,
+                reuses_base_seed=False,
+                instance_positions="0..31",
+                steps=192,
+                prior=ec.prior,
+                split_role="public_regression_viewed",
+                purpose="objective_selection_comparison_regression",
+                generator_commits=["4835562f", "024afb82"],
+                viewed_by=["exp437_v3", "exp443-3seed"],
+                config_fingerprint=fp,
+                exogenous_tag=f"{ec.family}:{name}:seed={int(ec.seed)}:b=32:T=192:prior={ec.prior}",
+            )
+        )
+    for name in (
+        "thermal_tree_7z_stress",
+        "header_tree_7z_stress",
+        "hx_tree_7z_stress",
+        "utility_tree_7z_stress",
+        "quality_tree_7z_stress",
+    ):
+        ec = EVAL_CASE_MAP[name]
+        fp_mix = _case_config_fingerprint(
+            dict(
+                name=name,
+                family=ec.family,
+                c=int(ec.c),
+                m=int(ec.m),
+                seed=int(ec.seed),
+                b=32,
+                steps=192,
+                prior="mixed",
+                regime=ec.regime,
+                history=ec.history,
+                z=int(ec.z),
+                topology=ec.topology,
+                mode=ec.mode,
+                stress=bool(ec.stress),
+            )
+        )
+        entries.append(
+            dict(
+                name=name,
+                family=ec.family,
+                dims=[int(ec.c), int(ec.m)],
+                seed=int(ec.seed),
+                seed_band=classify_seed_band(int(ec.seed)),
+                b=32,
+                independent_base_positions=0,
+                reuses_base_seed=True,
+                instance_positions="0..31",
+                steps=192,
+                prior="mixed",
+                split_role="public_regression_viewed",
+                purpose="objective_selection_comparison_regression_mixed_prior_reuse",
+                generator_commits=["4835562f", "024afb82"],
+                viewed_by=["exp437_v3", "exp443-3seed"],
+                config_fingerprint=fp_mix,
+                exogenous_tag=f"{ec.family}:{name}:seed={int(ec.seed)}:b=32:T=192:prior=mixed",
+            )
+        )
+    for pname, nb, sd in (
+        ("exothermic_cstr_direct", 16, 271001),
+        ("microgrid_bess_hx", 16, 271002),
+        ("rotary_kiln", 12, 271003),
+        ("petlyuk_dwcol", 12, 271004),
+    ):
+        fp_m = _case_config_fingerprint(
+            dict(name=pname, family="hflash_mech", seed=int(sd), b=int(nb), steps=192, prior="full")
+        )
+        entries.append(
+            dict(
+                name=pname,
+                family="hflash_mech",
+                seed=int(sd),
+                seed_band=classify_seed_band(int(sd)),
+                b=int(nb),
+                independent_base_positions=int(nb),
+                reuses_base_seed=False,
+                instance_positions=f"0..{int(nb) - 1}",
+                steps=192,
+                prior="full",
+                split_role="dev_pretrain_pool_viewed",
+                purpose="objective_selection_comparison_regression",
+                generator_commits=["4835562f", "024afb82"],
+                viewed_by=["exp437_v3", "exp443-3seed"],
+                config_fingerprint=fp_m,
+                exogenous_tag=f"hflash_mech:{pname}:seed={int(sd)}:b={int(nb)}:T=192:prior=full",
+            )
+        )
+    return entries
+
+
+def build_disjoint_dev_selection_manifest() -> list[dict[str, Any]]:
+    """Build the pre-registered strictly-disjoint DEV manifest for #443/#450 objective selection.
+
+    Uses `DEV_CASE_MAP` shifted by `M4_DEV_SELECTION_OFFSET = 25_000_000` (seeds 875_000_000+) and
+    disjoint mechanistic DEV seeds (`875_271_001..875_271_004`), verified strictly inside the DEV
+    seed band `[850_000_000, 950_000_000)` with zero overlap against `dev-val`, `ORDER_SWAP_DEV_OFFSETS`,
+    or `EVAL_CASES`.
+    """
+    entries: list[dict[str, Any]] = []
+    for name in EXPOSED_M4_EVAL_REGRESSION_NAMES:
+        dc = DEV_CASE_MAP[name]
+        sel_seed = int(dc.seed) + M4_DEV_SELECTION_OFFSET
+        assert_seed_split(sel_seed, "dev", context=f"disjoint_dev_selection:{name}")
+        fp = _case_config_fingerprint(
+            dict(
+                name=name,
+                family=dc.family,
+                c=int(dc.c),
+                m=int(dc.m),
+                seed=sel_seed,
+                b=32,
+                steps=192,
+                prior=dc.prior,
+                regime=dc.regime,
+                history=dc.history,
+                z=int(dc.z),
+                topology=dc.topology,
+                mode=dc.mode,
+                stress=bool(dc.stress),
+            )
+        )
+        entries.append(
+            dict(
+                name=name,
+                family=dc.family,
+                dims=[int(dc.c), int(dc.m)],
+                seed=sel_seed,
+                seed_band=classify_seed_band(sel_seed),
+                b=32,
+                independent_base_positions=32,
+                reuses_base_seed=False,
+                instance_positions="0..31",
+                steps=192,
+                prior=dc.prior,
+                split_role="dev_selection_disjoint",
+                purpose="objective_selection_preregistered_dev",
+                config_fingerprint=fp,
+                exogenous_tag=f"{dc.family}:{name}:seed={sel_seed}:b=32:T=192:prior={dc.prior}",
+            )
+        )
+    for pname, nb, sd in (
+        ("exothermic_cstr_direct", 16, 875_271_001),
+        ("microgrid_bess_hx", 16, 875_271_002),
+        ("rotary_kiln", 12, 875_271_003),
+        ("petlyuk_dwcol", 12, 875_271_004),
+    ):
+        assert_seed_split(sd, "dev", context=f"disjoint_dev_selection:{pname}")
+        fp_m = _case_config_fingerprint(
+            dict(name=pname, family="hflash_mech", seed=int(sd), b=int(nb), steps=192, prior="full")
+        )
+        entries.append(
+            dict(
+                name=pname,
+                family="hflash_mech",
+                seed=int(sd),
+                seed_band=classify_seed_band(int(sd)),
+                b=int(nb),
+                independent_base_positions=int(nb),
+                reuses_base_seed=False,
+                instance_positions=f"0..{int(nb) - 1}",
+                steps=192,
+                prior="full",
+                split_role="dev_selection_disjoint",
+                purpose="objective_selection_preregistered_dev",
+                config_fingerprint=fp_m,
+                exogenous_tag=f"hflash_mech:{pname}:seed={int(sd)}:b={int(nb)}:T=192:prior=full",
+            )
+        )
+    return entries
+
+
+def audit_seed_disjointness(
+    dev_entries: Sequence[dict[str, Any]],
+    regression_entries: Sequence[dict[str, Any]],
+    final_eval_entries: Sequence[dict[str, Any]],
+) -> dict[str, Any]:
+    """Compute exact resolved-seed intersections across dev, viewed regression, and final eval (#450).
+
+    Strictly compares both `(name, seed)` tuples and raw numeric `seed` integers regardless of
+    split labels, case aliases, or output filenames.
+    """
+    dev_keys = {(str(e["name"]), int(e["seed"])) for e in dev_entries}
+    reg_keys = {(str(e["name"]), int(e["seed"])) for e in regression_entries}
+    fin_keys = {(str(e["name"]), int(e["seed"])) for e in final_eval_entries}
+    dev_seeds = {int(e["seed"]) for e in dev_entries}
+    reg_seeds = {int(e["seed"]) for e in regression_entries}
+    fin_seeds = {int(e["seed"]) for e in final_eval_entries}
+
+    dev_vs_fin = sorted([dict(name=n, seed=s) for (n, s) in (dev_keys & fin_keys)], key=lambda x: (x["seed"], x["name"]))
+    reg_vs_fin = sorted([dict(name=n, seed=s) for (n, s) in (reg_keys & fin_keys)], key=lambda x: (x["seed"], x["name"]))
+    dev_vs_fin_seeds = sorted(dev_seeds & fin_seeds)
+    reg_vs_fin_seeds = sorted(reg_seeds & fin_seeds)
+    dev_band_bad = sorted(
+        [dict(name=str(e["name"]), seed=int(e["seed"]), band=classify_seed_band(int(e["seed"])))
+         for e in dev_entries if classify_seed_band(int(e["seed"])) != "dev"],
+        key=lambda x: (x["seed"], x["name"]),
+    )
+    fin_band_bad = sorted(
+        [dict(name=str(e["name"]), seed=int(e["seed"]), band=classify_seed_band(int(e["seed"])))
+         for e in final_eval_entries if classify_seed_band(int(e["seed"])) != "eval"],
+        key=lambda x: (x["seed"], x["name"]),
+    )
+    passed = (
+        len(dev_vs_fin) == 0
+        and len(reg_vs_fin) == 0
+        and len(dev_vs_fin_seeds) == 0
+        and len(reg_vs_fin_seeds) == 0
+        and len(dev_band_bad) == 0
+        and len(fin_band_bad) == 0
+    )
+    return dict(
+        passed=bool(passed),
+        n_dev=len(dev_keys),
+        n_regression=len(reg_keys),
+        n_final_eval=len(fin_keys),
+        dev_vs_final_overlap=dev_vs_fin,
+        regression_vs_final_overlap=reg_vs_fin,
+        dev_vs_final_seed_overlap=dev_vs_fin_seeds,
+        regression_vs_final_seed_overlap=reg_vs_fin_seeds,
+        dev_band_violations=dev_band_bad,
+        final_band_violations=fin_band_bad,
+    )
+
+
+def _resolve_case(case: EvalCase | str | dict[str, Any], *, split: Optional[str] = None) -> EvalCase:
     if isinstance(case, EvalCase):
         return case
     if isinstance(case, str):
+        if split == "dev":
+            if case in DEV_CASE_MAP:
+                return DEV_CASE_MAP[case]
+            raise KeyError(f"Unknown DEV case name: {case!r}")
+        if split == "eval":
+            if case in EVAL_CASE_MAP:
+                return EVAL_CASE_MAP[case]
+            raise KeyError(f"Unknown EVAL case name: {case!r}")
         if case in EVAL_CASE_MAP:
             return EVAL_CASE_MAP[case]
         if case in DEV_CASE_MAP:
@@ -2369,7 +2699,7 @@ def _resolve_case(case: EvalCase | str | dict[str, Any]) -> EvalCase:
         d = dict(case)
         d.setdefault("name", "custom")
         d.setdefault("pillar", "custom")
-        d.setdefault("seed", M4_EVAL_SEED_BASE)
+        d.setdefault("seed", M4_DEV_SEED_BASE if split == "dev" else M4_EVAL_SEED_BASE)
         return EvalCase(**d)
     raise TypeError(f"Unsupported case specification type: {type(case)!r}")
 
@@ -2383,6 +2713,7 @@ def make_eval_env(
     device: Any = "cpu",
     view: Optional[str] = None,
     archive_k: Optional[int] = None,
+    split: Optional[str] = None,
 ) -> (
     Field
     | PhysicalField
@@ -2394,9 +2725,15 @@ def make_eval_env(
     | IndependentTanks
     | PairRig
 ):
-    """Instantiate an evaluation environment for `case` on `device`."""
-    spec = _resolve_case(case)
+    """Instantiate an evaluation environment for `case` on `device`.
+
+    When `split` (`"dev"` or `"eval"`) is provided, string case names resolve strictly from that
+    split and the resolved numeric seed is checked via `assert_seed_split` before construction (#450).
+    """
+    spec = _resolve_case(case, split=split)
     run_seed = spec.seed if seed is None else int(seed)
+    if split is not None:
+        assert_seed_split(run_seed, split, context=f"make_eval_env:{spec.name}")
     k_arc = int(getattr(cfg, "archive", 0)) if archive_k is None else int(archive_k)
 
     if spec.family == "field":

@@ -1,0 +1,918 @@
+{
+  "schema_version": "m4-seed-exposure-ledger-v1",
+  "issue": "#450",
+  "seed_bands": {
+    "train": "10_000_000..799_999_999",
+    "dev": "850000000..949999999",
+    "eval": "950000000+"
+  },
+  "dev_selection_offset": 25000000,
+  "summary": {
+    "exposed_eval_cases_count": 11,
+    "exposed_eval_mixed_reuse_rows": 5,
+    "exposed_eval_base_positions": 352,
+    "exposed_mech_pretrain_dev_positions": 56,
+    "note": "The 11 x 32 = 352 exposed M.4 EVAL_CASES base positions viewed during exp437_v3 / exp443-3seed are permanently classified as public regression (NOT unseen selection-independent evidence); the 5 compositional 7-zone mixed-prior rows reuse the same base seeds (independent_base_positions=0). Objective selection uses the strictly disjoint DEV manifest below; final release qualification draws a fresh unseen --eval-seed-offset and verifies zero intersection via audit_seed_disjointness()."
+  },
+  "viewed_public_regression": [
+    {
+      "name": "single",
+      "family": "field",
+      "dims": [
+        1,
+        1
+      ],
+      "seed": 950000000,
+      "seed_band": "eval",
+      "b": 32,
+      "independent_base_positions": 32,
+      "reuses_base_seed": false,
+      "instance_positions": "0..31",
+      "steps": 192,
+      "prior": "full",
+      "split_role": "public_regression_viewed",
+      "purpose": "objective_selection_comparison_regression",
+      "generator_commits": [
+        "4835562f",
+        "024afb82"
+      ],
+      "viewed_by": [
+        "exp437_v3",
+        "exp443-3seed"
+      ],
+      "config_fingerprint": "21f3b25c94f5031402ddd77f36a352abb6a28f7a7dd227db658e4a80772595c3",
+      "exogenous_tag": "field:single:seed=950000000:b=32:T=192:prior=full"
+    },
+    {
+      "name": "long_deadtime_64",
+      "family": "physical_field",
+      "dims": [
+        1,
+        1
+      ],
+      "seed": 950003600,
+      "seed_band": "eval",
+      "b": 32,
+      "independent_base_positions": 32,
+      "reuses_base_seed": false,
+      "instance_positions": "0..31",
+      "steps": 192,
+      "prior": "full",
+      "split_role": "public_regression_viewed",
+      "purpose": "objective_selection_comparison_regression",
+      "generator_commits": [
+        "4835562f",
+        "024afb82"
+      ],
+      "viewed_by": [
+        "exp437_v3",
+        "exp443-3seed"
+      ],
+      "config_fingerprint": "b5c65326a3e65b38e7b19a43397b6d605189fa7a264f4a8f8b0bf72a00985568",
+      "exogenous_tag": "physical_field:long_deadtime_64:seed=950003600:b=32:T=192:prior=full"
+    },
+    {
+      "name": "boundary_quiet",
+      "family": "field",
+      "dims": [
+        1,
+        1
+      ],
+      "seed": 950000200,
+      "seed_band": "eval",
+      "b": 32,
+      "independent_base_positions": 32,
+      "reuses_base_seed": false,
+      "instance_positions": "0..31",
+      "steps": 192,
+      "prior": "full",
+      "split_role": "public_regression_viewed",
+      "purpose": "objective_selection_comparison_regression",
+      "generator_commits": [
+        "4835562f",
+        "024afb82"
+      ],
+      "viewed_by": [
+        "exp437_v3",
+        "exp443-3seed"
+      ],
+      "config_fingerprint": "029b33bb38e7ccaf9216c904d0493dddd9bf34993314b9c079778718f7ad000c",
+      "exogenous_tag": "field:boundary_quiet:seed=950000200:b=32:T=192:prior=full"
+    },
+    {
+      "name": "mimo_24x10",
+      "family": "field",
+      "dims": [
+        24,
+        10
+      ],
+      "seed": 950002000,
+      "seed_band": "eval",
+      "b": 32,
+      "independent_base_positions": 32,
+      "reuses_base_seed": false,
+      "instance_positions": "0..31",
+      "steps": 192,
+      "prior": "full",
+      "split_role": "public_regression_viewed",
+      "purpose": "objective_selection_comparison_regression",
+      "generator_commits": [
+        "4835562f",
+        "024afb82"
+      ],
+      "viewed_by": [
+        "exp437_v3",
+        "exp443-3seed"
+      ],
+      "config_fingerprint": "5736b1e06c9b538a14709ed6f1f1ab86c4dd5376fea6ad91ecfea90cd12d7a3d",
+      "exogenous_tag": "field:mimo_24x10:seed=950002000:b=32:T=192:prior=full"
+    },
+    {
+      "name": "outage",
+      "family": "field",
+      "dims": [
+        4,
+        3
+      ],
+      "seed": 950002500,
+      "seed_band": "eval",
+      "b": 32,
+      "independent_base_positions": 32,
+      "reuses_base_seed": false,
+      "instance_positions": "0..31",
+      "steps": 192,
+      "prior": "full",
+      "split_role": "public_regression_viewed",
+      "purpose": "objective_selection_comparison_regression",
+      "generator_commits": [
+        "4835562f",
+        "024afb82"
+      ],
+      "viewed_by": [
+        "exp437_v3",
+        "exp443-3seed"
+      ],
+      "config_fingerprint": "4c15b1390a271e2cad99ca2fe95ad57b2288d5c65253e1916fc33a1bdd52e325",
+      "exogenous_tag": "field:outage:seed=950002500:b=32:T=192:prior=full"
+    },
+    {
+      "name": "econ_dispatch",
+      "family": "physical_field",
+      "dims": [
+        4,
+        3
+      ],
+      "seed": 950003800,
+      "seed_band": "eval",
+      "b": 32,
+      "independent_base_positions": 32,
+      "reuses_base_seed": false,
+      "instance_positions": "0..31",
+      "steps": 192,
+      "prior": "full",
+      "split_role": "public_regression_viewed",
+      "purpose": "objective_selection_comparison_regression",
+      "generator_commits": [
+        "4835562f",
+        "024afb82"
+      ],
+      "viewed_by": [
+        "exp437_v3",
+        "exp443-3seed"
+      ],
+      "config_fingerprint": "0bed2e791b9ff7e10061f01bcb4c59910b3a760516dae2d3be7d8ad81520d3b5",
+      "exogenous_tag": "physical_field:econ_dispatch:seed=950003800:b=32:T=192:prior=full"
+    },
+    {
+      "name": "thermal_tree_7z_stress",
+      "family": "thermal",
+      "dims": [
+        14,
+        22
+      ],
+      "seed": 950002200,
+      "seed_band": "eval",
+      "b": 32,
+      "independent_base_positions": 32,
+      "reuses_base_seed": false,
+      "instance_positions": "0..31",
+      "steps": 192,
+      "prior": "full",
+      "split_role": "public_regression_viewed",
+      "purpose": "objective_selection_comparison_regression",
+      "generator_commits": [
+        "4835562f",
+        "024afb82"
+      ],
+      "viewed_by": [
+        "exp437_v3",
+        "exp443-3seed"
+      ],
+      "config_fingerprint": "5006d44a7b929670f604b3caf539ca4f0f9e6b709eec0fde705c17ce990425a3",
+      "exogenous_tag": "thermal:thermal_tree_7z_stress:seed=950002200:b=32:T=192:prior=full"
+    },
+    {
+      "name": "header_tree_7z_stress",
+      "family": "header",
+      "dims": [
+        14,
+        15
+      ],
+      "seed": 950002300,
+      "seed_band": "eval",
+      "b": 32,
+      "independent_base_positions": 32,
+      "reuses_base_seed": false,
+      "instance_positions": "0..31",
+      "steps": 192,
+      "prior": "full",
+      "split_role": "public_regression_viewed",
+      "purpose": "objective_selection_comparison_regression",
+      "generator_commits": [
+        "4835562f",
+        "024afb82"
+      ],
+      "viewed_by": [
+        "exp437_v3",
+        "exp443-3seed"
+      ],
+      "config_fingerprint": "c11e5cf1d07e8ab256e15c527582794273110b5ab533702002b76f37485f51b4",
+      "exogenous_tag": "header:header_tree_7z_stress:seed=950002300:b=32:T=192:prior=full"
+    },
+    {
+      "name": "hx_tree_7z_stress",
+      "family": "hx_recycle",
+      "dims": [
+        14,
+        15
+      ],
+      "seed": 950003200,
+      "seed_band": "eval",
+      "b": 32,
+      "independent_base_positions": 32,
+      "reuses_base_seed": false,
+      "instance_positions": "0..31",
+      "steps": 192,
+      "prior": "full",
+      "split_role": "public_regression_viewed",
+      "purpose": "objective_selection_comparison_regression",
+      "generator_commits": [
+        "4835562f",
+        "024afb82"
+      ],
+      "viewed_by": [
+        "exp437_v3",
+        "exp443-3seed"
+      ],
+      "config_fingerprint": "976f16a87a01d213e8451278ff0740a2a4a92caa52b6735357bbe2d2251870c8",
+      "exogenous_tag": "hx_recycle:hx_tree_7z_stress:seed=950003200:b=32:T=192:prior=full"
+    },
+    {
+      "name": "utility_tree_7z_stress",
+      "family": "parallel_utility",
+      "dims": [
+        9,
+        15
+      ],
+      "seed": 950003300,
+      "seed_band": "eval",
+      "b": 32,
+      "independent_base_positions": 32,
+      "reuses_base_seed": false,
+      "instance_positions": "0..31",
+      "steps": 192,
+      "prior": "full",
+      "split_role": "public_regression_viewed",
+      "purpose": "objective_selection_comparison_regression",
+      "generator_commits": [
+        "4835562f",
+        "024afb82"
+      ],
+      "viewed_by": [
+        "exp437_v3",
+        "exp443-3seed"
+      ],
+      "config_fingerprint": "32783ec46e0fa34962a1bdd5589443ef683abd6d3fd6f1a09c2b0d44fdc8690a",
+      "exogenous_tag": "parallel_utility:utility_tree_7z_stress:seed=950003300:b=32:T=192:prior=full"
+    },
+    {
+      "name": "quality_tree_7z_stress",
+      "family": "quality_inv",
+      "dims": [
+        14,
+        15
+      ],
+      "seed": 950003400,
+      "seed_band": "eval",
+      "b": 32,
+      "independent_base_positions": 32,
+      "reuses_base_seed": false,
+      "instance_positions": "0..31",
+      "steps": 192,
+      "prior": "full",
+      "split_role": "public_regression_viewed",
+      "purpose": "objective_selection_comparison_regression",
+      "generator_commits": [
+        "4835562f",
+        "024afb82"
+      ],
+      "viewed_by": [
+        "exp437_v3",
+        "exp443-3seed"
+      ],
+      "config_fingerprint": "e670023cb1130228610622c60828f0e90c53c8a3e8ea3cc23620c21d0aea9f97",
+      "exogenous_tag": "quality_inv:quality_tree_7z_stress:seed=950003400:b=32:T=192:prior=full"
+    },
+    {
+      "name": "thermal_tree_7z_stress",
+      "family": "thermal",
+      "dims": [
+        14,
+        22
+      ],
+      "seed": 950002200,
+      "seed_band": "eval",
+      "b": 32,
+      "independent_base_positions": 0,
+      "reuses_base_seed": true,
+      "instance_positions": "0..31",
+      "steps": 192,
+      "prior": "mixed",
+      "split_role": "public_regression_viewed",
+      "purpose": "objective_selection_comparison_regression_mixed_prior_reuse",
+      "generator_commits": [
+        "4835562f",
+        "024afb82"
+      ],
+      "viewed_by": [
+        "exp437_v3",
+        "exp443-3seed"
+      ],
+      "config_fingerprint": "15e69c3a608f7ebe9d7b33784fa248b665c1cd61b7b19e544fc6f0e08bb30bb3",
+      "exogenous_tag": "thermal:thermal_tree_7z_stress:seed=950002200:b=32:T=192:prior=mixed"
+    },
+    {
+      "name": "header_tree_7z_stress",
+      "family": "header",
+      "dims": [
+        14,
+        15
+      ],
+      "seed": 950002300,
+      "seed_band": "eval",
+      "b": 32,
+      "independent_base_positions": 0,
+      "reuses_base_seed": true,
+      "instance_positions": "0..31",
+      "steps": 192,
+      "prior": "mixed",
+      "split_role": "public_regression_viewed",
+      "purpose": "objective_selection_comparison_regression_mixed_prior_reuse",
+      "generator_commits": [
+        "4835562f",
+        "024afb82"
+      ],
+      "viewed_by": [
+        "exp437_v3",
+        "exp443-3seed"
+      ],
+      "config_fingerprint": "3289740598f47063c00a5efc49e13ab78f53c4bdf8ae46ad9f7e5bc392f6fb26",
+      "exogenous_tag": "header:header_tree_7z_stress:seed=950002300:b=32:T=192:prior=mixed"
+    },
+    {
+      "name": "hx_tree_7z_stress",
+      "family": "hx_recycle",
+      "dims": [
+        14,
+        15
+      ],
+      "seed": 950003200,
+      "seed_band": "eval",
+      "b": 32,
+      "independent_base_positions": 0,
+      "reuses_base_seed": true,
+      "instance_positions": "0..31",
+      "steps": 192,
+      "prior": "mixed",
+      "split_role": "public_regression_viewed",
+      "purpose": "objective_selection_comparison_regression_mixed_prior_reuse",
+      "generator_commits": [
+        "4835562f",
+        "024afb82"
+      ],
+      "viewed_by": [
+        "exp437_v3",
+        "exp443-3seed"
+      ],
+      "config_fingerprint": "11acda83db6357145794a65503f0afe85dc6a4ed68563c5f9dce9125adb3f65a",
+      "exogenous_tag": "hx_recycle:hx_tree_7z_stress:seed=950003200:b=32:T=192:prior=mixed"
+    },
+    {
+      "name": "utility_tree_7z_stress",
+      "family": "parallel_utility",
+      "dims": [
+        9,
+        15
+      ],
+      "seed": 950003300,
+      "seed_band": "eval",
+      "b": 32,
+      "independent_base_positions": 0,
+      "reuses_base_seed": true,
+      "instance_positions": "0..31",
+      "steps": 192,
+      "prior": "mixed",
+      "split_role": "public_regression_viewed",
+      "purpose": "objective_selection_comparison_regression_mixed_prior_reuse",
+      "generator_commits": [
+        "4835562f",
+        "024afb82"
+      ],
+      "viewed_by": [
+        "exp437_v3",
+        "exp443-3seed"
+      ],
+      "config_fingerprint": "eae945d08f0e4d7833d5ffea68f5bc8c82e42b40a91492a15959e1f437dda0e4",
+      "exogenous_tag": "parallel_utility:utility_tree_7z_stress:seed=950003300:b=32:T=192:prior=mixed"
+    },
+    {
+      "name": "quality_tree_7z_stress",
+      "family": "quality_inv",
+      "dims": [
+        14,
+        15
+      ],
+      "seed": 950003400,
+      "seed_band": "eval",
+      "b": 32,
+      "independent_base_positions": 0,
+      "reuses_base_seed": true,
+      "instance_positions": "0..31",
+      "steps": 192,
+      "prior": "mixed",
+      "split_role": "public_regression_viewed",
+      "purpose": "objective_selection_comparison_regression_mixed_prior_reuse",
+      "generator_commits": [
+        "4835562f",
+        "024afb82"
+      ],
+      "viewed_by": [
+        "exp437_v3",
+        "exp443-3seed"
+      ],
+      "config_fingerprint": "bb82a5025785fd4fdf74283edc544e7bb6aee1c8a69a04fa42251143c8be08a5",
+      "exogenous_tag": "quality_inv:quality_tree_7z_stress:seed=950003400:b=32:T=192:prior=mixed"
+    },
+    {
+      "name": "exothermic_cstr_direct",
+      "family": "hflash_mech",
+      "seed": 271001,
+      "seed_band": "other",
+      "b": 16,
+      "independent_base_positions": 16,
+      "reuses_base_seed": false,
+      "instance_positions": "0..15",
+      "steps": 192,
+      "prior": "full",
+      "split_role": "dev_pretrain_pool_viewed",
+      "purpose": "objective_selection_comparison_regression",
+      "generator_commits": [
+        "4835562f",
+        "024afb82"
+      ],
+      "viewed_by": [
+        "exp437_v3",
+        "exp443-3seed"
+      ],
+      "config_fingerprint": "7aa82a3e4c84d6c1b1c48b182037f6c8f10b592d0507b8a7a2cf2400d3e4a25e",
+      "exogenous_tag": "hflash_mech:exothermic_cstr_direct:seed=271001:b=16:T=192:prior=full"
+    },
+    {
+      "name": "microgrid_bess_hx",
+      "family": "hflash_mech",
+      "seed": 271002,
+      "seed_band": "other",
+      "b": 16,
+      "independent_base_positions": 16,
+      "reuses_base_seed": false,
+      "instance_positions": "0..15",
+      "steps": 192,
+      "prior": "full",
+      "split_role": "dev_pretrain_pool_viewed",
+      "purpose": "objective_selection_comparison_regression",
+      "generator_commits": [
+        "4835562f",
+        "024afb82"
+      ],
+      "viewed_by": [
+        "exp437_v3",
+        "exp443-3seed"
+      ],
+      "config_fingerprint": "7853b014acc5a817f75f161c96185cc67f2ef72cec16e037b54b4a8f2f4c724e",
+      "exogenous_tag": "hflash_mech:microgrid_bess_hx:seed=271002:b=16:T=192:prior=full"
+    },
+    {
+      "name": "rotary_kiln",
+      "family": "hflash_mech",
+      "seed": 271003,
+      "seed_band": "other",
+      "b": 12,
+      "independent_base_positions": 12,
+      "reuses_base_seed": false,
+      "instance_positions": "0..11",
+      "steps": 192,
+      "prior": "full",
+      "split_role": "dev_pretrain_pool_viewed",
+      "purpose": "objective_selection_comparison_regression",
+      "generator_commits": [
+        "4835562f",
+        "024afb82"
+      ],
+      "viewed_by": [
+        "exp437_v3",
+        "exp443-3seed"
+      ],
+      "config_fingerprint": "25f8a7b7bfc09115fc21ddf22f6686f30c20c888b8d65b9523b93ca211093bc3",
+      "exogenous_tag": "hflash_mech:rotary_kiln:seed=271003:b=12:T=192:prior=full"
+    },
+    {
+      "name": "petlyuk_dwcol",
+      "family": "hflash_mech",
+      "seed": 271004,
+      "seed_band": "other",
+      "b": 12,
+      "independent_base_positions": 12,
+      "reuses_base_seed": false,
+      "instance_positions": "0..11",
+      "steps": 192,
+      "prior": "full",
+      "split_role": "dev_pretrain_pool_viewed",
+      "purpose": "objective_selection_comparison_regression",
+      "generator_commits": [
+        "4835562f",
+        "024afb82"
+      ],
+      "viewed_by": [
+        "exp437_v3",
+        "exp443-3seed"
+      ],
+      "config_fingerprint": "ce56ddca0a84ea269dcfc4c88c012bb97635aff0229899f5a08187c49b85c455",
+      "exogenous_tag": "hflash_mech:petlyuk_dwcol:seed=271004:b=12:T=192:prior=full"
+    }
+  ],
+  "preregistered_disjoint_dev_selection": [
+    {
+      "name": "single",
+      "family": "field",
+      "dims": [
+        1,
+        1
+      ],
+      "seed": 875000000,
+      "seed_band": "dev",
+      "b": 32,
+      "independent_base_positions": 32,
+      "reuses_base_seed": false,
+      "instance_positions": "0..31",
+      "steps": 192,
+      "prior": "full",
+      "split_role": "dev_selection_disjoint",
+      "purpose": "objective_selection_preregistered_dev",
+      "config_fingerprint": "b856ce948b88b5f3b8d8a1d91da0e8cbd2a2083161ff7e6ce8a4f6673cf97e41",
+      "exogenous_tag": "field:single:seed=875000000:b=32:T=192:prior=full"
+    },
+    {
+      "name": "long_deadtime_64",
+      "family": "physical_field",
+      "dims": [
+        1,
+        1
+      ],
+      "seed": 875003600,
+      "seed_band": "dev",
+      "b": 32,
+      "independent_base_positions": 32,
+      "reuses_base_seed": false,
+      "instance_positions": "0..31",
+      "steps": 192,
+      "prior": "full",
+      "split_role": "dev_selection_disjoint",
+      "purpose": "objective_selection_preregistered_dev",
+      "config_fingerprint": "1ff8001ec233b9ce1d19a82e0cd16d9eab3b97ef88f937b8191eae60d4ff5fae",
+      "exogenous_tag": "physical_field:long_deadtime_64:seed=875003600:b=32:T=192:prior=full"
+    },
+    {
+      "name": "boundary_quiet",
+      "family": "field",
+      "dims": [
+        1,
+        1
+      ],
+      "seed": 875000200,
+      "seed_band": "dev",
+      "b": 32,
+      "independent_base_positions": 32,
+      "reuses_base_seed": false,
+      "instance_positions": "0..31",
+      "steps": 192,
+      "prior": "full",
+      "split_role": "dev_selection_disjoint",
+      "purpose": "objective_selection_preregistered_dev",
+      "config_fingerprint": "a98ce25067e7bdf575a1d32e7262787edbccb214a7b320561cca7cd38ee3782e",
+      "exogenous_tag": "field:boundary_quiet:seed=875000200:b=32:T=192:prior=full"
+    },
+    {
+      "name": "mimo_24x10",
+      "family": "field",
+      "dims": [
+        24,
+        10
+      ],
+      "seed": 875002000,
+      "seed_band": "dev",
+      "b": 32,
+      "independent_base_positions": 32,
+      "reuses_base_seed": false,
+      "instance_positions": "0..31",
+      "steps": 192,
+      "prior": "full",
+      "split_role": "dev_selection_disjoint",
+      "purpose": "objective_selection_preregistered_dev",
+      "config_fingerprint": "bfee643fc011b7cdb5502ce1f0af227a305c1f1d49b8642569a0988978f6a273",
+      "exogenous_tag": "field:mimo_24x10:seed=875002000:b=32:T=192:prior=full"
+    },
+    {
+      "name": "outage",
+      "family": "field",
+      "dims": [
+        4,
+        3
+      ],
+      "seed": 875002500,
+      "seed_band": "dev",
+      "b": 32,
+      "independent_base_positions": 32,
+      "reuses_base_seed": false,
+      "instance_positions": "0..31",
+      "steps": 192,
+      "prior": "full",
+      "split_role": "dev_selection_disjoint",
+      "purpose": "objective_selection_preregistered_dev",
+      "config_fingerprint": "1bc26230dec2e487d32b32ccfce18d3a7b05520264609d99d6b3410e0cf0821d",
+      "exogenous_tag": "field:outage:seed=875002500:b=32:T=192:prior=full"
+    },
+    {
+      "name": "econ_dispatch",
+      "family": "physical_field",
+      "dims": [
+        4,
+        3
+      ],
+      "seed": 875003800,
+      "seed_band": "dev",
+      "b": 32,
+      "independent_base_positions": 32,
+      "reuses_base_seed": false,
+      "instance_positions": "0..31",
+      "steps": 192,
+      "prior": "full",
+      "split_role": "dev_selection_disjoint",
+      "purpose": "objective_selection_preregistered_dev",
+      "config_fingerprint": "49bda0f90e71d5ccf5444455c40fb351f11549fda68acec64fd5c4ee0e4a577c",
+      "exogenous_tag": "physical_field:econ_dispatch:seed=875003800:b=32:T=192:prior=full"
+    },
+    {
+      "name": "thermal_tree_7z_stress",
+      "family": "thermal",
+      "dims": [
+        14,
+        22
+      ],
+      "seed": 875002200,
+      "seed_band": "dev",
+      "b": 32,
+      "independent_base_positions": 32,
+      "reuses_base_seed": false,
+      "instance_positions": "0..31",
+      "steps": 192,
+      "prior": "full",
+      "split_role": "dev_selection_disjoint",
+      "purpose": "objective_selection_preregistered_dev",
+      "config_fingerprint": "bfdfdb026ac12821f3ae8366e5f21c0f942f19df0cd4b6b484cf946f37a68c6b",
+      "exogenous_tag": "thermal:thermal_tree_7z_stress:seed=875002200:b=32:T=192:prior=full"
+    },
+    {
+      "name": "header_tree_7z_stress",
+      "family": "header",
+      "dims": [
+        14,
+        15
+      ],
+      "seed": 875002300,
+      "seed_band": "dev",
+      "b": 32,
+      "independent_base_positions": 32,
+      "reuses_base_seed": false,
+      "instance_positions": "0..31",
+      "steps": 192,
+      "prior": "full",
+      "split_role": "dev_selection_disjoint",
+      "purpose": "objective_selection_preregistered_dev",
+      "config_fingerprint": "eb127a9c5d492573ee5f926fc48e3d4cca3e151dd36746ab43213487e7b932a3",
+      "exogenous_tag": "header:header_tree_7z_stress:seed=875002300:b=32:T=192:prior=full"
+    },
+    {
+      "name": "hx_tree_7z_stress",
+      "family": "hx_recycle",
+      "dims": [
+        14,
+        15
+      ],
+      "seed": 875003200,
+      "seed_band": "dev",
+      "b": 32,
+      "independent_base_positions": 32,
+      "reuses_base_seed": false,
+      "instance_positions": "0..31",
+      "steps": 192,
+      "prior": "full",
+      "split_role": "dev_selection_disjoint",
+      "purpose": "objective_selection_preregistered_dev",
+      "config_fingerprint": "afeb7e656578696a7a5217cc8ab92a5e0295cdbf7aa0067fcf5d9a920b8392dc",
+      "exogenous_tag": "hx_recycle:hx_tree_7z_stress:seed=875003200:b=32:T=192:prior=full"
+    },
+    {
+      "name": "utility_tree_7z_stress",
+      "family": "parallel_utility",
+      "dims": [
+        9,
+        15
+      ],
+      "seed": 875003300,
+      "seed_band": "dev",
+      "b": 32,
+      "independent_base_positions": 32,
+      "reuses_base_seed": false,
+      "instance_positions": "0..31",
+      "steps": 192,
+      "prior": "full",
+      "split_role": "dev_selection_disjoint",
+      "purpose": "objective_selection_preregistered_dev",
+      "config_fingerprint": "2957db53594be8b6f67935c6cfc90d0a2b36932ef5e00c9488fa1c5c1c719063",
+      "exogenous_tag": "parallel_utility:utility_tree_7z_stress:seed=875003300:b=32:T=192:prior=full"
+    },
+    {
+      "name": "quality_tree_7z_stress",
+      "family": "quality_inv",
+      "dims": [
+        14,
+        15
+      ],
+      "seed": 875003400,
+      "seed_band": "dev",
+      "b": 32,
+      "independent_base_positions": 32,
+      "reuses_base_seed": false,
+      "instance_positions": "0..31",
+      "steps": 192,
+      "prior": "full",
+      "split_role": "dev_selection_disjoint",
+      "purpose": "objective_selection_preregistered_dev",
+      "config_fingerprint": "7b268f89a42c14506e26432c7526c962e01f70604b80f7f6d3ce6d83a99dedb5",
+      "exogenous_tag": "quality_inv:quality_tree_7z_stress:seed=875003400:b=32:T=192:prior=full"
+    },
+    {
+      "name": "exothermic_cstr_direct",
+      "family": "hflash_mech",
+      "seed": 875271001,
+      "seed_band": "dev",
+      "b": 16,
+      "independent_base_positions": 16,
+      "reuses_base_seed": false,
+      "instance_positions": "0..15",
+      "steps": 192,
+      "prior": "full",
+      "split_role": "dev_selection_disjoint",
+      "purpose": "objective_selection_preregistered_dev",
+      "config_fingerprint": "1507c2f4b81952dede3d57f73dc6216240f0fe72a87a9afbc96ce11284f4e21f",
+      "exogenous_tag": "hflash_mech:exothermic_cstr_direct:seed=875271001:b=16:T=192:prior=full"
+    },
+    {
+      "name": "microgrid_bess_hx",
+      "family": "hflash_mech",
+      "seed": 875271002,
+      "seed_band": "dev",
+      "b": 16,
+      "independent_base_positions": 16,
+      "reuses_base_seed": false,
+      "instance_positions": "0..15",
+      "steps": 192,
+      "prior": "full",
+      "split_role": "dev_selection_disjoint",
+      "purpose": "objective_selection_preregistered_dev",
+      "config_fingerprint": "814a1374252c349db3e2c60330343ca52afa6b09a8e77a3e1bfa0f5c86024c65",
+      "exogenous_tag": "hflash_mech:microgrid_bess_hx:seed=875271002:b=16:T=192:prior=full"
+    },
+    {
+      "name": "rotary_kiln",
+      "family": "hflash_mech",
+      "seed": 875271003,
+      "seed_band": "dev",
+      "b": 12,
+      "independent_base_positions": 12,
+      "reuses_base_seed": false,
+      "instance_positions": "0..11",
+      "steps": 192,
+      "prior": "full",
+      "split_role": "dev_selection_disjoint",
+      "purpose": "objective_selection_preregistered_dev",
+      "config_fingerprint": "67645fd6dd5248dc7911bf9e6ea196eaa152a4379d176b75b9f64cc4aaf0683b",
+      "exogenous_tag": "hflash_mech:rotary_kiln:seed=875271003:b=12:T=192:prior=full"
+    },
+    {
+      "name": "petlyuk_dwcol",
+      "family": "hflash_mech",
+      "seed": 875271004,
+      "seed_band": "dev",
+      "b": 12,
+      "independent_base_positions": 12,
+      "reuses_base_seed": false,
+      "instance_positions": "0..11",
+      "steps": 192,
+      "prior": "full",
+      "split_role": "dev_selection_disjoint",
+      "purpose": "objective_selection_preregistered_dev",
+      "config_fingerprint": "50f4314cd3249125a81dec60f8546bbe4cfe0a8d50c03cd354d63c29b6802b4a",
+      "exogenous_tag": "hflash_mech:petlyuk_dwcol:seed=875271004:b=12:T=192:prior=full"
+    }
+  ],
+  "disjointness_vs_standard_eval_cases": {
+    "passed": false,
+    "n_dev": 15,
+    "n_regression": 15,
+    "n_final_eval": 46,
+    "dev_vs_final_overlap": [],
+    "regression_vs_final_overlap": [
+      {
+        "name": "single",
+        "seed": 950000000
+      },
+      {
+        "name": "boundary_quiet",
+        "seed": 950000200
+      },
+      {
+        "name": "mimo_24x10",
+        "seed": 950002000
+      },
+      {
+        "name": "thermal_tree_7z_stress",
+        "seed": 950002200
+      },
+      {
+        "name": "header_tree_7z_stress",
+        "seed": 950002300
+      },
+      {
+        "name": "outage",
+        "seed": 950002500
+      },
+      {
+        "name": "hx_tree_7z_stress",
+        "seed": 950003200
+      },
+      {
+        "name": "utility_tree_7z_stress",
+        "seed": 950003300
+      },
+      {
+        "name": "quality_tree_7z_stress",
+        "seed": 950003400
+      },
+      {
+        "name": "long_deadtime_64",
+        "seed": 950003600
+      },
+      {
+        "name": "econ_dispatch",
+        "seed": 950003800
+      }
+    ],
+    "dev_vs_final_seed_overlap": [],
+    "regression_vs_final_seed_overlap": [
+      950000000,
+      950000200,
+      950002000,
+      950002200,
+      950002300,
+      950002500,
+      950003200,
+      950003300,
+      950003400,
+      950003600,
+      950003800
+    ],
+    "dev_band_violations": [],
+    "final_band_violations": []
+  }
+}
