@@ -296,6 +296,9 @@ class IndependentTanks:
             self.target = -0.45 * self.des
         self.time += 1
         self._record(req, self.w + self.time)
+        _spec_ok = err <= self.spec[:, : self.c, 2]
+        self.last_spec_in_band_frac = _spec_ok.float().mean(1) * live
+        self.last_spec_all_in_band = _spec_ok.all(1).float() * live
         metrics = torch.stack(
             (
                 err.mean(1) * live,
@@ -1278,6 +1281,9 @@ class CompressedAirHeaderPlant:
 
         self.time += 1
         self._record(req, self.w + self.time)
+        _spec_ok = err.abs() <= self.spec[:, : self.c, 2]
+        self.last_spec_in_band_frac = _spec_ok.float().mean(dim=1) * live
+        self.last_spec_all_in_band = _spec_ok.all(dim=1).float() * live
         metrics = torch.stack(
             (
                 err.abs().mean(dim=1) * live,
@@ -2011,7 +2017,12 @@ def rollout_baseline(
     policy_fn: Callable[[Any, int], torch.Tensor],
     steps: Optional[int] = None,
 ) -> dict[str, torch.Tensor]:
-    """Run a deterministic baseline policy on `env` and return all 11 episode digest metrics."""
+    """Run a deterministic baseline policy on `env` and return all 11 finite episode digest metrics.
+
+    For public spec-tolerance delivery & sentinel-free recovery breakdowns (#448), pass the same
+    baseline to `rl.roll(net, env, steps, 1, seed, 0.0, baseline=policy_fn)` and call
+    `rl.digest_spec_delivery(ep)` / `rl.summarize_spec_delivery(ep)`.
+    """
     horizon = int(env.steps if steps is None else steps)
     b = env.q.shape[0]
     scores = env.q.new_empty(b, horizon, 7)
@@ -2603,6 +2614,8 @@ def _order_swap_roll_domain(
     prev_u = torch.zeros((4 * b, m_dim), device=dev, dtype=torch.float32)
 
     z = torch.zeros((4 * b, 7), device=dev, dtype=torch.float64)
+    spec_frac_a = torch.zeros((b,), device=dev, dtype=torch.float64)
+    spec_all_a_hist = torch.zeros((b, t_len), device=dev, dtype=torch.bool)
     for k in range(t_len):
         seen_target = env.target if k < half_t else shown_goal2
         if net is not None:
@@ -2640,6 +2653,11 @@ def _order_swap_roll_domain(
             if k + 1 >= half_t:
                 record[:, w + k + 1, :c_dim, 3] = shown_goal2
 
+        sb_f = getattr(env, "last_spec_in_band_frac", metrics[:, 4])
+        sb_a = getattr(env, "last_spec_all_in_band", (metrics[:, 4] >= 0.999).float())
+        spec_frac_a += sb_f[0::4].double() / t_len
+        spec_all_a_hist[:, k] = sb_a[0::4] >= 0.999
+
         z += torch.stack(
             (
                 cost.double() / t_len,
@@ -2674,11 +2692,33 @@ def _order_swap_roll_domain(
     wrong = z4[:, [1, 2], :].mean(dim=1)
     if not torch.equal(right[:, 1:3], wrong[:, 1:3]):
         raise AssertionError("Matched and swapped billing trajectories must have identical travel & trips")
+
+    sb_hist = spec_all_a_hist.cpu()
+    fail_a = z4[:, 0, 2] > 0.5
+    win = min(4, max(1, t_len))
+    s_rec0 = _first_in_band_run(sb_hist, 0, win)
+    if t_len >= 8:
+        s_recm = _first_in_band_run(sb_hist, half_t, win)
+        s_rec_sent = torch.where((s_rec0 < float(half_t)) & (~sb_hist[:, half_t]), s_recm, s_rec0)
+    else:
+        s_rec_sent = s_rec0
+    s_rec_ok = (s_rec_sent < float(t_len)) & (~fail_a)
+    s_rec_steps = torch.where(s_rec_ok, s_rec_sent, torch.full_like(s_rec_sent, float("nan")))
+    post_h = sb_hist[:, half_t:] if t_len >= 2 * win else sb_hist
+    s_any4 = (post_h.unfold(1, win, 1).all(dim=-1).any(dim=1) & (~fail_a)) if post_h.shape[1] >= win else torch.zeros(b, dtype=torch.bool)
+    s_last4 = (sb_hist[:, -win:].all(dim=1) & (~fail_a)) if t_len >= win else torch.zeros(b, dtype=torch.bool)
+
     return dict(
         z4=z4,
         right_half2=right[:, 6],
         wrong_half2=wrong[:, 6],
         order_swap_gain=wrong[:, 6] - right[:, 6],
+        spec_in_band_A=spec_frac_a.cpu(),
+        spec_all_in_band_A=sb_hist.double().mean(dim=1),
+        spec_any4_after_switch_A=s_any4.double(),
+        spec_last4_A=s_last4.double(),
+        spec_recovered_A=s_rec_ok.double(),
+        spec_recovery_steps_A=s_rec_steps,
     )
 
 
@@ -2783,6 +2823,9 @@ def order_swap_audit(
                     win_on_both_surv_n=int((both_s & (diff > tol)).sum().item()),
                 )
 
+            rec_ok = d["spec_recovered_A"] > 0.5
+            n_rec_a = int(rec_ok.sum().item())
+            rec_mean_a = float(d["spec_recovery_steps_A"][rec_ok].mean().item()) if n_rec_a > 0 else None
             pol_summary[pname] = dict(
                 n=n_u,
                 trips_A=int(fail.sum().item()),
@@ -2792,6 +2835,15 @@ def order_swap_audit(
                 worst10_J_A=round(w10, 6),
                 travel_A=round(float(a[:, 1].mean().item()), 5),
                 in_band_A=round(float(a[:, 3].mean().item()), 5),
+                in_band_015_A=round(float(a[:, 3].mean().item()), 5),
+                spec_in_band_A=round(float(d["spec_in_band_A"].mean().item()), 5),
+                spec_all_in_band_A=round(float(d["spec_all_in_band_A"].mean().item()), 5),
+                spec_any4_after_switch_n=int((d["spec_any4_after_switch_A"] > 0.5).sum().item()),
+                spec_last4_n=int((d["spec_last4_A"] > 0.5).sum().item()),
+                spec_recovered_n=n_rec_a,
+                spec_unrecovered_live_n=int((ok & (~rec_ok)).sum().item()),
+                spec_recovered_hit_rate=round(float(n_rec_a) / float(max(1, n_u)), 6),
+                spec_recovered_mean_steps=round(rec_mean_a, 4) if rec_mean_a is not None else None,
                 matched_half2_J=round(float(d["right_half2"].mean().item()), 6),
                 swapped_half2_J=round(float(d["wrong_half2"].mean().item()), 6),
                 order_swap_gain=round(float(gap.mean().item()), 6),

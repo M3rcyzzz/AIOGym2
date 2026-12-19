@@ -463,6 +463,9 @@ class ThermalNetwork:
             self.load = torch.zeros_like(self.load)
 
         self._record(req, self.w + self.time)
+        _spec_ok = e.abs() <= self.spec[:, : self.c, 2]
+        self.last_spec_in_band_frac = _spec_ok.float().mean(1) * active
+        self.last_spec_all_in_band = _spec_ok.all(1).float() * active
         metrics = torch.stack(
             (
                 off.mean(1) * active,
@@ -745,6 +748,9 @@ class HeaderBufferNetwork:
             self.q_load = torch.zeros_like(self.q_load)
 
         self._record(req, self.w + self.time)
+        _spec_ok = e.abs() <= self.spec[:, : self.c, 2]
+        self.last_spec_in_band_frac = _spec_ok.float().mean(1) * active
+        self.last_spec_all_in_band = _spec_ok.all(1).float() * active
         metrics = torch.stack(
             (
                 off.mean(1) * active,
@@ -1065,6 +1071,9 @@ class HeatExchangerRecycleNet:
             self.foul_target = self.foul_base * 0.65
 
         self._record(req, self.w + self.time)
+        _spec_ok = e.abs() <= self.spec[:, : self.c, 2]
+        self.last_spec_in_band_frac = _spec_ok.float().mean(1) * active
+        self.last_spec_all_in_band = _spec_ok.all(1).float() * active
         metrics = torch.stack(
             (
                 off.mean(1) * active,
@@ -1399,6 +1408,9 @@ class ParallelUtilityNetwork:
             self.demand_load = torch.zeros_like(self.demand_load)
 
         self._record(req, self.w + self.time)
+        _spec_ok = e.abs() <= self.spec[:, : self.c, 2]
+        self.last_spec_in_band_frac = _spec_ok.float().mean(1) * active
+        self.last_spec_all_in_band = _spec_ok.all(1).float() * active
         metrics = torch.stack(
             (
                 off.mean(1) * active,
@@ -1735,6 +1747,9 @@ class QualityInventoryNet:
             self.q_dist = torch.zeros_like(self.q_dist)
 
         self._record(req, self.w + self.time)
+        _spec_ok = e.abs() <= self.spec[:, : self.c, 2]
+        self.last_spec_in_band_frac = _spec_ok.float().mean(1) * active
+        self.last_spec_all_in_band = _spec_ok.all(1).float() * active
         metrics = torch.stack(
             (
                 off.mean(1) * active,

@@ -39,7 +39,9 @@ __all__ = [
     "shared_update",
     "offline_layer_replay_audit",
     "digest",
+    "digest_spec_delivery",
     "summarize_handover",
+    "summarize_spec_delivery",
     "summarize_fork_events",
 ]
 
@@ -378,6 +380,8 @@ def roll(
     events = torch.zeros(ng, t, 3, device=dev, dtype=torch.float32)
     # Uncompressed cost decomposition (#437): [raw_operating_cost, post_event_cost]
     cost_parts = torch.zeros(ng, t, 2, device=dev, dtype=torch.float32)
+    # Public per-channel spec-tolerance delivery (#448): [spec_in_band_frac, spec_all_in_band]
+    spec_band = torch.zeros(ng, t, 2, device=dev, dtype=torch.float32)
     dyn_spec = bool(getattr(env, "dynamic_spec", False))
     spec_tape: Optional[torch.Tensor] = (
         env.spec.new_empty(ng, t, c + m, env.spec.shape[-1]) if dyn_spec else None
@@ -468,6 +472,14 @@ def roll(
             raw_fallback = torch.nan_to_num(cost - post_fallback, nan=0.0, posinf=0.0, neginf=0.0).clamp_min(0.0) * active_f
             cost_parts[:, tick, 0] = raw_fallback.to(device=dev, dtype=torch.float32)
             cost_parts[:, tick, 1] = post_fallback.to(device=dev, dtype=torch.float32)
+        sb_frac = getattr(env, "last_spec_in_band_frac", None)
+        sb_all = getattr(env, "last_spec_all_in_band", None)
+        if sb_frac is not None and sb_all is not None:
+            spec_band[:, tick, 0] = sb_frac.to(device=dev, dtype=torch.float32)
+            spec_band[:, tick, 1] = sb_all.to(device=dev, dtype=torch.float32)
+        else:
+            spec_band[:, tick, 0] = metrics[:, 4].to(device=dev, dtype=torch.float32)
+            spec_band[:, tick, 1] = (metrics[:, 4] >= 0.999).to(device=dev, dtype=torch.float32)
         record[:, w + tick + 1] = env.snap
 
     return dict(
@@ -481,6 +493,7 @@ def roll(
         extra=extra,
         events=events,
         cost_parts=cost_parts,
+        spec_band=spec_band,
         cmd=actions,
         archive=archive,
         dt=env.dt,
@@ -1282,6 +1295,113 @@ def digest(
         recover_phys_s=recover_phys_s,
         started_live=sl_f,
         pre_dead=pre_dead_f,
+    )
+
+
+def digest_spec_delivery(
+    ep: dict[str, Any],
+    dt: Optional[Union[float, torch.Tensor]] = None,
+) -> dict[str, torch.Tensor]:
+    """Compute per-unit public spec-tolerance delivery & recovery tensors alongside legacy 0.15 (#448).
+
+    Strictly separates:
+      - `in_band_015`: legacy fixed-0.15 channel-mean fraction
+      - `spec_in_band`: per-channel mean fraction within public `spec[..., 2]` tolerance
+      - `spec_all_in_band`: fraction of ticks where ALL CVs simultaneously satisfy `spec[..., 2]`
+      - `spec_any4_after_switch`: 1 iff >= 4 consecutive all-CV-in-spec ticks occur in `t >= T // 2` without failure
+      - `spec_last4_in_band`: 1 iff the final 4 ticks are all-CV-in-spec without failure
+      - `spec_recovered`: 1 iff recovery window was hit without failure (separates unrecovered from T sentinel)
+      - `spec_recovery_steps`: recovery ticks on recovered units, `NaN` on failed/unrecovered units
+    """
+    x = ep["scores"].double().cpu()
+    ng, t = x.shape[:2]
+    s = x.sum(1)
+    t_safe = max(1, t)
+    win = min(4, max(1, t))
+    mid = t // 2
+
+    sb_raw = ep.get("spec_band")
+    if sb_raw is not None:
+        sb = sb_raw.detach().double().cpu()
+        sb_frac = sb[:, :, 0]
+        sb_all_bool = sb[:, :, 1] >= 0.999
+    else:
+        sb_frac = x[:, :, 5]
+        sb_all_bool = x[:, :, 5] >= 0.999
+
+    spec_rec_start = _first_in_band_run(sb_all_bool, 0, win)
+    if t >= 8:
+        spec_rec_mid = _first_in_band_run(sb_all_bool, mid, win)
+        spec_mid_upset = (spec_rec_start < float(mid)) & (~sb_all_bool[:, mid])
+        spec_rec_sent = torch.where(spec_mid_upset, spec_rec_mid, spec_rec_start)
+    else:
+        spec_rec_sent = spec_rec_start
+
+    failed_ep = s[:, 3] > 0.5
+    spec_recovered_bool = (spec_rec_sent < float(t)) & (~failed_ep)
+    spec_recovery_steps = torch.where(
+        spec_recovered_bool, spec_rec_sent, torch.full_like(spec_rec_sent, float("nan"))
+    )
+    ones = torch.ones(ng, dtype=torch.float64)
+    dt_vec = _resolve_dt_vec(dt if dt is not None else ep.get("dt"), ng, ones)
+    spec_recover_phys_s = spec_recovery_steps * dt_vec
+
+    if t >= win:
+        post_half = sb_all_bool[:, mid:] if t >= 2 * win else sb_all_bool
+        if post_half.shape[1] >= win:
+            spec_any4_sw = post_half.unfold(1, win, 1).all(dim=-1).any(dim=1) & (~failed_ep)
+        else:
+            spec_any4_sw = torch.zeros(ng, dtype=torch.bool)
+        spec_last4 = sb_all_bool[:, -win:].all(dim=1) & (~failed_ep)
+    else:
+        spec_any4_sw = torch.zeros(ng, dtype=torch.bool)
+        spec_last4 = torch.zeros(ng, dtype=torch.bool)
+
+    return dict(
+        trip=s[:, 3],
+        in_band_015=s[:, 5] / t_safe,
+        spec_in_band=sb_frac.sum(1) / t_safe,
+        spec_all_in_band=sb_all_bool.double().sum(1) / t_safe,
+        spec_any4_after_switch=spec_any4_sw.double(),
+        spec_last4_in_band=spec_last4.double(),
+        spec_recovered=spec_recovered_bool.double(),
+        spec_recovery_steps=spec_recovery_steps,
+        spec_recovery_steps_with_sentinel=spec_rec_sent,
+        spec_recover_phys_s=spec_recover_phys_s,
+    )
+
+
+def summarize_spec_delivery(
+    ep_or_spec: dict[str, Any],
+    dt: Optional[Union[float, torch.Tensor]] = None,
+) -> dict[str, Any]:
+    """Return strict JSON-safe summary of public spec-tolerance delivery & recovery (#448).
+
+    Accepts either an episode dict from `roll()` or the output of `digest_spec_delivery()`.
+    Strictly separates failed episodes, unrecovered live episodes, recovered hit-rate, and
+    mean recovery steps strictly over recovered episodes (never averaging T sentinels).
+    """
+    d = digest_spec_delivery(ep_or_spec, dt=dt) if "scores" in ep_or_spec else ep_or_spec
+    trip = d["trip"].double() > 0.5
+    ng = int(trip.numel())
+    n_failed = int(trip.sum().item())
+    rec = d["spec_recovered"].double() > 0.5
+    n_rec = int(rec.sum().item())
+    n_unrec_live = int(((~trip) & (~rec)).sum().item())
+    rec_steps = d["spec_recovery_steps"].double()
+    rec_mean = float(rec_steps[rec].mean().item()) if n_rec > 0 else None
+    return dict(
+        n_total=ng,
+        n_failed=n_failed,
+        n_recovered=n_rec,
+        n_unrecovered_live=n_unrec_live,
+        recovered_hit_rate=round(float(n_rec) / float(max(1, ng)), 6),
+        recovered_mean_steps=round(rec_mean, 4) if rec_mean is not None else None,
+        in_band_015_mean=round(float(d["in_band_015"].double().mean().item()), 6) if ng > 0 else None,
+        spec_in_band_mean=round(float(d["spec_in_band"].double().mean().item()), 6) if ng > 0 else None,
+        spec_all_in_band_mean=round(float(d["spec_all_in_band"].double().mean().item()), 6) if ng > 0 else None,
+        spec_any4_after_switch_n=int((d["spec_any4_after_switch"].double() > 0.5).sum().item()),
+        spec_last4_in_band_n=int((d["spec_last4_in_band"].double() > 0.5).sum().item()),
     )
 
 

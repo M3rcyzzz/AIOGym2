@@ -608,6 +608,9 @@ class Field:
                 self.mob = torch.ones_like(self.mob)
 
         self._record(req, self.w + t + 1)
+        _spec_ok = err.abs() <= self.spec[:, : self.c, 2]
+        self.last_spec_in_band_frac = _spec_ok.float().mean(1) * active
+        self.last_spec_all_in_band = _spec_ok.all(1).float() * active
         metrics = torch.stack(
             (
                 off.mean(1) * active,

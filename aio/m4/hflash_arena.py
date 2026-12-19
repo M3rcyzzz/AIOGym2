@@ -917,6 +917,8 @@ class HflashPretrainArena:
         cmd_span = (2.0 * du_cmd).sum(dim=1)
         iae_val = (e_trk.abs() + e_zon.abs()).sum(dim=1) / n_ctrl
         in_band_val = ((~out.outside).to(f32) * ctrl_mask).sum(dim=1) / n_ctrl
+        self.last_spec_in_band_frac = torch.nan_to_num(in_band_val * active, nan=0.0, posinf=0.0, neginf=0.0)
+        self.last_spec_all_in_band = (((~out.outside) | (ctrl_mask <= 0.5)).all(dim=1).to(f32)) * active
 
         metrics = torch.stack(
             (
