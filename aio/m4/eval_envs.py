@@ -272,13 +272,22 @@ class IndependentTanks:
             + 0.018 * ((old - self.q).abs() / self.rate).mean(1)
         )
         viol_vec = torch.maximum((0.12 - self.h).relu(), (self.h - 1.95).relu()) / 0.54
-        bad = ((self.h < 0.12) | (self.h > 1.95)).any(1)
+        num_fail_now = ~torch.isfinite(loss)
+        bad_proc = ((self.h < 0.12) | (self.h > 1.95)).any(1)
+        bad = bad_proc | num_fail_now
         trip = bad & (~prev_dead)
         self.dead = prev_dead | bad
         self.last_max_viol = viol_vec.amax(dim=1) * live
         self.last_any_viol = ((viol_vec > 0.0).any(dim=1) | bad) & (~prev_dead)
         self.last_econ_cost = torch.zeros_like(live)
-        cost = loss * live + 0.5 * trip.float() + 3.0 * self.dead.float()
+        raw_op = torch.nan_to_num(loss * live, nan=0.0, posinf=0.0, neginf=0.0).clamp_min(0.0)
+        post_ev = 0.5 * trip.float() + 3.0 * self.dead.float()
+        self.last_new_process_trip = (bad_proc & (~num_fail_now) & (~prev_dead)).float()
+        self.last_new_numeric_fail = (num_fail_now & (~prev_dead)).float()
+        self.last_new_auth_exit = torch.zeros_like(live)
+        self.last_raw_op_cost = raw_op
+        self.last_post_event_cost = post_ev
+        cost = loss * live + post_ev
         if t + 1 == (self.steps * 3) // 4:
             self.target = -0.45 * self.des
         self.time += 1
@@ -1239,12 +1248,22 @@ class CompressedAirHeaderPlant:
         comp_load = 0.5 * (self.a[:, :2] + 1.0)
         econ = (self.price[:, :2] * comp_load.square()).sum(dim=1) * tariff_mult * live * self.dt_scale
 
-        newtrip = any_trip & (~prev_dead)
-        self.dead = prev_dead | any_trip
-        self.hard_viol_trip = self.hard_viol_trip | any_trip | (peak_viol > 1e-6)
+        op_term = ((track_loss + viol_pen + act_loss) * self.dt_scale) * live + econ
+        num_fail_now = ~torch.isfinite(op_term)
+        bad_all = any_trip | num_fail_now
+        newtrip = bad_all & (~prev_dead)
+        self.dead = prev_dead | bad_all
+        self.hard_viol_trip = self.hard_viol_trip | bad_all | (peak_viol > 1e-6)
         self.last_max_viol = peak_viol * live
-        self.last_any_viol = ((peak_viol > 0.0) | any_trip) & (~prev_dead)
+        self.last_any_viol = ((peak_viol > 0.0) | bad_all) & (~prev_dead)
         self.last_econ_cost = econ
+        raw_op = torch.nan_to_num(op_term, nan=0.0, posinf=0.0, neginf=0.0).clamp_min(0.0)
+        post_ev = 0.5 * newtrip.float() + (self.dead.float() * 3.0) * self.dt_scale
+        self.last_new_process_trip = (any_trip & (~num_fail_now) & (~prev_dead)).float()
+        self.last_new_numeric_fail = (num_fail_now & (~prev_dead)).float()
+        self.last_new_auth_exit = torch.zeros_like(live)
+        self.last_raw_op_cost = raw_op
+        self.last_post_event_cost = post_ev
 
         cost = (
             ((track_loss + viol_pen + act_loss) * self.dt_scale) * live
@@ -1468,14 +1487,24 @@ class ColinearOutageRig:
         self.a = u
         z = torch.zeros_like(err)
         viol = (self.y[:, 0].abs() - 2.2).relu()
-        trip = self.y[:, 0].abs() > 2.6
-        newtrip = trip & (~self.dead)
-        self.dead = self.dead | trip
+        dist_sum = du_abs.sum(dim=1)
+        prev_dead = self.dead
+        raw_op_val = err.square() + 0.02 * (dist_sum / 0.22).square() + 0.018 * (dist_sum / 0.22)
+        num_fail_now = ~torch.isfinite(raw_op_val)
+        trip_proc = self.y[:, 0].abs() > 2.6
+        trip = trip_proc | num_fail_now
+        newtrip = trip & (~prev_dead)
+        self.dead = prev_dead | trip
         self.last_max_viol = viol
         self.last_any_viol = (viol > 0.0) | trip
         self.last_econ_cost = z
-        dist_sum = du_abs.sum(dim=1)
-        cost = err.square() + 0.02 * (dist_sum / 0.22).square() + 0.018 * (dist_sum / 0.22) + 0.5 * newtrip.float() + 3.0 * self.dead.float()
+        post_ev = 0.5 * newtrip.float() + 3.0 * self.dead.float()
+        self.last_new_process_trip = (trip_proc & (~num_fail_now) & (~prev_dead)).float()
+        self.last_new_numeric_fail = (num_fail_now & (~prev_dead)).float()
+        self.last_new_auth_exit = torch.zeros_like(err)
+        self.last_raw_op_cost = torch.nan_to_num(raw_op_val, nan=0.0, posinf=0.0, neginf=0.0).clamp_min(0.0)
+        self.last_post_event_cost = post_ev
+        cost = raw_op_val + post_ev
         metrics = torch.stack((err, dist_sum, newtrip.float(), (~self.dead).float(), (err <= 0.15).float(), dist_sum), dim=-1)
         return cost, metrics
 

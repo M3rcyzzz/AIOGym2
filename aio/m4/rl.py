@@ -23,15 +23,165 @@ import torch
 from aio.m4.core import decode, fast_inputs
 
 __all__ = [
+    "OBJECTIVE_MODES",
+    "DEFAULT_FAMILY_RISK_BUDGETS",
+    "clopper_pearson_upper",
+    "resolve_family_risk_budget",
+    "check_family_risk_budgets",
     "amp_mode",
     "materialize",
     "roll",
+    "objective_episode_costs",
     "advantages",
     "segment",
     "update",
     "shared_update",
     "digest",
+    "summarize_handover",
+    "summarize_fork_events",
 ]
+
+OBJECTIVE_MODES: tuple[str, ...] = ("scalar", "constrained", "bounded_lex")
+
+# Pre-specified per-family unplanned event-rate risk budgets (#437):
+# candidates exceeding any family budget fail qualification regardless of scalar J.
+DEFAULT_FAMILY_RISK_BUDGETS: dict[str, float] = {
+    "single_loop": 0.01,
+    "mimo": 0.02,
+    "direct_sp_anomaly": 0.02,
+    "calm_confound": 0.02,
+    "econ_quality": 0.02,
+    "compositional": 0.05,
+    "hflash_mech": 0.05,
+    "handover_audit": 0.05,
+    "default": 0.05,
+}
+
+
+def resolve_family_risk_budget(
+    family: str,
+    override: Optional[float] = None,
+    budgets: Optional[dict[str, float]] = None,
+) -> float:
+    """Resolve the pre-specified unplanned-event risk budget for a process family."""
+    if override is not None:
+        val = float(override)
+        if not math.isfinite(val) or val < 0.0 or val > 1.0:
+            raise ValueError(f"risk budget override must be in [0, 1], got {override!r}")
+        return val
+    table = DEFAULT_FAMILY_RISK_BUDGETS if budgets is None else budgets
+    if family in table:
+        return float(table[family])
+    return float(table.get("default", DEFAULT_FAMILY_RISK_BUDGETS["default"]))
+
+
+def clopper_pearson_upper(k: int, n: int, conf: float = 0.95) -> Optional[float]:
+    """Exact one-sided Clopper-Pearson upper confidence bound for k events in n trials (#439)."""
+    n_i = int(n)
+    k_i = int(k)
+    if n_i <= 0:
+        return None
+    if k_i <= 0:
+        return float(1.0 - (1.0 - float(conf)) ** (1.0 / float(n_i)))
+    if k_i >= n_i:
+        return 1.0
+    try:
+        from scipy.stats import beta as _sp_beta
+
+        return float(_sp_beta.ppf(float(conf), k_i + 1, n_i - k_i))
+    except Exception:
+        # Exact binomial CDF bisection fallback: solve P(Bin(n, p) <= k) = 1 - conf.
+        alpha = 1.0 - float(conf)
+        lo, hi = float(k_i) / float(n_i), 1.0
+        for _ in range(60):
+            mid = 0.5 * (lo + hi)
+            log_p = math.log(max(mid, 1e-300))
+            log_q = math.log(max(1.0 - mid, 1e-300))
+            cdf = 0.0
+            for j in range(k_i + 1):
+                lc = math.lgamma(n_i + 1) - math.lgamma(j + 1) - math.lgamma(n_i - j + 1)
+                cdf += math.exp(lc + j * log_p + (n_i - j) * log_q)
+            if cdf > alpha:
+                lo = mid
+            else:
+                hi = mid
+        return float(hi)
+
+
+def check_family_risk_budgets(
+    family_stats: dict[str, dict[str, Any]],
+    budgets: Optional[dict[str, float]] = None,
+    override: Optional[float] = None,
+) -> dict[str, Any]:
+    """Check started-live unplanned event rates per process family against risk budgets (#437/#439).
+
+    Strictly enforces:
+      - Non-finite metrics or rate > budget => `FAIL` (`passed=False`).
+      - Zero valid started-live samples (`n_started_live <= 0`) => `MISSING` (`passed=False`),
+        never silently treated as passing evidence.
+      - Reports exact integer counts (`n_started_live`, `n_events`, `events_process_trip`,
+        `events_numeric_fail`), micro-pooled `unplanned_event_rate`, optional `macro_mean_rate`,
+        and exact one-sided 95% Clopper-Pearson upper bound (`ci95_upper_bound`) separately so
+        finite-sample uncertainty is never conflated with the observed sample rate.
+    """
+    rows: dict[str, dict[str, Any]] = {}
+    failed: list[str] = []
+    missing: list[str] = []
+    for fam, st in sorted(family_stats.items()):
+        n_live = int(round(float(st.get("n_started_live", 0))))
+        n_pt = int(round(float(st.get("events_process_trip", 0))))
+        n_nf = int(round(float(st.get("events_numeric_fail", 0))))
+        n_ev = n_pt + n_nf
+        all_finite = bool(st.get("all_finite", True))
+        budget = resolve_family_risk_budget(fam, override=override, budgets=budgets)
+        raw_rate = st.get("unplanned_event_rate_started_live")
+        if raw_rate is not None:
+            rate = float(raw_rate)
+        elif n_live > 0:
+            rate = float(n_ev) / float(n_live)
+        else:
+            rate = float("nan")
+
+        case_rates = st.get("case_rates")
+        macro_rate: Optional[float] = None
+        if isinstance(case_rates, (list, tuple)) and len(case_rates) > 0:
+            if all(math.isfinite(float(x)) for x in case_rates):
+                macro_rate = float(sum(float(x) for x in case_rates) / len(case_rates))
+            else:
+                all_finite = False
+
+        if (not all_finite) or (n_live > 0 and not math.isfinite(rate)) or (raw_rate is not None and not math.isfinite(rate)):
+            status = "FAIL"
+            failed.append(fam)
+        elif n_live <= 0:
+            status = "MISSING"
+            missing.append(fam)
+        elif rate > budget + 1e-12:
+            status = "FAIL"
+            failed.append(fam)
+        else:
+            status = "PASS"
+
+        ci95_up = clopper_pearson_upper(n_ev, n_live, 0.95) if n_live > 0 else None
+        rows[fam] = dict(
+            n_started_live=n_live,
+            n_events=n_ev,
+            events_process_trip=n_pt,
+            events_numeric_fail=n_nf,
+            unplanned_event_rate=round(rate, 6) if math.isfinite(rate) else None,
+            macro_mean_rate=round(macro_rate, 6) if macro_rate is not None else None,
+            ci95_upper_bound=round(ci95_up, 6) if ci95_up is not None else None,
+            risk_budget=round(budget, 6),
+            all_finite=bool(all_finite),
+            status=status,
+            passed=(status == "PASS"),
+        )
+    return dict(
+        passed=(len(failed) == 0 and len(missing) == 0 and len(rows) > 0),
+        failed_families=failed,
+        missing_families=missing,
+        families=rows,
+    )
 
 
 def _device_type(device: Any) -> str:
@@ -111,6 +261,10 @@ def roll(
     mu0 = torch.empty_like(noise)
     scores = record.new_empty(ng, t, 7)
     extra = torch.zeros(ng, t, 3, device=dev, dtype=torch.float32)
+    # Explicit per-tick event taxonomy (#437): [process_trip, numeric_fail, auth_safe_exit]
+    events = torch.zeros(ng, t, 3, device=dev, dtype=torch.float32)
+    # Uncompressed cost decomposition (#437): [raw_operating_cost, post_event_cost]
+    cost_parts = torch.zeros(ng, t, 2, device=dev, dtype=torch.float32)
     dyn_spec = bool(getattr(env, "dynamic_spec", False))
     spec_tape: Optional[torch.Tensor] = (
         env.spec.new_empty(ng, t, c + m, env.spec.shape[-1]) if dyn_spec else None
@@ -174,6 +328,33 @@ def roll(
         ec = getattr(env, "last_econ_cost", None)
         if ec is not None:
             extra[:, tick, 2] = ec
+        ev_pt = getattr(env, "last_new_process_trip", None)
+        ev_nf = getattr(env, "last_new_numeric_fail", None)
+        ev_ae = getattr(env, "last_new_auth_exit", None)
+        if ev_pt is not None and ev_nf is not None:
+            events[:, tick, 0] = ev_pt.to(device=dev, dtype=torch.float32)
+            events[:, tick, 1] = ev_nf.to(device=dev, dtype=torch.float32)
+            if ev_ae is not None:
+                events[:, tick, 2] = ev_ae.to(device=dev, dtype=torch.float32)
+        else:
+            active_f = metrics[:, 3]
+            num_f = (~torch.isfinite(cost)) & (active_f > 0.5)
+            proc_t = (metrics[:, 2] > 0.5) & (~num_f)
+            events[:, tick, 0] = proc_t.to(device=dev, dtype=torch.float32)
+            events[:, tick, 1] = num_f.to(device=dev, dtype=torch.float32)
+        raw_op = getattr(env, "last_raw_op_cost", None)
+        post_ev = getattr(env, "last_post_event_cost", None)
+        if raw_op is not None and post_ev is not None:
+            cost_parts[:, tick, 0] = raw_op.to(device=dev, dtype=torch.float32)
+            cost_parts[:, tick, 1] = post_ev.to(device=dev, dtype=torch.float32)
+        else:
+            active_f = metrics[:, 3]
+            newtrip_f = metrics[:, 2]
+            dead_after = (active_f <= 0.5) | (newtrip_f > 0.5)
+            post_fallback = 0.5 * newtrip_f + 3.0 * dead_after.to(dtype=cost.dtype)
+            raw_fallback = torch.nan_to_num(cost - post_fallback, nan=0.0, posinf=0.0, neginf=0.0).clamp_min(0.0) * active_f
+            cost_parts[:, tick, 0] = raw_fallback.to(device=dev, dtype=torch.float32)
+            cost_parts[:, tick, 1] = post_fallback.to(device=dev, dtype=torch.float32)
         record[:, w + tick + 1] = env.snap
 
     return dict(
@@ -185,6 +366,8 @@ def roll(
         mu=mu0,
         scores=scores,
         extra=extra,
+        events=events,
+        cost_parts=cost_parts,
         cmd=actions,
         archive=archive,
         dt=env.dt,
@@ -198,21 +381,138 @@ def roll(
     )
 
 
+def _unplanned_event_tensor(ep: dict[str, Any]) -> torch.Tensor:
+    """Return `(ng, T)` binary indicator on exact first unplanned failure tick (started-live only).
+
+    Strictly separates unplanned failures (`process_trip | numeric_fail`) from pre-handover dead
+    orders (`~started_live`) and explicit authorized safe exits (`events[:, :, 2]`).
+    """
+    scores = ep["scores"]
+    ng, t = scores.shape[:2]
+    dev, dtype = scores.device, scores.dtype
+    sl = ep.get("started_live")
+    if sl is not None:
+        sl_f = sl.to(device=dev, dtype=dtype).reshape(ng, 1)
+    else:
+        sl_f = torch.ones((ng, 1), device=dev, dtype=dtype)
+    ev_arr = ep.get("events")
+    if ev_arr is not None:
+        ev = (ev_arr[:, :, 0] + ev_arr[:, :, 1]).to(device=dev, dtype=dtype).clamp(0.0, 1.0)
+    else:
+        ev = scores[:, :, 3].to(device=dev, dtype=dtype).clamp(0.0, 1.0)
+    return ev * sl_f
+
+
+def _dt_scale_col(ep: dict[str, Any], ng: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    dt_v = ep.get("dt")
+    dt_nom_v = ep.get("dt_nom")
+    if dt_v is None or dt_nom_v is None:
+        return torch.ones((ng, 1), device=device, dtype=dtype)
+    dt_t = torch.as_tensor(dt_v, device=device, dtype=dtype).reshape(-1)
+    nom_t = torch.as_tensor(dt_nom_v, device=device, dtype=dtype).reshape(-1)
+    if dt_t.numel() == 1:
+        dt_t = dt_t.expand(ng)
+    elif dt_t.numel() != ng and ng % dt_t.numel() == 0:
+        dt_t = dt_t.repeat_interleave(ng // dt_t.numel())
+    if nom_t.numel() == 1:
+        nom_t = nom_t.expand(ng)
+    elif nom_t.numel() != ng and ng % nom_t.numel() == 0:
+        nom_t = nom_t.repeat_interleave(ng // nom_t.numel())
+    return (dt_t / nom_t.clamp_min(1e-12)).clamp_min(1e-6).reshape(ng, 1)
+
+
+def _bounded_lex_cost_stream(
+    ep: dict[str, Any],
+    bounded_bmax: float = 2.0,
+    failure_tier: Optional[float] = None,
+) -> torch.Tensor:
+    """Compute bounded operating cost + separate failure tier stream (#437 option 3).
+
+    Every surviving trajectory strictly satisfies `sum_{k=t}^{T-1} c_lex[k] < (T - t) * B * dt_scale`,
+    while every unplanned failure at `t_ev >= t` pays `failure_tier * T * dt_scale` plus
+    `(T - t_ev) * B * dt_scale` plus bounded pre-failure operating cost. When
+    `failure_tier >= bounded_bmax` (the default), NO tripped/failed trajectory can ever obtain a
+    lower objective or better return-to-go than ANY surviving sibling on any plant or disturbance.
+    NOTE: bounding operating cost alters raw expected-cost optimization (`E[b(x)] != E[x]`);
+    always report uncompressed `ep['scores'][:, :, 0]` (`raw J`), travel, and post-event cost.
+    """
+    bmax = float(bounded_bmax)
+    if not math.isfinite(bmax) or bmax <= 0.0:
+        raise ValueError(f"bounded_bmax must be finite and > 0, got {bounded_bmax!r}")
+    ft = bmax if failure_tier is None else float(failure_tier)
+    if not math.isfinite(ft) or ft < 0.0:
+        raise ValueError(f"failure_tier must be finite and >= 0, got {failure_tier!r}")
+    scores = ep["scores"]
+    ng, t = scores.shape[:2]
+    dev, dtype = scores.device, scores.dtype
+    dt_scale = _dt_scale_col(ep, ng, dev, dtype)
+    b_lim = bmax * dt_scale  # (ng, 1)
+    cp = ep.get("cost_parts")
+    if cp is not None:
+        raw_op = cp[:, :, 0].to(device=dev, dtype=dtype).clamp_min(0.0)
+    else:
+        active_f = scores[:, :, 4]
+        newtrip_f = scores[:, :, 3]
+        dead_after = (active_f <= 0.5) | (newtrip_f > 0.5)
+        post_ev = 0.5 * newtrip_f + 3.0 * dead_after.to(dtype=dtype) * dt_scale
+        raw_op = torch.nan_to_num(scores[:, :, 0] - post_ev, nan=0.0, posinf=0.0, neginf=0.0).clamp_min(0.0) * active_f
+    b_op = (b_lim * raw_op) / (b_lim + raw_op)
+    active = scores[:, :, 4].to(device=dev, dtype=dtype)
+    ev = _unplanned_event_tensor(ep)
+    dead_after_ev = ev.cumsum(dim=1).clamp(0.0, 1.0)
+    m_ep = ft * float(t) * dt_scale
+    return b_op * active + ev * m_ep + dead_after_ev * b_lim
+
+
+def objective_episode_costs(
+    ep: dict[str, Any],
+    *,
+    objective_mode: str = "scalar",
+    event_lambda: float = 0.0,
+    bounded_bmax: float = 2.0,
+    failure_tier: Optional[float] = None,
+) -> torch.Tensor:
+    """Return `(ng,)` per-trajectory scalar objective values used by `objective_mode`."""
+    if objective_mode not in OBJECTIVE_MODES:
+        raise ValueError(f"Unsupported objective_mode: {objective_mode!r}; expected one of {OBJECTIVE_MODES}")
+    c = ep["scores"][:, :, 0]
+    if objective_mode == "scalar":
+        return c.mean(dim=1)
+    if objective_mode == "constrained":
+        lam = float(event_lambda)
+        if not math.isfinite(lam) or lam < 0.0:
+            raise ValueError(f"event_lambda must be finite and >= 0, got {event_lambda!r}")
+        ev_ep = _unplanned_event_tensor(ep).sum(dim=1).clamp(0.0, 1.0)
+        return c.mean(dim=1) + lam * ev_ep
+    c_lex = _bounded_lex_cost_stream(ep, bounded_bmax=bounded_bmax, failure_tier=failure_tier)
+    return c_lex.mean(dim=1)
+
+
 def advantages(
     ep: dict[str, Any],
     cvar_q: Optional[float] = None,
     cvar_coef: float = 0.0,
+    objective_mode: str = "scalar",
+    event_lambda: float = 0.0,
+    bounded_bmax: float = 2.0,
+    failure_tier: Optional[float] = None,
 ) -> torch.Tensor:
     """Exact unbiased Leave-One-Out (RLOO) advantages across sibling forks.
 
-    R_{g,t} = -sum_{k=t}^{T-1} c_{g,k}
-    When frozen-threshold CVaR tail weighting is enabled (`cvar_q is not None` and `cvar_coef > 0`),
-    adds the terminal tail penalty `-T * cvar_coef * relu(episode_J - cvar_q)` to every return-to-go
-    BEFORE exact LOO subtraction (preserving exact unbiasedness for `J + cvar_coef * relu(J - cvar_q)`
-    since `_score_coeff` divides by `T` and `cvar_q` is independent of the current batch).
-    A_{g,t} = R_{g,t} - (1 / (G - 1)) * sum_{h != g} R_{h,t}
+    Supports three explicit training objectives (#437):
+      - `scalar`: original single-stream scalar cost `R_{g,t} = -sum_{k=t}^{T-1} c_{g,k}` with
+        optional frozen-threshold CVaR tail penalty.
+      - `constrained`: separates business cost LOO advantage from a once-per-order unplanned-event
+        indicator (`process_trip | numeric_fail`) with its own sibling LOO baseline applied strictly
+        to valid pre-failure actions (`t <= t_ev`), combined as `A_bus + (event_lambda * T) * A_ev`.
+        Preserves exact unbiased policy gradient for `E[J_bus] + lambda * P(unplanned_event)`.
+      - `bounded_lex`: maps live operating cost through smooth strictly-bounded `B * x / (B + x)`
+        and adds a separate failure tier (`failure_tier * T * dt_scale`) on unplanned events so no
+        tripped/failed branch can ever outrank a surviving sibling (`0` mixed-group inversions).
     No per-group std normalization and no self-subtraction.
     """
+    if objective_mode not in OBJECTIVE_MODES:
+        raise ValueError(f"Unsupported objective_mode: {objective_mode!r}; expected one of {OBJECTIVE_MODES}")
     g = int(ep["groups"])
     if g < 2:
         raise ValueError("RLOO requires groups >= 2 independent action sequences")
@@ -222,17 +522,41 @@ def advantages(
     c = ep["scores"][:, :, 0]
     if c.shape[0] % g != 0:
         raise ValueError(f"Trajectory count {c.shape[0]} not divisible by groups {g}")
-    returns = -c.flip(1).cumsum(1).flip(1)
+
+    if objective_mode == "bounded_lex":
+        stream = _bounded_lex_cost_stream(ep, bounded_bmax=bounded_bmax, failure_tier=failure_tier)
+    else:
+        stream = c
+
+    returns = -stream.flip(1).cumsum(1).flip(1)
     if cvar_q is not None and coef > 0.0:
         q_val = float(cvar_q)
         if not math.isfinite(q_val):
             raise ValueError(f"cvar_q must be finite when enabled, got {cvar_q!r}")
-        ep_j = c.mean(dim=1)
-        tail_pen = coef * (ep_j - q_val).relu() * float(c.shape[1])
+        ep_j = stream.mean(dim=1)
+        tail_pen = coef * (ep_j - q_val).relu() * float(stream.shape[1])
         returns = returns - tail_pen[:, None]
-    returns = returns.reshape(-1, g, c.shape[1])
-    other = (returns.sum(1, keepdim=True) - returns) / (g - 1)
-    return (returns - other).reshape_as(c)
+    returns_g = returns.reshape(-1, g, stream.shape[1])
+    other = (returns_g.sum(1, keepdim=True) - returns_g) / (g - 1)
+    adv = (returns_g - other).reshape_as(stream)
+
+    if objective_mode == "constrained":
+        lam = float(event_lambda)
+        if not math.isfinite(lam) or lam < 0.0:
+            raise ValueError(f"event_lambda must be finite and >= 0, got {event_lambda!r}")
+        if lam > 0.0:
+            t_len = stream.shape[1]
+            ev = _unplanned_event_tensor(ep)
+            # Causal future-event return-to-go: 1 on all ticks t <= t_ev, 0 after t_ev or if survived.
+            ev_rem = ev.flip(1).cumsum(1).flip(1).clamp(0.0, 1.0)
+            # Episode-level sibling event baseline (strictly independent of branch g's actions).
+            ev_ep = ev_rem[:, 0]
+            ev_ep_g = (-ev_ep).reshape(-1, g, 1)
+            other_ev = (ev_ep_g.sum(1, keepdim=True) - ev_ep_g) / (g - 1)
+            active_mask = ep["scores"][:, :, 4].to(device=stream.device, dtype=stream.dtype)
+            adv_ev = (((-ev_rem).reshape(-1, g, t_len) - other_ev).reshape_as(stream)) * active_mask
+            adv = adv + (lam * float(t_len)) * adv_ev
+    return adv
 
 
 def _score_coeff(ep: dict[str, Any], adv: torch.Tensor) -> torch.Tensor:
@@ -306,6 +630,10 @@ def update(
     model_fn: Optional[Callable[..., torch.Tensor]] = None,
     cvar_q: Optional[float] = None,
     cvar_coef: float = 0.0,
+    objective_mode: str = "scalar",
+    event_lambda: float = 0.0,
+    bounded_bmax: float = 2.0,
+    failure_tier: Optional[float] = None,
 ) -> torch.Tensor:
     """Standard chunked replay policy gradient at the exact behavior weights (no PPO epochs)."""
     cfg = net.cfg
@@ -319,7 +647,15 @@ def update(
     c = ep["prior"].shape[1]
     dev = scores.device
     amp_on = bool(amp and _device_type(dev) == "cuda")
-    adv = advantages(ep, cvar_q=cvar_q, cvar_coef=cvar_coef)
+    adv = advantages(
+        ep,
+        cvar_q=cvar_q,
+        cvar_coef=cvar_coef,
+        objective_mode=objective_mode,
+        event_lambda=event_lambda,
+        bounded_bmax=bounded_bmax,
+        failure_tier=failure_tier,
+    )
     # Score wrt latent Gaussian mean is eps/sigma. Tanh, deadband, interlocks, quantization and
     # trips are part of the environment mapping. Never evaluate density at a clipped valve position.
     coeff = _score_coeff(ep, adv)
@@ -394,6 +730,10 @@ def shared_update(
     model_fn: Optional[Callable[..., torch.Tensor]] = None,
     cvar_q: Optional[float] = None,
     cvar_coef: float = 0.0,
+    objective_mode: str = "scalar",
+    event_lambda: float = 0.0,
+    bounded_bmax: float = 2.0,
+    failure_tier: Optional[float] = None,
 ) -> torch.Tensor:
     """Single-VJP shared-archive policy gradient; mathematically identical to `update`.
 
@@ -412,6 +752,10 @@ def shared_update(
             model_fn=None,
             cvar_q=cvar_q,
             cvar_coef=cvar_coef,
+            objective_mode=objective_mode,
+            event_lambda=event_lambda,
+            bounded_bmax=bounded_bmax,
+            failure_tier=failure_tier,
         )
 
     fn = model_fn or segment
@@ -425,7 +769,15 @@ def shared_update(
     c = ep["prior"].shape[1]
     dev = scores.device
     amp_on = bool(amp and _device_type(dev) == "cuda")
-    adv = advantages(ep, cvar_q=cvar_q, cvar_coef=cvar_coef)
+    adv = advantages(
+        ep,
+        cvar_q=cvar_q,
+        cvar_coef=cvar_coef,
+        objective_mode=objective_mode,
+        event_lambda=event_lambda,
+        bounded_bmax=bounded_bmax,
+        failure_tier=failure_tier,
+    )
     coeff = _score_coeff(ep, adv)
     hold = int(ep.get("noise_hold", 1))
 
@@ -651,4 +1003,165 @@ def summarize_handover(d: dict[str, torch.Tensor]) -> dict[str, float]:
         J_started_live=float(j[sl].mean().item()) if n_sl > 0 else float("nan"),
         trip_rate_all=float(trip.mean().item()) if ng > 0 else float("nan"),
         trip_rate_started_live=float(trip[sl].mean().item()) if n_sl > 0 else float("nan"),
+    )
+
+
+def summarize_fork_events(
+    ep: dict[str, Any],
+    *,
+    objective_mode: str = "scalar",
+    event_lambda: float = 0.0,
+    bounded_bmax: float = 2.0,
+    failure_tier: Optional[float] = None,
+) -> dict[str, Any]:
+    """Read-only batch event taxonomy & mixed-fork ranking-inversion diagnostics (#437).
+
+    Always reports uncompressed raw `J`, operating cost, and post-event loss separately from any
+    transformed training objective (`objective_mode`), and strictly distinguishes:
+      - `pre_dead` (`infeasible_at_start`, dead before handover)
+      - `process_trip` (interlock / safety trip after handover)
+      - `numeric_fail` (solver / non-finite numerical failure after handover)
+      - `auth_safe_exit` (explicit authorized safe shutdown)
+      - `survived` (completed full horizon without any of the above)
+    """
+    scores = ep["scores"].detach().double().cpu()
+    ng, t = scores.shape[:2]
+    g = max(1, int(ep.get("groups", 1)))
+    if ng % g != 0:
+        g = 1
+    b = ng // g
+
+    sl_raw = ep.get("started_live")
+    if sl_raw is not None:
+        sl = sl_raw.detach().cpu().to(dtype=torch.bool).reshape(ng)
+    else:
+        sl = torch.ones(ng, dtype=torch.bool)
+
+    ev_raw = ep.get("events")
+    if ev_raw is not None:
+        ev3 = ev_raw.detach().double().cpu()
+        proc_t = (ev3[:, :, 0] > 0.5) & sl[:, None]
+        num_f = (ev3[:, :, 1] > 0.5) & sl[:, None]
+        auth_e = (ev3[:, :, 2] > 0.5) & sl[:, None]
+    else:
+        proc_t = (scores[:, :, 3] > 0.5) & sl[:, None]
+        num_f = torch.zeros_like(proc_t)
+        auth_e = torch.zeros_like(proc_t)
+
+    any_ev = proc_t | num_f | auth_e
+    has_ev = any_ev.any(dim=1)
+    first_tick = torch.where(has_ev, any_ev.to(torch.long).argmax(dim=1), torch.full((ng,), t, dtype=torch.long))
+    # First-event reason per trajectory (mutually exclusive):
+    # priority on identical tick: numeric_fail > process_trip > auth_safe_exit.
+    t_idx = first_tick.clamp(0, max(0, t - 1))
+    row_ix = torch.arange(ng, dtype=torch.long)
+    at_first_nf = has_ev & num_f[row_ix, t_idx] if t > 0 else torch.zeros(ng, dtype=torch.bool)
+    at_first_pt = has_ev & (~at_first_nf) & proc_t[row_ix, t_idx] if t > 0 else torch.zeros(ng, dtype=torch.bool)
+    at_first_ae = has_ev & (~at_first_nf) & (~at_first_pt) & auth_e[row_ix, t_idx] if t > 0 else torch.zeros(ng, dtype=torch.bool)
+    unplanned = at_first_nf | at_first_pt
+
+    n_pre_dead = int((~sl).sum().item())
+    n_sl = int(sl.sum().item())
+    n_pt = int(at_first_pt.sum().item())
+    n_nf = int(at_first_nf.sum().item())
+    n_ae = int(at_first_ae.sum().item())
+    n_surv = int((sl & (~has_ev)).sum().item())
+
+    ev_ticks = first_tick[has_ev].double()
+    first_ev_tick_mean = float(ev_ticks.mean().item()) if ev_ticks.numel() > 0 else None
+
+    # Uncompressed cost decomposition (always reported regardless of objective_mode).
+    raw_c = scores[:, :, 0]
+    raw_j = raw_c.mean(dim=1)
+    cp_raw = ep.get("cost_parts")
+    if cp_raw is not None:
+        cp = cp_raw.detach().double().cpu()
+        raw_op_j = cp[:, :, 0].mean(dim=1)
+        raw_post_j = cp[:, :, 1].mean(dim=1)
+    else:
+        active_f = scores[:, :, 4]
+        newtrip_f = scores[:, :, 3]
+        dead_after = (active_f <= 0.5) | (newtrip_f > 0.5)
+        post_c = 0.5 * newtrip_f + 3.0 * dead_after.double()
+        op_c = (raw_c - post_c).clamp_min(0.0) * active_f
+        raw_op_j = op_c.mean(dim=1)
+        raw_post_j = post_c.mean(dim=1)
+
+    j_obj = objective_episode_costs(
+        ep,
+        objective_mode=objective_mode,
+        event_lambda=event_lambda,
+        bounded_bmax=bounded_bmax,
+        failure_tier=failure_tier,
+    ).detach().double().cpu()
+
+    # Fork-group breakdown (B groups of G sibling trajectories).
+    sl_g = sl.view(b, g)
+    grp_live = sl_g.all(dim=1)
+    unp_g = unplanned.view(b, g)
+    has_any_unp = unp_g.any(dim=1)
+    all_unp = unp_g.all(dim=1)
+    grp_all_live = grp_live & (~has_any_unp)
+    grp_all_ended = grp_live & all_unp
+    grp_mixed = grp_live & has_any_unp & (~all_unp) if g >= 2 else torch.zeros(b, dtype=torch.bool)
+
+    raw_j_g = raw_j.view(b, g)
+    j_obj_g = j_obj.view(b, g)
+    raw_c_g = raw_c.view(b, g, t)
+    ft_g = first_tick.view(b, g)
+
+    mixed_lowest_j = 0
+    mixed_costlier_pre = 0
+    mixed_lowest_obj = 0
+    if bool(grp_mixed.any()):
+        live_min_j = raw_j_g.masked_fill(unp_g, float("inf")).amin(dim=1)
+        end_min_j = raw_j_g.masked_fill(~unp_g, float("inf")).amin(dim=1)
+        inv_j = grp_mixed & (end_min_j < live_min_j)
+        mixed_lowest_j = int(inv_j.sum().item())
+
+        live_min_obj = j_obj_g.masked_fill(unp_g, float("inf")).amin(dim=1)
+        end_min_obj = j_obj_g.masked_fill(~unp_g, float("inf")).amin(dim=1)
+        inv_obj = grp_mixed & (end_min_obj < live_min_obj)
+        mixed_lowest_obj = int(inv_obj.sum().item())
+
+        for bi in inv_j.nonzero(as_tuple=False).flatten().tolist():
+            k_win = int(raw_j_g[bi].masked_fill(~unp_g[bi], float("inf")).argmin().item())
+            k_best_live = int(raw_j_g[bi].masked_fill(unp_g[bi], float("inf")).argmin().item())
+            ti = int(ft_g[bi, k_win].item())
+            if ti > 0 and float(raw_c_g[bi, k_win, :ti].sum().item()) > float(raw_c_g[bi, k_best_live, :ti].sum().item()):
+                mixed_costlier_pre += 1
+
+    n_mixed = int(grp_mixed.sum().item())
+    n_unplanned = n_pt + n_nf
+    return dict(
+        groups_total=int(b),
+        groups_started_live=int(grp_live.sum().item()),
+        groups_pre_dead=int((~grp_live).sum().item()),
+        groups_all_live=int(grp_all_live.sum().item()),
+        groups_all_ended=int(grp_all_ended.sum().item()),
+        groups_mixed=n_mixed,
+        mixed_ended_lowest_J=mixed_lowest_j,
+        mixed_ended_lowest_J_rate=(float(mixed_lowest_j) / float(n_mixed)) if n_mixed > 0 else None,
+        mixed_ended_costlier_pre_event=mixed_costlier_pre,
+        mixed_ended_lowest_obj=mixed_lowest_obj,
+        mixed_ended_lowest_obj_rate=(float(mixed_lowest_obj) / float(n_mixed)) if n_mixed > 0 else None,
+        n_started_live=n_sl,
+        events_process_trip=n_pt,
+        events_numeric_fail=n_nf,
+        events_auth_safe_exit=n_ae,
+        events_pre_dead=n_pre_dead,
+        events_survived=n_surv,
+        unplanned_event_rate_started_live=(float(n_unplanned) / float(n_sl)) if n_sl > 0 else None,
+        first_event_tick_mean=first_ev_tick_mean,
+        first_event_reason_counts=dict(
+            survived=n_surv,
+            pre_dead=n_pre_dead,
+            process_trip=n_pt,
+            numeric_fail=n_nf,
+            auth_safe_exit=n_ae,
+        ),
+        raw_J_started_live=float(raw_j[sl].mean().item()) if n_sl > 0 else None,
+        raw_op_cost_started_live=float(raw_op_j[sl].mean().item()) if n_sl > 0 else None,
+        raw_post_event_cost_started_live=float(raw_post_j[sl].mean().item()) if n_sl > 0 else None,
+        objective_J_started_live=float(j_obj[sl].mean().item()) if n_sl > 0 else None,
     )

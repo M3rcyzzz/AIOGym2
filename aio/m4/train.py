@@ -51,7 +51,19 @@ from aio.m4.eval_envs import (
     hold_policy,
     make_eval_env,
 )
-from aio.m4.rl import digest, roll, segment, shared_update, summarize_handover, update
+from aio.m4.rl import (
+    DEFAULT_FAMILY_RISK_BUDGETS,
+    OBJECTIVE_MODES,
+    check_family_risk_budgets,
+    digest,
+    resolve_family_risk_budget,
+    roll,
+    segment,
+    shared_update,
+    summarize_fork_events,
+    summarize_handover,
+    update,
+)
 
 
 def source_id() -> str:
@@ -760,6 +772,48 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional frozen-dev CVaR tail penalty weight (0.0 disables).",
     )
     p.add_argument(
+        "--objective-mode",
+        choices=OBJECTIVE_MODES,
+        default="scalar",
+        help="Training objective (#437): 'scalar' (default), 'constrained' (separate LOO event constraint), or 'bounded_lex' (bounded operating cost + separate failure tier).",
+    )
+    p.add_argument(
+        "--event-lambda",
+        type=float,
+        default=4.0,
+        help="Initial per-family dual multiplier for --objective-mode constrained (>= 0).",
+    )
+    p.add_argument(
+        "--event-lambda-lr",
+        type=float,
+        default=2.0,
+        help="Projected dual-ascent step size for per-family event_lambda (0.0 keeps lambda fixed).",
+    )
+    p.add_argument(
+        "--event-lambda-max",
+        type=float,
+        default=40.0,
+        help="Upper bound for per-family dual multiplier in --objective-mode constrained.",
+    )
+    p.add_argument(
+        "--risk-budget",
+        type=float,
+        default=-1.0,
+        help="Optional uniform unplanned-event risk budget in [0,1]; <0 uses pre-specified per-family budgets.",
+    )
+    p.add_argument(
+        "--bounded-bmax",
+        type=float,
+        default=2.0,
+        help="Operating cost upper asymptote B for --objective-mode bounded_lex (> 0).",
+    )
+    p.add_argument(
+        "--failure-tier",
+        type=float,
+        default=-1.0,
+        help="Separate failure tier multiplier for --objective-mode bounded_lex (<0 defaults to --bounded-bmax).",
+    )
+    p.add_argument(
         "--quiet-hours",
         type=str,
         default="",
@@ -851,6 +905,32 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
     cvar_coef = float(a.cvar_coef)
     if not math.isfinite(cvar_coef) or cvar_coef < 0.0:
         raise ValueError(f"--cvar-coef must be finite and >= 0.0, got {a.cvar_coef!r}")
+    obj_mode = str(getattr(a, "objective_mode", "scalar"))
+    if obj_mode not in OBJECTIVE_MODES:
+        raise ValueError(f"--objective-mode must be one of {OBJECTIVE_MODES}, got {obj_mode!r}")
+    event_lambda_init = float(getattr(a, "event_lambda", 4.0))
+    event_lambda_lr = float(getattr(a, "event_lambda_lr", 2.0))
+    event_lambda_max = float(getattr(a, "event_lambda_max", 40.0))
+    if (
+        not math.isfinite(event_lambda_init)
+        or event_lambda_init < 0.0
+        or not math.isfinite(event_lambda_lr)
+        or event_lambda_lr < 0.0
+        or not math.isfinite(event_lambda_max)
+        or event_lambda_max < 0.0
+    ):
+        raise ValueError("Invalid event-lambda hyperparameters (must be finite and >= 0)")
+    raw_rb = float(getattr(a, "risk_budget", -1.0))
+    risk_budget_override: Optional[float] = None if raw_rb < 0.0 else raw_rb
+    if risk_budget_override is not None and (not math.isfinite(risk_budget_override) or risk_budget_override > 1.0):
+        raise ValueError(f"--risk-budget must be < 0 (per-family default) or in [0, 1], got {raw_rb!r}")
+    bounded_bmax = float(getattr(a, "bounded_bmax", 2.0))
+    if not math.isfinite(bounded_bmax) or bounded_bmax <= 0.0:
+        raise ValueError(f"--bounded-bmax must be finite and > 0, got {bounded_bmax!r}")
+    raw_ft = float(getattr(a, "failure_tier", -1.0))
+    failure_tier_eff: Optional[float] = None if raw_ft < 0.0 else raw_ft
+    if failure_tier_eff is not None and (not math.isfinite(failure_tier_eff) or failure_tier_eff < 0.0):
+        raise ValueError(f"--failure-tier must be < 0 (auto=bmax) or finite >= 0, got {raw_ft!r}")
 
     if (
         a.steps % a.refresh != 0
@@ -938,6 +1018,8 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
     best_dev: Optional[float] = None
     best_step = 0
     cvar_q: Optional[float] = None
+    dual_lambdas: dict[str, float] = {}
+    family_totals: dict[str, dict[str, float]] = {}
     last_saved_step = -1
 
     if a.resume and last_path.is_file():
@@ -970,6 +1052,12 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
         best_step = int(ck.get("best_step", 0))
         raw_cvar_q = ck.get("cvar_q")
         cvar_q = float(raw_cvar_q) if raw_cvar_q is not None and math.isfinite(float(raw_cvar_q)) else None
+        raw_dual = ck.get("dual_lambdas")
+        if isinstance(raw_dual, dict):
+            dual_lambdas = {str(k): float(v) for k, v in raw_dual.items()}
+        raw_fam = ck.get("family_totals")
+        if isinstance(raw_fam, dict):
+            family_totals = {str(k): {str(sk): float(sv) for sk, sv in v.items()} for k, v in raw_fam.items() if isinstance(v, dict)}
         _truncate_jsonl(metrics_path, start)
         _truncate_jsonl(eval_hist_path, start)
         del ck
@@ -1003,6 +1091,10 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
         grad_ckpt=cfg.grad_ckpt,
         bf16_used=amp,
         shared=bool(a.shared),
+        objective_mode=obj_mode,
+        event_lambda=event_lambda_init if obj_mode == "constrained" else 0.0,
+        bounded_bmax=bounded_bmax if obj_mode == "bounded_lex" else None,
+        failure_tier=(bounded_bmax if failure_tier_eff is None else failure_tier_eff) if obj_mode == "bounded_lex" else None,
         cvar_coef=cvar_coef,
         quiet_hours=quiet_spec,
         start=start,
@@ -1042,6 +1134,8 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
             best_dev=best_dev,
             best_step=best_step,
             cvar_q=cvar_q,
+            dual_lambdas=dict(sorted(dual_lambdas.items())),
+            family_totals={k: dict(v) for k, v in sorted(family_totals.items())},
             meta=dict(meta, iter=step_idx),
             resume_state=dict(
                 iter=step_idx,
@@ -1124,6 +1218,11 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
             noise_hold=step_noise_hold,
         )
         active_cvar_q = cvar_q if cvar_coef > 0.0 else None
+        cat_key = str(desc.get("category", desc.get("family", "default")))
+        dual_key = str(desc.get("plant_name", cat_key)) if desc.get("family") == "hflash_mech" else cat_key
+        step_event_lambda = (
+            float(dual_lambdas.get(dual_key, event_lambda_init)) if obj_mode == "constrained" else 0.0
+        )
         vals = step_fn(
             net,
             ep,
@@ -1134,12 +1233,63 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
             model_fn=fn,
             cvar_q=active_cvar_q,
             cvar_coef=cvar_coef,
+            objective_mode=obj_mode,
+            event_lambda=step_event_lambda,
+            bounded_bmax=bounded_bmax,
+            failure_tier=failure_tier_eff,
         ).tolist()
 
         if not all(math.isfinite(v) for v in vals):
             raise FloatingPointError(f"Non-finite training metrics at step {i}: {vals}")
 
         ep_dig = digest(ep)
+        fork_ev = summarize_fork_events(
+            ep,
+            objective_mode=obj_mode,
+            event_lambda=step_event_lambda,
+            bounded_bmax=bounded_bmax,
+            failure_tier=failure_tier_eff,
+        )
+        # Update per-family dual multiplier strictly AFTER policy update so step i's gradient
+        # remains strictly unbiased with respect to step i's rollout noise (#437).
+        if (
+            obj_mode == "constrained"
+            and event_lambda_lr > 0.0
+            and fork_ev["unplanned_event_rate_started_live"] is not None
+        ):
+            fam_budget = resolve_family_risk_budget(cat_key, override=risk_budget_override)
+            next_lam = step_event_lambda + event_lambda_lr * (
+                float(fork_ev["unplanned_event_rate_started_live"]) - fam_budget
+            )
+            dual_lambdas[dual_key] = float(min(event_lambda_max, max(0.0, next_lam)))
+
+        # Accumulate read-only per-family risk & ranking-inversion counters.
+        ft = family_totals.setdefault(
+            cat_key,
+            dict(
+                steps=0.0,
+                n_started_live=0.0,
+                events_process_trip=0.0,
+                events_numeric_fail=0.0,
+                events_auth_safe_exit=0.0,
+                events_pre_dead=0.0,
+                groups_mixed=0.0,
+                mixed_ended_lowest_J=0.0,
+                mixed_ended_costlier_pre_event=0.0,
+                mixed_ended_lowest_obj=0.0,
+            ),
+        )
+        ft["steps"] += 1.0
+        ft["n_started_live"] += float(fork_ev["n_started_live"])
+        ft["events_process_trip"] += float(fork_ev["events_process_trip"])
+        ft["events_numeric_fail"] += float(fork_ev["events_numeric_fail"])
+        ft["events_auth_safe_exit"] += float(fork_ev["events_auth_safe_exit"])
+        ft["events_pre_dead"] += float(fork_ev["events_pre_dead"])
+        ft["groups_mixed"] += float(fork_ev["groups_mixed"])
+        ft["mixed_ended_lowest_J"] += float(fork_ev["mixed_ended_lowest_J"])
+        ft["mixed_ended_costlier_pre_event"] += float(fork_ev["mixed_ended_costlier_pre_event"])
+        ft["mixed_ended_lowest_obj"] += float(fork_ev["mixed_ended_lowest_obj"])
+
         c_dim, m_dim, _ = _desc_dims(desc)
         live_step = int(round(vals[2]))
         live_total += live_step
@@ -1160,12 +1310,44 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
             eff_batch=eff_batch,
             eff_micro=eff_micro,
             archive_k=step_archive_k,
+            objective_mode=obj_mode,
             loss=round(float(vals[0]), 7),
             loss_started_live=round(j_sl, 7) if math.isfinite(j_sl) else None,
+            raw_op_cost_started_live=(
+                round(float(fork_ev["raw_op_cost_started_live"]), 7)
+                if fork_ev["raw_op_cost_started_live"] is not None
+                else None
+            ),
+            raw_post_event_cost_started_live=(
+                round(float(fork_ev["raw_post_event_cost_started_live"]), 7)
+                if fork_ev["raw_post_event_cost_started_live"] is not None
+                else None
+            ),
+            objective_J_started_live=(
+                round(float(fork_ev["objective_J_started_live"]), 7)
+                if fork_ev["objective_J_started_live"] is not None
+                else None
+            ),
             trip_rate=round(float(vals[1]), 6),
             trip_rate_started_live=round(tr_sl, 6) if math.isfinite(tr_sl) else None,
             started_live_frac=round(sl_frac, 6),
             pre_dead_branches=pre_dead_branches,
+            groups_started_live=int(fork_ev["groups_started_live"]),
+            groups_pre_dead=int(fork_ev["groups_pre_dead"]),
+            groups_all_live=int(fork_ev["groups_all_live"]),
+            groups_all_ended=int(fork_ev["groups_all_ended"]),
+            groups_mixed=int(fork_ev["groups_mixed"]),
+            mixed_ended_lowest_J=int(fork_ev["mixed_ended_lowest_J"]),
+            mixed_ended_costlier_pre_event=int(fork_ev["mixed_ended_costlier_pre_event"]),
+            mixed_ended_lowest_obj=int(fork_ev["mixed_ended_lowest_obj"]),
+            events_process_trip=int(fork_ev["events_process_trip"]),
+            events_numeric_fail=int(fork_ev["events_numeric_fail"]),
+            events_auth_safe_exit=int(fork_ev["events_auth_safe_exit"]),
+            first_event_tick_mean=(
+                round(float(fork_ev["first_event_tick_mean"]), 3)
+                if fork_ev["first_event_tick_mean"] is not None
+                else None
+            ),
             live_steps=live_step,
             adv_rms=round(float(vals[3]), 7),
             grad_norm=round(float(vals[4]), 7),
@@ -1182,6 +1364,8 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
             noise_hold=step_noise_hold,
             elapsed_s=round(elapsed_s, 3),
         )
+        if obj_mode == "constrained":
+            row["event_lambda"] = round(float(step_event_lambda), 6)
         if hasattr(env, "pre_failed_initial"):
             row["pre_failed_initial"] = int(getattr(env, "pre_failed_initial", 0))
             row["pre_recovered_count"] = int(getattr(env, "pre_recovered_count", 0))
@@ -1280,6 +1464,22 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
                 flush=True,
             )
 
+    fam_risk_check = check_family_risk_budgets(family_totals, override=risk_budget_override)
+    write_text_atomic(
+        out / "family_risk_summary.json",
+        json.dumps(
+            dict(
+                step=end,
+                objective_mode=obj_mode,
+                dual_lambdas=dict(sorted(dual_lambdas.items())),
+                family_totals=family_totals,
+                risk_budget_check=fam_risk_check,
+            ),
+            indent=2,
+            allow_nan=False,
+        )
+        + "\n",
+    )
     print(f"ready {actor_path} (best={best_path} @ step {best_step}, dev_score={best_dev})", flush=True)
     return dict(
         step=end,
@@ -1288,6 +1488,8 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
         model_name=mname,
         params=n_params,
         out=str(out),
+        objective_mode=obj_mode,
+        family_risk_check=fam_risk_check,
     )
 
 

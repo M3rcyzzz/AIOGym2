@@ -433,13 +433,22 @@ class ThermalNetwork:
             (self.spec[:, : self.c, 0] - phys_now).relu(),
             (phys_now - self.spec[:, : self.c, 1]).relu(),
         )
-        bad = (self.air.abs() > self.air_lim).any(1)
+        num_fail_now = ~torch.isfinite(loss)
+        bad_proc = (self.air.abs() > self.air_lim).any(1)
+        bad = bad_proc | num_fail_now
         trip = (~prev_dead) & bad
         self.dead = prev_dead | bad
         self.last_max_viol = viol_vec.max(dim=1).values * active
         self.last_any_viol = ((viol_vec > 0.0).any(dim=1) | bad) & (~prev_dead)
         self.last_econ_cost = torch.zeros_like(active)
-        cost = loss * active + 0.5 * trip.float() + 3.0 * self.dead.float()
+        raw_op = torch.nan_to_num(loss * active, nan=0.0, posinf=0.0, neginf=0.0).clamp_min(0.0)
+        post_ev = 0.5 * trip.float() + 3.0 * self.dead.float()
+        self.last_new_process_trip = ((~prev_dead) & bad_proc & (~num_fail_now)).float()
+        self.last_new_numeric_fail = ((~prev_dead) & num_fail_now).float()
+        self.last_new_auth_exit = torch.zeros_like(active)
+        self.last_raw_op_cost = raw_op
+        self.last_post_event_cost = post_ev
+        cost = loss * active + post_ev
 
         self.time += 1
         if self.time == self.steps // 4:
@@ -704,13 +713,22 @@ class HeaderBufferNetwork:
             + 0.022 * (travel / self.rate).square().mean(1)
             + 0.018 * (move / self.rate).mean(1)
         )
-        bad = self._sub_bad
+        num_fail_now = ~torch.isfinite(loss)
+        bad_proc = self._sub_bad
+        bad = bad_proc | num_fail_now
         trip = (~prev_dead) & bad
         self.dead = prev_dead | bad
         self.last_max_viol = self._sub_peak_viol * active
         self.last_any_viol = ((self._sub_peak_viol > 0.0) | bad) & (~prev_dead)
         self.last_econ_cost = torch.zeros_like(active)
-        cost = loss * active + 0.5 * trip.float() + 3.0 * self.dead.float()
+        raw_op = torch.nan_to_num(loss * active, nan=0.0, posinf=0.0, neginf=0.0).clamp_min(0.0)
+        post_ev = 0.5 * trip.float() + 3.0 * self.dead.float()
+        self.last_new_process_trip = ((~prev_dead) & bad_proc & (~num_fail_now)).float()
+        self.last_new_numeric_fail = ((~prev_dead) & num_fail_now).float()
+        self.last_new_auth_exit = torch.zeros_like(active)
+        self.last_raw_op_cost = raw_op
+        self.last_post_event_cost = post_ev
+        cost = loss * active + post_ev
 
         self.time += 1
         if self.time == self.steps // 4:
@@ -1015,13 +1033,22 @@ class HeatExchangerRecycleNet:
             + 0.022 * (travel / self.rate).square().mean(1)
             + 0.018 * (move / self.rate).mean(1)
         )
-        bad = self._sub_bad
+        num_fail_now = ~torch.isfinite(loss)
+        bad_proc = self._sub_bad
+        bad = bad_proc | num_fail_now
         trip = (~prev_dead) & bad
         self.dead = prev_dead | bad
         self.last_max_viol = self._sub_peak_viol * active
         self.last_any_viol = ((self._sub_peak_viol > 0.0) | bad) & (~prev_dead)
         self.last_econ_cost = torch.zeros_like(active)
-        cost = loss * active + 0.5 * trip.float() + 3.0 * self.dead.float()
+        raw_op = torch.nan_to_num(loss * active, nan=0.0, posinf=0.0, neginf=0.0).clamp_min(0.0)
+        post_ev = 0.5 * trip.float() + 3.0 * self.dead.float()
+        self.last_new_process_trip = ((~prev_dead) & bad_proc & (~num_fail_now)).float()
+        self.last_new_numeric_fail = ((~prev_dead) & num_fail_now).float()
+        self.last_new_auth_exit = torch.zeros_like(active)
+        self.last_raw_op_cost = raw_op
+        self.last_post_event_cost = post_ev
+        cost = loss * active + post_ev
 
         self.time += 1
         if self.time == self.steps // 4:
@@ -1339,12 +1366,21 @@ class ParallelUtilityNetwork:
         econ_vec = torch.cat((unit_power, rec_waste, torch.zeros_like(v_trim)), dim=-1)
         self.last_econ_cost = (self.price * econ_vec).mean(dim=1) * active
 
-        bad = self._sub_bad
+        num_fail_now = (~torch.isfinite(loss)) | (~torch.isfinite(self.last_econ_cost))
+        bad_proc = self._sub_bad
+        bad = bad_proc | num_fail_now
         trip = (~prev_dead) & bad
         self.dead = prev_dead | bad
         self.last_max_viol = self._sub_peak_viol * active
         self.last_any_viol = ((self._sub_peak_viol > 0.0) | bad) & (~prev_dead)
-        cost = loss * active + self.last_econ_cost + 0.5 * trip.float() + 3.0 * self.dead.float()
+        raw_op = torch.nan_to_num(loss * active + self.last_econ_cost, nan=0.0, posinf=0.0, neginf=0.0).clamp_min(0.0)
+        post_ev = 0.5 * trip.float() + 3.0 * self.dead.float()
+        self.last_new_process_trip = ((~prev_dead) & bad_proc & (~num_fail_now)).float()
+        self.last_new_numeric_fail = ((~prev_dead) & num_fail_now).float()
+        self.last_new_auth_exit = torch.zeros_like(active)
+        self.last_raw_op_cost = raw_op
+        self.last_post_event_cost = post_ev
+        cost = loss * active + self.last_econ_cost + post_ev
 
         self.time += 1
         if self.time == self.steps // 4:
@@ -1668,12 +1704,21 @@ class QualityInventoryNet:
         cv_econ = (self.cv_price[:, n:] * giveaway).mean(dim=1)
         self.last_econ_cost = (mv_econ + cv_econ) * active
 
-        bad = self._sub_bad
+        num_fail_now = (~torch.isfinite(loss)) | (~torch.isfinite(self.last_econ_cost))
+        bad_proc = self._sub_bad
+        bad = bad_proc | num_fail_now
         trip = (~prev_dead) & bad
         self.dead = prev_dead | bad
         self.last_max_viol = self._sub_peak_viol * active
         self.last_any_viol = ((self._sub_peak_viol > 0.0) | bad) & (~prev_dead)
-        cost = loss * active + self.last_econ_cost + 0.5 * trip.float() + 3.0 * self.dead.float()
+        raw_op = torch.nan_to_num(loss * active + self.last_econ_cost, nan=0.0, posinf=0.0, neginf=0.0).clamp_min(0.0)
+        post_ev = 0.5 * trip.float() + 3.0 * self.dead.float()
+        self.last_new_process_trip = ((~prev_dead) & bad_proc & (~num_fail_now)).float()
+        self.last_new_numeric_fail = ((~prev_dead) & num_fail_now).float()
+        self.last_new_auth_exit = torch.zeros_like(active)
+        self.last_raw_op_cost = raw_op
+        self.last_post_event_cost = post_ev
+        cost = loss * active + self.last_econ_cost + post_ev
 
         self.time += 1
         if self.time == self.steps // 4:

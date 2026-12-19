@@ -880,3 +880,62 @@ def test_issue_434_no_archive_k0_comparator_and_counterexample(tmp_path: Path) -
         assert "J_flat_minus_no_archive" in c and "right_wins_vs_no_archive" in c
     assert "archive_utility" in paired["delay_commit_archive"]
     assert "pre_feedback_no_archive_delta" in paired["delay_commit_archive"]
+
+
+def test_issue_439_release_audit_paired_manifest_and_exact_family_risk_counts(tmp_path: Path) -> None:
+    """#439: delay_commit_recent/archive must be classified under required paired cases (never
+    missing closed-loop cases), all required paired views & finiteness must be verified, and
+    m4_family_risk_budget must accumulate EXACT per-case unit & event integers (never nominal
+    eval_b), report Clopper-Pearson 95% upper bound, and reject zero-sample / non-finite families.
+    """
+    import contextlib
+    import dataclasses
+    import io
+
+    from aio.m4.bench_suite import build_parser, run_release_audit
+    from aio.m4.core import DirectPolicy, M4Config
+    from aio.m4.rl import check_family_risk_budgets, clopper_pearson_upper
+
+    torch.manual_seed(1)
+    torch.set_num_threads(1)
+    cfg = M4Config(size="tiny", window=128, archive=1)
+    ck = tmp_path / "tiny.pt"
+    torch.save(dict(config=dataclasses.asdict(cfg), policy=DirectPolicy(cfg).state_dict()), ck)
+    args = build_parser().parse_args([
+        "release-audit", "--ckpt", str(ck), "--out-dir", str(tmp_path / "audit"), "--device", "cpu",
+        "--eval-b", "16", "--eval-b-large", "8", "--eval-steps", "64",
+        "--pair-n", "16", "--pair-steps", "32",
+        "--skip-pi", "--skip-latency", "--refs-dir", str(tmp_path), "--hflash-suites", "",
+    ])
+    with contextlib.redirect_stdout(io.StringIO()):
+        r = run_release_audit(args)
+
+    want_cl = set(r["manifest"]["required_closed_loop_cases"])
+    got_cl = set(r["m4_eval"]["bench"])
+    assert want_cl == got_cl, f"Missing closed-loop cases: {sorted(want_cl - got_cl)}"
+    assert "delay_commit_recent" not in want_cl and "delay_commit_archive" not in want_cl
+    assert set(r["manifest"]["required_delay_commit_cases"]) == {"delay_commit_recent", "delay_commit_archive"}
+    got_pairs = {k for k, v in r["m4_eval"]["paired"].items() if "views" in v}
+    assert set(r["manifest"]["required_paired_cases"]) <= got_pairs
+
+    by_gate = {g["gate"]: g for g in r["checklist"]}
+    assert by_gate["m4_hard_safety"]["missing"] == []
+    assert by_gate["m4_history_adaptation"]["missing"] == []
+    assert by_gate["m4_family_risk_budget"]["missing"] == []
+
+    # MIMO executed 16+16+16+8 = 56 units (NOT 64!)
+    mimo = by_gate["m4_family_risk_budget"]["families"]["mimo"]
+    assert mimo["n_started_live"] == 56
+    assert abs(mimo["ci95_upper_bound"] - (1.0 - 0.05 ** (1.0 / 56.0))) < 1e-5
+    assert "macro_mean_rate" in mimo
+
+    # Exact #439 arithmetic examples (4/160 = 2.50% FAIL vs 4/216 = 1.85% PASS) + 0-sample + NaN
+    c1 = check_family_risk_budgets({"mimo": dict(n_started_live=160, events_process_trip=4, events_numeric_fail=0)})
+    assert not c1["passed"] and c1["families"]["mimo"]["status"] == "FAIL"
+    c2 = check_family_risk_budgets({"mimo": dict(n_started_live=216, events_process_trip=4, events_numeric_fail=0)})
+    assert c2["passed"] and c2["families"]["mimo"]["status"] == "PASS"
+    c0 = check_family_risk_budgets({"mimo": dict(n_started_live=0, events_process_trip=0, events_numeric_fail=0)})
+    assert not c0["passed"] and c0["missing_families"] == ["mimo"] and c0["families"]["mimo"]["status"] == "MISSING"
+    cn = check_family_risk_budgets({"mimo": dict(n_started_live=16, events_process_trip=0, events_numeric_fail=0, all_finite=False)})
+    assert not cn["passed"] and cn["failed_families"] == ["mimo"] and cn["families"]["mimo"]["status"] == "FAIL"
+    assert abs(clopper_pearson_upper(0, 16, 0.95) - (1.0 - 0.05 ** (1.0 / 16.0))) < 1e-12

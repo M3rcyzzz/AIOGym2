@@ -897,12 +897,19 @@ class HflashPretrainArena:
         travel_pen = 0.025 * travel_frac.square().sum(dim=1) / n_mv
         cmd_pen = 0.018 * cmd_frac.sum(dim=1) / n_mv
 
-        bad = (out.trip | out.fail).to(torch.bool)
+        loss = trk_term + zon_term + travel_pen + cmd_pen
+
+        raw_bad = (out.trip | out.fail).to(torch.bool)
+        num_fail_now = (out.fail.to(torch.bool)) | (~torch.isfinite(loss))
+        bad = raw_bad | num_fail_now
         newtrip = bad & (~dead_sim)
+        new_num_fail = num_fail_now & (~dead_sim)
+        new_proc_trip = (out.trip.to(torch.bool) & (~num_fail_now)) & (~dead_sim)
         dead_next = dead_sim | bad
 
-        loss = trk_term + zon_term + travel_pen + cmd_pen
-        cost = loss * active + 0.5 * newtrip.to(f32) + 3.0 * dead_next.to(f32)
+        raw_op = torch.nan_to_num(loss * active, nan=0.0, posinf=0.0, neginf=0.0).clamp_min(0.0)
+        post_ev = 0.5 * newtrip.to(f32) + 3.0 * dead_next.to(f32)
+        cost = loss * active + post_ev
         cost = torch.nan_to_num(cost, nan=3.0, posinf=3.0, neginf=0.0)
 
         # Scaled travel in [-1, 1] normalized span (2 * [0, 1] travel) matching Field's metric scale.
@@ -924,10 +931,15 @@ class HflashPretrainArena:
         )
         metrics = torch.nan_to_num(metrics, nan=0.0, posinf=0.0, neginf=0.0)
 
-        # Constraint violation & economic cost attributes (8-metric contract).
+        # Constraint violation, economic cost & explicit event-taxonomy attributes (#437).
         max_viol = (out.viol.to(f32) * _BAND_TO_FIELD * zon_mask).amax(dim=1) * active
         any_viol = ((max_viol > 1e-6) | bad) & (~dead_sim)
         econ_cost = torch.zeros_like(max_viol)
+        self.last_new_process_trip = new_proc_trip.to(device=out_dev, dtype=f32)
+        self.last_new_numeric_fail = new_num_fail.to(device=out_dev, dtype=f32)
+        self.last_new_auth_exit = torch.zeros_like(self.last_new_process_trip)
+        self.last_raw_op_cost = raw_op.to(device=out_dev, dtype=f32)
+        self.last_post_event_cost = post_ev.to(device=out_dev, dtype=f32)
 
         # Observe public state after step; update dynamic spec per tick to stay bit-aligned
         # with AIOM4PublicController across grade shifts & zone bound changes (#428), while

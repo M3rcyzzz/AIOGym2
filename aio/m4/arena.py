@@ -579,13 +579,23 @@ class Field:
             + 0.018 * change.mean(1)
         )
         viol_vec = torch.maximum((self.phys.abs() - 2.2).relu(), off * self.zmask)
-        trip = (self.phys.abs() > 2.6).any(1)
+        num_fail_now = ~torch.isfinite(loss)
+        trip = (self.phys.abs() > 2.6).any(1) | num_fail_now
         newtrip = trip & (~prev_dead)
+        new_num_fail = num_fail_now & (~prev_dead)
+        new_proc_trip = ((self.phys.abs() > 2.6).any(1) & (~num_fail_now)) & (~prev_dead)
         self.dead = prev_dead | trip
         self.last_max_viol = viol_vec.amax(dim=1) * active
         self.last_any_viol = ((viol_vec > 0.0).any(dim=1) | trip) & (~prev_dead)
         self.last_econ_cost = torch.zeros_like(active)
-        cost = loss * active + 0.5 * newtrip.float() + self.dead.float() * 3.0
+        raw_op = torch.nan_to_num(loss * active, nan=0.0, posinf=0.0, neginf=0.0).clamp_min(0.0)
+        post_ev = 0.5 * newtrip.float() + self.dead.float() * 3.0
+        self.last_new_process_trip = new_proc_trip.float()
+        self.last_new_numeric_fail = new_num_fail.float()
+        self.last_new_auth_exit = torch.zeros_like(active)
+        self.last_raw_op_cost = raw_op
+        self.last_post_event_cost = post_ev
+        cost = loss * active + post_ev
 
         if t + 1 == self.steps // 3:
             self.load = self.load1
