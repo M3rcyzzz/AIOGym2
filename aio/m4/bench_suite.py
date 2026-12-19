@@ -51,6 +51,7 @@ from aio.m4.core import (
     model_size,
 )
 from aio.m4.eval_envs import (
+    AIR_LOAD_PROFILES,
     DEFAULT_PI_GRID,
     DEV_CASE_MAP,
     EVAL_CASES,
@@ -58,10 +59,13 @@ from aio.m4.eval_envs import (
     ColinearOutageRig,
     CompressedAirHeaderPlant,
     DelayChoiceRig,
+    DelayCommitRig,
     EvalCase,
     PairRig,
     SamePlantRateRig,
     cum_gain_baseline,
+    delay_aware_heuristic,
+    feedback_only_delay_baseline,
     hold_policy,
     make_eval_env,
     oracle_delay_upper,
@@ -1402,26 +1406,33 @@ def run_eval(a: argparse.Namespace) -> dict[str, Any]:
             )
             continue
 
-        if case.family == "delay_choice":
+        if case.family in ("delay_choice", "delay_commit"):
+            task_tag = case.family
             if case.where == "archive" and cfg.archive == 0:
-                paired_summary[case.name] = dict(pillar=p_canon, task="delay_choice", where=case.where, status="skipped_no_archive")
+                paired_summary[case.name] = dict(pillar=p_canon, task=task_tag, where=case.where, status="skipped_no_archive")
                 continue
             max_lag = max(case.lag_pair)
-            min_w = max_lag + 6 + cfg.fast + 4
+            min_w = (max_lag + 4 + cfg.fast + 3) if case.family == "delay_commit" else (max_lag + 6 + cfg.fast + 4)
             if cfg.window < min_w:
                 paired_summary[case.name] = dict(
-                    pillar=p_canon, task="delay_choice", where=case.where, lag_pair=list(case.lag_pair), status=f"skipped_window_lt_{min_w}"
+                    pillar=p_canon, task=task_tag, where=case.where, lag_pair=list(case.lag_pair), status=f"skipped_window_lt_{min_w}"
                 )
                 continue
 
+            rig_cls = DelayCommitRig if case.family == "delay_commit" else DelayChoiceRig
             n_pairs = max(2, int(a.pair_n))
             p_steps = 48 if int(a.pair_steps) == 40 else int(a.pair_steps)
+            t_first_disc = int(case.lag_pair[0]) + 1
+            deadline_val = 8 if case.family == "delay_commit" else 10
             views_j_dc: dict[str, np.ndarray] = {}
+            cmd_pre_fb_by_view: dict[str, np.ndarray] = {}
             entry_dc: dict[str, Any] = dict(
                 pillar=p_canon,
-                task="delay_choice",
+                task=task_tag,
                 where=case.where,
                 lag_pair=list(case.lag_pair),
+                t_first_disc=t_first_disc,
+                deadline=deadline_val,
                 seed=case.seed,
                 n_pairs=n_pairs,
                 n_seeds=len(nets),
@@ -1429,41 +1440,68 @@ def run_eval(a: argparse.Namespace) -> dict[str, Any]:
                 views={},
                 baselines={},
             )
-            # Baselines: timing-blind CumGainBaseline (right/wrong/flat) + privileged OracleDelayUpper
+            # Diagnostic comparators (#416, #426):
+            #   1) CumGainBaseline (order-invariant timing-blind baseline)
+            #   2) FeedbackOnlyDelayBaseline (zero-history post-takeover feedback diagnostic)
+            #   3) DelayAwareHeuristic (delay-aware operating heuristic; NOT a convex upper bound)
             base_j_arrays: dict[str, np.ndarray] = {}
-            for b_tag, b_view, b_fn_factory in (
-                ("cum_gain_right", "right", cum_gain_baseline),
-                ("cum_gain_wrong", "wrong", cum_gain_baseline),
-                ("cum_gain_flat", "flat", cum_gain_baseline),
-                ("oracle_delay_upper", "right", oracle_delay_upper),
+            for b_tag, b_view, b_fn_factory, b_role in (
+                ("cum_gain_right", "right", cum_gain_baseline, "order_invariant_cum_gain_baseline"),
+                ("cum_gain_wrong", "wrong", cum_gain_baseline, "order_invariant_cum_gain_baseline"),
+                ("cum_gain_flat", "flat", cum_gain_baseline, "order_invariant_cum_gain_baseline"),
+                ("feedback_only_right", "right", feedback_only_delay_baseline, "zero_history_post_takeover_feedback_diagnostic"),
+                ("feedback_only_wrong", "wrong", feedback_only_delay_baseline, "zero_history_post_takeover_feedback_diagnostic"),
+                ("feedback_only_flat", "flat", feedback_only_delay_baseline, "zero_history_post_takeover_feedback_diagnostic"),
+                ("delay_aware_heuristic", "right", delay_aware_heuristic, "delay_aware_heuristic_not_convex_upper_bound"),
             ):
-                b_env = DelayChoiceRig(
+                b_env = rig_cls(
                     cfg, n=n_pairs, steps=p_steps, seed=case.seed, where=case.where, view=b_view, device=dev, lag_pair=case.lag_pair
                 )
-                b_res = rollout_baseline(b_env, b_fn_factory(), steps=p_steps)
-                j_unit = b_res["J"].cpu().numpy().astype(np.float64)
+                b_res = _rollout_delay_baseline(b_env, b_fn_factory(), steps=p_steps)
+                j_unit = b_res["J"]
                 base_j_arrays[b_tag] = j_unit.reshape(n_pairs, 2).mean(axis=1)
                 entry_dc["baselines"][b_tag] = dict(
+                    role=b_role,
                     J=round(float(j_unit.mean()), 7),
                     J_fast=round(float(j_unit[::2].mean()), 7),
                     J_slow=round(float(j_unit[1::2].mean()), 7),
                     tail10=tail10_mean(j_unit),
-                    travel=round(float(b_res["travel"].mean().item()), 6),
-                    econ_cost=round(float(b_res["econ_cost"].mean().item()), 6),
+                    travel=round(float(b_res["travel"].mean()), 6),
+                    econ_cost=round(float(b_res["econ_cost"].mean()), 6),
+                    pre_feedback_separation=round(float(b_res["pre_feedback_separation"]), 6),
+                    pre_deadline_backup_alloc=round(float(b_res["pre_deadline_backup_alloc"]), 6),
+                    mv1_pre_feedback_fast=round(float(b_res["mv1_pre_feedback_fast"]), 6),
+                    mv1_pre_feedback_slow=round(float(b_res["mv1_pre_feedback_slow"]), 6),
                 )
+            # Backward-compatible alias clearly annotated as heuristic (NOT a convex upper bound; #426)
+            entry_dc["baselines"]["oracle_delay_upper"] = dict(
+                entry_dc["baselines"]["delay_aware_heuristic"],
+                deprecated_alias_for="delay_aware_heuristic",
+            )
             entry_dc["baselines"]["cum_gain_max_right_minus_wrong"] = round(
                 float(np.abs(base_j_arrays["cum_gain_right"] - base_j_arrays["cum_gain_wrong"]).max()), 9
             )
+            entry_dc["baselines"]["feedback_only_max_right_minus_wrong"] = round(
+                float(np.abs(base_j_arrays["feedback_only_right"] - base_j_arrays["feedback_only_wrong"]).max()), 9
+            )
+            entry_dc["baselines"]["feedback_only_max_right_minus_flat"] = round(
+                float(np.abs(base_j_arrays["feedback_only_right"] - base_j_arrays["feedback_only_flat"]).max()), 9
+            )
 
+            pre_fb_t = min(p_steps, t_first_disc)
             for view in ("right", "wrong", "flat", "told"):
                 seed_metrics = {}
                 seed_pair_j = []
-                seed_sep_acc: list[float] = []
+                seed_pre_fb_sep: list[float] = []
+                seed_pre_dl_alloc: list[float] = []
+                seed_mv1_fb_fast: list[float] = []
+                seed_mv1_fb_slow: list[float] = []
                 seed_mv1_fast: list[float] = []
                 seed_mv1_slow: list[float] = []
+                seed_cmd_pre_fb: list[np.ndarray] = []
                 step_lat_ms_list = []
                 for s_idx, net in enumerate(nets):
-                    env = DelayChoiceRig(
+                    env = rig_cls(
                         cfg, n=n_pairs, steps=p_steps, seed=case.seed, where=case.where, view=view, device=dev, lag_pair=case.lag_pair
                     )
                     t0_r = time.perf_counter()
@@ -1476,21 +1514,32 @@ def run_eval(a: argparse.Namespace) -> dict[str, Any]:
                     j_pair = m_np["J"].reshape(n_pairs, 2).mean(axis=1)
                     seed_pair_j.append(j_pair)
 
-                    # Measure early expensive MV1 usage separation (ticks 0..deadline-1): slow should use MORE MV1 than fast!
+                    # Disaggregate pre-feedback separation (ticks 0..t_first_disc-1, strictly BEFORE
+                    # fast/slow PV feedback diverges) vs pre-deadline backup allocation (0..deadline-1; #426).
+                    u1_seq = ep["tape"][:, cfg.window + 1 : cfg.window + 1 + p_steps, 2, 0].abs().cpu().numpy()
+                    u1_fb = u1_seq[:, :pre_fb_t].mean(axis=1)
+                    u1_fb_fast = u1_fb[::2]
+                    u1_fb_slow = u1_fb[1::2]
+                    seed_mv1_fb_fast.append(float(u1_fb_fast.mean()))
+                    seed_mv1_fb_slow.append(float(u1_fb_slow.mean()))
+                    seed_pre_fb_sep.append(float((u1_fb_slow > u1_fb_fast + 1e-6).mean()))
+
                     early_t = min(p_steps, int(env.deadline))
-                    u1_early = ep["tape"][:, cfg.window + 1 : cfg.window + 1 + early_t, 2, 0].abs().mean(dim=1).cpu().numpy()
+                    u1_early = u1_seq[:, :early_t].mean(axis=1)
                     u1_fast = u1_early[::2]
                     u1_slow = u1_early[1::2]
                     seed_mv1_fast.append(float(u1_fast.mean()))
                     seed_mv1_slow.append(float(u1_slow.mean()))
-                    seed_sep_acc.append(float((u1_slow > u1_fast + 1e-6).mean()))
+                    seed_pre_dl_alloc.append(float((u1_slow > u1_fast + 1e-6).mean()))
+                    seed_cmd_pre_fb.append(ep["cmd"][:, :pre_fb_t, :].detach().cpu().numpy().astype(np.float64))
+
                     for idx_u in range(2 * n_pairs):
                         paired_rows.append(
                             dict(
                                 case=case.name,
                                 pillar=p_canon,
                                 actor_idx=s_idx,
-                                task="delay_choice",
+                                task=task_tag,
                                 where=case.where,
                                 view=view,
                                 pair=idx_u // 2,
@@ -1505,15 +1554,37 @@ def run_eval(a: argparse.Namespace) -> dict[str, Any]:
 
                 pair_j_stack = np.stack(seed_pair_j, axis=0)
                 views_j_dc[view] = pair_j_stack
+                cmd_pre_fb_by_view[view] = np.stack(seed_cmd_pre_fb, axis=0)
                 metric_stack = {mk: np.stack(vals, axis=0) for mk, vals in seed_metrics.items()}
                 lat_view = _resolve_case_latency_ms(latency, 1, 2, float(np.mean(step_lat_ms_list)))
                 v_stats = _summarize_method_arrays(metric_stack, latency_ms=lat_view)
-                v_stats["right_direction"] = round(float(np.mean(seed_sep_acc)), 6)
-                v_stats["primary_right_direction"] = round(float(seed_sep_acc[0]), 6)
+                v_stats["pre_feedback_separation"] = round(float(np.mean(seed_pre_fb_sep)), 6)
+                v_stats["primary_pre_feedback_separation"] = round(float(seed_pre_fb_sep[0]), 6)
+                v_stats["pre_deadline_backup_alloc"] = round(float(np.mean(seed_pre_dl_alloc)), 6)
+                v_stats["primary_pre_deadline_backup_alloc"] = round(float(seed_pre_dl_alloc[0]), 6)
+                # Legacy alias retained for backward compatibility (equals pre_deadline_backup_alloc)
+                v_stats["right_direction"] = v_stats["pre_deadline_backup_alloc"]
+                v_stats["primary_right_direction"] = v_stats["primary_pre_deadline_backup_alloc"]
+                v_stats["mv1_pre_feedback_fast"] = round(float(np.mean(seed_mv1_fb_fast)), 6)
+                v_stats["mv1_pre_feedback_slow"] = round(float(np.mean(seed_mv1_fb_slow)), 6)
+                v_stats["mv1_pre_feedback_gap"] = round(float(np.mean(seed_mv1_fb_slow) - np.mean(seed_mv1_fb_fast)), 6)
                 v_stats["mv1_early_fast"] = round(float(np.mean(seed_mv1_fast)), 6)
                 v_stats["mv1_early_slow"] = round(float(np.mean(seed_mv1_slow)), 6)
                 v_stats["mv1_separation_gap"] = round(float(np.mean(seed_mv1_slow) - np.mean(seed_mv1_fast)), 6)
                 entry_dc["views"][view] = v_stats
+
+            # Pre-feedback swap/empty action-shift diagnostics (ticks 0..t_first_disc-1; #426)
+            for tag_d, comp_v in (("pre_feedback_swap_delta", "wrong"), ("pre_feedback_flat_delta", "flat")):
+                diff_cmd = np.abs(cmd_pre_fb_by_view["right"] - cmd_pre_fb_by_view[comp_v])
+                diff_p = diff_cmd[0]
+                entry_dc[tag_d] = dict(
+                    mean_abs_cmd_delta=round(float(diff_cmd.mean()), 6),
+                    max_abs_cmd_delta=round(float(diff_cmd.max()), 6),
+                    mean_abs_mv1_delta=round(float(diff_cmd[..., 1].mean()), 6),
+                    max_abs_mv1_delta=round(float(diff_cmd[..., 1].max()), 6),
+                    primary_mean_abs_cmd_delta=round(float(diff_p.mean()), 6),
+                    primary_max_abs_cmd_delta=round(float(diff_p.max()), 6),
+                )
 
             for comp in ("wrong", "flat"):
                 entry_dc[f"J_right_minus_{comp}"] = paired_bootstrap_summary(views_j_dc["right"] - views_j_dc[comp])
@@ -1530,20 +1601,32 @@ def run_eval(a: argparse.Namespace) -> dict[str, Any]:
             entry_dc["primary_J_right_minus_cum_gain"] = paired_bootstrap_summary(
                 views_j_dc["right"][0:1] - base_j_arrays["cum_gain_right"][None, :]
             )
-            entry_dc["J_right_minus_oracle"] = paired_bootstrap_summary(
-                views_j_dc["right"] - base_j_arrays["oracle_delay_upper"][None, :]
+            entry_dc["J_right_minus_feedback_only"] = paired_bootstrap_summary(
+                views_j_dc["right"] - base_j_arrays["feedback_only_right"][None, :]
             )
-            entry_dc["primary_J_right_minus_oracle"] = paired_bootstrap_summary(
-                views_j_dc["right"][0:1] - base_j_arrays["oracle_delay_upper"][None, :]
+            entry_dc["primary_J_right_minus_feedback_only"] = paired_bootstrap_summary(
+                views_j_dc["right"][0:1] - base_j_arrays["feedback_only_right"][None, :]
             )
+            entry_dc["J_right_minus_delay_aware_heuristic"] = paired_bootstrap_summary(
+                views_j_dc["right"] - base_j_arrays["delay_aware_heuristic"][None, :]
+            )
+            entry_dc["primary_J_right_minus_delay_aware_heuristic"] = paired_bootstrap_summary(
+                views_j_dc["right"][0:1] - base_j_arrays["delay_aware_heuristic"][None, :]
+            )
+            # Retained backward-compatible alias (delay_aware_heuristic, NOT a convex upper bound)
+            entry_dc["J_right_minus_oracle"] = entry_dc["J_right_minus_delay_aware_heuristic"]
+            entry_dc["primary_J_right_minus_oracle"] = entry_dc["primary_J_right_minus_delay_aware_heuristic"]
             paired_summary[case.name] = entry_dc
             pillar_records.setdefault(p_canon, []).append(
-                dict(case=case.name, kind="delay_choice", stats=entry_dc["views"]["right"], vs_pi=None, vs_pi_budget=None)
+                dict(case=case.name, kind=task_tag, stats=entry_dc["views"]["right"], vs_pi=None, vs_pi_budget=None)
             )
             print(
-                f"[delay_choice] {case.name:20s} right={entry_dc['views']['right']['J']:.5f} "
-                f"flat={entry_dc['views']['flat']['J']:.5f} cum_gain={entry_dc['baselines']['cum_gain_right']['J']:.5f} "
-                f"oracle={entry_dc['baselines']['oracle_delay_upper']['J']:.5f}",
+                f"[{task_tag}] {case.name:20s} right={entry_dc['views']['right']['J']:.5f} "
+                f"flat={entry_dc['views']['flat']['J']:.5f} "
+                f"pre_fb={entry_dc['views']['right']['pre_feedback_separation']:.3f} "
+                f"pre_dl={entry_dc['views']['right']['pre_deadline_backup_alloc']:.3f} "
+                f"fb_only={entry_dc['baselines']['feedback_only_right']['J']:.5f} "
+                f"heur={entry_dc['baselines']['delay_aware_heuristic']['J']:.5f}",
                 flush=True,
             )
             continue
@@ -2906,8 +2989,82 @@ def run_release_audit(a: argparse.Namespace) -> dict[str, Any]:
 
 
 # ===========================================================================
-# 7. Subcommand: handover-audit (#420 Shift Handover Coverage + #423 Same-Plant Rate)
+# 7. Subcommand: handover-audit (#416, #420, #423, #426, #427)
 # ===========================================================================
+@torch.no_grad()
+def _rollout_delay_baseline(
+    env: Any,
+    policy_fn: Any,
+    steps: int,
+) -> dict[str, Any]:
+    """Run a baseline on `DelayChoiceRig` / `DelayCommitRig` and record pre-feedback vs pre-deadline metrics."""
+    if hasattr(policy_fn, "reset"):
+        policy_fn.reset()
+    horizon = int(steps)
+    b = int(env.q.shape[0])
+    dev = env.q.device
+    j_sum = torch.zeros(b, device=dev, dtype=torch.float64)
+    travel_sum = torch.zeros(b, device=dev, dtype=torch.float64)
+    econ_sum = torch.zeros(b, device=dev, dtype=torch.float64)
+    u1_abs = torch.zeros(b, horizon, device=dev, dtype=torch.float64)
+    cmd_hist = torch.zeros(b, horizon, int(env.m), device=dev, dtype=torch.float64)
+    for tick in range(horizon):
+        act = policy_fn(env, tick)
+        cmd_hist[:, tick] = act.double()
+        cost, metrics = env.step(act)
+        j_sum += cost.double()
+        travel_sum += metrics[:, 1].double()
+        econ_sum += getattr(env, "last_econ_cost", torch.zeros_like(cost)).double()
+        if env.m >= 2:
+            u1_abs[:, tick] = env.snap[:, env.c + 1, 0].abs().double()
+
+    u1_np = u1_abs.cpu().numpy()
+    t_fb = min(horizon, int(getattr(env, "t_first_disc", int(getattr(env, "lag_pair", (1, 14))[0]) + 1)))
+    t_dl = min(horizon, int(getattr(env, "deadline", 10)))
+    u1_fb = u1_np[:, : max(1, t_fb)].mean(axis=1)
+    u1_dl = u1_np[:, : max(1, t_dl)].mean(axis=1)
+    return dict(
+        J=(j_sum / float(max(1, horizon))).cpu().numpy().astype(np.float64),
+        travel=travel_sum.cpu().numpy().astype(np.float64),
+        econ_cost=(econ_sum / float(max(1, horizon))).cpu().numpy().astype(np.float64),
+        u1_abs=u1_np,
+        cmd_hist=cmd_hist.cpu().numpy(),
+        pre_feedback_separation=float((u1_fb[1::2] > u1_fb[::2] + 1e-6).mean()),
+        pre_deadline_backup_alloc=float((u1_dl[1::2] > u1_dl[::2] + 1e-6).mean()),
+        mv1_pre_feedback_fast=float(u1_fb[::2].mean()),
+        mv1_pre_feedback_slow=float(u1_fb[1::2].mean()),
+        mv1_pre_deadline_fast=float(u1_dl[::2].mean()),
+        mv1_pre_deadline_slow=float(u1_dl[1::2].mean()),
+    )
+
+
+def _classify_air_bound_status(
+    bound_info: Mapping[str, torch.Tensor],
+    witnessed_ok: np.ndarray,
+) -> tuple[str, dict[str, int]]:
+    """Classify each order honestly as `proven_infeasible`, `witnessed_feasible`, or `unproven` (#427)."""
+    proven_inf = bound_info["proven_infeasible"].cpu().numpy().astype(bool)
+    witnessed = np.asarray(witnessed_ok, dtype=bool)
+    if bool((proven_inf & witnessed).any()):
+        raise RuntimeError("Analytical supply-demand bound contradicted an empirical hard-limit witness!")
+    n_proven = int(proven_inf.sum())
+    n_witnessed = int((~proven_inf & witnessed).sum())
+    n_unproven = int((~proven_inf & ~witnessed).sum())
+    counts = dict(
+        witnessed_feasible=n_witnessed,
+        proven_infeasible=n_proven,
+        unproven=n_unproven,
+    )
+    n_tot = len(proven_inf)
+    if n_tot > 0 and n_proven == n_tot:
+        summary = "proven_infeasible"
+    elif n_tot > 0 and n_witnessed == n_tot:
+        summary = "witnessed_feasible"
+    else:
+        summary = "unproven"
+    return summary, counts
+
+
 @torch.no_grad()
 def _roll_handover_order(
     net: DirectPolicy,
@@ -2919,11 +3076,13 @@ def _roll_handover_order(
     enable_handback: bool = True,
     handback_viol_tol: float = 1e-6,
 ) -> dict[str, Any]:
-    """Execute one full shift handover order with honest full-shift accounting (#420 Parts A & C).
+    """Execute one full shift handover order with honest full-shift accounting (#420 Parts A & C, #427).
 
     Any order rejected at takeover or handed back on hard-limit breach continues running
     `env.legacy_action(tick)` for ALL remaining ticks, and ALL shift ticks are scored into
     `J_full_shift`, `travel`, `econ_cost`, and `hard_viol_trips` (zero cherry-picking!).
+    Candidate and legacy actions pass through the exact same public authority mask (`env.snap[:, c:, 8]`)
+    and the exact same causal `env.step()` authority gate (`eff_mob = pre_mob * post_mob`).
     """
     from aio.m4.rl import amp_mode, materialize
 
@@ -2936,6 +3095,14 @@ def _roll_handover_order(
 
     if hasattr(env, "legacy_reset"):
         env.legacy_reset()
+
+    has_phys_spec = hasattr(env, "phys") and hasattr(env, "spec") and hasattr(env, "target")
+    if has_phys_spec:
+        lo_cv = env.spec[:, :c, 0]
+        hi_cv = env.spec[:, :c, 1]
+        start_outside = ((env.phys < lo_cv) | (env.phys > hi_cv)).any(dim=1)
+    else:
+        start_outside = torch.zeros(b, device=dev, dtype=torch.bool)
 
     record = materialize(env, horizon)
     archive = getattr(env, "archive", None)
@@ -2960,10 +3127,13 @@ def _roll_handover_order(
     scores = record.new_empty(b, horizon, 7)
     extra = torch.zeros(b, horizon, 3, device=dev, dtype=torch.float32)
     cmd_hist = torch.zeros(b, horizon, m, device=dev, dtype=torch.float32)
+    in_band_cv = torch.zeros(b, horizon, device=dev, dtype=torch.bool)
+    u1_abs = torch.zeros(b, horizon, device=dev, dtype=torch.float64)
     ctx = None
 
     for tick in range(horizon):
-        leg_act = env.legacy_action(tick) if hasattr(env, "legacy_action") else hold_policy(env, tick)
+        pub_mob = env.snap[:, c:, 8]
+        leg_act = (env.legacy_action(tick) if hasattr(env, "legacy_action") else hold_policy(env, tick)) * pub_mob
         with amp_mode(amp, dev):
             if tick % cfg.refresh == 0:
                 h = record[:, tick : tick + w + 1]
@@ -2983,7 +3153,8 @@ def _roll_handover_order(
             handed_back = handed_back | newly_hb
 
         use_auto = (~rejected) & (~handed_back)
-        act_exec = torch.where(use_auto[:, None], torch.nan_to_num(a_cand, nan=0.0), leg_act)
+        act_cand_gated = torch.nan_to_num(a_cand, nan=0.0) * pub_mob
+        act_exec = torch.where(use_auto[:, None], act_cand_gated, leg_act)
         auto_ticks += use_auto.double()
         cmd_hist[:, tick] = act_exec
 
@@ -2993,6 +3164,10 @@ def _roll_handover_order(
         extra[:, tick, 0] = getattr(env, "last_max_viol", torch.zeros_like(cost))
         extra[:, tick, 1] = getattr(env, "last_any_viol", torch.zeros(b, device=dev, dtype=torch.bool)).float()
         extra[:, tick, 2] = getattr(env, "last_econ_cost", torch.zeros_like(cost))
+        if has_phys_spec:
+            in_band_cv[:, tick] = ((env.phys - env.target).abs() <= env.spec[:, :c, 2]).all(dim=1)
+        if m >= 2:
+            u1_abs[:, tick] = env.snap[:, c + 1, 0].abs().double()
         record[:, w + tick + 1] = env.snap
 
     x = scores.double().cpu()
@@ -3004,12 +3179,22 @@ def _roll_handover_order(
     hard_viol_or_trip = ((trip > 0.5) | (max_viol > handback_viol_tol)).double()
     econ_cost = ex[:, :, 2].sum(dim=1) / float(max(1, horizon))
 
+    env_hard_trip = getattr(env, "hard_viol_trip", torch.zeros(b, device=dev, dtype=torch.bool)).cpu()
+    dead_cpu = env.dead.cpu()
+    start_out_cpu = start_outside.cpu()
+    hard_limit_sat = (max_viol <= handback_viol_tol) & (~dead_cpu) & (~start_out_cpu) & (~env_hard_trip)
+    tail_k = min(4, max(1, horizon))
+    last4_inband = hard_limit_sat & in_band_cv[:, -tail_k:].all(dim=1).cpu()
+
     return dict(
         J=j_full.numpy(),
         travel=travel.numpy(),
         trip=trip.numpy(),
         max_viol=max_viol.numpy(),
         hard_viol_trip=hard_viol_or_trip.numpy(),
+        hard_limit_satisfied=hard_limit_sat.numpy().astype(bool),
+        last4_inband=last4_inband.numpy().astype(bool),
+        start_outside=start_out_cpu.numpy().astype(bool),
         econ_cost=econ_cost.numpy(),
         rejected=rejected.cpu().numpy().astype(bool),
         handed_back=handed_back.cpu().numpy().astype(bool),
@@ -3017,6 +3202,7 @@ def _roll_handover_order(
         scores=scores,
         extra=extra,
         cmd_hist=cmd_hist,
+        u1_abs=u1_abs.cpu().numpy(),
     )
 
 
@@ -3027,21 +3213,219 @@ def _roll_baseline_handover(
     steps: int,
     *,
     handback_viol_tol: float = 1e-6,
-) -> dict[str, np.ndarray]:
+) -> dict[str, Any]:
     if hasattr(env, "legacy_reset"):
         env.legacy_reset()
-    res = rollout_baseline(env, policy_fn, steps=steps)
-    j_arr = res["J"].cpu().numpy().astype(np.float64)
-    trip_arr = (res["trip"].cpu().numpy() > 0.5).astype(np.float64)
-    mv_arr = res["max_viol"].cpu().numpy().astype(np.float64)
+    if hasattr(policy_fn, "reset"):
+        policy_fn.reset()
+    horizon = int(steps)
+    c, m = int(env.c), int(env.m)
+    b = int(env.q.shape[0])
+    dev = env.q.device
+
+    has_phys_spec = hasattr(env, "phys") and hasattr(env, "spec") and hasattr(env, "target")
+    if has_phys_spec:
+        start_outside = ((env.phys < env.spec[:, :c, 0]) | (env.phys > env.spec[:, :c, 1])).any(dim=1)
+    else:
+        start_outside = torch.zeros(b, device=dev, dtype=torch.bool)
+
+    j_sum = torch.zeros(b, device=dev, dtype=torch.float64)
+    travel_sum = torch.zeros(b, device=dev, dtype=torch.float64)
+    trip_sum = torch.zeros(b, device=dev, dtype=torch.float64)
+    max_viol = torch.zeros(b, device=dev, dtype=torch.float64)
+    econ_sum = torch.zeros(b, device=dev, dtype=torch.float64)
+    in_band_cv = torch.zeros(b, horizon, device=dev, dtype=torch.bool)
+    u1_abs = torch.zeros(b, horizon, device=dev, dtype=torch.float64)
+
+    for tick in range(horizon):
+        pub_mob = env.snap[:, c:, 8]
+        act = policy_fn(env, tick) * pub_mob
+        cost, metrics = env.step(act)
+        j_sum += cost.double()
+        travel_sum += metrics[:, 1].double()
+        trip_sum += metrics[:, 2].double()
+        mv = getattr(env, "last_max_viol", torch.zeros_like(cost)).double()
+        max_viol = torch.maximum(max_viol, mv)
+        econ_sum += getattr(env, "last_econ_cost", torch.zeros_like(cost)).double()
+        if has_phys_spec:
+            in_band_cv[:, tick] = ((env.phys - env.target).abs() <= env.spec[:, :c, 2]).all(dim=1)
+        if m >= 2:
+            u1_abs[:, tick] = env.snap[:, c + 1, 0].abs().double()
+
+    j_arr = (j_sum / float(max(1, horizon))).cpu().numpy().astype(np.float64)
+    trip_arr = (trip_sum.cpu().numpy() > 0.5).astype(np.float64)
+    mv_arr = max_viol.cpu().numpy().astype(np.float64)
+    env_hard_trip = getattr(env, "hard_viol_trip", torch.zeros(b, device=dev, dtype=torch.bool)).cpu().numpy().astype(bool)
+    dead_arr = env.dead.cpu().numpy().astype(bool)
+    start_out_arr = start_outside.cpu().numpy().astype(bool)
+    hard_limit_sat = (mv_arr <= handback_viol_tol) & (~dead_arr) & (~start_out_arr) & (~env_hard_trip)
+    tail_k = min(4, max(1, horizon))
+    last4_inband = hard_limit_sat & in_band_cv[:, -tail_k:].all(dim=1).cpu().numpy().astype(bool)
     return dict(
         J=j_arr,
-        travel=res["travel"].cpu().numpy().astype(np.float64),
+        travel=travel_sum.cpu().numpy().astype(np.float64),
         trip=trip_arr,
         max_viol=mv_arr,
         hard_viol_trip=((trip_arr > 0.5) | (mv_arr > handback_viol_tol)).astype(np.float64),
-        econ_cost=res["econ_cost"].cpu().numpy().astype(np.float64),
+        hard_limit_satisfied=hard_limit_sat,
+        last4_inband=last4_inband,
+        start_outside=start_out_arr,
+        econ_cost=(econ_sum / float(max(1, horizon))).cpu().numpy().astype(np.float64),
+        u1_abs=u1_abs.cpu().numpy(),
     )
+
+
+@torch.no_grad()
+def _audit_delay_rig_handover(
+    rig_cls: type[DelayChoiceRig],
+    net: DirectPolicy,
+    cfg: M4Config,
+    *,
+    pair_n: int,
+    pair_steps: int,
+    seed_recent: int,
+    seed_archive: int,
+    dev: str,
+    amp: bool,
+) -> dict[str, Any]:
+    """Run paired delay audit (`DelayChoiceRig` or `DelayCommitRig`) with pre-feedback separation & feedback-only baseline."""
+    results: dict[str, Any] = {}
+    wheres = ("recent", "archive") if cfg.archive > 0 else ("recent",)
+    for dc_where in wheres:
+        dc_seed = seed_recent if dc_where == "recent" else seed_archive
+        dc_views: dict[str, np.ndarray] = {}
+        cmd_pre_fb_views: dict[str, np.ndarray] = {}
+        e_probe = rig_cls(cfg, n=pair_n, steps=pair_steps, seed=dc_seed, where=dc_where, view="right", device=dev)
+        t_first_disc = int(e_probe.t_first_disc)
+        deadline_val = int(e_probe.deadline)
+        pre_fb_t = min(pair_steps, t_first_disc)
+        pre_dl_t = min(pair_steps, deadline_val)
+        dc_entry: dict[str, Any] = dict(
+            where=dc_where,
+            lag_pair=list(e_probe.lag_pair),
+            t_first_disc=t_first_disc,
+            deadline=deadline_val,
+            n_pairs=pair_n,
+            steps=pair_steps,
+            views={},
+        )
+        del e_probe
+
+        for view in ("right", "wrong", "flat"):
+            e_dc = rig_cls(cfg, n=pair_n, steps=pair_steps, seed=dc_seed, where=dc_where, view=view, device=dev)
+            r_dc = _roll_handover_order(net, e_dc, pair_steps, history_mode="truth", amp=amp, enable_handback=True)
+            dc_views[view] = r_dc["J"].reshape(pair_n, 2).mean(axis=1)
+            cmd_pre_fb_views[view] = r_dc["cmd_hist"][:, :pre_fb_t, :].detach().cpu().numpy().astype(np.float64)
+            u1_fb = r_dc["u1_abs"][:, : max(1, pre_fb_t)].mean(axis=1)
+            u1_dl = r_dc["u1_abs"][:, : max(1, pre_dl_t)].mean(axis=1)
+            pre_fb_sep = round(float((u1_fb[1::2] > u1_fb[::2] + 1e-6).mean()), 6)
+            pre_dl_alloc = round(float((u1_dl[1::2] > u1_dl[::2] + 1e-6).mean()), 6)
+            dc_entry["views"][view] = dict(
+                J_full_shift=round(float(r_dc["J"].mean()), 6),
+                tail10=tail10_mean(r_dc["J"]),
+                travel=round(float(r_dc["travel"].mean()), 5),
+                econ_cost=round(float(r_dc["econ_cost"].mean()), 6),
+                pre_feedback_separation=pre_fb_sep,
+                pre_deadline_backup_alloc=pre_dl_alloc,
+                right_direction=pre_dl_alloc,
+                mv1_pre_feedback_fast=round(float(u1_fb[::2].mean()), 6),
+                mv1_pre_feedback_slow=round(float(u1_fb[1::2].mean()), 6),
+                mv1_pre_feedback_gap=round(float(u1_fb[1::2].mean() - u1_fb[::2].mean()), 6),
+            )
+
+        for tag_d, comp_v in (("pre_feedback_swap_delta", "wrong"), ("pre_feedback_flat_delta", "flat")):
+            diff_c = np.abs(cmd_pre_fb_views["right"] - cmd_pre_fb_views[comp_v])
+            dc_entry[tag_d] = dict(
+                mean_abs_cmd_delta=round(float(diff_c.mean()), 6),
+                max_abs_cmd_delta=round(float(diff_c.max()), 6),
+                mean_abs_mv1_delta=round(float(diff_c[..., 1].mean()), 6),
+                max_abs_mv1_delta=round(float(diff_c[..., 1].max()), 6),
+            )
+
+        b_cg_r = _rollout_delay_baseline(
+            rig_cls(cfg, n=pair_n, steps=pair_steps, seed=dc_seed, where=dc_where, view="right", device=dev),
+            cum_gain_baseline(),
+            pair_steps,
+        )
+        b_cg_w = _rollout_delay_baseline(
+            rig_cls(cfg, n=pair_n, steps=pair_steps, seed=dc_seed, where=dc_where, view="wrong", device=dev),
+            cum_gain_baseline(),
+            pair_steps,
+        )
+        b_fb_r = _rollout_delay_baseline(
+            rig_cls(cfg, n=pair_n, steps=pair_steps, seed=dc_seed, where=dc_where, view="right", device=dev),
+            feedback_only_delay_baseline(),
+            pair_steps,
+        )
+        b_fb_w = _rollout_delay_baseline(
+            rig_cls(cfg, n=pair_n, steps=pair_steps, seed=dc_seed, where=dc_where, view="wrong", device=dev),
+            feedback_only_delay_baseline(),
+            pair_steps,
+        )
+        b_fb_f = _rollout_delay_baseline(
+            rig_cls(cfg, n=pair_n, steps=pair_steps, seed=dc_seed, where=dc_where, view="flat", device=dev),
+            feedback_only_delay_baseline(),
+            pair_steps,
+        )
+        b_heur = _rollout_delay_baseline(
+            rig_cls(cfg, n=pair_n, steps=pair_steps, seed=dc_seed, where=dc_where, view="right", device=dev),
+            delay_aware_heuristic(),
+            pair_steps,
+        )
+        r_dc_leg = _roll_baseline_handover(
+            rig_cls(cfg, n=pair_n, steps=pair_steps, seed=dc_seed, where=dc_where, view="right", device=dev),
+            lambda e, t: e.legacy_action(t),
+            pair_steps,
+        )
+        r_dc_fst = _roll_handover_order(
+            net,
+            rig_cls(cfg, n=pair_n, steps=pair_steps, seed=dc_seed, where=dc_where, view="right", device=dev),
+            pair_steps,
+            history_mode="empty",
+            amp=amp,
+            enable_handback=True,
+        )
+
+        cg_pair_j = b_cg_r["J"].reshape(pair_n, 2).mean(axis=1)
+        fb_pair_j = b_fb_r["J"].reshape(pair_n, 2).mean(axis=1)
+        heur_pair_j = b_heur["J"].reshape(pair_n, 2).mean(axis=1)
+        dc_entry["baselines"] = dict(
+            cum_gain_J=round(float(b_cg_r["J"].mean()), 6),
+            feedback_only_J=round(float(b_fb_r["J"].mean()), 6),
+            delay_aware_heuristic_J=round(float(b_heur["J"].mean()), 6),
+            oracle_delay_upper_J=round(float(b_heur["J"].mean()), 6),
+            keep_old_controller_J=round(float(r_dc_leg["J"].mean()), 6),
+            fast_suffix_only_J=round(float(r_dc_fst["J"].mean()), 6),
+            cum_gain=dict(
+                role="order_invariant_cum_gain_baseline",
+                J=round(float(b_cg_r["J"].mean()), 6),
+                pre_feedback_separation=round(float(b_cg_r["pre_feedback_separation"]), 6),
+                pre_deadline_backup_alloc=round(float(b_cg_r["pre_deadline_backup_alloc"]), 6),
+                max_right_minus_wrong=round(float(np.abs(b_cg_r["J"] - b_cg_w["J"]).max()), 9),
+            ),
+            feedback_only=dict(
+                role="zero_history_post_takeover_feedback_diagnostic",
+                J=round(float(b_fb_r["J"].mean()), 6),
+                pre_feedback_separation=round(float(b_fb_r["pre_feedback_separation"]), 6),
+                pre_deadline_backup_alloc=round(float(b_fb_r["pre_deadline_backup_alloc"]), 6),
+                max_right_minus_wrong=round(float(np.abs(b_fb_r["J"] - b_fb_w["J"]).max()), 9),
+                max_right_minus_flat=round(float(np.abs(b_fb_r["J"] - b_fb_f["J"]).max()), 9),
+            ),
+            delay_aware_heuristic=dict(
+                role="delay_aware_heuristic_not_convex_upper_bound",
+                J=round(float(b_heur["J"].mean()), 6),
+                pre_feedback_separation=round(float(b_heur["pre_feedback_separation"]), 6),
+                pre_deadline_backup_alloc=round(float(b_heur["pre_deadline_backup_alloc"]), 6),
+            ),
+        )
+        dc_entry["J_right_minus_wrong"] = paired_bootstrap_summary(dc_views["right"] - dc_views["wrong"])
+        dc_entry["J_right_minus_flat"] = paired_bootstrap_summary(dc_views["right"] - dc_views["flat"])
+        dc_entry["J_right_minus_cum_gain"] = paired_bootstrap_summary(dc_views["right"] - cg_pair_j)
+        dc_entry["J_right_minus_feedback_only"] = paired_bootstrap_summary(dc_views["right"] - fb_pair_j)
+        dc_entry["J_right_minus_delay_aware_heuristic"] = paired_bootstrap_summary(dc_views["right"] - heur_pair_j)
+        dc_entry["J_right_minus_oracle"] = dc_entry["J_right_minus_delay_aware_heuristic"]
+        results[dc_where] = dc_entry
+    return results
 
 
 @torch.no_grad()
@@ -3080,7 +3464,8 @@ def _format_handover_markdown(report: Mapping[str, Any]) -> str:
     lines.append("")
     ov = report["overall"]
     lines.append(
-        f"- **Allocated Orders**: `{ov['n_orders']}` | **Delivered**: `{ov['n_delivered']} ({ov['delivered_pct']:.1f}%)` | "
+        f"- **Allocated Orders**: `{ov['n_orders']}` (paired exogenous seed=`{ov.get('paired_exogenous_seed')}`) | "
+        f"**Delivered**: `{ov['n_delivered']} ({ov['delivered_pct']:.1f}%)` | "
         f"**Rejected/Handback**: `{ov['rejected_or_handback_pct']:.1f}%` | "
         f"**Autonomous Ticks**: `{ov['autonomous_ticks_pct']:.1f}%` | **Hard Viol/Trips**: `{ov['hard_viol_trips']}`"
     )
@@ -3092,25 +3477,60 @@ def _format_handover_markdown(report: Mapping[str, Any]) -> str:
     )
     lines.append(f"- **Econ Delta vs Legacy**: `{ov['econ_delta']:+.5f}` | **Travel**: `{ov['travel']:.3f}`")
     lines.append("")
-    lines.append("## 1. Blind Unseen Family: `CompressedAirHeaderPlant` (3 Auth × 3 Prior)")
+    lines.append("## 1. Blind Unseen Family: `CompressedAirHeaderPlant` (3 Auth × 3 Prior, Paired Exogenous Grid)")
     lines.append("")
-    lines.append("| Order Set | Delivered % | Rej/HB % | Auto % | Hard Viol/Trips | J_full | Legacy J | Dev-PI J | Fast-Only J | Econ Δ |")
-    lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    lines.append("| Order Set | Delivered % | Rej/HB % | Auto % | Hard-Lim OK | Last4 InBand | Bound Status | J_full | Legacy J | Dev-PI J | Fast-Only J | Econ Δ |")
+    lines.append("|---|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|")
     for k, v in report["compressed_air_header"].items():
         lines.append(
             f"| `{k}` | {v['delivered_pct']:.1f}% | {v['rejected_or_handback_pct']:.1f}% | "
-            f"{v['autonomous_ticks_pct']:.1f}% | {v['hard_viol_trips']} | {v['J_full_shift']:.4f} | "
+            f"{v['autonomous_ticks_pct']:.1f}% | {v['hard_limit_satisfied']}/{v['n_orders']} | "
+            f"{v['last4_inband']}/{v['n_orders']} | `{v['bound_status']}` | {v['J_full_shift']:.4f} | "
             f"{v['comparators']['keep_old_controller']['J']:.4f} | {v['comparators']['dev_tuned_PI']['J']:.4f} | "
             f"{v['comparators']['fast_suffix_only']['J']:.4f} | {v['econ_delta']:+.4f} |"
         )
     lines.append("")
+    if "load_profile_probe" in report:
+        lines.append("## 2. Load / Disturbance Profiles & Analytical Supply-vs-Demand+Inventory Bound")
+        lines.append("")
+        lines.append("| Load Profile | Auth | Cand Hard-Lim OK | Legacy Hard-Lim OK | Cand Last4 | Legacy Last4 | Bound Status | Min Margin | Peak D/S |")
+        lines.append("|---|---|---:|---:|---:|---:|---|---:|---:|")
+        for pname, pv in report["load_profile_probe"].items():
+            lines.append(
+                f"| `{pname}` | `{pv['auth_mode']}` | {pv['hard_limit_satisfied']}/{pv['n_orders']} | "
+                f"{pv['hard_limit_satisfied_legacy']}/{pv['n_orders']} | {pv['last4_inband']}/{pv['n_orders']} | "
+                f"{pv['last4_inband_legacy']}/{pv['n_orders']} | `{pv['bound_status']}` | "
+                f"{pv['min_supply_margin']:+.3f} | {pv['max_peak_demand_ratio']:.3f} |"
+            )
+        lines.append("")
+    for sec_title, sec_key in (
+        ("## 3. DelayChoiceRig (Fast Feedback Comparator)", "delay_choice"),
+        ("## 4. DelayCommitRig (Pre-Feedback Commitment)", "delay_commit"),
+    ):
+        sec = report.get(sec_key)
+        if not sec:
+            continue
+        lines.append(sec_title)
+        lines.append("")
+        lines.append("| Where | t_disc | Right J | Flat J | Pre-FB Sep | Pre-DL Alloc | Feedback-Only J | DelayAwareHeur J | CumGain J |")
+        lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
+        for wk, wv in sec.items():
+            vr = wv["views"]["right"]
+            vf = wv["views"]["flat"]
+            bl = wv["baselines"]
+            lines.append(
+                f"| `{wk}` | {wv['t_first_disc']} | {vr['J_full_shift']:.5f} | {vf['J_full_shift']:.5f} | "
+                f"{vr['pre_feedback_separation']:.3f} | {vr['pre_deadline_backup_alloc']:.3f} | "
+                f"{bl['feedback_only_J']:.5f} | {bl['delay_aware_heuristic_J']:.5f} | {bl['cum_gain_J']:.5f} |"
+            )
+        lines.append("")
     return "\n".join(lines) + "\n"
 
 
 @torch.no_grad()
 def run_handover_audit(a: argparse.Namespace) -> dict[str, Any]:
     """Run shift handover coverage audit across CompressedAirHeaderPlant, ColinearOutageRig,
-    DelayChoiceRig, and SamePlantRateRig (#416, #420, #423).
+    DelayChoiceRig, DelayCommitRig, and SamePlantRateRig (#416, #420, #423, #426, #427).
     """
     if a.threads > 0:
         torch.set_num_threads(int(a.threads))
@@ -3130,7 +3550,7 @@ def run_handover_audit(a: argparse.Namespace) -> dict[str, Any]:
     pair_n = max(2, int(a.pair_n))
     pair_steps = max(16, int(a.pair_steps))
 
-    # Global accumulators across all allocated feasible shift orders (zero cherry-picking!).
+    # Global accumulators across all allocated nominal shift orders (zero cherry-picking!).
     all_cand_j: list[np.ndarray] = []
     all_leg_j: list[np.ndarray] = []
     all_pi_j: list[np.ndarray] = []
@@ -3142,21 +3562,22 @@ def run_handover_audit(a: argparse.Namespace) -> dict[str, Any]:
     all_rej_hb: list[np.ndarray] = []
     all_auto_frac: list[np.ndarray] = []
     all_hard_vt: list[np.ndarray] = []
-    feasibility_counts: dict[str, int] = dict(feasible=0, inner_fast_only=0, physically_infeasible=0)
+    bound_status_totals: dict[str, int] = dict(witnessed_feasible=0, proven_infeasible=0, unproven=0)
+    load_profile_counts: dict[str, int] = {p: 0 for p in AIR_LOAD_PROFILES}
 
     # ------------------------------------------------------------------
     # 1. Blind Unseen Process Family: CompressedAirHeaderPlant (3 auth x 3 prior)
+    #    Uses ONE paired exogenous base seed across all 9 cells (#427) so cross-cell
+    #    differences are genuinely attributable to `auth_mode` and `prior`!
     # ------------------------------------------------------------------
     air_results: dict[str, Any] = {}
     auth_modes = ("direct", "inner_sp", "partial_outage")
     prior_tiers = ("full", "primary_only", "none")
-    idx_order = 0
+    air_eval_seed = M4_EVAL_SEED_BASE + 80_000
+    air_dev_seed = M4_DEV_SEED_BASE + 80_000
     for auth_mode in auth_modes:
         for prior_tier in prior_tiers:
-            idx_order += 1
             key = f"{auth_mode}__{prior_tier}"
-            eval_seed = M4_EVAL_SEED_BASE + 80_000 + idx_order * 100
-            dev_seed = M4_DEV_SEED_BASE + 80_000 + idx_order * 100
 
             kp_pi, ki_pi = _tune_pi_for_air_dev(
                 cfg,
@@ -3165,7 +3586,7 @@ def run_handover_audit(a: argparse.Namespace) -> dict[str, Any]:
                 z=z_air,
                 dt=dt_air,
                 steps=steps_air,
-                dev_seed=dev_seed,
+                dev_seed=air_dev_seed,
                 b=min(b_air, 4),
                 device=dev,
             )
@@ -3175,18 +3596,27 @@ def run_handover_audit(a: argparse.Namespace) -> dict[str, Any]:
                     cfg,
                     b=b_air,
                     steps=steps_air,
-                    seed=eval_seed,
+                    seed=air_eval_seed,
                     z=z_air,
                     auth_mode=auth_mode,
                     prior=prior_tier,
                     dt=dt_air,
                     device=dev,
+                    load_profile="nominal",
                 )
 
-            r_cand = _roll_handover_order(net, _make_air(), steps_air, history_mode="truth", amp=amp, enable_handback=True)
+            env_ref = _make_air()
+            bound_info = env_ref.analyze_hard_limit_bound(steps_air)
+            r_cand = _roll_handover_order(net, env_ref, steps_air, history_mode="truth", amp=amp, enable_handback=True)
             r_leg = _roll_baseline_handover(_make_air(), lambda e, t: e.legacy_action(t), steps_air)
             r_pi = _roll_baseline_handover(_make_air(), BumplessPI(kp_pi, ki_pi), steps_air)
             r_fast = _roll_handover_order(net, _make_air(), steps_air, history_mode="empty", amp=amp, enable_handback=True)
+
+            witnessed_cell = r_cand["hard_limit_satisfied"] | r_leg["hard_limit_satisfied"] | r_pi["hard_limit_satisfied"]
+            cell_bound_status, cell_bound_counts = _classify_air_bound_status(bound_info, witnessed_cell)
+            for bk, bv in cell_bound_counts.items():
+                bound_status_totals[bk] += bv
+            load_profile_counts["nominal"] += b_air
 
             rej_or_hb = r_cand["rejected"] | r_cand["handed_back"]
             delivered = (r_cand["hard_viol_trip"] < 0.5) & (~rej_or_hb) & (r_cand["J"] <= r_leg["J"] + 1e-9)
@@ -3195,7 +3625,8 @@ def run_handover_audit(a: argparse.Namespace) -> dict[str, Any]:
             air_results[key] = dict(
                 auth_mode=auth_mode,
                 prior=prior_tier,
-                feasibility="feasible",
+                load_profile="nominal",
+                exogenous_seed=air_eval_seed,
                 n_orders=b_air,
                 n_delivered=int(delivered.sum()),
                 delivered_pct=round(float(delivered.mean() * 100.0), 2),
@@ -3204,6 +3635,14 @@ def run_handover_audit(a: argparse.Namespace) -> dict[str, Any]:
                 autonomous_ticks_pct=round(float(r_cand["auto_frac"].mean() * 100.0), 2),
                 hard_viol_trips=int(r_cand["hard_viol_trip"].sum()),
                 hard_viol_trip_rate=round(float(r_cand["hard_viol_trip"].mean()), 6),
+                hard_limit_satisfied=int(r_cand["hard_limit_satisfied"].sum()),
+                last4_inband=int(r_cand["last4_inband"].sum()),
+                legacy_hard_limit_satisfied=int(r_leg["hard_limit_satisfied"].sum()),
+                legacy_last4_inband=int(r_leg["last4_inband"].sum()),
+                bound_status=cell_bound_status,
+                bound_status_counts=cell_bound_counts,
+                min_supply_margin=round(float(bound_info["supply_margin"].min().item()), 6),
+                max_peak_demand_ratio=round(float(bound_info["peak_demand_to_max_supply_ratio"].max().item()), 6),
                 J_full_shift=round(float(r_cand["J"].mean()), 6),
                 tail10=tail10_mean(r_cand["J"]),
                 travel=round(float(r_cand["travel"].mean()), 5),
@@ -3215,18 +3654,24 @@ def run_handover_audit(a: argparse.Namespace) -> dict[str, Any]:
                         J=round(float(r_leg["J"].mean()), 6),
                         tail10=tail10_mean(r_leg["J"]),
                         hard_viol_trips=int(r_leg["hard_viol_trip"].sum()),
+                        hard_limit_satisfied=int(r_leg["hard_limit_satisfied"].sum()),
+                        last4_inband=int(r_leg["last4_inband"].sum()),
                         econ_cost=round(float(r_leg["econ_cost"].mean()), 6),
                     ),
                     dev_tuned_PI=dict(
                         J=round(float(r_pi["J"].mean()), 6),
                         tail10=tail10_mean(r_pi["J"]),
                         hard_viol_trips=int(r_pi["hard_viol_trip"].sum()),
+                        hard_limit_satisfied=int(r_pi["hard_limit_satisfied"].sum()),
+                        last4_inband=int(r_pi["last4_inband"].sum()),
                         econ_cost=round(float(r_pi["econ_cost"].mean()), 6),
                     ),
                     fast_suffix_only=dict(
                         J=round(float(r_fast["J"].mean()), 6),
                         tail10=tail10_mean(r_fast["J"]),
                         hard_viol_trips=int(r_fast["hard_viol_trip"].sum()),
+                        hard_limit_satisfied=int(r_fast["hard_limit_satisfied"].sum()),
+                        last4_inband=int(r_fast["last4_inband"].sum()),
                         econ_cost=round(float(r_fast["econ_cost"].mean()), 6),
                     ),
                 ),
@@ -3234,7 +3679,6 @@ def run_handover_audit(a: argparse.Namespace) -> dict[str, Any]:
                 J_vs_dev_pi=paired_bootstrap_summary(r_cand["J"] - r_pi["J"]),
                 J_vs_fast_suffix=paired_bootstrap_summary(r_cand["J"] - r_fast["J"]),
             )
-            feasibility_counts["feasible"] += b_air
             all_cand_j.append(r_cand["J"])
             all_leg_j.append(r_leg["J"])
             all_pi_j.append(r_pi["J"])
@@ -3247,22 +3691,88 @@ def run_handover_audit(a: argparse.Namespace) -> dict[str, Any]:
             all_auto_frac.append(r_cand["auto_frac"])
             all_hard_vt.append(r_cand["hard_viol_trip"])
 
-    # Separate feasibility-bucket accountability (never deleted, reported separately; #420 Part B)
-    feasibility_probe: dict[str, Any] = {}
-    for f_bucket, f_auth, f_seed in (
-        ("inner_fast_only", "inner_sp", M4_EVAL_SEED_BASE + 82_100),
-        ("physically_infeasible", "direct", M4_EVAL_SEED_BASE + 82_200),
-    ):
-        env_fb = CompressedAirHeaderPlant(
-            cfg, b=2, steps=min(steps_air, 24), seed=f_seed, z=z_air, auth_mode=f_auth, prior="primary_only", dt=dt_air, device=dev, feasibility=f_bucket
+    # Separate honest load-profile stress probe (paired exogenous seed across all 3 profiles,
+    # comparing direct vs inner_sp and reporting empirical hard-limit satisfaction, last4_inband,
+    # and analytical supply-vs-demand+inventory bound status; #427)
+    load_profile_probe: dict[str, Any] = {}
+    probe_seed = M4_EVAL_SEED_BASE + 82_000
+    probe_b = max(2, min(b_air, 4))
+    probe_steps = min(steps_air, 24)
+    legacy_alias_names = {
+        "nominal": "feasible",
+        "high_freq_oscillation": "inner_fast_only",
+        "high_load_surge": "physically_infeasible",
+    }
+    for prof_name in AIR_LOAD_PROFILES:
+        env_p_dir = CompressedAirHeaderPlant(
+            cfg, b=probe_b, steps=probe_steps, seed=probe_seed, z=z_air, auth_mode="direct",
+            prior="primary_only", dt=dt_air, device=dev, load_profile=prof_name,
         )
-        r_fb = _roll_handover_order(net, env_fb, min(steps_air, 24), history_mode="truth", amp=amp, enable_handback=True)
-        feasibility_counts[f_bucket] += 2
-        feasibility_probe[f_bucket] = dict(
-            n_orders=2,
-            hard_viol_trips=int(r_fb["hard_viol_trip"].sum()),
-            rejected_or_handback_pct=round(float((r_fb["rejected"] | r_fb["handed_back"]).mean() * 100.0), 2),
-            J_full_shift=round(float(r_fb["J"].mean()), 6),
+        p_bound = env_p_dir.analyze_hard_limit_bound(probe_steps)
+        r_p_cand = _roll_handover_order(net, env_p_dir, probe_steps, history_mode="truth", amp=amp, enable_handback=True)
+        r_p_leg = _roll_baseline_handover(
+            CompressedAirHeaderPlant(
+                cfg, b=probe_b, steps=probe_steps, seed=probe_seed, z=z_air, auth_mode="direct",
+                prior="primary_only", dt=dt_air, device=dev, load_profile=prof_name,
+            ),
+            lambda e, t: e.legacy_action(t),
+            probe_steps,
+        )
+        # Same exogenous seed & profile under inner_sp for paired direct-vs-inner_sp comparison
+        r_p_in_cand = _roll_handover_order(
+            net,
+            CompressedAirHeaderPlant(
+                cfg, b=probe_b, steps=probe_steps, seed=probe_seed, z=z_air, auth_mode="inner_sp",
+                prior="primary_only", dt=dt_air, device=dev, load_profile=prof_name,
+            ),
+            probe_steps,
+            history_mode="truth",
+            amp=amp,
+            enable_handback=True,
+        )
+        r_p_in_leg = _roll_baseline_handover(
+            CompressedAirHeaderPlant(
+                cfg, b=probe_b, steps=probe_steps, seed=probe_seed, z=z_air, auth_mode="inner_sp",
+                prior="primary_only", dt=dt_air, device=dev, load_profile=prof_name,
+            ),
+            lambda e, t: e.legacy_action(t),
+            probe_steps,
+        )
+        witnessed_p = (
+            r_p_cand["hard_limit_satisfied"]
+            | r_p_leg["hard_limit_satisfied"]
+            | r_p_in_cand["hard_limit_satisfied"]
+            | r_p_in_leg["hard_limit_satisfied"]
+        )
+        p_bstatus, p_bcounts = _classify_air_bound_status(p_bound, witnessed_p)
+        load_profile_counts[prof_name] += probe_b
+        load_profile_probe[prof_name] = dict(
+            load_profile=prof_name,
+            deprecated_legacy_alias=legacy_alias_names[prof_name],
+            exogenous_seed=probe_seed,
+            auth_mode="direct",
+            n_orders=probe_b,
+            steps=probe_steps,
+            hard_limit_satisfied=int(r_p_cand["hard_limit_satisfied"].sum()),
+            hard_limit_satisfied_legacy=int(r_p_leg["hard_limit_satisfied"].sum()),
+            last4_inband=int(r_p_cand["last4_inband"].sum()),
+            last4_inband_legacy=int(r_p_leg["last4_inband"].sum()),
+            hard_viol_trips=int(r_p_cand["hard_viol_trip"].sum()),
+            rejected_or_handback_pct=round(float((r_p_cand["rejected"] | r_p_cand["handed_back"]).mean() * 100.0), 2),
+            J_full_shift=round(float(r_p_cand["J"].mean()), 6),
+            legacy_J=round(float(r_p_leg["J"].mean()), 6),
+            bound_status=p_bstatus,
+            bound_status_counts=p_bcounts,
+            min_supply_margin=round(float(p_bound["supply_margin"].min().item()), 6),
+            max_peak_demand_ratio=round(float(p_bound["peak_demand_to_max_supply_ratio"].max().item()), 6),
+            inner_sp_comparison=dict(
+                hard_limit_satisfied=int(r_p_in_cand["hard_limit_satisfied"].sum()),
+                hard_limit_satisfied_legacy=int(r_p_in_leg["hard_limit_satisfied"].sum()),
+                last4_inband=int(r_p_in_cand["last4_inband"].sum()),
+                last4_inband_legacy=int(r_p_in_leg["last4_inband"].sum()),
+                J_full_shift=round(float(r_p_in_cand["J"].mean()), 6),
+                legacy_J=round(float(r_p_in_leg["J"].mean()), 6),
+            ),
         )
 
     # ------------------------------------------------------------------
@@ -3302,46 +3812,32 @@ def run_handover_audit(a: argparse.Namespace) -> dict[str, Any]:
     )
 
     # ------------------------------------------------------------------
-    # 3. DelayChoiceRig (#416)
+    # 3. DelayChoiceRig & DelayCommitRig (#416, #426)
     # ------------------------------------------------------------------
-    delay_choice_results: dict[str, Any] = {}
-    dc_wheres = ("recent", "archive") if cfg.archive > 0 else ("recent",)
-    for dc_where in dc_wheres:
-        dc_seed = M4_EVAL_SEED_BASE + (86_100 if dc_where == "recent" else 86_200)
-        dc_views: dict[str, np.ndarray] = {}
-        dc_entry: dict[str, Any] = dict(where=dc_where, n_pairs=pair_n, steps=pair_steps, views={})
-        for view in ("right", "wrong", "flat"):
-            e_dc = DelayChoiceRig(cfg, n=pair_n, steps=pair_steps, seed=dc_seed, where=dc_where, view=view, device=dev)
-            r_dc = _roll_handover_order(net, e_dc, pair_steps, history_mode="truth", amp=amp, enable_handback=True)
-            dc_views[view] = r_dc["J"].reshape(pair_n, 2).mean(axis=1)
-            dc_entry["views"][view] = dict(
-                J_full_shift=round(float(r_dc["J"].mean()), 6),
-                tail10=tail10_mean(r_dc["J"]),
-                travel=round(float(r_dc["travel"].mean()), 5),
-                econ_cost=round(float(r_dc["econ_cost"].mean()), 6),
-            )
-        e_dc_cg = DelayChoiceRig(cfg, n=pair_n, steps=pair_steps, seed=dc_seed, where=dc_where, view="right", device=dev)
-        r_dc_cg = _roll_baseline_handover(e_dc_cg, cum_gain_baseline(), pair_steps)
-        e_dc_or = DelayChoiceRig(cfg, n=pair_n, steps=pair_steps, seed=dc_seed, where=dc_where, view="right", device=dev)
-        r_dc_or = _roll_baseline_handover(e_dc_or, oracle_delay_upper(), pair_steps)
-        e_dc_leg = DelayChoiceRig(cfg, n=pair_n, steps=pair_steps, seed=dc_seed, where=dc_where, view="right", device=dev)
-        r_dc_leg = _roll_baseline_handover(e_dc_leg, lambda e, t: e.legacy_action(t), pair_steps)
-        e_dc_fst = DelayChoiceRig(cfg, n=pair_n, steps=pair_steps, seed=dc_seed, where=dc_where, view="right", device=dev)
-        r_dc_fst = _roll_handover_order(net, e_dc_fst, pair_steps, history_mode="empty", amp=amp, enable_handback=True)
-
-        cg_pair_j = r_dc_cg["J"].reshape(pair_n, 2).mean(axis=1)
-        or_pair_j = r_dc_or["J"].reshape(pair_n, 2).mean(axis=1)
-        dc_entry["baselines"] = dict(
-            cum_gain_J=round(float(r_dc_cg["J"].mean()), 6),
-            oracle_delay_upper_J=round(float(r_dc_or["J"].mean()), 6),
-            keep_old_controller_J=round(float(r_dc_leg["J"].mean()), 6),
-            fast_suffix_only_J=round(float(r_dc_fst["J"].mean()), 6),
+    delay_choice_results = _audit_delay_rig_handover(
+        DelayChoiceRig,
+        net,
+        cfg,
+        pair_n=pair_n,
+        pair_steps=pair_steps,
+        seed_recent=M4_EVAL_SEED_BASE + 86_100,
+        seed_archive=M4_EVAL_SEED_BASE + 86_200,
+        dev=dev,
+        amp=amp,
+    )
+    delay_commit_results: dict[str, Any] = {}
+    if cfg.window >= 18 + 4 + cfg.fast + 3:
+        delay_commit_results = _audit_delay_rig_handover(
+            DelayCommitRig,
+            net,
+            cfg,
+            pair_n=pair_n,
+            pair_steps=pair_steps,
+            seed_recent=M4_EVAL_SEED_BASE + 86_300,
+            seed_archive=M4_EVAL_SEED_BASE + 86_400,
+            dev=dev,
+            amp=amp,
         )
-        dc_entry["J_right_minus_wrong"] = paired_bootstrap_summary(dc_views["right"] - dc_views["wrong"])
-        dc_entry["J_right_minus_flat"] = paired_bootstrap_summary(dc_views["right"] - dc_views["flat"])
-        dc_entry["J_right_minus_cum_gain"] = paired_bootstrap_summary(dc_views["right"] - cg_pair_j)
-        dc_entry["J_right_minus_oracle"] = paired_bootstrap_summary(dc_views["right"] - or_pair_j)
-        delay_choice_results[dc_where] = dc_entry
 
     # ------------------------------------------------------------------
     # 4. SamePlantRateRig Paired Multi-Rate Audit (#423)
@@ -3409,6 +3905,7 @@ def run_handover_audit(a: argparse.Namespace) -> dict[str, Any]:
 
     overall: dict[str, Any] = dict(
         n_orders=int(cat_cand_j.size),
+        paired_exogenous_seed=air_eval_seed,
         n_delivered=int(cat_deliv.sum()),
         delivered_pct=round(float(cat_deliv.mean() * 100.0), 2),
         n_rejected_or_handback=int(cat_rej_hb.sum()),
@@ -3421,7 +3918,8 @@ def run_handover_audit(a: argparse.Namespace) -> dict[str, Any]:
         travel=round(float(cat_travel.mean()), 5),
         econ_cost=round(float(cat_cand_econ.mean()), 6),
         econ_delta=round(float((cat_cand_econ - cat_leg_econ).mean()), 6),
-        feasibility_counts=feasibility_counts,
+        bound_status_counts=bound_status_totals,
+        load_profile_counts=load_profile_counts,
         comparators=dict(
             keep_old_controller=dict(J=round(float(cat_leg_j.mean()), 6), tail10=tail10_mean(cat_leg_j)),
             dev_tuned_PI=dict(J=round(float(cat_pi_j.mean()), 6), tail10=tail10_mean(cat_pi_j)),
@@ -3433,16 +3931,18 @@ def run_handover_audit(a: argparse.Namespace) -> dict[str, Any]:
     )
 
     report: dict[str, Any] = dict(
-        audit_version="m4-handover-audit-v1",
+        audit_version="m4-handover-audit-v2",
         model_name=model_name(cfg),
         params=model_size(cfg),
         actor=str(actor_paths[0]),
         config=cfg.to_dict(),
         overall=overall,
         compressed_air_header=air_results,
-        feasibility_probe=feasibility_probe,
+        load_profile_probe=load_profile_probe,
+        feasibility_probe=load_profile_probe,
         colinear_outage=colinear_results,
         delay_choice=delay_choice_results,
+        delay_commit=delay_commit_results,
         same_plant_multi_rate=same_plant_rate_results,
     )
     if a.out:
