@@ -17,6 +17,8 @@ from aio.m4 import (
     F_SPEC,
     M4Config,
     SIZES,
+    SignalRecord,
+    SignalState,
     decode,
     fast_inputs,
     load_m4_actor,
@@ -737,14 +739,291 @@ def test_issue_427_tensor_revocation_never_resurrects_event_authority() -> None:
             assert dec["status"] == "NO_ACTION" and expected_tag in dec["reason"]
         assert s_bad.act(row(20), now_s=20)["status"] == "SHADOW"
 
-    # 4. Tensor-initialized AIO advances signal age cleanly and expires past seconds_stale=5.0.
-    z_ok, _ = asof(site, history, 0.0, 17)
+    # 4. Tensor-initialized AIO with explicit SignalState advances signal age cleanly and expires past seconds_stale=5.0,
+    #    while bare-tensor initialization without SignalState fails safe when clock advances past the snapshot tick.
+    z_ok, _, st_ok = asof(site, history, 0.0, 17, return_state=True)
     s_tinit = AIO(net)
-    s_tinit.initialize(site, z_ok, start=0.0)
+    s_tinit.initialize(site, z_ok, start=0.0, state=st_ok[-1])
     assert s_tinit.act(None, now_s=16)["status"] == "SHADOW"
     assert s_tinit.act(None, now_s=21)["status"] == "SHADOW"   # age = 5.0 <= 5.0
     d_stale = s_tinit.act(None, now_s=22)                      # age = 6.0 > 5.0 -> stale!
     assert d_stale["status"] == "NO_ACTION" and "Y:pv_ref" in d_stale["reason"] and "U:command" in d_stale["reason"]
+
+    s_bare = AIO(net)
+    s_bare.initialize(site, z_ok, start=0.0)
+    assert s_bare.act(None, now_s=16)["status"] == "SHADOW"    # single-shot offline diagnostic at snapshot tick
+    d_bare_adv = s_bare.act(None, now_s=17)                    # clock advances without verified authority/ack/ref
+    assert d_bare_adv["status"] == "NO_ACTION"
+    assert "U:authority_unverified" in d_bare_adv["reason"]
+    assert "U:ack_unverified" in d_bare_adv["reason"]
+    assert "Y:ref_unverified" in d_bare_adv["reason"]
+
+
+def test_issue_431_per_signal_clock_sidecar_and_failsafe_bare_tensor() -> None:
+    """Issue #431 regression: independent per-(tag, kind) clocks via SignalState + fail-safe bare-tensor policy."""
+    torch.manual_seed(7)
+    net = DirectPolicy(M4Config(size="tiny", window=16)).eval()
+    site = dict(
+        revision="one",
+        dt=1.0,
+        edges=[[[1, 1, 1]]],
+        fields=[
+            Channel("Y", "pct", "cv", 0, 100, 5.0, 50, 50, 1),
+            Channel("U", "pct", "direct", 0, 100, 5.0, 50, 50, 5),
+        ],
+    )
+
+    def row(i: float, y: float = 40.0, ack: bool = True) -> list[Event]:
+        vals = [("Y", "pv", y), ("Y", "ref", 75.0), ("U", "accepted", 50.0), ("U", "authority", 1.0)]
+        if ack:
+            vals.append(("U", "ack", 1.0))
+        return [Event(tag, k, i, i, v, True) for tag, k, v in vals]
+
+    def history(last: int) -> list[Event]:
+        return [e for i in range(18) for e in row(i) if e.kind != "authority" or i <= last]
+
+    # 1. Exact #431 4-row table across events, bare tensor, and tensor + SignalState.
+    for late in (False, True):
+        old_last = 12 if not late else 14
+        ev_18 = [Event("U", "authority", 15.0, 18.0, 0.0, True)] if late else []
+        z_by_last: dict[int, torch.Tensor] = {}
+        for last in (old_last, 17):
+            h = history(last)
+            z_plain, g_plain = asof(site, h, 0.0, 18)
+            z, g, states = asof(site, h, 0.0, 18, return_state=True)
+            assert torch.equal(z, z_plain) and g == g_plain
+            assert len(states) == 18 and not g[-1]
+            assert states[-1][("U", "authority")] == SignalRecord(float(last), float(last), 1.0, True)
+            assert states[-1][("U", "accepted")] == SignalRecord(17.0, 17.0, 50.0, True)
+            z_by_last[last] = z
+
+            expected_18 = "NO_ACTION" if last == old_last else "SHADOW"
+            by_mode: dict[str, list[dict[str, object]]] = {}
+            for mode in ("events", "tensor", "tensor+state"):
+                c = AIO(net)
+                if mode == "tensor+state":
+                    c.initialize(site, z[:17], start=0.0, state=states[16])
+                    d17 = c.act(z[-1], now_s=17.0, state=states[-1])
+                else:
+                    c.initialize(site, [e for e in h if e.sample <= 16], n_ticks=17)
+                    first = [e for e in h if e.sample == 17] if mode == "events" else z[-1]
+                    d17 = c.act(first, now_s=17.0)
+                d18 = c.act(ev_18, now_s=18.0)
+                d19 = c.act([], now_s=19.0)
+                by_mode[mode] = [d17, d18, d19]
+                assert d17["status"] == "SHADOW"
+                assert d18["status"] == expected_18, f"last={last} late={late} mode={mode}: {d18}"
+                assert d19["status"] == expected_18, f"last={last} late={late} mode={mode}: {d19}"
+
+            # Native events and tensor+state match identically at every step (and bare tensor matches too!).
+            assert by_mode["events"] == by_mode["tensor+state"]
+            assert by_mode["events"] == by_mode["tensor"]
+
+            # For last=17, tensor+state also matches events through exact expiry at t=22 (SHADOW) -> t=23 (NO_ACTION),
+            # whereas bare tensor at t=17 cannot prove renewal past t=16 and expires safely at t=22.
+            if last == 17 and not late:
+                c_ev, c_ts, c_bt = AIO(net), AIO(net), AIO(net)
+                c_ev.initialize(site, [e for e in h if e.sample <= 16], n_ticks=17)
+                c_ts.initialize(site, z[:17], start=0.0, state=states[16])
+                c_bt.initialize(site, [e for e in h if e.sample <= 16], n_ticks=17)
+                c_ev.act([e for e in h if e.sample == 17], now_s=17.0)
+                c_ts.act(z[-1], now_s=17.0, state=states[-1])
+                c_bt.act(z[-1], now_s=17.0)
+                assert c_ev.signal_state() == c_ts.signal_state() == states[-1]
+                assert c_ev.act([], now_s=22.0)["status"] == "SHADOW"
+                assert c_ts.act([], now_s=22.0)["status"] == "SHADOW"
+                assert c_bt.act([], now_s=22.0)["status"] == "NO_ACTION"
+                assert c_ev.act([], now_s=23.0) == c_ts.act([], now_s=23.0)
+                assert c_ev.act([], now_s=23.0)["status"] == "NO_ACTION"
+
+        # Confirm the two materialized 18-tick tensors remain bit-for-bit identical.
+        assert torch.equal(z_by_last[old_last], z_by_last[17])
+
+    # 2. Edge case: prev_grant=12 through t=16 + fresh grant at t=17.
+    #    Bare tensor is torch.equal to last_grant=12 and MUST fail safe (NO_ACTION) at t=18,
+    #    whereas tensor+state proves the t=17 renewal and returns SHADOW matching native events!
+    h_renew = [e for i in range(18) for e in row(i) if e.kind != "authority" or i <= 12 or i == 17]
+    z_old12, _ = asof(site, history(12), 0.0, 18)
+    z_renew, g_renew, st_renew = asof(site, h_renew, 0.0, 18, return_state=True)
+    assert not g_renew[-1]
+    assert torch.equal(z_old12, z_renew)
+
+    for ev_18 in ([], [Event("U", "authority", 15.0, 18.0, 0.0, True)]):
+        c_ev, c_bt, c_ts = AIO(net), AIO(net), AIO(net)
+        c_ev.initialize(site, [e for e in h_renew if e.sample <= 16], n_ticks=17)
+        c_bt.initialize(site, [e for e in h_renew if e.sample <= 16], n_ticks=17)
+        c_ts.initialize(site, [e for e in h_renew if e.sample <= 16], n_ticks=17)
+
+        assert c_ev.act([e for e in h_renew if e.sample == 17], now_s=17.0)["status"] == "SHADOW"
+        assert c_bt.act(z_renew[-1], now_s=17.0)["status"] == "SHADOW"
+        assert c_ts.act(z_renew[-1], now_s=17.0, state=st_renew[-1])["status"] == "SHADOW"
+
+        d_ev = c_ev.act(ev_18, now_s=18.0)
+        d_bt = c_bt.act(ev_18, now_s=18.0)
+        d_ts = c_ts.act(ev_18, now_s=18.0)
+        assert d_ev["status"] == "SHADOW"
+        assert d_ts == d_ev
+        assert d_bt["status"] == "NO_ACTION" and "U:command" in d_bt["reason"]
+
+    # 3. Independent clocks for `ack`, `ref`, `actual`, and `requested_fraction` (never renewed by `accepted`/`pv`).
+    # 3a. `ack` expires at t=18 (last_ack=12) and late unack (sample=15) overrides last_ack=14.
+    for last_ack, late_unack in ((12, False), (14, True)):
+        h_ack = [e for i in range(18) for e in row(i) if e.kind != "ack" or i <= last_ack]
+        z_ack, _, st_ack = asof(site, h_ack, 0.0, 18, return_state=True)
+        ev_18 = [Event("U", "ack", 15.0, 18.0, 0.0, True)] if late_unack else []
+        for mode in ("events", "tensor", "tensor+state"):
+            c = AIO(net)
+            if mode == "tensor+state":
+                c.initialize(site, z_ack[:17], start=0.0, state=st_ack[16])
+                assert c.act(z_ack[-1], now_s=17.0, state=st_ack[-1])["status"] == "SHADOW"
+            else:
+                c.initialize(site, [e for e in h_ack if e.sample <= 16], n_ticks=17)
+                obs17 = [e for e in h_ack if e.sample == 17] if mode == "events" else z_ack[-1]
+                assert c.act(obs17, now_s=17.0)["status"] == "SHADOW"
+            d18 = c.act(ev_18, now_s=18.0)
+            assert d18["status"] == "NO_ACTION" and "U:command" in d18["reason"]
+
+    # 3b. `ref` expires at t=18 (last_ref=12) and late bad `ref` (sample=15) overrides last_ref=14.
+    for last_ref, late_bad_ref in ((12, False), (14, True)):
+        h_ref = [e for i in range(18) for e in row(i) if e.kind != "ref" or i <= last_ref]
+        z_ref, _, st_ref = asof(site, h_ref, 0.0, 18, return_state=True)
+        ev_18 = [Event("Y", "ref", 15.0, 18.0, 75.0, False)] if late_bad_ref else []
+        for mode in ("events", "tensor", "tensor+state"):
+            c = AIO(net)
+            if mode == "tensor+state":
+                c.initialize(site, z_ref[:17], start=0.0, state=st_ref[16])
+                assert c.act(z_ref[-1], now_s=17.0, state=st_ref[-1])["status"] == "SHADOW"
+            else:
+                c.initialize(site, [e for e in h_ref if e.sample <= 16], n_ticks=17)
+                obs17 = [e for e in h_ref if e.sample == 17] if mode == "events" else z_ref[-1]
+                assert c.act(obs17, now_s=17.0)["status"] == "SHADOW"
+            d18 = c.act(ev_18, now_s=18.0)
+            assert d18["status"] == "NO_ACTION" and "Y:pv_ref" in d18["reason"]
+
+    # 3c. `actual` (achieved) and `requested_fraction` independent expiry + out-of-range achieved persistence.
+    h_full = [
+        e
+        for i in range(18)
+        for e in (
+            row(i)
+            + ([Event("U", "actual", i, i, 50.0, True)] if i <= 12 else [])
+            + ([Event("U", "requested_fraction", i, i, 0.25, True)] if i <= 12 else [])
+        )
+    ]
+    z_full, _, st_full = asof(site, h_full, 0.0, 18, return_state=True)
+    c_ev_f, c_ts_f = AIO(net), AIO(net)
+    c_ev_f.initialize(site, [e for e in h_full if e.sample <= 16], n_ticks=17)
+    c_ts_f.initialize(site, z_full[:17], start=0.0, state=st_full[16])
+    assert c_ev_f.act([e for e in h_full if e.sample == 17], now_s=17.0) == c_ts_f.act(
+        z_full[-1], now_s=17.0, state=st_full[-1]
+    )
+    assert c_ev_f.act([], now_s=18.0) == c_ts_f.act([], now_s=18.0)
+    assert torch.equal(c_ev_f._hist, c_ts_f._hist)
+
+    # Out-of-range achieved readback via bare tensor persists across None/[] ticks and cannot be bypassed by bare tensor.
+    h_bad_act = [e for i in range(18) for e in row(i)] + [Event("U", "actual", 17.0, 17.0, 150.0, True)]
+    z_bad_act, _ = asof(site, h_bad_act, 0.0, 18)
+    c_ba = AIO(net)
+    c_ba.initialize(site, [e for i in range(17) for e in row(i)], n_ticks=17)
+    assert "U:achieved" in c_ba.act(z_bad_act[-1], now_s=17.0)["reason"]
+    assert "U:achieved" in c_ba.act(None, now_s=18.0)["reason"]
+    assert "U:achieved" in c_ba.act([], now_s=19.0)["reason"]
+    # Dict sidecar with "achieved" alias normalizes cleanly to canonical "actual" and recovers.
+    d_rec = c_ba.act(
+        [],
+        now_s=20.0,
+        state={("U", "achieved"): SignalRecord(20.0, 20.0, 50.0, True)},
+    )
+    assert d_rec["status"] == "SHADOW"
+    assert ("U", "actual") in c_ba.signal_state()
+
+    # 4. Delayed grant after expiry + out-of-order / re-authorization parity between events and tensor+state.
+    h_exp11 = history(11)  # authority expired at t=17 (17 - 11 = 6 > 5)
+    z_exp11, _, st_exp11 = asof(site, h_exp11, 0.0, 18, return_state=True)
+    c_ev_d, c_ts_d = AIO(net), AIO(net)
+    c_ev_d.initialize(site, [e for e in h_exp11 if e.sample <= 16], n_ticks=17)
+    c_ts_d.initialize(site, z_exp11[:17], start=0.0, state=st_exp11[16])
+    assert c_ev_d.act([e for e in h_exp11 if e.sample == 17], now_s=17.0) == c_ts_d.act(
+        z_exp11[-1], now_s=17.0, state=st_exp11[-1]
+    )
+    # Delayed grant (sample=16, arrival=18) supersedes expired sample=11 -> SHADOW in BOTH!
+    delayed_grant = [Event("U", "authority", 16.0, 18.0, 1.0, True)]
+    assert c_ev_d.act(delayed_grant, now_s=18.0)["status"] == "SHADOW"
+    assert c_ts_d.act(delayed_grant, now_s=18.0)["status"] == "SHADOW"
+
+    # 5. Adversarial checks: mismatch defense, bare-tensor replay after revocation, future state rejection,
+    #    sequence state initialization, Unix-epoch timestamps, and SignalState immutability.
+    h_18 = history(17)
+    z_18, _, st_18 = asof(site, h_18, 0.0, 18, return_state=True)
+    h_rev17 = [e for e in h_18 if not (e.kind == "authority" and e.sample == 17)] + [
+        Event("U", "authority", 17.0, 17.0, 0.0, True)
+    ]
+    z_rev17, _, st_rev17 = asof(site, h_rev17, 0.0, 18, return_state=True)
+
+    # 5a. Mismatched row vs state fails safe in BOTH directions.
+    c_m1 = AIO(net)
+    c_m1.initialize(site, z_18[:17], start=0.0, state=st_18[16])
+    assert c_m1.act(z_18[-1], now_s=17.0, state=st_rev17[-1])["status"] == "NO_ACTION"
+    assert c_m1.act([], now_s=18.0)["status"] == "NO_ACTION"
+
+    c_m2 = AIO(net)
+    c_m2.initialize(site, z_18[:17], start=0.0, state=st_18[16])
+    assert c_m2.act(z_rev17[-1], now_s=17.0, state=st_18[-1])["status"] == "NO_ACTION"
+    assert c_m2.act([], now_s=18.0)["status"] == "NO_ACTION"
+
+    # 5b. Replaying an old authorized bare tensor after an explicit revocation MUST NOT bypass revocation.
+    c_rep = AIO(net)
+    c_rep.initialize(site, z_18[:17], start=0.0, state=st_18[16])
+    assert c_rep.act([Event("U", "authority", 17.0, 17.0, 0.0, True)], now_s=17.0)["status"] == "NO_ACTION"
+    assert c_rep.act(z_18[-1], now_s=18.0)["status"] == "NO_ACTION"
+    assert c_rep.act([], now_s=19.0)["status"] == "NO_ACTION"
+
+    # 5c. Future arrival in state raises ValueError without mutating AIO state.
+    tick_before = c_rep.tick
+    state_before = c_rep.signal_state()
+    with pytest.raises(ValueError, match="future arrival|exceeds now_s"):
+        c_rep.act(z_18[-1], now_s=19.0, state={("U", "authority"): SignalRecord(20.0, 20.0, 1.0, True)})
+    assert c_rep.tick == tick_before
+    assert c_rep.signal_state() == state_before
+
+    # 5d. Sequence state in initialize(), Unix-scale timestamps, and read-only SignalState immutability.
+    t0 = 1_700_000_000.0
+    h_unix = [e for k in range(18) for e in row(t0 + k)]
+    z_u, _, st_u = asof(site, h_unix, t0, 18, return_state=True)
+    c_u = AIO(net)
+    with pytest.raises(RuntimeError):
+        c_u.signal_state()
+    c_u.initialize(site, z_u[:17], state=st_u[:17])  # infers end_now from st_u[16].now_s!
+    snap = c_u.signal_state()
+    assert isinstance(snap, SignalState)
+    assert snap.now_s == t0 + 16.0
+    assert snap.unverified == frozenset()
+    with pytest.raises(TypeError):
+        snap.signals[("U", "authority")] = SignalRecord(0.0, 0.0, 0.0, False)  # type: ignore[index]
+    assert c_u.act(z_u[-1], state=st_u[-1])["status"] == "SHADOW"
+    assert c_u.signal_state().now_s == t0 + 17.0
+    assert snap.now_s == t0 + 16.0  # earlier snapshot never mutated
+
+    # 5e. Bare-tensor initialization recovers ONLY once all unverified required signals receive explicit fresh confirmation.
+    c_u_bare = AIO(net)
+    c_u_bare.initialize(site, z_u[:17], start=t0)
+    assert c_u_bare.signal_state().unverified == frozenset({("Y", "ref"), ("U", "ack"), ("U", "authority")})
+    assert c_u_bare.act(None, now_s=t0 + 16.0)["status"] == "SHADOW"
+    # Providing only authority still fails safe (ack and ref remain unverified).
+    d_part = c_u_bare.act([Event("U", "authority", t0 + 17.0, t0 + 17.0, 1.0, True)], now_s=t0 + 17.0)
+    assert d_part["status"] == "NO_ACTION"
+    assert "U:authority_unverified" not in d_part["reason"]
+    assert "U:ack_unverified" in d_part["reason"] and "Y:ref_unverified" in d_part["reason"]
+    # Providing fresh ack and ref clears remaining unverified clocks -> SHADOW.
+    d_ok = c_u_bare.act(
+        [
+            Event("U", "ack", t0 + 18.0, t0 + 18.0, 1.0, True),
+            Event("Y", "ref", t0 + 18.0, t0 + 18.0, 75.0, True),
+        ],
+        now_s=t0 + 18.0,
+    )
+    assert d_ok["status"] == "SHADOW"
+    assert c_u_bare.signal_state().unverified == frozenset()
 
 
 # ---------------------------------------------------------------------------

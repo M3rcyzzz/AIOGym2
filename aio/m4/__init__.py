@@ -18,6 +18,8 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "load_m4_actor": ("aio.m4.core", "load_m4_actor"),
     "Channel": ("aio.m4.handoff", "Channel"),
     "Event": ("aio.m4.handoff", "Event"),
+    "SignalRecord": ("aio.m4.handoff", "SignalRecord"),
+    "SignalState": ("aio.m4.handoff", "SignalState"),
     "AIO": ("aio.m4.handoff", "AIO"),
     "AIOM4PublicController": ("aio.m4.hflash_controller", "AIOM4PublicController"),
 }
@@ -35,6 +37,8 @@ __all__ = [
     "load_m4_actor",
     "Channel",
     "Event",
+    "SignalRecord",
+    "SignalState",
     "AIO",
     "AIOM4PublicController",
 ]
