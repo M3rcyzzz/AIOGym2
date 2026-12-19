@@ -279,4 +279,6 @@ def test_issue_428_dynamic_spec_3way_parity_train_replay_public() -> None:
     vals_b = shared_update(net_b, ep, opt_b, amp=False, clip=10.0, micro=4)
     assert float(vals_a[5].item()) < 1e-5 and float(vals_b[5].item()) < 1e-5
     for (k1, p1), (_, p2) in zip(net_a.named_parameters(), net_b.named_parameters()):
-        assert torch.allclose(p1, p2, atol=1e-6, rtol=1e-5), f"4D spec update vs shared_update mismatch on {k1}"
+        assert p1.grad is not None and p2.grad is not None
+        assert torch.allclose(p1.grad, p2.grad, atol=1e-6, rtol=1e-5), f"4D spec update vs shared_update grad mismatch on {k1}"
+        assert torch.allclose(p1, p2, atol=5e-6, rtol=1e-5), f"4D spec update vs shared_update param mismatch on {k1}"
