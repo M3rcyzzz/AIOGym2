@@ -28,6 +28,7 @@ from hflash.plants.compositional import (
 )
 from hflash.plants.physical_field import (
     PHYSICAL_REGIMES,
+    PRIORS,
     PhysicalField,
 )
 
@@ -682,3 +683,100 @@ def test_new_hflash_modules_zero_monorepo_imports_and_clean_hygiene() -> None:
         assert TRAIN_NET_Z == (2, 3, 4, 5)
         assert TRAIN_NET_TOPOLOGIES == ("line", "ring", "star", "islands")
         assert OOD_NET_TOPOLOGIES == ("tree",)
+
+
+# ===========================================================================
+# 6. Regression tests for Issues #418, #420, and #423 on PhysicalField
+# ===========================================================================
+def test_physical_field_primary_only_prior_tier() -> None:
+    """Issue #418: `primary_only` marks primary pairs [1, sign, 1] and all active off-diagonals [1, 0, 0]."""
+    assert "primary_only" in PRIORS
+    cfg = _Cfg(window=24, archive=0)
+    b, c, m = 8, 4, 3
+    env_full = PhysicalField(cfg, b=b, c=c, m=m, seed=2101, device="cpu", regime="coupled", steps=12, prior="full", history="quiet")
+    env_prim = PhysicalField(cfg, b=b, c=c, m=m, seed=2101, device="cpu", regime="coupled", steps=12, prior="primary_only", history="quiet")
+
+    # Identical physical plant parameters regardless of prior tier.
+    assert torch.equal(env_full.gain, env_prim.gain)
+    assert torch.equal(env_full.tau_phys, env_prim.tau_phys)
+    assert torch.equal(env_full.L_phys, env_prim.L_phys)
+    assert torch.equal(env_full.u_eq, env_prim.u_eq)
+
+    j_ix = torch.arange(m)
+    prim_mask = env_prim.mix == j_ix[None, None, :]
+    # Primary edges: [1, sign, 1]
+    assert (env_prim.prior[..., 0][prim_mask] == 1.0).all()
+    assert torch.equal(env_prim.prior[..., 1][prim_mask], env_prim.gain.sign()[prim_mask])
+    assert (env_prim.prior[..., 2][prim_mask] == 1.0).all()
+    # ALL off-diagonal active CV-MV edges: [1, 0, 0] (unknown possible link, NEVER [0, 0, 1])
+    assert (env_prim.prior[..., 0][~prim_mask] == 1.0).all()
+    assert (env_prim.prior[..., 1][~prim_mask] == 0.0).all()
+    assert (env_prim.prior[..., 2][~prim_mask] == 0.0).all()
+
+
+def test_physical_field_confounded_pi_breaks_linear_shortcut() -> None:
+    """Issue #420: `confounded_pi` breaks the (req, err) linear shortcut (< 80% instead of 128/128)."""
+    cfg = _Cfg(window=128, archive=0)
+    for regime in ("ordinary", "slow", "long_deadtime", "inverse", "stiction"):
+        env = PhysicalField(
+            cfg, b=128, c=1, m=1, seed=4917, device="cpu", regime=regime, steps=64, prior="none", history="confounded_pi"
+        )
+        h = env.hist
+        err = h[:, 1:, 0, 3] - h[:, :-1, 0, 0]
+        sign = (h[:, 2:, 1, 3] * (0.52 * err[:, 1:] - 0.30 * err[:, :-1])).sum(1).sign()
+        acc = float((sign == env.gain[:, 0, 0].sign()).float().mean().item())
+        assert acc < 0.80, f"PhysicalField confounded_pi ({regime}) shortcut still too high: {acc:.3f}"
+        # All 3 anti-shortcut modes (true PI, reversed PI, open-loop manual) should be represented.
+        assert set(env.confound_mode.tolist()) == {0, 1, 2}
+
+
+def test_physical_field_delayed_lab_physical_clock_dt_override_invariance() -> None:
+    """Issue #423: Physical-time lab clock & zero-action integrated cost are invariant across 1x vs 2x dt."""
+    cfg = _Cfg(window=64, archive=0)
+
+    def _run_hold(env: PhysicalField):
+        phys_l, y_l, age_l, c_l, e_l = [], [], [], [], []
+        for _ in range(env.steps):
+            c_step, _ = env.step(torch.zeros_like(env.q))
+            phys_l.append(env.phys.clone())
+            y_l.append(env.snap[:, : env.c, 0].clone())
+            age_l.append(env.snap[:, : env.c, 2].clone())
+            c_l.append(c_step.double())
+            e_l.append(env.last_econ_cost.double())
+        return (
+            torch.stack(phys_l, 1),
+            torch.stack(y_l, 1),
+            torch.stack(age_l, 1),
+            torch.stack(c_l, 1).sum(1),
+            torch.stack(e_l, 1).sum(1),
+        )
+
+    # 1. econ_dispatch zero-action parity (96 x 1dt vs 48 x 2dt)
+    e1 = PhysicalField(cfg, b=2, c=2, m=2, seed=909, device="cpu", regime="econ_dispatch", steps=96, history="quiet")
+    e2 = PhysicalField(
+        cfg, b=2, c=2, m=2, seed=909, device="cpu", regime="econ_dispatch", steps=48, history="quiet", dt_override=2.0 * e1.dt_nom
+    )
+    for k in ("gain", "L_phys", "tau_phys", "episode_phys_s", "goal1", "goal2", "load0", "load1", "u_eq", "price"):
+        assert torch.equal(getattr(e1, k), getattr(e2, k)), f"Mismatch on {k}"
+    p1, _, _, jtot1, etot1 = _run_hold(e1)
+    p2, _, _, jtot2, etot2 = _run_hold(e2)
+    assert torch.equal(p1[:, 1::2], p2)
+    assert torch.allclose(jtot1, jtot2, rtol=1e-5, atol=1e-5)
+    assert torch.allclose(etot1, etot2, rtol=1e-5, atol=1e-5)
+
+    # 2. delayed_lab physical clock parity (lab_period_phys_s & lab_lag_phys_s invariant, delivered samples match)
+    u1 = PhysicalField(cfg, b=2, c=2, m=2, seed=909, device="cpu", regime="delayed_lab", steps=96, history="quiet")
+    u2 = PhysicalField(
+        cfg, b=2, c=2, m=2, seed=909, device="cpu", regime="delayed_lab", steps=48, history="quiet", dt_override=2.0 * u1.dt_nom
+    )
+    assert torch.equal(u1.lab_period_phys_s, u2.lab_period_phys_s)
+    assert torch.equal(u1.lab_lag_phys_s, u2.lab_lag_phys_s)
+    assert torch.allclose(u1.lab_period * u1.dt_scale[:, None], u2.lab_period * u2.dt_scale[:, None], atol=1e-5)
+    assert torch.allclose(u1.lab_lag * u1.dt_scale[:, None], u2.lab_lag * u2.dt_scale[:, None], atol=1e-5)
+    pu1, yu1, au1, ju1, _ = _run_hold(u1)
+    pu2, yu2, au2, ju2, _ = _run_hold(u2)
+    assert torch.equal(pu1[:, 1::2], pu2)
+    assert torch.allclose(ju1, ju2, rtol=1e-5, atol=1e-5)
+    mask3 = u1.lab_mask[:, None, :].expand_as(yu2)
+    assert torch.allclose(yu1[:, 1::2][mask3], yu2[mask3], atol=1e-5)
+    assert torch.allclose(au1[:, 1::2][mask3], au2[mask3], atol=1e-4)

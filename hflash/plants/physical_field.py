@@ -46,7 +46,7 @@ PHYSICAL_REGIMES: tuple[str, ...] = (
 )
 
 HISTORIES: tuple[str, ...] = ("random", "quiet", "pi", "joint", "confounded_pi")
-PRIORS: tuple[str, ...] = ("full", "none", "mixed")
+PRIORS: tuple[str, ...] = ("full", "primary_only", "mixed", "none")
 
 
 def _fork_env(self: Any, groups: int) -> None:
@@ -123,6 +123,7 @@ class PhysicalField:
         self.steps = int(steps)
         self.dev = device
         self.groups = 1
+        self.prior_mode = prior
         self.history_kind = history
         self.substeps = int(substeps)
         self.randomize_u_eq = bool(randomize_u_eq)
@@ -214,7 +215,9 @@ class PhysicalField:
             self.gain[:, :2, :2] = base_c * (1.0 + 0.1 * u_p(self.b, 1, 1))
 
         known = torch.ones_like(self.gain)
-        if prior == "mixed":
+        if prior == "primary_only":
+            known = prim.float()
+        elif prior == "mixed":
             known = (u_p(self.b, self.c, self.m) < 0.65).float()
         elif prior == "none":
             known = zero(self.b, self.c, self.m)
@@ -252,13 +255,15 @@ class PhysicalField:
         self.zoh_phase_frac = u_p(self.b, self.c)
         self.quant_step = 0.02 + 0.08 * u_p(self.b, self.c)
 
-        # Causal delayed lab/analyzer physical parameters (for delayed_lab).
+        # Causal delayed lab/analyzer physical parameters (physical seconds, invariant to dt_override; #423).
         lab_mask = u_p(self.b, self.c) < 0.75
         lab_mask[:, 0] = True
         self.lab_mask = lab_mask if regime == "delayed_lab" else torch.zeros(self.b, self.c, device=dev, dtype=torch.bool)
-        self.lab_period_s = (3.0 + torch.floor(u_p(self.b, self.c) * 6.0)).clamp(3.0, 8.0) * self.dt_nom[:, None]
+        self.lab_period_phys_s = (3.0 + torch.floor(u_p(self.b, self.c) * 6.0)).clamp(3.0, 8.0) * self.dt_nom[:, None]
         self.lab_phase_frac = u_p(self.b, self.c)
-        self.lab_lag_s = (1.0 + torch.floor(u_p(self.b, self.c) * 2.0)).clamp(1.0, 2.0) * self.dt_nom[:, None]
+        self.lab_lag_phys_s = (1.0 + torch.floor(u_p(self.b, self.c) * 2.0)).clamp(1.0, 2.0) * self.dt_nom[:, None]
+        self.lab_period_s = self.lab_period_phys_s
+        self.lab_lag_s = self.lab_lag_phys_s
 
         if regime == "boundary_quiet":
             self.noise_scale = 0.0005 + 0.0025 * u_p(self.b, 1, 1)
@@ -367,12 +372,44 @@ class PhysicalField:
         self.zoh_phase = (self.zoh_phase_frac * self.zoh_period.float()).long()
         self.zoh_y = zero(self.b, self.c)
 
-        self.lab_period = torch.round(self.lab_period_s / self.dt[:, None]).long().clamp(3, 16)
-        self.lab_phase = (self.lab_phase_frac * self.lab_period.float()).long()
-        self.lab_lag = torch.round(self.lab_lag_s / self.dt[:, None]).long().clamp(1, 4)
-        self.lab_buf = zero(self.b, 8, self.c)
-        self.lab_y = zero(self.b, self.c)
-        self.lab_age_ticks = torch.where(self.lab_mask, self.lab_lag.float(), zero(self.b, self.c))
+        # Physical-time lab clock: instrument samples at `t_sample = n * lab_period_phys_s`
+        # and delivers at `t_deliver = t_sample + lab_lag_phys_s`, strictly independent of `dt_override`.
+        self.lab_period = self.lab_period_phys_s / self.dt[:, None]
+        self.lab_phase = torch.zeros(self.b, self.c, device=dev, dtype=torch.long)
+        self.lab_lag = self.lab_lag_phys_s / self.dt[:, None]
+        lab_noise_seed = (int(seed) * 2_654_435_761 + 0x2F6E2B1) & 0x7FFFFFFF
+        g_lab = torch.Generator(device=dev).manual_seed(lab_noise_seed)
+        self._lab_sample_noise = torch.randn(self.b, 256, self.c, generator=g_lab, device=dev) * self.noise_scale
+        self._lab_val = zero(self.b, 16, self.c)
+        self._lab_t_sample = torch.full((self.b, 16, self.c), -1e9, device=dev, dtype=torch.float32)
+        self._lab_t_deliver = torch.full((self.b, 16, self.c), 1e9, device=dev, dtype=torch.float32)
+        self._lab_write_idx = torch.zeros(self.b, self.c, device=dev, dtype=torch.long)
+        t_start_s = -float(self.w) * self.dt[:, None]
+        eps_init = 1e-5 * self.dt_nom[:, None]
+        n_deliv0 = torch.floor((t_start_s - self.lab_lag_phys_s + eps_init) / self.lab_period_phys_s).long()
+        t_deliv0 = n_deliv0.float() * self.lab_period_phys_s
+        n_deliv0_idx = torch.remainder(n_deliv0, 256).unsqueeze(1)
+        val_deliv0 = self.y_eq + self._lab_sample_noise.gather(1, n_deliv0_idx).squeeze(1)
+        self._lab_last_val = val_deliv0.clone()
+        self._lab_last_t_sample = t_deliv0.clone()
+        # Capture any in-flight sample taken in `(t_start_s - lab_lag_phys_s, t_start_s]`.
+        n_cur0 = torch.floor((t_start_s + eps_init) / self.lab_period_phys_s).long()
+        has_inflight = self.lab_mask & (n_cur0 > n_deliv0)
+        t_inf = n_cur0.float() * self.lab_period_phys_s
+        val_inf = self.y_eq + self._lab_sample_noise.gather(1, torch.remainder(n_cur0, 256).unsqueeze(1)).squeeze(1)
+        self._lab_val[:, 0] = torch.where(has_inflight, val_inf, self._lab_val[:, 0])
+        self._lab_t_sample[:, 0] = torch.where(has_inflight, t_inf, self._lab_t_sample[:, 0])
+        self._lab_t_deliver[:, 0] = torch.where(
+            has_inflight, t_inf + self.lab_lag_phys_s, self._lab_t_deliver[:, 0]
+        )
+        self._lab_write_idx = has_inflight.long()
+        self._lab_next_n = n_cur0 + 1
+        self.lab_y = self._lab_last_val.clone()
+        self.lab_age_ticks = torch.where(
+            self.lab_mask,
+            (t_start_s - self._lab_last_t_sample) / self.dt[:, None],
+            zero(self.b, self.c),
+        )
 
         # Physical event clocks (aligned in seconds across different dt_override).
         self.episode_phys_s = float(self.steps) * self.dt
@@ -441,6 +478,28 @@ class PhysicalField:
             base = self.base_pair.transpose(1, 2)
             step_idx = 0
 
+            # Per-episode anti-shortcut legacy controller mix for `confounded_pi`:
+            #   45% disturbance-dominated closed-loop PI (true sign, randomized kp/ki)
+            #   30% mis-wired / reversed-sign legacy controller (clamped safe range, bipolar SP)
+            #   25% open-loop manual/operator step pulses + uncorrelated setpoint chatter
+            if history == "confounded_pi":
+                conf_mode_u = u_t(self.b, 1)
+                conf_is_true = conf_mode_u < 0.45
+                conf_is_rev = (conf_mode_u >= 0.45) & (conf_mode_u < 0.75)
+                self.confound_mode = torch.where(
+                    conf_is_true[:, 0],
+                    torch.zeros(self.b, device=dev, dtype=torch.long),
+                    torch.where(
+                        conf_is_rev[:, 0],
+                        torch.ones(self.b, device=dev, dtype=torch.long),
+                        torch.full((self.b,), 2, device=dev, dtype=torch.long),
+                    ),
+                )
+            else:
+                conf_is_true = torch.ones(self.b, 1, device=dev, dtype=torch.bool)
+                conf_is_rev = torch.zeros(self.b, 1, device=dev, dtype=torch.bool)
+                self.confound_mode = torch.zeros(self.b, device=dev, dtype=torch.long)
+
             # Archive segments (0 .. k_arch - 1): distinct operating stories when k_arch > 1.
             for seg in range(k_arch):
                 seg_kind = seg % 4
@@ -477,7 +536,14 @@ class PhysicalField:
                         self.load = (self.load0 + d_pulse) if (q1 <= k < q3) else self.load0
                         err_h = self.target - self.y
                         sig = torch.bmm(base, err_h.unsqueeze(-1)).squeeze(-1)
-                        move = 0.25 * (sig - prev_sig) + 0.20 * sig
+                        if history == "confounded_pi":
+                            m_true = 0.22 * (sig - prev_sig) + 0.14 * sig
+                            m_rev = -(0.12 * (sig - prev_sig) + 0.08 * sig)
+                            q_rev_lim = (self.q + m_rev).clamp(self.u_eq - 0.30, self.u_eq + 0.30) - self.q
+                            m_man = (self.u_eq + 0.55 * (req[:, k] - self.u_eq)) - self.q
+                            move = torch.where(conf_is_true, m_true, torch.where(conf_is_rev, q_rev_lim, m_man))
+                        else:
+                            move = 0.25 * (sig - prev_sig) + 0.20 * sig
                         prev_sig = sig
                     elif seg_kind == 2:
                         # Near-saturation excursion segment.
@@ -512,20 +578,48 @@ class PhysicalField:
 
             sp_off = (u_t(self.b, 1, self.m) * 0.40 - 0.20)
             if history == "confounded_pi":
-                d_renew = u_t(self.b, win, self.c) < 0.11
+                d_renew = u_t(self.b, win, self.c) < 0.14
                 d_idx = (torch.arange(1, win + 1, device=dev)[None, :, None] * d_renew).cummax(dim=1).values
-                d_raw = (u_t(self.b, win + 1, self.c) * 2.0 - 1.0) * 0.40
+                d_amp = torch.where(conf_is_true, 0.85, torch.where(conf_is_rev, 0.22, 0.22))
+                d_raw = (u_t(self.b, win + 1, self.c) * 2.0 - 1.0) * d_amp[:, :, None]
                 d_raw[:, 0] = 0.0
                 d_hist = self.load0[:, None, :] + d_raw.gather(1, d_idx)
-                sp_nudge = self.y_eq[:, None, :] + (u_t(self.b, win // 29 + 2, self.c) * 2.0 - 1.0) * 0.14
+
+                # Setpoint excitation: mild on disturbance-PI, bipolar steps on rev-PI, chatter on manual.
+                sp_renew_p = torch.where(conf_is_true, 0.03, torch.where(conf_is_rev, 0.09, 0.16))
+                sp_renew = u_t(self.b, win, self.c) < sp_renew_p[:, :, None]
+                sp_idx = (torch.arange(1, win + 1, device=dev)[None, :, None] * sp_renew).cummax(dim=1).values
+                sp_amp = torch.where(conf_is_true, 0.06, torch.where(conf_is_rev, 0.42, 0.38))
+                sp_raw = (u_t(self.b, win + 1, self.c) * 2.0 - 1.0) * sp_amp[:, :, None]
+                sp_raw[:, 0] = 0.0
+                sp_hist = (self.y_eq[:, None, :] + sp_raw.gather(1, sp_idx)).clamp(-1.1, 1.1)
+
+                # Open-loop manual/operator step pulses independent of (target - y) and gain sign.
+                m_renew = u_t(self.b, win, self.m) < 0.14
+                m_idx = (torch.arange(1, win + 1, device=dev)[None, :, None] * m_renew).cummax(dim=1).values
+                m_raw = (u_t(self.b, win + 1, self.m) * 2.0 - 1.0) * 0.20
+                m_raw[:, 0] = 0.0
+                man_q = (self.u_eq[:, None, :] + m_raw.gather(1, m_idx)).clamp(-0.92, 0.92)
+
+                # Randomized per-episode PI gains so no single linear (req, err) filter leaks true sign.
+                kp_true = 0.24 + 0.28 * u_t(self.b, 1)
+                ki_true = 0.025 + 0.055 * u_t(self.b, 1)
+                kp_rev = 0.10 + 0.14 * u_t(self.b, 1)
+                ki_rev = 0.04 + 0.07 * u_t(self.b, 1)
+                rev_lo = (self.u_eq - 0.18).clamp(-0.95, 0.95)
+                rev_hi = (self.u_eq + 0.18).clamp(-0.95, 0.95)
+
                 prev_sig = zero(self.b, self.m)
                 for k in range(win):
                     self.load = d_hist[:, k]
-                    if k % 29 == 0:
-                        self.target = sp_nudge[:, k // 29]
+                    self.target = sp_hist[:, k]
                     err_h = self.target - self.y
                     sig = torch.bmm(base, err_h.unsqueeze(-1)).squeeze(-1)
-                    move = 0.30 * (sig - prev_sig) + 0.22 * sig
+                    move_true = kp_true * (sig - prev_sig) + ki_true * sig
+                    raw_rev = -(kp_rev * (sig - prev_sig) + ki_rev * sig)
+                    move_rev = torch.clamp(self.q + raw_rev, min=rev_lo, max=rev_hi) - self.q
+                    move_man = man_q[:, k] - self.q
+                    move = torch.where(conf_is_true, move_true, torch.where(conf_is_rev, move_rev, move_man))
                     prev_sig = sig
                     f = (move / self.rate).clamp(-1.0, 1.0)
                     self._advance(f)
@@ -620,6 +714,26 @@ class PhysicalField:
             any_trip = any_trip | (phys_sub.abs() > self.trip_limit).any(dim=1)
             self.ptr_sub += 1
 
+            if self.regime == "delayed_lab":
+                t_sub = (float(self.ptr_sub) / float(self.substeps) - float(self.w)) * self.dt
+                eps_lab = 1e-5 * self.dt_nom[:, None]
+                n_due = torch.floor((t_sub[:, None] + eps_lab) / self.lab_period_phys_s).long()
+                take = self.lab_mask & (n_due >= self._lab_next_n)
+                t_samp = n_due.float() * self.lab_period_phys_s
+                n_idx = torch.remainder(n_due, 256).unsqueeze(1)
+                s_val = phys_sub + self._lab_sample_noise.gather(1, n_idx).squeeze(1)
+                slot = torch.remainder(self._lab_write_idx, 16).unsqueeze(1)
+                old_val = self._lab_val.gather(1, slot).squeeze(1)
+                old_ts = self._lab_t_sample.gather(1, slot).squeeze(1)
+                old_td = self._lab_t_deliver.gather(1, slot).squeeze(1)
+                self._lab_val.scatter_(1, slot, torch.where(take, s_val, old_val).unsqueeze(1))
+                self._lab_t_sample.scatter_(1, slot, torch.where(take, t_samp, old_ts).unsqueeze(1))
+                self._lab_t_deliver.scatter_(
+                    1, slot, torch.where(take, t_samp + self.lab_lag_phys_s, old_td).unsqueeze(1)
+                )
+                self._lab_write_idx = self._lab_write_idx + take.long()
+                self._lab_next_n = torch.where(take, n_due + 1, self._lab_next_n)
+
         self.phys = phys_sub
         self._sub_peak_viol = peak_viol
         self._sub_trip = any_trip
@@ -638,20 +752,23 @@ class PhysicalField:
             self.y = self.zoh_y
             age_s = torch.zeros_like(self.y)
         elif self.regime == "delayed_lab":
-            self.lab_buf[:, index % 8] = raw_y
-            if index == 0:
-                self.lab_buf.copy_(raw_y[:, None, :].expand_as(self.lab_buf))
-                self.lab_y = raw_y.clone()
-                self.lab_age_ticks = torch.where(self.lab_mask, self.lab_lag.float(), torch.zeros_like(raw_y))
-            else:
-                arrived = torch.remainder(index + self.lab_phase, self.lab_period) == 0
-                read_slot = torch.remainder(index - self.lab_lag, 8).unsqueeze(1)
-                delayed = self.lab_buf.gather(1, read_slot).squeeze(1)
-                self.lab_y = torch.where(self.lab_mask, torch.where(arrived, delayed, self.lab_y), raw_y)
-                new_age = torch.where(arrived, self.lab_lag.float(), self.lab_age_ticks + 1.0)
-                self.lab_age_ticks = torch.where(self.lab_mask, new_age, torch.zeros_like(raw_y))
+            t_now = float(index - self.w) * self.dt
+            eps_lab = 1e-5 * self.dt_nom[:, None, None]
+            delivered = self._lab_t_deliver <= (t_now[:, None, None] + eps_lab)
+            cand_t = torch.where(delivered, self._lab_t_sample, torch.full_like(self._lab_t_sample, -1e9))
+            best_t, best_slot = cand_t.max(dim=1)
+            has_new = self.lab_mask & (best_t > self._lab_last_t_sample + 1e-6)
+            best_val = self._lab_val.gather(1, best_slot.unsqueeze(1)).squeeze(1)
+            self._lab_last_val = torch.where(has_new, best_val, self._lab_last_val)
+            self._lab_last_t_sample = torch.where(has_new, best_t, self._lab_last_t_sample)
+            self.lab_y = torch.where(self.lab_mask, self._lab_last_val, raw_y)
+            age_s = torch.where(
+                self.lab_mask,
+                (t_now[:, None] - self._lab_last_t_sample).clamp_min(0.0),
+                torch.zeros_like(raw_y),
+            )
+            self.lab_age_ticks = age_s / self.dt[:, None]
             self.y = self.lab_y
-            age_s = self.lab_age_ticks * self.dt[:, None]
         else:
             self.y = raw_y
             age_s = torch.zeros_like(self.y)
@@ -694,25 +811,36 @@ class PhysicalField:
         self.dead = prev_dead | trip
         self.last_max_viol = self._sub_peak_viol * active
         self.last_any_viol = ((self._sub_peak_viol > 0.0) | trip) & (~prev_dead)
-        cost = (loss * self.dt_scale) * active + econ + 0.5 * newtrip.float() + self.dead.float() * 3.0
+        # Cost dimensions (explicit physical-time accounting, Issue #423):
+        #   - Running tracking/zone loss, economic operating rate, and ongoing tripped downtime
+        #     integrate over physical time via `dt_scale = dt / dt_nom`.
+        #   - One-time trip event penalty (`0.5 * newtrip`) is strictly per-event.
+        #   - Valve stroke wear (`move`, `change`) is scaled per physical stroke.
+        cost = (
+            (loss * self.dt_scale) * active
+            + econ
+            + 0.5 * newtrip.float()
+            + (self.dead.float() * 3.0) * self.dt_scale
+        )
 
         # Physical-time event firing (aligned in physical seconds across dt_override).
         elapsed_s = float(t + 1) * self.dt
-        fire_load = (elapsed_s >= self.t_load_s - 1e-5) & (~self._load_applied)
+        tol_s = 1e-4 * self.dt
+        fire_load = (elapsed_s >= self.t_load_s - tol_s) & (~self._load_applied)
         self.load = torch.where(fire_load[:, None], self.load1, self.load)
         self._load_applied = self._load_applied | fire_load
 
         if self.regime in ("shift", "inverse", "zone", "delayed_lab", "econ_dispatch"):
-            fire_shift = (elapsed_s >= self.t_shift_s - 1e-5) & (~self._shift_applied)
+            fire_shift = (elapsed_s >= self.t_shift_s - tol_s) & (~self._shift_applied)
             self.target = torch.where(fire_shift[:, None], self.goal2, self.target)
             self._shift_applied = self._shift_applied | fire_shift
 
         if self.regime == "outage":
-            fire_out = (elapsed_s >= self.t_outage_start_s - 1e-5) & (~self._outage_started)
+            fire_out = (elapsed_s >= self.t_outage_start_s - tol_s) & (~self._outage_started)
             self.mob = torch.where(fire_out[:, None], 1.0 - self.lost, self.mob)
             self._outage_started = self._outage_started | fire_out
 
-            fire_rec = (elapsed_s >= self.t_outage_end_s - 1e-5) & (~self._outage_ended)
+            fire_rec = (elapsed_s >= self.t_outage_end_s - tol_s) & (~self._outage_ended)
             self.mob = torch.where(fire_rec[:, None], torch.ones_like(self.mob), self.mob)
             self._outage_ended = self._outage_ended | fire_rec
 

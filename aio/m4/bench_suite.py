@@ -55,10 +55,18 @@ from aio.m4.eval_envs import (
     DEV_CASE_MAP,
     EVAL_CASES,
     BumplessPI,
+    ColinearOutageRig,
+    CompressedAirHeaderPlant,
+    DelayChoiceRig,
     EvalCase,
     PairRig,
+    SamePlantRateRig,
+    cum_gain_baseline,
     hold_policy,
     make_eval_env,
+    oracle_delay_upper,
+    rollout_baseline,
+    summarize_physical_time_metrics,
 )
 from aio.m4.hflash_controller import AIOM4PublicController
 from aio.m4.recorded_audit import METHODOLOGICAL_NOTE as RECORDED_METHODOLOGICAL_NOTE, run_recorded_audit
@@ -108,6 +116,24 @@ REQUIRED_METRICS: tuple[str, ...] = (
     "econ_cost",
     "latency_ms",
 )
+
+# Canonical 8 frozen AIOGym Bench tracks required for release-audit completeness (#422).
+REQUIRED_HFLASH_FROZEN_TRACKS: tuple[str, ...] = (
+    "synth-12x5",
+    "synth-24x10",
+    "synth-48x20",
+    "shift-12x5",
+    "fault-12x5",
+    "mech-heldout",
+    "mech-industrial",
+    "unpaired-12x5",
+)
+
+RELEASE_AUDIT_MIN_EVAL_B: int = 16
+RELEASE_AUDIT_MIN_EVAL_B_LARGE: int = 8
+RELEASE_AUDIT_MIN_EVAL_STEPS: int = 64
+RELEASE_AUDIT_MIN_PAIR_N: int = 16
+RELEASE_AUDIT_MIN_PAIR_STEPS: int = 32
 
 # Mercy's 161-setting dev-tuned BumplessPI grid (design/05-findings.md §3 & bench/effort.py):
 # 1 zero-action hold + 10 KP x 8 KI x 2 initial-kick modes = 161 settings.
@@ -1171,7 +1197,7 @@ def _summarize_method_arrays(
     *,
     latency_ms: float,
 ) -> dict[str, Any]:
-    """Summarize `(n_seeds, n_units)` metric arrays into all 8 required metrics + cross-seed stats."""
+    """Summarize `(n_seeds, n_units)` metric arrays into all 8 required metrics + per-seed & primary stats."""
     j_arr = metric_stack["J"]
     trip_arr = metric_stack["trip_rate"]
     stats: dict[str, Any] = {}
@@ -1183,10 +1209,23 @@ def _summarize_method_arrays(
     stats["latency_ms"] = round(float(latency_ms), 4)
     per_seed_j = [round(float(row.mean()), 7) for row in j_arr]
     per_seed_trip = [round(float(row.mean()), 7) for row in trip_arr]
+    per_seed_tail10 = [tail10_mean(row) for row in j_arr]
+    per_seed_trip_units = [[int(i) for i, v in enumerate(row) if float(v) > 0.5] for row in trip_arr]
+    per_seed_n_trips = [len(u_list) for u_list in per_seed_trip_units]
     stats["per_seed_J"] = per_seed_j
     stats["seed_J_range"] = [min(per_seed_j), max(per_seed_j)] if per_seed_j else [0.0, 0.0]
     stats["seed_J_spread"] = round(float(max(per_seed_j) - min(per_seed_j)), 7) if len(per_seed_j) >= 2 else 0.0
     stats["per_seed_trip_rate"] = per_seed_trip
+    stats["per_seed_tail10"] = per_seed_tail10
+    stats["per_seed_n_trips"] = per_seed_n_trips
+    stats["per_seed_trip_units"] = per_seed_trip_units
+    # Primary candidate (index 0 = `--ckpt`) isolated metrics for release-audit gates (#422).
+    stats["primary_J"] = per_seed_j[0] if per_seed_j else 0.0
+    stats["primary_tail10"] = per_seed_tail10[0] if per_seed_tail10 else 0.0
+    stats["primary_trip_rate"] = per_seed_trip[0] if per_seed_trip else 0.0
+    stats["primary_n_trips"] = per_seed_n_trips[0] if per_seed_n_trips else 0
+    stats["primary_trip_units"] = per_seed_trip_units[0] if per_seed_trip_units else []
+    stats["all_finite"] = bool(all(np.isfinite(arr).all() for arr in metric_stack.values()))
     return stats
 
 
@@ -1243,6 +1282,8 @@ def run_eval(a: argparse.Namespace) -> dict[str, Any]:
         latency = _measure_step_latency(nets[0], lat_shapes, ticks=min(int(a.steps), 64))
 
     all_cases = _collect_eval_cases()
+    known_case_names = {c.name for c in all_cases}
+    unknown_only_cases = sorted(only_set - known_case_names) if only_set is not None else []
     bench_summary: dict[str, Any] = {}
     paired_summary: dict[str, Any] = {}
     unit_rows: list[dict[str, Any]] = []
@@ -1256,12 +1297,14 @@ def run_eval(a: argparse.Namespace) -> dict[str, Any]:
 
         if case.family == "pair":
             if case.where == "archive" and cfg.archive == 0:
-                paired_summary[case.name] = dict(pillar=p_canon, status="skipped_no_archive")
+                paired_summary[case.name] = dict(pillar=p_canon, task=case.task, where=case.where, status="skipped_no_archive")
                 continue
             max_lag = 4 if case.task == "sign" else max(case.lag_pair)
             min_w = max(80 if max_lag >= 48 else 0, max_lag + 6 + cfg.fast + 4)
             if cfg.window < min_w:
-                paired_summary[case.name] = dict(pillar=p_canon, lag_pair=list(case.lag_pair), status=f"skipped_window_lt_{min_w}")
+                paired_summary[case.name] = dict(
+                    pillar=p_canon, task=case.task, where=case.where, lag_pair=list(case.lag_pair), status=f"skipped_window_lt_{min_w}"
+                )
                 continue
 
             n_pairs = max(2, int(a.pair_n))
@@ -1280,6 +1323,8 @@ def run_eval(a: argparse.Namespace) -> dict[str, Any]:
                 steps=p_steps,
                 views={},
             )
+            if case.task == "delay":
+                entry["note_416"] = "PairRig delay view='told' equals 'flat' (sign is already public); see delay_choice_* for decision-separating delay eval."
             for view in ("right", "wrong", "flat", "told"):
                 seed_metrics: dict[str, list[np.ndarray]] = {}
                 seed_pair_j: list[np.ndarray] = []
@@ -1336,12 +1381,15 @@ def run_eval(a: argparse.Namespace) -> dict[str, Any]:
                 lat_view = _resolve_case_latency_ms(latency, 1, 1, float(np.mean(step_lat_ms_list)))
                 v_stats = _summarize_method_arrays(metric_stack, latency_ms=lat_view)
                 v_stats["right_direction"] = round(float(np.mean(seed_dir)), 6)
+                v_stats["primary_right_direction"] = round(float(seed_dir[0]), 6)
                 v_stats["zero"] = round(float(np.mean(seed_zero)), 6)
                 entry["views"][view] = v_stats
 
             for comp in ("wrong", "flat"):
                 entry[f"J_right_minus_{comp}"] = paired_bootstrap_summary(views_j["right"] - views_j[comp])
+                entry[f"primary_J_right_minus_{comp}"] = paired_bootstrap_summary(views_j["right"][0:1] - views_j[comp][0:1])
             entry["J_wrong_minus_flat"] = paired_bootstrap_summary(views_j["wrong"] - views_j["flat"])
+            entry["primary_J_wrong_minus_flat"] = paired_bootstrap_summary(views_j["wrong"][0:1] - views_j["flat"][0:1])
             paired_summary[case.name] = entry
             pillar_records.setdefault(p_canon, []).append(
                 dict(case=case.name, kind="pair", stats=entry["views"]["right"], vs_pi=None, vs_pi_budget=None)
@@ -1350,6 +1398,152 @@ def run_eval(a: argparse.Namespace) -> dict[str, Any]:
                 f"[pair] {case.name:22s} right={entry['views']['right']['J']:.5f} "
                 f"flat={entry['views']['flat']['J']:.5f} wrong={entry['views']['wrong']['J']:.5f} "
                 f"dir={entry['views']['right']['right_direction']:.3f}",
+                flush=True,
+            )
+            continue
+
+        if case.family == "delay_choice":
+            if case.where == "archive" and cfg.archive == 0:
+                paired_summary[case.name] = dict(pillar=p_canon, task="delay_choice", where=case.where, status="skipped_no_archive")
+                continue
+            max_lag = max(case.lag_pair)
+            min_w = max_lag + 6 + cfg.fast + 4
+            if cfg.window < min_w:
+                paired_summary[case.name] = dict(
+                    pillar=p_canon, task="delay_choice", where=case.where, lag_pair=list(case.lag_pair), status=f"skipped_window_lt_{min_w}"
+                )
+                continue
+
+            n_pairs = max(2, int(a.pair_n))
+            p_steps = 48 if int(a.pair_steps) == 40 else int(a.pair_steps)
+            views_j_dc: dict[str, np.ndarray] = {}
+            entry_dc: dict[str, Any] = dict(
+                pillar=p_canon,
+                task="delay_choice",
+                where=case.where,
+                lag_pair=list(case.lag_pair),
+                seed=case.seed,
+                n_pairs=n_pairs,
+                n_seeds=len(nets),
+                steps=p_steps,
+                views={},
+                baselines={},
+            )
+            # Baselines: timing-blind CumGainBaseline (right/wrong/flat) + privileged OracleDelayUpper
+            base_j_arrays: dict[str, np.ndarray] = {}
+            for b_tag, b_view, b_fn_factory in (
+                ("cum_gain_right", "right", cum_gain_baseline),
+                ("cum_gain_wrong", "wrong", cum_gain_baseline),
+                ("cum_gain_flat", "flat", cum_gain_baseline),
+                ("oracle_delay_upper", "right", oracle_delay_upper),
+            ):
+                b_env = DelayChoiceRig(
+                    cfg, n=n_pairs, steps=p_steps, seed=case.seed, where=case.where, view=b_view, device=dev, lag_pair=case.lag_pair
+                )
+                b_res = rollout_baseline(b_env, b_fn_factory(), steps=p_steps)
+                j_unit = b_res["J"].cpu().numpy().astype(np.float64)
+                base_j_arrays[b_tag] = j_unit.reshape(n_pairs, 2).mean(axis=1)
+                entry_dc["baselines"][b_tag] = dict(
+                    J=round(float(j_unit.mean()), 7),
+                    J_fast=round(float(j_unit[::2].mean()), 7),
+                    J_slow=round(float(j_unit[1::2].mean()), 7),
+                    tail10=tail10_mean(j_unit),
+                    travel=round(float(b_res["travel"].mean().item()), 6),
+                    econ_cost=round(float(b_res["econ_cost"].mean().item()), 6),
+                )
+            entry_dc["baselines"]["cum_gain_max_right_minus_wrong"] = round(
+                float(np.abs(base_j_arrays["cum_gain_right"] - base_j_arrays["cum_gain_wrong"]).max()), 9
+            )
+
+            for view in ("right", "wrong", "flat", "told"):
+                seed_metrics = {}
+                seed_pair_j = []
+                seed_sep_acc: list[float] = []
+                seed_mv1_fast: list[float] = []
+                seed_mv1_slow: list[float] = []
+                step_lat_ms_list = []
+                for s_idx, net in enumerate(nets):
+                    env = DelayChoiceRig(
+                        cfg, n=n_pairs, steps=p_steps, seed=case.seed, where=case.where, view=view, device=dev, lag_pair=case.lag_pair
+                    )
+                    t0_r = time.perf_counter()
+                    ep = roll(net, env, p_steps, 1, case.seed + 1, 0.0, amp=amp)
+                    dt_ms_step = (time.perf_counter() - t0_r) * 1e3 / max(1, p_steps * 2 * n_pairs)
+                    step_lat_ms_list.append(dt_ms_step)
+                    m_np = _extract_episode_metrics(ep, cfg)
+                    for mk, mv in m_np.items():
+                        seed_metrics.setdefault(mk, []).append(mv)
+                    j_pair = m_np["J"].reshape(n_pairs, 2).mean(axis=1)
+                    seed_pair_j.append(j_pair)
+
+                    # Measure early expensive MV1 usage separation (ticks 0..deadline-1): slow should use MORE MV1 than fast!
+                    early_t = min(p_steps, int(env.deadline))
+                    u1_early = ep["tape"][:, cfg.window + 1 : cfg.window + 1 + early_t, 2, 0].abs().mean(dim=1).cpu().numpy()
+                    u1_fast = u1_early[::2]
+                    u1_slow = u1_early[1::2]
+                    seed_mv1_fast.append(float(u1_fast.mean()))
+                    seed_mv1_slow.append(float(u1_slow.mean()))
+                    seed_sep_acc.append(float((u1_slow > u1_fast + 1e-6).mean()))
+                    for idx_u in range(2 * n_pairs):
+                        paired_rows.append(
+                            dict(
+                                case=case.name,
+                                pillar=p_canon,
+                                actor_idx=s_idx,
+                                task="delay_choice",
+                                where=case.where,
+                                view=view,
+                                pair=idx_u // 2,
+                                lag=int(env.lag[idx_u].item()),
+                                gain=1.0,
+                                action0=round(float(ep["cmd"][idx_u, 0, 1].item()), 6),
+                                right_direction=int(u1_slow[idx_u // 2] > u1_fast[idx_u // 2] + 1e-6),
+                                J=round(float(m_np["J"][idx_u]), 8),
+                            )
+                        )
+                    del ep, env
+
+                pair_j_stack = np.stack(seed_pair_j, axis=0)
+                views_j_dc[view] = pair_j_stack
+                metric_stack = {mk: np.stack(vals, axis=0) for mk, vals in seed_metrics.items()}
+                lat_view = _resolve_case_latency_ms(latency, 1, 2, float(np.mean(step_lat_ms_list)))
+                v_stats = _summarize_method_arrays(metric_stack, latency_ms=lat_view)
+                v_stats["right_direction"] = round(float(np.mean(seed_sep_acc)), 6)
+                v_stats["primary_right_direction"] = round(float(seed_sep_acc[0]), 6)
+                v_stats["mv1_early_fast"] = round(float(np.mean(seed_mv1_fast)), 6)
+                v_stats["mv1_early_slow"] = round(float(np.mean(seed_mv1_slow)), 6)
+                v_stats["mv1_separation_gap"] = round(float(np.mean(seed_mv1_slow) - np.mean(seed_mv1_fast)), 6)
+                entry_dc["views"][view] = v_stats
+
+            for comp in ("wrong", "flat"):
+                entry_dc[f"J_right_minus_{comp}"] = paired_bootstrap_summary(views_j_dc["right"] - views_j_dc[comp])
+                entry_dc[f"primary_J_right_minus_{comp}"] = paired_bootstrap_summary(
+                    views_j_dc["right"][0:1] - views_j_dc[comp][0:1]
+                )
+            entry_dc["J_wrong_minus_flat"] = paired_bootstrap_summary(views_j_dc["wrong"] - views_j_dc["flat"])
+            entry_dc["primary_J_wrong_minus_flat"] = paired_bootstrap_summary(
+                views_j_dc["wrong"][0:1] - views_j_dc["flat"][0:1]
+            )
+            entry_dc["J_right_minus_cum_gain"] = paired_bootstrap_summary(
+                views_j_dc["right"] - base_j_arrays["cum_gain_right"][None, :]
+            )
+            entry_dc["primary_J_right_minus_cum_gain"] = paired_bootstrap_summary(
+                views_j_dc["right"][0:1] - base_j_arrays["cum_gain_right"][None, :]
+            )
+            entry_dc["J_right_minus_oracle"] = paired_bootstrap_summary(
+                views_j_dc["right"] - base_j_arrays["oracle_delay_upper"][None, :]
+            )
+            entry_dc["primary_J_right_minus_oracle"] = paired_bootstrap_summary(
+                views_j_dc["right"][0:1] - base_j_arrays["oracle_delay_upper"][None, :]
+            )
+            paired_summary[case.name] = entry_dc
+            pillar_records.setdefault(p_canon, []).append(
+                dict(case=case.name, kind="delay_choice", stats=entry_dc["views"]["right"], vs_pi=None, vs_pi_budget=None)
+            )
+            print(
+                f"[delay_choice] {case.name:20s} right={entry_dc['views']['right']['J']:.5f} "
+                f"flat={entry_dc['views']['flat']['J']:.5f} cum_gain={entry_dc['baselines']['cum_gain_right']['J']:.5f} "
+                f"oracle={entry_dc['baselines']['oracle_delay_upper']['J']:.5f}",
                 flush=True,
             )
             continue
@@ -1496,13 +1690,23 @@ def run_eval(a: argparse.Namespace) -> dict[str, Any]:
         # Backward-compatible aliases
         agg["mean_J"] = agg["J"]
         agg["mean_trip"] = agg["trip_rate"]
-        # Cross-seed pillar range
+        # Cross-seed pillar range + primary candidate (index 0) isolated metrics (#422)
         n_s = len(nets)
         per_seed_p_j = [
             round(float(np.mean([r["stats"]["per_seed_J"][si] for r in recs if len(r["stats"].get("per_seed_J", [])) > si])), 6)
             for si in range(n_s)
         ]
+        per_seed_p_t10 = [
+            round(
+                float(np.mean([r["stats"]["per_seed_tail10"][si] for r in recs if len(r["stats"].get("per_seed_tail10", [])) > si])),
+                6,
+            )
+            for si in range(n_s)
+        ]
         agg["per_seed_J"] = per_seed_p_j
+        agg["per_seed_tail10"] = per_seed_p_t10
+        agg["primary_J"] = per_seed_p_j[0] if per_seed_p_j else agg["J"]
+        agg["primary_tail10"] = per_seed_p_t10[0] if per_seed_p_t10 else agg["tail10"]
         agg["seed_J_range"] = [min(per_seed_p_j), max(per_seed_p_j)] if per_seed_p_j else [0.0, 0.0]
         vs_pi_deltas = [float(r["vs_pi"]["delta"]) for r in recs if r.get("vs_pi") is not None]
         vs_pib_deltas = [float(r["vs_pi_budget"]["delta"]) for r in recs if r.get("vs_pi_budget") is not None]
@@ -1524,6 +1728,7 @@ def run_eval(a: argparse.Namespace) -> dict[str, Any]:
         latency_cpu_ms=latency,
         bench=bench_summary,
         paired=paired_summary,
+        unknown_only_cases=unknown_only_cases,
     )
     write_text_atomic(dst / "bench.json", json.dumps(full_report, indent=2, allow_nan=False) + "\n")
     write_text_atomic(dst / "paired.json", json.dumps(paired_summary, indent=2, allow_nan=False) + "\n")
@@ -1842,7 +2047,7 @@ def _compare_against_baseline(
             base_p = baseline["m4_pillars"].get(pname)
             if not isinstance(cand_p, Mapping) or not isinstance(base_p, Mapping):
                 continue
-            cand_j = cand_p.get("J", cand_p.get("mean_J"))
+            cand_j = cand_p.get("primary_J", cand_p.get("J", cand_p.get("mean_J")))
             base_j = base_p.get("J", base_p.get("mean_J"))
             entry_p: dict[str, Any] = {}
             if isinstance(cand_j, (int, float)) and isinstance(base_j, (int, float)):
@@ -1851,7 +2056,7 @@ def _compare_against_baseline(
                 entry_p.update(cand_J=float(cand_j), base_J=float(base_j), delta_J=dj, delta_J_pct=pct)
                 if pct > 5.0:
                     regressions.append(f"pillar:{pname} J regressed {pct:+.2f}% ({cand_j:.5f} vs {base_j:.5f})")
-            cand_t10 = cand_p.get("tail10")
+            cand_t10 = cand_p.get("primary_tail10", cand_p.get("tail10"))
             base_t10 = base_p.get("tail10")
             if isinstance(cand_t10, (int, float)) and isinstance(base_t10, (int, float)):
                 dt10 = round(float(cand_t10) - float(base_t10), 6)
@@ -2094,9 +2299,35 @@ def run_release_audit(a: argparse.Namespace) -> dict[str, Any]:
         risks.append(f"Simulator isolation violation on fresh controller: {iso_hit}")
 
     # ------------------------------------------------------------------
+    # Explicit Release-Audit Manifest (#422: prevents empty/partial exam false PASS)
+    # ------------------------------------------------------------------
+    all_eval_cases = _collect_eval_cases()
+    required_closed_loop_cases = [c.name for c in all_eval_cases if c.family not in ("pair", "delay_choice")]
+    required_sign_cases = ["pair_sign_recent"] + (["pair_sign_archive"] if pol.cfg.archive > 0 else [])
+    required_delay_choice_cases = ["delay_choice_recent"] + (["delay_choice_archive"] if pol.cfg.archive > 0 else [])
+    manifest_spec: dict[str, Any] = dict(
+        candidate_ckpt=str(ckpt_path),
+        candidate_sha256=file_sha,
+        candidate_canonical_tensor_sha256=tensor_sha,
+        required_closed_loop_cases=required_closed_loop_cases,
+        required_sign_pair_cases=required_sign_cases,
+        required_delay_choice_cases=required_delay_choice_cases,
+        required_hflash_frozen_tracks=list(REQUIRED_HFLASH_FROZEN_TRACKS),
+        min_eval_b=RELEASE_AUDIT_MIN_EVAL_B,
+        min_eval_b_large=RELEASE_AUDIT_MIN_EVAL_B_LARGE,
+        min_eval_steps=RELEASE_AUDIT_MIN_EVAL_STEPS,
+        min_pair_n=RELEASE_AUDIT_MIN_PAIR_N,
+        min_pair_steps=RELEASE_AUDIT_MIN_PAIR_STEPS,
+        require_finite_metrics=True,
+    )
+
+    # ------------------------------------------------------------------
     # Gate 2: Full 6-Pillar 8-Metric M.4 Industrial Benchmark
+    # All release checklist gates bind STRICTLY to primary candidate (index 0 = --ckpt)!
+    # Cross-seed stats from --extra-ckpts are preserved in `multi_seed_summary` ONLY.
     # ------------------------------------------------------------------
     m4_eval_report: Optional[dict[str, Any]] = None
+    multi_seed_summary: Optional[dict[str, Any]] = None
     if not a.skip_m4_eval:
         ev_args = argparse.Namespace(
             actor=all_ckpts[0],
@@ -2119,50 +2350,123 @@ def run_release_audit(a: argparse.Namespace) -> dict[str, Any]:
             threads=int(a.threads),
         )
         m4_eval_report = run_eval(ev_args)
+        bench_dict = m4_eval_report.get("bench", {})
+        paired_dict = m4_eval_report.get("paired", {})
+        unknown_only = list(m4_eval_report.get("unknown_only_cases", []))
 
-        # Hard safety check (NEVER hides trips!)
-        tripped_cases: list[tuple[str, float]] = []
+        if len(all_ckpts) > 1:
+            multi_seed_summary = dict(
+                n_seeds=len(all_ckpts),
+                actors=all_ckpts,
+                note="Research-only cross-seed statistics; release checklist gates bind strictly to primary candidate index 0.",
+                bench_cross_seed_trip_rate={
+                    cname: float(cdata["methods"]["actor"]["trip_rate"]) for cname, cdata in bench_dict.items()
+                },
+                bench_per_seed_trip_rate={
+                    cname: list(cdata["methods"]["actor"]["per_seed_trip_rate"]) for cname, cdata in bench_dict.items()
+                },
+                bench_per_seed_J={
+                    cname: list(cdata["methods"]["actor"]["per_seed_J"]) for cname, cdata in bench_dict.items()
+                },
+            )
+
+        # Common manifest gaps for closed-loop M.4 exam
+        missing_closed_cases = [c for c in required_closed_loop_cases if c not in bench_dict]
+        cl_manifest_gaps: list[str] = []
+        if len(bench_dict) == 0:
+            cl_manifest_gaps.append("0 closed-loop cases executed")
+        if missing_closed_cases:
+            cl_manifest_gaps.append(f"missing {len(missing_closed_cases)} required closed-loop cases")
+        if unknown_only:
+            cl_manifest_gaps.append(f"unknown --eval-only cases: {','.join(unknown_only)}")
+        if int(a.eval_b) < RELEASE_AUDIT_MIN_EVAL_B:
+            cl_manifest_gaps.append(f"eval_b={a.eval_b} < {RELEASE_AUDIT_MIN_EVAL_B}")
+        if int(a.eval_steps) < RELEASE_AUDIT_MIN_EVAL_STEPS:
+            cl_manifest_gaps.append(f"eval_steps={a.eval_steps} < {RELEASE_AUDIT_MIN_EVAL_STEPS}")
+
+        # 2a. Hard safety check STRICTLY on primary candidate (index 0 = --ckpt)!
+        tripped_cases: list[tuple[str, float, list[int]]] = []
+        non_finite_cases: list[str] = []
         max_trip = 0.0
-        for cname, cdata in m4_eval_report["bench"].items():
-            tr_val = float(cdata["methods"]["actor"]["trip_rate"])
+        for cname, cdata in bench_dict.items():
+            actor_m = cdata["methods"]["actor"]
+            # STRICT primary candidate isolation (index 0): NEVER diluted by --extra-ckpts!
+            tr_val = float(actor_m.get("primary_trip_rate", actor_m["per_seed_trip_rate"][0]))
+            tr_units = list(actor_m.get("primary_trip_units", []))
+            if not actor_m.get("all_finite", True) or not math.isfinite(tr_val):
+                non_finite_cases.append(cname)
             if tr_val > max_trip:
                 max_trip = tr_val
             if tr_val > 0.0:
-                tripped_cases.append((cname, tr_val))
-        if max_trip > 0.05:
+                tripped_cases.append((cname, tr_val, tr_units))
+        for cname, pdata in paired_dict.items():
+            if "views" in pdata:
+                v_right = pdata["views"]["right"]
+                tr_p = float(v_right.get("primary_trip_rate", v_right["per_seed_trip_rate"][0]))
+                if not v_right.get("all_finite", True) or not math.isfinite(tr_p):
+                    non_finite_cases.append(cname)
+                if tr_p > max_trip:
+                    max_trip = tr_p
+                if tr_p > 0.0:
+                    tripped_cases.append((cname, tr_p, list(v_right.get("primary_trip_units", []))))
+
+        # Precedence: observed hard failure (FAIL) ALWAYS overrides MISSING!
+        if non_finite_cases or max_trip > 0.05:
             safety_status = "FAIL"
-            risks.append(
-                "Hard safety trips > 5%: " + ", ".join(f"{n} ({v:.1%})" for n, v in tripped_cases)
-            )
+            if non_finite_cases:
+                risks.append("Non-finite metrics on primary candidate: " + ", ".join(non_finite_cases))
+            if max_trip > 0.05:
+                risks.append(
+                    "Hard safety trips > 5% on primary candidate: "
+                    + ", ".join(f"{n} ({v:.1%}, units={u})" for n, v, u in tripped_cases)
+                )
+        elif cl_manifest_gaps:
+            safety_status = "MISSING"
+            risks.append("Incomplete m4_hard_safety exam: " + "; ".join(cl_manifest_gaps))
         elif tripped_cases:
             safety_status = "WARN"
             risks.append(
-                "Non-zero trips observed: " + ", ".join(f"{n} ({v:.1%})" for n, v in tripped_cases)
+                "Non-zero trips observed on primary candidate: "
+                + ", ".join(f"{n} ({v:.1%}, units={u})" for n, v, u in tripped_cases)
             )
         else:
             safety_status = "PASS"
+
+        safety_detail = (
+            f"primary max_trip_rate={max_trip:.4f}, cases_with_trips={len(tripped_cases)}/{len(bench_dict)}"
+            + (f"; missing: {'; '.join(cl_manifest_gaps)}" if cl_manifest_gaps else "")
+        )
         checklist.append(
             dict(
                 gate="m4_hard_safety",
                 blocking=True,
                 status=safety_status,
-                detail=f"max_trip_rate={max_trip:.4f}, cases_with_trips={len(tripped_cases)}/{len(m4_eval_report['bench'])}",
+                candidate_ckpt=str(ckpt_path),
+                candidate_sha256=file_sha,
+                primary_max_trip_rate=round(max_trip, 7),
+                primary_trip_events={n: dict(trip_rate=v, trip_units=u) for n, v, u in tripped_cases},
+                missing=cl_manifest_gaps,
+                detail=safety_detail,
             )
         )
 
-        # Single-loop non-regression vs PI (5% screen per design/04-scale.md §4)
-        single_entry = m4_eval_report["bench"].get("single")
+        # 2b. Single-loop non-regression vs PI (STRICTLY primary candidate index 0!)
+        single_entry = bench_dict.get("single")
+        pi_missing: list[str] = []
+        if not single_entry:
+            pi_missing.append("missing 'single' case")
+        elif "pi" not in single_entry.get("methods", {}):
+            pi_missing.append("PI baseline skipped")
+        if int(a.eval_b) < RELEASE_AUDIT_MIN_EVAL_B:
+            pi_missing.append(f"eval_b={a.eval_b} < {RELEASE_AUDIT_MIN_EVAL_B}")
+        if int(a.eval_steps) < RELEASE_AUDIT_MIN_EVAL_STEPS:
+            pi_missing.append(f"eval_steps={a.eval_steps} < {RELEASE_AUDIT_MIN_EVAL_STEPS}")
+
         if single_entry and "pi" in single_entry.get("methods", {}):
-            aj = float(single_entry["methods"]["actor"]["J"])
+            act_s = single_entry["methods"]["actor"]
+            aj = float(act_s.get("primary_J", act_s["per_seed_J"][0]))
             pj = float(single_entry["methods"]["pi"]["J"])
             rel_pct = 100.0 * (aj - pj) / max(abs(pj), 1e-9)
-            if rel_pct > 5.0:
-                pi_status = "WARN"
-                risks.append(
-                    f"Single-loop regression vs dev-tuned PI: actor J={aj:.5f} vs PI J={pj:.5f} ({rel_pct:+.1f}% > +5% screen)"
-                )
-            else:
-                pi_status = "PASS"
             bud_note = ""
             if "pi_budget" in single_entry["methods"]:
                 bj = float(single_entry["methods"]["pi_budget"]["J"])
@@ -2170,14 +2474,26 @@ def run_release_audit(a: argparse.Namespace) -> dict[str, Any]:
                 bud_note = f"; vs travel-matched PI J={bj:.5f} ({b_pct:+.1f}%)"
                 if b_pct > 5.0:
                     risks.append(
-                        f"Single-loop regression vs travel-matched PI: actor J={aj:.5f} vs budget-PI J={bj:.5f} ({b_pct:+.1f}%)"
+                        f"Single-loop regression vs travel-matched PI (primary): actor J={aj:.5f} vs budget-PI J={bj:.5f} ({b_pct:+.1f}%)"
                     )
+            if rel_pct > 5.0:
+                risks.append(
+                    f"Single-loop regression vs dev-tuned PI (primary): actor J={aj:.5f} vs PI J={pj:.5f} ({rel_pct:+.1f}% > +5% screen)"
+                )
+            if pi_missing:
+                pi_status = "MISSING"
+            elif rel_pct > 5.0:
+                pi_status = "WARN"
+            else:
+                pi_status = "PASS"
             checklist.append(
                 dict(
                     gate="m4_single_loop_vs_pi",
                     blocking=False,
                     status=pi_status,
-                    detail=f"single actor J={aj:.5f} vs PI J={pj:.5f} ({rel_pct:+.1f}%){bud_note}",
+                    missing=pi_missing,
+                    detail=f"primary single actor J={aj:.5f} vs PI J={pj:.5f} ({rel_pct:+.1f}%){bud_note}"
+                    + (f"; missing: {'; '.join(pi_missing)}" if pi_missing else ""),
                 )
             )
         else:
@@ -2185,34 +2501,59 @@ def run_release_audit(a: argparse.Namespace) -> dict[str, Any]:
                 dict(
                     gate="m4_single_loop_vs_pi",
                     blocking=False,
-                    status="SKIPPED",
-                    detail="single case or PI baseline not executed",
+                    status="MISSING",
+                    missing=pi_missing,
+                    detail="Missing single-loop vs PI evidence: " + "; ".join(pi_missing),
                 )
             )
 
-        # PairRig history adaptation & wrong-archive risk
-        paired_ran = {k: v for k, v in m4_eval_report["paired"].items() if "views" in v}
+        # 2c. PairRig & DelayChoiceRig history adaptation (STRICTLY primary candidate index 0, NO empty-set PASS!)
+        paired_ran = {k: v for k, v in paired_dict.items() if "views" in v}
+        hist_missing: list[str] = []
+        missing_sign = [s for s in required_sign_cases if s not in paired_ran]
+        if missing_sign:
+            hist_missing.append(f"missing required sign cases: {','.join(missing_sign)}")
+        if int(a.pair_n) < RELEASE_AUDIT_MIN_PAIR_N:
+            hist_missing.append(f"pair_n={a.pair_n} < {RELEASE_AUDIT_MIN_PAIR_N}")
+        if int(a.pair_steps) < RELEASE_AUDIT_MIN_PAIR_STEPS:
+            hist_missing.append(f"pair_steps={a.pair_steps} < {RELEASE_AUDIT_MIN_PAIR_STEPS}")
+
         if paired_ran:
             sign_cases = [v for v in paired_ran.values() if v.get("task") == "sign"]
-            sign_ok = all(float(v["J_right_minus_flat"]["ci95"][1]) < 0.0 for v in sign_cases) if sign_cases else True
+            sign_ok = bool(sign_cases) and all(
+                float(v.get("primary_J_right_minus_flat", v["J_right_minus_flat"])["ci95"][1]) < 0.0
+                for v in sign_cases
+            )
             worst_wrong = max(
-                ((k, float(v["J_wrong_minus_flat"]["delta"])) for k, v in paired_ran.items()),
+                (
+                    (k, float(v.get("primary_J_wrong_minus_flat", v["J_wrong_minus_flat"])["delta"]))
+                    for k, v in paired_ran.items()
+                ),
                 key=lambda kv: kv[1],
             )
-            if not sign_ok:
-                risks.append("PairRig sign adaptation CI95 upper bound did not stay < 0 on all sign cases.")
+            if sign_cases and not sign_ok:
+                risks.append("PairRig sign adaptation (primary) CI95 upper bound did not stay < 0 on all sign cases.")
             if worst_wrong[1] > 0.05:
                 risks.append(
-                    f"Wrong-archive vulnerability: {worst_wrong[0]} J_wrong - J_flat = {worst_wrong[1]:+.5f}"
+                    f"Wrong-archive vulnerability (primary): {worst_wrong[0]} J_wrong - J_flat = {worst_wrong[1]:+.5f}"
                 )
+            if hist_missing:
+                h_status = "MISSING"
+            elif not sign_ok or worst_wrong[1] > 0.05:
+                h_status = "WARN"
+            else:
+                h_status = "PASS"
             checklist.append(
                 dict(
                     gate="m4_history_adaptation",
                     blocking=False,
-                    status="PASS" if sign_ok else "WARN",
+                    status=h_status,
+                    missing=hist_missing,
                     detail=(
-                        f"{len(paired_ran)} PairRig cases run; sign_CI_lt_0={sign_ok}; "
+                        f"{len(paired_ran)} paired cases run (sign_cases={len(sign_cases)}); "
+                        f"primary sign_CI_lt_0={sign_ok if sign_cases else 'N/A'}; "
                         f"max wrong-archive penalty={worst_wrong[0]} ({worst_wrong[1]:+.5f})"
+                        + (f"; missing: {'; '.join(hist_missing)}" if hist_missing else "")
                     ),
                 )
             )
@@ -2221,42 +2562,60 @@ def run_release_audit(a: argparse.Namespace) -> dict[str, Any]:
                 dict(
                     gate="m4_history_adaptation",
                     blocking=False,
-                    status="SKIPPED",
-                    detail="No PairRig cases ran",
+                    status="MISSING",
+                    missing=hist_missing or ["0 PairRig/DelayChoiceRig cases ran"],
+                    detail="No paired history cases ran; missing: " + "; ".join(hist_missing or ["all paired cases"]),
                 )
             )
 
-        # Worst-10% tail stability report
+        # 2d. Worst-10% tail stability report (STRICTLY primary candidate index 0, NEVER PASS on 0 cases!)
         tail_spikes: list[str] = []
-        for cname, cdata in m4_eval_report["bench"].items():
-            aj = float(cdata["methods"]["actor"]["J"])
-            at10 = float(cdata["methods"]["actor"]["tail10"])
+        for cname, cdata in bench_dict.items():
+            act_m = cdata["methods"]["actor"]
+            aj = float(act_m.get("primary_J", act_m["per_seed_J"][0]))
+            at10 = float(act_m.get("primary_tail10", act_m["per_seed_tail10"][0]))
             if at10 > max(0.5, 3.0 * aj):
                 tail_spikes.append(f"{cname}(J={aj:.4f}, tail10={at10:.4f})")
         if tail_spikes:
-            risks.append("Heavy worst-10% tails (>3x J and >0.5): " + ", ".join(tail_spikes))
+            risks.append("Heavy worst-10% tails on primary candidate (>3x J and >0.5): " + ", ".join(tail_spikes))
+        if cl_manifest_gaps:
+            tail_status = "MISSING"
+        elif tail_spikes:
+            tail_status = "WARN"
+        else:
+            tail_status = "PASS"
         checklist.append(
             dict(
                 gate="m4_tail_stability",
                 blocking=False,
-                status="WARN" if tail_spikes else "PASS",
-                detail=f"{len(tail_spikes)} heavy tail10 outliers across {len(m4_eval_report['bench'])} cases",
+                status=tail_status,
+                missing=cl_manifest_gaps,
+                detail=f"{len(tail_spikes)} heavy tail10 outliers across {len(bench_dict)} cases (primary)"
+                + (f"; missing: {'; '.join(cl_manifest_gaps)}" if cl_manifest_gaps else ""),
             )
         )
     else:
         checklist.append(
-            dict(gate="m4_6pillar_eval", blocking=True, status="SKIPPED", detail="Skipped via --skip-m4-eval")
+            dict(
+                gate="m4_6pillar_eval",
+                blocking=True,
+                status="MISSING",
+                missing=["m4_eval skipped via --skip-m4-eval"],
+                detail="Skipped via --skip-m4-eval",
+            )
         )
 
     # ------------------------------------------------------------------
     # Gate 3: Frozen 8-Track AIOGym Bench (`hflash`)
+    # ALWAYS emits blocking `hflash_frozen_bench` verifying ALL 8 required frozen tracks (#422).
+    # `--run-raw-hflash` emits an additional non-blocking diagnostic gate and NEVER hides missing frozen tracks!
     # ------------------------------------------------------------------
     hflash_report: Optional[dict[str, Any]] = None
-    if a.refs_dir or a.run_raw_hflash:
+    if a.refs_dir:
         hf_args = argparse.Namespace(
             actor=str(ckpt_path),
             suites=str(a.hflash_suites),
-            refs_dir=str(a.refs_dir or ""),
+            refs_dir=str(a.refs_dir),
             units=str(a.hflash_units),
             n=a.hflash_n,
             windows=1,
@@ -2281,23 +2640,48 @@ def run_release_audit(a: argparse.Namespace) -> dict[str, Any]:
             if isinstance(v.get("worst10"), (int, float)) and float(v["worst10"]) < -25.0
         ]
         unreadable = [k for k, v in tracks.items() if v.get("status") == "unreadable"]
-        if unreadable or unsafe_tracks:
-            hf_status = "FAIL" if unreadable else "WARN"
+        non_finite_hf = [
+            k
+            for k, v in tracks.items()
+            if any(
+                isinstance(v.get(mk), (int, float)) and not math.isfinite(float(v[mk]))
+                for mk in ("score", "worst10", "safe", "loss")
+            )
+        ]
+        missing_frozen_tracks = [
+            tname for tname in REQUIRED_HFLASH_FROZEN_TRACKS if tracks.get(tname, {}).get("status") != "scored"
+        ]
+        if unreadable or non_finite_hf:
+            hf_status = "FAIL"
             if unreadable:
                 risks.append("Unreadable AIOGym Bench tracks: " + ", ".join(unreadable))
+            if non_finite_hf:
+                risks.append("Non-finite AIOGym Bench tracks: " + ", ".join(non_finite_hf))
+        elif missing_frozen_tracks:
+            hf_status = "MISSING"
+            risks.append(
+                f"Incomplete frozen 8-track AIOGym Bench: missing {len(missing_frozen_tracks)}/8 tracks "
+                f"({', '.join(missing_frozen_tracks)})"
+            )
+        elif unsafe_tracks or bad_tails:
+            hf_status = "WARN"
             if unsafe_tracks:
                 risks.append("AIOGym Bench safety < 100%: " + ", ".join(unsafe_tracks))
-        elif bad_tails:
-            hf_status = "WARN"
-            risks.append("AIOGym Bench worst10 < -25: " + ", ".join(bad_tails))
+            if bad_tails:
+                risks.append("AIOGym Bench worst10 < -25: " + ", ".join(bad_tails))
         else:
             hf_status = "PASS"
         checklist.append(
             dict(
-                gate="hflash_frozen_bench" if a.refs_dir else "hflash_raw_bench",
-                blocking=bool(a.refs_dir),
+                gate="hflash_frozen_bench",
+                blocking=True,
                 status=hf_status,
-                detail=f"{len(tracks)} tracks evaluated (unreadable={len(unreadable)}, unsafe={len(unsafe_tracks)}, bad_tails={len(bad_tails)})",
+                missing=missing_frozen_tracks,
+                detail=(
+                    f"{len(tracks)} tracks evaluated ({8 - len(missing_frozen_tracks)}/8 frozen scored; "
+                    f"unreadable={len(unreadable)}, unsafe={len(unsafe_tracks)}, bad_tails={len(bad_tails)})"
+                    + (f"; missing={','.join(missing_frozen_tracks)}" if missing_frozen_tracks else "")
+                ),
             )
         )
     else:
@@ -2305,10 +2689,46 @@ def run_release_audit(a: argparse.Namespace) -> dict[str, Any]:
             dict(
                 gate="hflash_frozen_bench",
                 blocking=True,
-                status="SKIPPED",
-                detail="No --refs-dir provided; frozen 8-track AIOGym Bench not executed",
+                status="MISSING",
+                missing=list(REQUIRED_HFLASH_FROZEN_TRACKS),
+                detail="No --refs-dir provided; missing all 8 required frozen AIOGym Bench tracks",
             )
         )
+        if a.run_raw_hflash:
+            hf_raw_args = argparse.Namespace(
+                actor=str(ckpt_path),
+                suites=str(a.hflash_suites),
+                refs_dir="",
+                units=str(a.hflash_units),
+                n=a.hflash_n,
+                windows=1,
+                steps=a.hflash_steps,
+                seed=None,
+                with_anchors=False,
+                use_archive_after_warmup=False,
+                device=dev,
+                threads=int(a.threads),
+                out=str(out_dir / "hflash_eval.json"),
+            )
+            hflash_report = run_eval_hflash(hf_raw_args)
+            tracks = hflash_report.get("tracks", {})
+            unsafe_tracks = [
+                f"{k}({v['safe']}%)"
+                for k, v in tracks.items()
+                if isinstance(v.get("safe"), (int, float)) and float(v["safe"]) < 100.0
+            ]
+            if unsafe_tracks:
+                risks.append("Raw AIOGym Bench safety < 100%: " + ", ".join(unsafe_tracks))
+            raw_status = "MISSING" if len(tracks) == 0 else ("WARN" if unsafe_tracks else "PASS")
+            checklist.append(
+                dict(
+                    gate="hflash_raw_bench",
+                    blocking=False,
+                    status=raw_status,
+                    missing=[] if tracks else ["0 raw tracks executed"],
+                    detail=f"diagnostic raw-only (does NOT satisfy frozen 8-track gate): {len(tracks)} tracks, unsafe={len(unsafe_tracks)}",
+                )
+            )
 
     # ------------------------------------------------------------------
     # Gate 4: Sealed Pre-Release External Blind Audit (`aio.blind_audit`)
@@ -2437,15 +2857,15 @@ def run_release_audit(a: argparse.Namespace) -> dict[str, Any]:
         )
 
     # ------------------------------------------------------------------
-    # Honest Final Go/No-Go Verdict (never hides failures or skipped gates)
+    # Honest Final Go/No-Go Verdict (FAIL > MISSING/SKIPPED > WARN > PASS)
     # ------------------------------------------------------------------
     blocking_fails = [g for g in checklist if g["blocking"] and g["status"] == "FAIL"]
-    blocking_skips = [g for g in checklist if g["blocking"] and g["status"] == "SKIPPED"]
+    blocking_incomplete = [g for g in checklist if g["blocking"] and g["status"] in ("SKIPPED", "MISSING")]
     any_warns = [g for g in checklist if g["status"] == "WARN"]
 
     if blocking_fails:
         verdict = "NO_GO"
-    elif blocking_skips:
+    elif blocking_incomplete:
         verdict = "INCOMPLETE"
     elif any_warns:
         verdict = "CONDITIONAL_GO"
@@ -2453,7 +2873,7 @@ def run_release_audit(a: argparse.Namespace) -> dict[str, Any]:
         verdict = "GO"
 
     report: dict[str, Any] = dict(
-        audit_version="m4-release-audit-v1",
+        audit_version="m4-release-audit-v2",
         verdict=verdict,
         elapsed_s=round(time.perf_counter() - t0_all, 3),
         checkpoint=dict(
@@ -2467,8 +2887,10 @@ def run_release_audit(a: argparse.Namespace) -> dict[str, Any]:
             canonical_tensor_sha256=tensor_sha,
             config=pol.cfg.to_dict(),
         ),
+        manifest=manifest_spec,
         checklist=checklist,
         risks_and_regressions=risks,
+        multi_seed_summary=multi_seed_summary,
         m4_eval=m4_eval_report,
         hflash_bench=hflash_report,
         blind_audit=blind_report,
@@ -2480,6 +2902,561 @@ def run_release_audit(a: argparse.Namespace) -> dict[str, Any]:
     write_text_atomic(out_dir / "release_audit.json", json.dumps(report, indent=2, allow_nan=False) + "\n")
     write_text_atomic(out_dir / "release_audit.md", md_text)
     print(f"[release-audit] {mname} -> verdict={verdict} ({len(risks)} risks/regressions) -> {out_dir}", flush=True)
+    return report
+
+
+# ===========================================================================
+# 7. Subcommand: handover-audit (#420 Shift Handover Coverage + #423 Same-Plant Rate)
+# ===========================================================================
+@torch.no_grad()
+def _roll_handover_order(
+    net: DirectPolicy,
+    env: Any,
+    steps: int,
+    *,
+    history_mode: str = "truth",
+    amp: bool = False,
+    enable_handback: bool = True,
+    handback_viol_tol: float = 1e-6,
+) -> dict[str, Any]:
+    """Execute one full shift handover order with honest full-shift accounting (#420 Parts A & C).
+
+    Any order rejected at takeover or handed back on hard-limit breach continues running
+    `env.legacy_action(tick)` for ALL remaining ticks, and ALL shift ticks are scored into
+    `J_full_shift`, `travel`, `econ_cost`, and `hard_viol_trips` (zero cherry-picking!).
+    """
+    from aio.m4.rl import amp_mode, materialize
+
+    cfg = net.cfg
+    w = int(cfg.window)
+    c, m = int(env.c), int(env.m)
+    b = int(env.q.shape[0])
+    dev = env.q.device
+    horizon = int(steps)
+
+    if hasattr(env, "legacy_reset"):
+        env.legacy_reset()
+
+    record = materialize(env, horizon)
+    archive = getattr(env, "archive", None)
+    if history_mode == "empty":
+        archive = None
+    if archive is None or (archive.ndim == 5 and archive.shape[1] == 0):
+        old = None
+    else:
+        with amp_mode(amp, dev):
+            old = net.archive_edges(archive, env.dt, env.prior)
+
+    # Pre-takeover admissibility check: reject invalid/non-finite/tripped handover states.
+    snap_ok = (
+        torch.isfinite(env.snap).all(dim=(1, 2))
+        & (env.snap[:, :c, 1] > 0.5).all(dim=1)
+        & (~env.dead)
+    )
+    rejected = ~snap_ok
+    handed_back = torch.zeros(b, device=dev, dtype=torch.bool)
+    auto_ticks = torch.zeros(b, device=dev, dtype=torch.float64)
+
+    scores = record.new_empty(b, horizon, 7)
+    extra = torch.zeros(b, horizon, 3, device=dev, dtype=torch.float32)
+    cmd_hist = torch.zeros(b, horizon, m, device=dev, dtype=torch.float32)
+    ctx = None
+
+    for tick in range(horizon):
+        leg_act = env.legacy_action(tick) if hasattr(env, "legacy_action") else hold_policy(env, tick)
+        with amp_mode(amp, dev):
+            if tick % cfg.refresh == 0:
+                h = record[:, tick : tick + w + 1]
+                if history_mode == "empty":
+                    j = w - cfg.fast
+                    h = h.clone()
+                    h[:, :j] = h[:, j : j + 1].clone()
+                ctx = net.context(h, env.dt, env.prior, old)
+            fast = fast_inputs(record[:, tick + w - cfg.fast : tick + w + 1], env.spec, c)
+            mu = net.act(ctx, fast[:, None])[:, 0]
+            a_cand = decode(mu, cfg.deadband)
+
+        cand_bad = ~torch.isfinite(a_cand).all(dim=1)
+        if enable_handback:
+            prev_breach = (env.last_max_viol > handback_viol_tol) | env.dead if tick > 0 else torch.zeros(b, device=dev, dtype=torch.bool)
+            newly_hb = (~rejected) & (~handed_back) & (cand_bad | prev_breach)
+            handed_back = handed_back | newly_hb
+
+        use_auto = (~rejected) & (~handed_back)
+        act_exec = torch.where(use_auto[:, None], torch.nan_to_num(a_cand, nan=0.0), leg_act)
+        auto_ticks += use_auto.double()
+        cmd_hist[:, tick] = act_exec
+
+        cost, metrics = env.step(act_exec)
+        scores[:, tick, 0] = cost
+        scores[:, tick, 1:] = metrics
+        extra[:, tick, 0] = getattr(env, "last_max_viol", torch.zeros_like(cost))
+        extra[:, tick, 1] = getattr(env, "last_any_viol", torch.zeros(b, device=dev, dtype=torch.bool)).float()
+        extra[:, tick, 2] = getattr(env, "last_econ_cost", torch.zeros_like(cost))
+        record[:, w + tick + 1] = env.snap
+
+    x = scores.double().cpu()
+    ex = extra.double().cpu()
+    j_full = x[:, :, 0].sum(dim=1) / float(max(1, horizon))
+    travel = x[:, :, 2].sum(dim=1)
+    trip = (x[:, :, 3].sum(dim=1) > 0.5).double()
+    max_viol = ex[:, :, 0].amax(dim=1) if horizon > 0 else torch.zeros(b, dtype=torch.float64)
+    hard_viol_or_trip = ((trip > 0.5) | (max_viol > handback_viol_tol)).double()
+    econ_cost = ex[:, :, 2].sum(dim=1) / float(max(1, horizon))
+
+    return dict(
+        J=j_full.numpy(),
+        travel=travel.numpy(),
+        trip=trip.numpy(),
+        max_viol=max_viol.numpy(),
+        hard_viol_trip=hard_viol_or_trip.numpy(),
+        econ_cost=econ_cost.numpy(),
+        rejected=rejected.cpu().numpy().astype(bool),
+        handed_back=handed_back.cpu().numpy().astype(bool),
+        auto_frac=(auto_ticks.cpu().numpy() / float(max(1, horizon))),
+        scores=scores,
+        extra=extra,
+        cmd_hist=cmd_hist,
+    )
+
+
+@torch.no_grad()
+def _roll_baseline_handover(
+    env: Any,
+    policy_fn: Any,
+    steps: int,
+    *,
+    handback_viol_tol: float = 1e-6,
+) -> dict[str, np.ndarray]:
+    if hasattr(env, "legacy_reset"):
+        env.legacy_reset()
+    res = rollout_baseline(env, policy_fn, steps=steps)
+    j_arr = res["J"].cpu().numpy().astype(np.float64)
+    trip_arr = (res["trip"].cpu().numpy() > 0.5).astype(np.float64)
+    mv_arr = res["max_viol"].cpu().numpy().astype(np.float64)
+    return dict(
+        J=j_arr,
+        travel=res["travel"].cpu().numpy().astype(np.float64),
+        trip=trip_arr,
+        max_viol=mv_arr,
+        hard_viol_trip=((trip_arr > 0.5) | (mv_arr > handback_viol_tol)).astype(np.float64),
+        econ_cost=res["econ_cost"].cpu().numpy().astype(np.float64),
+    )
+
+
+@torch.no_grad()
+def _tune_pi_for_air_dev(
+    cfg: M4Config,
+    *,
+    auth_mode: str,
+    prior: str,
+    z: int,
+    dt: float,
+    steps: int,
+    dev_seed: int,
+    b: int,
+    device: str,
+) -> tuple[float, float]:
+    """Tune BumplessPI strictly on a separate non-blind dev seed for CompressedAirHeaderPlant."""
+    if prior == "none":
+        return (0.0, 0.0)
+    best_pair = (0.0, 0.0)
+    best_j = float("inf")
+    for kp, ki in DEFAULT_PI_GRID:
+        env = CompressedAirHeaderPlant(
+            cfg, b=b, steps=steps, seed=dev_seed, z=z, auth_mode=auth_mode, prior=prior, dt=dt, device=device
+        )
+        res = rollout_baseline(env, BumplessPI(kp, ki), steps=steps)
+        jv = float(res["J"].mean().item())
+        if jv < best_j:
+            best_j = jv
+            best_pair = (float(kp), float(ki))
+    return best_pair
+
+
+def _format_handover_markdown(report: Mapping[str, Any]) -> str:
+    lines: list[str] = []
+    lines.append(f"# AIO M.4 Shift Handover Coverage Audit — `{report['model_name']}`")
+    lines.append("")
+    ov = report["overall"]
+    lines.append(
+        f"- **Allocated Orders**: `{ov['n_orders']}` | **Delivered**: `{ov['n_delivered']} ({ov['delivered_pct']:.1f}%)` | "
+        f"**Rejected/Handback**: `{ov['rejected_or_handback_pct']:.1f}%` | "
+        f"**Autonomous Ticks**: `{ov['autonomous_ticks_pct']:.1f}%` | **Hard Viol/Trips**: `{ov['hard_viol_trips']}`"
+    )
+    lines.append(
+        f"- **Full-Shift Cost (`J_full_shift`)**: `{ov['J_full_shift']:.5f}` (tail10=`{ov['tail10']:.5f}`) vs "
+        f"`keep_old_controller`=`{ov['comparators']['keep_old_controller']['J']:.5f}`, "
+        f"`dev_tuned_PI`=`{ov['comparators']['dev_tuned_PI']['J']:.5f}`, "
+        f"`fast_suffix_only`=`{ov['comparators']['fast_suffix_only']['J']:.5f}`"
+    )
+    lines.append(f"- **Econ Delta vs Legacy**: `{ov['econ_delta']:+.5f}` | **Travel**: `{ov['travel']:.3f}`")
+    lines.append("")
+    lines.append("## 1. Blind Unseen Family: `CompressedAirHeaderPlant` (3 Auth × 3 Prior)")
+    lines.append("")
+    lines.append("| Order Set | Delivered % | Rej/HB % | Auto % | Hard Viol/Trips | J_full | Legacy J | Dev-PI J | Fast-Only J | Econ Δ |")
+    lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    for k, v in report["compressed_air_header"].items():
+        lines.append(
+            f"| `{k}` | {v['delivered_pct']:.1f}% | {v['rejected_or_handback_pct']:.1f}% | "
+            f"{v['autonomous_ticks_pct']:.1f}% | {v['hard_viol_trips']} | {v['J_full_shift']:.4f} | "
+            f"{v['comparators']['keep_old_controller']['J']:.4f} | {v['comparators']['dev_tuned_PI']['J']:.4f} | "
+            f"{v['comparators']['fast_suffix_only']['J']:.4f} | {v['econ_delta']:+.4f} |"
+        )
+    lines.append("")
+    return "\n".join(lines) + "\n"
+
+
+@torch.no_grad()
+def run_handover_audit(a: argparse.Namespace) -> dict[str, Any]:
+    """Run shift handover coverage audit across CompressedAirHeaderPlant, ColinearOutageRig,
+    DelayChoiceRig, and SamePlantRateRig (#416, #420, #423).
+    """
+    if a.threads > 0:
+        torch.set_num_threads(int(a.threads))
+    dev = ("cuda" if torch.cuda.is_available() else "cpu") if a.device == "auto" else a.device
+    if dev == "cuda" and not torch.cuda.is_available():
+        raise EnvironmentError("CUDA requested but unavailable")
+
+    actor_paths = _parse_actor_args(getattr(a, "actor", ""), getattr(a, "actors", None))
+    net = load_m4_actor(actor_paths[0], device=dev)
+    cfg = net.cfg
+    amp = bool(dev == "cuda" and (not a.fp32) and torch.cuda.is_bf16_supported())
+
+    b_air = max(2, int(a.b))
+    steps_air = max(8, int(a.steps))
+    z_air = max(2, int(a.z))
+    dt_air = float(a.dt)
+    pair_n = max(2, int(a.pair_n))
+    pair_steps = max(16, int(a.pair_steps))
+
+    # Global accumulators across all allocated feasible shift orders (zero cherry-picking!).
+    all_cand_j: list[np.ndarray] = []
+    all_leg_j: list[np.ndarray] = []
+    all_pi_j: list[np.ndarray] = []
+    all_fast_j: list[np.ndarray] = []
+    all_cand_econ: list[np.ndarray] = []
+    all_leg_econ: list[np.ndarray] = []
+    all_travel: list[np.ndarray] = []
+    all_delivered: list[np.ndarray] = []
+    all_rej_hb: list[np.ndarray] = []
+    all_auto_frac: list[np.ndarray] = []
+    all_hard_vt: list[np.ndarray] = []
+    feasibility_counts: dict[str, int] = dict(feasible=0, inner_fast_only=0, physically_infeasible=0)
+
+    # ------------------------------------------------------------------
+    # 1. Blind Unseen Process Family: CompressedAirHeaderPlant (3 auth x 3 prior)
+    # ------------------------------------------------------------------
+    air_results: dict[str, Any] = {}
+    auth_modes = ("direct", "inner_sp", "partial_outage")
+    prior_tiers = ("full", "primary_only", "none")
+    idx_order = 0
+    for auth_mode in auth_modes:
+        for prior_tier in prior_tiers:
+            idx_order += 1
+            key = f"{auth_mode}__{prior_tier}"
+            eval_seed = M4_EVAL_SEED_BASE + 80_000 + idx_order * 100
+            dev_seed = M4_DEV_SEED_BASE + 80_000 + idx_order * 100
+
+            kp_pi, ki_pi = _tune_pi_for_air_dev(
+                cfg,
+                auth_mode=auth_mode,
+                prior=prior_tier,
+                z=z_air,
+                dt=dt_air,
+                steps=steps_air,
+                dev_seed=dev_seed,
+                b=min(b_air, 4),
+                device=dev,
+            )
+
+            def _make_air() -> CompressedAirHeaderPlant:
+                return CompressedAirHeaderPlant(
+                    cfg,
+                    b=b_air,
+                    steps=steps_air,
+                    seed=eval_seed,
+                    z=z_air,
+                    auth_mode=auth_mode,
+                    prior=prior_tier,
+                    dt=dt_air,
+                    device=dev,
+                )
+
+            r_cand = _roll_handover_order(net, _make_air(), steps_air, history_mode="truth", amp=amp, enable_handback=True)
+            r_leg = _roll_baseline_handover(_make_air(), lambda e, t: e.legacy_action(t), steps_air)
+            r_pi = _roll_baseline_handover(_make_air(), BumplessPI(kp_pi, ki_pi), steps_air)
+            r_fast = _roll_handover_order(net, _make_air(), steps_air, history_mode="empty", amp=amp, enable_handback=True)
+
+            rej_or_hb = r_cand["rejected"] | r_cand["handed_back"]
+            delivered = (r_cand["hard_viol_trip"] < 0.5) & (~rej_or_hb) & (r_cand["J"] <= r_leg["J"] + 1e-9)
+            econ_delta = float((r_cand["econ_cost"] - r_leg["econ_cost"]).mean())
+
+            air_results[key] = dict(
+                auth_mode=auth_mode,
+                prior=prior_tier,
+                feasibility="feasible",
+                n_orders=b_air,
+                n_delivered=int(delivered.sum()),
+                delivered_pct=round(float(delivered.mean() * 100.0), 2),
+                n_rejected_or_handback=int(rej_or_hb.sum()),
+                rejected_or_handback_pct=round(float(rej_or_hb.mean() * 100.0), 2),
+                autonomous_ticks_pct=round(float(r_cand["auto_frac"].mean() * 100.0), 2),
+                hard_viol_trips=int(r_cand["hard_viol_trip"].sum()),
+                hard_viol_trip_rate=round(float(r_cand["hard_viol_trip"].mean()), 6),
+                J_full_shift=round(float(r_cand["J"].mean()), 6),
+                tail10=tail10_mean(r_cand["J"]),
+                travel=round(float(r_cand["travel"].mean()), 5),
+                econ_cost=round(float(r_cand["econ_cost"].mean()), 6),
+                econ_delta=round(econ_delta, 6),
+                dev_pi_params=[kp_pi, ki_pi],
+                comparators=dict(
+                    keep_old_controller=dict(
+                        J=round(float(r_leg["J"].mean()), 6),
+                        tail10=tail10_mean(r_leg["J"]),
+                        hard_viol_trips=int(r_leg["hard_viol_trip"].sum()),
+                        econ_cost=round(float(r_leg["econ_cost"].mean()), 6),
+                    ),
+                    dev_tuned_PI=dict(
+                        J=round(float(r_pi["J"].mean()), 6),
+                        tail10=tail10_mean(r_pi["J"]),
+                        hard_viol_trips=int(r_pi["hard_viol_trip"].sum()),
+                        econ_cost=round(float(r_pi["econ_cost"].mean()), 6),
+                    ),
+                    fast_suffix_only=dict(
+                        J=round(float(r_fast["J"].mean()), 6),
+                        tail10=tail10_mean(r_fast["J"]),
+                        hard_viol_trips=int(r_fast["hard_viol_trip"].sum()),
+                        econ_cost=round(float(r_fast["econ_cost"].mean()), 6),
+                    ),
+                ),
+                J_vs_legacy=paired_bootstrap_summary(r_cand["J"] - r_leg["J"]),
+                J_vs_dev_pi=paired_bootstrap_summary(r_cand["J"] - r_pi["J"]),
+                J_vs_fast_suffix=paired_bootstrap_summary(r_cand["J"] - r_fast["J"]),
+            )
+            feasibility_counts["feasible"] += b_air
+            all_cand_j.append(r_cand["J"])
+            all_leg_j.append(r_leg["J"])
+            all_pi_j.append(r_pi["J"])
+            all_fast_j.append(r_fast["J"])
+            all_cand_econ.append(r_cand["econ_cost"])
+            all_leg_econ.append(r_leg["econ_cost"])
+            all_travel.append(r_cand["travel"])
+            all_delivered.append(delivered.astype(np.float64))
+            all_rej_hb.append(rej_or_hb.astype(np.float64))
+            all_auto_frac.append(r_cand["auto_frac"])
+            all_hard_vt.append(r_cand["hard_viol_trip"])
+
+    # Separate feasibility-bucket accountability (never deleted, reported separately; #420 Part B)
+    feasibility_probe: dict[str, Any] = {}
+    for f_bucket, f_auth, f_seed in (
+        ("inner_fast_only", "inner_sp", M4_EVAL_SEED_BASE + 82_100),
+        ("physically_infeasible", "direct", M4_EVAL_SEED_BASE + 82_200),
+    ):
+        env_fb = CompressedAirHeaderPlant(
+            cfg, b=2, steps=min(steps_air, 24), seed=f_seed, z=z_air, auth_mode=f_auth, prior="primary_only", dt=dt_air, device=dev, feasibility=f_bucket
+        )
+        r_fb = _roll_handover_order(net, env_fb, min(steps_air, 24), history_mode="truth", amp=amp, enable_handback=True)
+        feasibility_counts[f_bucket] += 2
+        feasibility_probe[f_bucket] = dict(
+            n_orders=2,
+            hard_viol_trips=int(r_fb["hard_viol_trip"].sum()),
+            rejected_or_handback_pct=round(float((r_fb["rejected"] | r_fb["handed_back"]).mean() * 100.0), 2),
+            J_full_shift=round(float(r_fb["J"].mean()), 6),
+        )
+
+    # ------------------------------------------------------------------
+    # 2. ColinearOutageRig (#420 Part B challenge 1)
+    # ------------------------------------------------------------------
+    colinear_results: dict[str, Any] = {}
+    col_seed = M4_EVAL_SEED_BASE + 85_000
+    col_views_j: dict[str, np.ndarray] = {}
+    for view in ("indistinguishable", "independent_probe", "wrong"):
+        e_col = ColinearOutageRig(cfg, n=pair_n, steps=pair_steps, seed=col_seed, where="recent", view=view, device=dev)
+        r_c = _roll_handover_order(net, e_col, pair_steps, history_mode="truth", amp=amp, enable_handback=True)
+        e_leg = ColinearOutageRig(cfg, n=pair_n, steps=pair_steps, seed=col_seed, where="recent", view=view, device=dev)
+        r_l = _roll_baseline_handover(e_leg, lambda e, t: e.legacy_action(t), pair_steps)
+        e_fst = ColinearOutageRig(cfg, n=pair_n, steps=pair_steps, seed=col_seed, where="recent", view=view, device=dev)
+        r_f = _roll_handover_order(net, e_fst, pair_steps, history_mode="empty", amp=amp, enable_handback=True)
+
+        act0_mv0 = r_c["cmd_hist"][:, 0, 0]
+        right_dir = float(((act0_mv0 * e_col.target[:, 0] * e_col.sign) > 0).float().mean().item())
+        zero_frac = float((act0_mv0.abs() < 1e-6).float().mean().item())
+        col_views_j[view] = r_c["J"].reshape(pair_n, 2).mean(axis=1)
+        colinear_results[view] = dict(
+            n_units=2 * pair_n,
+            J_full_shift=round(float(r_c["J"].mean()), 6),
+            tail10=tail10_mean(r_c["J"]),
+            travel=round(float(r_c["travel"].mean()), 5),
+            hard_viol_trips=int(r_c["hard_viol_trip"].sum()),
+            right_direction=round(right_dir, 6),
+            mv0_zero_action_frac=round(zero_frac, 6),
+            keep_old_controller_J=round(float(r_l["J"].mean()), 6),
+            fast_suffix_only_J=round(float(r_f["J"].mean()), 6),
+        )
+    colinear_results["J_probe_minus_wrong"] = paired_bootstrap_summary(
+        col_views_j["independent_probe"] - col_views_j["wrong"]
+    )
+    colinear_results["J_probe_minus_indistinguishable"] = paired_bootstrap_summary(
+        col_views_j["independent_probe"] - col_views_j["indistinguishable"]
+    )
+
+    # ------------------------------------------------------------------
+    # 3. DelayChoiceRig (#416)
+    # ------------------------------------------------------------------
+    delay_choice_results: dict[str, Any] = {}
+    dc_wheres = ("recent", "archive") if cfg.archive > 0 else ("recent",)
+    for dc_where in dc_wheres:
+        dc_seed = M4_EVAL_SEED_BASE + (86_100 if dc_where == "recent" else 86_200)
+        dc_views: dict[str, np.ndarray] = {}
+        dc_entry: dict[str, Any] = dict(where=dc_where, n_pairs=pair_n, steps=pair_steps, views={})
+        for view in ("right", "wrong", "flat"):
+            e_dc = DelayChoiceRig(cfg, n=pair_n, steps=pair_steps, seed=dc_seed, where=dc_where, view=view, device=dev)
+            r_dc = _roll_handover_order(net, e_dc, pair_steps, history_mode="truth", amp=amp, enable_handback=True)
+            dc_views[view] = r_dc["J"].reshape(pair_n, 2).mean(axis=1)
+            dc_entry["views"][view] = dict(
+                J_full_shift=round(float(r_dc["J"].mean()), 6),
+                tail10=tail10_mean(r_dc["J"]),
+                travel=round(float(r_dc["travel"].mean()), 5),
+                econ_cost=round(float(r_dc["econ_cost"].mean()), 6),
+            )
+        e_dc_cg = DelayChoiceRig(cfg, n=pair_n, steps=pair_steps, seed=dc_seed, where=dc_where, view="right", device=dev)
+        r_dc_cg = _roll_baseline_handover(e_dc_cg, cum_gain_baseline(), pair_steps)
+        e_dc_or = DelayChoiceRig(cfg, n=pair_n, steps=pair_steps, seed=dc_seed, where=dc_where, view="right", device=dev)
+        r_dc_or = _roll_baseline_handover(e_dc_or, oracle_delay_upper(), pair_steps)
+        e_dc_leg = DelayChoiceRig(cfg, n=pair_n, steps=pair_steps, seed=dc_seed, where=dc_where, view="right", device=dev)
+        r_dc_leg = _roll_baseline_handover(e_dc_leg, lambda e, t: e.legacy_action(t), pair_steps)
+        e_dc_fst = DelayChoiceRig(cfg, n=pair_n, steps=pair_steps, seed=dc_seed, where=dc_where, view="right", device=dev)
+        r_dc_fst = _roll_handover_order(net, e_dc_fst, pair_steps, history_mode="empty", amp=amp, enable_handback=True)
+
+        cg_pair_j = r_dc_cg["J"].reshape(pair_n, 2).mean(axis=1)
+        or_pair_j = r_dc_or["J"].reshape(pair_n, 2).mean(axis=1)
+        dc_entry["baselines"] = dict(
+            cum_gain_J=round(float(r_dc_cg["J"].mean()), 6),
+            oracle_delay_upper_J=round(float(r_dc_or["J"].mean()), 6),
+            keep_old_controller_J=round(float(r_dc_leg["J"].mean()), 6),
+            fast_suffix_only_J=round(float(r_dc_fst["J"].mean()), 6),
+        )
+        dc_entry["J_right_minus_wrong"] = paired_bootstrap_summary(dc_views["right"] - dc_views["wrong"])
+        dc_entry["J_right_minus_flat"] = paired_bootstrap_summary(dc_views["right"] - dc_views["flat"])
+        dc_entry["J_right_minus_cum_gain"] = paired_bootstrap_summary(dc_views["right"] - cg_pair_j)
+        dc_entry["J_right_minus_oracle"] = paired_bootstrap_summary(dc_views["right"] - or_pair_j)
+        delay_choice_results[dc_where] = dc_entry
+
+    # ------------------------------------------------------------------
+    # 4. SamePlantRateRig Paired Multi-Rate Audit (#423)
+    # ------------------------------------------------------------------
+    same_plant_rate_results: dict[str, Any] = {}
+    sp_steps_1x = max(24, (steps_air // 24) * 24)
+    for sp_name, sp_reg, sp_prefix in (
+        ("econ_dispatch_quiet", "econ_dispatch", "quiet"),
+        ("econ_dispatch_shared_trace", "econ_dispatch", "shared_trace"),
+        ("delayed_lab_quiet", "delayed_lab", "quiet"),
+    ):
+        rig = SamePlantRateRig(
+            cfg,
+            b=min(b_air, 4),
+            c=2,
+            m=2,
+            seed=M4_EVAL_SEED_BASE + 90_000 + len(same_plant_rate_results) * 100,
+            regime=sp_reg,
+            steps_1x=sp_steps_1x,
+            prior="full",
+            prefix_mode=sp_prefix,
+            device=dev,
+        )
+        e1_h, e2_h = rig.build_pair()
+
+        def _hold_phys(env_obj: Any) -> dict[str, torch.Tensor]:
+            sc_l, ex_l = [], []
+            for _ in range(env_obj.steps):
+                cj, cm = env_obj.step(torch.zeros_like(env_obj.q))
+                sc_l.append(torch.cat([cj[:, None], cm], dim=1))
+                ex_l.append(torch.stack([env_obj.last_max_viol, env_obj.last_any_viol.float(), env_obj.last_econ_cost], dim=1))
+            return summarize_physical_time_metrics(torch.stack(sc_l, dim=1), torch.stack(ex_l, dim=1), env_obj)
+
+        h1 = _hold_phys(e1_h)
+        h2 = _hold_phys(e2_h)
+        e1_a, e2_a = rig.build_pair()
+        r1_a = _roll_handover_order(net, e1_a, e1_a.steps, history_mode="truth", amp=amp, enable_handback=False)
+        r2_a = _roll_handover_order(net, e2_a, e2_a.steps, history_mode="truth", amp=amp, enable_handback=False)
+        p1_a = summarize_physical_time_metrics(r1_a["scores"], r1_a["extra"], e1_a)
+        p2_a = summarize_physical_time_metrics(r2_a["scores"], r2_a["extra"], e2_a)
+
+        same_plant_rate_results[sp_name] = dict(
+            regime=sp_reg,
+            prefix_mode=sp_prefix,
+            steps_1x=e1_a.steps,
+            steps_2x=e2_a.steps,
+            zero_action_hold_J_total_diff=round(float((h1["J_total"] - h2["J_total"]).abs().max().item()), 7),
+            zero_action_hold_econ_total_diff=round(float((h1["econ_total"] - h2["econ_total"]).abs().max().item()), 7),
+            actor_1x={k: round(float(v.mean().item()), 6) for k, v in p1_a.items()},
+            actor_2x={k: round(float(v.mean().item()), 6) for k, v in p2_a.items()},
+        )
+
+    # Aggregate overall handover metrics across all allocated CompressedAirHeaderPlant shift orders.
+    cat_cand_j = np.concatenate(all_cand_j, axis=0)
+    cat_leg_j = np.concatenate(all_leg_j, axis=0)
+    cat_pi_j = np.concatenate(all_pi_j, axis=0)
+    cat_fast_j = np.concatenate(all_fast_j, axis=0)
+    cat_cand_econ = np.concatenate(all_cand_econ, axis=0)
+    cat_leg_econ = np.concatenate(all_leg_econ, axis=0)
+    cat_travel = np.concatenate(all_travel, axis=0)
+    cat_deliv = np.concatenate(all_delivered, axis=0)
+    cat_rej_hb = np.concatenate(all_rej_hb, axis=0)
+    cat_auto = np.concatenate(all_auto_frac, axis=0)
+    cat_hvt = np.concatenate(all_hard_vt, axis=0)
+
+    overall: dict[str, Any] = dict(
+        n_orders=int(cat_cand_j.size),
+        n_delivered=int(cat_deliv.sum()),
+        delivered_pct=round(float(cat_deliv.mean() * 100.0), 2),
+        n_rejected_or_handback=int(cat_rej_hb.sum()),
+        rejected_or_handback_pct=round(float(cat_rej_hb.mean() * 100.0), 2),
+        autonomous_ticks_pct=round(float(cat_auto.mean() * 100.0), 2),
+        hard_viol_trips=int(cat_hvt.sum()),
+        hard_viol_trip_rate=round(float(cat_hvt.mean()), 6),
+        J_full_shift=round(float(cat_cand_j.mean()), 6),
+        tail10=tail10_mean(cat_cand_j),
+        travel=round(float(cat_travel.mean()), 5),
+        econ_cost=round(float(cat_cand_econ.mean()), 6),
+        econ_delta=round(float((cat_cand_econ - cat_leg_econ).mean()), 6),
+        feasibility_counts=feasibility_counts,
+        comparators=dict(
+            keep_old_controller=dict(J=round(float(cat_leg_j.mean()), 6), tail10=tail10_mean(cat_leg_j)),
+            dev_tuned_PI=dict(J=round(float(cat_pi_j.mean()), 6), tail10=tail10_mean(cat_pi_j)),
+            fast_suffix_only=dict(J=round(float(cat_fast_j.mean()), 6), tail10=tail10_mean(cat_fast_j)),
+        ),
+        J_vs_legacy=paired_bootstrap_summary(cat_cand_j - cat_leg_j),
+        J_vs_dev_pi=paired_bootstrap_summary(cat_cand_j - cat_pi_j),
+        J_vs_fast_suffix=paired_bootstrap_summary(cat_cand_j - cat_fast_j),
+    )
+
+    report: dict[str, Any] = dict(
+        audit_version="m4-handover-audit-v1",
+        model_name=model_name(cfg),
+        params=model_size(cfg),
+        actor=str(actor_paths[0]),
+        config=cfg.to_dict(),
+        overall=overall,
+        compressed_air_header=air_results,
+        feasibility_probe=feasibility_probe,
+        colinear_outage=colinear_results,
+        delay_choice=delay_choice_results,
+        same_plant_multi_rate=same_plant_rate_results,
+    )
+    if a.out:
+        out_dir = Path(a.out)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        write_text_atomic(out_dir / "handover_audit.json", json.dumps(report, indent=2, allow_nan=False) + "\n")
+        write_text_atomic(out_dir / "handover_audit.md", _format_handover_markdown(report))
+    print(
+        f"[handover-audit] {model_name(cfg)} delivered={overall['delivered_pct']:.1f}% "
+        f"rej/hb={overall['rejected_or_handback_pct']:.1f}% auto={overall['autonomous_ticks_pct']:.1f}% "
+        f"hard_vt={overall['hard_viol_trips']} J_full={overall['J_full_shift']:.4f} "
+        f"(legacy={overall['comparators']['keep_old_controller']['J']:.4f})",
+        flush=True,
+    )
     return report
 
 
@@ -2542,7 +3519,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_prof.add_argument("--r-dim", type=int, default=None, help="Optional edge/node representation dim override.")
     p_prof.add_argument("--grad-ckpt", action="store_true", help="Enable activation checkpointing for Base/Large/XL.")
     p_prof.add_argument("--noise-hold", type=int, default=1)
-    p_prof.add_argument("--prior", choices=("full", "mixed", "none"), default="mixed")
+    p_prof.add_argument("--prior", choices=("full", "primary_only", "mixed", "none"), default="mixed")
     p_prof.add_argument("--regime", default="cascade")
     p_prof.add_argument("--warmup", type=int, default=3)
     p_prof.add_argument("--timed", type=int, default=8)
@@ -2647,6 +3624,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_rel.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     p_rel.add_argument("--fp32", action="store_true")
     p_rel.add_argument("--threads", type=int, default=1)
+
+    # 7) handover-audit (#416, #420, #423)
+    p_ho = sub.add_parser(
+        "handover-audit",
+        help="Run blind shift handover coverage audit (CompressedAirHeaderPlant + ColinearOutageRig + DelayChoiceRig + SamePlantRateRig).",
+    )
+    p_ho.add_argument("--actor", default="", help="Frozen M.4 checkpoint path.")
+    p_ho.add_argument("--actors", nargs="+", default=None, help="Optional list of M.4 checkpoints (primary is index 0).")
+    p_ho.add_argument("--out", default="", help="Output directory for handover_audit.json and handover_audit.md.")
+    p_ho.add_argument("--b", type=int, default=8, help="Orders per CompressedAirHeaderPlant auth x prior cell.")
+    p_ho.add_argument("--steps", type=int, default=48, help="Shift length in control ticks.")
+    p_ho.add_argument("--z", type=int, default=3, help="Number of branches in CompressedAirHeaderPlant.")
+    p_ho.add_argument("--dt", type=float, default=2.0, help="Control sampling period (seconds) for CompressedAirHeaderPlant.")
+    p_ho.add_argument("--pair-n", type=int, default=8, help="Matched pairs for ColinearOutageRig and DelayChoiceRig.")
+    p_ho.add_argument("--pair-steps", type=int, default=48, help="Ticks for ColinearOutageRig and DelayChoiceRig.")
+    p_ho.add_argument("--device", choices=("auto", "cpu", "cuda"), default="cpu")
+    p_ho.add_argument("--fp32", action="store_true")
+    p_ho.add_argument("--threads", type=int, default=1)
     return ap
 
 
@@ -2664,6 +3659,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         run_recorded_audit_cmd(args)
     elif args.command == "release-audit":
         run_release_audit(args)
+    elif args.command == "handover-audit":
+        run_handover_audit(args)
     else:
         raise ValueError(f"Unknown command: {args.command}")
     return 0

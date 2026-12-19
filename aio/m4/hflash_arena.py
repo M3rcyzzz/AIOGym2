@@ -83,6 +83,91 @@ def _huber_sq(x: torch.Tensor, delta: float = _HUBER_DELTA) -> torch.Tensor:
     return torch.where(ax <= delta, x * x, 2.0 * delta * ax - delta * delta)
 
 
+def _permute_mv(a_canon: torch.Tensor, mv_perm: Optional[torch.Tensor]) -> torch.Tensor:
+    """Map canonical-order MV commands `(B, M)` into public permuted MV order."""
+    if mv_perm is None:
+        return a_canon
+    perm = mv_perm.to(device=a_canon.device, dtype=torch.long)
+    if perm.ndim == 1:
+        return a_canon.index_select(-1, perm)
+    return torch.gather(a_canon, -1, perm)
+
+
+@torch.no_grad()
+def _solve_prehistory_lqr(
+    batch: ProcessBatch,
+    st0: SimState,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute a fast (~2ms) batched discrete-time LQR stabilizer for pre-takeover warmup.
+
+    Used strictly inside the training environment's pre-takeover operator (never at deploy)
+    so open-loop unstable mechanistic plants (e.g. `exothermic_cstr_direct`) remain 100% live
+    through causal prehistory generation.
+    """
+    dev = batch.device
+    f32 = torch.float32
+    n_b = batch.n
+    nmv = batch.nmv
+    mx_dim = st0.mx.shape[1]
+    k_all = torch.zeros((n_b, nmv, mx_dim), device=dev, dtype=f32)
+    x0_all = st0.mx.to(device=dev, dtype=f32).clone()
+    xs_all = torch.ones((n_b, mx_dim), device=dev, dtype=f32)
+    is_unstable = torch.zeros((n_b,), device=dev, dtype=torch.bool)
+
+    for g in (batch.mech_groups or ()):
+        m = g.m
+        if g.idx.numel() == 0 or m.nx <= 0:
+            continue
+        nu = batch.nu
+        chan_c = g.chan.clamp_max(max(nu - 1, 0))
+        valid_ch = (g.chan < nu).to(st0.buf.dtype)
+        din_eff = g.din.clamp_max(batch.dmax)
+        win0 = g.wbase + (g.wscale * valid_ch) * st0.buf[g.idx[:, None], din_eff, chan_c]
+        pb0 = g.P[g.ar, 0]
+        x0 = st0.mx[g.idx, : m.nx]
+        _, _, a_mat, bw_mat, _, _ = m.linear_decision_map(x0, win0, pb0, on_device=True)
+        a_f = a_mat.to(device=dev, dtype=f32)
+        bw_f = bw_mat.to(device=dev, dtype=f32)
+        nx = m.nx
+        nb = int(g.idx.shape[0])
+
+        b_u = torch.zeros((nb, nx, nmv), device=dev, dtype=f32)
+        for w_i in range(g.chan.shape[1]):
+            ch = g.chan[:, w_i]
+            mask = (ch < nmv).to(f32)
+            sc = g.wscale[:, w_i].to(device=dev, dtype=f32) * mask
+            idx_m = ch.clamp_max(nmv - 1)[:, None, None].expand(nb, nx, 1)
+            b_u.scatter_add_(2, idx_m, (bw_f[:, :, w_i] * sc[:, None]).unsqueeze(-1))
+
+        xs = m.xscale.to(device=dev, dtype=f32).reshape(-1)[:nx].clamp_min(1e-6)
+        a_s = a_f / xs[None, :, None] * xs[None, None, :]
+        b_s = b_u / xs[None, :, None]
+        if not (torch.isfinite(a_s).all() and torch.isfinite(b_s).all()):
+            continue
+
+        # Detect open-loop unstable units so wrong-sign steady-state PI never fights LQR.
+        eig_max = torch.linalg.eigvals(a_s).abs().amax(dim=-1)
+        is_unstable[g.idx] = eig_max > 0.995
+
+        q_mat = torch.eye(nx, device=dev, dtype=f32).expand(nb, nx, nx).clone()
+        r_mat = torch.eye(nmv, device=dev, dtype=f32).expand(nb, nmv, nmv).clone()
+        eye_m = 1e-6 * torch.eye(nmv, device=dev, dtype=f32)[None]
+        p_ric = q_mat.clone()
+        k_g = torch.zeros((nb, nmv, nx), device=dev, dtype=f32)
+        for _ in range(40):
+            bt_p = b_s.transpose(1, 2) @ p_ric
+            s_mat = r_mat + bt_p @ b_s + eye_m
+            k_g = torch.linalg.solve(s_mat, bt_p @ a_s)
+            p_ric = q_mat + a_s.transpose(1, 2) @ p_ric @ (a_s - b_s @ k_g)
+            p_ric = 0.5 * (p_ric + p_ric.transpose(1, 2))
+        finite_row = torch.isfinite(k_g).flatten(1).all(dim=1)
+        k_g = torch.where(finite_row[:, None, None], k_g, torch.zeros_like(k_g))
+        k_all[g.idx, :, :nx] = k_g
+        xs_all[g.idx, :nx] = xs
+
+    return k_all, x0_all, xs_all, is_unstable
+
+
 def _fork_sim_state(state: SimState, groups: int) -> SimState:
     """Contiguously replicate every batched tensor in `SimState` along dim 0."""
     return SimState(
@@ -117,7 +202,7 @@ class HflashPretrainArena:
         prior: str = "full",
         history: str = "mixed",
         archive_k: Optional[int] = None,
-        guard_mode: Literal["adaptive", "adaptive_fast", "static_guarded", "fixed"] = "static_guarded",
+        guard_mode: Literal["adaptive", "adaptive_fast", "static_guarded", "fixed"] = "adaptive_fast",
         permute_slots: bool = True,
         nseg: Optional[int] = None,
     ) -> None:
@@ -138,8 +223,10 @@ class HflashPretrainArena:
                 f"ZERO-LEAKAGE VIOLATION: plant {plant_name!r} has suite={pinfo.suite!r}, "
                 f"split={pinfo.split!r}, heldout={pinfo.heldout}"
             )
-        if prior not in ("full", "mixed", "none"):
-            raise ValueError(f"Unsupported prior={prior!r}; expected one of ('full', 'mixed', 'none')")
+        if prior not in ("full", "primary", "primary_only", "mixed", "none"):
+            raise ValueError(
+                f"Unsupported prior={prior!r}; expected one of ('full', 'primary', 'primary_only', 'mixed', 'none')"
+            )
         if history not in ("mixed", "random", "pi", "quiet"):
             raise ValueError(f"Unsupported history={history!r}; expected one of ('mixed', 'random', 'pi', 'quiet')")
         if int(b) < 1 or int(steps) < 1:
@@ -462,15 +549,21 @@ class HflashPretrainArena:
         c, m = batch.ncv, batch.nmv
         w_pre = self.w
 
-        st = hflash_reset(batch, calm=False)
+        use_calm = bool(calm_fallback)
+        st = hflash_reset(batch, calm=use_calm)
         cum_shift = torch.zeros((n_b, c), device=dev, dtype=f32)
         zero_req = torch.zeros((n_b, m), device=dev, dtype=f32)
 
-        # Per-episode randomized prehistory style: PRBS+PI / PI / quiet.
+        # Fast (~2ms) discrete-time LQR base stabilizer keeps open-loop unstable plants 100% live.
+        k_lqr, x0_all, xs_all, is_unstable = _solve_prehistory_lqr(batch, st)
+        slew_canon = batch.c["slew"].to(device=dev, dtype=f32).clamp_min(1e-6)
+        u0_canon = st.u.to(device=dev, dtype=f32).clone()
+
+        # Per-episode randomized prehistory style: PRBS+LQR / PI+LQR / quiet.
         if calm_fallback or self.history_kind == "quiet":
             prbs_amp = torch.zeros((n_b, 1), device=dev, dtype=f32)
-            kp_pre = torch.full((n_b, 1), 0.14, device=dev, dtype=f32)
-            ki_pre = torch.full((n_b, 1), 0.025, device=dev, dtype=f32)
+            kp_pre = torch.zeros((n_b, 1), device=dev, dtype=f32)
+            ki_pre = torch.zeros((n_b, 1), device=dev, dtype=f32)
             stale_recent = torch.zeros((n_b, 1), device=dev, dtype=torch.bool)
         else:
             u_style = torch.rand((n_b,), generator=gen, device=dev, dtype=f32)
@@ -479,23 +572,25 @@ class HflashPretrainArena:
             elif self.history_kind == "pi":
                 use_prbs = torch.zeros((n_b,), device=dev, dtype=torch.bool)
             else:
-                # mixed: ~55% PRBS+PI, ~25% PI, ~20% quiet
+                # mixed: ~55% PRBS+LQR, ~25% PI+LQR, ~20% quiet
                 use_prbs = u_style < 0.55
             is_quiet = (self.history_kind == "mixed") & (u_style >= 0.80)
             prbs_amp = torch.where(
                 use_prbs,
-                0.08 + 0.14 * torch.rand((n_b,), generator=gen, device=dev, dtype=f32),
+                0.08 + 0.12 * torch.rand((n_b,), generator=gen, device=dev, dtype=f32),
                 torch.zeros((n_b,), device=dev, dtype=f32),
             )[:, None]
+            # Scale PRBS modestly on open-loop unstable units so causal excitation stays live.
+            prbs_amp = torch.where(is_unstable[:, None], 0.55 * prbs_amp, prbs_amp)
             kp_pre = torch.where(
-                is_quiet,
-                torch.full((n_b,), 0.10, device=dev, dtype=f32),
-                0.12 + 0.14 * torch.rand((n_b,), generator=gen, device=dev, dtype=f32),
+                is_quiet | is_unstable,
+                torch.zeros((n_b,), device=dev, dtype=f32),
+                0.08 + 0.10 * torch.rand((n_b,), generator=gen, device=dev, dtype=f32),
             )[:, None]
             ki_pre = torch.where(
-                is_quiet,
-                torch.full((n_b,), 0.015, device=dev, dtype=f32),
-                0.015 + 0.030 * torch.rand((n_b,), generator=gen, device=dev, dtype=f32),
+                is_quiet | is_unstable,
+                torch.zeros((n_b,), device=dev, dtype=f32),
+                0.010 + 0.020 * torch.rand((n_b,), generator=gen, device=dev, dtype=f32),
             )[:, None]
             stale_recent = (
                 (torch.rand((n_b, 1), generator=gen, device=dev, dtype=f32) < 0.25)
@@ -523,12 +618,8 @@ class HflashPretrainArena:
             prior_mask = torch.rand((n_b, c, m), generator=gen, device=dev, dtype=f32) < 0.65
 
         full_hist = torch.empty((n_b, w_pre + 1, c + m, F_REC), device=dev, dtype=f32)
-        obs0_paired = hflash_observe(batch, st, 0, units="normalized", unpaired=False)
-        obs0_pub = (
-            hflash_observe(batch, st, 0, units="normalized", unpaired=True)
-            if self.prior_mode == "none"
-            else obs0_paired
-        )
+        # Single hflash_observe per tick (prior_mode == "none" is enforced inside _build_prior at is_last).
+        obs_cur = hflash_observe(batch, st, 0, units="normalized", unpaired=False)
         (
             row0,
             cum_shift,
@@ -543,38 +634,50 @@ class HflashPretrainArena:
             _,
             _,
             _,
-        ) = self._encode_obs(obs0_pub, zero_req, is_cold_start=True, cum_tgt_shift=cum_shift)
+        ) = self._encode_obs(obs_cur, zero_req, is_cold_start=True, cum_tgt_shift=cum_shift)
         full_hist[:, 0] = row0
 
-        # Pre-controller state (incremental PI on paired public obs).
-        pair_w = obs0_paired["pairing"].to(device=dev, dtype=f32) * obs0_paired["gain_sign"].to(
-            device=dev, dtype=f32
-        )[:, None, :]
-        pair_norm = pair_w.abs().sum(dim=1).clamp_min(1.0)
-        prev_sig = torch.zeros((n_b, m), device=dev, dtype=f32)
-        obs_cur_paired = obs0_paired
+        # Optional incremental PI overlay on open-loop stable units.
+        use_pi_overlay = (not calm_fallback) and bool(((kp_pre > 0) | (ki_pre > 0)).any().item())
+        if use_pi_overlay:
+            pair_w = obs_cur["pairing"].to(device=dev, dtype=f32) * obs_cur["gain_sign"].to(
+                device=dev, dtype=f32
+            )[:, None, :]
+            pair_norm = pair_w.abs().sum(dim=1).clamp_min(1.0)
+            prev_sig = torch.zeros((n_b, m), device=dev, dtype=f32)
+        else:
+            pair_w = None
+            pair_norm = None
+            prev_sig = None
 
         for k in range(w_pre):
-            cv_val_p = obs_cur_paired["cv_value"].to(device=dev, dtype=f32)
-            cv_m_p = obs_cur_paired["cv_mask"].to(device=dev, dtype=f32)
-            cv_trk_p = obs_cur_paired["cv_is_tracked"].to(device=dev, dtype=f32)
-            cv_kn_p = obs_cur_paired["cv_known"].to(device=dev, dtype=f32)
-            err_cv = (-cv_val_p) * cv_m_p * cv_trk_p * cv_kn_p
-            sig = (err_cv[:, :, None] * pair_w).sum(dim=1) / pair_norm
-            u_pi = (kp_pre * (sig - prev_sig) + ki_pre * sig).clamp(-0.55, 0.55)
-            prev_sig = sig
+            dx = (st.mx.to(device=dev, dtype=f32) - x0_all) / xs_all
+            u_des = (u0_canon - (k_lqr @ dx.unsqueeze(-1)).squeeze(-1)).clamp(0.05, 0.95)
+            u_lqr = _permute_mv(
+                ((u_des - st.u.to(device=dev, dtype=f32)) / slew_canon).clamp(-0.85, 0.85),
+                batch.mv_perm,
+            )
 
-            # Gentle mean-reversion toward MV center only when PRBS is active to avoid boundary drift.
-            u_act = (u_pi + prbs_seq[:, k] - 0.04 * q_norm * (prbs_amp > 0).to(f32)).clamp(-0.75, 0.75)
+            if calm_fallback:
+                u_act = u_lqr
+            else:
+                u_cmd = u_lqr + prbs_seq[:, k]
+                if use_pi_overlay and pair_w is not None and pair_norm is not None and prev_sig is not None:
+                    cv_val_p = obs_cur["cv_value"].to(device=dev, dtype=f32)
+                    cv_m_p = obs_cur["cv_mask"].to(device=dev, dtype=f32)
+                    cv_trk_p = obs_cur["cv_is_tracked"].to(device=dev, dtype=f32)
+                    cv_kn_p = obs_cur["cv_known"].to(device=dev, dtype=f32)
+                    err_cv = (-cv_val_p) * cv_m_p * cv_trk_p * cv_kn_p
+                    sig = (err_cv[:, :, None] * pair_w).sum(dim=1) / pair_norm
+                    u_pi = (kp_pre * (sig - prev_sig) + ki_pre * sig).clamp(-0.45, 0.45)
+                    prev_sig = sig
+                    u_cmd = u_cmd + u_pi
+                u_act = u_cmd.clamp(-0.90, 0.90)
+
             u_act = u_act * write_auth * (~(st.tripped | st.fail))[:, None].to(f32)
 
-            st, _ = hflash_step(batch, st, u_act, k, guard_mode=self.guard_mode, calm=False, unpermute=True)
-            obs_cur_paired = hflash_observe(batch, st, k + 1, units="normalized", unpaired=False)
-            obs_pub = (
-                hflash_observe(batch, st, k + 1, units="normalized", unpaired=True)
-                if self.prior_mode == "none"
-                else obs_cur_paired
-            )
+            st, _ = hflash_step(batch, st, u_act, k, guard_mode=self.guard_mode, calm=use_calm, unpermute=True)
+            obs_cur = hflash_observe(batch, st, k + 1, units="normalized", unpaired=False)
             is_last = k == w_pre - 1
             (
                 row_k,
@@ -591,7 +694,7 @@ class HflashPretrainArena:
                 prior_t,
                 dt_out,
             ) = self._encode_obs(
-                obs_pub,
+                obs_cur,
                 u_act,
                 is_cold_start=False,
                 cum_tgt_shift=cum_shift,
@@ -638,8 +741,13 @@ class HflashPretrainArena:
         ) = self._warmup_batch(self._batch, gen, calm_fallback=False)
 
         # If any episode tripped during noisy PRBS prehistory, cleanly re-warm ONLY those
-        # episodes with calm gentle-PI-only so RL rollouts start live and physically continuous.
+        # episodes with calm LQR so RL rollouts start live and physically continuous.
+        # Record all pre-takeover failure & recovery diagnostics explicitly (#424); NEVER
+        # silently clear `dead` bits on units that remain failed after fallback.
         bad_pre = st.tripped | st.fail
+        self.pre_failed_initial: int = int(bad_pre.sum().item())
+        self.pre_initial_tripped: int = int(st.tripped.sum().item())
+        self.pre_initial_fail: int = int(st.fail.sum().item())
         if bool(bad_pre.any().item()):
             bad_idx = bad_pre.nonzero().flatten()
             sub_batch = self._batch.select_units(bad_idx)
@@ -684,6 +792,12 @@ class HflashPretrainArena:
             prior_t[bad_idx] = prior_fb
             dt_out[bad_idx] = dt_fb
 
+        still_bad = st.tripped | st.fail
+        self.pre_dead_count: int = int(still_bad.sum().item())
+        self.pre_dead_tripped: int = int(st.tripped.sum().item())
+        self.pre_dead_fail: int = int(st.fail.sum().item())
+        self.pre_recovered_count: int = int(self.pre_failed_initial - self.pre_dead_count)
+
         self._state = st
         self._sim_k = self.w
         self._cum_tgt_shift = cum_shift
@@ -696,7 +810,8 @@ class HflashPretrainArena:
         self.mob = write_auth.to(device=out_dev, dtype=torch.float32)
         self.zmask = zmask_cv.to(device=out_dev, dtype=torch.float32)
         self.rate = rate_norm.to(device=out_dev, dtype=torch.float32)
-        self.dead = (st.tripped | st.fail).to(device=out_dev, dtype=torch.bool)
+        self.dead = still_bad.to(device=out_dev, dtype=torch.bool)
+        self.pre_dead_mask = self.dead.clone()
         return full_hist, spec_t, prior_t, dt_out
 
     def fork(self, groups: int) -> None:
@@ -816,7 +931,7 @@ class HflashPretrainArena:
             self._state,
             self._sim_k,
             units="normalized",
-            unpaired=(self.prior_mode == "none"),
+            unpaired=False,
         )
         (
             row_next,

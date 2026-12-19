@@ -539,9 +539,13 @@ def test_handoff_first_actions_gates_and_aio_facade(tmp_path: Path) -> None:
     assert out_rev["status"] == "NO_ACTION"
     assert "FV101:command" in out_rev["reason"]
 
-    # Non-monotonic timestamp rejected
-    with pytest.raises(ValueError):
-        aio.act([], now_s=380.0)
+    # Non-monotonic (backward) timestamp rejected cleanly without mutating tick or cached decision
+    tick_before_back = aio.tick
+    last_before_back = aio.last_decision()
+    out_back = aio.act([], now_s=380.0)
+    assert out_back == {"status": "NO_ACTION", "reason": ["clock:backward"]}
+    assert aio.tick == tick_before_back
+    assert aio.last_decision() == last_before_back
 
     # Alternate initialize(channels=..., edges=..., dt=..., history=tensor) clears prior context
     fields, _, dt_f, _, prior = manifest(site)
@@ -560,6 +564,95 @@ def test_handoff_first_actions_gates_and_aio_facade(tmp_path: Path) -> None:
     out_nan = aio.act([Event("TI101", "pv", 400.0, 400.0, float("nan"), True)], now_s=400.0)
     assert out_nan["status"] == "NO_ACTION"
     assert "TI101:pv_ref" in out_nan["reason"]
+
+
+def test_issue_419_unified_handoff_eligibility_idempotency_and_clock_contract() -> None:
+    """Issue #419 regression: exact table reproduction across None/events/tensors, idempotent re-read, and backward clock."""
+    torch.manual_seed(7)
+    net = DirectPolicy(M4Config(size="tiny", window=16)).eval()
+    site = dict(
+        revision="one",
+        dt=1.0,
+        edges=[[[1, 1, 1]]],
+        fields=[
+            Channel("Y", "pct", "cv", 0, 100, 1.5, 50, 50, 1),
+            Channel("U", "pct", "direct", 0, 100, 1.5, 50, 50, 5),
+        ],
+    )
+
+    def row(i: float, y: float = 40.0, ack: bool = True) -> list[Event]:
+        vals = [("Y", "pv", y), ("Y", "ref", 75.0), ("U", "accepted", 50.0), ("U", "authority", 1.0)]
+        if ack:
+            vals.append(("U", "ack", 1.0))
+        return [Event(tag, k, i, i, v, True) for tag, k, v in vals]
+
+    history = sum([row(i) for i in range(17)], [])
+
+    def fresh() -> AIO:
+        a_obj = AIO(net)
+        a_obj.initialize(site, history, n_ticks=17)
+        return a_obj
+
+    # 1. t=20 no data: act(None, now_s=20) MUST match act([], now_s=20) -> stale NO_ACTION
+    r_none_20 = fresh().act(None, now_s=20)
+    r_empty_20 = fresh().act([], now_s=20)
+    assert r_none_20["status"] == "NO_ACTION"
+    assert r_none_20 == r_empty_20
+    assert "Y:pv_ref" in r_none_20["reason"] and "U:command" in r_none_20["reason"]
+
+    # 2. t=17 outlier PV=110: rejected with Y:pv_ref, and re-reading same frame stays NO_ACTION
+    a = fresh()
+    assert a.last_decision() is None
+    r_outlier = a.act(row(17, 110), now_s=17)
+    assert r_outlier == {"status": "NO_ACTION", "reason": ["Y:pv_ref"]}
+    assert a.last_decision() == r_outlier
+    r_reread = a.act(None, now_s=17)
+    assert r_reread == r_outlier
+
+    # 3. Same outlier tensor from asof -> act(z[-1], now_s=17) AND first_actions(empty blocked) MUST match
+    b = fresh()
+    z, g = asof(site, history + row(17, 110), 0.0, 18)
+    assert g[-1] == ["Y:pv_ref"]
+    r_tensor = b.act(z[-1], now_s=17)
+    assert r_tensor == r_outlier
+    r_fa_empty = first_actions(net, site, z[None], [[]], archive=False)[0]
+    r_fa_with_g = first_actions(net, site, z[None], [g[-1]], archive=False)[0]
+    assert r_fa_empty == r_fa_with_g == r_outlier
+    # Initializing directly from outlier tensor also rejects on act(None)
+    c_init = AIO(net)
+    c_init.initialize(site, z)
+    assert c_init.act(None) == r_outlier
+
+    # 4. Repeating current frame is strictly idempotent and does NOT advance a.tick
+    tick_before = a.tick
+    assert a.act(None, now_s=17) == r_outlier
+    assert a.act(None) == r_outlier
+    assert a.last_decision() == r_outlier
+    assert a.tick == tick_before
+
+    # 5. Late / backward clock rejected with clock:backward without advancing tick or overwriting last_decision
+    r_late = a.act(None, now_s=2)
+    assert r_late == {"status": "NO_ACTION", "reason": ["clock:backward"]}
+    assert a.tick == tick_before
+    assert a.last_decision() == r_outlier
+    assert a.act(row(2, 40), now_s=2) == {"status": "NO_ACTION", "reason": ["clock:backward"]}
+    assert a.act(z[-1], now_s=2) == {"status": "NO_ACTION", "reason": ["clock:backward"]}
+    assert a.tick == tick_before
+
+    # 6. Fresh healthy frame at t=18 recovers cleanly to SHADOW
+    r_rec = a.act(row(18, 40), now_s=18)
+    assert r_rec["status"] == "SHADOW"
+    assert a.tick == tick_before + 1
+    assert a.last_decision() == r_rec
+
+    # 7. First act(None) right after initialize evaluates once, then repeated act(None) is idempotent
+    d_obj = fresh()
+    assert d_obj.tick == 0
+    r0 = d_obj.act(None)
+    assert r0["status"] == "SHADOW" and d_obj.tick == 1
+    assert d_obj.act(None) == r0 and d_obj.tick == 1
+    assert d_obj.act(None, now_s=16) == r0 and d_obj.tick == 1
+    assert d_obj.last_decision() == r0 and d_obj.tick == 1
 
 
 # ---------------------------------------------------------------------------
@@ -781,13 +874,45 @@ def test_hflash_controller_prior_semantics_and_dropout_unit_parity() -> None:
         cv_mask=cm, cv_is_dv=dv, mv_mask=mm, pairing=pairing, gain_sign=gs, pair_sign=None, is_paired=True
     )
     assert p_paired[0, 0, 0].tolist() == [1.0, 1.0, 1.0]   # known +1
-    assert p_paired[0, 0, 1].tolist() == [0.0, 0.0, 1.0]   # explicitly no link
-    assert p_paired[0, 1, 0].tolist() == [0.0, 0.0, 1.0]   # explicitly no link
+    assert p_paired[0, 0, 1].tolist() == [1.0, 0.0, 0.0]   # undeclared active off-diagonal -> unknown (Issue #418)
+    assert p_paired[0, 1, 0].tolist() == [1.0, 0.0, 0.0]   # undeclared active off-diagonal -> unknown (Issue #418)
     assert p_paired[0, 1, 1].tolist() == [1.0, -1.0, 1.0]  # known -1
     assert p_paired[0, 2, 0].tolist() == [1.0, 0.0, 0.0]   # zone CV without primary pair -> unknown
     assert p_paired[0, 2, 1].tolist() == [1.0, 0.0, 0.0]
     assert p_paired[0, 3, 0].tolist() == [0.0, 0.0, 1.0]   # DV -> no control edge
     assert p_paired[0, 3, 1].tolist() == [0.0, 0.0, 1.0]
+
+    # Explicit known_no_link exclusion mask marks ONLY specified undeclared active pairs as [0, 0, 1]
+    excl = torch.tensor([[[1.0, 1.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]]])
+    p_excl = _build_prior(
+        cv_mask=cm,
+        cv_is_dv=dv,
+        mv_mask=mm,
+        pairing=pairing,
+        gain_sign=gs,
+        pair_sign=None,
+        is_paired=True,
+        known_no_link=excl,
+    )
+    assert p_excl[0, 0, 0].tolist() == [1.0, 1.0, 1.0]     # declared link is NEVER overridden
+    assert p_excl[0, 0, 1].tolist() == [0.0, 0.0, 1.0]     # explicitly excluded
+    assert p_excl[0, 1, 0].tolist() == [1.0, 0.0, 0.0]     # not excluded -> remains unknown
+
+    # Declared pairing with unknown sign -> [1, 0, 0]; inactive/padded row/col -> [0, 0, 1]
+    cm_pad = torch.tensor([[1.0, 0.0, 1.0, 1.0]])
+    mm_pad = torch.tensor([[1.0, 0.0]])
+    p_unk_sign = _build_prior(
+        cv_mask=cm_pad,
+        cv_is_dv=dv,
+        mv_mask=mm_pad,
+        pairing=pairing,
+        gain_sign=torch.zeros_like(gs),
+        pair_sign=None,
+        is_paired=True,
+    )
+    assert p_unk_sign[0, 0, 0].tolist() == [1.0, 0.0, 0.0]  # declared pair with unknown sign
+    assert p_unk_sign[0, 1, 0].tolist() == [0.0, 0.0, 1.0]  # padded CV -> [0, 0, 1]
+    assert p_unk_sign[0, 0, 1].tolist() == [0.0, 0.0, 1.0]  # padded MV -> [0, 0, 1]
 
     # Unpaired: all active non-DV edges -> (1, 0, 0); DV -> (0, 0, 1)
     p_unp = _build_prior(
@@ -804,7 +929,7 @@ def test_hflash_controller_prior_semantics_and_dropout_unit_parity() -> None:
         cv_mask=cm, cv_is_dv=dv, mv_mask=mm, pairing=torch.zeros_like(pairing), gain_sign=torch.zeros_like(gs), pair_sign=ps, is_paired=True
     )
     assert p_ps[0, 0, 0].tolist() == [1.0, 1.0, 1.0]
-    assert p_ps[0, 0, 1].tolist() == [0.0, 0.0, 1.0]
+    assert p_ps[0, 0, 1].tolist() == [1.0, 0.0, 0.0]        # undeclared active pair -> unknown
     assert p_ps[0, 1, 0].tolist() == [1.0, -1.0, 1.0]
     assert p_ps[0, 1, 1].tolist() == [1.0, 1.0, 1.0]
 
@@ -861,4 +986,50 @@ def test_hflash_controller_prior_semantics_and_dropout_unit_parity() -> None:
     a_n = c_n.act(ob_norm)
     a_p = c_p.act(ob_phys)
     assert torch.allclose(a_n, a_p, atol=1e-5), f"Dropout + affine physical mismatch: {a_n} vs {a_p}"
+
+
+def test_issue_418_hflash_prior_never_hides_active_cross_coupling() -> None:
+    """Issue #418 regression: 3-tank mass transfer + synth-12x5/24x10/48x20 encode 0 active non-zero K pairs as [0, 0, 1]."""
+    from aio.m4.hflash_controller import _build_prior
+    from hflash.bench.suites import build_suite_batches
+    from hflash.core.step import step as hflash_step
+    from hflash.protocol.obs import _gather_2d
+
+    def _check_batch(batch: ProcessBatch) -> torch.Tensor:
+        m = batch.dims[1]
+        obs = observe(batch, reset(batch), 0, units="normalized", unpaired=False)
+        prior = _build_prior(
+            cv_mask=obs["cv_mask"],
+            cv_is_dv=obs["cv_is_dv"],
+            mv_mask=obs["mv_mask"],
+            pairing=obs["pairing"],
+            gain_sign=obs["gain_sign"],
+            pair_sign=obs.get("pair_sign"),
+            is_paired=True,
+        )
+        k_pub = _gather_2d(batch.params(batch.seg_at(0))["K"][:, :, :m], batch.row_perm, batch.mv_perm)
+        assert torch.equal(_gather_2d(batch.c["link"], batch.row_perm, batch.mv_perm), obs["pairing"])
+        active = (obs["cv_mask"] * (1.0 - obs["cv_is_dv"]))[:, :, None] * obs["mv_mask"][:, None, :]
+        nz = (k_pub.abs() > 1e-6) & (active > 0.5)
+        hidden = nz & (prior[..., 0] == 0.0)
+        assert int(hidden.sum().item()) == 0, f"Falsely encoded {int(hidden.sum().item())} active non-zero K pairs as [0, 0, 1]"
+        return prior
+
+    # 1. Exact 3-tank mass-transfer case: MV0 moves BOTH CV0 (+) and CV1 (-), and CV1-MV0 MUST be [1, 0, 0]
+    b_tank = _build_audit_linear_batch(n=1, stock_chain=True)
+    p_tank = _check_batch(b_tank)
+    assert p_tank[0, 1, 0].tolist() == [1.0, 0.0, 0.0]
+
+    x_st = reset(b_tank, calm=True)
+    y_st = reset(b_tank, calm=True)
+    for k in range(8):
+        x_st, _ = hflash_step(b_tank, x_st, torch.tensor([[1.0 if k == 0 else 0.0, 0.0]]), k, calm=True)
+        y_st, _ = hflash_step(b_tank, y_st, torch.zeros(1, 2), k, calm=True)
+    delta = (x_st.y - y_st.y)[0]
+    assert float(delta[0]) > 0.01 and float(delta[1]) < -0.01
+
+    # 2. Scale sweep across synth-12x5, synth-24x10, synth-48x20 (seed=503001, 16 units)
+    for suite_name in ("synth-12x5", "synth-24x10", "synth-48x20"):
+        b_s = build_suite_batches(suite_name, n_units=16, n_windows=1, seed=503001)[0]
+        _check_batch(b_s)
 

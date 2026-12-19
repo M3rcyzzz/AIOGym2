@@ -81,14 +81,18 @@ def _build_prior(
     gain_sign: torch.Tensor,
     pair_sign: Optional[torch.Tensor],
     is_paired: bool,
+    known_no_link: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Map public `pairing` / `pair_sign` / `gain_sign` into M.4's `(B, C, M, 3)` prior tensor.
 
     Encoding of each edge `(possible_link, signed_dir, dir_known)`:
-      - Unknown link/direction:      `(1,  0, 0)`
-      - Known signed direct link:    `(1, ±1, 1)`
-      - Confirmed no direct link:    `(0,  0, 1)` (inactive/DV channels, or explicitly unlinked
-                                                   pairs within a declared paired graph)
+      - Unknown link/direction:      `(1,  0, 0)` (all undeclared active non-DV CV x active MV
+                                                   pairs, and declared pairs with unknown sign)
+      - Known signed direct link:    `(1, ±1, 1)` (declared paired/pair_sign links with known sign)
+      - Confirmed no direct link:    `(0,  0, 1)` (ONLY padded/inactive channels, DV channels, or
+                                                   pairs explicitly excluded via `known_no_link`)
+    Hflash `pairing` declares primary pairings only—not proof of zero cross-coupling—so undeclared
+    active off-diagonal pairs remain `(1, 0, 0)` rather than `(0, 0, 1)`.
     Strictly equivariant under `S_C x S_M` slot permutations.
     """
     b, c = cv_mask.shape
@@ -114,17 +118,21 @@ def _build_prior(
         gs_sgn = gain_sign.sign()[:, None, :].expand(b, c, m)
 
         any_link = p_link | ps_nz
-        has_graph = any_link.any(dim=-1).any(dim=-1)[:, None, None]  # (B, 1, 1)
-        row_has_link = any_link.any(dim=-1)[:, :, None]              # (B, C, 1)
-        col_has_link = any_link.any(dim=-2)[:, None, :]              # (B, 1, M)
+        use_ps = ps_nz
+        use_pg = (~ps_nz) & p_link & gs_nz
 
-        use_ps = has_graph & ps_nz
-        use_pg = has_graph & (~ps_nz) & p_link & gs_nz
-        known_no_link = has_graph & active_edge & (~any_link) & row_has_link & col_has_link
-
-        possible = torch.where(known_no_link, torch.zeros_like(possible), possible)
         signed_dir = torch.where(use_ps, ps_sgn, torch.where(use_pg, gs_sgn, signed_dir))
-        dir_known = torch.where(use_ps | use_pg | known_no_link, torch.ones_like(dir_known), dir_known)
+        dir_known = torch.where(use_ps | use_pg, torch.ones_like(dir_known), dir_known)
+
+        if known_no_link is not None:
+            excl_raw = (
+                known_no_link.to(device=device, dtype=torch.bool)
+                if known_no_link.dtype == torch.bool
+                else (known_no_link.to(device=device) > 0.5)
+            )
+            excl = active_edge & (~any_link) & excl_raw
+            possible = torch.where(excl, torch.zeros_like(possible), possible)
+            dir_known = torch.where(excl, torch.ones_like(dir_known), dir_known)
 
     return torch.stack((possible, signed_dir, dir_known), dim=-1)
 

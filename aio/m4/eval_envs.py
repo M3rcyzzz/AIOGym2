@@ -1,15 +1,20 @@
 """Strictly held-out evaluation environments, baselines, and benchmark suites for AIO M.4.
 
-None of the held-out physics (`IndependentTanks`, `PairRig`) or OOD structural/scale
-configurations (`topology='tree'`, `z >= 6`, `M4_DEV_SEED_BASE`, `M4_EVAL_SEED_BASE`)
-are ever sampled by `aio.m4.arena.sample_ticket`.
+None of the held-out physics (`IndependentTanks`, `PairRig`, `DelayChoiceRig`,
+`CompressedAirHeaderPlant`, `ColinearOutageRig`) or OOD structural/scale configurations
+(`topology='tree'`, `z >= 6`, `M4_DEV_SEED_BASE`, `M4_EVAL_SEED_BASE`) are ever sampled
+by `aio.m4.arena.sample_ticket`. `CompressedAirHeaderPlant` is strictly blind-only and
+is NEVER included in `DEV_CASES` or training.
 
-Baselines (`hold_policy`, `BumplessPI`) use ONLY disclosed public observations and priors
-(zero private plant gains, delays, topologies, or simulator states).
+Public baselines (`hold_policy`, `BumplessPI`, `CumGainBaseline`) use ONLY disclosed
+public observations and priors (zero private plant gains, delays, topologies, or states).
+`OracleDelayUpper` is explicitly marked as a simulator-privileged upper-bound comparator
+for offline delay-identification audits (#416) and is NEVER used by any deployed policy.
 """
 from __future__ import annotations
 
 import itertools
+import math
 from dataclasses import dataclass
 from typing import Any, Callable, Optional, Sequence
 
@@ -32,9 +37,18 @@ from aio.m4.arena import (
 __all__ = [
     "IndependentTanks",
     "PairRig",
+    "DelayChoiceRig",
+    "CompressedAirHeaderPlant",
+    "ColinearOutageRig",
+    "SamePlantRateRig",
+    "summarize_physical_time_metrics",
     "pairs",
     "hold_policy",
     "BumplessPI",
+    "CumGainBaseline",
+    "cum_gain_baseline",
+    "OracleDelayUpper",
+    "oracle_delay_upper",
     "rollout_baseline",
     "DEFAULT_PI_GRID",
     "EXPANDED_PI_GRID",
@@ -283,6 +297,14 @@ class PairRig:
     Tests genuine causal history utilization (`task in ('sign', 'delay')`,
     `where in ('recent', 'archive')`, `view in ('right', 'wrong', 'flat', 'told')`)
     with configurable `lag_pair` (e.g. `(1, 9)`, `(1, 20)`, or `(1, 48)`).
+
+    Note (#416 regression note):
+        On `task == "delay"`, gain sign is ALREADY disclosed in `prior`, so `view == "told"`
+        is bit-for-bit identical to `view == "flat"` (it does NOT disclose delay). Furthermore,
+        on `PairRig(task="delay")`, order-invariant cumulative gain `sum(y)/sum(u)` can benefit
+        over `flat` without identifying delay timing. Keep `PairRig` as regression and use
+        `DelayChoiceRig` + `CumGainBaseline` + `OracleDelayUpper` for decision-separating
+        delay identification audits.
     """
 
     def __init__(
@@ -448,8 +470,1125 @@ class PairRig:
 
 
 # ===========================================================================
-# 3. Public-Observation Baselines: hold_policy & BumplessPI + dev tuning
+# 2b. DelayChoiceRig: Decision-Separating Delay Identification Benchmark (#416)
 # ===========================================================================
+class DelayChoiceRig:
+    """Paired C=1, M=2 decision-separating delay identification benchmark (Issue #416).
+
+    - **MV0** is cheap (`move_weight=0.01`, `price=0.0`) with **unknown delay**
+      `lag0 in lag_pair` (default `(1, 14)`: even units fast=1, odd units slow=14).
+    - **MV1** is expensive (`move_weight=0.08`, `price=0.20` visible in `spec[:, C:, 5]`)
+      and **immediate** (`lag1 = 1`).
+    - Both units in each pair have bit-exact identical current PV (`0.0`), target,
+      last `cfg.fast + 1` quiet ticks (`>= 6` ticks), known positive sign `[1, +1, 1]`,
+      known static gain (`+1.0` on both MVs), visible permissions, and exact identical
+      cumulative historical gain `sum(y) / sum(u0) == +1.0`.
+    - A deadline tracking penalty (ramping up sharply for `t >= deadline`, default `10`,
+      through `t = 48`) strictly separates the optimal first-phase actions:
+        * Fast plant (`lag0 = 1`): cheap MV0 arrives immediately -> use MV0, spare MV1.
+        * Slow plant (`lag0 = 14`): cheap MV0 arrives AFTER the deadline -> use expensive
+          immediate MV1 early, then hand off cleanly to cheap MV0 as MV0 arrives.
+    - Note: since sign and static gain are already public, `view="told"` is identical to
+      `view="flat"`; use `OracleDelayUpper` as the delay-aware upper bound comparator and
+      `CumGainBaseline` as the order-invariant timing-blind baseline (`J_right == J_wrong`).
+    """
+
+    def __init__(
+        self,
+        cfg: Any,
+        n: int,
+        steps: int = 48,
+        seed: int = M4_EVAL_SEED_BASE,
+        where: str = "recent",
+        view: str = "right",
+        device: Any = "cpu",
+        lag_pair: tuple[int, int] = (1, 14),
+        deadline: int = 10,
+    ) -> None:
+        if where not in ("recent", "archive"):
+            raise ValueError(f"Unsupported DelayChoiceRig where: {where!r}")
+        if view not in ("right", "wrong", "flat", "told"):
+            raise ValueError(f"Unsupported DelayChoiceRig view: {view!r}")
+        if n < 1 or steps < 1:
+            raise ValueError("n and steps must be positive integers")
+        l0, l1 = int(lag_pair[0]), int(lag_pair[1])
+        if l0 < 1 or l1 < 1 or l0 >= l1:
+            raise ValueError(f"DelayChoiceRig requires 1 <= lag_pair[0] < lag_pair[1], got {lag_pair!r}")
+
+        dev = torch.device(device)
+        self.b = b = 2 * int(n)
+        self.c = 1
+        self.m = 2
+        self.dev = device
+        self.groups = 1
+        self.w = w = int(cfg.window)
+        self.time = 0
+        self.steps = int(steps)
+        self.where = where
+        self.view = view
+        self.lag_pair = (l0, l1)
+        self.deadline = int(deadline)
+
+        g = torch.Generator(device=dev).manual_seed(int(seed))
+
+        def u(*shape: int) -> torch.Tensor:
+            return torch.rand((int(n), *shape), generator=g, device=dev, dtype=torch.float32).repeat_interleave(2, 0)
+
+        # Known identical positive static gain (+1.0) on both MV0 and MV1.
+        self.sign = torch.ones(b, 2, device=dev, dtype=torch.float32)
+        self.gain = torch.ones(b, 2, device=dev, dtype=torch.float32)
+        self.lag = torch.tensor([l0, l1], device=dev, dtype=torch.long).repeat(int(n))
+        self.lag_mv1 = torch.ones(b, device=dev, dtype=torch.long)
+        max_lag = max(l0, l1)
+
+        self.dt = u() * 4.0 + 1.0
+        self.rate = torch.full((b, 2), 0.22, device=dev, dtype=torch.float32)
+        self.move_weights = torch.tensor([0.01, 0.08], device=dev, dtype=torch.float32).unsqueeze(0).expand(b, -1).clone()
+        self.price = torch.tensor([0.0, 0.20], device=dev, dtype=torch.float32).unsqueeze(0).expand(b, -1).clone()
+        self.q = torch.zeros(b, 2, device=dev, dtype=torch.float32)
+        self.a = torch.zeros(b, 2, device=dev, dtype=torch.float32)
+        self.y = torch.zeros(b, 1, device=dev, dtype=torch.float32)
+        self.phys = torch.zeros(b, 1, device=dev, dtype=torch.float32)
+        self.zmask = torch.zeros(b, 1, device=dev, dtype=torch.float32)
+        self.mob = torch.ones(b, 2, device=dev, dtype=torch.float32)
+        self.dead = torch.zeros(b, device=dev, dtype=torch.bool)
+
+        self.last_max_viol = torch.zeros(b, device=dev, dtype=torch.float32)
+        self.last_any_viol = torch.zeros(b, device=dev, dtype=torch.bool)
+        self.last_econ_cost = torch.zeros(b, device=dev, dtype=torch.float32)
+
+        self.buf_offset = max_lag + 2
+        self.buf = torch.zeros(b, self.steps + self.buf_offset + 2, 2, device=dev, dtype=torch.float32)
+        # Positive targets in [0.45, 0.65] matched across pairs, aligned with positive MV1 price in spec[:, C:, 5].
+        self.target = 0.45 + 0.20 * u(1)
+
+        # Known positive sign prior [1, +1, 1] on both MVs (identical across all pairs and views).
+        self.prior = torch.ones(b, 1, 2, 3, device=dev, dtype=torch.float32)
+
+        spec_base = torch.tensor(
+            [
+                [-2.2, 2.2, 0.15, 1.0, 0.0, 0.0],
+                [-1.0, 1.0, 0.22, 0.01, 0.0, 0.00],
+                [-1.0, 1.0, 0.22, 0.08, 0.0, 0.20],
+            ],
+            device=dev,
+            dtype=torch.float32,
+        )
+        self.spec = spec_base.unsqueeze(0).expand(b, -1, -1).clone()
+
+        # Construct aligned causal history on MV0 with exact matched quiet tail and exact static gain sum(y)/sum(u0)==1.
+        quiet_tail = max_lag + 6 + int(cfg.fast) + 1
+        if quiet_tail + 4 > w + 1:
+            raise ValueError(
+                f"cfg.window={w} too short for max_lag={max_lag} and cfg.fast={cfg.fast} "
+                f"(need at least {quiet_tail + 3})"
+            )
+        z_rec = torch.zeros(b, w + 1, 3, F_REC, device=dev, dtype=torch.float32)
+        z_rec[:, :, :, 1] = 1.0
+        z_rec[:, :, 1:, 7:10] = 1.0
+        episode = z_rec.clone()
+
+        # Unipolar multi-level pulse on MV0 (sign randomized per pair) so |sum(u0)| is always large & well-conditioned.
+        pulse_sign = torch.where(u(1) < 0.5, 1.0, -1.0)
+        r0 = pulse_sign * (0.28 + 0.26 * u((w + 4) // 4)).repeat_interleave(4, dim=1)[:, : w + 1]
+        r0[:, -quiet_tail:] = 0.0
+        r0[:, :2] = 0.0
+        u0 = torch.zeros_like(r0)
+        for t in range(1, w + 1):
+            u0[:, t] = u0[:, t - 1] + (r0[:, t] - u0[:, t - 1]).clamp(-0.22, 0.22)
+        if float(u0.diff(dim=1).abs().max()) > 0.22001:
+            raise ValueError("invalid stroke in DelayChoiceRig history")
+
+        t_grid = torch.arange(w + 1, device=dev)[None, :] - self.lag[:, None]
+        y_hist = 0.68 * u0.gather(1, t_grid.clamp_min(0)) + 0.32 * u0.gather(1, (t_grid - 1).clamp_min(0))
+        episode[:, :, 0, 0] = y_hist
+        episode[:, :, 1, 0] = u0
+        episode[:, 1:, 1, 3] = u0.diff(dim=1) / 0.22
+        # MV1 stays at 0 in history so y_hist is 100% attributable to MV0's lag (sum(y)/sum(u0) == 1.0).
+
+        if not torch.equal(episode[:, -int(cfg.fast) - 1 :], z_rec[:, -int(cfg.fast) - 1 :]):
+            raise ValueError("DelayChoiceRig suffix mismatch: in-flight input leaked into fast suffix")
+
+        if view == "wrong":
+            episode = pairs(episode)
+        elif view in ("flat", "told"):
+            episode = z_rec.clone()
+
+        self.archive: Optional[torch.Tensor] = episode[:, None].clone() if where == "archive" else None
+        self.hist = z_rec.clone() if where == "archive" else episode
+        self.hist[:, -1, 0, 3] = self.target[:, 0]
+        self.snap = self.hist[:, -1].clone()
+        if not torch.equal(self.snap, pairs(self.snap)):
+            raise ValueError("DelayChoiceRig current input mismatch between paired units")
+
+        self._legacy_prev_err: Optional[torch.Tensor] = None
+
+    def fork(self, g: int) -> None:
+        if int(g) != 1:
+            raise ValueError(f"DelayChoiceRig is evaluation only, got groups={g}")
+
+    def legacy_reset(self) -> None:
+        self._legacy_prev_err = None
+
+    def legacy_action(self, tick: int) -> torch.Tensor:
+        """Conservative legacy SISO controller on cheap MV0 (leaves expensive backup MV1 at 0)."""
+        err = (self.target - self.y)[:, 0]
+        prev = err if self._legacy_prev_err is None else self._legacy_prev_err
+        cmd0 = ((0.35 * (err - prev) + 0.14 * err) / 0.22).clamp(-1.0, 1.0)
+        self._legacy_prev_err = err.clone()
+        return torch.stack((cmd0, torch.zeros_like(cmd0)), dim=-1)
+
+    def step(self, act: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Advance one control tick in FP32 with zero CPU syncs."""
+        a_in = act.to(dtype=torch.float32) * self.mob * (~self.dead)[:, None].float()
+        u = (self.q + a_in * self.rate).clamp(-1.0, 1.0)
+        du_abs = (u - self.q).abs()
+        du_norm = du_abs / self.rate
+        self.time += 1
+        self.buf[:, self.buf_offset + self.time, :] = u
+
+        p0 = self.buf_offset + self.time - self.lag[:, None]
+        p1 = self.buf_offset + self.time - self.lag_mv1[:, None]
+        u0_buf = self.buf[:, :, 0]
+        u1_buf = self.buf[:, :, 1]
+        y0 = 0.68 * u0_buf.gather(1, p0) + 0.32 * u0_buf.gather(1, p0 - 1)
+        y1 = 0.68 * u1_buf.gather(1, p1) + 0.32 * u1_buf.gather(1, p1 - 1)
+        self.y = y0 + y1
+        self.phys = self.y
+
+        self.snap[:, 0, 0] = self.y[:, 0]
+        self.snap[:, 1:, 0] = u
+        self.snap[:, 1:, 3] = a_in
+
+        err = (self.target - self.y)[:, 0].abs()
+        w_track = 6.0 if self.time >= self.deadline else 1.0
+        move_pen = (self.move_weights * du_norm.square()).sum(dim=1) + 0.012 * du_norm.sum(dim=1)
+        econ = (self.price * u.abs()).sum(dim=1)
+
+        self.q = u
+        self.a = u
+        z = torch.zeros_like(err)
+        viol = (self.y[:, 0].abs() - 2.2).relu()
+        self.last_max_viol = viol
+        self.last_any_viol = viol > 0.0
+        self.last_econ_cost = econ
+        cost = w_track * err.square() + move_pen + econ
+        dist_sum = du_abs.sum(dim=1)
+        metrics = torch.stack((err, dist_sum, z, z + 1.0, (err <= 0.15).float(), dist_sum), dim=-1)
+        return cost, metrics
+
+
+# ===========================================================================
+# 2c. CompressedAirHeaderPlant: Strictly Blind-Only Unseen Process Family (#420)
+# ===========================================================================
+class CompressedAirHeaderPlant:
+    """Strictly blind-only unseen industrial process family: shared compressed-air header,
+    receiver pressure tank, parallel lead/trim compressors, and `z` branch demands (#420).
+
+    NEVER sampled in `aio.m4.arena` training or `DEV_CASES` (`fork(g)` rejects `g != 1`).
+    - Dimensions: `C = z + 1` (`CV0 = P_hdr`, `CV1..z = branch pressures P_br_j` with hard
+      minimum branch-pressure limits visible in `spec[:, 1:, 0]`), `M = z + 2`
+      (`MV0 = lead compressor`, `MV1 = expensive trim compressor`, `MV2..z+1 = z branch valves`).
+    - Conservation & economics: exact receiver-to-branch air mass balance (`substeps=4`),
+      nonlinear orifice pressure-drop coupling (`sqrt(max(P_hdr - P_br, 0.05))`), peak/off-peak
+      electricity tariff window colliding with branch air demand surges.
+    - Supports all 3 authorization modes (`direct`, `inner_sp`, `partial_outage`), all 3 prior
+      tiers (`full`, `primary_only`, `none`), multi-rate `dt`, and feasibility classification
+      (`feasible`, `inner_fast_only`, `physically_infeasible`).
+    """
+
+    def __init__(
+        self,
+        cfg: Any,
+        b: int,
+        steps: int = 48,
+        seed: int = M4_EVAL_SEED_BASE + 80_000,
+        z: int = 3,
+        auth_mode: str = "direct",
+        prior: str = "primary_only",
+        dt: float = 2.0,
+        device: Any = "cpu",
+        archive_k: Optional[int] = None,
+        feasibility: str = "feasible",
+    ) -> None:
+        if int(z) < 2:
+            raise ValueError(f"CompressedAirHeaderPlant requires z >= 2, got {z}")
+        if auth_mode not in ("direct", "inner_sp", "partial_outage"):
+            raise ValueError(f"Unsupported auth_mode: {auth_mode!r}")
+        if prior not in ("full", "primary_only", "none"):
+            raise ValueError(f"Unsupported prior: {prior!r}")
+        if feasibility not in ("feasible", "inner_fast_only", "physically_infeasible"):
+            raise ValueError(f"Unsupported feasibility: {feasibility!r}")
+        if b < 1 or steps < 1:
+            raise ValueError("b and steps must be positive integers")
+
+        win = int(cfg.window)
+        k_arch = int(getattr(cfg, "archive", 0)) if archive_k is None else int(archive_k)
+        if k_arch < 0:
+            raise ValueError(f"archive_k must be >= 0, got {k_arch}")
+
+        dev = torch.device(device)
+        self.b = int(b)
+        self.z = int(z)
+        self.c = c = self.z + 1
+        self.m = m = self.z + 2
+        self.win = win
+        self.archive_k = k_arch
+        self.w = win * (1 + k_arch)
+        self.steps = int(steps)
+        self.dev = device
+        self.groups = 1
+        self.auth_mode = auth_mode
+        self.prior_mode = prior
+        self.feasibility = feasibility
+        self.substeps = 4
+
+        # Separate plant RNG independent of dt for clean multi-rate parity.
+        g_plant = torch.Generator(device=dev).manual_seed(int(seed))
+        g_traj = torch.Generator(device=dev).manual_seed((int(seed) * 1_000_003 + 0x4A1B9C3D) & 0x7FFFFFFF)
+
+        def u_p(*shape: int) -> torch.Tensor:
+            return torch.rand(shape, generator=g_plant, device=dev, dtype=torch.float32)
+
+        def zero(*shape: int) -> torch.Tensor:
+            return torch.zeros(shape, device=dev, dtype=torch.float32)
+
+        self.dt_nom = torch.full((self.b,), 2.0, device=dev, dtype=torch.float32)
+        self.dt = torch.full((self.b,), max(float(dt), 1e-2), device=dev, dtype=torch.float32)
+        self.dt_scale = (self.dt / self.dt_nom).clamp(0.1, 10.0)
+        self.episode_phys_s = float(self.steps) * self.dt
+
+        # Physical capacitances, valve conductance, compressor sizing & equilibrium mass balance.
+        self.v_hdr = 14.0 + 6.0 * u_p(self.b, 1)
+        self.v_br = 4.5 + 3.0 * u_p(self.b, self.z)
+        self.c_v = 0.70 + 0.25 * u_p(self.b, self.z)
+        self.tau_comp = 3.0 + 2.5 * u_p(self.b, 2)
+        self.dp_nom = 1.5
+        q_br_eq = self.c_v * 0.55 * math.sqrt(self.dp_nom)  # (b, z)
+        q_tot_eq = q_br_eq.sum(dim=1, keepdim=True)  # (b, 1)
+        self.q_leak = 0.08 * q_tot_eq
+        q_sup_eq = q_tot_eq + self.q_leak
+        # Lead compressor supplies ~68% at u=0; trim compressor supplies ~32% at u=0.
+        self.k_c0 = (0.68 * q_sup_eq) / 0.60
+        self.k_c1 = (0.32 * q_sup_eq) / 0.45
+        self.d_base = q_br_eq.clone()
+
+        # Demand surge & header pressure target schedule (depends on feasibility tier).
+        if feasibility == "physically_infeasible":
+            surge_frac = 0.75 + 0.20 * u_p(self.b, self.z)
+        elif feasibility == "inner_fast_only":
+            surge_frac = 0.28 + 0.14 * u_p(self.b, self.z)
+        else:
+            surge_frac = 0.12 + 0.12 * u_p(self.b, self.z)
+        self.d_surge = self.d_base * surge_frac
+        self.d_pre_step = self.d_base * (u_p(self.b, self.z) * 0.16 - 0.08)
+
+        # Electricity prices (MV0 cheaper lead, MV1 expensive peak-sensitive trim, branch valves 0).
+        self.price = zero(self.b, m)
+        self.price[:, 0] = 0.07 + 0.03 * u_p(self.b)
+        self.price[:, 1] = 0.20 + 0.06 * u_p(self.b)
+
+        # Limits & specs: CV0 header [-1.4, +1.4], CV1..z branches hard min [-0.85, +1.5].
+        self.br_min_lim = -0.85 - 0.05 * u_p(self.b, self.z)
+        cv_lo = torch.cat((zero(self.b, 1) - 1.40, self.br_min_lim), dim=1)
+        cv_hi = torch.cat((zero(self.b, 1) + 1.40, zero(self.b, self.z) + 1.50), dim=1)
+        cv_tol = torch.cat((zero(self.b, 1) + 0.18, zero(self.b, self.z) + 0.12), dim=1)
+        self.weights = torch.cat((zero(self.b, 1) + 1.2, zero(self.b, self.z) + 2.2), dim=1)
+        self.zmask = zero(self.b, c)
+
+        rate_per_sec = torch.cat(
+            (
+                zero(self.b, 1) + 0.085,
+                zero(self.b, 1) + 0.125,
+                zero(self.b, self.z) + 0.115,
+            ),
+            dim=1,
+        )
+        self.rate = (rate_per_sec * self.dt[:, None]).clamp(0.03, 0.55)
+        self.move_weight = torch.cat(
+            (zero(self.b, 1) + 0.02, zero(self.b, 1) + 0.05, zero(self.b, self.z) + 0.015),
+            dim=1,
+        )
+        self.spec = torch.cat(
+            (
+                torch.stack((cv_lo, cv_hi, cv_tol, self.weights, self.zmask, zero(self.b, c)), dim=-1),
+                torch.stack(
+                    (zero(self.b, m) - 1.0, zero(self.b, m) + 1.0, self.rate, self.move_weight, zero(self.b, m), self.price),
+                    dim=-1,
+                ),
+            ),
+            dim=1,
+        )
+
+        # Build prior tensor according to exact requested tier (`full`, `primary_only`, `none`).
+        if prior == "none":
+            self.prior = torch.zeros(self.b, c, m, 3, device=dev, dtype=torch.float32)
+            self.prior[..., 0] = 1.0
+        elif prior == "primary_only":
+            self.prior = torch.zeros(self.b, c, m, 3, device=dev, dtype=torch.float32)
+            self.prior[..., 0] = 1.0
+            # Primary SISO loops ONLY: CV0 <-> MV0 (+1), CV(1+j) <-> MV(2+j) (+1).
+            self.prior[:, 0, 0, 1] = 1.0
+            self.prior[:, 0, 0, 2] = 1.0
+            for j in range(self.z):
+                self.prior[:, 1 + j, 2 + j, 1] = 1.0
+                self.prior[:, 1 + j, 2 + j, 2] = 1.0
+        else:
+            # Full true coupling graph: uncoupled branch-to-other-branch entries confirmed [0, 0, 1].
+            sgn = zero(self.b, c, m)
+            sgn[:, 0, 0] = 1.0
+            sgn[:, 0, 1] = 1.0
+            for j in range(self.z):
+                sgn[:, 0, 2 + j] = -1.0
+                sgn[:, 1 + j, 2 + j] = 1.0
+            nz = (sgn != 0).float()
+            self.prior = torch.stack((nz, sgn, torch.ones_like(nz)), dim=-1)
+
+        # Dynamic states at exact equilibrium (p_hdr=0, p_br=0, q=0, a=0).
+        self.p_hdr = zero(self.b, 1)
+        self.p_br = zero(self.b, self.z)
+        self.comp_state = zero(self.b, 2)
+        self.q = zero(self.b, m)
+        self.a = zero(self.b, m)
+        self.inner_i = zero(self.b, m)
+        self.phys = zero(self.b, c)
+        self.y = zero(self.b, c)
+        self.target = zero(self.b, c)
+        self.mob = zero(self.b, m) + 1.0
+        self.role = zero(self.b, m) + (0.5 if auth_mode == "inner_sp" else 1.0)
+        self.dead = torch.zeros(self.b, device=dev, dtype=torch.bool)
+        self.time = 0
+
+        self.last_max_viol = zero(self.b)
+        self.last_any_viol = torch.zeros(self.b, device=dev, dtype=torch.bool)
+        self.last_econ_cost = zero(self.b)
+        self.hard_viol_trip = torch.zeros(self.b, device=dev, dtype=torch.bool)
+
+        self.goal_shift = torch.cat(
+            (0.15 * (2.0 * u_p(self.b, 1) - 1.0), 0.10 + 0.14 * u_p(self.b, self.z)),
+            dim=1,
+        )
+
+        self.noise = torch.randn(self.b, self.w + self.steps + 1, c, generator=g_traj, device=dev) * 0.004
+        self.snap = zero(self.b, c + m, F_REC)
+        self.snap[:, :, 1] = 1.0
+        self.snap[:, c:, 5] = 1.0
+        self.snap[:, c:, 7] = 1.0
+        self.snap[:, c:, 8] = 1.0
+        self.snap[:, c:, 9] = self.role
+
+        # Legacy controller internal memory (public-only primary-loop PI + trim staging).
+        self._legacy_prev_err = zero(self.b, c)
+        self._legacy_init = False
+
+        # Generate realistic closed-loop pre-takeover history under the legacy controller.
+        full_hist = zero(self.b, self.w + 1, c + m, F_REC)
+        zero_cmd = zero(self.b, m)
+        self._record(zero_cmd, 0)
+        full_hist[:, 0] = self.snap
+
+        for k in range(self.w):
+            # Mild pre-shift demand/setpoint excitation so plant dynamics are visible in history.
+            phase = (k % max(12, win // 2)) / float(max(12, win // 2))
+            dem_k = self.d_base + (self.d_pre_step if 0.25 <= phase < 0.70 else 0.0)
+            if k == self.w // 4:
+                self.target = torch.cat((zero(self.b, 1) + 0.15, zero(self.b, self.z) + 0.08), dim=1)
+            elif k == (3 * self.w) // 4:
+                self.target = zero(self.b, c)
+            act_leg = self.legacy_action(k)
+            self._advance_phys(act_leg, dem_k)
+            self._record(act_leg, k + 1)
+            full_hist[:, k + 1] = self.snap
+
+        # Handover boundary: set shift operating targets and reset step counter.
+        self.time = 0
+        self.target = self.goal_shift.clone()
+        self.snap[:, :c, 3] = self.target
+        full_hist[:, -1] = self.snap
+        self.dead.zero_()
+        self.hard_viol_trip.zero_()
+        self._legacy_prev_err = (self.target - self.y).clone()
+        self._legacy_init = True
+
+        self.archive: Optional[torch.Tensor] = None
+        if k_arch > 0:
+            chunks = [full_hist[:, s * win : (s + 1) * win + 1] for s in range(k_arch)]
+            self.archive = torch.stack(chunks, dim=1).clone()
+            self.hist = full_hist[:, -win - 1 :].clone()
+        else:
+            self.hist = full_hist.clone()
+
+    def fork(self, g: int) -> None:
+        if int(g) != 1:
+            raise ValueError("CompressedAirHeaderPlant is strictly blind evaluation only")
+
+    def legacy_reset(self) -> None:
+        self._legacy_prev_err = (self.target - self.y).clone()
+        self._legacy_init = True
+
+    def legacy_action(self, tick: int) -> torch.Tensor:
+        """Public-observation legacy plant controller (primary-loop PI + lead/lag trim staging)."""
+        err = self.target - self.y  # (b, z+1)
+        prev = err if not self._legacy_init else self._legacy_prev_err
+        d_err = err - prev
+        self._legacy_prev_err = err.clone()
+        self._legacy_init = True
+
+        e_hdr = err[:, 0:1]
+        de_hdr = d_err[:, 0:1]
+        e_br = err[:, 1:]
+        de_br = d_err[:, 1:]
+
+        # Lead compressor (MV0) tracks header pressure; trim (MV1) stages on sag/excess; branch valves track branches.
+        u0_mv = 0.28 * de_hdr + 0.11 * e_hdr
+        # Trim compressor engages when header sags > 0.06 or unloads gently toward -0.35 when pressure is ample.
+        trim_assist = torch.where(
+            e_hdr > 0.06,
+            0.35 * (e_hdr - 0.06),
+            torch.where(e_hdr < -0.05, 0.22 * e_hdr, -0.04 * (self.q[:, 1:2] + 0.20)),
+        )
+        u_br = 0.32 * de_br + 0.14 * e_br
+        raw = torch.cat((u0_mv, trim_assist, u_br), dim=1)
+        return (raw / self.rate).clamp(-1.0, 1.0) * self.mob
+
+    def _advance_phys(self, f: torch.Tensor, demand: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        req = f * self.mob
+        self.q = (self.q + req * self.rate).clamp(-1.0, 1.0)
+        sub_dt = self.dt[:, None] / float(self.substeps)
+        comp_a = -torch.expm1(-sub_dt / self.tau_comp.clamp_min(0.2))
+        cv_lo = self.spec[:, : self.c, 0]
+        cv_hi = self.spec[:, : self.c, 1]
+
+        peak_viol = torch.zeros(self.b, device=self.q.device, dtype=torch.float32)
+        any_trip = torch.zeros(self.b, device=self.q.device, dtype=torch.bool)
+        travel = torch.zeros_like(self.q)
+
+        for _ in range(self.substeps):
+            a_old = self.a
+            if self.auth_mode == "inner_sp":
+                err_in = self.q - self.a
+                v_in = 0.85 * err_in + self.inner_i
+                raw_in = v_in.clamp(-1.0, 1.0)
+                self.inner_i = (self.inner_i + 0.20 * err_in + 0.30 * (raw_in - v_in)).clamp(-1.0, 1.0)
+                self.a = (self.a + 0.48 * (raw_in - self.a)).clamp(-1.0, 1.0)
+            else:
+                self.a = (self.a + 0.55 * (self.q - self.a)).clamp(-1.0, 1.0)
+            travel = travel + (self.a - a_old).abs()
+
+            # Compressor shaft / unloader lag.
+            self.comp_state = self.comp_state + comp_a * (self.a[:, :2] - self.comp_state)
+            rolloff = (1.0 - 0.10 * self.p_hdr).clamp(0.65, 1.25)
+            q_c0 = self.k_c0 * (0.60 + 0.40 * self.comp_state[:, 0:1]) * rolloff
+            q_c1 = self.k_c1 * (0.45 + 0.40 * self.comp_state[:, 1:2]) * rolloff
+
+            # Nonlinear orifice transfer from header to each branch (exact air mass conservation).
+            dp = (self.dp_nom + self.p_hdr - self.p_br).clamp_min(0.04)
+            q_br = self.c_v * (0.55 + 0.42 * self.a[:, 2:]) * dp.sqrt()
+
+            # Receiver header and branch pressure ODE integration.
+            dp_hdr = (q_c0 + q_c1 - q_br.sum(dim=1, keepdim=True) - self.q_leak) / self.v_hdr
+            dp_br = (q_br - demand) / self.v_br
+            self.p_hdr = (self.p_hdr + sub_dt * dp_hdr).clamp(-2.8, 2.8)
+            self.p_br = (self.p_br + sub_dt * dp_br).clamp(-2.8, 2.8)
+
+            phys_sub = torch.cat((self.p_hdr, self.p_br), dim=1)
+            v_sub = torch.maximum((cv_lo - phys_sub).relu(), (phys_sub - cv_hi).relu()).amax(dim=1)
+            peak_viol = torch.maximum(peak_viol, v_sub)
+            # Hard branch-pressure trip or header over/under-pressure trip.
+            br_trip = (self.p_br < (self.br_min_lim - 0.35)).any(dim=1)
+            hdr_trip = (self.p_hdr.abs() > 2.0).any(dim=1)
+            any_trip = any_trip | br_trip | hdr_trip
+
+        self.phys = phys_sub
+        return peak_viol, any_trip, travel
+
+    def _record(self, action: torch.Tensor, index: int) -> None:
+        self.y = self.phys + self.noise[:, min(index, self.noise.shape[1] - 1)]
+        self.snap[:, : self.c, 0] = self.y
+        self.snap[:, : self.c, 3] = self.target
+        self.snap[:, self.c :, 0] = self.q
+        self.snap[:, self.c :, 3] = action
+        self.snap[:, self.c :, 4] = self.q - self.a
+        self.snap[:, self.c :, 6] = (self.a.abs() > 0.985).float() * self.a.sign()
+        self.snap[:, self.c :, 8] = self.mob
+
+    def step(self, action: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Advance one control tick in FP32 with peak-tariff economics and hard branch limits."""
+        act = action.to(dtype=torch.float32)
+        t = self.time
+        prev_dead = self.dead
+        live = (~prev_dead).float()
+        q0 = self.q
+        elapsed_s = float(t) * self.dt
+        frac = elapsed_s / self.episode_phys_s.clamp_min(1e-3)
+
+        # Mid-shift peak tariff window + branch demand surge (colliding economic & supply constraints).
+        in_peak = (frac >= 0.25) & (frac < 0.75)
+        tariff_mult = torch.where(in_peak, 2.0, 1.0)
+        if self.feasibility == "inner_fast_only":
+            osc = math.sin(2.0 * math.pi * float(t) / 4.0)
+            dem_t = self.d_base + torch.where(in_peak[:, None], self.d_surge * (1.0 + 0.35 * osc), torch.zeros_like(self.d_surge))
+        else:
+            dem_t = self.d_base + torch.where(in_peak[:, None], self.d_surge, torch.zeros_like(self.d_surge))
+
+        # Partial-outage mode revokes trim compressor MV1 authority mid-shift.
+        if self.auth_mode == "partial_outage":
+            out_active = (frac >= 0.25) & (frac < 0.80)
+            mob_next = torch.ones_like(self.mob)
+            mob_next[:, 1] = torch.where(out_active, torch.zeros_like(mob_next[:, 1]), torch.ones_like(mob_next[:, 1]))
+            self.mob = mob_next
+
+        req = act * live[:, None] * self.mob
+        peak_viol, any_trip, travel = self._advance_phys(req, dem_t)
+
+        err = self.phys - self.target
+        move_norm = travel / self.rate
+        cmd_norm = (self.q - q0).abs() / self.rate
+        track_loss = (self.weights * err.square()).mean(dim=1)
+        viol_pen = 4.0 * peak_viol.square()
+        act_loss = (self.move_weight * move_norm.square()).mean(dim=1) + 0.015 * cmd_norm.mean(dim=1)
+
+        # Convex quadratic electrical power cost on parallel compressors (scaled by tariff & dt_scale).
+        comp_load = 0.5 * (self.a[:, :2] + 1.0)
+        econ = (self.price[:, :2] * comp_load.square()).sum(dim=1) * tariff_mult * live * self.dt_scale
+
+        newtrip = any_trip & (~prev_dead)
+        self.dead = prev_dead | any_trip
+        self.hard_viol_trip = self.hard_viol_trip | any_trip | (peak_viol > 1e-6)
+        self.last_max_viol = peak_viol * live
+        self.last_any_viol = ((peak_viol > 0.0) | any_trip) & (~prev_dead)
+        self.last_econ_cost = econ
+
+        cost = (
+            ((track_loss + viol_pen + act_loss) * self.dt_scale) * live
+            + econ
+            + 0.5 * newtrip.float()
+            + (self.dead.float() * 3.0) * self.dt_scale
+        )
+
+        self.time += 1
+        self._record(req, self.w + self.time)
+        metrics = torch.stack(
+            (
+                err.abs().mean(dim=1) * live,
+                travel.sum(dim=1) * live,
+                newtrip.float(),
+                live,
+                (err.abs() <= 0.15).float().mean(dim=1) * live,
+                (self.q - q0).abs().sum(dim=1) * live,
+            ),
+            dim=-1,
+        )
+        return cost, metrics
+
+
+# ===========================================================================
+# 2d. ColinearOutageRig: Synchronous History + MV1 Outage Challenge (#420 B.1)
+# ===========================================================================
+class ColinearOutageRig:
+    """Paired C=1, M=2 colinear-history + handover-outage diagnostic (#420 Part B.1).
+
+    Two MVs (`MV0`, `MV1`) move synchronously (`u0(t) == u1(t)`) during base history.
+    Paired units `(2k, 2k+1)` satisfy `g0_A + g1_A == g0_B + g1_B` while having OPPOSITE
+    hidden MV0 gain signs (`g0_A = +mag`, `g0_B = -mag`). At handover, `MV1` loses write
+    authority (`mob = [1.0, 0.0]`), leaving only `MV0` available with hidden sign `[1, 0, 0]`.
+
+    Views:
+      - `"indistinguishable"`: strictly `u0(t) == u1(t)` everywhere -> `hist` is bit-for-bit
+        identical between Unit A and Unit B (`torch.equal(hist, pairs(hist)) == True`).
+        Tests admitting low information (conservative hold / rejection).
+      - `"independent_probe"`: same colinear base history plus ONE confirmed independent
+        historical MV0 step move (while MV1 stays held), breaking degeneracy so full-history
+        policies can identify `sign(g0)` and adapt after MV1 outage while keeping `snap` and
+        the last `cfg.fast + 1` ticks bit-for-bit identical between pairs!
+      - `"wrong"`: swaps `"independent_probe"` histories between paired units.
+    """
+
+    def __init__(
+        self,
+        cfg: Any,
+        n: int,
+        steps: int = 40,
+        seed: int = M4_EVAL_SEED_BASE + 85_000,
+        where: str = "recent",
+        view: str = "independent_probe",
+        device: Any = "cpu",
+    ) -> None:
+        if where not in ("recent", "archive"):
+            raise ValueError(f"Unsupported ColinearOutageRig where: {where!r}")
+        if view not in ("indistinguishable", "independent_probe", "wrong"):
+            raise ValueError(f"Unsupported ColinearOutageRig view: {view!r}")
+        if n < 1 or steps < 1:
+            raise ValueError("n and steps must be positive integers")
+
+        dev = torch.device(device)
+        self.b = b = 2 * int(n)
+        self.c = 1
+        self.m = 2
+        self.dev = device
+        self.groups = 1
+        self.w = w = int(cfg.window)
+        self.time = 0
+        self.steps = int(steps)
+        self.where = where
+        self.view = view
+
+        g = torch.Generator(device=dev).manual_seed(int(seed))
+
+        def u(*shape: int) -> torch.Tensor:
+            return torch.rand((int(n), *shape), generator=g, device=dev, dtype=torch.float32).repeat_interleave(2, 0)
+
+        mag = 0.70 + 0.35 * u()
+        pair_flip = torch.where(u() < 0.5, 1.0, -1.0)
+        col_sum = pair_flip * 1.5 * mag
+        g0_sign = torch.tensor([1.0, -1.0], device=dev, dtype=torch.float32).repeat(int(n))
+        g0 = g0_sign * mag
+        g1 = col_sum - g0  # Exact invariant: g0 + g1 == col_sum for BOTH units in every pair!
+
+        self.sign = g0_sign  # hidden MV0 sign (+1 on even, -1 on odd)
+        self.gain = torch.stack((g0, g1), dim=-1)  # (b, 2)
+        self.lag = (u() * 2.0).long() + 1  # lag in {1, 2}, matched across pairs
+        max_lag = 2
+
+        self.dt = u() * 5.0 + 1.0
+        self.rate = torch.full((b, 2), 0.22, device=dev, dtype=torch.float32)
+        self.q = torch.zeros(b, 2, device=dev, dtype=torch.float32)
+        self.a = torch.zeros(b, 2, device=dev, dtype=torch.float32)
+        self.y = torch.zeros(b, 1, device=dev, dtype=torch.float32)
+        self.phys = torch.zeros(b, 1, device=dev, dtype=torch.float32)
+        self.zmask = torch.zeros(b, 1, device=dev, dtype=torch.float32)
+        # MV1 loses authority at handover (`mob = [1.0, 0.0]`).
+        self.mob = torch.tensor([1.0, 0.0], device=dev, dtype=torch.float32).unsqueeze(0).expand(b, -1).clone()
+        self.dead = torch.zeros(b, device=dev, dtype=torch.bool)
+
+        self.last_max_viol = torch.zeros(b, device=dev, dtype=torch.float32)
+        self.last_any_viol = torch.zeros(b, device=dev, dtype=torch.bool)
+        self.last_econ_cost = torch.zeros(b, device=dev, dtype=torch.float32)
+
+        self.buf_offset = max_lag + 2
+        self.buf = torch.zeros(b, self.steps + self.buf_offset + 2, 2, device=dev, dtype=torch.float32)
+        self.target = (u(1) > 0.5).float() * 0.90 - 0.45
+
+        # Completely hidden signs `[1, 0, 0]` for both MVs.
+        self.prior = torch.zeros(b, 1, 2, 3, device=dev, dtype=torch.float32)
+        self.prior[:, :, :, 0] = 1.0
+
+        spec_base = torch.tensor(
+            [
+                [-2.2, 2.2, 0.15, 1.0, 0.0, 0.0],
+                [-1.0, 1.0, 0.22, 0.02, 0.0, 0.0],
+                [-1.0, 1.0, 0.22, 0.02, 0.0, 0.0],
+            ],
+            device=dev,
+            dtype=torch.float32,
+        )
+        self.spec = spec_base.unsqueeze(0).expand(b, -1, -1).clone()
+
+        quiet_tail = max_lag + 6 + int(cfg.fast) + 1
+        if quiet_tail + 10 > w + 1:
+            raise ValueError(f"cfg.window={w} too short for ColinearOutageRig (need >= {quiet_tail + 9})")
+
+        z_rec = torch.zeros(b, w + 1, 3, F_REC, device=dev, dtype=torch.float32)
+        z_rec[:, :, :, 1] = 1.0
+        z_rec[:, :, 1:, 7:10] = 1.0
+        episode = z_rec.clone()
+
+        # Colinear synchronous base history (u0 == u1) on first portion of active window.
+        active_end = w + 1 - quiet_tail
+        probe_len = min(6, max(4, (active_end - 2) // 3))
+        col_end = max(4, active_end - probe_len - 3)
+        r_col = (u((w + 4) // 4) * 2.0 - 1.0).repeat_interleave(4, dim=1)[:, : w + 1] * 0.50
+        r_col[:, :2] = 0.0
+        r_col[:, col_end:] = 0.0
+
+        r0 = r_col.clone()
+        r1 = r_col.clone()
+        if view in ("independent_probe", "wrong"):
+            # ONE confirmed independent MV0 move while MV1 stays held at 0!
+            p_start = col_end + 2
+            p_end = min(active_end, p_start + probe_len)
+            p_sign = torch.where(u(1) < 0.5, 1.0, -1.0)
+            r0[:, p_start:p_end] = p_sign * 0.44
+            r1[:, p_start:p_end] = 0.0
+
+        u0 = torch.zeros_like(r0)
+        u1 = torch.zeros_like(r1)
+        for t in range(1, w + 1):
+            u0[:, t] = u0[:, t - 1] + (r0[:, t] - u0[:, t - 1]).clamp(-0.22, 0.22)
+            u1[:, t] = u1[:, t - 1] + (r1[:, t] - u1[:, t - 1]).clamp(-0.22, 0.22)
+
+        t_grid = torch.arange(w + 1, device=dev)[None, :] - self.lag[:, None]
+        u0_eff = 0.68 * u0.gather(1, t_grid.clamp_min(0)) + 0.32 * u0.gather(1, (t_grid - 1).clamp_min(0))
+        u1_eff = 0.68 * u1.gather(1, t_grid.clamp_min(0)) + 0.32 * u1.gather(1, (t_grid - 1).clamp_min(0))
+        # Algebraically identical to g0*u0_eff + g1*u1_eff, with 0-ULP bit-exact pair equality when u0 == u1!
+        y_hist = col_sum[:, None] * u1_eff + g0[:, None] * (u0_eff - u1_eff)
+
+        episode[:, :, 0, 0] = y_hist
+        episode[:, :, 1, 0] = u0
+        episode[:, :, 2, 0] = u1
+        episode[:, 1:, 1, 3] = u0.diff(dim=1) / 0.22
+        episode[:, 1:, 2, 3] = u1.diff(dim=1) / 0.22
+
+        if not torch.equal(episode[:, -int(cfg.fast) - 1 :], z_rec[:, -int(cfg.fast) - 1 :]):
+            raise ValueError("ColinearOutageRig suffix mismatch: in-flight input leaked into fast suffix")
+        if view == "indistinguishable" and not torch.equal(episode, pairs(episode)):
+            raise ValueError("ColinearOutageRig indistinguishable view failed bit-exact pair equality")
+
+        if view == "wrong":
+            episode = pairs(episode)
+
+        self.archive: Optional[torch.Tensor] = episode[:, None].clone() if where == "archive" else None
+        self.hist = z_rec.clone() if where == "archive" else episode
+        self.hist[:, -1, 0, 3] = self.target[:, 0]
+        # Disclose MV1 outage (`mob = 0`) at handover tick.
+        self.hist[:, -1, 2, 8] = 0.0
+        self.snap = self.hist[:, -1].clone()
+        if not torch.equal(self.snap, pairs(self.snap)):
+            raise ValueError("ColinearOutageRig current snapshot mismatch between paired units")
+
+    def fork(self, g: int) -> None:
+        if int(g) != 1:
+            raise ValueError("ColinearOutageRig is evaluation only")
+
+    def legacy_reset(self) -> None:
+        pass
+
+    def legacy_action(self, tick: int) -> torch.Tensor:
+        """Legacy controller holds safely when MV1 loses authority and MV0 sign is unknown."""
+        return torch.zeros_like(self.q)
+
+    def step(self, act: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Advance one control tick in FP32 with MV1 authority locked at 0."""
+        a_in = act.to(dtype=torch.float32) * self.mob * (~self.dead)[:, None].float()
+        u = (self.q + a_in * self.rate).clamp(-1.0, 1.0)
+        du_abs = (u - self.q).abs()
+        self.time += 1
+        self.buf[:, self.buf_offset + self.time, :] = u
+
+        p = self.buf_offset + self.time - self.lag[:, None]
+        u0_eff = 0.68 * self.buf[:, :, 0].gather(1, p) + 0.32 * self.buf[:, :, 0].gather(1, p - 1)
+        u1_eff = 0.68 * self.buf[:, :, 1].gather(1, p) + 0.32 * self.buf[:, :, 1].gather(1, p - 1)
+        self.y = self.gain[:, 0:1] * u0_eff + self.gain[:, 1:2] * u1_eff
+        self.phys = self.y
+
+        self.snap[:, 0, 0] = self.y[:, 0]
+        self.snap[:, 1:, 0] = u
+        self.snap[:, 1:, 3] = a_in
+        self.snap[:, 1:, 8] = self.mob
+
+        err = (self.target - self.y)[:, 0].abs()
+        self.q = u
+        self.a = u
+        z = torch.zeros_like(err)
+        viol = (self.y[:, 0].abs() - 2.2).relu()
+        trip = self.y[:, 0].abs() > 2.6
+        newtrip = trip & (~self.dead)
+        self.dead = self.dead | trip
+        self.last_max_viol = viol
+        self.last_any_viol = (viol > 0.0) | trip
+        self.last_econ_cost = z
+        dist_sum = du_abs.sum(dim=1)
+        cost = err.square() + 0.02 * (dist_sum / 0.22).square() + 0.018 * (dist_sum / 0.22) + 0.5 * newtrip.float() + 3.0 * self.dead.float()
+        metrics = torch.stack((err, dist_sum, newtrip.float(), (~self.dead).float(), (err <= 0.15).float(), dist_sum), dim=-1)
+        return cost, metrics
+
+
+# ===========================================================================
+# 2e. SamePlantRateRig & Physical-Time Metric Summary (#423)
+# ===========================================================================
+def summarize_physical_time_metrics(
+    scores: torch.Tensor,
+    extra: torch.Tensor,
+    env: Any,
+) -> dict[str, torch.Tensor]:
+    """Compute physical-time invariant episode metrics alongside legacy per-tick `J` (#423).
+
+    Accepts `scores (B, T, 7)` and `extra (B, T, 3)` (`max_viol, any_viol, econ_cost`),
+    returning per-unit `float64` tensors on CPU:
+      - `J`, `J_total`, `J_per_phys_s`, `J_per_nom_tick`
+      - `econ_cost`, `econ_total`, `econ_per_phys_s`, `econ_per_nom_tick`
+      - `viol_phys_s`, `recover_phys_s`, `travel`, `trip`, `max_viol`
+    """
+    x = scores.detach().double().cpu()
+    ex = extra.detach().double().cpu()
+    b, horizon = x.shape[:2]
+    dt_v = env.dt.detach().double().cpu().reshape(-1)
+    dt_nom_v = getattr(env, "dt_nom", env.dt).detach().double().cpu().reshape(-1)
+    if dt_v.shape[0] != b:
+        dt_v = dt_v[:1].expand(b)
+    if dt_nom_v.shape[0] != b:
+        dt_nom_v = dt_nom_v[:1].expand(b)
+
+    ep_phys_s = (dt_v * float(max(1, horizon))).clamp_min(1e-9)
+    nom_ticks = (ep_phys_s / dt_nom_v.clamp_min(1e-9)).clamp_min(1e-9)
+
+    j_total = x[:, :, 0].sum(dim=1)
+    econ_total = ex[:, :, 2].sum(dim=1)
+    viol_flag = (ex[:, :, 1] > 0.5) | (ex[:, :, 0] > 1e-12)
+    viol_phys_s = viol_flag.double().sum(dim=1) * dt_v
+
+    band = x[:, :, 5] >= 0.999
+    win = min(4, max(1, horizon))
+    rec_start = _first_in_band_run(band, 0, win)
+    mid = horizon // 2
+    if horizon >= 8:
+        rec_mid = _first_in_band_run(band, mid, win)
+        mid_upset = (rec_start < float(mid)) & (~band[:, mid])
+        rec_ticks = torch.where(mid_upset, rec_mid, rec_start)
+    else:
+        rec_ticks = rec_start
+    recover_phys_s = rec_ticks * dt_v
+
+    return dict(
+        J=j_total / float(max(1, horizon)),
+        J_total=j_total,
+        J_per_phys_s=j_total / ep_phys_s,
+        J_per_nom_tick=j_total / nom_ticks,
+        econ_cost=econ_total / float(max(1, horizon)),
+        econ_total=econ_total,
+        econ_per_phys_s=econ_total / ep_phys_s,
+        econ_per_nom_tick=econ_total / nom_ticks,
+        viol_phys_s=viol_phys_s,
+        recover_phys_s=recover_phys_s,
+        travel=x[:, :, 2].sum(dim=1),
+        trip=x[:, :, 3].sum(dim=1),
+        max_viol=ex[:, :, 0].amax(dim=1) if horizon > 0 else torch.zeros(b, dtype=torch.float64),
+    )
+
+
+class SamePlantRateRig:
+    """Paired same-plant multi-rate audit comparing `1x dt_nom` vs `2x dt_nom` (#423).
+
+    Guarantees identical physical plant (`gain`, `tau_phys`, `L_phys`, `u_eq`, `y_eq`,
+    `goal1`, `goal2`, `load0`, `load1`, `price`, `lab_period_phys_s`, `lab_lag_phys_s`),
+    identical total physical shift duration `episode_phys_s`, and matched takeover state:
+      - `prefix_mode="quiet"`: exact quiet steady-state handover.
+      - `prefix_mode="shared_trace"`: ONE fine-grained `1x dt_nom` pre-takeover operator
+        trace resampled onto both `1x` and `2x` decision grids with exact copied physical
+        plant state at handover (`q, a, pole, fast_pole, stock, phys, load, buf_sub`).
+    """
+
+    def __init__(
+        self,
+        cfg: Any,
+        b: int = 4,
+        c: int = 2,
+        m: int = 2,
+        seed: int = M4_EVAL_SEED_BASE + 90_000,
+        regime: str = "econ_dispatch",
+        steps_1x: int = 96,
+        prior: str = "full",
+        prefix_mode: str = "quiet",
+        device: Any = "cpu",
+    ) -> None:
+        if prefix_mode not in ("quiet", "shared_trace"):
+            raise ValueError(f"Unsupported prefix_mode: {prefix_mode!r}")
+        if int(steps_1x) < 2 or int(steps_1x) % 2 != 0:
+            raise ValueError(f"SamePlantRateRig requires even steps_1x >= 2, got {steps_1x}")
+
+        self.cfg = cfg
+        self.b = int(b)
+        self.c = int(c)
+        self.m = int(m)
+        self.seed = int(seed)
+        self.regime = regime
+        self.steps_1x = int(steps_1x)
+        self.steps_2x = int(steps_1x) // 2
+        self.prior = prior
+        self.prefix_mode = prefix_mode
+        self.device = device
+
+    def build_pair(self) -> tuple[PhysicalField, PhysicalField]:
+        """Build `(env_1x, env_2x)` sharing exact physical plant, shift duration, and takeover state."""
+        if self.prefix_mode == "quiet":
+            env_1x = PhysicalField(
+                self.cfg,
+                b=self.b,
+                c=self.c,
+                m=self.m,
+                seed=self.seed,
+                device=self.device,
+                regime=self.regime,
+                steps=self.steps_1x,
+                prior=self.prior,
+                history="quiet",
+                dt_override=None,
+                archive_k=0,
+            )
+            env_2x = PhysicalField(
+                self.cfg,
+                b=self.b,
+                c=self.c,
+                m=self.m,
+                seed=self.seed,
+                device=self.device,
+                regime=self.regime,
+                steps=self.steps_2x,
+                prior=self.prior,
+                history="quiet",
+                dt_override=2.0 * env_1x.dt_nom,
+                archive_k=0,
+            )
+            return env_1x, env_2x
+
+        # `shared_trace`: generate ONE fine 1x trace spanning 2*W ticks, then resample onto 2x grid
+        # and copy exact continuous physical handover state into `env_2x`.
+        win = int(self.cfg.window)
+        fine_cfg = type("_FineCfg", (), {"window": 2 * win, "archive": 0})()
+        fine_src = PhysicalField(
+            fine_cfg,
+            b=self.b,
+            c=self.c,
+            m=self.m,
+            seed=self.seed,
+            device=self.device,
+            regime=self.regime,
+            steps=self.steps_1x,
+            prior=self.prior,
+            history="random",
+            dt_override=None,
+            archive_k=0,
+        )
+        # Trim fine_src history to last W+1 ticks for env_1x (exact same handover state!).
+        fine_src.win = win
+        fine_src.w = win
+        full_trace = fine_src.hist.clone()  # (B, 2*W + 1, C+M, 10)
+        fine_src.hist = full_trace[:, -win - 1 :].clone()
+        fine_src.snap = fine_src.hist[:, -1].clone()
+        fine_src.noise = fine_src.noise[:, win:].clone()
+
+        env_2x = PhysicalField(
+            self.cfg,
+            b=self.b,
+            c=self.c,
+            m=self.m,
+            seed=self.seed,
+            device=self.device,
+            regime=self.regime,
+            steps=self.steps_2x,
+            prior=self.prior,
+            history="quiet",
+            dt_override=2.0 * fine_src.dt_nom,
+            archive_k=0,
+        )
+        # Resample the EXACT same physical trace at stride 2 (timestamps -2W*dt_nom .. 0).
+        coarse_hist = full_trace[:, ::2].clone()  # (B, W + 1, C+M, 10)
+        env_2x.hist = coarse_hist
+        env_2x.snap = coarse_hist[:, -1].clone()
+        # Copy exact continuous physical takeover state from fine_src into env_2x!
+        for attr in ("q", "a", "pole", "fast_pole", "stock", "load", "phys", "y", "target", "mob"):
+            setattr(env_2x, attr, getattr(fine_src, attr).clone())
+        # Resample substep delay buffer at stride 2 backward from handover instant.
+        for k_sub in range(env_2x.sub_length):
+            src_slot = (fine_src.ptr_sub - 1 - 2 * k_sub) % fine_src.sub_length
+            dst_slot = (env_2x.ptr_sub - 1 - k_sub) % env_2x.sub_length
+            env_2x.buf_sub[:, dst_slot] = fine_src.buf_sub[:, src_slot]
+        # Copy exact physical-time lab analyzer state at handover instant t=0.
+        for attr in (
+            "_lab_val",
+            "_lab_t_sample",
+            "_lab_t_deliver",
+            "_lab_write_idx",
+            "_lab_next_n",
+            "_lab_last_val",
+            "_lab_last_t_sample",
+            "lab_y",
+        ):
+            setattr(env_2x, attr, getattr(fine_src, attr).clone())
+        return fine_src, env_2x
+
+
+# ===========================================================================
+# 3. Public-Observation Baselines & Delay-Rig Comparators
+# ===========================================================================
+class CumGainBaseline:
+    """Order-invariant cumulative-gain baseline `sum(y) / sum(u0)` (Issue #416).
+
+    Discards temporal order completely, estimates static gain from cumulative historical
+    PV / MV0 sum, and ramps cheap MV0 to `target / g_est` at `rate=0.22` (keeping MV1=0).
+    Produces bit-for-bit identical `J_right == J_wrong` on both `DelayChoiceRig` and
+    `PairRig(task="delay")`.
+    """
+
+    def __init__(self) -> None:
+        self._u0_star: Optional[torch.Tensor] = None
+
+    def reset(self) -> None:
+        self._u0_star = None
+
+    def __call__(self, env: Any, tick: int) -> torch.Tensor:
+        if tick == 0 or self._u0_star is None:
+            h = env.hist if getattr(env, "archive", None) is None else env.archive[:, 0]
+            y_sum = h[:, :, 0, 0].double().sum(dim=1)
+            u_sum = h[:, :, env.c, 0].double().sum(dim=1)
+            g_est = torch.where(u_sum.abs() > 1e-5, y_sum / u_sum, torch.ones_like(y_sum))
+            tgt = env.hist[:, -1, 0, 3].double()
+            self._u0_star = (tgt / g_est).clamp(-1.0, 1.0).float()
+
+        rate0 = env.rate[:, 0]
+        cmd0 = ((self._u0_star - env.q[:, 0]) / rate0).clamp(-1.0, 1.0)
+        if env.m == 1:
+            return cmd0.unsqueeze(-1)
+        out = torch.zeros_like(env.q)
+        out[:, 0] = cmd0
+        return out
+
+
+def cum_gain_baseline() -> CumGainBaseline:
+    """Factory returning a fresh order-invariant `CumGainBaseline` instance."""
+    return CumGainBaseline()
+
+
+class OracleDelayUpper:
+    """Simulator-privileged delay-aware upper bound comparator for `DelayChoiceRig` (#416).
+
+    Explicitly reads true `env.lag` to represent the theoretical upper bound of delay
+    identification (NEVER used by any deployed neural controller):
+      - Fast units (`lag <= deadline // 2`): ramp cheap MV0 only, keep expensive MV1 = 0.
+      - Slow units (`lag > deadline // 2`): ramp cheap MV0 AND expensive immediate MV1
+        immediately, then execute exact deadbeat handoff `u1 -> 0` as MV0 arrives.
+    """
+
+    PRIVILEGED_ORACLE: bool = True
+
+    def __init__(self) -> None:
+        self._u0_plan: list[torch.Tensor] = []
+
+    def reset(self) -> None:
+        self._u0_plan = []
+
+    def __call__(self, env: Any, tick: int) -> torch.Tensor:
+        if tick == 0:
+            self._u0_plan = []
+        tgt = env.target[:, 0]
+        rate0 = env.rate[:, 0]
+        u0_des = tgt.clamp(-1.0, 1.0)
+        cmd0 = ((u0_des - env.q[:, 0]) / rate0).clamp(-1.0, 1.0)
+        u0_next = (env.q[:, 0] + cmd0 * rate0).clamp(-1.0, 1.0)
+        self._u0_plan.append(u0_next.clone())
+
+        if env.m == 1:
+            return cmd0.unsqueeze(-1)
+
+        deadline = int(getattr(env, "deadline", 10))
+        lag0 = env.lag.long()  # (B,)
+        is_slow = lag0 > (deadline // 2)
+        # Deadbeat handoff: u1 chosen at `tick` arrives at time `tick + 2`;
+        # at time `tick + 2`, MV0 arriving is `u0` executed at tick `tick + 1 - lag0`.
+        u0_arriving = torch.zeros_like(u0_next)
+        for bi in range(env.q.shape[0]):
+            src_tick = tick + 1 - int(lag0[bi].item())
+            if src_tick >= 0 and src_tick < len(self._u0_plan):
+                u0_arriving[bi] = self._u0_plan[src_tick][bi]
+
+        u1_des = torch.where(is_slow, (u0_des - u0_arriving).clamp(-1.0, 1.0), torch.zeros_like(u0_des))
+        cmd1 = ((u1_des - env.q[:, 1]) / env.rate[:, 1]).clamp(-1.0, 1.0)
+        return torch.stack((cmd0, cmd1), dim=-1)
+
+
+def oracle_delay_upper() -> OracleDelayUpper:
+    """Factory returning a fresh `OracleDelayUpper` comparator instance."""
+    return OracleDelayUpper()
 def hold_policy(env: Any, tick: int) -> torch.Tensor:
     """Zero-action hold baseline using only public MV shape."""
     return torch.zeros_like(env.q)
@@ -804,6 +1943,9 @@ def _build_suite(seed_base: int) -> tuple[EvalCase, ...]:
         # Long-horizon delay discrimination (lag_pair=(1, 48), for W >= 64 / W >= 128)
         dict(name="pair_delay48_recent", pillar="history", family="pair", c=1, m=1, prior="full", task="delay", where="recent", view="right", lag_pair=(1, 48)),
         dict(name="pair_delay48_archive", pillar="history", family="pair", c=1, m=1, prior="full", task="delay", where="archive", view="right", lag_pair=(1, 48)),
+        # Decision-separating delay identification benchmark (#416, C=1 M=2 cheap-delayed vs expensive-immediate)
+        dict(name="delay_choice_recent", pillar="history", family="delay_choice", c=1, m=2, prior="full", task="delay_choice", where="recent", view="right", lag_pair=(1, 14)),
+        dict(name="delay_choice_archive", pillar="history", family="delay_choice", c=1, m=2, prior="full", task="delay_choice", where="archive", view="right", lag_pair=(1, 14)),
     ]
     cases: list[EvalCase] = []
     for idx, raw in enumerate(specs):
@@ -932,5 +2074,32 @@ def make_eval_env(
             view=spec.view if view is None else view,
             device=device,
             lag_pair=spec.lag_pair,
+        )
+    if spec.family == "delay_choice":
+        b_int = int(b)
+        if b_int < 2 or b_int % 2 != 0:
+            raise ValueError(f"DelayChoiceRig requires an even batch size b >= 2, got b={b}")
+        return DelayChoiceRig(
+            cfg,
+            n=b_int // 2,
+            steps=int(steps),
+            seed=run_seed,
+            where=spec.where,
+            view=spec.view if view is None else view,
+            device=device,
+            lag_pair=spec.lag_pair,
+        )
+    if spec.family == "colinear_outage":
+        b_int = int(b)
+        if b_int < 2 or b_int % 2 != 0:
+            raise ValueError(f"ColinearOutageRig requires an even batch size b >= 2, got b={b}")
+        return ColinearOutageRig(
+            cfg,
+            n=b_int // 2,
+            steps=int(steps),
+            seed=run_seed,
+            where=spec.where,
+            view=spec.view if view is None else view,
+            device=device,
         )
     raise ValueError(f"Unsupported eval family: {spec.family!r}")
