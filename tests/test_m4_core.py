@@ -1,0 +1,747 @@
+"""Comprehensive unit and integration tests for AIO M.4 (`core`, `handoff`, `hflash_controller`)."""
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+from aio.m4 import (
+    AIO,
+    AIOM4PublicController,
+    Channel,
+    DirectPolicy,
+    Event,
+    F_REC,
+    F_SPEC,
+    M4Config,
+    SIZES,
+    decode,
+    fast_inputs,
+    load_m4_actor,
+    model_name,
+    model_size,
+)
+from aio.m4.handoff import asof, bounded, first_actions, manifest
+from hflash.bench.audit import _build_audit_linear_batch, _contains_forbidden_ref
+from hflash.bench.plugin import build_controller
+from hflash.bench.runner import PublicController, PublicRunner
+from hflash.core.step import observe, reset
+from hflash.core.types import ProcessBatch
+from hflash.protocol.obs import (
+    PublicSpec,
+    apply_permutation,
+    apply_unpaired,
+    build_obs,
+    unpermute_action,
+)
+
+
+# ---------------------------------------------------------------------------
+# 1. Core architecture, parameter counts, naming, checkpointing
+# ---------------------------------------------------------------------------
+def test_exact_param_counts_and_model_names() -> None:
+    expected = {
+        "tiny": (96_721, "AIO M.4.97K.DirectRL"),
+        "pilot": (1_022_081, "AIO M.4.1M.DirectRL"),
+        "small": (4_994_305, "AIO M.4.5M.DirectRL"),
+        "base": (19_608_001, "AIO M.4.20M.DirectRL"),
+        "large": (59_405_953, "AIO M.4.59M.DirectRL"),
+        "xl": (154_685_825, "AIO M.4.155M.DirectRL"),
+    }
+    assert tuple(SIZES) == tuple(expected)
+    for size, (exp_n, exp_name) in expected.items():
+        cfg = M4Config(size=size, window=128)
+        assert model_size(cfg) == exp_n
+        assert model_name(cfg) == exp_name
+
+    # Real instantiation parity on tiny & pilot (meta == materialized)
+    for size in ("tiny", "pilot"):
+        cfg = M4Config(size=size, window=128)
+        net = DirectPolicy(cfg)
+        assert model_size(net) == model_size(cfg)
+        assert model_name(net) == model_name(cfg)
+
+
+def test_config_validation_and_serialization() -> None:
+    cfg = M4Config(size="tiny", window=32, patch=8, refresh=4, fast=5, deadband=0.12, archive=3)
+    d = cfg.to_dict()
+    assert M4Config.from_dict(d) == cfg
+    assert M4Config.from_dict(cfg) == cfg
+
+    with pytest.raises(ValueError):
+        M4Config(size="nonexistent")
+    with pytest.raises(ValueError):
+        M4Config(window=12, patch=4)  # window < 16
+    with pytest.raises(ValueError):
+        M4Config(window=30, patch=8)  # not divisible
+    with pytest.raises(ValueError):
+        M4Config(window=16, fast=20)  # fast > window
+    with pytest.raises(ValueError):
+        M4Config(deadband=0.85)  # deadband >= 0.8
+    with pytest.raises(ValueError):
+        M4Config(archive=-1)
+
+
+def test_load_m4_actor_variants(tmp_path: Path) -> None:
+    torch.manual_seed(7)
+    cfg = M4Config(size="tiny", window=16, patch=8, refresh=4, fast=5, deadband=0.1, archive=1)
+    net = DirectPolicy(cfg).eval()
+
+    # Standard actor.pt / best.pt / last.pt format
+    for fname in ("actor.pt", "best.pt", "last.pt"):
+        p = tmp_path / fname
+        payload = {"config": cfg.to_dict(), "policy": net.state_dict(), "step": 10}
+        if fname == "last.pt":
+            payload["extra"] = 123
+        torch.save(payload, p)
+        loaded = load_m4_actor(p, device="cpu")
+        assert loaded.cfg == cfg
+        assert not loaded.training
+        for k, v in net.state_dict().items():
+            assert torch.equal(loaded.state_dict()[k], v)
+
+    # Compiled checkpoint with `_orig_mod.` prefix
+    p_comp = tmp_path / "compiled_best.pt"
+    compiled_sd = {f"_orig_mod.{k}": v for k, v in net.state_dict().items()}
+    torch.save({"config": cfg.to_dict(), "policy": compiled_sd}, p_comp)
+    loaded_c = load_m4_actor(p_comp, device="cpu")
+    for k, v in net.state_dict().items():
+        assert torch.equal(loaded_c.state_dict()[k], v)
+
+
+# ---------------------------------------------------------------------------
+# 2. Decode deadband & saturation
+# ---------------------------------------------------------------------------
+def test_decode_deadband_symmetry_and_saturation() -> None:
+    d = 0.15
+    # Inside deadband: |tanh(z)| <= d -> exact 0.0
+    z_edge = float(np.arctanh(d))
+    inside = torch.tensor([-z_edge * 0.999, -0.05, 0.0, 0.05, z_edge * 0.999], dtype=torch.float64)
+    out_in = decode(inside, d)
+    assert torch.equal(out_in, torch.zeros_like(inside))
+
+    # Outside deadband: strictly nonzero, bounded in [-1, 1], odd symmetric
+    z_out = torch.tensor([-100.0, -2.5, -0.8, 0.8, 2.5, 100.0], dtype=torch.float64)
+    a = decode(z_out, d)
+    assert float(a[0]) == pytest.approx(-1.0, abs=1e-12)
+    assert float(a[-1]) == pytest.approx(1.0, abs=1e-12)
+    assert torch.allclose(decode(-z_out, d), -a, atol=1e-12)
+    assert float(a[3]) > 0.0 and float(a[4]) > float(a[3])
+
+    # Deadband = 0 collapses exactly to tanh
+    z_any = torch.linspace(-3.0, 3.0, 17)
+    assert torch.allclose(decode(z_any, 0.0), z_any.tanh(), atol=1e-7)
+
+
+# ---------------------------------------------------------------------------
+# 3. Causal fast_inputs, permutation equivariance, multi-archive K=1 & K=3
+# ---------------------------------------------------------------------------
+def _make_random_m4_inputs(
+    cfg: M4Config,
+    b: int,
+    c: int,
+    m: int,
+    k_arc: int,
+    seed: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    gen = torch.Generator().manual_seed(seed)
+    w = cfg.window
+    n = c + m
+    hist = torch.randn(b, w + 1, n, F_REC, generator=gen)
+    hist[..., 1] = (torch.rand(b, w + 1, n, generator=gen) > 0.1).float()
+    hist[..., 2] = torch.rand(b, w + 1, n, generator=gen) * 20.0
+    spec = torch.randn(b, n, F_SPEC, generator=gen)
+    choices = torch.tensor([[1.0, 1.0, 1.0], [1.0, -1.0, 1.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+    idx = torch.randint(0, 4, (b, c, m), generator=gen)
+    prior = choices[idx]
+    dt = torch.exp(torch.rand(b, generator=gen) * 3.0)
+    arc = None
+    if k_arc > 0:
+        arc = torch.randn(b, k_arc, w + 1, n, F_REC, generator=gen)
+        arc[..., 1] = (torch.rand(b, k_arc, w + 1, n, generator=gen) > 0.1).float()
+        arc[..., 2] = torch.rand(b, k_arc, w + 1, n, generator=gen) * 20.0
+    return hist, spec, prior, dt, arc
+
+
+def test_fast_inputs_causality_and_validity_mask() -> None:
+    torch.manual_seed(13)
+    b, f_len, c, m = 2, 5, 3, 2
+    hist = torch.randn(b, f_len + 1, c + m, F_REC)
+    hist[..., 1] = 1.0
+    hist[..., 2] = hist[..., 2].abs()
+    spec = torch.randn(b, c + m, F_SPEC)
+
+    out0 = fast_inputs(hist, spec, c)
+    assert out0.shape == (b, c + m, f_len * (F_REC + 1) + F_SPEC)
+    assert float(out0.abs().max()) <= 16.0
+
+    # Zeroing validity on predecessor tick zeros diff on tick 1 without altering later ticks
+    hist_bad = hist.clone()
+    hist_bad[:, 0, 0, 1] = 0.0
+    out_bad = fast_inputs(hist_bad, spec, c)
+    # First tick's diff feature for channel 0 is at index 1 in the flattened fast suffix
+    assert float(out_bad[0, 0, 1]) == 0.0
+    # Ticks 2..f_len for channel 0 are unaffected by tick 0 validity
+    assert torch.equal(out_bad[:, 0, (F_REC + 1) :], out0[:, 0, (F_REC + 1) :])
+
+    # Verify CV tracking error = ref - val and MV slot 3 = prev_req
+    last_cv = out0[:, :c, -F_SPEC - (F_REC + 1) : -F_SPEC]
+    expected_err = (hist[:, -1, :c, 3] - hist[:, -1, :c, 0]).clamp(-16.0, 16.0)
+    assert torch.allclose(last_cv[..., 2], expected_err, atol=1e-6)
+    last_mv = out0[:, c:, -F_SPEC - (F_REC + 1) : -F_SPEC]
+    assert torch.allclose(last_mv[..., 2], hist[:, -1, c:, 3].clamp(-16.0, 16.0), atol=1e-6)
+
+
+@pytest.mark.parametrize("k_arc", [0, 1, 3])
+def test_direct_policy_permutation_equivariance_and_multi_archive(k_arc: int) -> None:
+    torch.manual_seed(101 + k_arc)
+    cfg = M4Config(size="tiny", window=16, patch=8, refresh=4, fast=5, deadband=0.1, archive=max(k_arc, 0))
+    net = DirectPolicy(cfg).eval()
+    b, c, m, s_ticks = 2, 4, 3, 4
+    hist, spec, prior, dt, arc = _make_random_m4_inputs(cfg, b, c, m, k_arc, seed=202 + k_arc)
+
+    fast_seq = torch.stack(
+        [fast_inputs(hist[:, -cfg.fast - 1 :], spec, c) for _ in range(s_ticks)], dim=1
+    )
+
+    with torch.no_grad():
+        if arc is not None:
+            ae = net.archive_edges(arc, dt, prior)
+            assert ae is not None
+            assert ae.shape == (b, k_arc, c, m, net.r)
+        mu1 = net(hist, dt, prior, fast_seq, arc)
+        mu2 = net(hist, dt, prior, fast_seq, arc)
+    assert mu1.shape == (b, s_ticks, m)
+    assert torch.equal(mu1, mu2)
+    assert float(mu1.abs().max()) < 2.5
+
+    # Multi-archive K=3 chunk-order invariance (softmax over K is symmetric)
+    if k_arc == 3 and arc is not None:
+        arc_rev = arc.flip(1)
+        with torch.no_grad():
+            mu_rev = net(hist, dt, prior, fast_seq, arc_rev)
+        assert torch.allclose(mu1, mu_rev, atol=1e-5)
+
+    # Strict S_C x S_M permutation equivariance
+    pc = torch.tensor([2, 0, 3, 1], dtype=torch.long)
+    pm = torch.tensor([1, 2, 0], dtype=torch.long)
+    ch_perm = torch.cat((pc, c + pm), dim=0)
+
+    hist_p = hist.index_select(2, ch_perm)
+    spec_p = spec.index_select(1, ch_perm)
+    prior_p = prior.index_select(1, pc).index_select(2, pm)
+    arc_p = arc.index_select(3, ch_perm) if arc is not None else None
+    fast_p = torch.stack(
+        [fast_inputs(hist_p[:, -cfg.fast - 1 :], spec_p, c) for _ in range(s_ticks)], dim=1
+    )
+
+    with torch.no_grad():
+        mu_p = net(hist_p, dt, prior_p, fast_p, arc_p)
+    mu_unperm = unpermute_action(mu_p, pm)
+    max_err = float((mu1 - mu_unperm).abs().max().item())
+    assert max_err < 1e-5, f"S_C x S_M equivariance error {max_err:.2e} >= 1e-5 (K={k_arc})"
+
+    # Empty archive K=0 edge case returns None cleanly
+    empty_arc = torch.zeros(b, 0, cfg.window + 1, c + m, F_REC)
+    assert net.archive_edges(empty_arc, dt, prior) is None
+
+
+# ---------------------------------------------------------------------------
+# 4. Offline handoff (`asof`, `bounded`, `first_actions`, `AIO` facade)
+# ---------------------------------------------------------------------------
+def _make_site_manifest() -> dict:
+    return {
+        "revision": "rev-2026-12-19",
+        "dt": 10.0,
+        "fields": [
+            {
+                "name": "TI101",
+                "units": "degC",
+                "role": "cv",
+                "lo": 80.0,
+                "hi": 120.0,
+                "seconds_stale": 25.0,
+                "center": 100.0,
+                "half": 20.0,
+                "step": 1.0,
+                "weight": 1.0,
+            },
+            {
+                "name": "FV101",
+                "units": "pct",
+                "role": "direct",
+                "lo": 0.0,
+                "hi": 100.0,
+                "seconds_stale": 25.0,
+                "center": 50.0,
+                "half": 50.0,
+                "step": 5.0,
+                "weight": 1.0,
+                "quantum": 0.5,
+            },
+        ],
+        "edges": [[[1.0, 1.0, 1.0]]],
+    }
+
+
+def _make_healthy_events(n_ticks: int, dt: float = 10.0, start: float = 0.0) -> list[Event]:
+    evs: list[Event] = []
+    for k in range(n_ticks):
+        t = start + k * dt
+        pv = 100.0 + 2.0 * np.sin(0.2 * k)
+        q = 50.0 + 0.5 * ((k % 5) - 2)
+        evs.extend(
+            [
+                Event("TI101", "pv", t, t, float(pv), True),
+                Event("TI101", "ref", t, t, 102.0, True),
+                Event("FV101", "accepted", t, t, float(q), True),
+                Event("FV101", "actual", t, t, float(q), True),
+                Event("FV101", "requested_fraction", t, t, 0.0, True),
+                Event("FV101", "authority", t, t, 1.0, True),
+                Event("FV101", "ack", t, t, 1.0, True),
+            ]
+        )
+    return evs
+
+
+def test_handoff_asof_late_arrival_no_backfill_and_bounded() -> None:
+    site = _make_site_manifest()
+    fields, nc, dt, _, _ = manifest(site)
+    assert nc == 1 and dt == 10.0
+
+    # Base events for ticks 0..4 (t = 0, 10, 20, 30, 40)
+    evs = _make_healthy_events(5, dt=10.0, start=0.0)
+    # Late lab reading sampled at t=10 but arriving at t=35 -> MUST NOT backfill t=10/20/30
+    # and MUST NOT overwrite newer sample (sample=30 already recorded at t=30)!
+    evs_late = list(evs) + [Event("TI101", "pv", sample=10.0, arrival=35.0, v=115.0, good=True)]
+    z_base, g_base = asof(site, evs, 0.0, 5)
+    z_late, g_late = asof(site, evs_late, 0.0, 5)
+    assert torch.equal(z_base, z_late)
+    assert g_base == g_late == [[] for _ in range(5)]
+
+    # Delayed arrival of a NEW sample (sample=25, arrival=35) must only appear at t>=40, NEVER earlier
+    evs_only_early = [e for e in evs if not (e.tag == "TI101" and e.kind == "pv" and e.sample >= 20.0)]
+    evs_delayed = list(evs_only_early) + [Event("TI101", "pv", sample=25.0, arrival=35.0, v=110.0, good=True)]
+    z_no, _ = asof(site, evs_only_early, 0.0, 5)
+    z_del, _ = asof(site, evs_delayed, 0.0, 5)
+    # Ticks 0..3 (t=0,10,20,30) are strictly before arrival=35 -> bit-identical!
+    assert torch.equal(z_no[:4], z_del[:4])
+    # Tick 4 (t=40 >= arrival=35) observes the delayed sample 110.0 -> norm (110-100)/20 = 0.5
+    assert float(z_del[4, 0, 0]) == pytest.approx(0.5, abs=1e-6)
+
+    # Invalid clocks rejected
+    with pytest.raises(ValueError):
+        asof(site, [Event("TI101", "pv", sample=20.0, arrival=10.0, v=100.0)], 0.0, 2)
+
+    # bounded() quantization & safety rejections
+    mv_ch = fields[1]
+    assert bounded(mv_ch, 50.0, 0.5) == pytest.approx(52.5, abs=1e-9)
+    assert bounded(mv_ch, 50.123, 0.5) is None  # off-grid q
+    assert bounded(mv_ch, 50.0, 1.5) is None    # |a| > 1
+    assert bounded(mv_ch, 105.0, 0.0) is None   # out of bounds q
+    assert bounded(mv_ch, float("nan"), 0.0) is None
+
+
+def test_handoff_first_actions_gates_and_aio_facade(tmp_path: Path) -> None:
+    torch.manual_seed(55)
+    cfg = M4Config(size="tiny", window=16, patch=8, refresh=4, fast=5, deadband=0.1, archive=1)
+    net = DirectPolicy(cfg).eval()
+    ckpt = tmp_path / "actor.pt"
+    torch.save({"config": cfg.to_dict(), "policy": net.state_dict(), "step": 1}, ckpt)
+
+    site = _make_site_manifest()
+    n_ticks = 2 * cfg.window + 1  # 33 ticks (archive + current window)
+    evs = _make_healthy_events(n_ticks, dt=10.0, start=0.0)
+    z, gates = asof(site, evs, 0.0, n_ticks)
+    assert gates[-1] == []
+
+    # 1. Valid history -> SHADOW
+    res_ok = first_actions(net, site, z[None], [gates[-1]])[0]
+    assert res_ok["status"] == "SHADOW"
+    assert len(res_ok["fraction"]) == 1 and -1.0 <= res_ok["fraction"][0] <= 1.0
+    assert 0.0 <= res_ok["candidate"][0] <= 100.0
+
+    # 2. Stale CV / revoked authority / unconfirmed ack -> NO_ACTION
+    evs_revoked = list(evs) + [Event("FV101", "authority", 320.0, 320.0, 0.0, True)]
+    z_rev, g_rev = asof(site, evs_revoked, 0.0, n_ticks)
+    res_rev = first_actions(net, site, z_rev[None], [g_rev[-1]])[0]
+    assert res_rev["status"] == "NO_ACTION"
+    assert "FV101:command" in res_rev["reason"] and "FV101:unconfirmed" in res_rev["reason"]
+
+    evs_unack = list(evs) + [Event("FV101", "ack", 320.0, 320.0, 0.0, True)]
+    z_unack, g_unack = asof(site, evs_unack, 0.0, n_ticks)
+    res_unack = first_actions(net, site, z_unack[None], [g_unack[-1]])[0]
+    assert res_unack["status"] == "NO_ACTION"
+    assert "FV101:unconfirmed" in res_unack["reason"]
+
+    evs_stale = [e for e in evs if not (e.tag == "TI101" and e.kind == "pv" and e.sample >= 290.0)]
+    z_stale, g_stale = asof(site, evs_stale, 0.0, n_ticks)
+    res_stale = first_actions(net, site, z_stale[None], [g_stale[-1]])[0]
+    assert res_stale["status"] == "NO_ACTION"
+    assert "TI101:pv_ref" in res_stale["reason"] and "invalid CV" in res_stale["reason"]
+
+    # 3. High-level AIO facade: load -> initialize -> act
+    aio = AIO.load(ckpt, device="cpu")
+    with pytest.raises(RuntimeError):
+        aio.act(None)
+
+    aio.initialize(site, evs, start=0.0, n_ticks=n_ticks)
+    assert aio.has_archive is True
+    # First-action probe right after initialize matches first_actions() bit-for-bit!
+    probe = aio.act(None)
+    assert probe == res_ok
+
+    # Streaming ticks: slow context refreshes every cfg.refresh=4 ticks, archive stays cached
+    arc_ref = aio._archive_edges
+    ctx_after_tick0 = aio._ctx
+    for step_idx in range(1, 7):
+        t_now = 320.0 + step_idx * 10.0
+        new_evs = [
+            Event("TI101", "pv", t_now, t_now, 101.0 + 0.1 * step_idx, True),
+            Event("TI101", "ref", t_now, t_now, 102.0, True),
+            Event("FV101", "accepted", t_now, t_now, 50.0, True),
+            Event("FV101", "actual", t_now, t_now, 50.0, True),
+            Event("FV101", "authority", t_now, t_now, 1.0, True),
+            Event("FV101", "ack", t_now, t_now, 1.0, True),
+            # Future event (arrival > t_now) MUST be ignored!
+            Event("FV101", "authority", t_now, t_now + 5.0, 0.0, True),
+        ]
+        out = aio.act(new_evs, now_s=t_now)
+        assert out["status"] == "SHADOW"
+        assert aio._archive_edges is arc_ref
+        if step_idx < cfg.refresh:
+            assert aio._ctx is ctx_after_tick0
+        elif step_idx == cfg.refresh:
+            assert aio._ctx is not ctx_after_tick0
+
+    # Revoke authority mid-stream -> immediate NO_ACTION
+    t_rev = 390.0
+    out_rev = aio.act([Event("FV101", "authority", t_rev, t_rev, 0.0, True)], now_s=t_rev)
+    assert out_rev["status"] == "NO_ACTION"
+    assert "FV101:command" in out_rev["reason"]
+
+    # Non-monotonic timestamp rejected
+    with pytest.raises(ValueError):
+        aio.act([], now_s=380.0)
+
+    # Alternate initialize(channels=..., edges=..., dt=..., history=tensor) clears prior context
+    fields, _, dt_f, _, prior = manifest(site)
+    aio.initialize(channels=fields, edges=prior.tolist(), dt=dt_f, history=z)
+    assert aio.tick == 0
+    assert aio._ctx is None
+    assert aio.has_archive is True
+    out_reinit = aio.act(None)
+    assert out_reinit == res_ok
+
+    # Pre-materialized tensor and NumPy row stepping + bad-quality / NaN event -> NO_ACTION
+    out_tensor_row = aio.act(z[-1])
+    assert out_tensor_row["status"] == "SHADOW"
+    out_np_row = aio.act(z[-1].numpy())
+    assert out_np_row["status"] == "SHADOW"
+    out_nan = aio.act([Event("TI101", "pv", 400.0, 400.0, float("nan"), True)], now_s=400.0)
+    assert out_nan["status"] == "NO_ACTION"
+    assert "TI101:pv_ref" in out_nan["reason"]
+
+
+# ---------------------------------------------------------------------------
+# 5. AIOM4PublicController on Hflash PublicRunner, audit, equivariance
+# ---------------------------------------------------------------------------
+def _permute_batch(batch: ProcessBatch, row_perm: list[int], mv_perm: list[int]) -> ProcessBatch:
+    return ProcessBatch(
+        n=batch.n,
+        dims=batch.dims[:4],
+        P=batch.P.clone(),
+        lay=batch.lay,
+        T=batch.T.clone(),
+        tlay=batch.tlay,
+        c={k: v.clone() for k, v in batch.c.items()},
+        start={k: v.clone() for k, v in batch.start.items()},
+        seg_k=batch.seg_k.clone(),
+        kinds=batch.kinds.clone(),
+        ramp=batch.ramp.clone(),
+        hold_k=batch.hold_k.clone(),
+        k_first=batch.k_first.clone(),
+        settled_k=batch.settled_k.clone(),
+        dmax=batch.dmax,
+        seed=batch.seed,
+        row_perm=torch.tensor(row_perm, dtype=torch.long),
+        mv_perm=torch.tensor(mv_perm, dtype=torch.long),
+    )
+
+
+def test_hflash_controller_public_runner_and_forbidden_ref_audit() -> None:
+    torch.manual_seed(77)
+    cfg = M4Config(size="tiny", window=16, patch=8, refresh=4, fast=5, deadband=0.05, archive=1)
+    net = DirectPolicy(cfg).eval()
+    # Give output projections non-trivial weights so actions are clearly nonzero
+    with torch.no_grad():
+        net.read.weight.normal_(0.0, 0.25)
+        net.out[-1].weight.normal_(0.0, 0.25)
+
+    batch = _build_audit_linear_batch(n=4, ncv=4, nmv=2, nd=1, nq=0, nseg=2, seed=9101)
+    ctl = AIOM4PublicController(net)
+    assert isinstance(ctl, PublicController)
+    assert ctl.PRIVILEGED is False
+
+    # Audit gate: ZERO forbidden references at fresh, after_reset, after_act
+    assert _contains_forbidden_ref(ctl) is None
+    spec = batch.public_spec(units="normalized", unpaired=False)
+    ctl.reset(spec)
+    assert _contains_forbidden_ref(ctl) is None
+
+    st0 = reset(batch)
+    obs0 = observe(batch, st0, 0, units="normalized", unpaired=False)
+    a0 = ctl.act(obs0)
+    assert _contains_forbidden_ref(ctl) is None
+    assert a0.shape == (4, 2)
+    assert a0.dtype == obs0["mv_pos"].dtype
+    assert a0.device == obs0["mv_pos"].device
+    assert bool(torch.isfinite(a0).all())
+    assert float(a0.abs().max()) <= 1.0
+
+    # End-to-end PublicRunner across all 4 combinations: paired/unpaired x normalized/physical
+    results = {}
+    for unpaired in (False, True):
+        for units in ("normalized", "physical"):
+            c_run = AIOM4PublicController(net)
+            res = PublicRunner(units=units, unpaired=unpaired).run([batch], c_run, steps=20)
+            assert res.privileged is False
+            assert bool(torch.isfinite(res.unit_losses).all())
+            assert _contains_forbidden_ref(c_run) is None
+            results[(unpaired, units)] = res
+
+    # Normalized vs physical coordinate parity on identical batch (constant scale/bounds)
+    for unpaired in (False, True):
+        l_norm = results[(unpaired, "normalized")].unit_losses
+        l_phys = results[(unpaired, "physical")].unit_losses
+        assert torch.allclose(l_norm, l_phys, atol=1e-4, rtol=1e-4), (
+            f"normalized vs physical mismatch (unpaired={unpaired}): {l_norm} vs {l_phys}"
+        )
+
+
+def test_hflash_controller_permutation_equivariance_on_public_runner() -> None:
+    torch.manual_seed(88)
+    cfg = M4Config(size="tiny", window=16, patch=8, refresh=4, fast=5, deadband=0.05, archive=1)
+    net = DirectPolicy(cfg).eval()
+    with torch.no_grad():
+        net.read.weight.normal_(0.0, 0.3)
+        net.out[-1].weight.normal_(0.0, 0.3)
+
+    batch = _build_audit_linear_batch(n=3, ncv=4, nmv=2, nd=1, nq=0, nseg=2, seed=9202)
+    row_perm = [2, 0, 3, 1]
+    mv_perm = [1, 0]
+    batch_perm = _permute_batch(batch, row_perm, mv_perm)
+
+    # 1. Step-by-step equivariance via apply_permutation / unpermute_action
+    for unpaired in (False, True):
+        for units in ("normalized", "physical"):
+            ctl_a = AIOM4PublicController(net)
+            ctl_b = AIOM4PublicController(net)
+            ctl_a.reset(batch.public_spec(units=units, unpaired=unpaired))
+            ctl_b.reset(batch_perm.public_spec(units=units, unpaired=unpaired))
+            st = reset(batch)
+            for k in range(10):
+                ob = observe(batch, st, k, units=units, unpaired=unpaired)
+                ob_p = apply_permutation(ob, row_perm=row_perm, mv_perm=mv_perm)
+                act_a = ctl_a.act(ob)
+                act_b = unpermute_action(ctl_b.act(ob_p), mv_perm)
+                err = float((act_a - act_b).abs().max().item())
+                assert err < 1e-5, f"step {k} ({units}, unpaired={unpaired}) equivariance err={err:.2e}"
+
+    # 2. Full closed-loop PublicRunner rollout equivariance
+    for unpaired in (False, True):
+        res_a = PublicRunner(units="normalized", unpaired=unpaired).run(
+            [batch], AIOM4PublicController(net), steps=20
+        )
+        res_b = PublicRunner(units="normalized", unpaired=unpaired).run(
+            [batch_perm], AIOM4PublicController(net), steps=20
+        )
+        loss_gap = float((res_a.unit_losses - res_b.unit_losses).abs().max().item())
+        assert loss_gap < 1e-4, f"PublicRunner closed-loop perm loss gap={loss_gap:.2e}"
+
+
+def test_hflash_controller_edge_cases_resume_restart_masks_and_plugin(tmp_path: Path) -> None:
+    torch.manual_seed(99)
+    cfg = M4Config(size="tiny", window=16, patch=8, refresh=4, fast=5, deadband=0.02, archive=1)
+    net = DirectPolicy(cfg).eval()
+    with torch.no_grad():
+        net.read.weight.normal_(0.0, 0.3)
+        net.out[-1].weight.normal_(0.0, 0.3)
+
+    batch = _build_audit_linear_batch(n=2, ncv=4, nmv=2, nd=1, nq=0, nseg=1, seed=9303)
+
+    # 1. Own-stay resume continuity: 2x12 windows == 1x24 continuous rollout when batch matches
+    ctl_cont = AIOM4PublicController(net)
+    ctl_stay = AIOM4PublicController(net)
+    res_cont = PublicRunner().run([batch], ctl_cont, steps=24)
+    res_stay = PublicRunner().run([batch, batch], ctl_stay, steps=12)
+    assert ctl_stay._tick == 24
+    assert torch.allclose(res_cont.final_state.u, res_stay.final_state.u, atol=1e-6)
+
+    # Shape change in resume() resets cleanly
+    ctl_stay.resume(PublicSpec(ncv=3, nmv=1, units="normalized"))
+    assert ctl_stay._hist is None and ctl_stay._tick == 0
+
+    # 2. Masked & pinned MV zero-action + pair_sign + mv_achieved + unbatched NumPy obs
+    obs_np = build_obs(
+        y=np.array([0.8, -0.5, 0.2], dtype=np.float32),
+        prev_y=np.array([0.7, -0.4, 0.2], dtype=np.float32),
+        target=np.array([0.0, 0.0, 0.0], dtype=np.float32),
+        prev_target=np.array([0.0, 0.0, 0.0], dtype=np.float32),
+        lo=np.array([-2.0, -2.0, -1.0], dtype=np.float32),
+        hi=np.array([2.0, 2.0, 1.0], dtype=np.float32),
+        scale=np.array([1.0, 1.0, 1.0], dtype=np.float32),
+        cv_mask=np.array([1.0, 1.0, 1.0], dtype=np.float32),
+        cv_is_tracked=np.array([1.0, 1.0, 0.0], dtype=np.float32),
+        cv_is_zone=np.array([0.0, 0.0, 1.0], dtype=np.float32),
+        cv_is_dv=np.array([0.0, 0.0, 0.0], dtype=np.float32),
+        cv_known=np.array([1.0, 1.0, 1.0], dtype=np.float32),
+        cv_age=np.array([0.0, 0.0, 0.0], dtype=np.float32),
+        cv_priority=np.array([1.0, 1.0, 1.0], dtype=np.float32),
+        u=np.array([0.1, 0.5, 0.3], dtype=np.float32),
+        prev_u=np.array([0.1, 0.5, 0.3], dtype=np.float32),
+        u_lo=np.array([-1.0, 0.5, -1.0], dtype=np.float32),   # MV1 is pinned (u_lo == u_hi)!
+        u_hi=np.array([1.0, 0.5, 1.0], dtype=np.float32),
+        slew=np.array([0.1, 0.1, 0.1], dtype=np.float32),
+        mv_mask=np.array([1.0, 1.0, 0.0], dtype=np.float32),   # MV2 is masked!
+        pairing=np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0]], dtype=np.float32),
+        gain_sign=np.array([1.0, -1.0, 0.0], dtype=np.float32),
+        dt=np.array(5.0, dtype=np.float32),
+        units="normalized",
+        mv_achieved=np.array([0.08, 0.5, 0.3], dtype=np.float32),
+        mv_ach_known=np.array([1.0, 1.0, 0.0], dtype=np.float32),
+    )
+    obs_np["pair_sign"] = np.array([[1.0, 0.0, 0.0], [-1.0, -1.0, 0.0], [0.0, 0.0, 0.0]], dtype=np.float32)
+
+    ctl_np = AIOM4PublicController(net)
+    ctl_np.reset(PublicSpec(ncv=3, nmv=3, dt=5.0, units="normalized", paired=True))
+    a_np = ctl_np.act(obs_np)
+    assert isinstance(a_np, torch.Tensor) and a_np.shape == (3,)
+    assert float(a_np[1]) == 0.0  # pinned MV must output exact 0
+    assert float(a_np[2]) == 0.0  # masked MV must output exact 0
+    assert bool(torch.isfinite(a_np).all())
+
+    # 3. Optional archive warmup after 2*W ticks
+    ctl_arc = AIOM4PublicController(net, use_archive_after_warmup=True)
+    res_arc = PublicRunner().run([batch], ctl_arc, steps=2 * cfg.window + 4)
+    assert ctl_arc._archive_edges is not None
+    assert ctl_arc._archive_edges.shape == (2, 1, 4, 2, net.r)
+    assert bool(torch.isfinite(res_arc.unit_losses).all())
+    assert _contains_forbidden_ref(ctl_arc) is None
+
+    # 4. Partial-unit restart resets ONLY failed unit while preserving healthy unit
+    hist_before = ctl_arc._hist.clone()
+    ctl_arc.restart(torch.tensor([True, False]))
+    st_r = reset(batch)
+    _ = ctl_arc.act(observe(batch, st_r, 0))
+    # Healthy unit 1 shifted smoothly from hist_before[1, 1:]
+    assert torch.equal(ctl_arc._hist[1, :-1], hist_before[1, 1:])
+    # Restarted unit 0 was cold-initialized by repeating its new obs across all W+1 slots
+    assert torch.equal(ctl_arc._hist[0, 0], ctl_arc._hist[0, -1])
+
+    # 5. hflash.bench plugin loader compatibility
+    ckpt = tmp_path / "m4_plugin.pt"
+    torch.save({"config": cfg.to_dict(), "policy": net.state_dict()}, ckpt)
+    ctl_plug, meta = build_controller("aio.m4.hflash_controller:policy", str(ckpt), device="cpu")
+    assert isinstance(ctl_plug, AIOM4PublicController)
+    assert meta["privileged"] is False
+    assert meta["name"] == model_name(cfg)
+
+
+def test_hflash_controller_prior_semantics_and_dropout_unit_parity() -> None:
+    from aio.m4.hflash_controller import _build_prior
+
+    # Paired 4x2: CV0->MV0 (+1), CV1->MV1 (-1), CV2=zone (no explicit link), CV3=DV
+    cm = torch.tensor([[1.0, 1.0, 1.0, 1.0]])
+    dv = torch.tensor([[0.0, 0.0, 0.0, 1.0]])
+    mm = torch.tensor([[1.0, 1.0]])
+    pairing = torch.tensor([[[1.0, 0.0], [0.0, 1.0], [0.0, 0.0], [0.0, 0.0]]])
+    gs = torch.tensor([[1.0, -1.0]])
+
+    p_paired = _build_prior(
+        cv_mask=cm, cv_is_dv=dv, mv_mask=mm, pairing=pairing, gain_sign=gs, pair_sign=None, is_paired=True
+    )
+    assert p_paired[0, 0, 0].tolist() == [1.0, 1.0, 1.0]   # known +1
+    assert p_paired[0, 0, 1].tolist() == [0.0, 0.0, 1.0]   # explicitly no link
+    assert p_paired[0, 1, 0].tolist() == [0.0, 0.0, 1.0]   # explicitly no link
+    assert p_paired[0, 1, 1].tolist() == [1.0, -1.0, 1.0]  # known -1
+    assert p_paired[0, 2, 0].tolist() == [1.0, 0.0, 0.0]   # zone CV without primary pair -> unknown
+    assert p_paired[0, 2, 1].tolist() == [1.0, 0.0, 0.0]
+    assert p_paired[0, 3, 0].tolist() == [0.0, 0.0, 1.0]   # DV -> no control edge
+    assert p_paired[0, 3, 1].tolist() == [0.0, 0.0, 1.0]
+
+    # Unpaired: all active non-DV edges -> (1, 0, 0); DV -> (0, 0, 1)
+    p_unp = _build_prior(
+        cv_mask=cm, cv_is_dv=dv, mv_mask=mm, pairing=pairing, gain_sign=gs, pair_sign=None, is_paired=False
+    )
+    for i in range(3):
+        for j in range(2):
+            assert p_unp[0, i, j].tolist() == [1.0, 0.0, 0.0]
+    assert p_unp[0, 3, 0].tolist() == [0.0, 0.0, 1.0]
+
+    # 2-D pair_sign opposing signs from same MV
+    ps = torch.tensor([[[1.0, 0.0], [-1.0, 1.0], [0.0, 0.0], [0.0, 0.0]]])
+    p_ps = _build_prior(
+        cv_mask=cm, cv_is_dv=dv, mv_mask=mm, pairing=torch.zeros_like(pairing), gain_sign=torch.zeros_like(gs), pair_sign=ps, is_paired=True
+    )
+    assert p_ps[0, 0, 0].tolist() == [1.0, 1.0, 1.0]
+    assert p_ps[0, 0, 1].tolist() == [0.0, 0.0, 1.0]
+    assert p_ps[0, 1, 0].tolist() == [1.0, -1.0, 1.0]
+    assert p_ps[0, 1, 1].tolist() == [1.0, 1.0, 1.0]
+
+    # Sensor dropout (cv_known == 0) + affine physical rescale parity
+    torch.manual_seed(123)
+    cfg = M4Config(size="tiny", window=16, patch=8, refresh=4, fast=5, deadband=0.05, archive=1)
+    net = DirectPolicy(cfg).eval()
+    with torch.no_grad():
+        net.read.weight.normal_(0.0, 0.3)
+        net.out[-1].weight.normal_(0.0, 0.3)
+
+    base_kw = dict(
+        y=torch.tensor([[0.6, 0.4]]),
+        prev_y=torch.tensor([[0.5, 0.4]]),
+        target=torch.tensor([[0.5, 0.5]]),
+        prev_target=torch.tensor([[0.5, 0.5]]),
+        lo=torch.tensor([[0.0, 0.0]]),
+        hi=torch.tensor([[1.0, 1.0]]),
+        scale=torch.tensor([[0.05, 0.05]]),
+        tol=torch.tensor([[0.05, 0.05]]),
+        cv_mask=torch.ones(1, 2),
+        cv_is_tracked=torch.ones(1, 2),
+        cv_is_zone=torch.zeros(1, 2),
+        cv_is_dv=torch.zeros(1, 2),
+        cv_known=torch.tensor([[1.0, 0.0]]),  # CV1 sensor dropout!
+        cv_age=torch.tensor([[0.0, 3.0]]),
+        cv_priority=torch.ones(1, 2),
+        u=torch.tensor([[0.45, 0.55]]),
+        prev_u=torch.tensor([[0.45, 0.55]]),
+        u_lo=torch.tensor([[0.1, 0.1]]),
+        u_hi=torch.tensor([[0.9, 0.9]]),
+        slew=torch.tensor([[0.08, 0.08]]),
+        mv_mask=torch.ones(1, 2),
+        pairing=torch.eye(2)[None],
+        gain_sign=torch.tensor([[1.0, -1.0]]),
+        dt=torch.tensor([10.0]),
+    )
+    ob_norm = build_obs(**base_kw, units="normalized")
+    # Physical units with arbitrary affine engineering scaling (degC & m3/h)
+    phys_kw = dict(base_kw)
+    for k in ("y", "prev_y", "target", "prev_target", "lo", "hi"):
+        phys_kw[k] = 250.0 + 80.0 * base_kw[k]
+    for k in ("scale", "tol"):
+        phys_kw[k] = 80.0 * base_kw[k]
+    for k in ("u", "prev_u", "u_lo", "u_hi"):
+        phys_kw[k] = 15.0 + 120.0 * base_kw[k]
+    phys_kw["slew"] = 120.0 * base_kw["slew"]
+    ob_phys = build_obs(**phys_kw, units="physical")
+
+    c_n = AIOM4PublicController(net)
+    c_p = AIOM4PublicController(net)
+    c_n.reset(PublicSpec(ncv=2, nmv=2, dt=10.0, units="normalized", paired=True))
+    c_p.reset(PublicSpec(ncv=2, nmv=2, dt=10.0, units="physical", paired=True))
+    a_n = c_n.act(ob_norm)
+    a_p = c_p.act(ob_phys)
+    assert torch.allclose(a_n, a_p, atol=1e-5), f"Dropout + affine physical mismatch: {a_n} vs {a_p}"
+

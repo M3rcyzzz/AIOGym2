@@ -1,0 +1,407 @@
+"""Pure on-policy Leave-One-Out (RLOO) policy gradient engine for AIO M.4.
+
+No critic, no action labels, no teacher, no return model, and no PPO epochs.
+Supports:
+  - Standard chunked replay (`update`) and single-VJP shared-archive replay (`shared_update`)
+    with exact mathematical gradient equivalence.
+  - Shared-archive rollout encoding (encodes archive once per base plant B instead of B*G
+    when `history == "truth"` and `groups > 1`).
+  - Optional coherent multi-tick exploration (`noise_hold >= 1`) with unbiased block-level
+    score weighting so every independent Gaussian draw is counted exactly once.
+"""
+from __future__ import annotations
+
+from contextlib import nullcontext
+from typing import Any, Callable, Optional
+
+import torch
+
+from aio.m4.core import decode, fast_inputs
+
+__all__ = [
+    "amp_mode",
+    "materialize",
+    "roll",
+    "advantages",
+    "segment",
+    "update",
+    "shared_update",
+    "digest",
+]
+
+
+def _device_type(device: Any) -> str:
+    if isinstance(device, torch.device):
+        return device.type
+    return str(device).split(":", 1)[0]
+
+
+def amp_mode(on: bool, device_type: Any = "cuda"):
+    """Return a CUDA BF16 autocast context when `on` and on CUDA, else `nullcontext()`."""
+    if on and _device_type(device_type) == "cuda":
+        return torch.autocast("cuda", dtype=torch.bfloat16)
+    return nullcontext()
+
+
+def materialize(env: Any, steps: int) -> torch.Tensor:
+    """Pre-allocate the causal episode tape `(ng, W + 1 + steps, N, F_REC)` from `env.hist`."""
+    h = env.hist
+    x = h.new_empty(h.shape[0], h.shape[1] + int(steps), *h.shape[2:])
+    x[:, : h.shape[1]] = h
+    return x
+
+
+@torch.no_grad()
+def roll(
+    net: Any,
+    env: Any,
+    steps: int,
+    groups: int,
+    seed: int,
+    sigma: float,
+    amp: bool = False,
+    baseline: Optional[Callable[[Any, int], torch.Tensor]] = None,
+    history: str = "truth",
+    noise_hold: int = 1,
+) -> dict[str, Any]:
+    """Collect on-policy trajectories with strictly causal observations and shared exogenous forks.
+
+    `history` substitutions (`"empty"`, `"swap"`) are strictly for evaluation ablations and retain
+    the exact current measurement and fast suffix.
+    """
+    if history not in ("truth", "empty", "swap"):
+        raise ValueError(f"Unsupported history mode: {history!r}")
+    hold = int(noise_hold)
+    if hold < 1:
+        raise ValueError(f"noise_hold must be >= 1, got {noise_hold!r}")
+    t = int(steps)
+    g = int(groups)
+    if t < 1 or g < 1:
+        raise ValueError(f"steps and groups must be >= 1, got steps={steps}, groups={groups}")
+
+    env.fork(g)
+    cfg = net.cfg
+    w = cfg.window
+    c, m = env.c, env.m
+    record = materialize(env, t)
+    ng = record.shape[0]
+    dev = record.device
+    sigma_f = float(sigma)
+
+    gen = torch.Generator(device=dev).manual_seed(int(seed))
+    if hold == 1:
+        noise = torch.randn(ng, t, m, device=dev, generator=gen)
+        noise_mask = torch.ones(ng, t, dtype=torch.bool, device=dev)
+    else:
+        n_blocks = (t + hold - 1) // hold
+        block_noise = torch.randn(ng, n_blocks, m, device=dev, generator=gen)
+        noise = block_noise.repeat_interleave(hold, dim=1)[:, :t].contiguous()
+        noise_mask = torch.zeros(ng, t, dtype=torch.bool, device=dev)
+        noise_mask[:, ::hold] = True
+
+    actions = torch.empty_like(noise)
+    valid = torch.empty_like(noise)
+    mu0 = torch.empty_like(noise)
+    scores = record.new_empty(ng, t, 7)
+
+    archive = getattr(env, "archive", None)
+    if history == "empty" or baseline is not None:
+        archive = None
+    if history == "swap" and archive is not None:
+        archive = archive.roll(1, 0)
+
+    if archive is None or (archive.ndim == 5 and archive.shape[1] == 0):
+        old = None
+    elif history == "truth" and g > 1:
+        # Shared-archive rollout optimization: encode once per base plant B, then broadcast across G forks.
+        with amp_mode(amp, dev):
+            old_base = net.archive_edges(archive[::g], env.dt[::g], env.prior[::g])
+        old = None if old_base is None else old_base.repeat_interleave(g, dim=0)
+    else:
+        with amp_mode(amp, dev):
+            old = net.archive_edges(archive, env.dt, env.prior)
+
+    ctx = None
+    for tick in range(t):
+        avail = env.mob * (~env.dead)[:, None]
+        valid[:, tick] = avail
+        if baseline is not None:
+            mu = baseline(env, tick)
+            a = mu
+        else:
+            with amp_mode(amp, dev):
+                if tick % cfg.refresh == 0:
+                    h = record[:, tick : tick + w + 1]
+                    if history != "truth":
+                        j = w - cfg.fast
+                        h = h.clone()
+                        h[:, :j] = h[:, j : j + 1].clone() if history == "empty" else h[:, :j].roll(1, 0)
+                    ctx = net.context(h, env.dt, env.prior, old)
+                fast = fast_inputs(record[:, tick + w - cfg.fast : tick + w + 1], env.spec, c)
+                mu = net.act(ctx, fast[:, None])[:, 0]
+                latent = mu if sigma_f == 0.0 else mu + sigma_f * noise[:, tick]
+                a = decode(latent, cfg.deadband)
+        mu0[:, tick] = mu
+        actions[:, tick] = a * avail
+        cost, metrics = env.step(a)
+        scores[:, tick, 0] = cost
+        scores[:, tick, 1:] = metrics
+        record[:, w + tick + 1] = env.snap
+
+    return dict(
+        tape=record,
+        noise=noise,
+        noise_mask=noise_mask,
+        noise_hold=hold,
+        ok=valid,
+        mu=mu0,
+        scores=scores,
+        cmd=actions,
+        archive=archive,
+        dt=env.dt,
+        prior=env.prior,
+        spec=env.spec,
+        groups=g,
+        sigma=sigma_f,
+    )
+
+
+def advantages(ep: dict[str, Any]) -> torch.Tensor:
+    """Exact unbiased Leave-One-Out (RLOO) advantages across sibling forks.
+
+    R_{g,t} = -sum_{k=t}^{T-1} c_{g,k}
+    A_{g,t} = R_{g,t} - (1 / (G - 1)) * sum_{h != g} R_{h,t}
+    No per-group std normalization and no self-subtraction.
+    """
+    g = int(ep["groups"])
+    if g < 2:
+        raise ValueError("RLOO requires groups >= 2 independent action sequences")
+    c = ep["scores"][:, :, 0]
+    if c.shape[0] % g != 0:
+        raise ValueError(f"Trajectory count {c.shape[0]} not divisible by groups {g}")
+    returns = -c.flip(1).cumsum(1).flip(1).reshape(-1, g, c.shape[1])
+    other = (returns.sum(1, keepdim=True) - returns) / (g - 1)
+    return (returns - other).reshape_as(c)
+
+
+def _score_coeff(ep: dict[str, Any], adv: torch.Tensor) -> torch.Tensor:
+    """Compute exact score-function weights per `(trajectory, tick, mv)`.
+
+    For `noise_hold == 1`, reproduces the exact per-tick Gaussian score:
+        D_{b,g,t,j} = -(eps_{b,g,t,j} * m_{b,g,t,j}) * A_{b,g,t} / (sigma * N_traj * T)
+    For `noise_hold > 1`, each coherent block of `H` ticks shares one independent Gaussian draw
+    `eps_k` and uses the LOO advantage at the block start `t_0 = k * H`, with unit total weight
+    distributed across valid ticks in the block (`m_{t,j} / sum_{u in B_k} m_{u,j}`) so each
+    independent random draw is counted exactly once without H-fold over-counting.
+    """
+    scores = ep["scores"]
+    ng, t = scores.shape[:2]
+    sigma = float(ep["sigma"])
+    if sigma <= 0.0:
+        raise ValueError("train with positive exploration (sigma > 0)")
+    noise = ep["noise"]
+    ok = ep["ok"]
+    hold = int(ep.get("noise_hold", 1))
+    if hold <= 1:
+        return -(noise * ok) * adv[..., None] / (sigma * ng * t)
+
+    m = ok.shape[-1]
+    n_blocks = (t + hold - 1) // hold
+    pad = n_blocks * hold - t
+    if pad > 0:
+        ok_pad = torch.cat((ok, ok.new_zeros(ng, pad, m)), dim=1)
+    else:
+        ok_pad = ok
+    ok_blk = ok_pad.view(ng, n_blocks, hold, m)
+    cnt_blk = ok_blk.sum(dim=2, keepdim=True).clamp_min(1.0)
+    w_blk = (ok_blk / cnt_blk).view(ng, n_blocks * hold, m)[:, :t]
+    start_adv = adv[:, ::hold].repeat_interleave(hold, dim=1)[:, :t]
+    return -(noise * w_blk) * start_adv[..., None] / (sigma * ng * t)
+
+
+def segment(
+    net: Any,
+    h: torch.Tensor,
+    dt: torch.Tensor,
+    p: torch.Tensor,
+    fast: torch.Tensor,
+    old: Optional[torch.Tensor],
+) -> torch.Tensor:
+    """Single-segment replay forward used by `shared_update` (compatible with `torch.compile`)."""
+    return net.act(net.context(h, dt, p, old), fast)
+
+
+def update(
+    net: Any,
+    ep: dict[str, Any],
+    opt: torch.optim.Optimizer,
+    amp: bool = False,
+    clip: float = 1.0,
+    micro: int = 32,
+    model_fn: Optional[Callable[..., torch.Tensor]] = None,
+) -> torch.Tensor:
+    """Standard chunked replay policy gradient at the exact behavior weights (no PPO epochs)."""
+    cfg = net.cfg
+    fn = model_fn or net
+    scores = ep["scores"]
+    ng, t = scores.shape[:2]
+    w, s = cfg.window, cfg.refresh
+    if t % s != 0 or micro < 1:
+        raise ValueError("training steps must be a multiple of refresh and micro >= 1")
+    raw = ep["tape"]
+    c = ep["prior"].shape[1]
+    dev = scores.device
+    amp_on = bool(amp and _device_type(dev) == "cuda")
+    adv = advantages(ep)
+    # Score wrt latent Gaussian mean is eps/sigma. Tanh, deadband, interlocks, quantization and
+    # trips are part of the environment mapping. Never evaluate density at a clipped valve position.
+    coeff = _score_coeff(ep, adv)
+    n_seg = t // s
+    indices = torch.arange(ng * n_seg, device=dev)
+    context_ix = torch.arange(w + 1, device=dev)
+    f_ix = torch.arange(-cfg.fast, 1, device=dev)
+    s_ix = torch.arange(s, device=dev)
+    err = scores.new_zeros(())
+    opt.zero_grad(set_to_none=True)
+    archive = ep["archive"]
+
+    for ids in indices.split(micro):
+        i = ids // n_seg
+        start = (ids % n_seg) * s
+        h = raw[i[:, None], start[:, None] + context_ix]
+        ticks = start[:, None] + s_ix
+        suffix = raw[i[:, None, None], ticks[:, :, None] + w + f_ix]
+        spec = ep["spec"][i][:, None].expand(-1, s, -1, -1)
+        fast = fast_inputs(suffix.flatten(0, 1), spec.flatten(0, 1), c).view(len(i), s, raw.shape[2], -1)
+        with amp_mode(amp_on, dev):
+            mu = fn(h, ep["dt"][i], ep["prior"][i], fast, None if archive is None else archive[i])
+        diff = mu - ep["mu"][i[:, None], ticks]
+        err = torch.maximum(err, diff.detach().abs().amax())
+        loss = (diff * coeff[i[:, None], ticks]).sum()
+        loss.backward()
+
+    thresh = 0.045 if amp_on else 0.0005
+    if not torch.isfinite(err).item() or float(err) > thresh:
+        opt.zero_grad(set_to_none=True)
+        raise RuntimeError(f"rollout/replay divergence {float(err):.6g}; weights not updated")
+    try:
+        norm = torch.nn.utils.clip_grad_norm_(net.parameters(), clip, error_if_nonfinite=True)
+    except Exception:
+        opt.zero_grad(set_to_none=True)
+        raise
+    opt.step()
+    return torch.stack(
+        (
+            scores[:, :, 0].mean(),
+            scores[:, :, 3].sum() / ng,
+            scores[:, :, 4].sum(),
+            adv.square().mean().sqrt(),
+            norm,
+            err,
+        )
+    ).detach()
+
+
+def shared_update(
+    net: Any,
+    ep: dict[str, Any],
+    opt: torch.optim.Optimizer,
+    amp: bool = False,
+    clip: float = 1.0,
+    micro: int = 32,
+    model_fn: Optional[Callable[..., torch.Tensor]] = None,
+) -> torch.Tensor:
+    """Single-VJP shared-archive policy gradient; mathematically identical to `update`.
+
+    Encodes each base plant's archive ONCE into `anchor`, accumulates micro-batch gradients onto
+    an FP32 detached leaf `leaf`, then executes a single VJP `anchor.backward(leaf.grad.to(anchor.dtype))`.
+    """
+    archive = ep["archive"]
+    if archive is None or (archive.ndim == 5 and archive.shape[1] == 0):
+        return update(net, ep, opt, amp=amp, clip=clip, micro=micro, model_fn=None)
+
+    fn = model_fn or segment
+    cfg = net.cfg
+    scores = ep["scores"]
+    ng, t = scores.shape[:2]
+    s, w, g = cfg.refresh, cfg.window, int(ep["groups"])
+    if t % s != 0 or ng % g != 0 or float(ep["sigma"]) <= 0.0 or micro < 1:
+        raise ValueError("invalid training dimensions for shared_update")
+
+    c = ep["prior"].shape[1]
+    dev = scores.device
+    amp_on = bool(amp and _device_type(dev) == "cuda")
+    adv = advantages(ep)
+    coeff = _score_coeff(ep, adv)
+
+    # Sibling groups are forks of a single exogenous prefix, contiguous in memory.
+    opt.zero_grad(set_to_none=True)
+    with amp_mode(amp_on, dev):
+        anchor = net.archive_edges(archive[::g], ep["dt"][::g], ep["prior"][::g])
+
+    # Accumulate across micro-batches in FP32, then pass back in activation dtype.
+    leaf = anchor.detach().float().requires_grad_(True)
+
+    n_seg = t // s
+    idx = torch.arange(ng * n_seg, device=dev)
+    w_ix = torch.arange(w + 1, device=dev)
+    f_ix = torch.arange(-cfg.fast, 1, device=dev)
+    s_ix = torch.arange(s, device=dev)
+    tape = ep["tape"]
+    err = scores.new_zeros(())
+
+    for part in idx.split(micro):
+        i = part // n_seg
+        start = (part % n_seg) * s
+        ticks = start[:, None] + s_ix
+        h = tape[i[:, None], start[:, None] + w_ix]
+        inputs = tape[i[:, None, None], ticks[:, :, None] + w + f_ix]
+        spec = ep["spec"][i][:, None].expand(-1, s, -1, -1)
+        fast = fast_inputs(inputs.flatten(0, 1), spec.flatten(0, 1), c).view(len(i), s, tape.shape[2], -1)
+        with amp_mode(amp_on, dev):
+            mu = fn(net, h, ep["dt"][i], ep["prior"][i], fast, leaf[i // g].to(anchor.dtype))
+        diff = mu - ep["mu"][i[:, None], ticks]
+        err = torch.maximum(err, diff.detach().abs().amax())
+        (diff * coeff[i[:, None], ticks]).sum().backward()
+
+    if leaf.grad is None:
+        opt.zero_grad(set_to_none=True)
+        raise RuntimeError("archive graph disconnected")
+    anchor.backward(leaf.grad.to(anchor.dtype))
+
+    thresh = 0.045 if amp_on else 0.0005
+    if not torch.isfinite(err).item() or float(err) > thresh:
+        opt.zero_grad(set_to_none=True)
+        raise RuntimeError(f"rollout/replay divergence {float(err):.6g}; weights not updated")
+    try:
+        norm = torch.nn.utils.clip_grad_norm_(net.parameters(), clip, error_if_nonfinite=True)
+    except Exception:
+        opt.zero_grad(set_to_none=True)
+        raise
+    opt.step()
+    return torch.stack(
+        (
+            scores[:, :, 0].mean(),
+            scores[:, :, 3].sum() / ng,
+            scores[:, :, 4].sum(),
+            adv.square().mean().sqrt(),
+            norm,
+            err,
+        )
+    ).detach()
+
+
+def digest(ep: dict[str, Any]) -> dict[str, torch.Tensor]:
+    """Summarize episode-level metrics from an episode dict returned by `roll`."""
+    x = ep["scores"].double().cpu()
+    s = x.sum(1)
+    t = x.shape[1]
+    return dict(
+        J=s[:, 0] / t,
+        iae=s[:, 1] / t,
+        travel=s[:, 2],
+        trip=s[:, 3],
+        live=s[:, 4],
+        in_band=s[:, 5] / t,
+        cmd_travel=s[:, 6],
+    )

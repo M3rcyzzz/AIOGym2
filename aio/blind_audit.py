@@ -43,6 +43,8 @@ import hflash
 from aio.m2_env import UNIVERSAL_M2_MIXTURE
 from aio.m2_net import AIOM2Controller, load_aio_m2_policy
 from aio.m3_net import AIOM3Controller, load_aio_m3_policy
+from aio.m4.core import load_m4_actor, model_name as m4_model_name
+from aio.m4.hflash_controller import AIOM4PublicController
 from aio.nodiff_env import DEV_VAL_SEED_RANGE, EVAL_SEED_RANGES, TRAIN_SEED_MAX, TRAIN_SEED_MIN
 from hflash.bench.audit import _contains_forbidden_ref
 from hflash.bench.runner import PublicRunner
@@ -1307,7 +1309,7 @@ def run_blind_release_audit(
 def main(argv: Optional[list[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Sealed Pre-Release External Blind Audit Gate (NOT for training/tuning!)")
     ap.add_argument("--ckpt", type=str, required=True, help="Path to candidate pure-neural checkpoint (best.pt).")
-    ap.add_argument("--arch", type=str, default="m2", choices=["m2", "m3"])
+    ap.add_argument("--arch", type=str, default="m2", choices=["m2", "m3", "m4"])
     ap.add_argument("--audit-seed", type=int, required=True, help="Fresh caller-chosen seed disjoint from train/dev/bench bands.")
     ap.add_argument("--out", type=str, required=True, help="Output path for the JSON audit report.")
     ap.add_argument("--scipy-steps", type=int, default=240)
@@ -1323,15 +1325,27 @@ def main(argv: Optional[list[str]] = None) -> int:
     if Path(args.out).resolve() == Path(args.ckpt).resolve():
         ap.error("--out must differ from --ckpt")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    load, controller = ((load_aio_m3_policy, AIOM3Controller) if args.arch == "m3"
-                        else (load_aio_m2_policy, AIOM2Controller))
     ckpt = Path(args.ckpt)
     before = ckpt.stat()
-    pol, ck = load(args.ckpt, device=device)
-    using_ema = args.use_ema and ck.get("policy_ema") is not None
-    if using_ema:
-        pol.load_state_dict(ck["policy_ema"], strict=True)
-        pol.eval()
+    if args.arch == "m4":
+        pol = load_m4_actor(args.ckpt, device=device)
+        ck: dict[str, Any] = {"meta": {"model": m4_model_name(pol.cfg)}}
+        using_ema = False
+
+        def make_ctl():
+            return AIOM4PublicController(pol, device=device)
+    else:
+        load, controller = ((load_aio_m3_policy, AIOM3Controller) if args.arch == "m3"
+                            else (load_aio_m2_policy, AIOM2Controller))
+        pol, ck = load(args.ckpt, device=device)
+        using_ema = args.use_ema and ck.get("policy_ema") is not None
+        if using_ema:
+            pol.load_state_dict(ck["policy_ema"], strict=True)
+            pol.eval()
+
+        def make_ctl():
+            return controller(pol, device=device, amp=(device.type == "cuda"))
+
     digest = hashlib.sha256()
     with ckpt.open("rb") as stream:
         for chunk in iter(lambda: stream.read(1 << 20), b""):
@@ -1339,9 +1353,6 @@ def main(argv: Optional[list[str]] = None) -> int:
     after = ckpt.stat()
     if (before.st_ino, before.st_mtime_ns, before.st_size) != (after.st_ino, after.st_mtime_ns, after.st_size):
         raise RuntimeError("Checkpoint changed during audit loading")
-
-    def make_ctl():
-        return controller(pol, device=device, amp=(device.type == "cuda"))
 
     meta = ck.get("meta") if isinstance(ck, dict) else {}
     model_name = str((meta or {}).get("model", Path(args.ckpt).stem))
