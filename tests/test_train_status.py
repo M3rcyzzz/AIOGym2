@@ -126,3 +126,45 @@ def test_poll_worker_uses_compact_ssh_kex_opts_and_fallback(monkeypatch):
     assert "HostKeyAlgorithms=ssh-ed25519" in calls[0][0]
     assert "bash -s" in calls[1][0][-1]
     assert calls[0][1].get("timeout") == ts.WORKER_TIMEOUT
+
+
+def test_collect_and_worker_support_m4_step_elapsed_and_quiet_hours(tmp_path, monkeypatch):
+    monkeypatch.setattr(ts, "ROOT", tmp_path)
+    now = 1_797_697_200.0
+    jd = tmp_path / "aio-m4-20m-v42"
+    (jd / "run").mkdir(parents=True)
+    (jd / "job.json").write_text(
+        json.dumps({
+            "name": "aio-m4-20m-v42",
+            "cmd": ["python3", "-u", "-m", "aio.m4.train", "--out", "{run}", "--iters", "12000"],
+            "starts": [{"time": now - 600}],
+        }),
+        encoding="utf-8",
+    )
+    mp = jd / "run" / "metrics.jsonl"
+    mp.write_text(
+        json.dumps({"step": 100, "elapsed_s": 500.0}) + "\n"
+        + json.dumps({"step": 110, "elapsed_s": 550.0}) + "\n",
+        encoding="utf-8",
+    )
+    os.utime(mp, (now - 10, now - 10))
+    c = ts.collect(now=now)
+    assert len(c["runs"]) == 1
+    r = c["runs"][0]
+    assert r["state"] == "running"
+    assert r["rows"] == 110
+    assert r["total"] == 12000
+    assert abs(r["t_row"] - 5.0) < 1e-6
+    assert r["eta"] is not None
+
+    rec_quiet = {
+        "job": "AIO-M.4.60M.DirectRL-v42-s871",
+        "spec": {"cmd": ["python", "-m", "aio.m4.train", "--iters", "12000"], "started": now - 1800},
+        "running": True,
+        "quiet_hours": True,
+        "proc_started": now - 1800,
+        "metrics": [{"step": 300, "elapsed_s": 1500.0}, {"step": 310, "elapsed_s": 1550.0}],
+        "metrics_mtime": now - 60,
+    }
+    w = ts._worker_run_status("guomao", rec_quiet, keep_h=24.0, now=now)
+    assert w is not None and w["state"] == "quiet" and w["rows"] == 310 and w["total"] == 12000
