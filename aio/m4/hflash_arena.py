@@ -279,7 +279,9 @@ class HflashPretrainArena:
         self._cum_tgt_shift: torch.Tensor
         full_hist, spec_takeover, prior_takeover, dt_takeover = self._build_prehistory()
 
-        # Freeze static episode metadata (spec, prior, dt) at takeover so rollout == replay!
+        # Dynamic per-tick spec (CV zone bounds / weights / MV limits update on grade shifts,
+        # matching AIOM4PublicController per-tick spec encoding, #428); prior & dt remain static.
+        self.dynamic_spec: bool = True
         self.spec = spec_takeover.to(device=out_dev, dtype=torch.float32)
         self.prior = prior_takeover.to(device=out_dev, dtype=torch.float32)
         self.dt = dt_takeover.to(device=out_dev, dtype=torch.float32)
@@ -315,6 +317,7 @@ class HflashPretrainArena:
         cum_tgt_shift: torch.Tensor,
         prior_mask: Optional[torch.Tensor] = None,
         compute_static: bool = False,
+        compute_spec: bool = False,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -440,7 +443,7 @@ class HflashPretrainArena:
         spec_t: Optional[torch.Tensor] = None
         prior_t: Optional[torch.Tensor] = None
         dt_out: Optional[torch.Tensor] = None
-        if compute_static:
+        if compute_spec or compute_static:
             zone_w_eff = torch.where(cv_zone_w_t > 0.0, cv_zone_w_t, cv_priority)
             weight_cv = (
                 torch.where(
@@ -475,6 +478,7 @@ class HflashPretrainArena:
             spec_t = torch.nan_to_num(
                 torch.cat((spec_cv, spec_mv), dim=1), nan=0.0, posinf=16.0, neginf=-16.0
             )
+        if compute_static:
             prior_t = _build_prior(
                 cv_mask=cv_mask,
                 cv_is_dv=cv_is_dv,
@@ -925,7 +929,9 @@ class HflashPretrainArena:
         any_viol = ((max_viol > 1e-6) | bad) & (~dead_sim)
         econ_cost = torch.zeros_like(max_viol)
 
-        # Observe public state after step (NEVER mutate self.spec / self.prior / self.dt).
+        # Observe public state after step; update dynamic spec per tick to stay bit-aligned
+        # with AIOM4PublicController across grade shifts & zone bound changes (#428), while
+        # keeping static prior & dt immutable.
         obs_next = hflash_observe(
             self._batch,
             self._state,
@@ -944,7 +950,7 @@ class HflashPretrainArena:
             zmask_cv,
             rate_norm,
             _,
-            _,
+            spec_next,
             _,
             _,
         ) = self._encode_obs(
@@ -953,10 +959,13 @@ class HflashPretrainArena:
             is_cold_start=False,
             cum_tgt_shift=self._cum_tgt_shift,
             compute_static=False,
+            compute_spec=True,
         )
         self._cum_tgt_shift = torch.nan_to_num(cum_next, nan=0.0, posinf=0.0, neginf=0.0)
+        assert spec_next is not None
 
         self.snap = row_next.to(device=out_dev, dtype=f32)
+        self.spec = spec_next.to(device=out_dev, dtype=f32)
         self.y = val_norm.to(device=out_dev, dtype=f32)
         self.target = ref_cv.to(device=out_dev, dtype=f32)
         self.q = q_norm.to(device=out_dev, dtype=f32)

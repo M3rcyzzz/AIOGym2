@@ -111,6 +111,10 @@ def roll(
     mu0 = torch.empty_like(noise)
     scores = record.new_empty(ng, t, 7)
     extra = torch.zeros(ng, t, 3, device=dev, dtype=torch.float32)
+    dyn_spec = bool(getattr(env, "dynamic_spec", False))
+    spec_tape: Optional[torch.Tensor] = (
+        env.spec.new_empty(ng, t, c + m, env.spec.shape[-1]) if dyn_spec else None
+    )
 
     archive = getattr(env, "archive", None)
     if history == "empty" or baseline is not None:
@@ -133,6 +137,8 @@ def roll(
     mu = torch.zeros((ng, m), device=dev, dtype=record.dtype)
     a = torch.zeros((ng, m), device=dev, dtype=record.dtype)
     for tick in range(t):
+        if spec_tape is not None:
+            spec_tape[:, tick] = env.spec
         avail = env.mob * (~env.dead)[:, None]
         valid[:, tick] = avail
         if baseline is not None:
@@ -185,7 +191,7 @@ def roll(
         dt_nom=getattr(env, "dt_nom", None),
         episode_phys_s=getattr(env, "episode_phys_s", None),
         prior=env.prior,
-        spec=env.spec,
+        spec=spec_tape if spec_tape is not None else env.spec,
         groups=g,
         sigma=sigma_f,
         started_live=started_live,
@@ -342,7 +348,8 @@ def update(
         h = raw[i[:, None], start[:, None] + context_ix]
         ticks = start[:, None] + s_ix
         suffix = raw[i[:, None, None], ticks[:, :, None] + w + f_ix]
-        spec = ep["spec"][i][:, None].expand(-1, s, -1, -1)
+        ep_spec = ep["spec"]
+        spec = ep_spec[i[:, None], ticks] if ep_spec.ndim == 4 else ep_spec[i][:, None].expand(-1, s, -1, -1)
         fast = fast_inputs(suffix.flatten(0, 1), spec.flatten(0, 1), c).view(len(i), s, raw.shape[2], -1)
         with amp_mode(amp_on, dev):
             mu = fn(h, ep["dt"][i], ep["prior"][i], fast, None if archive is None else archive[i])
@@ -453,7 +460,8 @@ def shared_update(
         ticks = start[:, None] + s_ix
         h = tape[i[:, None], start[:, None] + w_ix]
         inputs = tape[i[:, None, None], ticks[:, :, None] + w + f_ix]
-        spec = ep["spec"][i][:, None].expand(-1, s, -1, -1)
+        ep_spec = ep["spec"]
+        spec = ep_spec[i[:, None], ticks] if ep_spec.ndim == 4 else ep_spec[i][:, None].expand(-1, s, -1, -1)
         fast = fast_inputs(inputs.flatten(0, 1), spec.flatten(0, 1), c).view(len(i), s, tape.shape[2], -1)
         with amp_mode(amp_on, dev):
             mu = fn(net, h, ep["dt"][i], ep["prior"][i], fast, leaf[i // g].to(anchor.dtype))

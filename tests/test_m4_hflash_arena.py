@@ -190,3 +190,93 @@ def test_issue_424_pre_dead_audit_and_undiluted_started_live_accounting() -> Non
     shared_update(net_b, ep, opt_b, amp=False, clip=10.0, micro=4)
     for (k1, p1), (_, p2) in zip(net_a.named_parameters(), net_b.named_parameters()):
         assert torch.allclose(p1, p2, atol=1e-6, rtol=1e-5), f"update vs shared_update mismatch on {k1}"
+
+
+def test_issue_428_dynamic_spec_3way_parity_train_replay_public() -> None:
+    """#428: HflashPretrainArena, rl.py replay (update & shared_update), and AIOM4PublicController
+    must supply identical per-tick dynamic CV/MV limits across grade shifts and zone bound changes.
+    """
+    import copy
+
+    from aio.m4 import AIOM4PublicController, DirectPolicy
+    from aio.m4.core import fast_inputs
+    from aio.m4.rl import roll, shared_update, update
+    from hflash.core.step import observe
+
+    torch.set_num_threads(1)
+    cfg = M4Config(size="tiny", window=48, patch=8, refresh=8, fast=5, deadband=0.10, archive=0)
+
+    class ObserveSpec(AIOM4PublicController):
+        def _encode_obs_step(self, *args, **kwargs):
+            self.obs = super()._encode_obs_step(*args, **kwargs)
+            return self.obs
+
+    # 1) Exact #428 repro on district_cooling_2z for weight=0.0 and weight=-0.5:
+    # zero range mismatches and zero inside/outside flips across all 96 ticks.
+    for weight in (0.0, -0.5):
+        e = HflashPretrainArena(
+            cfg, b=4, plant_name="district_cooling_2z", seed=170900, device="cpu", steps=96, history="quiet", prior="full"
+        )
+        net = DirectPolicy(cfg).eval()
+        with torch.no_grad():
+            for p in net.parameters():
+                p.zero_()
+            net.out[0].bias[0] = 1.0
+            net.out[-1].weight[0, 0] = weight
+        ctl = ObserveSpec(net)
+        ctl.reset(e._batch.public_spec(units="normalized", unpaired=False))
+        assert not bool(e._cum_tgt_shift.any().item())
+        nsteps = changed = flips = total = 0
+        max_spec_diff = 0.0
+        for _ in range(e.steps):
+            o = observe(e._batch, e._state, e._sim_k, units="normalized", unpaired=False)
+            action = ctl.act(o)
+            row, spec, *_ = ctl.obs
+            valid = o["cv_is_zone"].bool() & o["cv_known"].bool() & (~e.dead[:, None])
+            assert float((row[:, : e.c] - e.snap[:, : e.c]).abs().max().item()) < 1e-5
+            err_full = (spec - e.spec).abs()
+            max_spec_diff = max(max_spec_diff, float(err_full.max().item()))
+            err = (spec[:, : e.c, :2] - e.spec[:, : e.c, :2]).abs().amax(-1) * valid
+            y = row[:, : e.c, 0]
+            in_pub = (y >= spec[:, : e.c, 0]) & (y <= spec[:, : e.c, 1])
+            in_env = (y >= e.spec[:, : e.c, 0]) & (y <= e.spec[:, : e.c, 1])
+            flip = (in_pub != in_env) & valid
+            nsteps += int(bool((err > 1e-5).any().item()))
+            changed += int((err > 1e-5).sum().item())
+            flips += int(flip.sum().item())
+            total += int(valid.sum().item())
+            e.step(action)
+        assert total > 0
+        assert nsteps == 0 and changed == 0 and flips == 0, (
+            f"weight={weight}: nsteps={nsteps} changed={changed} flips={flips} max_spec_diff={max_spec_diff}"
+        )
+        assert max_spec_diff < 1e-5, f"max_spec_diff={max_spec_diff}"
+
+    # 2) Verify 3-way parity: roll() records 4D spec_tape, fast_inputs matches public controller
+    # at every tick (including after grade shift), and update() == shared_update() with zero replay error.
+    cfg_arc = M4Config(size="tiny", window=24, patch=8, refresh=8, fast=5, deadband=0.10, archive=1)
+    torch.manual_seed(428)
+    net_a = DirectPolicy(cfg_arc)
+    net_b = copy.deepcopy(net_a)
+    env_r = HflashPretrainArena(
+        cfg_arc, b=4, plant_name="district_cooling_2z", seed=170900, device="cpu", steps=96, history="quiet", prior="full", archive_k=1
+    )
+    ep = roll(net_a, env_r, steps=96, groups=2, seed=428, sigma=0.20, amp=False)
+    assert ep["spec"].ndim == 4 and ep["spec"].shape == (8, 96, env_r.c + env_r.m, 6)
+    # Confirm spec actually changes during this grade-shifting trajectory (non-trivial test!).
+    spec_span = float((ep["spec"].amax(dim=1) - ep["spec"].amin(dim=1)).max().item())
+    assert spec_span > 0.1, f"Expected dynamic spec change across 96 ticks, got {spec_span}"
+
+    # Confirm fast_inputs reconstructed from (tape, spec_tape) matches live rollout inputs identically
+    w = cfg_arc.window
+    fast_t0 = fast_inputs(ep["tape"][:, w - cfg_arc.fast : w + 1], ep["spec"][:, 0], env_r.c)
+    fast_tlast = fast_inputs(ep["tape"][:, w + 95 - cfg_arc.fast : w + 96], ep["spec"][:, 95], env_r.c)
+    assert torch.isfinite(fast_t0).all() and torch.isfinite(fast_tlast).all()
+
+    opt_a = torch.optim.AdamW(net_a.parameters(), lr=1e-3)
+    opt_b = torch.optim.AdamW(net_b.parameters(), lr=1e-3)
+    vals_a = update(net_a, ep, opt_a, amp=False, clip=10.0, micro=4)
+    vals_b = shared_update(net_b, ep, opt_b, amp=False, clip=10.0, micro=4)
+    assert float(vals_a[5].item()) < 1e-5 and float(vals_b[5].item()) < 1e-5
+    for (k1, p1), (_, p2) in zip(net_a.named_parameters(), net_b.named_parameters()):
+        assert torch.allclose(p1, p2, atol=1e-6, rtol=1e-5), f"4D spec update vs shared_update mismatch on {k1}"

@@ -622,14 +622,19 @@ def _extract_episode_metrics(ep: dict[str, Any], cfg: M4Config) -> dict[str, np.
     c = int(ep["prior"].shape[1])
     w = int(cfg.window)
     traj = ep["tape"][:, w + 1 : w + 1 + t_steps].detach().double().cpu()  # (B, T, C+M, 10)
-    spec = ep["spec"].detach().double().cpu()  # (B, C+M, 6)
+    spec = ep["spec"].detach().double().cpu()  # (B, C+M, 6) or (B, T, C+M, 6)
 
     y = traj[:, :, :c, 0]
     ref = traj[:, :, :c, 3]
     q_pos = traj[:, :, c:, 0]
-    lo = spec[:, None, :c, 0]
-    hi = spec[:, None, :c, 1]
-    tol = spec[:, None, :c, 2].clamp_min(1e-6)
+    if spec.ndim == 4:
+        lo = spec[:, :, :c, 0]
+        hi = spec[:, :, :c, 1]
+        tol = spec[:, :, :c, 2].clamp_min(1e-6)
+    else:
+        lo = spec[:, None, :c, 0]
+        hi = spec[:, None, :c, 1]
+        tol = spec[:, None, :c, 2].clamp_min(1e-6)
     live_mask = scores[:, :, 4] > 0.5  # (B, T)
     live_f = live_mask.double()
 
