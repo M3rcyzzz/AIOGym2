@@ -1002,3 +1002,56 @@ def test_issue_423_digest_physical_time_invariance_and_roll_dt_capture() -> None
     assert torch.allclose(d_explicit["J_per_phys_s"], d2["J_per_phys_s"], atol=1e-12)
     assert torch.allclose(d_explicit["viol_phys_s"], d2["viol_phys_s"], atol=1e-12)
     assert torch.allclose(d_explicit["recover_phys_s"], d2["recover_phys_s"], atol=1e-12)
+
+
+def test_issue_433_split_resume_exact_parity_and_eval_recipe_key(tmp_path: Path) -> None:
+    """#433: splitting with --stop-after (before, on, or after eval_every) must match an
+    uninterrupted run on eval steps, cvar_q activation, grad norms, best.pt, and final weights;
+    and changing eval_every/eval_batch/eval_steps must invalidate recipe_key on resume.
+    """
+    import pytest
+
+    torch.set_num_threads(1)
+    common = [
+        "--device", "cpu", "--threads", "1", "--size", "tiny", "--r-dim", "64",
+        "--grad-ckpt", "--archive", "2", "--noise-hold-choices", "1,2",
+        "--window", "32", "--patch", "8", "--refresh", "8", "--fast", "5", "--steps", "16",
+        "--fixed", "1x1", "--batch", "8", "--groups", "2", "--micro", "8",
+        "--iters", "4", "--save", "2", "--log", "2",
+        "--eval-every", "2", "--eval-batch", "2", "--eval-steps", "16",
+        "--shapes", "micro", "--seed", "123", "--shared",
+    ]
+
+    def _run_case(folder: Path, coef: float, split: int = 0):
+        if split:
+            train(parse_args(["--out", str(folder), "--cvar-coef", str(coef), *common, "--resume", "--stop-after", str(split)]))
+            train(parse_args(["--out", str(folder), "--cvar-coef", str(coef), *common, "--resume"]))
+        else:
+            train(parse_args(["--out", str(folder), "--cvar-coef", str(coef), *common]))
+        last_ck = torch.load(folder / "last.pt", map_location="cpu", weights_only=True)
+        best_ck = torch.load(folder / "best.pt", map_location="cpu", weights_only=True)
+        metrics = [json.loads(x) for x in (folder / "metrics.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
+        evals = [json.loads(x) for x in (folder / "eval_history.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
+        return last_ck, best_ck, metrics, evals
+
+    for coef in (0.25, 0.0):
+        full_last, full_best, full_m, full_ev = _run_case(tmp_path / f"full_{coef}", coef, split=0)
+        assert [x["step"] for x in full_ev] == [2, 4]
+        for split in (1, 2, 3):  # before, on, and after eval_every=2!
+            sp_last, sp_best, sp_m, sp_ev = _run_case(tmp_path / f"split_{coef}_{split}", coef, split=split)
+            assert [x["step"] for x in sp_ev] == [2, 4], f"coef={coef} split={split}"
+            assert [r.get("cvar_q") for r in sp_m] == [r.get("cvar_q") for r in full_m]
+            assert [r.get("grad_norm") for r in sp_m] == [r.get("grad_norm") for r in full_m]
+            assert sp_last["best_step"] == full_last["best_step"]
+            assert sp_last["recipe_key"] == full_last["recipe_key"]
+            max_best_diff = max(float((v - sp_best["policy"][k]).abs().max()) for k, v in full_best["policy"].items())
+            max_last_diff = max(float((v - sp_last["policy"][k]).abs().max()) for k, v in full_last["policy"].items())
+            assert max_best_diff == 0.0, f"coef={coef} split={split} max_best_diff={max_best_diff}"
+            assert max_last_diff == 0.0, f"coef={coef} split={split} max_last_diff={max_last_diff}"
+
+    # Changing eval_every / eval_batch / eval_steps must be detected by recipe_key on resume.
+    dir_chk = tmp_path / "eval_recipe_check"
+    train(parse_args(["--out", str(dir_chk), "--cvar-coef", "0.25", *common, "--resume", "--stop-after", "2"]))
+    for bad_flag in (["--eval-every", "4"], ["--eval-batch", "4"], ["--eval-steps", "8"]):
+        with pytest.raises(ValueError, match="Resume recipe mismatch"):
+            train(parse_args(["--out", str(dir_chk), "--cvar-coef", "0.25", *common, *bad_flag, "--resume"]))

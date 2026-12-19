@@ -922,9 +922,6 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
         "device",
         "threads",
         "strict_hw_key",
-        "eval_every",
-        "eval_batch",
-        "eval_steps",
         "grad_ckpt",
         "quiet_hours",
     }
@@ -1195,8 +1192,11 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
             row["cvar_q"] = round(float(active_cvar_q), 6)
         del ep, env
 
-        # Independent 6-pillar dev-val (never touches EVAL_CASES or Hflash frozen bench)
-        if a.eval_every > 0 and (i % a.eval_every == 0 or i == end):
+        # Independent 6-pillar dev-val (never touches EVAL_CASES or Hflash frozen bench).
+        # Trigger strictly on scheduled absolute steps or full planned `iters`, NEVER on an
+        # intermediate `--stop-after` split point `end < iters`, so split-resume preserves
+        # exact best.pt, eval schedule, cvar_q updates, and final weights (#433).
+        if a.eval_every > 0 and (i % a.eval_every == 0 or i == int(a.iters)):
             dev_summary = run_dev_val(
                 net,
                 cfg,

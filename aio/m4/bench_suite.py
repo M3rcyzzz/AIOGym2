@@ -1334,13 +1334,17 @@ def run_eval(a: argparse.Namespace) -> dict[str, Any]:
             )
             if case.task == "delay":
                 entry["note_416"] = "PairRig delay view='told' equals 'flat' (sign is already public); see delay_choice_* for decision-separating delay eval."
-            for view in ("right", "wrong", "flat", "told"):
+            pair_views: list[str] = ["right", "wrong", "flat", "told"]
+            if case.where == "archive":
+                pair_views.extend(["no_archive", "fast_suffix_only"])
+            for view in pair_views:
                 seed_metrics: dict[str, list[np.ndarray]] = {}
                 seed_pair_j: list[np.ndarray] = []
                 seed_dir: list[float] = []
                 seed_zero: list[float] = []
                 step_lat_ms_list: list[float] = []
                 for s_idx, net in enumerate(nets):
+                    base_view = "right" if view in ("no_archive", "fast_suffix_only") else view
                     env = PairRig(
                         cfg,
                         n=n_pairs,
@@ -1348,12 +1352,15 @@ def run_eval(a: argparse.Namespace) -> dict[str, Any]:
                         seed=case.seed,
                         task=case.task,
                         where=case.where,
-                        view=view,
+                        view=base_view,
                         device=dev,
                         lag_pair=case.lag_pair,
                     )
+                    if view == "no_archive":
+                        env.archive = None
+                    hist_mode_p = "empty" if view == "fast_suffix_only" else "truth"
                     t0_r = time.perf_counter()
-                    ep = roll(net, env, p_steps, 1, case.seed + 1, 0.0, amp=amp)
+                    ep = roll(net, env, p_steps, 1, case.seed + 1, 0.0, amp=amp, history=hist_mode_p)
                     dt_ms_step = (time.perf_counter() - t0_r) * 1e3 / max(1, p_steps * 2 * n_pairs)
                     step_lat_ms_list.append(dt_ms_step)
                     m_np = _extract_episode_metrics(ep, cfg)
@@ -1399,6 +1406,19 @@ def run_eval(a: argparse.Namespace) -> dict[str, Any]:
                 entry[f"primary_J_right_minus_{comp}"] = paired_bootstrap_summary(views_j["right"][0:1] - views_j[comp][0:1])
             entry["J_wrong_minus_flat"] = paired_bootstrap_summary(views_j["wrong"] - views_j["flat"])
             entry["primary_J_wrong_minus_flat"] = paired_bootstrap_summary(views_j["wrong"][0:1] - views_j["flat"][0:1])
+            if "no_archive" in views_j:
+                for comp in ("no_archive", "fast_suffix_only"):
+                    diff_arr = views_j["right"] - views_j[comp]
+                    entry[f"J_right_minus_{comp}"] = paired_bootstrap_summary(diff_arr)
+                    entry[f"primary_J_right_minus_{comp}"] = paired_bootstrap_summary(
+                        views_j["right"][0:1] - views_j[comp][0:1]
+                    )
+                    entry[f"right_wins_vs_{comp}"] = dict(
+                        wins=int((diff_arr[0] < -1e-6).sum()),
+                        n_pairs=int(diff_arr.shape[1]),
+                        win_rate=round(float((diff_arr[0] < -1e-6).mean()), 6),
+                    )
+                entry["J_flat_minus_no_archive"] = paired_bootstrap_summary(views_j["flat"] - views_j["no_archive"])
             paired_summary[case.name] = entry
             pillar_records.setdefault(p_canon, []).append(
                 dict(case=case.name, kind="pair", stats=entry["views"]["right"], vs_pi=None, vs_pi_budget=None)
@@ -1494,7 +1514,10 @@ def run_eval(a: argparse.Namespace) -> dict[str, Any]:
             )
 
             pre_fb_t = min(p_steps, t_first_disc)
-            for view in ("right", "wrong", "flat", "told"):
+            dc_view_list: list[str] = ["right", "wrong", "flat", "told"]
+            if case.where == "archive":
+                dc_view_list.extend(["no_archive", "fast_suffix_only"])
+            for view in dc_view_list:
                 seed_metrics = {}
                 seed_pair_j = []
                 seed_pre_fb_sep: list[float] = []
@@ -1506,11 +1529,15 @@ def run_eval(a: argparse.Namespace) -> dict[str, Any]:
                 seed_cmd_pre_fb: list[np.ndarray] = []
                 step_lat_ms_list = []
                 for s_idx, net in enumerate(nets):
+                    base_view = "right" if view in ("no_archive", "fast_suffix_only") else view
                     env = rig_cls(
-                        cfg, n=n_pairs, steps=p_steps, seed=case.seed, where=case.where, view=view, device=dev, lag_pair=case.lag_pair
+                        cfg, n=n_pairs, steps=p_steps, seed=case.seed, where=case.where, view=base_view, device=dev, lag_pair=case.lag_pair
                     )
+                    if view == "no_archive":
+                        env.archive = None
+                    hist_mode_dc = "empty" if view == "fast_suffix_only" else "truth"
                     t0_r = time.perf_counter()
-                    ep = roll(net, env, p_steps, 1, case.seed + 1, 0.0, amp=amp)
+                    ep = roll(net, env, p_steps, 1, case.seed + 1, 0.0, amp=amp, history=hist_mode_dc)
                     dt_ms_step = (time.perf_counter() - t0_r) * 1e3 / max(1, p_steps * 2 * n_pairs)
                     step_lat_ms_list.append(dt_ms_step)
                     m_np = _extract_episode_metrics(ep, cfg)
@@ -1578,8 +1605,11 @@ def run_eval(a: argparse.Namespace) -> dict[str, Any]:
                 v_stats["mv1_separation_gap"] = round(float(np.mean(seed_mv1_slow) - np.mean(seed_mv1_fast)), 6)
                 entry_dc["views"][view] = v_stats
 
-            # Pre-feedback swap/empty action-shift diagnostics (ticks 0..t_first_disc-1; #426)
-            for tag_d, comp_v in (("pre_feedback_swap_delta", "wrong"), ("pre_feedback_flat_delta", "flat")):
+            # Pre-feedback swap/flat/no_archive action-shift diagnostics (ticks 0..t_first_disc-1; #426, #434)
+            delta_pairs = [("pre_feedback_swap_delta", "wrong"), ("pre_feedback_flat_delta", "flat")]
+            if "no_archive" in cmd_pre_fb_by_view:
+                delta_pairs.append(("pre_feedback_no_archive_delta", "no_archive"))
+            for tag_d, comp_v in delta_pairs:
                 diff_cmd = np.abs(cmd_pre_fb_by_view["right"] - cmd_pre_fb_by_view[comp_v])
                 diff_p = diff_cmd[0]
                 entry_dc[tag_d] = dict(
@@ -1595,6 +1625,33 @@ def run_eval(a: argparse.Namespace) -> dict[str, Any]:
                 entry_dc[f"J_right_minus_{comp}"] = paired_bootstrap_summary(views_j_dc["right"] - views_j_dc[comp])
                 entry_dc[f"primary_J_right_minus_{comp}"] = paired_bootstrap_summary(
                     views_j_dc["right"][0:1] - views_j_dc[comp][0:1]
+                )
+            if "no_archive" in views_j_dc:
+                for comp in ("no_archive", "fast_suffix_only"):
+                    diff_arr = views_j_dc["right"] - views_j_dc[comp]
+                    entry_dc[f"J_right_minus_{comp}"] = paired_bootstrap_summary(diff_arr)
+                    entry_dc[f"primary_J_right_minus_{comp}"] = paired_bootstrap_summary(
+                        views_j_dc["right"][0:1] - views_j_dc[comp][0:1]
+                    )
+                    entry_dc[f"right_wins_vs_{comp}"] = dict(
+                        wins=int((diff_arr[0] < -1e-6).sum()),
+                        n_pairs=int(diff_arr.shape[1]),
+                        win_rate=round(float((diff_arr[0] < -1e-6).mean()), 6),
+                    )
+                entry_dc["J_flat_minus_no_archive"] = paired_bootstrap_summary(
+                    views_j_dc["flat"] - views_j_dc["no_archive"]
+                )
+                entry_dc["archive_utility"] = dict(
+                    action_changed_vs_no_archive=entry_dc["pre_feedback_no_archive_delta"]["primary_mean_abs_cmd_delta"],
+                    action_changed_vs_swap=entry_dc["pre_feedback_swap_delta"]["primary_mean_abs_cmd_delta"],
+                    direction_pre_feedback_right=entry_dc["views"]["right"]["primary_pre_feedback_separation"],
+                    direction_pre_feedback_no_archive=entry_dc["views"]["no_archive"]["primary_pre_feedback_separation"],
+                    J_right_minus_no_archive=entry_dc["primary_J_right_minus_no_archive"]["delta"],
+                    right_wins_vs_no_archive=entry_dc["right_wins_vs_no_archive"],
+                    travel_right_minus_no_archive=round(
+                        float(entry_dc["views"]["right"]["travel"] - entry_dc["views"]["no_archive"]["travel"]), 6
+                    ),
+                    uninformative_flat_misuse_minus_no_archive=entry_dc["J_flat_minus_no_archive"]["delta"],
                 )
             entry_dc["J_wrong_minus_flat"] = paired_bootstrap_summary(views_j_dc["wrong"] - views_j_dc["flat"])
             entry_dc["primary_J_wrong_minus_flat"] = paired_bootstrap_summary(
@@ -3316,9 +3373,16 @@ def _audit_delay_rig_handover(
         )
         del e_probe
 
-        for view in ("right", "wrong", "flat"):
-            e_dc = rig_cls(cfg, n=pair_n, steps=pair_steps, seed=dc_seed, where=dc_where, view=view, device=dev)
-            r_dc = _roll_handover_order(net, e_dc, pair_steps, history_mode="truth", amp=amp, enable_handback=True)
+        ho_views: list[str] = ["right", "wrong", "flat"]
+        if dc_where == "archive":
+            ho_views.extend(["no_archive", "fast_suffix_only"])
+        for view in ho_views:
+            base_view = "right" if view in ("no_archive", "fast_suffix_only") else view
+            e_dc = rig_cls(cfg, n=pair_n, steps=pair_steps, seed=dc_seed, where=dc_where, view=base_view, device=dev)
+            if view == "no_archive":
+                e_dc.archive = None
+            h_mode = "empty" if view == "fast_suffix_only" else "truth"
+            r_dc = _roll_handover_order(net, e_dc, pair_steps, history_mode=h_mode, amp=amp, enable_handback=True)
             dc_views[view] = r_dc["J"].reshape(pair_n, 2).mean(axis=1)
             cmd_pre_fb_views[view] = r_dc["cmd_hist"][:, :pre_fb_t, :].detach().cpu().numpy().astype(np.float64)
             u1_fb = r_dc["u1_abs"][:, : max(1, pre_fb_t)].mean(axis=1)
@@ -3330,6 +3394,8 @@ def _audit_delay_rig_handover(
                 tail10=tail10_mean(r_dc["J"]),
                 travel=round(float(r_dc["travel"].mean()), 5),
                 econ_cost=round(float(r_dc["econ_cost"].mean()), 6),
+                hard_viol_trips=int(r_dc["hard_viol_trip"].sum()),
+                rejected_or_handback_pct=round(float((r_dc["rejected"] | r_dc["handed_back"]).mean() * 100.0), 3),
                 pre_feedback_separation=pre_fb_sep,
                 pre_deadline_backup_alloc=pre_dl_alloc,
                 right_direction=pre_dl_alloc,
@@ -3338,7 +3404,10 @@ def _audit_delay_rig_handover(
                 mv1_pre_feedback_gap=round(float(u1_fb[1::2].mean() - u1_fb[::2].mean()), 6),
             )
 
-        for tag_d, comp_v in (("pre_feedback_swap_delta", "wrong"), ("pre_feedback_flat_delta", "flat")):
+        ho_deltas = [("pre_feedback_swap_delta", "wrong"), ("pre_feedback_flat_delta", "flat")]
+        if "no_archive" in cmd_pre_fb_views:
+            ho_deltas.append(("pre_feedback_no_archive_delta", "no_archive"))
+        for tag_d, comp_v in ho_deltas:
             diff_c = np.abs(cmd_pre_fb_views["right"] - cmd_pre_fb_views[comp_v])
             dc_entry[tag_d] = dict(
                 mean_abs_cmd_delta=round(float(diff_c.mean()), 6),
@@ -3425,6 +3494,30 @@ def _audit_delay_rig_handover(
         )
         dc_entry["J_right_minus_wrong"] = paired_bootstrap_summary(dc_views["right"] - dc_views["wrong"])
         dc_entry["J_right_minus_flat"] = paired_bootstrap_summary(dc_views["right"] - dc_views["flat"])
+        if "no_archive" in dc_views:
+            diff_k0 = dc_views["right"] - dc_views["no_archive"]
+            diff_fs = dc_views["right"] - dc_views["fast_suffix_only"]
+            dc_entry["baselines"]["no_archive_J"] = dc_entry["views"]["no_archive"]["J_full_shift"]
+            dc_entry["J_right_minus_no_archive"] = paired_bootstrap_summary(diff_k0)
+            dc_entry["J_right_minus_fast_suffix_only"] = paired_bootstrap_summary(diff_fs)
+            dc_entry["J_flat_minus_no_archive"] = paired_bootstrap_summary(dc_views["flat"] - dc_views["no_archive"])
+            dc_entry["right_wins_vs_no_archive"] = dict(
+                wins=int((diff_k0 < -1e-6).sum()),
+                n_pairs=int(pair_n),
+                win_rate=round(float((diff_k0 < -1e-6).mean()), 6),
+            )
+            dc_entry["archive_utility"] = dict(
+                action_changed_vs_no_archive=dc_entry["pre_feedback_no_archive_delta"]["mean_abs_cmd_delta"],
+                action_changed_vs_swap=dc_entry["pre_feedback_swap_delta"]["mean_abs_cmd_delta"],
+                direction_pre_feedback_right=dc_entry["views"]["right"]["pre_feedback_separation"],
+                direction_pre_feedback_no_archive=dc_entry["views"]["no_archive"]["pre_feedback_separation"],
+                J_right_minus_no_archive=dc_entry["J_right_minus_no_archive"]["delta"],
+                right_wins_vs_no_archive=dc_entry["right_wins_vs_no_archive"],
+                travel_right_minus_no_archive=round(
+                    float(dc_entry["views"]["right"]["travel"] - dc_entry["views"]["no_archive"]["travel"]), 5
+                ),
+                uninformative_flat_misuse_minus_no_archive=dc_entry["J_flat_minus_no_archive"]["delta"],
+            )
         dc_entry["J_right_minus_cum_gain"] = paired_bootstrap_summary(dc_views["right"] - cg_pair_j)
         dc_entry["J_right_minus_feedback_only"] = paired_bootstrap_summary(dc_views["right"] - fb_pair_j)
         dc_entry["J_right_minus_delay_aware_heuristic"] = paired_bootstrap_summary(dc_views["right"] - heur_pair_j)

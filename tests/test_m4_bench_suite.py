@@ -810,3 +810,73 @@ def test_issue_426_427_handover_audit_paired_grid_honest_bounds_and_delay_commit
             assert dh["pre_feedback_separation"] == 1.0
             if key_rig == "delay_commit":
                 assert dh["J"] < fb["J"] * 0.70
+
+
+def test_issue_434_no_archive_k0_comparator_and_counterexample(tmp_path: Path) -> None:
+    """#434: Archive audits in both `eval` and `handover-audit` must include K=0 (`no_archive`)
+    side-by-side with `right`, `wrong`, `flat`, and `fast_suffix_only`, catching cases where
+    true archive beats wrong/flat/fast_suffix_only while still losing to K=0 (`no_archive`).
+    """
+    import dataclasses
+
+    from aio.m4.bench_suite import _audit_delay_rig_handover, build_parser, run_eval
+    from aio.m4.core import DirectPolicy, M4Config
+    from aio.m4.eval_envs import DelayCommitRig
+
+    torch.set_num_threads(1)
+    # Exact #434 counterexample policy: tiny, window=128, archive=1, deadband=0.0, seed=9
+    cfg = M4Config(size="tiny", window=128, patch=8, refresh=8, fast=5, deadband=0.0, archive=1)
+    torch.manual_seed(9)
+    net = DirectPolicy(cfg).eval()
+    with torch.no_grad():
+        net.out[-1].weight.normal_(0.0, 0.2)
+
+    # 1) Verify across the exact 4 seeds (20314, 50144, 40809, 7759) that handover audit's
+    # `no_archive` (K=0) arm catches `right` beating wrong/flat/fast_suffix_only while losing to K=0!
+    wins_vs_k0 = 0
+    wins_vs_wrong = 0
+    wins_vs_flat = 0
+    wins_vs_fast = 0
+    total_pairs = 0
+    for s in (20314, 50144, 40809, 7759):
+        res = _audit_delay_rig_handover(
+            DelayCommitRig, net, cfg, pair_n=16, pair_steps=48, seed_recent=s, seed_archive=s, dev="cpu", amp=False
+        )
+        arc = res["archive"]
+        assert set(arc["views"].keys()) == {"right", "wrong", "flat", "no_archive", "fast_suffix_only"}
+        assert "J_right_minus_no_archive" in arc
+        assert "J_right_minus_fast_suffix_only" in arc
+        assert "J_flat_minus_no_archive" in arc
+        assert "pre_feedback_no_archive_delta" in arc
+        assert "archive_utility" in arc
+        assert arc["baselines"]["no_archive_J"] == arc["views"]["no_archive"]["J_full_shift"]
+        wins_vs_k0 += arc["right_wins_vs_no_archive"]["wins"]
+        total_pairs += arc["right_wins_vs_no_archive"]["n_pairs"]
+        if arc["J_right_minus_wrong"]["delta"] < -1e-6:
+            wins_vs_wrong += 1
+        if arc["J_right_minus_flat"]["delta"] < -1e-6:
+            wins_vs_flat += 1
+        if arc["J_right_minus_fast_suffix_only"]["delta"] < -1e-6:
+            wins_vs_fast += 1
+    assert total_pairs == 64
+    assert wins_vs_wrong == 4 and wins_vs_flat == 4 and wins_vs_fast == 4
+    assert wins_vs_k0 == 0, f"Expected K=0 counterexample to reveal 0/64 archive wins, got {wins_vs_k0}/64"
+
+    # 2) Verify `eval` CLI exposes `no_archive` & `archive_utility` on both PairRig archive and DelayCommitRig archive.
+    ck = tmp_path / "seed9.pt"
+    torch.save(dict(config=dataclasses.asdict(cfg), policy=net.state_dict()), ck)
+    out_dir = tmp_path / "eval_out"
+    args = build_parser().parse_args([
+        "eval", "--actor", str(ck), "--out", str(out_dir), "--device", "cpu",
+        "--only", "pair_sign_archive,delay_commit_archive",
+        "--pair-n", "4", "--pair-steps", "48", "--skip-pi", "--skip-latency",
+    ])
+    rep = run_eval(args)
+    paired = rep["paired"]
+    for cname in ("pair_sign_archive", "delay_commit_archive"):
+        c = paired[cname]
+        assert "no_archive" in c["views"] and "fast_suffix_only" in c["views"]
+        assert "J_right_minus_no_archive" in c and "primary_J_right_minus_no_archive" in c
+        assert "J_flat_minus_no_archive" in c and "right_wins_vs_no_archive" in c
+    assert "archive_utility" in paired["delay_commit_archive"]
+    assert "pre_feedback_no_archive_delta" in paired["delay_commit_archive"]
