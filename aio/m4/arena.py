@@ -1703,6 +1703,9 @@ class ArchiveOrderShiftEnv:
         return cost, metrics
 
 
+WORK_ORDER_MODES: tuple[str, ...] = ("soft_tradeoff", "strict_delivery", "mixed")
+
+
 class CrossLoopHeaderEnv:
     """Vectorized sparse-graph 2-hop cross-loop training arena (#477).
 
@@ -1726,9 +1729,14 @@ class CrossLoopHeaderEnv:
         device: Any = "cpu",
         steps: int = 48,
         archive_k: Optional[int] = None,
+        work_order: str = "mixed",
     ) -> None:
         if int(b) < 1 or int(n_branches) < 2 or int(steps) < 8:
             raise ValueError("CrossLoopHeaderEnv requires b >= 1, n_branches >= 2, steps >= 8")
+        wo = str(work_order).strip().lower()
+        if wo not in WORK_ORDER_MODES:
+            raise ValueError(f"work_order must be one of {WORK_ORDER_MODES}, got {work_order!r}")
+        self.work_order_mode = wo
         win = int(cfg.window)
         k_arc = max(1, int(getattr(cfg, "archive", 1))) if archive_k is None else int(archive_k)
         dev = torch.device(device)
@@ -1788,10 +1796,21 @@ class CrossLoopHeaderEnv:
         pr[:, :, :, 2] = 1.0  # confirmed zeros on all non-adjacent sparse edges
         self.prior = pr
 
+        if wo == "strict_delivery":
+            self.strict_delivery = torch.ones(self.b, device=dev, dtype=torch.bool)
+        elif wo == "soft_tradeoff":
+            self.strict_delivery = torch.zeros(self.b, device=dev, dtype=torch.bool)
+        else:
+            # Separate sub-generator preserves exact plant RNG stream across work-order modes (#482).
+            g_ord = torch.Generator(device=dev).manual_seed(int(seed) ^ 0x51A70482)
+            self.strict_delivery = torch.rand(self.b, generator=g_ord, device=dev) < 0.5
+
         z_c = z(self.b, self.c_ctrl)
         z_d = z(self.b, 1)
         z_m = z(self.b, self.m)
-        cv_spec = torch.stack((z_c - 1.0, z_c + 1.0, z_c + 0.02, z_c + 1.0, z_c, z_c), dim=-1)
+        strict_col = self.strict_delivery.float()[:, None].expand(-1, self.c_ctrl)
+        # spec_cv[..., 5] exposes the visible work-order clause (0.0=soft_tradeoff, 1.0=strict_delivery).
+        cv_spec = torch.stack((z_c - 1.0, z_c + 1.0, z_c + 0.02, z_c + 1.0, z_c, strict_col), dim=-1)
         dv_spec = torch.stack((z_d - 1.0, z_d + 1.0, z_d + 0.05, z_d, z_d, z_d), dim=-1)
         mv_spec = torch.stack((z_m - 1.0, z_m + 1.0, self.rate, z_m + 0.02, z_m, z_m), dim=-1)
         self.spec = torch.cat((cv_spec, dv_spec, mv_spec), dim=1)
@@ -1853,6 +1872,7 @@ class CrossLoopHeaderEnv:
 
         self.q = self.q_trace[:, :, self._buf_pad + self.w - 1].clone()
         self.snap = full_hist[:, -1].clone()
+        self.started_in_band = (self.snap[:, : self.c_ctrl, 0].abs() <= 0.02 + 1e-7).all(dim=1)
         self.time = 0
         self.dead = torch.zeros(self.b, device=dev, dtype=torch.bool)
         self.mob = torch.ones((self.b, self.m), device=dev, dtype=torch.float32)
@@ -1901,12 +1921,23 @@ class CrossLoopHeaderEnv:
         y_next = 0.8 * self.z_trace[:, :, self._buf_pad + abs_k] + 0.2 * self.z_trace[:, :, self._buf_pad + abs_k - 1]
         tol = self.spec[:, : self.c_ctrl, 2]
         oob_excess = (y_next.abs() - tol).relu()
+        oob_any = (y_next.abs() > tol + 1e-7).any(dim=1)
         peak_viol = (y_next.abs() - 1.0).relu().amax(dim=1)
         any_trip = (y_next.abs() > 2.0).any(dim=1)
+        # Strict delivery surcharge applies ONLY when the visible work-order clause requires
+        # mandatory delivery (`spec_cv[..., 5] == 1.0`) AND the unit is identifiable and arrived
+        # in-band at handover (#482). Never escalates product-band excursion into a plant trip.
+        strict_enforced = (self.strict_delivery & self.has_archive_pulse & self.started_in_band).float()
+        strict_pen = strict_enforced * (
+            0.04 * oob_any.float()
+            + 20.0 * oob_excess.mean(dim=1)
+            + 200.0 * oob_excess.square().mean(dim=1)
+        )
         op_term = (
             y_next.square().mean(dim=1)
             + 4.0 * oob_excess.square().mean(dim=1)
             + 4.0 * peak_viol.square()
+            + strict_pen
             + 0.02 * (travel / self.rate).square().mean(dim=1)
             + 0.01 * (travel / self.rate).mean(dim=1)
         ) * live
@@ -2198,6 +2229,7 @@ def sample_ticket(
                 n_branches=n_br,
                 m=1 + n_br,
                 regime="cross_loop_sparse",
+                work_order="mixed",
                 prior="full",
                 history="randomized_branch_archive",
                 seed=env_seed,
@@ -2354,6 +2386,7 @@ def sample_ticket(
                 n_branches=n_br,
                 m=1 + n_br,
                 regime="cross_loop_sparse",
+                work_order="mixed",
                 prior="full",
                 history="randomized_branch_archive",
                 seed=env_seed,
@@ -2598,6 +2631,7 @@ def build_env(
             device=device,
             steps=int(steps),
             archive_k=max(1, k_arc),
+            work_order=str(desc.get("work_order", "mixed")),
         )
 
     if family == "archive_order_shift":

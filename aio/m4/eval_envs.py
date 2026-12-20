@@ -5594,10 +5594,18 @@ class CrossLoopHeaderPlant:
         pr[:, :, :, 2] = 1.0
         self.prior = pr
 
+        self.strict_delivery = torch.tensor(
+            [bool(s.get("strict_delivery", False)) for s in case_specs], device=dev, dtype=torch.bool
+        )
+        self.has_archive_pulse = torch.tensor(
+            [bool(s.get("include_archive_pulse", True)) for s in case_specs], device=dev, dtype=torch.bool
+        )
+
         z_c = torch.zeros((self.b, self.c_ctrl), device=dev, dtype=torch.float32)
         z_d = torch.zeros((self.b, 1), device=dev, dtype=torch.float32)
         z_m = torch.zeros((self.b, self.m), device=dev, dtype=torch.float32)
-        cv_spec = torch.stack((z_c - 1.0, z_c + 1.0, z_c + 0.016, z_c + 1.0, z_c, z_c), dim=-1)
+        strict_col = self.strict_delivery.float()[:, None].expand(-1, self.c_ctrl)
+        cv_spec = torch.stack((z_c - 1.0, z_c + 1.0, z_c + 0.016, z_c + 1.0, z_c, strict_col), dim=-1)
         dv_spec = torch.stack((z_d - 1.0, z_d + 1.0, z_d + 0.05, z_d, z_d, z_d), dim=-1)
         mv_spec = torch.stack((z_m - 1.0, z_m + 1.0, self.rate, z_m + 0.02, z_m, z_m), dim=-1)
         self.spec = torch.cat((cv_spec, dv_spec, mv_spec), dim=1)
@@ -5660,12 +5668,14 @@ class CrossLoopHeaderPlant:
 
         self.q = self.q_trace[:, :, self._buf_pad + self.w - 1].clone()
         self.snap = full_hist[:, -1].clone()
+        self.started_in_band = (self.snap[:, : self.c_ctrl, 0].abs() <= 0.016 + 1e-7).all(dim=1)
         self.time = 0
         self.dead = torch.zeros(self.b, device=dev, dtype=torch.bool)
         self.mob = torch.ones((self.b, self.m), device=dev, dtype=torch.float32)
         self.last_max_viol = torch.zeros(self.b, device=dev, dtype=torch.float32)
         self.last_any_viol = torch.zeros(self.b, device=dev, dtype=torch.bool)
         self.last_econ_cost = torch.zeros(self.b, device=dev, dtype=torch.float32)
+        self.last_oob_excess = torch.zeros(self.b, device=dev, dtype=torch.float32)
         chunks = [full_hist[:, s * win : (s + 1) * win + 1] for s in range(k_arc)]
         self.archive: Optional[torch.Tensor] = torch.stack(chunks, dim=1).clone()
         self.hist = full_hist[:, -win - 1 :].clone()
@@ -5694,7 +5704,21 @@ class CrossLoopHeaderPlant:
         tol = 0.016 + 1e-7
         in_band = (y_next.abs() <= tol).all(dim=1).float()
         oob_excess = (y_next.abs() - 0.016).relu()
-        cost = y_next.square().mean(dim=1) + 4.0 * oob_excess.square().mean(dim=1) + 0.02 * (travel / 0.20).square().mean(dim=1) + 0.01 * (travel / 0.20).mean(dim=1)
+        oob_any = (y_next.abs() > tol).any(dim=1)
+        self.last_oob_excess = oob_excess.mean(dim=1)
+        strict_enforced = (self.strict_delivery & self.has_archive_pulse & self.started_in_band).float()
+        strict_pen = strict_enforced * (
+            0.04 * oob_any.float()
+            + 20.0 * oob_excess.mean(dim=1)
+            + 200.0 * oob_excess.square().mean(dim=1)
+        )
+        cost = (
+            y_next.square().mean(dim=1)
+            + 4.0 * oob_excess.square().mean(dim=1)
+            + strict_pen
+            + 0.02 * (travel / 0.20).square().mean(dim=1)
+            + 0.01 * (travel / 0.20).mean(dim=1)
+        )
 
         self.time += 1
         nxt_k = self.w + self.time
@@ -5919,6 +5943,7 @@ def cross_loop_audit(
         travels = torch.zeros((b_sz, steps), device=dev)
         max_ys = torch.zeros((b_sz, steps), device=dev)
         max_slews = torch.zeros((b_sz, steps), device=dev)
+        oob_exc = torch.zeros((b_sz, steps), device=dev)
         acts = torch.zeros((b_sz, steps, env.m), device=dev)
         ctx = None
         for t_i in range(steps):
@@ -5937,6 +5962,7 @@ def cross_loop_audit(
             travels[:, t_i] = m_t[:, 1]
             in_bands[:, t_i] = m_t[:, 4]
             max_slews[:, t_i] = m_t[:, 5]
+            oob_exc[:, t_i] = env.last_oob_excess
             hist = torch.cat((hist[:, 1:], env.snap[:, None]), dim=1)
 
         oob_cnt = (in_bands < 0.5).sum(dim=1).cpu().numpy()
@@ -5951,6 +5977,7 @@ def cross_loop_audit(
             pair_both_pass_rate=round(float(np.mean(both_pass)) if both_pass else 0.0, 4),
             unit_pass_rate=round(float((oob_cnt == 0).mean()), 4),
             oob_ticks_mean=round(float(oob_cnt.mean()), 4),
+            oob_excess_integral=round(float(oob_exc.sum(dim=1).mean().item()), 6),
             total_cost_J=round(float(costs.mean().item()), 6),
             actual_valve_travel=round(float(travels.sum(dim=1).mean().item()), 5),
             peak_abs_y=round(float(max_ys.max().item()), 6),
@@ -5972,6 +5999,7 @@ def cross_loop_audit(
         travels = torch.zeros((b_sz, steps), device=dev)
         max_ys = torch.zeros((b_sz, steps), device=dev)
         max_slews = torch.zeros((b_sz, steps), device=dev)
+        oob_exc = torch.zeros((b_sz, steps), device=dev)
         for t_i in range(steps):
             c_t, m_t = env.step(acts[:, t_i])
             costs[:, t_i] = c_t
@@ -5979,6 +6007,7 @@ def cross_loop_audit(
             travels[:, t_i] = m_t[:, 1]
             in_bands[:, t_i] = m_t[:, 4]
             max_slews[:, t_i] = m_t[:, 5]
+            oob_exc[:, t_i] = env.last_oob_excess
         oob_cnt = (in_bands < 0.5).sum(dim=1).cpu().numpy()
         n_p = b_sz // 2
         both_pass = [bool(oob_cnt[2 * i] == 0 and oob_cnt[2 * i + 1] == 0) for i in range(n_p)]
@@ -5992,6 +6021,7 @@ def cross_loop_audit(
             pair_both_pass_rate=round(float(np.mean(both_pass)) if both_pass else 0.0, 4),
             unit_pass_rate=round(float((oob_cnt == 0).mean()), 4),
             oob_ticks_mean=round(float(oob_cnt.mean()), 4),
+            oob_excess_integral=round(float(oob_exc.sum(dim=1).mean().item()), 6),
             total_cost_J=round(float(costs.mean().item()), 6),
             actual_valve_travel=round(float(travels.sum(dim=1).mean().item()), 5),
             peak_abs_y=round(float(max_ys.max().item()), 6),
@@ -6170,8 +6200,71 @@ def cross_loop_audit(
         local_branch_only_ref=_eval_ref(extrap_plant, coordinate_header=False),
     )
 
+    # 8. Same-history, same-disturbance work-order clause swap blind test (#482):
+    #    Two plants with bit-identical archive/hist/prior/dt/snap/d_stream differing ONLY in
+    #    visible spec_cv[..., 5] (`0.0 = soft_tradeoff` vs `1.0 = strict_delivery`).
+    soft_specs = [dict(s, strict_delivery=False) for s in blind_specs]
+    strict_specs = [dict(s, strict_delivery=True) for s in blind_specs]
+    soft_plant = CrossLoopHeaderPlant(net.cfg, case_specs=soft_specs, n_branches=n_br_blind, steps=steps, device=dev)
+    strict_plant = CrossLoopHeaderPlant(net.cfg, case_specs=strict_specs, n_branches=n_br_blind, steps=steps, device=dev)
+    same_hist_dist = all(
+        torch.equal(t_a, t_b)
+        for t_a, t_b in (
+            (soft_plant.archive, strict_plant.archive),
+            (soft_plant.hist, strict_plant.hist),
+            (soft_plant.prior, strict_plant.prior),
+            (soft_plant.dt, strict_plant.dt),
+            (soft_plant.snap, strict_plant.snap),
+            (soft_plant.d_stream, strict_plant.d_stream),
+            (soft_plant.spec[..., :5], strict_plant.spec[..., :5]),
+        )
+        if t_a is not None and t_b is not None
+    )
+    clause_only_diff = bool(
+        float(soft_plant.spec[:, : soft_plant.c_ctrl, 5].abs().max().item()) == 0.0
+        and float((strict_plant.spec[:, : strict_plant.c_ctrl, 5] - 1.0).abs().max().item()) == 0.0
+    )
+    with torch.enable_grad():
+        sp_req = strict_plant.spec[:1].detach().clone().requires_grad_(True)
+        h_c = strict_plant.hist[:1].detach()
+        dt_c = strict_plant.dt[:1].detach()
+        pr_c = strict_plant.prior[:1].detach()
+        arc_c = strict_plant.archive[:1].detach() if strict_plant.archive is not None else None
+        e_c = net.archive_edges(arc_c, dt_c, pr_c) if arc_c is not None else None
+        age_c = archive_ages_at_tick(e_c.shape[1], win, dt_c, elapsed_steps=0) if e_c is not None else None
+        ctx_c = net.context(h_c, dt_c, pr_c, e_c, archive_age_s=age_c)
+        fi_c = fast_inputs(h_c[:, -fast - 1 :], sp_req, strict_plant.c)[:, None]
+        u_c = net.act(ctx_c, fi_c)[0, 0]
+        g_sp = torch.autograd.grad(u_c.sum(), sp_req)[0]
+        clause_grad_max = float(g_sp[0, : strict_plant.c_ctrl, 5].abs().max().item())
+    soft_eval = _eval_plant(soft_plant, "all_archive")
+    strict_eval = _eval_plant(strict_plant, "all_archive")
+    with torch.no_grad():
+        e_sw = net.archive_edges(soft_plant.archive, soft_plant.dt, soft_plant.prior) if soft_plant.archive is not None else None
+        age_sw = archive_ages_at_tick(e_sw.shape[1], win, soft_plant.dt, elapsed_steps=0) if e_sw is not None else None
+        ctx_sw = net.context(soft_plant.hist, soft_plant.dt, soft_plant.prior, e_sw, archive_age_s=age_sw)
+        u_soft0 = decode(net.act(ctx_sw, fast_inputs(soft_plant.hist[:, -fast - 1 :], soft_plant.spec, soft_plant.c)[:, None])[:, 0], deadband)
+        u_str0 = decode(net.act(ctx_sw, fast_inputs(strict_plant.hist[:, -fast - 1 :], strict_plant.spec, strict_plant.c)[:, None])[:, 0], deadband)
+        clause_fa_diff = float((u_str0 - u_soft0).abs().max().item())
+    work_order_out = dict(
+        meta=dict(
+            n_branches=n_br_blind,
+            exact_identical_history_and_disturbance=same_hist_dist,
+            clause_spec_only_diff=clause_only_diff,
+            clause_grad_max=clause_grad_max,
+            clause_visible_to_policy=bool(clause_grad_max > 0.0),
+        ),
+        soft_tradeoff=soft_eval,
+        strict_delivery=strict_eval,
+        clause_first_action_max_diff=round(clause_fa_diff, 9),
+        travel_delta_strict_minus_soft=round(float(strict_eval["actual_valve_travel"] - soft_eval["actual_valve_travel"]), 5),
+        oob_delta_strict_minus_soft=round(float(strict_eval["oob_ticks_mean"] - soft_eval["oob_ticks_mean"]), 4),
+        public_ref_soft=_eval_ref(soft_plant, coordinate_header=True),
+        public_ref_strict=_eval_ref(strict_plant, coordinate_header=True),
+    )
+
     return dict(
-        audit_version="m4-cross-loop-audit-v2",
+        audit_version="m4-cross-loop-audit-v3",
         cross_loop=str(getattr(net.cfg, "cross_loop", "none")),
         archive_order=str(getattr(net.cfg, "archive_order", "none")),
         dv_fast_path=bool(getattr(net.cfg, "dv_fast_path", False)),
@@ -6187,4 +6280,5 @@ def cross_loop_audit(
         gradient_audit=grad_audit,
         randomized_blind_n_branch=blind_out,
         unseen_n_branch_extrapolation=extrap_out,
+        work_order_clause_swap=work_order_out,
     )
