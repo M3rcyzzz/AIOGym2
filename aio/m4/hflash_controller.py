@@ -194,8 +194,10 @@ class AIOM4PublicController:
         self._hist: Optional[torch.Tensor] = None
         self._ctx: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = None
         self._archive_chunks: list[torch.Tensor] = []
+        self._archive_end_ticks: list[int] = []
         self._archive_edges: Optional[torch.Tensor] = None
         self._pending_archive: Optional[torch.Tensor] = None
+        self._pending_archive_end_tick: int = 0
         self._prev_action: Optional[torch.Tensor] = None
         self._tick: int = 0
         self._unit_needs_init: Optional[torch.Tensor] = None
@@ -577,15 +579,24 @@ class AIOM4PublicController:
             if self._tick > 0 and (self._tick % w == 0):
                 if self._pending_archive is not None:
                     self._archive_chunks.append(self._pending_archive)
+                    self._archive_end_ticks.append(self._pending_archive_end_tick)
                     if len(self._archive_chunks) > self.cfg.archive:
                         self._archive_chunks.pop(0)
+                        self._archive_end_ticks.pop(0)
                     arc_stack = torch.stack(self._archive_chunks, dim=1)
                     self._archive_edges = self.net.archive_edges(arc_stack, dt_t, prior_t)
                     self._ctx = None
                 self._pending_archive = self._hist.clone()
+                self._pending_archive_end_tick = self._tick
 
         if self._ctx is None or (self._tick % self.cfg.refresh == 0):
-            self._ctx = self.net.context(self._hist, dt_t, prior_t, self._archive_edges)
+            age_s: Optional[torch.Tensor] = None
+            if self._archive_edges is not None and len(self._archive_end_ticks) == int(self._archive_edges.shape[1]):
+                end_t = torch.tensor(self._archive_end_ticks, device=self.device, dtype=torch.float64)[None, :]
+                age_s = ((float(self._tick) - end_t).clamp_min(0.0) * dt_t.to(dtype=torch.float64)[:, None]).to(
+                    dtype=torch.float32
+                )
+            self._ctx = self.net.context(self._hist, dt_t, prior_t, self._archive_edges, archive_age_s=age_s)
 
         fast = fast_inputs(self._hist[:, -self.cfg.fast - 1 :], spec_t, c)
         mu = self.net.act(self._ctx, fast[:, None])[:, 0]

@@ -3028,7 +3028,7 @@ def _order_swap_roll_domain(
 ) -> dict[str, torch.Tensor]:
     """Run 4 paired branches `(AA, AB, BA, BB)` on one compositional domain for #446."""
     import copy
-    from aio.m4.core import decode, fast_inputs
+    from aio.m4.core import archive_ages_at_tick, decode, fast_inputs
     from aio.m4.rl import amp_mode, materialize
 
     env = copy.deepcopy(env_proto)
@@ -3059,7 +3059,7 @@ def _order_swap_roll_domain(
     archive = getattr(env, "archive", None) if net is not None else None
     old = None
     if net is not None and archive is not None and not (archive.ndim == 5 and archive.shape[1] == 0):
-        with amp_mode(amp, dev):
+        with amp_mode(on=bool(amp), device_type=dev):
             old_b = net.archive_edges(archive[::4], env.dt[::4], env.prior[::4])
         old = None if old_b is None else old_b.repeat_interleave(4, dim=0)
     ctx = None
@@ -3079,10 +3079,11 @@ def _order_swap_roll_domain(
             assert record is not None
             if k >= half_t:
                 record[:, w + k, :c_dim, 3] = seen_target
-            with amp_mode(amp, dev):
+            with amp_mode(on=bool(amp), device_type=dev):
                 if k % int(cfg.refresh) == 0:
                     h = record[:, k : k + w + 1]
-                    ctx = net.context(h, env.dt, env.prior, old)
+                    age_k = archive_ages_at_tick(old.shape[1], w, env.dt, elapsed_steps=k) if old is not None else None
+                    ctx = net.context(h, env.dt, env.prior, old, archive_age_s=age_k)
                 fast = fast_inputs(record[:, k + w - int(cfg.fast) : k + w + 1], env.spec, c_dim)
                 mu = net.act(ctx, fast[:, None])[:, 0]
                 act = decode(mu, float(cfg.deadband))
@@ -5135,9 +5136,10 @@ def archive_order_audit(
     import copy as _copy
     import random as _random
     import numpy as np
-    from aio.m4.core import decode, fast_inputs
-    from aio.m4.rl import amp_mode
+    from aio.m4.core import archive_ages_at_tick, decode, fast_inputs
+    from aio.m4.rl import amp_mode, amp_telemetry
 
+    amp_flag = bool(amp)
     rng = _random.Random(single_seed)
 
     def _public_unique_counts(plant: Union[ArchiveOrderPipelinePlant, SharedHeaderDelaySwitchPlant]) -> dict[str, int]:
@@ -5175,7 +5177,7 @@ def archive_order_audit(
                 k_a = arc.shape[1]
                 arc_age = torch.full((b_sz, k_a), float(win) * 2.0, device=dev, dtype=torch.float32)
 
-        with amp_mode(dev, amp):
+        with amp_mode(on=amp_flag, device_type=dev):
             old = net.archive_edges(arc, env.dt, env.prior) if arc is not None else None
 
         hist = env.hist.clone()
@@ -5186,17 +5188,26 @@ def archive_order_audit(
         ctx = None
         for t_i in range(steps):
             if t_i % refresh == 0:
-                with amp_mode(dev, amp):
+                age_ti = (
+                    arc_age
+                    if arc_age is not None
+                    else (
+                        archive_ages_at_tick(old.shape[1], win, env.dt, elapsed_steps=t_i)
+                        if old is not None
+                        else None
+                    )
+                )
+                with amp_mode(on=amp_flag, device_type=dev):
                     ctx = net.context(
                         hist,
                         env.dt,
                         env.prior,
                         old,
-                        archive_age_s=arc_age,
+                        archive_age_s=age_ti,
                         archive_order_override=order_ov,
                     )
             fi = fast_inputs(hist[:, -fast - 1 :], env.spec, env.c)
-            with amp_mode(dev, amp):
+            with amp_mode(on=amp_flag, device_type=dev):
                 mu = net.act(ctx, fi[:, None])[:, 0]
             a_step = decode(mu, deadband)
             acts[:, t_i] = a_step
@@ -5318,21 +5329,21 @@ def archive_order_audit(
     )
     for i_p in range(int(n_pairs)):
         sgn = 1.0 if (i_p % 2 == 0) else -1.0
-        amp = 0.20 * sgn
+        step_amp = 0.20 * sgn
         # 1. Exact boundary-aligned calibration pair (dt=2.0, t_switch=W)
-        groups["boundary_aligned"].append(dict(l1=2, l2=9, t_switch=win, dt=2.0, step_amp=amp))
-        groups["boundary_aligned"].append(dict(l1=9, l2=2, t_switch=win, dt=2.0, step_amp=amp))
+        groups["boundary_aligned"].append(dict(l1=2, l2=9, t_switch=win, dt=2.0, step_amp=step_amp))
+        groups["boundary_aligned"].append(dict(l1=9, l2=2, t_switch=win, dt=2.0, step_amp=step_amp))
         # 2. Off-boundary shifted pair (t_switch != W)
         t_off = rng.randint(sw_lo, sw_hi)
         if t_off == win:
             t_off = min(sw_hi, win + max(4, win // 8))
-        groups["off_boundary_shifted"].append(dict(l1=2, l2=9, t_switch=t_off, dt=2.0, step_amp=amp))
-        groups["off_boundary_shifted"].append(dict(l1=9, l2=2, t_switch=t_off, dt=2.0, step_amp=amp))
+        groups["off_boundary_shifted"].append(dict(l1=2, l2=9, t_switch=t_off, dt=2.0, step_amp=step_amp))
+        groups["off_boundary_shifted"].append(dict(l1=9, l2=2, t_switch=t_off, dt=2.0, step_amp=step_amp))
         # 3. Multi-dt pair (dt in {1, 2, 5, 10}s, randomized off-boundary switch)
         dt_i = dts[i_p % len(dts)]
         t_m = rng.randint(sw_lo, sw_hi)
-        groups["multi_dt"].append(dict(l1=2, l2=9, t_switch=t_m, dt=dt_i, step_amp=amp))
-        groups["multi_dt"].append(dict(l1=9, l2=2, t_switch=t_m, dt=dt_i, step_amp=amp))
+        groups["multi_dt"].append(dict(l1=2, l2=9, t_switch=t_m, dt=dt_i, step_amp=step_amp))
+        groups["multi_dt"].append(dict(l1=9, l2=2, t_switch=t_m, dt=dt_i, step_amp=step_amp))
         # 4. Split-dependent randomized unseen-lag blind pair (independent switch, pulse times, lag diff & dt)
         lf_u, ls_u = lag_pairs_pool[i_p % len(lag_pairs_pool)]
         dt_u = rng.choice(dts)
@@ -5350,23 +5361,23 @@ def archive_order_audit(
         q2_lo = min(arc_end - 10, d2_u + max(18, ls_u + 8))
         q2_hi = max(q2_lo, arc_end - 10)
         q2_u = rng.randint(q2_lo, q2_hi)
-        common_u = dict(t_switch=t_u, dt=dt_u, step_amp=amp, d1_t0=d1_u, q1_t0=q1_u, d2_t0=d2_u, q2_t0=q2_u)
+        common_u = dict(t_switch=t_u, dt=dt_u, step_amp=step_amp, d1_t0=d1_u, q1_t0=q1_u, d2_t0=d2_u, q2_t0=q2_u)
         groups["randomized_unseen_lags"].append(dict(l1=lf_u, l2=ls_u, **common_u))
         groups["randomized_unseen_lags"].append(dict(l1=ls_u, l2=lf_u, **common_u))
         # 5. Last chunk calm -> must recall older informative chunk (quality vs recency!)
-        groups["last_quiet_fallback"].append(dict(l1=2, l2=2, t_switch=win, dt=2.0, step_amp=amp, quiet_second=True))
-        groups["last_quiet_fallback"].append(dict(l1=9, l2=9, t_switch=win, dt=2.0, step_amp=amp, quiet_second=True))
+        groups["last_quiet_fallback"].append(dict(l1=2, l2=2, t_switch=win, dt=2.0, step_amp=step_amp, quiet_second=True))
+        groups["last_quiet_fallback"].append(dict(l1=9, l2=9, t_switch=win, dt=2.0, step_amp=step_amp, quiet_second=True))
         # 6. Stable unchanged (tracks stable-plant regression!)
-        groups["stable_unchanged"].append(dict(l1=2, l2=2, t_switch=win, dt=2.0, step_amp=amp))
-        groups["stable_unchanged"].append(dict(l1=9, l2=9, t_switch=win, dt=2.0, step_amp=amp))
+        groups["stable_unchanged"].append(dict(l1=2, l2=2, t_switch=win, dt=2.0, step_amp=step_amp))
+        groups["stable_unchanged"].append(dict(l1=9, l2=9, t_switch=win, dt=2.0, step_amp=step_amp))
         # 7. Unannounced post-archive switch (legacy pair)
-        groups["unannounced_switch"].append(dict(l1=2, l2=2, l_post=9, t_switch=win, dt=2.0, step_amp=amp))
-        groups["unannounced_switch"].append(dict(l1=9, l2=9, l_post=2, t_switch=win, dt=2.0, step_amp=amp))
+        groups["unannounced_switch"].append(dict(l1=2, l2=2, l_post=9, t_switch=win, dt=2.0, step_amp=step_amp))
+        groups["unannounced_switch"].append(dict(l1=9, l2=9, l_post=2, t_switch=win, dt=2.0, step_amp=step_amp))
         # 8. Cross-paired identical-history unidentifiable pair (#476): same sign & same old lag!
         old_l = 2 if (i_p % 2 == 0) else 9
         alt_l = 9 if old_l == 2 else 2
-        groups["identical_history_cross_pair"].append(dict(l1=old_l, l2=old_l, l_post=old_l, t_switch=win, dt=2.0, step_amp=amp))
-        groups["identical_history_cross_pair"].append(dict(l1=old_l, l2=old_l, l_post=alt_l, t_switch=win, dt=2.0, step_amp=amp))
+        groups["identical_history_cross_pair"].append(dict(l1=old_l, l2=old_l, l_post=old_l, t_switch=win, dt=2.0, step_amp=step_amp))
+        groups["identical_history_cross_pair"].append(dict(l1=old_l, l2=old_l, l_post=alt_l, t_switch=win, dt=2.0, step_amp=step_amp))
 
     views = ("all_archive", "swapped_order", "last_only", "no_archive", "no_time_info")
     ref_views = ("all_archive", "swapped_order", "last_only", "no_archive")
@@ -5515,6 +5526,7 @@ def archive_order_audit(
         audit_version="m4-archive-order-audit-v2",
         archive_order=str(getattr(net.cfg, "archive_order", "none")),
         dv_fast_path=bool(getattr(net.cfg, "dv_fast_path", False)),
+        precision=amp_telemetry(amp_flag, dev),
         split=split_norm,
         seed_offset=int(seed_offset),
         single_seed=single_seed,
@@ -5564,7 +5576,8 @@ class CrossLoopHeaderPlant:
         self.dev = device
         self.groups = 1
         self.case_specs = [dict(s) for s in case_specs]
-        self._buf_pad = 16
+        max_lag = max((max(int(x) for x in s["lags"]) for s in case_specs), default=12)
+        self._buf_pad = max(24, max_lag + 4)
 
         self.dt = torch.tensor([float(s.get("dt", 2.0)) for s in case_specs], device=dev, dtype=torch.float32)
         self.rate = torch.full((self.b, self.m), 0.20, device=dev, dtype=torch.float32)
@@ -5607,7 +5620,10 @@ class CrossLoopHeaderPlant:
                 else:
                     slot_s = max(6, (win - 10) // self.m)
                     v_times = [arc_end + 4 + jj * slot_s for jj in range(self.m)]
-            dur_q = int(s.get("q_pulse_dur", 6 if win >= 64 else 3))
+            v_sorted = sorted(int(tv) for tv in v_times)
+            min_gap = min((v_sorted[idx + 1] - v_sorted[idx] for idx in range(len(v_sorted) - 1)), default=win)
+            default_dur_q = min(6 if win >= 64 else 3, max(2, min_gap - 4))
+            dur_q = int(s.get("q_pulse_dur", default_dur_q))
             for jj, tv in enumerate(v_times):
                 if tv + dur_q < self.w - 4:
                     self.q_trace[i_u, jj, self._buf_pad + int(tv) : self._buf_pad + int(tv) + dur_q] = 0.20
@@ -5714,11 +5730,13 @@ def _public_cross_loop_schedule(
     plant: CrossLoopHeaderPlant,
     *,
     coordinate_header: bool = True,
-) -> torch.Tensor:
-    """EVAL_REFERENCE_ONLY public-observation-only cross-loop pulse reference (#477).
+    return_meta: bool = False,
+) -> Union[torch.Tensor, tuple[torch.Tensor, dict[str, Any]]]:
+    """EVAL_REFERENCE_ONLY public-observation-only cross-loop pulse reference (#477, #481).
 
     Reads ONLY `plant.archive` and `plant.hist` (ZERO access to `plant.g_br`, `plant.f_dv`, `plant.lags`).
-    Returns `(B, steps, M)` normalized action sequence.
+    Returns `(B, steps, M)` normalized action sequence, or `(actions, calibration_meta)` when
+    `return_meta=True` so uncalibrated zero-fallback units are explicitly disclosed.
     """
     b_sz, m_dim, n_br = plant.b, plant.m, plant.n_branches
     dev = plant.hist.device
@@ -5730,6 +5748,7 @@ def _public_cross_loop_schedule(
     rec_seq = plant.hist[:, 1:]
     d_now = plant.snap[:, plant.c_ctrl, 0]  # (B,)
     actions = torch.zeros((b_sz, steps, m_dim), device=dev, dtype=torch.float32)
+    calibrated_units = 0
 
     for i_u in range(b_sz):
         y_arc = arc_seq[i_u, :, : plant.c_ctrl, 0]  # (La, 1+N)
@@ -5754,22 +5773,39 @@ def _public_cross_loop_schedule(
         d_peak = float(d_arc[td : min(len(d_arc), td + 14)].abs().max().item())
         f_est = y0_d_peak / max(d_peak, 1e-6)
 
-        waits: list[int] = []
-        gains: list[float] = []
+        # Locate all valve pulse start indices to prevent cross-valve peak window overlap on large N.
+        all_tvs: list[int] = [tv0]
+        branch_tvs: list[int] = []
         ok_all = True
         for j_b in range(n_br):
-            yj_idx = torch.where(y_arc[:, 1 + j_b].abs() > 0.008)[0]
             vj_idx = torch.where(v_rec[:, 1 + j_b].abs() > 0.008)[0]
-            if len(yj_idx) == 0 or len(vj_idx) == 0:
+            if len(vj_idx) == 0:
+                ok_all = False
+                break
+            tvj = int(vj_idx[0].item())
+            branch_tvs.append(tvj)
+            all_tvs.append(tvj)
+        if not ok_all:
+            continue
+
+        waits: list[int] = []
+        gains: list[float] = []
+        for j_b in range(n_br):
+            yj_idx = torch.where(y_arc[:, 1 + j_b].abs() > 0.008)[0]
+            if len(yj_idx) == 0:
                 ok_all = False
                 break
             waits.append(int(yj_idx[0].item()) - td - lag_q)
-            tvj = int(vj_idx[0].item())
-            yj0_peak = float(y_rec[tvj : min(len(y_rec), tvj + 12), 0].abs().max().item())
-            vj_peak = float(v_rec[tvj : min(len(v_rec), tvj + 12), 1 + j_b].abs().max().item())
+            tvj = branch_tvs[j_b]
+            later_tvs = [t_other for t_other in all_tvs if t_other > tvj]
+            win_end = min(len(y_rec), tvj + 12, min(later_tvs) if later_tvs else len(y_rec))
+            win_end = max(win_end, min(len(y_rec), tvj + 4))
+            yj0_peak = float(y_rec[tvj:win_end, 0].abs().max().item())
+            vj_peak = float(v_rec[tvj:win_end, 1 + j_b].abs().max().item())
             gains.append(yj0_peak / max(vj_peak, 1e-6))
         if not ok_all:
             continue
+        calibrated_units += 1
 
         d_val = float(d_now[i_u].item())
         q_prev = [0.0] * m_dim
@@ -5785,6 +5821,17 @@ def _public_cross_loop_schedule(
                 act_j = max(-1.0, min(1.0, (q_des[jj] - q_prev[jj]) / 0.20))
                 actions[i_u, k_t, jj] = act_j
                 q_prev[jj] = max(-1.0, min(1.0, q_prev[jj] + 0.20 * act_j))
+
+    if return_meta:
+        fallback_zero_count = int(b_sz - calibrated_units)
+        meta = dict(
+            calibrated_units=int(calibrated_units),
+            total_units=int(b_sz),
+            calibration_success_rate=round(float(calibrated_units / max(1, b_sz)), 4),
+            fallback_zero_count=fallback_zero_count,
+            effective_reference_valid=bool(fallback_zero_count == 0),
+        )
+        return actions, meta
     return actions
 
 
@@ -5820,16 +5867,34 @@ def cross_loop_audit(
 
     dev = torch.device(device)
     win = int(net.cfg.window)
+    k_arc = max(1, int(getattr(net.cfg, "archive", 1)))
+    arc_end = k_arc * win
+    arc_last_start = (k_arc - 1) * win
     refresh = int(net.cfg.refresh)
     fast = int(net.cfg.fast)
     deadband = float(net.cfg.deadband)
+    amp_flag = bool(amp)
     import copy as _copy
     import random as _random
     import numpy as np
-    from aio.m4.core import decode, fast_inputs
-    from aio.m4.rl import amp_mode
+    from aio.m4.core import archive_ages_at_tick, decode, fast_inputs
+    from aio.m4.rl import amp_mode, amp_telemetry
 
     rng = _random.Random(blind_seed)
+    extrap_rng = _random.Random(blind_seed + 137)
+
+    def _cl_unique_counts(plant: CrossLoopHeaderPlant) -> dict[str, int]:
+        parts = [
+            plant.archive.flatten(1) if plant.archive is not None else torch.zeros((plant.b, 0), device=dev),
+            plant.hist.flatten(1),
+            plant.spec.flatten(1),
+            plant.prior.flatten(1),
+            plant.dt[:, None],
+        ]
+        u = torch.cat(parts, dim=1)
+        u_units = int(torch.unique(u, dim=0).shape[0])
+        u_pairs = int(torch.unique(u.view(plant.b // 2, -1), dim=0).shape[0]) if (plant.b % 2 == 0 and plant.b >= 2) else 0
+        return dict(public_unique_units=u_units, public_unique_pairs=u_pairs)
 
     @torch.no_grad()
     def _eval_plant(plant: CrossLoopHeaderPlant, view: str = "all_archive") -> dict[str, Any]:
@@ -5845,7 +5910,7 @@ def cross_loop_audit(
             arc[:, :, :, 1, :] = arc[:, :, :, 2, :]
             arc[:, :, :, 2, :] = tmp
 
-        with amp_mode(dev, amp):
+        with amp_mode(on=amp_flag, device_type=dev):
             old = net.archive_edges(arc, env.dt, env.prior) if arc is not None else None
 
         hist = env.hist.clone()
@@ -5858,10 +5923,11 @@ def cross_loop_audit(
         ctx = None
         for t_i in range(steps):
             if t_i % refresh == 0:
-                with amp_mode(dev, amp):
-                    ctx = net.context(hist, env.dt, env.prior, old)
+                age_ti = archive_ages_at_tick(old.shape[1], win, env.dt, elapsed_steps=t_i) if old is not None else None
+                with amp_mode(on=amp_flag, device_type=dev):
+                    ctx = net.context(hist, env.dt, env.prior, old, archive_age_s=age_ti)
             fi = fast_inputs(hist[:, -fast - 1 :], env.spec, env.c)
-            with amp_mode(dev, amp):
+            with amp_mode(on=amp_flag, device_type=dev):
                 mu = net.act(ctx, fi[:, None])[:, 0]
             a_step = decode(mu, deadband)
             acts[:, t_i] = a_step
@@ -5897,7 +5963,9 @@ def cross_loop_audit(
     @torch.no_grad()
     def _eval_ref(plant: CrossLoopHeaderPlant, coordinate_header: bool) -> dict[str, Any]:
         env = _copy.deepcopy(plant)
-        acts = _public_cross_loop_schedule(env, coordinate_header=coordinate_header)
+        acts, cal_meta = _public_cross_loop_schedule(
+            env, coordinate_header=coordinate_header, return_meta=True
+        )
         b_sz = env.b
         costs = torch.zeros((b_sz, steps), device=dev)
         in_bands = torch.zeros((b_sz, steps), device=dev)
@@ -5920,6 +5988,7 @@ def cross_loop_audit(
             EVAL_REFERENCE_ONLY=True,
             USES_PUBLIC_OBSERVATIONS_ONLY=True,
             USES_TRUE_PLANT_PARAMS=False,
+            **cal_meta,
             pair_both_pass_rate=round(float(np.mean(both_pass)) if both_pass else 0.0, 4),
             unit_pass_rate=round(float((oob_cnt == 0).mean()), 4),
             oob_ticks_mean=round(float(oob_cnt.mean()), 4),
@@ -6003,7 +6072,12 @@ def cross_loop_audit(
             remote_path_open=bool(float(g0[1:3].max().item()) > 0.0),
         )
 
-    # 6. Split-dependent randomized blind N-branch suite (dev: 3 branches, eval: 4 unseen branches!)
+    # 6. Split-dependent randomized cross-instance suite inside train branch support {2, 3, 4}:
+    #    dev: 3 branches, eval: 4 branches (new unseen instances, NOT unseen branch count — #481).
+    #    Anchored to `arc_end = K * win` (recent window start) and `arc_last_start = (K - 1) * win`
+    #    so multi-archive `K >= 2` keeps calibration pulses in the recent window and preserves exact
+    #    overlapping trailing history across `K = 1, 2, 3`.
+    train_branch_support = [2, 3, 4]
     n_br_blind = 3 if split_norm == "dev" else 4
     blind_specs: list[dict[str, Any]] = []
     for i_p in range(max(2, int(n_pairs))):
@@ -6017,19 +6091,27 @@ def cross_loop_audit(
         sgn_b = 1.0 if (i_p % 2 == 0) else -1.0
         amp_b = round(rng.uniform(0.14, 0.18), 3) * sgn_b
         f_b = round(rng.uniform(0.25, 0.50), 3)
-        td_b = rng.randint(6, max(8, min(32, win // 3)))
+        td_b = arc_last_start + rng.randint(6, max(8, min(32, win // 3)))
         slot_s = max(6, (win - 12) // (1 + n_br_blind))
         v_ord = list(range(1 + n_br_blind))
         rng.shuffle(v_ord)
         vt_b = [0] * (1 + n_br_blind)
         for pos_o, vj in enumerate(v_ord):
-            vt_b[vj] = win + 4 + pos_o * slot_s
+            vt_b[vj] = arc_end + 4 + pos_o * slot_s
         common_b = dict(gains=gains_b, f_dv=f_b, dt=rng.choice((1.0, 2.0, 5.0)), step_amp=amp_b, d_pulse_t0=td_b, v_pulse_times=vt_b)
         blind_specs.append(dict(lags=[lf_b, ls_b] + rest_lags, **common_b))
         blind_specs.append(dict(lags=[ls_b, lf_b] + rest_lags, **common_b))
     blind_plant = CrossLoopHeaderPlant(net.cfg, case_specs=blind_specs, n_branches=n_br_blind, steps=steps, device=dev)
     blind_out = dict(
-        meta=dict(split_invariant_fixed_regression=False, n_branches=n_br_blind, n_pairs=len(blind_specs) // 2),
+        meta=dict(
+            split_invariant_fixed_regression=False,
+            evaluation_role="cross_instance_in_support",
+            train_branch_support=train_branch_support,
+            in_train_branch_support=True,
+            n_branches=n_br_blind,
+            n_pairs=len(blind_specs) // 2,
+            **_cl_unique_counts(blind_plant),
+        ),
         all_archive=_eval_plant(blind_plant, "all_archive"),
         swapped_branch_archive=_eval_plant(blind_plant, "swapped_branch_archive"),
         no_archive=_eval_plant(blind_plant, "no_archive"),
@@ -6037,11 +6119,63 @@ def cross_loop_audit(
         local_branch_only_ref=_eval_ref(blind_plant, coordinate_header=False),
     )
 
+    # 7. Genuine unseen branch-count extrapolation suite (>= 5 branches, strictly outside {2, 3, 4} — #481):
+    #    dev: 5 branches (6 valves), eval: 6 branches (7 valves). Staggered branch lags and bounded gains
+    #    ensure V0 slew feasibility so `public_cross_loop_ref` passes 100% while `local_branch_only_ref` fails 0%.
+    n_br_extrap = 5 if split_norm == "dev" else 6
+    extrap_specs: list[dict[str, Any]] = []
+    for i_p in range(max(2, int(n_pairs))):
+        g_strong = round(extrap_rng.uniform(0.48, 0.66), 3)
+        g_weak = round(extrap_rng.uniform(0.06, 0.14), 3)
+        g_mid = [round(extrap_rng.uniform(0.10, 0.22), 3) for _ in range(n_br_extrap - 2)]
+        gains_e = [g_strong, g_weak] + g_mid
+        lf_e = 2 if (i_p % 2 == 0) else 3
+        ls_e = extrap_rng.choice((7, 8)) if split_norm == "dev" else extrap_rng.choice((6, 7))
+        rest_lags_e = [ls_e + 3 * (j_r + 1) for j_r in range(n_br_extrap - 2)]
+        sgn_e = 1.0 if (i_p % 2 == 0) else -1.0
+        amp_e = round(extrap_rng.uniform(0.13, 0.16), 3) * sgn_e
+        f_e = round(extrap_rng.uniform(0.25, 0.45), 3)
+        td_e = arc_last_start + extrap_rng.randint(6, max(8, min(32, win // 3)))
+        slot_e = max(6, (win - 12) // (1 + n_br_extrap))
+        v_ord_e = list(range(1 + n_br_extrap))
+        extrap_rng.shuffle(v_ord_e)
+        vt_e = [0] * (1 + n_br_extrap)
+        for pos_o, vj in enumerate(v_ord_e):
+            vt_e[vj] = arc_end + 4 + pos_o * slot_e
+        common_e = dict(
+            gains=gains_e,
+            f_dv=f_e,
+            dt=extrap_rng.choice((1.0, 2.0, 5.0)),
+            step_amp=amp_e,
+            d_pulse_t0=td_e,
+            v_pulse_times=vt_e,
+        )
+        extrap_specs.append(dict(lags=[lf_e, ls_e] + rest_lags_e, **common_e))
+        extrap_specs.append(dict(lags=[ls_e, lf_e] + rest_lags_e, **common_e))
+    extrap_plant = CrossLoopHeaderPlant(net.cfg, case_specs=extrap_specs, n_branches=n_br_extrap, steps=steps, device=dev)
+    extrap_out = dict(
+        meta=dict(
+            split_invariant_fixed_regression=False,
+            evaluation_role="unseen_branch_count_extrapolation",
+            train_branch_support=train_branch_support,
+            in_train_branch_support=False,
+            n_branches=n_br_extrap,
+            n_pairs=len(extrap_specs) // 2,
+            **_cl_unique_counts(extrap_plant),
+        ),
+        all_archive=_eval_plant(extrap_plant, "all_archive"),
+        swapped_branch_archive=_eval_plant(extrap_plant, "swapped_branch_archive"),
+        no_archive=_eval_plant(extrap_plant, "no_archive"),
+        public_cross_loop_ref=_eval_ref(extrap_plant, coordinate_header=True),
+        local_branch_only_ref=_eval_ref(extrap_plant, coordinate_header=False),
+    )
+
     return dict(
-        audit_version="m4-cross-loop-audit-v1",
+        audit_version="m4-cross-loop-audit-v2",
         cross_loop=str(getattr(net.cfg, "cross_loop", "none")),
         archive_order=str(getattr(net.cfg, "archive_order", "none")),
         dv_fast_path=bool(getattr(net.cfg, "dv_fast_path", False)),
+        precision=amp_telemetry(amp_flag, dev),
         split=split_norm,
         seed_offset=int(seed_offset),
         blind_seed=blind_seed,
@@ -6052,4 +6186,5 @@ def cross_loop_audit(
         permutation_equivariance_max_err=round(perm_err, 9),
         gradient_audit=grad_audit,
         randomized_blind_n_branch=blind_out,
+        unseen_n_branch_extrapolation=extrap_out,
     )

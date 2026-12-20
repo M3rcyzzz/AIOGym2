@@ -415,8 +415,7 @@ class DirectPolicy(nn.Module):
         """Resolve per-chunk physical elapsed seconds `(B, K)`, validity `(B, K)`, and `age_feat (B, K, 2)`."""
         dt_f = dt.to(device=device, dtype=torch.float32)
         if archive_age_s is None:
-            steps_ago = torch.arange(k, 0, -1, device=device, dtype=torch.float32)
-            age_s = steps_ago[None, :] * float(self.cfg.window) * dt_f[:, None]
+            age_s = archive_ages_at_tick(k, self.cfg.window, dt_f, elapsed_steps=0).to(device=device)
         else:
             age_s = torch.as_tensor(archive_age_s, device=device, dtype=torch.float32)
             if age_s.ndim == 1:
@@ -748,6 +747,52 @@ class DirectPolicy(nn.Module):
         )
 
 
+def archive_ages_at_tick(
+    k_chunks: int,
+    window: int,
+    dt: torch.Tensor,
+    elapsed_steps: Union[int, float, torch.Tensor] = 0,
+    *,
+    base_age_s: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Canonical physical elapsed age `(B, K)` (FP64 arithmetic -> FP32) at refresh tick `elapsed_steps`.
+
+    Shared identically across `rl.roll`, `rl.update`, `rl.shared_update`, `offline_layer_replay_audit`,
+    `archive_order_audit`, `cross_loop_audit`, `hflash_controller`, and live `AIO.act` handoff (#475, #481):
+      - For contiguous pre-handover archive chunks `[0 .. K-1]` (oldest -> newest) before a recent
+        window of `window` intervals, chunk `j` ended `(K - j) * window` intervals before handover.
+      - At refresh tick `elapsed_steps` after handover, chunk `j` has physical age
+        `((K - j) * window + elapsed_steps) * dt` (or `base_age_s + elapsed_steps * dt` when
+        an explicit handover-time `base_age_s` is provided).
+    """
+    dt64 = torch.as_tensor(dt, dtype=torch.float64)
+    if dt64.ndim == 0:
+        dt64 = dt64.unsqueeze(0)
+    b = int(dt64.shape[0])
+    k = int(k_chunks)
+    dev = dt64.device
+    if k <= 0:
+        return torch.zeros((b, 0), device=dev, dtype=torch.float32)
+    if torch.is_tensor(elapsed_steps):
+        el64 = elapsed_steps.to(device=dev, dtype=torch.float64)
+        if el64.ndim == 0:
+            el64 = el64.expand(b)
+        el64 = el64.reshape(b, 1)
+    else:
+        el64 = torch.full((b, 1), float(elapsed_steps), device=dev, dtype=torch.float64)
+    if base_age_s is not None:
+        base64 = torch.as_tensor(base_age_s, device=dev, dtype=torch.float64)
+        if base64.ndim == 1:
+            base64 = base64.unsqueeze(0).expand(b, k)
+        if base64.shape != (b, k):
+            raise ValueError(f"Expected base_age_s shape {(b, k)}, got {tuple(base64.shape)}")
+        age64 = base64 + el64 * dt64[:, None]
+    else:
+        steps_ago = torch.arange(k, 0, -1, device=dev, dtype=torch.float64)[None, :]
+        age64 = (steps_ago * float(window) + el64) * dt64[:, None]
+    return age64.clamp_min(0.0).to(dtype=torch.float32)
+
+
 def model_size(cfg: Union[M4Config, DirectPolicy]) -> int:
     """Return exact trainable parameter count for `cfg` without allocating real weights."""
     if isinstance(cfg, DirectPolicy):
@@ -812,6 +857,7 @@ __all__ = [
     "decode",
     "fast_inputs",
     "DirectPolicy",
+    "archive_ages_at_tick",
     "model_size",
     "model_name",
     "load_m4_actor",
