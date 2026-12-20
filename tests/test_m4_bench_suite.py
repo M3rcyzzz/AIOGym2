@@ -2406,8 +2406,12 @@ def test_issue_472_archive_order_recency_noncontiguous_arena_and_audit() -> None
     assert classify_seed_band(ao_dev["single_seed"]) == "dev" and classify_seed_band(ao_dev["header_seed"]) == "dev"
     assert classify_seed_band(ao_eval["single_seed"]) == "eval" and classify_seed_band(ao_eval["header_seed"]) == "eval"
     refs = ao_dev["single_loop"]["external_references_eval_only"]
-    assert refs["read_last_informative_ref"]["pair_both_pass_rate"] == 1.0
-    assert refs["read_last_informative_ref"]["oob_ticks_mean"] == 0.0
+    assert refs["known_param_oracle_ref"]["USES_TRUE_PLANT_PARAMS"] is True
+    assert refs["known_param_oracle_ref"]["pair_both_pass_rate"] == 1.0
+    assert refs["public_archive_pulse_ref"]["USES_PUBLIC_OBSERVATIONS_ONLY"] is True
+    assert refs["public_archive_pulse_ref"]["USES_TRUE_PLANT_PARAMS"] is False
+    assert refs["public_archive_pulse_ref"]["pair_both_pass_rate"] == 1.0
+    assert refs["public_archive_pulse_ref"]["oob_ticks_mean"] == 0.0
     assert refs["immediate_move_ref"]["pair_both_pass_rate"] == 0.0
     assert refs["wait_7_ref"]["pair_both_pass_rate"] == 0.0
     # age_gate breaks symmetry under true timestamps and collapses to 0 under no_time_info!
@@ -2510,6 +2514,55 @@ def test_issue_475_fp64_archive_causality_and_epoch_shift() -> None:
         hist_ep = [e for k in range(int(epoch_now) - w, int(epoch_now) + 1) for e in _row(k, 50.0)]
         s_epoch.initialize(site, hist_ep, start=float(epoch_now - w), n_ticks=w + 1, archive_chunks=chunks_2, archive_end_times_s=[epoch_now - 60.0, epoch_now - 30.0])
         assert s_small.act(None)["fraction"][0] == s_epoch.act(None)["fraction"][0]
+
+
+def test_issue_476_public_archive_ref_unique_counts_and_identical_history_pair() -> None:
+    """#476: verify genuine public-only archive pulse reference, explicit unique-sample counts,
+    disjoint split-dependent unseen-lag blind group, and cross-paired identical-history audit.
+    """
+    from aio.m4.core import DirectPolicy, M4Config
+    from aio.m4.eval_envs import archive_order_audit
+
+    torch.manual_seed(871)
+    net = DirectPolicy(M4Config(size="tiny", window=128, archive=2, dv_fast_path=True, archive_order="age_gate", deadband=0.0)).eval()
+    r_dev = archive_order_audit(net, n_pairs=4, steps=28, split="dev", device="cpu")
+    r_eval = archive_order_audit(net, n_pairs=4, steps=28, split="eval", device="cpu")
+    assert r_dev["audit_version"] == "m4-archive-order-audit-v2"
+
+    # 1. Public-only reference responds strictly to archive perturbations (true 100%, reverse 0%, drop 0%)
+    ba = r_dev["single_loop"]["boundary_aligned"]
+    assert ba["meta"]["split_invariant_fixed_regression"] is True
+    assert ba["meta"]["public_unique_units"] == 4
+    pr_ba = ba["public_archive_pulse_ref"]
+    assert pr_ba["USES_PUBLIC_OBSERVATIONS_ONLY"] is True and pr_ba["USES_TRUE_PLANT_PARAMS"] is False
+    assert pr_ba["all_archive"]["unit_pass_rate"] == 1.0 and pr_ba["all_archive"]["oob_ticks_mean"] == 0.0
+    assert pr_ba["swapped_order"]["unit_pass_rate"] == 0.0 and pr_ba["swapped_order"]["oob_ticks_mean"] == 7.0
+    assert pr_ba["no_archive"]["unit_pass_rate"] == 0.0
+    assert pr_ba["all_archive"]["actual_valve_travel"] == pr_ba["swapped_order"]["actual_valve_travel"] == 0.2
+
+    # 2. Last-quiet fallback: all_archive passes 100%, last_only fails 0%
+    lq = r_dev["single_loop"]["last_quiet_fallback"]["public_archive_pulse_ref"]
+    assert lq["all_archive"]["unit_pass_rate"] == 1.0 and lq["last_only"]["unit_pass_rate"] == 0.0
+
+    # 3. Randomized unseen-lag blind group: 100% unique units & genuinely disjoint lags between dev and eval!
+    ru_dev = r_dev["single_loop"]["randomized_unseen_lags"]
+    ru_eval = r_eval["single_loop"]["randomized_unseen_lags"]
+    assert ru_dev["meta"]["split_invariant_fixed_regression"] is False
+    assert ru_dev["meta"]["public_unique_units"] == 8 and ru_eval["meta"]["public_unique_units"] == 8
+    assert ru_dev["public_archive_pulse_ref"]["all_archive"]["unit_pass_rate"] == 1.0
+    assert ru_eval["public_archive_pulse_ref"]["all_archive"]["unit_pass_rate"] == 1.0
+    assert ru_dev["public_archive_pulse_ref"]["all_archive"]["estimated_waits_sample"] != ru_eval["public_archive_pulse_ref"]["all_archive"]["estimated_waits_sample"]
+
+    # 4. Two-column acceptance & cross-paired identical-history unidentifiable impossibility check
+    tc = r_dev["two_column_acceptance"]
+    unid = tc["unidentifiable_identical_history"]
+    assert unid["exact_identical_public_inputs"] is True
+    assert unid["same_input_same_first_action_diff"] == 0.0
+    assert unid["same_input_deterministic"] is True
+    assert unid["impossibility_bound_holds"] is True
+    assert unid["post_identifiable_from_tick"] == 3
+    ih_pr = r_dev["single_loop"]["identical_history_cross_pair"]["public_archive_pulse_ref"]["all_archive"]
+    assert ih_pr["unit_pass_rate"] == 0.5 and ih_pr["pair_both_pass_rate"] == 0.0
 
 
 
