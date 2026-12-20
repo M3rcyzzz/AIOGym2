@@ -4708,17 +4708,21 @@ class ArchiveOrderPipelinePlant:
             amp = float(s.get("probe_amp", 0.20))
             t_sw = int(self.t_switch[i_u].item())
             quiet_second = bool(s.get("quiet_second", False))
-            # Segment 1 probes inside [0, t_sw)
-            d1_t0 = max(4, min(16, t_sw // 5))
-            q1_t0 = max(d1_t0 + 18, min(t_sw - 18, t_sw // 2))
+            # Segment 1 probes inside [0, t_sw) (supports custom randomized offsets for #476 blind splits)
+            d1_default = max(4, min(16, t_sw // 5))
+            d1_t0 = int(s["d1_t0"]) if "d1_t0" in s else d1_default
+            q1_default = max(d1_t0 + 18, min(t_sw - 18, t_sw // 2))
+            q1_t0 = int(s["q1_t0"]) if "q1_t0" in s else q1_default
             self.d_stream[i_u, self._buf_pad + d1_t0 : self._buf_pad + d1_t0 + 4] = amp
             self.q_hist_plan[i_u, self._buf_pad + q1_t0 : self._buf_pad + q1_t0 + 4] = amp
             # Segment 2 probes inside [t_sw, k_arc*win) unless quiet_second
             if not quiet_second:
                 arc_end = k_arc * win
                 seg2_span = arc_end - t_sw
-                d2_t0 = t_sw + max(4, min(16, seg2_span // 5))
-                q2_t0 = t_sw + max((d2_t0 - t_sw) + 18, min(seg2_span - 18, seg2_span // 2))
+                d2_default = t_sw + max(4, min(16, seg2_span // 5))
+                d2_t0 = int(s["d2_t0"]) if "d2_t0" in s else d2_default
+                q2_default = t_sw + max((d2_t0 - t_sw) + 18, min(seg2_span - 18, seg2_span // 2))
+                q2_t0 = int(s["q2_t0"]) if "q2_t0" in s else q2_default
                 self.d_stream[i_u, self._buf_pad + d2_t0 : self._buf_pad + d2_t0 + 4] = amp
                 self.q_hist_plan[i_u, self._buf_pad + q2_t0 : self._buf_pad + q2_t0 + 4] = amp
             # Post-handover upstream step at `w + step_tick`
@@ -5021,6 +5025,69 @@ class SharedHeaderDelaySwitchPlant:
         return cost, metrics
 
 
+def _public_archive_pulse_action_time(
+    archive: Optional[torch.Tensor],
+    now_snap: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """EVAL_REFERENCE_ONLY public-observation-only archive lag estimator (#476).
+
+    Reads ONLY the provided `(archive, now_snap)` public tensors — zero access to true plant
+    parameters (`l1`, `l2`, `l_post`, `step_amp`). Scans the provided archive in chronological
+    order and estimates relative wait `wait = (ty_d - td) - (ty_q - tv + 1)` from the latest
+    clean isolated DV and MV pulses; returns `wait = -1` (zero fallback action) when no
+    identifiable pulses exist.
+    """
+    b_sz = int(now_snap.shape[0])
+    dev = now_snap.device
+    d_now = now_snap[:, 1, 0]
+    sign = torch.where(d_now.abs() > 1e-6, -d_now.sign(), torch.zeros_like(d_now))
+    wait = torch.full((b_sz,), -1, device=dev, dtype=torch.long)
+    if archive is None or archive.shape[1] == 0:
+        return sign, wait
+
+    k_arc = int(archive.shape[1])
+    if k_arc == 1:
+        seq = archive[:, 0]
+    else:
+        seq = torch.cat([archive[:, j, :-1] for j in range(k_arc - 1)] + [archive[:, -1]], dim=1)
+    y, d, v = seq[..., 0].unbind(-1)  # (B, L)
+    L = int(d.shape[1])
+    k = torch.arange(L, device=dev)[None, :]
+
+    def _rising_edges(x: torch.Tensor) -> torch.Tensor:
+        prev = torch.cat((torch.zeros_like(x[:, :1]), x[:, :-1]), dim=1)
+        return (x.abs() > 0.05) & (prev.abs() <= 0.05)
+
+    d_edges = _rising_edges(d)
+    v_edges = _rising_edges(v)
+    y_act = y.abs() > 0.05
+
+    for i_u in range(b_sz):
+        d_starts = torch.where(d_edges[i_u])[0].tolist()
+        v_starts = torch.where(v_edges[i_u])[0].tolist()
+        if not d_starts or not v_starts:
+            continue
+        # Latest MV pulse establishes public actuator lag `lag_q = tq - tv + 1`
+        tv_last = int(v_starts[-1])
+        y_after_v = torch.where(y_act[i_u] & (k[0] >= tv_last))[0]
+        if len(y_after_v) == 0:
+            continue
+        lag_q = int(y_after_v[0].item()) - tv_last + 1
+        # Latest DV pulse whose CV onset occurs before the next MV pulse
+        found_wait = -1
+        for td_i in reversed(d_starts):
+            next_v_list = [tv for tv in v_starts if tv > td_i]
+            hi_lim = int(next_v_list[0]) if next_v_list else L
+            y_win = torch.where(y_act[i_u] & (k[0] >= td_i) & (k[0] < hi_lim))[0]
+            if len(y_win) > 0:
+                lag_d = int(y_win[0].item()) - int(td_i)
+                found_wait = lag_d - lag_q
+                break
+        if found_wait >= 0:
+            wait[i_u] = found_wait
+    return sign, wait
+
+
 @torch.no_grad()
 def archive_order_audit(
     net: Any,
@@ -5032,18 +5099,22 @@ def archive_order_audit(
     device: Any = "cpu",
     amp: bool = False,
 ) -> dict[str, Any]:
-    """Comprehensive #472 archive-order, recency-vs-quality, and shared-header verification audit.
+    """Comprehensive #472/#476 archive-order, recency-vs-quality, and shared-header verification audit.
 
-    Evaluates paired `(Fast->Slow, Slow->Fast)` regime-switch plants across:
-      - `boundary_aligned` (exact #472 boundary switch, dt=2s)
-      - `off_boundary_shifted` (randomized switch ticks decoupled from chunk boundary)
-      - `multi_dt` (mixed dt in {1, 2, 5, 10}s)
-      - `last_quiet_fallback` (newest chunk calm, older chunk informative -> quality vs recency)
-      - `stable_unchanged` (steady delay -> tracks stable-plant regression)
-      - `unannounced_switch` (switched post-archive -> tracks conservative non-guessing)
-      - `shared_header_2branch` (independent 2-branch shared-header plant with unequal loads)
-    under five paired counterfactual archive views (`all_archive`, `swapped_order`, `last_only`,
-    `no_archive`, `no_time_info`) plus honest external reference comparators.
+    Separates:
+      - **Column 1 (`identifiable`)**: fixed calibration regressions (`boundary_aligned`,
+        `last_quiet_fallback`, `stable_unchanged`, explicitly disclosing `public_unique_units`
+        & `split_invariant_fixed_regression=True`) AND split-dependent randomized blind groups
+        (`off_boundary_shifted`, `multi_dt`, `randomized_unseen_lags` with unseen lag pairs and
+        randomized pulse/switch ticks, plus `shared_header_2branch`). Evaluates all 5 archive
+        views (`all_archive`, `swapped_order`, `last_only`, `no_archive`, `no_time_info`) alongside
+        genuine public-only `public_archive_pulse_ref` (ZERO truth params!) and clearly labeled
+        `known_param_oracle_ref` (`USES_TRUE_PLANT_PARAMS=True`).
+      - **Column 2 (`unidentifiable_identical_history`)**: cross-paired `(stable, unannounced_switch)`
+        twins with 100% bit-identical public handover inputs (`archive`, `hist`, `spec`, `prior`,
+        `dt`, `snap`) and identical first two post-handover readings, where any shared first action
+        provably fails at least one twin (`worst_abs_err >= 0.08 > 0.04`). Verifies same-input
+        determinism (`first_action_pair_diff == 0.0`) and reports post-identifiable recovery (`t >= 3`).
     """
     split_norm = str(split).strip().lower()
     if split_norm not in ("dev", "eval"):
@@ -5066,6 +5137,19 @@ def archive_order_audit(
     from aio.m4.rl import amp_mode
 
     rng = _random.Random(single_seed)
+
+    def _public_unique_counts(plant: Union[ArchiveOrderPipelinePlant, SharedHeaderDelaySwitchPlant]) -> dict[str, int]:
+        parts = [
+            plant.archive.flatten(1) if plant.archive is not None else torch.zeros((plant.b, 0), device=dev),
+            plant.hist.flatten(1),
+            plant.spec.flatten(1),
+            plant.prior.flatten(1),
+            plant.dt[:, None],
+        ]
+        u = torch.cat(parts, dim=1)
+        u_units = int(torch.unique(u, dim=0).shape[0])
+        u_pairs = int(torch.unique(u.view(plant.b // 2, -1), dim=0).shape[0]) if (plant.b % 2 == 0 and plant.b >= 2) else 0
+        return dict(public_unique_units=u_units, public_unique_pairs=u_pairs)
 
     def _run_plant_view(
         plant: Union[ArchiveOrderPipelinePlant, SharedHeaderDelaySwitchPlant],
@@ -5125,19 +5209,64 @@ def archive_order_audit(
         first_oob = [int(np.argmax(oob_mask[i])) if oob_cnt[i] > 0 else None for i in range(b_sz)]
         return dict(
             J_arr=costs.mean(dim=1).cpu().numpy(),
+            costs_2d=costs.cpu().numpy(),
+            oob_mask=oob_mask,
             travel_arr=travels.sum(dim=1).cpu().numpy(),
             oob_cnt=oob_cnt,
             first_oob=first_oob,
             first_act=acts[:, 0].cpu().numpy(),
         )
 
-    def _summarize_paired(res: dict[str, Any], swap_res: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    def _run_public_pulse_ref(plant: ArchiveOrderPipelinePlant, view: str) -> dict[str, Any]:
+        env_r = _copy.deepcopy(plant)
+        arc = env_r.archive
+        if view == "no_archive":
+            arc_use = arc[:, :0] if arc is not None else None
+        elif view == "last_only":
+            arc_use = arc[:, -1:] if arc is not None else None
+        elif view == "swapped_order":
+            arc_use = arc.flip(1) if arc is not None else None
+        else:
+            arc_use = arc
+        sign_r, wait_r = _public_archive_pulse_action_time(arc_use, env_r.snap)
+        costs_r = torch.zeros((env_r.b, steps), device=dev)
+        ib_r = torch.zeros((env_r.b, steps), device=dev)
+        tr_r = torch.zeros((env_r.b, steps), device=dev)
+        fa_r = torch.zeros((env_r.b, 1), device=dev)
+        for t_i in range(steps):
+            act_r = (sign_r * (wait_r == t_i).float())[:, None]
+            if t_i == 0:
+                fa_r = act_r.clone()
+            c_t, m_t = env_r.step(act_r)
+            costs_r[:, t_i] = c_t
+            tr_r[:, t_i] = m_t[:, 1]
+            ib_r[:, t_i] = m_t[:, 4]
+        oob_m = (ib_r < 0.5).cpu().numpy()
+        oc = oob_m.sum(axis=1)
+        fo = [int(np.argmax(oob_m[i])) if oc[i] > 0 else None for i in range(env_r.b)]
+        return dict(
+            J_arr=costs_r.mean(dim=1).cpu().numpy(),
+            costs_2d=costs_r.cpu().numpy(),
+            oob_mask=oob_m,
+            travel_arr=tr_r.sum(dim=1).cpu().numpy(),
+            oob_cnt=oc,
+            first_oob=fo,
+            first_act=fa_r.cpu().numpy(),
+            estimated_waits_sample=wait_r[: min(4, env_r.b)].detach().cpu().tolist(),
+        )
+
+    def _summarize_paired(
+        res: dict[str, Any],
+        swap_res: Optional[dict[str, Any]] = None,
+        *,
+        post_id_start: Optional[int] = None,
+    ) -> dict[str, Any]:
         n_u = len(res["J_arr"])
         n_p = n_u // 2
         both_pass = [bool(res["oob_cnt"][2 * i] == 0 and res["oob_cnt"][2 * i + 1] == 0) for i in range(n_p)]
         fo_vals = [x for x in res["first_oob"] if x is not None]
         pair_act_diff = [float(np.abs(res["first_act"][2 * i] - res["first_act"][2 * i + 1]).max()) for i in range(n_p)]
-        out = dict(
+        out: dict[str, Any] = dict(
             n_units=n_u,
             n_pairs=n_p,
             pair_both_pass_rate=round(float(np.mean(both_pass)) if both_pass else 0.0, 4),
@@ -5151,24 +5280,44 @@ def archive_order_audit(
         if swap_res is not None:
             sw_diff = float(np.abs(res["first_act"] - swap_res["first_act"]).max(axis=-1).mean())
             out["order_swap_action_diff"] = round(sw_diff, 9)
+        if post_id_start is not None and "oob_mask" in res and res["oob_mask"].shape[1] > post_id_start:
+            pm = res["oob_mask"][:, post_id_start:]
+            pc = res["costs_2d"][:, post_id_start:]
+            rec_ticks: list[int] = []
+            for i_u in range(n_u):
+                inb = np.where(~pm[i_u])[0]
+                rec_ticks.append(int(inb[0]) if len(inb) > 0 else int(pm.shape[1]))
+            out["post_identifiable_from_tick"] = int(post_id_start)
+            out["post_identifiable_oob_ticks_mean"] = round(float(pm.sum(axis=1).mean()), 4)
+            out["post_identifiable_cost_J"] = round(float(pc.mean()), 6)
+            out["post_identifiable_recovery_ticks_mean"] = round(float(np.mean(rec_ticks)), 3)
         return out
 
-    # Build single-loop evaluation groups
+    # Build single-loop evaluation groups: fixed calibration vs split-dependent randomized blind!
     groups: dict[str, list[dict[str, Any]]] = {
         "boundary_aligned": [],
         "off_boundary_shifted": [],
         "multi_dt": [],
+        "randomized_unseen_lags": [],
         "last_quiet_fallback": [],
         "stable_unchanged": [],
         "unannounced_switch": [],
+        "identical_history_cross_pair": [],
     }
-    sw_lo = max(14, int(0.65 * win))
+    fixed_regression_groups = frozenset(
+        {"boundary_aligned", "last_quiet_fallback", "stable_unchanged", "unannounced_switch", "identical_history_cross_pair"}
+    )
+    sw_lo = max(24, int(0.65 * win))
     sw_hi = max(sw_lo + 1, int(1.35 * win))
     dts = (1.0, 2.0, 5.0, 10.0)
+    # Disjoint lag pairs between dev and eval so unseen lag differences cannot be memorized (#476)!
+    lag_pairs_pool = (
+        ((2, 8), (3, 9), (2, 10), (3, 11)) if split_norm == "dev" else ((2, 7), (3, 10), (4, 11), (4, 12))
+    )
     for i_p in range(int(n_pairs)):
         sgn = 1.0 if (i_p % 2 == 0) else -1.0
         amp = 0.20 * sgn
-        # 1. Exact boundary-aligned pair (dt=2.0, t_switch=W)
+        # 1. Exact boundary-aligned calibration pair (dt=2.0, t_switch=W)
         groups["boundary_aligned"].append(dict(l1=2, l2=9, t_switch=win, dt=2.0, step_amp=amp))
         groups["boundary_aligned"].append(dict(l1=9, l2=2, t_switch=win, dt=2.0, step_amp=amp))
         # 2. Off-boundary shifted pair (t_switch != W)
@@ -5182,29 +5331,90 @@ def archive_order_audit(
         t_m = rng.randint(sw_lo, sw_hi)
         groups["multi_dt"].append(dict(l1=2, l2=9, t_switch=t_m, dt=dt_i, step_amp=amp))
         groups["multi_dt"].append(dict(l1=9, l2=2, t_switch=t_m, dt=dt_i, step_amp=amp))
-        # 4. Last chunk calm -> must recall older informative chunk (quality vs recency!)
+        # 4. Split-dependent randomized unseen-lag blind pair (independent switch, pulse times, lag diff & dt)
+        lf_u, ls_u = lag_pairs_pool[i_p % len(lag_pairs_pool)]
+        dt_u = rng.choice(dts)
+        t_u = rng.randint(sw_lo, sw_hi)
+        if t_u == win:
+            t_u = min(sw_hi, win + max(4, win // 10))
+        arc_end = 2 * win
+        d1_hi = max(5, t_u - 26)
+        d1_u = rng.randint(4, max(4, min(d1_hi, t_u // 3)))
+        q1_lo = min(t_u - 10, d1_u + max(18, ls_u + 8))
+        q1_hi = max(q1_lo, t_u - 10)
+        q1_u = rng.randint(q1_lo, q1_hi)
+        seg2_u = arc_end - t_u
+        d2_u = t_u + rng.randint(4, max(4, min(max(5, seg2_u - 26), seg2_u // 3)))
+        q2_lo = min(arc_end - 10, d2_u + max(18, ls_u + 8))
+        q2_hi = max(q2_lo, arc_end - 10)
+        q2_u = rng.randint(q2_lo, q2_hi)
+        common_u = dict(t_switch=t_u, dt=dt_u, step_amp=amp, d1_t0=d1_u, q1_t0=q1_u, d2_t0=d2_u, q2_t0=q2_u)
+        groups["randomized_unseen_lags"].append(dict(l1=lf_u, l2=ls_u, **common_u))
+        groups["randomized_unseen_lags"].append(dict(l1=ls_u, l2=lf_u, **common_u))
+        # 5. Last chunk calm -> must recall older informative chunk (quality vs recency!)
         groups["last_quiet_fallback"].append(dict(l1=2, l2=2, t_switch=win, dt=2.0, step_amp=amp, quiet_second=True))
         groups["last_quiet_fallback"].append(dict(l1=9, l2=9, t_switch=win, dt=2.0, step_amp=amp, quiet_second=True))
-        # 5. Stable unchanged (tracks stable-plant regression!)
+        # 6. Stable unchanged (tracks stable-plant regression!)
         groups["stable_unchanged"].append(dict(l1=2, l2=2, t_switch=win, dt=2.0, step_amp=amp))
         groups["stable_unchanged"].append(dict(l1=9, l2=9, t_switch=win, dt=2.0, step_amp=amp))
-        # 6. Unannounced post-archive switch (unidentifiable at handover!)
+        # 7. Unannounced post-archive switch (legacy pair)
         groups["unannounced_switch"].append(dict(l1=2, l2=2, l_post=9, t_switch=win, dt=2.0, step_amp=amp))
         groups["unannounced_switch"].append(dict(l1=9, l2=9, l_post=2, t_switch=win, dt=2.0, step_amp=amp))
+        # 8. Cross-paired identical-history unidentifiable pair (#476): same sign & same old lag!
+        old_l = 2 if (i_p % 2 == 0) else 9
+        alt_l = 9 if old_l == 2 else 2
+        groups["identical_history_cross_pair"].append(dict(l1=old_l, l2=old_l, l_post=old_l, t_switch=win, dt=2.0, step_amp=amp))
+        groups["identical_history_cross_pair"].append(dict(l1=old_l, l2=old_l, l_post=alt_l, t_switch=win, dt=2.0, step_amp=amp))
 
     views = ("all_archive", "swapped_order", "last_only", "no_archive", "no_time_info")
+    ref_views = ("all_archive", "swapped_order", "last_only", "no_archive")
     single_out: dict[str, Any] = {}
     for gname, specs in groups.items():
         plant = ArchiveOrderPipelinePlant(net.cfg, case_specs=specs, steps=steps, device=dev)
+        uniq = _public_unique_counts(plant)
+        is_unid = gname == "identical_history_cross_pair"
+        post_id_t = 3 if is_unid else None
         v_raw = {v: _run_plant_view(plant, v) for v in views}
-        single_out[gname] = {
-            v: _summarize_paired(v_raw[v], v_raw["swapped_order"] if v == "all_archive" else None)
+        g_entry: dict[str, Any] = {
+            v: _summarize_paired(v_raw[v], v_raw["swapped_order"] if v == "all_archive" else None, post_id_start=post_id_t)
             for v in views
         }
-        # External reference comparators on boundary_aligned (EVAL_REFERENCE_ONLY=True)
+        g_entry["meta"] = dict(
+            split_invariant_fixed_regression=(gname in fixed_regression_groups),
+            **uniq,
+        )
+        if is_unid:
+            # Verify all 6 public handover tensors are bit-identical across every cross-pair!
+            ident_ok = True
+            for i_p in range(plant.b // 2):
+                a_ix, b_ix = 2 * i_p, 2 * i_p + 1
+                for ten in (plant.archive, plant.hist, plant.spec, plant.prior, plant.dt, plant.snap):
+                    if ten is not None and not torch.equal(ten[a_ix], ten[b_ix]):
+                        ident_ok = False
+            g_entry["meta"]["exact_identical_public_inputs"] = ident_ok
+            g_entry["meta"]["impossibility_bound_min_worst_err"] = 0.08
+            g_entry["meta"]["tolerance"] = 0.04
+
+        # Genuine public-observation-only archive pulse reference on EVERY group (#476)
+        pub_refs: dict[str, Any] = {}
+        for rv in ref_views:
+            pr_raw = _run_public_pulse_ref(plant, rv)
+            pub_refs[rv] = dict(
+                **_summarize_paired(pr_raw, post_id_start=post_id_t),
+                estimated_waits_sample=pr_raw["estimated_waits_sample"],
+            )
+        g_entry["public_archive_pulse_ref"] = dict(
+            EVAL_REFERENCE_ONLY=True,
+            USES_PUBLIC_OBSERVATIONS_ONLY=True,
+            USES_TRUE_PLANT_PARAMS=False,
+            **pub_refs,
+        )
+        single_out[gname] = g_entry
+
+        # Explicit oracle/fixed comparators on boundary_aligned (honestly labeled!)
         if gname == "boundary_aligned":
             refs_out: dict[str, Any] = {}
-            for rname in ("immediate_move_ref", "wait_7_ref", "read_last_informative_ref"):
+            for rname in ("immediate_move_ref", "wait_7_ref", "known_param_oracle_ref"):
                 env_r = _copy.deepcopy(plant)
                 costs_r = torch.zeros((env_r.b, steps), device=dev)
                 ib_r = torch.zeros((env_r.b, steps), device=dev)
@@ -5220,7 +5430,7 @@ def archive_order_audit(
                         elif rname == "wait_7_ref":
                             fire = (t_i == 7)
                         else:
-                            # Reads last informative archive chunk delay (strictly from public prehistory)
+                            # Explicitly labeled truth-parameter oracle upper bound (`USES_TRUE_PLANT_PARAMS=True`).
                             wait_t = int(s_i["l2"]) - 2
                             fire = (t_i == wait_t)
                         if fire:
@@ -5234,21 +5444,73 @@ def archive_order_audit(
                 oob_m = (ib_r < 0.5).cpu().numpy()
                 oc = oob_m.sum(axis=1)
                 fo = [int(np.argmax(oob_m[i])) if oc[i] > 0 else None for i in range(env_r.b)]
-                refs_out[rname] = _summarize_paired(
-                    dict(J_arr=costs_r.mean(dim=1).cpu().numpy(), travel_arr=tr_r.sum(dim=1).cpu().numpy(), oob_cnt=oc, first_oob=fo, first_act=fa_r.cpu().numpy())
+                refs_out[rname] = dict(
+                    EVAL_REFERENCE_ONLY=True,
+                    USES_TRUE_PLANT_PARAMS=(rname == "known_param_oracle_ref"),
+                    **_summarize_paired(
+                        dict(
+                            J_arr=costs_r.mean(dim=1).cpu().numpy(),
+                            costs_2d=costs_r.cpu().numpy(),
+                            oob_mask=oob_m,
+                            travel_arr=tr_r.sum(dim=1).cpu().numpy(),
+                            oob_cnt=oc,
+                            first_oob=fo,
+                            first_act=fa_r.cpu().numpy(),
+                        )
+                    ),
                 )
+            refs_out["public_archive_pulse_ref"] = dict(
+                EVAL_REFERENCE_ONLY=True,
+                USES_PUBLIC_OBSERVATIONS_ONLY=True,
+                USES_TRUE_PLANT_PARAMS=False,
+                **pub_refs["all_archive"],
+            )
             single_out["external_references_eval_only"] = refs_out
 
     # Independent 2-branch shared-header topology
     hdr_plant = SharedHeaderDelaySwitchPlant(net.cfg, n_pairs=max(4, int(n_pairs)), steps=steps, seed=header_seed, device=dev)
+    hdr_uniq = _public_unique_counts(hdr_plant)
     hdr_raw = {v: _run_plant_view(hdr_plant, v) for v in views}
-    hdr_out = {
+    hdr_out: dict[str, Any] = {
         v: _summarize_paired(hdr_raw[v], hdr_raw["swapped_order"] if v == "all_archive" else None)
         for v in views
     }
+    hdr_out["meta"] = dict(split_invariant_fixed_regression=False, **hdr_uniq)
+
+    # Two-column acceptance summary (#476): cleanly separate identifiable vs identical-history unidentifiable
+    id_groups_summary = {}
+    for gname in ("boundary_aligned", "off_boundary_shifted", "multi_dt", "randomized_unseen_lags", "last_quiet_fallback"):
+        ge = single_out[gname]
+        id_groups_summary[gname] = dict(
+            candidate_oob=ge["all_archive"]["oob_ticks_mean"],
+            swapped_oob=ge["swapped_order"]["oob_ticks_mean"],
+            no_archive_oob=ge["no_archive"]["oob_ticks_mean"],
+            beats_swapped_and_drop=bool(
+                ge["all_archive"]["oob_ticks_mean"] < ge["swapped_order"]["oob_ticks_mean"]
+                and ge["all_archive"]["oob_ticks_mean"] < ge["no_archive"]["oob_ticks_mean"]
+            ),
+            candidate_travel=ge["all_archive"]["actual_valve_travel"],
+            public_ref_oob=ge["public_archive_pulse_ref"]["all_archive"]["oob_ticks_mean"],
+            public_ref_travel=ge["public_archive_pulse_ref"]["all_archive"]["actual_valve_travel"],
+            public_unique_units=ge["meta"]["public_unique_units"],
+        )
+    unid_entry = single_out["identical_history_cross_pair"]
+    two_col = dict(
+        identifiable_groups=id_groups_summary,
+        unidentifiable_identical_history=dict(
+            exact_identical_public_inputs=unid_entry["meta"]["exact_identical_public_inputs"],
+            same_input_same_first_action_diff=unid_entry["all_archive"]["first_action_pair_diff"],
+            same_input_deterministic=bool(unid_entry["all_archive"]["first_action_pair_diff"] == 0.0),
+            impossibility_bound_holds=bool(unid_entry["all_archive"]["pair_both_pass_rate"] == 0.0),
+            post_identifiable_from_tick=unid_entry["all_archive"].get("post_identifiable_from_tick", 3),
+            post_identifiable_oob_ticks_mean=unid_entry["all_archive"].get("post_identifiable_oob_ticks_mean"),
+            post_identifiable_cost_J=unid_entry["all_archive"].get("post_identifiable_cost_J"),
+            post_identifiable_recovery_ticks_mean=unid_entry["all_archive"].get("post_identifiable_recovery_ticks_mean"),
+        ),
+    )
 
     return dict(
-        audit_version="m4-archive-order-audit-v1",
+        audit_version="m4-archive-order-audit-v2",
         archive_order=str(getattr(net.cfg, "archive_order", "none")),
         dv_fast_path=bool(getattr(net.cfg, "dv_fast_path", False)),
         split=split_norm,
@@ -5257,6 +5519,7 @@ def archive_order_audit(
         header_seed=header_seed,
         steps=int(steps),
         n_pairs=int(n_pairs),
+        two_column_acceptance=two_col,
         single_loop=single_out,
         shared_header_2branch=hdr_out,
     )
