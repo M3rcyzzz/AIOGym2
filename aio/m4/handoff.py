@@ -50,9 +50,9 @@ class Channel:
     lo: float
     hi: float
     seconds_stale: float
-    center: float                 # fixed engineering origin
-    half: float                   # MV is always mapped to [-1, 1]
-    step: float                   # CV/DV tolerance/scale or max MV increment per nominal decision
+    center: Optional[float] = None    # fixed engineering origin; defaults to canonical 0.5*(lo+hi) (#490)
+    half: Optional[float] = None      # scale half-span; defaults to canonical 0.5*(hi-lo) (#490)
+    step: Optional[float] = None      # CV/DV tolerance/scale or max MV increment per nominal decision
     weight: float = 1.0
     quantum: float = 0.0          # command grid {lo + k * quantum}; 0 disables quantization
     zone: bool = False            # CV only: True for zone/range control, False for point tracking (#442)
@@ -60,6 +60,15 @@ class Channel:
     work_order: Optional[str] = None  # CV only: None (inherit site), 'soft_tradeoff', or 'strict_delivery' (#486)
 
     def __post_init__(self) -> None:
+        if not (math.isfinite(self.lo) and math.isfinite(self.hi) and self.lo < self.hi):
+            raise ValueError(f"Invalid channel bounds: {self!r}")
+        if self.step is None:
+            raise ValueError(f"Channel requires explicit positive finite `step`: {self!r}")
+        eff_center = 0.5 * (float(self.lo) + float(self.hi)) if self.center is None else float(self.center)
+        eff_half = 0.5 * (float(self.hi) - float(self.lo)) if self.half is None else float(self.half)
+        object.__setattr__(self, "center", eff_center)
+        object.__setattr__(self, "half", eff_half)
+        object.__setattr__(self, "step", float(self.step))
         xs = (
             self.lo,
             self.hi,
@@ -479,10 +488,38 @@ def _sanitize_dv_tensor(fields: Sequence[Channel], nc: int, x: torch.Tensor) -> 
     return out
 
 
+def _canonicalize_cv_channel(p: Channel) -> Channel:
+    """Return a channel whose CV/DV normalization is canonically bound to physical `[lo, hi]` (#490).
+
+    Leaves MVs, physical bounds, tolerance (`step`), weight, zone, price, and work_order
+    strictly untouched so genuine physical tolerance/rate changes remain fully observable
+    while caller-chosen `half`/`center` cannot act as a hidden damping knob.
+    """
+    if p.role not in ("cv", "dv"):
+        return p
+    return Channel(
+        name=p.name,
+        units=p.units,
+        role=p.role,
+        lo=p.lo,
+        hi=p.hi,
+        seconds_stale=p.seconds_stale,
+        center=0.5 * (p.lo + p.hi),
+        half=0.5 * (p.hi - p.lo),
+        step=p.step,
+        weight=p.weight,
+        quantum=p.quantum,
+        zone=p.zone,
+        price=p.price,
+        work_order=p.work_order,
+    )
+
+
 def manifest(
     raw: Mapping[str, Any],
     *,
     spec_dim: int = F_SPEC,
+    canonical_cv_range: bool = False,
 ) -> tuple[list[Channel], int, float, torch.Tensor, torch.Tensor]:
     """Validate a site manifest dictionary and build `(fields, nc, dt, spec, prior)`.
 
@@ -491,12 +528,19 @@ def manifest(
     (`spec_dim == F_SPEC_V2 == 7`, `M4Config.work_order_input=True`). Under legacy
     `spec_dim == F_SPEC == 6`, requesting `'strict_delivery'` at site or channel level
     raises `ValueError` rather than silently ignoring or aliasing onto `price` (#486).
+
+    When `canonical_cv_range=True` (#490), CV/DV normalization `(center, half)` is
+    canonically derived from physical `(lo, hi)` (`0.5*(lo+hi)`, `0.5*(hi-lo)`), making
+    manifest/event encoding invariant to arbitrary caller-specified `half`/`center` while
+    preserving genuine tolerance (`step`) and MV slew sensitivity.
     """
     sd = int(spec_dim)
     if sd not in (F_SPEC, F_SPEC_V2):
         raise ValueError(f"spec_dim must be {F_SPEC} or {F_SPEC_V2}, got {spec_dim!r}")
     raw_fields = raw["fields"]
     fields = [x if isinstance(x, Channel) else Channel(**x) for x in raw_fields]
+    if canonical_cv_range:
+        fields = [_canonicalize_cv_channel(p) for p in fields]
     c = sum(p.role in ("cv", "dv") for p in fields)
     n_cv = sum(p.role == "cv" for p in fields)
     if not (0 < n_cv and c < len(fields)) or any(p.role not in ("cv", "dv") for p in fields[:c]):
@@ -565,8 +609,9 @@ def _asof_with_state(
     n: int,
     *,
     collect_states: bool = False,
+    canonical_cv_range: bool = False,
 ) -> tuple[torch.Tensor, list[list[str]], dict[tuple[str, str], Event], list[SignalState]]:
-    fields, _, dt, spec, _ = manifest(site, spec_dim=F_SPEC_V2)
+    fields, _, dt, spec, _ = manifest(site, spec_dim=F_SPEC_V2, canonical_cv_range=canonical_cv_range)
     if n < 1 or not math.isfinite(start):
         raise ValueError("grid")
     role = {p.name: p.role for p in fields}
@@ -607,6 +652,7 @@ def asof(
     n: int,
     *,
     return_state: Literal[False] = False,
+    canonical_cv_range: bool = False,
 ) -> tuple[torch.Tensor, list[list[str]]]: ...
 
 
@@ -618,6 +664,7 @@ def asof(
     n: int,
     *,
     return_state: Literal[True],
+    canonical_cv_range: bool = False,
 ) -> tuple[torch.Tensor, list[list[str]], list[SignalState]]: ...
 
 
@@ -628,6 +675,7 @@ def asof(
     n: int,
     *,
     return_state: bool = False,
+    canonical_cv_range: bool = False,
 ) -> Union[
     tuple[torch.Tensor, list[list[str]]],
     tuple[torch.Tensor, list[list[str]], list[SignalState]],
@@ -638,7 +686,9 @@ def asof(
     earlier records and never replaces a newer sample. When `return_state=True`, also returns
     per-tick immutable `SignalState` snapshots carrying exact per-`(tag, kind)` clocks.
     """
-    z, gates, _, states = _asof_with_state(site, events, start, n, collect_states=bool(return_state))
+    z, gates, _, states = _asof_with_state(
+        site, events, start, n, collect_states=bool(return_state), canonical_cv_range=canonical_cv_range
+    )
     if return_state:
         return z, gates, states
     return z, gates
@@ -997,9 +1047,10 @@ def first_actions(
     archive_age_s: Optional[torch.Tensor] = None,
     archive_valid: Optional[torch.Tensor] = None,
     archive_order_override: Optional[str] = None,
+    canonical_cv_range: bool = False,
 ) -> list[dict[str, Any]]:
     """Independent handover probes with zero accumulated interventions on passive recordings."""
-    fields, c, dt, spec, prior = manifest(site, spec_dim=net.cfg.spec_dim)
+    fields, c, dt, spec, prior = manifest(site, spec_dim=net.cfg.spec_dim, canonical_cv_range=canonical_cv_range)
     w = net.cfg.window
     if hist.ndim != 4 or hist.shape[2:] != (len(fields), F_REC) or len(blocked) != hist.shape[0]:
         raise ValueError("tape shape")
@@ -1048,7 +1099,13 @@ class AIO:
     call so state can never leak across units, revisions, or re-authorizations.
     """
 
-    def __init__(self, net: DirectPolicy, device: Optional[Union[str, torch.device]] = None) -> None:
+    def __init__(
+        self,
+        net: DirectPolicy,
+        device: Optional[Union[str, torch.device]] = None,
+        *,
+        canonical_cv_range: bool = False,
+    ) -> None:
         self.net = net.eval()
         if device is not None:
             self.device = torch.device(device)
@@ -1056,6 +1113,7 @@ class AIO:
         else:
             self.device = next(self.net.parameters()).device
         self.cfg = self.net.cfg
+        self.canonical_cv_range: bool = bool(canonical_cv_range)
         self._initialized: bool = False
         self._fields: list[Channel] = []
         self._role: dict[str, str] = {}
@@ -1205,6 +1263,7 @@ class AIO:
         archive_valid: Optional[Sequence[bool]] = None,
         archive_revisions: Optional[Sequence[Optional[str]]] = None,
         work_order: Optional[str] = None,
+        canonical_cv_range: Optional[bool] = None,
     ) -> None:
         """Initialize a new takeover session, clearing any prior context and encoding archive once.
 
@@ -1242,7 +1301,8 @@ class AIO:
         if hist_in is None:
             raise ValueError("initialize() requires `history_events` or `history`")
 
-        fields, nc, dt_f, spec, prior = manifest(site, spec_dim=self.cfg.spec_dim)
+        use_canon = self.canonical_cv_range if canonical_cv_range is None else bool(canonical_cv_range)
+        fields, nc, dt_f, spec, prior = manifest(site, spec_dim=self.cfg.spec_dim, canonical_cv_range=use_canon)
         if prior_override is not None:
             prior = torch.as_tensor(prior_override, dtype=torch.float32).clone()
             _validate_prior(prior, fields, nc, context="prior_override")
@@ -1307,7 +1367,9 @@ class AIO:
             if n_ticks is None:
                 raise ValueError("`n_ticks` is required when initializing from raw Event history")
             start_f = 0.0 if start is None else float(start)
-            tape, gates, latest, _ = _asof_with_state(site, hist_in, start_f, int(n_ticks))
+            tape, gates, latest, _ = _asof_with_state(
+                site, hist_in, start_f, int(n_ticks), canonical_cv_range=use_canon
+            )
             t_len = tape.shape[0]
             end_now = start_f + (t_len - 1) * dt_f
             last_issues = list(gates[-1])

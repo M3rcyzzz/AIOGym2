@@ -6858,3 +6858,318 @@ def priority_allocation_audit(
         external_references_eval_only=feas_ref,
     )
 
+
+# ===========================================================================
+# Issue #490: Plug-and-Play CV `half` Coordinate Invariance & Negative-Control Audit
+# ===========================================================================
+def cv_half_invariance_audit(
+    net: Any,
+    *,
+    halfs: Sequence[float] = (10.0, 5.0, 2.0, 1.0),
+    delays: Sequence[int] = (2, 6),
+    deltas: Sequence[float] = (4.0, -4.0, 6.0, -6.0, 2.0, -2.0),
+    horizon: int = 48,
+    device: Any = "cpu",
+    amp: bool = False,
+) -> dict[str, Any]:
+    """Blind plug-and-play CV `half` invariance audit & physical-change negative control (#490).
+
+    Replays an independent FOPDT temperature plant (`tau=30s, dt=5s, K=0.18, [40, 60] C,
+    tol=+/-1 C, MV [0, 100]%, slew=5%/tick`) strictly through public `AIO.initialize -> Event -> AIO.act`
+    across `(delay, delta, half, mode in {true, swap, flat})` under both:
+      1. `raw_caller_half` (`canonical_cv_range=False`): exposes raw sensitivity to caller `half`.
+      2. `canonical_cv_range` (`canonical_cv_range=True`): binds CV coordinates canonically to `[lo, hi]`.
+    Also checks affine C<->F unit invariance and verifies negative controls (real physical
+    tolerance change `1->2 C` and real MV slew change `5->10%` remain fully visible).
+    """
+    from aio.m4.handoff import AIO, Channel, Event, manifest
+    from aio.m4.rl import amp_telemetry
+
+    dev = torch.device(device)
+    amp_flag = bool(amp and dev.type == "cuda" and torch.cuda.is_bf16_supported())
+    cfg = net.cfg
+    w_tot = (1 + int(cfg.archive)) * int(cfg.window)
+    dt = 5.0
+    tau = 30.0
+    a_decay = 1.0 - math.exp(-dt / tau)
+    half_list = [float(h) for h in halfs]
+    delay_list = [int(d) for d in delays]
+    delta_list = [float(x) for x in deltas]
+    modes = ("true", "swap", "flat")
+    swap_sum = delay_list[0] + delay_list[-1] if len(delay_list) >= 2 else (delay_list[0] * 2)
+
+    def _packets(k: int, pv: float, sp: float, u: float, last: float, eng: tuple[float, float]) -> list[Event]:
+        ea, eb = eng
+        t_s = float(k) * dt
+        return [
+            Event(name, kind, t_s, t_s, float(val), True)
+            for name, kind, val in (
+                ("Y", "pv", ea * pv + eb),
+                ("Y", "ref", ea * sp + eb),
+                ("U", "accepted", u),
+                ("U", "actual", u),
+                ("U", "authority", 1.0),
+                ("U", "ack", 1.0),
+                ("U", "requested_fraction", last),
+            )
+        ]
+
+    def _site(
+        half: float,
+        eng: tuple[float, float],
+        *,
+        cv_tol: float = 1.0,
+        mv_step: float = 5.0,
+    ) -> dict[str, Any]:
+        ea, eb = eng
+        return dict(
+            revision="fixed",
+            dt=dt,
+            edges=[[[1.0, 1.0, 1.0]]],
+            fields=[
+                Channel("Y", "C" if ea == 1.0 else "F", "cv", 40.0 * ea + eb, 60.0 * ea + eb, 15.0, 50.0 * ea + eb, half * ea, cv_tol * ea, weight=1.0),
+                Channel("U", "pct", "direct", 0.0, 100.0, 15.0, 50.0, 50.0, mv_step, weight=0.03),
+            ],
+        )
+
+    def _logged_prefix(delay: int, mode: str, sp: float, eng: tuple[float, float]) -> list[Event]:
+        past = delay if mode != "swap" else max(1, swap_sum - delay)
+        qprev = pv = 50.0
+        queue = [50.0] * past
+        events: list[Event] = []
+        # Exact #490 pulse schedule when W >= 128; proportional scaling for compact unit-test windows.
+        use_exact = w_tot >= 128
+        p1_start = (w_tot - 123) if use_exact else max(2, w_tot // 6)
+        p_len = 22 if use_exact else max(4, min(14, (w_tot - 16) // 3))
+        p2_start = (p1_start + 24) if use_exact else (p1_start + p_len + 2)
+        for k in range(w_tot + 1):
+            q = 50.0
+            if mode != "flat":
+                if p1_start <= k < p1_start + p_len:
+                    off = k - p1_start
+                    q += 5.0 * min(2, off + 1, p_len - off)
+                elif p2_start <= k < p2_start + p_len and k <= w_tot - 10:
+                    off = k - p2_start
+                    q -= 5.0 * min(2, off + 1, p_len - off)
+            last = max(-1.0, min(1.0, (q - qprev) / 5.0))
+            queue.append(q)
+            qprev = q
+            pv += a_decay * (50.0 + 0.18 * (queue.pop(0) - 50.0) - pv)
+            y = round(pv, 3)
+            target = sp if k == w_tot else 50.0
+            events.extend(_packets(k, y, target, q, last, eng))
+        return events
+
+    @torch.inference_mode()
+    def _run_trial(
+        half: float,
+        sp: float,
+        delay: int,
+        *,
+        mode: str = "true",
+        eng: tuple[float, float] = (1.0, 0.0),
+        canonical: bool = False,
+        cv_tol: float = 1.0,
+        mv_step: float = 5.0,
+        feasibility_only: bool = False,
+    ) -> dict[str, Any]:
+        agent = None
+        if not feasibility_only:
+            agent = AIO(net, device=dev, canonical_cv_range=canonical)
+            hist_ev = _logged_prefix(delay, mode, sp, eng)
+            agent.initialize(_site(half, eng, cv_tol=cv_tol, mv_step=mv_step), hist_ev, start=0.0, n_ticks=w_tot + 1)
+
+        pv = 50.0
+        u = 50.0
+        last = 0.0
+        queue = [50.0] * delay
+        y_seq: list[float] = []
+        a_seq: list[float] = []
+        tv_seq: list[float] = []
+        err_seq: list[float] = []
+        blocked = 0
+        for k in range(int(horizon)):
+            if feasibility_only or agent is None:
+                new_u = min(max(u - mv_step, 50.0 + (sp - 50.0) / 0.18), u + mv_step)
+                new_u = max(0.0, min(100.0, new_u))
+                a_frac = (new_u - u) / mv_step
+            else:
+                ev_k = None if k == 0 else _packets(k + w_tot, round(pv, 3), sp, u, last, eng)
+                r = agent.act(ev_k, now_s=(k + w_tot) * dt)
+                if r["status"] != "SHADOW":
+                    blocked += 1
+                    new_u = u
+                    a_frac = 0.0
+                else:
+                    new_u = float(r["candidate"][0])
+                    a_frac = float(r["fraction"][0])
+            queue.append(new_u)
+            ub = queue.pop(0)
+            pv += a_decay * (50.0 + 0.18 * (ub - 50.0) - pv)
+            y_seq.append(pv)
+            a_seq.append(a_frac)
+            tv_seq.append(abs(new_u - u))
+            err_seq.append(abs(pv - sp))
+            u = new_u
+            last = a_frac
+
+        sgn = 1.0 if sp >= 50.0 else -1.0
+        max_over = max(0.0, max((yy - sp) * sgn for yy in y_seq))
+        return dict(
+            mode=mode,
+            half=half,
+            sp=sp,
+            delay=delay,
+            eng=eng[0],
+            first=round(a_seq[0], 6),
+            final=round(y_seq[-1], 5),
+            iab=sum(1 for e in err_seq if e <= cv_tol + 1e-9),
+            last4=int(max(err_seq[-4:]) <= cv_tol + 1e-9),
+            iae=round(sum(err_seq) * dt, 4),
+            move=round(sum(tv_seq), 5),
+            max_over=round(max_over, 5),
+            blocked=blocked,
+        )
+
+    def _eval_regime(*, canonical: bool) -> dict[str, Any]:
+        rows: list[dict[str, Any]] = []
+        max_unit_conv_diff = 0.0
+        for d in delay_list:
+            for dl in delta_list:
+                for h in half_list:
+                    for m in modes:
+                        r = _run_trial(h, 50.0 + dl, d, mode=m, eng=(1.0, 0.0), canonical=canonical)
+                        rows.append(r)
+                        if math.isclose(dl, 4.0) and m == "true":
+                            r_f = _run_trial(h, 50.0 + dl, d, mode=m, eng=(1.8, 32.0), canonical=canonical)
+                            diff_f = max(abs(r[k] - r_f[k]) for k in ("first", "final", "move", "iae"))
+                            max_unit_conv_diff = max(max_unit_conv_diff, diff_f)
+
+        by_table: dict[str, dict[str, Any]] = {}
+        for d in delay_list:
+            for h in half_list:
+                for m in modes:
+                    sub = [v for v in rows if v["delay"] == d and math.isclose(v["half"], h) and v["mode"] == m]
+                    key = f"delay{d}_half{int(h) if h.is_integer() else h}_{m}"
+                    by_table[key] = dict(
+                        delay=d,
+                        half=h,
+                        mode=m,
+                        last4_pass=sum(v["last4"] for v in sub),
+                        last4_total=len(sub),
+                        mean_iab=round(sum(v["iab"] for v in sub) / len(sub), 3),
+                        mean_iae=round(sum(v["iae"] for v in sub) / len(sub), 3),
+                        mean_move=round(sum(v["move"] for v in sub) / len(sub), 3),
+                        worst_move=round(max(v["move"] for v in sub), 3),
+                        max_over=round(max(v["max_over"] for v in sub), 4),
+                        blocked=sum(v["blocked"] for v in sub),
+                    )
+
+        by_mode: dict[str, dict[str, Any]] = {}
+        for m in modes:
+            sub_m = [v for v in rows if v["mode"] == m]
+            flips = 0
+            max_fa_spread = 0.0
+            max_mv_spread = 0.0
+            for d in delay_list:
+                for dl in delta_list:
+                    grp = [v for v in sub_m if v["delay"] == d and math.isclose(v["sp"], 50.0 + dl)]
+                    l4s = {v["last4"] for v in grp}
+                    if len(l4s) > 1:
+                        flips += 1
+                    fas = [v["first"] for v in grp]
+                    mvs = [v["move"] for v in grp]
+                    max_fa_spread = max(max_fa_spread, max(fas) - min(fas))
+                    max_mv_spread = max(max_mv_spread, max(mvs) - min(mvs))
+            by_mode[m] = dict(
+                delivery_flip_count=flips,
+                orders_total=len(delay_list) * len(delta_list),
+                total_last4_pass=sum(v["last4"] for v in sub_m),
+                total_cells=len(sub_m),
+                max_first_action_spread=round(max_fa_spread, 6),
+                max_travel_spread=round(max_mv_spread, 5),
+                worst_travel=round(max(v["move"] for v in sub_m), 4),
+                max_overshoot=round(max(v["max_over"] for v in sub_m), 4),
+                mean_iae=round(sum(v["iae"] for v in sub_m) / len(sub_m), 3),
+                blocked_total=sum(v["blocked"] for v in sub_m),
+            )
+
+        # Spotlight the exact #490 50->54 C, delay=6 (30s) true-history case across all halfs
+        d_spot = 6 if 6 in delay_list else delay_list[-1]
+        sp_spot = 54.0 if any(math.isclose(dl, 4.0) for dl in delta_list) else (50.0 + delta_list[0])
+        spot_rows = [
+            v for v in rows if v["delay"] == d_spot and math.isclose(v["sp"], sp_spot) and v["mode"] == "true"
+        ]
+        spotlight = {
+            str(int(v["half"]) if v["half"].is_integer() else v["half"]): dict(
+                first=v["first"], final=v["final"], move=v["move"], iab=v["iab"], last4=v["last4"], max_over=v["max_over"]
+            )
+            for v in spot_rows
+        }
+        return dict(
+            canonical_cv_range=canonical,
+            max_unit_conv_c_to_f_diff=round(max_unit_conv_diff, 6),
+            by_mode=by_mode,
+            spotlight_delay6_plus4_true=spotlight,
+            table=by_table,
+        )
+
+    # Known-static-gain feasibility reference
+    feas_rows = [
+        _run_trial(10.0, 50.0 + dl, d, feasibility_only=True)
+        for d in delay_list
+        for dl in delta_list
+    ]
+    feas_ref = dict(
+        IS_FEASIBILITY_REF_ONLY=True,
+        USES_KNOWN_STATIC_GAIN=True,
+        last4_pass=sum(v["last4"] for v in feas_rows),
+        last4_total=len(feas_rows),
+    )
+
+    raw_res = _eval_regime(canonical=False)
+    canon_res = _eval_regime(canonical=True)
+
+    # Negative controls under canonical_cv_range=True: genuine physical tolerance & MV slew changes MUST remain visible!
+    _, _, _, sp_tol1, _ = manifest(_site(10.0, (1.0, 0.0), cv_tol=1.0), spec_dim=cfg.spec_dim, canonical_cv_range=True)
+    _, _, _, sp_tol2, _ = manifest(_site(10.0, (1.0, 0.0), cv_tol=2.0), spec_dim=cfg.spec_dim, canonical_cv_range=True)
+    _, _, _, sp_rate5, _ = manifest(_site(10.0, (1.0, 0.0), mv_step=5.0), spec_dim=cfg.spec_dim, canonical_cv_range=True)
+    _, _, _, sp_rate10, _ = manifest(_site(10.0, (1.0, 0.0), mv_step=10.0), spec_dim=cfg.spec_dim, canonical_cv_range=True)
+    r_tol1 = _run_trial(10.0, 54.0, delay_list[-1], mode="true", canonical=True, cv_tol=1.0)
+    r_tol2 = _run_trial(10.0, 54.0, delay_list[-1], mode="true", canonical=True, cv_tol=2.0)
+    r_rate5 = _run_trial(10.0, 54.0, delay_list[-1], mode="true", canonical=True, mv_step=5.0)
+    r_rate10 = _run_trial(10.0, 54.0, delay_list[-1], mode="true", canonical=True, mv_step=10.0)
+    neg_ctrl = dict(
+        tol_change_1_vs_2=dict(
+            spec_cv_tol_ratio=round(float(sp_tol2[0, 2] / sp_tol1[0, 2]), 6),
+            spec_changed=bool(not torch.equal(sp_tol1, sp_tol2)),
+            first_action_tol1=r_tol1["first"],
+            first_action_tol2=r_tol2["first"],
+            first_action_diff=round(abs(r_tol2["first"] - r_tol1["first"]), 6),
+        ),
+        rate_change_5_vs_10=dict(
+            spec_mv_rate_ratio=round(float(sp_rate10[1, 2] / sp_rate5[1, 2]), 6),
+            spec_changed=bool(not torch.equal(sp_rate5, sp_rate10)),
+            first_action_rate5=r_rate5["first"],
+            first_action_rate10=r_rate10["first"],
+            first_action_diff=round(abs(r_rate10["first"] - r_rate5["first"]), 6),
+        ),
+    )
+
+    return dict(
+        audit_version="m4-cv-half-invariance-audit-v1",
+        spec_dim=int(cfg.spec_dim),
+        window=int(cfg.window),
+        archive=int(cfg.archive),
+        precision=amp_telemetry(amp_flag, dev),
+        halfs=half_list,
+        delays=delay_list,
+        deltas=delta_list,
+        horizon=int(horizon),
+        raw_caller_half=raw_res,
+        canonical_cv_range=canon_res,
+        physical_change_negative_controls=neg_ctrl,
+        external_references_eval_only=feas_ref,
+    )
+
+

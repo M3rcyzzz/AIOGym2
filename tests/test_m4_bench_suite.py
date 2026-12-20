@@ -3184,6 +3184,120 @@ def test_issue_488_per_cv_work_order_and_priority_allocation_audit() -> None:
     assert parsed.command == "priority-allocation-audit" and parsed.steps == 28
 
 
+def test_issue_490_canonical_cv_half_invariance_and_audit() -> None:
+    """Issue #490: canonical CV range defaults, CVCoordinateScaleWrapper input-only aug, and blind cv_half_invariance_audit."""
+    from aio.m4.arena import CVCoordinateScaleWrapper, Field
+    from aio.m4.bench_suite import build_parser
+    from aio.m4.core import DirectPolicy, M4Config
+    from aio.m4.eval_envs import cv_half_invariance_audit
+    from aio.m4.handoff import Channel, manifest
+    from aio.m4.rl import roll, shared_update
+    from aio.m4.train import parse_args
+
+    # 1. Plug-and-play Channel defaults: omitting center & half derives exact physical midpoint & half-span
+    ch_auto = Channel("Y", "C", "cv", 40.0, 60.0, 15.0, step=1.0)
+    assert ch_auto.center == 50.0 and ch_auto.half == 10.0 and ch_auto.step == 1.0
+    ch_f = Channel("Y", "F", "cv", 104.0, 140.0, 15.0, step=1.8)
+    assert ch_f.center == 122.0 and ch_f.half == 18.0
+    assert abs(ch_auto.norm(54.0) - ch_f.norm(54.0 * 1.8 + 32.0)) < 1e-12
+    assert abs(ch_auto.step / ch_auto.half - ch_f.step / ch_f.half) < 1e-12
+    with pytest.raises(ValueError, match="step"):
+        Channel("Y", "C", "cv", 40.0, 60.0, 15.0)
+
+    # canonical_cv_range=True collapses arbitrary caller half (10/5/2/1) to bit-exact spec while preserving tol/rate changes
+    def _mk_site(half: float, tol: float = 1.0, mv_step: float = 5.0) -> dict:
+        return dict(
+            revision="fixed",
+            dt=5.0,
+            edges=[[[1.0, 1.0, 1.0]]],
+            fields=[
+                Channel("Y", "C", "cv", 40.0, 60.0, 15.0, 50.0, half, tol),
+                Channel("U", "pct", "direct", 0.0, 100.0, 15.0, 50.0, 50.0, mv_step),
+            ],
+        )
+
+    sp10 = manifest(_mk_site(10.0), canonical_cv_range=True)[3]
+    sp1 = manifest(_mk_site(1.0), canonical_cv_range=True)[3]
+    assert torch.equal(sp10, sp1)
+    sp_tol2 = manifest(_mk_site(10.0, tol=2.0), canonical_cv_range=True)[3]
+    sp_rate10 = manifest(_mk_site(10.0, mv_step=10.0), canonical_cv_range=True)[3]
+    assert abs(float(sp_tol2[0, 2] / sp10[0, 2]) - 2.0) < 1e-6
+    assert abs(float(sp_rate10[1, 2] / sp10[1, 2]) - 2.0) < 1e-6
+
+    # 2. CVCoordinateScaleWrapper: rescales ONLY CV inputs; physics/rewards/MVs identical; <1e-5 replay parity
+    cfg = M4Config(size="tiny", window=32, patch=8, refresh=8, fast=5, archive=1, deadband=0.0)
+    torch.manual_seed(490)
+    net = DirectPolicy(cfg)
+    env_raw = Field(cfg, b=4, c=2, m=2, seed=10_000_490, device="cpu", regime="ordinary", steps=16)
+    env_aug = CVCoordinateScaleWrapper(
+        Field(cfg, b=4, c=2, m=2, seed=10_000_490, device="cpu", regime="ordinary", steps=16),
+        seed=490,
+        scale_min=0.25,
+        scale_max=4.0,
+    )
+    assert not torch.equal(env_raw.hist[:, :, :2, 0], env_aug.hist[:, :, :2, 0])
+    assert torch.equal(env_raw.hist[:, :, 2:, :], env_aug.hist[:, :, 2:, :])  # MVs untouched
+    assert torch.equal(env_raw.spec[:, :, 3:], env_aug.spec[:, :, 3:])  # weight/zone/price untouched
+    a_fixed = torch.full((4, 2), 0.15, dtype=torch.float32)
+    c_raw, m_raw = env_raw.step(a_fixed)
+    c_aug, m_aug = env_aug.step(a_fixed)
+    assert torch.equal(c_raw, c_aug) and torch.equal(m_raw, m_aug)  # rewards & dynamics bit-exact!
+    ep_aug = roll(
+        net,
+        CVCoordinateScaleWrapper(
+            Field(cfg, b=2, c=2, m=2, seed=10_000_491, device="cpu", regime="ordinary", steps=16),
+            seed=491,
+            scale_min=0.25,
+            scale_max=4.0,
+        ),
+        steps=16,
+        groups=2,
+        seed=490,
+        sigma=0.1,
+    )
+    st_aug = shared_update(net, ep_aug, torch.optim.AdamW(net.parameters(), lr=1e-4), clip=1.0, micro=2)
+    assert float(st_aug[5]) < 1e-5
+
+    # 3. Blind cv_half_invariance_audit: canonical_cv_range eliminates all half sensitivity while keeping tol/rate sensitivity!
+    torch.manual_seed(490)
+    net_eval = DirectPolicy(cfg).eval()
+    res = cv_half_invariance_audit(
+        net_eval,
+        halfs=(10.0, 5.0, 2.0, 1.0),
+        delays=(2, 6),
+        deltas=(4.0, -4.0),
+        horizon=24,
+        device="cpu",
+    )
+    assert res["audit_version"] == "m4-cv-half-invariance-audit-v1"
+    assert res["external_references_eval_only"]["last4_pass"] == res["external_references_eval_only"]["last4_total"]
+    assert res["canonical_cv_range"]["max_unit_conv_c_to_f_diff"] <= 0.005
+    assert res["raw_caller_half"]["max_unit_conv_c_to_f_diff"] <= 0.005
+    # Under canonical_cv_range=True, ALL 3 history modes have ZERO delivery flips & ZERO spread across half=10/5/2/1
+    for m in ("true", "swap", "flat"):
+        cm = res["canonical_cv_range"]["by_mode"][m]
+        assert cm["delivery_flip_count"] == 0
+        assert cm["max_first_action_spread"] == 0.0
+        assert cm["max_travel_spread"] == 0.0
+    # Under raw_caller_half, non-trivial policy reacts to caller half
+    assert res["raw_caller_half"]["by_mode"]["true"]["max_first_action_spread"] > 0.0
+    # Negative controls: genuine tol (1->2 C) and MV rate (5->10%) changes are NOT collapsed!
+    nc = res["physical_change_negative_controls"]
+    assert abs(nc["tol_change_1_vs_2"]["spec_cv_tol_ratio"] - 2.0) < 1e-6
+    assert nc["tol_change_1_vs_2"]["spec_changed"] is True
+    assert nc["tol_change_1_vs_2"]["first_action_diff"] > 0.0
+    assert abs(nc["rate_change_5_vs_10"]["spec_mv_rate_ratio"] - 2.0) < 1e-6
+    assert nc["rate_change_5_vs_10"]["spec_changed"] is True
+    assert nc["rate_change_5_vs_10"]["first_action_diff"] > 0.0
+
+    # 4. CLI flags parse cleanly in bench_suite and train
+    p_b = build_parser().parse_args(["cv-half-invariance-audit", "--actor", "dummy.pt", "--horizon", "48"])
+    assert p_b.command == "cv-half-invariance-audit" and p_b.horizon == 48
+    p_t = parse_args(["--cv-scale-aug", "--cv-scale-aug-min", "0.2", "--cv-scale-aug-max", "5.0"])
+    assert p_t.cv_scale_aug is True and p_t.cv_scale_aug_min == 0.2 and p_t.cv_scale_aug_max == 5.0
+
+
+
 
 
 
