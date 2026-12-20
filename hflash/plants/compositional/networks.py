@@ -359,6 +359,7 @@ PRIORITY_CONFLICT_STRATA: tuple[str, ...] = (
     "both_feasible",
     "designated_impossible",
     "one_side_auth_drop",
+    "contention_unpaired",
 )
 
 
@@ -366,17 +367,18 @@ PRIORITY_CONFLICT_STRATA: tuple[str, ...] = (
 def analyze_thermal_tick0_conflicts(
     env: ThermalNetwork,
     *,
-    grid: float = 0.002,
+    grid: float = 0.0,
     eps: float = 0.001,
     target_cap: float = 0.34,
     seed: int | None = None,
 ) -> dict[str, torch.Tensor]:
-    """Offline analytical tick-0 shared-header mutual-exclusion constructor for `ThermalNetwork` (#494).
+    """Offline analytical tick-0 shared-header mutual-exclusion constructor for `ThermalNetwork` (#494/#497).
 
     Strictly offline (used only for training-side target stratification or independent blind audit
     construction — NEVER exposed to deploy controllers or used as supervised labels).
-    Randomizes `(i, j)` zone-pair order and cooling/heating orientation when `seed` is given so
-    branch indices and conflict signs carry zero positional bias.
+    Default `grid=0.0` uses continuous FP32 targets (no decimal-grid fingerprint shortcut, #497)
+    and verifies every reachability and mutual-exclusion inequality AFTER FP32 rounding & clamping.
+    Randomizes `(i, j)` zone-pair order and cooling/heating orientation when `seed` is given.
     """
     import itertools
 
@@ -425,21 +427,35 @@ def analyze_thermal_tick0_conflicts(
         rng_p.shuffle(pairs)
         rng_p.shuffle(signs)
 
+    q_max_all = du * torch.minimum(torch.ones_like(du), su[:, None] / (du + dl.sum(dim=1, keepdim=True) - dl))
+    q_min_all = dl * torch.minimum(torch.ones_like(dl), sl[:, None] / (dl + du.sum(dim=1, keepdim=True) - du))
+    y_indiv_min_f64 = base + alpha * hl - beta * q_max_all
+    y_indiv_max_f64 = base + alpha * hu - beta * q_min_all
+
+    g_jit = torch.Generator(device=dev).manual_seed(((int(seed) if seed is not None else 497) ^ 0x497C047) & ((1 << 63) - 1))
     for sign in signs:
+        jit = torch.rand((b, n), generator=g_jit, device=dev, dtype=f64) * 0.002
         if sign == 1:
             # Cooling demand: need delivered cooling l >= L_i on both i and j
-            q_max = du * torch.minimum(torch.ones_like(du), su[:, None] / (du + dl.sum(dim=1, keepdim=True) - dl))
-            bound = base + alpha * hl - beta * q_max
-            tgt = torch.ceil((bound - tol + eps) / grid) * grid
+            bound = y_indiv_min_f64
+            if float(grid) > 0.0:
+                raw_tgt = torch.ceil((bound - tol + eps) / float(grid)) * float(grid)
+            else:
+                raw_tgt = bound - tol + eps + jit
+            # Round to FP32 BEFORE verifying inequalities so public FP32 targets match proof exactly (#497).
+            tgt = raw_tgt.to(dtype=torch.float32).to(dtype=f64)
             req_l = (base + alpha * hl - tgt - tol - eps) / beta
         else:
             # Heating demand: need delivered cooling l <= L_i on both i and j
-            q_min = dl * torch.minimum(torch.ones_like(dl), sl[:, None] / (dl + du.sum(dim=1, keepdim=True) - du))
-            bound = base + alpha * hu - beta * q_min
-            tgt = torch.floor((bound + tol - eps) / grid) * grid
+            bound = y_indiv_max_f64
+            if float(grid) > 0.0:
+                raw_tgt = torch.floor((bound + tol - eps) / float(grid)) * float(grid)
+            else:
+                raw_tgt = bound + tol - eps - jit
+            tgt = raw_tgt.to(dtype=torch.float32).to(dtype=f64)
             req_l = (base + alpha * hu - tgt + tol + eps) / beta
 
-        # Check individual reachability & hard-bound safety (air_lim)
+        # Check individual reachability & hard-bound safety (air_lim) AFTER FP32 rounding
         ok_indiv = (
             tgt.abs().le(target_cap)
             & (bound - tgt).abs().lt(tol - 1e-5)
@@ -499,6 +515,8 @@ def analyze_thermal_tick0_conflicts(
         witness_cmds=witness_cmds,
         y_joint_cool=y_joint_cool,
         y_joint_heat=y_joint_heat,
+        y_indiv_min=y_indiv_min_f64.to(dtype=torch.float32),
+        y_indiv_max=y_indiv_max_f64.to(dtype=torch.float32),
     )
 
 
@@ -530,12 +548,15 @@ class ThermalNetwork:
         archive_k: int | None = None,
         work_order: Any = "mixed",
         priority_conflict_mix: bool = False,
+        target_grid: float = 0.0,
     ) -> None:
         win, k_arch = _validate_net_args(
             "thermal network", cfg, b, z, steps, topology, mode, prior, archive_k
         )
         if priority_conflict_mix and not bool(getattr(cfg, "work_order_input", False)):
             raise ValueError("priority_conflict_mix=True requires cfg.work_order_input=True (F_SPEC_V2=7) (#494)")
+        if float(target_grid) < 0.0:
+            raise ValueError(f"target_grid must be >= 0, got {target_grid}")
         dev = torch.device(device)
         self.b = int(b)
         self.n = int(z)
@@ -630,7 +651,9 @@ class ThermalNetwork:
         self.last_econ_cost = zero(self.b)
 
         self.priority_conflict_mix = bool(priority_conflict_mix)
+        self.target_grid = float(target_grid)
         self.priority_stratum = torch.zeros(self.b, device=dev, dtype=torch.long)
+        self.priority_attempted_stratum = torch.zeros(self.b, device=dev, dtype=torch.long)
 
         def _pulse(on: bool) -> None:
             if on:
@@ -686,20 +709,41 @@ class ThermalNetwork:
         self.target = self.goal1.clone()
         self.dead.zero_()
 
+        def _quantize_scalar(val: float) -> float:
+            if self.target_grid > 0.0:
+                val = round(val / self.target_grid) * self.target_grid
+            return float(torch.tensor(val, dtype=torch.float32).item())
+
+        if self.target_grid > 0.0:
+            self.target[:, : self.n] = (
+                torch.round(self.target[:, : self.n] / self.target_grid) * self.target_grid
+            ).to(dtype=torch.float32)
+
         if self.priority_conflict_mix and pc_plan is not None and self.strict_delivery_cv is not None:
-            info = analyze_thermal_tick0_conflicts(self, grid=0.002, eps=0.001, target_cap=0.45, seed=int(seed) ^ 0x494A11)
+            self.priority_attempted_stratum = pc_plan.clone()
+            # Uniform target resolution across all strata (default grid=0.0 continuous FP32, #497).
+            info = analyze_thermal_tick0_conflicts(
+                self, grid=self.target_grid, eps=0.001, target_cap=0.45, seed=int(seed) ^ 0x494A11
+            )
             tol_n = self.spec[:, : self.n, 2]
             g_sel = torch.Generator(device=dev).manual_seed((int(seed) ^ 0x4945E1) & ((1 << 63) - 1))
             for r_u in range(self.b):
                 st_code = int(pc_plan[r_u].item())
-                if st_code == 1 and bool(info["picked"][r_u].item()):
-                    wi = int(info["pair_idx"][r_u, 0].item())
-                    wj = int(info["pair_idx"][r_u, 1].item())
-                    self.target[r_u, wi] = info["conflict_target"][r_u, wi]
-                    self.target[r_u, wj] = info["conflict_target"][r_u, wj]
-                    self.strict_delivery_cv[r_u].zero_()
-                    self.strict_delivery_cv[r_u, wi] = True
-                    self.priority_stratum[r_u] = 1
+                if st_code == 0:
+                    # Strictly untouched natural start (identical avail, load, hist, target vs mix=False, #497).
+                    self.priority_stratum[r_u] = 0
+                elif st_code == 1:
+                    if bool(info["picked"][r_u].item()):
+                        wi = int(info["pair_idx"][r_u, 0].item())
+                        wj = int(info["pair_idx"][r_u, 1].item())
+                        self.target[r_u, wi] = info["conflict_target"][r_u, wi]
+                        self.target[r_u, wj] = info["conflict_target"][r_u, wj]
+                        self.strict_delivery_cv[r_u].zero_()
+                        self.strict_delivery_cv[r_u, wi] = True
+                        self.priority_stratum[r_u] = 1
+                    else:
+                        # Contention history was modified -> NEVER mislabel as 'natural' (#497).
+                        self.priority_stratum[r_u] = 5
                 elif st_code == 2:
                     # Anti-shortcut: boundary-proximate targets on random pair (wi, wj) that ARE jointly feasible!
                     perm_z = torch.randperm(self.n, generator=g_sel, device=dev)
@@ -707,31 +751,59 @@ class ThermalNetwork:
                     use_cool = bool((torch.rand(1, generator=g_sel, device=dev) < 0.5).item())
                     y_ref_row = info["y_joint_cool"][r_u] if use_cool else info["y_joint_heat"][r_u]
                     sgn = 1.0 if use_cool else -1.0
-                    # Place targets within [y_joint - tol + 0.01, y_joint + tol - 0.01] so single joint action satisfies both!
-                    ti = float((y_ref_row[wi] - sgn * (tol_n[r_u, wi] - 0.02)).clamp(-0.45, 0.45).item())
-                    tj = float((y_ref_row[wj] - sgn * (tol_n[r_u, wj] - 0.02)).clamp(-0.45, 0.45).item())
+                    jit_f = (0.015 + 0.010 * torch.rand(2, generator=g_sel, device=dev)).tolist()
+                    ti = _quantize_scalar(float((y_ref_row[wi] - sgn * (tol_n[r_u, wi] - jit_f[0])).clamp(-0.45, 0.45).item()))
+                    tj = _quantize_scalar(float((y_ref_row[wj] - sgn * (tol_n[r_u, wj] - jit_f[1])).clamp(-0.45, 0.45).item()))
                     if abs(float(y_ref_row[wi].item()) - ti) <= float(tol_n[r_u, wi].item()) - 0.002 and abs(float(y_ref_row[wj].item()) - tj) <= float(tol_n[r_u, wj].item()) - 0.002:
                         self.target[r_u, wi] = ti
                         self.target[r_u, wj] = tj
                         self.strict_delivery_cv[r_u].zero_()
                         self.strict_delivery_cv[r_u, wi] = True
                         self.priority_stratum[r_u] = 2
+                    else:
+                        self.priority_stratum[r_u] = 5
                 elif st_code == 3:
-                    # Designated CV already unreachable on tick 0: trains min deficit & fast recovery without tripping
+                    # Designated CV strictly unreachable on tick 0 using single-zone extreme bounds
+                    # verified AFTER uniform quantization, FP32 rounding & clamping (#497).
                     perm_z = torch.randperm(self.n, generator=g_sel, device=dev)
-                    wi = int(perm_z[0].item())
-                    use_cool = bool((torch.rand(1, generator=g_sel, device=dev) < 0.5).item())
-                    y_ref = float((info["y_joint_cool"][r_u, wi] if use_cool else info["y_joint_heat"][r_u, wi]).item())
-                    sgn = 1.0 if use_cool else -1.0
-                    ti = max(-0.65, min(0.65, y_ref - sgn * (float(tol_n[r_u, wi].item()) + 0.05)))
-                    self.target[r_u, wi] = ti
-                    self.strict_delivery_cv[r_u].zero_()
-                    self.strict_delivery_cv[r_u, wi] = True
-                    self.priority_stratum[r_u] = 3
+                    placed = False
+                    for wi_t in perm_z.tolist():
+                        wi = int(wi_t)
+                        tol_i = float(tol_n[r_u, wi].item())
+                        y_min_i = float(info["y_indiv_min"][r_u, wi].item())
+                        y_max_i = float(info["y_indiv_max"][r_u, wi].item())
+                        pad_i = 0.04 + 0.02 * float(torch.rand(1, generator=g_sel, device=dev).item())
+                        cand_lo = _quantize_scalar(max(-0.85, y_min_i - tol_i - pad_i))
+                        cand_hi = _quantize_scalar(min(0.85, y_max_i + tol_i + pad_i))
+                        ok_lo = (y_min_i - tol_i - cand_lo) > 0.005
+                        ok_hi = (cand_hi - (y_max_i + tol_i)) > 0.005
+                        if ok_lo and ok_hi:
+                            ti = cand_lo if bool((torch.rand(1, generator=g_sel, device=dev) < 0.5).item()) else cand_hi
+                        elif ok_lo:
+                            ti = cand_lo
+                        elif ok_hi:
+                            ti = cand_hi
+                        else:
+                            continue
+                        self.target[r_u, wi] = ti
+                        self.strict_delivery_cv[r_u].zero_()
+                        self.strict_delivery_cv[r_u, wi] = True
+                        self.priority_stratum[r_u] = 3
+                        placed = True
+                        break
+                    if not placed:
+                        self.priority_stratum[r_u] = 5
                 elif st_code == 4:
-                    # One-side local authority drop at handover (publicly visible in snap[:, c:, 8])
-                    perm_z = torch.randperm(self.n, generator=g_sel, device=dev)
-                    wi, wj = int(perm_z[0].item()), int(perm_z[1].item())
+                    # One-side local authority drop at handover (publicly visible in snap[:, c:, 8]);
+                    # reuse matched conflict target pair when available so target values cannot reveal stratum (#497).
+                    if bool(info["picked"][r_u].item()):
+                        wi = int(info["pair_idx"][r_u, 0].item())
+                        wj = int(info["pair_idx"][r_u, 1].item())
+                        self.target[r_u, wi] = info["conflict_target"][r_u, wi]
+                        self.target[r_u, wj] = info["conflict_target"][r_u, wj]
+                    else:
+                        perm_z = torch.randperm(self.n, generator=g_sel, device=dev)
+                        wi, wj = int(perm_z[0].item()), int(perm_z[1].item())
                     self.mob[r_u, wj] = 0.0
                     self.mob[r_u, self.n + wj] = 0.0
                     self.snap[r_u, c:, 8] = self.mob[r_u]
@@ -740,17 +812,37 @@ class ThermalNetwork:
                     self.priority_stratum[r_u] = 4
             self.goal1 = self.target.clone()
             self.spec[:, :c, 6] = self.strict_delivery_cv.to(dtype=self.spec.dtype)
+        elif self.target_grid > 0.0:
+            self.goal1 = self.target.clone()
 
         self.snap[:, :c, 3] = self.target
         full_hist[:, -1] = self.snap
         self.archive, self.hist = _split_archive_and_hist(full_hist, win, k_arch)
 
     def priority_conflict_strata(self) -> dict[str, int]:
-        """Return per-stratum base-unit counts for anti-shortcut priority-conflict coverage (#494)."""
+        """Return per-stratum base-unit counts for anti-shortcut priority-conflict coverage (#494/#497)."""
         out: dict[str, int] = {}
+        st_base = self.priority_stratum[:: self.groups]
         for idx, name in enumerate(PRIORITY_CONFLICT_STRATA):
-            out[name] = int((self.priority_stratum == idx).sum().item())
+            out[name] = int((st_base == idx).sum().item())
         return out
+
+    def priority_conflict_diagnostics(self) -> dict[str, Any]:
+        """Detailed attempted vs realized stratum coverage (paired, unpaired, mode, target_grid) (#497)."""
+        att_base = self.priority_attempted_stratum[:: self.groups]
+        real_base = self.priority_stratum[:: self.groups]
+        attempted = {name: int((att_base == idx).sum().item()) for idx, name in enumerate(PRIORITY_CONFLICT_STRATA[:5])}
+        realized = {name: int((real_base == idx).sum().item()) for idx, name in enumerate(PRIORITY_CONFLICT_STRATA)}
+        return dict(
+            mode=self.mode,
+            topology=self.topology,
+            z=self.n,
+            target_grid=self.target_grid,
+            attempted=attempted,
+            realized=realized,
+            paired_conflict_count=realized["mutual_conflict_selective"],
+            unpaired_contention_count=realized["contention_unpaired"],
+        )
 
     def _flow(self, f: torch.Tensor) -> None:
         n = self.n
