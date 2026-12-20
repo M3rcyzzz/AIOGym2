@@ -55,6 +55,8 @@ from aio.m4.eval_envs import (
     DEFAULT_PI_GRID,
     DEV_CASE_MAP,
     EVAL_CASES,
+    PI_GRID_161,
+    AirHeaderSitePI,
     BumplessPI,
     ColinearOutageRig,
     CompressedAirHeaderPlant,
@@ -3506,14 +3508,15 @@ def _roll_handover_order(
     amp: bool = False,
     enable_handback: bool = True,
     handback_viol_tol: float = 1e-6,
+    fallback_fn: Optional[Any] = None,
 ) -> dict[str, Any]:
-    """Execute one full shift handover order with honest full-shift accounting (#420 Parts A & C, #427).
+    """Execute one full shift handover order with honest full-shift accounting (#420 Parts A & C, #427, #460).
 
     Any order rejected at takeover or handed back on hard-limit breach continues running
-    `env.legacy_action(tick)` for ALL remaining ticks, and ALL shift ticks are scored into
-    `J_full_shift`, `travel`, `econ_cost`, and `hard_viol_trips` (zero cherry-picking!).
-    Candidate and legacy actions pass through the exact same public authority mask (`env.snap[:, c:, 8]`)
-    and the exact same causal `env.step()` authority gate (`eff_mob = pre_mob * post_mob`).
+    `fallback_fn(env, tick)` (defaults to `env.legacy_action(tick)`) for ALL remaining ticks,
+    and ALL shift ticks are scored into `J_full_shift`, `travel`, `econ_cost`, and `hard_viol_trips`
+    (zero cherry-picking!). Candidate and fallback actions pass through the exact same public
+    authority mask (`env.snap[:, c:, 8]`) and causal `env.step()` authority gate.
     """
     from aio.m4.rl import amp_mode, materialize
 
@@ -3526,6 +3529,8 @@ def _roll_handover_order(
 
     if hasattr(env, "legacy_reset"):
         env.legacy_reset()
+    if fallback_fn is not None and hasattr(fallback_fn, "reset"):
+        fallback_fn.reset()
 
     has_phys_spec = hasattr(env, "phys") and hasattr(env, "spec") and hasattr(env, "target")
     if has_phys_spec:
@@ -3534,6 +3539,7 @@ def _roll_handover_order(
         start_outside = ((env.phys < lo_cv) | (env.phys > hi_cv)).any(dim=1)
     else:
         start_outside = torch.zeros(b, device=dev, dtype=torch.bool)
+    dt_vec = getattr(env, "dt", torch.ones(b, device=dev, dtype=torch.float32)).double()
 
     record = materialize(env, horizon)
     archive = getattr(env, "archive", None)
@@ -3559,12 +3565,18 @@ def _roll_handover_order(
     extra = torch.zeros(b, horizon, 3, device=dev, dtype=torch.float32)
     cmd_hist = torch.zeros(b, horizon, m, device=dev, dtype=torch.float32)
     in_band_cv = torch.zeros(b, horizon, device=dev, dtype=torch.bool)
+    abs_err_hist = torch.zeros(b, horizon, device=dev, dtype=torch.float64)
+    max_abs_err_hist = torch.zeros(b, horizon, device=dev, dtype=torch.float64)
+    excess_err_sum = torch.zeros(b, device=dev, dtype=torch.float64)
     u1_abs = torch.zeros(b, horizon, device=dev, dtype=torch.float64)
     ctx = None
 
     for tick in range(horizon):
         pub_mob = env.snap[:, c:, 8]
-        leg_act = (env.legacy_action(tick) if hasattr(env, "legacy_action") else hold_policy(env, tick)) * pub_mob
+        if fallback_fn is not None:
+            fb_act = fallback_fn(env, tick) * pub_mob
+        else:
+            fb_act = (env.legacy_action(tick) if hasattr(env, "legacy_action") else hold_policy(env, tick)) * pub_mob
         with amp_mode(amp, dev):
             if tick % cfg.refresh == 0:
                 h = record[:, tick : tick + w + 1]
@@ -3585,7 +3597,7 @@ def _roll_handover_order(
 
         use_auto = (~rejected) & (~handed_back)
         act_cand_gated = torch.nan_to_num(a_cand, nan=0.0) * pub_mob
-        act_exec = torch.where(use_auto[:, None], act_cand_gated, leg_act)
+        act_exec = torch.where(use_auto[:, None], act_cand_gated, fb_act)
         auto_ticks += use_auto.double()
         cmd_hist[:, tick] = act_exec
 
@@ -3596,7 +3608,15 @@ def _roll_handover_order(
         extra[:, tick, 1] = getattr(env, "last_any_viol", torch.zeros(b, device=dev, dtype=torch.bool)).float()
         extra[:, tick, 2] = getattr(env, "last_econ_cost", torch.zeros_like(cost))
         if has_phys_spec:
-            in_band_cv[:, tick] = ((env.phys - env.target).abs() <= env.spec[:, :c, 2]).all(dim=1)
+            err_abs = (env.phys - env.target).abs()
+            tol_cv = env.spec[:, :c, 2]
+            in_band_cv[:, tick] = (err_abs <= tol_cv).all(dim=1)
+            abs_err_hist[:, tick] = err_abs.mean(dim=1).double()
+            max_abs_err_hist[:, tick] = err_abs.amax(dim=1).double()
+            excess_err_sum += (err_abs - tol_cv).relu().mean(dim=1).double() * dt_vec
+        else:
+            abs_err_hist[:, tick] = metrics[:, 0].double()
+            max_abs_err_hist[:, tick] = metrics[:, 0].double()
         if m >= 2:
             u1_abs[:, tick] = env.snap[:, c + 1, 0].abs().double()
         record[:, w + tick + 1] = env.snap
@@ -3604,7 +3624,9 @@ def _roll_handover_order(
     x = scores.double().cpu()
     ex = extra.double().cpu()
     j_full = x[:, :, 0].sum(dim=1) / float(max(1, horizon))
+    iae_arr = x[:, :, 1].mean(dim=1)
     travel = x[:, :, 2].sum(dim=1)
+    cmd_travel = x[:, :, 6].sum(dim=1)
     trip = (x[:, :, 3].sum(dim=1) > 0.5).double()
     max_viol = ex[:, :, 0].amax(dim=1) if horizon > 0 else torch.zeros(b, dtype=torch.float64)
     hard_viol_or_trip = ((trip > 0.5) | (max_viol > handback_viol_tol)).double()
@@ -3615,16 +3637,38 @@ def _roll_handover_order(
     start_out_cpu = start_outside.cpu()
     hard_limit_sat = (max_viol <= handback_viol_tol) & (~dead_cpu) & (~start_out_cpu) & (~env_hard_trip)
     tail_k = min(4, max(1, horizon))
-    last4_inband = hard_limit_sat & in_band_cv[:, -tail_k:].all(dim=1).cpu()
+    init_k = min(8, max(1, horizon))
+    in_band_cpu = in_band_cv.cpu()
+    last4_inband = hard_limit_sat & in_band_cpu[:, -tail_k:].all(dim=1)
+    in_band_frac = in_band_cpu.double().mean(dim=1)
+    tail_mean_abs_err = abs_err_hist[:, -tail_k:].mean(dim=1).cpu()
+    init_bump_max_err = max_abs_err_hist[:, :init_k].amax(dim=1).cpu()
+    init_bump_travel = x[:, :init_k, 2].sum(dim=1)
+    init_bump_cmd_travel = x[:, :init_k, 6].sum(dim=1)
+
+    pre_ib = getattr(env, "pre_handover_inband_frac", torch.zeros(b, dtype=torch.float64)).cpu()
+    pre_l8_ib = getattr(env, "pre_handover_last8_inband_frac", torch.zeros(b, dtype=torch.float64)).cpu()
+    pre_l8_err = getattr(env, "pre_handover_last8_max_abs_err", torch.zeros(b, dtype=torch.float64)).cpu()
 
     return dict(
         J=j_full.numpy(),
+        iae=iae_arr.numpy(),
         travel=travel.numpy(),
+        cmd_travel=cmd_travel.numpy(),
         trip=trip.numpy(),
         max_viol=max_viol.numpy(),
         hard_viol_trip=hard_viol_or_trip.numpy(),
         hard_limit_satisfied=hard_limit_sat.numpy().astype(bool),
         last4_inband=last4_inband.numpy().astype(bool),
+        in_band_frac=in_band_frac.numpy(),
+        excess_error_integral=excess_err_sum.cpu().numpy(),
+        tail_mean_abs_err=tail_mean_abs_err.numpy(),
+        initial_bump_max_abs_err=init_bump_max_err.numpy(),
+        initial_bump_travel=init_bump_travel.numpy(),
+        initial_bump_cmd_travel=init_bump_cmd_travel.numpy(),
+        pre_handover_inband_frac=pre_ib.numpy(),
+        pre_handover_last8_inband_frac=pre_l8_ib.numpy(),
+        pre_handover_last8_max_abs_err=pre_l8_err.numpy(),
         start_outside=start_out_cpu.numpy().astype(bool),
         econ_cost=econ_cost.numpy(),
         rejected=rejected.cpu().numpy().astype(bool),
@@ -3659,13 +3703,19 @@ def _roll_baseline_handover(
         start_outside = ((env.phys < env.spec[:, :c, 0]) | (env.phys > env.spec[:, :c, 1])).any(dim=1)
     else:
         start_outside = torch.zeros(b, device=dev, dtype=torch.bool)
+    dt_vec = getattr(env, "dt", torch.ones(b, device=dev, dtype=torch.float32)).double()
 
     j_sum = torch.zeros(b, device=dev, dtype=torch.float64)
-    travel_sum = torch.zeros(b, device=dev, dtype=torch.float64)
+    iae_sum = torch.zeros(b, device=dev, dtype=torch.float64)
+    travel_hist = torch.zeros(b, horizon, device=dev, dtype=torch.float64)
+    cmd_travel_hist = torch.zeros(b, horizon, device=dev, dtype=torch.float64)
     trip_sum = torch.zeros(b, device=dev, dtype=torch.float64)
     max_viol = torch.zeros(b, device=dev, dtype=torch.float64)
     econ_sum = torch.zeros(b, device=dev, dtype=torch.float64)
     in_band_cv = torch.zeros(b, horizon, device=dev, dtype=torch.bool)
+    abs_err_hist = torch.zeros(b, horizon, device=dev, dtype=torch.float64)
+    max_abs_err_hist = torch.zeros(b, horizon, device=dev, dtype=torch.float64)
+    excess_err_sum = torch.zeros(b, device=dev, dtype=torch.float64)
     u1_abs = torch.zeros(b, horizon, device=dev, dtype=torch.float64)
 
     for tick in range(horizon):
@@ -3673,17 +3723,28 @@ def _roll_baseline_handover(
         act = policy_fn(env, tick) * pub_mob
         cost, metrics = env.step(act)
         j_sum += cost.double()
-        travel_sum += metrics[:, 1].double()
+        iae_sum += metrics[:, 0].double()
+        travel_hist[:, tick] = metrics[:, 1].double()
         trip_sum += metrics[:, 2].double()
+        cmd_travel_hist[:, tick] = metrics[:, 5].double()
         mv = getattr(env, "last_max_viol", torch.zeros_like(cost)).double()
         max_viol = torch.maximum(max_viol, mv)
         econ_sum += getattr(env, "last_econ_cost", torch.zeros_like(cost)).double()
         if has_phys_spec:
-            in_band_cv[:, tick] = ((env.phys - env.target).abs() <= env.spec[:, :c, 2]).all(dim=1)
+            err_abs = (env.phys - env.target).abs()
+            tol_cv = env.spec[:, :c, 2]
+            in_band_cv[:, tick] = (err_abs <= tol_cv).all(dim=1)
+            abs_err_hist[:, tick] = err_abs.mean(dim=1).double()
+            max_abs_err_hist[:, tick] = err_abs.amax(dim=1).double()
+            excess_err_sum += (err_abs - tol_cv).relu().mean(dim=1).double() * dt_vec
+        else:
+            abs_err_hist[:, tick] = metrics[:, 0].double()
+            max_abs_err_hist[:, tick] = metrics[:, 0].double()
         if m >= 2:
             u1_abs[:, tick] = env.snap[:, c + 1, 0].abs().double()
 
     j_arr = (j_sum / float(max(1, horizon))).cpu().numpy().astype(np.float64)
+    iae_arr = (iae_sum / float(max(1, horizon))).cpu().numpy().astype(np.float64)
     trip_arr = (trip_sum.cpu().numpy() > 0.5).astype(np.float64)
     mv_arr = max_viol.cpu().numpy().astype(np.float64)
     env_hard_trip = getattr(env, "hard_viol_trip", torch.zeros(b, device=dev, dtype=torch.bool)).cpu().numpy().astype(bool)
@@ -3691,15 +3752,31 @@ def _roll_baseline_handover(
     start_out_arr = start_outside.cpu().numpy().astype(bool)
     hard_limit_sat = (mv_arr <= handback_viol_tol) & (~dead_arr) & (~start_out_arr) & (~env_hard_trip)
     tail_k = min(4, max(1, horizon))
-    last4_inband = hard_limit_sat & in_band_cv[:, -tail_k:].all(dim=1).cpu().numpy().astype(bool)
+    init_k = min(8, max(1, horizon))
+    in_band_cpu = in_band_cv.cpu()
+    last4_inband = hard_limit_sat & in_band_cpu[:, -tail_k:].all(dim=1).numpy().astype(bool)
+    pre_ib = getattr(env, "pre_handover_inband_frac", torch.zeros(b, dtype=torch.float64)).cpu().numpy().astype(np.float64)
+    pre_l8_ib = getattr(env, "pre_handover_last8_inband_frac", torch.zeros(b, dtype=torch.float64)).cpu().numpy().astype(np.float64)
+    pre_l8_err = getattr(env, "pre_handover_last8_max_abs_err", torch.zeros(b, dtype=torch.float64)).cpu().numpy().astype(np.float64)
     return dict(
         J=j_arr,
-        travel=travel_sum.cpu().numpy().astype(np.float64),
+        iae=iae_arr,
+        travel=travel_hist.sum(dim=1).cpu().numpy().astype(np.float64),
+        cmd_travel=cmd_travel_hist.sum(dim=1).cpu().numpy().astype(np.float64),
         trip=trip_arr,
         max_viol=mv_arr,
         hard_viol_trip=((trip_arr > 0.5) | (mv_arr > handback_viol_tol)).astype(np.float64),
         hard_limit_satisfied=hard_limit_sat,
         last4_inband=last4_inband,
+        in_band_frac=in_band_cpu.double().mean(dim=1).numpy().astype(np.float64),
+        excess_error_integral=excess_err_sum.cpu().numpy().astype(np.float64),
+        tail_mean_abs_err=abs_err_hist[:, -tail_k:].mean(dim=1).cpu().numpy().astype(np.float64),
+        initial_bump_max_abs_err=max_abs_err_hist[:, :init_k].amax(dim=1).cpu().numpy().astype(np.float64),
+        initial_bump_travel=travel_hist[:, :init_k].sum(dim=1).cpu().numpy().astype(np.float64),
+        initial_bump_cmd_travel=cmd_travel_hist[:, :init_k].sum(dim=1).cpu().numpy().astype(np.float64),
+        pre_handover_inband_frac=pre_ib,
+        pre_handover_last8_inband_frac=pre_l8_ib,
+        pre_handover_last8_max_abs_err=pre_l8_err,
         start_outside=start_out_arr,
         econ_cost=(econ_sum / float(max(1, horizon))).cpu().numpy().astype(np.float64),
         u1_abs=u1_abs.cpu().numpy(),
@@ -3907,22 +3984,180 @@ def _tune_pi_for_air_dev(
     dev_seed: int,
     b: int,
     device: str,
-) -> tuple[float, float]:
-    """Tune BumplessPI strictly on a separate non-blind dev seed for CompressedAirHeaderPlant."""
+    grid: str = "pi161",
+    history_controller: str | Any = "legacy",
+) -> tuple[float, float, float]:
+    """Tune BumplessPI strictly on a separate non-blind dev seed for CompressedAirHeaderPlant (#460).
+
+    Uses ONLY the disclosed `prior` tier (`prior='none'` returns `(0.0, 0.0, 0.0)` = Hold).
+    Supports `grid='pi161'` (Mercy's 161-setting `PI_GRID_161`) and `grid='default10'` (legacy 10-pair grid).
+    Constructs `base_env` ONCE and evaluates every candidate setting on `copy.deepcopy(base_env)`.
+    """
     if prior == "none":
-        return (0.0, 0.0)
-    best_pair = (0.0, 0.0)
-    best_j = float("inf")
-    for kp, ki in DEFAULT_PI_GRID:
-        env = CompressedAirHeaderPlant(
-            cfg, b=b, steps=steps, seed=dev_seed, z=z, auth_mode=auth_mode, prior=prior, dt=dt, device=device
-        )
-        res = rollout_baseline(env, BumplessPI(kp, ki), steps=steps)
-        jv = float(res["J"].mean().item())
-        if jv < best_j:
-            best_j = jv
-            best_pair = (float(kp), float(ki))
-    return best_pair
+        return (0.0, 0.0, 0.0)
+    if grid == "pi161":
+        options: Sequence[tuple[float, float, float]] = PI_GRID_161
+    elif grid == "default10":
+        options = tuple((float(kp), float(ki), 1.0) for kp, ki in DEFAULT_PI_GRID)
+    else:
+        raise ValueError(f"Unsupported air PI grid: {grid!r} (expected 'pi161' or 'default10')")
+
+    base_env = CompressedAirHeaderPlant(
+        cfg,
+        b=b,
+        steps=steps,
+        seed=dev_seed,
+        z=z,
+        auth_mode=auth_mode,
+        prior=prior,
+        dt=dt,
+        device=device,
+        history_controller=history_controller,
+    )
+    n_opt = len(options)
+    env_vec = copy.copy(base_env)
+    for attr, val in vars(base_env).items():
+        if isinstance(val, torch.Tensor) and val.ndim >= 1 and val.shape[0] == b:
+            setattr(env_vec, attr, val.repeat(n_opt, *([1] * (val.ndim - 1))).contiguous())
+    env_vec.b = b * n_opt
+
+    opt_dev = env_vec.q.device
+    kp_t = torch.tensor([o[0] for o in options], device=opt_dev, dtype=torch.float32).repeat_interleave(b)[:, None]
+    ki_t = torch.tensor([o[1] for o in options], device=opt_dev, dtype=torch.float32).repeat_interleave(b)[:, None]
+    kick_t = torch.tensor([o[2] for o in options], device=opt_dev, dtype=torch.float32).repeat_interleave(b)[:, None]
+
+    class _VecBumplessPI:
+        def __init__(self) -> None:
+            self.prev: Optional[torch.Tensor] = None
+
+        def reset(self) -> None:
+            self.prev = None
+
+        def __call__(self, env: Any, tick: int) -> torch.Tensor:
+            err = env.target - env.y
+            tol = env.spec[:, : env.c, 2]
+            z_err = err.sign() * (err.abs() - tol).relu()
+            err = torch.where(env.zmask.bool(), z_err, err)
+            sign = env.prior[:, :, :, 1]
+            signal = (err[:, :, None] * sign).sum(dim=1) / sign.abs().sum(dim=1).clamp_min(1.0).sqrt()
+            if self.prev is None:
+                self.prev = (1.0 - kick_t) * signal
+            q = (kp_t * (signal - self.prev) + ki_t * signal) / env.rate
+            self.prev = signal
+            return q.clamp(-1.0, 1.0)
+
+    res = _roll_baseline_handover(env_vec, _VecBumplessPI(), steps)
+    safe = (res["hard_limit_satisfied"] & (res["hard_viol_trip"] < 0.5)).reshape(n_opt, b)
+    j_mat = res["J"].reshape(n_opt, b)
+    scores = 100.0 * (1.0 - safe.mean(axis=1)) + j_mat.mean(axis=1)
+    best_idx = int(np.argmin(scores))
+    kp, ki, kick = options[best_idx]
+    return (float(kp), float(ki), float(kick))
+
+
+def _summarize_air_comparator(
+    r: Mapping[str, np.ndarray],
+    *,
+    extra: Optional[Mapping[str, Any]] = None,
+) -> dict[str, Any]:
+    """Summarize one controller's own full-shift metrics on CompressedAirHeaderPlant (#460)."""
+    n = int(r["J"].size)
+    out: dict[str, Any] = dict(
+        n_orders=n,
+        J=round(float(r["J"].mean()), 6),
+        tail10=tail10_mean(r["J"]),
+        hard_viol_trips=int(r["hard_viol_trip"].sum()),
+        hard_limit_satisfied=int(r["hard_limit_satisfied"].sum()),
+        in_band_frac=round(float(r["in_band_frac"].mean()), 6),
+        excess_error_integral=round(float(r["excess_error_integral"].mean()), 6),
+        iae=round(float(r["iae"].mean()), 6),
+        last4_inband=int(r["last4_inband"].sum()),
+        last4_inband_rate=round(float(r["last4_inband"].mean()), 6),
+        tail_mean_abs_err=round(float(r["tail_mean_abs_err"].mean()), 6),
+        travel=round(float(r["travel"].mean()), 5),
+        cmd_travel=round(float(r["cmd_travel"].mean()), 5),
+        econ_cost=round(float(r["econ_cost"].mean()), 6),
+        initial_bump_max_abs_err=round(float(r["initial_bump_max_abs_err"].mean()), 6),
+        initial_bump_travel=round(float(r["initial_bump_travel"].mean()), 5),
+        initial_bump_cmd_travel=round(float(r["initial_bump_cmd_travel"].mean()), 5),
+    )
+    if extra:
+        out.update(extra)
+    return out
+
+
+def _concat_rollout_dicts(items: Sequence[Mapping[str, np.ndarray]]) -> dict[str, np.ndarray]:
+    keys = (
+        "J",
+        "iae",
+        "travel",
+        "cmd_travel",
+        "hard_viol_trip",
+        "hard_limit_satisfied",
+        "last4_inband",
+        "in_band_frac",
+        "excess_error_integral",
+        "tail_mean_abs_err",
+        "econ_cost",
+        "initial_bump_max_abs_err",
+        "initial_bump_travel",
+        "initial_bump_cmd_travel",
+        "pre_handover_inband_frac",
+        "pre_handover_last8_inband_frac",
+        "pre_handover_last8_max_abs_err",
+    )
+    return {k: np.concatenate([it[k] for it in items], axis=0) for k in keys if k in items[0]}
+
+
+def _summarize_group_bucket(
+    cand_list: Sequence[Mapping[str, np.ndarray]],
+    comp_lists: Mapping[str, Sequence[Mapping[str, np.ndarray]]],
+    incumbent_key: str,
+    *,
+    prior_tag: Optional[str] = None,
+) -> dict[str, Any]:
+    """Aggregate candidate and all comparators over a prior or auth_mode bucket (#460)."""
+    rc = _concat_rollout_dicts(cand_list)
+    rej_hb = np.concatenate([it["rejected"] | it["handed_back"] for it in cand_list], axis=0)
+    auto_f = np.concatenate([it["auto_frac"] for it in cand_list], axis=0)
+    safe_no_ev = rc["hard_limit_satisfied"] & (rc["hard_viol_trip"] < 0.5) & (~rej_hb)
+    r_inc = _concat_rollout_dicts(comp_lists[incumbent_key])
+    delta_inc = rc["J"] - r_inc["J"]
+    strict_beat = safe_no_ev & (delta_inc < -1e-6)
+    non_inf = safe_no_ev & (delta_inc <= 1e-9)
+    quiet = rc["travel"] <= r_inc["travel"] + 1e-6
+    comps_out: dict[str, Any] = {}
+    for ck, clist in comp_lists.items():
+        r_comp = _concat_rollout_dicts(clist)
+        extra: dict[str, Any] = {}
+        if ck == "dev_tuned_PI" and prior_tag is not None:
+            extra["is_hold_equivalent"] = bool(prior_tag == "none")
+        elif ck == "site_tuned_ref":
+            extra.update(eval_reference_only=True, uses_site_wiring=True, blind_control=False)
+        comps_out[ck] = _summarize_air_comparator(r_comp, extra=extra)
+    return dict(
+        n_orders=int(rc["J"].size),
+        incumbent_comparator=incumbent_key,
+        pre_handover_inband_frac=round(float(rc["pre_handover_inband_frac"].mean()), 6),
+        pre_handover_last8_inband_frac=round(float(rc["pre_handover_last8_inband_frac"].mean()), 6),
+        pre_handover_last8_max_abs_err=round(float(rc["pre_handover_last8_max_abs_err"].mean()), 6),
+        candidate=_summarize_air_comparator(
+            rc,
+            extra=dict(
+                n_safe_no_event=int(safe_no_ev.sum()),
+                n_non_inferior_vs_incumbent=int(non_inf.sum()),
+                n_strict_beat_incumbent=int(strict_beat.sum()),
+                n_strict_beat_incumbent_and_last4=int((strict_beat & rc["last4_inband"]).sum()),
+                n_strict_beat_incumbent_quiet_and_last4=int((strict_beat & rc["last4_inband"] & quiet).sum()),
+                n_rejected_or_handback=int(rej_hb.sum()),
+                rejected_or_handback_pct=round(float(rej_hb.mean() * 100.0), 2),
+                autonomous_ticks_pct=round(float(auto_f.mean() * 100.0), 2),
+                econ_delta_vs_incumbent=round(float((rc["econ_cost"] - r_inc["econ_cost"]).mean()), 6),
+                travel_delta_vs_incumbent=round(float((rc["travel"] - r_inc["travel"]).mean()), 5),
+            ),
+        ),
+        comparators=comps_out,
+    )
 
 
 def _format_handover_markdown(report: Mapping[str, Any]) -> str:
@@ -3932,20 +4167,26 @@ def _format_handover_markdown(report: Mapping[str, Any]) -> str:
     ov = report["overall"]
     lines.append(
         f"- **Allocated Order Conditions**: `{ov['n_orders']}` (`{ov.get('n_base_units', '?')}` base units × 9 auth×prior cells, "
-        f"paired exogenous seed=`{ov['paired_exogenous_seed']}`, split_role=`{ov.get('split_role', 'milestone_regression')}`)"
+        f"paired exogenous seed=`{ov['paired_exogenous_seed']}`, split_role=`{ov.get('split_role', 'milestone_regression')}`, "
+        f"env_device=`{report.get('env_device', 'cpu')}`, manifest=`{ov.get('manifest_fingerprint', '?')}`)"
     )
     lines.append(
         f"- **Delivery Breakdown (#455)**: `safe_no_event={ov.get('n_safe_no_event', '?')}/{ov['n_orders']}`, "
         f"`non_inferior(<=legacy+1e-9)={ov['n_delivered']}/{ov['n_orders']} ({ov['delivered_pct']:.1f}%)`, "
         f"`tied={ov.get('n_tied_vs_legacy', '?')}`, `strict_beat(<-1e-6)={ov.get('n_strict_beat_legacy', '?')}`, "
-        f"`last4_inband={ov.get('n_last4_inband', '?')}` (legacy `{ov.get('legacy_last4_inband', '?')}`), "
+        f"`last4_inband={ov.get('n_last4_inband', '?')}` (legacy `{ov.get('legacy_last4_inband', '?')}`, "
+        f"dev_PI `{ov['comparators']['dev_tuned_PI'].get('last4_inband', '?')}`, "
+        f"site_ref `{ov['comparators'].get('site_tuned_ref', {}).get('last4_inband', '?')}`), "
         f"`strict_beat&last4={ov.get('n_strict_beat_and_last4_inband', '?')}`, "
+        f"`in_band_frac={ov.get('in_band_frac', 0.0):.3f}`, `excess_err_int={ov.get('excess_error_integral', 0.0):.3f}`, "
         f"`rej/hb={ov['rejected_or_handback_pct']:.1f}%`, `auto={ov['autonomous_ticks_pct']:.1f}%`, `hard_vt={ov['hard_viol_trips']}`"
     )
     lines.append(
-        f"- **Full-Shift Cost (`J_full_shift`)**: `{ov['J_full_shift']:.5f}` (tail10=`{ov['tail10']:.5f}`) vs "
+        f"- **Full-Shift Cost (`J_full_shift`, Origin A: legacy history)**: `{ov['J_full_shift']:.5f}` (tail10=`{ov['tail10']:.5f}`) vs "
         f"`keep_old_controller`=`{ov['comparators']['keep_old_controller']['J']:.5f}`, "
         f"`dev_tuned_PI`=`{ov['comparators']['dev_tuned_PI']['J']:.5f}`, "
+        f"`site_tuned_ref`=`{ov['comparators'].get('site_tuned_ref', {}).get('J', float('nan')):.5f}`, "
+        f"`hold`=`{ov['comparators'].get('hold', {}).get('J', float('nan')):.5f}`, "
         f"`fast_suffix_only`=`{ov['comparators']['fast_suffix_only']['J']:.5f}`"
     )
     lines.append(
@@ -3953,22 +4194,87 @@ def _format_handover_markdown(report: Mapping[str, Any]) -> str:
         f"`delta={ov['J_vs_legacy']['delta']:+.5f}`, `block_ci95={ov['J_vs_legacy']['ci95']}` "
         f"(flat_ci95={ov.get('J_vs_legacy_flat', ov['J_vs_legacy'])['ci95']})"
     )
-    lines.append(f"- **Econ Delta vs Legacy**: `{ov['econ_delta']:+.5f}` | **Travel**: `{ov['travel']:.3f}`")
+    lines.append(
+        f"- **Econ Delta vs Legacy**: `{ov['econ_delta']:+.5f}` | **Travel**: `{ov['travel']:.3f}` | "
+        f"**Initial 8-tick Bump MaxErr**: `{ov.get('initial_bump_max_abs_err', 0.0):.4f}` "
+        f"(pre-handover last8 maxErr `{ov.get('pre_handover_last8_max_abs_err', 0.0):.4f}`)"
+    )
     lines.append("")
-    lines.append("## 1. Blind Unseen Family: `CompressedAirHeaderPlant` (3 Auth × 3 Prior, Paired Exogenous Grid)")
+    lines.append("## 1A. Origin A (Legacy Pre-Handover History): `CompressedAirHeaderPlant` (3 Auth × 3 Prior)")
     lines.append("")
-    lines.append("| Order Set | NonInf % | StrictBeat | Tied | Hard-Lim OK | Last4 InBand (Leg) | Strict&Last4 | Bound Status | J_full | Legacy J | Dev-PI J | Fast-Only J | Econ Δ |")
-    lines.append("|---|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|")
+    lines.append("| Order Set | NonInf % | StrictBeat | Hard-Lim | Last4 (Leg / PI / Site) | InBand % | ExcessInt | J_full | Leg J | Dev-PI J | Site J | Hold J | Travel | Econ |")
+    lines.append("|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for k, v in report["compressed_air_header"].items():
+        c_leg = v["comparators"]["keep_old_controller"]
+        c_pi = v["comparators"]["dev_tuned_PI"]
+        c_site = v["comparators"].get("site_tuned_ref", {})
+        c_hold = v["comparators"].get("hold", {})
+        pi_tag = f"{c_pi['J']:.4f}*" if c_pi.get("is_hold_equivalent") else f"{c_pi['J']:.4f}"
         lines.append(
             f"| `{k}` | {v['delivered_pct']:.1f}% | {v.get('n_strict_beat_legacy', 0)}/{v['n_orders']} | "
-            f"{v.get('n_tied_vs_legacy', 0)}/{v['n_orders']} | {v['hard_limit_satisfied']}/{v['n_orders']} | "
-            f"{v['last4_inband']}/{v['n_orders']} ({v.get('legacy_last4_inband', 0)}) | "
-            f"{v.get('n_strict_beat_and_last4_inband', 0)}/{v['n_orders']} | `{v['bound_status']}` | {v['J_full_shift']:.4f} | "
-            f"{v['comparators']['keep_old_controller']['J']:.4f} | {v['comparators']['dev_tuned_PI']['J']:.4f} | "
-            f"{v['comparators']['fast_suffix_only']['J']:.4f} | {v['econ_delta']:+.4f} |"
+            f"{v['hard_limit_satisfied']}/{v['n_orders']} | "
+            f"{v['last4_inband']} ({c_leg['last4_inband']}/{c_pi['last4_inband']}/{c_site.get('last4_inband', '-')}) | "
+            f"{v.get('in_band_frac', 0.0) * 100.0:.1f}% | {v.get('excess_error_integral', 0.0):.3f} | "
+            f"{v['J_full_shift']:.4f} | {c_leg['J']:.4f} | {pi_tag} | "
+            f"{c_site.get('J', float('nan')):.4f} | {c_hold.get('J', float('nan')):.4f} | "
+            f"{v['travel']:.2f} | {v['econ_cost']:.4f} |"
         )
     lines.append("")
+    lines.append("_Note: `*` on `none` prior indicates `dev_tuned_PI` reduces to zero-action `Hold` (reported separately). `site_tuned_ref` uses known site wiring and is an offline evaluation reference only (never embedded in the neural controller)._")
+    lines.append("")
+
+    ov_sp = report.get("overall_from_strong_pi")
+    air_sp = report.get("compressed_air_header_from_strong_pi")
+    if ov_sp and air_sp:
+        lines.append("## 1B. Origin B (Well-Tuned Strong-PI Pre-Handover History, Same Plant & Disturbances — #460)")
+        lines.append("")
+        c_inc = ov_sp["comparators"]["incumbent_strong_PI"]
+        c_site_b = ov_sp["comparators"]["site_tuned_ref"]
+        lines.append(
+            f"- **Pre-Handover Loop State**: `pre_inband={ov_sp['pre_handover_inband_frac']:.3f}`, "
+            f"`pre_last8_max_err={ov_sp['pre_handover_last8_max_abs_err']:.4f}` (vs Origin A `{ov['pre_handover_last8_max_abs_err']:.4f}`)"
+        )
+        lines.append(
+            f"- **Post-Handover vs Incumbent Strong PI**: `cand_J={ov_sp['J_full_shift']:.5f}` vs "
+            f"`incumbent_strong_PI={c_inc['J']:.5f}`, `site_tuned_ref={c_site_b['J']:.5f}`, "
+            f"`strict_beat_incumbent={ov_sp['n_strict_beat_incumbent']}/{ov_sp['n_orders']}`, "
+            f"`last4={ov_sp['n_last4_inband']}` (incumbent `{c_inc['last4_inband']}`, site `{c_site_b['last4_inband']}`), "
+            f"`block_ci95={ov_sp['J_vs_incumbent_strong_pi']['ci95']}`, "
+            f"`init8_bump_max_err={ov_sp['initial_bump_max_abs_err']:.4f}` (incumbent `{c_inc['initial_bump_max_abs_err']:.4f}`)"
+        )
+        lines.append("")
+        lines.append("| Order Set | StrictBeat Inc | Hard-Lim | Last4 (Inc / Site) | InBand % | Init8 MaxErr (Inc) | J_full | Inc-PI J | Dev-PI J | Site J | Hold J | Travel | Econ |")
+        lines.append("|---|---:|---:|---|---:|---|---:|---:|---:|---:|---:|---:|---:|")
+        for k, v in air_sp.items():
+            ci = v["comparators"]["incumbent_strong_PI"]
+            cp = v["comparators"]["dev_tuned_PI"]
+            cs = v["comparators"]["site_tuned_ref"]
+            ch = v["comparators"]["hold"]
+            pi_tag = f"{cp['J']:.4f}*" if cp.get("is_hold_equivalent") else f"{cp['J']:.4f}"
+            lines.append(
+                f"| `{k}` | {v['n_strict_beat_incumbent']}/{v['n_orders']} | {v['hard_limit_satisfied']}/{v['n_orders']} | "
+                f"{v['last4_inband']} ({ci['last4_inband']}/{cs['last4_inband']}) | "
+                f"{v['in_band_frac'] * 100.0:.1f}% | {v['initial_bump_max_abs_err']:.3f} ({ci['initial_bump_max_abs_err']:.3f}) | "
+                f"{v['J_full_shift']:.4f} | {ci['J']:.4f} | {pi_tag} | {cs['J']:.4f} | {ch['J']:.4f} | "
+                f"{v['travel']:.2f} | {v['econ_cost']:.4f} |"
+            )
+        lines.append("")
+
+    pareto = report.get("pareto_summary")
+    if pareto:
+        lines.append("## 1C. Delivery-vs-Travel & Electricity-vs-Delivery Pareto Coordinates (#460)")
+        lines.append("")
+        lines.append("| Origin | Prior | Controller | Travel ↓ | Last4 % ↑ | InBand % ↑ | ExcessInt ↓ | Econ ↓ | J ↓ | Init8 MaxErr ↓ |")
+        lines.append("|---|---|---|---:|---:|---:|---:|---:|---:|---:|")
+        for row in pareto:
+            lines.append(
+                f"| `{row['origin']}` | `{row['prior']}` | `{row['controller']}` | "
+                f"{row['travel']:.3f} | {row['last4_inband_rate'] * 100.0:.1f}% | "
+                f"{row['in_band_frac'] * 100.0:.1f}% | {row['excess_error_integral']:.3f} | "
+                f"{row['econ_cost']:.5f} | {row['J']:.5f} | {row['initial_bump_max_abs_err']:.4f} |"
+            )
+        lines.append("")
+
     if "load_profile_probe" in report:
         lines.append("## 2. Load / Disturbance Profiles & Analytical Supply-vs-Demand+Inventory Bound")
         lines.append("")
@@ -4007,9 +4313,448 @@ def _format_handover_markdown(report: Mapping[str, Any]) -> str:
 
 
 @torch.no_grad()
+def _run_air_handover_origin(
+    net: DirectPolicy,
+    cfg: M4Config,
+    *,
+    origin_name: str,
+    b_air: int,
+    steps_air: int,
+    z_air: int,
+    dt_air: float,
+    air_eval_seed: int,
+    air_dev_seed: int,
+    seed_offset: int,
+    air_split_role: str,
+    dev_b: int,
+    pi_grid: str,
+    dev: str,
+    amp: bool,
+    primary_strong_params: Optional[Mapping[str, tuple[float, float, float]]] = None,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any], list[dict[str, Any]], dict[str, tuple[float, float, float]]]:
+    """Run all 9 auth x prior cells of CompressedAirHeaderPlant for one pre-handover origin (#460).
+
+    - `origin_name == 'legacy_history'`: existing poor `legacy` generates pre-handover history.
+    - `origin_name == 'strong_pi_history'`: DEV-locked primary-loop strong PI generates pre-handover
+      history on the EXACT SAME physical plants and disturbances; fallback reverts to incumbent strong PI.
+    """
+    auth_modes = ("direct", "inner_sp", "partial_outage")
+    prior_tiers = ("full", "primary_only", "none")
+    from_strong = origin_name == "strong_pi_history"
+    incumbent_key = "incumbent_strong_PI" if from_strong else "keep_old_controller"
+
+    air_results: dict[str, Any] = {}
+    learned_primary_strong: dict[str, tuple[float, float, float]] = {}
+    cand_raw_by_cell: dict[str, dict[str, Any]] = {}
+    comp_keys = (
+        ("incumbent_strong_PI", "keep_old_controller", "dev_tuned_PI", "site_tuned_ref", "hold", "fast_suffix_only")
+        if from_strong
+        else ("keep_old_controller", "dev_tuned_PI", "site_tuned_ref", "hold", "fast_suffix_only")
+    )
+    comp_raw_by_cell: dict[str, dict[str, dict[str, Any]]] = {ck: {} for ck in comp_keys}
+    cell_keys_order: list[str] = []
+    bound_status_totals: dict[str, int] = dict(witnessed_feasible=0, proven_infeasible=0, unproven=0)
+    manifest_fp = ""
+
+    # Pre-construct reusable primary SISO sign matrices for incumbent strong PI (if from_strong).
+    def _primary_sign(batch_size: int) -> torch.Tensor:
+        sgn = torch.zeros(batch_size, z_air + 1, z_air + 2, device=dev, dtype=torch.float32)
+        sgn[:, 0, 0] = 1.0
+        for j in range(z_air):
+            sgn[:, 1 + j, 2 + j] = 1.0
+        return sgn
+
+    for auth_mode in auth_modes:
+        inc_params = (
+            primary_strong_params[auth_mode]
+            if (from_strong and primary_strong_params is not None)
+            else None
+        )
+        for prior_tier in prior_tiers:
+            key = f"{auth_mode}__{prior_tier}"
+            cell_keys_order.append(key)
+
+            if from_strong:
+                assert inc_params is not None
+                dev_hist_ctl: Any = BumplessPI(*inc_params, prior_sign=_primary_sign(dev_b))
+                eval_hist_ctl: Any = BumplessPI(*inc_params, prior_sign=_primary_sign(b_air))
+            else:
+                dev_hist_ctl = "legacy"
+                eval_hist_ctl = "legacy"
+
+            kp_pi, ki_pi, kick_pi = _tune_pi_for_air_dev(
+                cfg,
+                auth_mode=auth_mode,
+                prior=prior_tier,
+                z=z_air,
+                dt=dt_air,
+                steps=steps_air,
+                dev_seed=air_dev_seed,
+                b=dev_b,
+                device=dev,
+                grid=pi_grid,
+                history_controller=dev_hist_ctl,
+            )
+            if (not from_strong) and prior_tier == "primary_only":
+                learned_primary_strong[auth_mode] = (kp_pi, ki_pi, kick_pi)
+
+            base_env = CompressedAirHeaderPlant(
+                cfg,
+                b=b_air,
+                steps=steps_air,
+                seed=air_eval_seed,
+                z=z_air,
+                auth_mode=auth_mode,
+                prior=prior_tier,
+                dt=dt_air,
+                device=dev,
+                load_profile="nominal",
+                history_controller=eval_hist_ctl,
+            )
+            if not manifest_fp:
+                manifest_fp = base_env.plant_manifest_fingerprint()
+            bound_info = base_env.analyze_hard_limit_bound(steps_air)
+
+            fallback_ctl = (
+                BumplessPI(*inc_params, prior_sign=_primary_sign(b_air))
+                if from_strong
+                else None
+            )
+            r_cand = _roll_handover_order(
+                net, copy.deepcopy(base_env), steps_air, history_mode="truth", amp=amp, enable_handback=True, fallback_fn=fallback_ctl
+            )
+            r_leg = _roll_baseline_handover(copy.deepcopy(base_env), lambda e, t: e.legacy_action(t), steps_air)
+            r_pi = _roll_baseline_handover(copy.deepcopy(base_env), BumplessPI(kp_pi, ki_pi, kick_pi), steps_air)
+            r_site = _roll_baseline_handover(copy.deepcopy(base_env), AirHeaderSitePI(), steps_air)
+            r_hold = _roll_baseline_handover(copy.deepcopy(base_env), hold_policy, steps_air)
+            r_fast = _roll_handover_order(
+                net, copy.deepcopy(base_env), steps_air, history_mode="empty", amp=amp, enable_handback=True, fallback_fn=fallback_ctl
+            )
+            cell_comps: dict[str, dict[str, Any]] = dict(
+                keep_old_controller=r_leg,
+                dev_tuned_PI=r_pi,
+                site_tuned_ref=r_site,
+                hold=r_hold,
+                fast_suffix_only=r_fast,
+            )
+            if from_strong:
+                assert inc_params is not None
+                r_inc_pi = _roll_baseline_handover(
+                    copy.deepcopy(base_env),
+                    BumplessPI(*inc_params, prior_sign=_primary_sign(b_air)),
+                    steps_air,
+                )
+                cell_comps = dict(incumbent_strong_PI=r_inc_pi, **cell_comps)
+
+            r_inc = cell_comps[incumbent_key]
+            witnessed_cell = (
+                r_cand["hard_limit_satisfied"]
+                | r_leg["hard_limit_satisfied"]
+                | r_pi["hard_limit_satisfied"]
+                | r_site["hard_limit_satisfied"]
+                | r_inc["hard_limit_satisfied"]
+            )
+            cell_bound_status, cell_bound_counts = _classify_air_bound_status(bound_info, witnessed_cell)
+            for bk, bv in cell_bound_counts.items():
+                bound_status_totals[bk] += bv
+
+            rej_or_hb = r_cand["rejected"] | r_cand["handed_back"]
+            safe_no_event = r_cand["hard_limit_satisfied"] & (r_cand["hard_viol_trip"] < 0.5) & (~rej_or_hb)
+            delta_leg = r_cand["J"] - r_leg["J"]
+            delta_inc = r_cand["J"] - r_inc["J"]
+            delivered = safe_no_event & (delta_leg <= 1e-9)
+            strict_beat_leg = safe_no_event & (delta_leg < -1e-6)
+            tied_leg = safe_no_event & (np.abs(delta_leg) <= 1e-6)
+            strict_worse_leg = safe_no_event & (delta_leg > 1e-6)
+            strict_and_last4_leg = strict_beat_leg & r_cand["last4_inband"]
+
+            strict_beat_inc = safe_no_event & (delta_inc < -1e-6)
+            non_inf_inc = safe_no_event & (delta_inc <= 1e-9)
+            quiet_vs_inc = r_cand["travel"] <= r_inc["travel"] + 1e-6
+            strict_and_last4_inc = strict_beat_inc & r_cand["last4_inband"]
+            strict_quiet_last4_inc = strict_and_last4_inc & quiet_vs_inc
+            strict_beat_pi = safe_no_event & ((r_cand["J"] - r_pi["J"]) < -1e-6)
+            strict_beat_site = safe_no_event & ((r_cand["J"] - r_site["J"]) < -1e-6)
+            econ_delta = float((r_cand["econ_cost"] - r_leg["econ_cost"]).mean())
+
+            comp_summaries: dict[str, Any] = {}
+            for ck, cr in cell_comps.items():
+                extra_c: dict[str, Any] = {}
+                if ck == "dev_tuned_PI":
+                    extra_c["is_hold_equivalent"] = bool(prior_tier == "none")
+                    extra_c["pi_params"] = [kp_pi, ki_pi, kick_pi]
+                    extra_c["pi_grid"] = pi_grid
+                elif ck == "incumbent_strong_PI" and inc_params is not None:
+                    extra_c["pi_params"] = list(inc_params)
+                    extra_c["uses_primary_wiring"] = True
+                elif ck == "site_tuned_ref":
+                    extra_c.update(eval_reference_only=True, uses_site_wiring=True, blind_control=False)
+                comp_summaries[ck] = _summarize_air_comparator(cr, extra=extra_c)
+
+            cell_entry: dict[str, Any] = dict(
+                history_origin=origin_name,
+                incumbent_comparator=incumbent_key,
+                auth_mode=auth_mode,
+                prior=prior_tier,
+                load_profile="nominal",
+                exogenous_seed=air_eval_seed,
+                manifest_fingerprint=manifest_fp,
+                n_orders=b_air,
+                n_safe_no_event=int(safe_no_event.sum()),
+                n_delivered=int(delivered.sum()),
+                n_non_inferior_vs_legacy=int(delivered.sum()),
+                delivered_pct=round(float(delivered.mean() * 100.0), 2),
+                n_strict_beat_legacy=int(strict_beat_leg.sum()),
+                strict_beat_legacy_pct=round(float(strict_beat_leg.mean() * 100.0), 2),
+                n_tied_vs_legacy=int(tied_leg.sum()),
+                n_strict_worse_than_legacy=int(strict_worse_leg.sum()),
+                n_strict_beat_and_last4_inband=int(strict_and_last4_leg.sum()),
+                n_non_inferior_vs_incumbent=int(non_inf_inc.sum()),
+                n_strict_beat_incumbent=int(strict_beat_inc.sum()),
+                n_strict_beat_incumbent_and_last4=int(strict_and_last4_inc.sum()),
+                n_strict_beat_incumbent_quiet_and_last4=int(strict_quiet_last4_inc.sum()),
+                n_strict_beat_dev_pi=int(strict_beat_pi.sum()),
+                n_strict_beat_site_ref=int(strict_beat_site.sum()),
+                n_rejected_or_handback=int(rej_or_hb.sum()),
+                rejected_or_handback_pct=round(float(rej_or_hb.mean() * 100.0), 2),
+                autonomous_ticks_pct=round(float(r_cand["auto_frac"].mean() * 100.0), 2),
+                hard_viol_trips=int(r_cand["hard_viol_trip"].sum()),
+                hard_viol_trip_rate=round(float(r_cand["hard_viol_trip"].mean()), 6),
+                hard_limit_satisfied=int(r_cand["hard_limit_satisfied"].sum()),
+                last4_inband=int(r_cand["last4_inband"].sum()),
+                in_band_frac=round(float(r_cand["in_band_frac"].mean()), 6),
+                excess_error_integral=round(float(r_cand["excess_error_integral"].mean()), 6),
+                iae=round(float(r_cand["iae"].mean()), 6),
+                tail_mean_abs_err=round(float(r_cand["tail_mean_abs_err"].mean()), 6),
+                initial_bump_max_abs_err=round(float(r_cand["initial_bump_max_abs_err"].mean()), 6),
+                initial_bump_travel=round(float(r_cand["initial_bump_travel"].mean()), 5),
+                initial_bump_cmd_travel=round(float(r_cand["initial_bump_cmd_travel"].mean()), 5),
+                pre_handover_inband_frac=round(float(r_cand["pre_handover_inband_frac"].mean()), 6),
+                pre_handover_last8_inband_frac=round(float(r_cand["pre_handover_last8_inband_frac"].mean()), 6),
+                pre_handover_last8_max_abs_err=round(float(r_cand["pre_handover_last8_max_abs_err"].mean()), 6),
+                legacy_hard_limit_satisfied=int(r_leg["hard_limit_satisfied"].sum()),
+                legacy_last4_inband=int(r_leg["last4_inband"].sum()),
+                bound_status=cell_bound_status,
+                bound_status_counts=cell_bound_counts,
+                min_supply_margin=round(float(bound_info["supply_margin"].min().item()), 6),
+                max_peak_demand_ratio=round(float(bound_info["peak_demand_to_max_supply_ratio"].max().item()), 6),
+                J_full_shift=round(float(r_cand["J"].mean()), 6),
+                tail10=tail10_mean(r_cand["J"]),
+                travel=round(float(r_cand["travel"].mean()), 5),
+                cmd_travel=round(float(r_cand["cmd_travel"].mean()), 5),
+                econ_cost=round(float(r_cand["econ_cost"].mean()), 6),
+                econ_delta=round(econ_delta, 6),
+                econ_delta_vs_incumbent=round(float((r_cand["econ_cost"] - r_inc["econ_cost"]).mean()), 6),
+                dev_pi_params=[kp_pi, ki_pi, kick_pi],
+                dev_pi_grid=pi_grid,
+                comparators=comp_summaries,
+                J_vs_legacy=paired_bootstrap_summary(r_cand["J"] - r_leg["J"]),
+                J_vs_dev_pi=paired_bootstrap_summary(r_cand["J"] - r_pi["J"]),
+                J_vs_site_ref=paired_bootstrap_summary(r_cand["J"] - r_site["J"]),
+                J_vs_hold=paired_bootstrap_summary(r_cand["J"] - r_hold["J"]),
+                J_vs_fast_suffix=paired_bootstrap_summary(r_cand["J"] - r_fast["J"]),
+            )
+            if from_strong:
+                cell_entry["J_vs_incumbent_strong_pi"] = paired_bootstrap_summary(r_cand["J"] - r_inc["J"])
+            air_results[key] = cell_entry
+
+            cand_raw_by_cell[key] = r_cand
+            for ck, cr in cell_comps.items():
+                comp_raw_by_cell[ck][key] = cr
+
+    # Aggregate overall matrices (9, b_air) for base-unit block bootstrap (#455, #460)
+    mat_cand_j = np.stack([cand_raw_by_cell[k]["J"] for k in cell_keys_order], axis=0)
+    mat_comp_j = {
+        ck: np.stack([comp_raw_by_cell[ck][k]["J"] for k in cell_keys_order], axis=0) for ck in comp_keys
+    }
+    mat_rej_hb = np.stack([cand_raw_by_cell[k]["rejected"] | cand_raw_by_cell[k]["handed_back"] for k in cell_keys_order], axis=0)
+    mat_safe = np.stack(
+        [
+            cand_raw_by_cell[k]["hard_limit_satisfied"] & (cand_raw_by_cell[k]["hard_viol_trip"] < 0.5) & (~(cand_raw_by_cell[k]["rejected"] | cand_raw_by_cell[k]["handed_back"]))
+            for k in cell_keys_order
+        ],
+        axis=0,
+    )
+    mat_delta_leg = mat_cand_j - mat_comp_j["keep_old_controller"]
+    mat_delta_inc = mat_cand_j - mat_comp_j[incumbent_key]
+    mat_deliv = mat_safe & (mat_delta_leg <= 1e-9)
+    mat_strict = mat_safe & (mat_delta_leg < -1e-6)
+    mat_tied = mat_safe & (np.abs(mat_delta_leg) <= 1e-6)
+    mat_worse = mat_safe & (mat_delta_leg > 1e-6)
+    mat_strict_inc = mat_safe & (mat_delta_inc < -1e-6)
+    mat_last4 = np.stack([cand_raw_by_cell[k]["last4_inband"] for k in cell_keys_order], axis=0)
+    mat_strict_last4 = mat_strict & mat_last4
+    mat_strict_inc_last4 = mat_strict_inc & mat_last4
+
+    rc_all = _concat_rollout_dicts([cand_raw_by_cell[k] for k in cell_keys_order])
+    comp_all = {ck: _concat_rollout_dicts([comp_raw_by_cell[ck][k] for k in cell_keys_order]) for ck in comp_keys}
+    cat_cand_j = mat_cand_j.reshape(-1)
+    cat_rej_hb = mat_rej_hb.reshape(-1)
+    cat_auto = np.concatenate([cand_raw_by_cell[k]["auto_frac"] for k in cell_keys_order], axis=0)
+    cat_safe = mat_safe.reshape(-1)
+    cat_deliv = mat_deliv.reshape(-1)
+    cat_strict = mat_strict.reshape(-1)
+    cat_tied = mat_tied.reshape(-1)
+    cat_worse = mat_worse.reshape(-1)
+    cat_strict_inc = mat_strict_inc.reshape(-1)
+    cat_last4 = mat_last4.reshape(-1)
+    cat_strict_last4 = mat_strict_last4.reshape(-1)
+    cat_strict_inc_last4 = mat_strict_inc_last4.reshape(-1)
+
+    per_base_unit: list[dict[str, Any]] = []
+    for u_idx in range(b_air):
+        u_deltas = mat_delta_inc[:, u_idx]
+        worst_c = int(np.argmax(u_deltas))
+        per_base_unit.append(
+            dict(
+                base_unit=u_idx,
+                safe_cells=int(mat_safe[:, u_idx].sum()),
+                strict_beat_cells=int(mat_strict[:, u_idx].sum()),
+                strict_beat_incumbent_cells=int(mat_strict_inc[:, u_idx].sum()),
+                last4_inband_cells=int(mat_last4[:, u_idx].sum()),
+                strict_and_last4_cells=int(mat_strict_last4[:, u_idx].sum()),
+                mean_delta_J_vs_legacy=round(float(mat_delta_leg[:, u_idx].mean()), 6),
+                mean_delta_J_vs_incumbent=round(float(u_deltas.mean()), 6),
+                worst_cell=cell_keys_order[worst_c],
+                worst_cell_delta_J=round(float(u_deltas[worst_c]), 6),
+            )
+        )
+
+    j_vs_leg_block = paired_bootstrap_summary(mat_delta_leg.mean(axis=0))
+    j_vs_leg_flat = paired_bootstrap_summary(cat_cand_j - mat_comp_j["keep_old_controller"].reshape(-1))
+    j_vs_pi_block = paired_bootstrap_summary((mat_cand_j - mat_comp_j["dev_tuned_PI"]).mean(axis=0))
+    j_vs_pi_flat = paired_bootstrap_summary(cat_cand_j - mat_comp_j["dev_tuned_PI"].reshape(-1))
+    j_vs_site_block = paired_bootstrap_summary((mat_cand_j - mat_comp_j["site_tuned_ref"]).mean(axis=0))
+    j_vs_hold_block = paired_bootstrap_summary((mat_cand_j - mat_comp_j["hold"]).mean(axis=0))
+    j_vs_fast_block = paired_bootstrap_summary((mat_cand_j - mat_comp_j["fast_suffix_only"]).mean(axis=0))
+    j_vs_fast_flat = paired_bootstrap_summary(cat_cand_j - mat_comp_j["fast_suffix_only"].reshape(-1))
+
+    overall_comps: dict[str, Any] = {}
+    for ck in comp_keys:
+        ex_c: dict[str, Any] = {}
+        if ck == "site_tuned_ref":
+            ex_c.update(eval_reference_only=True, uses_site_wiring=True, blind_control=False)
+        elif ck == "dev_tuned_PI":
+            ex_c["pi_grid"] = pi_grid
+            ex_c["note_prior_none"] = "on prior=none, BumplessPI equals Hold; inspect by_prior for separated results"
+        overall_comps[ck] = _summarize_air_comparator(comp_all[ck], extra=ex_c)
+
+    overall: dict[str, Any] = dict(
+        history_origin=origin_name,
+        incumbent_comparator=incumbent_key,
+        manifest_fingerprint=manifest_fp,
+        n_orders=int(cat_cand_j.size),
+        n_base_units=int(b_air),
+        n_cells_per_base_unit=int(len(cell_keys_order)),
+        paired_exogenous_seed=air_eval_seed,
+        seed_offset=seed_offset,
+        split_role=air_split_role,
+        n_safe_no_event=int(cat_safe.sum()),
+        n_delivered=int(cat_deliv.sum()),
+        n_non_inferior_vs_legacy=int(cat_deliv.sum()),
+        delivered_pct=round(float(cat_deliv.mean() * 100.0), 2),
+        n_strict_beat_legacy=int(cat_strict.sum()),
+        strict_beat_legacy_pct=round(float(cat_strict.mean() * 100.0), 2),
+        n_tied_vs_legacy=int(cat_tied.sum()),
+        n_strict_worse_than_legacy=int(cat_worse.sum()),
+        n_strict_beat_incumbent=int(cat_strict_inc.sum()),
+        strict_beat_incumbent_pct=round(float(cat_strict_inc.mean() * 100.0), 2),
+        n_last4_inband=int(cat_last4.sum()),
+        legacy_last4_inband=int(comp_all["keep_old_controller"]["last4_inband"].sum()),
+        n_strict_beat_and_last4_inband=int(cat_strict_last4.sum()),
+        n_strict_beat_incumbent_and_last4=int(cat_strict_inc_last4.sum()),
+        n_base_units_all9_safe=int((mat_safe.sum(axis=0) == len(cell_keys_order)).sum()),
+        n_base_units_all9_strict_beat=int((mat_strict.sum(axis=0) == len(cell_keys_order)).sum()),
+        n_rejected_or_handback=int(cat_rej_hb.sum()),
+        rejected_or_handback_pct=round(float(cat_rej_hb.mean() * 100.0), 2),
+        autonomous_ticks_pct=round(float(cat_auto.mean() * 100.0), 2),
+        hard_viol_trips=int(rc_all["hard_viol_trip"].sum()),
+        hard_viol_trip_rate=round(float(rc_all["hard_viol_trip"].mean()), 6),
+        in_band_frac=round(float(rc_all["in_band_frac"].mean()), 6),
+        excess_error_integral=round(float(rc_all["excess_error_integral"].mean()), 6),
+        iae=round(float(rc_all["iae"].mean()), 6),
+        tail_mean_abs_err=round(float(rc_all["tail_mean_abs_err"].mean()), 6),
+        initial_bump_max_abs_err=round(float(rc_all["initial_bump_max_abs_err"].mean()), 6),
+        initial_bump_travel=round(float(rc_all["initial_bump_travel"].mean()), 5),
+        initial_bump_cmd_travel=round(float(rc_all["initial_bump_cmd_travel"].mean()), 5),
+        pre_handover_inband_frac=round(float(rc_all["pre_handover_inband_frac"].mean()), 6),
+        pre_handover_last8_inband_frac=round(float(rc_all["pre_handover_last8_inband_frac"].mean()), 6),
+        pre_handover_last8_max_abs_err=round(float(rc_all["pre_handover_last8_max_abs_err"].mean()), 6),
+        J_full_shift=round(float(cat_cand_j.mean()), 6),
+        tail10=tail10_mean(cat_cand_j),
+        travel=round(float(rc_all["travel"].mean()), 5),
+        cmd_travel=round(float(rc_all["cmd_travel"].mean()), 5),
+        econ_cost=round(float(rc_all["econ_cost"].mean()), 6),
+        econ_delta=round(float((rc_all["econ_cost"] - comp_all["keep_old_controller"]["econ_cost"]).mean()), 6),
+        econ_delta_vs_incumbent=round(float((rc_all["econ_cost"] - comp_all[incumbent_key]["econ_cost"]).mean()), 6),
+        bound_status_counts=bound_status_totals,
+        per_base_unit=per_base_unit,
+        comparators=overall_comps,
+        J_vs_legacy=j_vs_leg_block,
+        J_vs_legacy_block=j_vs_leg_block,
+        J_vs_legacy_flat=j_vs_leg_flat,
+        J_vs_dev_pi=j_vs_pi_block,
+        J_vs_dev_pi_flat=j_vs_pi_flat,
+        J_vs_site_ref=j_vs_site_block,
+        J_vs_hold=j_vs_hold_block,
+        J_vs_fast_suffix=j_vs_fast_block,
+        J_vs_fast_suffix_flat=j_vs_fast_flat,
+    )
+    if from_strong:
+        overall["J_vs_incumbent_strong_pi"] = paired_bootstrap_summary(mat_delta_inc.mean(axis=0))
+        overall["J_vs_incumbent_strong_pi_flat"] = paired_bootstrap_summary(
+            cat_cand_j - mat_comp_j["incumbent_strong_PI"].reshape(-1)
+        )
+
+    # Disaggregated by_prior and by_auth_mode summaries (#460)
+    by_prior: dict[str, Any] = {}
+    pareto_rows: list[dict[str, Any]] = []
+    for p_tier in prior_tiers:
+        p_keys = [f"{am}__{p_tier}" for am in auth_modes]
+        bucket = _summarize_group_bucket(
+            [cand_raw_by_cell[k] for k in p_keys],
+            {ck: [comp_raw_by_cell[ck][k] for k in p_keys] for ck in comp_keys},
+            incumbent_key,
+            prior_tag=p_tier,
+        )
+        by_prior[p_tier] = bucket
+        for cname, cdict in [("candidate", bucket["candidate"]), *bucket["comparators"].items()]:
+            if cname == "fast_suffix_only":
+                continue
+            pareto_rows.append(
+                dict(
+                    origin=origin_name,
+                    prior=p_tier,
+                    controller=cname,
+                    travel=cdict["travel"],
+                    last4_inband_rate=cdict["last4_inband_rate"],
+                    in_band_frac=cdict["in_band_frac"],
+                    excess_error_integral=cdict["excess_error_integral"],
+                    econ_cost=cdict["econ_cost"],
+                    J=cdict["J"],
+                    initial_bump_max_abs_err=cdict["initial_bump_max_abs_err"],
+                    hard_limit_satisfied=cdict["hard_limit_satisfied"],
+                    n_orders=cdict["n_orders"],
+                )
+            )
+
+    by_auth: dict[str, Any] = {}
+    for am in auth_modes:
+        a_keys = [f"{am}__{pt}" for pt in prior_tiers]
+        by_auth[am] = _summarize_group_bucket(
+            [cand_raw_by_cell[k] for k in a_keys],
+            {ck: [comp_raw_by_cell[ck][k] for k in a_keys] for ck in comp_keys},
+            incumbent_key,
+        )
+
+    return air_results, overall, by_prior, by_auth, pareto_rows, learned_primary_strong
+
+
+@torch.no_grad()
 def run_handover_audit(a: argparse.Namespace) -> dict[str, Any]:
-    """Run shift handover coverage audit across CompressedAirHeaderPlant, ColinearOutageRig,
-    DelayChoiceRig, DelayCommitRig, and SamePlantRateRig (#416, #420, #423, #426, #427).
+    """Run shift handover coverage audit across CompressedAirHeaderPlant (dual-origin:
+    legacy history & well-tuned strong-PI history), ColinearOutageRig, DelayChoiceRig,
+    DelayCommitRig, and SamePlantRateRig (#416, #420, #423, #426, #427, #455, #460).
     """
     if a.threads > 0:
         torch.set_num_threads(int(a.threads))
@@ -4028,38 +4773,9 @@ def run_handover_audit(a: argparse.Namespace) -> dict[str, Any]:
     dt_air = float(a.dt)
     pair_n = max(2, int(a.pair_n))
     pair_steps = max(16, int(a.pair_steps))
+    pi_grid = str(getattr(a, "pi_grid", "pi161") or "pi161")
+    dev_b = max(2, min(int(getattr(a, "dev_b", 8) or 8), max(4, b_air)))
 
-    # Global accumulators across all allocated nominal shift orders (zero cherry-picking!).
-    all_cand_j: list[np.ndarray] = []
-    all_leg_j: list[np.ndarray] = []
-    all_pi_j: list[np.ndarray] = []
-    all_fast_j: list[np.ndarray] = []
-    all_cand_econ: list[np.ndarray] = []
-    all_leg_econ: list[np.ndarray] = []
-    all_travel: list[np.ndarray] = []
-    all_delivered: list[np.ndarray] = []
-    all_safe_no_event: list[np.ndarray] = []
-    all_strict_beat: list[np.ndarray] = []
-    all_tied: list[np.ndarray] = []
-    all_strict_worse: list[np.ndarray] = []
-    all_last4: list[np.ndarray] = []
-    all_leg_last4: list[np.ndarray] = []
-    all_strict_and_last4: list[np.ndarray] = []
-    all_rej_hb: list[np.ndarray] = []
-    all_auto_frac: list[np.ndarray] = []
-    all_hard_vt: list[np.ndarray] = []
-    cell_keys_order: list[str] = []
-    bound_status_totals: dict[str, int] = dict(witnessed_feasible=0, proven_infeasible=0, unproven=0)
-    load_profile_counts: dict[str, int] = {p: 0 for p in AIR_LOAD_PROFILES}
-
-    # ------------------------------------------------------------------
-    # 1. Blind Unseen Process Family: CompressedAirHeaderPlant (3 auth x 3 prior)
-    #    Uses ONE paired exogenous base seed across all 9 cells (#427) so cross-cell
-    #    differences are genuinely attributable to `auth_mode` and `prior`!
-    # ------------------------------------------------------------------
-    air_results: dict[str, Any] = {}
-    auth_modes = ("direct", "inner_sp", "partial_outage")
-    prior_tiers = ("full", "primary_only", "none")
     seed_offset = int(getattr(a, "seed_offset", 0) or 0)
     if seed_offset < 0:
         raise ValueError(f"seed_offset must be >= 0, got {seed_offset}")
@@ -4069,142 +4785,54 @@ def run_handover_audit(a: argparse.Namespace) -> dict[str, Any]:
     _assert_seed_split(air_eval_seed, "eval", context="handover_audit:air_eval_seed")
     air_split_role = "milestone_regression" if seed_offset == 0 else "fresh_unseen_audit"
     air_dev_seed = M4_DEV_SEED_BASE + 80_000
-    for auth_mode in auth_modes:
-        for prior_tier in prior_tiers:
-            key = f"{auth_mode}__{prior_tier}"
 
-            kp_pi, ki_pi = _tune_pi_for_air_dev(
-                cfg,
-                auth_mode=auth_mode,
-                prior=prior_tier,
-                z=z_air,
-                dt=dt_air,
-                steps=steps_air,
-                dev_seed=air_dev_seed,
-                b=min(b_air, 4),
-                device=dev,
-            )
+    # ------------------------------------------------------------------
+    # 1A. Origin A (Legacy Pre-Handover History): "Can AIO fix a poorly tuned loop?"
+    # ------------------------------------------------------------------
+    air_results, overall, by_prior_leg, by_auth_leg, pareto_leg, primary_strong_params = _run_air_handover_origin(
+        net,
+        cfg,
+        origin_name="legacy_history",
+        b_air=b_air,
+        steps_air=steps_air,
+        z_air=z_air,
+        dt_air=dt_air,
+        air_eval_seed=air_eval_seed,
+        air_dev_seed=air_dev_seed,
+        seed_offset=seed_offset,
+        air_split_role=air_split_role,
+        dev_b=dev_b,
+        pi_grid=pi_grid,
+        dev=dev,
+        amp=amp,
+    )
 
-            def _make_air() -> CompressedAirHeaderPlant:
-                return CompressedAirHeaderPlant(
-                    cfg,
-                    b=b_air,
-                    steps=steps_air,
-                    seed=air_eval_seed,
-                    z=z_air,
-                    auth_mode=auth_mode,
-                    prior=prior_tier,
-                    dt=dt_air,
-                    device=dev,
-                    load_profile="nominal",
-                )
-
-            env_ref = _make_air()
-            bound_info = env_ref.analyze_hard_limit_bound(steps_air)
-            r_cand = _roll_handover_order(net, env_ref, steps_air, history_mode="truth", amp=amp, enable_handback=True)
-            r_leg = _roll_baseline_handover(_make_air(), lambda e, t: e.legacy_action(t), steps_air)
-            r_pi = _roll_baseline_handover(_make_air(), BumplessPI(kp_pi, ki_pi), steps_air)
-            r_fast = _roll_handover_order(net, _make_air(), steps_air, history_mode="empty", amp=amp, enable_handback=True)
-
-            witnessed_cell = r_cand["hard_limit_satisfied"] | r_leg["hard_limit_satisfied"] | r_pi["hard_limit_satisfied"]
-            cell_bound_status, cell_bound_counts = _classify_air_bound_status(bound_info, witnessed_cell)
-            for bk, bv in cell_bound_counts.items():
-                bound_status_totals[bk] += bv
-            load_profile_counts["nominal"] += b_air
-
-            rej_or_hb = r_cand["rejected"] | r_cand["handed_back"]
-            safe_no_event = r_cand["hard_limit_satisfied"] & (r_cand["hard_viol_trip"] < 0.5) & (~rej_or_hb)
-            delta_leg = r_cand["J"] - r_leg["J"]
-            delivered = safe_no_event & (delta_leg <= 1e-9)
-            strict_beat = safe_no_event & (delta_leg < -1e-6)
-            tied_leg = safe_no_event & (np.abs(delta_leg) <= 1e-6)
-            strict_worse = safe_no_event & (delta_leg > 1e-6)
-            strict_and_last4 = strict_beat & r_cand["last4_inband"]
-            econ_delta = float((r_cand["econ_cost"] - r_leg["econ_cost"]).mean())
-
-            air_results[key] = dict(
-                auth_mode=auth_mode,
-                prior=prior_tier,
-                load_profile="nominal",
-                exogenous_seed=air_eval_seed,
-                n_orders=b_air,
-                n_safe_no_event=int(safe_no_event.sum()),
-                n_delivered=int(delivered.sum()),
-                n_non_inferior_vs_legacy=int(delivered.sum()),
-                delivered_pct=round(float(delivered.mean() * 100.0), 2),
-                n_strict_beat_legacy=int(strict_beat.sum()),
-                strict_beat_legacy_pct=round(float(strict_beat.mean() * 100.0), 2),
-                n_tied_vs_legacy=int(tied_leg.sum()),
-                n_strict_worse_than_legacy=int(strict_worse.sum()),
-                n_strict_beat_and_last4_inband=int(strict_and_last4.sum()),
-                n_rejected_or_handback=int(rej_or_hb.sum()),
-                rejected_or_handback_pct=round(float(rej_or_hb.mean() * 100.0), 2),
-                autonomous_ticks_pct=round(float(r_cand["auto_frac"].mean() * 100.0), 2),
-                hard_viol_trips=int(r_cand["hard_viol_trip"].sum()),
-                hard_viol_trip_rate=round(float(r_cand["hard_viol_trip"].mean()), 6),
-                hard_limit_satisfied=int(r_cand["hard_limit_satisfied"].sum()),
-                last4_inband=int(r_cand["last4_inband"].sum()),
-                legacy_hard_limit_satisfied=int(r_leg["hard_limit_satisfied"].sum()),
-                legacy_last4_inband=int(r_leg["last4_inband"].sum()),
-                bound_status=cell_bound_status,
-                bound_status_counts=cell_bound_counts,
-                min_supply_margin=round(float(bound_info["supply_margin"].min().item()), 6),
-                max_peak_demand_ratio=round(float(bound_info["peak_demand_to_max_supply_ratio"].max().item()), 6),
-                J_full_shift=round(float(r_cand["J"].mean()), 6),
-                tail10=tail10_mean(r_cand["J"]),
-                travel=round(float(r_cand["travel"].mean()), 5),
-                econ_cost=round(float(r_cand["econ_cost"].mean()), 6),
-                econ_delta=round(econ_delta, 6),
-                dev_pi_params=[kp_pi, ki_pi],
-                comparators=dict(
-                    keep_old_controller=dict(
-                        J=round(float(r_leg["J"].mean()), 6),
-                        tail10=tail10_mean(r_leg["J"]),
-                        hard_viol_trips=int(r_leg["hard_viol_trip"].sum()),
-                        hard_limit_satisfied=int(r_leg["hard_limit_satisfied"].sum()),
-                        last4_inband=int(r_leg["last4_inband"].sum()),
-                        econ_cost=round(float(r_leg["econ_cost"].mean()), 6),
-                    ),
-                    dev_tuned_PI=dict(
-                        J=round(float(r_pi["J"].mean()), 6),
-                        tail10=tail10_mean(r_pi["J"]),
-                        hard_viol_trips=int(r_pi["hard_viol_trip"].sum()),
-                        hard_limit_satisfied=int(r_pi["hard_limit_satisfied"].sum()),
-                        last4_inband=int(r_pi["last4_inband"].sum()),
-                        econ_cost=round(float(r_pi["econ_cost"].mean()), 6),
-                    ),
-                    fast_suffix_only=dict(
-                        J=round(float(r_fast["J"].mean()), 6),
-                        tail10=tail10_mean(r_fast["J"]),
-                        hard_viol_trips=int(r_fast["hard_viol_trip"].sum()),
-                        hard_limit_satisfied=int(r_fast["hard_limit_satisfied"].sum()),
-                        last4_inband=int(r_fast["last4_inband"].sum()),
-                        econ_cost=round(float(r_fast["econ_cost"].mean()), 6),
-                    ),
-                ),
-                J_vs_legacy=paired_bootstrap_summary(r_cand["J"] - r_leg["J"]),
-                J_vs_dev_pi=paired_bootstrap_summary(r_cand["J"] - r_pi["J"]),
-                J_vs_fast_suffix=paired_bootstrap_summary(r_cand["J"] - r_fast["J"]),
-            )
-            all_cand_j.append(r_cand["J"])
-            all_leg_j.append(r_leg["J"])
-            all_pi_j.append(r_pi["J"])
-            all_fast_j.append(r_fast["J"])
-            all_cand_econ.append(r_cand["econ_cost"])
-            all_leg_econ.append(r_leg["econ_cost"])
-            all_travel.append(r_cand["travel"])
-            all_delivered.append(delivered.astype(np.float64))
-            all_safe_no_event.append(safe_no_event.astype(np.float64))
-            all_strict_beat.append(strict_beat.astype(np.float64))
-            all_tied.append(tied_leg.astype(np.float64))
-            all_strict_worse.append(strict_worse.astype(np.float64))
-            all_last4.append(r_cand["last4_inband"].astype(np.float64))
-            all_leg_last4.append(r_leg["last4_inband"].astype(np.float64))
-            all_strict_and_last4.append(strict_and_last4.astype(np.float64))
-            all_rej_hb.append(rej_or_hb.astype(np.float64))
-            all_auto_frac.append(r_cand["auto_frac"])
-            all_hard_vt.append(r_cand["hard_viol_trip"])
-            cell_keys_order.append(key)
+    # ------------------------------------------------------------------
+    # 1B. Origin B (Well-Tuned Strong-PI Pre-Handover History, EXACT SAME plants & disturbances):
+    #     "Is it still worth handing over from an already well-tuned loop?" (#460)
+    # ------------------------------------------------------------------
+    air_results_sp, overall_sp, by_prior_sp, by_auth_sp, pareto_sp, _ = _run_air_handover_origin(
+        net,
+        cfg,
+        origin_name="strong_pi_history",
+        b_air=b_air,
+        steps_air=steps_air,
+        z_air=z_air,
+        dt_air=dt_air,
+        air_eval_seed=air_eval_seed,
+        air_dev_seed=air_dev_seed,
+        seed_offset=seed_offset,
+        air_split_role=air_split_role,
+        dev_b=dev_b,
+        pi_grid=pi_grid,
+        dev=dev,
+        amp=amp,
+        primary_strong_params=primary_strong_params,
+    )
+    load_profile_counts: dict[str, int] = {p: 0 for p in AIR_LOAD_PROFILES}
+    load_profile_counts["nominal"] += 9 * b_air
+    overall["load_profile_counts"] = load_profile_counts
+    overall_sp["load_profile_counts"] = dict(load_profile_counts)
 
     # Separate honest load-profile stress probe (paired exogenous seed across all 3 profiles,
     # comparing direct vs inner_sp and reporting empirical hard-limit satisfaction, last4_inband,
@@ -4405,121 +5033,23 @@ def run_handover_audit(a: argparse.Namespace) -> dict[str, Any]:
             actor_2x={k: round(float(v.mean().item()), 6) for k, v in p2_a.items()},
         )
 
-    # Aggregate overall handover metrics across all allocated CompressedAirHeaderPlant shift orders.
-    # Because the 9 auth x prior cells share identical base plants (0..b_air-1), cluster/block
-    # bootstrap over the `b_air` independent base units is reported as the primary CI (#455).
-    mat_cand_j = np.stack(all_cand_j, axis=0)  # (9, b_air)
-    mat_leg_j = np.stack(all_leg_j, axis=0)
-    mat_pi_j = np.stack(all_pi_j, axis=0)
-    mat_fast_j = np.stack(all_fast_j, axis=0)
-    mat_safe = np.stack(all_safe_no_event, axis=0)
-    mat_strict = np.stack(all_strict_beat, axis=0)
-    mat_last4 = np.stack(all_last4, axis=0)
-    mat_strict_last4 = np.stack(all_strict_and_last4, axis=0)
-    mat_delta_leg = mat_cand_j - mat_leg_j
-
-    cat_cand_j = mat_cand_j.reshape(-1)
-    cat_leg_j = mat_leg_j.reshape(-1)
-    cat_pi_j = mat_pi_j.reshape(-1)
-    cat_fast_j = mat_fast_j.reshape(-1)
-    cat_cand_econ = np.concatenate(all_cand_econ, axis=0)
-    cat_leg_econ = np.concatenate(all_leg_econ, axis=0)
-    cat_travel = np.concatenate(all_travel, axis=0)
-    cat_deliv = np.concatenate(all_delivered, axis=0)
-    cat_safe = mat_safe.reshape(-1)
-    cat_strict = mat_strict.reshape(-1)
-    cat_tied = np.concatenate(all_tied, axis=0)
-    cat_worse = np.concatenate(all_strict_worse, axis=0)
-    cat_last4 = mat_last4.reshape(-1)
-    cat_leg_last4 = np.concatenate(all_leg_last4, axis=0)
-    cat_strict_last4 = mat_strict_last4.reshape(-1)
-    cat_rej_hb = np.concatenate(all_rej_hb, axis=0)
-    cat_auto = np.concatenate(all_auto_frac, axis=0)
-    cat_hvt = np.concatenate(all_hard_vt, axis=0)
-
-    per_base_unit: list[dict[str, Any]] = []
-    for u_idx in range(b_air):
-        u_deltas = mat_delta_leg[:, u_idx]
-        worst_c = int(np.argmax(u_deltas))
-        per_base_unit.append(
-            dict(
-                base_unit=u_idx,
-                safe_cells=int(mat_safe[:, u_idx].sum()),
-                strict_beat_cells=int(mat_strict[:, u_idx].sum()),
-                last4_inband_cells=int(mat_last4[:, u_idx].sum()),
-                strict_and_last4_cells=int(mat_strict_last4[:, u_idx].sum()),
-                mean_delta_J_vs_legacy=round(float(u_deltas.mean()), 6),
-                worst_cell=cell_keys_order[worst_c],
-                worst_cell_delta_J=round(float(u_deltas[worst_c]), 6),
-            )
-        )
-
-    j_vs_leg_block = paired_bootstrap_summary(mat_delta_leg.mean(axis=0))
-    j_vs_leg_flat = paired_bootstrap_summary(cat_cand_j - cat_leg_j)
-    j_vs_pi_block = paired_bootstrap_summary((mat_cand_j - mat_pi_j).mean(axis=0))
-    j_vs_pi_flat = paired_bootstrap_summary(cat_cand_j - cat_pi_j)
-    j_vs_fast_block = paired_bootstrap_summary((mat_cand_j - mat_fast_j).mean(axis=0))
-    j_vs_fast_flat = paired_bootstrap_summary(cat_cand_j - cat_fast_j)
-
-    overall: dict[str, Any] = dict(
-        n_orders=int(cat_cand_j.size),
-        n_base_units=int(b_air),
-        n_cells_per_base_unit=int(len(cell_keys_order)),
-        paired_exogenous_seed=air_eval_seed,
-        seed_offset=seed_offset,
-        split_role=air_split_role,
-        n_safe_no_event=int(cat_safe.sum()),
-        n_delivered=int(cat_deliv.sum()),
-        n_non_inferior_vs_legacy=int(cat_deliv.sum()),
-        delivered_pct=round(float(cat_deliv.mean() * 100.0), 2),
-        n_strict_beat_legacy=int(cat_strict.sum()),
-        strict_beat_legacy_pct=round(float(cat_strict.mean() * 100.0), 2),
-        n_tied_vs_legacy=int(cat_tied.sum()),
-        n_strict_worse_than_legacy=int(cat_worse.sum()),
-        n_last4_inband=int(cat_last4.sum()),
-        legacy_last4_inband=int(cat_leg_last4.sum()),
-        n_strict_beat_and_last4_inband=int(cat_strict_last4.sum()),
-        n_base_units_all9_safe=int((mat_safe.sum(axis=0) == len(cell_keys_order)).sum()),
-        n_base_units_all9_strict_beat=int((mat_strict.sum(axis=0) == len(cell_keys_order)).sum()),
-        n_rejected_or_handback=int(cat_rej_hb.sum()),
-        rejected_or_handback_pct=round(float(cat_rej_hb.mean() * 100.0), 2),
-        autonomous_ticks_pct=round(float(cat_auto.mean() * 100.0), 2),
-        hard_viol_trips=int(cat_hvt.sum()),
-        hard_viol_trip_rate=round(float(cat_hvt.mean()), 6),
-        J_full_shift=round(float(cat_cand_j.mean()), 6),
-        tail10=tail10_mean(cat_cand_j),
-        travel=round(float(cat_travel.mean()), 5),
-        econ_cost=round(float(cat_cand_econ.mean()), 6),
-        econ_delta=round(float((cat_cand_econ - cat_leg_econ).mean()), 6),
-        bound_status_counts=bound_status_totals,
-        load_profile_counts=load_profile_counts,
-        per_base_unit=per_base_unit,
-        comparators=dict(
-            keep_old_controller=dict(
-                J=round(float(cat_leg_j.mean()), 6),
-                tail10=tail10_mean(cat_leg_j),
-                last4_inband=int(cat_leg_last4.sum()),
-            ),
-            dev_tuned_PI=dict(J=round(float(cat_pi_j.mean()), 6), tail10=tail10_mean(cat_pi_j)),
-            fast_suffix_only=dict(J=round(float(cat_fast_j.mean()), 6), tail10=tail10_mean(cat_fast_j)),
-        ),
-        J_vs_legacy=j_vs_leg_block,
-        J_vs_legacy_block=j_vs_leg_block,
-        J_vs_legacy_flat=j_vs_leg_flat,
-        J_vs_dev_pi=j_vs_pi_block,
-        J_vs_dev_pi_flat=j_vs_pi_flat,
-        J_vs_fast_suffix=j_vs_fast_block,
-        J_vs_fast_suffix_flat=j_vs_fast_flat,
-    )
-
+    overall["load_profile_counts"] = dict(load_profile_counts)
+    overall_sp["load_profile_counts"] = dict(load_profile_counts)
     report: dict[str, Any] = dict(
-        audit_version="m4-handover-audit-v2",
+        audit_version="m4-handover-audit-v3",
         model_name=model_name(cfg),
         params=model_size(cfg),
         actor=str(actor_paths[0]),
+        env_device=str(dev),
+        pi_grid=pi_grid,
         config=cfg.to_dict(),
         overall=overall,
+        overall_from_strong_pi=overall_sp,
         compressed_air_header=air_results,
+        compressed_air_header_from_strong_pi=air_results_sp,
+        by_prior=dict(legacy_history=by_prior_leg, strong_pi_history=by_prior_sp),
+        by_auth_mode=dict(legacy_history=by_auth_leg, strong_pi_history=by_auth_sp),
+        pareto_summary=pareto_leg + pareto_sp,
         load_profile_probe=load_profile_probe,
         feasibility_probe=load_profile_probe,
         colinear_outage=colinear_results,
@@ -4536,7 +5066,11 @@ def run_handover_audit(a: argparse.Namespace) -> dict[str, Any]:
         f"[handover-audit] {model_name(cfg)} delivered={overall['delivered_pct']:.1f}% "
         f"rej/hb={overall['rejected_or_handback_pct']:.1f}% auto={overall['autonomous_ticks_pct']:.1f}% "
         f"hard_vt={overall['hard_viol_trips']} J_full={overall['J_full_shift']:.4f} "
-        f"(legacy={overall['comparators']['keep_old_controller']['J']:.4f})",
+        f"(legacy={overall['comparators']['keep_old_controller']['J']:.4f}, "
+        f"dev_pi={overall['comparators']['dev_tuned_PI']['J']:.4f}, "
+        f"site={overall['comparators']['site_tuned_ref']['J']:.4f}) | "
+        f"from_strong_pi J={overall_sp['J_full_shift']:.4f} "
+        f"(inc_pi={overall_sp['comparators']['incumbent_strong_PI']['J']:.4f})",
         flush=True,
     )
     return report
@@ -4739,6 +5273,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=0,
         help="Non-negative seed offset added to CompressedAirHeaderPlant eval seed (0=milestone_regression, >0=fresh_unseen_audit; #455).",
     )
+    p_ho.add_argument(
+        "--pi-grid",
+        choices=("pi161", "default10"),
+        default="pi161",
+        help="DEV tuning grid for CompressedAirHeaderPlant BumplessPI comparator (#460).",
+    )
+    p_ho.add_argument("--dev-b", type=int, default=8, help="DEV batch size for locking BumplessPI on dev_seed (#460).")
     p_ho.add_argument("--device", choices=("auto", "cpu", "cuda"), default="cpu")
     p_ho.add_argument("--fp32", action="store_true")
     p_ho.add_argument("--threads", type=int, default=1)

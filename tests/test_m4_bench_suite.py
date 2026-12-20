@@ -562,7 +562,13 @@ def test_bench_suite_handover_audit_smoke(tmp_path: Path) -> None:
         "econ_delta",
     ):
         assert key in ov
-    assert set(ov["comparators"].keys()) == {"keep_old_controller", "dev_tuned_PI", "fast_suffix_only"}
+    assert set(ov["comparators"].keys()) == {
+        "keep_old_controller",
+        "dev_tuned_PI",
+        "site_tuned_ref",
+        "hold",
+        "fast_suffix_only",
+    }
     assert len(rep["compressed_air_header"]) == 9
     assert set(rep["colinear_outage"].keys()) >= {"indistinguishable", "independent_probe", "wrong", "J_probe_minus_wrong"}
     assert set(rep["delay_choice"].keys()) == {"recent", "archive"}
@@ -1597,6 +1603,133 @@ def test_issue_457_dv_tensor_sanitization_equivalence_and_prior_override_guard()
         AIO(net).initialize(site, hist, start=0.0, n_ticks=33, prior_override=bad_prior)
     with pytest.raises(ValueError, match="possible_link=1"):
         first_actions(net, site, rows[None], [[]], prior_override=torch.tensor(bad_prior, dtype=torch.float32))
+
+
+def test_issue_460_handover_strong_pi_site_ref_dual_origin_and_pareto(tmp_path: Path) -> None:
+    """#460: verify PI_GRID_161 DEV tuning, AirHeaderSitePI reference, dual-origin handover
+    (legacy history vs well-tuned strong-PI history on identical physical plants & disturbances),
+    prior='none' Hold separation, delivery/transient metrics, and Pareto summary.
+    """
+    from copy import deepcopy
+    from aio.m4.bench_suite import _roll_baseline_handover, _tune_pi_for_air_dev
+    from aio.m4.eval_envs import AirHeaderSitePI, BumplessPI, CompressedAirHeaderPlant
+
+    cfg = M4Config(size="tiny", window=32, patch=8, refresh=8, fast=5, deadband=0.10, archive=1)
+
+    # 1. Legacy history_controller is bit-identical to default, and strong-PI history preserves exact plant physics.
+    e_def = CompressedAirHeaderPlant(cfg, b=4, steps=24, seed=950080000, z=3, auth_mode="direct", prior="primary_only", dt=2.0)
+    e_leg = CompressedAirHeaderPlant(
+        cfg, b=4, steps=24, seed=950080000, z=3, auth_mode="direct", prior="primary_only", dt=2.0, history_controller="legacy"
+    )
+    assert torch.equal(e_def.hist, e_leg.hist)
+    assert torch.equal(e_def.snap, e_leg.snap)
+    assert e_def.plant_manifest_fingerprint() == e_leg.plant_manifest_fingerprint()
+
+    strong_pi_hist = BumplessPI(2.5, 0.225, 1.0, prior_sign=e_def.primary_prior_sign())
+    e_sp = CompressedAirHeaderPlant(
+        cfg, b=4, steps=24, seed=950080000, z=3, auth_mode="direct", prior="none", dt=2.0, history_controller=strong_pi_hist
+    )
+    # Identical physical plant manifest & disturbances, different pre-handover history, prior='none' preserved!
+    assert e_sp.plant_manifest_fingerprint() == e_def.plant_manifest_fingerprint()
+    assert torch.equal(e_sp.noise, e_def.noise)
+    assert torch.equal(e_sp.goal_shift, e_def.goal_shift)
+    assert not torch.equal(e_sp.hist, e_def.hist)
+    assert float(e_sp.prior[..., 1].abs().max()) == 0.0
+
+    # 2. AirHeaderSitePI reference beats legacy on nominal plants and flags non-blind reference metadata.
+    assert AirHeaderSitePI.EVAL_REFERENCE_ONLY is True
+    assert AirHeaderSitePI.USES_SITE_WIRING is True
+    assert AirHeaderSitePI.BLIND_CONTROL is False
+    r_leg = _roll_baseline_handover(deepcopy(e_def), lambda x, k: x.legacy_action(k), 24)
+    r_site = _roll_baseline_handover(deepcopy(e_def), AirHeaderSitePI(), 24)
+    assert float(r_site["J"].mean()) < float(r_leg["J"].mean())
+
+    # 3. _tune_pi_for_air_dev uses PI_GRID_161 on DEV and returns (0,0,0) on prior='none'.
+    p_none = _tune_pi_for_air_dev(
+        cfg, auth_mode="direct", prior="none", z=3, dt=2.0, steps=24, dev_seed=850080000, b=4, device="cpu", grid="pi161"
+    )
+    assert p_none == (0.0, 0.0, 0.0)
+    p_prim = _tune_pi_for_air_dev(
+        cfg, auth_mode="direct", prior="primary_only", z=3, dt=2.0, steps=24, dev_seed=850080000, b=4, device="cpu", grid="pi161"
+    )
+    assert len(p_prim) == 3 and p_prim[0] > 0.9  # PI_GRID_161 reaches beyond DEFAULT_PI_GRID's Kp<=0.9 cap
+
+    # 4. Full dual-origin handover-audit CLI output verification.
+    ckpt = _save_tiny_ckpt(tmp_path / "ho460_actor.pt", seed=96, window=32, archive=1)
+    ho_out = tmp_path / "handover_460"
+    rc = bench_main(
+        [
+            "handover-audit",
+            "--actor",
+            str(ckpt),
+            "--out",
+            str(ho_out),
+            "--b",
+            "2",
+            "--dev-b",
+            "2",
+            "--steps",
+            "16",
+            "--z",
+            "2",
+            "--pair-n",
+            "2",
+            "--pair-steps",
+            "16",
+            "--seed-offset",
+            "2000",
+            "--pi-grid",
+            "pi161",
+            "--device",
+            "cpu",
+        ]
+    )
+    assert rc == 0
+    rep = json.loads((ho_out / "handover_audit.json").read_text(encoding="utf-8"))
+    _assert_all_finite_json(rep)
+    assert rep["audit_version"] == "m4-handover-audit-v3"
+    assert rep["pi_grid"] == "pi161"
+    ov_a = rep["overall"]
+    ov_b = rep["overall_from_strong_pi"]
+    assert ov_a["manifest_fingerprint"] == ov_b["manifest_fingerprint"]
+    assert len(rep["compressed_air_header"]) == 9
+    assert len(rep["compressed_air_header_from_strong_pi"]) == 9
+    assert set(ov_b["comparators"].keys()) == {
+        "incumbent_strong_PI",
+        "keep_old_controller",
+        "dev_tuned_PI",
+        "site_tuned_ref",
+        "hold",
+        "fast_suffix_only",
+    }
+    assert "J_vs_incumbent_strong_pi" in ov_b
+    # prior='none': dev_tuned_PI must be explicitly flagged is_hold_equivalent and equal Hold!
+    for origin_cells in (rep["compressed_air_header"], rep["compressed_air_header_from_strong_pi"]):
+        c_none = origin_cells["direct__none"]
+        assert c_none["comparators"]["dev_tuned_PI"]["is_hold_equivalent"] is True
+        assert abs(c_none["comparators"]["dev_tuned_PI"]["J"] - c_none["comparators"]["hold"]["J"]) < 1e-9
+        assert c_none["comparators"]["site_tuned_ref"]["eval_reference_only"] is True
+        assert c_none["comparators"]["site_tuned_ref"]["blind_control"] is False
+        for req_k in (
+            "in_band_frac",
+            "excess_error_integral",
+            "iae",
+            "tail_mean_abs_err",
+            "initial_bump_max_abs_err",
+            "initial_bump_travel",
+            "pre_handover_inband_frac",
+            "pre_handover_last8_max_abs_err",
+        ):
+            assert req_k in c_none
+    # by_prior, by_auth_mode, and pareto_summary present for both origins
+    assert set(rep["by_prior"].keys()) == {"legacy_history", "strong_pi_history"}
+    assert set(rep["by_prior"]["legacy_history"].keys()) == {"full", "primary_only", "none"}
+    assert set(rep["by_auth_mode"]["strong_pi_history"].keys()) == {"direct", "inner_sp", "partial_outage"}
+    assert len(rep["pareto_summary"]) >= 24
+    md_text = (ho_out / "handover_audit.md").read_text(encoding="utf-8")
+    assert "Origin B (Well-Tuned Strong-PI Pre-Handover History" in md_text
+    assert "Delivery-vs-Travel & Electricity-vs-Delivery Pareto Coordinates" in md_text
+
 
 
 
