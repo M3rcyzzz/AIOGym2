@@ -423,6 +423,48 @@ def _materialize_row(
     return rows, issues
 
 
+def _validate_prior(prior: torch.Tensor, fields: Sequence[Channel], nc: int, *, context: str = "edge") -> None:
+    """Validate `(C, M, 3)` prior triples and enforce `possible_link == 0` on read-only DV rows (#457)."""
+    if prior.shape != (nc, len(fields) - nc, 3):
+        raise ValueError(f"{context} shape mismatch" if context != "edge" else "edge shape")
+    for v in prior.reshape(-1, 3).tolist():
+        if tuple(v) not in _VALID_PRIOR_TRIPLES:
+            raise ValueError("edge values")
+    for i, p in enumerate(fields[:nc]):
+        if p.role == "dv" and bool((prior[i, :, 0] > 0.5).any().item()):
+            raise ValueError(f"Read-only DV channel {p.name!r} cannot have possible_link=1")
+
+
+def _sanitize_dv_tensor(fields: Sequence[Channel], nc: int, x: torch.Tensor) -> torch.Tensor:
+    """Return a copy of `x` with event-equivalent DV quality/age/range masking (#457).
+
+    Never mutates caller tensors and never backfills past rows from future state.
+    For every `role == "dv"` channel `i < nc`, any entry with `ok != 1.0`, stale/out-of-bounds
+    `age`, or out-of-range `pv` has `val`, `ok`, and `ref` zeroed while keeping `age` intact;
+    valid entries align `ref = val` so stale placeholders cannot leak into slow or fast paths.
+    """
+    dv_indices = [i for i, p in enumerate(fields[:nc]) if p.role == "dv"]
+    if not dv_indices:
+        return x
+    out = x.clone()
+    for i in dv_indices:
+        p = fields[i]
+        tol = 1e-6 * max(abs(p.lo), abs(p.hi), p.half)
+        age_tol = 1e-6 * max(1.0, p.seconds_stale)
+        val_n = out[..., i, 0]
+        ok_f = out[..., i, 1]
+        age = out[..., i, 2]
+        pv = p.center + val_n * p.half
+        age_ok = torch.isfinite(age) & (age >= -age_tol) & (age <= p.seconds_stale + age_tol)
+        pv_ok = torch.isfinite(pv) & (pv >= p.lo - tol) & (pv <= p.hi + tol)
+        valid = (ok_f == 1.0) & age_ok & pv_ok
+        clean_val = torch.where(valid, val_n, torch.zeros_like(val_n))
+        out[..., i, 0] = clean_val
+        out[..., i, 1] = valid.to(out.dtype)
+        out[..., i, 3] = clean_val
+    return out
+
+
 def manifest(raw: Mapping[str, Any]) -> tuple[list[Channel], int, float, torch.Tensor, torch.Tensor]:
     """Validate a site manifest dictionary and build `(fields, nc, dt, spec, prior)`."""
     raw_fields = raw["fields"]
@@ -437,14 +479,7 @@ def manifest(raw: Mapping[str, Any]) -> tuple[list[Channel], int, float, torch.T
     if not raw.get("revision") or dt_val is None or not math.isfinite(dt_val) or dt_val <= 0:
         raise ValueError("revision or dt")
     prior = torch.as_tensor(raw["edges"], dtype=torch.float32).clone()
-    if prior.shape != (c, len(fields) - c, 3):
-        raise ValueError("edge shape")
-    for v in prior.reshape(-1, 3).tolist():
-        if tuple(v) not in _VALID_PRIOR_TRIPLES:
-            raise ValueError("edge values")
-    for i, p in enumerate(fields[:c]):
-        if p.role == "dv" and bool((prior[i, :, 0] > 0.5).any().item()):
-            raise ValueError(f"Read-only DV channel {p.name!r} cannot have possible_link=1")
+    _validate_prior(prior, fields, c, context="edge")
     spec = torch.tensor(
         [
             [
@@ -911,9 +946,14 @@ def first_actions(
 
     dev = next(net.parameters()).device
     b = hist.shape[0]
-    hist_d = hist.to(device=dev, dtype=torch.float32)
+    hist_d = _sanitize_dv_tensor(fields, c, hist.to(device=dev, dtype=torch.float32))
     s = spec.to(device=dev, dtype=torch.float32)[None].expand(b, -1, -1)
-    p_use = (prior if prior_override is None else prior_override).to(device=dev, dtype=torch.float32)
+    if prior_override is not None:
+        p_ov = torch.as_tensor(prior_override, dtype=torch.float32).clone()
+        _validate_prior(p_ov, fields, c, context="prior_override")
+        p_use = p_ov.to(device=dev, dtype=torch.float32)
+    else:
+        p_use = prior.to(device=dev, dtype=torch.float32)
     d = torch.full((b,), dt, device=dev, dtype=torch.float32)
     cur = hist_d[:, -w - 1 :]
     arc = _extract_archive_chunks(hist_d, w, k_arc) if k_arc > 0 else None
@@ -1068,8 +1108,7 @@ class AIO:
         fields, nc, dt_f, spec, prior = manifest(site)
         if prior_override is not None:
             prior = torch.as_tensor(prior_override, dtype=torch.float32).clone()
-            if prior.shape != (nc, len(fields) - nc, 3):
-                raise ValueError("prior_override shape mismatch")
+            _validate_prior(prior, fields, nc, context="prior_override")
 
         role = {p.name: p.role for p in fields}
         n_ch = len(fields)
@@ -1154,7 +1193,7 @@ class AIO:
         if t_len < w + 1:
             raise ValueError(f"short prehistory: need at least {w + 1} ticks, got {t_len}")
 
-        tape_d = tape.to(device=self.device, dtype=torch.float32)[None]  # (1, T, N, 10)
+        tape_d = _sanitize_dv_tensor(fields, nc, tape.to(device=self.device, dtype=torch.float32)[None])  # (1, T, N, 10)
         dt_t = torch.tensor([dt_f], device=self.device, dtype=torch.float32)
         spec_t = spec.to(device=self.device, dtype=torch.float32)[None]
         prior_t = prior.to(device=self.device, dtype=torch.float32)[None]
@@ -1277,7 +1316,28 @@ class AIO:
                 issues.extend(_unverified_issues(new_unverified))
             issues = sorted(set(issues))
 
-            self._hist = torch.cat((self._hist[:, 1:], row[None, None]), dim=1)
+            row_clean = _sanitize_dv_tensor(self._fields, self._nc, row)
+            if state is not None:
+                # If explicit SignalState marks a DV channel stale/invalid/out-of-range at t_now,
+                # enforce the exact same masking as Event input without touching healthy CV/MV control.
+                for i_dv, p_dv in enumerate(self._fields[: self._nc]):
+                    if p_dv.role != "dv":
+                        continue
+                    ev_dv = new_latest.get((p_dv.name, "pv"))
+                    tol_dv = 1e-6 * max(abs(p_dv.lo), abs(p_dv.hi), p_dv.half)
+                    ev_ok = (
+                        ev_dv is not None
+                        and _is_signal_fresh_and_valid(ev_dv, t_now, p_dv.seconds_stale)
+                        and (p_dv.lo - tol_dv <= ev_dv.v <= p_dv.hi + tol_dv)
+                    )
+                    if not ev_ok:
+                        if row_clean is row:
+                            row_clean = row.clone()
+                        row_clean[i_dv, 0] = 0.0
+                        row_clean[i_dv, 1] = 0.0
+                        row_clean[i_dv, 3] = 0.0
+
+            self._hist = torch.cat((self._hist[:, 1:], row_clean[None, None]), dim=1)
             self._latest = new_latest
             self._unverified = new_unverified
             self._last_now_s = t_now

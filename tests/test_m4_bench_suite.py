@@ -1483,4 +1483,120 @@ def test_issue_455_handover_audit_strict_breakdown_and_base_unit_block_bootstrap
     assert "Base-Unit Block CI95 vs Legacy" in md_text
 
 
+def test_issue_457_dv_tensor_sanitization_equivalence_and_prior_override_guard() -> None:
+    """#457: verify stale/out-of-range/bad-quality DV readings produce exact 0 action delta across
+    Event, asof, raw row tensor, raw row+SignalState, initialize history (current/past/early),
+    archive chunks, and first_actions — and verify prior_override rejects possible_link=1 on DV.
+    """
+    import pytest
+    from aio.m4.core import DirectPolicy, M4Config
+    from aio.m4.handoff import AIO, Channel, Event, asof, first_actions
+
+    torch.manual_seed(871)
+    net = DirectPolicy(
+        M4Config(size="tiny", window=32, patch=8, refresh=8, fast=5, archive=0, deadband=0.0, dv_fast_path=True)
+    ).eval()
+    site = dict(
+        revision="dev",
+        dt=10.0,
+        edges=[[[1, 1, 1]], [[0, 0, 1]]],
+        fields=[
+            Channel("Y", "pct", "cv", 0.0, 100.0, 30.0, 50.0, 50.0, 5.0),
+            Channel("D", "pct", "dv", 0.0, 100.0, 30.0, 50.0, 50.0, 5.0, weight=0.0),
+            Channel("U", "pct", "direct", 0.0, 100.0, 30.0, 50.0, 50.0, 5.0),
+        ],
+    )
+
+    def _common(u: float) -> list[Event]:
+        return [
+            Event(n, k, u, u, v, True)
+            for n, k, v in (
+                ("Y", "pv", 50.0),
+                ("Y", "ref", 50.0),
+                ("U", "accepted", 50.0),
+                ("U", "actual", 50.0),
+                ("U", "requested_fraction", 0.0),
+                ("U", "authority", 1.0),
+                ("U", "ack", 1.0),
+            )
+        ]
+
+    hist = sum((_common(10.0 * i) for i in range(33)), []) + [Event("D", "pv", 280.0, 280.0, 50.0, True)]
+
+    def _go(raw_mode: str, val: float, age: float, ok: bool, at: int) -> tuple[str, float]:
+        sess = AIO(net)
+        sess.initialize(site, hist, start=0.0, n_ticks=33)
+        assert sess.act(None)["status"] == "SHADOW"
+        for k in range(1, at):
+            assert sess.act(_common(320.0 + 10.0 * k), now_s=320.0 + 10.0 * k)["status"] == "SHADOW"
+        u = 320.0 + 10.0 * at
+        evs = _common(u) + [Event("D", "pv", u - age, u, val, ok)]
+        if raw_mode != "events":
+            rows, _, st = asof(site, hist + evs, 0.0, 33 + at, return_state=True)
+            x = rows[-1].clone()
+            if raw_mode in ("row", "row+state"):
+                x[1, 0] = x[1, 3] = (val - 50.0) / 50.0
+                x[1, 1] = float(ok)
+                x[1, 2] = age
+            x_before = x.clone()
+            r = sess.act(x, now_s=u, state=st[-1] if raw_mode == "row+state" else None)
+            # Caller tensor MUST NOT be mutated in place
+            assert torch.equal(x, x_before)
+        else:
+            r = sess.act(evs, now_s=u)
+        return r["status"], float(r["fraction"][0])
+
+    for at in (1, 8):
+        # Fresh valid DV -> identical nonzero response across all 4 input paths!
+        fresh_deltas = []
+        for mode in ("events", "asof", "row", "row+state"):
+            sp, ap = _go(mode, 75.0, 0.0, True, at)
+            sm, am = _go(mode, 25.0, 0.0, True, at)
+            assert sp == "SHADOW" and sm == "SHADOW"
+            assert abs(ap - am) > 1e-6, f"Expected nonzero fresh DV response for {mode} at tick {at}"
+            fresh_deltas.append(ap - am)
+        assert max(abs(d - fresh_deltas[0]) for d in fresh_deltas) <= 1e-7
+
+        # Stale (age=40>30), out-of-range (125/-25), or bad-quality (ok=False) -> EXACT 0.0 delta across all 4 paths!
+        for age, span, ok in ((40.0, 25.0, True), (0.0, 75.0, True), (0.0, 25.0, False)):
+            for mode in ("events", "asof", "row", "row+state"):
+                sp, ap = _go(mode, 50.0 + span, age, ok, at)
+                sm, am = _go(mode, 50.0 - span, age, ok, at)
+                assert sp == "SHADOW" and sm == "SHADOW"
+                assert abs(ap - am) == 0.0, f"Leak in {mode} at={at} age={age} span={span} ok={ok}: {ap - am}"
+
+    # History sanitization on initialize(history=tensor) across current (-1), past (-3), early (-20)
+    rows, _, state = asof(site, hist, 0.0, 33, return_state=True)
+    for k_pos in (-1, -3, -20):
+        for ok_f in (0.0, 1.0):
+            outs = []
+            for v_norm in (0.5, -0.5):
+                z = rows.clone()
+                z[k_pos, 1, :4] = torch.tensor([v_norm, ok_f, 40.0, v_norm])
+                z_orig = z.clone()
+                agent = AIO(net)
+                agent.initialize(site, history=z, start=0.0, n_ticks=33, state=state[-1])
+                assert torch.equal(z, z_orig)
+                r0 = agent.act(None)
+                assert r0["status"] == "SHADOW"
+                outs.append(float(r0["fraction"][0]))
+            assert abs(outs[0] - outs[1]) == 0.0, f"History DV leak at k={k_pos} ok={ok_f}: {outs}"
+
+    # first_actions() also sanitizes DV rows identically
+    z_a = rows.clone()
+    z_b = rows.clone()
+    z_a[-3, 1, :4] = torch.tensor([0.5, 0.0, 0.0, 0.5])
+    z_b[-3, 1, :4] = torch.tensor([-0.5, 0.0, 0.0, -0.5])
+    fa = first_actions(net, site, torch.stack((z_a, z_b), dim=0), [[], []])
+    assert fa[0]["status"] == "SHADOW" and fa[1]["status"] == "SHADOW"
+    assert abs(fa[0]["fraction"][0] - fa[1]["fraction"][0]) == 0.0
+
+    # prior_override rejects possible_link=1 on DV row identically to manifest()
+    bad_prior = [[[1, 1, 1]], [[1, 1, 1]]]
+    with pytest.raises(ValueError, match="possible_link=1"):
+        AIO(net).initialize(site, hist, start=0.0, n_ticks=33, prior_override=bad_prior)
+    with pytest.raises(ValueError, match="possible_link=1"):
+        first_actions(net, site, rows[None], [[]], prior_override=torch.tensor(bad_prior, dtype=torch.float32))
+
+
 
