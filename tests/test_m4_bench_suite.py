@@ -3487,11 +3487,11 @@ def test_issue_496_497_graph_iso_prestep_target_and_strata_precision() -> None:
         ok_chk = ((y_chk - g_tgt[:, None]).abs() <= tol_d[:, None] + 1e-5) & (~e_mix.dead.view(b_all, 2)) & (e_mix.last_max_viol.view(b_all, 2) < 1e-7)
         assert int((imp_m & ok_chk.any(dim=1)).sum().item()) == 0
 
-    # --- #496: v2 audit outputs z=4 (control), z=5 (cross-graph OOD), z=7 (scale+graph OOD) + memoryless ref + per-pair bitmaps ---
+    # --- #496 & #499: v3 audit outputs z=4/5/7 + outer-envelope feasibility bounds + sustained_conflict_pairs ---
     torch.manual_seed(496)
     net7_eval = DirectPolicy(cfg7).eval()
     r = thermal_priority_conflict_audit(net7_eval, split="dev", b=32, steps=24, short_horizon=8, device="cpu")
-    assert r["audit_version"] == "m4-thermal-priority-conflict-audit-v2"
+    assert r["audit_version"] == "m4-thermal-priority-conflict-audit-v3"
     assert r["graph_isomorphism_checks"]["z4_tree"]["isomorphic_to_train_topology"] is True
     assert r["graph_isomorphism_checks"]["z5_tree"]["unseen_graph_isomorphism"] is True
     assert r["graph_isomorphism_checks"]["z7_tree"]["unseen_graph_isomorphism"] is True
@@ -3506,19 +3506,40 @@ def test_issue_496_497_graph_iso_prestep_target_and_strata_precision() -> None:
         mc = sec["mutual_conflict_pairs"]
         assert mc["n_verified_pairs"] > 0
         assert mc["feasibility_scope"]["tick0_mutual_exclusion_proven"] is True
-        assert mc["feasibility_scope"]["short_horizon_feasibility_status"] == "unknown"
-        assert mc["feasibility_scope"]["full_horizon_feasibility_status"] == "unknown"
+        assert mc["feasibility_scope"]["short_horizon_feasibility_status"] == "bounded"
+        assert mc["feasibility_scope"]["full_horizon_feasibility_status"] == "bounded"
+        fb = mc["feasibility_bounds"]
+        assert fb["monotone_outer_envelope_verified"] is True
+        assert fb["outer_bound_soundness_violations"] == 0
+        for h_k in ("tick0", "tick2", "short_horizon", "full_horizon"):
+            assert fb[h_k]["lower_bound_verified_pairs"] <= fb[h_k]["upper_bound_unexcluded_pairs"] <= mc["n_verified_pairs"]
+            assert fb[h_k]["unknown_gap_pairs"] == fb[h_k]["upper_bound_unexcluded_pairs"] - fb[h_k]["lower_bound_verified_pairs"]
+            assert fb[h_k]["physically_infeasible_pairs"] == mc["n_verified_pairs"] - fb[h_k]["upper_bound_unexcluded_pairs"]
         assert "tick0_paired_both_pass_rate" in mc
+        assert "tick2_paired_continuous_pass_rate" in mc
         assert "short_horizon_paired_continuous_pass_rate" in mc
         assert "full_horizon_paired_continuous_pass_rate" in mc
         mem = mc["memoryless_public_rule_ref"]
         assert mem["USES_HISTORY"] is False and mem["USES_FAMILY_SEMANTICS"] is True and mem["IS_NOT_GENERAL_APC"] is True
         assert mem["tick0_paired_both_pass_rate"] == 1.0
-        # Pre-step target shift transition is reported separately; final-tick & auth-drop metrics present
+        # Pre-step target shift transition + post-shift settling grace window + final-tick & auth-drop metrics
         pa = mc["protect_first"]
         assert pa["target_shift_transition"]["n_shifts"] >= 1
+        assert pa["target_shift_transition"]["grace_ticks"] >= 1
         assert "designated_final_tick_in_band_rate" in pa["full_horizon"]
         assert "post_auth_drop_recovery" in pa
+        # #499: Dedicated sustained_conflict_pairs bucket has 100% proven short_horizon feasibility on BOTH branches
+        sc = sec["sustained_conflict_pairs"]
+        assert sc["feasibility_scope"]["tick0_mutual_exclusion_proven"] is True
+        assert sc["feasibility_scope"]["short_horizon_feasibility_proven"] is True
+        assert sc["feasibility_scope"]["short_horizon_feasibility_status"] == "proven"
+        assert sc["feasibility_bounds"]["outer_bound_soundness_violations"] == 0
+        assert sc["feasibility_bounds"]["short_horizon"]["lower_bound_verified_pairs"] == sc["n_verified_pairs"]
+        assert sc["feasibility_bounds"]["short_horizon"]["upper_bound_unexcluded_pairs"] == sc["n_verified_pairs"]
+        assert sc["sustained_hold_spec"]["horizon_ticks"] == 8
+        if sc["n_verified_pairs"] > 0:
+            assert sc["sustained_hold_spec"]["duration_s_mean"] > 0.0
+            assert sc["analytical_witness_ref"]["crossover_verified_rate"] == 1.0
 
 
 
