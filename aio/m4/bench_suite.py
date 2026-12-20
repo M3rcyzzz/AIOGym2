@@ -5399,6 +5399,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tc.add_argument("--steps", type=int, default=48)
     p_tc.add_argument("--short-horizon", type=int, default=8)
     p_tc.add_argument("--seed-offset", type=int, default=0)
+    p_tc.add_argument("--target-grid", type=float, default=0.0, help="Uniform target quantization resolution (0.0 = continuous FP32, #497).")
     p_tc.add_argument("--out", default="", help="Optional output JSON path.")
     p_tc.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     p_tc.add_argument("--fp32", action="store_true")
@@ -5608,6 +5609,7 @@ def run_thermal_priority_conflict_audit_cmd(args: argparse.Namespace) -> dict[st
         steps=int(args.steps),
         short_horizon=int(args.short_horizon),
         seed_offset=int(args.seed_offset),
+        target_grid=float(args.target_grid),
         device=dev,
         amp=amp,
     )

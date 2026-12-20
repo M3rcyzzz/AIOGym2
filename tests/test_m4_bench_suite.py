@@ -3402,10 +3402,124 @@ def test_issue_494_thermal_priority_conflict_mix_and_audit() -> None:
             assert hkey in ic[bucket]
 
     # 3. CLI parsers accept thermal-priority-conflict-audit & --priority-conflict-mix cleanly
-    p_b = build_parser().parse_args(["thermal-priority-conflict-audit", "--actor", "dummy.pt", "--split", "eval"])
-    assert p_b.command == "thermal-priority-conflict-audit" and p_b.split == "eval"
+    p_b = build_parser().parse_args(["thermal-priority-conflict-audit", "--actor", "dummy.pt", "--split", "eval", "--target-grid", "0.005"])
+    assert p_b.command == "thermal-priority-conflict-audit" and p_b.split == "eval" and p_b.target_grid == 0.005
     p_tr = parse_args(["--work-order-input", "--priority-conflict-mix"])
     assert p_tr.work_order_input is True and p_tr.priority_conflict_mix is True
+
+
+def test_issue_496_497_graph_iso_prestep_target_and_strata_precision() -> None:
+    """Issues #496 & #497: graph isomorphism audit, pre-step target scoring, per-pair bitmaps,
+    memoryless rule ref, zero decimal-grid fingerprint, strict natural stratum, and verified unreachability."""
+    from aio.m4.core import DirectPolicy, M4Config
+    from aio.m4.eval_envs import _check_graph_isomorphism_to_train, thermal_priority_conflict_audit
+    from hflash.plants.compositional.networks import PRIORITY_CONFLICT_STRATA, ThermalNetwork
+
+    # --- #496: Exact unlabeled-graph isomorphism check ---
+    g4 = _check_graph_isomorphism_to_train(4, "tree")
+    g5 = _check_graph_isomorphism_to_train(5, "tree")
+    g7 = _check_graph_isomorphism_to_train(7, "tree")
+    assert g4["isomorphic_to_train_topology"] is True and g4["matched_train_topology"] == "line"
+    assert g4["unseen_graph_isomorphism"] is False and g4["degree_sequence"] == [1, 1, 2, 2]
+    assert g5["unseen_graph_isomorphism"] is True and g5["in_train_size_support"] is True and g5["degree_sequence"] == [1, 1, 1, 2, 3]
+    assert g7["unseen_graph_isomorphism"] is True and g7["in_train_size_support"] is False and g7["degree_sequence"] == [1, 1, 1, 1, 2, 3, 3]
+
+    # --- #497: Strata precision, strict natural parity, zero grid tell, verified unreachability ---
+    assert PRIORITY_CONFLICT_STRATA == (
+        "natural",
+        "mutual_conflict_selective",
+        "both_feasible",
+        "designated_impossible",
+        "one_side_auth_drop",
+        "contention_unpaired",
+    )
+    cfg7 = M4Config(
+        size="tiny",
+        window=32,
+        patch=8,
+        refresh=8,
+        fast=5,
+        archive=1,
+        dv_fast_path=True,
+        archive_order="age_gate",
+        cross_loop="act_hop",
+        work_order_input=True,
+        deadband=0.0,
+    )
+    e_mix = ThermalNetwork(cfg7, b=64, z=5, seed=10_000_497, device="cpu", steps=24, topology="line", mode="direct", stress=True, archive_k=1, priority_conflict_mix=True)
+    e_base = ThermalNetwork(cfg7, b=64, z=5, seed=10_000_497, device="cpu", steps=24, topology="line", mode="direct", stress=True, archive_k=1, priority_conflict_mix=False)
+    st = e_mix.priority_stratum
+    nat_m = st == 0
+    assert int(nat_m.sum().item()) > 0
+    # Strictly untouched natural stratum (avail, load, hist, target bit-identical vs mix=False)
+    assert torch.equal(e_mix.hist[nat_m], e_base.hist[nat_m])
+    assert torch.equal(e_mix.avail[nat_m], e_base.avail[nat_m])
+    assert torch.equal(e_mix.target[nat_m], e_base.target[nat_m])
+    # Zero decimal-grid (0.002) fingerprint shortcut on continuous FP32 targets
+    r500 = e_mix.snap[:, : e_mix.n, 3] * 500.0
+    grid_guess = ((r500 - r500.round()).abs() < 1e-4).sum(dim=1) >= 2
+    assert int(((st == 1) & grid_guess).sum().item()) == 0
+    # Diagnostics expose attempted vs realized + unpaired contention counts
+    diag = e_mix.priority_conflict_diagnostics()
+    assert sum(diag["realized"].values()) == 64 and diag["target_grid"] == 0.0
+    # Uniform coarser resolution regression (target_grid=0.005): ALL strata share identical grid precision
+    e_q = ThermalNetwork(cfg7, b=32, z=5, seed=10_000_497, device="cpu", steps=24, topology="line", mode="direct", stress=True, archive_k=1, priority_conflict_mix=True, target_grid=0.005)
+    r200 = e_q.snap[:, : e_q.n, 3] * 200.0
+    assert float((r200 - r200.round()).abs().max().item()) < 1e-4
+
+    # Verify designated_impossible stratum (st == 3) has ZERO reachable units under extreme single-zone actions
+    imp_m = st == 3
+    if bool(imp_m.any().item()):
+        b_all = e_mix.b
+        n_z = e_mix.n
+        ar = torch.arange(b_all)
+        dest = e_mix.spec[:, :n_z, 6].argmax(dim=1)
+        g_tgt = e_mix.target[ar, dest].clone()
+        tol_d = e_mix.spec[ar, dest, 2].clone()
+        a_ext = torch.zeros(b_all, e_mix.m)
+        a_ext[ar, dest] = -1.0
+        a_ext[:, n_z : 2 * n_z] = -1.0
+        a_ext[ar, n_z + dest] = 1.0
+        a_ext[:, -1] = 1.0
+        e_mix.fork(2)
+        e_mix.step(torch.stack([a_ext, -a_ext], dim=1).reshape(-1, e_mix.m))
+        y_chk = e_mix.air.view(b_all, 2, n_z)[ar, :, dest]
+        ok_chk = ((y_chk - g_tgt[:, None]).abs() <= tol_d[:, None] + 1e-5) & (~e_mix.dead.view(b_all, 2)) & (e_mix.last_max_viol.view(b_all, 2) < 1e-7)
+        assert int((imp_m & ok_chk.any(dim=1)).sum().item()) == 0
+
+    # --- #496: v2 audit outputs z=4 (control), z=5 (cross-graph OOD), z=7 (scale+graph OOD) + memoryless ref + per-pair bitmaps ---
+    torch.manual_seed(496)
+    net7_eval = DirectPolicy(cfg7).eval()
+    r = thermal_priority_conflict_audit(net7_eval, split="dev", b=32, steps=24, short_horizon=8, device="cpu")
+    assert r["audit_version"] == "m4-thermal-priority-conflict-audit-v2"
+    assert r["graph_isomorphism_checks"]["z4_tree"]["isomorphic_to_train_topology"] is True
+    assert r["graph_isomorphism_checks"]["z5_tree"]["unseen_graph_isomorphism"] is True
+    assert r["graph_isomorphism_checks"]["z7_tree"]["unseen_graph_isomorphism"] is True
+    for sec_key, exp_z, exp_unseen in (
+        ("condition_permutation_control", 4, False),
+        ("independent_confirmation", 5, True),
+        ("scale_structure_extrapolation", 7, True),
+    ):
+        sec = r[sec_key]
+        assert sec["graph_meta"]["z"] == exp_z
+        assert sec["graph_meta"]["unseen_graph_isomorphism"] is exp_unseen
+        mc = sec["mutual_conflict_pairs"]
+        assert mc["n_verified_pairs"] > 0
+        assert mc["feasibility_scope"]["tick0_mutual_exclusion_proven"] is True
+        assert mc["feasibility_scope"]["short_horizon_feasibility_status"] == "unknown"
+        assert mc["feasibility_scope"]["full_horizon_feasibility_status"] == "unknown"
+        assert "tick0_paired_both_pass_rate" in mc
+        assert "short_horizon_paired_continuous_pass_rate" in mc
+        assert "full_horizon_paired_continuous_pass_rate" in mc
+        mem = mc["memoryless_public_rule_ref"]
+        assert mem["USES_HISTORY"] is False and mem["USES_FAMILY_SEMANTICS"] is True and mem["IS_NOT_GENERAL_APC"] is True
+        assert mem["tick0_paired_both_pass_rate"] == 1.0
+        # Pre-step target shift transition is reported separately; final-tick & auth-drop metrics present
+        pa = mc["protect_first"]
+        assert pa["target_shift_transition"]["n_shifts"] >= 1
+        assert "designated_final_tick_in_band_rate" in pa["full_horizon"]
+        assert "post_auth_drop_recovery" in pa
+
 
 
 
