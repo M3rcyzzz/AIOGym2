@@ -5362,6 +5362,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_cl.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     p_cl.add_argument("--fp32", action="store_true")
     p_cl.add_argument("--threads", type=int, default=1)
+
+    # 13) priority-allocation-audit (#488 blind conservative shared-supply priority allocation)
+    p_pa = sub.add_parser(
+        "priority-allocation-audit",
+        help="Run #488 blind conservative shared-supply per-CV priority allocation & 4-intervention audit.",
+    )
+    p_pa.add_argument("--actor", required=True, help="Frozen M.4 checkpoint path.")
+    p_pa.add_argument("--steps", type=int, default=28)
+    p_pa.add_argument("--supply-drop", type=float, default=0.80)
+    p_pa.add_argument("--out", default="", help="Optional output JSON path.")
+    p_pa.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
+    p_pa.add_argument("--fp32", action="store_true")
+    p_pa.add_argument("--threads", type=int, default=1)
     return ap
 
 
@@ -5504,6 +5517,30 @@ def run_cross_loop_audit_cmd(args: argparse.Namespace) -> dict[str, Any]:
     return res
 
 
+def run_priority_allocation_audit_cmd(args: argparse.Namespace) -> dict[str, Any]:
+    """CLI handler for `python -m aio.m4.bench_suite priority-allocation-audit` (#488)."""
+    from aio.m4.eval_envs import priority_allocation_audit
+
+    if int(args.threads) > 0:
+        torch.set_num_threads(int(args.threads))
+    dev = ("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device
+    amp = bool(dev == "cuda" and (not args.fp32) and torch.cuda.is_bf16_supported())
+    net = load_m4_actor(args.actor, device=dev).eval()
+    res = priority_allocation_audit(
+        net,
+        steps=int(args.steps),
+        supply_drop=float(args.supply_drop),
+        device=dev,
+        amp=amp,
+    )
+    if str(args.out).strip():
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(res, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    print(json.dumps(res, indent=2, allow_nan=False), flush=True)
+    return res
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == "compare-update":
@@ -5530,6 +5567,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         run_archive_order_audit_cmd(args)
     elif args.command == "cross-loop-audit":
         run_cross_loop_audit_cmd(args)
+    elif args.command == "priority-allocation-audit":
+        run_priority_allocation_audit_cmd(args)
     else:
         raise ValueError(f"Unknown command: {args.command}")
     return 0
