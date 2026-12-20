@@ -1436,4 +1436,51 @@ def test_issue_453_dv_fast_path_all_8_phases_batch_independence_and_handoff_dv()
     assert r_miss["status"] == "SHADOW"
 
 
+def test_issue_455_handover_audit_strict_breakdown_and_base_unit_block_bootstrap(tmp_path: Path) -> None:
+    """#455: verify handover-audit disaggregates safe_no_event, non-inferior, tied, strict_beat,
+    last4_inband, strict_beat&last4, per-base-unit summaries, and base-unit block bootstrap CI95.
+    """
+    ckpt = _save_tiny_ckpt(tmp_path / "ho455_actor.pt", seed=95, window=32, archive=1)
+    ho_out = tmp_path / "handover_455"
+    rc = bench_main(
+        [
+            "handover-audit",
+            "--actor",
+            str(ckpt),
+            "--out",
+            str(ho_out),
+            "--b",
+            "4",
+            "--steps",
+            "16",
+            "--pair-n",
+            "2",
+            "--pair-steps",
+            "16",
+            "--seed-offset",
+            "1000",
+            "--device",
+            "cpu",
+        ]
+    )
+    assert rc == 0
+    rep = json.loads((ho_out / "handover_audit.json").read_text(encoding="utf-8"))
+    ov = rep["overall"]
+    assert ov["n_orders"] == 36
+    assert ov["n_base_units"] == 4
+    assert ov["n_cells_per_base_unit"] == 9
+    assert ov["seed_offset"] == 1000
+    assert ov["split_role"] == "fresh_unseen_audit"
+    # Partition check: strict_beat + tied + strict_worse == safe_no_event
+    assert ov["n_strict_beat_legacy"] + ov["n_tied_vs_legacy"] + ov["n_strict_worse_than_legacy"] == ov["n_safe_no_event"]
+    assert ov["n_strict_beat_and_last4_inband"] <= min(ov["n_strict_beat_legacy"], ov["n_last4_inband"])
+    assert len(ov["per_base_unit"]) == 4
+    # Block bootstrap over base units matches overall mean delta exactly
+    assert ov["J_vs_legacy"]["delta"] == ov["J_vs_legacy_block"]["delta"]
+    assert abs(ov["J_vs_legacy_block"]["delta"] - ov["J_vs_legacy_flat"]["delta"]) < 1e-5
+    md_text = (ho_out / "handover_audit.md").read_text(encoding="utf-8")
+    assert "Delivery Breakdown (#455)" in md_text
+    assert "Base-Unit Block CI95 vs Legacy" in md_text
+
+
 
