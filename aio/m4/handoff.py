@@ -8,11 +8,16 @@ Hard operational guarantees:
   - Strict manifest & safety gating: stale sensors, missing/revoked authority, unconfirmed
     command readbacks, out-of-bounds states, off-grid commands, or empty quantized command
     grids are unconditionally rejected with `NO_ACTION`.
-  - Task-specification scope (`F_SPEC = 6`, #442): `Channel` & `manifest()` propagate point vs
-    zone mode (`zone: bool`) and economic marginal cost/price (`price: float`) directly into
-    `spec[..., 4:6]`. Forward time-varying work-order deadlines / future schedule lookahead are
-    NOT yet part of the `F_SPEC = 6` schema and must not be extrapolated from constant-priority
-    benchmarks without extending the schema and training distribution.
+  - Task-specification scope (`F_SPEC = 6` default, #442; opt-in `F_SPEC_V2 = 7` when
+    `M4Config.work_order_input=True`, #486): `Channel` & `manifest()` propagate point vs zone
+    mode (`zone: bool`) into `spec[..., 4]` and linear economic price (`price: float`) strictly
+    into `spec[..., 5]`. When `work_order_input=True`, the optional work-order clause
+    (`work_order in {'soft_tradeoff', 'strict_delivery'}`) is written to its own dedicated
+    column `spec[..., 6]` (`0.0` vs `1.0` on CVs, never colliding with `price`); under legacy
+    `F_SPEC = 6` (`work_order_input=False`), requesting `work_order='strict_delivery'` is
+    explicitly rejected with `ValueError`. Note that `strict_delivery` denotes immediate
+    from-tick-0 in-band compliance on identifiable, in-band-handover orders—forward
+    time-varying deadlines / due-date timestamps remain unsupported.
 """
 from __future__ import annotations
 
@@ -26,9 +31,10 @@ from typing import Any, Literal, Mapping, Optional, Sequence, Union, overload
 
 import torch
 
-from aio.m4.core import DirectPolicy, F_REC, decode, fast_inputs, load_m4_actor
+from aio.m4.core import DirectPolicy, F_REC, F_SPEC, F_SPEC_V2, decode, fast_inputs, load_m4_actor
 
 _VALID_PRIOR_TRIPLES = frozenset({(0, 0, 1), (1, 0, 0), (1, -1, 1), (1, 1, 1)})
+_SITE_WORK_ORDERS = frozenset({"soft_tradeoff", "strict_delivery"})
 _CV_KINDS = frozenset({"ref", "pv"})
 _DV_KINDS = frozenset({"pv"})
 _MV_KINDS = frozenset({"accepted", "actual", "requested_fraction", "authority", "ack"})
@@ -50,7 +56,8 @@ class Channel:
     weight: float = 1.0
     quantum: float = 0.0          # command grid {lo + k * quantum}; 0 disables quantization
     zone: bool = False            # CV only: True for zone/range control, False for point tracking (#442)
-    price: float = 0.0            # marginal economic cost/price coefficient mapped into spec[..., 5] (#442)
+    price: float = 0.0            # marginal economic cost/price coefficient mapped strictly into spec[..., 5] (#442)
+    work_order: Optional[str] = None  # CV only: None (inherit site), 'soft_tradeoff', or 'strict_delivery' (#486)
 
     def __post_init__(self) -> None:
         xs = (
@@ -72,6 +79,13 @@ class Channel:
             or not all(map(math.isfinite, xs))
         ):
             raise ValueError(f"Invalid channel specification: {self!r}")
+        if self.work_order is not None:
+            if not isinstance(self.work_order, str) or self.work_order not in _SITE_WORK_ORDERS:
+                raise ValueError(
+                    f"Channel.work_order must be None or one of {sorted(_SITE_WORK_ORDERS)}, got {self.work_order!r}"
+                )
+            if self.role != "cv" and self.work_order == "strict_delivery":
+                raise ValueError(f"Non-CV channel cannot set work_order='strict_delivery': {self!r}")
         if self.role == "dv" and self.zone:
             raise ValueError(f"DV channel cannot set zone=True: {self!r}")
         if self.role in ("direct", "sp") and self.zone:
@@ -465,8 +479,22 @@ def _sanitize_dv_tensor(fields: Sequence[Channel], nc: int, x: torch.Tensor) -> 
     return out
 
 
-def manifest(raw: Mapping[str, Any]) -> tuple[list[Channel], int, float, torch.Tensor, torch.Tensor]:
-    """Validate a site manifest dictionary and build `(fields, nc, dt, spec, prior)`."""
+def manifest(
+    raw: Mapping[str, Any],
+    *,
+    spec_dim: int = F_SPEC,
+) -> tuple[list[Channel], int, float, torch.Tensor, torch.Tensor]:
+    """Validate a site manifest dictionary and build `(fields, nc, dt, spec, prior)`.
+
+    Column 5 (`spec[..., 5]`) is ALWAYS `Channel.price`. Optional `work_order`
+    (`'soft_tradeoff'` | `'strict_delivery'`) is mapped strictly to dedicated column 6
+    (`spec_dim == F_SPEC_V2 == 7`, `M4Config.work_order_input=True`). Under legacy
+    `spec_dim == F_SPEC == 6`, requesting `'strict_delivery'` at site or channel level
+    raises `ValueError` rather than silently ignoring or aliasing onto `price` (#486).
+    """
+    sd = int(spec_dim)
+    if sd not in (F_SPEC, F_SPEC_V2):
+        raise ValueError(f"spec_dim must be {F_SPEC} or {F_SPEC_V2}, got {spec_dim!r}")
     raw_fields = raw["fields"]
     fields = [x if isinstance(x, Channel) else Channel(**x) for x in raw_fields]
     c = sum(p.role in ("cv", "dv") for p in fields)
@@ -478,10 +506,33 @@ def manifest(raw: Mapping[str, Any]) -> tuple[list[Channel], int, float, torch.T
     dt_val = raw.get("dt")
     if not raw.get("revision") or dt_val is None or not math.isfinite(dt_val) or dt_val <= 0:
         raise ValueError("revision or dt")
+    site_wo_raw = raw.get("work_order", "soft_tradeoff")
+    if site_wo_raw is None:
+        site_wo = "soft_tradeoff"
+    elif isinstance(site_wo_raw, str) and site_wo_raw in _SITE_WORK_ORDERS:
+        site_wo = site_wo_raw
+    else:
+        raise ValueError(
+            f"site manifest work_order must be one of {sorted(_SITE_WORK_ORDERS)}, got {site_wo_raw!r}"
+        )
+
+    strict_flags: list[float] = []
+    for p in fields:
+        if p.role == "cv":
+            eff_wo = site_wo if p.work_order is None else p.work_order
+            strict_flags.append(1.0 if eff_wo == "strict_delivery" else 0.0)
+        else:
+            strict_flags.append(0.0)
+    if sd == F_SPEC and any(v > 0.5 for v in strict_flags):
+        raise ValueError(
+            "work_order='strict_delivery' is unsupported under legacy F_SPEC=6 contract; "
+            "use a policy built with work_order_input=True (F_SPEC_V2=7) or set work_order='soft_tradeoff' (#486)"
+        )
+
     prior = torch.as_tensor(raw["edges"], dtype=torch.float32).clone()
     _validate_prior(prior, fields, c, context="edge")
-    spec = torch.tensor(
-        [
+    rows_spec = [
+        (
             [
                 p.norm(p.lo),
                 p.norm(p.hi),
@@ -489,11 +540,21 @@ def manifest(raw: Mapping[str, Any]) -> tuple[list[Channel], int, float, torch.T
                 p.weight,
                 1.0 if p.zone else 0.0,
                 float(p.price),
+                s_flag,
             ]
-            for p in fields
-        ],
-        dtype=torch.float32,
-    )
+            if sd == F_SPEC_V2
+            else [
+                p.norm(p.lo),
+                p.norm(p.hi),
+                p.step / p.half,
+                p.weight,
+                1.0 if p.zone else 0.0,
+                float(p.price),
+            ]
+        )
+        for p, s_flag in zip(fields, strict_flags)
+    ]
+    spec = torch.tensor(rows_spec, dtype=torch.float32)
     return fields, c, float(dt_val), spec, prior
 
 
@@ -505,7 +566,7 @@ def _asof_with_state(
     *,
     collect_states: bool = False,
 ) -> tuple[torch.Tensor, list[list[str]], dict[tuple[str, str], Event], list[SignalState]]:
-    fields, _, dt, spec, _ = manifest(site)
+    fields, _, dt, spec, _ = manifest(site, spec_dim=F_SPEC_V2)
     if n < 1 or not math.isfinite(start):
         raise ValueError("grid")
     role = {p.name: p.role for p in fields}
@@ -938,7 +999,7 @@ def first_actions(
     archive_order_override: Optional[str] = None,
 ) -> list[dict[str, Any]]:
     """Independent handover probes with zero accumulated interventions on passive recordings."""
-    fields, c, dt, spec, prior = manifest(site)
+    fields, c, dt, spec, prior = manifest(site, spec_dim=net.cfg.spec_dim)
     w = net.cfg.window
     if hist.ndim != 4 or hist.shape[2:] != (len(fields), F_REC) or len(blocked) != hist.shape[0]:
         raise ValueError("tape shape")
@@ -961,7 +1022,7 @@ def first_actions(
     d = torch.full((b,), dt, device=dev, dtype=torch.float32)
     cur = hist_d[:, -w - 1 :]
     arc = _extract_archive_chunks(hist_d, w, k_arc) if k_arc > 0 else None
-    fast = fast_inputs(cur[:, -net.cfg.fast - 1 :], s, c)
+    fast = fast_inputs(cur[:, -net.cfg.fast - 1 :], s, c, spec_dim=net.cfg.spec_dim)
     z = net(
         cur,
         d,
@@ -1143,6 +1204,7 @@ class AIO:
         archive_end_times_s: Optional[Sequence[float]] = None,
         archive_valid: Optional[Sequence[bool]] = None,
         archive_revisions: Optional[Sequence[Optional[str]]] = None,
+        work_order: Optional[str] = None,
     ) -> None:
         """Initialize a new takeover session, clearing any prior context and encoding archive once.
 
@@ -1161,20 +1223,26 @@ class AIO:
         if site_manifest is None:
             if channels is None or edges is None or dt is None:
                 raise ValueError("Provide either `site_manifest` or (`channels`, `edges`, `dt`)")
-            site: Mapping[str, Any] = {
+            site_dict: dict[str, Any] = {
                 "revision": revision,
                 "dt": float(dt),
                 "fields": list(channels),
                 "edges": edges,
             }
+            if work_order is not None:
+                site_dict["work_order"] = work_order
+            site: Mapping[str, Any] = site_dict
         else:
-            site = site_manifest
+            if work_order is not None:
+                site = dict(site_manifest, work_order=work_order)
+            else:
+                site = site_manifest
 
         hist_in = history_events if history_events is not None else history
         if hist_in is None:
             raise ValueError("initialize() requires `history_events` or `history`")
 
-        fields, nc, dt_f, spec, prior = manifest(site)
+        fields, nc, dt_f, spec, prior = manifest(site, spec_dim=self.cfg.spec_dim)
         if prior_override is not None:
             prior = torch.as_tensor(prior_override, dtype=torch.float32).clone()
             _validate_prior(prior, fields, nc, context="prior_override")
@@ -1800,7 +1868,7 @@ class AIO:
         eff_tick = (self._tick - 1) if same_tick_inplace else self._tick
         if self._ctx is None or (eff_tick % self.cfg.refresh == 0):
             self._ctx = self._context_at(self._hist, self._last_now_s)
-        fast = fast_inputs(self._hist[:, -self.cfg.fast - 1 :], self._spec_t, self._nc)
+        fast = fast_inputs(self._hist[:, -self.cfg.fast - 1 :], self._spec_t, self._nc, spec_dim=self.cfg.spec_dim)
         mu = self.net.act(self._ctx, fast[:, None])[:, 0]
         action_row = decode(mu, self.cfg.deadband)[0].detach().cpu().tolist()
         if not same_tick_inplace:

@@ -39,10 +39,14 @@ from torch.utils.checkpoint import checkpoint
 #   9: execution role (0=CV, 0.5=cascade inner SP, 1.0=direct valve)
 F_REC: int = 10
 
-# Static per-channel specification fields:
+# Static per-channel specification fields (`F_SPEC = 6`, legacy v4.0-v4.3):
 #   CV: lo, hi, tolerance, weight, zone (0/1), linear economic price
 #   MV: lo, hi, nominal stroke, movement weight, reserved=0, linear economic price
+# Opt-in versioned work-order schema (`F_SPEC_V2 = 7` when `M4Config.work_order_input=True`, #486):
+#   col 6: strict_band (0.0=soft_tradeoff, 1.0=strict_delivery immediate in-band compliance from t=0;
+#          strictly separate from col 5 linear economic price; no future deadline/due-date field).
 F_SPEC: int = 6
+F_SPEC_V2: int = 7
 
 # Edge prior fields `prior[..., 0:3]`: (possible_link, signed_dir, dir_known).
 # Valid encodings:
@@ -82,6 +86,7 @@ class M4Config:
     dv_fast_path: bool = False
     archive_order: str = "none"
     cross_loop: str = "none"
+    work_order_input: bool = False
 
     def __post_init__(self) -> None:
         if self.size not in SIZES:
@@ -105,6 +110,8 @@ class M4Config:
             raise ValueError(
                 f"cross_loop must be one of {CROSS_LOOP_MODES}, got {self.cross_loop!r}"
             )
+        if not isinstance(self.work_order_input, bool):
+            raise ValueError(f"work_order_input must be a bool, got {self.work_order_input!r}")
         if not (
             math.isfinite(self.deadband)
             and 0.0 <= self.deadband < 0.8
@@ -126,6 +133,11 @@ class M4Config:
         """Resolved edge/readout latent width `r` (`min(128, d)` when `r_dim is None`)."""
         d = SIZES[self.size][0]
         return min(128, d) if self.r_dim is None else self.r_dim
+
+    @property
+    def spec_dim(self) -> int:
+        """Per-channel static spec width (`7` when `work_order_input=True`, else `6`)."""
+        return F_SPEC_V2 if self.work_order_input else F_SPEC
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize configuration to a plain JSON-safe dictionary."""
@@ -178,6 +190,13 @@ class M4Config:
             cross_loop = raw_cl
         else:
             raise ValueError(f"cross_loop must be a str, got {raw_cl!r}")
+        raw_wo = data.get("work_order_input", False)
+        if raw_wo is None:
+            work_order_input = False
+        elif isinstance(raw_wo, bool):
+            work_order_input = raw_wo
+        else:
+            raise ValueError(f"work_order_input must be a bool, got {raw_wo!r}")
         return cls(
             size=str(data.get("size", cls.size)),
             window=int(data.get("window", cls.window)),
@@ -191,6 +210,7 @@ class M4Config:
             dv_fast_path=dv_fast_path,
             archive_order=archive_order,
             cross_loop=cross_loop,
+            work_order_input=work_order_input,
         )
 
 
@@ -231,17 +251,40 @@ def decode(z: torch.Tensor, deadband: float) -> torch.Tensor:
     return a.sign() * (a.abs() - deadband).relu() / (1.0 - deadband)
 
 
-def fast_inputs(hist: torch.Tensor, spec: torch.Tensor, nc: int) -> torch.Tensor:
+def fast_inputs(
+    hist: torch.Tensor,
+    spec: torch.Tensor,
+    nc: int,
+    *,
+    spec_dim: Optional[int] = None,
+) -> torch.Tensor:
     """Build strictly causal stateless fast-path features from the recent suffix + 1 predecessor.
 
     Args:
         hist: `(B, F + 1, C + M, F_REC)` finite as-of causal records (time proceeds to the right).
-        spec: `(B, C + M, F_SPEC)` static channel specifications.
+        spec: `(B, C + M, 6|7)` static channel specifications (`col 5 = price`, optional `col 6 = strict_band`).
         nc: number of CV channels `C`.
+        spec_dim: optional target spec width (`6` or `7`). Zero-pads `strict_band=0.0` (`soft_tradeoff`)
+            when adapting a 6-column environment to a 7-column `work_order_input=True` policy, and
+            rejects non-zero `col 6` when adapting to a legacy 6-column policy (#486).
 
     Returns:
-        `(B, C + M, F * (F_REC + 1) + F_SPEC)` clamped to `[-16, 16]`.
+        `(B, C + M, F * (F_REC + 1) + spec_d)` clamped to `[-16, 16]`.
     """
+    sp = spec
+    if spec_dim is not None:
+        sd = int(spec_dim)
+        cur_sd = int(sp.shape[-1])
+        if cur_sd == F_SPEC and sd == F_SPEC_V2:
+            sp = torch.cat((sp, torch.zeros((*sp.shape[:-1], 1), device=sp.device, dtype=sp.dtype)), dim=-1)
+        elif cur_sd == F_SPEC_V2 and sd == F_SPEC:
+            if bool((sp[..., F_SPEC:] != 0.0).any().item()):
+                raise ValueError(
+                    "Non-zero work-order clause (spec[..., 6]) is unsupported when work_order_input=False (#486)"
+                )
+            sp = sp[..., :F_SPEC]
+        elif cur_sd != sd:
+            raise ValueError(f"Expected spec last dim {sd}, got {cur_sd}")
     z = hist[:, 1:]
     val = z[..., 0]
     ok = z[..., 1]
@@ -258,7 +301,7 @@ def fast_inputs(hist: torch.Tensor, spec: torch.Tensor, nc: int) -> torch.Tensor
         ),
         dim=-1,
     )
-    return torch.cat((ctx.transpose(1, 2).flatten(2), spec), dim=-1).clamp(-16.0, 16.0)
+    return torch.cat((ctx.transpose(1, 2).flatten(2), sp), dim=-1).clamp(-16.0, 16.0)
 
 
 class DirectPolicy(nn.Module):
@@ -301,13 +344,14 @@ class DirectPolicy(nn.Module):
         self.recall = nn.Linear(r, 1, bias=False)
         self.recent = nn.Parameter(torch.tensor(0.0))
 
+        spec_d = cfg.spec_dim
         self.cv = nn.Sequential(
-            nn.Linear(cfg.fast * (F_REC + 1) + F_SPEC, r),
+            nn.Linear(cfg.fast * (F_REC + 1) + spec_d, r),
             nn.SiLU(),
             nn.Linear(r, r),
         )
         self.mv = nn.Sequential(
-            nn.Linear(cfg.fast * (F_REC + 1) + F_SPEC, r),
+            nn.Linear(cfg.fast * (F_REC + 1) + spec_d, r),
             nn.SiLU(),
             nn.Linear(r, r),
         )
@@ -690,11 +734,27 @@ class DirectPolicy(nn.Module):
                 xc, xm, ec, em = (t.float() for t in ctx)
                 em_dv = None
             fast_f = fast.float()
+            sd = self.cfg.spec_dim
+            exp_dim = self.cfg.fast * (F_REC + 1) + sd
+            if fast_f.shape[-1] == exp_dim - 1 and self.cfg.work_order_input:
+                # Adapt 6-column soft_tradeoff environment inputs seamlessly to 7-column schema (#486).
+                fast_f = torch.cat(
+                    (fast_f, torch.zeros((*fast_f.shape[:-1], 1), device=fast_f.device, dtype=fast_f.dtype)),
+                    dim=-1,
+                )
+            elif fast_f.shape[-1] == exp_dim + 1 and not self.cfg.work_order_input:
+                if bool((fast_f[..., -1] != 0.0).any().item()):
+                    raise ValueError(
+                        "Non-zero work-order clause (spec[..., 6]) passed to policy with work_order_input=False (#486)"
+                    )
+                fast_f = fast_f[..., :-1]
             c = xc.shape[1]
             cv, mv = fast_f[:, :, :c], fast_f[:, :, c:]
             # Last record fields in fast suffix: [val, diff, err, ok, log1p(age), z4..z9].
-            last = cv[..., -F_SPEC - (F_REC + 1) : -F_SPEC]
-            urge = self.intent(torch.stack((last[..., 2], last[..., 1], last[..., 2] * cv[..., -3]), dim=-1))
+            # Weight sits at `spec[..., 3]`, i.e. offset `-sd + 3` from the end (`-3` for F_SPEC=6, `-4` for F_SPEC_V2=7).
+            last = cv[..., -sd - (F_REC + 1) : -sd]
+            w_idx = -sd + 3
+            urge = self.intent(torch.stack((last[..., 2], last[..., 1], last[..., 2] * cv[..., w_idx]), dim=-1))
             local = self.cv(cv) + 0.15 * xc[:, None]
             drive = self.mv(mv) + 0.15 * xm[:, None]
             feedback = torch.einsum("bcmr,bsmr->bscr", ec, self.link(drive))
@@ -705,7 +765,7 @@ class DirectPolicy(nn.Module):
                 # and zero controlled tracking weight (`spec[..., 3] == 0`), so padded/stale/missing
                 # DV readings and controlled CVs contribute exact zero.
                 ok_dv = last[..., 3:4]
-                is_zero_w = (cv[..., -3:-2] <= 1e-6).float()
+                is_zero_w = (cv[..., w_idx : w_idx + 1] <= 1e-6).float()
                 dv_in = torch.stack((last[..., 0], last[..., 1], last[..., 3], last[..., 4]), dim=-1)
                 dv_msg = self.dv_fast(dv_in) * ok_dv * is_zero_w
                 result = result + torch.einsum("bcmr,bscr->bsmr", em_dv, dv_msg)
@@ -849,6 +909,7 @@ def load_m4_actor(path: Union[str, Path], device: Union[str, torch.device] = "cp
 __all__ = [
     "F_REC",
     "F_SPEC",
+    "F_SPEC_V2",
     "SIZES",
     "ARCHIVE_ORDERS",
     "CROSS_LOOP_MODES",

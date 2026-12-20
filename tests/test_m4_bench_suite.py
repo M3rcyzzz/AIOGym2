@@ -2809,6 +2809,7 @@ def test_issue_482_work_order_contract_and_clause_swap() -> None:
         dv_fast_path=True,
         archive_order="age_gate",
         cross_loop="act_hop",
+        work_order_input=True,
         deadband=0.0,
     )
     desc = sample_ticket(871, 68, 12000, "mixed", "v44_ff_order")[0]
@@ -2857,9 +2858,13 @@ def test_issue_482_work_order_contract_and_clause_swap() -> None:
         return dict(scores=scores, groups=2, dt=e.dt[:2], dt_nom=getattr(e, "dt_nom", None)), e.spec
 
     ep_soft, sp_soft = _run_witness("soft_tradeoff")
+    assert sp_soft.shape[-1] == 7
     assert float(sp_soft[0, :3, 5].abs().max().item()) == 0.0
+    assert float(sp_soft[0, :3, 6].abs().max().item()) == 0.0
     ep_strict, sp_strict = _run_witness("strict_delivery")
-    assert float((sp_strict[0, :3, 5] - 1.0).abs().max().item()) == 0.0
+    assert sp_strict.shape[-1] == 7
+    assert float(sp_strict[0, :3, 5].abs().max().item()) == 0.0
+    assert float((sp_strict[0, :3, 6] - 1.0).abs().max().item()) == 0.0
     ep_unid, _ = _run_witness("strict_delivery", unidentifiable=True)
 
     for mode in ("scalar", "constrained", "bounded_lex"):
@@ -2874,23 +2879,174 @@ def test_issue_482_work_order_contract_and_clause_swap() -> None:
     assert ep_strict["scores"][:, :, 3].sum().item() == 0.0
     assert ep_unid["scores"][:, :, 3].sum().item() == 0.0
 
-    # Mixed mode exposes both soft and strict orders within one batch
+    # Mixed mode exposes both soft and strict orders within one batch (dedicated col 6)
     e_mix = build_env(cfg, desc, 32, 24, "cpu")
-    n_strict = int((e_mix.spec[:, 0, 5] > 0.5).sum().item())
+    n_strict = int((e_mix.spec[:, 0, 6] > 0.5).sum().item())
     assert 0 < n_strict < 32
 
-    # Same-history, same-disturbance work-order clause swap audit
+    # Same-history, same-disturbance work-order clause swap audit (with dedicated col 6)
     torch.manual_seed(871)
-    net = DirectPolicy(M4Config(size="tiny", window=64, archive=2, dv_fast_path=True, archive_order="age_gate", cross_loop="act_hop", deadband=0.0)).eval()
+    net = DirectPolicy(
+        M4Config(
+            size="tiny",
+            window=64,
+            archive=2,
+            dv_fast_path=True,
+            archive_order="age_gate",
+            cross_loop="act_hop",
+            work_order_input=True,
+            deadband=0.0,
+        )
+    ).eval()
     rep = cross_loop_audit(net, split="dev", n_pairs=2, steps=28, device="cpu")
     assert rep["audit_version"] == "m4-cross-loop-audit-v3"
     assert "oob_excess_integral" in rep["calibrated_3valve_fixed"]["all_archive"]
     assert "oob_excess_integral" in rep["calibrated_3valve_fixed"]["public_cross_loop_ref"]
     wos = rep["work_order_clause_swap"]
     assert wos["meta"]["exact_identical_history_and_disturbance"] is True
-    assert wos["meta"]["clause_spec_only_diff"] is True
+    assert wos["meta"]["price_and_clause_strictly_orthogonal"] is True
     assert wos["meta"]["clause_visible_to_policy"] is True
     assert wos["clause_first_action_max_diff"] > 0.0
+
+
+def test_issue_486_orthogonal_price_and_work_order_contract() -> None:
+    """#486: verify strict orthogonality between Channel.price (col 5) and dedicated work_order
+    strict_band clause (col 6 under F_SPEC_V2=7 when work_order_input=True):
+    1. Exact v4.3 20M/60M param preservation when work_order_input=False.
+    2. 2x2 grid (price in {0, 1} x work_order in {soft_tradeoff, strict_delivery}):
+       - All 4 cells match bit-exact between handoff (manifest / AIO.initialize) and training
+         (CrossLoopHeaderEnv) and evaluation (CrossLoopHeaderPlant).
+       - All 4 cells produce strictly distinct spec tensors and actions (no price=1 / strict collision).
+       - Per-channel work_order supported on CV and rejected on non-CV.
+    3. Legacy F_SPEC=6 (work_order_input=False): price works in col 5; requesting strict_delivery
+       at site or channel level raises ValueError explicitly (never silently dropped or aliased).
+    4. Mixed 6-col Field + 7-col CrossLoopHeaderEnv train seamlessly on work_order_input=True with
+       <1e-6 replay parity and exact weight-index (`-sd + 3`) alignment in DirectPolicy.act.
+    """
+    from aio.m4 import AIO, Channel, DirectPolicy, M4Config, model_size
+    from aio.m4.arena import CrossLoopHeaderEnv, Field, build_env, sample_ticket
+    from aio.m4.eval_envs import cross_loop_audit
+    from aio.m4.handoff import manifest
+    from aio.m4.rl import roll, shared_update
+
+    # 1. v4.3 backward compatibility
+    assert model_size(M4Config(size="base", archive=2, window=128, r_dim=256)) == 20_225_985
+    assert model_size(M4Config(size="large", archive=2, window=128, r_dim=256)) == 60_048_513
+    assert M4Config.from_dict({"size": "tiny", "window": 32, "archive": 1}).work_order_input is False
+
+    # 2. 2x2 orthogonal grid under work_order_input=True (F_SPEC_V2=7)
+    torch.manual_seed(871)
+    cfg7 = M4Config(
+        size="tiny",
+        window=64,
+        archive=2,
+        deadband=0.0,
+        dv_fast_path=True,
+        cross_loop="act_hop",
+        work_order_input=True,
+    )
+    net7 = DirectPolicy(cfg7).eval()
+    desc = sample_ticket(871, 68, 12000, "mixed", "v44_ff_order")[0]
+    envs7 = {
+        (m, p): build_env(cfg7, dict(desc, work_order=m, cv_price=p), 4, 24, "cpu")
+        for m in ("soft_tradeoff", "strict_delivery")
+        for p in (0.0, 1.0)
+    }
+    a00 = envs7[("soft_tradeoff", 0.0)]
+
+    def _site(clause: str, price: float) -> dict[str, Any]:
+        dt_v = float(a00.dt[0])
+        return dict(
+            revision="contract",
+            dt=dt_v,
+            edges=a00.prior[0].tolist(),
+            work_order=clause,
+            fields=[
+                Channel(
+                    str(j),
+                    "norm",
+                    role,
+                    float(s[0]),
+                    float(s[1]),
+                    3 * dt_v,
+                    0,
+                    1,
+                    float(s[2]),
+                    weight=float(s[3]),
+                    price=price if role == "cv" else 0.0,
+                )
+                for j, (s, role) in enumerate(zip(a00.spec[0], ["cv"] * 3 + ["dv"] + ["direct"] * 3))
+            ],
+        )
+
+    specs7 = {}
+    acts7 = {}
+    for mode in ("soft_tradeoff", "strict_delivery"):
+        for price in (0.0, 1.0):
+            s_cfg = _site(mode, price)
+            sp_m = manifest(s_cfg, spec_dim=7)[3]
+            aio = AIO(net7)
+            aio.initialize(s_cfg, history=a00.hist[:1], start=2 * 64 * s_cfg["dt"], archive_chunks=a00.archive[:1])
+            dec = aio.act(None)
+            assert torch.equal(aio._spec_t[0], sp_m)
+            assert torch.equal(sp_m, envs7[(mode, price)].spec[0])
+            specs7[(mode, price)] = sp_m
+            acts7[(mode, price)] = dec["fraction"]
+
+    assert len({tuple(s.flatten().tolist()) for s in specs7.values()}) == 4
+    assert not torch.equal(specs7[("soft_tradeoff", 1.0)], specs7[("strict_delivery", 0.0)])
+    assert acts7[("soft_tradeoff", 1.0)][0] != acts7[("strict_delivery", 0.0)][0]
+    assert acts7[("soft_tradeoff", 0.0)][0] != acts7[("soft_tradeoff", 1.0)][0]
+    assert acts7[("soft_tradeoff", 0.0)][0] != acts7[("strict_delivery", 0.0)][0]
+
+    # Per-channel work_order override on CV vs rejection on MV/DV
+    assert Channel("c", "norm", "cv", -1, 1, 10, 0, 1, 0.02, work_order="strict_delivery").work_order == "strict_delivery"
+    with pytest.raises(ValueError):
+        Channel("m", "norm", "direct", -1, 1, 10, 0, 1, 0.2, work_order="strict_delivery")
+
+    # 3. Legacy F_SPEC=6 (work_order_input=False): price preserved, strict_delivery rejected explicitly
+    torch.manual_seed(871)
+    cfg6 = M4Config(
+        size="tiny",
+        window=64,
+        archive=2,
+        deadband=0.0,
+        dv_fast_path=True,
+        cross_loop="act_hop",
+        work_order_input=False,
+    )
+    net6 = DirectPolicy(cfg6).eval()
+    for price in (0.0, 1.0):
+        s_cfg = _site("soft_tradeoff", price)
+        aio6 = AIO(net6)
+        aio6.initialize(s_cfg, history=a00.hist[:1], start=2 * 64 * s_cfg["dt"], archive_chunks=a00.archive[:1])
+        assert aio6._spec_t.shape[-1] == 6 and float(aio6._spec_t[0, 0, 5]) == price
+    with pytest.raises(ValueError, match="work_order='strict_delivery'"):
+        AIO(net6).initialize(_site("strict_delivery", 0.0), history=a00.hist[:1], start=2 * 64 * float(a00.dt[0]), archive_chunks=a00.archive[:1])
+    with pytest.raises(ValueError, match="work_order='strict_delivery'"):
+        manifest(_site("strict_delivery", 0.0), spec_dim=6)
+
+    # 4. 6-col Field + 7-col CrossLoopHeaderEnv replay parity on work_order_input=True
+    cfg7s = M4Config(size="tiny", window=32, archive=1, dv_fast_path=True, archive_order="age_gate", cross_loop="act_hop", work_order_input=True)
+    net7s = DirectPolicy(cfg7s)
+    env_f = Field(cfg7s, b=2, c=2, m=2, seed=10_000_001, device="cpu", regime="ordinary", steps=16)
+    st_f = shared_update(net7s, roll(net7s, env_f, 16, 2, 7, 0.1), torch.optim.AdamW(net7s.parameters(), lr=1e-4), micro=2)
+    assert float(st_f[5]) < 1e-6
+    env_c = CrossLoopHeaderEnv(cfg7s, b=2, n_branches=2, seed=10_000_077, device="cpu", steps=16, work_order="mixed")
+    st_c = shared_update(net7s, roll(net7s, env_c, 16, 2, 7, 0.1), torch.optim.AdamW(net7s.parameters(), lr=1e-4), micro=2)
+    assert float(st_c[5]) < 1e-6
+
+    # 5. cross_loop_audit reports work_order_supported=False on legacy and full 2x2 orthogonality on v2
+    r6 = cross_loop_audit(net6, split="dev", n_pairs=2, steps=28, device="cpu")
+    assert r6["work_order_clause_swap"]["meta"]["work_order_supported"] is False
+    assert r6["work_order_clause_swap"]["meta"]["clause_grad_max"] == 0.0
+    assert r6["work_order_clause_swap"]["meta"]["price_grad_max"] > 0.0
+    r7 = cross_loop_audit(net7, split="dev", n_pairs=2, steps=28, device="cpu")
+    m7 = r7["work_order_clause_swap"]["meta"]
+    assert m7["work_order_supported"] is True
+    assert m7["price_and_clause_strictly_orthogonal"] is True
+    assert m7["price_grad_max"] > 0.0 and m7["clause_grad_max"] > 0.0
+    assert r7["work_order_clause_swap"]["price1_soft_vs_price0_strict_action_max_diff"] > 0.0
 
 
 

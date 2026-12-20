@@ -1730,6 +1730,7 @@ class CrossLoopHeaderEnv:
         steps: int = 48,
         archive_k: Optional[int] = None,
         work_order: str = "mixed",
+        cv_price: float = 0.0,
     ) -> None:
         if int(b) < 1 or int(n_branches) < 2 or int(steps) < 8:
             raise ValueError("CrossLoopHeaderEnv requires b >= 1, n_branches >= 2, steps >= 8")
@@ -1808,11 +1809,18 @@ class CrossLoopHeaderEnv:
         z_c = z(self.b, self.c_ctrl)
         z_d = z(self.b, 1)
         z_m = z(self.b, self.m)
+        p_cv = z_c + float(cv_price)
         strict_col = self.strict_delivery.float()[:, None].expand(-1, self.c_ctrl)
-        # spec_cv[..., 5] exposes the visible work-order clause (0.0=soft_tradeoff, 1.0=strict_delivery).
-        cv_spec = torch.stack((z_c - 1.0, z_c + 1.0, z_c + 0.02, z_c + 1.0, z_c, strict_col), dim=-1)
-        dv_spec = torch.stack((z_d - 1.0, z_d + 1.0, z_d + 0.05, z_d, z_d, z_d), dim=-1)
-        mv_spec = torch.stack((z_m - 1.0, z_m + 1.0, self.rate, z_m + 0.02, z_m, z_m), dim=-1)
+        # Column 5 is ALWAYS linear economic price; dedicated column 6 exposes strict_band
+        # strictly when `cfg.work_order_input=True` (F_SPEC_V2=7), never colliding with price (#486).
+        if bool(getattr(cfg, "work_order_input", False)):
+            cv_spec = torch.stack((z_c - 1.0, z_c + 1.0, z_c + 0.02, z_c + 1.0, z_c, p_cv, strict_col), dim=-1)
+            dv_spec = torch.stack((z_d - 1.0, z_d + 1.0, z_d + 0.05, z_d, z_d, z_d, z_d), dim=-1)
+            mv_spec = torch.stack((z_m - 1.0, z_m + 1.0, self.rate, z_m + 0.02, z_m, z_m, z_m), dim=-1)
+        else:
+            cv_spec = torch.stack((z_c - 1.0, z_c + 1.0, z_c + 0.02, z_c + 1.0, z_c, p_cv), dim=-1)
+            dv_spec = torch.stack((z_d - 1.0, z_d + 1.0, z_d + 0.05, z_d, z_d, z_d), dim=-1)
+            mv_spec = torch.stack((z_m - 1.0, z_m + 1.0, self.rate, z_m + 0.02, z_m, z_m), dim=-1)
         self.spec = torch.cat((cv_spec, dv_spec, mv_spec), dim=1)
 
         total_len = self.w + self.steps + self._buf_pad + 8
@@ -2623,6 +2631,11 @@ def build_env(
     k_arc = int(getattr(cfg, "archive", 0)) if archive_k is None else int(archive_k)
 
     if family == "cross_loop_header":
+        wo_req = str(desc.get("work_order", "mixed"))
+        # Legacy F_SPEC=6 models cannot observe strict_delivery; keep default 'mixed' on
+        # soft_tradeoff unless work_order_input=True or explicitly overridden by caller (#486).
+        if wo_req == "mixed" and not bool(getattr(cfg, "work_order_input", False)):
+            wo_req = "soft_tradeoff"
         return CrossLoopHeaderEnv(
             cfg,
             b=int(batch),
@@ -2631,7 +2644,8 @@ def build_env(
             device=device,
             steps=int(steps),
             archive_k=max(1, k_arc),
-            work_order=str(desc.get("work_order", "mixed")),
+            work_order=wo_req,
+            cv_price=float(desc.get("cv_price", 0.0)),
         )
 
     if family == "archive_order_shift":
