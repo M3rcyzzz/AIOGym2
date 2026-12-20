@@ -2588,7 +2588,7 @@ def test_issue_477_sparse_cross_loop_2hop_audit_and_arena() -> None:
         cfg = M4Config(size="tiny", window=128, archive=1, dv_fast_path=True, archive_order="age_gate", cross_loop=cl, deadband=0.0)
         net = DirectPolicy(cfg).eval()
         r_dev = cross_loop_audit(net, n_pairs=2, steps=28, split="dev", device="cpu")
-        assert r_dev["audit_version"] == "m4-cross-loop-audit-v1"
+        assert r_dev["audit_version"] == "m4-cross-loop-audit-v2"
         assert classify_seed_band(r_dev["blind_seed"]) == "dev"
         ga = r_dev["gradient_audit"]
         assert ga["sparse_prior_preserved"] is True
@@ -2636,6 +2636,152 @@ def test_issue_477_sparse_cross_loop_2hop_audit_and_arena() -> None:
     p = CrossLoopHeaderPlant(M4Config(size="tiny", window=32, archive=1), case_specs=[dict(lags=[2, 9], gains=[0.7, 0.1])], n_branches=2, steps=12)
     with pytest.raises(ValueError):
         p.fork(2)
+
+
+def test_issue_481_archive_aging_amp_and_cross_loop_k_invariance() -> None:
+    """#481 (+ #475/#476 follow-ups):
+    1. Multi-archive K=1,2,3 invariance on cross_loop_audit (calibration pulses anchored to arc_end,
+       overlapping trailing history bit-exact across K, explicit calibration telemetry, zero fallback).
+    2. Honest train_branch_support=[2,3,4] disclosure + genuine unseen >=5-branch extrapolation
+       (dev: 5 branches, eval: 6 branches) where public_cross_loop_ref=1.0 and local_only=0.0.
+    3. Canonical physical archive aging parity (`archive_ages_at_tick`) across rl.roll, live AIO.act,
+       offline_layer_replay_audit (segment_major & traj_major), update, and shared_update for all 4
+       archive_order modes (`none`, `last`, `age_gate`, `age_scan`).
+    4. Strict `amp_mode(on, device_type)` type enforcement + non-shadowed amp calls & precision
+       telemetry in both `archive_order_audit` and `cross_loop_audit`.
+    """
+    from collections import Counter
+    import sys
+
+    from aio.m4 import AIO, Channel, DirectPolicy, M4Config
+    from aio.m4.arena import ArchiveOrderShiftEnv
+    from aio.m4.eval_envs import CrossLoopHeaderPlant, archive_order_audit, cross_loop_audit
+    from aio.m4.rl import amp_mode, offline_layer_replay_audit, roll, shared_update, update
+
+    # 1 & 2. Multi-archive K=1,2,3 invariance + overlap equality + unseen 5/6-branch extrapolation
+    for split, exp_in_n, exp_ex_n in (("dev", 3, 5), ("eval", 4, 6)):
+        captured_by_k: dict[int, dict[int, CrossLoopHeaderPlant]] = {}
+        for k_arc in (1, 2, 3):
+            torch.manual_seed(871)
+            cfg = M4Config(
+                size="tiny",
+                window=64,
+                archive=k_arc,
+                dv_fast_path=True,
+                archive_order="age_gate",
+                cross_loop="act_hop",
+            )
+            net = DirectPolicy(cfg).eval()
+            amp_calls: Counter[tuple[str, str]] = Counter()
+            cap: dict[int, CrossLoopHeaderPlant] = {}
+
+            def _prof(frame, event, arg):
+                if frame.f_code is CrossLoopHeaderPlant.__init__.__code__ and event == "return":
+                    obj = frame.f_locals["self"]
+                    cap[obj.n_branches] = obj
+                if frame.f_code is amp_mode.__code__ and event == "call":
+                    d = frame.f_locals
+                    amp_calls[(repr(d["on"]), repr(d["device_type"]))] += 1
+
+            sys.setprofile(_prof)
+            try:
+                rep = cross_loop_audit(net, split=split, n_pairs=2, steps=28, device="cpu", amp=True)
+            finally:
+                sys.setprofile(None)
+            captured_by_k[k_arc] = cap
+
+            assert len(amp_calls) == 1 and next(iter(amp_calls.keys()))[0] == "True"
+            assert rep["precision"] == {
+                "requested_amp": True,
+                "device_type": "cpu",
+                "active_autocast": False,
+                "active_dtype": "float32",
+            }
+            for grp_name, exp_n, in_sup in (
+                ("randomized_blind_n_branch", exp_in_n, True),
+                ("unseen_n_branch_extrapolation", exp_ex_n, False),
+            ):
+                grp = rep[grp_name]
+                assert grp["meta"]["n_branches"] == exp_n
+                assert grp["meta"]["train_branch_support"] == [2, 3, 4]
+                assert grp["meta"]["in_train_branch_support"] is in_sup
+                pub = grp["public_cross_loop_ref"]
+                loc = grp["local_branch_only_ref"]
+                assert pub["calibration_success_rate"] == 1.0
+                assert pub["fallback_zero_count"] == 0
+                assert pub["effective_reference_valid"] is True
+                assert pub["unit_pass_rate"] == 1.0 and pub["oob_ticks_mean"] == 0.0
+                assert loc["unit_pass_rate"] == 0.0
+
+        # Exact overlapping trailing archive & hist equality when prepending earlier archive chunks
+        for n_br in (exp_in_n, exp_ex_n):
+            p1, p2, p3 = captured_by_k[1][n_br], captured_by_k[2][n_br], captured_by_k[3][n_br]
+            assert torch.equal(p1.hist, p2.hist) and torch.equal(p1.hist, p3.hist)
+            assert torch.equal(p1.archive[:, -1], p2.archive[:, -1])
+            assert torch.equal(p1.archive[:, -1], p3.archive[:, -1])
+            assert torch.equal(p2.archive[:, -2:], p3.archive[:, -2:])
+
+    # 3. Canonical elapsed archive aging parity across rl.roll, live AIO.act, offline audit, update & shared_update
+    for mode in ("none", "last", "age_gate", "age_scan"):
+        torch.manual_seed(871)
+        w = 32
+        cfg = M4Config(size="tiny", window=w, archive=2, archive_order=mode, deadband=0.0)
+        net = DirectPolicy(cfg).eval()
+        env = ArchiveOrderShiftEnv(cfg, b=1, steps=48, seed=10_000_471)
+        spec0 = env.spec[0]
+        dt = float(env.dt[0])
+        site = dict(
+            revision="v1",
+            dt=dt,
+            edges=env.prior[0].tolist(),
+            fields=[
+                Channel(k, "norm", role, float(v[0]), float(v[1]), 3 * dt, 0, 1, float(v[2]), weight=float(v[3]))
+                for k, role, v in zip("YDU", ("cv", "dv", "direct"), spec0)
+            ],
+        )
+        aio = AIO(net)
+        aio.initialize(site, history=env.hist, start=2 * w * dt, archive_chunks=env.archive)
+        ep = roll(net, env, 48, 1, 871, 0.0, amp=False)
+        for k_t in range(41):
+            dec = aio.act(None if k_t == 0 else ep["tape"][0, k_t + w], now_s=(3 * w + k_t) * dt)
+            if k_t in (0, 8, 16, 32, 40):
+                assert abs(dec["fraction"][0] - float(ep["cmd"][0, k_t, 0])) < 1e-6
+        aud = offline_layer_replay_audit(net, ep, micro=1, amp=False)
+        assert aud["fp32_segment_major_micro_s_vs_roll"]["max_err_all"] < 1e-6
+        assert aud["fp32_traj_major_micro_s_vs_roll"]["max_err_all"] < 1e-6
+
+        # Both shared_update and standard update maintain < 1e-6 replay parity
+        env_u = ArchiveOrderShiftEnv(cfg, b=2, steps=16, seed=10_000_472)
+        ep_u = roll(net, env_u, 16, 2, 7, 0.1, amp=False)
+        st_sh = shared_update(net, ep_u, torch.optim.AdamW(net.parameters(), lr=1e-4), amp=False, micro=2)
+        assert float(st_sh[5]) < 1e-6
+        ep_u2 = roll(net, ArchiveOrderShiftEnv(cfg, b=2, steps=16, seed=10_000_472), 16, 2, 7, 0.1, amp=False)
+        st_up = update(net, ep_u2, torch.optim.AdamW(net.parameters(), lr=1e-4), amp=False, micro=2)
+        assert float(st_up[5]) < 1e-6
+
+    # 4. Strict amp_mode argument validation & archive_order_audit non-shadowed precision telemetry
+    for bad in ((torch.device("cpu"), True), (torch.device("cpu"), -0.2), (True, -0.2)):
+        with pytest.raises(TypeError):
+            amp_mode(*bad)
+
+    net_a = DirectPolicy(M4Config(size="tiny", window=64, archive=2, archive_order="age_gate")).eval()
+    for flag in (True, False):
+        calls_a: Counter[tuple[str, str]] = Counter()
+
+        def _obs(frame, event, arg):
+            if event == "call" and frame.f_code is amp_mode.__code__:
+                d = frame.f_locals
+                calls_a[(repr(d["on"]), repr(d["device_type"]))] += 1
+
+        sys.setprofile(_obs)
+        try:
+            res_a = archive_order_audit(net_a, n_pairs=2, steps=28, device="cpu", split="dev", amp=flag)
+        finally:
+            sys.setprofile(None)
+        assert len(calls_a) == 1 and next(iter(calls_a.keys()))[0] == repr(flag)
+        assert res_a["precision"]["requested_amp"] is flag
+        assert res_a["precision"]["active_autocast"] is False
+        assert res_a["precision"]["active_dtype"] == "float32"
 
 
 

@@ -44,6 +44,7 @@ from aio.m4.core import (
     SIZES,
     DirectPolicy,
     M4Config,
+    archive_ages_at_tick,
     decode,
     fast_inputs,
     load_m4_actor,
@@ -1213,7 +1214,8 @@ def _measure_step_latency(net: DirectPolicy, shapes: Sequence[tuple[int, int]], 
         for k in range(ticks):
             t0 = time.perf_counter()
             if k % cfg.refresh == 0:
-                ctx = cpu_net.context(tape[:, k : k + w + 1], env.dt, env.prior, old)
+                age_k = archive_ages_at_tick(old.shape[1], w, env.dt, elapsed_steps=k) if old is not None else None
+                ctx = cpu_net.context(tape[:, k : k + w + 1], env.dt, env.prior, old, archive_age_s=age_k)
             fast = fast_inputs(tape[:, k + w - cfg.fast : k + w + 1], env.spec, c)
             _ = decode(cpu_net.act(ctx, fast[:, None])[:, 0], cfg.deadband)
             dt_ms = (time.perf_counter() - t0) * 1e3
@@ -3548,7 +3550,7 @@ def _roll_handover_order(
     if archive is None or (archive.ndim == 5 and archive.shape[1] == 0):
         old = None
     else:
-        with amp_mode(amp, dev):
+        with amp_mode(on=bool(amp), device_type=dev):
             old = net.archive_edges(archive, env.dt, env.prior)
 
     # Pre-takeover admissibility check: reject invalid/non-finite/tripped handover states.
@@ -3577,14 +3579,15 @@ def _roll_handover_order(
             fb_act = fallback_fn(env, tick) * pub_mob
         else:
             fb_act = (env.legacy_action(tick) if hasattr(env, "legacy_action") else hold_policy(env, tick)) * pub_mob
-        with amp_mode(amp, dev):
+        with amp_mode(on=bool(amp), device_type=dev):
             if tick % cfg.refresh == 0:
                 h = record[:, tick : tick + w + 1]
                 if history_mode == "empty":
                     j = w - cfg.fast
                     h = h.clone()
                     h[:, :j] = h[:, j : j + 1].clone()
-                ctx = net.context(h, env.dt, env.prior, old)
+                age_t = archive_ages_at_tick(old.shape[1], w, env.dt, elapsed_steps=tick) if old is not None else None
+                ctx = net.context(h, env.dt, env.prior, old, archive_age_s=age_t)
             fast = fast_inputs(record[:, tick + w - cfg.fast : tick + w + 1], env.spec, c)
             mu = net.act(ctx, fast[:, None])[:, 0]
             a_cand = decode(mu, cfg.deadband)

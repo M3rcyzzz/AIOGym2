@@ -20,7 +20,7 @@ from typing import Any, Callable, Optional, Union
 
 import torch
 
-from aio.m4.core import decode, fast_inputs
+from aio.m4.core import archive_ages_at_tick, decode, fast_inputs
 
 __all__ = [
     "OBJECTIVE_MODES",
@@ -30,6 +30,7 @@ __all__ = [
     "resolve_family_risk_budget",
     "check_family_risk_budgets",
     "amp_mode",
+    "amp_telemetry",
     "materialize",
     "roll",
     "objective_episode_costs",
@@ -276,14 +277,40 @@ def check_family_risk_budgets(
 def _device_type(device: Any) -> str:
     if isinstance(device, torch.device):
         return device.type
-    return str(device).split(":", 1)[0]
+    if isinstance(device, str):
+        return device.split(":", 1)[0]
+    raise TypeError(
+        f"Expected device_type to be str or torch.device, got {type(device).__name__}: {device!r}"
+    )
 
 
 def amp_mode(on: bool, device_type: Any = "cuda"):
-    """Return a CUDA BF16 autocast context when `on` and on CUDA, else `nullcontext()`."""
-    if on and _device_type(device_type) == "cuda":
+    """Return a CUDA BF16 autocast context when `on` and on CUDA, else `nullcontext()`.
+
+    Strictly validates argument types so swapped `(device, amp)` calls or shadowed floats
+    fail immediately rather than silently disabling autocast (#476, #481).
+    """
+    if not isinstance(on, bool):
+        raise TypeError(
+            f"amp_mode(on, device_type): 'on' must be bool, got {type(on).__name__}: {on!r}"
+        )
+    dt_str = _device_type(device_type)
+    if on and dt_str == "cuda":
         return torch.autocast("cuda", dtype=torch.bfloat16)
     return nullcontext()
+
+
+def amp_telemetry(requested_amp: bool, device: Any) -> dict[str, Any]:
+    """Report requested vs actually active mixed precision for audit transparency (#476, #481)."""
+    req = bool(requested_amp)
+    dt_str = _device_type(device)
+    active = bool(req and dt_str == "cuda")
+    return dict(
+        requested_amp=req,
+        device_type=dt_str,
+        active_autocast=active,
+        active_dtype="bfloat16" if active else "float32",
+    )
 
 
 def materialize(env: Any, steps: int) -> torch.Tensor:
@@ -301,11 +328,12 @@ def _context_chunked(
     prior: torch.Tensor,
     old: Optional[torch.Tensor],
     chunk: Optional[int],
+    archive_age_s: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute `net.context` using exact `chunk` batch slicing so rollout matches replay (#441)."""
     ng = int(h.shape[0])
     if chunk is None or int(chunk) >= ng:
-        return net.context(h, dt, prior, old)
+        return net.context(h, dt, prior, old, archive_age_s=archive_age_s)
     c_sz = max(1, int(chunk))
     parts = [
         net.context(
@@ -313,6 +341,7 @@ def _context_chunked(
             dt[s0 : s0 + c_sz],
             prior[s0 : s0 + c_sz],
             None if old is None else old[s0 : s0 + c_sz],
+            archive_age_s=None if archive_age_s is None else archive_age_s[s0 : s0 + c_sz],
         )
         for s0 in range(0, ng, c_sz)
     ]
@@ -393,15 +422,25 @@ def roll(
     if history == "swap" and archive is not None:
         archive = archive.roll(1, 0)
 
+    elapsed_offset = int(getattr(env, "archive_elapsed_steps", 0))
+    base_age_raw = getattr(env, "archive_base_age_s", None)
+    base_age_s: Optional[torch.Tensor] = None
+    if base_age_raw is not None:
+        base_age_s = torch.as_tensor(base_age_raw, device=dev, dtype=torch.float64)
+        if base_age_s.ndim == 1:
+            base_age_s = base_age_s[None].expand(ng, -1).contiguous()
+        elif base_age_s.shape[0] * g == ng:
+            base_age_s = base_age_s.repeat_interleave(g, dim=0)
+
     if archive is None or (archive.ndim == 5 and archive.shape[1] == 0):
         old = None
     elif history == "truth" and g > 1:
         # Shared-archive rollout optimization: encode once per base plant B, then broadcast across G forks.
-        with amp_mode(amp, dev):
+        with amp_mode(on=bool(amp), device_type=dev):
             old_base = net.archive_edges(archive[::g], env.dt[::g], env.prior[::g])
         old = None if old_base is None else old_base.repeat_interleave(g, dim=0)
     else:
-        with amp_mode(amp, dev):
+        with amp_mode(on=bool(amp), device_type=dev):
             old = net.archive_edges(archive, env.dt, env.prior)
 
     ctx = None
@@ -416,7 +455,7 @@ def roll(
             mu = baseline(env, tick)
             a = mu
         else:
-            with amp_mode(amp, dev):
+            with amp_mode(on=bool(amp), device_type=dev):
                 if tick % cfg.refresh == 0:
                     seg_end = min(tick + cfg.refresh, t)
                     if hold == 1 or ((tick + hold - 1) // hold) * hold < seg_end:
@@ -425,7 +464,20 @@ def roll(
                             j = w - cfg.fast
                             h = h.clone()
                             h[:, :j] = h[:, j : j + 1].clone() if history == "empty" else h[:, :j].roll(1, 0)
-                        ctx = _context_chunked(net, h, env.dt, env.prior, old, ctx_chunk)
+                        age_s = (
+                            archive_ages_at_tick(
+                                old.shape[1],
+                                w,
+                                env.dt,
+                                elapsed_steps=elapsed_offset + tick,
+                                base_age_s=base_age_s,
+                            )
+                            if old is not None
+                            else None
+                        )
+                        ctx = _context_chunked(
+                            net, h, env.dt, env.prior, old, ctx_chunk, archive_age_s=age_s
+                        )
                 if hold == 1 or (tick % hold == 0):
                     fast = fast_inputs(record[:, tick + w - cfg.fast : tick + w + 1], env.spec, c)
                     mu = net.act(ctx, fast[:, None])[:, 0]
@@ -496,6 +548,8 @@ def roll(
         spec_band=spec_band,
         cmd=actions,
         archive=archive,
+        archive_elapsed_offset=elapsed_offset,
+        archive_base_age_s=base_age_s,
         dt=env.dt,
         dt_nom=getattr(env, "dt_nom", None),
         episode_phys_s=getattr(env, "episode_phys_s", None),
@@ -742,9 +796,10 @@ def segment(
     p: torch.Tensor,
     fast: torch.Tensor,
     old: Optional[torch.Tensor],
+    archive_age_s: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Single-segment replay forward used by `shared_update` (compatible with `torch.compile`)."""
-    return net.act(net.context(h, dt, p, old), fast)
+    return net.act(net.context(h, dt, p, old, archive_age_s=archive_age_s), fast)
 
 
 def update(
@@ -804,6 +859,8 @@ def update(
     opt.zero_grad(set_to_none=True)
     archive = ep["archive"]
     ep_spec = ep["spec"]
+    elapsed_offset = int(ep.get("archive_elapsed_offset", 0))
+    base_age_s = ep.get("archive_base_age_s", None)
 
     # Segment-major trajectory slicing aligns `context()` batch shapes identically to
     # `roll(..., ctx_chunk=micro)` so CUDA BF16 reduction order matches bit-for-bit (#441).
@@ -815,8 +872,23 @@ def update(
             suffix = raw[i[:, None, None], ticks[None, :, None] + w + f_ix]
             spec = ep_spec[i[:, None], ticks[None, :]] if ep_spec.ndim == 4 else ep_spec[i][:, None].expand(-1, s, -1, -1)
             fast = fast_inputs(suffix.flatten(0, 1), spec.flatten(0, 1), c).view(len(i), s, raw.shape[2], -1)
-            with amp_mode(amp_on, dev):
-                mu = fn(h, ep["dt"][i], ep["prior"][i], fast, None if archive is None else archive[i])
+            arc_i = None if archive is None else archive[i]
+            age_i = (
+                archive_ages_at_tick(
+                    arc_i.shape[1],
+                    w,
+                    ep["dt"][i],
+                    elapsed_steps=elapsed_offset + start,
+                    base_age_s=None if base_age_s is None else base_age_s[i],
+                )
+                if (arc_i is not None and arc_i.ndim == 5 and arc_i.shape[1] > 0)
+                else None
+            )
+            with amp_mode(on=amp_on, device_type=dev):
+                if age_i is not None:
+                    mu = fn(h, ep["dt"][i], ep["prior"][i], fast, arc_i, archive_age_s=age_i)
+                else:
+                    mu = fn(h, ep["dt"][i], ep["prior"][i], fast, arc_i)
             mu_replay_buf[i[:, None], ticks[None, :]] = mu.detach()
             diff = mu - ep["mu"][i[:, None], ticks[None, :]]
             abs_diff = diff.detach().abs()
@@ -932,7 +1004,7 @@ def shared_update(
 
     # Sibling groups are forks of a single exogenous prefix, contiguous in memory.
     opt.zero_grad(set_to_none=True)
-    with amp_mode(amp_on, dev):
+    with amp_mode(on=amp_on, device_type=dev):
         anchor = net.archive_edges(archive[::g], ep["dt"][::g], ep["prior"][::g])
 
     # Accumulate across micro-batches in FP32, then pass back in activation dtype.
@@ -950,6 +1022,8 @@ def shared_update(
     s_ix = torch.arange(s, device=dev)
     tape = ep["tape"]
     ep_spec = ep["spec"]
+    elapsed_offset = int(ep.get("archive_elapsed_offset", 0))
+    base_age_s = ep.get("archive_base_age_s", None)
     err = scores.new_zeros(())
     err_auth = scores.new_zeros(())
     mu_replay_buf = torch.zeros_like(ep["mu"])
@@ -965,8 +1039,15 @@ def shared_update(
             inputs = tape[i[:, None, None], ticks[None, :, None] + w + f_ix]
             spec = ep_spec[i[:, None], ticks[None, :]] if ep_spec.ndim == 4 else ep_spec[i][:, None].expand(-1, s, -1, -1)
             fast = fast_inputs(inputs.flatten(0, 1), spec.flatten(0, 1), c).view(len(i), s, tape.shape[2], -1)
-            with amp_mode(amp_on, dev):
-                mu = fn(net, h, ep["dt"][i], ep["prior"][i], fast, leaf[i // g].to(anchor.dtype))
+            age_i = archive_ages_at_tick(
+                anchor.shape[1],
+                w,
+                ep["dt"][i],
+                elapsed_steps=elapsed_offset + start,
+                base_age_s=None if base_age_s is None else base_age_s[i],
+            )
+            with amp_mode(on=amp_on, device_type=dev):
+                mu = fn(net, h, ep["dt"][i], ep["prior"][i], fast, leaf[i // g].to(anchor.dtype), age_i)
             mu_replay_buf[i[:, None], ticks[None, :]] = mu.detach()
             diff = mu - ep["mu"][i[:, None], ticks[None, :]]
             abs_diff = diff.detach().abs()
@@ -1058,9 +1139,12 @@ def offline_layer_replay_audit(
     dec_mask = ((torch.arange(t_len, device=dev) % hold) == 0)[None, :, None]
     auth_mask = ok > 0.5
 
+    elapsed_offset = int(ep.get("archive_elapsed_offset", 0))
+    base_age_s = ep.get("archive_base_age_s", None)
+
     def _run_mode(use_amp: bool, m_chunk: int, s1: bool, layout: str = "segment_major") -> torch.Tensor:
         out = torch.empty_like(mu_roll)
-        with amp_mode(use_amp, dev):
+        with amp_mode(on=bool(use_amp), device_type=dev):
             if archive is None or (archive.ndim == 5 and archive.shape[1] == 0):
                 anc = None
             else:
@@ -1079,8 +1163,19 @@ def offline_layer_replay_audit(
                     sp = spec[i[:, None], ticks[None, :]] if spec.ndim == 4 else spec[i][:, None].expand(-1, s, -1, -1)
                     fast = fast_inputs(inputs.flatten(0, 1), sp.flatten(0, 1), c_dim).view(len(i), s, tape.shape[2], -1)
                     a_arg = None if anc is None else anc[i // g]
-                    with amp_mode(use_amp, dev):
-                        ctx_r = net.context(h, dt[i], prior[i], a_arg)
+                    age_i = (
+                        archive_ages_at_tick(
+                            a_arg.shape[1],
+                            w,
+                            dt[i],
+                            elapsed_steps=elapsed_offset + start,
+                            base_age_s=None if base_age_s is None else base_age_s[i],
+                        )
+                        if a_arg is not None
+                        else None
+                    )
+                    with amp_mode(on=bool(use_amp), device_type=dev):
+                        ctx_r = net.context(h, dt[i], prior[i], a_arg, archive_age_s=age_i)
                         if s1:
                             mu_r = torch.stack([net.act(ctx_r, fast[:, k : k + 1])[:, 0] for k in range(s)], dim=1)
                         else:
@@ -1098,8 +1193,19 @@ def offline_layer_replay_audit(
                 sp = spec[i[:, None], ticks] if spec.ndim == 4 else spec[i][:, None].expand(-1, s, -1, -1)
                 fast = fast_inputs(inputs.flatten(0, 1), sp.flatten(0, 1), c_dim).view(len(i), s, tape.shape[2], -1)
                 a_arg = None if anc is None else anc[i // g]
-                with amp_mode(use_amp, dev):
-                    ctx_r = net.context(h, dt[i], prior[i], a_arg)
+                age_i = (
+                    archive_ages_at_tick(
+                        a_arg.shape[1],
+                        w,
+                        dt[i],
+                        elapsed_steps=elapsed_offset + start,
+                        base_age_s=None if base_age_s is None else base_age_s[i],
+                    )
+                    if a_arg is not None
+                    else None
+                )
+                with amp_mode(on=bool(use_amp), device_type=dev):
+                    ctx_r = net.context(h, dt[i], prior[i], a_arg, archive_age_s=age_i)
                     if s1:
                         mu_r = torch.stack([net.act(ctx_r, fast[:, k : k + 1])[:, 0] for k in range(s)], dim=1)
                     else:
