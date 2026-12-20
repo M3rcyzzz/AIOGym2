@@ -1382,6 +1382,8 @@ def run_eval(a: argparse.Namespace) -> dict[str, Any]:
             if max_lag >= 48:
                 p_steps = max(p_steps, max_lag + 16)
             views_j: dict[str, np.ndarray] = {}
+            views_j_pos: dict[str, np.ndarray] = {}
+            views_j_neg: dict[str, np.ndarray] = {}
             entry: dict[str, Any] = dict(
                 pillar=p_canon,
                 task=case.task,
@@ -1391,6 +1393,7 @@ def run_eval(a: argparse.Namespace) -> dict[str, Any]:
                 n_pairs=n_pairs,
                 n_seeds=len(nets),
                 steps=p_steps,
+                deadband=round(float(cfg.deadband), 6),
                 views={},
             )
             if case.task == "delay":
@@ -1401,8 +1404,11 @@ def run_eval(a: argparse.Namespace) -> dict[str, Any]:
             for view in pair_views:
                 seed_metrics: dict[str, list[np.ndarray]] = {}
                 seed_pair_j: list[np.ndarray] = []
+                seed_pos_j: list[np.ndarray] = []
+                seed_neg_j: list[np.ndarray] = []
                 seed_dir: list[float] = []
                 seed_zero: list[float] = []
+                seed_per_side: list[dict[str, Any]] = []
                 step_lat_ms_list: list[float] = []
                 for s_idx, net in enumerate(nets):
                     base_view = "right" if view in ("no_archive", "fast_suffix_only") else view
@@ -1431,6 +1437,17 @@ def run_eval(a: argparse.Namespace) -> dict[str, Any]:
                     correct = (action0 * env.target[:, 0] * env.sign) > 0
                     j_pair = m_np["J"].reshape(n_pairs, 2).mean(axis=1)
                     seed_pair_j.append(j_pair)
+                    if case.task == "sign":
+                        sign_np = env.sign.detach().cpu().numpy()
+                        j_mat = m_np["J"].reshape(n_pairs, 2)
+                        s_mat = sign_np.reshape(n_pairs, 2)
+                        j_pos = np.where(s_mat[:, 0] > 0, j_mat[:, 0], j_mat[:, 1])
+                        j_neg = np.where(s_mat[:, 0] < 0, j_mat[:, 0], j_mat[:, 1])
+                        seed_pos_j.append(j_pos)
+                        seed_neg_j.append(j_neg)
+                        from aio.m4.eval_envs import _per_side_pair_metrics as _pspm
+
+                        seed_per_side.append(_pspm(ep, env, float(cfg.deadband)))
                     seed_dir.append(float(correct.float().mean().item()))
                     seed_zero.append(float((action0 == 0).float().mean().item()))
                     for idx_u in range(2 * n_pairs):
@@ -1454,17 +1471,56 @@ def run_eval(a: argparse.Namespace) -> dict[str, Any]:
 
                 pair_j_stack = np.stack(seed_pair_j, axis=0)  # (n_seeds, n_pairs)
                 views_j[view] = pair_j_stack
+                if seed_pos_j:
+                    views_j_pos[view] = np.stack(seed_pos_j, axis=0)
+                    views_j_neg[view] = np.stack(seed_neg_j, axis=0)
                 metric_stack = {mk: np.stack(vals, axis=0) for mk, vals in seed_metrics.items()}
                 lat_view = _resolve_case_latency_ms(latency, 1, 1, float(np.mean(step_lat_ms_list)))
                 v_stats = _summarize_method_arrays(metric_stack, latency_ms=lat_view)
                 v_stats["right_direction"] = round(float(np.mean(seed_dir)), 6)
                 v_stats["primary_right_direction"] = round(float(seed_dir[0]), 6)
                 v_stats["zero"] = round(float(np.mean(seed_zero)), 6)
+                if seed_per_side:
+                    ps0 = seed_per_side[0]
+                    for pk in (
+                        "J_pos",
+                        "J_neg",
+                        "travel_pos",
+                        "travel_neg",
+                        "first_tick_dir_pos",
+                        "first_tick_dir_neg",
+                        "both_sides_first_tick_dir_rate",
+                        "ever_moved_pos_rate",
+                        "ever_moved_neg_rate",
+                        "ever_moved_both_rate",
+                        "end4_in_band_pos_rate",
+                        "end4_in_band_neg_rate",
+                        "end4_in_band_both_rate",
+                        "touched_band_pos_rate",
+                        "touched_band_neg_rate",
+                        "touched_band_rate",
+                    ):
+                        v_stats[pk] = round(float(np.mean([ps[pk] for ps in seed_per_side])), 6)
+                        v_stats[f"primary_{pk}"] = ps0[pk]
+                    for tk in ("first_effective_move_tick_pos_mean", "first_effective_move_tick_neg_mean"):
+                        vals_t = [ps[tk] for ps in seed_per_side if ps[tk] is not None]
+                        v_stats[tk] = round(float(np.mean(vals_t)), 4) if vals_t else None
+                        v_stats[f"primary_{tk}"] = ps0[tk]
                 entry["views"][view] = v_stats
 
             for comp in ("wrong", "flat"):
                 entry[f"J_right_minus_{comp}"] = paired_bootstrap_summary(views_j["right"] - views_j[comp])
                 entry[f"primary_J_right_minus_{comp}"] = paired_bootstrap_summary(views_j["right"][0:1] - views_j[comp][0:1])
+            if case.task == "sign" and "right" in views_j_pos and "flat" in views_j_pos:
+                d_pos = views_j_pos["right"] - views_j_pos["flat"]
+                d_neg = views_j_neg["right"] - views_j_neg["flat"]
+                entry["J_pos_right_minus_flat"] = paired_bootstrap_summary(d_pos)
+                entry["primary_J_pos_right_minus_flat"] = paired_bootstrap_summary(d_pos[0:1])
+                entry["J_neg_right_minus_flat"] = paired_bootstrap_summary(d_neg)
+                entry["primary_J_neg_right_minus_flat"] = paired_bootstrap_summary(d_neg[0:1])
+                both_ben_all = (d_pos < -1e-6) & (d_neg < -1e-6)
+                entry["both_sides_benefit_vs_flat_rate"] = round(float(both_ben_all.mean()), 6)
+                entry["primary_both_sides_benefit_vs_flat_rate"] = round(float(both_ben_all[0].mean()), 6)
             entry["J_wrong_minus_flat"] = paired_bootstrap_summary(views_j["wrong"] - views_j["flat"])
             entry["primary_J_wrong_minus_flat"] = paired_bootstrap_summary(views_j["wrong"][0:1] - views_j["flat"][0:1])
             if "no_archive" in views_j:
@@ -2888,6 +2944,31 @@ def run_release_audit(a: argparse.Namespace) -> dict[str, Any]:
                 float(v.get("primary_J_right_minus_flat", v["J_right_minus_flat"])["ci95"][1]) < 0.0
                 for v in sign_cases
             )
+            # Bilateral per-side sign adaptation & delivery guard (#452): reject one-sided or
+            # zero-recovery micro-move shortcuts that pass pair-averaged CI95 alone.
+            bilateral_issues: list[str] = []
+            for sk, sv in paired_ran.items():
+                if sv.get("task") != "sign":
+                    continue
+                if "primary_J_pos_right_minus_flat" in sv and "primary_J_neg_right_minus_flat" in sv:
+                    if float(sv["primary_J_pos_right_minus_flat"]["ci95"][1]) >= 0.0:
+                        bilateral_issues.append(f"{sk}:+gain CI95>=0")
+                    if float(sv["primary_J_neg_right_minus_flat"]["ci95"][1]) >= 0.0:
+                        bilateral_issues.append(f"{sk}:-gain CI95>=0")
+                rv = sv.get("views", {}).get("right", {})
+                if "primary_ever_moved_pos_rate" in rv and "primary_ever_moved_neg_rate" in rv:
+                    if float(rv["primary_ever_moved_pos_rate"]) < 0.5 or float(rv["primary_ever_moved_neg_rate"]) < 0.5:
+                        bilateral_issues.append(
+                            f"{sk}:one-sided_move(+={rv['primary_ever_moved_pos_rate']:.2f},-={rv['primary_ever_moved_neg_rate']:.2f})"
+                        )
+                if "primary_both_sides_first_tick_dir_rate" in rv and float(rv["primary_both_sides_first_tick_dir_rate"]) < 0.5:
+                    bilateral_issues.append(f"{sk}:both_dir={rv['primary_both_sides_first_tick_dir_rate']:.2f}<0.5")
+                if "primary_end4_in_band_pos_rate" in rv and "primary_end4_in_band_neg_rate" in rv:
+                    if float(rv["primary_end4_in_band_pos_rate"]) <= 0.0 or float(rv["primary_end4_in_band_neg_rate"]) <= 0.0:
+                        bilateral_issues.append(
+                            f"{sk}:end4_in_band(+={rv['primary_end4_in_band_pos_rate']:.2f},-={rv['primary_end4_in_band_neg_rate']:.2f})"
+                        )
+            bilateral_ok = len(bilateral_issues) == 0
             worst_wrong = max(
                 (
                     (k, float(v.get("primary_J_wrong_minus_flat", v["J_wrong_minus_flat"])["delta"]))
@@ -2899,6 +2980,8 @@ def run_release_audit(a: argparse.Namespace) -> dict[str, Any]:
                 risks.append("Non-finite metrics in paired history views: " + ", ".join(hist_non_finite))
             if sign_cases and not sign_ok:
                 risks.append("PairRig sign adaptation (primary) CI95 upper bound did not stay < 0 on all sign cases.")
+            if sign_cases and not bilateral_ok:
+                risks.append("PairRig bilateral sign/delivery guard (#452): " + "; ".join(bilateral_issues))
             if worst_wrong[1] > 0.05:
                 risks.append(
                     f"Wrong-archive vulnerability (primary): {worst_wrong[0]} J_wrong - J_flat = {worst_wrong[1]:+.5f}"
@@ -2907,7 +2990,7 @@ def run_release_audit(a: argparse.Namespace) -> dict[str, Any]:
                 h_status = "FAIL"
             elif hist_missing:
                 h_status = "MISSING"
-            elif not sign_ok or worst_wrong[1] > 0.05:
+            elif not sign_ok or not bilateral_ok or worst_wrong[1] > 0.05:
                 h_status = "WARN"
             else:
                 h_status = "PASS"
@@ -2918,10 +3001,13 @@ def run_release_audit(a: argparse.Namespace) -> dict[str, Any]:
                     status=h_status,
                     missing=hist_missing,
                     non_finite_views=hist_non_finite,
+                    bilateral_issues=bilateral_issues,
                     detail=(
                         f"{len(paired_ran)}/{len(required_paired_cases)} paired cases run (sign_cases={len(sign_cases)}); "
                         f"primary sign_CI_lt_0={sign_ok if sign_cases else 'N/A'}; "
+                        f"bilateral_ok={bilateral_ok if sign_cases else 'N/A'}; "
                         f"max wrong-archive penalty={worst_wrong[0]} ({worst_wrong[1]:+.5f})"
+                        + (f"; bilateral: {'; '.join(bilateral_issues)}" if bilateral_issues else "")
                         + (f"; non_finite: {','.join(hist_non_finite)}" if hist_non_finite else "")
                         + (f"; missing: {'; '.join(hist_missing)}" if hist_missing else "")
                     ),
@@ -4551,7 +4637,49 @@ def build_parser() -> argparse.ArgumentParser:
     p_os.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     p_os.add_argument("--fp32", action="store_true")
     p_os.add_argument("--threads", type=int, default=1)
+
+    # 9) sign-symmetry (#452 per-side paired delivery & physical MV/CV sign-flip equivariance)
+    p_ss = sub.add_parser(
+        "sign-symmetry",
+        help="Run #452 per-side +gain/-gain delivery and physical MV/CV sign-flip equivariance audit.",
+    )
+    p_ss.add_argument("--actor", required=True, help="Frozen M.4 checkpoint path.")
+    p_ss.add_argument("--n-pairs", type=int, default=32)
+    p_ss.add_argument("--steps", type=int, default=64)
+    p_ss.add_argument("--seed-offset", type=int, default=0)
+    p_ss.add_argument("--split", choices=("dev", "eval"), default="dev")
+    p_ss.add_argument("--out", default="", help="Optional output JSON path.")
+    p_ss.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
+    p_ss.add_argument("--fp32", action="store_true")
+    p_ss.add_argument("--threads", type=int, default=1)
     return ap
+
+
+def run_sign_symmetry_cmd(args: argparse.Namespace) -> dict[str, Any]:
+    """CLI handler for `python -m aio.m4.bench_suite sign-symmetry` (#452)."""
+    from aio.m4.eval_envs import sign_symmetry_audit
+
+    if int(args.threads) > 0:
+        torch.set_num_threads(int(args.threads))
+    dev = ("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device
+    amp = bool(dev == "cuda" and (not args.fp32) and torch.cuda.is_bf16_supported())
+    net = load_m4_actor(args.actor, device=dev).eval()
+    res = sign_symmetry_audit(
+        net.cfg,
+        net=net,
+        n_pairs=int(args.n_pairs),
+        steps=int(args.steps),
+        seed_offset=int(args.seed_offset),
+        split=str(args.split),
+        device=dev,
+        amp=amp,
+    )
+    if str(args.out).strip():
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(res, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    print(json.dumps(res, indent=2, allow_nan=False), flush=True)
+    return res
 
 
 def run_order_swap_cmd(args: argparse.Namespace) -> dict[str, Any]:
@@ -4606,6 +4734,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         run_handover_audit(args)
     elif args.command == "order-swap":
         run_order_swap_cmd(args)
+    elif args.command == "sign-symmetry":
+        run_sign_symmetry_cmd(args)
     else:
         raise ValueError(f"Unknown command: {args.command}")
     return 0

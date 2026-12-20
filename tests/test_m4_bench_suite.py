@@ -1185,4 +1185,144 @@ def test_issue_450_seed_split_isolation_ledger_and_disjointness_audit(tmp_path: 
     assert audit_seed_disjointness(dev_sel, ledger, rep["resolved_eval_seeds"])["passed"] is True
 
 
+def test_issue_452_paired_sign_per_side_gating_and_symmetry_audit(tmp_path: Path) -> None:
+    """#452: verify per-side +gain/-gain delivery stats, physical MV/CV sign-flip equivariance,
+    and bilateral release-audit gating rejecting one-sided / zero-recovery shortcuts.
+    """
+    from aio.m4.core import M4Config
+    from aio.m4.eval_envs import sign_symmetry_audit
+
+    cfg = M4Config(size="tiny", window=128, patch=8, refresh=8, fast=5, archive=1)
+
+    def _make_ctl(two_sided: bool, scale: float):
+        def _factory():
+            def _act(env, tick: int) -> torch.Tensor:
+                hist = env.archive[:, 0] if env.archive is not None else env.hist
+                s = (hist[:, :, 0, 0].sum(1) * hist[:, :, 1, 0].sum(1)).sign()
+                s = torch.where(env.prior[:, 0, 0, 2] > 0.5, env.prior[:, 0, 0, 1], s)
+                if not two_sided:
+                    s = s.clamp_min(0.0)
+                goal = scale * env.snap[:, 0, 3] * s
+                a = torch.zeros_like(env.mob)
+                a[:, 0] = ((goal - env.snap[:, 1, 0]) / env.spec[:, 1, 2]).clamp(-1.0, 1.0)
+                return a
+            return _act
+        return _factory
+
+    # 1) One-sided degenerate policy (+gain moves slightly, -gain sits idle)
+    res_one = sign_symmetry_audit(
+        cfg,
+        baseline_factory=_make_ctl(False, 0.12),
+        where_list=("recent", "archive"),
+        views=("right", "flat", "wrong"),
+        n_pairs=8,
+        steps=32,
+        seed_offset=12078043,
+        split="dev",
+        device="cpu",
+    )
+    for cname in ("pair_sign_recent", "pair_sign_archive"):
+        r_ps = res_one["cases"][cname]["views"]["right"]["per_side"]
+        r_sym = res_one["cases"][cname]["views"]["right"]["symmetry"]
+        assert r_ps["first_tick_dir_pos"] == 1.0
+        assert r_ps["first_tick_dir_neg"] == 0.0
+        assert r_ps["both_sides_first_tick_dir_rate"] == 0.0
+        assert r_ps["ever_moved_neg_rate"] == 0.0
+        assert r_ps["end4_in_band_both_rate"] == 0.0
+        assert r_ps["both_sides_benefit_vs_flat_rate"] == 0.0
+        # Physical MV/CV sign-flip breaks equivariance dramatically for a one-sided policy
+        assert r_sym["mv_flip"]["max_abs_a0_diff"] > 0.1
+        assert r_sym["cv_flip"]["max_abs_a0_diff"] > 0.1
+
+    # 2) Symmetric two-sided delivering policy passes both sides + exact physical equivariance
+    res_sym = sign_symmetry_audit(
+        cfg,
+        baseline_factory=_make_ctl(True, 1.0),
+        where_list=("recent", "archive"),
+        views=("right", "flat", "wrong"),
+        n_pairs=8,
+        steps=48,
+        seed_offset=12078043,
+        split="dev",
+        device="cpu",
+    )
+    for cname in ("pair_sign_recent", "pair_sign_archive"):
+        r_ps = res_sym["cases"][cname]["views"]["right"]["per_side"]
+        r_sym = res_sym["cases"][cname]["views"]["right"]["symmetry"]
+        assert r_ps["both_sides_first_tick_dir_rate"] == 1.0
+        assert r_ps["ever_moved_both_rate"] == 1.0
+        assert r_ps["end4_in_band_both_rate"] == 1.0
+        assert r_ps["both_sides_benefit_vs_flat_rate"] == 1.0
+        assert r_sym["mv_flip"]["max_abs_a0_diff"] <= 1e-6
+        assert r_sym["mv_flip"]["max_abs_J_diff"] <= 1e-6
+        assert r_sym["mv_flip"]["end4_in_band_exact_match_rate"] == 1.0
+        assert r_sym["cv_flip"]["max_abs_a0_diff"] <= 1e-6
+        assert r_sym["cv_flip"]["max_abs_J_diff"] <= 1e-6
+        assert r_sym["cv_flip"]["end4_in_band_exact_match_rate"] == 1.0
+
+    # 3) Verify `bench_suite eval` emits all #452 per-side paired fields & `sign-symmetry` CLI runs
+    ckpt = _save_tiny_ckpt(tmp_path / "sym_actor.pt", seed=91, window=32, archive=1)
+    ev_out = tmp_path / "eval_452"
+    rc = bench_main(
+        [
+            "eval",
+            "--actor",
+            str(ckpt),
+            "--out",
+            str(ev_out),
+            "--only",
+            "pair_sign_recent",
+            "--pair-n",
+            "4",
+            "--pair-steps",
+            "16",
+            "--skip-pi",
+            "--skip-latency",
+            "--device",
+            "cpu",
+        ]
+    )
+    assert rc == 0
+    rep = json.loads((ev_out / "bench.json").read_text(encoding="utf-8"))
+    pe = rep["paired"]["pair_sign_recent"]
+    assert "primary_J_pos_right_minus_flat" in pe
+    assert "primary_J_neg_right_minus_flat" in pe
+    assert "primary_both_sides_benefit_vs_flat_rate" in pe
+    rv = pe["views"]["right"]
+    for req_k in (
+        "J_pos",
+        "J_neg",
+        "primary_both_sides_first_tick_dir_rate",
+        "primary_ever_moved_pos_rate",
+        "primary_ever_moved_neg_rate",
+        "primary_end4_in_band_pos_rate",
+        "primary_end4_in_band_neg_rate",
+        "primary_end4_in_band_both_rate",
+    ):
+        assert req_k in rv
+
+    ss_out = tmp_path / "sign_sym.json"
+    rc_ss = bench_main(
+        [
+            "sign-symmetry",
+            "--actor",
+            str(ckpt),
+            "--n-pairs",
+            "4",
+            "--steps",
+            "16",
+            "--split",
+            "dev",
+            "--out",
+            str(ss_out),
+            "--device",
+            "cpu",
+        ]
+    )
+    assert rc_ss == 0
+    ss_rep = json.loads(ss_out.read_text(encoding="utf-8"))
+    assert ss_rep["audit_version"] == "m4-sign-symmetry-v1"
+    assert "pair_sign_recent" in ss_rep["cases"]
+
+
 
