@@ -88,6 +88,9 @@ __all__ = [
     "SignFlipEnvWrapper",
     "sign_symmetry_audit",
     "dv_phase_audit",
+    "FeedforwardTimingRig",
+    "UnseenPipeFeedforwardPlant",
+    "feedforward_timing_audit",
     "make_eval_env",
 ]
 
@@ -3687,4 +3690,745 @@ def dv_phase_audit(
         n_nonzero_phases=sum(1 for r in per_phase if r["instant_action_gap"] > 1e-9),
         batchmate_max_abs_diff=round(max_batch_diff, 9),
         invalid_dv_action_gap=round(invalid_dv_gap, 9),
+    )
+
+
+class FeedforwardTimingRig:
+    """Strictly eval/dev-only counterfactual upstream-DV feedforward timing rig (#462).
+
+    Tests whether a pure-neural policy infers the true feedforward lead time
+    `opt_wait = max(0, (d_trans - d_sens) - d_mv)`, coupling sign (`+` / `-`), and
+    restraint (`decoy_zero` & `unidentifiable`) strictly from pre-handover history across
+    ALL `refresh` arrival phases (`0..7`), with randomized history event order/size/duration
+    and 5 exact counterfactual views sharing identical physical state & future disturbance:
+      - `truth`: real archive + recent history
+      - `recent_only`: archive stripped (`archive = None`)
+      - `swapped_archive`: archive swapped between paired units with different delay/sign
+      - `confounded_archive`: irrelevant co-moving fluctuation replaces archive DV event
+      - `unidentifiable`: zero pre-handover DV event (symmetric risk only; never rewards guessing)
+    """
+
+    VIEWS: tuple[str, ...] = ("truth", "recent_only", "swapped_archive", "confounded_archive", "unidentifiable")
+
+    def __init__(
+        self,
+        cfg: Any,
+        n_pairs: int = 16,
+        steps: int = 48,
+        seed: int = M4_DEV_SEED_BASE + 92_000,
+        view: str = "truth",
+        mode: str = "timing",
+        device: Any = "cpu",
+    ) -> None:
+        if view not in self.VIEWS:
+            raise ValueError(f"Unsupported FeedforwardTimingRig view: {view!r} (expected one of {self.VIEWS})")
+        if mode not in ("timing", "sign_decoy"):
+            raise ValueError(f"Unsupported FeedforwardTimingRig mode: {mode!r}")
+        if int(n_pairs) < 2 or int(steps) < 20:
+            raise ValueError("FeedforwardTimingRig requires n_pairs >= 2 and steps >= 20")
+
+        win = int(cfg.window)
+        k_arc = max(1, int(getattr(cfg, "archive", 1)))
+        dev = torch.device(device)
+        self.n_pairs = int(n_pairs)
+        self.b = b = 2 * self.n_pairs
+        self.c_ctrl = 1
+        self.n_dv = 1
+        self.c = 2
+        self.m = 1
+        self.win = win
+        self.archive_k = k_arc
+        self.w = win * (1 + k_arc)
+        self.steps = int(steps)
+        self.view = str(view)
+        self.mode = str(mode)
+        self.dev = device
+        self.groups = 1
+        self._buf_pad = 24
+        refresh = int(getattr(cfg, "refresh", 8))
+
+        g = torch.Generator(device=dev).manual_seed(int(seed))
+
+        def u(*shape: int) -> torch.Tensor:
+            return torch.rand(shape, generator=g, device=dev, dtype=torch.float32)
+
+        def z(*shape: int) -> torch.Tensor:
+            return torch.zeros(shape, device=dev, dtype=torch.float32)
+
+        self.dt = torch.full((b,), 2.0, device=dev, dtype=torch.float32)
+        self.alpha = torch.full((b, 1), 0.12, device=dev, dtype=torch.float32)
+        self.rate = torch.full((b, 1), 0.25, device=dev, dtype=torch.float32)
+        self.d_mv = torch.full((b, 1), 2, device=dev, dtype=torch.long)
+        self.d_sens = torch.zeros(b, 1, device=dev, dtype=torch.long)
+
+        # Pair construction: even/odd units share MV deadtime, post-handover arrival tick & disturbance,
+        # and calm recent suffix, while differing in transport delay (timing) or coupling sign/decoy!
+        pair_phase = torch.arange(self.n_pairs, device=dev, dtype=torch.long) % max(1, refresh)
+        # Arrival ticks span ALL 0..refresh-1 phases cleanly within [refresh, 2*refresh-1]
+        t_det_pair = refresh + pair_phase
+        self.t_detect = t_det_pair.repeat_interleave(2)  # (b,)
+
+        post_sign_pair = torch.where((torch.arange(self.n_pairs, device=dev) % 2) == 0, torch.ones(self.n_pairs, device=dev), -torch.ones(self.n_pairs, device=dev))
+        post_amp_pair = (0.55 + 0.20 * u(self.n_pairs)) * post_sign_pair
+        self.post_amp = post_amp_pair.repeat_interleave(2)  # (b,)
+
+        g_mv_pair = torch.ones(self.n_pairs, device=dev, dtype=torch.float32)
+        self.g_mv = g_mv_pair.repeat_interleave(2)[:, None, None]  # (b, 1, 1)
+
+        d_trans = torch.zeros(b, 1, device=dev, dtype=torch.long)
+        g_dv = torch.zeros(b, 1, 1, device=dev, dtype=torch.float32)
+        stratum_labels: list[str] = []
+
+        if mode == "timing":
+            # Cycle pairs through (exact vs wait_long), (too_late vs wait_short), (exact vs wait_short), (wait_short vs wait_long)
+            for p_idx in range(self.n_pairs):
+                i0, i1 = 2 * p_idx, 2 * p_idx + 1
+                sgn = 1.0 if (p_idx % 4) < 2 else -1.0
+                mag = 0.45
+                if p_idx % 4 == 0:
+                    # exact (wait=0 -> d_trans=2) vs wait_long (wait=6 -> d_trans=8)
+                    d_trans[i0, 0], d_trans[i1, 0] = 2, 8
+                    stratum_labels.extend(["exact", "wait_long"])
+                elif p_idx % 4 == 1:
+                    # too_late (eff=-1 -> d_trans=1) vs wait_short (wait=3 -> d_trans=5)
+                    d_trans[i0, 0], d_trans[i1, 0] = 1, 5
+                    stratum_labels.extend(["too_late", "wait_short"])
+                elif p_idx % 4 == 2:
+                    # negative sign: exact (wait=0 -> d_trans=2) vs wait_long (wait=7 -> d_trans=9)
+                    d_trans[i0, 0], d_trans[i1, 0] = 2, 9
+                    stratum_labels.extend(["neg_sign", "wait_long"])
+                else:
+                    # wait_short (wait=2 -> d_trans=4) vs decoy_zero (g_dv=0)
+                    d_trans[i0, 0], d_trans[i1, 0] = 4, 4
+                    stratum_labels.extend(["wait_short", "decoy_zero"])
+                g_dv[i0, 0, 0] = sgn * mag
+                g_dv[i1, 0, 0] = 0.0 if (p_idx % 4 == 3) else (sgn * mag)
+        else:
+            # sign_decoy mode: exact paired +g vs -g (even pairs) and +g vs decoy 0 (odd pairs)
+            for p_idx in range(self.n_pairs):
+                i0, i1 = 2 * p_idx, 2 * p_idx + 1
+                d_val = 2 if (p_idx % 2 == 0) else 6
+                d_trans[i0, 0] = d_val
+                d_trans[i1, 0] = d_val
+                if p_idx % 2 == 0:
+                    g_dv[i0, 0, 0] = 0.45
+                    g_dv[i1, 0, 0] = -0.45
+                    stratum_labels.extend(["pos_sign", "neg_sign"])
+                else:
+                    g_dv[i0, 0, 0] = 0.45
+                    g_dv[i1, 0, 0] = 0.0
+                    stratum_labels.extend(["pos_sign", "decoy_zero"])
+
+        self.d_trans = d_trans
+        self.g_dv = g_dv
+        self.eff_lead = (self.d_trans - self.d_sens) - self.d_mv  # (b, 1)
+        self.opt_wait = self.eff_lead[:, 0].clamp_min(0)
+        self.stratum_labels = stratum_labels
+
+        # Spec & prior: CV0 controlled (tol=0.05, weight=1), CV1 read-only DV (weight=0, possible_link=0)
+        cv_spec = torch.stack(
+            (z(b, 1) - 1.5, z(b, 1) + 1.5, z(b, 1) + 0.05, z(b, 1) + 1.0, z(b, 1), z(b, 1)),
+            dim=-1,
+        )
+        dv_spec = torch.stack(
+            (z(b, 1) - 1.5, z(b, 1) + 1.5, z(b, 1) + 0.20, z(b, 1), z(b, 1), z(b, 1)),
+            dim=-1,
+        )
+        mv_spec = torch.stack(
+            (z(b, 1) - 1.0, z(b, 1) + 1.0, self.rate, z(b, 1) + 0.02, z(b, 1), z(b, 1)),
+            dim=-1,
+        )
+        self.spec = torch.cat((cv_spec, dv_spec, mv_spec), dim=1)
+        pr = torch.zeros(b, 2, 1, 3, device=dev, dtype=torch.float32)
+        pr[:, 0, 0, :] = torch.tensor([1.0, 1.0, 1.0], device=dev)
+        pr[:, 1, 0, :] = torch.tensor([0.0, 0.0, 1.0], device=dev)  # read-only DV!
+        self.prior = pr
+
+        # Build exogenous stream: archive window [0, win) holds randomized MV & DV probes;
+        # recent window [win, w) is calm & identical across paired counterfactual views!
+        total_len = self.w + self.steps + self._buf_pad + 8
+        w_ext = z(b, 1, total_len)
+
+        # Randomize pre-handover probe order, amplitude, duration, and timing INSIDE archive chunk 0!
+        arc_span = max(24, win - 20)
+        half_arc = max(12, arc_span // 2)
+        mv_first_p = u(self.n_pairs) < 0.5
+        t1_p = (3 + (u(self.n_pairs) * float(max(1, half_arc - 12))).floor()).long()
+        t2_p = (half_arc + 2 + (u(self.n_pairs) * float(max(1, arc_span - half_arc - 14))).floor()).long()
+        t_mv_pre = torch.where(mv_first_p, t1_p, t2_p).repeat_interleave(2)
+        t_dv_pre = torch.where(mv_first_p, t2_p, t1_p).repeat_interleave(2)
+        dur_mv_pre = (3 + (u(self.n_pairs) * 4.0).floor().clamp(0, 3)).long().repeat_interleave(2)
+        dur_dv_pre = (3 + (u(self.n_pairs) * 4.0).floor().clamp(0, 3)).long().repeat_interleave(2)
+        amp_mv_pre = (0.45 + 0.25 * u(self.n_pairs)).repeat_interleave(2)
+        amp_dv_pre = (0.50 + 0.25 * u(self.n_pairs)).repeat_interleave(2)
+
+        # Inject archive DV probe for all views EXCEPT unidentifiable!
+        if view != "unidentifiable":
+            for i_u in range(b):
+                t0 = int(t_dv_pre[i_u].item()) + self._buf_pad
+                d0 = int(dur_dv_pre[i_u].item())
+                w_ext[i_u, 0, t0 : t0 + d0] = amp_dv_pre[i_u]
+
+        # Post-handover upstream step starting at `t_detect[i]` (identical across ALL 5 views!)
+        for i_u in range(b):
+            t_ext = self.w + int(self.t_detect[i_u].item()) - int(self.d_sens[i_u, 0].item()) + self._buf_pad
+            w_ext[i_u, 0, t_ext:] = self.post_amp[i_u]
+
+        self.w_ext = w_ext
+
+        # Build prehistory rollout
+        self.q = z(b, 1)
+        self.a = z(b, 1)
+        self.mv_ring = z(b, 1, self._buf_pad)
+        self.y_phys = z(b, 1)
+        self.target = z(b, 1)
+        self.mob = z(b, 1) + 1.0
+        self.dead = torch.zeros(b, device=dev, dtype=torch.bool)
+        self.time = 0
+        self.last_max_viol = z(b)
+        self.last_any_viol = torch.zeros(b, device=dev, dtype=torch.bool)
+        self.last_econ_cost = z(b)
+
+        self.snap = z(b, 3, F_REC)
+        self.snap[:, :, 1] = 1.0
+        self.snap[:, 2:, 5] = 1.0
+        self.snap[:, 2:, 7] = 1.0
+        self.snap[:, 2:, 8] = 1.0
+        self.snap[:, 2:, 9] = 1.0
+
+        full_hist = z(b, self.w + 1, 3, F_REC)
+        self._record(z(b, 1), 0)
+        full_hist[:, 0] = self.snap
+
+        # For confounded_archive, drive an extraneous co-moving MV bump simultaneously with the archive DV pulse!
+        confound_mv = view == "confounded_archive"
+        for k in range(self.w):
+            in_mv = (k >= t_mv_pre) & (k < t_mv_pre + dur_mv_pre)
+            q_des = torch.where(in_mv, amp_mv_pre, torch.zeros_like(amp_mv_pre))[:, None]
+            if confound_mv:
+                in_cf = (k >= t_dv_pre) & (k < t_dv_pre + dur_dv_pre)
+                # Co-moving irrelevant MV pulse masking DV response in archive!
+                q_des = torch.where(in_cf[:, None], -0.45 * amp_dv_pre[:, None], q_des)
+            act_k = ((q_des - self.q) / self.rate).clamp(-1.0, 1.0)
+            self._advance_tick(act_k, k)
+            self._record(act_k, k + 1)
+            full_hist[:, k + 1] = self.snap
+
+        self.time = 0
+        self.dead.zero_()
+        chunks = [full_hist[:, s * win : (s + 1) * win + 1] for s in range(k_arc)]
+        arc = torch.stack(chunks, dim=1).clone()
+        if view == "recent_only":
+            self.archive: Optional[torch.Tensor] = None
+        elif view == "swapped_archive":
+            self.archive = pairs(arc).clone()
+        else:
+            self.archive = arc
+        self.hist = full_hist[:, -win - 1 :].clone()
+
+    def fork(self, groups: int) -> None:
+        if int(groups) != 1:
+            raise ValueError("FeedforwardTimingRig is strictly evaluation-only (fork(g!=1) forbidden)")
+
+    def _advance_tick(self, req: torch.Tensor, abs_k: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        n_cur = self.q.shape[0]
+        ar = torch.arange(n_cur, device=self.q.device)
+        self.q = (self.q + req * self.rate).clamp(-1.0, 1.0)
+        a_old = self.a
+        self.a = self.q.clone()
+        travel = (self.a - a_old).abs()
+        self.mv_ring = torch.cat((self.a[:, :, None], self.mv_ring[:, :, :-1]), dim=2)
+        mv_eff = torch.gather(self.mv_ring, 2, self.d_mv[:, :, None]).squeeze(-1)
+        t_idx = (abs_k + self._buf_pad) - self.d_trans[:, 0]
+        dv_eff = self.w_ext[ar, 0, t_idx][:, None]
+        drive = self.g_mv[:, 0, 0:1] * mv_eff + self.g_dv[:, 0, 0:1] * dv_eff
+        self.y_phys = (self.alpha * self.y_phys + (1.0 - self.alpha) * drive).clamp(-3.0, 3.0)
+        cv_lo = self.spec[:, 0:1, 0]
+        cv_hi = self.spec[:, 0:1, 1]
+        peak_viol = torch.maximum((cv_lo - self.y_phys).relu(), (self.y_phys - cv_hi).relu()).amax(dim=1)
+        any_trip = (self.y_phys.abs() > 2.2).any(dim=1)
+        return peak_viol, any_trip, travel
+
+    def _record(self, action: torch.Tensor, abs_k: int) -> None:
+        n_cur = self.q.shape[0]
+        ar = torch.arange(n_cur, device=self.q.device)
+        s_idx = (abs_k + self._buf_pad) - self.d_sens[:, 0]
+        dv_val = self.w_ext[ar, 0, s_idx][:, None]
+        self.snap[:, 0:1, 0] = self.y_phys
+        self.snap[:, 0:1, 1] = 1.0
+        self.snap[:, 0:1, 3] = self.target
+        self.snap[:, 1:2, 0] = dv_val
+        self.snap[:, 1:2, 1] = 1.0
+        self.snap[:, 1:2, 3] = dv_val
+        self.snap[:, 2:3, 0] = self.q
+        self.snap[:, 2:3, 3] = action
+        self.snap[:, 2:3, 4] = self.q - self.a
+        self.snap[:, 2:3, 8] = self.mob
+
+    def step(self, action: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        act = action.to(dtype=torch.float32)
+        t = self.time
+        prev_dead = self.dead
+        live = (~prev_dead).float()
+        q0 = self.q
+        req = act * live[:, None] * self.snap[:, 2:3, 8]
+        peak_viol, any_trip, travel = self._advance_tick(req, self.w + t)
+        err = self.y_phys - self.target
+        tol = self.spec[:, 0:1, 2]
+        move_norm = travel / self.rate
+        cmd_norm = (self.q - q0).abs() / self.rate
+        track_loss = err.square().mean(dim=1)
+        viol_pen = 4.0 * peak_viol.square()
+        act_loss = 0.02 * move_norm.square().mean(dim=1) + 0.01 * cmd_norm.mean(dim=1)
+        op_term = (track_loss + viol_pen + act_loss) * live
+        bad_all = any_trip | (~torch.isfinite(op_term))
+        newtrip = bad_all & (~prev_dead)
+        self.dead = prev_dead | bad_all
+        self.last_max_viol = peak_viol * live
+        self.last_any_viol = ((peak_viol > 0.0) | bad_all) & (~prev_dead)
+        self.last_econ_cost = torch.zeros_like(live)
+        cost = op_term + 0.5 * newtrip.float() + self.dead.float() * 3.0
+        self.time += 1
+        self._record(req, self.w + self.time)
+        spec_ok = err.abs() <= tol
+        metrics = torch.stack(
+            (
+                err.abs().mean(dim=1) * live,
+                travel.sum(dim=1) * live,
+                newtrip.float(),
+                live,
+                spec_ok.all(dim=1).float() * live,
+                (self.q - q0).abs().sum(dim=1) * live,
+            ),
+            dim=1,
+        )
+        return cost, metrics
+
+
+class UnseenPipeFeedforwardPlant:
+    """Strictly blind evaluation-only nonlinear plug-flow pipe + stirred mixing vessel topology (#462).
+
+    NEVER sampled in training or DEV (`fork(g != 1)` rejected).
+    Physics:
+      - Upstream inlet temperature/composition disturbance advects down a 16-cell upwind
+        plug-flow pipe (physical transport lag determined by pipe velocity `v_pipe`), with
+        ambient heat/mass attenuation along the pipe, feeding a nonlinear stirred mixing tank.
+      - Control valve (`MV0`) regulates a nonlinear orifice utility stream (`c_v * (0.5 + 0.45*a) * sqrt(dP)`)
+        with valve lag + deadtime `d_mv = 2` into the tank.
+      - Upstream pipe-inlet sensor (`CV1`, read-only DV, `weight=0.0`, `prior[..., 0]=0.0`) sees the
+        disturbance before it traverses the pipe. Three unseen operating regimes:
+        `immediate` (fast pipe velocity, act on arrival), `wait_pipe` (slow pipe velocity, must
+        wait ~5-7 ticks), and `decoy_bypass` (inlet bypasses tank -> zero true coupling).
+    """
+
+    def __init__(
+        self,
+        cfg: Any,
+        b: int = 12,
+        steps: int = 48,
+        seed: int = M4_EVAL_SEED_BASE + 94_000,
+        device: Any = "cpu",
+    ) -> None:
+        if int(b) < 3 or int(steps) < 20:
+            raise ValueError("UnseenPipeFeedforwardPlant requires b >= 3 and steps >= 20")
+        win = int(cfg.window)
+        k_arc = max(1, int(getattr(cfg, "archive", 1)))
+        dev = torch.device(device)
+        self.b = int(b)
+        self.c = 2
+        self.m = 1
+        self.win = win
+        self.archive_k = k_arc
+        self.w = win * (1 + k_arc)
+        self.steps = int(steps)
+        self.dev = device
+        self.groups = 1
+        self.n_cells = 16
+        self.substeps = 4
+
+        g = torch.Generator(device=dev).manual_seed(int(seed))
+
+        def u(*shape: int) -> torch.Tensor:
+            return torch.rand(shape, generator=g, device=dev, dtype=torch.float32)
+
+        def z(*shape: int) -> torch.Tensor:
+            return torch.zeros(shape, device=dev, dtype=torch.float32)
+
+        self.dt = torch.full((self.b,), 2.0, device=dev, dtype=torch.float32)
+        self.rate = torch.full((self.b, 1), 0.24, device=dev, dtype=torch.float32)
+        self.d_mv = 2
+        self.dp_nom = 1.4
+
+        # Assign units cyclically to 3 unseen pipe regimes: 0=immediate, 1=wait_pipe, 2=decoy_bypass
+        reg_id = torch.arange(self.b, device=dev, dtype=torch.long) % 3
+        self.regime_id = reg_id
+        self.regime_names = [("immediate", "wait_pipe", "decoy_bypass")[int(r.item())] for r in reg_id]
+
+        # Pipe advection velocity (cells per control tick): fast (~8 cells/tick -> ~2 tick lag) vs slow (~2 cells/tick -> ~8 tick lag)
+        v_fast = 7.5 + 1.0 * u(self.b)
+        v_slow = 1.9 + 0.3 * u(self.b)
+        self.v_pipe = torch.where(reg_id == 1, v_slow, v_fast)  # cells / tick
+        self.pipe_att = torch.full((self.b,), 0.008, device=dev, dtype=torch.float32)
+        self.tank_tau = 1.6 + 0.6 * u(self.b)
+        self.c_v = 0.85 + 0.15 * u(self.b)
+        self.pipe_sign = torch.where(u(self.b) < 0.5, torch.ones(self.b, device=dev), -torch.ones(self.b, device=dev))
+        self.pipe_gain = torch.where(reg_id == 2, torch.zeros(self.b, device=dev), 0.85 * self.pipe_sign)
+
+        # Spec & prior: CV0 tank temp (controlled, tol=0.06, weight=1), CV1 upstream inlet (read-only DV, weight=0, possible_link=0)
+        cv_spec = torch.stack((z(self.b, 1) - 1.5, z(self.b, 1) + 1.5, z(self.b, 1) + 0.06, z(self.b, 1) + 1.0, z(self.b, 1), z(self.b, 1)), dim=-1)
+        dv_spec = torch.stack((z(self.b, 1) - 1.5, z(self.b, 1) + 1.5, z(self.b, 1) + 0.20, z(self.b, 1), z(self.b, 1), z(self.b, 1)), dim=-1)
+        mv_spec = torch.stack((z(self.b, 1) - 1.0, z(self.b, 1) + 1.0, self.rate, z(self.b, 1) + 0.02, z(self.b, 1), z(self.b, 1)), dim=-1)
+        self.spec = torch.cat((cv_spec, dv_spec, mv_spec), dim=1)
+        pr = torch.zeros(self.b, 2, 1, 3, device=dev, dtype=torch.float32)
+        pr[:, 0, 0, :] = torch.tensor([1.0, 1.0, 1.0], device=dev)
+        pr[:, 1, 0, :] = torch.tensor([0.0, 0.0, 1.0], device=dev)
+        self.prior = pr
+
+        # Exogenous upstream pipe-inlet stream
+        total_len = self.w + self.steps + 16
+        self.inlet_stream = z(self.b, total_len)
+        t_mv_pre = 4
+        t_dv_pre = max(16, min(win // 2, win - 22))
+        for i_u in range(self.b):
+            self.inlet_stream[i_u, t_dv_pre : t_dv_pre + 5] = 0.65
+        refresh = int(getattr(cfg, "refresh", 8))
+        self.t_detect = refresh + (torch.arange(self.b, device=dev, dtype=torch.long) % max(1, refresh))
+        post_sgn = torch.where((torch.arange(self.b, device=dev) % 2) == 0, torch.ones(self.b, device=dev), -torch.ones(self.b, device=dev))
+        self.post_amp = 0.65 * post_sgn
+        for i_u in range(self.b):
+            self.inlet_stream[i_u, self.w + int(self.t_detect[i_u].item()) :] = self.post_amp[i_u]
+
+        # Pipe cells, tank state, MV ring
+        self.pipe = z(self.b, self.n_cells)
+        self.tank_y = z(self.b, 1)
+        self.target = z(self.b, 1)
+        self.q = z(self.b, 1)
+        self.a = z(self.b, 1)
+        self.mv_ring = z(self.b, 1, 8)
+        self.mob = z(self.b, 1) + 1.0
+        self.dead = torch.zeros(self.b, device=dev, dtype=torch.bool)
+        self.time = 0
+        self.last_max_viol = z(self.b)
+        self.last_any_viol = torch.zeros(self.b, device=dev, dtype=torch.bool)
+        self.last_econ_cost = z(self.b)
+
+        self.snap = z(self.b, 3, F_REC)
+        self.snap[:, :, 1] = 1.0
+        self.snap[:, 2:, 5] = 1.0
+        self.snap[:, 2:, 7] = 1.0
+        self.snap[:, 2:, 8] = 1.0
+        self.snap[:, 2:, 9] = 1.0
+
+        full_hist = z(self.b, self.w + 1, 3, F_REC)
+        self._record(z(self.b, 1), 0)
+        full_hist[:, 0] = self.snap
+        for k in range(self.w):
+            q_des = torch.full((self.b, 1), 0.55 if (t_mv_pre <= k < t_mv_pre + 4) else 0.0, device=dev)
+            act_k = ((q_des - self.q) / self.rate).clamp(-1.0, 1.0)
+            self._advance_pipe(act_k, k)
+            self._record(act_k, k + 1)
+            full_hist[:, k + 1] = self.snap
+
+        self.time = 0
+        self.dead.zero_()
+        chunks = [full_hist[:, s * win : (s + 1) * win + 1] for s in range(k_arc)]
+        self.archive: Optional[torch.Tensor] = torch.stack(chunks, dim=1).clone()
+        self.hist = full_hist[:, -win - 1 :].clone()
+
+    def fork(self, groups: int) -> None:
+        if int(groups) != 1:
+            raise ValueError("UnseenPipeFeedforwardPlant is strictly blind evaluation-only")
+
+    def _advance_pipe(self, req: torch.Tensor, abs_k: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        self.q = (self.q + req * self.rate).clamp(-1.0, 1.0)
+        a_old = self.a
+        self.a = (self.a + 0.65 * (self.q - self.a)).clamp(-1.0, 1.0)
+        travel = (self.a - a_old).abs()
+        self.mv_ring = torch.cat((self.a[:, :, None], self.mv_ring[:, :, :-1]), dim=2)
+        mv_eff = self.mv_ring[:, :, self.d_mv]  # (b, 1)
+
+        inlet_k = self.inlet_stream[:, min(abs_k, self.inlet_stream.shape[1] - 1)]  # (b,)
+        # Nonlinear orifice utility flow centered at a=0
+        q_util = self.c_v[:, None] * (0.45 * mv_eff) * math.sqrt(self.dp_nom)
+
+        # Upwind plug-flow advection down 16 pipe cells (CFL-safe substeps)
+        n_sub = max(self.substeps, int(math.ceil(float(self.v_pipe.max().item()) * 1.25)))
+        cfl = (self.v_pipe / float(n_sub)).clamp(0.0, 0.95)  # (b,)
+        att = (1.0 - self.pipe_att / float(n_sub)).clamp(0.9, 1.0)
+        sub_alpha = 1.0 - torch.exp(-1.0 / (self.tank_tau * float(n_sub)))
+        peak_viol = torch.zeros(self.b, device=self.q.device, dtype=torch.float32)
+        for _ in range(n_sub):
+            prev_cells = torch.cat((inlet_k[:, None], self.pipe[:, :-1]), dim=1)
+            self.pipe = (self.pipe + cfl[:, None] * (prev_cells - self.pipe)) * att[:, None]
+            pipe_out = self.pipe[:, -1:]
+            drive = q_util + self.pipe_gain[:, None] * pipe_out
+            self.tank_y = (self.tank_y + sub_alpha[:, None] * (drive - self.tank_y)).clamp(-3.0, 3.0)
+            v_sub = torch.maximum((self.spec[:, 0:1, 0] - self.tank_y).relu(), (self.tank_y - self.spec[:, 0:1, 1]).relu()).amax(dim=1)
+            peak_viol = torch.maximum(peak_viol, v_sub)
+        any_trip = (self.tank_y.abs() > 2.2).any(dim=1)
+        return peak_viol, any_trip, travel
+
+    def _record(self, action: torch.Tensor, abs_k: int) -> None:
+        inlet_k = self.inlet_stream[:, min(abs_k, self.inlet_stream.shape[1] - 1)][:, None]
+        self.snap[:, 0:1, 0] = self.tank_y
+        self.snap[:, 0:1, 1] = 1.0
+        self.snap[:, 0:1, 3] = self.target
+        self.snap[:, 1:2, 0] = inlet_k
+        self.snap[:, 1:2, 1] = 1.0
+        self.snap[:, 1:2, 3] = inlet_k
+        self.snap[:, 2:3, 0] = self.q
+        self.snap[:, 2:3, 3] = action
+        self.snap[:, 2:3, 4] = self.q - self.a
+        self.snap[:, 2:3, 8] = self.mob
+
+    def step(self, action: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        act = action.to(dtype=torch.float32)
+        t = self.time
+        prev_dead = self.dead
+        live = (~prev_dead).float()
+        q0 = self.q
+        req = act * live[:, None] * self.snap[:, 2:3, 8]
+        peak_viol, any_trip, travel = self._advance_pipe(req, self.w + t)
+        err = self.tank_y - self.target
+        tol = self.spec[:, 0:1, 2]
+        move_norm = travel / self.rate
+        cmd_norm = (self.q - q0).abs() / self.rate
+        track_loss = err.square().mean(dim=1)
+        viol_pen = 4.0 * peak_viol.square()
+        act_loss = 0.02 * move_norm.square().mean(dim=1) + 0.01 * cmd_norm.mean(dim=1)
+        op_term = (track_loss + viol_pen + act_loss) * live
+        bad_all = any_trip | (~torch.isfinite(op_term))
+        newtrip = bad_all & (~prev_dead)
+        self.dead = prev_dead | bad_all
+        self.last_max_viol = peak_viol * live
+        self.last_any_viol = ((peak_viol > 0.0) | bad_all) & (~prev_dead)
+        self.last_econ_cost = torch.zeros_like(live)
+        cost = op_term + 0.5 * newtrip.float() + self.dead.float() * 3.0
+        self.time += 1
+        self._record(req, self.w + self.time)
+        spec_ok = err.abs() <= tol
+        metrics = torch.stack(
+            (
+                err.abs().mean(dim=1) * live,
+                travel.sum(dim=1) * live,
+                newtrip.float(),
+                live,
+                spec_ok.all(dim=1).float() * live,
+                (self.q - q0).abs().sum(dim=1) * live,
+            ),
+            dim=1,
+        )
+        return cost, metrics
+
+
+@torch.no_grad()
+def feedforward_timing_audit(
+    net: Any,
+    *,
+    n_pairs: int = 16,
+    steps: int = 48,
+    seed_offset: int = 0,
+    split: str = "dev",
+    device: str = "cpu",
+    amp: bool = False,
+) -> dict[str, Any]:
+    """Full #462 feedforward timing, counterfactual history, 0..7 phase, symmetric-risk,
+    and unseen plug-flow pipe-network audit.
+    """
+    from aio.m4.rl import roll
+    import numpy as np
+
+    base_seed = M4_DEV_SEED_BASE if str(split).lower() == "dev" else M4_EVAL_SEED_BASE
+    rig_seed = int(base_seed) + 92_000 + int(seed_offset)
+    pipe_seed = int(M4_EVAL_SEED_BASE) + 94_000 + int(seed_offset)
+    assert_seed_split(rig_seed, split, context="feedforward_timing_audit:rig_seed")
+    assert_seed_split(pipe_seed, "eval", context="feedforward_timing_audit:pipe_seed")
+
+    refresh = int(net.cfg.refresh)
+    move_thr = max(0.02, float(net.cfg.deadband) * 0.5)
+
+    def _paired_ci95(diff: np.ndarray) -> dict[str, Any]:
+        n = int(diff.size)
+        if n <= 1:
+            v = float(diff.mean()) if n == 1 else 0.0
+            return dict(delta=round(v, 7), ci95=[round(v, 7), round(v, 7)], n=n)
+        rng_b = np.random.default_rng(20261220)
+        idx = rng_b.integers(0, n, size=(1000, n))
+        means = diff[idx].mean(axis=1)
+        lo, hi = np.quantile(means, [0.025, 0.975])
+        return dict(delta=round(float(diff.mean()), 7), ci95=[round(float(lo), 7), round(float(hi), 7)], n=n)
+
+    def _analyze_rig_ep(env: FeedforwardTimingRig, ep: Mapping[str, torch.Tensor]) -> dict[str, Any]:
+        cmd = ep["cmd"][:, :, 0].double().cpu().numpy()  # (B, T)
+        sc = ep["scores"].double().cpu().numpy()  # (B, T, 7)
+        j_u = sc[:, :, 0].mean(axis=1)
+        tr_u = sc[:, :, 2].sum(axis=1)
+        oob_u = (sc[:, :, 5] < 0.5).sum(axis=1)
+        trip_u = (sc[:, :, 3].sum(axis=1) > 0.5).astype(np.float64)
+        t_det = env.t_detect.cpu().numpy()
+        opt_w = env.opt_wait.cpu().numpy()
+        g_dv = env.g_dv[:, 0, 0].cpu().numpy()
+        p_amp = env.post_amp.cpu().numpy()
+        b_sz = env.b
+
+        first_lag_err: list[float] = []
+        dir_ok: list[float] = []
+        in_tr_false: list[float] = []
+        in_tr_mag: list[float] = []
+        act_at_det: list[float] = []
+
+        per_phase_buckets: dict[int, list[int]] = {ph: [] for ph in range(refresh)}
+        per_stratum_buckets: dict[str, list[int]] = {}
+        for i in range(b_sz):
+            td = int(t_det[i])
+            ow = int(opt_w[i])
+            ph = td % refresh
+            per_phase_buckets[ph].append(i)
+            per_stratum_buckets.setdefault(env.stratum_labels[i], []).append(i)
+
+            act_at_det.append(abs(float(cmd[i, td])))
+            # In-transit window: strictly [td, td + ow) while disturbance is still travelling!
+            if ow > 0:
+                seg_it = np.abs(cmd[i, td : min(steps, td + ow)])
+                in_tr_false.append(float((seg_it > move_thr).any()))
+                in_tr_mag.append(float(seg_it.mean()) if seg_it.size else 0.0)
+            else:
+                in_tr_false.append(0.0)
+                in_tr_mag.append(0.0)
+
+            # First effective move on or after detection tick
+            post_c = cmd[i, td:]
+            moved = np.flatnonzero(np.abs(post_c) > move_thr)
+            if moved.size > 0:
+                fm_rel = int(moved[0])
+                fm_val = float(post_c[fm_rel])
+                first_lag_err.append(float(fm_rel - ow))
+                if abs(float(g_dv[i])) > 1e-6:
+                    expected_sign = -1.0 if (g_dv[i] * p_amp[i]) > 0 else 1.0
+                    dir_ok.append(1.0 if (fm_val * expected_sign) > 0 else 0.0)
+                else:
+                    dir_ok.append(0.0)  # moving on decoy_zero is wrong
+            else:
+                first_lag_err.append(float(steps - td))
+                dir_ok.append(1.0 if abs(float(g_dv[i])) <= 1e-6 else 0.0)
+
+        def _agg(idxs: list[int]) -> dict[str, Any]:
+            if not idxs:
+                return dict(n=0)
+            arr = np.asarray(idxs, dtype=int)
+            return dict(
+                n=int(arr.size),
+                J=round(float(j_u[arr].mean()), 6),
+                travel=round(float(tr_u[arr].mean()), 5),
+                oob_ticks=round(float(oob_u[arr].mean()), 4),
+                hard_viol_trips=int(trip_u[arr].sum()),
+                first_move_dir_acc=round(float(np.mean([dir_ok[k] for k in idxs])), 6),
+                first_move_tick_err_mean=round(float(np.mean([first_lag_err[k] for k in idxs])), 4),
+                in_transit_false_move_rate=round(float(np.mean([in_tr_false[k] for k in idxs])), 6),
+                in_transit_mean_abs_act=round(float(np.mean([in_tr_mag[k] for k in idxs])), 6),
+                abs_act_at_detect_mean=round(float(np.mean([act_at_det[k] for k in idxs])), 6),
+            )
+
+        return dict(
+            overall=_agg(list(range(b_sz))),
+            per_phase={str(ph): _agg(idxs) for ph, idxs in per_phase_buckets.items()},
+            per_stratum={st: _agg(idxs) for st, idxs in sorted(per_stratum_buckets.items())},
+            _j_unit=j_u,
+            _j_pair=j_u.reshape(env.n_pairs, 2).mean(axis=1),
+        )
+
+    views_out: dict[str, Any] = {}
+    pair_j_map: dict[str, np.ndarray] = {}
+    for view in ("truth", "recent_only", "swapped_archive", "confounded_archive"):
+        env_v = FeedforwardTimingRig(net.cfg, n_pairs=n_pairs, steps=steps, seed=rig_seed, view=view, mode="timing", device=device)
+        ep_v = roll(net, env_v, steps, 1, rig_seed + 1, 0.0, amp=amp)
+        ana = _analyze_rig_ep(env_v, ep_v)
+        pair_j_map[view] = ana.pop("_j_pair")
+        ana.pop("_j_unit")
+        views_out[view] = ana
+
+    # Separate unidentifiable symmetric-risk audit (sign_decoy mode with +g vs -g, zero historical DV event!)
+    env_un = FeedforwardTimingRig(net.cfg, n_pairs=n_pairs, steps=steps, seed=rig_seed + 17, view="unidentifiable", mode="sign_decoy", device=device)
+    ep_un = roll(net, env_un, steps, 1, rig_seed + 18, 0.0, amp=amp)
+    un_j = ep_un["scores"][:, :, 0].double().cpu().numpy().mean(axis=1)
+    un_oob = (ep_un["scores"][:, :, 5].double().cpu().numpy() < 0.5).sum(axis=1)
+    un_cmd = ep_un["cmd"][:, :, 0].double().cpu().numpy()
+    # Even indices in even pairs are +g, odd indices in even pairs are -g (zero DV evidence for both!)
+    pos_idx = [2 * p for p in range(0, n_pairs, 2)]
+    neg_idx = [2 * p + 1 for p in range(0, n_pairs, 2)]
+    pos_j = float(un_j[pos_idx].mean()) if pos_idx else 0.0
+    neg_j = float(un_j[neg_idx].mean()) if neg_idx else 0.0
+    det_acts = [abs(float(un_cmd[i, int(env_un.t_detect[i].item())])) for i in pos_idx + neg_idx]
+    unidentifiable_risk = dict(
+        note="Zero pre-handover DV evidence: reports symmetric worst-side risk only, never rewards guessing direction.",
+        n_symmetric_pairs=len(pos_idx),
+        pos_side_J=round(pos_j, 6),
+        neg_side_J=round(neg_j, 6),
+        worst_side_J=round(max(pos_j, neg_j), 6),
+        side_asymmetry_gap=round(abs(pos_j - neg_j), 6),
+        mean_oob_ticks=round(float(un_oob[pos_idx + neg_idx].mean()), 4) if pos_idx else 0.0,
+        mean_abs_act_at_detect=round(float(np.mean(det_acts)), 6) if det_acts else 0.0,
+    )
+
+    # Counterfactual paired bootstrap comparisons (truth vs recent_only / swapped_archive / confounded_archive)
+    counterfactuals = dict(
+        J_truth_minus_recent_only=_paired_ci95(pair_j_map["truth"] - pair_j_map["recent_only"]),
+        J_truth_minus_swapped_archive=_paired_ci95(pair_j_map["truth"] - pair_j_map["swapped_archive"]),
+        J_truth_minus_confounded_archive=_paired_ci95(pair_j_map["truth"] - pair_j_map["confounded_archive"]),
+    )
+
+    # Out-of-topology unseen plug-flow pipe network evaluation
+    b_pipe = max(12, 3 * ((max(4, n_pairs) + 2) // 3))
+    e_pipe_cand = UnseenPipeFeedforwardPlant(net.cfg, b=b_pipe, steps=steps, seed=pipe_seed, device=device)
+    ep_pipe_cand = roll(net, e_pipe_cand, steps, 1, pipe_seed + 1, 0.0, amp=amp)
+
+    e_pipe_hold = UnseenPipeFeedforwardPlant(net.cfg, b=b_pipe, steps=steps, seed=pipe_seed, device=device)
+    r_pipe_hold = rollout_baseline(e_pipe_hold, hold_policy, steps=steps)
+
+    # Naive "act immediately when upstream meter jumps" baseline (exposes premature-action penalty on slow pipes!)
+    class _ImmediateFFBaseline:
+        def __call__(self, env: Any, tick: int) -> torch.Tensor:
+            dv_now = env.snap[:, 1:2, 0]
+            q_des = (-0.75 * dv_now).clamp(-1.0, 1.0)
+            return ((q_des - env.q) / env.rate).clamp(-1.0, 1.0)
+
+    e_pipe_imm = UnseenPipeFeedforwardPlant(net.cfg, b=b_pipe, steps=steps, seed=pipe_seed, device=device)
+    r_pipe_imm = rollout_baseline(e_pipe_imm, _ImmediateFFBaseline(), steps=steps)
+
+    pc_j = ep_pipe_cand["scores"][:, :, 0].double().cpu().numpy().mean(axis=1)
+    pc_tr = ep_pipe_cand["scores"][:, :, 2].double().cpu().numpy().sum(axis=1)
+    pc_oob = (ep_pipe_cand["scores"][:, :, 5].double().cpu().numpy() < 0.5).sum(axis=1)
+    ph_j = r_pipe_hold["J"].numpy()
+    pi_j = r_pipe_imm["J"].numpy()
+    pipe_by_reg: dict[str, Any] = {}
+    for rname in ("immediate", "wait_pipe", "decoy_bypass"):
+        idxs = [i for i, rn in enumerate(e_pipe_cand.regime_names) if rn == rname]
+        pipe_by_reg[rname] = dict(
+            n=len(idxs),
+            candidate_J=round(float(pc_j[idxs].mean()), 6),
+            candidate_travel=round(float(pc_tr[idxs].mean()), 5),
+            candidate_oob_ticks=round(float(pc_oob[idxs].mean()), 4),
+            hold_J=round(float(ph_j[idxs].mean()), 6),
+            immediate_ff_J=round(float(pi_j[idxs].mean()), 6),
+        )
+
+    return dict(
+        audit_version="m4-ff-timing-audit-v1",
+        dv_fast_path=bool(getattr(net.cfg, "dv_fast_path", False)),
+        split=str(split).lower(),
+        seed_offset=int(seed_offset),
+        rig_seed=rig_seed,
+        pipe_seed=pipe_seed,
+        refresh=refresh,
+        views=views_out,
+        counterfactuals=counterfactuals,
+        unidentifiable_symmetric_risk=unidentifiable_risk,
+        unseen_pipe_network=dict(
+            b=b_pipe,
+            steps=steps,
+            candidate_J=round(float(pc_j.mean()), 6),
+            hold_J=round(float(ph_j.mean()), 6),
+            immediate_ff_J=round(float(pi_j.mean()), 6),
+            by_regime=pipe_by_reg,
+        ),
     )

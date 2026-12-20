@@ -205,6 +205,7 @@ class HflashPretrainArena:
         guard_mode: Literal["adaptive", "adaptive_fast", "static_guarded", "fixed"] = "adaptive_fast",
         permute_slots: bool = True,
         nseg: Optional[int] = None,
+        dv_delay_max: int = 0,
     ) -> None:
         # Strict zero-leakage validation on every instantiation.
         if plant_name in FROZEN_EVAL_PLANTS:
@@ -268,6 +269,7 @@ class HflashPretrainArena:
             nseg=nseg_use,
             permute_slots=bool(permute_slots),
             include_contrib=False,
+            dv_delay_max=int(dv_delay_max),
             fast_train=True,
         )
         self.c = int(self._batch.ncv)
