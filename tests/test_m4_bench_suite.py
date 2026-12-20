@@ -3049,6 +3049,142 @@ def test_issue_486_orthogonal_price_and_work_order_contract() -> None:
     assert r7["work_order_clause_swap"]["price1_soft_vs_price0_strict_action_max_diff"] > 0.0
 
 
+def test_issue_488_per_cv_work_order_and_priority_allocation_audit() -> None:
+    """Issue #488: per-CV selective work orders in CrossLoopHeaderEnv & shared-supply compositional nets + blind 4-intervention priority_allocation_audit."""
+    from aio.m4.arena import CrossLoopHeaderEnv, build_env, sample_ticket
+    from aio.m4.bench_suite import build_parser
+    from aio.m4.core import DirectPolicy, M4Config
+    from aio.m4.eval_envs import priority_allocation_audit
+    from aio.m4.rl import roll, shared_update
+    from hflash.plants.compositional.networks import COMPOSITIONAL_CLASSES
+
+    cfg7 = M4Config(
+        size="tiny",
+        window=32,
+        patch=8,
+        refresh=8,
+        fast=5,
+        archive=1,
+        dv_fast_path=True,
+        archive_order="age_gate",
+        cross_loop="act_hop",
+        work_order_input=True,
+        deadband=0.0,
+    )
+    cfg6 = M4Config(
+        size="tiny",
+        window=32,
+        patch=8,
+        refresh=8,
+        fast=5,
+        archive=1,
+        dv_fast_path=True,
+        archive_order="age_gate",
+        cross_loop="act_hop",
+        work_order_input=False,
+        deadband=0.0,
+    )
+
+    # 1. CrossLoopHeaderEnv samples within-unit selective per-CV strict subsets & enforces surcharge per-CV
+    for n_br in (2, 3, 4):
+        e_cl = CrossLoopHeaderEnv(cfg7, b=32, n_branches=n_br, seed=10_000_488 + n_br, device="cpu", steps=24, work_order="mixed")
+        z = e_cl.spec[:, : e_cl.c_ctrl, 6]
+        mixed = int((z.amin(1) != z.amax(1)).sum().item())
+        all_strict = int((z.amin(1) > 0.5).sum().item())
+        all_soft = int((z.amax(1) < 0.5).sum().item())
+        assert mixed > 0 and all_strict > 0 and all_soft > 0
+        assert bool((e_cl.spec[:, : e_cl.c_ctrl, 5] == 0.0).all().item())
+
+    # Selective per-CV surcharge vs all-soft on CrossLoopHeaderEnv: only designated CV triggers strict penalty
+    e_s0 = CrossLoopHeaderEnv(cfg7, b=2, n_branches=2, seed=10_000_488, device="cpu", steps=16, work_order=[True, False, False])
+    e_soft = CrossLoopHeaderEnv(cfg7, b=2, n_branches=2, seed=10_000_488, device="cpu", steps=16, work_order="soft_tradeoff")
+    assert torch.equal(e_s0.spec[..., :6], e_soft.spec[..., :6])
+    assert e_s0.spec[0, :3, 6].tolist() == [1.0, 0.0, 0.0]
+    a_zero = torch.zeros((2, 3), dtype=torch.float32)
+    c_s0_sum = torch.zeros(2)
+    c_soft_sum = torch.zeros(2)
+    for _ in range(12):
+        c1, _ = e_s0.step(a_zero)
+        c2, _ = e_soft.step(a_zero)
+        c_s0_sum += c1
+        c_soft_sum += c2
+    assert bool((c_s0_sum > c_soft_sum).any().item())
+
+    # 2. All 5 shared-supply Hflash compositional networks emit per-CV col 6 under work_order_input=True
+    #    with zero plant RNG drift vs legacy work_order_input=False and <1e-5 replay parity.
+    torch.manual_seed(488)
+    net7 = DirectPolicy(cfg7)
+    opt7 = torch.optim.AdamW(net7.parameters(), lr=1e-4)
+    for fam, cls in COMPOSITIONAL_CLASSES.items():
+        e6 = cls(cfg6, b=16, z=3, seed=10_001_488, device="cpu", steps=16, topology="line", stress=True, archive_k=1)
+        e7 = cls(cfg7, b=16, z=3, seed=10_001_488, device="cpu", steps=16, topology="line", stress=True, archive_k=1)
+        assert e6.spec.shape[-1] == 6 and e7.spec.shape[-1] == 7
+        assert torch.equal(e6.spec, e7.spec[..., :6])
+        assert torch.equal(e6.hist, e7.hist)
+        z_c = e7.spec[:, : e7.c, 6]
+        assert int((z_c.amin(1) != z_c.amax(1)).sum().item()) > 0
+        # Counterfactual explicit per-CV clause swap on ThermalNetwork (same plant/load/authority)
+        if fam == "thermal":
+            m_a = [True, False, False, False, False, False]
+            m_b = [False, True, False, False, False, False]
+            ta = cls(cfg7, b=2, z=3, seed=10_002_488, device="cpu", steps=16, topology="line", stress=True, archive_k=1, work_order=m_a)
+            tb = cls(cfg7, b=2, z=3, seed=10_002_488, device="cpu", steps=16, topology="line", stress=True, archive_k=1, work_order=m_b)
+            assert torch.equal(ta.spec[..., :6], tb.spec[..., :6])
+            assert torch.equal(ta.hist, tb.hist)
+            assert ta.spec[0, :6, 6].tolist() == [1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            assert tb.spec[0, :6, 6].tolist() == [0.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+            with pytest.raises(ValueError, match="work_order_input=True"):
+                cls(cfg6, b=2, z=3, seed=10_002_488, device="cpu", steps=16, topology="line", work_order=m_a)
+            # Replay parity check through shared_update
+            ep = roll(net7, ta, steps=16, groups=2, seed=488, sigma=0.1)
+            stats = shared_update(net7, ep, opt7, clip=1.0, micro=2)
+            assert float(stats[5]) < 1e-5
+
+    # 3. Blind 4-intervention priority_allocation_audit (native AIO.initialize -> AIO.act)
+    torch.manual_seed(871)
+    net7_eval = DirectPolicy(cfg7).eval()
+    net6_eval = DirectPolicy(cfg6).eval()
+
+    res6 = priority_allocation_audit(net6_eval, steps=28, supply_drop=0.80, device="cpu")
+    assert res6["work_order_input"] is False and res6["legacy_strict_rejected"] is True
+    # Exact #488 feasibility reference verification
+    ref = res6["external_references_eval_only"]
+    assert ref["hold_drop"]["oob_a_ticks"] == 28 and ref["hold_drop"]["oob_b_ticks"] == 28
+    assert ref["hold_drop"]["total_travel"] == 0.0 and abs(ref["hold_drop"]["min_reading"] - 0.40) < 1e-3
+    assert ref["protect_a_drop"]["oob_a_ticks"] == 0 and ref["protect_a_drop"]["oob_b_ticks"] == 28
+    assert abs(ref["protect_a_drop"]["total_travel"] - 0.125) < 1e-6 and abs(ref["protect_a_drop"]["min_reading"] - 0.30) < 1e-3
+    assert ref["protect_b_drop"]["oob_a_ticks"] == 28 and ref["protect_b_drop"]["oob_b_ticks"] == 0
+    assert abs(ref["protect_b_drop"]["total_travel"] - 0.125) < 1e-6
+    assert ref["hold_no_drop"]["oob_a_ticks"] == 0 and ref["hold_no_drop"]["oob_b_ticks"] == 0
+
+    res7 = priority_allocation_audit(net7_eval, steps=28, supply_drop=0.80, device="cpu")
+    assert res7["audit_version"] == "m4-priority-allocation-audit-v1"
+    assert res7["work_order_input"] is True and res7["spec_dim"] == 7
+    assert abs(res7["required_first_action_threshold"] - 0.625) < 1e-6
+    assert res7["clause_swap"]["identical_archive_hist_prior_spec05"] is True
+    # Exact permutation equivariance under (B, A, D, V) CV reordering
+    assert res7["cv_mv_permutation"]["max_first_action_perm_diff"] < 1e-5
+    # Exact authority-drop shadow gating
+    assert res7["authority_drop"]["auth_drop_blocked_exact"] is True
+    # All 4 interventions + 4 edge diagnostics present and finite
+    for key in (
+        "clause_swap",
+        "cv_mv_permutation",
+        "valve_coord_inversion",
+        "no_drop_supply",
+        "both_strict_infeasible",
+        "supply_recovery",
+        "authority_drop",
+        "calm_unidentifiable",
+    ):
+        assert key in res7
+
+    # 4. CLI parser accepts priority-allocation-audit cleanly
+    parsed = build_parser().parse_args(["priority-allocation-audit", "--actor", "dummy.pt", "--steps", "28"])
+    assert parsed.command == "priority-allocation-audit" and parsed.steps == 28
+
+
+
 
 
 

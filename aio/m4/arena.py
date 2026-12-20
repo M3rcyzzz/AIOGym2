@@ -1729,14 +1729,17 @@ class CrossLoopHeaderEnv:
         device: Any = "cpu",
         steps: int = 48,
         archive_k: Optional[int] = None,
-        work_order: str = "mixed",
+        work_order: Any = "mixed",
         cv_price: float = 0.0,
     ) -> None:
         if int(b) < 1 or int(n_branches) < 2 or int(steps) < 8:
             raise ValueError("CrossLoopHeaderEnv requires b >= 1, n_branches >= 2, steps >= 8")
-        wo = str(work_order).strip().lower()
-        if wo not in WORK_ORDER_MODES:
-            raise ValueError(f"work_order must be one of {WORK_ORDER_MODES}, got {work_order!r}")
+        if isinstance(work_order, str):
+            wo = str(work_order).strip().lower()
+            if wo not in WORK_ORDER_MODES:
+                raise ValueError(f"work_order must be one of {WORK_ORDER_MODES}, got {work_order!r}")
+        else:
+            wo = "custom"
         self.work_order_mode = wo
         win = int(cfg.window)
         k_arc = max(1, int(getattr(cfg, "archive", 1))) if archive_k is None else int(archive_k)
@@ -1797,23 +1800,58 @@ class CrossLoopHeaderEnv:
         pr[:, :, :, 2] = 1.0  # confirmed zeros on all non-adjacent sparse edges
         self.prior = pr
 
+        wo_in = bool(getattr(cfg, "work_order_input", False))
         if wo == "strict_delivery":
-            self.strict_delivery = torch.ones(self.b, device=dev, dtype=torch.bool)
+            self.strict_delivery_cv = torch.ones((self.b, self.c_ctrl), device=dev, dtype=torch.bool)
         elif wo == "soft_tradeoff":
-            self.strict_delivery = torch.zeros(self.b, device=dev, dtype=torch.bool)
+            self.strict_delivery_cv = torch.zeros((self.b, self.c_ctrl), device=dev, dtype=torch.bool)
+        elif wo == "custom":
+            t_wo = torch.as_tensor(work_order, device=dev, dtype=torch.bool)
+            if t_wo.ndim == 1 and t_wo.shape[0] == self.c_ctrl:
+                self.strict_delivery_cv = t_wo[None, :].expand(self.b, self.c_ctrl).clone()
+            elif t_wo.ndim == 2 and t_wo.shape == (self.b, self.c_ctrl):
+                self.strict_delivery_cv = t_wo.clone()
+            else:
+                raise ValueError(
+                    f"Explicit per-CV work_order must have shape ({self.c_ctrl},) or ({self.b}, {self.c_ctrl}), got {tuple(t_wo.shape)}"
+                )
         else:
-            # Separate sub-generator preserves exact plant RNG stream across work-order modes (#482).
-            g_ord = torch.Generator(device=dev).manual_seed(int(seed) ^ 0x51A70482)
-            self.strict_delivery = torch.rand(self.b, generator=g_ord, device=dev) < 0.5
+            # Separate sub-generator preserves exact plant RNG stream across work-order modes (#482/#488).
+            g_ord = torch.Generator(device=dev).manual_seed((int(seed) ^ 0x51A70482) & ((1 << 63) - 1))
+            if wo_in and self.c_ctrl > 1:
+                # 25% all-soft, 50% within-unit selective per-CV strict subset, 25% all-strict (#488).
+                u_mode = torch.rand(self.b, generator=g_ord, device=dev)
+                scores = torch.rand((self.b, self.c_ctrl), generator=g_ord, device=dev)
+                ranks = torch.argsort(scores, dim=1)
+                k_sel = torch.randint(1, self.c_ctrl, (self.b,), generator=g_ord, device=dev)
+                pos = torch.arange(self.c_ctrl, device=dev)[None, :].expand(self.b, self.c_ctrl)
+                sel_cv = torch.zeros((self.b, self.c_ctrl), device=dev, dtype=torch.bool)
+                sel_cv.scatter_(1, ranks, pos < k_sel[:, None])
+                all_strict = u_mode >= 0.75
+                mixed_unit = (u_mode >= 0.25) & (u_mode < 0.75)
+                self.strict_delivery_cv = torch.where(
+                    all_strict[:, None],
+                    torch.ones((self.b, self.c_ctrl), device=dev, dtype=torch.bool),
+                    torch.where(
+                        mixed_unit[:, None],
+                        sel_cv,
+                        torch.zeros((self.b, self.c_ctrl), device=dev, dtype=torch.bool),
+                    ),
+                )
+            else:
+                unit_strict = torch.rand(self.b, generator=g_ord, device=dev) < 0.5
+                self.strict_delivery_cv = unit_strict[:, None].expand(self.b, self.c_ctrl).clone()
+        self.strict_delivery = self.strict_delivery_cv.all(dim=1)
+        self.strict_delivery_any = self.strict_delivery_cv.any(dim=1)
 
         z_c = z(self.b, self.c_ctrl)
         z_d = z(self.b, 1)
         z_m = z(self.b, self.m)
         p_cv = z_c + float(cv_price)
-        strict_col = self.strict_delivery.float()[:, None].expand(-1, self.c_ctrl)
-        # Column 5 is ALWAYS linear economic price; dedicated column 6 exposes strict_band
-        # strictly when `cfg.work_order_input=True` (F_SPEC_V2=7), never colliding with price (#486).
-        if bool(getattr(cfg, "work_order_input", False)):
+        strict_col = self.strict_delivery_cv.float()
+        # Column 5 is ALWAYS linear economic price; dedicated column 6 exposes per-CV strict_band
+        # strictly when `cfg.work_order_input=True` (F_SPEC_V2=7), never colliding with price (#486/#488).
+        if wo_in:
             cv_spec = torch.stack((z_c - 1.0, z_c + 1.0, z_c + 0.02, z_c + 1.0, z_c, p_cv, strict_col), dim=-1)
             dv_spec = torch.stack((z_d - 1.0, z_d + 1.0, z_d + 0.05, z_d, z_d, z_d, z_d), dim=-1)
             mv_spec = torch.stack((z_m - 1.0, z_m + 1.0, self.rate, z_m + 0.02, z_m, z_m, z_m), dim=-1)
@@ -1932,14 +1970,19 @@ class CrossLoopHeaderEnv:
         oob_any = (y_next.abs() > tol + 1e-7).any(dim=1)
         peak_viol = (y_next.abs() - 1.0).relu().amax(dim=1)
         any_trip = (y_next.abs() > 2.0).any(dim=1)
-        # Strict delivery surcharge applies ONLY when the visible work-order clause requires
-        # mandatory delivery (`spec_cv[..., 5] == 1.0`) AND the unit is identifiable and arrived
-        # in-band at handover (#482). Never escalates product-band excursion into a plant trip.
-        strict_enforced = (self.strict_delivery & self.has_archive_pulse & self.started_in_band).float()
-        strict_pen = strict_enforced * (
-            0.04 * oob_any.float()
-            + 20.0 * oob_excess.mean(dim=1)
-            + 200.0 * oob_excess.square().mean(dim=1)
+        # Per-CV strict delivery surcharge applies ONLY to designated strict CVs (`spec_cv[..., 6] == 1.0`)
+        # when the unit is identifiable and arrived in-band at handover (#482/#488). Soft CVs retain
+        # normal tracking/OOB/hard-limit loss; product-band excursion never escalates into a plant trip.
+        enforced_cv = self.strict_delivery_cv & (self.has_archive_pulse & self.started_in_band)[:, None]
+        has_strict_cv = enforced_cv.any(dim=1).float()
+        enforced_f = enforced_cv.float()
+        strict_denom = enforced_f.sum(dim=1).clamp_min(1.0)
+        strict_oob_any = ((y_next.abs() > tol + 1e-7) & enforced_cv).any(dim=1).float()
+        strict_oob_ex = oob_excess * enforced_f
+        strict_pen = has_strict_cv * (
+            0.04 * strict_oob_any
+            + 20.0 * strict_oob_ex.sum(dim=1) / strict_denom
+            + 200.0 * strict_oob_ex.square().sum(dim=1) / strict_denom
         )
         op_term = (
             y_next.square().mean(dim=1)
@@ -2729,6 +2772,7 @@ def build_env(
             prior=init_prior,
             stress=bool(desc.get("stress", False)),
             archive_k=k_arc,
+            work_order=desc.get("work_order", "mixed"),
         )
         if req_prior == "primary_only":
             _apply_primary_only_prior(env, family)

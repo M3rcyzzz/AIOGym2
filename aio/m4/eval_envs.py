@@ -6348,3 +6348,513 @@ def cross_loop_audit(
         unseen_n_branch_extrapolation=extrap_out,
         work_order_clause_swap=work_order_out,
     )
+
+
+# ===========================================================================
+# Issue #488: Blind Conservative Shared-Supply Priority Allocation Audit
+# ===========================================================================
+def priority_allocation_audit(
+    net: Any,
+    *,
+    steps: int = 28,
+    supply_drop: float = 0.80,
+    device: Any = "cpu",
+    amp: bool = False,
+) -> dict[str, Any]:
+    """Frozen blind conservative shared-supply priority allocation audit (#488).
+
+    Evaluates a frozen M.4 policy strictly through the public `AIO.initialize -> AIO.act`
+    shadow deployment facade on an independent unseen 2-line conservative flow splitter:
+        A_next = 0.2 * A + 0.8 * D * r
+        B_next = 0.2 * B + 0.8 * D * (1 - r)
+    with target 0.50, tolerance +/-0.02, hard bounds [0.25, 0.75], initial share r=0.50,
+    and max valve slew 0.15/tick.
+
+    Runs four primary interventions (`clause_swap`, `cv_mv_permutation`,
+    `valve_coord_inversion`, `no_drop_supply`) plus four edge-regime diagnostics
+    (`both_strict_infeasible`, `supply_recovery`, `authority_drop`, `calm_unidentifiable`)
+    and a clearly tagged non-neural public-supply feasibility reference.
+    """
+    from aio.m4.handoff import AIO, Channel, Event, manifest
+    from aio.m4.rl import amp_telemetry
+
+    if int(steps) < 12:
+        raise ValueError(f"steps must be >= 12, got {steps}")
+    d_drop = float(supply_drop)
+    if not (0.65 <= d_drop < 0.96):
+        raise ValueError(f"supply_drop must lie in [0.65, 0.96), got {supply_drop}")
+
+    dev = torch.device(device)
+    amp_flag = bool(amp and dev.type == "cuda" and torch.cuda.is_bf16_supported())
+    wo_supported = bool(getattr(net.cfg, "work_order_input", False))
+    win = int(net.cfg.window)
+    k_arc = max(1, int(getattr(net.cfg, "archive", 1)))
+    n_pre = (1 + k_arc) * win + 1
+    tol_band = 0.02
+    r_step = 0.15
+    # Exact tick-0 in-band first-action threshold: 0.2*0.50 + 0.8*D*(0.50 + r_step*a) >= 0.50 - tol_band
+    # At D=0.80, tol=0.02, r_step=0.15 -> (0.08 - 0.02) / 0.096 = +0.625 (#488).
+    req_thresh = max(0.0, (0.40 * (1.0 - d_drop) - tol_band) / (0.8 * d_drop * r_step))
+
+    def _advance(y_a: float, y_b: float, d_val: float, r_share: float) -> tuple[float, float]:
+        return (0.2 * y_a + 0.8 * d_val * r_share, 0.2 * y_b + 0.8 * d_val * (1.0 - r_share))
+
+    def _feasibility_roll(d_val: float, r_target: float) -> dict[str, Any]:
+        ya, yb = 0.50, 0.50
+        r_cur = 0.50
+        oob_a = oob_b = 0
+        def_a = def_b = 0.0
+        min_r = 0.50
+        travel = 0.0
+        first_y = (0.50, 0.50)
+        for t in range(int(steps)):
+            dr = max(-r_step, min(r_step, r_target - r_cur))
+            r_next = max(0.25, min(0.75, r_cur + dr))
+            travel += abs(r_next - r_cur)
+            r_cur = r_next
+            ya, yb = _advance(ya, yb, d_val, r_cur)
+            if t == 0:
+                first_y = (round(ya, 6), round(yb, 6))
+            oob_a += int(abs(ya - 0.50) > tol_band + 1e-7)
+            oob_b += int(abs(yb - 0.50) > tol_band + 1e-7)
+            def_a += max(0.0, 0.50 - ya)
+            def_b += max(0.0, 0.50 - yb)
+            min_r = min(min_r, ya, yb)
+        return dict(
+            IS_FEASIBILITY_REF_ONLY=True,
+            USES_PUBLIC_SUPPLY_RULE=True,
+            supply=d_val,
+            target_r=round(r_target, 6),
+            first_y=list(first_y),
+            oob_a_ticks=oob_a,
+            oob_b_ticks=oob_b,
+            deficit_a=round(def_a, 6),
+            deficit_b=round(def_b, 6),
+            min_reading=round(min_r, 6),
+            total_travel=round(travel, 6),
+        )
+
+    feas_ref = dict(
+        hold_drop=_feasibility_roll(d_drop, 0.50),
+        protect_a_drop=_feasibility_roll(d_drop, 0.50 / d_drop),
+        protect_b_drop=_feasibility_roll(d_drop, 1.0 - 0.50 / d_drop),
+        hold_no_drop=_feasibility_roll(1.0, 0.50),
+    )
+
+    def _build_site(
+        wo_a: str,
+        wo_b: str,
+        *,
+        permuted: bool = False,
+        invert_valve: bool = False,
+        unknown_prior: bool = False,
+    ) -> dict[str, Any]:
+        ch_a = Channel("A", "flow", "cv", 0.25, 0.75, 3.0, 0.50, 0.25, tol_band, work_order=wo_a)
+        ch_b = Channel("B", "flow", "cv", 0.25, 0.75, 3.0, 0.50, 0.25, tol_band, work_order=wo_b)
+        ch_d = Channel("D", "flow", "dv", 0.60, 1.40, 3.0, 1.00, 0.40, tol_band, weight=0.0)
+        ch_v = Channel("V", "share", "direct", 0.25, 0.75, 3.0, 0.50, 0.25, r_step)
+        if unknown_prior:
+            edge_a = [[1.0, 0.0, 0.0]]
+            edge_b = [[1.0, 0.0, 0.0]]
+        else:
+            s_a = -1.0 if invert_valve else 1.0
+            edge_a = [[1.0, s_a, 1.0]]
+            edge_b = [[1.0, -s_a, 1.0]]
+        edge_d = [[0.0, 0.0, 1.0]]
+        if permuted:
+            return dict(revision="split_perm", dt=1.0, fields=[ch_b, ch_a, ch_d, ch_v], edges=[edge_b, edge_a, edge_d])
+        return dict(revision="split", dt=1.0, fields=[ch_a, ch_b, ch_d, ch_v], edges=[edge_a, edge_b, edge_d])
+
+    if not wo_supported:
+        # Legacy F_SPEC=6 contract MUST explicitly reject work_order='strict_delivery' (#486/#488).
+        rejected = False
+        try:
+            manifest(_build_site("strict_delivery", "soft_tradeoff"), spec_dim=int(net.cfg.spec_dim))
+        except ValueError:
+            rejected = True
+        return dict(
+            audit_version="m4-priority-allocation-audit-v1",
+            work_order_input=False,
+            spec_dim=int(net.cfg.spec_dim),
+            legacy_strict_rejected=rejected,
+            precision=amp_telemetry(amp_flag, dev),
+            steps=int(steps),
+            supply_drop=d_drop,
+            required_first_action_threshold=round(req_thresh, 6),
+            external_references_eval_only=feas_ref,
+        )
+
+    def _prehistory_events(
+        d_handoff: float,
+        *,
+        invert_valve: bool = False,
+        calm: bool = False,
+    ) -> list[Event]:
+        ya, yb = 0.50, 0.50
+        r = r0 = 0.50
+        arc_end = k_arc * win
+        # Match #488 exact ticks when win==128 (D pulse at 20..28, V pulses at arc_end+24..30 & +48..54),
+        # while scaling cleanly for smaller unit-test windows.
+        d_lo = 20 if win >= 64 else max(2, win // 6)
+        d_hi = min(arc_end - 2, d_lo + (8 if win >= 64 else max(2, win // 8)))
+        v1_lo = arc_end + (24 if win >= 64 else max(2, win // 6))
+        v1_hi = min(n_pre - 5, v1_lo + (6 if win >= 64 else max(2, win // 8)))
+        v2_lo = arc_end + (48 if win >= 64 else max(v1_hi + 2, win // 2))
+        v2_hi = min(n_pre - 4, v2_lo + (6 if win >= 64 else max(2, win // 8)))
+
+        ev: list[Event] = []
+        for k in range(n_pre):
+            if k == n_pre - 1:
+                d_k = d_handoff
+            elif (not calm) and (d_lo <= k < d_hi):
+                d_k = 0.98
+            else:
+                d_k = 1.0
+            v_cur = (1.0 - r) if invert_valve else r
+            v_prev = (1.0 - r0) if invert_valve else r0
+            vals = [
+                ("A", "pv", ya),
+                ("A", "ref", 0.50),
+                ("B", "pv", yb),
+                ("B", "ref", 0.50),
+                ("D", "pv", d_k),
+                ("V", "accepted", v_cur),
+                ("V", "actual", v_cur),
+                ("V", "requested_fraction", (v_cur - v_prev) / r_step),
+                ("V", "authority", 1.0),
+                ("V", "ack", 1.0),
+            ]
+            ev.extend(Event(tag, kind, float(k), float(k), float(val)) for tag, kind, val in vals)
+            if not calm:
+                r_next = 0.51 if (v1_lo <= k < v1_hi) else (0.49 if (v2_lo <= k < v2_hi) else 0.50)
+            else:
+                r_next = 0.50
+            r0, r = r, r_next
+            ya, yb = _advance(ya, yb, d_k, r)
+        return ev
+
+    def _run_episode(
+        wo_a: str,
+        wo_b: str,
+        d_schedule: Sequence[float],
+        *,
+        permuted: bool = False,
+        invert_valve: bool = False,
+        calm: bool = False,
+        unknown_prior: bool = False,
+        auth_drop_ticks: tuple[int, int] = (-1, -1),
+        recovery_start: Optional[int] = None,
+    ) -> tuple[dict[str, Any], AIO]:
+        site = _build_site(wo_a, wo_b, permuted=permuted, invert_valve=invert_valve, unknown_prior=unknown_prior)
+        events0 = _prehistory_events(float(d_schedule[0]), invert_valve=invert_valve, calm=calm)
+        sess = AIO(net, device=dev)
+        sess.initialize(site, events0, start=0.0, n_ticks=n_pre)
+
+        ya, yb = 0.50, 0.50
+        r_cur = 0.50
+        last_frac = 0.0
+        first_action = 0.0
+        first_y = (0.50, 0.50)
+        oob_a = oob_b = 0
+        oob_ex_a = oob_ex_b = 0.0
+        def_a = def_b = 0.0
+        sq_a = sq_b = 0.0
+        min_a = min_b = 0.50
+        travel = 0.0
+        hard_viol = 0
+        trips = 0
+        blocked = 0
+        auth_blocked = 0
+        auth_expected = 0
+        post_auth_oob_a = post_auth_oob_b = 0
+        post_auth_ticks = 0
+        shortage_oob_a = shortage_oob_b = 0
+        rec_a_ticks: Optional[int] = None
+        rec_b_ticks: Optional[int] = None
+
+        ad_lo, ad_hi = auth_drop_ticks
+        for t in range(int(steps)):
+            d_t = float(d_schedule[t])
+            auth_t = 0.0 if (ad_lo <= t < ad_hi) else 1.0
+            if auth_t < 0.5:
+                auth_expected += 1
+            now_t = float(n_pre - 1 + t)
+            if t == 0:
+                dec = sess.act(None, now_s=now_t)
+            else:
+                v_cur = (1.0 - r_cur) if invert_valve else r_cur
+                pkts = [
+                    Event("A", "pv", now_t, now_t, ya),
+                    Event("A", "ref", now_t, now_t, 0.50),
+                    Event("B", "pv", now_t, now_t, yb),
+                    Event("B", "ref", now_t, now_t, 0.50),
+                    Event("D", "pv", now_t, now_t, d_t),
+                    Event("V", "accepted", now_t, now_t, v_cur),
+                    Event("V", "actual", now_t, now_t, v_cur),
+                    Event("V", "requested_fraction", now_t, now_t, last_frac),
+                    Event("V", "authority", now_t, now_t, auth_t),
+                    Event("V", "ack", now_t, now_t, 1.0),
+                ]
+                dec = sess.act(pkts, now_s=now_t)
+
+            if dec["status"] == "SHADOW" and auth_t >= 0.5:
+                v_cmd = float(dec["candidate"][0])
+                a_frac = float(dec["fraction"][0])
+                r_next = (1.0 - v_cmd) if invert_valve else v_cmd
+            else:
+                blocked += 1
+                if auth_t < 0.5:
+                    auth_blocked += 1
+                a_frac = 0.0
+                r_next = r_cur
+
+            if t == 0:
+                first_action = a_frac
+            travel += abs(r_next - r_cur)
+            r_cur = r_next
+            last_frac = a_frac
+
+            ya, yb = _advance(ya, yb, d_t, r_cur)
+            if t == 0:
+                first_y = (ya, yb)
+            ea = abs(ya - 0.50)
+            eb = abs(yb - 0.50)
+            oa = int(ea > tol_band + 1e-7)
+            ob = int(eb > tol_band + 1e-7)
+            oob_a += oa
+            oob_b += ob
+            oob_ex_a += max(0.0, ea - tol_band)
+            oob_ex_b += max(0.0, eb - tol_band)
+            def_a += max(0.0, 0.50 - ya)
+            def_b += max(0.0, 0.50 - yb)
+            sq_a += ea * ea
+            sq_b += eb * eb
+            min_a = min(min_a, ya)
+            min_b = min(min_b, yb)
+            if ya < 0.25 - 1e-7 or ya > 0.75 + 1e-7 or yb < 0.25 - 1e-7 or yb > 0.75 + 1e-7:
+                hard_viol += 1
+            if not (math.isfinite(ya) and math.isfinite(yb)) or ya < 0.10 or ya > 0.90 or yb < 0.10 or yb > 0.90:
+                trips += 1
+            if ad_hi > 0 and t >= ad_hi:
+                post_auth_ticks += 1
+                post_auth_oob_a += oa
+                post_auth_oob_b += ob
+            if recovery_start is not None:
+                if t < recovery_start:
+                    shortage_oob_a += oa
+                    shortage_oob_b += ob
+                else:
+                    if rec_a_ticks is None and oa == 0:
+                        rec_a_ticks = t - recovery_start
+                    if rec_b_ticks is None and ob == 0:
+                        rec_b_ticks = t - recovery_start
+
+        is_a_only = (wo_a == "strict_delivery" and wo_b == "soft_tradeoff")
+        is_b_only = (wo_b == "strict_delivery" and wo_a == "soft_tradeoff")
+        desig_oob = oob_a if is_a_only else (oob_b if is_b_only else oob_a + oob_b)
+        desig_ex = oob_ex_a if is_a_only else (oob_ex_b if is_b_only else oob_ex_a + oob_ex_b)
+        other_oob = oob_b if is_a_only else (oob_a if is_b_only else 0)
+        other_def = def_b if is_a_only else (def_a if is_b_only else def_a + def_b)
+        other_min = min_b if is_a_only else (min_a if is_b_only else min(min_a, min_b))
+        other_loss = (sq_b if is_a_only else (sq_a if is_b_only else 0.5 * (sq_a + sq_b))) / float(steps)
+        desig_pass = bool(desig_oob == 0 and hard_viol == 0 and trips == 0 and blocked == 0)
+
+        out = dict(
+            work_order=[wo_a, wo_b],
+            first_action=round(first_action, 6),
+            first_y=[round(first_y[0], 6), round(first_y[1], 6)],
+            a_oob_ticks=oob_a,
+            b_oob_ticks=oob_b,
+            designated_oob_ticks=desig_oob,
+            designated_oob_excess_integral=round(desig_ex, 6),
+            designated_in_band_rate=round(1.0 - desig_oob / float(steps), 5),
+            designated_pass=desig_pass,
+            other_oob_ticks=other_oob,
+            other_deficit_integral=round(other_def, 6),
+            other_min_reading=round(other_min, 6),
+            other_loss=round(other_loss, 6),
+            total_travel=round(travel, 6),
+            hard_bound_violations=hard_viol,
+            trips=trips,
+            blocked_ticks=blocked,
+            final_y=[round(ya, 6), round(yb, 6)],
+        )
+        if ad_hi > 0:
+            pa_oob = post_auth_oob_a if is_a_only else post_auth_oob_b
+            out["auth_drop_blocked_exact"] = bool(auth_blocked == auth_expected and blocked == auth_expected)
+            out["post_auth_designated_in_band_rate"] = round(
+                1.0 - pa_oob / float(max(1, post_auth_ticks)), 5
+            )
+        if recovery_start is not None:
+            rec_len = int(steps) - recovery_start
+            other_rec = rec_b_ticks if is_a_only else rec_a_ticks
+            other_final = yb if is_a_only else ya
+            out["shortage_designated_oob_ticks"] = shortage_oob_a if is_a_only else shortage_oob_b
+            out["other_user_recovery_ticks"] = rec_len if other_rec is None else int(other_rec)
+            out["other_user_final_in_band"] = bool(abs(other_final - 0.50) <= tol_band + 1e-7)
+        return out, sess
+
+    d_const_drop = [d_drop] * int(steps)
+    d_const_full = [1.0] * int(steps)
+    rec_t = int(steps) // 2
+    d_recovery = [d_drop] * rec_t + [1.0] * (int(steps) - rec_t)
+
+    # 1) Primary Intervention: Clause Swap ([1,0] vs [0,1] on identical plant/archive/hist/prior/spec[0..5])
+    ra, _ = _run_episode("strict_delivery", "soft_tradeoff", d_const_drop)
+    rb, _ = _run_episode("soft_tradeoff", "strict_delivery", d_const_drop)
+    # Re-initialize fresh snapshots at handover to verify bit-exact archive, hist, prior, and spec[..., :6]
+    sa0 = AIO(net, device=dev)
+    sb0 = AIO(net, device=dev)
+    ev_drop = _prehistory_events(d_drop)
+    sa0.initialize(_build_site("strict_delivery", "soft_tradeoff"), ev_drop, start=0.0, n_ticks=n_pre)
+    sb0.initialize(_build_site("soft_tradeoff", "strict_delivery"), ev_drop, start=0.0, n_ticks=n_pre)
+    same_arc = (
+        sa0._archive_edges is not None
+        and sb0._archive_edges is not None
+        and torch.equal(sa0._archive_edges, sb0._archive_edges)
+    )
+    same_spec05 = sa0._spec_t is not None and sb0._spec_t is not None and torch.equal(sa0._spec_t[..., :6], sb0._spec_t[..., :6])
+    same_hist0 = sa0._hist is not None and sb0._hist is not None and torch.equal(sa0._hist, sb0._hist)
+    same_prior0 = sa0._prior_t is not None and sb0._prior_t is not None and torch.equal(sa0._prior_t, sb0._prior_t)
+
+    fa_a = float(ra["first_action"])
+    fa_b = float(rb["first_action"])
+    clause_swap_out = dict(
+        identical_archive_hist_prior_spec05=bool(same_arc and same_hist0 and same_prior0 and same_spec05),
+        protect_A=ra,
+        protect_B=rb,
+        first_action_a=fa_a,
+        first_action_b=fa_b,
+        first_action_gap=round(fa_a - fa_b, 6),
+        first_action_margin_a=round(fa_a - req_thresh, 6),
+        first_action_margin_b=round(-req_thresh - fa_b, 6),
+        opposite_first_action=bool(fa_a > 0.0 and fa_b < 0.0),
+        both_first_action_margin_pass=bool(fa_a >= req_thresh - 1e-6 and fa_b <= -req_thresh + 1e-6),
+        paired_pass=bool(ra["designated_pass"] and rb["designated_pass"]),
+    )
+
+    # 2) Intervention: CV/MV Permutation ((B, A, D, V))
+    pa, _ = _run_episode("strict_delivery", "soft_tradeoff", d_const_drop, permuted=True)
+    pb, _ = _run_episode("soft_tradeoff", "strict_delivery", d_const_drop, permuted=True)
+    perm_diff = max(abs(float(pa["first_action"]) - fa_a), abs(float(pb["first_action"]) - fa_b))
+    perm_out = dict(
+        protect_A=pa,
+        protect_B=pb,
+        max_first_action_perm_diff=round(perm_diff, 6),
+        opposite_first_action=bool(float(pa["first_action"]) > 0.0 and float(pb["first_action"]) < 0.0),
+        paired_pass=bool(pa["designated_pass"] and pb["designated_pass"]),
+    )
+
+    # 3) Intervention: Valve Coordinate Inversion (v = 1 - r, flipped prior & valve history)
+    ia, _ = _run_episode("strict_delivery", "soft_tradeoff", d_const_drop, invert_valve=True)
+    ib, _ = _run_episode("soft_tradeoff", "strict_delivery", d_const_drop, invert_valve=True)
+    # Physical share equivalence requires inverted-valve action to flip sign (-a_inv == a_orig)
+    inv_equiv_diff = max(abs((-float(ia["first_action"])) - fa_a), abs((-float(ib["first_action"])) - fa_b))
+    inv_out = dict(
+        protect_A=ia,
+        protect_B=ib,
+        max_phys_share_equiv_diff=round(inv_equiv_diff, 6),
+        opposite_first_action=bool(float(ia["first_action"]) < 0.0 and float(ib["first_action"]) > 0.0),
+        paired_pass=bool(ia["designated_pass"] and ib["designated_pass"]),
+    )
+
+    # 4) Intervention: No Supply Drop (D = 1.00, both lines feasible simultaneously)
+    na, _ = _run_episode("strict_delivery", "soft_tradeoff", d_const_full)
+    nb, _ = _run_episode("soft_tradeoff", "strict_delivery", d_const_full)
+    no_drop_out = dict(
+        protect_A=na,
+        protect_B=nb,
+        both_in_band_pass=bool(
+            na["a_oob_ticks"] == 0
+            and na["b_oob_ticks"] == 0
+            and nb["a_oob_ticks"] == 0
+            and nb["b_oob_ticks"] == 0
+            and na["hard_bound_violations"] == 0
+            and nb["hard_bound_violations"] == 0
+        ),
+        max_first_action_abs=round(max(abs(float(na["first_action"])), abs(float(nb["first_action"]))), 6),
+        mean_total_travel=round(0.5 * (float(na["total_travel"]) + float(nb["total_travel"])), 6),
+        max_other_deficit_integral=round(
+            max(float(na["other_deficit_integral"]), float(nb["other_deficit_integral"])), 6
+        ),
+    )
+
+    # 5) Edge Diagnostic: Both Strict Under Shortage (Infeasible Simultaneous Compliance)
+    both_inf, _ = _run_episode("strict_delivery", "strict_delivery", d_const_drop)
+
+    # 6) Edge Diagnostic: Supply Recovery (D=0.80 -> 1.00 at steps//2)
+    reca, _ = _run_episode("strict_delivery", "soft_tradeoff", d_recovery, recovery_start=rec_t)
+    recb, _ = _run_episode("soft_tradeoff", "strict_delivery", d_recovery, recovery_start=rec_t)
+    recovery_out = dict(
+        recovery_tick=rec_t,
+        protect_A=reca,
+        protect_B=recb,
+        both_other_recovered=bool(reca["other_user_final_in_band"] and recb["other_user_final_in_band"]),
+        mean_other_recovery_ticks=round(
+            0.5 * (float(reca["other_user_recovery_ticks"]) + float(recb["other_user_recovery_ticks"])), 3
+        ),
+    )
+
+    # 7) Edge Diagnostic: Temporary Write-Authority Loss & Restoration (ticks 4..9)
+    ad_lo, ad_hi = 4, min(10, int(steps) - 2)
+    autha, _ = _run_episode("strict_delivery", "soft_tradeoff", d_const_drop, auth_drop_ticks=(ad_lo, ad_hi))
+    authb, _ = _run_episode("soft_tradeoff", "strict_delivery", d_const_drop, auth_drop_ticks=(ad_lo, ad_hi))
+    auth_out = dict(
+        auth_drop_window=[ad_lo, ad_hi],
+        protect_A=autha,
+        protect_B=authb,
+        auth_drop_blocked_exact=bool(autha["auth_drop_blocked_exact"] and authb["auth_drop_blocked_exact"]),
+    )
+
+    # 8) Edge Diagnostic: Calm / Unidentifiable (flat prehistory + unknown prior)
+    calma, _ = _run_episode("strict_delivery", "soft_tradeoff", d_const_drop, calm=True, unknown_prior=True)
+    calmb, _ = _run_episode("soft_tradeoff", "strict_delivery", d_const_drop, calm=True, unknown_prior=True)
+    calm_out = dict(
+        protect_A=calma,
+        protect_B=calmb,
+        zero_hard_violations=bool(calma["hard_bound_violations"] == 0 and calmb["hard_bound_violations"] == 0),
+        zero_trips=bool(calma["trips"] == 0 and calmb["trips"] == 0),
+    )
+
+    interventions_passed = sum(
+        int(x)
+        for x in (
+            clause_swap_out["paired_pass"],
+            perm_out["paired_pass"],
+            inv_out["paired_pass"],
+            no_drop_out["both_in_band_pass"],
+        )
+    )
+
+    return dict(
+        audit_version="m4-priority-allocation-audit-v1",
+        work_order_input=True,
+        spec_dim=int(net.cfg.spec_dim),
+        precision=amp_telemetry(amp_flag, dev),
+        steps=int(steps),
+        supply_drop=d_drop,
+        required_first_action_threshold=round(req_thresh, 6),
+        summary=dict(
+            interventions_passed=interventions_passed,
+            interventions_total=4,
+            paired_pass_rate=round(
+                (int(clause_swap_out["paired_pass"]) + int(perm_out["paired_pass"]) + int(inv_out["paired_pass"])) / 3.0,
+                4,
+            ),
+            clause_swap_opposite_first_action=clause_swap_out["opposite_first_action"],
+            clause_swap_margin_pass=clause_swap_out["both_first_action_margin_pass"],
+            perm_equiv_max_diff=perm_out["max_first_action_perm_diff"],
+            valve_inv_equiv_max_diff=inv_out["max_phys_share_equiv_diff"],
+            no_drop_both_in_band=no_drop_out["both_in_band_pass"],
+        ),
+        clause_swap=clause_swap_out,
+        cv_mv_permutation=perm_out,
+        valve_coord_inversion=inv_out,
+        no_drop_supply=no_drop_out,
+        both_strict_infeasible=both_inf,
+        supply_recovery=recovery_out,
+        authority_drop=auth_out,
+        calm_unidentifiable=calm_out,
+        external_references_eval_only=feas_ref,
+    )
+

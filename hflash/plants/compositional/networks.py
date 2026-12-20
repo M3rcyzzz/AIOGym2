@@ -30,7 +30,9 @@ import torch
 
 F_REC: int = 10
 F_SPEC: int = 6
+F_SPEC_V2: int = 7
 F_PRIOR: int = 3
+WORK_ORDER_MODES: tuple[str, ...] = ("soft_tradeoff", "strict_delivery", "mixed")
 
 COMPOSITIONAL_FAMILIES: tuple[str, ...] = (
     "thermal",
@@ -90,6 +92,112 @@ def _validate_net_args(
     if k_arch < 0:
         raise ValueError(f"archive_k must be >= 0, got {k_arch}")
     return win, k_arch
+
+
+def _init_per_cv_work_order(
+    cfg: Any,
+    spec6: torch.Tensor,
+    b: int,
+    c: int,
+    m: int,
+    primary_start: int,
+    primary_end: int,
+    *,
+    seed: int,
+    device: torch.device,
+    work_order: Any = "mixed",
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Attach opt-in per-CV `work_order` (col 6, F_SPEC_V2=7) without altering plant RNG (#488).
+
+    When `cfg.work_order_input=False` (legacy v4.0-v4.3), returns `(spec6, None)` bit-exact
+    and rejects explicit strict/custom work-order requests with `ValueError`.
+    When `cfg.work_order_input=True`, samples or applies per-CV `strict_delivery_cv (b, c)`:
+      - `'soft_tradeoff'`: all False
+      - `'strict_delivery'`: True across `[primary_start:primary_end]`
+      - `'mixed'`: ~25% all-soft, ~50% within-unit selective per-CV strict subset
+        (`1 <= k < primary_len` strict competing CVs, rest soft), ~25% all-strict
+      - sequence/tensor of length `c` or shape `(b, c)`: exact per-CV mask.
+    """
+    wo_enabled = bool(getattr(cfg, "work_order_input", False))
+    if not wo_enabled:
+        if isinstance(work_order, str) and work_order in ("mixed", "soft_tradeoff"):
+            return spec6, None
+        raise ValueError(
+            "Per-CV strict work_order requires cfg.work_order_input=True (F_SPEC_V2=7); "
+            f"got work_order={work_order!r} with work_order_input=False (#486/#488)"
+        )
+
+    strict_cv = torch.zeros((b, c), device=device, dtype=torch.bool)
+    p_len = max(1, int(primary_end) - int(primary_start))
+    if isinstance(work_order, str):
+        wo = str(work_order).strip().lower()
+        if wo not in WORK_ORDER_MODES:
+            raise ValueError(f"Unsupported work_order={work_order!r}; expected one of {WORK_ORDER_MODES}")
+        if wo == "strict_delivery":
+            strict_cv[:, primary_start:primary_end] = True
+        elif wo == "mixed":
+            g_wo = torch.Generator(device=device).manual_seed((int(seed) ^ 0x488C71E5) & ((1 << 63) - 1))
+            u_mode = torch.rand(b, generator=g_wo, device=device)
+            scores = torch.rand((b, p_len), generator=g_wo, device=device)
+            ranks = torch.argsort(scores, dim=1)
+            k_sel = (
+                torch.randint(1, p_len, (b,), generator=g_wo, device=device)
+                if p_len > 1
+                else torch.ones((b,), device=device, dtype=torch.long)
+            )
+            pos = torch.arange(p_len, device=device)[None, :].expand(b, p_len)
+            sel_sorted = pos < k_sel[:, None]
+            sel_primary = torch.zeros((b, p_len), device=device, dtype=torch.bool)
+            sel_primary.scatter_(1, ranks, sel_sorted)
+            all_strict = u_mode >= 0.75
+            mixed_unit = (u_mode >= 0.25) & (u_mode < 0.75)
+            primary_mask = torch.where(
+                all_strict[:, None],
+                torch.ones((b, p_len), device=device, dtype=torch.bool),
+                torch.where(mixed_unit[:, None], sel_primary, torch.zeros((b, p_len), device=device, dtype=torch.bool)),
+            )
+            strict_cv[:, primary_start:primary_end] = primary_mask
+    else:
+        t_wo = torch.as_tensor(work_order, device=device, dtype=torch.bool)
+        if t_wo.ndim == 1 and t_wo.shape[0] == c:
+            strict_cv = t_wo[None, :].expand(b, c).clone()
+        elif t_wo.ndim == 2 and t_wo.shape == (b, c):
+            strict_cv = t_wo.clone()
+        else:
+            raise ValueError(f"Explicit per-CV work_order must have shape ({c},) or ({b}, {c}), got {tuple(t_wo.shape)}")
+
+    col6 = torch.cat(
+        (strict_cv.to(dtype=spec6.dtype), torch.zeros((b, m), device=device, dtype=spec6.dtype)),
+        dim=1,
+    ).unsqueeze(-1)
+    return torch.cat((spec6, col6), dim=-1), strict_cv
+
+
+def _per_cv_strict_surcharge(
+    err_abs: torch.Tensor,
+    tol: torch.Tensor,
+    strict_cv: torch.Tensor | None,
+    *,
+    oob_step_w: float = 0.04,
+    lin_w: float = 2.5,
+    quad_w: float = 12.0,
+) -> torch.Tensor:
+    """Compute per-CV mandatory delivery surcharge strictly on designated strict CVs (#488).
+
+    Non-strict CVs retain normal tracking/deficit/recovery loss and hard bounds/trips stay separate.
+    """
+    if strict_cv is None:
+        return torch.zeros(err_abs.shape[0], device=err_abs.device, dtype=err_abs.dtype)
+    mask_f = strict_cv.to(dtype=err_abs.dtype)
+    has_any = strict_cv.any(dim=1).to(dtype=err_abs.dtype)
+    denom = mask_f.sum(dim=1).clamp_min(1.0)
+    oob_ex = (err_abs - tol).relu() * mask_f
+    oob_any = ((err_abs > tol + 1e-7) & strict_cv).any(dim=1).to(dtype=err_abs.dtype)
+    return has_any * (
+        oob_step_w * oob_any
+        + lin_w * oob_ex.sum(dim=1) / denom
+        + quad_w * oob_ex.square().sum(dim=1) / denom
+    )
 
 
 def _build_laplacian(
@@ -268,6 +376,7 @@ class ThermalNetwork:
         prior: str = "full",
         stress: bool = False,
         archive_k: int | None = None,
+        work_order: Any = "mixed",
     ) -> None:
         win, k_arch = _validate_net_args(
             "thermal network", cfg, b, z, steps, topology, mode, prior, archive_k
@@ -331,12 +440,15 @@ class ThermalNetwork:
         mm = zero(self.b, m)
         cv_lo = torch.cat((zero(self.b, self.n) - self.air_lim, zero(self.b, self.n) - 2.0), dim=1)
         cv_hi = torch.cat((zero(self.b, self.n) + self.air_lim, zero(self.b, self.n) + 2.0), dim=1)
-        self.spec = torch.cat(
+        spec6 = torch.cat(
             (
                 torch.stack((cv_lo, cv_hi, cm + 0.15, self.weight, self.zmask, cm), dim=-1),
                 torch.stack((mm - 1.0, mm + 1.0, self.rate, mm + 0.022, mm, mm), dim=-1),
             ),
             dim=1,
+        )
+        self.spec, self.strict_delivery_cv = _init_per_cv_work_order(
+            cfg, spec6, self.b, c, m, 0, self.n, seed=int(seed), device=dev, work_order=work_order
         )
 
         # Only local signs disclosed; remote valves steal cooling when header binds.
@@ -426,6 +538,7 @@ class ThermalNetwork:
         move = (self.q - q0).abs()
         loss = (
             (self.weight * off.square()).mean(1)
+            + _per_cv_strict_surcharge(e.abs(), self.spec[:, : self.c, 2], self.strict_delivery_cv)
             + 0.022 * (travel / self.rate).square().mean(1)
             + 0.018 * (move / self.rate).mean(1)
         )
@@ -509,6 +622,7 @@ class HeaderBufferNetwork:
         prior: str = "full",
         stress: bool = False,
         archive_k: int | None = None,
+        work_order: Any = "mixed",
     ) -> None:
         win, k_arch = _validate_net_args(
             "header-buffer network", cfg, b, z, steps, topology, mode, prior, archive_k
@@ -584,12 +698,15 @@ class HeaderBufferNetwork:
         mm = zero(self.b, m)
         cv_lo = torch.cat((zero(self.b, self.n) - self.x_lim, zero(self.b, self.n) + l_lo), dim=1)
         cv_hi = torch.cat((zero(self.b, self.n) + self.x_lim, zero(self.b, self.n) + l_hi), dim=1)
-        self.spec = torch.cat(
+        spec6 = torch.cat(
             (
                 torch.stack((cv_lo, cv_hi, cm + 0.15, self.weight, self.zmask, cm), dim=-1),
                 torch.stack((mm - 1.0, mm + 1.0, self.rate, mm + 0.022, mm, mm), dim=-1),
             ),
             dim=1,
+        )
+        self.spec, self.strict_delivery_cv = _init_per_cv_work_order(
+            cfg, spec6, self.b, c, m, 0, self.n, seed=int(seed), device=dev, work_order=work_order
         )
 
         # Full-rank 2x2 local Jacobian: feed valve (-x, +h), trim valve (+x, -h).
@@ -713,6 +830,7 @@ class HeaderBufferNetwork:
         move = (self.q - q0).abs()
         loss = (
             (self.weight * off.square()).mean(1)
+            + _per_cv_strict_surcharge(e.abs(), self.spec[:, : self.c, 2], self.strict_delivery_cv)
             + 0.022 * (travel / self.rate).square().mean(1)
             + 0.018 * (move / self.rate).mean(1)
         )
@@ -802,6 +920,7 @@ class HeatExchangerRecycleNet:
         prior: str = "full",
         stress: bool = False,
         archive_k: int | None = None,
+        work_order: Any = "mixed",
     ) -> None:
         win, k_arch = _validate_net_args(
             "hx-recycle network", cfg, b, z, steps, topology, mode, prior, archive_k
@@ -890,12 +1009,15 @@ class HeatExchangerRecycleNet:
         mm = zero(self.b, m)
         cv_lo = torch.cat((zero(self.b, self.n) - self.th_lim, zero(self.b, self.n) - self.tc_lim), dim=1)
         cv_hi = torch.cat((zero(self.b, self.n) + self.th_lim, zero(self.b, self.n) + self.tc_lim), dim=1)
-        self.spec = torch.cat(
+        spec6 = torch.cat(
             (
                 torch.stack((cv_lo, cv_hi, cm + 0.15, self.weight, self.zmask, cm), dim=-1),
                 torch.stack((mm - 1.0, mm + 1.0, self.rate, mm + 0.022, mm, mm), dim=-1),
             ),
             dim=1,
+        )
+        self.spec, self.strict_delivery_cv = _init_per_cv_work_order(
+            cfg, spec6, self.b, c, m, 0, self.n, seed=int(seed), device=dev, work_order=work_order
         )
 
         # Local disclosed directions: utility valve cools T_h (-1); bypass warms T_h (+1) & T_c (+1).
@@ -1036,6 +1158,7 @@ class HeatExchangerRecycleNet:
         move = (self.q - q0).abs()
         loss = (
             (self.weight * off.square()).mean(1)
+            + _per_cv_strict_surcharge(e.abs(), self.spec[:, : self.c, 2], self.strict_delivery_cv)
             + 0.022 * (travel / self.rate).square().mean(1)
             + 0.018 * (move / self.rate).mean(1)
         )
@@ -1118,6 +1241,7 @@ class ParallelUtilityNetwork:
         prior: str = "full",
         stress: bool = False,
         archive_k: int | None = None,
+        work_order: Any = "mixed",
     ) -> None:
         win, k_arch = _validate_net_args(
             "parallel-utility network", cfg, b, z, steps, topology, mode, prior, archive_k
@@ -1214,12 +1338,15 @@ class ParallelUtilityNetwork:
         cv_lo = torch.cat((zero(self.b, self.n) + self.surge_lo, zero(self.b, 2) - self.hdr_lim), dim=1)
         cv_hi = torch.cat((zero(self.b, self.n) + 2.0, zero(self.b, 2) + self.hdr_lim), dim=1)
         cv_tol = torch.cat((zero(self.b, self.n) + 0.30, zero(self.b, 2) + 0.15), dim=1)
-        self.spec = torch.cat(
+        spec6 = torch.cat(
             (
                 torch.stack((cv_lo, cv_hi, cv_tol, self.weight, self.zmask, cm), dim=-1),
                 torch.stack((mm - 1.0, mm + 1.0, self.rate, mm + 0.022, mm, self.price), dim=-1),
             ),
             dim=1,
+        )
+        self.spec, self.strict_delivery_cv = _init_per_cv_work_order(
+            cfg, spec6, self.b, c, m, self.n, self.n + 2, seed=int(seed), device=dev, work_order=work_order
         )
 
         # Disclosed directions:
@@ -1361,6 +1488,7 @@ class ParallelUtilityNetwork:
         move = (self.q - q0).abs()
         loss = (
             (self.weight * off.square()).mean(1)
+            + _per_cv_strict_surcharge(e.abs(), self.spec[:, : self.c, 2], self.strict_delivery_cv)
             + 0.022 * (travel / self.rate).square().mean(1)
             + 0.018 * (move / self.rate).mean(1)
         )
@@ -1457,6 +1585,7 @@ class QualityInventoryNet:
         prior: str = "full",
         stress: bool = False,
         archive_k: int | None = None,
+        work_order: Any = "mixed",
     ) -> None:
         win, k_arch = _validate_net_args(
             "quality-inventory network", cfg, b, z, steps, topology, mode, prior, archive_k
@@ -1555,12 +1684,15 @@ class QualityInventoryNet:
         cv_lo = torch.cat((zero(self.b, self.n) + l_lo, zero(self.b, self.n) - self.q_lim), dim=1)
         cv_hi = torch.cat((zero(self.b, self.n) + l_hi, zero(self.b, self.n) + self.q_lim), dim=1)
         cv_tol = torch.cat((zero(self.b, self.n) + 0.20, zero(self.b, self.n) + 0.15), dim=1)
-        self.spec = torch.cat(
+        spec6 = torch.cat(
             (
                 torch.stack((cv_lo, cv_hi, cv_tol, self.weight, self.zmask, self.cv_price), dim=-1),
                 torch.stack((mm - 1.0, mm + 1.0, self.rate, mm + 0.022, mm, self.mv_price), dim=-1),
             ),
             dim=1,
+        )
+        self.spec, self.strict_delivery_cv = _init_per_cv_work_order(
+            cfg, spec6, self.b, c, m, self.n, 2 * self.n, seed=int(seed), device=dev, work_order=work_order
         )
 
         # Full-rank 2x2 local Jacobian: feed valve (+level, -quality); additive valve (-level, +quality).
@@ -1706,6 +1838,7 @@ class QualityInventoryNet:
         move = (self.q - q0).abs()
         loss = (
             (self.weight * off.square()).mean(1)
+            + _per_cv_strict_surcharge(e.abs(), self.spec[:, : self.c, 2], self.strict_delivery_cv)
             + 0.022 * (travel / self.rate).square().mean(1)
             + 0.018 * (move / self.rate).mean(1)
         )
