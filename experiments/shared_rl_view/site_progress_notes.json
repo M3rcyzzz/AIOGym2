@@ -1,5 +1,5 @@
 {
-  "as_of": "2026-12-20T05:20:00+08:00",
+  "as_of": "2026-12-20T09:15:00+08:00",
   "status": {
     "pill": "Public · AIO M.2.30M.OmniPlan (30.4M) · M.4 v4.3 in training",
     "pill_zh": "公开版 · AIO M.2.30M.OmniPlan（3040 万）· M.4 v4.3 训练中"
@@ -38,8 +38,8 @@
     "pill_zh": "当前训练 · AIO M.4 v4.3（20M / 60M 纯强化学习）",
     "title": "Public baseline remains AIO M.2.30M.OmniPlan while AIO M.4 v4.3 trains on Hflash v4.2",
     "title_zh": "公开权重维持 AIO M.2.30M.OmniPlan，AIO M.4 v4.3 已在 Hflash v4.2 上开展全量训练",
-    "text": "The published weights on M3rcyzzz/AIO1 remain AIO M.2.30M.OmniPlan (30.4M, row=1080, policy_ema, canonical SHA256 b5030746...), with its single latest audited evaluation retained below. In parallel, AIO M.4 v4.3 (DirectRL: one pure-RL history-conditioned Temporal + Channel Transformer without a predictive world model, critic, or MPC teacher) has landed event-taxonomy & bounded-lex / constrained RLOO (#437), exact paired release-audit & Clopper-Pearson risk gates (#439), FP32 act() + chunk-aligned replay reducing CUDA BF16 rollout/replay error from 0.058 to <1e-6 (#441), and handoff zone/price propagation (#442). baolong RTX 4090 is actively training AIO M.4.20M.DirectRL (v4.3), Colab L4 is running a 3-seed paired objective confirmation (#443) before launching 20M seed 872, and guomao RTX 5090 (synced to v4.3) stays at 0% GPU during 00:00–10:30 UTC+8 quiet hours before starting 60.0M. Public weights will only be updated after a candidate decisively surpasses AIO M.2.30M.OmniPlan on all 8 frozen AIOGym Bench tracks and the sealed blind audit.",
-    "text_zh": "M3rcyzzz/AIO1 当前公开权重仍为 AIO M.2.30M.OmniPlan（3040 万参数，第 1080 轮 policy_ema，规范 SHA256 b5030746...），下方评测与回放仅保留其唯一一份最新核验实测。同时，AIO M.4 v4.3（DirectRL：单一纯策略梯度强化学习、历史上下文自适应的时间+通道 Transformer，不含预测模型、Critic 与 MPC 教师）已完成事件分类与 bounded-lex / 约束 RLOO（#437）、配对门禁与 Clopper-Pearson 风险上界（#439）、FP32 act() 与分块对齐重放将 CUDA BF16 采样/重放偏差由 0.058 降至 <1e-6（#441）以及接班区间/经济字段传递（#442）。当前 baolong RTX 4090 正运行 AIO M.4.20M.DirectRL（v4.3），Colab L4 正执行 3 种子配对目标确认（#443）后接续 20M 训练，guomao RTX 5090（已同步至 v4.3）在 00:00–10:30 静音时段严格保持 0% GPU，将于 10:30 后启动 60.0M 训练；仅当新候选在冻结 8 赛道 AIOGym Bench 与封闭盲审上全面稳定超越现役公开权重后，才更新公开权重。"
+    "text": "The published weights on M3rcyzzz/AIO1 remain AIO M.2.30M.OmniPlan (30.4M, row=1080, policy_ema, canonical SHA256 b5030746...), with its single latest audited evaluation retained below. In parallel, AIO M.4 v4.3 (DirectRL: one pure-RL history-conditioned Temporal + Channel Transformer without a predictive world model, critic, or MPC teacher) completed its 3-seed disjoint-DEV objective confirmation (#443/#450, 408 unseen DEV plants) alongside DEV/EVAL seed-split isolation, per-side PairRig & sign-symmetry audits (#452), a narrow read-only DV fast path with unified handoff sanitization (#453/#457), and disaggregated handover-audit with base-unit block bootstrap (#455). A paired 20.2M seed-871 head-to-head is running on baolong RTX 4090 (bounded_lex, past step 1500 at dev-val 0.2325, replay <1.5e-6) and Colab L4 (scalar), while guomao RTX 5090 (synced to main) stays at 0% GPU during 00:00–10:30 UTC+8 quiet hours before starting 60.0M (scalar). Public weights will only be updated after a candidate decisively surpasses AIO M.2.30M.OmniPlan across all 8 frozen AIOGym Bench tracks and the sealed blind audit.",
+    "text_zh": "M3rcyzzz/AIO1 当前公开权重仍为 AIO M.2.30M.OmniPlan（3040 万参数，第 1080 轮 policy_ema，规范 SHA256 b5030746...），下方评测与回放仅保留其唯一一份最新核验实测。同时，AIO M.4 v4.3（DirectRL：单一纯策略梯度强化学习、历史上下文自适应的时间+通道 Transformer，不含预测模型、Critic 与 MPC 教师）已完成 3 种子独立 DEV 目标确认（#443/#450，408 台未见 DEV 装置），并落地 DEV/EVAL 种子硬隔离、单侧 PairRig 与符号对称审计（#452）、只读 DV 快速前馈通路与接班输入统一净化（#453/#457）及按基础单元分块自助法的交班拆解审计（#455）。当前正开展 20.2M seed=871 配对对照训练：baolong RTX 4090（bounded_lex，已过 1500 步、dev-val 0.2325、重放偏差 <1.5e-6）与 Colab L4（scalar）并行推进；guomao RTX 5090（已同步主线）在 00:00–10:30 静音期严格保持 0% GPU，将于 10:30 后启动 60.0M（scalar）训练。仅当新候选在冻结 8 赛道 AIOGym Bench 与封闭盲审上全面稳定超越现役公开权重后，才更新公开权重。"
   },
   "exam_note": {
     "en": "All charts, tables, and interactive replays below report the single latest audited evaluation (2026-12-18) of AIO M.2.30M.OmniPlan (30.4M, row=1080, policy_ema) on the frozen 720-step AIOGym Bench (0 = Hold, 100 = causal oracle MPC) and blind-release-audit-v3 (audit_seed=2026121801).",
@@ -63,10 +63,10 @@
   },
   "timeline": [
     {
-      "date": "2026-12-20 05:20",
+      "date": "2026-12-20 09:15",
       "tone": "good",
-      "text": "Upgraded AIO M.4 to v4.3 (main @ 024afb82) after landing event taxonomy & bounded-lex / constrained RLOO (#437), exact paired release-audit & Clopper-Pearson risk bounds (#439), FP32 act() + chunk-aligned replay cutting CUDA BF16 rollout/replay divergence from 0.058 to <1e-6 without relaxing gates (#441), and handoff zone/price propagation (#442). Launched AIO M.4.20M.DirectRL (v4.3) on baolong RTX 4090 and a 3-seed paired objective confirmation (#443) on Colab L4; guomao RTX 5090 stays at 0% GPU during 00:00–10:30 UTC+8 quiet hours before starting 60.0M. Public weights remain AIO M.2.30M.OmniPlan.",
-      "text_zh": "完成事件分类与 bounded-lex / 约束 RLOO（#437）、配对门禁与 Clopper-Pearson 风险上界（#439）、FP32 act() 与分块对齐重放将 CUDA BF16 重放偏差由 0.058 降至 <1e-6（#441，零放宽阈值）及接班区间/经济字段传递（#442），合入主线 024afb82（v4.3）。已在 baolong RTX 4090 启动 AIO M.4.20M.DirectRL（v4.3），在 Colab L4 启动 3 种子配对目标确认（#443）；guomao RTX 5090 在 00:00–10:30 静音期严格保持 0% GPU，待 10:30 后启动 60.0M 训练。公开权重维持 AIO M.2.30M.OmniPlan。"
+      "text": "Completed the 3-seed disjoint-DEV objective confirmation (#443/#450, 408 unseen DEV plants) and merged DEV/EVAL seed-split isolation (#451), per-side PairRig & MV/CV sign-symmetry audits (#454), narrow read-only DV fast feedforward path & unified handoff sanitization (#456/#459), and disaggregated handover-audit with base-unit block bootstrap (#458) into main @ 0f6a86c4. Running paired 20.2M seed-871 training on baolong RTX 4090 (bounded_lex, step 1500 dev-val 0.2325, replay <1.5e-6) and Colab L4 (scalar), with guomao RTX 5090 scheduled to launch 60.0M (scalar) after 10:30 UTC+8 quiet hours. Public weights remain AIO M.2.30M.OmniPlan.",
+      "text_zh": "完成 3 种子独立 DEV 目标确认（#443/#450，408 台未见 DEV 装置），并向主线 0f6a86c4 合入 DEV/EVAL 种子隔离（#451）、单侧 PairRig 与符号对称审计（#454）、只读 DV 快速前馈通路与接班输入统一净化（#456/#459）及按基础单元分块自助法的交班拆解审计（#458）。当前在 baolong RTX 4090（bounded_lex，1500 步 dev-val 0.2325、重放偏差 <1.5e-6）与 Colab L4（scalar）并行推进 20.2M seed=871 对照训练，guomao RTX 5090 将于 10:30 静音期结束后启动 60.0M（scalar）训练。公开权重维持 AIO M.2.30M.OmniPlan。"
     },
     {
       "date": "2026-12-18 02:00",
@@ -79,27 +79,27 @@
   "train_labels": [
     {
       "prefix": "AIO-M.4.20M.DirectRL-v43",
-      "en": "AIO M.4.20M.DirectRL (v4.3 · 20.2M · baolong RTX 4090)",
-      "zh": "AIO M.4.20M.DirectRL（v4.3 · 2020 万 · baolong 4090）",
+      "en": "AIO M.4.20M.DirectRL (v4.3 bounded_lex · 20.2M · baolong RTX 4090)",
+      "zh": "AIO M.4.20M.DirectRL（v4.3 bounded_lex · 2020 万 · baolong 4090）",
       "show": true
     },
     {
       "prefix": "aio-m4-20m-v43",
-      "en": "AIO M.4.20M.DirectRL (v4.3 · 20.2M · Colab L4)",
-      "zh": "AIO M.4.20M.DirectRL（v4.3 · 2020 万 · Colab L4）",
+      "en": "AIO M.4.20M.DirectRL (v4.3 scalar · 20.2M · Colab L4)",
+      "zh": "AIO M.4.20M.DirectRL（v4.3 scalar · 2020 万 · Colab L4）",
       "show": true
     },
     {
       "prefix": "AIO-M.4.60M.DirectRL-v43",
-      "en": "AIO M.4.60M.DirectRL (v4.3 · 60.0M · guomao RTX 5090)",
-      "zh": "AIO M.4.60M.DirectRL（v4.3 · 6000 万 · guomao 5090）",
+      "en": "AIO M.4.60M.DirectRL (v4.3 scalar · 60.0M · guomao RTX 5090)",
+      "zh": "AIO M.4.60M.DirectRL（v4.3 scalar · 6000 万 · guomao 5090）",
       "show": true
     },
     {
       "prefix": "exp443-3seed",
-      "en": "AIO M.4 3-seed paired objective check (#443 · Colab L4)",
-      "zh": "AIO M.4 三种子配对目标确认（#443 · Colab L4）",
-      "show": true
+      "en": "AIO M.4 3-seed paired objective check (#443 completed · Colab L4)",
+      "zh": "AIO M.4 三种子配对目标确认（#443 已完成 · Colab L4）",
+      "show": false
     },
     {
       "prefix": "AIO-M.4.20M.DirectRL-v42",
