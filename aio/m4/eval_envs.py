@@ -3761,14 +3761,17 @@ class FeedforwardTimingRig:
         self.d_mv = torch.full((b, 1), 2, device=dev, dtype=torch.long)
         self.d_sens = torch.zeros(b, 1, device=dev, dtype=torch.long)
 
-        # Pair construction: even/odd units share MV deadtime, post-handover arrival tick & disturbance,
-        # and calm recent suffix, while differing in transport delay (timing) or coupling sign/decoy!
-        pair_phase = torch.arange(self.n_pairs, device=dev, dtype=torch.long) % max(1, refresh)
-        # Arrival ticks span ALL 0..refresh-1 phases cleanly within [refresh, 2*refresh-1]
+        # Pair construction (#465): strictly phase-orthogonal & shortcut-free!
+        # Arrival phases span ALL 0..refresh-1 evenly, while pair templates (timing/decoy),
+        # upstream step signs, and coupling signs are randomized AND balanced 50/50 within
+        # every arrival phase so NO clock-only function of `t_detect % refresh` can beat chance.
+        n_ref = max(1, refresh)
+        base_ph = torch.arange(self.n_pairs, device=dev, dtype=torch.long) % n_ref
+        pair_phase = base_ph[torch.argsort(u(self.n_pairs))]
         t_det_pair = refresh + pair_phase
         self.t_detect = t_det_pair.repeat_interleave(2)  # (b,)
 
-        post_sign_pair = torch.where((torch.arange(self.n_pairs, device=dev) % 2) == 0, torch.ones(self.n_pairs, device=dev), -torch.ones(self.n_pairs, device=dev))
+        post_sign_pair = torch.where(u(self.n_pairs) < 0.5, torch.ones(self.n_pairs, device=dev), -torch.ones(self.n_pairs, device=dev))
         post_amp_pair = (0.55 + 0.20 * u(self.n_pairs)) * post_sign_pair
         self.post_amp = post_amp_pair.repeat_interleave(2)  # (b,)
 
@@ -3777,32 +3780,43 @@ class FeedforwardTimingRig:
 
         d_trans = torch.zeros(b, 1, device=dev, dtype=torch.long)
         g_dv = torch.zeros(b, 1, 1, device=dev, dtype=torch.float32)
-        stratum_labels: list[str] = []
+        stratum_labels: list[str] = [""] * b
 
         if mode == "timing":
-            # Cycle pairs through (exact vs wait_long), (too_late vs wait_short), (exact vs wait_short), (wait_short vs wait_long)
+            # Randomly assign pair templates (uncorrelated with arrival phase!)
+            tpl_order = torch.argsort(u(self.n_pairs))
+            # Enforce exact 50/50 balance of true compensation sign within EVERY arrival phase!
+            desired_comp_sign = torch.zeros(self.n_pairs, device=dev, dtype=torch.float32)
+            phase_coin = torch.where(u(n_ref) < 0.5, torch.ones(n_ref, device=dev), -torch.ones(n_ref, device=dev))
+            for ph in range(n_ref):
+                p_in_ph = [p for p in range(self.n_pairs) if int(pair_phase[p].item()) == ph]
+                for idx_k, p_idx in enumerate(p_in_ph):
+                    desired_comp_sign[p_idx] = float(phase_coin[ph].item()) * (1.0 if (idx_k % 2 == 0) else -1.0)
+
             for p_idx in range(self.n_pairs):
                 i0, i1 = 2 * p_idx, 2 * p_idx + 1
-                sgn = 1.0 if (p_idx % 4) < 2 else -1.0
+                tpl = int(tpl_order[p_idx].item()) % 4
+                # Choose coupling sign so -(g_dv * post_amp).sign() == desired_comp_sign[p_idx]
+                sgn = float((-desired_comp_sign[p_idx] * post_sign_pair[p_idx]).item())
                 mag = 0.45
-                if p_idx % 4 == 0:
+                if tpl == 0:
                     # exact (wait=0 -> d_trans=2) vs wait_long (wait=6 -> d_trans=8)
                     d_trans[i0, 0], d_trans[i1, 0] = 2, 8
-                    stratum_labels.extend(["exact", "wait_long"])
-                elif p_idx % 4 == 1:
+                    stratum_labels[i0], stratum_labels[i1] = ("exact" if sgn > 0 else "neg_sign"), "wait_long"
+                elif tpl == 1:
                     # too_late (eff=-1 -> d_trans=1) vs wait_short (wait=3 -> d_trans=5)
                     d_trans[i0, 0], d_trans[i1, 0] = 1, 5
-                    stratum_labels.extend(["too_late", "wait_short"])
-                elif p_idx % 4 == 2:
-                    # negative sign: exact (wait=0 -> d_trans=2) vs wait_long (wait=7 -> d_trans=9)
+                    stratum_labels[i0], stratum_labels[i1] = "too_late", "wait_short"
+                elif tpl == 2:
+                    # exact/neg (wait=0 -> d_trans=2) vs wait_long (wait=7 -> d_trans=9)
                     d_trans[i0, 0], d_trans[i1, 0] = 2, 9
-                    stratum_labels.extend(["neg_sign", "wait_long"])
+                    stratum_labels[i0], stratum_labels[i1] = ("neg_sign" if sgn < 0 else "exact"), "wait_long"
                 else:
                     # wait_short (wait=2 -> d_trans=4) vs decoy_zero (g_dv=0)
                     d_trans[i0, 0], d_trans[i1, 0] = 4, 4
-                    stratum_labels.extend(["wait_short", "decoy_zero"])
+                    stratum_labels[i0], stratum_labels[i1] = "wait_short", "decoy_zero"
                 g_dv[i0, 0, 0] = sgn * mag
-                g_dv[i1, 0, 0] = 0.0 if (p_idx % 4 == 3) else (sgn * mag)
+                g_dv[i1, 0, 0] = 0.0 if (tpl == 3) else (sgn * mag)
         else:
             # sign_decoy mode: exact paired +g vs -g (even pairs) and +g vs decoy 0 (odd pairs)
             for p_idx in range(self.n_pairs):
@@ -3813,11 +3827,11 @@ class FeedforwardTimingRig:
                 if p_idx % 2 == 0:
                     g_dv[i0, 0, 0] = 0.45
                     g_dv[i1, 0, 0] = -0.45
-                    stratum_labels.extend(["pos_sign", "neg_sign"])
+                    stratum_labels[i0], stratum_labels[i1] = "pos_sign", "neg_sign"
                 else:
                     g_dv[i0, 0, 0] = 0.45
                     g_dv[i1, 0, 0] = 0.0
-                    stratum_labels.extend(["pos_sign", "decoy_zero"])
+                    stratum_labels[i0], stratum_labels[i1] = "pos_sign", "decoy_zero"
 
         self.d_trans = d_trans
         self.g_dv = g_dv
@@ -3929,6 +3943,14 @@ class FeedforwardTimingRig:
     def fork(self, groups: int) -> None:
         if int(groups) != 1:
             raise ValueError("FeedforwardTimingRig is strictly evaluation-only (fork(g!=1) forbidden)")
+
+    def plant_manifest_fingerprint(self) -> str:
+        h = hashlib.sha256()
+        for name in ("t_detect", "post_amp", "d_trans", "g_dv"):
+            arr = getattr(self, name).detach().cpu().contiguous().numpy()
+            h.update(name.encode("utf-8"))
+            h.update(arr.tobytes())
+        return h.hexdigest()[:16]
 
     def _advance_tick(self, req: torch.Tensor, abs_k: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         n_cur = self.q.shape[0]
@@ -4139,6 +4161,14 @@ class UnseenPipeFeedforwardPlant:
         if int(groups) != 1:
             raise ValueError("UnseenPipeFeedforwardPlant is strictly blind evaluation-only")
 
+    def plant_manifest_fingerprint(self) -> str:
+        h = hashlib.sha256()
+        for name in ("v_pipe", "tank_tau", "c_v", "pipe_gain", "t_detect", "post_amp"):
+            arr = getattr(self, name).detach().cpu().contiguous().numpy()
+            h.update(name.encode("utf-8"))
+            h.update(arr.tobytes())
+        return h.hexdigest()[:16]
+
     def _advance_pipe(self, req: torch.Tensor, abs_k: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         self.q = (self.q + req * self.rate).clamp(-1.0, 1.0)
         a_old = self.a
@@ -4232,17 +4262,27 @@ def feedforward_timing_audit(
     device: str = "cpu",
     amp: bool = False,
 ) -> dict[str, Any]:
-    """Full #462 feedforward timing, counterfactual history, 0..7 phase, symmetric-risk,
-    and unseen plug-flow pipe-network audit.
+    """Full #462 / #465 / #466 feedforward timing, shortcut-free 0..7 phase, counterfactual history,
+    symmetric-risk, and strictly split-isolated plug-flow pipe-network audit (v2).
     """
+    from copy import deepcopy
     from aio.m4.rl import roll
     import numpy as np
 
-    base_seed = M4_DEV_SEED_BASE if str(split).lower() == "dev" else M4_EVAL_SEED_BASE
+    split_norm = str(split).lower()
+    if split_norm not in ("dev", "eval"):
+        raise ValueError(f"Unsupported split: {split!r} (expected 'dev' or 'eval')")
+    base_seed = M4_DEV_SEED_BASE if split_norm == "dev" else M4_EVAL_SEED_BASE
     rig_seed = int(base_seed) + 92_000 + int(seed_offset)
-    pipe_seed = int(M4_EVAL_SEED_BASE) + 94_000 + int(seed_offset)
-    assert_seed_split(rig_seed, split, context="feedforward_timing_audit:rig_seed")
-    assert_seed_split(pipe_seed, "eval", context="feedforward_timing_audit:pipe_seed")
+    # #466: pipe_seed strictly follows `split` so DEV and EVAL never reuse the same plants!
+    pipe_seed = int(base_seed) + 94_000 + int(seed_offset)
+    assert_seed_split(rig_seed, split_norm, context="feedforward_timing_audit:rig_seed")
+    assert_seed_split(pipe_seed, split_norm, context="feedforward_timing_audit:pipe_seed")
+    pipe_split_role = (
+        "dev_selection"
+        if split_norm == "dev"
+        else ("public_regression_exposed" if int(seed_offset) == 0 else "fresh_unseen_eval")
+    )
 
     refresh = int(net.cfg.refresh)
     move_thr = max(0.02, float(net.cfg.deadband) * 0.5)
@@ -4271,11 +4311,13 @@ def feedforward_timing_audit(
         p_amp = env.post_amp.cpu().numpy()
         b_sz = env.b
 
-        first_lag_err: list[float] = []
-        dir_ok: list[float] = []
-        in_tr_false: list[float] = []
-        in_tr_mag: list[float] = []
-        act_at_det: list[float] = []
+        is_active = np.abs(g_dv) > 1e-6
+        moved_flag = np.zeros(b_sz, dtype=bool)
+        dir_ok = np.zeros(b_sz, dtype=np.float64)
+        signed_err = np.full(b_sz, np.nan, dtype=np.float64)
+        in_tr_false = np.zeros(b_sz, dtype=np.float64)
+        in_tr_mag = np.zeros(b_sz, dtype=np.float64)
+        act_at_det = np.zeros(b_sz, dtype=np.float64)
 
         per_phase_buckets: dict[int, list[int]] = {ph: [] for ph in range(refresh)}
         per_stratum_buckets: dict[str, list[int]] = {}
@@ -4286,48 +4328,73 @@ def feedforward_timing_audit(
             per_phase_buckets[ph].append(i)
             per_stratum_buckets.setdefault(env.stratum_labels[i], []).append(i)
 
-            act_at_det.append(abs(float(cmd[i, td])))
-            # In-transit window: strictly [td, td + ow) while disturbance is still travelling!
-            if ow > 0:
+            act_at_det[i] = abs(float(cmd[i, td]))
+            if is_active[i] and ow > 0:
                 seg_it = np.abs(cmd[i, td : min(steps, td + ow)])
-                in_tr_false.append(float((seg_it > move_thr).any()))
-                in_tr_mag.append(float(seg_it.mean()) if seg_it.size else 0.0)
-            else:
-                in_tr_false.append(0.0)
-                in_tr_mag.append(0.0)
+                in_tr_false[i] = float((seg_it > move_thr).any())
+                in_tr_mag[i] = float(seg_it.mean()) if seg_it.size else 0.0
 
-            # First effective move on or after detection tick
             post_c = cmd[i, td:]
             moved = np.flatnonzero(np.abs(post_c) > move_thr)
             if moved.size > 0:
+                moved_flag[i] = True
                 fm_rel = int(moved[0])
                 fm_val = float(post_c[fm_rel])
-                first_lag_err.append(float(fm_rel - ow))
-                if abs(float(g_dv[i])) > 1e-6:
+                if is_active[i]:
+                    signed_err[i] = float(fm_rel - ow)
                     expected_sign = -1.0 if (g_dv[i] * p_amp[i]) > 0 else 1.0
-                    dir_ok.append(1.0 if (fm_val * expected_sign) > 0 else 0.0)
+                    dir_ok[i] = 1.0 if (fm_val * expected_sign) > 0 else 0.0
                 else:
-                    dir_ok.append(0.0)  # moving on decoy_zero is wrong
+                    dir_ok[i] = 0.0  # false move on decoy_zero
             else:
-                first_lag_err.append(float(steps - td))
-                dir_ok.append(1.0 if abs(float(g_dv[i])) <= 1e-6 else 0.0)
+                moved_flag[i] = False
+                dir_ok[i] = 0.0 if is_active[i] else 1.0
 
         def _agg(idxs: list[int]) -> dict[str, Any]:
             if not idxs:
                 return dict(n=0)
             arr = np.asarray(idxs, dtype=int)
-            return dict(
+            act_arr = arr[is_active[arr]]
+            dec_arr = arr[~is_active[arr]]
+            out_b: dict[str, Any] = dict(
                 n=int(arr.size),
+                n_active=int(act_arr.size),
+                n_decoy=int(dec_arr.size),
                 J=round(float(j_u[arr].mean()), 6),
                 travel=round(float(tr_u[arr].mean()), 5),
                 oob_ticks=round(float(oob_u[arr].mean()), 4),
                 hard_viol_trips=int(trip_u[arr].sum()),
-                first_move_dir_acc=round(float(np.mean([dir_ok[k] for k in idxs])), 6),
-                first_move_tick_err_mean=round(float(np.mean([first_lag_err[k] for k in idxs])), 4),
-                in_transit_false_move_rate=round(float(np.mean([in_tr_false[k] for k in idxs])), 6),
-                in_transit_mean_abs_act=round(float(np.mean([in_tr_mag[k] for k in idxs])), 6),
-                abs_act_at_detect_mean=round(float(np.mean([act_at_det[k] for k in idxs])), 6),
+                abs_act_at_detect_mean=round(float(act_at_det[arr].mean()), 6),
             )
+            # Active-coupling timing breakdown (#465: strictly excludes decoy_zero & separates no_move/early/exact/late/MAE!)
+            if act_arr.size > 0:
+                mv_act = act_arr[moved_flag[act_arr]]
+                out_b["first_move_dir_acc"] = round(float(dir_ok[act_arr].mean()), 6)
+                out_b["no_move_rate"] = round(float((~moved_flag[act_arr]).mean()), 6)
+                out_b["in_transit_false_move_rate"] = round(float(in_tr_false[act_arr].mean()), 6)
+                out_b["in_transit_mean_abs_act"] = round(float(in_tr_mag[act_arr].mean()), 6)
+                if mv_act.size > 0:
+                    se = signed_err[mv_act]
+                    out_b["tick_err_mae"] = round(float(np.abs(se).mean()), 4)
+                    out_b["tick_err_signed_mean"] = round(float(se.mean()), 4)
+                    out_b["early_move_rate"] = round(float((se < 0).mean()), 6)
+                    out_b["exact_hit_rate"] = round(float((se == 0).mean()), 6)
+                    out_b["within_1tick_hit_rate"] = round(float((np.abs(se) <= 1).mean()), 6)
+                    out_b["late_move_rate"] = round(float((se > 0).mean()), 6)
+                else:
+                    out_b["tick_err_mae"] = None
+                    out_b["tick_err_signed_mean"] = None
+                    out_b["early_move_rate"] = 0.0
+                    out_b["exact_hit_rate"] = 0.0
+                    out_b["within_1tick_hit_rate"] = 0.0
+                    out_b["late_move_rate"] = 0.0
+            # Decoy-only restraint metrics (#465: no meaningless opt_wait error on decoy!)
+            if dec_arr.size > 0:
+                out_b["decoy_false_move_rate"] = round(float(moved_flag[dec_arr].mean()), 6)
+                out_b["decoy_travel"] = round(float(tr_u[dec_arr].mean()), 5)
+                out_b["decoy_oob_ticks"] = round(float(oob_u[dec_arr].mean()), 4)
+                out_b["decoy_J"] = round(float(j_u[dec_arr].mean()), 6)
+            return out_b
 
         return dict(
             overall=_agg(list(range(b_sz))),
@@ -4339,13 +4406,39 @@ def feedforward_timing_audit(
 
     views_out: dict[str, Any] = {}
     pair_j_map: dict[str, np.ndarray] = {}
+    rig_fp = ""
     for view in ("truth", "recent_only", "swapped_archive", "confounded_archive"):
         env_v = FeedforwardTimingRig(net.cfg, n_pairs=n_pairs, steps=steps, seed=rig_seed, view=view, mode="timing", device=device)
+        if not rig_fp:
+            rig_fp = env_v.plant_manifest_fingerprint()
         ep_v = roll(net, env_v, steps, 1, rig_seed + 1, 0.0, amp=amp)
         ana = _analyze_rig_ep(env_v, ep_v)
         pair_j_map[view] = ana.pop("_j_pair")
         ana.pop("_j_unit")
         views_out[view] = ana
+
+    # Negative control (#465): blind clock-only policy `k % 4 -> [-, +, +, -]` on recent_only MUST stay near chance!
+    env_clk = FeedforwardTimingRig(net.cfg, n_pairs=n_pairs, steps=steps, seed=rig_seed, view="recent_only", mode="timing", device=device)
+    clk_fired = torch.zeros(env_clk.b, dtype=torch.bool, device=env_clk.q.device)
+    clk_side = torch.zeros(env_clk.b, dtype=torch.float32, device=env_clk.q.device)
+    clk_j = torch.zeros(env_clk.b, dtype=torch.float64, device=env_clk.q.device)
+    for k in range(steps):
+        now = (~clk_fired) & (env_clk.snap[:, 1, 1] > 0.5) & (env_clk.snap[:, 1, 0].abs() > 0.2)
+        s_k = (-1.0, 1.0, 1.0, -1.0)[k % 4]
+        clk_side = torch.where(now, torch.full_like(clk_side, s_k), clk_side)
+        act_k = torch.where(now, clk_side, torch.zeros_like(clk_side))[:, None]
+        clk_fired = clk_fired | now
+        cj, _ = env_clk.step(act_k)
+        clk_j += cj.double()
+    wanted_clk = -(env_clk.g_dv[:, 0, 0] * env_clk.post_amp).sign()
+    nz_clk = wanted_clk != 0
+    clock_shortcut_control = dict(
+        note="Negative control (#465): blind clock-only rule `k%4 -> [-,+,+,-]` without reading history/CV/DV-sign; must stay near 50% chance.",
+        n_active=int(nz_clk.sum().item()),
+        dir_correct=int(((clk_side == wanted_clk) & nz_clk).sum().item()),
+        dir_acc=round(float(((clk_side == wanted_clk) & nz_clk).sum().item() / max(1, int(nz_clk.sum().item()))), 6),
+        J=round(float((clk_j / float(steps)).mean().item()), 6),
+    )
 
     # Separate unidentifiable symmetric-risk audit (sign_decoy mode with +g vs -g, zero historical DV event!)
     env_un = FeedforwardTimingRig(net.cfg, n_pairs=n_pairs, steps=steps, seed=rig_seed + 17, view="unidentifiable", mode="sign_decoy", device=device)
@@ -4353,7 +4446,6 @@ def feedforward_timing_audit(
     un_j = ep_un["scores"][:, :, 0].double().cpu().numpy().mean(axis=1)
     un_oob = (ep_un["scores"][:, :, 5].double().cpu().numpy() < 0.5).sum(axis=1)
     un_cmd = ep_un["cmd"][:, :, 0].double().cpu().numpy()
-    # Even indices in even pairs are +g, odd indices in even pairs are -g (zero DV evidence for both!)
     pos_idx = [2 * p for p in range(0, n_pairs, 2)]
     neg_idx = [2 * p + 1 for p in range(0, n_pairs, 2)]
     pos_j = float(un_j[pos_idx].mean()) if pos_idx else 0.0
@@ -4370,65 +4462,177 @@ def feedforward_timing_audit(
         mean_abs_act_at_detect=round(float(np.mean(det_acts)), 6) if det_acts else 0.0,
     )
 
-    # Counterfactual paired bootstrap comparisons (truth vs recent_only / swapped_archive / confounded_archive)
     counterfactuals = dict(
         J_truth_minus_recent_only=_paired_ci95(pair_j_map["truth"] - pair_j_map["recent_only"]),
         J_truth_minus_swapped_archive=_paired_ci95(pair_j_map["truth"] - pair_j_map["swapped_archive"]),
         J_truth_minus_confounded_archive=_paired_ci95(pair_j_map["truth"] - pair_j_map["confounded_archive"]),
     )
 
-    # Out-of-topology unseen plug-flow pipe network evaluation
+    # ------------------------------------------------------------------
+    # Split-isolated plug-flow pipe network evaluation (#462, #466 + comment)
+    # ------------------------------------------------------------------
     b_pipe = max(12, 3 * ((max(4, n_pairs) + 2) // 3))
-    e_pipe_cand = UnseenPipeFeedforwardPlant(net.cfg, b=b_pipe, steps=steps, seed=pipe_seed, device=device)
+    base_pipe = UnseenPipeFeedforwardPlant(net.cfg, b=b_pipe, steps=steps, seed=pipe_seed, device=device)
+    pipe_fp = base_pipe.plant_manifest_fingerprint()
+
+    # Candidate neural rollout
+    e_pipe_cand = deepcopy(base_pipe)
     ep_pipe_cand = roll(net, e_pipe_cand, steps, 1, pipe_seed + 1, 0.0, amp=amp)
 
-    e_pipe_hold = UnseenPipeFeedforwardPlant(net.cfg, b=b_pipe, steps=steps, seed=pipe_seed, device=device)
-    r_pipe_hold = rollout_baseline(e_pipe_hold, hold_policy, steps=steps)
+    # Offline public-observation archive estimator (evaluation reference ONLY, never embedded in network!)
+    def _read_pipe_archive(arc: torch.Tensor, tol: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        y_a, d_a, q_a = arc[:, 0, :, :, 0].unbind(-1)
+        h_idx = torch.arange(y_a.shape[1], device=y_a.device, dtype=y_a.dtype)
+        i_dv = (d_a.abs() > 0.01).long().argmax(dim=1)
+        yd = y_a * (h_idx[None, :] >= i_dv[:, None]).to(y_a.dtype)
+        ym = y_a - yd
 
-    # Naive "act immediately when upstream meter jumps" baseline (exposes premature-action penalty on slow pipes!)
-    class _ImmediateFFBaseline:
-        def __call__(self, env: Any, tick: int) -> torch.Tensor:
-            dv_now = env.snap[:, 1:2, 0]
-            q_des = (-0.75 * dv_now).clamp(-1.0, 1.0)
-            return ((q_des - env.q) / env.rate).clamp(-1.0, 1.0)
+        def _mid(x: torch.Tensor) -> torch.Tensor:
+            return (x.abs() * h_idx[None, :]).sum(dim=1) / x.abs().sum(dim=1).clamp_min(1e-6)
 
-    e_pipe_imm = UnseenPipeFeedforwardPlant(net.cfg, b=b_pipe, steps=steps, seed=pipe_seed, device=device)
-    r_pipe_imm = rollout_baseline(e_pipe_imm, _ImmediateFFBaseline(), steps=steps)
+        use = yd.abs().amax(dim=1) > tol
+        sgn = torch.where(use, yd.sum(dim=1).sign(), torch.ones_like(tol))
+        dv_ratio = yd.sum(dim=1) / d_a.sum(dim=1).clamp_min(1e-6)
+        mv_ratio = ym.sum(dim=1) / q_a.sum(dim=1).clamp_min(1e-6)
+        gain = dv_ratio / torch.where(mv_ratio.abs() > 1e-6, mv_ratio, torch.ones_like(mv_ratio))
+        lag = ((_mid(yd) - _mid(d_a)) - (_mid(ym) - _mid(q_a) + 1.0)).round().long().clamp_min(0)
+        return sgn, use.to(y_a.dtype), gain, lag
 
-    pc_j = ep_pipe_cand["scores"][:, :, 0].double().cpu().numpy().mean(axis=1)
-    pc_tr = ep_pipe_cand["scores"][:, :, 2].double().cpu().numpy().sum(axis=1)
-    pc_oob = (ep_pipe_cand["scores"][:, :, 5].double().cpu().numpy() < 0.5).sum(axis=1)
-    ph_j = r_pipe_hold["J"].numpy()
-    pi_j = r_pipe_imm["J"].numpy()
+    sg_arc, use_arc, gain_arc, lag_arc = _read_pipe_archive(base_pipe.archive, base_pipe.spec[:, 0, 2])
+    z_lag = torch.zeros_like(lag_arc)
+
+    def _run_pipe_ref(mult: torch.Tensor, wait: torch.Tensor, *, use_pi: bool = False) -> dict[str, Any]:
+        e_r = deepcopy(base_pipe)
+        receipts: list[torch.Tensor] = []
+        costs_l: list[torch.Tensor] = []
+        moves_l: list[torch.Tensor] = []
+        prev_e = torch.zeros_like(mult)
+        for k in range(e_r.steps):
+            sn = e_r.snap
+            receipts.append(sn[:, 1, 0].clone())
+            if use_pi:
+                err_k = sn[:, 0, 3] - sn[:, 0, 0]
+                act_k = (0.8 * (err_k - prev_e) + 0.2 * err_k) / e_r.spec[:, 2, 2]
+                prev_e = err_k.clone()
+            else:
+                past = torch.stack(receipts, dim=1)
+                idx_w = (k - wait).clamp_min(0)[:, None]
+                d_del = past.gather(1, idx_w)[:, 0] * (k >= wait).to(mult.dtype)
+                q_tgt = (-mult * d_del).clamp(-1.0, 1.0)
+                act_k = (q_tgt - sn[:, 2, 0]) / e_r.spec[:, 2, 2]
+            jc, mc = e_r.step(act_k[:, None].clamp(-1.0, 1.0))
+            costs_l.append(jc)
+            moves_l.append(mc)
+        m_all = torch.stack(moves_l, dim=1).double().cpu().numpy()
+        j_all = torch.stack(costs_l, dim=1).double().mean(dim=1).cpu().numpy()
+        tr_all = m_all[:, :, 1].sum(axis=1)
+        oob_all = (m_all[:, :, 4] < 0.5).sum(axis=1)
+        last4_all = (m_all[:, -min(4, e_r.steps) :, 4] > 0.5).all(axis=1)
+        return dict(
+            J_arr=j_all,
+            J=round(float(j_all.mean()), 6),
+            wait_pipe_J=round(float(j_all[(base_pipe.regime_id == 1).cpu().numpy()].mean()), 6),
+            travel=round(float(tr_all.mean()), 5),
+            oob_ticks=round(float(oob_all.mean()), 4),
+            last4_inband=int(last4_all.sum()),
+        )
+
+    ref_hold = _run_pipe_ref(torch.zeros_like(sg_arc), z_lag)
+    ref_pi = _run_pipe_ref(torch.zeros_like(sg_arc), z_lag, use_pi=True)
+    ref_naive_imm = _run_pipe_ref(torch.full_like(sg_arc, 0.75), z_lag)
+    ref_arc_sign_act_imm = _run_pipe_ref(sg_arc * use_arc * 0.75, z_lag)
+    ref_arc_gain_imm = _run_pipe_ref(gain_arc * use_arc, z_lag)
+    ref_arc_gain_timed = _run_pipe_ref(gain_arc * use_arc, lag_arc)
+
+    # Decompose naive_immediate_ff excess over hold into wrong-sign, bypass, and right-sign (#466 comment)
+    pg_np = base_pipe.pipe_gain.cpu().numpy()
+    rid_np = base_pipe.regime_id.cpu().numpy()
+    diff_naive = ref_naive_imm["J_arr"] - ref_hold["J_arr"]
+    naive_decomp = dict(
+        total_minus_hold=round(float(diff_naive.mean()), 6),
+        wrong_sign_contrib=round(float(diff_naive[pg_np < 0].sum() / b_pipe), 6),
+        bypass_contrib=round(float(diff_naive[rid_np == 2].sum() / b_pipe), 6),
+        right_sign_contrib=round(float(diff_naive[pg_np > 0].sum() / b_pipe), 6),
+    )
+
+    # Monotone max-slew hindsight physical reachability upper bound (NOT a deployable policy; #466 comment)
+    e_hs = deepcopy(base_pipe)
+    hs_side = (base_pipe.pipe_gain * base_pipe.post_amp).sign()
+    hs_ys: list[torch.Tensor] = []
+    for _ in range(steps):
+        e_hs.step(-hs_side[:, None])
+        hs_ys.append((e_hs.snap[:, 0, 0] * hs_side).clone())
+    hs_mat = torch.stack(hs_ys, dim=1)
+    hs_unreach = (hs_mat[:, -min(4, steps) :] > base_pipe.spec[:, 0, 2:3]).any(dim=1)
+    hindsight_bound = dict(
+        hindsight_bound_not_deployable=True,
+        n_total=b_pipe,
+        n_last4_reachable=int((~hs_unreach).sum().item()),
+        n_last4_unreachable=int(hs_unreach.sum().item()),
+        unreachable_indices=torch.where(hs_unreach)[0].cpu().tolist(),
+    )
+
+    pc_sc = ep_pipe_cand["scores"].double().cpu().numpy()
+    pc_j = pc_sc[:, :, 0].mean(axis=1)
+    pc_tr = pc_sc[:, :, 2].sum(axis=1)
+    pc_oob = (pc_sc[:, :, 5] < 0.5).sum(axis=1)
+    pc_last4 = (pc_sc[:, -min(4, steps) :, 5] > 0.5).all(axis=1)
     pipe_by_reg: dict[str, Any] = {}
     for rname in ("immediate", "wait_pipe", "decoy_bypass"):
-        idxs = [i for i, rn in enumerate(e_pipe_cand.regime_names) if rn == rname]
+        idxs = [i for i, rn in enumerate(base_pipe.regime_names) if rn == rname]
         pipe_by_reg[rname] = dict(
             n=len(idxs),
             candidate_J=round(float(pc_j[idxs].mean()), 6),
             candidate_travel=round(float(pc_tr[idxs].mean()), 5),
             candidate_oob_ticks=round(float(pc_oob[idxs].mean()), 4),
-            hold_J=round(float(ph_j[idxs].mean()), 6),
-            immediate_ff_J=round(float(pi_j[idxs].mean()), 6),
+            candidate_last4_inband=int(pc_last4[idxs].sum()),
+            hold_J=round(float(ref_hold["J_arr"][idxs].mean()), 6),
+            cv_only_pi_J=round(float(ref_pi["J_arr"][idxs].mean()), 6),
+            immediate_ff_J=round(float(ref_naive_imm["J_arr"][idxs].mean()), 6),
+            archive_gain_immediate_J=round(float(ref_arc_gain_imm["J_arr"][idxs].mean()), 6),
+            archive_gain_timed_J=round(float(ref_arc_gain_timed["J_arr"][idxs].mean()), 6),
         )
 
+    def _strip_arr(d: dict[str, Any]) -> dict[str, Any]:
+        return {k: v for k, v in d.items() if k != "J_arr"}
+
     return dict(
-        audit_version="m4-ff-timing-audit-v1",
+        audit_version="m4-ff-timing-audit-v2",
         dv_fast_path=bool(getattr(net.cfg, "dv_fast_path", False)),
-        split=str(split).lower(),
+        split=split_norm,
         seed_offset=int(seed_offset),
         rig_seed=rig_seed,
+        rig_manifest_fingerprint=rig_fp,
         pipe_seed=pipe_seed,
+        pipe_split=split_norm,
+        pipe_split_role=pipe_split_role,
+        pipe_manifest_fingerprint=pipe_fp,
         refresh=refresh,
         views=views_out,
+        clock_shortcut_negative_control=clock_shortcut_control,
         counterfactuals=counterfactuals,
         unidentifiable_symmetric_risk=unidentifiable_risk,
         unseen_pipe_network=dict(
             b=b_pipe,
             steps=steps,
+            split=split_norm,
+            split_role=pipe_split_role,
+            seed=pipe_seed,
+            manifest_fingerprint=pipe_fp,
             candidate_J=round(float(pc_j.mean()), 6),
-            hold_J=round(float(ph_j.mean()), 6),
-            immediate_ff_J=round(float(pi_j.mean()), 6),
+            candidate_travel=round(float(pc_tr.mean()), 5),
+            candidate_last4_inband=int(pc_last4.sum()),
+            hold_J=ref_hold["J"],
+            immediate_ff_J=ref_naive_imm["J"],
+            comparators=dict(
+                hold=_strip_arr(ref_hold),
+                cv_only_pi=_strip_arr(ref_pi),
+                naive_immediate_ff=dict(**_strip_arr(ref_naive_imm), decomposition_vs_hold=naive_decomp),
+                archive_sign_active_immediate_ff=_strip_arr(ref_arc_sign_act_imm),
+                archive_gain_immediate_ff=_strip_arr(ref_arc_gain_imm),
+                archive_gain_timed_ff=_strip_arr(ref_arc_gain_timed),
+            ),
+            hindsight_last4_reachable=hindsight_bound,
             by_regime=pipe_by_reg,
         ),
     )
