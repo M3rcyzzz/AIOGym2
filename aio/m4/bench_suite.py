@@ -5375,6 +5375,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_pa.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     p_pa.add_argument("--fp32", action="store_true")
     p_pa.add_argument("--threads", type=int, default=1)
+
+    # 14) cv-half-invariance-audit (#490 plug-and-play CV half coordinate invariance audit)
+    p_ch = sub.add_parser(
+        "cv-half-invariance-audit",
+        help="Run #490 plug-and-play CV half coordinate invariance, C<->F, and physical tol/rate negative-control audit.",
+    )
+    p_ch.add_argument("--actor", required=True, help="Frozen M.4 checkpoint path.")
+    p_ch.add_argument("--horizon", type=int, default=48)
+    p_ch.add_argument("--out", default="", help="Optional output JSON path.")
+    p_ch.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
+    p_ch.add_argument("--fp32", action="store_true")
+    p_ch.add_argument("--threads", type=int, default=1)
     return ap
 
 
@@ -5541,6 +5553,29 @@ def run_priority_allocation_audit_cmd(args: argparse.Namespace) -> dict[str, Any
     return res
 
 
+def run_cv_half_invariance_audit_cmd(args: argparse.Namespace) -> dict[str, Any]:
+    """CLI handler for `python -m aio.m4.bench_suite cv-half-invariance-audit` (#490)."""
+    from aio.m4.eval_envs import cv_half_invariance_audit
+
+    if int(args.threads) > 0:
+        torch.set_num_threads(int(args.threads))
+    dev = ("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device
+    amp = bool(dev == "cuda" and (not args.fp32) and torch.cuda.is_bf16_supported())
+    net = load_m4_actor(args.actor, device=dev).eval()
+    res = cv_half_invariance_audit(
+        net,
+        horizon=int(args.horizon),
+        device=dev,
+        amp=amp,
+    )
+    if str(args.out).strip():
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(res, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    print(json.dumps(res, indent=2, allow_nan=False), flush=True)
+    return res
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == "compare-update":
@@ -5569,6 +5604,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         run_cross_loop_audit_cmd(args)
     elif args.command == "priority-allocation-audit":
         run_priority_allocation_audit_cmd(args)
+    elif args.command == "cv-half-invariance-audit":
+        run_cv_half_invariance_audit_cmd(args)
     else:
         raise ValueError(f"Unknown command: {args.command}")
     return 0

@@ -138,6 +138,7 @@ __all__ = [
     "ParallelUtilityNetwork",
     "QualityInventoryNet",
     "HflashPretrainArena",
+    "CVCoordinateScaleWrapper",
     "compositional_dims",
     "sample_ticket",
     "build_env",
@@ -2796,3 +2797,99 @@ def build_env(
             _apply_primary_only_prior(env, family)
         return env
     raise ValueError(f"Unsupported training arena family: {family!r}")
+
+
+class CVCoordinateScaleWrapper:
+    """Input-only per-unit, per-CV coordinate reparameterization wrapper for RL training (#490).
+
+    Draws log-uniform per-unit, per-CV coordinate scale factors `s_{b,c} in [scale_min, scale_max]`
+    from a separate deterministic sub-RNG and multiplies ONLY controlled-CV coordinate inputs:
+      - `hist / archive / snap`: CV cols 0 (`pv`) and 3 (`ref`)
+      - `spec`: CV cols 0 (`lo`), 1 (`hi`) clamped to `[-16, 16]` and col 2 (`tol`) clamped to `[1e-6, 16]`
+    Physical plant dynamics, RL rewards/costs, targets, valve rates, read-only DVs, MV inputs,
+    weights, zones, prices, work orders, and failure/trip events remain 100% IDENTICAL.
+    """
+
+    def __init__(
+        self,
+        env: Any,
+        *,
+        seed: int,
+        scale_min: float = 0.25,
+        scale_max: float = 4.0,
+    ) -> None:
+        s_lo = float(scale_min)
+        s_hi = float(scale_max)
+        if not (math.isfinite(s_lo) and math.isfinite(s_hi) and 0.0 < s_lo <= s_hi):
+            raise ValueError(f"Invalid CV scale range: [{scale_min}, {scale_max}]")
+        self._env = env
+        self.scale_min = s_lo
+        self.scale_max = s_hi
+        c = int(env.c)
+        b = int(env.b)
+        dev = env.spec.device
+        dtype = env.spec.dtype
+        # Identify controlled CVs (weight > 0 or zone > 0.5); keep read-only DVs / padded slots at scale 1.0
+        ctrl_mask = (env.spec[:, :c, 3] > 0.0) | (env.spec[:, :c, 4] > 0.5)
+        if math.isclose(s_lo, s_hi, rel_tol=0.0, abs_tol=1e-12):
+            s = torch.full((b, c), s_lo, device=dev, dtype=dtype)
+        else:
+            g_sc = torch.Generator(device=dev).manual_seed((int(seed) ^ 0x4905CA1E) & ((1 << 63) - 1))
+            log_lo, log_hi = math.log(s_lo), math.log(s_hi)
+            u_sc = torch.rand((b, c), generator=g_sc, device=dev, dtype=dtype)
+            s = torch.exp(log_lo + (log_hi - log_lo) * u_sc)
+        self._cv_scale = torch.where(ctrl_mask, s, torch.ones((b, c), device=dev, dtype=dtype))
+        self._sync_tensors()
+
+    def _scale_records(self, x: torch.Tensor) -> torch.Tensor:
+        c = int(self._env.c)
+        out = x.clone()
+        sc = self._cv_scale.to(device=out.device, dtype=out.dtype)
+        if out.ndim == 3:
+            # (B, C+M, F_REC)
+            out[:, :c, 0] = out[:, :c, 0] * sc
+            out[:, :c, 3] = out[:, :c, 3] * sc
+        elif out.ndim == 4:
+            # (B, W+1, C+M, F_REC)
+            out[:, :, :c, 0] = out[:, :, :c, 0] * sc[:, None, :]
+            out[:, :, :c, 3] = out[:, :, :c, 3] * sc[:, None, :]
+        elif out.ndim == 5:
+            # (B, K, W+1, C+M, F_REC)
+            out[:, :, :, :c, 0] = out[:, :, :, :c, 0] * sc[:, None, None, :]
+            out[:, :, :, :c, 3] = out[:, :, :, :c, 3] * sc[:, None, None, :]
+        else:
+            raise ValueError(f"Unexpected record tensor rank {out.ndim}")
+        return out
+
+    def _scale_spec(self, sp: torch.Tensor) -> torch.Tensor:
+        c = int(self._env.c)
+        out = sp.clone()
+        sc = self._cv_scale.to(device=out.device, dtype=out.dtype)
+        out[:, :c, 0] = (out[:, :c, 0] * sc).clamp(-16.0, 16.0)
+        out[:, :c, 1] = (out[:, :c, 1] * sc).clamp(-16.0, 16.0)
+        out[:, :c, 2] = (out[:, :c, 2] * sc).clamp(1e-6, 16.0)
+        return out
+
+    def _sync_tensors(self) -> None:
+        self.hist = self._scale_records(self._env.hist)
+        self.archive = self._scale_records(self._env.archive) if getattr(self._env, "archive", None) is not None else None
+        self.snap = self._scale_records(self._env.snap)
+        self.spec = self._scale_spec(self._env.spec)
+
+    def fork(self, groups: int) -> None:
+        self._env.fork(groups)
+        g = int(groups)
+        if g > 1:
+            self._cv_scale = self._cv_scale.repeat_interleave(g, dim=0)
+        self._sync_tensors()
+
+    def step(self, action: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        cost, metrics = self._env.step(action)
+        self.snap = self._scale_records(self._env.snap)
+        if getattr(self._env, "dynamic_spec", False):
+            self.spec = self._scale_spec(self._env.spec)
+        return cost, metrics
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._env, name)
+

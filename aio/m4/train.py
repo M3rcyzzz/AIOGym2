@@ -33,6 +33,7 @@ from typing import Any, Mapping, Optional, Sequence, Union
 import torch
 
 from aio.m4.arena import (
+    CVCoordinateScaleWrapper,
     build_env,
     sample_ticket,
 )
@@ -766,6 +767,23 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Enable dedicated column 6 (F_SPEC_V2=7) work-order strict_band input separate from price (#486).",
     )
+    p.add_argument(
+        "--cv-scale-aug",
+        action="store_true",
+        help="Enable input-only per-unit, per-CV log-uniform coordinate reparameterization during RL training (#490).",
+    )
+    p.add_argument(
+        "--cv-scale-aug-min",
+        type=float,
+        default=0.25,
+        help="Lower bound for --cv-scale-aug log-uniform CV coordinate scale factor (> 0).",
+    )
+    p.add_argument(
+        "--cv-scale-aug-max",
+        type=float,
+        default=4.0,
+        help="Upper bound for --cv-scale-aug log-uniform CV coordinate scale factor (>= min).",
+    )
 
     p.add_argument("--steps", type=int, default=128)
     p.add_argument("--groups", type=int, default=4)
@@ -1037,6 +1055,9 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
         "quiet_hours",
     }
     spec = {k: v for k, v in vars(a).items() if k not in non_recipe_keys}
+    if not bool(getattr(a, "cv_scale_aug", False)):
+        for _k in ("cv_scale_aug", "cv_scale_aug_min", "cv_scale_aug_max"):
+            spec.pop(_k, None)
     recipe_cfg_dict = _arch_cfg(cfg).to_dict()
     recipe_key = hashlib.sha256(
         json.dumps([recipe_cfg_dict, spec], sort_keys=True, allow_nan=False).encode("utf-8")
@@ -1238,6 +1259,13 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
         step_archive_k = _select_archive_k(int(a.seed), i, cfg.archive, archive_k_choices)
         step_noise_hold = _select_noise_hold(int(a.seed), i, desc, int(a.noise_hold), noise_hold_choices)
         env = _build_env_with_archive(cfg, desc, eff_batch, int(a.steps), dev, step_archive_k)
+        if bool(getattr(a, "cv_scale_aug", False)):
+            env = CVCoordinateScaleWrapper(
+                env,
+                seed=int(desc["seed"]) ^ (i * 2654435761),
+                scale_min=float(a.cv_scale_aug_min),
+                scale_max=float(a.cv_scale_aug_max),
+            )
         ep = roll(
             net,
             env,
