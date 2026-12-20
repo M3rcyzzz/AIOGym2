@@ -84,6 +84,8 @@ __all__ = [
     "build_exposed_m4_eval_ledger",
     "build_disjoint_dev_selection_manifest",
     "audit_seed_disjointness",
+    "SignFlipEnvWrapper",
+    "sign_symmetry_audit",
     "make_eval_env",
 ]
 
@@ -3201,4 +3203,259 @@ def order_swap_audit(
         use_dev_cases=bool(use_dev_cases),
         tol=float(tol),
         results=out_priors,
+    )
+
+
+class SignFlipEnvWrapper:
+    """Physically equivalent sign-convention wrapper for PairRig / single-loop equivariance audits (#452).
+
+    Supported modes:
+      - `mv_flip`: reverses MV engineering sign (`u -> -u`, flipping MV history/request/feedback/
+        discrepancy/directional-saturation/limits and known prior direction while keeping validity,
+        age, and authority intact; sends `-act` back to the physical plant).
+      - `cv_flip`: reverses CV & target engineering sign (`y -> -y`, `sp -> -sp`, swapping CV
+        limits and flipping known prior direction; sends `+act` directly to the physical plant).
+    """
+
+    def __init__(self, inner: Any, mode: str) -> None:
+        if mode not in ("mv_flip", "cv_flip"):
+            raise ValueError(f"Unsupported sign-flip mode: {mode!r}")
+        self._inner = inner
+        self.mode = mode
+        self.b = inner.b
+        self.c = inner.c
+        self.m = inner.m
+        self.dev = inner.dev
+        self.groups = inner.groups
+        self.w = inner.w
+        self.steps = inner.steps
+        self.dt = inner.dt
+        self.dt_nom = getattr(inner, "dt_nom", inner.dt)
+        self.mob = inner.mob
+        self.rate = inner.rate
+        self.dead = inner.dead
+        self.sign = inner.sign * (-1.0)
+        self.gain = inner.gain * (-1.0)
+        self.target = (-inner.target) if mode == "cv_flip" else inner.target.clone()
+
+        self.prior = inner.prior.clone()
+        self.prior[..., 1] = -self.prior[..., 1]
+
+        self.spec = self._transform_spec(inner.spec)
+        self.hist = self._transform_records(inner.hist)
+        self.archive = self._transform_records(inner.archive) if inner.archive is not None else None
+        self.snap = self._transform_records(inner.snap)
+
+    def _transform_spec(self, spec: torch.Tensor) -> torch.Tensor:
+        out = spec.clone()
+        c = self.c
+        if self.mode == "mv_flip":
+            lo = out[..., c:, 0].clone()
+            hi = out[..., c:, 1].clone()
+            out[..., c:, 0] = -hi
+            out[..., c:, 1] = -lo
+        else:
+            lo = out[..., :c, 0].clone()
+            hi = out[..., :c, 1].clone()
+            out[..., :c, 0] = -hi
+            out[..., :c, 1] = -lo
+        return out
+
+    def _transform_records(self, rec: torch.Tensor) -> torch.Tensor:
+        out = rec.clone()
+        c = self.c
+        if self.mode == "mv_flip":
+            out[..., c:, 0] = -out[..., c:, 0]
+            out[..., c:, 3] = -out[..., c:, 3]
+            out[..., c:, 4] = -out[..., c:, 4]
+            out[..., c:, 5] = -out[..., c:, 5]
+            out[..., c:, 6] = -out[..., c:, 6]
+        else:
+            out[..., :c, 0] = -out[..., :c, 0]
+            out[..., :c, 3] = -out[..., :c, 3]
+        return out
+
+    def fork(self, g: int) -> None:
+        self._inner.fork(g)
+
+    def step(self, act: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        phys_act = (-act) if self.mode == "mv_flip" else act
+        cost, metrics = self._inner.step(phys_act)
+        self.dead = self._inner.dead
+        self.mob = self._inner.mob
+        self.snap = self._transform_records(self._inner.snap)
+        return cost, metrics
+
+
+def _per_side_pair_metrics(ep: dict[str, Any], env: Any, deadband: float) -> dict[str, Any]:
+    """Compute per-side (`+gain` vs `-gain`), pair-joint, first-move, and end4-in-band stats (#452)."""
+    scores = ep["scores"].double().cpu()
+    cmd = ep["cmd"].double().cpu()  # (2*n, T, M)
+    ng, t_steps = scores.shape[:2]
+    n_pairs = ng // 2
+    j_u = scores[:, :, 0].mean(dim=1)
+    tr_u = scores[:, :, 2].sum(dim=1)
+    in_b = scores[:, :, 5] > 0.5
+    end4 = in_b[:, -min(4, t_steps) :].all(dim=1)
+    touched = in_b.any(dim=1)
+
+    sign_u = env.sign.detach().cpu().double().reshape(ng)
+    targ_u = env.target[:, 0].detach().cpu().double().reshape(ng)
+    a0 = cmd[:, 0, 0]
+    dir_ok = (a0 * targ_u * sign_u) > 0.0
+    moved_t = cmd.abs().amax(dim=-1) > 1e-12  # (2*n, T) effective nonzero action after deadband
+    ever_moved = moved_t.any(dim=1)
+    first_idx = torch.where(
+        ever_moved,
+        moved_t.float().argmax(dim=1).double(),
+        torch.full((ng,), float("nan"), dtype=torch.float64),
+    )
+
+    pos_m = sign_u > 0.0
+    neg_m = sign_u < 0.0
+    dir_pair = dir_ok.reshape(n_pairs, 2).all(dim=1)
+    ever_pair = ever_moved.reshape(n_pairs, 2).all(dim=1)
+    end4_pair = end4.reshape(n_pairs, 2).all(dim=1)
+
+    def _mean_finite(vals: torch.Tensor) -> Optional[float]:
+        f = vals[torch.isfinite(vals)]
+        return round(float(f.mean().item()), 4) if int(f.numel()) > 0 else None
+
+    return dict(
+        deadband=round(float(deadband), 6),
+        J_pos=round(float(j_u[pos_m].mean().item()), 7),
+        J_neg=round(float(j_u[neg_m].mean().item()), 7),
+        travel_pos=round(float(tr_u[pos_m].mean().item()), 5),
+        travel_neg=round(float(tr_u[neg_m].mean().item()), 5),
+        first_tick_dir_pos=round(float(dir_ok[pos_m].double().mean().item()), 6),
+        first_tick_dir_neg=round(float(dir_ok[neg_m].double().mean().item()), 6),
+        both_sides_first_tick_dir_rate=round(float(dir_pair.double().mean().item()), 6),
+        ever_moved_pos_rate=round(float(ever_moved[pos_m].double().mean().item()), 6),
+        ever_moved_neg_rate=round(float(ever_moved[neg_m].double().mean().item()), 6),
+        ever_moved_both_rate=round(float(ever_pair.double().mean().item()), 6),
+        first_effective_move_tick_pos_mean=_mean_finite(first_idx[pos_m]),
+        first_effective_move_tick_neg_mean=_mean_finite(first_idx[neg_m]),
+        end4_in_band_pos_rate=round(float(end4[pos_m].double().mean().item()), 6),
+        end4_in_band_neg_rate=round(float(end4[neg_m].double().mean().item()), 6),
+        end4_in_band_both_rate=round(float(end4_pair.double().mean().item()), 6),
+        touched_band_pos_rate=round(float(touched[pos_m].double().mean().item()), 6),
+        touched_band_neg_rate=round(float(touched[neg_m].double().mean().item()), 6),
+        touched_band_rate=round(float(touched.double().mean().item()), 6),
+    )
+
+
+@torch.no_grad()
+def sign_symmetry_audit(
+    cfg: Any,
+    *,
+    net: Optional[Any] = None,
+    baseline_factory: Optional[Callable[[], Any]] = None,
+    where_list: Sequence[str] = ("recent", "archive"),
+    views: Sequence[str] = ("right", "wrong", "flat", "told"),
+    n_pairs: int = 32,
+    steps: int = 64,
+    seed_offset: int = 0,
+    split: str = "dev",
+    device: str = "cpu",
+    amp: bool = False,
+) -> dict[str, Any]:
+    """Audit per-side `+gain/-gain` delivery and physical MV/CV sign-flip equivariance (#452).
+
+    Runs identical `PairRig(task='sign')` plants in original coordinates (`orig`), MV-sign-flipped
+    coordinates (`mv_flip`: `u -> -u`, physical plant receives `-a'`), and CV/target-sign-flipped
+    coordinates (`cv_flip`: `y, sp -> -y, -sp`, physical plant receives `+a'`), comparing per-unit
+    first action, episode cost `J`, travel, and end-4-tick in-band delivery.
+    """
+    from types import SimpleNamespace
+    from aio.m4.rl import roll
+
+    if net is None and baseline_factory is None:
+        raise ValueError("Provide either `net` or `baseline_factory` to sign_symmetry_audit()")
+    case_map = DEV_CASE_MAP if str(split).lower() == "dev" else EVAL_CASE_MAP
+    pol_obj = net if net is not None else SimpleNamespace(cfg=cfg)
+    out: dict[str, Any] = {}
+
+    for where in where_list:
+        cname = f"pair_sign_{where}"
+        case = case_map[cname]
+        run_seed = int(case.seed) + int(seed_offset)
+        assert_seed_split(run_seed, split, context=f"sign_symmetry_audit:{cname}")
+        w_views = list(views)
+        if where == "archive" and "no_archive" not in w_views:
+            w_views.append("no_archive")
+
+        by_view: dict[str, Any] = {}
+        flat_j_orig: Optional[torch.Tensor] = None
+        for view in w_views:
+            base_view = "right" if view == "no_archive" else view
+
+            def _make_rig() -> PairRig:
+                e = PairRig(
+                    cfg,
+                    n=int(n_pairs),
+                    steps=int(steps),
+                    seed=run_seed,
+                    task="sign",
+                    where=where,
+                    view=base_view,
+                    device=device,
+                    lag_pair=case.lag_pair,
+                )
+                if view == "no_archive":
+                    e.archive = None
+                return e
+
+            e_orig = _make_rig()
+            b_orig = baseline_factory() if baseline_factory is not None else None
+            ep_orig = roll(pol_obj, e_orig, int(steps), 1, run_seed + 1, 0.0, amp=(amp and b_orig is None), baseline=b_orig)
+            ps_orig = _per_side_pair_metrics(ep_orig, e_orig, float(cfg.deadband))
+
+            a0_orig = ep_orig["cmd"][:, 0, 0].double().cpu()
+            j_orig = ep_orig["scores"][:, :, 0].double().cpu().mean(dim=1)
+            tr_orig = ep_orig["scores"][:, :, 2].double().cpu().sum(dim=1)
+            end4_orig = (ep_orig["scores"][:, -min(4, int(steps)) :, 5].double().cpu() > 0.5).all(dim=1)
+            if view == "flat":
+                flat_j_orig = j_orig
+
+            flips_out: dict[str, Any] = {}
+            for mode in ("mv_flip", "cv_flip"):
+                e_raw = _make_rig()
+                e_wrap = SignFlipEnvWrapper(e_raw, mode=mode)
+                b_fl = baseline_factory() if baseline_factory is not None else None
+                ep_fl = roll(pol_obj, e_wrap, int(steps), 1, run_seed + 1, 0.0, amp=(amp and b_fl is None), baseline=b_fl)
+                a0_fl_phys = (-ep_fl["cmd"][:, 0, 0] if mode == "mv_flip" else ep_fl["cmd"][:, 0, 0]).double().cpu()
+                j_fl = ep_fl["scores"][:, :, 0].double().cpu().mean(dim=1)
+                tr_fl = ep_fl["scores"][:, :, 2].double().cpu().sum(dim=1)
+                end4_fl = (ep_fl["scores"][:, -min(4, int(steps)) :, 5].double().cpu() > 0.5).all(dim=1)
+                flips_out[mode] = dict(
+                    max_abs_a0_diff=round(float((a0_orig - a0_fl_phys).abs().max().item()), 7),
+                    mean_abs_a0_diff=round(float((a0_orig - a0_fl_phys).abs().mean().item()), 7),
+                    max_abs_J_diff=round(float((j_orig - j_fl).abs().max().item()), 7),
+                    mean_abs_J_diff=round(float((j_orig - j_fl).abs().mean().item()), 7),
+                    max_abs_travel_diff=round(float((tr_orig - tr_fl).abs().max().item()), 6),
+                    end4_in_band_orig_rate=round(float(end4_orig.double().mean().item()), 6),
+                    end4_in_band_flip_rate=round(float(end4_fl.double().mean().item()), 6),
+                    end4_in_band_exact_match_rate=round(float((end4_orig == end4_fl).double().mean().item()), 6),
+                )
+            by_view[view] = dict(per_side=ps_orig, symmetry=flips_out, _j_orig=j_orig)
+
+        if flat_j_orig is not None:
+            for view, vobj in by_view.items():
+                if view != "flat":
+                    diff_u = (vobj["_j_orig"] - flat_j_orig).reshape(int(n_pairs), 2)
+                    both_ben = (diff_u[:, 0] < -1e-6) & (diff_u[:, 1] < -1e-6)
+                    vobj["per_side"]["both_sides_benefit_vs_flat_rate"] = round(float(both_ben.double().mean().item()), 6)
+                    vobj["per_side"]["pos_minus_flat_J"] = round(float(diff_u[:, 0].mean().item()), 7)
+                    vobj["per_side"]["neg_minus_flat_J"] = round(float(diff_u[:, 1].mean().item()), 7)
+        for vobj in by_view.values():
+            vobj.pop("_j_orig", None)
+
+        out[cname] = dict(seed=run_seed, n_pairs=int(n_pairs), steps=int(steps), views=by_view)
+
+    return dict(
+        audit_version="m4-sign-symmetry-v1",
+        split=str(split).lower(),
+        seed_offset=int(seed_offset),
+        deadband=round(float(cfg.deadband), 6),
+        cases=out,
     )
