@@ -52,6 +52,7 @@ __all__ = [
     "pairs",
     "hold_policy",
     "BumplessPI",
+    "AirHeaderSitePI",
     "EdgeLimitGuard",
     "ORDER_SWAP_DOMAINS",
     "ORDER_SWAP_DEV_OFFSETS",
@@ -822,6 +823,7 @@ class CompressedAirHeaderPlant:
         archive_k: Optional[int] = None,
         feasibility: str = "nominal",
         load_profile: Optional[str] = None,
+        history_controller: str | Callable[[Any, int], torch.Tensor] = "legacy",
     ) -> None:
         if int(z) < 2:
             raise ValueError(f"CompressedAirHeaderPlant requires z >= 2, got {z}")
@@ -999,11 +1001,37 @@ class CompressedAirHeaderPlant:
         self._legacy_prev_err = zero(self.b, c)
         self._legacy_init = False
 
-        # Generate realistic closed-loop pre-takeover history under the legacy controller.
+        # Resolve pre-handover history controller (#460): default "legacy" preserves bit-exact
+        # regression histories; "site_tuned" or any callable (e.g. DEV-locked strong BumplessPI)
+        # generates the shared pre-handover trajectory on the EXACT same plant physics & noise.
+        if isinstance(history_controller, str):
+            if history_controller == "legacy":
+                hist_ctl: Optional[Callable[[Any, int], torch.Tensor]] = None
+                self.history_controller_name = "legacy"
+            elif history_controller == "site_tuned":
+                hist_ctl = AirHeaderSitePI()
+                self.history_controller_name = "site_tuned"
+            else:
+                raise ValueError(
+                    f"Unsupported history_controller: {history_controller!r} "
+                    "(expected 'legacy', 'site_tuned', or callable)"
+                )
+        elif callable(history_controller):
+            hist_ctl = history_controller
+            if hasattr(hist_ctl, "reset"):
+                hist_ctl.reset()
+            self.history_controller_name = getattr(hist_ctl, "name", type(hist_ctl).__name__)
+        else:
+            raise TypeError(f"history_controller must be str or callable, got {type(history_controller).__name__}")
+
+        # Generate realistic closed-loop pre-takeover history under the incumbent controller.
         full_hist = zero(self.b, self.w + 1, c + m, F_REC)
         zero_cmd = zero(self.b, m)
         self._record(zero_cmd, 0)
         full_hist[:, 0] = self.snap
+
+        pre_inband = torch.zeros(self.b, self.w, device=dev, dtype=torch.bool)
+        pre_max_err = torch.zeros(self.b, self.w, device=dev, dtype=torch.float32)
 
         for k in range(self.w):
             # Mild pre-shift demand/setpoint excitation so plant dynamics are visible in history.
@@ -1013,10 +1041,21 @@ class CompressedAirHeaderPlant:
                 self.target = torch.cat((zero(self.b, 1) + 0.15, zero(self.b, self.z) + 0.08), dim=1)
             elif k == (3 * self.w) // 4:
                 self.target = zero(self.b, c)
-            act_leg = self.legacy_action(k)
-            self._advance_phys(act_leg, dem_k)
-            self._record(act_leg, k + 1)
+            if hist_ctl is None:
+                act_pre = self.legacy_action(k)
+            else:
+                act_pre = hist_ctl(self, k).to(dtype=torch.float32) * self.snap[:, self.c :, 8]
+            self._advance_phys(act_pre, dem_k)
+            self._record(act_pre, k + 1)
             full_hist[:, k + 1] = self.snap
+            err_k = (self.phys - self.target).abs()
+            pre_inband[:, k] = (err_k <= cv_tol).all(dim=1)
+            pre_max_err[:, k] = err_k.amax(dim=1)
+
+        tail_pre = min(8, max(1, self.w))
+        self.pre_handover_inband_frac = pre_inband.double().mean(dim=1).cpu()
+        self.pre_handover_last8_inband_frac = pre_inband[:, -tail_pre:].double().mean(dim=1).cpu()
+        self.pre_handover_last8_max_abs_err = pre_max_err[:, -tail_pre:].double().amax(dim=1).cpu()
 
         # Handover boundary: set shift operating targets, save initial pressures, and reset step counter.
         self.time = 0
@@ -1037,6 +1076,23 @@ class CompressedAirHeaderPlant:
             self.hist = full_hist[:, -win - 1 :].clone()
         else:
             self.hist = full_hist.clone()
+
+    def primary_prior_sign(self) -> torch.Tensor:
+        """Return primary SISO loop sign matrix `(b, c, m)` (header->lead, branch j->valve j)."""
+        sgn = torch.zeros(self.b, self.c, self.m, device=self.q.device, dtype=torch.float32)
+        sgn[:, 0, 0] = 1.0
+        for j in range(self.z):
+            sgn[:, 1 + j, 2 + j] = 1.0
+        return sgn
+
+    def plant_manifest_fingerprint(self) -> str:
+        """Deterministic SHA-256 fingerprint of physical plant parameters for cross-device parity (#460)."""
+        h = hashlib.sha256()
+        for name in ("v_hdr", "v_br", "c_v", "tau_comp", "d_base", "d_surge", "price", "goal_shift"):
+            arr = getattr(self, name).detach().cpu().to(torch.float32).contiguous().numpy()
+            h.update(name.encode("utf-8"))
+            h.update(arr.tobytes())
+        return h.hexdigest()[:16]
 
     def fork(self, g: int) -> None:
         if int(g) != 1:
@@ -1997,12 +2053,22 @@ class BumplessPI:
     """Bumpless incremental PI using ONLY disclosed public prior and measurements.
 
     Zero access to private plant gains, delays, topologies, or true noise-free states.
+    Optional `prior_sign` lets an incumbent site primary-loop PI run during pre-handover
+    history generation without altering `env.prior` disclosed to the candidate (#460).
     """
 
-    def __init__(self, kp: float, ki: float, kick: float = 1.0) -> None:
+    def __init__(
+        self,
+        kp: float,
+        ki: float,
+        kick: float = 1.0,
+        *,
+        prior_sign: Optional[torch.Tensor] = None,
+    ) -> None:
         self.kp = float(kp)
         self.ki = float(ki)
         self.kick = float(kick)
+        self.prior_sign = prior_sign
         self.prev: Optional[torch.Tensor] = None
 
     def reset(self) -> None:
@@ -2013,7 +2079,7 @@ class BumplessPI:
         tol = env.spec[:, : env.c, 2]
         z = err.sign() * (err.abs() - tol).relu()
         err = torch.where(env.zmask.bool(), z, err)
-        sign = env.prior[:, :, :, 1]
+        sign = env.prior[:, :, :, 1] if self.prior_sign is None else self.prior_sign.to(device=err.device, dtype=err.dtype)
         # Signed mixing strictly on the disclosed public prior graph.
         signal = (err[:, :, None] * sign).sum(dim=1) / sign.abs().sum(dim=1).clamp_min(1.0).sqrt()
         if self.prev is None:
@@ -2021,6 +2087,49 @@ class BumplessPI:
         q = (self.kp * (signal - self.prev) + self.ki * signal) / env.rate
         self.prev = signal
         return q.clamp(-1.0, 1.0)
+
+
+class AirHeaderSitePI:
+    """Public-observation site-tuned PI reference for CompressedAirHeaderPlant (#460).
+
+    Strictly an offline evaluation reference comparator (NEVER embedded in any deployed
+    neural controller). Reads ONLY public pressures, targets, authority masks, commands,
+    and rate limits (`env.snap`, `env.spec`) using known site wiring (header, branches,
+    lead/trim compressor identity) — zero access to internal volumes, disturbances, or
+    future trajectories. Not a blind comparator (`BLIND_CONTROL = False`).
+    """
+
+    EVAL_REFERENCE_ONLY: bool = True
+    USES_SITE_WIRING: bool = True
+    BLIND_CONTROL: bool = False
+
+    def __init__(
+        self,
+        kp: float = 2.5,
+        ki: float = 0.15,
+        trim_k: float = 0.04,
+        trim_eq: float = -0.20,
+    ) -> None:
+        self.kp = float(kp)
+        self.ki = float(ki)
+        self.trim_k = float(trim_k)
+        self.trim_eq = float(trim_eq)
+        self.prev: Optional[torch.Tensor] = None
+
+    def reset(self) -> None:
+        self.prev = None
+
+    def __call__(self, env: Any, tick: int) -> torch.Tensor:
+        v = env.snap[:, : env.c]
+        u = env.snap[:, env.c :]
+        err = (v[..., 3] - v[..., 0]).clone()
+        err[:, 0] = err[:, 0] + err[:, 1:].mean(dim=1)
+        prev = torch.zeros_like(err) if self.prev is None else self.prev
+        q = self.kp * (err - prev) + self.ki * err
+        self.prev = err
+        trim = -self.trim_k * (u[:, 1:2, 0] - self.trim_eq)
+        req = torch.cat((q[:, :1], trim, q[:, 1:]), dim=1)
+        return (req / env.spec[:, env.c :, 2]).clamp(-1.0, 1.0) * u[..., 8]
 
 
 @torch.no_grad()
