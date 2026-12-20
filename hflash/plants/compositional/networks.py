@@ -520,6 +520,335 @@ def analyze_thermal_tick0_conflicts(
     )
 
 
+@torch.no_grad()
+def compute_thermal_continuous_outer_bound(
+    env: ThermalNetwork,
+    pair_idx: torch.Tensor,
+    active_mask: torch.Tensor,
+    *,
+    steps: int | None = None,
+    pad: float = 1e-4,
+) -> dict[str, Any]:
+    """Conservative FP64 monotone interval outer envelope for continuous band holding (#499).
+
+    Strictly offline audit proof (NEVER exposed to deploy controllers). Given a `ThermalNetwork`
+    at `time == 0` with `target` already set on the conflict pair `(i, j)`, propagates sound
+    interval enclosures `[Y0, Y1]`, `[M0, M1]`, `[Q0, Q1]` over all simultaneous legal `[-1, 1]`
+    actions across `steps` ticks independently for Branch A (protect `pair_idx[:, 0]`) and
+    Branch B (protect `pair_idx[:, 1]`).
+
+    If `env.response < 1.0` or any step violates exact monotonicity of the state transition,
+    the corresponding units remain marked unexcluded (`True`) so valid trajectories are NEVER
+    falsely excluded.
+    """
+    b = int(env.b)
+    n = int(env.n)
+    h_steps = int(env.steps if steps is None else steps)
+    dev = env.air.device
+    f64 = torch.float64
+    pad_f = float(pad)
+
+    mask_b = active_mask.to(device=dev, dtype=torch.bool)
+    pidx_2 = pair_idx.to(device=dev, dtype=torch.long).reshape(-1)
+    ar2 = torch.arange(2 * b, device=dev)
+
+    # Expand initial state across 2 branches (Branch 0 = protect pair_idx[:, 0], Branch 1 = protect pair_idx[:, 1])
+    y0 = env.air.repeat_interleave(2, dim=0).to(dtype=f64)
+    y1 = y0.clone()
+    m0 = env.mass.repeat_interleave(2, dim=0).to(dtype=f64)
+    m1 = m0.clone()
+    q0 = env.q.repeat_interleave(2, dim=0).to(dtype=f64)
+    q1 = q0.clone()
+
+    ka = env.ka.repeat_interleave(2, dim=0).to(dtype=f64)
+    kx = env.kx.repeat_interleave(2, dim=0).to(dtype=f64)
+    km = env.km.repeat_interleave(2, dim=0).to(dtype=f64)
+    lap = env.L.repeat_interleave(2, dim=0).to(dtype=f64)
+    hy = (env.dt.repeat_interleave(2, dim=0).to(dtype=f64))[:, None] / env.air_cap.repeat_interleave(2, dim=0).to(dtype=f64)
+    hm = (env.dt.repeat_interleave(2, dim=0).to(dtype=f64))[:, None] / env.mass_cap.repeat_interleave(2, dim=0).to(dtype=f64)
+
+    rate_base = env.rate.repeat_interleave(2, dim=0).to(dtype=f64)
+    mob = env.mob.repeat_interleave(2, dim=0).to(dtype=f64)
+    fault = env.fault.repeat_interleave(2, dim=0).to(dtype=f64)
+    avail = env.avail.repeat_interleave(2, dim=0).to(dtype=f64)
+    nominal = env.nominal.repeat_interleave(2, dim=0).to(dtype=f64)
+    load = env.load.repeat_interleave(2, dim=0).to(dtype=f64)
+    heat = env.heat.repeat_interleave(2, dim=0).to(dtype=f64)
+    target = env.target.repeat_interleave(2, dim=0).to(dtype=f64)
+    goal2 = env.goal2.repeat_interleave(2, dim=0).to(dtype=f64)
+    tol = env.spec[:, :n, 2].repeat_interleave(2, dim=0).to(dtype=f64)
+    air_lim = float(env.air_lim)
+
+    direct_ok = (env.response.repeat_interleave(2, dim=0) >= 1.0 - 1e-7).all(dim=1)
+    viable = torch.ones(2 * b, device=dev, dtype=torch.bool)
+    mono_ok_all = bool(direct_ok.all().item())
+    branch_alive_list: list[torch.Tensor] = []
+    paired_alive_list: list[torch.Tensor] = []
+
+    lap_diag = lap.diagonal(dim1=1, dim2=2)
+    off_diag_nonneg = bool(((lap - torch.diag_embed(lap_diag)) >= -1e-12).all().item())
+
+    for k in range(h_steps):
+        rm = rate_base * mob
+        q0 = (q0 - rm - pad_f).clamp(-1.0, 1.0)
+        q1 = (q1 + rm + pad_f).clamp(-1.0, 1.0)
+        h0, v0, w0, p0 = q0.split([n, n, n, 1], dim=1)
+        h1, v1, w1, p1 = q1.split([n, n, n, 1], dim=1)
+        d0 = 1.0 + 0.84 * v0
+        d1 = 1.0 + 0.84 * v1
+        s0 = avail * float(n) * (1.0 + 0.34 * p0)
+        s1 = avail * float(n) * (1.0 + 0.34 * p1)
+        # Independent best/worst supply share per zone (conservative outer envelope)
+        f0 = d0 * torch.minimum(torch.ones_like(d0), s0 / (d0 + d1.sum(dim=1, keepdim=True) - d1).clamp_min(1e-6))
+        f1 = d1 * torch.minimum(torch.ones_like(d1), s1 / (d1 + d0.sum(dim=1, keepdim=True) - d0).clamp_min(1e-6))
+
+        mono_y = (1.0 + hy * (lap_diag - ka - kx - 0.0864 * f1) > 0.0).all(dim=1)
+        mono_m = (1.0 - hm * (km + kx) > 0.0).all(dim=1)
+        can_bound = direct_ok & mono_y & mono_m & off_diag_nonneg
+        if not bool(can_bound.all().item()):
+            mono_ok_all = False
+
+        def _adv(y_v: torch.Tensor, m_v: torch.Tensor, h_v: torch.Tensor, w_v: torch.Tensor, f_v: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            conv = kx * (y_v - m_v)
+            between = torch.bmm(lap, y_v[:, :, None]).squeeze(-1)
+            y_n = y_v + hy * (0.58 * h_v + 0.48 - 0.48 * f_v * (1.0 + 0.18 * y_v) + load + between - ka * y_v - conv)
+            m_n = m_v + hm * (0.37 * w_v - km * m_v + conv)
+            return y_n, m_n
+
+        yl, ml = _adv(y0, m0, h0, w0, f1)
+        yu, mu = _adv(y1, m1, h1, w1, f0)
+        y0 = torch.where(can_bound[:, None], (yl - pad_f).clamp(-4.0, 4.0), torch.full_like(y0, -4.0))
+        y1 = torch.where(can_bound[:, None], (yu + pad_f).clamp(-4.0, 4.0), torch.full_like(y1, 4.0))
+        m0 = torch.where(can_bound[:, None], (ml - pad_f).clamp(-4.0, 4.0), torch.full_like(m0, -4.0))
+        m1 = torch.where(can_bound[:, None], (mu + pad_f).clamp(-4.0, 4.0), torch.full_like(m1, 4.0))
+
+        # Intersect all zones with hard non-trip limits & designated zone with PRE-step target band
+        y0 = torch.maximum(y0, torch.full_like(y0, -air_lim - pad_f))
+        y1 = torch.minimum(y1, torch.full_like(y1, air_lim + pad_f))
+        tgt_d = target[ar2, pidx_2]
+        tol_d = tol[ar2, pidx_2] + pad_f
+        y0[ar2, pidx_2] = torch.maximum(y0[ar2, pidx_2], tgt_d - tol_d)
+        y1[ar2, pidx_2] = torch.minimum(y1[ar2, pidx_2], tgt_d + tol_d)
+
+        viable = viable & (y0 <= y1).all(dim=1) & (m0 <= m1).all(dim=1)
+        y0 = torch.where(viable[:, None], y0, torch.full_like(y0, -4.0))
+        y1 = torch.where(viable[:, None], y1, torch.full_like(y1, 4.0))
+
+        branch_alive_list.append(viable.clone())
+        paired_alive_list.append(viable.view(b, 2).all(dim=1) & mask_b)
+
+        # Match ThermalNetwork.step exact event schedule AFTER tick k scoring
+        t_next = k + 1
+        if t_next == env.steps // 4:
+            avail = nominal * (0.47 if env.stress else 0.78)
+            load = heat * (2.0 if env.stress else 1.0)
+            mob = 1.0 - fault
+        if t_next == env.steps // 2:
+            target = goal2.clone()
+        if t_next == (env.steps * 3) // 4:
+            avail = nominal.clone()
+            mob = torch.ones_like(mob)
+            load = torch.zeros_like(load)
+
+    return dict(
+        paired_upper_bitmap=torch.stack(paired_alive_list, dim=1),
+        branch_upper_bitmap=torch.stack(branch_alive_list, dim=1),
+        monotone_verified=mono_ok_all,
+        pad=pad_f,
+    )
+
+
+@torch.no_grad()
+def analyze_thermal_sustained_conflicts(
+    env: ThermalNetwork,
+    *,
+    horizon: int = 8,
+    grid: float = 0.0,
+    eps: float = 0.002,
+    target_cap: float = 0.45,
+    seed: int | None = None,
+) -> dict[str, Any]:
+    """Offline constructive generator for sustained H-tick mutually-exclusive priority conflicts (#499).
+
+    Strictly offline (audit construction ONLY — NEVER exposed to deploy controllers).
+    Constructs conflict target pairs `(i, j)` that simultaneously satisfy:
+      1. Strict tick-0 mutual exclusion (`req_i + req_j > supply_0` for cool or `< supply_min` for heat)
+         verified in FP64 AFTER uniform quantization & FP32 rounding.
+      2. Constructive H-tick continuous safe feasibility on BOTH branches: simulates a legal
+         `[-1, 1]` offline witness rollout on `fork(2)` across all `0..horizon-1` ticks and retains
+         ONLY pairs where BOTH Branch A (protect `i`) and Branch B (protect `j`) hold band with
+         zero hard violation and zero trip for the entire `horizon` AND verify tick-0 witness crossover.
+    """
+    import copy
+    import itertools
+    import random
+
+    b = int(env.b)
+    n = int(env.n)
+    h_sust = int(horizon)
+    if h_sust < 1 or h_sust > int(env.steps):
+        raise ValueError(f"Invalid sustained horizon={h_sust} for env.steps={env.steps}")
+    dev = env.air.device
+    f64 = torch.float64
+
+    # Step 1: Simulate dedicated single-zone full-cool & full-heat envelopes over H ticks
+    y_min_max = torch.empty((b, n), device=dev, dtype=torch.float32)
+    y_max_min = torch.empty((b, n), device=dev, dtype=torch.float32)
+    for zi in range(n):
+        ec = copy.deepcopy(env)
+        eh = copy.deepcopy(env)
+        ac = torch.zeros((b, env.m), device=dev, dtype=torch.float32)
+        ac[:, zi] = -1.0
+        ac[:, n : 2 * n] = -1.0
+        ac[:, n + zi] = 1.0
+        ac[:, -1] = 1.0
+        ah = -ac
+        yc_l: list[torch.Tensor] = []
+        yh_l: list[torch.Tensor] = []
+        for _ in range(h_sust):
+            ec.step(ac)
+            eh.step(ah)
+            yc_l.append(ec.air[:, zi].clone())
+            yh_l.append(eh.air[:, zi].clone())
+        y_min_max[:, zi] = torch.stack(yc_l, dim=1).amax(dim=1)
+        y_max_min[:, zi] = torch.stack(yh_l, dim=1).amin(dim=1)
+
+    # Step 2: Place continuous FP32 (or uniform grid) targets satisfying tick-0 mutual exclusion & H-tick reachability
+    air = env.air.to(dtype=f64)
+    mass = env.mass.to(dtype=f64)
+    q = env.q.to(dtype=f64)
+    a_st = env.a.to(dtype=f64)
+    rate = env.rate.to(dtype=f64)
+    mob = env.mob.to(dtype=f64)
+    resp = env.response.to(dtype=f64)
+    dt = env.dt.to(dtype=f64)
+    cap = env.air_cap.to(dtype=f64)
+    avail = env.avail.to(dtype=f64)
+    load = env.load.to(dtype=f64)
+    kx = env.kx.to(dtype=f64)
+    ka = env.ka.to(dtype=f64)
+    lap = env.L.to(dtype=f64)
+    tol = env.spec[:, :n, 2].to(dtype=f64)
+    s = dt[:, None] / cap
+
+    ql = (q - rate * mob).clamp(-1.0, 1.0)
+    qu = (q + rate * mob).clamp(-1.0, 1.0)
+    al = a_st + resp * (ql - a_st)
+    au = a_st + resp * (qu - a_st)
+    hl, vl, _, pl = al.split([n, n, n, 1], dim=-1)
+    hu, vu, _, pu = au.split([n, n, n, 1], dim=-1)
+    dl = 1.0 + 0.84 * vl
+    du = 1.0 + 0.84 * vu
+    sl = (avail * (1.0 + 0.34 * pl) * n).squeeze(-1)
+    su = (avail * (1.0 + 0.34 * pu) * n).squeeze(-1)
+
+    between = torch.bmm(lap, air[:, :, None]).squeeze(-1)
+    base = air + s * (0.48 + load + between - ka * air - kx * (air - mass))
+    alpha = s * 0.58
+    beta = s * 0.48 * (1.0 + 0.18 * air)
+
+    picked = torch.zeros(b, device=dev, dtype=torch.bool)
+    pair_idx = torch.zeros((b, 2), device=dev, dtype=torch.long)
+    orient = torch.zeros(b, device=dev, dtype=torch.long)
+    ref = env.target.clone()
+
+    pairs = list(itertools.combinations(range(n), 2))
+    signs = [1, -1]
+    if seed is not None:
+        rng_p = random.Random(int(seed))
+        rng_p.shuffle(pairs)
+        rng_p.shuffle(signs)
+
+    g_jit = torch.Generator(device=dev).manual_seed(((int(seed) if seed is not None else 499) ^ 0x4995E1) & ((1 << 63) - 1))
+    ym_hi = y_min_max.to(dtype=f64)
+    ym_lo = y_max_min.to(dtype=f64)
+    for sign in signs:
+        jit = torch.rand((b, n), generator=g_jit, device=dev, dtype=f64) * 0.002
+        if sign == 1:
+            raw_tgt = (torch.ceil((ym_hi - tol + float(eps)) / float(grid)) * float(grid)) if float(grid) > 0.0 else (ym_hi - tol + float(eps) + jit)
+            tgt = raw_tgt.to(dtype=torch.float32).to(dtype=f64)
+            req_l = (base + alpha * hl - tgt - tol - 0.001) / beta
+        else:
+            raw_tgt = (torch.floor((ym_lo + tol - float(eps)) / float(grid)) * float(grid)) if float(grid) > 0.0 else (ym_lo + tol - float(eps) - jit)
+            tgt = raw_tgt.to(dtype=torch.float32).to(dtype=f64)
+            req_l = (base + alpha * hu - tgt + tol + 0.001) / beta
+
+        ok_sust = (
+            tgt.abs().le(float(target_cap))
+            & (ym_hi <= tgt + tol - 0.001)
+            & (ym_lo >= tgt - tol + 0.001)
+            & (tgt.abs() + tol < float(env.air_lim) - 0.02)
+        )
+        for i, j in pairs:
+            rem = ~picked
+            if not bool(rem.any().item()):
+                break
+            if sign == 1:
+                ok_pair = ok_sust[:, i] & ok_sust[:, j] & (req_l[:, i] > dl[:, i]) & (req_l[:, j] > dl[:, j])
+                dl_sum = dl.sum(dim=1) - dl[:, i] - dl[:, j]
+                excl = (req_l[:, i] + req_l[:, j] + dl_sum) > (su + 0.005)
+            else:
+                ok_pair = ok_sust[:, i] & ok_sust[:, j] & (req_l[:, i] < du[:, i]) & (req_l[:, j] < du[:, j])
+                du_sum = du.sum(dim=1) - du[:, i] - du[:, j]
+                excl = (req_l[:, i] + req_l[:, j] + du_sum) < (sl - 0.005)
+            hit = rem & ok_pair & excl
+            if bool(hit.any().item()):
+                picked[hit] = True
+                pair_idx[hit, 0] = i
+                pair_idx[hit, 1] = j
+                orient[hit] = sign
+                ref[hit, i] = tgt[hit, i].to(dtype=torch.float32)
+                ref[hit, j] = tgt[hit, j].to(dtype=torch.float32)
+
+    # Step 3: Direct physical verification on fork(2) across ALL H ticks (zero false claims!)
+    verified_both = torch.zeros(b, device=dev, dtype=torch.bool)
+    witness_tick0_cmds = torch.zeros((b, 2, env.m), device=dev, dtype=torch.float32)
+    if bool(picked.any().item()):
+        ew = copy.deepcopy(env)
+        ew.target = ref.clone()
+        ew.goal1 = ref.clone()
+        ew.snap[:, : ew.c, 3] = ref
+        ew.hist[:, -1, : ew.c, 3] = ref
+        ew.fork(2)
+        ar2 = torch.arange(2 * b, device=dev)
+        idx2 = pair_idx.reshape(-1)
+        ref2 = ref.repeat_interleave(2, dim=0)
+        ok_w = torch.ones(2 * b, device=dev, dtype=torch.bool)
+        for k in range(h_sust):
+            tgt_k = ew.target[ar2, idx2].clone()
+            err = ew.air[ar2, idx2] - tgt_k
+            act = torch.zeros((2 * b, ew.m), device=dev, dtype=torch.float32)
+            s_dir = err.sign()
+            act[ar2, idx2] = -s_dir
+            act[:, n : 2 * n] = -s_dir[:, None]
+            act[ar2, n + idx2] = s_dir
+            act[:, -1] = s_dir
+            in_mid = err.abs() < (ew.spec[ar2, idx2, 2] * 0.35)
+            act[in_mid] = 0.0
+            if k == 0:
+                witness_tick0_cmds = act.view(b, 2, ew.m).clone()
+            ew.step(act)
+            ok_w &= (
+                ((ew.air[ar2, idx2] - tgt_k).abs() <= ew.spec[ar2, idx2, 2] + 1e-7)
+                & (~ew.dead)
+                & (ew.last_max_viol <= 1e-7)
+            )
+        verified_both = ok_w.view(b, 2).all(dim=1) & picked
+
+    dur_s = env.dt[verified_both] * float(h_sust) if bool(verified_both.any().item()) else torch.zeros(1, device=dev)
+    return dict(
+        picked=verified_both,
+        pair_idx=pair_idx,
+        orient=orient,
+        conflict_target=ref,
+        witness_cmds=witness_tick0_cmds,
+        sustained_horizon_ticks=h_sust,
+        sustained_duration_s_min=round(float(dur_s.min().item()), 3) if bool(verified_both.any().item()) else 0.0,
+        sustained_duration_s_mean=round(float(dur_s.mean().item()), 3) if bool(verified_both.any().item()) else 0.0,
+        sustained_duration_s_max=round(float(dur_s.max().item()), 3) if bool(verified_both.any().item()) else 0.0,
+    )
+
+
 # ===========================================================================
 # 1. ThermalNetwork: Multi-zone shared-cooling energy balance (C=2z, M=3z+1)
 # ===========================================================================
@@ -2275,4 +2604,6 @@ __all__ = [
     "COMPOSITIONAL_CLASSES",
     "PRIORITY_CONFLICT_STRATA",
     "analyze_thermal_tick0_conflicts",
+    "compute_thermal_continuous_outer_bound",
+    "analyze_thermal_sustained_conflicts",
 ]

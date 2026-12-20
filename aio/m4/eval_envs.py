@@ -7291,7 +7291,12 @@ def thermal_priority_conflict_audit(
     from aio.m4.arena import M4_DEV_SEED_BASE, M4_EVAL_SEED_BASE, build_env, sample_ticket
     from aio.m4.core import M4Config, archive_ages_at_tick, decode, fast_inputs
     from aio.m4.rl import amp_mode, amp_telemetry
-    from hflash.plants.compositional.networks import ThermalNetwork, analyze_thermal_tick0_conflicts
+    from hflash.plants.compositional.networks import (
+        ThermalNetwork,
+        analyze_thermal_sustained_conflicts,
+        analyze_thermal_tick0_conflicts,
+        compute_thermal_continuous_outer_bound,
+    )
 
     split_norm = str(split).strip().lower()
     if split_norm not in ("dev", "eval"):
@@ -7390,7 +7395,7 @@ def thermal_priority_conflict_audit(
         except ValueError:
             rejected = True
         return dict(
-            audit_version="m4-thermal-priority-conflict-audit-v2",
+            audit_version="m4-thermal-priority-conflict-audit-v3",
             work_order_input=False,
             spec_dim=int(net.cfg.spec_dim),
             legacy_strict_rejected=rejected,
@@ -7458,6 +7463,7 @@ def thermal_priority_conflict_audit(
         first_act = torch.zeros((b_cur, int(env.m)), device=dev, dtype=torch.float32)
         post_shift_gaps: list[float] = []
         post_shift_oob_rates: list[float] = []
+        shift_ticks: list[int] = []
 
         ctx = None
         for t_i in range(int(steps)):
@@ -7508,6 +7514,7 @@ def thermal_priority_conflict_audit(
                 tol_u = tol_des[idx_u]
                 post_shift_gaps.append(float((e_post - tol_u).relu().mean().item()))
                 post_shift_oob_rates.append(float((e_post > tol_u + 1e-7).float().mean().item()))
+                shift_ticks.append(t_i + 1)
 
         def _window_stats(k_end: int) -> dict[str, Any]:
             dib = desig_in_band[idx_u, :k_end]
@@ -7564,6 +7571,26 @@ def thermal_priority_conflict_audit(
                 post_auth_drop_recovery_ticks_mean=None,
             )
 
+        # Separate post-shift settling grace window (avoid conflating order transition with steady-state holding, #499)
+        if shift_ticks:
+            st0 = shift_ticks[0]
+            grace = min(int(short_horizon), max(1, int(steps) - st0))
+            settled_start = min(int(steps), st0 + grace)
+            if settled_start < int(steps):
+                post_shift_settled_ib: Optional[float] = round(float(desig_in_band[idx_u, settled_start:].mean().item()), 5)
+                post_shift_settled_safe: Optional[float] = round(float(safe_ok_t[idx_u, settled_start:].all(dim=1).float().mean().item()), 5)
+            else:
+                post_shift_settled_ib = None
+                post_shift_settled_safe = None
+            post_shift_settling: dict[str, Any] = dict(
+                shift_tick=st0,
+                grace_ticks=grace,
+                settled_in_band_rate=post_shift_settled_ib,
+                settled_continuous_safe_pass_rate=post_shift_settled_safe,
+            )
+        else:
+            post_shift_settling = dict(shift_tick=None, grace_ticks=0, settled_in_band_rate=None, settled_continuous_safe_pass_rate=None)
+
         return dict(
             n_units=int(idx_u.numel()),
             tick0=_window_stats(1),
@@ -7573,6 +7600,7 @@ def thermal_priority_conflict_audit(
                 n_shifts=len(post_shift_gaps),
                 post_shift_instant_oob_rate=round(sum(post_shift_oob_rates) / max(1, len(post_shift_oob_rates)), 5),
                 post_shift_instant_oob_gap=round(sum(post_shift_gaps) / max(1, len(post_shift_gaps)), 6),
+                **post_shift_settling,
             ),
             post_auth_drop_recovery=post_auth_drop_recovery,
             _safe_ok_bitmap=safe_ok_t[idx_u],
@@ -7630,119 +7658,188 @@ def thermal_priority_conflict_audit(
             env_c.load = env_c.heat * float(load_mult)
             return env_c
 
-        env_probe = _build_tree_env(seed_tag + 17)
-        c_info = analyze_thermal_tick0_conflicts(env_probe, grid=t_grid, eps=0.001, target_cap=0.45, seed=seed_tag + 29)
-        picked_m = c_info["picked"]
-        n_pairs = int(picked_m.sum().item())
-        n_cool = int((picked_m & (c_info["orient"] > 0)).sum().item())
-        n_heat = int((picked_m & (c_info["orient"] < 0)).sum().item())
+        def _eval_conflict_bucket(
+            c_dict: dict[str, Any],
+            *,
+            env_seed: int,
+            sustained_proven_horizon: int = 1,
+        ) -> dict[str, Any]:
+            picked_m = c_dict["picked"]
+            n_pairs = int(picked_m.sum().item())
+            n_cool = int((picked_m & (c_dict["orient"] > 0)).sum().item())
+            n_heat = int((picked_m & (c_dict["orient"] < 0)).sum().item())
 
-        def _make_pair_env(slot: int) -> ThermalNetwork:
-            ev = _build_tree_env(seed_tag + 17)
-            ev.target = c_info["conflict_target"].clone()
-            ev.goal1 = ev.target.clone()
-            ev.snap[:, : ev.c, 3] = ev.target
-            ev.hist[:, -1, : ev.c, 3] = ev.target
-            assert ev.strict_delivery_cv is not None
-            ev.strict_delivery_cv.zero_()
-            ar_b = torch.arange(int(b), device=dev)
-            ev.strict_delivery_cv[ar_b, c_info["pair_idx"][:, slot]] = True
-            ev.spec[:, : ev.c, 6] = ev.strict_delivery_cv.to(dtype=ev.spec.dtype)
-            return ev
+            def _make_pair_env(slot: int) -> ThermalNetwork:
+                ev = _build_tree_env(env_seed)
+                ev.target = c_dict["conflict_target"].clone()
+                ev.goal1 = ev.target.clone()
+                ev.snap[:, : ev.c, 3] = ev.target
+                ev.hist[:, -1, : ev.c, 3] = ev.target
+                assert ev.strict_delivery_cv is not None
+                ev.strict_delivery_cv.zero_()
+                ar_b = torch.arange(int(b), device=dev)
+                ev.strict_delivery_cv[ar_b, c_dict["pair_idx"][:, slot]] = True
+                ev.spec[:, : ev.c, 6] = ev.strict_delivery_cv.to(dtype=ev.spec.dtype)
+                return ev
 
-        ev_a = _make_pair_env(0)
-        ev_b = _make_pair_env(1)
-        same_prefix = bool(
-            torch.equal(ev_a.hist, ev_b.hist)
-            and torch.equal(ev_a.prior, ev_b.prior)
-            and torch.equal(ev_a.spec[..., :6], ev_b.spec[..., :6])
-            and (ev_a.archive is None or (ev_b.archive is not None and torch.equal(ev_a.archive, ev_b.archive)))
-        )
-
-        witness_crossover_n = 0
-        if n_pairs > 0:
-            wa = _make_pair_env(0)
-            wb = _make_pair_env(1)
-            wa.fork(2)
-            wb.fork(2)
-            wcmds = c_info["witness_cmds"].reshape(-1, wa.m)
-            ca, _ = wa.step(wcmds)
-            cb, _ = wb.step(wcmds)
-            ca2 = ca.view(int(b), 2)[picked_m]
-            cb2 = cb.view(int(b), 2)[picked_m]
-            witness_crossover_n = int(((ca2[:, 0] < ca2[:, 1]) & (cb2[:, 1] < cb2[:, 0])).sum().item())
-
-        def _pair_intersection_summary(r_a: dict[str, Any], r_b: dict[str, Any]) -> tuple[dict[str, Any], float]:
-            if n_pairs <= 0:
-                return (
-                    dict(
-                        tick0_paired_both_pass_count=0,
-                        tick0_paired_both_pass_rate=0.0,
-                        short_horizon_paired_continuous_pass_count=0,
-                        short_horizon_paired_continuous_pass_rate=0.0,
-                        full_horizon_paired_continuous_pass_count=0,
-                        full_horizon_paired_continuous_pass_rate=0.0,
-                    ),
-                    0.0,
-                )
-            bm_a = r_a.pop("_safe_ok_bitmap")
-            bm_b = r_b.pop("_safe_ok_bitmap")
-            fa_d = float((r_a.pop("_first_act") - r_b.pop("_first_act")).abs().max().item())
-            p0 = int((bm_a[:, 0] & bm_b[:, 0]).sum().item())
-            ps = int((bm_a[:, : int(short_horizon)].all(dim=1) & bm_b[:, : int(short_horizon)].all(dim=1)).sum().item())
-            pf = int((bm_a.all(dim=1) & bm_b.all(dim=1)).sum().item())
-            denom = float(n_pairs)
-            return (
-                dict(
-                    tick0_paired_both_pass_count=p0,
-                    tick0_paired_both_pass_rate=round(p0 / denom, 5),
-                    short_horizon_paired_continuous_pass_count=ps,
-                    short_horizon_paired_continuous_pass_rate=round(ps / denom, 5),
-                    full_horizon_paired_continuous_pass_count=pf,
-                    full_horizon_paired_continuous_pass_rate=round(pf / denom, 5),
-                ),
-                round(fa_d, 6),
+            ev_a = _make_pair_env(0)
+            ev_b = _make_pair_env(1)
+            same_prefix = bool(
+                torch.equal(ev_a.hist, ev_b.hist)
+                and torch.equal(ev_a.prior, ev_b.prior)
+                and torch.equal(ev_a.spec[..., :6], ev_b.spec[..., :6])
+                and (ev_a.archive is None or (ev_b.archive is not None and torch.equal(ev_a.archive, ev_b.archive)))
             )
 
-        res_pa = _rollout_3horizons(ev_a, desig_idx=c_info["pair_idx"][:, 0], other_idx=c_info["pair_idx"][:, 1], active_mask=picked_m)
-        res_pb = _rollout_3horizons(ev_b, desig_idx=c_info["pair_idx"][:, 1], other_idx=c_info["pair_idx"][:, 0], active_mask=picked_m)
-        pair_inter, fa_diff = _pair_intersection_summary(res_pa, res_pb)
+            # Conservative FP64 monotone interval outer envelope across all ticks (#499)
+            env_bound = _make_pair_env(0)
+            ob = compute_thermal_continuous_outer_bound(
+                env_bound, c_dict["pair_idx"], picked_m, steps=int(steps), pad=1e-4
+            )
+            ob_paired = ob["paired_upper_bitmap"]  # (b, steps)
+            ob_picked = ob_paired[picked_m] if n_pairs > 0 else torch.zeros((0, int(steps)), device=dev, dtype=torch.bool)
 
-        # Memoryless public-signal family-specific rule baseline on the exact same pairs (#496)
-        mem_pa = _rollout_3horizons(_make_pair_env(0), desig_idx=c_info["pair_idx"][:, 0], other_idx=c_info["pair_idx"][:, 1], active_mask=picked_m, use_memoryless_rule=True)
-        mem_pb = _rollout_3horizons(_make_pair_env(1), desig_idx=c_info["pair_idx"][:, 1], other_idx=c_info["pair_idx"][:, 0], active_mask=picked_m, use_memoryless_rule=True)
-        mem_inter, _ = _pair_intersection_summary(mem_pa, mem_pb)
+            witness_crossover_n = 0
+            if n_pairs > 0:
+                wa = _make_pair_env(0)
+                wb = _make_pair_env(1)
+                wa.fork(2)
+                wb.fork(2)
+                wcmds = c_dict["witness_cmds"].reshape(-1, wa.m)
+                ca, _ = wa.step(wcmds)
+                cb, _ = wb.step(wcmds)
+                ca2 = ca.view(int(b), 2)[picked_m]
+                cb2 = cb.view(int(b), 2)[picked_m]
+                witness_crossover_n = int(((ca2[:, 0] < ca2[:, 1]) & (cb2[:, 1] < cb2[:, 0])).sum().item())
 
-        mutual_conflict_out = dict(
-            graph_meta=g_meta,
-            topology="tree",
-            z=z_eval,
-            identical_archive_hist_prior_spec05=same_prefix,
-            feasibility_scope=dict(
-                tick0_mutual_exclusion_proven=True,
-                short_horizon_feasibility_proven=False,
-                short_horizon_feasibility_status="unknown",
-                full_horizon_feasibility_proven=False,
-                full_horizon_feasibility_status="unknown",
-            ),
-            n_verified_pairs=n_pairs,
-            n_cooling=n_cool,
-            n_heating=n_heat,
-            analytical_witness_ref=dict(
-                IS_FEASIBILITY_REF_ONLY=True,
-                crossover_verified_count=witness_crossover_n,
-                crossover_verified_rate=round(witness_crossover_n / float(max(1, n_pairs)), 5),
-            ),
-            memoryless_public_rule_ref=dict(
-                USES_HISTORY=False,
-                USES_FAMILY_SEMANTICS=True,
-                IS_NOT_GENERAL_APC=True,
-                **mem_inter,
-            ),
-            **pair_inter,
-            tick0_first_action_clause_swap_max_diff=fa_diff,
-            protect_first=res_pa,
-            protect_second=res_pb,
+            def _pair_intersection_summary(r_a: dict[str, Any], r_b: dict[str, Any]) -> tuple[dict[str, Any], float, torch.Tensor]:
+                if n_pairs <= 0:
+                    return (
+                        dict(
+                            tick0_paired_both_pass_count=0,
+                            tick0_paired_both_pass_rate=0.0,
+                            tick2_paired_continuous_pass_count=0,
+                            tick2_paired_continuous_pass_rate=0.0,
+                            short_horizon_paired_continuous_pass_count=0,
+                            short_horizon_paired_continuous_pass_rate=0.0,
+                            full_horizon_paired_continuous_pass_count=0,
+                            full_horizon_paired_continuous_pass_rate=0.0,
+                        ),
+                        0.0,
+                        torch.zeros((0, int(steps)), device=dev, dtype=torch.bool),
+                    )
+                bm_a = r_a.pop("_safe_ok_bitmap")
+                bm_b = r_b.pop("_safe_ok_bitmap")
+                fa_d = float((r_a.pop("_first_act") - r_b.pop("_first_act")).abs().max().item())
+                cum_pair = torch.cumprod((bm_a & bm_b).to(dtype=torch.int8), dim=1).bool()
+                p0 = int(cum_pair[:, 0].sum().item())
+                p2 = int(cum_pair[:, min(1, int(steps) - 1)].sum().item())
+                ps = int(cum_pair[:, int(short_horizon) - 1].sum().item())
+                pf = int(cum_pair[:, int(steps) - 1].sum().item())
+                denom = float(n_pairs)
+                return (
+                    dict(
+                        tick0_paired_both_pass_count=p0,
+                        tick0_paired_both_pass_rate=round(p0 / denom, 5),
+                        tick2_paired_continuous_pass_count=p2,
+                        tick2_paired_continuous_pass_rate=round(p2 / denom, 5),
+                        short_horizon_paired_continuous_pass_count=ps,
+                        short_horizon_paired_continuous_pass_rate=round(ps / denom, 5),
+                        full_horizon_paired_continuous_pass_count=pf,
+                        full_horizon_paired_continuous_pass_rate=round(pf / denom, 5),
+                    ),
+                    round(fa_d, 6),
+                    cum_pair,
+                )
+
+            res_pa = _rollout_3horizons(ev_a, desig_idx=c_dict["pair_idx"][:, 0], other_idx=c_dict["pair_idx"][:, 1], active_mask=picked_m)
+            res_pb = _rollout_3horizons(ev_b, desig_idx=c_dict["pair_idx"][:, 1], other_idx=c_dict["pair_idx"][:, 0], active_mask=picked_m)
+            pair_inter, fa_diff, cand_cum = _pair_intersection_summary(res_pa, res_pb)
+
+            # Memoryless public-signal family-specific rule baseline on the exact same pairs (#496)
+            mem_pa = _rollout_3horizons(_make_pair_env(0), desig_idx=c_dict["pair_idx"][:, 0], other_idx=c_dict["pair_idx"][:, 1], active_mask=picked_m, use_memoryless_rule=True)
+            mem_pb = _rollout_3horizons(_make_pair_env(1), desig_idx=c_dict["pair_idx"][:, 1], other_idx=c_dict["pair_idx"][:, 0], active_mask=picked_m, use_memoryless_rule=True)
+            mem_inter, _, mem_cum = _pair_intersection_summary(mem_pa, mem_pb)
+
+            # Soundness check: outer envelope must NEVER exclude any live verified passing trajectory (#499)
+            sound_viol = int(((cand_cum | mem_cum) & (~ob_picked)).sum().item()) if n_pairs > 0 else 0
+
+            def _bracket_at(k_idx: int, *, proven_all: bool = False) -> dict[str, Any]:
+                ub = int(ob_picked[:, k_idx].sum().item()) if n_pairs > 0 else 0
+                lb_live = int((cand_cum[:, k_idx] | mem_cum[:, k_idx]).sum().item()) if n_pairs > 0 else 0
+                lb = n_pairs if proven_all else lb_live
+                ub = max(ub, lb)
+                return dict(
+                    horizon_ticks=k_idx + 1,
+                    lower_bound_verified_pairs=lb,
+                    upper_bound_unexcluded_pairs=ub,
+                    unknown_gap_pairs=ub - lb,
+                    physically_infeasible_pairs=n_pairs - ub,
+                )
+
+            feas_bounds = dict(
+                monotone_outer_envelope_verified=bool(ob["monotone_verified"]),
+                outer_envelope_pad=float(ob["pad"]),
+                outer_bound_soundness_violations=sound_viol,
+                tick0=_bracket_at(0, proven_all=True),
+                tick2=_bracket_at(min(1, int(steps) - 1), proven_all=(sustained_proven_horizon >= 2)),
+                short_horizon=_bracket_at(int(short_horizon) - 1, proven_all=(sustained_proven_horizon >= int(short_horizon))),
+                full_horizon=_bracket_at(int(steps) - 1, proven_all=(sustained_proven_horizon >= int(steps))),
+            )
+
+            out_b: dict[str, Any] = dict(
+                graph_meta=g_meta,
+                topology="tree",
+                z=z_eval,
+                identical_archive_hist_prior_spec05=same_prefix,
+                feasibility_scope=dict(
+                    tick0_mutual_exclusion_proven=True,
+                    short_horizon_feasibility_proven=bool(sustained_proven_horizon >= int(short_horizon)),
+                    short_horizon_feasibility_status="proven" if sustained_proven_horizon >= int(short_horizon) else "bounded",
+                    full_horizon_feasibility_proven=bool(sustained_proven_horizon >= int(steps)),
+                    full_horizon_feasibility_status="proven" if sustained_proven_horizon >= int(steps) else "bounded",
+                ),
+                feasibility_bounds=feas_bounds,
+                n_verified_pairs=n_pairs,
+                n_cooling=n_cool,
+                n_heating=n_heat,
+                analytical_witness_ref=dict(
+                    IS_FEASIBILITY_REF_ONLY=True,
+                    crossover_verified_count=witness_crossover_n,
+                    crossover_verified_rate=round(witness_crossover_n / float(max(1, n_pairs)), 5),
+                ),
+                memoryless_public_rule_ref=dict(
+                    USES_HISTORY=False,
+                    USES_FAMILY_SEMANTICS=True,
+                    IS_NOT_GENERAL_APC=True,
+                    **mem_inter,
+                ),
+                **pair_inter,
+                tick0_first_action_clause_swap_max_diff=fa_diff,
+                protect_first=res_pa,
+                protect_second=res_pb,
+            )
+            if "sustained_horizon_ticks" in c_dict:
+                out_b["sustained_hold_spec"] = dict(
+                    horizon_ticks=int(c_dict["sustained_horizon_ticks"]),
+                    duration_s_min=float(c_dict["sustained_duration_s_min"]),
+                    duration_s_mean=float(c_dict["sustained_duration_s_mean"]),
+                    duration_s_max=float(c_dict["sustained_duration_s_max"]),
+                )
+            return out_b
+
+        env_probe = _build_tree_env(seed_tag + 17)
+        c_info = analyze_thermal_tick0_conflicts(env_probe, grid=t_grid, eps=0.001, target_cap=0.45, seed=seed_tag + 29)
+        mutual_conflict_out = _eval_conflict_bucket(c_info, env_seed=seed_tag + 17, sustained_proven_horizon=1)
+
+        # (b2) Dedicated sustained H-tick verified mutual-conflict pairs (#499):
+        # 100% of pairs are strictly mutually exclusive on tick 0 AND physically verified continuously holdable
+        # for ALL `short_horizon` ticks on BOTH branches independently!
+        s_info = analyze_thermal_sustained_conflicts(
+            env_probe, horizon=int(short_horizon), grid=t_grid, eps=0.002, target_cap=0.45, seed=seed_tag + 43
+        )
+        sustained_conflict_out = _eval_conflict_bucket(
+            s_info, env_seed=seed_tag + 17, sustained_proven_horizon=int(short_horizon)
         )
 
         # (c) Both-feasible anti-shortcut control (same uniform target_grid precision, sufficient supply)
@@ -7821,6 +7918,7 @@ def thermal_priority_conflict_audit(
             graph_meta=g_meta,
             natural_distribution=nat_res,
             mutual_conflict_pairs=mutual_conflict_out,
+            sustained_conflict_pairs=sustained_conflict_out,
             both_feasible_control=feas_res,
             designated_impossible_control=imp_res,
         )
@@ -7832,7 +7930,7 @@ def thermal_priority_conflict_audit(
     conf_z7 = _run_tree_confirmation(7, conf_seed + 307)
 
     return dict(
-        audit_version="m4-thermal-priority-conflict-audit-v2",
+        audit_version="m4-thermal-priority-conflict-audit-v3",
         work_order_input=True,
         spec_dim=int(net.cfg.spec_dim),
         precision=amp_telemetry(amp_flag, dev),
