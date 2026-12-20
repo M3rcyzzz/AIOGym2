@@ -1042,6 +1042,25 @@ class FeedforwardTimingEnv:
             self._record(act_k, k + 1)
             full_hist[:, k + 1] = self.snap
 
+        # Compute true public receipt tick (accounting for sensor clock hold & stale drops; #465 comment)
+        # First episode tick t >= t_detect where primary DV 0 updates cleanly: (w + t) % sens_period == 0 & ~sens_drop.
+        actual_rec = torch.full((self.b,), -1, device=dev, dtype=torch.long)
+        for i_u in range(self.b):
+            td0 = int(t_detect[i_u].item())
+            per0 = int(self.sens_period[i_u, 0].item())
+            for t_k in range(td0, self.steps):
+                abs_t = self.w + t_k
+                if (abs_t % per0) == 0 and (not bool(sens_drop[i_u, 0, min(abs_t, sens_drop.shape[2] - 1)].item())):
+                    actual_rec[i_u] = t_k
+                    break
+        self.actual_receipt_tick = actual_rec
+        rec_delay = torch.where(actual_rec >= 0, actual_rec - t_detect, torch.zeros_like(t_detect))
+        self.actual_eff_lead = torch.where(
+            actual_rec >= 0,
+            self.eff_lead[:, 0] - rec_delay,
+            torch.full_like(self.eff_lead[:, 0], -999),
+        )
+
         self.time = 0
         self.dead.zero_()
         self.archive: Optional[torch.Tensor] = None
@@ -1056,9 +1075,60 @@ class FeedforwardTimingEnv:
         _fork_env(self, groups)
 
     def event_strata_counts(self) -> dict[str, int]:
-        """Return usable feedforward event counts stratified by effective lead regime (#462)."""
-        sid = self.stratum_id[: self.b].detach().cpu()
+        """Return unique base-plant feedforward event counts stratified by nominal lead regime (#462, #465).
+
+        Deduplicates across RLOO forks via `[:: self.groups]` so calling before or after `fork(g)`
+        always reports the exact `self.b` base-unit strata counts.
+        """
+        sid = self.stratum_id[:: self.groups].detach().cpu()
         return {name: int((sid == idx).sum().item()) for idx, name in enumerate(FF_TIMING_STRATA)}
+
+    def effective_lead_summary(self, refresh: int = 8) -> dict[str, Any]:
+        """Report nominal strata, actual public-receipt effective lead, and slow-refresh residual lead (#465)."""
+        step = max(1, int(self.groups))
+        sid = self.stratum_id[::step].detach().cpu()
+        td = self.t_detect[::step].detach().cpu()
+        rec = self.actual_receipt_tick[::step].detach().cpu()
+        nom_lead = self.eff_lead[::step, 0].detach().cpu()
+        act_lead = self.actual_eff_lead[::step].detach().cpu()
+        active_ev = (sid < 4)  # physical coupling + historical evidence
+
+        def _classify_leads(leads: torch.Tensor, received_mask: torch.Tensor) -> dict[str, int]:
+            out = dict(too_late=0, exact=0, wait_short=0, wait_long=0, never_received=0)
+            for i in range(int(sid.numel())):
+                if not bool(active_ev[i].item()):
+                    continue
+                if not bool(received_mask[i].item()):
+                    out["never_received"] += 1
+                    continue
+                lv = int(leads[i].item())
+                if lv < 0:
+                    out["too_late"] += 1
+                elif lv == 0:
+                    out["exact"] += 1
+                elif lv <= 3:
+                    out["wait_short"] += 1
+                else:
+                    out["wait_long"] += 1
+            return out
+
+        rec_ok = rec >= 0
+        ref_k = max(1, int(refresh))
+        next_ref = ((rec + ref_k - 1) // ref_k) * ref_k
+        slow_lead = torch.where(rec_ok, nom_lead - (next_ref - td), torch.full_like(nom_lead, -999))
+        return dict(
+            n_base_units=int(sid.numel()),
+            nominal_strata_counts=self.event_strata_counts(),
+            decoy_zero_count=int((sid == 4).sum().item()),
+            unidentifiable_count=int((sid == 5).sum().item()),
+            active_with_history_count=int(active_ev.sum().item()),
+            late_receipt_count=int((active_ev & rec_ok & (rec > td)).sum().item()),
+            never_received_count=int((active_ev & (~rec_ok)).sum().item()),
+            positive_lead_lost_count=int((active_ev & rec_ok & (nom_lead > 0) & (act_lead <= 0)).sum().item()),
+            exact_became_late_count=int((active_ev & rec_ok & (nom_lead == 0) & (act_lead < 0)).sum().item()),
+            actual_receipt_lead_counts=_classify_leads(act_lead, rec_ok),
+            slow_refresh_residual_lead_counts=_classify_leads(slow_lead, rec_ok),
+        )
 
     def _advance_tick(self, req: torch.Tensor, abs_k: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         n_cur = self.q.shape[0]
@@ -1505,9 +1575,41 @@ def sample_ticket(
             desc["randomize_u_eq"] = True
         return desc, action_seed
 
+    # M.4.3 opt-in feedforward-timing overlay (#462, #467):
+    # Uses an INDEPENDENT RNG stream (`rng_ff`) so:
+    #   1) Works across ALL shapes modes (`siso` = 1 CV + 1 read-only DV + 1 MV, `micro`, `mixed`)!
+    #   2) On the 85% non-replaced steps, the primary `rng` stream is 100% UNTOUCHED, guaranteeing
+    #      exact 1-to-1 base ticket pairing against `v42_full` (modulo explicit `dv_delay_max=8` on `hflash_mech`)!
+    if mix_profile == "v43_ff":
+        rng_ff = random.Random(int(seed) * 2_654_435_761 + int(step) * 37 + 0x462F)
+        if rng_ff.random() < 0.15:
+            if shapes_mode == "siso":
+                c_ctrl, n_dv, m = 1, 1, 1
+            elif shapes_mode == "micro":
+                c_ctrl, n_dv, m = rng_ff.choices(((1, 1, 1), (1, 2, 1), (2, 1, 2)), weights=(0.55, 0.25, 0.20), k=1)[0]
+            else:
+                c_ctrl, n_dv, m = rng_ff.choices(
+                    ((1, 1, 1), (1, 2, 1), (2, 1, 2), (2, 2, 2)),
+                    weights=(0.45, 0.25, 0.15, 0.15),
+                    k=1,
+                )[0]
+            desc = dict(
+                family="feedforward_timing",
+                category="feedforward_timing",
+                c=c_ctrl + n_dv,
+                c_ctrl=c_ctrl,
+                n_dv=n_dv,
+                m=m,
+                regime="ff_timing_mixed",
+                prior=_choose_prior(rng_ff, progress),
+                history="randomized_probes",
+                seed=env_seed,
+            )
+            return desc, action_seed
+
     # Field-only / synth-only ablation profiles, or SISO-only mode.
     if mix_profile in ("field_only", "synth_only") or shapes_mode == "siso":
-        use_phys = mix_profile == "v42_full"
+        use_phys = mix_profile in ("v42_full", "v43_ff")
         if shapes_mode == "siso":
             c, m = (1, 1)
             reg_pool: tuple[str, ...] = (
@@ -1576,39 +1678,10 @@ def sample_ticket(
         return desc, action_seed
 
     # Full M.4.2 6-slice industrial training distribution (preserved bit-identically).
-    if mix_profile == "v42_full":
+    # For `v43_ff`, the 85% non-replaced steps reach here with the EXACT SAME `rng` state as `v42_full`!
+    if mix_profile in ("v42_full", "v43_ff"):
         desc = _sample_v42_full(rng, progress, env_seed, shapes_mode)
-        return desc, action_seed
-
-    # M.4.3 opt-in feedforward-timing mix (#462): 15% FeedforwardTimingEnv + 85% v42_full
-    # (with dv_delay_max=8 enabled on hflash_mech tickets).
-    if mix_profile == "v43_ff":
-        if rng.random() < 0.15:
-            if shapes_mode == "siso":
-                c_ctrl, n_dv, m = 1, 1, 1
-            elif shapes_mode == "micro":
-                c_ctrl, n_dv, m = rng.choices(((1, 1, 1), (1, 2, 1), (2, 1, 2)), weights=(0.55, 0.25, 0.20), k=1)[0]
-            else:
-                c_ctrl, n_dv, m = rng.choices(
-                    ((1, 1, 1), (1, 2, 1), (2, 1, 2), (2, 2, 2)),
-                    weights=(0.45, 0.25, 0.15, 0.15),
-                    k=1,
-                )[0]
-            desc = dict(
-                family="feedforward_timing",
-                category="feedforward_timing",
-                c=c_ctrl + n_dv,
-                c_ctrl=c_ctrl,
-                n_dv=n_dv,
-                m=m,
-                regime="ff_timing_mixed",
-                prior=_choose_prior(rng, progress),
-                history="randomized_probes",
-                seed=env_seed,
-            )
-            return desc, action_seed
-        desc = _sample_v42_full(rng, progress, env_seed, shapes_mode)
-        if desc.get("family") == "hflash_mech":
+        if mix_profile == "v43_ff" and desc.get("family") == "hflash_mech":
             desc["dv_delay_max"] = 8
         return desc, action_seed
 

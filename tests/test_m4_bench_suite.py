@@ -1837,7 +1837,7 @@ def test_issue_462_feedforward_timing_arena_mech_dv_delay_and_audit(tmp_path: Pa
     assert rc == 0
     rep = json.loads(out_json.read_text(encoding="utf-8"))
     _assert_all_finite_json(rep)
-    assert rep["audit_version"] == "m4-ff-timing-audit-v1"
+    assert rep["audit_version"] == "m4-ff-timing-audit-v2"
     assert rep["dv_fast_path"] is True
     assert set(rep["views"].keys()) == {"truth", "recent_only", "swapped_archive", "confounded_archive"}
     # All 8 arrival phases (0..7) populated!
@@ -1850,6 +1850,98 @@ def test_issue_462_feedforward_timing_arena_mech_dv_delay_and_audit(tmp_path: Pa
     }
     assert "worst_side_J" in rep["unidentifiable_symmetric_risk"]
     assert set(rep["unseen_pipe_network"]["by_regime"].keys()) == {"immediate", "wait_pipe", "decoy_bypass"}
+
+
+def test_issues_465_466_467_shortcut_free_rig_split_pipe_and_paired_v43_ff(tmp_path: Path) -> None:
+    """#465, #466, #467: verify phase-orthogonal shortcut-free FeedforwardTimingRig,
+    fork-safe event_strata_counts + actual receipt effective_lead_summary,
+    DEV/EVAL pipe split isolation + honest comparators + monotone reachability bound,
+    and SISO + 100%-paired mixed v43_ff ticket sampling.
+    """
+    from aio.m4.arena import FeedforwardTimingEnv, sample_ticket
+    from aio.m4.core import DirectPolicy, M4Config
+    from aio.m4.eval_envs import FeedforwardTimingRig, feedforward_timing_audit
+
+    # 1. #467: v43_ff works in siso (15% ff_timing + 85% physical_field, 0 old field)
+    #    AND preserves 100% exact base ticket pairing vs v42_full on all non-FF steps!
+    for mode in ("siso", "mixed"):
+        n_ff = 0
+        n_other = 0
+        n_matched = 0
+        for k in range(1, 501):
+            a, sa = sample_ticket(871, k, 12000, mode, "v42_full")
+            b, sb = sample_ticket(871, k, 12000, mode, "v43_ff")
+            assert (a["seed"], sa) == (b["seed"], sb)
+            if b["family"] == "feedforward_timing":
+                n_ff += 1
+                if mode == "siso":
+                    assert (b["c_ctrl"], b["n_dv"], b["m"]) == (1, 1, 1)
+            else:
+                n_other += 1
+                if mode == "siso":
+                    assert b["family"] == "physical_field"
+                b_clean = {kk: vv for kk, vv in b.items() if kk != "dv_delay_max"}
+                if a == b_clean:
+                    n_matched += 1
+        assert n_ff > 40, f"Expected ~15% ff_timing in {mode}, got {n_ff}/500"
+        assert n_matched == n_other, f"Expected 100% exact base pairing in {mode}, got {n_matched}/{n_other}"
+
+    # 2. #465 comment: fork(4) dedup in event_strata_counts + actual receipt lead accounting
+    cfg_t = M4Config(size="tiny", window=64, patch=8, refresh=8, fast=5, deadband=0.05, archive=1, dv_fast_path=True)
+    e_ff = FeedforwardTimingEnv(cfg_t, b=24, c_ctrl=1, n_dv=1, m=1, steps=48, seed=10_000_467, device="cpu")
+    c_before = e_ff.event_strata_counts()
+    assert all(v == 4 for v in c_before.values())
+    e_ff.fork(4)
+    assert e_ff.event_strata_counts() == c_before
+    ls = e_ff.effective_lead_summary(refresh=8)
+    assert ls["n_base_units"] == 24
+    assert sum(ls["actual_receipt_lead_counts"].values()) == ls["active_with_history_count"]
+
+    # 3. #465: blind clock-only shortcut MUST stay near 50% chance across multiple DEV seeds (never 28/28!)
+    for seed in (850_092_000, 850_092_011, 850_092_667):
+        x = FeedforwardTimingRig(cfg_t, n_pairs=16, steps=48, seed=seed, mode="timing", view="recent_only", device="cpu")
+        fire = torch.full((x.b,), -1, dtype=torch.long)
+        side = torch.zeros(x.b)
+        for k in range(48):
+            now = (fire < 0) & (x.snap[:, 1, 1] > 0.5) & (x.snap[:, 1, 0].abs() > 0.2)
+            fire[now] = k
+            side[now] = (-1.0, 1.0, 1.0, -1.0)[k % 4]
+            x.step(((fire == k) * side)[:, None])
+        wanted = -(x.g_dv[:, 0, 0] * x.post_amp).sign()
+        nz = wanted != 0
+        acc = float(((side == wanted) & nz).sum().item()) / float(nz.sum().item())
+        assert abs(acc - 0.5) <= 0.15, f"Clock shortcut leaked on seed {seed}: acc={acc}"
+
+    # 4. #466: dev and eval pipe_seed & manifest fingerprints MUST be strictly disjoint!
+    torch.manual_seed(466)
+    net = DirectPolicy(cfg_t).eval()
+    rep_dev = feedforward_timing_audit(net, n_pairs=16, steps=48, seed_offset=0, split="dev", device="cpu")
+    rep_ev = feedforward_timing_audit(net, n_pairs=16, steps=48, seed_offset=0, split="eval", device="cpu")
+    assert rep_dev["pipe_seed"] != rep_ev["pipe_seed"]
+    assert rep_dev["pipe_manifest_fingerprint"] != rep_ev["pipe_manifest_fingerprint"]
+    assert rep_dev["pipe_split_role"] == "dev_selection"
+    assert rep_ev["pipe_split_role"] == "public_regression_exposed"
+    # Clock shortcut negative control stays near chance
+    assert abs(rep_dev["clock_shortcut_negative_control"]["dir_acc"] - 0.5) <= 0.15
+    # Active-only timing breakdown separates decoy_zero cleanly
+    ov_tr = rep_dev["views"]["truth"]["overall"]
+    assert "tick_err_mae" in ov_tr and "no_move_rate" in ov_tr and "decoy_false_move_rate" in ov_tr
+    # #466 comment: honest comparators & hindsight bound on eval regression 950094000
+    comps = rep_ev["unseen_pipe_network"]["comparators"]
+    assert set(comps.keys()) == {
+        "hold",
+        "cv_only_pi",
+        "naive_immediate_ff",
+        "archive_sign_active_immediate_ff",
+        "archive_gain_immediate_ff",
+        "archive_gain_timed_ff",
+    }
+    assert comps["archive_gain_timed_ff"]["wait_pipe_J"] < comps["archive_gain_immediate_ff"]["wait_pipe_J"]
+    assert comps["naive_immediate_ff"]["decomposition_vs_hold"]["wrong_sign_contrib"] > 0.0
+    hs = rep_ev["unseen_pipe_network"]["hindsight_last4_reachable"]
+    assert hs["hindsight_bound_not_deployable"] is True
+    assert hs["n_last4_reachable"] <= hs["n_total"]
+
 
 
 
