@@ -1231,13 +1231,15 @@ class AIO:
         observation: Optional[Union[Sequence[Union[Event, Mapping[str, Any]]], torch.Tensor]] = None,
         *,
         now_s: Optional[float] = None,
-        state: Optional[SignalStateInput] = None,
+        state: Optional[Union[SignalStateInput, Sequence[SignalStateInput]]] = None,
+        gap_no_events: bool = False,
     ) -> dict[str, Any]:
         """Compute one read-only shadow action (or `NO_ACTION`) at the current decision tick.
 
-        Clock, idempotency, and fixed-grid contract (#419, #457, #468):
-          - Backward clocks (`now_s < last_now_s`) return `NO_ACTION` (`clock:backward`)
-            WITHOUT advancing `tick` or mutating history, latest events, or cached decision.
+        Unified clock, idempotency, and fixed-grid contract across ALL entrypoints (#419, #457, #468, #471):
+          - Backward clocks (`now_s < last_now_s`) return `NO_ACTION` (`clock:backward`) and
+            non-finite clocks return `NO_ACTION` (`clock:nonfinite`) WITHOUT advancing `tick`
+            or mutating history, latest events, context, or cached decision.
           - `act(None)` or `act(None, now_s=last_now_s)` (with `state=None`): evaluates and caches
             the initialized frame on the very first call after `initialize()`, and thereafter
             idempotently returns the cached decision WITHOUT advancing `tick` or altering reasons.
@@ -1248,11 +1250,24 @@ class AIO:
             current row in place and re-verify safety/proposals without shifting past history
             or incrementing `tick`. Late older samples (`sample < latest.sample`) never
             backfill past rows.
-          - Missed-callback gaps (`now_s - last_now_s >= 1.5 * dt`, bounded by `max(2*window, 256)`
-            ticks): advances intermediate missing grid slots causally along `last_now_s + k*dt`
-            using ONLY events with `arrival <= t_mid` (matching `asof()` bit-for-bit, preserving
-            refresh phase without emitting retroactive actions). Gaps beyond the bound return
-            `NO_ACTION` (`clock:gap_exceeded`) without mutating state.
+          - Common step-count & outage bound across ALL entrypoints (raw `Event`, `None`/`[]`,
+            bare matrix, and matrix + `SignalState`): `gap_s = t_now - last_now_s`,
+            `n_steps = 1 if gap_s < 1.5 * dt else max(2, int(round(gap_s / dt)))`,
+            `max_gap = max(2 * window, 256)`. Any gap with `n_steps > max_gap` immediately
+            returns `NO_ACTION` (`clock:gap_exceeded`) WITHOUT mutating state (re-call
+            `initialize()` from full history to resume).
+          - Short missed-callback gaps (`2 <= n_steps <= max_gap`):
+              * Raw `Event` / `None` / `[]`: causally advances intermediate missing grid slots
+                along `last_now_s + k*dt` using ONLY events with `arrival <= t_mid` (matching
+                `asof()` bit-for-bit, preserving refresh phase, never backfilling `t_now` state).
+              * Matrix/tensor inputs: because a final single row cannot rule out intermediate
+                visible events during `(last_now_s, t_now)`, passing only a single row across a
+                multi-tick gap returns `NO_ACTION` (`clock:gap_missing_rows`) WITHOUT mutating
+                state unless the caller either (a) supplies all `n_steps` rows shaped
+                `(n_steps, n_ch, 10)`, (b) explicitly sets `gap_no_events=True` (when pre-gap
+                per-signal clocks are verified and no intermediate visible events occurred,
+                synthesizing intermediate slots strictly from pre-gap state without backfilling
+                reconnected `t_now` authority/data), or (c) re-calls `initialize()`.
           - Direct tensor/array rows enforce the same physical-range, finiteness, validity,
             staleness, ack, and authority checks as raw `Event` inputs. Supply `state` (from
             `asof(..., return_state=True)`) alongside a tensor row to preserve exact per-signal
@@ -1264,9 +1279,20 @@ class AIO:
             raise RuntimeError("AIO.initialize() must be called before AIO.act()")
         assert self._dt_t is not None and self._spec_t is not None and self._prior_t is not None
 
+        state_seq: Optional[Sequence[SignalStateInput]] = None
+        state_single: Optional[SignalStateInput] = None
+        if state is not None:
+            if isinstance(state, AbcSequence) and not isinstance(state, (str, bytes, AbcMapping, SignalState)):
+                if len(state) == 0:
+                    raise ValueError("empty state sequence")
+                state_seq = state
+                state_single = state[-1]
+            else:
+                state_single = state
+
         eff_now_s = now_s
-        if eff_now_s is None and isinstance(state, SignalState) and state.now_s is not None:
-            eff_now_s = state.now_s
+        if eff_now_s is None and isinstance(state_single, SignalState) and state_single.now_s is not None:
+            eff_now_s = state_single.now_s
 
         now_val: Optional[float] = None
         clock_same = False
@@ -1287,179 +1313,353 @@ class AIO:
             if self._last_decision is not None:
                 return _copy_decision(self._last_decision)
             issues = list(self._last_issues)
-        elif observation is not None and _is_array_like(observation):
-            row = torch.as_tensor(observation, dtype=torch.float32).detach().to(device=self.device)
-            if row.ndim == 3 and row.shape[0] == 1:
-                row = row[0]
-            if row.ndim != 2 or row.shape != (n_ch, F_REC):
-                raise ValueError(f"Expected row shape ({n_ch}, {F_REC}), got {tuple(row.shape)}")
-            if not torch.isfinite(row).all() or bool((row[..., 2] < 0).any().item()):
-                raise ValueError("invalid observation row")
-            t_now = now_val if now_val is not None else (self._last_now_s + self._dt)
-            new_latest = dict(self._latest)
-            new_unverified = set(self._unverified)
-            verified_keys: frozenset[tuple[str, str]] = frozenset()
-            is_complete = False
-            if state is not None:
-                state_events, state_unv, is_complete = _coerce_signal_state(state, self._role, t_now)
-                for ev in state_events.values():
-                    _merge_event(new_latest, new_unverified, ev)
-                for k in state_unv:
-                    if k not in new_latest:
-                        new_unverified.add(k)
-                verified_keys = frozenset(state_events.keys())
-
-            extra_issues = _apply_bare_row_to_state(
-                self._fields,
-                self._nc,
-                row,
-                t_now,
-                new_latest,
-                new_unverified,
-                verified_keys=verified_keys,
-                complete_state=is_complete,
-            )
-            issues = _inspect_row_issues(self._fields, self._nc, row)
-            issues.extend(extra_issues)
-            if state is not None:
-                _, state_issues = _materialize_row(self._fields, new_latest, t_now, self._dt)
-                issues.extend(state_issues)
-                issues.extend(_unverified_issues(new_unverified))
-            issues = sorted(set(issues))
-
-            row_clean = _sanitize_dv_tensor(self._fields, self._nc, row)
-            if state is not None:
-                # If explicit SignalState marks a DV channel stale/invalid/out-of-range at t_now,
-                # enforce the exact same masking as Event input without touching healthy CV/MV control.
-                for i_dv, p_dv in enumerate(self._fields[: self._nc]):
-                    if p_dv.role != "dv":
-                        continue
-                    ev_dv = new_latest.get((p_dv.name, "pv"))
-                    tol_dv = 1e-6 * max(abs(p_dv.lo), abs(p_dv.hi), p_dv.half)
-                    ev_ok = (
-                        ev_dv is not None
-                        and _is_signal_fresh_and_valid(ev_dv, t_now, p_dv.seconds_stale)
-                        and (p_dv.lo - tol_dv <= ev_dv.v <= p_dv.hi + tol_dv)
-                    )
-                    if not ev_ok:
-                        if row_clean is row:
-                            row_clean = row.clone()
-                        row_clean[i_dv, 0] = 0.0
-                        row_clean[i_dv, 1] = 0.0
-                        row_clean[i_dv, 3] = 0.0
-
-            if clock_same:
-                if self._tick > 0 and torch.equal(self._hist[0, -1], row_clean) and issues == self._last_issues and self._last_decision is not None:
-                    self._latest = new_latest
-                    self._unverified = new_unverified
-                    return _copy_decision(self._last_decision)
-                hist_upd = self._hist.clone()
-                hist_upd[0, -1] = row_clean
-                self._hist = hist_upd
-                same_tick_inplace = self._tick > 0
-            else:
-                self._hist = torch.cat((self._hist[:, 1:], row_clean[None, None]), dim=1)
-            self._latest = new_latest
-            self._unverified = new_unverified
-            self._last_now_s = t_now
-            self._last_issues = list(issues)
         else:
-            t_now = now_val if now_val is not None else (self._last_now_s + self._dt)
-            events_in = () if observation is None else observation
-            coerced = [_coerce_event(e) for e in events_in]
-            for e in coerced:
-                _validate_event(e, self._role)
-            ordered = sorted(coerced, key=lambda o: o.arrival)
-            new_latest = dict(self._latest)
-            new_unverified = set(self._unverified)
+            is_array = observation is not None and _is_array_like(observation)
+            rows_in: Optional[torch.Tensor] = None
+            n_rows_in = 0
+            if is_array:
+                raw = torch.as_tensor(observation, dtype=torch.float32).detach().to(device=self.device)
+                if raw.ndim == 2:
+                    rows_in = raw.unsqueeze(0)
+                elif raw.ndim == 3 and raw.shape[0] >= 1:
+                    rows_in = raw
+                else:
+                    raise ValueError(
+                        f"Expected row shape ({n_ch}, {F_REC}) or (n_steps, {n_ch}, {F_REC}), got {tuple(raw.shape)}"
+                    )
+                if rows_in.shape[1:] != (n_ch, F_REC):
+                    raise ValueError(
+                        f"Expected row shape ({n_ch}, {F_REC}) or (n_steps, {n_ch}, {F_REC}), got {tuple(raw.shape)}"
+                    )
+                if not torch.isfinite(rows_in).all() or bool((rows_in[..., 2] < 0).any().item()):
+                    raise ValueError("invalid observation row")
+                n_rows_in = int(rows_in.shape[0])
 
+            # Unified step-count and outage-limit gate across ALL entrypoints (#468, #471).
             if clock_same:
-                if state is not None:
-                    state_events, state_unv, _ = _coerce_signal_state(state, self._role, t_now)
-                    for ev in state_events.values():
-                        _merge_event(new_latest, new_unverified, ev)
-                    for k in state_unv:
-                        if k not in new_latest:
-                            new_unverified.add(k)
-                for e in ordered:
-                    if e.arrival <= t_now:
-                        _merge_event(new_latest, new_unverified, e)
-                rows, issues_raw = _materialize_row(self._fields, new_latest, t_now, self._dt)
-                if new_unverified:
-                    issues_raw.extend(_unverified_issues(new_unverified))
-                issues = sorted(set(issues_raw))
-                row_t = torch.tensor(rows, device=self.device, dtype=torch.float32)
-                if not torch.isfinite(row_t).all():
-                    raise ValueError("nonfinite")
-                if self._tick > 0:
-                    if torch.equal(self._hist[0, -1], row_t) and issues == self._last_issues and self._last_decision is not None:
+                t_now = self._last_now_s
+                n_steps = 0
+            elif now_val is not None:
+                t_now = now_val
+                gap_s = t_now - self._last_now_s
+                n_steps = 1 if gap_s < 1.5 * self._dt else max(2, int(round(gap_s / self._dt)))
+            else:
+                n_steps = n_rows_in if is_array else 1
+                t_now = self._last_now_s + float(n_steps) * self._dt
+
+            max_gap = max(2 * int(self.cfg.window), 256)
+            if not clock_same and n_steps > max_gap:
+                return {"status": "NO_ACTION", "reason": ["clock:gap_exceeded"]}
+
+            if is_array:
+                assert rows_in is not None
+
+                def _mask_dv_row(row_in: torch.Tensor, latest_map: Mapping[tuple[str, str], Event], t_eval: float, has_state: bool) -> torch.Tensor:
+                    out_row = _sanitize_dv_tensor(self._fields, self._nc, row_in)
+                    if not has_state:
+                        return out_row
+                    for i_dv, p_dv in enumerate(self._fields[: self._nc]):
+                        if p_dv.role != "dv":
+                            continue
+                        ev_dv = latest_map.get((p_dv.name, "pv"))
+                        tol_dv = 1e-6 * max(abs(p_dv.lo), abs(p_dv.hi), p_dv.half)
+                        ev_ok = (
+                            ev_dv is not None
+                            and _is_signal_fresh_and_valid(ev_dv, t_eval, p_dv.seconds_stale)
+                            and (p_dv.lo - tol_dv <= ev_dv.v <= p_dv.hi + tol_dv)
+                        )
+                        if not ev_ok:
+                            if out_row is row_in:
+                                out_row = row_in.clone()
+                            out_row[i_dv, 0] = 0.0
+                            out_row[i_dv, 1] = 0.0
+                            out_row[i_dv, 3] = 0.0
+                    return out_row
+
+                if clock_same:
+                    if n_rows_in != 1:
+                        raise ValueError(f"Expected 1 row for same-tick update, got {n_rows_in}")
+                    if state_seq is not None and len(state_seq) != 1:
+                        raise ValueError(f"state sequence length {len(state_seq)} != row count 1")
+                    row = rows_in[0]
+                    new_latest = dict(self._latest)
+                    new_unverified = set(self._unverified)
+                    verified_keys: frozenset[tuple[str, str]] = frozenset()
+                    is_complete = False
+                    if state_single is not None:
+                        state_events, state_unv, is_complete = _coerce_signal_state(state_single, self._role, t_now)
+                        for ev in state_events.values():
+                            _merge_event(new_latest, new_unverified, ev)
+                        for k in state_unv:
+                            if k not in new_latest:
+                                new_unverified.add(k)
+                        verified_keys = frozenset(state_events.keys())
+
+                    extra_issues = _apply_bare_row_to_state(
+                        self._fields,
+                        self._nc,
+                        row,
+                        t_now,
+                        new_latest,
+                        new_unverified,
+                        verified_keys=verified_keys,
+                        complete_state=is_complete,
+                    )
+                    issues = _inspect_row_issues(self._fields, self._nc, row)
+                    issues.extend(extra_issues)
+                    if state_single is not None:
+                        _, state_issues = _materialize_row(self._fields, new_latest, t_now, self._dt)
+                        issues.extend(state_issues)
+                        issues.extend(_unverified_issues(new_unverified))
+                    issues = sorted(set(issues))
+
+                    row_clean = _mask_dv_row(row, new_latest, t_now, state_single is not None)
+                    if (
+                        self._tick > 0
+                        and torch.equal(self._hist[0, -1], row_clean)
+                        and issues == self._last_issues
+                        and self._last_decision is not None
+                    ):
                         self._latest = new_latest
                         self._unverified = new_unverified
                         return _copy_decision(self._last_decision)
-                    same_tick_inplace = True
-                hist_upd = self._hist.clone()
-                hist_upd[0, -1] = row_t
-                self._hist = hist_upd
-                self._latest = new_latest
-                self._unverified = new_unverified
-                self._last_now_s = t_now
-                self._last_issues = list(issues)
+                    hist_upd = self._hist.clone()
+                    hist_upd[0, -1] = row_clean
+                    self._hist = hist_upd
+                    same_tick_inplace = self._tick > 0
+                    self._latest = new_latest
+                    self._unverified = new_unverified
+                    self._last_now_s = t_now
+                    self._last_issues = list(issues)
+                else:
+                    if n_rows_in > n_steps:
+                        raise ValueError(f"Received {n_rows_in} observation rows for {n_steps}-tick advance")
+                    if state_seq is not None and len(state_seq) != n_rows_in:
+                        raise ValueError(f"state sequence length {len(state_seq)} != row count {n_rows_in}")
+
+                    # Short multi-tick gap (2 <= n_steps <= max_gap) on matrix inputs (#471):
+                    # refuse single/partial rows by default without mutating state unless caller
+                    # supplies all `n_steps` rows OR explicitly declares `gap_no_events=True`
+                    # with verified pre-gap per-signal clocks.
+                    synthesize_empty_gap = False
+                    if n_steps >= 2:
+                        if n_rows_in == n_steps:
+                            synthesize_empty_gap = False
+                        elif n_rows_in == 1 and gap_no_events:
+                            if self._unverified:
+                                return {"status": "NO_ACTION", "reason": ["clock:gap_missing_rows"]}
+                            synthesize_empty_gap = True
+                        else:
+                            return {"status": "NO_ACTION", "reason": ["clock:gap_missing_rows"]}
+
+                    # Validate explicit `state` upfront before advancing any intermediate slots.
+                    parsed_mid_states: list[tuple[dict[tuple[str, str], Event], set[tuple[str, str]], bool]] = []
+                    if state_seq is not None:
+                        for step_i in range(1, n_steps):
+                            t_mid = self._last_now_s + float(step_i) * self._dt
+                            parsed_mid_states.append(_coerce_signal_state(state_seq[step_i - 1], self._role, t_mid))
+                    state_events_final: dict[tuple[str, str], Event] = {}
+                    state_unv_final: set[tuple[str, str]] = set()
+                    is_complete_final = False
+                    if state_single is not None:
+                        state_events_final, state_unv_final, is_complete_final = _coerce_signal_state(
+                            state_single, self._role, t_now
+                        )
+
+                    new_latest = dict(self._latest)
+                    new_unverified = set(self._unverified)
+                    hist_cur = self._hist
+                    ctx_cur = self._ctx
+                    tick_cur = self._tick
+
+                    if n_steps >= 2:
+                        if synthesize_empty_gap:
+                            # Strictly causal empty-slot advance from pre-gap `self._latest` ONLY:
+                            # NEVER backfill reconnected `t_now` row or `state` into earlier slots!
+                            for step_i in range(1, n_steps):
+                                t_mid = self._last_now_s + float(step_i) * self._dt
+                                mid_rows, _ = _materialize_row(self._fields, new_latest, t_mid, self._dt)
+                                mid_t = torch.tensor(mid_rows, device=self.device, dtype=torch.float32)
+                                if not torch.isfinite(mid_t).all():
+                                    raise ValueError("nonfinite")
+                                hist_cur = torch.cat((hist_cur[:, 1:], mid_t[None, None]), dim=1)
+                                if ctx_cur is None or (tick_cur % self.cfg.refresh == 0):
+                                    ctx_cur = self.net.context(hist_cur, self._dt_t, self._prior_t, self._archive_edges)
+                                tick_cur += 1
+                        else:
+                            # All `n_steps` rows supplied: advance rows `0 .. n_steps-2` in causal order.
+                            for step_i in range(1, n_steps):
+                                t_mid = self._last_now_s + float(step_i) * self._dt
+                                mid_row = rows_in[step_i - 1]
+                                if parsed_mid_states:
+                                    mid_ev, mid_unv, mid_complete = parsed_mid_states[step_i - 1]
+                                    for ev in mid_ev.values():
+                                        _merge_event(new_latest, new_unverified, ev)
+                                    for k in mid_unv:
+                                        if k not in new_latest:
+                                            new_unverified.add(k)
+                                    _apply_bare_row_to_state(
+                                        self._fields,
+                                        self._nc,
+                                        mid_row,
+                                        t_mid,
+                                        new_latest,
+                                        new_unverified,
+                                        verified_keys=frozenset(mid_ev.keys()),
+                                        complete_state=mid_complete,
+                                    )
+                                    mid_clean = _mask_dv_row(mid_row, new_latest, t_mid, True)
+                                else:
+                                    if not is_complete_final:
+                                        _apply_bare_row_to_state(
+                                            self._fields,
+                                            self._nc,
+                                            mid_row,
+                                            t_mid,
+                                            new_latest,
+                                            new_unverified,
+                                            verified_keys=frozenset(),
+                                            complete_state=False,
+                                        )
+                                    mid_clean = _mask_dv_row(mid_row, new_latest, t_mid, False)
+                                hist_cur = torch.cat((hist_cur[:, 1:], mid_clean[None, None]), dim=1)
+                                if ctx_cur is None or (tick_cur % self.cfg.refresh == 0):
+                                    ctx_cur = self.net.context(hist_cur, self._dt_t, self._prior_t, self._archive_edges)
+                                tick_cur += 1
+
+                    # Final row at `t_now`: apply explicit `state_single` only at `t_now`.
+                    row = rows_in[-1]
+                    verified_keys_final: frozenset[tuple[str, str]] = frozenset()
+                    if state_single is not None:
+                        for ev in state_events_final.values():
+                            _merge_event(new_latest, new_unverified, ev)
+                        for k in state_unv_final:
+                            if k not in new_latest:
+                                new_unverified.add(k)
+                        verified_keys_final = frozenset(state_events_final.keys())
+
+                    extra_issues = _apply_bare_row_to_state(
+                        self._fields,
+                        self._nc,
+                        row,
+                        t_now,
+                        new_latest,
+                        new_unverified,
+                        verified_keys=verified_keys_final,
+                        complete_state=is_complete_final,
+                    )
+                    issues = _inspect_row_issues(self._fields, self._nc, row)
+                    issues.extend(extra_issues)
+                    if state_single is not None:
+                        _, state_issues = _materialize_row(self._fields, new_latest, t_now, self._dt)
+                        issues.extend(state_issues)
+                        issues.extend(_unverified_issues(new_unverified))
+                    issues = sorted(set(issues))
+
+                    row_clean = _mask_dv_row(row, new_latest, t_now, state_single is not None)
+                    self._hist = torch.cat((hist_cur[:, 1:], row_clean[None, None]), dim=1)
+                    self._ctx = ctx_cur
+                    self._tick = tick_cur
+                    self._latest = new_latest
+                    self._unverified = new_unverified
+                    self._last_now_s = t_now
+                    self._last_issues = list(issues)
             else:
-                gap_s = t_now - self._last_now_s
-                n_steps = 1 if gap_s < 1.5 * self._dt else max(2, int(round(gap_s / self._dt)))
-                max_gap = max(2 * int(self.cfg.window), 256)
-                if n_steps > max_gap:
-                    return {"status": "NO_ACTION", "reason": ["clock:gap_exceeded"]}
+                if state_seq is not None and len(state_seq) != 1:
+                    raise ValueError("Event/None act() expects a single SignalState, not a multi-row sequence")
+                events_in = () if observation is None else observation
+                coerced = [_coerce_event(e) for e in events_in]
+                for e in coerced:
+                    _validate_event(e, self._role)
+                ordered = sorted(coerced, key=lambda o: o.arrival)
+                new_latest = dict(self._latest)
+                new_unverified = set(self._unverified)
 
-                # Validate explicit `state` upfront before advancing any intermediate grid slots.
-                state_events_final: dict[tuple[str, str], Event] = {}
-                state_unv_final: set[tuple[str, str]] = set()
-                if state is not None:
-                    state_events_final, state_unv_final, _ = _coerce_signal_state(state, self._role, t_now)
+                if clock_same:
+                    if state_single is not None:
+                        state_events, state_unv, _ = _coerce_signal_state(state_single, self._role, t_now)
+                        for ev in state_events.values():
+                            _merge_event(new_latest, new_unverified, ev)
+                        for k in state_unv:
+                            if k not in new_latest:
+                                new_unverified.add(k)
+                    for e in ordered:
+                        if e.arrival <= t_now:
+                            _merge_event(new_latest, new_unverified, e)
+                    rows, issues_raw = _materialize_row(self._fields, new_latest, t_now, self._dt)
+                    if new_unverified:
+                        issues_raw.extend(_unverified_issues(new_unverified))
+                    issues = sorted(set(issues_raw))
+                    row_t = torch.tensor(rows, device=self.device, dtype=torch.float32)
+                    if not torch.isfinite(row_t).all():
+                        raise ValueError("nonfinite")
+                    if self._tick > 0:
+                        if (
+                            torch.equal(self._hist[0, -1], row_t)
+                            and issues == self._last_issues
+                            and self._last_decision is not None
+                        ):
+                            self._latest = new_latest
+                            self._unverified = new_unverified
+                            return _copy_decision(self._last_decision)
+                        same_tick_inplace = True
+                    hist_upd = self._hist.clone()
+                    hist_upd[0, -1] = row_t
+                    self._hist = hist_upd
+                    self._latest = new_latest
+                    self._unverified = new_unverified
+                    self._last_now_s = t_now
+                    self._last_issues = list(issues)
+                else:
+                    # Validate explicit `state` upfront before advancing any intermediate grid slots.
+                    state_events_final = {}
+                    state_unv_final = set()
+                    if state_single is not None:
+                        state_events_final, state_unv_final, _ = _coerce_signal_state(state_single, self._role, t_now)
 
-                hist_cur = self._hist
-                ctx_cur = self._ctx
-                tick_cur = self._tick
-                cursor = 0
-                # Advance missed intermediate grid slots strictly causally (arrival <= t_mid),
-                # matching `asof()` and preserving context refresh phase without emitting past actions (#468).
-                for step_i in range(1, n_steps):
-                    t_mid = self._last_now_s + float(step_i) * self._dt
-                    while cursor < len(ordered) and ordered[cursor].arrival <= t_mid:
+                    hist_cur = self._hist
+                    ctx_cur = self._ctx
+                    tick_cur = self._tick
+                    cursor = 0
+                    # Advance missed intermediate grid slots strictly causally (arrival <= t_mid),
+                    # matching `asof()` and preserving context refresh phase without emitting past actions (#468).
+                    for step_i in range(1, n_steps):
+                        t_mid = self._last_now_s + float(step_i) * self._dt
+                        while cursor < len(ordered) and ordered[cursor].arrival <= t_mid:
+                            _merge_event(new_latest, new_unverified, ordered[cursor])
+                            cursor += 1
+                        mid_rows, _ = _materialize_row(self._fields, new_latest, t_mid, self._dt)
+                        mid_t = torch.tensor(mid_rows, device=self.device, dtype=torch.float32)
+                        if not torch.isfinite(mid_t).all():
+                            raise ValueError("nonfinite")
+                        hist_cur = torch.cat((hist_cur[:, 1:], mid_t[None, None]), dim=1)
+                        if ctx_cur is None or (tick_cur % self.cfg.refresh == 0):
+                            ctx_cur = self.net.context(hist_cur, self._dt_t, self._prior_t, self._archive_edges)
+                        tick_cur += 1
+
+                    for ev in state_events_final.values():
+                        _merge_event(new_latest, new_unverified, ev)
+                    for k in state_unv_final:
+                        if k not in new_latest:
+                            new_unverified.add(k)
+                    while cursor < len(ordered) and ordered[cursor].arrival <= t_now:
                         _merge_event(new_latest, new_unverified, ordered[cursor])
                         cursor += 1
-                    mid_rows, _ = _materialize_row(self._fields, new_latest, t_mid, self._dt)
-                    mid_t = torch.tensor(mid_rows, device=self.device, dtype=torch.float32)
-                    if not torch.isfinite(mid_t).all():
+
+                    rows, issues_raw = _materialize_row(self._fields, new_latest, t_now, self._dt)
+                    if new_unverified:
+                        issues_raw.extend(_unverified_issues(new_unverified))
+                    issues = sorted(set(issues_raw))
+                    row_t = torch.tensor(rows, device=self.device, dtype=torch.float32)
+                    if not torch.isfinite(row_t).all():
                         raise ValueError("nonfinite")
-                    hist_cur = torch.cat((hist_cur[:, 1:], mid_t[None, None]), dim=1)
-                    if ctx_cur is None or (tick_cur % self.cfg.refresh == 0):
-                        ctx_cur = self.net.context(hist_cur, self._dt_t, self._prior_t, self._archive_edges)
-                    tick_cur += 1
-
-                for ev in state_events_final.values():
-                    _merge_event(new_latest, new_unverified, ev)
-                for k in state_unv_final:
-                    if k not in new_latest:
-                        new_unverified.add(k)
-                while cursor < len(ordered) and ordered[cursor].arrival <= t_now:
-                    _merge_event(new_latest, new_unverified, ordered[cursor])
-                    cursor += 1
-
-                rows, issues_raw = _materialize_row(self._fields, new_latest, t_now, self._dt)
-                if new_unverified:
-                    issues_raw.extend(_unverified_issues(new_unverified))
-                issues = sorted(set(issues_raw))
-                row_t = torch.tensor(rows, device=self.device, dtype=torch.float32)
-                if not torch.isfinite(row_t).all():
-                    raise ValueError("nonfinite")
-                self._hist = torch.cat((hist_cur[:, 1:], row_t[None, None]), dim=1)
-                self._ctx = ctx_cur
-                self._tick = tick_cur
-                self._latest = new_latest
-                self._unverified = new_unverified
-                self._last_now_s = t_now
-                self._last_issues = list(issues)
+                    self._hist = torch.cat((hist_cur[:, 1:], row_t[None, None]), dim=1)
+                    self._ctx = ctx_cur
+                    self._tick = tick_cur
+                    self._latest = new_latest
+                    self._unverified = new_unverified
+                    self._last_now_s = t_now
+                    self._last_issues = list(issues)
 
         eff_tick = (self._tick - 1) if same_tick_inplace else self._tick
         if self._ctx is None or (eff_tick % self.cfg.refresh == 0):

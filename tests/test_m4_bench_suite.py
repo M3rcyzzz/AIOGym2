@@ -2054,6 +2054,175 @@ def test_issue_468_handoff_idempotent_retransmit_missed_callbacks_and_same_tick_
     assert sess_r.tick == 2
 
 
+def test_issue_471_matrix_gap_gate_matches_events_and_no_backfill() -> None:
+    """#471: unified gap/outage gate across Event and Matrix (+ SignalState) entrypoints.
+
+    Verifies:
+      1. Outage > max_gap (257 steps > 256 for window=128) returns NO_ACTION (`clock:gap_exceeded`)
+         with zero state mutation across Event, single-row matrix+state, multi-row matrix+state,
+         and `gap_no_events=True`.
+      2. Short gap (4 missed slots, n_steps=5) with single matrix row + state returns NO_ACTION
+         (`clock:gap_missing_rows`) by default with zero state mutation (cannot rule out hidden
+         intermediate events), while supplying all `n_steps` rows `(5, N, 10)` OR explicitly
+         setting `gap_no_events=True` matches slot-by-slot / Event `asof()` with 0 tensor diff,
+         identical `tick=7`, and 0.0 action delta.
+      3. Reconnected authority at `t_now` is NEVER backfilled into intermediate gap slots.
+      4. Same-tick duplicate idempotency and same-tick authority revocation re-verification are
+         preserved on matrix+state.
+      5. Bare-tensor session (unverified pre-gap clocks) refuses `gap_no_events=True` cleanly
+         with `clock:gap_missing_rows` and zero state mutation.
+    """
+    from aio.m4.core import DirectPolicy, M4Config
+    from aio.m4.handoff import AIO, Event, asof, manifest
+    from aio.m4.recorded_audit import make_synthetic_recorded_series
+
+    torch.manual_seed(871)
+    cfg = M4Config(size="tiny", window=128, patch=8, refresh=8, fast=5, archive=2, deadband=0.0)
+    net = DirectPolicy(cfg).eval()
+
+    for kind, n_ch in (("exchanger", 1), ("tclab", 2)):
+        r = make_synthetic_recorded_series(kind, n_samples=750, n_channels=n_ch)
+        fields, c, _, _, _ = manifest(r.site)
+        cut = (1 + cfg.archive) * cfg.window + 1  # 385
+
+        def _obs(k: int, auth: float = 1.0) -> list[Event]:
+            evs: list[Event] = []
+            for j, p in enumerate(fields[:c]):
+                evs.extend([Event(p.name, "pv", float(k), float(k), float(r.y[k, j])), Event(p.name, "ref", float(k), float(k), float(r.ref[k, j]))])
+            for j, p in enumerate(fields[c:]):
+                q = float(r.q[k - 1, j])
+                frac = 0.0 if k == 1 else max(-1.0, min(1.0, (q - float(r.q[k - 2, j])) / p.step))
+                evs.extend(
+                    [
+                        Event(p.name, "accepted", float(k - 1), float(k), q),
+                        Event(p.name, "requested_fraction", float(k - 1), float(k), frac),
+                        Event(p.name, "authority", float(k), float(k), auth),
+                        Event(p.name, "ack", float(k), float(k), 1.0),
+                    ]
+                )
+            return evs
+
+        h = [e for k in range(1, cut + 1) for e in _obs(k)]
+
+        # --- Short gap (4 missing slots -> n_steps=5) ---
+        gap = 4
+        k_end = cut + gap + 2  # 391
+        events_short = h + _obs(cut + 1) + _obs(k_end)
+        grid_s, _, st_s = asof(r.site, events_short, 1.0, k_end, return_state=True)
+
+        def _prep() -> AIO:
+            s = AIO(net)
+            s.initialize(r.site, h, start=1.0, n_ticks=cut)
+            s.act(None)
+            assert s.act(_obs(cut + 1), now_s=float(cut + 1))["status"] == "SHADOW"
+            assert s.tick == 2
+            return s
+
+        # Baseline slots & events
+        s_slots = _prep()
+        for km in range(cut + 2, k_end):
+            s_slots.act([], now_s=float(km))
+        out_slots = s_slots.act(_obs(k_end), now_s=float(k_end))
+
+        s_ev = _prep()
+        out_ev = s_ev.act(_obs(k_end), now_s=float(k_end))
+        assert out_slots == out_ev and out_ev["status"] == "SHADOW" and s_slots.tick == s_ev.tick == 7
+
+        # Default single matrix row + state MUST refuse without mutating state
+        s_m1 = _prep()
+        hist_before = s_m1._hist.clone()
+        last_dec_before = s_m1.last_decision()
+        st_before = s_m1.signal_state()
+        out_m1 = s_m1.act(grid_s[-1], now_s=float(k_end), state=st_s[-1])
+        assert out_m1 == {"status": "NO_ACTION", "reason": ["clock:gap_missing_rows"]}
+        assert s_m1.tick == 2
+        assert torch.equal(s_m1._hist, hist_before)
+        assert s_m1.last_decision() == last_dec_before
+        assert s_m1.signal_state() == st_before
+
+        # Partial matrix rows (e.g. 3 of 5) MUST also refuse without mutating state
+        out_part = s_m1.act(grid_s[-3:], now_s=float(k_end), state=st_s[-1])
+        assert out_part == {"status": "NO_ACTION", "reason": ["clock:gap_missing_rows"]}
+        assert s_m1.tick == 2 and torch.equal(s_m1._hist, hist_before)
+
+        # Providing all 5 gap rows `(5, N, 10)` (with single final state OR sequence of 5 states)
+        # MUST match canonical `asof()` and Event path bit-for-bit!
+        for st_arg in (st_s[-1], st_s[-(gap + 1) :]):
+            s_mrows = _prep()
+            out_mrows = s_mrows.act(grid_s[-(gap + 1) :], now_s=float(k_end), state=st_arg)
+            assert s_mrows.tick == 7
+            assert torch.equal(s_mrows._hist[0], grid_s[-cfg.window - 1 :])
+            assert out_mrows == out_ev
+
+        # Explicit `gap_no_events=True` on single row + state MUST also match bit-for-bit!
+        s_mne = _prep()
+        out_mne = s_mne.act(grid_s[-1], now_s=float(k_end), state=st_s[-1], gap_no_events=True)
+        assert s_mne.tick == 7
+        assert torch.equal(s_mne._hist[0], grid_s[-cfg.window - 1 :])
+        assert out_mne == out_ev
+
+        # --- Long outage (256 missing slots -> n_steps=257 > max_gap=256) ---
+        if kind == "exchanger":
+            gap_long = 256
+            k_long = cut + gap_long + 2  # 643
+            events_long = h + _obs(cut + 1) + _obs(k_long)
+            grid_l, _, st_l = asof(r.site, events_long, 1.0, k_long, return_state=True)
+            for call_fn in (
+                lambda s: s.act(_obs(k_long), now_s=float(k_long)),
+                lambda s: s.act(grid_l[-1], now_s=float(k_long), state=st_l[-1]),
+                lambda s: s.act(grid_l[-1], now_s=float(k_long), state=st_l[-1], gap_no_events=True),
+                lambda s: s.act(grid_l[-(gap_long + 1) :], now_s=float(k_long), state=st_l[-1]),
+                lambda s: s.act(None, now_s=float(k_long), state=st_l[-1]),
+            ):
+                s_l = _prep()
+                hb = s_l._hist.clone()
+                out_l = call_fn(s_l)
+                assert out_l == {"status": "NO_ACTION", "reason": ["clock:gap_exceeded"]}
+                assert s_l.tick == 2
+                assert torch.equal(s_l._hist, hb)
+
+            # --- No authority backfill across gap when authority is re-granted at t_now ---
+            events_reauth = h + _obs(cut + 1, auth=0.0) + _obs(k_end, auth=1.0)
+            grid_ra, _, st_ra = asof(r.site, events_reauth, 1.0, k_end, return_state=True)
+            s_ra = AIO(net)
+            s_ra.initialize(r.site, h, start=1.0, n_ticks=cut)
+            s_ra.act(None)
+            assert s_ra.act(_obs(cut + 1, auth=0.0), now_s=float(cut + 1))["status"] == "NO_ACTION"
+            out_ra = s_ra.act(grid_ra[-1], now_s=float(k_end), state=st_ra[-1], gap_no_events=True)
+            assert out_ra["status"] == "SHADOW" and s_ra.tick == 7
+            assert torch.equal(s_ra._hist[0], grid_ra[-cfg.window - 1 :])
+            # Intermediate gap slots (-5 .. -2) MUST retain pre-gap authority=0.0, NEVER backfilled to 1.0!
+            assert torch.all(s_ra._hist[0, -5:-1, c:, 8] == 0.0)
+            assert torch.all(s_ra._hist[0, -1, c:, 8] == 1.0)
+
+            # --- Same-tick duplicate idempotency & revocation re-verification preserved on matrix+state ---
+            events_k1 = h + _obs(cut + 1, auth=1.0)
+            grid_k1, _, st_k1 = asof(r.site, events_k1, 1.0, cut + 1, return_state=True)
+            events_k1_rev = events_k1 + [Event(fields[c].name, "authority", float(cut + 1), float(cut + 1), 0.0)]
+            grid_k1_rev, _, st_k1_rev = asof(r.site, events_k1_rev, 1.0, cut + 1, return_state=True)
+            s_st = AIO(net)
+            s_st.initialize(r.site, h, start=1.0, n_ticks=cut)
+            s_st.act(None)
+            d1 = s_st.act(grid_k1[-1], now_s=float(cut + 1), state=st_k1[-1])
+            assert d1["status"] == "SHADOW" and s_st.tick == 2
+            past_before = s_st._hist[:, :-1].clone()
+            d1_dup = s_st.act(grid_k1[-1], now_s=float(cut + 1), state=st_k1[-1])
+            assert d1_dup == d1 and s_st.tick == 2
+            d1_rev = s_st.act(grid_k1_rev[-1], now_s=float(cut + 1), state=st_k1_rev[-1])
+            assert d1_rev["status"] == "NO_ACTION" and s_st.tick == 2
+            assert torch.equal(s_st._hist[:, :-1], past_before)
+
+            # --- Bare-tensor initialized session (unverified clocks) refuses gap_no_events=True safely ---
+            grid_init, _ = asof(r.site, h, 1.0, cut)
+            s_bare = AIO(net)
+            s_bare.initialize(r.site, grid_init, start=1.0)
+            s_bare.act(None)
+            hb_bare = s_bare._hist.clone()
+            out_bare_gap = s_bare.act(grid_s[-1], now_s=float(cut + 5), state=st_s[-1], gap_no_events=True)
+            assert out_bare_gap == {"status": "NO_ACTION", "reason": ["clock:gap_missing_rows"]}
+            assert s_bare.tick == 1 and torch.equal(s_bare._hist, hb_bare)
+
+
 
 
 
