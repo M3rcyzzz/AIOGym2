@@ -2588,7 +2588,7 @@ def test_issue_477_sparse_cross_loop_2hop_audit_and_arena() -> None:
         cfg = M4Config(size="tiny", window=128, archive=1, dv_fast_path=True, archive_order="age_gate", cross_loop=cl, deadband=0.0)
         net = DirectPolicy(cfg).eval()
         r_dev = cross_loop_audit(net, n_pairs=2, steps=28, split="dev", device="cpu")
-        assert r_dev["audit_version"] == "m4-cross-loop-audit-v2"
+        assert r_dev["audit_version"] == "m4-cross-loop-audit-v3"
         assert classify_seed_band(r_dev["blind_seed"]) == "dev"
         ga = r_dev["gradient_audit"]
         assert ga["sparse_prior_preserved"] is True
@@ -2782,6 +2782,115 @@ def test_issue_481_archive_aging_amp_and_cross_loop_k_invariance() -> None:
         assert res_a["precision"]["requested_amp"] is flag
         assert res_a["precision"]["active_autocast"] is False
         assert res_a["precision"]["active_dtype"] == "float32"
+
+
+def test_issue_482_work_order_contract_and_clause_swap() -> None:
+    """#482: explicit visible work-order contract (`spec_cv[..., 5]`: 0.0=soft_tradeoff vs
+    1.0=strict_delivery) on CrossLoopHeaderEnv & CrossLoopHeaderPlant:
+    1. Exact #482 witness (sample_ticket(871, 68, 12000, 'mixed', 'v44_ff_order'), unit 0):
+       - soft_tradeoff preserves soft wear-vs-band ranking (witness v cheaper than a).
+       - strict_delivery strictly ranks all-in-band witness a ahead of 5-OOB witness v across
+         scalar, constrained, and bounded_lex (positive RLOO advantage at t=0, zero trips).
+    2. Unidentifiable (has_archive_pulse=False) & already-OOB handover units are exempt from
+       strict_delivery surcharge and never escalated to plant trips.
+    3. cross_loop_audit (`m4-cross-loop-audit-v3`) reports `oob_excess_integral` everywhere and
+       verifies `work_order_clause_swap` (bit-identical history & disturbance, visible spec[5]
+       gradient > 0, and non-zero action response under clause swap).
+    """
+    from aio.m4 import DirectPolicy, M4Config
+    from aio.m4.arena import build_env, sample_ticket
+    from aio.m4.eval_envs import cross_loop_audit
+    from aio.m4.rl import advantages, objective_episode_costs
+
+    cfg = M4Config(
+        size="tiny",
+        window=128,
+        archive=2,
+        dv_fast_path=True,
+        archive_order="age_gate",
+        cross_loop="act_hop",
+        deadband=0.0,
+    )
+    desc = sample_ticket(871, 68, 12000, "mixed", "v44_ff_order")[0]
+    t_len = 192
+    assert desc["work_order"] == "mixed"
+
+    def _run_witness(work_order: str, *, unidentifiable: bool = False) -> tuple[dict[str, Any], torch.Tensor]:
+        e = build_env(cfg, dict(desc, work_order=work_order), 32, t_len, "cpu")
+        if unidentifiable:
+            e.has_archive_pulse[:] = False
+        g = e.g_br_to_hdr[0].numpy().astype(float)
+        d_amp, f_dv = float(e.step_amp[0]), float(e.f_dv_to_hdr[0])
+        lags = e.branch_lags[0].tolist()
+        a = np.zeros((t_len, 3))
+        for j, lag in enumerate(lags):
+            a[lag - 2, j + 1] = -d_amp / 0.2
+        a[0, 0] = -f_dv * d_amp / 0.2
+        a[:, 0] -= a[:, 1:] @ g
+        v = np.zeros_like(a)
+        v[:10] = (
+            np.array(
+                [
+                    [252, 49, 43],
+                    [0, 0, 139],
+                    [-17, 0, 552],
+                    [-43, 0, 158],
+                    [-46, 0, 31],
+                    [-113, 128, 0],
+                    [-197, 549, 0],
+                    [-118, 148, 0],
+                    [-42, 37, 0],
+                    [-3, 1, 0],
+                ]
+            )
+            / 1000.0
+        )
+        v[16] = a.sum(0) - v.sum(0)
+        e.fork(2)
+        rows = []
+        for k_t in range(t_len):
+            act = torch.zeros((64, 3))
+            act[:2] = torch.tensor(np.stack([a[k_t], v[k_t]]), dtype=torch.float32)
+            c_t, m_t = e.step(act)
+            rows.append(torch.cat([c_t[:2, None], m_t[:2]], dim=1))
+        scores = torch.stack(rows, dim=1)
+        return dict(scores=scores, groups=2, dt=e.dt[:2], dt_nom=getattr(e, "dt_nom", None)), e.spec
+
+    ep_soft, sp_soft = _run_witness("soft_tradeoff")
+    assert float(sp_soft[0, :3, 5].abs().max().item()) == 0.0
+    ep_strict, sp_strict = _run_witness("strict_delivery")
+    assert float((sp_strict[0, :3, 5] - 1.0).abs().max().item()) == 0.0
+    ep_unid, _ = _run_witness("strict_delivery", unidentifiable=True)
+
+    for mode in ("scalar", "constrained", "bounded_lex"):
+        opt = dict(objective_mode=mode, event_lambda=99.0, bounded_bmax=2.0)
+        js = (3 * t_len * objective_episode_costs(ep_soft, **opt)).tolist()
+        assert js[1] < js[0]
+        jr = (3 * t_len * objective_episode_costs(ep_strict, **opt)).tolist()
+        adv_r = advantages(ep_strict, **opt)[:, 0].tolist()
+        assert jr[0] < jr[1] and adv_r[0] > 0.0 and adv_r[1] < 0.0
+        ju = (3 * t_len * objective_episode_costs(ep_unid, **opt)).tolist()
+        assert abs(ju[1] - js[1]) < 1e-5
+    assert ep_strict["scores"][:, :, 3].sum().item() == 0.0
+    assert ep_unid["scores"][:, :, 3].sum().item() == 0.0
+
+    # Mixed mode exposes both soft and strict orders within one batch
+    e_mix = build_env(cfg, desc, 32, 24, "cpu")
+    n_strict = int((e_mix.spec[:, 0, 5] > 0.5).sum().item())
+    assert 0 < n_strict < 32
+
+    # Same-history, same-disturbance work-order clause swap audit
+    torch.manual_seed(871)
+    net = DirectPolicy(M4Config(size="tiny", window=64, archive=2, dv_fast_path=True, archive_order="age_gate", cross_loop="act_hop", deadband=0.0)).eval()
+    rep = cross_loop_audit(net, split="dev", n_pairs=2, steps=28, device="cpu")
+    assert rep["audit_version"] == "m4-cross-loop-audit-v3"
+    assert "oob_excess_integral" in rep["calibrated_3valve_fixed"]["all_archive"]
+    assert "oob_excess_integral" in rep["calibrated_3valve_fixed"]["public_cross_loop_ref"]
+    wos = rep["work_order_clause_swap"]
+    assert wos["meta"]["exact_identical_history_and_disturbance"] is True
+    assert wos["meta"]["clause_spec_only_diff"] is True
+    assert wos["meta"]["clause_visible_to_policy"] is True
+    assert wos["clause_first_action_max_diff"] > 0.0
 
 
 
