@@ -2383,7 +2383,7 @@ def test_issue_472_archive_order_recency_noncontiguous_arena_and_audit() -> None
         assert float(stats[5]) < 1e-5
 
     # v44_ff_order exact pairing on non-replaced steps vs v42_full
-    n_ao = n_ff = n_pair = 0
+    n_ao = n_ff = n_cl = n_pair = 0
     for step_i in range(1, 121):
         d42, a42 = sample_ticket(step_i, 120, 871, "mixed", "v42_full")
         d44, a44 = sample_ticket(step_i, 120, 871, "mixed", "v44_ff_order")
@@ -2391,12 +2391,14 @@ def test_issue_472_archive_order_recency_noncontiguous_arena_and_audit() -> None
             n_ao += 1
         elif d44["family"] == "feedforward_timing":
             n_ff += 1
+        elif d44["family"] == "cross_loop_header":
+            n_cl += 1
         else:
             d44_c = dict(d44)
             d44_c.pop("dv_delay_max", None)
             assert d44_c == d42 and a44 == a42
             n_pair += 1
-    assert n_ao > 0 and n_ff > 0 and n_pair > 0
+    assert n_ao > 0 and n_ff > 0 and n_cl > 0 and n_pair > 0
 
     # 6. archive_order_audit: external refs, strict dev/eval split isolation, fork rejection
     torch.manual_seed(871)
@@ -2563,6 +2565,77 @@ def test_issue_476_public_archive_ref_unique_counts_and_identical_history_pair()
     assert unid["post_identifiable_from_tick"] == 3
     ih_pr = r_dev["single_loop"]["identical_history_cross_pair"]["public_archive_pulse_ref"]["all_archive"]
     assert ih_pr["unit_pass_rate"] == 0.5 and ih_pr["pair_both_pass_rate"] == 0.0
+
+
+def test_issue_477_sparse_cross_loop_2hop_audit_and_arena() -> None:
+    """#477: sparse-graph 2-hop cross-loop coordination (`context_hop`, `act_hop`) vs `none`,
+    equal-gain invariance, unidentifiable control, S_C x S_M equivariance, CrossLoopHeaderEnv
+    replay parity, and public cross-loop vs local-only references across 3-valve and N-branch plants.
+    """
+    from aio.m4.arena import CrossLoopHeaderEnv
+    from aio.m4.core import CROSS_LOOP_MODES, DirectPolicy, M4Config, model_size
+    from aio.m4.eval_envs import CrossLoopHeaderPlant, classify_seed_band, cross_loop_audit
+    from aio.m4 import rl
+
+    # 1. Exact v4.3 backward compatibility when cross_loop='none'
+    assert model_size(M4Config(size="base", archive=2, window=128, r_dim=256, cross_loop="none")) == 20_225_985
+    assert model_size(M4Config(size="large", archive=2, window=128, r_dim=256, cross_loop="none")) == 60_048_513
+    assert M4Config.from_dict({"size": "tiny", "window": 32, "archive": 1}).cross_loop == "none"
+
+    # 2. Gradient path, sparse prior fidelity, equal-gain invariance, unidentifiable control & S_C x S_M equivariance
+    for cl in CROSS_LOOP_MODES:
+        torch.manual_seed(871)
+        cfg = M4Config(size="tiny", window=128, archive=1, dv_fast_path=True, archive_order="age_gate", cross_loop=cl, deadband=0.0)
+        net = DirectPolicy(cfg).eval()
+        r_dev = cross_loop_audit(net, n_pairs=2, steps=28, split="dev", device="cpu")
+        assert r_dev["audit_version"] == "m4-cross-loop-audit-v1"
+        assert classify_seed_band(r_dev["blind_seed"]) == "dev"
+        ga = r_dev["gradient_audit"]
+        assert ga["sparse_prior_preserved"] is True
+        assert ga["u0_own_header_grad_max"] > 0.0 and ga["u1_own_branch_grad_max"] > 0.0
+        if cl == "none":
+            assert ga["u0_remote_archive_grad_max"] == 0.0 and ga["remote_path_open"] is False
+        else:
+            assert ga["u0_remote_archive_grad_max"] > 0.0 and ga["remote_path_open"] is True
+        # Equal-gain symmetry & unidentifiable identical-input determinism & permutation equivariance
+        assert r_dev["equal_gain_symmetry_control"]["v0_first_action_pair_diff"] <= 1e-6
+        assert r_dev["unidentifiable_no_archive"]["exact_identical_public_inputs"] is True
+        assert r_dev["unidentifiable_no_archive"]["all_mv_first_action_pair_diff"] == 0.0
+        assert r_dev["permutation_equivariance_max_err"] < 1e-5
+
+        if cl == "act_hop":
+            # Verify calibrated 3-valve public ref (+0.06/-0.06, 100% pass) vs local-only ref (0% pass)
+            cal = r_dev["calibrated_3valve_fixed"]
+            assert cal["meta"]["split_invariant_fixed_regression"] is True and cal["meta"]["public_unique_units"] == 2
+            pub = cal["public_cross_loop_ref"]
+            loc = cal["local_branch_only_ref"]
+            assert pub["USES_PUBLIC_OBSERVATIONS_ONLY"] is True and pub["USES_TRUE_PLANT_PARAMS"] is False
+            assert pub["pair_both_pass_rate"] == 1.0 and pub["oob_ticks_mean"] == 0.0 and pub["peak_abs_y"] <= 0.016
+            assert pub["q0_first_pos_pair"] == [0.06, -0.06] and pub["max_slew"] <= 0.2001
+            assert loc["pair_both_pass_rate"] == 0.0 and loc["peak_abs_y"] > 0.1
+
+            # Verify eval split uses unseen 4-branch blind topology & disjoint eval seed band!
+            r_eval = cross_loop_audit(net, n_pairs=2, steps=28, split="eval", device="cpu")
+            assert classify_seed_band(r_eval["blind_seed"]) == "eval"
+            assert r_dev["randomized_blind_n_branch"]["meta"]["n_branches"] == 3
+            assert r_eval["randomized_blind_n_branch"]["meta"]["n_branches"] == 4
+            assert r_eval["randomized_blind_n_branch"]["public_cross_loop_ref"]["pair_both_pass_rate"] == 1.0
+            assert r_eval["randomized_blind_n_branch"]["local_branch_only_ref"]["pair_both_pass_rate"] == 0.0
+
+        # 3. CrossLoopHeaderEnv + shared_update replay parity
+        cfg_s = M4Config(size="tiny", window=32, archive=1, dv_fast_path=True, archive_order="age_gate", cross_loop=cl)
+        net_s = DirectPolicy(cfg_s)
+        env_s = CrossLoopHeaderEnv(cfg_s, b=8, n_branches=3, seed=10_000_077, steps=24, archive_k=1)
+        assert bool((env_s.prior[:, 1:4, 0, 0] == 0.0).all().item())
+        ep = rl.roll(net_s, env_s, steps=24, groups=2, sigma=0.1, seed=477)
+        opt = torch.optim.AdamW(net_s.parameters(), lr=1e-3)
+        st = rl.shared_update(net_s, ep, opt, clip=1.0)
+        assert float(st[5]) < 1e-5
+
+    # 4. Evaluation-only CrossLoopHeaderPlant rejects fork(g != 1)
+    p = CrossLoopHeaderPlant(M4Config(size="tiny", window=32, archive=1), case_specs=[dict(lags=[2, 9], gains=[0.7, 0.1])], n_branches=2, steps=12)
+    with pytest.raises(ValueError):
+        p.fork(2)
 
 
 

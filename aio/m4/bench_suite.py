@@ -5344,6 +5344,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_ao.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     p_ao.add_argument("--fp32", action="store_true")
     p_ao.add_argument("--threads", type=int, default=1)
+
+    # 12) cross-loop-audit (#477 sparse-graph 2-hop cross-loop header+branch audit)
+    p_cl = sub.add_parser(
+        "cross-loop-audit",
+        help="Run #477 sparse-graph 2-hop cross-loop header coordination, equal-gain, gradient, and N-branch blind audit.",
+    )
+    p_cl.add_argument("--actor", required=True, help="Frozen M.4 checkpoint path.")
+    p_cl.add_argument("--n-pairs", type=int, default=4)
+    p_cl.add_argument("--steps", type=int, default=28)
+    p_cl.add_argument("--seed-offset", type=int, default=0)
+    p_cl.add_argument("--split", choices=("dev", "eval"), default="dev")
+    p_cl.add_argument("--out", default="", help="Optional output JSON path.")
+    p_cl.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
+    p_cl.add_argument("--fp32", action="store_true")
+    p_cl.add_argument("--threads", type=int, default=1)
     return ap
 
 
@@ -5460,6 +5475,32 @@ def run_archive_order_audit_cmd(args: argparse.Namespace) -> dict[str, Any]:
     return res
 
 
+def run_cross_loop_audit_cmd(args: argparse.Namespace) -> dict[str, Any]:
+    """CLI handler for `python -m aio.m4.bench_suite cross-loop-audit` (#477)."""
+    from aio.m4.eval_envs import cross_loop_audit
+
+    if int(args.threads) > 0:
+        torch.set_num_threads(int(args.threads))
+    dev = ("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device
+    amp = bool(dev == "cuda" and (not args.fp32) and torch.cuda.is_bf16_supported())
+    net = load_m4_actor(args.actor, device=dev).eval()
+    res = cross_loop_audit(
+        net,
+        n_pairs=int(args.n_pairs),
+        steps=int(args.steps),
+        seed_offset=int(args.seed_offset),
+        split=str(args.split),
+        device=dev,
+        amp=amp,
+    )
+    if str(args.out).strip():
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(res, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    print(json.dumps(res, indent=2, allow_nan=False), flush=True)
+    return res
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == "compare-update":
@@ -5484,6 +5525,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         run_ff_timing_audit_cmd(args)
     elif args.command == "archive-order-audit":
         run_archive_order_audit_cmd(args)
+    elif args.command == "cross-loop-audit":
+        run_cross_loop_audit_cmd(args)
     else:
         raise ValueError(f"Unknown command: {args.command}")
     return 0

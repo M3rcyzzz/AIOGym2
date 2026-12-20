@@ -755,6 +755,12 @@ def build_parser() -> argparse.ArgumentParser:
         default="none",
         help="Multi-chunk archive ordering/recency aggregation mode (#472; default 'none' preserves v4.3).",
     )
+    p.add_argument(
+        "--cross-loop",
+        choices=("none", "context_hop", "act_hop"),
+        default="none",
+        help="Sparse-graph 2-hop cross-loop coordination mode (#477; default 'none' preserves v4.3).",
+    )
 
     p.add_argument("--steps", type=int, default=128)
     p.add_argument("--groups", type=int, default=4)
@@ -901,6 +907,7 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
                 grad_ckpt=bool(a.grad_ckpt),
                 dv_fast_path=bool(a.dv_fast_path),
                 archive_order=str(a.archive_order),
+                cross_loop=str(a.cross_loop),
             )
             table[k] = dict(params=model_size(c), name=model_name(c), effective_r=c.effective_r)
         print(json.dumps(table, indent=2), flush=True)
@@ -968,6 +975,7 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
         grad_ckpt=bool(a.grad_ckpt),
         dv_fast_path=bool(a.dv_fast_path),
         archive_order=str(a.archive_order),
+        cross_loop=str(a.cross_loop),
     )
     mname = model_name(cfg)
     n_params = model_size(cfg)
