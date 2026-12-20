@@ -479,7 +479,7 @@ def roll(
                             net, h, env.dt, env.prior, old, ctx_chunk, archive_age_s=age_s
                         )
                 if hold == 1 or (tick % hold == 0):
-                    fast = fast_inputs(record[:, tick + w - cfg.fast : tick + w + 1], env.spec, c)
+                    fast = fast_inputs(record[:, tick + w - cfg.fast : tick + w + 1], env.spec, c, spec_dim=cfg.spec_dim)
                     mu = net.act(ctx, fast[:, None])[:, 0]
                     latent = mu if sigma_f == 0.0 else mu + sigma_f * noise[:, tick]
                     a = decode(latent, cfg.deadband)
@@ -871,7 +871,7 @@ def update(
             h = raw[i, start : start + w + 1]
             suffix = raw[i[:, None, None], ticks[None, :, None] + w + f_ix]
             spec = ep_spec[i[:, None], ticks[None, :]] if ep_spec.ndim == 4 else ep_spec[i][:, None].expand(-1, s, -1, -1)
-            fast = fast_inputs(suffix.flatten(0, 1), spec.flatten(0, 1), c).view(len(i), s, raw.shape[2], -1)
+            fast = fast_inputs(suffix.flatten(0, 1), spec.flatten(0, 1), c, spec_dim=cfg.spec_dim).view(len(i), s, raw.shape[2], -1)
             arc_i = None if archive is None else archive[i]
             age_i = (
                 archive_ages_at_tick(
@@ -1038,7 +1038,7 @@ def shared_update(
             h = tape[i, start : start + w + 1]
             inputs = tape[i[:, None, None], ticks[None, :, None] + w + f_ix]
             spec = ep_spec[i[:, None], ticks[None, :]] if ep_spec.ndim == 4 else ep_spec[i][:, None].expand(-1, s, -1, -1)
-            fast = fast_inputs(inputs.flatten(0, 1), spec.flatten(0, 1), c).view(len(i), s, tape.shape[2], -1)
+            fast = fast_inputs(inputs.flatten(0, 1), spec.flatten(0, 1), c, spec_dim=cfg.spec_dim).view(len(i), s, tape.shape[2], -1)
             age_i = archive_ages_at_tick(
                 anchor.shape[1],
                 w,
@@ -1161,7 +1161,7 @@ def offline_layer_replay_audit(
                     h = tape[i, start : start + w + 1]
                     inputs = tape[i[:, None, None], ticks[None, :, None] + w + f_ix]
                     sp = spec[i[:, None], ticks[None, :]] if spec.ndim == 4 else spec[i][:, None].expand(-1, s, -1, -1)
-                    fast = fast_inputs(inputs.flatten(0, 1), sp.flatten(0, 1), c_dim).view(len(i), s, tape.shape[2], -1)
+                    fast = fast_inputs(inputs.flatten(0, 1), sp.flatten(0, 1), c_dim, spec_dim=cfg.spec_dim).view(len(i), s, tape.shape[2], -1)
                     a_arg = None if anc is None else anc[i // g]
                     age_i = (
                         archive_ages_at_tick(
@@ -1191,7 +1191,7 @@ def offline_layer_replay_audit(
                 h = tape[i[:, None], start[:, None] + w_ix]
                 inputs = tape[i[:, None, None], ticks[:, :, None] + w + f_ix]
                 sp = spec[i[:, None], ticks] if spec.ndim == 4 else spec[i][:, None].expand(-1, s, -1, -1)
-                fast = fast_inputs(inputs.flatten(0, 1), sp.flatten(0, 1), c_dim).view(len(i), s, tape.shape[2], -1)
+                fast = fast_inputs(inputs.flatten(0, 1), sp.flatten(0, 1), c_dim, spec_dim=cfg.spec_dim).view(len(i), s, tape.shape[2], -1)
                 a_arg = None if anc is None else anc[i // g]
                 age_i = (
                     archive_ages_at_tick(

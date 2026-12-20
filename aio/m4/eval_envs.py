@@ -5600,14 +5600,24 @@ class CrossLoopHeaderPlant:
         self.has_archive_pulse = torch.tensor(
             [bool(s.get("include_archive_pulse", True)) for s in case_specs], device=dev, dtype=torch.bool
         )
+        cv_price_v = torch.tensor(
+            [float(s.get("cv_price", 0.0)) for s in case_specs], device=dev, dtype=torch.float32
+        )[:, None].expand(-1, self.c_ctrl)
 
         z_c = torch.zeros((self.b, self.c_ctrl), device=dev, dtype=torch.float32)
         z_d = torch.zeros((self.b, 1), device=dev, dtype=torch.float32)
         z_m = torch.zeros((self.b, self.m), device=dev, dtype=torch.float32)
         strict_col = self.strict_delivery.float()[:, None].expand(-1, self.c_ctrl)
-        cv_spec = torch.stack((z_c - 1.0, z_c + 1.0, z_c + 0.016, z_c + 1.0, z_c, strict_col), dim=-1)
-        dv_spec = torch.stack((z_d - 1.0, z_d + 1.0, z_d + 0.05, z_d, z_d, z_d), dim=-1)
-        mv_spec = torch.stack((z_m - 1.0, z_m + 1.0, self.rate, z_m + 0.02, z_m, z_m), dim=-1)
+        # Column 5 is ALWAYS linear economic price; column 6 is dedicated to strict_band
+        # when `cfg.work_order_input=True` (F_SPEC_V2=7), strictly separate from price (#486).
+        if bool(getattr(cfg, "work_order_input", False)):
+            cv_spec = torch.stack((z_c - 1.0, z_c + 1.0, z_c + 0.016, z_c + 1.0, z_c, cv_price_v, strict_col), dim=-1)
+            dv_spec = torch.stack((z_d - 1.0, z_d + 1.0, z_d + 0.05, z_d, z_d, z_d, z_d), dim=-1)
+            mv_spec = torch.stack((z_m - 1.0, z_m + 1.0, self.rate, z_m + 0.02, z_m, z_m, z_m), dim=-1)
+        else:
+            cv_spec = torch.stack((z_c - 1.0, z_c + 1.0, z_c + 0.016, z_c + 1.0, z_c, cv_price_v), dim=-1)
+            dv_spec = torch.stack((z_d - 1.0, z_d + 1.0, z_d + 0.05, z_d, z_d, z_d), dim=-1)
+            mv_spec = torch.stack((z_m - 1.0, z_m + 1.0, self.rate, z_m + 0.02, z_m, z_m), dim=-1)
         self.spec = torch.cat((cv_spec, dv_spec, mv_spec), dim=1)
 
         total_len = self.w + self.steps + self._buf_pad + 8
@@ -6200,67 +6210,122 @@ def cross_loop_audit(
         local_branch_only_ref=_eval_ref(extrap_plant, coordinate_header=False),
     )
 
-    # 8. Same-history, same-disturbance work-order clause swap blind test (#482):
-    #    Two plants with bit-identical archive/hist/prior/dt/snap/d_stream differing ONLY in
-    #    visible spec_cv[..., 5] (`0.0 = soft_tradeoff` vs `1.0 = strict_delivery`).
-    soft_specs = [dict(s, strict_delivery=False) for s in blind_specs]
-    strict_specs = [dict(s, strict_delivery=True) for s in blind_specs]
-    soft_plant = CrossLoopHeaderPlant(net.cfg, case_specs=soft_specs, n_branches=n_br_blind, steps=steps, device=dev)
-    strict_plant = CrossLoopHeaderPlant(net.cfg, case_specs=strict_specs, n_branches=n_br_blind, steps=steps, device=dev)
+    # 8. Orthogonal 2x2 price (0/1) x work_order (soft_tradeoff/strict_delivery) grid audit (#482, #486):
+    #    Bit-identical archive/hist/prior/dt/snap/d_stream/spec[..., :5]; col 5 is strictly price and
+    #    dedicated col 6 (when work_order_input=True, F_SPEC_V2=7) is strictly immediate-from-t0
+    #    in-band compliance (no future deadline/due-date field).
+    wo_supported = bool(getattr(net.cfg, "work_order_input", False))
+    clause_semantics = "immediate_band_compliance_from_t0_when_identifiable_and_started_in_band_no_future_deadline"
+    grid_plants: dict[str, CrossLoopHeaderPlant] = {}
+    for p_lbl, p_val in (("p0", 0.0), ("p1", 1.0)):
+        for c_lbl, c_strict in (("soft", False), ("strict", True)):
+            key = f"{p_lbl}_{c_lbl}"
+            specs_k = [dict(s, cv_price=p_val, strict_delivery=c_strict) for s in blind_specs]
+            grid_plants[key] = CrossLoopHeaderPlant(
+                net.cfg, case_specs=specs_k, n_branches=n_br_blind, steps=steps, device=dev
+            )
+    p0s, p1s = grid_plants["p0_soft"], grid_plants["p1_soft"]
+    p0r, p1r = grid_plants["p0_strict"], grid_plants["p1_strict"]
     same_hist_dist = all(
         torch.equal(t_a, t_b)
+        for pl_other in (p1s, p0r, p1r)
         for t_a, t_b in (
-            (soft_plant.archive, strict_plant.archive),
-            (soft_plant.hist, strict_plant.hist),
-            (soft_plant.prior, strict_plant.prior),
-            (soft_plant.dt, strict_plant.dt),
-            (soft_plant.snap, strict_plant.snap),
-            (soft_plant.d_stream, strict_plant.d_stream),
-            (soft_plant.spec[..., :5], strict_plant.spec[..., :5]),
+            (p0s.archive, pl_other.archive),
+            (p0s.hist, pl_other.hist),
+            (p0s.prior, pl_other.prior),
+            (p0s.dt, pl_other.dt),
+            (p0s.snap, pl_other.snap),
+            (p0s.d_stream, pl_other.d_stream),
+            (p0s.spec[..., :5], pl_other.spec[..., :5]),
         )
         if t_a is not None and t_b is not None
     )
-    clause_only_diff = bool(
-        float(soft_plant.spec[:, : soft_plant.c_ctrl, 5].abs().max().item()) == 0.0
-        and float((strict_plant.spec[:, : strict_plant.c_ctrl, 5] - 1.0).abs().max().item()) == 0.0
+    price_col5_exact = bool(
+        float(p0s.spec[:, : p0s.c_ctrl, 5].abs().max().item()) == 0.0
+        and float(p0r.spec[:, : p0r.c_ctrl, 5].abs().max().item()) == 0.0
+        and float((p1s.spec[:, : p1s.c_ctrl, 5] - 1.0).abs().max().item()) == 0.0
+        and float((p1r.spec[:, : p1r.c_ctrl, 5] - 1.0).abs().max().item()) == 0.0
     )
+    if wo_supported:
+        clause_col6_exact = bool(
+            p0s.spec.shape[-1] == 7
+            and float(p0s.spec[:, : p0s.c_ctrl, 6].abs().max().item()) == 0.0
+            and float(p1s.spec[:, : p1s.c_ctrl, 6].abs().max().item()) == 0.0
+            and float((p0r.spec[:, : p0r.c_ctrl, 6] - 1.0).abs().max().item()) == 0.0
+            and float((p1r.spec[:, : p1r.c_ctrl, 6] - 1.0).abs().max().item()) == 0.0
+        )
+        orthogonal_ok = bool(
+            price_col5_exact
+            and clause_col6_exact
+            and (not torch.equal(p1s.spec, p0r.spec))
+            and torch.equal(p0s.spec[..., :6], p0r.spec[..., :6])
+            and torch.equal(p1s.spec[..., :6], p1r.spec[..., :6])
+            and torch.equal(p0s.spec[..., 6], p1s.spec[..., 6])
+            and torch.equal(p0r.spec[..., 6], p1r.spec[..., 6])
+        )
+    else:
+        clause_col6_exact = False
+        orthogonal_ok = bool(price_col5_exact and p0s.spec.shape[-1] == 6 and torch.equal(p0s.spec, p0r.spec))
+
     with torch.enable_grad():
-        sp_req = strict_plant.spec[:1].detach().clone().requires_grad_(True)
-        h_c = strict_plant.hist[:1].detach()
-        dt_c = strict_plant.dt[:1].detach()
-        pr_c = strict_plant.prior[:1].detach()
-        arc_c = strict_plant.archive[:1].detach() if strict_plant.archive is not None else None
+        sp_req = p1r.spec[:1].detach().clone().requires_grad_(True)
+        h_c = p1r.hist[:1].detach()
+        dt_c = p1r.dt[:1].detach()
+        pr_c = p1r.prior[:1].detach()
+        arc_c = p1r.archive[:1].detach() if p1r.archive is not None else None
         e_c = net.archive_edges(arc_c, dt_c, pr_c) if arc_c is not None else None
         age_c = archive_ages_at_tick(e_c.shape[1], win, dt_c, elapsed_steps=0) if e_c is not None else None
         ctx_c = net.context(h_c, dt_c, pr_c, e_c, archive_age_s=age_c)
-        fi_c = fast_inputs(h_c[:, -fast - 1 :], sp_req, strict_plant.c)[:, None]
+        fi_c = fast_inputs(h_c[:, -fast - 1 :], sp_req, p1r.c, spec_dim=net.cfg.spec_dim)[:, None]
         u_c = net.act(ctx_c, fi_c)[0, 0]
         g_sp = torch.autograd.grad(u_c.sum(), sp_req)[0]
-        clause_grad_max = float(g_sp[0, : strict_plant.c_ctrl, 5].abs().max().item())
-    soft_eval = _eval_plant(soft_plant, "all_archive")
-    strict_eval = _eval_plant(strict_plant, "all_archive")
+        price_grad_max = float(g_sp[0, : p1r.c_ctrl, 5].abs().max().item())
+        clause_grad_max = float(g_sp[0, : p1r.c_ctrl, 6].abs().max().item()) if wo_supported else 0.0
+
+    grid_evals = {k: _eval_plant(pl, "all_archive") for k, pl in grid_plants.items()}
     with torch.no_grad():
-        e_sw = net.archive_edges(soft_plant.archive, soft_plant.dt, soft_plant.prior) if soft_plant.archive is not None else None
-        age_sw = archive_ages_at_tick(e_sw.shape[1], win, soft_plant.dt, elapsed_steps=0) if e_sw is not None else None
-        ctx_sw = net.context(soft_plant.hist, soft_plant.dt, soft_plant.prior, e_sw, archive_age_s=age_sw)
-        u_soft0 = decode(net.act(ctx_sw, fast_inputs(soft_plant.hist[:, -fast - 1 :], soft_plant.spec, soft_plant.c)[:, None])[:, 0], deadband)
-        u_str0 = decode(net.act(ctx_sw, fast_inputs(strict_plant.hist[:, -fast - 1 :], strict_plant.spec, strict_plant.c)[:, None])[:, 0], deadband)
-        clause_fa_diff = float((u_str0 - u_soft0).abs().max().item())
+        e_sw = net.archive_edges(p0s.archive, p0s.dt, p0s.prior) if p0s.archive is not None else None
+        age_sw = archive_ages_at_tick(e_sw.shape[1], win, p0s.dt, elapsed_steps=0) if e_sw is not None else None
+        ctx_sw = net.context(p0s.hist, p0s.dt, p0s.prior, e_sw, archive_age_s=age_sw)
+        u0_by_cell = {
+            k: decode(
+                net.act(ctx_sw, fast_inputs(pl.hist[:, -fast - 1 :], pl.spec, pl.c, spec_dim=net.cfg.spec_dim)[:, None])[:, 0],
+                deadband,
+            )
+            for k, pl in grid_plants.items()
+        }
+        clause_fa_diff = float((u0_by_cell["p0_strict"] - u0_by_cell["p0_soft"]).abs().max().item())
+        price_fa_diff = float((u0_by_cell["p1_soft"] - u0_by_cell["p0_soft"]).abs().max().item())
+        cross_fa_diff = float((u0_by_cell["p1_soft"] - u0_by_cell["p0_strict"]).abs().max().item())
+
     work_order_out = dict(
         meta=dict(
             n_branches=n_br_blind,
+            work_order_supported=wo_supported,
+            spec_dim=int(net.cfg.spec_dim),
+            clause_semantics=clause_semantics,
             exact_identical_history_and_disturbance=same_hist_dist,
-            clause_spec_only_diff=clause_only_diff,
+            price_col5_exact=price_col5_exact,
+            clause_col6_exact=clause_col6_exact,
+            price_and_clause_strictly_orthogonal=orthogonal_ok,
+            price_grad_max=price_grad_max,
             clause_grad_max=clause_grad_max,
-            clause_visible_to_policy=bool(clause_grad_max > 0.0),
+            clause_visible_to_policy=bool(wo_supported and clause_grad_max > 0.0),
         ),
-        soft_tradeoff=soft_eval,
-        strict_delivery=strict_eval,
+        grid_2x2=grid_evals,
+        soft_tradeoff=grid_evals["p0_soft"],
+        strict_delivery=grid_evals["p0_strict"],
         clause_first_action_max_diff=round(clause_fa_diff, 9),
-        travel_delta_strict_minus_soft=round(float(strict_eval["actual_valve_travel"] - soft_eval["actual_valve_travel"]), 5),
-        oob_delta_strict_minus_soft=round(float(strict_eval["oob_ticks_mean"] - soft_eval["oob_ticks_mean"]), 4),
-        public_ref_soft=_eval_ref(soft_plant, coordinate_header=True),
-        public_ref_strict=_eval_ref(strict_plant, coordinate_header=True),
+        price_first_action_max_diff=round(price_fa_diff, 9),
+        price1_soft_vs_price0_strict_action_max_diff=round(cross_fa_diff, 9),
+        travel_delta_strict_minus_soft=round(
+            float(grid_evals["p0_strict"]["actual_valve_travel"] - grid_evals["p0_soft"]["actual_valve_travel"]), 5
+        ),
+        oob_delta_strict_minus_soft=round(
+            float(grid_evals["p0_strict"]["oob_ticks_mean"] - grid_evals["p0_soft"]["oob_ticks_mean"]), 4
+        ),
+        public_ref_soft=_eval_ref(p0s, coordinate_header=True),
+        public_ref_strict=_eval_ref(p0r, coordinate_header=True),
     )
 
     return dict(
@@ -6268,6 +6333,7 @@ def cross_loop_audit(
         cross_loop=str(getattr(net.cfg, "cross_loop", "none")),
         archive_order=str(getattr(net.cfg, "archive_order", "none")),
         dv_fast_path=bool(getattr(net.cfg, "dv_fast_path", False)),
+        work_order_input=wo_supported,
         precision=amp_telemetry(amp_flag, dev),
         split=split_norm,
         seed_offset=int(seed_offset),
