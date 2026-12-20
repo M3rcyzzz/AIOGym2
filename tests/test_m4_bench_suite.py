@@ -2223,6 +2223,207 @@ def test_issue_471_matrix_gap_gate_matches_events_and_no_backfill() -> None:
             assert s_bare.tick == 1 and torch.equal(s_bare._hist, hb_bare)
 
 
+def test_issue_472_archive_order_recency_noncontiguous_arena_and_audit() -> None:
+    """#472: archive-order recency modes, non-contiguous/revision masking, S_C x S_M equivariance,
+    ArchiveOrderShiftEnv replay parity, v44_ff_order pairing, and archive_order_audit.
+    """
+    from aio.m4.arena import ARCHIVE_ORDER_REGIMES, ArchiveOrderShiftEnv, sample_ticket
+    from aio.m4.core import ARCHIVE_ORDERS, DirectPolicy, M4Config, model_size
+    from aio.m4.eval_envs import (
+        ArchiveOrderPipelinePlant,
+        SharedHeaderDelaySwitchPlant,
+        archive_order_audit,
+        classify_seed_band,
+    )
+    from aio.m4.handoff import AIO, Channel, Event, asof
+    from aio.m4 import rl
+
+    # 1. Exact v4.3 backward compatibility on archive_order='none' (0 param change at 20M & 60M)
+    assert model_size(M4Config(size="base", archive=2, window=128, r_dim=256, archive_order="none")) == 20_225_985
+    assert model_size(M4Config(size="large", archive=2, window=128, r_dim=256, archive_order="none")) == 60_048_513
+    assert model_size(M4Config(size="base", archive=2, window=128, r_dim=256, archive_order="last")) == 20_225_985
+    # `age_gate` adds only 66 shared scalar recency parameters!
+    assert model_size(M4Config(size="base", archive=2, window=128, r_dim=256, archive_order="age_gate")) == 20_225_985 + 66
+    assert M4Config.from_dict({"size": "tiny", "window": 32, "archive": 2}).archive_order == "none"
+
+    # 2. Exact #472 Fast->Slow vs Slow->Fast pair on AIO.initialize -> act
+    w = 32
+    site = dict(
+        revision="order-v1",
+        dt=2.0,
+        edges=[[[1, 1, 1]], [[0, 0, 1]]],
+        fields=[
+            Channel("Y", "dev", "cv", -1.0, 1.0, 6.0, 0.0, 1.0, 0.04),
+            Channel("D", "dev", "dv", -1.0, 1.0, 6.0, 0.0, 1.0, 0.05, weight=0.0),
+            Channel("V", "pct", "direct", 0.0, 100.0, 6.0, 50.0, 50.0, 10.0),
+        ],
+    )
+
+    def _tape(pair: tuple[int, int]) -> list[Event]:
+        def d(k: int) -> float:
+            return 0.2 * int(k >= 3 * w or (0 <= k < 2 * w and 4 <= k % w < 8))
+
+        def q(k: int) -> float:
+            return 0.2 * int(0 <= k < 2 * w and 18 <= k % w < 22)
+
+        def z(k: int) -> float:
+            return q(k - 2) + d(k - pair[0 if k < w else 1])
+
+        ev: list[Event] = []
+        for k in range(3 * w + 1):
+            y = 0.8 * z(k - 1) + 0.2 * z(k - 2)
+            v = 50.0 + 50.0 * q(k - 1)
+            vals = [
+                ("Y", "pv", y),
+                ("Y", "ref", 0.0),
+                ("D", "pv", d(k)),
+                ("V", "accepted", v),
+                ("V", "actual", v),
+                ("V", "requested_fraction", (q(k - 1) - q(k - 2)) / 0.2),
+                ("V", "ack", 1.0),
+                ("V", "authority", 1.0),
+            ]
+            ev.extend(Event(tag, kind, 2.0 * k, 2.0 * k, val) for tag, kind, val in vals)
+        return ev
+
+    ev_a, ev_b = _tape((2, 9)), _tape((9, 2))
+    tape_a, _ = asof(site, ev_a, 0.0, 3 * w + 1)
+    tape_b, _ = asof(site, ev_b, 0.0, 3 * w + 1)
+    assert torch.equal(tape_a[: w + 1], tape_b[w : 2 * w + 1])
+    assert torch.equal(tape_a[2 * w :], tape_b[2 * w :])
+
+    for mode in ARCHIVE_ORDERS:
+        for dv_fp in (False, True):
+            torch.manual_seed(871)
+            cfg = M4Config(size="tiny", window=w, patch=8, refresh=8, fast=5, archive=2, dv_fast_path=dv_fp, archive_order=mode, deadband=0.0)
+            net = DirectPolicy(cfg).eval()
+            sa, sb = AIO(net), AIO(net)
+            sa.initialize(site, ev_a, start=0.0, n_ticks=3 * w + 1)
+            sb.initialize(site, ev_b, start=0.0, n_ticks=3 * w + 1)
+            ra, rb = sa.act(None), sb.act(None)
+            ctx_diff = max(float((p - q).abs().max().item()) for p, q in zip(sa._ctx, sb._ctx))
+            act_diff = abs(float(ra["fraction"][0]) - float(rb["fraction"][0]))
+            if mode == "none":
+                assert ctx_diff == 0.0 and act_diff == 0.0
+            else:
+                assert ctx_diff > 0.0 and act_diff > 0.0, f"mode={mode} dv={dv_fp}: ctx_diff={ctx_diff}, act_diff={act_diff}"
+
+    # 3. Non-contiguous timestamps, revision invalidation, and physical-timestamp invariance
+    for mode in ("last", "age_gate", "age_scan"):
+        torch.manual_seed(871)
+        cfg = M4Config(size="tiny", window=w, patch=8, refresh=8, fast=5, archive=2, dv_fast_path=True, archive_order=mode, deadband=0.0)
+        net = DirectPolicy(cfg).eval()
+        chunks_ab = torch.stack((tape_a[: w + 1], tape_a[w : 2 * w + 1]), dim=0)
+        chunks_ba = torch.stack((tape_a[w : 2 * w + 1], tape_a[: w + 1]), dim=0)
+        end_now = 2.0 * (3 * w)
+        t_old, t_new = end_now - 600.0, end_now - 180.0
+
+        # Physical timestamps attached to chunks -> array permutation yields IDENTICAL result!
+        s1, s2 = AIO(net), AIO(net)
+        s1.initialize(site, ev_a, start=0.0, n_ticks=3 * w + 1, archive_chunks=chunks_ab, archive_end_times_s=[t_old, t_new])
+        s2.initialize(site, ev_a, start=0.0, n_ticks=3 * w + 1, archive_chunks=chunks_ba, archive_end_times_s=[t_new, t_old])
+        assert abs(s1.act(None)["fraction"][0] - s2.act(None)["fraction"][0]) <= 1e-7
+
+        # Revision mismatch invalidates chunk 0 -> matches passing ONLY chunk 1!
+        s_rev, s_only1 = AIO(net), AIO(net)
+        s_rev.initialize(
+            site, ev_a, start=0.0, n_ticks=3 * w + 1,
+            archive_chunks=chunks_ab, archive_end_times_s=[t_old, t_new], archive_revisions=["old-rev", "order-v1"],
+        )
+        s_only1.initialize(
+            site, ev_a, start=0.0, n_ticks=3 * w + 1,
+            archive_chunks=chunks_ab[1:2], archive_end_times_s=[t_new], archive_revisions=["order-v1"],
+        )
+        assert abs(s_rev.act(None)["fraction"][0] - s_only1.act(None)["fraction"][0]) <= 1e-7
+
+        # All chunks invalid (or future non-causal end time) -> exact fallback to no-archive!
+        s_inv, s_noarc = AIO(net), AIO(net)
+        s_inv.initialize(
+            site, ev_a, start=0.0, n_ticks=3 * w + 1,
+            archive_chunks=chunks_ab, archive_end_times_s=[end_now + 10.0, end_now + 20.0],
+        )
+        s_noarc.initialize(site, ev_a, start=0.0, n_ticks=3 * w + 1, archive=False)
+        assert abs(s_inv.act(None)["fraction"][0] - s_noarc.act(None)["fraction"][0]) <= 1e-7
+
+    # 4. S_C x S_M permutation equivariance across all 4 archive_order modes
+    for mode in ARCHIVE_ORDERS:
+        torch.manual_seed(17)
+        cfg = M4Config(size="tiny", window=16, patch=8, refresh=8, fast=5, archive=2, dv_fast_path=True, archive_order=mode, deadband=0.0)
+        net = DirectPolicy(cfg).eval()
+        hist_p = torch.randn(2, 17, 5, 10)
+        hist_p[..., 1] = 1.0
+        hist_p[..., 2] = hist_p[..., 2].abs()
+        arc_p = torch.randn(2, 2, 17, 5, 10)
+        arc_p[..., 1] = 1.0
+        arc_p[..., 2] = arc_p[..., 2].abs()
+        dt_p = torch.tensor([1.0, 5.0])
+        prior_p = torch.tensor([[[1, 1, 1], [1, -1, 1]], [[1, 0, 0], [1, 1, 1]], [[0, 0, 1], [0, 0, 1]]], dtype=torch.float32)[None].expand(2, -1, -1, -1)
+        spec_p = torch.ones(2, 5, 6)
+        spec_p[:, 2, 3] = 0.0
+        fi_p = torch.randn(2, 1, 5, 5 * 11 + 6)
+        y1 = net(hist_p, dt_p, prior_p, fi_p, arc_p)
+        perm_c = torch.tensor([1, 2, 0])
+        perm_m = torch.tensor([1, 0])
+        perm_all = torch.cat((perm_c, perm_m + 3))
+        y2 = net(hist_p[:, :, perm_all], dt_p, prior_p[:, perm_c][:, :, perm_m], fi_p[:, :, perm_all], arc_p[:, :, :, perm_all])
+        assert float((y1[:, :, perm_m] - y2).abs().max().item()) < 1e-5, f"S_C x S_M broken for mode={mode}"
+
+    # 5. ArchiveOrderShiftEnv + shared_update replay parity + v44_ff_order pairing
+    for mode in ("age_gate", "age_scan"):
+        cfg = M4Config(size="tiny", window=32, patch=8, refresh=8, fast=5, archive=2, dv_fast_path=True, archive_order=mode)
+        net = DirectPolicy(cfg)
+        env = ArchiveOrderShiftEnv(cfg, b=12, c_ctrl=2, n_dv=1, m=2, seed=10_000_072, steps=24, archive_k=2)
+        rc = env.regime_counts()
+        assert set(rc.keys()) == set(ARCHIVE_ORDER_REGIMES) and sum(rc.values()) == 12
+        assert bool((env.spec[:, 2, 3] == 0.0).all().item())
+        assert bool((env.prior[:, 2, :, 0] == 0.0).all().item())
+        ep = rl.roll(net, env, steps=24, groups=2, sigma=0.1, seed=472)
+        opt = torch.optim.AdamW(net.parameters(), lr=1e-3)
+        stats = rl.shared_update(net, ep, opt, clip=1.0)
+        assert float(stats[5]) < 1e-5
+
+    # v44_ff_order exact pairing on non-replaced steps vs v42_full
+    n_ao = n_ff = n_pair = 0
+    for step_i in range(1, 121):
+        d42, a42 = sample_ticket(step_i, 120, 871, "mixed", "v42_full")
+        d44, a44 = sample_ticket(step_i, 120, 871, "mixed", "v44_ff_order")
+        if d44["family"] == "archive_order_shift":
+            n_ao += 1
+        elif d44["family"] == "feedforward_timing":
+            n_ff += 1
+        else:
+            d44_c = dict(d44)
+            d44_c.pop("dv_delay_max", None)
+            assert d44_c == d42 and a44 == a42
+            n_pair += 1
+    assert n_ao > 0 and n_ff > 0 and n_pair > 0
+
+    # 6. archive_order_audit: external refs, strict dev/eval split isolation, fork rejection
+    torch.manual_seed(871)
+    net_ag = DirectPolicy(M4Config(size="tiny", window=32, patch=8, refresh=8, fast=5, archive=2, dv_fast_path=True, archive_order="age_gate", deadband=0.0)).eval()
+    ao_dev = archive_order_audit(net_ag, n_pairs=2, steps=20, split="dev", device="cpu")
+    ao_eval = archive_order_audit(net_ag, n_pairs=2, steps=20, split="eval", device="cpu")
+    assert classify_seed_band(ao_dev["single_seed"]) == "dev" and classify_seed_band(ao_dev["header_seed"]) == "dev"
+    assert classify_seed_band(ao_eval["single_seed"]) == "eval" and classify_seed_band(ao_eval["header_seed"]) == "eval"
+    refs = ao_dev["single_loop"]["external_references_eval_only"]
+    assert refs["read_last_informative_ref"]["pair_both_pass_rate"] == 1.0
+    assert refs["read_last_informative_ref"]["oob_ticks_mean"] == 0.0
+    assert refs["immediate_move_ref"]["pair_both_pass_rate"] == 0.0
+    assert refs["wait_7_ref"]["pair_both_pass_rate"] == 0.0
+    # age_gate breaks symmetry under true timestamps and collapses to 0 under no_time_info!
+    assert ao_dev["single_loop"]["boundary_aligned"]["all_archive"]["order_swap_action_diff"] > 0.0
+    assert ao_dev["single_loop"]["boundary_aligned"]["no_time_info"]["first_action_pair_diff"] == 0.0
+    assert ao_dev["shared_header_2branch"]["all_archive"]["order_swap_action_diff"] > 0.0
+
+    # Evaluation-only plants reject fork(g != 1)
+    p1 = ArchiveOrderPipelinePlant(net_ag.cfg, case_specs=[dict(l1=2, l2=9)], steps=12)
+    p2 = SharedHeaderDelaySwitchPlant(net_ag.cfg, n_pairs=1, steps=12, seed=ao_dev["header_seed"])
+    with pytest.raises(ValueError):
+        p1.fork(2)
+    with pytest.raises(ValueError):
+        p2.fork(2)
+
+
 
 
 

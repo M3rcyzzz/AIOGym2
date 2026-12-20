@@ -62,6 +62,7 @@ SIZES: dict[str, tuple[int, int, int, int]] = {
 }
 
 _LAG_LADDER: tuple[int, ...] = (1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512)
+ARCHIVE_ORDERS: tuple[str, ...] = ("none", "last", "age_gate", "age_scan")
 
 
 @dataclass(frozen=True)
@@ -78,6 +79,7 @@ class M4Config:
     r_dim: Optional[int] = None
     grad_ckpt: bool = False
     dv_fast_path: bool = False
+    archive_order: str = "none"
 
     def __post_init__(self) -> None:
         if self.size not in SIZES:
@@ -93,6 +95,10 @@ class M4Config:
             raise ValueError(f"grad_ckpt must be a bool, got {self.grad_ckpt!r}")
         if not isinstance(self.dv_fast_path, bool):
             raise ValueError(f"dv_fast_path must be a bool, got {self.dv_fast_path!r}")
+        if not isinstance(self.archive_order, str) or self.archive_order not in ARCHIVE_ORDERS:
+            raise ValueError(
+                f"archive_order must be one of {ARCHIVE_ORDERS}, got {self.archive_order!r}"
+            )
         if not (
             math.isfinite(self.deadband)
             and 0.0 <= self.deadband < 0.8
@@ -106,7 +112,7 @@ class M4Config:
             raise ValueError(
                 f"Invalid M4Config(size={self.size!r}, window={self.window}, patch={self.patch}, "
                 f"refresh={self.refresh}, fast={self.fast}, deadband={self.deadband}, archive={self.archive}, "
-                f"r_dim={self.r_dim!r}, grad_ckpt={self.grad_ckpt!r})"
+                f"r_dim={self.r_dim!r}, grad_ckpt={self.grad_ckpt!r}, archive_order={self.archive_order!r})"
             )
 
     @property
@@ -123,8 +129,9 @@ class M4Config:
     def from_dict(cls, data: Union[Mapping[str, Any], M4Config]) -> M4Config:
         """Construct a validated `M4Config` from a dictionary or existing `M4Config`.
 
-        Missing v4.2 fields (`r_dim`, `grad_ckpt`) cleanly default to `(None, False)` for
-        100% backward compatibility with v4.0 checkpoints.
+        Missing v4.2/v4.3/v4.4 fields (`r_dim`, `grad_ckpt`, `dv_fast_path`, `archive_order`)
+        cleanly default to `(None, False, False, 'none')` for 100% backward compatibility with
+        earlier checkpoints.
         """
         if isinstance(data, cls):
             return data
@@ -151,6 +158,13 @@ class M4Config:
             dv_fast_path = raw_dv
         else:
             raise ValueError(f"dv_fast_path must be a bool, got {raw_dv!r}")
+        raw_ao = data.get("archive_order", "none")
+        if raw_ao is None:
+            archive_order = "none"
+        elif isinstance(raw_ao, str):
+            archive_order = raw_ao
+        else:
+            raise ValueError(f"archive_order must be a str, got {raw_ao!r}")
         return cls(
             size=str(data.get("size", cls.size)),
             window=int(data.get("window", cls.window)),
@@ -162,6 +176,7 @@ class M4Config:
             r_dim=r_dim,
             grad_ckpt=grad_ckpt,
             dv_fast_path=dv_fast_path,
+            archive_order=archive_order,
         )
 
 
@@ -309,6 +324,26 @@ class DirectPolicy(nn.Module):
             self.dv_edge = None
             self.dv_fast = None
 
+        # Optional order- and recency-aware multi-chunk archive aggregation (#472):
+        # Strictly decoupled from signal quality (`self.recall(E_i)`), preserving S_C x S_M
+        # equivariance and 100% backward compatibility when `archive_order == "none"`.
+        if cfg.archive_order in ("age_gate", "age_scan"):
+            self.archive_age_bias: Optional[nn.Sequential] = nn.Sequential(
+                nn.Linear(2, 16),
+                nn.SiLU(),
+                nn.Linear(16, 1),
+            )
+            self.archive_age_slope: Optional[nn.Parameter] = nn.Parameter(torch.tensor(-0.5))
+        else:
+            self.archive_age_bias = None
+            self.archive_age_slope = None
+        if cfg.archive_order == "age_scan":
+            self.archive_scan_gate: Optional[nn.Linear] = nn.Linear(2 * r + 2, r)
+            self.archive_scan_cand: Optional[nn.Linear] = nn.Linear(2 * r + 2, r)
+        else:
+            self.archive_scan_gate = None
+            self.archive_scan_cand = None
+
     def archive_edges(
         self,
         archive: torch.Tensor,
@@ -337,28 +372,167 @@ class DirectPolicy(nn.Module):
         )[-1]
         return e.view(b, k, *e.shape[1:])
 
+    def _resolve_archive_meta(
+        self,
+        b: int,
+        k: int,
+        dt: torch.Tensor,
+        device: torch.device,
+        archive_age_s: Optional[torch.Tensor],
+        archive_valid: Optional[torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Resolve per-chunk physical elapsed seconds `(B, K)`, validity `(B, K)`, and `age_feat (B, K, 2)`."""
+        dt_f = dt.to(device=device, dtype=torch.float32)
+        if archive_age_s is None:
+            steps_ago = torch.arange(k, 0, -1, device=device, dtype=torch.float32)
+            age_s = steps_ago[None, :] * float(self.cfg.window) * dt_f[:, None]
+        else:
+            age_s = torch.as_tensor(archive_age_s, device=device, dtype=torch.float32)
+            if age_s.ndim == 1:
+                age_s = age_s[None].expand(b, -1)
+            if age_s.shape != (b, k):
+                raise ValueError(f"Expected archive_age_s shape {(b, k)}, got {tuple(age_s.shape)}")
+            if not torch.isfinite(age_s).all() or bool((age_s < 0.0).any().item()):
+                raise ValueError("archive_age_s must be finite and non-negative")
+
+        if archive_valid is None:
+            valid = torch.ones((b, k), device=device, dtype=torch.float32)
+        else:
+            valid = torch.as_tensor(archive_valid, device=device, dtype=torch.float32)
+            if valid.ndim == 1:
+                valid = valid[None].expand(b, -1)
+            if valid.shape != (b, k):
+                raise ValueError(f"Expected archive_valid shape {(b, k)}, got {tuple(valid.shape)}")
+            if not torch.isfinite(valid).all():
+                raise ValueError("archive_valid must be finite")
+            valid = (valid > 0.5).float()
+
+        age_feat = torch.stack(
+            (
+                torch.log1p(age_s.clamp_min(0.0)),
+                torch.log1p((age_s / dt_f[:, None].clamp_min(1e-4)).clamp_min(0.0)),
+            ),
+            dim=-1,
+        )
+        return age_s, valid, age_feat
+
     def context(
         self,
         hist: torch.Tensor,
         dt: torch.Tensor,
         prior: torch.Tensor,
         archive_edges: Optional[torch.Tensor] = None,
+        *,
+        archive_age_s: Optional[torch.Tensor] = None,
+        archive_valid: Optional[torch.Tensor] = None,
+        archive_order_override: Optional[str] = None,
     ) -> tuple[torch.Tensor, ...]:
         """Compute slow context `(xc, xm, ec, em[, em_dv])` combining recent history and optional archive."""
         xc, xm, gate = self.encode(hist, dt, prior)
         if archive_edges is not None and archive_edges.shape[1] > 0:
-            cur_logit = self.recall(gate).float()
-            if archive_edges.shape[1] == 1:
-                remote = archive_edges[:, 0]
-                rem_logit = self.recall(remote).float()
+            mode = self.cfg.archive_order if archive_order_override is None else str(archive_order_override)
+            if mode not in ARCHIVE_ORDERS:
+                raise ValueError(f"Unsupported archive_order={mode!r}")
+            b, k, c, m, _ = archive_edges.shape
+            if mode == "none" and archive_valid is None:
+                # 100% bit-exact v4.0-v4.3 legacy archive aggregation.
+                cur_logit = self.recall(gate).float()
+                if k == 1:
+                    remote = archive_edges[:, 0]
+                    rem_logit = self.recall(remote).float()
+                else:
+                    arc_logits = self.recall(archive_edges).float()
+                    opt = torch.softmax(arc_logits, dim=1).to(gate.dtype)
+                    remote = (opt * archive_edges).sum(dim=1)
+                    rem_logit = self.recall(remote).float()
+                w = torch.sigmoid(cur_logit + self.recent - rem_logit).to(gate.dtype)
+                gate = w * gate + (1.0 - w) * remote
             else:
-                # Softmax over archive chunks first so archive count K does not outvote recent history.
-                arc_logits = self.recall(archive_edges).float()
-                opt = torch.softmax(arc_logits, dim=1).to(gate.dtype)
-                remote = (opt * archive_edges).sum(dim=1)
-                rem_logit = self.recall(remote).float()
-            w = torch.sigmoid(cur_logit + self.recent - rem_logit).to(gate.dtype)
-            gate = w * gate + (1.0 - w) * remote
+                ac_type = hist.device.type if hist.device.type in ("cuda", "cpu", "xpu", "hpu", "mps") else "cpu"
+                with torch.autocast(ac_type, enabled=False):
+                    age_s, valid, age_feat = self._resolve_archive_meta(
+                        b, k, dt, gate.device, archive_age_s, archive_valid
+                    )
+                    has_valid = (valid.sum(dim=1) > 0.5)[:, None, None, None]
+                    v_mask = valid[:, :, None, None, None]
+                    gate_f = gate.float()
+                    arc_f = archive_edges.float()
+                    cur_logit = self.recall(gate).float()
+                    rec_bias = self.recent.float()
+
+                    if mode == "none":
+                        arc_logits = self.recall(archive_edges).float()
+                        masked_logits = arc_logits.masked_fill(v_mask <= 0.5, -1e9)
+                        opt = torch.softmax(masked_logits, dim=1) * v_mask
+                        opt = opt / opt.sum(dim=1, keepdim=True).clamp_min(1e-12)
+                        remote = (opt * arc_f).sum(dim=1)
+                        rem_logit = self.recall(remote.to(gate.dtype)).float()
+                    elif mode == "last":
+                        # Pick the newest valid chunk (smallest age_s; rightmost index breaks ties).
+                        tie = torch.arange(k, device=gate.device, dtype=torch.float32)[None, :] * (1e-6 / max(1, k))
+                        pick_score = (-age_s + tie).masked_fill(valid <= 0.5, -1e30)
+                        idx = pick_score.argmax(dim=1)
+                        batch_ix = torch.arange(b, device=gate.device)
+                        remote = arc_f[batch_ix, idx]
+                        rem_logit = self.recall(remote.to(gate.dtype)).float()
+                    elif mode == "age_gate":
+                        if self.archive_age_bias is None or self.archive_age_slope is None:
+                            raise RuntimeError("archive_order='age_gate' requires model built with archive_order='age_gate'")
+                        q_logits = self.recall(archive_edges).float()
+                        a_raw = (
+                            self.archive_age_bias(age_feat).float()
+                            + self.archive_age_slope.float() * age_feat[..., 1:2]
+                        )
+                        a_bias = a_raw[:, :, None, None, :]
+                        masked_logits = (q_logits + a_bias).masked_fill(v_mask <= 0.5, -1e9)
+                        opt = torch.softmax(masked_logits, dim=1) * v_mask
+                        opt = opt / opt.sum(dim=1, keepdim=True).clamp_min(1e-12)
+                        remote = (opt * arc_f).sum(dim=1)
+                        eff_age = (opt * age_feat[:, :, None, None, :]).sum(dim=1)
+                        rem_bias = (
+                            self.archive_age_bias(eff_age).float()
+                            + self.archive_age_slope.float() * eff_age[..., 1:2]
+                        )
+                        rem_logit = self.recall(remote.to(gate.dtype)).float() + rem_bias
+                    else:  # "age_scan"
+                        if (
+                            self.archive_age_bias is None
+                            or self.archive_age_slope is None
+                            or self.archive_scan_gate is None
+                            or self.archive_scan_cand is None
+                        ):
+                            raise RuntimeError("archive_order='age_scan' requires model built with archive_order='age_scan'")
+                        # Chronological order: oldest (largest age_s) -> newest (smallest age_s).
+                        order = torch.argsort(-age_s, dim=1, stable=True)
+                        b_ix = torch.arange(b, device=gate.device)[:, None]
+                        arc_ord = arc_f[b_ix, order]
+                        af_ord = age_feat[b_ix, order]
+                        val_ord = valid[b_ix, order]
+                        h_state = torch.zeros((b, c, m, self.r), device=gate.device, dtype=torch.float32)
+                        last_af = torch.zeros((b, 2), device=gate.device, dtype=torch.float32)
+                        for step_j in range(k):
+                            e_j = arc_ord[:, step_j]
+                            af_j = af_ord[:, step_j]
+                            v_j = val_ord[:, step_j]
+                            inp_j = torch.cat(
+                                (h_state, e_j, af_j[:, None, None, :].expand(-1, c, m, -1)),
+                                dim=-1,
+                            )
+                            z_g = torch.sigmoid(self.archive_scan_gate(inp_j))
+                            cand = torch.tanh(self.archive_scan_cand(inp_j))
+                            h_next = (1.0 - z_g) * h_state + z_g * cand
+                            h_state = torch.where(v_j[:, None, None, None] > 0.5, h_next, h_state)
+                            last_af = torch.where(v_j[:, None] > 0.5, af_j, last_af)
+                        remote = h_state
+                        rem_bias = (
+                            self.archive_age_bias(last_af).float()
+                            + self.archive_age_slope.float() * last_af[..., 1:2]
+                        )[:, None, None, :]
+                        rem_logit = self.recall(remote.to(gate.dtype)).float() + rem_bias
+
+                    w = torch.sigmoid(cur_logit + rec_bias - rem_logit)
+                    w = torch.where(has_valid, w, torch.ones_like(w))
+                    gate = (w * gate_f + (1.0 - w) * remote).to(gate.dtype)
         mask = prior[..., 0].float()
         gc = mask / mask.sum(dim=-1, keepdim=True).clamp_min(1.0).sqrt()
         gm = mask / mask.sum(dim=-2, keepdim=True).clamp_min(1.0).sqrt()
@@ -505,9 +679,24 @@ class DirectPolicy(nn.Module):
         prior: torch.Tensor,
         fast: torch.Tensor,
         archive: Optional[torch.Tensor] = None,
+        *,
+        archive_age_s: Optional[torch.Tensor] = None,
+        archive_valid: Optional[torch.Tensor] = None,
+        archive_order_override: Optional[str] = None,
     ) -> torch.Tensor:
         old = self.archive_edges(archive, dt, prior) if archive is not None else None
-        return self.act(self.context(hist, dt, prior, old), fast)
+        return self.act(
+            self.context(
+                hist,
+                dt,
+                prior,
+                old,
+                archive_age_s=archive_age_s,
+                archive_valid=archive_valid,
+                archive_order_override=archive_order_override,
+            ),
+            fast,
+        )
 
 
 def model_size(cfg: Union[M4Config, DirectPolicy]) -> int:
@@ -567,6 +756,7 @@ __all__ = [
     "F_REC",
     "F_SPEC",
     "SIZES",
+    "ARCHIVE_ORDERS",
     "M4Config",
     "Block",
     "decode",

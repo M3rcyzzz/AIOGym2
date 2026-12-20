@@ -126,9 +126,11 @@ __all__ = [
     "HFLASH_PRETRAIN_PLANTS",
     "HFLASH_PRETRAIN_DIMS",
     "FF_TIMING_STRATA",
+    "ARCHIVE_ORDER_REGIMES",
     "Field",
     "PhysicalField",
     "FeedforwardTimingEnv",
+    "ArchiveOrderShiftEnv",
     "ThermalNetwork",
     "HeaderBufferNetwork",
     "HeatExchangerRecycleNet",
@@ -1278,6 +1280,428 @@ class FeedforwardTimingEnv:
         return cost, metrics
 
 
+ARCHIVE_ORDER_REGIMES: tuple[str, ...] = (
+    "fast_to_slow",
+    "slow_to_fast",
+    "unchanged",
+    "last_calm_or_confounded",
+    "last_poor_quality",
+    "unannounced_post_switch",
+)
+
+
+class ArchiveOrderShiftEnv:
+    """Vectorized regime-order and archive-recency training arena (#472).
+
+    Generates all six regime-transition cases from the exact same base plant family
+    (supporting both single-loop `1 CV + 1 DV + 1 MV` and multi-branch shared-header
+    `c_ctrl CV + n_dv DV + m MV`), with:
+      - Randomized physical switch tick `t_switch` decoupled from archive chunk boundaries
+        (~15% boundary-aligned, ~85% off-boundary shifted),
+      - Mixed physical control periods `dt in {1, 2, 5, 10}` s,
+      - Calm recent window `[k_arc*W, (k_arc+1)*W)` so only archived history carries
+        regime-order evidence at handover,
+      - Strict read-only DV contract (`weight=0.0`, `prior[..., 0]=0.0`) and causal
+        post-handover arrival across all `refresh` phases.
+    """
+
+    def __init__(
+        self,
+        cfg: Any,
+        b: int,
+        c_ctrl: int = 1,
+        n_dv: int = 1,
+        m: int = 1,
+        seed: int = 10_000_001,
+        device: Any = "cpu",
+        steps: int = 64,
+        prior: str = "full",
+        archive_k: Optional[int] = None,
+        regime_mode: str = "mixed",
+    ) -> None:
+        if int(b) < 1 or int(c_ctrl) < 1 or int(n_dv) < 1 or int(m) < 1 or int(steps) < 8:
+            raise ValueError("ArchiveOrderShiftEnv requires positive b, c_ctrl, n_dv, m and steps >= 8")
+        if prior not in PRIORS:
+            raise ValueError(f"Unsupported prior: {prior!r}")
+
+        win = int(cfg.window)
+        k_arc = int(getattr(cfg, "archive", 2)) if archive_k is None else int(archive_k)
+        if k_arc < 0:
+            raise ValueError(f"archive_k must be >= 0, got {k_arc}")
+
+        dev = torch.device(device)
+        self.b = int(b)
+        self.c_ctrl = int(c_ctrl)
+        self.n_dv = int(n_dv)
+        self.c = c = self.c_ctrl + self.n_dv
+        self.m = int(m)
+        self.win = win
+        self.archive_k = k_arc
+        self.w = win * (1 + k_arc)
+        self.steps = int(steps)
+        self.dev = device
+        self.groups = 1
+        self.prior_mode = str(prior)
+        self.regime_mode = str(regime_mode)
+        self._buf_pad = 24
+
+        g = torch.Generator(device=dev).manual_seed(int(seed))
+
+        def u(*shape: int) -> torch.Tensor:
+            return torch.rand(shape, generator=g, device=dev, dtype=torch.float32)
+
+        def nrm(*shape: int) -> torch.Tensor:
+            return torch.randn(shape, generator=g, device=dev, dtype=torch.float32)
+
+        def z(*shape: int) -> torch.Tensor:
+            return torch.zeros(shape, device=dev, dtype=torch.float32)
+
+        if regime_mode in ARCHIVE_ORDER_REGIMES:
+            rid = torch.full((self.b,), ARCHIVE_ORDER_REGIMES.index(regime_mode), device=dev, dtype=torch.long)
+        else:
+            base_r = torch.arange(self.b, device=dev, dtype=torch.long) % len(ARCHIVE_ORDER_REGIMES)
+            rid = base_r[torch.argsort(u(self.b))]
+        self.regime_id = rid
+
+        # Mix multiple physical control periods dt in {1, 2, 5, 10} s (#472)
+        dt_pool = torch.tensor([1.0, 2.0, 5.0, 10.0], device=dev, dtype=torch.float32)
+        dt_idx = (u(self.b) * float(len(dt_pool))).floor().clamp(0, len(dt_pool) - 1).long()
+        self.dt = dt_pool[dt_idx]
+
+        self.alpha = (0.15 + 0.40 * u(self.b, self.c_ctrl)).clamp(0.10, 0.65)
+        self.role = torch.where(u(self.b, self.m) < 0.35, z(self.b, self.m) + 0.5, z(self.b, self.m) + 1.0)
+        self.rate = (0.16 + 0.10 * u(self.b, self.m)).clamp(0.10, 0.30)
+        self.act_lag = (0.55 + 0.40 * u(self.b, self.m)).clamp(0.45, 0.98)
+
+        # MV deadtime d_mv in {1, 2, 3}; fast DV delay L_fast in {d_mv, d_mv+1}, slow L_slow in {d_mv+6..d_mv+9}
+        self.d_mv = (1 + (u(self.b, self.m) * 3.0).floor().clamp(0, 2)).long()
+        d_mv0 = self.d_mv[:, :1]
+        l_fast = (d_mv0 + (u(self.b, self.n_dv) * 2.0).floor().clamp(0, 1).long()).clamp(1, 5)
+        l_slow = (d_mv0 + 6 + (u(self.b, self.n_dv) * 4.0).floor().clamp(0, 3).long()).clamp(7, self._buf_pad - 3)
+        start_fast_unch = (u(self.b, 1) < 0.5).expand(-1, self.n_dv)
+        l_unch = torch.where(start_fast_unch, l_fast, l_slow)
+        l_alt = torch.where(start_fast_unch, l_slow, l_fast)
+
+        is_f2s = (rid == 0)[:, None]
+        is_s2f = (rid == 1)[:, None]
+        is_unann = (rid == 5)[:, None]
+
+        # Delay in earlier archive (`d_trans_1`), later archive (`d_trans_2`), and post-handover (`d_trans_post`)
+        self.d_trans_1 = torch.where(is_f2s, l_fast, torch.where(is_s2f, l_slow, l_unch))
+        self.d_trans_2 = torch.where(is_f2s, l_slow, torch.where(is_s2f, l_fast, l_unch))
+        self.d_trans_post = torch.where(is_unann, l_alt, self.d_trans_2)
+
+        # Randomized switch tick decoupled from chunk boundaries (~15% exact boundary, ~85% off-boundary)
+        arc_span = max(win, k_arc * win)
+        if k_arc >= 2:
+            seg_min = max(14, int(0.60 * win))
+            lo_sw = seg_min
+            hi_sw = max(lo_sw + 1, arc_span - seg_min)
+            raw_sw = (lo_sw + (u(self.b) * float(hi_sw - lo_sw + 1)).floor()).long().clamp(lo_sw, hi_sw)
+            on_bnd = u(self.b) < 0.15
+            bnd_tick = torch.full((self.b,), win * (k_arc - 1), device=dev, dtype=torch.long)
+            self.t_switch = torch.where(on_bnd, bnd_tick, raw_sw)
+            self.boundary_aligned = on_bnd
+        else:
+            self.t_switch = torch.full((self.b,), max(8, arc_span // 2), device=dev, dtype=torch.long)
+            self.boundary_aligned = torch.zeros(self.b, device=dev, dtype=torch.bool)
+
+        # Positive/randomized MV and DV gains (shared-header load split when c_ctrl >= 2)
+        mv_sgn = torch.where(u(self.b, self.c_ctrl, self.m) < 0.5, z(self.b, self.c_ctrl, self.m) + 1.0, z(self.b, self.c_ctrl, self.m) - 1.0)
+        mv_mag = 0.75 + 0.35 * u(self.b, self.c_ctrl, self.m)
+        self.g_mv = mv_sgn * mv_mag
+        if self.c_ctrl > 1 and self.m > 1:
+            eye = torch.eye(self.c_ctrl, self.m, device=dev, dtype=torch.float32)[None]
+            self.g_mv = torch.where(eye > 0.5, self.g_mv, 0.28 * self.g_mv)
+        dv_sgn = torch.where(u(self.b, self.c_ctrl, self.n_dv) < 0.5, z(self.b, self.c_ctrl, self.n_dv) + 1.0, z(self.b, self.c_ctrl, self.n_dv) - 1.0)
+        dv_mag = 0.65 + 0.35 * u(self.b, self.c_ctrl, self.n_dv)
+        self.g_dv = dv_sgn * dv_mag
+
+        # Spec & Prior (strict read-only DV contract: weight=0.0, prior[...,0]=0.0)
+        cv_tol = 0.04 + 0.03 * u(self.b, self.c_ctrl)
+        cv_spec = torch.stack(
+            (z(self.b, self.c_ctrl) - 1.2, z(self.b, self.c_ctrl) + 1.2, cv_tol, z(self.b, self.c_ctrl) + 1.0, z(self.b, self.c_ctrl), z(self.b, self.c_ctrl)),
+            dim=-1,
+        )
+        dv_spec = torch.stack(
+            (z(self.b, self.n_dv) - 1.2, z(self.b, self.n_dv) + 1.2, z(self.b, self.n_dv) + 0.08, z(self.b, self.n_dv), z(self.b, self.n_dv), z(self.b, self.n_dv)),
+            dim=-1,
+        )
+        mv_spec = torch.stack(
+            (z(self.b, self.m) - 1.0, z(self.b, self.m) + 1.0, self.rate, z(self.b, self.m) + 0.02, z(self.b, self.m), z(self.b, self.m)),
+            dim=-1,
+        )
+        self.spec = torch.cat((cv_spec, dv_spec, mv_spec), dim=1)
+
+        pr = torch.zeros(self.b, c, self.m, F_PRIOR, device=dev, dtype=torch.float32)
+        pr[:, self.c_ctrl :, :, 2] = 1.0
+        mv_sign_mat = self.g_mv.sign()
+        if prior == "none":
+            pr[:, : self.c_ctrl, :, 0] = 1.0
+        elif prior == "primary_only":
+            pr[:, : self.c_ctrl, :, 0] = 1.0
+            for j in range(min(self.c_ctrl, self.m)):
+                pr[:, j, j, 1] = mv_sign_mat[:, j, j]
+                pr[:, j, j, 2] = 1.0
+        elif prior == "mixed":
+            pr[:, : self.c_ctrl, :, 0] = 1.0
+            known = (u(self.b, self.c_ctrl, self.m) < 0.70).float()
+            pr[:, : self.c_ctrl, :, 1] = mv_sign_mat * known
+            pr[:, : self.c_ctrl, :, 2] = known
+        else:
+            pr[:, : self.c_ctrl, :, 0] = 1.0
+            pr[:, : self.c_ctrl, :, 1] = mv_sign_mat
+            pr[:, : self.c_ctrl, :, 2] = 1.0
+        self.prior = pr
+
+        # Build exogenous upstream disturbance `w_ext` and MV pre-probe schedule
+        total_len = self.w + self.steps + self._buf_pad + 8
+        w_ext = z(self.b, self.n_dv, total_len)
+        mv_plan = z(self.b, self.m, self.w + 2)
+        dv_bad = torch.zeros(self.b, self.n_dv, self.w + self.steps + 2, device=dev, dtype=torch.bool)
+
+        def _place_probe(
+            i_u: int,
+            seg_lo: int,
+            seg_hi: int,
+            confound: bool = False,
+            poor_dv: bool = False,
+            skip_all: bool = False,
+        ) -> None:
+            if skip_all or (seg_hi - seg_lo) < 12:
+                return
+            span = seg_hi - seg_lo
+            dur = min(4, max(2, span // 8))
+            amp_d = float(0.22 + 0.16 * u(1).item()) * (1.0 if float(u(1).item()) < 0.5 else -1.0)
+            amp_m = float(0.22 + 0.16 * u(1).item()) * (1.0 if float(u(1).item()) < 0.5 else -1.0)
+            if confound:
+                # Simultaneous DV + MV motion so individual delay is unidentifiable
+                t0 = seg_lo + max(2, min(span - dur - 8, int(float(u(1).item()) * max(1, span - dur - 10))))
+                w_ext[i_u, :, t0 + self._buf_pad : t0 + self._buf_pad + dur] = amp_d
+                mv_plan[i_u, :, t0 : min(self.w, t0 + dur)] = amp_m
+                return
+            mid = seg_lo + span // 2
+            dv_first = float(u(1).item()) < 0.5
+            s1_lo, s1_hi = seg_lo + 2, max(seg_lo + 4, mid - dur - 2)
+            s2_lo, s2_hi = mid + 2, max(mid + 4, seg_hi - dur - 6)
+            t1 = s1_lo + int(float(u(1).item()) * max(1, s1_hi - s1_lo))
+            t2 = s2_lo + int(float(u(1).item()) * max(1, s2_hi - s2_lo))
+            t_d, t_m = (t1, t2) if dv_first else (t2, t1)
+            w_ext[i_u, :, t_d + self._buf_pad : t_d + self._buf_pad + dur] = amp_d
+            mv_plan[i_u, :, t_m : min(self.w, t_m + dur)] = amp_m
+            if poor_dv:
+                # Corrupted / dropped DV telemetry during the newest archive segment!
+                dv_bad[i_u, :, max(0, t_d - 1) : min(dv_bad.shape[2], t_d + dur + 6)] = True
+
+        for i_u in range(self.b):
+            r_i = int(rid[i_u].item())
+            t_sw = int(self.t_switch[i_u].item())
+            arc_end = k_arc * win if k_arc >= 1 else max(16, win - 16)
+            # Segment 1: always clean informative probe before t_switch
+            _place_probe(i_u, 0, min(t_sw, arc_end))
+            # Segment 2: depends on regime (calm/confounded/poor_quality vs clean informative)
+            if r_i == 3:
+                is_calm = float(u(1).item()) < 0.5
+                _place_probe(i_u, min(t_sw, arc_end), arc_end, confound=(not is_calm), skip_all=is_calm)
+            elif r_i == 4:
+                _place_probe(i_u, min(t_sw, arc_end), arc_end, poor_dv=True)
+            else:
+                _place_probe(i_u, min(t_sw, arc_end), arc_end)
+
+        # Post-handover upstream step covering all refresh phases modulo 8
+        max_arr = max(8, min(self.steps - 18, 16))
+        t_detect = (u(self.b) * float(max_arr)).floor().clamp(0, max_arr - 1).long()
+        post_amp = (0.20 + 0.16 * u(self.b, self.n_dv)) * torch.where(
+            u(self.b, self.n_dv) < 0.5, z(self.b, self.n_dv) + 1.0, z(self.b, self.n_dv) - 1.0
+        )
+        self.t_detect = t_detect
+        self.post_amp = post_amp
+        for i_u in range(self.b):
+            t_ext = self.w + int(t_detect[i_u].item()) + self._buf_pad
+            w_ext[i_u, :, t_ext:] = post_amp[i_u, :, None]
+
+        self.w_ext = w_ext
+        self.dv_bad = dv_bad
+        self.cv_noise = nrm(self.b, self.w + self.steps + 2, self.c_ctrl) * 0.002
+        self.dv_noise = nrm(self.b, self.w + self.steps + 2, self.n_dv) * 0.002
+
+        # Dynamic states
+        self.q = z(self.b, self.m)
+        self.a = z(self.b, self.m)
+        self.inner_i = z(self.b, self.m)
+        self.mv_ring = z(self.b, self.m, self._buf_pad)
+        self.y_phys = z(self.b, self.c_ctrl)
+        self.target = z(self.b, self.c_ctrl)
+        self.mob = z(self.b, self.m) + 1.0
+        self.dead = torch.zeros(self.b, device=dev, dtype=torch.bool)
+        self.time = 0
+
+        self.last_max_viol = z(self.b)
+        self.last_any_viol = torch.zeros(self.b, device=dev, dtype=torch.bool)
+        self.last_econ_cost = z(self.b)
+        self.last_new_process_trip = z(self.b)
+        self.last_new_numeric_fail = z(self.b)
+        self.last_new_auth_exit = z(self.b)
+        self.last_raw_op_cost = z(self.b)
+        self.last_post_event_cost = z(self.b)
+        self.last_spec_in_band_frac = z(self.b) + 1.0
+        self.last_spec_all_in_band = z(self.b) + 1.0
+
+        self.snap = z(self.b, c + self.m, F_REC)
+        self.snap[:, :, 1] = 1.0
+        self.snap[:, c:, 5] = 1.0
+        self.snap[:, c:, 7] = 1.0
+        self.snap[:, c:, 8] = 1.0
+        self.snap[:, c:, 9] = self.role
+
+        full_hist = z(self.b, self.w + 1, c + self.m, F_REC)
+        zero_act = z(self.b, self.m)
+        self._record(zero_act, 0)
+        full_hist[:, 0] = self.snap
+        for k in range(self.w):
+            q_des = mv_plan[:, :, k]
+            act_k = ((q_des - self.q) / self.rate).clamp(-1.0, 1.0)
+            self._advance_tick(act_k, k)
+            self._record(act_k, k + 1)
+            full_hist[:, k + 1] = self.snap
+
+        self.time = 0
+        self.dead.zero_()
+        self.archive: Optional[torch.Tensor] = None
+        if k_arc > 0:
+            chunks = [full_hist[:, s * win : (s + 1) * win + 1] for s in range(k_arc)]
+            self.archive = torch.stack(chunks, dim=1).clone()
+            self.hist = full_hist[:, -win - 1 :].clone()
+        else:
+            self.hist = full_hist.clone()
+
+    def fork(self, groups: int) -> None:
+        _fork_env(self, groups)
+
+    def regime_counts(self) -> dict[str, int]:
+        rid = self.regime_id[:: self.groups].detach().cpu()
+        return {name: int((rid == idx).sum().item()) for idx, name in enumerate(ARCHIVE_ORDER_REGIMES)}
+
+    def _active_d_trans(self, abs_k: int) -> torch.Tensor:
+        if abs_k >= self.w:
+            return self.d_trans_post
+        before = (abs_k < self.t_switch)[:, None]
+        return torch.where(before, self.d_trans_1, self.d_trans_2)
+
+    def _advance_tick(self, req: torch.Tensor, abs_k: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        n_cur = self.q.shape[0]
+        dev = self.q.device
+        ar = torch.arange(n_cur, device=dev)
+
+        self.q = (self.q + req * self.rate).clamp(-1.0, 1.0)
+        a_old = self.a
+        is_inner = self.role < 0.75
+        err_in = self.q - self.a
+        v_in = 0.78 * err_in + self.inner_i
+        raw_in = v_in.clamp(-1.0, 1.0)
+        self.inner_i = torch.where(
+            is_inner,
+            (self.inner_i + 0.18 * err_in + 0.25 * (raw_in - v_in)).clamp(-1.0, 1.0),
+            torch.zeros_like(self.inner_i),
+        )
+        a_inner = (self.a + 0.50 * (raw_in - self.a)).clamp(-1.0, 1.0)
+        a_direct = (self.a + self.act_lag * (self.q - self.a)).clamp(-1.0, 1.0)
+        self.a = torch.where(is_inner, a_inner, a_direct)
+        travel = (self.a - a_old).abs()
+
+        self.mv_ring = torch.cat((self.a[:, :, None], self.mv_ring[:, :, :-1]), dim=2)
+        d_mv_idx = self.d_mv.clamp(0, self._buf_pad - 1)
+        mv_eff = torch.gather(self.mv_ring, 2, d_mv_idx[:, :, None]).squeeze(-1)
+
+        d_tr = self._active_d_trans(abs_k)
+        t_idx = (abs_k + self._buf_pad) - d_tr
+        dv_eff = torch.stack([self.w_ext[ar, j, t_idx[:, j]] for j in range(self.n_dv)], dim=1)
+
+        drive = torch.bmm(self.g_mv, mv_eff[:, :, None]).squeeze(-1) + torch.bmm(self.g_dv, dv_eff[:, :, None]).squeeze(-1)
+        self.y_phys = (self.alpha * self.y_phys + (1.0 - self.alpha) * drive).clamp(-3.5, 3.5)
+
+        cv_lo = self.spec[:, : self.c_ctrl, 0]
+        cv_hi = self.spec[:, : self.c_ctrl, 1]
+        peak_viol = torch.maximum((cv_lo - self.y_phys).relu(), (self.y_phys - cv_hi).relu()).amax(dim=1)
+        any_trip = (self.y_phys.abs() > 2.4).any(dim=1)
+        return peak_viol, any_trip, travel
+
+    def _record(self, action: torch.Tensor, abs_k: int) -> None:
+        k_cl = min(abs_k, self.cv_noise.shape[1] - 1)
+        self.snap[:, : self.c_ctrl, 0] = self.y_phys + self.cv_noise[:, k_cl]
+        self.snap[:, : self.c_ctrl, 1] = 1.0
+        self.snap[:, : self.c_ctrl, 2] = 0.0
+        self.snap[:, : self.c_ctrl, 3] = self.target
+
+        w_now = self.w_ext[:, :, abs_k + self._buf_pad] + self.dv_noise[:, k_cl]
+        bad = self.dv_bad[:, :, min(abs_k, self.dv_bad.shape[2] - 1)]
+        dv_out = torch.where(bad, torch.zeros_like(w_now), w_now)
+        dv_ok = (~bad).float()
+        self.snap[:, self.c_ctrl : self.c, 0] = dv_out
+        self.snap[:, self.c_ctrl : self.c, 1] = dv_ok
+        self.snap[:, self.c_ctrl : self.c, 2] = torch.where(bad, self.dt[:, None] * 6.0, torch.zeros_like(dv_out))
+        self.snap[:, self.c_ctrl : self.c, 3] = dv_out
+
+        self.snap[:, self.c :, 0] = self.q
+        self.snap[:, self.c :, 3] = action
+        self.snap[:, self.c :, 4] = self.q - self.a
+        self.snap[:, self.c :, 6] = (self.a.abs() > 0.985).float() * self.a.sign()
+        self.snap[:, self.c :, 8] = self.mob
+        self.snap[:, self.c :, 9] = self.role
+
+    def step(self, action: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        act = action.to(dtype=torch.float32)
+        prev_dead = self.dead
+        live = (~prev_dead).float()
+        q0 = self.q
+        req = act * live[:, None] * self.mob
+        peak_viol, any_trip, travel = self._advance_tick(req, self.w + self.time)
+
+        err = self.y_phys - self.target
+        tol = self.spec[:, : self.c_ctrl, 2]
+        move_norm = travel / self.rate
+        cmd_norm = (self.q - q0).abs() / self.rate
+        oob_excess = (err.abs() - tol).relu()
+        track_loss = err.square().mean(dim=1) + 2.5 * oob_excess.square().mean(dim=1)
+        viol_pen = 4.0 * peak_viol.square()
+        act_loss = 0.02 * move_norm.square().mean(dim=1) + 0.01 * cmd_norm.mean(dim=1)
+
+        op_term = (track_loss + viol_pen + act_loss) * live
+        num_fail_now = ~torch.isfinite(op_term)
+        bad_all = any_trip | num_fail_now
+        newtrip = bad_all & (~prev_dead)
+        self.dead = prev_dead | bad_all
+        self.last_max_viol = peak_viol * live
+        self.last_any_viol = ((peak_viol > 0.0) | bad_all) & (~prev_dead)
+        self.last_econ_cost = torch.zeros_like(live)
+        raw_op = torch.nan_to_num(op_term, nan=0.0, posinf=0.0, neginf=0.0).clamp_min(0.0)
+        post_ev = 0.5 * newtrip.float() + self.dead.float() * 3.0
+        self.last_new_process_trip = (any_trip & (~num_fail_now) & (~prev_dead)).float()
+        self.last_new_numeric_fail = (num_fail_now & (~prev_dead)).float()
+        self.last_new_auth_exit = torch.zeros_like(live)
+        self.last_raw_op_cost = raw_op
+        self.last_post_event_cost = post_ev
+
+        cost = op_term + 0.5 * newtrip.float() + self.dead.float() * 3.0
+        self.time += 1
+        self._record(req, self.w + self.time)
+        spec_ok = err.abs() <= tol
+        self.last_spec_in_band_frac = spec_ok.float().mean(dim=1) * live
+        self.last_spec_all_in_band = spec_ok.all(dim=1).float() * live
+        metrics = torch.stack(
+            (
+                err.abs().mean(dim=1) * live,
+                travel.sum(dim=1) * live,
+                newtrip.float(),
+                live,
+                self.last_spec_all_in_band,
+                (self.q - q0).abs().sum(dim=1) * live,
+            ),
+            dim=1,
+        )
+        return cost, metrics
+
+
 def _sample_v42_full(
     rng: random.Random,
     progress: float,
@@ -1498,7 +1922,7 @@ def sample_ticket(
     """
     if shapes_mode not in ("micro", "mixed", "siso"):
         raise ValueError(f"Unsupported shapes_mode: {shapes_mode!r}")
-    if mix_profile not in ("v4_balanced", "v42_full", "v43_ff", "synth_only", "field_only"):
+    if mix_profile not in ("v4_balanced", "v42_full", "v43_ff", "v44_ff_order", "synth_only", "field_only"):
         raise ValueError(f"Unsupported mix_profile: {mix_profile!r}")
 
     rng = random.Random(int(seed) * 1_000_003 + int(step))
@@ -1508,6 +1932,28 @@ def sample_ticket(
 
     # Fixed-shape debug / compile mode.
     if fixed:
+        if fixed == "archive_order" or fixed.startswith("archive_order:"):
+            c_ctrl, n_dv, m = 1, 1, 1
+            if ":" in fixed:
+                parts = fixed.split(":")[1:]
+                if len(parts) >= 1 and "x" in parts[0]:
+                    c_s, m_s = parts[0].split("x", 1)
+                    c_ctrl, m = int(c_s), int(m_s)
+                if len(parts) >= 2:
+                    n_dv = int(parts[1])
+            desc = dict(
+                family="archive_order_shift",
+                category="archive_order_shift",
+                c=c_ctrl + n_dv,
+                c_ctrl=c_ctrl,
+                n_dv=n_dv,
+                m=m,
+                regime="archive_order_mixed",
+                prior=_choose_prior(rng, progress),
+                history="randomized_regime_probes",
+                seed=env_seed,
+            )
+            return desc, action_seed
         if fixed == "ff_timing" or fixed.startswith("ff_timing:"):
             c_ctrl, n_dv, m = 1, 1, 1
             if ":" in fixed:
@@ -1580,9 +2026,12 @@ def sample_ticket(
     #   1) Works across ALL shapes modes (`siso` = 1 CV + 1 read-only DV + 1 MV, `micro`, `mixed`)!
     #   2) On the 85% non-replaced steps, the primary `rng` stream is 100% UNTOUCHED, guaranteeing
     #      exact 1-to-1 base ticket pairing against `v42_full` (modulo explicit `dv_delay_max=8` on `hflash_mech`)!
-    if mix_profile == "v43_ff":
-        rng_ff = random.Random(int(seed) * 2_654_435_761 + int(step) * 37 + 0x462F)
-        if rng_ff.random() < 0.15:
+    if mix_profile in ("v43_ff", "v44_ff_order"):
+        rng_ff = random.Random(int(seed) * 2_654_435_761 + int(step) * 37 + (0x462F if mix_profile == "v43_ff" else 0x472A))
+        u_ov = rng_ff.random()
+        ff_thresh = 0.15 if mix_profile == "v43_ff" else 0.10
+        ao_thresh = 0.15 if mix_profile == "v43_ff" else 0.20
+        if u_ov < ff_thresh:
             if shapes_mode == "siso":
                 c_ctrl, n_dv, m = 1, 1, 1
             elif shapes_mode == "micro":
@@ -1606,10 +2055,28 @@ def sample_ticket(
                 seed=env_seed,
             )
             return desc, action_seed
+        if u_ov < ao_thresh:
+            if shapes_mode == "siso":
+                c_ctrl, n_dv, m = 1, 1, 1
+            else:
+                c_ctrl, n_dv, m = rng_ff.choices(((1, 1, 1), (2, 1, 2)), weights=(0.65, 0.35), k=1)[0]
+            desc = dict(
+                family="archive_order_shift",
+                category="archive_order_shift",
+                c=c_ctrl + n_dv,
+                c_ctrl=c_ctrl,
+                n_dv=n_dv,
+                m=m,
+                regime="archive_order_mixed",
+                prior=_choose_prior(rng_ff, progress),
+                history="randomized_regime_probes",
+                seed=env_seed,
+            )
+            return desc, action_seed
 
     # Field-only / synth-only ablation profiles, or SISO-only mode.
     if mix_profile in ("field_only", "synth_only") or shapes_mode == "siso":
-        use_phys = mix_profile in ("v42_full", "v43_ff")
+        use_phys = mix_profile in ("v42_full", "v43_ff", "v44_ff_order")
         if shapes_mode == "siso":
             c, m = (1, 1)
             reg_pool: tuple[str, ...] = (
@@ -1679,9 +2146,9 @@ def sample_ticket(
 
     # Full M.4.2 6-slice industrial training distribution (preserved bit-identically).
     # For `v43_ff`, the 85% non-replaced steps reach here with the EXACT SAME `rng` state as `v42_full`!
-    if mix_profile in ("v42_full", "v43_ff"):
+    if mix_profile in ("v42_full", "v43_ff", "v44_ff_order"):
         desc = _sample_v42_full(rng, progress, env_seed, shapes_mode)
-        if mix_profile == "v43_ff" and desc.get("family") == "hflash_mech":
+        if mix_profile in ("v43_ff", "v44_ff_order") and desc.get("family") == "hflash_mech":
             desc["dv_delay_max"] = 8
         return desc, action_seed
 
@@ -1829,10 +2296,26 @@ def build_env(
     | QualityInventoryNet
     | HflashPretrainArena
     | FeedforwardTimingEnv
+    | ArchiveOrderShiftEnv
 ):
     """Construct a training arena environment from a ticket dict produced by `sample_ticket`."""
     family = str(desc.get("family", "field"))
     k_arc = int(getattr(cfg, "archive", 0)) if archive_k is None else int(archive_k)
+
+    if family == "archive_order_shift":
+        return ArchiveOrderShiftEnv(
+            cfg,
+            b=int(batch),
+            c_ctrl=int(desc.get("c_ctrl", 1)),
+            n_dv=int(desc.get("n_dv", 1)),
+            m=int(desc["m"]),
+            seed=int(desc["seed"]),
+            device=device,
+            steps=int(steps),
+            prior=str(desc.get("prior", "full")),
+            archive_k=k_arc,
+            regime_mode=str(desc.get("regime_mode", "mixed")),
+        )
 
     if family == "feedforward_timing":
         return FeedforwardTimingEnv(

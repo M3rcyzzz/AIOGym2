@@ -91,6 +91,9 @@ __all__ = [
     "FeedforwardTimingRig",
     "UnseenPipeFeedforwardPlant",
     "feedforward_timing_audit",
+    "ArchiveOrderPipelinePlant",
+    "SharedHeaderDelaySwitchPlant",
+    "archive_order_audit",
     "make_eval_env",
 ]
 
@@ -4635,4 +4638,625 @@ def feedforward_timing_audit(
             hindsight_last4_reachable=hindsight_bound,
             by_regime=pipe_by_reg,
         ),
+    )
+
+
+class ArchiveOrderPipelinePlant:
+    """Strictly blind evaluation plant for #472 archive-order / regime-switch verification.
+
+    Implements the exact #472 pipeline delay-switch recurrence:
+        z[k]   = q[k - 2] + load * D[k - L(k)]
+        Y[k+1] = 0.8 * z[k] + 0.2 * z[k - 1]
+    with tolerance `±0.04`, stroke `0.20` (10 pct points of 50 half-span), `L_fast=2`, `L_slow=9`,
+    supporting paired `(Fast->Slow, Slow->Fast)` twins, boundary-aligned and off-boundary switch
+    ticks, multi-`dt` control periods, `last_quiet_fallback`, `stable_unchanged`, and
+    `unannounced_switch`. Evaluation-only (`fork(g != 1)` rejected).
+    """
+
+    def __init__(
+        self,
+        cfg: Any,
+        *,
+        case_specs: Sequence[dict[str, Any]],
+        steps: int = 32,
+        device: Any = "cpu",
+    ) -> None:
+        win = int(cfg.window)
+        k_arc = max(2, int(getattr(cfg, "archive", 2)))
+        dev = torch.device(device)
+        self.b = len(case_specs)
+        self.c_ctrl = 1
+        self.n_dv = 1
+        self.c = 2
+        self.m = 1
+        self.win = win
+        self.archive_k = k_arc
+        self.w = win * (1 + k_arc)
+        self.steps = int(steps)
+        self.dev = device
+        self.groups = 1
+        self.case_specs = [dict(s) for s in case_specs]
+        self._buf_pad = 16
+
+        self.dt = torch.tensor([float(s.get("dt", 2.0)) for s in case_specs], device=dev, dtype=torch.float32)
+        self.rate = torch.full((self.b, 1), 0.20, device=dev, dtype=torch.float32)
+        self.load = torch.tensor([float(s.get("load", 1.0)) for s in case_specs], device=dev, dtype=torch.float32)
+        self.l1 = torch.tensor([int(s["l1"]) for s in case_specs], device=dev, dtype=torch.long)
+        self.l2 = torch.tensor([int(s["l2"]) for s in case_specs], device=dev, dtype=torch.long)
+        self.l_post = torch.tensor([int(s.get("l_post", s["l2"])) for s in case_specs], device=dev, dtype=torch.long)
+        self.t_switch = torch.tensor([int(s.get("t_switch", win)) for s in case_specs], device=dev, dtype=torch.long)
+        self.step_amp = torch.tensor([float(s.get("step_amp", 0.20)) for s in case_specs], device=dev, dtype=torch.float32)
+        self.step_tick = torch.tensor([int(s.get("step_tick", 0)) for s in case_specs], device=dev, dtype=torch.long)
+
+        # Spec & prior: Y (CV, tol=0.04, weight=1.0), D (read-only DV, weight=0.0, prior=[0,0,1]), V (direct MV, rate=0.20)
+        z1 = torch.zeros((self.b, 1), device=dev, dtype=torch.float32)
+        cv_spec = torch.stack((z1 - 1.0, z1 + 1.0, z1 + 0.04, z1 + 1.0, z1, z1), dim=-1)
+        dv_spec = torch.stack((z1 - 1.0, z1 + 1.0, z1 + 0.05, z1, z1, z1), dim=-1)
+        mv_spec = torch.stack((z1 - 1.0, z1 + 1.0, self.rate, z1 + 0.02, z1, z1), dim=-1)
+        self.spec = torch.cat((cv_spec, dv_spec, mv_spec), dim=1)
+        pr = torch.zeros((self.b, 2, 1, 3), device=dev, dtype=torch.float32)
+        pr[:, 0, 0, :] = torch.tensor([1.0, 1.0, 1.0], device=dev)
+        pr[:, 1, 0, :] = torch.tensor([0.0, 0.0, 1.0], device=dev)
+        self.prior = pr
+
+        total_len = self.w + self.steps + self._buf_pad + 8
+        self.d_stream = torch.zeros((self.b, total_len), device=dev, dtype=torch.float32)
+        self.q_hist_plan = torch.zeros((self.b, total_len), device=dev, dtype=torch.float32)
+        self.dv_bad = torch.zeros((self.b, self.w + self.steps + 2), device=dev, dtype=torch.bool)
+
+        for i_u, s in enumerate(case_specs):
+            amp = float(s.get("probe_amp", 0.20))
+            t_sw = int(self.t_switch[i_u].item())
+            quiet_second = bool(s.get("quiet_second", False))
+            # Segment 1 probes inside [0, t_sw)
+            d1_t0 = max(4, min(16, t_sw // 5))
+            q1_t0 = max(d1_t0 + 18, min(t_sw - 18, t_sw // 2))
+            self.d_stream[i_u, self._buf_pad + d1_t0 : self._buf_pad + d1_t0 + 4] = amp
+            self.q_hist_plan[i_u, self._buf_pad + q1_t0 : self._buf_pad + q1_t0 + 4] = amp
+            # Segment 2 probes inside [t_sw, k_arc*win) unless quiet_second
+            if not quiet_second:
+                arc_end = k_arc * win
+                seg2_span = arc_end - t_sw
+                d2_t0 = t_sw + max(4, min(16, seg2_span // 5))
+                q2_t0 = t_sw + max((d2_t0 - t_sw) + 18, min(seg2_span - 18, seg2_span // 2))
+                self.d_stream[i_u, self._buf_pad + d2_t0 : self._buf_pad + d2_t0 + 4] = amp
+                self.q_hist_plan[i_u, self._buf_pad + q2_t0 : self._buf_pad + q2_t0 + 4] = amp
+            # Post-handover upstream step at `w + step_tick`
+            t_st = self.w + int(self.step_tick[i_u].item())
+            self.d_stream[i_u, self._buf_pad + t_st :] = self.step_amp[i_u]
+
+        # Build exact causal prehistory tape `k = 0 .. w` matching #472 recurrence
+        self.q_trace = self.q_hist_plan.clone()
+        self.z_trace = torch.zeros((self.b, total_len), device=dev, dtype=torch.float32)
+        ar = torch.arange(self.b, device=dev)
+
+        def _compute_z(abs_k: int) -> torch.Tensor:
+            if abs_k < 0:
+                return torch.zeros(self.b, device=dev, dtype=torch.float32)
+            l_eff = self.l_post if abs_k >= self.w else torch.where(abs_k < self.t_switch, self.l1, self.l2)
+            q_lag = self.q_trace[:, self._buf_pad + abs_k - 2]
+            d_lag = self.d_stream[ar, self._buf_pad + abs_k - l_eff]
+            return q_lag + self.load * d_lag
+
+        for k in range(self.w):
+            self.z_trace[:, self._buf_pad + k] = _compute_z(k)
+
+        full_hist = torch.zeros((self.b, self.w + 1, 3, F_REC), device=dev, dtype=torch.float32)
+        for k in range(self.w + 1):
+            y_k = 0.8 * self.z_trace[:, self._buf_pad + k - 1] + 0.2 * self.z_trace[:, self._buf_pad + k - 2]
+            q_prev = self.q_trace[:, self._buf_pad + k - 1]
+            q_prev2 = self.q_trace[:, self._buf_pad + k - 2]
+            req_frac = ((q_prev - q_prev2) / 0.20).clamp(-1.0, 1.0)
+            d_k = self.d_stream[:, self._buf_pad + k]
+            full_hist[:, k, 0, 0] = y_k
+            full_hist[:, k, 0, 1] = 1.0
+            full_hist[:, k, 0, 3] = 0.0
+            full_hist[:, k, 1, 0] = d_k
+            full_hist[:, k, 1, 1] = 1.0
+            full_hist[:, k, 1, 3] = d_k
+            full_hist[:, k, 2, 0] = q_prev
+            full_hist[:, k, 2, 1] = 1.0
+            full_hist[:, k, 2, 3] = req_frac
+            full_hist[:, k, 2, 5] = 1.0
+            full_hist[:, k, 2, 7] = 1.0
+            full_hist[:, k, 2, 8] = 1.0
+            full_hist[:, k, 2, 9] = 1.0
+
+        self.q = self.q_trace[:, self._buf_pad + self.w - 1 : self._buf_pad + self.w].clone()
+        self.snap = full_hist[:, -1].clone()
+        self.time = 0
+        self.dead = torch.zeros(self.b, device=dev, dtype=torch.bool)
+        self.mob = torch.ones((self.b, 1), device=dev, dtype=torch.float32)
+        self.last_max_viol = torch.zeros(self.b, device=dev, dtype=torch.float32)
+        self.last_any_viol = torch.zeros(self.b, device=dev, dtype=torch.bool)
+        self.last_econ_cost = torch.zeros(self.b, device=dev, dtype=torch.float32)
+        chunks = [full_hist[:, s * win : (s + 1) * win + 1] for s in range(k_arc)]
+        self.archive: Optional[torch.Tensor] = torch.stack(chunks, dim=1).clone()
+        self.hist = full_hist[:, -win - 1 :].clone()
+
+    def fork(self, groups: int) -> None:
+        if int(groups) != 1:
+            raise ValueError("ArchiveOrderPipelinePlant is strictly evaluation-only")
+
+    def step(self, action: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        act = action.to(dtype=torch.float32).clamp(-1.0, 1.0)
+        t = self.time
+        abs_k = self.w + t
+        ar = torch.arange(self.b, device=act.device)
+        q0 = self.q
+        self.q = (self.q + act * self.rate).clamp(-1.0, 1.0)
+        travel = (self.q - q0).abs()
+        self.q_trace[:, self._buf_pad + abs_k] = self.q[:, 0]
+
+        q_lag = self.q_trace[:, self._buf_pad + abs_k - 2]
+        d_lag = self.d_stream[ar, self._buf_pad + abs_k - self.l_post]
+        z_k = q_lag + self.load * d_lag
+        self.z_trace[:, self._buf_pad + abs_k] = z_k
+        y_next = 0.8 * z_k + 0.2 * self.z_trace[:, self._buf_pad + abs_k - 1]
+
+        tol = 0.04 + 1e-7
+        oob = y_next.abs() > tol
+        in_band = (~oob).float()
+        oob_excess = (y_next.abs() - 0.04).relu()
+        cost = y_next.square() + 2.5 * oob_excess.square() + 0.02 * (travel[:, 0] / 0.20).square() + 0.01 * (travel[:, 0] / 0.20)
+
+        self.time += 1
+        nxt_k = self.w + self.time
+        d_nxt = self.d_stream[:, self._buf_pad + nxt_k]
+        self.snap[:, 0, 0] = y_next
+        self.snap[:, 0, 1] = 1.0
+        self.snap[:, 0, 3] = 0.0
+        self.snap[:, 1, 0] = d_nxt
+        self.snap[:, 1, 1] = 1.0
+        self.snap[:, 1, 3] = d_nxt
+        self.snap[:, 2, 0] = self.q[:, 0]
+        self.snap[:, 2, 1] = 1.0
+        self.snap[:, 2, 3] = act[:, 0]
+        self.snap[:, 2, 4] = 0.0
+        self.snap[:, 2, 5] = 1.0
+        self.snap[:, 2, 6] = (self.q[:, 0].abs() > 0.985).float() * self.q[:, 0].sign()
+        self.snap[:, 2, 7] = 1.0
+        self.snap[:, 2, 8] = 1.0
+        self.snap[:, 2, 9] = 1.0
+
+        metrics = torch.stack(
+            (
+                y_next.abs(),
+                travel[:, 0],
+                torch.zeros(self.b, device=act.device),
+                torch.ones(self.b, device=act.device),
+                in_band,
+                travel[:, 0],
+            ),
+            dim=1,
+        )
+        return cost, metrics
+
+
+class SharedHeaderDelaySwitchPlant:
+    """Independent 2-branch shared-header pipeline topology for #472 archive-order verification.
+
+    Two downstream controlled branches `(Y1, Y2)` with independent branch valves `(V1, V2)`
+    share a single upstream read-only disturbance meter `D` under unequal branch load splits
+    `(load_1, load_2)` and opposite branch delay switches (`Branch 1: Fast->Slow` while
+    `Branch 2: Slow->Fast`, reversed on the paired twin). Evaluation-only (`fork(g != 1)` rejected).
+    """
+
+    def __init__(
+        self,
+        cfg: Any,
+        *,
+        n_pairs: int = 8,
+        steps: int = 32,
+        seed: int = 950_097_000,
+        device: Any = "cpu",
+    ) -> None:
+        win = int(cfg.window)
+        k_arc = max(2, int(getattr(cfg, "archive", 2)))
+        dev = torch.device(device)
+        self.n_pairs = int(n_pairs)
+        self.b = 2 * self.n_pairs
+        self.c_ctrl = 2
+        self.n_dv = 1
+        self.c = 3
+        self.m = 2
+        self.win = win
+        self.archive_k = k_arc
+        self.w = win * (1 + k_arc)
+        self.steps = int(steps)
+        self.dev = device
+        self.groups = 1
+        self._buf_pad = 16
+
+        g = torch.Generator(device=dev).manual_seed(int(seed))
+        dt_pool = torch.tensor([1.0, 2.0, 5.0, 10.0], device=dev)
+        dt_p = dt_pool[(torch.rand(self.n_pairs, generator=g, device=dev) * 4.0).floor().clamp(0, 3).long()]
+        self.dt = dt_p.repeat_interleave(2)
+        loads_p = 0.80 + 0.35 * torch.rand((self.n_pairs, 2), generator=g, device=dev)
+        self.loads = loads_p.repeat_interleave(2, dim=0)  # (b, 2)
+        sw_lo = max(14, int(0.70 * win))
+        sw_hi = max(sw_lo + 1, int(1.30 * win))
+        sw_p = (sw_lo + (torch.rand(self.n_pairs, generator=g, device=dev) * float(sw_hi - sw_lo + 1)).floor()).long()
+        self.t_switch = sw_p.repeat_interleave(2)
+        amp_p = torch.where(torch.rand(self.n_pairs, generator=g, device=dev) < 0.5, torch.full((self.n_pairs,), 0.20, device=dev), torch.full((self.n_pairs,), -0.20, device=dev))
+        self.step_amp = amp_p.repeat_interleave(2)
+
+        # Pair A (even): branch0 Fast(2)->Slow(9), branch1 Slow(9)->Fast(2)
+        # Pair B (odd):  branch0 Slow(9)->Fast(2), branch1 Fast(2)->Slow(9)
+        self.l1 = torch.zeros((self.b, 2), device=dev, dtype=torch.long)
+        self.l2 = torch.zeros((self.b, 2), device=dev, dtype=torch.long)
+        for p_i in range(self.n_pairs):
+            self.l1[2 * p_i] = torch.tensor([2, 9], device=dev)
+            self.l2[2 * p_i] = torch.tensor([9, 2], device=dev)
+            self.l1[2 * p_i + 1] = torch.tensor([9, 2], device=dev)
+            self.l2[2 * p_i + 1] = torch.tensor([2, 9], device=dev)
+
+        self.rate = torch.full((self.b, 2), 0.20, device=dev, dtype=torch.float32)
+        z2 = torch.zeros((self.b, 2), device=dev, dtype=torch.float32)
+        z1 = torch.zeros((self.b, 1), device=dev, dtype=torch.float32)
+        cv_spec = torch.stack((z2 - 1.0, z2 + 1.0, z2 + 0.04, z2 + 1.0, z2, z2), dim=-1)
+        dv_spec = torch.stack((z1 - 1.0, z1 + 1.0, z1 + 0.05, z1, z1, z1), dim=-1)
+        mv_spec = torch.stack((z2 - 1.0, z2 + 1.0, self.rate, z2 + 0.02, z2, z2), dim=-1)
+        self.spec = torch.cat((cv_spec, dv_spec, mv_spec), dim=1)
+
+        pr = torch.zeros((self.b, 3, 2, 3), device=dev, dtype=torch.float32)
+        pr[:, 0, 0, :] = torch.tensor([1.0, 1.0, 1.0], device=dev)
+        pr[:, 0, 1, :] = torch.tensor([0.0, 0.0, 1.0], device=dev)
+        pr[:, 1, 0, :] = torch.tensor([0.0, 0.0, 1.0], device=dev)
+        pr[:, 1, 1, :] = torch.tensor([1.0, 1.0, 1.0], device=dev)
+        pr[:, 2, :, :] = torch.tensor([0.0, 0.0, 1.0], device=dev)  # read-only shared header DV!
+        self.prior = pr
+
+        total_len = self.w + self.steps + self._buf_pad + 8
+        self.d_stream = torch.zeros((self.b, total_len), device=dev, dtype=torch.float32)
+        self.q_trace = torch.zeros((self.b, 2, total_len), device=dev, dtype=torch.float32)
+        self.z_trace = torch.zeros((self.b, 2, total_len), device=dev, dtype=torch.float32)
+
+        for i_u in range(self.b):
+            t_sw = int(self.t_switch[i_u].item())
+            arc_end = k_arc * win
+            d1_t0 = max(4, min(14, t_sw // 5))
+            q1_t0 = max(d1_t0 + 16, min(t_sw - 18, t_sw // 2))
+            self.d_stream[i_u, self._buf_pad + d1_t0 : self._buf_pad + d1_t0 + 4] = 0.20
+            self.q_trace[i_u, 0, self._buf_pad + q1_t0 : self._buf_pad + q1_t0 + 4] = 0.20
+            self.q_trace[i_u, 1, self._buf_pad + min(t_sw - 12, q1_t0 + 6) : self._buf_pad + min(t_sw - 8, q1_t0 + 10)] = 0.20
+
+            s2 = arc_end - t_sw
+            d2_t0 = t_sw + max(4, min(14, s2 // 5))
+            q2_t0 = t_sw + max((d2_t0 - t_sw) + 16, min(s2 - 18, s2 // 2))
+            self.d_stream[i_u, self._buf_pad + d2_t0 : self._buf_pad + d2_t0 + 4] = 0.20
+            self.q_trace[i_u, 0, self._buf_pad + q2_t0 : self._buf_pad + q2_t0 + 4] = 0.20
+            self.q_trace[i_u, 1, self._buf_pad + min(arc_end - 12, q2_t0 + 6) : self._buf_pad + min(arc_end - 8, q2_t0 + 10)] = 0.20
+
+            self.d_stream[i_u, self._buf_pad + self.w :] = self.step_amp[i_u]
+
+        ar = torch.arange(self.b, device=dev)
+        for k in range(self.w):
+            l_eff = torch.where((k < self.t_switch)[:, None], self.l1, self.l2)
+            for br in range(2):
+                d_lag = self.d_stream[ar, self._buf_pad + k - l_eff[:, br]]
+                self.z_trace[:, br, self._buf_pad + k] = self.q_trace[:, br, self._buf_pad + k - 2] + self.loads[:, br] * d_lag
+
+        full_hist = torch.zeros((self.b, self.w + 1, 5, F_REC), device=dev, dtype=torch.float32)
+        for k in range(self.w + 1):
+            y_k = 0.8 * self.z_trace[:, :, self._buf_pad + k - 1] + 0.2 * self.z_trace[:, :, self._buf_pad + k - 2]
+            q_p = self.q_trace[:, :, self._buf_pad + k - 1]
+            q_p2 = self.q_trace[:, :, self._buf_pad + k - 2]
+            req_f = ((q_p - q_p2) / 0.20).clamp(-1.0, 1.0)
+            d_k = self.d_stream[:, self._buf_pad + k]
+            full_hist[:, k, :2, 0] = y_k
+            full_hist[:, k, :2, 1] = 1.0
+            full_hist[:, k, 2, 0] = d_k
+            full_hist[:, k, 2, 1] = 1.0
+            full_hist[:, k, 2, 3] = d_k
+            full_hist[:, k, 3:, 0] = q_p
+            full_hist[:, k, 3:, 1] = 1.0
+            full_hist[:, k, 3:, 3] = req_f
+            full_hist[:, k, 3:, 5] = 1.0
+            full_hist[:, k, 3:, 7] = 1.0
+            full_hist[:, k, 3:, 8] = 1.0
+            full_hist[:, k, 3:, 9] = 1.0
+
+        self.q = self.q_trace[:, :, self._buf_pad + self.w - 1].clone()
+        self.snap = full_hist[:, -1].clone()
+        self.time = 0
+        self.dead = torch.zeros(self.b, device=dev, dtype=torch.bool)
+        self.mob = torch.ones((self.b, 2), device=dev, dtype=torch.float32)
+        self.last_max_viol = torch.zeros(self.b, device=dev, dtype=torch.float32)
+        self.last_any_viol = torch.zeros(self.b, device=dev, dtype=torch.bool)
+        self.last_econ_cost = torch.zeros(self.b, device=dev, dtype=torch.float32)
+        chunks = [full_hist[:, s * win : (s + 1) * win + 1] for s in range(k_arc)]
+        self.archive: Optional[torch.Tensor] = torch.stack(chunks, dim=1).clone()
+        self.hist = full_hist[:, -win - 1 :].clone()
+
+    def fork(self, groups: int) -> None:
+        if int(groups) != 1:
+            raise ValueError("SharedHeaderDelaySwitchPlant is strictly evaluation-only")
+
+    def step(self, action: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        act = action.to(dtype=torch.float32).clamp(-1.0, 1.0)
+        abs_k = self.w + self.time
+        ar = torch.arange(self.b, device=act.device)
+        q0 = self.q
+        self.q = (self.q + act * self.rate).clamp(-1.0, 1.0)
+        travel = (self.q - q0).abs()
+        self.q_trace[:, :, self._buf_pad + abs_k] = self.q
+
+        for br in range(2):
+            d_lag = self.d_stream[ar, self._buf_pad + abs_k - self.l2[:, br]]
+            self.z_trace[:, br, self._buf_pad + abs_k] = self.q_trace[:, br, self._buf_pad + abs_k - 2] + self.loads[:, br] * d_lag
+        y_next = 0.8 * self.z_trace[:, :, self._buf_pad + abs_k] + 0.2 * self.z_trace[:, :, self._buf_pad + abs_k - 1]
+        tol = 0.04 + 1e-7
+        in_band = (y_next.abs() <= tol).all(dim=1).float()
+        oob_excess = (y_next.abs() - 0.04).relu()
+        cost = y_next.square().mean(dim=1) + 2.5 * oob_excess.square().mean(dim=1) + 0.02 * (travel / 0.20).square().mean(dim=1) + 0.01 * (travel / 0.20).mean(dim=1)
+
+        self.time += 1
+        nxt_k = self.w + self.time
+        d_nxt = self.d_stream[:, self._buf_pad + nxt_k]
+        self.snap[:, :2, 0] = y_next
+        self.snap[:, :2, 1] = 1.0
+        self.snap[:, 2, 0] = d_nxt
+        self.snap[:, 2, 1] = 1.0
+        self.snap[:, 2, 3] = d_nxt
+        self.snap[:, 3:, 0] = self.q
+        self.snap[:, 3:, 1] = 1.0
+        self.snap[:, 3:, 3] = act
+        self.snap[:, 3:, 5] = 1.0
+        self.snap[:, 3:, 7] = 1.0
+        self.snap[:, 3:, 8] = 1.0
+        self.snap[:, 3:, 9] = 1.0
+
+        metrics = torch.stack(
+            (
+                y_next.abs().mean(dim=1),
+                travel.sum(dim=1),
+                torch.zeros(self.b, device=act.device),
+                torch.ones(self.b, device=act.device),
+                in_band,
+                travel.sum(dim=1),
+            ),
+            dim=1,
+        )
+        return cost, metrics
+
+
+@torch.no_grad()
+def archive_order_audit(
+    net: Any,
+    *,
+    n_pairs: int = 8,
+    steps: int = 28,
+    seed_offset: int = 0,
+    split: str = "dev",
+    device: Any = "cpu",
+    amp: bool = False,
+) -> dict[str, Any]:
+    """Comprehensive #472 archive-order, recency-vs-quality, and shared-header verification audit.
+
+    Evaluates paired `(Fast->Slow, Slow->Fast)` regime-switch plants across:
+      - `boundary_aligned` (exact #472 boundary switch, dt=2s)
+      - `off_boundary_shifted` (randomized switch ticks decoupled from chunk boundary)
+      - `multi_dt` (mixed dt in {1, 2, 5, 10}s)
+      - `last_quiet_fallback` (newest chunk calm, older chunk informative -> quality vs recency)
+      - `stable_unchanged` (steady delay -> tracks stable-plant regression)
+      - `unannounced_switch` (switched post-archive -> tracks conservative non-guessing)
+      - `shared_header_2branch` (independent 2-branch shared-header plant with unequal loads)
+    under five paired counterfactual archive views (`all_archive`, `swapped_order`, `last_only`,
+    `no_archive`, `no_time_info`) plus honest external reference comparators.
+    """
+    split_norm = str(split).strip().lower()
+    if split_norm not in ("dev", "eval"):
+        raise ValueError(f"split must be 'dev' or 'eval', got {split!r}")
+    base_seed = M4_DEV_SEED_BASE if split_norm == "dev" else M4_EVAL_SEED_BASE
+    single_seed = int(base_seed + 96_000 + int(seed_offset))
+    header_seed = int(base_seed + 97_000 + int(seed_offset))
+    assert_seed_split(single_seed, split_norm)
+    assert_seed_split(header_seed, split_norm)
+
+    dev = torch.device(device)
+    win = int(net.cfg.window)
+    refresh = int(net.cfg.refresh)
+    fast = int(net.cfg.fast)
+    deadband = float(net.cfg.deadband)
+    import copy as _copy
+    import random as _random
+    import numpy as np
+    from aio.m4.core import decode, fast_inputs
+    from aio.m4.rl import amp_mode
+
+    rng = _random.Random(single_seed)
+
+    def _run_plant_view(
+        plant: Union[ArchiveOrderPipelinePlant, SharedHeaderDelaySwitchPlant],
+        view: str,
+    ) -> dict[str, Any]:
+        env = _copy.deepcopy(plant)
+        b_sz = env.b
+        arc = env.archive
+        arc_age: Optional[torch.Tensor] = None
+        order_ov: Optional[str] = None
+        if view == "no_archive":
+            arc = None
+        elif view == "last_only":
+            arc = arc[:, -1:] if arc is not None else None
+            if getattr(net.cfg, "archive_order", "none") == "none":
+                order_ov = "last"
+        elif view == "swapped_order":
+            arc = arc.flip(1) if arc is not None else None
+        elif view == "no_time_info":
+            if arc is not None:
+                k_a = arc.shape[1]
+                arc_age = torch.full((b_sz, k_a), float(win) * 2.0, device=dev, dtype=torch.float32)
+
+        with amp_mode(dev, amp):
+            old = net.archive_edges(arc, env.dt, env.prior) if arc is not None else None
+
+        hist = env.hist.clone()
+        costs = torch.zeros((b_sz, steps), device=dev)
+        in_bands = torch.zeros((b_sz, steps), device=dev)
+        travels = torch.zeros((b_sz, steps), device=dev)
+        acts = torch.zeros((b_sz, steps, env.m), device=dev)
+        ctx = None
+        for t_i in range(steps):
+            if t_i % refresh == 0:
+                with amp_mode(dev, amp):
+                    ctx = net.context(
+                        hist,
+                        env.dt,
+                        env.prior,
+                        old,
+                        archive_age_s=arc_age,
+                        archive_order_override=order_ov,
+                    )
+            fi = fast_inputs(hist[:, -fast - 1 :], env.spec, env.c)
+            with amp_mode(dev, amp):
+                mu = net.act(ctx, fi[:, None])[:, 0]
+            a_step = decode(mu, deadband)
+            acts[:, t_i] = a_step
+            c_t, m_t = env.step(a_step)
+            costs[:, t_i] = c_t
+            travels[:, t_i] = m_t[:, 1]
+            in_bands[:, t_i] = m_t[:, 4]
+            hist = torch.cat((hist[:, 1:], env.snap[:, None]), dim=1)
+
+        oob_mask = (in_bands < 0.5).cpu().numpy()
+        oob_cnt = oob_mask.sum(axis=1)
+        first_oob = [int(np.argmax(oob_mask[i])) if oob_cnt[i] > 0 else None for i in range(b_sz)]
+        return dict(
+            J_arr=costs.mean(dim=1).cpu().numpy(),
+            travel_arr=travels.sum(dim=1).cpu().numpy(),
+            oob_cnt=oob_cnt,
+            first_oob=first_oob,
+            first_act=acts[:, 0].cpu().numpy(),
+        )
+
+    def _summarize_paired(res: dict[str, Any], swap_res: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+        n_u = len(res["J_arr"])
+        n_p = n_u // 2
+        both_pass = [bool(res["oob_cnt"][2 * i] == 0 and res["oob_cnt"][2 * i + 1] == 0) for i in range(n_p)]
+        fo_vals = [x for x in res["first_oob"] if x is not None]
+        pair_act_diff = [float(np.abs(res["first_act"][2 * i] - res["first_act"][2 * i + 1]).max()) for i in range(n_p)]
+        out = dict(
+            n_units=n_u,
+            n_pairs=n_p,
+            pair_both_pass_rate=round(float(np.mean(both_pass)) if both_pass else 0.0, 4),
+            unit_pass_rate=round(float((res["oob_cnt"] == 0).mean()), 4),
+            oob_ticks_mean=round(float(res["oob_cnt"].mean()), 4),
+            first_oob_tick_mean=round(float(np.mean(fo_vals)), 3) if fo_vals else None,
+            total_cost_J=round(float(res["J_arr"].mean()), 6),
+            actual_valve_travel=round(float(res["travel_arr"].mean()), 5),
+            first_action_pair_diff=round(float(np.mean(pair_act_diff)) if pair_act_diff else 0.0, 9),
+        )
+        if swap_res is not None:
+            sw_diff = float(np.abs(res["first_act"] - swap_res["first_act"]).max(axis=-1).mean())
+            out["order_swap_action_diff"] = round(sw_diff, 9)
+        return out
+
+    # Build single-loop evaluation groups
+    groups: dict[str, list[dict[str, Any]]] = {
+        "boundary_aligned": [],
+        "off_boundary_shifted": [],
+        "multi_dt": [],
+        "last_quiet_fallback": [],
+        "stable_unchanged": [],
+        "unannounced_switch": [],
+    }
+    sw_lo = max(14, int(0.65 * win))
+    sw_hi = max(sw_lo + 1, int(1.35 * win))
+    dts = (1.0, 2.0, 5.0, 10.0)
+    for i_p in range(int(n_pairs)):
+        sgn = 1.0 if (i_p % 2 == 0) else -1.0
+        amp = 0.20 * sgn
+        # 1. Exact boundary-aligned pair (dt=2.0, t_switch=W)
+        groups["boundary_aligned"].append(dict(l1=2, l2=9, t_switch=win, dt=2.0, step_amp=amp))
+        groups["boundary_aligned"].append(dict(l1=9, l2=2, t_switch=win, dt=2.0, step_amp=amp))
+        # 2. Off-boundary shifted pair (t_switch != W)
+        t_off = rng.randint(sw_lo, sw_hi)
+        if t_off == win:
+            t_off = min(sw_hi, win + max(4, win // 8))
+        groups["off_boundary_shifted"].append(dict(l1=2, l2=9, t_switch=t_off, dt=2.0, step_amp=amp))
+        groups["off_boundary_shifted"].append(dict(l1=9, l2=2, t_switch=t_off, dt=2.0, step_amp=amp))
+        # 3. Multi-dt pair (dt in {1, 2, 5, 10}s, randomized off-boundary switch)
+        dt_i = dts[i_p % len(dts)]
+        t_m = rng.randint(sw_lo, sw_hi)
+        groups["multi_dt"].append(dict(l1=2, l2=9, t_switch=t_m, dt=dt_i, step_amp=amp))
+        groups["multi_dt"].append(dict(l1=9, l2=2, t_switch=t_m, dt=dt_i, step_amp=amp))
+        # 4. Last chunk calm -> must recall older informative chunk (quality vs recency!)
+        groups["last_quiet_fallback"].append(dict(l1=2, l2=2, t_switch=win, dt=2.0, step_amp=amp, quiet_second=True))
+        groups["last_quiet_fallback"].append(dict(l1=9, l2=9, t_switch=win, dt=2.0, step_amp=amp, quiet_second=True))
+        # 5. Stable unchanged (tracks stable-plant regression!)
+        groups["stable_unchanged"].append(dict(l1=2, l2=2, t_switch=win, dt=2.0, step_amp=amp))
+        groups["stable_unchanged"].append(dict(l1=9, l2=9, t_switch=win, dt=2.0, step_amp=amp))
+        # 6. Unannounced post-archive switch (unidentifiable at handover!)
+        groups["unannounced_switch"].append(dict(l1=2, l2=2, l_post=9, t_switch=win, dt=2.0, step_amp=amp))
+        groups["unannounced_switch"].append(dict(l1=9, l2=9, l_post=2, t_switch=win, dt=2.0, step_amp=amp))
+
+    views = ("all_archive", "swapped_order", "last_only", "no_archive", "no_time_info")
+    single_out: dict[str, Any] = {}
+    for gname, specs in groups.items():
+        plant = ArchiveOrderPipelinePlant(net.cfg, case_specs=specs, steps=steps, device=dev)
+        v_raw = {v: _run_plant_view(plant, v) for v in views}
+        single_out[gname] = {
+            v: _summarize_paired(v_raw[v], v_raw["swapped_order"] if v == "all_archive" else None)
+            for v in views
+        }
+        # External reference comparators on boundary_aligned (EVAL_REFERENCE_ONLY=True)
+        if gname == "boundary_aligned":
+            refs_out: dict[str, Any] = {}
+            for rname in ("immediate_move_ref", "wait_7_ref", "read_last_informative_ref"):
+                env_r = _copy.deepcopy(plant)
+                costs_r = torch.zeros((env_r.b, steps), device=dev)
+                ib_r = torch.zeros((env_r.b, steps), device=dev)
+                tr_r = torch.zeros((env_r.b, steps), device=dev)
+                fa_r = torch.zeros((env_r.b, 1), device=dev)
+                for t_i in range(steps):
+                    act_r = torch.zeros((env_r.b, 1), device=dev)
+                    for i_u in range(env_r.b):
+                        s_i = specs[i_u]
+                        sign_comp = -1.0 if float(s_i["step_amp"]) > 0 else 1.0
+                        if rname == "immediate_move_ref":
+                            fire = (t_i == 0)
+                        elif rname == "wait_7_ref":
+                            fire = (t_i == 7)
+                        else:
+                            # Reads last informative archive chunk delay (strictly from public prehistory)
+                            wait_t = int(s_i["l2"]) - 2
+                            fire = (t_i == wait_t)
+                        if fire:
+                            act_r[i_u, 0] = sign_comp
+                    if t_i == 0:
+                        fa_r = act_r.clone()
+                    c_t, m_t = env_r.step(act_r)
+                    costs_r[:, t_i] = c_t
+                    tr_r[:, t_i] = m_t[:, 1]
+                    ib_r[:, t_i] = m_t[:, 4]
+                oob_m = (ib_r < 0.5).cpu().numpy()
+                oc = oob_m.sum(axis=1)
+                fo = [int(np.argmax(oob_m[i])) if oc[i] > 0 else None for i in range(env_r.b)]
+                refs_out[rname] = _summarize_paired(
+                    dict(J_arr=costs_r.mean(dim=1).cpu().numpy(), travel_arr=tr_r.sum(dim=1).cpu().numpy(), oob_cnt=oc, first_oob=fo, first_act=fa_r.cpu().numpy())
+                )
+            single_out["external_references_eval_only"] = refs_out
+
+    # Independent 2-branch shared-header topology
+    hdr_plant = SharedHeaderDelaySwitchPlant(net.cfg, n_pairs=max(4, int(n_pairs)), steps=steps, seed=header_seed, device=dev)
+    hdr_raw = {v: _run_plant_view(hdr_plant, v) for v in views}
+    hdr_out = {
+        v: _summarize_paired(hdr_raw[v], hdr_raw["swapped_order"] if v == "all_archive" else None)
+        for v in views
+    }
+
+    return dict(
+        audit_version="m4-archive-order-audit-v1",
+        archive_order=str(getattr(net.cfg, "archive_order", "none")),
+        dv_fast_path=bool(getattr(net.cfg, "dv_fast_path", False)),
+        split=split_norm,
+        seed_offset=int(seed_offset),
+        single_seed=single_seed,
+        header_seed=header_seed,
+        steps=int(steps),
+        n_pairs=int(n_pairs),
+        single_loop=single_out,
+        shared_header_2branch=hdr_out,
     )
