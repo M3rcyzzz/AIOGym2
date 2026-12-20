@@ -86,6 +86,7 @@ __all__ = [
     "audit_seed_disjointness",
     "SignFlipEnvWrapper",
     "sign_symmetry_audit",
+    "dv_phase_audit",
     "make_eval_env",
 ]
 
@@ -3458,4 +3459,123 @@ def sign_symmetry_audit(
         seed_offset=int(seed_offset),
         deadband=round(float(cfg.deadband), 6),
         cases=out,
+    )
+
+
+@torch.no_grad()
+def dv_phase_audit(
+    net: Any,
+    *,
+    units: str = "physical",
+    ticks: int = 32,
+) -> dict[str, Any]:
+    """Audit tick-0 measured-disturbance (DV) reachability across all `refresh` arrival phases (#453).
+
+    Constructs the exact `#453` paired HFlash linear audit loop (3 CVs with slot 2 a read-only DV,
+    1 MV, MV deadtime=2, DV deadtime=3, identical state except DV = +0.32 vs -0.32 at tick `at`)
+    for every arrival phase `at in 1..refresh`, plus a batchmate-independence check (unit 0 solo
+    vs batched with quiet/active DV neighbors) and a stale/missing DV negative check.
+    """
+    from aio.m4.hflash_controller import AIOM4PublicController
+    from hflash.bench.audit import _build_audit_linear_batch
+    from hflash.core.step import observe, reset, step
+    from hflash.protocol.obs import PublicSpec
+
+    refresh = int(net.cfg.refresh)
+    dev = next(net.parameters()).device
+
+    def _make_pair(n_batch: int = 2) -> tuple[Any, Any, torch.Tensor]:
+        b = _build_audit_linear_batch(n=n_batch, ncv=3, nmv=1, nd=1, nq=0, nseg=1)
+
+        def _p(k: str) -> torch.Tensor:
+            i, j, s = b.lay[k]
+            return b.P[:, 0, i:j].view(n_batch, *s)
+
+        for key in ("aa", "nlag", "nw", "ou_s"):
+            b.c[key].zero_()
+        _p("wa").zero_()
+        _p("gam").fill_(1.0)
+        b.start["ue"].fill_(0.5)
+        _p("K")[:, 0, 0] = 1.0
+        _p("K")[:, 1, :] = 0.0
+        b.c["bias"][:, 0] = 0.0
+        b.c["bias"][:, 1] = 0.5
+        _p("p1r").fill_(-1.2)
+        _p("dead")[:, 0, :] = torch.tensor([2.0, 3.0])
+        s = reset(b, calm=True)
+        return b, s, _p("dlev")
+
+    per_phase: list[dict[str, Any]] = []
+    for at in range(1, refresh + 1):
+        b, x, d = _make_pair(2)
+        ctl = AIOM4PublicController(net, device=str(dev))
+        ctl.reset(PublicSpec(3, 1, dt=10.0, units=units))
+        a_gap = 0.0
+        max_err = 0.0
+        for k in range(int(ticks)):
+            obs_phys = observe(b, x, k, units="physical")
+            obs_in = obs_phys if units == "physical" else observe(b, x, k, units=units)
+            if k == at - 1:
+                d[:, 0] = torch.tensor([0.32, -0.32])
+            act = ctl.act(obs_in)
+            if k == at:
+                a_gap = float((act[0, 0] - act[1, 0]).abs().item())
+            max_err = max(max_err, float((obs_phys["cv_value"][:, 0] - 0.5).abs().max().item()))
+            x, _ = step(b, x, act.cpu(), k, calm=True)
+        per_phase.append(
+            dict(
+                arrival_tick=at,
+                phase=at % refresh,
+                instant_action_gap=round(a_gap, 9),
+                max_abs_cv_err=round(max_err, 6),
+            )
+        )
+
+    # Batchmate independence check (#453 comment): unit 0 solo vs with active-DV neighbor
+    b_solo, x_solo, d_solo = _make_pair(1)
+    ctl_solo = AIOM4PublicController(net, device=str(dev))
+    ctl_solo.reset(PublicSpec(3, 1, dt=10.0, units=units))
+    b_pair, x_pair, d_pair = _make_pair(2)
+    ctl_pair = AIOM4PublicController(net, device=str(dev))
+    ctl_pair.reset(PublicSpec(3, 1, dt=10.0, units=units))
+    max_batch_diff = 0.0
+    for k in range(min(int(ticks), refresh * 2 + 2)):
+        if k == 1:
+            d_solo[0, 0] = 0.32
+            d_pair[0, 0] = 0.32
+        # Neighbor 1 receives continuously changing DV every tick
+        d_pair[1, 0] = 0.25 * math.sin(0.7 * float(k))
+        o_s = observe(b_solo, x_solo, k, units=units)
+        o_p = observe(b_pair, x_pair, k, units=units)
+        a_s = ctl_solo.act(o_s)
+        a_p = ctl_pair.act(o_p)
+        max_batch_diff = max(max_batch_diff, float((a_s[0, 0] - a_p[0, 0]).abs().item()))
+        x_solo, _ = step(b_solo, x_solo, a_s.cpu(), k, calm=True)
+        x_pair, _ = step(b_pair, x_pair, a_p.cpu(), k, calm=True)
+
+    # Negative check: stale/missing DV (`cv_known[:, 2] = 0`) MUST produce exact 0 action difference
+    b_neg, x_neg, d_neg = _make_pair(2)
+    ctl_neg = AIOM4PublicController(net, device=str(dev))
+    ctl_neg.reset(PublicSpec(3, 1, dt=10.0, units=units))
+    invalid_dv_gap = 0.0
+    for k in range(3):
+        if k == 0:
+            d_neg[:, 0] = torch.tensor([0.32, -0.32])
+        o_n = observe(b_neg, x_neg, k, units=units)
+        o_n = {kk: (vv.clone() if torch.is_tensor(vv) else vv) for kk, vv in o_n.items()}
+        o_n["cv_known"][:, 2] = 0.0
+        a_n = ctl_neg.act(o_n)
+        if k == 1:
+            invalid_dv_gap = float((a_n[0, 0] - a_n[1, 0]).abs().item())
+        x_neg, _ = step(b_neg, x_neg, a_n.cpu(), k, calm=True)
+
+    return dict(
+        audit_version="m4-dv-phase-v1",
+        units=units,
+        refresh=refresh,
+        dv_fast_path=bool(getattr(net.cfg, "dv_fast_path", False)),
+        per_phase=per_phase,
+        n_nonzero_phases=sum(1 for r in per_phase if r["instant_action_gap"] > 1e-9),
+        batchmate_max_abs_diff=round(max_batch_diff, 9),
+        invalid_dv_action_gap=round(invalid_dv_gap, 9),
     )

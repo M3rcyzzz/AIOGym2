@@ -316,7 +316,7 @@ def _context_chunked(
         )
         for s0 in range(0, ng, c_sz)
     ]
-    return tuple(torch.cat([p[k] for p in parts], dim=0) for k in range(4))  # type: ignore[return-value]
+    return tuple(torch.cat([p[k] for p in parts], dim=0) for k in range(len(parts[0])))  # type: ignore[return-value]
 
 
 @torch.no_grad()

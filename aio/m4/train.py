@@ -744,6 +744,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Enable activation checkpointing on Temporal/Spatial blocks and edge MLP.",
     )
+    p.add_argument(
+        "--dv-fast-path",
+        action="store_true",
+        help="Enable narrow per-tick read-only DV feedforward fast path in DirectPolicy (#453).",
+    )
 
     p.add_argument("--steps", type=int, default=128)
     p.add_argument("--groups", type=int, default=4)
@@ -888,6 +893,7 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
                 archive=a.archive,
                 r_dim=r_dim,
                 grad_ckpt=bool(a.grad_ckpt),
+                dv_fast_path=bool(a.dv_fast_path),
             )
             table[k] = dict(params=model_size(c), name=model_name(c), effective_r=c.effective_r)
         print(json.dumps(table, indent=2), flush=True)
@@ -953,6 +959,7 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
         archive=a.archive,
         r_dim=r_dim,
         grad_ckpt=bool(a.grad_ckpt),
+        dv_fast_path=bool(a.dv_fast_path),
     )
     mname = model_name(cfg)
     n_params = model_size(cfg)
