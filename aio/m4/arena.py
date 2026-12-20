@@ -2761,6 +2761,9 @@ def build_env(
         cls = COMPOSITIONAL_CLASSES[family]
         req_prior = str(desc.get("prior", "full"))
         init_prior = "full" if req_prior == "primary_only" else req_prior
+        extra_kw: dict[str, Any] = {}
+        if family == "thermal" and bool(desc.get("priority_conflict_mix", False)):
+            extra_kw["priority_conflict_mix"] = True
         env = cls(
             cfg,
             b=int(batch),
@@ -2774,6 +2777,7 @@ def build_env(
             stress=bool(desc.get("stress", False)),
             archive_k=k_arc,
             work_order=desc.get("work_order", "mixed"),
+            **extra_kw,
         )
         if req_prior == "primary_only":
             _apply_primary_only_prior(env, family)

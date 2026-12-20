@@ -784,6 +784,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=4.0,
         help="Upper bound for --cv-scale-aug log-uniform CV coordinate scale factor (>= min).",
     )
+    p.add_argument(
+        "--priority-conflict-mix",
+        action="store_true",
+        help="Enable stratified anti-shortcut tick-0 priority-conflict handover mix on ThermalNetwork (requires --work-order-input, #494).",
+    )
 
     p.add_argument("--steps", type=int, default=128)
     p.add_argument("--groups", type=int, default=4)
@@ -1058,6 +1063,10 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
     if not bool(getattr(a, "cv_scale_aug", False)):
         for _k in ("cv_scale_aug", "cv_scale_aug_min", "cv_scale_aug_max"):
             spec.pop(_k, None)
+    if not bool(getattr(a, "priority_conflict_mix", False)):
+        spec.pop("priority_conflict_mix", None)
+    elif not bool(a.work_order_input):
+        raise ValueError("--priority-conflict-mix requires --work-order-input (#494)")
     recipe_cfg_dict = _arch_cfg(cfg).to_dict()
     recipe_key = hashlib.sha256(
         json.dumps([recipe_cfg_dict, spec], sort_keys=True, allow_nan=False).encode("utf-8")
@@ -1258,6 +1267,8 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
         eff_batch, eff_micro = effective_batch_micro(a, desc)
         step_archive_k = _select_archive_k(int(a.seed), i, cfg.archive, archive_k_choices)
         step_noise_hold = _select_noise_hold(int(a.seed), i, desc, int(a.noise_hold), noise_hold_choices)
+        if bool(getattr(a, "priority_conflict_mix", False)) and desc.get("family") == "thermal":
+            desc = dict(desc, priority_conflict_mix=True)
         env = _build_env_with_archive(cfg, desc, eff_batch, int(a.steps), dev, step_archive_k)
         if bool(getattr(a, "cv_scale_aug", False)):
             env = CVCoordinateScaleWrapper(

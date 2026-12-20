@@ -5387,6 +5387,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_ch.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     p_ch.add_argument("--fp32", action="store_true")
     p_ch.add_argument("--threads", type=int, default=1)
+
+    # 15) thermal-priority-conflict-audit (#494 ThermalNetwork tick-0 conflict regression + unseen tree confirmation)
+    p_tc = sub.add_parser(
+        "thermal-priority-conflict-audit",
+        help="Run #494 ThermalNetwork Ticket 11375 regression & unseen-tree 4-bucket 3-horizon priority-conflict audit.",
+    )
+    p_tc.add_argument("--actor", required=True, help="Frozen M.4 checkpoint path.")
+    p_tc.add_argument("--split", choices=("dev", "eval"), default="dev")
+    p_tc.add_argument("--b", type=int, default=32)
+    p_tc.add_argument("--steps", type=int, default=48)
+    p_tc.add_argument("--short-horizon", type=int, default=8)
+    p_tc.add_argument("--seed-offset", type=int, default=0)
+    p_tc.add_argument("--out", default="", help="Optional output JSON path.")
+    p_tc.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
+    p_tc.add_argument("--fp32", action="store_true")
+    p_tc.add_argument("--threads", type=int, default=1)
     return ap
 
 
@@ -5576,6 +5592,33 @@ def run_cv_half_invariance_audit_cmd(args: argparse.Namespace) -> dict[str, Any]
     return res
 
 
+def run_thermal_priority_conflict_audit_cmd(args: argparse.Namespace) -> dict[str, Any]:
+    """CLI handler for `python -m aio.m4.bench_suite thermal-priority-conflict-audit` (#494)."""
+    from aio.m4.eval_envs import thermal_priority_conflict_audit
+
+    if int(args.threads) > 0:
+        torch.set_num_threads(int(args.threads))
+    dev = ("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device
+    amp = bool(dev == "cuda" and (not args.fp32) and torch.cuda.is_bf16_supported())
+    net = load_m4_actor(args.actor, device=dev).eval()
+    res = thermal_priority_conflict_audit(
+        net,
+        split=str(args.split),
+        b=int(args.b),
+        steps=int(args.steps),
+        short_horizon=int(args.short_horizon),
+        seed_offset=int(args.seed_offset),
+        device=dev,
+        amp=amp,
+    )
+    if str(args.out).strip():
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(res, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    print(json.dumps(res, indent=2, allow_nan=False), flush=True)
+    return res
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == "compare-update":
@@ -5606,6 +5649,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         run_priority_allocation_audit_cmd(args)
     elif args.command == "cv-half-invariance-audit":
         run_cv_half_invariance_audit_cmd(args)
+    elif args.command == "thermal-priority-conflict-audit":
+        run_thermal_priority_conflict_audit_cmd(args)
     else:
         raise ValueError(f"Unknown command: {args.command}")
     return 0
