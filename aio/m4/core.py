@@ -63,6 +63,7 @@ SIZES: dict[str, tuple[int, int, int, int]] = {
 
 _LAG_LADDER: tuple[int, ...] = (1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512)
 ARCHIVE_ORDERS: tuple[str, ...] = ("none", "last", "age_gate", "age_scan")
+CROSS_LOOP_MODES: tuple[str, ...] = ("none", "context_hop", "act_hop")
 
 
 @dataclass(frozen=True)
@@ -80,6 +81,7 @@ class M4Config:
     grad_ckpt: bool = False
     dv_fast_path: bool = False
     archive_order: str = "none"
+    cross_loop: str = "none"
 
     def __post_init__(self) -> None:
         if self.size not in SIZES:
@@ -98,6 +100,10 @@ class M4Config:
         if not isinstance(self.archive_order, str) or self.archive_order not in ARCHIVE_ORDERS:
             raise ValueError(
                 f"archive_order must be one of {ARCHIVE_ORDERS}, got {self.archive_order!r}"
+            )
+        if not isinstance(self.cross_loop, str) or self.cross_loop not in CROSS_LOOP_MODES:
+            raise ValueError(
+                f"cross_loop must be one of {CROSS_LOOP_MODES}, got {self.cross_loop!r}"
             )
         if not (
             math.isfinite(self.deadband)
@@ -165,6 +171,13 @@ class M4Config:
             archive_order = raw_ao
         else:
             raise ValueError(f"archive_order must be a str, got {raw_ao!r}")
+        raw_cl = data.get("cross_loop", "none")
+        if raw_cl is None:
+            cross_loop = "none"
+        elif isinstance(raw_cl, str):
+            cross_loop = raw_cl
+        else:
+            raise ValueError(f"cross_loop must be a str, got {raw_cl!r}")
         return cls(
             size=str(data.get("size", cls.size)),
             window=int(data.get("window", cls.window)),
@@ -177,6 +190,7 @@ class M4Config:
             grad_ckpt=grad_ckpt,
             dv_fast_path=dv_fast_path,
             archive_order=archive_order,
+            cross_loop=cross_loop,
         )
 
 
@@ -343,6 +357,23 @@ class DirectPolicy(nn.Module):
         else:
             self.archive_scan_gate = None
             self.archive_scan_cand = None
+
+        # Optional 2-hop sparse-graph cross-loop coordination (#477):
+        # Strictly preserves the physical sparsity mask `prior[..., 0] == 0` and S_C x S_M
+        # equivariance while allowing branch archive/intent evidence to reach header master
+        # valves along true 2-hop physical paths (`Y_branch -> V_branch -> Y_header -> V_master`).
+        if cfg.cross_loop == "context_hop":
+            self.ctx_hop_mv: Optional[nn.Sequential] = nn.Sequential(nn.Linear(r, r), nn.SiLU(), nn.Linear(r, r))
+            self.ctx_hop_cv: Optional[nn.Sequential] = nn.Sequential(nn.Linear(r, r), nn.SiLU(), nn.Linear(r, r))
+        else:
+            self.ctx_hop_mv = None
+            self.ctx_hop_cv = None
+        if cfg.cross_loop == "act_hop":
+            self.act_hop_intent: Optional[nn.Sequential] = nn.Sequential(nn.Linear(2 * r, r), nn.SiLU(), nn.Linear(r, r))
+            self.act_hop_cv: Optional[nn.Sequential] = nn.Sequential(nn.Linear(2 * r, r), nn.SiLU(), nn.Linear(r, r))
+        else:
+            self.act_hop_intent = None
+            self.act_hop_cv = None
 
     def archive_edges(
         self,
@@ -538,6 +569,16 @@ class DirectPolicy(nn.Module):
         gm = mask / mask.sum(dim=-2, keepdim=True).clamp_min(1.0).sqrt()
         ec = gate * gc[..., None].to(gate.dtype)
         em = gate * gm[..., None].to(gate.dtype)
+        if self.ctx_hop_mv is not None and self.ctx_hop_cv is not None:
+            # Refresh-cadence sparse 2-hop propagation (#477):
+            # 1) MVs aggregate incoming branch edge evidence along sparse `em`,
+            # 2) CVs pair adjacent MV evidence elementwise with coupling edges `ec`.
+            ac_type = hist.device.type if hist.device.type in ("cuda", "cpu", "xpu", "hpu", "mps") else "cpu"
+            with torch.autocast(ac_type, enabled=False):
+                mv_ev = self.ctx_hop_mv(em.float().sum(dim=1))
+                cv_ev = self.ctx_hop_cv((ec.float() * mv_ev[:, None, :, :]).sum(dim=2))
+                xc = (xc.float() + cv_ev).to(xc.dtype)
+                xm = (xm.float() + mv_ev).to(xm.dtype)
         if self.dv_edge is None:
             return xc, xm, ec, em
         # Read-only DV rows have zero manipulation link from all MVs (`prior[..., 0].sum(-1) == 0`).
@@ -669,6 +710,14 @@ class DirectPolicy(nn.Module):
                 dv_in = torch.stack((last[..., 0], last[..., 1], last[..., 3], last[..., 4]), dim=-1)
                 dv_msg = self.dv_fast(dv_in) * ok_dv * is_zero_w
                 result = result + torch.einsum("bcmr,bscr->bsmr", em_dv, dv_msg)
+            if self.act_hop_intent is not None and self.act_hop_cv is not None:
+                # Fast-tick latent valve-intent coordination strictly on sparse `(ec, em)` (#477).
+                # Latent intent is internal only (never written to equipment); all MVs still emit
+                # one simultaneous action vector at the end of `act()`.
+                mv_intent = self.act_hop_intent(torch.cat((drive, result), dim=-1))
+                cv_coord = torch.einsum("bcmr,bsmr->bscr", ec, mv_intent)
+                msg_coord = self.act_hop_cv(torch.cat((msg, cv_coord), dim=-1))
+                result = result + torch.einsum("bcmr,bscr->bsmr", em, msg_coord)
             mu = self.read(result) + self.out(torch.cat((drive, result), dim=-1))
             return 2.5 * torch.tanh(mu[..., 0] / 2.5)
 
@@ -757,6 +806,7 @@ __all__ = [
     "F_SPEC",
     "SIZES",
     "ARCHIVE_ORDERS",
+    "CROSS_LOOP_MODES",
     "M4Config",
     "Block",
     "decode",

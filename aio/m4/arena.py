@@ -131,6 +131,7 @@ __all__ = [
     "PhysicalField",
     "FeedforwardTimingEnv",
     "ArchiveOrderShiftEnv",
+    "CrossLoopHeaderEnv",
     "ThermalNetwork",
     "HeaderBufferNetwork",
     "HeatExchangerRecycleNet",
@@ -1702,6 +1703,260 @@ class ArchiveOrderShiftEnv:
         return cost, metrics
 
 
+class CrossLoopHeaderEnv:
+    """Vectorized sparse-graph 2-hop cross-loop training arena (#477).
+
+    Header `Y0` is driven by master valve `V0`, all `n_br` branch valves `V1..V_{n_br}` with
+    randomized asymmetric (and occasional equal-gain) coupling gains, and direct upstream
+    disturbance `D`. Each branch `Y_j` (`j=1..n_br`) is driven ONLY by its own valve `V_j`
+    and `D[k - L_j]` — strictly preserving the sparse physical graph (`prior[1:, 0, 0] == 0`,
+    `prior[j, k!=j, 0] == 0`).
+
+    Archive holds an upstream DV pulse revealing branch delays `L_1..L_{n_br}`; recent window
+    holds independent valve pulses revealing header gains; post-handover step on `D` requires
+    master valve `V0` to coordinate with whichever branch moves immediately.
+    """
+
+    def __init__(
+        self,
+        cfg: Any,
+        b: int,
+        n_branches: int = 2,
+        seed: int = 10_000_077,
+        device: Any = "cpu",
+        steps: int = 48,
+        archive_k: Optional[int] = None,
+    ) -> None:
+        if int(b) < 1 or int(n_branches) < 2 or int(steps) < 8:
+            raise ValueError("CrossLoopHeaderEnv requires b >= 1, n_branches >= 2, steps >= 8")
+        win = int(cfg.window)
+        k_arc = max(1, int(getattr(cfg, "archive", 1))) if archive_k is None else int(archive_k)
+        dev = torch.device(device)
+
+        self.b = int(b)
+        self.n_branches = int(n_branches)
+        self.c_ctrl = 1 + self.n_branches
+        self.n_dv = 1
+        self.c = self.c_ctrl + 1
+        self.m = 1 + self.n_branches
+        self.win = win
+        self.archive_k = k_arc
+        self.w = win * (1 + k_arc)
+        self.steps = int(steps)
+        self.dev = device
+        self.groups = 1
+        self._buf_pad = 24
+
+        g = torch.Generator(device=dev).manual_seed(int(seed))
+
+        def u(*shape: int) -> torch.Tensor:
+            return torch.rand(shape, generator=g, device=dev, dtype=torch.float32)
+
+        def z(*shape: int) -> torch.Tensor:
+            return torch.zeros(shape, device=dev, dtype=torch.float32)
+
+        dt_pool = torch.tensor([1.0, 2.0, 5.0], device=dev, dtype=torch.float32)
+        self.dt = dt_pool[(u(self.b) * 3.0).floor().clamp(0, 2).long()]
+        self.rate = torch.full((self.b, self.m), 0.20, device=dev, dtype=torch.float32)
+
+        # Randomized asymmetric branch->header gains (+ ~15% equal-gain symmetry drills!)
+        g_br = (0.08 + 0.72 * u(self.b, self.n_branches))
+        is_eq = (u(self.b) < 0.15)
+        eq_val = (0.25 + 0.25 * u(self.b, 1)).expand(-1, self.n_branches)
+        self.g_br_to_hdr = torch.where(is_eq[:, None], eq_val, g_br)
+        self.is_equal_gain = is_eq
+        self.f_dv_to_hdr = (0.25 + 0.35 * u(self.b))
+
+        # Branch lags: at least one fast (2..4) and one slow (8..12), randomized permutation across branches
+        lags = torch.zeros((self.b, self.n_branches), device=dev, dtype=torch.long)
+        for i_u in range(self.b):
+            lf = int(2 + int(float(u(1).item()) * 3))
+            ls = int(8 + int(float(u(1).item()) * 4))
+            vals = [lf] + [ls] * (self.n_branches - 1)
+            if self.n_branches > 2:
+                for jj in range(1, self.n_branches - 1):
+                    vals[jj] = lf if float(u(1).item()) < 0.45 else ls
+            perm = torch.argsort(u(self.n_branches)).tolist()
+            lags[i_u] = torch.tensor([vals[p] for p in perm], device=dev, dtype=torch.long)
+        self.branch_lags = lags
+
+        # Sparse physical prior: Header Y0 sees ALL valves [1,1,1]; Branch Y_j sees ONLY V_j [0..1..0]; D sees [0..0]
+        pr = torch.zeros((self.b, self.c, self.m, F_PRIOR), device=dev, dtype=torch.float32)
+        pr[:, 0, :, :] = torch.tensor([1.0, 1.0, 1.0], device=dev)
+        for j_b in range(self.n_branches):
+            pr[:, 1 + j_b, 1 + j_b, :] = torch.tensor([1.0, 1.0, 1.0], device=dev)
+        pr[:, :, :, 2] = 1.0  # confirmed zeros on all non-adjacent sparse edges
+        self.prior = pr
+
+        z_c = z(self.b, self.c_ctrl)
+        z_d = z(self.b, 1)
+        z_m = z(self.b, self.m)
+        cv_spec = torch.stack((z_c - 1.0, z_c + 1.0, z_c + 0.02, z_c + 1.0, z_c, z_c), dim=-1)
+        dv_spec = torch.stack((z_d - 1.0, z_d + 1.0, z_d + 0.05, z_d, z_d, z_d), dim=-1)
+        mv_spec = torch.stack((z_m - 1.0, z_m + 1.0, self.rate, z_m + 0.02, z_m, z_m), dim=-1)
+        self.spec = torch.cat((cv_spec, dv_spec, mv_spec), dim=1)
+
+        total_len = self.w + self.steps + self._buf_pad + 8
+        self.d_stream = z(self.b, total_len)
+        self.q_trace = z(self.b, self.m, total_len)
+        self.z_trace = z(self.b, self.c_ctrl, total_len)
+
+        step_sgn = torch.where(u(self.b) < 0.5, torch.ones(self.b, device=dev), -torch.ones(self.b, device=dev))
+        self.step_amp = (0.18 + 0.08 * u(self.b)) * step_sgn
+        has_arc_pulse = u(self.b) >= 0.15  # 15% unidentifiable no-archive-pulse drills
+        self.has_archive_pulse = has_arc_pulse
+
+        arc_end = k_arc * win
+        for i_u in range(self.b):
+            if bool(has_arc_pulse[i_u].item()) and arc_end >= 24:
+                td = int(4 + float(u(1).item()) * max(1, min(arc_end - 22, win // 2)))
+                dur = min(6, max(3, win // 16))
+                self.d_stream[i_u, self._buf_pad + td : self._buf_pad + td + dur] = 0.20 * (1.0 if float(u(1).item()) < 0.5 else -1.0)
+            # Independent recent-window valve pulses in randomized order so header gains are identifiable
+            v_order = torch.argsort(u(self.m)).tolist()
+            slot_step = max(6, (win - 12) // max(1, self.m))
+            for idx_o, v_idx in enumerate(v_order):
+                tv = arc_end + 4 + idx_o * slot_step
+                if tv + 4 < self.w - 4:
+                    self.q_trace[i_u, v_idx, self._buf_pad + tv : self._buf_pad + tv + min(5, max(2, slot_step // 2))] = 0.20
+            self.d_stream[i_u, self._buf_pad + self.w :] = self.step_amp[i_u]
+
+        ar = torch.arange(self.b, device=dev)
+        for k in range(self.w):
+            q_lag = self.q_trace[:, :, self._buf_pad + k - 2]
+            d_hdr = self.d_stream[:, self._buf_pad + k - 2]
+            z0 = q_lag[:, 0] + (self.g_br_to_hdr * q_lag[:, 1:]).sum(dim=1) + self.f_dv_to_hdr * d_hdr
+            self.z_trace[:, 0, self._buf_pad + k] = z0
+            for j_b in range(self.n_branches):
+                d_b = self.d_stream[ar, self._buf_pad + k - self.branch_lags[:, j_b]]
+                self.z_trace[:, 1 + j_b, self._buf_pad + k] = q_lag[:, 1 + j_b] + d_b
+
+        full_hist = z(self.b, self.w + 1, self.c + self.m, F_REC)
+        for k in range(self.w + 1):
+            y_k = 0.8 * self.z_trace[:, :, self._buf_pad + k - 1] + 0.2 * self.z_trace[:, :, self._buf_pad + k - 2]
+            q_p = self.q_trace[:, :, self._buf_pad + k - 1]
+            q_p2 = self.q_trace[:, :, self._buf_pad + k - 2]
+            req_f = ((q_p - q_p2) / 0.20).clamp(-1.0, 1.0)
+            d_k = self.d_stream[:, self._buf_pad + k]
+            full_hist[:, k, : self.c_ctrl, 0] = y_k
+            full_hist[:, k, : self.c_ctrl, 1] = 1.0
+            full_hist[:, k, self.c_ctrl, 0] = d_k
+            full_hist[:, k, self.c_ctrl, 1] = 1.0
+            full_hist[:, k, self.c_ctrl, 3] = d_k
+            full_hist[:, k, self.c :, 0] = q_p
+            full_hist[:, k, self.c :, 1] = 1.0
+            full_hist[:, k, self.c :, 3] = req_f
+            full_hist[:, k, self.c :, 5] = 1.0
+            full_hist[:, k, self.c :, 7] = 1.0
+            full_hist[:, k, self.c :, 8] = 1.0
+            full_hist[:, k, self.c :, 9] = 1.0
+
+        self.q = self.q_trace[:, :, self._buf_pad + self.w - 1].clone()
+        self.snap = full_hist[:, -1].clone()
+        self.time = 0
+        self.dead = torch.zeros(self.b, device=dev, dtype=torch.bool)
+        self.mob = torch.ones((self.b, self.m), device=dev, dtype=torch.float32)
+        self.last_max_viol = z(self.b)
+        self.last_any_viol = torch.zeros(self.b, device=dev, dtype=torch.bool)
+        self.last_econ_cost = z(self.b)
+        self.last_new_process_trip = z(self.b)
+        self.last_new_numeric_fail = z(self.b)
+        self.last_new_auth_exit = z(self.b)
+        self.last_raw_op_cost = z(self.b)
+        self.last_post_event_cost = z(self.b)
+        self.last_spec_in_band_frac = z(self.b) + 1.0
+        self.last_spec_all_in_band = z(self.b) + 1.0
+        self.archive: Optional[torch.Tensor] = None
+        if k_arc > 0:
+            chunks = [full_hist[:, s * win : (s + 1) * win + 1] for s in range(k_arc)]
+            self.archive = torch.stack(chunks, dim=1).clone()
+            self.hist = full_hist[:, -win - 1 :].clone()
+        else:
+            self.hist = full_hist.clone()
+
+    def fork(self, groups: int) -> None:
+        _fork_env(self, groups)
+
+    def step(self, action: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        act = action.to(dtype=torch.float32).clamp(-1.0, 1.0)
+        prev_dead = self.dead
+        live = (~prev_dead).float()
+        abs_k = self.w + self.time
+        n_cur = self.q.shape[0]
+        ar = torch.arange(n_cur, device=act.device)
+        q0 = self.q
+        req = act * live[:, None] * self.mob
+        self.q = (self.q + req * self.rate).clamp(-1.0, 1.0)
+        travel = (self.q - q0).abs()
+        self.q_trace[:, :, self._buf_pad + abs_k] = self.q
+
+        q_lag = self.q_trace[:, :, self._buf_pad + abs_k - 2]
+        d_hdr = self.d_stream[:, self._buf_pad + abs_k - 2]
+        z0 = q_lag[:, 0] + (self.g_br_to_hdr * q_lag[:, 1:]).sum(dim=1) + self.f_dv_to_hdr * d_hdr
+        self.z_trace[:, 0, self._buf_pad + abs_k] = z0
+        for j_b in range(self.n_branches):
+            d_b = self.d_stream[ar, self._buf_pad + abs_k - self.branch_lags[:, j_b]]
+            self.z_trace[:, 1 + j_b, self._buf_pad + abs_k] = q_lag[:, 1 + j_b] + d_b
+
+        y_next = 0.8 * self.z_trace[:, :, self._buf_pad + abs_k] + 0.2 * self.z_trace[:, :, self._buf_pad + abs_k - 1]
+        tol = self.spec[:, : self.c_ctrl, 2]
+        oob_excess = (y_next.abs() - tol).relu()
+        peak_viol = (y_next.abs() - 1.0).relu().amax(dim=1)
+        any_trip = (y_next.abs() > 2.0).any(dim=1)
+        op_term = (
+            y_next.square().mean(dim=1)
+            + 4.0 * oob_excess.square().mean(dim=1)
+            + 4.0 * peak_viol.square()
+            + 0.02 * (travel / self.rate).square().mean(dim=1)
+            + 0.01 * (travel / self.rate).mean(dim=1)
+        ) * live
+        num_fail_now = ~torch.isfinite(op_term)
+        bad_all = any_trip | num_fail_now
+        newtrip = bad_all & (~prev_dead)
+        self.dead = prev_dead | bad_all
+        self.last_max_viol = peak_viol * live
+        self.last_any_viol = ((peak_viol > 0.0) | bad_all) & (~prev_dead)
+        self.last_econ_cost = torch.zeros_like(live)
+        self.last_new_process_trip = (any_trip & (~num_fail_now) & (~prev_dead)).float()
+        self.last_new_numeric_fail = (num_fail_now & (~prev_dead)).float()
+        self.last_new_auth_exit = torch.zeros_like(live)
+        self.last_raw_op_cost = torch.nan_to_num(op_term, nan=0.0, posinf=0.0, neginf=0.0).clamp_min(0.0)
+        self.last_post_event_cost = 0.5 * newtrip.float() + self.dead.float() * 3.0
+        cost = op_term + 0.5 * newtrip.float() + self.dead.float() * 3.0
+
+        self.time += 1
+        nxt_k = self.w + self.time
+        d_nxt = self.d_stream[:, self._buf_pad + nxt_k]
+        self.snap[:, : self.c_ctrl, 0] = y_next
+        self.snap[:, : self.c_ctrl, 1] = 1.0
+        self.snap[:, self.c_ctrl, 0] = d_nxt
+        self.snap[:, self.c_ctrl, 1] = 1.0
+        self.snap[:, self.c_ctrl, 3] = d_nxt
+        self.snap[:, self.c :, 0] = self.q
+        self.snap[:, self.c :, 1] = 1.0
+        self.snap[:, self.c :, 3] = req
+        self.snap[:, self.c :, 5] = 1.0
+        self.snap[:, self.c :, 7] = 1.0
+        self.snap[:, self.c :, 8] = self.mob
+        self.snap[:, self.c :, 9] = 1.0
+
+        spec_ok = y_next.abs() <= tol
+        self.last_spec_in_band_frac = spec_ok.float().mean(dim=1) * live
+        self.last_spec_all_in_band = spec_ok.all(dim=1).float() * live
+        metrics = torch.stack(
+            (
+                y_next.abs().mean(dim=1) * live,
+                travel.sum(dim=1) * live,
+                newtrip.float(),
+                live,
+                self.last_spec_all_in_band,
+                travel.sum(dim=1) * live,
+            ),
+            dim=1,
+        )
+        return cost, metrics
+
+
 def _sample_v42_full(
     rng: random.Random,
     progress: float,
@@ -1932,6 +2187,22 @@ def sample_ticket(
 
     # Fixed-shape debug / compile mode.
     if fixed:
+        if fixed == "cross_loop" or fixed.startswith("cross_loop:"):
+            n_br = 2
+            if ":" in fixed:
+                n_br = int(fixed.split(":", 1)[1])
+            desc = dict(
+                family="cross_loop_header",
+                category="cross_loop_header",
+                c=2 + n_br,
+                n_branches=n_br,
+                m=1 + n_br,
+                regime="cross_loop_sparse",
+                prior="full",
+                history="randomized_branch_archive",
+                seed=env_seed,
+            )
+            return desc, action_seed
         if fixed == "archive_order" or fixed.startswith("archive_order:"):
             c_ctrl, n_dv, m = 1, 1, 1
             if ":" in fixed:
@@ -2029,8 +2300,9 @@ def sample_ticket(
     if mix_profile in ("v43_ff", "v44_ff_order"):
         rng_ff = random.Random(int(seed) * 2_654_435_761 + int(step) * 37 + (0x462F if mix_profile == "v43_ff" else 0x472A))
         u_ov = rng_ff.random()
-        ff_thresh = 0.15 if mix_profile == "v43_ff" else 0.10
-        ao_thresh = 0.15 if mix_profile == "v43_ff" else 0.20
+        ff_thresh = 0.15 if mix_profile == "v43_ff" else 0.08
+        ao_thresh = 0.15 if mix_profile == "v43_ff" else 0.15
+        cl_thresh = 0.15 if mix_profile == "v43_ff" else (0.15 if shapes_mode == "siso" else 0.22)
         if u_ov < ff_thresh:
             if shapes_mode == "siso":
                 c_ctrl, n_dv, m = 1, 1, 1
@@ -2070,6 +2342,20 @@ def sample_ticket(
                 regime="archive_order_mixed",
                 prior=_choose_prior(rng_ff, progress),
                 history="randomized_regime_probes",
+                seed=env_seed,
+            )
+            return desc, action_seed
+        if u_ov < cl_thresh:
+            n_br = rng_ff.choices((2, 3, 4), weights=(0.50, 0.30, 0.20), k=1)[0]
+            desc = dict(
+                family="cross_loop_header",
+                category="cross_loop_header",
+                c=2 + n_br,
+                n_branches=n_br,
+                m=1 + n_br,
+                regime="cross_loop_sparse",
+                prior="full",
+                history="randomized_branch_archive",
                 seed=env_seed,
             )
             return desc, action_seed
@@ -2297,10 +2583,22 @@ def build_env(
     | HflashPretrainArena
     | FeedforwardTimingEnv
     | ArchiveOrderShiftEnv
+    | CrossLoopHeaderEnv
 ):
     """Construct a training arena environment from a ticket dict produced by `sample_ticket`."""
     family = str(desc.get("family", "field"))
     k_arc = int(getattr(cfg, "archive", 0)) if archive_k is None else int(archive_k)
+
+    if family == "cross_loop_header":
+        return CrossLoopHeaderEnv(
+            cfg,
+            b=int(batch),
+            n_branches=int(desc.get("n_branches", 2)),
+            seed=int(desc["seed"]),
+            device=device,
+            steps=int(steps),
+            archive_k=max(1, k_arc),
+        )
 
     if family == "archive_order_shift":
         return ArchiveOrderShiftEnv(

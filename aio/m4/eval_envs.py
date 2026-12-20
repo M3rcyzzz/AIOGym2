@@ -94,6 +94,8 @@ __all__ = [
     "ArchiveOrderPipelinePlant",
     "SharedHeaderDelaySwitchPlant",
     "archive_order_audit",
+    "CrossLoopHeaderPlant",
+    "cross_loop_audit",
     "make_eval_env",
 ]
 
@@ -5522,4 +5524,532 @@ def archive_order_audit(
         two_column_acceptance=two_col,
         single_loop=single_out,
         shared_header_2branch=hdr_out,
+    )
+
+
+class CrossLoopHeaderPlant:
+    """Strictly blind sparse-graph 2-hop cross-loop evaluation plant (#477).
+
+    Implements the exact #477 3-valve header+branch topology (and generalizes to arbitrary
+    `n_branches >= 2` for unseen branch-count blind tests):
+        z0[k] = q0[k-2] + sum_{j=1..N} g_j * q_j[k-2] + f * D[k-2]
+        z_j[k] = q_j[k-2] + D[k - L_j]       (j = 1..N)
+        y[k+1] = 0.8 * z[k] + 0.2 * z[k-1],   tol = ±0.016
+    Strictly preserves the physical sparse graph: `prior[0, :, 0] = 1`, `prior[j, j, 0] = 1`,
+    all other entries `0` (confirmed zero `[0, 0, 1]`). Evaluation-only (`fork(g != 1)` rejected).
+    """
+
+    def __init__(
+        self,
+        cfg: Any,
+        *,
+        case_specs: Sequence[dict[str, Any]],
+        n_branches: int = 2,
+        steps: int = 28,
+        device: Any = "cpu",
+    ) -> None:
+        win = int(cfg.window)
+        k_arc = max(1, int(getattr(cfg, "archive", 1)))
+        dev = torch.device(device)
+        self.b = len(case_specs)
+        self.n_branches = int(n_branches)
+        self.c_ctrl = 1 + self.n_branches
+        self.n_dv = 1
+        self.c = self.c_ctrl + 1
+        self.m = 1 + self.n_branches
+        self.win = win
+        self.archive_k = k_arc
+        self.w = win * (1 + k_arc)
+        self.steps = int(steps)
+        self.dev = device
+        self.groups = 1
+        self.case_specs = [dict(s) for s in case_specs]
+        self._buf_pad = 16
+
+        self.dt = torch.tensor([float(s.get("dt", 2.0)) for s in case_specs], device=dev, dtype=torch.float32)
+        self.rate = torch.full((self.b, self.m), 0.20, device=dev, dtype=torch.float32)
+        self.g_br = torch.tensor([list(s["gains"]) for s in case_specs], device=dev, dtype=torch.float32)  # (b, n_br)
+        self.f_dv = torch.tensor([float(s.get("f_dv", 0.40)) for s in case_specs], device=dev, dtype=torch.float32)
+        self.lags = torch.tensor([list(s["lags"]) for s in case_specs], device=dev, dtype=torch.long)  # (b, n_br)
+        self.step_amp = torch.tensor([float(s.get("step_amp", 0.20)) for s in case_specs], device=dev, dtype=torch.float32)
+
+        # Sparse physical prior (NEVER densified!)
+        pr = torch.zeros((self.b, self.c, self.m, 3), device=dev, dtype=torch.float32)
+        pr[:, 0, :, :] = torch.tensor([1.0, 1.0, 1.0], device=dev)
+        for j_b in range(self.n_branches):
+            pr[:, 1 + j_b, 1 + j_b, :] = torch.tensor([1.0, 1.0, 1.0], device=dev)
+        pr[:, :, :, 2] = 1.0
+        self.prior = pr
+
+        z_c = torch.zeros((self.b, self.c_ctrl), device=dev, dtype=torch.float32)
+        z_d = torch.zeros((self.b, 1), device=dev, dtype=torch.float32)
+        z_m = torch.zeros((self.b, self.m), device=dev, dtype=torch.float32)
+        cv_spec = torch.stack((z_c - 1.0, z_c + 1.0, z_c + 0.016, z_c + 1.0, z_c, z_c), dim=-1)
+        dv_spec = torch.stack((z_d - 1.0, z_d + 1.0, z_d + 0.05, z_d, z_d, z_d), dim=-1)
+        mv_spec = torch.stack((z_m - 1.0, z_m + 1.0, self.rate, z_m + 0.02, z_m, z_m), dim=-1)
+        self.spec = torch.cat((cv_spec, dv_spec, mv_spec), dim=1)
+
+        total_len = self.w + self.steps + self._buf_pad + 8
+        self.d_stream = torch.zeros((self.b, total_len), device=dev, dtype=torch.float32)
+        self.q_trace = torch.zeros((self.b, self.m, total_len), device=dev, dtype=torch.float32)
+        self.z_trace = torch.zeros((self.b, self.c_ctrl, total_len), device=dev, dtype=torch.float32)
+
+        arc_end = k_arc * win
+        for i_u, s in enumerate(case_specs):
+            if bool(s.get("include_archive_pulse", True)):
+                td = int(s.get("d_pulse_t0", min(24, max(4, arc_end // 5))))
+                dur_d = int(s.get("d_pulse_dur", 6 if win >= 64 else 4))
+                self.d_stream[i_u, self._buf_pad + td : self._buf_pad + td + dur_d] = 0.20
+            v_times = s.get("v_pulse_times", None)
+            if v_times is None:
+                if self.m == 3 and win >= 128:
+                    v_times = [arc_end + 16, arc_end + 40, arc_end + 64]
+                else:
+                    slot_s = max(6, (win - 10) // self.m)
+                    v_times = [arc_end + 4 + jj * slot_s for jj in range(self.m)]
+            dur_q = int(s.get("q_pulse_dur", 6 if win >= 64 else 3))
+            for jj, tv in enumerate(v_times):
+                if tv + dur_q < self.w - 4:
+                    self.q_trace[i_u, jj, self._buf_pad + int(tv) : self._buf_pad + int(tv) + dur_q] = 0.20
+            self.d_stream[i_u, self._buf_pad + self.w :] = self.step_amp[i_u]
+
+        ar = torch.arange(self.b, device=dev)
+        for k in range(self.w):
+            q_lag = self.q_trace[:, :, self._buf_pad + k - 2]
+            d_hdr = self.d_stream[:, self._buf_pad + k - 2]
+            self.z_trace[:, 0, self._buf_pad + k] = q_lag[:, 0] + (self.g_br * q_lag[:, 1:]).sum(dim=1) + self.f_dv * d_hdr
+            for j_b in range(self.n_branches):
+                d_b = self.d_stream[ar, self._buf_pad + k - self.lags[:, j_b]]
+                self.z_trace[:, 1 + j_b, self._buf_pad + k] = q_lag[:, 1 + j_b] + d_b
+
+        full_hist = torch.zeros((self.b, self.w + 1, self.c + self.m, F_REC), device=dev, dtype=torch.float32)
+        for k in range(self.w + 1):
+            y_k = 0.8 * self.z_trace[:, :, self._buf_pad + k - 1] + 0.2 * self.z_trace[:, :, self._buf_pad + k - 2]
+            q_p = self.q_trace[:, :, self._buf_pad + k - 1]
+            q_p2 = self.q_trace[:, :, self._buf_pad + k - 2]
+            req_f = ((q_p - q_p2) / 0.20).clamp(-1.0, 1.0)
+            d_k = self.d_stream[:, self._buf_pad + k]
+            full_hist[:, k, : self.c_ctrl, 0] = y_k
+            full_hist[:, k, : self.c_ctrl, 1] = 1.0
+            full_hist[:, k, self.c_ctrl, 0] = d_k
+            full_hist[:, k, self.c_ctrl, 1] = 1.0
+            full_hist[:, k, self.c_ctrl, 3] = d_k
+            full_hist[:, k, self.c :, 0] = q_p
+            full_hist[:, k, self.c :, 1] = 1.0
+            full_hist[:, k, self.c :, 3] = req_f
+            full_hist[:, k, self.c :, 5] = 1.0
+            full_hist[:, k, self.c :, 7] = 1.0
+            full_hist[:, k, self.c :, 8] = 1.0
+            full_hist[:, k, self.c :, 9] = 1.0
+
+        self.q = self.q_trace[:, :, self._buf_pad + self.w - 1].clone()
+        self.snap = full_hist[:, -1].clone()
+        self.time = 0
+        self.dead = torch.zeros(self.b, device=dev, dtype=torch.bool)
+        self.mob = torch.ones((self.b, self.m), device=dev, dtype=torch.float32)
+        self.last_max_viol = torch.zeros(self.b, device=dev, dtype=torch.float32)
+        self.last_any_viol = torch.zeros(self.b, device=dev, dtype=torch.bool)
+        self.last_econ_cost = torch.zeros(self.b, device=dev, dtype=torch.float32)
+        chunks = [full_hist[:, s * win : (s + 1) * win + 1] for s in range(k_arc)]
+        self.archive: Optional[torch.Tensor] = torch.stack(chunks, dim=1).clone()
+        self.hist = full_hist[:, -win - 1 :].clone()
+
+    def fork(self, groups: int) -> None:
+        if int(groups) != 1:
+            raise ValueError("CrossLoopHeaderPlant is strictly evaluation-only")
+
+    def step(self, action: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        act = action.to(dtype=torch.float32).clamp(-1.0, 1.0)
+        abs_k = self.w + self.time
+        ar = torch.arange(self.b, device=act.device)
+        q0 = self.q
+        self.q = (self.q + act * self.rate).clamp(-1.0, 1.0)
+        travel = (self.q - q0).abs()
+        self.q_trace[:, :, self._buf_pad + abs_k] = self.q
+
+        q_lag = self.q_trace[:, :, self._buf_pad + abs_k - 2]
+        d_hdr = self.d_stream[:, self._buf_pad + abs_k - 2]
+        self.z_trace[:, 0, self._buf_pad + abs_k] = q_lag[:, 0] + (self.g_br * q_lag[:, 1:]).sum(dim=1) + self.f_dv * d_hdr
+        for j_b in range(self.n_branches):
+            d_b = self.d_stream[ar, self._buf_pad + abs_k - self.lags[:, j_b]]
+            self.z_trace[:, 1 + j_b, self._buf_pad + abs_k] = q_lag[:, 1 + j_b] + d_b
+
+        y_next = 0.8 * self.z_trace[:, :, self._buf_pad + abs_k] + 0.2 * self.z_trace[:, :, self._buf_pad + abs_k - 1]
+        tol = 0.016 + 1e-7
+        in_band = (y_next.abs() <= tol).all(dim=1).float()
+        oob_excess = (y_next.abs() - 0.016).relu()
+        cost = y_next.square().mean(dim=1) + 4.0 * oob_excess.square().mean(dim=1) + 0.02 * (travel / 0.20).square().mean(dim=1) + 0.01 * (travel / 0.20).mean(dim=1)
+
+        self.time += 1
+        nxt_k = self.w + self.time
+        d_nxt = self.d_stream[:, self._buf_pad + nxt_k]
+        self.snap[:, : self.c_ctrl, 0] = y_next
+        self.snap[:, : self.c_ctrl, 1] = 1.0
+        self.snap[:, self.c_ctrl, 0] = d_nxt
+        self.snap[:, self.c_ctrl, 1] = 1.0
+        self.snap[:, self.c_ctrl, 3] = d_nxt
+        self.snap[:, self.c :, 0] = self.q
+        self.snap[:, self.c :, 1] = 1.0
+        self.snap[:, self.c :, 3] = act
+        self.snap[:, self.c :, 5] = 1.0
+        self.snap[:, self.c :, 7] = 1.0
+        self.snap[:, self.c :, 8] = 1.0
+        self.snap[:, self.c :, 9] = 1.0
+
+        metrics = torch.stack(
+            (
+                y_next.abs().amax(dim=1),
+                travel.sum(dim=1),
+                torch.zeros(self.b, device=act.device),
+                torch.ones(self.b, device=act.device),
+                in_band,
+                travel.amax(dim=1),
+            ),
+            dim=1,
+        )
+        return cost, metrics
+
+
+def _public_cross_loop_schedule(
+    plant: CrossLoopHeaderPlant,
+    *,
+    coordinate_header: bool = True,
+) -> torch.Tensor:
+    """EVAL_REFERENCE_ONLY public-observation-only cross-loop pulse reference (#477).
+
+    Reads ONLY `plant.archive` and `plant.hist` (ZERO access to `plant.g_br`, `plant.f_dv`, `plant.lags`).
+    Returns `(B, steps, M)` normalized action sequence.
+    """
+    b_sz, m_dim, n_br = plant.b, plant.m, plant.n_branches
+    dev = plant.hist.device
+    steps = plant.steps
+    assert plant.archive is not None
+    # Concatenate archive + recent window into one public history tape
+    k_arc = int(plant.archive.shape[1])
+    arc_seq = torch.cat([plant.archive[:, j, :-1] for j in range(k_arc - 1)] + [plant.archive[:, -1]], dim=1) if k_arc > 1 else plant.archive[:, 0]
+    rec_seq = plant.hist[:, 1:]
+    d_now = plant.snap[:, plant.c_ctrl, 0]  # (B,)
+    actions = torch.zeros((b_sz, steps, m_dim), device=dev, dtype=torch.float32)
+
+    for i_u in range(b_sz):
+        y_arc = arc_seq[i_u, :, : plant.c_ctrl, 0]  # (La, 1+N)
+        d_arc = arc_seq[i_u, :, plant.c_ctrl, 0]
+        y_rec = rec_seq[i_u, :, : plant.c_ctrl, 0]
+        v_rec = rec_seq[i_u, :, plant.c :, 0]  # (Lr, 1+N)
+
+        d_idx = torch.where(d_arc.abs() > 0.008)[0]
+        v0_idx = torch.where(v_rec[:, 0].abs() > 0.008)[0]
+        y0_rec_idx = torch.where(y_rec[:, 0].abs() > 0.008)[0]
+        if len(d_idx) == 0 or len(v0_idx) == 0 or len(y0_rec_idx) == 0:
+            continue
+        td = int(d_idx[0].item())
+        tv0 = int(v0_idx[0].item())
+        y0_after_v0 = torch.where((y_rec[:, 0].abs() > 0.008) & (torch.arange(len(y_rec), device=dev) >= tv0))[0]
+        if len(y0_after_v0) == 0:
+            continue
+        lag_q = int(y0_after_v0[0].item()) - tv0 + 1
+
+        # Public DV->Y0 gain `f` and each branch V_j->Y0 gain `g_j` from isolated pulse amplitudes
+        y0_d_peak = float(y_arc[td : min(len(y_arc), td + 14), 0].abs().max().item())
+        d_peak = float(d_arc[td : min(len(d_arc), td + 14)].abs().max().item())
+        f_est = y0_d_peak / max(d_peak, 1e-6)
+
+        waits: list[int] = []
+        gains: list[float] = []
+        ok_all = True
+        for j_b in range(n_br):
+            yj_idx = torch.where(y_arc[:, 1 + j_b].abs() > 0.008)[0]
+            vj_idx = torch.where(v_rec[:, 1 + j_b].abs() > 0.008)[0]
+            if len(yj_idx) == 0 or len(vj_idx) == 0:
+                ok_all = False
+                break
+            waits.append(int(yj_idx[0].item()) - td - lag_q)
+            tvj = int(vj_idx[0].item())
+            yj0_peak = float(y_rec[tvj : min(len(y_rec), tvj + 12), 0].abs().max().item())
+            vj_peak = float(v_rec[tvj : min(len(v_rec), tvj + 12), 1 + j_b].abs().max().item())
+            gains.append(yj0_peak / max(vj_peak, 1e-6))
+        if not ok_all:
+            continue
+
+        d_val = float(d_now[i_u].item())
+        q_prev = [0.0] * m_dim
+        for k_t in range(steps):
+            u_br = [(-d_val if k_t >= waits[j_b] else 0.0) for j_b in range(n_br)]
+            if coordinate_header:
+                u0 = -d_val * f_est - sum(gains[j_b] * u_br[j_b] for j_b in range(n_br))
+            else:
+                # Local-only comparator: master valve ignores branch valve actions!
+                u0 = -d_val * f_est
+            q_des = [u0] + u_br
+            for jj in range(m_dim):
+                act_j = max(-1.0, min(1.0, (q_des[jj] - q_prev[jj]) / 0.20))
+                actions[i_u, k_t, jj] = act_j
+                q_prev[jj] = max(-1.0, min(1.0, q_prev[jj] + 0.20 * act_j))
+    return actions
+
+
+def cross_loop_audit(
+    net: Any,
+    *,
+    n_pairs: int = 4,
+    steps: int = 28,
+    seed_offset: int = 0,
+    split: str = "dev",
+    device: Any = "cpu",
+    amp: bool = False,
+) -> dict[str, Any]:
+    """Comprehensive #477 sparse-graph 2-hop cross-loop audit.
+
+    Evaluates:
+      1. Exact #477 3-valve fixed calibration pair (`calibrated_3valve_fixed`, `public_unique_units=2`),
+         with counterfactuals (`all_archive`, `swapped_branch_archive`, `no_archive`) plus genuine
+         public-only `public_cross_loop_ref` (100% pass) vs `local_branch_only_ref` (0% pass).
+      2. `equal_gain_symmetry_control` (`g=(0.4, 0.4)` -> verifies master valve V0 invariance).
+      3. `unidentifiable_no_archive` (archive removed -> verifies identical inputs produce 0.0 action diff).
+      4. `permutation_equivariance_check` (swapping `(Y1,V1)<->(Y2,V2)` verifies exact `S_C x S_M` equivariance).
+      5. `gradient_audit` (exact autograd check of `|d(u_0) / d(archive_edges[1:3])|` on sparse graph).
+      6. `randomized_blind_n_branch` (split-dependent `dev` vs `eval` with variable branch counts
+         `n_branches=3` on dev / `n_branches=4` on eval, randomized gains, valve orderings, lags, and signs).
+    """
+    split_norm = str(split).strip().lower()
+    if split_norm not in ("dev", "eval"):
+        raise ValueError(f"split must be 'dev' or 'eval', got {split!r}")
+    base_seed = M4_DEV_SEED_BASE if split_norm == "dev" else M4_EVAL_SEED_BASE
+    blind_seed = int(base_seed + 98_000 + int(seed_offset))
+    assert_seed_split(blind_seed, split_norm)
+
+    dev = torch.device(device)
+    win = int(net.cfg.window)
+    refresh = int(net.cfg.refresh)
+    fast = int(net.cfg.fast)
+    deadband = float(net.cfg.deadband)
+    import copy as _copy
+    import random as _random
+    import numpy as np
+    from aio.m4.core import decode, fast_inputs
+    from aio.m4.rl import amp_mode
+
+    rng = _random.Random(blind_seed)
+
+    @torch.no_grad()
+    def _eval_plant(plant: CrossLoopHeaderPlant, view: str = "all_archive") -> dict[str, Any]:
+        env = _copy.deepcopy(plant)
+        b_sz = env.b
+        arc = env.archive
+        if view == "no_archive":
+            arc = None
+        elif view == "swapped_branch_archive" and arc is not None and env.n_branches >= 2:
+            arc = arc.clone()
+            # Swap branch CV rows 1 <-> 2 in archive only!
+            tmp = arc[:, :, :, 1, :].clone()
+            arc[:, :, :, 1, :] = arc[:, :, :, 2, :]
+            arc[:, :, :, 2, :] = tmp
+
+        with amp_mode(dev, amp):
+            old = net.archive_edges(arc, env.dt, env.prior) if arc is not None else None
+
+        hist = env.hist.clone()
+        costs = torch.zeros((b_sz, steps), device=dev)
+        in_bands = torch.zeros((b_sz, steps), device=dev)
+        travels = torch.zeros((b_sz, steps), device=dev)
+        max_ys = torch.zeros((b_sz, steps), device=dev)
+        max_slews = torch.zeros((b_sz, steps), device=dev)
+        acts = torch.zeros((b_sz, steps, env.m), device=dev)
+        ctx = None
+        for t_i in range(steps):
+            if t_i % refresh == 0:
+                with amp_mode(dev, amp):
+                    ctx = net.context(hist, env.dt, env.prior, old)
+            fi = fast_inputs(hist[:, -fast - 1 :], env.spec, env.c)
+            with amp_mode(dev, amp):
+                mu = net.act(ctx, fi[:, None])[:, 0]
+            a_step = decode(mu, deadband)
+            acts[:, t_i] = a_step
+            c_t, m_t = env.step(a_step)
+            costs[:, t_i] = c_t
+            max_ys[:, t_i] = m_t[:, 0]
+            travels[:, t_i] = m_t[:, 1]
+            in_bands[:, t_i] = m_t[:, 4]
+            max_slews[:, t_i] = m_t[:, 5]
+            hist = torch.cat((hist[:, 1:], env.snap[:, None]), dim=1)
+
+        oob_cnt = (in_bands < 0.5).sum(dim=1).cpu().numpy()
+        fa = acts[:, 0].cpu().numpy()
+        n_p = b_sz // 2
+        both_pass = [bool(oob_cnt[2 * i] == 0 and oob_cnt[2 * i + 1] == 0) for i in range(n_p)]
+        v0_pair_diff = [float(abs(fa[2 * i, 0] - fa[2 * i + 1, 0])) for i in range(n_p)]
+        all_pair_diff = [float(np.abs(fa[2 * i] - fa[2 * i + 1]).max()) for i in range(n_p)]
+        return dict(
+            n_units=b_sz,
+            n_pairs=n_p,
+            pair_both_pass_rate=round(float(np.mean(both_pass)) if both_pass else 0.0, 4),
+            unit_pass_rate=round(float((oob_cnt == 0).mean()), 4),
+            oob_ticks_mean=round(float(oob_cnt.mean()), 4),
+            total_cost_J=round(float(costs.mean().item()), 6),
+            actual_valve_travel=round(float(travels.sum(dim=1).mean().item()), 5),
+            peak_abs_y=round(float(max_ys.max().item()), 6),
+            max_slew=round(float(max_slews.max().item()), 6),
+            v0_first_action_pair_diff=round(float(np.mean(v0_pair_diff)) if v0_pair_diff else 0.0, 9),
+            all_mv_first_action_pair_diff=round(float(np.mean(all_pair_diff)) if all_pair_diff else 0.0, 9),
+            v0_first_actions_sample=[round(float(x), 6) for x in fa[: min(4, b_sz), 0]],
+        )
+
+    @torch.no_grad()
+    def _eval_ref(plant: CrossLoopHeaderPlant, coordinate_header: bool) -> dict[str, Any]:
+        env = _copy.deepcopy(plant)
+        acts = _public_cross_loop_schedule(env, coordinate_header=coordinate_header)
+        b_sz = env.b
+        costs = torch.zeros((b_sz, steps), device=dev)
+        in_bands = torch.zeros((b_sz, steps), device=dev)
+        travels = torch.zeros((b_sz, steps), device=dev)
+        max_ys = torch.zeros((b_sz, steps), device=dev)
+        max_slews = torch.zeros((b_sz, steps), device=dev)
+        for t_i in range(steps):
+            c_t, m_t = env.step(acts[:, t_i])
+            costs[:, t_i] = c_t
+            max_ys[:, t_i] = m_t[:, 0]
+            travels[:, t_i] = m_t[:, 1]
+            in_bands[:, t_i] = m_t[:, 4]
+            max_slews[:, t_i] = m_t[:, 5]
+        oob_cnt = (in_bands < 0.5).sum(dim=1).cpu().numpy()
+        n_p = b_sz // 2
+        both_pass = [bool(oob_cnt[2 * i] == 0 and oob_cnt[2 * i + 1] == 0) for i in range(n_p)]
+        fa = acts[:, 0].cpu().numpy()
+        v0_d = [float(abs(fa[2 * i, 0] - fa[2 * i + 1, 0])) for i in range(n_p)]
+        return dict(
+            EVAL_REFERENCE_ONLY=True,
+            USES_PUBLIC_OBSERVATIONS_ONLY=True,
+            USES_TRUE_PLANT_PARAMS=False,
+            pair_both_pass_rate=round(float(np.mean(both_pass)) if both_pass else 0.0, 4),
+            unit_pass_rate=round(float((oob_cnt == 0).mean()), 4),
+            oob_ticks_mean=round(float(oob_cnt.mean()), 4),
+            total_cost_J=round(float(costs.mean().item()), 6),
+            actual_valve_travel=round(float(travels.sum(dim=1).mean().item()), 5),
+            peak_abs_y=round(float(max_ys.max().item()), 6),
+            max_slew=round(float(max_slews.max().item()), 6),
+            v0_first_action_pair_diff=round(float(np.mean(v0_d)) if v0_d else 0.0, 6),
+            q0_first_pos_pair=[round(float(0.20 * fa[0, 0]), 4), round(float(0.20 * fa[1, 0]), 4)] if b_sz >= 2 else [],
+        )
+
+    # 1. Exact #477 3-valve calibrated fixed regression (A: (2,9), B: (9,2), gains=(0.7, 0.1))
+    cal_specs = [
+        dict(lags=[2, 9], gains=[0.7, 0.1], f_dv=0.4, dt=2.0, step_amp=0.20),
+        dict(lags=[9, 2], gains=[0.7, 0.1], f_dv=0.4, dt=2.0, step_amp=0.20),
+    ]
+    cal_plant = CrossLoopHeaderPlant(net.cfg, case_specs=cal_specs, n_branches=2, steps=steps, device=dev)
+    cal_out = dict(
+        meta=dict(split_invariant_fixed_regression=True, public_unique_units=2, public_unique_pairs=1),
+        all_archive=_eval_plant(cal_plant, "all_archive"),
+        swapped_branch_archive=_eval_plant(cal_plant, "swapped_branch_archive"),
+        no_archive=_eval_plant(cal_plant, "no_archive"),
+        public_cross_loop_ref=_eval_ref(cal_plant, coordinate_header=True),
+        local_branch_only_ref=_eval_ref(cal_plant, coordinate_header=False),
+    )
+
+    # 2. Equal-gain symmetry control (g=(0.4, 0.4) -> master valve V0 MUST NOT flip!)
+    eq_specs = [
+        dict(lags=[2, 9], gains=[0.4, 0.4], f_dv=0.4, dt=2.0, step_amp=0.20),
+        dict(lags=[9, 2], gains=[0.4, 0.4], f_dv=0.4, dt=2.0, step_amp=0.20),
+    ]
+    eq_plant = CrossLoopHeaderPlant(net.cfg, case_specs=eq_specs, n_branches=2, steps=steps, device=dev)
+    eq_out = _eval_plant(eq_plant, "all_archive")
+
+    # 3. Unidentifiable control (archive pulse removed -> identical public inputs -> 0.0 action diff!)
+    unid_specs = [
+        dict(lags=[2, 9], gains=[0.7, 0.1], f_dv=0.4, dt=2.0, step_amp=0.20, include_archive_pulse=False),
+        dict(lags=[9, 2], gains=[0.7, 0.1], f_dv=0.4, dt=2.0, step_amp=0.20, include_archive_pulse=False),
+    ]
+    unid_plant = CrossLoopHeaderPlant(net.cfg, case_specs=unid_specs, n_branches=2, steps=steps, device=dev)
+    unid_ident = all(
+        torch.equal(t_x[0], t_x[1])
+        for t_x in (unid_plant.archive, unid_plant.hist, unid_plant.spec, unid_plant.prior, unid_plant.dt, unid_plant.snap)
+        if t_x is not None
+    )
+    unid_out = dict(exact_identical_public_inputs=unid_ident, **_eval_plant(unid_plant, "all_archive"))
+
+    # 4. Exact S_C x S_M label permutation equivariance check (swap branch 1 <-> branch 2)
+    with torch.no_grad():
+        perm_c = torch.tensor([0, 2, 1, 3], device=dev)
+        perm_m = torch.tensor([0, 2, 1], device=dev)
+        perm_all = torch.cat((perm_c, perm_m + cal_plant.c))
+        fi1 = fast_inputs(cal_plant.hist[:, -fast - 1 :], cal_plant.spec, cal_plant.c)[:, None]
+        u1 = net(cal_plant.hist, cal_plant.dt, cal_plant.prior, fi1, cal_plant.archive)[:, 0]
+        h_p = cal_plant.hist[:, :, perm_all]
+        s_p = cal_plant.spec[:, perm_all]
+        pr_p = cal_plant.prior[:, perm_c][:, :, perm_m]
+        arc_p = cal_plant.archive[:, :, :, perm_all] if cal_plant.archive is not None else None
+        fi2 = fast_inputs(h_p[:, -fast - 1 :], s_p, cal_plant.c)[:, None]
+        u2 = net(h_p, cal_plant.dt, pr_p, fi2, arc_p)[:, 0]
+        perm_err = float((u1[:, perm_m] - u2).abs().max().item())
+
+    # 5. Exact autograd path check: |d(u_0) / d(archive_edges[1:3])| on sparse physical graph
+    with torch.enable_grad():
+        h_g = cal_plant.hist[:1].detach()
+        dt_g = cal_plant.dt[:1].detach()
+        pr_g = cal_plant.prior[:1].detach()
+        sp_g = cal_plant.spec[:1].detach()
+        assert cal_plant.archive is not None
+        e_g = net.archive_edges(cal_plant.archive[:1], dt_g, pr_g).detach().requires_grad_(True)
+        ctx_g = net.context(h_g, dt_g, pr_g, e_g)
+        fi_g = fast_inputs(h_g[:, -fast - 1 :], sp_g, cal_plant.c)[:, None]
+        u_g = net.act(ctx_g, fi_g)[0, 0]
+        g0 = torch.autograd.grad(u_g[0], e_g, retain_graph=True)[0].abs()[0, 0]
+        g1 = torch.autograd.grad(u_g[1], e_g)[0].abs()[0, 0]
+        grad_audit = dict(
+            sparse_prior_preserved=bool(float(pr_g[0, 1:3, 0, 0].abs().max().item()) == 0.0),
+            u0_remote_archive_grad_max=float(g0[1:3].max().item()),
+            u0_own_header_grad_max=float(g0[0].max().item()),
+            u1_own_branch_grad_max=float(g1[1, 1].max().item()),
+            remote_path_open=bool(float(g0[1:3].max().item()) > 0.0),
+        )
+
+    # 6. Split-dependent randomized blind N-branch suite (dev: 3 branches, eval: 4 unseen branches!)
+    n_br_blind = 3 if split_norm == "dev" else 4
+    blind_specs: list[dict[str, Any]] = []
+    for i_p in range(max(2, int(n_pairs))):
+        g_strong = round(rng.uniform(0.50, 0.72), 3)
+        g_weak = round(rng.uniform(0.06, 0.14), 3)
+        g_mid = [round(rng.uniform(0.12, 0.24), 3) for _ in range(n_br_blind - 2)]
+        gains_b = [g_strong, g_weak] + g_mid
+        lf_b = 2 if (i_p % 2 == 0) else (3 if split_norm == "dev" else 4)
+        ls_b = rng.choice((8, 9, 10)) if split_norm == "dev" else rng.choice((7, 10, 11))
+        rest_lags = [ls_b + 2 * (j_r + 1) for j_r in range(n_br_blind - 2)]
+        sgn_b = 1.0 if (i_p % 2 == 0) else -1.0
+        amp_b = round(rng.uniform(0.14, 0.18), 3) * sgn_b
+        f_b = round(rng.uniform(0.25, 0.50), 3)
+        td_b = rng.randint(6, max(8, min(32, win // 3)))
+        slot_s = max(6, (win - 12) // (1 + n_br_blind))
+        v_ord = list(range(1 + n_br_blind))
+        rng.shuffle(v_ord)
+        vt_b = [0] * (1 + n_br_blind)
+        for pos_o, vj in enumerate(v_ord):
+            vt_b[vj] = win + 4 + pos_o * slot_s
+        common_b = dict(gains=gains_b, f_dv=f_b, dt=rng.choice((1.0, 2.0, 5.0)), step_amp=amp_b, d_pulse_t0=td_b, v_pulse_times=vt_b)
+        blind_specs.append(dict(lags=[lf_b, ls_b] + rest_lags, **common_b))
+        blind_specs.append(dict(lags=[ls_b, lf_b] + rest_lags, **common_b))
+    blind_plant = CrossLoopHeaderPlant(net.cfg, case_specs=blind_specs, n_branches=n_br_blind, steps=steps, device=dev)
+    blind_out = dict(
+        meta=dict(split_invariant_fixed_regression=False, n_branches=n_br_blind, n_pairs=len(blind_specs) // 2),
+        all_archive=_eval_plant(blind_plant, "all_archive"),
+        swapped_branch_archive=_eval_plant(blind_plant, "swapped_branch_archive"),
+        no_archive=_eval_plant(blind_plant, "no_archive"),
+        public_cross_loop_ref=_eval_ref(blind_plant, coordinate_header=True),
+        local_branch_only_ref=_eval_ref(blind_plant, coordinate_header=False),
+    )
+
+    return dict(
+        audit_version="m4-cross-loop-audit-v1",
+        cross_loop=str(getattr(net.cfg, "cross_loop", "none")),
+        archive_order=str(getattr(net.cfg, "archive_order", "none")),
+        dv_fast_path=bool(getattr(net.cfg, "dv_fast_path", False)),
+        split=split_norm,
+        seed_offset=int(seed_offset),
+        blind_seed=blind_seed,
+        steps=int(steps),
+        calibrated_3valve_fixed=cal_out,
+        equal_gain_symmetry_control=eq_out,
+        unidentifiable_no_archive=unid_out,
+        permutation_equivariance_max_err=round(perm_err, 9),
+        gradient_audit=grad_audit,
+        randomized_blind_n_branch=blind_out,
     )
