@@ -77,6 +77,7 @@ class M4Config:
     archive: int = 1
     r_dim: Optional[int] = None
     grad_ckpt: bool = False
+    dv_fast_path: bool = False
 
     def __post_init__(self) -> None:
         if self.size not in SIZES:
@@ -90,6 +91,8 @@ class M4Config:
                 raise ValueError(f"r_dim must be None or a positive int, got {self.r_dim!r}")
         if not isinstance(self.grad_ckpt, bool):
             raise ValueError(f"grad_ckpt must be a bool, got {self.grad_ckpt!r}")
+        if not isinstance(self.dv_fast_path, bool):
+            raise ValueError(f"dv_fast_path must be a bool, got {self.dv_fast_path!r}")
         if not (
             math.isfinite(self.deadband)
             and 0.0 <= self.deadband < 0.8
@@ -141,6 +144,13 @@ class M4Config:
             grad_ckpt = raw_gc
         else:
             raise ValueError(f"grad_ckpt must be a bool, got {raw_gc!r}")
+        raw_dv = data.get("dv_fast_path", False)
+        if raw_dv is None:
+            dv_fast_path = False
+        elif isinstance(raw_dv, bool):
+            dv_fast_path = raw_dv
+        else:
+            raise ValueError(f"dv_fast_path must be a bool, got {raw_dv!r}")
         return cls(
             size=str(data.get("size", cls.size)),
             window=int(data.get("window", cls.window)),
@@ -151,6 +161,7 @@ class M4Config:
             archive=int(data.get("archive", cls.archive)),
             r_dim=r_dim,
             grad_ckpt=grad_ckpt,
+            dv_fast_path=dv_fast_path,
         )
 
 
@@ -280,6 +291,24 @@ class DirectPolicy(nn.Module):
         nn.init.normal_(self.read.weight, std=0.012)
         nn.init.normal_(self.out[-1].weight, std=0.008)
 
+        # Optional narrow read-only DV feedforward fast path (#453):
+        # Keeps `prior[..., 0] = 0` strictly masked on controlled CV-MV edges (`ec`, `em`) while
+        # allowing read-only DV rows (`possible_link == 0`, `weight == 0`) to route fresh per-tick
+        # `(val, diff, ok, log1p(age))` signals into MVs across all `refresh` arrival phases
+        # with zero extra slow refreshes and zero batchmate coupling.
+        if cfg.dv_fast_path:
+            self.dv_edge: Optional[nn.Linear] = nn.Linear(r, r, bias=False)
+            self.dv_fast: Optional[nn.Sequential] = nn.Sequential(
+                nn.Linear(4, r),
+                nn.SiLU(),
+                nn.Linear(r, r),
+            )
+            nn.init.normal_(self.dv_fast[-1].weight, std=0.05)
+            nn.init.zeros_(self.dv_fast[-1].bias)
+        else:
+            self.dv_edge = None
+            self.dv_fast = None
+
     def archive_edges(
         self,
         archive: torch.Tensor,
@@ -314,8 +343,8 @@ class DirectPolicy(nn.Module):
         dt: torch.Tensor,
         prior: torch.Tensor,
         archive_edges: Optional[torch.Tensor] = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Compute slow context `(xc, xm, ec, em)` combining recent history and optional archive."""
+    ) -> tuple[torch.Tensor, ...]:
+        """Compute slow context `(xc, xm, ec, em[, em_dv])` combining recent history and optional archive."""
         xc, xm, gate = self.encode(hist, dt, prior)
         if archive_edges is not None and archive_edges.shape[1] > 0:
             cur_logit = self.recall(gate).float()
@@ -333,7 +362,15 @@ class DirectPolicy(nn.Module):
         mask = prior[..., 0].float()
         gc = mask / mask.sum(dim=-1, keepdim=True).clamp_min(1.0).sqrt()
         gm = mask / mask.sum(dim=-2, keepdim=True).clamp_min(1.0).sqrt()
-        return xc, xm, gate * gc[..., None].to(gate.dtype), gate * gm[..., None].to(gate.dtype)
+        ec = gate * gc[..., None].to(gate.dtype)
+        em = gate * gm[..., None].to(gate.dtype)
+        if self.dv_edge is None:
+            return xc, xm, ec, em
+        # Read-only DV rows have zero manipulation link from all MVs (`prior[..., 0].sum(-1) == 0`).
+        ro = (mask.sum(dim=-1) <= 0.5).float()
+        g_dv = ro / ro.sum(dim=-1, keepdim=True).clamp_min(1.0).sqrt()
+        em_dv = self.dv_edge(gate) * g_dv[:, :, None, None].to(gate.dtype)
+        return xc, xm, ec, em, em_dv
 
     def _edge_mlp(
         self,
@@ -421,7 +458,7 @@ class DirectPolicy(nn.Module):
 
     def act(
         self,
-        ctx: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+        ctx: tuple[torch.Tensor, ...],
         fast: torch.Tensor,
     ) -> torch.Tensor:
         """Stateless fast readout over `S` parallel ticks (or `S=1` online) -> `(B, S, M)` logits.
@@ -433,7 +470,11 @@ class DirectPolicy(nn.Module):
         """
         ac_type = fast.device.type if fast.device.type in ("cuda", "cpu", "xpu", "hpu", "mps") else "cpu"
         with torch.autocast(ac_type, enabled=False):
-            xc, xm, ec, em = (t.float() for t in ctx)
+            if len(ctx) == 5:
+                xc, xm, ec, em, em_dv = (t.float() for t in ctx)
+            else:
+                xc, xm, ec, em = (t.float() for t in ctx)
+                em_dv = None
             fast_f = fast.float()
             c = xc.shape[1]
             cv, mv = fast_f[:, :, :c], fast_f[:, :, c:]
@@ -445,6 +486,15 @@ class DirectPolicy(nn.Module):
             feedback = torch.einsum("bcmr,bsmr->bscr", ec, self.link(drive))
             msg = urge + local + self.mix(torch.cat((local, feedback), dim=-1))
             result = torch.einsum("bcmr,bscr->bsmr", em, msg)
+            if em_dv is not None and self.dv_fast is not None:
+                # Narrow read-only DV fast path (#453): gated strictly by sample validity (`ok`)
+                # and zero controlled tracking weight (`spec[..., 3] == 0`), so padded/stale/missing
+                # DV readings and controlled CVs contribute exact zero.
+                ok_dv = last[..., 3:4]
+                is_zero_w = (cv[..., -3:-2] <= 1e-6).float()
+                dv_in = torch.stack((last[..., 0], last[..., 1], last[..., 3], last[..., 4]), dim=-1)
+                dv_msg = self.dv_fast(dv_in) * ok_dv * is_zero_w
+                result = result + torch.einsum("bcmr,bscr->bsmr", em_dv, dv_msg)
             mu = self.read(result) + self.out(torch.cat((drive, result), dim=-1))
             return 2.5 * torch.tanh(mu[..., 0] / 2.5)
 

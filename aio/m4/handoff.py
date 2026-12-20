@@ -30,6 +30,7 @@ from aio.m4.core import DirectPolicy, F_REC, decode, fast_inputs, load_m4_actor
 
 _VALID_PRIOR_TRIPLES = frozenset({(0, 0, 1), (1, 0, 0), (1, -1, 1), (1, 1, 1)})
 _CV_KINDS = frozenset({"ref", "pv"})
+_DV_KINDS = frozenset({"pv"})
 _MV_KINDS = frozenset({"accepted", "actual", "requested_fraction", "authority", "ack"})
 
 
@@ -39,13 +40,13 @@ class Channel:
 
     name: str
     units: str
-    role: str                     # "cv", "direct", "sp"
+    role: str                     # "cv", "dv" (read-only measured disturbance), "direct", "sp"
     lo: float
     hi: float
     seconds_stale: float
     center: float                 # fixed engineering origin
     half: float                   # MV is always mapped to [-1, 1]
-    step: float                   # CV tolerance or max MV increment per nominal decision
+    step: float                   # CV/DV tolerance/scale or max MV increment per nominal decision
     weight: float = 1.0
     quantum: float = 0.0          # command grid {lo + k * quantum}; 0 disables quantization
     zone: bool = False            # CV only: True for zone/range control, False for point tracking (#442)
@@ -66,20 +67,28 @@ class Channel:
         if (
             not self.name
             or not self.units
-            or self.role not in ("cv", "direct", "sp")
+            or self.role not in ("cv", "dv", "direct", "sp")
             or not isinstance(self.zone, bool)
             or not all(map(math.isfinite, xs))
         ):
             raise ValueError(f"Invalid channel specification: {self!r}")
-        if self.role != "cv" and self.zone:
+        if self.role == "dv" and self.zone:
+            raise ValueError(f"DV channel cannot set zone=True: {self!r}")
+        if self.role in ("direct", "sp") and self.zone:
             raise ValueError(f"MV channel cannot set zone=True: {self!r}")
-        if not (
-            self.lo < self.hi
-            and min(self.step, self.half, self.weight, self.seconds_stale) > 0.0
-            and self.quantum >= 0.0
-        ):
-            raise ValueError(f"Invalid channel ranges: {self!r}")
-        if self.role != "cv" and (
+        if self.role == "dv":
+            if self.weight != 0.0:
+                raise ValueError(f"Read-only DV channel must set weight=0.0: {self!r}")
+            if not (self.lo < self.hi and min(self.step, self.half, self.seconds_stale) > 0.0 and self.quantum >= 0.0):
+                raise ValueError(f"Invalid DV channel ranges: {self!r}")
+        else:
+            if not (
+                self.lo < self.hi
+                and min(self.step, self.half, self.weight, self.seconds_stale) > 0.0
+                and self.quantum >= 0.0
+            ):
+                raise ValueError(f"Invalid channel ranges: {self!r}")
+        if self.role in ("direct", "sp") and (
             not math.isclose(self.lo, self.center - self.half, abs_tol=1e-8)
             or not math.isclose(self.hi, self.center + self.half, abs_tol=1e-8)
         ):
@@ -262,9 +271,10 @@ def _coerce_event(ev: Union[Event, Mapping[str, Any]]) -> Event:
 def _validate_event(e: Event, role: Mapping[str, str]) -> None:
     if e.tag not in role:
         raise ValueError(f"unknown signal: {e.tag!r}")
-    allowed = _CV_KINDS if role[e.tag] == "cv" else _MV_KINDS
+    r = role[e.tag]
+    allowed = _CV_KINDS if r == "cv" else (_DV_KINDS if r == "dv" else _MV_KINDS)
     if e.kind not in allowed:
-        raise ValueError(f"unknown signal kind {e.kind!r} for {e.tag!r} (role={role[e.tag]!r})")
+        raise ValueError(f"unknown signal kind {e.kind!r} for {e.tag!r} (role={r!r})")
     if not (math.isfinite(e.sample) and math.isfinite(e.arrival) and e.sample <= e.arrival):
         raise ValueError(f"bad clocks for event {e!r}")
 
@@ -275,10 +285,11 @@ def _canonical_state_key(key: Any, role: Mapping[str, str]) -> tuple[str, str]:
     tag, kind = key
     if tag not in role:
         raise ValueError(f"unknown signal: {tag!r}")
-    canon_kind = "actual" if (role[tag] != "cv" and kind == "achieved") else kind
-    allowed = _CV_KINDS if role[tag] == "cv" else _MV_KINDS
+    r = role[tag]
+    canon_kind = "actual" if (r in ("direct", "sp") and kind == "achieved") else kind
+    allowed = _CV_KINDS if r == "cv" else (_DV_KINDS if r == "dv" else _MV_KINDS)
     if canon_kind not in allowed:
-        raise ValueError(f"unknown signal kind {kind!r} for {tag!r} (role={role[tag]!r})")
+        raise ValueError(f"unknown signal kind {kind!r} for {tag!r} (role={r!r})")
     return (tag, canon_kind)
 
 
@@ -375,6 +386,13 @@ def _materialize_row(
             if not (ok and r and p.lo <= pv <= p.hi and p.lo <= ref <= p.hi):
                 issues.append(p.name + ":pv_ref")
             rows.append([p.norm(pv), ok * r, age, p.norm(ref), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        elif p.role == "dv":
+            # Read-only measured disturbance (#453): no setpoint/target, zero controlled error,
+            # and degrades cleanly to ok=0 if missing/stale/out-of-range without revoking MV authority.
+            pv, ok, age = read("pv", p.center)
+            ok_eff = float(bool(ok and p.lo <= pv <= p.hi))
+            val_n = p.norm(pv) if ok_eff > 0.5 else 0.0
+            rows.append([val_n, ok_eff, age, val_n, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
         else:
             q, ok, age = read("accepted", p.center)
             act, seen, _ = read("actual", q)
@@ -409,9 +427,10 @@ def manifest(raw: Mapping[str, Any]) -> tuple[list[Channel], int, float, torch.T
     """Validate a site manifest dictionary and build `(fields, nc, dt, spec, prior)`."""
     raw_fields = raw["fields"]
     fields = [x if isinstance(x, Channel) else Channel(**x) for x in raw_fields]
-    c = sum(p.role == "cv" for p in fields)
-    if not (0 < c < len(fields)) or any(p.role != "cv" for p in fields[:c]):
-        raise ValueError("CV then MV")
+    c = sum(p.role in ("cv", "dv") for p in fields)
+    n_cv = sum(p.role == "cv" for p in fields)
+    if not (0 < n_cv and c < len(fields)) or any(p.role not in ("cv", "dv") for p in fields[:c]):
+        raise ValueError("CV/DV then MV")
     if len(set(p.name for p in fields)) != len(fields):
         raise ValueError("duplicate tag")
     dt_val = raw.get("dt")
@@ -423,6 +442,9 @@ def manifest(raw: Mapping[str, Any]) -> tuple[list[Channel], int, float, torch.T
     for v in prior.reshape(-1, 3).tolist():
         if tuple(v) not in _VALID_PRIOR_TRIPLES:
             raise ValueError("edge values")
+    for i, p in enumerate(fields[:c]):
+        if p.role == "dv" and bool((prior[i, :, 0] > 0.5).any().item()):
+            raise ValueError(f"Read-only DV channel {p.name!r} cannot have possible_link=1")
     spec = torch.tensor(
         [
             [
@@ -585,6 +607,10 @@ def _inspect_row_issues(
         age_tol = 1e-6 * max(1.0, p.seconds_stale)
         age = r[2]
         age_ok = math.isfinite(age) and (-age_tol <= age <= p.seconds_stale + age_tol)
+        if i < nc and p.role == "dv":
+            # Read-only DV (#453): optional feedforward signal; stale/missing DV sets ok=0
+            # without triggering a controlled-CV pv_ref shutdown.
+            continue
         if i < nc:
             pv_n, ok_f, ref_n = r[0], r[1], r[3]
             pv = p.center + pv_n * p.half
@@ -661,6 +687,22 @@ def _apply_bare_row_to_state(
         age_ok = math.isfinite(age) and (-age_tol <= age <= p.seconds_stale + age_tol)
         t_sample = min(t_now, t_now - max(0.0, age)) if math.isfinite(age) else t_now
 
+        if i < nc and p.role == "dv":
+            pv_n, ok_f = float(r[0]), float(r[1])
+            pv = p.center + pv_n * p.half
+            pv_in = math.isfinite(pv) and (p.lo - tol <= pv <= p.hi + tol)
+            pv_key = (p.name, "pv")
+            pv_trusted = complete_state or (pv_key in verified_keys)
+            prev_pv = latest.get(pv_key)
+            if ok_f != 1.0 or not age_ok or not pv_in:
+                if not pv_trusted:
+                    latest[pv_key] = Event(p.name, "pv", t_now, t_now, pv, False)
+                    unverified.discard(pv_key)
+            elif pv_key not in verified_keys:
+                if prev_pv is None or t_sample > prev_pv.sample + sample_tol:
+                    latest[pv_key] = Event(p.name, "pv", t_sample, t_now, pv, True)
+                    unverified.discard(pv_key)
+            continue
         if i < nc:
             pv_n, ok_f, ref_n = float(r[0]), float(r[1]), float(r[3])
             pv = p.center + pv_n * p.half

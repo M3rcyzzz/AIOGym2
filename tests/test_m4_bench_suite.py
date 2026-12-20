@@ -1325,4 +1325,115 @@ def test_issue_452_paired_sign_per_side_gating_and_symmetry_audit(tmp_path: Path
     assert "pair_sign_recent" in ss_rep["cases"]
 
 
+def test_issue_453_dv_fast_path_all_8_phases_batch_independence_and_handoff_dv() -> None:
+    """#453: verify narrow read-only DV fast path restores tick-0 DV reachability across all 8
+    arrival phases (physical & normalized), maintains strict batchmate independence, blocks
+    stale/missing DV leakage, preserves prior[..., 0] = 0, and supports handoff role='dv'.
+    """
+    import pytest
+    from aio.m4.core import DirectPolicy, M4Config
+    from aio.m4.eval_envs import dv_phase_audit
+    from aio.m4.handoff import AIO, Channel, Event, manifest
+
+    # 1) Original dv_fast_path=False reproduces exact #453 7/8 blind phases (only phase 0 non-zero)
+    torch.manual_seed(871)
+    net_off = DirectPolicy(M4Config(size="tiny", window=128, patch=8, refresh=8, fast=5, deadband=0.0, dv_fast_path=False)).eval()
+    aud_off = dv_phase_audit(net_off, units="physical", ticks=16)
+    assert aud_off["n_nonzero_phases"] == 1
+    assert all(r["instant_action_gap"] == 0.0 for r in aud_off["per_phase"] if r["phase"] != 0)
+
+    # 2) Narrow read-only DV fast path restores immediate tick-0 DV reachability on ALL 8 phases
+    for units in ("physical", "normalized"):
+        torch.manual_seed(871)
+        net_on = DirectPolicy(M4Config(size="tiny", window=128, patch=8, refresh=8, fast=5, deadband=0.0, dv_fast_path=True)).eval()
+        aud_on = dv_phase_audit(net_on, units=units, ticks=16)
+        assert aud_on["n_nonzero_phases"] == 8, f"Expected 8/8 nonzero phases for {units}, got {aud_on}"
+        assert all(r["instant_action_gap"] > 1e-6 for r in aud_on["per_phase"])
+        assert aud_on["batchmate_max_abs_diff"] <= 1e-6
+        assert aud_on["invalid_dv_action_gap"] == 0.0
+
+    # 3) M4Config round-trip backward compatibility (missing dv_fast_path defaults to False)
+    cfg_old = M4Config.from_dict(dict(size="tiny", window=32, patch=8, refresh=8, fast=5, archive=1))
+    assert cfg_old.dv_fast_path is False
+    cfg_new = M4Config.from_dict(dict(size="tiny", window=32, patch=8, refresh=8, fast=5, archive=1, dv_fast_path=True))
+    assert cfg_new.dv_fast_path is True
+
+    # 4) Handoff Channel(role='dv'): read-only, weight=0.0, possible_link=0, no ref, degrades gracefully
+    with pytest.raises(ValueError, match="weight=0.0"):
+        Channel(name="DV1", units="t/h", role="dv", lo=0.0, hi=100.0, seconds_stale=30.0, center=50.0, half=50.0, step=5.0, weight=1.0)
+    with pytest.raises(ValueError, match="zone=True"):
+        Channel(name="DV1", units="t/h", role="dv", lo=0.0, hi=100.0, seconds_stale=30.0, center=50.0, half=50.0, step=5.0, weight=0.0, zone=True)
+
+    cv = Channel(name="CV1", units="C", role="cv", lo=0.0, hi=100.0, seconds_stale=30.0, center=50.0, half=50.0, step=2.0, weight=1.0)
+    dv = Channel(name="DV1", units="t/h", role="dv", lo=0.0, hi=100.0, seconds_stale=30.0, center=50.0, half=50.0, step=5.0, weight=0.0)
+    mv = Channel(name="MV1", units="%", role="direct", lo=0.0, hi=100.0, seconds_stale=30.0, center=50.0, half=50.0, step=5.0, weight=0.02)
+
+    # Reject possible_link=1 on DV row
+    with pytest.raises(ValueError, match="possible_link=1"):
+        manifest(dict(revision="r1", dt=10.0, fields=[cv, dv, mv], edges=[[[1, 1, 1]], [[1, 1, 1]]]))
+
+    site = dict(revision="r1", dt=10.0, fields=[cv, dv, mv], edges=[[[1, 1, 1]], [[0, 0, 1]]])
+    fields, nc, dt_f, spec, prior = manifest(site)
+    assert nc == 2
+    assert float(spec[1, 3].item()) == 0.0
+    assert float(prior[1, 0, 0].item()) == 0.0
+
+    # Between slow refreshes (tick 1 of refresh=8), a fresh DV1 reading changes Session action immediately!
+    torch.manual_seed(871)
+    net_h = DirectPolicy(M4Config(size="tiny", window=32, patch=8, refresh=8, fast=5, archive=0, deadband=0.0, dv_fast_path=True)).eval()
+    base_events: list[Event] = []
+    for k in range(33):
+        t_s = float(k * 10.0)
+        base_events.extend(
+            [
+                Event("CV1", "pv", t_s, t_s, 50.0, True),
+                Event("CV1", "ref", t_s, t_s, 50.0, True),
+                Event("DV1", "pv", t_s, t_s, 50.0, True),
+                Event("MV1", "accepted", t_s, t_s, 50.0, True),
+                Event("MV1", "actual", t_s, t_s, 50.0, True),
+                Event("MV1", "requested_fraction", t_s, t_s, 0.0, True),
+                Event("MV1", "authority", t_s, t_s, 1.0, True),
+                Event("MV1", "ack", t_s, t_s, 1.0, True),
+            ]
+        )
+    s_pos = AIO(net_h)
+    s_neg = AIO(net_h)
+    s_pos.initialize(site_manifest=site, history_events=base_events, start=0.0, n_ticks=33)
+    s_neg.initialize(site_manifest=site, history_events=base_events, start=0.0, n_ticks=33)
+    # Tick 0 builds slow context (refresh=8); tick 1 (off-refresh phase!) delivers opposing DV readings
+    assert s_pos.act(None)["status"] == "SHADOW"
+    assert s_neg.act(None)["status"] == "SHADOW"
+    t_next = 330.0
+    common = [
+        Event("CV1", "pv", t_next, t_next, 50.0, True),
+        Event("CV1", "ref", t_next, t_next, 50.0, True),
+        Event("MV1", "accepted", t_next, t_next, 50.0, True),
+        Event("MV1", "actual", t_next, t_next, 50.0, True),
+        Event("MV1", "requested_fraction", t_next, t_next, 0.0, True),
+        Event("MV1", "authority", t_next, t_next, 1.0, True),
+        Event("MV1", "ack", t_next, t_next, 1.0, True),
+    ]
+    r_pos = s_pos.act(common + [Event("DV1", "pv", t_next, t_next, 75.0, True)], now_s=t_next)
+    r_neg = s_neg.act(common + [Event("DV1", "pv", t_next, t_next, 25.0, True)], now_s=t_next)
+    assert r_pos["status"] == "SHADOW" and r_neg["status"] == "SHADOW"
+    assert abs(r_pos["fraction"][0] - r_neg["fraction"][0]) > 1e-6
+
+    # Missing/stale DV1 degrades gracefully (does NOT block CV1/MV1 control authority!)
+    t_stale = 340.0
+    r_miss = s_pos.act(
+        [
+            Event("CV1", "pv", t_stale, t_stale, 50.0, True),
+            Event("CV1", "ref", t_stale, t_stale, 50.0, True),
+            Event("DV1", "pv", t_stale, t_stale, 75.0, False),
+            Event("MV1", "accepted", t_stale, t_stale, 50.0, True),
+            Event("MV1", "actual", t_stale, t_stale, 50.0, True),
+            Event("MV1", "requested_fraction", t_stale, t_stale, 0.0, True),
+            Event("MV1", "authority", t_stale, t_stale, 1.0, True),
+            Event("MV1", "ack", t_stale, t_stale, 1.0, True),
+        ],
+        now_s=t_stale,
+    )
+    assert r_miss["status"] == "SHADOW"
+
+
 
