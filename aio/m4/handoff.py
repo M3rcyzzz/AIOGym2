@@ -1235,14 +1235,24 @@ class AIO:
     ) -> dict[str, Any]:
         """Compute one read-only shadow action (or `NO_ACTION`) at the current decision tick.
 
-        Clock and idempotency contract:
+        Clock, idempotency, and fixed-grid contract (#419, #457, #468):
           - Backward clocks (`now_s < last_now_s`) return `NO_ACTION` (`clock:backward`)
             WITHOUT advancing `tick` or mutating history, latest events, or cached decision.
           - `act(None)` or `act(None, now_s=last_now_s)` (with `state=None`): evaluates and caches
             the initialized frame on the very first call after `initialize()`, and thereafter
             idempotently returns the cached decision WITHOUT advancing `tick` or altering reasons.
-          - `act(None, now_s=t)` with `t > last_now_s`: advances the clock identically to
-            `act([], now_s=t)`, recomputing every signal's age against `t`.
+          - Same-tick Event/row calls (`now_s == last_now_s`): exact duplicate packets (e.g.
+            OPC UA retransmission) are strictly idempotent (zero history shift, zero `tick`
+            increment, identical cached decision). New same-tick revisions (e.g. authority
+            revocation, bad quality, ack revision, or split-channel packets) update ONLY the
+            current row in place and re-verify safety/proposals without shifting past history
+            or incrementing `tick`. Late older samples (`sample < latest.sample`) never
+            backfill past rows.
+          - Missed-callback gaps (`now_s - last_now_s >= 1.5 * dt`, bounded by `max(2*window, 256)`
+            ticks): advances intermediate missing grid slots causally along `last_now_s + k*dt`
+            using ONLY events with `arrival <= t_mid` (matching `asof()` bit-for-bit, preserving
+            refresh phase without emitting retroactive actions). Gaps beyond the bound return
+            `NO_ACTION` (`clock:gap_exceeded`) without mutating state.
           - Direct tensor/array rows enforce the same physical-range, finiteness, validity,
             staleness, ack, and authority checks as raw `Event` inputs. Supply `state` (from
             `asof(..., return_state=True)`) alongside a tensor row to preserve exact per-signal
@@ -1272,6 +1282,7 @@ class AIO:
                 return {"status": "NO_ACTION", "reason": ["clock:backward"]}
 
         n_ch = len(self._fields)
+        same_tick_inplace = False
         if observation is None and state is None and (now_val is None or clock_same):
             if self._last_decision is not None:
                 return _copy_decision(self._last_decision)
@@ -1337,7 +1348,17 @@ class AIO:
                         row_clean[i_dv, 1] = 0.0
                         row_clean[i_dv, 3] = 0.0
 
-            self._hist = torch.cat((self._hist[:, 1:], row_clean[None, None]), dim=1)
+            if clock_same:
+                if self._tick > 0 and torch.equal(self._hist[0, -1], row_clean) and issues == self._last_issues and self._last_decision is not None:
+                    self._latest = new_latest
+                    self._unverified = new_unverified
+                    return _copy_decision(self._last_decision)
+                hist_upd = self._hist.clone()
+                hist_upd[0, -1] = row_clean
+                self._hist = hist_upd
+                same_tick_inplace = self._tick > 0
+            else:
+                self._hist = torch.cat((self._hist[:, 1:], row_clean[None, None]), dim=1)
             self._latest = new_latest
             self._unverified = new_unverified
             self._last_now_s = t_now
@@ -1348,37 +1369,106 @@ class AIO:
             coerced = [_coerce_event(e) for e in events_in]
             for e in coerced:
                 _validate_event(e, self._role)
+            ordered = sorted(coerced, key=lambda o: o.arrival)
             new_latest = dict(self._latest)
             new_unverified = set(self._unverified)
-            if state is not None:
-                state_events, state_unv, _ = _coerce_signal_state(state, self._role, t_now)
-                for ev in state_events.values():
+
+            if clock_same:
+                if state is not None:
+                    state_events, state_unv, _ = _coerce_signal_state(state, self._role, t_now)
+                    for ev in state_events.values():
+                        _merge_event(new_latest, new_unverified, ev)
+                    for k in state_unv:
+                        if k not in new_latest:
+                            new_unverified.add(k)
+                for e in ordered:
+                    if e.arrival <= t_now:
+                        _merge_event(new_latest, new_unverified, e)
+                rows, issues_raw = _materialize_row(self._fields, new_latest, t_now, self._dt)
+                if new_unverified:
+                    issues_raw.extend(_unverified_issues(new_unverified))
+                issues = sorted(set(issues_raw))
+                row_t = torch.tensor(rows, device=self.device, dtype=torch.float32)
+                if not torch.isfinite(row_t).all():
+                    raise ValueError("nonfinite")
+                if self._tick > 0:
+                    if torch.equal(self._hist[0, -1], row_t) and issues == self._last_issues and self._last_decision is not None:
+                        self._latest = new_latest
+                        self._unverified = new_unverified
+                        return _copy_decision(self._last_decision)
+                    same_tick_inplace = True
+                hist_upd = self._hist.clone()
+                hist_upd[0, -1] = row_t
+                self._hist = hist_upd
+                self._latest = new_latest
+                self._unverified = new_unverified
+                self._last_now_s = t_now
+                self._last_issues = list(issues)
+            else:
+                gap_s = t_now - self._last_now_s
+                n_steps = 1 if gap_s < 1.5 * self._dt else max(2, int(round(gap_s / self._dt)))
+                max_gap = max(2 * int(self.cfg.window), 256)
+                if n_steps > max_gap:
+                    return {"status": "NO_ACTION", "reason": ["clock:gap_exceeded"]}
+
+                # Validate explicit `state` upfront before advancing any intermediate grid slots.
+                state_events_final: dict[tuple[str, str], Event] = {}
+                state_unv_final: set[tuple[str, str]] = set()
+                if state is not None:
+                    state_events_final, state_unv_final, _ = _coerce_signal_state(state, self._role, t_now)
+
+                hist_cur = self._hist
+                ctx_cur = self._ctx
+                tick_cur = self._tick
+                cursor = 0
+                # Advance missed intermediate grid slots strictly causally (arrival <= t_mid),
+                # matching `asof()` and preserving context refresh phase without emitting past actions (#468).
+                for step_i in range(1, n_steps):
+                    t_mid = self._last_now_s + float(step_i) * self._dt
+                    while cursor < len(ordered) and ordered[cursor].arrival <= t_mid:
+                        _merge_event(new_latest, new_unverified, ordered[cursor])
+                        cursor += 1
+                    mid_rows, _ = _materialize_row(self._fields, new_latest, t_mid, self._dt)
+                    mid_t = torch.tensor(mid_rows, device=self.device, dtype=torch.float32)
+                    if not torch.isfinite(mid_t).all():
+                        raise ValueError("nonfinite")
+                    hist_cur = torch.cat((hist_cur[:, 1:], mid_t[None, None]), dim=1)
+                    if ctx_cur is None or (tick_cur % self.cfg.refresh == 0):
+                        ctx_cur = self.net.context(hist_cur, self._dt_t, self._prior_t, self._archive_edges)
+                    tick_cur += 1
+
+                for ev in state_events_final.values():
                     _merge_event(new_latest, new_unverified, ev)
-                for k in state_unv:
+                for k in state_unv_final:
                     if k not in new_latest:
                         new_unverified.add(k)
-            for e in sorted(coerced, key=lambda o: o.arrival):
-                if e.arrival <= t_now:
-                    _merge_event(new_latest, new_unverified, e)
-            rows, issues = _materialize_row(self._fields, new_latest, t_now, self._dt)
-            if new_unverified:
-                issues.extend(_unverified_issues(new_unverified))
-            row_t = torch.tensor(rows, device=self.device, dtype=torch.float32)
-            if not torch.isfinite(row_t).all():
-                raise ValueError("nonfinite")
-            self._hist = torch.cat((self._hist[:, 1:], row_t[None, None]), dim=1)
-            self._latest = new_latest
-            self._unverified = new_unverified
-            self._last_now_s = t_now
-            self._last_issues = sorted(set(issues))
-            issues = list(self._last_issues)
+                while cursor < len(ordered) and ordered[cursor].arrival <= t_now:
+                    _merge_event(new_latest, new_unverified, ordered[cursor])
+                    cursor += 1
 
-        if self._ctx is None or (self._tick % self.cfg.refresh == 0):
+                rows, issues_raw = _materialize_row(self._fields, new_latest, t_now, self._dt)
+                if new_unverified:
+                    issues_raw.extend(_unverified_issues(new_unverified))
+                issues = sorted(set(issues_raw))
+                row_t = torch.tensor(rows, device=self.device, dtype=torch.float32)
+                if not torch.isfinite(row_t).all():
+                    raise ValueError("nonfinite")
+                self._hist = torch.cat((hist_cur[:, 1:], row_t[None, None]), dim=1)
+                self._ctx = ctx_cur
+                self._tick = tick_cur
+                self._latest = new_latest
+                self._unverified = new_unverified
+                self._last_now_s = t_now
+                self._last_issues = list(issues)
+
+        eff_tick = (self._tick - 1) if same_tick_inplace else self._tick
+        if self._ctx is None or (eff_tick % self.cfg.refresh == 0):
             self._ctx = self.net.context(self._hist, self._dt_t, self._prior_t, self._archive_edges)
         fast = fast_inputs(self._hist[:, -self.cfg.fast - 1 :], self._spec_t, self._nc)
         mu = self.net.act(self._ctx, fast[:, None])[:, 0]
         action_row = decode(mu, self.cfg.deadband)[0].detach().cpu().tolist()
-        self._tick += 1
+        if not same_tick_inplace:
+            self._tick += 1
 
         decision = _evaluate_shadow_gate(self._fields, self._nc, self._hist[0, -1], action_row, issues)
         self._last_decision = _copy_decision(decision)

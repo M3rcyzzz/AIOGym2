@@ -1943,6 +1943,118 @@ def test_issues_465_466_467_shortcut_free_rig_split_pipe_and_paired_v43_ff(tmp_p
     assert hs["n_last4_reachable"] <= hs["n_total"]
 
 
+def test_issue_468_handoff_idempotent_retransmit_missed_callbacks_and_same_tick_revocation() -> None:
+    """#468: verify AIO.act matches canonical asof() with 0 tensor mismatch and 0.0 action delta under:
+    (1) duplicate packet retransmission at identical now_s/sample/arrival,
+    (2) missed timer callbacks across multi-tick gaps (preserving refresh phase & causal arrival <= t_mid),
+    (3) same-tick authority revocation / bad-quality revision (immediate NO_ACTION without shifting history),
+    (4) late older sample arrival (never backfills past rows),
+    (5) bounded long-outage rejection (`clock:gap_exceeded`) without mutating state.
+    """
+    from aio.m4.core import DirectPolicy, M4Config
+    from aio.m4.handoff import AIO, Channel, Event, asof, manifest
+
+    torch.manual_seed(871)
+    cfg = M4Config(size="tiny", window=32, patch=8, refresh=8, fast=5, archive=2, deadband=0.0)
+    net = DirectPolicy(cfg).eval()
+    site = dict(
+        revision="exchanger-tclab-468",
+        dt=1.0,
+        edges=[[[1, 1, 1], [1, 1, 1]], [[1, 1, 1], [1, 1, 1]]],
+        fields=[
+            Channel("T1", "C", "cv", 0.0, 100.0, 30.0, 50.0, 50.0, 5.0),
+            Channel("T2", "C", "cv", 0.0, 100.0, 30.0, 50.0, 50.0, 5.0),
+            Channel("Q1", "pct", "direct", 0.0, 100.0, 30.0, 50.0, 50.0, 5.0),
+            Channel("Q2", "pct", "direct", 0.0, 100.0, 30.0, 50.0, 50.0, 5.0),
+        ],
+    )
+    fields, c, _, _, _ = manifest(site)
+    cut = (1 + cfg.archive) * cfg.window + 1  # 97 ticks
+
+    def _obs(k: int) -> list[Event]:
+        evs: list[Event] = []
+        for j, p in enumerate(fields[:c]):
+            v = 45.0 + 3.0 * math.sin(0.11 * k + j)
+            evs.extend([Event(p.name, "pv", float(k), float(k), v), Event(p.name, "ref", float(k), float(k), 50.0)])
+        for j, p in enumerate(fields[c:]):
+            q = 40.0 + 4.0 * math.cos(0.09 * (k - 1) + j)
+            evs.extend(
+                [
+                    Event(p.name, "accepted", float(k - 1), float(k), q),
+                    Event(p.name, "requested_fraction", float(k - 1), float(k), 0.1),
+                    Event(p.name, "authority", float(k), float(k), 1.0),
+                    Event(p.name, "ack", float(k), float(k), 1.0),
+                ]
+            )
+        return evs
+
+    hist = [e for k in range(1, cut + 1) for e in _obs(k)]
+
+    def _run_mode(mode: str) -> tuple[torch.Tensor, torch.Tensor, int, torch.Tensor]:
+        sess = AIO(net)
+        sess.initialize(site, hist, start=1.0, n_ticks=cut)
+        sess.act(None)
+        all_evs = list(hist)
+        trace: list[list[float]] = []
+        for n in range(1, 9):
+            k = cut + n
+            if n in (2, 3, 4, 5) and mode in ("slots", "missing"):
+                if mode == "slots":
+                    sess.act([], now_s=float(k))
+                continue
+            ev_k = _obs(k)
+            all_evs.extend(ev_k)
+            if n == 1 and mode == "dup":
+                sess.act(ev_k, now_s=float(k))
+                all_evs.extend(ev_k)
+            out = sess.act(ev_k, now_s=float(k))
+            assert out["status"] == "SHADOW"
+            trace.append(list(out["fraction"]))
+        grid, _ = asof(site, all_evs, 1.0, cut + 8)
+        assert sess._hist is not None
+        return grid, torch.tensor(trace, dtype=torch.float64), sess.tick, sess._hist[0].clone()
+
+    g_once, tr_once, tk_once, h_once = _run_mode("once")
+    g_dup, tr_dup, tk_dup, h_dup = _run_mode("dup")
+    g_slots, tr_slots, tk_slots, h_slots = _run_mode("slots")
+    g_miss, tr_miss, tk_miss, h_miss = _run_mode("missing")
+
+    # 1 & 2: EXACT 0 tensor mismatch vs canonical asof(), identical tick=9, and EXACT 0.0 action delta!
+    assert tk_once == tk_dup == tk_slots == tk_miss == 9
+    assert torch.equal(g_once, g_dup) and torch.equal(g_slots, g_miss)
+    assert torch.equal(h_once, g_once[-cfg.window - 1 :])
+    assert torch.equal(h_dup, g_dup[-cfg.window - 1 :])
+    assert torch.equal(h_slots, g_slots[-cfg.window - 1 :])
+    assert torch.equal(h_miss, g_miss[-cfg.window - 1 :])
+    assert float((tr_once - tr_dup).abs().max().item()) == 0.0
+    assert float((tr_slots - tr_miss).abs().max().item()) == 0.0
+
+    # 3: Same-tick authority revocation MUST immediately re-verify -> NO_ACTION without shifting history or tick!
+    sess_r = AIO(net)
+    sess_r.initialize(site, hist, start=1.0, n_ticks=cut)
+    sess_r.act(None)
+    k1 = cut + 1
+    out1 = sess_r.act(_obs(k1), now_s=float(k1))
+    assert out1["status"] == "SHADOW" and sess_r.tick == 2
+    past_before = sess_r._hist[:, :-1].clone()
+    out_rev = sess_r.act([Event("Q1", "authority", float(k1), float(k1), 0.0)], now_s=float(k1))
+    assert out_rev["status"] == "NO_ACTION"
+    assert sess_r.tick == 2  # same tick, NOT incremented!
+    assert torch.equal(sess_r._hist[:, :-1], past_before)  # past rows immutable!
+
+    # 4: Late older sample MUST NOT backfill past rows or overwrite newer state!
+    out_late_old = sess_r.act([Event("Q1", "authority", float(k1 - 2), float(k1), 1.0)], now_s=float(k1))
+    assert out_late_old["status"] == "NO_ACTION"
+    assert sess_r.tick == 2
+    assert torch.equal(sess_r._hist[:, :-1], past_before)
+
+    # 5: Long outage gap beyond max_gap cleanly returns clock:gap_exceeded without mutating state!
+    out_gap = sess_r.act([], now_s=float(k1 + 5000))
+    assert out_gap == {"status": "NO_ACTION", "reason": ["clock:gap_exceeded"]}
+    assert sess_r.tick == 2
+
+
+
 
 
 
