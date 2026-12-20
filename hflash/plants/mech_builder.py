@@ -336,6 +336,7 @@ class MechGroup:
         valve_cfg: Optional[dict[str, float]] = None,
         canonical_order: bool = False,
         add_delay: bool = True,
+        dv_delay_max: int = 0,
         fast_train: bool = False,
     ) -> "MechGroup":
         NCV, NMV, ND, NQ, NDQ, NU = PR.sizes_of(dims)
@@ -415,6 +416,14 @@ class MechGroup:
             t["din"] = torch.where(ismv, (r.u(k, nw) * (dmax_e[:, None] + 1.0)).floor().clamp(0, DMAX), torch.zeros(k, nw, dtype=F)).long()
         else:
             t["din"] = torch.zeros(k, nw, dtype=torch.long)
+        if int(dv_delay_max) > 0:
+            # Opt-in independent upstream DV transport deadtime (#462); uses a forked RNG so
+            # default dv_delay_max=0 is 100% bit-identical to frozen Hflash packs.
+            r_dv = r.fork()
+            dv_cap = min(int(dv_delay_max), int(DMAX))
+            is_dv = (~ismv) & (chan >= NMV) & (chan < NMV + ND)
+            dv_din = (r_dv.u(k, nw) * float(dv_cap + 1)).floor().clamp(0, dv_cap).long()
+            t["din"] = torch.where(is_dv, dv_din, t["din"])
         return cls(M, t, dims, valve_cfg=valve_cfg, canonical_order=canonical_order, fast_train=fast_train)
 
     def view(self, idx: torch.Tensor) -> "MechGroup":
@@ -1575,6 +1584,7 @@ def build_mech(
     valve_cfg: Optional[dict[str, float]] = None,
     canonical_order: bool = False,
     add_delay: bool = True,
+    dv_delay_max: int = 0,
     stratified: bool = False,
     actuator_fault_prob: float = 0.0,
     faults_prob: float = 0.0,
@@ -1635,6 +1645,7 @@ def build_mech(
             valve_cfg=valve_cfg,
             canonical_order=canonical_order,
             add_delay=add_delay,
+            dv_delay_max=dv_delay_max,
             fast_train=fast_train,
         )
         tl: dict[str, Any] = {}

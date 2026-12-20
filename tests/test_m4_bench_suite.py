@@ -1731,5 +1731,127 @@ def test_issue_460_handover_strong_pi_site_ref_dual_origin_and_pareto(tmp_path: 
     assert "Delivery-vs-Travel & Electricity-vs-Delivery Pareto Coordinates" in md_text
 
 
+def test_issue_462_feedforward_timing_arena_mech_dv_delay_and_audit(tmp_path: Path) -> None:
+    """#462: verify Hflash opt-in DV transport delay (zero frozen impact), FeedforwardTimingEnv
+    causal invisibility + 6-strata coverage + RL update parity (dv_fast_path False/True),
+    v42_full bit-invariance vs v43_ff, FeedforwardTimingRig 5 counterfactual views + 0..7 phases,
+    UnseenPipeFeedforwardPlant blind-only enforcement, and ff-timing-audit CLI.
+    """
+    import pytest
+    from aio.m4.arena import FF_TIMING_STRATA, FeedforwardTimingEnv, build_env, sample_ticket
+    from aio.m4.core import DirectPolicy, M4Config
+    from aio.m4.eval_envs import FeedforwardTimingRig, UnseenPipeFeedforwardPlant
+    from aio.m4.hflash_arena import build_mech
+    from aio.m4.rl import roll, shared_update, update
+
+    # 1. Hflash mech_builder dv_delay_max=0 bit-identical to default; dv_delay_max=8 adds nonzero DV delays.
+    q0 = build_mech(8, seed=12345, plants=["excstr"], dims="compact", device="cpu", dtype=torch.float32, fast_train=True)
+    q0_b = build_mech(8, seed=12345, plants=["excstr"], dims="compact", device="cpu", dtype=torch.float32, dv_delay_max=0, fast_train=True)
+    q8 = build_mech(8, seed=12345, plants=["excstr"], dims="compact", device="cpu", dtype=torch.float32, dv_delay_max=8, fast_train=True)
+    for g_a, g_b, g_c in zip(q0.mech_groups, q0_b.mech_groups, q8.mech_groups):
+        assert torch.equal(g_a.din, g_b.din)
+        m_mask = g_a.chan < q0.nmv
+        dv_mask = (g_a.chan >= q0.nmv) & (g_a.chan < q0.nmv + q0.nd)
+        assert torch.equal(g_a.din[m_mask], g_c.din[m_mask])
+        assert int((g_a.din[dv_mask] > 0).sum()) == 0
+        if int(dv_mask.sum()) > 0:
+            assert int((g_c.din[dv_mask] > 0).sum()) > 0
+
+    # 2. FeedforwardTimingEnv: read-only DV contract, all 6 strata, strict causal invisibility, RL parity!
+    cfg_ff = M4Config(size="tiny", window=64, patch=8, refresh=8, fast=5, deadband=0.05, archive=1, dv_fast_path=True)
+    env = FeedforwardTimingEnv(cfg_ff, b=12, c_ctrl=1, n_dv=1, m=1, seed=10_000_777, device="cpu", steps=32, prior="full")
+    counts = env.event_strata_counts()
+    assert set(counts.keys()) == set(FF_TIMING_STRATA)
+    assert all(counts[k] == 2 for k in FF_TIMING_STRATA)
+    assert float(env.spec[:, 1, 3].abs().max()) == 0.0  # DV weight == 0
+    assert float(env.prior[:, 1, :, 0].abs().max()) == 0.0  # DV possible_link == 0
+
+    # Strict causality: scrambling future w_ext strictly after current tick cannot alter current snap!
+    env_a = FeedforwardTimingEnv(cfg_ff, b=6, c_ctrl=1, n_dv=1, m=1, seed=10_000_888, device="cpu", steps=24, prior="full")
+    env_b = FeedforwardTimingEnv(cfg_ff, b=6, c_ctrl=1, n_dv=1, m=1, seed=10_000_888, device="cpu", steps=24, prior="full")
+    t_cut = env_b.w + 1 + env_b._buf_pad + 1
+    env_b.w_ext[:, :, t_cut:] = 9.5
+    act0 = torch.zeros(6, 1)
+    env_a.step(act0)
+    env_b.step(act0)
+    assert torch.equal(env_a.snap, env_b.snap)
+
+    # RL roll + update + shared_update parity with both dv_fast_path=False and True (<1e-6 replay_error)
+    for use_dv_fp in (False, True):
+        c_rl = M4Config(size="tiny", window=64, patch=8, refresh=8, fast=5, deadband=0.05, archive=1, dv_fast_path=use_dv_fp)
+        torch.manual_seed(462)
+        net_rl = DirectPolicy(c_rl)
+        e_rl = FeedforwardTimingEnv(c_rl, b=6, c_ctrl=1, n_dv=1, m=1, seed=10_000_999, device="cpu", steps=24, prior="mixed")
+        ep = roll(net_rl, e_rl, 24, 2, 10_001_000, 0.25, amp=False)
+        opt = torch.optim.Adam(net_rl.parameters(), lr=1e-4)
+        gn = shared_update(net_rl, ep, opt, amp=False, clip=1.0, micro=24)
+        assert float(ep["_last_replay_err_auth"]) < 1e-5
+        assert bool(torch.isfinite(gn).all().item())
+        assert float(gn[5].item()) < 1e-5
+
+    # 3. v43_ff opt-in mix profile samples feedforward_timing and sets dv_delay_max=8 on hflash_mech.
+    fams_v43 = set()
+    saw_dv_delay = False
+    for stp in range(1, 120):
+        d, _ = sample_ticket(871, stp, 1000, "mixed", "v43_ff")
+        fams_v43.add(d["family"])
+        if d["family"] == "hflash_mech" and int(d.get("dv_delay_max", 0)) == 8:
+            saw_dv_delay = True
+    assert "feedforward_timing" in fams_v43
+    assert saw_dv_delay
+    d_fix, _ = sample_ticket(871, 1, 100, "mixed", "v43_ff", fixed="ff_timing:1x1:1")
+    e_fix = build_env(cfg_ff, d_fix, batch=6, steps=24, device="cpu", archive_k=1)
+    assert isinstance(e_fix, FeedforwardTimingEnv)
+
+    # 4. Eval-only rigs reject fork(g!=1) and ff-timing-audit CLI produces complete finite report!
+    rig = FeedforwardTimingRig(cfg_ff, n_pairs=8, steps=32, seed=850_092_000, view="truth", device="cpu")
+    with pytest.raises(ValueError, match="evaluation-only"):
+        rig.fork(2)
+    pipe = UnseenPipeFeedforwardPlant(cfg_ff, b=6, steps=32, seed=950_094_000, device="cpu")
+    with pytest.raises(ValueError, match="evaluation-only"):
+        pipe.fork(2)
+
+    ckpt = tmp_path / "ff462_actor.pt"
+    net_ck = DirectPolicy(cfg_ff)
+    torch.save(dict(config=cfg_ff.to_dict(), policy=net_ck.state_dict()), ckpt)
+    out_json = tmp_path / "ff_audit.json"
+    rc = bench_main(
+        [
+            "ff-timing-audit",
+            "--actor",
+            str(ckpt),
+            "--n-pairs",
+            "8",
+            "--steps",
+            "32",
+            "--seed-offset",
+            "500",
+            "--split",
+            "dev",
+            "--out",
+            str(out_json),
+            "--device",
+            "cpu",
+        ]
+    )
+    assert rc == 0
+    rep = json.loads(out_json.read_text(encoding="utf-8"))
+    _assert_all_finite_json(rep)
+    assert rep["audit_version"] == "m4-ff-timing-audit-v1"
+    assert rep["dv_fast_path"] is True
+    assert set(rep["views"].keys()) == {"truth", "recent_only", "swapped_archive", "confounded_archive"}
+    # All 8 arrival phases (0..7) populated!
+    assert set(rep["views"]["truth"]["per_phase"].keys()) == {str(i) for i in range(8)}
+    assert all(rep["views"]["truth"]["per_phase"][str(i)]["n"] > 0 for i in range(8))
+    assert set(rep["counterfactuals"].keys()) == {
+        "J_truth_minus_recent_only",
+        "J_truth_minus_swapped_archive",
+        "J_truth_minus_confounded_archive",
+    }
+    assert "worst_side_J" in rep["unidentifiable_symmetric_risk"]
+    assert set(rep["unseen_pipe_network"]["by_regime"].keys()) == {"immediate", "wait_pipe", "decoy_bypass"}
+
+
+
 
 

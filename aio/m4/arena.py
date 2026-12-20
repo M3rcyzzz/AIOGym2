@@ -125,8 +125,10 @@ __all__ = [
     "FROZEN_EVAL_PLANTS",
     "HFLASH_PRETRAIN_PLANTS",
     "HFLASH_PRETRAIN_DIMS",
+    "FF_TIMING_STRATA",
     "Field",
     "PhysicalField",
+    "FeedforwardTimingEnv",
     "ThermalNetwork",
     "HeaderBufferNetwork",
     "HeatExchangerRecycleNet",
@@ -710,6 +712,502 @@ def _make_compositional_ticket(
     )
 
 
+FF_TIMING_STRATA: tuple[str, ...] = (
+    "too_late",
+    "exact",
+    "wait_short",
+    "wait_long",
+    "decoy_zero",
+    "unidentifiable",
+)
+
+
+class FeedforwardTimingEnv:
+    """Cheap GPU-vectorized upstream-DV feedforward timing arena (#462).
+
+    Separates an exogenous upstream disturbance stream `w_ext` into TWO strictly causal queues:
+      1. **Sensor clock & comm delay path (`d_sens`)**: upstream sensor observes
+         `w_ext[t - d_sens]` with randomized clock hold, stale/bad-quality drops (`ok=0`),
+         and mild gain/offset distortion. Unreceived data is strictly invisible.
+      2. **Physical transport queue (`d_trans`)**: downstream CV receives `g_dv @ w_ext[t - d_trans]`
+         through an independent transport delay + first-order mixing lag, while MV acts through
+         `d_mv` + direct/inner-SP actuator dynamics and randomized authority.
+
+    Effective feedforward lead `eff_lead = (d_trans - d_sens) - d_mv` spans all 6 strata:
+      `too_late (<0)`, `exact (0)`, `wait_short (1..3)`, `wait_long (4..9)`,
+      `decoy_zero (g_dv=0)`, and `unidentifiable (no pre-handover DV event)`.
+    Read-only DV rows strictly carry `weight=0.0`, `zone=0.0`, and `prior[..., 0]=0.0` (#453/#457).
+    """
+
+    def __init__(
+        self,
+        cfg: Any,
+        b: int,
+        c_ctrl: int = 1,
+        n_dv: int = 1,
+        m: int = 1,
+        seed: int = 10_000_001,
+        device: Any = "cpu",
+        steps: int = 64,
+        prior: str = "full",
+        archive_k: Optional[int] = None,
+        strata_mode: str = "mixed",
+    ) -> None:
+        if int(b) < 1 or int(c_ctrl) < 1 or int(n_dv) < 1 or int(m) < 1 or int(steps) < 8:
+            raise ValueError("FeedforwardTimingEnv requires positive b, c_ctrl, n_dv, m and steps >= 8")
+        if prior not in PRIORS:
+            raise ValueError(f"Unsupported prior: {prior!r}")
+
+        win = int(cfg.window)
+        k_arc = int(getattr(cfg, "archive", 0)) if archive_k is None else int(archive_k)
+        if k_arc < 0:
+            raise ValueError(f"archive_k must be >= 0, got {k_arc}")
+
+        dev = torch.device(device)
+        self.b = int(b)
+        self.c_ctrl = int(c_ctrl)
+        self.n_dv = int(n_dv)
+        self.c = c = self.c_ctrl + self.n_dv
+        self.m = int(m)
+        self.win = win
+        self.archive_k = k_arc
+        self.w = win * (1 + k_arc)
+        self.steps = int(steps)
+        self.dev = device
+        self.groups = 1
+        self.prior_mode = str(prior)
+        self.strata_mode = str(strata_mode)
+        self._buf_pad = 24
+
+        g = torch.Generator(device=dev).manual_seed(int(seed))
+
+        def u(*shape: int) -> torch.Tensor:
+            return torch.rand(shape, generator=g, device=dev, dtype=torch.float32)
+
+        def nrm(*shape: int) -> torch.Tensor:
+            return torch.randn(shape, generator=g, device=dev, dtype=torch.float32)
+
+        def z(*shape: int) -> torch.Tensor:
+            return torch.zeros(shape, device=dev, dtype=torch.float32)
+
+        # Assign each unit to one of the 6 explicit timing strata (#462)
+        if strata_mode in FF_TIMING_STRATA:
+            stratum_id = torch.full((self.b,), FF_TIMING_STRATA.index(strata_mode), device=dev, dtype=torch.long)
+        else:
+            # Stratified cyclic assignment + shuffle so every batch covers all 6 strata cleanly
+            base_s = torch.arange(self.b, device=dev, dtype=torch.long) % len(FF_TIMING_STRATA)
+            perm = torch.argsort(u(self.b))
+            stratum_id = base_s[perm]
+        self.stratum_id = stratum_id
+
+        # Physical parameters: dt, lag alpha, MV deadtime, sensor comm delay, transport delay
+        self.dt = (1.0 + 3.0 * u(self.b)).clamp(0.5, 5.0)
+        self.alpha = (0.15 + 0.55 * u(self.b, self.c_ctrl)).clamp(0.05, 0.80)
+        self.role = torch.where(u(self.b, self.m) < 0.45, z(self.b, self.m) + 0.5, z(self.b, self.m) + 1.0)
+        self.rate = (0.14 + 0.14 * u(self.b, self.m)).clamp(0.08, 0.35)
+        self.act_lag = (0.35 + 0.45 * u(self.b, self.m)).clamp(0.20, 0.90)
+
+        # MV deadtime d_mv in {1..4}; for too_late ensure d_mv >= 2 so eff_lead < 0 with d_trans >= 0
+        d_mv_raw = (1 + (u(self.b, self.m) * 4.0).floor().clamp(0, 3)).long()
+        is_too_late = stratum_id == 0
+        d_mv_raw[:, 0] = torch.where(is_too_late, d_mv_raw[:, 0].clamp_min(2), d_mv_raw[:, 0])
+        self.d_mv = d_mv_raw  # (b, m)
+
+        # Sensor comm delay d_sens in {0, 1, 2}
+        self.d_sens = (u(self.b, self.n_dv) * 3.0).floor().clamp(0, 2).long()
+
+        # Effective lead eff_lead = (d_trans - d_sens) - d_mv[:, 0] for primary DV 0
+        eff_lead = torch.zeros(self.b, self.n_dv, device=dev, dtype=torch.long)
+        tl_val = -(1 + (u(self.b) * 2.0).floor().clamp(0, 1).long())  # -1 or -2
+        tl_val = torch.maximum(tl_val, -(self.d_mv[:, 0] + self.d_sens[:, 0]))
+        ws_val = 1 + (u(self.b) * 3.0).floor().clamp(0, 2).long()  # 1..3
+        wl_val = 4 + (u(self.b) * 6.0).floor().clamp(0, 5).long()  # 4..9
+        un_val = (u(self.b) * 7.0).floor().clamp(0, 6).long()  # 0..6
+        dc_val = (u(self.b) * 8.0).floor().clamp(0, 7).long()
+        el0 = torch.where(
+            stratum_id == 0,
+            tl_val,
+            torch.where(
+                stratum_id == 1,
+                torch.zeros_like(tl_val),
+                torch.where(
+                    stratum_id == 2,
+                    ws_val,
+                    torch.where(
+                        stratum_id == 3,
+                        wl_val,
+                        torch.where(stratum_id == 4, dc_val, un_val),
+                    ),
+                ),
+            ),
+        )
+        eff_lead[:, 0] = el0
+        if self.n_dv > 1:
+            eff_lead[:, 1:] = (-1 + (u(self.b, self.n_dv - 1) * 9.0).floor().clamp(0, 8).long())
+
+        self.d_trans = (self.d_sens + self.d_mv[:, :1] + eff_lead).clamp(0, self._buf_pad - 2)
+        self.eff_lead = (self.d_trans - self.d_sens) - self.d_mv[:, :1]  # exact achieved lead
+
+        # MV -> CV gain matrix (randomized signs & magnitudes, guaranteed nonzero diagonal/primary)
+        mv_sgn = torch.where(u(self.b, self.c_ctrl, self.m) < 0.5, z(self.b, self.c_ctrl, self.m) + 1.0, z(self.b, self.c_ctrl, self.m) - 1.0)
+        mv_mag = 0.55 + 0.55 * u(self.b, self.c_ctrl, self.m)
+        self.g_mv = mv_sgn * mv_mag
+        if self.c_ctrl > 1 and self.m > 1:
+            # Make off-diagonal weaker than primary loops for well-conditioned controllability
+            eye = torch.eye(self.c_ctrl, self.m, device=dev, dtype=torch.float32)[None]
+            self.g_mv = torch.where(eye > 0.5, self.g_mv, 0.35 * self.g_mv)
+
+        # DV -> CV coupling gain: randomized +/- for strata 0,1,2,3,5; EXACT 0.0 for decoy_zero (stratum 4)!
+        dv_sgn = torch.where(u(self.b, self.c_ctrl, self.n_dv) < 0.5, z(self.b, self.c_ctrl, self.n_dv) + 1.0, z(self.b, self.c_ctrl, self.n_dv) - 1.0)
+        dv_mag = 0.35 + 0.40 * u(self.b, self.c_ctrl, self.n_dv)
+        g_dv = dv_sgn * dv_mag
+        is_decoy = (stratum_id == 4)[:, None, None]
+        g_dv = torch.where(is_decoy, torch.zeros_like(g_dv), g_dv)
+        if self.n_dv > 1:
+            # Extra DV channels have 50% chance of being irrelevant decoy meters
+            dec_extra = (u(self.b, 1, self.n_dv - 1) < 0.5)
+            g_dv[:, :, 1:] = torch.where(dec_extra, torch.zeros_like(g_dv[:, :, 1:]), g_dv[:, :, 1:])
+        self.g_dv = g_dv
+
+        # Upstream sensor clock period, mild gain/bias distortion, noise, and occasional stale dropouts
+        self.sens_period = torch.where(u(self.b, self.n_dv) < 0.72, torch.ones(self.b, self.n_dv, device=dev, dtype=torch.long), (2 + (u(self.b, self.n_dv) * 2.0).floor().clamp(0, 1)).long())
+        self.sens_gain = 0.88 + 0.24 * u(self.b, self.n_dv)
+        self.sens_bias = (u(self.b, self.n_dv) * 2.0 - 1.0) * 0.03
+
+        # Spec & Prior (strictly zero weight + zero possible_link on read-only DV rows!)
+        cv_tol = 0.06 + 0.04 * u(self.b, self.c_ctrl)
+        cv_spec = torch.stack(
+            (
+                z(self.b, self.c_ctrl) - 1.6,
+                z(self.b, self.c_ctrl) + 1.6,
+                cv_tol,
+                z(self.b, self.c_ctrl) + 1.0,
+                z(self.b, self.c_ctrl),
+                z(self.b, self.c_ctrl),
+            ),
+            dim=-1,
+        )
+        dv_spec = torch.stack(
+            (
+                z(self.b, self.n_dv) - 1.6,
+                z(self.b, self.n_dv) + 1.6,
+                z(self.b, self.n_dv) + 0.20,
+                z(self.b, self.n_dv),  # weight == 0.0 (read-only DV!)
+                z(self.b, self.n_dv),
+                z(self.b, self.n_dv),
+            ),
+            dim=-1,
+        )
+        mv_spec = torch.stack(
+            (
+                z(self.b, self.m) - 1.0,
+                z(self.b, self.m) + 1.0,
+                self.rate,
+                z(self.b, self.m) + 0.02,
+                z(self.b, self.m),
+                z(self.b, self.m),
+            ),
+            dim=-1,
+        )
+        self.spec = torch.cat((cv_spec, dv_spec, mv_spec), dim=1)
+
+        # Build prior: DV rows [c_ctrl:c] ALWAYS [0, 0, 1] (possible_link=0, read-only!)
+        pr = torch.zeros(self.b, c, self.m, F_PRIOR, device=dev, dtype=torch.float32)
+        pr[:, c_ctrl:, :, 2] = 1.0  # confirmed no MV link to read-only upstream DV
+        mv_sign_mat = self.g_mv.sign()
+        if prior == "none":
+            pr[:, : self.c_ctrl, :, 0] = 1.0
+        elif prior == "primary_only":
+            pr[:, : self.c_ctrl, :, 0] = 1.0
+            for j in range(min(self.c_ctrl, self.m)):
+                pr[:, j, j, 1] = mv_sign_mat[:, j, j]
+                pr[:, j, j, 2] = 1.0
+        elif prior == "mixed":
+            pr[:, : self.c_ctrl, :, 0] = 1.0
+            known = (u(self.b, self.c_ctrl, self.m) < 0.65).float()
+            pr[:, : self.c_ctrl, :, 1] = mv_sign_mat * known
+            pr[:, : self.c_ctrl, :, 2] = known
+        else:
+            pr[:, : self.c_ctrl, :, 0] = 1.0
+            pr[:, : self.c_ctrl, :, 1] = mv_sign_mat
+            pr[:, : self.c_ctrl, :, 2] = 1.0
+        self.prior = pr
+
+        # Build full exogenous upstream stream `w_ext` (prehistory + post-handover shift)
+        total_len = self.w + self.steps + self._buf_pad + 8
+        w_ext = z(self.b, self.n_dv, total_len)
+        sens_drop = torch.zeros(self.b, self.n_dv, self.w + self.steps + 2, device=dev, dtype=torch.bool)
+
+        # Randomized pre-handover probes: order (MV-first vs DV-first), amplitude, duration, gap
+        mv_first = u(self.b) < 0.5
+        pre_span = max(24, self.w - 22)
+        half_pre = max(12, pre_span // 2)
+        t_slot1 = (4 + (u(self.b) * float(max(1, half_pre - 14))).floor()).long()
+        t_slot2 = (half_pre + 2 + (u(self.b) * float(max(1, pre_span - half_pre - 14))).floor()).long()
+        t_mv_pre = torch.where(mv_first, t_slot1, t_slot2)
+        t_dv_pre = torch.where(mv_first, t_slot2, t_slot1)
+        dur_mv_pre = (3 + (u(self.b) * 5.0).floor().clamp(0, 4)).long()
+        dur_dv_pre = (3 + (u(self.b) * 6.0).floor().clamp(0, 5)).long()
+        amp_mv_pre = (0.35 + 0.45 * u(self.b, self.m)) * torch.where(u(self.b, self.m) < 0.5, z(self.b, self.m) + 1.0, z(self.b, self.m) - 1.0)
+        amp_dv_pre = (0.40 + 0.45 * u(self.b, self.n_dv)) * torch.where(u(self.b, self.n_dv) < 0.5, z(self.b, self.n_dv) + 1.0, z(self.b, self.n_dv) - 1.0)
+
+        # Inject pre-handover DV pulse for all strata EXCEPT unidentifiable (stratum 5)!
+        has_dv_hist = (stratum_id != 5)
+        for i_u in range(self.b):
+            if bool(has_dv_hist[i_u].item()):
+                t0 = int(t_dv_pre[i_u].item()) + self._buf_pad
+                d0 = int(dur_dv_pre[i_u].item())
+                for j_dv in range(self.n_dv):
+                    t_j = min(t0 + j_dv * 2, self.w - 16 + self._buf_pad)
+                    w_ext[i_u, j_dv, t_j : t_j + d0] = amp_dv_pre[i_u, j_dv]
+
+        # Post-handover upstream event covering all 8 arrival phases modulo refresh!
+        max_arr = max(8, min(self.steps - 18, 24))
+        t_detect = (u(self.b) * float(max_arr)).floor().clamp(0, max_arr - 1).long()
+        post_amp = (0.35 + 0.45 * u(self.b, self.n_dv)) * torch.where(u(self.b, self.n_dv) < 0.5, z(self.b, self.n_dv) + 1.0, z(self.b, self.n_dv) - 1.0)
+        post_dur = (8 + (u(self.b) * float(max(1, self.steps - 8))).floor()).long()
+        self.t_detect = t_detect
+        self.post_amp = post_amp
+        for i_u in range(self.b):
+            # Sensor detects at episode tick `t_detect[i_u]`, so w_ext jumps at `w + t_detect - d_sens`!
+            for j_dv in range(self.n_dv):
+                td_j = int(t_detect[i_u].item()) + (0 if j_dv == 0 else int((j_dv * 3) % max(1, max_arr)))
+                t_ext = self.w + td_j - int(self.d_sens[i_u, j_dv].item()) + self._buf_pad
+                t_ext = max(self.w - 4 + self._buf_pad, t_ext)
+                w_ext[i_u, j_dv, t_ext : min(total_len, t_ext + int(post_dur[i_u].item()))] = post_amp[i_u, j_dv]
+                # Occasional 1..2-tick stale sensor drop (never hiding the exact detection tick for strata 0..3)
+                if float(u(1).item()) < 0.25:
+                    t_drop = self.w + min(self.steps - 2, td_j + 6)
+                    sens_drop[i_u, j_dv, t_drop : min(sens_drop.shape[2], t_drop + 2)] = True
+
+        self.w_ext = w_ext
+        self.sens_drop = sens_drop
+        self.cv_noise = nrm(self.b, self.w + self.steps + 2, self.c_ctrl) * 0.005
+        self.dv_noise = nrm(self.b, self.w + self.steps + 2, self.n_dv) * 0.006
+
+        # Occasional partial MV outage when m >= 2 (randomized authority!)
+        self.outage_mv = torch.full((self.b,), -1, device=dev, dtype=torch.long)
+        self.outage_t0 = torch.full((self.b,), self.steps + 10, device=dev, dtype=torch.long)
+        self.outage_t1 = torch.full((self.b,), self.steps + 10, device=dev, dtype=torch.long)
+        if self.m >= 2:
+            has_out = u(self.b) < 0.20
+            self.outage_mv = torch.where(has_out, (1 + (u(self.b) * float(self.m - 1)).floor().clamp(0, self.m - 2)).long(), self.outage_mv)
+            t0_o = (4 + (u(self.b) * float(max(1, self.steps // 3))).floor()).long()
+            self.outage_t0 = torch.where(has_out, t0_o, self.outage_t0)
+            self.outage_t1 = torch.where(has_out, t0_o + max(6, self.steps // 3), self.outage_t1)
+
+        # Dynamic states
+        self.q = z(self.b, self.m)
+        self.a = z(self.b, self.m)
+        self.inner_i = z(self.b, self.m)
+        self.mv_ring = z(self.b, self.m, self._buf_pad)
+        self.y_phys = z(self.b, self.c_ctrl)
+        self.target = z(self.b, self.c_ctrl)
+        self.mob = z(self.b, self.m) + 1.0
+        self.dv_held = z(self.b, self.n_dv)
+        self.dv_age = z(self.b, self.n_dv)
+        self.dead = torch.zeros(self.b, device=dev, dtype=torch.bool)
+        self.time = 0
+
+        self.last_max_viol = z(self.b)
+        self.last_any_viol = torch.zeros(self.b, device=dev, dtype=torch.bool)
+        self.last_econ_cost = z(self.b)
+        self.last_new_process_trip = z(self.b)
+        self.last_new_numeric_fail = z(self.b)
+        self.last_new_auth_exit = z(self.b)
+        self.last_raw_op_cost = z(self.b)
+        self.last_post_event_cost = z(self.b)
+        self.last_spec_in_band_frac = z(self.b) + 1.0
+        self.last_spec_all_in_band = z(self.b) + 1.0
+
+        self.snap = z(self.b, c + self.m, F_REC)
+        self.snap[:, :, 1] = 1.0
+        self.snap[:, c:, 5] = 1.0
+        self.snap[:, c:, 7] = 1.0
+        self.snap[:, c:, 8] = 1.0
+        self.snap[:, c:, 9] = self.role
+
+        # Pre-handover rollout generating causal archive + recent history
+        full_hist = z(self.b, self.w + 1, c + self.m, F_REC)
+        zero_act = z(self.b, self.m)
+        self._record(zero_act, 0)
+        full_hist[:, 0] = self.snap
+
+        for k in range(self.w):
+            # Step pulse on MV during [t_mv_pre, t_mv_pre + dur_mv_pre), return to 0 after!
+            in_mv = (k >= t_mv_pre) & (k < t_mv_pre + dur_mv_pre)
+            q_des = torch.where(in_mv[:, None], amp_mv_pre, torch.zeros_like(amp_mv_pre))
+            act_k = ((q_des - self.q) / self.rate).clamp(-1.0, 1.0)
+            self._advance_tick(act_k, k)
+            self._record(act_k, k + 1)
+            full_hist[:, k + 1] = self.snap
+
+        self.time = 0
+        self.dead.zero_()
+        self.archive: Optional[torch.Tensor] = None
+        if k_arc > 0:
+            chunks = [full_hist[:, s * win : (s + 1) * win + 1] for s in range(k_arc)]
+            self.archive = torch.stack(chunks, dim=1).clone()
+            self.hist = full_hist[:, -win - 1 :].clone()
+        else:
+            self.hist = full_hist.clone()
+
+    def fork(self, groups: int) -> None:
+        _fork_env(self, groups)
+
+    def event_strata_counts(self) -> dict[str, int]:
+        """Return usable feedforward event counts stratified by effective lead regime (#462)."""
+        sid = self.stratum_id[: self.b].detach().cpu()
+        return {name: int((sid == idx).sum().item()) for idx, name in enumerate(FF_TIMING_STRATA)}
+
+    def _advance_tick(self, req: torch.Tensor, abs_k: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        n_cur = self.q.shape[0]
+        dev = self.q.device
+        ar = torch.arange(n_cur, device=dev)
+
+        # Actuator / inner-loop SP update
+        self.q = (self.q + req * self.rate).clamp(-1.0, 1.0)
+        a_old = self.a
+        is_inner = self.role < 0.75
+        err_in = self.q - self.a
+        v_in = 0.78 * err_in + self.inner_i
+        raw_in = v_in.clamp(-1.0, 1.0)
+        self.inner_i = torch.where(
+            is_inner,
+            (self.inner_i + 0.18 * err_in + 0.25 * (raw_in - v_in)).clamp(-1.0, 1.0),
+            torch.zeros_like(self.inner_i),
+        )
+        a_inner = (self.a + 0.50 * (raw_in - self.a)).clamp(-1.0, 1.0)
+        a_direct = (self.a + self.act_lag * (self.q - self.a)).clamp(-1.0, 1.0)
+        self.a = torch.where(is_inner, a_inner, a_direct)
+        travel = (self.a - a_old).abs()
+
+        # Shift MV delay ring and read strictly causal lagged MV `a[t - d_mv]`
+        self.mv_ring = torch.cat((self.a[:, :, None], self.mv_ring[:, :, :-1]), dim=2)
+        d_mv_idx = self.d_mv.clamp(0, self._buf_pad - 1)
+        mv_eff = torch.gather(self.mv_ring, 2, d_mv_idx[:, :, None]).squeeze(-1)  # (N, m)
+
+        # Read strictly causal lagged upstream disturbance `w_ext[t - d_trans]`
+        t_idx = (abs_k + self._buf_pad) - self.d_trans  # (N, n_dv)
+        dv_eff = torch.stack(
+            [self.w_ext[ar, j, t_idx[:, j]] for j in range(self.n_dv)],
+            dim=1,
+        )  # (N, n_dv)
+
+        # First-order downstream CV dynamics
+        drive = torch.bmm(self.g_mv, mv_eff[:, :, None]).squeeze(-1) + torch.bmm(self.g_dv, dv_eff[:, :, None]).squeeze(-1)
+        self.y_phys = (self.alpha * self.y_phys + (1.0 - self.alpha) * drive).clamp(-3.5, 3.5)
+
+        cv_lo = self.spec[:, : self.c_ctrl, 0]
+        cv_hi = self.spec[:, : self.c_ctrl, 1]
+        peak_viol = torch.maximum((cv_lo - self.y_phys).relu(), (self.y_phys - cv_hi).relu()).amax(dim=1)
+        any_trip = (self.y_phys.abs() > 2.4).any(dim=1)
+        return peak_viol, any_trip, travel
+
+    def _record(self, action: torch.Tensor, abs_k: int) -> None:
+        n_cur = self.q.shape[0]
+        dev = self.q.device
+        ar = torch.arange(n_cur, device=dev)
+        k_cl = min(abs_k, self.cv_noise.shape[1] - 1)
+
+        # Controlled CVs
+        y_meas = self.y_phys + self.cv_noise[:, k_cl]
+        self.snap[:, : self.c_ctrl, 0] = y_meas
+        self.snap[:, : self.c_ctrl, 1] = 1.0
+        self.snap[:, : self.c_ctrl, 2] = 0.0
+        self.snap[:, : self.c_ctrl, 3] = self.target
+
+        # Upstream read-only DV sensors: strictly causal `w_ext[abs_k - d_sens]` + clock hold + stale drops
+        s_idx = (abs_k + self._buf_pad) - self.d_sens
+        w_sens = torch.stack([self.w_ext[ar, j, s_idx[:, j]] for j in range(self.n_dv)], dim=1)
+        raw_dv = self.sens_gain * w_sens + self.sens_bias + self.dv_noise[:, k_cl]
+        fresh = (abs_k % self.sens_period) == 0
+        dropped = self.sens_drop[:, :, min(abs_k, self.sens_drop.shape[2] - 1)]
+        upd = fresh & (~dropped)
+        self.dv_held = torch.where(upd, raw_dv, self.dv_held)
+        self.dv_age = torch.where(upd, torch.zeros_like(self.dv_age), (self.dv_age + self.dt[:, None]).clamp_max(60.0))
+        dv_ok = (~dropped).float()
+        dv_out = torch.where(dropped, torch.zeros_like(self.dv_held), self.dv_held)
+
+        self.snap[:, self.c_ctrl : self.c, 0] = dv_out
+        self.snap[:, self.c_ctrl : self.c, 1] = dv_ok
+        self.snap[:, self.c_ctrl : self.c, 2] = self.dv_age
+        self.snap[:, self.c_ctrl : self.c, 3] = dv_out  # read-only DV has ref=val when ok, 0 when dropped (#457)
+
+        # MVs
+        self.snap[:, self.c :, 0] = self.q
+        self.snap[:, self.c :, 3] = action
+        self.snap[:, self.c :, 4] = self.q - self.a
+        self.snap[:, self.c :, 6] = (self.a.abs() > 0.985).float() * self.a.sign()
+        self.snap[:, self.c :, 8] = self.mob
+        self.snap[:, self.c :, 9] = self.role
+
+    def step(self, action: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        act = action.to(dtype=torch.float32)
+        t = self.time
+        prev_dead = self.dead
+        live = (~prev_dead).float()
+        q0 = self.q
+
+        pre_mob = self.snap[:, self.c :, 8].clone()
+        post_mob = torch.ones_like(self.mob)
+        if self.m >= 2:
+            in_out = (t >= self.outage_t0) & (t < self.outage_t1) & (self.outage_mv >= 0)
+            if bool(in_out.any().item()):
+                mv_idx = torch.arange(self.m, device=act.device)[None, :]
+                is_mv = in_out[:, None] & (mv_idx == self.outage_mv[:, None])
+                post_mob = torch.where(is_mv, torch.zeros_like(post_mob), post_mob)
+        eff_mob = pre_mob * post_mob
+        self.mob = post_mob
+
+        req = act * live[:, None] * eff_mob
+        peak_viol, any_trip, travel = self._advance_tick(req, self.w + t)
+
+        err = self.y_phys - self.target
+        tol = self.spec[:, : self.c_ctrl, 2]
+        move_norm = travel / self.rate
+        cmd_norm = (self.q - q0).abs() / self.rate
+        track_loss = err.square().mean(dim=1)
+        viol_pen = 4.0 * peak_viol.square()
+        act_loss = 0.02 * move_norm.square().mean(dim=1) + 0.01 * cmd_norm.mean(dim=1)
+
+        op_term = (track_loss + viol_pen + act_loss) * live
+        num_fail_now = ~torch.isfinite(op_term)
+        bad_all = any_trip | num_fail_now
+        newtrip = bad_all & (~prev_dead)
+        self.dead = prev_dead | bad_all
+        self.last_max_viol = peak_viol * live
+        self.last_any_viol = ((peak_viol > 0.0) | bad_all) & (~prev_dead)
+        self.last_econ_cost = torch.zeros_like(live)
+        raw_op = torch.nan_to_num(op_term, nan=0.0, posinf=0.0, neginf=0.0).clamp_min(0.0)
+        post_ev = 0.5 * newtrip.float() + self.dead.float() * 3.0
+        self.last_new_process_trip = (any_trip & (~num_fail_now) & (~prev_dead)).float()
+        self.last_new_numeric_fail = (num_fail_now & (~prev_dead)).float()
+        self.last_new_auth_exit = torch.zeros_like(live)
+        self.last_raw_op_cost = raw_op
+        self.last_post_event_cost = post_ev
+
+        cost = op_term + 0.5 * newtrip.float() + self.dead.float() * 3.0
+
+        self.time += 1
+        self._record(req, self.w + self.time)
+        spec_ok = err.abs() <= tol
+        self.last_spec_in_band_frac = spec_ok.float().mean(dim=1) * live
+        self.last_spec_all_in_band = spec_ok.all(dim=1).float() * live
+        metrics = torch.stack(
+            (
+                err.abs().mean(dim=1) * live,
+                travel.sum(dim=1) * live,
+                newtrip.float(),
+                live,
+                self.last_spec_all_in_band,
+                (self.q - q0).abs().sum(dim=1) * live,
+            ),
+            dim=1,
+        )
+        return cost, metrics
+
+
 def _sample_v42_full(
     rng: random.Random,
     progress: float,
@@ -930,7 +1428,7 @@ def sample_ticket(
     """
     if shapes_mode not in ("micro", "mixed", "siso"):
         raise ValueError(f"Unsupported shapes_mode: {shapes_mode!r}")
-    if mix_profile not in ("v4_balanced", "v42_full", "synth_only", "field_only"):
+    if mix_profile not in ("v4_balanced", "v42_full", "v43_ff", "synth_only", "field_only"):
         raise ValueError(f"Unsupported mix_profile: {mix_profile!r}")
 
     rng = random.Random(int(seed) * 1_000_003 + int(step))
@@ -940,6 +1438,28 @@ def sample_ticket(
 
     # Fixed-shape debug / compile mode.
     if fixed:
+        if fixed == "ff_timing" or fixed.startswith("ff_timing:"):
+            c_ctrl, n_dv, m = 1, 1, 1
+            if ":" in fixed:
+                parts = fixed.split(":")[1:]
+                if len(parts) >= 1 and "x" in parts[0]:
+                    c_s, m_s = parts[0].split("x", 1)
+                    c_ctrl, m = int(c_s), int(m_s)
+                if len(parts) >= 2:
+                    n_dv = int(parts[1])
+            desc = dict(
+                family="feedforward_timing",
+                category="feedforward_timing",
+                c=c_ctrl + n_dv,
+                c_ctrl=c_ctrl,
+                n_dv=n_dv,
+                m=m,
+                regime="ff_timing_mixed",
+                prior=_choose_prior(rng, progress),
+                history="randomized_probes",
+                seed=env_seed,
+            )
+            return desc, action_seed
         if ":" in fixed:
             fam, arg_str = fixed.split(":", 1)
             if fam == "hflash":
@@ -1055,9 +1575,41 @@ def sample_ticket(
             desc["randomize_u_eq"] = True
         return desc, action_seed
 
-    # Full M.4.2 6-slice industrial training distribution.
+    # Full M.4.2 6-slice industrial training distribution (preserved bit-identically).
     if mix_profile == "v42_full":
         desc = _sample_v42_full(rng, progress, env_seed, shapes_mode)
+        return desc, action_seed
+
+    # M.4.3 opt-in feedforward-timing mix (#462): 15% FeedforwardTimingEnv + 85% v42_full
+    # (with dv_delay_max=8 enabled on hflash_mech tickets).
+    if mix_profile == "v43_ff":
+        if rng.random() < 0.15:
+            if shapes_mode == "siso":
+                c_ctrl, n_dv, m = 1, 1, 1
+            elif shapes_mode == "micro":
+                c_ctrl, n_dv, m = rng.choices(((1, 1, 1), (1, 2, 1), (2, 1, 2)), weights=(0.55, 0.25, 0.20), k=1)[0]
+            else:
+                c_ctrl, n_dv, m = rng.choices(
+                    ((1, 1, 1), (1, 2, 1), (2, 1, 2), (2, 2, 2)),
+                    weights=(0.45, 0.25, 0.15, 0.15),
+                    k=1,
+                )[0]
+            desc = dict(
+                family="feedforward_timing",
+                category="feedforward_timing",
+                c=c_ctrl + n_dv,
+                c_ctrl=c_ctrl,
+                n_dv=n_dv,
+                m=m,
+                regime="ff_timing_mixed",
+                prior=_choose_prior(rng, progress),
+                history="randomized_probes",
+                seed=env_seed,
+            )
+            return desc, action_seed
+        desc = _sample_v42_full(rng, progress, env_seed, shapes_mode)
+        if desc.get("family") == "hflash_mech":
+            desc["dv_delay_max"] = 8
         return desc, action_seed
 
     # ------------------------------------------------------------------
@@ -1203,10 +1755,26 @@ def build_env(
     | ParallelUtilityNetwork
     | QualityInventoryNet
     | HflashPretrainArena
+    | FeedforwardTimingEnv
 ):
     """Construct a training arena environment from a ticket dict produced by `sample_ticket`."""
     family = str(desc.get("family", "field"))
     k_arc = int(getattr(cfg, "archive", 0)) if archive_k is None else int(archive_k)
+
+    if family == "feedforward_timing":
+        return FeedforwardTimingEnv(
+            cfg,
+            b=int(batch),
+            c_ctrl=int(desc.get("c_ctrl", 1)),
+            n_dv=int(desc.get("n_dv", 1)),
+            m=int(desc["m"]),
+            seed=int(desc["seed"]),
+            device=device,
+            steps=int(steps),
+            prior=str(desc.get("prior", "full")),
+            archive_k=k_arc,
+            strata_mode=str(desc.get("strata_mode", "mixed")),
+        )
 
     if family == "field":
         return Field(
@@ -1276,6 +1844,7 @@ def build_env(
             prior=init_prior,
             history=str(desc.get("history", "mixed")),
             archive_k=k_arc,
+            dv_delay_max=int(desc.get("dv_delay_max", 0)),
         )
         if req_prior == "primary_only":
             _apply_primary_only_prior(env, family)

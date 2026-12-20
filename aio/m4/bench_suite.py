@@ -5314,7 +5314,48 @@ def build_parser() -> argparse.ArgumentParser:
     p_ss.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     p_ss.add_argument("--fp32", action="store_true")
     p_ss.add_argument("--threads", type=int, default=1)
+
+    # 10) ff-timing-audit (#462 upstream-DV feedforward timing, 0..7 phase, counterfactual & unseen pipe audit)
+    p_ff = sub.add_parser(
+        "ff-timing-audit",
+        help="Run #462 upstream-DV feedforward timing, 0..7 phase, counterfactual archive, symmetric risk, and unseen pipe-network audit.",
+    )
+    p_ff.add_argument("--actor", required=True, help="Frozen M.4 checkpoint path.")
+    p_ff.add_argument("--n-pairs", type=int, default=16)
+    p_ff.add_argument("--steps", type=int, default=48)
+    p_ff.add_argument("--seed-offset", type=int, default=0)
+    p_ff.add_argument("--split", choices=("dev", "eval"), default="dev")
+    p_ff.add_argument("--out", default="", help="Optional output JSON path.")
+    p_ff.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
+    p_ff.add_argument("--fp32", action="store_true")
+    p_ff.add_argument("--threads", type=int, default=1)
     return ap
+
+
+def run_ff_timing_audit_cmd(args: argparse.Namespace) -> dict[str, Any]:
+    """CLI handler for `python -m aio.m4.bench_suite ff-timing-audit` (#462)."""
+    from aio.m4.eval_envs import feedforward_timing_audit
+
+    if int(args.threads) > 0:
+        torch.set_num_threads(int(args.threads))
+    dev = ("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device
+    amp = bool(dev == "cuda" and (not args.fp32) and torch.cuda.is_bf16_supported())
+    net = load_m4_actor(args.actor, device=dev).eval()
+    res = feedforward_timing_audit(
+        net,
+        n_pairs=int(args.n_pairs),
+        steps=int(args.steps),
+        seed_offset=int(args.seed_offset),
+        split=str(args.split),
+        device=dev,
+        amp=amp,
+    )
+    if str(args.out).strip():
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(res, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    print(json.dumps(res, indent=2, allow_nan=False), flush=True)
+    return res
 
 
 def run_sign_symmetry_cmd(args: argparse.Namespace) -> dict[str, Any]:
@@ -5398,6 +5439,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         run_order_swap_cmd(args)
     elif args.command == "sign-symmetry":
         run_sign_symmetry_cmd(args)
+    elif args.command == "ff-timing-audit":
+        run_ff_timing_audit_cmd(args)
     else:
         raise ValueError(f"Unknown command: {args.command}")
     return 0
