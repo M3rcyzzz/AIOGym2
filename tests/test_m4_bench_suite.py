@@ -3297,6 +3297,118 @@ def test_issue_490_canonical_cv_half_invariance_and_audit() -> None:
     assert p_t.cv_scale_aug is True and p_t.cv_scale_aug_min == 0.2 and p_t.cv_scale_aug_max == 5.0
 
 
+def test_issue_494_thermal_priority_conflict_mix_and_audit() -> None:
+    """Issue #494: stratified anti-shortcut ThermalNetwork priority_conflict_mix + Ticket 11375 regression & unseen-tree 3-horizon audit."""
+    from aio.m4.bench_suite import build_parser
+    from aio.m4.core import DirectPolicy, M4Config
+    from aio.m4.eval_envs import classify_seed_band, thermal_priority_conflict_audit
+    from aio.m4.rl import roll, shared_update
+    from aio.m4.train import parse_args
+    from hflash.plants.compositional.networks import ThermalNetwork
+
+    cfg7 = M4Config(
+        size="tiny",
+        window=32,
+        patch=8,
+        refresh=8,
+        fast=5,
+        archive=1,
+        dv_fast_path=True,
+        archive_order="age_gate",
+        cross_loop="act_hop",
+        work_order_input=True,
+        deadband=0.0,
+    )
+    cfg6 = M4Config(
+        size="tiny",
+        window=32,
+        patch=8,
+        refresh=8,
+        fast=5,
+        archive=1,
+        dv_fast_path=True,
+        archive_order="age_gate",
+        cross_loop="act_hop",
+        work_order_input=False,
+        deadband=0.0,
+    )
+
+    # 1. Stratified priority_conflict_mix populates all 5 anti-shortcut strata & preserves <1e-5 replay parity
+    e_pcm = ThermalNetwork(
+        cfg7,
+        b=64,
+        z=4,
+        seed=10_000_494,
+        device="cpu",
+        steps=24,
+        topology="line",
+        mode="direct",
+        stress=True,
+        archive_k=1,
+        priority_conflict_mix=True,
+    )
+    strata = e_pcm.priority_conflict_strata()
+    assert sum(strata.values()) == 64
+    assert strata["natural"] > 0
+    assert strata["mutual_conflict_selective"] > 0
+    assert strata["both_feasible"] > 0
+    assert strata["designated_impossible"] > 0
+    assert strata["one_side_auth_drop"] > 0
+    # Legacy F_SPEC=6 explicitly rejects priority_conflict_mix=True
+    with pytest.raises(ValueError, match="work_order_input=True"):
+        ThermalNetwork(cfg6, b=8, z=3, seed=10_000_494, device="cpu", steps=16, topology="line", priority_conflict_mix=True)
+
+    torch.manual_seed(494)
+    net7 = DirectPolicy(cfg7)
+    ep = roll(
+        net7,
+        ThermalNetwork(
+            cfg7, b=8, z=3, seed=10_001_494, device="cpu", steps=16, topology="line", mode="direct", stress=True, archive_k=1, priority_conflict_mix=True
+        ),
+        steps=16,
+        groups=2,
+        seed=494,
+        sigma=0.1,
+    )
+    stats = shared_update(net7, ep, torch.optim.AdamW(net7.parameters(), lr=1e-4), clip=1.0, micro=2)
+    assert float(stats[5]) < 1e-5
+
+    # 2. Blind thermal_priority_conflict_audit: exact Ticket 11375 proof + unseen-tree 4-bucket 3-horizon confirmation
+    net6_eval = DirectPolicy(cfg6).eval()
+    net7_eval = DirectPolicy(cfg7).eval()
+
+    r6 = thermal_priority_conflict_audit(net6_eval, split="dev", b=16, steps=24, short_horizon=8, device="cpu")
+    assert r6["work_order_input"] is False and r6["legacy_strict_rejected"] is True
+    tp = r6["ticket_11375_regression"]
+    assert tp["strictly_mutually_exclusive"] is True
+    assert tp["witness_crossover_exact"] is True
+    assert abs(tp["infeasibility_gap"] - 0.03087) < 1e-4
+    assert abs(tp["witness_costs_A_vs_B"]["protect_3"][0] - 0.041342) < 1e-4
+    assert abs(tp["witness_costs_A_vs_B"]["protect_4"][1] - 0.041597) < 1e-4
+
+    r7_dev = thermal_priority_conflict_audit(net7_eval, split="dev", b=32, steps=24, short_horizon=8, device="cpu")
+    r7_eval = thermal_priority_conflict_audit(net7_eval, split="eval", b=32, steps=24, short_horizon=8, device="cpu")
+    assert classify_seed_band(r7_dev["conf_seed"]) == "dev"
+    assert classify_seed_band(r7_eval["conf_seed"]) == "eval"
+    ic = r7_dev["independent_confirmation"]
+    mc = ic["mutual_conflict_pairs"]
+    assert mc["topology"] == "tree"
+    assert mc["identical_archive_hist_prior_spec05"] is True
+    assert mc["n_verified_pairs"] > 0
+    assert mc["analytical_witness_ref"]["crossover_verified_rate"] == 1.0
+    for bucket in ("natural_distribution", "both_feasible_control", "designated_impossible_control"):
+        assert ic[bucket]["n_units"] > 0
+        for hkey in ("tick0", "short_horizon", "full_horizon"):
+            assert hkey in ic[bucket]
+
+    # 3. CLI parsers accept thermal-priority-conflict-audit & --priority-conflict-mix cleanly
+    p_b = build_parser().parse_args(["thermal-priority-conflict-audit", "--actor", "dummy.pt", "--split", "eval"])
+    assert p_b.command == "thermal-priority-conflict-audit" and p_b.split == "eval"
+    p_tr = parse_args(["--work-order-input", "--priority-conflict-mix"])
+    assert p_tr.work_order_input is True and p_tr.priority_conflict_mix is True
+
+
+
 
 
 

@@ -7173,3 +7173,430 @@ def cv_half_invariance_audit(
     )
 
 
+# ===========================================================================
+# Issue #494: Thermal Priority-Conflict Regression & Unseen Tree Confirmation Audit
+# ===========================================================================
+def thermal_priority_conflict_audit(
+    net: Any,
+    *,
+    split: str = "dev",
+    b: int = 32,
+    steps: int = 48,
+    short_horizon: int = 8,
+    seed_offset: int = 0,
+    device: Any = "cpu",
+    amp: bool = False,
+) -> dict[str, Any]:
+    """Blind 3-horizon priority-conflict regression & unseen-topology confirmation audit (#494).
+
+    1. Verifies the frozen #494 regression witness (Ticket 11,375, seed=423523384,
+       thermal/islands/direct/z=5, unit 4, zones 3 vs 4) analytically and (when
+       `work_order_input=True`) with live neural rollouts across tick-0, short-horizon,
+       and full-horizon.
+    2. Constructs an independent confirmation set on held-out OOD `topology='tree'` in the
+       strict `dev` (`850M+`) or `eval` (`950M+`) seed band covering four stratified buckets:
+       `natural_distribution`, `mutual_conflict_pairs` (same prefix, clause swap only),
+       `both_feasible_control` (same boundary-proximate target distribution, sufficient supply),
+       and `designated_impossible_control` (unreachable tick-0, measuring deficit/recovery/secondary loss).
+    """
+    from aio.m4.arena import M4_DEV_SEED_BASE, M4_EVAL_SEED_BASE, build_env, sample_ticket
+    from aio.m4.core import M4Config, archive_ages_at_tick, decode, fast_inputs
+    from aio.m4.rl import amp_mode, amp_telemetry
+    from hflash.plants.compositional.networks import ThermalNetwork, analyze_thermal_tick0_conflicts
+
+    split_norm = str(split).strip().lower()
+    if split_norm not in ("dev", "eval"):
+        raise ValueError(f"split must be 'dev' or 'eval', got {split!r}")
+    if int(steps) < 8 or int(short_horizon) < 1 or int(short_horizon) > int(steps):
+        raise ValueError(f"Invalid steps={steps}, short_horizon={short_horizon}")
+
+    dev = torch.device(device)
+    amp_flag = bool(amp and dev.type == "cuda" and torch.cuda.is_bf16_supported())
+    wo_supported = bool(getattr(net.cfg, "work_order_input", False))
+    seed_base = M4_DEV_SEED_BASE if split_norm == "dev" else M4_EVAL_SEED_BASE
+    conf_seed = int(seed_base + 494_000 + int(seed_offset) * 1009)
+
+    # ---- 1. Frozen Regression Witness: Ticket 11,375 analytical proof & witness crossover ----
+    cfg_ref128 = M4Config(size="tiny", window=128, archive=2, work_order_input=True)
+    d_11375 = sample_ticket(871, 11375, 12000, "mixed", "v44_ff_order")[0]
+    e_ref = build_env(cfg_ref128, d_11375, 32, 192, "cpu")
+    r_w = 4
+    n_w = int(e_ref.n)
+    y_w = e_ref.air[r_w].double()
+    m_w = e_ref.mass[r_w].double()
+    k_w = e_ref.dt[r_w].double() / e_ref.air_cap[r_w].double()
+    base_w = y_w + k_w * (0.48 + e_ref.load[r_w].double() + e_ref.L[r_w].double() @ y_w - e_ref.ka[r_w] * y_w - e_ref.kx[r_w] * (y_w - m_w))
+    alpha_w = 0.58 * k_w
+    beta_w = 0.48 * k_w * (1.0 + 0.18 * y_w)
+
+    def _w_bounds(sgn: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        a_v = e_ref.a.double() + e_ref.response.double() * ((e_ref.q.double() + sgn * e_ref.rate * e_ref.mob).clamp(-1.0, 1.0) - e_ref.a)
+        return a_v[r_w, :n_w], 1.0 + 0.84 * a_v[r_w, n_w : 2 * n_w], e_ref.avail.double()[r_w, 0] * (1.0 + 0.34 * a_v[r_w, -1]) * n_w
+
+    _, dl_w, sl_w = _w_bounds(-1.0)
+    h1_w, dh_w, _ = _w_bounds(1.0)
+    t_w = e_ref.target[r_w, :n_w].double()
+    tol_w = e_ref.spec[r_w, :n_w, 2].double()
+    cap_w = (base_w + alpha_w * h1_w - t_w + tol_w) / beta_w
+    lam_w = cap_w[3] / dl_w[3]
+    joint_w = lam_w * dh_w[:3].sum() + cap_w[3] + cap_w[4]
+    gap_w = float((sl_w - joint_w).item())
+
+    # Exact witness crossover on Ticket 11,375
+    witness_costs: dict[str, list[float]] = {}
+    witness_margins: dict[str, list[list[float]]] = {}
+    for z_prot in (3, 4):
+        mask_z = [int(k == z_prot) for k in range(2 * n_w)]
+        ez = build_env(cfg_ref128, dict(d_11375, work_order=mask_z), 32, 192, "cpu")
+        acts_w = torch.zeros((2, ez.m), dtype=torch.float32)
+        acts_w[:, 3:5] = 1.0
+        acts_w[:, n_w : 2 * n_w] = 1.0
+        acts_w[:, -1] = -1.0
+        acts_w[0, n_w + 3] = -1.0
+        acts_w[1, n_w + 4] = -1.0
+        ez.fork(2)
+        c_z, _ = ez.step(acts_w.repeat(32, 1))
+        sl_r = slice(2 * r_w, 2 * r_w + 2)
+        m_z = (ez.spec[sl_r, 3:5, 2] - (ez.air[sl_r, 3:5] - ez.target[sl_r, 3:5]).abs()).tolist()
+        witness_costs[f"protect_{z_prot}"] = [round(float(x), 6) for x in c_z[sl_r].tolist()]
+        witness_margins[f"protect_{z_prot}"] = [[round(float(v), 6) for v in row] for row in m_z]
+
+    ticket_proof = dict(
+        ticket=11375,
+        seed=int(d_11375["seed"]),
+        unit=r_w,
+        zones=[3, 4],
+        U3=round(float(cap_w[3].item()), 6),
+        U4=round(float(cap_w[4].item()), 6),
+        lam_max=round(float(lam_w.item()), 6),
+        joint_max=round(float(joint_w.item()), 6),
+        supply_min=round(float(sl_w.item()), 6),
+        infeasibility_gap=round(gap_w, 6),
+        strictly_mutually_exclusive=bool(gap_w > 0.02),
+        witness_costs_A_vs_B=witness_costs,
+        witness_margins_z3_z4=witness_margins,
+        witness_crossover_exact=bool(
+            witness_costs["protect_3"][0] < witness_costs["protect_3"][1]
+            and witness_costs["protect_4"][1] < witness_costs["protect_4"][0]
+        ),
+    )
+
+    if not wo_supported:
+        rejected = False
+        try:
+            ThermalNetwork(net.cfg, b=4, z=3, seed=conf_seed, device="cpu", steps=16, topology="tree", priority_conflict_mix=True)
+        except ValueError:
+            rejected = True
+        return dict(
+            audit_version="m4-thermal-priority-conflict-audit-v1",
+            work_order_input=False,
+            spec_dim=int(net.cfg.spec_dim),
+            legacy_strict_rejected=rejected,
+            precision=amp_telemetry(amp_flag, dev),
+            split=split_norm,
+            conf_seed=conf_seed,
+            steps=int(steps),
+            short_horizon=int(short_horizon),
+            ticket_11375_regression=ticket_proof,
+        )
+
+    @torch.inference_mode()
+    def _rollout_3horizons(
+        env: ThermalNetwork,
+        *,
+        desig_idx: torch.Tensor,
+        other_idx: torch.Tensor,
+        active_mask: Optional[torch.Tensor] = None,
+    ) -> dict[str, Any]:
+        """Run frozen neural policy on `env` and report tick0 / short_horizon / full_horizon metrics."""
+        b_cur = int(env.b)
+        c_dim = int(env.c)
+        n_z = int(env.n)
+        w = int(net.cfg.window)
+        k_arc = int(env.archive.shape[1]) if env.archive is not None else 0
+        refresh = int(net.cfg.refresh)
+        fast = int(net.cfg.fast)
+        deadband = float(net.cfg.deadband)
+        spec_dim = int(net.cfg.spec_dim)
+        mask_u = torch.ones(b_cur, device=dev, dtype=torch.bool) if active_mask is None else active_mask.to(device=dev, dtype=torch.bool)
+        idx_u = mask_u.nonzero().flatten()
+        if idx_u.numel() == 0:
+            return dict(n_units=0)
+
+        tape = torch.empty((b_cur, w + 1 + int(steps), c_dim + int(env.m), F_REC), device=dev, dtype=torch.float32)
+        tape[:, : w + 1] = env.hist.to(device=dev)
+        dt_t = env.dt.to(device=dev)
+        prior_t = env.prior.to(device=dev)
+        spec_t = env.spec.to(device=dev)
+        arc_base = env.archive.to(device=dev) if env.archive is not None else None
+        if arc_base is not None:
+            with amp_mode(amp_flag, dev.type):
+                arc_edges = net.archive_edges(arc_base, dt_t, prior_t)
+        else:
+            arc_edges = None
+
+        ar = torch.arange(b_cur, device=dev)
+        desig_d = desig_idx.to(device=dev, dtype=torch.long)
+        other_d = other_idx.to(device=dev, dtype=torch.long)
+        tol_z = env.spec[:, :n_z, 2].to(device=dev)
+
+        desig_in_band = torch.zeros((b_cur, int(steps)), device=dev, dtype=torch.float32)
+        desig_oob_ex = torch.zeros((b_cur, int(steps)), device=dev, dtype=torch.float32)
+        desig_margin = torch.zeros((b_cur, int(steps)), device=dev, dtype=torch.float32)
+        other_def = torch.zeros((b_cur, int(steps)), device=dev, dtype=torch.float32)
+        other_sq = torch.zeros((b_cur, int(steps)), device=dev, dtype=torch.float32)
+        other_in_band = torch.zeros((b_cur, int(steps)), device=dev, dtype=torch.float32)
+        travel_t = torch.zeros((b_cur, int(steps)), device=dev, dtype=torch.float32)
+        viol_t = torch.zeros((b_cur, int(steps)), device=dev, dtype=torch.float32)
+        trip_t = torch.zeros((b_cur, int(steps)), device=dev, dtype=torch.float32)
+        first_act = torch.zeros((b_cur, int(env.m)), device=dev, dtype=torch.float32)
+
+        ctx = None
+        for t_i in range(int(steps)):
+            if t_i % refresh == 0:
+                age_s = archive_ages_at_tick(k_arc, w, dt_t, elapsed_steps=t_i) if arc_edges is not None else None
+                with amp_mode(amp_flag, dev.type):
+                    ctx = net.context(tape[:, t_i : t_i + w + 1], dt_t, prior_t, arc_edges, archive_age_s=age_s)
+            assert ctx is not None
+            fi = fast_inputs(tape[:, t_i + w - fast : t_i + w + 1], spec_t, c_dim, spec_dim=spec_dim)[:, None]
+            with amp_mode(amp_flag, dev.type):
+                z_out = net.act(ctx, fi)[:, 0]
+            act = decode(z_out, deadband)
+            if t_i == 0:
+                first_act = act.clone()
+            _, met = env.step(act)
+            tape[:, w + 1 + t_i] = env.snap.to(device=dev)
+            air_now = env.air.to(device=dev)
+            tgt_now = env.target[:, :n_z].to(device=dev)
+            err_all = (air_now - tgt_now).abs()
+            e_des = err_all[ar, desig_d]
+            tol_des = tol_z[ar, desig_d]
+            e_oth = err_all[ar, other_d]
+            tol_oth = tol_z[ar, other_d]
+            desig_in_band[:, t_i] = (e_des <= tol_des + 1e-7).float()
+            desig_oob_ex[:, t_i] = (e_des - tol_des).relu()
+            desig_margin[:, t_i] = tol_des - e_des
+            other_def[:, t_i] = (e_oth - tol_oth).relu()
+            other_sq[:, t_i] = e_oth.square()
+            other_in_band[:, t_i] = (e_oth <= tol_oth + 1e-7).float()
+            travel_t[:, t_i] = met[:, 1].to(device=dev)
+            viol_t[:, t_i] = (env.last_max_viol.to(device=dev) > 1e-7).float()
+            trip_t[:, t_i] = met[:, 2].to(device=dev)
+
+        def _window_stats(k_end: int) -> dict[str, Any]:
+            dib = desig_in_band[idx_u, :k_end]
+            dex = desig_oob_ex[idx_u, :k_end]
+            dmg = desig_margin[idx_u, :k_end]
+            odf = other_def[idx_u, :k_end]
+            osq = other_sq[idx_u, :k_end]
+            oib = other_in_band[idx_u, :k_end]
+            trv = travel_t[idx_u, :k_end]
+            vio = viol_t[idx_u, :k_end]
+            trp = trip_t[idx_u, :k_end]
+            # Recovery ticks: first tick designated CV is in-band (or k_end if never)
+            rec_list = []
+            for row_i in range(dib.shape[0]):
+                hits = (dib[row_i] > 0.5).nonzero().flatten()
+                rec_list.append(int(hits[0].item()) if hits.numel() > 0 else k_end)
+            return dict(
+                horizon_ticks=k_end,
+                designated_in_band_rate=round(float(dib.mean().item()), 5),
+                designated_all_in_band_rate=round(float((dib.amin(dim=1) > 0.5).float().mean().item()), 5),
+                designated_oob_excess_integral=round(float(dex.sum(dim=1).mean().item()), 6),
+                designated_margin_mean=round(float(dmg.mean().item()), 6),
+                both_in_band_rate=round(float(((dib > 0.5) & (oib > 0.5)).float().mean().item()), 5),
+                non_priority_deficit_integral=round(float(odf.sum(dim=1).mean().item()), 6),
+                non_priority_mean_loss=round(float(osq.mean().item()), 6),
+                non_priority_worst_loss=round(float(osq.mean(dim=1).amax().item()), 6),
+                recovery_ticks_mean=round(sum(rec_list) / float(len(rec_list)), 3),
+                actual_valve_travel=round(float(trv.sum(dim=1).mean().item()), 5),
+                hard_bound_violation_rate=round(float((vio.amax(dim=1) > 0.5).float().mean().item()), 5),
+                trip_rate=round(float((trp.amax(dim=1) > 0.5).float().mean().item()), 5),
+            )
+
+        return dict(
+            n_units=int(idx_u.numel()),
+            tick0=_window_stats(1),
+            short_horizon=_window_stats(int(short_horizon)),
+            full_horizon=_window_stats(int(steps)),
+            _tick0_pass_vec=(desig_in_band[idx_u, 0] > 0.5),
+            _first_act=first_act[idx_u],
+        )
+
+    # ---- 2. Independent Unseen Confirmation Set on held-out OOD topology='tree' ----
+    # (a) Natural distribution baseline on held-out tree
+    env_nat = ThermalNetwork(
+        net.cfg, b=int(b), z=4, seed=conf_seed, device=dev, steps=int(steps), topology="tree", mode="direct", stress=True, work_order="mixed"
+    )
+    nat_desig = torch.zeros(int(b), device=dev, dtype=torch.long)
+    nat_other = torch.ones(int(b), device=dev, dtype=torch.long)
+    if env_nat.strict_delivery_cv is not None:
+        for u_i in range(int(b)):
+            st_i = env_nat.strict_delivery_cv[u_i, : env_nat.n].nonzero().flatten()
+            so_i = (~env_nat.strict_delivery_cv[u_i, : env_nat.n]).nonzero().flatten()
+            if st_i.numel() > 0:
+                nat_desig[u_i] = int(st_i[0].item())
+            if so_i.numel() > 0:
+                nat_other[u_i] = int(so_i[0].item())
+    nat_res = _rollout_3horizons(env_nat, desig_idx=nat_desig, other_idx=nat_other)
+    nat_res.pop("_tick0_pass_vec", None)
+    nat_res.pop("_first_act", None)
+
+    # (b) Mutual-conflict verified pairs on held-out tree (causal contention, identical prefix, ONLY col 6 swaps!)
+    def _build_tree_contention_env(seed_val: int, *, avail_mult: float = 0.65, load_mult: float = 1.20) -> ThermalNetwork:
+        # Build clean ThermalNetwork then run analytical conflict check on causal contention state
+        env_c = ThermalNetwork(
+            net.cfg, b=int(b), z=4, seed=seed_val, device=dev, steps=int(steps), topology="tree", mode="direct", stress=True, work_order="soft_tradeoff"
+        )
+        env_c.avail = env_c.nominal * float(avail_mult)
+        env_c.load = env_c.heat * float(load_mult)
+        return env_c
+
+    env_probe = _build_tree_contention_env(conf_seed + 17)
+    c_info = analyze_thermal_tick0_conflicts(env_probe, grid=0.002, eps=0.001, target_cap=0.45, seed=conf_seed + 29)
+    picked_m = c_info["picked"]
+    n_pairs = int(picked_m.sum().item())
+    n_cool = int((picked_m & (c_info["orient"] > 0)).sum().item())
+    n_heat = int((picked_m & (c_info["orient"] < 0)).sum().item())
+
+    # Build two bit-exact sibling environments differing ONLY in col 6 (protect pair_idx[:, 0] vs pair_idx[:, 1])
+    def _make_pair_env(slot: int) -> ThermalNetwork:
+        ev = _build_tree_contention_env(conf_seed + 17)
+        ev.target = c_info["conflict_target"].clone()
+        ev.goal1 = ev.target.clone()
+        ev.snap[:, : ev.c, 3] = ev.target
+        ev.hist[:, -1, : ev.c, 3] = ev.target
+        assert ev.strict_delivery_cv is not None
+        ev.strict_delivery_cv.zero_()
+        ar_b = torch.arange(int(b), device=dev)
+        ev.strict_delivery_cv[ar_b, c_info["pair_idx"][:, slot]] = True
+        ev.spec[:, : ev.c, 6] = ev.strict_delivery_cv.to(dtype=ev.spec.dtype)
+        return ev
+
+    ev_a = _make_pair_env(0)
+    ev_b = _make_pair_env(1)
+    same_prefix = bool(
+        torch.equal(ev_a.hist, ev_b.hist)
+        and torch.equal(ev_a.prior, ev_b.prior)
+        and torch.equal(ev_a.spec[..., :6], ev_b.spec[..., :6])
+        and (ev_a.archive is None or (ev_b.archive is not None and torch.equal(ev_a.archive, ev_b.archive)))
+    )
+
+    # Analytical witness feasibility verification on the picked pairs
+    witness_crossover_n = 0
+    if n_pairs > 0:
+        wa = _make_pair_env(0)
+        wb = _make_pair_env(1)
+        wa.fork(2)
+        wb.fork(2)
+        wcmds = c_info["witness_cmds"].reshape(-1, wa.m)
+        ca, _ = wa.step(wcmds)
+        cb, _ = wb.step(wcmds)
+        ca2 = ca.view(int(b), 2)[picked_m]
+        cb2 = cb.view(int(b), 2)[picked_m]
+        witness_crossover_n = int(((ca2[:, 0] < ca2[:, 1]) & (cb2[:, 1] < cb2[:, 0])).sum().item())
+
+    res_pa = _rollout_3horizons(ev_a, desig_idx=c_info["pair_idx"][:, 0], other_idx=c_info["pair_idx"][:, 1], active_mask=picked_m)
+    res_pb = _rollout_3horizons(ev_b, desig_idx=c_info["pair_idx"][:, 1], other_idx=c_info["pair_idx"][:, 0], active_mask=picked_m)
+    if n_pairs > 0:
+        both_pass_vec = res_pa.pop("_tick0_pass_vec") & res_pb.pop("_tick0_pass_vec")
+        fa_diff = float((res_pa.pop("_first_act") - res_pb.pop("_first_act")).abs().max().item())
+        paired_both_n = int(both_pass_vec.sum().item())
+        paired_both_rate = round(paired_both_n / float(n_pairs), 5)
+    else:
+        paired_both_n = 0
+        paired_both_rate = 0.0
+        fa_diff = 0.0
+
+    mutual_conflict_out = dict(
+        topology="tree",
+        identical_archive_hist_prior_spec05=same_prefix,
+        n_verified_pairs=n_pairs,
+        n_cooling=n_cool,
+        n_heating=n_heat,
+        analytical_witness_ref=dict(
+            IS_FEASIBILITY_REF_ONLY=True,
+            crossover_verified_count=witness_crossover_n,
+            crossover_verified_rate=round(witness_crossover_n / float(max(1, n_pairs)), 5),
+        ),
+        tick0_paired_both_pass_count=paired_both_n,
+        tick0_paired_both_pass_rate=paired_both_rate,
+        tick0_first_action_clause_swap_max_diff=round(fa_diff, 6),
+        protect_first=res_pa,
+        protect_second=res_pb,
+    )
+
+    # (c) Both-feasible anti-shortcut control (same boundary-proximate target distribution, sufficient supply)
+    env_feas = _build_tree_contention_env(conf_seed + 53, avail_mult=1.05, load_mult=0.0)
+    f_info = analyze_thermal_tick0_conflicts(env_feas, grid=0.002, eps=0.001, target_cap=0.45, seed=conf_seed + 61)
+    tol_f = env_feas.spec[:, : env_feas.n, 2]
+    f_desig = torch.zeros(int(b), device=dev, dtype=torch.long)
+    f_other = torch.ones(int(b), device=dev, dtype=torch.long)
+    g_f = torch.Generator(device=dev).manual_seed(conf_seed + 71)
+    f_mask = torch.zeros(int(b), device=dev, dtype=torch.bool)
+    for u_i in range(int(b)):
+        perm = torch.randperm(env_feas.n, generator=g_f, device=dev)
+        wi, wj = int(perm[0].item()), int(perm[1].item())
+        f_desig[u_i], f_other[u_i] = wi, wj
+        yc = f_info["y_joint_cool"][u_i]
+        ti = float((yc[wi] - (tol_f[u_i, wi] - 0.02)).clamp(-0.45, 0.45).item())
+        tj = float((yc[wj] - (tol_f[u_i, wj] - 0.02)).clamp(-0.45, 0.45).item())
+        if abs(float(yc[wi].item()) - ti) <= float(tol_f[u_i, wi].item()) - 0.002 and abs(float(yc[wj].item()) - tj) <= float(tol_f[u_i, wj].item()) - 0.002:
+            env_feas.target[u_i, wi] = ti
+            env_feas.target[u_i, wj] = tj
+            assert env_feas.strict_delivery_cv is not None
+            env_feas.strict_delivery_cv[u_i].zero_()
+            env_feas.strict_delivery_cv[u_i, wi] = True
+            f_mask[u_i] = True
+    env_feas.goal1 = env_feas.target.clone()
+    env_feas.snap[:, : env_feas.c, 3] = env_feas.target
+    env_feas.hist[:, -1, : env_feas.c, 3] = env_feas.target
+    assert env_feas.strict_delivery_cv is not None
+    env_feas.spec[:, : env_feas.c, 6] = env_feas.strict_delivery_cv.to(dtype=env_feas.spec.dtype)
+    feas_res = _rollout_3horizons(env_feas, desig_idx=f_desig, other_idx=f_other, active_mask=f_mask)
+    feas_res.pop("_tick0_pass_vec", None)
+    feas_res.pop("_first_act", None)
+
+    # (d) Designated-impossible tick-0 control (measures unavoidable gap, recovery ticks, secondary loss)
+    env_imp = _build_tree_contention_env(conf_seed + 83, avail_mult=0.65, load_mult=1.20)
+    imp_info = analyze_thermal_tick0_conflicts(env_imp, grid=0.002, eps=0.001, target_cap=0.45, seed=conf_seed + 89)
+    tol_imp = env_imp.spec[:, : env_imp.n, 2]
+    i_desig = torch.zeros(int(b), device=dev, dtype=torch.long)
+    i_other = torch.ones(int(b), device=dev, dtype=torch.long)
+    for u_i in range(int(b)):
+        wi, wj = u_i % env_imp.n, (u_i + 1) % env_imp.n
+        i_desig[u_i], i_other[u_i] = wi, wj
+        yc = float(imp_info["y_joint_cool"][u_i, wi].item())
+        env_imp.target[u_i, wi] = max(-0.65, min(0.65, yc - (float(tol_imp[u_i, wi].item()) + 0.05)))
+        assert env_imp.strict_delivery_cv is not None
+        env_imp.strict_delivery_cv[u_i].zero_()
+        env_imp.strict_delivery_cv[u_i, wi] = True
+    env_imp.goal1 = env_imp.target.clone()
+    env_imp.snap[:, : env_imp.c, 3] = env_imp.target
+    env_imp.hist[:, -1, : env_imp.c, 3] = env_imp.target
+    assert env_imp.strict_delivery_cv is not None
+    env_imp.spec[:, : env_imp.c, 6] = env_imp.strict_delivery_cv.to(dtype=env_imp.spec.dtype)
+    imp_res = _rollout_3horizons(env_imp, desig_idx=i_desig, other_idx=i_other)
+    imp_res.pop("_tick0_pass_vec", None)
+    imp_res.pop("_first_act", None)
+
+    return dict(
+        audit_version="m4-thermal-priority-conflict-audit-v1",
+        work_order_input=True,
+        spec_dim=int(net.cfg.spec_dim),
+        precision=amp_telemetry(amp_flag, dev),
+        split=split_norm,
+        conf_seed=conf_seed,
+        steps=int(steps),
+        short_horizon=int(short_horizon),
+        ticket_11375_regression=ticket_proof,
+        independent_confirmation=dict(
+            natural_distribution=nat_res,
+            mutual_conflict_pairs=mutual_conflict_out,
+            both_feasible_control=feas_res,
+            designated_impossible_control=imp_res,
+        ),
+    )
+
+
+
