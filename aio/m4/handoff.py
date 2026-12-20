@@ -932,6 +932,10 @@ def first_actions(
     blocked: Sequence[Sequence[str]],
     archive: bool = True,
     prior_override: Optional[torch.Tensor] = None,
+    *,
+    archive_age_s: Optional[torch.Tensor] = None,
+    archive_valid: Optional[torch.Tensor] = None,
+    archive_order_override: Optional[str] = None,
 ) -> list[dict[str, Any]]:
     """Independent handover probes with zero accumulated interventions on passive recordings."""
     fields, c, dt, spec, prior = manifest(site)
@@ -958,7 +962,16 @@ def first_actions(
     cur = hist_d[:, -w - 1 :]
     arc = _extract_archive_chunks(hist_d, w, k_arc) if k_arc > 0 else None
     fast = fast_inputs(cur[:, -net.cfg.fast - 1 :], s, c)
-    z = net(cur, d, p_use[None].expand(b, -1, -1, -1), fast[:, None], arc)[:, 0]
+    z = net(
+        cur,
+        d,
+        p_use[None].expand(b, -1, -1, -1),
+        fast[:, None],
+        arc,
+        archive_age_s=archive_age_s,
+        archive_valid=archive_valid,
+        archive_order_override=archive_order_override,
+    )[:, 0]
     a = decode(z, net.cfg.deadband).detach().cpu()
 
     out: list[dict[str, Any]] = []
@@ -997,7 +1010,9 @@ class AIO:
         self._last_decision: Optional[dict[str, Any]] = None
         self._hist: Optional[torch.Tensor] = None
         self._archive_edges: Optional[torch.Tensor] = None
-        self._ctx: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = None
+        self._archive_end_times_s: Optional[torch.Tensor] = None
+        self._archive_valid: Optional[torch.Tensor] = None
+        self._ctx: Optional[tuple[torch.Tensor, ...]] = None
         self._tick: int = 0
 
     @classmethod
@@ -1055,8 +1070,46 @@ class AIO:
         self._last_decision = None
         self._hist = None
         self._archive_edges = None
+        self._archive_end_times_s = None
+        self._archive_valid = None
         self._ctx = None
         self._tick = 0
+
+    def _context_at(
+        self,
+        hist_t: torch.Tensor,
+        now_s_val: float,
+        *,
+        archive_order_override: Optional[str] = None,
+    ) -> tuple[torch.Tensor, ...]:
+        assert self._dt_t is not None and self._prior_t is not None
+        if self._archive_edges is None:
+            return self.net.context(hist_t, self._dt_t, self._prior_t, None)
+        mode = self.cfg.archive_order if archive_order_override is None else str(archive_order_override)
+        if mode == "none" and self._archive_valid is None:
+            return self.net.context(hist_t, self._dt_t, self._prior_t, self._archive_edges)
+        age_s: Optional[torch.Tensor] = None
+        valid_t: Optional[torch.Tensor] = self._archive_valid
+        if self._archive_end_times_s is not None:
+            raw_age = float(now_s_val) - self._archive_end_times_s
+            # Any chunk whose recorded end timestamp lies in the future relative to `now_s_val`
+            # is strictly non-causal and masked invalid.
+            causal_ok = (raw_age >= -1e-9).to(dtype=torch.float32)
+            age_s = raw_age.clamp_min(0.0)
+            if valid_t is None:
+                if not bool((causal_ok > 0.5).all().item()):
+                    valid_t = causal_ok
+            else:
+                valid_t = valid_t * causal_ok
+        return self.net.context(
+            hist_t,
+            self._dt_t,
+            self._prior_t,
+            self._archive_edges,
+            archive_age_s=age_s,
+            archive_valid=valid_t,
+            archive_order_override=archive_order_override,
+        )
 
     @torch.no_grad()
     def initialize(
@@ -1074,6 +1127,10 @@ class AIO:
         archive: bool = True,
         prior_override: Optional[torch.Tensor] = None,
         state: Optional[Union[SignalStateInput, Sequence[SignalStateInput]]] = None,
+        archive_chunks: Optional[torch.Tensor] = None,
+        archive_end_times_s: Optional[Sequence[float]] = None,
+        archive_valid: Optional[Sequence[bool]] = None,
+        archive_revisions: Optional[Sequence[Optional[str]]] = None,
     ) -> None:
         """Initialize a new takeover session, clearing any prior context and encoding archive once.
 
@@ -1200,12 +1257,69 @@ class AIO:
 
         cur = tape_d[:, -w - 1 :].clone()
         arc_edges: Optional[torch.Tensor] = None
-        if archive and self.cfg.archive > 0:
+        arc_end_times_t: Optional[torch.Tensor] = None
+        arc_valid_t: Optional[torch.Tensor] = None
+        site_rev = str(site["revision"])
+
+        if archive and archive_chunks is not None:
+            ac = torch.as_tensor(archive_chunks, dtype=torch.float32).detach()
+            if ac.ndim == 5 and ac.shape[0] == 1:
+                ac = ac[0]
+            if ac.ndim != 4 or ac.shape[1:] != (w + 1, n_ch, F_REC):
+                raise ValueError(
+                    f"Expected archive_chunks shape (K, {w + 1}, {n_ch}, {F_REC}), got {tuple(ac.shape)}"
+                )
+            if not torch.isfinite(ac).all() or bool((ac[..., 2] < 0).any().item()):
+                raise ValueError("invalid archive_chunks")
+            k_use = int(ac.shape[0])
+            if k_use >= 1:
+                ac_d = _sanitize_dv_tensor(fields, nc, ac.to(device=self.device, dtype=torch.float32)[None])
+                arc_edges = self.net.archive_edges(ac_d, dt_t, prior_t)
+                if archive_end_times_s is not None:
+                    if len(archive_end_times_s) != k_use:
+                        raise ValueError(f"archive_end_times_s length {len(archive_end_times_s)} != {k_use}")
+                    end_vals = [float(x) for x in archive_end_times_s]
+                    if not all(math.isfinite(x) for x in end_vals):
+                        raise ValueError("archive_end_times_s must be finite")
+                    arc_end_times_t = torch.tensor([end_vals], device=self.device, dtype=torch.float32)
+                else:
+                    steps_ago = torch.arange(k_use, 0, -1, device=self.device, dtype=torch.float32)
+                    arc_end_times_t = (float(end_now) - steps_ago * float(w) * dt_f)[None, :]
+        elif archive and self.cfg.archive > 0:
             avail_chunks = (t_len - 1) // w - 1
             k_use = min(int(self.cfg.archive), avail_chunks)
             if k_use >= 1:
                 arc_t = _extract_archive_chunks(tape_d, w, k_use)
                 arc_edges = self.net.archive_edges(arc_t, dt_t, prior_t)
+                if archive_end_times_s is not None:
+                    if len(archive_end_times_s) != k_use:
+                        raise ValueError(f"archive_end_times_s length {len(archive_end_times_s)} != {k_use}")
+                    end_vals = [float(x) for x in archive_end_times_s]
+                    if not all(math.isfinite(x) for x in end_vals):
+                        raise ValueError("archive_end_times_s must be finite")
+                    arc_end_times_t = torch.tensor([end_vals], device=self.device, dtype=torch.float32)
+                else:
+                    steps_ago = torch.arange(k_use, 0, -1, device=self.device, dtype=torch.float32)
+                    arc_end_times_t = (float(end_now) - steps_ago * float(w) * dt_f)[None, :]
+
+        if arc_edges is not None:
+            k_final = int(arc_edges.shape[1])
+            valid_flags = [True] * k_final
+            has_explicit_valid = False
+            if archive_valid is not None:
+                if len(archive_valid) != k_final:
+                    raise ValueError(f"archive_valid length {len(archive_valid)} != {k_final}")
+                valid_flags = [bool(v) for v in archive_valid]
+                has_explicit_valid = True
+            if archive_revisions is not None:
+                if len(archive_revisions) != k_final:
+                    raise ValueError(f"archive_revisions length {len(archive_revisions)} != {k_final}")
+                for idx_r, rev_r in enumerate(archive_revisions):
+                    if rev_r is None or str(rev_r) != site_rev:
+                        valid_flags[idx_r] = False
+                has_explicit_valid = True
+            if has_explicit_valid or not all(valid_flags):
+                arc_valid_t = torch.tensor([[1.0 if v else 0.0 for v in valid_flags]], device=self.device, dtype=torch.float32)
 
         self._fields = fields
         self._role = role
@@ -1221,6 +1335,8 @@ class AIO:
         self._last_decision = None
         self._hist = cur
         self._archive_edges = arc_edges
+        self._archive_end_times_s = arc_end_times_t
+        self._archive_valid = arc_valid_t
         self._ctx = None
         self._tick = 0
         self._initialized = True
@@ -1484,7 +1600,7 @@ class AIO:
                                     raise ValueError("nonfinite")
                                 hist_cur = torch.cat((hist_cur[:, 1:], mid_t[None, None]), dim=1)
                                 if ctx_cur is None or (tick_cur % self.cfg.refresh == 0):
-                                    ctx_cur = self.net.context(hist_cur, self._dt_t, self._prior_t, self._archive_edges)
+                                    ctx_cur = self._context_at(hist_cur, t_mid)
                                 tick_cur += 1
                         else:
                             # All `n_steps` rows supplied: advance rows `0 .. n_steps-2` in causal order.
@@ -1524,7 +1640,7 @@ class AIO:
                                     mid_clean = _mask_dv_row(mid_row, new_latest, t_mid, False)
                                 hist_cur = torch.cat((hist_cur[:, 1:], mid_clean[None, None]), dim=1)
                                 if ctx_cur is None or (tick_cur % self.cfg.refresh == 0):
-                                    ctx_cur = self.net.context(hist_cur, self._dt_t, self._prior_t, self._archive_edges)
+                                    ctx_cur = self._context_at(hist_cur, t_mid)
                                 tick_cur += 1
 
                     # Final row at `t_now`: apply explicit `state_single` only at `t_now`.
@@ -1634,7 +1750,7 @@ class AIO:
                             raise ValueError("nonfinite")
                         hist_cur = torch.cat((hist_cur[:, 1:], mid_t[None, None]), dim=1)
                         if ctx_cur is None or (tick_cur % self.cfg.refresh == 0):
-                            ctx_cur = self.net.context(hist_cur, self._dt_t, self._prior_t, self._archive_edges)
+                            ctx_cur = self._context_at(hist_cur, t_mid)
                         tick_cur += 1
 
                     for ev in state_events_final.values():
@@ -1663,7 +1779,7 @@ class AIO:
 
         eff_tick = (self._tick - 1) if same_tick_inplace else self._tick
         if self._ctx is None or (eff_tick % self.cfg.refresh == 0):
-            self._ctx = self.net.context(self._hist, self._dt_t, self._prior_t, self._archive_edges)
+            self._ctx = self._context_at(self._hist, self._last_now_s)
         fast = fast_inputs(self._hist[:, -self.cfg.fast - 1 :], self._spec_t, self._nc)
         mu = self.net.act(self._ctx, fast[:, None])[:, 0]
         action_row = decode(mu, self.cfg.deadband)[0].detach().cpu().tolist()

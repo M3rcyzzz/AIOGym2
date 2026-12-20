@@ -749,6 +749,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Enable narrow per-tick read-only DV feedforward fast path in DirectPolicy (#453).",
     )
+    p.add_argument(
+        "--archive-order",
+        choices=("none", "last", "age_gate", "age_scan"),
+        default="none",
+        help="Multi-chunk archive ordering/recency aggregation mode (#472; default 'none' preserves v4.3).",
+    )
 
     p.add_argument("--steps", type=int, default=128)
     p.add_argument("--groups", type=int, default=4)
@@ -894,6 +900,7 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
                 r_dim=r_dim,
                 grad_ckpt=bool(a.grad_ckpt),
                 dv_fast_path=bool(a.dv_fast_path),
+                archive_order=str(a.archive_order),
             )
             table[k] = dict(params=model_size(c), name=model_name(c), effective_r=c.effective_r)
         print(json.dumps(table, indent=2), flush=True)
@@ -960,6 +967,7 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
         r_dim=r_dim,
         grad_ckpt=bool(a.grad_ckpt),
         dv_fast_path=bool(a.dv_fast_path),
+        archive_order=str(a.archive_order),
     )
     mname = model_name(cfg)
     n_params = model_size(cfg)
