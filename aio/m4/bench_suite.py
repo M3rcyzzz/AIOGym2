@@ -3931,10 +3931,16 @@ def _format_handover_markdown(report: Mapping[str, Any]) -> str:
     lines.append("")
     ov = report["overall"]
     lines.append(
-        f"- **Allocated Orders**: `{ov['n_orders']}` (paired exogenous seed=`{ov.get('paired_exogenous_seed')}`) | "
-        f"**Delivered**: `{ov['n_delivered']} ({ov['delivered_pct']:.1f}%)` | "
-        f"**Rejected/Handback**: `{ov['rejected_or_handback_pct']:.1f}%` | "
-        f"**Autonomous Ticks**: `{ov['autonomous_ticks_pct']:.1f}%` | **Hard Viol/Trips**: `{ov['hard_viol_trips']}`"
+        f"- **Allocated Order Conditions**: `{ov['n_orders']}` (`{ov.get('n_base_units', '?')}` base units × 9 auth×prior cells, "
+        f"paired exogenous seed=`{ov['paired_exogenous_seed']}`, split_role=`{ov.get('split_role', 'milestone_regression')}`)"
+    )
+    lines.append(
+        f"- **Delivery Breakdown (#455)**: `safe_no_event={ov.get('n_safe_no_event', '?')}/{ov['n_orders']}`, "
+        f"`non_inferior(<=legacy+1e-9)={ov['n_delivered']}/{ov['n_orders']} ({ov['delivered_pct']:.1f}%)`, "
+        f"`tied={ov.get('n_tied_vs_legacy', '?')}`, `strict_beat(<-1e-6)={ov.get('n_strict_beat_legacy', '?')}`, "
+        f"`last4_inband={ov.get('n_last4_inband', '?')}` (legacy `{ov.get('legacy_last4_inband', '?')}`), "
+        f"`strict_beat&last4={ov.get('n_strict_beat_and_last4_inband', '?')}`, "
+        f"`rej/hb={ov['rejected_or_handback_pct']:.1f}%`, `auto={ov['autonomous_ticks_pct']:.1f}%`, `hard_vt={ov['hard_viol_trips']}`"
     )
     lines.append(
         f"- **Full-Shift Cost (`J_full_shift`)**: `{ov['J_full_shift']:.5f}` (tail10=`{ov['tail10']:.5f}`) vs "
@@ -3942,17 +3948,23 @@ def _format_handover_markdown(report: Mapping[str, Any]) -> str:
         f"`dev_tuned_PI`=`{ov['comparators']['dev_tuned_PI']['J']:.5f}`, "
         f"`fast_suffix_only`=`{ov['comparators']['fast_suffix_only']['J']:.5f}`"
     )
+    lines.append(
+        f"- **Base-Unit Block CI95 vs Legacy (`n={ov.get('n_base_units', '?')}`)**: "
+        f"`delta={ov['J_vs_legacy']['delta']:+.5f}`, `block_ci95={ov['J_vs_legacy']['ci95']}` "
+        f"(flat_ci95={ov.get('J_vs_legacy_flat', ov['J_vs_legacy'])['ci95']})"
+    )
     lines.append(f"- **Econ Delta vs Legacy**: `{ov['econ_delta']:+.5f}` | **Travel**: `{ov['travel']:.3f}`")
     lines.append("")
     lines.append("## 1. Blind Unseen Family: `CompressedAirHeaderPlant` (3 Auth × 3 Prior, Paired Exogenous Grid)")
     lines.append("")
-    lines.append("| Order Set | Delivered % | Rej/HB % | Auto % | Hard-Lim OK | Last4 InBand | Bound Status | J_full | Legacy J | Dev-PI J | Fast-Only J | Econ Δ |")
-    lines.append("|---|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|")
+    lines.append("| Order Set | NonInf % | StrictBeat | Tied | Hard-Lim OK | Last4 InBand (Leg) | Strict&Last4 | Bound Status | J_full | Legacy J | Dev-PI J | Fast-Only J | Econ Δ |")
+    lines.append("|---|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|")
     for k, v in report["compressed_air_header"].items():
         lines.append(
-            f"| `{k}` | {v['delivered_pct']:.1f}% | {v['rejected_or_handback_pct']:.1f}% | "
-            f"{v['autonomous_ticks_pct']:.1f}% | {v['hard_limit_satisfied']}/{v['n_orders']} | "
-            f"{v['last4_inband']}/{v['n_orders']} | `{v['bound_status']}` | {v['J_full_shift']:.4f} | "
+            f"| `{k}` | {v['delivered_pct']:.1f}% | {v.get('n_strict_beat_legacy', 0)}/{v['n_orders']} | "
+            f"{v.get('n_tied_vs_legacy', 0)}/{v['n_orders']} | {v['hard_limit_satisfied']}/{v['n_orders']} | "
+            f"{v['last4_inband']}/{v['n_orders']} ({v.get('legacy_last4_inband', 0)}) | "
+            f"{v.get('n_strict_beat_and_last4_inband', 0)}/{v['n_orders']} | `{v['bound_status']}` | {v['J_full_shift']:.4f} | "
             f"{v['comparators']['keep_old_controller']['J']:.4f} | {v['comparators']['dev_tuned_PI']['J']:.4f} | "
             f"{v['comparators']['fast_suffix_only']['J']:.4f} | {v['econ_delta']:+.4f} |"
         )
@@ -4026,9 +4038,17 @@ def run_handover_audit(a: argparse.Namespace) -> dict[str, Any]:
     all_leg_econ: list[np.ndarray] = []
     all_travel: list[np.ndarray] = []
     all_delivered: list[np.ndarray] = []
+    all_safe_no_event: list[np.ndarray] = []
+    all_strict_beat: list[np.ndarray] = []
+    all_tied: list[np.ndarray] = []
+    all_strict_worse: list[np.ndarray] = []
+    all_last4: list[np.ndarray] = []
+    all_leg_last4: list[np.ndarray] = []
+    all_strict_and_last4: list[np.ndarray] = []
     all_rej_hb: list[np.ndarray] = []
     all_auto_frac: list[np.ndarray] = []
     all_hard_vt: list[np.ndarray] = []
+    cell_keys_order: list[str] = []
     bound_status_totals: dict[str, int] = dict(witnessed_feasible=0, proven_infeasible=0, unproven=0)
     load_profile_counts: dict[str, int] = {p: 0 for p in AIR_LOAD_PROFILES}
 
@@ -4040,7 +4060,14 @@ def run_handover_audit(a: argparse.Namespace) -> dict[str, Any]:
     air_results: dict[str, Any] = {}
     auth_modes = ("direct", "inner_sp", "partial_outage")
     prior_tiers = ("full", "primary_only", "none")
-    air_eval_seed = M4_EVAL_SEED_BASE + 80_000
+    seed_offset = int(getattr(a, "seed_offset", 0) or 0)
+    if seed_offset < 0:
+        raise ValueError(f"seed_offset must be >= 0, got {seed_offset}")
+    from aio.m4.eval_envs import assert_seed_split as _assert_seed_split
+
+    air_eval_seed = M4_EVAL_SEED_BASE + 80_000 + seed_offset
+    _assert_seed_split(air_eval_seed, "eval", context="handover_audit:air_eval_seed")
+    air_split_role = "milestone_regression" if seed_offset == 0 else "fresh_unseen_audit"
     air_dev_seed = M4_DEV_SEED_BASE + 80_000
     for auth_mode in auth_modes:
         for prior_tier in prior_tiers:
@@ -4086,7 +4113,13 @@ def run_handover_audit(a: argparse.Namespace) -> dict[str, Any]:
             load_profile_counts["nominal"] += b_air
 
             rej_or_hb = r_cand["rejected"] | r_cand["handed_back"]
-            delivered = (r_cand["hard_viol_trip"] < 0.5) & (~rej_or_hb) & (r_cand["J"] <= r_leg["J"] + 1e-9)
+            safe_no_event = r_cand["hard_limit_satisfied"] & (r_cand["hard_viol_trip"] < 0.5) & (~rej_or_hb)
+            delta_leg = r_cand["J"] - r_leg["J"]
+            delivered = safe_no_event & (delta_leg <= 1e-9)
+            strict_beat = safe_no_event & (delta_leg < -1e-6)
+            tied_leg = safe_no_event & (np.abs(delta_leg) <= 1e-6)
+            strict_worse = safe_no_event & (delta_leg > 1e-6)
+            strict_and_last4 = strict_beat & r_cand["last4_inband"]
             econ_delta = float((r_cand["econ_cost"] - r_leg["econ_cost"]).mean())
 
             air_results[key] = dict(
@@ -4095,8 +4128,15 @@ def run_handover_audit(a: argparse.Namespace) -> dict[str, Any]:
                 load_profile="nominal",
                 exogenous_seed=air_eval_seed,
                 n_orders=b_air,
+                n_safe_no_event=int(safe_no_event.sum()),
                 n_delivered=int(delivered.sum()),
+                n_non_inferior_vs_legacy=int(delivered.sum()),
                 delivered_pct=round(float(delivered.mean() * 100.0), 2),
+                n_strict_beat_legacy=int(strict_beat.sum()),
+                strict_beat_legacy_pct=round(float(strict_beat.mean() * 100.0), 2),
+                n_tied_vs_legacy=int(tied_leg.sum()),
+                n_strict_worse_than_legacy=int(strict_worse.sum()),
+                n_strict_beat_and_last4_inband=int(strict_and_last4.sum()),
                 n_rejected_or_handback=int(rej_or_hb.sum()),
                 rejected_or_handback_pct=round(float(rej_or_hb.mean() * 100.0), 2),
                 autonomous_ticks_pct=round(float(r_cand["auto_frac"].mean() * 100.0), 2),
@@ -4154,9 +4194,17 @@ def run_handover_audit(a: argparse.Namespace) -> dict[str, Any]:
             all_leg_econ.append(r_leg["econ_cost"])
             all_travel.append(r_cand["travel"])
             all_delivered.append(delivered.astype(np.float64))
+            all_safe_no_event.append(safe_no_event.astype(np.float64))
+            all_strict_beat.append(strict_beat.astype(np.float64))
+            all_tied.append(tied_leg.astype(np.float64))
+            all_strict_worse.append(strict_worse.astype(np.float64))
+            all_last4.append(r_cand["last4_inband"].astype(np.float64))
+            all_leg_last4.append(r_leg["last4_inband"].astype(np.float64))
+            all_strict_and_last4.append(strict_and_last4.astype(np.float64))
             all_rej_hb.append(rej_or_hb.astype(np.float64))
             all_auto_frac.append(r_cand["auto_frac"])
             all_hard_vt.append(r_cand["hard_viol_trip"])
+            cell_keys_order.append(key)
 
     # Separate honest load-profile stress probe (paired exogenous seed across all 3 profiles,
     # comparing direct vs inner_sp and reporting empirical hard-limit satisfaction, last4_inband,
@@ -4358,23 +4406,81 @@ def run_handover_audit(a: argparse.Namespace) -> dict[str, Any]:
         )
 
     # Aggregate overall handover metrics across all allocated CompressedAirHeaderPlant shift orders.
-    cat_cand_j = np.concatenate(all_cand_j, axis=0)
-    cat_leg_j = np.concatenate(all_leg_j, axis=0)
-    cat_pi_j = np.concatenate(all_pi_j, axis=0)
-    cat_fast_j = np.concatenate(all_fast_j, axis=0)
+    # Because the 9 auth x prior cells share identical base plants (0..b_air-1), cluster/block
+    # bootstrap over the `b_air` independent base units is reported as the primary CI (#455).
+    mat_cand_j = np.stack(all_cand_j, axis=0)  # (9, b_air)
+    mat_leg_j = np.stack(all_leg_j, axis=0)
+    mat_pi_j = np.stack(all_pi_j, axis=0)
+    mat_fast_j = np.stack(all_fast_j, axis=0)
+    mat_safe = np.stack(all_safe_no_event, axis=0)
+    mat_strict = np.stack(all_strict_beat, axis=0)
+    mat_last4 = np.stack(all_last4, axis=0)
+    mat_strict_last4 = np.stack(all_strict_and_last4, axis=0)
+    mat_delta_leg = mat_cand_j - mat_leg_j
+
+    cat_cand_j = mat_cand_j.reshape(-1)
+    cat_leg_j = mat_leg_j.reshape(-1)
+    cat_pi_j = mat_pi_j.reshape(-1)
+    cat_fast_j = mat_fast_j.reshape(-1)
     cat_cand_econ = np.concatenate(all_cand_econ, axis=0)
     cat_leg_econ = np.concatenate(all_leg_econ, axis=0)
     cat_travel = np.concatenate(all_travel, axis=0)
     cat_deliv = np.concatenate(all_delivered, axis=0)
+    cat_safe = mat_safe.reshape(-1)
+    cat_strict = mat_strict.reshape(-1)
+    cat_tied = np.concatenate(all_tied, axis=0)
+    cat_worse = np.concatenate(all_strict_worse, axis=0)
+    cat_last4 = mat_last4.reshape(-1)
+    cat_leg_last4 = np.concatenate(all_leg_last4, axis=0)
+    cat_strict_last4 = mat_strict_last4.reshape(-1)
     cat_rej_hb = np.concatenate(all_rej_hb, axis=0)
     cat_auto = np.concatenate(all_auto_frac, axis=0)
     cat_hvt = np.concatenate(all_hard_vt, axis=0)
 
+    per_base_unit: list[dict[str, Any]] = []
+    for u_idx in range(b_air):
+        u_deltas = mat_delta_leg[:, u_idx]
+        worst_c = int(np.argmax(u_deltas))
+        per_base_unit.append(
+            dict(
+                base_unit=u_idx,
+                safe_cells=int(mat_safe[:, u_idx].sum()),
+                strict_beat_cells=int(mat_strict[:, u_idx].sum()),
+                last4_inband_cells=int(mat_last4[:, u_idx].sum()),
+                strict_and_last4_cells=int(mat_strict_last4[:, u_idx].sum()),
+                mean_delta_J_vs_legacy=round(float(u_deltas.mean()), 6),
+                worst_cell=cell_keys_order[worst_c],
+                worst_cell_delta_J=round(float(u_deltas[worst_c]), 6),
+            )
+        )
+
+    j_vs_leg_block = paired_bootstrap_summary(mat_delta_leg.mean(axis=0))
+    j_vs_leg_flat = paired_bootstrap_summary(cat_cand_j - cat_leg_j)
+    j_vs_pi_block = paired_bootstrap_summary((mat_cand_j - mat_pi_j).mean(axis=0))
+    j_vs_pi_flat = paired_bootstrap_summary(cat_cand_j - cat_pi_j)
+    j_vs_fast_block = paired_bootstrap_summary((mat_cand_j - mat_fast_j).mean(axis=0))
+    j_vs_fast_flat = paired_bootstrap_summary(cat_cand_j - cat_fast_j)
+
     overall: dict[str, Any] = dict(
         n_orders=int(cat_cand_j.size),
+        n_base_units=int(b_air),
+        n_cells_per_base_unit=int(len(cell_keys_order)),
         paired_exogenous_seed=air_eval_seed,
+        seed_offset=seed_offset,
+        split_role=air_split_role,
+        n_safe_no_event=int(cat_safe.sum()),
         n_delivered=int(cat_deliv.sum()),
+        n_non_inferior_vs_legacy=int(cat_deliv.sum()),
         delivered_pct=round(float(cat_deliv.mean() * 100.0), 2),
+        n_strict_beat_legacy=int(cat_strict.sum()),
+        strict_beat_legacy_pct=round(float(cat_strict.mean() * 100.0), 2),
+        n_tied_vs_legacy=int(cat_tied.sum()),
+        n_strict_worse_than_legacy=int(cat_worse.sum()),
+        n_last4_inband=int(cat_last4.sum()),
+        legacy_last4_inband=int(cat_leg_last4.sum()),
+        n_strict_beat_and_last4_inband=int(cat_strict_last4.sum()),
+        n_base_units_all9_safe=int((mat_safe.sum(axis=0) == len(cell_keys_order)).sum()),
+        n_base_units_all9_strict_beat=int((mat_strict.sum(axis=0) == len(cell_keys_order)).sum()),
         n_rejected_or_handback=int(cat_rej_hb.sum()),
         rejected_or_handback_pct=round(float(cat_rej_hb.mean() * 100.0), 2),
         autonomous_ticks_pct=round(float(cat_auto.mean() * 100.0), 2),
@@ -4387,14 +4493,23 @@ def run_handover_audit(a: argparse.Namespace) -> dict[str, Any]:
         econ_delta=round(float((cat_cand_econ - cat_leg_econ).mean()), 6),
         bound_status_counts=bound_status_totals,
         load_profile_counts=load_profile_counts,
+        per_base_unit=per_base_unit,
         comparators=dict(
-            keep_old_controller=dict(J=round(float(cat_leg_j.mean()), 6), tail10=tail10_mean(cat_leg_j)),
+            keep_old_controller=dict(
+                J=round(float(cat_leg_j.mean()), 6),
+                tail10=tail10_mean(cat_leg_j),
+                last4_inband=int(cat_leg_last4.sum()),
+            ),
             dev_tuned_PI=dict(J=round(float(cat_pi_j.mean()), 6), tail10=tail10_mean(cat_pi_j)),
             fast_suffix_only=dict(J=round(float(cat_fast_j.mean()), 6), tail10=tail10_mean(cat_fast_j)),
         ),
-        J_vs_legacy=paired_bootstrap_summary(cat_cand_j - cat_leg_j),
-        J_vs_dev_pi=paired_bootstrap_summary(cat_cand_j - cat_pi_j),
-        J_vs_fast_suffix=paired_bootstrap_summary(cat_cand_j - cat_fast_j),
+        J_vs_legacy=j_vs_leg_block,
+        J_vs_legacy_block=j_vs_leg_block,
+        J_vs_legacy_flat=j_vs_leg_flat,
+        J_vs_dev_pi=j_vs_pi_block,
+        J_vs_dev_pi_flat=j_vs_pi_flat,
+        J_vs_fast_suffix=j_vs_fast_block,
+        J_vs_fast_suffix_flat=j_vs_fast_flat,
     )
 
     report: dict[str, Any] = dict(
@@ -4618,6 +4733,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_ho.add_argument("--dt", type=float, default=2.0, help="Control sampling period (seconds) for CompressedAirHeaderPlant.")
     p_ho.add_argument("--pair-n", type=int, default=8, help="Matched pairs for ColinearOutageRig and DelayChoiceRig.")
     p_ho.add_argument("--pair-steps", type=int, default=48, help="Ticks for ColinearOutageRig and DelayChoiceRig.")
+    p_ho.add_argument(
+        "--seed-offset",
+        type=int,
+        default=0,
+        help="Non-negative seed offset added to CompressedAirHeaderPlant eval seed (0=milestone_regression, >0=fresh_unseen_audit; #455).",
+    )
     p_ho.add_argument("--device", choices=("auto", "cpu", "cuda"), default="cpu")
     p_ho.add_argument("--fp32", action="store_true")
     p_ho.add_argument("--threads", type=int, default=1)
