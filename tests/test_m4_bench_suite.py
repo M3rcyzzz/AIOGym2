@@ -2424,6 +2424,94 @@ def test_issue_472_archive_order_recency_noncontiguous_arena_and_audit() -> None
         p2.fork(2)
 
 
+def test_issue_475_fp64_archive_causality_and_epoch_shift() -> None:
+    """#475: FP64 archive timestamp causality + unified eligibility gate across all archive_order modes.
+
+    Verifies:
+      1. Varying a future PV (+1s past `now`) produces EXACT 0.0 ctx & action diff at both
+         elapsed (`256s`) and Unix epoch (`1,800,000,000s`) timelines across ALL 4 modes
+         (`none`, `last`, `age_gate`, `age_scan`), and matches `archive=False` bit-for-bit.
+      2. A future chunk rejected at `initialize()` never leaks in on later `act(..., now_s=now+1)`.
+      3. Two valid chunks separated by 30s (< 128s float32 ULP at 1.8e9) preserve exact
+         translation invariance and recency ordering between `256s` and `1,800,000,000s`.
+    """
+    from aio.m4.core import ARCHIVE_ORDERS, DirectPolicy, M4Config
+    from aio.m4.handoff import AIO, Channel, Event, asof
+
+    w = 32
+    site = dict(
+        revision="v1",
+        dt=1.0,
+        edges=[[[1, 1, 1]]],
+        fields=[
+            Channel("Y", "pct", "cv", 0.0, 100.0, 2.0, 50.0, 50.0, 1.0),
+            Channel("U", "pct", "direct", 0.0, 100.0, 2.0, 50.0, 50.0, 5.0),
+        ],
+    )
+
+    def _row(k: float, v: float = 50.0) -> list[Event]:
+        vals = [
+            ("Y", "pv", v),
+            ("Y", "ref", 65.0),
+            ("U", "accepted", 50.0),
+            ("U", "actual", 50.0),
+            ("U", "requested_fraction", 0.0),
+            ("U", "authority", 1.0),
+            ("U", "ack", 1.0),
+        ]
+        return [Event(p, q, float(k), float(k), float(a)) for p, q, a in vals]
+
+    def _probe(net: DirectPolicy, now: float, val: float, when: float = 1.0, valid=None, archive: bool = True):
+        history = [e for k in range(int(now) - w, int(now) + 1) for e in _row(k)]
+        z, _ = asof(site, history + _row(now + 1.0, val), float(now - w), w + 2)
+        sess = AIO(net)
+        if archive:
+            sess.initialize(
+                site,
+                history,
+                start=float(now - w),
+                n_ticks=w + 1,
+                archive_chunks=z[None, 1:],
+                archive_end_times_s=[float(now + when)],
+                archive_valid=valid,
+            )
+        else:
+            sess.initialize(site, history, start=float(now - w), n_ticks=w + 1, archive=False)
+        d0 = sess.act(None)
+        d1 = sess.act(_row(now + 1.0, 50.0), now_s=float(now + 1.0))
+        return d0["fraction"][0], d1["fraction"][0], sess._ctx, sess.has_archive
+
+    epoch_now = 1_800_000_000.0
+    for mode in ARCHIVE_ORDERS:
+        torch.manual_seed(871)
+        net = DirectPolicy(M4Config(size="tiny", window=w, archive=1, archive_order=mode, deadband=0.0)).eval()
+        for now_val in (256.0, epoch_now):
+            for valid_arg in (None, [False]):
+                p90, p90_1, u90, h90 = _probe(net, now_val, 90.0, when=1.0, valid=valid_arg)
+                p10, p10_1, u10, h10 = _probe(net, now_val, 10.0, when=1.0, valid=valid_arg)
+                p0, p0_1, u0, h0 = _probe(net, now_val, 90.0, when=1.0, valid=valid_arg, archive=False)
+                assert not h90 and not h10 and not h0
+                assert p90 == p10 == p0
+                assert p90_1 == p10_1 == p0_1
+                assert max(float((x - y).abs().max().item()) for x, y in zip(u90, u10)) == 0.0
+                assert max(float((x - y).abs().max().item()) for x, y in zip(u90, u0)) == 0.0
+
+    # Valid chunks separated by 30s (< 128s float32 ULP at 1.8e9) preserve exact translation invariance
+    hist_a = [e for k in range(256 - w, 257) for e in _row(k, 50.0)]
+    z_a, _ = asof(site, hist_a, float(256 - w), w + 1)
+    hist_b = [e for k in range(256 - w, 257) for e in _row(k, 70.0 if k % 4 == 0 else 50.0)]
+    z_b, _ = asof(site, hist_b, float(256 - w), w + 1)
+    chunks_2 = torch.stack((z_a, z_b), dim=0)
+    for mode in ("last", "age_gate", "age_scan"):
+        torch.manual_seed(871)
+        net = DirectPolicy(M4Config(size="tiny", window=w, archive=2, archive_order=mode, deadband=0.0)).eval()
+        s_small, s_epoch = AIO(net), AIO(net)
+        s_small.initialize(site, hist_a, start=float(256 - w), n_ticks=w + 1, archive_chunks=chunks_2, archive_end_times_s=[256.0 - 60.0, 256.0 - 30.0])
+        hist_ep = [e for k in range(int(epoch_now) - w, int(epoch_now) + 1) for e in _row(k, 50.0)]
+        s_epoch.initialize(site, hist_ep, start=float(epoch_now - w), n_ticks=w + 1, archive_chunks=chunks_2, archive_end_times_s=[epoch_now - 60.0, epoch_now - 30.0])
+        assert s_small.act(None)["fraction"][0] == s_epoch.act(None)["fraction"][0]
+
+
 
 
 

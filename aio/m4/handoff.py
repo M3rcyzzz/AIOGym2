@@ -1023,8 +1023,12 @@ class AIO:
 
     @property
     def has_archive(self) -> bool:
-        """True if at least one prehistory archive chunk is encoded for the active takeover."""
-        return self._archive_edges is not None and self._archive_edges.shape[1] > 0
+        """True if at least one valid causal prehistory archive chunk is encoded for the active takeover."""
+        if self._archive_edges is None or self._archive_edges.shape[1] == 0:
+            return False
+        if self._archive_valid is not None and not bool((self._archive_valid > 0.5).any().item()):
+            return False
+        return True
 
     @property
     def tick(self) -> int:
@@ -1086,21 +1090,29 @@ class AIO:
         if self._archive_edges is None:
             return self.net.context(hist_t, self._dt_t, self._prior_t, None)
         mode = self.cfg.archive_order if archive_order_override is None else str(archive_order_override)
-        if mode == "none" and self._archive_valid is None:
-            return self.net.context(hist_t, self._dt_t, self._prior_t, self._archive_edges)
+
+        # Evaluate time-layer causality and chunk eligibility in FP64 BEFORE routing to any
+        # aggregation mode (including legacy `mode == "none"`), preventing float32 rounding
+        # at large Unix epoch timestamps (~1.8e9 s, 128s float32 ULP) (#475).
         age_s: Optional[torch.Tensor] = None
         valid_t: Optional[torch.Tensor] = self._archive_valid
         if self._archive_end_times_s is not None:
-            raw_age = float(now_s_val) - self._archive_end_times_s
-            # Any chunk whose recorded end timestamp lies in the future relative to `now_s_val`
-            # is strictly non-causal and masked invalid.
-            causal_ok = (raw_age >= -1e-9).to(dtype=torch.float32)
-            age_s = raw_age.clamp_min(0.0)
+            raw_age_f64 = float(now_s_val) - self._archive_end_times_s.to(dtype=torch.float64)
+            causal_ok = (raw_age_f64 >= -1e-9).to(dtype=torch.float32)
+            age_s = raw_age_f64.clamp_min(0.0).to(dtype=torch.float32)
             if valid_t is None:
                 if not bool((causal_ok > 0.5).all().item()):
                     valid_t = causal_ok
             else:
                 valid_t = valid_t * causal_ok
+
+        if valid_t is not None and not bool((valid_t > 0.5).any().item()):
+            # Zero eligible archive chunks -> strictly identical to `archive=False` across all modes.
+            return self.net.context(hist_t, self._dt_t, self._prior_t, None)
+
+        if mode == "none" and (valid_t is None or bool((valid_t > 0.5).all().item())):
+            return self.net.context(hist_t, self._dt_t, self._prior_t, self._archive_edges)
+
         return self.net.context(
             hist_t,
             self._dt_t,
@@ -1281,10 +1293,10 @@ class AIO:
                     end_vals = [float(x) for x in archive_end_times_s]
                     if not all(math.isfinite(x) for x in end_vals):
                         raise ValueError("archive_end_times_s must be finite")
-                    arc_end_times_t = torch.tensor([end_vals], device=self.device, dtype=torch.float32)
+                    arc_end_times_t = torch.tensor([end_vals], device=self.device, dtype=torch.float64)
                 else:
-                    steps_ago = torch.arange(k_use, 0, -1, device=self.device, dtype=torch.float32)
-                    arc_end_times_t = (float(end_now) - steps_ago * float(w) * dt_f)[None, :]
+                    steps_ago = torch.arange(k_use, 0, -1, device=self.device, dtype=torch.float64)
+                    arc_end_times_t = (float(end_now) - steps_ago * float(w) * float(dt_f))[None, :]
         elif archive and self.cfg.archive > 0:
             avail_chunks = (t_len - 1) // w - 1
             k_use = min(int(self.cfg.archive), avail_chunks)
@@ -1297,10 +1309,10 @@ class AIO:
                     end_vals = [float(x) for x in archive_end_times_s]
                     if not all(math.isfinite(x) for x in end_vals):
                         raise ValueError("archive_end_times_s must be finite")
-                    arc_end_times_t = torch.tensor([end_vals], device=self.device, dtype=torch.float32)
+                    arc_end_times_t = torch.tensor([end_vals], device=self.device, dtype=torch.float64)
                 else:
-                    steps_ago = torch.arange(k_use, 0, -1, device=self.device, dtype=torch.float32)
-                    arc_end_times_t = (float(end_now) - steps_ago * float(w) * dt_f)[None, :]
+                    steps_ago = torch.arange(k_use, 0, -1, device=self.device, dtype=torch.float64)
+                    arc_end_times_t = (float(end_now) - steps_ago * float(w) * float(dt_f))[None, :]
 
         if arc_edges is not None:
             k_final = int(arc_edges.shape[1])
@@ -1318,6 +1330,14 @@ class AIO:
                     if rev_r is None or str(rev_r) != site_rev:
                         valid_flags[idx_r] = False
                 has_explicit_valid = True
+            # Strict FP64 pre-takeover causality gate: any archive chunk ending strictly after
+            # `end_now` is future data relative to initialization and permanently disqualified (#475).
+            if arc_end_times_t is not None:
+                end_list = arc_end_times_t[0].detach().cpu().tolist()
+                for idx_t, t_end in enumerate(end_list):
+                    if float(t_end) > float(end_now) + 1e-9:
+                        valid_flags[idx_t] = False
+                        has_explicit_valid = True
             if has_explicit_valid or not all(valid_flags):
                 arc_valid_t = torch.tensor([[1.0 if v else 0.0 for v in valid_flags]], device=self.device, dtype=torch.float32)
 

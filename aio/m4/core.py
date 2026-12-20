@@ -532,7 +532,7 @@ class DirectPolicy(nn.Module):
 
                     w = torch.sigmoid(cur_logit + rec_bias - rem_logit)
                     w = torch.where(has_valid, w, torch.ones_like(w))
-                    gate = (w * gate_f + (1.0 - w) * remote).to(gate.dtype)
+                    gate = torch.where(has_valid, w * gate_f + (1.0 - w) * remote, gate_f).to(gate.dtype)
         mask = prior[..., 0].float()
         gc = mask / mask.sum(dim=-1, keepdim=True).clamp_min(1.0).sqrt()
         gm = mask / mask.sum(dim=-2, keepdim=True).clamp_min(1.0).sqrt()
