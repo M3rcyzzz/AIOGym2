@@ -282,3 +282,171 @@ def test_issue_428_dynamic_spec_3way_parity_train_replay_public() -> None:
         assert p1.grad is not None and p2.grad is not None
         assert torch.allclose(p1.grad, p2.grad, atol=1e-6, rtol=1e-5), f"4D spec update vs shared_update grad mismatch on {k1}"
         assert torch.allclose(p1, p2, atol=5e-6, rtol=1e-5), f"4D spec update vs shared_update param mismatch on {k1}"
+
+
+def test_issue_489_hflash_dynamic_range_fixed_frame_parity() -> None:
+    """Issue #489: dynamic CV zone width and MV range updates must preserve fixed initial frame across physical, normalized, and HflashPretrainArena."""
+    from aio.m4.core import DirectPolicy
+    from aio.m4.hflash_controller import AIOM4PublicController, PublicSpec
+    from hflash.core.step import observe as hflash_observe
+    from hflash.core.step import reset as hflash_reset
+    from hflash.core.step import step as hflash_step
+    from hflash.plants.mech_builder import build_mech
+
+    torch.manual_seed(489)
+    cfg = M4Config(size="tiny", window=24, patch=8, refresh=8, fast=5, deadband=0.10, archive=1)
+    pol = DirectPolicy(cfg).eval()
+
+    # 1) Exact #489 reproducer on district_cooling_2z (CV zone width change at k=9, MV limit tighten at k=15)
+    for seed, check_k, kind in [(170900, 9, "cv"), (170902, 15, "mv")]:
+        arena = HflashPretrainArena(
+            cfg, b=4, plant_name="district_cooling_2z", seed=seed, device="cpu", steps=96, history="quiet", prior="full", archive_k=1
+        )
+        cp = AIOM4PublicController(pol, device="cpu")
+        cn = AIOM4PublicController(pol, device="cpu")
+        cp.reset(arena._batch.public_spec(units="physical", unpaired=False))
+        cn.reset(arena._batch.public_spec(units="normalized", unpaired=False))
+
+        frame_st: dict[str, torch.Tensor] = {}
+        prev_req = torch.zeros((4, arena.m), dtype=torch.float32)
+        prev_rp = prev_rn = None
+        for k in range(check_k + 2):
+            op = hflash_observe(arena._batch, arena._state, arena._sim_k, units="physical", unpaired=False)
+            on = hflash_observe(arena._batch, arena._state, arena._sim_k, units="normalized", unpaired=False)
+            cold = torch.full((4,), k == 0, dtype=torch.bool)
+            rp, sp_p, _, _, _ = cp._encode_obs_step(op, is_cold_start=cold)
+            rn, sp_n, _, _, _ = cn._encode_obs_step(on, is_cold_start=cold)
+            ra, frame_st, *_, sp_a, _, _ = arena._encode_obs(
+                on, prev_req, is_cold_start=(k == 0), frame_state=frame_st, compute_spec=True
+            )
+            assert float((rp - rn).abs().max().item()) < 2e-5, f"seed={seed} k={k} phys vs norm row diff"
+            assert float((sp_p - sp_n).abs().max().item()) < 2e-5, f"seed={seed} k={k} phys vs norm spec diff"
+            assert float((ra - rn).abs().max().item()) < 1e-6, f"seed={seed} k={k} arena vs norm row diff"
+            assert float((sp_a - sp_n).abs().max().item()) < 1e-6, f"seed={seed} k={k} arena vs norm spec diff"
+            if k == check_k and prev_rp is not None and prev_rn is not None:
+                if kind == "cv":
+                    dp = float((rp[2, 1, 0] - prev_rp[2, 1, 0]).item())
+                    dn = float((rn[2, 1, 0] - prev_rn[2, 1, 0]).item())
+                    assert dp < 0.0 and dn < 0.0 and abs(dp - dn) < 1e-5, f"CV sign/diff mismatch: dp={dp} dn={dn}"
+                else:
+                    c = arena.c
+                    dp = float((rp[2, c + 2, 0] - prev_rp[2, c + 2, 0]).item())
+                    dn = float((rn[2, c + 2, 0] - prev_rn[2, c + 2, 0]).item())
+                    assert abs(dp) < 1e-6 and abs(dn) < 1e-6, f"Phantom MV move on limit tighten: dp={dp} dn={dn}"
+                    assert float(rn[2, c + 2, 0].item()) > float(sp_n[2, c + 2, 1].item()), "MV exceedance above tightened hi must remain visible"
+            prev_rp = rp.clone()
+            prev_rn = rn.clone()
+            act = torch.zeros_like(arena.q)
+            cp._prev_action = act
+            cn._prev_action = act
+            prev_req = act
+            arena.step(act)
+
+    # 2) Nonzero closed-loop actions on district_cooling_2z: physical vs normalized actions match bit-aligned
+    b2 = build_mech(
+        4, seed=170900, plants=["district_cooling_2z"], dims="compact", device="cpu", dtype=torch.float32,
+        nseg=6, permute_slots=False, include_contrib=False, fast_train=True,
+    )
+    cp2 = AIOM4PublicController(pol, device="cpu")
+    cn2 = AIOM4PublicController(pol, device="cpu")
+    cp2.reset(PublicSpec(ncv=b2.ncv, nmv=b2.nmv, units="physical", paired=True))
+    cn2.reset(PublicSpec(ncv=b2.ncv, nmv=b2.nmv, units="normalized", paired=True))
+    st2 = hflash_reset(b2, calm=False)
+    for k in range(20):
+        op2 = hflash_observe(b2, st2, k, units="physical", unpaired=False)
+        on2 = hflash_observe(b2, st2, k, units="normalized", unpaired=False)
+        ap = cp2.act(op2)
+        an = cn2.act(on2)
+        assert float((ap - an).abs().max().item()) < 2e-5, f"Closed-loop act mismatch at k={k}"
+        st2, _ = hflash_step(b2, st2, ap, k, guard_mode="adaptive_fast", calm=False, unpermute=True)
+
+    # 3) Synthetic stress: tighten -> relax, missing MV readback, true physical move (neg control), and partial cold restart
+    def _obs(units: str, *, cv_val, cv_lo, cv_hi, cv_band, mv_pos, mv_prev_pos, mv_lo, mv_hi, mv_ach, mv_ach_known):
+        B, C, M = 2, 1, 1
+        cv_tgt = [50.0, 50.0]
+        cv_tol = [1.0, 1.0]
+        mv_slew = [0.1, 0.1]
+        if units == "physical":
+            return dict(
+                cv_value=torch.tensor(cv_val, dtype=torch.float64).reshape(B, C),
+                cv_target=torch.tensor(cv_tgt, dtype=torch.float64).reshape(B, C),
+                cv_prev_target=torch.tensor(cv_tgt, dtype=torch.float64).reshape(B, C),
+                cv_lo=torch.tensor(cv_lo, dtype=torch.float64).reshape(B, C),
+                cv_hi=torch.tensor(cv_hi, dtype=torch.float64).reshape(B, C),
+                cv_band=torch.tensor(cv_band, dtype=torch.float64).reshape(B, C),
+                cv_tol=torch.tensor(cv_tol, dtype=torch.float64).reshape(B, C),
+                cv_mask=torch.ones((B, C)), cv_is_zone=torch.ones((B, C)), cv_is_dv=torch.zeros((B, C)),
+                cv_known=torch.ones((B, C)), cv_age=torch.zeros((B, C)), cv_priority=torch.ones((B, C)),
+                mv_pos=torch.tensor(mv_pos, dtype=torch.float64).reshape(B, M),
+                mv_prev_pos=torch.tensor(mv_prev_pos, dtype=torch.float64).reshape(B, M),
+                mv_lo=torch.tensor(mv_lo, dtype=torch.float64).reshape(B, M),
+                mv_hi=torch.tensor(mv_hi, dtype=torch.float64).reshape(B, M),
+                mv_slew=torch.tensor(mv_slew, dtype=torch.float64).reshape(B, M),
+                mv_slew_nom=torch.tensor(mv_slew, dtype=torch.float64).reshape(B, M),
+                mv_achieved=torch.tensor(mv_ach, dtype=torch.float64).reshape(B, M),
+                mv_ach_known=torch.tensor(mv_ach_known, dtype=torch.float64).reshape(B, M),
+                mv_mask=torch.ones((B, M)), pairing=torch.ones((B, C, M)), gain_sign=torch.ones((B, M)),
+                dt=torch.full((B,), 10.0),
+            )
+        band = torch.tensor(cv_band, dtype=torch.float64).reshape(B, C)
+        tgt = torch.tensor(cv_tgt, dtype=torch.float64).reshape(B, C)
+        lo_m = torch.tensor(mv_lo, dtype=torch.float64).reshape(B, M)
+        hi_m = torch.tensor(mv_hi, dtype=torch.float64).reshape(B, M)
+        mid_m = 0.5 * (lo_m + hi_m)
+        half_m = (0.5 * (hi_m - lo_m)).clamp_min(1e-6)
+        return dict(
+            cv_value=(torch.tensor(cv_val, dtype=torch.float64).reshape(B, C) - tgt) / band,
+            cv_target=torch.zeros((B, C), dtype=torch.float64),
+            cv_prev_target=torch.zeros((B, C), dtype=torch.float64),
+            cv_lo=(torch.tensor(cv_lo, dtype=torch.float64).reshape(B, C) - tgt) / band,
+            cv_hi=(torch.tensor(cv_hi, dtype=torch.float64).reshape(B, C) - tgt) / band,
+            cv_band=torch.ones((B, C), dtype=torch.float64),
+            cv_tol=torch.tensor(cv_tol, dtype=torch.float64).reshape(B, C) / band,
+            cv_mask=torch.ones((B, C)), cv_is_zone=torch.ones((B, C)), cv_is_dv=torch.zeros((B, C)),
+            cv_known=torch.ones((B, C)), cv_age=torch.zeros((B, C)), cv_priority=torch.ones((B, C)),
+            mv_pos=(torch.tensor(mv_pos, dtype=torch.float64).reshape(B, M) - mid_m) / half_m,
+            mv_prev_pos=(torch.tensor(mv_prev_pos, dtype=torch.float64).reshape(B, M) - mid_m) / half_m,
+            mv_lo=-torch.ones((B, M), dtype=torch.float64),
+            mv_hi=torch.ones((B, M), dtype=torch.float64),
+            mv_slew=torch.tensor(mv_slew, dtype=torch.float64).reshape(B, M) / half_m,
+            mv_slew_nom=torch.tensor(mv_slew, dtype=torch.float64).reshape(B, M) / half_m,
+            mv_achieved=(torch.tensor(mv_ach, dtype=torch.float64).reshape(B, M) - mid_m) / half_m,
+            mv_ach_known=torch.tensor(mv_ach_known, dtype=torch.float64).reshape(B, M),
+            mv_mask=torch.ones((B, M)), pairing=torch.ones((B, C, M)), gain_sign=torch.ones((B, M)),
+            dt=torch.full((B,), 10.0),
+        )
+
+    cp3 = AIOM4PublicController(pol, device="cpu")
+    cn3 = AIOM4PublicController(pol, device="cpu")
+    cp3.reset(PublicSpec(ncv=1, nmv=1, units="physical", paired=True))
+    cn3.reset(PublicSpec(ncv=1, nmv=1, units="normalized", paired=True))
+    timeline = [
+        dict(cv_val=[52.0, 52.0], cv_lo=[45.0, 45.0], cv_hi=[55.0, 55.0], cv_band=[5.0, 5.0], mv_pos=[0.45, 0.45], mv_prev_pos=[0.45, 0.45], mv_lo=[0.0, 0.0], mv_hi=[1.0, 1.0], mv_ach=[0.44, 0.44], mv_ach_known=[1.0, 1.0]),
+        dict(cv_val=[52.0, 52.0], cv_lo=[47.5, 47.5], cv_hi=[52.5, 52.5], cv_band=[2.5, 2.5], mv_pos=[0.45, 0.45], mv_prev_pos=[0.45, 0.45], mv_lo=[0.1, 0.1], mv_hi=[0.4, 0.4], mv_ach=[0.44, 0.0], mv_ach_known=[1.0, 0.0]),
+        dict(cv_val=[52.0, 52.0], cv_lo=[40.0, 40.0], cv_hi=[60.0, 60.0], cv_band=[10.0, 10.0], mv_pos=[0.45, 0.45], mv_prev_pos=[0.45, 0.45], mv_lo=[0.0, 0.0], mv_hi=[1.2, 1.2], mv_ach=[0.44, 0.44], mv_ach_known=[1.0, 1.0]),
+        dict(cv_val=[54.0, 54.0], cv_lo=[40.0, 40.0], cv_hi=[60.0, 60.0], cv_band=[10.0, 10.0], mv_pos=[0.55, 0.55], mv_prev_pos=[0.45, 0.45], mv_lo=[0.0, 0.0], mv_hi=[1.2, 1.2], mv_ach=[0.54, 0.54], mv_ach_known=[1.0, 1.0]),
+        dict(cv_val=[54.0, 54.0], cv_lo=[40.0, 40.0], cv_hi=[60.0, 60.0], cv_band=[10.0, 10.0], mv_pos=[0.55, 0.55], mv_prev_pos=[0.55, 0.55], mv_lo=[0.0, 0.0], mv_hi=[1.2, 1.2], mv_ach=[0.54, 0.54], mv_ach_known=[1.0, 1.0]),
+    ]
+    prev_rn = None
+    for t, kw in enumerate(timeline):
+        if t == 4:
+            cp3.restart(torch.tensor([False, True]))
+            cn3.restart(torch.tensor([False, True]))
+        ap = cp3.act(_obs("physical", **kw))
+        an = cn3.act(_obs("normalized", **kw))
+        assert float((ap - an).abs().max().item()) < 1e-6
+        rp = cp3._hist[:, -1]
+        rn = cn3._hist[:, -1]
+        assert float((rp - rn).abs().max().item()) < 1e-6
+        if t in (1, 2) and prev_rn is not None:
+            assert float((rn[:, :, 0] - prev_rn[:, :, 0]).abs().max().item()) < 1e-6
+            if t == 1:
+                assert float(rn[1, 1, 4].abs().item()) < 1e-6 and float(rn[1, 1, 5].abs().item()) < 1e-6
+        if t == 3 and prev_rn is not None:
+            assert abs(float((rn[0, 0, 0] - prev_rn[0, 0, 0]).item()) - 0.4) < 1e-6
+            assert abs(float((rn[0, 1, 0] - prev_rn[0, 1, 0]).item()) - 0.2) < 1e-6
+        if t == 4:
+            assert abs(float(rn[0, 0, 0].item()) - 0.8) < 1e-6
+            assert abs(float(rn[1, 0, 0].item()) - 0.4) < 1e-6
+        prev_rn = rn.clone()
+

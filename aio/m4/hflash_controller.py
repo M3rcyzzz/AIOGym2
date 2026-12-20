@@ -204,10 +204,15 @@ class AIOM4PublicController:
         self._cv_origin: Optional[torch.Tensor] = None
         self._cv_scale0: Optional[torch.Tensor] = None
         self._cv_init_done: Optional[torch.Tensor] = None
+        self._cv_tol0: Optional[torch.Tensor] = None
+        self._cv_tol0_init: Optional[torch.Tensor] = None
         self._cum_tgt_shift: Optional[torch.Tensor] = None
         self._mv_mid0: Optional[torch.Tensor] = None
         self._mv_half0: Optional[torch.Tensor] = None
         self._mv_init_done: Optional[torch.Tensor] = None
+        self._mv_slew_nom0: Optional[torch.Tensor] = None
+        self._mv_pos_f0: Optional[torch.Tensor] = None
+        self._mv_norm_init: Optional[torch.Tensor] = None
 
     def reset(self, spec: PublicSpec) -> None:
         """Reset causal history buffer and cached context for a new episode or batch."""
@@ -340,28 +345,49 @@ class AIOM4PublicController:
             self._cv_origin = torch.zeros((b, c), device=dev, dtype=f64)
             self._cv_scale0 = torch.ones((b, c), device=dev, dtype=f64)
             self._cv_init_done = torch.zeros((b, c), device=dev, dtype=torch.bool)
+            self._cv_tol0 = torch.ones((b, c), device=dev, dtype=f64)
+            self._cv_tol0_init = torch.zeros((b, c), device=dev, dtype=torch.bool)
             self._cum_tgt_shift = torch.zeros((b, c), device=dev, dtype=f64)
         assert (
             self._cv_scale0 is not None
             and self._cv_init_done is not None
+            and self._cv_tol0 is not None
+            and self._cv_tol0_init is not None
             and self._cum_tgt_shift is not None
         )
 
         # Reset coordinate frames for any cold-starting / restarted unit.
         self._cv_init_done = self._cv_init_done & (~cold_c)
+        self._cv_tol0_init = self._cv_tol0_init & (~cold_c)
         self._cum_tgt_shift = torch.where(cold_c, torch.zeros_like(self._cum_tgt_shift), self._cum_tgt_shift)
 
         if is_norm:
-            # In normalized hflash obs, cv_prev_target = (prev_target - target) / scale.
-            # Accumulating -cv_prev_target reconstructs fixed-origin coordinates so target
-            # steps move ONLY `ref` without injecting fake jumps into `val.diff()`.
-            step_shift = torch.where(cold_c, torch.zeros_like(cv_prev_target), -cv_prev_target) * cv_mask
+            # Fixed-initial-frame causal alignment for normalized Hflash obs (#489):
+            # When dynamic range / zone width changes (`band_t != band_0`), `cv_tol_t = tol_phys / band_t`,
+            # so `cv_ratio = cv_tol0 / cv_tol_t = band_t / band_0` (or explicit `cv_frame_scale_ratio`
+            # if supplied) maps current value, target shift, limits, and tolerance back into the
+            # exact fixed initial reference frame (`origin = target_0, scale = band_0`) matching
+            # `units="physical"` bit-for-bit without fabricating sign-inverted diffs.
+            need_tol_latch = (~self._cv_tol0_init) & active_cv & (cv_tol > 1e-12)
+            self._cv_tol0 = torch.where(need_tol_latch, cv_tol.clamp_min(1e-12), self._cv_tol0)
+            self._cv_tol0_init = self._cv_tol0_init | need_tol_latch
+            cv_ratio_raw = obs.get("cv_frame_scale_ratio")
+            if cv_ratio_raw is not None:
+                cv_ratio = _to_tensor(cv_ratio_raw, dev, f64, unbatched=unbatched, expected_ndim_batched=2).clamp_min(1e-12)
+            else:
+                has_tol_anchor = self._cv_tol0_init & (cv_tol > 1e-12)
+                cv_ratio = torch.where(
+                    has_tol_anchor,
+                    self._cv_tol0 / cv_tol.clamp_min(1e-12),
+                    torch.ones_like(cv_tol),
+                )
+            step_shift = torch.where(cold_c, torch.zeros_like(cv_prev_target), -cv_prev_target * cv_ratio) * cv_mask
             self._cum_tgt_shift = self._cum_tgt_shift + step_shift
             ref_norm = self._cum_tgt_shift * cv_mask
-            val_norm = torch.where(known_b, cv_value + ref_norm, ref_norm) * cv_mask
-            lo_cv_norm = (cv_lo + ref_norm) * cv_mask
-            hi_cv_norm = (cv_hi + ref_norm) * cv_mask
-            tol_norm = cv_tol.clamp_min(1e-6) * cv_mask
+            val_norm = torch.where(known_b, cv_value * cv_ratio + ref_norm, ref_norm) * cv_mask
+            lo_cv_norm = (cv_lo * cv_ratio + ref_norm) * cv_mask
+            hi_cv_norm = (cv_hi * cv_ratio + ref_norm) * cv_mask
+            tol_norm = (cv_tol * cv_ratio).clamp_min(1e-6) * cv_mask
             age_s = (cv_age * dt_vec[:, None]).clamp_min(0.0) * cv_mask
         else:
             need_latch = (~self._cv_init_done) & active_cv
@@ -421,35 +447,90 @@ class AIOM4PublicController:
             self._mv_mid0 = torch.zeros((b, m), device=dev, dtype=f64)
             self._mv_half0 = torch.ones((b, m), device=dev, dtype=f64)
             self._mv_init_done = torch.zeros((b, m), device=dev, dtype=torch.bool)
-        assert self._mv_half0 is not None and self._mv_init_done is not None
+            self._mv_slew_nom0 = torch.ones((b, m), device=dev, dtype=f64)
+            self._mv_pos_f0 = torch.zeros((b, m), device=dev, dtype=f64)
+            self._mv_norm_init = torch.zeros((b, m), device=dev, dtype=torch.bool)
+        assert (
+            self._mv_half0 is not None
+            and self._mv_init_done is not None
+            and self._mv_slew_nom0 is not None
+            and self._mv_pos_f0 is not None
+            and self._mv_norm_init is not None
+        )
 
         self._mv_init_done = self._mv_init_done & (~cold_m)
+        self._mv_norm_init = self._mv_norm_init & (~cold_m)
+        z_mv = torch.zeros((b, m), device=dev, dtype=f64)
+        mv_prev_pos_raw = obs.get("mv_prev_pos")
+        mv_prev_pos = (
+            _to_tensor(mv_prev_pos_raw, dev, f64, unbatched=unbatched, expected_ndim_batched=2)
+            if mv_prev_pos_raw is not None
+            else mv_pos
+        )
+        mv_ach_raw = obs.get("mv_achieved")
+
         if is_norm:
-            mv_mid = cur_mid
-            mv_half = cur_half
+            # Fixed-initial-frame causal alignment for normalized Hflash MVs (#489):
+            # In normalized Hflash obs, `mv_pos = (u - mid_t) / half_t`, `mv_prev_pos = (prev_u - mid_t) / half_t`,
+            # `mv_slew_nom = slew_phys / half_t`. Thus `mv_ratio = mv_slew_nom0 / mv_slew_nom_t = half_t / half_0`
+            # and `mid_shift_f0 = mv_pos_f0(t-1) - mv_prev_pos * mv_ratio = (mid_t - mid_0) / half_0`,
+            # keeping position, achieved readback, and updated limits in the exact initial frame `0`
+            # so limit tightening immediately reflects the new constraint without fabricating valve motion.
+            need_mv_norm = (~self._mv_norm_init) & active_mv
+            self._mv_slew_nom0 = torch.where(
+                need_mv_norm & (mv_slew_nom > 1e-12),
+                mv_slew_nom.clamp_min(1e-12),
+                self._mv_slew_nom0,
+            )
+            mv_ratio_raw = obs.get("mv_frame_scale_ratio")
+            if mv_ratio_raw is not None:
+                mv_ratio = _to_tensor(mv_ratio_raw, dev, f64, unbatched=unbatched, expected_ndim_batched=2).clamp_min(1e-12)
+            else:
+                has_mv_anchor = self._mv_norm_init & (mv_slew_nom > 1e-12) & (self._mv_slew_nom0 > 1e-12)
+                mv_ratio = torch.where(
+                    has_mv_anchor,
+                    self._mv_slew_nom0 / mv_slew_nom.clamp_min(1e-12),
+                    torch.ones_like(mv_slew_nom),
+                )
+            mid_shift_f0 = torch.where(
+                self._mv_norm_init & active_mv,
+                self._mv_pos_f0 - mv_prev_pos * mv_ratio,
+                z_mv,
+            )
+            q_norm = torch.where(active_mv, mv_pos * mv_ratio + mid_shift_f0, z_mv)
+            lo_mv_norm = torch.where(active_mv, mv_lo * mv_ratio + mid_shift_f0, z_mv)
+            hi_mv_norm = torch.where(active_mv, mv_hi * mv_ratio + mid_shift_f0, z_mv)
+            rate_norm = torch.where(active_mv, mv_slew_nom * mv_ratio, z_mv)
+            self._mv_pos_f0 = torch.where(active_mv, q_norm, z_mv)
+            self._mv_norm_init = self._mv_norm_init | need_mv_norm
+            if mv_ach_raw is not None:
+                mv_ach = _to_tensor(mv_ach_raw, dev, f64, unbatched=unbatched, expected_ndim_batched=2)
+                ach_norm = torch.where(active_mv, mv_ach * mv_ratio + mid_shift_f0, z_mv)
+            else:
+                ach_norm = z_mv
         else:
-            need_mv_latch = (~self._mv_init_done) & mv_movable
+            need_mv_latch = (~self._mv_init_done) & active_mv
             self._mv_mid0 = torch.where(need_mv_latch, cur_mid, self._mv_mid0)
             self._mv_half0 = torch.where(need_mv_latch, cur_half, self._mv_half0)
             self._mv_init_done = self._mv_init_done | need_mv_latch
             mv_mid = torch.where(self._mv_init_done, self._mv_mid0, cur_mid)
             mv_half = torch.where(self._mv_init_done, self._mv_half0, cur_half).clamp_min(1e-9)
-
-        z_mv = torch.zeros((b, m), device=dev, dtype=f64)
-        q_norm = torch.where(active_mv, (mv_pos - mv_mid) / mv_half, z_mv)
-        lo_mv_norm = torch.where(active_mv, (mv_lo - mv_mid) / mv_half, z_mv)
-        hi_mv_norm = torch.where(active_mv, (mv_hi - mv_mid) / mv_half, z_mv)
-        rate_norm = torch.where(active_mv, mv_slew_nom / mv_half, z_mv)
+            q_norm = torch.where(active_mv, (mv_pos - mv_mid) / mv_half, z_mv)
+            lo_mv_norm = torch.where(active_mv, (mv_lo - mv_mid) / mv_half, z_mv)
+            hi_mv_norm = torch.where(active_mv, (mv_hi - mv_mid) / mv_half, z_mv)
+            rate_norm = torch.where(active_mv, mv_slew_nom / mv_half, z_mv)
+            if mv_ach_raw is not None:
+                mv_ach = _to_tensor(mv_ach_raw, dev, f64, unbatched=unbatched, expected_ndim_batched=2)
+                ach_norm = torch.where(active_mv, (mv_ach - mv_mid) / mv_half, z_mv)
+            else:
+                ach_norm = z_mv
 
         if self._prev_action is None or self._prev_action.shape != (b, m):
             prev_req = z_mv
         else:
             prev_req = torch.where(cold_m, z_mv, self._prev_action.to(f64)) * mv_mask
 
-        mv_ach_raw = obs.get("mv_achieved")
         if mv_ach_raw is not None:
-            mv_ach = _to_tensor(mv_ach_raw, dev, f64, unbatched=unbatched, expected_ndim_batched=2)
-            ach_norm = torch.where(active_mv, (mv_ach - mv_mid) / mv_half, z_mv)
             ach_known_raw = obs.get("mv_ach_known")
             read_ok = (
                 _to_tensor(ach_known_raw, dev, f64, unbatched=unbatched, expected_ndim_batched=2)

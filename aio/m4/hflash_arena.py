@@ -316,13 +316,13 @@ class HflashPretrainArena:
         prev_req: torch.Tensor,
         *,
         is_cold_start: bool,
-        cum_tgt_shift: torch.Tensor,
+        frame_state: dict[str, torch.Tensor],
         prior_mask: Optional[torch.Tensor] = None,
         compute_static: bool = False,
         compute_spec: bool = False,
     ) -> tuple[
         torch.Tensor,
-        torch.Tensor,
+        dict[str, torch.Tensor],
         torch.Tensor,
         torch.Tensor,
         torch.Tensor,
@@ -335,31 +335,39 @@ class HflashPretrainArena:
         Optional[torch.Tensor],
         Optional[torch.Tensor],
     ]:
-        """Map one normalized Hflash `Obs` dict into M.4's exact 10-rec / 6-spec / 3-prior tensors."""
+        """Map one normalized Hflash `Obs` dict into M.4's exact 10-rec / 6-spec / 3-prior tensors.
+
+        Maintains fixed-initial-frame FP64 coordinates identically to `AIOM4PublicController` (#489)
+        so dynamic CV zone-width changes and MV limit tighten/relax updates immediately reflect
+        the updated constraints without fabricating cross-frame PV or MV motion.
+        """
         dev = self._sim_dev
         f32 = torch.float32
+        f64 = torch.float64
 
-        cv_value = obs["cv_value"].to(device=dev, dtype=f32)
-        cv_prev_target = obs["cv_prev_target"].to(device=dev, dtype=f32)
-        cv_lo = obs["cv_lo"].to(device=dev, dtype=f32)
-        cv_hi = obs["cv_hi"].to(device=dev, dtype=f32)
-        cv_tol = obs["cv_tol"].to(device=dev, dtype=f32)
-        cv_mask = obs["cv_mask"].to(device=dev, dtype=f32)
-        cv_is_zone = obs["cv_is_zone"].to(device=dev, dtype=f32)
-        cv_is_dv = obs["cv_is_dv"].to(device=dev, dtype=f32)
-        cv_known = obs["cv_known"].to(device=dev, dtype=f32)
-        cv_age = obs["cv_age"].to(device=dev, dtype=f32)
-        cv_priority = obs["cv_priority"].to(device=dev, dtype=f32)
+        cv_value = obs["cv_value"].to(device=dev, dtype=f64)
+        cv_prev_target = obs["cv_prev_target"].to(device=dev, dtype=f64)
+        cv_lo = obs["cv_lo"].to(device=dev, dtype=f64)
+        cv_hi = obs["cv_hi"].to(device=dev, dtype=f64)
+        cv_tol = obs["cv_tol"].to(device=dev, dtype=f64)
+        cv_mask = obs["cv_mask"].to(device=dev, dtype=f64)
+        cv_is_zone = obs["cv_is_zone"].to(device=dev, dtype=f64)
+        cv_is_dv = obs["cv_is_dv"].to(device=dev, dtype=f64)
+        cv_known = obs["cv_known"].to(device=dev, dtype=f64)
+        cv_age = obs["cv_age"].to(device=dev, dtype=f64)
+        cv_priority = obs["cv_priority"].to(device=dev, dtype=f64)
         cv_zone_w = obs.get("cv_zone_weight")
-        cv_zone_w_t = cv_zone_w.to(device=dev, dtype=f32) if cv_zone_w is not None else cv_priority
+        cv_zone_w_t = cv_zone_w.to(device=dev, dtype=f64) if cv_zone_w is not None else cv_priority
 
-        mv_pos = obs["mv_pos"].to(device=dev, dtype=f32)
-        mv_lo = obs["mv_lo"].to(device=dev, dtype=f32)
-        mv_hi = obs["mv_hi"].to(device=dev, dtype=f32)
-        mv_slew = obs["mv_slew"].to(device=dev, dtype=f32)
-        mv_slew_nom = obs["mv_slew_nom"].to(device=dev, dtype=f32)
-        mv_mask = obs["mv_mask"].to(device=dev, dtype=f32)
-        dt_vec = obs["dt"].to(device=dev, dtype=f32).reshape(-1).clamp_min(1e-4)
+        mv_pos = obs["mv_pos"].to(device=dev, dtype=f64)
+        mv_prev_pos_raw = obs.get("mv_prev_pos")
+        mv_prev_pos = mv_prev_pos_raw.to(device=dev, dtype=f64) if mv_prev_pos_raw is not None else mv_pos
+        mv_lo = obs["mv_lo"].to(device=dev, dtype=f64)
+        mv_hi = obs["mv_hi"].to(device=dev, dtype=f64)
+        mv_slew = obs["mv_slew"].to(device=dev, dtype=f64)
+        mv_slew_nom = obs["mv_slew_nom"].to(device=dev, dtype=f64)
+        mv_mask = obs["mv_mask"].to(device=dev, dtype=f64)
+        dt_vec = obs["dt"].to(device=dev, dtype=f64).reshape(-1).clamp_min(1e-4)
 
         n_b, c = cv_value.shape
         m = mv_pos.shape[1]
@@ -369,16 +377,29 @@ class HflashPretrainArena:
         is_dv = (cv_is_dv > 0.5) & active_cv
         known_b = (cv_known > 0.5) & active_cv
 
-        # Fixed-origin causal CV normalization (exact match with AIOM4PublicController).
+        # Fixed-initial-frame causal CV normalization (exact match with AIOM4PublicController, #489).
         if is_cold_start:
-            new_shift = torch.zeros_like(cum_tgt_shift)
+            cv_tol0 = torch.where(active_cv & (cv_tol > 1e-12), cv_tol.clamp_min(1e-12), torch.ones((n_b, c), device=dev, dtype=f64))
+            cv_tol0_init = active_cv & (cv_tol > 1e-12)
+            cum_shift = torch.zeros((n_b, c), device=dev, dtype=f64)
+            cv_ratio = torch.ones((n_b, c), device=dev, dtype=f64)
+            new_shift = cum_shift
         else:
-            new_shift = cum_tgt_shift + (-cv_prev_target) * cv_mask
+            cv_tol0 = frame_state["cv_tol0"].to(device=dev, dtype=f64)
+            cv_tol0_init = frame_state["cv_tol0_init"].to(device=dev, dtype=torch.bool)
+            cum_shift = frame_state["cum_tgt_shift"].to(device=dev, dtype=f64)
+            need_tol = (~cv_tol0_init) & active_cv & (cv_tol > 1e-12)
+            cv_tol0 = torch.where(need_tol, cv_tol.clamp_min(1e-12), cv_tol0)
+            cv_tol0_init = cv_tol0_init | need_tol
+            has_tol = cv_tol0_init & (cv_tol > 1e-12)
+            cv_ratio = torch.where(has_tol, cv_tol0 / cv_tol.clamp_min(1e-12), torch.ones_like(cv_tol))
+            new_shift = cum_shift + (-cv_prev_target * cv_ratio) * cv_mask
+
         ref_norm = new_shift * cv_mask
-        val_norm = torch.where(known_b, cv_value + ref_norm, ref_norm) * cv_mask
-        lo_cv_norm = (cv_lo + ref_norm) * cv_mask
-        hi_cv_norm = (cv_hi + ref_norm) * cv_mask
-        tol_norm = cv_tol.clamp_min(1e-6) * cv_mask
+        val_norm = torch.where(known_b, cv_value * cv_ratio + ref_norm, ref_norm) * cv_mask
+        lo_cv_norm = (cv_lo * cv_ratio + ref_norm) * cv_mask
+        hi_cv_norm = (cv_hi * cv_ratio + ref_norm) * cv_mask
+        tol_norm = (cv_tol * cv_ratio).clamp_min(1e-6) * cv_mask
         age_s = (cv_age * dt_vec[:, None]).clamp_min(0.0) * cv_mask
 
         zone_mid = 0.5 * (lo_cv_norm + hi_cv_norm)
@@ -386,42 +407,64 @@ class HflashPretrainArena:
         ref_cv = torch.where(is_zone, zone_mid, ref_norm)
         ref_cv = torch.where(is_dv | (~active_cv), val_norm, ref_cv)
         tol_cv = torch.where(is_zone, zone_half, tol_norm) * cv_mask
-        ok_cv = known_b.to(f32)
-        zmask_cv = is_zone.to(f32)
+        ok_cv = known_b.to(f64)
+        zmask_cv = is_zone.to(f64)
 
-        z_cv = torch.zeros((n_b, c), device=dev, dtype=f32)
+        z_cv = torch.zeros((n_b, c), device=dev, dtype=f64)
         row_cv = torch.stack(
             (val_norm, ok_cv, age_s, ref_cv, z_cv, z_cv, z_cv, z_cv, z_cv, z_cv),
             dim=-1,
         )
 
-        # MV normalization (exact match with AIOM4PublicController).
+        # Fixed-initial-frame causal MV normalization (exact match with AIOM4PublicController, #489).
         mv_width = (mv_hi - mv_lo).clamp_min(0.0)
         pinned = (mv_width <= 1e-9) | (mv_slew <= 1e-9)
         mv_movable = active_mv & (~pinned)
-        mv_mid = 0.5 * (mv_lo + mv_hi)
-        mv_half = 0.5 * torch.maximum(mv_width, (mv_slew_nom / 64.0).clamp_min(1e-9))
+        z_mv = torch.zeros((n_b, m), device=dev, dtype=f64)
 
-        z_mv = torch.zeros((n_b, m), device=dev, dtype=f32)
-        q_norm = torch.where(active_mv, (mv_pos - mv_mid) / mv_half, z_mv)
-        lo_mv_norm = torch.where(active_mv, (mv_lo - mv_mid) / mv_half, z_mv)
-        hi_mv_norm = torch.where(active_mv, (mv_hi - mv_mid) / mv_half, z_mv)
-        rate_norm = torch.where(active_mv, mv_slew_nom / mv_half, z_mv)
+        if is_cold_start:
+            mv_slew_nom0 = torch.where(active_mv & (mv_slew_nom > 1e-12), mv_slew_nom.clamp_min(1e-12), torch.ones((n_b, m), device=dev, dtype=f64))
+            mv_norm_init = active_mv
+            mv_ratio = torch.ones((n_b, m), device=dev, dtype=f64)
+            mid_shift_f0 = z_mv
+        else:
+            mv_slew_nom0 = frame_state["mv_slew_nom0"].to(device=dev, dtype=f64)
+            mv_norm_init = frame_state["mv_norm_init"].to(device=dev, dtype=torch.bool)
+            mv_pos_prev_f0 = frame_state["mv_pos_f0"].to(device=dev, dtype=f64)
+            need_mv = (~mv_norm_init) & active_mv
+            mv_slew_nom0 = torch.where(need_mv & (mv_slew_nom > 1e-12), mv_slew_nom.clamp_min(1e-12), mv_slew_nom0)
+            has_mv = mv_norm_init & (mv_slew_nom > 1e-12) & (mv_slew_nom0 > 1e-12)
+            mv_ratio = torch.where(has_mv, mv_slew_nom0 / mv_slew_nom.clamp_min(1e-12), torch.ones_like(mv_slew_nom))
+            mid_shift_f0 = torch.where(mv_norm_init & active_mv, mv_pos_prev_f0 - mv_prev_pos * mv_ratio, z_mv)
+            mv_norm_init = mv_norm_init | need_mv
+
+        q_norm = torch.where(active_mv, mv_pos * mv_ratio + mid_shift_f0, z_mv)
+        lo_mv_norm = torch.where(active_mv, mv_lo * mv_ratio + mid_shift_f0, z_mv)
+        hi_mv_norm = torch.where(active_mv, mv_hi * mv_ratio + mid_shift_f0, z_mv)
+        rate_norm = torch.where(active_mv, mv_slew_nom * mv_ratio, z_mv)
+        next_frame = dict(
+            cv_tol0=cv_tol0,
+            cv_tol0_init=cv_tol0_init,
+            cum_tgt_shift=torch.nan_to_num(new_shift, nan=0.0, posinf=0.0, neginf=0.0),
+            mv_slew_nom0=mv_slew_nom0,
+            mv_pos_f0=torch.nan_to_num(q_norm, nan=0.0, posinf=0.0, neginf=0.0),
+            mv_norm_init=mv_norm_init,
+        )
 
         mv_ach_raw = obs.get("mv_achieved")
         if mv_ach_raw is not None:
-            mv_ach = mv_ach_raw.to(device=dev, dtype=f32)
-            ach_norm = torch.where(active_mv, (mv_ach - mv_mid) / mv_half, z_mv)
+            mv_ach = mv_ach_raw.to(device=dev, dtype=f64)
+            ach_norm = torch.where(active_mv, mv_ach * mv_ratio + mid_shift_f0, z_mv)
             ach_known_raw = obs.get("mv_ach_known")
             read_ok = (
-                ach_known_raw.to(device=dev, dtype=f32) if ach_known_raw is not None else mv_mask
+                ach_known_raw.to(device=dev, dtype=f64) if ach_known_raw is not None else mv_mask
             ) * mv_mask
             gap = (q_norm - ach_norm) * read_ok
             mv_sat_raw = obs.get("mv_sat")
             if mv_sat_raw is not None:
-                sat = mv_sat_raw.to(device=dev, dtype=f32) * read_ok
+                sat = mv_sat_raw.to(device=dev, dtype=f64) * read_ok
             else:
-                sat = ((ach_norm >= hi_mv_norm - 1e-3).to(f32) - (ach_norm <= lo_mv_norm + 1e-3).to(f32)) * read_ok
+                sat = ((ach_norm >= hi_mv_norm - 1e-3).to(f64) - (ach_norm <= lo_mv_norm + 1e-3).to(f64)) * read_ok
         else:
             ach_norm = q_norm
             read_ok = z_mv
@@ -429,18 +472,18 @@ class HflashPretrainArena:
             sat = z_mv
 
         mv_conf_raw = obs.get("mv_confirmed")
-        ack = (mv_conf_raw.to(device=dev, dtype=f32) if mv_conf_raw is not None else mv_mask) * mv_mask
+        ack = (mv_conf_raw.to(device=dev, dtype=f64) if mv_conf_raw is not None else mv_mask) * mv_mask
         mv_lim_raw = obs.get("mv_lim_conflict")
-        lim_conflict = mv_lim_raw.to(device=dev, dtype=f32) if mv_lim_raw is not None else z_mv
-        write_auth = mv_movable.to(f32) * (1.0 - lim_conflict).clamp(0.0, 1.0)
+        lim_conflict = mv_lim_raw.to(device=dev, dtype=f64) if mv_lim_raw is not None else z_mv
+        write_auth = mv_movable.to(f64) * (1.0 - lim_conflict).clamp(0.0, 1.0)
         ok_mv = mv_mask
         role_mv = mv_mask
 
         row_mv = torch.stack(
-            (q_norm, ok_mv, z_mv, prev_req * mv_mask, gap, read_ok, sat, ack, write_auth, role_mv),
+            (q_norm, ok_mv, z_mv, prev_req.to(f64) * mv_mask, gap, read_ok, sat, ack, write_auth, role_mv),
             dim=-1,
         )
-        row = torch.nan_to_num(torch.cat((row_cv, row_mv), dim=1), nan=0.0, posinf=16.0, neginf=-16.0)
+        row = torch.nan_to_num(torch.cat((row_cv, row_mv), dim=1).to(f32), nan=0.0, posinf=16.0, neginf=-16.0)
 
         spec_t: Optional[torch.Tensor] = None
         prior_t: Optional[torch.Tensor] = None
@@ -478,13 +521,13 @@ class HflashPretrainArena:
                 dim=-1,
             )
             spec_t = torch.nan_to_num(
-                torch.cat((spec_cv, spec_mv), dim=1), nan=0.0, posinf=16.0, neginf=-16.0
+                torch.cat((spec_cv, spec_mv), dim=1).to(f32), nan=0.0, posinf=16.0, neginf=-16.0
             )
         if compute_static:
             prior_t = _build_prior(
-                cv_mask=cv_mask,
-                cv_is_dv=cv_is_dv,
-                mv_mask=mv_mask,
+                cv_mask=cv_mask.to(f32),
+                cv_is_dv=cv_is_dv.to(f32),
+                mv_mask=mv_mask.to(f32),
                 pairing=obs["pairing"].to(device=dev, dtype=f32),
                 gain_sign=obs["gain_sign"].to(device=dev, dtype=f32),
                 pair_sign=obs["pair_sign"].to(device=dev, dtype=f32)
@@ -508,18 +551,18 @@ class HflashPretrainArena:
                     dim=-1,
                 )
                 prior_t = torch.where(hide[..., None], unknown_edge, prior_t)
-            dt_out = dt_vec
+            dt_out = dt_vec.to(f32)
 
         return (
             row,
-            new_shift,
-            val_norm,
-            ref_cv,
-            q_norm,
-            ach_norm,
-            write_auth,
-            zmask_cv,
-            rate_norm.clamp_min(1e-4),
+            next_frame,
+            val_norm.to(f32),
+            ref_cv.to(f32),
+            q_norm.to(f32),
+            ach_norm.to(f32),
+            write_auth.to(f32),
+            zmask_cv.to(f32),
+            rate_norm.clamp_min(1e-4).to(f32),
             mv_movable,
             spec_t,
             prior_t,
@@ -557,7 +600,7 @@ class HflashPretrainArena:
 
         use_calm = bool(calm_fallback)
         st = hflash_reset(batch, calm=use_calm)
-        cum_shift = torch.zeros((n_b, c), device=dev, dtype=f32)
+        frame_st: dict[str, torch.Tensor] = {}
         zero_req = torch.zeros((n_b, m), device=dev, dtype=f32)
 
         # Fast (~2ms) discrete-time LQR base stabilizer keeps open-loop unstable plants 100% live.
@@ -628,7 +671,7 @@ class HflashPretrainArena:
         obs_cur = hflash_observe(batch, st, 0, units="normalized", unpaired=False)
         (
             row0,
-            cum_shift,
+            frame_st,
             val_norm,
             ref_cv,
             q_norm,
@@ -640,7 +683,7 @@ class HflashPretrainArena:
             _,
             _,
             _,
-        ) = self._encode_obs(obs_cur, zero_req, is_cold_start=True, cum_tgt_shift=cum_shift)
+        ) = self._encode_obs(obs_cur, zero_req, is_cold_start=True, frame_state=frame_st)
         full_hist[:, 0] = row0
 
         # Optional incremental PI overlay on open-loop stable units.
@@ -687,7 +730,7 @@ class HflashPretrainArena:
             is_last = k == w_pre - 1
             (
                 row_k,
-                cum_shift,
+                frame_st,
                 val_norm,
                 ref_cv,
                 q_norm,
@@ -703,7 +746,7 @@ class HflashPretrainArena:
                 obs_cur,
                 u_act,
                 is_cold_start=False,
-                cum_tgt_shift=cum_shift,
+                frame_state=frame_st,
                 prior_mask=prior_mask,
                 compute_static=is_last,
             )
@@ -713,7 +756,7 @@ class HflashPretrainArena:
         return (
             st,
             full_hist,
-            cum_shift,
+            frame_st,
             val_norm,
             ref_cv,
             q_norm,
@@ -733,7 +776,7 @@ class HflashPretrainArena:
         (
             st,
             full_hist,
-            cum_shift,
+            frame_st,
             val_norm,
             ref_cv,
             q_norm,
@@ -761,7 +804,7 @@ class HflashPretrainArena:
             (
                 st_fb,
                 hist_fb,
-                shift_fb,
+                frame_fb,
                 val_fb,
                 ref_fb,
                 q_fb,
@@ -786,7 +829,8 @@ class HflashPretrainArena:
                     merged_fields[f.name] = v_new
             st = SimState(**merged_fields)
             full_hist[bad_idx] = hist_fb
-            cum_shift[bad_idx] = shift_fb
+            for fk in frame_st:
+                frame_st[fk][bad_idx] = frame_fb[fk]
             val_norm[bad_idx] = val_fb
             ref_cv[bad_idx] = ref_fb
             q_norm[bad_idx] = q_fb
@@ -806,7 +850,12 @@ class HflashPretrainArena:
 
         self._state = st
         self._sim_k = self.w
-        self._cum_tgt_shift = cum_shift
+        self._cv_tol0 = frame_st["cv_tol0"]
+        self._cv_tol0_init = frame_st["cv_tol0_init"]
+        self._cum_tgt_shift = frame_st["cum_tgt_shift"]
+        self._mv_slew_nom0 = frame_st["mv_slew_nom0"]
+        self._mv_pos_f0 = frame_st["mv_pos_f0"]
+        self._mv_norm_init = frame_st["mv_norm_init"]
 
         out_dev = self._out_dev
         self.y = val_norm.to(device=out_dev, dtype=torch.float32)
@@ -955,9 +1004,17 @@ class HflashPretrainArena:
             units="normalized",
             unpaired=False,
         )
+        cur_frame = dict(
+            cv_tol0=self._cv_tol0,
+            cv_tol0_init=self._cv_tol0_init,
+            cum_tgt_shift=self._cum_tgt_shift,
+            mv_slew_nom0=self._mv_slew_nom0,
+            mv_pos_f0=self._mv_pos_f0,
+            mv_norm_init=self._mv_norm_init,
+        )
         (
             row_next,
-            cum_next,
+            next_frame,
             val_norm,
             ref_cv,
             q_norm,
@@ -973,11 +1030,16 @@ class HflashPretrainArena:
             obs_next,
             req,
             is_cold_start=False,
-            cum_tgt_shift=self._cum_tgt_shift,
+            frame_state=cur_frame,
             compute_static=False,
             compute_spec=True,
         )
-        self._cum_tgt_shift = torch.nan_to_num(cum_next, nan=0.0, posinf=0.0, neginf=0.0)
+        self._cv_tol0 = next_frame["cv_tol0"]
+        self._cv_tol0_init = next_frame["cv_tol0_init"]
+        self._cum_tgt_shift = next_frame["cum_tgt_shift"]
+        self._mv_slew_nom0 = next_frame["mv_slew_nom0"]
+        self._mv_pos_f0 = next_frame["mv_pos_f0"]
+        self._mv_norm_init = next_frame["mv_norm_init"]
         assert spec_next is not None
 
         self.snap = row_next.to(device=out_dev, dtype=f32)
