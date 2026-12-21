@@ -1696,6 +1696,22 @@ def next_mech_window(
     nseg: Optional[int] = None,
 ) -> ProcessBatch:
     """Create the next `HORIZON`-step continuation window on the exact same mechanistic plants."""
+    if not batch.continuable:
+        raise ValueError(
+            "Mechanistic ProcessBatch is frozen/replay-only or missing continuation state (continuable=False); "
+            "cannot call next_mech_window(). Slice pre-materialized windows with select_units() instead."
+        )
+    if "_continuation_root" in batch.meta:
+        root: ProcessBatch = batch.meta["_continuation_root"]
+        cont_idx: torch.Tensor = batch.meta["_continuation_idx"]
+        next_root = next_mech_window(root, seed=seed, menu=menu, nseg=nseg)
+        if next_root.device != batch.device or next_root.dtype != batch.dtype:
+            next_root = next_root.to(device=batch.device, dtype=batch.dtype)
+        out_sub = next_root.select_units(cont_idx)
+        if "unpaired" in batch.meta:
+            out_sub.meta["unpaired"] = batch.meta["unpaired"]
+        return out_sub
+
     mt = batch.meta.get("mech_tail")
     if mt is None:
         raise ValueError("Mechanistic ProcessBatch does not carry `mech_tail` in batch.meta")
@@ -2067,6 +2083,8 @@ def thaw_mech(
                 plant_names=tuple(bh["plant_names"]),
                 window=int(bh["window"]),
                 frozen_format="hflash-mech-v1",
+                frozen_replay_only=True,
+                continuable=False,
                 unpaired=bool(bh.get("unpaired", False)),
             )
             if bh["has_phys_map"]:

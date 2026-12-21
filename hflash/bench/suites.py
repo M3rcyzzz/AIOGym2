@@ -95,7 +95,7 @@ class SuiteSpec:
     families: tuple[str, ...] = ()
     prior_family: Optional[str] = None
     ablation_of: Optional[str] = None
-    counts_in_overall: bool = True
+    counts_in_overall: bool = False
     mech_regime: Literal["default", "industrial_drift"] = "default"
     version: str = BENCH_VERSION
 
@@ -121,6 +121,7 @@ SUITES: dict[str, SuiteSpec] = {
         n_windows=8,
         seed=501_001,
         prior_family="standard_v2",
+        counts_in_overall=True,
     ),
     "synth-24x10": SuiteSpec(
         name="synth-24x10",
@@ -131,6 +132,7 @@ SUITES: dict[str, SuiteSpec] = {
         n_windows=8,
         seed=502_001,
         prior_family="standard_v2",
+        counts_in_overall=True,
     ),
     "synth-48x20": SuiteSpec(
         name="synth-48x20",
@@ -141,6 +143,7 @@ SUITES: dict[str, SuiteSpec] = {
         n_windows=8,
         seed=503_001,
         prior_family="standard_v2",
+        counts_in_overall=True,
     ),
     "mech-dev": SuiteSpec(
         name="mech-dev",
@@ -151,6 +154,7 @@ SUITES: dict[str, SuiteSpec] = {
         n_windows=8,
         seed=504_001,
         families=MECH_DEV_FAMILIES,
+        counts_in_overall=True,
     ),
     "mech-heldout": SuiteSpec(
         name="mech-heldout",
@@ -162,6 +166,7 @@ SUITES: dict[str, SuiteSpec] = {
         seed=505_101,
         families=MECH_HELDOUT_FAMILIES,
         mech_regime="industrial_drift",
+        counts_in_overall=True,
     ),
     "mech-industrial": SuiteSpec(
         name="mech-industrial",
@@ -174,6 +179,7 @@ SUITES: dict[str, SuiteSpec] = {
         license_tier="contrib",
         families=MECH_INDUSTRIAL_FAMILIES,
         mech_regime="industrial_drift",
+        counts_in_overall=True,
     ),
     "shift-12x5": SuiteSpec(
         name="shift-12x5",
@@ -184,6 +190,7 @@ SUITES: dict[str, SuiteSpec] = {
         n_windows=8,
         seed=507_001,
         prior_family="grade_transition",
+        counts_in_overall=True,
     ),
     "fault-12x5": SuiteSpec(
         name="fault-12x5",
@@ -194,6 +201,7 @@ SUITES: dict[str, SuiteSpec] = {
         n_windows=8,
         seed=508_001,
         prior_family="multi_fault_stress",
+        counts_in_overall=True,
     ),
     "unpaired-12x5": SuiteSpec(
         name="unpaired-12x5",
@@ -217,6 +225,7 @@ SUITES: dict[str, SuiteSpec] = {
         n_windows=6,
         seed=509_001,
         prior_family="standard_v2",
+        counts_in_overall=True,
     ),
 }
 
@@ -325,11 +334,10 @@ def build_suite_batches(
             "or a frozen `.npz` pack via `--pack` / dependency-injected `builder=`."
         ) from exc
 
-    dims_tag = f"{spec.dims[0]}x{spec.dims[1]}"
     b0 = pr.build(
         n,
         seed=sd,
-        dims=dims_tag,
+        dims=spec.dims,
         family=spec.prior_family,
         device=device,
         permute_slots=spec.permuted,

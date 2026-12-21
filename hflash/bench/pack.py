@@ -255,7 +255,21 @@ def _sanitize_json_meta(obj: Any) -> Any:
         for k, v in obj.items():
             if not isinstance(k, str):
                 continue
-            if k in ("tail", "mech_tail", "sub_tails", "segs_cpu", "tgts_cpu", "phys_map", "start_parked", "order"):
+            if k in (
+                "tail",
+                "mech_tail",
+                "sub_tails",
+                "sub_counts",
+                "segs_cpu",
+                "tgts_cpu",
+                "phys_map",
+                "start_parked",
+                "order",
+                "_continuation_root",
+                "_continuation_idx",
+                "_concat_sources",
+                "_concat_order",
+            ):
                 continue
             if isinstance(v, (torch.Tensor, np.ndarray)):
                 continue
@@ -307,6 +321,15 @@ def freeze_pack(
             # Fallback to unified built-in lightweight serializer below
             pass
 
+    family_map_ver = "v1"
+    family_id_map: dict[str, int] = {}
+    try:
+        pr_mod = importlib.import_module("hflash.plants.prior")
+        family_map_ver = str(getattr(pr_mod, "FAMILY_MAP_VERSION", "v1"))
+        family_id_map = {str(k): int(v) for k, v in getattr(pr_mod, "LEGACY_FAMILY_ID_MAP", {}).items()}
+    except Exception:
+        pass
+
     arr: dict[str, np.ndarray] = {}
     head: dict[str, Any] = {
         "schema": PACK_SCHEMA,
@@ -314,6 +337,8 @@ def freeze_pack(
         "suite": suite_name,
         "kind": "mechanistic" if has_mech else "linear",
         "windows": len(batch_list),
+        "family_map_version": family_map_ver,
+        "family_id_map": family_id_map,
         "meta": dict(meta or {}),
         "w": [],
     }
@@ -451,10 +476,26 @@ def thaw_pack(
             if mb is not None and hasattr(mb, "thaw_mech"):
                 thawed = mb.thaw_mech(p, device=str(dev))
                 blist = [thawed] if isinstance(thawed, ProcessBatch) else list(thawed)
+                for b_item in blist:
+                    b_item.meta["frozen_replay_only"] = True
+                    b_item.meta["continuable"] = False
                 return blist, {"schema": "mech_builder", "kind": "mechanistic", "windows": len(blist)}
             raise ValueError(f"Unrecognized pack format (missing __head__): {p}")
 
         head = json.loads(bytes(z["__head__"]).decode("utf-8"))
+        supported_map_ver = "v1"
+        known_family_ids: Optional[set[int]] = None
+        try:
+            pr_mod = importlib.import_module("hflash.plants.prior")
+            supported_map_ver = str(getattr(pr_mod, "FAMILY_MAP_VERSION", "v1"))
+            known_family_ids = set(int(v) for v in getattr(pr_mod, "LEGACY_FAMILY_ID_MAP", {}).values())
+        except Exception:
+            pass
+        pack_map_ver = head.get("family_map_version")
+        if pack_map_ver is not None and str(pack_map_ver) != supported_map_ver:
+            raise ValueError(
+                f"Unsupported pack family_map_version {pack_map_ver!r}; reader supports {supported_map_ver!r}"
+            )
         batches: list[ProcessBatch] = []
         reg: Optional[dict[str, Callable[[], Plant]]] = None
 
@@ -476,6 +517,14 @@ def thaw_pack(
             row_perm = torch.from_numpy(z[f"{pre}/row_perm"]).to(dev) if wh["has_row_perm"] else None
             mv_perm = torch.from_numpy(z[f"{pre}/mv_perm"]).to(dev) if wh["has_mv_perm"] else None
             family_id = torch.from_numpy(z[f"{pre}/family_id"]).to(dev) if wh["has_family_id"] else None
+            if family_id is not None and known_family_ids is not None:
+                fid_vals = {int(x) for x in family_id.detach().cpu().tolist()}
+                unknown_fids = sorted(fid_vals - known_family_ids)
+                if unknown_fids:
+                    raise ValueError(
+                        f"Pack window {w_idx} contains unknown family_id(s) {unknown_fids} "
+                        f"for family_map_version={supported_map_ver!r}"
+                    )
             seed = (
                 torch.from_numpy(z[f"{pre}/seed_tensor"]).to(dev)
                 if wh["seed_int"] is None
@@ -583,6 +632,8 @@ def thaw_pack(
                 )
 
             w_meta = dict(wh["meta"])
+            w_meta["frozen_replay_only"] = True
+            w_meta["continuable"] = False
             if wh.get("has_phys_map"):
                 w_meta["phys_map"] = {
                     pk: torch.from_numpy(z[f"{pre}/phys_map/{pk}"]).to(dev)

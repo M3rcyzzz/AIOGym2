@@ -551,6 +551,31 @@ class ProcessBatch:
         else:
             self._has_all_mech = False if len(self.mech_groups) == 0 else None
 
+    @property
+    def continuable(self) -> bool:
+        """Whether this ProcessBatch can generate subsequent windows via `next_window` / `next_mech_window`.
+
+        Explicitly distinguishes live continuable generator batches (`continuable=True`) from
+        frozen or thawed replay-only batches (`continuable=False`, `meta['frozen_replay_only']=True`).
+        """
+        if bool(self.meta.get("frozen_replay_only", False)):
+            return False
+        if self.meta.get("continuable") is False:
+            return False
+        if "_continuation_root" in self.meta:
+            root = self.meta["_continuation_root"]
+            return isinstance(root, ProcessBatch) and root.continuable
+        if "_concat_sources" in self.meta:
+            srcs = self.meta["_concat_sources"]
+            return isinstance(srcs, (list, tuple)) and len(srcs) > 0 and all(
+                isinstance(s, ProcessBatch) and s.continuable for s in srcs
+            )
+        return (
+            self.meta.get("tail") is not None
+            or self.meta.get("sub_tails") is not None
+            or self.meta.get("mech_tail") is not None
+        )
+
     def to(self, device: Union[str, torch.device, None] = None, dtype: Optional[torch.dtype] = None) -> "ProcessBatch":
         """Move all batch tensors and mechanistic runtimes to `device` and optional float `dtype`."""
         dev = torch.device(device) if device is not None else self.device
@@ -642,12 +667,14 @@ class ProcessBatch:
     def with_faults(self, faults: Optional[FaultSpec]) -> "ProcessBatch":
         """Return a shallow copy of this batch with declarative `faults` attached (zero monkey-patch)."""
         out = copy.copy(self)
+        out.meta = dict(self.meta)
         out.faults = faults.to(self.device, self.dtype) if faults is not None else None
         return out
 
     def with_cap(self, cap: Optional[CapSpec]) -> "ProcessBatch":
         """Return a shallow copy of this batch with declarative inner-loop `cap` attached."""
         out = copy.copy(self)
+        out.meta = dict(self.meta)
         out.cap = cap.to(self.device, self.dtype) if cap is not None else None
         return out
 
@@ -707,6 +734,31 @@ class ProcessBatch:
                 )
 
         meta_sub = dict(self.meta)
+        was_continuable = self.continuable
+        prev_root = meta_sub.get("_continuation_root")
+        prev_idx = meta_sub.get("_continuation_idx")
+        # Never expose unsliced parent generator tails/sub_tails/mech_tail on a permuted or sliced view (#523).
+        for k_drop in (
+            "tail",
+            "sub_tails",
+            "sub_counts",
+            "order",
+            "mech_tail",
+            "_continuation_root",
+            "_continuation_idx",
+            "_concat_sources",
+            "_concat_order",
+        ):
+            meta_sub.pop(k_drop, None)
+        if was_continuable:
+            idx_cpu = torch.tensor(idx_list, dtype=torch.long)
+            root_b = prev_root if isinstance(prev_root, ProcessBatch) else self
+            comp_idx = idx_cpu if prev_idx is None else prev_idx[idx_cpu]
+            meta_sub["_continuation_root"] = root_b
+            meta_sub["_continuation_idx"] = comp_idx
+            meta_sub["continuable"] = True
+        else:
+            meta_sub["continuable"] = False
         pnames = meta_sub.get("plant_names")
         if isinstance(pnames, (list, tuple)) and len(pnames) == self.n:
             meta_sub["plant_names"] = [pnames[i] for i in idx_list]
@@ -788,6 +840,23 @@ class ProcessBatch:
             pb = (p0 + w * (p1 - p0))[:, None, :].contiguous()
             mg_frozen.append(replace(g, P=pb))
 
+        meta_f = dict(self.meta)
+        for k_drop in (
+            "tail",
+            "sub_tails",
+            "sub_counts",
+            "order",
+            "mech_tail",
+            "_continuation_root",
+            "_continuation_idx",
+            "_concat_sources",
+            "_concat_order",
+        ):
+            meta_f.pop(k_drop, None)
+        meta_f["frozen_at"] = int(k)
+        meta_f["frozen_replay_only"] = True
+        meta_f["continuable"] = False
+
         out = ProcessBatch(
             n=self.n,
             dims=(self.ncv, self.nmv, self.nd, self.nq),
@@ -816,7 +885,7 @@ class ProcessBatch:
             row_names=self.row_names,
             mv_names=self.mv_names,
             family_id=self.family_id,
-            meta={**self.meta, "frozen_at": int(k)},
+            meta=meta_f,
         )
         out._has_non_monotone = self._has_non_monotone
         out._has_all_mech = self._has_all_mech

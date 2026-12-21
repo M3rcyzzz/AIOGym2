@@ -87,7 +87,27 @@ FAMILIES: tuple[str, ...] = (
     "safety_trip_unstable",
     "constraint_conflict_cascade",
 )
-FAMILY_IDS: dict[str, int] = {name: i for i, name in enumerate(FAMILIES)}
+# Append-only frozen historical family-ID mapping (#522): NEVER renumber or reuse retired IDs.
+FAMILY_MAP_VERSION: str = "v1"
+LEGACY_FAMILY_ID_MAP: dict[str, int] = {
+    "standard_v2": 0,
+    "boundary_park": 1,
+    "strong_nonlinear": 2,
+    "long_delay_rhp": 3,
+    "grade_transition": 4,
+    "turndown": 5,
+    "periodic_disturbance": 6,
+    "multi_fault_stress": 7,
+    "step_load_shock": 8,
+    "ill_conditioned_rga": 9,
+    "split_range_cascade": 10,
+    "async_lab_fouling": 11,
+    "safety_trip_unstable": 12,
+    "constraint_conflict_cascade": 13,
+}
+FAMILY_IDS: dict[str, int] = dict(LEGACY_FAMILY_ID_MAP)
+FAMILY_NAMES_BY_ID: dict[int, str] = {v: k for k, v in FAMILY_IDS.items()}
+assert tuple(FAMILY_IDS.keys()) == FAMILIES and len(FAMILY_NAMES_BY_ID) == len(FAMILIES)
 
 MIXTURES: dict[str, dict[str, float]] = {
     "core_anchor": {
@@ -4162,9 +4182,31 @@ def concat_batches(batches: Sequence[ProcessBatch], *, order: Optional[torch.Ten
             seeds_list.append(torch.arange(b.n, dtype=torch.int64, device=dev) + s_base)
     seed_m = _cat(seeds_list)
 
-    # Preserve sub-batch tails for seamless multi-window `next_window`
-    sub_tails = [b.meta.get("tail") for b in batches]
-    sub_counts = [b.n for b in batches]
+    # Preserve continuation state cleanly for both raw single-family batches and sliced/composed batches (#523)
+    if all(b.meta.get("tail") is not None and b.continuable for b in batches):
+        meta_out: dict[str, Any] = dict(
+            mixed=True,
+            sub_tails=[b.meta.get("tail") for b in batches],
+            sub_counts=[b.n for b in batches],
+            order=order.cpu() if order is not None else None,
+            window=b0.meta.get("window", 0),
+            continuable=True,
+        )
+    elif all(b.continuable for b in batches):
+        meta_out = dict(
+            mixed=True,
+            _concat_sources=list(batches),
+            _concat_order=order.cpu() if order is not None else None,
+            window=b0.meta.get("window", 0),
+            continuable=True,
+        )
+    else:
+        meta_out = dict(
+            mixed=True,
+            window=b0.meta.get("window", 0),
+            continuable=False,
+            frozen_replay_only=True,
+        )
 
     return ProcessBatch(
         n=n_tot,
@@ -4193,13 +4235,7 @@ def concat_batches(batches: Sequence[ProcessBatch], *, order: Optional[torch.Ten
         row_names=b0.row_names,
         mv_names=b0.mv_names,
         family_id=fid_m,
-        meta=dict(
-            mixed=True,
-            sub_tails=sub_tails,
-            sub_counts=sub_counts,
-            order=order.cpu() if order is not None else None,
-            window=b0.meta.get("window", 0),
-        ),
+        meta=meta_out,
     )
 
 
@@ -4385,8 +4421,46 @@ def next_window(
 
     Losslessly carries periodic phases (`per_ph`, `pulse_ph`), analyzer phases (`an_ph`),
     active ramps/events, `row_perm`/`mv_perm`, and `mend` across the window boundary.
-    Also dispatches seamlessly to mechanistic continuation when `batch` has mechanistic groups.
+    Also dispatches seamlessly to mechanistic continuation when `batch` has mechanistic groups,
+    and preserves exact unit identity across `select_units()` permutations, subsets, duplicates,
+    and chained selections (#523). Rejects frozen/replay-only batches (`continuable=False`).
     """
+    if not batch.continuable:
+        raise ValueError(
+            "ProcessBatch is frozen/replay-only or missing continuation state (continuable=False); "
+            "cannot call next_window(). Slice pre-materialized windows with select_units() instead."
+        )
+
+    if "_continuation_root" in batch.meta:
+        root: ProcessBatch = batch.meta["_continuation_root"]
+        cont_idx: torch.Tensor = batch.meta["_continuation_idx"]
+        next_root = next_window(root, seed=seed, menu=menu, nseg=nseg)
+        if next_root.device != batch.device or next_root.dtype != batch.dtype:
+            next_root = next_root.to(device=batch.device, dtype=batch.dtype)
+        out_sub = next_root.select_units(cont_idx)
+        for flag_k in ("unpaired", "cascade_2rate", "cascade_fast_every", "cascade_slow_every"):
+            if flag_k in batch.meta:
+                out_sub.meta[flag_k] = batch.meta[flag_k]
+        return out_sub
+
+    if "_concat_sources" in batch.meta:
+        srcs: list[ProcessBatch] = list(batch.meta["_concat_sources"])
+        c_order: Optional[torch.Tensor] = batch.meta.get("_concat_order")
+        next_srcs = [
+            next_window(
+                src,
+                seed=(None if seed is None else int(seed) * 31 + i + 1),
+                menu=menu,
+                nseg=nseg,
+            )
+            for i, src in enumerate(srcs)
+        ]
+        out_cat = concat_batches(next_srcs, order=c_order.to(batch.device) if c_order is not None else None)
+        for flag_k in ("unpaired", "cascade_2rate", "cascade_fast_every", "cascade_slow_every"):
+            if flag_k in batch.meta:
+                out_cat.meta[flag_k] = batch.meta[flag_k]
+        return out_cat
+
     if batch.mech_groups:
         from hflash.plants.mech_builder import next_mech_window
 
@@ -4588,7 +4662,11 @@ __all__ = [
     "DMAX",
     "FAMILIES",
     "FAMILY_IDS",
+    "FAMILY_MAP_VERSION",
+    "FAMILY_NAMES_BY_ID",
+    "FAMILY_SPECS",
     "HORIZON",
+    "LEGACY_FAMILY_ID_MAP",
     "MIXTURES",
     "NSEG",
     "SEG_FIELDS",
