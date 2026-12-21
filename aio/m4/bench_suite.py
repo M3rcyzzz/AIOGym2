@@ -25,6 +25,7 @@ import math
 import os
 import shutil
 import statistics
+import subprocess
 import time
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
@@ -2030,6 +2031,52 @@ _FROZEN_HFLASH_DEFAULTS: dict[str, tuple[int, str]] = {
 }
 
 
+def _git_short_commit() -> Optional[str]:
+    """Best-effort short Git commit SHA for provenance metadata (never raises)."""
+    try:
+        repo_root = Path(__file__).resolve().parents[2]
+        out = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=str(repo_root),
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+            text=True,
+        ).strip()
+        return out or None
+    except Exception:
+        return None
+
+
+def _load_checkpoint_provenance(path: Path) -> dict[str, Any]:
+    """Read checkpoint SHA-256, optional training step, and locked `obs_contract` metadata."""
+    ckpt_sha = _file_sha256(path)
+    step: Optional[int] = None
+    obs_contract: Optional[Mapping[str, Any]] = None
+    try:
+        ck = torch.load(path, map_location="cpu", weights_only=True)
+        if isinstance(ck, Mapping):
+            raw_oc = ck.get("obs_contract")
+            if isinstance(raw_oc, Mapping):
+                obs_contract = dict(raw_oc)
+            for cand in (
+                ck.get("step"),
+                ck.get("iter"),
+                (ck.get("meta") or {}).get("step") if isinstance(ck.get("meta"), Mapping) else None,
+                (ck.get("meta") or {}).get("iter") if isinstance(ck.get("meta"), Mapping) else None,
+                (ck.get("resume_state") or {}).get("iter") if isinstance(ck.get("resume_state"), Mapping) else None,
+            ):
+                if isinstance(cand, (int, float)) and not isinstance(cand, bool) and math.isfinite(float(cand)):
+                    step = int(cand)
+                    break
+    except Exception:
+        pass
+    return dict(
+        checkpoint_step=step,
+        checkpoint_sha256=ckpt_sha,
+        obs_contract=obs_contract,
+    )
+
+
 @torch.no_grad()
 def run_eval_hflash(a: argparse.Namespace) -> dict[str, Any]:
     from aio.frozen_eval import (
@@ -2051,12 +2098,20 @@ def run_eval_hflash(a: argparse.Namespace) -> dict[str, Any]:
     if dev == "cuda" and not torch.cuda.is_available():
         raise EnvironmentError("CUDA requested but unavailable")
 
+    actor_path = Path(a.actor)
+    ckpt_prov = _load_checkpoint_provenance(actor_path)
+    git_commit = _git_short_commit()
+    use_arc_arg = getattr(a, "use_archive_after_warmup", None)
+    use_arc_opt: Optional[bool] = None if use_arc_arg is None else bool(use_arc_arg)
+
     ctl = AIOM4PublicController.from_checkpoint(
-        a.actor,
+        actor_path,
         device=dev,
         stay=True,
-        use_archive_after_warmup=bool(a.use_archive_after_warmup),
+        use_archive_after_warmup=use_arc_opt,
     )
+    eff_use_archive = bool(ctl.use_archive_after_warmup)
+    eff_obs_contract = ctl.obs_contract.to_dict()
     mname = model_name(ctl.cfg)
     suite_names = [s.strip() for s in a.suites.split(",") if s.strip()]
     if len(suite_names) != len(set(suite_names)):
@@ -2065,6 +2120,8 @@ def run_eval_hflash(a: argparse.Namespace) -> dict[str, Any]:
     is_partial_subset = set(suite_names) != set(CANONICAL_8_TRACK_NAMES)
     results: dict[str, Any] = {}
     eval_tuples: list[tuple[str, int, str]] = []
+    pack_sha256_map: dict[str, Optional[str]] = {}
+    ref_sha256_map: dict[str, Optional[str]] = {}
 
     if a.refs_dir and bool(getattr(a, "preflight_only", False)):
         refs_dir = Path(a.refs_dir)
@@ -2086,6 +2143,11 @@ def run_eval_hflash(a: argparse.Namespace) -> dict[str, Any]:
         pf = preflight_bench_suites(refs_dir, eval_tuples, steps=(int(a.steps) if a.steps is not None else 720), verbose=True)
         pf["requested_suites"] = suite_names
         pf["is_full_8_track_request"] = not is_partial_subset
+        pf["use_archive_after_warmup"] = eff_use_archive
+        pf["effective_obs_contract"] = eff_obs_contract
+        pf["checkpoint_step"] = ckpt_prov["checkpoint_step"]
+        pf["checkpoint_sha256"] = ckpt_prov["checkpoint_sha256"]
+        pf["git_commit"] = git_commit
         if a.out:
             Path(a.out).parent.mkdir(parents=True, exist_ok=True)
             Path(a.out).write_text(json.dumps(pf, indent=2) + "\n", encoding="utf-8")
@@ -2110,8 +2172,19 @@ def run_eval_hflash(a: argparse.Namespace) -> dict[str, Any]:
             ref_file = next((rf for rf in cand_refs if (refs_dir / rf).is_file()), cand_refs[0])
             eval_tuples.append((sname, n_units, ref_file))
             tr = load_eval_track_detailed(refs_dir, sname, n_units, ref_file, steps, cached_batches)
+            tr_ref_sha = tr.key[0] if tr.key is not None else None
+            tr_pack_sha = tr.key[1] if tr.key is not None else None
+            ref_sha256_map[sname] = tr_ref_sha
+            pack_sha256_map[sname] = tr_pack_sha
             if not tr.runnable or tr.batches is None:
-                results[sname] = dict(status="unreadable", reason=tr.reason)
+                results[sname] = dict(
+                    status="unreadable",
+                    reason=tr.reason,
+                    ref_file=ref_file,
+                    ref_sha256=tr_ref_sha,
+                    pack_sha256=tr_pack_sha,
+                    batch_sha256=tr.batch_sha256,
+                )
                 continue
             run_batches = tr.batches if (sname.startswith("mech-") or dev == "cpu") else [b.to(dev) for b in tr.batches]
             runner = PublicRunner(units=a.units, unpaired=spec.unpaired)
@@ -2143,11 +2216,18 @@ def run_eval_hflash(a: argparse.Namespace) -> dict[str, Any]:
                     in_spec_pct=None if res.in_spec_pct is None else round(float(res.in_spec_pct), 2),
                     action_tv=round(float(res.mean_tv), 4),
                     elapsed_s=round(dt_s, 3),
+                    ref_file=ref_file,
+                    ref_sha256=tr_ref_sha,
+                    pack_sha256=tr_pack_sha,
+                    batch_sha256=tr.batch_sha256,
                     scorecard=card,
                 )
             else:
                 raw_sum = summarize_raw_track_result(res, tr)
                 raw_sum["elapsed_s"] = round(dt_s, 3)
+                raw_sum["ref_file"] = ref_file
+                raw_sum["ref_sha256"] = tr_ref_sha
+                raw_sum["pack_sha256"] = tr_pack_sha
                 results[sname] = raw_sum
         summary = summarize_bench_eval(
             results,
@@ -2175,6 +2255,8 @@ def run_eval_hflash(a: argparse.Namespace) -> dict[str, Any]:
             t0 = time.perf_counter()
             res = runner.run(batches, ctl, steps=steps)
             dt_s = time.perf_counter() - t0
+            pack_sha256_map[sname] = None
+            ref_sha256_map[sname] = None
             entry: dict[str, Any] = dict(
                 status="raw",
                 suite=sname,
@@ -2186,6 +2268,8 @@ def run_eval_hflash(a: argparse.Namespace) -> dict[str, Any]:
                 in_spec_pct=None if res.in_spec_pct is None else round(float(res.in_spec_pct), 2),
                 action_tv=round(float(res.mean_tv), 4),
                 elapsed_s=round(dt_s, 3),
+                pack_sha256=None,
+                ref_sha256=None,
             )
             if a.with_anchors:
                 refs = compute_frozen_oracle_anchor(batches, steps=steps, suite_name=sname, include_hold=True)
@@ -2229,6 +2313,13 @@ def run_eval_hflash(a: argparse.Namespace) -> dict[str, Any]:
         config=ctl.cfg.to_dict(),
         actor=str(a.actor),
         units=a.units,
+        use_archive_after_warmup=eff_use_archive,
+        effective_obs_contract=eff_obs_contract,
+        checkpoint_step=ckpt_prov["checkpoint_step"],
+        checkpoint_sha256=ckpt_prov["checkpoint_sha256"],
+        git_commit=git_commit,
+        pack_sha256=pack_sha256_map,
+        ref_sha256=ref_sha256_map,
         summary=summary,
         tracks=results,
     )
@@ -2392,6 +2483,10 @@ def _format_release_markdown(report: Mapping[str, Any]) -> str:
     lines.append(f"- **Checkpoint**: `{ckpt['path']}` (`{ckpt['params']:,}` params, `size={ckpt['config']['size']}`, `W={ckpt['config']['window']}`, `archive={ckpt['config']['archive']}`)")
     lines.append(f"- **File SHA-256**: `{ckpt['sha256']}`")
     lines.append(f"- **Canonical Tensor SHA-256**: `{ckpt['canonical_tensor_sha256']}`")
+    lines.append(
+        f"- **Provenance**: `use_archive_after_warmup={report.get('use_archive_after_warmup')}`, "
+        f"`checkpoint_step={report.get('checkpoint_step')}`, `git_commit={report.get('git_commit')}`"
+    )
     lines.append(f"- **Elapsed**: `{report['elapsed_s']:.2f}s`")
     lines.append("")
 
@@ -2569,13 +2664,25 @@ def run_release_audit(a: argparse.Namespace) -> dict[str, Any]:
     # ------------------------------------------------------------------
     pol = load_m4_actor(ckpt_path, device=dev)
     all_finite = all(bool(torch.isfinite(p).all().item()) for p in pol.parameters())
-    file_sha = _file_sha256(ckpt_path)
+    ckpt_prov = _load_checkpoint_provenance(ckpt_path)
+    git_commit = _git_short_commit()
+    file_sha = ckpt_prov["checkpoint_sha256"]
     tensor_sha, n_tensors, n_state_elems = canonical_tensor_sha256(pol.state_dict())
     n_params = sum(p.numel() for p in pol.parameters())
     mname = model_name(pol.cfg)
 
+    use_arc_arg = getattr(a, "use_archive_after_warmup", None)
+    use_arc_opt: Optional[bool] = None if use_arc_arg is None else bool(use_arc_arg)
     iso_tracker = _IsolationTracker(enabled=True)
-    probe_ctl = AIOM4PublicController(pol, device=dev)
+    probe_ctl = AIOM4PublicController(
+        pol,
+        device=dev,
+        stay=True,
+        obs_contract=ckpt_prov["obs_contract"],
+        use_archive_after_warmup=use_arc_opt,
+    )
+    eff_use_archive = bool(probe_ctl.use_archive_after_warmup)
+    eff_obs_contract = probe_ctl.obs_contract.to_dict()
     iso_hit = iso_tracker.check("fresh", probe_ctl)
     del probe_ctl
 
@@ -3200,7 +3307,7 @@ def run_release_audit(a: argparse.Namespace) -> dict[str, Any]:
             steps=a.hflash_steps,
             seed=None,
             with_anchors=False,
-            use_archive_after_warmup=bool(getattr(a, "use_archive_after_warmup", False)),
+            use_archive_after_warmup=use_arc_opt,
             device=dev,
             threads=int(a.threads),
             out=str(out_dir / "hflash_eval.json"),
@@ -3294,7 +3401,7 @@ def run_release_audit(a: argparse.Namespace) -> dict[str, Any]:
                 steps=a.hflash_steps,
                 seed=None,
                 with_anchors=False,
-                use_archive_after_warmup=bool(getattr(a, "use_archive_after_warmup", False)),
+                use_archive_after_warmup=use_arc_opt,
                 device=dev,
                 threads=int(a.threads),
                 out=str(out_dir / "hflash_eval.json"),
@@ -3327,7 +3434,13 @@ def run_release_audit(a: argparse.Namespace) -> dict[str, Any]:
         seed = assert_fresh_audit_seed(int(a.audit_seed))
 
         def _make_ctl() -> AIOM4PublicController:
-            return AIOM4PublicController(pol, device=dev)
+            return AIOM4PublicController(
+                pol,
+                device=dev,
+                stay=True,
+                obs_contract=ckpt_prov["obs_contract"],
+                use_archive_after_warmup=use_arc_opt,
+            )
 
         blind_report = run_blind_release_audit(
             _make_ctl,
@@ -3522,15 +3635,26 @@ def run_release_audit(a: argparse.Namespace) -> dict[str, Any]:
         audit_version="m4-release-audit-v2",
         verdict=verdict,
         elapsed_s=round(time.perf_counter() - t0_all, 3),
+        use_archive_after_warmup=eff_use_archive,
+        effective_obs_contract=eff_obs_contract,
+        checkpoint_step=ckpt_prov["checkpoint_step"],
+        checkpoint_sha256=file_sha,
+        git_commit=git_commit,
+        pack_sha256=(dict(hflash_report.get("pack_sha256") or {}) if isinstance(hflash_report, Mapping) else {}),
+        ref_sha256=(dict(hflash_report.get("ref_sha256") or {}) if isinstance(hflash_report, Mapping) else {}),
         checkpoint=dict(
             path=str(ckpt_path),
             all_ckpts=all_ckpts,
             model_name=mname,
             params=n_params,
+            step=ckpt_prov["checkpoint_step"],
             state_dict_elements=n_state_elems,
             n_tensors=n_tensors,
             sha256=file_sha,
             canonical_tensor_sha256=tensor_sha,
+            use_archive_after_warmup=eff_use_archive,
+            effective_obs_contract=eff_obs_contract,
+            git_commit=git_commit,
             config=pol.cfg.to_dict(),
         ),
         manifest=manifest_spec,
@@ -5411,7 +5535,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_hf.add_argument("--steps", type=int, default=None)
     p_hf.add_argument("--seed", type=int, default=None)
     p_hf.add_argument("--with-anchors", action="store_true", help="Compute Hold/Oracle anchors when --refs-dir is unset.")
-    p_hf.add_argument("--use-archive-after-warmup", action="store_true")
+    p_hf.add_argument(
+        "--use-archive-after-warmup",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Override archive-after-warmup (omit to inherit from checkpoint obs_contract; --no-use-archive-after-warmup to disable).",
+    )
     p_hf.add_argument("--device", choices=("auto", "cpu", "cuda"), default="cpu")
     p_hf.add_argument("--threads", type=int, default=1)
     p_hf.add_argument("--out", default="", help="Optional output JSON path.")
@@ -5446,7 +5575,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_rel.add_argument("--hflash-n", type=int, default=None)
     p_rel.add_argument("--hflash-steps", type=int, default=None)
     p_rel.add_argument("--hflash-units", choices=("normalized", "physical"), default="normalized")
-    p_rel.add_argument("--use-archive-after-warmup", action="store_true")
+    p_rel.add_argument(
+        "--use-archive-after-warmup",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Override archive-after-warmup (omit to inherit from checkpoint obs_contract; --no-use-archive-after-warmup to disable).",
+    )
     p_rel.add_argument("--audit-seed", type=int, default=None, help="Fresh seed for sealed aio.blind_audit --arch m4.")
     p_rel.add_argument("--mix-profile", default="", help="Optional training mix profile for #517 dynamic 4-tier novelty classification (auto-read from recipe.json if omitted).")
     p_rel.add_argument("--dev-handover-offsets", default="1,11,21", help="DEV linear MIMO handover offsets checked in pre-eval independence gate (#517).")

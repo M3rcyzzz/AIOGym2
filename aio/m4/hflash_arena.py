@@ -796,6 +796,7 @@ class HflashPretrainArena:
         wrong_archive_prob: float = 0.0,
         archive_regime_shift: bool = False,
         industrial_drift: bool = False,
+        preserve_track_limits: bool = False,
     ) -> None:
         # Strict zero-leakage validation on every instantiation (including frozen aliases & suites).
         _assert_not_frozen_mech_token(plant_name)
@@ -855,6 +856,7 @@ class HflashPretrainArena:
         self.wrong_archive_prob = float(wrong_archive_prob)
         self.archive_regime_shift = bool(archive_regime_shift)
         self.industrial_drift = bool(industrial_drift)
+        self.preserve_track_limits = bool(preserve_track_limits)
 
         total_horizon = self.w + self.steps
         nseg_use = (
@@ -886,6 +888,7 @@ class HflashPretrainArena:
             quiet=self.quiet,
             dv_delay_max=int(dv_delay_max),
             fast_train=True,
+            preserve_track_limits=self.preserve_track_limits,
             **drift_kw,
         )
         if (not self.quiet) and self._batch.faults is not None and bool(self._batch.faults.active.any()):
@@ -1266,8 +1269,9 @@ class HflashPretrainArena:
         self._sh_ever_proc_trip = self._sh_ever_proc_trip | new_proc_trip
         self._sh_ever_num_fail = self._sh_ever_num_fail | new_num_fail
 
+        ctrl_mask = (trk_mask + zon_mask).clamp(0.0, 1.0)
         mean_norm_err = (
-            (out.erc.abs().to(torch.float32) * trk_mask + out.viol.abs().to(torch.float32) * zon_mask).sum(dim=1)
+            (out.erc.abs().to(torch.float32) * trk_mask + out.viol.abs().to(torch.float32) * ctrl_mask).sum(dim=1)
             / n_ctrl
         )
         legacy_mean_err_ok_now = alive_post & (
@@ -2989,7 +2993,10 @@ class HflashPretrainArena:
         slew_nom = bc["slew"].to(f32).clamp_min(1e-6)
 
         e_trk = (out.erc.to(f32) * _BAND_TO_FIELD) * trk_mask
-        e_zon = (out.viol.to(f32) * _BAND_TO_FIELD) * zon_mask
+        # Reuse Hflash `out.viol` across all controlled non-DV CVs (`ctrl_mask`): bit-identical to
+        # `zon_mask` when `preserve_track_limits=False` (`out.viol == 0` on tracked CVs), and penalizes
+        # tracked-CV operating-limit breaches cleanly when `preserve_track_limits=True` (#554).
+        e_zon = (out.viol.to(f32) * _BAND_TO_FIELD) * ctrl_mask
         trk_term = (_huber_sq(e_trk, _HUBER_DELTA) * cvw).sum(dim=1) / n_ctrl
         zon_term = (10.0 * _huber_sq(e_zon, _HUBER_DELTA)).sum(dim=1) / n_ctrl
 
@@ -3031,8 +3038,12 @@ class HflashPretrainArena:
         zon_b = bc["zon"] > 0
         bandf_b = bc["bandf"].to(f32)
         yt_cur = new_st.yt.to(f32)
+        lo_cur = task_cur["lo"].to(f32)
+        hi_cur = task_cur["hi"].to(f32)
+        has_lo_ord = zon_b | (trk_b & (lo_cur > -5e5))
+        has_hi_ord = zon_b | (trk_b & (hi_cur < 5e5))
         ord_tv = trk_b & ((yt_cur - sp_pre.to(f32)).abs() > bandf_b)
-        ord_zv = zon_b & ((yt_cur < task_cur["lo"].to(f32)) | (yt_cur > task_cur["hi"].to(f32)))
+        ord_zv = (has_lo_ord & (yt_cur < lo_cur)) | (has_hi_ord & (yt_cur > hi_cur))
         ord_ok = ~(ord_tv | ord_zv)
         spec_all_ok = ord_ok.all(dim=1)
         in_band_val = (ord_ok.to(f32) * ctrl_mask).sum(dim=1) / n_ctrl
@@ -3052,9 +3063,13 @@ class HflashPretrainArena:
         )
         metrics = torch.nan_to_num(metrics, nan=0.0, posinf=0.0, neginf=0.0)
 
-        # Constraint violation, economic cost & explicit event-taxonomy attributes (#437).
-        max_viol = (out.viol.to(f32) * _BAND_TO_FIELD * zon_mask).amax(dim=1) * active
-        any_viol = ((max_viol > 1e-6) | bad) & (~dead_sim)
+        # Constraint violation, economic cost & explicit event-taxonomy attributes (#437, #554).
+        # Reuses Hflash `out.viol` across all controlled non-DV CVs (`ctrl_mask`); bit-identical to
+        # `zon_mask` when `preserve_track_limits=False` (`out.viol == 0` on tracked CVs) and tracks
+        # every Hflash `out.viol > 0` tracked-CV bound breach when `preserve_track_limits=True`.
+        max_viol = (out.viol.to(f32) * _BAND_TO_FIELD * ctrl_mask).amax(dim=1) * active
+        trk_viol = (out.viol.to(f32) * trk_mask).amax(dim=1) > 0.0
+        any_viol = ((max_viol > 1e-6) | trk_viol | bad) & (~dead_sim)
         econ_cost = torch.zeros_like(max_viol)
 
         self._update_shadow_event_tracking(
@@ -3512,6 +3527,7 @@ class HflashCompositionalArena(HflashPretrainArena):
         wrong_archive_prob: float = 0.0,
         archive_regime_shift: bool = False,
         industrial_drift: bool = False,
+        preserve_track_limits: bool = False,
     ) -> None:
         if comp_family not in COMPOSITIONAL_MECH_FAMILIES:
             raise ValueError(
@@ -3566,6 +3582,7 @@ class HflashCompositionalArena(HflashPretrainArena):
         self.wrong_archive_prob = float(wrong_archive_prob)
         self.archive_regime_shift = bool(archive_regime_shift)
         self.industrial_drift = bool(industrial_drift)
+        self.preserve_track_limits = bool(preserve_track_limits)
 
         total_horizon = self.w + self.steps
         nseg_use = (
@@ -3596,6 +3613,7 @@ class HflashCompositionalArena(HflashPretrainArena):
             quiet=self.quiet,
             dv_delay_max=int(dv_delay_max),
             fast_train=True,
+            preserve_track_limits=self.preserve_track_limits,
             **drift_kw,
         )
         if (not self.quiet) and self._batch.faults is not None and bool(self._batch.faults.active.any()):
