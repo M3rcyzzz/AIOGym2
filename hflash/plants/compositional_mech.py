@@ -10,20 +10,23 @@ with `hflash.core.step`, `PhysicsState`, `PublicRunner`, and all 7 `hflash.confo
   4. `parallel_utility` — Parallel compressor/pump train + shared discharge header + surge limits
   5. `quality_inv`      — Multi-stream blending + surge-tank inventory & composition balance
 
-All five families support variable scale (`n_zones` in `2..5`) and explicit inter-unit graph
-topologies (`"line"`, `"ring"`, `"star"`, `"islands"`, `"tree"`), strictly follow the Pure Control
-Optimizer contract (zero economic pricing, zero commercial work-order channels), and carry measured
-upstream disturbance channels (`dv=True`) for native feedforward & cross-loop coupling.
+All five families support variable scale (`n_zones` in `2..7`) and explicit inter-unit graph
+topologies (`"line"`, `"ring"`, `"star"`, `"islands"`, `"tree"`), carry explicit `CONSERVATION_SPECS`
+and canonical unlabeled graph isomorphism metadata (`canonical_graph_signature`,
+`audit_compositional_topology_uniqueness`), strictly follow the Pure Control Optimizer contract
+(zero economic pricing, zero commercial work-order channels), and carry measured upstream
+disturbance channels (`dv=True`) for native feedforward & cross-loop coupling.
 """
 from __future__ import annotations
 
 from functools import lru_cache
-from typing import Any, Optional, Union
+import itertools
+from typing import Any, Optional, Sequence, Union
 
 import torch
 
 from hflash.core.types import DMAX, NSEG, ProcessBatch
-from hflash.engine.expr import clamp, maximum, sqrt
+from hflash.engine.expr import clamp, maximum, sqrt, tanh
 from hflash.engine.solver import Plant
 from hflash.plants.mech_builder import PACE, build_mech
 from hflash.plants import prior as PR
@@ -42,10 +45,85 @@ COMPOSITIONAL_TRAIN_TOPOLOGIES: tuple[str, ...] = ("line", "ring", "star", "isla
 COMPOSITIONAL_OOD_TOPOLOGIES: tuple[str, ...] = ("tree",)
 COMPOSITIONAL_TRAIN_Z: tuple[int, ...] = (2, 3, 4)
 
+CONSERVATION_SPECS: dict[str, dict[str, Any]] = {
+    "thermal": {
+        "family": "thermal",
+        "conserved_quantities": (
+            "inter_zone_sensible_thermal_energy: sum_i (7.5 * dT_zone_i/dt_internal) == 0 across all internal topology edges",
+            "return_header_enthalpy_mixing: T_ret = sum_i (flow_i * T_zone_i) / sum_i flow_i for sum_i flow_i >= 0.25",
+        ),
+        "approximations": (
+            "uniform per-zone thermal capacitance (C_z = 7.5) and constant specific heat",
+            "algebraic chilled-water header pressure curve P_hdr and linearized ambient COP derating",
+            "TES state E_tes uses normalized mean trim dispatch and ambient self-discharge -0.06*(E_tes - 52)",
+            "coil return temperature proxy uses T_zone_i directly with numerical floor f_tot >= 0.25",
+        ),
+        "exact_internal_conservation": True,
+    },
+    "header": {
+        "family": "header",
+        "conserved_quantities": (
+            "inter_vessel_inventory: sum_i (dL_tk_i/dt_internal) == 0 across all internal topology edges",
+            "header_branch_flow_split: f_in_tot == sum_i f_ins[i] between shared supply header and buffer vessels",
+        ),
+        "approximations": (
+            "linearized hydrostatic equalization 0.16*(L_j - L_i) between equal-area vessels",
+            "weak self-regulating level trim -0.035*(L_tk_i - 50) and header pressure relief -0.35*Z*(P_hdr - 3.6)",
+            "Torricelli pressure-drop square roots floored at 0.15 / 0.10 for finite Jacobians",
+        ),
+        "exact_internal_conservation": True,
+    },
+    "hx_recycle": {
+        "family": "hx_recycle",
+        "conserved_quantities": (
+            "inter_unit_core_thermal_energy: sum_i (4.8 * dT_core_i/dt_internal) == 0 across all internal topology edges",
+            "bypass_enthalpy_split: T_out_i = (1 - b_i) * T_core_i + b_i * T_in matches core flow fraction (1 - b_i)",
+            "feed_recycle_mixing: T_in = 0.72 * T_feed + 0.28 * T_rec (weights sum to 1.0)",
+        ),
+        "approximations": (
+            "uniform core holdup (4.8) and shell holdup (4.2) with 15% lumped shell heat loss (0.85 * q_hx)",
+            "lumped single-node counter-current driving force (T_core_i - T_sh_i) and equal-weight recycle header mean",
+            "algebraic utility header pressure curve P_util floored at 0.05",
+        ),
+        "exact_internal_conservation": True,
+    },
+    "parallel_utility": {
+        "family": "parallel_utility",
+        "conserved_quantities": (
+            "inter_train_flow_exchange: sum_i (1.8 * dF_u_i/dt_internal) == 0 across all internal topology edges",
+            "discharge_header_flow_aggregation: f_net_sum == sum_i f_net_i feeding shared header pressure balance",
+        ),
+        "approximations": (
+            "anti-surge net discharge floor f_net_i = max(F_u_i - 0.90*u_rec_i, 0.10) and recycle proxy 0.90*u_rec_i + 0.08*F_u_i",
+            "linearized compressor head-flow map f_eq and linearized surge margin SM_i = F_u_i - (0.25 + 0.10*P_hdr)",
+            "lumped shaft/discharge thermal bus T_bus driven by quadratic speed dissipation 18*u_spd^2",
+        ),
+        "exact_internal_conservation": True,
+    },
+    "quality_inv": {
+        "family": "quality_inv",
+        "conserved_quantities": (
+            "inter_vessel_inventory: sum_i (dH_tk_i/dt_internal) == 0 across all internal topology edges",
+            "inter_vessel_species_mass: sum_i (H_tk_i * dC_tk_i/dt_internal + C_tk_i * dH_tk_i/dt_internal) == 0 to machine precision for all (H, C)",
+            "single_vessel_external_species_balance: d(H_i*C_i)/dt_ext = q_in*c_in - (q_out + 0.03*(H_i - 52))*C_i with matching holdup H_i",
+            "blending_inlet_species_conservation: c_in = (f_hi * 0.95 + f_lo * C_feed) / f_in for f_in >= 0.15",
+        ),
+        "approximations": (
+            "smooth C-infinity hyperbolic-tangent upwind face weighting tanh(20*F_ij) preserving exact antisymmetry J_ij + J_ji == 0",
+            "linearized hydrostatic internal flow F_ij = 0.14*(H_i - H_j) and constant diffusive species conductance k_diff = 2.0",
+            "weak open-loop level stabilization trim -0.03*(H_tk_i - 52) at vessel composition and lumped P_blend header relief",
+            "numerical floors H_tk_i >= 1e-3 and f_in >= 0.15",
+        ),
+        "exact_internal_conservation": True,
+    },
+}
+
 
 def _topology_edges(n_zones: int, topology: str) -> list[tuple[int, int]]:
     """Return undirected inter-unit coupling edges for `topology` on `0..n_zones-1`."""
     z = int(n_zones)
+    if z < 2:
+        raise ValueError(f"n_zones must be >= 2, got {z}")
     if topology == "line":
         return [(i, i + 1) for i in range(z - 1)]
     if topology == "ring":
@@ -60,8 +138,226 @@ def _topology_edges(n_zones: int, topology: str) -> list[tuple[int, int]]:
         edges += [(i, i + 1) for i in range(mid, z - 1)]
         return edges
     if topology == "tree":
-        return [((i - 1) // 2, i) for i in range(1, z)]
+        if z < 5:
+            # Note: every tree on z <= 4 vertices is isomorphic to either line (z=2,3,4) or star (z=2,3,4);
+            # kept valid when requested while metadata truthfully records `isomorphic_to="line"`.
+            return [((i - 1) // 2, i) for i in range(1, z)]
+        # True non-path, non-star branched tree for z >= 5:
+        # z=5 -> [(0,1), (1,2), (1,3), (2,4)], degree sequence (3,2,1,1,1);
+        # z>=6 attaches extra leaves alternating on nodes 2 and 3 so max degree stays in 3..z-2.
+        edges = [(0, 1), (1, 2), (1, 3), (2, 4)]
+        for k in range(5, z):
+            parent = 2 if (k % 2 == 1) else 3
+            edges.append((parent, k))
+        return edges
     raise ValueError(f"Unsupported topology={topology!r}; expected one of {COMPOSITIONAL_MECH_TOPOLOGIES}")
+
+
+@lru_cache(maxsize=512)
+def _canonical_graph_signature_cached(
+    z: int,
+    norm_edges: tuple[tuple[int, int], ...],
+) -> tuple[tuple[int, int], ...]:
+    """Exact permutation-minimized canonical unlabeled edge list on `0..z-1`."""
+    if not norm_edges:
+        return ()
+    if len(norm_edges) == 1:
+        return ((0, 1),)
+    if z > 8:
+        raise ValueError(f"Exact canonical_graph_signature supports n_zones <= 8, got {z}")
+
+    adj: list[list[int]] = [[] for _ in range(z)]
+    for u, v in norm_edges:
+        adj[u].append(v)
+        adj[v].append(u)
+    degs = [len(a) for a in adj]
+    d_max = max(degs)
+    # In the lexicographically smallest sorted edge list, vertex label 0 MUST be a maximum-degree
+    # vertex and its neighbors MUST receive labels 1..d_max (producing prefix (0,1)..(0,d_max)).
+    best: Optional[tuple[tuple[int, int], ...]] = None
+    all_nodes = tuple(range(z))
+    for root in range(z):
+        if degs[root] != d_max:
+            continue
+        nbrs = tuple(adj[root])
+        nbr_set = set(nbrs)
+        rest = tuple(v for v in all_nodes if v != root and v not in nbr_set)
+        for nbr_order in itertools.permutations(nbrs):
+            for rest_order in itertools.permutations(rest):
+                inv = (root,) + nbr_order + rest_order
+                perm = [0] * z
+                for new_lbl, old_v in enumerate(inv):
+                    perm[old_v] = new_lbl
+                relabeled = tuple(
+                    sorted((a, b) if a < b else (b, a) for u, v in norm_edges for a, b in ((perm[u], perm[v]),))
+                )
+                if best is None or relabeled < best:
+                    best = relabeled
+    assert best is not None
+    return best
+
+
+def canonical_graph_signature(
+    n_zones: int,
+    edges: Sequence[tuple[int, int]],
+) -> tuple[tuple[int, int], ...]:
+    """Return the exact canonical unlabeled graph signature (min sorted edge list over S_n)."""
+    z = int(n_zones)
+    if z < 0:
+        raise ValueError(f"n_zones must be >= 0, got {z}")
+    norm_set: set[tuple[int, int]] = set()
+    for u_raw, v_raw in edges:
+        u, v = int(u_raw), int(v_raw)
+        if u < 0 or u >= z or v < 0 or v >= z:
+            raise ValueError(f"Edge ({u}, {v}) out of bounds for n_zones={z}")
+        if u == v:
+            continue
+        norm_set.add((u, v) if u < v else (v, u))
+    return _canonical_graph_signature_cached(z, tuple(sorted(norm_set)))
+
+
+def _degree_sequence(n_zones: int, edges: Sequence[tuple[int, int]]) -> tuple[int, ...]:
+    degs = [0] * int(n_zones)
+    for u, v in edges:
+        degs[int(u)] += 1
+        degs[int(v)] += 1
+    return tuple(sorted(degs, reverse=True))
+
+
+@lru_cache(maxsize=64)
+def _topology_metadata(n_zones: int, topology: str) -> dict[str, Any]:
+    """Return truthful unlabeled-isomorphism metadata for `(n_zones, topology)`."""
+    z = int(n_zones)
+    topo = str(topology).strip().lower()
+    edges = tuple(_topology_edges(z, topo))
+    sig = canonical_graph_signature(z, edges)
+    deg_seq = _degree_sequence(z, edges)
+    matches = tuple(
+        other
+        for other in COMPOSITIONAL_MECH_TOPOLOGIES
+        if canonical_graph_signature(z, _topology_edges(z, other)) == sig
+    )
+    canonical_topo = matches[0]
+    other_matches = tuple(t for t in matches if t != topo)
+    return {
+        "edges": edges,
+        "canonical_signature": sig,
+        "degree_sequence": deg_seq,
+        "canonical_topology": canonical_topo,
+        "isomorphic_to": None if canonical_topo == topo else canonical_topo,
+        "isomorphic_topologies": other_matches,
+        "is_unique_topology": len(other_matches) == 0,
+    }
+
+
+def audit_compositional_topology_uniqueness(
+    families: Sequence[str] = COMPOSITIONAL_MECH_FAMILIES,
+    z_values: Sequence[int] = (2, 3, 4, 5),
+    topologies: Sequence[str] = COMPOSITIONAL_MECH_TOPOLOGIES,
+) -> dict[str, Any]:
+    """Audit named compositional configs vs unique unlabeled graph classes and flag collisions."""
+    fams = tuple(str(f).strip().lower() for f in families)
+    zs = tuple(int(z) for z in z_values)
+    topos = tuple(str(t).strip().lower() for t in topologies)
+    for fam in fams:
+        if fam not in _BUILDERS:
+            raise ValueError(f"Unknown compositional mech family={fam!r}; expected one of {COMPOSITIONAL_MECH_FAMILIES}")
+    for topo in topos:
+        if topo not in COMPOSITIONAL_MECH_TOPOLOGIES:
+            raise ValueError(f"Unknown topology={topo!r}; expected one of {COMPOSITIONAL_MECH_TOPOLOGIES}")
+    for z in zs:
+        if z < 2 or z > 8:
+            raise ValueError(f"z_values entries must be in 2..8, got {z}")
+
+    by_z: dict[int, dict[str, Any]] = {}
+    all_duplicate_pairs: list[dict[str, Any]] = []
+    tree_collisions: list[dict[str, Any]] = []
+
+    for z in zs:
+        sigs: dict[str, tuple[tuple[int, int], ...]] = {}
+        degs: dict[str, tuple[int, ...]] = {}
+        groups: dict[tuple[tuple[int, int], ...], list[str]] = {}
+        for topo in topos:
+            edges = _topology_edges(z, topo)
+            sig = canonical_graph_signature(z, edges)
+            sigs[topo] = sig
+            degs[topo] = _degree_sequence(z, edges)
+            groups.setdefault(sig, []).append(topo)
+
+        eq_classes: list[dict[str, Any]] = []
+        dup_pairs_z: list[dict[str, Any]] = []
+        for sig, members in groups.items():
+            eq_classes.append(
+                {
+                    "signature": sig,
+                    "topologies": tuple(members),
+                    "canonical_topology": members[0],
+                    "degree_sequence": degs[members[0]],
+                }
+            )
+            if len(members) > 1:
+                for a_idx in range(len(members)):
+                    for b_idx in range(a_idx + 1, len(members)):
+                        ta, tb = members[a_idx], members[b_idx]
+                        pair = {
+                            "z": z,
+                            "topology_a": ta,
+                            "topology_b": tb,
+                            "signature": sig,
+                            "tree_collision": ("tree" in (ta, tb)),
+                        }
+                        dup_pairs_z.append(pair)
+                        all_duplicate_pairs.append(pair)
+                if "tree" in members:
+                    non_tree = tuple(m for m in members if m != "tree")
+                    tree_collisions.append(
+                        {
+                            "z": z,
+                            "topology": "tree",
+                            "isomorphic_to": non_tree[0],
+                            "matches": non_tree,
+                            "signature": sig,
+                        }
+                    )
+
+        by_z[z] = {
+            "signatures": sigs,
+            "degree_sequences": degs,
+            "equivalence_classes": eq_classes,
+            "named_count": len(topos),
+            "unique_count": len(eq_classes),
+            "duplicate_pairs": dup_pairs_z,
+        }
+
+    named_per_fam = len(zs) * len(topos)
+    unique_per_fam = sum(by_z[z]["unique_count"] for z in zs)
+    per_family = {
+        fam: {
+            "named_configs": named_per_fam,
+            "unique_graphs": unique_per_fam,
+            "duplicate_pairs": [dict(p) for p in all_duplicate_pairs],
+        }
+        for fam in fams
+    }
+    z5_tree_unique = (
+        5 in by_z
+        and "tree" in by_z[5]["signatures"]
+        and all(by_z[5]["signatures"]["tree"] != by_z[5]["signatures"][t] for t in topos if t != "tree")
+    )
+    return {
+        "families": fams,
+        "z_values": zs,
+        "topologies": topos,
+        "named_configs_per_family": named_per_fam,
+        "unique_graphs_per_family": unique_per_fam,
+        "total_named_configs": len(fams) * named_per_fam,
+        "total_unique_graphs": len(fams) * unique_per_fam,
+        "per_family": per_family,
+        "by_z": by_z,
+        "duplicate_pairs": all_duplicate_pairs,
+        "tree_collisions": tree_collisions,
+        "z5_tree_unique": z5_tree_unique,
+    }
 
 
 def _neighbor_exchange(states: list[Any], edges: list[tuple[int, int]], coeff: float) -> list[Any]:
@@ -73,6 +369,42 @@ def _neighbor_exchange(states: list[Any], edges: list[tuple[int, int]], coeff: f
         terms[i] = terms[i] + flux
         terms[j] = terms[j] - flux
     return terms
+
+
+def _conserving_species_exchange(
+    holdups: list[Any],
+    concs: list[Any],
+    edges: list[tuple[int, int]],
+    k_h: float,
+    k_diff: float,
+    upwind_beta: float = 20.0,
+) -> tuple[list[Any], list[Any]]:
+    """Compute exact holdup- and species-mass-conserving internal fluxes over `edges`.
+
+    For each undirected edge `(i, j)`:
+      - Hydrostatic flow from `i` to `j`: `F_ij = k_h * (H_i - H_j)`
+      - Smooth symmetric upwind face concentration:
+          `C_upw_ij = 0.5 * (C_i + C_j) + 0.5 * tanh(upwind_beta * F_ij) * (C_i - C_j)`
+      - Antisymmetric total species flux leaving `i` into `j`:
+          `J_ij = F_ij * C_upw_ij + k_diff * (C_i - C_j)` (`J_ij + J_ji == 0` identically)
+
+    Returns `(dh_int, dc_num_int)` so that with `dH_i/dt_int = dh_int[i]` and
+    `dC_i/dt_int = dc_num_int[i] / maximum(H_i, 1e-3)`:
+      - `sum_i dH_i/dt_int == 0` identically,
+      - `sum_i (H_i * dC_i/dt_int + C_i * dH_i/dt_int) == 0` identically to machine precision.
+    """
+    n = len(holdups)
+    dh_int: list[Any] = [0.0 for _ in range(n)]
+    dc_num_int: list[Any] = [0.0 for _ in range(n)]
+    for i, j in edges:
+        f_ij = k_h * (holdups[i] - holdups[j])
+        c_upw = 0.5 * (concs[i] + concs[j]) + 0.5 * tanh(upwind_beta * f_ij) * (concs[i] - concs[j])
+        j_ij = f_ij * c_upw + k_diff * (concs[i] - concs[j])
+        dh_int[i] = dh_int[i] - f_ij
+        dh_int[j] = dh_int[j] + f_ij
+        dc_num_int[i] = dc_num_int[i] - j_ij + concs[i] * f_ij
+        dc_num_int[j] = dc_num_int[j] + j_ij - concs[j] * f_ij
+    return dh_int, dc_num_int
 
 
 def _build_thermal_net(n_zones: int, topology: str) -> Plant:
@@ -278,9 +610,10 @@ def _build_parallel_utility_net(n_zones: int, topology: str) -> Plant:
 def _build_quality_inventory_net(n_zones: int, topology: str) -> Plant:
     """Multi-stream blending + surge-tank inventory & composition balance (pure control).
 
-    Inter-vessel topology edges carry conserving hydrostatic level equalization (`exch_h`)
-    and symmetric diffusive solute/composition exchange (`exch_c`, approximating constant-holdup
-    bi-directional mixing between neighboring surge vessels).
+    Inter-vessel topology edges carry exact holdup- and species-mass-conserving hydrostatic
+    advection (smooth upwind `tanh(20 * F_ij)`) plus antisymmetric diffusive solute exchange:
+    `d(sum_i H_i)/dt_internal == 0` and `d(sum_i H_i * C_i)/dt_internal == 0` to machine
+    precision for arbitrary vessel holdups `H_i` and concentrations `C_i`.
     """
     Z = int(n_zones)
     edges = _topology_edges(Z, topology)
@@ -301,16 +634,18 @@ def _build_quality_inventory_net(n_zones: int, topology: str) -> Plant:
     u_tot = sum(u_hi[1:], u_hi[0]) + sum(u_lo[1:], u_lo[0])
     P.der(P_blend, (2.2 * float(Z) * (0.72 - 0.62 * u_draw) - 0.85 * u_tot - 0.35 * float(Z) * (P_blend - 3.5)) / (2.5 * float(Z)))
 
-    exch_h = _neighbor_exchange(H_tk, edges, 0.14)
-    exch_c = _neighbor_exchange(C_tk, edges, 0.08)
+    dh_int, dc_num_int = _conserving_species_exchange(H_tk, C_tk, edges, k_h=0.14, k_diff=2.0, upwind_beta=20.0)
     for i in range(Z):
         f_hi = k_mix * 1.25 * u_hi[i]
         f_lo = k_mix * 1.25 * u_lo[i]
         f_in = f_hi + f_lo
         f_out = d_pull * (0.88 + 0.52 * u_draw) * (0.85 + 0.003 * H_tk[i])
         c_in = (f_hi * 0.95 + f_lo * C_feed) / maximum(f_in, 0.15)
-        P.der(H_tk[i], (f_in - f_out) * 5.2 + exch_h[i] - 0.03 * (H_tk[i] - 52.0))
-        P.der(C_tk[i], (f_in * (c_in - C_tk[i])) / maximum(0.10 * H_tk[i], 1.2) + exch_c[i])
+        q_in = 5.2 * f_in
+        q_out = 5.2 * f_out
+        h_safe = maximum(H_tk[i], 1e-3)
+        P.der(H_tk[i], q_in - q_out + dh_int[i] - 0.03 * (H_tk[i] - 52.0))
+        P.der(C_tk[i], (q_in * (c_in - C_tk[i]) + dc_num_int[i]) / h_safe)
 
     P.out("P_blend", P_blend, range=(0.8, 7.2), band=0.35, track=True, target=(2.2, 4.8), lo=1.3, hi=6.4, trip=(0.6, 7.8))
     for i in range(Z):
@@ -340,9 +675,19 @@ def build_compositional_plant(family: str, n_zones: int = 3, topology: str = "li
         raise ValueError(f"Unknown compositional mech family={family!r}; expected one of {COMPOSITIONAL_MECH_FAMILIES}")
     if topo not in COMPOSITIONAL_MECH_TOPOLOGIES:
         raise ValueError(f"Unknown topology={topology!r}; expected one of {COMPOSITIONAL_MECH_TOPOLOGIES}")
-    if z < 2 or z > 5:
-        raise ValueError(f"n_zones must be in 2..5, got {z}")
-    return _BUILDERS[fam](z, topo)
+    if z < 2 or z > 7:
+        raise ValueError(f"n_zones must be in 2..7, got {z}")
+    plant = _BUILDERS[fam](z, topo)
+    topo_meta = _topology_metadata(z, topo)
+    plant.meta = {
+        "family": fam,
+        "n_zones": z,
+        "topology": topo,
+        "plant_name": plant.name,
+        **topo_meta,
+        "conservation_spec": dict(CONSERVATION_SPECS[fam]),
+    }
+    return plant
 
 
 def compositional_mech_dims(family: str, n_zones: int = 3, topology: str = "line") -> tuple[int, int]:
@@ -351,8 +696,8 @@ def compositional_mech_dims(family: str, n_zones: int = 3, topology: str = "line
     z = int(n_zones)
     if fam not in _BUILDERS:
         raise ValueError(f"Unknown compositional mech family={family!r}; expected one of {COMPOSITIONAL_MECH_FAMILIES}")
-    if z < 2 or z > 5:
-        raise ValueError(f"n_zones must be in 2..5, got {z}")
+    if z < 2 or z > 7:
+        raise ValueError(f"n_zones must be in 2..7, got {z}")
     m = 1 + 2 * z
     if fam == "thermal":
         return 4 + 2 * z, m
@@ -410,12 +755,8 @@ def build_compositional_batch(
         faults_prob=float(faults_prob),
         fast_train=bool(fast_train),
     )
-    batch.meta["compositional_mech"] = dict(
-        family=str(family),
-        n_zones=int(n_zones),
-        topology=str(topology),
-        plant_name=plant.name,
-    )
+    batch.meta["compositional_mech"] = dict(plant.meta)
+    batch.meta["conservation_spec"] = dict(plant.meta["conservation_spec"])
     return batch
 
 
@@ -425,6 +766,9 @@ __all__ = [
     "COMPOSITIONAL_TRAIN_TOPOLOGIES",
     "COMPOSITIONAL_OOD_TOPOLOGIES",
     "COMPOSITIONAL_TRAIN_Z",
+    "CONSERVATION_SPECS",
+    "canonical_graph_signature",
+    "audit_compositional_topology_uniqueness",
     "build_compositional_plant",
     "compositional_mech_dims",
     "build_compositional_batch",

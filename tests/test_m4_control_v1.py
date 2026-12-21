@@ -536,3 +536,356 @@ def test_issue_554_bulk_ingest_vs_stepwise_shadow_invariance_and_cv_limits_confl
     dec_dyn = s_dyn.suggest("2026-12-21T10:00:00Z")
     assert dec_dyn["moves"]["steam"]["status"] == "unavailable"
     assert "target_outside_limits" in dec_dyn["moves"]["steam"]["reason"]
+
+
+def test_finding_2_prev_req_clipped_sent_semantics_parity_at_saturation() -> None:
+    """#558 Finding 2: col 3 `prev_req` freezes `sent_clipped_norm_delta` identically across ControlV1Session & AIOM4PublicController."""
+    from aio.m4.hflash_controller import AIOM4PublicController
+    from aio.m4.obs_contract import PREV_REQ_SEMANTICS, build_obs_contract, parse_obs_contract
+    from hflash.protocol.obs import PublicSpec
+
+    # 1. Contract & capabilities explicitly freeze `prev_req_semantics="sent_clipped_norm_delta"` and `req_sources`.
+    cfg_small = M4Config(size="tiny", window=16, patch=8, refresh=8, fast=5, deadband=0.05, archive=0)
+    c_dict = build_obs_contract(cfg_small)
+    assert c_dict["prev_req_semantics"] == PREV_REQ_SEMANTICS == "sent_clipped_norm_delta"
+    assert parse_obs_contract(c_dict, cfg_small).prev_req_semantics == "sent_clipped_norm_delta"
+    with pytest.raises(ValueError, match="prev_req_semantics"):
+        parse_obs_contract(dict(c_dict, prev_req_semantics="raw_unclipped"), cfg_small)
+
+    caps = ControlV1Capabilities().to_dict()
+    assert caps["prev_req_semantics"] == "sent_clipped_norm_delta"
+    assert caps["obs_contract"]["prev_req_semantics"] == "sent_clipped_norm_delta"
+    assert caps["req_sources"] == ["sent", "advisory_confirmed_clipped", "applied_delta_proxy", "unknown"]
+
+    # 2. Exact #558 heater_01 reproducer: steam moves 79.5 -> 80.0 (max_step=2, hi=80 -> delta=+0.5, clipped=0.25).
+    pt = _heater_01_point_table()
+
+    def _run_boundary_case(*, with_sent: bool, output_kind: str) -> tuple[float, str, dict, float, str]:
+        raw_cmd = [5.0, 0.0] if output_kind == "m4_latent" else [1.0, 0.0]
+        sess = ControlV1Session(
+            pt,
+            policy=lambda h, sp, t: list(raw_cmd),
+            policy_output_kind=output_kind,
+            deadband=0.05,
+            decision_mode="advisory",
+        )
+        sess.ingest(
+            [
+                {"signal": "temperature.pv", "value": 76.0, "sampled_at": "2026-12-21T09:59:58Z", "available_at": "2026-12-21T09:59:59Z", "quality": "good"},
+                {"signal": "steam.applied", "value": 79.5, "sampled_at": "2026-12-21T09:59:58Z", "available_at": "2026-12-21T09:59:59Z", "quality": "good"},
+                {"signal": "steam.write_allowed", "value": True, "sampled_at": "2026-12-21T09:59:58Z", "available_at": "2026-12-21T09:59:59Z", "quality": "good"},
+                {"signal": "steam.mode", "value": "auto", "sampled_at": "2026-12-21T09:59:58Z", "available_at": "2026-12-21T09:59:59Z", "quality": "good"},
+                {"signal": "cooling.applied", "value": 30.0, "sampled_at": "2026-12-21T09:59:58Z", "available_at": "2026-12-21T09:59:59Z", "quality": "good"},
+                {"signal": "cooling.write_allowed", "value": True, "sampled_at": "2026-12-21T09:59:58Z", "available_at": "2026-12-21T09:59:59Z", "quality": "good"},
+                {"signal": "cooling.mode", "value": "auto", "sampled_at": "2026-12-21T09:59:58Z", "available_at": "2026-12-21T09:59:59Z", "quality": "good"},
+            ]
+        )
+        d0 = sess.suggest("2026-12-21T10:00:00Z")
+        assert d0["req_sources"]["steam"] == "unknown"
+        assert d0["moves"]["steam"]["status"] == "suggest"
+        assert d0["moves"]["steam"]["proposed"] == pytest.approx(80.0)
+        assert d0["moves"]["steam"]["delta"] == pytest.approx(0.5)
+        assert d0["moves"]["steam"]["move"] == pytest.approx(1.0)
+
+        ev1 = [
+            {"signal": "temperature.pv", "value": 76.2, "sampled_at": "2026-12-21T10:00:08Z", "available_at": "2026-12-21T10:00:09Z", "quality": "good"},
+            {"signal": "steam.applied", "value": 80.0, "sampled_at": "2026-12-21T10:00:08Z", "available_at": "2026-12-21T10:00:09Z", "quality": "good"},
+            {"signal": "steam.ack", "value": "accepted", "sampled_at": "2026-12-21T10:00:08Z", "available_at": "2026-12-21T10:00:09Z", "quality": "good"},
+            {"signal": "steam.write_allowed", "value": True, "sampled_at": "2026-12-21T10:00:08Z", "available_at": "2026-12-21T10:00:09Z", "quality": "good"},
+            {"signal": "steam.mode", "value": "auto", "sampled_at": "2026-12-21T10:00:08Z", "available_at": "2026-12-21T10:00:09Z", "quality": "good"},
+            {"signal": "cooling.applied", "value": 30.0, "sampled_at": "2026-12-21T10:00:08Z", "available_at": "2026-12-21T10:00:09Z", "quality": "good"},
+            {"signal": "cooling.ack", "value": "accepted", "sampled_at": "2026-12-21T10:00:08Z", "available_at": "2026-12-21T10:00:09Z", "quality": "good"},
+            {"signal": "cooling.write_allowed", "value": True, "sampled_at": "2026-12-21T10:00:08Z", "available_at": "2026-12-21T10:00:09Z", "quality": "good"},
+            {"signal": "cooling.mode", "value": "auto", "sampled_at": "2026-12-21T10:00:08Z", "available_at": "2026-12-21T10:00:09Z", "quality": "good"},
+        ]
+        if with_sent:
+            ev1.append({"signal": "steam.sent", "value": 80.0, "sampled_at": "2026-12-21T10:00:01Z", "available_at": "2026-12-21T10:00:01Z", "quality": "good"})
+        sess.ingest(ev1)
+        d1 = sess.suggest("2026-12-21T10:00:10Z")
+        col3_t1 = sess._history_rows[-1][2][3]
+        src_t1 = d1["req_sources"]["steam"]
+        assert d1["moves"]["steam"]["status"] == "hold" and d1["moves"]["steam"]["delta"] == 0.0
+
+        # Tick 2: already pinned at upper limit 80.0 (requested full-scale up -> delta=0 -> clipped prev_req MUST be 0.0!)
+        ev2 = [
+            {"signal": "temperature.pv", "value": 76.4, "sampled_at": "2026-12-21T10:00:18Z", "available_at": "2026-12-21T10:00:19Z", "quality": "good"},
+            {"signal": "steam.applied", "value": 80.0, "sampled_at": "2026-12-21T10:00:18Z", "available_at": "2026-12-21T10:00:19Z", "quality": "good"},
+            {"signal": "steam.ack", "value": "accepted", "sampled_at": "2026-12-21T10:00:18Z", "available_at": "2026-12-21T10:00:19Z", "quality": "good"},
+            {"signal": "steam.write_allowed", "value": True, "sampled_at": "2026-12-21T10:00:18Z", "available_at": "2026-12-21T10:00:19Z", "quality": "good"},
+            {"signal": "steam.mode", "value": "auto", "sampled_at": "2026-12-21T10:00:18Z", "available_at": "2026-12-21T10:00:19Z", "quality": "good"},
+            {"signal": "cooling.applied", "value": 30.0, "sampled_at": "2026-12-21T10:00:18Z", "available_at": "2026-12-21T10:00:19Z", "quality": "good"},
+            {"signal": "cooling.ack", "value": "accepted", "sampled_at": "2026-12-21T10:00:18Z", "available_at": "2026-12-21T10:00:19Z", "quality": "good"},
+            {"signal": "cooling.write_allowed", "value": True, "sampled_at": "2026-12-21T10:00:18Z", "available_at": "2026-12-21T10:00:19Z", "quality": "good"},
+            {"signal": "cooling.mode", "value": "auto", "sampled_at": "2026-12-21T10:00:18Z", "available_at": "2026-12-21T10:00:19Z", "quality": "good"},
+        ]
+        if with_sent:
+            ev2.append({"signal": "steam.sent", "value": 80.0, "sampled_at": "2026-12-21T10:00:11Z", "available_at": "2026-12-21T10:00:11Z", "quality": "good"})
+        sess.ingest(ev2)
+        d2 = sess.suggest("2026-12-21T10:00:20Z")
+        return col3_t1, src_t1, d1, sess._history_rows[-1][2][3], d2["req_sources"]["steam"]
+
+    for out_kind in ("v1_move", "m4_latent"):
+        c3_sent, src_sent, _, c3_hold_sent, src_hold_sent = _run_boundary_case(with_sent=True, output_kind=out_kind)
+        c3_adv, src_adv, _, c3_hold_adv, src_hold_adv = _run_boundary_case(with_sent=False, output_kind=out_kind)
+        assert src_sent == "sent" and src_hold_sent == "sent"
+        assert src_adv == "advisory_confirmed_clipped" and src_hold_adv == "advisory_confirmed_clipped"
+        assert c3_sent == pytest.approx(0.25, abs=1e-6)
+        assert c3_adv == pytest.approx(0.25, abs=1e-6)
+        assert abs(c3_sent - c3_adv) < 1e-6
+        assert c3_hold_sent == pytest.approx(0.0, abs=1e-6)
+        assert c3_hold_adv == pytest.approx(0.0, abs=1e-6)
+
+    # 3. Shadow mode MUST NEVER feed unexecuted shadow suggestion into col 3 (uses applied_delta_proxy when no sent).
+    sess_sh = ControlV1Session(pt, policy=lambda h, sp, t: [1.0, 0.0], decision_mode="shadow")
+    sess_sh.ingest(
+        [
+            {"signal": "temperature.pv", "value": 76.0, "sampled_at": "2026-12-21T09:59:58Z", "available_at": "2026-12-21T09:59:59Z", "quality": "good"},
+            {"signal": "steam.applied", "value": 79.5, "sampled_at": "2026-12-21T09:59:58Z", "available_at": "2026-12-21T09:59:59Z", "quality": "good"},
+            {"signal": "cooling.applied", "value": 30.0, "sampled_at": "2026-12-21T09:59:58Z", "available_at": "2026-12-21T09:59:59Z", "quality": "good"},
+        ]
+    )
+    sess_sh.suggest("2026-12-21T10:00:00Z")
+    sess_sh.ingest(
+        [
+            {"signal": "temperature.pv", "value": 76.5, "sampled_at": "2026-12-21T10:00:08Z", "available_at": "2026-12-21T10:00:09Z", "quality": "good"},
+            {"signal": "steam.applied", "value": 79.0, "sampled_at": "2026-12-21T10:00:08Z", "available_at": "2026-12-21T10:00:09Z", "quality": "good"},
+            {"signal": "cooling.applied", "value": 30.0, "sampled_at": "2026-12-21T10:00:08Z", "available_at": "2026-12-21T10:00:09Z", "quality": "good"},
+        ]
+    )
+    d_sh = sess_sh.suggest("2026-12-21T10:00:10Z")
+    assert d_sh["req_sources"]["steam"] == "applied_delta_proxy"
+    assert sess_sh._history_rows[-1][2][3] == pytest.approx(-0.25, abs=1e-6)
+
+    # 4. Exact <1e-6 parity between AIOM4PublicController (physical & normalized) and ControlV1Session at 79.5 -> 80.0!
+    torch.manual_seed(55802)
+    net = DirectPolicy(cfg_small).eval()
+    with torch.no_grad():
+        net.read.weight.zero_()
+        net.out[0].weight.zero_()
+        net.out[0].bias.fill_(5.0)
+        net.out[-1].weight.fill_(1.0)  # SiLU(5.0) * r >> 15.0 -> decode(mu, 0.05) == +1.0 full-scale upward!
+
+    pt_1x1 = {
+        "version": "aio.control/v1",
+        "id": "sat_1x1",
+        "revision": "1",
+        "period_s": 10.0,
+        "max_age_s": 20.0,
+        "ttl_s": 5.0,
+        "cv": {"temperature": {"pv": "TI.PV", "unit": "°C", "range": [0, 150], "target": 80.0, "tolerance": 0.5, "limits": {"low": 65.0, "high": 92.0}, "priority": 1.0}},
+        "mv": {"steam": {"kind": "pid_sp", "command": "FIC.RSP", "applied": "FIC.SP", "mode": "FIC.MODE", "write_allowed": "FIC.OK", "unit": "t/h", "range": [0, 100], "limits": {"low": 20.0, "high": 80.0}, "max_step": 2.0, "resolution": None}},
+        "links": [{"from": "steam", "to": "temperature", "direction": "positive"}],
+    }
+    sess_nn_sent = ControlV1Session(pt_1x1, policy=net, decision_mode="advisory")
+    sess_nn_nosent = ControlV1Session(pt_1x1, policy=net, decision_mode="advisory")
+    ctl_phys = AIOM4PublicController(net, obs_contract=c_dict)
+    ctl_norm = AIOM4PublicController(net, obs_contract=c_dict)
+    ctl_phys.reset(PublicSpec(ncv=1, nmv=1, units="physical", paired=True))
+    ctl_norm.reset(PublicSpec(ncv=1, nmv=1, units="normalized", paired=True))
+
+    def _make_obs(units: str, mv_pos_phys: float, mv_prev_phys: float, cv_pv: float) -> dict:
+        mid, half = 50.0, 30.0
+        if units == "physical":
+            return {
+                "cv_value": torch.tensor([[cv_pv]]),
+                "cv_target": torch.tensor([[80.0]]),
+                "cv_prev_target": torch.tensor([[0.0]]),
+                "cv_lo": torch.tensor([[65.0]]),
+                "cv_hi": torch.tensor([[92.0]]),
+                "cv_band": torch.tensor([[0.5]]),
+                "cv_tol": torch.tensor([[0.5]]),
+                "cv_mask": torch.tensor([[1.0]]),
+                "cv_is_zone": torch.tensor([[0.0]]),
+                "cv_is_dv": torch.tensor([[0.0]]),
+                "cv_known": torch.tensor([[1.0]]),
+                "cv_age": torch.tensor([[0.0]]),
+                "cv_priority": torch.tensor([[1.0]]),
+                "mv_pos": torch.tensor([[mv_pos_phys]]),
+                "mv_prev_pos": torch.tensor([[mv_prev_phys]]),
+                "mv_lo": torch.tensor([[20.0]]),
+                "mv_hi": torch.tensor([[80.0]]),
+                "mv_slew": torch.tensor([[2.0]]),
+                "mv_slew_nom": torch.tensor([[2.0]]),
+                "mv_mask": torch.tensor([[1.0]]),
+                "pairing": torch.tensor([[[1.0]]]),
+                "gain_sign": torch.tensor([[1.0]]),
+                "dt": torch.tensor([10.0]),
+            }
+        return {
+            "cv_value": torch.tensor([[(cv_pv - 80.0) / 0.5]]),
+            "cv_target": torch.tensor([[0.0]]),
+            "cv_prev_target": torch.tensor([[0.0]]),
+            "cv_lo": torch.tensor([[(65.0 - 80.0) / 0.5]]),
+            "cv_hi": torch.tensor([[(92.0 - 80.0) / 0.5]]),
+            "cv_band": torch.tensor([[1.0]]),
+            "cv_tol": torch.tensor([[1.0]]),
+            "cv_mask": torch.tensor([[1.0]]),
+            "cv_is_zone": torch.tensor([[0.0]]),
+            "cv_is_dv": torch.tensor([[0.0]]),
+            "cv_known": torch.tensor([[1.0]]),
+            "cv_age": torch.tensor([[0.0]]),
+            "cv_priority": torch.tensor([[1.0]]),
+            "mv_pos": torch.tensor([[(mv_pos_phys - mid) / half]]),
+            "mv_prev_pos": torch.tensor([[(mv_prev_phys - mid) / half]]),
+            "mv_lo": torch.tensor([[-1.0]]),
+            "mv_hi": torch.tensor([[1.0]]),
+            "mv_slew": torch.tensor([[2.0 / half]]),
+            "mv_slew_nom": torch.tensor([[2.0 / half]]),
+            "mv_mask": torch.tensor([[1.0]]),
+            "pairing": torch.tensor([[[1.0]]]),
+            "gain_sign": torch.tensor([[1.0]]),
+            "dt": torch.tensor([10.0]),
+        }
+
+    # Tick 0 at steam=79.5 -> all entries command +1.0 -> clipped move +0.5 -> proposed 80.0 -> stored prev_req=0.25!
+    ev_t0 = [
+        {"signal": "temperature.pv", "value": 76.0, "sampled_at": "2026-12-21T10:00:00Z", "available_at": "2026-12-21T10:00:00Z", "quality": "good"},
+        {"signal": "steam.applied", "value": 79.5, "sampled_at": "2026-12-21T10:00:00Z", "available_at": "2026-12-21T10:00:00Z", "quality": "good"},
+        {"signal": "steam.write_allowed", "value": True, "sampled_at": "2026-12-21T10:00:00Z", "available_at": "2026-12-21T10:00:00Z", "quality": "good"},
+        {"signal": "steam.mode", "value": "auto", "sampled_at": "2026-12-21T10:00:00Z", "available_at": "2026-12-21T10:00:00Z", "quality": "good"},
+    ]
+    sess_nn_sent.ingest(ev_t0)
+    sess_nn_nosent.ingest(ev_t0)
+    sess_nn_sent.suggest("2026-12-21T10:00:00Z")
+    sess_nn_nosent.suggest("2026-12-21T10:00:00Z")
+    a_p0 = ctl_phys.act(_make_obs("physical", 79.5, 79.5, 76.0))
+    a_n0 = ctl_norm.act(_make_obs("normalized", 79.5, 79.5, 76.0))
+    # Policy outputs strong upward move (> 0.9, so a * 2.0 > 1.8 >> 0.5 available headroom -> clamps to 80.0 -> prev_req = 0.25!).
+    assert float(a_p0[0, 0].item()) > 0.9
+    assert float(a_n0[0, 0].item()) == pytest.approx(float(a_p0[0, 0].item()), abs=1e-6)
+    assert ctl_phys._prev_action is not None and float(ctl_phys._prev_action[0, 0].item()) == pytest.approx(0.25, abs=1e-6)
+    assert ctl_norm._prev_action is not None and float(ctl_norm._prev_action[0, 0].item()) == pytest.approx(0.25, abs=1e-6)
+
+    # Tick 1 at steam=80.0 -> col 3 agrees to <1e-6 across all 4 paths!
+    ev_t1_base = [
+        {"signal": "temperature.pv", "value": 76.5, "sampled_at": "2026-12-21T10:00:10Z", "available_at": "2026-12-21T10:00:10Z", "quality": "good"},
+        {"signal": "steam.applied", "value": 80.0, "sampled_at": "2026-12-21T10:00:10Z", "available_at": "2026-12-21T10:00:10Z", "quality": "good"},
+        {"signal": "steam.ack", "value": "accepted", "sampled_at": "2026-12-21T10:00:10Z", "available_at": "2026-12-21T10:00:10Z", "quality": "good"},
+        {"signal": "steam.write_allowed", "value": True, "sampled_at": "2026-12-21T10:00:10Z", "available_at": "2026-12-21T10:00:10Z", "quality": "good"},
+        {"signal": "steam.mode", "value": "auto", "sampled_at": "2026-12-21T10:00:10Z", "available_at": "2026-12-21T10:00:10Z", "quality": "good"},
+    ]
+    sess_nn_sent.ingest(
+        ev_t1_base
+        + [{"signal": "steam.sent", "value": 80.0, "sampled_at": "2026-12-21T10:00:05Z", "available_at": "2026-12-21T10:00:05Z", "quality": "good"}]
+    )
+    sess_nn_nosent.ingest(ev_t1_base)
+    d_sent = sess_nn_sent.suggest("2026-12-21T10:00:10Z")
+    d_nosent = sess_nn_nosent.suggest("2026-12-21T10:00:10Z")
+    ctl_phys.act(_make_obs("physical", 80.0, 79.5, 76.5))
+    ctl_norm.act(_make_obs("normalized", 80.0, 79.5, 76.5))
+    assert d_sent["req_sources"]["steam"] == "sent"
+    assert d_nosent["req_sources"]["steam"] == "advisory_confirmed_clipped"
+    assert ctl_phys._last_encoded is not None and ctl_norm._last_encoded is not None
+    col3_vals = [
+        float(ctl_phys._last_encoded["row"][0, 1, 3].item()),
+        float(ctl_norm._last_encoded["row"][0, 1, 3].item()),
+        float(sess_nn_sent._history_rows[-1][1][3]),
+        float(sess_nn_nosent._history_rows[-1][1][3]),
+    ]
+    for v in col3_vals:
+        assert abs(v - 0.25) < 1e-6, f"Expected clipped prev_req=0.25 across all 4 paths, got {col3_vals}"
+    assert max(col3_vals) - min(col3_vals) < 1e-6
+
+
+def test_finding_3_fractional_period_10_over_3_backfill_zero_drift_and_strict_causality() -> None:
+    """#558 Finding 3: 10/3s fractional-period backfill matches all 9 ticks to 0 us without relaxing available_at <= as_of."""
+    from datetime import datetime, timedelta, timezone
+    from aio.m4.control_v1 import BACKFILL_GRID_RULE, format_iso8601
+
+    pt = _heater_01_point_table()
+    pt["period_s"] = 10.0 / 3.0
+    base = datetime(2026, 12, 21, 10, 0, 0, tzinfo=timezone.utc)
+    ticks = [base + timedelta(seconds=(i - 8) * 10.0 / 3.0) for i in range(9)]
+
+    evs: list[dict] = []
+    for i, ti in enumerate(ticks):
+        ts = format_iso8601(ti)
+        evs.extend(
+            [
+                {"signal": "temperature.pv", "value": 75.0 + float(i), "sampled_at": ts, "available_at": ts, "quality": "good", "sequence": i * 10 + 1},
+                {"signal": "steam.applied", "value": 50.0 + 0.5 * float(i), "sampled_at": ts, "available_at": ts, "quality": "good", "sequence": i * 10 + 2},
+                {"signal": "cooling.applied", "value": 30.0, "sampled_at": ts, "available_at": ts, "quality": "good", "sequence": i * 10 + 3},
+            ]
+        )
+
+    # 1. Synthesized t_now-anchored periodic backfill (NO explicit decision_timestamps):
+    s_bulk = ControlV1Session(pt, policy=lambda h, sp, t: [0.0, 0.0], decision_mode="shadow")
+    assert s_bulk.capabilities.backfill_grid_rule == BACKFILL_GRID_RULE == "explicit_timestamps_or_t_now_anchored_period"
+    assert s_bulk.capabilities()["backfill_grid_rule"] == "explicit_timestamps_or_t_now_anchored_period"
+    s_bulk.ingest(evs)
+    s_bulk.suggest(ticks[-1])
+
+    assert len(s_bulk._history_timestamps) == 9
+    assert len(s_bulk._history_rows) == 9
+    for i in range(9):
+        assert s_bulk._history_timestamps[i] == ticks[i], (
+            f"Tick {i} drifted by {(s_bulk._history_timestamps[i] - ticks[i]).total_seconds() * 1e6:+.1f} us"
+        )
+        # Encoded temperature PV (origin=80.0, scale=0.5) must see exact sample `75.0 + i` at every single tick!
+        assert s_bulk._history_rows[i][0][0] == pytest.approx(((75.0 + float(i)) - 80.0) / 0.5, abs=1e-6)
+
+    # Exact bit-for-bit parity vs stepwise execution across all 9 ticks!
+    s_step = ControlV1Session(pt, policy=lambda h, sp, t: [0.0, 0.0], decision_mode="shadow")
+    for i, ti in enumerate(ticks):
+        s_step.ingest(evs[i * 3 : (i + 1) * 3])
+        s_step.suggest(ti)
+    assert s_step._history_timestamps == ticks
+    assert s_bulk._history_rows == s_step._history_rows
+
+    # 2. Strict causality MUST NOT be relaxed: an event at `ticks[4] + 1 microsecond` MUST NOT be visible at `ticks[4]`!
+    s_strict = ControlV1Session(pt, policy=lambda h, sp, t: [0.0, 0.0], decision_mode="shadow")
+    t4_plus_1us = format_iso8601(ticks[4] + timedelta(microseconds=1))
+    evs_strict = list(evs) + [
+        {"signal": "temperature.pv", "value": 91.0, "sampled_at": format_iso8601(ticks[4]), "available_at": t4_plus_1us, "quality": "good", "sequence": 999}
+    ]
+    s_strict.ingest(evs_strict)
+    s_strict.suggest(ticks[-1])
+    # At tick 4 (`as_of == ticks[4]`), `available_at == ticks[4] + 1us > ticks[4]` -> MUST remain 79.0, NOT 91.0!
+    assert s_strict._history_rows[4][0][0] == pytest.approx((79.0 - 80.0) / 0.5, abs=1e-6)
+    # At tick 5 (`as_of == ticks[5]`), newer sampled_at=ticks[5] (80.0) wins over older sampled_at=ticks[4] (91.0).
+    assert s_strict._history_rows[5][0][0] == pytest.approx((80.0 - 80.0) / 0.5, abs=1e-6)
+
+    # Also verify a +1us event with newer sampled_at than tick 4 (e.g. ticks[4] + 1us) is excluded at tick 4 and seen at tick 5 if tick 5 PV absent!
+    evs_no_t5_pv = [e for e in evs if not (e["signal"] == "temperature.pv" and e["available_at"] == format_iso8601(ticks[5]))]
+    evs_no_t5_pv.append(
+        {"signal": "temperature.pv", "value": 88.5, "sampled_at": t4_plus_1us, "available_at": t4_plus_1us, "quality": "good", "sequence": 999}
+    )
+    s_strict2 = ControlV1Session(pt, policy=lambda h, sp, t: [0.0, 0.0], decision_mode="shadow")
+    s_strict2.ingest(evs_no_t5_pv)
+    s_strict2.suggest(ticks[-1])
+    assert s_strict2._history_rows[4][0][0] == pytest.approx((79.0 - 80.0) / 0.5, abs=1e-6)
+    assert s_strict2._history_rows[5][0][0] == pytest.approx((88.5 - 80.0) / 0.5, abs=1e-6)
+
+    # 3. Explicit `decision_timestamps` on `suggest()` AND `register_decision_timestamps()` freeze arbitrary forward/irregular grids!
+    pt_irr = _heater_01_point_table()
+    dt_irr = 8.254825654322929
+    pt_irr["period_s"] = dt_irr
+    t0 = datetime(2026, 12, 21, 10, 0, 0, tzinfo=timezone.utc)
+    fwd_ticks = [t0 + timedelta(seconds=i * dt_irr) for i in range(9)]
+    evs_fwd: list[dict] = []
+    for i, ti in enumerate(fwd_ticks):
+        ts = format_iso8601(ti)
+        evs_fwd.extend(
+            [
+                {"signal": "temperature.pv", "value": 76.0 + 0.5 * i, "sampled_at": ts, "available_at": ts, "quality": "good"},
+                {"signal": "steam.applied", "value": 50.0 + 0.4 * i, "sampled_at": ts, "available_at": ts, "quality": "good"},
+                {"signal": "cooling.applied", "value": 30.0, "sampled_at": ts, "available_at": ts, "quality": "good"},
+            ]
+        )
+    s_fwd_step = ControlV1Session(pt_irr, policy=lambda h, sp, t: [0.0, 0.0], decision_mode="shadow")
+    for i, ti in enumerate(fwd_ticks):
+        s_fwd_step.ingest(evs_fwd[i * 3 : (i + 1) * 3])
+        s_fwd_step.suggest(ti)
+
+    s_fwd_param = ControlV1Session(pt_irr, policy=lambda h, sp, t: [0.0, 0.0], decision_mode="shadow")
+    s_fwd_param.ingest(evs_fwd)
+    s_fwd_param.suggest(fwd_ticks[-1], decision_timestamps=fwd_ticks)
+    assert s_fwd_param._history_timestamps == fwd_ticks
+    assert s_fwd_param._history_rows == s_fwd_step._history_rows
+
+    s_fwd_reg = ControlV1Session(pt_irr, policy=lambda h, sp, t: [0.0, 0.0], decision_mode="shadow")
+    s_fwd_reg.register_decision_timestamps(fwd_ticks[:-1])
+    s_fwd_reg.ingest(evs_fwd)
+    s_fwd_reg.suggest(fwd_ticks[-1])
+    assert s_fwd_reg._history_timestamps == fwd_ticks
+    assert s_fwd_reg._history_rows == s_fwd_step._history_rows
