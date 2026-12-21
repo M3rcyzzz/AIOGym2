@@ -263,3 +263,162 @@ def test_issue_554_frozen_8_track_completeness_guard() -> None:
     assert s_full["main_7_mean"] == pytest.approx(75.0)
     assert s_full["unpaired_score"] == pytest.approx(55.0)
     assert s_full["all_8_mean"] == pytest.approx((7 * 75.0 + 55.0) / 8.0, abs=0.02)
+
+
+def test_issue_554_decode_parity_deadband_near_limit_reject_and_quantization() -> None:
+    """Issue #554 review #1: exact parity between Bench decode(), legacy bounded(), and ControlV1Session."""
+    from aio.m4.core import decode as m4_decode
+    from aio.m4.handoff import bounded as legacy_bounded
+
+    pt = _heater_01_point_table()
+    # Exact example from #554 review: deadband=0.1, latent=+0.05, up_avail=2, res=0.1 -> MUST hold (delta=0)!
+    sess_db = ControlV1Session(
+        pt,
+        policy=lambda h, s, t: [0.05, -0.05],
+        policy_output_kind="m4_latent",
+        deadband=0.10,
+        decision_mode="shadow",
+    )
+    base_evs = [
+        {"signal": "temperature.pv", "value": 78.2, "sampled_at": "2026-12-21T09:59:58Z", "available_at": "2026-12-21T09:59:59Z", "quality": "good"},
+        {"signal": "steam.applied", "value": 51.0, "sampled_at": "2026-12-21T09:59:58Z", "available_at": "2026-12-21T09:59:59Z", "quality": "good"},
+        {"signal": "steam.write_allowed", "value": True, "sampled_at": "2026-12-21T09:59:58Z", "available_at": "2026-12-21T09:59:59Z", "quality": "good"},
+        {"signal": "steam.mode", "value": "auto", "sampled_at": "2026-12-21T09:59:58Z", "available_at": "2026-12-21T09:59:59Z", "quality": "good"},
+        {"signal": "cooling.applied", "value": 30.0, "sampled_at": "2026-12-21T09:59:58Z", "available_at": "2026-12-21T09:59:59Z", "quality": "good"},
+        {"signal": "cooling.write_allowed", "value": True, "sampled_at": "2026-12-21T09:59:58Z", "available_at": "2026-12-21T09:59:59Z", "quality": "good"},
+        {"signal": "cooling.mode", "value": "auto", "sampled_at": "2026-12-21T09:59:58Z", "available_at": "2026-12-21T09:59:59Z", "quality": "good"},
+    ]
+    sess_db.ingest(base_evs)
+    dec_db = sess_db.suggest("2026-12-21T10:00:00Z")
+    assert dec_db["moves"]["steam"]["status"] == "hold" and dec_db["moves"]["steam"]["delta"] == 0.0
+    assert dec_db["moves"]["steam"]["proposed"] == pytest.approx(51.0)
+    assert dec_db["moves"]["cooling"]["status"] == "hold" and dec_db["moves"]["cooling"]["delta"] == 0.0
+
+    # Real DirectPolicy tick-by-tick parity across hold, near-limit (79.6 / 80), rejected ack -> next tick, and quantization!
+    cfg = M4Config(size="tiny", window=16, patch=8, refresh=8, fast=5, deadband=0.10, archive=0)
+    torch.manual_seed(55401)
+    net = DirectPolicy(cfg)
+    sess_nn = ControlV1Session(pt, policy=net, model_name_str="AIO-M.4.tiny", decision_mode="advisory")
+    sess_nn.ingest(base_evs)
+
+    # Tick 1: nominal
+    d1 = sess_nn.suggest("2026-12-21T10:00:00Z")
+    # Recompute exact latent -> decode -> legacy_bounded on the exact same tensor inputs
+    raw_mu1 = sess_nn._infer_raw_actions(sess_nn._prev_as_of, [[-1.0, 1.0, 0.5 / 75.0, 1.0, 0.0, 0.0], [-1.0, 1.0, 1.0, 0.0, 0.0, 0.0], [-1.0, 1.0, 2.0 / 30.0, 0.0, 0.0, 0.0], [-1.0, 1.0, 4.0 / 45.0, 0.0, 0.0, 0.0]])
+    for j, (mid, base_q) in enumerate((("steam", 51.0), ("cooling", 30.0))):
+        dec_ref = float(m4_decode(torch.tensor(raw_mu1[j]), cfg.deadband).item())
+        exp_prop = legacy_bounded(sess_nn._mv_channels[mid], base_q, dec_ref)
+        assert d1["moves"][mid]["proposed"] == pytest.approx(exp_prop, abs=1e-6)
+
+    # Tick 2: steam near upper limit (79.6 / 80.0), cooling ack='rejected'
+    sess_nn.ingest(
+        [
+            {"signal": "temperature.pv", "value": 76.0, "sampled_at": "2026-12-21T10:00:08Z", "available_at": "2026-12-21T10:00:09Z", "quality": "good"},
+            {"signal": "steam.applied", "value": 79.6, "sampled_at": "2026-12-21T10:00:08Z", "available_at": "2026-12-21T10:00:09Z", "quality": "good"},
+            {"signal": "steam.write_allowed", "value": True, "sampled_at": "2026-12-21T10:00:08Z", "available_at": "2026-12-21T10:00:09Z", "quality": "good"},
+            {"signal": "steam.mode", "value": "auto", "sampled_at": "2026-12-21T10:00:08Z", "available_at": "2026-12-21T10:00:09Z", "quality": "good"},
+            {"signal": "cooling.applied", "value": 30.0, "sampled_at": "2026-12-21T10:00:08Z", "available_at": "2026-12-21T10:00:09Z", "quality": "good"},
+            {"signal": "cooling.ack", "value": "rejected", "sampled_at": "2026-12-21T10:00:08Z", "available_at": "2026-12-21T10:00:09Z", "quality": "good"},
+            {"signal": "cooling.write_allowed", "value": True, "sampled_at": "2026-12-21T10:00:08Z", "available_at": "2026-12-21T10:00:09Z", "quality": "good"},
+            {"signal": "cooling.mode", "value": "auto", "sampled_at": "2026-12-21T10:00:08Z", "available_at": "2026-12-21T10:00:09Z", "quality": "good"},
+        ]
+    )
+    d2 = sess_nn.suggest("2026-12-21T10:00:10Z")
+    assert d2["moves"]["cooling"]["status"] == "unavailable" and d2["moves"]["cooling"]["reason"] == "ack_rejected"
+    assert d2["moves"]["steam"]["proposed"] is not None and d2["moves"]["steam"]["proposed"] <= 80.0
+
+    # Tick 3: cooling ack returns to accepted on unchanged applied=30.0 -> cleanly resumes from base 30.0!
+    sess_nn.ingest(
+        [
+            {"signal": "temperature.pv", "value": 77.0, "sampled_at": "2026-12-21T10:00:18Z", "available_at": "2026-12-21T10:00:19Z", "quality": "good"},
+            {"signal": "steam.applied", "value": 79.6, "sampled_at": "2026-12-21T10:00:18Z", "available_at": "2026-12-21T10:00:19Z", "quality": "good"},
+            {"signal": "cooling.applied", "value": 30.0, "sampled_at": "2026-12-21T10:00:18Z", "available_at": "2026-12-21T10:00:19Z", "quality": "good"},
+            {"signal": "cooling.ack", "value": "accepted", "sampled_at": "2026-12-21T10:00:18Z", "available_at": "2026-12-21T10:00:19Z", "quality": "good"},
+        ]
+    )
+    d3 = sess_nn.suggest("2026-12-21T10:00:20Z")
+    assert d3["moves"]["cooling"]["status"] in ("suggest", "hold")
+    assert d3["moves"]["cooling"]["base"] == pytest.approx(30.0)
+
+
+def test_issue_554_advisory_permission_unknown_manual_and_direction_inhibit() -> None:
+    """Issue #554 review #2: advisory MUST block missing/'unknown'/bad/manual permissions & inhibited direction."""
+    pt = _heater_01_point_table()
+    # 1. Missing write_allowed & string "unknown" MUST block advisory (never treat "unknown" as truthy!).
+    sess = ControlV1Session(pt, policy=lambda h, s, t: [0.8, 0.8], decision_mode="advisory")
+    sess.ingest(
+        [
+            {"signal": "temperature.pv", "value": 78.0, "sampled_at": "2026-12-21T09:59:58Z", "available_at": "2026-12-21T09:59:59Z", "quality": "good"},
+            {"signal": "steam.applied", "value": 51.0, "sampled_at": "2026-12-21T09:59:58Z", "available_at": "2026-12-21T09:59:59Z", "quality": "good"},
+            {"signal": "steam.mode", "value": "auto", "sampled_at": "2026-12-21T09:59:58Z", "available_at": "2026-12-21T09:59:59Z", "quality": "good"},
+            # steam.write_allowed intentionally omitted!
+            {"signal": "cooling.applied", "value": 30.0, "sampled_at": "2026-12-21T09:59:58Z", "available_at": "2026-12-21T09:59:59Z", "quality": "good"},
+            {"signal": "cooling.write_allowed", "value": "unknown", "sampled_at": "2026-12-21T09:59:58Z", "available_at": "2026-12-21T09:59:59Z", "quality": "good"},
+            {"signal": "cooling.mode", "value": "auto", "sampled_at": "2026-12-21T09:59:58Z", "available_at": "2026-12-21T09:59:59Z", "quality": "good"},
+        ]
+    )
+    dec = sess.suggest("2026-12-21T10:00:00Z")
+    assert dec["moves"]["steam"]["status"] == "unavailable" and dec["moves"]["steam"]["proposed"] is None
+    assert dec["moves"]["steam"]["reason"] == "write_allowed_missing"
+    assert dec["moves"]["cooling"]["status"] == "unavailable" and dec["moves"]["cooling"]["proposed"] is None
+    assert dec["moves"]["cooling"]["reason"] == "write_allowed_unknown"
+
+    # 2. Manual mode on steam + upward inhibit on cooling -> manual returns unavailable, inhibit_up holds (0 delta)!
+    sess.ingest(
+        [
+            {"signal": "temperature.pv", "value": 78.0, "sampled_at": "2026-12-21T10:00:08Z", "available_at": "2026-12-21T10:00:09Z", "quality": "good"},
+            {"signal": "steam.applied", "value": 51.0, "sampled_at": "2026-12-21T10:00:08Z", "available_at": "2026-12-21T10:00:09Z", "quality": "good"},
+            {"signal": "steam.write_allowed", "value": True, "sampled_at": "2026-12-21T10:00:08Z", "available_at": "2026-12-21T10:00:09Z", "quality": "good"},
+            {"signal": "steam.mode", "value": "manual", "sampled_at": "2026-12-21T10:00:08Z", "available_at": "2026-12-21T10:00:09Z", "quality": "good"},
+            {"signal": "cooling.applied", "value": 30.0, "sampled_at": "2026-12-21T10:00:08Z", "available_at": "2026-12-21T10:00:09Z", "quality": "good"},
+            {"signal": "cooling.write_allowed", "value": True, "sampled_at": "2026-12-21T10:00:08Z", "available_at": "2026-12-21T10:00:09Z", "quality": "good"},
+            {"signal": "cooling.mode", "value": "auto", "sampled_at": "2026-12-21T10:00:08Z", "available_at": "2026-12-21T10:00:09Z", "quality": "good"},
+            {"signal": "cooling.inhibit_up", "value": True, "sampled_at": "2026-12-21T10:00:08Z", "available_at": "2026-12-21T10:00:09Z", "quality": "good"},
+        ]
+    )
+    dec2 = sess.suggest("2026-12-21T10:00:10Z")
+    assert dec2["moves"]["steam"]["status"] == "unavailable" and dec2["moves"]["steam"]["reason"] == "mode_manual"
+    assert dec2["moves"]["cooling"]["status"] == "hold" and dec2["moves"]["cooling"]["delta"] == 0.0
+    assert dec2["moves"]["cooling"]["reason"] == "blocked_by_direction_inhibit"
+
+    # 3. Unknown critical constraint in point table MUST be rejected (not silently ignored).
+    bad_pt = _heater_01_point_table()
+    bad_pt["mv"]["steam"]["ramp_deadline_s"] = 30
+    with pytest.raises(ValueError, match="Unsupported critical field"):
+        ControlV1Session(bad_pt)
+
+
+def test_issue_554_colab_job_argv_guard_and_calibrate_no_go_exit() -> None:
+    """Issue #554 review: colab_job rejects single-string shell cmd; calibrate rejects failing/infeasible runs."""
+    from datetime import datetime, timedelta, timezone
+    from monitoring.colab_job import _validate_cmd_argv
+    from scripts.calibrate_m45_g4 import select_calibration_winner
+
+    # colab_job argv guard
+    with pytest.raises(SystemExit):
+        _validate_cmd_argv(["python3 -u -m aio.m4.train --out {run}"], context="test")
+    assert _validate_cmd_argv(["python3", "-u", "-m", "aio.m4.train"], context="test") == [
+        "python3", "-u", "-m", "aio.m4.train"
+    ]
+    # Valid path with spaces (not shell flags) is preserved without splitting.
+    assert _validate_cmd_argv(["/opt/My Tools/python_runner", "--flag"], context="test") == [
+        "/opt/My Tools/python_runner", "--flag"
+    ]
+
+    # calibrate_m45_g4 must disqualify failing/replay-divergent candidates & refuse clamping infeasible deadlines!
+    cst = timezone(timedelta(hours=8))
+    now = datetime(2026, 12, 22, 10, 0, 0, tzinfo=cst)
+    deadline = datetime(2026, 12, 22, 13, 0, 0, tzinfo=cst)  # only 3h available
+    ok_stress = [{"label": "linear_48x20_cold", "all_finite": True, "replay_err": 1e-6}]
+    bad_cand = {"failures": 0, "max_replay_err": 0.09, "amortized_s_per_update": 1.0}  # faster but replay FAILED!
+    slow_ok = {"failures": 0, "max_replay_err": 1e-6, "amortized_s_per_update": 5.0}   # passes, but only ~1944 iters in 3h!
+    res = select_calibration_winner(ok_stress, {"fast_bad": bad_cand, "slow_ok": slow_ok}, amp=True, now_cst=now, deadline_dt=deadline, min_full_iters=4000)
+    assert res["calibration_passed"] is True
+    assert res["winner"] == "slow_ok" and "fast_bad" in res["disqualified"]
+    assert res["deadline_feasible"] is False
+    assert res["recommended_iters"] is None and res["gap_iters"] > 0 and res["gap_hours"] > 0.0
+
+    # If stress pack fails, calibration MUST fail!
+    bad_stress = [{"label": "linear_48x20_cold", "all_finite": False, "replay_err": 0.0}]
+    res_bad = select_calibration_winner(bad_stress, {"slow_ok": slow_ok}, amp=True, now_cst=now, deadline_dt=deadline)
+    assert res_bad["calibration_passed"] is False and res_bad["winner"] is None

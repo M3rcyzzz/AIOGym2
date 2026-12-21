@@ -21,10 +21,72 @@ from typing import Any, Mapping, Optional, Sequence
 
 import torch
 
+from aio.m4.core import decode as m4_decode
 from aio.m4.handoff import Channel, bounded as legacy_bounded
 
 INTERFACE_VERSION: str = "aio.control/v1"
-ADAPTER_VERSION: str = "m4-control-v1-adapter/1.0.0"
+ADAPTER_VERSION: str = "m4-control-v1-adapter/1.1.0"
+
+_ALLOWED_TOP_KEYS: frozenset[str] = frozenset(
+    {"version", "id", "revision", "period_s", "max_age_s", "ttl_s", "cv", "dv", "mv", "links"}
+)
+_ALLOWED_CV_KEYS: frozenset[str] = frozenset(
+    {"pv", "unit", "enabled", "range", "target", "tolerance", "zone", "limits", "priority", "max_age_s"}
+)
+_ALLOWED_DV_KEYS: frozenset[str] = frozenset({"pv", "unit", "enabled", "range", "max_age_s"})
+_ALLOWED_MV_KEYS: frozenset[str] = frozenset(
+    {
+        "kind",
+        "command",
+        "applied",
+        "actual",
+        "pid_output",
+        "mode",
+        "write_allowed",
+        "unit",
+        "enabled",
+        "range",
+        "limits",
+        "max_step",
+        "max_rate",
+        "resolution",
+        "max_age_s",
+    }
+)
+_AUTO_MODES: frozenset[str] = frozenset({"auto", "remote", "cascade", "apc", "computer", "remote_sp", "cas"})
+_NON_AUTO_MODES: frozenset[str] = frozenset({"manual", "man", "local", "hand", "off", "disabled", "out_of_service"})
+
+
+def _parse_strict_bool(val: Any) -> Optional[bool]:
+    """Strictly parse explicit boolean permissions: NEVER treat `'unknown'` or arbitrary strings as True (#554)."""
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        if math.isfinite(float(val)):
+            if val == 1 or val == 1.0:
+                return True
+            if val == 0 or val == 0.0:
+                return False
+        return None
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("true", "1", "yes", "on", "allow", "allowed", "enabled"):
+            return True
+        if low in ("false", "0", "no", "off", "deny", "denied", "disabled"):
+            return False
+    return None
+
+
+def _parse_mode_allowed(val: Any) -> Optional[bool]:
+    """Return True only for known remote/auto/APC modes, False for manual/local/off, None for unknown."""
+    if not isinstance(val, str):
+        return None
+    low = val.strip().lower()
+    if low in _AUTO_MODES:
+        return True
+    if low in _NON_AUTO_MODES:
+        return False
+    return None
 
 # Canonical 4-way semantic mapping table (`Site aio.control/v1 <-> M.4 Training <-> HFlash Bench <-> Release Package`).
 FOUR_WAY_FIELD_MAPPING: tuple[dict[str, str], ...] = (
@@ -484,6 +546,8 @@ class ControlV1Session:
         model_name_str: str = "aio-m4-direct",
         decision_mode: str = "shadow",
         allow_independent_mv: bool = True,
+        policy_output_kind: Optional[str] = None,
+        deadband: Optional[float] = None,
     ) -> None:
         if str(point_table.get("version", "")) != INTERFACE_VERSION:
             raise ValueError(
@@ -492,22 +556,24 @@ class ControlV1Session:
         if decision_mode not in ("replay", "shadow", "advisory"):
             raise ValueError(f"Unsupported decision_mode={decision_mode!r}")
 
-        # Reject unsupported critical constraints explicitly (never silently ignore, #554).
-        for forbidden_key in ("economic_price", "price", "work_order", "commercial_work_order"):
-            if forbidden_key in point_table:
-                raise ValueError(
-                    f"Unsupported critical point_table field {forbidden_key!r}: AIO is a pure control optimizer"
-                )
-        for sec_name in ("cv", "mv", "dv"):
+        # Reject unsupported or unknown critical point_table keys explicitly (never silently ignore, #554).
+        unknown_top = sorted(set(point_table.keys()) - _ALLOWED_TOP_KEYS)
+        if unknown_top:
+            raise ValueError(
+                f"Unsupported critical point_table field(s) {unknown_top!r} rejected by {ADAPTER_VERSION}"
+            )
+        for sec_name, allowed_keys in (("cv", _ALLOWED_CV_KEYS), ("dv", _ALLOWED_DV_KEYS), ("mv", _ALLOWED_MV_KEYS)):
             sec = point_table.get(sec_name) or {}
             if not isinstance(sec, Mapping):
                 raise ValueError(f"point_table[{sec_name!r}] must be a mapping")
             for ch_id, ch_spec in sec.items():
-                for fk in ("economic_price", "price", "work_order", "hard_equality_constraint"):
-                    if fk in ch_spec:
-                        raise ValueError(
-                            f"Unsupported critical field {sec_name}.{ch_id}.{fk!r} rejected by {ADAPTER_VERSION}"
-                        )
+                if not isinstance(ch_spec, Mapping):
+                    raise ValueError(f"point_table[{sec_name!r}][{ch_id!r}] must be a mapping")
+                unknown_ch = sorted(set(ch_spec.keys()) - allowed_keys)
+                if unknown_ch:
+                    raise ValueError(
+                        f"Unsupported critical field(s) {sec_name}.{ch_id}.{unknown_ch!r} rejected by {ADAPTER_VERSION}"
+                    )
 
         self.site_id = str(point_table["id"])
         self.revision = str(point_table["revision"])
@@ -540,6 +606,18 @@ class ControlV1Session:
         self.model_name = str(model_name_str)
         self.decision_mode = str(decision_mode)
         self.allow_independent_mv = bool(allow_independent_mv)
+        if policy_output_kind is None:
+            self.policy_output_kind = "m4_latent" if isinstance(policy, torch.nn.Module) else "v1_move"
+        elif policy_output_kind in ("m4_latent", "v1_move"):
+            self.policy_output_kind = str(policy_output_kind)
+        else:
+            raise ValueError(f"Unsupported policy_output_kind={policy_output_kind!r}")
+        if deadband is not None:
+            self.deadband = float(deadband)
+        elif hasattr(policy, "cfg") and hasattr(policy.cfg, "deadband"):
+            self.deadband = float(policy.cfg.deadband)
+        else:
+            self.deadband = 0.10
         self.capabilities = ControlV1Capabilities()
 
         self._cv_ids: tuple[str, ...] = tuple(self.cv_specs.keys())
@@ -789,18 +867,97 @@ class ControlV1Session:
             act_ok, _, _ = self._is_good_fresh(act_rec, t_now, max_age)
             act_val = float(act_rec.value) if (act_ok and act_rec is not None and math.isfinite(float(act_rec.value))) else None
 
+            # Strict write_allowed permission check (#554): NEVER treat missing/stale/bad/'unknown' as allowed in advisory!
             wa_rec = snap.get(f"{mid}.write_allowed")
+            perm_status = "verified_allowed"
             if wa_rec is not None:
                 wa_ok, _, wa_reason = self._is_good_fresh(wa_rec, t_now, max_age)
-                write_ok = bool(wa_ok and bool(wa_rec.value))
-                auth_reason = None if write_ok else (f"write_allowed_{wa_reason}" if not wa_ok else "write_not_allowed")
+                if not wa_ok:
+                    write_ok = False
+                    perm_status = f"unknown_{wa_reason}"
+                    auth_reason = f"write_allowed_{wa_reason}"
+                else:
+                    parsed_wa = _parse_strict_bool(wa_rec.value)
+                    if parsed_wa is True:
+                        write_ok = True
+                        auth_reason = None
+                    elif parsed_wa is False:
+                        write_ok = False
+                        perm_status = "revoked"
+                        auth_reason = "write_not_allowed"
+                    else:
+                        write_ok = False
+                        perm_status = "unknown_value"
+                        auth_reason = "write_allowed_unknown"
             else:
-                write_ok = True
-                auth_reason = None
+                if self.decision_mode == "advisory":
+                    write_ok = False
+                    perm_status = "unknown_missing"
+                    auth_reason = "write_allowed_missing"
+                else:
+                    write_ok = True
+                    perm_status = "unknown_read_only"
+                    auth_reason = None
+
+            # Strict mode check when mode tag is configured or present (#554).
+            mode_rec = snap.get(f"{mid}.mode")
+            mode_ok = True
+            mode_reason: Optional[str] = None
+            if mode_rec is not None:
+                m_fresh, _, m_f_reason = self._is_good_fresh(mode_rec, t_now, max_age)
+                if not m_fresh:
+                    mode_ok = False
+                    mode_reason = f"mode_{m_f_reason}"
+                else:
+                    parsed_mode = _parse_mode_allowed(mode_rec.value)
+                    if parsed_mode is False:
+                        mode_ok = False
+                        mode_reason = f"mode_{str(mode_rec.value).strip().lower()}"
+                    elif parsed_mode is None:
+                        mode_ok = False
+                        mode_reason = "mode_unknown"
+            elif self.decision_mode == "advisory" and ms.get("mode"):
+                mode_ok = False
+                mode_reason = "mode_missing"
+
+            # In read-only modes (`shadow`/`replay`), unknown permission/mode stays read-only (disclosed),
+            # whereas explicit revocation (`write_not_allowed`, `mode_manual`, etc.) ALWAYS blocks.
+            if self.decision_mode != "advisory":
+                if auth_reason and auth_reason != "write_not_allowed":
+                    write_ok = True
+                    perm_status = "unknown_read_only"
+                    auth_reason = None
+                if mode_reason and mode_reason in ("mode_missing", "mode_unknown", "mode_stale", "mode_quality_bad"):
+                    mode_ok = True
+                    perm_status = "unknown_read_only"
+                    mode_reason = None
+
+            # Directional inhibit / allow signals (#554): explicit inhibit_up/inhibit_down or allow_up/allow_down.
+            allow_up = True
+            allow_down = True
+            for dir_name in ("up", "down"):
+                inh_rec = snap.get(f"{mid}.inhibit_{dir_name}")
+                if inh_rec is not None:
+                    i_ok, _, _ = self._is_good_fresh(inh_rec, t_now, max_age)
+                    i_val = _parse_strict_bool(inh_rec.value) if i_ok else None
+                    if i_val is True or (i_val is None and self.decision_mode == "advisory"):
+                        if dir_name == "up":
+                            allow_up = False
+                        else:
+                            allow_down = False
+                al_rec = snap.get(f"{mid}.allow_{dir_name}")
+                if al_rec is not None:
+                    a_ok, _, _ = self._is_good_fresh(al_rec, t_now, max_age)
+                    a_val = _parse_strict_bool(al_rec.value) if a_ok else None
+                    if a_val is False or (a_val is None and self.decision_mode == "advisory"):
+                        if dir_name == "up":
+                            allow_up = False
+                        else:
+                            allow_down = False
 
             ack_rec = snap.get(f"{mid}.ack")
             if ack_rec is not None:
-                ack_str = str(ack_rec.value).lower()
+                ack_str = str(ack_rec.value).strip().lower()
                 ack_ok = ack_str in ("accepted", "partial", "1", "true")
                 ack_reason = None if ack_ok else f"ack_{ack_str}"
             else:
@@ -821,10 +978,12 @@ class ControlV1Session:
                 reason = "base_out_of_limits"
             elif not write_ok:
                 reason = auth_reason
+            elif not mode_ok:
+                reason = mode_reason
             elif not ack_ok:
                 reason = ack_reason
 
-            if base_val is not None and in_limits and write_ok and ack_ok:
+            if base_val is not None and in_limits and write_ok and mode_ok and ack_ok:
                 dn_av, up_av = compute_v1_available_travel(
                     base_val,
                     low=low_lim,
@@ -832,6 +991,8 @@ class ControlV1Session:
                     max_step=ms.get("max_step"),
                     max_rate=ms.get("max_rate"),
                     elapsed_s=elapsed_s,
+                    allow_down=allow_down,
+                    allow_up=allow_up,
                 )
             else:
                 dn_av, up_av = 0.0, 0.0
@@ -842,11 +1003,16 @@ class ControlV1Session:
                 low=low_lim,
                 high=high_lim,
                 resolution=None if ms.get("resolution") is None else float(ms["resolution"]),
+                max_step=ms.get("max_step"),
+                max_rate=ms.get("max_rate"),
+                allow_down=allow_down,
+                allow_up=allow_up,
                 unit=str(ms.get("unit", "")),
                 down_avail=dn_av,
                 up_avail=up_av,
                 reason=reason,
-                write_ok=write_ok,
+                write_ok=write_ok and mode_ok,
+                permission_status=perm_status,
                 ack_ok=ack_ok,
                 app_ok=app_ok,
             )
@@ -915,10 +1081,71 @@ class ControlV1Session:
                     reason="non_finite_policy_output",
                 )
                 continue
+
+            if self.policy_output_kind == "m4_latent":
+                # Exact M.4 Bench / legacy handoff parity (#554): decode(mu, deadband) ->
+                # nominal-step feasible engineering value -> directional v1 move conversion!
+                dec_a = float(m4_decode(torch.tensor(a_j, dtype=torch.float32), self.deadband).item())
+                mig = legacy_m4_action_to_v1_move(
+                    self._mv_channels[mid],
+                    applied_base=st["base"],
+                    raw_action=dec_a,
+                    elapsed_s=elapsed_s,
+                    max_rate=st["max_rate"],
+                    max_step=st["max_step"],
+                    allow_down=st["allow_down"],
+                    allow_up=st["allow_up"],
+                )
+                if mig["status"] == "unavailable":
+                    moves_out[mid] = dict(
+                        status="unavailable",
+                        base=mig["base"],
+                        move=None,
+                        delta=None,
+                        proposed=None,
+                        unit=st["unit"],
+                        reason=mig["reason"],
+                    )
+                elif mig["status"] == "hold":
+                    h_reason = mig["reason"]
+                    if dec_a > 0.0 and not st["allow_up"]:
+                        h_reason = "blocked_by_direction_inhibit"
+                    elif dec_a < 0.0 and not st["allow_down"]:
+                        h_reason = "blocked_by_direction_inhibit"
+                    mv_entry: dict[str, Any] = dict(
+                        status="hold",
+                        base=mig["base"],
+                        move=0.0,
+                        delta=0.0,
+                        proposed=mig["proposed"],
+                        unit=st["unit"],
+                        reason=h_reason,
+                    )
+                    if st["permission_status"] == "unknown_read_only":
+                        mv_entry["permission_status"] = "unknown_read_only"
+                    moves_out[mid] = mv_entry
+                    self._prev_move[mid] = 0.0
+                else:
+                    mv_entry = dict(
+                        status="suggest",
+                        base=mig["base"],
+                        move=mig["move"],
+                        delta=mig["delta"],
+                        proposed=mig["proposed"],
+                        unit=st["unit"],
+                    )
+                    if st["permission_status"] == "unknown_read_only":
+                        mv_entry["permission_status"] = "unknown_read_only"
+                    moves_out[mid] = mv_entry
+                    self._prev_move[mid] = float(mig["move"])
+                if st["base"] is not None:
+                    self._prev_applied[mid] = float(st["base"])
+                continue
+
             a_j = max(-1.0, min(1.0, a_j))
 
             if st["down_avail"] <= 1e-12 and st["up_avail"] <= 1e-12:
-                moves_out[mid] = dict(
+                mv_entry = dict(
                     status="hold",
                     base=round(st["base"], 10),
                     move=0.0,
@@ -927,6 +1154,9 @@ class ControlV1Session:
                     unit=st["unit"],
                     reason="zero_available_travel",
                 )
+                if st["permission_status"] == "unknown_read_only":
+                    mv_entry["permission_status"] = "unknown_read_only"
+                moves_out[mid] = mv_entry
                 self._prev_move[mid] = 0.0
                 continue
 
@@ -940,7 +1170,11 @@ class ControlV1Session:
                 resolution=st["resolution"],
             )
             if abs(delta) <= 1e-12:
-                moves_out[mid] = dict(
+                if a_j > 0.0 and not st["allow_up"]:
+                    q_reason = "blocked_by_direction_inhibit"
+                elif a_j < 0.0 and not st["allow_down"]:
+                    q_reason = "blocked_by_direction_inhibit"
+                mv_entry = dict(
                     status="hold",
                     base=round(st["base"], 10),
                     move=0.0,
@@ -949,11 +1183,14 @@ class ControlV1Session:
                     unit=st["unit"],
                     reason=q_reason or "active_hold",
                 )
+                if st["permission_status"] == "unknown_read_only":
+                    mv_entry["permission_status"] = "unknown_read_only"
+                moves_out[mid] = mv_entry
                 self._prev_move[mid] = 0.0
             else:
                 eff_move = (delta / st["up_avail"]) if delta > 0.0 else (delta / st["down_avail"])
                 eff_move = round(max(-1.0, min(1.0, eff_move)), 8)
-                moves_out[mid] = dict(
+                mv_entry = dict(
                     status="suggest",
                     base=round(st["base"], 10),
                     move=eff_move,
@@ -961,6 +1198,9 @@ class ControlV1Session:
                     proposed=proposed,
                     unit=st["unit"],
                 )
+                if st["permission_status"] == "unknown_read_only":
+                    mv_entry["permission_status"] = "unknown_read_only"
+                moves_out[mid] = mv_entry
                 self._prev_move[mid] = eff_move
 
             if st["base"] is not None:

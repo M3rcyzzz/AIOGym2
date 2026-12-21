@@ -1787,6 +1787,34 @@ def spawn_watch(name):
     print(f'watcher pid {p.pid}, log {ROOT/name/"watch.log"}')
 
 
+def _validate_cmd_argv(cmd, *, context='command'):
+    """Validate argv list BEFORE requesting any Colab VM (#554).
+
+    Catches single-string shell commands passed after `--` (e.g. `"python3 -u -m aio.m4.train ..."`)
+    which would otherwise pass directly to Popen([whole_string]) and fail with exit 127 AFTER
+    acquiring a GPU, while preserving valid executable paths that legitimately contain spaces.
+    """
+    if not isinstance(cmd, (list, tuple)) or not cmd:
+        raise SystemExit(f'{context}: empty or non-list argv: {cmd!r}')
+    if not all(isinstance(x, str) and x != '' for x in cmd):
+        raise SystemExit(f'{context}: every argv element must be a non-empty string: {cmd!r}')
+    exe = cmd[0]
+    if any(ch.isspace() for ch in exe):
+        tokens = exe.split()
+        looks_like_shell_cmd = (
+            len(cmd) == 1
+            or any(tok.startswith('-') for tok in tokens[1:])
+            or tokens[0] in ('python', 'python3', 'bash', 'sh', 'env', 'uv', 'torchrun')
+        )
+        if looks_like_shell_cmd and not os.path.exists(exe):
+            raise SystemExit(
+                f'{context}: argv[0] looks like a quoted shell string with embedded arguments '
+                f'({exe!r}); pass each argument separately after `--` (e.g. `-- python3 -u -m ...`) '
+                f'so Popen executes the binary instead of failing with exit 127.'
+            )
+    return list(cmd)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     sub = ap.add_subparsers(dest='do', required=True)
@@ -1838,6 +1866,11 @@ def main():
                 raise SystemExit(f'{a.name} is there ({d}): start it again without a command, or take another name')
             with lock(a.name):                                  # (not beside a watcher's own new VM)
                 job = load(a.name)
+                if job.get('pack'):
+                    for item in job['pack']:
+                        _validate_cmd_argv(item.get('cmd'), context=f"{a.name}[{item.get('name', '?')}]")
+                else:
+                    _validate_cmd_argv(job.get('cmd'), context=a.name)
                 if not job.get('done') and job.get('session') and job['session'] in sessions():   # after the Mac was off: its watcher again
                     print(f'{a.name} runs on {job["session"]}')
                 else:                                           # its watcher gets it a VM (11-23: a start that waited in the foreground for a G4 died with the shell it ran in)
@@ -1855,7 +1888,7 @@ def main():
                 (d/x).mkdir(parents=True, exist_ok=True)
             pack = None
             if a.pack:
-                pack = [dict(name=x['name'], commit=resolve(x['ref']), cmd=x['cmd']) for x in json.loads(a.pack.read_text())]
+                pack = [dict(name=x['name'], commit=resolve(x['ref']), cmd=_validate_cmd_argv(x['cmd'], context=f"pack[{x['name']}]")) for x in json.loads(a.pack.read_text())]
                 for x in pack:
                     x['src'] = f'src-{x["commit"][:9]}'
                     if not (d/f'{x["src"]}.tgz').exists():
@@ -1863,6 +1896,7 @@ def main():
                                        check=True)
                 commit = ','.join(sorted({x['commit'][:9] for x in pack}))
             else:
+                cmd = _validate_cmd_argv(cmd, context=a.name)
                 commit = resolve(a.ref)
                 subprocess.run(['git', '-C', str(REPO), 'archive', '--format=tar.gz', '-o', str(d/'src.tgz'), commit], check=True)
             for f in a.put:
