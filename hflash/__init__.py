@@ -11,7 +11,18 @@ from typing import TYPE_CHECKING, Any
 __version__ = "0.1.0"
 
 # Protocol types have zero PyTorch dependency and are always available eagerly.
-from hflash.protocol import OBS_KEYS, Obs, PublicSpec
+from hflash.protocol import (
+    DEFAULT_OBS_VERSION,
+    OBS_KEYS,
+    OBS_KEYS_V2,
+    OBS_KEYS_V3,
+    OBS_PROFILES,
+    Obs,
+    ObsProfile,
+    PublicSpec,
+    get_obs_profile,
+    require_obs_capabilities,
+)
 
 if TYPE_CHECKING:
     from hflash.bench import (
@@ -113,6 +124,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 __all__ = [
     "__version__",
     "AdaptiveMPC",
+    "DEFAULT_OBS_VERSION",
     "ExactLinearNow",
     "FAMILIES",
     "FaultSpec",
@@ -120,7 +132,11 @@ __all__ = [
     "Hold",
     "MIXTURES",
     "OBS_KEYS",
+    "OBS_KEYS_V2",
+    "OBS_KEYS_V3",
+    "OBS_PROFILES",
     "Obs",
+    "ObsProfile",
     "OracleNMPC",
     "PhysicsState",
     "PrivilegedRunner",
@@ -140,6 +156,7 @@ __all__ = [
     "conform",
     "freeze_mech",
     "freeze_pack",
+    "get_obs_profile",
     "get_plant",
     "get_suite",
     "list_plants",
@@ -149,6 +166,7 @@ __all__ = [
     "next_window",
     "observe",
     "physics_state",
+    "require_obs_capabilities",
     "reset",
     "resume",
     "step",

@@ -169,6 +169,157 @@ MIXTURES: dict[str, dict[str, float]] = {
     },
 }
 
+FAMILY_SPECS: dict[str, dict[str, Any]] = {
+    fam: {
+        "min_ncv": 2 if fam == "constraint_conflict_cascade" else 1,
+        "min_nmv": 2 if fam in ("constraint_conflict_cascade", "ill_conditioned_rga", "split_range_cascade") else 1,
+        "mechanisms": (
+            ("inner_loop_cap",)
+            if fam == "constraint_conflict_cascade"
+            else (("multi_fault",) if fam == "multi_fault_stress" else ())
+        ),
+    }
+    for fam in FAMILIES
+}
+
+
+def validate_mixture(
+    mixture: Union[str, Mapping[str, float]],
+) -> tuple[dict[str, float], dict[str, float], list[float]]:
+    """Strictly validate a named or custom family mixture (#521).
+
+    Rejects unknown mixture names, unknown/misspelled family names, booleans, non-finite
+    weights, negative weights, and zero-sum mixtures rather than silently dropping entries
+    or breaking monotonic CDF sampling in `Rng.cat`.
+    """
+    if isinstance(mixture, str):
+        if mixture not in MIXTURES:
+            raise ValueError(f"Unknown mixture {mixture!r}; expected one of {tuple(MIXTURES)}")
+        weights_map = MIXTURES[mixture]
+    elif isinstance(mixture, Mapping):
+        if len(mixture) == 0:
+            raise ValueError("Custom mixture mapping must be non-empty")
+        weights_map = mixture
+    else:
+        raise TypeError(f"mixture must be a named mixture str or Mapping[str, float], got {type(mixture).__name__}")
+
+    unknown = sorted(str(k) for k in weights_map.keys() if str(k) not in FAMILY_IDS)
+    if unknown:
+        raise ValueError(f"Unknown family name(s) in mixture: {unknown}; valid families: {FAMILIES}")
+
+    raw_weights: dict[str, float] = {}
+    for k, v in weights_map.items():
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            raise ValueError(f"Mixture weight for {k!r} must be a real number, got {v!r}")
+        wf = float(v)
+        if not math.isfinite(wf) or wf < 0.0:
+            raise ValueError(f"Mixture weight for {k!r} must be finite and >= 0, got {v!r}")
+        raw_weights[str(k)] = wf
+
+    total = sum(raw_weights.values())
+    if not math.isfinite(total) or total <= 0.0:
+        raise ValueError(f"Mixture weights must sum to a finite positive value, got {raw_weights}")
+
+    norm_weights = {k: v / total for k, v in raw_weights.items()}
+    probs = [float(norm_weights.get(f_name, 0.0)) for f_name in FAMILIES]
+    return raw_weights, norm_weights, probs
+
+
+def _build_mechanism_summary(
+    batch: ProcessBatch,
+    dims_4: tuple[int, int, int, int],
+) -> dict[str, Any]:
+    """Audit realized mechanism counts vs requested families on a constructed `ProcessBatch` (#521)."""
+    n = int(batch.n)
+    nmv_dim = int(dims_4[1])
+    fids = batch.family_id.detach().cpu().tolist()
+    req_by_fam: dict[str, int] = {}
+    for fi in fids:
+        fn = FAMILIES[int(fi)] if 0 <= int(fi) < len(FAMILIES) else f"family_{fi}"
+        req_by_fam[fn] = req_by_fam.get(fn, 0) + 1
+
+    ccc_fid = FAMILY_IDS["constraint_conflict_cascade"]
+    ccc_mask = (batch.family_id.detach().cpu() == ccc_fid)
+    n_ccc_req = int(ccc_mask.sum().item())
+    mvm_cpu = batch.c["mvm"].detach().cpu()
+    has2_cpu = (
+        (mvm_cpu[:, 0] > 0) & (mvm_cpu[:, 1] > 0)
+        if mvm_cpu.shape[1] >= 2
+        else torch.zeros(n, dtype=torch.bool)
+    )
+    cap = batch.cap
+    if cap is not None:
+        cap_sched = cap.active.detach().cpu().any(dim=1)
+        cap_exp = cap_sched & cap.expose_obs.detach().cpu()
+        cap_nar = cap_sched & cap.narrow_lim.detach().cpu()
+    else:
+        cap_sched = torch.zeros(n, dtype=torch.bool)
+        cap_exp = torch.zeros(n, dtype=torch.bool)
+        cap_nar = torch.zeros(n, dtype=torch.bool)
+
+    ccc_elig = int((ccc_mask & has2_cpu).sum().item())
+    ccc_sched = int((ccc_mask & cap_sched).sum().item())
+    ccc_exp = int((ccc_mask & cap_exp).sum().item())
+    ccc_nar = int((ccc_mask & cap_nar).sum().item())
+    ccc_degen = n_ccc_req - ccc_sched
+    degen_reasons: dict[str, int] = {}
+    if ccc_degen > 0:
+        if nmv_dim < 2:
+            degen_reasons["nmv_lt_2"] = ccc_degen
+        else:
+            no_two_mv = int((ccc_mask & (~has2_cpu)).sum().item())
+            if no_two_mv > 0:
+                degen_reasons["active_mv_lt_2"] = no_two_mv
+            rem = ccc_degen - no_two_mv
+            if rem > 0:
+                degen_reasons["cap_not_scheduled"] = rem
+
+    return {
+        "generated_units": n,
+        "dims": list(dims_4),
+        "requested_by_family": req_by_fam,
+        "mechanisms": {
+            "inner_loop_cap": {
+                "requested": n_ccc_req,
+                "eligible_has2_mv": ccc_elig,
+                "scheduled": ccc_sched,
+                "exposed_obs": ccc_exp,
+                "narrow_lim": ccc_nar,
+                "degenerate": ccc_degen,
+                "degenerate_reasons": degen_reasons,
+            }
+        },
+    }
+
+
+def summarize_mechanism_funnel(
+    batch: ProcessBatch,
+    *,
+    triggered_mask: Optional[torch.Tensor] = None,
+    scored_mask: Optional[torch.Tensor] = None,
+) -> dict[str, Any]:
+    """Report requested -> generated -> mechanism_present -> triggered -> scored funnel counts (#521).
+
+    Never filters out failed units by controller performance; degenerate controls stay counted separately.
+    """
+    n = int(batch.n)
+    base = dict(batch.meta.get("mechanism_summary") or _build_mechanism_summary(batch, batch.dims))
+    cap = batch.cap
+    cap_sched = cap.active.detach().cpu().any(dim=1) if cap is not None else torch.zeros(n, dtype=torch.bool)
+    ccc_mask = (batch.family_id.detach().cpu() == FAMILY_IDS["constraint_conflict_cascade"])
+    trig = triggered_mask.detach().cpu().bool() if triggered_mask is not None else None
+    scor = scored_mask.detach().cpu().bool() if scored_mask is not None else None
+    out = dict(base)
+    out["funnel_inner_loop_cap"] = {
+        "requested": int(ccc_mask.sum().item()),
+        "generated": int(ccc_mask.sum().item()),
+        "mechanism_present": int((ccc_mask & cap_sched).sum().item()),
+        "degenerate": int((ccc_mask & (~cap_sched)).sum().item()),
+        "triggered": int((ccc_mask & cap_sched & trig).sum().item()) if trig is not None else None,
+        "scored": int((ccc_mask & cap_sched & scor).sum().item()) if scor is not None else None,
+    }
+    return out
+
 VAL_SLICES_V2: dict[str, dict[str, Any]] = {
     "long_delay": {"family": "long_delay_rhp", "n": 48, "dims": "12x5", "unpaired": False},
     "boundary_park": {"family": "boundary_park", "n": 48, "dims": "12x5", "unpaired": False},
@@ -4074,6 +4225,7 @@ def build(
     iz_p: Optional[float] = None,
     shape: Optional[dict[str, Any]] = None,
     family_opts: Optional[dict[str, Any]] = None,
+    require_mechanisms: bool = False,
 ) -> ProcessBatch:
     """Build a verified GPU-batched `ProcessBatch` from any family or curriculum mixture.
 
@@ -4101,7 +4253,14 @@ def build(
         fam = "standard_v2" if family is None else str(family)
         if fam not in FAMILY_IDS:
             raise ValueError(f"Unknown family {fam!r}; expected one of {FAMILIES}")
-        return _build_single_family(
+        if require_mechanisms:
+            spec = FAMILY_SPECS[fam]
+            if dims_4[0] < spec["min_ncv"] or dims_4[1] < spec["min_nmv"]:
+                raise ValueError(
+                    f"Family {fam!r} requires dims >= ({spec['min_ncv']}, {spec['min_nmv']}) for mechanisms "
+                    f"{spec['mechanisms']}, got dims=({dims_4[0]}, {dims_4[1]}) (#521)"
+                )
+        out_single = _build_single_family(
             r,
             n,
             seed=seed,
@@ -4123,17 +4282,38 @@ def build(
             family_opts=family_opts,
             after_tail=None,
         )
+        mech_sum = _build_mechanism_summary(out_single, dims_4)
+        out_single.meta["recipe"] = {
+            "requested_family": fam,
+            "raw_weights": {fam: 1.0},
+            "normalized_weights": {fam: 1.0},
+            "dims": list(dims_4),
+            "require_mechanisms": bool(require_mechanisms),
+            "family_spec": dict(FAMILY_SPECS[fam]),
+        }
+        out_single.meta["mechanism_summary"] = mech_sum
+        if require_mechanisms:
+            cap_info = mech_sum["mechanisms"]["inner_loop_cap"]
+            if cap_info["requested"] > 0 and cap_info["degenerate"] > 0:
+                raise ValueError(
+                    f"require_mechanisms=True rejected degenerate constraint_conflict_cascade units: "
+                    f"scheduled={cap_info['scheduled']}/{cap_info['requested']} "
+                    f"reasons={cap_info['degenerate_reasons']} (#521)"
+                )
+        return out_single
 
-    # Curriculum mixture across families in ONE homogeneous GPU batch
-    if isinstance(mixture, str):
-        if mixture not in MIXTURES:
-            raise ValueError(f"Unknown mixture {mixture!r}; expected one of {tuple(MIXTURES)}")
-        weights_map = MIXTURES[mixture]
-    else:
-        weights_map = dict(mixture)
-    probs = [float(weights_map.get(f_name, 0.0)) for f_name in FAMILIES]
-    if sum(probs) <= 0.0:
-        raise ValueError(f"Mixture weights must sum to > 0, got {weights_map}")
+    # Curriculum mixture across families in ONE homogeneous GPU batch (#521 strict validation)
+    raw_weights, norm_weights, probs = validate_mixture(mixture)
+    if require_mechanisms:
+        for f_name, w_val in norm_weights.items():
+            if w_val > 0.0:
+                spec = FAMILY_SPECS[f_name]
+                if dims_4[0] < spec["min_ncv"] or dims_4[1] < spec["min_nmv"]:
+                    raise ValueError(
+                        f"Mixture includes family {f_name!r} (weight={w_val:.4f}) requiring dims >= "
+                        f"({spec['min_ncv']}, {spec['min_nmv']}) for mechanisms {spec['mechanisms']}, "
+                        f"got dims=({dims_4[0]}, {dims_4[1]}) (#521)"
+                    )
 
     r_pick = r.fork()
     fids = r_pick.cat(n, probs)
@@ -4173,7 +4353,24 @@ def build(
     inv_order = torch.empty_like(cat_idx)
     inv_order[cat_idx] = torch.arange(n, dtype=torch.long)
     out = concat_batches(sub_batches, order=inv_order.to(torch.device(device)))
-    out.meta["mixture"] = mixture if isinstance(mixture, str) else dict(weights_map)
+    out.meta["mixture"] = mixture if isinstance(mixture, str) else dict(raw_weights)
+    mech_sum = _build_mechanism_summary(out, dims_4)
+    out.meta["recipe"] = {
+        "requested_mixture": mixture if isinstance(mixture, str) else dict(raw_weights),
+        "raw_weights": dict(raw_weights),
+        "normalized_weights": dict(norm_weights),
+        "dims": list(dims_4),
+        "require_mechanisms": bool(require_mechanisms),
+    }
+    out.meta["mechanism_summary"] = mech_sum
+    if require_mechanisms:
+        cap_info = mech_sum["mechanisms"]["inner_loop_cap"]
+        if cap_info["requested"] > 0 and cap_info["degenerate"] > 0:
+            raise ValueError(
+                f"require_mechanisms=True rejected degenerate constraint_conflict_cascade units: "
+                f"scheduled={cap_info['scheduled']}/{cap_info['requested']} "
+                f"reasons={cap_info['degenerate_reasons']} (#521)"
+            )
     return out
 
 

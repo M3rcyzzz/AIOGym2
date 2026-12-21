@@ -11,6 +11,7 @@ from hflash.envs.wrappers import (
     FlatObsWrapper,
     flat_obs_dim,
     flatten_obs,
+    unflatten_obs,
 )
 
 __all__ = [
@@ -33,4 +34,5 @@ __all__ = [
     "make_vec",
     "observe_with_units",
     "resolve_env_id",
+    "unflatten_obs",
 ]

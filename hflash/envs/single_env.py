@@ -19,7 +19,7 @@ from hflash.envs.wrappers import flat_obs_dim, flatten_obs
 from hflash.plants import mech_builder as MB
 from hflash.plants import prior as PR
 from hflash.plants.registry import REGISTRY, SPLITS, SUITES
-from hflash.protocol.obs import Obs, PublicSpec
+from hflash.protocol.obs import DEFAULT_OBS_VERSION, Obs, PublicSpec, get_obs_profile, require_obs_capabilities
 
 # Friendly versioned Gymnasium-style IDs covering all registered mechanistic plants
 ENV_ALIASES: dict[str, str] = {
@@ -153,9 +153,10 @@ def observe_with_units(
     *,
     units: Literal["normalized", "physical"] = "normalized",
     unpaired: bool = False,
+    obs_version: Literal["v1", "v2", "v3"] = DEFAULT_OBS_VERSION,
 ) -> Obs:
     """Compatibility alias delegating directly to `hflash.core.step.observe`."""
-    return observe(batch, state, k, units=units, unpaired=unpaired)
+    return observe(batch, state, k, units=units, unpaired=unpaired, obs_version=obs_version)
 
 
 class SinglePlantEnv(EnvBase):
@@ -171,6 +172,8 @@ class SinglePlantEnv(EnvBase):
         seed: int = 0,
         dims: Optional[Union[str, Sequence[int]]] = None,
         obs_mode: Literal["dict", "flat"] = "dict",
+        obs_version: Literal["v1", "v2", "v3"] = DEFAULT_OBS_VERSION,
+        require_capabilities: Sequence[str] = (),
         reward_mode: Literal["huber", "cost", "outside"] = "huber",
         horizon: int = HORIZON,
         device: Union[str, torch.device] = "cpu",
@@ -190,6 +193,10 @@ class SinglePlantEnv(EnvBase):
         if reward_mode not in ("huber", "cost", "outside"):
             raise ValueError(f"reward_mode must be 'huber', 'cost', or 'outside', got {reward_mode!r}")
 
+        self.obs_profile = get_obs_profile(obs_version)
+        require_obs_capabilities(self.obs_profile, require_capabilities)
+        self.obs_version: Literal["v1", "v2", "v3"] = self.obs_profile.version
+        self.obs_capabilities: dict[str, bool] = dict(self.obs_profile.capabilities)
         self.env_id = env_id
         self.units: Literal["normalized", "physical"] = units
         self.seed = int(seed)
@@ -225,9 +232,16 @@ class SinglePlantEnv(EnvBase):
                 self.ncv, self.nmv = d4[0], d4[1]
 
         if self.obs_mode == "flat":
-            self.observation_space = Box(-np.inf, np.inf, (flat_obs_dim(self.ncv, self.nmv),), np.float32)
+            self.observation_space = Box(
+                -np.inf,
+                np.inf,
+                (flat_obs_dim(self.ncv, self.nmv, obs_version=self.obs_version),),
+                np.float32,
+            )
         else:
-            self.observation_space = make_obs_dict_space(self.ncv, self.nmv, batch_size=None)
+            self.observation_space = make_obs_dict_space(
+                self.ncv, self.nmv, batch_size=None, obs_version=self.obs_version
+            )
         self.action_space = Box(-1.0, 1.0, (self.nmv,), np.float32)
 
         self.batch: Optional[ProcessBatch] = None
@@ -270,13 +284,20 @@ class SinglePlantEnv(EnvBase):
 
     def _format_obs(self, k_obs: int) -> Union[dict[str, np.ndarray], np.ndarray]:
         assert self.batch is not None and self.state is not None
-        obs_t = observe(self.batch, self.state, k_obs, units=self.units, unpaired=self.unpaired)
+        obs_t = observe(
+            self.batch,
+            self.state,
+            k_obs,
+            units=self.units,
+            unpaired=self.unpaired,
+            obs_version=self.obs_version,
+        )
         obs_np: dict[str, np.ndarray] = {}
         for key, val in obs_t.items():
             arr = val[0].detach().cpu().numpy().astype(np.float32, copy=False)
             obs_np[key] = arr
         if self.obs_mode == "flat":
-            flat, _ = flatten_obs(obs_np, batched=False)
+            flat, _ = flatten_obs(obs_np, batched=False, obs_version=self.obs_version)
             return flat
         return obs_np
 
@@ -320,6 +341,8 @@ class SinglePlantEnv(EnvBase):
             mv_mask=self._mv_mask_np,
             cv_mask=self._cv_mask_np,
             units=self.units,
+            obs_version=self.obs_version,
+            obs_capabilities=dict(self.obs_capabilities),
         )
         return self._format_obs(0), info
 

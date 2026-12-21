@@ -1,10 +1,15 @@
 """Public observation protocol and multi-rate cascade scheduling (zero hard torch dependency)."""
 
 from hflash.protocol.obs import (
+    DEFAULT_OBS_VERSION,
     OBS_KEYS,
+    OBS_KEYS_V2,
+    OBS_KEYS_V3,
+    OBS_PROFILES,
     SCHEDULE_MAX_EVENTS,
     VALID_SCHEDULE_STATUSES,
     Obs,
+    ObsProfile,
     PublicSpec,
     ScheduleEvent,
     ScheduleLedger,
@@ -12,18 +17,25 @@ from hflash.protocol.obs import (
     apply_unpaired,
     build_obs,
     encode_public_schedule,
+    get_obs_profile,
     make_spec,
     permute_action,
+    require_obs_capabilities,
     stamp_coord_frame_ids,
     unpermute_action,
 )
 from hflash.protocol.cascade import ROOM, Pair, Tiers, narrow
 
 __all__ = [
+    "DEFAULT_OBS_VERSION",
     "OBS_KEYS",
+    "OBS_KEYS_V2",
+    "OBS_KEYS_V3",
+    "OBS_PROFILES",
     "SCHEDULE_MAX_EVENTS",
     "VALID_SCHEDULE_STATUSES",
     "Obs",
+    "ObsProfile",
     "PublicSpec",
     "ROOM",
     "Pair",
@@ -34,9 +46,11 @@ __all__ = [
     "apply_unpaired",
     "build_obs",
     "encode_public_schedule",
+    "get_obs_profile",
     "make_spec",
     "narrow",
     "permute_action",
+    "require_obs_capabilities",
     "stamp_coord_frame_ids",
     "unpermute_action",
 ]

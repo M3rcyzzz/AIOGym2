@@ -9,7 +9,7 @@ from hflash.core.limits import command_bounds
 from hflash.core.linear_kernel import compute_phi, compute_y_true, step_linear
 from hflash.core.rng import _SALT_UNI, rand_stateless, step_noise_stateless
 from hflash.core.types import ProcessBatch, SimState, StepOut
-from hflash.protocol.obs import Obs, build_obs, unpermute_action
+from hflash.protocol.obs import DEFAULT_OBS_VERSION, Obs, build_obs, get_obs_profile, unpermute_action
 
 
 @torch.no_grad()
@@ -177,14 +177,16 @@ def observe(
     unpaired: bool = False,
     *,
     apply_phys_map: bool = True,
+    obs_version: Literal["v1", "v2", "v3"] = DEFAULT_OBS_VERSION,
 ) -> Obs:
     """Construct the semantic public observation `Obs` at decision `k`.
 
-    Applies `batch.blind` (DV masking), `unpaired` (`pairing=0, gain_sign=0`),
-    `batch.row_perm` / `batch.mv_perm` (CV/MV slot permutations), and when
-    `units == "physical"` and `apply_phys_map=True`, maps mechanistic batches
-    carrying `batch.meta["phys_map"]` into true engineering units.
+    Locks returned keys strictly to `obs_version` (`'v1'` 26 keys, `'v2'` 28 keys with
+    `cv_lo_active`/`cv_hi_active`, `'v3'` 34 keys adding fixed actuator-feedback and
+    limit-conflict slots with explicit validity masks) so observation schema never varies
+    across peers, resets, permutations, or constraint-activation ticks (#520).
     """
+    profile = get_obs_profile(obs_version)
     c = batch.c
     t = batch.task(batch.seg_at(k), k)
     rowm = c["rowm"] * (1.0 - c["dvr"]) if batch.blind else c["rowm"]
@@ -199,14 +201,18 @@ def observe(
     mv_prev_ach_known_pub: Optional[torch.Tensor] = None
     mv_lim_conflict_pub: Optional[torch.Tensor] = None
     cap = batch.cap
+    lim_conflict_eff = torch.zeros_like(state.u)
     if cap is not None:
         cap_on = cap.active_at(k)
         nar = cap_on & cap.narrow_lim[:, None]
         if bool(nar.any()):
             u_lo_pub, u_hi_pub, lim_conflict = command_bounds(u_lo_pub, u_hi_pub, cap, nar, nar)
             if bool(lim_conflict.any()):
-                mv_lim_conflict_pub = (lim_conflict & nar).to(state.u.dtype) * c["mvm"]
-        if bool(cap.expose_obs.any()):
+                lim_conflict_eff = (lim_conflict & nar).to(state.u.dtype) * c["mvm"]
+    if profile.supports("mv_lim_conflict"):
+        mv_lim_conflict_pub = lim_conflict_eff
+    if profile.supports("mv_feedback"):
+        if cap is not None and bool(cap.expose_obs.any()):
             exp_m = cap.expose_obs[:, None]
             mv_ach_pub = torch.where(exp_m, state.xv, state.u)
             pxv = state.prev_xv if state.prev_xv is not None else state.xv
@@ -215,18 +221,38 @@ def observe(
             mv_sat_pub = torch.where(exp_m, raw_sat, torch.zeros_like(state.u))
             mv_ach_known_pub = exp_m.expand_as(state.u).to(state.u.dtype) * c["mvm"]
             mv_prev_ach_known_pub = mv_ach_known_pub if k > 0 else torch.zeros_like(mv_ach_known_pub)
-    trk_b = c["trk"] > 0
-    zon_b = c["zon"] > 0
-    lo_act_pub = (
-        t["lo_active"]
-        if "lo_active" in t
-        else torch.where(trk_b, torch.ones_like(t["lo"]), torch.where(zon_b, (t["lo"] > -5e5).to(t["lo"].dtype), torch.zeros_like(t["lo"])))
-    )
-    hi_act_pub = (
-        t["hi_active"]
-        if "hi_active" in t
-        else torch.where(trk_b, torch.ones_like(t["hi"]), torch.where(zon_b, (t["hi"] < 5e5).to(t["hi"].dtype), torch.zeros_like(t["hi"])))
-    )
+        else:
+            # Fixed schema slots with explicit known=0 masks (uses public commanded `u`/`prev_u`,
+            # NEVER hidden `xv`/`mv_sat`, so unexposed units remain 100% peer-independent & leak-free).
+            mv_ach_pub = state.u
+            mv_prev_ach_pub = state.prev_u
+            mv_sat_pub = torch.zeros_like(state.u)
+            mv_ach_known_pub = torch.zeros_like(state.u)
+            mv_prev_ach_known_pub = torch.zeros_like(state.u)
+
+    lo_act_pub: Optional[torch.Tensor] = None
+    hi_act_pub: Optional[torch.Tensor] = None
+    if profile.supports("bound_active"):
+        trk_b = c["trk"] > 0
+        zon_b = c["zon"] > 0
+        lo_act_pub = (
+            t["lo_active"]
+            if "lo_active" in t
+            else torch.where(
+                trk_b,
+                torch.ones_like(t["lo"]),
+                torch.where(zon_b, (t["lo"] > -5e5).to(t["lo"].dtype), torch.zeros_like(t["lo"])),
+            )
+        )
+        hi_act_pub = (
+            t["hi_active"]
+            if "hi_active" in t
+            else torch.where(
+                trk_b,
+                torch.ones_like(t["hi"]),
+                torch.where(zon_b, (t["hi"] < 5e5).to(t["hi"].dtype), torch.zeros_like(t["hi"])),
+            )
+        )
     obs = build_obs(
         y=state.y,
         prev_y=state.prev_y,

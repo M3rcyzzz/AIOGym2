@@ -288,8 +288,20 @@ class Rng:
         return torch.where(self.u(*shape) < 0.5, -1.0, 1.0).to(self.dtype)
 
     def cat(self, m: int, probs: Sequence[float], *more: int) -> torch.Tensor:
-        c = torch.tensor(probs, dtype=self.dtype, device=self.dev).cumsum(0)
-        return torch.searchsorted(c / c[-1], self.u(m, *more).contiguous(), right=True).clamp_max(len(probs) - 1)
+        if len(probs) == 0:
+            raise ValueError("Rng.cat requires non-empty probs")
+        vals: list[float] = []
+        for p in probs:
+            if isinstance(p, bool):
+                raise ValueError(f"Rng.cat weights must be numeric, got bool {p!r}")
+            pf = float(p)
+            if not math.isfinite(pf) or pf < 0.0:
+                raise ValueError(f"Rng.cat weights must be finite and >= 0, got {p!r}")
+            vals.append(pf)
+        if sum(vals) <= 0.0:
+            raise ValueError(f"Rng.cat weights must sum to > 0, got {list(probs)!r}")
+        c = torch.tensor(vals, dtype=self.dtype, device=self.dev).cumsum(0)
+        return torch.searchsorted(c / c[-1], self.u(m, *more).contiguous(), right=True).clamp_max(len(vals) - 1)
 
     def cat_rows(self, probs: torch.Tensor) -> torch.Tensor:
         c = probs.to(self.dev, self.dtype).cumsum(-1)
