@@ -70,9 +70,11 @@ class Channel:
             raise ValueError(f"Channel requires explicit positive finite `step`: {self!r}")
         eff_center = 0.5 * (float(self.lo) + float(self.hi)) if self.center is None else float(self.center)
         eff_half = 0.5 * (float(self.hi) - float(self.lo)) if self.half is None else float(self.half)
+        eff_quantum = 0.0 if self.quantum is None else float(self.quantum)
         object.__setattr__(self, "center", eff_center)
         object.__setattr__(self, "half", eff_half)
         object.__setattr__(self, "step", float(self.step))
+        object.__setattr__(self, "quantum", eff_quantum)
         xs = (
             self.lo,
             self.hi,

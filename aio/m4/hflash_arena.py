@@ -34,10 +34,17 @@ from hflash.bench.suites import (
     MECH_HELDOUT_FAMILIES,
     MECH_INDUSTRIAL_FAMILIES,
 )
+from hflash.core.limits import command_bounds
 from hflash.core.step import observe as hflash_observe
 from hflash.core.step import reset as hflash_reset
 from hflash.core.step import step as hflash_step
-from hflash.core.types import ProcessBatch, SimState
+from hflash.core.types import (
+    BIG as HFLASH_BIG,
+    HORIZON as HFLASH_HORIZON,
+    NSEG as HFLASH_NSEG,
+    ProcessBatch,
+    SimState,
+)
 from hflash.envs.single_env import ENV_ALIASES, resolve_env_id
 from hflash.plants.compositional_mech import (
     COMPOSITIONAL_MECH_FAMILIES,
@@ -49,9 +56,14 @@ from hflash.plants.compositional_mech import (
 )
 from hflash.plants.mech_builder import build_mech
 from hflash.plants.pretrain_suite import PRETRAIN_PLANTS
+from hflash.plants.prior import EVENT_REGIME_NAMES as HFLASH_EVENT_REGIME_NAMES
 from hflash.plants.prior import FAMILIES as HFLASH_LINEAR_FAMILIES
 from hflash.plants.prior import MIXTURES as HFLASH_LINEAR_NAMED_MIXTURES
 from hflash.plants.prior import Menu as HflashMenu
+from hflash.plants.prior import (
+    _summarize_cap_fault_schedule_meta,
+    reanchor_fault_spec_five_regime,
+)
 from hflash.plants.prior import build as build_linear
 from hflash.plants.registry import get_plant, list_plants
 
@@ -394,6 +406,17 @@ def verify_training_catalog_coverage(
 _BAND_TO_FIELD: float = 0.25
 _HUBER_DELTA: float = 0.85
 
+SHADOW_MECHANISM_GROUPS: tuple[str, ...] = (
+    "inner_loop_cap",
+    "faults",
+    "mech_drift",
+    "cold_start",
+    "quiet",
+    "comp_networks",
+)
+SHADOW_RECOVERY_STREAK_MIN: int = 8
+SHADOW_RECOVERY_ERR_THRESH: float = 1.5
+
 
 def _huber_sq(x: torch.Tensor, delta: float = _HUBER_DELTA) -> torch.Tensor:
     """Quadratic up to `delta`, linear beyond `delta` (exact x^2 inside `|x| <= delta`)."""
@@ -648,6 +671,25 @@ class HflashPretrainArena:
             fast_train=True,
             **drift_kw,
         )
+        if (not self.quiet) and self._batch.faults is not None and bool(self._batch.faults.active.any()):
+            re_fs, flt_reg = reanchor_fault_spec_five_regime(
+                self._batch.faults,
+                seed=self.seed,
+                anchor_tick=self.w,
+                rollout_horizon=self.steps,
+            )
+            self._batch = self._batch.with_faults(re_fs if bool(re_fs.active.any()) else None)
+            self._batch.meta["event_schedule"] = _summarize_cap_fault_schedule_meta(
+                self.b,
+                anchor_tick=self.w,
+                rollout_horizon=self.steps,
+                episode_horizon=max(HFLASH_HORIZON, total_horizon + 32),
+                phase_mode="five_regime",
+                cap_spec=self._batch.cap,
+                fault_spec=self._batch.faults,
+                cap_regime=None,
+                fault_regime=flt_reg,
+            )
         self._init_from_batch()
 
     def _init_from_batch(self) -> None:
@@ -723,6 +765,494 @@ class HflashPretrainArena:
         self.last_max_viol = z_b.clone()
         self.last_any_viol = torch.zeros(self.b, device=out_dev, dtype=torch.bool)
         self.last_econ_cost = z_b.clone()
+        self._init_shadow_event_tracking()
+
+    def _shadow_execution_fidelity(self) -> str:
+        """Execution fidelity tag for #558 Stage-1 shadow dynamic event coverage."""
+        return "exact_ode_inner_loop"
+
+    def _init_shadow_event_tracking(self) -> None:
+        """Initialize vectorized Stage-1 shadow dynamic event trackers on `self._sim_dev` (#558)."""
+        sim_dev = self._sim_dev
+        n_b = int(self.b)
+        W = int(self.w)
+        H_plan = int(self.steps)
+
+        self._sh_pre_dead = self.pre_dead_mask.to(device=sim_dev, dtype=torch.bool).clone()
+        z_bool = torch.zeros(n_b, device=sim_dev, dtype=torch.bool)
+        z_long = torch.zeros(n_b, device=sim_dev, dtype=torch.long)
+
+        sched_meta = self._batch.meta.get("event_schedule")
+        has_sched = isinstance(sched_meta, Mapping)
+
+        cap = self._batch.cap
+        if cap is not None:
+            ca = cap.active.to(device=sim_dev, dtype=torch.bool)
+            ck = cap.k0.to(device=sim_dev, dtype=torch.long)
+            cd = cap.dur.to(device=sim_dev, dtype=torch.long)
+            cap_sched = ca.any(dim=1)
+            cap_k0 = torch.where(ca, ck, torch.full_like(ck, HFLASH_BIG)).amin(dim=1)
+            cap_end = torch.where(ca, ck + cd, torch.full_like(ck, -1)).amax(dim=1)
+        else:
+            cap_sched = z_bool.clone()
+            cap_k0 = torch.full((n_b,), HFLASH_BIG, device=sim_dev, dtype=torch.long)
+            cap_end = torch.full((n_b,), -1, device=sim_dev, dtype=torch.long)
+
+        if has_sched and isinstance(sched_meta.get("cap_regime"), torch.Tensor) and int(sched_meta["cap_regime"].shape[0]) == n_b:
+            cap_reg = sched_meta["cap_regime"].to(device=sim_dev, dtype=torch.int16).clone()
+        else:
+            cap_reg = torch.full((n_b,), -1, device=sim_dev, dtype=torch.int16)
+            if cap is not None:
+                c_hist = cap_sched & (cap_end <= W)
+                c_str = cap_sched & (cap_k0 < W) & (cap_end > W)
+                c_rel = cap_sched & (cap_k0 >= W) & (cap_end < W + H_plan)
+                c_sus = cap_sched & (cap_k0 >= W) & (cap_end >= W + H_plan)
+                cap_reg = torch.where(c_hist, torch.zeros_like(cap_reg), cap_reg)
+                cap_reg = torch.where(c_str, torch.ones_like(cap_reg), cap_reg)
+                cap_reg = torch.where(c_rel, torch.full_like(cap_reg, 2), cap_reg)
+                cap_reg = torch.where(c_sus, torch.full_like(cap_reg, 3), cap_reg)
+
+        flt = self._batch.faults
+        if flt is not None and flt.n_slots > 0:
+            fa = flt.active.to(device=sim_dev, dtype=torch.bool)
+            fk = flt.k0.to(device=sim_dev, dtype=torch.long)
+            fd = flt.dur.to(device=sim_dev, dtype=torch.long)
+            flt_sched = fa.any(dim=1)
+            flt_k0 = torch.where(fa, fk, torch.full_like(fk, HFLASH_BIG)).amin(dim=1)
+            flt_end = torch.where(fa, fk + fd, torch.full_like(fk, -1)).amax(dim=1)
+        else:
+            flt_sched = z_bool.clone()
+            flt_k0 = torch.full((n_b,), HFLASH_BIG, device=sim_dev, dtype=torch.long)
+            flt_end = torch.full((n_b,), -1, device=sim_dev, dtype=torch.long)
+
+        if has_sched and isinstance(sched_meta.get("fault_regime"), torch.Tensor) and int(sched_meta["fault_regime"].shape[0]) == n_b:
+            flt_reg = sched_meta["fault_regime"].to(device=sim_dev, dtype=torch.int16).clone()
+        else:
+            flt_reg = torch.full((n_b,), -1, device=sim_dev, dtype=torch.int16)
+            if flt is not None and flt.n_slots > 0:
+                f_hist = flt_sched & (flt_end <= W)
+                f_str = flt_sched & (flt_k0 < W) & (flt_end > W)
+                f_rel = flt_sched & (flt_k0 >= W) & (flt_end < W + H_plan)
+                f_sus = flt_sched & (flt_k0 >= W) & (flt_end >= W + H_plan)
+                flt_reg = torch.where(f_hist, torch.zeros_like(flt_reg), flt_reg)
+                flt_reg = torch.where(f_str, torch.ones_like(flt_reg), flt_reg)
+                flt_reg = torch.where(f_rel, torch.full_like(flt_reg, 2), flt_reg)
+                flt_reg = torch.where(f_sus, torch.full_like(flt_reg, 3), flt_reg)
+
+        self._sh_cap_sched = cap_sched
+        self._sh_cap_regime = cap_reg
+        self._sh_cap_k0 = cap_k0
+        self._sh_cap_end = cap_end
+        self._sh_flt_sched = flt_sched
+        self._sh_flt_regime = flt_reg
+        self._sh_flt_k0 = flt_k0
+        self._sh_flt_end = flt_end
+
+        self._sh_ever_live_step = z_bool.clone()
+        self._sh_ever_writable = z_bool.clone()
+        self._sh_ever_infeasible = z_bool.clone()
+        self._sh_ever_proc_trip = z_bool.clone()
+        self._sh_ever_num_fail = z_bool.clone()
+
+        self._sh_cap_triggered = z_bool.clone()
+        self._sh_cap_writable = z_bool.clone()
+        self._sh_cap_infeasible = z_bool.clone()
+        self._sh_cap_obs_release = z_bool.clone()
+        self._sh_cap_rec_streak = z_long.clone()
+        self._sh_cap_rec_max_streak = z_long.clone()
+
+        self._sh_flt_triggered = z_bool.clone()
+        self._sh_flt_writable = z_bool.clone()
+        self._sh_flt_infeasible = z_bool.clone()
+        self._sh_flt_obs_release = z_bool.clone()
+        self._sh_flt_rec_streak = z_long.clone()
+        self._sh_flt_rec_max_streak = z_long.clone()
+
+    @torch.no_grad()
+    def _update_shadow_event_tracking(
+        self,
+        *,
+        k: int,
+        task_cur: Mapping[str, torch.Tensor],
+        new_st: SimState,
+        out: Any,
+        trk_mask: torch.Tensor,
+        zon_mask: torch.Tensor,
+        n_ctrl: torch.Tensor,
+        mob_sim: torch.Tensor,
+        dead_sim: torch.Tensor,
+        dead_next: torch.Tensor,
+        new_proc_trip: torch.Tensor,
+        new_num_fail: torch.Tensor,
+    ) -> None:
+        """Pure vectorized on-device update of Stage-1 shadow dynamic event counters (ZERO GPU sync)."""
+        alive_pre = ~dead_sim
+        alive_post = ~dead_next
+        has_writable = (mob_sim > 0.5).any(dim=1)
+        W = int(self.w)
+
+        cap = self._batch.cap
+        if cap is not None:
+            cap_on_ch = cap.active_at(k)
+            cap_on_u = cap_on_ch.any(dim=1)
+            nar = cap_on_ch & cap.narrow_lim[:, None]
+            _, _, lim_conf_ch = command_bounds(task_cur["ulo"], task_cur["uhi"], cap, nar, nar)
+            lim_conf_now = (lim_conf_ch & nar).any(dim=1)
+        else:
+            cap_on_ch = None
+            cap_on_u = None
+            lim_conf_now = torch.zeros_like(alive_pre)
+
+        infeas_now = lim_conf_now | (~has_writable)
+        self._sh_ever_live_step = self._sh_ever_live_step | alive_pre
+        self._sh_ever_writable = self._sh_ever_writable | (alive_pre & has_writable)
+        self._sh_ever_infeasible = self._sh_ever_infeasible | (alive_pre & infeas_now)
+        self._sh_ever_proc_trip = self._sh_ever_proc_trip | new_proc_trip
+        self._sh_ever_num_fail = self._sh_ever_num_fail | new_num_fail
+
+        mean_norm_err = (
+            (out.erc.abs().to(torch.float32) * trk_mask + out.viol.abs().to(torch.float32) * zon_mask).sum(dim=1)
+            / n_ctrl
+        )
+        in_spec_now = alive_post & (
+            torch.nan_to_num(mean_norm_err, nan=1e9, posinf=1e9, neginf=1e9) <= SHADOW_RECOVERY_ERR_THRESH
+        )
+
+        if cap is not None and cap_on_ch is not None and cap_on_u is not None:
+            mv_sat_t = new_st.mv_sat if new_st.mv_sat is not None else torch.zeros_like(new_st.u)
+            c_hi = cap.cap_hi.to(dtype=new_st.u.dtype)
+            c_lo = cap.cap_lo.to(dtype=new_st.u.dtype)
+            clamped_ch = cap_on_ch & (
+                (mv_sat_t.abs() > 0.5)
+                | ((new_st.ua >= c_hi - 1e-4) & (c_hi < 0.999))
+                | ((new_st.ua <= c_lo + 1e-4) & (c_lo > 0.001))
+                | ((new_st.u >= c_hi - 1e-4) & (c_hi < 0.999))
+                | ((new_st.u <= c_lo + 1e-4) & (c_lo > 0.001))
+            )
+            self._sh_cap_triggered = self._sh_cap_triggered | (clamped_ch.any(dim=1) & alive_pre)
+            self._sh_cap_writable = self._sh_cap_writable | (cap_on_u & alive_pre & has_writable)
+            self._sh_cap_infeasible = self._sh_cap_infeasible | (cap_on_u & alive_pre & infeas_now)
+
+            cap_rel_tick = self._sh_cap_sched & (~self._sh_pre_dead) & (self._sh_cap_end > W) & (k == self._sh_cap_end)
+            self._sh_cap_obs_release = self._sh_cap_obs_release | (cap_rel_tick & alive_post)
+            post_rel_c = self._sh_cap_obs_release & (k >= self._sh_cap_end)
+            next_st_c = torch.where(post_rel_c & in_spec_now, self._sh_cap_rec_streak + 1, torch.zeros_like(self._sh_cap_rec_streak))
+            self._sh_cap_rec_streak = torch.where(post_rel_c, next_st_c, self._sh_cap_rec_streak)
+            self._sh_cap_rec_max_streak = torch.maximum(self._sh_cap_rec_max_streak, self._sh_cap_rec_streak)
+
+        flt = self._batch.faults
+        if flt is not None and flt.n_slots > 0:
+            flt_on_slot = flt.active & (k >= flt.k0) & (k < flt.k0 + flt.dur)
+            flt_on_u = flt_on_slot.any(dim=1)
+            self._sh_flt_triggered = self._sh_flt_triggered | (flt_on_u & alive_pre)
+            self._sh_flt_writable = self._sh_flt_writable | (flt_on_u & alive_pre & has_writable)
+            self._sh_flt_infeasible = self._sh_flt_infeasible | (flt_on_u & alive_pre & infeas_now)
+
+            flt_rel_tick = self._sh_flt_sched & (~self._sh_pre_dead) & (self._sh_flt_end > W) & (k == self._sh_flt_end)
+            self._sh_flt_obs_release = self._sh_flt_obs_release | (flt_rel_tick & alive_post)
+            post_rel_f = self._sh_flt_obs_release & (k >= self._sh_flt_end)
+            next_st_f = torch.where(post_rel_f & in_spec_now, self._sh_flt_rec_streak + 1, torch.zeros_like(self._sh_flt_rec_streak))
+            self._sh_flt_rec_streak = torch.where(post_rel_f, next_st_f, self._sh_flt_rec_streak)
+            self._sh_flt_rec_max_streak = torch.maximum(self._sh_flt_rec_max_streak, self._sh_flt_rec_streak)
+
+    @torch.no_grad()
+    def shadow_event_coverage(
+        self,
+        *,
+        updated_mask: Optional[torch.Tensor] = None,
+    ) -> dict[str, Any]:
+        """Reduce vectorized Stage-1 shadow dynamic event coverage ONCE at episode end (#558).
+
+        Never fabricates `0` for structurally unavailable or unobserved sub-signals — marks
+        them explicitly as `"unknown"` instead.
+        """
+        n_traj = int(self.b) * int(self.groups)
+        W = int(self.w)
+        t_ran = int(self.time)
+        h_eval = t_ran if t_ran > 0 else int(self.steps)
+        end_tick = W + h_eval
+        fidelity = self._shadow_execution_fidelity()
+
+        upd_cpu: Optional[torch.Tensor] = None
+        if updated_mask is not None:
+            u_t = updated_mask.detach().cpu() if isinstance(updated_mask, torch.Tensor) else torch.as_tensor(updated_mask)
+            u_t = u_t.reshape(-1).bool()
+            if int(u_t.numel()) != n_traj:
+                raise ValueError(f"updated_mask must have {n_traj} elements, got {int(u_t.numel())}")
+            upd_cpu = u_t
+
+        pre_dead = self._sh_pre_dead.detach().cpu().bool()
+        alive_handover_all = ~pre_dead
+        dead_final = self.dead.detach().cpu().bool()
+        ever_live = self._sh_ever_live_step.detach().cpu().bool()
+        ever_writ = self._sh_ever_writable.detach().cpu().bool()
+        ever_infeas = self._sh_ever_infeasible.detach().cpu().bool()
+        ever_trip = self._sh_ever_proc_trip.detach().cpu().bool()
+        ever_nfail = self._sh_ever_num_fail.detach().cpu().bool()
+
+        def _cnt(mask: torch.Tensor) -> int:
+            return int(mask.sum().item())
+
+        def _phase_dict(reg_cpu: torch.Tensor) -> dict[str, int]:
+            return {
+                nm: int((reg_cpu == idx).sum().item())
+                for idx, nm in enumerate(HFLASH_EVENT_REGIME_NAMES)
+            }
+
+        def _build_episodic_group(
+            *,
+            sched: torch.Tensor,
+            reg: torch.Tensor,
+            overlap: torch.Tensor,
+            ev_end: torch.Tensor,
+            trig: torch.Tensor,
+            writ: torch.Tensor,
+            infeas: torch.Tensor,
+            obs_rel: torch.Tensor,
+            max_streak: torch.Tensor,
+        ) -> dict[str, Any]:
+            gen_n = _cnt(sched)
+            ha = sched & alive_handover_all
+            ov = ha & overlap
+            if gen_n == 0:
+                fb_zero = dict(terminated_trip=0, infeasible=0, numerical_fail=0, short_window_unobserved=0)
+                return dict(
+                    execution_fidelity=fidelity,
+                    generated=0,
+                    handover_alive=0,
+                    time_overlap=0,
+                    triggered=0,
+                    writable=0,
+                    entered_update=(0 if upd_cpu is not None else "unknown"),
+                    observed_release=0,
+                    sustained_recovery=0,
+                    terminated_trip=0,
+                    infeasible=0,
+                    numerical_fail=0,
+                    short_window_unobserved=0,
+                    failure_breakdown=fb_zero,
+                    phase_counts=_phase_dict(reg),
+                )
+            if t_ran <= 0:
+                fb_unk = dict(
+                    terminated_trip="unknown",
+                    infeasible="unknown",
+                    numerical_fail="unknown",
+                    short_window_unobserved="unknown",
+                )
+                return dict(
+                    execution_fidelity=fidelity,
+                    generated=gen_n,
+                    handover_alive=_cnt(ha),
+                    time_overlap=_cnt(ov),
+                    triggered="unknown",
+                    writable="unknown",
+                    entered_update="unknown",
+                    observed_release="unknown",
+                    sustained_recovery="unknown",
+                    terminated_trip="unknown",
+                    infeasible="unknown",
+                    numerical_fail="unknown",
+                    short_window_unobserved="unknown",
+                    failure_breakdown=fb_unk,
+                    phase_counts=_phase_dict(reg),
+                )
+
+            trip_m = ov & ever_trip
+            nfail_m = ov & ever_nfail
+            infeas_m = ov & infeas
+            rem_ticks = end_tick - ev_end
+            short_unobs_m = ov & (~trip_m) & (~nfail_m) & (~dead_final) & (
+                (ev_end >= end_tick) | (rem_ticks < SHADOW_RECOVERY_STREAK_MIN)
+            )
+            obs_rel_m = ov & obs_rel
+            # Sustained recovery NEVER conflates observed_release, short_window_unobserved, or tripped units!
+            sust_rec_m = (
+                obs_rel_m
+                & (~dead_final)
+                & (~trip_m)
+                & (~nfail_m)
+                & (~short_unobs_m)
+                & (rem_ticks >= SHADOW_RECOVERY_STREAK_MIN)
+                & (max_streak >= SHADOW_RECOVERY_STREAK_MIN)
+            )
+            ent_upd: Any = _cnt(ov & ever_live & upd_cpu) if upd_cpu is not None else "unknown"
+            t_trip = _cnt(trip_m)
+            t_inf = _cnt(infeas_m)
+            t_nfail = _cnt(nfail_m)
+            t_short = _cnt(short_unobs_m)
+            return dict(
+                execution_fidelity=fidelity,
+                generated=gen_n,
+                handover_alive=_cnt(ha),
+                time_overlap=_cnt(ov),
+                triggered=_cnt(ov & trig),
+                writable=_cnt(ov & writ),
+                entered_update=ent_upd,
+                observed_release=_cnt(obs_rel_m),
+                sustained_recovery=_cnt(sust_rec_m),
+                terminated_trip=t_trip,
+                infeasible=t_inf,
+                numerical_fail=t_nfail,
+                short_window_unobserved=t_short,
+                failure_breakdown=dict(
+                    terminated_trip=t_trip,
+                    infeasible=t_inf,
+                    numerical_fail=t_nfail,
+                    short_window_unobserved=t_short,
+                ),
+                phase_counts=_phase_dict(reg),
+            )
+
+        def _build_regime_group(member_mask: torch.Tensor) -> dict[str, Any]:
+            gen_n = _cnt(member_mask)
+            ha = member_mask & alive_handover_all
+            if gen_n == 0:
+                fb_z: dict[str, Any] = dict(
+                    terminated_trip=0,
+                    infeasible=0,
+                    numerical_fail=0,
+                    short_window_unobserved="unknown",
+                )
+                return dict(
+                    execution_fidelity=fidelity,
+                    generated=0,
+                    handover_alive=0,
+                    time_overlap=0,
+                    triggered=0,
+                    writable=0,
+                    entered_update=(0 if upd_cpu is not None else "unknown"),
+                    observed_release="unknown",
+                    sustained_recovery="unknown",
+                    terminated_trip=0,
+                    infeasible=0,
+                    numerical_fail=0,
+                    short_window_unobserved="unknown",
+                    failure_breakdown=fb_z,
+                    phase_counts="unknown",
+                )
+            if t_ran <= 0:
+                fb_u: dict[str, Any] = dict(
+                    terminated_trip="unknown",
+                    infeasible="unknown",
+                    numerical_fail="unknown",
+                    short_window_unobserved="unknown",
+                )
+                return dict(
+                    execution_fidelity=fidelity,
+                    generated=gen_n,
+                    handover_alive=_cnt(ha),
+                    time_overlap=_cnt(ha),
+                    triggered="unknown",
+                    writable="unknown",
+                    entered_update="unknown",
+                    observed_release="unknown",
+                    sustained_recovery="unknown",
+                    terminated_trip="unknown",
+                    infeasible="unknown",
+                    numerical_fail="unknown",
+                    short_window_unobserved="unknown",
+                    failure_breakdown=fb_u,
+                    phase_counts="unknown",
+                )
+            t_trip = _cnt(ha & ever_trip)
+            t_inf = _cnt(ha & ever_infeas)
+            t_nfail = _cnt(ha & ever_nfail)
+            ent_upd: Any = _cnt(ha & ever_live & upd_cpu) if upd_cpu is not None else "unknown"
+            return dict(
+                execution_fidelity=fidelity,
+                generated=gen_n,
+                handover_alive=_cnt(ha),
+                time_overlap=_cnt(ha),
+                triggered=_cnt(ha & ever_live),
+                writable=_cnt(ha & ever_writ),
+                entered_update=ent_upd,
+                observed_release="unknown",
+                sustained_recovery="unknown",
+                terminated_trip=t_trip,
+                infeasible=t_inf,
+                numerical_fail=t_nfail,
+                short_window_unobserved="unknown",
+                failure_breakdown=dict(
+                    terminated_trip=t_trip,
+                    infeasible=t_inf,
+                    numerical_fail=t_nfail,
+                    short_window_unobserved="unknown",
+                ),
+                phase_counts="unknown",
+            )
+
+        # 1. inner_loop_cap
+        cap = self._batch.cap
+        cap_sched = self._sh_cap_sched.detach().cpu().bool()
+        if cap is not None:
+            ca_c = cap.active.detach().cpu().bool()
+            ck_c = cap.k0.detach().cpu().long()
+            cd_c = cap.dur.detach().cpu().long()
+            cap_ov = (ca_c & (ck_c < end_tick) & ((ck_c + cd_c) > W)).any(dim=1)
+        else:
+            cap_ov = torch.zeros(n_traj, dtype=torch.bool)
+        cap_group = _build_episodic_group(
+            sched=cap_sched,
+            reg=self._sh_cap_regime.detach().cpu(),
+            overlap=cap_ov,
+            ev_end=self._sh_cap_end.detach().cpu().long(),
+            trig=self._sh_cap_triggered.detach().cpu().bool(),
+            writ=self._sh_cap_writable.detach().cpu().bool(),
+            infeas=self._sh_cap_infeasible.detach().cpu().bool(),
+            obs_rel=self._sh_cap_obs_release.detach().cpu().bool(),
+            max_streak=self._sh_cap_rec_max_streak.detach().cpu().long(),
+        )
+
+        # 2. faults
+        flt = self._batch.faults
+        flt_sched = self._sh_flt_sched.detach().cpu().bool()
+        if flt is not None and flt.n_slots > 0:
+            fa_c = flt.active.detach().cpu().bool()
+            fk_c = flt.k0.detach().cpu().long()
+            fd_c = flt.dur.detach().cpu().long()
+            flt_ov = (fa_c & (fk_c < end_tick) & ((fk_c + fd_c) > W)).any(dim=1)
+        else:
+            flt_ov = torch.zeros(n_traj, dtype=torch.bool)
+        flt_group = _build_episodic_group(
+            sched=flt_sched,
+            reg=self._sh_flt_regime.detach().cpu(),
+            overlap=flt_ov,
+            ev_end=self._sh_flt_end.detach().cpu().long(),
+            trig=self._sh_flt_triggered.detach().cpu().bool(),
+            writ=self._sh_flt_writable.detach().cpu().bool(),
+            infeas=self._sh_flt_infeasible.detach().cpu().bool(),
+            obs_rel=self._sh_flt_obs_release.detach().cpu().bool(),
+            max_streak=self._sh_flt_rec_max_streak.detach().cpu().long(),
+        )
+
+        # 3-6. Non-episodic mechanism/regime groups (mech_drift, cold_start, quiet, comp_networks)
+        ones_b = torch.ones(n_traj, dtype=torch.bool)
+        zeros_b = torch.zeros(n_traj, dtype=torch.bool)
+        is_mech_drift = bool(getattr(self, "industrial_drift", False)) and (not bool(getattr(self, "quiet", False)))
+        is_cold = (self.history_kind == "cold_start")
+        is_quiet = bool(getattr(self, "quiet", False)) or (self.history_kind == "quiet")
+        is_comp = isinstance(self, HflashCompositionalArena)
+
+        return dict(
+            schema="m4-shadow-event-coverage/v1",
+            arena_class=type(self).__name__,
+            execution_fidelity=fidelity,
+            n_base_units=int(self.b),
+            groups=int(self.groups),
+            n_trajectories=n_traj,
+            anchor_tick=W,
+            rollout_steps=t_ran,
+            planned_steps=int(self.steps),
+            by_mechanism_group=dict(
+                inner_loop_cap=cap_group,
+                faults=flt_group,
+                mech_drift=_build_regime_group(ones_b if is_mech_drift else zeros_b),
+                cold_start=_build_regime_group(ones_b if is_cold else zeros_b),
+                quiet=_build_regime_group(ones_b if is_quiet else zeros_b),
+                comp_networks=_build_regime_group(ones_b if is_comp else zeros_b),
+            ),
+        )
 
     def realized_unit_identities(self) -> list[str]:
         """Return actual per-base-unit realized catalog identity (length `self.b`)."""
@@ -1455,6 +1985,32 @@ class HflashPretrainArena:
             "_mv_slew_nom0",
             "_mv_pos_f0",
             "_mv_norm_init",
+            "_sh_pre_dead",
+            "_sh_cap_sched",
+            "_sh_cap_regime",
+            "_sh_cap_k0",
+            "_sh_cap_end",
+            "_sh_flt_sched",
+            "_sh_flt_regime",
+            "_sh_flt_k0",
+            "_sh_flt_end",
+            "_sh_ever_live_step",
+            "_sh_ever_writable",
+            "_sh_ever_infeasible",
+            "_sh_ever_proc_trip",
+            "_sh_ever_num_fail",
+            "_sh_cap_triggered",
+            "_sh_cap_writable",
+            "_sh_cap_infeasible",
+            "_sh_cap_obs_release",
+            "_sh_cap_rec_streak",
+            "_sh_cap_rec_max_streak",
+            "_sh_flt_triggered",
+            "_sh_flt_writable",
+            "_sh_flt_infeasible",
+            "_sh_flt_obs_release",
+            "_sh_flt_rec_streak",
+            "_sh_flt_rec_max_streak",
         }
         pin_for_cuda = (out_dev.type == "cuda" or sim_dev.type == "cuda") and torch.cuda.is_available()
         for name, val in list(vars(self).items()):
@@ -1560,6 +2116,21 @@ class HflashPretrainArena:
         new_num_fail = num_fail_now & (~dead_sim)
         new_proc_trip = (out.trip.to(torch.bool) & (~num_fail_now)) & (~dead_sim)
         dead_next = dead_sim | bad
+
+        self._update_shadow_event_tracking(
+            k=self._sim_k - 1,
+            task_cur=task_cur,
+            new_st=new_st,
+            out=out,
+            trk_mask=trk_mask,
+            zon_mask=zon_mask,
+            n_ctrl=n_ctrl,
+            mob_sim=mob_sim,
+            dead_sim=dead_sim,
+            dead_next=dead_next,
+            new_proc_trip=new_proc_trip,
+            new_num_fail=new_num_fail,
+        )
 
         raw_op = torch.nan_to_num(loss * active, nan=0.0, posinf=0.0, neginf=0.0).clamp_min(0.0)
         post_ev = 0.5 * newtrip.to(f32) + 3.0 * dead_next.to(f32)
@@ -1822,6 +2393,7 @@ class HflashLinearArena(HflashPretrainArena):
         menu: Optional[HflashMenu] = None,
         exclude_families: Sequence[str] = (),
         allow_eval_seed: bool = False,
+        event_phase_mode: Optional[str] = None,
     ) -> None:
         if not allow_eval_seed and not (0 <= int(seed) < HFLASH_LINEAR_TRAIN_SEED_MAX):
             raise ValueError(
@@ -1938,8 +2510,12 @@ class HflashLinearArena(HflashPretrainArena):
         nseg_use = (
             int(nseg)
             if nseg is not None
-            else (1 if self.quiet else min(10, max(6, total_horizon // 60 + 2)))
+            else (1 if self.quiet else min(HFLASH_NSEG, max(6, total_horizon // 55 + 2)))
         )
+        eff_phase_mode = ("legacy" if self.quiet else "five_regime") if event_phase_mode is None else str(event_phase_mode)
+        self.linear_meta["event_phase_mode"] = eff_phase_mode
+        self.linear_meta["event_anchor_tick"] = (None if self.quiet else int(self.w))
+        self.linear_meta["episode_horizon"] = (None if self.quiet else max(HFLASH_HORIZON, total_horizon + 32))
 
         self._batch = build_linear(
             self.b,
@@ -1959,8 +2535,15 @@ class HflashLinearArena(HflashPretrainArena):
             iz_p=iz_use,
             family_opts=family_opts,
             dv_sens_delay_max=int(dv_sens_delay_max),
+            episode_horizon=(None if self.quiet else max(HFLASH_HORIZON, total_horizon + 32)),
+            event_anchor_tick=(None if self.quiet else self.w),
+            event_rollout_horizon=(None if self.quiet else self.steps),
+            event_phase_mode=eff_phase_mode,
         )
         self._init_from_batch()
+
+    def _shadow_execution_fidelity(self) -> str:
+        return "approx_first_order"
 
     def realized_unit_identities(self) -> list[str]:
         """Return actual per-base-unit realized Hflash linear family identity from `self._batch.family_id`."""
@@ -2102,7 +2685,29 @@ class HflashCompositionalArena(HflashPretrainArena):
             fast_train=True,
             **drift_kw,
         )
+        if (not self.quiet) and self._batch.faults is not None and bool(self._batch.faults.active.any()):
+            re_fs, flt_reg = reanchor_fault_spec_five_regime(
+                self._batch.faults,
+                seed=self.seed,
+                anchor_tick=self.w,
+                rollout_horizon=self.steps,
+            )
+            self._batch = self._batch.with_faults(re_fs if bool(re_fs.active.any()) else None)
+            self._batch.meta["event_schedule"] = _summarize_cap_fault_schedule_meta(
+                self.b,
+                anchor_tick=self.w,
+                rollout_horizon=self.steps,
+                episode_horizon=max(HFLASH_HORIZON, total_horizon + 32),
+                phase_mode="five_regime",
+                cap_spec=self._batch.cap,
+                fault_spec=self._batch.faults,
+                cap_regime=None,
+                fault_regime=flt_reg,
+            )
         self._init_from_batch()
+
+    def _shadow_execution_fidelity(self) -> str:
+        return "exact_ode_inner_loop"
 
     def realized_unit_identities(self) -> list[str]:
         return [f"comp_mech:{self.comp_family}:{self.topology}:z{self.n_zones}"] * int(self.b)
@@ -2112,6 +2717,130 @@ class HflashCompositionalArena(HflashPretrainArena):
 
 
 HflashMechArena = HflashPretrainArena
+
+
+@torch.no_grad()
+def counterfactual_no_event_check(
+    batch: ProcessBatch,
+    *,
+    event_kind: Literal["auto", "cap", "fault", "both"] = "auto",
+    start_tick: int = 0,
+    steps: int = 96,
+    calm: bool = False,
+    guard_mode: Literal["adaptive", "adaptive_fast", "static_guarded", "fixed"] = "adaptive_fast",
+    initial_state: Optional[SimState] = None,
+    action_fn: Optional[Callable[[SimState, int], torch.Tensor]] = None,
+) -> dict[str, Any]:
+    """Deterministic matched-seed counterfactual check verifying that toggling an active
+    `CapSpec`/`FaultSpec` changes achieved MV (`xv`/`u`) or CV (`y`/`yt`) trajectories (#558).
+
+    Both branches share identical initial state, plant parameters, and stateless SplitMix64
+    exogenous disturbances/noise at every decision tick `k`.
+    """
+    if event_kind not in ("auto", "cap", "fault", "both"):
+        raise ValueError(f"event_kind must be 'auto', 'cap', 'fault', or 'both', got {event_kind!r}")
+    if int(steps) < 1 or int(start_tick) < 0:
+        raise ValueError(f"Require start_tick >= 0 and steps >= 1, got start_tick={start_tick}, steps={steps}")
+
+    has_cap = batch.cap is not None and bool(batch.cap.active.any().item())
+    has_flt = batch.faults is not None and batch.faults.n_slots > 0 and bool(batch.faults.active.any().item())
+
+    toggle_cap = (event_kind in ("cap", "both")) or (event_kind == "auto" and has_cap)
+    toggle_flt = (event_kind in ("fault", "both")) or (event_kind == "auto" and has_flt)
+    if toggle_cap and toggle_flt:
+        resolved_kind = "both"
+    elif toggle_cap:
+        resolved_kind = "cap"
+    elif toggle_flt:
+        resolved_kind = "fault"
+    else:
+        resolved_kind = "none"
+
+    batch_no_ev = batch
+    if toggle_cap:
+        batch_no_ev = batch_no_ev.with_cap(None)
+    if toggle_flt:
+        batch_no_ev = batch_no_ev.with_faults(None)
+
+    dev = batch.device
+    dt = batch.dtype
+    n = int(batch.n)
+    nmv = int(batch.nmv)
+    t0 = int(start_tick)
+    h = int(steps)
+    t_end = t0 + h
+
+    overlap_mask = torch.zeros(n, dtype=torch.bool, device=dev)
+    if toggle_cap and batch.cap is not None:
+        c_ov = (batch.cap.active & (batch.cap.k0 < t_end) & ((batch.cap.k0 + batch.cap.dur) > t0)).any(dim=1)
+        overlap_mask = overlap_mask | c_ov
+    if toggle_flt and batch.faults is not None and batch.faults.n_slots > 0:
+        f_ov = (batch.faults.active & (batch.faults.k0 < t_end) & ((batch.faults.k0 + batch.faults.dur) > t0)).any(dim=1)
+        overlap_mask = overlap_mask | f_ov
+
+    if initial_state is not None:
+        st_ev = initial_state.clone()
+        st_no = initial_state.clone()
+        k_begin = t0
+    else:
+        st_ev = hflash_reset(batch, calm=calm)
+        st_no = hflash_reset(batch_no_ev, calm=calm)
+        k_begin = 0
+
+    mvm = batch.c["mvm"].to(device=dev, dtype=dt)
+    slew_nom = batch.c["slew"].to(device=dev, dtype=dt).clamp_min(1e-6)
+    un_nom = batch.start["un"].to(device=dev, dtype=dt)
+    j_phase = torch.arange(nmv, device=dev, dtype=dt)[None, :]
+
+    unit_mv_delta = torch.zeros(n, device=dev, dtype=torch.float32)
+    unit_u_delta = torch.zeros(n, device=dev, dtype=torch.float32)
+    unit_cv_delta = torch.zeros(n, device=dev, dtype=torch.float32)
+    unit_yt_delta = torch.zeros(n, device=dev, dtype=torch.float32)
+
+    for k in range(k_begin, t_end):
+        if k < t0:
+            # Gentle nominal-holding warmup using identical pre-window command on both branches.
+            act_k = ((un_nom - st_no.u) / slew_nom).clamp(-0.5, 0.5) * mvm
+        elif action_fn is not None:
+            act_k = action_fn(st_ev, k).to(device=dev, dtype=dt)
+        else:
+            # Deterministic smooth excitation probe so stick/slew_degrade & inner-loop caps all manifest cleanly.
+            phase = torch.full((1, 1), 0.35 * float(k - t0 + 1), device=dev, dtype=dt) + 0.7 * j_phase
+            act_k = (0.25 * torch.sin(phase)).expand(n, nmv) * mvm
+
+        st_ev, _ = hflash_step(batch, st_ev, act_k, k, guard_mode=guard_mode, calm=calm, unpermute=False)
+        st_no, _ = hflash_step(batch_no_ev, st_no, act_k, k, guard_mode=guard_mode, calm=calm, unpermute=False)
+
+        if k >= t0:
+            d_xv = (st_ev.xv - st_no.xv).abs().to(torch.float32).amax(dim=1)
+            d_u = (st_ev.u - st_no.u).abs().to(torch.float32).amax(dim=1)
+            d_y = (st_ev.y - st_no.y).abs().to(torch.float32).amax(dim=1)
+            d_yt = (st_ev.yt - st_no.yt).abs().to(torch.float32).amax(dim=1)
+            unit_mv_delta = torch.maximum(unit_mv_delta, torch.nan_to_num(d_xv, nan=0.0))
+            unit_u_delta = torch.maximum(unit_u_delta, torch.nan_to_num(d_u, nan=0.0))
+            unit_cv_delta = torch.maximum(unit_cv_delta, torch.nan_to_num(d_y, nan=0.0))
+            unit_yt_delta = torch.maximum(unit_yt_delta, torch.nan_to_num(d_yt, nan=0.0))
+
+    max_mv_delta = float(unit_mv_delta.max().item()) if n > 0 else 0.0
+    max_u_delta = float(unit_u_delta.max().item()) if n > 0 else 0.0
+    max_cv_delta = float(unit_cv_delta.max().item()) if n > 0 else 0.0
+    max_yt_delta = float(unit_yt_delta.max().item()) if n > 0 else 0.0
+    unit_changed = (unit_mv_delta > 0.0) | (unit_cv_delta > 0.0) | (unit_yt_delta > 0.0)
+
+    return dict(
+        event_kind=resolved_kind,
+        start_tick=t0,
+        steps=h,
+        n_units=n,
+        n_event_overlapping=int(overlap_mask.sum().item()),
+        n_units_changed=int(unit_changed.sum().item()),
+        n_overlapping_changed=int((overlap_mask & unit_changed).sum().item()),
+        max_abs_mv_delta=max_mv_delta,
+        max_abs_u_delta=max_u_delta,
+        max_abs_cv_delta=max_cv_delta,
+        max_abs_yt_delta=max_yt_delta,
+        passed=bool(max_mv_delta > 0.0 or max_cv_delta > 0.0 or max_yt_delta > 0.0),
+    )
 
 
 __all__ = [
@@ -2133,7 +2862,11 @@ __all__ = [
     "HFLASH_LINEAR_FAMILIES",
     "HFLASH_LINEAR_MIXTURES",
     "HFLASH_LINEAR_TRAIN_SEED_MAX",
+    "SHADOW_MECHANISM_GROUPS",
+    "SHADOW_RECOVERY_ERR_THRESH",
+    "SHADOW_RECOVERY_STREAK_MIN",
     "build_hflash_catalog_manifest",
+    "counterfactual_no_event_check",
     "verify_training_catalog_coverage",
     "sample_random_linear_menu",
     "sample_random_mech_drift",
