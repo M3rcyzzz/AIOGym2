@@ -3620,6 +3620,39 @@ def test_issue_502_503_mimo_handover_diag_and_wired_prior_summary(tmp_path: Path
     assert p_lm.command == "linear-mimo-handover-diag" and p_lm.dims == "18x8"
 
 
+def test_issue_514_horizon_truncation_audit_contract() -> None:
+    """#514: horizon_truncation_audit runs shared-prefix Hold/policy/noisy continuations across
+    scalar and bounded_lex objectives with delay/authority/order-change strata and CLI parser support."""
+    from aio.m4.bench_suite import build_parser
+    from aio.m4.eval_envs import horizon_truncation_audit
+
+    torch.manual_seed(514)
+    cfg = M4Config(size="tiny", window=16, patch=8, refresh=8, fast=5, archive=0, work_order_input=True, bound_active_input=True)
+    net = DirectPolicy(cfg).eval()
+    res = horizon_truncation_audit(
+        net,
+        base_steps=16,
+        extend_steps=8,
+        dims=(12, 5),
+        n_tickets=1,
+        b=2,
+        groups=2,
+        sigma=0.14,
+        device="cpu",
+    )
+    assert res["audit_version"] == "m4-horizon-truncation-audit-v1"
+    assert res["base_steps"] == 16 and res["extend_steps"] == 8
+    for mode in ("scalar", "bounded_lex"):
+        for arm in ("Hold", "policy", "noisy"):
+            sec = res["arms"][mode][arm]
+            assert "all_live_incl_fail" in sec and "all_alive_only" in sec and "strata" in sec
+            for sk in ("low_delay(<=4)", "mid_delay(4-10]", "high_delay(>10)", "full_auth", "partial_auth", "steady_order", "near_order_change"):
+                assert sk in sec["strata"]
+    p_ht = build_parser().parse_args(["horizon-truncation-audit", "--actor", "dummy.pt", "--base-steps", "192", "--extend-steps", "64"])
+    assert p_ht.command == "horizon-truncation-audit" and p_ht.base_steps == 192 and p_ht.extend_steps == 64
+
+
+
 
 
 

@@ -8533,6 +8533,258 @@ def linear_mimo_handover_diagnostic(
     )
 
 
+@torch.no_grad()
+def horizon_truncation_audit(
+    net: Any,
+    *,
+    base_steps: int = 128,
+    extend_steps: int = 64,
+    dims: tuple[int, int] = (12, 5),
+    n_tickets: int = 12,
+    b: int = 12,
+    groups: int = 4,
+    sigma: float = 0.14,
+    seed: int = 871,
+    iters: int = 12000,
+    mix_profile: str = "v45_ablate_10",
+    device: Any = "cpu",
+    amp: bool = False,
+) -> dict[str, Any]:
+    """Measure RLOO finite-horizon truncation bias on shared-prefix branch continuations (#514).
+
+    Rolls out `groups` noisy sibling branches for `base_steps` on `n_tickets` Hflash linear
+    tickets of shape `dims`, then extends the EXACT same post-window physical states, queues,
+    and exogenous disturbances by `extend_steps` under three continuations (`Hold`, `policy`,
+    and `noisy`), keeping true terminations and stratifying by dead-time delay, MV authority,
+    and near-order-change across both `scalar` and `bounded_lex` objectives.
+    """
+    import copy
+    from aio.m4.arena import build_env, sample_ticket
+    from aio.m4.rl import advantages, amp_telemetry, objective_episode_costs, roll
+
+    cfg = net.cfg
+    h_base = int(base_steps)
+    h_ext = int(extend_steps)
+    ref = int(cfg.refresh)
+    if h_base <= 0 or h_ext <= 0 or (h_base % ref) != 0 or (h_ext % ref) != 0:
+        raise ValueError(f"base_steps={h_base} and extend_steps={h_ext} must be positive multiples of refresh={ref}")
+    nc, nm = int(dims[0]), int(dims[1])
+    b_n = int(b)
+    g_n = int(groups)
+    if b_n < 1 or g_n < 2:
+        raise ValueError(f"Expected b >= 1 and groups >= 2, got b={b_n}, groups={g_n}")
+
+    dev = torch.device(device)
+    amp_flag = bool(amp and dev.type == "cuda")
+    net = net.to(dev).eval()
+
+    tickets: list[int] = []
+    for stp in range(1, max(int(iters), 1) + 1):
+        d_t, _ = sample_ticket(int(seed), stp, int(iters), "mixed", str(mix_profile))
+        if d_t.get("family") == "hflash_linear" and int(d_t.get("c", -1)) == nc and int(d_t.get("m", -1)) == nm:
+            tickets.append(stp)
+            if len(tickets) >= int(n_tickets):
+                break
+    if not tickets:
+        raise ValueError(f"No hflash_linear {nc}x{nm} tickets found in mix_profile={mix_profile!r}")
+
+    def _concat_roll(ep: dict[str, Any], tail: dict[str, Any]) -> dict[str, Any]:
+        out = dict(ep)
+        for k_f in ("scores", "cost_parts", "spec_band", "events", "ok", "noise", "cmd", "mu"):
+            out[k_f] = torch.cat([ep[k_f], tail[k_f]], dim=1)
+        return out
+
+    def _strata(env_post: Any, ep: dict[str, Any]) -> list[dict[str, Any]]:
+        batch = env_post._batch
+        k0 = int(env_post._sim_k) - h_base
+        k_lo = max(k0, k0 + h_base - min(32, h_base))
+        k_hi = k0 + h_base + h_ext
+        par0 = batch.params(batch.seg_at(k0))
+        dead_t = par0["dead"][::g_n].detach().cpu().float() if "dead" in par0 else torch.zeros((b_n, 1, 1))
+        max_delay = dead_t.reshape(b_n, -1).amax(dim=1).tolist()
+        trk = batch.c["trk"][::g_n].detach().cpu() > 0
+        zon = batch.c["zon"][::g_n].detach().cpu() > 0
+
+        def _sig(k_t: int) -> torch.Tensor:
+            tk = batch.task(batch.seg_at(k_t), k_t)
+            return torch.cat(
+                (
+                    tk["tgt"][::g_n].detach().cpu() * trk,
+                    tk["lo"][::g_n].detach().cpu() * zon,
+                    tk["hi"][::g_n].detach().cpu() * zon,
+                ),
+                dim=1,
+            )
+
+        sig_ref = _sig(k_lo)
+        order_changed = [False] * b_n
+        for k_t in range(k_lo + 1, k_hi):
+            diff_u = (_sig(k_t) - sig_ref).abs().amax(dim=1) > 1e-6
+            for r_i in range(b_n):
+                if bool(diff_u[r_i]):
+                    order_changed[r_i] = True
+
+        mvm = batch.c["mvm"][::g_n].detach().cpu() > 0.5
+        if batch.mv_perm is not None:
+            mvm = mvm.gather(1, batch.mv_perm[::g_n].detach().cpu())
+        ok_tail = ep["ok"].detach().cpu().view(b_n, g_n, h_base, -1)[:, :, max(0, h_base - min(32, h_base)) :, :]
+        rows_s: list[dict[str, Any]] = []
+        for r_i in range(b_n):
+            d_val = float(max_delay[r_i])
+            d_bin = "low_delay(<=4)" if d_val <= 4.0 else ("mid_delay(4-10]" if d_val <= 10.0 else "high_delay(>10)")
+            act_m = mvm[r_i]
+            full_auth = bool(ok_tail[r_i, :, :, act_m].all().item()) if bool(act_m.any()) else False
+            rows_s.append(
+                dict(
+                    max_delay=round(d_val, 3),
+                    delay_bin=d_bin,
+                    partial_auth=(not full_auth),
+                    near_order_change=order_changed[r_i],
+                )
+            )
+        return rows_s
+
+    records: list[dict[str, Any]] = []
+    for stp in tickets:
+        desc, act_seed = sample_ticket(int(seed), stp, int(iters), "mixed", str(mix_profile))
+        env = build_env(cfg, desc, b_n, h_base + h_ext, dev, archive_k=0)
+        ep = roll(net, env, h_base, g_n, act_seed, float(sigma), amp=amp_flag)
+        env.hist = ep["tape"][:, -int(cfg.window) - 1 :].clone()
+        strata_u = _strata(env, ep)
+
+        for arm in ("Hold", "policy", "noisy"):
+            q_env = copy.deepcopy(env)
+            tail = roll(
+                net,
+                q_env,
+                h_ext,
+                1,
+                act_seed + 11,
+                float(sigma) if arm == "noisy" else 0.0,
+                amp=amp_flag,
+                baseline=(lambda e_, _k: torch.zeros_like(e_.mob)) if arm == "Hold" else None,
+            )
+            full = _concat_roll(ep, tail)
+            live0 = ep["started_live"].detach().cpu().view(b_n, g_n).all(-1)
+            dead_base = (ep["events"].detach().cpu()[..., :2].sum(-1) > 0.5).view(b_n, g_n, h_base).any(-1)
+            dead_tail = (tail["events"].detach().cpu()[..., :2].sum(-1) > 0.5).view(b_n, g_n, h_ext).any(-1)
+            new_fail_tail = (~dead_base) & dead_tail
+            all_alive_full = live0 & (~(dead_base | dead_tail)).all(-1)
+            spec_f = full["spec_band"].detach().cpu().float()[..., 1].view(b_n, g_n, h_base + h_ext).mean(-1)
+            cmd_f = full["cmd"].detach().cpu().float().abs().sum(-1).view(b_n, g_n, h_base + h_ext).sum(-1)
+
+            s0 = h_base // 2
+            s1 = max(s0, h_base - 32)
+            s2 = max(s1, h_base - 16)
+            bins = ((0, s0), (s0, s1), (s1, s2), (s2, h_base))
+
+            for mode in ("scalar", "bounded_lex"):
+                j_base = objective_episode_costs(ep, objective_mode=mode).detach().cpu().reshape(b_n, g_n).double()
+                k_full = objective_episode_costs(full, objective_mode=mode).detach().cpu().reshape(b_n, g_n).double()
+                aa = advantages(ep, objective_mode=mode)[:, :h_base].detach().cpu().view(b_n, g_n, h_base)
+                bb = advantages(full, objective_mode=mode)[:, :h_base].detach().cpu().view(b_n, g_n, h_base)
+                ok_g = ep["ok"].detach().cpu().view(b_n, g_n, h_base, -1).bool().any(-1)
+                for r_i in range(b_n):
+                    f_m = (aa[r_i] * bb[r_i] < 0) & (aa[r_i].abs() > 1e-6) & (bb[r_i].abs() > 1e-6)
+                    flips = [
+                        (
+                            int((f_m[:, lo:hi] & ok_g[r_i, :, lo:hi]).sum().item()),
+                            int(ok_g[r_i, :, lo:hi].sum().item()),
+                        )
+                        for lo, hi in bins
+                    ]
+                    best_m = j_base[r_i] <= j_base[r_i].min() + 1e-6
+                    pick_idx = int(torch.where(best_m)[0][0].item())
+                    opt_idx = int(k_full[r_i].argmin().item())
+                    gap = float(k_full[r_i][best_m].min().item() - k_full[r_i].min().item())
+                    min_k = float(k_full[r_i].min().item())
+                    records.append(
+                        dict(
+                            ticket=stp,
+                            row=r_i,
+                            arm=arm,
+                            mode=mode,
+                            live0=bool(live0[r_i]),
+                            alive_full=bool(all_alive_full[r_i]),
+                            any_new_fail_tail=bool(new_fail_tail[r_i].any()),
+                            pick_failed_tail=bool(new_fail_tail[r_i, pick_idx]),
+                            gap=gap,
+                            min_k=min_k,
+                            rel_gap=gap / max(1e-6, min_k),
+                            flipped=gap > 1e-6,
+                            flips=flips,
+                            travel_diff=float(cmd_f[r_i, pick_idx] - cmd_f[r_i, opt_idx]),
+                            spec_diff=float(spec_f[r_i, pick_idx] - spec_f[r_i, opt_idx]),
+                            **strata_u[r_i],
+                        )
+                    )
+
+    def _agg(sub: list[dict[str, Any]]) -> dict[str, Any]:
+        if not sub:
+            return {"n": 0}
+        n_s = len(sub)
+        n_flip = sum(1 for x in sub if x["flipped"])
+        sum_gap = sum(x["gap"] for x in sub)
+        sum_mink = sum(x["min_k"] for x in sub)
+        return dict(
+            n=n_s,
+            n_flip=n_flip,
+            flip_pct=round(100.0 * n_flip / n_s, 2),
+            regret_pct=round(100.0 * sum_gap / max(1e-9, sum_mink), 3),
+            gt_1pct=sum(1 for x in sub if x["rel_gap"] > 0.01),
+            gt_5pct=sum(1 for x in sub if x["rel_gap"] > 0.05),
+            gt_10pct=sum(1 for x in sub if x["rel_gap"] > 0.10),
+            new_fail_tail=sum(1 for x in sub if x["any_new_fail_tail"]),
+            pick_failed_tail=sum(1 for x in sub if x["pick_failed_tail"]),
+            mean_travel_diff=round(sum(x["travel_diff"] for x in sub) / n_s, 4),
+            mean_spec_diff=round(sum(x["spec_diff"] for x in sub) / n_s, 4),
+            adv_flip_bins=[
+                dict(
+                    flips=sum(x["flips"][bi][0] for x in sub),
+                    total=sum(x["flips"][bi][1] for x in sub),
+                    pct=round(100.0 * sum(x["flips"][bi][0] for x in sub) / max(1, sum(x["flips"][bi][1] for x in sub)), 2),
+                )
+                for bi in range(4)
+            ],
+        )
+
+    arms_out: dict[str, Any] = {}
+    for mode in ("scalar", "bounded_lex"):
+        arms_out[mode] = {}
+        for arm in ("Hold", "policy", "noisy"):
+            live_all = [x for x in records if x["mode"] == mode and x["arm"] == arm and x["live0"]]
+            alive_ok = [x for x in live_all if x["alive_full"]]
+            arms_out[mode][arm] = dict(
+                all_live_incl_fail=_agg(live_all),
+                all_alive_only=_agg(alive_ok),
+                strata={
+                    "low_delay(<=4)": _agg([x for x in live_all if x["delay_bin"] == "low_delay(<=4)"]),
+                    "mid_delay(4-10]": _agg([x for x in live_all if x["delay_bin"] == "mid_delay(4-10]"]),
+                    "high_delay(>10)": _agg([x for x in live_all if x["delay_bin"] == "high_delay(>10)"]),
+                    "full_auth": _agg([x for x in live_all if not x["partial_auth"]]),
+                    "partial_auth": _agg([x for x in live_all if x["partial_auth"]]),
+                    "steady_order": _agg([x for x in live_all if not x["near_order_change"]]),
+                    "near_order_change": _agg([x for x in live_all if x["near_order_change"]]),
+                },
+            )
+
+    return dict(
+        audit_version="m4-horizon-truncation-audit-v1",
+        base_steps=h_base,
+        extend_steps=h_ext,
+        dims=[nc, nm],
+        b=b_n,
+        groups=g_n,
+        sigma=float(sigma),
+        seed=int(seed),
+        mix_profile=str(mix_profile),
+        tickets=tickets,
+        precision=amp_telemetry(amp_flag, dev),
+        arms=arms_out,
+    )
+
+
+
 
 
 

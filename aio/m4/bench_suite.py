@@ -5511,6 +5511,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_lm.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     p_lm.add_argument("--fp32", action="store_true")
     p_lm.add_argument("--threads", type=int, default=1)
+
+    # 17) horizon-truncation-audit (#514 shared-prefix continuation truncation diagnostic)
+    p_ht = sub.add_parser(
+        "horizon-truncation-audit",
+        help="Run #514 RLOO finite-horizon truncation diagnostic on shared-prefix +extend_steps continuations.",
+    )
+    p_ht.add_argument("--actor", required=True, help="Frozen M.4 checkpoint path.")
+    p_ht.add_argument("--base-steps", type=int, default=128)
+    p_ht.add_argument("--extend-steps", type=int, default=64)
+    p_ht.add_argument("--dims", default="12x5")
+    p_ht.add_argument("--n-tickets", type=int, default=12)
+    p_ht.add_argument("--b", type=int, default=12)
+    p_ht.add_argument("--groups", type=int, default=4)
+    p_ht.add_argument("--sigma", type=float, default=0.14)
+    p_ht.add_argument("--seed", type=int, default=871)
+    p_ht.add_argument("--mix-profile", default="v45_ablate_10")
+    p_ht.add_argument("--out", default="", help="Optional output JSON path.")
+    p_ht.add_argument("--device", choices=("auto", "cpu", "cuda", "mps"), default="auto")
+    p_ht.add_argument("--fp32", action="store_true")
+    p_ht.add_argument("--threads", type=int, default=1)
     return ap
 
 
@@ -5760,6 +5780,38 @@ def run_linear_mimo_handover_diag_cmd(args: argparse.Namespace) -> dict[str, Any
     return res
 
 
+def run_horizon_truncation_audit_cmd(args: argparse.Namespace) -> dict[str, Any]:
+    """CLI handler for `python -m aio.m4.bench_suite horizon-truncation-audit` (#514)."""
+    from aio.m4.eval_envs import horizon_truncation_audit
+
+    if int(args.threads) > 0:
+        torch.set_num_threads(int(args.threads))
+    dev = ("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device
+    amp = bool(dev == "cuda" and (not args.fp32) and torch.cuda.is_bf16_supported())
+    net = load_m4_actor(args.actor, device=dev).eval()
+    c_s, m_s = str(args.dims).lower().split("x", 1)
+    res = horizon_truncation_audit(
+        net,
+        base_steps=int(args.base_steps),
+        extend_steps=int(args.extend_steps),
+        dims=(int(c_s), int(m_s)),
+        n_tickets=int(args.n_tickets),
+        b=int(args.b),
+        groups=int(args.groups),
+        sigma=float(args.sigma),
+        seed=int(args.seed),
+        mix_profile=str(args.mix_profile),
+        device=dev,
+        amp=amp,
+    )
+    if str(args.out).strip():
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(res, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    print(json.dumps(res, indent=2, allow_nan=False), flush=True)
+    return res
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == "compare-update":
@@ -5794,6 +5846,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         run_thermal_priority_conflict_audit_cmd(args)
     elif args.command == "linear-mimo-handover-diag":
         run_linear_mimo_handover_diag_cmd(args)
+    elif args.command == "horizon-truncation-audit":
+        run_horizon_truncation_audit_cmd(args)
     else:
         raise ValueError(f"Unknown command: {args.command}")
     return 0
