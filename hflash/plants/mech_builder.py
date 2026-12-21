@@ -16,7 +16,7 @@ import json
 import math
 import pathlib
 import weakref
-from typing import Any, Literal, Mapping, Optional, Sequence, Union
+from typing import Any, Callable, Literal, Mapping, Optional, Sequence, Union
 
 import numpy as np
 import torch
@@ -38,7 +38,7 @@ from hflash.core.types import (
 )
 from hflash.engine.solver import Mech, Plant, one
 from hflash.plants import prior as PR
-from hflash.plants.registry import get_plant, pool
+from hflash.plants.registry import get_plant, pool, resolve_plants
 
 F = torch.float64
 TINT: float = 100.0
@@ -1977,6 +1977,8 @@ def thaw_mech(
     device: Union[str, torch.device] = "cpu",
     include_contrib: bool = True,
     verify_fingerprint: bool = True,
+    plant_registry: Optional[Mapping[str, Union[Callable[[], Plant], Plant]]] = None,
+    allow_registry_override: bool = False,
 ) -> Union[ProcessBatch, list[ProcessBatch]]:
     """Load a frozen mechanistic archive, verify compiled-table SHA-1 fingerprints, and rebuild `ProcessBatch`."""
     dev = torch.device(device)
@@ -1986,13 +1988,19 @@ def thaw_mech(
         if header.get("format") != "hflash-mech-v1":
             raise ValueError(f"Unsupported frozen mech archive format: {header.get('format')!r}")
 
-        # Rebuild & SHA-1 verify every referenced Plant once
+        # Rebuild & SHA-1 verify every referenced Plant once via shared resolver (#526)
         fps_expected: dict[str, str] = header["plant_fingerprints"]
         plant_map: dict[str, Plant] = {}
         if fps_expected:
             names_sorted = sorted(fps_expected.keys())
-            built = pool(names_sorted, include_contrib=include_contrib)
-            for pname, pobj in zip(names_sorted, built):
+            resolved_map = resolve_plants(
+                names_sorted,
+                plant_registry=plant_registry,
+                include_contrib=include_contrib,
+                allow_override=allow_registry_override,
+            )
+            for pname in names_sorted:
+                pobj = resolved_map[pname]
                 if verify_fingerprint:
                     actual = plant_fingerprint(pobj)
                     if actual != fps_expected[pname]:

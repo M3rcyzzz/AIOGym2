@@ -19,7 +19,7 @@ instances are constructed lazily on demand and cached in `pool()`.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Callable, Literal, Optional, Sequence
+from typing import Callable, Literal, Mapping, Optional, Sequence, Union
 
 from hflash.engine.solver import Plant
 from hflash.plants.contrib_suite import CONTRIB_META, CONTRIB_PLANTS
@@ -318,6 +318,75 @@ def pool(
     return out
 
 
+def resolve_plants(
+    names: Sequence[str],
+    *,
+    plant_registry: Optional[Mapping[str, Union[Callable[[], Plant], Plant]]] = None,
+    include_contrib: bool = True,
+    allow_override: bool = False,
+) -> dict[str, Plant]:
+    """Resolve mechanistic plant names against built-in `REGISTRY` and per-call `plant_registry` (#526).
+
+    Invariants:
+      - `plant_registry` applies ONLY to this call (NEVER mutates global `REGISTRY` or `_PLANT_CACHE`).
+      - Each external factory is invoked at most once per distinct requested plant name.
+      - Name collision between `plant_registry` and built-in `REGISTRY` raises `ValueError` unless
+        `allow_override=True`, naming the exact ambiguous plant(s).
+      - Unknown plant names raise `KeyError` identifying the missing plant name.
+      - Built-in `contrib_suite` plants require `include_contrib=True`.
+    """
+    ext: dict[str, Union[Callable[[], Plant], Plant]] = (
+        {str(k): v for k, v in plant_registry.items()} if plant_registry is not None else {}
+    )
+    if ext and not allow_override:
+        collisions = sorted(name for name in ext if name in REGISTRY)
+        if collisions:
+            raise ValueError(
+                f"Ambiguous plant name(s) in plant_registry collide with built-in REGISTRY: {collisions}. "
+                "Rename external plants or pass allow_registry_override=True explicitly (#526)."
+            )
+
+    resolved: dict[str, Plant] = {}
+    for raw_name in names:
+        pname = str(raw_name)
+        if pname in resolved:
+            continue
+        if pname in ext:
+            entry = ext[pname]
+            if isinstance(entry, Plant):
+                obj = entry
+            elif callable(entry):
+                obj = entry()
+            else:
+                raise TypeError(
+                    f"plant_registry[{pname!r}] must be a callable returning a Plant (or a Plant), "
+                    f"got {type(entry).__name__}"
+                )
+            if not isinstance(obj, Plant):
+                raise TypeError(
+                    f"plant_registry[{pname!r}]() returned {type(obj).__name__}, expected hflash.engine.solver.Plant"
+                )
+            if obj.name != pname:
+                raise ValueError(
+                    f"plant_registry[{pname!r}] returned Plant with mismatched name {obj.name!r} (#526)"
+                )
+            resolved[pname] = obj
+            continue
+        if pname in REGISTRY:
+            info = get_plant(pname, include_contrib=include_contrib)
+            if info.name not in _PLANT_CACHE:
+                _PLANT_CACHE[info.name] = info.builder()
+            resolved[pname] = _PLANT_CACHE[info.name]
+            continue
+        reg_hint = (
+            f" or plant_registry (provided keys: {sorted(ext.keys())})"
+            if ext
+            else " (pass plant_registry={name: factory} to load external plants)"
+        )
+        raise KeyError(f"Unknown mechanistic plant {pname!r}: not found in built-in REGISTRY{reg_hint}")
+    return resolved
+
+
 __all__ = [
     "PlantInfo",
     "REGISTRY",
@@ -327,4 +396,5 @@ __all__ = [
     "get_plant",
     "list_plants",
     "pool",
+    "resolve_plants",
 ]

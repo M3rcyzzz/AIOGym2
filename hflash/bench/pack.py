@@ -18,7 +18,7 @@ import os
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Callable, Optional, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence, Union
 
 import numpy as np
 import torch
@@ -301,25 +301,22 @@ def freeze_pack(
     p.parent.mkdir(parents=True, exist_ok=True)
     has_mech = any(len(b.mech_groups) > 0 for b in batch_list)
 
-    # Delegate to mech_builder.freeze_mech if available and explicitly requested for pure mech packs
+    # Delegate to mech_builder.freeze_mech when requested for mechanistic packs (never silently switch format on error; #526)
     mb = _try_mech_builder() if (has_mech and use_mech_builder) else None
     if mb is not None and hasattr(mb, "freeze_mech") and hasattr(mb, "thaw_mech"):
-        try:
-            mb.freeze_mech(batch_list, p)
-            digest = sha256_file(p)
-            return {
-                "filename": p.name,
-                "sha256": digest,
-                "size_bytes": int(p.stat().st_size),
-                "kind": "mechanistic_builder",
-                "suite": suite_name,
-                "windows": len(batch_list),
-                "n": int(batch_list[0].n),
-                "dims": list(batch_list[0].dims[:4]),
-            }
-        except Exception:
-            # Fallback to unified built-in lightweight serializer below
-            pass
+        mb.freeze_mech(batch_list, p)
+        digest = sha256_file(p)
+        return {
+            "filename": p.name,
+            "sha256": digest,
+            "size_bytes": int(p.stat().st_size),
+            "kind": "mechanistic_builder",
+            "backend": "mech_builder",
+            "suite": suite_name,
+            "windows": len(batch_list),
+            "n": int(batch_list[0].n),
+            "dims": list(batch_list[0].dims[:4]),
+        }
 
     family_map_ver = "v1"
     family_id_map: dict[str, int] = {}
@@ -333,6 +330,7 @@ def freeze_pack(
     arr: dict[str, np.ndarray] = {}
     head: dict[str, Any] = {
         "schema": PACK_SCHEMA,
+        "backend": "pack_v1",
         "version": BENCH_VERSION,
         "suite": suite_name,
         "kind": "mechanistic" if has_mech else "linear",
@@ -447,6 +445,7 @@ def freeze_pack(
         "sha256": sha256_bytes(raw_bytes),
         "size_bytes": len(raw_bytes),
         "kind": head["kind"],
+        "backend": "pack_v1",
         "suite": suite_name,
         "windows": len(batch_list),
         "n": int(batch_list[0].n),
@@ -459,7 +458,9 @@ def thaw_pack(
     *,
     device: str | torch.device = "cpu",
     expected_sha256: Optional[str] = None,
-    plant_registry: Optional[dict[str, Callable[[], Plant]]] = None,
+    plant_registry: Optional[Mapping[str, Union[Callable[[], Plant], Plant]]] = None,
+    include_contrib: bool = True,
+    allow_registry_override: bool = False,
 ) -> tuple[list[ProcessBatch], dict[str, Any]]:
     """Load and verify a frozen `.npz` pack back into exact `ProcessBatch` windows."""
     p = Path(path)
@@ -471,18 +472,32 @@ def thaw_pack(
     dev = torch.device(device)
     with np.load(p, allow_pickle=False) as z:
         if "__head__" not in z.files:
-            # Try delegating to mech_builder.thaw_mech if pack was written by mech_builder
+            # Delegate to mech_builder.thaw_mech forwarding external plant_registry & options (#526)
             mb = _try_mech_builder()
             if mb is not None and hasattr(mb, "thaw_mech"):
-                thawed = mb.thaw_mech(p, device=str(dev))
+                thawed = mb.thaw_mech(
+                    p,
+                    device=str(dev),
+                    include_contrib=include_contrib,
+                    plant_registry=plant_registry,
+                    allow_registry_override=allow_registry_override,
+                )
                 blist = [thawed] if isinstance(thawed, ProcessBatch) else list(thawed)
                 for b_item in blist:
                     b_item.meta["frozen_replay_only"] = True
                     b_item.meta["continuable"] = False
-                return blist, {"schema": "mech_builder", "kind": "mechanistic", "windows": len(blist)}
+                return blist, {
+                    "schema": "mech_builder",
+                    "backend": "mech_builder",
+                    "kind": "mechanistic_builder",
+                    "windows": len(blist),
+                }
             raise ValueError(f"Unrecognized pack format (missing __head__): {p}")
 
         head = json.loads(bytes(z["__head__"]).decode("utf-8"))
+        pack_schema = head.get("schema")
+        if pack_schema is not None and str(pack_schema) != PACK_SCHEMA:
+            raise ValueError(f"Unsupported pack schema {pack_schema!r}; reader supports {PACK_SCHEMA!r}")
         supported_map_ver = "v1"
         known_family_ids: Optional[set[int]] = None
         try:
@@ -497,7 +512,22 @@ def thaw_pack(
                 f"Unsupported pack family_map_version {pack_map_ver!r}; reader supports {supported_map_ver!r}"
             )
         batches: list[ProcessBatch] = []
-        reg: Optional[dict[str, Callable[[], Plant]]] = None
+        all_mech_names: list[str] = []
+        for wh in head["w"]:
+            for md in wh["mech_groups"]:
+                for pname in md["plant_names"]:
+                    if pname not in all_mech_names:
+                        all_mech_names.append(pname)
+        resolved_plants: dict[str, Plant] = {}
+        if all_mech_names:
+            from hflash.plants.registry import resolve_plants
+
+            resolved_plants = resolve_plants(
+                all_mech_names,
+                plant_registry=plant_registry,
+                include_contrib=include_contrib,
+                allow_override=allow_registry_override,
+            )
 
         for w_idx, wh in enumerate(head["w"]):
             pre = f"w{w_idx}"
@@ -586,16 +616,8 @@ def thaw_pack(
 
             mech_groups: list[MechGroupRuntime] = []
             for g_idx, md in enumerate(wh["mech_groups"]):
-                if reg is None:
-                    reg = dict(_default_plant_registry())
-                    if plant_registry:
-                        reg.update(plant_registry)
                 gp = f"{pre}/mg{g_idx}"
-                plants: list[Plant] = []
-                for pname in md["plant_names"]:
-                    if pname not in reg:
-                        raise KeyError(f"Mechanistic plant {pname!r} not found in plant registry")
-                    plants.append(reg[pname]())
+                plants: list[Plant] = [resolved_plants[pname] for pname in md["plant_names"]]
                 fp = _table_fingerprint(plants)
                 if fp != md["table_sha1"]:
                     raise ValueError(

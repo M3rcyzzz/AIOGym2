@@ -32,7 +32,7 @@ from hflash.plants.prior import (
     summarize_mechanism_funnel,
     validate_mixture,
 )
-from hflash.plants.registry import REGISTRY, SCENE_KINDS, SPLITS, SUITES, PlantInfo, get_plant, list_plants, pool
+from hflash.plants.registry import REGISTRY, SCENE_KINDS, SPLITS, SUITES, PlantInfo, get_plant, list_plants, pool, resolve_plants
 
 ALL_PLANTS = {**CORE_PLANTS, **MODERN_PLANTS, **PRETRAIN_PLANTS, **CONTRIB_PLANTS}
 
@@ -85,6 +85,7 @@ __all__ = [
     "optimum",
     "plant_fingerprint",
     "pool",
+    "resolve_plants",
     "solve_steady",
     "summarize_mechanism_funnel",
     "thaw_mech",

@@ -384,3 +384,185 @@ def test_522_compile_batch_manifest_and_catalog_snapshot():
     assert hflash.attach_supply_cap is attach_supply_cap
     assert hflash.catalog_snapshot is catalog_snapshot
     assert hflash.compile_batch is compile_batch
+
+
+# ==============================================================================
+# Issue #526: external custom plant_registry parity across both freeze/thaw backends
+# ==============================================================================
+def _build_room_heat_demo(gain: float = 8.0):
+    from hflash.engine.solver import Plant
+
+    p = Plant("room_heat_demo", dt=10.0, substeps=2)
+    u = p.mv("heater_fraction", 0.0, 1.0, 0.12, 0.5)
+    tau = p.param("inertia_s", 120.0, 100.0, 150.0)
+    temp = p.state("room_C", 22.0, lo=5.0, hi=45.0)
+    p.der(temp, (18.0 + gain * u - temp) / tau)
+    p.out("room_C", temp, range=(16.0, 30.0), band=0.30, track=True, lo=17.0, hi=29.0, target=(20.0, 24.0))
+    return p
+
+
+class _RoomScript:
+    def reset(self, spec) -> None:
+        self.k = 0
+
+    def act(self, obs) -> torch.Tensor:
+        sign = [0.0, 1.0, 0.0, -1.0][(self.k // 9) % 4]
+        self.k += 1
+        return torch.full_like(obs["mv_pos"], 0.05 * sign)
+
+
+def test_526_external_plant_freeze_thaw_both_backends_and_subprocess_replay(tmp_path: Path):
+    """Exact #526 reproducer: custom 1x1 plant works identically across both backends + fresh subprocess."""
+    import os
+    import subprocess
+    import sys
+    from hflash.plants.registry import REGISTRY, _PLANT_CACHE
+
+    p = _build_room_heat_demo()
+    b = MB.build_mech(2, seed=41, plants=[p], dims=(1, 1, 0, 0), device="cpu")
+    runner = PublicRunner()
+    ref = runner.run(b, _RoomScript(), steps=120)
+
+    # Single-plant wrapper compatibility check
+    env = hflash.make(b.select_units([0]), units="physical", horizon=120, device="cpu")
+    o0, _ = env.reset()
+    assert env.observation_space.contains(o0)
+
+    # Collect reference 120-step public obs + achieved trajectories
+    def _trace(batch):
+        st = reset(batch)
+        ctrl = _RoomScript()
+        ctrl.reset(batch.public_spec())
+        ys, us, xvs = [], [], []
+        for k in range(120):
+            obs = observe(batch, st, k)
+            ys.append(obs["cv_value"].clone())
+            us.append(obs["mv_pos"].clone())
+            act = ctrl.act(obs)
+            st, _ = step(batch, st, act, k, guard_mode="adaptive")
+            xvs.append(st.xv.clone())
+        return torch.stack(ys), torch.stack(us), torch.stack(xvs)
+
+    ref_y, ref_u, ref_xv = _trace(b)
+
+    records: dict[str, tuple[Path, str]] = {}
+    for use_mb, exp_kind, exp_backend in (
+        (True, "mechanistic_builder", "mech_builder"),
+        (False, "mechanistic", "pack_v1"),
+    ):
+        pack_p = tmp_path / f"room_{exp_backend}.npz"
+        rec = freeze_pack(b, pack_p, suite_name="isolated-room", use_mech_builder=use_mb)
+        assert rec["kind"] == exp_kind
+        assert rec["backend"] == exp_backend
+        records[exp_backend] = (pack_p, rec["sha256"])
+
+        # Missing external factory must fail loudly naming 'room_heat_demo'
+        with pytest.raises(KeyError, match="room_heat_demo"):
+            thaw_pack(pack_p, expected_sha256=rec["sha256"])
+
+        # Name ambiguity with built-in REGISTRY must fail loudly unless allow_registry_override=True
+        with pytest.raises(ValueError, match="qtank"):
+            thaw_pack(
+                pack_p,
+                expected_sha256=rec["sha256"],
+                plant_registry={"room_heat_demo": _build_room_heat_demo, "qtank": _build_room_heat_demo},
+            )
+
+        # Modified plant equations must fail table SHA-1 fingerprint verification (never silently skipped!)
+        with pytest.raises(ValueError, match="SHA-1 mismatch"):
+            thaw_pack(
+                pack_p,
+                expected_sha256=rec["sha256"],
+                plant_registry={"room_heat_demo": lambda: _build_room_heat_demo(gain=9.5)},
+            )
+
+        # Valid external factory: called ONCE, never leaks into global REGISTRY/_PLANT_CACHE, exact 0.0 replay
+        calls: list[str] = []
+
+        def _load():
+            calls.append("room_heat_demo")
+            return _build_room_heat_demo()
+
+        bs, hdr = thaw_pack(pack_p, expected_sha256=rec["sha256"], plant_registry={"room_heat_demo": _load})
+        assert len(calls) == 1
+        assert hdr["backend"] == exp_backend
+        assert "room_heat_demo" not in REGISTRY
+        assert "room_heat_demo" not in _PLANT_CACHE
+        assert bs[0].row_names == b.row_names and bs[0].mv_names == b.mv_names
+        assert torch.equal(bs[0].mech_groups[0].x0, b.mech_groups[0].x0)
+        cand = runner.run(bs, _RoomScript(), steps=120)
+        assert float((cand.unit_losses - ref.unit_losses).abs().max()) == 0.0
+        assert torch.equal(cand.first_event_step, ref.first_event_step)
+        cy, cu, cxv = _trace(bs[0])
+        assert torch.equal(cy, ref_y) and torch.equal(cu, ref_u) and torch.equal(cxv, ref_xv)
+
+    # Contrib license gate check: include_contrib=False rejects contrib_suite plant naming 'tep'
+    from hflash.plants.registry import resolve_plants
+
+    with pytest.raises(KeyError, match="tep"):
+        resolve_plants(["tep"], include_contrib=False)
+
+    # Fresh subprocess verification reading BOTH packs from disk with clean REGISTRY
+    repo_root = Path(__file__).resolve().parents[1]
+    records_lit = {k: [str(v[0]), v[1]] for k, v in records.items()}
+    sub_code = f"""
+import json, torch
+from hflash.engine.solver import Plant
+from hflash.bench.pack import thaw_pack
+from hflash.bench.runner import PublicRunner
+from hflash.plants.registry import REGISTRY
+
+def room():
+    p = Plant("room_heat_demo", dt=10.0, substeps=2)
+    u = p.mv("heater_fraction", 0.0, 1.0, 0.12, 0.5)
+    tau = p.param("inertia_s", 120.0, 100.0, 150.0)
+    temp = p.state("room_C", 22.0, lo=5.0, hi=45.0)
+    p.der(temp, (18.0 + 8.0 * u - temp) / tau)
+    p.out("room_C", temp, range=(16.0, 30.0), band=0.30, track=True, lo=17.0, hi=29.0, target=(20.0, 24.0))
+    return p
+
+class Script:
+    def reset(self, spec): self.k = 0
+    def act(self, obs):
+        sign = [0.0, 1.0, 0.0, -1.0][(self.k // 9) % 4]
+        self.k += 1
+        return torch.full_like(obs["mv_pos"], 0.05 * sign)
+
+torch.set_num_threads(1)
+out = {{}}
+for backend, (path_s, sha) in {records_lit!r}.items():
+    calls = []
+    def fac():
+        calls.append(1)
+        return room()
+    bs, hdr = thaw_pack(path_s, expected_sha256=sha, plant_registry={{"room_heat_demo": fac}})
+    assert "room_heat_demo" not in REGISTRY
+    res = PublicRunner().run(bs, Script(), steps=120)
+    out[backend] = {{
+        "calls": len(calls),
+        "losses": res.unit_losses.tolist(),
+        "first_event": res.first_event_step.tolist(),
+    }}
+print(json.dumps(out))
+"""
+    env_sub = dict(os.environ)
+    env_sub["PYTHONPATH"] = str(repo_root)
+    proc = subprocess.run([sys.executable, "-c", sub_code], env=env_sub, capture_output=True, text=True, check=True)
+    sub_res = json.loads(proc.stdout.strip().splitlines()[-1])
+    for backend in ("mech_builder", "pack_v1"):
+        assert sub_res[backend]["calls"] == 1
+        assert sub_res[backend]["losses"] == ref.unit_losses.tolist()
+        assert sub_res[backend]["first_event"] == ref.first_event_step.tolist()
+
+
+def test_526_freeze_pack_no_silent_backend_fallback(tmp_path: Path, monkeypatch):
+    """Unexpected failure in mech_builder.freeze_mech must propagate instead of silently switching formats."""
+    q = MB.build_mech(2, seed=41, plants=("qtank",), dims=(4, 2, 0, 0), device="cpu", include_contrib=False)
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("injected freeze_mech failure")
+
+    monkeypatch.setattr(MB, "freeze_mech", _boom)
+    with pytest.raises(RuntimeError, match="injected freeze_mech failure"):
+        freeze_pack([q], tmp_path / "fail.npz", use_mech_builder=True)
+
