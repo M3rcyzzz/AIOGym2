@@ -949,21 +949,32 @@ def test_532_catalog_studio_docs_governance_and_impact_diff():
     assert studio["counts"]["priors"] == snap["linear_families"]["count"] == 14
     assert sorted(p["id"] for p in studio["plants"] if not p.get("summary_zh")) == []
 
-    # Diagnostic-only addition must report 0 legacy impact and no ref recomputation
+    # Diagnostic-only suite addition must report 0 legacy impact across all pools/tasks/leaderboard
     new_snap = copy.deepcopy(snap)
-    new_snap["mech_plants"]["train"].append("diag_room_heat")
     new_snap["bench_suites"]["registered"].append("diag-room-1x1")
+    new_snap["bench_suites"]["diagnostic_only"].append("diag-room-1x1")
     diff = diff_catalog_snapshots(snap, new_snap)
-    assert diff["added_plants"] == ["diag_room_heat"]
     assert diff["added_suites"] == ["diag-room-1x1"]
     assert diff["legacy_tasks_affected"] == 0
     assert diff["legacy_model_inputs_affected"] == 0
     assert diff["legacy_train_pools_changed"] == 0
     assert diff["legacy_leaderboard_changed"] == 0
     assert diff["recompute_refs_needed"] == []
+    assert diff["refs_reverify_needed"] == []
     report = format_impact_report(diff)
     assert "Legacy tasks affected     : 0" in report
     assert "Recompute refs needed     : none" in report
+
+    # Adding a mechanistic plant into train split MUST accurately flag mech_plants:train pool change (#536)
+    train_add_snap = copy.deepcopy(snap)
+    train_add_snap["mech_plants"]["train"].append("diag_room_heat")
+    train_add_diff = diff_catalog_snapshots(snap, train_add_snap)
+    assert train_add_diff["added_plants"] == ["diag_room_heat"]
+    assert train_add_diff["legacy_train_pools_changed"] == 1
+    assert "mech_plants:train" in train_add_diff["changed_train_pools"]
+    assert train_add_diff["legacy_tasks_affected"] == 0
+    assert train_add_diff["legacy_leaderboard_changed"] == 0
+    assert train_add_diff["recompute_refs_needed"] == []
 
     # Renumbering a family or changing v1 obs_profile MUST flag legacy_model_inputs_affected > 0
     bad_snap = copy.deepcopy(snap)
@@ -1164,6 +1175,143 @@ def test_534_compiled_two_window_vec_env_native_and_frozen_replay(tmp_path: Path
     e_single.reset()
     with pytest.raises(ValueError, match="exhausted"):
         e_single.resume_next_window(allow_truncated=True)
+
+
+# ==============================================================================
+# Issue #536: semantic catalog diff, split moves, field ownership, shared refs & unknowns
+# ==============================================================================
+def test_536_semantic_catalog_diff_table_shared_refs_unknowns_and_consumers():
+    """Exact #536 reproducer table + field ownership + shared ref reverify vs rebuild + unknown legacy fields."""
+    from copy import deepcopy
+    from hflash.compose import CATALOG_FIELD_OWNERSHIP, diff_catalog_snapshots, format_impact_report
+
+    base = catalog_snapshot()
+    assert base["schema"] == "hflash-catalog-snapshot/2.0"
+    assert "scoring" in base and "specs" in base["mech_plants"]
+    assert CATALOG_FIELD_OWNERSHIP["suite_fields"]["description"] == "display_only"
+
+    release_checklist = {
+        "release_required": (
+            "synth-12x5",
+            "synth-24x10",
+            "synth-48x20",
+            "shift-12x5",
+            "fault-12x5",
+            "mech-heldout",
+            "mech-industrial",
+            "unpaired-12x5",
+        )
+    }
+
+    # 1. Identical snapshot -> exact zero impact
+    d_same = diff_catalog_snapshots(base, deepcopy(base), consumer_suites=release_checklist)
+    assert d_same["overall_verdict"] == "zero_impact"
+    assert d_same["legacy_tasks_affected"] == 0
+    assert d_same["legacy_model_inputs_affected"] == 0
+    assert d_same["legacy_train_pools_changed"] == 0
+    assert d_same["legacy_leaderboard_changed"] == 0
+    assert d_same["recompute_refs_needed"] == []
+    assert d_same["refs_reverify_needed"] == []
+    assert d_same["unknown_assessments"] == []
+
+    # 2. Swap 1 train and 1 eval plant (identical counts) -> MUST detect move, train pool, and affected suites!
+    q_swap = deepcopy(base)
+    a, b = q_swap["mech_plants"]["train"], q_swap["mech_plants"]["eval"]
+    a[0], b[0] = b[0], a[0]
+    a.sort()
+    b.sort()
+    d_swap = diff_catalog_snapshots(base, q_swap, consumer_suites=release_checklist)
+    assert d_swap["overall_verdict"] == "impact_detected"
+    assert len(d_swap["moved_plants"]) == 2
+    assert d_swap["legacy_train_pools_changed"] >= 1
+    assert "mech_plants:train" in d_swap["changed_train_pools"]
+    assert d_swap["legacy_tasks_affected"] >= 2
+    assert d_swap["legacy_leaderboard_changed"] >= 2
+    assert d_swap["refs_rebuild_needed"] == []
+    assert set(d_swap["refs_reverify_needed"]) >= {"mech-dev", "mech-industrial"}
+    assert "mech-industrial" in d_swap["consumer_impacts"]["release_required"]
+
+    # 3. Modify non-leaderboard suite (unpaired-12x5 steps_per_window += 1) -> MUST detect task & release impact!
+    q_unp = deepcopy(base)
+    q_unp["bench_suites"]["specs"]["unpaired-12x5"]["steps_per_window"] += 1
+    d_unp = diff_catalog_snapshots(base, q_unp, consumer_suites=release_checklist)
+    assert d_unp["overall_verdict"] == "impact_detected"
+    assert d_unp["legacy_tasks_affected"] == 1
+    assert d_unp["legacy_leaderboard_changed"] == 0
+    assert d_unp["refs_rebuild_needed"] == []
+    assert d_unp["refs_reverify_needed"] == ["unpaired-12x5"]
+    assert d_unp["ref_actions"]["unpaired-12x5"]["compatible_with_shared_ref"] is False
+    assert d_unp["consumer_impacts"]["diagnostic"] == ["unpaired-12x5"]
+    assert d_unp["consumer_impacts"]["release_required"] == ["unpaired-12x5"]
+    assert "task_clock_and_horizon" in d_unp["retest_scopes"]
+
+    # 4. Modify leaderboard suite (synth-12x5 steps_per_window += 1) -> rebuild synth-12x5 + reverify unpaired-12x5!
+    q_s12 = deepcopy(base)
+    q_s12["bench_suites"]["specs"]["synth-12x5"]["steps_per_window"] += 1
+    d_s12 = diff_catalog_snapshots(base, q_s12, consumer_suites=release_checklist)
+    assert d_s12["legacy_tasks_affected"] == 1
+    assert d_s12["legacy_leaderboard_changed"] == 1
+    assert d_s12["recompute_refs_needed"] == ["synth-12x5"]
+    assert d_s12["refs_rebuild_needed"] == ["synth-12x5"]
+    assert d_s12["refs_reverify_needed"] == ["unpaired-12x5"]
+    assert set(d_s12["consumer_impacts"]["release_required"]) == {"synth-12x5", "unpaired-12x5"}
+
+    # 5. Display-only edit (append trailing space to synth-12x5 description) -> ZERO retest, ZERO ref rebuild!
+    q_desc = deepcopy(base)
+    q_desc["bench_suites"]["specs"]["synth-12x5"]["description"] += " "
+    d_desc = diff_catalog_snapshots(base, q_desc, consumer_suites=release_checklist)
+    assert d_desc["overall_verdict"] == "display_only"
+    assert d_desc["legacy_tasks_affected"] == 0
+    assert d_desc["legacy_model_inputs_affected"] == 0
+    assert d_desc["legacy_train_pools_changed"] == 0
+    assert d_desc["legacy_leaderboard_changed"] == 0
+    assert d_desc["recompute_refs_needed"] == []
+    assert d_desc["refs_reverify_needed"] == []
+    assert d_desc["retest_scopes"] == []
+    assert len(d_desc["display_only_changes"]) == 1
+    assert d_desc["display_only_changes"][0]["field"] == "description"
+
+    # 6. Swap first two v1 observation columns -> flags model input schema impact
+    q_obs = deepcopy(base)
+    keys = q_obs["obs_profiles"]["v1"]["keys"]
+    keys[0], keys[1] = keys[1], keys[0]
+    d_obs = diff_catalog_snapshots(base, q_obs, consumer_suites=release_checklist)
+    assert d_obs["legacy_model_inputs_affected"] == 1
+    assert "obs_schema_and_units" in d_obs["retest_scopes"]
+
+    # 7. Logical disturbance dims (nd, nq) edit reports logical_dims separately from geometry_ports
+    q_dq = deepcopy(base)
+    q_dq["bench_suites"]["specs"]["synth-12x5"]["dims"] = [12, 5, 3, 2]
+    d_dq = diff_catalog_snapshots(base, q_dq)
+    assert "logical_disturbance_dims" in d_dq["retest_scopes"]
+    assert "geometry_and_ports" not in d_dq["retest_scopes"]
+
+    # 8. Legacy/incomplete baseline snapshot missing v2.0 sections MUST report unknown ("无法判断"), NEVER zero_impact!
+    legacy_v1 = deepcopy(base)
+    legacy_v1["schema"] = "hflash-catalog-snapshot/1.0"
+    legacy_v1.pop("scoring")
+    legacy_v1["mech_plants"].pop("specs")
+    d_leg = diff_catalog_snapshots(legacy_v1, base)
+    assert d_leg["has_unknown_assessments"] is True
+    assert d_leg["overall_verdict"] == "unknown"
+    assert d_leg["assessment_status"]["scoring"] == "unknown"
+    assert d_leg["assessment_status"]["plant_specs"] == "unknown"
+    rep_leg = format_impact_report(d_leg, markdown=True)
+    assert "unknown (无法判断)" in rep_leg
+
+    # Missing core obs_profiles section -> legacy_model_inputs_affected is None (NOT 0!)
+    broken_old = deepcopy(base)
+    broken_old.pop("obs_profiles")
+    d_broken = diff_catalog_snapshots(broken_old, base)
+    assert d_broken["legacy_model_inputs_affected"] is None
+    assert "Legacy model inputs diff  : unknown (无法判断)" in format_impact_report(d_broken)
+
+    # 9. Solver/equation file edit with identical catalog -> targeted trajectory replay advisory without blanket ref rebuild
+    d_solver = diff_catalog_snapshots(base, deepcopy(base), changed_files=["hflash/engine/solver.py"])
+    assert d_solver["recompute_refs_needed"] == []
+    assert d_solver["trajectory_replay_advisory"]["required"] is True
+    assert "hflash/engine/solver.py" in d_solver["trajectory_replay_advisory"]["changed_runtime_files"]
+
 
 
 

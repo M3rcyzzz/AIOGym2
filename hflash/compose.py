@@ -881,17 +881,128 @@ def load_task(
     )
 
 
+SUITE_FIELD_CATEGORIES: dict[str, str] = {
+    "name": "identity",
+    "description": "display_only",
+    "dims": "dims_split",  # dims[:2] -> geometry_ports; dims[2:4] -> logical_dims
+    "n_units": "geometry_ports",
+    "seed": "geometry_ports",
+    "families": "geometry_ports",
+    "prior_family": "geometry_ports",
+    "mech_regime": "geometry_ports",
+    "n_windows": "task_clock",
+    "steps_per_window": "task_clock",
+    "permuted": "control_permissions",
+    "unpaired": "control_permissions",
+    "counts_in_overall": "scoring_and_aggregation",
+    "ablation_of": "scoring_and_aggregation",
+    "version": "scoring_and_aggregation",
+    "track": "scoring_and_aggregation",
+    "license_tier": "governance_metadata",
+}
+
+PLANT_FIELD_CATEGORIES: dict[str, str] = {
+    "domain": "display_only",
+    "regime_tags": "display_only",
+    "description": "display_only",
+    "summary": "display_only",
+    "summary_zh": "display_only",
+    "summary_en": "display_only",
+    "summary_ja": "display_only",
+    "diagram": "display_only",
+    "schematic": "display_only",
+    "svg": "display_only",
+    "title": "display_only",
+    "label": "display_only",
+    "license": "governance_metadata",
+    "nx": "geometry_ports",
+    "nmv": "geometry_ports",
+    "ncv": "geometry_ports",
+    "ny": "geometry_ports",
+    "is_dae": "geometry_ports",
+    "has_trip": "geometry_ports",
+    "nd": "logical_dims",
+    "nq": "logical_dims",
+    "dt": "task_clock",
+    "substeps": "task_clock",
+    "split": "split_membership",
+    "heldout": "split_membership",
+    "suite": "split_membership",
+}
+
+CATEGORY_RETEST_SCOPES: dict[str, tuple[str, ...]] = {
+    "display_only": (),
+    "identity": ("suite_identity",),
+    "governance_metadata": ("license_gating",),
+    "geometry_ports": ("geometry_and_ports", "suite_execution"),
+    "logical_dims": ("logical_disturbance_dims", "suite_execution"),
+    "task_clock": ("task_clock_and_horizon", "suite_execution"),
+    "control_permissions": ("control_permissions_and_pairing", "suite_execution"),
+    "obs_schema_and_units": ("obs_schema_and_units", "model_input_compatibility"),
+    "scoring_and_aggregation": ("scoring_and_aggregation", "leaderboard_aggregation"),
+    "split_membership": ("split_integrity", "train_pool_membership"),
+    "train_pools": ("train_pool_membership",),
+    "unknown": ("manual_review_unknown_field",),
+}
+
+CATALOG_FIELD_OWNERSHIP: dict[str, Any] = {
+    "suite_fields": dict(SUITE_FIELD_CATEGORIES),
+    "plant_fields": dict(PLANT_FIELD_CATEGORIES),
+    "retest_scopes": {k: list(v) for k, v in CATEGORY_RETEST_SCOPES.items()},
+    "display_only_sections": ["bench_suites.notes"],
+}
+
+_SHARED_REF_ALIGN_FIELDS: tuple[str, ...] = (
+    "dims",
+    "n_units",
+    "n_windows",
+    "steps_per_window",
+    "seed",
+    "prior_family",
+    "families",
+    "mech_regime",
+    "permuted",
+    "version",
+)
+
+_REF_REBUILD_CATEGORIES: frozenset[str] = frozenset(
+    {"geometry_ports", "logical_dims", "task_clock"}
+)
+
+
 def catalog_snapshot() -> dict[str, Any]:
-    """Return a single-source-of-truth read-only snapshot of live hflash registries (#522)."""
-    from hflash.bench.suites import SUITES as BENCH_SUITES, leaderboard_suites
+    """Return a single-source-of-truth read-only snapshot of live hflash registries (#522, #536)."""
+    from hflash.bench.loss import HUBER_DELTA, MOVE_WEIGHT, ZONE_WEIGHT
+    from hflash.bench.scale import BENCH_VERSION, NON_CAUSAL_ANCHORS, SCORECARD_SCHEMA
+    from hflash.bench.suites import MECH_DEV_FAMILIES, SUITES as BENCH_SUITES, leaderboard_suites
+    from hflash.core.types import L_FAIL
     from hflash.envs.single_env import ENV_ALIASES
     from hflash.plants.registry import REGISTRY
 
     train_plants = sorted(name for name, info in REGISTRY.items() if info.split == "train")
     eval_plants = sorted(name for name, info in REGISTRY.items() if info.split == "eval")
     by_suite: dict[str, list[str]] = {}
-    for name, info in REGISTRY.items():
+    plant_specs: dict[str, dict[str, Any]] = {}
+    for name in sorted(REGISTRY):
+        info = REGISTRY[name]
         by_suite.setdefault(info.suite, []).append(name)
+        plant_specs[name] = {
+            "suite": str(info.suite),
+            "split": str(info.split),
+            "heldout": bool(info.heldout),
+            "has_trip": bool(info.has_trip),
+            "nx": int(info.nx),
+            "nmv": int(info.nmv),
+            "ncv": int(info.ncv),
+            "nd": int(info.nd),
+            "nq": int(info.nq),
+            "ny": int(info.ny),
+            "dt": float(info.dt),
+            "is_dae": bool(info.is_dae),
+            "license": str(info.license),
+            "domain": str(info.domain),
+            "regime_tags": list(info.regime_tags),
+        }
     by_suite = {k: sorted(v) for k, v in sorted(by_suite.items())}
 
     mixtures_info: dict[str, Any] = {}
@@ -907,15 +1018,19 @@ def catalog_snapshot() -> dict[str, Any]:
 
     lb = leaderboard_suites()
     diag_only = [s.name for s in BENCH_SUITES.values() if s.name not in lb]
+    dev_suites = [s.name for s in BENCH_SUITES.values() if s.name == "mech-dev"]
+    eval_suites = [s.name for s in BENCH_SUITES.values() if s.name != "mech-dev"]
     return {
-        "schema": "hflash-catalog-snapshot/1.0",
+        "schema": "hflash-catalog-snapshot/2.0",
         "mech_plants": {
             "total": len(REGISTRY),
             "train_count": len(train_plants),
             "eval_count": len(eval_plants),
             "train": train_plants,
             "eval": eval_plants,
+            "dev": list(MECH_DEV_FAMILIES),
             "by_suite": by_suite,
+            "specs": plant_specs,
         },
         "linear_families": {
             "count": len(PR.FAMILIES),
@@ -930,6 +1045,12 @@ def catalog_snapshot() -> dict[str, Any]:
             "leaderboard_count": len(lb),
             "leaderboard": lb,
             "diagnostic_only": diag_only,
+            "roles": {
+                "dev": dev_suites,
+                "eval": eval_suites,
+                "leaderboard": lb,
+                "diagnostic": diag_only,
+            },
             "default_counts_in_overall": False,
             "specs": {name: spec.to_dict() for name, spec in BENCH_SUITES.items()},
             "notes": {
@@ -945,101 +1066,1073 @@ def catalog_snapshot() -> dict[str, Any]:
                 "num_keys": len(prof.keys),
                 "keys": list(prof.keys),
                 "capabilities": dict(prof.capabilities),
+                "units": ["normalized", "physical"],
             }
             for ver, prof in OBS_PROFILES.items()
+        },
+        "scoring": {
+            "bench_version": str(BENCH_VERSION),
+            "scorecard_schema": str(SCORECARD_SCHEMA),
+            "l_fail": float(L_FAIL),
+            "huber_delta": float(HUBER_DELTA),
+            "zone_weight": float(ZONE_WEIGHT),
+            "move_weight": float(MOVE_WEIGHT),
+            "tau_floor_ratio": 0.1,
+            "negative_floor": "smooth_tanh_100",
+            "default_counts_in_overall": False,
+            "non_causal_anchors": sorted(NON_CAUSAL_ANCHORS),
         },
     }
 
 
-def diff_catalog_snapshots(old: Mapping[str, Any], new: Mapping[str, Any]) -> dict[str, Any]:
-    """Compare two `catalog_snapshot()` records to audit backward-compatibility & merge impact (#532)."""
-    old_plants = set(old["mech_plants"]["train"]) | set(old["mech_plants"]["eval"])
-    new_plants = set(new["mech_plants"]["train"]) | set(new["mech_plants"]["eval"])
-    added_plants = sorted(new_plants - old_plants)
-    removed_plants = sorted(old_plants - new_plants)
-
-    old_fmap = dict(old["linear_families"]["family_id_map"])
-    new_fmap = dict(new["linear_families"]["family_id_map"])
-    added_families = sorted(set(new_fmap) - set(old_fmap))
-    removed_families = sorted(set(old_fmap) - set(new_fmap))
-    renumbered_families = sorted(k for k in (set(old_fmap) & set(new_fmap)) if int(old_fmap[k]) != int(new_fmap[k]))
-
-    old_mix = old["mixtures"]
-    new_mix = new["mixtures"]
-    changed_legacy_mixtures = sorted(
-        m for m in old_mix if m not in new_mix or old_mix[m]["weights"] != new_mix[m]["weights"]
-    )
-    added_mixtures = sorted(set(new_mix) - set(old_mix))
-
-    old_obs = old["obs_profiles"]
-    new_obs = new["obs_profiles"]
-    changed_obs_profiles = sorted(
-        v
-        for v in old_obs
-        if v not in new_obs
-        or old_obs[v].get("keys") != new_obs[v].get("keys")
-        or old_obs[v].get("capabilities") != new_obs[v].get("capabilities")
-    )
-
-    old_lb = list(old["bench_suites"]["leaderboard"])
-    new_lb = list(new["bench_suites"]["leaderboard"])
-    old_specs = old["bench_suites"].get("specs", {})
-    new_specs = new["bench_suites"].get("specs", {})
-    changed_legacy_suites = sorted(
-        s for s in old_lb if s not in new_lb or (s in old_specs and old_specs[s] != new_specs.get(s))
-    )
-    added_suites = sorted(set(new["bench_suites"]["registered"]) - set(old["bench_suites"]["registered"]))
-    added_leaderboard_suites = sorted(set(new_lb) - set(old_lb))
-
-    recompute_refs = sorted(set(changed_legacy_suites) | set(added_leaderboard_suites))
+def _diff_ordered_ids(old_seq: Sequence[str], new_seq: Sequence[str]) -> dict[str, Any]:
+    old_list = [str(x) for x in old_seq]
+    new_list = [str(x) for x in new_seq]
+    old_set, new_set = set(old_list), set(new_list)
+    added = sorted(new_set - old_set)
+    removed = sorted(old_set - new_set)
+    common = old_set & new_set
+    old_common = [x for x in old_list if x in common]
+    new_common = [x for x in new_list if x in common]
+    reordered = old_common != new_common
     return {
-        "schema": "hflash-catalog-diff/1.0",
-        "added_plants": added_plants,
-        "removed_plants": removed_plants,
-        "added_families": added_families,
-        "removed_families": removed_families,
-        "renumbered_families": renumbered_families,
-        "added_mixtures": added_mixtures,
-        "changed_legacy_mixtures": changed_legacy_mixtures,
-        "added_suites": added_suites,
-        "added_leaderboard_suites": added_leaderboard_suites,
-        "changed_legacy_suites": changed_legacy_suites,
-        "changed_obs_profiles": changed_obs_profiles,
-        "legacy_tasks_affected": len(changed_legacy_suites) + len(removed_plants) + len(removed_families),
-        "legacy_model_inputs_affected": len(changed_obs_profiles) + len(renumbered_families),
-        "legacy_train_pools_changed": len(changed_legacy_mixtures),
-        "legacy_leaderboard_changed": int(old_lb != new_lb) + len(changed_legacy_suites),
-        "recompute_refs_needed": recompute_refs,
+        "added": added,
+        "removed": removed,
+        "reordered": reordered,
+        "changed": old_list != new_list,
     }
 
 
-def format_impact_report(diff: Mapping[str, Any]) -> str:
-    """Format a concise merge-preview governance report from `diff_catalog_snapshots()` (#532)."""
+def _classify_runtime_files(changed_files: Sequence[str]) -> dict[str, Any]:
+    """Build targeted trajectory-replay advisory for runtime/equation code edits without blanket hashing."""
+    runtime_prefixes = (
+        "hflash/engine/",
+        "hflash/core/",
+        "hflash/plants/",
+        "hflash/bench/loss.py",
+        "hflash/bench/runner.py",
+        "hflash/bench/scale.py",
+        "hflash/protocol/obs.py",
+    )
+    touched: list[str] = []
+    narrow_hints: set[str] = set()
+    for raw in changed_files:
+        p = str(raw).strip().replace("\\", "/")
+        if not p or not p.endswith(".py"):
+            continue
+        if any(p == pref or p.startswith(pref) for pref in runtime_prefixes):
+            touched.append(p)
+            if p.startswith("hflash/engine/") or p.startswith("hflash/core/linear_kernel.py"):
+                narrow_hints.add("solver_or_kernel: run hflash.bench check + targeted linear/mech trajectory replay")
+            elif p.startswith("hflash/plants/pretrain_suite"):
+                narrow_hints.add("pretrain_suite: replay modified pretrain plants (does not invalidate eval leaderboard)")
+            elif p.startswith("hflash/plants/core_suite"):
+                narrow_hints.add("core_suite: replay modified core plants & check mech-dev / mech-heldout trajectories")
+            elif p.startswith("hflash/plants/modern_suite"):
+                narrow_hints.add("modern_suite: replay modified modern plants & check mech-dev / mech-heldout trajectories")
+            elif p.startswith("hflash/plants/contrib_suite"):
+                narrow_hints.add("contrib_suite: replay modified industrial plants & check mech-industrial trajectories")
+            elif p.startswith("hflash/plants/prior.py"):
+                narrow_hints.add("linear_prior: replay affected procedural families & check synth/shift/fault suites")
+            elif p.startswith("hflash/bench/"):
+                narrow_hints.add("bench_scoring: verify WindowScoreAccumulator / PublicRunner trajectory parity")
+            elif p.startswith("hflash/protocol/obs.py"):
+                narrow_hints.add("obs_protocol: verify v1/v2/v3 obs schema & physical/normalized unit parity")
+    return {
+        "required": bool(touched),
+        "changed_runtime_files": sorted(set(touched)),
+        "targeted_hints": sorted(narrow_hints),
+        "note": (
+            "Catalog diff checks declarative metadata, splits, tasks, obs schemas, and scoring contracts only; "
+            "solver or equation edits with an unchanged catalog still require real trajectory replay."
+        ),
+    }
+
+
+def diff_catalog_snapshots(
+    old: Mapping[str, Any],
+    new: Mapping[str, Any],
+    *,
+    consumer_suites: Optional[Mapping[str, Sequence[str]]] = None,
+    changed_files: Optional[Sequence[str]] = None,
+) -> dict[str, Any]:
+    """Compare two `catalog_snapshot()` records to audit backward-compatibility & merge impact (#532, #536).
+
+    Design invariants:
+      - Compares membership and order separately across train, dev, eval, diagnostic, leaderboard,
+        and any externally supplied consumer checklists (`consumer_suites`, keeping `hflash` free of `aio`).
+      - Separates `display_only` fields (descriptions, notes, translations, diagrams) from semantic
+        fields (`geometry_ports`, `logical_dims`, `task_clock`, `control_permissions`,
+        `obs_schema_and_units`, `scoring_and_aggregation`, `split_membership`).
+      - Distinguishes `refs_rebuild_needed` (reference-owning suites) from `refs_reverify_needed`
+        (shared-reference dependents like `unpaired-12x5 -> synth-12x5` or split-boundary moves).
+      - Reports missing/uncomparable fields in legacy snapshots explicitly as `unknown` ("无法判断"),
+        never silently as zero impact.
+    """
+    unknown_assessments: list[dict[str, Any]] = []
+    display_only_changes: list[dict[str, Any]] = []
+    semantic_changes: list[dict[str, Any]] = []
+    retest_scopes: set[str] = set()
+    assessment_status: dict[str, str] = {}
+
+    def _mark_unknown(domain: str, field_path: str, reason: str, message: str) -> None:
+        unknown_assessments.append(
+            {
+                "domain": domain,
+                "field": field_path,
+                "status": "unknown",
+                "reason": reason,
+                "message": message,
+            }
+        )
+        if assessment_status.get(domain) != "known_changed":
+            assessment_status[domain] = "unknown"
+
+    def _record_semantic(
+        entity: str,
+        field_name: str,
+        category: str,
+        old_val: Any,
+        new_val: Any,
+        *,
+        domain: str,
+    ) -> None:
+        semantic_changes.append(
+            {
+                "entity": entity,
+                "field": field_name,
+                "category": category,
+                "domain": domain,
+                "old": old_val,
+                "new": new_val,
+                "retest_scopes": list(CATEGORY_RETEST_SCOPES.get(category, ("manual_review_unknown_field",))),
+            }
+        )
+        retest_scopes.update(CATEGORY_RETEST_SCOPES.get(category, ("manual_review_unknown_field",)))
+        assessment_status[domain] = "known_changed"
+
+    # ------------------------------------------------------------------
+    # 1. Mechanistic plants: train / eval / dev / by_suite + per-plant specs
+    # ------------------------------------------------------------------
+    old_mp = old.get("mech_plants") if isinstance(old.get("mech_plants"), Mapping) else None
+    new_mp = new.get("mech_plants") if isinstance(new.get("mech_plants"), Mapping) else None
+    mech_comparable = (
+        old_mp is not None
+        and new_mp is not None
+        and isinstance(old_mp.get("train"), Sequence)
+        and isinstance(old_mp.get("eval"), Sequence)
+        and isinstance(new_mp.get("train"), Sequence)
+        and isinstance(new_mp.get("eval"), Sequence)
+    )
+    added_plants: list[str] = []
+    removed_plants: list[str] = []
+    moved_plants: list[dict[str, str]] = []
+    moved_plant_ids: set[str] = set()
+    mech_role_diffs: dict[str, Any] = {}
+    plant_semantic_changes: dict[str, list[dict[str, Any]]] = {}
+    mech_train_pool_changed = False
+
+    if not mech_comparable:
+        _mark_unknown(
+            "splits",
+            "mech_plants.train/eval",
+            "missing_section",
+            "Unable to assess mechanistic train/eval split membership (missing in snapshot; 无法判断).",
+        )
+        _mark_unknown(
+            "train_pools",
+            "mech_plants.train",
+            "missing_section",
+            "Unable to assess mechanistic train pool (missing in snapshot; 无法判断).",
+        )
+    else:
+        old_train = [str(x) for x in old_mp["train"]]
+        new_train = [str(x) for x in new_mp["train"]]
+        old_eval = [str(x) for x in old_mp["eval"]]
+        new_eval = [str(x) for x in new_mp["eval"]]
+        old_all = set(old_train) | set(old_eval)
+        new_all = set(new_train) | set(new_eval)
+        added_plants = sorted(new_all - old_all)
+        removed_plants = sorted(old_all - new_all)
+
+        train_diff = _diff_ordered_ids(old_train, new_train)
+        eval_diff = _diff_ordered_ids(old_eval, new_eval)
+        mech_role_diffs["train"] = train_diff
+        mech_role_diffs["eval"] = eval_diff
+
+        old_split_map = {p: "train" for p in old_train}
+        old_split_map.update({p: "eval" for p in old_eval})
+        new_split_map = {p: "train" for p in new_train}
+        new_split_map.update({p: "eval" for p in new_eval})
+        for p in sorted(old_all & new_all):
+            if old_split_map[p] != new_split_map[p]:
+                moved_plants.append({"id": p, "from": old_split_map[p], "to": new_split_map[p]})
+                moved_plant_ids.add(p)
+                _record_semantic(
+                    f"mech_plant:{p}",
+                    "split",
+                    "split_membership",
+                    old_split_map[p],
+                    new_split_map[p],
+                    domain="splits",
+                )
+
+        # Dev mechanistic set (prefer mech_plants.dev, fall back to bench_suites.specs['mech-dev'].families)
+        def _get_mech_dev(snap_obj: Mapping[str, Any], mp_obj: Mapping[str, Any]) -> Optional[list[str]]:
+            if isinstance(mp_obj.get("dev"), Sequence):
+                return [str(x) for x in mp_obj["dev"]]
+            bs_obj = snap_obj.get("bench_suites")
+            if isinstance(bs_obj, Mapping):
+                sp = bs_obj.get("specs")
+                if isinstance(sp, Mapping) and isinstance(sp.get("mech-dev"), Mapping):
+                    fams = sp["mech-dev"].get("families")
+                    if isinstance(fams, Sequence):
+                        return [str(x) for x in fams]
+            return None
+
+        old_dev = _get_mech_dev(old, old_mp)
+        new_dev = _get_mech_dev(new, new_mp)
+        if old_dev is not None and new_dev is not None:
+            dev_diff = _diff_ordered_ids(old_dev, new_dev)
+            mech_role_diffs["dev"] = dev_diff
+            if dev_diff["changed"]:
+                _record_semantic("mech_plants:dev", "members", "split_membership", old_dev, new_dev, domain="splits")
+        else:
+            _mark_unknown(
+                "splits",
+                "mech_plants.dev",
+                "missing_field",
+                "Unable to assess mech-dev plant list (missing in snapshot; 无法判断).",
+            )
+
+        # by_suite membership and order
+        old_bs_map = old_mp.get("by_suite") if isinstance(old_mp.get("by_suite"), Mapping) else None
+        new_bs_map = new_mp.get("by_suite") if isinstance(new_mp.get("by_suite"), Mapping) else None
+        if old_bs_map is not None and new_bs_map is not None:
+            by_suite_diffs: dict[str, Any] = {}
+            for sname in sorted(set(old_bs_map) | set(new_bs_map)):
+                d_s = _diff_ordered_ids(old_bs_map.get(sname, ()), new_bs_map.get(sname, ()))
+                if d_s["changed"]:
+                    by_suite_diffs[sname] = d_s
+            mech_role_diffs["by_suite"] = by_suite_diffs
+        else:
+            _mark_unknown(
+                "splits",
+                "mech_plants.by_suite",
+                "missing_field",
+                "Unable to assess mech_plants.by_suite grouping (missing in snapshot; 无法判断).",
+            )
+
+        if train_diff["changed"]:
+            mech_train_pool_changed = True
+            _record_semantic(
+                "train_pool:mech_train",
+                "members",
+                "train_pools",
+                {"removed": train_diff["removed"], "reordered": train_diff["reordered"]},
+                {"added": train_diff["added"], "reordered": train_diff["reordered"]},
+                domain="train_pools",
+            )
+        if eval_diff["changed"]:
+            _record_semantic(
+                "eval_pool:mech_eval",
+                "members",
+                "split_membership",
+                {"removed": eval_diff["removed"], "reordered": eval_diff["reordered"]},
+                {"added": eval_diff["added"], "reordered": eval_diff["reordered"]},
+                domain="splits",
+            )
+        if assessment_status.get("splits") is None:
+            assessment_status["splits"] = "known_unchanged"
+
+        # Per-plant static physics metadata (`mech_plants.specs`, introduced in schema 2.0)
+        old_pspecs = old_mp.get("specs") if isinstance(old_mp.get("specs"), Mapping) else None
+        new_pspecs = new_mp.get("specs") if isinstance(new_mp.get("specs"), Mapping) else None
+        if old_pspecs is None or new_pspecs is None:
+            which = (
+                "missing_in_both"
+                if (old_pspecs is None and new_pspecs is None)
+                else ("missing_in_old" if old_pspecs is None else "missing_in_new")
+            )
+            _mark_unknown(
+                "plant_specs",
+                "mech_plants.specs",
+                which,
+                f"Unable to assess per-plant port/clock metadata ({which}; 无法判断).",
+            )
+        else:
+            assessment_status["plant_specs"] = "known_unchanged"
+            for pname in sorted(set(old_pspecs) & set(new_pspecs)):
+                op = old_pspecs[pname]
+                np_ = new_pspecs[pname]
+                if not isinstance(op, Mapping) or not isinstance(np_, Mapping):
+                    continue
+                for fk in sorted(set(op) | set(np_)):
+                    if fk not in op or fk not in np_:
+                        _mark_unknown(
+                            "plant_specs",
+                            f"mech_plants.specs.{pname}.{fk}",
+                            "missing_in_old" if fk not in op else "missing_in_new",
+                            f"Field {fk!r} on plant {pname!r} missing on one side (无法判断).",
+                        )
+                        continue
+                    if op[fk] == np_[fk]:
+                        continue
+                    cat = PLANT_FIELD_CATEGORIES.get(fk, "unknown")
+                    if cat == "display_only":
+                        display_only_changes.append(
+                            {
+                                "entity": f"mech_plant:{pname}",
+                                "field": fk,
+                                "category": "display_only",
+                                "action": "refresh_display_only",
+                            }
+                        )
+                    elif cat == "unknown":
+                        _mark_unknown(
+                            "plant_specs",
+                            f"mech_plants.specs.{pname}.{fk}",
+                            "unowned_field",
+                            f"Unclassified field {fk!r} changed on plant {pname!r} (无法判断).",
+                        )
+                    else:
+                        if fk == "split" and pname in moved_plant_ids:
+                            # Already recorded as split move above
+                            continue
+                        rec = {
+                            "plant": pname,
+                            "field": fk,
+                            "category": cat,
+                            "old": op[fk],
+                            "new": np_[fk],
+                        }
+                        plant_semantic_changes.setdefault(pname, []).append(rec)
+                        _record_semantic(
+                            f"mech_plant:{pname}",
+                            fk,
+                            cat,
+                            op[fk],
+                            np_[fk],
+                            domain="plant_specs",
+                        )
+                        if pname in old_train or pname in new_train:
+                            mech_train_pool_changed = True
+
+    # ------------------------------------------------------------------
+    # 2. Linear families & observation profiles (`model_inputs`)
+    # ------------------------------------------------------------------
+    old_lf = old.get("linear_families") if isinstance(old.get("linear_families"), Mapping) else None
+    new_lf = new.get("linear_families") if isinstance(new.get("linear_families"), Mapping) else None
+    added_families: list[str] = []
+    removed_families: list[str] = []
+    renumbered_families: list[str] = []
+    reordered_families = False
+    lf_comparable = (
+        old_lf is not None
+        and new_lf is not None
+        and isinstance(old_lf.get("family_id_map"), Mapping)
+        and isinstance(new_lf.get("family_id_map"), Mapping)
+    )
+    if not lf_comparable:
+        _mark_unknown(
+            "model_inputs",
+            "linear_families",
+            "missing_section",
+            "Unable to assess linear family ID mapping (missing in snapshot; 无法判断).",
+        )
+    else:
+        old_fmap = dict(old_lf["family_id_map"])
+        new_fmap = dict(new_lf["family_id_map"])
+        added_families = sorted(set(new_fmap) - set(old_fmap))
+        removed_families = sorted(set(old_fmap) - set(new_fmap))
+        renumbered_families = sorted(
+            k for k in (set(old_fmap) & set(new_fmap)) if int(old_fmap[k]) != int(new_fmap[k])
+        )
+        for fam in renumbered_families:
+            _record_semantic(
+                f"linear_family:{fam}",
+                "family_id",
+                "obs_schema_and_units",
+                int(old_fmap[fam]),
+                int(new_fmap[fam]),
+                domain="model_inputs",
+            )
+        if isinstance(old_lf.get("names"), Sequence) and isinstance(new_lf.get("names"), Sequence):
+            lf_order = _diff_ordered_ids(old_lf["names"], new_lf["names"])
+            reordered_families = bool(lf_order["reordered"])
+            if reordered_families:
+                _record_semantic(
+                    "linear_families",
+                    "names_order",
+                    "obs_schema_and_units",
+                    list(old_lf["names"]),
+                    list(new_lf["names"]),
+                    domain="model_inputs",
+                )
+        if old_lf.get("family_map_version") != new_lf.get("family_map_version"):
+            _record_semantic(
+                "linear_families",
+                "family_map_version",
+                "obs_schema_and_units",
+                old_lf.get("family_map_version"),
+                new_lf.get("family_map_version"),
+                domain="model_inputs",
+            )
+
+    old_obs = old.get("obs_profiles") if isinstance(old.get("obs_profiles"), Mapping) else None
+    new_obs = new.get("obs_profiles") if isinstance(new.get("obs_profiles"), Mapping) else None
+    changed_obs_profiles: list[str] = []
+    obs_comparable = old_obs is not None and new_obs is not None
+    if not obs_comparable:
+        _mark_unknown(
+            "model_inputs",
+            "obs_profiles",
+            "missing_section",
+            "Unable to assess observation profile schemas (missing in snapshot; 无法判断).",
+        )
+    else:
+        for v in sorted(old_obs):
+            if v not in new_obs:
+                changed_obs_profiles.append(v)
+                _record_semantic(f"obs_profile:{v}", "removed", "obs_schema_and_units", True, False, domain="model_inputs")
+                continue
+            ov, nv = old_obs[v], new_obs[v]
+            prof_changed = False
+            for key_field in ("keys", "capabilities"):
+                if key_field not in ov or key_field not in nv:
+                    _mark_unknown(
+                        "model_inputs",
+                        f"obs_profiles.{v}.{key_field}",
+                        "missing_field",
+                        f"Missing {key_field!r} on obs_profile {v!r} (无法判断).",
+                    )
+                elif ov.get(key_field) != nv.get(key_field):
+                    prof_changed = True
+                    _record_semantic(
+                        f"obs_profile:{v}",
+                        key_field,
+                        "obs_schema_and_units",
+                        ov.get(key_field),
+                        nv.get(key_field),
+                        domain="model_inputs",
+                    )
+            # `units` added in schema 2.0: flag unknown if missing on one side, compare if present on both
+            if ("units" in ov) != ("units" in nv):
+                _mark_unknown(
+                    "obs_units",
+                    f"obs_profiles.{v}.units",
+                    "missing_in_old" if "units" not in ov else "missing_in_new",
+                    f"Unable to assess unit modes for obs_profile {v!r} (missing in one snapshot; 无法判断).",
+                )
+            elif "units" in ov and ov.get("units") != nv.get("units"):
+                prof_changed = True
+                _record_semantic(
+                    f"obs_profile:{v}",
+                    "units",
+                    "obs_schema_and_units",
+                    ov.get("units"),
+                    nv.get("units"),
+                    domain="model_inputs",
+                )
+            if prof_changed:
+                changed_obs_profiles.append(v)
+        if assessment_status.get("model_inputs") is None:
+            assessment_status["model_inputs"] = "known_unchanged"
+
+    # ------------------------------------------------------------------
+    # 3. Mixtures & unified train_pools (linear mixtures + mech_plants.train)
+    # ------------------------------------------------------------------
+    old_mix = old.get("mixtures") if isinstance(old.get("mixtures"), Mapping) else None
+    new_mix = new.get("mixtures") if isinstance(new.get("mixtures"), Mapping) else None
+    changed_legacy_mixtures: list[str] = []
+    added_mixtures: list[str] = []
+    mix_comparable = old_mix is not None and new_mix is not None
+    if not mix_comparable:
+        _mark_unknown(
+            "train_pools",
+            "mixtures",
+            "missing_section",
+            "Unable to assess linear mixture training pools (missing in snapshot; 无法判断).",
+        )
+    else:
+        changed_legacy_mixtures = sorted(
+            m for m in old_mix if m not in new_mix or old_mix[m].get("weights") != new_mix[m].get("weights")
+        )
+        added_mixtures = sorted(set(new_mix) - set(old_mix))
+        for m in changed_legacy_mixtures:
+            _record_semantic(
+                f"mixture:{m}",
+                "weights",
+                "train_pools",
+                old_mix[m].get("weights"),
+                new_mix[m].get("weights") if m in new_mix else None,
+                domain="train_pools",
+            )
+
+    changed_train_pools: list[str] = [f"mixture:{m}" for m in changed_legacy_mixtures]
+    if mech_train_pool_changed:
+        changed_train_pools.append("mech_plants:train")
+    if mix_comparable and mech_comparable and assessment_status.get("train_pools") is None:
+        assessment_status["train_pools"] = "known_unchanged"
+
+    # ------------------------------------------------------------------
+    # 4. Global scoring contract (`scoring`, introduced in schema 2.0)
+    # ------------------------------------------------------------------
+    old_sc = old.get("scoring") if isinstance(old.get("scoring"), Mapping) else None
+    new_sc = new.get("scoring") if isinstance(new.get("scoring"), Mapping) else None
+    scoring_changed_fields: list[str] = []
+    if old_sc is None or new_sc is None:
+        which = (
+            "missing_in_both"
+            if (old_sc is None and new_sc is None)
+            else ("missing_in_old" if old_sc is None else "missing_in_new")
+        )
+        _mark_unknown(
+            "scoring",
+            "scoring",
+            which,
+            f"Unable to assess global scoring constants ({which}; 无法判断).",
+        )
+    else:
+        assessment_status["scoring"] = "known_unchanged"
+        for fk in sorted(set(old_sc) | set(new_sc)):
+            if fk not in old_sc or fk not in new_sc:
+                _mark_unknown(
+                    "scoring",
+                    f"scoring.{fk}",
+                    "missing_in_old" if fk not in old_sc else "missing_in_new",
+                    f"Scoring field {fk!r} missing on one side (无法判断).",
+                )
+            elif old_sc[fk] != new_sc[fk]:
+                scoring_changed_fields.append(fk)
+                _record_semantic("scoring", fk, "scoring_and_aggregation", old_sc[fk], new_sc[fk], domain="scoring")
+
+    # ------------------------------------------------------------------
+    # 5. Bench suites: ALL existing suites semantic diff + role projection
+    # ------------------------------------------------------------------
+    old_bs = old.get("bench_suites") if isinstance(old.get("bench_suites"), Mapping) else None
+    new_bs = new.get("bench_suites") if isinstance(new.get("bench_suites"), Mapping) else None
+    suites_comparable = (
+        old_bs is not None
+        and new_bs is not None
+        and isinstance(old_bs.get("registered"), Sequence)
+        and isinstance(new_bs.get("registered"), Sequence)
+        and isinstance(old_bs.get("leaderboard"), Sequence)
+        and isinstance(new_bs.get("leaderboard"), Sequence)
+        and isinstance(old_bs.get("specs"), Mapping)
+        and isinstance(new_bs.get("specs"), Mapping)
+    )
+
+    added_suites: list[str] = []
+    removed_suites: list[str] = []
+    added_leaderboard_suites: list[str] = []
+    removed_leaderboard_suites: list[str] = []
+    changed_suites: list[str] = []
+    changed_legacy_suites: list[str] = []
+    suite_change_details: dict[str, list[dict[str, Any]]] = {}
+    suite_role_diffs: dict[str, Any] = {}
+    refs_rebuild_needed: list[str] = []
+    refs_reverify_needed: list[str] = []
+    ref_actions: dict[str, dict[str, Any]] = {}
+    consumer_impacts: dict[str, list[str]] = {
+        "train": list(changed_train_pools),
+        "dev": [],
+        "eval": [],
+        "diagnostic": [],
+        "leaderboard": [],
+        "scoring": list(scoring_changed_fields),
+        "model_inputs": sorted(set(changed_obs_profiles) | set(renumbered_families)),
+    }
+
+    if not suites_comparable:
+        _mark_unknown(
+            "tasks",
+            "bench_suites",
+            "missing_section",
+            "Unable to assess bench suite definitions (missing in snapshot; 无法判断).",
+        )
+        _mark_unknown(
+            "leaderboard",
+            "bench_suites.leaderboard",
+            "missing_section",
+            "Unable to assess leaderboard membership/order (missing in snapshot; 无法判断).",
+        )
+        _mark_unknown(
+            "refs",
+            "bench_suites.specs",
+            "missing_section",
+            "Unable to assess reference recomputation scope (missing in snapshot; 无法判断).",
+        )
+    else:
+        assessment_status["tasks"] = "known_unchanged"
+        assessment_status["leaderboard"] = "known_unchanged"
+        assessment_status["refs"] = "known_unchanged"
+
+        old_reg = [str(x) for x in old_bs["registered"]]
+        new_reg = [str(x) for x in new_bs["registered"]]
+        old_lb = [str(x) for x in old_bs["leaderboard"]]
+        new_lb = [str(x) for x in new_bs["leaderboard"]]
+        old_diag = [str(x) for x in old_bs.get("diagnostic_only", [s for s in old_reg if s not in old_lb])]
+        new_diag = [str(x) for x in new_bs.get("diagnostic_only", [s for s in new_reg if s not in new_lb])]
+        old_specs = old_bs["specs"]
+        new_specs = new_bs["specs"]
+
+        reg_diff = _diff_ordered_ids(old_reg, new_reg)
+        lb_diff = _diff_ordered_ids(old_lb, new_lb)
+        diag_diff = _diff_ordered_ids(old_diag, new_diag)
+        suite_role_diffs = {
+            "registered": reg_diff,
+            "leaderboard": lb_diff,
+            "diagnostic": diag_diff,
+        }
+        added_suites = list(reg_diff["added"])
+        removed_suites = list(reg_diff["removed"])
+        added_leaderboard_suites = list(lb_diff["added"])
+        removed_leaderboard_suites = list(lb_diff["removed"])
+
+        # Display-only notes diff
+        old_notes = old_bs.get("notes") if isinstance(old_bs.get("notes"), Mapping) else {}
+        new_notes = new_bs.get("notes") if isinstance(new_bs.get("notes"), Mapping) else {}
+        for nk in sorted(set(old_notes) | set(new_notes)):
+            if old_notes.get(nk) != new_notes.get(nk):
+                display_only_changes.append(
+                    {
+                        "entity": f"bench_suite:{nk}",
+                        "field": "notes",
+                        "category": "display_only",
+                        "action": "refresh_display_only",
+                    }
+                )
+
+        # Evaluate EVERY existing registered suite (not just leaderboard!)
+        existing_suite_names = sorted(set(old_reg) | set(old_specs))
+        global_loss_changed = any(
+            k in {"bench_version", "l_fail", "huber_delta", "zone_weight", "move_weight", "tau_floor_ratio", "negative_floor"}
+            for k in scoring_changed_fields
+        )
+        removed_plant_set = set(removed_plants)
+        removed_fam_set = set(removed_families)
+        renum_fam_set = set(renumbered_families)
+
+        for s in existing_suite_names:
+            changes_s: list[dict[str, Any]] = []
+            if s not in new_specs:
+                changes_s.append({"field": "removed", "category": "geometry_ports", "old": True, "new": False})
+                _record_semantic(f"bench_suite:{s}", "removed", "geometry_ports", True, False, domain="tasks")
+            else:
+                ospec = old_specs.get(s) if isinstance(old_specs.get(s), Mapping) else {}
+                nspec = new_specs[s] if isinstance(new_specs[s], Mapping) else {}
+                for fk in sorted(set(ospec) | set(nspec)):
+                    if fk not in ospec or fk not in nspec:
+                        _mark_unknown(
+                            "tasks",
+                            f"bench_suites.specs.{s}.{fk}",
+                            "missing_in_old" if fk not in ospec else "missing_in_new",
+                            f"Suite field {fk!r} on {s!r} missing on one side (无法判断).",
+                        )
+                        continue
+                    ov, nv = ospec[fk], nspec[fk]
+                    if ov == nv:
+                        continue
+                    if fk == "dims":
+                        if isinstance(ov, Sequence) and isinstance(nv, Sequence) and len(ov) >= 4 and len(nv) >= 4:
+                            if list(ov[:2]) != list(nv[:2]):
+                                changes_s.append({"field": "dims.ports", "category": "geometry_ports", "old": list(ov[:2]), "new": list(nv[:2])})
+                                _record_semantic(f"bench_suite:{s}", "dims.ports", "geometry_ports", list(ov[:2]), list(nv[:2]), domain="tasks")
+                            if list(ov[2:4]) != list(nv[2:4]):
+                                changes_s.append({"field": "dims.logical_dq", "category": "logical_dims", "old": list(ov[2:4]), "new": list(nv[2:4])})
+                                _record_semantic(f"bench_suite:{s}", "dims.logical_dq", "logical_dims", list(ov[2:4]), list(nv[2:4]), domain="tasks")
+                        else:
+                            changes_s.append({"field": "dims", "category": "geometry_ports", "old": ov, "new": nv})
+                            _record_semantic(f"bench_suite:{s}", "dims", "geometry_ports", ov, nv, domain="tasks")
+                        continue
+                    cat = SUITE_FIELD_CATEGORIES.get(fk, "unknown")
+                    if cat == "display_only":
+                        display_only_changes.append(
+                            {
+                                "entity": f"bench_suite:{s}",
+                                "field": fk,
+                                "category": "display_only",
+                                "action": "refresh_display_only",
+                            }
+                        )
+                    elif cat == "unknown":
+                        _mark_unknown(
+                            "tasks",
+                            f"bench_suites.specs.{s}.{fk}",
+                            "unowned_field",
+                            f"Unclassified field {fk!r} changed on suite {s!r} (无法判断).",
+                        )
+                    else:
+                        changes_s.append({"field": fk, "category": cat, "old": ov, "new": nv})
+                        _record_semantic(f"bench_suite:{s}", fk, cat, ov, nv, domain="tasks")
+
+                # Propagate member plant changes (split moves, removals, physics spec changes)
+                s_fams = set(ospec.get("families") or ()) | set(nspec.get("families") or ())
+                for p in sorted(s_fams):
+                    if p in moved_plant_ids:
+                        changes_s.append({"field": f"plant_split:{p}", "category": "split_membership", "old": "split_changed", "new": p})
+                        _record_semantic(f"bench_suite:{s}", f"plant_split:{p}", "split_membership", "prior_split", "moved_split", domain="tasks")
+                    if p in removed_plant_set:
+                        changes_s.append({"field": f"plant_removed:{p}", "category": "geometry_ports", "old": p, "new": None})
+                        _record_semantic(f"bench_suite:{s}", f"plant_removed:{p}", "geometry_ports", p, None, domain="tasks")
+                    for pchange in plant_semantic_changes.get(p, ()):
+                        changes_s.append(
+                            {
+                                "field": f"plant_spec:{p}.{pchange['field']}",
+                                "category": pchange["category"],
+                                "old": pchange["old"],
+                                "new": pchange["new"],
+                            }
+                        )
+                        _record_semantic(
+                            f"bench_suite:{s}",
+                            f"plant_spec:{p}.{pchange['field']}",
+                            pchange["category"],
+                            pchange["old"],
+                            pchange["new"],
+                            domain="tasks",
+                        )
+
+                # Propagate linear prior family removal/renumbering
+                pf = ospec.get("prior_family") or nspec.get("prior_family")
+                if pf and (pf in removed_fam_set or pf in renum_fam_set):
+                    changes_s.append({"field": f"prior_family:{pf}", "category": "geometry_ports", "old": pf, "new": "changed"})
+                    _record_semantic(f"bench_suite:{s}", f"prior_family:{pf}", "geometry_ports", pf, "changed", domain="tasks")
+
+                # Propagate global loss constant edits
+                if global_loss_changed:
+                    changes_s.append(
+                        {
+                            "field": "scoring_constants",
+                            "category": "scoring_and_aggregation",
+                            "old": "baseline",
+                            "new": list(scoring_changed_fields),
+                        }
+                    )
+
+            if changes_s:
+                suite_change_details[s] = changes_s
+                if any(c["category"] != "governance_metadata" for c in changes_s):
+                    changed_suites.append(s)
+
+        changed_suites = sorted(set(changed_suites))
+        changed_legacy_suites = sorted(s for s in old_lb if s in changed_suites or s not in new_lb)
+
+        # Reference impact analysis: strictly separate rebuild_ref vs reverify_dependency!
+        rebuild_set: set[str] = set()
+        reverify_set: set[str] = set()
+
+        def _needs_trajectory_rebuild(changes_list: list[dict[str, Any]]) -> bool:
+            for c in changes_list:
+                cat = c["category"]
+                fld = c["field"]
+                if cat in _REF_REBUILD_CATEGORIES:
+                    return True
+                if fld in ("permuted", "version", "scoring_constants"):
+                    return True
+            return False
+
+        # Pass 1: reference-owning suites (ablation_of is None)
+        for s in sorted(set(existing_suite_names) | set(added_leaderboard_suites)):
+            spec_new = new_specs.get(s) if isinstance(new_specs.get(s), Mapping) else {}
+            spec_old = old_specs.get(s) if isinstance(old_specs.get(s), Mapping) else {}
+            parent_new = spec_new.get("ablation_of")
+            parent_old = spec_old.get("ablation_of")
+            changes_s = suite_change_details.get(s, [])
+
+            if parent_new is None:
+                reasons: list[str] = []
+                if s in added_leaderboard_suites:
+                    reasons.append("new_leaderboard_suite")
+                if parent_old is not None:
+                    reasons.append(f"detached_from_shared_ref:{parent_old}")
+                if _needs_trajectory_rebuild(changes_s) and s in new_specs:
+                    reasons.append("task_or_scoring_semantics_changed")
+                if reasons:
+                    rebuild_set.add(s)
+                    ref_actions[s] = {
+                        "action": "rebuild_ref",
+                        "shared_ref": None,
+                        "reasons": reasons,
+                    }
+                elif any(c["category"] == "split_membership" for c in changes_s):
+                    reverify_set.add(s)
+                    ref_actions[s] = {
+                        "action": "reverify_dependency",
+                        "shared_ref": None,
+                        "compatible_with_shared_ref": None,
+                        "reasons": ["split_boundary_moved"],
+                    }
+
+        # Pass 2: shared-reference dependent suites (ablation_of != None, e.g. unpaired-12x5 -> synth-12x5)
+        for s in sorted(set(old_specs) | set(new_specs)):
+            spec_new = new_specs.get(s) if isinstance(new_specs.get(s), Mapping) else {}
+            parent = spec_new.get("ablation_of")
+            if not parent:
+                continue
+            changes_s = suite_change_details.get(s, [])
+            parent_spec = new_specs.get(parent) if isinstance(new_specs.get(parent), Mapping) else None
+            mismatched_fields: list[str] = []
+            if parent_spec is not None:
+                for af in _SHARED_REF_ALIGN_FIELDS:
+                    if spec_new.get(af) != parent_spec.get(af):
+                        mismatched_fields.append(af)
+            reasons = []
+            if parent in rebuild_set:
+                reasons.append(f"shared_ref_parent_rebuilt:{parent}")
+            if changes_s:
+                reasons.append("ablation_suite_semantics_changed")
+            if mismatched_fields:
+                reasons.append(f"shared_ref_mismatch_with_parent:{parent}({','.join(mismatched_fields)})")
+            if reasons:
+                reverify_set.add(s)
+                ref_actions[s] = {
+                    "action": "reverify_dependency",
+                    "shared_ref": str(parent),
+                    "compatible_with_shared_ref": len(mismatched_fields) == 0,
+                    "mismatched_alignment_fields": mismatched_fields,
+                    "reasons": reasons,
+                }
+
+        refs_rebuild_needed = sorted(rebuild_set)
+        refs_reverify_needed = sorted(reverify_set)
+        if refs_rebuild_needed or refs_reverify_needed:
+            assessment_status["refs"] = "known_changed"
+
+        # Project suite impacts onto built-in roles & externally supplied consumer manifests
+        dev_set = set(old_bs.get("roles", {}).get("dev", ["mech-dev"])) | set(new_bs.get("roles", {}).get("dev", ["mech-dev"]))
+        lb_union = set(old_lb) | set(new_lb)
+        diag_union = set(old_diag) | set(new_diag)
+        all_affected_suites = set(changed_suites) | set(removed_suites) | set(refs_rebuild_needed) | set(refs_reverify_needed)
+
+        consumer_impacts["dev"] = sorted(s for s in all_affected_suites if s in dev_set)
+        consumer_impacts["eval"] = sorted(s for s in all_affected_suites if s not in dev_set)
+        consumer_impacts["diagnostic"] = sorted(s for s in all_affected_suites if s in diag_union)
+        consumer_impacts["leaderboard"] = sorted(
+            (set(changed_legacy_suites) | set(added_leaderboard_suites) | set(removed_leaderboard_suites))
+            | ({"<order_changed>"} if lb_diff["reordered"] else set())
+        )
+        if consumer_impacts["leaderboard"]:
+            assessment_status["leaderboard"] = "known_changed"
+            retest_scopes.add("leaderboard_aggregation")
+
+        if consumer_suites:
+            for cname, csuites in sorted(consumer_suites.items()):
+                c_list = [str(x) for x in csuites]
+                hit_c = sorted(
+                    s for s in c_list if s in all_affected_suites or s not in new_specs
+                )
+                consumer_impacts[str(cname)] = hit_c
+
+    # ------------------------------------------------------------------
+    # 6. Summary counters (NEVER fake 0 when a domain is unknown!)
+    # ------------------------------------------------------------------
+    tasks_unknown = assessment_status.get("tasks") == "unknown"
+    inputs_unknown = assessment_status.get("model_inputs") == "unknown"
+    pools_unknown = assessment_status.get("train_pools") == "unknown"
+    lb_unknown = assessment_status.get("leaderboard") == "unknown"
+    refs_unknown = assessment_status.get("refs") == "unknown"
+
+    # Extra split-boundary moves that don't touch a registered suite still affect split-based tasks
+    non_suite_split_moves = 0
+    if mech_comparable and suites_comparable:
+        suite_covered_plants = set()
+        for sp in old_bs["specs"].values():
+            if isinstance(sp, Mapping):
+                suite_covered_plants.update(sp.get("families") or ())
+        non_suite_split_moves = sum(1 for mp in moved_plants if mp["id"] not in suite_covered_plants)
+
+    legacy_tasks_affected: Optional[int] = (
+        None
+        if tasks_unknown
+        else (len(changed_suites) + len(removed_plants) + len(removed_families) + non_suite_split_moves)
+    )
+    legacy_model_inputs_affected: Optional[int] = (
+        None
+        if inputs_unknown
+        else (len(changed_obs_profiles) + len(renumbered_families) + int(reordered_families))
+    )
+    legacy_train_pools_changed: Optional[int] = (
+        None if pools_unknown else len(changed_train_pools)
+    )
+    legacy_leaderboard_changed: Optional[int] = (
+        None
+        if lb_unknown
+        else (int(old_bs["leaderboard"] != new_bs["leaderboard"]) + len(changed_legacy_suites))
+    )
+    recompute_refs_needed: Optional[list[str]] = None if refs_unknown else list(refs_rebuild_needed)
+
+    has_semantic_changes = bool(semantic_changes) or bool(refs_rebuild_needed) or bool(refs_reverify_needed)
+    has_unknowns = bool(unknown_assessments)
+    if has_semantic_changes and has_unknowns:
+        overall_verdict = "impact_detected_with_unknowns"
+    elif has_semantic_changes:
+        overall_verdict = "impact_detected"
+    elif has_unknowns:
+        overall_verdict = "unknown"
+    elif display_only_changes:
+        overall_verdict = "display_only"
+    else:
+        overall_verdict = "zero_impact"
+
+    replay_advisory = _classify_runtime_files(changed_files or ())
+
+    return {
+        "schema": "hflash-catalog-diff/2.0",
+        "old_schema": old.get("schema", "unknown"),
+        "new_schema": new.get("schema", "unknown"),
+        "overall_verdict": overall_verdict,
+        "has_unknown_assessments": has_unknowns,
+        "assessment_status": assessment_status,
+        "unknown_assessments": unknown_assessments,
+        "display_only_changes": display_only_changes,
+        "semantic_changes": semantic_changes,
+        "retest_scopes": sorted(retest_scopes),
+        "added_plants": added_plants,
+        "removed_plants": removed_plants,
+        "moved_plants": moved_plants,
+        "mech_role_diffs": mech_role_diffs,
+        "added_families": added_families,
+        "removed_families": removed_families,
+        "renumbered_families": renumbered_families,
+        "reordered_families": reordered_families,
+        "added_mixtures": added_mixtures,
+        "changed_legacy_mixtures": changed_legacy_mixtures,
+        "changed_train_pools": changed_train_pools,
+        "added_suites": added_suites,
+        "removed_suites": removed_suites,
+        "added_leaderboard_suites": added_leaderboard_suites,
+        "removed_leaderboard_suites": removed_leaderboard_suites,
+        "changed_suites": changed_suites,
+        "changed_legacy_suites": changed_legacy_suites,
+        "suite_change_details": suite_change_details,
+        "suite_role_diffs": suite_role_diffs,
+        "changed_obs_profiles": changed_obs_profiles,
+        "scoring_changed_fields": scoring_changed_fields,
+        "consumer_impacts": consumer_impacts,
+        "refs_rebuild_needed": None if refs_unknown else refs_rebuild_needed,
+        "refs_reverify_needed": None if refs_unknown else refs_reverify_needed,
+        "ref_actions": ref_actions,
+        "legacy_tasks_affected": legacy_tasks_affected,
+        "legacy_model_inputs_affected": legacy_model_inputs_affected,
+        "legacy_train_pools_changed": legacy_train_pools_changed,
+        "legacy_leaderboard_changed": legacy_leaderboard_changed,
+        "recompute_refs_needed": recompute_refs_needed,
+        "trajectory_replay_advisory": replay_advisory,
+    }
+
+
+def _fmt_count(v: Any) -> str:
+    return "unknown (无法判断)" if v is None else str(int(v))
+
+
+def _fmt_list(v: Any) -> str:
+    if v is None:
+        return "unknown (无法判断)"
+    return ", ".join(str(x) for x in v) if v else "none"
+
+
+def format_impact_report(
+    diff: Mapping[str, Any],
+    *,
+    markdown: bool = False,
+    base_ref: Optional[str] = None,
+    head_ref: Optional[str] = None,
+) -> str:
+    """Format a merge-preview governance report from `diff_catalog_snapshots()` (#532, #536)."""
     added_parts: list[str] = []
     if diff.get("added_plants"):
-        added_parts.append(f"{len(diff['added_plants'])} mech plant(s)")
+        added_parts.append(f"{len(diff['added_plants'])} mech plant(s): {', '.join(diff['added_plants'])}")
     if diff.get("added_families"):
-        added_parts.append(f"{len(diff['added_families'])} linear family(ies)")
+        added_parts.append(f"{len(diff['added_families'])} linear family(ies): {', '.join(diff['added_families'])}")
+    if diff.get("added_mixtures"):
+        added_parts.append(f"{len(diff['added_mixtures'])} mixture(s): {', '.join(diff['added_mixtures'])}")
     if diff.get("added_suites"):
-        added_parts.append(f"{len(diff['added_suites'])} suite(s)")
-    added_str = ", ".join(added_parts) if added_parts else "none"
-    recompute = ", ".join(diff.get("recompute_refs_needed", ())) or "none"
-    return "\n".join(
-        [
-            f"Added                     : {added_str}",
-            f"Legacy tasks affected     : {int(diff.get('legacy_tasks_affected', 0))}",
-            f"Legacy model inputs diff  : {int(diff.get('legacy_model_inputs_affected', 0))}",
-            f"Legacy train pools diff   : {int(diff.get('legacy_train_pools_changed', 0))}",
-            f"Legacy leaderboard diff   : {int(diff.get('legacy_leaderboard_changed', 0))}",
-            f"Recompute refs needed     : {recompute}",
-        ]
+        added_parts.append(f"{len(diff['added_suites'])} suite(s): {', '.join(diff['added_suites'])}")
+    added_str = "; ".join(added_parts) if added_parts else "none"
+
+    moved = diff.get("moved_plants") or []
+    moved_str = ", ".join(f"{m['id']} ({m['from']}->{m['to']})" for m in moved) if moved else "none"
+    display_changes = diff.get("display_only_changes") or []
+    display_str = (
+        ", ".join(f"{c['entity']}.{c['field']}" for c in display_changes) if display_changes else "none"
     )
+    unknowns = diff.get("unknown_assessments") or []
+    unknown_str = (
+        "; ".join(f"{u['field']} ({u['reason']})" for u in unknowns) if unknowns else "none"
+    )
+    consumers = diff.get("consumer_impacts") or {}
+    affected_consumers = {k: v for k, v in consumers.items() if v}
+    consumers_str = (
+        "; ".join(f"{k}=[{', '.join(v)}]" for k, v in affected_consumers.items())
+        if affected_consumers
+        else "none"
+    )
+    retest_str = _fmt_list(diff.get("retest_scopes") or [])
+    rebuild_str = _fmt_list(diff.get("refs_rebuild_needed"))
+    reverify_str = _fmt_list(diff.get("refs_reverify_needed"))
+    verdict = str(diff.get("overall_verdict", "unknown"))
+    verdict_disp = "unknown (无法判断)" if verdict == "unknown" else verdict
+    advisory = diff.get("trajectory_replay_advisory") or {}
+
+    if markdown:
+        lines = ["## Hflash Catalog Impact Preview"]
+        if base_ref or head_ref:
+            lines.append(f"- **Baseline**: `{base_ref or 'base'}` (`{diff.get('old_schema', '?')}`) -> **Head**: `{head_ref or 'head'}` (`{diff.get('new_schema', '?')}`)")
+        lines.append(f"- **Overall verdict**: `{verdict_disp}`")
+        lines.append(f"- **Added**: {added_str}")
+        lines.append(f"- **Moved across splits**: {moved_str}")
+        lines.append(f"- **Display-only changes (refresh UI/docs only, zero retest)**: {display_str}")
+        lines.append(f"- **Unknown / cannot assess**: {unknown_str}")
+        lines.append("")
+        lines.append("| Domain | Status / Count | Details |")
+        lines.append("|---|---|---|")
+        lines.append(f"| Legacy tasks affected | `{_fmt_count(diff.get('legacy_tasks_affected'))}` | {_fmt_list(diff.get('changed_suites'))} |")
+        lines.append(f"| Legacy model inputs | `{_fmt_count(diff.get('legacy_model_inputs_affected'))}` | obs={_fmt_list(diff.get('changed_obs_profiles'))}; fam={_fmt_list(diff.get('renumbered_families'))} |")
+        lines.append(f"| Legacy train pools | `{_fmt_count(diff.get('legacy_train_pools_changed'))}` | {_fmt_list(diff.get('changed_train_pools'))} |")
+        lines.append(f"| Legacy leaderboard | `{_fmt_count(diff.get('legacy_leaderboard_changed'))}` | {_fmt_list(consumers.get('leaderboard'))} |")
+        lines.append(f"| Refs to rebuild | `{len(diff['refs_rebuild_needed']) if isinstance(diff.get('refs_rebuild_needed'), list) else 'unknown'}` | {rebuild_str} |")
+        lines.append(f"| Refs to re-verify (shared/split) | `{len(diff['refs_reverify_needed']) if isinstance(diff.get('refs_reverify_needed'), list) else 'unknown'}` | {reverify_str} |")
+        lines.append("")
+        lines.append(f"- **Affected consumers**: {consumers_str}")
+        lines.append(f"- **Required retest scopes**: {retest_str}")
+        if advisory.get("required"):
+            lines.append(f"- **Trajectory replay required** (runtime/equation files changed): `{', '.join(advisory.get('changed_runtime_files', ()))[:300]}`")
+            for h in advisory.get("targeted_hints", ()):
+                lines.append(f"  - {h}")
+        else:
+            lines.append(f"- **Replay note**: {advisory.get('note', '')}")
+        return "\n".join(lines)
+
+    out_lines = [
+        f"Overall verdict           : {verdict_disp}",
+        f"Added                     : {added_str}",
+        f"Moved across splits       : {moved_str}",
+        f"Display-only changes      : {display_str}",
+        f"Unknown / cannot assess   : {unknown_str}",
+        f"Affected consumers        : {consumers_str}",
+        f"Retest scopes             : {retest_str}",
+        f"Legacy tasks affected     : {_fmt_count(diff.get('legacy_tasks_affected'))}",
+        f"Legacy model inputs diff  : {_fmt_count(diff.get('legacy_model_inputs_affected'))}",
+        f"Legacy train pools diff   : {_fmt_count(diff.get('legacy_train_pools_changed'))}",
+        f"Legacy leaderboard diff   : {_fmt_count(diff.get('legacy_leaderboard_changed'))}",
+        f"Recompute refs needed     : {rebuild_str}",
+        f"Reverify refs needed      : {reverify_str}",
+    ]
+    if advisory.get("required"):
+        out_lines.append(f"Trajectory replay needed  : {', '.join(advisory.get('changed_runtime_files', ()))}")
+    return "\n".join(out_lines)
 
 
 __all__ = [
     "BUILD_ONLY_TASK_FIELDS",
+    "CATALOG_FIELD_OWNERSHIP",
+    "CATEGORY_RETEST_SCOPES",
     "CompiledTask",
     "EXPERIMENT_MUTABLE_TASK_FIELDS",
+    "PLANT_FIELD_CATEGORIES",
+    "SUITE_FIELD_CATEGORIES",
     "ScenarioSpec",
     "SuiteRecipe",
     "SupplyCapEvent",
