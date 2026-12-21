@@ -43,6 +43,7 @@ from hflash.bench.progress import (
     format_progress_headline,
     load_progress_ledger,
     per_unit_log_progress,
+    remap_progress_ledger_origins,
     save_progress_ledger,
     score_progress_run,
 )
@@ -147,6 +148,7 @@ __all__ = [
     "per_unit_recovery",
     "read_legacy_h4",
     "read_manifest",
+    "remap_progress_ledger_origins",
     "save_progress_ledger",
     "score_progress_run",
     "sha256_bytes",

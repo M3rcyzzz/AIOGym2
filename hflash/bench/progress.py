@@ -59,6 +59,7 @@ class ProgressUnitSpec:
     privileged_ref_cost: Optional[float] = None
     horizon: int = 720
     variant_weight: float = 1.0
+    variant_name: str = ""
     description: str = ""
 
     def __post_init__(self) -> None:
@@ -167,6 +168,7 @@ class ProgressBaselineSpec:
                     "base_cost": repr(float(u.base_cost)),
                     "epsilon": repr(float(u.epsilon)),
                     "variant_weight": repr(float(u.variant_weight)),
+                    **({"variant_name": u.variant_name} if u.variant_name else {}),
                     "is_quiet": bool(u.is_quiet),
                     "has_economic_profit": bool(u.has_economic_profit),
                 }
@@ -235,6 +237,7 @@ class ProgressBaselineSpec:
                 privileged_ref_cost=None if u.get("privileged_ref_cost") is None else float(u["privileged_ref_cost"]),
                 horizon=int(u.get("horizon", 720)),
                 variant_weight=float(u.get("variant_weight", 1.0)),
+                variant_name=str(u.get("variant_name", "")),
                 description=str(u.get("description", "")),
             )
             for u in data["units"]
@@ -775,6 +778,7 @@ def score_progress_run(
             "horizon": int(u.horizon),
             "permissions": u.permissions,
             "variant_weight": float(u.variant_weight),
+            **({"variant_name": u.variant_name} if u.variant_name else {}),
             "executed_steps": None if ob.executed_steps is None else int(ob.executed_steps),
             "settled_steps": None if ob.settled_steps is None else int(ob.settled_steps),
             "is_quiet": False,
@@ -986,8 +990,12 @@ def compare_progress_reports(
     n_bootstrap: int = 2000,
     bootstrap_seed: int = 202613,
     tail_regression_limit: float = DEFAULT_TAIL_REGRESSION_LIMIT,
+    min_practical_delta_p: float = 0.0,
 ) -> dict[str, Any]:
-    """Paired comparison `cand - prev` with strict contract identity, origin weighting & unrounded precision (#543, #545)."""
+    """Paired comparison `cand - prev` with strict contract identity, origin weighting & unrounded precision (#543, #545, #547)."""
+    min_delta = float(min_practical_delta_p)
+    if not (math.isfinite(min_delta) and min_delta >= 0.0):
+        raise ValueError(f"min_practical_delta_p must be finite and >= 0, got {min_practical_delta_p!r}")
     prev_u = prev_report.get("per_unit")
     cand_u = cand_report.get("per_unit")
 
@@ -1117,9 +1125,12 @@ def compare_progress_reports(
     elif not ci["sufficient_sample"]:
         verdict = "inconclusive_insufficient_origins"
         promote = False
-    elif ci["ci_lo"] is not None and float(ci["ci_lo"]) > 0.0:
+    elif ci["ci_lo"] is not None and float(ci["ci_lo"]) > min_delta:
         verdict = "improved"
         promote = True
+    elif min_delta > 0.0 and ci["ci_lo"] is not None and float(ci["ci_lo"]) > 0.0:
+        verdict = "below_practical_threshold"
+        promote = False
     elif ci["ci_hi"] is not None and float(ci["ci_hi"]) < 0.0:
         verdict = "regressed"
         promote = False
@@ -1146,6 +1157,7 @@ def compare_progress_reports(
         "tail_worst10_delta_p": tail_delta,
         "new_disqualifying_count": len(new_disqualifying_units),
         "new_disqualifying_units": new_disqualifying_units,
+        "min_practical_delta_p": min_delta,
         "verdict": verdict,
         "promote": promote,
         "blockers": blockers,
@@ -1199,8 +1211,9 @@ def compare_progress_ledgers(
     n_bootstrap: int = 2000,
     bootstrap_seed: int = 202613,
     tail_regression_limit: float = DEFAULT_TAIL_REGRESSION_LIMIT,
+    min_practical_delta_p: float = 0.0,
 ) -> dict[str, Any]:
-    """Compare two persisted sidecar ledgers directly in a separate offline process without re-running policies (#545)."""
+    """Compare two persisted sidecar ledgers directly in a separate offline process without re-running policies (#545, #547)."""
     prev_spec = ProgressBaselineSpec.from_dict(prev_ledger["spec"])
     cand_spec = ProgressBaselineSpec.from_dict(cand_ledger["spec"])
     res = compare_progress_reports(
@@ -1210,6 +1223,7 @@ def compare_progress_ledgers(
         n_bootstrap=n_bootstrap,
         bootstrap_seed=bootstrap_seed,
         tail_regression_limit=tail_regression_limit,
+        min_practical_delta_p=min_practical_delta_p,
     )
     if prev_spec.contract_sha256 != cand_spec.contract_sha256 and res["verdict"] != "incomparable_contract_mismatch":
         res["complete_pair"] = False
@@ -1223,6 +1237,121 @@ def compare_progress_ledgers(
     res["cand_step"] = cand_ledger.get("step")
     _assert_all_finite(res)
     return res
+
+
+def remap_progress_ledger_origins(
+    ledger: Mapping[str, Any],
+    origin_map: Mapping[str, str],
+    *,
+    new_spec_version: str,
+    permissions_map: Optional[Mapping[str, Literal["public", "unpaired"]]] = None,
+    variant_name_map: Optional[Mapping[str, str]] = None,
+    new_task_sha256: Optional[str] = None,
+    n_bootstrap: int = 500,
+    bootstrap_seed: int = 202612,
+) -> dict[str, Any]:
+    """Offline zero-rerun recomputation of a persisted ledger under a verified physical-origin remap (#547)."""
+    if not isinstance(ledger, Mapping) or ledger.get("schema") != LEDGER_SCHEMA:
+        raise ValueError(f"Expected {LEDGER_SCHEMA!r} ledger for origin remap")
+    old_spec = ProgressBaselineSpec.from_dict(ledger["spec"])
+    old_report = ledger["report"]
+    old_per_unit = old_report.get("per_unit")
+    if not isinstance(old_per_unit, Mapping) or not old_per_unit:
+        raise ValueError("Cannot remap origins on a summary-only ledger missing per_unit records")
+
+    new_units: list[ProgressUnitSpec] = []
+    observations: list[ProgressObservation] = []
+    for u in old_spec.units:
+        new_origin = str(origin_map.get(u.unit_id, u.origin_id))
+        new_perm = permissions_map.get(u.unit_id, u.permissions) if permissions_map else u.permissions
+        new_vname = str(variant_name_map.get(u.unit_id, u.variant_name)) if variant_name_map else u.variant_name
+        new_units.append(
+            ProgressUnitSpec(
+                unit_id=u.unit_id,
+                group=u.group,
+                family=u.family,
+                origin_id=new_origin,
+                base_cost=u.base_cost,
+                epsilon=u.epsilon,
+                permissions=new_perm,
+                is_quiet=u.is_quiet,
+                has_economic_profit=u.has_economic_profit,
+                privileged_ref_cost=u.privileged_ref_cost,
+                horizon=u.horizon,
+                variant_weight=u.variant_weight,
+                variant_name=new_vname,
+                description=u.description,
+            )
+        )
+        rec = old_per_unit.get(u.unit_id)
+        if isinstance(rec, Mapping):
+            disq = set(str(r) for r in rec.get("disqualifiers", ()))
+            observations.append(
+                ProgressObservation(
+                    unit_id=u.unit_id,
+                    cost=rec.get("cost"),
+                    travel=float(rec.get("travel", 0.0)),
+                    drift=float(rec.get("drift", 0.0)),
+                    failed="numeric_fail" in disq,
+                    tripped="trip" in disq,
+                    hard_violation="hard_violation" in disq,
+                    skipped="skipped" in disq,
+                    refused="refused" in disq,
+                    fallback="fallback" in disq,
+                    executed_steps=rec.get("executed_steps"),
+                    settled_steps=rec.get("settled_steps"),
+                )
+            )
+
+    task_sha = (
+        str(new_task_sha256)
+        if new_task_sha256 is not None
+        else hashlib.sha256(
+            json.dumps(
+                {
+                    "remapped_from_task_sha256": old_spec.task_sha256,
+                    "new_spec_version": str(new_spec_version),
+                    "units": [
+                        (u.unit_id, u.origin_id, u.variant_name, int(u.horizon), u.permissions)
+                        for u in new_units
+                    ],
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
+    )
+    new_spec = ProgressBaselineSpec(
+        name=old_spec.name,
+        version=str(new_spec_version),
+        baseline_controller=old_spec.baseline_controller,
+        baseline_permissions=old_spec.baseline_permissions,
+        units=tuple(new_units),
+        group_weights=old_spec.group_weights,
+        task_sha256=task_sha,
+        cost_version=old_spec.cost_version,
+        epsilon_source=old_spec.epsilon_source,
+        baseline_selection_policy=old_spec.baseline_selection_policy,
+        min_origins=old_spec.min_origins,
+    )
+    new_report = score_progress_run(
+        new_spec,
+        observations,
+        candidate_name=str(old_report.get("candidate", "candidate")),
+        n_bootstrap=n_bootstrap,
+        bootstrap_seed=bootstrap_seed,
+        require_settled_steps=bool(old_report.get("settlement_verified", False)),
+    )
+    new_ledger = build_progress_ledger(
+        new_spec,
+        new_report,
+        checkpoint_ref=str(ledger.get("checkpoint_ref", "")),
+        step=ledger.get("step"),
+    )
+    new_ledger["remapped_from_contract_sha256"] = old_spec.contract_sha256
+    new_ledger["remapped_from_version"] = old_spec.version
+    _assert_all_finite(new_ledger)
+    return new_ledger
 
 
 def compare_paired_seeds(
@@ -1325,6 +1454,7 @@ __all__ = [
     "format_progress_headline",
     "load_progress_ledger",
     "per_unit_log_progress",
+    "remap_progress_ledger_origins",
     "save_progress_ledger",
     "score_progress_run",
 ]

@@ -1562,3 +1562,136 @@ def test_545_run_dev_val_real_horizons_missing_baseline_and_sidecar_ledger(tmp_p
     assert "single:single:u0" in dp_m["eligibility"]["missing_baseline_units"]
 
 
+def test_547_pairrig_parent_origins_permissions_row_permute_and_v2_remap() -> None:
+    """#547: PairRig emits true physical parent origins & actual prior visibility; row permute is invariant; v2 remap works & unknown versions fail."""
+    from dataclasses import replace
+
+    from aio.m4.eval_envs import DEV_CASE_MAP, PairRig
+    from aio.m4.rl import digest, roll
+    from aio.m4.train import recompute_m4_dev_v2_ledger, run_dev_val
+    from hflash.bench.progress import (
+        ProgressBaselineSpec,
+        ProgressObservation,
+        compare_progress_ledgers,
+        compare_progress_reports,
+        score_progress_run,
+    )
+
+    torch.manual_seed(5)
+    cfg = _tiny_cfg(window=32, archive=1)
+    net = DirectPolicy(cfg).eval()
+    b = 8
+    d = run_dev_val(net, cfg, dev="cpu", eval_batch=b, eval_steps=48, amp=False)
+    panel = ProgressBaselineSpec.from_dict(d["dev_progress_ledger"]["spec"])
+    assert panel.version == "v3-b8-s48-ps40"
+
+    # 1) Exact #547 generator-to-ledger physical draw audit
+    for task in ("sign", "delay"):
+        rigs = []
+        for where in ("recent", "archive"):
+            c = DEV_CASE_MAP[f"pair_{task}_{where}"]
+            e = PairRig(cfg, n=b // 2, steps=40, seed=c.seed, task=task, where=where, view="right", device="cpu", lag_pair=c.lag_pair)
+            rows = [u for u in panel.units if u.group == f"pair_{task}" and u.family == where]
+            assert len(rows) == e.b == b
+            key = torch.stack((e.gain.abs(), e.dt, e.target[:, 0]), 1)
+            # Every twin pair shares physical draw AND shares ledger origin_id (4/4)
+            assert int((key[::2] == key[1::2]).all(1).sum()) == b // 2
+            assert sum(rows[k].origin_id == rows[k + 1].origin_id for k in range(0, b, 2)) == b // 2
+            assert all(rows[k].origin_id == e.parent_ids[k] for k in range(b))
+            assert all(rows[k].variant_name == e.variant_names[k] for k in range(b))
+            # Permissions match actual prior visibility: sign -> unpaired (0 known), delay -> public (8 known)
+            expected_perm = "public" if task == "delay" else "unpaired"
+            assert int(e.prior[:, 0, 0, 2].sum()) == (b if task == "delay" else 0)
+            assert all(u.permissions == expected_perm for u in rows)
+            rigs.append((key, rows, c.seed))
+        (x, xr, xs), (y, yr, ys) = rigs
+        assert xs != ys
+        assert int((x == y).all(1).sum()) == 0
+        # Zero unrelated rows across recent & archive falsely share origin_id!
+        assert sum(a.origin_id == b_.origin_id for a, b_ in zip(xr, yr)) == 0
+
+    # 2) Exact #547 synthetic +0.0375P opposite-sign test MUST stay inconclusive/False on BOTH aligned & opposite!
+    for align in (False, True):
+        pa = []
+        pb = []
+        for u in panel.units:
+            idx = int(u.unit_id.rsplit("u", 1)[1])
+            shift = 0.0
+            if u.group == "pair_sign":
+                high = (idx // 2) % 2 == 0
+                if u.family == "archive" and not align:
+                    high = not high
+                shift = 2.5 if high else -1.5
+            x = u.base_cost
+            pa.append(ProgressObservation(u.unit_id, x, settled_steps=u.horizon, executed_steps=u.horizon))
+            pb.append(
+                ProgressObservation(
+                    u.unit_id,
+                    (x + u.epsilon) * math.exp(-shift / 100.0) - u.epsilon if shift else x,
+                    settled_steps=u.horizon,
+                    executed_steps=u.horizon,
+                )
+            )
+        q = compare_progress_reports(
+            panel,
+            score_progress_run(panel, pa, candidate_name="A"),
+            score_progress_run(panel, pb, candidate_name="B"),
+        )
+        assert abs(q["delta_p"] - 0.0375) < 1e-4
+        assert abs(q["ci95"]["ci_lo"] - (-0.075)) < 1e-4
+        assert abs(q["ci95"]["ci_hi"] - 0.15) < 1e-4
+        assert q["verdict"] == "inconclusive" and q["promote"] is False
+
+    # 3) PairRig.permute_rows moves physical tensors AND parent_ids/variant_names/unit_permissions in lockstep!
+    c_sr = DEV_CASE_MAP["pair_sign_recent"]
+    e0 = PairRig(cfg, n=4, steps=24, seed=c_sr.seed, task="sign", where="recent", view="right", device="cpu")
+    e1 = PairRig(cfg, n=4, steps=24, seed=c_sr.seed, task="sign", where="recent", view="right", device="cpu")
+    perm = [5, 4, 1, 0, 7, 6, 3, 2]
+    e1.permute_rows(perm)
+    assert [e0.parent_ids[i] for i in perm] == list(e1.parent_ids)
+    assert [e0.variant_names[i] for i in perm] == list(e1.variant_names)
+    assert [e0.unit_permissions[i] for i in perm] == list(e1.unit_permissions)
+    j0 = digest(roll(net, e0, 24, 1, c_sr.seed + 1, 0.0))["J"].tolist()
+    j1 = digest(roll(net, e1, 24, 1, c_sr.seed + 1, 0.0))["J"].tolist()
+    for pos, src_idx in enumerate(perm):
+        assert abs(j1[pos] - j0[src_idx]) < 1e-5
+
+    # 4) Confirmed v2 ledger offline remap reproduces exact v3 origins & permissions; unknown version is refused!
+    v2_units = tuple(
+        replace(
+            u,
+            origin_id=f"{u.group}:u{u.unit_id.rsplit('u', 1)[1]}" if u.group.startswith("pair_") else u.origin_id,
+            permissions="unpaired" if u.group.startswith("pair_") else u.permissions,
+            variant_name="",
+        )
+        for u in panel.units
+    )
+    v2_spec = replace(panel, version="v2-b8-s48-ps40", units=v2_units)
+    v2_obs = [
+        ProgressObservation(
+            u.unit_id,
+            d["dev_progress_ledger"]["report"]["per_unit"][u.unit_id]["cost"],
+            travel=d["dev_progress_ledger"]["report"]["per_unit"][u.unit_id]["travel"],
+            drift=d["dev_progress_ledger"]["report"]["per_unit"][u.unit_id]["drift"],
+            executed_steps=u.horizon,
+            settled_steps=u.horizon,
+        )
+        for u in v2_spec.units
+    ]
+    from hflash.bench.progress import build_progress_ledger
+
+    v2_ledger = build_progress_ledger(
+        v2_spec, score_progress_run(v2_spec, v2_obs, candidate_name="v2_old", require_settled_steps=True), checkpoint_ref="old", step=10
+    )
+    remapped = recompute_m4_dev_v2_ledger(v2_ledger)
+    rem_spec = ProgressBaselineSpec.from_dict(remapped["spec"])
+    assert rem_spec.version == "v3-b8-s48-ps40-remapped"
+    assert [(u.unit_id, u.origin_id, u.permissions, u.variant_name) for u in rem_spec.units] == [
+        (u.unit_id, u.origin_id, u.permissions, u.variant_name) for u in panel.units
+    ]
+    # Unknown generator version MUST raise ValueError instead of silently rewriting
+    unknown_ledger = {**v2_ledger, "spec": {**v2_ledger["spec"], "version": "v99-unknown"}}
+    with pytest.raises(ValueError, match="confirmed 'm4_dev_val' v2-\\*"):
+        recompute_m4_dev_v2_ledger(unknown_ledger)
+
+
