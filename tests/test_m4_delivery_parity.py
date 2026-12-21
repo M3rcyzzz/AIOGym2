@@ -2329,9 +2329,22 @@ def test_issue_558_item3_unit_compatibility_guard_t_h_vs_kg_h_invariance() -> No
     assert dec_in_t["moves"]["steam"]["move"] == dec_in_kg["moves"]["steam"]["move"]
     assert dec_in_kg["moves"]["steam"]["delta"] == pytest.approx(1000.0 * dec_in_t["moves"]["steam"]["delta"], abs=1e-9)
 
-    # 3. Explicit unit mismatch on same-quantity source (`inner_loop_pv` in `kg/h` vs command `t/h`; `direct` `m3/h` vs `%`)
-    dec_mis, row_mis, _, _ = _run_case(
+    # 3. Verified exact-case SI linear conversion (`t/h` vs `kg/h`) converts cleanly to match `t/h` bit-for-bit,
+    #    while cross-dimension / incompatible units (`t/h` vs `m3/h`, `direct` `m3/h` vs `%`) remain strictly blocked!
+    dec_conv, row_conv, mu_conv, caps_conv = _run_case(
         1.0, "t/h", actual_source="inner_loop_pv", actual_val=54000.0, actual_unit="kg/h", actual_range=None
+    )
+    assert caps_conv["port_capabilities"]["steam"]["gap_subtractable"] is True
+    assert caps_conv["port_capabilities"]["steam"]["actual_to_cmd_scale"] == pytest.approx(1e-3)
+    assert dec_conv["port_feedback"]["steam"]["gap_defined"] is True
+    assert dec_conv["port_feedback"]["steam"]["actual_in_cmd_unit"] == pytest.approx(54.0)
+    assert dec_conv["port_feedback"]["steam"]["actual_gap"] == pytest.approx(-3.0)
+    assert dec_conv["port_feedback"]["steam"]["inner_pv_gap"] == pytest.approx(-3.0)
+    assert row_conv == row_in_t
+    assert torch.equal(mu_conv, mu_in_t)
+
+    dec_mis, row_mis, _, _ = _run_case(
+        1.0, "t/h", actual_source="inner_loop_pv", actual_val=54.0, actual_unit="m3/h", actual_range=None
     )
     assert dec_mis["port_feedback"]["steam"]["gap_subtractable"] is False
     assert dec_mis["port_feedback"]["steam"]["gap_defined"] is False
@@ -2364,6 +2377,84 @@ def test_issue_558_item3_unit_compatibility_guard_t_h_vs_kg_h_invariance() -> No
     pt_bad_rng["mv"]["steam"]["actual_range"] = [100.0, 0.0]
     with pytest.raises(ValueError, match="actual_range"):
         ControlV1Session(pt_bad_rng)
+
+
+def test_issue_554_case_sensitive_si_unit_conversion_mw_mw_kw() -> None:
+    """#554 Item 4: Exact BIPM SI case preservation & linear conversion (`MW` vs `mW` vs `kW`),
+    plus strict rejection of wrong-case `'mw'`, cross-dimension `'%'`/`'mbar'`, and affine `'°C'` vs `'K'`."""
+    from aio.m4.control_v1 import _normalize_unit, _resolve_actual_gap_compatibility
+
+    # 1. Exact case preserved (NEVER `.lower()` conflating MW and mW!)
+    assert _normalize_unit(" MW ") == "MW"
+    assert _normalize_unit(" mW ") == "mW"
+    assert _normalize_unit("MW") != _normalize_unit("mW")
+    assert _resolve_actual_gap_compatibility("pid_sp", "inner_loop_pv", "MW", "MW") == (True, None, 1.0)
+    assert _resolve_actual_gap_compatibility("pid_sp", "inner_loop_pv", "MW", "mW") == (True, None, 1e-9)
+    assert _resolve_actual_gap_compatibility("pid_sp", "inner_loop_pv", "MW", "kW") == (True, None, 1e-3)
+    assert _resolve_actual_gap_compatibility("pid_sp", "inner_loop_pv", "MW", "mw")[0] is False
+    assert _resolve_actual_gap_compatibility("pid_sp", "inner_loop_pv", "MW", "%")[0] is False
+    assert _resolve_actual_gap_compatibility("pid_sp", "inner_loop_pv", "MW", "mbar")[0] is False
+    assert _resolve_actual_gap_compatibility("pid_sp", "inner_loop_pv", "°C", "K")[0] is False
+
+    # 2. Exact 3-unit reproducer: applied=51.0 MW, actual = 54.0 MW | 54e9 mW | 54000.0 kW
+    #    ALL THREE produce IDENTICAL actual_gap = -3.0 MW, row_tensor[4:7], mu_tensor, and proposed!
+    net = _make_active_policy(size="tiny", window=16, archive=0, refresh=4, deadband=0.01, seed=55440, head_std=0.30)
+    ts = "2026-12-21T17:16:01Z"
+
+    def _run_power(actual_unit: str, actual_val: float) -> tuple[dict[str, Any], list[float], torch.Tensor]:
+        pt = _heater_01_point_table()
+        st = pt["mv"]["steam"]
+        st["unit"] = "MW"
+        st["actual_source"] = "inner_loop_pv"
+        st["actual_unit"] = actual_unit
+        sess = ControlV1Session(pt, policy=net, decision_mode="shadow", use_archive=False)
+        sess.ingest(
+            [
+                {"signal": "temperature.pv", "value": 78.2, "sampled_at": ts, "available_at": ts, "quality": "good"},
+                {"signal": "feed_temp.pv", "value": 42.0, "sampled_at": ts, "available_at": ts, "quality": "good"},
+                {"signal": "steam.applied", "value": 51.0, "sampled_at": ts, "available_at": ts, "quality": "good"},
+                {"signal": "steam.actual", "value": actual_val, "sampled_at": ts, "available_at": ts, "quality": "good"},
+                {"signal": "steam.write_allowed", "value": True, "sampled_at": ts, "available_at": ts, "quality": "good"},
+                {"signal": "steam.mode", "value": "auto", "sampled_at": ts, "available_at": ts, "quality": "good"},
+                {"signal": "cooling.applied", "value": 30.0, "sampled_at": ts, "available_at": ts, "quality": "good"},
+                {"signal": "cooling.actual", "value": 28.0, "sampled_at": ts, "available_at": ts, "quality": "good"},
+                {"signal": "cooling.write_allowed", "value": True, "sampled_at": ts, "available_at": ts, "quality": "good"},
+                {"signal": "cooling.mode", "value": "auto", "sampled_at": ts, "available_at": ts, "quality": "good"},
+            ]
+        )
+        dec = sess.suggest(ts)
+        row_steam = list(sess._history_rows[-1][2])
+        assert sess._last_infer_meta is not None
+        return dec, row_steam, sess._last_infer_meta["mu_tensor"].clone()
+
+    dec_MW, row_MW, mu_MW = _run_power("MW", 54.0)
+    dec_mW, row_mW, mu_mW = _run_power("mW", 54e9)
+    dec_kW, row_kW, mu_kW = _run_power("kW", 54000.0)
+
+    for dec_u, row_u, mu_u in ((dec_MW, row_MW, mu_MW), (dec_mW, row_mW, mu_mW), (dec_kW, row_kW, mu_kW)):
+        fb = dec_u["port_feedback"]["steam"]
+        assert fb["gap_subtractable"] is True
+        assert fb["gap_defined"] is True
+        assert fb["actual_in_cmd_unit"] == pytest.approx(54.0, abs=1e-9)
+        assert fb["actual_gap"] == pytest.approx(-3.0, abs=1e-9)
+        assert fb["inner_pv_gap"] == pytest.approx(-3.0, abs=1e-9)
+        assert row_u[4:7] == pytest.approx(row_MW[4:7], abs=1e-12)
+        assert row_u[4] == pytest.approx(-0.1, abs=1e-12)
+        assert row_u[5] == 1.0 and row_u[6] == 0.0
+        assert torch.allclose(mu_u, mu_MW, atol=1e-7, rtol=0.0)
+        assert dec_u["moves"]["steam"]["proposed"] == dec_MW["moves"]["steam"]["proposed"]
+
+    # 3. Unknown / wrong-case `"mw"` and incompatible units (`"%"`, `"mbar"`) strictly rejected (never subtracted!)
+    for bad_unit in ("mw", "%", "mbar", "K"):
+        dec_bad, row_bad, _ = _run_power(bad_unit, 54e9)
+        fb_bad = dec_bad["port_feedback"]["steam"]
+        assert fb_bad["gap_subtractable"] is False
+        assert fb_bad["gap_defined"] is False
+        assert fb_bad["gap_reason"] == "incompatible_units_or_secondary_actuator"
+        assert fb_bad["actual_gap"] is None
+        assert fb_bad["inner_pv_gap"] is None
+        assert row_bad[4:7] == [0.0, 0.0, 0.0]
+
 
 
 if __name__ == "__main__":

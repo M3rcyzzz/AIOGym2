@@ -3652,6 +3652,188 @@ def test_issue_514_horizon_truncation_audit_contract() -> None:
     assert p_ht.command == "horizon-truncation-audit" and p_ht.base_steps == 192 and p_ht.extend_steps == 64
 
 
+def test_issue_554_eval_hflash_and_release_audit_archive_inheritance_and_provenance(tmp_path: Path) -> None:
+    """#554 Item 1: `eval-hflash` and `release-audit` inherit `obs_contract.use_archive_after_warmup` when omitted,
+    support `--use-archive-after-warmup` / `--no-use-archive-after-warmup`, and record full provenance & hashes."""
+    from aio.m4.bench_suite import run_eval_hflash
+    from aio.m4.hflash_controller import AIOM4PublicController
+    from aio.m4.obs_contract import build_obs_contract
+    from hflash.bench.pack import freeze_pack, sha256_file
+    from hflash.bench.suites import build_suite_batches
+    from hflash.control.oracle import compute_frozen_oracle_anchor
+    from hflash.core.step import observe as hf_observe, reset as hf_reset, step as hf_step
+
+    torch.manual_seed(554)
+    cfg = M4Config(
+        size="tiny",
+        window=128,
+        patch=8,
+        refresh=8,
+        fast=5,
+        deadband=0.02,
+        archive=2,
+        rel_cv_encode=True,
+        archive_order="age_gate",
+    )
+    net = DirectPolicy(cfg).eval()
+    with torch.no_grad():
+        net.read.weight.normal_(0.0, 0.15)
+        net.out[-1].weight.normal_(0.0, 0.15)
+        if net.recall is not None:
+            net.recall.weight.normal_(0.0, 0.30)
+
+    oc_true = build_obs_contract(cfg, mv_mode_encoding="unified_active_1.0", use_archive_after_warmup=True)
+    ckpt = tmp_path / "ckpt_arc_true.pt"
+    torch.save(
+        {
+            "policy": net.state_dict(),
+            "config": cfg.to_dict(),
+            "obs_contract": oc_true,
+            "step": 4200,
+        },
+        ckpt,
+    )
+
+    # 1. Tick-level archive boundary verification: ticks 127/128, 255/256, 383/384
+    #    from_checkpoint(use_archive_after_warmup=None) == True (0.0 diff), while False diverges first at tick 256!
+    batches_tick = build_suite_batches("synth-12x5", n_units=2, n_windows=1, seed=77, device="cpu")
+    b0 = batches_tick[0]
+    spec0 = b0.public_spec(units="normalized", unpaired=False)
+    c_none = AIOM4PublicController.from_checkpoint(ckpt, device="cpu", use_archive_after_warmup=None)
+    c_true = AIOM4PublicController.from_checkpoint(ckpt, device="cpu", use_archive_after_warmup=True)
+    c_false = AIOM4PublicController.from_checkpoint(ckpt, device="cpu", use_archive_after_warmup=False)
+    assert c_none.use_archive_after_warmup is True
+    assert c_true.use_archive_after_warmup is True
+    assert c_false.use_archive_after_warmup is False
+    for cc in (c_none, c_true, c_false):
+        cc.reset(spec0)
+    st_n, st_t, st_f = hf_reset(b0, calm=True), hf_reset(b0, calm=True), hf_reset(b0, calm=True)
+    first_div_false: int | None = None
+    tick_diffs: dict[int, tuple[float, float]] = {}
+    for k in range(386):
+        an = c_none.act(hf_observe(b0, st_n, k, units="normalized"))
+        at = c_true.act(hf_observe(b0, st_t, k, units="normalized"))
+        af = c_false.act(hf_observe(b0, st_f, k, units="normalized"))
+        d_nt = float((an - at).abs().max().item())
+        d_tf = float((at - af).abs().max().item())
+        assert d_nt == 0.0, f"use_archive_after_warmup=None diverged from True at tick {k}: {d_nt}"
+        if first_div_false is None and d_tf > 1e-7:
+            first_div_false = k
+        if k in (127, 128, 255, 256, 383, 384):
+            tick_diffs[k] = (d_nt, d_tf)
+        st_n, _ = hf_step(b0, st_n, an, k, calm=True)
+        st_t, _ = hf_step(b0, st_t, at, k, calm=True)
+        st_f, _ = hf_step(b0, st_f, af, k, calm=True)
+    assert first_div_false == 256
+    assert tick_diffs[127] == (0.0, 0.0) and tick_diffs[128] == (0.0, 0.0) and tick_diffs[255] == (0.0, 0.0)
+    assert tick_diffs[256][0] == 0.0 and tick_diffs[256][1] > 1e-6
+    assert tick_diffs[383][0] == 0.0 and tick_diffs[384][0] == 0.0
+
+    # 2. eval-hflash CLI: omitted flag inherits True and matches explicit --use-archive-after-warmup bit-for-bit,
+    #    while --no-use-archive-after-warmup disables archive and records effective provenance!
+    parser = build_parser()
+    out_omit = tmp_path / "hf_omit.json"
+    out_true = tmp_path / "hf_true.json"
+    out_false = tmp_path / "hf_false.json"
+    base_cmd = ["eval-hflash", "--actor", str(ckpt), "--suites", "synth-12x5", "--n", "2", "--steps", "320", "--seed", "77", "--device", "cpu"]
+    r_omit = run_eval_hflash(parser.parse_args(base_cmd + ["--out", str(out_omit)]))
+    r_true = run_eval_hflash(parser.parse_args(base_cmd + ["--use-archive-after-warmup", "--out", str(out_true)]))
+    r_false = run_eval_hflash(parser.parse_args(base_cmd + ["--no-use-archive-after-warmup", "--out", str(out_false)]))
+    _assert_all_finite_json(r_omit)
+    _assert_all_finite_json(r_false)
+
+    assert r_omit["use_archive_after_warmup"] is True
+    assert r_true["use_archive_after_warmup"] is True
+    assert r_false["use_archive_after_warmup"] is False
+    assert r_omit["effective_obs_contract"]["use_archive_after_warmup"] is True
+    assert r_false["effective_obs_contract"]["use_archive_after_warmup"] is False
+    for k_oc in ("version", "window", "max_archive_k", "refresh_every", "mv_mode_encoding", "prev_req_semantics", "rel_cv_encode", "use_archive_after_warmup"):
+        assert k_oc in r_omit["effective_obs_contract"]
+    assert r_omit["checkpoint_step"] == 4200
+    assert len(r_omit["checkpoint_sha256"]) == 64
+    assert "git_commit" in r_omit
+    assert "pack_sha256" in r_omit and "ref_sha256" in r_omit
+    assert r_omit["tracks"]["synth-12x5"]["loss"] == r_true["tracks"]["synth-12x5"]["loss"]
+    assert r_omit["tracks"]["synth-12x5"]["action_tv"] == r_true["tracks"]["synth-12x5"]["action_tv"]
+    assert r_omit["tracks"]["synth-12x5"]["loss"] != r_false["tracks"]["synth-12x5"]["loss"]
+
+    # 3. Frozen pack + refs directory -> per-track & top-level pack_sha256 + ref_sha256 recorded in eval-hflash & release-audit!
+    packs_dir = tmp_path / "frozen" / "packs"
+    refs_dir = tmp_path / "frozen" / "refs"
+    packs_dir.mkdir(parents=True)
+    refs_dir.mkdir(parents=True)
+    pack_path = packs_dir / "synth-12x5_n2_w1.npz"
+    freeze_pack(batches_tick, pack_path, suite_name="synth-12x5")
+    refs_dict = compute_frozen_oracle_anchor(batches_tick, steps=200, suite_name="synth-12x5", include_hold=True)
+    ref_path = refs_dir / "synth-12x5_n2_w1_s200.refs.json"
+    ref_path.write_text(json.dumps(refs_dict, indent=2) + "\n", encoding="utf-8")
+    exp_pack_sha = sha256_file(pack_path)
+    exp_ref_sha = sha256_file(ref_path)
+
+    r_frozen = run_eval_hflash(
+        parser.parse_args(
+            [
+                "eval-hflash",
+                "--actor", str(ckpt),
+                "--suites", "synth-12x5",
+                "--refs-dir", str(refs_dir),
+                "--n", "2",
+                "--steps", "200",
+                "--device", "cpu",
+            ]
+        )
+    )
+    assert r_frozen["use_archive_after_warmup"] is True
+    assert r_frozen["pack_sha256"]["synth-12x5"] == exp_pack_sha
+    assert r_frozen["ref_sha256"]["synth-12x5"] == exp_ref_sha
+    assert r_frozen["tracks"]["synth-12x5"]["status"] == "scored"
+    assert r_frozen["tracks"]["synth-12x5"]["pack_sha256"] == exp_pack_sha
+    assert r_frozen["tracks"]["synth-12x5"]["ref_sha256"] == exp_ref_sha
+
+    rel_dir = tmp_path / "rel_inherit"
+    rel_rep = run_release_audit(
+        parser.parse_args(
+            [
+                "release-audit",
+                "--ckpt", str(ckpt),
+                "--out-dir", str(rel_dir),
+                "--skip-m4-eval",
+                "--refs-dir", str(refs_dir),
+                "--hflash-suites", "synth-12x5",
+                "--hflash-n", "2",
+                "--hflash-steps", "200",
+                "--device", "cpu",
+            ]
+        )
+    )
+    _assert_all_finite_json(rel_rep)
+    assert rel_rep["use_archive_after_warmup"] is True
+    assert rel_rep["effective_obs_contract"]["use_archive_after_warmup"] is True
+    assert rel_rep["checkpoint_step"] == 4200
+    assert rel_rep["checkpoint_sha256"] == r_frozen["checkpoint_sha256"]
+    assert "git_commit" in rel_rep
+    assert rel_rep["pack_sha256"]["synth-12x5"] == exp_pack_sha
+    assert rel_rep["ref_sha256"]["synth-12x5"] == exp_ref_sha
+    assert rel_rep["hflash_bench"]["use_archive_after_warmup"] is True
+
+    rel_dir_noarc = tmp_path / "rel_noarc"
+    rel_noarc = run_release_audit(
+        parser.parse_args(
+            [
+                "release-audit",
+                "--ckpt", str(ckpt),
+                "--out-dir", str(rel_dir_noarc),
+                "--skip-m4-eval",
+                "--no-use-archive-after-warmup",
+                "--device", "cpu",
+            ]
+        )
+    )
+    assert rel_noarc["use_archive_after_warmup"] is False
+    assert rel_noarc["effective_obs_contract"]["use_archive_after_warmup"] is False
+
+
+
 
 
 

@@ -293,11 +293,35 @@ def _extract_signal_ref(
     raise ValueError(f"{field_label} must be a signal string, readSource mapping, or None; got {raw!r}")
 
 
+# Strictly case-sensitive linear SI unit conversion table (#554).
+# Maps exact BIPM SI symbol -> (dimension, factor_to_dimension_base).
+# NEVER fold case: `MW` (1e6 W) and `mW` (1e-3 W) differ by 10^9x, and non-standard
+# `"mw"` is intentionally absent so unknown/ambiguous units are strictly rejected.
+_SI_LINEAR_UNITS: dict[str, tuple[str, float]] = {
+    # Power (base: W)
+    "W": ("power", 1.0),
+    "mW": ("power", 1e-3),
+    "kW": ("power", 1e3),
+    "MW": ("power", 1e6),
+    "GW": ("power", 1e9),
+    # Mass flow (base: kg/h)
+    "kg/h": ("mass_flow", 1.0),
+    "t/h": ("mass_flow", 1e3),
+    "g/s": ("mass_flow", 3.6),
+    "kg/s": ("mass_flow", 3600.0),
+    # Pressure (base: Pa)
+    "Pa": ("pressure", 1.0),
+    "kPa": ("pressure", 1e3),
+    "MPa": ("pressure", 1e6),
+    "bar": ("pressure", 1e5),
+}
+
+
 def _normalize_unit(unit: Optional[str]) -> str:
-    """Normalize an engineering unit string for case-insensitive physical compatibility checks."""
+    """Normalize whitespace in an engineering unit symbol while strictly preserving SI case (#554)."""
     if unit is None:
         return ""
-    return " ".join(str(unit).strip().lower().split())
+    return " ".join(str(unit).strip().split())
 
 
 def _parse_actual_range(raw: Any, *, field_label: str) -> Optional[tuple[float, float]]:
@@ -315,31 +339,50 @@ def _parse_actual_range(raw: Any, *, field_label: str) -> Optional[tuple[float, 
     return (lo_f, hi_f)
 
 
+def _resolve_actual_gap_compatibility(
+    mv_kind: str,
+    actual_source: str,
+    mv_unit: Optional[str],
+    actual_unit: Optional[str],
+) -> tuple[bool, Optional[str], Optional[float]]:
+    """Check whether `applied - actual` is physically commensurable and return linear conversion scale (#554/#558).
+
+    Returns `(gap_subtractable, gap_reason, actual_to_cmd_scale)`:
+      1. `none_unobserved` has no primary readback (`False, 'actual_unobserved', None`).
+      2. `actual_source == 'valve_position'` on `kind == 'pid_sp'` is a secondary final-element position
+         (e.g. `%`) while the command is an inner-loop setpoint -> NEVER subtractable!
+      3. Preserves EXACT SI symbol case (whitespace-normalized ONLY, NEVER `.lower()`):
+         - Exact match (`u_act == u_cmd`) or unspecified unit -> `(True, None, 1.0)`.
+         - Distinct exact-case symbols in `_SI_LINEAR_UNITS` sharing the same physical dimension
+           (e.g. `mW` -> `MW` scale `1e-9`, `kW` -> `MW` scale `1e-3`, `kg/h` -> `t/h` scale `1e-3`)
+           -> `(True, None, a_factor / c_factor)`.
+         - Any other pair (cross-dimension, affine temperature mismatch, or non-standard/wrong-case
+           symbol like `"mw"`) -> `(False, 'incompatible_units_or_secondary_actuator', None)`.
+    """
+    if actual_source == "none_unobserved":
+        return False, "actual_unobserved", None
+    if mv_kind == "pid_sp" and actual_source == "valve_position":
+        return False, "incompatible_units_or_secondary_actuator", None
+    u_cmd = _normalize_unit(mv_unit)
+    u_act = _normalize_unit(actual_unit)
+    if not u_act or not u_cmd or u_act == u_cmd:
+        return True, None, 1.0
+    c_info = _SI_LINEAR_UNITS.get(u_cmd)
+    a_info = _SI_LINEAR_UNITS.get(u_act)
+    if c_info is not None and a_info is not None and c_info[0] == a_info[0]:
+        return True, None, float(a_info[1] / c_info[1])
+    return False, "incompatible_units_or_secondary_actuator", None
+
+
 def _check_actual_gap_compatibility(
     mv_kind: str,
     actual_source: str,
     mv_unit: Optional[str],
     actual_unit: Optional[str],
 ) -> tuple[bool, Optional[str]]:
-    """Check whether `applied - actual` is physically commensurable in the MV's command coordinates (#558).
-
-    Rules:
-      1. `none_unobserved` has no primary readback (`gap_subtractable=False`, reason `'actual_unobserved'`).
-      2. `actual_source == 'valve_position'` on `kind == 'pid_sp'` is a secondary final-element position
-         (e.g. `%`) while the command is an inner-loop setpoint (e.g. `t/h`, `K`) -> NEVER subtractable!
-      3. Any declared `actual_unit` that differs (case-insensitive normalized) from `mv.unit` -> NEVER subtractable!
-      4. Same-quantity readbacks (`inner_loop_pv`, `setpoint_channel_readback`, or `valve_position` on
-         `kind == 'direct'`) with matching or unspecified `actual_unit` -> subtractable (`True, None`).
-    """
-    if actual_source == "none_unobserved":
-        return False, "actual_unobserved"
-    if mv_kind == "pid_sp" and actual_source == "valve_position":
-        return False, "incompatible_units_or_secondary_actuator"
-    u_cmd = _normalize_unit(mv_unit)
-    u_act = _normalize_unit(actual_unit)
-    if u_act and u_cmd and u_act != u_cmd:
-        return False, "incompatible_units_or_secondary_actuator"
-    return True, None
+    """Boolean compatibility wrapper around `_resolve_actual_gap_compatibility`."""
+    ok, reason, _ = _resolve_actual_gap_compatibility(mv_kind, actual_source, mv_unit, actual_unit)
+    return ok, reason
 
 
 def _resolve_mv_port_capability(mv_id: str, ms: Mapping[str, Any]) -> dict[str, Any]:
@@ -397,7 +440,7 @@ def _resolve_mv_port_capability(mv_id: str, ms: Mapping[str, Any]) -> dict[str, 
     )
     has_valve_readback = bool(declared_actual_source == "valve_position")
     has_sp_readback = bool(declared_actual_source == "setpoint_channel_readback" or has_sp_rb_cfg)
-    gap_subtractable, gap_compat_reason = _check_actual_gap_compatibility(
+    gap_subtractable, gap_compat_reason, act_scale = _resolve_actual_gap_compatibility(
         kind, declared_actual_source, ms.get("unit"), actual_unit
     )
     return dict(
@@ -408,6 +451,7 @@ def _resolve_mv_port_capability(mv_id: str, ms: Mapping[str, Any]) -> dict[str, 
         actual_range=actual_range,
         gap_subtractable=gap_subtractable,
         gap_reason=gap_compat_reason,
+        actual_to_cmd_scale=act_scale,
         has_inner_pv=has_inner_pv,
         has_pid_output=has_pid_out_cfg,
         has_valve_readback=has_valve_readback,
@@ -1001,6 +1045,7 @@ class ControlV1Session:
                 "actual_range": list(cap["actual_range"]) if cap["actual_range"] is not None else None,
                 "gap_subtractable": cap["gap_subtractable"],
                 "gap_reason": cap["gap_reason"],
+                "actual_to_cmd_scale": cap["actual_to_cmd_scale"],
                 "has_inner_pv": cap["has_inner_pv"],
                 "has_pid_output": cap["has_pid_output"],
                 "has_valve_readback": cap["has_valve_readback"],
@@ -1792,8 +1837,33 @@ class ControlV1Session:
             if act_val is not None and act_rec_eff is not None:
                 _tighten_expiry(act_rec_eff, act_max_age_eff)
 
-            gap_subtractable, gap_compat_reason = _check_actual_gap_compatibility(
+            gap_subtractable, gap_compat_reason, act_scale = _resolve_actual_gap_compatibility(
                 mv_kind, eff_actual_source, ms.get("unit"), pcap["actual_unit"]
+            )
+            act_val_cmd: Optional[float] = (
+                float(act_val) * float(act_scale)
+                if (gap_subtractable and act_scale is not None and act_val is not None)
+                else None
+            )
+            inner_pv_cmd: Optional[float] = (
+                float(inner_pv_val) * float(act_scale)
+                if (
+                    inner_pv_val is not None
+                    and eff_actual_source == "inner_loop_pv"
+                    and gap_subtractable
+                    and act_scale is not None
+                )
+                else inner_pv_val
+            )
+            sp_rb_cmd: Optional[float] = (
+                float(sp_rb_val) * float(act_scale)
+                if (
+                    sp_rb_val is not None
+                    and eff_actual_source == "setpoint_channel_readback"
+                    and gap_subtractable
+                    and act_scale is not None
+                )
+                else sp_rb_val
             )
             if not gap_subtractable:
                 gap_defined = False
@@ -1801,7 +1871,7 @@ class ControlV1Session:
             elif base_val is None:
                 gap_defined = False
                 gap_reason = "applied_missing"
-            elif act_val is None:
+            elif act_val is None or act_val_cmd is None:
                 gap_defined = False
                 gap_reason = f"actual_{eff_actual_status}"
             else:
@@ -1818,12 +1888,14 @@ class ControlV1Session:
                 gap_subtractable=gap_subtractable,
                 gap_defined=gap_defined,
                 gap_reason=gap_reason,
+                actual_to_cmd_scale=act_scale,
                 applied=None if base_val is None else round(base_val, 10),
                 actual=None if act_val is None else round(act_val, 10),
+                actual_in_cmd_unit=None if act_val_cmd is None else round(act_val_cmd, 10),
                 actual_status=eff_actual_status,
                 actual_gap=(
-                    round(base_val - act_val, 10)
-                    if (gap_defined and base_val is not None and act_val is not None)
+                    round(base_val - act_val_cmd, 10)
+                    if (gap_defined and base_val is not None and act_val_cmd is not None)
                     else None
                 ),
                 quality=eff_actual_qual,
@@ -1833,10 +1905,10 @@ class ControlV1Session:
                 inner_pv=None if inner_pv_val is None else round(inner_pv_val, 10),
                 inner_pv_status=inner_pv_status,
                 inner_pv_gap=(
-                    round(base_val - inner_pv_val, 10)
+                    round(base_val - inner_pv_cmd, 10)
                     if (
                         base_val is not None
-                        and inner_pv_val is not None
+                        and inner_pv_cmd is not None
                         and (eff_actual_source != "inner_loop_pv" or gap_subtractable)
                     )
                     else None
@@ -1846,10 +1918,10 @@ class ControlV1Session:
                 sp_readback=None if sp_rb_val is None else round(sp_rb_val, 10),
                 sp_readback_status=sp_rb_status,
                 sp_readback_gap=(
-                    round(base_val - sp_rb_val, 10)
+                    round(base_val - sp_rb_cmd, 10)
                     if (
                         base_val is not None
-                        and sp_rb_val is not None
+                        and sp_rb_cmd is not None
                         and (eff_actual_source != "setpoint_channel_readback" or gap_subtractable)
                     )
                     else None
@@ -2116,9 +2188,9 @@ class ControlV1Session:
             hi_mv_n = (eff_hi_t - mv_mid0) / mv_half0
             rate_n = ch.step / mv_half0
             if gap_subtractable:
-                act_enc = act_val if act_val is not None else q_enc
+                act_enc = act_val_cmd if act_val_cmd is not None else q_enc
                 ach_norm = (act_enc - mv_mid0) / mv_half0
-                seen_f = 1.0 if act_val is not None else 0.0
+                seen_f = 1.0 if act_val_cmd is not None else 0.0
                 sat = ((1.0 if ach_norm >= hi_mv_n - 1e-3 else 0.0) - (1.0 if ach_norm <= lo_mv_n + 1e-3 else 0.0)) * seen_f
                 gap = (q_norm - ach_norm) * seen_f
             else:

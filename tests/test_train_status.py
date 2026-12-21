@@ -244,3 +244,163 @@ def test_issue_505_resumed_colab_attempt_confirmation_rollback_guard_and_spent_h
     assert r_conf["eval"]["best_pts"] == 61.5
     assert abs(r_conf["gpu_hours_spent"] - 7.45) < 1e-3
 
+
+def test_issue_554_live_g4_discovery_progress_vs_sync_time_and_tracks_summary(tmp_path, monkeypatch):
+    """#554 Item 2: Live G4 M.4 discovery, distinct progress_time vs sync_time, and `tracks + summary` 8-track schema."""
+    monkeypatch.setattr(ts, "ROOT", tmp_path)
+    now = 1_797_875_000.0
+    start_t = now - 6600.0
+
+    # 1. `_is_train_cmd` recognizes interpreter flags (`-u`, `-O`) before `-m` and string commands, rejecting bench CLIs
+    assert ts._is_train_cmd(["python3", "-u", "-m", "aio.m4.train", "--iters", "5000"]) is True
+    assert ts._is_train_cmd(["python3", "-u", "-O", "-m", "aio.train", "--hours", "2"]) is True
+    assert ts._is_train_cmd("python3 -u -m aio.m4.train --out {run} --iters 5000") is True
+    assert ts._is_train_cmd(["python3", "-u", "-m", "aio.m4.bench_suite", "eval-hflash"]) is False
+
+    # 2. Live synced G4 M.4 run: `progress_time` (started + elapsed_s) cleanly separated from `sync_time` (metrics mtime)
+    jd = tmp_path / "aio-m461m-hflash100-g4-main"
+    rd = jd / "run"
+    rd.mkdir(parents=True)
+    (jd / "job.json").write_text(
+        json.dumps({
+            "name": "aio-m461m-hflash100-g4-main",
+            "gpu": "G4",
+            "cmd": ["python3", "-u", "-m", "aio.m4.train", "--size", "large", "--iters", "5000", "--out", "{run}"],
+            "starts": [{"time": start_t, "gpu": "G4"}],
+        }),
+        encoding="utf-8",
+    )
+    mp = rd / "metrics.jsonl"
+    # Include a large dev_val payload line (>10KB) plus trailing step lines to test large-row tailing
+    big_pad = "x" * 12000
+    mp.write_text(
+        json.dumps({"step": 800, "elapsed_s": 5000.0, "dev_score": 0.484, "dev_hflash_score": 9.858, "pad": big_pad}) + "\n"
+        + json.dumps({"step": 919, "elapsed_s": 5600.0}) + "\n"
+        + json.dumps({"step": 920, "elapsed_s": 5606.0}) + "\n",
+        encoding="utf-8",
+    )
+    # Sync mtime is 900s AFTER training progress time (simulating delayed Mac sync / stalled VM detection)
+    sync_mtime = start_t + 5606.0 + 900.0
+    os.utime(mp, (sync_mtime, sync_mtime))
+
+    (rd / "eval_history.jsonl").write_text(
+        json.dumps({
+            "step": 600, "dev_score": 2.032, "dev_hflash_score": 2.079, "dev_combined_score": 2.0555,
+            "best_dev": 2.0256, "best_step": 400, "best_hflash": 2.079, "best_hflash_step": 600,
+        }) + "\n"
+        + json.dumps({
+            "step": 800, "dev_score": 0.484, "dev_hflash_score": 9.858, "dev_combined_score": 5.171,
+            "best_dev": 2.0256, "best_step": 400, "best_hflash": 2.079, "best_hflash_step": 600,
+        }) + "\n",
+        encoding="utf-8",
+    )
+
+    # Sidecar `hflash_eval.json` in new `tracks + summary` 8-track schema with `mech-heldout` RAW_ONLY
+    hflash_raw_only_doc = {
+        "model_name": "AIO M.4.61M.DirectRL",
+        "checkpoint_step": 800,
+        "summary": {
+            "complete": False,
+            "complete_8_tracks": False,
+            "main_mean": None,
+            "main_7_mean": None,
+            "unpaired_score": 50.12,
+            "all_8_mean": None,
+            "partial_main_mean": 69.84,
+            "scored_tracks": [
+                "synth-12x5", "synth-24x10", "synth-48x20",
+                "shift-12x5", "fault-12x5", "mech-industrial", "unpaired-12x5",
+            ],
+            "raw_only_tracks": ["mech-heldout"],
+            "missing_tracks": [],
+            "duplicate_tracks": [],
+        },
+        "tracks": {
+            "synth-12x5": {"status": "scored", "score": 83.46, "loss": 12.36, "safe": 100.0},
+            "synth-24x10": {"status": "scored", "score": 60.35, "loss": 8.92, "safe": 100.0},
+            "synth-48x20": {"status": "scored", "score": 44.19, "loss": 4.94, "safe": 100.0},
+            "shift-12x5": {"status": "scored", "score": 77.71, "loss": 14.31, "safe": 100.0},
+            "fault-12x5": {"status": "scored", "score": 59.55, "loss": 19.72, "safe": 100.0},
+            "mech-industrial": {"status": "scored", "score": 93.77, "loss": 2.11, "safe": 100.0},
+            "mech-heldout": {
+                "status": "raw_only", "score": None, "loss": 15.0, "safe": 85.71,
+                "n_units": 14, "tripped_units": [0, 5], "failed_units": [],
+                "norm_reason": "invalid or unsafe Hold baseline (hold_tripped=[0, 5])",
+            },
+            "unpaired-12x5": {"status": "scored", "score": 50.12, "loss": 37.65, "safe": 100.0},
+        },
+    }
+    (rd / "hflash_eval.json").write_text(json.dumps(hflash_raw_only_doc), encoding="utf-8")
+
+    res = ts.collect(now=now, workers=[])
+    assert len(res["runs"]) == 1
+    r = res["runs"][0]
+    assert r["rows"] == 920
+    assert r["total"] == 5000
+    assert r["elapsed_s"] == 5606.0
+    assert r["progress_time"] == round(start_t + 5606.0)
+    assert r["sync_time"] == round(sync_mtime)
+    assert r["sync_time"] - r["progress_time"] == 900
+    assert r["dev_score"] == 0.484
+    assert r["dev_hflash_score"] == 9.858
+    assert r["best_dev"] == 2.0256 and r["best_step"] == 400
+    assert r["best_hflash"] == 2.079 and r["best_hflash_step"] == 600
+
+    # Verify RAW_ONLY 8-track eval readout on run & via direct helper
+    ev = r["eval"]
+    assert ev["scope"] == "tracks_raw_only"
+    assert ev["complete_8_tracks"] is False
+    assert ev["tracks_completed"] == 8 and ev["tracks_total"] == 8
+    assert ev["normalizable_main_tracks"] == 6 and ev["main_tracks_total"] == 7
+    assert ev["main_7_mean"] is None and ev["all_8_mean"] is None
+    assert "pts" not in ev
+    assert ev["partial_main_denom"] == "6/7"
+    assert abs(ev["partial_main_mean"] - 69.84) < 0.02
+    assert ev["unpaired_score"] == 50.12
+    mh = ev["raw_only_tracks"]["mech-heldout"]
+    assert mh["raw_loss"] == 15.0
+    assert abs(mh["safe_rate"] - 0.8571) < 1e-4
+    assert abs(mh["trip_rate"] - round(2 / 14, 4)) < 1e-4
+    assert ts._eval_result(hflash_raw_only_doc) is None  # RAW_ONLY never masquerades as complete full_8
+    # Serializes cleanly with explicit JSON nulls for main_7_mean & all_8_mean
+    s_json = json.dumps(res, allow_nan=False)
+    assert '"main_7_mean": null' in s_json and '"all_8_mean": null' in s_json
+
+    # 3. Complete 8/8 normalizable `tracks + summary` doc -> finite main_7_mean (excl unpaired) & all_8_mean
+    full_doc = json.loads(json.dumps(hflash_raw_only_doc))
+    full_doc["tracks"]["mech-heldout"] = {"status": "scored", "score": 70.0, "loss": 8.0, "safe": 100.0}
+    full_doc["summary"].update(complete=True, complete_8_tracks=True, raw_only_tracks=[])
+    p_full = ts.summarize_tracks_eval(full_doc)
+    assert p_full["complete_8_tracks"] is True
+    assert p_full["tracks_completed"] == 8 and p_full["normalizable_main_tracks"] == 7
+    exp_m7 = round((83.46 + 60.35 + 44.19 + 77.71 + 59.55 + 93.77 + 70.0) / 7.0, 2)
+    exp_a8 = round((83.46 + 60.35 + 44.19 + 77.71 + 59.55 + 93.77 + 70.0 + 50.12) / 8.0, 2)
+    assert p_full["main_7_mean"] == exp_m7
+    assert p_full["all_8_mean"] == exp_a8
+    assert p_full["unpaired_score"] == 50.12
+    assert p_full["partial_main_mean"] is None
+    assert ts._eval_result(full_doc) == ("full_8", exp_m7)
+    s_rec = ts.summarize_eval_records([full_doc])
+    assert s_rec["scope"] == "full_8" and s_rec["pts"] == exp_m7 and s_rec["all_8_mean"] == exp_a8
+
+    # 4. Partial 5/8 subset -> explicit 4/7 denominator, null full means, 3 missing tracks
+    part_doc = {
+        "summary": {"complete": False, "complete_8_tracks": False, "is_partial_suite_subset": True},
+        "tracks": {
+            "synth-12x5": {"status": "scored", "score": 80.0, "loss": 10.0, "safe": 100.0},
+            "shift-12x5": {"status": "scored", "score": 70.0, "loss": 12.0, "safe": 100.0},
+            "fault-12x5": {"status": "scored", "score": 60.0, "loss": 14.0, "safe": 100.0},
+            "mech-industrial": {"status": "scored", "score": 90.0, "loss": 4.0, "safe": 100.0},
+            "unpaired-12x5": {"status": "scored", "score": 40.0, "loss": 20.0, "safe": 100.0},
+        },
+    }
+    p_part = ts.summarize_tracks_eval(part_doc)
+    assert p_part["complete_8_tracks"] is False
+    assert p_part["tracks_completed"] == 5 and p_part["tracks_total"] == 8
+    assert p_part["normalizable_main_tracks"] == 4 and p_part["partial_main_denom"] == "4/7"
+    assert p_part["partial_main_mean"] == 75.0
+    assert p_part["main_7_mean"] is None and p_part["all_8_mean"] is None
+    assert p_part["unpaired_score"] == 40.0
+    assert set(p_part["missing_tracks"]) == {"synth-24x10", "synth-48x20", "mech-heldout"}
+
+

@@ -464,3 +464,72 @@ def test_558_zero_frozen_benchmark_hash_drift() -> None:
 
     b_ex = build_mech(8, seed=0, plants=["excstr"], permute_slots=False)
     assert compute_batch_sha256([b_ex]) == "de6bb73cb2ceba30780f6b6bde61ee2fefa6d4f6f2bea4d21192fffde1fef94b"
+
+
+def test_issue_554_hflash_arena_reuses_hflash_viol_when_preserve_track_limits_true() -> None:
+    """#554 Item 3: HflashCompositionalArena & HflashPretrainArena reuse Hflash `out.viol` when
+    `preserve_track_limits=True` (100% match with Hflash `q.viol > 0` + positive cost delta), while
+    keeping `preserve_track_limits=False` bit-for-bit identical."""
+    from aio.m4.core import M4Config
+    from aio.m4.hflash_arena import HflashCompositionalArena, HflashPretrainArena
+
+    cfg = M4Config(size="tiny", window=32, patch=8, refresh=8, fast=5, deadband=0.10, archive=0)
+    e_base = HflashCompositionalArena(
+        cfg, b=4, comp_family="header", n_zones=4, topology="line", seed=42, device="cpu",
+        steps=64, history="cold_start", permute_slots=False, quiet=True, preserve_track_limits=False,
+    )
+    e_opt = HflashCompositionalArena(
+        cfg, b=4, comp_family="header", n_zones=4, topology="line", seed=42, device="cpu",
+        steps=64, history="cold_start", permute_slots=False, quiet=True, preserve_track_limits=True,
+    )
+    assert e_base.preserve_track_limits is False and e_base._batch.meta.get("preserve_track_limits") is False
+    assert e_opt.preserve_track_limits is True and e_opt._batch.meta.get("preserve_track_limits") is True
+
+    # Push P_hdr above declared operating bound hi=6.4 (below trip_hi=8.0)
+    e_base._state.mx[:, 0] = 6.75
+    e_opt._state.mx[:, 0] = 6.75
+    act = torch.zeros(4, e_opt.m)
+    mnames = e_opt._batch.public_spec(units="physical", episode=0).mv_names
+    act[:, mnames.index("u_hdr")] = 1.0
+    for z_k in range(1, 5):
+        act[:, mnames.index(f"u_in_{z_k}")] = -0.6
+
+    hflash_hits = 0
+    matched_hits = 0
+    base_any_viol = 0
+    base_cost_tot = 0.0
+    opt_cost_tot = 0.0
+    opt_max_viol_peak = 0.0
+    for _ in range(16):
+        st_pre = e_opt._state.clone()
+        k_pre = e_opt._sim_k
+        _, q_out = step(e_opt._batch, st_pre, act, k_pre, guard_mode=e_opt.guard_mode, calm=True, unpermute=True)
+        alive_pre = ~e_opt.dead
+        hit = (q_out.viol > 0.0).any(dim=1) & alive_pre
+        c_base, _ = e_base.step(act)
+        c_opt, _ = e_opt.step(act)
+        hflash_hits += int(hit.sum().item())
+        matched_hits += int((hit & e_opt.last_any_viol).sum().item())
+        base_any_viol += int(e_base.last_any_viol.sum().item())
+        base_cost_tot += float(c_base.sum().item())
+        opt_cost_tot += float(c_opt.sum().item())
+        opt_max_viol_peak = max(opt_max_viol_peak, float(e_opt.last_max_viol.max().item()))
+        # Base (preserve_track_limits=False) must have exact zero violation when P_hdr is only above declared 6.4
+        assert float(e_base.last_max_viol.max().item()) == 0.0
+
+    assert hflash_hits > 0
+    assert matched_hits == hflash_hits, f"Expected 100% Hflash q.viol match, got {matched_hits}/{hflash_hits}"
+    assert base_any_viol == 0
+    assert opt_max_viol_peak > 0.0
+    assert opt_cost_tot - base_cost_tot > 0.0
+
+    # Also verify HflashPretrainArena accepts & forwards preserve_track_limits cleanly
+    e_pre = HflashPretrainArena(
+        cfg, b=2, plant_name="qtank", seed=17, device="cpu", steps=16,
+        history="cold_start", permute_slots=False, quiet=True, preserve_track_limits=True,
+    )
+    assert e_pre.preserve_track_limits is True
+    assert e_pre._batch.meta.get("preserve_track_limits") is True
+    c_p, m_p = e_pre.step(torch.zeros(2, e_pre.m))
+    assert torch.isfinite(c_p).all() and torch.isfinite(m_p).all()
+

@@ -13,6 +13,7 @@ a temporary name, then a rename), so the page shows it without a new release; a 
 new release.
 """
 import argparse, base64, json, math, os, re, shlex, subprocess, sys, time
+from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(os.environ.get('AIO_COLAB_ROOT', Path.home()/'colab-runs'))
@@ -23,7 +24,13 @@ TRAIN_HOURS = {'aio.train': 2., 'aio.nodiff_train': 24., 'aio.dense_train': 2.5,
 TRAIN_MODULES = tuple(TRAIN_HOURS) + ('aio.m4.train',)
 # Match aio.dense_train's frozen suites without importing the GPU training stack.
 CANARY_SUITES = {'synth-12x5', 'shift-12x5', 'fault-12x5', 'unpaired-12x5', 'mech-heldout'}
-FULL_SUITES = CANARY_SUITES | {'synth-24x10', 'synth-48x20', 'mech-industrial'}
+MAIN_7_SUITES = (
+    'synth-12x5', 'synth-24x10', 'synth-48x20',
+    'shift-12x5', 'fault-12x5', 'mech-heldout', 'mech-industrial',
+)
+BLIND_UNPAIRED_SUITE = 'unpaired-12x5'
+CANONICAL_8_SUITES = MAIN_7_SUITES + (BLIND_UNPAIRED_SUITE,)
+FULL_SUITES = set(CANONICAL_8_SUITES)
 WORKER_TIMEOUT = 15.0
 WORKER_SSH_OPTS = (
     '-o', 'KexAlgorithms=curve25519-sha256',
@@ -46,9 +53,18 @@ def _finite(x):
 
 
 def _is_train_cmd(cmd):
-    return any(m in cmd for m in TRAIN_MODULES) or any(
-        re.search(r'(?:^|/)run_m[23][^/]*\.py$', str(tok)) for tok in cmd
-    )
+    toks = words(cmd) if isinstance(cmd, str) else [str(t) for t in (cmd or ())]
+    cleaned = [t.strip('\'"`;|&') for t in toks]
+    if any(m in cleaned for m in TRAIN_MODULES):
+        return True
+    for i, tok in enumerate(cleaned):
+        if tok == '-m' and i + 1 < len(cleaned) and cleaned[i + 1] in TRAIN_MODULES:
+            return True
+        if re.search(r'(?:^|/)aio/(?:m[234]/)?train\.py$', tok):
+            return True
+        if re.search(r'(?:^|/)run_m[234][^/]*\.py$', tok):
+            return True
+    return False
 
 
 def _hours_limit(cmd):
@@ -86,13 +102,54 @@ def _row_hours(r):
     return None
 
 
+def _row_elapsed_s(r):
+    if not isinstance(r, dict):
+        return None
+    if _finite(r.get('elapsed_s')):
+        return round(float(r['elapsed_s']), 3)
+    if _finite(r.get('elapsed_min')):
+        return round(float(r['elapsed_min']) * 60.0, 3)
+    if _finite(r.get('hours')):
+        return round(float(r['hours']) * 3600.0, 3)
+    return None
+
+
+def _parse_epoch_ts(v):
+    if _finite(v) and float(v) > 1e9:
+        return float(v)
+    if isinstance(v, str) and v.strip():
+        s = v.strip()
+        if s.endswith('Z'):
+            s = s[:-1] + '+00:00'
+        try:
+            dt = datetime.fromisoformat(s)
+            ts = dt.timestamp()
+            if math.isfinite(ts) and ts > 1e9:
+                return float(ts)
+        except ValueError:
+            pass
+    return None
+
+
+def _row_progress_time(r, latest_start=None):
+    """Best-effort training progress epoch time (distinct from local file sync mtime)."""
+    if isinstance(r, dict):
+        for k in ('progress_time', 'ts', 'timestamp', 'time', 'wall_time', 'at'):
+            ep = _parse_epoch_ts(r.get(k))
+            if ep is not None:
+                return round(ep)
+        el = _row_elapsed_s(r)
+        if el is not None and el >= 0.0 and _finite(latest_start) and float(latest_start) > 1e9:
+            return round(float(latest_start) + float(el))
+    return None
+
+
 def _row_step(r):
     if not isinstance(r, dict):
         return None
-    if _finite(r.get('iter')):
-        return int(r['iter'])
-    if _finite(r.get('step')):
-        return int(r['step'])
+    for k in ('iter', 'step', 'row'):
+        if _finite(r.get(k)):
+            return int(r[k])
     return None
 
 
@@ -122,9 +179,12 @@ def _total_rows(cmd):
 
 def words(cmd):
     """cmd's words, a `bash -c "..."` script split too (a resumed run's command is one)."""
+    if isinstance(cmd, str):
+        cmd = [cmd]
     out = []
-    for x in cmd:
-        out += x.split() if ' ' in x else [x]
+    for x in cmd or ():
+        s = str(x)
+        out += s.split() if ' ' in s else [s]
     return out
 
 
@@ -142,19 +202,25 @@ def tail(path, n=20):
     try:
         with open(path, 'rb') as f:
             f.seek(0, 2)
-            f.seek(max(0, f.tell()-64*1024))
-            lines = f.read().decode('utf-8', 'replace').splitlines()
+            size = f.tell()
+            for chunk_bytes in (256 * 1024, 1024 * 1024, size):
+                f.seek(max(0, size - chunk_bytes))
+                lines = f.read().decode('utf-8', 'replace').splitlines()
+                rows = []
+                for x in lines:
+                    if not x.strip():
+                        continue
+                    try:
+                        r = json.loads(x)
+                    except ValueError:
+                        continue
+                    if isinstance(r, dict) and any(k in r for k in ('iter', 'step', 'row')) and 'final' not in r:
+                        rows.append(r)
+                if len(rows) >= n or chunk_bytes >= size:
+                    return rows[-n:]
     except OSError:
         return []
-    rows = []
-    for x in lines[-n-1:]:
-        try:
-            r = json.loads(x)
-        except ValueError:
-            continue
-        if isinstance(r, dict) and ('iter' in r or 'step' in r) and 'final' not in r:
-            rows.append(r)
-    return rows[-n:]
+    return []
 
 
 def _suite_score(v):
@@ -163,9 +229,191 @@ def _suite_score(v):
     return v
 
 
+def _is_tracks_eval_record(rec):
+    if not isinstance(rec, dict):
+        return False
+    tracks = rec.get('tracks')
+    if not isinstance(tracks, dict) or not tracks:
+        return False
+    if isinstance(rec.get('summary'), dict):
+        return True
+    return bool(set(tracks.keys()) & FULL_SUITES)
+
+
+def _raw_track_metrics(tval):
+    """Extract raw_loss, safe_rate, trip_rate from a RAW_ONLY / non-normalizable track entry."""
+    raw_loss = None
+    if _finite(tval.get('loss')):
+        raw_loss = round(float(tval['loss']), 4)
+    elif _finite(tval.get('raw_loss')):
+        raw_loss = round(float(tval['raw_loss']), 4)
+
+    safe_pct = round(float(tval['safe']), 2) if _finite(tval.get('safe')) else None
+    if _finite(tval.get('safe_rate')):
+        sr_val = float(tval['safe_rate'])
+        safe_rate = round(sr_val / 100.0 if sr_val > 1.0 else sr_val, 4)
+    elif safe_pct is not None:
+        safe_rate = round(safe_pct / 100.0, 4)
+    else:
+        safe_rate = None
+
+    trip_rate = None
+    if _finite(tval.get('trip_rate')):
+        tr_val = float(tval['trip_rate'])
+        trip_rate = round(tr_val / 100.0 if tr_val > 1.0 else tr_val, 4)
+    elif isinstance(tval.get('tripped_units'), list) and _finite(tval.get('n_units')) and int(tval['n_units']) > 0:
+        trip_rate = round(len(tval['tripped_units']) / float(tval['n_units']), 4)
+    elif safe_rate is not None:
+        trip_rate = round(max(0.0, 1.0 - safe_rate), 4)
+
+    out = {
+        'status': str(tval.get('status') or 'raw_only'),
+        'raw_loss': raw_loss,
+        'safe_rate': safe_rate,
+        'trip_rate': trip_rate,
+    }
+    if safe_pct is not None:
+        out['safe_pct'] = safe_pct
+    if _finite(tval.get('in_spec_pct')):
+        out['in_spec_pct'] = round(float(tval['in_spec_pct']), 2)
+    if _finite(tval.get('action_tv')):
+        out['action_tv'] = round(float(tval['action_tv']), 4)
+    if _finite(tval.get('n_units')):
+        out['n_units'] = int(tval['n_units'])
+    if isinstance(tval.get('tripped_units'), list):
+        out['tripped_units'] = list(tval['tripped_units'])
+    if isinstance(tval.get('failed_units'), list):
+        out['failed_units'] = list(tval['failed_units'])
+    if tval.get('norm_reason'):
+        out['norm_reason'] = str(tval['norm_reason'])
+    return out
+
+
+def summarize_tracks_eval(rec):
+    """Parse the new `tracks + summary` 8-track eval JSON honestly (#554).
+
+    Distinguishes:
+      - `tracks_completed` vs `tracks_total` (8 canonical tracks)
+      - `normalizable_main_tracks` (out of 7 main tracks, excluding blind `unpaired-12x5`)
+      - `partial_main_mean` + explicit `partial_main_denom` (e.g. `"6/7"`)
+      - `main_7_mean` (`None` / JSON `null` whenever incomplete or any main track is RAW_ONLY)
+      - `all_8_mean` (`None` / JSON `null` whenever incomplete or any track is RAW_ONLY)
+      - blind `unpaired-12x5` separately from main tracks (`unpaired_score` & `unpaired`)
+      - `raw_only_tracks` reporting `raw_loss`, `safe_rate`, `trip_rate` without polluting means
+    """
+    if not _is_tracks_eval_record(rec):
+        return None
+    tracks = rec['tracks']
+    summary = rec.get('summary') if isinstance(rec.get('summary'), dict) else {}
+
+    scored_map = {}
+    raw_only_map = {}
+    unreadable = []
+    completed_canonical = set()
+
+    for tname, tval in tracks.items():
+        if not isinstance(tval, dict):
+            continue
+        st = str(tval.get('status') or '').lower()
+        sc = _suite_score(tval)
+        if st == 'unreadable':
+            unreadable.append(str(tname))
+            continue
+        if st != 'raw_only' and _finite(sc):
+            scored_map[str(tname)] = float(sc)
+            if tname in FULL_SUITES:
+                completed_canonical.add(str(tname))
+        elif st in ('raw_only', 'raw') or _finite(tval.get('loss')) or _finite(tval.get('raw_loss')):
+            raw_only_map[str(tname)] = _raw_track_metrics(tval)
+            if tname in FULL_SUITES:
+                completed_canonical.add(str(tname))
+
+    scored_main_names = [t for t in MAIN_7_SUITES if t in scored_map]
+    normalizable_main = len(scored_main_names)
+    main_total = len(MAIN_7_SUITES)
+    tracks_total = len(CANONICAL_8_SUITES)
+    tracks_completed = len(completed_canonical)
+
+    has_unpaired_scored = BLIND_UNPAIRED_SUITE in scored_map
+    unpaired_score = round(scored_map[BLIND_UNPAIRED_SUITE], 2) if has_unpaired_scored else None
+    unpaired_info = None
+    if BLIND_UNPAIRED_SUITE in tracks and isinstance(tracks[BLIND_UNPAIRED_SUITE], dict):
+        u_raw = tracks[BLIND_UNPAIRED_SUITE]
+        unpaired_info = _raw_track_metrics(u_raw)
+        unpaired_info['score'] = unpaired_score
+
+    summary_blocks_full = (
+        summary.get('complete_8_tracks') is False
+        or summary.get('complete') is False
+        or bool(summary.get('is_partial_suite_subset'))
+        or bool(summary.get('duplicate_tracks'))
+    )
+    has_raw_only_canonical = any(t in raw_only_map for t in CANONICAL_8_SUITES)
+    complete_8 = (
+        normalizable_main == main_total
+        and has_unpaired_scored
+        and not has_raw_only_canonical
+        and not unreadable
+        and not summary_blocks_full
+    )
+
+    if complete_8:
+        main_7_vals = [scored_map[t] for t in MAIN_7_SUITES]
+        main_7_mean = round(sum(main_7_vals) / float(main_total), 2)
+        all_8_mean = round((sum(main_7_vals) + scored_map[BLIND_UNPAIRED_SUITE]) / float(tracks_total), 2)
+        partial_main_mean = None
+        partial_main_denom = None
+    else:
+        main_7_mean = None
+        all_8_mean = None
+        if scored_main_names:
+            partial_main_mean = round(
+                sum(scored_map[t] for t in scored_main_names) / float(normalizable_main), 2
+            )
+            partial_main_denom = f'{normalizable_main}/{main_total}'
+        else:
+            partial_main_mean = None
+            partial_main_denom = f'0/{main_total}'
+
+    out = {
+        'schema': 'tracks_summary_v1',
+        'complete_8_tracks': bool(complete_8),
+        'tracks_completed': int(tracks_completed),
+        'tracks_total': int(tracks_total),
+        'normalizable_main_tracks': int(normalizable_main),
+        'main_tracks_total': int(main_total),
+        'main_7_mean': main_7_mean,
+        'all_8_mean': all_8_mean,
+        'partial_main_mean': partial_main_mean,
+        'partial_main_denom': partial_main_denom,
+        'unpaired_score': unpaired_score,
+        'unpaired': unpaired_info,
+        'scored_tracks': [t for t in CANONICAL_8_SUITES if t in scored_map]
+        + [t for t in scored_map if t not in FULL_SUITES],
+        'raw_only_tracks': raw_only_map,
+        'missing_tracks': [t for t in CANONICAL_8_SUITES if t not in completed_canonical],
+        'sizes': {k: round(v, 2) for k, v in scored_map.items()},
+    }
+    if unreadable:
+        out['unreadable_tracks'] = unreadable
+    st_val = _record_step(rec)
+    if st_val is not None:
+        out['iter'] = st_val
+    if _finite(rec.get('evaluated_at')):
+        out['at'] = round(float(rec['evaluated_at']))
+    return out
+
+
 def _eval_result(rec):
     """Return a comparable scope and score, or None for incomplete evaluations."""
-    if not isinstance(rec, dict) or rec.get('complete', True) is not True:
+    if not isinstance(rec, dict):
+        return None
+    if _is_tracks_eval_record(rec):
+        parsed = summarize_tracks_eval(rec)
+        if parsed and parsed['complete_8_tracks'] and _finite(parsed.get('main_7_mean')):
+            return 'full_8', float(parsed['main_7_mean'])
+        return None
+    if rec.get('complete', True) is not True:
         return None
     if rec.get('partial') or rec.get('status') == 'partial' or rec.get('kind') in ('partial', 'dev_val'):
         return None
@@ -199,35 +447,54 @@ def summarize_eval_records(rows, best_doc=None):
     """Report the latest valid score and the best score from the same evaluation scope."""
     latest = None
     best = {}
+    latest_tracks_partial = None
     for r in rows or ():
+        if _is_tracks_eval_record(r):
+            tp = summarize_tracks_eval(r)
+            if tp is not None and not tp['complete_8_tracks']:
+                latest_tracks_partial = tp
         result = _eval_result(r)
         if result is None:
             continue
         scope, pts = result
         latest = r
         key = (scope, str(r.get('best_main_id') or ''))
+        step_r = _record_step(r)
         if key not in best or pts > best[key][0]:
-            best[key] = pts, r.get('iter')
+            best[key] = pts, step_r
+    if _is_tracks_eval_record(best_doc):
+        tp_best = summarize_tracks_eval(best_doc)
+        if tp_best is not None and not tp_best['complete_8_tracks'] and latest_tracks_partial is None:
+            latest_tracks_partial = tp_best
     saved = _eval_result(best_doc)
     if latest is None:
         if saved is None:
+            if latest_tracks_partial is not None:
+                out_p = dict(latest_tracks_partial)
+                out_p['scope'] = 'tracks_raw_only' if out_p['raw_only_tracks'] else 'tracks_partial'
+                return out_p
             return None
         latest = best_doc
         scope, pts = saved
         key = (scope, str(latest.get('best_main_id') or ''))
-        best[key] = pts, latest.get('iter')
+        best[key] = pts, _record_step(latest)
     elif (saved is not None and (saved[0], str(best_doc.get('best_main_id') or '')) == key
           and saved[1] > best[key][0]):
-        best[key] = saved[1], best_doc.get('iter')
+        best[key] = saved[1], _record_step(best_doc)
     best_pts, best_iter = best[key]
     out = {'pts': round(pts, 2), 'best_pts': round(best_pts, 2)}
     if scope != 'sidecar':
         out['scope'] = scope
-    if scope in ('canary_5', 'full_8'):
+    parsed_tracks = summarize_tracks_eval(latest) if _is_tracks_eval_record(latest) else None
+    if parsed_tracks is not None:
+        out.update(parsed_tracks)
+        out['main_tracks'] = parsed_tracks['normalizable_main_tracks']
+    elif scope in ('canary_5', 'full_8'):
         # unpaired-12x5 is reported separately and excluded from main_mean.
         out['main_tracks'] = len(latest['suites']) - 1
-    if latest.get('iter') is not None:
-        out['iter'] = int(latest['iter'])
+    latest_step = _record_step(latest)
+    if latest_step is not None:
+        out['iter'] = int(latest_step)
     if best_iter is not None:
         out['best_iter'] = int(best_iter)
     if _finite(latest.get('evaluated_at')):
@@ -246,7 +513,7 @@ def summarize_eval_records(rows, best_doc=None):
 def _record_step(rec):
     if not isinstance(rec, dict):
         return None
-    for k in ('iter', 'step'):
+    for k in ('iter', 'step', 'checkpoint_step', 'row'):
         if _finite(rec.get(k)):
             return int(rec[k])
     return None
@@ -300,17 +567,44 @@ def _load_sync_attempt(job_dir):
         return None
 
 
-def eval_summary(run_dir, max_step=None):
-    """Read sidecar eval.jsonl / eval_history.jsonl and best_eval.json without touching metrics.jsonl.
+def _extract_dev_eval_metrics(rows, eval_rows=None, max_step=None):
+    """Extract latest M.4 dev-val selection metrics (`dev_score`, `dev_hflash_score`, etc.)."""
+    cand = None
+    for src in (rows or (), eval_rows or ()):
+        for r in src:
+            if not isinstance(r, dict):
+                continue
+            if not any(_finite(r.get(k)) for k in ('dev_score', 'dev_hflash_score', 'dev_combined_score')):
+                continue
+            st = _record_step(r)
+            if max_step is not None and st is not None and st > int(max_step):
+                continue
+            if cand is None:
+                cand = r
+            else:
+                st_c = _record_step(cand)
+                if st is not None and (st_c is None or st >= st_c):
+                    cand = r
+    if cand is None:
+        return {}
+    out = {}
+    for k in ('dev_score', 'dev_hflash_score', 'dev_combined_score', 'best_dev', 'best_hflash'):
+        if _finite(cand.get(k)):
+            out[k] = round(float(cand[k]), 6)
+    for k in ('best_step', 'best_hflash_step'):
+        if _finite(cand.get(k)):
+            out[k] = int(cand[k])
+    st_ev = _record_step(cand)
+    if st_ev is not None:
+        out['dev_eval_step'] = int(st_ev)
+    return out
 
-    When `max_step` is provided (e.g. after a resumed attempt rolled back to an earlier checkpoint),
-    eval records strictly beyond `max_step` are excluded so stale post-rollback suffixes cannot
-    contaminate active selection readouts (#505).
-    """
+
+def _read_eval_rows(run_dir, max_step=None):
     d = Path(run_dir)
     rows = []
     for fname in ('eval.jsonl', 'eval_history.jsonl'):
-        eval_log = d/fname
+        eval_log = d / fname
         if eval_log.exists():
             try:
                 for line in eval_log.read_text(encoding='utf-8', errors='replace').splitlines():
@@ -326,17 +620,31 @@ def eval_summary(run_dir, max_step=None):
                         rows.append(r)
             except OSError:
                 pass
+    return rows
+
+
+def eval_summary(run_dir, max_step=None):
+    """Read sidecar eval.jsonl / eval_history.jsonl / best_eval.json / hflash_eval.json without touching metrics.jsonl.
+
+    When `max_step` is provided (e.g. after a resumed attempt rolled back to an earlier checkpoint),
+    eval records strictly beyond `max_step` are excluded so stale post-rollback suffixes cannot
+    contaminate active selection readouts (#505).
+    """
+    d = Path(run_dir)
+    rows = _read_eval_rows(d, max_step=max_step)
     best_doc = None
-    best_file = d/'best_eval.json'
-    if best_file.exists():
-        try:
-            cand = json.loads(best_file.read_text(encoding='utf-8'))
-            if isinstance(cand, dict):
-                st = _record_step(cand)
-                if max_step is None or st is None or st <= int(max_step):
-                    best_doc = cand
-        except (OSError, ValueError):
-            pass
+    for fname in ('best_eval.json', 'hflash_eval.json'):
+        best_file = d / fname
+        if best_file.exists():
+            try:
+                cand = json.loads(best_file.read_text(encoding='utf-8'))
+                if isinstance(cand, dict):
+                    st = _record_step(cand)
+                    if max_step is None or st is None or st <= int(max_step):
+                        best_doc = cand
+                        break
+            except (OSError, ValueError):
+                pass
     return summarize_eval_records(rows, best_doc)
 
 
@@ -359,21 +667,28 @@ def run_status(job, sub, now, keep_h=24.):
     sub_name = sub.get('name') or ''
     job_dir = ROOT/job['name']
     d = job_dir/'run'/sub_name
-    rows = tail(d/'metrics.jsonl')
+    mp = d/'metrics.jsonl'
+    if not mp.exists() and not sub_name and (job_dir/'metrics.jsonl').exists():
+        d = job_dir
+        mp = job_dir/'metrics.jsonl'
+    rows = tail(mp)
     last = rows[-1] if rows else {}
     total = _total_rows(cmd)
     cap_h = _hours_limit(cmd)
     t_row = _estimate_t_row(rows)
     done_rows = _row_step(last) or 0
     hours = _row_hours(last)
+    elapsed_s = _row_elapsed_s(last)
     spent_hours = _wall_spent_hours(d)
     if spent_hours is None and _finite(hours):
         spent_hours = round(float(hours), 4)
-    seen = (d/'metrics.jsonl').stat().st_mtime if (d/'metrics.jsonl').exists() else None
+    seen = mp.stat().st_mtime if mp.exists() else None
     end = job.get('done')
     starts = job.get('starts') or []
     attempt = len(starts) if starts else None
     latest_start = max((s['time'] for s in starts if _finite(s.get('time'))), default=0)
+    progress_time = _row_progress_time(last, latest_start=latest_start)
+    sync_time = round(seen) if _finite(seen) else None
     latest = max(seen or 0, latest_start)
     code = exits(job['name']).get(sub_name, end.get('code') if end else None)
     if total and done_rows >= total:
@@ -405,26 +720,39 @@ def run_status(job, sub, now, keep_h=24.):
             eta = round(seen + left*t_row)
     resumed = bool((attempt or 0) > 1 or (sa is not None and (sa.get('attempt') or 0) > 1))
     prior_eval = None
+    max_ev_step = (done_rows if (resumed and done_rows > 0 and not metrics_pending) else None)
     if eval_pending:
         prior_eval = eval_summary(d)
         ev = None
+        dev_m = {}
     else:
-        ev = eval_summary(d, max_step=(done_rows if (resumed and done_rows > 0 and not metrics_pending) else None))
+        ev = eval_summary(d, max_step=max_ev_step)
+        ev_rows = _read_eval_rows(d, max_step=max_ev_step)
+        dev_m = _extract_dev_eval_metrics(
+            [] if metrics_pending else rows,
+            eval_rows=ev_rows,
+            max_step=max_ev_step,
+        )
     out = dict(name=name, job=job['name'], state=state,
                rows=(0 if metrics_pending else done_rows),
                prior_attempt_rows=(done_rows if metrics_pending else None),
                total=total, cap_hours=cap_h,
                hours=hours,
+               elapsed_s=elapsed_s,
                gpu_hours_spent=spent_hours,
                attempt=attempt,
                confirmed_attempt=(sa.get('last_confirmed_attempt') if sa else None),
                sync_pending=(True if sync_pending else None),
                pending_logs=(pending_logs if sync_pending else None),
-               t_row=round(t_row, 1) if t_row else None, eta=eta, row_at=round(seen) if seen else None,
+               t_row=round(t_row, 1) if t_row else None, eta=eta,
+               row_at=sync_time,
+               sync_time=sync_time,
+               progress_time=(None if metrics_pending else progress_time),
                started=round(starts[0]['time']) if starts else None,
                ended=round(end['time']) if end and end.get('time') else None,
                eval=ev,
-               prior_attempt_eval=prior_eval)
+               prior_attempt_eval=prior_eval,
+               **dev_m)
     return {k: v for k, v in out.items() if v is not None and not (isinstance(v, float) and not math.isfinite(v))}
 
 
@@ -450,7 +778,7 @@ def tjl(path, n=6, require_iter=False):
     try:
         with open(path, 'rb') as f:
             f.seek(0, 2)
-            f.seek(max(0, f.tell() - 64 * 1024))
+            f.seek(max(0, f.tell() - 256 * 1024))
             lines = f.read().decode('utf-8', 'replace').splitlines()
     except OSError:
         return []
@@ -460,7 +788,7 @@ def tjl(path, n=6, require_iter=False):
             r = json.loads(x)
         except ValueError:
             continue
-        if isinstance(r, dict) and (not require_iter or (('iter' in r or 'step' in r) and 'final' not in r)):
+        if isinstance(r, dict) and (not require_iter or (any(k in r for k in ('iter', 'step', 'row')) and 'final' not in r)):
             out.append(r)
     return out[-n:]
 
@@ -588,7 +916,7 @@ for root in roots:
             metrics_mtime=mp.stat().st_mtime if mp.exists() else None,
             quiet_hours=is_quiet_log(d / 'train.log'),
             eval_rows=ev_rows[-64:],
-            best_eval=rj(d/'run'/'best_eval.json') or rj(d/'best_eval.json'),
+            best_eval=rj(d/'run'/'best_eval.json') or rj(d/'run'/'hflash_eval.json') or rj(d/'best_eval.json') or rj(d/'hflash_eval.json'),
         )
         prev = by_name.get(d.name)
         if prev is None or (rec['running'], rec['metrics_mtime'] or 0) > (prev['running'], prev['metrics_mtime'] or 0):
@@ -626,7 +954,7 @@ for root in roots:
             metrics_mtime=mp.stat().st_mtime if mp.exists() else None,
             quiet_hours=is_quiet_log(d / 'train.log'),
             eval_rows=ev_rows[-64:],
-            best_eval=rj(d/'best_eval.json'),
+            best_eval=rj(d/'best_eval.json') or rj(d/'hflash_eval.json'),
         )
         prev = by_name.get(d.name)
         if prev is None or (rec['running'], rec['metrics_mtime'] or 0) > (prev['running'], prev['metrics_mtime'] or 0):
@@ -655,8 +983,12 @@ def _worker_run_status(host, rec, keep_h, now):
     t_row = _estimate_t_row(rows)
     done_rows = _row_step(last) or 0
     hours = _row_hours(last)
+    elapsed_s = _row_elapsed_s(last)
     seen = rec.get('metrics_mtime')
     proc_started = rec.get('proc_started')
+    w_start = proc_started if _finite(proc_started) else spec.get('started')
+    progress_time = _row_progress_time(last, latest_start=w_start)
+    sync_time = round(seen) if _finite(seen) else None
     fresh_at = max([x for x in (seen, proc_started) if _finite(x)], default=None)
     if not rec.get('running') and not (isinstance(end, dict) and _finite(end.get('time'))):
         last_activity = seen if _finite(seen) else spec.get('started')
@@ -684,19 +1016,23 @@ def _worker_run_status(host, rec, keep_h, now):
         if left is not None:
             eta = round(seen + left*t_row)
     ev = summarize_eval_records(rec.get('eval_rows'), rec.get('best_eval'))
+    dev_m = _extract_dev_eval_metrics(rows, eval_rows=rec.get('eval_rows'))
     hb = rec.get('heartbeat') if isinstance(rec.get('heartbeat'), dict) else {}
     gpu_raw = hb.get('gpu') if isinstance(hb.get('gpu'), dict) else {}
     gpu = {k: v for k, v in gpu_raw.items() if v is not None and (not isinstance(v, float) or math.isfinite(v))} or None
     out = dict(
         name=rec['job'], job=f'{host}:{rec["job"]}', host=host, state=state,
-        rows=done_rows, total=total, cap_hours=cap_h, hours=hours,
+        rows=done_rows, total=total, cap_hours=cap_h, hours=hours, elapsed_s=elapsed_s,
         t_row=round(t_row, 1) if t_row else None, eta=eta,
-        row_at=round(seen) if _finite(seen) else None,
+        row_at=sync_time,
+        sync_time=sync_time,
+        progress_time=progress_time,
         started=round(spec['started']) if _finite(spec.get('started')) else None,
         ended=round(end['time']) if isinstance(end, dict) and _finite(end.get('time')) else None,
         eval=ev,
         gpu=gpu if rec.get('running') else None,
         thermal_warning=True if hb.get('thermal_warning') else None,
+        **dev_m,
     )
     return {k: v for k, v in out.items() if v is not None and not (isinstance(v, float) and not math.isfinite(v))}
 
@@ -718,7 +1054,7 @@ def tjl(path, n=6, require_iter=False):
     try:
         with open(path, 'rb') as f:
             f.seek(0, 2)
-            f.seek(max(0, f.tell() - 64 * 1024))
+            f.seek(max(0, f.tell() - 256 * 1024))
             lines = f.read().decode('utf-8', 'replace').splitlines()
     except OSError:
         return []
@@ -728,7 +1064,7 @@ def tjl(path, n=6, require_iter=False):
             r = json.loads(x)
         except ValueError:
             continue
-        if isinstance(r, dict) and (not require_iter or (('iter' in r or 'step' in r) and 'final' not in r)):
+        if isinstance(r, dict) and (not require_iter or (any(k in r for k in ('iter', 'step', 'row')) and 'final' not in r)):
             out.append(r)
     return out[-n:]
 
@@ -841,7 +1177,7 @@ for root in roots:
             running=alive, proc_started=eff_proc_started, exit=rj(d/'exit'),
             heartbeat=hb, metrics=tjl(mp, 20, require_iter=True),
             metrics_mtime=mp.stat().st_mtime if mp.exists() else None,
-            eval_rows=ev_rows[-64:], best_eval=rj(d/'best_eval.json'),
+            eval_rows=ev_rows[-64:], best_eval=rj(d/'best_eval.json') or rj(d/'hflash_eval.json'),
         )
 print(json.dumps(dict(now=time.time(), train_modules=train_mods, jobs=list(by_name.values()))))
 '''
