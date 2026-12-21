@@ -1723,7 +1723,7 @@ def test_issue_460_handover_strong_pi_site_ref_dual_origin_and_pareto(tmp_path: 
             assert req_k in c_none
     # by_prior, by_auth_mode, and pareto_summary present for both origins
     assert set(rep["by_prior"].keys()) == {"legacy_history", "strong_pi_history"}
-    assert set(rep["by_prior"]["legacy_history"].keys()) == {"full", "primary_only", "none"}
+    assert set(rep["by_prior"]["legacy_history"].keys()) == {"full", "primary_only", "wired", "none"}
     assert set(rep["by_auth_mode"]["strong_pi_history"].keys()) == {"direct", "inner_sp", "partial_outage"}
     assert len(rep["pareto_summary"]) >= 24
     md_text = (ho_out / "handover_audit.md").read_text(encoding="utf-8")
@@ -3567,7 +3567,8 @@ def test_issue_502_503_mimo_handover_diag_and_wired_prior_summary(tmp_path: Path
         scale_factors=(0.5,),
         device="cpu",
     )
-    assert res["audit_version"] == "m4-linear-mimo-handover-diag-v1"
+    assert res["audit_version"] == "m4-linear-mimo-handover-diag-v2"
+    assert "compliance_definitions" in res
     assert res["split"] == "dev" and res["dims"] == [6, 3]
     for pkey in ("paired", "unpaired"):
         sec = res[pkey]
@@ -3576,14 +3577,28 @@ def test_issue_502_503_mimo_handover_diag_and_wired_prior_summary(tmp_path: Path
         assert sec["n_reached_W"] > 0
         for arm in ("A_full_history", "B_recent_fast_flat_old", "C_cold_reset_at_W", "D_incumbent_continues", "E_hold_from_W", "A_scale_0.5"):
             assert arm in sec["arms"]
-            assert sec["arms"][arm]["mean_J"] >= 0.0
+            av = sec["arms"][arm]
+            assert av["mean_J"] >= 0.0
+            for fk in (
+                "reachable_ref_margin_in_band_rate",
+                "delayed_ref_strict_in_band_rate",
+                "current_order_in_band_rate",
+                "unavoidable_delay_margin_gap_rate",
+                "current_order_in_band_seconds_mean",
+                "current_order_max_streak_ticks_mean",
+                "current_order_tail_streak_ticks_mean",
+                "current_order_excess_error_integral_s_mean",
+            ):
+                assert fk in av
+            assert av["in_band_rate"] == av["reachable_ref_margin_in_band_rate"]
         for cmp_k in ("A_vs_E_hold", "A_vs_B_long_history", "B_vs_C_recent_and_frame", "A_vs_C_total_handover_history", "A_vs_D_incumbent"):
             assert cmp_k in sec["paired_comparisons"]
         st = sec["stratification"]
         assert st["mpc_valid_le_hold"]["n_units"] + st["mpc_worse_than_hold"]["n_units"] == sec["n_reached_W"]
-    # Exact same plants -> incumbent (D) & Hold (E) J are identical between paired and unpaired runs!
+    # Exact same plants -> incumbent (D) & Hold (E) J and current-order compliance are identical between paired and unpaired runs!
     assert res["paired"]["arms"]["D_incumbent_continues"]["mean_J"] == res["unpaired"]["arms"]["D_incumbent_continues"]["mean_J"]
     assert res["paired"]["arms"]["E_hold_from_W"]["mean_J"] == res["unpaired"]["arms"]["E_hold_from_W"]["mean_J"]
+    assert res["paired"]["arms"]["D_incumbent_continues"]["current_order_in_band_rate"] == res["unpaired"]["arms"]["D_incumbent_continues"]["current_order_in_band_rate"]
 
     # 2. #503: Handover audit reports explicit wired-only (`full`+`primary_only`, zero Hold contamination) & `none` summaries
     out_dir = tmp_path / "ho_503"

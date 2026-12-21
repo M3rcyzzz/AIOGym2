@@ -33,6 +33,7 @@ from hflash.core.types import ProcessBatch, SimState
 from hflash.plants.mech_builder import build_mech
 from hflash.plants.pretrain_suite import PRETRAIN_PLANTS
 from hflash.plants.prior import FAMILIES as HFLASH_LINEAR_FAMILIES
+from hflash.plants.prior import MIXTURES as HFLASH_LINEAR_NAMED_MIXTURES
 from hflash.plants.prior import Menu as HflashMenu
 from hflash.plants.prior import build as build_linear
 from hflash.plants.registry import get_plant, list_plants
@@ -979,6 +980,7 @@ class HflashPretrainArena:
 
         u0 = self._state.u
         xv0 = self._state.xv
+        sp_pre = self._state.target.clone()
 
         new_st, out = hflash_step(
             self._batch,
@@ -1038,9 +1040,22 @@ class HflashPretrainArena:
         travel_span = (2.0 * dxv_act).sum(dim=1)
         cmd_span = (2.0 * du_cmd).sum(dim=1)
         iae_val = (e_trk.abs() + e_zon.abs()).sum(dim=1) / n_ctrl
-        in_band_val = ((~out.outside).to(f32) * ctrl_mask).sum(dim=1) / n_ctrl
+        # Separate reachable/delayed-reference margin (~out.outside) from true current-order compliance
+        # using pre-step target `sp_pre`, `bandf`, and true task `lo`/`hi` (NEVER display-padded `plo`/`phi`; #507).
+        reach_in_band_val = ((~out.outside).to(f32) * ctrl_mask).sum(dim=1) / n_ctrl
+        self.last_reachable_ref_in_band_frac = torch.nan_to_num(reach_in_band_val * active, nan=0.0, posinf=0.0, neginf=0.0)
+        self.last_reachable_ref_all_in_band = (((~out.outside) | (ctrl_mask <= 0.5)).all(dim=1).to(f32)) * active
+
+        trk_b = bc["trk"] > 0
+        zon_b = bc["zon"] > 0
+        bandf_b = bc["bandf"].to(f32)
+        yt_cur = new_st.yt.to(f32)
+        ord_tv = trk_b & ((yt_cur - sp_pre.to(f32)).abs() > bandf_b)
+        ord_zv = zon_b & ((yt_cur < task_cur["lo"].to(f32)) | (yt_cur > task_cur["hi"].to(f32)))
+        ord_ok = ~(ord_tv | ord_zv)
+        in_band_val = (ord_ok.to(f32) * ctrl_mask).sum(dim=1) / n_ctrl
         self.last_spec_in_band_frac = torch.nan_to_num(in_band_val * active, nan=0.0, posinf=0.0, neginf=0.0)
-        self.last_spec_all_in_band = (((~out.outside) | (ctrl_mask <= 0.5)).all(dim=1).to(f32)) * active
+        self.last_spec_all_in_band = (ord_ok.all(dim=1).to(f32)) * active
 
         metrics = torch.stack(
             (
@@ -1140,8 +1155,40 @@ HFLASH_LINEAR_MIXTURES: tuple[str, ...] = (
     "universal_v3",
 )
 
+# 3 structurally distinct linear mother families held out during #502 2x2 causal ablation
+# to verify unseen mother-family generalization (zero training exposure).
+ABLATE_HOLDOUT_LINEAR_FAMILIES: tuple[str, ...] = (
+    "ill_conditioned_rga",
+    "split_range_cascade",
+    "async_lab_fouling",
+)
 
-def sample_random_linear_menu(seed: int) -> tuple[HflashMenu, dict[str, Any]]:
+
+def _filter_linear_mixture(
+    mix_spec: Union[str, dict[str, float]],
+    exclude_families: Sequence[str],
+) -> Union[str, dict[str, float]]:
+    excl = frozenset(str(x) for x in exclude_families if str(x).strip())
+    if not excl:
+        return mix_spec
+    if isinstance(mix_spec, str):
+        base = dict(HFLASH_LINEAR_NAMED_MIXTURES[mix_spec])
+    else:
+        base = dict(mix_spec)
+    kept = {fam: float(w) for fam, w in base.items() if fam not in excl and float(w) > 0.0}
+    if not kept:
+        raise ValueError(f"exclude_families={sorted(excl)} removed every family from mixture {mix_spec!r}")
+    tot = sum(kept.values())
+    out = {fam: w / tot for fam, w in kept.items()}
+    assert not (set(out) & excl)
+    return out
+
+
+def sample_random_linear_menu(
+    seed: int,
+    *,
+    exclude_families: Sequence[str] = (),
+) -> tuple[HflashMenu, dict[str, Any]]:
     """Sample a randomized disturbance/fault/wear `Menu` & coupling regime strictly wider than exam presets.
 
     Constitution Red Line #2: training distributions span wider & harsher continuous intervals than
@@ -1164,19 +1211,21 @@ def sample_random_linear_menu(seed: int) -> tuple[HflashMenu, dict[str, Any]]:
         heavy=round(rng.uniform(0.0, 2.20), 4),
         shift=round(rng.uniform(0.0, 2.20), 4),
     )
-    # 70% named broad Hflash curriculum mixtures, 30% randomized family weights across all 14 linear families
+    # 70% named broad Hflash curriculum mixtures, 30% randomized family weights across all linear families
     if rng.random() < 0.70:
         mix_spec: Union[str, dict[str, float]] = rng.choice(HFLASH_LINEAR_MIXTURES)
     else:
         raw_w = [rng.gammavariate(0.8, 1.0) for _ in HFLASH_LINEAR_FAMILIES]
         tot_w = sum(raw_w)
         mix_spec = {fam: w / tot_w for fam, w in zip(HFLASH_LINEAR_FAMILIES, raw_w)}
+    mix_spec = _filter_linear_mixture(mix_spec, exclude_families)
     meta = dict(
         mixture=mix_spec,
         faults=round(rng.uniform(0.0, 0.85), 4),
         stock_p=round(rng.uniform(0.0, 0.75), 4),
         iz_p=round(rng.uniform(0.0, 0.75), 4),
         blind=bool(rng.random() < 0.20),
+        exclude_families=tuple(str(x) for x in exclude_families),
     )
     return menu, meta
 
@@ -1210,6 +1259,7 @@ class HflashLinearArena(HflashPretrainArena):
         iz_p: Optional[float] = None,
         blind: Optional[bool] = None,
         menu: Optional[HflashMenu] = None,
+        exclude_families: Sequence[str] = (),
         allow_eval_seed: bool = False,
     ) -> None:
         if not allow_eval_seed and not (0 <= int(seed) < HFLASH_LINEAR_TRAIN_SEED_MAX):
@@ -1252,21 +1302,22 @@ class HflashLinearArena(HflashPretrainArena):
         self.w = 0 if history == "cold_start" else self.window * (1 + k_arc)
         self.seed = int(seed)
 
-        rand_menu, rand_meta = sample_random_linear_menu(self.seed)
+        rand_menu, rand_meta = sample_random_linear_menu(self.seed, exclude_families=exclude_families)
         menu_use = rand_menu if menu is None else menu
-        mix_use = rand_meta["mixture"] if mixture is None else mixture
+        mix_use = rand_meta["mixture"] if mixture is None else _filter_linear_mixture(mixture, exclude_families)
         faults_use = float(rand_meta["faults"] if faults is None else faults)
         stock_use = float(rand_meta["stock_p"] if stock_p is None else stock_p)
         iz_use = float(rand_meta["iz_p"] if iz_p is None else iz_p)
         blind_use = bool(rand_meta["blind"] if blind is None else blind)
         self.linear_meta = dict(
             dims=self.dims_spec,
-            mixture=mix_use if isinstance(mix_use, str) else "dirichlet_14fam",
+            mixture=mix_use if isinstance(mix_use, str) else "filtered_linear_mix",
             faults=faults_use,
             stock_p=stock_use,
             iz_p=iz_use,
             blind=blind_use,
             cold_start=(history == "cold_start"),
+            exclude_families=tuple(str(x) for x in exclude_families),
         )
 
         total_horizon = self.w + self.steps
@@ -1291,6 +1342,7 @@ class HflashLinearArena(HflashPretrainArena):
 
 
 __all__ = [
+    "ABLATE_HOLDOUT_LINEAR_FAMILIES",
     "FROZEN_EVAL_PLANTS",
     "HFLASH_PRETRAIN_PLANTS",
     "HFLASH_PRETRAIN_DIMS",
