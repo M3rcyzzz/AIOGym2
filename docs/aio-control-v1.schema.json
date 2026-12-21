@@ -1,0 +1,147 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://m3rcyzzz.club/aio/schemas/aio-control-v1.schema.json",
+  "title": "AIO Control Site Point Table & Suggestion Contract (aio.control/v1)",
+  "type": "object",
+  "required": ["version", "id", "revision", "period_s", "max_age_s", "cv", "mv"],
+  "additionalProperties": false,
+  "properties": {
+    "version": { "const": "aio.control/v1" },
+    "id": { "type": "string", "minLength": 1 },
+    "revision": { "type": "string", "minLength": 1 },
+    "period_s": { "type": "number", "exclusiveMinimum": 0 },
+    "max_age_s": { "type": "number", "exclusiveMinimum": 0 },
+    "ttl_s": { "type": "number", "exclusiveMinimum": 0 },
+    "cv": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "type": "object",
+        "required": ["pv", "unit"],
+        "additionalProperties": false,
+        "properties": {
+          "pv": { "oneOf": [{ "type": "string" }, { "$ref": "#/$defs/readSource" }] },
+          "unit": { "type": "string" },
+          "enabled": { "type": "boolean", "default": true },
+          "range": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
+          "target": { "oneOf": [{ "type": "number" }, { "type": "string" }, { "$ref": "#/$defs/readSource" }] },
+          "tolerance": { "type": "number", "exclusiveMinimum": 0 },
+          "zone": { "$ref": "#/$defs/bounds" },
+          "limits": { "$ref": "#/$defs/bounds" },
+          "priority": { "type": "number", "minimum": 0 },
+          "max_age_s": { "type": "number", "exclusiveMinimum": 0 }
+        }
+      }
+    },
+    "dv": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["pv", "unit"],
+        "additionalProperties": false,
+        "properties": {
+          "pv": { "oneOf": [{ "type": "string" }, { "$ref": "#/$defs/readSource" }] },
+          "unit": { "type": "string" },
+          "enabled": { "type": "boolean", "default": true },
+          "range": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
+          "max_age_s": { "type": "number", "exclusiveMinimum": 0 }
+        }
+      }
+    },
+    "mv": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": {
+        "type": "object",
+        "required": ["kind", "applied", "unit"],
+        "additionalProperties": false,
+        "properties": {
+          "kind": { "enum": ["pid_sp", "direct"] },
+          "command": { "type": "string" },
+          "applied": { "oneOf": [{ "type": "string" }, { "$ref": "#/$defs/readSource" }] },
+          "actual": { "oneOf": [{ "type": "string" }, { "$ref": "#/$defs/readSource" }] },
+          "pid_output": { "oneOf": [{ "type": "string" }, { "$ref": "#/$defs/readSource" }] },
+          "mode": { "oneOf": [{ "type": "string" }, { "$ref": "#/$defs/readSource" }] },
+          "write_allowed": { "oneOf": [{ "type": "string" }, { "$ref": "#/$defs/readSource" }] },
+          "unit": { "type": "string" },
+          "enabled": { "type": "boolean", "default": true },
+          "range": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
+          "limits": { "$ref": "#/$defs/bounds" },
+          "max_step": { "$ref": "#/$defs/dirLimit" },
+          "max_rate": { "$ref": "#/$defs/dirLimit" },
+          "resolution": { "type": "number", "exclusiveMinimum": 0 },
+          "max_age_s": { "type": "number", "exclusiveMinimum": 0 }
+        }
+      }
+    },
+    "links": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["from", "to"],
+        "additionalProperties": false,
+        "properties": {
+          "from": { "type": "string" },
+          "to": { "type": "string" },
+          "connected": { "type": "boolean" },
+          "direction": { "enum": ["positive", "negative", "unknown"] },
+          "delay_s": { "type": "number", "minimum": 0 },
+          "gain": { "type": "number" },
+          "response": {
+            "type": "object",
+            "required": ["input_change", "points"],
+            "properties": {
+              "input_change": { "type": "number" },
+              "points": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["after_s", "output_change"],
+                  "properties": {
+                    "after_s": { "type": "number", "minimum": 0 },
+                    "output_change": { "type": "number" }
+                  }
+                }
+              }
+            }
+          },
+          "source": { "type": "string" },
+          "measured_at": { "type": "string", "format": "date-time" },
+          "known_at": { "type": "string", "format": "date-time" }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "readSource": {
+      "type": "object",
+      "required": ["tag"],
+      "additionalProperties": false,
+      "properties": {
+        "tag": { "type": "string", "minLength": 1 },
+        "max_age_s": { "type": "number", "exclusiveMinimum": 0 }
+      }
+    },
+    "bounds": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "low": { "type": ["number", "null"] },
+        "high": { "type": ["number", "null"] }
+      }
+    },
+    "dirLimit": {
+      "oneOf": [
+        { "type": "number", "minimum": 0 },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "down": { "type": ["number", "null"], "minimum": 0 },
+            "up": { "type": ["number", "null"], "minimum": 0 }
+          }
+        }
+      ]
+    }
+  }
+}

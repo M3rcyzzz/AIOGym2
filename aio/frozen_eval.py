@@ -321,32 +321,79 @@ def summarize_raw_track_result(res: Any, track: EvalTrackLoad) -> dict[str, Any]
     }
 
 
+CANONICAL_8_TRACK_NAMES: tuple[str, ...] = (
+    "synth-12x5",
+    "synth-24x10",
+    "synth-48x20",
+    "shift-12x5",
+    "fault-12x5",
+    "mech-heldout",
+    "mech-industrial",
+    "unpaired-12x5",
+)
+
+
 def summarize_bench_eval(
     ev: dict[str, dict[str, Any]],
     eval_suites: Sequence[tuple[str, int, str]],
     *,
     is_partial_suite_subset: bool = False,
+    required_suites: Optional[Sequence[str]] = None,
 ) -> dict[str, Any]:
-    """Compute honest bench completeness & scores: never disguise a partial mean or -1e9 as full `main_mean`."""
-    expected_names = [s[0] for s in eval_suites]
+    """Compute honest bench completeness & scores: never disguise a partial subset or duplicate suite as full completion (#554)."""
+    raw_expected = [s[0] for s in eval_suites]
+    seen_exp: set[str] = set()
+    duplicate_tracks: list[str] = []
+    expected_names: list[str] = []
+    for nm in raw_expected:
+        if nm in seen_exp:
+            duplicate_tracks.append(nm)
+        else:
+            seen_exp.add(nm)
+            expected_names.append(nm)
+
+    req_names = list(required_suites) if required_suites is not None else expected_names
     scored_tracks = [
         nm for nm in expected_names
         if nm in ev and isinstance(ev[nm].get("score"), (int, float)) and math.isfinite(ev[nm]["score"])
     ]
     raw_only_tracks = [nm for nm in expected_names if nm in ev and ev[nm].get("status") == "raw_only"]
-    missing_tracks = [nm for nm in expected_names if nm not in scored_tracks and nm not in raw_only_tracks]
+    missing_tracks = [nm for nm in req_names if nm not in scored_tracks and nm not in raw_only_tracks]
 
     scored_main = [float(ev[nm]["score"]) for nm in scored_tracks if nm != "unpaired-12x5"]
-    ran_full = (not is_partial_suite_subset) and (len(scored_tracks) == len(expected_names)) and len(scored_main) > 0
+    scored_all = [float(ev[nm]["score"]) for nm in scored_tracks]
+    unpaired_val = (
+        float(ev["unpaired-12x5"]["score"])
+        if ("unpaired-12x5" in scored_tracks)
+        else None
+    )
+    has_all_required = (len(duplicate_tracks) == 0) and (set(req_names).issubset(set(scored_tracks)))
+    ran_full = (
+        (not is_partial_suite_subset)
+        and has_all_required
+        and (len(scored_tracks) == len(expected_names))
+        and len(scored_main) > 0
+    )
+    complete_8 = (
+        ran_full
+        and (set(scored_tracks) == set(CANONICAL_8_TRACK_NAMES))
+        and (len(duplicate_tracks) == 0)
+    )
     full_mean: Optional[float] = float(np.mean(scored_main)) if ran_full else None
+    all_8_mean: Optional[float] = float(np.mean(scored_all)) if complete_8 else None
     partial_mean: Optional[float] = float(np.mean(scored_main)) if (not ran_full and scored_main) else None
     return {
         "complete": bool(ran_full),
+        "complete_8_tracks": bool(complete_8),
         "main_mean": round(full_mean, 2) if full_mean is not None else None,
+        "main_7_mean": round(full_mean, 2) if complete_8 and full_mean is not None else None,
+        "unpaired_score": round(unpaired_val, 2) if unpaired_val is not None else None,
+        "all_8_mean": round(all_8_mean, 2) if all_8_mean is not None else None,
         "partial_main_mean": round(partial_mean, 2) if partial_mean is not None else None,
         "scored_tracks": scored_tracks,
         "raw_only_tracks": raw_only_tracks,
         "missing_tracks": missing_tracks,
+        "duplicate_tracks": duplicate_tracks,
     }
 
 

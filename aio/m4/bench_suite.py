@@ -2033,8 +2033,10 @@ _FROZEN_HFLASH_DEFAULTS: dict[str, tuple[int, str]] = {
 @torch.no_grad()
 def run_eval_hflash(a: argparse.Namespace) -> dict[str, Any]:
     from aio.frozen_eval import (
+        CANONICAL_8_TRACK_NAMES,
         format_bench_summary_line,
         load_eval_track_detailed,
+        preflight_bench_suites,
         summarize_bench_eval,
         summarize_raw_track_result,
     )
@@ -2057,8 +2059,37 @@ def run_eval_hflash(a: argparse.Namespace) -> dict[str, Any]:
     )
     mname = model_name(ctl.cfg)
     suite_names = [s.strip() for s in a.suites.split(",") if s.strip()]
+    if len(suite_names) != len(set(suite_names)):
+        dups = sorted({s for s in suite_names if suite_names.count(s) > 1})
+        raise ValueError(f"Duplicate suite names in --suites are forbidden (#554): {dups}")
+    is_partial_subset = set(suite_names) != set(CANONICAL_8_TRACK_NAMES)
     results: dict[str, Any] = {}
     eval_tuples: list[tuple[str, int, str]] = []
+
+    if a.refs_dir and bool(getattr(a, "preflight_only", False)):
+        refs_dir = Path(a.refs_dir)
+        for sname in suite_names:
+            spec = get_suite(sname)
+            base_suite = "synth-12x5" if sname == "unpaired-12x5" else sname
+            def_n, def_ref = _FROZEN_HFLASH_DEFAULTS.get(sname, (spec.n_units, f"{base_suite}_n{spec.n_units}_w1_s720.refs.json"))
+            n_units = int(a.n) if a.n is not None else def_n
+            steps = int(a.steps) if a.steps is not None else spec.steps_per_window
+            cand_refs = [
+                f"{base_suite}_n{n_units}_w1_s{steps}.refs.json",
+                def_ref,
+                f"{base_suite}_n{n_units}_w1.json",
+                f"{base_suite}.refs.json",
+                f"{base_suite}.json",
+            ]
+            ref_file = next((rf for rf in cand_refs if (refs_dir / rf).is_file()), cand_refs[0])
+            eval_tuples.append((sname, n_units, ref_file))
+        pf = preflight_bench_suites(refs_dir, eval_tuples, steps=(int(a.steps) if a.steps is not None else 720), verbose=True)
+        pf["requested_suites"] = suite_names
+        pf["is_full_8_track_request"] = not is_partial_subset
+        if a.out:
+            Path(a.out).parent.mkdir(parents=True, exist_ok=True)
+            Path(a.out).write_text(json.dumps(pf, indent=2) + "\n", encoding="utf-8")
+        return pf
 
     if a.refs_dir:
         refs_dir = Path(a.refs_dir)
@@ -2118,7 +2149,13 @@ def run_eval_hflash(a: argparse.Namespace) -> dict[str, Any]:
                 raw_sum = summarize_raw_track_result(res, tr)
                 raw_sum["elapsed_s"] = round(dt_s, 3)
                 results[sname] = raw_sum
-        summary = summarize_bench_eval(results, eval_tuples, is_partial_suite_subset=False)
+        summary = summarize_bench_eval(
+            results,
+            eval_tuples,
+            is_partial_suite_subset=is_partial_subset,
+            required_suites=CANONICAL_8_TRACK_NAMES,
+        )
+        summary["is_partial_suite_subset"] = bool(is_partial_subset)
         print(f"[eval-hflash] {mname} | {format_bench_summary_line(results)}", flush=True)
     else:
         for sname in suite_names:
@@ -5354,8 +5391,9 @@ def build_parser() -> argparse.ArgumentParser:
     # 4) eval-hflash
     p_hf = sub.add_parser("eval-hflash", help="Evaluate an M.4 checkpoint on AIOGym Bench (`hflash`) via PublicRunner.")
     p_hf.add_argument("--actor", required=True, help="Path to M.4 checkpoint.")
-    p_hf.add_argument("--suites", default="synth-12x5,mech-heldout", help="Comma-separated hflash suite names.")
+    p_hf.add_argument("--suites", default="synth-12x5,mech-heldout", help="Comma-separated hflash suite names (pass all 8 canonical tracks for complete=True).")
     p_hf.add_argument("--refs-dir", default="", help="Optional frozen refs directory for official 0-100 normalization.")
+    p_hf.add_argument("--preflight-only", action="store_true", help="Verify frozen track identity, runnability, normalizability, and hashes without scoring a model (#554).")
     p_hf.add_argument("--units", choices=("normalized", "physical"), default="normalized")
     p_hf.add_argument("--n", type=int, default=None)
     p_hf.add_argument("--windows", type=int, default=None)
