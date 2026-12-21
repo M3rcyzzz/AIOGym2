@@ -1251,14 +1251,13 @@ def _filter_linear_mixture(
     mix_spec: Union[str, dict[str, float]],
     exclude_families: Sequence[str],
 ) -> Union[str, dict[str, float]]:
+    from hflash.plants.prior import validate_mixture
+
+    raw_w, _, _ = validate_mixture(mix_spec)
     excl = frozenset(str(x) for x in exclude_families if str(x).strip())
     if not excl:
         return mix_spec
-    if isinstance(mix_spec, str):
-        base = dict(HFLASH_LINEAR_NAMED_MIXTURES[mix_spec])
-    else:
-        base = dict(mix_spec)
-    kept = {fam: float(w) for fam, w in base.items() if fam not in excl and float(w) > 0.0}
+    kept = {fam: float(w) for fam, w in raw_w.items() if fam not in excl and float(w) > 0.0}
     if not kept:
         raise ValueError(f"exclude_families={sorted(excl)} removed every family from mixture {mix_spec!r}")
     tot = sum(kept.values())

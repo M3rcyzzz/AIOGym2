@@ -48,7 +48,7 @@ Slot permutation & unpaired masking:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Literal, Optional, Sequence, TypedDict, Union
+from typing import Any, Literal, Mapping, Optional, Sequence, TypedDict, Union
 
 import numpy as np
 
@@ -263,6 +263,42 @@ OBS_KEYS: tuple[str, ...] = (
     "dt",
 )
 
+OBS_KEYS_V2: tuple[str, ...] = OBS_KEYS + (
+    "cv_lo_active",
+    "cv_hi_active",
+)
+
+OBS_KEYS_V3: tuple[str, ...] = OBS_KEYS_V2 + (
+    "mv_achieved",
+    "mv_prev_achieved",
+    "mv_sat",
+    "mv_ach_known",
+    "mv_prev_ach_known",
+    "mv_lim_conflict",
+)
+
+DEFAULT_OBS_VERSION: Literal["v1", "v2", "v3"] = "v3"
+
+
+@dataclass(frozen=True)
+class ObsProfile:
+    """Locked, versioned public observation contract & capability declaration (#520)."""
+
+    version: Literal["v1", "v2", "v3"]
+    keys: tuple[str, ...]
+    cv_1d_keys: tuple[str, ...]
+    mv_1d_keys: tuple[str, ...]
+    capabilities: Mapping[str, bool]
+
+    def flat_dim(self, ncv: int, nmv: int) -> int:
+        c = int(ncv)
+        m = int(nmv)
+        return len(self.cv_1d_keys) * c + len(self.mv_1d_keys) * m + c * m + 1
+
+    def supports(self, capability: str) -> bool:
+        return bool(self.capabilities.get(str(capability), False))
+
+
 _CV_1D_KEYS: tuple[str, ...] = (
     "cv_value",
     "cv_prev",
@@ -292,6 +328,56 @@ _MV_1D_KEYS: tuple[str, ...] = (
     "mv_mask",
     "gain_sign",
 )
+
+OBS_PROFILES: dict[str, ObsProfile] = {
+    "v1": ObsProfile(
+        version="v1",
+        keys=OBS_KEYS,
+        cv_1d_keys=_CV_1D_KEYS,
+        mv_1d_keys=_MV_1D_KEYS,
+        capabilities={"bound_active": False, "mv_feedback": False, "mv_lim_conflict": False},
+    ),
+    "v2": ObsProfile(
+        version="v2",
+        keys=OBS_KEYS_V2,
+        cv_1d_keys=_CV_1D_KEYS + ("cv_lo_active", "cv_hi_active"),
+        mv_1d_keys=_MV_1D_KEYS,
+        capabilities={"bound_active": True, "mv_feedback": False, "mv_lim_conflict": False},
+    ),
+    "v3": ObsProfile(
+        version="v3",
+        keys=OBS_KEYS_V3,
+        cv_1d_keys=_CV_1D_KEYS + ("cv_lo_active", "cv_hi_active"),
+        mv_1d_keys=_MV_1D_KEYS
+        + (
+            "mv_achieved",
+            "mv_prev_achieved",
+            "mv_sat",
+            "mv_ach_known",
+            "mv_prev_ach_known",
+            "mv_lim_conflict",
+        ),
+        capabilities={"bound_active": True, "mv_feedback": True, "mv_lim_conflict": True},
+    ),
+}
+
+
+def get_obs_profile(obs_version: str = DEFAULT_OBS_VERSION) -> ObsProfile:
+    """Resolve a locked observation contract profile (`'v1'`, `'v2'`, or `'v3'`)."""
+    v = str(obs_version)
+    if v not in OBS_PROFILES:
+        raise ValueError(f"Unsupported obs_version={obs_version!r}; expected one of {tuple(OBS_PROFILES)}")
+    return OBS_PROFILES[v]
+
+
+def require_obs_capabilities(profile: ObsProfile, required: Sequence[str]) -> None:
+    """Fail loud if `profile` lacks any capability required by an evaluator (zero silent downgrade; #520)."""
+    missing = [str(cap) for cap in required if not profile.supports(str(cap))]
+    if missing:
+        raise ValueError(
+            f"Observation profile obs_version={profile.version!r} lacks required capabilities {missing} "
+            f"(available: {dict(profile.capabilities)}); select a compatible obs_version such as 'v3' (#520)"
+        )
 
 
 class Obs(TypedDict):

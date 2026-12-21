@@ -63,7 +63,7 @@ from hflash.plants import (
     pool,
     thaw_mech,
 )
-from hflash.protocol import OBS_KEYS
+from hflash.protocol import OBS_KEYS, OBS_KEYS_V2, OBS_KEYS_V3
 
 
 # ==============================================================================
@@ -542,8 +542,7 @@ def test_build_mech_across_all_three_suites(plant_name: str):
     for k in range(5):
         obs_n = observe(b, st, k, units="normalized")
         obs_p = observe(b, st, k, units="physical")
-        expected_obs_keys = set(OBS_KEYS) | {"cv_lo_active", "cv_hi_active"}
-        assert set(obs_n.keys()) == expected_obs_keys and set(obs_p.keys()) == expected_obs_keys
+        assert set(obs_n.keys()) == set(OBS_KEYS_V3) and set(obs_p.keys()) == set(OBS_KEYS_V3)
         st, out = step(b, st, torch.zeros(b.n, b.nmv, dtype=b.dtype), k)
         assert torch.isfinite(out.loss).all() and not bool(out.fail.any())
 
@@ -625,13 +624,13 @@ def test_freeze_mech_and_thaw_mech_size_speed_determinism_and_sha1(tmp_path: pat
 def test_single_env_aliases_and_physical_vs_normalized(env_id: str):
     env_p = make(env_id, units="physical", seed=11, nseg=3)
     obs_p, info_p = env_p.reset()
-    expected_env_keys = set(OBS_KEYS) | {"cv_lo_active", "cv_hi_active"}
-    assert set(obs_p.keys()) == expected_env_keys
+    assert set(obs_p.keys()) == set(OBS_KEYS_V3)
     assert env_p.observation_space.contains(obs_p)
     a = np.zeros(env_p.action_space.shape, dtype=np.float32)
     obs_p2, rew_p, term_p, trunc_p, info_p2 = env_p.step(a)
     assert math.isfinite(rew_p) and isinstance(term_p, bool) and isinstance(trunc_p, bool)
-    assert set(obs_p2.keys()) == expected_env_keys
+    assert set(obs_p2.keys()) == set(OBS_KEYS_V3)
+    assert env_p.observation_space.contains(obs_p2)
 
     # Check physical vs normalized units actually differ cleanly for QTank-v1 (cm/V vs dimensionless [-1, 1])
     if env_id == "QTank-v1":
@@ -648,7 +647,7 @@ def test_single_env_aliases_and_physical_vs_normalized(env_id: str):
 def test_make_all_38_registered_plants_reset_and_step_zero_crash():
     """Regression guard for P0-1: all 38 registered plants (including nd=0,nq=0 qtank/bio) reset and step cleanly."""
     # Exact default-arg reproducers for nd=0, nq=0 plants (full nseg=16 exercises constrained excursions)
-    expected_env_keys = set(OBS_KEYS) | {"cv_lo_active", "cv_hi_active"}
+    expected_env_keys = set(OBS_KEYS_V3)
     for zero_load_id in ("QTank-v1", "bio"):
         env0 = make(zero_load_id, seed=0)
         obs0, _ = env0.reset()
@@ -728,7 +727,7 @@ def test_vec_env_batched_tensors_and_resume_next_window():
     # Seamless multi-window continuation on the exact same plants
     obs_w1, win_info = env.resume_next_window()
     assert win_info["window"] == 1
-    assert set(obs_w1.keys()) == set(OBS_KEYS) | {"cv_lo_active", "cv_hi_active"}
+    assert set(obs_w1.keys()) == set(OBS_KEYS_V3)
     _, r1, _, _, _ = env.step(a0)
     assert torch.isfinite(r1).all()
 
@@ -741,13 +740,20 @@ def test_vec_env_batched_tensors_and_resume_next_window():
 
 
 def test_all_five_wrappers():
-    # 1. FlatObsWrapper (clean width, zero legacy dead slots)
+    # 1. FlatObsWrapper (inherits locked obs_version; v1 keeps exact 26-key frozen layout, v3 preserves all 34 keys)
+    base_v1 = make("QTank-v1", units="normalized", seed=12, nseg=3, obs_version="v1")
+    w_flat_v1 = FlatObsWrapper(base_v1)
+    fobs_v1, _ = w_flat_v1.reset()
+    assert fobs_v1.shape == (flat_obs_dim(base_v1.ncv, base_v1.nmv, obs_version="v1"),)
+    assert w_flat_v1.observation_space.contains(fobs_v1)
+    assert set(w_flat_v1.feature_slices.keys()) == set(OBS_KEYS)
+
     base = make("QTank-v1", units="normalized", seed=12, nseg=3)
     w_flat = FlatObsWrapper(base)
     fobs, _ = w_flat.reset()
-    assert fobs.shape == (flat_obs_dim(base.ncv, base.nmv),)
+    assert fobs.shape == (flat_obs_dim(base.ncv, base.nmv, obs_version="v3"),)
     assert w_flat.observation_space.contains(fobs)
-    assert set(w_flat.feature_slices.keys()) == set(OBS_KEYS)
+    assert set(w_flat.feature_slices.keys()) == set(OBS_KEYS_V3)
     fobs2, _, _, _, _ = w_flat.step(np.zeros(base.nmv, dtype=np.float32))
     assert fobs2.shape == fobs.shape
 
@@ -832,3 +838,156 @@ def test_pr3_realism_families_and_builder_speedups():
     assert torch.allclose(bm0.c["q_anchor"], bm1.c["q_anchor"]), "q_anchor must stay continuous across windows!"
     assert torch.allclose(bm0.c["u_anchor"], bm1.c["u_anchor"]), "u_anchor must stay continuous across windows!"
     assert bool((bm1.k_first > 0).any()), "next_mech_window k_first must use seg_k[:, s0+1]!"
+
+
+def test_issue_520_locked_obs_versions_peer_invariance_flat_roundtrip_and_capabilities():
+    """#520: obs_version locks DictSpace, observe(), and flat layout across solo/mixed, normal/conflict,
+    limit-activation, terminal, and post-reset ticks with zero peer dependence and explicit capabilities."""
+    from hflash.envs.wrappers import flatten_obs, unflatten_obs
+
+    # 1. ordinary & constraint_conflict_cascade x solo (n=1) & vec (n=4) x v1/v2/v3 -> contains() ALWAYS True!
+    for ver, exp_keys in (("v1", OBS_KEYS), ("v2", OBS_KEYS_V2), ("v3", OBS_KEYS_V3)):
+        for fam in ("standard_v2", "constraint_conflict_cascade"):
+            for n in (1, 4):
+                vector = n > 1
+                env = (
+                    make_vec(fam, num_envs=n, seed=2, dims=(12, 5), device="cpu", units="normalized", tensors=False, obs_version=ver)
+                    if vector
+                    else make(fam, seed=2, dims=(12, 5), device="cpu", units="normalized", obs_version=ver)
+                )
+                obs, info = env.reset()
+                assert info["obs_version"] == ver
+                assert set(env.observation_space.spaces.keys()) == set(exp_keys)
+                assert set(obs.keys()) == set(exp_keys)
+                assert env.observation_space.contains(obs)
+
+                a0 = np.zeros((n, 5) if vector else (5,), np.float32)
+                for _ in range(4):
+                    obs_s, _, _, _, _ = env.step(a0)
+                    assert set(obs_s.keys()) == set(exp_keys)
+                    assert env.observation_space.contains(obs_s)
+
+                # Trigger terminal tick with NaN action & verify post-reset preserves identical contract
+                a_nan = np.full_like(a0, np.nan)
+                obs_term, _, term, _, _ = env.step(a_nan)
+                assert bool(np.all(term))
+                assert set(obs_term.keys()) == set(exp_keys)
+                assert env.observation_space.contains(obs_term)
+                obs_re, _ = env.reset()
+                assert set(obs_re.keys()) == set(exp_keys)
+                assert env.observation_space.contains(obs_re)
+
+    # 2. First limit-conflict tick (`k == cap.k0` with `narrow_lim=True`) preserves exact locked 34 keys!
+    b_conf = build(4, seed=2, family="constraint_conflict_cascade", dims=(12, 5), device="cpu")
+    assert b_conf.cap is not None
+    b_conf.cap.narrow_lim[:] = True
+    b_conf.cap.expose_obs[:] = True
+    b_conf.cap.k0[:, 0] = 2
+    b_conf.cap.cap_lo[:, 0] = 0.85
+    b_conf.cap.cap_hi[:, 0] = 0.90
+    env_conf = make_vec(b_conf, device="cpu", tensors=False, obs_version="v3")
+    o0, _ = env_conf.reset()
+    assert env_conf.observation_space.contains(o0)
+    for _ in range(4):
+        ok, _, _, _, _ = env_conf.step(np.zeros((4, 5), np.float32))
+        assert set(ok.keys()) == set(OBS_KEYS_V3) and env_conf.observation_space.contains(ok)
+
+    # 3. Solo vs mixed batch invariance: unexposed unit gets identical 34 keys & values regardless of peers!
+    checked_peer = False
+    for sd in (2, 1, 3, 4, 5):
+        bm = build(8, seed=sd, family="constraint_conflict_cascade", dims=(12, 5), device="cpu")
+        if bm.cap is None or bool(bm.cap.expose_obs.all()) or not bool(bm.cap.expose_obs.any()):
+            continue
+        ix = int((~bm.cap.expose_obs).nonzero()[0].item())
+        solo = bm.select_units(torch.tensor([ix]))
+        x_mix = observe(bm, reset(bm), 0, obs_version="v3")
+        y_solo = observe(solo, reset(solo), 0, obs_version="v3")
+        assert set(x_mix.keys()) == set(y_solo.keys()) == set(OBS_KEYS_V3)
+        assert float(x_mix["mv_ach_known"][ix].sum().item()) == 0.0
+        for k in OBS_KEYS_V3:
+            assert torch.equal(x_mix[k][ix], y_solo[k][0]), f"solo vs mixed mismatch on {k}"
+        checked_peer = True
+        break
+    assert checked_peer
+
+    # 4. Frozen v1 flat width (12x5 == 293) vs v3 lossless flatten_obs / unflatten_obs roundtrip
+    assert flat_obs_dim(12, 5) == 293
+    assert flat_obs_dim(12, 5, obs_version="v1") == 293
+    assert flat_obs_dim(12, 5, obs_version="v3") == 18 * 12 + 14 * 5 + 12 * 5 + 1
+    obs_rt = observe(b_conf, reset(b_conf), 2, obs_version="v3")
+    flat_v3, slices_v3 = flatten_obs(obs_rt, batched=True, obs_version="v3")
+    assert set(slices_v3.keys()) == set(OBS_KEYS_V3)
+    restored = unflatten_obs(flat_v3, 12, 5, obs_version="v3", batched=True)
+    for k in OBS_KEYS_V3:
+        assert torch.allclose(restored[k], obs_rt[k].float(), atol=0.0, rtol=0.0), f"v3 roundtrip drift on {k}"
+
+    # 5. Capability requirement fails loud instead of silently downgrading on v1/v2
+    with pytest.raises(ValueError, match="lacks required capabilities"):
+        make("constraint_conflict_cascade", obs_version="v1", require_capabilities=("mv_feedback",))
+    with pytest.raises(ValueError, match="lacks required capabilities"):
+        make_vec("constraint_conflict_cascade", num_envs=2, obs_version="v2", require_capabilities=("mv_feedback",))
+    ok_env = make("constraint_conflict_cascade", obs_version="v3", require_capabilities=("bound_active", "mv_feedback", "mv_lim_conflict"))
+    assert ok_env.obs_capabilities == {"bound_active": True, "mv_feedback": True, "mv_lim_conflict": True}
+
+
+def test_issue_521_strict_mixture_validation_and_mechanism_realization():
+    """#521: reject unknown/typo/negative/NaN/zero-sum mixture weights everywhere and separate
+    requested family counts from actually realized mechanism counts (degenerate vs scheduled)."""
+    from hflash.core.rng import Rng
+    from hflash.plants import summarize_mechanism_funnel, validate_mixture
+
+    # 1. Strict mixture rejection (typo, negative, NaN, inf, bool, empty, zero-sum)
+    for bad_mix in (
+        {"standard_v2": 0.01, "long_delay_rph": 0.99},
+        {"standard_v2": 2.0, "long_delay_rhp": -1.0},
+        {"standard_v2": float("nan")},
+        {"standard_v2": float("inf")},
+        {"standard_v2": True},
+        {},
+        {"standard_v2": 0.0},
+        "nonexistent_mixture_name",
+    ):
+        with pytest.raises((ValueError, TypeError)):
+            validate_mixture(bad_mix)
+        with pytest.raises((ValueError, TypeError)):
+            build(4, seed=41, mixture=bad_mix, dims=(12, 5), device="cpu")
+
+    # Rng.cat itself also rejects negative / non-finite / zero-sum weights
+    rng = Rng(7)
+    with pytest.raises(ValueError):
+        rng.cat(4, [2.0, -1.0])
+    with pytest.raises(ValueError):
+        rng.cat(4, [0.0, 0.0])
+
+    # 2. Valid mixture succeeds and logs raw + normalized weights
+    b_ok = build(16, seed=41, mixture={"standard_v2": 0.01, "long_delay_rhp": 0.99}, dims=(12, 5), device="cpu")
+    assert b_ok.meta["recipe"]["raw_weights"] == {"standard_v2": 0.01, "long_delay_rhp": 0.99}
+    assert math.isclose(b_ok.meta["recipe"]["normalized_weights"]["long_delay_rhp"], 0.99, rel_tol=1e-9)
+
+    # 3. Realized mechanism accounting on constraint_conflict_cascade across (4,1), (4,2), (12,5)
+    b41 = build(16, seed=41, mixture={"constraint_conflict_cascade": 1.0}, dims=(4, 1), device="cpu")
+    m41 = b41.meta["mechanism_summary"]["mechanisms"]["inner_loop_cap"]
+    assert m41["requested"] == 16 and m41["scheduled"] == 0 and m41["degenerate"] == 16
+    assert m41["degenerate_reasons"].get("nmv_lt_2") == 16
+    with pytest.raises(ValueError, match="dims >="):
+        build(16, seed=41, mixture={"constraint_conflict_cascade": 1.0}, dims=(4, 1), device="cpu", require_mechanisms=True)
+
+    b42 = build(16, seed=41, mixture={"constraint_conflict_cascade": 1.0}, dims=(4, 2), device="cpu")
+    m42 = b42.meta["mechanism_summary"]["mechanisms"]["inner_loop_cap"]
+    assert m42["requested"] == 16 and 0 < m42["scheduled"] < 16 and m42["degenerate"] == 16 - m42["scheduled"]
+    with pytest.raises(ValueError, match="require_mechanisms=True rejected degenerate"):
+        build(16, seed=41, mixture={"constraint_conflict_cascade": 1.0}, dims=(4, 2), device="cpu", require_mechanisms=True)
+
+    b125 = build(16, seed=41, mixture={"constraint_conflict_cascade": 1.0}, dims=(12, 5), device="cpu", require_mechanisms=True)
+    m125 = b125.meta["mechanism_summary"]["mechanisms"]["inner_loop_cap"]
+    assert m125["requested"] == 16 and m125["scheduled"] == 16 and m125["degenerate"] == 0
+
+    funnel = summarize_mechanism_funnel(
+        b42,
+        triggered_mask=torch.ones(16, dtype=torch.bool),
+        scored_mask=torch.ones(16, dtype=torch.bool),
+    )
+    assert funnel["funnel_inner_loop_cap"]["mechanism_present"] == m42["scheduled"]
+    assert funnel["funnel_inner_loop_cap"]["degenerate"] == m42["degenerate"]
+    assert funnel["funnel_inner_loop_cap"]["triggered"] == m42["scheduled"]
+

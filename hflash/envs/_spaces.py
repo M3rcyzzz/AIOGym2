@@ -116,42 +116,34 @@ except ImportError:
             pass
 
 
-def make_obs_dict_space(ncv: int, nmv: int, *, batch_size: Optional[int] = None) -> DictSpace:
-    """Build the semantic `DictSpace` for single or batched `Obs` emitted by `observe()`."""
+def make_obs_dict_space(
+    ncv: int,
+    nmv: int,
+    *,
+    batch_size: Optional[int] = None,
+    obs_version: str = "v3",
+) -> DictSpace:
+    """Build the locked semantic `DictSpace` derived from `get_obs_profile(obs_version)` (#520)."""
+    from hflash.protocol.obs import get_obs_profile
+
+    profile = get_obs_profile(obs_version)
     lead = () if batch_size is None else (int(batch_size),)
     box = lambda *s: Box(-np.inf, np.inf, (*lead, *s), np.float32)  # noqa: E731
-    return DictSpace(
-        {
-            "cv_value": box(ncv),
-            "cv_prev": box(ncv),
-            "cv_target": box(ncv),
-            "cv_prev_target": box(ncv),
-            "cv_lo": box(ncv),
-            "cv_hi": box(ncv),
-            "cv_lo_active": box(ncv),
-            "cv_hi_active": box(ncv),
-            "cv_band": box(ncv),
-            "cv_tol": box(ncv),
-            "cv_mask": box(ncv),
-            "cv_is_tracked": box(ncv),
-            "cv_is_zone": box(ncv),
-            "cv_is_dv": box(ncv),
-            "cv_known": box(ncv),
-            "cv_age": box(ncv),
-            "cv_priority": box(ncv),
-            "cv_zone_weight": box(ncv),
-            "mv_pos": box(nmv),
-            "mv_prev_pos": box(nmv),
-            "mv_lo": box(nmv),
-            "mv_hi": box(nmv),
-            "mv_slew": box(nmv),
-            "mv_slew_nom": box(nmv),
-            "mv_mask": box(nmv),
-            "pairing": box(ncv, nmv),
-            "gain_sign": box(nmv),
-            "dt": box(),
-        }
-    )
+    cv_set = set(profile.cv_1d_keys)
+    mv_set = set(profile.mv_1d_keys)
+    spaces: dict[str, Any] = {}
+    for key in profile.keys:
+        if key in cv_set:
+            spaces[key] = box(ncv)
+        elif key in mv_set:
+            spaces[key] = box(nmv)
+        elif key == "pairing":
+            spaces[key] = box(ncv, nmv)
+        elif key == "dt":
+            spaces[key] = box()
+        else:
+            raise ValueError(f"Unmapped obs key {key!r} in profile {profile.version!r}")
+    return DictSpace(spaces)
 
 
 __all__ = [

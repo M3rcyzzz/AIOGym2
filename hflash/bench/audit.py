@@ -333,7 +333,9 @@ def _rollout_fixed_actions(batch: ProcessBatch, steps: int, amp: float = 1.0, se
 
 
 def _obs_equal(o1: dict[str, Any], o2: dict[str, Any]) -> bool:
-    for k in OBS_KEYS:
+    if set(o1.keys()) != set(o2.keys()):
+        return False
+    for k in o1.keys():
         if not torch.equal(o1[k], o2[k]):
             return False
     return True

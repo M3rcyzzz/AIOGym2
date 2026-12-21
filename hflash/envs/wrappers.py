@@ -16,21 +16,38 @@ import torch
 
 from hflash.core.types import FaultSpec, ProcessBatch
 from hflash.envs._spaces import Box, EnvBase
-from hflash.protocol.obs import OBS_KEYS, Obs, apply_unpaired
+from hflash.protocol.obs import OBS_KEYS, Obs, apply_unpaired, get_obs_profile
 
 
 def _is_torch(x: Any) -> bool:
     return isinstance(x, torch.Tensor)
 
 
-def flatten_obs(obs: Mapping[str, Any], *, batched: bool = False) -> tuple[Any, dict[str, slice]]:
-    """Flatten a 23-key semantic `Obs` dict into a single clean vector (1D or `(B, D)`), with zero dead slots."""
+def flatten_obs(
+    obs: Mapping[str, Any],
+    *,
+    batched: bool = False,
+    obs_version: Optional[str] = None,
+) -> tuple[Any, dict[str, slice]]:
+    """Flatten a semantic `Obs` dict into a contiguous vector according to `obs_version` (#520).
+
+    Defaults to `obs_version='v1'` (frozen 26-key `OBS_KEYS`, `16*ncv + 8*nmv + ncv*nmv + 1`)
+    for byte-layout compatibility with legacy flat policies; pass `obs_version='v2'` or `'v3'`
+    to preserve bound-active flags and actuator-feedback / limit-conflict fields losslessly.
+    """
+    profile = get_obs_profile("v1" if obs_version is None else obs_version)
+    keys = profile.keys
+    missing = [k for k in keys if k not in obs]
+    if missing:
+        raise KeyError(
+            f"Observation dict is missing keys {missing} required by obs_version={profile.version!r}"
+        )
     parts = []
     slices: dict[str, slice] = {}
     offset = 0
-    use_torch = any(_is_torch(obs[k]) for k in OBS_KEYS)
+    use_torch = any(_is_torch(obs[k]) for k in keys)
     batch_n = int(obs["cv_value"].shape[0]) if batched else 1
-    for k in OBS_KEYS:
+    for k in keys:
         v = obs[k]
         if use_torch:
             t = v if isinstance(v, torch.Tensor) else torch.as_tensor(v, dtype=torch.float32)
@@ -62,9 +79,55 @@ def flatten_obs(obs: Mapping[str, Any], *, batched: bool = False) -> tuple[Any, 
     return out, slices
 
 
-def flat_obs_dim(ncv: int, nmv: int) -> int:
-    """Exact width of `flatten_obs` for `(ncv, nmv)`: 16*ncv + 8*nmv + ncv*nmv + 1."""
-    return 16 * ncv + 8 * nmv + ncv * nmv + 1
+def unflatten_obs(
+    flat: Any,
+    ncv: int,
+    nmv: int,
+    *,
+    obs_version: str = "v1",
+    batched: bool = False,
+) -> dict[str, Any]:
+    """Losslessly reconstruct a semantic `Obs` dict from `flatten_obs(..., obs_version=...)` (#520)."""
+    profile = get_obs_profile(obs_version)
+    c, m = int(ncv), int(nmv)
+    expected = profile.flat_dim(c, m)
+    is_t = _is_torch(flat)
+    arr = flat if is_t else np.asarray(flat, dtype=np.float32)
+    if arr.shape[-1] != expected:
+        raise ValueError(
+            f"Expected flat obs width {expected} for obs_version={profile.version!r} ({c}x{m}), got {arr.shape[-1]}"
+        )
+    lead = (int(arr.shape[0]),) if batched else ()
+    cv_set = set(profile.cv_1d_keys)
+    mv_set = set(profile.mv_1d_keys)
+    out: dict[str, Any] = {}
+    offset = 0
+    for k in profile.keys:
+        if k in cv_set:
+            sl = arr[..., offset : offset + c]
+            out[k] = sl.reshape(*lead, c)
+            offset += c
+        elif k in mv_set:
+            sl = arr[..., offset : offset + m]
+            out[k] = sl.reshape(*lead, m)
+            offset += m
+        elif k == "pairing":
+            w = c * m
+            sl = arr[..., offset : offset + w]
+            out[k] = sl.reshape(*lead, c, m)
+            offset += w
+        elif k == "dt":
+            sl = arr[..., offset : offset + 1]
+            out[k] = sl.reshape(*lead)
+            offset += 1
+        else:
+            raise ValueError(f"Unmapped obs key {k!r} in profile {profile.version!r}")
+    return out
+
+
+def flat_obs_dim(ncv: int, nmv: int, *, obs_version: str = "v1") -> int:
+    """Exact width of `flatten_obs` for `(ncv, nmv)` under `obs_version` (v1 default: 16*ncv + 8*nmv + ncv*nmv + 1)."""
+    return get_obs_profile(obs_version).flat_dim(ncv, nmv)
 
 
 class _BaseWrapper(EnvBase):
@@ -89,14 +152,18 @@ class _BaseWrapper(EnvBase):
 
 
 class FlatObsWrapper(_BaseWrapper):
-    """Flatten semantic `Obs` dict into a clean contiguous Box vector with zero legacy dead slots."""
+    """Flatten semantic `Obs` dict into a contiguous Box vector locked to `obs_version` (#520)."""
 
-    def __init__(self, env: Any) -> None:
+    def __init__(self, env: Any, *, obs_version: Optional[str] = None) -> None:
         super().__init__(env)
         self._batched = hasattr(env, "num_envs")
+        ver = str(getattr(env, "obs_version", "v1")) if obs_version is None else str(obs_version)
+        self.obs_profile = get_obs_profile(ver)
+        self.obs_version = self.obs_profile.version
+        self.obs_capabilities = dict(self.obs_profile.capabilities)
         ncv = int(env.ncv)
         nmv = int(env.nmv)
-        dim = flat_obs_dim(ncv, nmv)
+        dim = flat_obs_dim(ncv, nmv, obs_version=self.obs_version)
         self.feature_slices: dict[str, slice] = {}
         if self._batched:
             self.single_observation_space = Box(-np.inf, np.inf, (dim,), np.float32)
@@ -106,7 +173,7 @@ class FlatObsWrapper(_BaseWrapper):
 
     def _transform(self, obs: Any) -> Any:
         if isinstance(obs, Mapping):
-            flat, slices = flatten_obs(obs, batched=self._batched)
+            flat, slices = flatten_obs(obs, batched=self._batched, obs_version=self.obs_version)
             self.feature_slices = slices
             return flat
         return obs
@@ -149,6 +216,9 @@ class DirectActingWrapper(_BaseWrapper):
             out["mv_prev_pos"] = obs["mv_prev_pos"] * s
             out["mv_lo"] = torch.where(neg, -obs["mv_hi"], obs["mv_lo"])
             out["mv_hi"] = torch.where(neg, -obs["mv_lo"], obs["mv_hi"])
+            for fk in ("mv_achieved", "mv_prev_achieved", "mv_sat"):
+                if fk in obs and obs[fk] is not None:
+                    out[fk] = obs[fk] * s
             out["gain_sign"] = gs.abs()
             return out
         gs_a = np.asarray(gs)
@@ -161,6 +231,9 @@ class DirectActingWrapper(_BaseWrapper):
         out["mv_prev_pos"] = np.asarray(obs["mv_prev_pos"]) * s_a
         out["mv_lo"] = np.where(neg_a, -np.asarray(obs["mv_hi"]), np.asarray(obs["mv_lo"]))
         out["mv_hi"] = np.where(neg_a, -np.asarray(obs["mv_lo"]), np.asarray(obs["mv_hi"]))
+        for fk in ("mv_achieved", "mv_prev_achieved", "mv_sat"):
+            if fk in obs and obs[fk] is not None:
+                out[fk] = np.asarray(obs[fk]) * s_a
         out["gain_sign"] = np.abs(gs_a)
         return out
 
@@ -270,4 +343,5 @@ __all__ = [
     "FlatObsWrapper",
     "flat_obs_dim",
     "flatten_obs",
+    "unflatten_obs",
 ]

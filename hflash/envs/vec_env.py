@@ -22,7 +22,7 @@ from hflash.envs.single_env import resolve_env_id
 from hflash.envs.wrappers import flat_obs_dim, flatten_obs
 from hflash.plants import mech_builder as MB
 from hflash.plants import prior as PR
-from hflash.protocol.obs import PublicSpec
+from hflash.protocol.obs import DEFAULT_OBS_VERSION, PublicSpec, get_obs_profile, require_obs_capabilities
 
 
 class VecEnv(VectorEnvBase):
@@ -38,6 +38,8 @@ class VecEnv(VectorEnvBase):
         dtype: torch.dtype = torch.float32,
         tensors: bool = False,
         obs_mode: Literal["dict", "flat"] = "dict",
+        obs_version: Literal["v1", "v2", "v3"] = DEFAULT_OBS_VERSION,
+        require_capabilities: Sequence[str] = (),
         reward_mode: Literal["huber", "cost", "outside"] = "huber",
         units: Literal["normalized", "physical"] = "normalized",
         dims: Optional[Union[str, Sequence[int]]] = None,
@@ -58,6 +60,10 @@ class VecEnv(VectorEnvBase):
         if units not in ("normalized", "physical"):
             raise ValueError(f"units must be 'normalized' or 'physical', got {units!r}")
 
+        self.obs_profile = get_obs_profile(obs_version)
+        require_obs_capabilities(self.obs_profile, require_capabilities)
+        self.obs_version: Literal["v1", "v2", "v3"] = self.obs_profile.version
+        self.obs_capabilities: dict[str, bool] = dict(self.obs_profile.capabilities)
         self.env_id = env_id
         self.num_envs = int(env_id.n) if isinstance(env_id, ProcessBatch) else int(num_envs)
         self.seed = int(seed)
@@ -94,12 +100,16 @@ class VecEnv(VectorEnvBase):
                 self.ncv, self.nmv = d4[0], d4[1]
 
         if self.obs_mode == "flat":
-            fdim = flat_obs_dim(self.ncv, self.nmv)
+            fdim = flat_obs_dim(self.ncv, self.nmv, obs_version=self.obs_version)
             self.single_observation_space = Box(-np.inf, np.inf, (fdim,), np.float32)
             self.observation_space = Box(-np.inf, np.inf, (self.num_envs, fdim), np.float32)
         else:
-            self.single_observation_space = make_obs_dict_space(self.ncv, self.nmv, batch_size=None)
-            self.observation_space = make_obs_dict_space(self.ncv, self.nmv, batch_size=self.num_envs)
+            self.single_observation_space = make_obs_dict_space(
+                self.ncv, self.nmv, batch_size=None, obs_version=self.obs_version
+            )
+            self.observation_space = make_obs_dict_space(
+                self.ncv, self.nmv, batch_size=self.num_envs, obs_version=self.obs_version
+            )
         self.single_action_space = Box(-1.0, 1.0, (self.nmv,), np.float32)
         self.action_space = Box(-1.0, 1.0, (self.num_envs, self.nmv), np.float32)
 
@@ -148,9 +158,16 @@ class VecEnv(VectorEnvBase):
 
     def _format_obs(self, k_obs: int) -> Any:
         assert self.batch is not None and self.state is not None
-        obs_t = observe(self.batch, self.state, k_obs, units=self.units, unpaired=self.unpaired)
+        obs_t = observe(
+            self.batch,
+            self.state,
+            k_obs,
+            units=self.units,
+            unpaired=self.unpaired,
+            obs_version=self.obs_version,
+        )
         if self.obs_mode == "flat":
-            flat, _ = flatten_obs(obs_t, batched=True)
+            flat, _ = flatten_obs(obs_t, batched=True, obs_version=self.obs_version)
             return self._out(flat)
         if self.as_torch:
             return {k_: v_.detach() for k_, v_ in obs_t.items()}
@@ -200,6 +217,8 @@ class VecEnv(VectorEnvBase):
             k_first=self._cached_k_first,
             mv_mask=self._cached_mv_mask,
             cv_mask=self._cached_cv_mask,
+            obs_version=self.obs_version,
+            obs_capabilities=dict(self.obs_capabilities),
         )
         return self._format_obs(0), info
 
