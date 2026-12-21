@@ -609,3 +609,233 @@ def test_hflash_linear_arena_cold_start_parity_and_v45_universal() -> None:
     assert isinstance(e_fix, HflashLinearArena) and (e_fix.c, e_fix.m) == (6, 3)
 
 
+def test_issue_508_onesided_orders_display_invariance_and_509_masked_history_hold_parity() -> None:
+    """#508 & #509:
+    - One-sided zone bounds (lo_active/hi_active) distinguish lower-only vs upper-only orders in both
+      physical and normalized units, remain display-range invariant, swap symmetrically under sign flip,
+      follow channel permutation, preserve legacy contract, and pass F_SPEC_V3=9 arena/controller & RLOO parity.
+    - #509 masked_history preserves bit-exact physical takeover state & zero-action Hold cost/fail/travel
+      across HflashLinearArena, HflashPretrainArena, and PhysicalField(cold_start_mask=True).
+    """
+    import copy
+    from aio.m4.arena import build_env, sample_ticket
+    from aio.m4.core import DirectPolicy, F_SPEC, F_SPEC_V2, F_SPEC_V3, M4Config, decode, fast_inputs
+    from aio.m4.handoff import Channel, manifest
+    from aio.m4.hflash_arena import HflashLinearArena, HflashPretrainArena
+    from aio.m4.hflash_controller import AIOM4PublicController as Ctl
+    from aio.m4.rl import roll, shared_update
+    from hflash.core.step import observe as hflash_observe
+    from hflash.core.step import reset as hflash_reset
+    from hflash.core.step import step as hflash_step
+    from hflash.plants.prior import task_arrays
+    from hflash.protocol.obs import PublicSpec, build_obs
+
+    # ---- 1. #508 exact lower-only vs upper-only counterexample + display-range invariance ----
+    v = torch.ones(1, 2)
+    u = torch.ones(1, 1)
+    L, H = 3.0 / 16.0, 13.0 / 16.0
+
+    def _make_order(bottom: bool, d_lo: float = L, d_hi: float = H) -> dict[str, torch.Tensor]:
+        fields = dict(
+            trk=0 * v,
+            zon=v,
+            dvr=0 * v,
+            cvw=v,
+            bandf=v / 32.0,
+            rtgt=v / 2.0,
+            ulo=0 * u,
+            uhi=u,
+            lo=v * (L if bottom else -float("inf")),
+            hi=v * (float("inf") if bottom else H),
+            disp_lo=d_lo * v,
+            disp_hi=d_hi * v,
+        )
+        return task_arrays(fields, v / 2.0)
+
+    ord_lo = _make_order(True, L, H)
+    ord_hi = _make_order(False, L, H)
+    ord_lo_wide = _make_order(True, -10.0, 25.0)
+    assert torch.equal(ord_lo["lo_active"], torch.ones(1, 2)) and torch.equal(ord_lo["hi_active"], torch.zeros(1, 2))
+    assert torch.equal(ord_hi["lo_active"], torch.zeros(1, 2)) and torch.equal(ord_hi["hi_active"], torch.ones(1, 2))
+
+    def _pv(k: int) -> torch.Tensor:
+        return torch.tensor([[0.25, 0.75]]) if k == 32 else torch.tensor([[0.375, 0.625]])
+
+    def _obs(q: dict[str, torch.Tensor], k: int, units: str, include_ba: bool = True, row_perm=None) -> dict[str, torch.Tensor]:
+        kw: dict[str, object] = {}
+        if include_ba:
+            kw["cv_lo_active"] = q["lo_active"]
+            kw["cv_hi_active"] = q["hi_active"]
+        if row_perm is not None:
+            kw["row_perm"] = row_perm
+        return build_obs(
+            y=_pv(k), prev_y=_pv(k - 1), target=q["tgt"], prev_target=q["tgt"],
+            lo=q["plo"], hi=q["phi"], scale=q["scale"], tol=v / 32.0,
+            cv_mask=v, cv_is_tracked=0 * v, cv_is_zone=v, cv_is_dv=0 * v, cv_known=v, cv_age=0 * v,
+            cv_priority=v, cv_zone_weight=v, u=u / 2.0, prev_u=u / 2.0, u_lo=0 * u, u_hi=u, slew=u / 8.0,
+            mv_mask=u, pairing=v[:, :, None], gain_sign=u, dt=torch.ones(1), units=units, **kw,
+        )
+
+    # Without cv_lo_active/cv_hi_active passed, build_obs must NOT fabricate or infer them from display span
+    obs_missing = _obs(ord_lo, 0, "normalized", include_ba=False)
+    assert "cv_lo_active" not in obs_missing and "cv_hi_active" not in obs_missing
+
+    torch.manual_seed(508)
+    cfg9 = M4Config(size="tiny", window=32, patch=8, refresh=8, fast=5, archive=0, work_order_input=True, bound_active_input=True, deadband=0.0)
+    assert cfg9.spec_dim == F_SPEC_V3 == 9
+    net9 = DirectPolicy(cfg9).eval()
+
+    for units in ("physical", "normalized"):
+        cs = [Ctl(net9, device="cpu") for _ in range(3)]
+        for c_i in cs:
+            c_i.reset(PublicSpec(ncv=2, nmv=1, units=units))
+        for k in range(33):
+            ob_list = [_obs(q, k, units) for q in (ord_lo, ord_hi, ord_lo_wide)]
+            if k < 32:
+                for c_i, ob in zip(cs, ob_list):
+                    c_i.observe_external_step(ob, torch.zeros_like(u))
+        acts = [c_i.act(ob) for c_i, ob in zip(cs, ob_list)]
+        # Lower-only vs upper-only MUST be distinct in hist, spec, and policy action!
+        assert not torch.equal(cs[0]._hist, cs[1]._hist), f"hist identical in {units}"
+        assert not torch.allclose(acts[0], acts[1], atol=1e-5), f"actions identical for opposite one-sided orders in {units}"
+        # Same physical lower-only task with completely different display span [-10, 25] MUST be invariant!
+        assert torch.allclose(cs[0]._hist, cs[2]._hist, atol=1e-5), f"display-range leak in hist ({units})"
+        assert torch.allclose(acts[0], acts[2], atol=1e-5), f"display-range leak in action ({units})"
+
+    # Channel permutation equivariance & sign-flip symmetry for one-sided zone specs
+    c_p0 = Ctl(net9, device="cpu")
+    c_p1 = Ctl(net9, device="cpu")
+    c_p0.reset(PublicSpec(ncv=2, nmv=1, units="normalized"))
+    c_p1.reset(PublicSpec(ncv=2, nmv=1, units="normalized"))
+    ord_mixed = task_arrays(
+        dict(
+            trk=0 * v, zon=v, dvr=0 * v, cvw=v, bandf=v / 32.0, rtgt=v / 2.0, ulo=0 * u, uhi=u,
+            lo=torch.tensor([[L, -float("inf")]]), hi=torch.tensor([[float("inf"), H]]),
+            disp_lo=L * v, disp_hi=H * v,
+        ),
+        v / 2.0,
+    )
+    a_p0 = c_p0.act(_obs(ord_mixed, 32, "normalized", row_perm=[0, 1]))
+    a_p1 = c_p1.act(_obs(ord_mixed, 32, "normalized", row_perm=[1, 0]))
+    assert torch.allclose(a_p0, a_p1, atol=1e-5)
+
+    # Sign-flip check: y -> -y swaps lower-only <-> upper-only and negates val_norm & swaps lo_active/hi_active
+    c_lo = Ctl(net9, device="cpu")
+    c_lo.reset(PublicSpec(ncv=2, nmv=1, units="physical"))
+    row_lo, sp_lo, _, _, _ = c_lo._encode_obs_step(
+        _obs(ord_lo, 32, "physical"),
+        is_cold_start=torch.ones(1, dtype=torch.bool),
+    )
+    # Flip coordinates: y' = -y, lo' = -inf, hi' = -L (upper-only!)
+    ord_lo_flip = task_arrays(
+        dict(
+            trk=0 * v, zon=v, dvr=0 * v, cvw=v, bandf=v / 32.0, rtgt=-v / 2.0, ulo=0 * u, uhi=u,
+            lo=v * (-float("inf")), hi=v * (-L), disp_lo=-H * v, disp_hi=-L * v,
+        ),
+        -v / 2.0,
+    )
+    obs_flip = build_obs(
+        y=-_pv(32), prev_y=-_pv(31), target=ord_lo_flip["tgt"], prev_target=ord_lo_flip["tgt"],
+        lo=ord_lo_flip["plo"], hi=ord_lo_flip["phi"], scale=ord_lo_flip["scale"], tol=v / 32.0,
+        cv_mask=v, cv_is_tracked=0 * v, cv_is_zone=v, cv_is_dv=0 * v, cv_known=v, cv_age=0 * v,
+        cv_priority=v, cv_zone_weight=v, cv_lo_active=ord_lo_flip["lo_active"], cv_hi_active=ord_lo_flip["hi_active"],
+        u=u / 2.0, prev_u=u / 2.0, u_lo=0 * u, u_hi=u, slew=u / 8.0,
+        mv_mask=u, pairing=v[:, :, None], gain_sign=u, dt=torch.ones(1), units="physical",
+    )
+    c_fl = Ctl(net9, device="cpu")
+    c_fl.reset(PublicSpec(ncv=2, nmv=1, units="physical"))
+    row_fl, sp_fl, _, _, _ = c_fl._encode_obs_step(
+        obs_flip,
+        is_cold_start=torch.ones(1, dtype=torch.bool),
+    )
+    assert torch.allclose(row_fl[:, :2, 0], -row_lo[:, :2, 0], atol=1e-5)
+    assert torch.allclose(sp_fl[:, :2, 0], -sp_lo[:, :2, 1], atol=1e-5)
+    assert torch.allclose(sp_fl[:, :2, 1], -sp_lo[:, :2, 0], atol=1e-5)
+    assert torch.equal(sp_fl[:, :2, 7], sp_lo[:, :2, 8]) and torch.equal(sp_fl[:, :2, 8], sp_lo[:, :2, 7])
+
+    # Handoff Channel & manifest(): F_SPEC_V3=9 supports explicit one-sided; legacy F_SPEC=6/7 rejects
+    site_os = dict(
+        revision="r508",
+        dt=1.0,
+        fields=[
+            Channel(name="cv0", units="u", role="cv", lo=0.0, hi=10.0, seconds_stale=5.0, step=0.5, zone=True, lo_active=True, hi_active=False),
+            Channel(name="mv0", units="u", role="direct", lo=0.0, hi=1.0, seconds_stale=5.0, step=0.1),
+        ],
+        edges=[[[1.0, 1.0, 1.0]]],
+    )
+    _, _, _, sp_m9, _ = manifest(site_os, spec_dim=F_SPEC_V3)
+    assert sp_m9.shape == (2, 9) and float(sp_m9[0, 7]) == 1.0 and float(sp_m9[0, 8]) == -1.0 and float(sp_m9[0, 1]) == 16.0
+    with pytest.raises(ValueError, match="one-sided zone bounds"):
+        manifest(site_os, spec_dim=F_SPEC)
+    with pytest.raises(ValueError, match="one-sided zone bounds"):
+        manifest(site_os, spec_dim=F_SPEC_V2)
+
+    # F_SPEC_V3=9 closed-loop parity between HflashLinearArena & AIOM4PublicController + RLOO replay
+    env9 = HflashLinearArena(cfg9, b=4, dims=(6, 3), seed=22222, device="cpu", steps=10, prior="full", history="cold_start")
+    b9_copy = copy.deepcopy(env9._batch)
+    st9 = hflash_reset(b9_copy, calm=False)
+    ctl9 = Ctl(net9, device="cpu", paired=True)
+    ctl9.reset(PublicSpec(ncv=env9.c, nmv=env9.m, units="normalized", paired=True))
+    tape9 = torch.empty((env9.b, cfg9.window + 1 + 10, env9.c + env9.m, 10), dtype=torch.float32)
+    tape9[:, : cfg9.window + 1] = env9.hist
+    ctx9 = None
+    max_e9 = 0.0
+    for k in range(10):
+        obs_k = hflash_observe(b9_copy, st9, k, units="normalized", unpaired=False)
+        a_c = ctl9.act(obs_k)
+        if k % cfg9.refresh == 0:
+            ctx9 = net9.context(tape9[:, k : k + cfg9.window + 1], env9.dt, env9.prior, None)
+        fi9 = fast_inputs(tape9[:, k + cfg9.window - cfg9.fast : k + cfg9.window + 1], env9.spec, env9.c, spec_dim=cfg9.spec_dim)[:, None]
+        a_e = decode(net9.act(ctx9, fi9)[:, 0], cfg9.deadband) * env9.mob
+        max_e9 = max(max_e9, float((a_c - a_e).abs().max().item()))
+        env9.step(a_e)
+        st9, _ = hflash_step(b9_copy, st9, a_c, k, guard_mode=env9.guard_mode, calm=False, unpermute=True)
+        tape9[:, cfg9.window + 1 + k] = env9.snap
+    assert max_e9 < 1e-5, f"F_SPEC_V3=9 cold-start parity mismatch: {max_e9}"
+
+    net9_tr = DirectPolicy(cfg9)
+    opt9 = torch.optim.AdamW(net9_tr.parameters(), lr=1e-4)
+    ep9 = roll(net9_tr, HflashLinearArena(cfg9, b=4, dims=(6, 3), seed=22223, device="cpu", steps=16, prior="mixed", history="masked_history", archive_k=1), steps=16, groups=2, seed=508, sigma=0.1)
+    assert float(shared_update(net9_tr, ep9, opt9, clip=1.0, micro=2)[5]) < 1e-5
+
+    # ---- 2. #509: masked_history guarantees BIT-EXACT physical takeover & zero-action Hold equality ----
+    cfg_m = M4Config(size="tiny", window=32, patch=8, refresh=8, fast=5, archive=1, work_order_input=True, bound_active_input=True, deadband=0.0)
+    for label, e_warm, e_mask in (
+        (
+            "hflash_linear",
+            HflashLinearArena(cfg_m, b=4, dims=(8, 4), seed=50901, device="cpu", steps=24, prior="full", history="mixed", archive_k=1),
+            HflashLinearArena(cfg_m, b=4, dims=(8, 4), seed=50901, device="cpu", steps=24, prior="full", history="masked_history", archive_k=1),
+        ),
+        (
+            "hflash_mech",
+            HflashPretrainArena(cfg_m, b=4, plant_name="mixing_tank_cascade", seed=50902, device="cpu", steps=24, prior="full", history="mixed", archive_k=1),
+            HflashPretrainArena(cfg_m, b=4, plant_name="mixing_tank_cascade", seed=50902, device="cpu", steps=24, prior="full", history="masked_history", archive_k=1),
+        ),
+    ):
+        assert e_warm._sim_k == e_mask._sim_k and e_warm._batch.nseg == e_mask._batch.nseg
+        assert torch.equal(e_warm._state.yt, e_mask._state.yt) and torch.equal(e_warm._state.xv, e_mask._state.xv)
+        assert e_warm.archive is not None and e_mask.archive is None
+        assert torch.equal(e_mask.hist, e_mask.hist[:, -1:].expand_as(e_mask.hist))
+        assert torch.equal(e_warm.hist[:, -1], e_mask.hist[:, -1])
+        z_act = torch.zeros(4, e_warm.m)
+        c_w, c_m = [], []
+        for _ in range(24):
+            cw, _ = e_warm.step(z_act)
+            cm, _ = e_mask.step(z_act)
+            c_w.append(cw)
+            c_m.append(cm)
+        assert torch.equal(torch.stack(c_w), torch.stack(c_m)), f"Hold mismatch on {label}"
+        assert torch.equal(e_warm.dead, e_mask.dead)
+
+    # Verify v45_ablate_11 uses masked_history (not t=0 cold_start) on Axis 2 for unconfounded 2x2 attribution!
+    seen_masked = 0
+    for stp in range(1, 200):
+        d11, _ = sample_ticket(871, stp, 1200, shapes_mode="mixed", mix_profile="v45_ablate_11")
+        if d11["family"] in ("hflash_linear", "hflash_mech"):
+            assert d11["history"] != "cold_start"
+            if d11["history"] == "masked_history":
+                seen_masked += 1
+    assert seen_masked > 10
+
+
+

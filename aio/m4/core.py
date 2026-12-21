@@ -45,8 +45,13 @@ F_REC: int = 10
 # Opt-in versioned work-order schema (`F_SPEC_V2 = 7` when `M4Config.work_order_input=True`, #486):
 #   col 6: strict_band (0.0=soft_tradeoff, 1.0=strict_delivery immediate in-band compliance from t=0;
 #          strictly separate from col 5 linear economic price; no future deadline/due-date field).
+# Opt-in one-sided work-order schema (`F_SPEC_V3 = 9` when `M4Config.bound_active_input=True`, #508):
+#   col 7: lo_active (+1.0=active lower limit, -1.0=explicitly unbounded lower, 0.0=unknown or MV)
+#   col 8: hi_active (+1.0=active upper limit, -1.0=explicitly unbounded upper, 0.0=unknown or MV)
+#          Under coordinate sign-flip (y -> -y), lo_active and hi_active swap symmetrically.
 F_SPEC: int = 6
 F_SPEC_V2: int = 7
+F_SPEC_V3: int = 9
 
 # Edge prior fields `prior[..., 0:3]`: (possible_link, signed_dir, dir_known).
 # Valid encodings:
@@ -87,6 +92,7 @@ class M4Config:
     archive_order: str = "none"
     cross_loop: str = "none"
     work_order_input: bool = False
+    bound_active_input: bool = False
 
     def __post_init__(self) -> None:
         if self.size not in SIZES:
@@ -112,6 +118,8 @@ class M4Config:
             )
         if not isinstance(self.work_order_input, bool):
             raise ValueError(f"work_order_input must be a bool, got {self.work_order_input!r}")
+        if not isinstance(self.bound_active_input, bool):
+            raise ValueError(f"bound_active_input must be a bool, got {self.bound_active_input!r}")
         if not (
             math.isfinite(self.deadband)
             and 0.0 <= self.deadband < 0.8
@@ -136,7 +144,9 @@ class M4Config:
 
     @property
     def spec_dim(self) -> int:
-        """Per-channel static spec width (`7` when `work_order_input=True`, else `6`)."""
+        """Per-channel static spec width (`9` when `bound_active_input=True`, `7` when `work_order_input=True`, else `6`)."""
+        if self.bound_active_input:
+            return F_SPEC_V3
         return F_SPEC_V2 if self.work_order_input else F_SPEC
 
     def to_dict(self) -> dict[str, Any]:
@@ -197,6 +207,13 @@ class M4Config:
             work_order_input = raw_wo
         else:
             raise ValueError(f"work_order_input must be a bool, got {raw_wo!r}")
+        raw_ba = data.get("bound_active_input", False)
+        if raw_ba is None:
+            bound_active_input = False
+        elif isinstance(raw_ba, bool):
+            bound_active_input = raw_ba
+        else:
+            raise ValueError(f"bound_active_input must be a bool, got {raw_ba!r}")
         return cls(
             size=str(data.get("size", cls.size)),
             window=int(data.get("window", cls.window)),
@@ -211,6 +228,7 @@ class M4Config:
             archive_order=archive_order,
             cross_loop=cross_loop,
             work_order_input=work_order_input,
+            bound_active_input=bound_active_input,
         )
 
 
@@ -275,14 +293,16 @@ def fast_inputs(
     if spec_dim is not None:
         sd = int(spec_dim)
         cur_sd = int(sp.shape[-1])
-        if cur_sd == F_SPEC and sd == F_SPEC_V2:
-            sp = torch.cat((sp, torch.zeros((*sp.shape[:-1], 1), device=sp.device, dtype=sp.dtype)), dim=-1)
-        elif cur_sd == F_SPEC_V2 and sd == F_SPEC:
-            if bool((sp[..., F_SPEC:] != 0.0).any().item()):
-                raise ValueError(
-                    "Non-zero work-order clause (spec[..., 6]) is unsupported when work_order_input=False (#486)"
-                )
-            sp = sp[..., :F_SPEC]
+        valid_sds = (F_SPEC, F_SPEC_V2, F_SPEC_V3)
+        if cur_sd in valid_sds and sd in valid_sds:
+            if cur_sd < sd:
+                sp = torch.cat((sp, torch.zeros((*sp.shape[:-1], sd - cur_sd), device=sp.device, dtype=sp.dtype)), dim=-1)
+            elif cur_sd > sd:
+                if bool((sp[..., sd:] != 0.0).any().item()):
+                    raise ValueError(
+                        f"Non-zero extended spec clause (spec[..., {sd}:]) is unsupported when spec_dim={sd} (#486/#508)"
+                    )
+                sp = sp[..., :sd]
         elif cur_sd != sd:
             raise ValueError(f"Expected spec last dim {sd}, got {cur_sd}")
     z = hist[:, 1:]
@@ -735,19 +755,21 @@ class DirectPolicy(nn.Module):
                 em_dv = None
             fast_f = fast.float()
             sd = self.cfg.spec_dim
-            exp_dim = self.cfg.fast * (F_REC + 1) + sd
-            if fast_f.shape[-1] == exp_dim - 1 and self.cfg.work_order_input:
-                # Adapt 6-column soft_tradeoff environment inputs seamlessly to 7-column schema (#486).
-                fast_f = torch.cat(
-                    (fast_f, torch.zeros((*fast_f.shape[:-1], 1), device=fast_f.device, dtype=fast_f.dtype)),
-                    dim=-1,
-                )
-            elif fast_f.shape[-1] == exp_dim + 1 and not self.cfg.work_order_input:
-                if bool((fast_f[..., -1] != 0.0).any().item()):
-                    raise ValueError(
-                        "Non-zero work-order clause (spec[..., 6]) passed to policy with work_order_input=False (#486)"
+            base_fast_d = self.cfg.fast * (F_REC + 1)
+            exp_dim = base_fast_d + sd
+            in_sd = int(fast_f.shape[-1]) - base_fast_d
+            if in_sd in (F_SPEC, F_SPEC_V2, F_SPEC_V3) and in_sd != sd:
+                if in_sd < sd:
+                    fast_f = torch.cat(
+                        (fast_f, torch.zeros((*fast_f.shape[:-1], sd - in_sd), device=fast_f.device, dtype=fast_f.dtype)),
+                        dim=-1,
                     )
-                fast_f = fast_f[..., :-1]
+                else:
+                    if bool((fast_f[..., exp_dim:] != 0.0).any().item()):
+                        raise ValueError(
+                            f"Non-zero extended spec clause passed to policy with spec_dim={sd} (#486/#508)"
+                        )
+                    fast_f = fast_f[..., :exp_dim]
             c = xc.shape[1]
             cv, mv = fast_f[:, :, :c], fast_f[:, :, c:]
             # Last record fields in fast suffix: [val, diff, err, ok, log1p(age), z4..z9].
@@ -910,6 +932,7 @@ __all__ = [
     "F_REC",
     "F_SPEC",
     "F_SPEC_V2",
+    "F_SPEC_V3",
     "SIZES",
     "ARCHIVE_ORDERS",
     "CROSS_LOOP_MODES",

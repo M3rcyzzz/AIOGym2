@@ -3536,6 +3536,9 @@ def task_arrays(p: Mapping[str, torch.Tensor], tgt: torch.Tensor) -> dict[str, t
     scale = torch.where(trk, p["bandf"], (0.5 * (phi - plo)).clamp_min(1e-6))
     lo = torch.where(zon & torch.isfinite(p["lo"]), p["lo"], -1e6 * one)
     hi = torch.where(zon & torch.isfinite(p["hi"]), p["hi"], 1e6 * one)
+    # Explicit operator-known active-bound booleans (#508): never inferred from display span plo/phi.
+    lo_active = torch.where(trk, one, torch.where(zon, torch.isfinite(p["lo"]).to(tgt.dtype), zero))
+    hi_active = torch.where(trk, one, torch.where(zon, torch.isfinite(p["hi"]).to(tgt.dtype), zero))
     return dict(
         tgt=full,
         plo=plo,
@@ -3544,6 +3547,8 @@ def task_arrays(p: Mapping[str, torch.Tensor], tgt: torch.Tensor) -> dict[str, t
         cvw=p["cvw"],
         lo=lo,
         hi=hi,
+        lo_active=lo_active,
+        hi_active=hi_active,
         ulo=p["ulo"],
         uhi=p["uhi"],
         rtgt=torch.where(trk, p["rtgt"], full),

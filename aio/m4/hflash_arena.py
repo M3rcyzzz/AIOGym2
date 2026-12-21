@@ -23,7 +23,7 @@ from typing import Any, Literal, Optional, Sequence, Union
 
 import torch
 
-from aio.m4.core import F_REC, F_SPEC
+from aio.m4.core import F_REC, F_SPEC, F_SPEC_V3
 from aio.m4.hflash_controller import _build_prior
 from hflash.bench.suites import MECH_HELDOUT_FAMILIES, MECH_INDUSTRIAL_FAMILIES
 from hflash.core.step import observe as hflash_observe
@@ -232,9 +232,9 @@ class HflashPretrainArena:
             raise ValueError(
                 f"Unsupported prior={prior!r}; expected one of ('full', 'primary', 'primary_only', 'mixed', 'none')"
             )
-        if history not in ("mixed", "random", "pi", "quiet", "cold_start"):
+        if history not in ("mixed", "random", "pi", "quiet", "cold_start", "masked_history"):
             raise ValueError(
-                f"Unsupported history={history!r}; expected one of ('mixed', 'random', 'pi', 'quiet', 'cold_start')"
+                f"Unsupported history={history!r}; expected one of ('mixed', 'random', 'pi', 'quiet', 'cold_start', 'masked_history')"
             )
         if int(b) < 1 or int(steps) < 1:
             raise ValueError(f"b and steps must be positive integers, got b={b}, steps={steps}")
@@ -259,6 +259,7 @@ class HflashPretrainArena:
         self.guard_mode: Literal["adaptive", "adaptive_fast", "static_guarded", "fixed"] = guard_mode
         self.window = int(cfg.window)
         self._spec_dim = int(getattr(cfg, "spec_dim", F_SPEC))
+        self._bound_active_input = bool(getattr(cfg, "bound_active_input", False))
         self.archive_k = k_arc
         self.w = 0 if history == "cold_start" else self.window * (1 + k_arc)
         self.seed = int(seed)
@@ -302,6 +303,13 @@ class HflashPretrainArena:
         if self.history_kind == "cold_start":
             self.archive = None
             self.hist = full_hist[:, 0:1].expand(self.b, self.window + 1, self.c + self.m, F_REC).to(
+                device=out_dev, dtype=torch.float32
+            ).clone()
+        elif self.history_kind == "masked_history":
+            # #509: identical physical plant, nseg, prehistory rollout, and takeover state `_sim_k` as `mixed`,
+            # masking ONLY policy-visible history & archive so a zero-action Hold gets bit-exact cost/fail/travel!
+            self.archive = None
+            self.hist = full_hist[:, -1:].expand(self.b, self.window + 1, self.c + self.m, F_REC).to(
                 device=out_dev, dtype=torch.float32
             ).clone()
         elif self.archive_k > 0:
@@ -426,6 +434,54 @@ class HflashPretrainArena:
         ok_cv = known_b.to(f64)
         zmask_cv = is_zone.to(f64)
 
+        # Opt-in one-sided work-order contract (exact match with AIOM4PublicController, #508)
+        lo_act_feat = torch.zeros((n_b, c), device=dev, dtype=f64)
+        hi_act_feat = torch.zeros((n_b, c), device=dev, dtype=f64)
+        if is_cold_start:
+            os_val_prev = torch.zeros((n_b, c), device=dev, dtype=f64)
+            os_bound_prev = torch.zeros((n_b, c), device=dev, dtype=f64)
+            os_init = torch.zeros((n_b, c), device=dev, dtype=torch.bool)
+        else:
+            os_val_prev = frame_state.get("os_val_prev", torch.zeros((n_b, c), device=dev, dtype=f64)).to(device=dev, dtype=f64)
+            os_bound_prev = frame_state.get("os_bound_prev", torch.zeros((n_b, c), device=dev, dtype=f64)).to(device=dev, dtype=f64)
+            os_init = frame_state.get("os_init", torch.zeros((n_b, c), device=dev, dtype=torch.bool)).to(device=dev, dtype=torch.bool)
+
+        if self._bound_active_input:
+            la_raw = obs.get("cv_lo_active")
+            ha_raw = obs.get("cv_hi_active")
+            if la_raw is not None and ha_raw is not None:
+                lo_act_b = (la_raw.to(device=dev, dtype=f64) > 0.5) & active_cv
+                hi_act_b = (ha_raw.to(device=dev, dtype=f64) > 0.5) & active_cv
+                ctrl_cv = active_cv & (~is_dv)
+                lo_act_feat = torch.where(ctrl_cv, torch.where(lo_act_b, torch.ones_like(lo_act_feat), -torch.ones_like(lo_act_feat)), lo_act_feat)
+                hi_act_feat = torch.where(ctrl_cv, torch.where(hi_act_b, torch.ones_like(hi_act_feat), -torch.ones_like(hi_act_feat)), hi_act_feat)
+                is_lo_only = is_zone & lo_act_b & (~hi_act_b)
+                is_hi_only = is_zone & (~lo_act_b) & hi_act_b
+                is_os = is_lo_only | is_hi_only
+                if bool(is_os.any()):
+                    act_b_raw = torch.where(is_lo_only, cv_lo, cv_hi)
+                    tol_safe = cv_tol.clamp_min(1e-12)
+                    need_os = (~os_init) & is_os
+                    cv_prev_raw = obs.get("cv_prev")
+                    cv_prev_t = cv_prev_raw.to(device=dev, dtype=f64) if cv_prev_raw is not None else cv_value
+                    rel_cur = (cv_value - act_b_raw) / tol_safe
+                    os_val_init = torch.where(known_b, rel_cur, torch.zeros_like(rel_cur))
+                    os_val_cont = torch.where(known_b, os_val_prev + (cv_value - cv_prev_t) / tol_safe, os_val_prev)
+                    os_val = torch.where(need_os, os_val_init, os_val_cont)
+                    os_b = torch.where(
+                        need_os,
+                        torch.zeros_like(os_val),
+                        torch.where(known_b, os_val - rel_cur, os_bound_prev),
+                    )
+                    os_init = os_init | need_os
+                    os_val_prev = torch.where(is_os, os_val, os_val_prev)
+                    os_bound_prev = torch.where(is_os, os_b, os_bound_prev)
+                    val_norm = torch.where(is_os, os_val, val_norm) * cv_mask
+                    ref_cv = torch.where(is_os, os_b, ref_cv)
+                    tol_cv = torch.where(is_os, torch.ones_like(tol_cv), tol_cv) * cv_mask
+                    lo_cv_norm = torch.where(is_lo_only, os_b, torch.where(is_hi_only, torch.full_like(lo_cv_norm, -16.0), lo_cv_norm))
+                    hi_cv_norm = torch.where(is_hi_only, os_b, torch.where(is_lo_only, torch.full_like(hi_cv_norm, 16.0), hi_cv_norm))
+
         z_cv = torch.zeros((n_b, c), device=dev, dtype=f64)
         row_cv = torch.stack(
             (val_norm, ok_cv, age_s, ref_cv, z_cv, z_cv, z_cv, z_cv, z_cv, z_cv),
@@ -462,6 +518,9 @@ class HflashPretrainArena:
             cv_tol0=cv_tol0,
             cv_tol0_init=cv_tol0_init,
             cum_tgt_shift=torch.nan_to_num(new_shift, nan=0.0, posinf=0.0, neginf=0.0),
+            os_val_prev=torch.nan_to_num(os_val_prev, nan=0.0, posinf=0.0, neginf=0.0),
+            os_bound_prev=torch.nan_to_num(os_bound_prev, nan=0.0, posinf=0.0, neginf=0.0),
+            os_init=os_init,
             mv_slew_nom0=mv_slew_nom0,
             mv_pos_f0=torch.nan_to_num(q_norm, nan=0.0, posinf=0.0, neginf=0.0),
             mv_norm_init=mv_norm_init,
@@ -540,8 +599,15 @@ class HflashPretrainArena:
                 torch.cat((spec_cv, spec_mv), dim=1).to(f32), nan=0.0, posinf=16.0, neginf=-16.0
             )
             if self._spec_dim > F_SPEC:
-                pad_s = torch.zeros((n_b, c + m, self._spec_dim - F_SPEC), device=dev, dtype=f32)
-                spec_t = torch.cat((spec_t, pad_s), dim=-1)
+                wo_pad = torch.zeros((n_b, c + m, 1), device=dev, dtype=f32)
+                if self._spec_dim >= F_SPEC_V3:
+                    mv_z = torch.zeros((n_b, m), device=dev, dtype=f32)
+                    ba_lo = torch.cat((lo_act_feat.to(f32), mv_z), dim=1).unsqueeze(-1)
+                    ba_hi = torch.cat((hi_act_feat.to(f32), mv_z), dim=1).unsqueeze(-1)
+                    spec_t = torch.cat((spec_t, wo_pad, ba_lo, ba_hi), dim=-1)
+                else:
+                    pad_s = torch.zeros((n_b, c + m, self._spec_dim - F_SPEC), device=dev, dtype=f32)
+                    spec_t = torch.cat((spec_t, pad_s), dim=-1)
         if compute_static:
             prior_t = _build_prior(
                 cv_mask=cv_mask.to(f32),
@@ -697,7 +763,7 @@ class HflashPretrainArena:
             else:
                 # mixed: ~55% PRBS+LQR, ~25% PI+LQR, ~20% quiet
                 use_prbs = u_style < 0.55
-            is_quiet = (self.history_kind == "mixed") & (u_style >= 0.80)
+            is_quiet = (self.history_kind in ("mixed", "masked_history")) & (u_style >= 0.80)
             prbs_amp = torch.where(
                 use_prbs,
                 0.08 + 0.12 * torch.rand((n_b,), generator=gen, device=dev, dtype=f32),
@@ -925,6 +991,9 @@ class HflashPretrainArena:
         self._cv_tol0 = frame_st["cv_tol0"]
         self._cv_tol0_init = frame_st["cv_tol0_init"]
         self._cum_tgt_shift = frame_st["cum_tgt_shift"]
+        self._os_val_prev = frame_st["os_val_prev"]
+        self._os_bound_prev = frame_st["os_bound_prev"]
+        self._os_init = frame_st["os_init"]
         self._mv_slew_nom0 = frame_st["mv_slew_nom0"]
         self._mv_pos_f0 = frame_st["mv_pos_f0"]
         self._mv_norm_init = frame_st["mv_norm_init"]
@@ -1094,6 +1163,9 @@ class HflashPretrainArena:
             cv_tol0=self._cv_tol0,
             cv_tol0_init=self._cv_tol0_init,
             cum_tgt_shift=self._cum_tgt_shift,
+            os_val_prev=self._os_val_prev,
+            os_bound_prev=self._os_bound_prev,
+            os_init=self._os_init,
             mv_slew_nom0=self._mv_slew_nom0,
             mv_pos_f0=self._mv_pos_f0,
             mv_norm_init=self._mv_norm_init,
@@ -1123,6 +1195,9 @@ class HflashPretrainArena:
         self._cv_tol0 = next_frame["cv_tol0"]
         self._cv_tol0_init = next_frame["cv_tol0_init"]
         self._cum_tgt_shift = next_frame["cum_tgt_shift"]
+        self._os_val_prev = next_frame["os_val_prev"]
+        self._os_bound_prev = next_frame["os_bound_prev"]
+        self._os_init = next_frame["os_init"]
         self._mv_slew_nom0 = next_frame["mv_slew_nom0"]
         self._mv_pos_f0 = next_frame["mv_pos_f0"]
         self._mv_norm_init = next_frame["mv_norm_init"]
@@ -1271,9 +1346,9 @@ class HflashLinearArena(HflashPretrainArena):
             raise ValueError(
                 f"Unsupported prior={prior!r}; expected one of ('full', 'primary', 'primary_only', 'mixed', 'none')"
             )
-        if history not in ("mixed", "random", "pi", "quiet", "cold_start"):
+        if history not in ("mixed", "random", "pi", "quiet", "cold_start", "masked_history"):
             raise ValueError(
-                f"Unsupported history={history!r}; expected one of ('mixed', 'random', 'pi', 'quiet', 'cold_start')"
+                f"Unsupported history={history!r}; expected one of ('mixed', 'random', 'pi', 'quiet', 'cold_start', 'masked_history')"
             )
         if int(b) < 1 or int(steps) < 1:
             raise ValueError(f"b and steps must be positive integers, got b={b}, steps={steps}")
@@ -1298,6 +1373,7 @@ class HflashLinearArena(HflashPretrainArena):
         self.guard_mode = guard_mode
         self.window = int(cfg.window)
         self._spec_dim = int(getattr(cfg, "spec_dim", F_SPEC))
+        self._bound_active_input = bool(getattr(cfg, "bound_active_input", False))
         self.archive_k = k_arc
         self.w = 0 if history == "cold_start" else self.window * (1 + k_arc)
         self.seed = int(seed)

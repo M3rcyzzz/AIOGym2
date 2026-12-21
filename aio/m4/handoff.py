@@ -31,7 +31,7 @@ from typing import Any, Literal, Mapping, Optional, Sequence, Union, overload
 
 import torch
 
-from aio.m4.core import DirectPolicy, F_REC, F_SPEC, F_SPEC_V2, decode, fast_inputs, load_m4_actor
+from aio.m4.core import DirectPolicy, F_REC, F_SPEC, F_SPEC_V2, F_SPEC_V3, decode, fast_inputs, load_m4_actor
 
 _VALID_PRIOR_TRIPLES = frozenset({(0, 0, 1), (1, 0, 0), (1, -1, 1), (1, 1, 1)})
 _SITE_WORK_ORDERS = frozenset({"soft_tradeoff", "strict_delivery"})
@@ -58,6 +58,8 @@ class Channel:
     zone: bool = False            # CV only: True for zone/range control, False for point tracking (#442)
     price: float = 0.0            # marginal economic cost/price coefficient mapped strictly into spec[..., 5] (#442)
     work_order: Optional[str] = None  # CV only: None (inherit site), 'soft_tradeoff', or 'strict_delivery' (#486)
+    lo_active: Optional[bool] = None  # CV only: optional explicit lower-bound active flag (None=unknown/legacy; #508)
+    hi_active: Optional[bool] = None  # CV only: optional explicit upper-bound active flag (None=unknown/legacy; #508)
 
     def __post_init__(self) -> None:
         if not (math.isfinite(self.lo) and math.isfinite(self.hi) and self.lo < self.hi):
@@ -95,6 +97,12 @@ class Channel:
                 )
             if self.role != "cv" and self.work_order == "strict_delivery":
                 raise ValueError(f"Non-CV channel cannot set work_order='strict_delivery': {self!r}")
+        if self.lo_active is not None and not isinstance(self.lo_active, bool):
+            raise ValueError(f"Channel.lo_active must be None or bool, got {self.lo_active!r}")
+        if self.hi_active is not None and not isinstance(self.hi_active, bool):
+            raise ValueError(f"Channel.hi_active must be None or bool, got {self.hi_active!r}")
+        if self.role != "cv" and (self.lo_active is not None or self.hi_active is not None):
+            raise ValueError(f"Non-CV channel cannot set lo_active/hi_active: {self!r}")
         if self.role == "dv" and self.zone:
             raise ValueError(f"DV channel cannot set zone=True: {self!r}")
         if self.role in ("direct", "sp") and self.zone:
@@ -535,8 +543,8 @@ def manifest(
     preserving genuine tolerance (`step`) and MV slew sensitivity.
     """
     sd = int(spec_dim)
-    if sd not in (F_SPEC, F_SPEC_V2):
-        raise ValueError(f"spec_dim must be {F_SPEC} or {F_SPEC_V2}, got {spec_dim!r}")
+    if sd not in (F_SPEC, F_SPEC_V2, F_SPEC_V3):
+        raise ValueError(f"spec_dim must be {F_SPEC}, {F_SPEC_V2}, or {F_SPEC_V3}, got {spec_dim!r}")
     raw_fields = raw["fields"]
     fields = [x if isinstance(x, Channel) else Channel(**x) for x in raw_fields]
     if canonical_cv_range:
@@ -572,32 +580,41 @@ def manifest(
             "work_order='strict_delivery' is unsupported under legacy F_SPEC=6 contract; "
             "use a policy built with work_order_input=True (F_SPEC_V2=7) or set work_order='soft_tradeoff' (#486)"
         )
+    has_onesided = any(
+        p.role == "cv" and (p.lo_active is False or p.hi_active is False)
+        for p in fields
+    )
+    if sd < F_SPEC_V3 and has_onesided:
+        raise ValueError(
+            "Explicit one-sided zone bounds (lo_active=False / hi_active=False) require bound_active_input=True "
+            "(F_SPEC_V3=9); legacy contracts cannot distinguish one-sided bounds from display limits (#508)"
+        )
+
+    def _ba_code(flag: Optional[bool], role_s: str) -> float:
+        if role_s != "cv" or flag is None:
+            return 0.0
+        return 1.0 if flag else -1.0
 
     prior = torch.as_tensor(raw["edges"], dtype=torch.float32).clone()
     _validate_prior(prior, fields, c, context="edge")
-    rows_spec = [
-        (
-            [
-                p.norm(p.lo),
-                p.norm(p.hi),
-                p.step / p.half,
-                p.weight,
-                1.0 if p.zone else 0.0,
-                float(p.price),
-                s_flag,
-            ]
-            if sd == F_SPEC_V2
-            else [
-                p.norm(p.lo),
-                p.norm(p.hi),
-                p.step / p.half,
-                p.weight,
-                1.0 if p.zone else 0.0,
-                float(p.price),
-            ]
-        )
-        for p, s_flag in zip(fields, strict_flags)
-    ]
+    rows_spec = []
+    for p, s_flag in zip(fields, strict_flags):
+        lo_n = -16.0 if (sd == F_SPEC_V3 and p.zone and p.lo_active is False) else p.norm(p.lo)
+        hi_n = 16.0 if (sd == F_SPEC_V3 and p.zone and p.hi_active is False) else p.norm(p.hi)
+        base_row = [
+            lo_n,
+            hi_n,
+            p.step / p.half,
+            p.weight,
+            1.0 if p.zone else 0.0,
+            float(p.price),
+        ]
+        if sd >= F_SPEC_V2:
+            base_row.append(s_flag)
+        if sd == F_SPEC_V3:
+            base_row.append(_ba_code(p.lo_active, p.role))
+            base_row.append(_ba_code(p.hi_active, p.role))
+        rows_spec.append(base_row)
     spec = torch.tensor(rows_spec, dtype=torch.float32)
     return fields, c, float(dt_val), spec, prior
 

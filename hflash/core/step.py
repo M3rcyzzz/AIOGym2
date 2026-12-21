@@ -215,6 +215,18 @@ def observe(
             mv_sat_pub = torch.where(exp_m, raw_sat, torch.zeros_like(state.u))
             mv_ach_known_pub = exp_m.expand_as(state.u).to(state.u.dtype) * c["mvm"]
             mv_prev_ach_known_pub = mv_ach_known_pub if k > 0 else torch.zeros_like(mv_ach_known_pub)
+    trk_b = c["trk"] > 0
+    zon_b = c["zon"] > 0
+    lo_act_pub = (
+        t["lo_active"]
+        if "lo_active" in t
+        else torch.where(trk_b, torch.ones_like(t["lo"]), torch.where(zon_b, (t["lo"] > -5e5).to(t["lo"].dtype), torch.zeros_like(t["lo"])))
+    )
+    hi_act_pub = (
+        t["hi_active"]
+        if "hi_active" in t
+        else torch.where(trk_b, torch.ones_like(t["hi"]), torch.where(zon_b, (t["hi"] < 5e5).to(t["hi"].dtype), torch.zeros_like(t["hi"])))
+    )
     obs = build_obs(
         y=state.y,
         prev_y=state.prev_y,
@@ -232,6 +244,8 @@ def observe(
         cv_age=age,
         cv_priority=t["cvw"],
         cv_zone_weight=t["zonw"] if "zonw" in t else c["zon"],
+        cv_lo_active=lo_act_pub,
+        cv_hi_active=hi_act_pub,
         u=state.u,
         prev_u=state.prev_u,
         u_lo=u_lo_pub,
