@@ -1064,6 +1064,25 @@ class ProcessBatch:
             mv_units=mv_units_ep,
         )
 
+    def public_write_point_descriptors(
+        self,
+        *,
+        episode: int = 0,
+        units: Literal["normalized", "physical"] = "physical",
+        k: int = 0,
+        active_only: bool = True,
+    ) -> tuple[Any, ...]:
+        """Return read-only public write-point descriptors from compiled `wiring_spec` for `episode`."""
+        if self.wiring_spec is None:
+            raise ValueError("public_write_point_descriptors requires batch.wiring_spec to be compiled")
+        return self.wiring_spec.public_write_point_descriptors(
+            self,
+            episode=episode,
+            units=units,
+            k=k,
+            active_only=active_only,
+        )
+
     # ---- segment schedule queries
     def seg_at(self, k: int) -> torch.Tensor:
         return ((self.seg_k <= k).sum(1) - 1).clamp_min(0)

@@ -29,6 +29,10 @@ WIRED_PUBLIC_OBS_REQUIRED_KEYS: tuple[str, ...] = (
     "mv_write_auth",
     "mv_write_window_open",
     "mv_ach_same_dim",
+    "mv_write_point_pos",
+    "mv_write_point_lo",
+    "mv_write_point_hi",
+    "mv_write_point_slew_nom",
 )
 
 
@@ -368,16 +372,34 @@ class AIOM4PublicController:
             else cv_priority
         )
 
-        mv_pos = g1("mv_pos")
-        mv_lo = g1("mv_lo")
-        mv_hi = g1("mv_hi")
-        mv_slew = g1("mv_slew")
-        mv_slew_nom_raw = obs.get("mv_slew_nom")
-        mv_slew_nom = (
-            _to_tensor(mv_slew_nom_raw, dev, f64, unbatched=unbatched, expected_ndim_batched=2)
-            if mv_slew_nom_raw is not None
-            else mv_slew
+        use_wired_wp = (
+            obs.get("mv_write_point_pos") is not None
+            and obs.get("mv_write_point_lo") is not None
+            and obs.get("mv_write_point_hi") is not None
+            and obs.get("mv_write_point_slew_nom") is not None
         )
+        if use_wired_wp:
+            mv_pos = g1("mv_write_point_pos")
+            mv_lo = g1("mv_write_point_lo")
+            mv_hi = g1("mv_write_point_hi")
+            mv_slew_nom = g1("mv_write_point_slew_nom")
+            mv_slew_raw = obs.get("mv_write_point_slew")
+            mv_slew = (
+                _to_tensor(mv_slew_raw, dev, f64, unbatched=unbatched, expected_ndim_batched=2)
+                if mv_slew_raw is not None
+                else mv_slew_nom
+            )
+        else:
+            mv_pos = g1("mv_pos")
+            mv_lo = g1("mv_lo")
+            mv_hi = g1("mv_hi")
+            mv_slew = g1("mv_slew")
+            mv_slew_nom_raw = obs.get("mv_slew_nom")
+            mv_slew_nom = (
+                _to_tensor(mv_slew_nom_raw, dev, f64, unbatched=unbatched, expected_ndim_batched=2)
+                if mv_slew_nom_raw is not None
+                else mv_slew
+            )
         mv_mask = g1("mv_mask")
         pairing = g2("pairing")
         gain_sign = g1("gain_sign")
@@ -608,13 +630,17 @@ class AIOM4PublicController:
         self._mv_init_done = self._mv_init_done & (~cold_m)
         self._mv_norm_init = self._mv_norm_init & (~cold_m)
         z_mv = torch.zeros((b, m), device=dev, dtype=f64)
-        mv_prev_pos_raw = obs.get("mv_prev_pos")
+        mv_prev_pos_raw = obs.get("mv_write_point_prev_pos") if use_wired_wp else obs.get("mv_prev_pos")
         mv_prev_pos = (
             _to_tensor(mv_prev_pos_raw, dev, f64, unbatched=unbatched, expected_ndim_batched=2)
             if mv_prev_pos_raw is not None
             else mv_pos
         )
-        mv_ach_raw = obs.get("mv_achieved")
+        mv_ach_raw = (
+            obs.get("mv_write_point_achieved")
+            if (use_wired_wp and obs.get("mv_write_point_achieved") is not None)
+            else obs.get("mv_achieved")
+        )
 
         if is_norm:
             # Fixed-initial-frame causal alignment for normalized Hflash MVs (#489):
@@ -801,16 +827,34 @@ class AIOM4PublicController:
         """
         dev = self.device
         f64 = torch.float64
-        mv_pos = _to_tensor(obs["mv_pos"], dev, f64, unbatched=unbatched, expected_ndim_batched=2)
-        mv_lo = _to_tensor(obs["mv_lo"], dev, f64, unbatched=unbatched, expected_ndim_batched=2)
-        mv_hi = _to_tensor(obs["mv_hi"], dev, f64, unbatched=unbatched, expected_ndim_batched=2)
-        mv_slew = _to_tensor(obs["mv_slew"], dev, f64, unbatched=unbatched, expected_ndim_batched=2)
-        mv_slew_nom_raw = obs.get("mv_slew_nom")
-        mv_slew_nom = (
-            _to_tensor(mv_slew_nom_raw, dev, f64, unbatched=unbatched, expected_ndim_batched=2)
-            if mv_slew_nom_raw is not None
-            else mv_slew
+        use_wired_wp = (
+            obs.get("mv_write_point_pos") is not None
+            and obs.get("mv_write_point_lo") is not None
+            and obs.get("mv_write_point_hi") is not None
+            and obs.get("mv_write_point_slew_nom") is not None
         )
+        if use_wired_wp:
+            mv_pos = _to_tensor(obs["mv_write_point_pos"], dev, f64, unbatched=unbatched, expected_ndim_batched=2)
+            mv_lo = _to_tensor(obs["mv_write_point_lo"], dev, f64, unbatched=unbatched, expected_ndim_batched=2)
+            mv_hi = _to_tensor(obs["mv_write_point_hi"], dev, f64, unbatched=unbatched, expected_ndim_batched=2)
+            mv_slew_nom = _to_tensor(obs["mv_write_point_slew_nom"], dev, f64, unbatched=unbatched, expected_ndim_batched=2)
+            mv_slew_raw = obs.get("mv_write_point_slew")
+            mv_slew = (
+                _to_tensor(mv_slew_raw, dev, f64, unbatched=unbatched, expected_ndim_batched=2)
+                if mv_slew_raw is not None
+                else mv_slew_nom
+            )
+        else:
+            mv_pos = _to_tensor(obs["mv_pos"], dev, f64, unbatched=unbatched, expected_ndim_batched=2)
+            mv_lo = _to_tensor(obs["mv_lo"], dev, f64, unbatched=unbatched, expected_ndim_batched=2)
+            mv_hi = _to_tensor(obs["mv_hi"], dev, f64, unbatched=unbatched, expected_ndim_batched=2)
+            mv_slew = _to_tensor(obs["mv_slew"], dev, f64, unbatched=unbatched, expected_ndim_batched=2)
+            mv_slew_nom_raw = obs.get("mv_slew_nom")
+            mv_slew_nom = (
+                _to_tensor(mv_slew_nom_raw, dev, f64, unbatched=unbatched, expected_ndim_batched=2)
+                if mv_slew_nom_raw is not None
+                else mv_slew
+            )
         a_f64 = action.to(device=dev, dtype=f64).clamp(-1.0, 1.0)
         raw_delta = a_f64 * mv_slew
         eff_delta = torch.minimum(torch.maximum(raw_delta, mv_lo - mv_pos), mv_hi - mv_pos)

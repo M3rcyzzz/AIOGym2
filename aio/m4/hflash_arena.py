@@ -707,33 +707,59 @@ def _clip_sent_prev_req(
     write_auth_pub: torch.Tensor,
     *,
     task_pre: Optional[Mapping[str, torch.Tensor]] = None,
+    state: Optional[SimState] = None,
 ) -> torch.Tensor:
     """Compute exact `obs_contract/v1` `sent_clipped_norm_delta` matching `AIOM4PublicController._clip_prev_req()` (#558).
 
     Clips the requested public move `req_pub * slew_nom` against pre-step public MV limits `[ulo_pub, uhi_pub]`
-    (including any active `narrow_lim` cap bounds) and normalizes by nominal `slew_nom`, producing
-    exact `(u_clipped - u_pre) / slew_nom` in `[-1, 1]` without altering RL action sampling or log-probs.
+    (using exact write-point coordinates on wired batches and lower-layer drive bounds on unwired batches)
+    and normalizes by nominal `slew_nom`, producing exact `(u_clipped - u_pre) / slew_nom` in `[-1, 1]`
+    without altering RL action sampling or log-probs.
     """
     dev = req_pub.device
     f64 = torch.float64
-    t_pre = task_pre if task_pre is not None else batch.task(batch.seg_at(k), k)
-    ulo_pub = t_pre["ulo"]
-    uhi_pub = t_pre["uhi"]
-    cap = batch.cap
-    if cap is not None:
-        cap_on = cap.active_at(k)
-        nar = cap_on & cap.narrow_lim[:, None]
-        ulo_pub, uhi_pub, _ = command_bounds(ulo_pub, uhi_pub, cap, nar, nar)
-    u0_p = _permute_mv(u_pre_canon, batch.mv_perm).to(device=dev, dtype=f64)
-    ulo_p = _permute_mv(ulo_pub, batch.mv_perm).to(device=dev, dtype=f64)
-    uhi_p = _permute_mv(uhi_pub, batch.mv_perm).to(device=dev, dtype=f64)
-    sl_p = _permute_mv(batch.c["slew"], batch.mv_perm).to(device=dev, dtype=f64)
+    wspec = getattr(batch, "wiring_spec", None)
+    ws = getattr(state, "wiring_state", None) if state is not None else None
+    if wspec is not None and ws is not None:
+        from hflash.wiring import ROLE_OUTER_PI_SP, compute_write_point_geometry
+
+        geom = compute_write_point_geometry(batch, k=k, dtype=f64)
+        mvm_b = batch.c["mvm"].to(device=batch.device) > 0.5
+        is_outer = (wspec.role_id.to(device=batch.device) == ROLE_OUTER_PI_SP) & mvm_b
+        wp_pos_norm = torch.where(
+            is_outer,
+            ws.effective_sp.to(device=batch.device, dtype=f64),
+            ws.drive_cmd.to(device=batch.device, dtype=f64),
+        )
+        w_off = wspec.write_offset.to(device=batch.device, dtype=f64)
+        w_sc = wspec.write_scale.to(device=batch.device, dtype=f64)
+        wp_pos_eng = w_off + wp_pos_norm * w_sc
+        u0_p = _permute_mv(wp_pos_eng, batch.mv_perm).to(device=dev, dtype=f64)
+        ulo_p = _permute_mv(geom["wp_lo_eng"], batch.mv_perm).to(device=dev, dtype=f64)
+        uhi_p = _permute_mv(geom["wp_hi_eng"], batch.mv_perm).to(device=dev, dtype=f64)
+        sl_eff_p = _permute_mv(geom["wp_slew_eng"], batch.mv_perm).to(device=dev, dtype=f64)
+        sl_nom_p = _permute_mv(geom["wp_slew_nom_eng"], batch.mv_perm).to(device=dev, dtype=f64)
+    else:
+        t_pre = task_pre if task_pre is not None else batch.task(batch.seg_at(k), k)
+        ulo_pub = t_pre["ulo"]
+        uhi_pub = t_pre["uhi"]
+        cap = batch.cap
+        if cap is not None:
+            cap_on = cap.active_at(k)
+            nar = cap_on & cap.narrow_lim[:, None]
+            ulo_pub, uhi_pub, _ = command_bounds(ulo_pub, uhi_pub, cap, nar, nar)
+        u0_p = _permute_mv(u_pre_canon, batch.mv_perm).to(device=dev, dtype=f64)
+        ulo_p = _permute_mv(ulo_pub, batch.mv_perm).to(device=dev, dtype=f64)
+        uhi_p = _permute_mv(uhi_pub, batch.mv_perm).to(device=dev, dtype=f64)
+        sl_nom_p = _permute_mv(batch.c["slew"], batch.mv_perm).to(device=dev, dtype=f64)
+        sl_eff_p = torch.minimum(sl_nom_p, (uhi_p - ulo_p).clamp_min(0.0))
+
     a_f64 = req_pub.to(device=dev, dtype=f64).clamp(-1.0, 1.0)
-    raw_delta = a_f64 * sl_p
+    raw_delta = a_f64 * sl_eff_p
     eff_delta = torch.minimum(torch.maximum(raw_delta, ulo_p - u0_p), uhi_p - u0_p)
-    eff_delta = torch.clamp(eff_delta, -sl_p, sl_p)
-    safe_nom = sl_p.clamp_min(1e-12)
-    valid = (write_auth_pub.to(device=dev, dtype=torch.bool)) & (sl_p > 1e-12)
+    eff_delta = torch.clamp(eff_delta, -sl_eff_p, sl_eff_p)
+    safe_nom = sl_nom_p.clamp_min(1e-12)
+    valid = (write_auth_pub.to(device=dev, dtype=torch.bool)) & (sl_nom_p > 1e-12)
     clipped = torch.where(valid, (eff_delta / safe_nom).clamp(-1.0, 1.0), torch.zeros_like(eff_delta))
     return torch.nan_to_num(clipped, nan=0.0, posinf=1.0, neginf=-1.0).to(dtype=req_pub.dtype)
 
@@ -2572,13 +2598,29 @@ class HflashPretrainArena:
         cv_zone_w = obs.get("cv_zone_weight")
         cv_zone_w_t = cv_zone_w.to(device=dev, dtype=f64) if cv_zone_w is not None else cv_priority
 
-        mv_pos = obs["mv_pos"].to(device=dev, dtype=f64)
-        mv_prev_pos_raw = obs.get("mv_prev_pos")
-        mv_prev_pos = mv_prev_pos_raw.to(device=dev, dtype=f64) if mv_prev_pos_raw is not None else mv_pos
-        mv_lo = obs["mv_lo"].to(device=dev, dtype=f64)
-        mv_hi = obs["mv_hi"].to(device=dev, dtype=f64)
-        mv_slew = obs["mv_slew"].to(device=dev, dtype=f64)
-        mv_slew_nom = obs["mv_slew_nom"].to(device=dev, dtype=f64)
+        use_wired_wp = (
+            obs.get("mv_write_point_pos") is not None
+            and obs.get("mv_write_point_lo") is not None
+            and obs.get("mv_write_point_hi") is not None
+            and obs.get("mv_write_point_slew_nom") is not None
+        )
+        if use_wired_wp:
+            mv_pos = obs["mv_write_point_pos"].to(device=dev, dtype=f64)
+            mv_prev_pos_raw = obs.get("mv_write_point_prev_pos")
+            mv_prev_pos = mv_prev_pos_raw.to(device=dev, dtype=f64) if mv_prev_pos_raw is not None else mv_pos
+            mv_lo = obs["mv_write_point_lo"].to(device=dev, dtype=f64)
+            mv_hi = obs["mv_write_point_hi"].to(device=dev, dtype=f64)
+            mv_slew_nom = obs["mv_write_point_slew_nom"].to(device=dev, dtype=f64)
+            mv_slew_raw = obs.get("mv_write_point_slew")
+            mv_slew = mv_slew_raw.to(device=dev, dtype=f64) if mv_slew_raw is not None else mv_slew_nom
+        else:
+            mv_pos = obs["mv_pos"].to(device=dev, dtype=f64)
+            mv_prev_pos_raw = obs.get("mv_prev_pos")
+            mv_prev_pos = mv_prev_pos_raw.to(device=dev, dtype=f64) if mv_prev_pos_raw is not None else mv_pos
+            mv_lo = obs["mv_lo"].to(device=dev, dtype=f64)
+            mv_hi = obs["mv_hi"].to(device=dev, dtype=f64)
+            mv_slew = obs["mv_slew"].to(device=dev, dtype=f64)
+            mv_slew_nom = obs["mv_slew_nom"].to(device=dev, dtype=f64)
         mv_mask = obs["mv_mask"].to(device=dev, dtype=f64)
         dt_vec = obs["dt"].to(device=dev, dtype=f64).reshape(-1).clamp_min(1e-4)
 
@@ -2726,7 +2768,11 @@ class HflashPretrainArena:
             if sd_m is not None and int(sd_m.shape[0]) == n_b:
                 same_dim_pub = sd_m
 
-        mv_ach_raw = obs.get("mv_achieved")
+        mv_ach_raw = (
+            obs.get("mv_write_point_achieved")
+            if (use_wired_wp and obs.get("mv_write_point_achieved") is not None)
+            else obs.get("mv_achieved")
+        )
         if mv_ach_raw is not None:
             mv_ach = mv_ach_raw.to(device=dev, dtype=f64)
             ach_norm = torch.where(active_mv, mv_ach * mv_ratio + mid_shift_f0, z_mv)
@@ -3119,7 +3165,7 @@ class HflashPretrainArena:
             u_act = u_act * write_auth * alive_pre_m.to(f32)
             u_pre_canon = st.u
             u_act_clipped = _clip_sent_prev_req(
-                batch, u_pre_canon, k, u_act, (write_auth > 0.5) & alive_pre_m
+                batch, u_pre_canon, k, u_act, (write_auth > 0.5) & alive_pre_m, state=st
             )
 
             st, _ = hflash_step(batch, st, u_act, k, guard_mode=self.guard_mode, calm=use_calm, unpermute=True)
@@ -3383,9 +3429,14 @@ class HflashPretrainArena:
         out_dev = self._out_dev
         f64 = torch.float64
         f32 = torch.float32
-        mv_lo = obs_now["mv_lo"].to(device=sim_dev, dtype=f64)
-        mv_hi = obs_now["mv_hi"].to(device=sim_dev, dtype=f64)
-        mv_slew = obs_now["mv_slew"].to(device=sim_dev, dtype=f64)
+        use_wp = (
+            obs_now.get("mv_write_point_lo") is not None
+            and obs_now.get("mv_write_point_hi") is not None
+            and obs_now.get("mv_write_point_slew") is not None
+        )
+        mv_lo = obs_now["mv_write_point_lo" if use_wp else "mv_lo"].to(device=sim_dev, dtype=f64)
+        mv_hi = obs_now["mv_write_point_hi" if use_wp else "mv_hi"].to(device=sim_dev, dtype=f64)
+        mv_slew = obs_now["mv_write_point_slew" if use_wp else "mv_slew"].to(device=sim_dev, dtype=f64)
         mv_mask = obs_now["mv_mask"].to(device=sim_dev, dtype=f64)
         active_mv = mv_mask > 0.5
         pinned = ((mv_hi - mv_lo).clamp_min(0.0) <= 1e-9) | (mv_slew <= 1e-9)
@@ -3406,13 +3457,25 @@ class HflashPretrainArena:
             write_window = write_auth * (mv_w_win_raw.to(device=sim_dev, dtype=f64) > 0.5).to(f64)
         wa_out = write_auth.to(device=out_dev, dtype=f32)
         ww_out = write_window.to(device=out_dev, dtype=f32)
+        mv_conf_raw = obs_now.get("mv_confirmed")
+        conf_out = (
+            (mv_conf_raw.to(device=sim_dev, dtype=f64) * mv_mask).to(device=out_dev, dtype=f32)
+            if mv_conf_raw is not None
+            else None
+        )
         self.remote_auth = wa_out
         self.mob = ww_out
         self.snap[:, self.c :, 8] = wa_out
+        if conf_out is not None:
+            self.snap[:, self.c :, 7] = conf_out
         if self.time == 0 and self.history_kind == "cold_start":
             self.hist[:, :, self.c :, 8] = wa_out[:, None, :]
+            if conf_out is not None:
+                self.hist[:, :, self.c :, 7] = conf_out[:, None, :]
         elif self.hist.ndim == 4 and self.hist.shape[1] >= 1:
             self.hist[:, -1, self.c :, 8] = wa_out
+            if conf_out is not None:
+                self.hist[:, -1, self.c :, 7] = conf_out
 
     @torch.no_grad()
     def set_remote_auth(
@@ -3482,6 +3545,7 @@ class HflashPretrainArena:
             req,
             (mob_sim > 0.5) & (~dead_sim)[:, None],
             task_pre=task_cur,
+            state=self._state,
         )
         # On wired batches (`wiring_spec is not None`), execute the exact limit-clipped move
         # matching `AIOM4PublicController` and `ControlV1Session` (`aio.control/v1`, #558),
