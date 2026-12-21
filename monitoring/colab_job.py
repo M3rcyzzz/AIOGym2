@@ -1313,11 +1313,65 @@ def shape(g):
     return [] if g == 'CPU' else ['--tpu', g] if g in ('V5E1', 'V6E1') else ['--gpu', g]
 
 
+def _grab_g4_script():
+    p = Path(__file__).resolve().with_name('grab_g4.py')
+    return p if p.is_file() else None
+
+
 def new_vm(job, limit=3600):
-    """A VM of one of the job's cards -> its name and card. Asked again 10 s after a refusal, the cards in turn (Mercy
-    11-24; it was every 5 min), for `limit` seconds. A request is given up after 150 s (11-25: a refusal took minutes
-    to come back, 14 requests in the hour); a VM that such a request made after all is taken."""
+    """Acquire a VM matching `job['gpu']` -> `(session_name, gpu_label)`.
+
+    Uses the high-speed persistent-session `monitoring/grab_g4.py` acquirer (in-process `colab_cli` SDK,
+    keep-alive TLS pool, multi-worker staggered probes, duplicate-win auto-unassign, strict HTTP 429 backoff)
+    when available, falling back to sequential `colab new` CLI retries if unavailable.
+    """
     s = f'{job["name"]}-{len(job["starts"])+1}'
+    grab_py = _grab_g4_script()
+    if grab_py is not None and not job.get('legacy_grab'):
+        out_json = ROOT / job['name'] / f'.grab-{s}.json'
+        grab_log = ROOT / job['name'] / 'watch.log'
+        workers = max(1, int(job.get('grab_workers', 3)))
+        interval = max(0.05, float(job.get('grab_interval', 0.35)))
+        req_timeout = max(10.0, float(job.get('grab_timeout', 45.0)))
+        cmd = [
+            sys.executable, str(grab_py),
+            '--session', s,
+            '--gpus', str(job['gpu']),
+            '--workers', str(workers),
+            '--interval', str(interval),
+            '--req-timeout', str(req_timeout),
+            '--max-wait', str(float(limit)),
+            '--log-every', '30',
+            '--out', str(out_json),
+            '--log', str(grab_log),
+            '--quiet',
+        ]
+        if job.get('high_mem'):
+            cmd.append('--high-mem')
+        try:
+            proc = subprocess.run(cmd, env=proxy_env(), timeout=limit + 60)
+            if proc.returncode == 0 and out_json.is_file():
+                res = json.loads(out_json.read_text(encoding='utf-8'))
+                if res.get('ok') and res.get('session'):
+                    out_json.unlink(missing_ok=True)
+                    return str(res['session']), str(res.get('gpu') or job['gpu'].split(',')[0])
+            # Reconcile in case the session was registered right as the process ended
+            try:
+                if s in sessions():
+                    return s, job['gpu'].split(',')[0]
+            except Exception:
+                pass
+            err_detail = ''
+            if out_json.is_file():
+                try:
+                    info = json.loads(out_json.read_text(encoding='utf-8'))
+                    err_detail = f" ({info.get('attempts', 0)} attempts, codes={info.get('status_counts')}, last={info.get('last_error')})"
+                except Exception:
+                    pass
+                out_json.unlink(missing_ok=True)
+            raise RuntimeError(f'no VM of {job["gpu"]} in {limit/60:.0f} min of fast asking{err_detail}')
+        except FileNotFoundError:
+            pass
     t, n = time.time(), 0
     while time.time()-t < limit:
         for g in job['gpu'].split(','):
@@ -1757,6 +1811,10 @@ def main():
     p.add_argument('--no-ssh-xfer', action='store_true',
                    help='disable compressed binary SSH streaming for large files and use chunked contents API only')
     p.add_argument('--tunnel', type=int, default=0, help='reverse-forward Mac localhost:PORT into the Colab VM (e.g. 8770 for Elastic MuLoCo Hub)')
+    p.add_argument('--grab-workers', type=int, default=3, help='concurrent keep-alive probe threads for fast GPU grabbing (default: 3)')
+    p.add_argument('--grab-interval', type=float, default=0.35, help='per-worker delay between fast GPU probes in seconds (default: 0.35)')
+    p.add_argument('--grab-timeout', type=float, default=45.0, help='per-request timeout in seconds for fast GPU grabbing (default: 45)')
+    p.add_argument('--legacy-grab', action='store_true', help='use legacy sequential `colab new` CLI loop instead of fast grab_g4.py')
     for q in ('watch', 'sync', 'status', 'stop'):
         sp = sub.add_parser(q)
         sp.add_argument('name')
@@ -1817,6 +1875,14 @@ def main():
                 job['sync_eval'] = bool(a.sync_eval)
             if a.last_every != LAST_EVERY:
                 job['last_every'] = a.last_every
+            if a.grab_workers != 3:
+                job['grab_workers'] = max(1, int(a.grab_workers))
+            if abs(a.grab_interval - 0.35) > 1e-9:
+                job['grab_interval'] = max(0.05, float(a.grab_interval))
+            if abs(a.grab_timeout - 45.0) > 1e-9:
+                job['grab_timeout'] = max(10.0, float(a.grab_timeout))
+            if a.legacy_grab:
+                job['legacy_grab'] = True
         job['session'] = None
         save(job)
         print(f'{a.name}: its watcher gets it a VM (watch.log)')
