@@ -20,7 +20,7 @@ from typing import Any, Mapping, Optional, Union
 import numpy as np
 import torch
 
-from aio.m4.core import DirectPolicy, F_REC, F_SPEC, decode, fast_inputs, load_m4_actor, model_name
+from aio.m4.core import DirectPolicy, F_REC, F_SPEC, F_SPEC_V3, decode, fast_inputs, load_m4_actor, model_name
 from hflash.protocol.obs import Obs, PublicSpec
 
 
@@ -207,6 +207,11 @@ class AIOM4PublicController:
         self._cv_tol0: Optional[torch.Tensor] = None
         self._cv_tol0_init: Optional[torch.Tensor] = None
         self._cum_tgt_shift: Optional[torch.Tensor] = None
+        self._os_val_prev: Optional[torch.Tensor] = None
+        self._os_bound_prev: Optional[torch.Tensor] = None
+        self._os_bound0: Optional[torch.Tensor] = None
+        self._os_tol0: Optional[torch.Tensor] = None
+        self._os_init: Optional[torch.Tensor] = None
         self._mv_mid0: Optional[torch.Tensor] = None
         self._mv_half0: Optional[torch.Tensor] = None
         self._mv_init_done: Optional[torch.Tensor] = None
@@ -348,18 +353,31 @@ class AIOM4PublicController:
             self._cv_tol0 = torch.ones((b, c), device=dev, dtype=f64)
             self._cv_tol0_init = torch.zeros((b, c), device=dev, dtype=torch.bool)
             self._cum_tgt_shift = torch.zeros((b, c), device=dev, dtype=f64)
+            self._os_val_prev = torch.zeros((b, c), device=dev, dtype=f64)
+            self._os_bound_prev = torch.zeros((b, c), device=dev, dtype=f64)
+            self._os_bound0 = torch.zeros((b, c), device=dev, dtype=f64)
+            self._os_tol0 = torch.ones((b, c), device=dev, dtype=f64)
+            self._os_init = torch.zeros((b, c), device=dev, dtype=torch.bool)
         assert (
             self._cv_scale0 is not None
             and self._cv_init_done is not None
             and self._cv_tol0 is not None
             and self._cv_tol0_init is not None
             and self._cum_tgt_shift is not None
+            and self._os_val_prev is not None
+            and self._os_bound_prev is not None
+            and self._os_bound0 is not None
+            and self._os_tol0 is not None
+            and self._os_init is not None
         )
 
         # Reset coordinate frames for any cold-starting / restarted unit.
         self._cv_init_done = self._cv_init_done & (~cold_c)
         self._cv_tol0_init = self._cv_tol0_init & (~cold_c)
         self._cum_tgt_shift = torch.where(cold_c, torch.zeros_like(self._cum_tgt_shift), self._cum_tgt_shift)
+        self._os_init = self._os_init & (~cold_c)
+        self._os_val_prev = torch.where(cold_c, torch.zeros_like(self._os_val_prev), self._os_val_prev)
+        self._os_bound_prev = torch.where(cold_c, torch.zeros_like(self._os_bound_prev), self._os_bound_prev)
 
         if is_norm:
             # Fixed-initial-frame causal alignment for normalized Hflash obs (#489):
@@ -411,6 +429,62 @@ class AIOM4PublicController:
         tol_cv = torch.where(is_zone, zone_half, tol_norm) * cv_mask
         ok_cv = known_b.to(f64)
         zmask_cv = is_zone.to(f64)
+
+        # Optional one-sided work-order contract (bound_active_input=True, F_SPEC_V3=9; #508):
+        # Strictly preserves legacy contract when bound_active_input=False or when cv_lo_active/cv_hi_active
+        # are absent (unknown -> 0.0, NEVER inferred from display span). When active & one-sided, normalizes
+        # relative to the active bound in units of cv_tol (bandf) so hist/spec/act are 100% invariant to
+        # arbitrary display-span padding (plo/phi) and swap symmetrically under CV coordinate sign-flip.
+        lo_act_feat = torch.zeros((b, c), device=dev, dtype=f64)
+        hi_act_feat = torch.zeros((b, c), device=dev, dtype=f64)
+        if bool(getattr(self.cfg, "bound_active_input", False)):
+            la_raw = obs.get("cv_lo_active")
+            ha_raw = obs.get("cv_hi_active")
+            if la_raw is not None and ha_raw is not None:
+                lo_act_b = (_to_tensor(la_raw, dev, f64, unbatched=unbatched, expected_ndim_batched=2) > 0.5) & active_cv
+                hi_act_b = (_to_tensor(ha_raw, dev, f64, unbatched=unbatched, expected_ndim_batched=2) > 0.5) & active_cv
+                ctrl_cv = active_cv & (~is_dv)
+                lo_act_feat = torch.where(ctrl_cv, torch.where(lo_act_b, torch.ones_like(lo_act_feat), -torch.ones_like(lo_act_feat)), lo_act_feat)
+                hi_act_feat = torch.where(ctrl_cv, torch.where(hi_act_b, torch.ones_like(hi_act_feat), -torch.ones_like(hi_act_feat)), hi_act_feat)
+                is_lo_only = is_zone & lo_act_b & (~hi_act_b)
+                is_hi_only = is_zone & (~lo_act_b) & hi_act_b
+                is_os = is_lo_only | is_hi_only
+                if bool(is_os.any()):
+                    act_b_raw = torch.where(is_lo_only, cv_lo, cv_hi)
+                    tol_safe = cv_tol.clamp_min(1e-12)
+                    need_os = (~self._os_init) & is_os
+                    if is_norm:
+                        cv_prev_raw = obs.get("cv_prev")
+                        cv_prev_t = (
+                            _to_tensor(cv_prev_raw, dev, f64, unbatched=unbatched, expected_ndim_batched=2)
+                            if cv_prev_raw is not None
+                            else cv_value
+                        )
+                        rel_cur = (cv_value - act_b_raw) / tol_safe
+                        os_val_init = torch.where(known_b, rel_cur, torch.zeros_like(rel_cur))
+                        os_val_cont = torch.where(known_b, self._os_val_prev + (cv_value - cv_prev_t) / tol_safe, self._os_val_prev)
+                        os_val = torch.where(need_os, os_val_init, os_val_cont)
+                        os_b = torch.where(
+                            need_os,
+                            torch.zeros_like(os_val),
+                            torch.where(known_b, os_val - rel_cur, self._os_bound_prev),
+                        )
+                        os_tol = torch.ones_like(tol_cv)
+                    else:
+                        self._os_bound0 = torch.where(need_os, act_b_raw, self._os_bound0)
+                        self._os_tol0 = torch.where(need_os, tol_safe, self._os_tol0)
+                        os_tol0_s = self._os_tol0.clamp_min(1e-12)
+                        os_b = (act_b_raw - self._os_bound0) / os_tol0_s
+                        os_val = torch.where(known_b, (cv_value - self._os_bound0) / os_tol0_s, os_b)
+                        os_tol = (tol_safe / os_tol0_s).clamp_min(1e-6)
+                    self._os_init = self._os_init | need_os
+                    self._os_val_prev = torch.where(is_os, os_val, self._os_val_prev)
+                    self._os_bound_prev = torch.where(is_os, os_b, self._os_bound_prev)
+                    val_norm = torch.where(is_os, os_val, val_norm) * cv_mask
+                    ref_cv = torch.where(is_os, os_b, ref_cv)
+                    tol_cv = torch.where(is_os, os_tol, tol_cv) * cv_mask
+                    lo_cv_norm = torch.where(is_lo_only, os_b, torch.where(is_hi_only, torch.full_like(lo_cv_norm, -16.0), lo_cv_norm))
+                    hi_cv_norm = torch.where(is_hi_only, os_b, torch.where(is_lo_only, torch.full_like(hi_cv_norm, 16.0), hi_cv_norm))
         zone_w_eff = torch.where(cv_zone_w > 0.0, cv_zone_w, cv_priority)
         weight_cv = torch.where(
             is_dv | (~active_cv),
@@ -590,7 +664,12 @@ class AIOM4PublicController:
                 strict_cv = torch.zeros((b, c), device=dev, dtype=f32)
             strict_mv = torch.zeros((b, m), device=dev, dtype=f32)
             extra = torch.cat((strict_cv, strict_mv), dim=1).unsqueeze(-1)
-            if int(self.cfg.spec_dim) > F_SPEC + 1:
+            if int(self.cfg.spec_dim) >= F_SPEC_V3:
+                mv_z = torch.zeros((b, m), device=dev, dtype=f32)
+                ba_lo = torch.cat((lo_act_feat.to(f32), mv_z), dim=1).unsqueeze(-1)
+                ba_hi = torch.cat((hi_act_feat.to(f32), mv_z), dim=1).unsqueeze(-1)
+                extra = torch.cat((extra, ba_lo, ba_hi), dim=-1)
+            elif int(self.cfg.spec_dim) > F_SPEC + 1:
                 pad_more = torch.zeros((b, c + m, int(self.cfg.spec_dim) - F_SPEC - 1), device=dev, dtype=f32)
                 extra = torch.cat((extra, pad_more), dim=-1)
             spec_t = torch.cat((spec_t, extra), dim=-1)

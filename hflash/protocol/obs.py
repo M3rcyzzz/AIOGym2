@@ -592,6 +592,8 @@ def apply_permutation(
             "cv_sample_id",
             "cv_prev_valid",
             "cv_last_valid_span",
+            "cv_lo_active",
+            "cv_hi_active",
         ):
             if opt_ck in out and out[opt_ck] is not None:
                 out[opt_ck] = _gather_last(out[opt_ck], row_perm)
@@ -720,6 +722,8 @@ def build_obs(
     cv_age: ArrayLike,
     cv_priority: ArrayLike,
     cv_zone_weight: Optional[ArrayLike] = None,
+    cv_lo_active: Optional[ArrayLike] = None,
+    cv_hi_active: Optional[ArrayLike] = None,
     u: ArrayLike,
     prev_u: ArrayLike,
     u_lo: ArrayLike,
@@ -772,6 +776,10 @@ def build_obs(
         cv_priority = np.asarray(cv_priority, dtype=f)
         if cv_zone_weight is not None:
             cv_zone_weight = np.asarray(cv_zone_weight, dtype=f)
+        if cv_lo_active is not None:
+            cv_lo_active = np.asarray(cv_lo_active, dtype=f)
+        if cv_hi_active is not None:
+            cv_hi_active = np.asarray(cv_hi_active, dtype=f)
         u = np.asarray(u, dtype=f)
         prev_u = np.asarray(prev_u, dtype=f)
         u_lo = np.asarray(u_lo, dtype=f)
@@ -883,6 +891,10 @@ def build_obs(
         "gain_sign": _sign(gain_sign) * mv_mask,
         "dt": dt.clone() if _is_torch(dt) else np.array(dt, copy=True),
     }
+    if cv_lo_active is not None:
+        obs["cv_lo_active"] = _where(cv_lo_active > 0.5, one_cv, zero_cv) * cv_mask
+    if cv_hi_active is not None:
+        obs["cv_hi_active"] = _where(cv_hi_active > 0.5, one_cv, zero_cv) * cv_mask
     if mv_achieved is not None:
         obs["mv_achieved"] = (
             ((2.0 * (mv_achieved - u_lo) / span - radius) * mv_mask)

@@ -768,6 +768,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Enable dedicated column 6 (F_SPEC_V2=7) work-order strict_band input separate from price (#486).",
     )
     p.add_argument(
+        "--bound-active-input",
+        action="store_true",
+        help="Enable dedicated columns 7-8 (F_SPEC_V3=9) explicit cv_lo_active/cv_hi_active one-sided zone inputs (#508).",
+    )
+    p.add_argument(
         "--cv-scale-aug",
         action="store_true",
         help="Enable input-only per-unit, per-CV log-uniform coordinate reparameterization during RL training (#490).",
@@ -937,6 +942,7 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
                 archive_order=str(a.archive_order),
                 cross_loop=str(a.cross_loop),
                 work_order_input=bool(a.work_order_input),
+                bound_active_input=bool(a.bound_active_input),
             )
             table[k] = dict(params=model_size(c), name=model_name(c), effective_r=c.effective_r)
         print(json.dumps(table, indent=2), flush=True)
@@ -1006,6 +1012,7 @@ def train(a: argparse.Namespace) -> dict[str, Any]:
         archive_order=str(a.archive_order),
         cross_loop=str(a.cross_loop),
         work_order_input=bool(a.work_order_input),
+        bound_active_input=bool(a.bound_active_input),
     )
     mname = model_name(cfg)
     n_params = model_size(cfg)

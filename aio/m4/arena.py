@@ -2574,7 +2574,14 @@ def sample_ticket(
                         lin_weights = (0.06, 0.09, 0.09, 0.08, 0.16, 0.10, 0.10, 0.08, 0.11 * lg, 0.07 * lg, 0.06 * lg)
                         c_lin, m_lin = rng_lin.choices(lin_shapes, weights=lin_weights, k=1)[0]
                     lin_prior = rng_lin.choices(("none", "primary_only", "mixed", "full"), weights=(0.30, 0.30, 0.20, 0.20), k=1)[0]
-                    lin_hist = "cold_start" if (use_cold and cold_u < 0.50) else "mixed"
+                    # #509: In 2x2 factorial ablation profiles (`v45_ablate_*`), Axis 2 is PURE history
+                    # visibility masking (`masked_history`) at the exact same physical takeover point (`k0=W`,
+                    # identical `nseg` & zero-action Hold cost!). In production `v45_universal`, mix all three:
+                    # 1/3 true t=0 `cold_start`, 1/3 mid-run `masked_history`, 1/3 full `mixed` prehistory.
+                    if mix_profile == "v45_universal":
+                        lin_hist = "cold_start" if cold_u < (1.0 / 3.0) else ("masked_history" if cold_u < (2.0 / 3.0) else "mixed")
+                    else:
+                        lin_hist = "masked_history" if (use_cold and cold_u < 0.50) else "mixed"
                     desc = dict(
                         family="hflash_linear",
                         category="hflash_linear",
@@ -2589,9 +2596,13 @@ def sample_ticket(
                 elif use_cold and cold_u < 0.50:
                     desc["cold_start_mask"] = True
             elif desc.get("family") == "hflash_mech" and use_cold:
-                mech_cold_p = 0.25 if mix_profile == "v45_universal" else 0.50
-                if cold_u < mech_cold_p:
-                    desc["history"] = "cold_start"
+                if mix_profile == "v45_universal":
+                    if cold_u < 0.15:
+                        desc["history"] = "cold_start"
+                    elif cold_u < 0.30:
+                        desc["history"] = "masked_history"
+                elif cold_u < 0.50:
+                    desc["history"] = "masked_history"
         return desc, action_seed
 
     # ------------------------------------------------------------------
