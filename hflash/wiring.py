@@ -755,6 +755,129 @@ class PointTable:
         return cls(units=tuple(parsed), schema_version=ver)
 
 
+@dataclass(frozen=True)
+class PublicWritePointDescriptor:
+    """Read-only public write-point descriptor for one MV channel (pure hflash, zero `aio` imports).
+
+    Strictly separates upper-layer write-point coordinates (`write_unit`, `write_scale`, `write_offset`,
+    `write_lo`, `write_hi`, `write_slew`) from lower-layer physical drive limits (`drive_lo`, `drive_hi`,
+    `drive_slew`, `drive_unit`).
+    """
+
+    mv_idx: int
+    canonical_mv_idx: int
+    mv_name: str
+    write_tag: str
+    physical_device_id: str
+    role: WiringRole
+    write_unit: str
+    write_scale: float
+    write_offset: float
+    write_lo: float
+    write_hi: float
+    write_slew: float
+    drive_lo: float
+    drive_hi: float
+    drive_slew: float
+    drive_unit: str
+    zero_delta_policy: ZeroDeltaPolicy
+    period_ticks: int
+    delay_ticks: int
+    readback_source: ReadbackSource
+    ach_same_dim: bool
+    has_sp_readback: bool
+    inner_pv_idx: Optional[int] = None
+    inner_pv_name: Optional[str] = None
+    active: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def compute_write_point_geometry(
+    batch: ProcessBatch,
+    k: int = 0,
+    *,
+    dtype: Optional[torch.dtype] = None,
+) -> dict[str, torch.Tensor]:
+    """Single-source vectorized write-point & lower-layer drive bounds/slew `(B, nmv)` in canonical MV order.
+
+    Used identically by `CompiledWiring.public_write_point_descriptors(...)`, `compute_wired_public_obs_fields(...)`,
+    and downstream callers so upper-layer write-point bounds/slew (`write_lo`, `write_hi`, `write_slew`)
+    match `step_wired(...)` exactly while keeping lower-layer drive limits (`drive_lo`, `drive_hi`, `drive_slew`)
+    strictly separate.
+    """
+    from hflash.core.limits import command_bounds
+
+    w: Optional[CompiledWiring] = batch.wiring_spec
+    if w is None:
+        raise ValueError("compute_write_point_geometry requires batch.wiring_spec to be set")
+
+    dev = batch.device
+    dt = dtype if dtype is not None else torch.float64
+    mvm_b = batch.c["mvm"].to(dev) > 0
+    is_outer = (w.role_id.to(dev) == ROLE_OUTER_PI_SP) & mvm_b
+
+    seg = batch.seg_at(k)
+    t_k = batch.task(seg, k)
+    u_lo_pub = t_k["ulo"].to(device=dev, dtype=dt)
+    u_hi_pub = t_k["uhi"].to(device=dev, dtype=dt)
+    cap = batch.cap
+    if cap is not None:
+        cap_on = cap.active_at(k)
+        nar = cap_on & cap.narrow_lim[:, None]
+        u_lo_pub, u_hi_pub, _ = command_bounds(u_lo_pub, u_hi_pub, cap, nar, nar)
+    drive_lo_norm = u_lo_pub.clamp(0.0, 1.0)
+    drive_hi_norm = u_hi_pub.clamp(0.0, 1.0)
+    drive_slew_norm = batch.c["slew"].to(device=dev, dtype=dt)
+
+    w_off = w.write_offset.to(device=dev, dtype=dt)
+    w_sc = w.write_scale.to(device=dev, dtype=dt)
+    w_sc_safe = w_sc.clamp_min(1e-12)
+    has_sp_lo = w.has_sp_lo.to(dev)
+    has_sp_hi = w.has_sp_hi.to(dev)
+    sp_lo = w.sp_lo.to(device=dev, dtype=dt)
+    sp_hi = w.sp_hi.to(device=dev, dtype=dt)
+
+    # Upper-layer write-point bounds in write-point engineering coordinates:
+    # - outer_pi_sp: declared [sp_lo, sp_hi], defaulting to [write_offset, write_offset + write_scale] (normalized [0, 1])
+    # - direct_actuator / built_in_sp / unknown: task [u_lo_pub, u_hi_pub] mapped by (write_offset, write_scale),
+    #   intersected with any explicit sp_lo / sp_hi.
+    outer_lo_eng = torch.where(has_sp_lo, sp_lo, w_off)
+    outer_hi_eng = torch.where(has_sp_hi, sp_hi, w_off + w_sc)
+
+    direct_lo_eng = w_off + drive_lo_norm * w_sc
+    direct_hi_eng = w_off + drive_hi_norm * w_sc
+    direct_lo_eng = torch.where(has_sp_lo, torch.maximum(direct_lo_eng, sp_lo), direct_lo_eng)
+    direct_hi_eng = torch.where(has_sp_hi, torch.minimum(direct_hi_eng, sp_hi), direct_hi_eng)
+
+    wp_lo_eng = torch.where(is_outer, outer_lo_eng, direct_lo_eng)
+    wp_hi_eng = torch.where(is_outer, outer_hi_eng, direct_hi_eng)
+    wp_slew_nom_eng = drive_slew_norm * w_sc
+    wp_width_eng = (wp_hi_eng - wp_lo_eng).clamp_min(0.0)
+    wp_slew_eng = torch.minimum(wp_slew_nom_eng, wp_width_eng)
+
+    wp_lo_norm = (wp_lo_eng - w_off) / w_sc_safe
+    wp_hi_norm = (wp_hi_eng - w_off) / w_sc_safe
+    wp_slew_nom_norm = drive_slew_norm
+    wp_width_norm = (wp_hi_norm - wp_lo_norm).clamp_min(0.0)
+    wp_slew_norm = torch.minimum(wp_slew_nom_norm, wp_width_norm)
+
+    return {
+        "wp_lo_eng": wp_lo_eng,
+        "wp_hi_eng": wp_hi_eng,
+        "wp_slew_nom_eng": wp_slew_nom_eng,
+        "wp_slew_eng": wp_slew_eng,
+        "wp_lo_norm": wp_lo_norm,
+        "wp_hi_norm": wp_hi_norm,
+        "wp_slew_nom_norm": wp_slew_nom_norm,
+        "wp_slew_norm": wp_slew_norm,
+        "drive_lo_norm": drive_lo_norm,
+        "drive_hi_norm": drive_hi_norm,
+        "drive_slew_norm": drive_slew_norm,
+    }
+
+
 @dataclass
 class CompiledWiring:
     """Batched, vectorized compiled wiring attached to `ProcessBatch.wiring_spec`."""
@@ -820,6 +943,138 @@ class CompiledWiring:
             self.role_id,
             torch.full_like(self.role_id, ROLE_UNKNOWN),
         )
+
+    @torch.no_grad()
+    def public_write_point_descriptors(
+        self,
+        batch: ProcessBatch,
+        *,
+        episode: int = 0,
+        units: Literal["normalized", "physical"] = "physical",
+        k: int = 0,
+        active_only: bool = True,
+    ) -> tuple[PublicWritePointDescriptor, ...]:
+        """Return read-only `PublicWritePointDescriptor`s in public (permuted) MV order for `episode`.
+
+        Single source of truth for upper-layer write-point metadata (`write_tag`, `write_unit`,
+        `write_scale`, `write_offset`, `write_lo`, `write_hi`, `write_slew`) strictly separated
+        from lower-layer drive limits (`drive_lo`, `drive_hi`, `drive_slew`, `drive_unit`).
+        """
+        if units not in ("normalized", "physical"):
+            raise ValueError(f"units must be 'normalized' or 'physical', got {units!r}")
+        ep = int(episode)
+        if ep < 0:
+            ep += self.batch_size
+        if ep < 0 or ep >= self.batch_size:
+            raise IndexError(f"episode={episode} out of range for batch_size={self.batch_size}")
+
+        spec_u = batch.public_spec(episode=ep, units=units)
+        geom = compute_write_point_geometry(batch, k=k, dtype=torch.float64)
+        same_dim_c = compute_wired_readback_same_dim(batch, permuted=False)
+        mvm_c = batch.c["mvm"] > 0.5
+        pm = batch.meta.get("phys_map")
+
+        # Map canonical CV row index -> public CV row index for `inner_pv_name` resolution
+        rperm_inv: Optional[dict[int, int]] = None
+        if spec_u.row_perm is not None:
+            rperm_inv = {int(canon_r): int(pub_r) for pub_r, canon_r in enumerate(spec_u.row_perm)}
+
+        out: list[PublicWritePointDescriptor] = []
+        for pub_j in range(batch.nmv):
+            canon_j = int(spec_u.mv_perm[pub_j]) if spec_u.mv_perm is not None else pub_j
+            is_act = bool(mvm_c[ep, canon_j].item())
+            if active_only and not is_act:
+                continue
+
+            role_str: WiringRole = ROLE_NAMES[int(self.role_id[ep, canon_j].item())]  # type: ignore[assignment]
+            rb_str: ReadbackSource = READBACK_NAMES[int(self.readback_source_id[ep, canon_j].item())]  # type: ignore[assignment]
+            zdp_str: ZeroDeltaPolicy = ZERO_DELTA_NAMES[int(self.zero_delta_policy_id[ep, canon_j].item())]  # type: ignore[assignment]
+            w_scale = float(self.write_scale[ep, canon_j].item())
+            w_offset = float(self.write_offset[ep, canon_j].item())
+
+            if units == "physical":
+                wp_lo = float(geom["wp_lo_eng"][ep, canon_j].item())
+                wp_hi = float(geom["wp_hi_eng"][ep, canon_j].item())
+                wp_slew = float(geom["wp_slew_nom_eng"][ep, canon_j].item())
+
+                d_lo_n = float(geom["drive_lo_norm"][ep, canon_j].item())
+                d_hi_n = float(geom["drive_hi_norm"][ep, canon_j].item())
+                d_sl_n = float(geom["drive_slew_norm"][ep, canon_j].item())
+                if pm is not None and "mv_offset" in pm and "mv_scale" in pm:
+                    mv_o = float(pm["mv_offset"][ep, canon_j].item())
+                    mv_s = float(pm["mv_scale"][ep, canon_j].item())
+                    drv_lo = mv_o + d_lo_n * mv_s
+                    drv_hi = mv_o + d_hi_n * mv_s
+                    drv_slew = d_sl_n * mv_s
+                else:
+                    drv_lo, drv_hi, drv_slew = d_lo_n, d_hi_n, d_sl_n
+            else:
+                wp_lo_n = float(geom["wp_lo_norm"][ep, canon_j].item())
+                wp_hi_n = float(geom["wp_hi_norm"][ep, canon_j].item())
+                wp_sl_n = float(geom["wp_slew_nom_norm"][ep, canon_j].item())
+                wp_w = max(0.0, wp_hi_n - wp_lo_n)
+                wp_fl = max(wp_sl_n / 64.0, 1e-9)
+                wp_sp = wp_w if wp_w >= wp_fl else wp_fl
+                wp_rad = wp_w / wp_sp
+                wp_lo = -wp_rad
+                wp_hi = wp_rad
+                wp_slew = 2.0 * wp_sl_n / wp_sp
+
+                d_lo_n = float(geom["drive_lo_norm"][ep, canon_j].item())
+                d_hi_n = float(geom["drive_hi_norm"][ep, canon_j].item())
+                d_sl_n = float(geom["drive_slew_norm"][ep, canon_j].item())
+                d_w = max(0.0, d_hi_n - d_lo_n)
+                d_fl = max(d_sl_n / 64.0, 1e-9)
+                d_sp = d_w if d_w >= d_fl else d_fl
+                d_rad = d_w / d_sp
+                drv_lo = -d_rad
+                drv_hi = d_rad
+                drv_slew = 2.0 * d_sl_n / d_sp
+
+            cap_u = self.port_capabilities[ep][canon_j]
+            drv_unit = (
+                str(spec_u.mv_units[pub_j])
+                if (spec_u.mv_units and pub_j < len(spec_u.mv_units) and str(spec_u.mv_units[pub_j]))
+                else str(cap_u.unit)
+            )
+            pv_c = int(self.inner_pv_idx[ep, canon_j].item())
+            if pv_c >= 0 and pv_c < batch.ncv:
+                pv_pub = rperm_inv[pv_c] if rperm_inv is not None else pv_c
+                pv_name = str(spec_u.row_names[pv_pub])
+            else:
+                pv_pub = None
+                pv_name = None
+
+            out.append(
+                PublicWritePointDescriptor(
+                    mv_idx=pub_j,
+                    canonical_mv_idx=canon_j,
+                    mv_name=str(spec_u.mv_names[pub_j]),
+                    write_tag=str(self.write_tags[ep][canon_j]),
+                    physical_device_id=str(self.physical_device_ids[ep][canon_j]),
+                    role=role_str,
+                    write_unit=str(self.write_units[ep][canon_j]),
+                    write_scale=w_scale,
+                    write_offset=w_offset,
+                    write_lo=wp_lo,
+                    write_hi=wp_hi,
+                    write_slew=wp_slew,
+                    drive_lo=drv_lo,
+                    drive_hi=drv_hi,
+                    drive_slew=drv_slew,
+                    drive_unit=drv_unit,
+                    zero_delta_policy=zdp_str,
+                    period_ticks=int(self.period_ticks[ep, canon_j].item()),
+                    delay_ticks=int(self.delay_ticks[ep, canon_j].item()),
+                    readback_source=rb_str,
+                    ach_same_dim=bool(same_dim_c[ep, canon_j].item()),
+                    has_sp_readback=bool(role_str in ("outer_pi_sp", "built_in_sp") and rb_str == "sp_readback"),
+                    inner_pv_idx=pv_pub,
+                    inner_pv_name=pv_name,
+                    active=is_act,
+                )
+            )
+        return tuple(out)
 
     def clone(self) -> "CompiledWiring":
         kw: dict[str, Any] = {}
@@ -2065,6 +2320,7 @@ class WiringSimState:
     last_settled_request_id: torch.Tensor     # (B, nmv) int64 (-1 if nothing settled)
     last_settled_status: torch.Tensor         # (B, nmv) int64 (SETTLE_*)
     last_settled_clipped: torch.Tensor        # (B, nmv) bool
+    last_ack_ok: torch.Tensor                 # (B, nmv) bool (True until rejection; resets True on adoption/re-grant)
     in_flight: InFlightQueue
     history: WritePointHistory
     request_ledger: RequestLedger
@@ -2248,7 +2504,7 @@ class WiringSimState:
                 if f.name in ("curr_readback_val", "prev_readback_val"):
                     kw[f.name] = sd["actual_pos"].clone()
                     continue
-                if f.name in ("curr_readback_known", "prev_readback_known"):
+                if f.name in ("curr_readback_known", "prev_readback_known", "last_ack_ok"):
                     kw[f.name] = torch.ones(ref_2d.shape, dtype=torch.bool, device=ref_2d.device)
                     continue
                 if f.name in (
@@ -2520,6 +2776,7 @@ def init_wiring_state(batch: ProcessBatch, base_state: SimState) -> WiringSimSta
         last_settled_request_id=torch.full((n, nmv), -1, dtype=torch.long, device=dev),
         last_settled_status=torch.zeros((n, nmv), dtype=torch.long, device=dev),
         last_settled_clipped=torch.zeros((n, nmv), dtype=torch.bool, device=dev),
+        last_ack_ok=torch.ones((n, nmv), dtype=torch.bool, device=dev),
         in_flight=InFlightQueue.empty(n, q_depth, nmv, device=dev, dtype=dt),
         history=WritePointHistory.empty(batch_size=n, nmv=nmv, device=dev, dtype=dt),
         request_ledger=RequestLedger.empty(batch_size=n, nmv=nmv, device=dev),
@@ -2604,8 +2861,10 @@ def set_remote_auth(
     new_val = torch.where(um, target, old)
     changed = new_val != old
     revoking = changed & (~new_val)
+    granting = changed & new_val
     ws.remote_auth[:, j] = new_val
     ws.auth_epoch[:, j] = ws.auth_epoch[:, j] + changed.long()
+    ws.last_ack_ok[:, j] = torch.where(granting, torch.ones_like(granting), ws.last_ack_ok[:, j])
     _sync_last_sent_for_channel(ws, j, revoking)
     return state.replace(wiring_state=ws) if is_sim else ws
 
@@ -2634,8 +2893,10 @@ def set_local_manual(
     new_val = torch.where(um, target, old)
     changed = new_val != old
     entering_manual = changed & new_val
+    exiting_manual = changed & (~new_val)
     ws.local_manual[:, j] = new_val
     ws.auth_epoch[:, j] = ws.auth_epoch[:, j] + changed.long()
+    ws.last_ack_ok[:, j] = torch.where(exiting_manual, torch.ones_like(exiting_manual), ws.last_ack_ok[:, j])
     if is_sim and bool(entering_manual.any()):
         # Freeze drive command at current physical actuator command on transition into field local manual
         ws.drive_cmd[:, j] = torch.where(entering_manual, state.u[:, j].to(ws.drive_cmd.dtype), ws.drive_cmd[:, j])
@@ -2804,6 +3065,7 @@ def switch_channel_write_point(
     sel_ws = sel_t.to(ws_new.drive_cmd.device)
     # Invalidate in-flight commands issued under the old write point
     ws_new.auth_epoch[sel_ws, j] = ws_new.auth_epoch[sel_ws, j] + 1
+    ws_new.last_ack_ok[sel_ws, j] = True
     ws_new.active_write_tag_id[sel_ws, j] = new_tag_id
     ws_new.active_point_id[sel_ws, j] = torch.tensor(new_pids_ws, dtype=torch.long, device=ws_new.drive_cmd.device)
 
@@ -2898,8 +3160,8 @@ def step_wired(
     new_last_sent_target = ws.last_sent_target.to(dev, phys_dtype).clone()
 
     base_eff_norm = torch.where(is_outer, ws.effective_sp.to(dev, phys_dtype), ws.drive_cmd.to(dev, phys_dtype))
-    use_eff_base = w.zero_delta_policy_id == ZERO_DELTA_RESEND_EFFECTIVE
-    base_norm_default = torch.where(use_eff_base, base_eff_norm, new_last_sent_target)
+    use_last_sent_base = w.zero_delta_policy_id == ZERO_DELTA_HOLD_LAST_SENT
+    base_norm_default = torch.where(use_last_sent_base, new_last_sent_target, base_eff_norm)
     base_eng_default = w.write_offset + base_norm_default * w.write_scale
 
     packet_sent = torch.zeros((n, nmv), dtype=torch.bool, device=dev)
@@ -2943,7 +3205,10 @@ def step_wired(
             clipped_cand = fin_cmd & ((clamped_eff - raw_val).abs() > 1e-6 * w.write_scale.clamp_min(1.0))
         else:
             # Explicit zero_delta_policy handling:
-            #   - "no_send" (default): zero delta suppresses packet send (unless co-member of an active linked group sends)
+            #   - "no_send" (default): zero delta suppresses packet send (unless co-member of an active linked group sends,
+            #     in which case the zero-delta co-member holds `last_sent_target`); non-zero delta applies strictly relative
+            #     to currently effective write-point base (`effective_sp` / `drive_cmd`), matching `ControlV1Session`
+            #     `proposed = applied + delta` sent via `command_mode="absolute"` with zero blind-stacking overshoot!
             #   - "hold_last_sent": sends relative to `last_sent_target` (holds last transmitted target without reverting)
             #   - "resend_effective": explicit legacy opt-in sending relative to current `effective_sp` / `drive_cmd`
             is_zero_delta = torch.isfinite(cmd_t) & (cmd_t.abs() <= 1e-7)
@@ -2953,7 +3218,9 @@ def step_wired(
             grp_member_sending = (same_active_grp & cand_send[:, None, :]).any(dim=-1)
             has_cmd = torch.where(w_gid_active >= 0, has_cmd & grp_member_sending, cand_send)
 
-            base_eng = base_eng_default
+            use_last_sent_eff = use_last_sent_base | (is_zero_delta & (w.zero_delta_policy_id == ZERO_DELTA_NO_SEND))
+            base_norm_delta = torch.where(use_last_sent_eff, new_last_sent_target, base_eff_norm)
+            base_eng = w.write_offset + base_norm_delta * w.write_scale
             step_eng = batch.c["slew"].to(dev, phys_dtype) * w.write_scale
             raw_val = base_eng + cmd_t * step_eng
             # Clamp finite delta targets cleanly to declared bounds; preserve non-finite for atomic validation!
@@ -3231,6 +3498,12 @@ def step_wired(
         settled_clipped=settled_clipped,
     )
 
+    new_ack_ok = torch.where(
+        accepted,
+        torch.ones_like(ws.last_ack_ok),
+        torch.where(rejected, torch.zeros_like(ws.last_ack_ok), ws.last_ack_ok),
+    )
+
     new_ws = WiringSimState(
         integrator=new_integrator,
         effective_sp=new_effective_sp,
@@ -3269,6 +3542,7 @@ def step_wired(
         last_settled_request_id=settled_request_id,
         last_settled_status=settled_status,
         last_settled_clipped=settled_clipped,
+        last_ack_ok=new_ack_ok,
         in_flight=q,
         history=new_history,
         request_ledger=new_ledger,
@@ -3394,15 +3668,23 @@ def compute_wired_public_obs_fields(
     """Compute strictly pre-step causal public write-point fields for wired `observe(...)` (zero future leakage).
 
     Returns tensors in public permuted MV order (respecting `batch.mv_perm` and `units`):
-      - `mv_write_auth`             : 1.0 where active & remote_auth & ~local_manual
-      - `mv_write_window_open`      : 1.0 where active & ((k % period_ticks) == 0)
-      - `mv_ach_same_dim`           : 1.0 where readback shares physical dimension with mv_pos
-      - `mv_sp_readback`            : upper-layer SP confirmation readback (0 when unknown/non-SP)
-      - `mv_sp_readback_known`      : 1.0 where SP confirmation readback is active & unmasked
-      - `mv_prev_sp_readback`       : previous tick's SP confirmation readback (bit-exact continuity)
-      - `mv_prev_sp_readback_known` : 1.0 where previous tick's SP confirmation readback is known (0 at k=0)
-      - `mv_write_point_pos`        : current write-point coordinate (`effective_sp` for SP, `drive_cmd` for direct)
-      - `mv_write_point_prev_pos`   : previous tick's write-point coordinate (bit-exact continuity)
+      - `mv_write_auth`                 : 1.0 where active & remote_auth & ~local_manual
+      - `mv_write_window_open`          : 1.0 where active & ((k % period_ticks) == 0)
+      - `mv_ach_same_dim`               : 1.0 where readback shares physical dimension with write-point coordinate
+      - `mv_confirmed`                  : 1.0 where latest transport ack is healthy (0.0 after rejection until re-grant/adoption)
+      - `mv_sp_readback`                : upper-layer SP confirmation readback (phys_map-compatible with `mv_achieved`)
+      - `mv_sp_readback_known`          : 1.0 where SP confirmation readback is active & unmasked
+      - `mv_prev_sp_readback`           : previous tick's SP confirmation readback (bit-exact continuity)
+      - `mv_prev_sp_readback_known`     : 1.0 where previous tick's SP confirmation readback is known (0 at k=0)
+      - `mv_write_point_pos`            : current write-point coordinate in exact write-point units (`physical`) or write-point box (`normalized`)
+      - `mv_write_point_prev_pos`       : previous tick's write-point coordinate (bit-exact continuity)
+      - `mv_write_point_lo`             : upper-layer write-point lower bound (exact match to `step_wired`)
+      - `mv_write_point_hi`             : upper-layer write-point upper bound (exact match to `step_wired`)
+      - `mv_write_point_slew`           : reachable single-tick write-point travel `min(wp_slew_nom, wp_hi - wp_lo)`
+      - `mv_write_point_slew_nom`       : nominal action=1.0 write-point step `slew * write_scale`
+      - `mv_write_point_achieved`       : achieved readback in exact write-point coordinates (for same-dim deviation)
+      - `mv_write_point_prev_achieved`  : previous tick's achieved readback in exact write-point coordinates
+      - `mv_write_point_sp_readback`    : upper-layer SP confirmation readback in exact write-point engineering coordinates
     """
     w: Optional[CompiledWiring] = batch.wiring_spec
     ws: Optional[WiringSimState] = state.wiring_state
@@ -3411,18 +3693,22 @@ def compute_wired_public_obs_fields(
 
     dev = state.u.device
     out_dt = dtype if dtype is not None else state.u.dtype
+    f64 = torch.float64
     mvm = batch.c["mvm"].to(device=dev, dtype=out_dt)
-    mvm_b = mvm > 0
+    mvm_f64 = batch.c["mvm"].to(device=dev, dtype=f64)
+    mvm_b = mvm_f64 > 0.5
     role_id = w.role_id.to(dev)
     rb_src_id = w.readback_source_id.to(dev)
     period_t = w.period_ticks.to(dev).clamp_min(1)
     is_outer = (role_id == ROLE_OUTER_PI_SP) & mvm_b
     is_sp_role = ((role_id == ROLE_OUTER_PI_SP) | (role_id == ROLE_BUILT_IN_SP)) & mvm_b
 
-    # 1. Pre-step write authorization, write-period window, and same-dim actuator readback mask
+    # 1. Pre-step write authorization, write-period window, same-dim readback mask, and transport ack health
     write_auth = (mvm_b & ws.remote_auth.to(dev) & (~ws.local_manual.to(dev))).to(out_dt)
     write_window_open = (mvm_b & ((int(k) % period_t) == 0)).to(out_dt)
-    ach_same_dim = compute_wired_readback_same_dim(batch, permuted=False).to(device=dev, dtype=out_dt)
+    ach_same_dim_b = compute_wired_readback_same_dim(batch, permuted=False).to(device=dev, dtype=torch.bool)
+    ach_same_dim = ach_same_dim_b.to(out_dt)
+    mv_confirmed = (mvm_b & ws.last_ack_ok.to(dev, dtype=torch.bool)).to(out_dt)
 
     # 2. Dedicated cross-tick continuous SP confirmation readback
     curr_rb_val, curr_rb_valid, prev_rb_val, prev_rb_valid = compute_wired_readback_pair(
@@ -3434,11 +3720,6 @@ def compute_wired_public_obs_fields(
 
     sp_curr_val = curr_rb_val.to(dev, out_dt)
     sp_prev_val = prev_rb_val.to(dev, out_dt)
-
-    # 3. Write-point coordinates (effective_sp for outer_pi_sp, drive_cmd for direct / built_in_sp)
-    wp_pos = torch.where(is_outer, ws.effective_sp.to(dev, out_dt), ws.drive_cmd.to(dev, out_dt))
-    wp_prev_pos = torch.where(is_outer, ws.prev_effective_sp.to(dev, out_dt), ws.prev_drive_cmd.to(dev, out_dt))
-
     if units == "physical":
         pm = batch.meta.get("phys_map") if apply_phys_map else None
         if pm is not None:
@@ -3458,16 +3739,56 @@ def compute_wired_public_obs_fields(
                 sp_off, sp_sc = mv_off, mv_sc
             sp_curr_val = sp_off + sp_curr_val * sp_sc
             sp_prev_val = sp_off + sp_prev_val * sp_sc
-            wp_pos = sp_off + wp_pos * sp_sc
-            wp_prev_pos = sp_off + wp_prev_pos * sp_sc
+
+    # 3. Single-source write-point coordinates, bounds, slew, and achieved/SP readback in write-point units!
+    geom = compute_write_point_geometry(batch, k=k, dtype=f64)
+    w_off64 = w.write_offset.to(device=dev, dtype=f64)
+    w_sc64 = w.write_scale.to(device=dev, dtype=f64)
+
+    wp_pos_norm = torch.where(is_outer, ws.effective_sp.to(dev, f64), ws.drive_cmd.to(dev, f64))
+    wp_prev_pos_norm = torch.where(is_outer, ws.prev_effective_sp.to(dev, f64), ws.prev_drive_cmd.to(dev, f64))
+    curr_rb_f64 = curr_rb_val.to(dev, f64)
+    prev_rb_f64 = prev_rb_val.to(dev, f64)
+    prev_rb_valid_eff = prev_rb_valid if int(k) > 0 else torch.zeros_like(prev_rb_valid)
+    wp_ach_norm = torch.where(curr_rb_valid & ach_same_dim_b, curr_rb_f64, wp_pos_norm)
+    wp_prev_ach_norm = torch.where(prev_rb_valid_eff & ach_same_dim_b, prev_rb_f64, wp_prev_pos_norm)
+
+    if units == "normalized":
+        wp_lo_n = geom["wp_lo_norm"]
+        wp_hi_n = geom["wp_hi_norm"]
+        wp_slew_nom_n = geom["wp_slew_nom_norm"]
+        wp_width_n = (wp_hi_n - wp_lo_n).clamp_min(0.0)
+        wp_floor_n = (wp_slew_nom_n / 64.0).clamp_min(1e-9)
+        wp_span_n = torch.where(wp_width_n >= wp_floor_n, wp_width_n, wp_floor_n)
+        wp_radius_n = wp_width_n / wp_span_n
+        wp_eff_slew_n = torch.minimum(wp_slew_nom_n, wp_width_n)
+
+        wp_pos_out = ((2.0 * (wp_pos_norm - wp_lo_n) / wp_span_n - wp_radius_n) * mvm_f64).to(out_dt)
+        wp_prev_pos_out = ((2.0 * (wp_prev_pos_norm - wp_lo_n) / wp_span_n - wp_radius_n) * mvm_f64).to(out_dt)
+        wp_lo_out = ((-wp_radius_n) * mvm_f64).to(out_dt)
+        wp_hi_out = (wp_radius_n * mvm_f64).to(out_dt)
+        wp_slew_out = ((2.0 * wp_eff_slew_n / wp_span_n) * mvm_f64).to(out_dt)
+        wp_slew_nom_out = ((2.0 * wp_slew_nom_n / wp_span_n) * mvm_f64).to(out_dt)
+        wp_ach_out = ((2.0 * (wp_ach_norm - wp_lo_n) / wp_span_n - wp_radius_n) * mvm_f64).to(out_dt)
+        wp_prev_ach_out = ((2.0 * (wp_prev_ach_norm - wp_lo_n) / wp_span_n - wp_radius_n) * mvm_f64).to(out_dt)
+        wp_sp_rb_val = (2.0 * (curr_rb_f64 - wp_lo_n) / wp_span_n - wp_radius_n).to(out_dt)
+    else:
+        wp_pos_out = ((w_off64 + wp_pos_norm * w_sc64) * mvm_f64).to(out_dt)
+        wp_prev_pos_out = ((w_off64 + wp_prev_pos_norm * w_sc64) * mvm_f64).to(out_dt)
+        wp_lo_out = (geom["wp_lo_eng"] * mvm_f64).to(out_dt)
+        wp_hi_out = (geom["wp_hi_eng"] * mvm_f64).to(out_dt)
+        wp_slew_out = (geom["wp_slew_eng"] * mvm_f64).to(out_dt)
+        wp_slew_nom_out = (geom["wp_slew_nom_eng"] * mvm_f64).to(out_dt)
+        wp_ach_out = ((w_off64 + wp_ach_norm * w_sc64) * mvm_f64).to(out_dt)
+        wp_prev_ach_out = ((w_off64 + wp_prev_ach_norm * w_sc64) * mvm_f64).to(out_dt)
+        wp_sp_rb_val = (w_off64 + curr_rb_f64 * w_sc64).to(out_dt)
 
     zero_mv = torch.zeros_like(sp_curr_val)
     sp_curr_out = torch.where(sp_curr_known_b, sp_curr_val, zero_mv) * mvm
     sp_prev_out = torch.where(sp_prev_known_b, sp_prev_val, zero_mv) * mvm
+    wp_sp_rb_out = torch.where(sp_curr_known_b, wp_sp_rb_val, zero_mv) * mvm
     sp_curr_known = sp_curr_known_b.to(out_dt) * mvm
     sp_prev_known = sp_prev_known_b.to(out_dt) * mvm
-    wp_pos_out = wp_pos * mvm
-    wp_prev_pos_out = wp_prev_pos * mvm
 
     if batch.mv_perm is not None:
         mp = batch.mv_perm.to(device=dev, dtype=torch.long)
@@ -3478,23 +3799,39 @@ def compute_wired_public_obs_fields(
         write_auth = _perm(write_auth)
         write_window_open = _perm(write_window_open)
         ach_same_dim = _perm(ach_same_dim)
+        mv_confirmed = _perm(mv_confirmed)
         sp_curr_out = _perm(sp_curr_out)
         sp_curr_known = _perm(sp_curr_known)
         sp_prev_out = _perm(sp_prev_out)
         sp_prev_known = _perm(sp_prev_known)
         wp_pos_out = _perm(wp_pos_out)
         wp_prev_pos_out = _perm(wp_prev_pos_out)
+        wp_lo_out = _perm(wp_lo_out)
+        wp_hi_out = _perm(wp_hi_out)
+        wp_slew_out = _perm(wp_slew_out)
+        wp_slew_nom_out = _perm(wp_slew_nom_out)
+        wp_ach_out = _perm(wp_ach_out)
+        wp_prev_ach_out = _perm(wp_prev_ach_out)
+        wp_sp_rb_out = _perm(wp_sp_rb_out)
 
     return {
         "mv_write_auth": write_auth,
         "mv_write_window_open": write_window_open,
         "mv_ach_same_dim": ach_same_dim,
+        "mv_confirmed": mv_confirmed,
         "mv_sp_readback": sp_curr_out,
         "mv_sp_readback_known": sp_curr_known,
         "mv_prev_sp_readback": sp_prev_out,
         "mv_prev_sp_readback_known": sp_prev_known,
         "mv_write_point_pos": wp_pos_out,
         "mv_write_point_prev_pos": wp_prev_pos_out,
+        "mv_write_point_lo": wp_lo_out,
+        "mv_write_point_hi": wp_hi_out,
+        "mv_write_point_slew": wp_slew_out,
+        "mv_write_point_slew_nom": wp_slew_nom_out,
+        "mv_write_point_achieved": wp_ach_out,
+        "mv_write_point_prev_achieved": wp_prev_ach_out,
+        "mv_write_point_sp_readback": wp_sp_rb_out,
     }
 
 
@@ -3583,6 +3920,7 @@ __all__ = [
     "PointEntry",
     "PointTable",
     "PortCapability",
+    "PublicWritePointDescriptor",
     "READBACK_ACTUATOR_POS",
     "READBACK_NAMES",
     "READBACK_NONE",
@@ -3617,6 +3955,7 @@ __all__ = [
     "compute_wired_readback",
     "compute_wired_readback_pair",
     "compute_wired_readback_same_dim",
+    "compute_write_point_geometry",
     "concat_compiled_wirings",
     "concat_sim_states",
     "concat_wired_batches",

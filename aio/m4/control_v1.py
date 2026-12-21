@@ -55,6 +55,7 @@ _ALLOWED_MV_KEYS: frozenset[str] = frozenset(
     {
         "kind",
         "command",
+        "write_address",
         "applied",
         "actual",
         "actual_source",
@@ -77,6 +78,10 @@ _ALLOWED_MV_KEYS: frozenset[str] = frozenset(
         "max_rate",
         "resolution",
         "max_age_s",
+        "zero_delta_policy",
+        "period_ticks",
+        "delay_ticks",
+        "drive_limits",
     }
 )
 _AUTO_MODES: frozenset[str] = frozenset({"auto", "remote", "cascade", "apc", "computer", "remote_sp", "cas"})
@@ -773,6 +778,7 @@ class ControlV1Capabilities:
     handled_by_adapter: tuple[str, ...] = (
         "mv.kind",
         "mv.command",
+        "mv.write_address",
         "mv.actual_source",
         "mv.actual_unit",
         "mv.actual_range",
@@ -785,6 +791,9 @@ class ControlV1Capabilities:
         "mv.write_allowed",
         "mv.max_rate",
         "mv.resolution",
+        "mv.zero_delta_policy",
+        "mv.period_ticks",
+        "mv.delay_ticks",
         "cv.limits",
         "cv.max_age_s",
         "dv.max_age_s",
@@ -796,6 +805,7 @@ class ControlV1Capabilities:
     telemetry_only: tuple[str, ...] = (
         "mv.pid_output",
         "mv.pid_output_signal",
+        "mv.drive_limits",
         "links.source",
         "links.measured_at",
         "links.known_at",
@@ -1008,8 +1018,36 @@ class ControlV1Session:
         for mv_id, mv_s in self.mv_specs.items():
             if mv_s.get("kind") not in ("pid_sp", "direct"):
                 raise ValueError(f"mv.{mv_id}.kind must be 'pid_sp' or 'direct', got {mv_s.get('kind')!r}")
-            if decision_mode == "advisory" and not mv_s.get("command"):
+            cmd_addr = mv_s.get("command")
+            w_addr = mv_s.get("write_address")
+            if cmd_addr and w_addr and str(cmd_addr) != str(w_addr):
+                raise ValueError(
+                    f"mv.{mv_id}: conflicting command={cmd_addr!r} and write_address={w_addr!r}"
+                )
+            eff_write_addr = cmd_addr if cmd_addr else w_addr
+            if decision_mode == "advisory" and not eff_write_addr:
                 raise ValueError(f"mv.{mv_id}.command write address is required in advisory mode")
+            zdp_raw = mv_s.get("zero_delta_policy")
+            if zdp_raw is not None and str(zdp_raw) not in ("no_send", "hold_last_sent", "resend_effective"):
+                raise ValueError(f"mv.{mv_id}.zero_delta_policy invalid: {zdp_raw!r}")
+            per_raw = mv_s.get("period_ticks")
+            if per_raw is not None and (isinstance(per_raw, bool) or int(per_raw) < 1):
+                raise ValueError(f"mv.{mv_id}.period_ticks must be an integer >= 1, got {per_raw!r}")
+            del_raw = mv_s.get("delay_ticks")
+            if del_raw is not None and (isinstance(del_raw, bool) or int(del_raw) < 0):
+                raise ValueError(f"mv.{mv_id}.delay_ticks must be an integer >= 0, got {del_raw!r}")
+            dl_raw = mv_s.get("drive_limits")
+            if dl_raw is not None:
+                if not isinstance(dl_raw, Mapping):
+                    raise ValueError(f"mv.{mv_id}.drive_limits must be a mapping, got {dl_raw!r}")
+                for req_dl in ("lo", "hi", "max_delta", "unit"):
+                    if req_dl not in dl_raw:
+                        raise ValueError(f"mv.{mv_id}.drive_limits missing required key {req_dl!r}")
+                d_lo_v = float(dl_raw["lo"])
+                d_hi_v = float(dl_raw["hi"])
+                d_md_v = float(dl_raw["max_delta"])
+                if not (math.isfinite(d_lo_v) and math.isfinite(d_hi_v) and d_lo_v <= d_hi_v and math.isfinite(d_md_v) and d_md_v > 0.0):
+                    raise ValueError(f"mv.{mv_id}.drive_limits contains invalid numeric bounds: {dl_raw!r}")
             self._mv_port_caps[mv_id] = _resolve_mv_port_capability(mv_id, mv_s)
 
         self.links_raw: list[dict[str, Any]] = [dict(x) for x in (point_table.get("links") or ())]
@@ -1090,6 +1128,10 @@ class ControlV1Session:
         self._last_advisory_model_action: dict[str, float] = {}
         self._last_advisory_proposed: dict[str, float] = {}
         self._last_advisory_decision_id: dict[str, str] = {}
+        self._last_advisory_status: dict[str, str] = {}
+        self._sent_req_timestamps: dict[str, dict[str, datetime]] = {}
+        self._last_write_allowed: dict[str, bool] = {}
+        self._last_write_regrant_at: dict[str, datetime] = {}
         self._last_infer_meta: Optional[dict[str, Any]] = None
         self._last_spec_enc: Optional[list[list[float]]] = None
         self._last_mv_states: dict[str, dict[str, Any]] = {}
@@ -1176,6 +1218,10 @@ class ControlV1Session:
         self._last_advisory_model_action.clear()
         self._last_advisory_proposed.clear()
         self._last_advisory_decision_id.clear()
+        self._last_advisory_status.clear()
+        self._sent_req_timestamps.clear()
+        self._last_write_allowed.clear()
+        self._last_write_regrant_at.clear()
         self._last_infer_meta = None
         self._last_spec_enc = None
         self._last_mv_states.clear()
@@ -1609,8 +1655,19 @@ class ControlV1Session:
                     sv = float(sent_rec.value)
                     if math.isfinite(sv):
                         sent_val = sv
+                        if sent_rec.request_id is not None:
+                            self._sent_req_timestamps.setdefault(mid, {})[sent_rec.request_id] = sent_rec.sampled_at
                 except (TypeError, ValueError):
                     sent_val = None
+            sent_is_step_fresh = bool(
+                sent_val is not None
+                and sent_rec is not None
+                and (
+                    self._prev_as_of is None
+                    or sent_rec.available_at > self._prev_as_of
+                    or sent_rec.sampled_at > self._prev_as_of
+                )
+            )
 
             # Per-port feedback provenance & independent channel resolution (#554):
             # Strictly separates `inner_loop_pv`, `setpoint_channel_readback`, `valve_position`,
@@ -1950,9 +2007,13 @@ class ControlV1Session:
                     _tighten_expiry(wa_rec, wa_max_age)
                     parsed_wa = _parse_strict_bool(wa_rec.value)
                     if parsed_wa is True:
+                        if self._last_write_allowed.get(mid) is False:
+                            self._last_write_regrant_at[mid] = wa_rec.sampled_at
+                        self._last_write_allowed[mid] = True
                         write_ok = True
                         auth_reason = None
                     elif parsed_wa is False:
+                        self._last_write_allowed[mid] = False
                         write_ok = False
                         perm_status = "revoked"
                         auth_reason = "write_not_allowed"
@@ -2045,22 +2106,64 @@ class ControlV1Session:
                         else:
                             allow_down = False
 
-            # Strict ack verification (#554 edge case 2): freshness, quality, sent ordering, request_id parity.
+            # Strict ack verification (#554 edge case 2 + #558 pipelined transport & auth-epoch recovery):
+            # freshness, quality, sent ordering, request_id parity.
             ack_configured = bool(ms.get("ack") or ms.get("ack_required"))
+            delay_ticks_m = int(ms.get("delay_ticks", 0) or 0)
             ack_rec = snap.get(f"{mid}.ack")
+            regrant_at = self._last_write_regrant_at.get(mid)
+            ack_superseded_by_regrant = bool(
+                (not ack_configured)
+                and ack_rec is not None
+                and regrant_at is not None
+                and ack_rec.sampled_at < regrant_at
+            )
             ack_mode: str = "unconfigured_degraded"
-            if ack_rec is not None:
+            if ack_rec is not None and not ack_superseded_by_regrant:
                 ack_mode = "verified"
                 ack_fresh, _, ack_f_reason = self._is_good_fresh(ack_rec, t_now, ack_max_age)
+                ack_str = str(ack_rec.value).strip().lower()
                 if not ack_fresh:
-                    ack_ok = False
-                    ack_reason: Optional[str] = f"ack_{ack_f_reason}"
+                    event_driven_transport = bool(
+                        (not ack_configured)
+                        and (
+                            str(ms.get("zero_delta_policy", "")) == "no_send"
+                            or int(ms.get("period_ticks", 1) or 1) > 1
+                        )
+                    )
+                    if (
+                        event_driven_transport
+                        and ack_f_reason == "stale"
+                        and ack_rec.quality == "good"
+                        and ack_str in ("accepted", "partial", "1", "true")
+                        and ack_rec.request_id is not None
+                        and ack_rec.request_id in self._sent_req_timestamps.get(mid, {})
+                        and (sent_rec is None or sent_rec.sampled_at <= ack_rec.sampled_at)
+                    ):
+                        # Event-driven settlement receipt from an earlier settled request_id while holding steady
+                        ack_ok = True
+                        ack_reason: Optional[str] = None
+                    else:
+                        ack_ok = False
+                        ack_reason = f"ack_{ack_f_reason}"
                 else:
                     _tighten_expiry(ack_rec, ack_max_age)
-                    ack_str = str(ack_rec.value).strip().lower()
                     if ack_str not in ("accepted", "partial", "1", "true"):
                         ack_ok = False
                         ack_reason = f"ack_{ack_str}"
+                    elif (
+                        delay_ticks_m > 0
+                        and ack_rec.request_id is not None
+                        and ack_rec.request_id in self._sent_req_timestamps.get(mid, {})
+                    ):
+                        # Pipelined transport settlement matching a previously transmitted request_id
+                        sent_ts_match = self._sent_req_timestamps[mid][ack_rec.request_id]
+                        if ack_rec.sampled_at < sent_ts_match:
+                            ack_ok = False
+                            ack_reason = "ack_older_than_sent"
+                        else:
+                            ack_ok = True
+                            ack_reason = None
                     elif sent_rec is not None and ack_rec.sampled_at < sent_rec.sampled_at:
                         ack_ok = False
                         ack_reason = "ack_older_than_sent"
@@ -2141,7 +2244,7 @@ class ControlV1Session:
             # 3) Proxy delta `(applied[t] - applied[t-1]) / step` (explicitly distinguished from `sent`)
             # 4) Unknown (`0.0`) — NEVER feeds unexecuted shadow/replay suggestions!
             prev_q = self._prev_applied.get(mid)
-            if sent_val is not None and prev_q is not None and ch.step > 0.0:
+            if sent_is_step_fresh and sent_val is not None and prev_q is not None and ch.step > 0.0:
                 req_eff = max(-1.0, min(1.0, (sent_val - prev_q) / ch.step))
                 req_source = "sent"
             elif (
@@ -2154,6 +2257,14 @@ class ControlV1Session:
                 and abs(base_val - self._last_advisory_proposed[mid]) <= max(1e-5, 0.05 * ch.step)
             ):
                 req_eff = self._last_advisory_move[mid]
+                req_source = "advisory_confirmed_clipped"
+            elif (
+                allow_advisory_memory
+                and self.decision_mode == "advisory"
+                and delay_ticks_m > 0
+                and self._last_advisory_status.get(mid) in ("hold", "unavailable")
+            ):
+                req_eff = 0.0
                 req_source = "advisory_confirmed_clipped"
             elif prev_q is not None and base_val is not None and ch.step > 0.0:
                 req_eff = max(-1.0, min(1.0, (base_val - prev_q) / ch.step))
@@ -2613,6 +2724,9 @@ class ControlV1Session:
 
         for mid, val in new_applied.items():
             self._prev_applied[mid] = val
+        if self.decision_mode == "advisory":
+            for mid, mv_out in moves_out.items():
+                self._last_advisory_status[mid] = str(mv_out["status"])
 
         self._prev_as_of = t_now
         self._decision_seq += 1

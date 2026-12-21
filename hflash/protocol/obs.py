@@ -718,6 +718,22 @@ def apply_permutation(
             "mv_ach_known",
             "mv_prev_ach_known",
             "mv_lim_conflict",
+            "mv_write_auth",
+            "mv_write_window_open",
+            "mv_ach_same_dim",
+            "mv_sp_readback",
+            "mv_sp_readback_known",
+            "mv_prev_sp_readback",
+            "mv_prev_sp_readback_known",
+            "mv_write_point_pos",
+            "mv_write_point_prev_pos",
+            "mv_write_point_lo",
+            "mv_write_point_hi",
+            "mv_write_point_slew",
+            "mv_write_point_slew_nom",
+            "mv_write_point_achieved",
+            "mv_write_point_prev_achieved",
+            "mv_write_point_sp_readback",
         ):
             if opt_k in out and out[opt_k] is not None:
                 out[opt_k] = _gather_last(out[opt_k], mv_perm)
