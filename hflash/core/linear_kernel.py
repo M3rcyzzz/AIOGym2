@@ -274,8 +274,16 @@ def compute_y_true(
     *,
     nd: Optional[int] = None,
     use_non_monotone: Optional[bool] = None,
+    buf: Optional[torch.Tensor] = None,
+    nmv: Optional[int] = None,
 ) -> torch.Tensor:
-    """Map internal CV states `v` and disturbances `d` to true CV values `y_true`."""
+    """Map internal CV states `v` and disturbances `d` to true CV values `y_true`.
+
+    When opt-in `c["dv_sens_delay"]` is present and `buf` is supplied, measured DV rows
+    (`c["dvr"] > 0`) read causally delayed upstream disturbance samples from `buf` so
+    `ProcessBatch` natively expresses upstream DV sensor clock/comm lag without altering
+    any default/frozen pack (`dv_sens_delay` absent => bit-exact existing path).
+    """
     nd_eff = (d.shape[1] // 2) if nd is None else int(nd)
     ck = None if use_non_monotone is False else c.get("curve_kind")
     y = apply_output_curve(
@@ -286,7 +294,14 @@ def compute_y_true(
         wc=P.get("wc", c.get("wc")),
     )
     if nd_eff > 0 and d.shape[1] >= nd_eff and "dvsel" in c:
-        dv_vals = torch.gather(d[:, :nd_eff], 1, c["dvsel"].clamp(0, nd_eff - 1))
+        if buf is not None and "dv_sens_delay" in c:
+            d_lag = c["dv_sens_delay"].to(device=buf.device, dtype=torch.long).clamp(0, buf.shape[1] - 1)
+            nmv_eff = (buf.shape[2] - d.shape[1]) if nmv is None else int(nmv)
+            d_col = (nmv_eff + c["dvsel"].clamp(0, nd_eff - 1)).clamp(0, buf.shape[2] - 1)
+            b_idx = torch.arange(buf.shape[0], device=buf.device)[:, None].expand_as(d_lag)
+            dv_vals = buf[b_idx, d_lag, d_col].to(dtype=y.dtype, device=y.device)
+        else:
+            dv_vals = torch.gather(d[:, :nd_eff], 1, c["dvsel"].clamp(0, nd_eff - 1))
         y = torch.where(c["dvr"] > 0, dv_vals, y)
     return y * c["rowm"]
 
@@ -560,8 +575,7 @@ def step_linear(
         if cap is not None:
             cap_on = cap.active_at(k)
             nar = cap_on & cap.narrow_lim[:, None]
-            if bool(nar.any()):
-                ulo_eff, uhi_eff, _conflict = command_bounds(ulo_eff, uhi_eff, cap, nar, nar)
+            ulo_eff, uhi_eff, _conflict = command_bounds(ulo_eff, uhi_eff, cap, nar, nar)
         uc = u0 + a_safe * sl_eff * mvm
         ut = torch.minimum(torch.maximum(uc, ulo_eff), uhi_eff)
         u = u0 + torch.minimum(torch.maximum(ut - u0, -sl_eff), sl_eff) * mvm
@@ -677,7 +691,7 @@ def step_linear(
         v = v.clamp(-60.0, 60.0).nan_to_num(0.0, 0.0, 0.0)
         sr, si, l1, l2, fl = (x.nan_to_num(0.0, 0.0, 0.0) for x in (sr, si, l1, l2, fl))
 
-        yt = compute_y_true(v, P, d, c, nd=nd, use_non_monotone=batch._has_non_monotone)
+        yt = compute_y_true(v, P, d, c, nd=nd, use_non_monotone=batch._has_non_monotone, buf=buf, nmv=nmv)
         if "trip_lo" in c and "trip_hi" in c:
             syn_trip = ((c["rowm"] > 0) & ((yt < c["trip_lo"]) | (yt > c["trip_hi"]))).any(dim=-1)
             trip = trip | syn_trip

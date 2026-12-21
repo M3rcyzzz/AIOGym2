@@ -93,6 +93,7 @@ class M4Config:
     cross_loop: str = "none"
     work_order_input: bool = False
     bound_active_input: bool = False
+    rel_cv_encode: bool = False
 
     def __post_init__(self) -> None:
         if self.size not in SIZES:
@@ -120,6 +121,8 @@ class M4Config:
             raise ValueError(f"work_order_input must be a bool, got {self.work_order_input!r}")
         if not isinstance(self.bound_active_input, bool):
             raise ValueError(f"bound_active_input must be a bool, got {self.bound_active_input!r}")
+        if not isinstance(self.rel_cv_encode, bool):
+            raise ValueError(f"rel_cv_encode must be a bool, got {self.rel_cv_encode!r}")
         if not (
             math.isfinite(self.deadband)
             and 0.0 <= self.deadband < 0.8
@@ -214,6 +217,13 @@ class M4Config:
             bound_active_input = raw_ba
         else:
             raise ValueError(f"bound_active_input must be a bool, got {raw_ba!r}")
+        raw_rce = data.get("rel_cv_encode", False)
+        if raw_rce is None:
+            rel_cv_encode = False
+        elif isinstance(raw_rce, bool):
+            rel_cv_encode = raw_rce
+        else:
+            raise ValueError(f"rel_cv_encode must be a bool, got {raw_rce!r}")
         return cls(
             size=str(data.get("size", cls.size)),
             window=int(data.get("window", cls.window)),
@@ -229,6 +239,7 @@ class M4Config:
             cross_loop=cross_loop,
             work_order_input=work_order_input,
             bound_active_input=bound_active_input,
+            rel_cv_encode=rel_cv_encode,
         )
 
 
@@ -475,6 +486,8 @@ class DirectPolicy(nn.Module):
         device: torch.device,
         archive_age_s: Optional[torch.Tensor],
         archive_valid: Optional[torch.Tensor],
+        *,
+        validate_archive_meta: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Resolve per-chunk physical elapsed seconds `(B, K)`, validity `(B, K)`, and `age_feat (B, K, 2)`."""
         dt_f = dt.to(device=device, dtype=torch.float32)
@@ -486,8 +499,11 @@ class DirectPolicy(nn.Module):
                 age_s = age_s[None].expand(b, -1)
             if age_s.shape != (b, k):
                 raise ValueError(f"Expected archive_age_s shape {(b, k)}, got {tuple(age_s.shape)}")
-            if not torch.isfinite(age_s).all() or bool((age_s < 0.0).any().item()):
-                raise ValueError("archive_age_s must be finite and non-negative")
+            if validate_archive_meta:
+                if not torch.isfinite(age_s).all() or bool((age_s < 0.0).any().item()):
+                    raise ValueError("archive_age_s must be finite and non-negative")
+            else:
+                age_s = age_s.clamp_min(0.0)
 
         if archive_valid is None:
             valid = torch.ones((b, k), device=device, dtype=torch.float32)
@@ -497,7 +513,7 @@ class DirectPolicy(nn.Module):
                 valid = valid[None].expand(b, -1)
             if valid.shape != (b, k):
                 raise ValueError(f"Expected archive_valid shape {(b, k)}, got {tuple(valid.shape)}")
-            if not torch.isfinite(valid).all():
+            if validate_archive_meta and not torch.isfinite(valid).all():
                 raise ValueError("archive_valid must be finite")
             valid = (valid > 0.5).float()
 
@@ -520,6 +536,7 @@ class DirectPolicy(nn.Module):
         archive_age_s: Optional[torch.Tensor] = None,
         archive_valid: Optional[torch.Tensor] = None,
         archive_order_override: Optional[str] = None,
+        validate_archive_meta: bool = True,
     ) -> tuple[torch.Tensor, ...]:
         """Compute slow context `(xc, xm, ec, em[, em_dv])` combining recent history and optional archive."""
         xc, xm, gate = self.encode(hist, dt, prior)
@@ -545,7 +562,13 @@ class DirectPolicy(nn.Module):
                 ac_type = hist.device.type if hist.device.type in ("cuda", "cpu", "xpu", "hpu", "mps") else "cpu"
                 with torch.autocast(ac_type, enabled=False):
                     age_s, valid, age_feat = self._resolve_archive_meta(
-                        b, k, dt, gate.device, archive_age_s, archive_valid
+                        b,
+                        k,
+                        dt,
+                        gate.device,
+                        archive_age_s,
+                        archive_valid,
+                        validate_archive_meta=validate_archive_meta,
                     )
                     has_valid = (valid.sum(dim=1) > 0.5)[:, None, None, None]
                     v_mask = valid[:, :, None, None, None]
@@ -683,12 +706,34 @@ class DirectPolicy(nn.Module):
         if hist.shape != (b, w + 1, n, F_REC):
             raise ValueError(f"Expected hist shape {(b, w + 1, n, F_REC)}, got {tuple(hist.shape)}")
         z = hist[:, 1:]
-        val = hist[..., 0]
-        diff = val.diff(dim=1) * hist[:, 1:, :, 1] * hist[:, :-1, :, 1]
-        raw = torch.cat(
-            (z[..., :2], torch.log1p(z[..., 2:3].clamp_min(0.0)), z[..., 3:], diff[..., None]),
-            dim=-1,
-        )
+        if self.cfg.rel_cv_encode:
+            # Causal window-end reference centering + instantaneous tracking error for CV channels:
+            # eliminates ±16 clamping blindness across large grade shifts while preserving exact diff
+            # and leaving MV channels untouched.
+            ref_anchor = z[:, -1:, :c, 3]
+            val_cv_full = hist[..., :c, 0] - ref_anchor
+            val_rel = torch.cat((val_cv_full[:, 1:], z[:, :, c:, 0]), dim=-1)
+            ref_rel = torch.cat((z[:, :, :c, 3] - z[:, :, :c, 0], z[:, :, c:, 3]), dim=-1)
+            val_full = torch.cat((val_cv_full, hist[..., c:, 0]), dim=-1)
+            diff = val_full.diff(dim=1) * hist[:, 1:, :, 1] * hist[:, :-1, :, 1]
+            raw = torch.cat(
+                (
+                    val_rel[..., None],
+                    z[..., 1:2],
+                    torch.log1p(z[..., 2:3].clamp_min(0.0)),
+                    ref_rel[..., None],
+                    z[..., 4:],
+                    diff[..., None],
+                ),
+                dim=-1,
+            )
+        else:
+            val = hist[..., 0]
+            diff = val.diff(dim=1) * hist[:, 1:, :, 1] * hist[:, :-1, :, 1]
+            raw = torch.cat(
+                (z[..., :2], torch.log1p(z[..., 2:3].clamp_min(0.0)), z[..., 3:], diff[..., None]),
+                dim=-1,
+            )
         patches = raw.transpose(1, 2).reshape(b * n, w // self.cfg.patch, -1)
         add = torch.cat((self.role[0].expand(b, c, -1), self.role[1].expand(b, m, -1)), dim=1)
         add = add + self.clock(torch.log(dt[:, None].to(hist.dtype).clamp_min(1e-4)))[:, None]
@@ -814,6 +859,7 @@ class DirectPolicy(nn.Module):
         archive_age_s: Optional[torch.Tensor] = None,
         archive_valid: Optional[torch.Tensor] = None,
         archive_order_override: Optional[str] = None,
+        validate_archive_meta: bool = True,
     ) -> torch.Tensor:
         old = self.archive_edges(archive, dt, prior) if archive is not None else None
         return self.act(
@@ -825,6 +871,7 @@ class DirectPolicy(nn.Module):
                 archive_age_s=archive_age_s,
                 archive_valid=archive_valid,
                 archive_order_override=archive_order_override,
+                validate_archive_meta=validate_archive_meta,
             ),
             fast,
         )

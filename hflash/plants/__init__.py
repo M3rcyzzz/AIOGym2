@@ -9,6 +9,16 @@ from hflash.plants.compositional import (
     TRAIN_NET_TOPOLOGIES,
     TRAIN_NET_Z,
 )
+from hflash.plants.compositional_mech import (
+    COMPOSITIONAL_MECH_FAMILIES,
+    COMPOSITIONAL_MECH_TOPOLOGIES,
+    COMPOSITIONAL_OOD_TOPOLOGIES,
+    COMPOSITIONAL_TRAIN_TOPOLOGIES,
+    COMPOSITIONAL_TRAIN_Z,
+    build_compositional_batch,
+    build_compositional_plant,
+    compositional_mech_dims,
+)
 from hflash.plants.contrib_suite import CONTRIB_META, CONTRIB_PLANTS, LICENSE_NOTICE
 from hflash.plants.core_suite import CORE_META, CORE_PLANTS, HELDOUT_CORE, LARGE_CORE, POOL_CORE
 from hflash.plants.mech_builder import build_mech, freeze_mech, next_mech_window, plant_fingerprint, thaw_mech
@@ -54,6 +64,11 @@ __all__ = [
     "AUXILIARY_ARENA_FAMILIES",
     "COMPOSITIONAL_CLASSES",
     "COMPOSITIONAL_FAMILIES",
+    "COMPOSITIONAL_MECH_FAMILIES",
+    "COMPOSITIONAL_MECH_TOPOLOGIES",
+    "COMPOSITIONAL_OOD_TOPOLOGIES",
+    "COMPOSITIONAL_TRAIN_TOPOLOGIES",
+    "COMPOSITIONAL_TRAIN_Z",
     "CONTRIB_META",
     "CONTRIB_PLANTS",
     "CORE_META",
@@ -91,11 +106,14 @@ __all__ = [
     "VAL_SLICES_V2",
     "Menu",
     "build",
+    "build_compositional_batch",
+    "build_compositional_plant",
     "build_mech",
     "build_val_slices_v2",
     "check_constrained_or_parked",
     "check_operating_point",
     "check_ramp_path",
+    "compositional_mech_dims",
     "concat_batches",
     "freeze_mech",
     "get_plant",
