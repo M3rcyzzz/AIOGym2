@@ -19,7 +19,17 @@ from aio.m4.rl import roll, shared_update
 from aio.m4.train import audit_training_plan, parse_args
 from hflash.bench.audit import conform, conform_auxiliary_arenas
 from hflash.core.step import observe, reset, step
-from hflash.plants.compositional_mech import COMPOSITIONAL_TRAIN_TOPOLOGIES, build_compositional_batch
+from hflash.plants.compositional_mech import (
+    COMPOSITIONAL_MECH_TOPOLOGIES,
+    COMPOSITIONAL_TRAIN_TOPOLOGIES,
+    COMPOSITIONAL_TRAIN_Z,
+    CONSERVATION_SPECS,
+    _topology_edges,
+    audit_compositional_topology_uniqueness,
+    build_compositional_batch,
+    build_compositional_plant,
+    canonical_graph_signature,
+)
 from hflash.plants.prior import build as build_prior
 
 
@@ -224,4 +234,151 @@ def test_rel_cv_encode_shift_invariance_and_controller_parity() -> None:
     with torch.no_grad():
         e2 = net.encode(seq_err, dt_t, pr_t)[0]
     assert float((e2 - e1).abs().max().item()) > 0.1
+
+
+def test_quality_inv_exact_species_mass_conservation_and_conservation_specs() -> None:
+    """Verify #558 exact internal species-mass conservation in quality_inv, 100% steady-state, and conservation specs."""
+    from hflash.engine.solver import Mech
+
+    # 1. Exact #558 point H=(40, 64), C=(0.48, 0.76): line vs islands under identical nominal external feeds.
+    p_line = build_compositional_plant("quality_inv", 2, "line")
+    p_isl = build_compositional_plant("quality_inv", 2, "islands")
+    m_line = Mech([p_line], n=1, dtype=torch.float64)
+    m_isl = Mech([p_isl], n=1, dtype=torch.float64)
+    x = m_line.x0.clone()
+    x[0, 1], x[0, 2] = 40.0, 64.0
+    x[0, 3], x[0, 4] = 0.48, 0.76
+    f_line = m_line.f(x, m_line.wnom, m_line.pnom)[0]
+    f_isl = m_isl.f(x, m_isl.wnom, m_isl.pnom)[0]
+
+    dH_line = float((f_line[1] + f_line[2]).item())
+    dH_isl = float((f_isl[1] + f_isl[2]).item())
+    dHC_line = float(((x[0, 1] * f_line[3] + x[0, 3] * f_line[1]) + (x[0, 2] * f_line[4] + x[0, 4] * f_line[2])).item())
+    dHC_isl = float(((x[0, 1] * f_isl[3] + x[0, 3] * f_isl[1]) + (x[0, 2] * f_isl[4] + x[0, 4] * f_isl[2])).item())
+    assert abs(dH_line - dH_isl) < 1e-10, f"Internal inventory drift: {dH_line - dH_isl}"
+    assert abs(dHC_line - dHC_isl) < 1e-10, f"Internal species-mass drift: {dHC_line - dHC_isl}"
+
+    # 2. Random (H, C) states across z=2..5 and all 5 topologies conserve both H and H*C to machine precision.
+    g = torch.Generator().manual_seed(55801)
+    for z in (2, 3, 4, 5):
+        for topo in COMPOSITIONAL_MECH_TOPOLOGIES:
+            p = build_compositional_plant("quality_inv", z, topo)
+            M = Mech([p], n=8, dtype=torch.float64)
+            xr = M.x0.clone()
+            xr[:, 1 : 1 + z] = 12.0 + 76.0 * torch.rand(8, z, generator=g, dtype=torch.float64)
+            xr[:, 1 + z : 1 + 2 * z] = 0.14 + 0.78 * torch.rand(8, z, generator=g, dtype=torch.float64)
+            f = M.f(xr, M.wnom, M.pnom)
+            H = xr[:, 1 : 1 + z]
+            C = xr[:, 1 + z : 1 + 2 * z]
+            dH = f[:, 1 : 1 + z]
+            dC = f[:, 1 + z : 1 + 2 * z]
+            u_draw = M.wnom[:, 0:1]
+            u_hi = M.wnom[:, 1 : 1 + z]
+            u_lo = M.wnom[:, 1 + z : 1 + 2 * z]
+            c_feed = M.wnom[:, 1 + 2 * z : 2 + 2 * z]
+            d_pull = M.wnom[:, 2 + 2 * z : 3 + 2 * z]
+            k_mix = M.pnom[:, 0:1]
+            f_hi = k_mix * 1.25 * u_hi
+            f_lo = k_mix * 1.25 * u_lo
+            f_in = f_hi + f_lo
+            f_out = d_pull * (0.88 + 0.52 * u_draw) * (0.85 + 0.003 * H)
+            c_in = (f_hi * 0.95 + f_lo * c_feed) / torch.clamp_min(f_in, 0.15)
+            q_in = 5.2 * f_in
+            q_out = 5.2 * f_out
+            q_trim = 0.03 * (H - 52.0)
+            err_h = float((dH.sum(dim=1) - (q_in - q_out - q_trim).sum(dim=1)).abs().max().item())
+            err_hc = float(((H * dC + C * dH).sum(dim=1) - (q_in * c_in - (q_out + q_trim) * C).sum(dim=1)).abs().max().item())
+            assert err_h < 1e-10, f"quality_inv z={z} {topo} inventory residual {err_h}"
+            assert err_hc < 1e-10, f"quality_inv z={z} {topo} species residual {err_hc}"
+
+    # 3. All 5 compositional families pass 100/100 nominal steady-state checks and carry non-empty conservation_spec.
+    assert set(CONSERVATION_SPECS.keys()) == set(COMPOSITIONAL_MECH_FAMILIES)
+    ss_total = 0
+    for fam in COMPOSITIONAL_MECH_FAMILIES:
+        spec = CONSERVATION_SPECS[fam]
+        assert spec["family"] == fam
+        assert len(spec["conserved_quantities"]) >= 1
+        assert len(spec["approximations"]) >= 1
+        for z in (2, 3, 4, 5):
+            for topo in COMPOSITIONAL_MECH_TOPOLOGIES:
+                p = build_compositional_plant(fam, z, topo)
+                assert p.meta["conservation_spec"]["conserved_quantities"] == spec["conserved_quantities"]
+                assert p.meta["conservation_spec"]["approximations"] == spec["approximations"]
+                M = Mech([p], n=1, dtype=torch.float64)
+                _, _, ok = M.steady(M.wnom, M.pnom)
+                assert bool(ok.all()), f"Steady-state failed for {fam} z={z} topo={topo}"
+                ss_total += 1
+        b_meta = build_compositional_batch(2, fam, n_zones=3, topology="line", seed=558)
+        assert b_meta.meta["conservation_spec"]["family"] == fam
+        assert b_meta.meta["compositional_mech"]["conservation_spec"]["family"] == fam
+    assert ss_total == 100
+
+    # 4. quality_inv retains full operating-point diversity on both z=3 line and z=5 tree.
+    for z, topo in ((3, "line"), (5, "tree")):
+        bq = build_compositional_batch(16, "quality_inv", n_zones=z, topology=topo, seed=42)
+        ux0 = torch.unique(torch.round(bq.start["mx"] * 1e3), dim=0).shape[0]
+        assert ux0 >= 14, f"quality_inv z={z} {topo} diversity collapsed to {ux0}/16"
+
+
+def test_compositional_topology_isomorphism_audit_and_true_branched_tree() -> None:
+    """Verify #558 canonical graph isomorphism audit, z=4 tree == line detection, and z>=5 branched tree uniqueness."""
+    import itertools
+
+    # 1. Exact canonical signature matches brute-force permutation minimization & is relabeling-invariant.
+    for z in (2, 3, 4, 5):
+        for topo in COMPOSITIONAL_MECH_TOPOLOGIES:
+            edges = _topology_edges(z, topo)
+            sig = canonical_graph_signature(z, edges)
+            norm = sorted({(min(u, v), max(u, v)) for u, v in edges})
+            bf = min(
+                tuple(sorted((min(p[u], p[v]), max(p[u], p[v])) for u, v in norm))
+                for p in itertools.permutations(range(z))
+            )
+            assert sig == bf
+            # Relabel with a cyclic shift and reversed edge tuples -> identical canonical signature.
+            shifted = [((v + 1) % z, (u + 1) % z) for u, v in edges]
+            assert canonical_graph_signature(z, shifted) == sig
+
+    # 2. Default audit detects z=4 tree == line AND confirms z=5 tree is strictly distinct from line/ring/star/islands.
+    audit = audit_compositional_topology_uniqueness()
+    assert audit["total_named_configs"] == 100
+    assert audit["total_unique_graphs"] == 70
+    assert any(c["z"] == 4 and c["topology"] == "tree" and c["isomorphic_to"] == "line" for c in audit["tree_collisions"])
+    assert not any(c["z"] == 5 for c in audit["tree_collisions"])
+    assert audit["z5_tree_unique"] is True
+
+    z5_sigs = audit["by_z"][5]["signatures"]
+    assert z5_sigs["tree"] not in {z5_sigs["line"], z5_sigs["ring"], z5_sigs["star"], z5_sigs["islands"]}
+    assert audit["by_z"][5]["degree_sequences"]["tree"] == (3, 2, 1, 1, 1)
+    assert audit["by_z"][5]["unique_count"] == 5
+
+    # 3. Train-grid audit reproduces #558 exact count: 60 named configs -> 45 unique unlabeled graphs (12 -> 9 per family).
+    audit_train = audit_compositional_topology_uniqueness(
+        z_values=COMPOSITIONAL_TRAIN_Z,
+        topologies=COMPOSITIONAL_TRAIN_TOPOLOGIES,
+    )
+    assert audit_train["total_named_configs"] == 60
+    assert audit_train["total_unique_graphs"] == 45
+    assert audit_train["named_configs_per_family"] == 12
+    assert audit_train["unique_graphs_per_family"] == 9
+
+    # 4. z=4 tree remains valid when requested while truthfully marking isomorphic_to="line" in metadata;
+    #    z=5, 6, 7 tree is a true non-path, non-star branched tree (max degree in 3..z-2, zero collisions).
+    p4_tree = build_compositional_plant("thermal", 4, "tree")
+    p4_line = build_compositional_plant("thermal", 4, "line")
+    assert p4_tree.meta["canonical_signature"] == p4_line.meta["canonical_signature"]
+    assert p4_tree.meta["isomorphic_to"] == "line"
+    b4_tree = build_compositional_batch(2, "thermal", n_zones=4, topology="tree", seed=7)
+    assert b4_tree.meta["compositional_mech"]["isomorphic_to"] == "line"
+
+    audit_hi = audit_compositional_topology_uniqueness(z_values=(5, 6, 7))
+    assert audit_hi["tree_collisions"] == []
+    for z in (5, 6, 7):
+        assert audit_hi["by_z"][z]["unique_count"] == 5
+        deg_tree = audit_hi["by_z"][z]["degree_sequences"]["tree"]
+        assert 3 <= max(deg_tree) <= z - 2
+        p_t = build_compositional_plant("quality_inv", z, "tree")
+        assert p_t.meta["isomorphic_to"] is None
+        assert p_t.meta["is_unique_topology"] is True
+
 

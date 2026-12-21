@@ -163,6 +163,7 @@ def test_obs_contract_v1_checkpoint_lock_and_capabilities(tmp_path: Path) -> Non
     assert c_dict["max_archive_k"] == 2
     assert c_dict["refresh_every"] == 8
     assert c_dict["rel_cv_encode"] is True
+    assert c_dict["prev_req_semantics"] == "sent_clipped_norm_delta"
     assert c_dict["supports_dynamic_cv_limits"] is True
 
     # Structural mismatch vs policy cfg MUST fail loudly (never silently accept mismatched contract).
@@ -189,6 +190,9 @@ def test_obs_contract_v1_checkpoint_lock_and_capabilities(tmp_path: Path) -> Non
     assert caps["max_archive_k"] == 2
     assert caps["refresh_every"] == 8
     assert caps["supports_dynamic_cv_limits"] is True
+    assert caps["prev_req_semantics"] == "sent_clipped_norm_delta"
+    assert caps["backfill_grid_rule"] == "explicit_timestamps_or_t_now_anchored_period"
+    assert set(caps["req_sources"]) == {"sent", "advisory_confirmed_clipped", "applied_delta_proxy", "unknown"}
     assert set(caps["ack_verification_modes"]) == {"verified", "unconfigured_degraded"}
     assert caps["obs_contract"] == c_dict
     assert isinstance(sess.capabilities, ControlV1Capabilities)
@@ -758,7 +762,8 @@ def run_plant_delivery_parity(
     st_hold = st0.clone()
     zero_a = torch.zeros((1, batch.nmv), dtype=sim_dtype)
 
-    # 1. Exact zero-delta causal prefix (`prefix_steps` ticks).
+    # 1. Exact zero-delta causal prefix (`prefix_steps` ticks), freezing exact replay timestamps.
+    prefix_timestamps: list[datetime] = []
     for k in range(prefix_steps):
         on = hflash_observe(batch, st_n, k, units="normalized", unpaired=False)
         op = hflash_observe(batch, st_p, k, units="physical", unpaired=False)
@@ -766,11 +771,13 @@ def run_plant_delivery_parity(
         ctl_norm.observe_external_step(on, zero_a)
         ctl_phys.observe_external_step(op, zero_a)
         tk = t0 + timedelta(seconds=k * dt_s)
+        prefix_timestamps.append(tk)
         sess_v1.ingest(_obs_phys_to_v1_events(op_v1, spec_p, tk))
         st_n, _ = hflash_step(batch, st_n, zero_a, k, calm=True)
         st_p, _ = hflash_step(batch, st_p, zero_a, k, calm=True)
         st_v1, _ = hflash_step(batch, st_v1, zero_a, k, calm=True)
         st_hold, _ = hflash_step(batch, st_hold, zero_a, k, calm=True)
+    sess_v1.register_decision_timestamps(prefix_timestamps)
 
     # 2. Takeover horizon (`takeover_steps` ticks).
     max_feat_diff_np = 0.0
@@ -1073,6 +1080,683 @@ def generate_delivery_parity_report(out_path: Optional[Path] = None) -> dict[str
     if out_path is not None:
         out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     return report
+
+
+# ---------------------------------------------------------------------------
+# 5. Finding 5 — Dual-Loop Shared-Supply 4-Wiring Physical Replay Parity
+# ---------------------------------------------------------------------------
+DUAL_LOOP_WIRINGS: tuple[tuple[str, str], ...] = (
+    ("direct", "direct"),
+    ("pid_sp", "pid_sp"),
+    ("direct", "pid_sp"),
+    ("pid_sp", "direct"),
+)
+EXECUTION_FIDELITIES: tuple[str, ...] = ("real_inner_loop", "approx_first_order", "role_label_only")
+
+
+def _wiring_label(wiring: tuple[str, str]) -> str:
+    return f"{wiring[0]}/{wiring[1]}"
+
+
+def _dual_loop_disturbance_schedule(tick: int) -> dict[str, Any]:
+    """Deterministic physical timeline shared identically across all 4 wirings."""
+    t_amb = 25.0 + (4.0 if 6 <= tick < 18 else (-3.0 if 18 <= tick < 30 else 1.0))
+    d_a = -0.18 if 8 <= tick < 22 else (0.12 if 26 <= tick < 34 else 0.0)
+    d_b = 0.14 if 10 <= tick < 24 else (-0.16 if 24 <= tick < 36 else 0.0)
+    # Shared supply header curtailment during ticks 12..19 exposes hydraulic interaction & anti-windup!
+    supply_cap = 42.0 if 12 <= tick < 20 else 65.0
+    # Loop B authority revoked during ticks 20..25 and restored cleanly at tick 26..39!
+    auth_a = True
+    auth_b = not (20 <= tick < 26)
+    return dict(
+        t_amb=t_amb,
+        d_a=d_a,
+        d_b=d_b,
+        supply_cap=supply_cap,
+        auth_a=auth_a,
+        auth_b=auth_b,
+    )
+
+
+class DualLoopSharedSupplyPlant:
+    """Self-contained physical 2-zone shared-supply header plant supporting all 4 (`direct`/`pid_sp`) wirings.
+
+    Physics (identical core across all 4 wirings):
+      - 2 coupled thermal zones (`zone_a`, `zone_b`, targets 75.0°C & 70.0°C) fed from one shared
+        hot-utility supply header with hard flow capacity `supply_cap(t)` (t/h).
+      - Exact supply header mass balance at every sub-step:
+          `F_dem_i = K_v_i * v_i`,  `F_header = min(F_dem_a + F_dem_b, supply_cap)`,
+          `F_actual_i = F_dem_i * (F_header / max(F_dem_a + F_dem_b, 1e-12))`.
+      - When wired `"direct"`: supervisory MV writes valve command (`%`) to first-order valve positioner.
+      - When wired `"pid_sp"` with `fidelity="real_inner_loop"`: real sub-stepped inner PI flow controller
+        with back-calculation anti-windup drives the physical valve positioner (`pid_output` in `[0, 100]%`)
+        so `actual = F_actual_i` tracks flow setpoint `applied = SP_i` when unconstrained and exhibits
+        genuine windup-protected saturation gap (`applied - actual > 0`) under supply-header curtailment.
+      - Explicit fidelity tags distinguish `"real_inner_loop"`, `"approx_first_order"`, and `"role_label_only"`.
+    """
+
+    PERIOD_S: float = 10.0
+    SUB_STEPS: int = 10
+    TARGET_A: float = 75.0
+    TARGET_B: float = 70.0
+    TOL: float = 0.5
+    TAU_A: float = 40.0
+    TAU_B: float = 45.0
+    G_A: float = 0.05
+    G_B: float = 0.045
+    C_AB: float = 0.004
+    KV_A: float = 0.60  # t/h per % valve opening
+    KV_B: float = 0.55  # t/h per % valve opening
+    TAU_VALVE: float = 3.0
+    TAU_APPROX_INNER: float = 4.0
+
+    # Inner PI tuning with back-calculation anti-windup
+    PI_KP: float = 2.2
+    PI_KI: float = 0.45
+    PI_KAW: float = 0.8
+
+    def __init__(self, wiring: tuple[str, str], *, execution_fidelity: str = "real_inner_loop") -> None:
+        if wiring not in DUAL_LOOP_WIRINGS:
+            raise ValueError(f"Unsupported wiring={wiring!r}")
+        if execution_fidelity not in EXECUTION_FIDELITIES:
+            raise ValueError(f"Unsupported execution_fidelity={execution_fidelity!r}")
+        self.wiring = wiring
+        self.execution_fidelity = execution_fidelity
+        self.reset()
+
+    def reset(self) -> None:
+        self.t_a: float = self.TARGET_A
+        self.t_b: float = self.TARGET_B
+        # Exact steady-state flows & valve openings at T_a=75, T_b=70, T_amb=25, d=0:
+        f_a0 = ((75.0 - 25.0) / self.TAU_A + self.C_AB * (75.0 - 70.0)) / self.G_A  # 25.4 t/h
+        f_b0 = ((70.0 - 25.0) / self.TAU_B + self.C_AB * (70.0 - 75.0)) / self.G_B  # ~21.7778 t/h
+        self.v_a: float = f_a0 / self.KV_A  # ~42.3333 %
+        self.v_b: float = f_b0 / self.KV_B  # ~39.5960 %
+        self.f_a: float = f_a0
+        self.f_b: float = f_b0
+        self.pi_int: dict[str, float] = {"loop_a": self.v_a, "loop_b": self.v_b}
+        self.pid_out: dict[str, Optional[float]] = {
+            "loop_a": self.v_a if self.wiring[0] == "pid_sp" else None,
+            "loop_b": self.v_b if self.wiring[1] == "pid_sp" else None,
+        }
+        # Applied supervisory bases initialized on each loop's legal engineering grid (`0.1` t/h or `0.5` %):
+        v_a_grid = round(self.v_a * 2.0) / 2.0
+        v_b_grid = round(self.v_b * 2.0) / 2.0
+        f_a_grid = round(f_a0, 1)
+        f_b_grid = round(f_b0, 1)
+        self.applied: dict[str, float] = {
+            "loop_a": f_a_grid if (self.wiring[0] == "pid_sp" and self.execution_fidelity != "role_label_only") else v_a_grid,
+            "loop_b": f_b_grid if (self.wiring[1] == "pid_sp" and self.execution_fidelity != "role_label_only") else v_b_grid,
+        }
+        self.max_balance_err: float = 0.0
+        self.cap_bound_substeps: int = 0
+        self.pi_sat_substeps: int = 0
+
+    def point_table(self) -> dict[str, Any]:
+        mv_tbl: dict[str, dict[str, Any]] = {}
+        for idx, (mid, kind) in enumerate((("loop_a", self.wiring[0]), ("loop_b", self.wiring[1])), start=1):
+            if kind == "pid_sp":
+                if self.execution_fidelity == "role_label_only":
+                    mv_tbl[mid] = {
+                        "kind": "pid_sp",
+                        "command": f"FIC{idx}01.REMOTE_SP",
+                        "applied": f"FIC{idx}01.SP",
+                        "actual": f"FIC{idx}01.PV",
+                        "pid_output": f"FIC{idx}01.OUT_PCT",
+                        "mode": f"FIC{idx}01.MODE",
+                        "write_allowed": f"FIC{idx}01.APC_OK",
+                        "unit": "%",
+                        "range": [0.0, 100.0],
+                        "limits": {"low": 5.0, "high": 95.0},
+                        "max_step": 6.0,
+                        "resolution": 0.5,
+                    }
+                else:
+                    mv_tbl[mid] = {
+                        "kind": "pid_sp",
+                        "command": f"FIC{idx}01.REMOTE_SP",
+                        "applied": f"FIC{idx}01.SP",
+                        "actual": f"FIC{idx}01.PV",
+                        "pid_output": f"FIC{idx}01.OUT_PCT",
+                        "mode": f"FIC{idx}01.MODE",
+                        "write_allowed": f"FIC{idx}01.APC_OK",
+                        "unit": "t/h",
+                        "range": [0.0, 60.0],
+                        "limits": {"low": 5.0, "high": 55.0},
+                        "max_step": 4.0,
+                        "resolution": 0.1,
+                    }
+            else:
+                mv_tbl[mid] = {
+                    "kind": "direct",
+                    "command": f"FV{idx}01.CMD",
+                    "applied": f"FV{idx}01.ACTIVE_CMD",
+                    "actual": f"FV{idx}01.POS",
+                    "mode": f"FV{idx}01.MODE",
+                    "write_allowed": f"FV{idx}01.APC_OK",
+                    "unit": "%",
+                    "range": [0.0, 100.0],
+                    "limits": {"low": 5.0, "high": 95.0},
+                    "max_step": 6.0,
+                    "resolution": 0.5,
+                }
+        return {
+            "version": "aio.control/v1",
+            "id": f"shared_supply_{self.wiring[0]}_{self.wiring[1]}_{self.execution_fidelity}",
+            "revision": "1",
+            "period_s": self.PERIOD_S,
+            "max_age_s": 25.0,
+            "ttl_s": 5.0,
+            "cv": {
+                "zone_a": {
+                    "pv": "TI101.PV",
+                    "unit": "°C",
+                    "range": [40.0, 110.0],
+                    "target": self.TARGET_A,
+                    "tolerance": self.TOL,
+                    "limits": {"low": 50.0, "high": 100.0},
+                    "priority": 1.0,
+                },
+                "zone_b": {
+                    "pv": "TI201.PV",
+                    "unit": "°C",
+                    "range": [40.0, 110.0],
+                    "target": self.TARGET_B,
+                    "tolerance": self.TOL,
+                    "limits": {"low": 50.0, "high": 100.0},
+                    "priority": 1.0,
+                },
+            },
+            "dv": {
+                "ambient_temp": {
+                    "pv": "TI001.PV",
+                    "unit": "°C",
+                    "range": [0.0, 50.0],
+                    "max_age_s": 40.0,
+                }
+            },
+            "mv": mv_tbl,
+            "links": [
+                {"from": "loop_a", "to": "zone_a", "direction": "positive"},
+                {"from": "loop_b", "to": "zone_b", "direction": "positive"},
+            ],
+        }
+
+    def actual_readback(self, mid: str) -> float:
+        idx = 0 if mid == "loop_a" else 1
+        kind = self.wiring[idx]
+        if kind == "pid_sp" and self.execution_fidelity != "role_label_only":
+            return self.f_a if mid == "loop_a" else self.f_b
+        return self.v_a if mid == "loop_a" else self.v_b
+
+    def step(
+        self,
+        tick: int,
+        sent_cmds: Mapping[str, Optional[float]],
+    ) -> dict[str, Any]:
+        """Advance physical plant one supervisory period (`PERIOD_S`) with exact shared-header mass balance."""
+        sched = _dual_loop_disturbance_schedule(tick)
+        auth_map = {"loop_a": sched["auth_a"], "loop_b": sched["auth_b"]}
+        for idx, mid in enumerate(("loop_a", "loop_b")):
+            if auth_map[mid] and sent_cmds.get(mid) is not None:
+                lo_u, hi_u = (5.0, 55.0) if (self.wiring[idx] == "pid_sp" and self.execution_fidelity != "role_label_only") else (5.0, 95.0)
+                self.applied[mid] = max(lo_u, min(hi_u, float(sent_cmds[mid])))  # type: ignore[arg-type]
+
+        dt_sub = self.PERIOD_S / self.SUB_STEPS
+        supply_cap = float(sched["supply_cap"])
+        for _ in range(self.SUB_STEPS):
+            # 1. Compute valve commands according to wiring & execution fidelity.
+            v_cmds: list[float] = []
+            for idx, (mid, v_cur, f_cur, kv) in enumerate(
+                (("loop_a", self.v_a, self.f_a, self.KV_A), ("loop_b", self.v_b, self.f_b, self.KV_B))
+            ):
+                kind = self.wiring[idx]
+                if kind == "pid_sp" and self.execution_fidelity == "real_inner_loop":
+                    err = self.applied[mid] - f_cur
+                    u_unsat = self.PI_KP * err + self.pi_int[mid]
+                    u_sat = max(0.0, min(100.0, u_unsat))
+                    # Back-calculation anti-windup keeps integral bounded during supply curtailment!
+                    self.pi_int[mid] = max(
+                        0.0,
+                        min(100.0, self.pi_int[mid] + (self.PI_KI * err + self.PI_KAW * (u_sat - u_unsat)) * dt_sub),
+                    )
+                    if u_sat >= 99.9 or u_sat <= 0.1:
+                        self.pi_sat_substeps += 1
+                    self.pid_out[mid] = u_sat
+                    v_cmds.append(u_sat)
+                elif kind == "pid_sp" and self.execution_fidelity == "approx_first_order":
+                    # First-order surrogate without real PI anti-windup valve action:
+                    f_target = f_cur + (self.applied[mid] - f_cur) * (dt_sub / self.TAU_APPROX_INNER)
+                    u_eq = max(0.0, min(100.0, f_target / kv))
+                    self.pid_out[mid] = u_eq
+                    v_cmds.append(u_eq)
+                else:
+                    # Direct valve actuator (or `role_label_only` negative control)
+                    u_dir = max(0.0, min(100.0, self.applied[mid]))
+                    if kind == "pid_sp":
+                        self.pid_out[mid] = u_dir
+                    v_cmds.append(u_dir)
+
+            # 2. First-order physical valve positioners.
+            self.v_a = max(0.0, min(100.0, self.v_a + (v_cmds[0] - self.v_a) * (dt_sub / self.TAU_VALVE)))
+            self.v_b = max(0.0, min(100.0, self.v_b + (v_cmds[1] - self.v_b) * (dt_sub / self.TAU_VALVE)))
+
+            # 3. Exact shared supply-header conservation law!
+            f_dem_a = self.KV_A * self.v_a
+            f_dem_b = self.KV_B * self.v_b
+            f_dem_tot = f_dem_a + f_dem_b
+            if f_dem_tot > supply_cap:
+                scale = supply_cap / f_dem_tot
+                self.f_a = f_dem_a * scale
+                self.f_b = f_dem_b * scale
+                self.cap_bound_substeps += 1
+            else:
+                self.f_a = f_dem_a
+                self.f_b = f_dem_b
+            expected_header = min(f_dem_tot, supply_cap)
+            self.max_balance_err = max(self.max_balance_err, abs((self.f_a + self.f_b) - expected_header))
+
+            # 4. Coupled 2-zone thermal dynamics.
+            t_amb = float(sched["t_amb"])
+            dt_a = -(self.t_a - t_amb) / self.TAU_A + self.G_A * self.f_a + self.C_AB * (self.t_b - self.t_a) + float(sched["d_a"])
+            dt_b = -(self.t_b - t_amb) / self.TAU_B + self.G_B * self.f_b + self.C_AB * (self.t_a - self.t_b) + float(sched["d_b"])
+            self.t_a += dt_a * dt_sub
+            self.t_b += dt_b * dt_sub
+
+        err_a = abs(self.t_a - self.TARGET_A) / self.TOL
+        err_b = abs(self.t_b - self.TARGET_B) / self.TOL
+        return dict(
+            t_a=self.t_a,
+            t_b=self.t_b,
+            f_a=self.f_a,
+            f_b=self.f_b,
+            v_a=self.v_a,
+            v_b=self.v_b,
+            header_flow=self.f_a + self.f_b,
+            supply_cap=supply_cap,
+            loss=0.5 * (err_a * err_a + err_b * err_b),
+        )
+
+
+def run_dual_loop_wiring_replay(
+    wiring: tuple[str, str],
+    policy: Any,
+    *,
+    n_ticks: int = 40,
+    execution_fidelity: str = "real_inner_loop",
+    policy_output_kind: Optional[str] = None,
+    obs_contract: Optional[ObsContract] = None,
+) -> dict[str, Any]:
+    """Execute one full causal 4-wiring replay through `ControlV1Session` with complete per-loop telemetry."""
+    plant = DualLoopSharedSupplyPlant(wiring, execution_fidelity=execution_fidelity)
+    pt = plant.point_table()
+    sess = ControlV1Session(
+        pt,
+        policy=policy,
+        decision_mode="advisory",
+        policy_output_kind=policy_output_kind,
+        obs_contract=obs_contract,
+    )
+    t0 = datetime(2026, 12, 21, 10, 0, 0, tzinfo=timezone.utc)
+    logs: list[dict[str, Any]] = []
+    losses: list[float] = []
+    action_traces: list[tuple[float, float]] = []
+    mv_role_codes_seen: set[float] = set()
+    last_sent: dict[str, Optional[float]] = {"loop_a": None, "loop_b": None}
+
+    for k in range(n_ticks):
+        tk = t0 + timedelta(seconds=k * plant.PERIOD_S)
+        ts = format_iso8601(tk)
+        sched = _dual_loop_disturbance_schedule(k)
+        auth_map = {"loop_a": bool(sched["auth_a"]), "loop_b": bool(sched["auth_b"])}
+        evs: list[dict[str, Any]] = [
+            {"signal": "zone_a.pv", "value": plant.t_a, "sampled_at": ts, "available_at": ts, "quality": "good"},
+            {"signal": "zone_b.pv", "value": plant.t_b, "sampled_at": ts, "available_at": ts, "quality": "good"},
+            {"signal": "ambient_temp.pv", "value": sched["t_amb"], "sampled_at": ts, "available_at": ts, "quality": "good"},
+        ]
+        for mid in ("loop_a", "loop_b"):
+            evs.extend(
+                [
+                    {"signal": f"{mid}.applied", "value": plant.applied[mid], "sampled_at": ts, "available_at": ts, "quality": "good"},
+                    {"signal": f"{mid}.actual", "value": plant.actual_readback(mid), "sampled_at": ts, "available_at": ts, "quality": "good"},
+                    {"signal": f"{mid}.write_allowed", "value": auth_map[mid], "sampled_at": ts, "available_at": ts, "quality": "good"},
+                    {"signal": f"{mid}.mode", "value": "auto" if auth_map[mid] else "manual", "sampled_at": ts, "available_at": ts, "quality": "good"},
+                ]
+            )
+            if plant.pid_out[mid] is not None:
+                evs.append({"signal": f"{mid}.pid_output", "value": float(plant.pid_out[mid]), "sampled_at": ts, "available_at": ts, "quality": "good"})
+            if k > 0 and last_sent[mid] is not None:
+                evs.append({"signal": f"{mid}.sent", "value": float(last_sent[mid]), "sampled_at": ts, "available_at": ts, "quality": "good"})
+            if k > 0:
+                evs.append({"signal": f"{mid}.ack", "value": "accepted", "sampled_at": ts, "available_at": ts, "quality": "good"})
+
+        sess.ingest(evs)
+        dec = sess.suggest(tk)
+        # Record encoded MV role code (col 9) for loop_a (row 3) and loop_b (row 4).
+        mv_role_codes_seen.add(float(sess._history_rows[-1][3][9]))
+        mv_role_codes_seen.add(float(sess._history_rows[-1][4][9]))
+
+        sent_this_tick: dict[str, Optional[float]] = {}
+        loop_log: dict[str, dict[str, Any]] = {}
+        for mid, f_cur, v_cur in (("loop_a", plant.f_a, plant.v_a), ("loop_b", plant.f_b, plant.v_b)):
+            mv_d = dec["moves"][mid]
+            prop = mv_d["proposed"]
+            sent_val = float(prop) if (auth_map[mid] and mv_d["status"] in ("suggest", "hold") and prop is not None) else None
+            sent_this_tick[mid] = sent_val
+            loop_log[mid] = dict(
+                proposed=prop,
+                sent=sent_val,
+                applied=plant.applied[mid],
+                actual=plant.actual_readback(mid),
+                inner_pv=f_cur,
+                valve_pos=v_cur,
+                pid_output=plant.pid_out[mid],
+                auth=auth_map[mid],
+                status=mv_d["status"],
+                reason=mv_d.get("reason"),
+                req_source=dec["req_sources"][mid],
+                timestamp=ts,
+            )
+
+        mv_a = dec["moves"]["loop_a"]["move"]
+        mv_b = dec["moves"]["loop_b"]["move"]
+        action_traces.append((0.0 if mv_a is None else float(mv_a), 0.0 if mv_b is None else float(mv_b)))
+
+        header_flow_pre = plant.f_a + plant.f_b
+        step_info = plant.step(k, sent_this_tick)
+        losses.append(float(step_info["loss"]))
+        logs.append(
+            dict(
+                tick=k,
+                timestamp=ts,
+                zone_a=plant.t_a,
+                zone_b=plant.t_b,
+                header_flow=header_flow_pre,
+                header_flow_post=step_info["header_flow"],
+                supply_cap=step_info["supply_cap"],
+                loops=loop_log,
+            )
+        )
+        last_sent = sent_this_tick
+
+    return dict(
+        wiring=_wiring_label(wiring),
+        wiring_tuple=wiring,
+        execution_fidelity=execution_fidelity,
+        mv_kinds={mid: sess.mv_specs[mid]["kind"] for mid in ("loop_a", "loop_b")},
+        mv_commands={mid: sess.mv_specs[mid]["command"] for mid in ("loop_a", "loop_b")},
+        mv_units={mid: sess.mv_specs[mid]["unit"] for mid in ("loop_a", "loop_b")},
+        mv_role_codes_seen=sorted(mv_role_codes_seen),
+        max_header_balance_err=plant.max_balance_err,
+        cap_bound_substeps=plant.cap_bound_substeps,
+        pi_sat_substeps=plant.pi_sat_substeps,
+        J=sum(losses) / max(1, len(losses)),
+        final_temps=(plant.t_a, plant.t_b),
+        action_traces=action_traces,
+        logs=logs,
+    )
+
+
+def test_dual_loop_shared_supply_4_wiring_fixed_action_physics_and_fidelity() -> None:
+    """#558 Finding 5(a): Fixed-action 4-wiring replay proves real inner PI anti-windup vs direct actuator & exact header balance."""
+    step_idx = {"k": 0}
+
+    def _fixed_policy(_h: Any, _s: Any, _t: Any) -> list[float]:
+        k = step_idx["k"]
+        step_idx["k"] += 1
+        if k < 16:
+            return [0.6, 0.35]
+        if k < 28:
+            return [-0.3, 0.4]
+        return [0.0, 0.0]
+
+    reps: dict[str, dict[str, Any]] = {}
+    for w in DUAL_LOOP_WIRINGS:
+        step_idx["k"] = 0
+        rep = run_dual_loop_wiring_replay(
+            w,
+            _fixed_policy,
+            n_ticks=40,
+            execution_fidelity="real_inner_loop",
+            policy_output_kind="v1_move",
+        )
+        reps[_wiring_label(w)] = rep
+        # Exact supply header conservation across every single sub-step!
+        assert rep["max_header_balance_err"] < 1e-9
+        assert rep["cap_bound_substeps"] > 0, f"Supply cap never engaged on {w}"
+        for entry in rep["logs"]:
+            assert entry["header_flow_post"] <= entry["supply_cap"] + 1e-9
+            assert entry["loops"]["loop_a"]["inner_pv"] + entry["loops"]["loop_b"]["inner_pv"] == pytest.approx(
+                entry["header_flow"], abs=1e-9
+            )
+
+    # Inner PI anti-windup MUST engage on pid_sp/pid_sp under supply-header curtailment & open real applied-actual gap!
+    pid_rep = reps["pid_sp/pid_sp"]
+    assert pid_rep["pi_sat_substeps"] > 0
+    max_gap_pid = max(
+        abs(e["loops"]["loop_a"]["applied"] - e["loops"]["loop_a"]["actual"])
+        for e in pid_rep["logs"][12:22]
+    )
+    assert max_gap_pid > 1.0, f"Expected real inner-loop flow tracking gap during supply cap, got {max_gap_pid}"
+
+    # All 4 wirings MUST exhibit physically distinct trajectories (CVs, valves, inner flows)!
+    labels = [_wiring_label(w) for w in DUAL_LOOP_WIRINGS]
+    for i in range(len(labels)):
+        for j in range(i + 1, len(labels)):
+            r1, r2 = reps[labels[i]], reps[labels[j]]
+            cv_diff = max(
+                max(abs(a["zone_a"] - b["zone_a"]), abs(a["zone_b"] - b["zone_b"]))
+                for a, b in zip(r1["logs"], r2["logs"])
+            )
+            valve_diff = max(
+                max(
+                    abs(a["loops"]["loop_a"]["valve_pos"] - b["loops"]["loop_a"]["valve_pos"]),
+                    abs(a["loops"]["loop_b"]["valve_pos"] - b["loops"]["loop_b"]["valve_pos"]),
+                )
+                for a, b in zip(r1["logs"], r2["logs"])
+            )
+            assert cv_diff > 0.25 or valve_diff > 2.0, (
+                f"Expected distinct physics between {labels[i]} and {labels[j]}: cv_diff={cv_diff}, valve_diff={valve_diff}"
+            )
+
+    # Explicit fidelity tags (`real_inner_loop` vs `approx_first_order` vs `role_label_only`) MUST be distinct!
+    fid_reps: dict[str, dict[str, Any]] = {}
+    for fid in EXECUTION_FIDELITIES:
+        step_idx["k"] = 0
+        fid_reps[fid] = run_dual_loop_wiring_replay(
+            ("pid_sp", "pid_sp"),
+            _fixed_policy,
+            n_ticks=40,
+            execution_fidelity=fid,
+            policy_output_kind="v1_move",
+        )
+        assert fid_reps[fid]["execution_fidelity"] == fid
+        assert fid_reps[fid]["max_header_balance_err"] < 1e-9
+
+    diff_real_vs_approx = max(
+        abs(a["loops"]["loop_a"]["valve_pos"] - b["loops"]["loop_a"]["valve_pos"])
+        for a, b in zip(fid_reps["real_inner_loop"]["logs"], fid_reps["approx_first_order"]["logs"])
+    )
+    diff_real_vs_role = max(
+        abs(a["zone_a"] - b["zone_a"])
+        for a, b in zip(fid_reps["real_inner_loop"]["logs"], fid_reps["role_label_only"]["logs"])
+    )
+    assert diff_real_vs_approx > 1.0, f"real_inner_loop vs approx_first_order valve diff too small: {diff_real_vs_approx}"
+    assert diff_real_vs_role > 0.25, f"real_inner_loop vs role_label_only CV diff too small: {diff_real_vs_role}"
+
+
+def evaluate_dual_loop_4_wiring_swap_report(
+    candidates: Mapping[str, Any],
+    *,
+    primary_name: str,
+    contract: ObsContract,
+    n_ticks: int = 40,
+    execution_fidelity: str = "real_inner_loop",
+) -> dict[str, Any]:
+    """Evaluate a candidate policy bank across all 4 wirings and report rankings, Kendall tau, and wiring-swap mis-selection loss."""
+    w_labels = [_wiring_label(w) for w in DUAL_LOOP_WIRINGS]
+    c_names = list(candidates.keys())
+    primary_reps: dict[str, dict[str, Any]] = {}
+    loss_table: dict[str, dict[str, float]] = {}
+    rankings: dict[str, list[str]] = {}
+
+    for w in DUAL_LOOP_WIRINGS:
+        wlbl = _wiring_label(w)
+        loss_table[wlbl] = {}
+        for cname, pol in candidates.items():
+            c_use = contract if isinstance(pol, DirectPolicy) else None
+            rep = run_dual_loop_wiring_replay(
+                w,
+                pol,
+                n_ticks=n_ticks,
+                execution_fidelity=execution_fidelity,
+                obs_contract=c_use,
+            )
+            if cname == primary_name:
+                primary_reps[wlbl] = rep
+            loss_table[wlbl][cname] = round(float(rep["J"]), 6)
+        rankings[wlbl] = sorted(c_names, key=lambda c: (loss_table[wlbl][c], c))
+
+    top1_swap_regret: dict[str, dict[str, float]] = {}
+    pairwise_mis_selection_loss: dict[str, dict[str, float]] = {}
+    kendall_tau: dict[str, dict[str, float]] = {}
+    action_concordance: dict[str, dict[str, float]] = {}
+
+    n_pairs = max(1, len(c_names) * (len(c_names) - 1) // 2)
+    for w_src in w_labels:
+        best_src = rankings[w_src][0]
+        rank_src = {c: idx for idx, c in enumerate(rankings[w_src])}
+        tr_src = primary_reps[w_src]["action_traces"]
+        top1_swap_regret[w_src] = {}
+        pairwise_mis_selection_loss[w_src] = {}
+        kendall_tau[w_src] = {}
+        action_concordance[w_src] = {}
+        for w_tgt in w_labels:
+            best_tgt = rankings[w_tgt][0]
+            rank_tgt = {c: idx for idx, c in enumerate(rankings[w_tgt])}
+            top1_swap_regret[w_src][w_tgt] = round(
+                max(0.0, loss_table[w_tgt][best_src] - loss_table[w_tgt][best_tgt]), 6
+            )
+            concordant = 0
+            discordant = 0
+            pair_regret_sum = 0.0
+            for i in range(len(c_names)):
+                for j in range(i + 1, len(c_names)):
+                    ci, cj = c_names[i], c_names[j]
+                    pick_src = ci if rank_src[ci] < rank_src[cj] else cj
+                    pick_tgt = ci if rank_tgt[ci] < rank_tgt[cj] else cj
+                    if pick_src == pick_tgt:
+                        concordant += 1
+                    else:
+                        discordant += 1
+                        pair_regret_sum += max(0.0, loss_table[w_tgt][pick_src] - loss_table[w_tgt][pick_tgt])
+            kendall_tau[w_src][w_tgt] = round((concordant - discordant) / n_pairs, 6)
+            pairwise_mis_selection_loss[w_src][w_tgt] = round(pair_regret_sum / n_pairs, 6)
+
+            tr_tgt = primary_reps[w_tgt]["action_traces"]
+            same_dir = sum(
+                1
+                for (a1, b1), (a2, b2) in zip(tr_src, tr_tgt)
+                for x1, x2 in ((a1, a2), (b1, b2))
+                if (x1 == 0.0 and x2 == 0.0) or (x1 * x2 > 0.0)
+            )
+            action_concordance[w_src][w_tgt] = round(same_dir / max(1, 2 * len(tr_src)), 6)
+
+    return dict(
+        execution_fidelity=execution_fidelity,
+        primary_reps=primary_reps,
+        loss_table=loss_table,
+        rankings=rankings,
+        kendall_tau=kendall_tau,
+        top1_swap_regret=top1_swap_regret,
+        pairwise_mis_selection_loss=pairwise_mis_selection_loss,
+        action_concordance=action_concordance,
+    )
+
+
+def test_dual_loop_shared_supply_4_wiring_direct_policy_replay_and_swap_ranking() -> None:
+    """#558 Finding 5(b): Same DirectPolicy (`obs_contract/v1`) runs all 4 wirings with unified MV code, distinct metadata, auth revocation/restoration, and swap mis-selection report."""
+    # Candidate policy bank: 3 deterministic DirectPolicy actors + hold baseline (all obs_contract/v1 unified_active_1.0).
+    candidates: dict[str, Any] = {
+        "policy_a": _make_active_policy(size="tiny", window=16, archive=1, refresh=4, deadband=0.02, seed=55811, head_std=0.18),
+        "policy_b": _make_active_policy(size="tiny", window=16, archive=1, refresh=4, deadband=0.02, seed=55822, head_std=0.22),
+        "policy_c": _make_active_policy(size="tiny", window=16, archive=1, refresh=4, deadband=0.02, seed=55833, head_std=0.15),
+        "hold": None,
+    }
+
+    primary_net = candidates["policy_a"]
+    contract = parse_obs_contract(
+        build_obs_contract(primary_net.cfg, mv_mode_encoding="unified_active_1.0", use_archive_after_warmup=True),
+        primary_net.cfg,
+    )
+    assert contract.mv_mode_encoding == "unified_active_1.0"
+    assert contract.prev_req_semantics == "sent_clipped_norm_delta"
+
+    swap_report = evaluate_dual_loop_4_wiring_swap_report(
+        candidates,
+        primary_name="policy_a",
+        contract=contract,
+        n_ticks=40,
+        execution_fidelity="real_inner_loop",
+    )
+    primary_reps = swap_report["primary_reps"]
+
+    # 1. Verify unified encoding, distinct metadata, full telemetry, exact header balance, auth revocation & restoration across all 4 wirings.
+    for w in DUAL_LOOP_WIRINGS:
+        wlbl = _wiring_label(w)
+        rep = primary_reps[wlbl]
+        assert rep["execution_fidelity"] == "real_inner_loop"
+        # Shared MV encoding (`unified_active_1.0`): col 9 MUST be 1.0 for BOTH pid_sp and direct!
+        assert rep["mv_role_codes_seen"] == [1.0]
+        # Engineering metadata MUST keep pid_sp vs direct strictly distinct!
+        assert rep["mv_kinds"] == {"loop_a": w[0], "loop_b": w[1]}
+        for idx, mid in enumerate(("loop_a", "loop_b"), start=1):
+            if w[idx - 1] == "pid_sp":
+                assert rep["mv_commands"][mid] == f"FIC{idx}01.REMOTE_SP"
+                assert rep["mv_units"][mid] == "t/h"
+            else:
+                assert rep["mv_commands"][mid] == f"FV{idx}01.CMD"
+                assert rep["mv_units"][mid] == "%"
+        assert rep["max_header_balance_err"] < 1e-9
+
+        # Verify complete required telemetry fields & authority revocation (ticks 20..25) + restoration (ticks 26..39)!
+        revoked_applied_b = rep["logs"][20]["loops"]["loop_b"]["applied"]
+        for entry in rep["logs"]:
+            k = entry["tick"]
+            for mid in ("loop_a", "loop_b"):
+                lp = entry["loops"][mid]
+                for req_field in ("proposed", "sent", "applied", "actual", "inner_pv", "valve_pos", "auth", "timestamp"):
+                    assert req_field in lp
+                assert lp["applied"] is not None and lp["actual"] is not None
+                assert lp["inner_pv"] >= 0.0 and 0.0 <= lp["valve_pos"] <= 100.0
+                if mid == "loop_b" and 20 <= k < 26:
+                    assert lp["auth"] is False
+                    assert lp["status"] == "unavailable"
+                    assert lp["reason"] == "write_not_allowed"
+                    assert lp["proposed"] is None and lp["sent"] is None
+                    assert lp["applied"] == pytest.approx(revoked_applied_b, abs=1e-9)
+                else:
+                    assert lp["auth"] is True
+                    assert lp["status"] in ("suggest", "hold")
+                    assert lp["proposed"] is not None and lp["sent"] is not None
+
+    # 2. Verify action ranking, Kendall tau, action concordance, and wiring-swap mis-selection loss matrix!
+    w_labels = [_wiring_label(w) for w in DUAL_LOOP_WIRINGS]
+    for wlbl in w_labels:
+        assert swap_report["top1_swap_regret"][wlbl][wlbl] == 0.0
+        assert swap_report["pairwise_mis_selection_loss"][wlbl][wlbl] == 0.0
+        assert swap_report["kendall_tau"][wlbl][wlbl] == pytest.approx(1.0)
+        assert swap_report["action_concordance"][wlbl][wlbl] == pytest.approx(1.0)
+        for w_other in w_labels:
+            assert swap_report["top1_swap_regret"][wlbl][w_other] >= 0.0
+            assert swap_report["pairwise_mis_selection_loss"][wlbl][w_other] >= 0.0
+            assert -1.0 <= swap_report["kendall_tau"][wlbl][w_other] <= 1.0
+            assert 0.0 <= swap_report["action_concordance"][wlbl][w_other] <= 1.0
+    # Confirm non-trivial wiring-dependent ranking shift & nonzero pairwise mis-selection loss across wiring swaps!
+    max_pair_mis = max(
+        swap_report["pairwise_mis_selection_loss"][ws][wt] for ws in w_labels for wt in w_labels
+    )
+    assert max_pair_mis > 0.0, f"Expected non-zero wiring-swap pairwise mis-selection loss, got {swap_report['pairwise_mis_selection_loss']}"
 
 
 if __name__ == "__main__":

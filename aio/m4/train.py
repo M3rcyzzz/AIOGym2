@@ -53,7 +53,9 @@ from aio.m4.hflash_arena import (
     HFLASH_TRAIN_MECH_DAE,
     HFLASH_TRAIN_MECH_NX,
     HFLASH_TRAIN_MECH_PLANTS,
+    SHADOW_LEGACY_MEAN_ERR_DEFINITION,
     SHADOW_MECHANISM_GROUPS,
+    SHADOW_OUTCOME_CLASSES,
     HflashCompositionalArena,
     HflashLinearArena,
     HflashPretrainArena,
@@ -468,12 +470,20 @@ _DYNAMIC_EVENT_SCALAR_KEYS: tuple[str, ...] = (
     "triggered",
     "writable",
     "entered_update",
+    "entered_update_during_event",
     "observed_release",
     "sustained_recovery",
+    "task_in_spec_recovery",
+    "reachable_ref_recovery",
+    "hard_bound_recovery",
+    "mean_err_8tick_fall",
+    "relapse_count",
     "terminated_trip",
     "infeasible",
     "numerical_fail",
     "short_window_unobserved",
+    "fault_slots_scheduled",
+    "fault_slots_triggered",
 )
 _DYNAMIC_EVENT_FAILURE_KEYS: tuple[str, ...] = (
     "terminated_trip",
@@ -481,6 +491,7 @@ _DYNAMIC_EVENT_FAILURE_KEYS: tuple[str, ...] = (
     "numerical_fail",
     "short_window_unobserved",
 )
+_DYNAMIC_EVENT_OUTCOME_KEYS: tuple[str, ...] = SHADOW_OUTCOME_CLASSES
 _DYNAMIC_EVENT_PHASE_NAMES: tuple[str, ...] = (
     "history_only",
     "straddle_handover",
@@ -494,6 +505,12 @@ def _blank_fidelity_accum() -> dict[str, Any]:
     return dict(
         batches=0,
         counters={k: dict(sum=0, known_batches=0, unknown_batches=0) for k in _DYNAMIC_EVENT_SCALAR_KEYS},
+        outcome_breakdown=dict(
+            sums={nm: 0 for nm in _DYNAMIC_EVENT_OUTCOME_KEYS},
+            known_batches=0,
+            unknown_batches=0,
+        ),
+        sustained_recovery_s=dict(sum=0.0, count=0, known_batches=0, unknown_batches=0),
         phase_counts=dict(
             sums={nm: 0 for nm in _DYNAMIC_EVENT_PHASE_NAMES},
             known_batches=0,
@@ -533,8 +550,17 @@ def _metadata_only_event_coverage(
                 triggered=0,
                 writable=0,
                 entered_update=0 if updated_mask is not None else "unknown",
+                entered_update_during_event=0 if updated_mask is not None else "unknown",
                 observed_release="unknown",
                 sustained_recovery="unknown",
+                task_in_spec_recovery="unknown",
+                reachable_ref_recovery="unknown",
+                hard_bound_recovery="unknown",
+                mean_err_8tick_fall="unknown",
+                sustained_recovery_s_sum="unknown",
+                sustained_recovery_s_count="unknown",
+                sustained_recovery_s_mean="unknown",
+                relapse_count="unknown",
                 terminated_trip=0,
                 infeasible=0,
                 numerical_fail=0,
@@ -545,6 +571,7 @@ def _metadata_only_event_coverage(
                     numerical_fail=0,
                     short_window_unobserved="unknown",
                 ),
+                outcome_breakdown="unknown",
                 phase_counts="unknown",
             )
         return dict(
@@ -555,8 +582,17 @@ def _metadata_only_event_coverage(
             triggered="unknown",
             writable="unknown",
             entered_update=ent_upd,
+            entered_update_during_event="unknown",
             observed_release="unknown",
             sustained_recovery="unknown",
+            task_in_spec_recovery="unknown",
+            reachable_ref_recovery="unknown",
+            hard_bound_recovery="unknown",
+            mean_err_8tick_fall="unknown",
+            sustained_recovery_s_sum="unknown",
+            sustained_recovery_s_count="unknown",
+            sustained_recovery_s_mean="unknown",
+            relapse_count="unknown",
             terminated_trip="unknown",
             infeasible="unknown",
             numerical_fail="unknown",
@@ -567,6 +603,7 @@ def _metadata_only_event_coverage(
                 numerical_fail="unknown",
                 short_window_unobserved="unknown",
             ),
+            outcome_breakdown="unknown",
             phase_counts="unknown",
         )
 
@@ -574,6 +611,7 @@ def _metadata_only_event_coverage(
         schema="m4-shadow-event-coverage/v1",
         arena_class=f"aux:{desc.get('family', 'unknown')}",
         execution_fidelity="metadata_only",
+        legacy_mean_err_definition=SHADOW_LEGACY_MEAN_ERR_DEFINITION,
         n_base_units=int(n_base_units),
         groups=max(1, int(groups)),
         n_trajectories=n_traj,
@@ -635,6 +673,45 @@ def merge_dynamic_event_coverage(totals: dict[str, Any], step_cov: Mapping[str, 
                 c_acc["known_batches"] = int(c_acc.get("known_batches", 0)) + 1
             else:
                 c_acc["unknown_batches"] = int(c_acc.get("unknown_batches", 0)) + 1
+
+        o_acc = f_acc.setdefault(
+            "outcome_breakdown",
+            dict(sums={nm: 0 for nm in _DYNAMIC_EVENT_OUTCOME_KEYS}, known_batches=0, unknown_batches=0),
+        )
+        ob_raw = entry.get("outcome_breakdown")
+        if isinstance(ob_raw, Mapping) and all(
+            isinstance(ob_raw.get(nm), (int, float))
+            and not isinstance(ob_raw.get(nm), bool)
+            and math.isfinite(float(ob_raw.get(nm, 0)))
+            for nm in _DYNAMIC_EVENT_OUTCOME_KEYS
+        ):
+            o_sums = o_acc.setdefault("sums", {nm: 0 for nm in _DYNAMIC_EVENT_OUTCOME_KEYS})
+            for nm in _DYNAMIC_EVENT_OUTCOME_KEYS:
+                o_sums[nm] = int(o_sums.get(nm, 0)) + int(ob_raw[nm])
+            o_acc["known_batches"] = int(o_acc.get("known_batches", 0)) + 1
+        else:
+            o_acc["unknown_batches"] = int(o_acc.get("unknown_batches", 0)) + 1
+
+        sr_acc = f_acc.setdefault(
+            "sustained_recovery_s",
+            dict(sum=0.0, count=0, known_batches=0, unknown_batches=0),
+        )
+        sr_sum_v = entry.get("sustained_recovery_s_sum", "unknown")
+        sr_cnt_v = entry.get("sustained_recovery_s_count", "unknown")
+        if (
+            isinstance(sr_sum_v, (int, float))
+            and not isinstance(sr_sum_v, bool)
+            and math.isfinite(float(sr_sum_v))
+            and isinstance(sr_cnt_v, (int, float))
+            and not isinstance(sr_cnt_v, bool)
+            and math.isfinite(float(sr_cnt_v))
+        ):
+            sr_acc["sum"] = float(sr_acc.get("sum", 0.0)) + float(sr_sum_v)
+            sr_acc["count"] = int(sr_acc.get("count", 0)) + int(sr_cnt_v)
+            sr_acc["known_batches"] = int(sr_acc.get("known_batches", 0)) + 1
+        else:
+            sr_acc["unknown_batches"] = int(sr_acc.get("unknown_batches", 0)) + 1
+
         p_acc = f_acc.setdefault(
             "phase_counts",
             dict(sums={nm: 0 for nm in _DYNAMIC_EVENT_PHASE_NAMES}, known_batches=0, unknown_batches=0),
@@ -651,9 +728,10 @@ def merge_dynamic_event_coverage(totals: dict[str, Any], step_cov: Mapping[str, 
 
 
 def _serialize_fidelity_accum(f_acc: Mapping[str, Any], *, execution_fidelity: str) -> dict[str, Any]:
+    n_batches = int(f_acc.get("batches", 0))
     out: dict[str, Any] = dict(
         execution_fidelity=str(execution_fidelity),
-        batches=int(f_acc.get("batches", 0)),
+        batches=n_batches,
     )
     c_map = f_acc.get("counters", {})
     unk_metrics: dict[str, int] = {}
@@ -661,17 +739,50 @@ def _serialize_fidelity_accum(f_acc: Mapping[str, Any], *, execution_fidelity: s
         ca = c_map.get(k, {})
         kb = int(ca.get("known_batches", 0))
         ub = int(ca.get("unknown_batches", 0))
-        if kb == 0 and ub > 0:
+        if kb == 0 and (ub > 0 or n_batches > 0):
             out[k] = "unknown"
         else:
             out[k] = int(ca.get("sum", 0))
             if ub > 0:
                 unk_metrics[k] = ub
+    if out.get("mean_err_8tick_fall") != "unknown":
+        out["legacy_mean_err_definition"] = SHADOW_LEGACY_MEAN_ERR_DEFINITION
+
+    sr_acc = f_acc.get("sustained_recovery_s", {})
+    sr_kb = int(sr_acc.get("known_batches", 0))
+    sr_ub = int(sr_acc.get("unknown_batches", 0))
+    if sr_kb == 0 and (sr_ub > 0 or n_batches > 0):
+        out["sustained_recovery_s_sum"] = "unknown"
+        out["sustained_recovery_s_count"] = "unknown"
+        out["sustained_recovery_s_mean"] = "unknown"
+    else:
+        sr_sum_val = float(sr_acc.get("sum", 0.0))
+        sr_cnt_val = int(sr_acc.get("count", 0))
+        out["sustained_recovery_s_sum"] = round(sr_sum_val, 6)
+        out["sustained_recovery_s_count"] = sr_cnt_val
+        out["sustained_recovery_s_mean"] = (
+            round(sr_sum_val / float(sr_cnt_val), 6) if sr_cnt_val > 0 else None
+        )
+        if sr_ub > 0:
+            unk_metrics["sustained_recovery_s"] = sr_ub
+
     out["failure_breakdown"] = {k: out[k] for k in _DYNAMIC_EVENT_FAILURE_KEYS}
+
+    o_acc = f_acc.get("outcome_breakdown", {})
+    o_kb = int(o_acc.get("known_batches", 0))
+    o_ub = int(o_acc.get("unknown_batches", 0))
+    if o_kb == 0 and (o_ub > 0 or n_batches > 0):
+        out["outcome_breakdown"] = "unknown"
+    else:
+        o_sums = o_acc.get("sums", {})
+        out["outcome_breakdown"] = {nm: int(o_sums.get(nm, 0)) for nm in _DYNAMIC_EVENT_OUTCOME_KEYS}
+        if o_ub > 0:
+            unk_metrics["outcome_breakdown"] = o_ub
+
     p_acc = f_acc.get("phase_counts", {})
     p_kb = int(p_acc.get("known_batches", 0))
     p_ub = int(p_acc.get("unknown_batches", 0))
-    if p_kb == 0 and p_ub > 0:
+    if p_kb == 0 and (p_ub > 0 or n_batches > 0):
         out["phase_counts"] = "unknown"
     else:
         p_sums = p_acc.get("sums", {})
@@ -693,7 +804,8 @@ def serialize_dynamic_event_coverage(totals: Mapping[str, Any]) -> dict[str, Any
         fids_seen = sorted(str(f) for f in f_map.keys())
         if len(fids_seen) == 0:
             default_unk = g_name not in ("inner_loop_cap", "faults")
-            by_group_out[g_name] = dict(
+            is_faults = g_name == "faults"
+            empty_g: dict[str, Any] = dict(
                 execution_fidelity="unobserved",
                 execution_fidelities_seen=[],
                 by_execution_fidelity={},
@@ -704,17 +816,33 @@ def serialize_dynamic_event_coverage(totals: Mapping[str, Any]) -> dict[str, Any
                 triggered=0,
                 writable=0,
                 entered_update=0,
+                entered_update_during_event=0,
                 observed_release=("unknown" if default_unk else 0),
                 sustained_recovery=("unknown" if default_unk else 0),
+                task_in_spec_recovery=("unknown" if default_unk else 0),
+                reachable_ref_recovery=("unknown" if default_unk else 0),
+                hard_bound_recovery=("unknown" if default_unk else 0),
+                mean_err_8tick_fall=("unknown" if default_unk else 0),
+                sustained_recovery_s_sum=("unknown" if default_unk else 0.0),
+                sustained_recovery_s_count=("unknown" if default_unk else 0),
+                sustained_recovery_s_mean=("unknown" if default_unk else None),
+                relapse_count=("unknown" if default_unk else 0),
                 terminated_trip=0,
                 infeasible=0,
                 numerical_fail=0,
                 short_window_unobserved=("unknown" if default_unk else 0),
+                fault_slots_scheduled=(0 if is_faults else "unknown"),
+                fault_slots_triggered=(0 if is_faults else "unknown"),
                 failure_breakdown=dict(
                     terminated_trip=0,
                     infeasible=0,
                     numerical_fail=0,
                     short_window_unobserved=("unknown" if default_unk else 0),
+                ),
+                outcome_breakdown=(
+                    "unknown"
+                    if default_unk
+                    else {nm: 0 for nm in _DYNAMIC_EVENT_OUTCOME_KEYS}
                 ),
                 phase_counts=(
                     "unknown"
@@ -722,6 +850,9 @@ def serialize_dynamic_event_coverage(totals: Mapping[str, Any]) -> dict[str, Any
                     else {nm: 0 for nm in _DYNAMIC_EVENT_PHASE_NAMES}
                 ),
             )
+            if not default_unk:
+                empty_g["legacy_mean_err_definition"] = SHADOW_LEGACY_MEAN_ERR_DEFINITION
+            by_group_out[g_name] = empty_g
             continue
 
         by_fid_ser = {
@@ -739,6 +870,16 @@ def serialize_dynamic_event_coverage(totals: Mapping[str, Any]) -> dict[str, Any
                 dst_c["sum"] += int(src_c.get("sum", 0))
                 dst_c["known_batches"] += int(src_c.get("known_batches", 0))
                 dst_c["unknown_batches"] += int(src_c.get("unknown_batches", 0))
+            src_o = fa.get("outcome_breakdown", {})
+            merged_acc["outcome_breakdown"]["known_batches"] += int(src_o.get("known_batches", 0))
+            merged_acc["outcome_breakdown"]["unknown_batches"] += int(src_o.get("unknown_batches", 0))
+            for nm in _DYNAMIC_EVENT_OUTCOME_KEYS:
+                merged_acc["outcome_breakdown"]["sums"][nm] += int(src_o.get("sums", {}).get(nm, 0))
+            src_sr = fa.get("sustained_recovery_s", {})
+            merged_acc["sustained_recovery_s"]["sum"] += float(src_sr.get("sum", 0.0))
+            merged_acc["sustained_recovery_s"]["count"] += int(src_sr.get("count", 0))
+            merged_acc["sustained_recovery_s"]["known_batches"] += int(src_sr.get("known_batches", 0))
+            merged_acc["sustained_recovery_s"]["unknown_batches"] += int(src_sr.get("unknown_batches", 0))
             src_p = fa.get("phase_counts", {})
             merged_acc["phase_counts"]["known_batches"] += int(src_p.get("known_batches", 0))
             merged_acc["phase_counts"]["unknown_batches"] += int(src_p.get("unknown_batches", 0))
@@ -753,6 +894,7 @@ def serialize_dynamic_event_coverage(totals: Mapping[str, Any]) -> dict[str, Any
     return dict(
         schema="m4-dynamic-event-coverage/v1",
         stage="shadow_stage1",
+        legacy_mean_err_definition=SHADOW_LEGACY_MEAN_ERR_DEFINITION,
         batches_observed=int(totals.get("batches_observed", 0)),
         batches_by_execution_fidelity={
             str(k): int(v)
@@ -1593,9 +1735,14 @@ def run_dev_val(
         dev_hflash_score: Optional[float] = None
         dev_combined_score: Optional[float] = None
         if include_hflash:
-            hf_specs: list[tuple[str, Callable[[], Any]]] = [
+            # Each dev_hflash entry carries an explicit `generalization_axis` (#558) so in-dist
+            # checks, scale/param shifts, blind-prior linear control, and true non-isomorphic
+            # structural topology shifts (`5-zone branched tree`, NEVER 4-zone tree isomorphic to line!)
+            # are never conflated.
+            hf_specs: list[tuple[str, str, Callable[[], Any]]] = [
                 (
                     "hf_unpaired_12x5",
+                    "linear_blind",
                     lambda: HflashLinearArena(
                         cfg,
                         b=min(b, 12),
@@ -1611,6 +1758,7 @@ def run_dev_val(
                 ),
                 (
                     "hf_scale_24x10",
+                    "scale_shift",
                     lambda: HflashLinearArena(
                         cfg,
                         b=min(b, 8),
@@ -1629,6 +1777,7 @@ def run_dev_val(
                 hf_specs.append(
                     (
                         "hf_scale_48x20",
+                        "scale_shift",
                         lambda: HflashLinearArena(
                             cfg,
                             b=min(b, 6),
@@ -1647,6 +1796,7 @@ def run_dev_val(
                 [
                     (
                         "hf_fault_12x5",
+                        "param_shift",
                         lambda: HflashLinearArena(
                             cfg,
                             b=min(b, 10),
@@ -1663,12 +1813,13 @@ def run_dev_val(
                         ),
                     ),
                     (
-                        "hf_comp_tree_4z",
+                        "hf_comp_tree_5z",
+                        "structural_topology_shift",
                         lambda: HflashCompositionalArena(
                             cfg,
                             b=min(b, 6),
                             comp_family="thermal",
-                            n_zones=4,
+                            n_zones=5,
                             topology="tree",
                             seed=M4_DEV_SEED_BASE + 710_105,
                             device=dev,
@@ -1680,6 +1831,7 @@ def run_dev_val(
                     ),
                     (
                         "hf_mech_drift_cstr",
+                        "in_dist_mech",
                         lambda: HflashPretrainArena(
                             cfg,
                             b=min(b, 8),
@@ -1695,6 +1847,7 @@ def run_dev_val(
                     ),
                     (
                         "hf_mech_drift_dc6z",
+                        "in_dist_mech",
                         lambda: HflashPretrainArena(
                             cfg,
                             b=min(b, 6),
@@ -1711,11 +1864,11 @@ def run_dev_val(
                 ]
             )
             hf_hold_map: dict[str, float] = dict(ref_vals.get("hflash_hold_j") or {})
-            hf_cases: dict[str, dict[str, float]] = {}
+            hf_cases: dict[str, dict[str, Any]] = {}
             hf_norm_js: list[float] = []
             hf_trips: list[float] = []
             hf_hold_updated = False
-            for h_idx, (hname, h_build) in enumerate(hf_specs):
+            for h_idx, (hname, h_axis, h_build) in enumerate(hf_specs):
                 if hname not in hf_hold_map:
                     env_hh = h_build()
                     ep_hh = _roll_eval(net, cpu_mirror, env_hh, steps, 9801 + h_idx, amp=False, baseline=hold_policy)
@@ -1725,11 +1878,12 @@ def run_dev_val(
                 env_hf = h_build()
                 ep_hf = _roll_eval(net, cpu_mirror, env_hf, steps, 9801 + h_idx, amp=amp)
                 d_hf = digest(ep_hf)
-                st_hf = _summarize_digest(d_hf)
+                st_hf: dict[str, Any] = dict(_summarize_digest(d_hf))
                 h_ref = max(0.05, float(hf_hold_map[hname]))
                 norm_j = float(st_hf["J"]) / h_ref
                 st_hf["j_hold_ref"] = round(float(hf_hold_map[hname]), 6)
                 st_hf["norm_J"] = round(norm_j, 6)
+                st_hf["generalization_axis"] = h_axis
                 hf_cases[hname] = st_hf
                 hf_norm_js.append(norm_j)
                 hf_trips.append(float(st_hf["trip"]))
@@ -1746,6 +1900,7 @@ def run_dev_val(
                 mean_norm_J=round(float(hf_mean_norm_j), 6),
                 mean_trip=round(float(hf_mean_trip), 6),
                 max_trip=round(float(hf_max_trip), 6),
+                generalization_axes={hname: str(hf_cases[hname]["generalization_axis"]) for hname in hf_cases},
                 cases=hf_cases,
             )
 

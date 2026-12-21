@@ -742,6 +742,41 @@ class AIOM4PublicController:
         spec_t = torch.nan_to_num(spec_t, nan=0.0, posinf=16.0, neginf=-16.0)
         return row, spec_t, prior_t, dt_vec.to(f32), write_auth_mask
 
+    def _clip_prev_req(
+        self,
+        obs: Obs,
+        action: torch.Tensor,
+        write_auth_mask: torch.Tensor,
+        *,
+        unbatched: bool,
+    ) -> torch.Tensor:
+        """Compute `obs_contract/v1` `prev_req` (`sent_clipped_norm_delta`) matching `ControlV1Session` (#558).
+
+        Clips the requested move `action * mv_slew` against available MV bounds `[mv_lo, mv_hi]` and
+        normalizes by `mv_slew_nom`, producing exact `(u_clipped - u_prev) / mv_slew_nom` in `[-1, 1]`
+        (identical across `units="normalized"`, `units="physical"`, and `ControlV1Session`).
+        """
+        dev = self.device
+        f64 = torch.float64
+        mv_pos = _to_tensor(obs["mv_pos"], dev, f64, unbatched=unbatched, expected_ndim_batched=2)
+        mv_lo = _to_tensor(obs["mv_lo"], dev, f64, unbatched=unbatched, expected_ndim_batched=2)
+        mv_hi = _to_tensor(obs["mv_hi"], dev, f64, unbatched=unbatched, expected_ndim_batched=2)
+        mv_slew = _to_tensor(obs["mv_slew"], dev, f64, unbatched=unbatched, expected_ndim_batched=2)
+        mv_slew_nom_raw = obs.get("mv_slew_nom")
+        mv_slew_nom = (
+            _to_tensor(mv_slew_nom_raw, dev, f64, unbatched=unbatched, expected_ndim_batched=2)
+            if mv_slew_nom_raw is not None
+            else mv_slew
+        )
+        a_f64 = action.to(device=dev, dtype=f64).clamp(-1.0, 1.0)
+        raw_delta = a_f64 * mv_slew
+        eff_delta = torch.minimum(torch.maximum(raw_delta, mv_lo - mv_pos), mv_hi - mv_pos)
+        eff_delta = torch.clamp(eff_delta, -mv_slew, mv_slew)
+        safe_nom = mv_slew_nom.clamp_min(1e-12)
+        valid = write_auth_mask.to(device=dev, dtype=torch.bool) & (mv_slew_nom > 1e-12)
+        clipped = torch.where(valid, (eff_delta / safe_nom).clamp(-1.0, 1.0), torch.zeros_like(eff_delta))
+        return torch.nan_to_num(clipped, nan=0.0, posinf=1.0, neginf=-1.0).to(dtype=action.dtype)
+
     @torch.no_grad()
     def act(self, obs: Obs) -> torch.Tensor:
         """Compute bounded finite MV action `[-1, 1]` purely from causal public `obs`."""
@@ -873,6 +908,8 @@ class AIOM4PublicController:
         a = torch.nan_to_num(a, nan=0.0, posinf=1.0, neginf=-1.0).clamp(-1.0, 1.0)
         a = a * write_auth_mask.to(a.dtype)
 
+        prev_req_clipped = self._clip_prev_req(obs, a, write_auth_mask, unbatched=unbatched)
+
         self._last_encoded = dict(
             row=row.detach().clone(),
             hist=self._hist.detach().clone(),
@@ -881,10 +918,11 @@ class AIOM4PublicController:
             fast=fast.detach().clone(),
             mu=mu.detach().clone(),
             action=a.detach().clone(),
+            prev_req=prev_req_clipped.detach().clone(),
             archive_edges=None if self._archive_edges is None else self._archive_edges.detach().clone(),
         )
 
-        self._prev_action = a.detach().clone()
+        self._prev_action = prev_req_clipped.detach().clone()
         self._tick += 1
 
         out = a[0] if unbatched else a
@@ -995,7 +1033,7 @@ class AIOM4PublicController:
 
         a_ext = _to_tensor(issued_action, self.device, torch.float32, unbatched=unbatched, expected_ndim_batched=2)
         a_ext = torch.nan_to_num(a_ext, nan=0.0, posinf=1.0, neginf=-1.0).clamp(-1.0, 1.0) * write_auth_mask.to(torch.float32)
-        self._prev_action = a_ext.detach().clone()
+        self._prev_action = self._clip_prev_req(obs, a_ext, write_auth_mask, unbatched=unbatched).detach().clone()
         self._ctx = None
         self._tick += 1
 

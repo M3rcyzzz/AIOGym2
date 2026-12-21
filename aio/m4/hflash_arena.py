@@ -414,8 +414,17 @@ SHADOW_MECHANISM_GROUPS: tuple[str, ...] = (
     "quiet",
     "comp_networks",
 )
+SHADOW_OUTCOME_CLASSES: tuple[str, ...] = (
+    "held_throughout",
+    "recovered_after_violation",
+    "unrecovered",
+    "short_window_unobserved",
+    "infeasible",
+    "terminated_trip",
+)
 SHADOW_RECOVERY_STREAK_MIN: int = 8
 SHADOW_RECOVERY_ERR_THRESH: float = 1.5
+SHADOW_LEGACY_MEAN_ERR_DEFINITION: str = "mean_norm_err_le_1.5_for_8_ticks"
 
 
 def _huber_sq(x: torch.Tensor, delta: float = _HUBER_DELTA) -> torch.Tensor:
@@ -855,18 +864,45 @@ class HflashPretrainArena:
         self._sh_ever_num_fail = z_bool.clone()
 
         self._sh_cap_triggered = z_bool.clone()
+        self._sh_cap_alive_during = z_bool.clone()
         self._sh_cap_writable = z_bool.clone()
         self._sh_cap_infeasible = z_bool.clone()
+        self._sh_cap_ever_viol = z_bool.clone()
         self._sh_cap_obs_release = z_bool.clone()
+        # Legacy mean-norm-err <= 1.5 streak (explicitly separated as `mean_err_8tick_fall`).
         self._sh_cap_rec_streak = z_long.clone()
         self._sh_cap_rec_max_streak = z_long.clone()
+        # Strict original-task compliance, reachable-ref, hard-bound streaks & post-recovery relapse (#558).
+        self._sh_cap_rec_task_streak = z_long.clone()
+        self._sh_cap_rec_task_max_streak = z_long.clone()
+        self._sh_cap_rec_reach_streak = z_long.clone()
+        self._sh_cap_rec_reach_max_streak = z_long.clone()
+        self._sh_cap_rec_hb_streak = z_long.clone()
+        self._sh_cap_rec_hb_max_streak = z_long.clone()
+        self._sh_cap_relapsed = z_bool.clone()
+
+        if flt is not None and flt.n_slots > 0:
+            self._sh_flt_slot_sched = flt.active.to(device=sim_dev, dtype=torch.bool).clone()
+            self._sh_flt_slot_triggered = torch.zeros_like(self._sh_flt_slot_sched)
+        else:
+            self._sh_flt_slot_sched = torch.zeros((n_b, 0), device=sim_dev, dtype=torch.bool)
+            self._sh_flt_slot_triggered = torch.zeros((n_b, 0), device=sim_dev, dtype=torch.bool)
 
         self._sh_flt_triggered = z_bool.clone()
+        self._sh_flt_alive_during = z_bool.clone()
         self._sh_flt_writable = z_bool.clone()
         self._sh_flt_infeasible = z_bool.clone()
+        self._sh_flt_ever_viol = z_bool.clone()
         self._sh_flt_obs_release = z_bool.clone()
         self._sh_flt_rec_streak = z_long.clone()
         self._sh_flt_rec_max_streak = z_long.clone()
+        self._sh_flt_rec_task_streak = z_long.clone()
+        self._sh_flt_rec_task_max_streak = z_long.clone()
+        self._sh_flt_rec_reach_streak = z_long.clone()
+        self._sh_flt_rec_reach_max_streak = z_long.clone()
+        self._sh_flt_rec_hb_streak = z_long.clone()
+        self._sh_flt_rec_hb_max_streak = z_long.clone()
+        self._sh_flt_relapsed = z_bool.clone()
 
     @torch.no_grad()
     def _update_shadow_event_tracking(
@@ -884,6 +920,9 @@ class HflashPretrainArena:
         dead_next: torch.Tensor,
         new_proc_trip: torch.Tensor,
         new_num_fail: torch.Tensor,
+        spec_all_ok: torch.Tensor,
+        reach_all_ok: torch.Tensor,
+        any_viol: torch.Tensor,
     ) -> None:
         """Pure vectorized on-device update of Stage-1 shadow dynamic event counters (ZERO GPU sync)."""
         alive_pre = ~dead_sim
@@ -914,9 +953,15 @@ class HflashPretrainArena:
             (out.erc.abs().to(torch.float32) * trk_mask + out.viol.abs().to(torch.float32) * zon_mask).sum(dim=1)
             / n_ctrl
         )
-        in_spec_now = alive_post & (
+        legacy_mean_err_ok_now = alive_post & (
             torch.nan_to_num(mean_norm_err, nan=1e9, posinf=1e9, neginf=1e9) <= SHADOW_RECOVERY_ERR_THRESH
         )
+        # Strict original-task compliance (zero CV band/zone violation & zero hard violation while alive),
+        # reachable-ref compliance (~out.outside across active CVs), and hard-bound compliance (~last_any_viol).
+        task_in_spec_now = alive_post & spec_all_ok & (~any_viol)
+        reach_ok_now = alive_post & reach_all_ok
+        hard_bound_ok_now = alive_post & (~any_viol)
+        viol_or_oos_now = (~task_in_spec_now) | any_viol
 
         if cap is not None and cap_on_ch is not None and cap_on_u is not None:
             mv_sat_t = new_st.mv_sat if new_st.mv_sat is not None else torch.zeros_like(new_st.u)
@@ -930,30 +975,98 @@ class HflashPretrainArena:
                 | ((new_st.u <= c_lo + 1e-4) & (c_lo > 0.001))
             )
             self._sh_cap_triggered = self._sh_cap_triggered | (clamped_ch.any(dim=1) & alive_pre)
+            self._sh_cap_alive_during = self._sh_cap_alive_during | (cap_on_u & alive_pre)
             self._sh_cap_writable = self._sh_cap_writable | (cap_on_u & alive_pre & has_writable)
             self._sh_cap_infeasible = self._sh_cap_infeasible | (cap_on_u & alive_pre & infeas_now)
+
+            dur_or_after_c = self._sh_cap_sched & (~self._sh_pre_dead) & (k >= self._sh_cap_k0) & alive_pre
+            self._sh_cap_ever_viol = self._sh_cap_ever_viol | (dur_or_after_c & viol_or_oos_now)
 
             cap_rel_tick = self._sh_cap_sched & (~self._sh_pre_dead) & (self._sh_cap_end > W) & (k == self._sh_cap_end)
             self._sh_cap_obs_release = self._sh_cap_obs_release | (cap_rel_tick & alive_post)
             post_rel_c = self._sh_cap_obs_release & (k >= self._sh_cap_end)
-            next_st_c = torch.where(post_rel_c & in_spec_now, self._sh_cap_rec_streak + 1, torch.zeros_like(self._sh_cap_rec_streak))
-            self._sh_cap_rec_streak = torch.where(post_rel_c, next_st_c, self._sh_cap_rec_streak)
+
+            # Check post-recovery relapse BEFORE advancing streak on tick k so strictly subsequent re-violation counts.
+            was_rec_c = self._sh_cap_rec_task_max_streak >= SHADOW_RECOVERY_STREAK_MIN
+            self._sh_cap_relapsed = self._sh_cap_relapsed | (post_rel_c & was_rec_c & any_viol)
+
+            z_like = torch.zeros_like(self._sh_cap_rec_streak)
+            self._sh_cap_rec_streak = torch.where(
+                post_rel_c,
+                torch.where(post_rel_c & legacy_mean_err_ok_now, self._sh_cap_rec_streak + 1, z_like),
+                self._sh_cap_rec_streak,
+            )
             self._sh_cap_rec_max_streak = torch.maximum(self._sh_cap_rec_max_streak, self._sh_cap_rec_streak)
+
+            self._sh_cap_rec_task_streak = torch.where(
+                post_rel_c,
+                torch.where(post_rel_c & task_in_spec_now, self._sh_cap_rec_task_streak + 1, z_like),
+                self._sh_cap_rec_task_streak,
+            )
+            self._sh_cap_rec_task_max_streak = torch.maximum(self._sh_cap_rec_task_max_streak, self._sh_cap_rec_task_streak)
+
+            self._sh_cap_rec_reach_streak = torch.where(
+                post_rel_c,
+                torch.where(post_rel_c & reach_ok_now, self._sh_cap_rec_reach_streak + 1, z_like),
+                self._sh_cap_rec_reach_streak,
+            )
+            self._sh_cap_rec_reach_max_streak = torch.maximum(self._sh_cap_rec_reach_max_streak, self._sh_cap_rec_reach_streak)
+
+            self._sh_cap_rec_hb_streak = torch.where(
+                post_rel_c,
+                torch.where(post_rel_c & hard_bound_ok_now, self._sh_cap_rec_hb_streak + 1, z_like),
+                self._sh_cap_rec_hb_streak,
+            )
+            self._sh_cap_rec_hb_max_streak = torch.maximum(self._sh_cap_rec_hb_max_streak, self._sh_cap_rec_hb_streak)
 
         flt = self._batch.faults
         if flt is not None and flt.n_slots > 0:
             flt_on_slot = flt.active & (k >= flt.k0) & (k < flt.k0 + flt.dur)
             flt_on_u = flt_on_slot.any(dim=1)
+            self._sh_flt_slot_triggered = self._sh_flt_slot_triggered | (flt_on_slot & alive_pre[:, None])
             self._sh_flt_triggered = self._sh_flt_triggered | (flt_on_u & alive_pre)
+            self._sh_flt_alive_during = self._sh_flt_alive_during | (flt_on_u & alive_pre)
             self._sh_flt_writable = self._sh_flt_writable | (flt_on_u & alive_pre & has_writable)
             self._sh_flt_infeasible = self._sh_flt_infeasible | (flt_on_u & alive_pre & infeas_now)
+
+            dur_or_after_f = self._sh_flt_sched & (~self._sh_pre_dead) & (k >= self._sh_flt_k0) & alive_pre
+            self._sh_flt_ever_viol = self._sh_flt_ever_viol | (dur_or_after_f & viol_or_oos_now)
 
             flt_rel_tick = self._sh_flt_sched & (~self._sh_pre_dead) & (self._sh_flt_end > W) & (k == self._sh_flt_end)
             self._sh_flt_obs_release = self._sh_flt_obs_release | (flt_rel_tick & alive_post)
             post_rel_f = self._sh_flt_obs_release & (k >= self._sh_flt_end)
-            next_st_f = torch.where(post_rel_f & in_spec_now, self._sh_flt_rec_streak + 1, torch.zeros_like(self._sh_flt_rec_streak))
-            self._sh_flt_rec_streak = torch.where(post_rel_f, next_st_f, self._sh_flt_rec_streak)
+
+            was_rec_f = self._sh_flt_rec_task_max_streak >= SHADOW_RECOVERY_STREAK_MIN
+            self._sh_flt_relapsed = self._sh_flt_relapsed | (post_rel_f & was_rec_f & any_viol)
+
+            z_like_f = torch.zeros_like(self._sh_flt_rec_streak)
+            self._sh_flt_rec_streak = torch.where(
+                post_rel_f,
+                torch.where(post_rel_f & legacy_mean_err_ok_now, self._sh_flt_rec_streak + 1, z_like_f),
+                self._sh_flt_rec_streak,
+            )
             self._sh_flt_rec_max_streak = torch.maximum(self._sh_flt_rec_max_streak, self._sh_flt_rec_streak)
+
+            self._sh_flt_rec_task_streak = torch.where(
+                post_rel_f,
+                torch.where(post_rel_f & task_in_spec_now, self._sh_flt_rec_task_streak + 1, z_like_f),
+                self._sh_flt_rec_task_streak,
+            )
+            self._sh_flt_rec_task_max_streak = torch.maximum(self._sh_flt_rec_task_max_streak, self._sh_flt_rec_task_streak)
+
+            self._sh_flt_rec_reach_streak = torch.where(
+                post_rel_f,
+                torch.where(post_rel_f & reach_ok_now, self._sh_flt_rec_reach_streak + 1, z_like_f),
+                self._sh_flt_rec_reach_streak,
+            )
+            self._sh_flt_rec_reach_max_streak = torch.maximum(self._sh_flt_rec_reach_max_streak, self._sh_flt_rec_reach_streak)
+
+            self._sh_flt_rec_hb_streak = torch.where(
+                post_rel_f,
+                torch.where(post_rel_f & hard_bound_ok_now, self._sh_flt_rec_hb_streak + 1, z_like_f),
+                self._sh_flt_rec_hb_streak,
+            )
+            self._sh_flt_rec_hb_max_streak = torch.maximum(self._sh_flt_rec_hb_max_streak, self._sh_flt_rec_hb_streak)
 
     @torch.no_grad()
     def shadow_event_coverage(
@@ -984,6 +1097,7 @@ class HflashPretrainArena:
         pre_dead = self._sh_pre_dead.detach().cpu().bool()
         alive_handover_all = ~pre_dead
         dead_final = self.dead.detach().cpu().bool()
+        dt_cpu = self.dt.detach().cpu().to(torch.float64).reshape(-1)
         ever_live = self._sh_ever_live_step.detach().cpu().bool()
         ever_writ = self._sh_ever_writable.detach().cpu().bool()
         ever_infeas = self._sh_ever_infeasible.detach().cpu().bool()
@@ -1006,17 +1120,28 @@ class HflashPretrainArena:
             overlap: torch.Tensor,
             ev_end: torch.Tensor,
             trig: torch.Tensor,
+            alive_during: torch.Tensor,
             writ: torch.Tensor,
             infeas: torch.Tensor,
+            ever_viol: torch.Tensor,
             obs_rel: torch.Tensor,
-            max_streak: torch.Tensor,
+            max_streak_task: torch.Tensor,
+            max_streak_reach: torch.Tensor,
+            max_streak_hb: torch.Tensor,
+            max_streak_legacy: torch.Tensor,
+            relapsed: torch.Tensor,
+            slot_sched: Optional[torch.Tensor] = None,
+            slot_triggered: Optional[torch.Tensor] = None,
         ) -> dict[str, Any]:
             gen_n = _cnt(sched)
             ha = sched & alive_handover_all
             ov = ha & overlap
+            has_slots = slot_sched is not None and slot_triggered is not None
+            n_slots_sched: Any = int(slot_sched.sum().item()) if has_slots else "unknown"
             if gen_n == 0:
                 fb_zero = dict(terminated_trip=0, infeasible=0, numerical_fail=0, short_window_unobserved=0)
-                return dict(
+                ob_zero = {k: 0 for k in SHADOW_OUTCOME_CLASSES}
+                res_z: dict[str, Any] = dict(
                     execution_fidelity=fidelity,
                     generated=0,
                     handover_alive=0,
@@ -1024,15 +1149,30 @@ class HflashPretrainArena:
                     triggered=0,
                     writable=0,
                     entered_update=(0 if upd_cpu is not None else "unknown"),
+                    entered_update_during_event=(0 if upd_cpu is not None else "unknown"),
                     observed_release=0,
                     sustained_recovery=0,
+                    task_in_spec_recovery=0,
+                    reachable_ref_recovery=0,
+                    hard_bound_recovery=0,
+                    mean_err_8tick_fall=0,
+                    legacy_mean_err_definition=SHADOW_LEGACY_MEAN_ERR_DEFINITION,
+                    sustained_recovery_s_sum=0.0,
+                    sustained_recovery_s_count=0,
+                    sustained_recovery_s_mean=None,
+                    relapse_count=0,
                     terminated_trip=0,
                     infeasible=0,
                     numerical_fail=0,
                     short_window_unobserved=0,
                     failure_breakdown=fb_zero,
+                    outcome_breakdown=ob_zero,
                     phase_counts=_phase_dict(reg),
                 )
+                if has_slots:
+                    res_z["fault_slots_scheduled"] = 0
+                    res_z["fault_slots_triggered"] = 0
+                return res_z
             if t_ran <= 0:
                 fb_unk = dict(
                     terminated_trip="unknown",
@@ -1040,7 +1180,7 @@ class HflashPretrainArena:
                     numerical_fail="unknown",
                     short_window_unobserved="unknown",
                 )
-                return dict(
+                res_u: dict[str, Any] = dict(
                     execution_fidelity=fidelity,
                     generated=gen_n,
                     handover_alive=_cnt(ha),
@@ -1048,40 +1188,88 @@ class HflashPretrainArena:
                     triggered="unknown",
                     writable="unknown",
                     entered_update="unknown",
+                    entered_update_during_event="unknown",
                     observed_release="unknown",
                     sustained_recovery="unknown",
+                    task_in_spec_recovery="unknown",
+                    reachable_ref_recovery="unknown",
+                    hard_bound_recovery="unknown",
+                    mean_err_8tick_fall="unknown",
+                    legacy_mean_err_definition=SHADOW_LEGACY_MEAN_ERR_DEFINITION,
+                    sustained_recovery_s_sum="unknown",
+                    sustained_recovery_s_count="unknown",
+                    sustained_recovery_s_mean="unknown",
+                    relapse_count="unknown",
                     terminated_trip="unknown",
                     infeasible="unknown",
                     numerical_fail="unknown",
                     short_window_unobserved="unknown",
                     failure_breakdown=fb_unk,
+                    outcome_breakdown="unknown",
                     phase_counts=_phase_dict(reg),
                 )
+                if has_slots:
+                    res_u["fault_slots_scheduled"] = n_slots_sched
+                    res_u["fault_slots_triggered"] = "unknown"
+                return res_u
 
             trip_m = ov & ever_trip
             nfail_m = ov & ever_nfail
             infeas_m = ov & infeas
-            rem_ticks = end_tick - ev_end
-            short_unobs_m = ov & (~trip_m) & (~nfail_m) & (~dead_final) & (
-                (ev_end >= end_tick) | (rem_ticks < SHADOW_RECOVERY_STREAK_MIN)
-            )
             obs_rel_m = ov & obs_rel
-            # Sustained recovery NEVER conflates observed_release, short_window_unobserved, or tripped units!
-            sust_rec_m = (
-                obs_rel_m
-                & (~dead_final)
-                & (~trip_m)
-                & (~nfail_m)
-                & (~short_unobs_m)
-                & (rem_ticks >= SHADOW_RECOVERY_STREAK_MIN)
-                & (max_streak >= SHADOW_RECOVERY_STREAK_MIN)
+            rem_ticks = end_tick - ev_end
+
+            # Mutually exclusive 6-way partition of `ov` (sum strictly equals `time_overlap`):
+            # Priority: terminated_trip > infeasible > short_window_unobserved > {held_throughout, recovered_after_violation, unrecovered}.
+            cls_trip = ov & (ever_trip | ever_nfail | dead_final)
+            cls_infeas = ov & (~cls_trip) & infeas
+            cls_short = ov & (~cls_trip) & (~cls_infeas) & (
+                (ev_end >= end_tick) | (rem_ticks < SHADOW_RECOVERY_STREAK_MIN) | (~obs_rel)
             )
+            rem_obs = ov & (~cls_trip) & (~cls_infeas) & (~cls_short)
+            task_rec_ok = max_streak_task >= SHADOW_RECOVERY_STREAK_MIN
+            cls_held = rem_obs & (~ever_viol)
+            cls_rec_after = rem_obs & ever_viol & task_rec_ok
+            cls_unrec = rem_obs & ever_viol & (~task_rec_ok)
+
+            # Strict post-release recovery gates (NEVER conflates short_window_unobserved or tripped/failed units):
+            rec_gate = (
+                obs_rel_m
+                & (~cls_trip)
+                & (~cls_short)
+                & (rem_ticks >= SHADOW_RECOVERY_STREAK_MIN)
+            )
+            task_rec_m = rec_gate & (max_streak_task >= SHADOW_RECOVERY_STREAK_MIN)
+            reach_rec_m = rec_gate & (max_streak_reach >= SHADOW_RECOVERY_STREAK_MIN)
+            hb_rec_m = rec_gate & (max_streak_hb >= SHADOW_RECOVERY_STREAK_MIN)
+            legacy_rec_m = rec_gate & (max_streak_legacy >= SHADOW_RECOVERY_STREAK_MIN)
+            relapse_m = obs_rel_m & relapsed
+
+            rec_s_cnt = _cnt(task_rec_m)
+            rec_s_sum = (
+                float((max_streak_task[task_rec_m].to(torch.float64) * dt_cpu[task_rec_m]).sum().item())
+                if rec_s_cnt > 0
+                else 0.0
+            )
+            rec_s_mean: Optional[float] = round(rec_s_sum / float(rec_s_cnt), 6) if rec_s_cnt > 0 else None
+
             ent_upd: Any = _cnt(ov & ever_live & upd_cpu) if upd_cpu is not None else "unknown"
+            ent_upd_during: Any = (
+                _cnt(ov & alive_during & writ & upd_cpu) if upd_cpu is not None else "unknown"
+            )
             t_trip = _cnt(trip_m)
             t_inf = _cnt(infeas_m)
             t_nfail = _cnt(nfail_m)
-            t_short = _cnt(short_unobs_m)
-            return dict(
+            t_short = _cnt(cls_short)
+            ob_dict = dict(
+                held_throughout=_cnt(cls_held),
+                recovered_after_violation=_cnt(cls_rec_after),
+                unrecovered=_cnt(cls_unrec),
+                short_window_unobserved=t_short,
+                infeasible=_cnt(cls_infeas),
+                terminated_trip=_cnt(cls_trip),
+            )
+            res_ok: dict[str, Any] = dict(
                 execution_fidelity=fidelity,
                 generated=gen_n,
                 handover_alive=_cnt(ha),
@@ -1089,8 +1277,18 @@ class HflashPretrainArena:
                 triggered=_cnt(ov & trig),
                 writable=_cnt(ov & writ),
                 entered_update=ent_upd,
+                entered_update_during_event=ent_upd_during,
                 observed_release=_cnt(obs_rel_m),
-                sustained_recovery=_cnt(sust_rec_m),
+                sustained_recovery=rec_s_cnt,
+                task_in_spec_recovery=rec_s_cnt,
+                reachable_ref_recovery=_cnt(reach_rec_m),
+                hard_bound_recovery=_cnt(hb_rec_m),
+                mean_err_8tick_fall=_cnt(legacy_rec_m),
+                legacy_mean_err_definition=SHADOW_LEGACY_MEAN_ERR_DEFINITION,
+                sustained_recovery_s_sum=round(rec_s_sum, 6),
+                sustained_recovery_s_count=rec_s_cnt,
+                sustained_recovery_s_mean=rec_s_mean,
+                relapse_count=_cnt(relapse_m),
                 terminated_trip=t_trip,
                 infeasible=t_inf,
                 numerical_fail=t_nfail,
@@ -1101,8 +1299,14 @@ class HflashPretrainArena:
                     numerical_fail=t_nfail,
                     short_window_unobserved=t_short,
                 ),
+                outcome_breakdown=ob_dict,
                 phase_counts=_phase_dict(reg),
             )
+            if has_slots:
+                assert slot_triggered is not None
+                res_ok["fault_slots_scheduled"] = n_slots_sched
+                res_ok["fault_slots_triggered"] = int((slot_triggered & ov[:, None]).sum().item())
+            return res_ok
 
         def _build_regime_group(member_mask: torch.Tensor) -> dict[str, Any]:
             gen_n = _cnt(member_mask)
@@ -1122,13 +1326,23 @@ class HflashPretrainArena:
                     triggered=0,
                     writable=0,
                     entered_update=(0 if upd_cpu is not None else "unknown"),
+                    entered_update_during_event=(0 if upd_cpu is not None else "unknown"),
                     observed_release="unknown",
                     sustained_recovery="unknown",
+                    task_in_spec_recovery="unknown",
+                    reachable_ref_recovery="unknown",
+                    hard_bound_recovery="unknown",
+                    mean_err_8tick_fall="unknown",
+                    sustained_recovery_s_sum="unknown",
+                    sustained_recovery_s_count="unknown",
+                    sustained_recovery_s_mean="unknown",
+                    relapse_count="unknown",
                     terminated_trip=0,
                     infeasible=0,
                     numerical_fail=0,
                     short_window_unobserved="unknown",
                     failure_breakdown=fb_z,
+                    outcome_breakdown="unknown",
                     phase_counts="unknown",
                 )
             if t_ran <= 0:
@@ -1146,19 +1360,32 @@ class HflashPretrainArena:
                     triggered="unknown",
                     writable="unknown",
                     entered_update="unknown",
+                    entered_update_during_event="unknown",
                     observed_release="unknown",
                     sustained_recovery="unknown",
+                    task_in_spec_recovery="unknown",
+                    reachable_ref_recovery="unknown",
+                    hard_bound_recovery="unknown",
+                    mean_err_8tick_fall="unknown",
+                    sustained_recovery_s_sum="unknown",
+                    sustained_recovery_s_count="unknown",
+                    sustained_recovery_s_mean="unknown",
+                    relapse_count="unknown",
                     terminated_trip="unknown",
                     infeasible="unknown",
                     numerical_fail="unknown",
                     short_window_unobserved="unknown",
                     failure_breakdown=fb_u,
+                    outcome_breakdown="unknown",
                     phase_counts="unknown",
                 )
             t_trip = _cnt(ha & ever_trip)
             t_inf = _cnt(ha & ever_infeas)
             t_nfail = _cnt(ha & ever_nfail)
             ent_upd: Any = _cnt(ha & ever_live & upd_cpu) if upd_cpu is not None else "unknown"
+            ent_upd_during: Any = (
+                _cnt(ha & ever_live & ever_writ & upd_cpu) if upd_cpu is not None else "unknown"
+            )
             return dict(
                 execution_fidelity=fidelity,
                 generated=gen_n,
@@ -1167,8 +1394,17 @@ class HflashPretrainArena:
                 triggered=_cnt(ha & ever_live),
                 writable=_cnt(ha & ever_writ),
                 entered_update=ent_upd,
+                entered_update_during_event=ent_upd_during,
                 observed_release="unknown",
                 sustained_recovery="unknown",
+                task_in_spec_recovery="unknown",
+                reachable_ref_recovery="unknown",
+                hard_bound_recovery="unknown",
+                mean_err_8tick_fall="unknown",
+                sustained_recovery_s_sum="unknown",
+                sustained_recovery_s_count="unknown",
+                sustained_recovery_s_mean="unknown",
+                relapse_count="unknown",
                 terminated_trip=t_trip,
                 infeasible=t_inf,
                 numerical_fail=t_nfail,
@@ -1179,6 +1415,7 @@ class HflashPretrainArena:
                     numerical_fail=t_nfail,
                     short_window_unobserved="unknown",
                 ),
+                outcome_breakdown="unknown",
                 phase_counts="unknown",
             )
 
@@ -1198,10 +1435,16 @@ class HflashPretrainArena:
             overlap=cap_ov,
             ev_end=self._sh_cap_end.detach().cpu().long(),
             trig=self._sh_cap_triggered.detach().cpu().bool(),
+            alive_during=self._sh_cap_alive_during.detach().cpu().bool(),
             writ=self._sh_cap_writable.detach().cpu().bool(),
             infeas=self._sh_cap_infeasible.detach().cpu().bool(),
+            ever_viol=self._sh_cap_ever_viol.detach().cpu().bool(),
             obs_rel=self._sh_cap_obs_release.detach().cpu().bool(),
-            max_streak=self._sh_cap_rec_max_streak.detach().cpu().long(),
+            max_streak_task=self._sh_cap_rec_task_max_streak.detach().cpu().long(),
+            max_streak_reach=self._sh_cap_rec_reach_max_streak.detach().cpu().long(),
+            max_streak_hb=self._sh_cap_rec_hb_max_streak.detach().cpu().long(),
+            max_streak_legacy=self._sh_cap_rec_max_streak.detach().cpu().long(),
+            relapsed=self._sh_cap_relapsed.detach().cpu().bool(),
         )
 
         # 2. faults
@@ -1220,10 +1463,18 @@ class HflashPretrainArena:
             overlap=flt_ov,
             ev_end=self._sh_flt_end.detach().cpu().long(),
             trig=self._sh_flt_triggered.detach().cpu().bool(),
+            alive_during=self._sh_flt_alive_during.detach().cpu().bool(),
             writ=self._sh_flt_writable.detach().cpu().bool(),
             infeas=self._sh_flt_infeasible.detach().cpu().bool(),
+            ever_viol=self._sh_flt_ever_viol.detach().cpu().bool(),
             obs_rel=self._sh_flt_obs_release.detach().cpu().bool(),
-            max_streak=self._sh_flt_rec_max_streak.detach().cpu().long(),
+            max_streak_task=self._sh_flt_rec_task_max_streak.detach().cpu().long(),
+            max_streak_reach=self._sh_flt_rec_reach_max_streak.detach().cpu().long(),
+            max_streak_hb=self._sh_flt_rec_hb_max_streak.detach().cpu().long(),
+            max_streak_legacy=self._sh_flt_rec_max_streak.detach().cpu().long(),
+            relapsed=self._sh_flt_relapsed.detach().cpu().bool(),
+            slot_sched=self._sh_flt_slot_sched.detach().cpu().bool(),
+            slot_triggered=self._sh_flt_slot_triggered.detach().cpu().bool(),
         )
 
         # 3-6. Non-episodic mechanism/regime groups (mech_drift, cold_start, quiet, comp_networks)
@@ -1238,6 +1489,7 @@ class HflashPretrainArena:
             schema="m4-shadow-event-coverage/v1",
             arena_class=type(self).__name__,
             execution_fidelity=fidelity,
+            legacy_mean_err_definition=SHADOW_LEGACY_MEAN_ERR_DEFINITION,
             n_base_units=int(self.b),
             groups=int(self.groups),
             n_trajectories=n_traj,
@@ -2015,7 +2267,7 @@ class HflashPretrainArena:
         pin_for_cuda = (out_dev.type == "cuda" or sim_dev.type == "cuda") and torch.cuda.is_available()
         for name, val in list(vars(self).items()):
             if isinstance(val, torch.Tensor):
-                target_d = sim_dev if name in sim_attrs else out_dev
+                target_d = sim_dev if (name in sim_attrs or name.startswith("_sh_")) else out_dev
                 if target_d.type == "cuda" and val.device.type == "cpu":
                     if pin_for_cuda and val.numel() >= 1024 and not val.is_pinned():
                         try:
@@ -2117,21 +2369,6 @@ class HflashPretrainArena:
         new_proc_trip = (out.trip.to(torch.bool) & (~num_fail_now)) & (~dead_sim)
         dead_next = dead_sim | bad
 
-        self._update_shadow_event_tracking(
-            k=self._sim_k - 1,
-            task_cur=task_cur,
-            new_st=new_st,
-            out=out,
-            trk_mask=trk_mask,
-            zon_mask=zon_mask,
-            n_ctrl=n_ctrl,
-            mob_sim=mob_sim,
-            dead_sim=dead_sim,
-            dead_next=dead_next,
-            new_proc_trip=new_proc_trip,
-            new_num_fail=new_num_fail,
-        )
-
         raw_op = torch.nan_to_num(loss * active, nan=0.0, posinf=0.0, neginf=0.0).clamp_min(0.0)
         post_ev = 0.5 * newtrip.to(f32) + 3.0 * dead_next.to(f32)
         cost = loss * active + post_ev
@@ -2144,8 +2381,9 @@ class HflashPretrainArena:
         # Separate reachable/delayed-reference margin (~out.outside) from true current-order compliance
         # using pre-step target `sp_pre`, `bandf`, and true task `lo`/`hi` (NEVER display-padded `plo`/`phi`; #507).
         reach_in_band_val = ((~out.outside).to(f32) * ctrl_mask).sum(dim=1) / n_ctrl
+        reach_all_ok = ((~out.outside) | (ctrl_mask <= 0.5)).all(dim=1)
         self.last_reachable_ref_in_band_frac = torch.nan_to_num(reach_in_band_val * active, nan=0.0, posinf=0.0, neginf=0.0)
-        self.last_reachable_ref_all_in_band = (((~out.outside) | (ctrl_mask <= 0.5)).all(dim=1).to(f32)) * active
+        self.last_reachable_ref_all_in_band = (reach_all_ok.to(f32)) * active
 
         trk_b = bc["trk"] > 0
         zon_b = bc["zon"] > 0
@@ -2154,9 +2392,10 @@ class HflashPretrainArena:
         ord_tv = trk_b & ((yt_cur - sp_pre.to(f32)).abs() > bandf_b)
         ord_zv = zon_b & ((yt_cur < task_cur["lo"].to(f32)) | (yt_cur > task_cur["hi"].to(f32)))
         ord_ok = ~(ord_tv | ord_zv)
+        spec_all_ok = ord_ok.all(dim=1)
         in_band_val = (ord_ok.to(f32) * ctrl_mask).sum(dim=1) / n_ctrl
         self.last_spec_in_band_frac = torch.nan_to_num(in_band_val * active, nan=0.0, posinf=0.0, neginf=0.0)
-        self.last_spec_all_in_band = (ord_ok.all(dim=1).to(f32)) * active
+        self.last_spec_all_in_band = (spec_all_ok.to(f32)) * active
 
         metrics = torch.stack(
             (
@@ -2175,6 +2414,24 @@ class HflashPretrainArena:
         max_viol = (out.viol.to(f32) * _BAND_TO_FIELD * zon_mask).amax(dim=1) * active
         any_viol = ((max_viol > 1e-6) | bad) & (~dead_sim)
         econ_cost = torch.zeros_like(max_viol)
+
+        self._update_shadow_event_tracking(
+            k=self._sim_k - 1,
+            task_cur=task_cur,
+            new_st=new_st,
+            out=out,
+            trk_mask=trk_mask,
+            zon_mask=zon_mask,
+            n_ctrl=n_ctrl,
+            mob_sim=mob_sim,
+            dead_sim=dead_sim,
+            dead_next=dead_next,
+            new_proc_trip=new_proc_trip,
+            new_num_fail=new_num_fail,
+            spec_all_ok=spec_all_ok,
+            reach_all_ok=reach_all_ok,
+            any_viol=any_viol,
+        )
         self.last_new_process_trip = new_proc_trip.to(device=out_dev, dtype=f32)
         self.last_new_numeric_fail = new_num_fail.to(device=out_dev, dtype=f32)
         self.last_new_auth_exit = torch.zeros_like(self.last_new_process_trip)
@@ -2796,6 +3053,8 @@ def counterfactual_no_event_check(
     unit_u_delta = torch.zeros(n, device=dev, dtype=torch.float32)
     unit_cv_delta = torch.zeros(n, device=dev, dtype=torch.float32)
     unit_yt_delta = torch.zeros(n, device=dev, dtype=torch.float32)
+    unit_cv_age_delta = torch.zeros(n, device=dev, dtype=torch.float32)
+    unit_cv_known_delta = torch.zeros(n, device=dev, dtype=torch.float32)
 
     for k in range(k_begin, t_end):
         if k < t0:
@@ -2816,16 +3075,30 @@ def counterfactual_no_event_check(
             d_u = (st_ev.u - st_no.u).abs().to(torch.float32).amax(dim=1)
             d_y = (st_ev.y - st_no.y).abs().to(torch.float32).amax(dim=1)
             d_yt = (st_ev.yt - st_no.yt).abs().to(torch.float32).amax(dim=1)
+            obs_ev = hflash_observe(batch, st_ev, k + 1, units="normalized", unpaired=False)
+            obs_no = hflash_observe(batch_no_ev, st_no, k + 1, units="normalized", unpaired=False)
+            d_age = (obs_ev["cv_age"] - obs_no["cv_age"]).abs().to(torch.float32).amax(dim=1)
+            d_known = (obs_ev["cv_known"] - obs_no["cv_known"]).abs().to(torch.float32).amax(dim=1)
             unit_mv_delta = torch.maximum(unit_mv_delta, torch.nan_to_num(d_xv, nan=0.0))
             unit_u_delta = torch.maximum(unit_u_delta, torch.nan_to_num(d_u, nan=0.0))
             unit_cv_delta = torch.maximum(unit_cv_delta, torch.nan_to_num(d_y, nan=0.0))
             unit_yt_delta = torch.maximum(unit_yt_delta, torch.nan_to_num(d_yt, nan=0.0))
+            unit_cv_age_delta = torch.maximum(unit_cv_age_delta, torch.nan_to_num(d_age, nan=0.0))
+            unit_cv_known_delta = torch.maximum(unit_cv_known_delta, torch.nan_to_num(d_known, nan=0.0))
 
     max_mv_delta = float(unit_mv_delta.max().item()) if n > 0 else 0.0
     max_u_delta = float(unit_u_delta.max().item()) if n > 0 else 0.0
     max_cv_delta = float(unit_cv_delta.max().item()) if n > 0 else 0.0
     max_yt_delta = float(unit_yt_delta.max().item()) if n > 0 else 0.0
-    unit_changed = (unit_mv_delta > 0.0) | (unit_cv_delta > 0.0) | (unit_yt_delta > 0.0)
+    max_cv_age_delta = float(unit_cv_age_delta.max().item()) if n > 0 else 0.0
+    max_cv_known_delta = float(unit_cv_known_delta.max().item()) if n > 0 else 0.0
+    unit_changed = (
+        (unit_mv_delta > 0.0)
+        | (unit_cv_delta > 0.0)
+        | (unit_yt_delta > 0.0)
+        | (unit_cv_age_delta > 0.0)
+        | (unit_cv_known_delta > 0.0)
+    )
 
     return dict(
         event_kind=resolved_kind,
@@ -2839,7 +3112,15 @@ def counterfactual_no_event_check(
         max_abs_u_delta=max_u_delta,
         max_abs_cv_delta=max_cv_delta,
         max_abs_yt_delta=max_yt_delta,
-        passed=bool(max_mv_delta > 0.0 or max_cv_delta > 0.0 or max_yt_delta > 0.0),
+        max_abs_cv_age_delta=max_cv_age_delta,
+        max_abs_cv_known_delta=max_cv_known_delta,
+        passed=bool(
+            max_mv_delta > 0.0
+            or max_cv_delta > 0.0
+            or max_yt_delta > 0.0
+            or max_cv_age_delta > 0.0
+            or max_cv_known_delta > 0.0
+        ),
     )
 
 
@@ -2862,7 +3143,9 @@ __all__ = [
     "HFLASH_LINEAR_FAMILIES",
     "HFLASH_LINEAR_MIXTURES",
     "HFLASH_LINEAR_TRAIN_SEED_MAX",
+    "SHADOW_LEGACY_MEAN_ERR_DEFINITION",
     "SHADOW_MECHANISM_GROUPS",
+    "SHADOW_OUTCOME_CLASSES",
     "SHADOW_RECOVERY_ERR_THRESH",
     "SHADOW_RECOVERY_STREAK_MIN",
     "build_hflash_catalog_manifest",

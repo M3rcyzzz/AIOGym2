@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
+from fractions import Fraction
 import math
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence, Union
@@ -31,12 +32,15 @@ from aio.m4.obs_contract import (
     M4CausalContextEngine,
     MV_COORD_RULE,
     OBS_CONTRACT_VERSION,
+    PREV_REQ_SEMANTICS,
     ObsContract,
     parse_obs_contract,
 )
 
 INTERFACE_VERSION: str = "aio.control/v1"
 ADAPTER_VERSION: str = "m4-control-v1-adapter/1.3.0"
+REQ_SOURCES: tuple[str, ...] = ("sent", "advisory_confirmed_clipped", "applied_delta_proxy", "unknown")
+BACKFILL_GRID_RULE: str = "explicit_timestamps_or_t_now_anchored_period"
 
 _ALLOWED_TOP_KEYS: frozenset[str] = frozenset(
     {"version", "id", "revision", "period_s", "max_age_s", "ttl_s", "cv", "dv", "mv", "links"}
@@ -226,6 +230,12 @@ def parse_iso8601(ts: str | datetime) -> datetime:
 
 def format_iso8601(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _period_step_timedelta(period_s: float, steps: int) -> timedelta:
+    """Compute FMI 3.0.2 integer-step duration `steps * period_s` in exact rounded microseconds."""
+    us = round(int(steps) * Fraction(float(period_s)) * 1_000_000)
+    return timedelta(microseconds=us)
 
 
 def _parse_dir_limit(raw: Any) -> tuple[Optional[float], Optional[float]]:
@@ -536,6 +546,9 @@ class ControlV1Capabilities:
     fast: int = 5
     rel_cv_encode: bool = False
     spec_dim: int = F_SPEC
+    prev_req_semantics: str = PREV_REQ_SEMANTICS
+    req_sources: tuple[str, ...] = REQ_SOURCES
+    backfill_grid_rule: str = BACKFILL_GRID_RULE
     supports_dynamic_cv_limits: bool = True
     use_archive_after_warmup: bool = True
     ack_verification_modes: tuple[str, ...] = ACK_VERIFICATION_MODES
@@ -604,6 +617,7 @@ class ControlV1Capabilities:
             fast=contract.fast,
             rel_cv_encode=contract.rel_cv_encode,
             spec_dim=contract.spec_dim,
+            prev_req_semantics=contract.prev_req_semantics,
             supports_dynamic_cv_limits=contract.supports_dynamic_cv_limits,
             use_archive_after_warmup=contract.use_archive_after_warmup,
         )
@@ -622,6 +636,9 @@ class ControlV1Capabilities:
             fast=self.fast,
             rel_cv_encode=self.rel_cv_encode,
             spec_dim=self.spec_dim,
+            prev_req_semantics=self.prev_req_semantics,
+            req_sources=list(self.req_sources),
+            backfill_grid_rule=self.backfill_grid_rule,
             supports_dynamic_cv_limits=self.supports_dynamic_cv_limits,
             use_archive_after_warmup=self.use_archive_after_warmup,
             ack_verification_modes=list(self.ack_verification_modes),
@@ -636,6 +653,7 @@ class ControlV1Capabilities:
                 fast=self.fast,
                 rel_cv_encode=self.rel_cv_encode,
                 spec_dim=self.spec_dim,
+                prev_req_semantics=self.prev_req_semantics,
                 supports_dynamic_cv_limits=self.supports_dynamic_cv_limits,
                 use_archive_after_warmup=self.use_archive_after_warmup,
             ).to_dict(),
@@ -819,6 +837,8 @@ class ControlV1Session:
         self._events: list[tuple[str, _LatestSignal]] = []
         self._event_counter: int = 0
         self._history_rows: list[list[list[float]]] = []
+        self._history_timestamps: list[datetime] = []
+        self._registered_decision_timestamps: list[datetime] = []
         self._cv_frames: dict[str, tuple[float, float]] = {}
         self._mv_frames: dict[str, tuple[float, float]] = {}
         self._prev_as_of: Optional[datetime] = None
@@ -903,6 +923,8 @@ class ControlV1Session:
         self._events.clear()
         self._event_counter = 0
         self._history_rows.clear()
+        self._history_timestamps.clear()
+        self._registered_decision_timestamps.clear()
         self._cv_frames.clear()
         self._mv_frames.clear()
         self._prev_as_of = None
@@ -918,6 +940,21 @@ class ControlV1Session:
         self._decision_seq = 0
         if self._ctx_engine is not None:
             self._ctx_engine.reset()
+
+    def register_decision_timestamps(
+        self,
+        timestamps: Sequence[str | datetime],
+        *,
+        replace: bool = False,
+    ) -> None:
+        """Freeze explicit historical/replay decision timestamps (`ISO 8601` / `datetime`) for exact causal backfill."""
+        parsed = [parse_iso8601(ts) for ts in timestamps]
+        if replace:
+            self._registered_decision_timestamps = sorted(set(parsed))
+        else:
+            self._registered_decision_timestamps = sorted(
+                set(self._registered_decision_timestamps).union(parsed)
+            )
 
     def ingest(self, events: Sequence[Mapping[str, Any]]) -> None:
         """Append raw site events (causal filtering occurs strictly at `suggest(as_of)`)."""
@@ -1522,11 +1559,12 @@ class ControlV1Session:
             elif (not in_limits) and (not can_recover_oob):
                 reason = "base_out_of_limits"
 
-            # Strict causal `req_eff` provenance (#554):
-            # 1) Actual external `sent` event relative to prior `applied` (highest priority)
-            # 2) Confirmed advisory move ONLY when in `advisory` mode and `applied` matches issued proposal
+            # Strict causal `req_eff` provenance (`obs_contract/v1` `sent_clipped_norm_delta`, #554/#558):
+            # 1) Actual external `sent` event relative to prior `applied`: clamp((sent - prev_q) / step, -1, 1)
+            # 2) Confirmed clipped advisory delta ONLY in `advisory` mode when `applied` matches issued proposal:
+            #    identical to `clamp(delta / step, -1, 1)` (NEVER raw unclipped travel fraction `1.0` at saturation)
             # 3) Proxy delta `(applied[t] - applied[t-1]) / step` (explicitly distinguished from `sent`)
-            # 4) Unknown (`0.0`) — NEVER reads unexecuted shadow suggestions!
+            # 4) Unknown (`0.0`) — NEVER feeds unexecuted shadow/replay suggestions!
             prev_q = self._prev_applied.get(mid)
             if sent_val is not None and prev_q is not None and ch.step > 0.0:
                 req_eff = max(-1.0, min(1.0, (sent_val - prev_q) / ch.step))
@@ -1535,13 +1573,13 @@ class ControlV1Session:
                 allow_advisory_memory
                 and self.decision_mode == "advisory"
                 and ack_ok
-                and mid in self._last_advisory_model_action
+                and mid in self._last_advisory_move
                 and mid in self._last_advisory_proposed
                 and base_val is not None
                 and abs(base_val - self._last_advisory_proposed[mid]) <= max(1e-5, 0.05 * ch.step)
             ):
-                req_eff = self._last_advisory_model_action[mid]
-                req_source = "advisory_confirmed"
+                req_eff = self._last_advisory_move[mid]
+                req_source = "advisory_confirmed_clipped"
             elif prev_q is not None and base_val is not None and ch.step > 0.0:
                 req_eff = max(-1.0, min(1.0, (base_val - prev_q) / ch.step))
                 req_source = "applied_delta_proxy"
@@ -1627,44 +1665,60 @@ class ControlV1Session:
 
         return row_enc, spec_enc, mv_states, earliest_expiry, new_applied
 
-    def _backfill_causal_history_before(self, t_now: datetime) -> None:
-        """Materialize any unrecorded prior periodic ticks from bulk-ingested events strictly causally (#554)."""
+    def _backfill_causal_history_before(
+        self,
+        t_now: datetime,
+        *,
+        decision_timestamps: Optional[Sequence[str | datetime]] = None,
+    ) -> None:
+        """Materialize unrecorded prior causal ticks before `t_now` (`explicit_timestamps_or_t_now_anchored_period`).
+
+        Rules (#554/#558, FMI 3.0.2 integer-step anchor counting):
+          - When explicit `decision_timestamps` are passed or registered, evaluate those exact timestamps
+            strictly within `(prev_as_of, t_now)`.
+          - Otherwise, anchor every periodic step `k` directly at the authoritative decision timestamp `t_now`
+            using exact integer-step rational arithmetic `t_k = t_now - round(k * Fraction(period_s) * 1e6) us`
+            (NEVER forward-stepping from `t_first_vis`, avoiding 1-microsecond fractional-period drift).
+          - Strictly enforces `available_at <= tk` with zero tolerance relaxation.
+        """
         vis_events = [
             (sig, rec)
             for sig, rec in self._events
             if rec.available_at <= t_now and rec.sampled_at <= t_now
         ]
-        if not vis_events:
-            return
-        t_min = min(rec.sampled_at for _, rec in vis_events)
-        t_first_vis = min(rec.available_at for _, rec in vis_events)
-        max_hist_ticks = max(
-            256,
-            int(self.obs_contract.window) * (1 + int(self.obs_contract.max_archive_k)) + 8,
-        )
 
-        # Build aligned periodic timestamps covering earliest ingested data up to `t_now`.
-        # When `t_now - t_first_vis` is an integer multiple of `period_s` within microsecond
-        # datetime quantization (<= 2 us), anchor forward from `t_first_vis` so fractional `period_s`
-        # never misses `t0 + j * period_s` events by 1 microsecond while remaining 100% strictly causal.
-        span_s = (t_now - t_first_vis).total_seconds()
-        n_approx = round(span_s / self.period_s) if self.period_s > 0.0 else 0
-        aligned_forward = n_approx >= 1 and abs(span_s - n_approx * self.period_s) <= 2e-6
+        explicit_ts: Optional[list[datetime]] = None
+        if decision_timestamps is not None:
+            explicit_ts = sorted({parse_iso8601(ts) for ts in decision_timestamps})
+        elif self._registered_decision_timestamps and (
+            self._prev_as_of is None or self._registered_decision_timestamps[-1] > self._prev_as_of
+        ):
+            explicit_ts = self._registered_decision_timestamps
+
         grid: list[datetime] = []
-        if aligned_forward:
-            start_j = max(0, n_approx - max_hist_ticks)
-            for j in range(start_j, n_approx):
-                tk = t_first_vis + timedelta(seconds=j * self.period_s)
-                if self._prev_as_of is not None and tk <= self._prev_as_of + timedelta(microseconds=1):
-                    continue
-                grid.append(tk)
+        if explicit_ts is not None:
+            grid = [
+                tk
+                for tk in explicit_ts
+                if tk < t_now and (self._prev_as_of is None or tk > self._prev_as_of)
+            ]
         else:
+            if not vis_events:
+                return
+            t_min = min(rec.sampled_at for _, rec in vis_events)
+            t_first_vis = min(rec.available_at for _, rec in vis_events)
+            max_hist_ticks = max(
+                256,
+                int(self.obs_contract.window) * (1 + int(self.obs_contract.max_archive_k)) + 8,
+            )
+            one_period_td = _period_step_timedelta(self.period_s, 1)
+            min_cutoff = t_min - one_period_td + timedelta(microseconds=1)
             k = 1
             while k <= max_hist_ticks:
-                tk = t_now - timedelta(seconds=k * self.period_s)
+                tk = t_now - _period_step_timedelta(self.period_s, k)
                 if self._prev_as_of is not None and tk <= self._prev_as_of + timedelta(microseconds=1):
                     break
-                if tk < t_min - timedelta(seconds=self.period_s - 1e-6):
+                if tk < min_cutoff:
                     break
                 if tk >= t_first_vis:
                     grid.append(tk)
@@ -1695,6 +1749,7 @@ class ControlV1Session:
                 tk, self.period_s, allow_advisory_memory=False, snap_override=running_snap
             )
             self._history_rows.append(row_k)
+            self._history_timestamps.append(tk)
             for mid, val in app_k.items():
                 self._prev_applied[mid] = val
             self._prev_as_of = tk
@@ -1704,6 +1759,7 @@ class ControlV1Session:
         as_of: str | datetime,
         *,
         decision_id: Optional[str] = None,
+        decision_timestamps: Optional[Sequence[str | datetime]] = None,
     ) -> dict[str, Any]:
         """Produce one `aio.control/v1` decision at `as_of` (idempotent on same `as_of`)."""
         t_now = parse_iso8601(as_of)
@@ -1714,8 +1770,8 @@ class ControlV1Session:
                 f"Non-monotonic decision time: as_of={format_iso8601(t_now)} < prev={format_iso8601(self._prev_as_of)}"
             )
 
-        # Materialize any bulk-ingested historical ticks chronologically BEFORE encoding `t_now` (#554).
-        self._backfill_causal_history_before(t_now)
+        # Materialize any bulk-ingested historical ticks chronologically BEFORE encoding `t_now` (#554/#558).
+        self._backfill_causal_history_before(t_now, decision_timestamps=decision_timestamps)
 
         elapsed_s = (
             self.period_s
@@ -1726,6 +1782,7 @@ class ControlV1Session:
             t_now, elapsed_s, allow_advisory_memory=True
         )
         self._history_rows.append(row_enc)
+        self._history_timestamps.append(t_now)
         self._last_spec_enc = [list(r) for r in spec_enc]
         self._last_mv_states = mv_states
 
@@ -1822,7 +1879,7 @@ class ControlV1Session:
                     moves_out[mid] = mv_entry
                     if self.decision_mode == "advisory":
                         self._last_advisory_move[mid] = 0.0
-                        self._last_advisory_model_action[mid] = dec_a
+                        self._last_advisory_model_action[mid] = 0.0
                         self._last_advisory_proposed[mid] = float(mig["proposed"])
                         self._last_advisory_decision_id[mid] = dec_id
                 else:
@@ -1838,8 +1895,12 @@ class ControlV1Session:
                         mv_entry["permission_status"] = "unknown_read_only"
                     moves_out[mid] = mv_entry
                     if self.decision_mode == "advisory":
-                        self._last_advisory_move[mid] = float(mig["move"])
-                        self._last_advisory_model_action[mid] = dec_a
+                        ch_step = float(self._mv_channels[mid].step)
+                        clipped_norm_delta = (
+                            max(-1.0, min(1.0, float(mig["delta"]) / ch_step)) if ch_step > 0.0 else 0.0
+                        )
+                        self._last_advisory_move[mid] = clipped_norm_delta
+                        self._last_advisory_model_action[mid] = clipped_norm_delta
                         self._last_advisory_proposed[mid] = float(mig["proposed"])
                         self._last_advisory_decision_id[mid] = dec_id
                 continue
@@ -1912,8 +1973,12 @@ class ControlV1Session:
                     mv_entry["permission_status"] = "unknown_read_only"
                 moves_out[mid] = mv_entry
                 if self.decision_mode == "advisory":
-                    self._last_advisory_move[mid] = eff_move
-                    self._last_advisory_model_action[mid] = eff_move
+                    ch_step = float(self._mv_channels[mid].step)
+                    clipped_norm_delta = (
+                        max(-1.0, min(1.0, float(delta) / ch_step)) if ch_step > 0.0 else 0.0
+                    )
+                    self._last_advisory_move[mid] = clipped_norm_delta
+                    self._last_advisory_model_action[mid] = clipped_norm_delta
                     self._last_advisory_proposed[mid] = float(proposed)
                     self._last_advisory_decision_id[mid] = dec_id
 
@@ -1934,6 +1999,7 @@ class ControlV1Session:
             valid_until=format_iso8601(max(t_now, earliest_expiry)),
             decision_mode=self.decision_mode,
             ack_modes={mid: st["ack_mode"] for mid, st in mv_states.items()},
+            req_sources={mid: st["req_source"] for mid, st in mv_states.items()},
             moves=moves_out,
         )
         self._cached_decisions[t_now] = out
@@ -1987,6 +2053,8 @@ class ControlV1Session:
 __all__ = [
     "INTERFACE_VERSION",
     "ADAPTER_VERSION",
+    "REQ_SOURCES",
+    "BACKFILL_GRID_RULE",
     "FOUR_WAY_FIELD_MAPPING",
     "ControlV1Capabilities",
     "ControlV1Session",

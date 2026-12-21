@@ -7,9 +7,11 @@ import json
 import pytest
 import torch
 
-from aio.m4.core import M4Config
+from aio.m4.core import DirectPolicy, M4Config
 from aio.m4.hflash_arena import (
+    SHADOW_LEGACY_MEAN_ERR_DEFINITION,
     SHADOW_MECHANISM_GROUPS,
+    SHADOW_OUTCOME_CLASSES,
     HflashCompositionalArena,
     HflashLinearArena,
     HflashMechArena,
@@ -20,12 +22,13 @@ from aio.m4.train import (
     _metadata_only_event_coverage,
     merge_dynamic_event_coverage,
     parse_args,
+    run_dev_val,
     serialize_dynamic_event_coverage,
     train,
 )
 from hflash.core.step import reset as hflash_reset
 from hflash.core.step import step as hflash_step
-from hflash.core.types import BIG, HORIZON, CapSpec
+from hflash.core.types import BIG, HORIZON, CapSpec, FaultSpec
 from hflash.plants.prior import (
     EVENT_REGIME_HISTORY_ONLY,
     EVENT_REGIME_NAMES,
@@ -191,10 +194,11 @@ def test_five_regime_handover_anchor_w384_and_w640_cap_and_fault(archive_k: int,
         for _ in range(horizon):
             env.step(zero_a)
 
-        # Without updated_mask, entered_update MUST be "unknown" (never fabricated 0)
+        # Without updated_mask, entered_update & entered_update_during_event MUST be "unknown" (never fabricated 0)
         cov_no_upd = env.shadow_event_coverage()
         assert cov_no_upd["execution_fidelity"] == "approx_first_order"
         assert cov_no_upd["by_mechanism_group"][grp_key]["entered_update"] == "unknown"
+        assert cov_no_upd["by_mechanism_group"][grp_key]["entered_update_during_event"] == "unknown"
 
         cov = env.shadow_event_coverage(updated_mask=torch.ones(32, dtype=torch.bool))
         g = cov["by_mechanism_group"][grp_key]
@@ -204,11 +208,17 @@ def test_five_regime_handover_anchor_w384_and_w640_cap_and_fault(archive_k: int,
         assert g["triggered"] > 0
         assert g["writable"] > 0
         assert g["entered_update"] > 0
+        assert 0 < g["entered_update_during_event"] <= g["entered_update"]
         assert g["observed_release"] > 0
+        assert g["sustained_recovery"] == g["task_in_spec_recovery"]
+        assert g["legacy_mean_err_definition"] == SHADOW_LEGACY_MEAN_ERR_DEFINITION
         assert 0 <= g["sustained_recovery"] <= g["observed_release"] <= g["time_overlap"] <= g["handover_alive"] <= g["generated"]
+        assert 0 <= g["task_in_spec_recovery"] <= g["hard_bound_recovery"] <= g["observed_release"]
         # short_window_unobserved and sustained_recovery are strictly disjoint
         assert g["sustained_recovery"] + g["short_window_unobserved"] <= g["time_overlap"]
         assert g["short_window_unobserved"] > 0
+        assert set(g["outcome_breakdown"].keys()) == set(SHADOW_OUTCOME_CLASSES)
+        assert sum(g["outcome_breakdown"].values()) == g["time_overlap"]
         assert set(g["phase_counts"].keys()) == set(EVENT_REGIME_NAMES)
         assert g["phase_counts"]["no_event_control"] > 0
         assert set(g["failure_breakdown"].keys()) == {
@@ -217,6 +227,9 @@ def test_five_regime_handover_anchor_w384_and_w640_cap_and_fault(archive_k: int,
             "numerical_fail",
             "short_window_unobserved",
         }
+        if grp_key == "faults":
+            assert g["fault_slots_scheduled"] >= g["generated"]
+            assert g["fault_slots_triggered"] >= g["triggered"]
 
 
 def test_cold_start_remaps_prehandover_regimes_into_post_handover_release() -> None:
@@ -301,9 +314,18 @@ def test_sustained_recovery_never_counts_short_window_or_tripped_units_and_mech_
     assert cg["short_window_unobserved"] == 2  # units 1 (4 ticks left < 8) and 2 (still active at end)
     assert cg["terminated_trip"] == 1  # unit 3
     # Only unit 0 qualifies for sustained_recovery (unit 1 is short_window, unit 2 never released, unit 3 tripped!)
-    assert cg["sustained_recovery"] <= 1
+    assert cg["sustained_recovery"] == cg["task_in_spec_recovery"] == 1
     assert cg["sustained_recovery"] < cg["observed_release"]
     assert cg["sustained_recovery"] + cg["short_window_unobserved"] + cg["terminated_trip"] <= cg["time_overlap"]
+    assert cg["outcome_breakdown"] == {
+        "held_throughout": 1,
+        "recovered_after_violation": 0,
+        "unrecovered": 0,
+        "short_window_unobserved": 2,
+        "infeasible": 0,
+        "terminated_trip": 1,
+    }
+    assert sum(cg["outcome_breakdown"].values()) == cg["time_overlap"]
 
     # Mech & compositional arenas report exact_ode_inner_loop and honest "unknown" for non-episodic groups
     em = HflashMechArena(
@@ -425,6 +447,8 @@ def test_counterfactual_no_event_check_cap_and_fault_matched_exogenous() -> None
     assert cf_clean["passed"] is False
     assert cf_clean["max_abs_mv_delta"] == 0.0
     assert cf_clean["max_abs_cv_delta"] == 0.0
+    assert cf_clean["max_abs_cv_age_delta"] == 0.0
+    assert cf_clean["max_abs_cv_known_delta"] == 0.0
 
 
 def test_shadow_event_coverage_fork_parity() -> None:
@@ -445,8 +469,27 @@ def test_shadow_event_coverage_fork_parity() -> None:
     assert cov["n_trajectories"] == 16
     cg = cov["by_mechanism_group"]["inner_loop_cap"]
     # Identical actions across 2 forks -> every counter must be an even integer!
-    for k in ("generated", "handover_alive", "time_overlap", "triggered", "writable", "entered_update", "observed_release", "sustained_recovery"):
+    for k in (
+        "generated",
+        "handover_alive",
+        "time_overlap",
+        "triggered",
+        "writable",
+        "entered_update",
+        "entered_update_during_event",
+        "observed_release",
+        "sustained_recovery",
+        "task_in_spec_recovery",
+        "reachable_ref_recovery",
+        "hard_bound_recovery",
+        "mean_err_8tick_fall",
+        "relapse_count",
+        "sustained_recovery_s_count",
+    ):
         assert cg[k] % 2 == 0, f"Fork parity broken on {k}={cg[k]}"
+    for ok_k, ok_v in cg["outcome_breakdown"].items():
+        assert ok_v % 2 == 0, f"Fork parity broken on outcome_breakdown[{ok_k}]={ok_v}"
+    assert sum(cg["outcome_breakdown"].values()) == cg["time_overlap"]
 
 
 def test_coverage_ledger_dynamic_event_coverage_serialization_and_obs_contract(tmp_path) -> None:
@@ -484,6 +527,7 @@ def test_coverage_ledger_dynamic_event_coverage_serialization_and_obs_contract(t
     loaded = json.loads(dumped)
     assert loaded["schema"] == "m4-dynamic-event-coverage/v1"
     assert loaded["stage"] == "shadow_stage1"
+    assert loaded["legacy_mean_err_definition"] == SHADOW_LEGACY_MEAN_ERR_DEFINITION
     assert loaded["batches_observed"] == 3
     assert loaded["batches_by_execution_fidelity"] == {
         "approx_first_order": 1,
@@ -492,13 +536,27 @@ def test_coverage_ledger_dynamic_event_coverage_serialization_and_obs_contract(t
     }
     by_g = loaded["by_mechanism_group"]
     assert set(by_g.keys()) == set(SHADOW_MECHANISM_GROUPS)
-    assert by_g["inner_loop_cap"]["execution_fidelity"] == "approx_first_order"
-    assert by_g["inner_loop_cap"]["generated"] > 0
+    cap_ser = by_g["inner_loop_cap"]
+    assert cap_ser["execution_fidelity"] == "approx_first_order"
+    assert cap_ser["generated"] > 0
+    assert cap_ser["sustained_recovery"] == cap_ser["task_in_spec_recovery"]
+    assert cap_ser["legacy_mean_err_definition"] == SHADOW_LEGACY_MEAN_ERR_DEFINITION
+    assert set(cap_ser["outcome_breakdown"].keys()) == set(SHADOW_OUTCOME_CLASSES)
+    assert sum(cap_ser["outcome_breakdown"].values()) == cap_ser["time_overlap"]
+    assert isinstance(cap_ser["entered_update_during_event"], int)
+    assert isinstance(cap_ser["reachable_ref_recovery"], int)
+    assert isinstance(cap_ser["hard_bound_recovery"], int)
+    assert isinstance(cap_ser["mean_err_8tick_fall"], int)
+    assert isinstance(cap_ser["relapse_count"], int)
+    assert isinstance(cap_ser["sustained_recovery_s_count"], int)
+    assert isinstance(cap_ser["sustained_recovery_s_sum"], (int, float))
     assert by_g["mech_drift"]["execution_fidelity"] == "exact_ode_inner_loop"
     assert by_g["mech_drift"]["observed_release"] == "unknown"
+    assert by_g["mech_drift"]["outcome_breakdown"] == "unknown"
     assert by_g["cold_start"]["execution_fidelity"] == "metadata_only"
     assert by_g["cold_start"]["generated"] == 8
     assert by_g["cold_start"]["triggered"] == "unknown"
+    assert by_g["cold_start"]["outcome_breakdown"] == "unknown"
 
     # 2. End-to-end mini train() + --resume verifying coverage_ledger.json & checkpoint obs_contract
     out_dir = tmp_path / "run_558"
@@ -542,3 +600,300 @@ def test_coverage_ledger_dynamic_event_coverage_serialization_and_obs_contract(t
     assert dec["batches_observed"] == 4
     assert sum(dec["batches_by_execution_fidelity"].values()) == 4
     assert set(dec["by_mechanism_group"].keys()) == set(SHADOW_MECHANISM_GROUPS)
+    for g_ep in ("inner_loop_cap", "faults"):
+        ge = dec["by_mechanism_group"][g_ep]
+        assert set(ge["outcome_breakdown"].keys()) == set(SHADOW_OUTCOME_CLASSES)
+        assert sum(ge["outcome_breakdown"].values()) == ge["time_overlap"]
+
+
+def test_issue_558_seed_20731_strict_recovery_and_6way_outcome_breakdown() -> None:
+    """#558 Finding 1 exact reproducer (`seed=20731, constraint_conflict_cascade, W=640, cap=[652, 718)`):
+    114/114 post-release ticks violate zones on unit 0, so strict `sustained_recovery` & `task_in_spec_recovery`
+    MUST be 0 (and `outcome_breakdown['unrecovered'] >= 1`), while legacy `mean_err_8tick_fall` is tracked separately!
+    """
+    cfg = M4Config(size="tiny", window=128, patch=8, refresh=8, fast=5, archive=4, deadband=0.0)
+    env = HflashLinearArena(
+        cfg,
+        b=16,
+        dims="12x5",
+        seed=20731,
+        device="cpu",
+        steps=192,
+        family="constraint_conflict_cascade",
+        prior="full",
+        history="mixed",
+        archive_k=4,
+    )
+    assert env.w == 640
+    assert not bool(env.pre_dead_mask[0].item())
+    assert int(env._sh_cap_k0[0].item()) == 652
+    assert int(env._sh_cap_end[0].item()) == 718
+
+    zero_a = torch.zeros(16, env.m)
+    u0_post_bad = 0
+    u0_post_good = 0
+    u0_post_spec_ok = 0
+    for t in range(192):
+        k = env.w + t
+        env.step(zero_a)
+        if k >= 718:
+            if bool(env.last_any_viol[0].item()):
+                u0_post_bad += 1
+            else:
+                u0_post_good += 1
+            if float(env.last_spec_all_in_band[0].item()) >= 0.5:
+                u0_post_spec_ok += 1
+
+    assert u0_post_bad == 114 and u0_post_good == 0 and u0_post_spec_ok == 0
+
+    cov = env.shadow_event_coverage(updated_mask=torch.ones(16, dtype=torch.bool))
+    cg = cov["by_mechanism_group"]["inner_loop_cap"]
+    assert cg["task_in_spec_recovery"] == 0
+    assert cg["sustained_recovery"] == 0
+    assert cg["reachable_ref_recovery"] == 0
+    assert cg["hard_bound_recovery"] == 0
+    # Legacy indicator stays explicitly separated and detects the old false-positive 8-tick mean_norm_err fall.
+    assert cg["mean_err_8tick_fall"] >= 1
+    assert cg["legacy_mean_err_definition"] == "mean_norm_err_le_1.5_for_8_ticks"
+    assert cg["sustained_recovery_s_count"] == 0
+    assert cg["sustained_recovery_s_mean"] is None
+    assert cg["outcome_breakdown"]["unrecovered"] >= 1
+    assert cg["outcome_breakdown"]["held_throughout"] == 0
+    assert cg["outcome_breakdown"]["recovered_after_violation"] == 0
+    assert set(cg["outcome_breakdown"].keys()) == set(SHADOW_OUTCOME_CLASSES)
+    assert sum(cg["outcome_breakdown"].values()) == cg["time_overlap"]
+
+
+def test_6way_outcomes_relapse_dt_seconds_fault_slots_and_update_during_event() -> None:
+    """Verify all 6 mutually exclusive outcome classes, relapse_count, dt-weighted sustained_recovery_s_mean,
+    entered_update_during_event separation, and multi-slot fault accounting."""
+    cfg = M4Config(size="tiny", window=16, patch=8, refresh=8, fast=5, archive=0, deadband=0.0)
+    env = HflashLinearArena(
+        cfg,
+        b=6,
+        dims=(4, 2),
+        seed=55811,
+        device="cpu",
+        steps=36,
+        family="standard_v2",
+        quiet=True,
+        history="cold_start",
+    )
+    # Give every unit a distinct physical sample period `dt` and active zone CV 0 so violations/relapse are deterministic.
+    dts = torch.tensor([10.0, 20.0, 30.0, 15.0, 5.0, 25.0], dtype=torch.float32)
+    env._batch.c["dt"] = dts.clone()
+    env.dt = dts.clone()
+    # Ensure CV 0 is an active zone CV on all 6 units with generous initial bounds around yt0.
+    yt0 = env._state.yt.clone()
+    env._batch.c["zon"][:, 0] = 1.0
+    env._batch.c["trk"][:, 0] = 0.0
+    env._batch.c["rowm"][:, 0] = 1.0
+    lo_a, lo_b, lo_s = env._batch.tlay["lo"]
+    hi_a, hi_b, hi_s = env._batch.tlay["hi"]
+    lo_orig = env._batch.T[:, :, lo_a:lo_b].reshape(6, env._batch.nseg, *lo_s).clone()
+    hi_orig = env._batch.T[:, :, hi_a:hi_b].reshape(6, env._batch.nseg, *hi_s).clone()
+    lo_orig[:, :, 0] = yt0[:, 0:1] - 0.50
+    hi_orig[:, :, 0] = yt0[:, 0:1] + 0.50
+    env._batch.T[:, :, lo_a:lo_b] = lo_orig.reshape(6, env._batch.nseg, -1)
+    env._batch.T[:, :, hi_a:hi_b] = hi_orig.reshape(6, env._batch.nseg, -1)
+    env._state.lo[:, :, 0] = (yt0[:, 0:1] - 0.50).expand(-1, env._state.lo.shape[1])
+    env._state.hi[:, :, 0] = (yt0[:, 0:1] + 0.50).expand(-1, env._state.hi.shape[1])
+
+    # Controlled CapSpec across 6 units:
+    # u0: held_throughout (cap [2, 10), 26 ticks left, stays in spec all 36 ticks)
+    # u1: recovered_after_violation + relapse (cap [2, 10), violates at k=4, recovers ticks 10..21 (12 ticks), relapses at k=25)
+    # u2: unrecovered (cap [2, 10), persistently violates zone bound on CV 0)
+    # u3: short_window_unobserved (cap [2, 32), only 4 ticks left < 8)
+    # u4: infeasible (cap [2, 10) with narrow_lim=True and cap_hi < ulo -> limit conflict during cap)
+    # u5: terminated_trip + trips BEFORE cap starts (cap [15, 25), trips at k=6 -> entered_update includes u5, entered_update_during_event excludes u5!)
+    cap_act = torch.zeros(6, 2, dtype=torch.bool)
+    cap_act[:, 0] = True
+    cap_k0 = torch.zeros(6, 2, dtype=torch.long)
+    cap_k0[:, 0] = torch.tensor([2, 2, 2, 2, 2, 15], dtype=torch.long)
+    cap_dur = torch.ones(6, 2, dtype=torch.long)
+    cap_dur[:, 0] = torch.tensor([8, 8, 8, 30, 8, 10], dtype=torch.long)  # ends at 10, 10, 10, 32, 10, 25
+    cap_lo = torch.zeros(6, 2, dtype=torch.float32)
+    cap_hi = torch.ones(6, 2, dtype=torch.float32)
+    cap_hi[:, 0] = (env._batch.start["un"][:, 0] - 0.10).clamp(0.05, 0.85)
+    # Unit 0: gentle cap just below nominal so it triggers clamp without pushing tracked CVs out of band (`held_throughout`)
+    cap_hi[0, 0] = (env._batch.start["un"][0, 0] - 0.002).clamp(0.05, 0.95)
+    env._batch.c["bandf"][0, :] = 0.50
+    # Force MV limit conflict on unit 4 (`narrow_lim=True`, cap_hi < ulo)
+    ulo_a, ulo_b, ulo_s = env._batch.tlay["ulo"]
+    ulo_t = env._batch.T[:, :, ulo_a:ulo_b].reshape(6, env._batch.nseg, *ulo_s).clone()
+    ulo_t[4, :, 0] = 0.40
+    env._batch.T[:, :, ulo_a:ulo_b] = ulo_t.reshape(6, env._batch.nseg, -1)
+    cap_lo[4, 0] = 0.05
+    cap_hi[4, 0] = 0.20
+    narrow = torch.tensor([False, False, False, False, True, False], dtype=torch.bool)
+    env._batch = env._batch.with_cap(
+        CapSpec(
+            active=cap_act,
+            k0=cap_k0,
+            dur=cap_dur,
+            cap_lo=cap_lo,
+            cap_hi=cap_hi,
+            expose_obs=torch.ones(6, dtype=torch.bool),
+            narrow_lim=narrow,
+        )
+    )
+    env._init_shadow_event_tracking()
+
+    def _set_cv0_hi(unit_idx: int, hi_val: float) -> None:
+        h_cur = env._batch.T[:, :, hi_a:hi_b].reshape(6, env._batch.nseg, *hi_s).clone()
+        h_cur[unit_idx, :, 0] = hi_val
+        env._batch.T[:, :, hi_a:hi_b] = h_cur.reshape(6, env._batch.nseg, -1)
+        env._state.hi[unit_idx, :, 0] = hi_val
+
+    z_act = torch.zeros(6, 2)
+    for t in range(36):
+        # Unit 2: persistently violating CV 0 zone bound
+        if t == 2:
+            _set_cv0_hi(2, float(yt0[2, 0].item()) - 0.25)
+        # Unit 1: violate during cap at t=4, restore in-band at t=8, then relapse at t=25 (after >=8 in-spec post-release ticks 10..24!)
+        if t == 4:
+            _set_cv0_hi(1, float(yt0[1, 0].item()) - 0.25)
+        elif t == 8:
+            _set_cv0_hi(1, float(yt0[1, 0].item()) + 0.50)
+        elif t == 25:
+            _set_cv0_hi(1, float(yt0[1, 0].item()) - 0.25)
+        # Unit 5: trip at t=6 BEFORE its cap starts at k=15
+        if t == 6:
+            env._batch.c["trip_lo"] = torch.full((6, 4), float("-inf"))
+            env._batch.c["trip_hi"] = torch.full((6, 4), float("inf"))
+            env._batch.c["trip_hi"][5, :] = -1e6
+        env.step(z_act)
+
+    cov = env.shadow_event_coverage(updated_mask=torch.ones(6, dtype=torch.bool))
+    cg = cov["by_mechanism_group"]["inner_loop_cap"]
+    assert cg["time_overlap"] == 6
+    assert cg["outcome_breakdown"] == {
+        "held_throughout": 1,
+        "recovered_after_violation": 1,
+        "unrecovered": 1,
+        "short_window_unobserved": 1,
+        "infeasible": 1,
+        "terminated_trip": 1,
+    }
+    assert sum(cg["outcome_breakdown"].values()) == cg["time_overlap"]
+    assert cg["relapse_count"] == 1
+    # Units 0 (streak 26, dt=10), 1 (streak 15 on ticks 10..24, dt=20), and 4 (infeasible during cap but recovered after release)
+    # Verify unit 0 and unit 1 recovered and sustained_recovery_s_mean reflects physical unit dt (> 0)!
+    assert cg["sustained_recovery"] == cg["task_in_spec_recovery"]
+    assert cg["task_in_spec_recovery"] >= 2
+    assert cg["sustained_recovery_s_count"] == cg["task_in_spec_recovery"]
+    assert cg["sustained_recovery_s_mean"] is not None and cg["sustained_recovery_s_mean"] > 100.0
+    # Unit 5 was alive at t=0..5 (so entered_update counts it), but died at t=6 before cap started at k=15!
+    assert cg["entered_update"] == 6
+    assert cg["entered_update_during_event"] == 5
+
+    # Multi-slot FaultSpec accounting: 2 active slots on unit 0 + 1 active slot on unit 1 -> 3 slots across 2 units
+    env_f = HflashLinearArena(
+        cfg, b=4, dims=(4, 2), seed=55812, device="cpu", steps=24, family="standard_v2", quiet=True, history="cold_start"
+    )
+    f0 = FaultSpec.from_single(
+        batch_size=4, ncv=4, nmv=2, kind="bad", k0=2, dur=6, row_idx=0, active=[True, True, False, False]
+    )
+    f1 = FaultSpec.from_single(
+        batch_size=4, ncv=4, nmv=2, kind="stick", k0=4, dur=6, mv_idx=0, active=[True, False, False, False]
+    )
+    env_f._batch = env_f._batch.with_faults(FaultSpec.combine([f0, f1]))
+    env_f._init_shadow_event_tracking()
+    for _ in range(24):
+        env_f.step(torch.zeros(4, 2))
+    fg = env_f.shadow_event_coverage(updated_mask=torch.ones(4, dtype=torch.bool))["by_mechanism_group"]["faults"]
+    assert fg["generated"] == 2
+    assert fg["triggered"] == 2
+    assert fg["fault_slots_scheduled"] == 3
+    assert fg["fault_slots_triggered"] == 3
+    assert sum(fg["outcome_breakdown"].values()) == fg["time_overlap"]
+
+
+def test_counterfactual_no_event_check_sensor_fault_age_and_known_deltas() -> None:
+    """Sensor faults (`bad` and flagged `dropout`) must surface non-zero `max_abs_cv_known_delta` (and report
+    `max_abs_cv_age_delta`) even on a calm steady-state plant with zero action where `d_y == d_mv == 0`."""
+    b_base = build_prior(4, seed=55813, dims=(6, 3), family="standard_v2", quiet=True, faults=0.0)
+    zero_act = lambda st, k: torch.zeros(4, 3, dtype=st.u.dtype, device=st.u.device)
+
+    # 1. Instrument bad-quality fault on CV 0 in [4, 14) under calm=True steady state
+    f_bad = FaultSpec.from_single(batch_size=4, ncv=6, nmv=3, kind="bad", k0=4, dur=10, row_idx=0)
+    res_bad = counterfactual_no_event_check(
+        b_base.with_faults(f_bad), event_kind="fault", start_tick=0, steps=20, calm=True, action_fn=zero_act
+    )
+    assert res_bad["passed"] is True
+    assert res_bad["n_event_overlapping"] == 4
+    assert res_bad["n_overlapping_changed"] == 4
+    assert res_bad["max_abs_cv_known_delta"] == 1.0
+    assert isinstance(res_bad["max_abs_cv_age_delta"], float) and res_bad["max_abs_cv_age_delta"] >= 0.0
+
+    # 2. Flagged packet dropout (prob=1.0) on CV 0 in [4, 14)
+    f_drop = FaultSpec.from_single(
+        batch_size=4, ncv=6, nmv=3, kind="dropout", k0=4, dur=10, row_idx=0, param=1.0, flagged=True
+    )
+    res_drop = counterfactual_no_event_check(
+        b_base.with_faults(f_drop), event_kind="fault", start_tick=0, steps=20, calm=True, action_fn=zero_act
+    )
+    assert res_drop["passed"] is True
+    assert res_drop["max_abs_cv_known_delta"] == 1.0
+    assert isinstance(res_drop["max_abs_cv_age_delta"], float) and res_drop["max_abs_cv_age_delta"] >= 0.0
+
+    # 3. Verify `multi_fault_stress` also populates both sensor-fault delta fields cleanly
+    b_mfs = build_prior(
+        16, seed=55814, dims="12x5", family="multi_fault_stress",
+        episode_horizon=HORIZON, event_anchor_tick=128, event_rollout_horizon=64, event_phase_mode="five_regime",
+    )
+    res_mfs = counterfactual_no_event_check(b_mfs, event_kind="fault", start_tick=128, steps=64)
+    assert res_mfs["passed"] is True
+    assert "max_abs_cv_age_delta" in res_mfs and "max_abs_cv_known_delta" in res_mfs
+    assert res_mfs["max_abs_cv_age_delta"] >= 0.0 and res_mfs["max_abs_cv_known_delta"] >= 0.0
+
+
+def test_dev_hflash_uses_5z_branched_tree_and_generalization_axis_tags() -> None:
+    """Dev-val `dev_hflash` must NEVER mislabel 4-zone tree (isomorphic to 4-zone line) as unseen topology:
+    it must use 5-zone branched `tree` (`hf_comp_tree_5z`) and tag every case with `generalization_axis`."""
+    from hflash.plants.compositional_mech import _topology_edges
+
+    # Confirm 5-zone tree is strictly non-isomorphic to all 4 training topologies (degree sequence [3, 2, 1, 1, 1])
+    def _deg_seq(z: int, topo: str) -> list[int]:
+        deg = [0] * z
+        for u, v in _topology_edges(z, topo):
+            deg[u] += 1
+            deg[v] += 1
+        return sorted(deg, reverse=True)
+
+    tree5_deg = _deg_seq(5, "tree")
+    assert 3 in tree5_deg, f"5-zone tree must have a degree-3 branch node, got {tree5_deg}"
+    for train_topo in ("line", "ring", "star", "islands"):
+        assert tree5_deg != _deg_seq(5, train_topo), f"5-zone tree isomorphic to {train_topo}!"
+
+    cfg = M4Config(size="tiny", window=32, patch=8, refresh=8, fast=5, archive=0, deadband=0.0)
+    torch.manual_seed(55815)
+    net = DirectPolicy(cfg).eval()
+    summary = run_dev_val(
+        net,
+        cfg,
+        dev="cpu",
+        eval_batch=2,
+        eval_steps=8,
+        amp=False,
+        include_hflash=True,
+        ref_cache={},
+    )
+    dev_hf = summary["dev_hflash"]
+    cases = dev_hf["cases"]
+    assert "hf_comp_tree_4z" not in cases
+    assert "hf_comp_tree_5z" in cases
+    expected_axes = {
+        "hf_unpaired_12x5": "linear_blind",
+        "hf_scale_24x10": "scale_shift",
+        "hf_fault_12x5": "param_shift",
+        "hf_comp_tree_5z": "structural_topology_shift",
+        "hf_mech_drift_cstr": "in_dist_mech",
+        "hf_mech_drift_dc6z": "in_dist_mech",
+    }
+    for cname, exp_ax in expected_axes.items():
+        assert cname in cases, f"Missing expected dev_hflash case {cname!r}"
+        assert cases[cname]["generalization_axis"] == exp_ax
+        assert dev_hf["generalization_axes"][cname] == exp_ax
+    for cname, cdata in cases.items():
+        assert isinstance(cdata.get("generalization_axis"), str) and len(cdata["generalization_axis"]) > 0

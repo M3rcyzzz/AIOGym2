@@ -28,6 +28,7 @@ CV_COORD_RULES: tuple[str, ...] = (CV_COORD_RULE, LEGACY_CV_COORD_RULE)
 MV_COORD_RULE: str = "fixed_initial_limits_mid_half"
 MV_MODE_ENCODINGS: tuple[str, ...] = ("unified_active_1.0", "per_channel_kind")
 MISSING_MASK_SEMANTICS: str = "ok_col1_zero_fills_ref_or_center"
+PREV_REQ_SEMANTICS: str = "sent_clipped_norm_delta"
 ACK_VERIFICATION_MODES: tuple[str, ...] = ("verified", "unconfigured_degraded")
 
 
@@ -46,6 +47,7 @@ class ObsContract:
     rel_cv_encode: bool = False
     spec_dim: int = F_SPEC
     missing_mask_semantics: str = MISSING_MASK_SEMANTICS
+    prev_req_semantics: str = PREV_REQ_SEMANTICS
     supports_dynamic_cv_limits: bool = True
     use_archive_after_warmup: bool = True
 
@@ -84,6 +86,10 @@ class ObsContract:
             raise ValueError(
                 f"Unsupported missing_mask_semantics={self.missing_mask_semantics!r}; expected {MISSING_MASK_SEMANTICS!r}"
             )
+        if self.prev_req_semantics != PREV_REQ_SEMANTICS:
+            raise ValueError(
+                f"Unsupported prev_req_semantics={self.prev_req_semantics!r}; expected {PREV_REQ_SEMANTICS!r}"
+            )
         if not isinstance(self.supports_dynamic_cv_limits, bool):
             raise ValueError(
                 f"supports_dynamic_cv_limits must be a bool, got {self.supports_dynamic_cv_limits!r}"
@@ -110,6 +116,7 @@ def build_obs_contract(
     mv_mode_encoding: str = "unified_active_1.0",
     use_archive_after_warmup: bool = True,
     cv_coord_rule: str = CV_COORD_RULE,
+    prev_req_semantics: str = PREV_REQ_SEMANTICS,
 ) -> dict[str, Any]:
     """Construct the canonical JSON-safe `obs_contract` dict locked into checkpoints & capabilities."""
     contract = ObsContract(
@@ -124,6 +131,7 @@ def build_obs_contract(
         rel_cv_encode=bool(cfg.rel_cv_encode),
         spec_dim=int(cfg.spec_dim),
         missing_mask_semantics=MISSING_MASK_SEMANTICS,
+        prev_req_semantics=str(prev_req_semantics),
         supports_dynamic_cv_limits=True,
         use_archive_after_warmup=bool(use_archive_after_warmup),
     )
@@ -151,6 +159,7 @@ def parse_obs_contract(
             rel_cv_encode=bool(base_cfg.rel_cv_encode),
             spec_dim=int(base_cfg.spec_dim),
             missing_mask_semantics=MISSING_MASK_SEMANTICS,
+            prev_req_semantics=PREV_REQ_SEMANTICS,
             supports_dynamic_cv_limits=True,
             use_archive_after_warmup=bool(default_use_archive_after_warmup),
         )
@@ -169,6 +178,7 @@ def parse_obs_contract(
             rel_cv_encode=bool(raw.get("rel_cv_encode", base_cfg.rel_cv_encode)),
             spec_dim=int(raw.get("spec_dim", base_cfg.spec_dim)),
             missing_mask_semantics=str(raw.get("missing_mask_semantics", MISSING_MASK_SEMANTICS)),
+            prev_req_semantics=str(raw.get("prev_req_semantics", PREV_REQ_SEMANTICS)),
             supports_dynamic_cv_limits=bool(raw.get("supports_dynamic_cv_limits", True)),
             use_archive_after_warmup=bool(
                 raw.get("use_archive_after_warmup", default_use_archive_after_warmup)
@@ -379,6 +389,7 @@ __all__ = [
     "MV_COORD_RULE",
     "MV_MODE_ENCODINGS",
     "MISSING_MASK_SEMANTICS",
+    "PREV_REQ_SEMANTICS",
     "ACK_VERIFICATION_MODES",
     "ObsContract",
     "build_obs_contract",
