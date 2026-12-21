@@ -428,3 +428,40 @@ def test_issue_505_resume_log_truncation_and_same_length_rewrite(tmp_path, monke
     assert sa_after['last_confirmed_attempt'] == 1
     assert all('run/last.pt' not in batch for batch in pulled_history)
 
+
+def test_new_vm_fast_grabber_and_legacy_fallback(tmp_path, monkeypatch):
+    """new_vm() uses monitoring/grab_g4.py by default and honors legacy_grab fallback."""
+    monkeypatch.setattr(cj, 'ROOT', tmp_path)
+    (tmp_path / 'g4job').mkdir(parents=True)
+    job = {'name': 'g4job', 'gpu': 'G4', 'high_mem': False, 'starts': [], 'grab_workers': 4, 'grab_interval': 0.25}
+
+    seen_cmds = []
+
+    def fake_run(cmd, env=None, timeout=None):
+        seen_cmds.append(list(cmd))
+        out_p = Path(cmd[cmd.index('--out') + 1])
+        out_p.write_text(json.dumps({'ok': True, 'session': 'g4job-1', 'gpu': 'G4', 'endpoint': 'gpu-g4-s-test'}), encoding='utf-8')
+        return cj.subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(cj, 'proxy_env', lambda: dict(cj.os.environ))
+    monkeypatch.setattr(cj.subprocess, 'run', fake_run)
+    sess, gpu = cj.new_vm(job, limit=60)
+    assert (sess, gpu) == ('g4job-1', 'G4')
+    assert seen_cmds and seen_cmds[0][1].endswith('grab_g4.py')
+    assert '--workers' in seen_cmds[0] and seen_cmds[0][seen_cmds[0].index('--workers') + 1] == '4'
+    assert '--interval' in seen_cmds[0] and seen_cmds[0][seen_cmds[0].index('--interval') + 1] == '0.25'
+
+    # Legacy fallback path still works when legacy_grab=True
+    job_legacy = {'name': 'g4job', 'gpu': 'G4', 'high_mem': False, 'starts': [], 'legacy_grab': True}
+    colab_calls = []
+
+    def fake_colab(*args, **kwargs):
+        colab_calls.append(args)
+        return cj.subprocess.CompletedProcess(['colab', *args], 0, '', '')
+
+    monkeypatch.setattr(cj, 'colab', fake_colab)
+    sess2, gpu2 = cj.new_vm(job_legacy, limit=60)
+    assert (sess2, gpu2) == ('g4job-1', 'G4')
+    assert colab_calls and colab_calls[0][:3] == ('new', '-s', 'g4job-1')
+
+
