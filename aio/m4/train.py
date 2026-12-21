@@ -53,6 +53,8 @@ from aio.m4.hflash_arena import (
     HFLASH_TRAIN_MECH_DAE,
     HFLASH_TRAIN_MECH_NX,
     HFLASH_TRAIN_MECH_PLANTS,
+    PLANT_SOLVER_FIDELITIES,
+    PORT_EXECUTION_MODES,
     SHADOW_LEGACY_MEAN_ERR_DEFINITION,
     SHADOW_MECHANISM_GROUPS,
     SHADOW_OUTCOME_CLASSES,
@@ -61,6 +63,7 @@ from aio.m4.hflash_arena import (
     HflashPretrainArena,
     _assert_not_frozen_mech_token,
     build_hflash_catalog_manifest,
+    summarize_port_execution_modes,
     verify_training_catalog_coverage,
 )
 from aio.m4.core import (
@@ -478,6 +481,7 @@ _DYNAMIC_EVENT_SCALAR_KEYS: tuple[str, ...] = (
     "hard_bound_recovery",
     "mean_err_8tick_fall",
     "relapse_count",
+    "held_at_horizon_end",
     "terminated_trip",
     "infeasible",
     "numerical_fail",
@@ -523,7 +527,13 @@ def _blank_dynamic_event_totals() -> dict[str, Any]:
     return dict(
         batches_observed=0,
         batches_by_execution_fidelity={},
-        groups={g: dict(batches=0, fidelities={}) for g in SHADOW_MECHANISM_GROUPS},
+        batches_by_solver_fidelity={},
+        batches_by_port_execution_mode={},
+        ports_by_execution_mode={},
+        groups={
+            g: dict(batches=0, fidelities={}, solver_fidelities={}, port_execution_modes={})
+            for g in SHADOW_MECHANISM_GROUPS
+        },
     )
 
 
@@ -544,6 +554,9 @@ def _metadata_only_event_coverage(
         if not active:
             return dict(
                 execution_fidelity="metadata_only",
+                plant_solver_fidelity="metadata_only",
+                port_execution_modes={},
+                port_execution_mode_counts={},
                 generated=0,
                 handover_alive=0,
                 time_overlap=0,
@@ -561,6 +574,7 @@ def _metadata_only_event_coverage(
                 sustained_recovery_s_count="unknown",
                 sustained_recovery_s_mean="unknown",
                 relapse_count="unknown",
+                held_at_horizon_end="unknown",
                 terminated_trip=0,
                 infeasible=0,
                 numerical_fail=0,
@@ -576,6 +590,9 @@ def _metadata_only_event_coverage(
             )
         return dict(
             execution_fidelity="metadata_only",
+            plant_solver_fidelity="metadata_only",
+            port_execution_modes={},
+            port_execution_mode_counts={},
             generated=n_traj,
             handover_alive="unknown",
             time_overlap="unknown",
@@ -593,6 +610,7 @@ def _metadata_only_event_coverage(
             sustained_recovery_s_count="unknown",
             sustained_recovery_s_mean="unknown",
             relapse_count="unknown",
+            held_at_horizon_end="unknown",
             terminated_trip="unknown",
             infeasible="unknown",
             numerical_fail="unknown",
@@ -611,6 +629,9 @@ def _metadata_only_event_coverage(
         schema="m4-shadow-event-coverage/v1",
         arena_class=f"aux:{desc.get('family', 'unknown')}",
         execution_fidelity="metadata_only",
+        plant_solver_fidelity="metadata_only",
+        port_execution_modes={},
+        port_execution_mode_counts={},
         legacy_mean_err_definition=SHADOW_LEGACY_MEAN_ERR_DEFINITION,
         n_base_units=int(n_base_units),
         groups=max(1, int(groups)),
@@ -629,19 +650,135 @@ def _metadata_only_event_coverage(
     )
 
 
+def _infer_solver_fidelity(raw_solver: Any, legacy_fid: str) -> str:
+    s = str(raw_solver).strip() if raw_solver is not None else ""
+    if s in PLANT_SOLVER_FIDELITIES:
+        return s
+    if legacy_fid == "approx_first_order":
+        return "linear_discrete"
+    if legacy_fid == "metadata_only":
+        return "metadata_only"
+    return "exact_symbolic_ode"
+
+
+def _extract_port_mode_counts(obj: Mapping[str, Any]) -> dict[str, int]:
+    pm_raw = obj.get("port_execution_modes")
+    if isinstance(pm_raw, Mapping) and len(pm_raw) > 0:
+        return summarize_port_execution_modes(pm_raw)
+    cnt_raw = obj.get("port_execution_mode_counts")
+    if isinstance(cnt_raw, Mapping) and len(cnt_raw) > 0:
+        out: dict[str, int] = {}
+        for k, v in cnt_raw.items():
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and int(v) > 0:
+                mk = str(k) if str(k) in PORT_EXECUTION_MODES else "unknown"
+                out[mk] = out.get(mk, 0) + int(v)
+        return {k: out[k] for k in sorted(out)}
+    return {}
+
+
+def _accumulate_into_event_bucket(
+    f_acc: dict[str, Any],
+    entry: Mapping[str, Any],
+    *,
+    ports_delta: Optional[int] = None,
+) -> None:
+    """Merge one mechanism-group batch entry into a single fidelity/solver/port-mode accumulator."""
+    f_acc["batches"] = int(f_acc.get("batches", 0)) + 1
+    if ports_delta is not None:
+        f_acc["ports_observed"] = int(f_acc.get("ports_observed", 0)) + int(ports_delta)
+    c_map = f_acc.setdefault("counters", {})
+    for k in _DYNAMIC_EVENT_SCALAR_KEYS:
+        c_acc = c_map.setdefault(k, dict(sum=0, known_batches=0, unknown_batches=0))
+        v = entry.get(k, "unknown")
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
+            c_acc["sum"] = int(c_acc.get("sum", 0)) + int(v)
+            c_acc["known_batches"] = int(c_acc.get("known_batches", 0)) + 1
+        else:
+            c_acc["unknown_batches"] = int(c_acc.get("unknown_batches", 0)) + 1
+
+    o_acc = f_acc.setdefault(
+        "outcome_breakdown",
+        dict(sums={nm: 0 for nm in _DYNAMIC_EVENT_OUTCOME_KEYS}, known_batches=0, unknown_batches=0),
+    )
+    ob_raw = entry.get("outcome_breakdown")
+    if isinstance(ob_raw, Mapping) and all(
+        isinstance(ob_raw.get(nm), (int, float))
+        and not isinstance(ob_raw.get(nm), bool)
+        and math.isfinite(float(ob_raw.get(nm, 0)))
+        for nm in _DYNAMIC_EVENT_OUTCOME_KEYS
+    ):
+        o_sums = o_acc.setdefault("sums", {nm: 0 for nm in _DYNAMIC_EVENT_OUTCOME_KEYS})
+        for nm in _DYNAMIC_EVENT_OUTCOME_KEYS:
+            o_sums[nm] = int(o_sums.get(nm, 0)) + int(ob_raw[nm])
+        o_acc["known_batches"] = int(o_acc.get("known_batches", 0)) + 1
+    else:
+        o_acc["unknown_batches"] = int(o_acc.get("unknown_batches", 0)) + 1
+
+    sr_acc = f_acc.setdefault(
+        "sustained_recovery_s",
+        dict(sum=0.0, count=0, known_batches=0, unknown_batches=0),
+    )
+    sr_sum_v = entry.get("sustained_recovery_s_sum", "unknown")
+    sr_cnt_v = entry.get("sustained_recovery_s_count", "unknown")
+    if (
+        isinstance(sr_sum_v, (int, float))
+        and not isinstance(sr_sum_v, bool)
+        and math.isfinite(float(sr_sum_v))
+        and isinstance(sr_cnt_v, (int, float))
+        and not isinstance(sr_cnt_v, bool)
+        and math.isfinite(float(sr_cnt_v))
+    ):
+        sr_acc["sum"] = float(sr_acc.get("sum", 0.0)) + float(sr_sum_v)
+        sr_acc["count"] = int(sr_acc.get("count", 0)) + int(sr_cnt_v)
+        sr_acc["known_batches"] = int(sr_acc.get("known_batches", 0)) + 1
+    else:
+        sr_acc["unknown_batches"] = int(sr_acc.get("unknown_batches", 0)) + 1
+
+    pc_raw = entry.get("phase_counts")
+    p_acc = f_acc.setdefault(
+        "phase_counts",
+        dict(sums={nm: 0 for nm in _DYNAMIC_EVENT_PHASE_NAMES}, known_batches=0, unknown_batches=0),
+    )
+    if isinstance(pc_raw, Mapping):
+        p_sums = p_acc.setdefault("sums", {nm: 0 for nm in _DYNAMIC_EVENT_PHASE_NAMES})
+        for nm in _DYNAMIC_EVENT_PHASE_NAMES:
+            pv = pc_raw.get(nm, 0)
+            if isinstance(pv, (int, float)) and not isinstance(pv, bool):
+                p_sums[nm] = int(p_sums.get(nm, 0)) + int(pv)
+        p_acc["known_batches"] = int(p_acc.get("known_batches", 0)) + 1
+    else:
+        p_acc["unknown_batches"] = int(p_acc.get("unknown_batches", 0)) + 1
+
+
 def merge_dynamic_event_coverage(totals: dict[str, Any], step_cov: Mapping[str, Any]) -> None:
-    """Accumulate one batch's `shadow_event_coverage()` into cumulative `totals` (#558)."""
+    """Accumulate one batch's `shadow_event_coverage()` into cumulative `totals` (#558, #554)."""
     totals["batches_observed"] = int(totals.get("batches_observed", 0)) + 1
     top_fid = str(step_cov.get("execution_fidelity", "metadata_only"))
     bfid = totals.setdefault("batches_by_execution_fidelity", {})
     bfid[top_fid] = int(bfid.get(top_fid, 0)) + 1
+
+    top_solver = _infer_solver_fidelity(step_cov.get("plant_solver_fidelity"), top_fid)
+    bsolv = totals.setdefault("batches_by_solver_fidelity", {})
+    bsolv[top_solver] = int(bsolv.get(top_solver, 0)) + 1
+
+    top_pm_counts = _extract_port_mode_counts(step_cov)
+    bpm = totals.setdefault("batches_by_port_execution_mode", {})
+    ppm = totals.setdefault("ports_by_execution_mode", {})
+    if top_pm_counts:
+        for pm_k, pm_cnt in top_pm_counts.items():
+            bpm[pm_k] = int(bpm.get(pm_k, 0)) + 1
+            ppm[pm_k] = int(ppm.get(pm_k, 0)) + int(pm_cnt)
+    else:
+        bpm["unknown"] = int(bpm.get("unknown", 0)) + 1
 
     by_grp = step_cov.get("by_mechanism_group")
     if not isinstance(by_grp, Mapping):
         return
     groups_map = totals.setdefault("groups", {})
     for g_name in SHADOW_MECHANISM_GROUPS:
-        g_acc = groups_map.setdefault(g_name, dict(batches=0, fidelities={}))
+        g_acc = groups_map.setdefault(
+            g_name, dict(batches=0, fidelities={}, solver_fidelities={}, port_execution_modes={})
+        )
         entry = by_grp.get(g_name)
         if not isinstance(entry, Mapping):
             continue
@@ -660,79 +797,31 @@ def merge_dynamic_event_coverage(totals: dict[str, Any], step_cov: Mapping[str, 
         if not (has_gen or has_ctrl_phase):
             continue
         fid = str(entry.get("execution_fidelity", top_fid))
+        entry_solver = _infer_solver_fidelity(entry.get("plant_solver_fidelity", top_solver), fid)
+        entry_pm_counts = _extract_port_mode_counts(entry) or top_pm_counts
+
         g_acc["batches"] = int(g_acc.get("batches", 0)) + 1
         f_map = g_acc.setdefault("fidelities", {})
         f_acc = f_map.setdefault(fid, _blank_fidelity_accum())
-        f_acc["batches"] = int(f_acc.get("batches", 0)) + 1
-        c_map = f_acc.setdefault("counters", {})
-        for k in _DYNAMIC_EVENT_SCALAR_KEYS:
-            c_acc = c_map.setdefault(k, dict(sum=0, known_batches=0, unknown_batches=0))
-            v = entry.get(k, "unknown")
-            if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
-                c_acc["sum"] = int(c_acc.get("sum", 0)) + int(v)
-                c_acc["known_batches"] = int(c_acc.get("known_batches", 0)) + 1
-            else:
-                c_acc["unknown_batches"] = int(c_acc.get("unknown_batches", 0)) + 1
+        _accumulate_into_event_bucket(f_acc, entry)
 
-        o_acc = f_acc.setdefault(
-            "outcome_breakdown",
-            dict(sums={nm: 0 for nm in _DYNAMIC_EVENT_OUTCOME_KEYS}, known_batches=0, unknown_batches=0),
-        )
-        ob_raw = entry.get("outcome_breakdown")
-        if isinstance(ob_raw, Mapping) and all(
-            isinstance(ob_raw.get(nm), (int, float))
-            and not isinstance(ob_raw.get(nm), bool)
-            and math.isfinite(float(ob_raw.get(nm, 0)))
-            for nm in _DYNAMIC_EVENT_OUTCOME_KEYS
-        ):
-            o_sums = o_acc.setdefault("sums", {nm: 0 for nm in _DYNAMIC_EVENT_OUTCOME_KEYS})
-            for nm in _DYNAMIC_EVENT_OUTCOME_KEYS:
-                o_sums[nm] = int(o_sums.get(nm, 0)) + int(ob_raw[nm])
-            o_acc["known_batches"] = int(o_acc.get("known_batches", 0)) + 1
+        s_map = g_acc.setdefault("solver_fidelities", {})
+        s_acc = s_map.setdefault(entry_solver, _blank_fidelity_accum())
+        _accumulate_into_event_bucket(s_acc, entry)
+
+        pm_map = g_acc.setdefault("port_execution_modes", {})
+        if entry_pm_counts:
+            for pm_k, pm_cnt in entry_pm_counts.items():
+                pm_acc = pm_map.setdefault(pm_k, _blank_fidelity_accum())
+                _accumulate_into_event_bucket(pm_acc, entry, ports_delta=pm_cnt)
         else:
-            o_acc["unknown_batches"] = int(o_acc.get("unknown_batches", 0)) + 1
-
-        sr_acc = f_acc.setdefault(
-            "sustained_recovery_s",
-            dict(sum=0.0, count=0, known_batches=0, unknown_batches=0),
-        )
-        sr_sum_v = entry.get("sustained_recovery_s_sum", "unknown")
-        sr_cnt_v = entry.get("sustained_recovery_s_count", "unknown")
-        if (
-            isinstance(sr_sum_v, (int, float))
-            and not isinstance(sr_sum_v, bool)
-            and math.isfinite(float(sr_sum_v))
-            and isinstance(sr_cnt_v, (int, float))
-            and not isinstance(sr_cnt_v, bool)
-            and math.isfinite(float(sr_cnt_v))
-        ):
-            sr_acc["sum"] = float(sr_acc.get("sum", 0.0)) + float(sr_sum_v)
-            sr_acc["count"] = int(sr_acc.get("count", 0)) + int(sr_cnt_v)
-            sr_acc["known_batches"] = int(sr_acc.get("known_batches", 0)) + 1
-        else:
-            sr_acc["unknown_batches"] = int(sr_acc.get("unknown_batches", 0)) + 1
-
-        p_acc = f_acc.setdefault(
-            "phase_counts",
-            dict(sums={nm: 0 for nm in _DYNAMIC_EVENT_PHASE_NAMES}, known_batches=0, unknown_batches=0),
-        )
-        if isinstance(pc_raw, Mapping):
-            p_sums = p_acc.setdefault("sums", {nm: 0 for nm in _DYNAMIC_EVENT_PHASE_NAMES})
-            for nm in _DYNAMIC_EVENT_PHASE_NAMES:
-                pv = pc_raw.get(nm, 0)
-                if isinstance(pv, (int, float)) and not isinstance(pv, bool):
-                    p_sums[nm] = int(p_sums.get(nm, 0)) + int(pv)
-            p_acc["known_batches"] = int(p_acc.get("known_batches", 0)) + 1
-        else:
-            p_acc["unknown_batches"] = int(p_acc.get("unknown_batches", 0)) + 1
+            pm_acc = pm_map.setdefault("unknown", _blank_fidelity_accum())
+            _accumulate_into_event_bucket(pm_acc, entry, ports_delta=0)
 
 
-def _serialize_fidelity_accum(f_acc: Mapping[str, Any], *, execution_fidelity: str) -> dict[str, Any]:
+def _serialize_event_accum_body(f_acc: Mapping[str, Any]) -> dict[str, Any]:
     n_batches = int(f_acc.get("batches", 0))
-    out: dict[str, Any] = dict(
-        execution_fidelity=str(execution_fidelity),
-        batches=n_batches,
-    )
+    out: dict[str, Any] = dict(batches=n_batches)
     c_map = f_acc.get("counters", {})
     unk_metrics: dict[str, int] = {}
     for k in _DYNAMIC_EVENT_SCALAR_KEYS:
@@ -794,14 +883,61 @@ def _serialize_fidelity_accum(f_acc: Mapping[str, Any], *, execution_fidelity: s
     return out
 
 
+def _serialize_fidelity_accum(f_acc: Mapping[str, Any], *, execution_fidelity: str) -> dict[str, Any]:
+    return dict(execution_fidelity=str(execution_fidelity), **_serialize_event_accum_body(f_acc))
+
+
+def _serialize_solver_accum(f_acc: Mapping[str, Any], *, plant_solver_fidelity: str) -> dict[str, Any]:
+    return dict(plant_solver_fidelity=str(plant_solver_fidelity), **_serialize_event_accum_body(f_acc))
+
+
+def _serialize_port_mode_accum(f_acc: Mapping[str, Any], *, port_execution_mode: str) -> dict[str, Any]:
+    return dict(
+        port_execution_mode=str(port_execution_mode),
+        ports_observed=int(f_acc.get("ports_observed", 0)),
+        **_serialize_event_accum_body(f_acc),
+    )
+
+
 def serialize_dynamic_event_coverage(totals: Mapping[str, Any]) -> dict[str, Any]:
-    """Serialize cumulative Stage-1 shadow dynamic event coverage for `coverage_ledger.json` (#558)."""
+    """Serialize cumulative Stage-1 shadow dynamic event coverage for `coverage_ledger.json` (#558, #554)."""
     groups_raw = totals.get("groups", {})
     by_group_out: dict[str, Any] = {}
+    top_by_solver: dict[str, dict[str, Any]] = {}
+    top_by_port_mode: dict[str, dict[str, Any]] = {}
+
+    batches_by_solver = {
+        str(k): int(v) for k, v in sorted((totals.get("batches_by_solver_fidelity") or {}).items())
+    }
+    batches_by_pm = {
+        str(k): int(v) for k, v in sorted((totals.get("batches_by_port_execution_mode") or {}).items())
+    }
+    ports_by_pm = {
+        str(k): int(v) for k, v in sorted((totals.get("ports_by_execution_mode") or {}).items())
+    }
+
+    for sfid, b_cnt in batches_by_solver.items():
+        top_by_solver[sfid] = dict(
+            plant_solver_fidelity=sfid,
+            batches=b_cnt,
+            by_mechanism_group={},
+        )
+    for pm_k, b_cnt in batches_by_pm.items():
+        top_by_port_mode[pm_k] = dict(
+            port_execution_mode=pm_k,
+            batches=b_cnt,
+            ports_observed=int(ports_by_pm.get(pm_k, 0)),
+            by_mechanism_group={},
+        )
+
     for g_name in SHADOW_MECHANISM_GROUPS:
         g_acc = groups_raw.get(g_name, {}) if isinstance(groups_raw, Mapping) else {}
         f_map = g_acc.get("fidelities", {}) if isinstance(g_acc, Mapping) else {}
+        s_map = g_acc.get("solver_fidelities", {}) if isinstance(g_acc, Mapping) else {}
+        pm_map = g_acc.get("port_execution_modes", {}) if isinstance(g_acc, Mapping) else {}
         fids_seen = sorted(str(f) for f in f_map.keys())
+        solvers_seen = sorted(str(s) for s in s_map.keys())
+        pms_seen = sorted(str(p) for p in pm_map.keys())
         if len(fids_seen) == 0:
             default_unk = g_name not in ("inner_loop_cap", "faults")
             is_faults = g_name == "faults"
@@ -809,6 +945,11 @@ def serialize_dynamic_event_coverage(totals: Mapping[str, Any]) -> dict[str, Any
                 execution_fidelity="unobserved",
                 execution_fidelities_seen=[],
                 by_execution_fidelity={},
+                plant_solver_fidelity="unobserved",
+                solver_fidelities_seen=[],
+                by_solver_fidelity={},
+                port_execution_modes_seen=[],
+                by_port_execution_mode={},
                 batches=0,
                 generated=0,
                 handover_alive=0,
@@ -827,6 +968,7 @@ def serialize_dynamic_event_coverage(totals: Mapping[str, Any]) -> dict[str, Any
                 sustained_recovery_s_count=("unknown" if default_unk else 0),
                 sustained_recovery_s_mean=("unknown" if default_unk else None),
                 relapse_count=("unknown" if default_unk else 0),
+                held_at_horizon_end=("unknown" if default_unk else 0),
                 terminated_trip=0,
                 infeasible=0,
                 numerical_fail=0,
@@ -859,7 +1001,30 @@ def serialize_dynamic_event_coverage(totals: Mapping[str, Any]) -> dict[str, Any
             fid: _serialize_fidelity_accum(f_map[fid], execution_fidelity=fid)
             for fid in fids_seen
         }
-        # Merge across fidelities for the group summary while keeping per-fidelity breakdowns explicit.
+        by_solver_ser = {
+            sfid: _serialize_solver_accum(s_map[sfid], plant_solver_fidelity=sfid)
+            for sfid in solvers_seen
+        }
+        by_pm_ser = {
+            pm_k: _serialize_port_mode_accum(pm_map[pm_k], port_execution_mode=pm_k)
+            for pm_k in pms_seen
+        }
+        for sfid, s_ser in by_solver_ser.items():
+            top_by_solver.setdefault(
+                sfid, dict(plant_solver_fidelity=sfid, batches=int(batches_by_solver.get(sfid, 0)), by_mechanism_group={})
+            )["by_mechanism_group"][g_name] = s_ser
+        for pm_k, pm_ser in by_pm_ser.items():
+            top_by_port_mode.setdefault(
+                pm_k,
+                dict(
+                    port_execution_mode=pm_k,
+                    batches=int(batches_by_pm.get(pm_k, 0)),
+                    ports_observed=int(ports_by_pm.get(pm_k, 0)),
+                    by_mechanism_group={},
+                ),
+            )["by_mechanism_group"][g_name] = pm_ser
+
+        # Merge across fidelities for the group summary while keeping per-fidelity, per-solver, & per-port-mode breakdowns explicit.
         merged_acc = _blank_fidelity_accum()
         for fid in fids_seen:
             fa = f_map[fid]
@@ -886,9 +1051,19 @@ def serialize_dynamic_event_coverage(totals: Mapping[str, Any]) -> dict[str, Any
             for nm in _DYNAMIC_EVENT_PHASE_NAMES:
                 merged_acc["phase_counts"]["sums"][nm] += int(src_p.get("sums", {}).get(nm, 0))
         grp_fid = fids_seen[0] if len(fids_seen) == 1 else "mixed"
+        grp_solver = (
+            solvers_seen[0]
+            if len(solvers_seen) == 1
+            else ("mixed" if len(solvers_seen) > 1 else "unobserved")
+        )
         grp_ser = _serialize_fidelity_accum(merged_acc, execution_fidelity=grp_fid)
         grp_ser["execution_fidelities_seen"] = fids_seen
         grp_ser["by_execution_fidelity"] = by_fid_ser
+        grp_ser["plant_solver_fidelity"] = grp_solver
+        grp_ser["solver_fidelities_seen"] = solvers_seen
+        grp_ser["by_solver_fidelity"] = by_solver_ser
+        grp_ser["port_execution_modes_seen"] = pms_seen
+        grp_ser["by_port_execution_mode"] = by_pm_ser
         by_group_out[g_name] = grp_ser
 
     return dict(
@@ -900,6 +1075,11 @@ def serialize_dynamic_event_coverage(totals: Mapping[str, Any]) -> dict[str, Any
             str(k): int(v)
             for k, v in sorted((totals.get("batches_by_execution_fidelity") or {}).items())
         },
+        batches_by_solver_fidelity=batches_by_solver,
+        batches_by_port_execution_mode=batches_by_pm,
+        ports_by_execution_mode=ports_by_pm,
+        by_solver_fidelity={k: top_by_solver[k] for k in sorted(top_by_solver)},
+        by_port_execution_mode={k: top_by_port_mode[k] for k in sorted(top_by_port_mode)},
         by_mechanism_group=by_group_out,
     )
 

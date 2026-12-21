@@ -9,6 +9,9 @@ import torch
 
 from aio.m4.core import DirectPolicy, M4Config
 from aio.m4.hflash_arena import (
+    MECH_PORT_EXECUTION_MODES,
+    PLANT_SOLVER_FIDELITIES,
+    PORT_EXECUTION_MODES,
     SHADOW_LEGACY_MEAN_ERR_DEFINITION,
     SHADOW_MECHANISM_GROUPS,
     SHADOW_OUTCOME_CLASSES,
@@ -17,6 +20,7 @@ from aio.m4.hflash_arena import (
     HflashMechArena,
     counterfactual_no_event_check,
 )
+from aio.m4.hflash_controller import AIOM4PublicController
 from aio.m4.train import (
     _blank_dynamic_event_totals,
     _metadata_only_event_coverage,
@@ -26,6 +30,7 @@ from aio.m4.train import (
     serialize_dynamic_event_coverage,
     train,
 )
+from hflash.core.step import observe as hflash_observe
 from hflash.core.step import reset as hflash_reset
 from hflash.core.step import step as hflash_step
 from hflash.core.types import BIG, HORIZON, CapSpec, FaultSpec
@@ -897,3 +902,301 @@ def test_dev_hflash_uses_5z_branched_tree_and_generalization_axis_tags() -> None
         assert dev_hf["generalization_axes"][cname] == exp_ax
     for cname, cdata in cases.items():
         assert isinstance(cdata.get("generalization_axis"), str) and len(cdata["generalization_axis"]) > 0
+
+
+def test_issue_554_orthogonal_solver_fidelity_and_port_execution_modes_ledger() -> None:
+    """#554 (14:49:49Z): Split legacy `exact_ode_inner_loop` into orthogonal `plant_solver_fidelity` &
+    per-port `port_execution_modes` across `qtank`, `ph` (DAE), `excstr`, `mixing_tank_cascade`,
+    linear, compositional networks, and `coverage_ledger.json` aggregation without breaking legacy fields."""
+    cfg = M4Config(size="tiny", window=16, patch=8, refresh=8, fast=5, archive=0, deadband=0.0)
+
+    # 1. qtank -> exact_symbolic_ode + all direct_actuator
+    e_qtank = HflashMechArena(
+        cfg, b=2, plant_name="qtank", seed=55401, device="cpu", steps=8,
+        history="cold_start", industrial_drift=True,
+    )
+    for _ in range(8):
+        e_qtank.step(torch.zeros(2, e_qtank.m))
+    cov_qtank = e_qtank.shadow_event_coverage(updated_mask=torch.ones(2, dtype=torch.bool))
+    assert cov_qtank["execution_fidelity"] == "exact_ode_inner_loop"  # legacy preserved
+    assert cov_qtank["plant_solver_fidelity"] == "exact_symbolic_ode"
+    assert cov_qtank["port_execution_modes"] == {"v1": "direct_actuator", "v2": "direct_actuator"}
+    assert cov_qtank["port_execution_mode_counts"] == {"direct_actuator": 2}
+
+    # 2. ph -> exact_symbolic_dae + all direct_actuator
+    e_ph = HflashMechArena(
+        cfg, b=2, plant_name="ph", seed=55402, device="cpu", steps=8,
+        history="cold_start", industrial_drift=True,
+    )
+    for _ in range(8):
+        e_ph.step(torch.zeros(2, e_ph.m))
+    cov_ph = e_ph.shadow_event_coverage(updated_mask=torch.ones(2, dtype=torch.bool))
+    assert cov_ph["execution_fidelity"] == "exact_ode_inner_loop"
+    assert cov_ph["plant_solver_fidelity"] == "exact_symbolic_dae"
+    assert cov_ph["port_execution_modes"] == {"q3": "direct_actuator", "q1": "direct_actuator"}
+
+    # 3. excstr -> exact_symbolic_ode + Tsp: explicit_inner_pi, q: direct_actuator
+    e_excstr = HflashMechArena(
+        cfg, b=2, plant_name="excstr", seed=55403, device="cpu", steps=8,
+        history="cold_start", industrial_drift=True,
+    )
+    for _ in range(8):
+        e_excstr.step(torch.zeros(2, e_excstr.m))
+    cov_excstr = e_excstr.shadow_event_coverage(updated_mask=torch.ones(2, dtype=torch.bool))
+    assert cov_excstr["plant_solver_fidelity"] == "exact_symbolic_ode"
+    assert cov_excstr["port_execution_modes"] == {"Tsp": "explicit_inner_pi", "q": "direct_actuator"}
+    assert cov_excstr["port_execution_mode_counts"] == {"direct_actuator": 1, "explicit_inner_pi": 1}
+
+    # 4. mixing_tank_cascade -> exact_symbolic_ode + 1st-order followers & direct substitution (NEVER explicit_inner_pi!)
+    e_mix = HflashMechArena(
+        cfg, b=2, plant_name="mixing_tank_cascade", seed=55404, device="cpu", steps=8,
+        history="cold_start", industrial_drift=True,
+    )
+    for _ in range(8):
+        e_mix.step(torch.zeros(2, e_mix.m))
+    cov_mix = e_mix.shadow_event_coverage(updated_mask=torch.ones(2, dtype=torch.bool))
+    assert cov_mix["plant_solver_fidelity"] == "exact_symbolic_ode"
+    assert cov_mix["port_execution_modes"] == {
+        "F_hot_sp": "direct_substitution",
+        "F_cold_sp": "first_order_follower_approx",
+        "F_out_sp": "first_order_follower_approx",
+        "Q_coil": "direct_substitution",
+    }
+    assert "explicit_inner_pi" not in cov_mix["port_execution_modes"].values()
+    assert cov_mix["port_execution_mode_counts"] == {
+        "direct_substitution": 2,
+        "first_order_follower_approx": 2,
+    }
+
+    # 5. Linear MIMO -> linear_discrete + all first_order_follower_approx
+    e_lin = HflashLinearArena(
+        cfg, b=4, dims=(4, 2), seed=55405, device="cpu", steps=12,
+        family="constraint_conflict_cascade", prior="full", history="cold_start",
+    )
+    for _ in range(12):
+        e_lin.step(torch.zeros(4, e_lin.m))
+    cov_lin = e_lin.shadow_event_coverage(updated_mask=torch.ones(4, dtype=torch.bool))
+    assert cov_lin["execution_fidelity"] == "approx_first_order"
+    assert cov_lin["plant_solver_fidelity"] == "linear_discrete"
+    assert cov_lin["port_execution_modes"] == {
+        "mv_0": "first_order_follower_approx",
+        "mv_1": "first_order_follower_approx",
+    }
+
+    # 6. Compositional networks -> exact_symbolic_ode + exact per-port direct_actuator tags
+    e_comp = HflashCompositionalArena(
+        cfg, b=2, comp_family="thermal", n_zones=2, topology="line",
+        seed=55406, device="cpu", steps=8, history="cold_start",
+    )
+    for _ in range(8):
+        e_comp.step(torch.zeros(2, e_comp.m))
+    cov_comp = e_comp.shadow_event_coverage(updated_mask=torch.ones(2, dtype=torch.bool))
+    assert cov_comp["plant_solver_fidelity"] == "exact_symbolic_ode"
+    assert cov_comp["port_execution_modes"] == {
+        "u_hdr": "direct_actuator",
+        "u_chw_1": "direct_actuator",
+        "u_chw_2": "direct_actuator",
+        "u_trim_1": "direct_actuator",
+        "u_trim_2": "direct_actuator",
+    }
+
+    # 7. Metadata-only aux fallback -> metadata_only + unknown port mode
+    cov_meta = _metadata_only_event_coverage(
+        dict(family="physical_field", history="cold_start", regime="ordinary"),
+        n_base_units=2,
+        groups=2,
+        updated_mask=torch.ones(4, dtype=torch.bool),
+    )
+    assert cov_meta["plant_solver_fidelity"] == "metadata_only"
+    assert cov_meta["port_execution_modes"] == {}
+
+    # 8. Aggregate all 7 batches cleanly into coverage_ledger dynamic_event_coverage & check JSON safety!
+    totals = _blank_dynamic_event_totals()
+    for c_item in (cov_qtank, cov_ph, cov_excstr, cov_mix, cov_lin, cov_comp, cov_meta):
+        merge_dynamic_event_coverage(totals, c_item)
+    ser = serialize_dynamic_event_coverage(totals)
+    loaded = json.loads(json.dumps(ser, allow_nan=False))
+
+    assert loaded["batches_observed"] == 7
+    assert loaded["batches_by_execution_fidelity"] == {
+        "approx_first_order": 1,
+        "exact_ode_inner_loop": 5,
+        "metadata_only": 1,
+    }
+    assert loaded["batches_by_solver_fidelity"] == {
+        "exact_symbolic_dae": 1,
+        "exact_symbolic_ode": 4,
+        "linear_discrete": 1,
+        "metadata_only": 1,
+    }
+    assert sum(loaded["batches_by_solver_fidelity"].values()) == loaded["batches_observed"]
+    assert set(loaded["by_solver_fidelity"].keys()) == set(PLANT_SOLVER_FIDELITIES)
+    assert set(loaded["by_port_execution_mode"].keys()) == set(PORT_EXECUTION_MODES)
+    assert loaded["by_port_execution_mode"]["explicit_inner_pi"]["batches"] == 1
+    assert loaded["by_port_execution_mode"]["explicit_inner_pi"]["ports_observed"] == 1
+    assert loaded["by_port_execution_mode"]["direct_substitution"]["batches"] == 1
+    assert loaded["by_port_execution_mode"]["direct_substitution"]["ports_observed"] == 2
+    assert loaded["by_port_execution_mode"]["first_order_follower_approx"]["batches"] == 2
+    assert loaded["by_port_execution_mode"]["first_order_follower_approx"]["ports_observed"] == 4
+    assert loaded["by_port_execution_mode"]["direct_actuator"]["batches"] == 4
+    assert loaded["by_port_execution_mode"]["direct_actuator"]["ports_observed"] == 10  # qtank 2 + ph 2 + excstr 1 + comp 5
+    assert loaded["by_port_execution_mode"]["unknown"]["batches"] == 1
+    assert loaded["by_mechanism_group"]["mech_drift"]["by_solver_fidelity"]["exact_symbolic_dae"]["batches"] == 1
+    assert loaded["by_mechanism_group"]["mech_drift"]["by_port_execution_mode"]["explicit_inner_pi"]["ports_observed"] == 1
+
+    # 9. Seamless backward-compatible resume from legacy in-flight checkpoint `totals` lacking new keys!
+    legacy_totals = {
+        "batches_observed": 1,
+        "batches_by_execution_fidelity": {"exact_ode_inner_loop": 1},
+        "groups": {g: {"batches": 0, "fidelities": {}} for g in SHADOW_MECHANISM_GROUPS},
+    }
+    merge_dynamic_event_coverage(legacy_totals, cov_excstr)
+    ser_leg = serialize_dynamic_event_coverage(legacy_totals)
+    assert ser_leg["batches_observed"] == 2
+    assert ser_leg["batches_by_solver_fidelity"]["exact_symbolic_ode"] == 1
+    assert ser_leg["by_port_execution_mode"]["explicit_inner_pi"]["ports_observed"] == 1
+    assert len(MECH_PORT_EXECUTION_MODES) >= 34
+
+
+def test_issue_558_train_side_prev_req_clipping_parity_qtank_seed_26173() -> None:
+    """#558 (15:36Z): `HflashPretrainArena.step()` and `_warmup_batch()` MUST record clipped
+    `sent_clipped_norm_delta` in `row_mv[..., 3]` matching `AIOM4PublicController._clip_prev_req()`
+    through boundary saturation (`0 < clipped < 1`, then `0.0` once pinned), without altering raw actions."""
+    cfg = M4Config(size="tiny", window=16, patch=8, refresh=8, fast=5, archive=0, deadband=0.0)
+    net = DirectPolicy(cfg).eval()
+    for perm in (False, True):
+        env_q = HflashMechArena(
+            cfg,
+            b=1,
+            plant_name="qtank",
+            seed=26173,
+            device="cpu",
+            steps=20,
+            history="cold_start",
+            permute_slots=perm,
+        )
+        ctl = AIOM4PublicController(net, use_archive_after_warmup=False)
+        ctl.reset(env_q._batch.public_spec(units="normalized", unpaired=False))
+        a_hi = torch.ones(1, env_q.m)
+
+        saw_fractional_clip = False
+        saw_zero_pinned = False
+        max_col3_err = 0.0
+        for _ in range(18):
+            obs_pre = hflash_observe(env_q._batch, env_q._state, env_q._sim_k, units="normalized", unpaired=False)
+            ctl.observe_external_step(obs_pre, a_hi)
+            env_q.step(a_hi)
+            env_col3 = env_q.snap[0, env_q.c :, 3]
+            ctl_col3 = ctl._prev_action[0]
+            max_col3_err = max(max_col3_err, float((env_col3 - ctl_col3).abs().max().item()))
+            for val in env_col3.tolist():
+                if 1e-4 < val < 1.0 - 1e-4:
+                    saw_fractional_clip = True
+                if abs(val) < 1e-6:
+                    saw_zero_pinned = True
+
+        assert saw_fractional_clip, f"Expected fractional clipped prev_req on boundary hit (perm={perm})"
+        assert saw_zero_pinned, f"Expected exact 0.0 clipped prev_req once pinned at limit (perm={perm})"
+        assert max_col3_err < 1e-5, f"Train vs PublicController col3 prev_req mismatch={max_col3_err} (perm={perm})"
+
+    # Also verify non-cold-start warmup (`history='mixed'`) stays strictly bounded in [-1, 1] and matches clipped deltas.
+    env_mix = HflashMechArena(
+        cfg, b=2, plant_name="qtank", seed=26173, device="cpu", steps=16, history="mixed", permute_slots=True
+    )
+    assert float(env_mix.hist[:, :, env_mix.c :, 3].abs().max().item()) <= 1.0 + 1e-6
+
+
+def test_issue_558_chronological_violation_recovery_ordering_seed_12347_unit_23() -> None:
+    """#558 (15:36Z): Exact reproducer (`seed=12347, multi_fault_stress, b=32, dims='12x5', W=640, steps=96`,
+    unit 23): fault releases at 684, stays good BEFORE violating, violates for the FIRST time at 727..735,
+    and never recovers after 727 -> MUST be classified `unrecovered` (NEVER `recovered_after_violation`)!"""
+    cfg4 = M4Config(size="tiny", window=128, patch=8, refresh=8, fast=5, archive=4, deadband=0.0)
+    env_f = HflashLinearArena(
+        cfg4,
+        b=32,
+        dims="12x5",
+        seed=12347,
+        device="cpu",
+        steps=96,
+        family="multi_fault_stress",
+        prior="full",
+        history="mixed",
+        archive_k=4,
+    )
+    assert env_f.w == 640
+    assert int(env_f._sh_flt_end[23].item()) == 684
+    assert not bool(env_f._sh_pre_dead[23].item())
+
+    z_a = torch.zeros(32, env_f.m)
+    for _ in range(96):
+        env_f.step(z_a)
+
+    # Unit 23 violated for the FIRST time at tick 727 and never recovered after 727!
+    assert int(env_f._sh_flt_first_viol_tick[23].item()) == 727
+    assert bool(env_f._sh_flt_post_viol_recovered[23].item()) is False
+    assert bool(env_f._sh_flt_held_at_horizon_end[23].item()) is False
+    assert bool(env_f._sh_flt_relapsed[23].item()) is False
+
+    cov = env_f.shadow_event_coverage(updated_mask=torch.ones(32, dtype=torch.bool))
+    fg = cov["by_mechanism_group"]["faults"]
+    assert fg["outcome_breakdown"]["recovered_after_violation"] == 0
+    assert fg["outcome_breakdown"]["unrecovered"] == 15
+    assert fg["sustained_recovery"] == 0
+    assert fg["task_in_spec_recovery"] == 0
+    assert fg["held_at_horizon_end"] == 0
+    assert sum(fg["outcome_breakdown"].values()) == fg["time_overlap"]
+
+    # Positive chronological control: unit violates AFTER release (tick 12), THEN recovers for >=8 ticks (14..23)!
+    cfg_s = M4Config(size="tiny", window=16, patch=8, refresh=8, fast=5, archive=0, deadband=0.0)
+    env_pos = HflashLinearArena(
+        cfg_s, b=2, dims=(4, 2), seed=55823, device="cpu", steps=28, family="standard_v2", quiet=True, history="cold_start"
+    )
+    yt0 = env_pos._state.yt.clone()
+    env_pos._batch.c["zon"][:, 0] = 1.0
+    env_pos._batch.c["trk"][:, 0] = 0.0
+    env_pos._batch.c["rowm"][:, 0] = 1.0
+    env_pos._batch.c["bandf"][:, :] = 0.50
+    lo_a, lo_b, lo_s = env_pos._batch.tlay["lo"]
+    hi_a, hi_b, hi_s = env_pos._batch.tlay["hi"]
+    lo_orig = env_pos._batch.T[:, :, lo_a:lo_b].reshape(2, env_pos._batch.nseg, *lo_s).clone()
+    hi_orig = env_pos._batch.T[:, :, hi_a:hi_b].reshape(2, env_pos._batch.nseg, *hi_s).clone()
+    lo_orig[:, :, 0] = yt0[:, 0:1] - 0.50
+    hi_orig[:, :, 0] = yt0[:, 0:1] + 0.50
+    env_pos._batch.T[:, :, lo_a:lo_b] = lo_orig.reshape(2, env_pos._batch.nseg, -1)
+    env_pos._batch.T[:, :, hi_a:hi_b] = hi_orig.reshape(2, env_pos._batch.nseg, -1)
+    env_pos._state.lo[:, :, 0] = (yt0[:, 0:1] - 0.50).expand(-1, env_pos._state.lo.shape[1])
+    env_pos._state.hi[:, :, 0] = (yt0[:, 0:1] + 0.50).expand(-1, env_pos._state.hi.shape[1])
+
+    # Fault active [2, 8) on both units:
+    # unit 0: stays good 8..11, violates at t=12, restores at t=14 -> recovers ticks 14..27 (14 >= 8) -> recovered_after_violation=1, held_at_horizon_end=1!
+    # unit 1: stays good 8..21 (14 ticks BEFORE violating!), violates at t=22..27 -> unrecovered=1, held_at_horizon_end=0!
+    f_both = FaultSpec.from_single(batch_size=2, ncv=4, nmv=2, kind="stick", k0=2, dur=6, mv_idx=0, active=[True, True])
+    env_pos._batch = env_pos._batch.with_faults(f_both)
+    env_pos._init_shadow_event_tracking()
+
+    def _set_hi(u_i: int, val: float) -> None:
+        hc = env_pos._batch.T[:, :, hi_a:hi_b].reshape(2, env_pos._batch.nseg, *hi_s).clone()
+        hc[u_i, :, 0] = val
+        env_pos._batch.T[:, :, hi_a:hi_b] = hc.reshape(2, env_pos._batch.nseg, -1)
+        env_pos._state.hi[u_i, :, 0] = val
+
+    for t in range(28):
+        if t == 12:
+            _set_hi(0, float(yt0[0, 0].item()) - 0.25)
+        elif t == 14:
+            _set_hi(0, float(yt0[0, 0].item()) + 0.50)
+        if t == 22:
+            _set_hi(1, float(yt0[1, 0].item()) - 0.25)
+        env_pos.step(torch.zeros(2, 2))
+
+    cov_pos = env_pos.shadow_event_coverage(updated_mask=torch.ones(2, dtype=torch.bool))
+    fp = cov_pos["by_mechanism_group"]["faults"]
+    assert int(env_pos._sh_flt_first_viol_tick[0].item()) == 12
+    assert int(env_pos._sh_flt_first_viol_tick[1].item()) == 22
+    assert bool(env_pos._sh_flt_post_viol_recovered[0].item()) is True
+    assert bool(env_pos._sh_flt_post_viol_recovered[1].item()) is False
+    assert fp["outcome_breakdown"]["recovered_after_violation"] == 1
+    assert fp["outcome_breakdown"]["unrecovered"] == 1
+    assert fp["sustained_recovery"] == 1
+    assert fp["held_at_horizon_end"] == 1
+    assert fp["relapse_count"] == 0

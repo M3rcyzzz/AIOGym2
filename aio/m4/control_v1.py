@@ -27,6 +27,7 @@ from aio.m4.core import DirectPolicy, F_SPEC, F_SPEC_V2, F_SPEC_V3, decode as m4
 from aio.m4.handoff import Channel, bounded as legacy_bounded
 from aio.m4.obs_contract import (
     ACK_VERIFICATION_MODES,
+    ACTUAL_SOURCES,
     CV_COORD_RULE,
     LEGACY_CV_COORD_RULE,
     M4CausalContextEngine,
@@ -35,10 +36,11 @@ from aio.m4.obs_contract import (
     PREV_REQ_SEMANTICS,
     ObsContract,
     parse_obs_contract,
+    validate_actual_source,
 )
 
 INTERFACE_VERSION: str = "aio.control/v1"
-ADAPTER_VERSION: str = "m4-control-v1-adapter/1.3.0"
+ADAPTER_VERSION: str = "m4-control-v1-adapter/1.4.0"
 REQ_SOURCES: tuple[str, ...] = ("sent", "advisory_confirmed_clipped", "applied_delta_proxy", "unknown")
 BACKFILL_GRID_RULE: str = "explicit_timestamps_or_t_now_anchored_period"
 
@@ -55,7 +57,12 @@ _ALLOWED_MV_KEYS: frozenset[str] = frozenset(
         "command",
         "applied",
         "actual",
+        "actual_source",
+        "inner_pv_signal",
         "pid_output",
+        "pid_output_signal",
+        "sp_readback",
+        "sp_readback_signal",
         "mode",
         "write_allowed",
         "ack",
@@ -262,6 +269,87 @@ def _source_max_age_s(entry: Mapping[str, Any], key: str, default_max_age_s: flo
     if isinstance(raw, Mapping) and raw.get("max_age_s") is not None:
         return float(raw["max_age_s"])
     return float(default_max_age_s)
+
+
+def _extract_signal_ref(
+    raw: Any,
+    default_max_age_s: float,
+    *,
+    field_label: str,
+) -> tuple[Optional[str], float]:
+    """Parse optional string tag or `readSource` mapping into `(signal_name, max_age_s)`."""
+    if raw is None:
+        return None, float(default_max_age_s)
+    if isinstance(raw, Mapping):
+        sig_raw = raw.get("signal") if raw.get("signal") is not None else raw.get("tag")
+        sig = None if sig_raw is None else str(sig_raw).strip() or None
+        ma = float(raw["max_age_s"]) if raw.get("max_age_s") is not None else float(default_max_age_s)
+        return sig, ma
+    if isinstance(raw, str):
+        s = raw.strip()
+        return (s if s else None), float(default_max_age_s)
+    raise ValueError(f"{field_label} must be a signal string, readSource mapping, or None; got {raw!r}")
+
+
+def _resolve_mv_port_capability(mv_id: str, ms: Mapping[str, Any]) -> dict[str, Any]:
+    """Resolve canonical per-MV feedback source & independent capability declaration (#554)."""
+    kind = str(ms["kind"])
+    has_actual_cfg = bool(ms.get("actual"))
+    inner_pv_sig, _ = _extract_signal_ref(
+        ms.get("inner_pv_signal"), 1.0, field_label=f"mv.{mv_id}.inner_pv_signal"
+    )
+    pid_out_sig, _ = _extract_signal_ref(
+        ms.get("pid_output_signal"), 1.0, field_label=f"mv.{mv_id}.pid_output_signal"
+    )
+    sp_rb_sig, _ = _extract_signal_ref(
+        ms.get("sp_readback_signal"), 1.0, field_label=f"mv.{mv_id}.sp_readback_signal"
+    )
+    has_sp_rb_cfg = bool(ms.get("sp_readback") or sp_rb_sig)
+    has_pid_out_cfg = bool(ms.get("pid_output") or pid_out_sig)
+
+    explicit_raw = ms.get("actual_source")
+    explicit_actual_source: Optional[str] = None
+    if explicit_raw is not None:
+        explicit_actual_source = validate_actual_source(
+            str(explicit_raw), context=f"mv.{mv_id}.actual_source"
+        )
+        if kind == "direct" and explicit_actual_source == "inner_loop_pv":
+            raise ValueError(
+                f"mv.{mv_id}: kind='direct' cannot declare actual_source='inner_loop_pv'"
+            )
+        declared_actual_source = explicit_actual_source
+    elif kind == "direct":
+        if has_actual_cfg:
+            declared_actual_source = "valve_position"
+        elif has_sp_rb_cfg:
+            declared_actual_source = "setpoint_channel_readback"
+        else:
+            declared_actual_source = "none_unobserved"
+    else:  # kind == "pid_sp"
+        if inner_pv_sig or has_actual_cfg:
+            declared_actual_source = "inner_loop_pv"
+        elif has_sp_rb_cfg:
+            declared_actual_source = "setpoint_channel_readback"
+        else:
+            declared_actual_source = "none_unobserved"
+
+    has_inner_pv = bool(
+        kind == "pid_sp" and (declared_actual_source == "inner_loop_pv" or inner_pv_sig is not None)
+    )
+    has_valve_readback = bool(declared_actual_source == "valve_position")
+    has_sp_readback = bool(declared_actual_source == "setpoint_channel_readback" or has_sp_rb_cfg)
+    return dict(
+        kind=kind,
+        actual_source=declared_actual_source,
+        explicit_actual_source=explicit_actual_source,
+        has_inner_pv=has_inner_pv,
+        has_pid_output=has_pid_out_cfg,
+        has_valve_readback=has_valve_readback,
+        has_sp_readback=has_sp_readback,
+        inner_pv_signal=inner_pv_sig,
+        pid_output_signal=pid_out_sig,
+        sp_readback_signal=sp_rb_sig,
+    )
 
 
 def compute_v1_available_travel(
@@ -552,6 +640,8 @@ class ControlV1Capabilities:
     supports_dynamic_cv_limits: bool = True
     use_archive_after_warmup: bool = True
     ack_verification_modes: tuple[str, ...] = ACK_VERIFICATION_MODES
+    actual_sources_supported: tuple[str, ...] = ACTUAL_SOURCES
+    port_capabilities: dict[str, dict[str, Any]] = field(default_factory=dict, hash=False)
     modes_supported: tuple[str, ...] = ("replay", "shadow", "advisory")
     read_only_modes: tuple[str, ...] = ("replay", "shadow")
     advisory_modes: tuple[str, ...] = ("advisory",)
@@ -573,6 +663,10 @@ class ControlV1Capabilities:
     handled_by_adapter: tuple[str, ...] = (
         "mv.kind",
         "mv.command",
+        "mv.actual_source",
+        "mv.inner_pv_signal",
+        "mv.sp_readback",
+        "mv.sp_readback_signal",
         "mv.sent",
         "mv.ack",
         "mv.mode",
@@ -589,6 +683,7 @@ class ControlV1Capabilities:
     )
     telemetry_only: tuple[str, ...] = (
         "mv.pid_output",
+        "mv.pid_output_signal",
         "links.source",
         "links.measured_at",
         "links.known_at",
@@ -605,7 +700,17 @@ class ControlV1Capabilities:
     )
 
     @classmethod
-    def from_contract(cls, contract: ObsContract) -> ControlV1Capabilities:
+    def from_contract(
+        cls,
+        contract: ObsContract,
+        *,
+        port_capabilities: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    ) -> ControlV1Capabilities:
+        pcaps = (
+            {str(k): dict(v) for k, v in port_capabilities.items()}
+            if port_capabilities is not None
+            else {}
+        )
         return cls(
             input_transform_version=contract.version,
             cv_coord_rule=contract.cv_coord_rule,
@@ -620,6 +725,7 @@ class ControlV1Capabilities:
             prev_req_semantics=contract.prev_req_semantics,
             supports_dynamic_cv_limits=contract.supports_dynamic_cv_limits,
             use_archive_after_warmup=contract.use_archive_after_warmup,
+            port_capabilities=pcaps,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -642,6 +748,8 @@ class ControlV1Capabilities:
             supports_dynamic_cv_limits=self.supports_dynamic_cv_limits,
             use_archive_after_warmup=self.use_archive_after_warmup,
             ack_verification_modes=list(self.ack_verification_modes),
+            actual_sources_supported=list(self.actual_sources_supported),
+            port_capabilities={k: dict(v) for k, v in self.port_capabilities.items()},
             obs_contract=ObsContract(
                 version=self.input_transform_version,
                 cv_coord_rule=self.cv_coord_rule,
@@ -784,11 +892,13 @@ class ControlV1Session:
                         raise ValueError(
                             f"cv.{cv_id}.zone ({st_zone}) conflicts with cv.{cv_id}.limits ({lims})"
                         )
+        self._mv_port_caps: dict[str, dict[str, Any]] = {}
         for mv_id, mv_s in self.mv_specs.items():
             if mv_s.get("kind") not in ("pid_sp", "direct"):
                 raise ValueError(f"mv.{mv_id}.kind must be 'pid_sp' or 'direct', got {mv_s.get('kind')!r}")
             if decision_mode == "advisory" and not mv_s.get("command"):
                 raise ValueError(f"mv.{mv_id}.command write address is required in advisory mode")
+            self._mv_port_caps[mv_id] = _resolve_mv_port_capability(mv_id, mv_s)
 
         self.links_raw: list[dict[str, Any]] = [dict(x) for x in (point_table.get("links") or ())]
         self.policy = policy
@@ -815,7 +925,23 @@ class ControlV1Session:
         if refresh_every is not None:
             contract = replace(contract, refresh_every=int(refresh_every))
         self.obs_contract: ObsContract = contract
-        self.capabilities = ControlV1Capabilities.from_contract(self.obs_contract)
+        public_port_caps = {
+            mid: {
+                "kind": cap["kind"],
+                "actual_source": cap["actual_source"],
+                "has_inner_pv": cap["has_inner_pv"],
+                "has_pid_output": cap["has_pid_output"],
+                "has_valve_readback": cap["has_valve_readback"],
+                "has_sp_readback": cap["has_sp_readback"],
+                "inner_pv_signal": cap["inner_pv_signal"],
+                "pid_output_signal": cap["pid_output_signal"],
+                "sp_readback_signal": cap["sp_readback_signal"],
+            }
+            for mid, cap in self._mv_port_caps.items()
+        }
+        self.capabilities = ControlV1Capabilities.from_contract(
+            self.obs_contract, port_capabilities=public_port_caps
+        )
 
         self._ctx_engine: Optional[M4CausalContextEngine] = (
             M4CausalContextEngine(policy, self.obs_contract)
@@ -1369,17 +1495,274 @@ class ControlV1Session:
                 except (TypeError, ValueError):
                     sent_val = None
 
-            act_rec = snap.get(f"{mid}.actual")
-            act_ok, _, _ = self._is_good_fresh(act_rec, t_now, act_max_age)
-            act_val: Optional[float] = None
-            if act_ok and act_rec is not None:
+            # Per-port feedback provenance & independent channel resolution (#554):
+            # Strictly separates `inner_loop_pv`, `setpoint_channel_readback`, `valve_position`,
+            # `none_unobserved`, and independent `pid_output` so post-cap SP readback NEVER
+            # masquerades as inner-loop PV!
+            pcap = self._mv_port_caps[mid]
+            mv_kind = str(pcap["kind"])
+            declared_source = str(pcap["actual_source"])
+            explicit_source = pcap["explicit_actual_source"]
+            inner_pv_sig, inner_pv_max_age = _extract_signal_ref(
+                ms.get("inner_pv_signal"), act_max_age, field_label=f"mv.{mid}.inner_pv_signal"
+            )
+            pid_out_sig, pid_out_max_age = _extract_signal_ref(
+                ms.get("pid_output_signal"),
+                _source_max_age_s(ms, "pid_output", max_age),
+                field_label=f"mv.{mid}.pid_output_signal",
+            )
+            sp_rb_sig, sp_rb_max_age = _extract_signal_ref(
+                ms.get("sp_readback_signal"),
+                _source_max_age_s(ms, "sp_readback", act_max_age),
+                field_label=f"mv.{mid}.sp_readback_signal",
+            )
+
+            def _lookup_sig(primary_sig: str, bound_sig: Optional[str]) -> Optional[_LatestSignal]:
+                r0 = snap.get(primary_sig)
+                if r0 is not None:
+                    return r0
+                if bound_sig:
+                    r1 = snap.get(bound_sig)
+                    if r1 is not None:
+                        return r1
+                    if "." not in bound_sig:
+                        return snap.get(f"{bound_sig}.pv")
+                return None
+
+            def _parse_numeric_sig(
+                rec: Optional[_LatestSignal], sig_max_age: float
+            ) -> tuple[Optional[float], str, Optional[str], Optional[str], Optional[float]]:
+                if rec is None:
+                    return None, "unknown", None, None, None
+                ok_s, age_v, reason_s = self._is_good_fresh(rec, t_now, sig_max_age)
+                samp_iso = format_iso8601(rec.sampled_at)
+                if not ok_s:
+                    return None, reason_s, rec.quality, samp_iso, round(max(0.0, age_v), 6)
                 try:
-                    av = float(act_rec.value)
-                    if math.isfinite(av):
-                        act_val = av
-                        _tighten_expiry(act_rec, act_max_age)
+                    fv = float(rec.value)
+                    if not math.isfinite(fv):
+                        return None, "non_finite", rec.quality, samp_iso, round(max(0.0, age_v), 6)
+                    return fv, "ok", rec.quality, samp_iso, round(max(0.0, age_v), 6)
                 except (TypeError, ValueError):
+                    return None, "invalid", rec.quality, samp_iso, round(max(0.0, age_v), 6)
+
+            raw_act_rec = snap.get(f"{mid}.actual")
+            raw_sp_rb_rec = _lookup_sig(f"{mid}.sp_readback", sp_rb_sig)
+            raw_inner_pv_rec = _lookup_sig(f"{mid}.inner_pv", inner_pv_sig)
+            raw_valve_rec = snap.get(f"{mid}.valve_position")
+            raw_pid_out_rec = _lookup_sig(f"{mid}.pid_output", pid_out_sig)
+
+            # Independent `pid_output` telemetry tracking (never aliased to `applied` or `actual`).
+            if mv_kind == "pid_sp" or raw_pid_out_rec is not None or pcap["has_pid_output"]:
+                pid_out_val, pid_out_status, pid_out_qual, pid_out_samp, _ = _parse_numeric_sig(
+                    raw_pid_out_rec, pid_out_max_age
+                )
+            else:
+                pid_out_val, pid_out_status, pid_out_qual, pid_out_samp = None, "not_applicable", None, None
+
+            # Resolve `sp_readback`, `inner_pv`, `valve_position`, and effective `(act_val, eff_actual_source)`.
+            sp_rb_rec: Optional[_LatestSignal] = raw_sp_rb_rec
+            inner_pv_rec: Optional[_LatestSignal] = raw_inner_pv_rec
+            valve_rec: Optional[_LatestSignal] = raw_valve_rec
+
+            if explicit_source == "none_unobserved":
+                # Explicitly declared unobserved port: NEVER fabricate actual feedback from `{mid}.actual`.
+                sp_rb_val, sp_rb_status, sp_rb_qual, sp_rb_samp, _ = _parse_numeric_sig(
+                    sp_rb_rec, sp_rb_max_age
+                )
+                if mv_kind == "pid_sp":
+                    inner_pv_val, inner_pv_status, inner_pv_qual, inner_pv_samp, _ = (
+                        _parse_numeric_sig(inner_pv_rec, inner_pv_max_age)
+                        if inner_pv_rec is not None
+                        else (None, "unknown", None, None, None)
+                    )
+                    valve_val, valve_status, valve_qual, valve_samp = None, "not_applicable", None, None
+                else:
+                    inner_pv_val, inner_pv_status, inner_pv_qual, inner_pv_samp = None, "not_applicable", None, None
+                    valve_val, valve_status, valve_qual, valve_samp = None, "unobserved", None, None
+                act_rec_eff: Optional[_LatestSignal] = None
+                act_val: Optional[float] = None
+                act_max_age_eff = act_max_age
+                eff_actual_source = "none_unobserved"
+                eff_actual_status = "unobserved"
+                eff_actual_qual: Optional[str] = None
+                eff_actual_samp: Optional[str] = None
+                eff_actual_age: Optional[float] = None
+            elif mv_kind == "pid_sp":
+                valve_val, valve_status, valve_qual, valve_samp = None, "not_applicable", None, None
+                if declared_source == "setpoint_channel_readback":
+                    if sp_rb_rec is None and raw_act_rec is not None:
+                        sp_rb_rec = raw_act_rec
+                elif declared_source == "inner_loop_pv":
+                    if inner_pv_rec is None and raw_act_rec is not None:
+                        inner_pv_rec = raw_act_rec
+                elif declared_source == "valve_position":
+                    if valve_rec is None and raw_act_rec is not None:
+                        valve_rec = raw_act_rec
+                else:
+                    # Implicit `none_unobserved` pid_sp: never misclassify raw `{mid}.actual` as `inner_loop_pv`!
+                    if sp_rb_rec is None and inner_pv_rec is None and raw_act_rec is not None:
+                        sp_rb_rec = raw_act_rec
+
+                inner_pv_val, inner_pv_status, inner_pv_qual, inner_pv_samp, inner_pv_age = _parse_numeric_sig(
+                    inner_pv_rec, inner_pv_max_age
+                )
+                sp_rb_val, sp_rb_status, sp_rb_qual, sp_rb_samp, sp_rb_age = _parse_numeric_sig(
+                    sp_rb_rec, sp_rb_max_age
+                )
+                if valve_rec is not None:
+                    valve_val, valve_status, valve_qual, valve_samp, valve_age = _parse_numeric_sig(
+                        valve_rec, act_max_age
+                    )
+                else:
+                    valve_age = None
+
+                if declared_source == "setpoint_channel_readback":
+                    act_rec_eff = sp_rb_rec
+                    act_val = sp_rb_val
+                    act_max_age_eff = sp_rb_max_age
+                    eff_actual_source = "setpoint_channel_readback"
+                    eff_actual_status = sp_rb_status
+                    eff_actual_qual = sp_rb_qual
+                    eff_actual_samp = sp_rb_samp
+                    eff_actual_age = sp_rb_age
+                elif declared_source == "valve_position":
+                    act_rec_eff = valve_rec
+                    act_val = valve_val
+                    act_max_age_eff = act_max_age
+                    eff_actual_source = "valve_position"
+                    eff_actual_status = valve_status
+                    eff_actual_qual = valve_qual
+                    eff_actual_samp = valve_samp
+                    eff_actual_age = valve_age
+                elif inner_pv_rec is not None:
+                    act_rec_eff = inner_pv_rec
+                    act_val = inner_pv_val
+                    act_max_age_eff = inner_pv_max_age
+                    eff_actual_source = "inner_loop_pv"
+                    eff_actual_status = inner_pv_status
+                    eff_actual_qual = inner_pv_qual
+                    eff_actual_samp = inner_pv_samp
+                    eff_actual_age = inner_pv_age
+                elif sp_rb_rec is not None:
+                    # Only setpoint-channel readback arrived without inner PV: keep exact provenance
+                    # AND leave `inner_pv=None` / `inner_pv_status="unknown"`!
+                    act_rec_eff = sp_rb_rec
+                    act_val = sp_rb_val
+                    act_max_age_eff = sp_rb_max_age
+                    eff_actual_source = "setpoint_channel_readback"
+                    eff_actual_status = sp_rb_status
+                    eff_actual_qual = sp_rb_qual
+                    eff_actual_samp = sp_rb_samp
+                    eff_actual_age = sp_rb_age
+                else:
+                    act_rec_eff = None
                     act_val = None
+                    act_max_age_eff = act_max_age
+                    eff_actual_source = declared_source
+                    eff_actual_status = "unobserved" if declared_source == "none_unobserved" else "unknown"
+                    eff_actual_qual = None
+                    eff_actual_samp = None
+                    eff_actual_age = None
+            else:
+                # `kind == "direct"`
+                inner_pv_val, inner_pv_status, inner_pv_qual, inner_pv_samp = None, "not_applicable", None, None
+                if declared_source == "setpoint_channel_readback":
+                    if sp_rb_rec is None and raw_act_rec is not None:
+                        sp_rb_rec = raw_act_rec
+                else:
+                    if valve_rec is None and raw_act_rec is not None:
+                        valve_rec = raw_act_rec
+
+                valve_val, valve_status, valve_qual, valve_samp, valve_age = _parse_numeric_sig(
+                    valve_rec, act_max_age
+                )
+                sp_rb_val, sp_rb_status, sp_rb_qual, sp_rb_samp, sp_rb_age = _parse_numeric_sig(
+                    sp_rb_rec, sp_rb_max_age
+                )
+                if declared_source == "setpoint_channel_readback":
+                    act_rec_eff = sp_rb_rec
+                    act_val = sp_rb_val
+                    act_max_age_eff = sp_rb_max_age
+                    eff_actual_source = "setpoint_channel_readback"
+                    eff_actual_status = sp_rb_status
+                    eff_actual_qual = sp_rb_qual
+                    eff_actual_samp = sp_rb_samp
+                    eff_actual_age = sp_rb_age
+                elif valve_rec is not None:
+                    act_rec_eff = valve_rec
+                    act_val = valve_val
+                    act_max_age_eff = act_max_age
+                    eff_actual_source = "valve_position"
+                    eff_actual_status = valve_status
+                    eff_actual_qual = valve_qual
+                    eff_actual_samp = valve_samp
+                    eff_actual_age = valve_age
+                elif sp_rb_rec is not None:
+                    act_rec_eff = sp_rb_rec
+                    act_val = sp_rb_val
+                    act_max_age_eff = sp_rb_max_age
+                    eff_actual_source = "setpoint_channel_readback"
+                    eff_actual_status = sp_rb_status
+                    eff_actual_qual = sp_rb_qual
+                    eff_actual_samp = sp_rb_samp
+                    eff_actual_age = sp_rb_age
+                else:
+                    act_rec_eff = None
+                    act_val = None
+                    act_max_age_eff = act_max_age
+                    eff_actual_source = declared_source
+                    eff_actual_status = "unobserved" if declared_source == "none_unobserved" else "unknown"
+                    eff_actual_qual = None
+                    eff_actual_samp = None
+                    eff_actual_age = None
+
+            if act_val is not None and act_rec_eff is not None:
+                _tighten_expiry(act_rec_eff, act_max_age_eff)
+
+            port_fb: dict[str, Any] = dict(
+                kind=mv_kind,
+                declared_actual_source=declared_source,
+                actual_source=eff_actual_source,
+                applied=None if base_val is None else round(base_val, 10),
+                actual=None if act_val is None else round(act_val, 10),
+                actual_status=eff_actual_status,
+                actual_gap=(
+                    round(base_val - act_val, 10)
+                    if (base_val is not None and act_val is not None)
+                    else None
+                ),
+                quality=eff_actual_qual,
+                sampled_at=eff_actual_samp,
+                age_s=eff_actual_age,
+                observed=bool(act_val is not None),
+                inner_pv=None if inner_pv_val is None else round(inner_pv_val, 10),
+                inner_pv_status=inner_pv_status,
+                inner_pv_gap=(
+                    round(base_val - inner_pv_val, 10)
+                    if (base_val is not None and inner_pv_val is not None)
+                    else None
+                ),
+                inner_pv_quality=inner_pv_qual,
+                inner_pv_sampled_at=inner_pv_samp,
+                sp_readback=None if sp_rb_val is None else round(sp_rb_val, 10),
+                sp_readback_status=sp_rb_status,
+                sp_readback_gap=(
+                    round(base_val - sp_rb_val, 10)
+                    if (base_val is not None and sp_rb_val is not None)
+                    else None
+                ),
+                sp_readback_quality=sp_rb_qual,
+                sp_readback_sampled_at=sp_rb_samp,
+                valve_position=None if valve_val is None else round(valve_val, 10),
+                valve_position_status=valve_status,
+                valve_position_quality=valve_qual,
+                valve_position_sampled_at=valve_samp,
+                pid_output=None if pid_out_val is None else round(pid_out_val, 10),
+                pid_output_status=pid_out_status,
+                pid_output_quality=pid_out_qual,
+                pid_output_sampled_at=pid_out_samp,
+            )
 
             wa_rec = snap.get(f"{mid}.write_allowed")
             perm_status = "verified_allowed"
@@ -1603,6 +1986,8 @@ class ControlV1Session:
             mv_states[mid] = dict(
                 base=base_val,
                 actual=act_val,
+                actual_source=eff_actual_source,
+                port_feedback=port_fb,
                 low=low_lim,
                 high=high_lim,
                 resolution=None if ms.get("resolution") is None else float(ms["resolution"]),
@@ -2000,6 +2385,7 @@ class ControlV1Session:
             decision_mode=self.decision_mode,
             ack_modes={mid: st["ack_mode"] for mid, st in mv_states.items()},
             req_sources={mid: st["req_source"] for mid, st in mv_states.items()},
+            port_feedback={mid: dict(st["port_feedback"]) for mid, st in mv_states.items()},
             moves=moves_out,
         )
         self._cached_decisions[t_now] = out
@@ -2053,6 +2439,7 @@ class ControlV1Session:
 __all__ = [
     "INTERFACE_VERSION",
     "ADAPTER_VERSION",
+    "ACTUAL_SOURCES",
     "REQ_SOURCES",
     "BACKFILL_GRID_RULE",
     "FOUR_WAY_FIELD_MAPPING",

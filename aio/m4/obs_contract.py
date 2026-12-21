@@ -30,6 +30,20 @@ MV_MODE_ENCODINGS: tuple[str, ...] = ("unified_active_1.0", "per_channel_kind")
 MISSING_MASK_SEMANTICS: str = "ok_col1_zero_fills_ref_or_center"
 PREV_REQ_SEMANTICS: str = "sent_clipped_norm_delta"
 ACK_VERIFICATION_MODES: tuple[str, ...] = ("verified", "unconfigured_degraded")
+ACTUAL_SOURCES: tuple[str, ...] = (
+    "valve_position",
+    "inner_loop_pv",
+    "setpoint_channel_readback",
+    "none_unobserved",
+)
+
+
+def validate_actual_source(source: str, *, context: str = "actual_source") -> str:
+    """Validate that a per-port MV `actual_source` tag belongs to canonical `ACTUAL_SOURCES` (#554)."""
+    val = str(source).strip()
+    if val not in ACTUAL_SOURCES:
+        raise ValueError(f"Unsupported {context}={source!r}; expected one of {ACTUAL_SOURCES}")
+    return val
 
 
 @dataclass(frozen=True)
@@ -391,6 +405,8 @@ __all__ = [
     "MISSING_MASK_SEMANTICS",
     "PREV_REQ_SEMANTICS",
     "ACK_VERIFICATION_MODES",
+    "ACTUAL_SOURCES",
+    "validate_actual_source",
     "ObsContract",
     "build_obs_contract",
     "parse_obs_contract",
