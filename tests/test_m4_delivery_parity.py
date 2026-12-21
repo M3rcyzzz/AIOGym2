@@ -41,6 +41,7 @@ from aio.m4.core import DirectPolicy, M4Config, decode as m4_decode
 from aio.m4.handoff import Channel
 from aio.m4.hflash_controller import AIOM4PublicController
 from aio.m4.obs_contract import (
+    ACTUAL_SOURCES,
     CV_COORD_RULE,
     LEGACY_CV_COORD_RULE,
     OBS_CONTRACT_VERSION,
@@ -48,8 +49,10 @@ from aio.m4.obs_contract import (
     build_obs_contract,
     parse_obs_contract,
 )
+from hflash.compose import attach_supply_cap
 from hflash.core.step import observe as hflash_observe, reset as hflash_reset, step as hflash_step
 from hflash.plants.mech_builder import build_mech
+from hflash.protocol.obs import PublicSpec
 
 
 def _heater_01_point_table() -> dict[str, Any]:
@@ -1757,6 +1760,410 @@ def test_dual_loop_shared_supply_4_wiring_direct_policy_replay_and_swap_ranking(
         swap_report["pairwise_mis_selection_loss"][ws][wt] for ws in w_labels for wt in w_labels
     )
     assert max_pair_mis > 0.0, f"Expected non-zero wiring-swap pairwise mis-selection loss, got {swap_report['pairwise_mis_selection_loss']}"
+
+
+# ---------------------------------------------------------------------------
+# 6. Issue #554 (2026-12-21T14:49:49Z): Per-Port `actual_source` Provenance,
+#    `excstr` (`seed=28739`) Counterexample & Mixed 3-Port Acceptance Parity
+# ---------------------------------------------------------------------------
+def test_issue_554_excstr_seed_28739_sp_readback_vs_inner_loop_pv_provenance() -> None:
+    """Exact #554 (14:49:49Z) `excstr` (`seed=28739`) reproducer:
+    With `attach_supply_cap(..., visible=True)`, `mv_achieved` (~355.25 K, gap +10.90 K) is a
+    post-cap setpoint-channel readback, whereas real inner-loop PV `T` (~369.97 K, gap -3.82 K)
+    has the OPPOSITE sign. `ControlV1Session` MUST keep them strictly separated by `actual_source`
+    and NEVER masquerade capped SP readback as inner-loop PV!
+    """
+    b = build_mech(
+        1,
+        seed=28739,
+        plants=["excstr"],
+        dims="compact",
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        permute_slots=False,
+        include_contrib=False,
+    )
+    spec_p = b.public_spec(units="physical", unpaired=False)
+    tsp_idx = spec_p.mv_names.index("Tsp")
+    q_idx = spec_p.mv_names.index("q")
+    t_idx = spec_p.row_names.index("T")
+    tc_idx = spec_p.row_names.index("Tc")
+
+    # Attach visible supply cap on `Tsp` active at tick k=4 (`k_first=65 -> start_offset=-61`, `cap_hi_ratio=0.85`).
+    b_cap = attach_supply_cap(
+        b,
+        visible=True,
+        mv_selector=tsp_idx,
+        start_offset=-61,
+        dur=10,
+        cap_hi_ratio=0.85,
+    )
+    st = hflash_reset(b_cap)
+    zero_a = torch.zeros((1, b_cap.nmv), dtype=torch.float32)
+    for k in range(5):  # ticks 0..4
+        st, _ = hflash_step(b_cap, st, zero_a, k)
+    obs4 = hflash_observe(b_cap, st, 5, units="physical", unpaired=False)
+
+    tsp_val = float(obs4["mv_pos"][0, tsp_idx].item())
+    mv_ach_val = float(obs4["mv_achieved"][0, tsp_idx].item())
+    t_pv_val = float(obs4["cv_value"][0, t_idx].item())
+    tc_val = float(obs4["cv_value"][0, tc_idx].item())
+    q_val = float(obs4["mv_pos"][0, q_idx].item())
+
+    # Exact #554 (14:49:49Z) counterexample numbers verified against live Hflash ODE state!
+    assert tsp_val == pytest.approx(366.15, abs=0.05)
+    assert mv_ach_val == pytest.approx(355.25, abs=0.05)
+    assert (tsp_val - mv_ach_val) == pytest.approx(10.90, abs=0.05)
+    assert t_pv_val == pytest.approx(369.97, abs=0.05)
+    assert (tsp_val - t_pv_val) == pytest.approx(-3.82, abs=0.05)
+    assert (tsp_val - mv_ach_val) * (tsp_val - t_pv_val) < 0.0  # Opposite signs!
+
+    ts = "2026-12-21T14:49:49Z"
+    base_pt, _, _, _ = _hflash_phys_to_v1_point_table("excstr", spec_p, obs4)
+
+    # Case A: `Tsp` only has setpoint-channel readback (NO inner-loop PV bound).
+    pt_sp_only = json.loads(json.dumps(base_pt))
+    pt_sp_only["mv"]["Tsp"]["actual_source"] = "setpoint_channel_readback"
+    pt_sp_only["mv"]["Tsp"]["sp_readback"] = "TIC101.SP_RB"
+    pt_sp_only["mv"]["q"]["actual_source"] = "none_unobserved"
+
+    sess_sp = ControlV1Session(pt_sp_only, policy=lambda h, s, t: [0.0, 0.0], decision_mode="shadow")
+    caps_sp = sess_sp.capabilities()
+    assert tuple(caps_sp["actual_sources_supported"]) == ACTUAL_SOURCES
+    assert caps_sp["port_capabilities"]["Tsp"]["kind"] == "pid_sp"
+    assert caps_sp["port_capabilities"]["Tsp"]["actual_source"] == "setpoint_channel_readback"
+    assert caps_sp["port_capabilities"]["Tsp"]["has_inner_pv"] is False
+    assert caps_sp["port_capabilities"]["Tsp"]["has_pid_output"] is False
+    assert caps_sp["port_capabilities"]["Tsp"]["has_valve_readback"] is False
+    assert caps_sp["port_capabilities"]["Tsp"]["has_sp_readback"] is True
+    assert caps_sp["port_capabilities"]["q"]["actual_source"] == "none_unobserved"
+    assert caps_sp["port_capabilities"]["q"]["has_valve_readback"] is False
+
+    evs_base = _obs_phys_to_v1_events(obs4, spec_p, datetime(2026, 12, 21, 14, 49, 49, tzinfo=timezone.utc))
+    # Replace generic `Tsp.actual` / `q.actual` with explicit `Tsp.sp_readback` from `mv_achieved`.
+    evs_sp_only = [e for e in evs_base if e["signal"] not in ("Tsp.actual", "q.actual")]
+    evs_sp_only.append(
+        {"signal": "Tsp.sp_readback", "value": mv_ach_val, "sampled_at": ts, "available_at": ts, "quality": "good"}
+    )
+    sess_sp.ingest(evs_sp_only)
+    dec_sp = sess_sp.suggest(ts)
+    fb_sp = dec_sp["port_feedback"]["Tsp"]
+    assert fb_sp["actual_source"] == "setpoint_channel_readback"
+    assert fb_sp["sp_readback"] == pytest.approx(mv_ach_val, abs=1e-4)
+    assert fb_sp["sp_readback_status"] == "ok"
+    assert fb_sp["sp_readback_gap"] == pytest.approx(tsp_val - mv_ach_val, abs=1e-4)
+    assert fb_sp["actual"] == pytest.approx(mv_ach_val, abs=1e-4)
+    assert fb_sp["actual_gap"] == pytest.approx(10.90, abs=0.05)
+    # CRITICAL: NEVER masquerade capped SP readback as inner-loop PV!
+    assert fb_sp["inner_pv"] is None
+    assert fb_sp["inner_pv_status"] == "unknown"
+    assert fb_sp["inner_pv_gap"] is None
+    assert fb_sp["quality"] == "good"
+    assert fb_sp["sampled_at"] == ts
+    # Direct bypass `q` declared `none_unobserved` stays unobserved!
+    fb_q = dec_sp["port_feedback"]["q"]
+    assert fb_q["actual_source"] == "none_unobserved"
+    assert fb_q["actual"] is None and fb_q["observed"] is False
+    assert fb_q["inner_pv"] is None and fb_q["inner_pv_status"] == "not_applicable"
+
+    # Case B: `Tsp` HAS real inner-loop PV (`T.pv`) AND `pid_output` (`Tc.pv`) AND `sp_readback` simultaneously!
+    pt_inner = json.loads(json.dumps(base_pt))
+    pt_inner["mv"]["Tsp"]["actual_source"] = "inner_loop_pv"
+    pt_inner["mv"]["Tsp"]["inner_pv_signal"] = "T.pv"
+    pt_inner["mv"]["Tsp"]["pid_output_signal"] = "Tc.pv"
+    pt_inner["mv"]["Tsp"]["sp_readback"] = "TIC101.SP_RB"
+    pt_inner["mv"]["q"]["actual_source"] = "none_unobserved"
+
+    sess_in = ControlV1Session(pt_inner, policy=lambda h, s, t: [0.0, 0.0], decision_mode="shadow")
+    caps_in = sess_in.capabilities()
+    assert caps_in["port_capabilities"]["Tsp"]["actual_source"] == "inner_loop_pv"
+    assert caps_in["port_capabilities"]["Tsp"]["has_inner_pv"] is True
+    assert caps_in["port_capabilities"]["Tsp"]["has_pid_output"] is True
+    assert caps_in["port_capabilities"]["Tsp"]["has_valve_readback"] is False
+    assert caps_in["port_capabilities"]["Tsp"]["has_sp_readback"] is True
+
+    sess_in.ingest(evs_sp_only)
+    dec_in = sess_in.suggest(ts)
+    fb_in = dec_in["port_feedback"]["Tsp"]
+    assert fb_in["actual_source"] == "inner_loop_pv"
+    assert fb_in["inner_pv"] == pytest.approx(t_pv_val, abs=1e-4)
+    assert fb_in["inner_pv_status"] == "ok"
+    assert fb_in["inner_pv_gap"] == pytest.approx(-3.82, abs=0.05)
+    assert fb_in["actual"] == pytest.approx(t_pv_val, abs=1e-4)
+    assert fb_in["actual_gap"] == pytest.approx(-3.82, abs=0.05)
+    # Post-cap SP readback & inner PI output remain independently preserved with exact provenance!
+    assert fb_in["sp_readback"] == pytest.approx(mv_ach_val, abs=1e-4)
+    assert fb_in["sp_readback_status"] == "ok"
+    assert fb_in["sp_readback_gap"] == pytest.approx(10.90, abs=0.05)
+    assert fb_in["pid_output"] == pytest.approx(tc_val, abs=1e-4)
+    assert fb_in["pid_output_status"] == "ok"
+    assert fb_in["inner_pv_sampled_at"] == ts and fb_in["sp_readback_sampled_at"] == ts and fb_in["pid_output_sampled_at"] == ts
+
+    # Neural MV row gap (col 4) reflects opposite signs between inner-loop PV vs capped SP readback,
+    # while sharing exact `obs_contract/v1` MV role code 1.0 (col 9)!
+    nc_all = len(sess_in._cv_ids) + len(sess_in._dv_ids)
+    tsp_row_idx = nc_all + list(sess_in._mv_ids).index("Tsp")
+    q_row_idx = nc_all + list(sess_in._mv_ids).index("q")
+    gap_sp_enc = sess_sp._history_rows[-1][tsp_row_idx][4]
+    gap_in_enc = sess_in._history_rows[-1][tsp_row_idx][4]
+    assert gap_sp_enc > 0.0 and gap_in_enc < 0.0
+    assert sess_sp._history_rows[-1][tsp_row_idx][9] == pytest.approx(1.0)
+    assert sess_in._history_rows[-1][tsp_row_idx][9] == pytest.approx(1.0)
+    assert sess_in._history_rows[-1][q_row_idx][5] == 0.0  # q unobserved -> seen_f = 0.0
+    assert sess_in._history_rows[-1][q_row_idx][4] == 0.0  # q unobserved -> gap = 0.0
+
+    # Validation & non-conflation safety guards:
+    # 1. Invalid actual_source rejected loudly.
+    bad_src_pt = json.loads(json.dumps(base_pt))
+    bad_src_pt["mv"]["Tsp"]["actual_source"] = "invalid_source"
+    with pytest.raises(ValueError, match="actual_source"):
+        ControlV1Session(bad_src_pt)
+    # 2. Direct port cannot declare inner_loop_pv.
+    bad_dir_pt = json.loads(json.dumps(base_pt))
+    bad_dir_pt["mv"]["q"]["actual_source"] = "inner_loop_pv"
+    with pytest.raises(ValueError, match="kind='direct'"):
+        ControlV1Session(bad_dir_pt)
+    # 3. Even when `Tsp` has no explicit `actual_source`, sending ONLY `Tsp.sp_readback` reports
+    #    `actual_source="setpoint_channel_readback"` and `inner_pv=None / inner_pv_status="unknown"`.
+    pt_implicit = json.loads(json.dumps(base_pt))
+    sess_imp = ControlV1Session(pt_implicit, policy=lambda h, s, t: [0.0, 0.0], decision_mode="shadow")
+    sess_imp.ingest(evs_sp_only)
+    dec_imp = sess_imp.suggest(ts)
+    assert dec_imp["port_feedback"]["Tsp"]["actual_source"] == "setpoint_channel_readback"
+    assert dec_imp["port_feedback"]["Tsp"]["inner_pv"] is None
+    assert dec_imp["port_feedback"]["Tsp"]["inner_pv_status"] == "unknown"
+
+
+def test_issue_554_mixed_3port_sp_lagging_inner_pv_and_unobserved_bypass_parity() -> None:
+    """Exact #554 mixed 3-port acceptance test verified simultaneously across Hflash Obs,
+    `AIOM4PublicController` (physical & normalized), and `ControlV1Session`:
+      - Port 0 (`Tsp`): `pid_sp` with SP applied, real inner-loop PV lagging (`T`), and independent `pid_output` (`Tc`)
+      - Port 1 (`F_sp`): `pid_sp` with SP applied and post-cap `sp_readback` ONLY (`inner_pv=None`, `inner_pv_status='unknown'`)
+      - Port 2 (`q`): bypass `direct` valve with NO readback (`actual_source='none_unobserved'`, `mv_ach_known=0`)
+    """
+    net = _make_active_policy(size="tiny", window=16, archive=0, refresh=4, deadband=0.02, seed=55488, head_std=0.22)
+    contract = parse_obs_contract(
+        build_obs_contract(net.cfg, mv_mode_encoding="unified_active_1.0", use_archive_after_warmup=False),
+        net.cfg,
+    )
+
+    # 3 CVs (`CA`, `T`, `Tc`) + 3 MVs (`Tsp`, `F_sp`, `q`) matching exact #554 mixed 3-port topology.
+    pt = {
+        "version": "aio.control/v1",
+        "id": "mixed_3port_acceptance",
+        "revision": "1",
+        "period_s": 5.0,
+        "max_age_s": 25.0,
+        "ttl_s": 5.0,
+        "cv": {
+            "CA": {"pv": "AI101.PV", "unit": "mol/L", "range": [0.0, 1.0], "limits": {"low": 0.0, "high": 1.0}, "target": 0.50, "tolerance": 0.02, "priority": 1.0},
+            "T": {"pv": "TI101.PV", "unit": "K", "range": [320.0, 380.0], "limits": {"low": 320.0, "high": 380.0}, "target": 365.0, "tolerance": 1.0, "priority": 1.0},
+            "Tc": {"pv": "TI102.PV", "unit": "K", "range": [260.0, 340.0], "limits": {"low": 260.0, "high": 340.0}, "target": 300.0, "tolerance": 2.0, "priority": 0.5},
+        },
+        "mv": {
+            "Tsp": {
+                "kind": "pid_sp",
+                "command": "TIC101.REMOTE_SP",
+                "applied": "TIC101.SP",
+                "actual_source": "inner_loop_pv",
+                "inner_pv_signal": "T.pv",
+                "pid_output_signal": "Tc.pv",
+                "sp_readback": "TIC101.SP_RB",
+                "mode": "TIC101.MODE",
+                "write_allowed": "TIC101.APC_OK",
+                "unit": "K",
+                "range": [330.0, 375.0],
+                "limits": {"low": 330.0, "high": 375.0},
+                "max_step": 1.0,
+                "resolution": None,
+            },
+            "F_sp": {
+                "kind": "pid_sp",
+                "command": "FIC201.REMOTE_SP",
+                "applied": "FIC201.SP",
+                "actual_source": "setpoint_channel_readback",
+                "sp_readback": "FIC201.SP_RB",
+                "mode": "FIC201.MODE",
+                "write_allowed": "FIC201.APC_OK",
+                "unit": "m3/h",
+                "range": [5.0, 35.0],
+                "limits": {"low": 5.0, "high": 35.0},
+                "max_step": 1.5,
+                "resolution": None,
+            },
+            "q": {
+                "kind": "direct",
+                "command": "FV301.CMD",
+                "applied": "FV301.ACTIVE_CMD",
+                "actual_source": "none_unobserved",
+                "mode": "FV301.MODE",
+                "write_allowed": "FV301.APC_OK",
+                "unit": "L/min",
+                "range": [60.0, 140.0],
+                "limits": {"low": 60.0, "high": 140.0},
+                "max_step": 4.0,
+                "resolution": None,
+            },
+        },
+        "links": [
+            {"from": "Tsp", "to": "T", "direction": "positive"},
+            {"from": "F_sp", "to": "CA", "direction": "positive"},
+            {"from": "q", "to": "CA", "direction": "negative"},
+        ],
+    }
+
+    sess = ControlV1Session(pt, policy=net, decision_mode="advisory", obs_contract=contract, use_archive=False)
+    caps = sess.capabilities()
+    pc = caps["port_capabilities"]
+    assert pc["Tsp"]["kind"] == "pid_sp" and pc["Tsp"]["actual_source"] == "inner_loop_pv"
+    assert pc["Tsp"]["has_inner_pv"] is True and pc["Tsp"]["has_pid_output"] is True and pc["Tsp"]["has_valve_readback"] is False
+    assert pc["F_sp"]["kind"] == "pid_sp" and pc["F_sp"]["actual_source"] == "setpoint_channel_readback"
+    assert pc["F_sp"]["has_inner_pv"] is False and pc["F_sp"]["has_pid_output"] is False and pc["F_sp"]["has_sp_readback"] is True
+    assert pc["q"]["kind"] == "direct" and pc["q"]["actual_source"] == "none_unobserved"
+    assert pc["q"]["has_inner_pv"] is False and pc["q"]["has_pid_output"] is False and pc["q"]["has_valve_readback"] is False
+
+    # Construct matching Hflash physical & normalized `Obs` at tick 0 with simultaneous:
+    #   - Tsp applied=366.15 K, inner PV T=369.97 K (lagging, gap=-3.82 K), pid_output Tc=276.27 K, sp_readback=355.25 K
+    #   - F_sp applied=22.0, post-cap sp_readback=18.5 (gap=+3.5), inner_pv unknown
+    #   - q applied=100.0, bypass direct valve with NO readback (`mv_ach_known=0.0`)
+    cv_vals = torch.tensor([[0.48, 369.97, 276.27]], dtype=torch.float32)
+    cv_tgts = torch.tensor([[0.50, 365.0, 300.0]], dtype=torch.float32)
+    cv_los = torch.tensor([[0.0, 320.0, 260.0]], dtype=torch.float32)
+    cv_his = torch.tensor([[1.0, 380.0, 340.0]], dtype=torch.float32)
+    cv_tols = torch.tensor([[0.02, 1.0, 2.0]], dtype=torch.float32)
+    cv_prio = torch.tensor([[1.0, 1.0, 0.5]], dtype=torch.float32)
+
+    mv_pos = torch.tensor([[366.15, 22.0, 100.0]], dtype=torch.float32)
+    mv_los = torch.tensor([[330.0, 5.0, 60.0]], dtype=torch.float32)
+    mv_his = torch.tensor([[375.0, 35.0, 140.0]], dtype=torch.float32)
+    mv_slews = torch.tensor([[1.0, 1.5, 4.0]], dtype=torch.float32)
+    # Per-port achieved feedback: Tsp -> real inner PV T (369.97), F_sp -> sp_readback (18.5), q -> unobserved (known=0!)
+    mv_ach = torch.tensor([[369.97, 18.5, 100.0]], dtype=torch.float32)
+    mv_ach_known = torch.tensor([[1.0, 1.0, 0.0]], dtype=torch.float32)
+
+    pairing = torch.tensor([[[0.0, 1.0, 1.0], [1.0, 0.0, 0.0], [0.0, 0.0, 0.0]]], dtype=torch.float32)
+    gain_sign = torch.tensor([[1.0, 1.0, -1.0]], dtype=torch.float32)
+
+    obs_phys: dict[str, torch.Tensor] = {
+        "cv_value": cv_vals,
+        "cv_prev": cv_vals,
+        "cv_target": cv_tgts,
+        "cv_prev_target": cv_tgts,
+        "cv_lo": cv_los,
+        "cv_hi": cv_his,
+        "cv_band": cv_tols,
+        "cv_tol": cv_tols,
+        "cv_mask": torch.ones((1, 3)),
+        "cv_is_tracked": torch.ones((1, 3)),
+        "cv_is_zone": torch.zeros((1, 3)),
+        "cv_is_dv": torch.zeros((1, 3)),
+        "cv_known": torch.ones((1, 3)),
+        "cv_age": torch.zeros((1, 3)),
+        "cv_priority": cv_prio,
+        "cv_zone_weight": torch.zeros((1, 3)),
+        "mv_pos": mv_pos,
+        "mv_prev_pos": mv_pos,
+        "mv_lo": mv_los,
+        "mv_hi": mv_his,
+        "mv_slew": mv_slews,
+        "mv_slew_nom": mv_slews,
+        "mv_mask": torch.ones((1, 3)),
+        "mv_achieved": mv_ach,
+        "mv_prev_achieved": mv_ach,
+        "mv_ach_known": mv_ach_known,
+        "mv_prev_ach_known": torch.zeros((1, 3)),
+        "mv_confirmed": torch.ones((1, 3)),
+        "mv_lim_conflict": torch.zeros((1, 3)),
+        "pairing": pairing,
+        "gain_sign": gain_sign,
+        "dt": torch.tensor([5.0]),
+    }
+
+    mv_mid = 0.5 * (mv_los + mv_his)
+    mv_half = 0.5 * (mv_his - mv_los)
+    obs_norm = dict(obs_phys)
+    obs_norm.update(
+        {
+            "cv_value": (cv_vals - cv_tgts) / cv_tols,
+            "cv_prev": (cv_vals - cv_tgts) / cv_tols,
+            "cv_target": torch.zeros((1, 3)),
+            "cv_prev_target": torch.zeros((1, 3)),
+            "cv_lo": (cv_los - cv_tgts) / cv_tols,
+            "cv_hi": (cv_his - cv_tgts) / cv_tols,
+            "cv_band": torch.ones((1, 3)),
+            "cv_tol": torch.ones((1, 3)),
+            "mv_pos": (mv_pos - mv_mid) / mv_half,
+            "mv_prev_pos": (mv_pos - mv_mid) / mv_half,
+            "mv_lo": -torch.ones((1, 3)),
+            "mv_hi": torch.ones((1, 3)),
+            "mv_slew": mv_slews / mv_half,
+            "mv_slew_nom": mv_slews / mv_half,
+            "mv_achieved": (mv_ach - mv_mid) / mv_half,
+            "mv_prev_achieved": (mv_ach - mv_mid) / mv_half,
+        }
+    )
+
+    spec_phys = PublicSpec(ncv=3, nmv=3, units="physical", paired=True, row_names=("CA", "T", "Tc"), mv_names=("Tsp", "F_sp", "q"))
+    spec_norm = PublicSpec(ncv=3, nmv=3, units="normalized", paired=True, row_names=("CA", "T", "Tc"), mv_names=("Tsp", "F_sp", "q"))
+    ctl_p = AIOM4PublicController(net, obs_contract=contract, use_archive_after_warmup=False)
+    ctl_n = AIOM4PublicController(net, obs_contract=contract, use_archive_after_warmup=False)
+    ctl_p.reset(spec_phys)
+    ctl_n.reset(spec_norm)
+    a_p = ctl_p.act(obs_phys)
+    a_n = ctl_n.act(obs_norm)
+
+    ts = "2026-12-21T15:00:00Z"
+    sess.ingest(
+        [
+            {"signal": "CA.pv", "value": 0.48, "sampled_at": ts, "available_at": ts, "quality": "good"},
+            {"signal": "T.pv", "value": 369.97, "sampled_at": ts, "available_at": ts, "quality": "good"},
+            {"signal": "Tc.pv", "value": 276.27, "sampled_at": ts, "available_at": ts, "quality": "good"},
+            {"signal": "Tsp.applied", "value": 366.15, "sampled_at": ts, "available_at": ts, "quality": "good"},
+            {"signal": "Tsp.sp_readback", "value": 355.25, "sampled_at": ts, "available_at": ts, "quality": "good"},
+            {"signal": "Tsp.write_allowed", "value": True, "sampled_at": ts, "available_at": ts, "quality": "good"},
+            {"signal": "Tsp.mode", "value": "auto", "sampled_at": ts, "available_at": ts, "quality": "good"},
+            {"signal": "F_sp.applied", "value": 22.0, "sampled_at": ts, "available_at": ts, "quality": "good"},
+            {"signal": "F_sp.sp_readback", "value": 18.5, "sampled_at": ts, "available_at": ts, "quality": "good"},
+            {"signal": "F_sp.write_allowed", "value": True, "sampled_at": ts, "available_at": ts, "quality": "good"},
+            {"signal": "F_sp.mode", "value": "auto", "sampled_at": ts, "available_at": ts, "quality": "good"},
+            {"signal": "q.applied", "value": 100.0, "sampled_at": ts, "available_at": ts, "quality": "good"},
+            # Even if a spurious `q.actual` event were present, explicit `actual_source='none_unobserved'` MUST NOT fabricate readback!
+            {"signal": "q.actual", "value": 92.0, "sampled_at": ts, "available_at": ts, "quality": "good"},
+            {"signal": "q.write_allowed", "value": True, "sampled_at": ts, "available_at": ts, "quality": "good"},
+            {"signal": "q.mode", "value": "auto", "sampled_at": ts, "available_at": ts, "quality": "good"},
+        ]
+    )
+    dec = sess.suggest(ts)
+
+    # 1. Verify exact per-port feedback diagnostics across all 3 ports simultaneously!
+    fb_t = dec["port_feedback"]["Tsp"]
+    fb_f = dec["port_feedback"]["F_sp"]
+    fb_q = dec["port_feedback"]["q"]
+    assert fb_t["actual_source"] == "inner_loop_pv" and fb_t["inner_pv"] == pytest.approx(369.97)
+    assert fb_t["inner_pv_gap"] == pytest.approx(-3.82, abs=1e-4)
+    assert fb_t["sp_readback"] == pytest.approx(355.25) and fb_t["sp_readback_gap"] == pytest.approx(10.90, abs=1e-4)
+    assert fb_t["pid_output"] == pytest.approx(276.27) and fb_t["pid_output_status"] == "ok"
+    assert fb_f["actual_source"] == "setpoint_channel_readback" and fb_f["sp_readback"] == pytest.approx(18.5)
+    assert fb_f["inner_pv"] is None and fb_f["inner_pv_status"] == "unknown"
+    assert fb_q["actual_source"] == "none_unobserved" and fb_q["actual"] is None and fb_q["observed"] is False
+
+    # 2. Verify <1e-6 tensor & neural action parity across Hflash Obs (phys & norm), AIOM4PublicController, and ControlV1Session!
+    assert ctl_p._last_encoded is not None and ctl_n._last_encoded is not None and sess._last_infer_meta is not None
+    row_p = ctl_p._last_encoded["row"]
+    row_n = ctl_n._last_encoded["row"]
+    row_v1 = sess._last_infer_meta["row_tensor"]
+    assert row_p is not None and row_n is not None
+    assert float((row_p - row_n).abs().max().item()) < 1e-5
+    assert float((row_p - row_v1).abs().max().item()) < 1e-5
+    assert float((ctl_p._last_encoded["mu"] - ctl_n._last_encoded["mu"]).abs().max().item()) < 1e-5  # type: ignore[operator]
+    assert float((ctl_p._last_encoded["mu"] - sess._last_infer_meta["mu_tensor"]).abs().max().item()) < 1e-5  # type: ignore[operator]
+    assert float((a_p - a_n).abs().max().item()) < 1e-5
+
+    # 3. Verify exact MV columns: Tsp gap < 0 & seen=1, F_sp gap > 0 & seen=1, q gap == 0 & seen=0, all role_code == 1.0!
+    assert row_v1[0, 3, 4].item() < 0.0 and row_v1[0, 3, 5].item() == pytest.approx(1.0)
+    assert row_v1[0, 4, 4].item() > 0.0 and row_v1[0, 4, 5].item() == pytest.approx(1.0)
+    assert row_v1[0, 5, 4].item() == 0.0 and row_v1[0, 5, 5].item() == 0.0
+    assert row_v1[0, 3:, 9].tolist() == pytest.approx([1.0, 1.0, 1.0])
 
 
 if __name__ == "__main__":

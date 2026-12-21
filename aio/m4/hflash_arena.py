@@ -426,6 +426,151 @@ SHADOW_RECOVERY_STREAK_MIN: int = 8
 SHADOW_RECOVERY_ERR_THRESH: float = 1.5
 SHADOW_LEGACY_MEAN_ERR_DEFINITION: str = "mean_norm_err_le_1.5_for_8_ticks"
 
+PLANT_SOLVER_FIDELITIES: tuple[str, ...] = (
+    "exact_symbolic_ode",
+    "exact_symbolic_dae",
+    "linear_discrete",
+    "metadata_only",
+)
+PORT_EXECUTION_MODES: tuple[str, ...] = (
+    "direct_actuator",
+    "explicit_inner_pi",
+    "first_order_follower_approx",
+    "direct_substitution",
+    "unknown",
+)
+
+
+def _direct_ports(names: Sequence[str]) -> dict[str, str]:
+    return {str(n): "direct_actuator" for n in names}
+
+
+def _district_cooling_ports(n_zones: int) -> dict[str, str]:
+    out: dict[str, str] = {"u_pump": "direct_actuator"}
+    for k in range(1, int(n_zones) + 1):
+        out[f"u_chw_{k}"] = "direct_actuator"
+        out[f"u_air_{k}"] = "direct_actuator"
+        out[f"u_tes_{k}"] = "direct_actuator"
+    return out
+
+
+# Explicit per-port physical execution mode classification across ALL 34 Hflash split="train" mech plants (#554).
+# Strictly separates:
+#   - `direct_actuator`: direct valve/pump/flow/duty actuator without supervisory cascade PI
+#   - `explicit_inner_pi`: explicit sub-stepped inner PI controller ODE with anti-windup (e.g. `excstr.Tsp`)
+#   - `first_order_follower_approx`: approximate 1st-order lag setpoint follower (e.g. `mixing_tank_cascade.{F_cold_sp,F_out_sp}`, `bldg.Tset`)
+#   - `direct_substitution`: setpoint/duty substituted directly into process balance without inner lag/PI (e.g. `mixing_tank_cascade.{F_hot_sp,Q_coil}`)
+#   - `unknown`: unspecified/unclassified custom plant ports
+MECH_PORT_EXECUTION_MODES: dict[str, dict[str, str]] = {
+    # core_suite (15 train plants)
+    "qtank": _direct_ports(("v1", "v2")),
+    "ph": _direct_ports(("q3", "q1")),
+    "vdv": _direct_ports(("r", "QK")),
+    "excstr": {
+        "Tsp": "explicit_inner_pi",
+        "q": "direct_actuator",
+    },
+    "bio": _direct_ports(("D", "Sf")),
+    "evap": _direct_ports(("F2", "P100", "F200")),
+    "furnace": _direct_ports(("fuel", "air", "split")),
+    "gasnet": _direct_ports(("u1", "u2")),
+    "hex": _direct_ports(("bypass", "Fw")),
+    "column": _direct_ports(("LT", "VB")),
+    "bldg": {
+        "Tset": "first_order_follower_approx",
+        "valve1": "direct_actuator",
+        "valve2": "direct_actuator",
+    },
+    "comp": _direct_ports(("power", "blowoff")),
+    "rsr": _direct_ports(("F", "L", "V")),
+    "amm": _direct_ports(("q1", "q2", "q3")),
+    "heater": _direct_ports(("passA", "passB", "fuel", "damper")),
+    # modern_suite (3 train plants)
+    "multidelay_col": _direct_ports(("reflux", "side_draw", "steam")),
+    "heat_rxn": _direct_ports(("u_byp", "Q_pre", "F_cw")),
+    "interacting_tanks": _direct_ports(("u1_in", "u2_in", "u3_xfer", "u4_del")),
+    # pretrain_suite (16 train plants)
+    "plantwide_rxn_col": _direct_ports(("F_A", "F_B", "F_cw_r", "F_cw_s", "u_purge", "u_rec", "Q_reb", "F_ref")),
+    "plantwide_rxn_utility": _direct_ports(
+        ("F_A", "F_B", "F_cw_r", "F_cw_s", "u_purge", "u_rec", "u_reb1", "F_ref1", "u_reb2", "F_ref2", "F_fuel_u", "F_fan_cw")
+    ),
+    "plantwide_dual_train": _direct_ports(
+        (
+            "F_A1", "F_B1", "F_cw1", "u_rec1", "u_liq1",
+            "F_A2", "F_B2", "F_cw2", "u_rec2", "u_liq2",
+            "u_purge_h", "u_comp_h", "u_reb_c", "F_ref_c", "F_fuel_s", "F_ct_air",
+        )
+    ),
+    "semicon_rtp": _direct_ports(("u_lamp1", "u_lamp2", "u_lamp3", "u_lamp4", "u_lamp5", "F_gas")),
+    "hrsg_steam_net": _direct_ports(("F_fw_hp", "F_fw_lp", "F_spray", "u_hp", "u_byp")),
+    "cryo_heatpump": _direct_ports(("u_comp", "u_eev", "u_cond", "u_brine")),
+    "petlyuk_dwcol": _direct_ports(("L_ref", "V_reb", "F_side", "beta_L", "beta_V")),
+    "polymer_extruder": _direct_ports(("N_screw", "F_feed", "Q_z1", "Q_z2")),
+    "rotary_kiln": _direct_ports(("F_fuel", "F_air", "N_kiln", "F_raw")),
+    "microgrid_bess_hx": _direct_ports(("P_bess", "u_chp", "u_boil", "u_cool", "P_grid")),
+    "exothermic_cstr_direct": _direct_ports(("F_cw", "F_in", "F_out", "F_trim")),
+    "mixing_tank_cascade": {
+        "F_hot_sp": "direct_substitution",
+        "F_cold_sp": "first_order_follower_approx",
+        "F_out_sp": "first_order_follower_approx",
+        "Q_coil": "direct_substitution",
+    },
+    "district_cooling_2z": _district_cooling_ports(2),
+    "district_cooling_4z": _district_cooling_ports(4),
+    "district_cooling_6z": _district_cooling_ports(6),
+    "transport_inventory_net": _direct_ports(("F_in1", "F_in2", "u_xfr", "u_rec", "u_bst", "F_del1", "F_del2", "u_trim")),
+}
+
+for _mp_name in HFLASH_TRAIN_MECH_PLANTS:
+    assert _mp_name in MECH_PORT_EXECUTION_MODES, f"Missing MECH_PORT_EXECUTION_MODES entry for {_mp_name!r}"
+    _mp_ports = MECH_PORT_EXECUTION_MODES[_mp_name]
+    assert len(_mp_ports) == HFLASH_TRAIN_MECH_DIMS[_mp_name][1], (
+        f"MECH_PORT_EXECUTION_MODES[{_mp_name!r}] has {len(_mp_ports)} ports, expected {HFLASH_TRAIN_MECH_DIMS[_mp_name][1]}"
+    )
+    for _p_k, _p_m in _mp_ports.items():
+        assert _p_m in PORT_EXECUTION_MODES, f"Invalid port mode {_p_m!r} on {_mp_name}.{_p_k}"
+
+
+def resolve_compositional_port_execution_modes(comp_family: str, n_zones: int) -> dict[str, str]:
+    """Return exact per-port execution mode mapping for a compositional conservation network."""
+    fam = str(comp_family).strip().lower()
+    z = int(n_zones)
+    if fam == "thermal":
+        names = ["u_hdr"] + [f"u_chw_{i + 1}" for i in range(z)] + [f"u_trim_{i + 1}" for i in range(z)]
+    elif fam == "header":
+        names = ["u_hdr"] + [f"u_in_{i + 1}" for i in range(z)] + [f"u_out_{i + 1}" for i in range(z)]
+    elif fam == "hx_recycle":
+        names = ["u_hdr"] + [f"u_util_{i + 1}" for i in range(z)] + [f"u_byp_{i + 1}" for i in range(z)]
+    elif fam == "parallel_utility":
+        names = ["u_let"] + [f"u_spd_{i + 1}" for i in range(z)] + [f"u_rec_{i + 1}" for i in range(z)]
+    elif fam == "quality_inv":
+        names = ["u_draw"] + [f"u_hi_{i + 1}" for i in range(z)] + [f"u_lo_{i + 1}" for i in range(z)]
+    else:
+        return {}
+    return {nm: "direct_actuator" for nm in names}
+
+
+def resolve_mech_port_execution_modes(
+    plant_name: str,
+    *,
+    mv_names: Optional[Sequence[str]] = None,
+) -> dict[str, str]:
+    """Look up explicit per-port execution modes for a mechanistic plant, falling back honestly to `'unknown'`."""
+    if plant_name in MECH_PORT_EXECUTION_MODES:
+        return dict(MECH_PORT_EXECUTION_MODES[plant_name])
+    if mv_names is not None:
+        return {str(nm): "unknown" for nm in mv_names}
+    return {}
+
+
+def summarize_port_execution_modes(port_modes: Mapping[str, str]) -> dict[str, int]:
+    """Count ports per canonical execution mode (never inventing counts for absent modes)."""
+    counts: dict[str, int] = {}
+    for _, mode in port_modes.items():
+        m = str(mode) if str(mode) in PORT_EXECUTION_MODES else "unknown"
+        counts[m] = counts.get(m, 0) + 1
+    return {k: counts[k] for k in sorted(counts)}
+
 
 def _huber_sq(x: torch.Tensor, delta: float = _HUBER_DELTA) -> torch.Tensor:
     """Quadratic up to `delta`, linear beyond `delta` (exact x^2 inside `|x| <= delta`)."""
@@ -441,6 +586,45 @@ def _permute_mv(a_canon: torch.Tensor, mv_perm: Optional[torch.Tensor]) -> torch
     if perm.ndim == 1:
         return a_canon.index_select(-1, perm)
     return torch.gather(a_canon, -1, perm)
+
+
+def _clip_sent_prev_req(
+    batch: ProcessBatch,
+    u_pre_canon: torch.Tensor,
+    k: int,
+    req_pub: torch.Tensor,
+    write_auth_pub: torch.Tensor,
+    *,
+    task_pre: Optional[Mapping[str, torch.Tensor]] = None,
+) -> torch.Tensor:
+    """Compute exact `obs_contract/v1` `sent_clipped_norm_delta` matching `AIOM4PublicController._clip_prev_req()` (#558).
+
+    Clips the requested public move `req_pub * slew_nom` against pre-step public MV limits `[ulo_pub, uhi_pub]`
+    (including any active `narrow_lim` cap bounds) and normalizes by nominal `slew_nom`, producing
+    exact `(u_clipped - u_pre) / slew_nom` in `[-1, 1]` without altering RL action sampling or log-probs.
+    """
+    dev = req_pub.device
+    f64 = torch.float64
+    t_pre = task_pre if task_pre is not None else batch.task(batch.seg_at(k), k)
+    ulo_pub = t_pre["ulo"]
+    uhi_pub = t_pre["uhi"]
+    cap = batch.cap
+    if cap is not None:
+        cap_on = cap.active_at(k)
+        nar = cap_on & cap.narrow_lim[:, None]
+        ulo_pub, uhi_pub, _ = command_bounds(ulo_pub, uhi_pub, cap, nar, nar)
+    u0_p = _permute_mv(u_pre_canon, batch.mv_perm).to(device=dev, dtype=f64)
+    ulo_p = _permute_mv(ulo_pub, batch.mv_perm).to(device=dev, dtype=f64)
+    uhi_p = _permute_mv(uhi_pub, batch.mv_perm).to(device=dev, dtype=f64)
+    sl_p = _permute_mv(batch.c["slew"], batch.mv_perm).to(device=dev, dtype=f64)
+    a_f64 = req_pub.to(device=dev, dtype=f64).clamp(-1.0, 1.0)
+    raw_delta = a_f64 * sl_p
+    eff_delta = torch.minimum(torch.maximum(raw_delta, ulo_p - u0_p), uhi_p - u0_p)
+    eff_delta = torch.clamp(eff_delta, -sl_p, sl_p)
+    safe_nom = sl_p.clamp_min(1e-12)
+    valid = (write_auth_pub.to(device=dev, dtype=torch.bool)) & (sl_p > 1e-12)
+    clipped = torch.where(valid, (eff_delta / safe_nom).clamp(-1.0, 1.0), torch.zeros_like(eff_delta))
+    return torch.nan_to_num(clipped, nan=0.0, posinf=1.0, neginf=-1.0).to(dtype=req_pub.dtype)
 
 
 @torch.no_grad()
@@ -490,29 +674,50 @@ def _solve_prehistory_lqr(
             b_u.scatter_add_(2, idx_m, (bw_f[:, :, w_i] * sc[:, None]).unsqueeze(-1))
 
         xs = m.xscale.to(device=dev, dtype=f32).reshape(-1)[:nx].clamp_min(1e-6)
-        a_s = a_f / xs[None, :, None] * xs[None, None, :]
-        b_s = b_u / xs[None, :, None]
-        if not (torch.isfinite(a_s).all() and torch.isfinite(b_s).all()):
+        a_s = (a_f / xs[None, :, None] * xs[None, None, :]).to(dtype=torch.float64)
+        b_s = (b_u / xs[None, :, None]).to(dtype=torch.float64)
+        ab_ok = torch.isfinite(a_s).flatten(1).all(dim=1) & torch.isfinite(b_s).flatten(1).all(dim=1)
+        if not bool(ab_ok.any()):
             continue
+        a_s = torch.where(ab_ok[:, None, None], a_s, torch.zeros_like(a_s))
+        b_s = torch.where(ab_ok[:, None, None], b_s, torch.zeros_like(b_s))
 
         # Detect open-loop unstable units so wrong-sign steady-state PI never fights LQR.
         eig_max = torch.linalg.eigvals(a_s).abs().amax(dim=-1)
-        is_unstable[g.idx] = eig_max > 0.995
+        is_unstable[g.idx] = ab_ok & (eig_max > 0.995)
 
-        q_mat = torch.eye(nx, device=dev, dtype=f32).expand(nb, nx, nx).clone()
-        r_mat = torch.eye(nmv, device=dev, dtype=f32).expand(nb, nmv, nmv).clone()
-        eye_m = 1e-6 * torch.eye(nmv, device=dev, dtype=f32)[None]
+        # FP64 Joseph-form Riccati + solve_ex so stiff/DAE plants (e.g. `ph` steep titration)
+        # remain strictly SPD and can never raise LinAlgError on an ill-conditioned batch row.
+        f64 = torch.float64
+        q_mat = torch.eye(nx, device=dev, dtype=f64).expand(nb, nx, nx).clone()
+        r_mat = torch.eye(nmv, device=dev, dtype=f64).expand(nb, nmv, nmv).clone()
+        eye_m = 1e-6 * torch.eye(nmv, device=dev, dtype=f64)[None]
         p_ric = q_mat.clone()
-        k_g = torch.zeros((nb, nmv, nx), device=dev, dtype=f32)
+        k_g = torch.zeros((nb, nmv, nx), device=dev, dtype=f64)
+        alive_ric = ab_ok.clone()
         for _ in range(40):
             bt_p = b_s.transpose(1, 2) @ p_ric
             s_mat = r_mat + bt_p @ b_s + eye_m
-            k_g = torch.linalg.solve(s_mat, bt_p @ a_s)
-            p_ric = q_mat + a_s.transpose(1, 2) @ p_ric @ (a_s - b_s @ k_g)
-            p_ric = 0.5 * (p_ric + p_ric.transpose(1, 2))
-        finite_row = torch.isfinite(k_g).flatten(1).all(dim=1)
-        k_g = torch.where(finite_row[:, None, None], k_g, torch.zeros_like(k_g))
-        k_all[g.idx, :, :nx] = k_g
+            s_mat = 0.5 * (s_mat + s_mat.transpose(1, 2))
+            rhs = bt_p @ a_s
+            s_safe = torch.where(alive_ric[:, None, None], s_mat, r_mat)
+            rhs_safe = torch.where(alive_ric[:, None, None], rhs, torch.zeros_like(rhs))
+            k_step, info = torch.linalg.solve_ex(s_safe, rhs_safe)
+            step_ok = alive_ric & (info == 0) & torch.isfinite(k_step).flatten(1).all(dim=1)
+            k_step = torch.where(step_ok[:, None, None], k_step, k_g)
+            a_cl = a_s - b_s @ k_step
+            p_next = q_mat + a_cl.transpose(1, 2) @ p_ric @ a_cl + k_step.transpose(1, 2) @ r_mat @ k_step
+            p_next = 0.5 * (p_next + p_next.transpose(1, 2))
+            p_ok = step_ok & torch.isfinite(p_next).flatten(1).all(dim=1) & (p_next.abs().amax(dim=(1, 2)) <= 1e12)
+            k_g = torch.where(p_ok[:, None, None], k_step, k_g)
+            p_ric = torch.where(p_ok[:, None, None], p_next, q_mat)
+            alive_ric = p_ok
+            if not bool(alive_ric.any()):
+                break
+        k_g_f32 = k_g.to(dtype=f32)
+        finite_row = ab_ok & torch.isfinite(k_g_f32).flatten(1).all(dim=1)
+        k_g_f32 = torch.where(finite_row[:, None, None], k_g_f32, torch.zeros_like(k_g_f32))
+        k_all[g.idx, :, :nx] = k_g_f32
         xs_all[g.idx, :nx] = xs
 
     return k_all, x0_all, xs_all, is_unstable
@@ -777,8 +982,16 @@ class HflashPretrainArena:
         self._init_shadow_event_tracking()
 
     def _shadow_execution_fidelity(self) -> str:
-        """Execution fidelity tag for #558 Stage-1 shadow dynamic event coverage."""
+        """Legacy execution fidelity tag for #558 Stage-1 shadow dynamic event coverage (kept backward-compatible)."""
         return "exact_ode_inner_loop"
+
+    def _shadow_plant_solver_fidelity(self) -> str:
+        """Orthogonal plant solver fidelity tag (`exact_symbolic_ode` | `exact_symbolic_dae` | `linear_discrete` | `metadata_only`, #554)."""
+        return "exact_symbolic_dae" if self.plant_name in HFLASH_TRAIN_MECH_DAE else "exact_symbolic_ode"
+
+    def _shadow_port_execution_modes(self) -> dict[str, str]:
+        """Orthogonal per-port execution mode map (`direct_actuator` | `explicit_inner_pi` | `first_order_follower_approx` | `direct_substitution` | `unknown`, #554)."""
+        return resolve_mech_port_execution_modes(self.plant_name)
 
     def _init_shadow_event_tracking(self) -> None:
         """Initialize vectorized Stage-1 shadow dynamic event trackers on `self._sim_dev` (#558)."""
@@ -868,18 +1081,23 @@ class HflashPretrainArena:
         self._sh_cap_writable = z_bool.clone()
         self._sh_cap_infeasible = z_bool.clone()
         self._sh_cap_ever_viol = z_bool.clone()
+        self._sh_cap_first_viol_tick = torch.full((n_b,), HFLASH_BIG, device=sim_dev, dtype=torch.long)
         self._sh_cap_obs_release = z_bool.clone()
         # Legacy mean-norm-err <= 1.5 streak (explicitly separated as `mean_err_8tick_fall`).
         self._sh_cap_rec_streak = z_long.clone()
         self._sh_cap_rec_max_streak = z_long.clone()
-        # Strict original-task compliance, reachable-ref, hard-bound streaks & post-recovery relapse (#558).
+        # Strict original-task compliance, reachable-ref, hard-bound streaks & chronological post-violation recovery (#558).
         self._sh_cap_rec_task_streak = z_long.clone()
         self._sh_cap_rec_task_max_streak = z_long.clone()
+        self._sh_cap_post_viol_task_streak = z_long.clone()
+        self._sh_cap_post_viol_task_max_streak = z_long.clone()
+        self._sh_cap_post_viol_recovered = z_bool.clone()
         self._sh_cap_rec_reach_streak = z_long.clone()
         self._sh_cap_rec_reach_max_streak = z_long.clone()
         self._sh_cap_rec_hb_streak = z_long.clone()
         self._sh_cap_rec_hb_max_streak = z_long.clone()
         self._sh_cap_relapsed = z_bool.clone()
+        self._sh_cap_held_at_horizon_end = z_bool.clone()
 
         if flt is not None and flt.n_slots > 0:
             self._sh_flt_slot_sched = flt.active.to(device=sim_dev, dtype=torch.bool).clone()
@@ -893,16 +1111,21 @@ class HflashPretrainArena:
         self._sh_flt_writable = z_bool.clone()
         self._sh_flt_infeasible = z_bool.clone()
         self._sh_flt_ever_viol = z_bool.clone()
+        self._sh_flt_first_viol_tick = torch.full((n_b,), HFLASH_BIG, device=sim_dev, dtype=torch.long)
         self._sh_flt_obs_release = z_bool.clone()
         self._sh_flt_rec_streak = z_long.clone()
         self._sh_flt_rec_max_streak = z_long.clone()
         self._sh_flt_rec_task_streak = z_long.clone()
         self._sh_flt_rec_task_max_streak = z_long.clone()
+        self._sh_flt_post_viol_task_streak = z_long.clone()
+        self._sh_flt_post_viol_task_max_streak = z_long.clone()
+        self._sh_flt_post_viol_recovered = z_bool.clone()
         self._sh_flt_rec_reach_streak = z_long.clone()
         self._sh_flt_rec_reach_max_streak = z_long.clone()
         self._sh_flt_rec_hb_streak = z_long.clone()
         self._sh_flt_rec_hb_max_streak = z_long.clone()
         self._sh_flt_relapsed = z_bool.clone()
+        self._sh_flt_held_at_horizon_end = z_bool.clone()
 
     @torch.no_grad()
     def _update_shadow_event_tracking(
@@ -980,15 +1203,24 @@ class HflashPretrainArena:
             self._sh_cap_infeasible = self._sh_cap_infeasible | (cap_on_u & alive_pre & infeas_now)
 
             dur_or_after_c = self._sh_cap_sched & (~self._sh_pre_dead) & (k >= self._sh_cap_k0) & alive_pre
-            self._sh_cap_ever_viol = self._sh_cap_ever_viol | (dur_or_after_c & viol_or_oos_now)
+            had_viol_before_c = self._sh_cap_ever_viol
+            new_viol_c = dur_or_after_c & viol_or_oos_now
+            self._sh_cap_first_viol_tick = torch.where(
+                new_viol_c & (self._sh_cap_first_viol_tick >= HFLASH_BIG),
+                torch.full_like(self._sh_cap_first_viol_tick, int(k)),
+                self._sh_cap_first_viol_tick,
+            )
+            self._sh_cap_ever_viol = had_viol_before_c | new_viol_c
 
             cap_rel_tick = self._sh_cap_sched & (~self._sh_pre_dead) & (self._sh_cap_end > W) & (k == self._sh_cap_end)
             self._sh_cap_obs_release = self._sh_cap_obs_release | (cap_rel_tick & alive_post)
             post_rel_c = self._sh_cap_obs_release & (k >= self._sh_cap_end)
+            post_rel_after_viol_c = post_rel_c & had_viol_before_c
 
-            # Check post-recovery relapse BEFORE advancing streak on tick k so strictly subsequent re-violation counts.
-            was_rec_c = self._sh_cap_rec_task_max_streak >= SHADOW_RECOVERY_STREAK_MIN
-            self._sh_cap_relapsed = self._sh_cap_relapsed | (post_rel_c & was_rec_c & any_viol)
+            # Check post-recovery relapse strictly AFTER chronological post-violation recovery (#558).
+            was_post_viol_rec_c = self._sh_cap_post_viol_recovered
+            self._sh_cap_relapsed = self._sh_cap_relapsed | (post_rel_c & was_post_viol_rec_c & viol_or_oos_now)
+            self._sh_cap_held_at_horizon_end = task_in_spec_now
 
             z_like = torch.zeros_like(self._sh_cap_rec_streak)
             self._sh_cap_rec_streak = torch.where(
@@ -1004,6 +1236,20 @@ class HflashPretrainArena:
                 self._sh_cap_rec_task_streak,
             )
             self._sh_cap_rec_task_max_streak = torch.maximum(self._sh_cap_rec_task_max_streak, self._sh_cap_rec_task_streak)
+
+            # Strictly chronological post-violation recovery streak: ONLY increments after BOTH release
+            # AND an earlier violation (`first_viol_tick < k`), so pre-violation good ticks NEVER count!
+            self._sh_cap_post_viol_task_streak = torch.where(
+                post_rel_after_viol_c,
+                torch.where(post_rel_after_viol_c & task_in_spec_now, self._sh_cap_post_viol_task_streak + 1, z_like),
+                z_like,
+            )
+            self._sh_cap_post_viol_task_max_streak = torch.maximum(
+                self._sh_cap_post_viol_task_max_streak, self._sh_cap_post_viol_task_streak
+            )
+            self._sh_cap_post_viol_recovered = self._sh_cap_post_viol_recovered | (
+                self._sh_cap_post_viol_task_max_streak >= SHADOW_RECOVERY_STREAK_MIN
+            )
 
             self._sh_cap_rec_reach_streak = torch.where(
                 post_rel_c,
@@ -1030,14 +1276,23 @@ class HflashPretrainArena:
             self._sh_flt_infeasible = self._sh_flt_infeasible | (flt_on_u & alive_pre & infeas_now)
 
             dur_or_after_f = self._sh_flt_sched & (~self._sh_pre_dead) & (k >= self._sh_flt_k0) & alive_pre
-            self._sh_flt_ever_viol = self._sh_flt_ever_viol | (dur_or_after_f & viol_or_oos_now)
+            had_viol_before_f = self._sh_flt_ever_viol
+            new_viol_f = dur_or_after_f & viol_or_oos_now
+            self._sh_flt_first_viol_tick = torch.where(
+                new_viol_f & (self._sh_flt_first_viol_tick >= HFLASH_BIG),
+                torch.full_like(self._sh_flt_first_viol_tick, int(k)),
+                self._sh_flt_first_viol_tick,
+            )
+            self._sh_flt_ever_viol = had_viol_before_f | new_viol_f
 
             flt_rel_tick = self._sh_flt_sched & (~self._sh_pre_dead) & (self._sh_flt_end > W) & (k == self._sh_flt_end)
             self._sh_flt_obs_release = self._sh_flt_obs_release | (flt_rel_tick & alive_post)
             post_rel_f = self._sh_flt_obs_release & (k >= self._sh_flt_end)
+            post_rel_after_viol_f = post_rel_f & had_viol_before_f
 
-            was_rec_f = self._sh_flt_rec_task_max_streak >= SHADOW_RECOVERY_STREAK_MIN
-            self._sh_flt_relapsed = self._sh_flt_relapsed | (post_rel_f & was_rec_f & any_viol)
+            was_post_viol_rec_f = self._sh_flt_post_viol_recovered
+            self._sh_flt_relapsed = self._sh_flt_relapsed | (post_rel_f & was_post_viol_rec_f & viol_or_oos_now)
+            self._sh_flt_held_at_horizon_end = task_in_spec_now
 
             z_like_f = torch.zeros_like(self._sh_flt_rec_streak)
             self._sh_flt_rec_streak = torch.where(
@@ -1053,6 +1308,18 @@ class HflashPretrainArena:
                 self._sh_flt_rec_task_streak,
             )
             self._sh_flt_rec_task_max_streak = torch.maximum(self._sh_flt_rec_task_max_streak, self._sh_flt_rec_task_streak)
+
+            self._sh_flt_post_viol_task_streak = torch.where(
+                post_rel_after_viol_f,
+                torch.where(post_rel_after_viol_f & task_in_spec_now, self._sh_flt_post_viol_task_streak + 1, z_like_f),
+                z_like_f,
+            )
+            self._sh_flt_post_viol_task_max_streak = torch.maximum(
+                self._sh_flt_post_viol_task_max_streak, self._sh_flt_post_viol_task_streak
+            )
+            self._sh_flt_post_viol_recovered = self._sh_flt_post_viol_recovered | (
+                self._sh_flt_post_viol_task_max_streak >= SHADOW_RECOVERY_STREAK_MIN
+            )
 
             self._sh_flt_rec_reach_streak = torch.where(
                 post_rel_f,
@@ -1085,6 +1352,9 @@ class HflashPretrainArena:
         h_eval = t_ran if t_ran > 0 else int(self.steps)
         end_tick = W + h_eval
         fidelity = self._shadow_execution_fidelity()
+        solver_fidelity = self._shadow_plant_solver_fidelity()
+        port_modes = self._shadow_port_execution_modes()
+        port_mode_counts = summarize_port_execution_modes(port_modes)
 
         upd_cpu: Optional[torch.Tensor] = None
         if updated_mask is not None:
@@ -1126,6 +1396,9 @@ class HflashPretrainArena:
             ever_viol: torch.Tensor,
             obs_rel: torch.Tensor,
             max_streak_task: torch.Tensor,
+            max_streak_post_viol: torch.Tensor,
+            post_viol_recovered: torch.Tensor,
+            held_at_horizon_end: torch.Tensor,
             max_streak_reach: torch.Tensor,
             max_streak_hb: torch.Tensor,
             max_streak_legacy: torch.Tensor,
@@ -1143,6 +1416,9 @@ class HflashPretrainArena:
                 ob_zero = {k: 0 for k in SHADOW_OUTCOME_CLASSES}
                 res_z: dict[str, Any] = dict(
                     execution_fidelity=fidelity,
+                    plant_solver_fidelity=solver_fidelity,
+                    port_execution_modes=dict(port_modes),
+                    port_execution_mode_counts=dict(port_mode_counts),
                     generated=0,
                     handover_alive=0,
                     time_overlap=0,
@@ -1161,6 +1437,7 @@ class HflashPretrainArena:
                     sustained_recovery_s_count=0,
                     sustained_recovery_s_mean=None,
                     relapse_count=0,
+                    held_at_horizon_end=0,
                     terminated_trip=0,
                     infeasible=0,
                     numerical_fail=0,
@@ -1182,6 +1459,9 @@ class HflashPretrainArena:
                 )
                 res_u: dict[str, Any] = dict(
                     execution_fidelity=fidelity,
+                    plant_solver_fidelity=solver_fidelity,
+                    port_execution_modes=dict(port_modes),
+                    port_execution_mode_counts=dict(port_mode_counts),
                     generated=gen_n,
                     handover_alive=_cnt(ha),
                     time_overlap=_cnt(ov),
@@ -1200,6 +1480,7 @@ class HflashPretrainArena:
                     sustained_recovery_s_count="unknown",
                     sustained_recovery_s_mean="unknown",
                     relapse_count="unknown",
+                    held_at_horizon_end="unknown",
                     terminated_trip="unknown",
                     infeasible="unknown",
                     numerical_fail="unknown",
@@ -1221,33 +1502,42 @@ class HflashPretrainArena:
 
             # Mutually exclusive 6-way partition of `ov` (sum strictly equals `time_overlap`):
             # Priority: terminated_trip > infeasible > short_window_unobserved > {held_throughout, recovered_after_violation, unrecovered}.
+            # Enforces strict chronological order (`first_viol_tick` -> subsequent >=8-tick in-spec streak)
+            # so pre-violation good ticks can NEVER be misclassified as `recovered_after_violation` (#558)!
             cls_trip = ov & (ever_trip | ever_nfail | dead_final)
             cls_infeas = ov & (~cls_trip) & infeas
             cls_short = ov & (~cls_trip) & (~cls_infeas) & (
                 (ev_end >= end_tick) | (rem_ticks < SHADOW_RECOVERY_STREAK_MIN) | (~obs_rel)
             )
             rem_obs = ov & (~cls_trip) & (~cls_infeas) & (~cls_short)
-            task_rec_ok = max_streak_task >= SHADOW_RECOVERY_STREAK_MIN
             cls_held = rem_obs & (~ever_viol)
-            cls_rec_after = rem_obs & ever_viol & task_rec_ok
-            cls_unrec = rem_obs & ever_viol & (~task_rec_ok)
+            cls_rec_after = rem_obs & ever_viol & post_viol_recovered
+            cls_unrec = rem_obs & ever_viol & (~post_viol_recovered)
 
-            # Strict post-release recovery gates (NEVER conflates short_window_unobserved or tripped/failed units):
+            # Strict post-release recovery gates (NEVER conflates short_window_unobserved, tripped/failed,
+            # or unrecovered late-violating units whose good ticks occurred only BEFORE violating):
             rec_gate = (
                 obs_rel_m
                 & (~cls_trip)
                 & (~cls_short)
                 & (rem_ticks >= SHADOW_RECOVERY_STREAK_MIN)
             )
-            task_rec_m = rec_gate & (max_streak_task >= SHADOW_RECOVERY_STREAK_MIN)
+            chron_task_ok = torch.where(
+                ever_viol,
+                post_viol_recovered,
+                max_streak_task >= SHADOW_RECOVERY_STREAK_MIN,
+            )
+            eff_streak_task = torch.where(ever_viol, max_streak_post_viol, max_streak_task)
+            task_rec_m = rec_gate & chron_task_ok
             reach_rec_m = rec_gate & (max_streak_reach >= SHADOW_RECOVERY_STREAK_MIN)
             hb_rec_m = rec_gate & (max_streak_hb >= SHADOW_RECOVERY_STREAK_MIN)
             legacy_rec_m = rec_gate & (max_streak_legacy >= SHADOW_RECOVERY_STREAK_MIN)
             relapse_m = obs_rel_m & relapsed
+            held_end_m = ov & (~cls_trip) & held_at_horizon_end
 
             rec_s_cnt = _cnt(task_rec_m)
             rec_s_sum = (
-                float((max_streak_task[task_rec_m].to(torch.float64) * dt_cpu[task_rec_m]).sum().item())
+                float((eff_streak_task[task_rec_m].to(torch.float64) * dt_cpu[task_rec_m]).sum().item())
                 if rec_s_cnt > 0
                 else 0.0
             )
@@ -1271,6 +1561,9 @@ class HflashPretrainArena:
             )
             res_ok: dict[str, Any] = dict(
                 execution_fidelity=fidelity,
+                plant_solver_fidelity=solver_fidelity,
+                port_execution_modes=dict(port_modes),
+                port_execution_mode_counts=dict(port_mode_counts),
                 generated=gen_n,
                 handover_alive=_cnt(ha),
                 time_overlap=_cnt(ov),
@@ -1289,6 +1582,7 @@ class HflashPretrainArena:
                 sustained_recovery_s_count=rec_s_cnt,
                 sustained_recovery_s_mean=rec_s_mean,
                 relapse_count=_cnt(relapse_m),
+                held_at_horizon_end=_cnt(held_end_m),
                 terminated_trip=t_trip,
                 infeasible=t_inf,
                 numerical_fail=t_nfail,
@@ -1320,6 +1614,9 @@ class HflashPretrainArena:
                 )
                 return dict(
                     execution_fidelity=fidelity,
+                    plant_solver_fidelity=solver_fidelity,
+                    port_execution_modes=dict(port_modes),
+                    port_execution_mode_counts=dict(port_mode_counts),
                     generated=0,
                     handover_alive=0,
                     time_overlap=0,
@@ -1337,6 +1634,7 @@ class HflashPretrainArena:
                     sustained_recovery_s_count="unknown",
                     sustained_recovery_s_mean="unknown",
                     relapse_count="unknown",
+                    held_at_horizon_end="unknown",
                     terminated_trip=0,
                     infeasible=0,
                     numerical_fail=0,
@@ -1354,6 +1652,9 @@ class HflashPretrainArena:
                 )
                 return dict(
                     execution_fidelity=fidelity,
+                    plant_solver_fidelity=solver_fidelity,
+                    port_execution_modes=dict(port_modes),
+                    port_execution_mode_counts=dict(port_mode_counts),
                     generated=gen_n,
                     handover_alive=_cnt(ha),
                     time_overlap=_cnt(ha),
@@ -1371,6 +1672,7 @@ class HflashPretrainArena:
                     sustained_recovery_s_count="unknown",
                     sustained_recovery_s_mean="unknown",
                     relapse_count="unknown",
+                    held_at_horizon_end="unknown",
                     terminated_trip="unknown",
                     infeasible="unknown",
                     numerical_fail="unknown",
@@ -1388,6 +1690,9 @@ class HflashPretrainArena:
             )
             return dict(
                 execution_fidelity=fidelity,
+                plant_solver_fidelity=solver_fidelity,
+                port_execution_modes=dict(port_modes),
+                port_execution_mode_counts=dict(port_mode_counts),
                 generated=gen_n,
                 handover_alive=_cnt(ha),
                 time_overlap=_cnt(ha),
@@ -1405,6 +1710,7 @@ class HflashPretrainArena:
                 sustained_recovery_s_count="unknown",
                 sustained_recovery_s_mean="unknown",
                 relapse_count="unknown",
+                held_at_horizon_end="unknown",
                 terminated_trip=t_trip,
                 infeasible=t_inf,
                 numerical_fail=t_nfail,
@@ -1441,6 +1747,9 @@ class HflashPretrainArena:
             ever_viol=self._sh_cap_ever_viol.detach().cpu().bool(),
             obs_rel=self._sh_cap_obs_release.detach().cpu().bool(),
             max_streak_task=self._sh_cap_rec_task_max_streak.detach().cpu().long(),
+            max_streak_post_viol=self._sh_cap_post_viol_task_max_streak.detach().cpu().long(),
+            post_viol_recovered=self._sh_cap_post_viol_recovered.detach().cpu().bool(),
+            held_at_horizon_end=self._sh_cap_held_at_horizon_end.detach().cpu().bool(),
             max_streak_reach=self._sh_cap_rec_reach_max_streak.detach().cpu().long(),
             max_streak_hb=self._sh_cap_rec_hb_max_streak.detach().cpu().long(),
             max_streak_legacy=self._sh_cap_rec_max_streak.detach().cpu().long(),
@@ -1469,6 +1778,9 @@ class HflashPretrainArena:
             ever_viol=self._sh_flt_ever_viol.detach().cpu().bool(),
             obs_rel=self._sh_flt_obs_release.detach().cpu().bool(),
             max_streak_task=self._sh_flt_rec_task_max_streak.detach().cpu().long(),
+            max_streak_post_viol=self._sh_flt_post_viol_task_max_streak.detach().cpu().long(),
+            post_viol_recovered=self._sh_flt_post_viol_recovered.detach().cpu().bool(),
+            held_at_horizon_end=self._sh_flt_held_at_horizon_end.detach().cpu().bool(),
             max_streak_reach=self._sh_flt_rec_reach_max_streak.detach().cpu().long(),
             max_streak_hb=self._sh_flt_rec_hb_max_streak.detach().cpu().long(),
             max_streak_legacy=self._sh_flt_rec_max_streak.detach().cpu().long(),
@@ -1488,7 +1800,11 @@ class HflashPretrainArena:
         return dict(
             schema="m4-shadow-event-coverage/v1",
             arena_class=type(self).__name__,
+            plant_name=str(self.plant_name),
             execution_fidelity=fidelity,
+            plant_solver_fidelity=solver_fidelity,
+            port_execution_modes=dict(port_modes),
+            port_execution_mode_counts=dict(port_mode_counts),
             legacy_mean_err_definition=SHADOW_LEGACY_MEAN_ERR_DEFINITION,
             n_base_units=int(self.b),
             groups=int(self.groups),
@@ -2067,7 +2383,12 @@ class HflashPretrainArena:
                     u_cmd = u_cmd + u_pi
                 u_act = u_cmd.clamp(-0.90, 0.90)
 
-            u_act = u_act * write_auth * (~(st.tripped | st.fail))[:, None].to(f32)
+            alive_pre_m = (~(st.tripped | st.fail))[:, None]
+            u_act = u_act * write_auth * alive_pre_m.to(f32)
+            u_pre_canon = st.u
+            u_act_clipped = _clip_sent_prev_req(
+                batch, u_pre_canon, k, u_act, (write_auth > 0.5) & alive_pre_m
+            )
 
             st, _ = hflash_step(batch, st, u_act, k, guard_mode=self.guard_mode, calm=use_calm, unpermute=True)
             obs_cur = hflash_observe(batch, st, k + 1, units="normalized", unpaired=False)
@@ -2088,7 +2409,7 @@ class HflashPretrainArena:
                 dt_out,
             ) = self._encode_obs(
                 obs_cur,
-                u_act,
+                u_act_clipped,
                 is_cold_start=False,
                 frame_state=frame_st,
                 prior_mask=prior_mask,
@@ -2459,6 +2780,14 @@ class HflashPretrainArena:
             mv_pos_f0=self._mv_pos_f0,
             mv_norm_init=self._mv_norm_init,
         )
+        sent_clipped = _clip_sent_prev_req(
+            self._batch,
+            u0,
+            self._sim_k - 1,
+            req,
+            (mob_sim > 0.5) & (~dead_sim)[:, None],
+            task_pre=task_cur,
+        )
         (
             row_next,
             next_frame,
@@ -2475,7 +2804,7 @@ class HflashPretrainArena:
             _,
         ) = self._encode_obs(
             obs_next,
-            req,
+            sent_clipped,
             is_cold_start=False,
             frame_state=cur_frame,
             compute_static=False,
@@ -2802,6 +3131,12 @@ class HflashLinearArena(HflashPretrainArena):
     def _shadow_execution_fidelity(self) -> str:
         return "approx_first_order"
 
+    def _shadow_plant_solver_fidelity(self) -> str:
+        return "linear_discrete"
+
+    def _shadow_port_execution_modes(self) -> dict[str, str]:
+        return {f"mv_{j}": "first_order_follower_approx" for j in range(int(self.m))}
+
     def realized_unit_identities(self) -> list[str]:
         """Return actual per-base-unit realized Hflash linear family identity from `self._batch.family_id`."""
         n_base = int(self.b)
@@ -2965,6 +3300,12 @@ class HflashCompositionalArena(HflashPretrainArena):
 
     def _shadow_execution_fidelity(self) -> str:
         return "exact_ode_inner_loop"
+
+    def _shadow_plant_solver_fidelity(self) -> str:
+        return "exact_symbolic_ode"
+
+    def _shadow_port_execution_modes(self) -> dict[str, str]:
+        return resolve_compositional_port_execution_modes(self.comp_family, self.n_zones)
 
     def realized_unit_identities(self) -> list[str]:
         return [f"comp_mech:{self.comp_family}:{self.topology}:z{self.n_zones}"] * int(self.b)
@@ -3143,11 +3484,17 @@ __all__ = [
     "HFLASH_LINEAR_FAMILIES",
     "HFLASH_LINEAR_MIXTURES",
     "HFLASH_LINEAR_TRAIN_SEED_MAX",
+    "MECH_PORT_EXECUTION_MODES",
+    "PLANT_SOLVER_FIDELITIES",
+    "PORT_EXECUTION_MODES",
     "SHADOW_LEGACY_MEAN_ERR_DEFINITION",
     "SHADOW_MECHANISM_GROUPS",
     "SHADOW_OUTCOME_CLASSES",
     "SHADOW_RECOVERY_ERR_THRESH",
     "SHADOW_RECOVERY_STREAK_MIN",
+    "resolve_compositional_port_execution_modes",
+    "resolve_mech_port_execution_modes",
+    "summarize_port_execution_modes",
     "build_hflash_catalog_manifest",
     "counterfactual_no_event_check",
     "verify_training_catalog_coverage",
