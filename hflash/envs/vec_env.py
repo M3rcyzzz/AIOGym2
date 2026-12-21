@@ -86,6 +86,7 @@ class VecEnv(VectorEnvBase):
 
         self._fixed_batch: Optional[ProcessBatch] = env_id if isinstance(env_id, ProcessBatch) else None
         if self._fixed_batch is not None:
+            self.unpaired = bool(self.unpaired or self._fixed_batch.meta.get("unpaired", False))
             self._kind, self._spec = "fixed", {}
             self.ncv, self.nmv = self._fixed_batch.ncv, self._fixed_batch.nmv
         else:
@@ -226,6 +227,11 @@ class VecEnv(VectorEnvBase):
         """Advance seamlessly to the next `HORIZON`-step continuation window on the exact same plants."""
         if self.batch is None or self.state is None:
             raise RuntimeError("Call reset() before resume_next_window()")
+        if self.horizon != HORIZON:
+            raise ValueError(
+                f"resume_next_window() requires horizon == {HORIZON} (got horizon={self.horizon}); "
+                f"splicing a truncated window into a {HORIZON}-step continuation window is unsupported (#527)."
+            )
         self.batch = PR.next_window(self.batch, seed=seed)
         self.state = core_resume(self.batch, self.state, calm=self.calm)
         self.k = 0

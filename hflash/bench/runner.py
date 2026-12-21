@@ -19,7 +19,13 @@ import torch
 from hflash.bench.loss import multi_window_loss, window_loss
 from hflash.core.step import observe, reset, resume, step
 from hflash.core.types import BIG, HORIZON, L_FAIL, ProcessBatch, SimState
-from hflash.protocol.obs import Obs, PublicSpec
+from hflash.protocol.obs import (
+    DEFAULT_OBS_VERSION,
+    Obs,
+    PublicSpec,
+    get_obs_profile,
+    require_obs_capabilities,
+)
 
 
 @runtime_checkable
@@ -64,6 +70,7 @@ class RolloutResult:
     trace: Optional[list[dict[str, Any]]] = None
     window_end_states: list[tuple[torch.Tensor, torch.Tensor]] = field(default_factory=list)
     solver_audit: Optional[dict[str, Any]] = None
+    task_audit: Optional[dict[str, Any]] = None
 
 
 def changed_k(batch: ProcessBatch) -> torch.Tensor:
@@ -105,6 +112,9 @@ def _run_stay(
     steps: Optional[int] = None,
     units: Literal["normalized", "physical"] = "normalized",
     unpaired: bool = False,
+    obs_version: Literal["v1", "v2", "v3"] = DEFAULT_OBS_VERSION,
+    require_capabilities: Sequence[str] = (),
+    strict_window_horizon: bool = False,
     calm: bool = False,
     trace_indices: Optional[Sequence[int]] = None,
 ) -> RolloutResult:
@@ -116,7 +126,17 @@ def _run_stay(
     if not batch_list:
         raise ValueError("batches must contain at least one ProcessBatch")
 
+    profile = get_obs_profile(obs_version)
+    require_obs_capabilities(profile, require_capabilities)
     n_steps = int(steps if steps is not None else HORIZON)
+    if n_steps < 1:
+        raise ValueError(f"steps must be >= 1, got {n_steps}")
+    if strict_window_horizon and len(batch_list) > 1 and n_steps != HORIZON:
+        raise ValueError(
+            f"Multi-window rollout ({len(batch_list)} windows) requires steps == {HORIZON} because "
+            f"continuation windows advance schedules and periodic/analyzer phases by {HORIZON} steps; "
+            f"got steps={n_steps} (#527)."
+        )
 
     st: Optional[SimState] = None
     win_losses_list: list[torch.Tensor] = []
@@ -141,6 +161,7 @@ def _run_stay(
     post_sum = torch.zeros(n, dtype=torch.float64, device=dev)
     post_cnt = torch.zeros(n, dtype=torch.float64, device=dev)
     had_proc_yet = torch.zeros(n, dtype=torch.bool, device=dev)
+    valid_steps = torch.zeros(n, dtype=torch.long, device=dev)
 
     trace_out: Optional[list[dict[str, Any]]] = [] if trace_indices is not None else None
     t_idx_t = torch.as_tensor(list(trace_indices), dtype=torch.long, device=dev) if trace_indices is not None else None
@@ -183,7 +204,14 @@ def _run_stay(
             stopped_run = torch.zeros(batch.n, dtype=torch.bool, device=batch.device)
 
             for k in range(n_steps):
-                obs = observe(batch, st, k, units=units, unpaired=eff_unpaired)
+                obs = observe(
+                    batch,
+                    st,
+                    k,
+                    units=units,
+                    unpaired=eff_unpaired,
+                    obs_version=profile.version,
+                )
                 if privileged:
                     raw_a = ctl.act(batch, st, k, obs)
                 else:
@@ -205,6 +233,7 @@ def _run_stay(
                     first_event_step,
                 )
                 stopped_run = stopped_run | ev_k
+                valid_steps = valid_steps + (~stopped_run).to(torch.long)
 
                 step_losses[k] = out.loss.to(torch.float64)
                 failed_mask[k] = fail_k
@@ -286,6 +315,18 @@ def _run_stay(
     mean_tv = float(unit_tv.mean().item()) if bool((unit_tv_cnt > 0).any()) else 0.0
 
     solver_audit = ctl.solver_audit() if callable(getattr(ctl, "solver_audit", None)) else None
+    task_audit = {
+        "units": units,
+        "unpaired": bool(unpaired or any(bool(b.meta.get("unpaired", False)) for b in batch_list)),
+        "obs_version": profile.version,
+        "obs_capabilities": dict(profile.capabilities),
+        "required_capabilities": list(require_capabilities),
+        "steps_per_window": int(n_steps),
+        "n_windows": len(batch_list),
+        "total_steps": int(n_steps * len(batch_list)),
+        "truncated_multi_window": bool(len(batch_list) > 1 and n_steps != HORIZON),
+        "valid_steps_per_unit": valid_steps.detach().cpu().tolist(),
+    }
 
     return RolloutResult(
         privileged=privileged,
@@ -308,6 +349,7 @@ def _run_stay(
         trace=trace_out,
         window_end_states=win_end_states,
         solver_audit=solver_audit,
+        task_audit=task_audit,
     )
 
 
@@ -322,10 +364,18 @@ class PublicRunner:
         *,
         units: Literal["normalized", "physical"] = "normalized",
         unpaired: bool = False,
+        obs_version: Literal["v1", "v2", "v3"] = DEFAULT_OBS_VERSION,
+        require_capabilities: Sequence[str] = (),
+        strict_window_horizon: bool = False,
         calm: bool = False,
     ) -> None:
         self.units = units
         self.unpaired = bool(unpaired)
+        self.obs_profile = get_obs_profile(obs_version)
+        require_obs_capabilities(self.obs_profile, require_capabilities)
+        self.obs_version: Literal["v1", "v2", "v3"] = self.obs_profile.version
+        self.require_capabilities = tuple(str(c) for c in require_capabilities)
+        self.strict_window_horizon = bool(strict_window_horizon)
         self.calm = bool(calm)
 
     def run(
@@ -350,6 +400,9 @@ class PublicRunner:
             steps=steps,
             units=self.units,
             unpaired=self.unpaired,
+            obs_version=self.obs_version,
+            require_capabilities=self.require_capabilities,
+            strict_window_horizon=self.strict_window_horizon,
             calm=self.calm,
             trace_indices=trace_indices,
         )
@@ -366,10 +419,18 @@ class PrivilegedRunner:
         *,
         units: Literal["normalized", "physical"] = "normalized",
         unpaired: bool = False,
+        obs_version: Literal["v1", "v2", "v3"] = DEFAULT_OBS_VERSION,
+        require_capabilities: Sequence[str] = (),
+        strict_window_horizon: bool = False,
         calm: bool = False,
     ) -> None:
         self.units = units
         self.unpaired = bool(unpaired)
+        self.obs_profile = get_obs_profile(obs_version)
+        require_obs_capabilities(self.obs_profile, require_capabilities)
+        self.obs_version: Literal["v1", "v2", "v3"] = self.obs_profile.version
+        self.require_capabilities = tuple(str(c) for c in require_capabilities)
+        self.strict_window_horizon = bool(strict_window_horizon)
         self.calm = bool(calm)
 
     def run(
@@ -389,6 +450,9 @@ class PrivilegedRunner:
             steps=steps,
             units=self.units,
             unpaired=self.unpaired,
+            obs_version=self.obs_version,
+            require_capabilities=self.require_capabilities,
+            strict_window_horizon=self.strict_window_horizon,
             calm=self.calm,
             trace_indices=trace_indices,
         )

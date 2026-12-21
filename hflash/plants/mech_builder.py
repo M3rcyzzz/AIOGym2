@@ -1829,6 +1829,8 @@ def _unpack_sparse_segments(
 def freeze_mech(
     batches: Union[ProcessBatch, Sequence[ProcessBatch]],
     path: Union[str, pathlib.Path],
+    *,
+    meta: Optional[dict[str, Any]] = None,
 ) -> pathlib.Path:
     """Serialize one or more mechanistic `ProcessBatch` objects to a compact SHA-1-verified `.npz` archive.
 
@@ -1962,6 +1964,8 @@ def freeze_mech(
         plant_fingerprints=plant_fps,
         batches=batch_headers,
     )
+    if meta is not None:
+        header["meta"] = dict(meta)
     arrays["__header__"] = np.frombuffer(json.dumps(header, sort_keys=True).encode("utf-8"), dtype=np.uint8)
 
     out_path = pathlib.Path(path)

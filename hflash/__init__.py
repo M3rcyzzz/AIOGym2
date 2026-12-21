@@ -37,6 +37,7 @@ if TYPE_CHECKING:
         thaw_pack,
     )
     from hflash.compose import (
+        CompiledTask,
         ScenarioSpec,
         SuiteRecipe,
         SupplyCapEvent,
@@ -44,6 +45,8 @@ if TYPE_CHECKING:
         attach_supply_cap,
         catalog_snapshot,
         compile_batch,
+        compile_task,
+        load_task,
     )
     from hflash.control import (
         AdaptiveMPC,
@@ -105,7 +108,8 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "FAMILY_MAP_VERSION": ("hflash.plants", "FAMILY_MAP_VERSION"),
     "LEGACY_FAMILY_ID_MAP": ("hflash.plants", "LEGACY_FAMILY_ID_MAP"),
     "MIXTURES": ("hflash.plants", "MIXTURES"),
-    # Declarative composition & catalog (#522)
+    # Declarative composition & catalog (#522 / #527)
+    "CompiledTask": ("hflash.compose", "CompiledTask"),
     "ScenarioSpec": ("hflash.compose", "ScenarioSpec"),
     "SuiteRecipe": ("hflash.compose", "SuiteRecipe"),
     "SupplyCapEvent": ("hflash.compose", "SupplyCapEvent"),
@@ -113,6 +117,8 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "attach_supply_cap": ("hflash.compose", "attach_supply_cap"),
     "catalog_snapshot": ("hflash.compose", "catalog_snapshot"),
     "compile_batch": ("hflash.compose", "compile_batch"),
+    "compile_task": ("hflash.compose", "compile_task"),
+    "load_task": ("hflash.compose", "load_task"),
     "build": ("hflash.plants", "build"),
     "build_mech": ("hflash.plants", "build_mech"),
     "build_val_slices_v2": ("hflash.plants", "build_val_slices_v2"),
@@ -145,6 +151,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 __all__ = [
     "__version__",
     "AdaptiveMPC",
+    "CompiledTask",
     "DEFAULT_OBS_VERSION",
     "ExactLinearNow",
     "FAMILIES",
@@ -182,6 +189,7 @@ __all__ = [
     "build_val_slices_v2",
     "catalog_snapshot",
     "compile_batch",
+    "compile_task",
     "compute_frozen_oracle_anchor",
     "conform",
     "freeze_mech",
@@ -191,6 +199,7 @@ __all__ = [
     "get_suite",
     "list_plants",
     "list_suites",
+    "load_task",
     "make",
     "make_vec",
     "next_window",

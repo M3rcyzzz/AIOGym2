@@ -11,11 +11,13 @@ Separates five orthogonal responsibilities without introducing new engines, lang
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
-from typing import Any, Literal, Mapping, Optional, Sequence, Union
+from pathlib import Path
+from typing import Any, Callable, Literal, Mapping, Optional, Sequence, Union
 
 import torch
 
 from hflash.core.types import HORIZON, NSEG, CapSpec, ProcessBatch
+from hflash.engine.solver import Plant
 from hflash.plants import mech_builder as MB
 from hflash.plants import prior as PR
 from hflash.protocol.obs import DEFAULT_OBS_VERSION, OBS_PROFILES, get_obs_profile, require_obs_capabilities
@@ -185,8 +187,16 @@ def compile_batch(
     """
     if recipe.n_units < 1:
         raise ValueError(f"SuiteRecipe.n_units must be >= 1, got {recipe.n_units}")
+    if recipe.task.horizon < 1:
+        raise ValueError(f"TaskSpec.horizon must be >= 1, got {recipe.task.horizon}")
     if recipe.task.n_windows < 1:
         raise ValueError(f"TaskSpec.n_windows must be >= 1, got {recipe.task.n_windows}")
+    if recipe.task.n_windows > 1 and recipe.task.horizon != HORIZON:
+        raise ValueError(
+            f"Multi-window SuiteRecipe (n_windows={recipe.task.n_windows}) requires horizon == {HORIZON} "
+            f"because continuation windows advance schedules and periodic/analyzer phases by {HORIZON} steps; "
+            f"got horizon={recipe.task.horizon} (#527)."
+        )
 
     profile = get_obs_profile(recipe.task.obs_version)
     req_caps = list(recipe.task.require_capabilities)
@@ -197,8 +207,8 @@ def compile_batch(
     if recipe.kind == "prior":
         if recipe.family is not None and recipe.mixture is not None:
             raise ValueError("Prior SuiteRecipe may specify at most one of `family` or `mixture`")
-        storage_dims = PR.resolve_dims(recipe.dims)
-        logical_dims = _logical_dims_4(recipe.dims, storage_dims)
+        logical_dims_t, storage_dims = PR.parse_dims(recipe.dims)
+        logical_dims = list(logical_dims_t)
         if recipe.mixture is not None:
             raw_w, norm_w, _ = PR.validate_mixture(recipe.mixture)
             resolved_target: dict[str, Any] = {
@@ -215,7 +225,7 @@ def compile_batch(
         b0 = PR.build(
             recipe.n_units,
             seed=recipe.seed,
-            dims=storage_dims,
+            dims=logical_dims_t,
             family=recipe.family,
             mixture=recipe.mixture,
             device=device,
@@ -295,6 +305,10 @@ def compile_batch(
             b.meta["unpaired"] = True
 
     first_b = batches[0]
+    dact_0 = first_b.c["dact"] > 0
+    active_dv_ch = int(dact_0[:, : first_b.nd].sum().item()) if first_b.nd > 0 else 0
+    active_load_ch = int(dact_0[:, first_b.nd :].sum().item()) if first_b.nq > 0 else 0
+    public_dv_rows = int(((first_b.c["dvr"] > 0) & (first_b.c["rowm"] > 0)).sum().item()) if not first_b.blind else 0
     manifest: dict[str, Any] = {
         "schema": "hflash-compile-manifest/1.0",
         "name": recipe.name,
@@ -325,6 +339,11 @@ def compile_batch(
         "realized": {
             "n_units": int(first_b.n),
             "dims": list(first_b.dims[:4]),
+            "logical_dims": logical_dims,
+            "storage_dims": list(storage_dims),
+            "active_dv_channels": active_dv_ch,
+            "active_load_channels": active_load_ch,
+            "public_dv_rows": public_dv_rows,
             "n_windows": len(batches),
             "continuable": [bool(b.continuable) for b in batches],
             "frozen_replay_only": [bool(b.meta.get("frozen_replay_only", False)) for b in batches],
@@ -334,6 +353,387 @@ def compile_batch(
         },
     }
     return batches, manifest
+
+
+_TASK_CONTRACT_SCHEMA: str = "hflash-task-contract/1.0"
+_TASK_OVERRIDE_FIELDS: frozenset[str] = frozenset(
+    {"units", "unpaired", "obs_version", "require_capabilities", "horizon", "steps"}
+)
+_LEGACY_UNKNOWN_TASK_FIELDS: tuple[str, ...] = (
+    "obs_version",
+    "require_capabilities",
+    "expose_supply_cap",
+    "narrow_supply_lim",
+    "permute_slots",
+    "blind",
+    "units",
+    "horizon",
+    "nseg",
+)
+
+
+def _serialize_task_contract(name: str, task: TaskSpec, *, counts_in_overall: bool) -> dict[str, Any]:
+    td = asdict(task)
+    td["require_capabilities"] = list(task.require_capabilities)
+    return {
+        "schema": _TASK_CONTRACT_SCHEMA,
+        "name": str(name),
+        "counts_in_overall": bool(counts_in_overall),
+        "task": td,
+    }
+
+
+def _deserialize_task_contract(raw: Mapping[str, Any]) -> tuple[str, TaskSpec, bool]:
+    schema = raw.get("schema")
+    if schema != _TASK_CONTRACT_SCHEMA:
+        raise ValueError(f"Unsupported task_contract schema {schema!r}; expected {_TASK_CONTRACT_SCHEMA!r}")
+    td = raw.get("task")
+    if not isinstance(td, Mapping):
+        raise ValueError("Corrupt task_contract: missing 'task' mapping")
+    task = TaskSpec(
+        obs_version=str(td["obs_version"]),  # type: ignore[arg-type]
+        require_capabilities=tuple(str(c) for c in td.get("require_capabilities", ())),
+        expose_supply_cap=bool(td.get("expose_supply_cap", False)),
+        narrow_supply_lim=bool(td.get("narrow_supply_lim", False)),
+        permute_slots=bool(td.get("permute_slots", True)),
+        blind=bool(td.get("blind", False)),
+        unpaired=bool(td.get("unpaired", False)),
+        units=str(td.get("units", "normalized")),  # type: ignore[arg-type]
+        horizon=int(td.get("horizon", HORIZON)),
+        n_windows=int(td.get("n_windows", 1)),
+        nseg=int(td.get("nseg", NSEG)),
+    )
+    return str(raw.get("name", "loaded-task")), task, bool(raw.get("counts_in_overall", False))
+
+
+@dataclass(frozen=True)
+class CompiledTask:
+    """Immutable compiled Plant + Scenario + Task executable contract (#527).
+
+    Binds one immutable `TaskSpec` across `PublicRunner` (`run`), `VecEnv` (`make_vec`),
+    `SinglePlantEnv` (`make`), and self-contained `.npz` persistence (`freeze` / `load_task`),
+    rejecting conflicting consumer overrides rather than silently widening permissions or horizon.
+    """
+
+    name: str
+    task: TaskSpec
+    batches: tuple[ProcessBatch, ...]
+    manifest: Mapping[str, Any]
+    sha256: Optional[str] = None
+    source_path: Optional[Path] = None
+    legacy_bare_pack: bool = False
+    unknown_fields: tuple[str, ...] = ()
+
+    def _validate_overrides(self, overrides: Mapping[str, Any]) -> None:
+        unknown_kw = sorted(set(overrides.keys()) - _TASK_OVERRIDE_FIELDS)
+        if unknown_kw:
+            raise TypeError(f"Unexpected keyword argument(s) {unknown_kw} for CompiledTask consumer")
+        conflicts: list[str] = []
+        for k, v in overrides.items():
+            if v is None:
+                continue
+            if k in ("horizon", "steps"):
+                if int(v) != int(self.task.horizon):
+                    conflicts.append(f"{k}={v!r} != bound horizon={self.task.horizon!r}")
+            elif k == "require_capabilities":
+                req_t = tuple(str(c) for c in v)
+                if req_t != tuple(self.task.require_capabilities):
+                    conflicts.append(f"require_capabilities={req_t!r} != bound {self.task.require_capabilities!r}")
+            elif k == "unpaired":
+                if bool(v) != bool(self.task.unpaired):
+                    conflicts.append(f"unpaired={bool(v)!r} != bound unpaired={self.task.unpaired!r}")
+            elif k == "units":
+                if str(v) != str(self.task.units):
+                    conflicts.append(f"units={v!r} != bound units={self.task.units!r}")
+            elif k == "obs_version":
+                if str(v) != str(self.task.obs_version):
+                    conflicts.append(f"obs_version={v!r} != bound obs_version={self.task.obs_version!r}")
+        if conflicts:
+            raise ValueError(
+                f"Conflicting task override(s) for CompiledTask {self.name!r}: {'; '.join(conflicts)}. "
+                "Do not silently override a compiled task contract; call with_experiment_task(...) to derive "
+                "an explicitly unscored diagnostic variant (#527)."
+            )
+
+    def run(
+        self,
+        controller: Any,
+        *,
+        privileged: bool = False,
+        calm: bool = False,
+        trace_indices: Optional[Sequence[int]] = None,
+        **overrides: Any,
+    ):
+        """Run `controller` through `PublicRunner` (or `PrivilegedRunner`) using this task's exact bound contract."""
+        from hflash.bench.runner import PrivilegedRunner, PublicRunner
+
+        self._validate_overrides(overrides)
+        if len(self.batches) > 1 and self.task.horizon != HORIZON:
+            raise ValueError(
+                f"Multi-window CompiledTask {self.name!r} ({len(self.batches)} windows) requires horizon == {HORIZON}, "
+                f"got {self.task.horizon} (#527)."
+            )
+        runner_cls = PrivilegedRunner if privileged else PublicRunner
+        runner = runner_cls(
+            units=self.task.units,
+            unpaired=self.task.unpaired,
+            obs_version=self.task.obs_version,
+            require_capabilities=self.task.require_capabilities,
+            strict_window_horizon=True,
+            calm=calm,
+        )
+        result = runner.run(self.batches, controller, steps=self.task.horizon, trace_indices=trace_indices)
+        if result.task_audit is not None:
+            result.task_audit["task_name"] = self.name
+            result.task_audit["counts_in_overall"] = bool(self.manifest.get("counts_in_overall", False))
+            result.task_audit["frozen_sha256"] = self.sha256
+            result.task_audit["legacy_bare_pack"] = bool(self.legacy_bare_pack)
+            result.task_audit["unknown_fields"] = list(self.unknown_fields)
+        return result
+
+    def make_vec(
+        self,
+        *,
+        window: int = 0,
+        tensors: bool = False,
+        obs_mode: Literal["dict", "flat"] = "dict",
+        reward_mode: Literal["huber", "cost", "outside"] = "huber",
+        guard_mode: Literal["adaptive", "static_guarded", "fixed"] = "adaptive",
+        calm: bool = False,
+        autoreset: bool = False,
+        **overrides: Any,
+    ):
+        """Construct a `VecEnv` bound strictly to this task's `obs_version`, `units`, `unpaired`, and `horizon`."""
+        from hflash.envs.vec_env import VecEnv
+
+        self._validate_overrides(overrides)
+        if window < 0 or window >= len(self.batches):
+            raise IndexError(f"window={window} out of range for CompiledTask with {len(self.batches)} window(s)")
+        b_win = self.batches[window]
+        return VecEnv(
+            b_win,
+            device=b_win.device,
+            dtype=b_win.dtype,
+            tensors=tensors,
+            obs_mode=obs_mode,
+            obs_version=self.task.obs_version,
+            require_capabilities=self.task.require_capabilities,
+            reward_mode=reward_mode,
+            units=self.task.units,
+            horizon=self.task.horizon,
+            unpaired=self.task.unpaired,
+            guard_mode=guard_mode,
+            calm=calm,
+            autoreset=autoreset,
+        )
+
+    def make(
+        self,
+        *,
+        unit: int = 0,
+        window: int = 0,
+        obs_mode: Literal["dict", "flat"] = "dict",
+        reward_mode: Literal["huber", "cost", "outside"] = "huber",
+        guard_mode: Literal["adaptive", "static_guarded", "fixed"] = "adaptive",
+        calm: bool = False,
+        **overrides: Any,
+    ):
+        """Construct a `SinglePlantEnv` for `unit` bound strictly to this task's contract."""
+        from hflash.envs.single_env import SinglePlantEnv
+
+        self._validate_overrides(overrides)
+        if window < 0 or window >= len(self.batches):
+            raise IndexError(f"window={window} out of range for CompiledTask with {len(self.batches)} window(s)")
+        b_win = self.batches[window].select_units([unit])
+        return SinglePlantEnv(
+            b_win,
+            units=self.task.units,
+            obs_mode=obs_mode,
+            obs_version=self.task.obs_version,
+            require_capabilities=self.task.require_capabilities,
+            reward_mode=reward_mode,
+            horizon=self.task.horizon,
+            device=b_win.device,
+            dtype=b_win.dtype,
+            unpaired=self.task.unpaired,
+            guard_mode=guard_mode,
+            calm=calm,
+        )
+
+    def with_experiment_task(self, new_task: TaskSpec, *, name: Optional[str] = None) -> "CompiledTask":
+        """Derive an explicitly unscored (`counts_in_overall=False`) experimental variant with a new `TaskSpec`."""
+        if new_task.horizon < 1:
+            raise ValueError(f"TaskSpec.horizon must be >= 1, got {new_task.horizon}")
+        if len(self.batches) > 1 and new_task.horizon != HORIZON:
+            raise ValueError(
+                f"Multi-window experiment task ({len(self.batches)} windows) requires horizon == {HORIZON}, "
+                f"got {new_task.horizon} (#527)."
+            )
+        profile = get_obs_profile(new_task.obs_version)
+        req_caps = list(new_task.require_capabilities)
+        if new_task.expose_supply_cap and "mv_feedback" not in req_caps:
+            req_caps.append("mv_feedback")
+        require_obs_capabilities(profile, req_caps)
+
+        new_batches: list[ProcessBatch] = []
+        for b in self.batches:
+            b_copy = b.with_cap(b.cap)
+            b_copy.meta["unpaired"] = bool(new_task.unpaired)
+            new_batches.append(b_copy)
+
+        new_name = name or f"{self.name}-experiment"
+        new_manifest = dict(self.manifest)
+        new_manifest["name"] = new_name
+        new_manifest["counts_in_overall"] = False
+        new_manifest["derived_from"] = self.name
+        new_manifest["experiment_task"] = asdict(new_task)
+        return CompiledTask(
+            name=new_name,
+            task=new_task,
+            batches=tuple(new_batches),
+            manifest=new_manifest,
+            sha256=None,
+            source_path=None,
+            legacy_bare_pack=False,
+            unknown_fields=(),
+        )
+
+    def freeze_with_record(
+        self,
+        path: Union[str, Path],
+        *,
+        use_mech_builder: bool = True,
+    ) -> tuple[Path, dict[str, Any]]:
+        """Freeze batches + bound immutable `TaskSpec` contract into a single verified `.npz` archive."""
+        from hflash.bench.pack import freeze_pack
+
+        p = Path(path)
+        meta_payload = {
+            "task_contract": _serialize_task_contract(
+                self.name,
+                self.task,
+                counts_in_overall=bool(self.manifest.get("counts_in_overall", False)),
+            ),
+            "compile_manifest": dict(self.manifest),
+        }
+        rec = freeze_pack(
+            list(self.batches),
+            p,
+            suite_name=self.name,
+            meta=meta_payload,
+            use_mech_builder=use_mech_builder,
+        )
+        return p, rec
+
+    def freeze(self, path: Union[str, Path], *, use_mech_builder: bool = True) -> Path:
+        """Freeze batches + bound `TaskSpec` contract to `path` and return `Path` for direct `load_task(job.freeze(path))`."""
+        p, _ = self.freeze_with_record(path, use_mech_builder=use_mech_builder)
+        return p
+
+
+def compile_task(
+    recipe: SuiteRecipe,
+    *,
+    device: Union[str, torch.device] = "cpu",
+    dtype: torch.dtype = torch.float32,
+) -> CompiledTask:
+    """Compile a `SuiteRecipe` into an immutable, self-enforcing `CompiledTask` (#527)."""
+    batches, manifest = compile_batch(recipe, device=device, dtype=dtype)
+    return CompiledTask(
+        name=recipe.name,
+        task=recipe.task,
+        batches=tuple(batches),
+        manifest=manifest,
+    )
+
+
+def load_task(
+    path: Union[str, Path],
+    *,
+    device: Union[str, torch.device] = "cpu",
+    expected_sha256: Optional[str] = None,
+    plant_registry: Optional[Mapping[str, Union[Callable[[], Plant], Plant]]] = None,
+    include_contrib: bool = True,
+    allow_registry_override: bool = False,
+) -> CompiledTask:
+    """Load a frozen `.npz` archive back into a `CompiledTask`, restoring its bound `TaskSpec` contract (#527).
+
+    Legacy bare packs without an embedded `task_contract` remain readable under legacy defaults
+    with `legacy_bare_pack=True` and explicit `unknown_fields` disclosure.
+    """
+    from hflash.bench.pack import sha256_file, thaw_pack
+
+    p = Path(path)
+    batches, header = thaw_pack(
+        p,
+        device=device,
+        expected_sha256=expected_sha256,
+        plant_registry=plant_registry,
+        include_contrib=include_contrib,
+        allow_registry_override=allow_registry_override,
+    )
+    digest = sha256_file(p)
+    hdr_meta = header.get("meta") if isinstance(header.get("meta"), Mapping) else {}
+    contract = hdr_meta.get("task_contract") if isinstance(hdr_meta, Mapping) else None
+
+    if isinstance(contract, Mapping):
+        name, task, counts_in_overall = _deserialize_task_contract(contract)
+        profile = get_obs_profile(task.obs_version)
+        req_caps = list(task.require_capabilities)
+        if task.expose_supply_cap and "mv_feedback" not in req_caps:
+            req_caps.append("mv_feedback")
+        require_obs_capabilities(profile, req_caps)
+        manifest = dict(hdr_meta.get("compile_manifest") or {})
+        manifest["counts_in_overall"] = counts_in_overall
+        manifest["loaded_sha256"] = digest
+        manifest["legacy_bare_pack"] = False
+        manifest["unknown_fields"] = []
+        return CompiledTask(
+            name=name,
+            task=task,
+            batches=tuple(batches),
+            manifest=manifest,
+            sha256=digest,
+            source_path=p,
+            legacy_bare_pack=False,
+            unknown_fields=(),
+        )
+
+    # Legacy bare pack without embedded task_contract: preserve legacy defaults and mark unrecoverable fields unknown
+    inferred_unpaired = bool(any(b.meta.get("unpaired", False) for b in batches))
+    legacy_task = TaskSpec(
+        obs_version=DEFAULT_OBS_VERSION,
+        unpaired=inferred_unpaired,
+        units="normalized",
+        horizon=HORIZON,
+        n_windows=len(batches),
+    )
+    legacy_name = str(header.get("suite") or p.stem)
+    manifest = {
+        "schema": "hflash-compile-manifest/1.0",
+        "name": legacy_name,
+        "counts_in_overall": False,
+        "loaded_sha256": digest,
+        "legacy_bare_pack": True,
+        "unknown_fields": list(_LEGACY_UNKNOWN_TASK_FIELDS),
+        "realized": {
+            "n_units": int(batches[0].n),
+            "dims": list(batches[0].dims[:4]),
+            "n_windows": len(batches),
+            "continuable": [bool(b.continuable) for b in batches],
+            "frozen_replay_only": [bool(b.meta.get("frozen_replay_only", False)) for b in batches],
+        },
+    }
+    return CompiledTask(
+        name=legacy_name,
+        task=legacy_task,
+        batches=tuple(batches),
+        manifest=manifest,
+        sha256=digest,
+        source_path=p,
+        legacy_bare_pack=True,
+        unknown_fields=_LEGACY_UNKNOWN_TASK_FIELDS,
+    )
 
 
 def catalog_snapshot() -> dict[str, Any]:
@@ -405,6 +805,7 @@ def catalog_snapshot() -> dict[str, Any]:
 
 
 __all__ = [
+    "CompiledTask",
     "ScenarioSpec",
     "SuiteRecipe",
     "SupplyCapEvent",
@@ -412,4 +813,6 @@ __all__ = [
     "attach_supply_cap",
     "catalog_snapshot",
     "compile_batch",
+    "compile_task",
+    "load_task",
 ]

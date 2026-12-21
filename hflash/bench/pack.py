@@ -304,7 +304,11 @@ def freeze_pack(
     # Delegate to mech_builder.freeze_mech when requested for mechanistic packs (never silently switch format on error; #526)
     mb = _try_mech_builder() if (has_mech and use_mech_builder) else None
     if mb is not None and hasattr(mb, "freeze_mech") and hasattr(mb, "thaw_mech"):
-        mb.freeze_mech(batch_list, p)
+        sanitized_meta = _sanitize_json_meta(dict(meta)) if meta is not None else None
+        if sanitized_meta is not None:
+            mb.freeze_mech(batch_list, p, meta=sanitized_meta)
+        else:
+            mb.freeze_mech(batch_list, p)
         digest = sha256_file(p)
         return {
             "filename": p.name,
@@ -475,6 +479,11 @@ def thaw_pack(
             # Delegate to mech_builder.thaw_mech forwarding external plant_registry & options (#526)
             mb = _try_mech_builder()
             if mb is not None and hasattr(mb, "thaw_mech"):
+                mech_meta: dict[str, Any] = {}
+                if "__header__" in z.files:
+                    mech_hdr = json.loads(z["__header__"].tobytes().decode("utf-8"))
+                    if isinstance(mech_hdr.get("meta"), dict):
+                        mech_meta = dict(mech_hdr["meta"])
                 thawed = mb.thaw_mech(
                     p,
                     device=str(dev),
@@ -491,6 +500,7 @@ def thaw_pack(
                     "backend": "mech_builder",
                     "kind": "mechanistic_builder",
                     "windows": len(blist),
+                    "meta": mech_meta,
                 }
             raise ValueError(f"Unrecognized pack format (missing __head__): {p}")
 
