@@ -20,6 +20,7 @@ WiringRole = Literal["direct_actuator", "built_in_sp", "outer_pi_sp", "unknown"]
 ReadbackSource = Literal["actuator_pos", "sp_readback", "pid_output", "none"]
 RemoteLossFallback = Literal["inner_auto", "field_local_manual"]
 BuiltinRegulatorKind = Literal["none", "explicit_inner_pi"]
+ZeroDeltaPolicy = Literal["no_send", "hold_last_sent", "resend_effective"]
 
 ROLE_DIRECT_ACTUATOR: int = 0
 ROLE_BUILT_IN_SP: int = 1
@@ -42,6 +43,31 @@ FALLBACK_FIELD_LOCAL_MANUAL: int = 1
 
 FALLBACK_NAMES: tuple[str, ...] = ("inner_auto", "field_local_manual")
 FALLBACK_TO_ID: dict[str, int] = {name: idx for idx, name in enumerate(FALLBACK_NAMES)}
+
+ZERO_DELTA_NO_SEND: int = 0
+ZERO_DELTA_HOLD_LAST_SENT: int = 1
+ZERO_DELTA_RESEND_EFFECTIVE: int = 2
+
+ZERO_DELTA_NAMES: tuple[str, ...] = ("no_send", "hold_last_sent", "resend_effective")
+ZERO_DELTA_TO_ID: dict[str, int] = {name: idx for idx, name in enumerate(ZERO_DELTA_NAMES)}
+
+SETTLE_NONE: int = 0
+SETTLE_ADOPTED: int = 1
+SETTLE_REJECTED_AUTH: int = 2
+SETTLE_REJECTED_EPOCH: int = 3
+SETTLE_EXPIRED: int = 4
+SETTLE_REJECTED_GROUP: int = 5
+SETTLE_REJECTED_NONFINITE: int = 6
+
+SETTLE_STATUS_NAMES: tuple[str, ...] = (
+    "none",
+    "adopted",
+    "rejected_auth",
+    "rejected_epoch",
+    "expired",
+    "rejected_group",
+    "rejected_nonfinite",
+)
 
 BUILTIN_REGULATOR_KINDS: tuple[str, ...] = ("none", "explicit_inner_pi")
 POINT_TABLE_SCHEMA_VERSION: str = "hflash-point-table/1.0"
@@ -474,6 +500,7 @@ class ChannelWiringSpec:
     write_scale: float = 1.0
     mv_name: Optional[str] = None
     inner_pv_name: Optional[str] = None
+    zero_delta_policy: ZeroDeltaPolicy = "no_send"
 
     def __post_init__(self) -> None:
         if self.role not in ROLE_TO_ID:
@@ -483,6 +510,10 @@ class ChannelWiringSpec:
         if self.fallback_on_remote_loss not in FALLBACK_TO_ID:
             raise ValueError(
                 f"Unsupported fallback_on_remote_loss={self.fallback_on_remote_loss!r}; expected one of {FALLBACK_NAMES}"
+            )
+        if self.zero_delta_policy not in ZERO_DELTA_TO_ID:
+            raise ValueError(
+                f"Unsupported zero_delta_policy={self.zero_delta_policy!r}; expected one of {ZERO_DELTA_NAMES}"
             )
         if self.mv_idx is None and (self.mv_name is None or not str(self.mv_name).strip()):
             raise ValueError("ChannelWiringSpec requires either mv_idx or a non-empty mv_name")
@@ -538,6 +569,7 @@ class PointEntry:
     write_offset: float
     role: WiringRole
     schema_version: str = POINT_TABLE_SCHEMA_VERSION
+    zero_delta_policy: ZeroDeltaPolicy = "no_send"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -551,10 +583,14 @@ class PointEntry:
             "write_offset": float(self.write_offset),
             "role": str(self.role),
             "schema_version": str(self.schema_version),
+            "zero_delta_policy": str(self.zero_delta_policy),
         }
 
     @classmethod
     def from_dict(cls, d: Mapping[str, Any]) -> "PointEntry":
+        zdp = str(d.get("zero_delta_policy", "no_send"))
+        if zdp not in ZERO_DELTA_TO_ID:
+            raise ValueError(f"Unsupported zero_delta_policy={zdp!r} in PointEntry; expected one of {ZERO_DELTA_NAMES}")
         return cls(
             point_id=int(d["point_id"]),
             mv_idx=int(d["mv_idx"]),
@@ -566,6 +602,7 @@ class PointEntry:
             write_offset=float(d["write_offset"]),
             role=str(d["role"]),  # type: ignore[arg-type]
             schema_version=str(d.get("schema_version", POINT_TABLE_SCHEMA_VERSION)),
+            zero_delta_policy=zdp,  # type: ignore[arg-type]
         )
 
 
@@ -600,6 +637,7 @@ class PointTable:
                     write_offset=float(ch.write_offset),
                     role=ch.role,
                     schema_version=POINT_TABLE_SCHEMA_VERSION,
+                    zero_delta_policy=ch.zero_delta_policy,
                 )
                 for j, ch in enumerate(specs_u)
             )
@@ -648,6 +686,7 @@ class PointTable:
                 and float(e.write_scale) == float(spec.write_scale)
                 and float(e.write_offset) == float(spec.write_offset)
                 and e.role == spec.role
+                and e.zero_delta_policy == spec.zero_delta_policy
             ):
                 return self, e.point_id
         new_pid = len(entries_u)
@@ -662,6 +701,7 @@ class PointTable:
             write_offset=float(spec.write_offset),
             role=spec.role,
             schema_version=self.schema_version,
+            zero_delta_policy=spec.zero_delta_policy,
         )
         new_units = list(self.units)
         new_units[u] = entries_u + (new_entry,)
@@ -742,6 +782,7 @@ class CompiledWiring:
     write_scale: torch.Tensor              # (B, nmv) float
     write_tag_id: torch.Tensor             # (B, nmv) int64
     active_point_id: torch.Tensor          # (B, nmv) int64 (index into unit's static PointTable)
+    zero_delta_policy_id: torch.Tensor     # (B, nmv) int64 (0=no_send, 1=hold_last_sent, 2=resend_effective)
     # Per-unit metadata tuples of shape (B, nmv) + static per-instance PointTable
     physical_device_ids: tuple[tuple[str, ...], ...]
     write_tags: tuple[tuple[str, ...], ...]
@@ -922,7 +963,7 @@ class CompiledWiring:
             "linked_group_id",
             "write_tag_id",
         }
-        optional_int_fields = {"active_point_id"}
+        optional_int_fields = {"active_point_id", "zero_delta_policy_id"}
         float_fields = {
             "kp",
             "ti",
@@ -942,6 +983,9 @@ class CompiledWiring:
             if fname not in raw_tensors:
                 if fname == "active_point_id":
                     kw[fname] = torch.arange(nmv, dtype=torch.long, device=dev)[None, :].expand(b_sz, nmv).clone()
+                    continue
+                if fname == "zero_delta_policy_id":
+                    kw[fname] = torch.full((b_sz, nmv), ZERO_DELTA_NO_SEND, dtype=torch.long, device=dev)
                     continue
                 raise ValueError(f"Incomplete CompiledWiring pack dict: missing tensor field {fname!r}")
             rv = raw_tensors[fname]
@@ -1358,6 +1402,7 @@ def compile_wiring_recipe(
     write_offset = torch.zeros((n, nmv), dtype=dt, device=dev)
     write_scale = torch.ones((n, nmv), dtype=dt, device=dev)
     write_tag_id = torch.zeros((n, nmv), dtype=torch.long, device=dev)
+    zero_delta_policy_id = torch.full((n, nmv), ZERO_DELTA_NO_SEND, dtype=torch.long, device=dev)
 
     phys_ids_all: list[tuple[str, ...]] = []
     tags_all: list[tuple[str, ...]] = []
@@ -1396,6 +1441,7 @@ def compile_wiring_recipe(
             write_offset[u, j] = float(ch.write_offset)
             write_scale[u, j] = float(ch.write_scale)
             write_tag_id[u, j] = stable_tag_id(ch.write_tag)
+            zero_delta_policy_id[u, j] = ZERO_DELTA_TO_ID[ch.zero_delta_policy]
 
     active_point_id = torch.arange(nmv, dtype=torch.long, device=dev)[None, :].expand(n, nmv).clone()
     point_table = PointTable.from_channel_specs(unit_specs)
@@ -1424,6 +1470,7 @@ def compile_wiring_recipe(
         write_scale=write_scale,
         write_tag_id=write_tag_id,
         active_point_id=active_point_id,
+        zero_delta_policy_id=zero_delta_policy_id,
         physical_device_ids=tuple(phys_ids_all),
         write_tags=tuple(tags_all),
         write_units=tuple(units_all),
@@ -1451,6 +1498,7 @@ class InFlightQueue:
     linked_group_id: torch.Tensor     # (B, Q, nmv) int64
     seq_id: torch.Tensor              # (B, Q, nmv) int64
     request_id: torch.Tensor          # (B, Q, nmv) int64 (-1 when empty)
+    sent_clipped: torch.Tensor        # (B, Q, nmv) bool (whether sent target was clipped at send time)
 
     @property
     def batch_size(self) -> int:
@@ -1463,6 +1511,23 @@ class InFlightQueue:
     @property
     def nmv(self) -> int:
         return int(self.valid.shape[2])
+
+    @property
+    def has_in_flight_mask(self) -> torch.Tensor:
+        """`(B, nmv)` bool mask indicating channels with at least one pending in-flight command."""
+        return self.valid.any(dim=1)
+
+    def in_flight_count(self: Union["InFlightQueue", "WiringSimState", SimState]) -> torch.Tensor:
+        """Return `(B, nmv)` int64 count of pending in-flight commands.
+
+        Works both as `queue.in_flight_count()` and `InFlightQueue.in_flight_count(state)`.
+        """
+        if isinstance(self, InFlightQueue):
+            return self.valid.long().sum(dim=1)
+        ws = self.wiring_state if isinstance(self, SimState) else self
+        if ws is None:
+            raise ValueError("in_flight_count requires a SimState with initialized wiring_state")
+        return ws.in_flight.valid.long().sum(dim=1)
 
     @classmethod
     def empty(
@@ -1485,6 +1550,7 @@ class InFlightQueue:
             linked_group_id=torch.full((batch_size, q, nmv), -1, dtype=torch.long, device=device),
             seq_id=torch.zeros((batch_size, q, nmv), dtype=torch.long, device=device),
             request_id=torch.full((batch_size, q, nmv), -1, dtype=torch.long, device=device),
+            sent_clipped=torch.zeros((batch_size, q, nmv), dtype=torch.bool, device=device),
         )
 
     def clone(self) -> "InFlightQueue":
@@ -1518,6 +1584,8 @@ class InFlightQueue:
                 kw[f.name] = sd[f.name].clone()
             elif f.name == "request_id":
                 kw[f.name] = torch.full_like(sd["seq_id"], -1)
+            elif f.name == "sent_clipped":
+                kw[f.name] = torch.zeros_like(sd["valid"])
             else:
                 raise KeyError(f"Missing InFlightQueue state_dict field {f.name!r}")
         return cls(**kw)
@@ -1725,13 +1793,247 @@ DenseWiringHistory = WritePointHistory
 
 
 @dataclass
+class RequestLedger:
+    """Compact dense `(cap, B, nmv)` per-tick request send/settlement ledger (zero `.nonzero()`, constant memory)."""
+
+    ticks: torch.Tensor               # (cap,) int64
+    write_window_open: torch.Tensor   # (cap, B, nmv) bool
+    packet_sent: torch.Tensor         # (cap, B, nmv) bool
+    sent_request_id: torch.Tensor     # (cap, B, nmv) int64 (-1 if not sent)
+    sent_clipped: torch.Tensor        # (cap, B, nmv) bool
+    settled_request_id: torch.Tensor  # (cap, B, nmv) int64 (-1 if nothing settled)
+    settled_status: torch.Tensor      # (cap, B, nmv) int64 (SETTLE_*)
+    settled_clipped: torch.Tensor     # (cap, B, nmv) bool
+    length: int = 0
+
+    @property
+    def capacity(self) -> int:
+        return int(self.ticks.shape[0])
+
+    @property
+    def batch_size(self) -> int:
+        return int(self.packet_sent.shape[1])
+
+    @property
+    def nmv(self) -> int:
+        return int(self.packet_sent.shape[2])
+
+    @classmethod
+    def empty(
+        cls,
+        *,
+        batch_size: int,
+        nmv: int,
+        device: torch.device,
+        capacity: int = 16,
+    ) -> "RequestLedger":
+        cap = max(int(capacity), 4)
+        b = int(batch_size)
+        m = int(nmv)
+        return cls(
+            ticks=torch.zeros((cap,), dtype=torch.long, device=device),
+            write_window_open=torch.zeros((cap, b, m), dtype=torch.bool, device=device),
+            packet_sent=torch.zeros((cap, b, m), dtype=torch.bool, device=device),
+            sent_request_id=torch.full((cap, b, m), -1, dtype=torch.long, device=device),
+            sent_clipped=torch.zeros((cap, b, m), dtype=torch.bool, device=device),
+            settled_request_id=torch.full((cap, b, m), -1, dtype=torch.long, device=device),
+            settled_status=torch.zeros((cap, b, m), dtype=torch.long, device=device),
+            settled_clipped=torch.zeros((cap, b, m), dtype=torch.bool, device=device),
+            length=0,
+        )
+
+    def clone(self) -> "RequestLedger":
+        return RequestLedger(
+            ticks=self.ticks.clone(),
+            write_window_open=self.write_window_open.clone(),
+            packet_sent=self.packet_sent.clone(),
+            sent_request_id=self.sent_request_id.clone(),
+            sent_clipped=self.sent_clipped.clone(),
+            settled_request_id=self.settled_request_id.clone(),
+            settled_status=self.settled_status.clone(),
+            settled_clipped=self.settled_clipped.clone(),
+            length=int(self.length),
+        )
+
+    def to(self, device: Optional[torch.device] = None, dtype: Optional[torch.dtype] = None) -> "RequestLedger":
+        _ = dtype
+        return RequestLedger(
+            ticks=_move_tensor(self.ticks, device, None),
+            write_window_open=_move_tensor(self.write_window_open, device, None),
+            packet_sent=_move_tensor(self.packet_sent, device, None),
+            sent_request_id=_move_tensor(self.sent_request_id, device, None),
+            sent_clipped=_move_tensor(self.sent_clipped, device, None),
+            settled_request_id=_move_tensor(self.settled_request_id, device, None),
+            settled_status=_move_tensor(self.settled_status, device, None),
+            settled_clipped=_move_tensor(self.settled_clipped, device, None),
+            length=int(self.length),
+        )
+
+    def select_units(self, idx: torch.Tensor) -> "RequestLedger":
+        return RequestLedger(
+            ticks=self.ticks.clone(),
+            write_window_open=self.write_window_open[:, idx, :].clone(),
+            packet_sent=self.packet_sent[:, idx, :].clone(),
+            sent_request_id=self.sent_request_id[:, idx, :].clone(),
+            sent_clipped=self.sent_clipped[:, idx, :].clone(),
+            settled_request_id=self.settled_request_id[:, idx, :].clone(),
+            settled_status=self.settled_status[:, idx, :].clone(),
+            settled_clipped=self.settled_clipped[:, idx, :].clone(),
+            length=int(self.length),
+        )
+
+    def pad_capacity(self, new_cap: int) -> "RequestLedger":
+        if new_cap <= self.capacity:
+            return self.clone()
+        extra = new_cap - self.capacity
+        dev = self.ticks.device
+        b, m = self.batch_size, self.nmv
+        return RequestLedger(
+            ticks=torch.cat([self.ticks, torch.zeros((extra,), dtype=torch.long, device=dev)], dim=0),
+            write_window_open=torch.cat([self.write_window_open, torch.zeros((extra, b, m), dtype=torch.bool, device=dev)], dim=0),
+            packet_sent=torch.cat([self.packet_sent, torch.zeros((extra, b, m), dtype=torch.bool, device=dev)], dim=0),
+            sent_request_id=torch.cat([self.sent_request_id, torch.full((extra, b, m), -1, dtype=torch.long, device=dev)], dim=0),
+            sent_clipped=torch.cat([self.sent_clipped, torch.zeros((extra, b, m), dtype=torch.bool, device=dev)], dim=0),
+            settled_request_id=torch.cat([self.settled_request_id, torch.full((extra, b, m), -1, dtype=torch.long, device=dev)], dim=0),
+            settled_status=torch.cat([self.settled_status, torch.zeros((extra, b, m), dtype=torch.long, device=dev)], dim=0),
+            settled_clipped=torch.cat([self.settled_clipped, torch.zeros((extra, b, m), dtype=torch.bool, device=dev)], dim=0),
+            length=int(self.length),
+        )
+
+    def append_step(
+        self,
+        *,
+        tick: int,
+        write_window_open: torch.Tensor,
+        packet_sent: torch.Tensor,
+        sent_request_id: torch.Tensor,
+        sent_clipped: torch.Tensor,
+        settled_request_id: torch.Tensor,
+        settled_status: torch.Tensor,
+        settled_clipped: torch.Tensor,
+    ) -> "RequestLedger":
+        pos = int(self.length)
+        cur = self
+        if pos >= cur.capacity:
+            new_cap = cur.capacity
+            while new_cap <= pos:
+                new_cap *= 2
+            cur = cur.pad_capacity(new_cap)
+        else:
+            cur = cur.clone()
+        dev = cur.ticks.device
+        cur.ticks[pos] = int(tick)
+        cur.write_window_open[pos] = write_window_open.to(device=dev, dtype=torch.bool)
+        cur.packet_sent[pos] = packet_sent.to(device=dev, dtype=torch.bool)
+        cur.sent_request_id[pos] = sent_request_id.to(device=dev, dtype=torch.long)
+        cur.sent_clipped[pos] = sent_clipped.to(device=dev, dtype=torch.bool)
+        cur.settled_request_id[pos] = settled_request_id.to(device=dev, dtype=torch.long)
+        cur.settled_status[pos] = settled_status.to(device=dev, dtype=torch.long)
+        cur.settled_clipped[pos] = settled_clipped.to(device=dev, dtype=torch.bool)
+        cur.length = pos + 1
+        return cur
+
+    def summary(self) -> dict[str, torch.Tensor]:
+        """Return `(B, nmv)` int64 cumulative counts over recorded ticks `0..length-1`."""
+        t = int(self.length)
+        st = self.settled_status[:t]
+        return {
+            "write_window_open": self.write_window_open[:t].long().sum(dim=0),
+            "packets_sent": self.packet_sent[:t].long().sum(dim=0),
+            "sent_clipped": self.sent_clipped[:t].long().sum(dim=0),
+            "settled_adopted": (st == SETTLE_ADOPTED).long().sum(dim=0),
+            "settled_rejected": ((st != SETTLE_NONE) & (st != SETTLE_ADOPTED)).long().sum(dim=0),
+            "settled_clipped": (self.settled_clipped[:t] & (st == SETTLE_ADOPTED)).long().sum(dim=0),
+        }
+
+    @classmethod
+    def where(cls, mask: torch.Tensor, a: "RequestLedger", b: "RequestLedger") -> "RequestLedger":
+        cap = max(a.capacity, b.capacity)
+        ha = a.pad_capacity(cap)
+        hb = b.pad_capacity(cap)
+        m3 = mask.to(device=ha.ticks.device, dtype=torch.bool)[None, :, None]
+        new_len = max(int(ha.length), int(hb.length))
+        ticks_out = ha.ticks.clone() if int(ha.length) >= int(hb.length) else hb.ticks.clone()
+        return cls(
+            ticks=ticks_out,
+            write_window_open=torch.where(m3, ha.write_window_open, hb.write_window_open),
+            packet_sent=torch.where(m3, ha.packet_sent, hb.packet_sent),
+            sent_request_id=torch.where(m3, ha.sent_request_id, hb.sent_request_id),
+            sent_clipped=torch.where(m3, ha.sent_clipped, hb.sent_clipped),
+            settled_request_id=torch.where(m3, ha.settled_request_id, hb.settled_request_id),
+            settled_status=torch.where(m3, ha.settled_status, hb.settled_status),
+            settled_clipped=torch.where(m3, ha.settled_clipped, hb.settled_clipped),
+            length=new_len,
+        )
+
+    @classmethod
+    def concat(
+        cls,
+        ledgers: Sequence["RequestLedger"],
+        *,
+        order: Optional[torch.Tensor] = None,
+        device: torch.device,
+    ) -> "RequestLedger":
+        max_cap = max(l.capacity for l in ledgers)
+        padded = [l.pad_capacity(max_cap).to(device) for l in ledgers]
+        max_len = max(int(l.length) for l in padded)
+        ref = next(l for l in padded if int(l.length) == max_len)
+
+        def _cat_b(xs: list[torch.Tensor]) -> torch.Tensor:
+            out = torch.cat(xs, dim=1)
+            return out[:, order, :].clone() if order is not None else out
+
+        return cls(
+            ticks=ref.ticks.clone(),
+            write_window_open=_cat_b([l.write_window_open for l in padded]),
+            packet_sent=_cat_b([l.packet_sent for l in padded]),
+            sent_request_id=_cat_b([l.sent_request_id for l in padded]),
+            sent_clipped=_cat_b([l.sent_clipped for l in padded]),
+            settled_request_id=_cat_b([l.settled_request_id for l in padded]),
+            settled_status=_cat_b([l.settled_status for l in padded]),
+            settled_clipped=_cat_b([l.settled_clipped for l in padded]),
+            length=max_len,
+        )
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "ticks": self.ticks.clone(),
+            "write_window_open": self.write_window_open.clone(),
+            "packet_sent": self.packet_sent.clone(),
+            "sent_request_id": self.sent_request_id.clone(),
+            "sent_clipped": self.sent_clipped.clone(),
+            "settled_request_id": self.settled_request_id.clone(),
+            "settled_status": self.settled_status.clone(),
+            "settled_clipped": self.settled_clipped.clone(),
+            "length": int(self.length),
+        }
+
+    @classmethod
+    def load_state_dict(cls, sd: Mapping[str, Any]) -> "RequestLedger":
+        return cls(
+            ticks=sd["ticks"].clone(),
+            write_window_open=sd["write_window_open"].clone(),
+            packet_sent=sd["packet_sent"].clone(),
+            sent_request_id=sd["sent_request_id"].clone(),
+            sent_clipped=sd["sent_clipped"].clone(),
+            settled_request_id=sd["settled_request_id"].clone(),
+            settled_status=sd["settled_status"].clone(),
+            settled_clipped=sd["settled_clipped"].clone(),
+            length=int(sd["length"]),
+        )
+
+
+@dataclass
 class WiringSimState:
     """Complete dynamic wiring runtime state stored in `SimState.wiring_state`."""
 
     integrator: torch.Tensor                  # (B, nmv) float (norm drive units)
     effective_sp: torch.Tensor                # (B, nmv) float (norm PV/drive units)
+    prev_effective_sp: torch.Tensor           # (B, nmv) float (previous tick norm PV/drive units)
     drive_cmd: torch.Tensor                   # (B, nmv) float (norm drive units)
+    prev_drive_cmd: torch.Tensor              # (B, nmv) float (previous tick norm drive units)
     actual_pos: torch.Tensor                  # (B, nmv) float (norm stem position `xv`)
+    last_sent_target: torch.Tensor            # (B, nmv) float (last transmitted target in norm units)
     curr_readback_val: torch.Tensor           # (B, nmv) float (canonical normalized readback at current tick)
     curr_readback_known: torch.Tensor         # (B, nmv) bool
     prev_readback_val: torch.Tensor           # (B, nmv) float (canonical normalized readback at previous tick)
@@ -1752,8 +2054,20 @@ class WiringSimState:
     active_point_id: torch.Tensor             # (B, nmv) int64 (index into unit's static PointTable)
     next_seq_id: torch.Tensor                 # (B, nmv) int64
     next_request_id: torch.Tensor             # (B,) int64
+    # Per-step dense send & request-ID settlement tracking (zero .nonzero())
+    last_write_window_open: torch.Tensor      # (B, nmv) bool
+    last_packet_sent: torch.Tensor            # (B, nmv) bool
+    last_sent_request_id: torch.Tensor        # (B, nmv) int64 (-1 if not sent)
+    last_sent_base: torch.Tensor              # (B, nmv) float (write_unit)
+    last_sent_target_raw: torch.Tensor        # (B, nmv) float (write_unit)
+    last_sent_target_clipped: torch.Tensor    # (B, nmv) float (write_unit)
+    last_sent_clipped: torch.Tensor           # (B, nmv) bool
+    last_settled_request_id: torch.Tensor     # (B, nmv) int64 (-1 if nothing settled)
+    last_settled_status: torch.Tensor         # (B, nmv) int64 (SETTLE_*)
+    last_settled_clipped: torch.Tensor        # (B, nmv) bool
     in_flight: InFlightQueue
     history: WritePointHistory
+    request_ledger: RequestLedger
     point_table: PointTable
 
     @property
@@ -1764,6 +2078,15 @@ class WiringSimState:
     def nmv(self) -> int:
         return int(self.drive_cmd.shape[1])
 
+    @property
+    def has_in_flight_mask(self) -> torch.Tensor:
+        """`(B, nmv)` bool mask indicating channels with pending in-flight packets."""
+        return self.in_flight.has_in_flight_mask
+
+    def in_flight_count(self) -> torch.Tensor:
+        """`(B, nmv)` int64 count of pending in-flight packets per unit-channel."""
+        return self.in_flight.in_flight_count()
+
     def history_tensor_bytes(self) -> int:
         """Total allocated tensor byte footprint of the dense history block."""
         return self.history.history_tensor_bytes()
@@ -1772,7 +2095,7 @@ class WiringSimState:
         kw: dict[str, Any] = {}
         for f in fields(self):
             v = getattr(self, f.name)
-            if isinstance(v, (torch.Tensor, InFlightQueue, WritePointHistory)):
+            if isinstance(v, (torch.Tensor, InFlightQueue, WritePointHistory, RequestLedger)):
                 kw[f.name] = v.clone()
             else:
                 kw[f.name] = v
@@ -1785,7 +2108,7 @@ class WiringSimState:
             v = getattr(self, f.name)
             if isinstance(v, torch.Tensor):
                 kw[f.name] = _move_tensor(v, dev, dtype)
-            elif isinstance(v, (InFlightQueue, WritePointHistory)):
+            elif isinstance(v, (InFlightQueue, WritePointHistory, RequestLedger)):
                 kw[f.name] = v.to(dev, dtype)
             else:
                 kw[f.name] = v
@@ -1801,7 +2124,7 @@ class WiringSimState:
             v = getattr(self, f.name)
             if isinstance(v, torch.Tensor):
                 kw[f.name] = v[idx].clone()
-            elif isinstance(v, (InFlightQueue, WritePointHistory)):
+            elif isinstance(v, (InFlightQueue, WritePointHistory, RequestLedger)):
                 kw[f.name] = v.select_units(idx)
             elif isinstance(v, PointTable):
                 kw[f.name] = v.select_units(norm_idx)
@@ -1876,6 +2199,7 @@ class WiringSimState:
             "write_offset": float(entry.write_offset),
             "role": entry.role,
             "schema_version": entry.schema_version,
+            "zero_delta_policy": entry.zero_delta_policy,
             "ticks": ticks_sl[mask].clone(),
             "values": vals_sl[mask].clone(),
             "adopted": adopted_sl[mask].clone(),
@@ -1887,7 +2211,7 @@ class WiringSimState:
             v = getattr(self, f.name)
             if isinstance(v, torch.Tensor):
                 out[f.name] = v.clone()
-            elif isinstance(v, (InFlightQueue, WritePointHistory)):
+            elif isinstance(v, (InFlightQueue, WritePointHistory, RequestLedger)):
                 out[f.name] = v.state_dict()
             elif isinstance(v, PointTable):
                 out[f.name] = v.to_dict()
@@ -1912,16 +2236,45 @@ class WiringSimState:
                 if f.name == "active_point_id":
                     kw[f.name] = torch.arange(nmv, dtype=torch.long, device=ref_2d.device)[None, :].expand(b_sz, nmv).clone()
                     continue
+                if f.name == "prev_effective_sp":
+                    kw[f.name] = sd["effective_sp"].clone()
+                    continue
+                if f.name == "prev_drive_cmd":
+                    kw[f.name] = sd["drive_cmd"].clone()
+                    continue
+                if f.name == "last_sent_target":
+                    kw[f.name] = sd["effective_sp"].clone()
+                    continue
                 if f.name in ("curr_readback_val", "prev_readback_val"):
                     kw[f.name] = sd["actual_pos"].clone()
                     continue
                 if f.name in ("curr_readback_known", "prev_readback_known"):
                     kw[f.name] = torch.ones(ref_2d.shape, dtype=torch.bool, device=ref_2d.device)
                     continue
+                if f.name in (
+                    "last_write_window_open",
+                    "last_packet_sent",
+                    "last_sent_clipped",
+                    "last_settled_clipped",
+                ):
+                    kw[f.name] = torch.zeros(ref_2d.shape, dtype=torch.bool, device=ref_2d.device)
+                    continue
+                if f.name in ("last_sent_request_id", "last_settled_request_id"):
+                    kw[f.name] = torch.full(ref_2d.shape, -1, dtype=torch.long, device=ref_2d.device)
+                    continue
+                if f.name == "last_settled_status":
+                    kw[f.name] = torch.zeros(ref_2d.shape, dtype=torch.long, device=ref_2d.device)
+                    continue
+                if f.name in ("last_sent_base", "last_sent_target_raw", "last_sent_target_clipped"):
+                    kw[f.name] = sd["adopted_cmd"].clone()
+                    continue
                 if f.name == "history":
                     kw[f.name] = WritePointHistory.empty(
                         batch_size=b_sz, nmv=nmv, device=ref_2d.device, dtype=ref_2d.dtype
                     )
+                    continue
+                if f.name == "request_ledger":
+                    kw[f.name] = RequestLedger.empty(batch_size=b_sz, nmv=nmv, device=ref_2d.device)
                     continue
                 if f.name == "point_table":
                     kw[f.name] = PointTable(units=tuple(() for _ in range(b_sz)))
@@ -1932,6 +2285,8 @@ class WiringSimState:
                 kw[f.name] = InFlightQueue.load_state_dict(val)
             elif f.name == "history":
                 kw[f.name] = WritePointHistory.load_state_dict(val)
+            elif f.name == "request_ledger":
+                kw[f.name] = RequestLedger.load_state_dict(val)
             elif f.name == "point_table":
                 kw[f.name] = PointTable.from_dict(val)
             elif isinstance(val, torch.Tensor):
@@ -1953,6 +2308,7 @@ class WiringSimState:
             **{f.name: torch.where(m3, getattr(qa, f.name), getattr(qb, f.name)) for f in fields(InFlightQueue)}
         )
         merged_h = WritePointHistory.where(m1, a.history, b.history)
+        merged_rl = RequestLedger.where(m1, a.request_ledger, b.request_ledger)
         merged_pt = PointTable.where(m1, a.point_table, b.point_table)
         kw: dict[str, Any] = {}
         for f in fields(cls):
@@ -1960,6 +2316,8 @@ class WiringSimState:
                 kw[f.name] = merged_q
             elif f.name == "history":
                 kw[f.name] = merged_h
+            elif f.name == "request_ledger":
+                kw[f.name] = merged_rl
             elif f.name == "point_table":
                 kw[f.name] = merged_pt
             else:
@@ -1995,6 +2353,7 @@ def concat_wiring_states(
         **{f.name: _cat([getattr(q, f.name) for q in padded_qs]) for f in fields(InFlightQueue)}
     )
     merged_h = WritePointHistory.concat([s.history for s in states], order=ord_t, device=dev, dtype=dt)
+    merged_rl = RequestLedger.concat([s.request_ledger for s in states], order=ord_t, device=dev)
     merged_pt = PointTable.concat([s.point_table for s in states], order=ord_list)
 
     kw: dict[str, Any] = {}
@@ -2003,6 +2362,8 @@ def concat_wiring_states(
             kw[f.name] = merged_q
         elif f.name == "history":
             kw[f.name] = merged_h
+        elif f.name == "request_ledger":
+            kw[f.name] = merged_rl
         elif f.name == "point_table":
             kw[f.name] = merged_pt
         else:
@@ -2119,11 +2480,16 @@ def init_wiring_state(batch: ProcessBatch, base_state: SimState) -> WiringSimSta
     max_delay = int(w_d.delay_ticks.max().item()) if w_d.delay_ticks.numel() > 0 else 0
     q_depth = max(max_delay + 4, 4)
 
+    init_last_sent = torch.where(is_outer, eff_sp, u0).clone()
+
     return WiringSimState(
         integrator=integrator,
         effective_sp=eff_sp,
+        prev_effective_sp=eff_sp.clone(),
         drive_cmd=u0.clone(),
+        prev_drive_cmd=u0.clone(),
         actual_pos=xv0.clone(),
+        last_sent_target=init_last_sent,
         curr_readback_val=curr_rb_val,
         curr_readback_known=curr_rb_known,
         prev_readback_val=curr_rb_val.clone(),
@@ -2144,8 +2510,19 @@ def init_wiring_state(batch: ProcessBatch, base_state: SimState) -> WiringSimSta
         active_point_id=w_d.active_point_id.clone(),
         next_seq_id=torch.ones((n, nmv), dtype=torch.long, device=dev),
         next_request_id=torch.ones((n,), dtype=torch.long, device=dev),
+        last_write_window_open=torch.zeros((n, nmv), dtype=torch.bool, device=dev),
+        last_packet_sent=torch.zeros((n, nmv), dtype=torch.bool, device=dev),
+        last_sent_request_id=torch.full((n, nmv), -1, dtype=torch.long, device=dev),
+        last_sent_base=adopted_cmd.clone(),
+        last_sent_target_raw=adopted_cmd.clone(),
+        last_sent_target_clipped=adopted_cmd.clone(),
+        last_sent_clipped=torch.zeros((n, nmv), dtype=torch.bool, device=dev),
+        last_settled_request_id=torch.full((n, nmv), -1, dtype=torch.long, device=dev),
+        last_settled_status=torch.zeros((n, nmv), dtype=torch.long, device=dev),
+        last_settled_clipped=torch.zeros((n, nmv), dtype=torch.bool, device=dev),
         in_flight=InFlightQueue.empty(n, q_depth, nmv, device=dev, dtype=dt),
         history=WritePointHistory.empty(batch_size=n, nmv=nmv, device=dev, dtype=dt),
+        request_ledger=RequestLedger.empty(batch_size=n, nmv=nmv, device=dev),
         point_table=w_d.point_table,
     )
 
@@ -2184,6 +2561,25 @@ def _broadcast_unit_bool(val: Union[bool, torch.Tensor], batch_size: int, device
     return t
 
 
+def _sync_last_sent_for_channel(ws: WiringSimState, j: int, mask: torch.Tensor) -> None:
+    """Bumplessly re-sync `last_sent_target[:, j]` to the active adopted value (`effective_sp` for SP, `drive_cmd` for direct)."""
+    if not bool(mask.any()):
+        return
+    dev = ws.last_sent_target.device
+    is_outer_u = torch.zeros((ws.batch_size,), dtype=torch.bool, device=dev)
+    if ws.point_table.batch_size == ws.batch_size:
+        pids_cpu = ws.active_point_id[:, j].detach().cpu().tolist()
+        for u_i, pid in enumerate(pids_cpu):
+            if 0 <= pid < len(ws.point_table.units[u_i]):
+                is_outer_u[u_i] = ws.point_table.units[u_i][pid].role == "outer_pi_sp"
+            else:
+                is_outer_u[u_i] = True
+    else:
+        is_outer_u.fill_(True)
+    adopted_norm = torch.where(is_outer_u, ws.effective_sp[:, j], ws.drive_cmd[:, j])
+    ws.last_sent_target[:, j] = torch.where(mask, adopted_norm, ws.last_sent_target[:, j])
+
+
 @torch.no_grad()
 def set_remote_auth(
     state: Union[SimState, WiringSimState],
@@ -2207,8 +2603,10 @@ def set_remote_auth(
     old = ws.remote_auth[:, j]
     new_val = torch.where(um, target, old)
     changed = new_val != old
+    revoking = changed & (~new_val)
     ws.remote_auth[:, j] = new_val
     ws.auth_epoch[:, j] = ws.auth_epoch[:, j] + changed.long()
+    _sync_last_sent_for_channel(ws, j, revoking)
     return state.replace(wiring_state=ws) if is_sim else ws
 
 
@@ -2241,6 +2639,7 @@ def set_local_manual(
     if is_sim and bool(entering_manual.any()):
         # Freeze drive command at current physical actuator command on transition into field local manual
         ws.drive_cmd[:, j] = torch.where(entering_manual, state.u[:, j].to(ws.drive_cmd.dtype), ws.drive_cmd[:, j])
+    _sync_last_sent_for_channel(ws, j, entering_manual)
     return state.replace(wiring_state=ws) if is_sim else ws
 
 
@@ -2380,6 +2779,7 @@ def switch_channel_write_point(
     w_new.write_offset[sel_t, j] = float(new_spec.write_offset)
     w_new.write_scale[sel_t, j] = float(new_spec.write_scale)
     w_new.write_tag_id[sel_t, j] = new_tag_id
+    w_new.zero_delta_policy_id[sel_t, j] = ZERO_DELTA_TO_ID[new_spec.zero_delta_policy]
 
     # Expand in-flight buffer depth if needed
     need_q = int(w_new.delay_ticks.max().item()) + 4
@@ -2419,11 +2819,13 @@ def switch_channel_write_point(
                 pv_cur, (float(new_spec.initial_sp) - float(new_spec.write_offset)) / float(new_spec.write_scale)
             )
         ws_new.effective_sp[sel_ws, j] = sp_norm
+        ws_new.last_sent_target[sel_ws, j] = sp_norm
         ws_new.integrator[sel_ws, j] = u_adopted - float(new_spec.kp) * (sp_norm - pv_cur)
         ws_new.adopted_cmd[sel_ws, j] = float(new_spec.write_offset) + sp_norm * float(new_spec.write_scale)
     else:
         ws_new.drive_cmd[sel_ws, j] = u_adopted
         ws_new.effective_sp[sel_ws, j] = u_adopted
+        ws_new.last_sent_target[sel_ws, j] = u_adopted
         ws_new.integrator[sel_ws, j] = u_adopted
         ws_new.adopted_cmd[sel_ws, j] = float(new_spec.write_offset) + u_adopted * float(new_spec.write_scale)
 
@@ -2484,13 +2886,28 @@ def step_wired(
     is_outer = (w.role_id == ROLE_OUTER_PI_SP) & mvm_b
     w_gid_active = torch.where(mvm_b, w.linked_group_id, torch.full_like(w.linked_group_id, -1))
 
-    # 1. Writable tick check & enqueue into delayed command buffer
-    writable = mvm_b & ((int(k) % w.period_ticks.clamp_min(1)) == 0)
+    # 1. Write-period gate, zero-delta policy & vectorized enqueue into delayed command buffer
+    write_window_open = mvm_b & ((int(k) % w.period_ticks.clamp_min(1)) == 0)
+    auth_ok_pre = ws.remote_auth & (~ws.local_manual)
+    writable = write_window_open
     new_writable_ticks = ws.writable_ticks + writable.long()
 
     q = ws.in_flight.clone()
     next_seq = ws.next_seq_id.clone()
     next_req = ws.next_request_id.clone()
+    new_last_sent_target = ws.last_sent_target.to(dev, phys_dtype).clone()
+
+    base_eff_norm = torch.where(is_outer, ws.effective_sp.to(dev, phys_dtype), ws.drive_cmd.to(dev, phys_dtype))
+    use_eff_base = w.zero_delta_policy_id == ZERO_DELTA_RESEND_EFFECTIVE
+    base_norm_default = torch.where(use_eff_base, base_eff_norm, new_last_sent_target)
+    base_eng_default = w.write_offset + base_norm_default * w.write_scale
+
+    packet_sent = torch.zeros((n, nmv), dtype=torch.bool, device=dev)
+    sent_request_id = torch.full((n, nmv), -1, dtype=torch.long, device=dev)
+    sent_base = base_eng_default.clone()
+    sent_target_raw = base_eng_default.clone()
+    sent_target_clipped = base_eng_default.clone()
+    sent_clipped = torch.zeros((n, nmv), dtype=torch.bool, device=dev)
 
     if command is not None:
         cmd_t = torch.as_tensor(command, device=dev, dtype=phys_dtype)
@@ -2513,18 +2930,39 @@ def step_wired(
         else:
             has_cmd = writable
 
+        drv_lo = w.write_offset
+        drv_hi = w.write_offset + w.write_scale
         if command_mode == "absolute":
-            cmd_val = cmd_t
+            base_eng = base_eng_default
+            raw_val = cmd_t
+            fin_cmd = torch.isfinite(raw_val)
+            clamped = torch.where(w.has_sp_lo, torch.maximum(raw_val, w.sp_lo), raw_val)
+            clamped = torch.where(w.has_sp_hi, torch.minimum(clamped, w.sp_hi), clamped)
+            clamped_eff = torch.where(~is_outer, clamped.clamp(drv_lo, drv_hi), clamped)
+            cmd_val = torch.where(fin_cmd, clamped_eff, raw_val)
+            clipped_cand = fin_cmd & ((clamped_eff - raw_val).abs() > 1e-6 * w.write_scale.clamp_min(1.0))
         else:
-            ref_norm = torch.where(is_outer, ws.effective_sp, ws.drive_cmd)
-            ref_eng = w.write_offset + ref_norm * w.write_scale
+            # Explicit zero_delta_policy handling:
+            #   - "no_send" (default): zero delta suppresses packet send (unless co-member of an active linked group sends)
+            #   - "hold_last_sent": sends relative to `last_sent_target` (holds last transmitted target without reverting)
+            #   - "resend_effective": explicit legacy opt-in sending relative to current `effective_sp` / `drive_cmd`
+            is_zero_delta = torch.isfinite(cmd_t) & (cmd_t.abs() <= 1e-7)
+            suppress_self = is_zero_delta & (w.zero_delta_policy_id == ZERO_DELTA_NO_SEND)
+            cand_send = has_cmd & (~suppress_self)
+            same_active_grp = (w_gid_active[:, :, None] >= 0) & (w_gid_active[:, :, None] == w_gid_active[:, None, :])
+            grp_member_sending = (same_active_grp & cand_send[:, None, :]).any(dim=-1)
+            has_cmd = torch.where(w_gid_active >= 0, has_cmd & grp_member_sending, cand_send)
+
+            base_eng = base_eng_default
             step_eng = batch.c["slew"].to(dev, phys_dtype) * w.write_scale
-            raw_val = ref_eng + cmd_t * step_eng
+            raw_val = base_eng + cmd_t * step_eng
             # Clamp finite delta targets cleanly to declared bounds; preserve non-finite for atomic validation!
             fin_cmd = torch.isfinite(cmd_t)
             clamped = torch.where(w.has_sp_lo, torch.maximum(raw_val, w.sp_lo), raw_val)
             clamped = torch.where(w.has_sp_hi, torch.minimum(clamped, w.sp_hi), clamped)
+            clamped = torch.where(~is_outer, clamped.clamp(drv_lo, drv_hi), clamped)
             cmd_val = torch.where(fin_cmd, clamped, cmd_t)
+            clipped_cand = fin_cmd & ((clamped - raw_val).abs() > 1e-6 * w.write_scale.clamp_min(1.0))
 
         if valid_until_tick is None:
             v_until = torch.full((n, nmv), BIG, dtype=torch.long, device=dev)
@@ -2591,7 +3029,21 @@ def step_wired(
         q.linked_group_id = torch.where(slot_match, w_gid_active[:, None, :].expand_as(q.linked_group_id), q.linked_group_id)
         q.seq_id = torch.where(slot_match, next_seq[:, None, :].expand_as(q.seq_id), q.seq_id)
         q.request_id = torch.where(slot_match, req_id[:, None, :].expand_as(q.request_id), q.request_id)
+        q.sent_clipped = torch.where(slot_match, clipped_cand[:, None, :].expand_as(q.sent_clipped), q.sent_clipped)
         next_seq = next_seq + has_cmd.long()
+
+        # Record per-step send telemetry & update last_sent_target for authorized enqueued finite targets
+        packet_sent = has_cmd
+        sent_request_id = torch.where(has_cmd, req_id, sent_request_id)
+        sent_base = torch.where(has_cmd, base_eng, sent_base)
+        sent_target_raw = torch.where(has_cmd, raw_val, sent_target_raw)
+        sent_target_clipped = torch.where(has_cmd, cmd_val, sent_target_clipped)
+        sent_clipped = has_cmd & clipped_cand
+
+        sent_norm = (cmd_val - w.write_offset) / w.write_scale.clamp_min(1e-12)
+        sent_norm = torch.where(~is_outer, sent_norm.clamp(0.0, 1.0), sent_norm)
+        upd_sent = has_cmd & auth_ok_pre & fin_cmd
+        new_last_sent_target = torch.where(upd_sent, sent_norm, new_last_sent_target)
 
     # 2. Deliver due commands (`deliver_tick <= k`) & validate auth / epoch / tag / ttl / finiteness / request_id
     slot_due = q.valid & (q.deliver_tick <= int(k))  # (B, Q, nmv)
@@ -2606,6 +3058,7 @@ def step_wired(
     due_tag = torch.gather(q.write_tag_id, 1, ws_idx)[:, 0, :]
     due_gid = torch.gather(q.linked_group_id, 1, ws_idx)[:, 0, :]
     due_req_id = torch.gather(q.request_id, 1, ws_idx)[:, 0, :]
+    due_clipped = torch.gather(q.sent_clipped, 1, ws_idx)[:, 0, :]
 
     # Consume all due slots regardless of acceptance (canonicalize cleared slots to zero / sentinel)
     q.valid = q.valid & (~slot_due)
@@ -2618,6 +3071,7 @@ def step_wired(
     q.linked_group_id = torch.where(keep, q.linked_group_id, torch.full_like(q.linked_group_id, -1))
     q.seq_id = torch.where(keep, q.seq_id, torch.zeros_like(q.seq_id))
     q.request_id = torch.where(keep, q.request_id, torch.full_like(q.request_id, -1))
+    q.sent_clipped = torch.where(keep, q.sent_clipped, torch.zeros_like(q.sent_clipped))
 
     is_finite = torch.isfinite(due_val)
     epoch_ok = due_epoch == ws.auth_epoch
@@ -2646,6 +3100,32 @@ def step_wired(
 
     rejected = any_due & (~accepted)
     new_rejected_count = ws.rejected_count + rejected.long()
+
+    # Request-ID settlement status & clipping attribution strictly tied to the settling request_id
+    settled_request_id = torch.where(any_due, due_req_id, torch.full_like(due_req_id, -1))
+    settled_clipped = any_due & due_clipped
+    rej_status = torch.where(
+        ~is_finite,
+        torch.full_like(due_req_id, SETTLE_REJECTED_NONFINITE),
+        torch.where(
+            (~epoch_ok) | (~tag_ok) | (~gid_ok) | (~req_ok),
+            torch.full_like(due_req_id, SETTLE_REJECTED_EPOCH),
+            torch.where(
+                ~ttl_ok,
+                torch.full_like(due_req_id, SETTLE_EXPIRED),
+                torch.where(
+                    ~auth_ok,
+                    torch.full_like(due_req_id, SETTLE_REJECTED_AUTH),
+                    torch.full_like(due_req_id, SETTLE_REJECTED_GROUP),
+                ),
+            ),
+        ),
+    )
+    settled_status = torch.where(
+        ~any_due,
+        torch.full_like(due_req_id, SETTLE_NONE),
+        torch.where(accepted, torch.full_like(due_req_id, SETTLE_ADOPTED), rej_status),
+    )
 
     # 4. Adopt accepted commands into write-point units & normalized setpoint/drive targets
     val_safe = torch.where(is_finite, due_val, ws.adopted_cmd)
@@ -2709,9 +3189,17 @@ def step_wired(
         trip_check=trip_check,
     )
 
-    # 7. Update realized actuator state, shift cross-tick readback, append dense history (zero .nonzero()), and advance clocks
+    # 7. Update realized actuator state, shift cross-tick readback & write-point pos, append dense history & ledger
+    prev_eff_sp = ws.effective_sp.to(dev, phys_dtype).clone()
+    prev_drv_cmd = ws.drive_cmd.to(dev, phys_dtype).clone()
     new_drive_cmd = torch.where(inner_pi_active | in_local_manual, next_st_base.u.to(phys_dtype), drive_cmd_base)
     new_actual_pos = next_st_base.xv.to(phys_dtype).clone()
+
+    # Bumplessly re-sync last_sent_target when remote auth is unavailable or a rejected packet leaves no in-flight commands
+    cur_adopted_norm = torch.where(is_outer, new_effective_sp, new_drive_cmd)
+    still_in_flight = q.valid.any(dim=1)
+    resync_sent = (~auth_ok) | (rejected & (~still_in_flight))
+    new_last_sent_target = torch.where(resync_sent, cur_adopted_norm, new_last_sent_target)
 
     # Shift previous tick's readback cleanly before computing post-step readback (`mv_achieved[k] == mv_prev_achieved[k+1]`)
     prev_rb_val = ws.curr_readback_val.to(dev, phys_dtype).clone()
@@ -2732,12 +3220,25 @@ def step_wired(
         valid=mvm_b,
         adopted=accepted,
     )
+    new_ledger = ws.request_ledger.append_step(
+        tick=int(k),
+        write_window_open=write_window_open,
+        packet_sent=packet_sent,
+        sent_request_id=sent_request_id,
+        sent_clipped=sent_clipped,
+        settled_request_id=settled_request_id,
+        settled_status=settled_status,
+        settled_clipped=settled_clipped,
+    )
 
     new_ws = WiringSimState(
         integrator=new_integrator,
         effective_sp=new_effective_sp,
+        prev_effective_sp=prev_eff_sp,
         drive_cmd=new_drive_cmd,
+        prev_drive_cmd=prev_drv_cmd,
         actual_pos=new_actual_pos,
+        last_sent_target=new_last_sent_target,
         curr_readback_val=new_curr_rb_val,
         curr_readback_known=new_curr_rb_known,
         prev_readback_val=prev_rb_val,
@@ -2758,8 +3259,19 @@ def step_wired(
         active_point_id=ws.active_point_id.clone(),
         next_seq_id=next_seq,
         next_request_id=next_req,
+        last_write_window_open=write_window_open,
+        last_packet_sent=packet_sent,
+        last_sent_request_id=sent_request_id,
+        last_sent_base=sent_base,
+        last_sent_target_raw=sent_target_raw,
+        last_sent_target_clipped=sent_target_clipped,
+        last_sent_clipped=sent_clipped,
+        last_settled_request_id=settled_request_id,
+        last_settled_status=settled_status,
+        last_settled_clipped=settled_clipped,
         in_flight=q,
         history=new_history,
+        request_ledger=new_ledger,
         point_table=ws.point_table,
     )
     return next_st_base.replace(wiring_state=new_ws), step_out
@@ -2868,6 +3380,125 @@ def compute_wired_readback(
 
 
 @torch.no_grad()
+def compute_wired_public_obs_fields(
+    batch: ProcessBatch,
+    state: SimState,
+    k: int,
+    *,
+    units: Literal["normalized", "physical"] = "normalized",
+    apply_phys_map: bool = True,
+    readback_mask: Optional[torch.Tensor] = None,
+    mask_readback: bool = False,
+    dtype: Optional[torch.dtype] = None,
+) -> dict[str, torch.Tensor]:
+    """Compute strictly pre-step causal public write-point fields for wired `observe(...)` (zero future leakage).
+
+    Returns tensors in public permuted MV order (respecting `batch.mv_perm` and `units`):
+      - `mv_write_auth`             : 1.0 where active & remote_auth & ~local_manual
+      - `mv_write_window_open`      : 1.0 where active & ((k % period_ticks) == 0)
+      - `mv_ach_same_dim`           : 1.0 where readback shares physical dimension with mv_pos
+      - `mv_sp_readback`            : upper-layer SP confirmation readback (0 when unknown/non-SP)
+      - `mv_sp_readback_known`      : 1.0 where SP confirmation readback is active & unmasked
+      - `mv_prev_sp_readback`       : previous tick's SP confirmation readback (bit-exact continuity)
+      - `mv_prev_sp_readback_known` : 1.0 where previous tick's SP confirmation readback is known (0 at k=0)
+      - `mv_write_point_pos`        : current write-point coordinate (`effective_sp` for SP, `drive_cmd` for direct)
+      - `mv_write_point_prev_pos`   : previous tick's write-point coordinate (bit-exact continuity)
+    """
+    w: Optional[CompiledWiring] = batch.wiring_spec
+    ws: Optional[WiringSimState] = state.wiring_state
+    if w is None or ws is None:
+        return {}
+
+    dev = state.u.device
+    out_dt = dtype if dtype is not None else state.u.dtype
+    mvm = batch.c["mvm"].to(device=dev, dtype=out_dt)
+    mvm_b = mvm > 0
+    role_id = w.role_id.to(dev)
+    rb_src_id = w.readback_source_id.to(dev)
+    period_t = w.period_ticks.to(dev).clamp_min(1)
+    is_outer = (role_id == ROLE_OUTER_PI_SP) & mvm_b
+    is_sp_role = ((role_id == ROLE_OUTER_PI_SP) | (role_id == ROLE_BUILT_IN_SP)) & mvm_b
+
+    # 1. Pre-step write authorization, write-period window, and same-dim actuator readback mask
+    write_auth = (mvm_b & ws.remote_auth.to(dev) & (~ws.local_manual.to(dev))).to(out_dt)
+    write_window_open = (mvm_b & ((int(k) % period_t) == 0)).to(out_dt)
+    ach_same_dim = compute_wired_readback_same_dim(batch, permuted=False).to(device=dev, dtype=out_dt)
+
+    # 2. Dedicated cross-tick continuous SP confirmation readback
+    curr_rb_val, curr_rb_valid, prev_rb_val, prev_rb_valid = compute_wired_readback_pair(
+        batch, state, readback_mask=readback_mask, mask_readback=mask_readback
+    )
+    has_sp_rb_cfg = is_sp_role & (rb_src_id == READBACK_SP_READBACK)
+    sp_curr_known_b = has_sp_rb_cfg & curr_rb_valid
+    sp_prev_known_b = (has_sp_rb_cfg & prev_rb_valid) if int(k) > 0 else torch.zeros_like(sp_curr_known_b)
+
+    sp_curr_val = curr_rb_val.to(dev, out_dt)
+    sp_prev_val = prev_rb_val.to(dev, out_dt)
+
+    # 3. Write-point coordinates (effective_sp for outer_pi_sp, drive_cmd for direct / built_in_sp)
+    wp_pos = torch.where(is_outer, ws.effective_sp.to(dev, out_dt), ws.drive_cmd.to(dev, out_dt))
+    wp_prev_pos = torch.where(is_outer, ws.prev_effective_sp.to(dev, out_dt), ws.prev_drive_cmd.to(dev, out_dt))
+
+    if units == "physical":
+        pm = batch.meta.get("phys_map") if apply_phys_map else None
+        if pm is not None:
+            mv_off = pm["mv_offset"].to(device=dev, dtype=out_dt)
+            mv_sc = pm["mv_scale"].to(device=dev, dtype=out_dt)
+            if batch.ncv > 0:
+                cv_off = pm["cv_offset"].to(device=dev, dtype=out_dt)
+                cv_sc = pm["cv_scale"].to(device=dev, dtype=out_dt)
+                pv_idx = w.inner_pv_idx.to(dev)
+                pv_valid = is_outer & (pv_idx >= 0)
+                pv_safe = pv_idx.clamp(0, batch.ncv - 1)
+                pv_off_mv = torch.gather(cv_off, 1, pv_safe)
+                pv_sc_mv = torch.gather(cv_sc, 1, pv_safe)
+                sp_off = torch.where(pv_valid, pv_off_mv, mv_off)
+                sp_sc = torch.where(pv_valid, pv_sc_mv, mv_sc)
+            else:
+                sp_off, sp_sc = mv_off, mv_sc
+            sp_curr_val = sp_off + sp_curr_val * sp_sc
+            sp_prev_val = sp_off + sp_prev_val * sp_sc
+            wp_pos = sp_off + wp_pos * sp_sc
+            wp_prev_pos = sp_off + wp_prev_pos * sp_sc
+
+    zero_mv = torch.zeros_like(sp_curr_val)
+    sp_curr_out = torch.where(sp_curr_known_b, sp_curr_val, zero_mv) * mvm
+    sp_prev_out = torch.where(sp_prev_known_b, sp_prev_val, zero_mv) * mvm
+    sp_curr_known = sp_curr_known_b.to(out_dt) * mvm
+    sp_prev_known = sp_prev_known_b.to(out_dt) * mvm
+    wp_pos_out = wp_pos * mvm
+    wp_prev_pos_out = wp_prev_pos * mvm
+
+    if batch.mv_perm is not None:
+        mp = batch.mv_perm.to(device=dev, dtype=torch.long)
+
+        def _perm(t: torch.Tensor) -> torch.Tensor:
+            return t.index_select(-1, mp) if mp.ndim == 1 else torch.gather(t, -1, mp)
+
+        write_auth = _perm(write_auth)
+        write_window_open = _perm(write_window_open)
+        ach_same_dim = _perm(ach_same_dim)
+        sp_curr_out = _perm(sp_curr_out)
+        sp_curr_known = _perm(sp_curr_known)
+        sp_prev_out = _perm(sp_prev_out)
+        sp_prev_known = _perm(sp_prev_known)
+        wp_pos_out = _perm(wp_pos_out)
+        wp_prev_pos_out = _perm(wp_prev_pos_out)
+
+    return {
+        "mv_write_auth": write_auth,
+        "mv_write_window_open": write_window_open,
+        "mv_ach_same_dim": ach_same_dim,
+        "mv_sp_readback": sp_curr_out,
+        "mv_sp_readback_known": sp_curr_known,
+        "mv_prev_sp_readback": sp_prev_out,
+        "mv_prev_sp_readback_known": sp_prev_known,
+        "mv_write_point_pos": wp_pos_out,
+        "mv_write_point_prev_pos": wp_prev_pos_out,
+    }
+
+
+@torch.no_grad()
 def observe_wired(
     batch: ProcessBatch,
     state: SimState,
@@ -2964,9 +3595,25 @@ __all__ = [
     "ROLE_OUTER_PI_SP",
     "ROLE_TO_ID",
     "ROLE_UNKNOWN",
+    "RequestLedger",
+    "SETTLE_ADOPTED",
+    "SETTLE_EXPIRED",
+    "SETTLE_NONE",
+    "SETTLE_REJECTED_AUTH",
+    "SETTLE_REJECTED_EPOCH",
+    "SETTLE_REJECTED_GROUP",
+    "SETTLE_REJECTED_NONFINITE",
+    "SETTLE_STATUS_NAMES",
     "WiringSimState",
     "WritePointHistory",
+    "ZERO_DELTA_HOLD_LAST_SENT",
+    "ZERO_DELTA_NAMES",
+    "ZERO_DELTA_NO_SEND",
+    "ZERO_DELTA_RESEND_EFFECTIVE",
+    "ZERO_DELTA_TO_ID",
+    "ZeroDeltaPolicy",
     "compile_wiring_recipe",
+    "compute_wired_public_obs_fields",
     "compute_wired_readback",
     "compute_wired_readback_pair",
     "compute_wired_readback_same_dim",

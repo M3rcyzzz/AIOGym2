@@ -1178,6 +1178,7 @@ def _populate_arena_from_frozen_problem(
     arena.prior = _slice_out(problem.handover_prior, torch.float32)
     arena.dt = _slice_out(problem.handover_dt, torch.float32)
     arena.snap = _slice_out(problem.handover_snap, torch.float32)
+    arena.remote_auth = arena.snap[:, arena.c :, 8].clone()
     arena.y = _slice_out(problem.handover_y, torch.float32)
     arena.target = _slice_out(problem.handover_target, torch.float32)
     arena.q = _slice_out(problem.handover_q, torch.float32)
@@ -1223,6 +1224,9 @@ def _populate_arena_from_frozen_problem(
     z_b = torch.zeros(n_sub, device=out_dev, dtype=torch.float32)
     z_bm = torch.zeros((n_sub, arena.m), device=out_dev, dtype=torch.float32)
     z_bc = torch.zeros((n_sub, arena.c), device=out_dev, dtype=torch.float32)
+    z_bm_b = torch.zeros((n_sub, arena.m), device=out_dev, dtype=torch.bool)
+    z_bm_i = torch.zeros((n_sub, arena.m), device=out_dev, dtype=torch.long)
+    neg_bm_i = torch.full((n_sub, arena.m), -1, device=out_dev, dtype=torch.long)
     arena.last_max_viol = z_b.clone()
     arena.last_any_viol = torch.zeros(n_sub, device=out_dev, dtype=torch.bool)
     arena.last_econ_cost = z_b.clone()
@@ -1240,10 +1244,20 @@ def _populate_arena_from_frozen_problem(
     arena.last_reachable_ref_in_band_frac = z_b.clone()
     arena.last_reachable_ref_all_in_band = z_b.clone()
     arena.last_write_authority = z_bm.clone()
+    arena.last_remote_authorized = z_bm_b.clone()
+    arena.last_write_window_open = z_bm_b.clone()
+    arena.last_packet_sent = z_bm_b.clone()
+    arena.last_sent_request_id = neg_bm_i.clone()
+    arena.last_sent_clipped = z_bm_b.clone()
+    arena.last_settled_request_id = neg_bm_i.clone()
+    arena.last_settled_status = z_bm_i.clone()
+    arena.last_settled_clipped = z_bm_b.clone()
+    arena.last_in_flight_count = z_bm_i.clone()
     arena.last_requested_action = z_bm.clone()
+    arena.last_sent_action = z_bm.clone()
     arena.last_adopted_command = z_bm.clone()
     arena.last_upper_adopted_command = z_bm.clone()
-    arena.last_upper_adopted_mask = torch.zeros((n_sub, arena.m), device=out_dev, dtype=torch.bool)
+    arena.last_upper_adopted_mask = z_bm_b.clone()
     arena.last_effective_sp = z_bm.clone()
     arena.last_effective_sp_delta = z_bm.clone()
     arena.last_lower_drive_delta = z_bm.clone()
@@ -1393,6 +1407,15 @@ class AdoptedCommandReplay:
     effective_sp_delta: torch.Tensor      # (B, H, M) float32
     lower_drive_delta: torch.Tensor       # (B, H, M) float32 ((u_new - u0) / slew_nom)
     inner_pv: torch.Tensor                # (B, H, C) float32 (realized CV / inner-loop PV)
+    authorized_mask: torch.Tensor         # (B, H, M) bool (pre-step live remote auth)
+    write_window_mask: torch.Tensor       # (B, H, M) bool (pre-step live remote auth & write window open)
+    packet_sent_mask: torch.Tensor        # (B, H, M) bool (actual transmitted packets)
+    sent_request_id: torch.Tensor         # (B, H, M) int64 (-1 when no packet sent)
+    sent_clipped_mask: torch.Tensor       # (B, H, M) bool
+    settled_request_id: torch.Tensor      # (B, H, M) int64 (-1 when no request settled)
+    settled_status: torch.Tensor          # (B, H, M) int64 (SETTLE_* enum)
+    settled_clipped_mask: torch.Tensor    # (B, H, M) bool
+    in_flight_count_final: torch.Tensor   # (B, M) int64 (remaining in-flight packets at horizon end)
 
 
 @torch.no_grad()
@@ -1408,7 +1431,7 @@ def record_adopted_replay(
     clip_tol: float = 1e-5,
 ) -> AdoptedCommandReplay:
     """Roll `policy_fn` on an isolated slice of `problem` and record requested vs adopted commands,
-    per-tick events, loss breakdown, and in-spec compliance without mutating `problem`."""
+    per-tick events, loss breakdown, request-ID settlement, and in-spec compliance without mutating `problem`."""
     eff_horizon = int(problem.plan_steps if horizon is None else horizon)
     idx_tup = _normalize_indices(problem.n_units, unit_indices)
     env = slice_problem_arena(
@@ -1425,6 +1448,7 @@ def record_adopted_replay(
     m = int(env.m)
     h = eff_horizon
     w0 = int(env.w)
+    is_wired = getattr(problem.batch, "wiring_spec", None) is not None
 
     req_buf = torch.empty((b, h, m), dtype=torch.float32)
     adopt_buf = torch.empty((b, h, m), dtype=torch.float32)
@@ -1433,6 +1457,14 @@ def record_adopted_replay(
     eff_sp_delta_buf = torch.zeros((b, h, m), dtype=torch.float32)
     lower_drive_buf = torch.zeros((b, h, m), dtype=torch.float32)
     inner_pv_buf = torch.zeros((b, h, c), dtype=torch.float32)
+    auth_mask_buf = torch.zeros((b, h, m), dtype=torch.bool)
+    win_mask_buf = torch.zeros((b, h, m), dtype=torch.bool)
+    pkt_sent_buf = torch.zeros((b, h, m), dtype=torch.bool)
+    sent_req_id_buf = torch.full((b, h, m), -1, dtype=torch.long)
+    sent_clip_buf = torch.zeros((b, h, m), dtype=torch.bool)
+    settle_req_id_buf = torch.full((b, h, m), -1, dtype=torch.long)
+    settle_stat_buf = torch.zeros((b, h, m), dtype=torch.long)
+    settle_clip_buf = torch.zeros((b, h, m), dtype=torch.bool)
     u_buf = torch.empty((b, h, m), dtype=torch.float32)
     xv_buf = torch.empty((b, h, m), dtype=torch.float32)
     auth_buf = torch.empty((b, h, m), dtype=torch.float32)
@@ -1446,6 +1478,7 @@ def record_adopted_replay(
     ev_alive_pre = torch.zeros((b, h), dtype=torch.bool)
     ev_cap_active = torch.zeros((b, h), dtype=torch.bool)
     ev_fault_active = torch.zeros((b, h), dtype=torch.bool)
+    ev_authorized = torch.zeros((b, h), dtype=torch.bool)
     ev_writable = torch.zeros((b, h), dtype=torch.bool)
 
     lb_total = torch.zeros((b, h), dtype=torch.float32)
@@ -1468,8 +1501,10 @@ def record_adopted_replay(
         k_abs = w0 + tick
         alive_pre = (~env.dead).detach().cpu().bool()
         mob_pre = env.mob.detach().cpu().to(torch.float32)
+        rem_auth_pre = getattr(env, "remote_auth", env.mob).detach().cpu().to(torch.float32)
         ev_alive_pre[:, tick] = alive_pre
         auth_buf[:, tick, :] = mob_pre
+        ev_authorized[:, tick] = alive_pre & (rem_auth_pre > 0.5).any(dim=1)
         ev_writable[:, tick] = alive_pre & (mob_pre > 0.5).any(dim=1)
 
         if cap is not None:
@@ -1490,6 +1525,14 @@ def record_adopted_replay(
         eff_sp_delta_buf[:, tick, :] = env.last_effective_sp_delta.detach().cpu().to(torch.float32)
         lower_drive_buf[:, tick, :] = env.last_lower_drive_delta.detach().cpu().to(torch.float32)
         inner_pv_buf[:, tick, :] = env.last_inner_pv.detach().cpu().to(torch.float32)
+        auth_mask_buf[:, tick, :] = env.last_remote_authorized.detach().cpu().bool()
+        win_mask_buf[:, tick, :] = env.last_write_window_open.detach().cpu().bool()
+        pkt_sent_buf[:, tick, :] = env.last_packet_sent.detach().cpu().bool()
+        sent_req_id_buf[:, tick, :] = env.last_sent_request_id.detach().cpu().long()
+        sent_clip_buf[:, tick, :] = env.last_sent_clipped.detach().cpu().bool()
+        settle_req_id_buf[:, tick, :] = env.last_settled_request_id.detach().cpu().long()
+        settle_stat_buf[:, tick, :] = env.last_settled_status.detach().cpu().long()
+        settle_clip_buf[:, tick, :] = env.last_settled_clipped.detach().cpu().bool()
         u_buf[:, tick, :] = env.last_adopted_u.detach().cpu().to(torch.float32)
         xv_buf[:, tick, :] = env.last_achieved_xv.detach().cpu().to(torch.float32)
 
@@ -1515,7 +1558,41 @@ def record_adopted_replay(
         rr_frac[:, tick] = env.last_reachable_ref_in_band_frac.detach().cpu().to(torch.float32)
         rr_all[:, tick] = (env.last_reachable_ref_all_in_band.detach().cpu() > 0.5)
 
-    clipped_mask = (adopt_buf - req_buf).abs() > float(clip_tol)
+    in_flight_final = env.last_in_flight_count.detach().cpu().long()
+    if is_wired:
+        from hflash.wiring import (
+            SETTLE_ADOPTED,
+            SETTLE_EXPIRED,
+            SETTLE_REJECTED_AUTH,
+            SETTLE_REJECTED_EPOCH,
+            SETTLE_REJECTED_GROUP,
+            SETTLE_REJECTED_NONFINITE,
+        )
+
+        # Strictly attribute command clipping via request-ID settlement (NEVER naive same-tick |req - adopt|
+        # which falsely flags delayed packets under delay_ticks > 0, #558).
+        clipped_mask = settle_clip_buf & (settle_stat_buf == SETTLE_ADOPTED)
+        n_pkts_sent = int(pkt_sent_buf.sum().item())
+        n_set_adp = int((settle_stat_buf == SETTLE_ADOPTED).sum().item())
+        n_set_auth = int((settle_stat_buf == SETTLE_REJECTED_AUTH).sum().item())
+        n_set_ep = int((settle_stat_buf == SETTLE_REJECTED_EPOCH).sum().item())
+        n_set_exp = int((settle_stat_buf == SETTLE_EXPIRED).sum().item())
+        n_set_grp = int((settle_stat_buf == SETTLE_REJECTED_GROUP).sum().item())
+        n_set_nf = int((settle_stat_buf == SETTLE_REJECTED_NONFINITE).sum().item())
+        n_set_clip = int(clipped_mask.sum().item())
+        n_inflight = int(in_flight_final.sum().item())
+    else:
+        clipped_mask = (adopt_buf - req_buf).abs() > float(clip_tol)
+        n_pkts_sent = 0
+        n_set_adp = 0
+        n_set_auth = 0
+        n_set_ep = 0
+        n_set_exp = 0
+        n_set_grp = 0
+        n_set_nf = 0
+        n_set_clip = int(clipped_mask.sum().item())
+        n_inflight = 0
+
     j_per_unit = scores_buf[:, :, 0].to(torch.float64).mean(dim=1)
     dead_final = ev_dead[:, -1] if h > 0 else env.dead.detach().cpu().bool()
     summary: dict[str, Any] = dict(
@@ -1527,7 +1604,19 @@ def record_adopted_replay(
         trip_count=int(dead_final.sum().item()),
         trip_rate=float(dead_final.to(torch.float64).mean().item()),
         live_ticks=int(ev_alive_pre.sum().item()),
+        authorized_ticks=int(ev_authorized.sum().item()),
+        write_window_ticks=int(ev_writable.sum().item()),
         writable_ticks=int(ev_writable.sum().item()),
+        packets_sent=n_pkts_sent,
+        settled_adopted=n_set_adp,
+        settled_rejected_auth=n_set_auth,
+        settled_rejected_epoch=n_set_ep,
+        settled_expired=n_set_exp,
+        settled_rejected_group=n_set_grp,
+        settled_rejected_nonfinite=n_set_nf,
+        settled_clipped=n_set_clip,
+        in_flight_pending=n_inflight,
+        acceptance_ratio=(round(n_set_adp / float(n_pkts_sent), 6) if n_pkts_sent > 0 else None),
         in_spec_frac_mean=float(sp_frac.to(torch.float64).mean().item()),
         in_spec_all_rate=float(sp_all.to(torch.float64).mean().item()),
         mean_requested_l1=float(req_buf.abs().to(torch.float64).mean().item()),
@@ -1564,7 +1653,10 @@ def record_adopted_replay(
             alive_pre=ev_alive_pre,
             cap_active=ev_cap_active,
             fault_active=ev_fault_active,
+            authorized=ev_authorized,
+            write_window_open=ev_writable.clone(),
             writable=ev_writable,
+            packet_sent=pkt_sent_buf.any(dim=2),
         ),
         loss_breakdown=dict(
             total_cost=lb_total,
@@ -1588,6 +1680,15 @@ def record_adopted_replay(
         effective_sp_delta=eff_sp_delta_buf,
         lower_drive_delta=lower_drive_buf,
         inner_pv=inner_pv_buf,
+        authorized_mask=auth_mask_buf,
+        write_window_mask=win_mask_buf,
+        packet_sent_mask=pkt_sent_buf,
+        sent_request_id=sent_req_id_buf,
+        sent_clipped_mask=sent_clip_buf,
+        settled_request_id=settle_req_id_buf,
+        settled_status=settle_stat_buf,
+        settled_clipped_mask=settle_clip_buf,
+        in_flight_count_final=in_flight_final,
     )
 
 
@@ -1712,6 +1813,10 @@ class WiringCoverageLedger:
         }
         self._writable_stats: dict[str, dict[str, Any]] = {
             ep: dict(
+                authorized_ticks=0,
+                authorized_channel_ticks=0,
+                write_window_ticks=0,
+                write_window_channel_ticks=0,
                 writable_ticks=0,
                 live_ticks=0,
                 total_ticks=0,
@@ -1725,6 +1830,15 @@ class WiringCoverageLedger:
         }
         self._update_stats: dict[str, dict[str, Any]] = {
             ep: dict(
+                packets_sent=0,
+                settled_adopted=0,
+                settled_rejected_auth=0,
+                settled_rejected_epoch=0,
+                settled_expired=0,
+                settled_rejected_group=0,
+                settled_rejected_nonfinite=0,
+                settled_clipped=0,
+                in_flight_pending=0,
                 accepted_interventions=0,
                 accepted_intervention_channels=0,
                 requested_interventions=0,
@@ -1746,9 +1860,22 @@ class WiringCoverageLedger:
         writable_ticks: Sequence[int],
         total_ticks: Sequence[int],
         accepted_interventions: Sequence[int],
+        authorized_ticks: Optional[Sequence[int]] = None,
+        authorized_channel_ticks: Optional[Sequence[int]] = None,
+        write_window_ticks: Optional[Sequence[int]] = None,
+        write_window_channel_ticks: Optional[Sequence[int]] = None,
         live_ticks: Optional[Sequence[int]] = None,
         writable_channel_ticks: Optional[Sequence[int]] = None,
         total_channel_ticks: Optional[Sequence[int]] = None,
+        packets_sent: Optional[Sequence[int]] = None,
+        settled_adopted: Optional[Sequence[int]] = None,
+        settled_rejected_auth: Optional[Sequence[int]] = None,
+        settled_rejected_epoch: Optional[Sequence[int]] = None,
+        settled_expired: Optional[Sequence[int]] = None,
+        settled_rejected_group: Optional[Sequence[int]] = None,
+        settled_rejected_nonfinite: Optional[Sequence[int]] = None,
+        settled_clipped: Optional[Sequence[int]] = None,
+        in_flight_pending: Optional[Sequence[int]] = None,
         accepted_intervention_channels: Optional[Sequence[int]] = None,
         requested_interventions: Optional[Sequence[int]] = None,
         clipped_intervention_ticks: Optional[Sequence[int]] = None,
@@ -1819,10 +1946,19 @@ class WiringCoverageLedger:
                 es["wiring_ids"].add(str(wiring_ids[i]))
 
             ws = self._writable_stats[ep]
+            wwt = int(write_window_ticks[i]) if write_window_ticks is not None else wt
+            aut = int(authorized_ticks[i]) if authorized_ticks is not None else max(wt, wwt)
+            wch = int(writable_channel_ticks[i]) if writable_channel_ticks is not None else wt
+            wwch = int(write_window_channel_ticks[i]) if write_window_channel_ticks is not None else wch
+            auch = int(authorized_channel_ticks[i]) if authorized_channel_ticks is not None else max(wch, wwch)
+            ws["authorized_ticks"] += aut
+            ws["authorized_channel_ticks"] += auch
+            ws["write_window_ticks"] += wwt
+            ws["write_window_channel_ticks"] += wwch
             ws["writable_ticks"] += wt
             ws["live_ticks"] += lt
             ws["total_ticks"] += tt
-            ws["writable_channel_ticks"] += int(writable_channel_ticks[i]) if writable_channel_ticks is not None else wt
+            ws["writable_channel_ticks"] += wch
             ws["total_channel_ticks"] += int(total_channel_ticks[i]) if total_channel_ticks is not None else tt
             dt_i = 1.0 if dt_list is None else float(dt_list[i])
             ws["writable_seconds"] += float(wt) * dt_i
@@ -1830,6 +1966,17 @@ class WiringCoverageLedger:
             ws["total_seconds"] += float(tt) * dt_i
 
             us = self._update_stats[ep]
+            us["packets_sent"] += int(packets_sent[i]) if packets_sent is not None else 0
+            us["settled_adopted"] += int(settled_adopted[i]) if settled_adopted is not None else 0
+            us["settled_rejected_auth"] += int(settled_rejected_auth[i]) if settled_rejected_auth is not None else 0
+            us["settled_rejected_epoch"] += int(settled_rejected_epoch[i]) if settled_rejected_epoch is not None else 0
+            us["settled_expired"] += int(settled_expired[i]) if settled_expired is not None else 0
+            us["settled_rejected_group"] += int(settled_rejected_group[i]) if settled_rejected_group is not None else 0
+            us["settled_rejected_nonfinite"] += (
+                int(settled_rejected_nonfinite[i]) if settled_rejected_nonfinite is not None else 0
+            )
+            us["settled_clipped"] += int(settled_clipped[i]) if settled_clipped is not None else 0
+            us["in_flight_pending"] += int(in_flight_pending[i]) if in_flight_pending is not None else 0
             us["accepted_interventions"] += ai
             us["accepted_intervention_channels"] += (
                 int(accepted_intervention_channels[i]) if accepted_intervention_channels is not None else ai
@@ -1886,9 +2033,11 @@ class WiringCoverageLedger:
             raise ValueError(f"replay batch size {b} != len(unit_indices) {len(idxs)}")
 
         alive_pre = replay.events["alive_pre"]        # (B, H) bool
-        writable_u = replay.events["writable"]        # (B, H) bool
+        writable_u = replay.events["writable"]        # (B, H) bool (write window open & remote auth)
+        authorized_u = replay.events.get("authorized", writable_u)  # (B, H) bool (remote auth)
         dead_final = replay.events["dead"][:, -1] if h > 0 else torch.zeros(b, dtype=torch.bool)
-        auth_ch = (replay.write_authority > 0.5) & alive_pre[:, :, None]  # (B, H, M)
+        auth_ch = replay.authorized_mask & alive_pre[:, :, None]  # (B, H, M)
+        win_ch = replay.write_window_mask & alive_pre[:, :, None]  # (B, H, M)
 
         # Count active MV channel ticks using problem's frozen mvm mask per unit.
         mvm_sub = problem.batch.c["mvm"][list(idxs)].detach().cpu() > 0.5  # (B, M)
@@ -1927,13 +2076,65 @@ class WiringCoverageLedger:
         lower_nz_ch = (replay.lower_drive_delta.abs() > tol) & alive_pre[:, :, None]  # (B, H, M)
         lower_nz_tick = lower_nz_ch.any(dim=2)                                        # (B, H)
 
+        if wspec is not None:
+            from hflash.wiring import (
+                SETTLE_ADOPTED,
+                SETTLE_EXPIRED,
+                SETTLE_REJECTED_AUTH,
+                SETTLE_REJECTED_EPOCH,
+                SETTLE_REJECTED_GROUP,
+                SETTLE_REJECTED_NONFINITE,
+            )
+
+            pkt_ch = replay.packet_sent_mask & alive_pre[:, :, None]
+            st_buf = replay.settled_status
+            set_adp_ch = (st_buf == SETTLE_ADOPTED) & alive_pre[:, :, None]
+            set_auth_ch = (st_buf == SETTLE_REJECTED_AUTH) & alive_pre[:, :, None]
+            set_ep_ch = (st_buf == SETTLE_REJECTED_EPOCH) & alive_pre[:, :, None]
+            set_exp_ch = (st_buf == SETTLE_EXPIRED) & alive_pre[:, :, None]
+            set_grp_ch = (st_buf == SETTLE_REJECTED_GROUP) & alive_pre[:, :, None]
+            set_nf_ch = (st_buf == SETTLE_REJECTED_NONFINITE) & alive_pre[:, :, None]
+            set_clip_ch = replay.settled_clipped_mask & set_adp_ch
+            pkts_per_u = [int(pkt_ch[i].sum().item()) for i in range(b)]
+            set_adp_u = [int(set_adp_ch[i].sum().item()) for i in range(b)]
+            set_auth_u = [int(set_auth_ch[i].sum().item()) for i in range(b)]
+            set_ep_u = [int(set_ep_ch[i].sum().item()) for i in range(b)]
+            set_exp_u = [int(set_exp_ch[i].sum().item()) for i in range(b)]
+            set_grp_u = [int(set_grp_ch[i].sum().item()) for i in range(b)]
+            set_nf_u = [int(set_nf_ch[i].sum().item()) for i in range(b)]
+            set_clip_u = [int(set_clip_ch[i].sum().item()) for i in range(b)]
+            inflight_u = [int(replay.in_flight_count_final[i].sum().item()) for i in range(b)]
+        else:
+            pkts_per_u = [0] * b
+            set_adp_u = [0] * b
+            set_auth_u = [0] * b
+            set_ep_u = [0] * b
+            set_exp_u = [0] * b
+            set_grp_u = [0] * b
+            set_nf_u = [0] * b
+            set_clip_u = [int((replay.command_clipped_mask[i] & alive_pre[i, :, None]).sum().item()) for i in range(b)]
+            inflight_u = [0] * b
+
         self.record_step_batch(
             execution_endpoints=eps,
+            authorized_ticks=[int(authorized_u[i].sum().item()) for i in range(b)],
+            authorized_channel_ticks=[int(auth_ch[i].sum().item()) for i in range(b)],
+            write_window_ticks=[int(writable_u[i].sum().item()) for i in range(b)],
+            write_window_channel_ticks=[int(win_ch[i].sum().item()) for i in range(b)],
             writable_ticks=[int(writable_u[i].sum().item()) for i in range(b)],
             live_ticks=[int(alive_pre[i].sum().item()) for i in range(b)],
             total_ticks=[h] * b,
-            writable_channel_ticks=[int(auth_ch[i].sum().item()) for i in range(b)],
+            writable_channel_ticks=[int(win_ch[i].sum().item()) for i in range(b)],
             total_channel_ticks=tot_ch_per_unit,
+            packets_sent=pkts_per_u,
+            settled_adopted=set_adp_u,
+            settled_rejected_auth=set_auth_u,
+            settled_rejected_epoch=set_ep_u,
+            settled_expired=set_exp_u,
+            settled_rejected_group=set_grp_u,
+            settled_rejected_nonfinite=set_nf_u,
+            settled_clipped=set_clip_u,
+            in_flight_pending=inflight_u,
             accepted_interventions=[int(adp_nz_tick[i].sum().item()) for i in range(b)],
             accepted_intervention_channels=[int(adp_nz_ch[i].sum().item()) for i in range(b)],
             requested_interventions=[int(req_nz_tick[i].sum().item()) for i in range(b)],
@@ -1958,6 +2159,10 @@ class WiringCoverageLedger:
                     out._endpoint_stats[ep][k] += int(src._endpoint_stats[ep][k])
                 out._endpoint_stats[ep]["wiring_ids"].update(src._endpoint_stats[ep]["wiring_ids"])
                 for k in (
+                    "authorized_ticks",
+                    "authorized_channel_ticks",
+                    "write_window_ticks",
+                    "write_window_channel_ticks",
                     "writable_ticks",
                     "live_ticks",
                     "total_ticks",
@@ -1968,6 +2173,15 @@ class WiringCoverageLedger:
                 for k in ("writable_seconds", "live_seconds", "total_seconds"):
                     out._writable_stats[ep][k] += float(src._writable_stats[ep][k])
                 for k in (
+                    "packets_sent",
+                    "settled_adopted",
+                    "settled_rejected_auth",
+                    "settled_rejected_epoch",
+                    "settled_expired",
+                    "settled_rejected_group",
+                    "settled_rejected_nonfinite",
+                    "settled_clipped",
+                    "in_flight_pending",
                     "accepted_interventions",
                     "accepted_intervention_channels",
                     "requested_interventions",
@@ -2001,14 +2215,20 @@ class WiringCoverageLedger:
 
     @property
     def writable_time(self) -> dict[str, dict[str, Any]]:
-        """Axis 2: Remote write authorization exposure (ticks & seconds) per execution endpoint."""
+        """Axis 2: Remote write authorization vs open write-window exposure (ticks & seconds) per endpoint."""
         out: dict[str, dict[str, Any]] = {}
         for ep in EXECUTION_ENDPOINTS:
             w = self._writable_stats[ep]
+            aut = int(w["authorized_ticks"])
+            wwt = int(w["write_window_ticks"])
             wt = int(w["writable_ticks"])
             lt = int(w["live_ticks"])
             tt = int(w["total_ticks"])
             out[ep] = dict(
+                authorized_ticks=aut,
+                authorized_channel_ticks=int(w["authorized_channel_ticks"]),
+                write_window_ticks=wwt,
+                write_window_channel_ticks=int(w["write_window_channel_ticks"]),
                 writable_ticks=wt,
                 live_ticks=lt,
                 total_ticks=tt,
@@ -2024,14 +2244,31 @@ class WiringCoverageLedger:
 
     @property
     def effective_updates(self) -> dict[str, dict[str, Any]]:
-        """Axis 3: Accepted plant interventions & RL gradient updates per execution endpoint."""
+        """Axis 3: Transmitted packets, request-ID settlements, accepted interventions & RL gradient updates."""
         out: dict[str, dict[str, Any]] = {}
         for ep in EXECUTION_ENDPOINTS:
             u = self._update_stats[ep]
             wt = int(self._writable_stats[ep]["writable_ticks"])
             ai = int(u["accepted_interventions"])
             ri = int(u["requested_interventions"])
+            ps = int(u["packets_sent"])
+            sa = int(u["settled_adopted"])
+            if ps > 0:
+                acc_ratio: Optional[float] = round(sa / float(ps), 6)
+            elif ri > 0:
+                acc_ratio = round(ai / float(ri), 6)
+            else:
+                acc_ratio = None
             out[ep] = dict(
+                packets_sent=ps,
+                settled_adopted=sa,
+                settled_rejected_auth=int(u["settled_rejected_auth"]),
+                settled_rejected_epoch=int(u["settled_rejected_epoch"]),
+                settled_expired=int(u["settled_expired"]),
+                settled_rejected_group=int(u["settled_rejected_group"]),
+                settled_rejected_nonfinite=int(u["settled_rejected_nonfinite"]),
+                settled_clipped=int(u["settled_clipped"]),
+                in_flight_pending=int(u["in_flight_pending"]),
                 accepted_interventions=ai,
                 accepted_intervention_channels=int(u["accepted_intervention_channels"]),
                 requested_interventions=ri,
@@ -2043,7 +2280,7 @@ class WiringCoverageLedger:
                 rl_gradient_update_steps=int(u["rl_gradient_update_steps"]),
                 rl_update_observations=int(u["rl_update_observations"]),
                 effective_intervention_rate=(round(ai / float(wt), 6) if wt > 0 else None),
-                acceptance_ratio=(round(ai / float(ri), 6) if ri > 0 else None),
+                acceptance_ratio=acc_ratio,
             )
         return out
 
@@ -2052,9 +2289,20 @@ class WiringCoverageLedger:
         by_ep = self.by_execution_endpoint
         wt_ep = self.writable_time
         up_ep = self.effective_updates
+        tot_aut = sum(wt_ep[ep]["authorized_ticks"] for ep in EXECUTION_ENDPOINTS)
+        tot_wwt = sum(wt_ep[ep]["write_window_ticks"] for ep in EXECUTION_ENDPOINTS)
         tot_wt = sum(wt_ep[ep]["writable_ticks"] for ep in EXECUTION_ENDPOINTS)
         tot_lt = sum(wt_ep[ep]["live_ticks"] for ep in EXECUTION_ENDPOINTS)
         tot_tt = sum(wt_ep[ep]["total_ticks"] for ep in EXECUTION_ENDPOINTS)
+        tot_ps = sum(up_ep[ep]["packets_sent"] for ep in EXECUTION_ENDPOINTS)
+        tot_sa = sum(up_ep[ep]["settled_adopted"] for ep in EXECUTION_ENDPOINTS)
+        tot_sra = sum(up_ep[ep]["settled_rejected_auth"] for ep in EXECUTION_ENDPOINTS)
+        tot_sre = sum(up_ep[ep]["settled_rejected_epoch"] for ep in EXECUTION_ENDPOINTS)
+        tot_sexp = sum(up_ep[ep]["settled_expired"] for ep in EXECUTION_ENDPOINTS)
+        tot_srg = sum(up_ep[ep]["settled_rejected_group"] for ep in EXECUTION_ENDPOINTS)
+        tot_srnf = sum(up_ep[ep]["settled_rejected_nonfinite"] for ep in EXECUTION_ENDPOINTS)
+        tot_sclip = sum(up_ep[ep]["settled_clipped"] for ep in EXECUTION_ENDPOINTS)
+        tot_inf = sum(up_ep[ep]["in_flight_pending"] for ep in EXECUTION_ENDPOINTS)
         tot_ai = sum(up_ep[ep]["accepted_interventions"] for ep in EXECUTION_ENDPOINTS)
         tot_ri = sum(up_ep[ep]["requested_interventions"] for ep in EXECUTION_ENDPOINTS)
         tot_ldm = sum(up_ep[ep]["lower_layer_drive_moves"] for ep in EXECUTION_ENDPOINTS)
@@ -2070,11 +2318,22 @@ class WiringCoverageLedger:
                 units_alive_at_handover=sum(by_ep[ep]["units_alive_at_handover"] for ep in EXECUTION_ENDPOINTS),
                 units_completed_live=sum(by_ep[ep]["units_completed_live"] for ep in EXECUTION_ENDPOINTS),
                 units_tripped=sum(by_ep[ep]["units_tripped"] for ep in EXECUTION_ENDPOINTS),
+                authorized_ticks=tot_aut,
+                write_window_ticks=tot_wwt,
                 writable_ticks=tot_wt,
                 live_ticks=tot_lt,
                 total_ticks=tot_tt,
                 writable_fraction_of_total=(round(tot_wt / float(tot_tt), 6) if tot_tt > 0 else None),
                 writable_fraction_of_live=(round(tot_wt / float(tot_lt), 6) if tot_lt > 0 else None),
+                packets_sent=tot_ps,
+                settled_adopted=tot_sa,
+                settled_rejected_auth=tot_sra,
+                settled_rejected_epoch=tot_sre,
+                settled_expired=tot_sexp,
+                settled_rejected_group=tot_srg,
+                settled_rejected_nonfinite=tot_srnf,
+                settled_clipped=tot_sclip,
+                in_flight_pending=tot_inf,
                 accepted_interventions=tot_ai,
                 requested_interventions=tot_ri,
                 lower_layer_drive_moves=tot_ldm,

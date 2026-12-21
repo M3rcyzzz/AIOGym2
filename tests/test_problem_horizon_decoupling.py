@@ -80,6 +80,14 @@ def _assert_replay_prefix_bit_identical(
     assert torch.equal(short_rep.achieved_xv[:, :prefix_h], long_rep.achieved_xv[:, :prefix_h])
     assert torch.equal(short_rep.write_authority[:, :prefix_h], long_rep.write_authority[:, :prefix_h])
     assert torch.equal(short_rep.command_clipped_mask[:, :prefix_h], long_rep.command_clipped_mask[:, :prefix_h])
+    assert torch.equal(short_rep.authorized_mask[:, :prefix_h], long_rep.authorized_mask[:, :prefix_h])
+    assert torch.equal(short_rep.write_window_mask[:, :prefix_h], long_rep.write_window_mask[:, :prefix_h])
+    assert torch.equal(short_rep.packet_sent_mask[:, :prefix_h], long_rep.packet_sent_mask[:, :prefix_h])
+    assert torch.equal(short_rep.sent_request_id[:, :prefix_h], long_rep.sent_request_id[:, :prefix_h])
+    assert torch.equal(short_rep.sent_clipped_mask[:, :prefix_h], long_rep.sent_clipped_mask[:, :prefix_h])
+    assert torch.equal(short_rep.settled_request_id[:, :prefix_h], long_rep.settled_request_id[:, :prefix_h])
+    assert torch.equal(short_rep.settled_status[:, :prefix_h], long_rep.settled_status[:, :prefix_h])
+    assert torch.equal(short_rep.settled_clipped_mask[:, :prefix_h], long_rep.settled_clipped_mask[:, :prefix_h])
     assert set(short_rep.events.keys()) == set(long_rep.events.keys())
     for k in short_rep.events:
         assert torch.equal(short_rep.events[k][:, :prefix_h], long_rep.events[k][:, :prefix_h]), f"events[{k!r}] mismatch"
@@ -929,15 +937,29 @@ def test_558_wired_remote_auth_false_zero_writable_and_zero_rl_updates() -> None
     assert d["effective_updates"]["outer_pi_sp"]["acceptance_ratio"] == pytest.approx(0.0)
 
     # Direct `roll()` on the same 2-unit x 16-tick wired arena:
-    # Hflash rejects 32/32 writes while `ep['ok'].sum() == 0` and RL participation is strictly 0.
+    # Masked arena suppresses unauthorized commands (`zero_delta_policy="no_send"` -> 0 packets sent),
+    # `ep['ok'].sum() == 0`, and RL participation is strictly 0.
     torch.manual_seed(0)
     net = DirectPolicy(cfg)
     env_roll = slice_problem_arena(prob, horizon=16)
     ep = rl_roll(net, env_roll, steps=16, groups=1, seed=7, sigma=0.2)
     assert int(ep["ok"].sum().item()) == 0
     assert env_roll._state.wiring_state is not None
-    assert int(env_roll._state.wiring_state.rejected_count.sum().item()) == 32
+    assert int(env_roll._state.wiring_state.request_ledger.summary()["packets_sent"].sum().item()) == 0
+    assert int(env_roll._state.wiring_state.rejected_count.sum().item()) == 0
     assert float(env_roll.last_write_authority.abs().max().item()) == 0.0
+
+    # Separately confirm Hflash rejects all 32/32 raw unauthorized non-zero packets with `SETTLE_REJECTED_AUTH`.
+    from hflash.core.step import reset as hflash_reset, step as hflash_step
+    from hflash.wiring import SETTLE_REJECTED_AUTH
+
+    st_raw = hflash_reset(prob.batch)
+    for k_raw in range(16):
+        st_raw, _ = hflash_step(prob.batch, st_raw, torch.full((2, 1), 0.25), k_raw, unpermute=True)
+        assert st_raw.wiring_state is not None
+        assert bool((st_raw.wiring_state.last_settled_status == SETTLE_REJECTED_AUTH).all().item())
+    assert st_raw.wiring_state is not None
+    assert int(st_raw.wiring_state.rejected_count.sum().item()) == 32
 
     # Even if a caller passes `optimizer_step_applied=True` and non-zero scalars, `ok == 0` MUST block RL credit!
     mask_fake_sig = derive_rl_participation_mask(ep, optimizer_step_applied=True, adv_rms=0.5, grad_norm=0.5)
@@ -1023,8 +1045,10 @@ def test_558_wired_outer_pi_sp_upper_lower_separation_and_zero_leakage() -> None
     mob_k1_a = e_a.mob.clone()
     assert torch.equal(snap_k1_a, e_b.snap)
     assert torch.equal(mob_k1_a, e_b.mob)
-    # Pre-step obs at k=1 must still report pre-step known remote authority (1.0), NOT peek at k=1's post-step adopted_mask=False!
-    assert float(mob_k1_a.min().item()) == 1.0
+    # Pre-step obs at k=1 distinguishes remote loop authority (`col 8 == 1.0`, `remote_auth == 1.0`)
+    # from the pre-step known periodic write-window schedule (`mob == 0.0` at odd tick k=1 for period=2).
+    assert float(mob_k1_a.max().item()) == 0.0
+    assert float(e_a.remote_auth.min().item()) == 1.0
     assert float(snap_k1_a[:, e_a.c :, 8].min().item()) == 1.0
     # Applying counterfactual actions on k=1 cannot retroactively alter pre-step observations, and post-step adopted_mask is False.
     e_a.step(torch.full_like(e_a.q, 0.5))
@@ -1354,5 +1378,71 @@ def test_558_wired_execution_deviation_dimensional_matching_and_unwired_parity()
     e_unw.step(torch.full((2, 3), 0.8))
     assert torch.equal(e_unw.snap[:, e_unw.c :, 5], torch.ones(2, 3))
     assert float(e_unw.snap[:, e_unw.c :, 4].abs().min().item()) > 1e-3
+
+
+def test_558_three_counts_and_request_id_settlement_period_and_delay() -> None:
+    """Issue #558 (21:48:45Z): Separate `authorized_ticks`, `write_window_ticks`, and `packets_sent`,
+    plus request-ID settlement clipping & acceptance_ratio across `sp()`, `sp(period=4)`, and `sp(delay=3)`."""
+    from hflash.wiring import SETTLE_ADOPTED
+
+    def pulse_k0(env, tick: int) -> torch.Tensor:
+        return torch.full_like(env.q, 0.25 if tick == 0 else 0.0)
+
+    for label, period_t, delay_t, exp_win in (
+        ("sp_base", 1, 0, 32),
+        ("sp_period4", 4, 0, 8),
+        ("sp_delay3", 1, 3, 32),
+    ):
+        cfg, prob = _build_1mv_outer_pi_batch(
+            2,
+            seed=55870 + period_t * 10 + delay_t,
+            initial_remote_auth=True,
+            period_ticks=period_t,
+            delay_ticks=delay_t,
+        )
+        rep = record_adopted_replay(prob, pulse_k0, horizon=16, policy_name=label)
+        assert rep.summary["authorized_ticks"] == 32, label
+        assert rep.summary["write_window_ticks"] == exp_win, label
+        assert rep.summary["writable_ticks"] == exp_win, label
+        assert int(rep.events["authorized"].sum().item()) == 32, label
+        assert int(rep.events["writable"].sum().item()) == exp_win, label
+        assert rep.summary["packets_sent"] == 2, label
+        assert rep.summary["settled_adopted"] == 2, label
+        assert rep.summary["settled_clipped"] == 0, label
+        assert int(rep.command_clipped_mask.sum().item()) == 0, label
+        assert rep.summary["in_flight_pending"] == 0, label
+        assert rep.summary["acceptance_ratio"] == pytest.approx(1.0), label
+
+        # Request-ID match between sent tick (k=0) and settled tick (k=delay_t)
+        assert bool(rep.packet_sent_mask[:, 0, 0].all().item()), label
+        assert not bool(rep.packet_sent_mask[:, 1:, 0].any().item()), label
+        assert bool((rep.settled_status[:, delay_t, 0] == SETTLE_ADOPTED).all().item()), label
+        assert torch.equal(rep.sent_request_id[:, 0, 0], rep.settled_request_id[:, delay_t, 0]), label
+        assert bool((rep.sent_request_id[:, 0, 0] >= 0).all().item()), label
+        # Zero oscillation after settling: effective_sp stays completely constant for k > delay_t
+        sp_post = rep.effective_sp[:, delay_t:, 0]
+        assert float((sp_post - sp_post[:, :1]).abs().max().item()) == 0.0, label
+
+        # Ledger conservation & RL rollout `ep["ok"]` match write-window ticks!
+        ledger = WiringCoverageLedger()
+        ledger.record_replay(rep, prob)
+        d = ledger.to_dict()
+        wt = d["writable_time"]["outer_pi_sp"]
+        eu = d["effective_updates"]["outer_pi_sp"]
+        assert wt["authorized_ticks"] == 32, label
+        assert wt["write_window_ticks"] == exp_win, label
+        assert wt["writable_ticks"] == exp_win, label
+        assert eu["packets_sent"] == 2, label
+        assert eu["settled_adopted"] == 2, label
+        assert eu["settled_clipped"] == 0, label
+        assert eu["in_flight_pending"] == 0, label
+        assert eu["acceptance_ratio"] == pytest.approx(1.0), label
+
+        torch.manual_seed(0)
+        net = DirectPolicy(cfg)
+        env_r = slice_problem_arena(prob, horizon=16)
+        ep = rl_roll(net, env_r, steps=16, groups=1, seed=11, sigma=0.1)
+        assert int(ep["ok"].sum().item()) == exp_win, label
+
 
 

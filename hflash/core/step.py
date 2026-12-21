@@ -382,7 +382,23 @@ def observe(
         mv_lim_conflict=mv_lim_conflict_pub,
     )
     if units == "physical" and apply_phys_map:
-        return _apply_phys_map_to_obs(obs, batch)
+        obs = _apply_phys_map_to_obs(obs, batch)
+    if batch.wiring_spec is not None and state.wiring_state is not None:
+        from hflash.wiring import compute_wired_public_obs_fields
+
+        wired_pub = compute_wired_public_obs_fields(
+            batch,
+            state,
+            k,
+            units=units,
+            apply_phys_map=apply_phys_map,
+            readback_mask=readback_mask,
+            mask_readback=mask_readback,
+            dtype=obs["mv_pos"].dtype,
+        )
+        out_obs = dict(obs)
+        out_obs.update(wired_pub)
+        return out_obs  # type: ignore[return-value]
     return obs
 
 
