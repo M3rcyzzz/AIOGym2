@@ -168,3 +168,79 @@ def test_collect_and_worker_support_m4_step_elapsed_and_quiet_hours(tmp_path, mo
     }
     w = ts._worker_run_status("guomao", rec_quiet, keep_h=24.0, now=now)
     assert w is not None and w["state"] == "quiet" and w["rows"] == 310 and w["total"] == 12000
+
+
+def test_issue_505_resumed_colab_attempt_confirmation_rollback_guard_and_spent_hours(tmp_path, monkeypatch):
+    """#505 bullet 2: pending resumed attempt separates prior-attempt eval/rows, confirmed resumed
+    attempt filters stale post-rollback eval records, and cumulative GPU hours remain accounted."""
+    monkeypatch.setattr(ts, "ROOT", tmp_path)
+    now = 1_797_825_000.0
+    jd = tmp_path / "aio-m4-resume"
+    rd = jd / "run"
+    rd.mkdir(parents=True)
+    (jd / "job.json").write_text(
+        json.dumps({
+            "name": "aio-m4-resume",
+            "cmd": ["python3", "-m", "aio.m4.train", "--out", "{run}", "--iters", "12000", "--resume"],
+            "starts": [
+                {"time": now - 30000, "session": "s-1", "gpu": "L4"},
+                {"time": now - 600, "session": "s-2", "gpu": "L4"},
+            ],
+        }),
+        encoding="utf-8",
+    )
+    # Two contiguous attempts in wall.jsonl: 7.2h from attempt 1 + 0.25h from attempt 2 = 7.45h spent.
+    (rd / "wall.jsonl").write_text(
+        json.dumps({"first": 1, "last": 2600, "elapsed": 25920.0}) + "\n"
+        + json.dumps({"first": 2101, "last": 2150, "elapsed": 900.0}) + "\n",
+        encoding="utf-8",
+    )
+    (rd / "metrics.jsonl").write_text(
+        json.dumps({"step": 2140, "elapsed_s": 850.0}) + "\n"
+        + json.dumps({"step": 2150, "elapsed_s": 900.0}) + "\n",
+        encoding="utf-8",
+    )
+    os.utime(rd / "metrics.jsonl", (now - 10, now - 10))
+    # Eval log still contains a stale post-rollback step 2400 (> current step 2150).
+    (rd / "eval_history.jsonl").write_text(
+        json.dumps({"iter": 1800, "pts": 61.5}) + "\n"
+        + json.dumps({"iter": 2400, "pts": 79.9}) + "\n",
+        encoding="utf-8",
+    )
+    # 1) While attempt 2 logs are still pending confirmation: active eval must NOT show unconfirmed prior eval.
+    (jd / "sync_attempt.json").write_text(
+        json.dumps({
+            "attempt": 2,
+            "session": "s-2",
+            "pending_logs": ["run/eval_history.jsonl"],
+            "confirmed": False,
+            "last_confirmed_attempt": 1,
+        }),
+        encoding="utf-8",
+    )
+    r_pending = ts.collect(now=now)["runs"][0]
+    assert r_pending["attempt"] == 2
+    assert r_pending["confirmed_attempt"] == 1
+    assert r_pending["sync_pending"] is True
+    assert "eval" not in r_pending
+    assert r_pending["prior_attempt_eval"]["iter"] == 2400
+    assert abs(r_pending["gpu_hours_spent"] - 7.45) < 1e-3
+
+    # 2) Once attempt 2 is confirmed: even if a stale step-2400 eval lingers, max_step=2150 rejects it.
+    (jd / "sync_attempt.json").write_text(
+        json.dumps({
+            "attempt": 2,
+            "session": "s-2",
+            "pending_logs": [],
+            "confirmed": True,
+            "last_confirmed_attempt": 2,
+        }),
+        encoding="utf-8",
+    )
+    r_conf = ts.collect(now=now)["runs"][0]
+    assert r_conf.get("sync_pending") is None
+    assert r_conf["confirmed_attempt"] == 2
+    assert r_conf["eval"]["iter"] == 1800
+    assert r_conf["eval"]["best_pts"] == 61.5
+    assert abs(r_conf["gpu_hours_spent"] - 7.45) < 1e-3
+

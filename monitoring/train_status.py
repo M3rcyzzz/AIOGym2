@@ -243,8 +243,70 @@ def summarize_eval_records(rows, best_doc=None):
     return out
 
 
-def eval_summary(run_dir):
-    """Read sidecar eval.jsonl / eval_history.jsonl and best_eval.json without touching metrics.jsonl."""
+def _record_step(rec):
+    if not isinstance(rec, dict):
+        return None
+    for k in ('iter', 'step'):
+        if _finite(rec.get(k)):
+            return int(rec[k])
+    return None
+
+
+def _wall_spent_hours(run_dir):
+    """Sum cumulative GPU hours across all contiguous attempt segments in `wall.jsonl` (#505)."""
+    p = Path(run_dir) / 'wall.jsonl'
+    if not p.exists():
+        return None
+    total_s = 0.0
+    cur_first = None
+    cur_elapsed = 0.0
+    saw_any = False
+    try:
+        for line in p.read_text(encoding='utf-8', errors='replace').splitlines():
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(r, dict) or not _finite(r.get('elapsed')):
+                continue
+            el = float(r['elapsed'])
+            first = r.get('first')
+            if not saw_any:
+                cur_first = first
+                cur_elapsed = el
+                saw_any = True
+            elif (first is not None and first != cur_first) or (el + 1e-6 < cur_elapsed):
+                total_s += cur_elapsed
+                cur_first = first
+                cur_elapsed = el
+            else:
+                cur_elapsed = max(cur_elapsed, el)
+    except OSError:
+        return None
+    if not saw_any:
+        return None
+    total_s += cur_elapsed
+    return round(total_s / 3600.0, 4)
+
+
+def _load_sync_attempt(job_dir):
+    p = Path(job_dir) / 'sync_attempt.json'
+    if not p.exists():
+        return None
+    try:
+        obj = json.loads(p.read_text(encoding='utf-8'))
+        return obj if isinstance(obj, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def eval_summary(run_dir, max_step=None):
+    """Read sidecar eval.jsonl / eval_history.jsonl and best_eval.json without touching metrics.jsonl.
+
+    When `max_step` is provided (e.g. after a resumed attempt rolled back to an earlier checkpoint),
+    eval records strictly beyond `max_step` are excluded so stale post-rollback suffixes cannot
+    contaminate active selection readouts (#505).
+    """
     d = Path(run_dir)
     rows = []
     for fname in ('eval.jsonl', 'eval_history.jsonl'):
@@ -257,6 +319,10 @@ def eval_summary(run_dir):
                     except ValueError:
                         continue
                     if isinstance(r, dict):
+                        if max_step is not None:
+                            st = _record_step(r)
+                            if st is not None and st > int(max_step):
+                                continue
                         rows.append(r)
             except OSError:
                 pass
@@ -264,7 +330,11 @@ def eval_summary(run_dir):
     best_file = d/'best_eval.json'
     if best_file.exists():
         try:
-            best_doc = json.loads(best_file.read_text(encoding='utf-8'))
+            cand = json.loads(best_file.read_text(encoding='utf-8'))
+            if isinstance(cand, dict):
+                st = _record_step(cand)
+                if max_step is None or st is None or st <= int(max_step):
+                    best_doc = cand
         except (OSError, ValueError):
             pass
     return summarize_eval_records(rows, best_doc)
@@ -286,7 +356,9 @@ def exits(job):
 
 def run_status(job, sub, now, keep_h=24.):
     name, cmd = sub.get('name') or job['name'], words(sub['cmd'])
-    d = ROOT/job['name']/'run'/(sub.get('name') or '')
+    sub_name = sub.get('name') or ''
+    job_dir = ROOT/job['name']
+    d = job_dir/'run'/sub_name
     rows = tail(d/'metrics.jsonl')
     last = rows[-1] if rows else {}
     total = _total_rows(cmd)
@@ -294,12 +366,16 @@ def run_status(job, sub, now, keep_h=24.):
     t_row = _estimate_t_row(rows)
     done_rows = _row_step(last) or 0
     hours = _row_hours(last)
+    spent_hours = _wall_spent_hours(d)
+    if spent_hours is None and _finite(hours):
+        spent_hours = round(float(hours), 4)
     seen = (d/'metrics.jsonl').stat().st_mtime if (d/'metrics.jsonl').exists() else None
     end = job.get('done')
     starts = job.get('starts') or []
+    attempt = len(starts) if starts else None
     latest_start = max((s['time'] for s in starts if _finite(s.get('time'))), default=0)
     latest = max(seen or 0, latest_start)
-    code = exits(job['name']).get(sub.get('name') or '', end.get('code') if end else None)
+    code = exits(job['name']).get(sub_name, end.get('code') if end else None)
     if total and done_rows >= total:
         state = 'done'
     elif code is not None or end:
@@ -311,20 +387,44 @@ def run_status(job, sub, now, keep_h=24.):
     # A watcher interrupted before writing its exit record can leave an old job open.
     if state != 'running' and now - max(latest, (end or {}).get('time') or 0) > keep_h * 3600:
         return None
+    sa = _load_sync_attempt(job_dir)
+    sync_pending = bool(sa and attempt is not None and sa.get('attempt') == attempt and not sa.get('confirmed'))
+    pending_logs = list(sa.get('pending_logs') or ()) if sync_pending else []
+    rel_prefix = f'run/{sub_name}/' if sub_name else 'run/'
+    metrics_pending = sync_pending and f'{rel_prefix}metrics.jsonl' in pending_logs
+    eval_pending = sync_pending and any(
+        f'{rel_prefix}{fn}' in pending_logs for fn in ('eval_history.jsonl', 'eval.jsonl', 'best_eval.json')
+    )
     eta = None
-    if state == 'running' and t_row and seen and seen >= latest_start:
+    if (not metrics_pending) and state == 'running' and t_row and seen and seen >= latest_start:
         left = (total - done_rows) if total else None
         if cap_h is not None and _finite(hours):
             by_time = max(0., cap_h - hours)*3600/t_row
             left = by_time if left is None else min(left, by_time)
         if left is not None:
             eta = round(seen + left*t_row)
-    ev = eval_summary(d)
-    out = dict(name=name, job=job['name'], state=state, rows=done_rows, total=total, cap_hours=cap_h,
-               hours=hours, t_row=round(t_row, 1) if t_row else None, eta=eta, row_at=round(seen) if seen else None,
+    resumed = bool((attempt or 0) > 1 or (sa is not None and (sa.get('attempt') or 0) > 1))
+    prior_eval = None
+    if eval_pending:
+        prior_eval = eval_summary(d)
+        ev = None
+    else:
+        ev = eval_summary(d, max_step=(done_rows if (resumed and done_rows > 0 and not metrics_pending) else None))
+    out = dict(name=name, job=job['name'], state=state,
+               rows=(0 if metrics_pending else done_rows),
+               prior_attempt_rows=(done_rows if metrics_pending else None),
+               total=total, cap_hours=cap_h,
+               hours=hours,
+               gpu_hours_spent=spent_hours,
+               attempt=attempt,
+               confirmed_attempt=(sa.get('last_confirmed_attempt') if sa else None),
+               sync_pending=(True if sync_pending else None),
+               pending_logs=(pending_logs if sync_pending else None),
+               t_row=round(t_row, 1) if t_row else None, eta=eta, row_at=round(seen) if seen else None,
                started=round(starts[0]['time']) if starts else None,
                ended=round(end['time']) if end and end.get('time') else None,
-               eval=ev)
+               eval=ev,
+               prior_attempt_eval=prior_eval)
     return {k: v for k, v in out.items() if v is not None and not (isinstance(v, float) and not math.isfinite(v))}
 
 
