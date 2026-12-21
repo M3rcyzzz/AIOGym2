@@ -2086,6 +2086,7 @@ def run_eval_hflash(a: argparse.Namespace) -> dict[str, Any]:
         preflight_bench_suites,
         summarize_bench_eval,
         summarize_raw_track_result,
+        verify_frozen_eval_manifest,
     )
     from hflash.bench.runner import PublicRunner
     from hflash.bench.scale import FrozenScale
@@ -2180,6 +2181,11 @@ def run_eval_hflash(a: argparse.Namespace) -> dict[str, Any]:
                 results[sname] = dict(
                     status="unreadable",
                     reason=tr.reason,
+                    n_units=n_units,
+                    n_windows=1,
+                    steps=steps,
+                    unpaired=bool(spec.unpaired),
+                    ref_source="frozen_refs",
                     ref_file=ref_file,
                     ref_sha256=tr_ref_sha,
                     pack_sha256=tr_pack_sha,
@@ -2216,6 +2222,11 @@ def run_eval_hflash(a: argparse.Namespace) -> dict[str, Any]:
                     in_spec_pct=None if res.in_spec_pct is None else round(float(res.in_spec_pct), 2),
                     action_tv=round(float(res.mean_tv), 4),
                     elapsed_s=round(dt_s, 3),
+                    n_units=n_units,
+                    n_windows=1,
+                    steps=steps,
+                    unpaired=bool(spec.unpaired),
+                    ref_source="frozen_refs",
                     ref_file=ref_file,
                     ref_sha256=tr_ref_sha,
                     pack_sha256=tr_pack_sha,
@@ -2225,6 +2236,11 @@ def run_eval_hflash(a: argparse.Namespace) -> dict[str, Any]:
             else:
                 raw_sum = summarize_raw_track_result(res, tr)
                 raw_sum["elapsed_s"] = round(dt_s, 3)
+                raw_sum["n_units"] = n_units
+                raw_sum["n_windows"] = 1
+                raw_sum["steps"] = steps
+                raw_sum["unpaired"] = bool(spec.unpaired)
+                raw_sum["ref_source"] = "frozen_refs"
                 raw_sum["ref_file"] = ref_file
                 raw_sum["ref_sha256"] = tr_ref_sha
                 raw_sum["pack_sha256"] = tr_pack_sha
@@ -2263,6 +2279,8 @@ def run_eval_hflash(a: argparse.Namespace) -> dict[str, Any]:
                 n_units=n_units,
                 n_windows=n_windows,
                 steps=steps,
+                unpaired=bool(spec.unpaired),
+                ref_source="ad_hoc_anchors" if a.with_anchors else "none",
                 loss=round(float(res.unit_losses.mean().item()), 4),
                 safe=round(float(res.safe_pct), 2),
                 in_spec_pct=None if res.in_spec_pct is None else round(float(res.in_spec_pct), 2),
@@ -2307,12 +2325,16 @@ def run_eval_hflash(a: argparse.Namespace) -> dict[str, Any]:
             mean_safe=round(float(np.mean([v["safe"] for v in results.values()])), 2) if results else None,
         )
 
+    ref_source_top = "frozen_refs" if a.refs_dir else ("ad_hoc_anchors" if a.with_anchors else "none")
     payload = dict(
         model_name=mname,
         params=model_size(ctl.cfg),
         config=ctl.cfg.to_dict(),
         actor=str(a.actor),
         units=a.units,
+        refs_dir=str(a.refs_dir) if a.refs_dir else None,
+        ref_source=ref_source_top,
+        with_anchors=bool(a.with_anchors),
         use_archive_after_warmup=eff_use_archive,
         effective_obs_contract=eff_obs_contract,
         checkpoint_step=ckpt_prov["checkpoint_step"],
@@ -2323,6 +2345,19 @@ def run_eval_hflash(a: argparse.Namespace) -> dict[str, Any]:
         summary=summary,
         tracks=results,
     )
+    manifest_verification = verify_frozen_eval_manifest(payload)
+    payload["manifest_verification"] = manifest_verification
+    summary["official_comparable"] = bool(manifest_verification["official_comparable"])
+    summary["diagnostic_only"] = bool(manifest_verification["diagnostic_only"])
+    summary["manifest_version"] = manifest_verification["manifest_version"]
+    if not manifest_verification["official_comparable"]:
+        summary["complete"] = False
+        summary["complete_8_tracks"] = False
+        summary["main_mean"] = None
+        summary["main_7_mean"] = None
+        summary["all_8_mean"] = None
+        summary["partial_main_mean"] = None
+        summary["manifest_reasons"] = list(manifest_verification["reasons"])
     if a.out:
         write_text_atomic(Path(a.out), json.dumps(payload, indent=2, allow_nan=False) + "\n")
     return payload
@@ -3344,6 +3379,11 @@ def run_release_audit(a: argparse.Namespace) -> dict[str, Any]:
             for tname in REQUIRED_HFLASH_FROZEN_TRACKS
             if tracks.get(tname, {}).get("status") not in ("scored", "raw_only")
         ]
+        manifest_ver = hflash_report.get("manifest_verification") if isinstance(hflash_report, Mapping) else None
+        manifest_ok = bool(isinstance(manifest_ver, Mapping) and manifest_ver.get("official_comparable") is True)
+        manifest_reasons = (
+            list(manifest_ver.get("reasons") or ()) if isinstance(manifest_ver, Mapping) else ["missing_manifest_verification"]
+        )
         if unreadable or non_finite_hf:
             hf_status = "FAIL"
             if unreadable:
@@ -3355,6 +3395,12 @@ def run_release_audit(a: argparse.Namespace) -> dict[str, Any]:
             risks.append(
                 f"Incomplete frozen 8-track AIOGym Bench: missing {len(missing_frozen_tracks)}/8 tracks "
                 f"({', '.join(missing_frozen_tracks)})"
+            )
+        elif not manifest_ok:
+            hf_status = "FAIL"
+            risks.append(
+                "AIOGym Bench failed official frozen-pack manifest verification: "
+                + ", ".join(manifest_reasons[:8])
             )
         elif unsafe_tracks or bad_tails:
             hf_status = "WARN"
@@ -3371,9 +3417,11 @@ def run_release_audit(a: argparse.Namespace) -> dict[str, Any]:
                 status=hf_status,
                 missing=missing_frozen_tracks,
                 raw_only_tracks=raw_only_tracks,
+                official_comparable=manifest_ok,
+                manifest_version=(manifest_ver.get("manifest_version") if isinstance(manifest_ver, Mapping) else None),
                 detail=(
                     f"{len(tracks)} tracks evaluated ({len(scored_frozen_tracks)}/8 frozen scored, "
-                    f"{len(raw_only_tracks)}/8 raw_only; "
+                    f"{len(raw_only_tracks)}/8 raw_only, official_comparable={manifest_ok}; "
                     f"unreadable={len(unreadable)}, unsafe={len(unsafe_tracks)}, bad_tails={len(bad_tails)})"
                     + (f"; raw_only={','.join(raw_only_tracks)}" if raw_only_tracks else "")
                     + (f"; missing={','.join(missing_frozen_tracks)}" if missing_frozen_tracks else "")

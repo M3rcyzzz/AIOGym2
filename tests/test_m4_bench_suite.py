@@ -3789,6 +3789,14 @@ def test_issue_554_eval_hflash_and_release_audit_archive_inheritance_and_provena
     assert r_frozen["tracks"]["synth-12x5"]["status"] == "scored"
     assert r_frozen["tracks"]["synth-12x5"]["pack_sha256"] == exp_pack_sha
     assert r_frozen["tracks"]["synth-12x5"]["ref_sha256"] == exp_ref_sha
+    assert r_frozen["tracks"]["synth-12x5"]["ref_source"] == "frozen_refs"
+    assert r_frozen["tracks"]["synth-12x5"]["unpaired"] is False
+    assert r_frozen["manifest_verification"]["official_comparable"] is False
+    assert r_frozen["summary"]["official_comparable"] is False
+    assert r_frozen["summary"]["diagnostic_only"] is True
+    assert r_frozen["summary"]["complete_8_tracks"] is False
+    assert r_frozen["summary"]["main_7_mean"] is None
+    assert r_frozen["summary"]["all_8_mean"] is None
 
     rel_dir = tmp_path / "rel_inherit"
     rel_rep = run_release_audit(
@@ -3831,6 +3839,116 @@ def test_issue_554_eval_hflash_and_release_audit_archive_inheritance_and_provena
     )
     assert rel_noarc["use_archive_after_warmup"] is False
     assert rel_noarc["effective_obs_contract"]["use_archive_after_warmup"] is False
+
+
+def test_issue_554_reproducer_1unit_2step_eval_hflash_rejected_as_diagnostic(tmp_path: Path) -> None:
+    """#554 (18:16:07Z) exact CPU reproducer: `eval-hflash --n 1 --windows 1 --steps 2` (both without
+    and with `--with-anchors`, no `--refs-dir`) across all 8 canonical tracks MUST be rejected by
+    both `eval-hflash` and `monitoring/train_status.py` as `official_comparable=False`,
+    `complete_8_tracks=False`, `main_7_mean=None`, `all_8_mean=None`, `scope="diagnostic"`, `pts=None`."""
+    from aio.frozen_eval import CANONICAL_8_TRACK_NAMES, verify_frozen_eval_manifest
+    from aio.m4.bench_suite import run_eval_hflash
+    from aio.m4.obs_contract import build_obs_contract
+    from monitoring import train_status as ts
+
+    torch.manual_seed(5541)
+    cfg = M4Config(
+        size="tiny",
+        window=128,
+        patch=8,
+        refresh=8,
+        fast=5,
+        deadband=0.02,
+        archive=2,
+        rel_cv_encode=True,
+        archive_order="age_gate",
+    )
+    net = DirectPolicy(cfg).eval()
+    ckpt = tmp_path / "ckpt_tiny.pt"
+    torch.save(
+        {
+            "policy": net.state_dict(),
+            "config": cfg.to_dict(),
+            "obs_contract": build_obs_contract(cfg, mv_mode_encoding="unified_active_1.0", use_archive_after_warmup=True),
+            "step": 100,
+        },
+        ckpt,
+    )
+
+    parser = build_parser()
+    all_8_csv = ",".join(CANONICAL_8_TRACK_NAMES)
+
+    for tag, extra_flags, exp_ref_source in (
+        ("no_anchors", [], "none"),
+        ("with_anchors", ["--with-anchors"], "ad_hoc_anchors"),
+    ):
+        run_dir = tmp_path / f"repro_{tag}"
+        run_dir.mkdir()
+        out_json = run_dir / "hflash_eval.json"
+        cmd = [
+            "eval-hflash",
+            "--actor", str(ckpt),
+            "--suites", all_8_csv,
+            "--n", "1",
+            "--windows", "1",
+            "--steps", "2",
+            "--seed", "123",
+            "--device", "cpu",
+            "--out", str(out_json),
+            *extra_flags,
+        ]
+        payload = run_eval_hflash(parser.parse_args(cmd))
+        _assert_all_finite_json(payload)
+
+        # 1. Single-source manifest verifier + eval-hflash payload summary
+        mv = payload["manifest_verification"]
+        assert mv == verify_frozen_eval_manifest(payload)
+        assert mv["official_comparable"] is False
+        assert mv["diagnostic_only"] is True
+        assert mv["manifest_version"] is None
+        assert mv["verified_tracks"] == []
+        assert any("missing_pack_sha256:synth-12x5" in r for r in mv["reasons"])
+        assert any("missing_ref_sha256:synth-12x5" in r for r in mv["reasons"])
+        assert any("n_units_mismatch:synth-12x5(1!=64)" in r for r in mv["reasons"])
+        assert any("steps_mismatch:synth-12x5(2!=720)" in r for r in mv["reasons"])
+        if extra_flags:
+            assert any("ad_hoc_anchors_not_official" in r for r in mv["reasons"])
+
+        sm = payload["summary"]
+        assert sm["official_comparable"] is False
+        assert sm["diagnostic_only"] is True
+        assert sm["complete_8_tracks"] is False
+        assert sm["main_7_mean"] is None
+        assert sm["all_8_mean"] is None
+
+        # Per-track diagnostic records preserved with honest ref_source & unpaired flags
+        assert set(payload["tracks"].keys()) == set(CANONICAL_8_TRACK_NAMES)
+        for tname in CANONICAL_8_TRACK_NAMES:
+            tr = payload["tracks"][tname]
+            assert tr["ref_source"] == exp_ref_source
+            assert tr["unpaired"] is (tname == "unpaired-12x5")
+            assert tr["pack_sha256"] is None
+            assert tr["ref_sha256"] is None
+            assert tr["n_units"] == 1
+            assert tr["steps"] == 2
+            if extra_flags:
+                assert tr["status"] == "scored" and "score" in tr
+            else:
+                assert tr["status"] == "raw"
+
+        # 2. monitoring/train_status.py (both summarize_tracks_eval and eval_summary from disk)
+        for parsed in (ts.summarize_tracks_eval(payload), ts.eval_summary(run_dir)):
+            assert parsed is not None
+            assert parsed["official_comparable"] is False
+            assert parsed["diagnostic_only"] is True
+            assert parsed["complete_8_tracks"] is False
+            assert parsed["main_7_mean"] is None
+            assert parsed["all_8_mean"] is None
+            assert parsed["partial_main_mean"] is None
+            assert parsed["scope"] == "diagnostic"
+            assert parsed["pts"] is None
+        assert ts._eval_result(payload) is None
+
 
 
 
