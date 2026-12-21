@@ -30,7 +30,7 @@ class VecEnv(VectorEnvBase):
 
     def __init__(
         self,
-        env_id: Union[str, Sequence[str], ProcessBatch] = "standard_v2",
+        env_id: Union[str, Sequence[str], ProcessBatch, Sequence[ProcessBatch]] = "standard_v2",
         *,
         num_envs: int = 16,
         seed: int = 0,
@@ -65,7 +65,22 @@ class VecEnv(VectorEnvBase):
         self.obs_version: Literal["v1", "v2", "v3"] = self.obs_profile.version
         self.obs_capabilities: dict[str, bool] = dict(self.obs_profile.capabilities)
         self.env_id = env_id
-        self.num_envs = int(env_id.n) if isinstance(env_id, ProcessBatch) else int(num_envs)
+        self._fixed_windows: Optional[tuple[ProcessBatch, ...]] = None
+        self._window_cursor: int = 0
+        if isinstance(env_id, ProcessBatch):
+            self._fixed_batch: Optional[ProcessBatch] = env_id
+        elif (
+            isinstance(env_id, Sequence)
+            and not isinstance(env_id, (str, bytes))
+            and len(env_id) > 0
+            and all(isinstance(item, ProcessBatch) for item in env_id)
+        ):
+            self._fixed_windows = tuple(env_id)  # type: ignore[arg-type]
+            self._fixed_batch = self._fixed_windows[0]
+        else:
+            self._fixed_batch = None
+
+        self.num_envs = int(self._fixed_batch.n) if self._fixed_batch is not None else int(num_envs)
         self.seed = int(seed)
         self.device = torch.device(device)
         self.dtype = dtype
@@ -84,9 +99,13 @@ class VecEnv(VectorEnvBase):
         self.autoreset = bool(autoreset)
         self.builder_kwargs = dict(builder_kwargs)
 
-        self._fixed_batch: Optional[ProcessBatch] = env_id if isinstance(env_id, ProcessBatch) else None
         if self._fixed_batch is not None:
-            self.unpaired = bool(self.unpaired or self._fixed_batch.meta.get("unpaired", False))
+            if self._fixed_windows is not None:
+                self.unpaired = bool(
+                    self.unpaired or any(b.meta.get("unpaired", False) for b in self._fixed_windows)
+                )
+            else:
+                self.unpaired = bool(self.unpaired or self._fixed_batch.meta.get("unpaired", False))
             self._kind, self._spec = "fixed", {}
             self.ncv, self.nmv = self._fixed_batch.ncv, self._fixed_batch.nmv
         else:
@@ -123,6 +142,9 @@ class VecEnv(VectorEnvBase):
         self._cached_cv_mask: Any = None
 
     def _build_batch(self, b_seed: int) -> ProcessBatch:
+        if self._fixed_windows is not None:
+            self._window_cursor = 0
+            return self._fixed_windows[0].to(self.device, self.dtype)
         if self._fixed_batch is not None:
             return self._fixed_batch.to(self.device, self.dtype)
         if self._kind == "mech":
@@ -223,8 +245,15 @@ class VecEnv(VectorEnvBase):
         )
         return self._format_obs(0), info
 
-    def resume_next_window(self, *, seed: Optional[int] = None):
-        """Advance seamlessly to the next `HORIZON`-step continuation window on the exact same plants."""
+    def resume_next_window(self, *, seed: Optional[int] = None, allow_truncated: bool = False):
+        """Advance seamlessly to the next `HORIZON`-step continuation window on the exact same plants.
+
+        When constructed over a pre-compiled/fixed window sequence (`CompiledTask.make_vec()` or
+        `make_vec([w0, w1])`), consumes the exact next pre-compiled window (preserving scenario
+        attachments such as `SupplyCapEvent` on both native and frozen replay tasks), rejects
+        unfinished transitions unless `allow_truncated=True`, and rejects advancing past the final
+        prepared window (#534). Bare generative envs retain live `PR.next_window()` continuation.
+        """
         if self.batch is None or self.state is None:
             raise RuntimeError("Call reset() before resume_next_window()")
         if self.horizon != HORIZON:
@@ -232,13 +261,47 @@ class VecEnv(VectorEnvBase):
                 f"resume_next_window() requires horizon == {HORIZON} (got horizon={self.horizon}); "
                 f"splicing a truncated window into a {HORIZON}-step continuation window is unsupported (#527)."
             )
+        truncated_transition = bool(self.k < self.horizon)
+        if self._fixed_windows is not None:
+            if truncated_transition and not allow_truncated:
+                raise ValueError(
+                    f"Cannot resume_next_window() before completing the current compiled window "
+                    f"(k={self.k} < horizon={self.horizon}); pass allow_truncated=True only for explicit "
+                    "diagnostic truncation (#534)."
+                )
+            if self._window_cursor + 1 >= len(self._fixed_windows):
+                raise ValueError(
+                    f"Compiled/fixed multi-window sequence exhausted "
+                    f"({self._window_cursor + 1}/{len(self._fixed_windows)} window(s) consumed); "
+                    "refusing to fabricate an uncompiled window (#534)."
+                )
+            self._window_cursor += 1
+            self.batch = self._fixed_windows[self._window_cursor].to(self.device, self.dtype)
+            restarted = (self.state.fail | self.state.tripped).clone()
+            self.state = core_resume(self.batch, self.state, calm=self.calm)
+            self.k = 0
+            self._refresh_mask_cache()
+            info = dict(
+                k=0,
+                window=self._window_cursor,
+                windows_total=len(self._fixed_windows),
+                restarted=self._out(restarted),
+                truncated_transition=truncated_transition,
+                mv_mask=self._cached_mv_mask,
+                cv_mask=self._cached_cv_mask,
+            )
+            return self._format_obs(0), info
+
         self.batch = PR.next_window(self.batch, seed=seed)
+        restarted = (self.state.fail | self.state.tripped).clone()
         self.state = core_resume(self.batch, self.state, calm=self.calm)
         self.k = 0
         self._refresh_mask_cache()
         info = dict(
             k=0,
             window=self.batch.meta.get("window", 0),
+            restarted=self._out(restarted),
+            truncated_transition=truncated_transition,
             mv_mask=self._cached_mv_mask,
             cv_mask=self._cached_cv_mask,
         )
@@ -292,7 +355,7 @@ class VecEnv(VectorEnvBase):
 
 
 def make_vec(
-    env_id: Union[str, Sequence[str], ProcessBatch] = "standard_v2",
+    env_id: Union[str, Sequence[str], ProcessBatch, Sequence[ProcessBatch]] = "standard_v2",
     num_envs: int = 16,
     seed: int = 0,
     device: Union[str, torch.device] = "cpu",
